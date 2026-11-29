@@ -952,5 +952,5 @@ client_finance_requests.operation は record_refund / reserve_document_resend / 
 - RPC（service_role だけ）: post_talk_link(p_token text, p_body text, p_files jsonb, p_ip text, p_ua text) → deal_communications に1行（author_role 'factory', channel 'link'）、ファイルは deal_design_files に category 'talk_link'、deals.waiting_on='us'、deal_status_history（kind 'comm'）、担当へ notifications。
 - ai_settings: id boolean PK（1行だけ）, draft_model text, catalog_model text（どちらも 'claude-opus-5-5'|'claude-sonnet-5-5'|'claude-haiku-5-5'）, updated_by, updated_at。RLS: staff は読むだけ。RPC（staff）: save_ai_settings(p_draft_model text, p_catalog_model text)。
 
-## AIの使い分けを OpenAI の種類へ（2026-11-29 作成・本番 baoflow-v2 には未適用）
+## AIの使い分けを OpenAI の種類へ（2026-11-29・本番 baoflow-v2 に適用済み）
 `20261129000000_ai_settings_openai.sql`。ai_settings の draft_model / catalog_model の check 制約を外し、既定と現在値を 'gpt-6.2-sol' / 'gpt-6.2-astra' に変更。選べる種類（'gpt-6.2-astra'|'gpt-6.2-sol'|'gpt-6-luna'）の確認は save_ai_settings が行う。鍵は OPENAI_API_KEY。
