@@ -361,7 +361,7 @@ function PricedTemplate({ type, deal, specs, products, variants, quotes, fees, c
       {usesDailyReference(quotes)&&<a href="https://www.exchangerate-api.com" className="text-[10px] underline" target="_blank" rel="noreferrer">Rates By Exchange Rate API</a>}
 
       <footer className="text-center text-[9px] text-[#AEB8A0] mt-8 pt-4 border-t border-[#EFEFEA]">
-        Issued via BAO Flow · {today}
+        Issued via BAO Connect · {today}
       </footer>
     </article>
   )
@@ -506,7 +506,7 @@ function RfqTemplate({ deal, products, variants, meta, company }: TemplateProps)
       </section>
 
       <footer className="text-center text-[9px] text-[#AEB8A0] mt-8 pt-4 border-t border-[#EFEFEA]">
-        Issued via BAO Flow · {today}
+        Issued via BAO Connect · {today}
       </footer>
     </article>
   )

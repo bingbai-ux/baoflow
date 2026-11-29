@@ -1,6 +1,6 @@
 /**
  * フォーマットユーティリティ
- * BAO Flow - Format Utilities
+ * BAO Connect - Format Utilities
  */
 
 import { format, formatDistance, formatRelative, parseISO, isValid } from 'date-fns'

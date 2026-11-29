@@ -1,5 +1,5 @@
 // ============================================================================
-// BAO Flow Type Definitions
+// BAO Connect Type Definitions
 // Based on: supabase/migrations/010_rebuild_schema.sql
 // ============================================================================
 

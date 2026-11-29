@@ -18,7 +18,7 @@ const mplus2 = localFont({
 })
 
 export const metadata: Metadata = {
-  title: 'BAO Flow',
+  title: 'BAO Connect',
   description: 'パッケージ受発注管理プラットフォーム',
 }
 

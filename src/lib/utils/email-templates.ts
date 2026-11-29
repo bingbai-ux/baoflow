@@ -1,5 +1,5 @@
 /**
- * Email Templates for BAO Flow
+ * Email Templates for BAO Connect
  * All templates are in Japanese and use HTML format
  */
 
@@ -93,7 +93,7 @@ function wrapEmail(content: string): string {
       <div class="logo"><span>(</span>bao<span>)</span> flow</div>
       ${content}
       <div class="footer">
-        このメールはBAO Flowから自動送信されています。<br>
+        このメールは BAO Connect から自動送信されています。<br>
         返信いただいてもお答えできませんのでご了承ください。
       </div>
     </div>

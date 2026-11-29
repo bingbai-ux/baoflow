@@ -1,7 +1,7 @@
 'use server'
 
 // Sprint 10: 在庫管理(社内MVP)。
-// 物流センター切替に伴い、入庫→在庫→出庫を BAO Flow の台帳で管理する。
+// 物流センター切替に伴い、入庫→在庫→出庫を BAO Connect の台帳で管理する。
 // 数量の変更は必ず inventory_transactions への追記で行い(取消は逆仕訳)、
 // 現在庫 quantity_on_hand は DB トリガーが維持する(migration 031)。
 

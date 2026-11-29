@@ -33,7 +33,7 @@ export default function ExternalLayout({ children }: { children: React.ReactNode
       </header>
       <main id="external-content" className="max-w-3xl mx-auto px-4 sm:px-6 py-5">{children}</main>
       <footer className="max-w-3xl mx-auto px-6 py-6 mt-8 text-[10px] text-[#84787D]">
-        <p>このフォームは BAO Flow を通じて発行されました。送信内容は (bao) のスタッフのみが確認します。</p>
+        <p>このフォームは BAO Connect を通じて発行されました。送信内容は (bao) のスタッフのみが確認します。</p>
       </footer>
     </div>
   )

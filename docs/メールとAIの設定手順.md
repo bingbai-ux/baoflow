@@ -29,7 +29,7 @@ Vercel → プロジェクト `baoflow` → **Settings → Environment Variables
 | 名前（Key） | 値（Value） |
 |---|---|
 | `RESEND_API_KEY` | 手順1-5 のメール用の鍵 |
-| `RFQ_MAIL_FROM` | `(bao) <info@bao-pkg.com>`（差出人として見せたい表示。アドレスは `@bao-pkg.com` なら何でも可） |
+| `RFQ_MAIL_FROM` | `BAO <info@bao-pkg.com>`（差出人として見せたい表示。かっこ付きの名前は使わない） |
 | `MAIL_REPLY_DOMAIN` | `reply.bao-pkg.com` |
 | `RESEND_WEBHOOK_SECRET` | 手順1-6 の受信用の鍵 |
 | `SUPABASE_SERVICE_ROLE_KEY` | 手順2 の管理用の鍵 |
@@ -41,7 +41,7 @@ Vercel → プロジェクト `baoflow` → **Settings → Environment Variables
 今のお試し用の画面は、Vercel にログインした人しか開けません。このままだと Resend からの知らせ（届いたメール）も、お客さん・工場向けのリンクも止められます。
 
 Vercel → プロジェクト `baoflow` → **Settings → Deployment Protection → Vercel Authentication** を、テストの間だけ **オフ**にしてください。
-- オフにしても、BAO Flow 自体のログインは必要なままです（中の画面は見られません）。
+- オフにしても、BAO Connect 自体のログインは必要なままです（中の画面は見られません）。
 - テストが終わったらオンに戻せます。
 
 ## 5. 作り直し（再デプロイ）

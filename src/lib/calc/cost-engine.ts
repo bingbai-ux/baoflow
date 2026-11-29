@@ -1,6 +1,6 @@
 /**
  * 原価計算エンジン (USD基準)
- * BAO Flow - Cost Calculation Engine
+ * BAO Connect - Cost Calculation Engine
  */
 
 export type PaymentMethod = 'wise' | 'alibaba_cc' | 'bank_transfer'

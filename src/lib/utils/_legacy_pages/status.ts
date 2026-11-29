@@ -1,6 +1,6 @@
 /**
  * ステータスユーティリティ
- * BAO Flow - Status Utilities
+ * BAO Connect - Status Utilities
  */
 
 import { MasterStatus, MASTER_STATUS_CONFIG } from '@/lib/types'

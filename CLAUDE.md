@@ -1,4 +1,4 @@
-# CLAUDE.md — BAO Flow Design System & Development Rules
+# CLAUDE.md — BAO Connect Design System & Development Rules
 
 > このファイルはプロジェクトルートに配置し、Claude Code が毎回参照するルールブックです。
 > デザイン・実装・コミュニケーションの全てのルールをここに集約します。
@@ -27,7 +27,7 @@
 
 ## 1. プロジェクト概要
 
-**BAO Flow** は、日本のクライアント（カフェ、食品メーカー等）と中国の工場をつなぐパッケージ受発注管理プラットフォーム。
+**BAO Connect**（旧称 BAO Flow。2026-11-29 に改名。リポジトリ名・Vercel/Supabase のプロジェクト名は当面 baoflow のまま）は、日本のクライアント（カフェ、食品メーカー等）と中国の工場をつなぐパッケージ受発注管理プラットフォーム。
 
 - **Tech Stack**: Next.js (App Router) + TypeScript + Supabase + Vercel
 - **UI Framework**: shadcn/ui をベースに、本ドキュメントのデザイントークンでカスタマイズ
