@@ -5,7 +5,7 @@ import { listCatalog } from '@/lib/actions/catalog'
 import { listOptionItems } from '@/lib/actions/product-master'
 import { ProductMaster } from '@/components/process/product-master'
 import { CatalogAiImport } from '@/components/process/catalog-ai-import'
-import { aiReady } from '@/lib/ai/claude'
+import { aiReady } from '@/lib/ai/ai'
 
 // 再設計 工程2: 設定 > 商品マスター。商品登録で「押して選ぶ」選択肢をここで作る。
 

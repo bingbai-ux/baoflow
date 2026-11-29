@@ -8,7 +8,7 @@ import { createClient } from '@/lib/supabase/server'
 import { requireSalesAccess } from './deal-access'
 import { createCommunication } from './communications'
 import { defaultIssuerName } from './issuer-companies'
-import { askClaude, aiReady, AI_NOT_CONFIGURED, loadAiModels } from '@/lib/ai/claude'
+import { askAi, aiReady, AI_NOT_CONFIGURED, loadAiModels } from '@/lib/ai/ai'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { headers } from 'next/headers'
 import { stageLabel } from '@/lib/process/stages'
@@ -133,7 +133,7 @@ export async function draftTalkReply(dealId: string, party: TalkParty, hint: str
     ? 'あなたは包装資材の輸入を扱う (bao) の営業担当です。顧客あての返信の本文だけを、日本語の丁寧なビジネス文で書いてください。宛名・署名・件名は書かないでください（仕組みが付けます）。分からない事実（価格・納期・数量など）を作らず、確認が要る点は「確認のうえご連絡します」と書いてください。原価・工場名・工場とのやり取りには触れないでください。200〜400字。'
     : 'あなたは包装資材の輸入を扱う (bao) の営業担当です。中国の工場あての返信を書いてください。まず簡体字の中国語の本文、その下に「--- 日本語訳 ---」と書いて日本語訳を付けてください。宛名・署名は不要です。分からない事実（価格・納期・数量など）を作らないでください。顧客の社名や販売価格には触れないでください。簡潔に。'
   const content = `案件: ${d.deal_name || ''}（${d.deal_code || ''}）\n今の工程: ${stageLabel(d.process_stage)}\n希望納期: ${d.desired_delivery_date || '未設定'}\n商品: ${(products.data || []).map(p => p.description).filter(Boolean).join(' ／ ') || '未登録'}\n\nこれまでのやり取り（古い順）:\n${history || '（まだありません）'}\n\n営業からの指示: ${hint.trim().slice(0, 500) || '直近の連絡に対する返信を書いてください。'}`
-  try { return { error: null, draft: await askClaude({ system, content, maxTokens: 1200, model: (await loadAiModels(supabase)).draft }) } } catch (e) { return { error: e instanceof Error && /AI/.test(e.message) ? e.message : 'AIで下書きをつくれませんでした。時間をおいてもう一度お試しください。' } }
+  try { return { error: null, draft: await askAi({ system, content, maxTokens: 4000, model: (await loadAiModels(supabase)).draft }) } } catch (e) { return { error: e instanceof Error && /AI/.test(e.message) ? e.message : 'AIで下書きをつくれませんでした。時間をおいてもう一度お試しください。' } }
 }
 
 

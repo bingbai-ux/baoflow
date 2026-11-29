@@ -74,7 +74,7 @@ test('トーク欄: 届いた連絡を記録し、AIの下書きを直して記�
   await request.post(fixture + '/__ai_fail', { data: { fail: true } })
   await talk(page).getByLabel('本文').fill('')
   await talk(page).getByRole('button', { name: '工場あての下書きをAIでつくる' }).click()
-  await expect(talk(page).getByRole('alert')).toContainText('AIで下書きをつくれませんでした')
+  await expect(talk(page).getByRole('alert')).toContainText('AIで処理できませんでした')
   await expect(talk(page).getByLabel('本文')).toHaveValue('')
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0)
 })
@@ -95,7 +95,7 @@ test('カタログのAI取込: 画像を読ませると、登録済みを除い�
   await shot(page, 'a1-catalog-candidates')
   const before = await state(request)
   expect(before.ai_requests[0].text).toContain('[image:image/jpeg]') // 画像は縮めて JPEG で渡している
-  expect(before.ai_requests[0].model).toBe('claude-opus-5-5') // カタログの読み取りは最上位のAI
+  expect(before.ai_requests[0].model).toBe('gpt-6.2-astra') // カタログの読み取りは最上位のAI
   expect(before.storage_objects.filter((x: string) => x.startsWith('catalog-imports/'))).toEqual([]) // 読み終わったら、置いたファイルは消す
   expect(before.product_catalog).toHaveLength(5) // 候補を出しただけでは何も登録しない
   await box.getByRole('checkbox', { name: '窓' }).uncheck()
@@ -119,7 +119,7 @@ test('カタログのAI取込: 大きなPDFは10ページずつ読み、進み�
   await expect(box.getByRole('list', { name: '分類の候補' }).getByRole('listitem')).toHaveCount(2)
   const s = await state(request)
   expect(s.ai_requests).toHaveLength(3)
-  expect(s.ai_requests.every((r: { text: string; model: string }) => r.text.includes('[document:application/pdf]') && r.model === 'claude-opus-5-5')).toBe(true)
+  expect(s.ai_requests.every((r: { text: string; model: string }) => r.text.includes('[document:application/pdf]') && r.model === 'gpt-6.2-astra')).toBe(true)
   expect(s.storage_objects.filter((x: string) => x.startsWith('catalog-imports/'))).toEqual([])
   await shot(page, 'a2-catalog-pdf')
 
@@ -210,16 +210,16 @@ test('設定 > AIの使い分け: 用途ごとにAIを選んで保存すると�
   await page.getByRole('link', { name: /AIの使い分け/ }).click()
   await page.waitForURL('**/settings/ai'); await page.waitForLoadState('networkidle')
   const box = page.getByRole('region', { name: 'AIの使い分け' })
-  await expect(box.getByLabel(/返信の下書き/)).toHaveValue('claude-sonnet-5-5'); await expect(box.getByLabel(/カタログの読み取り/)).toHaveValue('claude-opus-5-5')
+  await expect(box.getByLabel(/返信の下書き/)).toHaveValue('gpt-6.2-sol'); await expect(box.getByLabel(/カタログの読み取り/)).toHaveValue('gpt-6.2-astra')
   await expect(box.getByRole('button', { name: 'この内容で保存する' })).toBeDisabled()
-  await box.getByLabel(/返信の下書き/).selectOption('claude-opus-5-5')
+  await box.getByLabel(/返信の下書き/).selectOption('gpt-6.2-astra')
   await box.getByRole('button', { name: 'この内容で保存する' }).click()
-  await expect.poll(async () => (await state(request)).ai_settings[0].draft_model).toBe('claude-opus-5-5')
+  await expect.poll(async () => (await state(request)).ai_settings[0].draft_model).toBe('gpt-6.2-astra')
   await shot(page, 'a5-ai-settings')
   await post(request, 'deals', { id: deal, deal_code: 'PF-TEST-010', deal_name: '定番の袋', client_id: clientId, client_name_text: '検証用カフェ', simple_status: 'quoting', waiting_on: 'us', sales_user_id: userId, process_stage: 3, tags: [], desired_delivery_date: null, last_activity_at: '2026-11-01T00:00:00Z' })
   await page.goto(`/deals/${deal}`); await page.waitForLoadState('networkidle')
   await page.getByRole('button', { name: '会話・連絡記録を開く', exact: true }).click()
   await talk(page).getByRole('button', { name: '顧客あての下書きをAIでつくる' }).click()
   await expect(talk(page).getByLabel('本文')).toHaveValue(/確認のうえご連絡します/)
-  expect((await state(request)).ai_requests[0].model).toBe('claude-opus-5-5')
+  expect((await state(request)).ai_requests[0].model).toBe('gpt-6.2-astra')
 })

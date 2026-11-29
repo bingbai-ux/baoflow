@@ -5,7 +5,7 @@
 import { revalidatePath } from 'next/cache'
 import { createClient } from '@/lib/supabase/server'
 import { requireSalesAccess } from './deal-access'
-import { loadAiModels } from '@/lib/ai/claude'
+import { loadAiModels } from '@/lib/ai/ai'
 import { AI_MODEL_CHOICES, type AiModels } from '@/lib/ai/models'
 
 export async function getAiModels(): Promise<AiModels> { return loadAiModels(await createClient()) }

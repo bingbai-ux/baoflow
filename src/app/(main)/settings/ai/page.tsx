@@ -2,7 +2,7 @@ import { createClient } from '@/lib/supabase/server'
 import { redirect } from 'next/navigation'
 import Link from 'next/link'
 import { getAiModels } from '@/lib/actions/ai-settings'
-import { aiReady } from '@/lib/ai/claude'
+import { aiReady } from '@/lib/ai/ai'
 import { AiSettingsForm } from '@/components/process/ai-settings-form'
 
 // 設定 > AIの使い分け。

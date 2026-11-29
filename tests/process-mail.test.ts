@@ -153,6 +153,8 @@ test('DB: 工場の返信ページ — リンクは見積をもらった工場�
   create table deal_status_history(id int generated always as identity, deal_id uuid, from_status text, to_status text, from_simple_status text, to_simple_status text, changed_by uuid, kind text, note text);
   create table notifications(id uuid primary key default gen_random_uuid(), user_id uuid, deal_id uuid, type text, status text, content text);`)
   await db.exec(await readFile(new URL('../supabase/migrations/20261123200000_talk_links_ai_settings.sql', import.meta.url), 'utf8'))
+  assert.deepEqual((await db.query('select draft_model, catalog_model from ai_settings')).rows, [{ draft_model: 'claude-sonnet-5-5', catalog_model: 'claude-opus-5-5' }])
+  await db.exec(await readFile(new URL('../supabase/migrations/20261129000000_ai_settings_openai.sql', import.meta.url), 'utf8')) // OpenAI の種類へ入れ替え
   const one = async <T>(sql: string, params: unknown[] = []) => (await db.query<{ r: T }>(sql, params)).rows[0].r
   await assert.rejects(db.query(`select create_talk_link('${deal}','${other}')`), /見積をもらっている工場/)
   const first = await one<{ token: string; reused: boolean }>(`select create_talk_link('${deal}','${factory}') r`)
@@ -178,13 +180,13 @@ test('DB: 工場の返信ページ — リンクは見積をもらった工場�
   assert.notEqual((await one<{ token: string }>(`select create_talk_link('${deal}','${factory}') r`)).token, first.token, '取り消したあとは新しいリンクになる')
   await db.exec(`set test.staff='no'`)
   await assert.rejects(db.query(`select create_talk_link('${deal}','${factory}')`), /営業・管理者のみ/)
-  await assert.rejects(db.query(`select save_ai_settings('claude-opus-5-5','claude-opus-5-5')`), /営業・管理者のみ/)
+  await assert.rejects(db.query(`select save_ai_settings('gpt-6.2-astra','gpt-6.2-astra')`), /営業・管理者のみ/)
   await db.exec(`set test.staff='yes'`)
 
-  assert.deepEqual((await db.query('select draft_model, catalog_model from ai_settings')).rows, [{ draft_model: 'claude-sonnet-5-5', catalog_model: 'claude-opus-5-5' }])
-  await db.query(`select save_ai_settings('claude-haiku-5-5','claude-sonnet-5-5')`)
-  assert.deepEqual((await db.query('select draft_model, catalog_model from ai_settings')).rows, [{ draft_model: 'claude-haiku-5-5', catalog_model: 'claude-sonnet-5-5' }])
-  await assert.rejects(db.query(`select save_ai_settings('gpt','claude-opus-5-5')`), /AIの種類が正しくありません/)
+  assert.deepEqual((await db.query('select draft_model, catalog_model from ai_settings')).rows, [{ draft_model: 'gpt-6.2-sol', catalog_model: 'gpt-6.2-astra' }])
+  await db.query(`select save_ai_settings('gpt-6-luna','gpt-6.2-sol')`)
+  assert.deepEqual((await db.query('select draft_model, catalog_model from ai_settings')).rows, [{ draft_model: 'gpt-6-luna', catalog_model: 'gpt-6.2-sol' }])
+  await assert.rejects(db.query(`select save_ai_settings('claude-opus-5-5','gpt-6.2-astra')`), /AIの種類が正しくありません/)
   const can = async (role: string, fn: string) => (await db.query<{ ok: boolean }>(`select has_function_privilege($1, $2, 'execute') ok`, [role, fn])).rows[0].ok
   assert.deepEqual([await can('anon', 'post_talk_link(text,text,jsonb,text,text)'), await can('authenticated', 'post_talk_link(text,text,jsonb,text,text)'), await can('service_role', 'post_talk_link(text,text,jsonb,text,text)')], [false, false, true])
   assert.deepEqual([await can('anon', 'talk_link_by_token(text)'), await can('anon', 'create_talk_link(uuid,uuid)'), await can('anon', 'save_ai_settings(text,text)')], [true, false, false])

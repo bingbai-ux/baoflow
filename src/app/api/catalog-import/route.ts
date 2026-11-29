@@ -1,9 +1,8 @@
 import { NextResponse } from 'next/server'
 import { PDFDocument } from 'pdf-lib'
-import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/messages'
 import { createClient } from '@/lib/supabase/server'
 import { requireSalesAccess } from '@/lib/actions/deal-access'
-import { askClaude, aiReady, AI_NOT_CONFIGURED, loadAiModels, parseAiJson } from '@/lib/ai/claude'
+import { askAi, aiReady, AI_NOT_CONFIGURED, loadAiModels, parseAiJson, type AiPart } from '@/lib/ai/ai'
 import { CATALOG_BUCKET, CATALOG_MAX_BYTES, CATALOG_MAX_PAGES, CATALOG_PAGES_PER_READ, tidyCandidates } from '@/lib/process/catalog-import'
 
 // 商品マスター: カタログの画像・PDFをAIに読ませて、マスターに足す候補（種類・形状・ディテール・素材・印刷の色数・付属品）を返す。
@@ -45,18 +44,18 @@ export async function POST(request: Request) {
 
   const from = Number(input.from), to = Number(input.to)
   if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to < from || to > pages || to - from + 1 > CATALOG_PAGES_PER_READ) return json({ error: '読む範囲が正しくありません' }, 400)
-  let block: ContentBlockParam
+  let block: AiPart
   if (pdf) {
     const part = await PDFDocument.create()
     for (const page of await part.copyPages(pdf, Array.from({ length: to - from + 1 }, (_, i) => from - 1 + i))) part.addPage(page)
-    block = { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: Buffer.from(await part.save()).toString('base64') } }
+    block = { type: 'pdf', data: Buffer.from(await part.save()).toString('base64'), filename: `catalog_p${from}-${to}.pdf` }
   } else {
-    block = { type: 'image', source: { type: 'base64', media_type: /\.png$/i.test(path) ? 'image/png' : 'image/jpeg', data: bytes.toString('base64') } }
+    block = { type: 'image', mediaType: /\.png$/i.test(path) ? 'image/png' : 'image/jpeg', data: bytes.toString('base64') }
   }
   const [catalog, options] = await Promise.all([supabase.from('product_catalog').select('id, level, parent_id, name'), supabase.from('product_option_items').select('kind, name')])
   if (catalog.error || options.error) return json({ error: '登録済みのマスターを読み込めませんでした' }, 500)
   try {
-    const text = await askClaude({ system: SYSTEM, content: [block, { type: 'text', text: 'このカタログから、商品マスターに登録する候補を JSON で返してください。' }], maxTokens: 4000, model: (await loadAiModels(supabase)).catalog, timeoutMs: 240000 })
+    const text = await askAi({ system: SYSTEM, content: [block, { type: 'text', text: 'このカタログから、商品マスターに登録する候補を JSON で返してください。' }], maxTokens: 12000, model: (await loadAiModels(supabase)).catalog, timeoutMs: 240000 })
     return json({ candidates: tidyCandidates(parseAiJson(text), { catalog: catalog.data || [], options: options.data || [] }) })
   } catch (e) {
     return json({ error: e instanceof Error && /AI/.test(e.message) ? e.message : 'AIで読み取れませんでした。時間をおいてもう一度お試しください。' }, 502)

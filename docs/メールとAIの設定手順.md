@@ -17,10 +17,10 @@
    - Events: `email.received` だけにチェック
    - 作成後に表示される **Signing Secret**（`whsec_` で始まる）を控える。→ 手順3の「受信用の鍵」。
 
-## 2. Supabase と Anthropic の鍵
+## 2. Supabase と OpenAI の鍵
 
 - Supabase: プロジェクト `baoflow-v2` → **Project Settings → API Keys** → `service_role`（または Secret key）をコピー。→「管理用の鍵」。
-- Anthropic: https://console.anthropic.com → **API Keys → Create Key**。→「AI用の鍵」。
+- OpenAI: https://platform.openai.com → **API keys → Create new secret key**。→「AI用の鍵」。ChatGPT Pro の特典（毎月のAPIクレジット）は、ChatGPT の Settings → Billing から、この API の組織に結び付けて受け取る。
 
 ## 3. Vercel に登録する
 
@@ -33,7 +33,7 @@ Vercel → プロジェクト `baoflow` → **Settings → Environment Variables
 | `MAIL_REPLY_DOMAIN` | `reply.bao-pkg.com` |
 | `RESEND_WEBHOOK_SECRET` | 手順1-6 の受信用の鍵 |
 | `SUPABASE_SERVICE_ROLE_KEY` | 手順2 の管理用の鍵 |
-| `ANTHROPIC_API_KEY` | 手順2 のAI用の鍵 |
+| `OPENAI_API_KEY` | 手順2 のAI用の鍵（OpenAI） |
 | `NEXT_PUBLIC_APP_URL` | `https://baoflow-git-claude-redesign-process-1-bingbai-uxs-projects.vercel.app` |
 
 ## 4. お試し用の画面を、外からも開けるようにする

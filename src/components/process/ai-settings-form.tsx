@@ -21,7 +21,7 @@ export function AiSettingsForm({ models, aiReady }: { models: AiModels; aiReady:
   const save = () => { setError(null); startTransition(async () => { const r = await saveAiModels(value); if (r.error) { setError(r.error); return } toast('AIの使い分けを保存しました'); router.refresh() }) }
   return (
     <section aria-label="AIの使い分け" className="space-y-4 rounded-[16px] border border-[#E2E1DA] bg-white p-4">
-      {!aiReady && <p role="alert" className="rounded-[16px] border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] p-3 text-[12.5px] text-[#B03616]">AIの設定（ANTHROPIC_API_KEY）がありません。ここで選んでも、鍵を登録するまでAIは使えません。</p>}
+      {!aiReady && <p role="alert" className="rounded-[16px] border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] p-3 text-[12.5px] text-[#B03616]">AIの設定（OPENAI_API_KEY）がありません。ここで選んでも、鍵を登録するまでAIは使えません。</p>}
       {error && <p role="alert" className="rounded-[16px] border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] p-3 text-[12.5px] text-[#B03616] break-words">{error}</p>}
       {USES.map(([key, title, note]) => (
         <label key={key} className="block text-[15px] font-bold">{title}

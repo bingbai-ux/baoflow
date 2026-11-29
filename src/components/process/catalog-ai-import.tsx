@@ -113,7 +113,7 @@ export function CatalogAiImport({ aiReady }: { aiReady: boolean }) {
       </div>
       <p className="mt-1 text-[11px] text-[#84787D]">画像（PNG / JPEG）か PDF を {CATALOG_MAX_FILES}件まで（1件 50MB・600ページまで）。PDF は {CATALOG_PAGES_PER_READ}ページずつ読みます</p>
       {reading && progress && <p role="status" className="mt-2 text-[12.5px] tabular-nums">{progress}</p>}
-      {!aiReady && <p role="alert" className="mt-2 rounded-[16px] border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] p-3 text-[12.5px] text-[#B03616]">AIの設定（ANTHROPIC_API_KEY）がありません</p>}
+      {!aiReady && <p role="alert" className="mt-2 rounded-[16px] border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] p-3 text-[12.5px] text-[#B03616]">AIの設定（OPENAI_API_KEY）がありません</p>}
       {error && <p role="alert" className="mt-2 rounded-[16px] border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] p-3 text-[12.5px] text-[#B03616] break-words">{error}</p>}
       {found && !reading && (count === 0 ? <p role="status" className="mt-3 text-[13px] text-[#84787D]">新しく登録できる候補は見つかりませんでした</p> : (
         <div className="mt-3 space-y-3">
