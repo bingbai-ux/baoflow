@@ -1,3 +1,4 @@
+import { loadCases } from '@/lib/process/cases'
 import { createClient } from '@/lib/supabase/server'
 import { redirect, notFound } from 'next/navigation'
 import Link from 'next/link'
@@ -18,9 +19,9 @@ export default async function ClientPage({ params }: { params: Promise<{ id: str
     supabase.from('clients').select('id, company_name, short_name, address, notes').eq('id', id).maybeSingle(),
     supabase.from('client_contacts').select('id, name, email, phone, role, notes, is_primary').eq('client_id', id).order('is_primary', { ascending: false }).order('created_at'),
     supabase.from('brands').select('id, name').eq('client_id', id).order('name'),
-    supabase.from('deals').select('id, deal_code, deal_name, brand_text, process_stage, desired_delivery_date, archived_at, created_at').eq('client_id', id).order('created_at', { ascending: false }),
+    loadCases(supabase, { includeArchive: true, client: id }),
   ])
-  if (client.error || contacts.error || brands.error || deals.error) throw new Error('Client could not be loaded')
+  if (client.error || contacts.error || brands.error) throw new Error('Client could not be loaded')
   if (!client.data) notFound()
   const today = todayInJapan()
   return (
@@ -36,17 +37,17 @@ export default async function ClientPage({ params }: { params: Promise<{ id: str
         brands={brands.data || []}
       />
       <section aria-label="これまでの案件">
-        <h2 className="mb-2 text-[15px] font-bold">これまでの案件 <span className="text-[12.5px] font-normal text-[#84787D] tabular-nums">{(deals.data || []).length}件</span></h2>
+        <h2 className="mb-2 text-[15px] font-bold">これまでの案件 <span className="text-[12.5px] font-normal text-[#84787D] tabular-nums">{deals.length}件</span></h2>
         <div className="overflow-hidden rounded-card border border-[#E2E1DA] bg-white">
-          {(deals.data || []).map(d => (
+          {deals.map(d => (
             <div key={d.id} className="grid grid-cols-2 items-center gap-x-3 gap-y-1 border-b border-[#E2E1DA] p-3 last:border-0 sm:grid-cols-[minmax(0,1.6fr)_176px_minmax(0,1fr)]">
               <div className="col-span-2 min-w-0 sm:col-span-1"><Link href={`/deals/${d.id}`} className="block truncate text-[13px] font-bold underline-offset-4 hover:underline">{d.deal_name || '案件名未設定'}</Link>
                 <span className="block text-[11px] text-[#84787D] tabular-nums">{d.deal_code}{d.brand_text ? ` · ${d.brand_text}` : ''}{d.archived_at ? ' · アーカイブ済み' : ''}</span></div>
-              <div><ProcessCell stage={d.process_stage} /></div>
-              <div className="text-[12px] tabular-nums">{d.desired_delivery_date && <span className="mr-2">{formatDate(d.desired_delivery_date)}</span>}<DaysLeftBadge value={daysLeft(d.desired_delivery_date, today, d.process_stage)} /></div>
+              <div><ProcessCell stage={d.stage} /></div>
+              <div className="text-[12px] tabular-nums">{d.desired_delivery_date && <span className="mr-2">{formatDate(d.desired_delivery_date)}</span>}<DaysLeftBadge value={daysLeft(d.desired_delivery_date, today, d.complete)} /></div>
             </div>
           ))}
-          {!(deals.data || []).length && <p className="p-6 text-center text-[13px]">まだ案件がありません。</p>}
+          {!deals.length && <p className="p-6 text-center text-[13px]">まだ案件がありません。</p>}
         </div>
       </section>
     </div>

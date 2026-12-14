@@ -52,7 +52,7 @@ function Chips({ label, options, value, onChange, empty }: { label: string; opti
 
 function Section({ n, title, children, hint }: { n: number; title: string; children: React.ReactNode; hint?: string }) {
   return (
-    <section aria-label={title} className="border-t border-[#E2E1DA] pt-4 first:border-0 first:pt-0">
+    <section id={'part-' + n} aria-label={title} className="border-t border-[#E2E1DA] pt-4 first:border-0 first:pt-0">
       <h4 className="mb-3 text-[15px] font-bold text-[#351E28]"><span className="mr-2 tabular-nums text-[#84787D]">{n}</span>{title}{hint && <span className="ml-2 text-[11px] font-normal text-[#84787D]">{hint}</span>}</h4>
       <div className="space-y-4">{children}</div>
     </section>
@@ -94,9 +94,11 @@ export function ProductForm({ dealId, productId, initial, catalog, options, titl
   const [error, setError] = useState<string | null>(null)
   const [wheel, setWheel] = useState(false)
   const [manual, setManual] = useState('')
+  const [quantityError,setQuantityError] = useState<string|null>(null)
+  const quantityField=useRef<HTMLInputElement>(null)
   const request = useRef<{ key: string; id: string } | null>(null)
   const set = <K extends keyof ProductFormValue>(k: K, v: ProductFormValue[K]) => setF(s => ({ ...s, [k]: v }))
-  const dirty = JSON.stringify(f) !== JSON.stringify(initial)
+  const dirty = !!manual.trim() || JSON.stringify(f) !== JSON.stringify(initial)
 
   const l1s = useMemo(() => catalog.filter(c => c.level === 1), [catalog])
   const l1 = l1s.find(c => c.name === f.l1)
@@ -122,15 +124,28 @@ export function ProductForm({ dealId, productId, initial, catalog, options, titl
 
   const addQuantity = (n: number) => { if (Number.isInteger(n) && n >= 1 && n <= 100000000 && !f.quantities.includes(n)) set('quantities', [...f.quantities, n].sort((a, b) => a - b)) }
   const addManual = () => {
-    const n = Number(manual.replace(/[,\s，]/g, ''))
-    if (!Number.isInteger(n) || n < 1) { setError('数量は 1 以上の整数で入力してください'); return }
-    setError(null); addQuantity(n); setManual('')
+    const text=manual.normalize('NFKC').trim()
+    const n=Number(text.replaceAll(',',''))
+    if (!/^(?:\d+|\d{1,3}(?:,\d{3})+)$/.test(text) || n<1 || n>100000000) {
+      setQuantityError('数量は1〜100,000,000の整数で入力してください。')
+      return
+    }
+    if (f.quantities.includes(n)) {
+      setQuantityError(fmt(n)+'はすでに選んでいます。別の数量を入れるか、入力欄を空にしてください。')
+      return
+    }
+    setQuantityError(null); setError(null); addQuantity(n); setManual('')
   }
   const numeric = (v: string) => v === '' || (/^[0-9]+(\.[0-9]+)?$/.test(v) && Number(v) > 0)
   const sizeFields: Array<[keyof ProductFormValue & ('w' | 'h' | 'd' | 'dia'), string]> = f.sizeMode === 'box' ? [['w', '横（幅）'], ['h', '縦（高さ）'], ['d', '奥行（マチ・深さ）']] : f.sizeMode === 'round' ? [['dia', '直径'], ['h', '高さ']] : []
 
   const submit = () => {
     setError(null)
+    if (manual.trim()) {
+      setQuantityError(current=>current || '手入力した数量が未追加です。「この数量を追加」を押すか、入力欄を空にしてください。')
+      quantityField.current?.focus()
+      return
+    }
     if (!f.quantities.length) { setError('見積を取りたい数量を1つ以上選んでください'); return }
     if (sizeFields.some(([k]) => !numeric(f[k].trim()))) { setError('大きさは 0 より大きい数字（mm）で入力してください。決まっていなければ空欄のままで登録できます'); return }
     const body = payload(), key = JSON.stringify(body)
@@ -143,14 +158,18 @@ export function ProductForm({ dealId, productId, initial, catalog, options, titl
   }
 
   return (
-    <div data-case-unsaved={dirty ? 'true' : undefined} className="rounded-[16px] border border-[#351E28] bg-white p-4 sm:p-5">
+    <div id="product-editor" data-case-unsaved={dirty ? 'true' : undefined} className="rounded-[16px] border border-[#351E28] bg-white p-4 sm:p-5">
       <div className="mb-4 flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0"><h3 className="text-[15px] font-bold text-[#351E28]">{title}</h3>
           <p className="mt-1 text-[12.5px] text-[#351E28]"><span className="text-[#84787D]">商品名（自動）: </span><span data-testid="product-name-preview">{preview}</span></p></div>
         <Link href="/settings/product-master" target="_blank" className="min-h-[44px] inline-flex items-center text-[11px] text-[#84787D] underline">選択肢を編集</Link>
       </div>
 
-      <div className="space-y-4">
+      <nav className="product-jump" aria-label="入力項目に移動">
+        {['種類','素材・印刷','大きさ','数量','配送','検査','備考'].map((text,i) =>
+          <button type="button" key={text} onClick={() => document.getElementById('part-' + (i + 1))?.scrollIntoView({block:'start'})}>{text}</button>)}
+      </nav>
+      <div className="product-parts">
         <Section n={1} title="種類・形状・ディテール">
           <div><p className={groupTitle}>種類</p><Chips label="種類" options={l1s.map(c => c.name)} value={f.l1} onChange={v => setF(s => ({ ...s, l1: v, l2: null, l3: null }))} /></div>
           {f.l1 && l2s.length > 0 && <div><p className={groupTitle}>形状</p><Chips label="形状" options={l2s.map(c => c.name)} value={f.l2} onChange={v => setF(s => ({ ...s, l2: v, l3: null }))} /></div>}
@@ -190,9 +209,13 @@ export function ProductForm({ dealId, productId, initial, catalog, options, titl
           </div>
           {wheel && <QuantityWheel taken={f.quantities} onPick={addQuantity} />}
           <div className="flex flex-wrap items-end gap-2">
-            <label className="block text-[11px] text-[#84787D]">数量を手で入力<input inputMode="numeric" value={manual} onChange={e => setManual(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); addManual() } }} placeholder="例: 12000" className={input + ' !w-[160px] tabular-nums'} /></label>
+            <label className="block text-[11px] text-[#84787D]">数量を手で入力<input inputMode="numeric" ref={quantityField} aria-invalid={!!quantityError} aria-describedby={quantityError ? 'quantity-error':undefined}
+              value={manual} onChange={e => {setManual(e.target.value);setQuantityError(null)}} onKeyDown={e => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); addManual() }
+              }} placeholder="例: 12000" className={input + ' !w-[160px] tabular-nums'} /></label>
             <button type="button" onClick={addManual} disabled={!manual.trim()} className={chipOff}>この数量を追加</button>
           </div>
+          {quantityError && <p role="alert" id="quantity-error" className="stock-diff">{quantityError}</p>}
           <div aria-live="polite">
             <p className={groupTitle}>見積を取る数量 <span className="font-normal text-[#84787D] tabular-nums">{f.quantities.length}件</span></p>
             <ul aria-label="選んだ数量" className="flex flex-wrap gap-2">

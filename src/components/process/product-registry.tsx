@@ -11,6 +11,7 @@ import type { DealProduct, DealProductVariant } from '@/lib/types'
 import { deleteProjectProduct, reorderProjectProducts } from '@/lib/actions/project-products'
 import { ProductForm, EMPTY_PRODUCT, type ProductFormValue } from '@/components/process/product-form'
 import { useUi } from '@/components/ui/ui-store'
+import { WorkDialog } from '@/components/ui/work-dialog'
 
 // 工程2で足した列（src/lib/types.ts の型は従来のまま残し、ここで足して読む）
 type Product = DealProduct & { sort_order?: number | null; shipping_mode?: 'sea' | 'air' | null; shipping_arranger?: 'factory' | 'partner' | null; sample_required?: boolean; food_inspection_required?: boolean; category_note?: string | null }
@@ -21,6 +22,16 @@ const fmt = (n: number) => n.toLocaleString('ja-JP')
 const str = (v: number | string | null | undefined) => v == null ? '' : String(Number(v))
 const ghost = 'min-h-[44px] inline-flex items-center justify-center gap-1 rounded-full border border-[#E2E1DA] bg-white px-3 text-[12px] font-bold text-[#351E28] hover:bg-[#FBFAF6] disabled:opacity-40'
 const pill = 'rounded-full px-2 py-[3px] text-[11px] font-bold whitespace-nowrap'
+
+function variantSummary(v: Variant) {
+  const size = [
+    v.diameter_mm != null && `直径${v.diameter_mm}`, v.width_mm != null && `幅${v.width_mm}`,
+    v.height_mm != null && `高さ${v.height_mm}`, v.depth_mm != null && `マチ${v.depth_mm}`,
+  ].filter(Boolean).join(' × ')
+  return [v.capacity_text, size && size + ' mm', v.material, v.material_note, v.print_color_count,
+    v.color_description, v.pantone_colors, v.print_method, v.print_note, v.processing, ...(v.accessories ?? []),
+    v.accessories_note, v.size_note, v.other_notes].filter(Boolean).join(' ／ ')
+}
 
 function toForm(p: Product, v: Variant | undefined, quantities: number[]): ProductFormValue {
   const mode = v?.size_mode || (v?.width_mm != null || v?.height_mm != null || v?.depth_mm != null ? 'box' : 'undecided') // 以前の画面で登録した商品は、寸法があれば「縦×横×奥行」として開く
@@ -50,12 +61,14 @@ export function ProductRegistry({ dealId, products: rows, variants, quotes, cata
 
   const products = order.map(id => rows.find(p => p.id === id)).filter((p): p is Product => !!p)
   const variantsOf = (id: string) => (variants as Variant[]).filter(v => v.product_id === id).sort((a, b) => a.variant_order - b.variant_order)
-  const quantitiesOf = (id: string) => { const v = variantsOf(id)[0]; return v ? [...new Set(quotes.filter(q => q.variant_id === v.id && q.quantity != null).map(q => Number(q.quantity)))].sort((a, b) => a - b) : [] }
+  const quantitiesOf = (v?: Variant) => v ? [...new Set(quotes.filter(q => q.variant_id === v.id && q.quantity != null).map(q => Number(q.quantity)))].sort((a, b) => a - b) : []
 
   const open = (mode: 'new' | 'edit' | 'copy', p?: Product) => {
     if (editor && !window.confirm('入力中の内容を捨てて、別の入力を始めますか？')) return
     setError(null)
-    setEditor({ mode, productId: mode === 'edit' && p ? p.id : null, initial: p ? toForm(p, variantsOf(p.id)[0], quantitiesOf(p.id)) : EMPTY_PRODUCT, key: Date.now() })
+    requestAnimationFrame(() => document.getElementById('product-editor')?.scrollIntoView({block:'start'}))
+    const variant = p && variantsOf(p.id)[0]
+    setEditor({ mode, productId: mode === 'edit' && p ? p.id : null, initial: p ? toForm(p, variant, quantitiesOf(variant)) : EMPTY_PRODUCT, key: Date.now() })
   }
   const saveOrder = (next: string[]) => {
     const before = order
@@ -91,7 +104,7 @@ export function ProductRegistry({ dealId, products: rows, variants, quotes, cata
 
       <ol aria-label="登録した商品" className="space-y-2">
         {products.map((p, i) => {
-          const vs = variantsOf(p.id), v = vs[0], qs = quantitiesOf(p.id)
+          const vs = variantsOf(p.id), v = vs[0], qs = quantitiesOf(v)
           const path = [p.category_l1, p.category_l2, p.category_l3].filter(Boolean).join(' › ')
           const notes = [p.category_note, v?.material_note, v?.print_note, v?.accessories_note, v?.size_note].filter(Boolean).join(' / ')
           const isEditing = editor?.mode === 'edit' && editor.productId === p.id
@@ -111,13 +124,21 @@ export function ProductRegistry({ dealId, products: rows, variants, quotes, cata
                     <span className={pill + ' border border-[#E2E1DA] bg-[#EFEFEA] text-[#351E28]'}>{p.shipping_mode === 'sea' ? '船便' : p.shipping_mode === 'air' ? 'エアー' : '配送方法 未定'}{p.shipping_arranger === 'factory' ? '・工場手配' : p.shipping_arranger === 'partner' ? '・提携業者' : ''}</span>
                     {p.sample_required && <span className={pill + ' bg-[#D7EFFF] text-[#33566F]'}>サンプルあり</span>}
                     {p.food_inspection_required && <span className={pill + ' bg-[#D7EFFF] text-[#33566F]'}>食品検査あり</span>}
-                    {vs.length > 1 && <span className={pill + ' border border-[#E2E1DA] bg-[#EFEFEA] text-[#351E28]'}>仕様案 {vs.length}件（1件目を表示）</span>}
                   </p>
                   <div className="mt-2 flex flex-wrap items-center gap-1">
-                    <span className="mr-1 text-[11px] text-[#84787D]">数量</span>
+                    <span className="mr-1 text-[11px] text-[#84787D]">{vs.length > 1 && `${v.variant_label}の`}数量</span>
                     {qs.map(q => <span key={q} className={pill + ' !text-[12.5px] bg-[#EFEFEA] border border-[#E2E1DA] text-[#351E28] tabular-nums'}>{fmt(q)}</span>)}
                     {!qs.length && <span className={pill + ' bg-[#FFD8C2] text-[#B03616]'}>数量が未登録です</span>}
                   </div>
+                  {vs.length > 1 && <details className="mt-2 text-[12px] break-words">
+                    <summary className="min-h-11 cursor-pointer py-3 font-bold">仕様案 {vs.length}件を比較</summary>
+                    <p>編集・コピーと顧客への確認は先頭の仕様が対象です。工場にはほかの案も選んで依頼できます。</p>
+                    {vs.map((variant, index) => <div key={variant.id} className="mt-2 border-t pt-2">
+                      <b>{variant.variant_label || `仕様 ${index + 1}`}{index === 0 && '（顧客確認の対象）'}</b>
+                      <p>{variantSummary(variant)}</p>
+                      <p className="tabular-nums">数量　{quantitiesOf(variant).map(fmt).join(' ／ ') || '未登録'}</p>
+                    </div>)}
+                  </details>}
                   {(notes || p.product_memo) && <p className="mt-2 text-[12px] text-[#351E28] break-words">{notes && <span className="block"><span className="text-[#84787D]">自由記入: </span>{notes}</span>}{p.product_memo && <span className="block"><span className="text-[#84787D]">備考: </span>{p.product_memo}</span>}</p>}
                 </div>
                 {!readOnly && <div className="flex flex-shrink-0 flex-col items-end gap-1 sm:flex-row sm:items-start">
@@ -145,20 +166,20 @@ export function ProductRegistry({ dealId, products: rows, variants, quotes, cata
           title={editor.mode === 'copy' ? 'コピーして追加' : '商品を追加'}
           onCancel={() => setEditor(null)} onSaved={name => { setEditor(null); toast(`「${name}」を登録しました`); router.refresh() }} />
       )}
-      {!readOnly && !editor && products.length > 0 && <button type="button" onClick={() => open('new')} className={ghost + ' w-full !rounded-[16px] border-dashed'}>＋ 商品を追加</button>}
+      {!readOnly && !editor && products.length >= 4 && <button type="button" onClick={() => open('new')} className={ghost + ' w-full !rounded-[16px] border-dashed'}>＋ 商品を追加</button>}
 
       {confirm && (
-        <div role="dialog" aria-modal="true" aria-label="削除の確認" className="fixed inset-0 z-[70] flex items-center justify-center bg-[#351E28]/40 p-4">
-          <div className="w-full max-w-[440px] rounded-[16px] border border-[#E2E1DA] bg-white p-4 shadow-[0_20px_50px_rgba(53,30,40,.12)]">
+        <WorkDialog title="削除の確認" close={() => setConfirm(null)}>
+          <div className="p-4">
             <p className="text-[15px] font-bold">この商品を削除しますか？</p>
             <p className="mt-2 text-[13px] break-words">{confirm.description}</p>
-            <p className="mt-1 text-[12.5px] text-[#84787D]">元に戻せません。</p>
+            <p className="mt-1 text-[12.5px] text-[#84787D]">{variantsOf(confirm.id).length > 1 && `仕様案 ${variantsOf(confirm.id).length}件がすべて削除されます。`}元に戻せません。</p>
             <div className="mt-4 flex justify-end gap-2">
               <button type="button" className={ghost} onClick={() => setConfirm(null)}>やめる</button>
               <button type="button" className={ghost + ' !border-[#FF5C34] !text-[#B03616]'} onClick={() => remove(confirm)}>削除する</button>
             </div>
           </div>
-        </div>
+        </WorkDialog>
       )}
     </div>
   )

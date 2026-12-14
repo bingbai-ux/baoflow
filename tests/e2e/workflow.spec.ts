@@ -23,9 +23,10 @@ test('quote approval and status persist through real server actions against loca
 })
 test('mobile navigation leaves usable width and step links open the requested work',async({page})=>{
  await page.setViewportSize({width:390,height:844});await page.goto(deal+'?step=4')
- await expect(page.getByText('工場の回答を記録(単価$・型代・MOQ・カートン)',{exact:true}).first()).toBeVisible()
+ await expect(page.getByRole('heading',{name:'工場からの回答',exact:true})).toBeVisible()
  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true)
- await page.getByText('メニュー',{exact:false}).first().click();await expect(page.getByRole('link',{name:'在庫管理'})).toBeVisible()
+ await page.getByRole('button',{name:'メニューを開く',exact:true}).click()
+ await expect(page.getByRole('dialog',{name:'メニュー'}).getByRole('link',{name:'在庫',exact:true})).toBeVisible()
 })
 
 test('new project flow creates a case and lands on product registration',async({page})=>{

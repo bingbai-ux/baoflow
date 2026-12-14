@@ -5,10 +5,7 @@
 
 import { useEffect, useState, useTransition } from 'react'
 import { submitRfqResponse } from '@/lib/actions/external-forms'
-import {
-  ExternalFormSuccess,
-  ExternalFormError,
-} from '@/components/external/external-form-error'
+import { ExternalFormSuccess } from '@/components/external/external-form-error'
 import type {
   RfqResponsePayload,
   RfqResponseProductLine,
@@ -26,6 +23,13 @@ const emptyExtras = (): RfqResponseExtras => ({
 const LEAD_LABELS: Array<[keyof RfqResponseExtras['lead_days'], string]> = [['plate', 'Plate making / 制版'], ['sample', 'Sample / 打样'], ['production', 'Mass production / 大货'], ['domestic', 'Domestic delivery / 国内运输'], ['sea', 'Sea freight / 海运'], ['air', 'Air freight / 空运']]
 const extrasFilled = (x: RfqResponseExtras) => x.fees.some(f => f.usd != null) || Object.values(x.shipping).some(v => v != null) || Object.values(x.lead_days).some(r => r.min != null || r.max != null)
 const numOrNull = (v: string) => v.trim() === '' || !Number.isFinite(Number(v)) || Number(v) < 0 ? null : Number(v)
+const packingFields = ['pcs_per_carton','carton_w_cm','carton_h_cm','carton_d_cm','gross_weight_kg'] as const
+
+function canCopyPacking(previous:RfqResponseProductLine | undefined, current:RfqResponseProductLine) {
+  return !!previous && !!current.variant_id && previous.variant_id===current.variant_id &&
+    previous.product_id===current.product_id && previous.quantity !== current.quantity &&
+    packingFields.every(k=>Number(previous[k])>0 && current[k]==null)
+}
 
 interface MaskedVariant {
   id: string
@@ -84,24 +88,46 @@ export function RfqResponseForm({
   const [extras, setExtras] = useState<RfqResponseExtras>(emptyExtras)
   const draftKey = `bao-rfq-draft:${token}`
   const [draftSavedAt, setDraftSavedAt] = useState<string | null>(null)
+  const [dirty,setDirty] = useState(false)
+  const [showExtras,setShowExtras] = useState(false)
+  const markChanged = () => { setDraftSavedAt(null); setDirty(true) }
+  useEffect(()=>{
+    if (!dirty || submitted) return
+    function warn(e:BeforeUnloadEvent) { e.preventDefault(); e.returnValue=true }
+    window.addEventListener('beforeunload',warn)
+    return ()=>window.removeEventListener('beforeunload',warn)
+  },[dirty,submitted])
+  function copyPacking(index:number) {
+    const previous=lines[index-1]
+    if (!canCopyPacking(previous,lines[index])) return
+    const values=Object.fromEntries(packingFields.map(k=>[k,previous[k]]))
+    setLines(old=>old.map((line,i)=>i===index?{...line,...values}:line))
+    markChanged()
+  }
   // 途中保存の読み込み（依頼の行数が同じときだけ戻す）
   useEffect(() => {
     try {
       const raw = window.localStorage.getItem(draftKey)
       if (!raw) return
       const d = JSON.parse(raw)
-      if (!Array.isArray(d.lines) || d.lines.length !== initLines.length || d.lines.some((l: RfqResponseProductLine, i: number) => l.product_id !== initLines[i].product_id || (l.variant_id || null) !== (initLines[i].variant_id || null) || (l.quantity ?? null) !== (initLines[i].quantity ?? null))) return
+      if (!Array.isArray(d.lines) || d.lines.length !== initLines.length || d.lines.some((l: RfqResponseProductLine, i: number) => l.product_id !== initLines[i].product_id || (l.variant_id || null) !== (initLines[i].variant_id || null) || (l.quantity ?? null) !== (initLines[i].quantity ?? null))) {
+        setError('The draft does not match these specifications. / 草稿与本次规格不符，请重新核对。')
+        return
+      }
+      if (d.extras) {
+        setShowExtras(extrasFilled(d.extras))
+        setExtras(d.extras)
+      }
       setLines(d.lines); setFactoryEmail(d.factoryEmail || ''); setPaymentTerms(d.paymentTerms || ''); setGeneralNotes(d.generalNotes || '')
-      if (d.extras) setExtras(d.extras)
       setDraftSavedAt(d.savedAt || null)
-    } catch { /* 途中保存が読めないときは空のフォームから始める */ }
+    } catch { setError('Could not load the draft on this device. / 无法读取此设备上的草稿。') }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draftKey])
   const saveDraft = () => {
     try {
       const savedAt = new Date().toLocaleString()
       window.localStorage.setItem(draftKey, JSON.stringify({ lines, factoryEmail, paymentTerms, generalNotes, extras, savedAt }))
-      setDraftSavedAt(savedAt); setError(null)
+      setDraftSavedAt(savedAt); setDirty(false); setError(null)
     } catch { setError('Could not save the draft on this device. / 无法在此设备保存草稿。') }
   }
 
@@ -140,8 +166,8 @@ export function RfqResponseForm({
   let cursor = 0
 
   return (
-    <form onSubmit={handleSubmit} className="space-y-5">
-      {error && <ExternalFormError message={error} />}
+    <form onSubmit={handleSubmit} onChange={markChanged} className="rfq-reply space-y-4">
+      {error && <p role="alert" className="stock-diff">{error}</p>}
       {!ready && <p role="status" className="text-[12px] text-[#84787D]">Preparing the reply form… / 正在准备报价表…</p>}
       <fieldset disabled={!ready || pending} className="space-y-5">
 
@@ -202,6 +228,10 @@ export function RfqResponseForm({
                             {v.print_color_count && <span>· print {v.print_color_count}</span>}
                             {[v.print_method, v.processing, v.color_description, v.pantone_colors].filter(Boolean).map((value, i) => <span key={i}>{value}</span>)}
                           </div>
+                          {schemaVersion===2 && canCopyPacking(lines[idx-1],lines[idx]) &&
+                            <button type="button" className="rfq-copy" onClick={()=>copyPacking(idx)}>
+                              Copy packing only / 仅复制上一档的装箱信息
+                            </button>}
                           <ProductLineInputs
                             line={lines[idx]}
                             onChange={(k, val) => updateLine(idx, k, val)}
@@ -218,7 +248,8 @@ export function RfqResponseForm({
       </Section>
 
       {/* 全体補足 */}
-      <Section titleEn="Extra costs, freight and lead time (optional)" titleCn="其他费用、运费和交期（选填）">
+      <details className="rfq-extras" open={showExtras} onToggle={e=>setShowExtras(e.currentTarget.open)}>
+        <summary>Extra costs, freight and lead time (optional) / 其他费用、运费和交期（选填）{extrasFilled(extras) && <b> · Entered / 已填写</b>}</summary>
         <div className="space-y-4">
           <div>
             <p className="mb-1 text-[11px] font-bold">Extra costs USD / 其他费用（美金）</p>
@@ -255,7 +286,7 @@ export function RfqResponseForm({
             </div>
           </div>
         </div>
-      </Section>
+      </details>
 
       <Section titleEn="General terms" titleCn="整体条款">
         <Field labelEn="Payment terms" labelCn="付款条件">
@@ -277,16 +308,17 @@ export function RfqResponseForm({
         </Field>
       </Section>
 
+      {error && <p className="stock-diff">{error}</p>}
       <div className="flex flex-wrap items-center gap-3">
         <button type="button" onClick={saveDraft} className="min-h-[44px] rounded-full border border-[#E2E1DA] bg-white px-4 text-[13px] font-bold">Save draft / 保存草稿</button>
         {draftSavedAt && <span role="status" className="text-[11px] text-[#84787D]">Draft saved on this device / 草稿已保存在此设备: {draftSavedAt}</span>}
+        {dirty && <span role="status" className="text-[12px] text-[#84787D]">Unsaved changes / 更改尚未保存</span>}
       </div>
 
       <button
         type="submit"
         disabled={pending}
-        className="w-full py-3 rounded-full font-medium text-[14px] disabled:opacity-50"
-        style={{ background: pending ? '#EFEFEA' : '#E9F056', color: pending ? '#AEB8A0' : '#666C14' }}
+        className="w-full py-3 bg-[#E9F056] text-[#666C14] rounded-full font-medium text-[14px] disabled:opacity-50"
       >
         {pending ? 'Submitting… / 提交中…' : 'Submit quotation / 提交报价'}
       </button>

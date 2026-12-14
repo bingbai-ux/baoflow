@@ -33,11 +33,35 @@ export async function getDealShipment(dealId: string): Promise<DealShipment> {
   }
 }
 
-export async function saveShipment(dealId: string, action: 'completion' | 'destination' | 'request' | 'packed', payload: Record<string, unknown> = {}): Promise<{ error: string | null }> {
+type Destination = Pick<DealShipment, 'shipTo' | 'cartonCount' | 'inspectionDays' | 'requestedAt' | 'packedAt'>
+
+// 別の画面で先に住所や箱数が修正されていたら、古いラベルを見たまま記録を進めない。
+async function checkDestination(dealId: string, expected: Destination) {
+  let latest: DealShipment
+  try {
+    latest = await getDealShipment(dealId)
+  } catch {
+    return '最新の発送内容を取得できません。再読み込みしてください。'
+  }
+  if (latest.shippedOn) return 'すでに発送済みです。再読み込みして発送記録を確認してください。'
+  if (!expected?.shipTo || latest.cartonCount !== expected.cartonCount || latest.inspectionDays !== expected.inspectionDays ||
+      latest.requestedAt !== expected.requestedAt || latest.packedAt !== expected.packedAt ||
+      latest.shipTo.name !== expected.shipTo.name || latest.shipTo.address !== expected.shipTo.address ||
+      latest.shipTo.postalCode !== expected.shipTo.postalCode || latest.shipTo.phone !== expected.shipTo.phone) {
+    return '発送内容が変更されました。再読み込みして届け先・箱数・ラベルを確認してください。'
+  }
+  return null
+}
+
+export async function saveShipment(dealId: string, action: 'completion' | 'destination' | 'request' | 'packed', payload: Record<string, unknown>, expected: Destination): Promise<{ error: string | null }> {
   if (!UUID.test(dealId || '')) return { error: '案件が見つかりません' }
   const supabase = await createClient()
   const accessError = await requireSalesAccess(supabase)
   if (accessError) return { error: accessError }
+  if (action !== 'completion') {
+    const mismatch = await checkDestination(dealId, expected)
+    if (mismatch) return { error: mismatch }
+  }
   const { data, error } = await supabase.rpc('save_deal_shipment', { p_deal_id: dealId, p_action: action, p_payload: payload })
   if (error || !data?.success) return { error: error?.message || '記録できませんでした' }
   revalidatePath(`/deals/${dealId}`); revalidatePath('/deals')
@@ -48,11 +72,13 @@ export async function saveShipment(dealId: string, action: 'completion' | 'desti
  * 発送完了を記録し、顧客へ追跡番号をメールで知らせる。
  * メールの設定や宛先が無いときは送らず、その旨を返す（発送完了の記録は残る）。
  */
-export async function recordShipped(dealId: string, input: { carrier: string; trackingNumber: string; trackingUrl: string; shippedOn: string }): Promise<{ error: string | null; notice: string | null }> {
+export async function recordShipped(dealId: string, input: { carrier: string; trackingNumber: string; trackingUrl: string; shippedOn: string }, expected: Destination): Promise<{ error: string | null; notice: string | null }> {
   if (!UUID.test(dealId || '')) return { error: '案件が見つかりません', notice: null }
   const supabase = await createClient()
   const accessError = await requireSalesAccess(supabase)
   if (accessError) return { error: accessError, notice: null }
+  const mismatch = await checkDestination(dealId, expected)
+  if (mismatch) return { error: mismatch, notice: null }
   const { data, error } = await supabase.rpc('save_deal_shipment', { p_deal_id: dealId, p_action: 'shipped', p_payload: { carrier: input.carrier, tracking_number: input.trackingNumber, tracking_url: input.trackingUrl, shipped_on: input.shippedOn } })
   if (error || !data?.success) return { error: error?.message || '記録できませんでした', notice: null }
   revalidatePath(`/deals/${dealId}`); revalidatePath('/deals')

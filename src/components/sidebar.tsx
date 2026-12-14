@@ -2,119 +2,87 @@
 
 import { usePathname, useSearchParams } from 'next/navigation'
 import Link from 'next/link'
-import { useEffect, useState } from 'react'
-import { createClient } from '@/lib/supabase/client'
 import { useUi } from '@/components/ui/ui-store'
+import {
+  Boxes, Building2, CalendarClock, CheckCheck, CircleAlert, Factory, FileText, FolderOpen,
+  Home, Inbox, Layers, Menu, Package, PackageCheck, Plus, Settings, ShoppingBag, Truck, Users,
+  Archive, ChartColumn, Contact, Send, SlidersHorizontal, Sparkles, Table2, UserRoundCheck, type LucideIcon,
+} from 'lucide-react'
+import { WorkDialog } from '@/components/ui/work-dialog'
 
-// F&C Design System: Cassis面のサイドバー(2層構造の濃い面)。
-// 選択中だけ Wasabi。アイコンではなく語で示す。
-interface NavItem {
-  k: string
-  label: string
-  href: string
-  match: (path: string, tab: string | null) => boolean
-}
-
-// 再設計 工程1: ナビは「案件・取引先・工場」+ 設定だけ。
-// ダッシュボード・在庫・売上分析・帳票の各ページは残してあり、URLを直接開けば使える。
-const NAV: NavItem[] = [
-  { k: 'deals', label: '案件', href: '/deals', match: (p) => p.startsWith('/deals') || p.startsWith('/archive') },
-  { k: 'clients', label: '取引先', href: '/clients', match: (p) => p.startsWith('/clients') },
-  { k: 'factories', label: '工場', href: '/master?tab=factories', match: (p) => p.startsWith('/master') },
+type Item = [string, string, LucideIcon]
+const primary: Item[] = [
+  ['ホーム', '/', Home], ['案件', '/deals', Layers], ['取引先', '/clients', Users],
+  ['工場', '/master?tab=factories', Factory], ['帳票', '/docs', FileText],
+  ['在庫', '/inventory', Boxes], ['分析', '/analytics', ChartColumn], ['設定', '/settings', Settings],
+]
+const work: Item[] = [
+  ['進行中', '/deals', Inbox], ['自分の要対応', '/deals?scope=todo', UserRoundCheck],
+  ['納期超過', '/deals?scope=late', CircleAlert], ['7日以内の納期', '/deals?scope=soon', CalendarClock],
+  ['完了', '/deals?scope=done', CheckCheck], ['すべての案件', '/deals?scope=all', FolderOpen],
+]
+const partners: Item[] = [
+  ['取引先一覧', '/clients', Users], ['工場一覧', '/master?tab=factories', Factory],
+  ['配送業者', '/master?tab=logistics', Truck], ['スタッフ', '/master?tab=staff', Contact],
+]
+const setup: Item[] = [
+  ['基本設定', '/settings', SlidersHorizontal], ['発行元の会社', '/settings/companies', Building2],
+  ['商品マスター', '/settings/product-master', Package], ['AIの使い分け', '/settings/ai', Sparkles],
+]
+const library: Item[] = [
+  ['帳票管理', '/docs', FileText], ['在庫管理', '/inventory', Boxes],
+  ['入庫予定', '/inventory?tab=inbound', PackageCheck], ['出荷依頼', '/inventory?tab=requests', Send],
+  ['売上分析', '/analytics', ChartColumn], ['アーカイブ', '/archive', Archive],
+]
+const extras: Item[] = [['商品グリッド', '/deals?view=grid', Table2], ['商品マスター', '/settings/product-master', ShoppingBag], ['アーカイブ', '/archive', Archive]]
+const exchanges: Item[] = [
+  ['顧客待ち', '/deals?scope=client', Contact], ['工場待ち', '/deals?scope=factory', Factory],
+  ['配送確認', '/deals?scope=carrier', Truck], ['倉庫入庫', '/inventory?tab=inbound', PackageCheck],
+  ['出荷依頼', '/inventory?tab=requests', Send],
 ]
 
-interface UserProfile {
-  display_name: string | null
-  email: string | null
-}
-
 export function Sidebar() {
-  const { sidebarCollapsed } = useUi()
-  const pathname = usePathname()
-  const searchParams = useSearchParams()
-  const tab = searchParams.get('tab')
-  const [user, setUser] = useState<UserProfile | null>(null)
-
-  useEffect(() => {
-    const supabase = createClient()
-    supabase.auth.getUser().then(({ data: { user: u } }) => {
-      if (!u) return
-      supabase
-        .from('profiles')
-        .select('display_name, email')
-        .eq('id', u.id)
-        .single()
-        .then(({ data }) => {
-          setUser(
-            data || {
-              display_name: u.email?.split('@')[0] || 'User',
-              email: u.email || null,
-            }
-          )
-        })
-    })
-  }, [])
-
-  const initial = (user?.display_name || user?.email || 'U').trim().charAt(0)
-
-  const itemCls = (active: boolean) =>
-    `flex min-h-[44px] items-center rounded-[12px] px-3 py-[9px] text-[12.5px] no-underline transition-colors duration-150 ${
-      active
-        ? 'bg-[#E9F056] text-[#666C14] font-extrabold'
-        : 'text-[#C9A2B8] font-medium hover:bg-white/5'
-    }`
-
-  return (
-    <>
-    <aside className={(sidebarCollapsed ? 'hidden' : 'hidden lg:flex') + ' fixed left-0 top-0 h-screen w-[236px] bg-[#351E28] flex-col px-3 pt-5 pb-4 z-50'}>
-      {/* ブランドピル(実ロゴ) */}
-      <span className="self-start inline-flex items-center gap-1.5 whitespace-nowrap bg-[#FBFAF6] leading-none px-3.5 py-1.5 rounded-full">
-        {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img src="/bao-logo.png" alt="(bao)" className="h-[16px] w-auto" />
-        <span className="text-[12px] font-extrabold font-display text-[#583F25] tracking-[.04em]">flow</span>
-      </span>
-
-      <div className="mt-4 px-2 flex items-center justify-between gap-2">
-        <span className="text-[13px] font-extrabold text-[#C9A2B8] leading-none">受発注管理</span>
-        <span className="text-[10.5px] font-bold text-[#9C8290] leading-none">BAO</span>
-      </div>
-
-      {/* ナビ(語で示す。選択中だけ Wasabi) */}
-      <nav className="mt-2 flex flex-col gap-0.5 overflow-auto min-h-0">
-        {NAV.map((item) => (
-          <Link key={item.k} href={item.href} aria-current={item.match(pathname, tab) ? "page" : undefined} className={itemCls(item.match(pathname, tab))}>
-            {item.label}
-          </Link>
-        ))}
-      </nav>
-
-      <div className="flex-1" />
-
-      {/* 設定 + 本人表示 */}
-      <div className="pt-3 border-t border-[#9C8290] flex flex-col gap-2">
-        <Link href="/settings" className={itemCls(pathname.startsWith('/settings'))}>
-          設定
-        </Link>
-        <div className="flex items-center gap-2 px-2 py-1" title={user?.display_name || user?.email || ''}>
-          {/* 顔アイコンは Cool Blue(D78) */}
-          <span className="w-7 h-7 rounded-full bg-[#D7EFFF] text-[#33566F] flex items-center justify-center text-[11px] font-bold flex-shrink-0">
-            {initial}
-          </span>
-          <span className="min-w-0 truncate text-[11.5px] text-[#C9A2B8]">
-            {user?.display_name || user?.email || ''}
-          </span>
-        </div>
-      </div>
+  const path = usePathname()
+  const params = useSearchParams()
+  const { drawer,setDrawer } = useUi()
+  const current = path === '/archive' ? '/deals' : '/' + path.split('/')[1]
+  const title = current === '/' || current === '/deals' ? '案件管理' : current === '/settings' ? '設定' :
+    ['/master','/clients'].includes(current) ? '取引先・工場' : '帳票・在庫'
+  const groups: [string,Item[]][] = title === '案件管理'
+    ? [['',work], ['受け渡し',exchanges], ['資料',extras]]
+    : title === '設定' ? [['',setup], ['メンバー・取引先',partners]]
+    : title === '取引先・工場' ? [['',partners], ['登録・設定',setup]] : [['',library], ['案件',work.slice(0,4)]]
+  const selected = (href: string) => {
+    const [route, search] = href.split('?')
+    if (route !== path) return false
+    const query = new URLSearchParams(search)
+    if (path === '/deals') {
+      const field = params.has('view') ? 'view' : params.has('stage') ? 'stage' : 'scope'
+      if (field === 'scope' && !query.has('stage') && !query.has('view')) return (params.get(field) || 'active') === (query.get(field) || 'active')
+      return !!query.get(field) && params.get(field) === query.get(field)
+    }
+    return query.get('tab') === params.get('tab')
+  }
+  function items(list: Item[], rail = false) {
+    return list.map(([label,href,Icon]) => <Link key={href} href={href} prefetch={false} title={label}
+      onClick={() => setDrawer(false)} aria-current={(rail ? current === href.split('?')[0] : selected(href)) ? 'page' : undefined}>
+      <Icon size={rail ? 20 : 16} strokeWidth={1.75} aria-hidden="true"/><span>{label}</span>
+    </Link>)
+  }
+  const links = (mobile = false) => <div className="work-shortcuts">
+    {mobile && <div>{items([['新規案件','/deals/new',Plus],...primary])}</div>}
+    {groups.map(([heading, list]) => <div key={heading}>{heading && <h3>{heading}</h3>}{items(list)}</div>)}
+  </div>
+  return <>
+    <nav aria-label="メインメニュー" className="work-rail">{items(primary,true)}</nav>
+    <aside className="work-side">
+      <header><strong>{title}</strong><Link href="/deals/new" title="新規案件" aria-label="新規案件"><Plus size={17}/></Link></header>
+      {links()}
     </aside>
-    <details key={pathname} className="lg:hidden flex-shrink-0 bg-[#351E28] px-4 text-[#C9A2B8]">
-      <summary className="min-h-[48px] flex items-center justify-between cursor-pointer font-bold text-[14px] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#E9F056]">
-        <span>BAO flow</span><span>メニューを開く / 閉じる</span>
-      </summary>
-      <nav aria-label="メインメニュー" className="grid grid-cols-2 gap-1 pb-3">
-        {NAV.map((item) => <Link key={item.k} href={item.href} aria-current={item.match(pathname, tab) ? 'page' : undefined} className={itemCls(item.match(pathname, tab))}>{item.label}</Link>)}
-        <Link href="/settings" aria-current={pathname.startsWith('/settings') ? 'page' : undefined} className={itemCls(pathname.startsWith('/settings'))}>設定</Link>
-      </nav>
-    </details>
-    </>
-  )
+    <nav className="work-dock" aria-label="スマホメニュー">
+      {items(primary.slice(0,4),true)}
+      <button type="button" onClick={() => setDrawer(true)} aria-expanded={drawer}><Menu size={20}/>その他</button>
+    </nav>
+    {drawer && <WorkDialog title="メニュー" side close={() => setDrawer(false)}>{links(true)}</WorkDialog>}
+  </>
 }

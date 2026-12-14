@@ -2,12 +2,14 @@
 
 // 再設計 工程7: サンプル製造（必要な案件だけ）と本製造。完成まであと何日か・到着目安を常に出す。
 
+import { copyLink } from '@/lib/process/copy-link'
 import { useState, useTransition } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { saveProduction, type DealProduction, type ProductionAction, type SampleRound } from '@/lib/actions/deal-production'
 import { deleteDesignImage } from '@/lib/actions/designs'
 import { uploadProcessFiles } from '@/lib/process/upload'
+import { WorkDialog } from '@/components/ui/work-dialog'
 import { useUi } from '@/components/ui/ui-store'
 
 export interface ProductionFile { id: string; category: string; name: string; url: string; sizeBytes: number | null; createdAt: string }
@@ -40,16 +42,21 @@ export function ProductionPanel({ dealId, production, files, sampleRequired, int
   const [ask, setAsk] = useState<'approve' | 'revise' | 'finish' | null>(null)
   const [feedback, setFeedback] = useState('')
   const [editing, setEditing] = useState(false)
+  const [comparing, setComparing] = useState(false)
 
   const { rounds } = production
   const current = rounds.length ? rounds[rounds.length - 1] : null
+  const previous = rounds.at(-2)
   const open = current && !current.result ? current : null
   const approved = rounds.some(r => r.result === 'approved')
   const started = !!production.startedOn, finished = !!production.finishedAt
   const locked = readOnly || !intakeStarted || finished
   const canStartSample = !started && !open && !approved // サンプル不要の案件でも、希望があれば依頼できる
   const canStartProduction = !started && !open && (!sampleRequired || approved)
-  const transitN = /^\d{1,3}$/.test(transit) ? Number(transit) : null
+  const transitN = /^\d{1,3}$/.test(transit) && Number(transit) <= 365 ? Number(transit) : null
+  const changedDates = !locked && (!started || editing) && (
+    dueOn !== (production.dueOn ?? '') || transit !== String(production.transitDays ?? '') ||
+    startedOn !== (production.startedOn || today))
   const arrival = production.dueOn && production.transitDays != null ? addDays(production.dueOn, production.transitDays) : null
   const left = production.dueOn ? diffDays(today, production.dueOn) : null
   const margin = arrival && desiredDate ? diffDays(arrival, desiredDate) : null // 正: 希望納期より前に着く
@@ -79,7 +86,7 @@ export function ProductionPanel({ dealId, production, files, sampleRequired, int
             <li key={f.id} className="flex flex-wrap items-center gap-x-2 text-[12.5px]">
               <a href={f.url} target="_blank" rel="noreferrer" className="min-w-0 break-all font-bold underline">{f.name}</a>
               <span className="text-[11px] text-[#84787D] tabular-nums">{size(f.sizeBytes)}</span>
-              <button type="button" className={link} onClick={() => navigator.clipboard?.writeText(f.url).then(() => toast('リンクをコピーしました'))}>リンクをコピー</button>
+              <button type="button" className={link} onClick={() => copyLink(f.url, toast)}>リンクをコピー</button>
               {editable && !locked && <button type="button" disabled={pending} aria-label={`${f.name} を削除`} className={link + ' text-[#B03616]'} onClick={() => remove(f)}>削除</button>}
             </li>
           ))}
@@ -95,15 +102,31 @@ export function ProductionPanel({ dealId, production, files, sampleRequired, int
     : <span className={pill + ' bg-[#FFD8C2] text-[#B03616]'}>{!r.completedAt ? `工場で製作中${r.expectedOn ? `（完成予定 ${ymd(r.expectedOn)}）` : ''}` : !r.sharedAt ? '顧客へ渡す前' : '顧客の返事待ち'}</span>
 
   return (
-    <section aria-label="サンプルと本製造" className="space-y-3">
+    <section aria-label="サンプルと本製造" className="space-y-3"
+      data-case-unsaved={!!(changedDates || (canStartSample && expectedOn) || (ask === 'revise' && feedback.trim()) || uploading) || undefined}>
       {!intakeStarted && <p className="rounded-[16px] border border-[#E2E1DA] bg-[#FBFAF6] p-3 text-[12.5px]">入稿と前払いを済ませて「製作開始へ進む」を押すと始められます<Link href={`/deals/${dealId}?step=9`} className="ml-2 underline">入稿を開く</Link></p>}
       {error && <p role="alert" className="rounded-[16px] border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] p-3 text-[12.5px] text-[#B03616] break-words">{error}</p>}
 
       <div className="rounded-[16px] border border-[#E2E1DA] bg-white p-4">
         <h3 className="flex flex-wrap items-center gap-2 text-[15px] font-bold"><span className="tabular-nums text-[#84787D]">1</span>サンプル
           {approved ? <span className={pill + ' bg-[#D7EFFF] text-[#33566F]'}>承認済み</span> : open ? null : sampleRequired ? <span className={pill + ' bg-[#FFD8C2] text-[#B03616]'}>必要</span> : <span className={pill + ' border border-[#E2E1DA] bg-[#EFEFEA] text-[#351E28]'}>なし</span>}</h3>
+        {previous && current && <div className="review-instruction">
+          <div><strong>第{previous.round}回の修正指示</strong>
+            <p>{previous.feedback || '修正内容の記録がありません'}</p>
+            {files.filter(f => f.category === `sample_fix_r${previous.round}`).map(f =>
+              <a key={f.id} href={f.url} target="_blank" rel="noreferrer">{f.name} ↗</a>)}
+          </div>
+          <button type="button" className={ghost} onClick={() => setComparing(true)}>前回と今回を比較</button>
+          {comparing && <WorkDialog title="サンプルの比較" close={() => setComparing(false)}>
+            <div className="sample-compare">
+              <p>確認する修正点　{previous.feedback || '記録なし'}</p>
+              {[previous,current].map(r => <ReviewPhoto key={r.id} round={r}
+                files={files.filter(f => f.category === `sample_r${r.round}`)}/>)}
+            </div>
+          </WorkDialog>}
+        </div>}
         <ol aria-label="サンプルの回" className="mt-2 space-y-2">
-          {rounds.map(r => (
+          {rounds.slice(-1).map(r => (
             <li key={r.id} className="rounded-[12px] border border-[#E2E1DA] p-3">
               <p className="flex flex-wrap items-center gap-2 text-[13px] font-bold">第{r.round}回 {roundBadge(r)}</p>
               {r.feedback && <p className="mt-1 break-words text-[12.5px]"><span className="text-[#84787D]">修正の内容: </span>{r.feedback}</p>}
@@ -120,6 +143,17 @@ export function ProductionPanel({ dealId, production, files, sampleRequired, int
             </li>
           ))}
         </ol>
+        {previous && <details className="past-samples">
+          <summary>過去のサンプルと修正履歴（{rounds.length-1}件）</summary>
+          {rounds.slice(0,-1).reverse().map(r =>
+            <div key={r.id}>
+              <strong>第{r.round}回 </strong>{roundBadge(r)}
+              {r.feedback && <p>{r.feedback}</p>}
+              {fileList(`sample_r${r.round}`, `第${r.round}回の写真・動画`,false)}
+              {files.some(f => f.category === `sample_fix_r${r.round}`) &&
+                fileList(`sample_fix_r${r.round}`, `第${r.round}回の修正データ`,false)}
+            </div>)}
+        </details>}
         {!locked && canStartSample && (
           <div className="mt-2 flex flex-wrap items-end justify-end gap-2">
             <label className="text-[11px] text-[#84787D]">サンプルの完成予定日<br /><input type="date" value={expectedOn} min={today} onChange={e => setExpectedOn(e.target.value)} className={field} /></label>
@@ -144,9 +178,13 @@ export function ProductionPanel({ dealId, production, files, sampleRequired, int
           <div className="mt-3 flex flex-wrap items-end justify-end gap-2">
             {!started && <label className="text-[11px] text-[#84787D]">開始日<br /><input type="date" value={startedOn} onChange={e => setStartedOn(e.target.value)} className={field} /></label>}
             <label className="text-[11px] text-[#84787D]">完成予定日<br /><input type="date" value={dueOn} min={started ? production.startedOn! : startedOn} onChange={e => setDueOn(e.target.value)} className={field} /></label>
-            <label className="text-[11px] text-[#84787D]">完成から到着までの日数<br /><input inputMode="numeric" value={transit} onChange={e => setTransit(e.target.value.replace(/\D/g, '').slice(0, 3))} className={field + ' w-[96px] text-right'} /></label>
+            <label className="text-[11px] text-[#84787D]">完成から到着までの日数<br /><input inputMode="numeric" value={transit} onChange={e => setTransit(e.target.value)} className={field + ' w-[96px] text-right'} /></label>
+            {transit && transitN == null && <p role="alert" className="stock-diff">輸送日数は0〜365の整数で入力してください。</p>}
+            {dueOn && dueOn < startedOn && <p role="alert" className="stock-diff">完成予定日は開始日以降にしてください。</p>}
             {started
-              ? <><button type="button" className={ghost} onClick={() => setEditing(false)}>やめる</button><button type="button" disabled={pending || !dueOn || transitN == null} className={dark} onClick={() => run('production_update', { due_on: dueOn, transit_days: transitN }, '予定を変更しました', () => setEditing(false))}>予定を変更する</button></>
+              ? <><button type="button" className={ghost} onClick={() => {
+                setDueOn(production.dueOn || '');setTransit(String(production.transitDays ?? ''));setEditing(false)
+              }}>やめる</button><button type="button" disabled={pending || !dueOn || dueOn < startedOn || transitN == null} className={dark} onClick={() => run('production_update', { due_on: dueOn, transit_days: transitN }, '予定を変更しました', () => setEditing(false))}>予定を変更する</button></>
               : <button type="button" disabled={pending || !canStartProduction || !startedOn || !dueOn || transitN == null || dueOn < startedOn} className={dark} onClick={() => run('production_start', { started_on: startedOn, due_on: dueOn, transit_days: transitN }, '本製造を開始しました')}>本製造を開始</button>}
           </div>
         )}
@@ -176,4 +214,23 @@ export function ProductionPanel({ dealId, production, files, sampleRequired, int
       )}
     </section>
   )
+}
+
+// 比較を開いた時だけ画像を読む。動画・製版用データは原本を開いて確認する。
+function ReviewPhoto({round,files}:{round:SampleRound; files:ProductionFile[]}) {
+  const images = files.filter(f => /\.(jpe?g|png|webp|gif)$/i.test(f.name))
+  const [selected,setSelected] = useState(images[0]?.id)
+  const [failed,setFailed] = useState<string | null>(null)
+  const photo = images.find(f => f.id === selected)
+  return <section aria-label={`第${round.round}回の比較資料`}>
+    <h3>第{round.round}回　{round.result === 'approved' ? '承認' : round.result === 'revise' ? '修正' : '確認中'}</h3>
+    {images.length > 1 && <select aria-label={`第${round.round}回の写真`} value={selected} onChange={e => setSelected(e.target.value)}>
+      {images.map(f => <option key={f.id} value={f.id}>{f.name}</option>)}
+    </select>}
+    {photo && failed !== photo.id ?
+      // eslint-disable-next-line @next/next/no-img-element
+      <img key={photo.id} src={photo.url} alt={`第${round.round}回　${photo.name}`} onError={() => setFailed(photo.id)} referrerPolicy="no-referrer"/>
+      : <p role="status">{!files.length ? '写真・動画は未登録です。' : photo ? '写真を読み込めません。原本を開いて確認してください。' : '以下の原本を開いて確認してください。'}</p>}
+    {files.map(f => <a key={f.id} target="_blank" rel="noreferrer" href={f.url}>{f.name} ↗</a>)}
+  </section>
 }

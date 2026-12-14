@@ -1,4 +1,6 @@
 import { createClient } from '@/lib/supabase/server'
+import Link from 'next/link'
+import { Building2, Package, Sparkles, ChevronRight } from 'lucide-react'
 import { redirect } from 'next/navigation'
 import { getSettings } from '@/lib/actions/settings'
 import { listExternalForms } from '@/lib/actions/external-forms'
@@ -23,15 +25,16 @@ export default async function SettingsPage() {
     listExternalForms(),
   ])
 
+  if (!settings) throw new Error('基本設定を読み込めません。再読込してください。')
   const initial = {
-    default_exchange_rate: Number(settings?.default_exchange_rate) || 155,
-    default_tax_rate: Number(settings?.default_tax_rate) || 10,
-    default_cost_ratio: Number(settings?.default_cost_ratio) || 0.55,
+    default_exchange_rate: settings.default_exchange_rate,
+    default_tax_rate: settings.default_tax_rate,
+    default_cost_ratio: settings.default_cost_ratio,
     default_china_freight_rate_yuan_per_kg:
-      Number(settings?.default_china_freight_rate_yuan_per_kg) || 7.0,
-    default_yuan_to_usd_rate: Number(settings?.default_yuan_to_usd_rate) || 7.2,
+      settings.default_china_freight_rate_yuan_per_kg,
+    default_yuan_to_usd_rate: settings.default_yuan_to_usd_rate,
     default_pantone_color_fee_yuan:
-      Number(settings?.default_pantone_color_fee_yuan) || 11775,
+      settings.default_pantone_color_fee_yuan,
     company_info_phase1: settings?.company_info_phase1 || null,
     bank_accounts_phase1: settings?.bank_accounts_phase1 || null,
     default_shipping_address: settings?.default_shipping_address || null,
@@ -51,20 +54,11 @@ export default async function SettingsPage() {
         </p>
       </div>
 
-      <a href="/settings/companies" className="mb-4 flex min-h-[44px] flex-wrap items-center justify-between gap-2 rounded-[16px] border border-[#E2E1DA] bg-white p-4 no-underline hover:bg-[#FBFAF6]">
-        <span><span className="block text-[15px] font-bold text-[#351E28]">発行元の会社</span></span>
-        <span className="rounded-full bg-[#351E28] px-4 py-2 text-[12px] font-bold text-[#C9A2B8]">発行元の会社を開く</span>
-      </a>
-
-      <a href="/settings/ai" className="mb-4 flex min-h-[44px] flex-wrap items-center justify-between gap-2 rounded-[16px] border border-[#E2E1DA] bg-white p-4 no-underline hover:bg-[#FBFAF6]">
-        <span><span className="block text-[15px] font-bold text-[#351E28]">AIの使い分け</span></span>
-        <span className="rounded-full bg-[#351E28] px-4 py-2 text-[12px] font-bold text-[#C9A2B8]">AIの使い分けを開く</span>
-      </a>
-
-      <a href="/settings/product-master" className="mb-4 flex min-h-[44px] flex-wrap items-center justify-between gap-2 rounded-[16px] border border-[#E2E1DA] bg-white p-4 no-underline hover:bg-[#FBFAF6]">
-        <span><span className="block text-[15px] font-bold text-[#351E28]">商品マスター</span></span>
-        <span className="rounded-full bg-[#351E28] px-4 py-2 text-[12px] font-bold text-[#C9A2B8]">商品マスターを開く</span>
-      </a>
+      <div className="setup-links">
+        <Link href="/settings/companies"><Building2/><span>発行元の会社<small>請求書の名義・口座・印影</small></span><ChevronRight/></Link>
+        <Link href="/settings/product-master"><Package/><span>商品マスター<small>選択肢・カタログ取込</small></span><ChevronRight/></Link>
+        <Link href="/settings/ai"><Sparkles/><span>AIの使い分け<small>返信の下書き・読み取り</small></span><ChevronRight/></Link>
+      </div>
 
       <SettingsForm
         initial={initial}

@@ -45,36 +45,18 @@ export function DaysLeftBadge({ value }: { value: DaysLeft }) {
   return <span className={'inline-block whitespace-nowrap rounded-full px-2 py-[3px] text-[11px] font-bold tabular-nums ' + cls}>{value.text}</span>
 }
 
-/**
- * 案件画面の工程バー（この画面で唯一の進み具合表示）。
- * 色 = 進み具合（過去 Cool Blue / 現在 Wasabi / 未来 Line）、枠 = いま表示している工程。
- * onSelect を渡すと各工程がボタンになり、押すとその工程の作業欄へ切り替わる。
- */
 export function ProcessBar({ stage, selected, onSelect }: { stage: number; selected?: number; onSelect?: (stage: number) => void }) {
   const current = clampStage(stage)
   return (
-    <ol aria-label="工程の進み具合" className="grid grid-cols-9 gap-1">
-      {PROCESS_STAGES.map(s => {
-        const state = s.n < current ? 'past' : s.n === current ? 'now' : 'future'
-        const viewing = selected === s.n
-        const inner = (
-          <>
-            <span className={'block h-[6px] rounded-full ' + (state === 'past' ? 'bg-[#D7EFFF]' : state === 'now' ? 'bg-[#E9F056]' : 'bg-[#E2E1DA]')} />
-            <span className={'mt-1 block truncate text-[11px] ' + (viewing || state === 'now' ? 'font-extrabold text-[#351E28]' : state === 'past' ? 'text-[#351E28]' : 'text-[#84787D]')}>
-              <span className="tabular-nums">{s.n}</span> {s.short}
-            </span>
-            <span className="sr-only">{state === 'past' ? '完了' : state === 'now' ? '現在の工程' : 'これから'}{viewing ? '・表示中' : ''}</span>
-          </>
-        )
-        return (
-          <li key={s.n} aria-current={state === 'now' ? 'step' : undefined} className="min-w-0">
-            {onSelect
-              ? <button type="button" data-stage={s.n} aria-pressed={viewing} onClick={() => onSelect(s.n)}
-                  className={'block w-full min-h-[44px] rounded-[12px] border px-1 pt-2 text-left hover:bg-[#FBFAF6] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#351E28] ' + (viewing ? 'border-[#351E28]' : 'border-transparent')}>{inner}</button>
-              : inner}
-          </li>
-        )
-      })}
+    <ol aria-label="工程の進み具合" className="work-progress">
+      {PROCESS_STAGES.map(s => (
+        <li key={s.n} aria-current={s.n === current ? 'step' : undefined} data-past={s.n < current}>
+          <button type="button" data-stage={s.n} aria-pressed={selected === s.n} onClick={() => onSelect?.(s.n)}>
+            <span>{s.n}</span> {s.short}
+            <span className="sr-only">{s.n === current ? '現在の工程' : ''}{s.n === selected ? '・表示中' : ''}</span>
+          </button>
+        </li>
+      ))}
     </ol>
   )
 }

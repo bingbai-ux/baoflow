@@ -5,6 +5,7 @@
 // 数量の変更は必ず inventory_transactions への追記で行い(取消は逆仕訳)、
 // 現在庫 quantity_on_hand は DB トリガーが維持する(migration 031)。
 
+import { readPages } from '@/lib/supabase/read-pages'
 import { revalidatePath } from 'next/cache'
 import { createClient } from '@/lib/supabase/server'
 import { inventoryRpcError, isInventoryInteger } from '@/lib/utils/inventory-validation'
@@ -48,16 +49,11 @@ export async function listInventory(): Promise<{
   error: string | null
 }> {
   const supabase = await createClient()
-  const { data, error } = await supabase
+  const { rows, error } = await readPages<InventoryItemRow>((from,to) => supabase
     .from('inventory_items')
-    .select(
-      `*,
-       client:clients(company_name, short_name),
-       deal:deals(deal_code, deal_name)`
-    )
-    .order('updated_at', { ascending: false })
-  if (error) return { items: [], error: error.message }
-  return { items: (data || []) as InventoryItemRow[], error: null }
+    .select('*,client:clients(company_name,short_name),deal:deals(deal_code,deal_name)', {count:'exact'})
+    .order('updated_at', {ascending:false}).order('id').range(from,to).returns<InventoryItemRow[]>())
+  return { items:rows, error }
 }
 
 export interface OutboundHistoryRow {
@@ -77,15 +73,12 @@ export async function listOutboundHistory(): Promise<{
   error: string | null
 }> {
   const supabase = await createClient()
-  const { data, error } = await supabase
+  const { rows, error } = await readPages<OutboundHistoryRow>((from,to) => supabase
     .from('inventory_transactions')
-    .select('id, item_id, quantity_delta, occurred_on, destination, note, created_at, item:inventory_items(item_name, unit, client_id)')
-    .eq('tx_type', 'outbound')
-    .order('occurred_on', { ascending: false })
-    .order('created_at', { ascending: false })
-    .limit(100)
-  if (error) return { txs: [], error: error.message }
-  return { txs: (data || []) as unknown as OutboundHistoryRow[], error: null }
+    .select('id,item_id,quantity_delta,occurred_on,destination,note,created_at,item:inventory_items(item_name,unit,client_id)', {count:'exact'})
+    .eq('tx_type','outbound').order('occurred_on',{ascending:false}).order('created_at',{ascending:false})
+    .order('id').range(from,to).returns<OutboundHistoryRow[]>())
+  return { txs:rows, error }
 }
 
 export async function listItemTransactions(

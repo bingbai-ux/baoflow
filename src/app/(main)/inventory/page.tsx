@@ -1,5 +1,5 @@
 import { createClient } from '@/lib/supabase/server'
-import { redirect } from 'next/navigation'
+import { notFound, redirect } from 'next/navigation'
 import { listInventory, listOutboundHistory } from '@/lib/actions/inventory'
 import { listInboundShipments } from '@/lib/actions/inbound'
 import { listShipmentRequests } from '@/lib/actions/shipment-requests'
@@ -9,7 +9,7 @@ import { InventoryTabs, type InventoryTab } from '@/components/inventory/invento
 // 在庫台帳 / 入庫予定(輸送追跡・検収) / 出荷依頼 / 発送履歴 / 保管料。
 
 interface Props {
-  searchParams: Promise<{ tab?: string; deal?: string }>
+  searchParams: Promise<{ tab?: string; deal?: string; forDeal?: string }>
 }
 
 export default async function InventoryPage({ searchParams }: Props) {
@@ -20,7 +20,9 @@ export default async function InventoryPage({ searchParams }: Props) {
   } = await supabase.auth.getUser()
   if (!user) redirect('/login')
 
-  const [stock, { data: clients, error: clientsError }, { data: deals, error: dealsError }, inb, reqs, out] = await Promise.all([
+  const dealId = params.forDeal || params.deal
+  if (dealId && !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(dealId)) notFound()
+  const [stock, { data: clients, error: clientsError }, { data: deals, error: dealsError }, inb, reqs, out, focus, freight] = await Promise.all([
     listInventory(),
     supabase.from('clients').select('id, company_name, short_name, email, storage_rate_config').order('company_name'),
     supabase
@@ -29,12 +31,15 @@ export default async function InventoryPage({ searchParams }: Props) {
       .is('archived_at', null)
       .order('last_activity_at', { ascending: false })
       .limit(100),
-    listInboundShipments(),
+    listInboundShipments(dealId),
     listShipmentRequests(),
     listOutboundHistory(),
+    dealId ? supabase.from('deals').select('id,deal_code,deal_name,client_id,archived_at,factory_purchase_orders(status)').eq('id',dealId).maybeSingle() : null,
+    dealId ? supabase.from('deal_shipments').select('carrier,tracking_number,shipped_on').eq('deal_id',dealId).maybeSingle() : null,
   ])
 
-  if ([stock.error, clientsError, dealsError, inb.error, reqs.error, out.error].some(Boolean)) throw new Error('Inventory data could not be loaded')
+  if ([stock.error, clientsError, dealsError, inb.error, reqs.error, out.error, focus?.error, freight?.error].some(Boolean)) throw new Error('在庫と入出庫の情報を読み込めませんでした')
+  if (dealId && !focus?.data) notFound()
   const { items } = stock
 
   const valid: InventoryTab[] = ['stock', 'inbound', 'requests', 'shipping', 'fees']
@@ -45,7 +50,10 @@ export default async function InventoryPage({ searchParams }: Props) {
   return (
     <InventoryTabs
       initialTab={initialTab}
-      prefillDealId={params.deal || null}
+      key={dealId || 'all'}
+      focus={focus?.data ? { ...focus.data,
+        carrier: freight?.data?.carrier, tracking_number: freight?.data?.tracking_number,
+        shipped_on: freight?.data?.shipped_on, ordered: focus.data.factory_purchase_orders.some((order:{status:string}) => order.status === 'ordered'), openForm: !!params.deal && !params.forDeal } : null}
       items={items}
       clients={clients || []}
       deals={deals || []}

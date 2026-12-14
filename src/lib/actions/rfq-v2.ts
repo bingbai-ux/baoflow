@@ -17,7 +17,7 @@ export async function getRfqSelectionOptions(dealId: string) {
   if (products.error) throw new Error('商品を取得できませんでした')
   if (!products.data?.length) return []
   const [variants, quotes] = await Promise.all([
-    db.from('deal_product_variants').select('id,product_id,variant_label,width_mm,height_mm,depth_mm,material').in('product_id', products.data.map(p => p.id)).order('variant_order'),
+    db.from('deal_product_variants').select('id,product_id,variant_label,width_mm,height_mm,depth_mm,material').in('product_id', products.data.map(p => p.id)).order('variant_order').order('created_at'),
     db.from('deal_quotes').select('variant_id,quantity').eq('deal_id', dealId),
   ])
   if (variants.error || quotes.error) throw new Error('仕様・数量を取得できませんでした')

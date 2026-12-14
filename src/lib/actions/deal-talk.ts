@@ -58,7 +58,7 @@ async function clientContact(supabase: Awaited<ReturnType<typeof createClient>>,
  * - from 'staff' + send=false: 自分が送った・話した内容の記録だけ
  * - from 'client' / 'factory': 相手から受け取った連絡の記録
  */
-export async function postTalk(dealId: string, input: { from: 'staff' | TalkParty; party: TalkParty; channel: CommChannel; body: string; subject?: string; send?: boolean; factoryId?: string }): Promise<{ error: string | null; row?: DealCommunication }> {
+export async function postTalk(dealId: string, input: { from: 'staff' | TalkParty; party: TalkParty; channel: CommChannel; body: string; subject?: string; send?: boolean; factoryId?: string; recipient?: string; requestId?: string }): Promise<{ error: string | null; row?: DealCommunication }> {
   if (!UUID.test(dealId || '')) return { error: '案件が見つかりません' }
   const body = (input.body || '').trim()
   if (!body) return { error: '本文を入力してください' }
@@ -72,6 +72,7 @@ export async function postTalk(dealId: string, input: { from: 'staff' | TalkPart
   let subject = (input.subject || '').trim().slice(0, 200) || null
   let factoryName: string | null = null
 
+  if (input.send && (input.from !== 'staff' || !UUID.test(input.requestId || ''))) return { error: '送信内容をもう一度確認してください' }
   if (input.from === 'staff' && input.send) {
     if (input.channel !== 'email') return { error: 'メールで送るときは、手段をメールにしてください' }
     if (!process.env.RESEND_API_KEY || !process.env.RFQ_MAIL_FROM) return { error: 'メール送信の設定がありません。管理者に連絡してください。' }
@@ -95,14 +96,15 @@ export async function postTalk(dealId: string, input: { from: 'staff' | TalkPart
       text = `${cn}\n\n(bao) ${issuerName}`
       factoryName = factory.name
     }
+    if (to !== input.recipient) return { error: '宛先が変わりました。画面を更新し、宛先を確認してください。送信していません。' }
     let sent = false
     try {
       const res = await fetch('https://api.resend.com/emails', {
-        method: 'POST', headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json' },
+        method: 'POST', headers: { 'Idempotency-Key': `talk-${dealId}-${input.requestId}`, Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ from: process.env.RFQ_MAIL_FROM, to: [to], subject, text, ...replyToField(dealId, input.party) }),
       })
       if (res.ok) { const out = await res.json(); sent = typeof out.id === 'string' && !!out.id }
-    } catch { /* 下で送れなかった扱いにする */ }
+    } catch { return { error: '送信結果を確認できません。再送前に送信記録を確認してください。' } }
     if (!sent) return { error: 'メールを送れませんでした。宛先を確認して、もう一度お試しください。' }
   }
   const r = await createCommunication(dealId, { channel: input.channel, author_role: input.from === 'staff' ? 'staff' : input.from, subject: factoryName ? `${factoryName} あて${subject ? `「${subject}」` : ''}` : subject ?? (input.from === 'staff' ? `${input.party === 'client' ? '顧客' : '工場'}あて` : null), body })
@@ -126,13 +128,15 @@ export async function draftTalkReply(dealId: string, party: TalkParty, hint: str
   if (deal.error || products.error || talk.error || !deal.data?.[0]) return { error: '案件の内容を読み込めませんでした' }
   const d = deal.data[0]
   const who = (r: string | null) => r === 'client' ? '顧客' : r === 'factory' ? '工場' : 'BAO'
-  // 相手に見せてはいけない内容が混ざらないよう、下書きの相手と BAO のやり取りだけを渡す（顧客あてに工場とのやり取りは渡さない）
-  const history = (talk.data || []).filter(t => t.channel !== 'memo' && (t.author_role === party || t.author_role === 'staff' || t.author_role == null)).reverse()
+  // 既存の送信記録は宛先を特定できない。件名から推測せず、相手からの受信に限定。
+  // 複数工場の受信記録にも工場IDがないため、混ぜて渡さない。
+  const ambiguous = party === 'factory' && (await dealFactories(supabase, dealId)).length > 1
+  const history = (talk.data || []).filter(t => !ambiguous && t.channel !== 'memo' && t.author_role === party).reverse()
     .map(t => `[${String(t.occurred_at).slice(0, 10)} ${who(t.author_role)}${t.subject ? `「${t.subject}」` : ''}] ${String(t.body).slice(0, 1200)}`).join('\n')
   const system = party === 'client'
     ? 'あなたは包装資材の輸入を扱う (bao) の営業担当です。顧客あての返信の本文だけを、日本語の丁寧なビジネス文で書いてください。宛名・署名・件名は書かないでください（仕組みが付けます）。分からない事実（価格・納期・数量など）を作らず、確認が要る点は「確認のうえご連絡します」と書いてください。原価・工場名・工場とのやり取りには触れないでください。200〜400字。'
     : 'あなたは包装資材の輸入を扱う (bao) の営業担当です。中国の工場あての返信を書いてください。まず簡体字の中国語の本文、その下に「--- 日本語訳 ---」と書いて日本語訳を付けてください。宛名・署名は不要です。分からない事実（価格・納期・数量など）を作らないでください。顧客の社名や販売価格には触れないでください。簡潔に。'
-  const content = `案件: ${d.deal_name || ''}（${d.deal_code || ''}）\n今の工程: ${stageLabel(d.process_stage)}\n希望納期: ${d.desired_delivery_date || '未設定'}\n商品: ${(products.data || []).map(p => p.description).filter(Boolean).join(' ／ ') || '未登録'}\n\nこれまでのやり取り（古い順）:\n${history || '（まだありません）'}\n\n営業からの指示: ${hint.trim().slice(0, 500) || '直近の連絡に対する返信を書いてください。'}`
+  const content = `案件: ${party === 'client' ? d.deal_name || '' : ''}（${d.deal_code || ''}）\n今の工程: ${stageLabel(d.process_stage)}\n希望納期: ${d.desired_delivery_date || '未設定'}\n商品: ${(products.data || []).map(p => p.description).filter(Boolean).join(' ／ ') || '未登録'}\n\nこれまでのやり取り（古い順）:\n${history || '（まだありません）'}\n\n営業からの指示: ${hint.trim().slice(0, 500) || '直近の連絡に対する返信を書いてください。'}`
   try { return { error: null, draft: await askAi({ system, content, maxTokens: 4000, model: (await loadAiModels(supabase)).draft }) } } catch (e) { return { error: e instanceof Error && /AI/.test(e.message) ? e.message : 'AIで下書きをつくれませんでした。時間をおいてもう一度お試しください。' } }
 }
 

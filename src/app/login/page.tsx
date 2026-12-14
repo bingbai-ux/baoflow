@@ -37,14 +37,12 @@ export default function LoginPage() {
     <div className="min-h-screen flex items-center justify-center px-4 bg-[#EFEFEA]">
       <div className="w-full max-w-[380px] bg-white rounded-[16px] border border-[rgba(53,30,40,0.06)] p-8">
         {/* Logo */}
-        <div className="text-center mb-8">
-          <h1 className="flex items-center justify-center gap-2 mb-1">
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img src="/bao-logo.png" alt="(bao)" className="h-[38px] w-auto" />
-            <span className="text-[22px] font-bold font-display text-[#583F25] tracking-[-0.02em] mt-1.5">flow</span>
+        <div className="text-center mb-7">
+          <h1 className="flex items-center justify-center gap-2 mb-2 text-xl font-semibold">
+            <span className="login-mark">B</span>BAO Connect
           </h1>
           <p className="text-[13px] text-[#84787D] font-body">
-            パッケージ受発注管理
+            包装資材の受発注管理　運営ログイン
           </p>
         </div>
 
@@ -103,6 +101,13 @@ export default function LoginPage() {
             パスワードを忘れた方はこちら
           </a>
         </p>
+        <details className="login-links">
+          <summary>お客様・お取引先のログイン</summary>
+          <a href="/portal/login">お客様</a>
+          <a href="/factory/login">工場 / 工厂登录</a>
+          <a href="/logistics/login?task=delivery">配送業者</a>
+          <a href="/logistics/login">倉庫</a>
+        </details>
       </div>
     </div>
   )

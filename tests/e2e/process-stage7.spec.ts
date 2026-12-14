@@ -63,6 +63,19 @@ test('サンプルが必要な案件: 写真を登録 → 顧客へ → 修正�
   await panel(page).getByRole('button', { name: '第2回サンプルを依頼' }).click()
   await panel(page).getByLabel('第2回の写真・動画を選ぶ').setInputFiles({ name: 'sample2.jpg', mimeType: 'image/jpeg', buffer: Buffer.from('jpg') })
   await expect(round(page, 2).getByRole('list', { name: '第2回の写真・動画' })).toContainText('sample2.jpg')
+  // アップロードは上の代役ストレージ。表示検査用に1pxの画像だけを返す。
+  await page.route('http://127.0.0.1:55440/storage/v1/object/public/deal-images/**',route=>route.fulfill({
+    contentType:'image/png', body:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==','base64'),
+  }))
+  await expect(panel(page).getByRole('paragraph').filter({hasText:'ロゴをもう少し濃く'})).toBeVisible()
+  await panel(page).getByRole('button',{name:'前回と今回を比較'}).click()
+  const compare=page.getByRole('dialog',{name:'サンプルの比較'})
+  await expect(compare).toContainText('ロゴをもう少し濃く')
+  await expect(compare.getByRole('img')).toHaveCount(2)
+  await expect(compare.getByRole('img',{name:/第1回.*sample-front/})).toHaveJSProperty('naturalWidth',1)
+  await expect(compare.getByRole('img',{name:/第2回.*sample2/})).toHaveJSProperty('naturalWidth',1)
+  await page.keyboard.press('Escape')
+  await expect(compare).toHaveCount(0)
   await round(page, 2).getByRole('button', { name: '工場から受け取った' }).click()
   await round(page, 2).getByRole('button', { name: '顧客へ渡した' }).click()
   await round(page, 2).getByRole('button', { name: '顧客が承認した' }).click()
@@ -88,6 +101,8 @@ test('サンプルが不要な案件: そのまま本製造へ。予定を直す
   await open(page)
   await expect(panel(page).getByRole('heading', { name: /サンプル/ })).toContainText('なし')
   await panel(page).getByLabel('完成予定日', { exact: true }).fill(day(10))
+  await panel(page).getByLabel('完成から到着までの日数').fill('-7')
+  await expect(panel(page).getByRole('button',{name:'本製造を開始'})).toBeDisabled()
   await panel(page).getByLabel('完成から到着までの日数').fill('7')
   await panel(page).getByRole('button', { name: '本製造を開始' }).click()
   await expect(panel(page).getByLabel('製造の予定')).toContainText('あと 10日'); await expect(panel(page).getByLabel('製造の予定')).toContainText('43日前に着')

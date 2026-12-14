@@ -1,16 +1,16 @@
 import { createClient } from '@/lib/supabase/server'
 import { redirect } from 'next/navigation'
 import Link from 'next/link'
-import { DealsNestedTable } from '@/components/deals/deals-nested-table'
+import { readPages } from '@/lib/supabase/read-pages'
+import { daysLeft } from '@/lib/process/stages'
+import { DealsNestedTable, GridLoadError, type DealRow, type ProductRow, type VariantRow, type QuoteRow } from '@/components/deals/deals-nested-table'
 import { DealPaneHost } from '@/components/deals/deal-pane-host'
 import { getDealPaneData } from '@/lib/actions/deal-pane'
 import { getUserPreferences } from '@/lib/actions/user-preferences'
 import { type SimpleStatus, SIMPLE_STATUS_ORDER } from '@/lib/types'
 
-// Sprint 15: 案件管理は「取引先カード → 中に入って案件リスト」の2段構成。
-//   /deals                  … 取引先ごとのカード一覧
-//   /deals?client=◯◯        … その取引先の案件リスト (ネスト表)
-//   /deals?status= / ?q= / ?selected= … 従来どおり全件リスト (分析などからのリンク用)
+// 商品グリッドは、案件・商品・仕様・数量別の見積をまとめて確認する表示。
+type SourceDeal = Omit<DealRow, 'activityDay' | 'remaining' | 'stale'> & { last_activity_at: string | null }
 
 const NO_CLIENT = '__none__'
 
@@ -38,146 +38,61 @@ export default async function DealsPage({ searchParams }: Props) {
 
   const clientParam = params.client || null
 
-  let dealsQuery = supabase
-    .from('deals')
-    .select(
-      'id, deal_code, deal_name, client_name_text, desired_delivery_date, simple_status, waiting_on, last_activity_at, sales_user_id'
-    )
-    // Sprint 9: アーカイブ案件は /archive に分離 (§0.5-6)
-    .is('archived_at', null)
-    .order('last_activity_at', { ascending: false })
+  const { rows, error } = await readPages<SourceDeal>((from, to) => {
+    let query = supabase.from('deals')
+      .select('id, deal_code, deal_name, client_name_text, desired_delivery_date, simple_status, waiting_on, last_activity_at', {count:'exact'})
+      .is('archived_at', null)
+    if (clientParam === NO_CLIENT) query = query.is('client_name_text', null)
+    else if (clientParam) query = query.eq('client_name_text', clientParam)
+    if (params.status && isValidStatus(params.status)) query = query.eq('simple_status', params.status)
+    if (params.q) {
+      const term = params.q.replace(/[\\%_"*]/g, m => '\\' + m)
+      query = query.or(['deal_name','client_name_text','deal_code'].map(key => key + '.ilike."%' + term + '%"').join(','))
+    }
+    return query.order('last_activity_at', {ascending:false, nullsFirst:false}).order('id').range(from,to).returns<SourceDeal[]>()
+  })
+  if (error) return <GridLoadError subject="案件"/>
 
-  if (clientParam === NO_CLIENT) {
-    dealsQuery = dealsQuery.is('client_name_text', null)
-  } else if (clientParam) {
-    dealsQuery = dealsQuery.eq('client_name_text', clientParam)
-  }
-  if (params.status && isValidStatus(params.status)) {
-    dealsQuery = dealsQuery.eq('simple_status', params.status)
-  }
-  if (params.q) {
-    const escaped = params.q.replace(/[%_]/g, (m) => `\\${m}`)
-    dealsQuery = dealsQuery.or(
-      `deal_name.ilike.%${escaped}%,client_name_text.ilike.%${escaped}%,deal_code.ilike.%${escaped}%`
-    )
-  }
+  // 日本の営業日と取引先の表示順をサーバーで一度だけ決定する。各社の中は最終更新順。
+  const loadedAt = new Date()
+  const japanDate = new Intl.DateTimeFormat('sv-SE', {timeZone:'Asia/Tokyo'})
+  const today = japanDate.format(loadedAt)
+  const byName = new Intl.Collator('ja')
+  const deals: DealRow[] = rows.map(({last_activity_at, ...deal}) => {
+    const last = last_activity_at ? Date.parse(last_activity_at) : NaN
+    const closed = deal.simple_status === 'delivered'
+    return {
+      ...deal,
+      remaining: daysLeft(deal.desired_delivery_date, today, closed).days,
+      activityDay: Number.isFinite(last) ? japanDate.format(last) : null,
+      stale: !closed && Number.isFinite(last) && loadedAt.getTime() - last >= 5 * 86400000,
+    }
+  }).sort((a,b) => byName.compare(a.client_name_text || '(クライアント未設定)', b.client_name_text || '(クライアント未設定)'))
 
-  const { data: deals, error: dealsError } = await dealsQuery
-  if (dealsError) throw new Error('Deals could not be loaded')
-  const dealIds = (deals || []).map((d) => d.id)
-
-  // -------------------------------------------------------------------------
-  // 案件リスト (取引先の中 / 検索・ステータスリンク経由)
-  // -------------------------------------------------------------------------
-
-  let products: Array<{
-    id: string
-    deal_id: string
-    product_no: number
-    description: string
-    factory_staff_code: string | null
-    production_process: string | null
-    food_grade_status: string | null
-    food_inspection_status: string | null
-    product_memo: string | null
-    is_selected: boolean
-    // Sprint 7-4-1 (migration 027)
-    shipping_address_label: string | null
-    shipping_address_full: string | null
-    shipping_recipient_name: string | null
-    shipping_phone: string | null
-    shipping_address_id: string | null
-    thumbnail_url: string | null
-  }> = []
-  let variants: Array<{
-    id: string
-    product_id: string
-    variant_label: string
-    width_mm: number | null
-    height_mm: number | null
-    depth_mm: number | null
-    material: string | null
-    color_description: string | null
-    pantone_colors: string | null
-    processing: string | null
-    other_notes: string | null
-    print_color_count: string | null
-    print_method: string | null
-    pcs_per_carton: number | null
-    carton_width_cm: number | null
-    carton_height_cm: number | null
-    carton_depth_cm: number | null
-    gross_weight_kg: number | null
-    production_lead_days: number | null
-    shipping_lead_days: number | null
-    food_inspection_days: number | null
-    shipping_address: string | null
-    is_selected: boolean
-  }> = []
-  let quotes: Array<{
-    id: string
-    deal_id: string
-    variant_id: string | null
-    spec_id: string | null
-    version: number | null
-    quantity: number | null
-    moq: number | null
-    factory_unit_price_usd: number | null
-    plate_fee_usd: number | null
-    pantone_color_fee_usd: number | null
-    sample_cost_usd: number | null
-    sample_shipping_usd: number | null
-    other_fees_usd: number | null
-    domestic_china_freight_usd: number | null
-    factory_calculated_freight_usd: number | null
-    food_inspection_fee_yuan: number | null
-    china_freight_yuan: number | null
-    china_freight_usd: number | null
-    exchange_rate: number | null
-    cost_ratio: number | null
-    selling_price_usd: number | null
-    selling_price_jpy: number | null
-    unit_cost_usd: number | null
-    total_cost_usd: number | null
-    total_billing_jpy: number | null
-    total_billing_tax_jpy: number | null
-    shipping_weight_kg: number | null
-    incoterm: string | null
-    packing_info_text: string | null
-    sample_production_days: number | null
-    sample_shipping_days: number | null
-    status: string | null
-    factory_id: string | null
-  }> = []
-
-  if (dealIds.length > 0) {
-    const [{ data: prod }, { data: vars }, { data: qs }] = await Promise.all([
-      supabase
-        .from('deal_products')
-        .select('id, deal_id, product_no, description, factory_staff_code, production_process, food_grade_status, food_inspection_status, product_memo, is_selected, shipping_address_label, shipping_address_full, shipping_recipient_name, shipping_phone, shipping_address_id, thumbnail_url')
-        .in('deal_id', dealIds)
-        .order('product_no', { ascending: true }),
-      supabase
-        .from('deal_product_variants')
-        .select(
-          'id, product_id, variant_label, width_mm, height_mm, depth_mm, material, color_description, pantone_colors, processing, other_notes, print_color_count, print_method, pcs_per_carton, carton_width_cm, carton_height_cm, carton_depth_cm, gross_weight_kg, production_lead_days, shipping_lead_days, food_inspection_days, shipping_address, is_selected, deal_products!inner(deal_id)'
-        )
-        .in('deal_products.deal_id', dealIds)
-        .order('variant_order', { ascending: true }),
-      supabase
-        .from('deal_quotes')
-        .select(
-          'id, deal_id, variant_id, spec_id, version, quantity, moq, factory_unit_price_usd, plate_fee_usd, pantone_color_fee_usd, sample_cost_usd, sample_shipping_usd, other_fees_usd, domestic_china_freight_usd, factory_calculated_freight_usd, food_inspection_fee_yuan, china_freight_yuan, china_freight_usd, exchange_rate, cost_ratio, selling_price_usd, selling_price_jpy, unit_cost_usd, total_cost_usd, total_billing_jpy, total_billing_tax_jpy, shipping_weight_kg, incoterm, packing_info_text, sample_production_days, sample_shipping_days, status, factory_id'
-        )
-        .in('deal_id', dealIds)
-        .order('version', { ascending: false }),
+  // APIの取得上限やURLの長さで、古い案件や後ろの見積が欠けないようにする。
+  const products: ProductRow[] = [], variants: VariantRow[] = [], quotes: QuoteRow[] = []
+  const batchSize = 80
+  for (let offset = 0; offset < deals.length; offset += batchSize) {
+    const ids = deals.slice(offset, offset + batchSize).map(d => d.id)
+    const [items, prices] = await Promise.all([
+      readPages<ProductRow>((from,to) => supabase.from('deal_products')
+        .select('id, deal_id, product_no, description, factory_staff_code, production_process, food_grade_status, food_inspection_status, product_memo, is_selected, shipping_address_label, shipping_address_full, shipping_recipient_name, shipping_phone, shipping_address_id, thumbnail_url', {count:'exact'})
+        .in('deal_id',ids).order('product_no').order('id').range(from,to).returns<ProductRow[]>()),
+      readPages<QuoteRow>((from,to) => supabase.from('deal_quotes')
+        .select('id, deal_id, variant_id, spec_id, version, quantity, moq, factory_unit_price_usd, plate_fee_usd, pantone_color_fee_usd, sample_cost_usd, sample_shipping_usd, other_fees_usd, domestic_china_freight_usd, factory_calculated_freight_usd, food_inspection_fee_yuan, china_freight_yuan, china_freight_usd, exchange_rate, cost_ratio, selling_price_usd, selling_price_jpy, unit_cost_usd, total_cost_usd, total_billing_jpy, total_billing_tax_jpy, shipping_weight_kg, incoterm, packing_info_text, sample_production_days, sample_shipping_days, status, factory_id', {count:'exact'})
+        .in('deal_id',ids).order('version',{ascending:false}).order('id').range(from,to).returns<QuoteRow[]>()),
     ])
-    products = (prod || []) as never
-    variants = (vars || []).map((v) => {
-      const { deal_products: _omit, ...rest } = v as Record<string, unknown>
-      return rest as never
-    })
-    quotes = (qs || []) as never
+    if (items.error || prices.error) return <GridLoadError subject={items.error ? '商品' : '見積'}/>
+    products.push(...items.rows)
+    quotes.push(...prices.rows)
+  }
+  for (let offset = 0; offset < products.length; offset += batchSize) {
+    const ids = products.slice(offset, offset + batchSize).map(p => p.id)
+    const specs = await readPages<VariantRow>((from,to) => supabase.from('deal_product_variants')
+      .select('id, product_id, variant_label, width_mm, height_mm, depth_mm, material, color_description, pantone_colors, processing, other_notes, print_color_count, print_method, pcs_per_carton, carton_width_cm, carton_height_cm, carton_depth_cm, gross_weight_kg, production_lead_days, shipping_lead_days, food_inspection_days, shipping_address, is_selected', {count:'exact'})
+      .in('product_id',ids).order('variant_order').order('id').range(from,to).returns<VariantRow[]>())
+    if (specs.error) return <GridLoadError subject="商品の仕様"/>
+    variants.push(...specs.rows)
   }
 
   // Right pane data — fetched only when ?selected=X is present
@@ -190,8 +105,8 @@ export default async function DealsPage({ searchParams }: Props) {
     clientParam === NO_CLIENT ? 'クライアント未設定' : clientParam
 
   return (
-    <div className="flex flex-col lg:flex-row min-h-[calc(100vh-100px)] -mx-3 sm:-mx-5">
-      <div className="flex-1 flex flex-col min-w-0 overflow-auto px-5">
+    <div className="flex flex-col lg:flex-row min-h-[calc(100vh-100px)]">
+      <div className="flex-1 flex flex-col min-w-0 overflow-auto">
         <div className="flex items-center gap-2.5 flex-wrap pt-3 pb-2">
           <Link
             href="/deals"
@@ -206,10 +121,10 @@ export default async function DealsPage({ searchParams }: Props) {
                 {(clientTitle || '?').charAt(0)}
               </span>
               <h2 className="text-[15px] font-extrabold text-[#351E28]">{clientTitle}</h2>
-              <span className="fc-num text-[11.5px] text-[#84787D]">{(deals || []).length}件</span>
+              <span className="fc-num text-[11.5px] text-[#84787D]">{deals.length}件</span>
             </>
           )}
-          <span className="flex-1" />
+          <h1 className="flex-1 text-[17px] font-bold">商品グリッド</h1>
           <Link
             href={
               clientParam && clientParam !== NO_CLIENT
@@ -222,7 +137,7 @@ export default async function DealsPage({ searchParams }: Props) {
           </Link>
         </div>
         <DealsNestedTable
-          deals={deals || []}
+          deals={deals}
           products={products}
           variants={variants}
           quotes={quotes}

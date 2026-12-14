@@ -12,7 +12,7 @@ const input = 'w-full min-h-[44px] rounded-[12px] border border-transparent bg-[
 const label = 'block text-[11px] text-[#84787D]'
 const ghost = 'min-h-[44px] inline-flex items-center justify-center rounded-full border border-[#E2E1DA] bg-white px-4 text-[12px] font-bold text-[#351E28] hover:bg-[#FBFAF6] disabled:opacity-40'
 const dark = 'min-h-[44px] inline-flex items-center justify-center rounded-full bg-[#351E28] px-4 text-[12px] font-bold text-[#C9A2B8] hover:brightness-95 disabled:opacity-40'
-const pill = 'rounded-full px-2.5 py-1 text-[11px] font-bold whitespace-nowrap'
+const pill = 'rounded-full px-2.5 py-1 text-[11px] font-bold break-words'
 const FIELDS: Array<[IssuerTextField, string, string?]> = [['postal_code', '郵便番号'], ['address', '住所', 'sm:col-span-2'], ['phone', '電話'], ['email', 'メール'], ['registration_number', 'インボイス登録番号（T + 数字13桁）'],
   ['bank_name', '銀行名'], ['branch_name', '支店名'], ['account_type', '口座種別'], ['account_number', '口座番号'], ['account_holder', '口座名義']]
 const MAX_BYTES = 10 * 1024 * 1024 // 選べる画像の上限
@@ -81,7 +81,7 @@ export function IssuerCompanies({ companies }: { companies: IssuerCompany[] }) {
           <li key={c.id} className={card + ' flex flex-wrap items-center gap-3' + (c.archived ? ' opacity-60' : '')}>
             {/* eslint-disable-next-line @next/next/no-img-element */}
             {c.logo_data ? <img src={c.logo_data} alt="" className="h-[44px] w-[88px] rounded-[12px] border border-[#E2E1DA] object-contain" /> : <span className="flex h-[44px] w-[88px] items-center justify-center rounded-[12px] border border-[#E2E1DA] bg-[#FBFAF6] text-[11px] text-[#84787D]">ロゴなし</span>}
-            <div className="min-w-0 flex-1">
+            <div className="min-w-0 flex-[1_1_220px] break-words">
               <p className="flex flex-wrap items-center gap-2 text-[15px] font-bold">{c.name}
                 {c.is_default && <span className={pill + ' bg-[#D7EFFF] text-[#33566F]'}>既定</span>}
                 {c.archived && <span className={pill + ' bg-[#AEB8A0] text-[#4C5544]'}>使わない</span>}
@@ -117,7 +117,7 @@ export function IssuerCompanies({ companies }: { companies: IssuerCompany[] }) {
               </div>
             ))}
           </div>
-          <div className="flex gap-2"><button type="submit" disabled={pending} className={dark}>この内容で保存する</button><button type="button" className={ghost} onClick={() => { setDraft(null); setError(null) }}>やめる</button></div>
+          <div className="flex flex-wrap gap-2"><button type="submit" disabled={pending} className={dark}>この内容で保存する</button><button type="button" className={ghost} onClick={() => { setDraft(null); setError(null) }}>やめる</button></div>
         </form>
       )}
     </div>

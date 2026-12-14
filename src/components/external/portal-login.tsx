@@ -11,6 +11,7 @@ interface Props {
   title: string
   subtitle: string
   redirectTo: string
+  deliveryPath?: string
   emailLabel?: string
   passwordLabel?: string
   buttonLabel?: string
@@ -21,12 +22,14 @@ export function PortalLogin({
   title,
   subtitle,
   redirectTo,
+  deliveryPath,
   emailLabel = 'メールアドレス',
   passwordLabel = 'パスワード',
   buttonLabel = 'ログイン',
-  footnote = 'アカウントは (bao) が発行します。ログインできない場合は担当者にご連絡ください。',
+  footnote = 'アカウントは BAO Connect の運営が発行します。ログインできない場合は担当者にご連絡ください。',
 }: Props) {
   const router = useRouter()
+  const [destination,setDestination] = useState(redirectTo)
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [error, setError] = useState<string | null>(null)
@@ -43,17 +46,15 @@ export function PortalLogin({
       setLoading(false)
       return
     }
-    router.push(redirectTo)
+    router.push(destination)
     router.refresh()
   }
 
   return (
-    <div className="min-h-screen flex items-center justify-center px-4" style={{ background: '#FBFAF6' }}>
+    <div className="partner-login min-h-screen flex items-center justify-center px-4 py-6">
       <div className="w-full max-w-[400px]">
-        <div className="text-center mb-6">
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src="/bao-logo.png" alt="(bao)" className="h-[44px] w-auto mx-auto" />
-          <p className="text-[11px] text-[#84787D] font-body mt-2">Packaging procurement service</p>
+        <div className="flex items-center justify-center gap-2 mb-5 text-xl font-semibold">
+          <span className="login-mark">B</span>BAO Connect
         </div>
         <div className="bg-white rounded-[16px] border p-8" style={{ borderColor: '#E2E1DA' }}>
           <div className="text-center mb-6">
@@ -61,6 +62,15 @@ export function PortalLogin({
             <p className="text-[12px] text-[#84787D] font-body mt-1">{subtitle}</p>
           </div>
           <form onSubmit={handleLogin} className="flex flex-col gap-4">
+            {deliveryPath && <fieldset className="partner-choice" disabled={loading}>
+              <legend className="sr-only">ログイン後の作業</legend>
+              {[[deliveryPath,'配送業者','配送・検査'],['/logistics','倉庫','入庫・出荷']].map(([path,label,detail]) =>
+                <label key={path}>
+                  <input type="radio" name="work" value={path} checked={destination===path} onChange={() => setDestination(path)}/>
+                  <span>{label}<small>{detail}</small></span>
+                </label>
+              )}
+            </fieldset>}
             <div>
               <label className="block text-[12px] text-[#84787D] font-body mb-[6px]" htmlFor="portal-email">{emailLabel}</label>
               <input
@@ -102,7 +112,7 @@ export function PortalLogin({
           </form>
           <p className="text-center mt-4">
             <a href="/forgot-password" className="text-[11.5px] text-[#84787D] underline">
-              パスワードを忘れた方はこちら / Forgot password
+              {redirectTo === '/factory' ? '忘记密码？' : 'パスワードを忘れた方はこちら'} / Forgot password
             </a>
           </p>
         </div>

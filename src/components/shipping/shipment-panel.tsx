@@ -1,32 +1,113 @@
 'use client'
 import {useState,useTransition} from 'react'
 import {useRouter} from 'next/navigation'
+import {partnerWork} from '@/lib/shipping/partner-work'
 import {useWorkflowRequest} from '@/lib/hooks/use-workflow-request'
 import {shipmentCommand,previewShipmentMail,sendShipmentMail} from '@/lib/actions/shipment-workflow'
 import {milestoneNames,nextMilestone,type ShipmentContext,type ShipmentPlan} from '@/lib/shipping/types'
 const field='w-full min-h-11 rounded-input border border-[#E2E1DA] bg-[#EFEFEA] px-3',button='min-h-11 rounded-full border border-[#E2E1DA] px-4 font-bold disabled:opacity-40',primary=button+' bg-[#E9F056] text-[#666C14]'
-export function ShipmentPanel({context:c}:{context:ShipmentContext}){
- const router=useRouter(),[refreshing,startRefresh]=useTransition(),request=useWorkflowRequest(`shipment:${c.order.id}`,'shipment_workflow',c.order.id),[busy,setBusy]=useState(false),[error,setError]=useState(''),[success,setSuccess]=useState(''),[active,setActive]=useState(c.plans[0]?.id||''),[form,setForm]=useState({quantity:'',partner_id:'',logistics_actor_id:'',method:'sea',food_required:'',food_basis:'',china_address:'',china_source:'',destination_source:'saved_product',destination_address:c.saved_destination?.address||'',recipient:c.saved_destination?.recipient||'',phone:c.saved_destination?.phone||''}),[checked,setChecked]=useState(false),[source,setSource]=useState(''),[note,setNote]=useState(''),[tracking,setTracking]=useState(''),[stamp,setStamp]=useState(''),[received,setReceived]=useState(''),[date,setDate]=useState(''),[mail,setMail]=useState<{event:string;preview:{to:string;subject:string;body:string;attachment:string|null;fingerprint:string;status:string|null}}|null>(null)
- const plan=c.plans.find(p=>p.id===active)||c.plans[0],next=plan?nextMilestone(plan):null,remaining=c.order.quantity-c.plans.reduce((n,p)=>n+p.quantity,0),blocked=busy||refreshing||!request.ready||!!request.recovered,canEvent=plan&&next&&((next==='factory_dispatched'&&c.actor==='factory')||(next!=='factory_dispatched'&&c.actor==='logistics')),allReceived=c.plans.length>0&&remaining===0&&c.plans.every(p=>p.received_quantity===p.quantity),allDispatched=c.plans.length>0&&remaining===0&&c.plans.every(p=>p.events.some(e=>e.kind==='factory_dispatched'))
+type TransportEntry = { source:string; note:string; tracking:string; stamp:string; received:string; date:string }
+function initialPlan(c:ShipmentContext) {
+ return c.plans.find(p => {
+   const next = nextMilestone(p)
+   if (c.actor === 'logistics') return next && next !== 'factory_dispatched'
+   if (c.actor === 'factory') return next === 'factory_dispatched'
+   if (c.actor === 'client') return !next && p.received_quantity < p.quantity
+   return false
+ }) ?? c.plans[0]
+}
+export function ShipmentPanel({context:c,selectedPlan}:{context:ShipmentContext;selectedPlan?:string}){
+ const router=useRouter(),[refreshing,startRefresh]=useTransition(),request=useWorkflowRequest(`shipment:${c.order.id}`,'shipment_workflow',c.order.id),[busy,setBusy]=useState(false),[error,setError]=useState(''),[success,setSuccess]=useState(''),[active,setActive]=useState(() => selectedPlan ?? initialPlan(c)?.id ?? ''),[form,setForm]=useState({quantity:'',partner_id:'',logistics_actor_id:'',method:'sea',food_required:'',food_basis:'',china_address:'',china_source:'',destination_source:'saved_product',destination_address:c.saved_destination?.address||'',recipient:c.saved_destination?.recipient||'',phone:c.saved_destination?.phone||''}),[checked,setChecked]=useState(false),[source,setSource]=useState(''),[note,setNote]=useState(''),[tracking,setTracking]=useState(''),[stamp,setStamp]=useState(''),[received,setReceived]=useState(''),[date,setDate]=useState(''),[mail,setMail]=useState<{event:string;preview:{to:string;subject:string;body:string;attachment:string|null;fingerprint:string;status:string|null}}|null>(null)
+ const plan=active ? c.plans.find(p=>p.id===active) : initialPlan(c),next=plan?nextMilestone(plan):null,remaining=c.order.quantity-c.plans.reduce((n,p)=>n+p.quantity,0),blocked=busy||refreshing||!request.ready||!!request.recovered,canEvent=plan&&next&&((next==='factory_dispatched'&&c.actor==='factory')||(next!=='factory_dispatched'&&c.actor==='logistics')),allReceived=c.plans.length>0&&remaining===0&&c.plans.every(p=>p.received_quantity===p.quantity),allDispatched=c.plans.length>0&&remaining===0&&c.plans.every(p=>p.events.some(e=>e.kind==='factory_dispatched'))
+ const [drafts,setDrafts] = useState<Record<string,TransportEntry>>({})
+ const draftKey = (p:ShipmentPlan) => [p.id,nextMilestone(p),p.received_quantity].join('/')
+ function applyDraft(d?:TransportEntry) {
+   setSource(d?.source ?? ''); setNote(d?.note ?? ''); setTracking(d?.tracking ?? '')
+   setStamp(d?.stamp ?? ''); setReceived(d?.received ?? ''); setDate(d?.date ?? '')
+   setChecked(false)
+ }
+ function choosePlan(p:ShipmentPlan) {
+   if (p.id===plan?.id || busy || refreshing) return
+   if (plan) setDrafts(old => ({...old,[draftKey(plan)]:{source,note,tracking,stamp,received,date}}))
+   applyDraft(drafts[draftKey(p)])
+   setActive(p.id);setMail(null);setError('');setSuccess('')
+   if (c.actor==='logistics' || c.actor==='client') {
+     const url=new URL(window.location.href)
+     url.searchParams.set('plan',p.id)
+     window.history.replaceState(null,'',url.pathname+url.search)
+   }
+ }
  const available=Math.max(0,Math.min(remaining,c.qc_available_quantity??remaining))
  const staffMain=allDispatched&&c.deal_status==='in_production'?'ship':plan&&!plan.document&&plan.received_quantity===plan.quantity?'issue':plan?.document&&plan.document.mail_status!=='accepted'?'mail':allReceived&&c.deal_status==='shipped'&&c.plans.every(p=>p.document?.mail_status==='accepted')?'complete':available>0?'prepare':null
  const staffButton=(operation:string)=>!mail&&staffMain===operation?primary:button
  const actionClass=mail?button:primary
  const edit=(key:keyof typeof form,value:string)=>setForm(f=>({...f,[key]:value,...(key==='destination_source'?{destination_address:value==='saved_product'?c.saved_destination?.address||'':value==='customer_default'?c.options?.customer_default||'':''}:{})}))
- async function save(operation:string,input:Record<string,unknown>){setBusy(true);setError('');setSuccess('');try{const id=await request.requestId({operation,input}),r=await shipmentCommand(id,c.order.id,operation,input);if(r.error){if(r.canCorrect)request.complete();setError(r.error+(r.canCorrect?"。入力を訂正して保存できます":""));return}request.complete();setChecked(false);setSuccess(operation==='receive'?'実受領を記録しました。未受領分があれば残数を確認してください':operation==='issue_delivery'?'顧客受領版の納品書を発行しました。PDFを確認して送付してください':'保存しました。最新の状態と次の対応を確認してください');startRefresh(()=>router.refresh())}catch(e){setError(e instanceof Error?e.message:'結果を確認できません')}finally{setBusy(false)}}
+ async function save(operation:string,input:Record<string,unknown>){setBusy(true);setError('');setSuccess('');try{const id=await request.requestId({operation,input}),r=await shipmentCommand(id,c.order.id,operation,input);if(r.error){if(r.canCorrect)request.complete();setError(r.error+(r.canCorrect?"。入力を訂正して保存できます":""));return}request.complete();setChecked(false);
+ if(plan && (operation==='receive' || operation==='milestone')) {
+   applyDraft()
+   setDrafts(old => { const copy={...old};delete copy[draftKey(plan)];return copy })
+ }
+ setSuccess(operation==='receive'?'実受領を記録しました。未受領分があれば残数を確認してください':operation==='issue_delivery'?'顧客受領版の納品書を発行しました。PDFを確認して送付してください':'保存しました。最新の状態と次の対応を確認してください');startRefresh(()=>router.refresh())}catch(e){setError(e instanceof Error?e.message:'結果を確認できません')}finally{setBusy(false)}}
  async function preview(event:string){if(!plan)return;setBusy(true);setError('');setMail(null);try{const r=await previewShipmentMail(plan.id,event);if(r.error)setError(r.error);else if(r.preview)setMail({event,preview:r.preview})}finally{setBusy(false)}}
  async function send(){if(!plan||!mail)return;setBusy(true);setError('');try{const r=await sendShipmentMail(plan.id,mail.event,mail.preview.fingerprint);if(r.error)setError(r.error);else{setSuccess('メール送信受付を記録しました。受信到達とは別の状態です');setMail(null);startRefresh(()=>router.refresh())}}finally{setBusy(false)}}
- function nextLabel(p:ShipmentPlan){if(c.deal_status==='delivered')return '完了：納品書・送付受付を保存済み';if(c.actor==='staff'&&c.deal_status==='in_production'&&allDispatched)return '営業：全便の実発送を案件工程へ反映';const n=nextMilestone(p);return n?`${n==='factory_dispatched'?'工場':'担当物流'}：${milestoneNames[n]}`:p.received_quantity<p.quantity?'顧客：実受領数量の確認':!p.document?'営業：納品書発行・送付':p.document.mail_status!=='accepted'?'営業：納品書PDF確認・メール送付':'営業：全発注の完了確認'}
- return <section aria-label="発送・物流・顧客受領" className="space-y-4 text-[14px]">
- <header className="rounded-card bg-white border border-[#E2E1DA] p-4"><h2 className="text-[15px] font-bold">{c.order.number} / {c.order.item_name}</h2>{c.deal_status==='delivered'&&<p className="font-bold">全受領・納品書送付受付を確認済み（案件完了）</p>}<p>発注 {c.order.quantity}個 / 発送計画未登録 {remaining}個</p>{c.actor==='staff'&&c.qc_approved_quantity!==undefined&&<p>QC承認済み {c.qc_approved_quantity}個 / 今回割当可能 {available}個（配送・倉庫の二重割当不可）</p>}<p className="text-[12px]">追跡API未連携。情報源・発生時刻を確認した手動更新です。配達完了と顧客受領は別記録です。</p>{!c.ship_ready&&<p className="border-l-2 border-[#FF5C34] pl-2 mt-2">発送不可：工場の完成証跡・BAO QC承認・必要な残金着金を先に確認してください。</p>}</header>
+ if (active && !plan) return <p role="alert">この便を確認できません。一覧から対象の便を選び直してください。</p>
+ function nextLabel(p:ShipmentPlan){
+   if(c.actor==='client'||c.actor==='logistics')return partnerWork(c.actor,p,c.ship_ready).label
+   if(c.deal_status==='delivered')return c.actor==='staff'?'完了：納品書・送付受付を保存済み':'完了';if(c.actor==='staff'&&c.deal_status==='in_production'&&allDispatched)return '営業：全便の実発送を案件工程へ反映';const n=nextMilestone(p);return n?`${n==='factory_dispatched'?'工場':'担当物流'}：${milestoneNames[n]}`:p.received_quantity<p.quantity?'顧客：実受領数量の確認':!p.document?'営業：納品書発行・送付':p.document.mail_status!=='accepted'?'営業：納品書PDF確認・メール送付':'営業：全発注の完了確認'}
+ const lastTracking=plan?.events.at(-1)?.tracking_number
+ const partner=c.actor==='logistics'||c.actor==='client'
+ return <section aria-label="発送・物流・顧客受領" className="transport-panel space-y-4 text-[14px]" data-actor={c.actor}>
+ {partner && plan ? <header className="transport-order">
+   <h2>{c.order.item_name}</h2>
+   <span>{c.order.number}</span>
+   <strong>この便　{plan.quantity.toLocaleString('ja-JP')}個</strong>
+   {!c.ship_ready && next && <p>発送前の確認中です。運営にお問い合わせください。</p>}
+ </header> : <header className="rounded-card bg-white border border-[#E2E1DA] p-4"><h2 className="text-[15px] font-bold">{c.order.number} / {c.order.item_name}</h2>{c.actor==='staff'&&c.deal_status==='delivered'&&<p className="font-bold">全受領・納品書送付受付を確認済み（案件完了）</p>}<p>発注 {c.order.quantity.toLocaleString('ja-JP')}個{c.actor==='staff' && remaining>0 && <> / 発送計画未登録 {remaining.toLocaleString('ja-JP')}個</>}</p>{c.actor==='staff'&&c.qc_approved_quantity!==undefined&&<p>QC承認済み {c.qc_approved_quantity}個 / 今回割当可能 {available}個（配送・倉庫の二重割当不可）</p>}{c.actor==='staff' && <p className="text-[12px]">追跡API未連携。情報源・発生時刻を確認した手動更新です。配達完了と顧客受領は別記録です。</p>}{!c.ship_ready&&<p className="border-l-2 border-[#FF5C34] pl-2 mt-2">{c.actor==='staff'?'発送不可：工場の完成証跡・BAO QC承認・必要な残金着金を先に確認してください。':'発送前の確認中です。運営にお問い合わせください。'}</p>}</header>}
  {c.actor==='staff'&&remaining>0&&available===0&&c.qc_approved_quantity!==undefined&&<p className="rounded-card border border-[#E2E1DA] p-3">次の対応：工場の残り数量の完工証跡とBAOのQC承認を確認してください。承認済み分は配送・倉庫へ割当済みです。<a className="underline inline-flex min-h-11 items-center" href={`/deals/${c.order.deal_id}/production?order=${c.order.id}`}>製造・QCへ戻る</a></p>}
  {(error||request.error)&&<p role="alert" className="rounded-card border border-[#FF5C34] p-3">{error||request.error}</p>}{(success||request.recovered)&&<p role="status" className="rounded-card bg-[#D7EFFF] text-[#33566F] p-3">{success||'前回の保存済み結果を確認しました。履歴を確認してください。'}{request.recovered&&<button className={button} onClick={()=>{request.complete();startRefresh(()=>router.refresh())}}>確認して続ける</button>}</p>}
- {c.plans.length>1&&<nav aria-label="発送便を選択" className="flex flex-wrap gap-2">{c.plans.map((p,i)=><button key={p.id} className={button+(plan?.id===p.id?' bg-[#D7EFFF] text-[#33566F]':'')} onClick={()=>{setActive(p.id);setMail(null);setChecked(false)}}>第{i+1}便 {p.quantity}個</button>)}</nav>}
- <details className="rounded-card border border-[#E2E1DA] p-3"><summary className="min-h-11 cursor-pointer">海源の公式追跡・実績更新</summary><p className="text-xs my-3">下の公式画面で追跡番号を入力して確認します。FCL／LCLのBL番号はハイフンを除いて検索してください。追跡の自動同期は未接続です。担当物流が確認した出典・実施日時をこの画面に記録します。運送会社の配達完了と顧客受領は別です。</p><a className="inline-flex min-h-11 items-center underline" href="https://japan-kaigen.com/tsuiseki/" target="_blank" rel="noreferrer">海源の公式追跡画面を開く</a></details>
- {plan&&<><div className="rounded-card border border-[#E2E1DA] bg-white p-4"><p className="font-bold">次の対応：{nextLabel(plan)}</p><p>担当物流 {plan.snapshot.partner_name} / {plan.snapshot.method==='sea'?'船便':'航空便'} / 食品検査・届出 {plan.snapshot.food_required?'要確認':'不要確認済み'}</p>{!plan.events.some(e=>e.kind==='japan_arrived')&&<p className="text-[12px]">到着予定日は未確認です。担当物流へ確認してください。</p>}<p>顧客実受領 {plan.received_quantity} / {plan.quantity}個</p><details className="mt-2"><summary className="min-h-11 cursor-pointer">確認済み配送先・食品条件</summary>{c.actor!=='client'&&<p>中国受取先 {plan.snapshot.china_address} / 出典 {plan.snapshot.china_source}</p>}{c.actor!=='factory'&&<p>納品先 {plan.snapshot.destination_address} / {plan.snapshot.recipient}</p>}<p>食品条件の根拠 {plan.snapshot.food_basis}</p></details></div>
- <details className="rounded-card border border-[#E2E1DA] p-4"><summary className="min-h-11 cursor-pointer">実輸送履歴 {plan.events.length}件を確認</summary><ol aria-label="実輸送履歴" className="rounded-card border border-[#E2E1DA] p-4 space-y-3">{plan.events.length?plan.events.map(e=><li key={e.id}><p className="font-bold">{milestoneNames[e.kind]}</p><p>{e.occurred_at} / 追跡 {e.tracking_number}</p>{e.source&&<p className="text-[12px]">情報源 {e.source} / {e.note}</p>}{c.actor==='staff'&&<button className={button} disabled={busy} onClick={()=>void preview(e.id)}>この更新の通知を確認する</button>}</li>):<li>まだ実発送の記録はありません。工場が中国受取先と追跡番号を確認して発送を記録します。</li>}</ol></details>
- {canEvent&&<form className="rounded-card bg-white border border-[#E2E1DA] p-4 space-y-3" onSubmit={e=>{e.preventDefault();void save('milestone',{plan_id:plan.id,kind:next,source,note,tracking_number:tracking,occurred_at:new Date(stamp).toISOString(),confirmed:checked})}}><h3 className="font-bold">{milestoneNames[next!]}を記録</h3><label className="block">実際の発生時刻（端末の現地時刻）<input type="datetime-local" step="1" required className={field} value={stamp} onChange={e=>setStamp(e.target.value)}/></label><label className="block">追跡番号・便識別子<input required maxLength={200} className={field} value={tracking} onChange={e=>setTracking(e.target.value)}/></label><label className="block">確認した情報源・書類番号<input required maxLength={500} className={field} value={source} onChange={e=>setSource(e.target.value)}/></label><label className="block">受領・輸送・検査の確認内容<textarea aria-label="受領・輸送・検査の確認内容" required maxLength={2000} className={field} value={note} onChange={e=>setNote(e.target.value)}/></label><label className="flex min-h-11 items-center gap-2"><input type="checkbox" checked={checked} onChange={e=>setChecked(e.target.checked)}/>予定ではなく実際の事実と対象数量を確認した</label><button disabled={blocked||!checked||!c.ship_ready} className={actionClass}>この実輸送状態を記録する</button></form>}
+ {c.plans.length>1&&<nav aria-label="発送便を選択" className="flex flex-wrap gap-2">{c.plans.map((p,i)=><button key={p.id} className={button+(plan?.id===p.id?' bg-[#D7EFFF] text-[#33566F]':'')} aria-pressed={plan?.id===p.id} disabled={busy||refreshing} onClick={()=>choosePlan(p)}>第{i+1}便　{p.quantity.toLocaleString('ja-JP')}個{(c.actor==='client'||c.actor==='logistics')&&<small>{partnerWork(c.actor,p,c.ship_ready).label}</small>}</button>)}</nav>}
+ {(!plan && c.actor === 'staff' || plan && /海源|kaigen/i.test(plan.snapshot.partner_name)) && <details className="rounded-card border border-[#E2E1DA] p-3"><summary className="min-h-11 cursor-pointer">海源の公式追跡・実績更新</summary><p className="text-xs my-3">下の公式画面で追跡番号を入力して確認します。FCL／LCLのBL番号はハイフンを除いて検索してください。追跡の自動同期は未接続です。担当物流が確認した出典・実施日時をこの画面に記録します。運送会社の配達完了と顧客受領は別です。</p><a className="inline-flex min-h-11 items-center underline" href="https://japan-kaigen.com/tsuiseki/" target="_blank" rel="noreferrer">海源の公式追跡画面を開く</a></details>}
+ {plan&&<>
+ <div className="transport-info rounded-card border border-[#E2E1DA] bg-white p-4">
+   {(!canEvent || c.actor!=='logistics' || !c.ship_ready) && <p className="font-bold">次の対応　{nextLabel(plan)}</p>}
+   {lastTracking && <p className="partner-tracking">追跡番号　<strong>{lastTracking}</strong></p>}
+   <p>{plan.snapshot.partner_name} ・ {plan.snapshot.method==='sea'?'船便':'航空便'} ・ 食品検査・届出 {plan.snapshot.food_required?'要確認':'不要確認済み'}</p>
+   {c.actor!=='logistics'&&!plan.events.some(e=>e.kind==='japan_arrived')&&<p className="text-[12px]">到着予定日は未確認です。担当物流へ確認してください。</p>}
+   {(!next || c.actor==='staff') && <p>顧客受領 {plan.received_quantity.toLocaleString('ja-JP')} / {plan.quantity.toLocaleString('ja-JP')}個</p>}
+   <details>
+     <summary className="min-h-11 cursor-pointer">配送先・食品条件を確認</summary>
+     {c.actor!=='client'&&<p>中国受取先 {plan.snapshot.china_address} / 出典 {plan.snapshot.china_source}</p>}
+     {c.actor!=='factory'&&<p>納品先 {plan.snapshot.destination_address} / {plan.snapshot.recipient}</p>}
+     <p>食品条件の根拠 {plan.snapshot.food_basis}</p>
+   </details>
+ </div>
+ {canEvent&&c.ship_ready&&<form className="rounded-card bg-white border border-[#E2E1DA] p-4 space-y-3" onSubmit={e=>{
+   e.preventDefault()
+   void save('milestone',{plan_id:plan.id,kind:next,source,note,tracking_number:tracking,occurred_at:new Date(stamp).toISOString(),confirmed:checked})
+ }}>
+   <h3 className="font-bold">{milestoneNames[next!]}を記録</h3>
+   <fieldset disabled={blocked} className="transport-event">
+     <label>発生日時（端末の現地時刻）
+       <input type="datetime-local" step="1" required className={field} value={stamp} onChange={e=>{setStamp(e.target.value);setChecked(false)}}/>
+     </label>
+     <div className="transport-tracking">
+       <label>追跡番号・便識別子
+         <input required maxLength={200} className={field} value={tracking} onChange={e=>{setTracking(e.target.value);setChecked(false)}}/>
+       </label>
+       {lastTracking && <button type="button" disabled={!!tracking} onClick={()=>{setTracking(lastTracking);setChecked(false)}}>前の番号を使う</button>}
+     </div>
+     <label>確認した情報源・書類番号
+       <input required maxLength={500} className={field} value={source} onChange={e=>{setSource(e.target.value);setChecked(false)}}/>
+     </label>
+     <label>受領・輸送・検査の確認内容
+       <textarea aria-label="受領・輸送・検査の確認内容" required maxLength={2000} className={field} value={note} onChange={e=>{setNote(e.target.value);setChecked(false)}}/>
+     </label>
+   </fieldset>
+   <label className="flex min-h-11 items-center gap-2"><input type="checkbox" disabled={blocked} checked={checked} onChange={e=>setChecked(e.target.checked)}/>実際の状況と対象の数量を確認した</label>
+   <button disabled={blocked||!checked||!c.ship_ready} className={actionClass}>この内容で記録する</button>
+ </form>}
  {c.actor==='client'&&!next&&plan.received_quantity<plan.quantity&&<form className="rounded-card bg-white border border-[#E2E1DA] p-4 space-y-3" onSubmit={e=>{e.preventDefault();void save('receive',{plan_id:plan.id,quantity:received,received_on:date,note,expected_received:String(plan.received_quantity),confirmed:checked})}}><h3 className="font-bold">実際に受け取った数量を確認</h3><p>今回の未受領 {plan.quantity-plan.received_quantity}個。未到着なら確認せず営業へ連絡してください。一部受領は実数だけ記録できます。</p><label className="block">今回受領した数量<input type="number" min="1" max={plan.quantity-plan.received_quantity} required className={field} value={received} onChange={e=>setReceived(e.target.value)}/></label><label className="block">実受領日<input type="date" required className={field} value={date} onChange={e=>setDate(e.target.value)}/></label><label className="block">受領確認・不足の内容<textarea aria-label="受領確認・不足の内容" required maxLength={2000} className={field} value={note} onChange={e=>setNote(e.target.value)}/></label><label className="flex min-h-11 gap-2 items-center"><input type="checkbox" checked={checked} onChange={e=>setChecked(e.target.checked)}/>自社で実際に受領した数量を確認した</label><button className={actionClass} disabled={blocked||!checked}>今回の実受領を記録する</button></form>}
+ <details className="rounded-card border border-[#E2E1DA] p-4"><summary className="min-h-11 cursor-pointer">配送履歴 {plan.events.length}件を確認</summary><ol aria-label="配送履歴" className="rounded-card border border-[#E2E1DA] p-4 space-y-3">{plan.events.length?plan.events.map(e=><li key={e.id}><p className="font-bold">{milestoneNames[e.kind]}</p><p>{e.occurred_at} / 追跡 {e.tracking_number}</p>{e.source&&<p className="text-[12px]">情報源 {e.source} / {e.note}</p>}{c.actor==='staff'&&<button className={button} disabled={busy} onClick={()=>void preview(e.id)}>この更新の通知を確認する</button>}</li>):<li>まだ実発送の記録はありません。工場が中国受取先と追跡番号を確認して発送を記録します。</li>}</ol></details>
  {plan.document&&['staff','client'].includes(c.actor)&&<a className={button+' inline-flex items-center'} href={`/api/delivery-notes/${plan.document.id}/pdf`} target="_blank" rel="noreferrer">納品書 {plan.document.number} PDFを開く</a>}
  {c.actor==='staff'&&<div className="flex flex-wrap gap-2">{!plan.document&&<button className={staffButton('issue')} disabled={blocked||plan.received_quantity!==plan.quantity} onClick={()=>void save('issue_delivery',{plan_id:plan.id})}>顧客受領版の納品書を発行する</button>}{plan.document&&<button className={staffButton('mail')} disabled={busy} onClick={()=>void preview('delivery')}>納品書メールの送付内容を確認する</button>}<button className={staffButton('ship')} disabled={blocked||!allDispatched||c.deal_status!=='in_production'} onClick={()=>void save('advance_shipped',{plan_id:plan.id})}>全便の実発送を案件へ反映</button><button className={staffButton('complete')} disabled={blocked||c.deal_status!=='shipped'||!allReceived||c.plans.some(p=>!p.document||p.document.mail_status!=='accepted')} onClick={()=>void save('advance_delivered',{plan_id:plan.id})}>全受領・納品書を確認して案件完了</button><p className="text-[12px] w-full">納品書はこの便の全数量を顧客が確認すると発行可能。発送反映には案件が製造中、完了反映には発送済みであることも必要です。案件完了には全発注・全便の受領と納品書、納品書メールの送信受付が必要です（到達確認とは別）。</p></div>}
  </>}

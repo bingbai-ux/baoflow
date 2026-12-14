@@ -13,7 +13,8 @@ export function OfferDecision({ token, items, taxRate }: { token: string; items:
   const [comment, setComment] = useState('')
   const [done, setDone] = useState<'approve' | 'return' | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const ready = items.every(i => choices[i.product_id])
+  const unselected = items.filter(i => !i.options.some(o => o.quote_id === choices[i.product_id]))
+  const ready = items.length > 0 && !unselected.length
   // 消費税は請求書と同じく、選んだ数量の小計の合計に対して1回だけ計算する（切り上げ）
   const total = Math.ceil(items.reduce((sum, i) => sum + (i.options.find(o => o.quote_id === choices[i.product_id])?.net_jpy || 0), 0) * (1 + taxRate / 100) - 1e-9)
   const submit = (decision: 'approve' | 'return') => { setError(null); startTransition(async () => {
@@ -29,7 +30,7 @@ export function OfferDecision({ token, items, taxRate }: { token: string; items:
           <li key={item.product_id} className="rounded-[16px] border border-[#E2E1DA] bg-white p-4">
             <p className="text-[14px] font-bold break-words"><span className="mr-2 tabular-nums text-[#84787D]">{i + 1}</span>{item.name}</p>
             {(item.production_days || item.shipping_mode) && <p className="mt-1 text-[12.5px] text-[#84787D] tabular-nums">{[item.production_days ? `製造日数 約${item.production_days}日` : null, item.shipping_mode === 'sea' ? '船便' : item.shipping_mode === 'air' ? '航空便' : null].filter(Boolean).join(' ・ ')}</p>}
-            <fieldset className="mt-2 space-y-1">
+            <fieldset disabled={pending} className="mt-2 space-y-1">
               <legend className="sr-only">{item.name} の数量</legend>
               {item.options.map(o => {
                 const on = choices[item.product_id] === o.quote_id
@@ -46,7 +47,8 @@ export function OfferDecision({ token, items, taxRate }: { token: string; items:
       </ol>
       {error && <p role="alert" className="mt-3 rounded-[16px] border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] p-3 text-[13px] text-[#B03616]">{error}</p>}
       {mode === 'choose' ? (
-        <div className="mt-4 flex flex-wrap items-center gap-3">
+        <div className="offer-total mt-4 flex flex-wrap items-center gap-3">
+          {!ready && <p aria-live="polite">あと{unselected.length}商品、数量をお選びください。</p>}
           <p className="mr-auto text-[14px]">合計（税込） <span className="text-[24px] font-extrabold tabular-nums">{ready ? yen(total) : '—'}</span></p>
           <button type="button" disabled={pending} onClick={() => setMode('return')} className="min-h-[48px] rounded-full border border-[#E2E1DA] bg-white px-5 text-[14px] font-bold text-[#351E28] hover:bg-[#FBFAF6] disabled:opacity-60">変更を依頼する</button>
           <button type="button" disabled={pending || !ready} onClick={() => submit('approve')} className="min-h-[48px] rounded-full bg-[#E9F056] px-6 text-[15px] font-extrabold text-[#666C14] hover:brightness-95 disabled:opacity-40">{pending ? '送信しています…' : 'この内容で承認する'}</button>

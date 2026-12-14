@@ -2,6 +2,7 @@
 
 // 工程の作業で使うファイルの一覧（開く・リンクをコピー・登録・削除）。登録はブラウザから保管場所へ直接アップロードする。
 
+import { copyLink } from '@/lib/process/copy-link'
 import { useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
 import { deleteDesignImage } from '@/lib/actions/designs'
@@ -36,7 +37,7 @@ export function ProcessFiles({ dealId, category, title, files, editable, onError
           <li key={f.id} className="flex flex-wrap items-center gap-x-2 text-[12.5px]">
             <a href={f.url} target="_blank" rel="noreferrer" className="min-w-0 break-all font-bold underline">{f.name}</a>
             <span className="text-[11px] text-[#84787D] tabular-nums">{size(f.sizeBytes)}</span>
-            <button type="button" className={link} onClick={() => navigator.clipboard?.writeText(f.url).then(() => toast('リンクをコピーしました'))}>リンクをコピー</button>
+            <button type="button" className={link} onClick={() => copyLink(f.url, toast)}>リンクをコピー</button>
             {editable && <button type="button" disabled={pending} aria-label={`${f.name} を削除`} className={link + ' text-[#B03616]'} onClick={() => remove(f)}>削除</button>}
           </li>
         ))}

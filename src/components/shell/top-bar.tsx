@@ -1,77 +1,63 @@
 'use client'
+import { canLeaveWork } from './staff-content'
 
 import Link from 'next/link'
-import { usePathname } from 'next/navigation'
-import { Bell, Plus, Search } from 'lucide-react'
+import { useRouter } from 'next/navigation'
+import { Bell, PanelLeft, Plus, Search, RotateCw, LogOut, Menu } from 'lucide-react'
+import { useEffect, useRef, useState, useTransition } from 'react'
+import { createClient } from '@/lib/supabase/client'
 import { useUi } from '@/components/ui/ui-store'
 
-const PAGE_META: Record<string, { title: string; sub: string; primary?: { label: string; href: string } | null }> = {
-  '/': { title: 'ダッシュボード', sub: '今日のサマリー', primary: null },
-  '/deals': { title: '案件', sub: '9工程の進み具合と納期', primary: null },
-  '/clients': { title: '取引先', sub: '会社・担当者・ブランド', primary: null },
-  '/inventory': { title: '在庫管理', sub: '物流倉庫の入庫・在庫・出庫', primary: null },
-  '/archive': { title: '案件履歴', sub: 'アーカイブした案件', primary: null },
-  '/analytics': { title: '売上分析', sub: '採用見積ベースの概況', primary: null },
-  '/docs': { title: '帳票管理', sub: '請求書・見積書・納品書・RFQ', primary: null },
-  '/master': { title: '工場・アカウント', sub: '工場・担当者・物流', primary: null },
-  '/settings': { title: '設定', sub: '会社情報・既定値', primary: null },
-}
-
-function getMeta(pathname: string) {
-  for (const k of Object.keys(PAGE_META).sort((a, b) => b.length - a.length)) {
-    if (k === '/' ? pathname === '/' : pathname.startsWith(k)) return PAGE_META[k]
-  }
-  return { title: '', sub: '', primary: null }
-}
-
 export function TopBar() {
-  const pathname = usePathname()
-  const { openCmdk, toggleNotif, sidebarCollapsed, toggleSidebar } = useUi()
-  const meta = getMeta(pathname)
-
-  return (
-    <div className="no-print min-h-[52px] px-3 sm:px-5 py-1 flex flex-wrap items-center gap-2 lg:gap-3.5 border-b border-[#E2E1DA] bg-[#EFEFEA] flex-shrink-0">
-      <button type="button" onClick={toggleSidebar} aria-expanded={!sidebarCollapsed} className="hidden lg:inline-flex min-h-[44px] items-center rounded-full border border-[#E2E1DA] bg-white px-3 text-[11px]">ナビを{sidebarCollapsed ? '開く' : '閉じる'}</button>
-      <div className="min-w-0 truncate font-display text-[17px] font-semibold tracking-tight text-[#351E28]">
-        {meta.title}
-      </div>
-      <div className="hidden xl:block text-[11px] text-[#84787D] ml-2">{meta.sub}</div>
-
-      <div className="flex-1" />
-
-      <button
-        onClick={openCmdk}
-        aria-label="案件・取引先・書類を検索"
-        type="button"
-        className="min-h-[44px] flex items-center gap-2 px-3.5 py-1.5 border border-[#E2E1DA] rounded-full bg-white text-[#84787D] text-[12px] hover:border-[#351E28] transition-colors lg:min-w-[240px]"
-        title="検索 (⌘K)"
-      >
-        <Search className="w-3.5 h-3.5" />
-        <span className="hidden lg:inline">案件・取引先・書類を検索</span>
-        <span className="hidden lg:inline ml-auto text-[10px] text-[#84787D] bg-[#FBFAF6] border border-[#E2E1DA] rounded-full px-1.5 py-0.5">
-          ⌘K
-        </span>
-      </button>
-
-      <button
-        onClick={toggleNotif}
-        type="button"
-        aria-label="通知を開く"
-        className="relative w-[44px] h-[44px] rounded-full border border-[#E2E1DA] bg-white flex items-center justify-center hover:border-[#351E28] transition-colors"
-        title="通知"
-      >
-        <Bell className="w-4 h-4 text-[#351E28]" />
-      </button>
-
-      {meta.primary && (
-        <Link
-          href={meta.primary.href}
-          className="px-4 py-1.5 rounded-full bg-[#E9F056] text-[#666C14] text-[12px] font-extrabold font-body no-underline inline-flex items-center gap-1 hover:brightness-95 transition-colors"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          {meta.primary.label.replace('+ ', '')}
-        </Link>
-      )}
+  const { openCmdk, toggleNotif, notifOpen, sidebarCollapsed, toggleSidebar, drawer, setDrawer, toast } = useUi()
+  const [user, setUser] = useState('')
+  const [pending, refresh] = useTransition()
+  const account = useRef<HTMLDetailsElement>(null)
+  const router = useRouter()
+  useEffect(() => {
+    let active = true
+    const db = createClient()
+    async function identify() {
+      const { data: { user } } = await db.auth.getUser()
+      if (!user) return
+      const { data, error } = await db.from('profiles').select('display_name,email').eq('id', user.id).single()
+      if (active) setUser(error ? '名前を取得できません' : data.display_name || data.email || '名前未設定')
+    }
+    void identify()
+    function close(e: Event) {
+      if (account.current && !account.current.contains(e.target as Node)) account.current.open = false
+    }
+    document.addEventListener('pointerdown', close)
+    return () => { active = false; document.removeEventListener('pointerdown', close) }
+  }, [])
+  async function logout() {
+    if (!canLeaveWork()) return
+    const { error } = await createClient().auth.signOut({scope:'local'})
+    if (error) { toast('ログアウトできませんでした', 'warn'); return }
+    window.location.replace('/login')
+  }
+  return <header className="work-top no-print">
+    <div className="work-brand">
+      <Link href="/" aria-label="BAO Connect ホーム"><b>B</b>BAO Connect</Link>
+      <button aria-label={sidebarCollapsed ? 'ナビを開く' : 'ナビを閉じる'} aria-expanded={!sidebarCollapsed}
+        onClick={toggleSidebar} title="サイドバーの表示切替"><PanelLeft size={16}/></button>
     </div>
-  )
+    <div className="work-find">
+      <button onClick={openCmdk} aria-label="案件・取引先・工場を検索"><Search size={15}/><span>案件・取引先・工場を検索</span><kbd>⌘ K</kbd></button>
+      <button aria-label="表示を更新" title="更新" onClick={() => refresh(() => router.refresh())} disabled={pending}>
+        <RotateCw className={pending ? 'animate-spin' : ''} size={16}/>
+      </button>
+    </div>
+    <div className="work-person">
+      <button type="button" className="work-detail-menu" aria-label="メニューを開く" aria-haspopup="dialog"
+        aria-expanded={drawer} onClick={()=>setDrawer(true)}><Menu size={20}/></button>
+      <Link href="/deals/new" aria-label="案件を追加" title="案件を追加"><Plus size={18}/></Link>
+      <button onClick={toggleNotif} aria-expanded={notifOpen} aria-label="通知を開く" title="通知"><Bell size={17}/></button>
+      <details ref={account} onKeyDown={e => { if (e.key === 'Escape') e.currentTarget.open = false }}>
+        <summary aria-label="アカウント" title={user}>{user.trim().charAt(0) || '…'}</summary>
+        <div><strong>{user}</strong><Link href="/settings" onClick={() => { if (account.current) account.current.open = false }}>設定を開く</Link>
+          <button onClick={logout}><LogOut size={15}/>ログアウト</button></div>
+      </details>
+    </div>
+  </header>
 }

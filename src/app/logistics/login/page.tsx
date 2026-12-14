@@ -1,15 +1,19 @@
-// Sprint 11: 物流パートナー (発送業者 / ロジ会社) ログイン画面。
-
 import { PortalLogin } from '@/components/external/portal-login'
 
-export const metadata = { title: '(bao) — 物流パートナーログイン' }
+export const metadata = { title: 'BAO Connect ｜ 物流パートナーログイン' }
 
-export default function LogisticsLoginPage() {
+export default async function LogisticsLoginPage({searchParams}: {
+  searchParams: Promise<{ task?: string; order?: string }>
+}) {
+  const {task,order} = await searchParams
+  const id = order && /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(order) ? order : null
+  const delivery = '/logistics/shipments' + (id ? '/' + id : '')
   return (
     <PortalLogin
       title="物流パートナーログイン"
-      subtitle="入出庫・出荷指示の確認ができます"
-      redirectTo="/logistics"
+      subtitle="ログイン後に開く作業を選んでください"
+      redirectTo={task === 'delivery' ? delivery : '/logistics'}
+      deliveryPath={delivery}
     />
   )
 }

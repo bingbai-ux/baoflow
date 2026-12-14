@@ -126,9 +126,12 @@ http.createServer(async(req,res)=>{
   if(path.startsWith('/rest/v1/')){
    const table=path.split('/').pop();if(!tables.has(table)||req.method!=='GET'){send({message:'Unsupported synthetic REST request'},400);return}
    const values=[],where=[]
-   for(const [key,value]of url.searchParams){if(['select','order','limit'].includes(key))continue;if(!columns.has(key)||!value.startsWith('eq.'))throw Error('Unsupported synthetic REST filter');values.push(value.slice(3));where.push('"'+key+'"=$'+values.length)}
+   for(const [key,value]of url.searchParams){if(['select','order','limit','offset'].includes(key))continue;if(!columns.has(key)||!value.startsWith('eq.'))throw Error('Unsupported synthetic REST filter');values.push(value.slice(3));where.push('"'+key+'"=$'+values.length)}
    let rows=await runAs(id,async tx=>(await tx.query('select * from '+table+(where.length?' where '+where.join(' and '):''),values)).rows)
    if(table==='inventory_items')rows=await Promise.all(rows.map(async row=>({...row,client:await runAs(id,async tx=>(await tx.query('select company_name,short_name from clients where id=$1',[row.client_id])).rows[0]||null),deal:null})))
+   const total=rows.length,offset=Number(url.searchParams.get('offset')||0)
+   rows=rows.slice(offset,offset+Number(url.searchParams.get('limit')||total))
+   res.setHeader('content-range',rows.length?`${offset}-${offset+rows.length-1}/${total}`:`*/${total}`)
    const single=req.headers.accept?.includes('object');if(single&&rows.length!==1){send({code:'PGRST116',message:'Synthetic no rows'},406);return}
    send(single?rows[0]:rows);return
   }

@@ -5,6 +5,8 @@
 // スタッフ/ロジ会社: 確認 → 出荷 (出庫仕訳) → 納品完了 / 却下
 // 出荷時に inventory_transactions(outbound) を作り、在庫不足はエラーにする。
 
+import { requireSalesAccess } from './deal-access'
+import { readPages } from '@/lib/supabase/read-pages'
 import { revalidatePath } from 'next/cache'
 import { createClient } from '@/lib/supabase/server'
 import { inventoryRpcError, isInventoryInteger } from '@/lib/utils/inventory-validation'
@@ -48,18 +50,12 @@ export async function listShipmentRequests(): Promise<{
   error: string | null
 }> {
   const supabase = await createClient()
-  const { data, error } = await supabase
+  const { rows, error } = await readPages<ShipmentRequestRow>((from,to) => supabase
     .from('shipment_requests')
-    .select(
-      `*,
-       client:clients(company_name, short_name),
-       requester:profiles!shipment_requests_requested_by_fkey(display_name, email),
-       items:shipment_request_items(*, item:inventory_items(item_name, unit, quantity_on_hand))`
-    )
-    .order('created_at', { ascending: false })
-    .limit(80)
-  if (error) return { requests: [], error: error.message }
-  return { requests: (data || []) as ShipmentRequestRow[], error: null }
+    .select(`*, client:clients(company_name,short_name),
+      items:shipment_request_items(*,item:inventory_items(item_name,unit,quantity_on_hand))`, {count:'exact'})
+    .order('created_at',{ascending:false}).order('id').range(from,to).returns<ShipmentRequestRow[]>())
+  return { requests:rows, error }
 }
 
 export interface CreateRequestInput {
@@ -85,11 +81,13 @@ export async function createShipmentRequest(
   }
   if (!input.destination_name?.trim()) return { success: false, error: 'お届け先を入力してください' }
   const requestNo = genRequestNo()
-  const { error } = await supabase.rpc('create_shipment_request_atomic', {
+  const { data, error } = await supabase.rpc('create_shipment_request_atomic', {
     p_input: input, p_request_no: requestNo,
   })
   if (error) return { success: false, error: inventoryRpcError(error) }
 
+  if (!data?.success) return {success:false, error:'出荷の記録を確認できません。再読込して履歴をご確認ください。'}
+  revalidatePath('/')
   revalidatePath('/inventory')
   revalidatePath('/portal')
   revalidatePath('/logistics')
@@ -108,6 +106,10 @@ async function setRequestStatus(
   } = await supabase.auth.getUser()
   if (!user) return { success: false, error: 'ログインしてください' }
 
+  if (to === 'confirmed' || to === 'cancelled') {
+    const denied = await requireSalesAccess(supabase)
+    if (denied) return { success:false, error:denied }
+  }
   const { data: current } = await supabase
     .from('shipment_requests')
     .select('status')
@@ -126,6 +128,7 @@ async function setRequestStatus(
     .single()
   if (error) return { success: false, error: error.message }
 
+  revalidatePath('/')
   revalidatePath('/inventory')
   revalidatePath('/portal')
   revalidatePath('/logistics')
@@ -158,8 +161,10 @@ export async function shipShipmentRequest(
   } = await supabase.auth.getUser()
   if (!user) return { success: false, error: 'ログインしてください' }
 
-  const { error } = await supabase.rpc('ship_shipment_request_atomic', { p_request_id: requestId })
+  const { data, error } = await supabase.rpc('ship_shipment_request_atomic', { p_request_id: requestId })
   if (error) return { success: false, error: inventoryRpcError(error) }
+  if (!data?.success) return {success:false, error:'出荷の記録を確認できません。再読込して履歴をご確認ください。'}
+  revalidatePath('/')
   revalidatePath('/inventory')
   revalidatePath('/portal')
   revalidatePath('/logistics')

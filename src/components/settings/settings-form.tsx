@@ -7,12 +7,12 @@ import type { CompanyInfoPhase1, BankAccountPhase1 } from '@/lib/types'
 
 interface SettingsFormProps {
   initial: {
-    default_exchange_rate: number
-    default_tax_rate: number
-    default_cost_ratio: number
-    default_china_freight_rate_yuan_per_kg: number
-    default_yuan_to_usd_rate: number
-    default_pantone_color_fee_yuan: number
+    default_exchange_rate: number | null
+    default_tax_rate: number | null
+    default_cost_ratio: number | null
+    default_china_freight_rate_yuan_per_kg: number | null
+    default_yuan_to_usd_rate: number | null
+    default_pantone_color_fee_yuan: number | null
     company_info_phase1: CompanyInfoPhase1 | null
     bank_accounts_phase1: BankAccountPhase1[] | null
     default_shipping_address: string | null
@@ -32,14 +32,17 @@ interface SettingsFormProps {
 export function SettingsForm({ initial, profile }: SettingsFormProps) {
   const [isPending, startTransition] = useTransition()
   const [isFetching, startFetch] = useTransition()
+  const [pane, setPane] = useState(0)
+  const [changed, setChanged] = useState<number[]>([])
+  const markChanged = () => setChanged(list => list.includes(pane) ? list : [...list, pane])
   const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
 
-  const [exchangeRate, setExchangeRate] = useState(String(initial.default_exchange_rate))
-  const [taxRate, setTaxRate] = useState(String(initial.default_tax_rate))
-  const [costRatio, setCostRatio] = useState(String(initial.default_cost_ratio))
-  const [yuanRate, setYuanRate] = useState(String(initial.default_yuan_to_usd_rate))
-  const [freightRate, setFreightRate] = useState(String(initial.default_china_freight_rate_yuan_per_kg))
-  const [pantoneFee, setPantoneFee] = useState(String(initial.default_pantone_color_fee_yuan))
+  const [exchangeRate, setExchangeRate] = useState(String(initial.default_exchange_rate ?? ''))
+  const [taxRate, setTaxRate] = useState(String(initial.default_tax_rate ?? ''))
+  const [costRatio, setCostRatio] = useState(String(initial.default_cost_ratio ?? ''))
+  const [yuanRate, setYuanRate] = useState(String(initial.default_yuan_to_usd_rate ?? ''))
+  const [freightRate, setFreightRate] = useState(String(initial.default_china_freight_rate_yuan_per_kg ?? ''))
+  const [pantoneFee, setPantoneFee] = useState(String(initial.default_pantone_color_fee_yuan ?? ''))
 
   const [company, setCompany] = useState<CompanyInfoPhase1>(
     initial.company_info_phase1 || {}
@@ -59,40 +62,39 @@ export function SettingsForm({ initial, profile }: SettingsFormProps) {
   const handleSave = (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault()
     setMessage(null)
-    const er = Number(exchangeRate)
-    const tr = Number(taxRate)
-    const cr = Number(costRatio)
-    if (!Number.isFinite(er) || er <= 0) return setMessage({ type: 'error', text: '為替レートは正の数を入力してください' })
-    if (!Number.isFinite(tr) || tr < 0) return setMessage({ type: 'error', text: '消費税率は 0 以上の数を入力してください' })
-    if (!Number.isFinite(cr) || cr <= 0 || cr > 1)
-      return setMessage({ type: 'error', text: '掛け率は 0 < x ≦ 1 で入力してください' })
-
-    const yr = Number(yuanRate)
-    const fr = Number(freightRate)
-    const pf = Number(pantoneFee)
-    if (!Number.isFinite(yr) || yr <= 0) return setMessage({ type: 'error', text: '元/USD レートは正の数で入力してください' })
-    if (!Number.isFinite(fr) || fr < 0) return setMessage({ type: 'error', text: '中国運賃 元/kg は 0 以上で入力してください' })
-    if (!Number.isFinite(pf) || pf < 0) return setMessage({ type: 'error', text: 'パントン指定料 元 は 0 以上で入力してください' })
-
+    if (pane === 4) return
+    if (pane === 0) {
+      const values = [exchangeRate, taxRate, costRatio, yuanRate, freightRate, pantoneFee]
+      if (values.some(v => !v.trim() || !Number.isFinite(Number(v)))) {
+        return setMessage({type:'error', text:'未入力または数値でない項目があります。費用がない場合は0を入力してください。'})
+      }
+      if (Number(exchangeRate) <= 0 || Number(yuanRate) <= 0) return setMessage({type:'error',text:'為替レートは0より大きい数値で入力してください。'})
+      if (Number(costRatio) <= 0 || Number(costRatio) > 1) return setMessage({type:'error',text:'掛け率は0より大きく1以下で入力してください。'})
+      if ([taxRate,freightRate,pantoneFee].some(v => Number(v) < 0)) return setMessage({type:'error',text:'税率と費用は0以上で入力してください。'})
+    }
+    if (pane === 1 && banks.some(b => !b.bank_name?.trim())) {
+      return setMessage({type:'error',text:'銀行名を入力してください。使わない口座は削除してください。'})
+    }
+    // 非表示の項目に古い設定や未登録の初期値を書き戻さない。
+    const input = pane === 0 ? {
+      default_exchange_rate:Number(exchangeRate), default_tax_rate:Number(taxRate), default_cost_ratio:Number(costRatio),
+      default_yuan_to_usd_rate:Number(yuanRate), default_china_freight_rate_yuan_per_kg:Number(freightRate),
+      default_pantone_color_fee_yuan:Number(pantoneFee),
+    } : pane === 1 ? {
+      company_info_phase1:company, bank_accounts_phase1:banks,
+    } : pane === 2 ? {
+      default_shipping_address:shippingAddress.trim() || null,
+    } : {
+      quote_default_text:quoteText.trim() || null, invoice_default_text:invoiceText.trim() || null,
+      delivery_note_default_text:deliveryText.trim() || null, rfq_default_text:rfqText.trim() || null,
+    }
     startTransition(async () => {
-      const result = await updateSettings({
-        default_exchange_rate: er,
-        default_tax_rate: tr,
-        default_cost_ratio: cr,
-        default_yuan_to_usd_rate: yr,
-        default_china_freight_rate_yuan_per_kg: fr,
-        default_pantone_color_fee_yuan: pf,
-        company_info_phase1: company,
-        bank_accounts_phase1: banks.filter((b) => b.bank_name?.trim()),
-        default_shipping_address: shippingAddress.trim() || null,
-        // Sprint 9: 帳票定型文
-        quote_default_text: quoteText.trim() || null,
-        invoice_default_text: invoiceText.trim() || null,
-        delivery_note_default_text: deliveryText.trim() || null,
-        rfq_default_text: rfqText.trim() || null,
-      } as never)
+      const result = await updateSettings(input)
       if (result.error) setMessage({ type: 'error', text: result.error })
-      else setMessage({ type: 'success', text: '保存しました' })
+      else {
+        setMessage({ type: 'success', text: '保存しました' })
+        setChanged(list => list.filter(i => i !== pane))
+      }
     })
   }
 
@@ -113,7 +115,14 @@ export function SettingsForm({ initial, profile }: SettingsFormProps) {
   }
 
   return (
-    <form onSubmit={handleSave} className="space-y-6 max-w-3xl">
+    <form onSubmit={handleSave} className="setup-form" onChange={markChanged}
+      data-case-unsaved={changed.length > 0 || undefined}>
+      <div className="case-views" role="group" aria-label="基本設定の分類">
+        {['見積計算','従来の帳票','配送先','定型文','プロフィール'].map((label,i) =>
+          <button key={label} type="button" aria-pressed={pane === i} disabled={isPending || isFetching} onClick={() => {setPane(i);setMessage(null)}}>
+            {label}{changed.includes(i) && <small>未保存</small>}
+          </button>)}
+      </div>
       {message && (
         <div
           role={message.type === 'error' ? 'alert' : 'status'}
@@ -128,7 +137,7 @@ export function SettingsForm({ initial, profile }: SettingsFormProps) {
       )}
 
       {/* 計算デフォルト */}
-      <div className="bg-white rounded-[16px] border border-[rgba(53,30,40,0.06)] p-5 space-y-4">
+      <fieldset disabled={isPending || isFetching || pane !== 0} hidden={pane !== 0} className="bg-white rounded-[16px] border p-5 space-y-4">
         <div>
           <h2 className="text-[14px] font-body font-semibold text-[#351E28]">見積計算のデフォルト</h2>
           <p className="text-[11px] text-[#84787D] font-body mt-0.5">
@@ -215,14 +224,14 @@ export function SettingsForm({ initial, profile }: SettingsFormProps) {
             />
           </Field>
         </div>
-      </div>
+      </fieldset>
 
       {/* 会社情報 */}
-      <div className="bg-white rounded-[16px] border border-[rgba(53,30,40,0.06)] p-5 space-y-4">
+      <fieldset disabled={isPending || pane !== 1} hidden={pane !== 1} className="bg-white rounded-[16px] border p-5 space-y-4">
         <div>
           <h2 className="text-[14px] font-body font-semibold text-[#351E28]">会社情報 (帳票発行用)</h2>
           <p className="text-[11px] text-[#84787D] font-body mt-0.5">
-            見積書/請求書/納品書の右上に表示されます。
+            従来の帳票用です。新しい請求書の名義・口座は「発行元の会社」で設定します。
           </p>
         </div>
         <div className="grid grid-cols-2 gap-3">
@@ -252,18 +261,18 @@ export function SettingsForm({ initial, profile }: SettingsFormProps) {
             <input value={company.representative || ''} onChange={(e) => setCompany({ ...company, representative: e.target.value })} className={inputClass} />
           </Field>
         </div>
-      </div>
+      </fieldset>
 
       {/* 振込先 */}
-      <div className="bg-white rounded-[16px] border border-[rgba(53,30,40,0.06)] p-5 space-y-3">
+      <fieldset disabled={isPending || pane !== 1} hidden={pane !== 1} className="bg-white rounded-[16px] border p-5 space-y-3">
         <div className="flex items-baseline justify-between">
           <div>
             <h2 className="text-[14px] font-body font-semibold text-[#351E28]">振込先銀行口座</h2>
-            <p className="text-[11px] text-[#84787D] font-body mt-0.5">請求書に表示されます。</p>
+            <p className="text-[11px] text-[#84787D] font-body mt-0.5">従来の請求書に表示されます。</p>
           </div>
           <button
             type="button"
-            onClick={() => setBanks([...banks, { bank_name: '' }])}
+            onClick={() => { markChanged(); setBanks([...banks, { bank_name: '' }]) }}
             className="text-[12px] font-body text-[#666C14] hover:underline inline-flex items-center gap-1"
           >
             <Plus className="w-3 h-3" /> 追加
@@ -278,7 +287,7 @@ export function SettingsForm({ initial, profile }: SettingsFormProps) {
               <span className="text-[11px] text-[#84787D]">口座 {i + 1}</span>
               <button
                 type="button"
-                onClick={() => setBanks(banks.filter((_, j) => j !== i))}
+                onClick={() => { markChanged(); setBanks(banks.filter((_, j) => j !== i)) }}
                 className="text-[#B03616] hover:underline text-[11px] inline-flex items-center gap-1"
               >
                 <Trash2 className="w-3 h-3" /> 削除
@@ -296,21 +305,21 @@ export function SettingsForm({ initial, profile }: SettingsFormProps) {
             <input placeholder="SWIFT code (海外送金時, 任意)" value={bank.swift_code || ''} onChange={(e) => updateBank(i, { swift_code: e.target.value })} className={inputClass} />
           </div>
         ))}
-      </div>
+      </fieldset>
 
       {/* 配送先 */}
-      <div className="bg-white rounded-[16px] border border-[rgba(53,30,40,0.06)] p-5 space-y-3">
+      <fieldset disabled={isPending || pane !== 2} hidden={pane !== 2} className="bg-white rounded-[16px] border p-5 space-y-3">
         <div>
           <h2 className="text-[14px] font-body font-semibold text-[#351E28]">デフォルト配送先 (納品書用)</h2>
           <p className="text-[11px] text-[#84787D] font-body mt-0.5">
             納品書発行時に初期値として使われます。各納品書で個別に上書き可能。
           </p>
         </div>
-        <textarea value={shippingAddress} onChange={(e) => setShippingAddress(e.target.value)} rows={3} placeholder="例: サンキューコーポレーション八王子ロジスティックスセンター&#10;〒192-0375 東京都八王子市鑓水２丁目１７５−１" className={`${inputClass} resize-y`} />
-      </div>
+        <textarea aria-label="納品書の配送先" value={shippingAddress} onChange={(e) => setShippingAddress(e.target.value)} rows={3} placeholder="例: サンキューコーポレーション八王子ロジスティックスセンター&#10;〒192-0375 東京都八王子市鑓水２丁目１７５−１" className={`${inputClass} resize-y`} />
+      </fieldset>
 
       {/* Sprint 9: 帳票定型文 */}
-      <div className="bg-white rounded-[16px] border border-[rgba(53,30,40,0.06)] p-5 space-y-4">
+      <fieldset disabled={isPending || pane !== 3} hidden={pane !== 3} className="bg-white rounded-[16px] border p-5 space-y-4">
         <div>
           <h2 className="text-[14px] font-body font-semibold text-[#351E28]">帳票の定型文</h2>
           <p className="text-[11px] text-[#84787D] font-body mt-0.5">
@@ -353,26 +362,25 @@ export function SettingsForm({ initial, profile }: SettingsFormProps) {
             className={`${inputClass} resize-y`}
           />
         </Field>
-      </div>
+      </fieldset>
 
       {/* プロフィール (読み取り専用) */}
-      <div className="bg-white rounded-[16px] border border-[rgba(53,30,40,0.06)] p-5">
+      <div hidden={pane !== 4} className="bg-white rounded-[16px] border p-5">
         <h2 className="text-[14px] font-body font-semibold text-[#351E28] mb-3">プロフィール</h2>
         <dl className="space-y-2 text-[13px] font-body">
           <Row label="表示名" value={profile.display_name || '(未設定)'} />
           <Row label="メール" value={profile.email || '-'} />
           <Row label="役割" value={profile.role || '-'} />
         </dl>
-        <p className="mt-3 text-[11px] text-[#84787D] font-body">※ プロフィール編集は Phase 2 で対応予定です。</p>
       </div>
 
-      <div className="sticky bottom-4">
+      <div hidden={pane === 4}>
         <button
           type="submit"
           disabled={isPending || isFetching}
           className="min-h-[44px] bg-[#E9F056] text-[#666C14] rounded-full px-6 py-2.5 text-[13px] font-medium font-body disabled:opacity-50 shadow"
         >
-          {isPending ? '保存中...' : 'すべて保存'}
+          {isPending ? '保存中...' : 'この項目を保存'}
         </button>
       </div>
     </form>

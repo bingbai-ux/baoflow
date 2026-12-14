@@ -1,4 +1,5 @@
 'use client'
+import { canLeaveWork } from './staff-content'
 
 import { useEffect, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
@@ -31,7 +32,7 @@ export function NotifPopover() {
   useEffect(() => {
     if (!notifOpen) return
     const onClick = (e: MouseEvent) => {
-      if (popRef.current && !popRef.current.contains(e.target as Node)) closeNotif()
+      if (popRef.current && !popRef.current.contains(e.target as Node) && !(e.target as Element).closest('[aria-label="通知を開く"]')) closeNotif()
     }
     const t = setTimeout(() => document.addEventListener('mousedown', onClick), 0)
     return () => {
@@ -43,6 +44,7 @@ export function NotifPopover() {
   if (!notifOpen) return null
 
   const select = (n: NotifItem) => {
+    if (!canLeaveWork()) return
     closeNotif()
     if (n.href) router.push(n.href)
     else if (n.dealId) router.push(`/deals/${n.dealId}`)

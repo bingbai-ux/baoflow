@@ -17,7 +17,13 @@ const post = (request: APIRequestContext, table: string, data: object) => reques
 const panel = (page: Page) => page.getByRole('region', { name: '入稿と前払い' })
 const step = (page: Page, name: string) => panel(page).getByRole('list', { name: '入稿の手順' }).getByRole('listitem').filter({ hasText: name }).first()
 async function open(page: Page) { await page.goto(`/deals/${deal}?step=9`); await page.waitForLoadState('networkidle') }
-const record = async (page: Page, name: string) => { await step(page, name).getByRole('button', { name: '記録する' }).click(); await expect(step(page, name)).toContainText('記録済み') }
+const record = async (page: Page, name: string) => {
+  await step(page, name).getByRole('button', { name: '記録する' }).click()
+  if (name === '工場がデータを確認') {
+    await expect(panel(page).getByText(/工場確認済み/)).toBeVisible()
+    await expect(panel(page).locator('ol[aria-label="入稿の手順"]')).toBeHidden()
+  } else await expect(step(page, name)).toContainText('記録済み')
+}
 const attach = (page: Page, label: string, name: string) => panel(page).getByLabel(label).setInputFiles({ name, mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.4 test') })
 
 test.beforeEach(async ({ context, request }) => {
@@ -54,9 +60,20 @@ test('顧客がデータを用意: ファイル登録 → 受領 → 工場へ �
   await expect(panel(page)).toContainText('工場確認済み')
   await expect(start).toBeDisabled() // 前払いがまだ
   await shot(page, '60-intake-steps')
+  const records = panel(page).getByText('入稿履歴とファイルを見る（顧客が用意）')
+  await records.click()
+  await expect(step(page, '工場がデータを確認')).toContainText('記録済み')
+  await step(page, '工場がデータを確認').getByRole('button', { name: '取り消す' }).click()
+  await expect(records).toHaveCount(0)
+  await record(page, '工場がデータを確認')
 
   await panel(page).getByRole('group', { name: '前払いの割合' }).getByRole('button', { name: '50%' }).click()
   await expect(panel(page)).toContainText('目安 $512.50'); await expect(panel(page)).toContainText('原価 $1,025.00 × 50%')
+  await expect(panel(page).getByRole('button',{name:'振込を記録する'})).toBeDisabled()
+  await panel(page).getByLabel('振り込んだ金額 $').fill('512.509')
+  await expect(panel(page).getByRole('button',{name:'振込を記録する'})).toBeDisabled()
+  await panel(page).getByRole('button',{name:'目安額を入力'}).click()
+  await expect(panel(page).getByLabel('振り込んだ金額 $')).toHaveValue('512.50')
   await panel(page).getByLabel('メモ').fill('Wise 送金')
   await panel(page).getByRole('button', { name: '振込を記録する' }).click()
   await expect(panel(page)).toContainText('・ $512.50（50%）'); await expect(panel(page)).toContainText('支払い済み')
@@ -105,6 +122,13 @@ test('工場の雛形を使う: 5つの手順を順に記録。直前の記録�
   await open(page)
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0)
   await shot(page, '62-mobile-intake')
+  await expect(page.locator('.stage-due')).toHaveText('納期未設定')
+  await expect(page.locator('.stage-due').getByText('納期未設定')).toBeVisible()
+  await expect(panel(page).getByLabel('振り込んだ金額 $')).toBeInViewport()
+  await panel(page).getByText('入稿履歴とファイルを見る（工場の雛形）').click()
+  await expect(step(page, '工場がデータを確認')).toContainText('記録済み')
+  await step(page,'顧客から入稿データを受け取る').locator('summary').click()
+  await expect(panel(page).getByRole('list', {name:'入稿データのファイル'})).toContainText('artwork.pdf')
 })
 
 test('契約成立の前は入稿を始められない', async ({ page, request }) => {

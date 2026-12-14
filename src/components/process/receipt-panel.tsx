@@ -2,6 +2,7 @@
 
 // 再設計 工程9: 検収（到着を記録 → 顧客が受領 → 納品書を送って完了）と、同じ内容での次回オーダー。
 
+import { copyLink } from '@/lib/process/copy-link'
 import { useState, useTransition } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
@@ -66,7 +67,7 @@ export function ReceiptPanel({ dealId, receipts, shippedOn, lines, today, readOn
       {error && <p role="alert" className="rounded-[16px] border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] p-3 text-[12.5px] text-[#B03616] break-words">{error}</p>}
       {notice && <p role="alert" className="rounded-[16px] border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] p-3 text-[12.5px] text-[#B03616] break-words">{notice}</p>}
       {link && <p className="flex flex-wrap items-center gap-2 text-[12.5px]"><span className="text-[#84787D]">確認ページ</span><a href={link} target="_blank" rel="noreferrer" className="break-all underline">{link}</a>
-        <button type="button" className={ghost} onClick={() => navigator.clipboard?.writeText(link).then(() => toast('リンクをコピーしました'))}>コピー</button></p>}
+        <button type="button" className={ghost} onClick={() => copyLink(link, toast)}>コピー</button></p>}
 
       {rows.length > 0 && (
         <div className="overflow-x-auto rounded-[16px] border border-[#E2E1DA] bg-white">

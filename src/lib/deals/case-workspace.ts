@@ -21,7 +21,7 @@ export function caseAction(status: SimpleStatus, e: CaseEvidence) {
     if (!e.pricedQuotes) return e.rfqs
       ? { label: '工場回答を確認', step: 4, reason: '工場単価の確認が必要' }
       : { label: '工場へ見積を依頼', step: 3, reason: '工場単価が未登録' }
-    if (!e.approvedQuotes) return { label: '売値を比較して採用', step: 6, reason: '採用見積が未登録' }
+    if (!e.approvedQuotes) return { label: '価格を決めて提示', step: 6, reason: '数量ごとの原価・提示単価と製造日数を確認します。' }
     if (e.missingAmounts || e.invalidApprovedQuotes) return { label: '採用見積の金額を確認', step: 6, reason: '採用見積の数量・金額の確認が必要' }
     return e.quotationDocs
       ? { label: '見積書・顧客承認を確認', step: 7, reason: '発行と顧客承認は別の確認' }
@@ -66,6 +66,6 @@ export function safeCaseReturn(value: string | null | undefined) {
   if (!value) return '/deals'
   try {
     const url = new URL(value, 'https://case.invalid')
-    return url.origin === 'https://case.invalid' && url.pathname === '/deals' ? url.pathname + url.search : '/deals'
+    return url.origin === 'https://case.invalid' && (url.pathname === '/deals' || url.pathname === '/') ? url.pathname + url.search : '/deals'
   } catch { return '/deals' }
 }

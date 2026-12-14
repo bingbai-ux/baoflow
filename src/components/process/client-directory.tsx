@@ -31,14 +31,14 @@ export function ClientDirectory({ clients }: { clients: DirectoryClient[] }) {
     <div className="space-y-4 py-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div><h1 className="text-[21px] font-extrabold">取引先</h1><p className="text-[12.5px] text-[#84787D] tabular-nums">登録 {clients.length}社 · 進行中の案件がある取引先 {clients.filter(c => c.activeCount > 0).length}社</p></div>
-        <button type="button" onClick={() => setCreating(v => !v)} aria-expanded={creating} className={button + ' bg-[#351E28] text-[#C9A2B8] !border-[#351E28]'}>{creating ? '登録をやめる' : '新しい取引先を登録'}</button>
+        <button type="button" onClick={() => setCreating(v => !v)} aria-expanded={creating} className={button + ' bg-[#E9F056] text-[#666C14] border-transparent'}>{creating ? '登録をやめる' : '新しい取引先を登録'}</button>
       </div>
       {creating && <NewClientForm onBack={() => setCreating(false)} onCreated={c => router.push(`/clients/${c.id}`)} />}
       <div className="flex flex-wrap gap-2">
         <label className="min-w-[180px] flex-1"><span className="sr-only">取引先をさがす</span><input type="search" value={query} onChange={e => setQuery(e.target.value)} placeholder="会社名・ブランド・担当者でさがす" className="min-h-[44px] w-full rounded-input border border-[#E2E1DA] bg-white px-3 text-[13px]" /></label>
         <div role="group" aria-label="並び順" className="flex flex-wrap gap-1">
           {([['recent', '最近の案件順'], ['count', '案件の多い順'], ['name', '名前順']] as [Sort, string][]).map(([k, t]) =>
-            <button key={k} type="button" aria-pressed={sort === k} onClick={() => setSort(k)} className={button + (sort === k ? ' bg-[#351E28] text-[#C9A2B8] !border-[#351E28]' : ' bg-white')}>{t}</button>)}
+            <button key={k} type="button" aria-pressed={sort === k} onClick={() => setSort(k)} className={button + (sort === k ? ' bg-[#E9F056] text-[#666C14] border-transparent' : ' bg-white')}>{t}</button>)}
         </div>
       </div>
       <div role="table" aria-label="取引先一覧" className="overflow-hidden rounded-card border border-[#E2E1DA] bg-white">

@@ -1,9 +1,10 @@
 'use client'
+import Link from 'next/link'
 
 // Sprint 12: クライアントポータル。
 // 自社の在庫をリアルタイム閲覧 / 発注 (出荷依頼) / 出荷依頼履歴 / 入庫予定 / 発送履歴。
 
-import { useMemo, useState, useTransition } from 'react'
+import { useEffect, useMemo, useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
 import { SectionNavigation, useSectionNavigation } from '@/components/ui/section-navigation'
 import { createShipmentRequest, type ShipmentRequestRow } from '@/lib/actions/shipment-requests'
@@ -33,6 +34,7 @@ const inputCls =
 
 export function ClientPortal({ clientName, items, requests, inbound, outbound, deals }: Props) {
   const {toast}=useUi()
+  const [startOrder, setStartOrder] = useState<string | null>(null)
   const [tab, setTab] = useSectionNavigation<Tab>(['stock', 'order', 'history', 'shipping', 'deals'], 'stock')
   const inTransit = inbound.filter((s) => s.status === 'in_transit')
 
@@ -49,9 +51,9 @@ export function ClientPortal({ clientName, items, requests, inbound, outbound, d
       <div>
         <h1 className="font-display text-[20px] font-bold">{clientName} さま</h1>
         <p className="text-[12px] text-[#84787D] mt-0.5">
-          表示時点の保管在庫です。最新情報は再読込して確認できます。
-          {inTransit.length > 0 && (
-            <span className="ml-2 rounded-full bg-[#D7EFFF] text-[#33566F] text-[10.5px] font-bold px-2 py-[2px]">
+          {tab === 'order' ? '商品ごとの出荷数とお届け先を入力してください。' : tab === 'stock' ? '倉庫にお預かりしている商品です。' : tab === 'deals' ? '仕様確認・入稿などのご依頼は、担当者から届いた専用リンクでご確認ください。' : null}
+          {tab === 'stock' && inTransit.length > 0 && (
+            <span className="inline-block ml-2 rounded-full bg-[#D7EFFF] text-[#33566F] text-[10.5px] font-bold px-2 py-[2px]">
               入庫予定 {inTransit.length}件 輸送中
             </span>
           )}
@@ -60,11 +62,18 @@ export function ClientPortal({ clientName, items, requests, inbound, outbound, d
 
       <SectionNavigation label="お客様の表示" items={TABS} value={tab} onChange={setTab} />
 
-      {tab === 'stock' && <StockTab items={items} inbound={inTransit} />}
-      {tab === 'order' && <OrderTab items={items} onDone={() => {setTab('history');toast('出荷依頼を保存しました。営業の承認をお待ちください。')}} />}
+      {tab === 'stock' && <StockTab items={items} inbound={inTransit} request={id => {setStartOrder(id);setTab('order')}} />}
+      <div hidden={tab !== 'order'}>
+        <OrderTab items={items} focus={tab === 'order' ? startOrder : null}
+          onDone={() => {setStartOrder(null);setTab('history');toast('出荷依頼を保存しました。営業の承認をお待ちください。')}} />
+      </div>
       {tab === 'history' && <HistoryTab requests={requests} />}
       {tab === 'shipping' && <ShippingHistory txs={outbound} />}
       {tab === 'deals' && <DealsTab deals={deals} />}
+      <details className="partner-extras"><summary>保管料・サンプルの請求書</summary>
+        <Link href="/portal/invoices">保管料請求書を確認</Link>
+        <Link href="/portal/samples">サンプル請求を確認</Link>
+      </details>
     </div>
   )
 }
@@ -120,7 +129,7 @@ function DealsTab({ deals }: { deals: PortalDeal[] }) {
   )
 }
 
-function StockTab({ items, inbound }: { items: InventoryItemRow[]; inbound: InboundShipmentRow[] }) {
+function StockTab({ items, inbound, request }: { items: InventoryItemRow[]; inbound: InboundShipmentRow[]; request: (id:string) => void }) {
   const [search,setSearch]=useState('')
   const visible=items.filter(i=>matchesSearch(search,[i.item_name,i.item_code,i.warehouse_name,i.location_note]))
   return (
@@ -132,47 +141,27 @@ function StockTab({ items, inbound }: { items: InventoryItemRow[]; inbound: Inbo
           お預かり中の在庫はまだありません。
         </p>
       ) : (
-        <div className="bg-white rounded-[16px] border border-[#E2E1DA] overflow-x-auto">
-          <table className="w-full text-[12px]" style={{ fontVariantNumeric: 'tabular-nums' }}>
-            <thead>
-              <tr className="bg-[#FBFAF6] text-[#84787D] text-[10.5px] font-bold border-b border-[#E2E1DA]">
-                <th className="text-left px-4 py-2">商品</th>
-                <th className="text-left px-3 py-2">品番</th>
-                <th className="text-right px-3 py-2">現在庫</th>
-                <th className="text-right px-3 py-2">カートン</th>
-                <th className="text-left px-4 py-2">保管場所</th>
-              </tr>
-            </thead>
-            <tbody>
-              {visible.map((i, idx) => (
-                <tr key={i.id} className={`border-b border-[#EFEFEA] last:border-b-0 ${idx % 2 ? 'bg-[#FBFAF6]' : ''}`}>
-                  <td className="px-4 py-2 font-bold text-[#351E28]">
-                    <span className="flex items-center gap-2.5">
-                      {i.thumbnail_url ? (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img src={i.thumbnail_url} alt="" className="w-10 h-10 rounded-[10px] object-cover border border-[#E2E1DA] flex-shrink-0" />
-                      ) : (
-                        <span className="w-10 h-10 rounded-[10px] bg-[#EFEFEA] flex-shrink-0" />
-                      )}
-                      {i.item_name}
-                    </span>
-                  </td>
-                  <td className="px-3 py-2 fc-num text-[#84787D]">{i.item_code || '—'}</td>
-                  <td className="px-3 py-2 text-right">
-                    <span className="fc-num font-extrabold text-[15px] text-[#351E28]">
-                      {i.quantity_on_hand.toLocaleString()}
-                    </span>
-                    <span className="text-[10.5px] text-[#84787D] ml-0.5">{i.unit}</span>
-                  </td>
-                  <td className="px-3 py-2 text-right fc-num">{i.cartons_on_hand ?? '—'}</td>
-                  <td className="px-4 py-2 text-[#84787D]">
-                    {[i.warehouse_name, i.location_note].filter(Boolean).join(' ') || '—'}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <ul aria-label="お預かり中の在庫" className="kept-stock">
+          {visible.map(i => (
+            <li key={i.id}>
+              <div>
+                {i.thumbnail_url && (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img src={i.thumbnail_url} alt="" width="42" height="42" />
+                )}
+                <div><strong>{i.item_name}</strong>
+                  <small>{[i.item_code,i.warehouse_name,i.location_note].filter(Boolean).join(' ・ ')}</small>
+                </div>
+              </div>
+              <div className="stock-units"><strong>{i.quantity_on_hand.toLocaleString('ja-JP')}</strong> {i.unit}
+                {i.cartons_on_hand != null && <small>{i.cartons_on_hand.toLocaleString('ja-JP')} 箱</small>}
+              </div>
+              {i.quantity_on_hand > 0
+                ? <button type="button" onClick={() => request(i.id)} aria-label={i.item_name + ' の出荷を依頼'}>出荷依頼 →</button>
+                : <span>在庫なし</span>}
+            </li>
+          ))}
+        </ul>
       )}
 
       {inbound.length > 0 && (
@@ -203,7 +192,7 @@ function StockTab({ items, inbound }: { items: InventoryItemRow[]; inbound: Inbo
   )
 }
 
-function OrderTab({ items, onDone }: { items: InventoryItemRow[]; onDone: () => void }) {
+function OrderTab({ items, focus, onDone }: { items: InventoryItemRow[]; focus: string | null; onDone: () => void }) {
   const router = useRouter()
   const [pending, startTransition] = useTransition()
   const [qty, setQty] = useState<Record<string, string>>({})
@@ -213,16 +202,29 @@ function OrderTab({ items, onDone }: { items: InventoryItemRow[]; onDone: () => 
   const [note, setNote] = useState('')
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
 
+  useEffect(() => {
+    if (focus) document.getElementById('order-' + focus)?.focus()
+  }, [focus])
+
   const selected = useMemo(
     () =>
       items
-        .map((i) => ({ item: i, q: Math.floor(Number(qty[i.id] || 0)) }))
+        .map((i) => ({ item: i, q: Number(qty[i.id] || 0) }))
         .filter((x) => x.q > 0),
     [items, qty]
   )
 
+  const errors = items.flatMap(item => {
+    const value = qty[item.id]
+    if (!value) return []
+    const reason = !/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))
+      ? '出荷数は0以上の整数で入力してください。'
+      : Number(value) > item.quantity_on_hand ? '現在庫を超えています。' : null
+    return reason ? [{id:item.id, name:item.item_name, reason}] : []
+  })
   const submit = () =>
     startTransition(async () => {
+      if (errors.length || !selected.length || !destName.trim()) return
       setMsg(null)
       const r = await createShipmentRequest({
         destination_name: destName,
@@ -248,31 +250,37 @@ function OrderTab({ items, onDone }: { items: InventoryItemRow[]; onDone: () => 
   if (items.length === 0)
     return (
       <p className="text-[12.5px] text-[#84787D] bg-white rounded-[16px] border border-[#E2E1DA] px-4 py-6">
-        発注できる在庫がまだありません。
+        出荷できる在庫がまだありません。
       </p>
     )
 
   return (
     <div className="space-y-3">
-      <div className="bg-white rounded-[16px] border border-[#E2E1DA] overflow-x-auto">
+      <div className="stock-order bg-white rounded-[16px] border border-[#E2E1DA] overflow-x-auto">
         <table className="w-full text-[12px]" style={{ fontVariantNumeric: 'tabular-nums' }}>
           <thead>
             <tr className="bg-[#FBFAF6] text-[#84787D] text-[10.5px] font-bold border-b border-[#E2E1DA]">
               <th className="text-left px-4 py-2">商品</th>
               <th className="text-right px-3 py-2">現在庫</th>
-              <th className="text-right px-4 py-2 w-[140px]">発注数</th>
+              <th className="text-right px-4 py-2 w-[140px]">出荷数</th>
             </tr>
           </thead>
           <tbody>
             {items.map((i) => (
               <tr key={i.id} className="border-b border-[#EFEFEA] last:border-b-0">
-                <td className="px-4 py-2 font-bold text-[#351E28]">{i.item_name}</td>
+                <td className="px-4 py-2 font-bold text-[#351E28]">{i.item_name}
+                  {i.item_code && <small className="block">{i.item_code}</small>}
+                </td>
                 <td className="px-3 py-2 text-right fc-num">
                   {i.quantity_on_hand.toLocaleString()} {i.unit}
                 </td>
                 <td className="px-4 py-2 text-right">
                   <input
-                    type="number"
+                    type="number" inputMode="numeric" step={1}
+                    id={'order-' + i.id} aria-label={i.item_name + ' の出荷数'}
+                    aria-invalid={errors.some(e => e.id === i.id)}
+                    aria-describedby={errors.some(e => e.id === i.id) ? 'shipment-errors' : undefined}
+                    disabled={pending || i.quantity_on_hand <= 0}
                     min={0}
                     max={i.quantity_on_hand}
                     value={qty[i.id] || ''}
@@ -313,17 +321,20 @@ function OrderTab({ items, onDone }: { items: InventoryItemRow[]; onDone: () => 
           </p>
         )}
 
-        <p id="shipment-requirement" role="status" className="text-[12px] text-[#84787D]">{selected.length===0?'商品ごとの出荷数量を入力してください。':!destName.trim()?'届け先名を入力してください。':'依頼後は営業が内容を確認し、承認後に倉庫が出荷します。'}</p>
+        {errors.length > 0 && <div role="alert" id="shipment-errors">
+          {errors.map(e => <a key={e.id} href={'#order-' + e.id}>{e.name}　{e.reason}</a>)}
+        </div>}
+        <p id="shipment-requirement" hidden={errors.length > 0} role="status" className="text-[12px] text-[#84787D]">{selected.length===0?'商品ごとの出荷数量を入力してください。':!destName.trim()?'届け先名を入力してください。':'依頼後は営業が内容を確認し、承認後に倉庫が出荷します。'}</p>
         <button
           type="button"
           aria-describedby="shipment-requirement"
           onClick={submit}
-          disabled={pending || selected.length === 0 || !destName.trim()}
+          disabled={pending || errors.length > 0 || selected.length === 0 || !destName.trim()}
           className="w-full rounded-full bg-[#E9F056] text-[#666C14] text-[13px] font-extrabold py-2.5 disabled:opacity-40 hover:brightness-95"
         >
           {pending
             ? '送信中…'
-            : selected.length === 0
+            : errors.length > 0 ? '出荷数を確認してください' : selected.length === 0
               ? '出荷数量を入力してください'
               : `${selected.length}品目をこの内容で出荷を依頼`}
         </button>

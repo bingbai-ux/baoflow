@@ -4,6 +4,7 @@
 // スタッフとロジ会社の両方が操作できる (RLS: staff_full_access / logistics_access)。
 // 検収確定で inventory_items(無ければ新規) + inventory_transactions(inbound) を作る。
 
+import { readPages } from '@/lib/supabase/read-pages'
 import { revalidatePath } from 'next/cache'
 import { createClient } from '@/lib/supabase/server'
 import { inventoryRpcError, isInventoryInteger } from '@/lib/utils/inventory-validation'
@@ -44,23 +45,21 @@ function genShipmentNo(): string {
   return `IB-${ymd}-${rand}`
 }
 
-export async function listInboundShipments(): Promise<{
+export async function listInboundShipments(dealId?: string): Promise<{
   shipments: InboundShipmentRow[]
   error: string | null
 }> {
   const supabase = await createClient()
-  const { data, error } = await supabase
-    .from('inbound_shipments')
-    .select(
-      `*,
-       client:clients(company_name, short_name),
-       deal:deals(deal_code),
-       lines:inbound_shipment_items(*)`
+  const { rows, error } = await readPages<InboundShipmentRow>((from,to) => {
+    let query = supabase.from('inbound_shipments').select(
+      `*, client:clients(company_name, short_name), deal:deals(deal_code), lines:inbound_shipment_items(*)`,
+      { count:'exact' }
     )
-    .order('created_at', { ascending: false })
-    .limit(60)
-  if (error) return { shipments: [], error: error.message }
-  return { shipments: (data || []) as InboundShipmentRow[], error: null }
+    if (dealId) query = query.eq('deal_id', dealId)
+    return query.order('created_at', { ascending:false }).order('id')
+      .range(from,to).returns<InboundShipmentRow[]>()
+  })
+  return { shipments:rows, error }
 }
 
 export interface CreateInboundInput {
@@ -93,13 +92,28 @@ export async function createInboundShipment(
   if (!input.lines?.length || input.lines.some((l) => !l.item_name?.trim() || !isInventoryInteger(l.expected_quantity, 1) || (l.expected_cartons != null && !isInventoryInteger(l.expected_cartons, 0)))) {
     return { success: false, error: '商品名と1以上の整数数量を入力してください。カートン数は0以上の整数です' }
   }
+  if (input.deal_id && !input.purchase_order_id) {
+    const orders = await supabase.from('factory_purchase_orders').select('id').eq('deal_id',input.deal_id).eq('status','ordered').limit(1)
+    if (orders.error || orders.data?.length) {
+      return { success:false, error:'工場発注と数量の照合が必要です。案件の発送画面で発注ごとに入庫予定を作成してください。' }
+    }
+    const { data: deal, error } = await supabase.from('deals').select('client_id,archived_at').eq('id', input.deal_id).maybeSingle()
+    if (error || !deal || deal.archived_at || !deal.client_id || deal.client_id !== input.client_id) {
+      return { success: false, error: '案件と入庫先の取引先を確認できません。案件の取引先を確認してください。' }
+    }
+  }
   const { data, error } = await supabase.rpc('create_inbound_shipment_atomic', {
     p_input: input, p_shipment_no: genShipmentNo(),
   })
   if (error) return { success: false, error: inventoryRpcError(error) }
 
+  if (!data?.success || !data?.shipmentId) return {success:false, error:'入庫予定を登録できたか確認できません。再読込して記録を確認してください。'}
+
+  revalidatePath('/deals')
+  revalidatePath('/')
   revalidatePath('/inventory')
   revalidatePath('/logistics')
+  revalidatePath('/portal')
   return { success: true, shipmentId: data?.shipmentId }
 }
 
@@ -120,13 +134,17 @@ export async function receiveInboundShipment(
   if (!received.length || received.some((r) => !r.line_id || !isInventoryInteger(r.received_quantity, 0)) || new Set(received.map((r) => r.line_id)).size !== received.length) {
     return { success: false, error: '各明細を一度ずつ選び、受入数を0以上の整数で入力してください' }
   }
-  const { error } = await supabase.rpc('receive_inbound_shipment_atomic', {
+  const { data, error } = await supabase.rpc('receive_inbound_shipment_atomic', {
     p_shipment_id: shipmentId, p_received: received,
   })
   if (error) return { success: false, error: inventoryRpcError(error) }
 
+  if (!data?.success) return {success:false, error:'入庫を確認できません。再読込して在庫をご確認ください。'}
+  revalidatePath('/deals')
+  revalidatePath('/')
   revalidatePath('/inventory')
   revalidatePath('/logistics')
+  revalidatePath('/portal')
   return { success: true }
 }
 
@@ -142,8 +160,11 @@ export async function cancelInboundShipment(
     .select('id')
     .single()
   if (error) return { success: false, error: error.message }
+  revalidatePath('/deals')
+  revalidatePath('/')
   revalidatePath('/inventory')
   revalidatePath('/logistics')
+  revalidatePath('/portal')
   return { success: true }
 }
 
@@ -163,7 +184,10 @@ export async function updateInboundField(
     .select('id')
     .single()
   if (error) return { success: false, error: error.message }
+  revalidatePath('/deals')
+  revalidatePath('/')
   revalidatePath('/inventory')
   revalidatePath('/logistics')
+  revalidatePath('/portal')
   return { success: true }
 }

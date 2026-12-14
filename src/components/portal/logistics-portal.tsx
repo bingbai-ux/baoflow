@@ -39,22 +39,26 @@ export function LogisticsPortal({ shipments, requests, items, clients, outbound 
   const inTransit = shipments.filter((s) => s.status === 'in_transit').length
   const readyReq = requests.filter(r => r.status === 'confirmed').length
   const waitingReq = requests.filter(r => r.status === 'requested').length
-  const [tab, setTab] = useSectionNavigation<Tab>(['inbound', 'manual', 'requests', 'shipping', 'stock'], 'inbound')
+  const onRoad = requests.filter(r => r.status === 'shipped').length
+  // 入口だけで選ぶ。最後の1件を出荷しても処理結果が消えないようにする。
+  const [initial] = useState<Tab>(!inTransit && (readyReq || onRoad) ? 'requests' : 'inbound')
+  const [tab, setTab] = useSectionNavigation<Tab>(['inbound', 'manual', 'requests', 'shipping', 'stock'], initial)
 
   const TABS: Array<{ id: Tab; label: string }> = [
     { id: 'inbound', label: `入庫予定 (${inTransit})` },
     { id: 'manual', label: '手動入庫' },
-    { id: 'requests', label: `出荷依頼 (${readyReq + waitingReq})` },
+    { id: 'requests', label: `出荷依頼 (${readyReq + waitingReq + onRoad})` },
     { id: 'shipping', label: '発送履歴' },
     { id: 'stock', label: `在庫一覧 (${items.length})` },
   ]
 
   return (
     <div className="space-y-4">
-      <header>
-        <h1 className="font-display text-[20px] font-bold">入庫・出荷作業</h1>
+      <header className="warehouse-head">
+        <h1 className="font-display text-[20px] font-bold">倉庫の入出庫</h1>
         <div className="mt-2 flex flex-wrap items-center gap-2 text-[12px]">
-          {readyReq>0&&<button type="button" onClick={() => setTab('requests')} className="min-h-[44px] rounded-full bg-[#E9F056] text-[#666C14] font-bold px-4">承認済み {readyReq}件の出荷を記録</button>}
+          {readyReq>0 && tab!=='requests' && <button type="button" onClick={() => setTab('requests')} className="min-h-[44px] rounded-full bg-[#E9F056] text-[#666C14] font-bold px-4">承認済み {readyReq}件の出荷を記録</button>}
+          {onRoad > 0 && <span className="text-[#84787D]">出荷済み・到着確認待ち {onRoad}件</span>}
           {waitingReq > 0 && <span className="text-[#84787D]">営業の承認待ち {waitingReq}件</span>}
         </div>
       </header>
@@ -87,9 +91,10 @@ function ManualInbound({ clients, items }: { clients: ClientOpt[]; items: Invent
 
   const submit = () =>
     startTransition(async () => {
-      const q = Math.floor(Number(qty))
+      const q = Number(qty)
       if (!clientId) return toast('クライアントを選んでください', 'warn')
-      if (!Number.isFinite(q) || q <= 0) return toast('数量は1以上で入力してください', 'warn')
+      if (!Number.isSafeInteger(q) || q <= 0) return toast('数量は1以上の整数で入力してください', 'warn')
+      if (cartons && (!Number.isSafeInteger(Number(cartons)) || Number(cartons) < 0)) return toast('箱数は0以上の整数で入力してください', 'warn')
 
       if (itemId) {
         const r = await recordInventoryTransaction({

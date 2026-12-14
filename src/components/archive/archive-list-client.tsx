@@ -48,6 +48,7 @@ export function ArchiveListClient({
   const [pending, startTransition] = useTransition()
   const [q, setQ] = useState(currentQ)
   const [reorderingId, setReorderingId] = useState<string | null>(null)
+  const [restoringId, setRestoringId] = useState<string | null>(null)
 
   const updateParam = (key: string, value: string | null) => {
     const next = new URLSearchParams(search?.toString() || '')
@@ -76,9 +77,11 @@ export function ArchiveListClient({
   }
 
   const handleUnarchive = (dealId: string, dealName: string) => {
-    if (!confirm(`「${dealName}」のアーカイブを解除して /deals に戻しますか？`)) return
+    if (!confirm(`「${dealName}」のアーカイブを解除して案件一覧に戻しますか？`)) return
+    setRestoringId(dealId)
     startTransition(async () => {
       const r = await unarchiveDeal(dealId)
+      setRestoringId(null)
       if (r.success) {
         toast('アーカイブを解除しました')
         router.refresh()
@@ -237,7 +240,7 @@ export function ArchiveListClient({
                     <div className="inline-flex items-center gap-1.5">
                       <button
                         type="button"
-                        disabled={pending && reorderingId === r.id}
+                        disabled={pending}
                         onClick={() => handleReorder(r.id, r.deal_name || r.deal_code)}
                         className="text-[10px] px-2 py-1 bg-[#351E28] text-[#C9A2B8] rounded-[8px] hover:brightness-95 disabled:opacity-50 inline-flex items-center gap-1"
                         title="複製して新規案件を作成"
@@ -253,7 +256,7 @@ export function ArchiveListClient({
                         title="アーカイブを解除"
                       >
                         <RotateCcw className="w-2.5 h-2.5" />
-                        解除
+                        {pending && restoringId === r.id ? '復元中…' : '解除'}
                       </button>
                     </div>
                   </td>

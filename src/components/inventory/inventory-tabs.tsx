@@ -5,7 +5,7 @@
 
 import { SectionNavigation, useSectionNavigation } from '@/components/ui/section-navigation'
 import { InventoryClient } from './inventory-client'
-import { InboundSection } from './inbound-section'
+import { InboundSection, type InboundFocus } from './inbound-section'
 import { RequestsSection } from './requests-section'
 import { ShippingHistory } from './shipping-history'
 import { StorageFeeSection } from './storage-fee'
@@ -30,7 +30,7 @@ export type InventoryTab = 'stock' | 'inbound' | 'requests' | 'shipping' | 'fees
 
 interface Props {
   initialTab: InventoryTab
-  prefillDealId?: string | null
+  focus: InboundFocus | null
   items: InventoryItemRow[]
   clients: ClientOpt[]
   deals: DealOpt[]
@@ -41,7 +41,7 @@ interface Props {
 
 export function InventoryTabs({
   initialTab,
-  prefillDealId,
+  focus,
   items,
   clients,
   deals,
@@ -52,7 +52,7 @@ export function InventoryTabs({
   const [tab, setTab] = useSectionNavigation<InventoryTab>(['stock', 'inbound', 'requests', 'shipping', 'fees'], initialTab)
 
   const inTransit = shipments.filter((s) => s.status === 'in_transit').length
-  const openReq = requests.filter((r) => r.status === 'requested' || r.status === 'confirmed').length
+  const openReq = requests.filter((r) => r.status === 'requested' || r.status === 'confirmed' || r.status === 'shipped').length
 
   const TABS: Array<{ id: InventoryTab; label: string; badge?: number }> = [
     { id: 'stock', label: '在庫台帳', badge: items.length },
@@ -65,8 +65,8 @@ export function InventoryTabs({
   return (
     <div>
       <header className="pt-4">
-        <h1 className="font-display text-[21px] font-extrabold">在庫・入出庫・保管請求</h1>
-        <p className="text-[12px] text-[#84787D] mt-1">入庫予定を検収し、出荷依頼を承認した後、倉庫が出荷を記録します。</p>
+        <h1 className="font-display text-[21px] font-extrabold">在庫・入出庫</h1>
+
       </header>
       <SectionNavigation label="在庫管理の表示" items={TABS} value={tab} onChange={setTab} />
       {tab === 'stock' && <InventoryClient items={items} clients={clients} deals={deals} />}
@@ -75,7 +75,7 @@ export function InventoryTabs({
           shipments={shipments}
           clients={clients}
           items={items}
-          prefillDealId={prefillDealId}
+          focus={focus}
         />
       )}
       {tab === 'requests' && <RequestsSection requests={requests} mode="staff" />}

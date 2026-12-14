@@ -1,24 +1,19 @@
 'use server'
 
 import { createClient as createSupabase } from '@/lib/supabase/server'
+import { loadCases } from '@/lib/process/cases'
+import { daysLeft, stageLabel, todayInJapan } from '@/lib/process/stages'
 import type { NotifItem } from './notifications-types'
 
 const URGENT_DAYS = 14
 const STALE_DAYS = 5
 
-function daysBetween(from: Date, to: Date): number {
-  return Math.ceil((to.getTime() - from.getTime()) / 86400000)
-}
-
 export async function listNotifications(): Promise<NotifItem[]> {
   const supabase = await createSupabase()
   const today = new Date()
 
-  const { data: deals } = await supabase
-    .from('deals')
-    .select('id, deal_code, deal_name, simple_status, desired_delivery_date, last_activity_at')
-    .neq('simple_status', 'delivered')
-
+  const currentDate = todayInJapan()
+  const deals = await loadCases(supabase)
   const items: NotifItem[] = []
   const {data:{user}}=await supabase.auth.getUser()
   const profile=user?await supabase.from('profiles').select('role').eq('id',user.id).maybeSingle():null
@@ -36,19 +31,20 @@ export async function listNotifications(): Promise<NotifItem[]> {
     const { data: notes, error: notesError } = await supabase.from('notifications').select('id, deal_id, content, created_at')
       .eq('user_id', user.id).eq('type', 'dashboard').eq('status', 'pending').gte('created_at', since).order('created_at', { ascending: false }).limit(10)
     if (notesError) throw new Error('お知らせを確認できません。再試行してください')
-    for (const n of notes || []) items.push({ id: `note-${n.id}`, kind: 'mention', icon: '確', title: '顧客が商品内容を確認', body: n.content || '', when: relativeTime(new Date(n.created_at)), dealId: n.deal_id, href: n.deal_id ? `/deals/${n.deal_id}?step=3` : null })
+    for (const n of notes || []) items.push({ id: `note-${n.id}`, kind: 'mention', icon: '確', title: '案件のお知らせ', body: n.content || '', when: relativeTime(new Date(n.created_at)), dealId: n.deal_id, href: n.deal_id ? `/deals/${n.deal_id}` : null })
   }
 
-  for (const d of deals || []) {
+  for (const d of deals) {
+    if (d.complete) continue
     // Urgent: delivery within 14 days
     if (d.desired_delivery_date) {
-      const dueDays = daysBetween(today, new Date(d.desired_delivery_date))
-      if (dueDays >= 0 && dueDays <= URGENT_DAYS) {
+      const dueDays = daysLeft(d.desired_delivery_date, currentDate).days
+      if (dueDays != null && dueDays <= URGENT_DAYS) {
         items.push({
           id: `urgent-${d.id}`,
           kind: 'urgent',
           icon: '⚠',
-          title: `${d.deal_code} 納期${dueDays}日切迫`,
+          title: `${d.deal_code} ${daysLeft(d.desired_delivery_date,currentDate).text}`,
           body: `${d.deal_name || '案件'} — ${formatJpDate(d.desired_delivery_date)}納品予定`,
           when: relativeTime(today),
           dealId: d.id,
@@ -57,14 +53,14 @@ export async function listNotifications(): Promise<NotifItem[]> {
     }
     // Stale: no update in 5+ days
     if (d.last_activity_at) {
-      const stale = daysBetween(new Date(d.last_activity_at), today)
+      const stale = Math.floor((today.getTime() - Date.parse(d.last_activity_at)) / 86400000)
       if (stale >= STALE_DAYS) {
         items.push({
           id: `stale-${d.id}`,
           kind: 'stale',
           icon: '●',
           title: `${d.deal_code} 状態が停滞`,
-          body: `${labelOf(d.simple_status)}のまま${stale}日経過 — 確認を`,
+          body: `${stageLabel(d.stage)}のまま${stale}日経過 — 確認を`,
           when: `${stale}日前`,
           dealId: d.id,
         })
@@ -73,7 +69,7 @@ export async function listNotifications(): Promise<NotifItem[]> {
   }
 
   // Sprint 13: 在庫サービスの通知 (未処理の出荷依頼 / 到着予定を過ぎた輸送中の入庫予定)
-  const [{ data: reqs }, { data: inbound }] = await Promise.all([
+  const [{ data: reqs, error: reqError }, { data: inbound, error: inboundError }] = await Promise.all([
     supabase
       .from('shipment_requests')
       .select('id, request_no, destination_name, created_at, client:clients(company_name, short_name)')
@@ -85,9 +81,10 @@ export async function listNotifications(): Promise<NotifItem[]> {
       .select('id, shipment_no, eta_date, tracking_number, client:clients(company_name, short_name)')
       .eq('status', 'in_transit')
       .not('eta_date', 'is', null)
-      .lte('eta_date', today.toISOString().slice(0, 10))
+      .lte('eta_date', currentDate)
       .limit(10),
   ])
+  if (reqError || inboundError) throw new Error('在庫の通知を確認できません')
   for (const r of reqs || []) {
     const c = Array.isArray(r.client) ? r.client[0] : r.client
     items.push({
@@ -123,24 +120,15 @@ export async function listNotifications(): Promise<NotifItem[]> {
   return items.slice(0, 20)
 }
 
-function labelOf(s: string): string {
-  const m: Record<string, string> = {
-    quoting: '見積中',
-    quote_confirmed: '見積確定',
-    paid: '入金完了',
-    data_confirmed: 'データ確認完了',
-    in_production: '製作中',
-    shipped: '工場発送完了',
-    delivered: '納品完了',
-  }
-  return m[s] || s
-}
-
 function formatJpDate(s: string): string {
   const d = new Date(s)
   return `${d.getMonth() + 1}/${d.getDate()}`
 }
 
-function relativeTime(_now: Date): string {
-  return '今'
+function relativeTime(time: Date): string {
+  const minutes = Math.floor((Date.now() - time.getTime()) / 60000)
+  if (minutes < 1) return '今'
+  if (minutes < 60) return minutes + '分前'
+  if (minutes < 1440) return Math.floor(minutes / 60) + '時間前'
+  return Math.floor(minutes / 1440) + '日前'
 }

@@ -18,7 +18,7 @@ test('real SQL invoice snapshot, client isolation, immutable direct billing, exa
  await db.exec(`create role anon;create role authenticated;create role service_role;create schema auth;create table auth.users(id uuid primary key,email text,raw_user_meta_data jsonb);
  create function auth.uid() returns uuid language sql stable as $$select nullif(current_setting('test.actor',true),'')::uuid$$;
  create schema storage;create table storage.buckets(id text primary key,name text,public boolean,file_size_limit bigint,allowed_mime_types text[]);
- create table storage.objects(id uuid primary key default gen_random_uuid(),bucket_id text,name text);alter table storage.objects enable row level security;`)
+ create table storage.objects(id uuid primary key default gen_random_uuid(),bucket_id text,name text,owner_id text);alter table storage.objects enable row level security;`)
  const root=new URL('../supabase/migrations/',import.meta.url)
  for(const file of (await readdir(root)).sort().filter(f=>f.endsWith('.sql')&&!['011','015'].some(n=>f.startsWith(n))))await db.exec(await readFile(new URL(file,root),'utf8'))
  // Mirror existing Supabase table ACLs absent from the memory engine's platform setup.

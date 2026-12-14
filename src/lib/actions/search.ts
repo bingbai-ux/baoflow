@@ -6,30 +6,32 @@ import type { SearchHit } from './search-types'
 export async function searchAll(query: string): Promise<SearchHit[]> {
   const supabase = await createSupabase()
   const q = (query || '').trim().toLowerCase()
-  const escape = (s: string) => s.replace(/[%_]/g, (m) => `\\${m}`)
+  const escape = (s: string) => s.replace(/[\\%_"*]/g, m => '\\' + m)
 
   const hits: SearchHit[] = []
 
   // Deals
   let dealsQ = supabase
     .from('deals')
-    .select('id, deal_code, deal_name, client_name_text, simple_status, last_activity_at')
+    .select('id, deal_code, deal_name, client_name_text, last_activity_at')
+    .is('archived_at', null)
     .order('last_activity_at', { ascending: false })
     .limit(8)
   if (q) {
     const e = escape(q)
     dealsQ = dealsQ.or(
-      `deal_name.ilike.%${e}%,deal_code.ilike.%${e}%,client_name_text.ilike.%${e}%`
+      `deal_name.ilike."%${e}%",deal_code.ilike."%${e}%",client_name_text.ilike."%${e}%"`
     )
   }
-  const { data: deals } = await dealsQ
+  const { data: deals, error: dealsError } = await dealsQ
+  if (dealsError) throw new Error('検索結果を取得できませんでした')
   for (const d of deals || []) {
     hits.push({
       kind: 'deal',
       id: d.id,
       title: d.deal_name || '(案件名未設定)',
       sub: `${d.deal_code} · ${d.client_name_text || ''}`.trim(),
-      badge: shortStatus(d.simple_status),
+      badge: '案件',
       href: `/deals/${d.id}`,
     })
   }
@@ -43,10 +45,11 @@ export async function searchAll(query: string): Promise<SearchHit[]> {
   if (q) {
     const e = escape(q)
     clientsQ = clientsQ.or(
-      `company_name.ilike.%${e}%,short_name.ilike.%${e}%,brand_name.ilike.%${e}%`
+      `company_name.ilike."%${e}%",short_name.ilike."%${e}%",brand_name.ilike."%${e}%"`
     )
   }
-  const { data: clients } = await clientsQ
+  const { data: clients, error: clientsError } = await clientsQ
+  if (clientsError) throw new Error('検索結果を取得できませんでした')
   for (const c of clients || []) {
     hits.push({
       kind: 'client',
@@ -54,7 +57,7 @@ export async function searchAll(query: string): Promise<SearchHit[]> {
       title: c.short_name || c.company_name,
       sub: c.industry || 'クライアント',
       badge: '取引先',
-      href: `/master?tab=clients&id=${c.id}`,
+      href: `/clients/${c.id}`,
     })
   }
 
@@ -67,10 +70,11 @@ export async function searchAll(query: string): Promise<SearchHit[]> {
   if (q) {
     const e = escape(q)
     factoriesQ = factoriesQ.or(
-      `factory_name.ilike.%${e}%,name_cn.ilike.%${e}%,contact_name.ilike.%${e}%`
+      `factory_name.ilike."%${e}%",name_cn.ilike."%${e}%",contact_name.ilike."%${e}%"`
     )
   }
-  const { data: factories } = await factoriesQ
+  const { data: factories, error: factoriesError } = await factoriesQ
+  if (factoriesError) throw new Error('検索結果を取得できませんでした')
   for (const f of factories || []) {
     hits.push({
       kind: 'factory',
@@ -83,17 +87,4 @@ export async function searchAll(query: string): Promise<SearchHit[]> {
   }
 
   return hits
-}
-
-function shortStatus(s: string): string {
-  const m: Record<string, string> = {
-    quoting: '見積',
-    quote_confirmed: '確定',
-    paid: '入金',
-    data_confirmed: 'データ',
-    in_production: '製作',
-    shipped: '発送',
-    delivered: '納品',
-  }
-  return m[s] || s
 }

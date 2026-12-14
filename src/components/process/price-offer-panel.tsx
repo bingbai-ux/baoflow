@@ -2,13 +2,17 @@
 
 // 再設計 工程4: 原価 → 提示単価（原価率と相互に計算）→ お見積を送る → 承認 / 差し戻し。全ての回を残す。
 
+import { copyLink } from '@/lib/process/copy-link'
 import { useMemo, useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
 import { recordOfferDecision, saveOfferPrices, sendPriceOffer, type FactoryExtras, type OfferRow } from '@/lib/actions/price-offer'
 import { yen } from '@/lib/process/offer-format'
 import { useUi } from '@/components/ui/ui-store'
 
-export interface OfferLine { quoteId: string; productId: string; quantity: number; unitUsd: number | null; feesUsd: number; freightUsd: number; sellJpy: number | null; status: string | null; locked: boolean }
+export interface OfferLine {
+  quoteId: string; productId: string; variantId: string|null; variantName: string|null; supplier: string|null
+  quantity: number; unitUsd: number | null; feesUsd: number; freightUsd: number; sellJpy: number | null; status: string | null; locked: boolean
+}
 export interface OfferProduct { id: string; name: string; productionDays: number | null }
 interface Draft { unit: string; fees: string; freight: string; sell: string }
 const EMPTY: Draft = { unit: '', fees: '', freight: '', sell: '' }
@@ -19,14 +23,18 @@ const main = 'min-h-[44px] inline-flex items-center justify-center rounded-full 
 const danger = 'min-h-[44px] inline-flex items-center justify-center rounded-full border border-[#FF5C34] bg-white px-4 text-[12px] font-bold text-[#B03616] disabled:opacity-40'
 const pill = 'rounded-full px-2.5 py-1 text-[11px] font-bold whitespace-nowrap'
 const cell = 'h-[36px] w-full min-w-[72px] rounded-[12px] border border-transparent bg-[#EFEFEA] px-2 text-right text-[12.5px] tabular-nums text-[#351E28] outline-none focus:border-[#351E28] disabled:opacity-60'
-const num = (s: string) => { const n = Number(s); return s.trim() !== '' && Number.isFinite(n) && n >= 0 ? n : null }
+const num = (s: string) => {
+  const n = Number(s)
+  return /^(?:\d+\.?\d*|\.\d+)$/.test(s.trim()) && Number.isFinite(n) ? n : null
+}
 const day = (iso: string | null) => iso ? new Date(iso).toLocaleDateString('ja-JP', { timeZone: 'Asia/Tokyo', month: 'numeric', day: 'numeric' }) : ''
 const str = (n: number | null) => n == null ? '' : String(Number(n))
 
 /** 1行ぶんの計算（表示用。保存時はDB側で同じ式で計算し直す） */
 export function calcLine(quantity: number, d: Draft, fx: number | null, tax: number) {
-  const unit = num(d.unit), fees = num(d.fees) ?? 0, freight = num(d.freight) ?? 0, sell = num(d.sell)
-  if (!unit || !fx || quantity <= 0) return { costJpy: null, ratio: null, net: null, taxIn: null, profit: null }
+  const unit = num(d.unit), sell = num(d.sell)
+  const fees = d.fees.trim() ? num(d.fees) : 0, freight = d.freight.trim() ? num(d.freight) : 0
+  if (!unit || !fx || quantity <= 0 || fees == null || freight == null) return { costJpy: null, ratio: null, net: null, taxIn: null, profit: null }
   const costJpy = (quantity * unit + fees + freight) / quantity * fx
   if (!sell) return { costJpy, ratio: null, net: null, taxIn: null, profit: null }
   const net = Math.ceil(sell * quantity - 1e-9)
@@ -43,6 +51,7 @@ export function PriceOfferPanel({ dealId, products, lines, offers, extras, defau
   const [fx, setFx] = useState(defaults.fx > 0 ? String(defaults.fx) : '')
   const [draft, setDraft] = useState<Record<string, Draft>>(() => Object.fromEntries(lines.map(l => [l.quoteId, { unit: str(l.unitUsd), fees: str(l.feesUsd || null), freight: str(l.freightUsd || null), sell: str(l.sellJpy) }])))
   const [days, setDays] = useState<Record<string, string>>(() => Object.fromEntries(products.map(p => [p.id, str(p.productionDays)])))
+  const [ratioInput, setRatioInput] = useState<{ id:string; value:string } | null>(null)
   const [dirty, setDirty] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [link, setLink] = useState<string | null>(null)
@@ -54,9 +63,16 @@ export function PriceOfferPanel({ dealId, products, lines, offers, extras, defau
   const approved = offers.find(o => o.status === 'approved') || null
   const lastReturned = !open && !approved && offers.find(o => o.status !== 'cancelled')?.status === 'returned' ? offers.find(o => o.status === 'returned')! : null
   const hasLegacy = lines.some(l => l.locked)
-  const frozen = readOnly || !!open || !!approved || hasLegacy
+  const frozen = pending || readOnly || !!open || !!approved || hasLegacy
   const fxN = num(fx)
-  const active = useMemo(() => lines.filter(l => l.status !== 'rejected' || approved), [lines, approved])
+  const active = useMemo(() => {
+    const rows=lines.filter(l => l.status !== 'rejected' || approved)
+    // 工場から同じ仕様・数量の回答があれば、依頼前の空欄だけを省く。回答・費用・履歴は残す。
+    const answered=new Set(rows.filter(l => l.supplier && l.unitUsd && l.unitUsd>0 && l.status!=='rejected')
+      .map(l=>l.variantId+'/'+l.quantity))
+    return rows.filter(l => l.supplier || l.locked || l.unitUsd!=null || l.sellJpy!=null || l.feesUsd || l.freightUsd ||
+      !l.variantId || !answered.has(l.variantId+'/'+l.quantity))
+  }, [lines, approved])
   const complete = products.length > 0 && products.every(p => active.some(l => l.productId === p.id && num((draft[l.quoteId] || EMPTY).sell)))
   const nextRound = Math.max(0, ...offers.map(o => o.round)) + 1
 
@@ -64,7 +80,13 @@ export function PriceOfferPanel({ dealId, products, lines, offers, extras, defau
   // 原価率（%）を入れたら提示単価を出す。提示単価を入れたら原価率は表示側で出る。
   const setRatio = (l: OfferLine, percent: string) => {
     const p = num(percent), c = calcLine(l.quantity, draft[l.quoteId] || EMPTY, fxN, defaults.tax).costJpy
-    if (!p || p > 100 || !c) return
+    setRatioInput({ id: l.quoteId, value: percent })
+    if (!p || p > 100 || !c) {
+      edit(l.quoteId, { sell: '' })
+      setError(percent ? '原価率は0より大きく100以下で入力してください。' : null)
+      return
+    }
+    setError(null)
     edit(l.quoteId, { sell: String(Math.ceil(c / (p / 100) * 100 - 1e-6) / 100) })
   }
   const run = (work: () => Promise<{ error: string | null }>, done: string) => { setAsk(null); setError(null); startTransition(async () => {
@@ -74,7 +96,22 @@ export function PriceOfferPanel({ dealId, products, lines, offers, extras, defau
   }) }
   const save = () => {
     if (!fxN) { setError('為替を入力してください'); return }
+    if (Object.values(days).some(value=>value.trim() && !/^[1-9]\d{0,2}$/.test(value.trim()))) {
+      setError('製造日数は1〜999の整数で入力してください。')
+      return
+    }
     const at = (id: string) => draft[id] || EMPTY
+    for (const line of active) {
+      const d = at(line.quoteId)
+      if ([d.unit,d.fees,d.freight,d.sell].some(s => s.trim() && num(s) == null)) {
+        setError('価格と費用には0以上の半角数字を入力してください。')
+        return
+      }
+      if ((line.sellJpy || d.sell || d.unit || d.fees || d.freight) && (!num(d.unit) || !num(d.sell))) {
+        setError('入力した行は工場単価と提示単価を両方とも0より大きい値にしてください。')
+        return
+      }
+    }
     const filled = active.filter(l => num(at(l.quoteId).unit) || num(at(l.quoteId).sell))
     if (!filled.length) { setError('工場単価と提示単価を入力してください'); return }
     run(async () => {
@@ -100,7 +137,7 @@ export function PriceOfferPanel({ dealId, products, lines, offers, extras, defau
     : <span className={pill + ' border border-[#E2E1DA] bg-[#EFEFEA] text-[#351E28]'}>未提示</span>
 
   return (
-    <section aria-label="価格の提示" className="space-y-3">
+    <section data-case-unsaved={dirty || undefined} aria-label="価格の提示" className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h3 className="flex flex-wrap items-center gap-2 text-[15px] font-bold"><span className="sr-only">価格を決めて提示</span>{badge}</h3>
         <label className="flex items-center gap-2 text-[11px] text-[#84787D]">為替（円 / $）
@@ -111,7 +148,7 @@ export function PriceOfferPanel({ dealId, products, lines, offers, extras, defau
       {hasLegacy && <p className="rounded-[16px] border border-[#E2E1DA] bg-[#FBFAF6] p-3 text-[12.5px]">この案件は以前の画面で価格を確定しています。</p>}
       {error && <p role="alert" className="rounded-[16px] border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] p-3 text-[12.5px] text-[#B03616]">{error}</p>}
       {link && <p className="flex flex-wrap items-center gap-2 text-[12.5px]"><span className="text-[#84787D]">お見積ページ</span><a href={link} target="_blank" rel="noreferrer" className="break-all underline">{link}</a>
-        <button type="button" className={ghost} onClick={() => navigator.clipboard?.writeText(link).then(() => toast('リンクをコピーしました'))}>コピー</button></p>}
+        <button type="button" className={ghost} onClick={() => copyLink(link, toast)}>コピー</button></p>}
 
       {extras.length > 0 && (
         <details className="rounded-[16px] border border-[#E2E1DA] bg-[#FBFAF6] p-3 text-[12.5px]">
@@ -135,26 +172,30 @@ export function PriceOfferPanel({ dealId, products, lines, offers, extras, defau
                 <input inputMode="numeric" aria-label={`${p.name} の製造日数`} value={days[p.id] || ''} disabled={frozen} onChange={e => { setDays(d => ({ ...d, [p.id]: e.target.value.replace(/\D/g, '').slice(0, 3) })); setDirty(true) }} className={cell + ' !w-[64px] !min-w-0'} />日</label>
             </div>
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[820px] text-[12.5px] tabular-nums">
+              <table className="price-input w-full min-w-[820px] text-[12.5px] tabular-nums">
                 <thead><tr className="bg-[#FBFAF6] text-[11px] text-[#84787D]">
-                  {['数量', '工場単価 $', '諸費用 $', '送料 $', '原価 / 個', '原価率 %', '提示単価 ¥', '総額（税込）', '想定利益'].map((h, i) => <th key={h} className={`whitespace-nowrap px-2 py-2 font-normal ${i === 0 ? 'pl-4 text-left' : 'text-right'} ${i === 8 ? 'pr-4' : ''}`}>{h}</th>)}
+                  {['数量', '工場単価 $', '諸費用 $', '送料 $', '原価 / 個', '原価率 %', '提示単価 ¥', '税別（税込）', '想定利益'].map((h, i) => <th key={h} className={`whitespace-nowrap px-2 py-2 font-normal ${i === 0 ? 'pl-4 text-left' : 'text-right'} ${i === 8 ? 'pr-4' : ''}`}>{h}</th>)}
                 </tr></thead>
                 <tbody>
                   {rows.map((l, i) => {
                     const d = draft[l.quoteId] || EMPTY, c = calcLine(l.quantity, d, fxN, defaults.tax), below = c.ratio != null && c.ratio > 1
-                    const label = `${p.name} ${l.quantity.toLocaleString('ja-JP')}個`
+                    const multiple=rows.some(r=>r.quantity===l.quantity && r.quoteId!==l.quoteId)
+                    const caption=[multiple ? l.variantName : null,l.supplier].filter(Boolean).join(' ・ ')
+                    const label = `${p.name} ${l.quantity.toLocaleString('ja-JP')}個` + (multiple && caption ? ' '+caption : '')
                     return (
                       <tr key={l.quoteId} className={`border-t border-[#E2E1DA] ${approved?.choices?.includes(l.quoteId) ? 'bg-[#D7EFFF]' : i % 2 ? 'bg-[#FBFAF6]' : 'bg-white'}`}>
-                        <th scope="row" className="whitespace-nowrap py-2 pl-4 pr-2 text-left font-bold">{l.quantity.toLocaleString('ja-JP')}個{approved?.choices?.includes(l.quoteId) && <span className="ml-2 text-[11px] text-[#33566F]">承認</span>}</th>
-                        <td className="px-1 py-1"><input inputMode="decimal" aria-label={`${label} 工場単価`} value={d.unit} disabled={frozen} onChange={e => edit(l.quoteId, { unit: e.target.value })} className={cell} /></td>
-                        <td className="px-1 py-1"><input inputMode="decimal" aria-label={`${label} 諸費用`} value={d.fees} placeholder="0" disabled={frozen} onChange={e => edit(l.quoteId, { fees: e.target.value })} className={cell} /></td>
-                        <td className="px-1 py-1"><input inputMode="decimal" aria-label={`${label} 送料`} value={d.freight} placeholder="0" disabled={frozen} onChange={e => edit(l.quoteId, { freight: e.target.value })} className={cell} /></td>
-                        <td className="whitespace-nowrap px-2 py-2 text-right">{c.costJpy != null ? yen(Math.round(c.costJpy * 100) / 100) : '—'}</td>
-                        <td className="px-1 py-1"><input type="number" min={1} max={100} step={1} aria-label={`${label} 原価率`} disabled={frozen || c.costJpy == null}
-                          value={c.ratio != null ? String(Math.round(c.ratio * 1000) / 10) : ''} placeholder={defaults.ratio ? String(Math.round(defaults.ratio * 100)) : ''} onChange={e => setRatio(l, e.target.value)} className={cell + (below ? ' !border-[#FF5C34]' : '')} /></td>
-                        <td className="px-1 py-1"><input inputMode="decimal" aria-label={`${label} 提示単価`} value={d.sell} disabled={frozen} onChange={e => edit(l.quoteId, { sell: e.target.value })} className={cell + ' font-bold' + (below ? ' !border-[#FF5C34]' : '')} /></td>
-                        <td className="whitespace-nowrap px-2 py-2 text-right">{c.net != null ? <>{yen(c.net)}<span className="ml-1 text-[11px] text-[#84787D]">（{yen(c.taxIn!)}）</span></> : '—'}</td>
-                        <td className={`whitespace-nowrap py-2 pl-2 pr-4 text-right font-bold ${below ? 'text-[#B03616]' : ''}`}>{c.profit != null ? yen(c.profit) : '—'}</td>
+                        <th scope="row" className="whitespace-nowrap py-2 pl-4 pr-2 text-left font-bold">{l.quantity.toLocaleString('ja-JP')}個{approved?.choices?.includes(l.quoteId) && <span className="ml-2 text-[11px] text-[#33566F]">承認</span>}
+                          {caption && <small className="offer-supplier">{caption}</small>}
+                        </th>
+                        <td data-label="工場単価 $" className="px-1 py-1"><input inputMode="decimal" aria-label={`${label} 工場単価`} value={d.unit} disabled={frozen} onChange={e => edit(l.quoteId, { unit: e.target.value })} className={cell} /></td>
+                        <td data-label="諸費用 $" className="px-1 py-1"><input inputMode="decimal" aria-label={`${label} 諸費用`} value={d.fees} placeholder="0" disabled={frozen} onChange={e => edit(l.quoteId, { fees: e.target.value })} className={cell} /></td>
+                        <td data-label="送料 $" className="px-1 py-1"><input inputMode="decimal" aria-label={`${label} 送料`} value={d.freight} placeholder="0" disabled={frozen} onChange={e => edit(l.quoteId, { freight: e.target.value })} className={cell} /></td>
+                        <td data-label="原価 / 個" className="whitespace-nowrap px-2 py-2 text-right">{c.costJpy != null ? yen(Math.round(c.costJpy * 100) / 100) : '—'}</td>
+                        <td data-label="原価率 %" className="px-1 py-1"><input type="number" min={0.01} max={100} step="any" aria-label={`${label} 原価率`} onBlur={() => setRatioInput(null)} disabled={frozen || c.costJpy == null}
+                          value={ratioInput?.id === l.quoteId ? ratioInput.value : c.ratio != null ? String(Math.round(c.ratio * 1000) / 10) : ''} placeholder={defaults.ratio ? String(Math.round(defaults.ratio * 100)) : ''} onChange={e => setRatio(l, e.target.value)} className={cell + (below ? ' !border-[#FF5C34]' : '')} /></td>
+                        <td data-label="提示単価 ¥" className="px-1 py-1"><input inputMode="decimal" aria-label={`${label} 提示単価`} value={d.sell} disabled={frozen} onChange={e => edit(l.quoteId, { sell: e.target.value })} className={cell + ' font-bold' + (below ? ' !border-[#FF5C34]' : '')} /></td>
+                        <td data-label="総額（内訳は税別・税込）" className="whitespace-nowrap px-2 py-2 text-right">{c.net != null ? <>{yen(c.net)}<span className="ml-1 text-[11px] text-[#84787D]">（{yen(c.taxIn!)}）</span></> : '—'}</td>
+                        <td data-label="想定利益" className={`whitespace-nowrap py-2 pl-2 pr-4 text-right font-bold ${below ? 'text-[#B03616]' : ''}`}>{c.profit != null ? yen(c.profit) : '—'}</td>
                       </tr>
                     )
                   })}

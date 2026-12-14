@@ -2,6 +2,7 @@
 
 // 再設計 工程3: 顧客への商品内容の確認（送る・状態を見る・電話などで確認できたら記録する）。
 
+import { copyLink } from '@/lib/process/copy-link'
 import { useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
 import { recordCustomerConfirmed, sendCustomerConfirmation, type ConfirmationState } from '@/lib/actions/customer-confirmation'
@@ -50,7 +51,7 @@ export function CustomerConfirmPanel({ dealId, state, hasProducts, readOnly }: {
       </div>
       {error && <p role="alert" className="mt-3 rounded-[16px] border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] p-3 text-[12.5px] text-[#B03616]">{error}</p>}
       {link && <p className="mt-3 flex flex-wrap items-center gap-2 text-[12.5px]"><span className="text-[#84787D]">確認ページ</span><a href={link} target="_blank" rel="noreferrer" className="break-all underline">{link}</a>
-        <button type="button" className={ghost} onClick={() => navigator.clipboard?.writeText(link).then(() => toast('リンクをコピーしました'))}>コピー</button></p>}
+        <button type="button" className={ghost} onClick={() => copyLink(link, toast)}>コピー</button></p>}
 
       {ask && (
         <div role="dialog" aria-modal="true" aria-label={ask === 'send' ? '確認メールを送る' : '確認済みとして記録'} className="fixed inset-0 z-[70] flex items-center justify-center bg-[#351E28]/40 p-4">

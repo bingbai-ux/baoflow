@@ -23,7 +23,7 @@ test('capture the same synthetic case at desktop and mobile', async ({ page }) =
     await page.evaluate(() => document.fonts.ready)
     if (name === 'new') await expect(page.getByRole('button', { name: /既存の取引先/ })).toBeVisible() // 再設計 工程1: 新しい作成画面
     if (name === 'case' && phase === 'after') {
-      const action = page.getByRole('region', { name: '次の対応' }).getByRole('button', { name: '売値を比較して採用', exact: true })
+      const action = page.getByRole('region', { name: '次の対応' }).getByRole('button', { name: '価格を決めて提示', exact: true })
       await expect(action).toBeVisible()
       const box = await action.boundingBox()
       expect(box).not.toBeNull()

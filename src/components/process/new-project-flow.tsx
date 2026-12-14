@@ -4,6 +4,7 @@
 // ① 新規取引先 / 既存取引先 → ② 取引先を選ぶ（または登録）→ ③ 担当者・ブランド・希望納期 → つくる
 
 import { useEffect, useMemo, useState, useTransition } from 'react'
+import { Building2, UserPlus, ChevronRight } from 'lucide-react'
 import { useRouter } from 'next/navigation'
 import { createProject } from '@/lib/actions/projects'
 import { addBrand, addContact, createClientWithContact } from '@/lib/actions/client-master'
@@ -103,27 +104,31 @@ export function NewProjectFlow({ clients: initialClients, initialClientId, today
 
   return (
     <div className="mt-4 space-y-4">
-      <ol aria-label="作成の手順" className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-[#84787D]">
-        {[['choose', '1 取引先の種類'], ['pick', '2 取引先'], ['details', '3 担当者・納期']].map(([k, t]) => {
-          const now = k === 'choose' ? step === 'choose' : k === 'pick' ? step === 'existing' || step === 'new' : step === 'details'
-          return <li key={k} aria-current={now ? 'step' : undefined} className={now ? 'font-extrabold text-[#351E28]' : ''}>{t}</li>
-        })}
+      <ol aria-label="作成の手順" className="project-steps">
+        <li aria-current={step !== 'details' ? 'step' : undefined}><b>1</b>取引先を選ぶ</li>
+        <li aria-current={step === 'details' ? 'step' : undefined}><b>2</b>担当者・納期を決める</li>
       </ol>
 
       {recovery.error && <p role="alert" className="rounded-[16px] border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] p-3 text-[12.5px] text-[#B03616]">{recovery.error}</p>}
       {recovery.unfinished && !recovery.recovered && <p className="rounded-[16px] border border-[#E2E1DA] bg-white p-3 text-[12.5px]">前回の保存結果がまだ確認できていません。同じ内容でもう一度「つくる」を押すと、二重にならずに続きから進みます。<button type="button" className="ml-2 min-h-[44px] underline" onClick={recovery.complete}>案件一覧で確認したので、新しく始める</button></p>}
 
-      {step === 'choose' && (
-        <div className="grid gap-4 sm:grid-cols-2">
-          <button type="button" onClick={() => setStep('existing')} className={card + ' p-6 text-left hover:bg-[#FBFAF6] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#351E28]'}>
-            <span className="block text-[15px] font-bold text-[#351E28]">既存の取引先</span>
-            <span className="mt-4 inline-block rounded-full bg-[#D7EFFF] px-2.5 py-[3px] text-[11px] font-bold text-[#33566F] tabular-nums">登録済み {clients.length}社</span>
+      {step === 'choose' && <>
+        <div className="project-choices">
+          <button type="button" onClick={() => setStep('existing')}>
+            <Building2/><span>既存の取引先<small>登録済みの {clients.length} 社から選ぶ</small></span><ChevronRight/>
           </button>
-          <button type="button" onClick={() => setStep('new')} className={card + ' p-6 text-left hover:bg-[#FBFAF6] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#351E28]'}>
-            <span className="block text-[15px] font-bold text-[#351E28]">新規の取引先</span>
+          <button type="button" onClick={() => setStep('new')}>
+            <UserPlus/><span>新規の取引先<small>会社と担当者を登録する</small></span><ChevronRight/>
           </button>
         </div>
-      )}
+        {sorted.some(c => c.lastDealAt) && <section className="recent-partners">
+          <h2>最近の取引先</h2>
+          {sorted.filter(c => c.lastDealAt).slice(0,6).map(c => <button type="button" key={c.id} onClick={() => pick(c)}>
+            <span>{c.name}</span><small>{c.contacts.find(p => p.isPrimary)?.name}</small>
+            <small>{c.dealCount}案件</small><ChevronRight size={15}/>
+          </button>)}
+        </section>}
+      </>}
 
       {step === 'existing' && (
         <section aria-label="取引先を選ぶ" className="space-y-3">
@@ -137,7 +142,7 @@ export function NewProjectFlow({ clients: initialClients, initialClientId, today
               <button key={k} type="button" aria-pressed={sort === k} onClick={() => setSort(k)} className={sort === k ? chipOn : chipOff}>{t}</button>)}
           </div>
           {sorted.length === 0 && <p className={card + ' p-6 text-center text-[13px]'}>{clients.length ? '条件に合う取引先がありません。' : 'まだ取引先が登録されていません。'}<button type="button" onClick={() => setStep('new')} className="ml-2 underline">新規の取引先を登録する</button></p>}
-          <ul className="grid gap-2 sm:grid-cols-2">
+          <ul className="partner-options">
             {sorted.map(c => (
               <li key={c.id}>
                 <button type="button" onClick={() => pick(c)} className={card + ' w-full p-4 text-left hover:bg-[#FBFAF6] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#351E28]'}>

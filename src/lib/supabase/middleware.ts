@@ -86,7 +86,14 @@ export async function updateSession(request: NextRequest) {
       return NextResponse.redirect(new URL('/factory/login', request.url))
     }
     if (pathname.startsWith('/logistics')) {
-      return NextResponse.redirect(new URL('/logistics/login', request.url))
+      const login = new URL('/logistics/login', request.url)
+      // 配送担当は担当便へ戻す。転送先はアプリの決まった経路だけを組み立てる。
+      if (pathname === '/logistics/shipments' || pathname.startsWith('/logistics/shipments/')) {
+        login.searchParams.set('task','delivery')
+        const order = pathname.split('/')[3]
+        if (order && /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(order)) login.searchParams.set('order',order)
+      }
+      return NextResponse.redirect(login)
     }
     return NextResponse.redirect(new URL('/login', request.url))
   }

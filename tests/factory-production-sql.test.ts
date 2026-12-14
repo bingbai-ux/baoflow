@@ -18,19 +18,23 @@ set test.actor='${worker}';`);await db.exec(await readFile('supabase/migrations/
 const actor=(db:PGlite,id:string)=>db.query("select set_config('test.actor',$1,false)",[id])
 const context=async(db:PGlite)=>(await db.query<any>('select factory_order_context($1) r',[order])).rows[0].r
 const cmd=async(db:PGlite,op:string,input:unknown,key=randomUUID())=>(await db.query<any>('select factory_workflow_command($1,$2,$3,$4) r',[key,order,op,JSON.stringify(input)])).rows[0].r
+// Use the actual agreement date in the DB time zone, even across midnight.
+async function schedule(db:PGlite){
+ return (await db.query<{start:string;end:string}>(`select approved_at::date::text as start, (approved_at::date + 20)::text as end from factory_terms_agreements`)).rows[0]
+}
 async function agreement(db:PGlite,mode='partial_prepaid'){
  const bank=(await context(db)).registered_bank,proposal=await cmd(db,'propose_terms',{total_usd:'100',upfront_usd:mode==='postpaid'?'0':mode==='full_prepaid'?'100':'50',payment_mode:mode,balance_due:mode==='postpaid'?'after_delivery':'before_shipment',lead_days:'20',note:'Synthetic conditions',expected_bank:bank})
  const terms=(await context(db)).terms[0];await actor(db,staff);await cmd(db,'agree_terms',{terms_id:proposal.terms_id,expected_terms:terms,bank_verified:true,bank_evidence:'Synthetic registration and separate verification',note:'Synthetic agreement'});return proposal
 }
 test('factory final terms, staff transfer report, factory bank acknowledgment and production are separate',async()=>{const db=await setup();try{
- await agreement(db);await actor(db,worker);await assert.rejects(cmd(db,'start_production',{started_on:'2026-10-01',note:'Synthetic start'}),/upfront receipt/)
- await actor(db,staff);const key=randomUUID(),input={amount_usd:'50',sent_on:'2026-10-01',reference:'SYNTH-TRANSFER',sent_confirmed:true},report=await cmd(db,'report_transfer',input,key);assert.deepEqual(await cmd(db,'report_transfer',input,key),report);assert.equal(report.factory_receipt_confirmed,false)
- await assert.rejects(cmd(db,'ack_receipt',{report_id:report.report_id,amount_usd:'50',received_on:'2026-10-01',bank_reference:'Synthetic bank',bank_confirmed:true}),/Own factory/)
- await actor(db,worker);await assert.rejects(cmd(db,'start_production',{started_on:'2026-10-01',note:'Synthetic start'}),/upfront receipt/)
- await cmd(db,'ack_receipt',{report_id:report.report_id,amount_usd:'50',received_on:'2026-10-01',bank_reference:'SYNTH-BANK',bank_confirmed:true})
- const started=await cmd(db,'start_production',{started_on:'2026-10-01',note:'Synthetic actual start'});assert.equal(started.expected_completion_on,'2026-10-21')
+ await agreement(db);const dates=await schedule(db);await actor(db,worker);await assert.rejects(cmd(db,'start_production',{started_on:dates.start,note:'Synthetic start'}),/upfront receipt/)
+ await actor(db,staff);const key=randomUUID(),input={amount_usd:'50',sent_on:dates.start,reference:'SYNTH-TRANSFER',sent_confirmed:true},report=await cmd(db,'report_transfer',input,key);assert.deepEqual(await cmd(db,'report_transfer',input,key),report);assert.equal(report.factory_receipt_confirmed,false)
+ await assert.rejects(cmd(db,'ack_receipt',{report_id:report.report_id,amount_usd:'50',received_on:dates.start,bank_reference:'Synthetic bank',bank_confirmed:true}),/Own factory/)
+ await actor(db,worker);await assert.rejects(cmd(db,'start_production',{started_on:dates.start,note:'Synthetic start'}),/upfront receipt/)
+ await cmd(db,'ack_receipt',{report_id:report.report_id,amount_usd:'50',received_on:dates.start,bank_reference:'SYNTH-BANK',bank_confirmed:true})
+ const started=await cmd(db,'start_production',{started_on:dates.start,note:'Synthetic actual start'});assert.equal(started.expected_completion_on,dates.end)
  await actor(db,staff);await cmd(db,'advance_production',{});assert.equal((await db.query<any>('select simple_status from deals')).rows[0].simple_status,'in_production');await actor(db,worker)
- await assert.rejects(cmd(db,'start_production',{started_on:'2026-10-01',note:'Synthetic actual start'}),/unique/)
+ await assert.rejects(cmd(db,'start_production',{started_on:dates.start,note:'Synthetic actual start'}),/unique/)
  assert.equal((await db.query('select * from factory_transfer_reports')).rows.length,1)
  }finally{await db.close()}})
 
@@ -48,7 +52,7 @@ test('new financed case cannot create formal PO before full actual receipt or fo
  await assert.rejects(insert(source),/full receipt/);await db.query('insert into client_payment_receipts values($1,1100)',[invoice]);await insert(source)
  await assert.rejects(insert(randomUUID()),/full receipt/)
  }finally{await db.close()}})
-test('postpaid is explicit and staff agreed, never inferred from missing payment; full prepay requires full receipt',async()=>{for(const mode of ['postpaid','full_prepaid']){const db=await setup();try{await agreement(db,mode);await actor(db,worker);const input={started_on:'2026-10-01',note:'Synthetic actual start'};if(mode==='postpaid')assert.ok((await cmd(db,'start_production',input)).started_on);else await assert.rejects(cmd(db,'start_production',input),/upfront receipt/)}finally{await db.close()}}})
+test('postpaid is explicit and staff agreed, never inferred from missing payment; full prepay requires full receipt',async()=>{for(const mode of ['postpaid','full_prepaid']){const db=await setup();try{await agreement(db,mode);const dates=await schedule(db);await actor(db,worker);const input={started_on:dates.start,note:'Synthetic actual start'};if(mode==='postpaid')assert.ok((await cmd(db,'start_production',input)).started_on);else await assert.rejects(cmd(db,'start_production',input),/upfront receipt/)}finally{await db.close()}}})
 test('bank changes, missing bank, stale proposal, incorrect PO amount and ambiguous payment terms are refused',async()=>{const db=await setup();try{
  const input={total_usd:'100',upfront_usd:'50',payment_mode:'partial_prepaid',balance_due:'before_shipment',lead_days:'20',expected_bank:(await context(db)).registered_bank,note:''}
  for(const bad of [{total_usd:'101'},{upfront_usd:'0'},{payment_mode:'unknown'},{lead_days:'0'}])await assert.rejects(cmd(db,'propose_terms',{...input,...bad}))

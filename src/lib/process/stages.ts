@@ -26,12 +26,12 @@ export type DaysLeftTone = 'none' | 'ok' | 'soon' | 'over' | 'done'
 export interface DaysLeft { tone: DaysLeftTone; days: number | null; text: string }
 
 /** 希望納期までの残り日数。today / dueDate は 'YYYY-MM-DD'（日本時間の日付）。 */
-export function daysLeft(dueDate: string | null | undefined, today: string, stage?: number | null): DaysLeft {
+export function daysLeft(dueDate: string | null | undefined, today: string, complete = false): DaysLeft {
+  if (complete) return { tone: 'done', days: null, text: '完了' }
   if (!dueDate) return { tone: 'none', days: null, text: '納期未設定' }
   const due = Date.parse(dueDate + 'T00:00:00Z'), now = Date.parse(today + 'T00:00:00Z')
   if (!Number.isFinite(due) || !Number.isFinite(now)) return { tone: 'none', days: null, text: '納期未設定' }
   const days = Math.round((due - now) / 86400000)
-  if (stage === PROCESS_STAGE_COUNT) return { tone: 'done', days, text: '検収まで進行' }
   if (days < 0) return { tone: 'over', days, text: `${-days}日 超過` }
   if (days === 0) return { tone: 'soon', days, text: '今日が納期' }
   return { tone: days <= 7 ? 'soon' : 'ok', days, text: `残り ${days}日` }

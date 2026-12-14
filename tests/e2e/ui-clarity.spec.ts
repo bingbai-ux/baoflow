@@ -28,8 +28,8 @@ test('mobile work stays visible, sections survive reload and Back, and missing i
  const next=page.getByRole('button',{name:'工場に見積を依頼する',exact:true})
  await expect(next).toBeVisible();expect((await next.boundingBox())!.y).toBeLessThan(740)
  await page.getByRole('combobox',{name:'表示する工程'}).selectOption('5')
- await expect(page).toHaveURL(/step=6/);await page.reload();await expect(page.getByRole('combobox',{name:'表示する工程'})).toHaveValue('5')
- await page.goBack();await expect(page.getByRole('combobox',{name:'表示する工程'})).toHaveValue('2')
+ await expect(page).toHaveURL(/step=8/);await page.reload();await expect(page.getByRole('combobox',{name:'表示する工程'})).toHaveValue('5')
+ await page.goBack();await expect(page.getByRole('combobox',{name:'表示する工程'})).toHaveValue('3')
  await page.goto('/inventory');await page.getByRole('button',{name:'保管料',exact:true}).click();await expect(page).toHaveURL(/tab=fees/)
  await page.reload();await expect(page.getByRole('button',{name:'保管請求書を作成',exact:true})).toBeVisible()
  await expect(page.getByText('参考: 現在庫の概算・単価設定・在庫証明書',{exact:true})).toBeVisible()
@@ -105,8 +105,8 @@ test('failed overview, analytics, archive and account lists offer recovery inste
 test('factory order search and status filter explain empty results and restore the next action',async({page,request})=>{
  const factory='77777777-7777-4777-8777-777777777777'
  for(const [i,status] of ['ordered','cancelled'].entries())await request.post(fixture+'/rest/v1/factory_purchase_orders',{data:{id:`b0000000-0000-4000-8000-00000000000${i}`,factory_id:factory,deal_id:deal.split('/').pop(),order_no:`PO-SYNTH-${i}`,quantity:100,unit_price_usd:1,status,snapshot:{item_name:`Synthetic order ${i}`}}})
- await request.post(fixture+'/__role',{data:{role:'factory'}});await page.goto('/factory');const list=page.getByRole('region',{name:'発注番号・商品で検索 / 搜索订单'})
- await expect(list.getByRole('link',{name:'最終条件・着金・製造開始を確認 / 确认条件及生产'})).toHaveCount(1)
- await expect(list).toContainText('取消済みです。');await list.getByRole('searchbox').fill('no matching order');await expect(list).toContainText('一致する項目がありません。');await list.getByRole('button',{name:'絞り込みを解除'}).click()
+ await request.post(fixture+'/__role',{data:{role:'factory'}});await page.goto('/factory');const list=page.getByRole('region',{name:'搜索订单号或商品'})
+ await expect(list.getByRole('link',{name:'确认订单条件、收款和生产 →'})).toHaveCount(1)
+ await expect(list).toContainText('订单已取消。');await list.getByRole('searchbox').fill('no matching order');await expect(list).toContainText('没有匹配的结果。');await list.getByRole('button',{name:'清除筛选'}).click()
  await list.getByRole('combobox').selectOption('ordered');await expect(list.getByRole('link')).toHaveCount(1);await expect(list).toContainText('PO-SYNTH-0');await page.setViewportSize({width:390,height:844});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true)
 })

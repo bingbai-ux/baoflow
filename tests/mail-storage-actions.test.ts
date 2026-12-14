@@ -67,6 +67,7 @@ function harness(role='sales'){
   if(!compiled.has(relative))compiled.set(relative,ts.transpileModule(readFileSync(new URL('../src/'+relative,import.meta.url),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,esModuleInterop:true}}).outputText)
   const require=(id:string):unknown=>{
    if(id==='@/lib/supabase/server')return {createClient:async()=>client}
+   if(id==='@/lib/supabase/read-pages')return load('lib/supabase/read-pages.ts')
    if(id==='next/cache')return {revalidatePath:(path:string)=>calls.push({kind:'revalidate',value:path})}
    if(id==='./deal-access')return load('lib/actions/deal-access.ts')
    if(id==='@/lib/deals/rfq-preview')return load('lib/deals/rfq-preview.ts')

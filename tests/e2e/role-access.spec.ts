@@ -70,10 +70,13 @@ test('deal decision summary and responsive workflow screenshots',async({page})=>
     const stage='after'
     await expect(summary).toBeVisible()
     {
-      await expect(summary).toContainText('希望納期')
-      await expect(summary).toContainText('2026/10/15')
+      const dates=page.getByRole('region',{name:'工程と納期'})
+      await expect(dates).toContainText('希望納期')
+      await expect(dates.getByText('2026/10/15',{exact:true})).toBeVisible()
       await expect(summary).toContainText('検証担当')
-      await expect(summary).toContainText('営業対応')
+      await summary.getByText('連絡待ちの設定',{exact:true}).click()
+      await expect(summary.getByRole('combobox',{name:'案件の待ち先'})).toHaveValue('us')
+      await expect(summary.locator('option:checked')).toHaveText('営業対応')
     }
     await page.screenshot({path:`tmp/case-workspace/deal-summary-${stage}-${width}.png`,fullPage:true})
     expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true)
@@ -82,11 +85,12 @@ test('deal decision summary and responsive workflow screenshots',async({page})=>
 
 test('waiting party is chosen directly and reflected in the decision summary',async({page,request})=>{
   await page.goto(deal)
-  await page.getByText('変更',{exact:true}).click()
+  await page.getByText('連絡待ちの設定',{exact:true}).click()
   await page.getByRole('combobox',{name:'案件の待ち先',exact:true}).selectOption('factory')
-  await expect(page.getByLabel('案件の状況')).toContainText('工場の返答待ち')
+  await expect(page.getByLabel('案件の状況').locator('option:checked')).toHaveText('工場待ち')
   const state=await (await request.get(fixture+'/__state')).json()
   expect(state.deals[0].waiting_on).toBe('factory')
   await page.getByRole('combobox',{name:'案件の待ち先',exact:true}).selectOption('us')
-  await expect(page.getByLabel('案件の状況')).toContainText('営業対応')
+  await expect(page.getByLabel('案件の状況').locator('option:checked')).toHaveText('営業対応')
+  await expect.poll(async ()=>(await (await request.get(fixture+'/__state')).json()).deals[0].waiting_on).toBe('us')
 })

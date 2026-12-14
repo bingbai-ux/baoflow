@@ -1,13 +1,16 @@
 'use client'
 
 import Link from 'next/link'
-import { usePathname, useSearchParams } from 'next/navigation'
-import { useEffect } from 'react'
+import { useSearchParams } from 'next/navigation'
+import { useRef } from 'react'
 import { safeCaseReturn } from '@/lib/deals/case-workspace'
 
 export function CaseReturnLink() {
   const params = useSearchParams()
-  const pathname = usePathname()
-  useEffect(() => { const main = document.getElementById('main-content'); if (main) main.scrollTop = 0 }, [pathname])
-  return <Link href={safeCaseReturn(params.get('from'))} onClick={e => { if (document.querySelector('[data-case-unsaved="true"]') && !window.confirm('未保存の商品入力を閉じて一覧へ戻りますか？')) e.preventDefault() }} className="inline-flex min-h-[44px] items-center text-[12px] text-[#84787D] underline-offset-4 hover:underline">← 案件一覧へ戻る</Link>
+  // 工程内リンクに from が無くても、同じ案件であれば元の一覧を保持する。
+  const from = useRef(safeCaseReturn(params.get('from')))
+  const href = params.has('from') ? safeCaseReturn(params.get('from')) : from.current
+  return <Link href={href} className="inline-flex min-h-[44px] items-center text-[12px] text-[#84787D] underline-offset-4 hover:underline">
+    {href.startsWith('/deals') ? '← 案件一覧へ戻る' : '← 今日の仕事に戻る'}
+  </Link>
 }

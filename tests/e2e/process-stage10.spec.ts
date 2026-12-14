@@ -70,6 +70,8 @@ test('トーク欄: 届いた連絡を記録し、AIの下書きを直して記�
   expect(toClient.text).toContain('納期を1週間早められますか？'); expect(toClient.text).toContain('営業からの指示: 難しいと伝える'); expect(toClient.text).toContain('平袋 / W100×H150mm')
   expect(toClient.text).not.toContain('0.08') // 顧客あての下書きに、工場とのやり取り（原価）は渡さない
   expect(toFactory.text).toContain('原価は1個 0.08ドルです'); expect(toFactory.text).not.toContain('納期を1週間早められますか？') // 工場あてには顧客とのやり取りを渡さない
+  expect(toFactory.text).not.toContain('前倒しは難しい状況') // 営業から顧客への返事も渡さない
+  expect(toFactory.text).not.toContain('難しいと伝える')
   // AIが混んでいて使えないときは、下書きを入れずに理由を出す
   await request.post(fixture + '/__ai_fail', { data: { fail: true } })
   await talk(page).getByLabel('本文').fill('')
@@ -215,6 +217,8 @@ test('設定 > AIの使い分け: 用途ごとにAIを選んで保存すると�
   await box.getByLabel(/返信の下書き/).selectOption('gpt-6.2-astra')
   await box.getByRole('button', { name: 'この内容で保存する' }).click()
   await expect.poll(async () => (await state(request)).ai_settings[0].draft_model).toBe('gpt-6.2-astra')
+  await expect(box.getByRole('button', { name: 'この内容で保存する' })).toBeDisabled()
+  await page.waitForLoadState('networkidle')
   await shot(page, 'a5-ai-settings')
   await post(request, 'deals', { id: deal, deal_code: 'PF-TEST-010', deal_name: '定番の袋', client_id: clientId, client_name_text: '検証用カフェ', simple_status: 'quoting', waiting_on: 'us', sales_user_id: userId, process_stage: 3, tags: [], desired_delivery_date: null, last_activity_at: '2026-11-01T00:00:00Z' })
   await page.goto(`/deals/${deal}`); await page.waitForLoadState('networkidle')

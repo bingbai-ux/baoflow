@@ -92,6 +92,41 @@ test('T3 ブランドは登録がある取引先でだけ選択肢が出て、�
   await expect(page.getByRole('button', { name: 'TEST COFFEE' })).toBeVisible()
 })
 
+test('読込の遅い端末でも最初の検索・並び替えを反映し、一覧の再取得をせず条件を復元する', async ({page}) => {
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const sort = page.getByLabel('並び順', {exact:true})
+  const search = page.getByRole('searchbox', {name:'案件名・番号・取引先で検索'})
+  await page.route(/\/_next\/static\/.+\.js(?:\?.*)?$/, async route => { await gate; await route.fallback() })
+  try {
+    await page.goto('/deals?scope=all', {waitUntil:'commit'})
+    await expect(sort).toBeVisible()
+    await expect(sort).toBeDisabled()
+    await expect(search).toBeDisabled()
+    await expect(page.getByLabel('工程で絞り込む')).toBeDisabled()
+  } finally { release() }
+  const requests: string[] = []
+  page.on('request', req => {
+    const url = new URL(req.url())
+    if (url.pathname === '/deals' && url.searchParams.has('q')) requests.push(url.href)
+  })
+  await search.fill('LOCAL-001')
+  await search.press('Enter')
+  await expect(page).toHaveURL(/q=LOCAL-001/)
+  await expect(page.getByRole('table',{name:'案件一覧'})).toContainText('LOCAL-001')
+  await sort.selectOption('stage')
+  await expect(page).toHaveURL(/sort=stage/)
+  await page.getByLabel('工程で絞り込む').selectOption('4')
+  await expect(page).toHaveURL(/stage=4/)
+  await expect(sort).toHaveValue('stage')
+  await expect(search).toHaveValue('LOCAL-001')
+  await page.goBack()
+  await expect(page.getByLabel('工程で絞り込む')).toHaveValue('')
+  await expect(sort).toHaveValue('stage')
+  await expect(search).toHaveValue('LOCAL-001')
+  expect(requests).toEqual([])
+})
+
 test('T5 案件一覧に9工程と残り日数（7日以内・超過・未設定）が出て、並び替えられる', async ({ page, request }) => {
   const base = { client_id: clientId, client_name_text: '検証用カフェ', simple_status: 'quoting', waiting_on: 'us', sales_user_id: userId, last_activity_at: '2026-09-30T00:00:00Z', tags: [] }
   await post(request, 'deals', { ...base, deal_code: 'T-SOON', deal_name: '納期が近い案件', process_stage: 7, desired_delivery_date: day(5) })

@@ -5,5 +5,5 @@ export interface OfferItem { product_id: string; name: string; production_days: 
 export interface OfferSnapshot { deal_name: string | null; deal_code: string | null; client_name: string | null; brand: string | null; tax_rate: number | null; round: number; items: OfferItem[] }
 
 export const yen = (n: number) => `¥${Number(n).toLocaleString('ja-JP', { maximumFractionDigits: 2 })}`
-export const offerNumber = (s: OfferSnapshot) => `${s.deal_code || 'BAO'}-Q${s.round}`
+export const offerNumber = (s: Pick<OfferSnapshot,'deal_code'|'round'>) => `${s.deal_code || 'BAO'}-Q${s.round}`
 export const optionLine = (o: OfferOption) => `${Number(o.quantity).toLocaleString('ja-JP')}個　単価 ${yen(o.unit_jpy)}　小計 ${yen(o.net_jpy)}（税込 ${yen(o.tax_jpy)}）`

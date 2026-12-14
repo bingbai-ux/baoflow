@@ -2,6 +2,7 @@
 
 // 再設計 工程5: 請求書を発行して送る → 顧客の承認で契約成立。
 
+import { copyLink } from '@/lib/process/copy-link'
 import { useState, useTransition } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
@@ -69,7 +70,7 @@ export function InvoicePanel({ dealId, lines, taxRate, agreements, issuers, toda
       {issuerGaps.length > 0 && !shown && <p role="alert" className="rounded-[16px] border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] p-3 text-[12.5px] text-[#B03616]">「{issuer?.name}」の登録情報が足りません: {issuerGaps.join('・')}<Link href="/settings/companies" className="ml-2 underline">発行元の会社を開く</Link></p>}
       {error && <p role="alert" className="rounded-[16px] border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] p-3 text-[12.5px] text-[#B03616]">{error}</p>}
       {link && <p className="flex flex-wrap items-center gap-2 text-[12.5px]"><span className="text-[#84787D]">請求書ページ</span><a href={link} target="_blank" rel="noreferrer" className="break-all underline">{link}</a>
-        <button type="button" className={ghost} onClick={() => navigator.clipboard?.writeText(link).then(() => toast('リンクをコピーしました'))}>コピー</button></p>}
+        <button type="button" className={ghost} onClick={() => copyLink(link, toast)}>コピー</button></p>}
 
       {rows.length === 0 ? <p className="text-[13px] text-[#84787D]">承認済みのお見積がありません<Link href={`/deals/${dealId}?step=6`} className="ml-2 underline">価格提示を開く</Link></p> : (
         <div className="overflow-x-auto rounded-[16px] border border-[#E2E1DA] bg-white">

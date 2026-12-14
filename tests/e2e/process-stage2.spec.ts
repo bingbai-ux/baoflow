@@ -83,6 +83,74 @@ test('キーボードなし（押すだけ）で登録でき、大きさ未定�
   expect(s.deal_product_variants.find((v: { product_id: string }) => v.product_id === product.id)).toMatchObject({ size_mode: 'undecided', width_mm: null, material: null })
 })
 
+test('数量の重複・桁区切り・上限と追加忘れをその場で知らせ、未保存の入力を消さない', async ({page,request})=>{
+  await page.goto(`/deals/${newDeal}?step=2`)
+  await add(page)
+  await pick(page,'種類','袋')
+  await pick(page,'形状','平袋')
+  await pick(page,'よく使う数量','1,000')
+  const manual=page.getByLabel('数量を手で入力')
+  const warning=page.locator('#quantity-error')
+  for(const q of ['1.2','1e4','1,5','100000001','0']){
+    await manual.fill(q)
+    await page.getByRole('button',{name:'この数量を追加'}).click()
+    await expect(warning).toContainText('整数')
+    await expect(manual).toHaveValue(q)
+  }
+  await manual.fill('１，０００')
+  await manual.press('Enter')
+  await expect(warning).toContainText('すでに選んでいます')
+  await manual.fill('２，５００')
+  await page.getByRole('button',{name:'この内容で登録する'}).click()
+  await expect(warning).toContainText('未追加')
+  await expect(manual).toBeFocused()
+  expect((await state(request)).deal_products.filter((p:{deal_id:string})=>p.deal_id===newDeal)).toHaveLength(0)
+  await manual.press('Enter')
+  await expect(warning).toHaveCount(0)
+  await page.getByRole('button',{name:'この内容で登録する'}).click()
+  await expect(cards(page).first()).toContainText('2,500')
+  expect((await state(request)).deal_quotes.filter((q:{deal_id:string})=>q.deal_id===newDeal)
+    .map((q:{quantity:number})=>q.quantity)).toEqual([1000,2500])
+})
+
+test('複数仕様を必要なときだけ比較でき、別の容量の数量を上書き・自動依頼しない', async ({ page, request }) => {
+  const other = 'bbbbbbbb-0000-4000-8000-000000000010'
+  const first = (await state(request)).deal_product_variants[0]
+  await request.post(fixture + '/rest/v1/deal_product_variants', { data: {
+    id: other, variant_label: '250g', variant_order: 2, product_id: first.product_id, deal_products: { deal_id: seededDeal },
+    width_mm: 150, height_mm: 230, material: 'クラフト紙',
+  } })
+  await request.post(fixture + '/rest/v1/deal_quotes', { data: {
+    id: 'bbbbbbbb-0000-4000-8000-000000000011', variant_id: other, deal_id: seededDeal, quantity: 2500,
+  } })
+  await page.setViewportSize({ width: 390, height: 820 })
+  await page.goto(`/deals/${seededDeal}?step=2`)
+  const card = cards(page).first()
+  await expect(card.getByText('250g')).toBeHidden()
+  await card.getByText('仕様案 2件を比較').click()
+  await expect(card.getByText('100g（顧客確認の対象）')).toBeVisible()
+  await expect(card.getByText('250g')).toBeVisible()
+  await expect(card.getByText(/幅150.*高さ230.*クラフト紙/)).toBeVisible()
+  await expect(card.getByText('数量 2,500')).toBeVisible()
+  await page.getByRole('button', { name: '1番目の商品を編集' }).click()
+  await pick(page, 'よく使う数量', '3,000')
+  await page.getByRole('button', { name: 'この内容で保存する' }).click()
+  await expect(card).toContainText('3,000')
+  expect((await state(request)).deal_quotes.filter((q: {variant_id: string}) => q.variant_id === other))
+    .toMatchObject([{ quantity: 2500 }])
+  await page.getByRole('button', { name: '1番目の商品を削除' }).click()
+  await expect(page.getByRole('dialog', { name: '削除の確認' })).toContainText('仕様案 2件がすべて削除')
+  await page.keyboard.press('Escape')
+  await page.goto(`/deals/${seededDeal}?step=3`)
+  await expect(page.getByRole('link', { name: '仕様案を見比べる' })).toBeVisible()
+  await page.getByRole('button', { name: '工場に見積を依頼する', exact: true }).click()
+  await expect(page.getByRole('checkbox', {name: /仕様100g 3000個/})).toBeChecked()
+  const additional = page.getByRole('checkbox', {name: /仕様250g 2500個/})
+  await expect(additional).not.toBeChecked()
+  await additional.check()
+  await expect(additional).toBeChecked()
+})
+
 test('コピーして一部だけ変える・並べ替え（上下ボタンとドラッグ）・削除は確認を挟む', async ({ page, request }) => {
   await page.goto(`/deals/${newDeal}?step=2`)
   await registerStandPouch(page)

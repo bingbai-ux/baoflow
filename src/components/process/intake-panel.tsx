@@ -2,7 +2,8 @@
 
 // 再設計 工程6: 入稿（BAO が受け取って相手へ渡し、受け渡しを記録する）と、工場への前払い → 製作開始へ。
 
-import { useState, useTransition } from 'react'
+import { copyLink } from '@/lib/process/copy-link'
+import { useState, useTransition, type ReactNode } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { uploadProcessFiles } from '@/lib/process/upload'
@@ -26,6 +27,14 @@ const STEPS: Record<'customer' | 'template', IntakeStep[]> = { customer: ['artwo
 const LABEL: Record<IntakeStep, string> = { template_received: '工場から雛形を受け取る', template_sent: '雛形を顧客へ渡す', artwork_received: '顧客から入稿データを受け取る', artwork_sent: '入稿データを工場へ渡す', factory_ok: '工場がデータを確認' }
 const FILE_OF: Partial<Record<IntakeStep, IntakeKind>> = { template_received: 'template', template_sent: 'template', artwork_received: 'artwork', artwork_sent: 'artwork' }
 
+function IntakeHistory({ intake, children }: { intake: DealIntake; children: ReactNode }) {
+  if (!intake.done.factory_ok) return children
+  return <details className="handover-files">
+    <summary>入稿履歴とファイルを見る{intake.pattern === 'template' ? '（工場の雛形）' : intake.pattern === 'customer' ? '（顧客が用意）' : ''}</summary>
+    {children}
+  </details>
+}
+
 export function IntakePanel({ dealId, intake, files, costUsd, agreed, today, readOnly }: {
   dealId: string; intake: DealIntake; files: IntakeFile[]; /** 承認済み見積の原価合計（$）。前払い額の目安に使う */ costUsd: number | null; agreed: boolean; today: string; readOnly?: boolean
 }) {
@@ -46,11 +55,13 @@ export function IntakePanel({ dealId, intake, files, costUsd, agreed, today, rea
   const anyDone = steps.some(s => intake.done[s])
   const suggested = costUsd && intake.prepayRate ? Math.round(costUsd * intake.prepayRate) / 100 : null
   const paid = !!intake.prepayPaidOn
+  const validAmount = /^\d+(\.\d{1,2})?$/.test(amount.trim()) && Number(amount) > 0 && Number.isFinite(Number(amount))
   const ready = !!intake.done.factory_ok && paid
 
   const run = (action: Parameters<typeof saveIntake>[1], payload: Record<string, unknown>, done: string) => { setAsk(null); setError(null); startTransition(async () => {
     const r = await saveIntake(dealId, action, payload)
     if (r.error) { setError(r.error); return }
+    if (action === 'prepay_paid' || action === 'prepay_unpaid') { setAmount(''); setNote(''); setPaidOn(today) }
     toast(done); router.refresh()
   }) }
   const upload = (kind: IntakeKind) => async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -76,20 +87,20 @@ export function IntakePanel({ dealId, intake, files, costUsd, agreed, today, rea
             <li key={f.id} className="flex flex-wrap items-center gap-x-2 text-[12.5px]">
               <a href={f.url} target="_blank" rel="noreferrer" className="min-w-0 break-all font-bold underline">{f.name}</a>
               <span className="text-[11px] text-[#84787D] tabular-nums">{size(f.sizeBytes)} ・ {day(f.createdAt)}</span>
-              <button type="button" className={link} onClick={() => navigator.clipboard?.writeText(f.url).then(() => toast('リンクをコピーしました'))}>リンクをコピー</button>
+              <button type="button" className={link} onClick={() => copyLink(f.url, toast)}>リンクをコピー</button>
               {!frozen && !locked && <button type="button" disabled={pending} aria-label={`${f.name} を削除`} className={link + ' text-[#B03616]'} onClick={() => remove(f)}>削除</button>}
             </li>
           ))}
           {!list.length && <li className="text-[12.5px] text-[#84787D]">{title}のファイルはまだありません</li>}
         </ul>
-        {!locked && <label className={ghost + ' mt-2 cursor-pointer' + (uploading ? ' opacity-40' : '')}>{uploading === kind ? 'アップロード中…' : `${title}を登録`}
+        {!locked && !frozen && <label className={ghost + ' mt-2 cursor-pointer' + (uploading ? ' opacity-40' : '')}>{uploading === kind ? 'アップロード中…' : `${title}を登録`}
           <input type="file" multiple disabled={!!uploading} aria-label={`${title}のファイルを選ぶ`} className="sr-only" onChange={upload(kind)} /></label>}
       </div>
     )
   }
 
   return (
-    <section aria-label="入稿と前払い" className="space-y-3">
+    <section aria-label="入稿と前払い" className="space-y-3" data-case-unsaved={!!(uploading || (!locked && !paid && (amount.trim() || note.trim() || paidOn !== today))) || undefined}>
       {!agreed && <p className="rounded-[16px] border border-[#E2E1DA] bg-[#FBFAF6] p-3 text-[12.5px]">請求書の承認（契約成立）のあとに始められます<Link href={`/deals/${dealId}?step=8`} className="ml-2 underline">請求・契約を開く</Link></p>}
       {error && <p role="alert" className="rounded-[16px] border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] p-3 text-[12.5px] text-[#B03616] break-words">{error}</p>}
 
@@ -97,17 +108,18 @@ export function IntakePanel({ dealId, intake, files, costUsd, agreed, today, rea
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="flex flex-wrap items-center gap-2 text-[15px] font-bold"><span className="tabular-nums text-[#84787D]">1</span>入稿
             {intake.done.factory_ok ? <span className={pill + ' bg-[#D7EFFF] text-[#33566F]'}>工場確認済み {day(intake.done.factory_ok)}</span> : nextStep ? <span className={pill + ' bg-[#FFD8C2] text-[#B03616]'}>次: {LABEL[nextStep]}</span> : <span className={pill + ' border border-[#E2E1DA] bg-[#EFEFEA] text-[#351E28]'}>進め方を選ぶ</span>}</h3>
-          <div role="group" aria-label="入稿の進め方" className="flex flex-wrap gap-1">
+          {!intake.done.factory_ok && <div role="group" aria-label="入稿の進め方" className="flex flex-wrap gap-1">
             {([['customer', '顧客がデータを用意'], ['template', '工場の雛形を使う']] as const).map(([value, text]) =>
               <button key={value} type="button" aria-pressed={intake.pattern === value} disabled={pending || locked || (anyDone && intake.pattern !== value)} className={choice(intake.pattern === value)} onClick={() => run('pattern', { pattern: value }, '進め方を変更しました')}>{text}</button>)}
-          </div>
+          </div>}
         </div>
         {steps.length > 0 && (
+          <IntakeHistory intake={intake}>
           <ol aria-label="入稿の手順" className="mt-3 space-y-2">
             {steps.map((s, i) => {
               const at = intake.done[s], kind = FILE_OF[s], showFiles = s === 'template_received' || s === 'artwork_received'
               return (
-                <li key={s} className="rounded-[12px] border border-[#E2E1DA] p-3">
+                <li key={s} data-next={s===nextStep && !locked} className="handover-step rounded-[12px] border border-[#E2E1DA] p-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <p className="flex flex-wrap items-center gap-2 text-[13px] font-bold"><span className="tabular-nums text-[#84787D]">{i + 1}</span>{LABEL[s]}
                       {at && <span className={pill + ' bg-[#D7EFFF] text-[#33566F]'}>記録済み {day(at)}</span>}</p>
@@ -115,11 +127,14 @@ export function IntakePanel({ dealId, intake, files, costUsd, agreed, today, rea
                       ? s === lastDone && <button type="button" disabled={pending} className={link} onClick={() => run('step', { step: s, done: false }, '記録を取り消しました')}>取り消す</button>
                       : s === nextStep && <button type="button" disabled={pending || !!uploading || (showFiles && !files.some(f => f.kind === kind))} className={dark} onClick={() => run('step', { step: s }, '記録しました')}>記録する</button>)}
                   </div>
-                  {showFiles && kind && fileBox(kind, !!at)}
+                  {showFiles && kind && (at
+                    ? <details className="handover-files"><summary>{kind==='template'?'雛形':'入稿データ'}　{files.filter(f=>f.kind===kind).length}件を表示</summary>{fileBox(kind,true)}</details>
+                    : (!locked && nextStep===s || files.some(f=>f.kind===kind)) && fileBox(kind,false))}
                 </li>
               )
             })}
           </ol>
+          </IntakeHistory>
         )}
       </div>
 
@@ -127,9 +142,9 @@ export function IntakePanel({ dealId, intake, files, costUsd, agreed, today, rea
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="flex flex-wrap items-center gap-2 text-[15px] font-bold"><span className="tabular-nums text-[#84787D]">2</span>工場への前払い
             {paid ? <span className={pill + ' bg-[#D7EFFF] text-[#33566F]'}>支払い済み {intake.prepayPaidOn!.replace(/-/g, '/')} ・ {usd(intake.prepayAmountUsd!)}（{intake.prepayRate}%）</span> : <span className={pill + ' bg-[#FFD8C2] text-[#B03616]'}>未払い</span>}</h3>
-          <div role="group" aria-label="前払いの割合" className="flex flex-wrap gap-1">
+          {!paid && !locked && <div role="group" aria-label="前払いの割合" className="flex flex-wrap gap-1">
             {[30, 50, 100].map(rate => <button key={rate} type="button" aria-pressed={intake.prepayRate === rate} disabled={pending || locked || paid} className={choice(intake.prepayRate === rate)} onClick={() => run('prepay_rate', { rate }, `前払いを ${rate}% にしました`)}>{rate}%</button>)}
-          </div>
+          </div>}
         </div>
         {paid && intake.prepayNote && <p className="mt-2 break-words text-[12.5px] text-[#84787D]">{intake.prepayNote}</p>}
         {!locked && (paid
@@ -137,10 +152,14 @@ export function IntakePanel({ dealId, intake, files, costUsd, agreed, today, rea
           : intake.prepayRate != null && (
             <div className="mt-3 flex flex-wrap items-end gap-2">
               {suggested != null && <p className="mr-auto text-[12.5px] tabular-nums">目安 <span className="text-[15px] font-extrabold">{usd(suggested)}</span><span className="ml-1 text-[11px] text-[#84787D]">（原価 {usd(costUsd!)} × {intake.prepayRate}%）</span></p>}
+              {suggested != null && <button type="button" className={link} disabled={pending}
+                onClick={() => setAmount(suggested.toFixed(2))}>目安額を入力</button>}
               <label className="text-[11px] text-[#84787D]">振込日<br /><input type="date" value={paidOn} max={today} onChange={e => setPaidOn(e.target.value)} className={field} /></label>
-              <label className="text-[11px] text-[#84787D]">振り込んだ金額 $<br /><input inputMode="decimal" value={amount} placeholder={suggested != null ? String(suggested) : ''} onChange={e => setAmount(e.target.value)} className={field + ' w-[120px] text-right'} /></label>
+              <label className="text-[11px] text-[#84787D]">振り込んだ金額 $<br /><input inputMode="decimal" value={amount} placeholder="実際の金額" onChange={e => setAmount(e.target.value)} className={field + ' w-[120px] text-right'} /></label>
               <label className="text-[11px] text-[#84787D]">メモ<br /><input value={note} onChange={e => setNote(e.target.value)} maxLength={500} className={field + ' w-[160px]'} /></label>
-              <button type="button" disabled={pending || !paidOn || !(Number(amount || suggested) > 0)} className={dark} onClick={() => run('prepay_paid', { paid_on: paidOn, amount_usd: amount.trim() || String(suggested), note }, '振込を記録しました')}>振込を記録する</button>
+              <button type="button" disabled={pending || !paidOn || paidOn > today || !validAmount} className={dark} onClick={() => run('prepay_paid', { paid_on: paidOn, amount_usd: amount.trim(), note }, '振込を記録しました')}>振込を記録する</button>
+              {amount && !validAmount && <p className="stock-diff w-full" role="alert">振込額は0より大きい金額を小数点以下2桁までで入力してください。</p>}
+              <p className="w-full text-[12px] text-[#84787D]">実際の振込日・金額を確認してから記録します。ここで送金は行いません。</p>
             </div>
           ))}
       </div>

@@ -25,7 +25,26 @@ export function RfqConfirmFlow({ dealId, products, onClose }: { dealId: string; 
   const [statuses, setStatuses] = useState<Record<string, string>>({})
   const [factorySearch, setFactorySearch] = useState('')
   const toggleGroup = (keys: string[]) => setSelected(previous => { const next = new Set(previous), all = keys.every(k => next.has(k)); keys.forEach(k => all ? next.delete(k) : next.add(k)); return next })
-  useEffect(() => { Promise.all([getRfqSelectionOptions(dealId), listFactoriesForRfq()]).then(([rows, fs]) => { setOptions(rows); setFactories(fs); setSelected(new Set(rows.flatMap(v => v.quantities.map(q => `${v.id}/${q}`)))) }).catch(() => setError('仕様・数量・工場を取得できませんでした。閉じて再度開いてください')).finally(() => setLoading(false)) }, [dealId])
+  useEffect(() => {
+    let closed = false
+    Promise.all([getRfqSelectionOptions(dealId), listFactoriesForRfq()]).then(([rows, fs]) => {
+      if (closed) return
+      setOptions(rows)
+      setFactories(fs)
+      // 顧客確認と同じ順で、各商品の先頭だけを初期選択する。旧案件の比較案は手動で追加できる。
+      const seen = new Set<string>()
+      const initial = new Set<string>()
+      for (const v of rows) {
+        if (seen.has(v.product_id)) continue
+        seen.add(v.product_id)
+        for (const q of v.quantities) initial.add(`${v.id}/${q}`)
+      }
+      setSelected(initial)
+    }).catch(() => {
+      if (!closed) setError('仕様・数量・工場を取得できませんでした。閉じて再度開いてください')
+    }).finally(() => { if (!closed) setLoading(false) })
+    return () => { closed = true }
+  }, [dealId])
   useEffect(() => {
     const invites = recovery.recovered?.invitations
     if (Array.isArray(invites)) setCreated(invites.map(i => ({ ...i, factoryId: null, formUrl: `/external/${i.formToken}` })))
@@ -82,7 +101,7 @@ export function RfqConfirmFlow({ dealId, products, onClose }: { dealId: string; 
 <h3 className="font-bold">{preview.recipients[recipient]?.name}</h3>
 <p className="text-[12px]">宛先: {preview.recipients[recipient]?.email || '未登録 — リンク共有のみ'}</p>
 <p className="text-[12px]">回答期限: {preview.response_deadline || '指定なし'}</p>{preview.requested_lines.map(l => <div key={l.variant_id} className="text-[12px] border-t pt-2">
-<p className="font-bold">商品{l.product_no} · {l.product_id.slice(0, 8)} · {l.product_description} / {l.variant_label}</p>
+<p className="font-bold">商品{l.product_no} · {l.product_description} / {l.variant_label}</p>
 <p>{rfqDimensions(l)} mm · {l.material || '素材未登録'}</p>
 <p>{[l.color_description, l.pantone_colors, l.print_color_count, l.print_method, l.processing].filter(Boolean).join(' / ')}</p>
 <p>依頼数量: {l.quantities.map(q => q.toLocaleString()).join(' / ')} 個</p>
@@ -98,7 +117,9 @@ export function RfqConfirmFlow({ dealId, products, onClose }: { dealId: string; 
 <section>
 <h3 className="font-bold text-[13px]">対象商品・仕様・数量</h3>{loading ? <p role="status">読込中…</p> : products.map(p => <section key={p.id} className="border border-[#E2E1DA] rounded-card p-3 mt-2">
 <button type="button" aria-label={`商品${p.product_no}の全仕様・数量を選択・解除`} onClick={() => toggleGroup(options.filter(v => v.product_id === p.id).flatMap(v => v.quantities.map(q => `${v.id}/${q}`)))} className={btn}>商品全体を選択 / 解除</button>
-<h4 className="font-bold text-[13px]">商品{p.product_no} · {p.id.slice(0, 8)} · {p.description}</h4>{options.filter(v => v.product_id === p.id).map(v => <fieldset key={v.id} className="mt-2">
+<h4 className="font-bold text-[13px]">商品{p.product_no} · {p.description}</h4>
+{options.filter(v => v.product_id === p.id).length > 1 && <p className="mt-1 text-[12px]">先頭の仕様だけを初期選択しています。ほかの案も見積が必要な場合は、数量を選んでください。</p>}
+{options.filter(v => v.product_id === p.id).map(v => <fieldset key={v.id} className="mt-2">
 <legend className="text-[12px]">
 <button type="button" disabled={!v.quantities.length} onClick={() => toggleGroup(v.quantities.map(q => `${v.id}/${q}`))} className="min-h-11 underline">仕様全体を選択 / 解除</button> 仕様{v.variant_label} · {rfqDimensions(v)} mm · {v.material || '素材未登録'}</legend>
 <div className="flex flex-wrap gap-3">{v.quantities.map(q => <label key={q} className="min-h-11 inline-flex items-center gap-2 text-[12px]">

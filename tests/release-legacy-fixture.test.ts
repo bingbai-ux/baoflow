@@ -10,7 +10,7 @@ test('real source migrations 038–052 preserve six unbound adopted quotes and d
  create schema auth;create table auth.users(id uuid primary key,email text,raw_user_meta_data jsonb);
  create function auth.uid() returns uuid language sql stable as $$select nullif(current_setting('test.actor',true),'')::uuid$$;
  create schema storage;create table storage.buckets(id text primary key,name text,public boolean,file_size_limit bigint,allowed_mime_types text[]);
- create table storage.objects(id uuid primary key default gen_random_uuid(),bucket_id text,name text);alter table storage.objects enable row level security;`)
+ create table storage.objects(id uuid primary key default gen_random_uuid(),bucket_id text,name text,owner_id text);alter table storage.objects enable row level security;`)
  const files=(await readdir(root)).sort().filter(f=>f.endsWith('.sql')&&!['011','015'].some(n=>f.startsWith(n)))
  for(const file of files.filter(f=>f<'038'))await db.exec(await readFile(new URL(file,root),'utf8'))
  await db.exec(`insert into auth.users(id,email) values('${id(99)}','synthetic@example.test');update profiles set role='sales' where id='${id(99)}';set test.actor='${id(99)}';
@@ -29,7 +29,23 @@ test('real source migrations 038–052 preserve six unbound adopted quotes and d
  const before=new Map<string,unknown>()
  for(const table of tables)before.set(table,(await db.query(`select to_jsonb(t) row from ${table} t order by id`)).rows)
  await db.exec('alter default privileges in schema public grant execute on functions to anon,authenticated;')
- for(const file of files.filter(f=>f>='038'))await db.exec(await readFile(new URL(file,root),'utf8'))
+ // D6 実行時のみ、既存の更新トリガーが案件の更新日を変更する。
+ const originalDeals=before.get('deals') as {row:Record<string,unknown>}[]
+ for(const file of files.filter(f=>f>='038')){
+  const migrate=file==='20261122000000_process_redesign_stage1.sql'
+  if(migrate){
+   const times=await db.query<{at:string}>('select to_jsonb(updated_at) at from deals order by id')
+   assert.deepEqual(times.rows.map(r=>r.at),originalDeals.map(r=>r.row.updated_at))
+   await db.exec('begin')
+  }
+  await db.exec(await readFile(new URL(file,root),'utf8'))
+  if(migrate){
+   const moved=await db.query<{stage:number;at:string;changed:boolean}>('select process_stage as stage, to_jsonb(updated_at) at, updated_at=now() as changed from deals order by id')
+   assert.equal(moved.rows.length,6)
+   moved.rows.forEach((r,i)=>{assert.equal(r.stage,5);assert.equal(r.changed,true);originalDeals[i].row.updated_at=r.at})
+   await db.exec('commit')
+  }
+ }
  assert.equal((await db.query<{n:number}>(`select count(*)::int n from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname='public' and p.proname in ('create_inbound_shipment_atomic','create_inventory_item_atomic','create_shipment_request_atomic','receive_inbound_shipment_atomic','record_inventory_transaction_atomic','select_quote_atomic','ship_shipment_request_atomic','wizard_atomic') and has_function_privilege('anon',p.oid,'EXECUTE')`)).rows[0].n,0)
  await db.exec('set role anon')
  await assert.rejects(db.query('select wizard_atomic($1,$2,$3)',[id(80),'create',{}]),/permission denied/)
