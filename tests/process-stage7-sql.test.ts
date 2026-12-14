@@ -23,12 +23,42 @@ async function setup() {
   insert into deal_products(deal_id,sample_required) values('${deal}',true),('${deal}',false),('${plain}',false);
   create table deal_design_files(id uuid primary key default gen_random_uuid(), deal_id uuid, category text);
   create table deal_status_history(id int generated always as identity, deal_id uuid, from_status text, to_status text, from_simple_status text, to_simple_status text, changed_by uuid, kind text, note text);`)
+  // 本番と同じく、従来の費用台帳に承認済みの行がある状態で工程7を追加する。
+  const ledger = await readFile(new URL('../supabase/migrations/20261001111822_sample_ledger_v1.sql', import.meta.url), 'utf8')
+  await db.exec('create table factories(id uuid primary key); create table deal_product_variants(id uuid primary key)')
+  await db.exec(ledger.split('create table public.sample_estimates')[0])
+  await db.exec(`insert into factories values ('${uid}'); insert into deal_product_variants values ('${uid}');
+    insert into sample_rounds (id,deal_id,product_id,variant_id,factory_id,round_number,quantity,due_date,note,status,created_by)
+    select '${uid}',deal_id,id,'${uid}','${uid}',1,500,'2026-11-10','旧台帳','approved','${uid}' from deal_products where sample_required;`)
   await db.exec(await readFile(new URL('../supabase/migrations/20261122700000_process_redesign_stage7.sql', import.meta.url), 'utf8'))
+  await db.exec(await readFile(new URL('../supabase/migrations/20261214210601_production_sample_rounds.sql', import.meta.url), 'utf8'))
   return db
 }
-const act = (db: PGlite, action: string, payload: object = {}, id = deal) => db.query('select save_deal_production($1,$2,$3)', [id, action, JSON.stringify(payload)])
-const rounds = async (db: PGlite) => (await db.query<{ round: number; result: string | null; feedback: string | null }>('select round, result, feedback from sample_rounds where deal_id=$1 order by round', [deal])).rows
+const act = (db: PGlite, action: string, payload: object = {}, id = deal) => db.query('select save_deal_production_v2($1,$2,$3)', [id, action, JSON.stringify(payload)])
+const rounds = async (db: PGlite) => (await db.query<{ round: number; result: string | null; feedback: string | null }>('select round, result, feedback from production_sample_rounds where deal_id=$1 order by round', [deal])).rows
 const start = { started_on: '2026-12-01', due_on: '2026-12-25', transit_days: 30 }
+
+test('費用台帳の承認は本製造の許可にならず、運営だけが工程順にサンプルを記録できる', async () => {
+  const db = await setup()
+  try {
+    const before = (await db.query('select * from sample_rounds')).rows
+    assert.equal(before.length, 1)
+    await db.exec('set role anon')
+    await assert.rejects(act(db, 'sample_start', { expected_on: '2026-12-01' }), /permission denied/)
+    await assert.rejects(rounds(db), /permission denied/)
+    await db.exec('reset role; set role authenticated')
+    await assert.rejects(act(db, 'production_start', start), /顧客がサンプルを承認してから/)
+    await act(db, 'sample_start', { expected_on: '2026-12-01' })
+    assert.deepEqual(await rounds(db), [{ round: 1, result: null, feedback: null }])
+    await assert.rejects(db.exec("update production_sample_rounds set result='approved'"), /permission denied/)
+    await db.exec("set test.staff='no'")
+    assert.deepEqual(await rounds(db), [])
+    await assert.rejects(act(db, 'sample_done'), /営業・管理者のみ/)
+    await db.exec('reset role')
+    assert.deepEqual((await db.query('select * from sample_rounds')).rows, before)
+    assert.equal((await db.query<{ n: number }>('select count(*)::int n from deal_status_history')).rows[0].n, 1)
+  } finally { await db.close() }
+})
 
 test('サンプルが必要な案件: 写真の受け取り → 顧客へ → 修正なら第2回 → 承認されるまで本製造を開始できない', async () => {
   const db = await setup()

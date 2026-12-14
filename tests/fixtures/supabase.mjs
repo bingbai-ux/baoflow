@@ -224,17 +224,17 @@ const server=http.createServer(async(req,res)=>{
    }catch(error){send({code:'P0001',message:error.message},400);return}
   }
   // 再設計 工程7: サンプルと本製造の代役（ブラウザ配線確認用）。順番・必須条件の正しさは tests/process-stage7-sql.test.ts (PGlite) で検証する。
-  if(table==='save_deal_production'){
+  if(table==='save_deal_production_v2'){
    if(!['sales','admin'].includes(db.profiles[0]?.role)){send({code:'42501',message:'この操作は営業・管理者のみ利用できます'},403);return}
-   db.deal_intakes ||= [];db.sample_rounds ||= [];db.deal_productions ||= []
+   db.deal_intakes ||= [];db.production_sample_rounds ||= [];db.deal_productions ||= []
    try{
     const d=db.deals.find(d=>d.id===input.p_deal_id),a=input.p_action,p=input.p_payload||{},now=new Date().toISOString();if(!d)throw new Error('案件が見つかりません')
     if(!db.deal_intakes.some(i=>i.deal_id===d.id&&i.production_started_at))throw new Error('先に入稿と前払いを済ませて「製作開始へ進む」を押してください')
-    const rounds=db.sample_rounds.filter(r=>r.deal_id===d.id).sort((x,y)=>x.round-y.round),r=rounds[rounds.length-1],pr=db.deal_productions.find(x=>x.deal_id===d.id)
+    const rounds=db.production_sample_rounds.filter(r=>r.deal_id===d.id).sort((x,y)=>x.round-y.round),r=rounds[rounds.length-1],pr=db.deal_productions.find(x=>x.deal_id===d.id)
     if(pr?.finished_at)throw new Error('製造完了を記録したあとは変更できません')
     const need=db.deal_products.some(x=>x.deal_id===d.id&&x.sample_required===true),add=(day,n)=>new Date(Date.parse(day+'T00:00:00Z')+n*86400000).toISOString().slice(0,10)
     let wait='us',stage=7,note=a
-    if(a==='sample_start'){if(pr?.started_on)throw new Error('本製造を開始したあとはサンプルを依頼できません');if(r&&r.result!=='revise')throw new Error(r.result==='approved'?'サンプルは承認済みです':'進行中のサンプルがあります');if(!p.expected_on)throw new Error('サンプルの完成予定日を選んでください');db.sample_rounds.push({id:randomUUID(),deal_id:d.id,round:(r?.round||0)+1,expected_on:p.expected_on,completed_at:null,shared_at:null,result:null,feedback:null,decided_at:null,created_at:now});wait='factory'}
+    if(a==='sample_start'){if(pr?.started_on)throw new Error('本製造を開始したあとはサンプルを依頼できません');if(r&&r.result!=='revise')throw new Error(r.result==='approved'?'サンプルは承認済みです':'進行中のサンプルがあります');if(!p.expected_on)throw new Error('サンプルの完成予定日を選んでください');db.production_sample_rounds.push({id:randomUUID(),deal_id:d.id,round:(r?.round||0)+1,expected_on:p.expected_on,completed_at:null,shared_at:null,result:null,feedback:null,decided_at:null,created_at:now});wait='factory'}
     else if(['sample_done','sample_shared','sample_result'].includes(a)){
      if(!r||r.result)throw new Error('進行中のサンプルがありません')
      if(a==='sample_done'){if(!db.deal_design_files.some(f=>f.deal_id===d.id&&f.category==='sample_r'+r.round))throw new Error('先にサンプルの写真・動画を登録してください');r.completed_at ||= now}
@@ -475,7 +475,7 @@ const server=http.createServer(async(req,res)=>{
     deal_quotes:related('deal_quotes'),rfq_requests:related('rfq_requests'),documents:related('documents'),
     client_document_packets:states('client_document_packets'),
     customer_confirmations:states('customer_confirmations'),price_offers:states('price_offers'),order_agreements:states('order_agreements'),
-    sample_rounds:related('sample_rounds'),inbound_shipments:related('inbound_shipments'),
+    production_sample_rounds:related('production_sample_rounds'),inbound_shipments:related('inbound_shipments'),
     deal_intakes:related('deal_intakes')[0]||null,deal_productions:related('deal_productions')[0]||null,
     deal_shipments:related('deal_shipments')[0]||null,deal_receipts:states('deal_receipts')}
   }

@@ -14,7 +14,7 @@ export type ProductionAction = 'sample_start' | 'sample_done' | 'sample_shared' 
 export async function getDealProduction(dealId: string): Promise<DealProduction> {
   const supabase = await createClient()
   const [rounds, production] = await Promise.all([
-    supabase.from('sample_rounds').select('id, round, expected_on, completed_at, shared_at, result, feedback, decided_at').eq('deal_id', dealId).order('round'),
+    supabase.from('production_sample_rounds').select('id, round, expected_on, completed_at, shared_at, result, feedback, decided_at').eq('deal_id', dealId).order('round'),
     supabase.from('deal_productions').select('started_on, due_on, transit_days, finished_at').eq('deal_id', dealId).limit(1),
   ])
   if (rounds.error || production.error) throw new Error('Production could not be loaded')
@@ -30,7 +30,7 @@ export async function saveProduction(dealId: string, action: ProductionAction, p
   const supabase = await createClient()
   const accessError = await requireSalesAccess(supabase)
   if (accessError) return { error: accessError }
-  const { data, error } = await supabase.rpc('save_deal_production', { p_deal_id: dealId, p_action: action, p_payload: payload })
+  const { data, error } = await supabase.rpc('save_deal_production_v2', { p_deal_id: dealId, p_action: action, p_payload: payload })
   if (error || !data?.success) return { error: error?.message || '記録できませんでした' }
   revalidatePath(`/deals/${dealId}`); revalidatePath('/deals')
   return { error: null }

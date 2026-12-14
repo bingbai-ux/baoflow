@@ -25,7 +25,7 @@ interface RawCase {
     artwork_received_at: string | null; artwork_sent_at: string | null; factory_ok_at: string | null
     prepay_paid_on: string | null; production_started_at: string | null
   } | null
-  sample_rounds: { round: number; completed_at: string | null; shared_at: string | null; result: string | null }[]
+  production_sample_rounds: { round: number; completed_at: string | null; shared_at: string | null; result: string | null }[]
   inbound_shipments: { status: string }[]
   deal_productions: { started_on: string | null; finished_at: string | null } | null
   deal_shipments: {
@@ -47,7 +47,7 @@ const projection = `
   price_offers(round,status,send_status,created_at),order_agreements(seq,status,send_status,created_at,total:snapshot->>total_jpy),
   client_document_packets(status),
   deal_intakes(pattern,template_received_at,template_sent_at,artwork_received_at,artwork_sent_at,factory_ok_at,prepay_paid_on,production_started_at),
-  sample_rounds(round,completed_at,shared_at,result),deal_productions(started_on,finished_at),inbound_shipments(status),
+  production_sample_rounds(round,completed_at,shared_at,result),deal_productions(started_on,finished_at),inbound_shipments(status),
   deal_shipments(completion_received_at,carton_count,requested_at,packed_at,shipped_on),deal_receipts(seq,status,send_status,created_at)
 `
 function latest<T extends RecordState>(records: T[]) {
@@ -58,7 +58,7 @@ function latest<T extends RecordState>(records: T[]) {
 
 function caseRow(row: RawCase, hold?: ReturnType<typeof financeNextAction>) {
   const { client_document_packets: _packets, sales_user, deal_products, deal_quotes, rfq_requests, documents, customer_confirmations,
-    price_offers, order_agreements, deal_intakes, deal_productions, deal_shipments, deal_receipts, sample_rounds, inbound_shipments, ...deal } = row
+    price_offers, order_agreements, deal_intakes, deal_productions, deal_shipments, deal_receipts, production_sample_rounds, inbound_shipments, ...deal } = row
   const amount = approvedAmount(deal_quotes)
   const variants = deal_products.flatMap(p => p.deal_product_variants)
   const legacy = caseAction(deal.simple_status, {
@@ -71,7 +71,7 @@ function caseRow(row: RawCase, hold?: ReturnType<typeof financeNextAction>) {
     invoiceDocs: documents.filter(d => d.document_type === 'invoice').length,
   })
   const invoice = latest(order_agreements)
-  const sample = sample_rounds.reduce<typeof sample_rounds[number] | undefined>((a,b) => !a || b.round > a.round ? b : a, undefined)
+  const sample = production_sample_rounds.reduce<typeof production_sample_rounds[number] | undefined>((a,b) => !a || b.round > a.round ? b : a, undefined)
   const facts = {
     sample: sample && { completedAt: sample.completed_at, sharedAt: sample.shared_at, result: sample.result },
     sampleRequired: deal_products.some(p => p.sample_required),

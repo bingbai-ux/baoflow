@@ -35,6 +35,7 @@ test.beforeEach(async ({ context, request }) => {
 
 test('サンプルが必要な案件: 写真を登録 → 顧客へ → 修正なら第2回 → 承認されると本製造を開始でき、あと何日・到着目安が出る', async ({ page, request }) => {
   await seed(request, { sample: true })
+  await post(request, 'sample_rounds', { deal_id: deal, product_id: pA, round_number: 1, status: 'approved' })
   await open(page)
   await expect(panel(page)).toContainText('必要'); await expect(panel(page)).toContainText('サンプルの承認後')
   const startProduction = panel(page).getByRole('button', { name: '本製造を開始' })
@@ -91,7 +92,8 @@ test('サンプルが必要な案件: 写真を登録 → 顧客へ → 修正�
   await expect(panel(page).getByLabel('製造の予定')).toContainText('10日前に着') // 希望納期は60日後
   await shot(page, '71-production-running')
   const s = await state(request)
-  expect(s.sample_rounds.map((r: { round: number; result: string }) => [r.round, r.result])).toEqual([[1, 'revise'], [2, 'approved']])
+  expect(s.sample_rounds).toMatchObject([{ round_number: 1, status: 'approved' }])
+  expect(s.production_sample_rounds.map((r: { round: number; result: string }) => [r.round, r.result])).toEqual([[1, 'revise'], [2, 'approved']])
   expect(s.deal_design_files.filter((f: { deal_id: string }) => f.deal_id === deal).map((f: { category: string }) => f.category).sort()).toEqual(['sample_fix_r1', 'sample_r1', 'sample_r1', 'sample_r2'])
   expect(s.deal_productions[0]).toMatchObject({ due_on: day(20), transit_days: 30 })
 })
@@ -131,5 +133,5 @@ test('入稿と前払いが済むまではサンプルも本製造も始めら�
   await expect(panel(page).getByRole('button')).toHaveCount(0)
   await panel(page).getByRole('link', { name: '入稿を開く' }).click()
   await expect(page).toHaveURL(/step=9/)
-  expect((await state(request)).sample_rounds || []).toHaveLength(0)
+  expect((await state(request)).production_sample_rounds || []).toHaveLength(0)
 })
