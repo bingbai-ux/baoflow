@@ -1,0 +1,34 @@
+tests/e2e/auth-confirm.spec.ts › expired invitation cannot reach password form or create session cookies
+tests/e2e/auth-confirm.spec.ts › missing hash and unsupported types never call Auth verification
+tests/e2e/auth-confirm.spec.ts › server verifies invite and carries session cookies to the human password form
+tests/e2e/auth-confirm.spec.ts › used invitation cannot be accepted again
+tests/e2e/client-finance-shell.spec.ts › staff empty-state, existing document exit, customer no-document state and unavailable link are usable on mobile
+tests/e2e/invite-journey.spec.ts › an external user cannot alter the invitation target/company or their profile role through direct REST before receipt
+tests/e2e/invite-journey.spec.ts › cancelled company invitation during password setup is rejected both by page and stale claim action
+tests/e2e/invite-journey.spec.ts › client: anonymous invitation → Auth confirmation → human password → SQL claim → real role screen and RLS
+tests/e2e/invite-journey.spec.ts › expired Auth invitation cannot issue a session, set a password or consume the still-pending company invitation
+tests/e2e/invite-journey.spec.ts › expired company invitation during password setup is rejected both by page and stale claim action
+tests/e2e/invite-journey.spec.ts › factory: anonymous invitation → Auth confirmation → human password → SQL claim → real role screen and RLS
+tests/e2e/invite-journey.spec.ts › interruption after confirmation: reload and a new tab retain session; login resumes after password without reusing either invitation
+tests/e2e/invite-journey.spec.ts › logistics: anonymous invitation → Auth confirmation → human password → SQL claim → real role screen and RLS
+tests/e2e/invite-journey.spec.ts › losing the confirmation session before password setup blocks safe self-resume and leaves the company invitation pending
+tests/e2e/invite-journey.spec.ts › password and company-claim double submission causes one update and one successful claim
+tests/e2e/invite-journey.spec.ts › refresh/back/reopen after claim or Auth verification never consumes again or grants another company
+tests/e2e/invite-journey.spec.ts › temporary password and claim failures can retry without premature binding or duplicate consumption
+tests/e2e/invite-journey.spec.ts › wrong signed-in recipient switches accounts; direct RPC and unconfirmed matching email cannot bypass canonical Auth checks
+tests/e2e/representative-journey.spec.ts › representative local case traverses staff, factory, warehouse and client screens through billing and delivery
+tests/e2e/rfq-create.spec.ts › quantity selection and recipient previews are read-only; editing or concurrent specification change clears confirmation
+tests/e2e/sample-shell.spec.ts › sample workbench mobile shell, scroll and filtered empty state
+tests/e2e/ui-clarity.spec.ts › active staff/external routes and role lists render at desktop and mobile widths using synthetic records only
+tests/e2e/ui-clarity.spec.ts › factory order search and status filter explain empty results and restore the next action
+tests/e2e/ui-clarity.spec.ts › failed overview, analytics, archive and account lists offer recovery instead of false zero results
+tests/e2e/wizard.spec.ts › wizard retries save once, creates specification and adds a quantity through server actions
+tests/e2e/workflow.spec.ts › data failure offers recovery instead of masquerading as empty inventory
+tests/e2e/workflow.spec.ts › document late failure can retry once without consuming a number or leaving partial issuance
+tests/e2e/workflow.spec.ts › invoice step opens the invoice issuer and prints its modal
+tests/e2e/workflow.spec.ts › issued quotation is saved with snapshot and can be reprinted after live price changes
+tests/e2e/workflow.spec.ts › mobile navigation leaves usable width and step links open the requested work
+tests/e2e/workflow.spec.ts › new deal wizard creates a case and opens its product specification step
+tests/e2e/workflow.spec.ts › password recovery page remains public without a session
+tests/e2e/workflow.spec.ts › quote approval and status persist through real server actions against local fixture
+tests/e2e/workflow.spec.ts › staff can reach key workflow pages and recovery routes
