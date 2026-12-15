@@ -28,9 +28,9 @@ export function ClientDirectory({ clients }: { clients: DirectoryClient[] }) {
         : (b.lastDealAt || '').localeCompare(a.lastDealAt || '') || a.name.localeCompare(b.name, 'ja'))
   }, [clients, query, sort])
   return (
-    <div className="space-y-4 py-4">
+    <div className="space-y-4 py-4 [overflow-wrap:anywhere]">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div><h1 className="text-[21px] font-extrabold">取引先</h1><p className="text-[12.5px] text-[#84787D] tabular-nums">登録 {clients.length}社 · 進行中の案件がある取引先 {clients.filter(c => c.activeCount > 0).length}社</p></div>
+        <div><h1 className="text-[21px] font-extrabold">取引先</h1><p className="text-[12.5px] text-[#84787D] tabular-nums">会社名を選んで担当者・請求先・案件を確認　登録 {clients.length}社 · 進行中の案件がある取引先 {clients.filter(c => c.activeCount > 0).length}社</p></div>
         <button type="button" onClick={() => setCreating(v => !v)} aria-expanded={creating} className={button + ' bg-[#E9F056] text-[#666C14] border-transparent'}>{creating ? '登録をやめる' : '新しい取引先を登録'}</button>
       </div>
       {creating && <NewClientForm onBack={() => setCreating(false)} onCreated={c => router.push(`/clients/${c.id}`)} />}
@@ -55,7 +55,7 @@ export function ClientDirectory({ clients }: { clients: DirectoryClient[] }) {
             <div role="cell" className="text-[12px] tabular-nums lg:p-3"><span className="text-[11px] text-[#84787D] lg:hidden">最後の案件 </span>{c.lastDealAt ? c.lastDealAt.slice(0, 10).replace(/-/g, '/') : '—'}</div>
           </div>
         ))}
-        {!rows.length && <div className="p-8 text-center text-[13px]">{clients.length ? '条件に合う取引先がありません。' : 'まだ取引先がありません。「新しい取引先を登録」から始めてください。'}</div>}
+        {!rows.length && <div className="p-8 text-center text-[13px]">{clients.length ? <>条件に合う取引先がありません。<button type="button" onClick={()=>setQuery('')} className="ux-secondary">検索を解除</button></> : 'まだ取引先がありません。「新しい取引先を登録」から始めてください。'}</div>}
       </div>
     </div>
   )

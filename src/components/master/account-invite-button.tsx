@@ -1,10 +1,10 @@
 'use client'
 
 import { useRef, useState, useTransition } from 'react'
-import { Copy, KeyRound, X } from 'lucide-react'
+import { WorkDialog } from '@/components/ui/work-dialog'
+import { Copy, KeyRound } from 'lucide-react'
 import { createAccountInvitation, findAccountInvitation } from '@/lib/actions/account-invites'
 import { accountInviteScope, normalizeAccountInviteEmail } from '@/lib/utils/account-invites'
-import { useUi } from '@/components/ui/ui-store'
 
 interface Props {
   portalRole: 'client' | 'logistics' | 'factory'
@@ -15,7 +15,9 @@ interface Props {
 }
 
 export function AccountInviteButton({ portalRole, clientId, partnerId, factoryId, orgLabel }: Props) {
-  const { toast } = useUi()
+  // ダイアログ表示中の結果はダイアログ内で伝える。背景の通知は読めない。
+  const [feedback, setFeedback] = useState<{text:string; warn:boolean} | null>(null)
+  const report = (text:string, warn = false) => setFeedback({text,warn})
   const [pending, startTransition] = useTransition()
   const [url, setUrl] = useState('')
   const [open, setOpen] = useState(false)
@@ -30,6 +32,7 @@ export function AccountInviteButton({ portalRole, clientId, partnerId, factoryId
 
   const load = (existing: boolean, copy = false) => {
     if (busy.current || !recipient || (!existing && visibleUrl)) return
+    setFeedback(null)
     busy.current = true
     const requestedScope = scope
     startTransition(async () => {
@@ -40,16 +43,16 @@ export function AccountInviteButton({ portalRole, clientId, partnerId, factoryId
           factory_id: factoryId || null, label: orgLabel,
         })
         if (currentScope.current !== requestedScope) return
-        if (!r.token || r.error) { setUrl(''); toast(r.error || '招待の確認に失敗しました', 'warn'); return }
+        if (!r.token || r.error) { setUrl(''); report(r.error || '招待の確認に失敗しました', true); return }
         setEmail(recipient)
         const nextUrl = `${window.location.origin}/account-invite/${r.token}`
         setLinkScope(requestedScope)
         setUrl(nextUrl)
         if (copy) {
-          try { await navigator.clipboard.writeText(nextUrl); toast('コピーしました') }
-          catch { toast('コピーに失敗しました。リンク欄からコピーしてください', 'warn') }
-        } else toast(existing ? '既存の有効な招待リンクを再表示しました' : '指定したメールアドレス専用の招待リンクを生成しました')
-      } catch { setUrl(''); toast('招待の確認に失敗しました', 'warn') }
+          try { await navigator.clipboard.writeText(nextUrl); report('コピーしました') }
+          catch { report('コピーに失敗しました。リンク欄からコピーしてください', true) }
+        } else report(existing ? '既存の有効な招待リンクを再表示しました' : '指定したメールアドレス専用の招待リンクを生成しました')
+      } catch { setUrl(''); report('招待の確認に失敗しました', true) }
       finally { busy.current = false }
     })
   }
@@ -58,23 +61,19 @@ export function AccountInviteButton({ portalRole, clientId, partnerId, factoryId
 
   return (
     <>
-      <button type="button" onClick={() => { setLinkScope(scope); setUrl(''); setEmail(''); setOpen(true) }} disabled={pending}
+      <button type="button" onClick={() => { setFeedback(null); setLinkScope(scope); setUrl(''); setEmail(''); setOpen(true) }} disabled={pending}
         className="rounded-full bg-[#351E28] text-[#C9A2B8] text-[11px] font-bold px-3 py-1.5 inline-flex items-center gap-1 disabled:opacity-40 hover:brightness-95"
         title={`${orgLabel} のポータルログインを発行`}>
         <KeyRound className="w-3 h-3" /> ログイン招待
       </button>
       {open && linkScope === scope && (
-        <div className="fixed inset-0 z-[1100] bg-black/40 flex items-center justify-center p-4" onClick={close}>
-          <div role="dialog" aria-modal="true" aria-labelledby="account-invite-title" className="bg-white rounded-[16px] max-w-md w-full p-5" onClick={(e) => e.stopPropagation()}>
-            <div className="flex items-center justify-between mb-3">
-              <h3 id="account-invite-title" className="font-display text-[14px] font-semibold">ポータルログイン招待 — {orgLabel}</h3>
-              <button type="button" aria-label="招待画面を閉じる" disabled={pending} onClick={close} className="p-1 text-[#84787D] rounded"><X className="w-4 h-4" /></button>
-            </div>
+        <WorkDialog title={`ポータルログイン招待 — ${orgLabel}`} close={close} busy={pending} closeLabel="招待画面を閉じる">
+          <div className="p-5 break-words">
             <p className="text-[12px] mb-3">{accountInviteScope(portalRole, orgLabel)}</p>
             <p className="text-[11px] text-[#84787D] mb-3">指定したメールアドレスを確認済みのアカウントだけが受け取れます。有効期限7日・1回使い切りです。</p>
             <form onSubmit={generate}>
               <label htmlFor="account-invite-email" className="block text-[12px] mb-1">招待先メールアドレス</label>
-              <input id="account-invite-email" type="email" required autoComplete="off" value={email} onChange={(e) => setEmail(e.target.value)} disabled={pending || !!visibleUrl}
+              <input id="account-invite-email" type="email" required autoComplete="off" value={email} onChange={(e) => { setFeedback(null); setEmail(e.target.value) }} disabled={pending || !!visibleUrl}
                 className="w-full bg-[#EFEFEA] rounded-[12px] px-3 py-2 text-[13px] mb-3" />
               {!visibleUrl && <>
                 <button type="button" onClick={() => load(true)} disabled={pending || !recipient} className="w-full min-h-11 border rounded-full text-[12px] mb-2 disabled:opacity-40">既存の有効な招待を再表示</button>
@@ -88,8 +87,9 @@ export function AccountInviteButton({ portalRole, clientId, partnerId, factoryId
                 <button type="button" disabled={pending} onClick={() => load(true, true)} className="text-[11px] min-h-11 px-3 rounded-full inline-flex items-center gap-1 disabled:opacity-40"><Copy className="w-3 h-4" /> コピー</button>
               </div>
             </>}
+            {feedback && <p role={feedback.warn ? 'alert' : 'status'} className="mt-3 text-[13px]">{feedback.text}</p>}
           </div>
-        </div>
+        </WorkDialog>
       )}
     </>
   )

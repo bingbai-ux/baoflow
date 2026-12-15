@@ -20,19 +20,19 @@ const esc = (s: string) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').re
 
 export interface AgreementRow {
   id: string; seq: number; invoiceNumber: string; status: 'sent' | 'agreed' | 'cancelled'; issueDate: string; dueDate: string; snapshot: InvoiceSnapshot
-  contactName: string | null; contactEmail: string | null; sendStatus: 'accepted' | 'rejected' | 'unknown' | null; sentAt: string | null
+  contactName: string | null; contactEmail: string | null; sendStatus: 'accepted' | 'rejected' | 'unknown' | null; sentAt: string | null; expired?: boolean
   agreedAt: string | null; agreedVia: 'link' | 'staff' | null; createdAt: string
 }
 
 export async function listOrderAgreements(dealId: string): Promise<AgreementRow[]> {
   const supabase = await createClient()
   const { data, error } = await supabase.from('order_agreements')
-    .select('id, seq, invoice_number, status, issue_date, due_date, snapshot, contact_name, contact_email, send_status, sent_at, agreed_at, agreed_via, created_at')
+    .select('id, seq, invoice_number, status, issue_date, due_date, snapshot, contact_name, contact_email, send_status, sent_at, expires_at, agreed_at, agreed_via, created_at')
     .eq('deal_id', dealId).order('seq', { ascending: false }).limit(50)
   if (error) throw new Error('Invoices could not be loaded')
   return (data || []).map(r => ({
     id: r.id, seq: r.seq, invoiceNumber: r.invoice_number, status: r.status, issueDate: r.issue_date, dueDate: r.due_date, snapshot: r.snapshot as InvoiceSnapshot,
-    contactName: r.contact_name, contactEmail: r.contact_email, sendStatus: r.send_status, sentAt: r.sent_at, agreedAt: r.agreed_at, agreedVia: r.agreed_via, createdAt: r.created_at,
+    contactName: r.contact_name, contactEmail: r.contact_email, sendStatus: r.send_status, sentAt: r.sent_at, expired: r.status === 'sent' && Date.parse(r.expires_at) <= Date.now(), agreedAt: r.agreed_at, agreedVia: r.agreed_via, createdAt: r.created_at,
   }))
 }
 

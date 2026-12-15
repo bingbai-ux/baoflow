@@ -4,13 +4,35 @@ import type { DealIntake } from '@/lib/actions/deal-intake'
 import { shownStage } from './stages'
 
 type Action = ReturnType<typeof caseAction>
-type RequestState = { status: string; sendStatus?: string | null }
+type RequestState = { expired?: boolean; status: string; sendStatus?: string | null }
 export const PARTY = { us:'運営', client:'顧客', factory:'工場', carrier:'配送業者', warehouse:'倉庫', none:'完了' } as const
 export type Party = keyof typeof PARTY
+export interface RfqEvidence {
+  id:string; status:string
+  rfq_factory_invitations: {
+    invitation_sent_at:string | null; responded_at:string | null
+    rfq_email_receipts:{status:string} | null
+  }[]
+}
+
+// 依頼作成やリンク発行だけでは工場に届いたことにしない。未送信の再送も促さない。
+export function rfqProgress(rows:RfqEvidence[]): 'none' | 'verify' | 'waiting' | 'review' {
+  const open = rows.filter(r=>r.status !== 'closed' && r.status !== 'fully_responded')
+  const pending = open.flatMap(r=>r.rfq_factory_invitations).filter(i=>!i.responded_at)
+  if (open.some(r=>!r.rfq_factory_invitations.length) || pending.some(i=>
+    i.rfq_email_receipts ? i.rfq_email_receipts.status !== 'accepted' : !i.invitation_sent_at
+  )) return 'verify'
+  if (pending.length) return 'waiting'
+  if (rows.length) return 'review'
+  return 'none'
+}
+
 export interface Progress {
+  rfq?: ReturnType<typeof rfqProgress>
   confirmation?: RequestState
   offer?: RequestState
   invoice?: RequestState
+  hasInvoiceAmounts?: boolean
   intake?: Pick<DealIntake, 'pattern' | 'done' | 'prepayPaidOn'>
   started?: boolean
   sample?: { completedAt: string | null; sharedAt: string | null; result: string | null }
@@ -45,6 +67,7 @@ export function nextWork(status: SimpleStatus, legacy: Action, facts: Progress) 
   const { confirmation, offer, invoice, intake, sample, receipt, inbound } = facts
   const task = (step: number, label: string, reason: string, party: Party = 'us') => ({ step, label, reason, party })
   function response(step: number, what: string, request: RequestState) {
+    if (request.expired) return task(step, what + 'のリンクを再確認', 'リンクの期限が切れました。返答の有無を確認し、必要なら新しいリンクを案内してください。')
     if (request.sendStatus === 'accepted') return task(step, what + 'の返答待ち', 'メールの送信を受け付けました。顧客の返答を確認してください。', 'client')
     return task(step, what + 'の送付を確認', 'メール送信は未確認です。リンクを共有済みか確認してください。')
   }
@@ -82,12 +105,16 @@ export function nextWork(status: SimpleStatus, legacy: Action, facts: Progress) 
     return task(9, '製作開始へ進む', '入稿と工場への前払いの記録を確認します。')
   }
   if (invoice?.status === 'sent') return response(8, '請求書', invoice)
-  if (offer?.status === 'approved') return task(8, '請求書を発行', '顧客が選んだ数量と発行元を確認します。')
+  if (offer?.status === 'approved') return facts.hasInvoiceAmounts === false
+    ? task(8, '請求明細の不足を確認', '承認済みの見積の数量・単価・税別金額をすべて確認してください。')
+    : task(8, '請求書を発行', '顧客が選んだ数量と発行元を確認します。')
   if (offer?.status === 'returned') return task(6, '差し戻しを確認', '変更内容を確認し、必要に応じて再見積を依頼します。')
   if (offer?.status === 'sent') return response(6, '見積書', offer)
   if (isComplete(status, facts)) return { ...legacy, party: 'none' as const }
   if (legacy.step === 3 && !confirmation) return task(3, '仕様・数量の確認を依頼', '顧客の確認後に工場へ見積を依頼します。')
   if (legacy.step === 3 && confirmation?.status === 'pending') return response(3, '商品確認', confirmation)
+  if (legacy.step === 4 && facts.rfq === 'verify') return task(3, '工場への共有を確認', '依頼先ごとの送信履歴と手渡しの有無を確認してください。重複送信に注意してください。')
+  if (legacy.step === 4 && facts.rfq === 'review') return task(3, '工場回答の反映を確認', '依頼履歴と届いた回答を照合し、数量ごとの単価を確認してください。')
   if (legacy.step === 4) return task(4, '見積回答待ち', '数量ごとの単価と梱包条件を確認します。', 'factory')
   return { ...legacy, party: 'us' as const }
 }
@@ -100,4 +127,29 @@ export function invoiceTotal(value: unknown) {
   if (typeof value !== 'number' && (typeof value !== 'string' || !/^\d+$/.test(value))) return null
   if (!Number.isSafeInteger(Number(value)) || Number(value) < 0) return null
   return Number(value)
+}
+
+// 対応する人の仕事を動詞で示す。運営向けの確認事項は nextWork の reason。
+export function partnerTask(party:Party, step:number, facts:Progress):string | null {
+  if (party === 'warehouse') return '届いた箱数と数量を照合して入庫を記録'
+  if (party === 'carrier') return '届け先まで配送し、配達状況を更新'
+  if (party === 'client') {
+    switch (step) {
+      case 3: return '商品仕様と見積数量を確認して回答'
+      case 6: return '数量を選んで見積を承認、または修正を依頼'
+      case 8: return '請求書と支払条件を確認して承認'
+      case 9: return '印刷データを運営へ提出'
+      case 10: return 'サンプルを承認、または修正を依頼'
+      case 12: return '到着した商品を確認して受領を連絡'
+    }
+  }
+  if (party === 'factory') {
+    switch (step) {
+      case 4: return '数量ごとの単価・梱包条件を回答'
+      case 9: return facts.intake?.done.artwork_sent ? '印刷データを確認して可否を回答' : '印刷用の雛形を運営へ送付'
+      case 10: return facts.producing ? '本製造を進め、完成を報告' : 'サンプルの写真・動画を提出'
+      case 11: return '梱包とラベルの写真を提出'
+    }
+  }
+  return null
 }

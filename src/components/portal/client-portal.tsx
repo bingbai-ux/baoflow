@@ -18,13 +18,18 @@ import {SearchField,matchesSearch} from '@/components/ui/search-field'
 import {useUi} from '@/components/ui/ui-store'
 import { SIMPLE_STATUS_CONFIG, SIMPLE_STATUS_ORDER, type SimpleStatus } from '@/lib/types'
 
+type PortalInbound = Pick<InboundShipmentRow,'id'|'deal_id'|'shipment_no'|'tracking_number'|'eta_date'> & {
+  lines:Pick<InboundShipmentRow['lines'][number],'item_name'|'expected_quantity'>[]
+}
+
 interface Props {
   clientName: string
   items: InventoryItemRow[]
   requests: ShipmentRequestRow[]
-  inbound: InboundShipmentRow[]
+  inbound: PortalInbound[]
   outbound: OutboundHistoryRow[]
   deals: PortalDeal[]
+  today: string
 }
 
 type Tab = 'stock' | 'order' | 'history' | 'shipping' | 'deals'
@@ -32,11 +37,10 @@ type Tab = 'stock' | 'order' | 'history' | 'shipping' | 'deals'
 const inputCls =
   'bg-[#EFEFEA] rounded-[12px] px-3 py-2 text-[13px] font-body text-[#351E28] border border-transparent outline-none focus:border-[#B03616] w-full'
 
-export function ClientPortal({ clientName, items, requests, inbound, outbound, deals }: Props) {
+export function ClientPortal({ clientName, items, requests, inbound, outbound, deals, today }: Props) {
   const {toast}=useUi()
   const [startOrder, setStartOrder] = useState<string | null>(null)
   const [tab, setTab] = useSectionNavigation<Tab>(['stock', 'order', 'history', 'shipping', 'deals'], 'stock')
-  const inTransit = inbound.filter((s) => s.status === 'in_transit')
 
   const TABS: Array<{ id: Tab; label: string }> = [
     { id: 'stock', label: `在庫 (${items.length})` },
@@ -51,10 +55,11 @@ export function ClientPortal({ clientName, items, requests, inbound, outbound, d
       <div>
         <h1 className="font-display text-[20px] font-bold">{clientName} さま</h1>
         <p className="text-[12px] text-[#84787D] mt-0.5">
-          {tab === 'order' ? '商品ごとの出荷数とお届け先を入力してください。' : tab === 'stock' ? '倉庫にお預かりしている商品です。' : tab === 'deals' ? '仕様確認・入稿などのご依頼は、担当者から届いた専用リンクでご確認ください。' : null}
-          {tab === 'stock' && inTransit.length > 0 && (
+          {tab === 'order' ? '商品ごとの出荷数とお届け先を入力してください。' : tab === 'stock' ? '倉庫にお預かりしている商品です。' : tab === 'deals' ? '案件ごとに状況を確認します。希望納期はご希望の日付です。お届け日の確認は運営にご連絡ください。'
+            : tab === 'history' ? '依頼ごとの承認と出荷の状況を確認できます。' : '発送済みの便を選び、数量と追跡番号を確認します。'}
+          {tab === 'stock' && inbound.length > 0 && (
             <span className="inline-block ml-2 rounded-full bg-[#D7EFFF] text-[#33566F] text-[10.5px] font-bold px-2 py-[2px]">
-              入庫予定 {inTransit.length}件 輸送中
+              入庫予定 {inbound.length}件 輸送中
             </span>
           )}
         </p>
@@ -62,14 +67,14 @@ export function ClientPortal({ clientName, items, requests, inbound, outbound, d
 
       <SectionNavigation label="お客様の表示" items={TABS} value={tab} onChange={setTab} />
 
-      {tab === 'stock' && <StockTab items={items} inbound={inTransit} request={id => {setStartOrder(id);setTab('order')}} />}
+      {tab === 'stock' && <StockTab today={today} items={items} inbound={inbound} request={id => {setStartOrder(id);setTab('order')}} />}
       <div hidden={tab !== 'order'}>
         <OrderTab items={items} focus={tab === 'order' ? startOrder : null}
           onDone={() => {setStartOrder(null);setTab('history');toast('出荷依頼を保存しました。営業の承認をお待ちください。')}} />
       </div>
       {tab === 'history' && <HistoryTab requests={requests} />}
       {tab === 'shipping' && <ShippingHistory txs={outbound} />}
-      {tab === 'deals' && <DealsTab deals={deals} />}
+      {tab === 'deals' && <DealsTab deals={deals} inbound={inbound} today={today} />}
       <details className="partner-extras"><summary>保管料・サンプルの請求書</summary>
         <Link href="/portal/invoices">保管料請求書を確認</Link>
         <Link href="/portal/samples">サンプル請求を確認</Link>
@@ -78,58 +83,56 @@ export function ClientPortal({ clientName, items, requests, inbound, outbound, d
   )
 }
 
-function DealsTab({ deals }: { deals: PortalDeal[] }) {
-  if (deals.length === 0)
-    return (
-      <p className="text-[12.5px] text-[#84787D] bg-white rounded-[16px] border border-[#E2E1DA] px-4 py-6">
-        進行中の案件はありません。
-      </p>
-    )
-  return (
-    <div className="space-y-2">
-      {deals.map((d) => {
-        const cfg = SIMPLE_STATUS_CONFIG[(d.simple_status || 'quoting') as SimpleStatus]
-        const stepIdx = SIMPLE_STATUS_ORDER.indexOf((d.simple_status || 'quoting') as SimpleStatus)
-        return (
-          <div key={d.id} className="bg-white rounded-[16px] border border-[#E2E1DA] px-4 py-3">
-            <div className="flex items-center gap-2.5 flex-wrap">
-              <span className="fc-num text-[11px] text-[#84787D]">{d.deal_code}</span>
-              <span className="text-[13px] font-bold text-[#351E28]">
-                {d.deal_name || '(案件名未設定)'}
-              </span>
-              <span className="rounded-full bg-[#D7EFFF] text-[#33566F] text-[10px] font-bold px-2 py-[2px]">
-                {cfg?.label || d.simple_status}
-              </span>
-              <span className="flex-1" />
-              {d.desired_delivery_date && (
-                <span className="fc-num text-[10.5px] text-[#84787D]">
-                  納品予定 {formatDate(d.desired_delivery_date)}
-                </span>
-              )}
-            </div>
-            {/* 進捗ドット: 過去=Cool Blue / 現在=濃 / 未来=Line (D78) */}
-            <div className="flex items-center gap-1 mt-2">
-              {SIMPLE_STATUS_ORDER.map((s, i) => (
-                <span
-                  key={s}
-                  className={`h-[6px] flex-1 rounded-full ${
-                    i < stepIdx ? 'bg-[#D7EFFF]' : i === stepIdx ? 'bg-[#351E28]' : 'bg-[#E2E1DA]'
-                  }`}
-                  title={SIMPLE_STATUS_CONFIG[s].label}
-                />
-              ))}
-            </div>
-            <p className="text-[10.5px] text-[#84787D] mt-1">
-              {stepIdx + 1} / {SIMPLE_STATUS_ORDER.length} — {cfg?.label}
-            </p>
-          </div>
-        )
-      })}
-    </div>
-  )
+// 顧客に公開済みの状況だけを使う。希望納期・倉庫到着予定から顧客への配達日は推定しない。
+const clientSteps: Record<SimpleStatus,{hint:string; href:string; label:string}> = {
+  quoting:{hint:'仕様や数量の確認依頼が届いたら、専用リンクからご回答ください。',href:'/portal/documents',label:'見積を確認'},
+  quote_confirmed:{hint:'請求のご案内が届いたら、明細とお支払い条件をご確認ください。',href:'/portal/documents',label:'請求を確認'},
+  paid:{hint:'入稿のご案内に沿って、印刷データをご用意ください。',href:'/portal/messages',label:'入稿について連絡'},
+  data_confirmed:{hint:'製作に進む前に、変更があれば運営にお知らせください。',href:'/portal/messages',label:'運営に連絡'},
+  in_production:{hint:'製作状況や日程は運営にお問い合わせください。',href:'/portal/messages',label:'日程を確認する'},
+  shipped:{hint:'配送中の便をご確認ください。商品が届いたら受領をお知らせください。',href:'/portal/shipments',label:'配送・受領を確認'},
+  delivered:{hint:'納品内容についてのお問い合わせや、再注文のご相談ができます。',href:'/portal/messages',label:'運営に連絡'},
+}
+function WarehouseDate({date,today}:{date:string;today:string}) {
+  return <span>{date < today ? '倉庫到着予定を経過' : '倉庫到着予定'} <time dateTime={date}>{formatDate(date)}</time></span>
 }
 
-function StockTab({ items, inbound, request }: { items: InventoryItemRow[]; inbound: InboundShipmentRow[]; request: (id:string) => void }) {
+function DealsTab({ deals, inbound, today }: { deals: PortalDeal[]; inbound:PortalInbound[]; today:string }) {
+  if (!deals.length) return <p className="client-journey">表示できる案件はありません。<Link href="/portal/messages">運営に連絡する</Link></p>
+  const shipments = new Map<string,PortalInbound[]>()
+  for (const item of inbound) {
+    if (!item.deal_id) continue
+    const list=shipments.get(item.deal_id) || []
+    list.push(item)
+    shipments.set(item.deal_id,list)
+  }
+  return <ul className="space-y-3" aria-label="案件の進捗">
+    {deals.map(d => {
+      const status = d.simple_status as SimpleStatus
+      const index = SIMPLE_STATUS_ORDER.indexOf(status)
+      const next = index >= 0 ? clientSteps[status] : null
+      const pending = shipments.get(d.id) || []
+      return <li className="client-journey" key={d.id}>
+        <div><small>{d.deal_code}</small><h2>{d.deal_name || '案件名未設定'}</h2>
+          <b>{index >= 0 ? SIMPLE_STATUS_CONFIG[status].label : '状況を確認中'}</b></div>
+        {index >= 0 && <div role="img" aria-label={`お客様向けの進捗 ${index + 1} / ${SIMPLE_STATUS_ORDER.length} ${SIMPLE_STATUS_CONFIG[status].label}`}>
+          {SIMPLE_STATUS_ORDER.map((s,i)=><span key={s} data-stage={i===index?'now':i<index?'past':'future'} />)}
+        </div>}
+        <div><span>希望納期　{d.desired_delivery_date ? <time dateTime={d.desired_delivery_date}>{formatDate(d.desired_delivery_date)}</time> : '未設定'}</span></div>
+        {pending.length > 0 && <details>
+          <summary>倉庫への入庫予定 {pending.length}件</summary>
+          <p>倉庫に届く便の予定です。ご指定先へのお届け日は別途ご確認ください。</p>
+          {pending.map(s=><div key={s.id}><span>{s.shipment_no}</span>{s.eta_date ? <WarehouseDate date={s.eta_date} today={today}/> : <span>倉庫到着予定は未設定</span>}</div>)}
+        </details>}
+        <div className="journey-next"><p>{next?.hint || '最新の状況を運営にご確認ください。'}</p>
+          <Link href={next?.href || '/portal/messages'}>{next?.label || '運営に連絡'} →</Link>
+        </div>
+      </li>
+    })}
+  </ul>
+}
+
+function StockTab({ items, inbound, request, today }: { today:string; items: InventoryItemRow[]; inbound: PortalInbound[]; request: (id:string) => void }) {
   const [search,setSearch]=useState('')
   const visible=items.filter(i=>matchesSearch(search,[i.item_name,i.item_code,i.warehouse_name,i.location_note]))
   return (
@@ -172,7 +175,7 @@ function StockTab({ items, inbound, request }: { items: InventoryItemRow[]; inbo
               <li key={s.id} className="text-[11.5px] flex items-center gap-2 flex-wrap">
                 <span className="fc-num text-[#84787D]">{s.shipment_no}</span>
                 <span>{s.lines.map((l) => `${l.item_name} ×${l.expected_quantity.toLocaleString()}`).join(' / ')}</span>
-                {s.eta_date && <span className="fc-num text-[#84787D]">到着予定 {formatDate(s.eta_date)}</span>}
+                {s.eta_date && <WarehouseDate date={s.eta_date} today={today} />}
                 {s.tracking_number && (
                   <a
                     href={`https://t.17track.net/ja#nums=${encodeURIComponent(s.tracking_number)}`}

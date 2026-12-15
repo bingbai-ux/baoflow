@@ -16,8 +16,9 @@ export interface PortalDeal {
 export async function portalMyDeals(): Promise<PortalDeal[]> {
   const supabase = await createClient()
   const { data, error } = await supabase.rpc('portal_my_deals')
-  if (error) throw new Error('案件の進捗を取得できませんでした')
-  return (data || []) as PortalDeal[]
+  if (error || !Array.isArray(data)) throw new Error('案件の進捗を取得できませんでした')
+  return data.map(({id,deal_code,deal_name,simple_status,desired_delivery_date,last_activity_at}) =>
+    ({id,deal_code,deal_name,simple_status,desired_delivery_date,last_activity_at}))
 }
 
 export interface FactoryRfqEntry {

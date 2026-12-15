@@ -8,11 +8,12 @@ import { useRouter } from 'next/navigation'
 import { PROCESS_STAGES, clampStage, daysLeft, stageLabel } from '@/lib/process/stages'
 import { ProcessBar, DaysLeftBadge } from '@/components/process/process-bar'
 import { setProcessStage } from '@/lib/actions/projects'
-import { formatDate } from '@/lib/utils/format'
+import { WorkDialog } from '@/components/ui/work-dialog'
+import { dateText, deliveryOutlook, shipBy, type DeliveryFacts, type DeliveryOutlook } from '@/lib/process/delivery'
 import { useUi } from '@/components/ui/ui-store'
 
-export function StageHeader({ dealId, stage, dueDate, today, complete, archived, selected, onSelect, minStage = 1, children }: {
-  dealId: string; stage: number; dueDate: string | null; today: string; complete?: boolean; archived?: boolean
+export function StageHeader({ dealId, stage, dueDate, today, outlook, complete, delivery, archived, selected, onSelect, minStage = 1, children }: {
+  dealId: string; stage: number; dueDate: string | null; today: string; outlook: DeliveryOutlook; delivery: DeliveryFacts; complete?: boolean; archived?: boolean
   /** いま作業欄に表示している工程（1〜9）と、その切り替え */
   selected?: number; onSelect?: (stage: number) => void
   /** 記録（見積・発行済み書類など）から分かる最低の工程。これより前へは手で戻せない */
@@ -23,8 +24,11 @@ export function StageHeader({ dealId, stage, dueDate, today, complete, archived,
   const router = useRouter()
   const { toast } = useUi()
   const [pending, startTransition] = useTransition()
+  const [estimating, setEstimating] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const current = clampStage(stage)
+  const canPlan = !archived && !delivery.shipped && !delivery.arrived && !complete
+  const trial = canPlan && <button type="button" className="ux-text-action" onClick={() => setEstimating(true)}>日付を試算</button>
   const left = daysLeft(dueDate, today, complete)
   const change = (next: number) => {
     if (next === current) return
@@ -39,13 +43,34 @@ export function StageHeader({ dealId, stage, dueDate, today, complete, archived,
   return (
     <section aria-label="工程と納期" className="deal-stages">
       <div className="stage-info">
-        <p><strong>{current} / 9 {stageLabel(current)}</strong></p>
-        <div className="stage-due">{dueDate && <><span className="due-label">希望納期</span><time dateTime={dueDate}>{formatDate(dueDate)}</time></>}<DaysLeftBadge value={left}/></div>
+        <p className="stage-current">現在の工程 <strong>{current} / 9 {stageLabel(current)}</strong></p>
+        {selected && selected !== current && <p className="stage-view">表示中　{selected} {stageLabel(selected)}</p>}
+        <div className="compact-progress" aria-hidden="true">
+          {PROCESS_STAGES.map(s => <span key={s.n} data-stage={s.n === current ? 'now' : s.n < current ? 'past' : 'future'} />)}
+        </div>
+      </div>
+      <div className="delivery-dates" aria-label="希望日と到着日" role="group">
+        <div className="stage-due">{dueDate && <span className="due-label">希望納期</span>}
+          {dueDate && <time dateTime={dueDate}>{dateText(dueDate)}</time>}<DaysLeftBadge value={left}/>
+        </div>
+        <div className="arrival" data-partial={outlook.excludesInspection} data-risk={outlook.kind === 'stale' || (outlook.difference != null && outlook.difference < 0)}>
+          <span>{outlook.title}</span>
+          {outlook.date ? <time dateTime={outlook.date}>{dateText(outlook.date)}</time> : <strong>{outlook.source === 'receipt' ? '記録なし' : '未算出'}</strong>}
+          {outlook.excludesInspection && <span className="arrival-partial">検査日数を除く</span>}
+          {outlook.comparison && <b>{outlook.comparison}</b>}
+        </div>
+        {outlook.date ?
+          <div className="arrival-options">
+            <details className="arrival-basis"><summary>日付の根拠</summary><p>{outlook.basis}</p></details>
+            {trial}
+          </div> :
+          <div className="arrival-missing"><p>{outlook.basis}</p>{trial}</div>}
+        {estimating && <DeliveryTrial desired={dueDate} today={today} plan={delivery} close={() => setEstimating(false)} />}
       </div>
       <ProcessBar stage={current} selected={selected} onSelect={onSelect} />
       <select className="stage-picker" aria-label="表示する工程" value={selected || current}
         onChange={e => onSelect?.(Number(e.target.value))}>
-        {PROCESS_STAGES.map(s => <option key={s.n} value={s.n}>{s.n}　{s.label}{s.n === current ? '（現在）' : ''}</option>)}
+        {PROCESS_STAGES.map(s => <option key={s.n} value={s.n}>{s.n}　{s.short}{s.n === current ? '（現在）' : ''}</option>)}
       </select>
       {children}
       {!archived && (
@@ -66,4 +91,37 @@ export function StageHeader({ dealId, stage, dueDate, today, complete, archived,
       {error && <p role="alert" className="mt-2">{error}</p>}
     </section>
   )
+}
+
+/** 工場の予定が決まる前の仮計算。実際の製造・出荷記録と切り離し、一切保存しない。 */
+function DeliveryTrial({ desired, today, plan, close }: {
+  desired: string | null; today: string; plan: DeliveryFacts; close: () => void
+}) {
+  const inspectionRequired = !!plan.inspectionRequired
+  const [ship, setShip] = useState(plan.dueOn && plan.dueOn >= today ? plan.dueOn : '')
+  const [travel, setTravel] = useState(String(plan.transitDays ?? ''))
+  const [check, setCheck] = useState(String(plan.inspectionDays ?? ''))
+  const days = (value: string) => /^\d{1,3}$/.test(value) && Number(value) <= 365 ? Number(value) : null
+  const latest = shipBy(desired,days(travel),inspectionRequired ? days(check) : 0)
+  const estimate = ship && ship >= today ? deliveryOutlook({
+    shippedOn: ship, transitDays: days(travel), inspectionRequired,
+    inspectionDays: inspectionRequired ? days(check) : null,
+  }, desired, today) : null
+  return <WorkDialog title="到着日を試算" close={close}>
+    <div className="hub-form delivery-trial">
+      <p>工場を出る日と日数を仮に決めます。{plan.dueOn && plan.dueOn >= today && '最初は完成予定日に出荷する想定です。'}この試算は保存されず、案件の予定も変わりません。</p>
+      <label>工場を出る見込日<input type="date" min={today} value={ship} onChange={e => setShip(e.target.value)} /></label>
+      <label>輸送にかかる日数<input inputMode="numeric" placeholder="0〜365" value={travel} onChange={e => setTravel(e.target.value)} /></label>
+      {inspectionRequired && <label>食品検査にかかる日数<input inputMode="numeric" placeholder="0〜365" value={check} onChange={e => setCheck(e.target.value)} /></label>}
+      <div role="status" aria-live="polite" className="trial-result">
+        {estimate?.date ? <>
+          <p>試算した到着日　<strong>{dateText(estimate.date)}</strong></p>
+          <p>{desired ? `希望納期 ${dateText(desired)} ・ ${estimate.comparison}` : '希望納期は未設定です。'}</p>
+        </> : ship && ship < today ? '工場を出る日は今日以降で指定してください。'
+          : '日付と日数をすべて入力してください。日数は0〜365の整数です。'}
+        {latest && <p>希望納期から逆算した出荷の目安　<strong>{dateText(latest)}</strong> まで{latest < today && '（経過しています）'}</p>}
+      </div>
+      <div className="ux-actions"><button type="button" className="ux-secondary" onClick={close}>案件に戻る</button></div>
+    </div>
+  </WorkDialog>
 }

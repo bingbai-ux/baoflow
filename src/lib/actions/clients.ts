@@ -2,6 +2,8 @@
 
 import { createClient as createSupabase } from '@/lib/supabase/server'
 import { revalidatePath } from 'next/cache'
+import { readPages } from '@/lib/supabase/read-pages'
+import { requireSalesAccess } from './deal-access'
 import type { Client } from '@/lib/types'
 import type { ClientRollup } from './master-types'
 
@@ -58,12 +60,10 @@ function parseFormData(input: ClientInput | FormData): ClientInput {
 
 export async function listClients(): Promise<Client[]> {
   const supabase = await createSupabase()
-  const { data, error } = await supabase
-    .from('clients')
-    .select('*')
-    .order('company_name', { ascending: true })
+  const { rows, error } = await readPages<Client>((from,to) => supabase.from('clients')
+    .select('*',{count:'exact'}).order('company_name').order('id').range(from,to).returns<Client[]>())
   if (error) throw new Error('クライアント一覧を取得できませんでした')
-  return (data || []) as Client[]
+  return rows
 }
 
 export async function getClient(id: string): Promise<Client | null> {
@@ -81,6 +81,7 @@ export async function createClientRecord(
 
   const { data: row, error } = await supabase.from('clients').insert(data).select().single()
   if (error) return { data: null, error: error.message }
+  revalidatePath('/clients')
   revalidatePath('/master')
   revalidatePath('/deals')
   return { data: row as Client, error: null }
@@ -88,19 +89,40 @@ export async function createClientRecord(
 
 export async function updateClientRecord(
   id: string,
-  input: ClientInput | FormData
+  input: ClientInput | FormData,
+  section?: 'company' | 'billing',
 ): Promise<{ data: Client | null; error: string | null }> {
   const supabase = await createSupabase()
+  const denied = await requireSalesAccess(supabase)
+  if (denied) return { data:null, error:denied }
+  if (section !== undefined && section !== 'company' && section !== 'billing') {
+    return { data:null, error:'編集箇所が不明です。取引先を開き直してください。' }
+  }
   const data = parseFormData(input)
-  if (!data.company_name?.trim()) return { data: null, error: '会社名は必須です' }
+  if (section && !(input instanceof FormData)) return { data:null,error:'編集内容を確認してください。' }
+  const includes = (key:string) => input instanceof FormData && input.has(key)
+  if ((!section || (section === 'company' && includes('company_name'))) && !data.company_name?.trim()) {
+    return { data: null, error: '会社名は必須です' }
+  }
+  if (section === 'billing' && input instanceof FormData && input.get('tax_rate') && data.tax_rate == null) {
+    return { data:null,error:'税率には数値を入力してください。' }
+  }
 
+  // 旧フォームは全項目。新フォームは開いたセクションのうち変更したキーだけを保存する。
+  const { billing_to, tax_id, payment_terms, tax_rate, ...company } = data
+  const fields = section === 'billing' ? { billing_to, tax_id, payment_terms, tax_rate } : company
+  const patch = section ? Object.fromEntries(Object.entries(fields).filter(([key]) => includes(key))) : data
+  if (!Object.keys(patch).length) return { data:null,error:'変更する項目を選んでください。' }
   const { data: row, error } = await supabase
     .from('clients')
-    .update({ ...data, updated_at: new Date().toISOString() })
+    .update({ ...patch, updated_at: new Date().toISOString() })
     .eq('id', id)
     .select()
     .single()
   if (error) return { data: null, error: error.message }
+  revalidatePath(`/clients/${id}`)
+  revalidatePath('/deals/new')
+  revalidatePath('/clients')
   revalidatePath('/master')
   revalidatePath('/deals')
   return { data: row as Client, error: null }
@@ -110,16 +132,19 @@ export async function deleteClientRecord(
   id: string
 ): Promise<{ success: boolean; error?: string }> {
   const supabase = await createSupabase()
-  // Check if any deals reference this client
-  const { count } = await supabase
+  const denied = await requireSalesAccess(supabase)
+  if (denied) return {success:false,error:denied}
+  const { count, error: countError } = await supabase
     .from('deals')
     .select('id', { count: 'exact', head: true })
     .eq('client_id', id)
-  if ((count || 0) > 0) {
+  if (countError || count == null) return { success:false, error:'案件数を確認できないため削除できません' }
+  if (count > 0) {
     return { success: false, error: `案件 ${count} 件が参照中のため削除できません` }
   }
   const { error } = await supabase.from('clients').delete().eq('id', id)
   if (error) return { success: false, error: error.message }
+  revalidatePath('/clients')
   revalidatePath('/master')
   return { success: true }
 }

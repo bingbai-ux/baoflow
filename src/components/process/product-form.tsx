@@ -9,6 +9,7 @@ import Link from 'next/link'
 import type { CatalogNode } from '@/lib/actions/catalog'
 import type { OptionItem } from '@/lib/actions/product-master'
 import { saveProjectProduct, type ProjectProductInput } from '@/lib/actions/project-products'
+import { focusTask } from './task-checklist'
 import { productName } from '@/lib/process/product-name'
 
 export interface ProductFormValue {
@@ -28,6 +29,15 @@ export const EMPTY_PRODUCT: ProductFormValue = {
   l1: null, l2: null, l3: null, categoryNote: '', material: null, materialNote: '', print: null, printNote: '', accessories: [], accessoriesNote: '',
   sizeMode: 'undecided', w: '', h: '', d: '', dia: '', capacity: '', sizeNote: '', quantities: [], shippingMode: null, arranger: null, sample: false, food: false, memo: '',
 }
+
+const PARTS = ['商品仕様', '数量・配送', '検査・備考', '入力確認'] as const
+const GUIDE = [
+  '包装の種類・素材・大きさを選びます。未定の項目は空欄で進めます。',
+  '比較したい見積数量を1つ以上選び、配送方法を指定します。',
+  'サンプルと食品検査の要否を確認し、伝えたいことがあれば備考に記入します。',
+  '保存する内容を確認します。直したい項目は「修正」から戻れます。',
+]
+export type ProductSource = { mode: 'new' | 'copy' | 'edit'; sample?: boolean | null; food?: boolean | null }
 
 const QUICK_QUANTITIES = [500, 1000, 3000, 5000, 10000, 30000]
 const WHEEL_QUANTITIES = [100, 200, 300, 500, 800, 1000, 1500, 2000, 3000, 5000, 8000, 10000, 15000, 20000, 30000, 50000, 80000, 100000, 200000, 300000, 500000, 1000000]
@@ -70,12 +80,21 @@ function QuantityWheel({ onPick, taken }: { onPick: (n: number) => void; taken: 
     <div className="flex items-center gap-3">
       <div className="relative w-[140px]">
         <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-[44px] h-[44px] rounded-[12px] border border-[#351E28]" />
-        <div ref={box} role="listbox" aria-label="数量のスロット" tabIndex={0}
+        <div ref={box} role="listbox" aria-label="数量のスロット" aria-activedescendant={`slot-${value}`} tabIndex={0}
           onScroll={e => setIndex(Math.max(0, Math.min(WHEEL_QUANTITIES.length - 1, Math.round(e.currentTarget.scrollTop / ROW))))}
-          onKeyDown={e => { if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); const next = Math.max(0, Math.min(WHEEL_QUANTITIES.length - 1, index + (e.key === 'ArrowDown' ? 1 : -1))); box.current?.scrollTo({ top: next * ROW }) } }}
+          onKeyDown={e => {
+            const next = e.key === 'ArrowDown' ? index + 1 : e.key === 'ArrowUp' ? index - 1
+              : e.key === 'Home' ? 0 : e.key === 'End' ? WHEEL_QUANTITIES.length - 1 : null
+            if (next != null) {
+              e.preventDefault()
+              const at = Math.max(0, Math.min(WHEEL_QUANTITIES.length - 1, next))
+              setIndex(at)
+              box.current?.scrollTo({ top: at * ROW })
+            } else if (e.key === 'Enter' && !taken.includes(value)) { e.preventDefault(); onPick(value) }
+          }}
           className="h-[132px] snap-y snap-mandatory overflow-y-auto rounded-[12px] bg-[#EFEFEA] py-[44px] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#351E28]" style={{ scrollbarWidth: 'none' }}>
           {WHEEL_QUANTITIES.map((q, i) => (
-            <button key={q} type="button" role="option" aria-selected={i === index} tabIndex={-1} onClick={() => box.current?.scrollTo({ top: i * ROW, behavior: 'smooth' })}
+            <button key={q} type="button" role="option" id={`slot-${q}`} aria-selected={i === index} tabIndex={-1} onClick={() => { setIndex(i); box.current?.scrollTo({ top: i * ROW }) }}
               className={'block h-[44px] w-full snap-center text-center text-[14px] tabular-nums ' + (i === index ? 'font-extrabold text-[#351E28]' : 'text-[#84787D]')}>{fmt(q)}</button>
           ))}
         </div>
@@ -85,19 +104,26 @@ function QuantityWheel({ onPick, taken }: { onPick: (n: number) => void; taken: 
   )
 }
 
-export function ProductForm({ dealId, productId, initial, catalog, options, title, onSaved, onCancel }: {
+export function ProductForm({ dealId, productId, initial, source, catalog, options, title, onSaved, onCancel }: {
   dealId: string; productId: string | null; initial: ProductFormValue; catalog: CatalogNode[]; options: OptionItem[]
-  title: string; onSaved: (name: string) => void; onCancel: () => void
+  source: ProductSource; title: string; onSaved: (name: string) => void; onCancel: () => void
 }) {
+  const [part, setPart] = useState(0)
+  const [all, setAll] = useState(false)
+  const [touched, setTouched] = useState({ sample: false, food: false })
   const [f, setF] = useState<ProductFormValue>(initial)
   const [pending, startTransition] = useTransition()
   const [error, setError] = useState<string | null>(null)
   const [wheel, setWheel] = useState(false)
   const [manual, setManual] = useState('')
   const [quantityError,setQuantityError] = useState<string|null>(null)
-  const quantityField=useRef<HTMLInputElement>(null)
   const request = useRef<{ key: string; id: string } | null>(null)
-  const set = <K extends keyof ProductFormValue>(k: K, v: ProductFormValue[K]) => setF(s => ({ ...s, [k]: v }))
+  const set = <K extends keyof ProductFormValue>(k: K, v: ProductFormValue[K]) => {
+    if (k === 'sample' || k === 'food') setTouched(s => ({ ...s, [k]: true }))
+    setError(null)
+    if (k === 'quantities' && !manual.trim()) setQuantityError(null)
+    setF(s => ({ ...s, [k]: v }))
+  }
   const dirty = !!manual.trim() || JSON.stringify(f) !== JSON.stringify(initial)
 
   const l1s = useMemo(() => catalog.filter(c => c.level === 1), [catalog])
@@ -139,15 +165,61 @@ export function ProductForm({ dealId, productId, initial, catalog, options, titl
   const numeric = (v: string) => v === '' || (/^[0-9]+(\.[0-9]+)?$/.test(v) && Number(v) > 0)
   const sizeFields: Array<[keyof ProductFormValue & ('w' | 'h' | 'd' | 'dia'), string]> = f.sizeMode === 'box' ? [['w', '横（幅）'], ['h', '縦（高さ）'], ['d', '奥行（マチ・深さ）']] : f.sizeMode === 'round' ? [['dia', '直径'], ['h', '高さ']] : []
 
-  const submit = () => {
+  const stateOf = (field: 'sample' | 'food') => {
+    if (source.mode === 'edit' && source[field] === f[field]) return '保存済み'
+    if (touched[field]) return '選択済み・保存前'
+    if (source.mode === 'copy' && typeof source[field] === 'boolean') return 'コピー元の値・保存前'
+    return source.mode === 'new' ? '未確認・初期値' : '記録なし・初期値'
+  }
+  const choice = (field: 'sample' | 'food') => field === 'food' ? (f.food ? '必要' : '必要ない') : (f.sample ? '頼む' : '頼まない')
+  const review = [
+    [
+      ['種類・形状', [f.l1, f.l2, f.l3, f.categoryNote].filter(Boolean).join(' ／ ')],
+      ['素材・印刷', [f.material, f.materialNote, f.print, f.printNote].filter(Boolean).join(' ／ ')],
+      ['付属品', [...f.accessories, f.accessoriesNote].filter(Boolean).join(' ／ ')],
+      ['大きさ', [f.sizeMode === 'undecided' ? '未定' : f.sizeMode === 'capacity' ? f.capacity
+        : sizeFields.filter(([k]) => f[k]).map(([k, t]) => `${t} ${f[k]}mm`).join(' × '), f.sizeNote].filter(Boolean).join(' ／ ')],
+    ],
+    [
+      ['見積数量', f.quantities.map(n => fmt(n) + '個').join(' ／ ') || '未選択・1つ以上必要です'],
+      ['配送方法', f.shippingMode === 'air' ? '航空便' : f.shippingMode === 'sea' ? '船便' : '未定'],
+      ['配送の手配', f.arranger === 'factory' ? '工場' : f.arranger === 'partner' ? '提携の配送業者' : '未定'],
+    ],
+    [
+      ['サンプル', `${choice('sample')}（${stateOf('sample')}）`],
+      ['食品検査', `${choice('food')}（${stateOf('food')}）`],
+      ['備考', f.memo],
+    ],
+  ]
+  const go = (n: number, focus = 'part-guide') => {
+    setAll(false)
+    setPart(n)
+    requestAnimationFrame(() => focusTask(focus))
+  }
+  const correct = (n: number, id: string) => {
+    if (all) requestAnimationFrame(() => focusTask(id))
+    else go(n, id)
+    return false
+  }
+  const valid = (n: number) => {
     setError(null)
-    if (manual.trim()) {
-      setQuantityError(current=>current || '手入力した数量が未追加です。「この数量を追加」を押すか、入力欄を空にしてください。')
-      quantityField.current?.focus()
-      return
+    if (n === 1 && manual.trim()) {
+      setQuantityError(current => current || '手入力した数量が未追加です。「この数量を追加」を押すか、入力欄を空にしてください。')
+      return correct(1, 'manual-quantity')
     }
-    if (!f.quantities.length) { setError('見積を取りたい数量を1つ以上選んでください'); return }
-    if (sizeFields.some(([k]) => !numeric(f[k].trim()))) { setError('大きさは 0 より大きい数字（mm）で入力してください。決まっていなければ空欄のままで登録できます'); return }
+    if (n === 1 && !f.quantities.length) {
+      setQuantityError('見積を取りたい数量を1つ以上選んでください')
+      return correct(1, 'manual-quantity')
+    }
+    const invalid = sizeFields.find(([k]) => !numeric(f[k].trim()))
+    if (n === 0 && invalid) {
+      setError('大きさは 0 より大きい数字（mm）で入力してください。決まっていなければ空欄のままで登録できます')
+      return correct(0, 'size-' + invalid[0])
+    }
+    return true
+  }
+  const submit = () => {
+    if (!valid(0) || !valid(1)) return
     const body = payload(), key = JSON.stringify(body)
     if (request.current?.key !== key) request.current = { key, id: crypto.randomUUID() } // 同じ内容の押し直しは同じ要求IDで送る（二重登録を防ぐ）
     startTransition(async () => {
@@ -158,58 +230,68 @@ export function ProductForm({ dealId, productId, initial, catalog, options, titl
   }
 
   return (
-    <div id="product-editor" data-case-unsaved={dirty ? 'true' : undefined} className="rounded-[16px] border border-[#351E28] bg-white p-4 sm:p-5">
+    <div id="product-editor" tabIndex={-1} data-case-unsaved={dirty ? 'true' : undefined} className="rounded-[16px] border border-[#351E28] bg-white p-4 sm:p-5">
       <div className="mb-4 flex flex-wrap items-start justify-between gap-2">
-        <div className="min-w-0"><h3 className="text-[15px] font-bold text-[#351E28]">{title}</h3>
-          <p className="mt-1 text-[12.5px] text-[#351E28]"><span className="text-[#84787D]">商品名（自動）: </span><span data-testid="product-name-preview">{preview}</span></p></div>
+        <div className="min-w-0"><h3 className="text-[15px] font-bold text-[#351E28]">{title}<small className="prod-status">{dirty ? '未保存の変更' : source.mode === 'edit' ? '保存済みの内容' : '保存前'}</small></h3>
+          <p className="mt-1 text-[12.5px] text-[#351E28]"><span className="text-[#84787D]">商品名（自動）　</span><span data-testid="product-name-preview">{preview}</span></p></div>
         <Link href="/settings/product-master" target="_blank" className="min-h-[44px] inline-flex items-center text-[11px] text-[#84787D] underline">選択肢を編集</Link>
       </div>
 
-      <nav className="product-jump" aria-label="入力項目に移動">
-        {['種類','素材・印刷','大きさ','数量','配送','検査','備考'].map((text,i) =>
-          <button type="button" key={text} onClick={() => document.getElementById('part-' + (i + 1))?.scrollIntoView({block:'start'})}>{text}</button>)}
+      <nav className="prod-steps" aria-label="商品入力の手順">
+        {PARTS.map((text, i) => <button type="button" key={text} aria-current={!all && part === i ? 'step' : undefined}
+          onClick={() => go(i)}><span>{i + 1}</span>{text}</button>)}
       </nav>
+      <div className="prod-guide">
+        <p id="part-guide" tabIndex={-1}>{all ? '必須項目は見積数量です。その他は未定でも保存できます。' : GUIDE[part]}</p>
+        <button type="button" className="ux-text-action" aria-pressed={all} onClick={() => all ? go(part === 3 ? 0 : part) : setAll(true)}>
+          {all ? '手順に戻る' : '全項目を開く'}
+        </button>
+      </div>
       <div className="product-parts">
-        <Section n={1} title="種類・形状・ディテール">
+        {(part === 0 || all) && <>
+        <Section n={1} title="種類・形状・ディテール" hint="各項目で1つ選択">
           <div><p className={groupTitle}>種類</p><Chips label="種類" options={l1s.map(c => c.name)} value={f.l1} onChange={v => setF(s => ({ ...s, l1: v, l2: null, l3: null }))} /></div>
           {f.l1 && l2s.length > 0 && <div><p className={groupTitle}>形状</p><Chips label="形状" options={l2s.map(c => c.name)} value={f.l2} onChange={v => setF(s => ({ ...s, l2: v, l3: null }))} /></div>}
           {f.l2 && l3s.length > 0 && <div><p className={groupTitle}>ディテール</p><Chips label="ディテール" options={l3s.map(c => c.name)} value={f.l3} onChange={v => set('l3', v)} /></div>}
           <label className="block text-[11px] text-[#84787D]"><span className="sr-only">種類・形状の自由記入</span><input placeholder="自由記入" value={f.categoryNote} onChange={e => set('categoryNote', e.target.value)} className={freeInput} /></label>
         </Section>
 
-        <Section n={2} title="素材・印刷・付属品">
+        <Section n={2} title="素材・印刷・付属品" hint="素材・印刷は各1つ選択">
           <div><p className={groupTitle}>素材</p><Chips label="素材" options={opt('material', [f.material || ''])} value={f.material} onChange={v => set('material', v)} />
             <label className="block text-[11px] text-[#84787D]"><span className="sr-only">素材の自由記入</span><input value={f.materialNote} onChange={e => set('materialNote', e.target.value)} placeholder="自由記入" className={freeInput} /></label></div>
           <div><p className={groupTitle}>印刷の色数</p><Chips label="印刷の色数" options={opt('print_colors', [f.print || ''])} value={f.print} onChange={v => set('print', v)} />
             <label className="block text-[11px] text-[#84787D]"><span className="sr-only">印刷の自由記入</span><input value={f.printNote} onChange={e => set('printNote', e.target.value)} placeholder="自由記入" className={freeInput} /></label></div>
-          <div><p className={groupTitle}>付属品 <span className="font-normal text-[#84787D]">（いくつでも）</span></p>
+          <div><p className={groupTitle}>付属品 <span className="font-normal text-[#84787D]">（複数選択可）</span></p>
             <div role="group" aria-label="付属品" className="flex flex-wrap gap-2">
               {opt('accessory', f.accessories).map(o => { const on = f.accessories.includes(o); return <button key={o} type="button" aria-pressed={on} onClick={() => set('accessories', on ? f.accessories.filter(a => a !== o) : [...f.accessories, o])} className={on ? chipOn : chipOff}>{o}</button> })}
             </div>
             <label className="block text-[11px] text-[#84787D]"><span className="sr-only">付属品の自由記入</span><input value={f.accessoriesNote} onChange={e => set('accessoriesNote', e.target.value)} placeholder="自由記入" className={freeInput} /></label></div>
         </Section>
 
-        <Section n={3} title="大きさ">
+        <Section n={3} title="大きさ" hint="測り方を1つ選択">
           <div role="group" aria-label="大きさの決め方" className="flex flex-wrap gap-2">
             {([['box', '縦×横×奥行'], ['round', '直径×高さ（瓶・缶など）'], ['capacity', '入る量で指定'], ['undecided', '未定']] as const).map(([k, t]) =>
               <button key={k} type="button" aria-pressed={f.sizeMode === k} onClick={() => set('sizeMode', k)} className={f.sizeMode === k ? chipOn : chipOff}>{t}</button>)}
           </div>
           {sizeFields.length > 0 && <div className="grid gap-3 sm:grid-cols-3">
-            {sizeFields.map(([k, t]) => <label key={k} className="block text-[11px] text-[#84787D]">{t}（mm）<input inputMode="decimal" value={f[k]} onChange={e => set(k, e.target.value)} aria-invalid={!numeric(f[k].trim())} className={input + ' tabular-nums'} /></label>)}
+            {sizeFields.map(([k, t]) => <label key={k} className="block text-[11px] text-[#84787D]">{t}（mm）<input id={`size-${k}`} inputMode="decimal" value={f[k]} onChange={e => set(k, e.target.value)} aria-invalid={!numeric(f[k].trim())} className={input + ' tabular-nums'} /></label>)}
           </div>}
           {f.sizeMode === 'capacity' && <div><Chips label="入る量" options={[...CAPACITIES, ...(f.capacity && !CAPACITIES.includes(f.capacity) ? [f.capacity] : [])]} value={f.capacity || null} onChange={v => set('capacity', v || '')} />
             <label className="block text-[11px] text-[#84787D]"><span className="sr-only">入る量の自由記入</span><input value={CAPACITIES.includes(f.capacity) ? '' : f.capacity} onChange={e => set('capacity', e.target.value)} placeholder="自由記入（例: 350ml）" className={freeInput} /></label></div>}
           <label className="block text-[11px] text-[#84787D]"><span className="sr-only">大きさの自由記入</span><input value={f.sizeNote} onChange={e => set('sizeNote', e.target.value)} placeholder="自由記入" className={freeInput} /></label>
         </Section>
 
-        <Section n={4} title="数量">
+        </>}
+        {(part === 1 || all) && <>
+        <Section n={4} title="数量" hint="個・必須・複数選択可">
+          <p className="prod-note">数量別に見積を比較します。承認時に商品ごとに1つ選びます。合算されず、この登録だけで発注されることもありません。</p>
           <div role="group" aria-label="よく使う数量" className="flex flex-wrap gap-2">
             {QUICK_QUANTITIES.map(q => { const on = f.quantities.includes(q); return <button key={q} type="button" aria-pressed={on} onClick={() => set('quantities', on ? f.quantities.filter(x => x !== q) : [...f.quantities, q].sort((a, b) => a - b))} className={(on ? chipOn : chipOff) + ' tabular-nums'}>{fmt(q)}</button> })}
             <button type="button" aria-expanded={wheel} onClick={() => setWheel(v => !v)} className={chipOff}>{wheel ? 'スロットを閉じる' : 'スロットで選ぶ'}</button>
           </div>
           {wheel && <QuantityWheel taken={f.quantities} onPick={addQuantity} />}
           <div className="flex flex-wrap items-end gap-2">
-            <label className="block text-[11px] text-[#84787D]">数量を手で入力<input inputMode="numeric" ref={quantityField} aria-invalid={!!quantityError} aria-describedby={quantityError ? 'quantity-error':undefined}
+            <label className="block text-[11px] text-[#84787D]">数量を手で入力（個）<input inputMode="numeric" id="manual-quantity" aria-invalid={!!quantityError} aria-describedby={quantityError ? 'quantity-error':undefined}
               value={manual} onChange={e => {setManual(e.target.value);setQuantityError(null)}} onKeyDown={e => {
                 if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); addManual() }
               }} placeholder="例: 12000" className={input + ' !w-[160px] tabular-nums'} /></label>
@@ -219,14 +301,14 @@ export function ProductForm({ dealId, productId, initial, catalog, options, titl
           <div aria-live="polite">
             <p className={groupTitle}>見積を取る数量 <span className="font-normal text-[#84787D] tabular-nums">{f.quantities.length}件</span></p>
             <ul aria-label="選んだ数量" className="flex flex-wrap gap-2">
-              {f.quantities.map(q => <li key={q} className="inline-flex items-center gap-1 rounded-full bg-[#D7EFFF] py-1 pl-3 pr-1 text-[13px] font-bold text-[#33566F] tabular-nums">{fmt(q)}
+              {f.quantities.map(q => <li key={q} className="inline-flex items-center gap-1 rounded-full bg-[#D7EFFF] py-1 pl-3 pr-1 text-[13px] font-bold text-[#33566F] tabular-nums">{fmt(q)}個
                 <button type="button" aria-label={`数量 ${fmt(q)} を外す`} onClick={() => set('quantities', f.quantities.filter(x => x !== q))} className="min-h-[36px] min-w-[36px] rounded-full text-[13px]">×</button></li>)}
               {!f.quantities.length && <li className="text-[12.5px] text-[#84787D]">未選択</li>}
             </ul>
           </div>
         </Section>
 
-        <Section n={5} title="配送">
+        <Section n={5} title="配送" hint="方法と手配を各1つ選択・未定可">
           <div><p className={groupTitle}>配送方法</p><div role="group" aria-label="配送方法" className="flex flex-wrap gap-2">
             {([['sea', '船便'], ['air', 'エアー（航空便）']] as const).map(([k, t]) => <button key={k} type="button" aria-pressed={f.shippingMode === k} onClick={() => set('shippingMode', f.shippingMode === k ? null : k)} className={f.shippingMode === k ? chipOn : chipOff}>{t}</button>)}
           </div></div>
@@ -235,12 +317,15 @@ export function ProductForm({ dealId, productId, initial, catalog, options, titl
           </div></div>
         </Section>
 
-        <Section n={6} title="サンプル・食品検査">
-          <div><p className={groupTitle}>サンプル</p><div role="group" aria-label="サンプル" className="flex flex-wrap gap-2">
+        </>}
+        {(part === 2 || all) && <>
+        <Section n={6} title="サンプル・食品検査" hint="各1つ選択">
+          <p className="prod-note">初期値もそのまま保存されます。保存済みは記録された値を示し、顧客の確認状況は工程3で管理します。</p>
+          <div><p className={groupTitle}>サンプル<span className="prod-status">{stateOf('sample')}</span></p><div role="group" aria-label="サンプル" className="flex flex-wrap gap-2">
             <button type="button" aria-pressed={f.sample} onClick={() => set('sample', true)} className={f.sample ? chipOn : chipOff}>サンプルを頼む</button>
             <button type="button" aria-pressed={!f.sample} onClick={() => set('sample', false)} className={!f.sample ? chipOn : chipOff}>頼まない</button>
           </div></div>
-          <div><p className={groupTitle}>食品検査</p><div role="group" aria-label="食品検査" className="flex flex-wrap gap-2">
+          <div><p className={groupTitle}>食品検査<span className="prod-status">{stateOf('food')}</span></p><div role="group" aria-label="食品検査" className="flex flex-wrap gap-2">
             <button type="button" aria-pressed={f.food} onClick={() => set('food', true)} className={f.food ? chipOn : chipOff}>必要</button>
             <button type="button" aria-pressed={!f.food} onClick={() => set('food', false)} className={!f.food ? chipOn : chipOff}>必要ない</button>
           </div></div>
@@ -249,12 +334,24 @@ export function ProductForm({ dealId, productId, initial, catalog, options, titl
         <Section n={7} title="備考">
           <label className="block text-[11px] text-[#84787D]"><span className="sr-only">備考</span><textarea value={f.memo} onChange={e => set('memo', e.target.value)} rows={3} placeholder="備考" className={input + ' py-2'} /></label>
         </Section>
+        </>}
+        {part === 3 && !all && <div className="prod-review" aria-label="登録内容の確認">
+          {review.map((group, idx) => <section key={PARTS[idx]}>
+            <div><h4>{PARTS[idx]}</h4><button type="button" className="ux-text-action" onClick={() => go(idx)}>{PARTS[idx]}を修正</button></div>
+            <dl>{group.map(([label, text]) => <div key={label}><dt>{label}</dt><dd>{text || '未入力'}</dd></div>)}</dl>
+            {idx === 1 && !!manual.trim() && <p role="alert">未追加の数量があります。手入力欄を確認してください。</p>}
+            {idx === 2 && <p>初期値も表示どおり保存します。顧客への確認と工場への依頼は工程3で行います。</p>}
+          </section>)}
+        </div>}
       </div>
 
-      {error && <p role="alert" className="mt-4 rounded-[16px] border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] p-3 text-[12.5px] text-[#B03616]">{error}</p>}
-      <div className="mt-4 flex flex-wrap items-center justify-end gap-2 border-t border-[#E2E1DA] pt-4">
-        <button type="button" onClick={() => { if (!dirty || window.confirm('入力した内容を捨てて閉じますか？')) onCancel() }} className={chipOff}>やめる</button>
-        <button type="button" onClick={submit} disabled={pending} className="min-h-[44px] rounded-full bg-[#E9F056] px-6 text-[14px] font-extrabold text-[#666C14] hover:brightness-95 disabled:opacity-60">{pending ? '登録しています…' : productId ? 'この内容で保存する' : 'この内容で登録する'}</button>
+      {error && <p role="alert" className="stock-diff">{error}</p>}
+      <div className="prod-footer">
+        <button type="button" disabled={pending} onClick={() => { if (!dirty || window.confirm('入力した内容を捨てて閉じますか？')) onCancel() }} className={chipOff}>やめる</button>
+        {!all && part > 0 && <button type="button" className="ux-secondary" onClick={() => go(part - 1)} disabled={pending}>前へ</button>}
+        {!all && part < 3 ?
+          <button type="button" className="ux-primary" onClick={() => { if (valid(part)) go(part + 1) }}>次へ　{PARTS[part + 1]}</button> :
+          <button type="button" className="ux-primary" onClick={submit} disabled={pending}>{pending ? '保存中…' : productId ? 'この内容で保存する' : 'この内容で登録する'}</button>}
       </div>
     </div>
   )

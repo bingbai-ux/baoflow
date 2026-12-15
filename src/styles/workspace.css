@@ -456,17 +456,9 @@ body .case-tools select {max-width:160px;border:var(--rule);color:var(--muted)}
   .doc-library article a {grid-column:1/-1;justify-self:stretch;display:grid;align-items:center;height:42px}
 }
 #product-editor {scroll-margin-top:10px;padding:16px}
-.product-jump {position:sticky;top:0;z-index:2;background:white;border-bottom:var(--rule);display:flex;gap:7px;padding:7px 0;overflow:auto;scrollbar-width:thin}
-.product-jump button {white-space:nowrap;padding:0 9px;border-radius:6px;background:var(--work-bg);min-height:31px;font-size:12px}
-.product-jump button:hover,.product-jump button:focus-visible {background:var(--tint);color:var(--accent)}
 .product-parts section {padding:16px 0;scroll-margin-top:56px}
 .product-parts h4 span:first-child {color:var(--accent)}
 .product-parts button[aria-pressed=true] {background:var(--tint);color:var(--accent)}
-@container panel (min-width:910px){
-  .product-parts {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:26px}
-  .product-parts #part-2{grid-column:2;grid-row:1/3}
-  .product-parts #part-7{grid-column:1/-1}
-}
 @media(max-width:767px){
   .project-choices,.partner-options button {grid-template-columns:1fr;gap:8px}
   .project-steps {gap:9px;font-size:12px}
@@ -475,7 +467,6 @@ body .case-tools select {max-width:160px;border:var(--rule);color:var(--muted)}
   .setup-form .grid.grid-cols-2 {grid-template-columns:minmax(0,1fr)}
   .external-work {padding:0 14px 26px}
   #product-editor {padding:10px}
-  .product-jump button{min-height:42px}
 }
 .deal-step footer button:first-child {margin-left:0}
 .deal-step footer button:only-child:has(svg:last-child) {margin-left:auto}

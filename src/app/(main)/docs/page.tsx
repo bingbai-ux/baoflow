@@ -72,6 +72,7 @@ export default async function DocsPage() {
   rows.sort((a,b) => Date.parse(b.date)-Date.parse(a.date))
   return <div className="doc-library">
     <div className="case-title"><h1>帳票</h1><Link className="work-primary" href="/deals">案件を選ぶ</Link></div>
+    <p className="ux-page-hint">発行済みの帳票は番号や取引先で絞り込みます。新しく発行するときは、対象の案件を開いてください。</p>
     <SearchableCollection label="帳票番号・案件・クライアントで検索"
       categories={Object.entries(labels).map(([value,label])=>({value,label}))}
       empty={<div className="case-empty"><p>発行済みの帳票はありません。</p><Link href="/inventory?tab=fees">保管請求書を作成</Link></div>}

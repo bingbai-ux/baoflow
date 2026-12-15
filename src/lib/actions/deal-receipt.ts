@@ -21,17 +21,17 @@ type Mail = 'accepted' | 'rejected' | 'unknown'
 
 export interface ReceiptRow {
   id: string; seq: number; deliveryNoteNumber: string; status: 'sent' | 'received' | 'cancelled'; arrivedOn: string; snapshot: ReceiptSnapshot
-  contactName: string | null; contactEmail: string | null; sendStatus: Mail | null; sentAt: string | null; receivedAt: string | null; receivedVia: 'link' | 'staff' | null; createdAt: string
+  contactName: string | null; contactEmail: string | null; sendStatus: Mail | null; sentAt: string | null; expired?: boolean; receivedAt: string | null; receivedVia: 'link' | 'staff' | null; createdAt: string
 }
 
 export async function listDealReceipts(dealId: string): Promise<ReceiptRow[]> {
   const supabase = await createClient()
   const { data, error } = await supabase.from('deal_receipts')
-    .select('id, seq, delivery_note_number, status, arrived_on, snapshot, contact_name, contact_email, send_status, sent_at, received_at, received_via, created_at')
+    .select('id, seq, delivery_note_number, status, arrived_on, snapshot, contact_name, contact_email, send_status, sent_at, expires_at, received_at, received_via, created_at')
     .eq('deal_id', dealId).order('seq', { ascending: false }).limit(50)
   if (error) throw new Error('Receipts could not be loaded')
   return (data || []).map(r => ({ id: r.id, seq: r.seq, deliveryNoteNumber: r.delivery_note_number, status: r.status, arrivedOn: r.arrived_on, snapshot: r.snapshot as ReceiptSnapshot,
-    contactName: r.contact_name, contactEmail: r.contact_email, sendStatus: r.send_status, sentAt: r.sent_at, receivedAt: r.received_at, receivedVia: r.received_via, createdAt: r.created_at }))
+    contactName: r.contact_name, contactEmail: r.contact_email, sendStatus: r.send_status, sentAt: r.sent_at, expired: r.status === 'sent' && Date.parse(r.expires_at) <= Date.now(), receivedAt: r.received_at, receivedVia: r.received_via, createdAt: r.created_at }))
 }
 
 async function resend(to: string, subject: string, text: string, key: string, attachment?: { filename: string; bytes: Uint8Array }, replyTo: { reply_to?: string } = {}): Promise<Mail> {

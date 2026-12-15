@@ -15,7 +15,12 @@ const shot = async (page: Page, name: string) => { if (shots) await page.screens
 const state = async (request: APIRequestContext) => await (await request.get(fixture + '/__state')).json()
 const group = (page: Page, name: string) => page.getByRole('group', { name, exact: true })
 const pick = (page: Page, g: string, name: string | RegExp) => group(page, g).getByRole('button', { name, exact: typeof name === 'string' }).click()
-const add = (page: Page) => page.getByRole('button', { name: '＋ 商品を追加' }).first().click()
+// 既存の全入力・保存・並べ替えのテストは一覧入力で検証。段階入力と往復は別のシナリオで確認する。
+const expand = (page: Page) => page.getByRole('button', { name: '全項目を開く' }).click()
+const add = async (page: Page) => {
+  await page.getByRole('button', { name: '＋ 商品を追加' }).first().click()
+  await expand(page)
+}
 const cards = (page: Page) => page.getByRole('list', { name: '登録した商品' }).getByRole('listitem')
 
 test.beforeEach(async ({ context, request }) => {
@@ -133,6 +138,7 @@ test('複数仕様を必要なときだけ比較でき、別の容量の数量�
   await expect(card.getByText(/幅150.*高さ230.*クラフト紙/)).toBeVisible()
   await expect(card.getByText('数量 2,500')).toBeVisible()
   await page.getByRole('button', { name: '1番目の商品を編集' }).click()
+  await expand(page)
   await pick(page, 'よく使う数量', '3,000')
   await page.getByRole('button', { name: 'この内容で保存する' }).click()
   await expect(card).toContainText('3,000')
@@ -158,6 +164,7 @@ test('コピーして一部だけ変える・並べ替え（上下ボタンと�
   await expect(cards(page)).toHaveCount(1)
   // コピー → ジップを外して登録
   await page.getByRole('button', { name: '1番目の商品をコピー' }).click()
+  await expand(page)
   await expect(page.getByTestId('product-name-preview')).toHaveText(standName)
   await pick(page, '付属品', 'ジップ')
   await page.getByRole('button', { name: 'この内容で登録する' }).click()
@@ -196,6 +203,7 @@ test('編集: 以前の画面で登録した商品も開ける。価格のある
   await page.goto(`/deals/${seededDeal}?step=2`)
   await expect(cards(page).first()).toContainText('パウチ')
   await page.getByRole('button', { name: '1番目の商品を編集' }).click()
+  await expand(page)
   await expect(group(page, '大きさの決め方').getByRole('button', { name: '縦×横×奥行' })).toHaveAttribute('aria-pressed', 'true')
   await expect(page.getByLabel('横（幅）（mm）')).toHaveValue('100')
   await expect(group(page, '素材').getByRole('button', { name: 'PET' })).toHaveAttribute('aria-pressed', 'true')

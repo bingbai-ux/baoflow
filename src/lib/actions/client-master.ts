@@ -34,6 +34,7 @@ async function staffClient() {
 }
 
 function refresh(clientId?: string) {
+  revalidatePath('/master')
   revalidatePath('/clients')
   if (clientId) revalidatePath(`/clients/${clientId}`)
   revalidatePath('/deals/new')

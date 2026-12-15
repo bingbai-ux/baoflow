@@ -1,4 +1,7 @@
 'use client'
+import { WorkDialog } from '@/components/ui/work-dialog'
+
+import { TaskChecklist } from './task-checklist'
 
 // 再設計 工程9: 検収（到着を記録 → 顧客が受領 → 納品書を送って完了）と、同じ内容での次回オーダー。
 
@@ -18,8 +21,8 @@ const field = 'min-h-[44px] rounded-[12px] border border-transparent bg-[#EFEFEA
 const day = (iso: string | null) => iso ? new Date(iso).toLocaleDateString('ja-JP', { timeZone: 'Asia/Tokyo', month: 'numeric', day: 'numeric' }) : ''
 const ymd = (d: string) => d.replace(/-/g, '/')
 
-export function ReceiptPanel({ dealId, receipts, shippedOn, lines, today, readOnly }: {
-  dealId: string; receipts: ReceiptRow[]; shippedOn: string | null; /** 納品する内容（承認済みの数量） */ lines: Array<{ name: string; quantity: number }>; today: string; readOnly?: boolean
+export function ReceiptPanel({ dealId, receipts, shippedOn, lines, today, readOnly, hasIssuer }: {
+  hasIssuer: boolean; dealId: string; receipts: ReceiptRow[]; shippedOn: string | null; /** 納品する内容（承認済みの数量） */ lines: Array<{ name: string; quantity: number }>; today: string; readOnly?: boolean
 }) {
   const router = useRouter()
   const { toast } = useUi()
@@ -54,7 +57,7 @@ export function ReceiptPanel({ dealId, receipts, shippedOn, lines, today, readOn
   }) }
 
   const badge = received ? <span className={pill + ' bg-[#D7EFFF] text-[#33566F]'}>受領済み {day(received.receivedAt)}{received.receivedVia === 'staff' ? '（営業が記録）' : ''} ・ 案件完了</span>
-    : open ? <span className={pill + ' bg-[#FFD8C2] text-[#B03616]'}>{open.sendStatus === 'accepted' ? `顧客の確認待ち（${day(open.sentAt)} 送信）` : '顧客の確認待ち（メール未送信）'}</span>
+    : open ? <span className={pill + ' bg-[#FFD8C2] text-[#B03616]'}>{open.expired ? '確認リンクの期限切れ' : open.sendStatus === 'accepted' ? `顧客の確認待ち（${day(open.sentAt)} 送信）` : open.sendStatus === 'unknown' ? '顧客の確認待ち（送信結果不明）' : '顧客の確認待ち（メール未送信）'}</span>
     : <span className={pill + ' border border-[#E2E1DA] bg-[#EFEFEA] text-[#351E28]'}>到着の記録前</span>
 
   return (
@@ -64,9 +67,20 @@ export function ReceiptPanel({ dealId, receipts, shippedOn, lines, today, readOn
         <h3 className="flex flex-wrap items-center gap-2 text-[15px] font-bold"><span className="sr-only">検収</span>{badge}{shown && <span className="text-[12.5px] font-normal text-[#84787D] tabular-nums">納品書 {shown.deliveryNoteNumber} ・ 到着日 {ymd(shown.arrivedOn)}</span>}</h3>
         {received && <a href={`/deals/${dealId}/delivery-note`} target="_blank" rel="noreferrer" className={ghost}>納品書を開く</a>}
       </div>
+      {shippedOn && !shown && !readOnly && <TaskChecklist title="顧客への受領確認" items={[
+        { label: '承認された納品数量', done: !!rows.length, detail: '数量が入った承認済みの見積が必要です。',
+          fix: { name: '承認内容を開く', href: `/deals/${dealId}?step=6` } },
+        { label: '納品書の発行元', done: hasIssuer, detail: '請求書の発行元、または既定の会社を確認してください。',
+          fix: { name: '会社の設定へ', href: '/settings/companies' } },
+        { label: '実際の到着日', done: !!arrivedOn && arrivedOn >= shippedOn && arrivedOn <= today,
+          detail: '発送日から今日までの日付を指定してください。', fix: { name: '到着日を入力', target: 'receipt-date' } },
+      ]} ready="顧客への到着を確認してから、実際の到着日で受領確認を依頼します。顧客の受領記録で案件が完了します。" />}
+      {open && !readOnly && <p className="ux-callout">{open.expired ? 'リンクの期限が切れています。必要なら依頼を取り消し、確認を依頼し直してください。'
+        : open.sendStatus === 'accepted' ? '顧客が届いた商品と数量を確認します。' : '受領確認のリンクを共有済みか確認してください。'}
+        別途受領の連絡を受けた場合だけ記録します。</p>}
       {error && <p role="alert" className="rounded-[16px] border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] p-3 text-[12.5px] text-[#B03616] break-words">{error}</p>}
       {notice && <p role="alert" className="rounded-[16px] border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] p-3 text-[12.5px] text-[#B03616] break-words">{notice}</p>}
-      {link && <p className="flex flex-wrap items-center gap-2 text-[12.5px]"><span className="text-[#84787D]">確認ページ</span><a href={link} target="_blank" rel="noreferrer" className="break-all underline">{link}</a>
+      {link && open && <p className="flex flex-wrap items-center gap-2 text-[12.5px]"><span className="text-[#84787D]">確認ページ</span><a href={link} target="_blank" rel="noreferrer" className="break-all underline">{link}</a>
         <button type="button" className={ghost} onClick={() => copyLink(link, toast)}>コピー</button></p>}
 
       {rows.length > 0 && (
@@ -84,26 +98,26 @@ export function ReceiptPanel({ dealId, receipts, shippedOn, lines, today, readOn
             <button type="button" disabled={pending} className={danger} onClick={() => setAsk('cancel')}>確認依頼を取り消す</button>
             <button type="button" disabled={pending} className={ghost} onClick={() => setAsk('received')}>受領済みとして記録</button>
           </> : <>
-            <label className="text-[11px] text-[#84787D]">到着日<br /><input type="date" value={arrivedOn} min={shippedOn} max={today} onChange={e => setArrivedOn(e.target.value)} className={field} /></label>
-            <button type="button" disabled={pending || !arrivedOn || arrivedOn < shippedOn || arrivedOn > today} className={main} onClick={() => setAsk('request')}>到着を記録して確認を依頼</button>
+            <label className="text-[11px] text-[#84787D]">到着日<br /><input id="receipt-date" type="date" value={arrivedOn} min={shippedOn} max={today} onChange={e => setArrivedOn(e.target.value)} className={field} /></label>
+            <button type="button" disabled={pending || !hasIssuer || !rows.length || !arrivedOn || arrivedOn < shippedOn || arrivedOn > today} className={main} onClick={() => setAsk('request')}>到着を記録して確認を依頼</button>
           </>}
         </div>
       )}
       {!readOnly && received && <div className="flex justify-end"><button type="button" disabled={pending} className={main} onClick={repeat}>同じ内容で次の案件をつくる</button></div>}
 
       {ask && (
-        <div role="dialog" aria-modal="true" aria-label={{ request: '到着を記録して確認を依頼', received: '受領済みとして記録', cancel: '確認依頼を取り消す' }[ask]} className="fixed inset-0 z-[70] flex items-center justify-center bg-[#351E28]/40 p-4">
-          <div className="w-full max-w-[420px] rounded-[16px] border border-[#E2E1DA] bg-white p-4 shadow-[0_20px_50px_rgba(53,30,40,.12)]">
+        <WorkDialog title={{ request: '到着を記録して確認を依頼', received: '受領済みとして記録', cancel: '確認依頼を取り消す' }[ask]} closeLabel="確認画面を閉じる" close={() => setAsk(null)}>
+          <div className="ux-prompt">
             <p className="text-[15px] font-bold">{{ request: `到着日 ${ymd(arrivedOn)} で顧客へ確認を依頼しますか？`, received: '顧客から受領の連絡がありましたか？', cancel: '確認依頼を取り消しますか？' }[ask]}</p>
             <p className="mt-1 text-[12.5px] text-[#84787D]">{{ request: '確認ページのリンクをメールで送ります。', received: '納品書を顧客へ送り、案件完了になります。', cancel: '送ったリンクは使えなくなります。' }[ask]}</p>
-            <div className="mt-4 flex justify-end gap-2">
+            <div className="ux-actions">
               <button type="button" className={ghost} onClick={() => setAsk(null)}>やめる</button>
               {ask === 'request' && <button type="button" className={dark} onClick={request}>依頼する</button>}
               {ask === 'received' && <button type="button" className={dark} onClick={() => decide('received')}>記録する</button>}
               {ask === 'cancel' && <button type="button" className={danger} onClick={() => decide('cancel')}>取り消す</button>}
             </div>
           </div>
-        </div>
+        </WorkDialog>
       )}
     </section>
   )

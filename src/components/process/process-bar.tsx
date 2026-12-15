@@ -53,7 +53,7 @@ export function ProcessBar({ stage, selected, onSelect }: { stage: number; selec
         <li key={s.n} aria-current={s.n === current ? 'step' : undefined} data-past={s.n < current}>
           <button type="button" data-stage={s.n} aria-pressed={selected === s.n} onClick={() => onSelect?.(s.n)}>
             <span>{s.n}</span> {s.short}
-            <span className="sr-only">{s.n === current ? '現在の工程' : ''}{s.n === selected ? '・表示中' : ''}</span>
+            {s.n === current ? <small>現在</small> : s.n === selected ? <small>表示中</small> : null}
           </button>
         </li>
       ))}

@@ -9,6 +9,7 @@ import { ClientPortal } from '@/components/portal/client-portal'
 import { listInventory, listOutboundHistory } from '@/lib/actions/inventory'
 import { listShipmentRequests } from '@/lib/actions/shipment-requests'
 import { listInboundShipments } from '@/lib/actions/inbound'
+import { todayInJapan } from '@/lib/process/stages'
 import { portalMyDeals } from '@/lib/actions/portal-data'
 
 export default async function PortalHome() {
@@ -18,12 +19,13 @@ export default async function PortalHome() {
   } = await supabase.auth.getUser()
   if (!user) redirect('/portal/login')
 
-  const { data: profile } = await supabase
+  const { data: profile, error: profileError } = await supabase
     .from('profiles')
     .select('display_name, email, client_id')
     .eq('id', user.id)
     .single()
 
+  if (profileError) throw new Error('アカウント情報を取得できませんでした')
   const shell = {
     title: 'お客様ページ',
     loginPath: '/portal/login',
@@ -44,7 +46,7 @@ export default async function PortalHome() {
     )
   }
 
-  const [{ data: client }, inv, reqs, inb, out, deals] = await Promise.all([
+  const [{ data: client, error: clientError }, inv, reqs, inb, out, deals] = await Promise.all([
     supabase.from('clients').select('company_name, short_name').eq('id', profile.client_id).single(),
     listInventory(),
     listShipmentRequests(),
@@ -53,7 +55,7 @@ export default async function PortalHome() {
     portalMyDeals(),
   ])
 
-  if ([inv.error, reqs.error, inb.error, out.error].some(Boolean)) throw new Error('在庫と依頼を取得できませんでした')
+  if ([clientError, inv.error, reqs.error, inb.error, out.error].some(Boolean)) throw new Error('在庫と依頼を取得できませんでした')
 
   return (
     <PortalShell {...shell} wide>
@@ -61,7 +63,12 @@ export default async function PortalHome() {
         clientName={client?.short_name || client?.company_name || 'お客'}
         items={inv.items}
         requests={reqs.requests}
-        inbound={inb.shipments}
+        today={todayInJapan()}
+        inbound={inb.shipments.filter(s => s.client_id === profile.client_id && s.status === 'in_transit')
+          .map(({id,deal_id,shipment_no,tracking_number,eta_date,lines}) => ({
+            id, deal_id, shipment_no, tracking_number, eta_date,
+            lines:lines.map(({item_name,expected_quantity}) => ({item_name,expected_quantity})),
+          }))}
         outbound={out.txs}
         deals={deals}
       />

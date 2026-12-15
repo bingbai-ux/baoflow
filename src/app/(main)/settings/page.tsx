@@ -50,7 +50,7 @@ export default async function SettingsPage() {
       <div className="py-[18px]">
         <h1 className="font-display text-[24px] font-semibold text-[#351E28]">設定</h1>
         <p className="text-[12px] text-[#84787D] font-body mt-1">
-          見積計算のデフォルトとプロフィール情報を管理します。
+          見積の初期値とプロフィールを変更できます。請求書の振込先は「発行元の会社」で設定します。
         </p>
       </div>
 

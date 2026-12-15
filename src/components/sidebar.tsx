@@ -45,7 +45,8 @@ export function Sidebar() {
   const path = usePathname()
   const params = useSearchParams()
   const { drawer,setDrawer } = useUi()
-  const current = path === '/archive' ? '/deals' : '/' + path.split('/')[1]
+  const clientArea = path === '/master' && !['factories', 'staff', 'logistics'].includes(params.get('tab') || '')
+  const current = clientArea ? '/clients' : path === '/archive' ? '/deals' : '/' + path.split('/')[1]
   const title = current === '/' || current === '/deals' ? '案件管理' : current === '/settings' ? '設定' :
     ['/master','/clients'].includes(current) ? '取引先・工場' : '帳票・在庫'
   const groups: [string,Item[]][] = title === '案件管理'
@@ -54,6 +55,7 @@ export function Sidebar() {
     : title === '取引先・工場' ? [['',partners], ['登録・設定',setup]] : [['',library], ['案件',work.slice(0,4)]]
   const selected = (href: string) => {
     const [route, search] = href.split('?')
+    if (route === '/clients') return current === '/clients'
     if (route !== path) return false
     const query = new URLSearchParams(search)
     if (path === '/deals') {

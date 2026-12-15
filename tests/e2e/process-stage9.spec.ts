@@ -78,12 +78,33 @@ test('到着を記録 → 顧客が「受領しました」→ 案件完了。�
   expect(s.deals.find((d: { id: string }) => d.id === deal)).toMatchObject({ process_stage: 9, waiting_on: 'none' })
   await open(page)
   await expect(panel(page)).toContainText('案件完了')
+  const dates = page.getByRole('group',{name:'希望日と到着日'})
+  await expect(dates.locator('.arrival')).toContainText('到着日')
+  await expect(dates.locator('.arrival time')).toHaveAttribute('datetime',s.deal_receipts[0].arrived_on)
+  await expect(page.getByRole('region',{name:'次の対応'})).toContainText('対応完了')
   await expect(panel(page).getByRole('link', { name: '納品書を開く' })).toHaveAttribute('href', `/deals/${deal}/delivery-note`)
   expect((await page.request.get(`/deals/${deal}/delivery-note`)).status()).toBe(200)
   await shot(page, '91-receipt-done')
   await page.getByRole('button', { name: '通知を開く' }).click()
   await expect(page.getByText('検証用カフェ が「春夏の新商品」の受領を確認しました。案件完了です。')).toBeVisible()
   await page.keyboard.press('Escape')
+
+  // 別工程に戻っても、現在の日付と以前の製造計画を混同しない。
+  for (const [step, section] of [[10,'製造の予定'],[11,'発送の内容']] as const) {
+    await page.goto(`/deals/${deal}?step=${step}`)
+    const info=page.getByLabel(section,{exact:true})
+    await expect(info).toContainText('到着日')
+    await expect(info).toContainText(s.deal_receipts[0].arrived_on.replaceAll('-','/'))
+    await expect(info).not.toContainText('見込み')
+    if (step === 10) {
+      await page.getByText('製造時の計画を確認').click()
+      await expect(page.getByText(/製造計画での到着目安/)).toContainText(day(-5).replaceAll('-','/'))
+    } else {
+      await expect(page.getByText('顧客に届いたら到着日を記録します。',{exact:false})).toHaveCount(0)
+      await page.getByRole('link',{name:'検収を開く',exact:true}).click()
+      await expect(panel(page)).toContainText('案件完了')
+    }
+  }
 
   // リピート: 仕様と数量だけを引き継いだ新しい案件ができ、商品登録の画面が開く
   await panel(page).getByRole('button', { name: '同じ内容で次の案件をつくる' }).click()
@@ -112,6 +133,11 @@ test('取り消して依頼し直せる。電話での受領は営業が記録�
   await panel(page).getByLabel('到着日').fill(day(-2))
   const second = await ask(page)
   await expect(panel(page)).toContainText(`到着日 ${day(-2).replace(/-/g, '/')}`)
+  const dates = page.getByRole('group',{name:'希望日と到着日'})
+  await expect(dates.locator('.arrival time')).toHaveAttribute('datetime',day(-2))
+  await dates.getByText('日付の根拠').click()
+  await expect(dates).toContainText('受領確認中')
+  await expect(page.getByRole('region',{name:'次の対応'})).not.toContainText('対応完了')
   await gone.page.goto(second)
   await expect(gone.page.getByRole('button', { name: '受領しました' })).toBeVisible()
   expect(await gone.page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0)

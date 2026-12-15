@@ -127,7 +127,7 @@ export default async function FactoryHome({ searchParams }: { searchParams: Prom
                 <div key={order.id} className="py-3 border-b border-[#E2E1DA] last:border-b-0 text-[12.5px]">
                   <p className="font-bold">{order.order_no} · {order.snapshot.item_name || 'Product'}</p>
                   <p>{order.quantity.toLocaleString()} pcs · USD {Number(order.unit_price_usd).toFixed(4)} / pc · {order.status === 'ordered' ? 'Ordered / 已下单' : 'Cancelled / 已取消'}</p>
-                  {order.expected_delivery_date && <p className="text-[11px] text-[#84787D]">Expected delivery / 预计交货: {fmt(order.expected_delivery_date)}</p>}
+                  {order.expected_delivery_date && <p className="text-[11px] text-[#84787D]">Requested delivery / 客户希望交货日期　{fmt(order.expected_delivery_date)}</p>}
                   {order.status==='ordered'?<Link href={`/factory/orders/${order.id}`} className="min-h-11 inline-flex items-center underline">确认订单条件、收款和生产 →</Link>:<p>订单已取消。如需新订单，请联系 BAO。</p>}
                 </div>
               }))}/>}

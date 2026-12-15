@@ -5,6 +5,7 @@ import { useSearchParams, useRouter } from 'next/navigation'
 import { useEffect, useState, useTransition, type ReactNode } from 'react'
 import { Truck, Warehouse, ArrowUpRight, CheckCheck, ChevronRight, CircleAlert, Clock3, Inbox, Layers, PanelRight, Plus, Search, UserRoundCheck } from 'lucide-react'
 import { formatJPY, formatDate } from '@/lib/utils/format'
+import { dateText, deliveryOutlook, needsScheduleReview, type DeliveryOutlook } from '@/lib/process/delivery'
 import { PARTY } from '@/lib/process/work'
 import { daysLeft, PROCESS_STAGES, stageLabel } from '@/lib/process/stages'
 import type { CaseListRow } from '@/lib/process/cases'
@@ -14,10 +15,10 @@ import { ArchiveDealModal } from './archive-deal-modal'
 const scopes = [
   ['active','進行中',Inbox], ['todo','自分の要対応',UserRoundCheck], ['all','すべて',Layers], ['done','完了',CheckCheck],
   ['late','納期超過',CircleAlert], ['soon','7日以内の納期',Clock3], ['client','顧客待ち',Clock3], ['factory','工場待ち',Clock3],
-  ['carrier','配送確認',Truck], ['warehouse','倉庫入庫',Warehouse],
+  ['carrier','配送確認',Truck], ['warehouse','倉庫入庫',Warehouse], ['risk','日程要確認',CircleAlert],
 ] as const
 type Scope = typeof scopes[number][0]
-const shortNames = { active:'進行中',todo:'自分',late:'超過',soon:'7日以内',done:'完了',all:'すべて',client:'顧客待ち',factory:'工場待ち',carrier:'配送',warehouse:'倉庫' }
+const shortNames = { active:'進行中',todo:'自分',late:'超過',soon:'7日以内',done:'完了',all:'すべて',client:'顧客待ち',factory:'工場待ち',carrier:'配送',warehouse:'倉庫',risk:'日程要確認' }
 const sorts = [['due','納期順','納期が近い順'], ['stage','工程順','工程番号順'], ['updated','更新順','更新が新しい順']]
 function money(r: CaseListRow) {
   if (r.invoice) return r.invoice.total == null ? '請求額不明' : formatJPY(r.invoice.total)
@@ -58,7 +59,7 @@ export function CaseList({ rows, selfId, today, home = false, children }: {
       else window.history.pushState(null, '', link)
     })
   }
-  function matches(r: CaseListRow, key: Scope) {
+  function matches(r: CaseListRow & { arrival: DeliveryOutlook }, key: Scope) {
     if (key === 'all') return true
     if (key === 'done') return r.complete
     // 顧客への一部納品後も別便の倉庫入庫が残ることがある。
@@ -66,6 +67,7 @@ export function CaseList({ rows, selfId, today, home = false, children }: {
     if (r.complete) return false
     switch(key) {
       case 'active': return true
+      case 'risk': return needsScheduleReview(r.arrival)
       case 'todo': return r.sales_user_id === selfId && r.action.party === 'us'
       case 'late': return daysLeft(r.desired_delivery_date,today).tone === 'over'
       case 'soon': return daysLeft(r.desired_delivery_date,today).tone === 'soon'
@@ -77,7 +79,7 @@ export function CaseList({ rows, selfId, today, home = false, children }: {
     if (status && r.simple_status !== status || stage && r.stage !== stage) return false
     if (client === '__none__' ? !!r.client_name_text : client && r.client_name_text !== client) return false
     return !q || [r.deal_name,r.deal_code,r.client_name_text,r.brand_text,r.owner].some(v => v?.toLocaleLowerCase().includes(q.toLocaleLowerCase()))
-  })
+  }).map(r => ({ ...r, arrival:deliveryOutlook(r.delivery, r.desired_delivery_date, today) }))
   const filtered = base.filter(r => matches(r, scope)).sort((a,b) => {
     const due = (a.desired_delivery_date || '9999').localeCompare(b.desired_delivery_date || '9999')
     const updated = (b.last_activity_at || '').localeCompare(a.last_activity_at || '')
@@ -100,8 +102,13 @@ export function CaseList({ rows, selfId, today, home = false, children }: {
     } catch { /* 古いスクロール位置のみ破棄 */ }
   }, [from])
   const href = (r: CaseListRow) => '/deals/' + r.id + '?step=' + r.action.step + '&from=' + encodeURIComponent(from)
+  const arrival = preview?.arrival
   const reset = () => { update({ q:'',client:'',stage:'',status:'',scope:'' }) }
   const tabs = home ? ['active','todo','late','soon'] : ['active','todo','all','done']
+  const views = scopes
+    .filter(([key]) => tabs.includes(key) || key === scope || key === 'risk')
+    .map(([key,label,Icon]) => ({ key, label, Icon, count:base.filter(r => matches(r,key)).length }))
+    .filter(view => view.key !== 'risk' || scope === 'risk' || view.count > 0)
   const narrowed = !!(q || client || stage || status)
   const title = home ? '今日の仕事' : stage ? stageLabel(stage) : '案件'
   const total = filtered.reduce((sum,r) => sum + r.amount.total,0)
@@ -113,10 +120,12 @@ export function CaseList({ rows, selfId, today, home = false, children }: {
       {home && <time dateTime={today}>{new Date(today + 'T00:00:00+09:00').toLocaleDateString('ja-JP',{timeZone:'Asia/Tokyo',month:'long',day:'numeric',weekday:'short'})}</time>}
       <Link className="work-primary" href="/deals/new"><Plus size={16}/><span>新規プロジェクトをつくる</span><span className="compact-new">新規案件</span></Link>
     </div>
-    <nav className="case-views" aria-label="案件の絞り込み">
-      {scopes.filter(([key]) => tabs.includes(key) || key === scope).map(([key,label,Icon]) =>
-        <button key={key} type="button" disabled={controlsBusy} aria-label={label + ' ' + base.filter(r => matches(r,key)).length + '件'} aria-pressed={scope === key} onClick={() => update({scope:key,status:''})}>
-          <Icon size={home ? 19 : 15}/><span data-short={shortNames[key]}>{label}</span><small>{base.filter(r => matches(r,key)).length}</small>
+    <p className="case-start">{scope === 'risk' ? '希望納期に間に合わない見込みか、以前の予定を過ぎた案件です。概要で日程の根拠を確認してください。'
+      : home ? '担当と納期を確認し、「次の対応」から作業を始めます。' : '案件名で詳細を開けます。概要では、次の担当と到着日の根拠を確認できます。'}</p>
+    <nav className="case-views"  aria-label="案件の絞り込み">
+      {views.map(({key,label,Icon,count}) =>
+        <button key={key} data-scope={key} type="button" disabled={controlsBusy} aria-label={label + ' ' + count + '件'} aria-pressed={scope === key} onClick={() => update({scope:key,status:''})}>
+          <Icon size={home ? 19 : 15}/><span data-short={shortNames[key]}>{label}</span><small>{count}</small>
         </button>)}
     </nav>
     <form method="get" action={path} aria-busy={controlsBusy} className="case-tools" onSubmit={e => {
@@ -143,10 +152,11 @@ export function CaseList({ rows, selfId, today, home = false, children }: {
     </form>
     <div className="case-table" aria-busy={changing} role="table" aria-label="案件一覧">
       <div role="row" className="case-line case-columns">
-        {['案件名・番号','取引先','工程','次の対応','希望納期','担当','概要'].map(t => <span key={t} role="columnheader">{t}</span>)}
+        {['案件名・番号','取引先','工程','次の対応','希望納期 / 到着','運営担当','概要'].map(t => <span key={t} role="columnheader">{t}</span>)}
       </div>
       {filtered.map(r => {
         const left = daysLeft(r.desired_delivery_date,today,r.complete)
+        const eta = r.arrival
         return <div role="row" key={r.id} className="case-line" data-active={preview?.id === r.id}>
           <div role="cell"><Link id={'case-' + r.id} href={href(r)} onClick={() => remember(r.id)} title={r.deal_name || r.deal_code}>
             <span>{r.deal_name || '案件名未設定'}</span><small>{r.deal_code}</small></Link></div>
@@ -157,7 +167,12 @@ export function CaseList({ rows, selfId, today, home = false, children }: {
                 <b data-party="warehouse">倉庫</b>入庫予定 {r.inbound.pending}件を確認<ChevronRight size={14}/></Link>
             : <Link title={r.action.reason} href={href(r)} onClick={() => remember(r.id)}>
                 {!r.complete && <b data-party={r.action.party}>{PARTY[r.action.party]}</b>}{r.action.label}<ChevronRight size={14}/></Link>}</div>
-          <div role="cell" data-tone={left.tone}><span>{left.text}</span>{r.desired_delivery_date && <small>{formatDate(r.desired_delivery_date)}</small>}</div>
+          <div role="cell" data-tone={left.tone} title={eta.basis}>
+            <span>{left.text}</span>{r.desired_delivery_date && <small>{formatDate(r.desired_delivery_date)}</small>}
+            {eta.date && <small className="case-eta" data-risk={eta.kind === 'stale' || (eta.difference ?? 0) < 0}>{eta.kind==='actual'?'到着':eta.kind==='stale'?'要確認':eta.excludesInspection?'検査前':'着見込'} <time dateTime={eta.date}>{dateText(eta.date).slice(5)}</time>
+              {eta.kind === 'estimate' && eta.difference != null && eta.difference < 0 && <span>{-eta.difference}日遅れの見込</span>}
+            </small>}
+          </div>
           <div role="cell" title={r.owner || '未設定'}>{r.owner || '—'}</div>
           <div role="cell"><button type="button" disabled={!ready} aria-label={(r.deal_name || r.deal_code) + 'の概要'} title="概要" onClick={() => update({selected:r.id})}><PanelRight size={16}/></button></div>
         </div>
@@ -179,7 +194,12 @@ export function CaseList({ rows, selfId, today, home = false, children }: {
           ['次の担当',PARTY[preview.action.party]],['希望納期',preview.desired_delivery_date ? formatDate(preview.desired_delivery_date) : '未設定'],
           [preview.invoice ? '請求額（税込）' : '採用額（税込）',money(preview)],
         ].map(([label,value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
-        <strong>{preview.action.label}</strong><p>{preview.action.reason}</p>
+        {arrival && <div className="preview-arrival">
+          <strong>{arrival.title}　{arrival.date ? dateText(arrival.date) : '未登録'} {arrival.excludesInspection && '（検査日数を除く）'}{arrival.comparison}</strong>
+          <p>{arrival.basis}</p>
+        </div>}
+        {preview.partner && <p><b>{PARTY[preview.action.party]}</b>　{preview.partner}</p>}
+        <strong>{preview.partner && '運営の確認　'}{preview.action.label}</strong><p>{preview.action.reason}</p>
         <Link href={href(preview)} onClick={() => remember(preview.id)} className="work-primary">作業画面を開く<ArrowUpRight size={16}/></Link>
         {preview.inbound.pending > 0 && <Link href={'/inventory?tab=inbound&forDeal=' + preview.id}>入庫予定 {preview.inbound.pending}件を確認</Link>}
         <button onClick={() => setArchiveTarget(preview)}>アーカイブ・復元可能</button>

@@ -1,4 +1,5 @@
-import { loadCases } from '@/lib/process/cases'
+import { readPages } from '@/lib/supabase/read-pages'
+import { loadClientActivity } from '@/lib/process/cases'
 import { createClient } from '@/lib/supabase/server'
 import { redirect } from 'next/navigation'
 import { ClientDirectory, type DirectoryClient } from '@/components/process/client-directory'
@@ -9,23 +10,32 @@ export default async function ClientsPage() {
   const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) redirect('/login')
-  const [clients, contacts, brands, deals] = await Promise.all([
-    supabase.from('clients').select('id, company_name, short_name, industry, address, created_at').order('company_name'),
-    supabase.from('client_contacts').select('client_id, name, is_primary').order('is_primary', { ascending: false }).order('created_at'),
-    supabase.from('brands').select('client_id, name').order('name'),
-    loadCases(supabase, { includeArchive: true }),
+  const [clients, contacts, brands, activity] = await Promise.all([
+    readPages((from, to) => supabase.from('clients')
+      .select('id,company_name,short_name,industry,address', {count:'exact'}).order('company_name').order('id').range(from,to)),
+    readPages((from, to) => supabase.from('client_contacts')
+      .select('id,client_id,name', {count:'exact'}).order('is_primary',{ascending:false}).order('created_at').order('id').range(from,to)),
+    readPages((from, to) => supabase.from('brands')
+      .select('id,client_id,name', {count:'exact'}).order('name').order('id').range(from,to)),
+    loadClientActivity(supabase),
   ])
-  if (clients.error || contacts.error || brands.error) throw new Error('Clients could not be loaded')
-  const rows: DirectoryClient[] = (clients.data || []).map(c => {
-    const ds = deals.filter(d => d.client_id === c.id)
-    return {
-      id: c.id, name: c.company_name, shortName: c.short_name, industry: c.industry, address: c.address,
-      contacts: (contacts.data || []).filter(x => x.client_id === c.id).map(x => x.name),
-      brands: (brands.data || []).filter(x => x.client_id === c.id).map(x => x.name),
-      dealCount: ds.length,
-      activeCount: ds.filter(d => !d.archived_at && !d.complete).length,
-      lastDealAt: ds.reduce<string | null>((m, d) => !m || d.created_at > m ? d.created_at : m, null),
+  if (clients.error || contacts.error || brands.error) throw new Error('取引先・担当者・ブランドを取得できませんでした')
+  function byClient(rows: {client_id: string; name: string}[]) {
+    const groups = new Map<string,string[]>()
+    for (const row of rows) {
+      const list = groups.get(row.client_id) || []
+      list.push(row.name)
+      groups.set(row.client_id,list)
     }
-  })
+    return groups
+  }
+  const contactsById = byClient(contacts.rows)
+  const brandsById = byClient(brands.rows)
+  const rows: DirectoryClient[] = clients.rows.map(c => ({
+    id: c.id, name: c.company_name, shortName: c.short_name, industry: c.industry, address: c.address,
+    contacts: contactsById.get(c.id) || [],
+    brands: brandsById.get(c.id) || [],
+    ...(activity.get(c.id) ?? {dealCount:0,activeCount:0,lastDealAt:null}),
+  }))
   return <ClientDirectory clients={rows} />
 }

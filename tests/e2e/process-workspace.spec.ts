@@ -1,28 +1,7 @@
-import { test, expect, type Page } from '@playwright/test'
+import { test, expect } from '@playwright/test'
+import { prepareProcess, deal, fixture, clientId, state, post, fits } from './process-fixture'
 
-const deal = '33333333-3333-4333-8333-333333333333'
-const fixture = 'http://127.0.0.1:55440'
-const userId = '11111111-1111-4111-8111-111111111111'
-const clientId = '22222222-2222-4222-8222-222222222222'
-const jwt = [{ alg: 'HS256', typ: 'JWT' }, { sub: userId, exp: 4102444800, iat: 1700000000, role: 'authenticated' }, 'fixture']
-  .map(x => typeof x === 'string' ? x : Buffer.from(JSON.stringify(x)).toString('base64url')).join('.')
-test.beforeEach(async ({ context, request }) => {
-  await context.route('**/*', route => ['127.0.0.1', 'localhost'].includes(new URL(route.request().url()).hostname) ? route.continue() : route.abort())
-  await request.post(fixture + '/__reset')
-  const session = { access_token: jwt, refresh_token: 'local-fixture-refresh', expires_at: 4102444800, expires_in: 3600, token_type: 'bearer', user: { id: userId, role: 'authenticated', email: 'local@example.test' } }
-  // ローカルのNextは役割間リダイレクトでlocalhostも使用する。
-  await context.addCookies(['127.0.0.1','localhost'].map(domain => ({ name: 'sb-127-auth-token', value: 'base64-' + Buffer.from(JSON.stringify(session)).toString('base64url'), domain, path: '/' })))
-})
-const state = async (request: import('@playwright/test').APIRequestContext) => await (await request.get(fixture + '/__state')).json()
-const post = (request: import('@playwright/test').APIRequestContext, table: string, data: object) => request.post(`${fixture}/rest/v1/${table}`, { data })
-
-async function fits(page:Page) {
-  const widths = await page.evaluate(() => {
-    const container = document.querySelector('#main-content, #portal-content') ?? document.documentElement
-    return [document.documentElement.scrollWidth - innerWidth, container.scrollWidth - container.clientWidth]
-  })
-  expect(widths).toEqual([0,0])
-}
+test.beforeEach(prepareProcess)
 
 test('案件の検索・概要・戻るをスマホで操作し、工程を眺めても進捗は変わらない', async ({ page,request }) => {
   await page.setViewportSize({width:390,height:844})

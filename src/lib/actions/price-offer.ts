@@ -21,7 +21,7 @@ const jstDay = (d: Date) => d.toLocaleDateString('sv-SE', { timeZone: 'Asia/Toky
 export interface OfferRow {
   id: string; round: number; status: 'sent' | 'approved' | 'returned' | 'cancelled'
   snapshot: OfferSnapshot; contactName: string | null; contactEmail: string | null
-  sendStatus: 'accepted' | 'rejected' | 'unknown' | null; sentAt: string | null
+  sendStatus: 'accepted' | 'rejected' | 'unknown' | null; sentAt: string | null; expired?: boolean
   decidedAt: string | null; decidedVia: 'link' | 'staff' | null; choices: string[] | null; returnComment: string | null; createdAt: string
 }
 export interface PriceLineInput { quote_id: string; factory_unit_price_usd: number; fees_usd: number; freight_usd: number; selling_price_jpy: number }
@@ -29,12 +29,12 @@ export interface PriceLineInput { quote_id: string; factory_unit_price_usd: numb
 export async function listPriceOffers(dealId: string): Promise<OfferRow[]> {
   const supabase = await createClient()
   const { data, error } = await supabase.from('price_offers')
-    .select('id, round, status, snapshot, contact_name, contact_email, send_status, sent_at, decided_at, decided_via, choices, return_comment, created_at')
+    .select('id, round, status, snapshot, contact_name, contact_email, send_status, sent_at, expires_at, decided_at, decided_via, choices, return_comment, created_at')
     .eq('deal_id', dealId).order('round', { ascending: false }).limit(50)
   if (error) throw new Error('Price offers could not be loaded')
   return (data || []).map(r => ({
     id: r.id, round: r.round, status: r.status, snapshot: r.snapshot as OfferSnapshot, contactName: r.contact_name, contactEmail: r.contact_email,
-    sendStatus: r.send_status, sentAt: r.sent_at, decidedAt: r.decided_at, decidedVia: r.decided_via, choices: (r.choices as string[] | null) || null, returnComment: r.return_comment, createdAt: r.created_at,
+    sendStatus: r.send_status, sentAt: r.sent_at, expired: r.status === 'sent' && Date.parse(r.expires_at) <= Date.now(), decidedAt: r.decided_at, decidedVia: r.decided_via, choices: (r.choices as string[] | null) || null, returnComment: r.return_comment, createdAt: r.created_at,
   }))
 }
 

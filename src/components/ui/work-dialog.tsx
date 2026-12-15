@@ -2,8 +2,8 @@
 
 import { useLayoutEffect, useRef, type ReactNode } from 'react'
 
-export function WorkDialog({ title, close, children, side = false }: {
-  title: string; close: () => void; children: ReactNode; side?: boolean
+export function WorkDialog({ title, close, children, side = false, closeLabel, busy = false }: {
+  title: string; close: () => void; children: ReactNode; side?: boolean; closeLabel?: string; busy?: boolean
 }) {
   const ref = useRef<HTMLDialogElement>(null)
   useLayoutEffect(() => {
@@ -12,10 +12,10 @@ export function WorkDialog({ title, close, children, side = false }: {
     return () => dialog.close()
   }, [])
   return <dialog ref={ref} aria-label={title} className="work-dialog" data-side={side}
-    onCancel={e => { e.preventDefault(); close() }}
-    onClick={e => { if (e.target === ref.current) close() }}>
+    onCancel={e => { e.preventDefault(); if (!busy) close() }}
+    onClick={e => { if (!busy && e.target === ref.current) close() }}>
     <div>
-      <header><h2>{title}</h2><button type="button" aria-label={title + 'を閉じる'} onClick={close}>×</button></header>
+      <header><h2>{title}</h2><button type="button" disabled={busy} aria-label={closeLabel || title + 'を閉じる'} onClick={close}>×</button></header>
       {children}
     </div>
   </dialog>

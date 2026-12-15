@@ -22,6 +22,8 @@ function harness(kind: 'creator' | 'receiver', props: Record<string, unknown>, o
     if (name === 'lucide-react') return {Copy:'icon',KeyRound:'icon',X:'icon'}
     if (name === 'next/navigation') return {useRouter: () => ({push:(route: string)=>routes.push(route),refresh:()=>{}})}
     if (name.includes('utils/account-invites')) return helpers
+    // Keep the invitation contents in this shallow tree. The real dialog is exercised in Playwright.
+    if (name === '@/components/ui/work-dialog') return {WorkDialog:'dialog'}
     if (name.includes('ui-store')) return {useUi: () => ({toast: () => {}})}
     if (name.includes('actions/account-invites')) return {
       findAccountInvitation:async(input: any)=>{calls.push({kind:'lookup',input}); return options.lookupError ? {token:null,error:'一致する有効な招待がありません'} : {token:'nonsecret-synthetic-fixture',error:null}},
@@ -123,8 +125,8 @@ test('existing invitation retrieval and copy revalidate without generating; fail
     if (!lookupError) {
       button(h.render(),'コピー').props.onClick();await h.flush()
       assert.deepEqual(h.calls.map(c=>c.kind),['lookup','lookup','copy'])
-      find(h.render(),e=>e.type==='button'&&e.props['aria-label']==='招待画面を閉じる').props.onClick()
-      assert.ok(!elements(h.render()).some(e=>e.props?.role==='dialog'))
+      find(h.render(),e=>e.type==='dialog'&&e.props.closeLabel==='招待画面を閉じる').props.close()
+      assert.ok(!elements(h.render()).some(e=>e.type==='dialog'||e.props?.role==='dialog'||e.props?.readOnly))
     } else assert.ok(!elements(h.render()).some(e=>e.type==='input'&&e.props.readOnly))
   }
 })

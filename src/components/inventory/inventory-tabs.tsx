@@ -66,6 +66,13 @@ export function InventoryTabs({
     <div>
       <header className="pt-4">
         <h1 className="font-display text-[21px] font-extrabold">在庫・入出庫</h1>
+        <p className="ux-page-hint">{{
+          stock:'取引先と商品を選び、預かっている在庫と出荷できる数量を確認します。',
+          inbound:'届いた箱数と商品ごとの数量を照合し、実際に受け入れた分を記録します。',
+          requests:'依頼ごとに出荷先と数量を確認し、発送した分を記録します。',
+          shipping:'発送日・届け先・追跡番号から、出荷した内容を確認します。',
+          fees:'取引先と対象期間を選び、保管料の明細を確認してから請求書を発行します。',
+        }[tab]}</p>
 
       </header>
       <SectionNavigation label="在庫管理の表示" items={TABS} value={tab} onChange={setTab} />

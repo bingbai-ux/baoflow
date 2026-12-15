@@ -14,7 +14,7 @@ export default async function AiSettingsPage() {
   return (
     <div className="mx-auto max-w-[720px] space-y-4 py-4">
       <Link href="/settings" className="inline-flex min-h-[44px] items-center text-[12.5px] text-[#84787D] no-underline hover:text-[#351E28]">← 設定にもどる</Link>
-      <div><h1 className="text-[21px] font-extrabold">AIの使い分け</h1></div>
+      <div><h1 className="text-[21px] font-extrabold">AIの使い分け</h1><p className="ux-page-hint">返信の下書きとカタログの読み取りに使うモデルを選び、設定を保存します。</p></div>
       <AiSettingsForm models={await getAiModels()} aiReady={aiReady()} />
     </div>
   )

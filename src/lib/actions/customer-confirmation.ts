@@ -4,6 +4,7 @@
 
 import { headers } from 'next/headers'
 import { revalidatePath } from 'next/cache'
+import { readPages } from '@/lib/supabase/read-pages'
 import { createClient } from '@/lib/supabase/server'
 import { requireSalesAccess } from './deal-access'
 import { defaultIssuerName } from './issuer-companies'
@@ -17,26 +18,43 @@ const TOKEN = /^[0-9a-f]{64}$/
 const esc = (s: string) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')
 const today = () => new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Tokyo' })
 
-export interface ConfirmationState {
+export interface ConfirmationEvent {
+  id: string; createdAt: string; expired: boolean
   status: 'none' | 'pending' | 'confirmed' | 'cancelled'
   via: 'link' | 'staff' | null
   contactName: string | null; contactEmail: string | null
   sendStatus: 'accepted' | 'rejected' | 'unknown' | null
   sentAt: string | null; confirmedAt: string | null
+}
+export interface ConfirmationState extends Omit<ConfirmationEvent, 'id' | 'createdAt'> {
+  history: ConfirmationEvent[]
   everConfirmed: boolean // 一度でも確認が取れていれば、あとで商品を直しても工場への依頼に進める
 }
 
 export async function getConfirmationState(dealId: string): Promise<ConfirmationState> {
   const supabase = await createClient()
-  const { data, error } = await supabase.from('customer_confirmations').select('status, confirmed_via, contact_name, contact_email, send_status, sent_at, confirmed_at')
-    .eq('deal_id', dealId).order('created_at', { ascending: false }).limit(20)
+  // 既に確認済みの案件は、新しい依頼を取り消した後も工場依頼に進める。
+  // 過去の履歴にトークンや確認時のIP、添付書類を含めない。
+  const { rows, error } = await readPages<{
+    id: string; created_at: string; expires_at: string; status: ConfirmationState['status']; confirmed_via: ConfirmationState['via']
+    contact_name: string | null; contact_email: string | null; send_status: ConfirmationState['sendStatus']
+    sent_at: string | null; confirmed_at: string | null
+  }>((from, to) => supabase.from('customer_confirmations')
+    .select('id, created_at, expires_at, status, confirmed_via, contact_name, contact_email, send_status, sent_at, confirmed_at', { count: 'exact' })
+    .eq('deal_id', dealId).order('created_at', { ascending: false }).order('id').range(from, to))
   if (error) throw new Error('Customer confirmation could not be loaded')
-  const rows = (data || []).filter(r => r.status !== 'cancelled') // 取り消した依頼は状態に数えない
-  const latest = rows[0]
+  const history = rows.map(r => ({
+    id: r.id, createdAt: r.created_at, status: r.status, via: r.confirmed_via,
+    expired: r.status === 'pending' && Date.parse(r.expires_at) <= Date.now(),
+    contactName: r.contact_name, contactEmail: r.contact_email, sendStatus: r.send_status,
+    sentAt: r.sent_at, confirmedAt: r.confirmed_at,
+  }))
+  const latest = history.find(r => r.status !== 'cancelled')
   return {
-    status: (latest?.status as ConfirmationState['status']) || 'none', via: (latest?.confirmed_via as ConfirmationState['via']) || null,
-    contactName: latest?.contact_name || null, contactEmail: latest?.contact_email || null, sendStatus: (latest?.send_status as ConfirmationState['sendStatus']) || null,
-    sentAt: latest?.sent_at || null, confirmedAt: latest?.confirmed_at || null, everConfirmed: rows.some(r => r.status === 'confirmed'),
+    status: latest?.status || 'none', via: latest?.via || null, expired: !!latest?.expired,
+    contactName: latest?.contactName || null, contactEmail: latest?.contactEmail || null, sendStatus: latest?.sendStatus || null,
+    sentAt: latest?.sentAt || null, confirmedAt: latest?.confirmedAt || null, everConfirmed: history.some(r => r.status === 'confirmed'),
+    history,
   }
 }
 

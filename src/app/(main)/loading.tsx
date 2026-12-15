@@ -1,3 +1,18 @@
+'use client'
+
+import { usePathname } from 'next/navigation'
+
 export default function Loading() {
-  return <p role="status" aria-live="polite" className="my-6 rounded-card border border-[#E2E1DA] bg-white p-6 text-[14px] text-[#84787D]">画面を読み込んでいます…</p>
+  const path = usePathname()
+  const target = path.startsWith('/clients') ? '取引先の情報'
+    : path === '/' || path === '/deals' ? '案件と次の対応'
+    : path === '/deals/new' ? '取引先と登録項目'
+    : path.startsWith('/deals/') ? '案件の進み具合と記録'
+    : path.startsWith('/master') ? '登録情報'
+    : path.startsWith('/inventory') ? '在庫と入出庫の記録'
+    : path.startsWith('/docs') ? '帳票の履歴' : '画面'
+  return <div role="status" className="ux-busy" aria-live="polite">
+    <p>{target}を読み込んでいます…</p>
+    <div aria-hidden="true"><span/><span/><span/></div>
+  </div>
 }

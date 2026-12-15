@@ -2,10 +2,11 @@
 
 import { useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
-import { Search, Plus, X } from 'lucide-react'
+import { Search, Plus } from 'lucide-react'
+import { WorkDialog } from '@/components/ui/work-dialog'
 import type { Client, Factory, Profile } from '@/lib/types'
 import { formatJPY } from '@/lib/utils/format'
-import { ClientDetail } from './client-detail'
+import Link from 'next/link'
 import { FactoryDetail } from './factory-detail'
 import { StaffDetail } from './staff-detail'
 import { PartnerDetail } from './partner-detail'
@@ -13,10 +14,11 @@ import { InviteButton } from './invite-button'
 import { createClientRecord } from '@/lib/actions/clients'
 import { createFactoryRecord } from '@/lib/actions/factories'
 import { createPartnerRecord, type LogisticsPartner } from '@/lib/actions/logistics-partners'
-import type { ClientRollup, FactoryRollup, StaffRollup } from '@/lib/actions/master-types'
+import type { FactoryRollup, StaffRollup } from '@/lib/actions/master-types'
 
 interface ClientWithTotal extends Client {
   approved_total_jpy: number
+  missing_amounts: number
   in_progress_count: number
 }
 
@@ -36,7 +38,6 @@ interface Props {
   factories: FactoryWithStats[]
   staff: StaffWithStats[]
   partners: LogisticsPartner[]
-  selectedClient?: { client: Client; rollup: ClientRollup } | null
   selectedFactory?: { factory: Factory; rollup: FactoryRollup } | null
   selectedStaff?: { staff: Profile; rollup: StaffRollup } | null
   selectedPartner?: LogisticsPartner | null
@@ -53,13 +54,12 @@ export function MasterTabs({
   factories,
   staff,
   partners,
-  selectedClient,
   selectedFactory,
   selectedStaff,
   selectedPartner,
 }: Props) {
   const router = useRouter()
-  const hasSelection=Boolean(selectedClient||selectedFactory||selectedStaff||selectedPartner)
+  const hasSelection=Boolean(selectedFactory||selectedStaff||selectedPartner)
   const [search, setSearch] = useState('')
   const [showNew, setShowNew] = useState(false)
 
@@ -88,14 +88,13 @@ export function MasterTabs({
     router.push(`/master?tab=${next}`)
   }
 
-  const selectClient = (id: string) => router.push(`/master?tab=clients&id=${id}`)
   const selectFactory = (id: string) => router.push(`/master?tab=factories&id=${id}`)
   const selectStaff = (id: string) => router.push(`/master?tab=staff&id=${id}`)
   const selectPartner = (id: string) => router.push(`/master?tab=logistics&id=${id}`)
 
   const newButtonLabel =
     tab === 'clients'
-      ? '新規クライアント'
+      ? '取引先を登録'
       : tab === 'factories'
         ? '新規工場'
         : tab === 'logistics'
@@ -106,15 +105,15 @@ export function MasterTabs({
     <div className="bg-white border border-[rgba(53,30,40,0.06)] rounded-[16px] overflow-hidden">
       {/* Toolbar */}
       <div className="flex flex-wrap items-center gap-3 px-3.5 py-2 border-b border-[rgba(53,30,40,0.06)]">
-        <div className="flex flex-wrap items-center gap-0">
+        <div className="master-nav flex flex-wrap items-center gap-0" role="group" aria-label="登録する相手を選ぶ">
           <TabButton active={tab === 'clients'} onClick={() => switchTab('clients')}>
-            クライアント <span className="text-[10px] text-[#84787D] ml-1 tabular-nums">{clients.length}</span>
+            取引先 <span className="text-[10px] text-[#84787D] ml-1 tabular-nums">{clients.length}</span>
           </TabButton>
           <TabButton active={tab === 'factories'} onClick={() => switchTab('factories')}>
             工場 <span className="text-[10px] text-[#84787D] ml-1 tabular-nums">{factories.length}</span>
           </TabButton>
           <TabButton active={tab === 'staff'} onClick={() => switchTab('staff')}>
-            担当者 <span className="text-[10px] text-[#84787D] ml-1 tabular-nums">{staff.length}</span>
+            社内担当 <span className="text-[10px] text-[#84787D] ml-1 tabular-nums">{staff.length}</span>
           </TabButton>
           <TabButton active={tab === 'logistics'} onClick={() => switchTab('logistics')}>
             物流 <span className="text-[10px] text-[#84787D] ml-1 tabular-nums">{partners.length}</span>
@@ -123,7 +122,7 @@ export function MasterTabs({
         <div className="relative flex-1 min-w-[180px] max-w-xs">
           <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3 h-3 text-[#84787D]" />
           <input
-            type="text"
+            type="search"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             aria-label="アカウント名で検索"
@@ -131,7 +130,7 @@ export function MasterTabs({
             className="w-full min-h-[44px] pl-7 pr-2 py-1 text-[11px] font-body bg-[#FBFAF6] border border-[rgba(53,30,40,0.08)] rounded-[8px] focus:outline-none focus:border-[#351E28]"
           />
         </div>
-        {/* Sprint 8-5: 招待リンク生成ボタン (clients/factories タブのみ、staff タブでは非表示) */}
+        {/* 新規取引先などの登録用。既存の会社へのログイン招待は各詳細で行う。 */}
         {tab === 'clients' && <InviteButton kind="client" />}
         {tab === 'factories' && <InviteButton kind="factory" />}
         {tab === 'logistics' && (
@@ -151,32 +150,26 @@ export function MasterTabs({
       </div>
 
       {/* Split pane */}
-      <div className="grid grid-cols-1 md:grid-cols-[260px_1fr] md:divide-x divide-[rgba(53,30,40,0.06)]" style={{ minHeight: 'calc(100vh - 220px)' }}>
+      <div className={tab === 'clients' ? 'client-index' : 'grid grid-cols-1 md:grid-cols-[260px_minmax(0,1fr)] md:divide-x divide-[rgba(53,30,40,0.06)]'} style={{ minHeight: 'calc(100vh - 220px)' }}>
         {/* Left list */}
         <div className={`${hasSelection?'hidden md:block':''} overflow-y-auto md:max-h-[calc(100vh-220px)]`}>
           {tab === 'clients' &&
             (filteredClients.length === 0 ? (
-              <p className="text-[11px] text-[#84787D] p-4 text-center">該当なし</p>
+              <p className="text-[11px] text-[#84787D] p-4 text-center">{search ? <>該当なし　<button type="button" className="underline" onClick={() => setSearch('')}>検索を解除</button></> : 'まだ登録がありません'}</p>
             ) : (
               <ul>
                 {filteredClients.map((c) => (
                   <li key={c.id}>
-                    <button
-                      type="button"
-                      onClick={() => selectClient(c.id)}
-                      className={`w-full text-left px-3 py-2 border-b border-[rgba(53,30,40,0.04)] hover:bg-[#FBFAF6] ${
-                        selectedClient?.client.id === c.id ? 'bg-[#EFEFEA]' : ''
-                      }`}
-                    >
+                    <Link href={`/clients/${c.id}`} className="client-index-row">
                       <div className="text-[12px] font-display font-semibold text-[#351E28] truncate">
                         {c.short_name || c.company_name}
                       </div>
                       <div className="text-[10px] text-[#84787D] mt-0.5 truncate">{c.industry || '業種未設定'}</div>
                       <div className="text-[10px] text-[#666C14] font-display tabular-nums mt-0.5">
-                        {formatJPY(c.approved_total_jpy)}
-                        <span className="text-[#AEB8A0] ml-1">· {c.in_progress_count} 進行中</span>
+                        {c.missing_amounts > 0 ? <>登録分 {formatJPY(c.approved_total_jpy)}・金額未登録 {c.missing_amounts}件</> : <>採用額 {formatJPY(c.approved_total_jpy)}</>}
+                        <span className="ml-2">納品済み以外 {c.in_progress_count}件</span>
                       </div>
-                    </button>
+                    </Link>
                   </li>
                 ))}
               </ul>
@@ -184,7 +177,7 @@ export function MasterTabs({
 
           {tab === 'factories' &&
             (filteredFactories.length === 0 ? (
-              <p className="text-[11px] text-[#84787D] p-4 text-center">該当なし</p>
+              <p className="text-[11px] text-[#84787D] p-4 text-center">{search ? <>該当なし　<button type="button" className="underline" onClick={() => setSearch('')}>検索を解除</button></> : 'まだ登録がありません'}</p>
             ) : (
               <ul>
                 {filteredFactories.map((f) => (
@@ -210,7 +203,7 @@ export function MasterTabs({
 
           {tab === 'staff' &&
             (filteredStaff.length === 0 ? (
-              <p className="text-[11px] text-[#84787D] p-4 text-center">該当なし</p>
+              <p className="text-[11px] text-[#84787D] p-4 text-center">{search ? <>該当なし　<button type="button" className="underline" onClick={() => setSearch('')}>検索を解除</button></> : 'まだ登録がありません'}</p>
             ) : (
               <ul>
                 {filteredStaff.map((s) => {
@@ -256,7 +249,7 @@ export function MasterTabs({
           {tab === 'logistics' &&
             (filteredPartners.length === 0 ? (
               <p className="text-[11px] text-[#84787D] p-4 text-center">
-                まだ登録がありません。「+ 発送業者招待」「+ ロジ会社招待」でリンクを送るか、「新規パートナー」で手動登録してください。
+                まだ登録がありません。登録フォームを渡すか、「新規パートナー」から登録できます。
               </p>
             ) : (
               <ul>
@@ -287,12 +280,6 @@ export function MasterTabs({
         {/* Right detail */}
         <div className="overflow-y-auto p-4 md:max-h-[calc(100vh-220px)]">
           {hasSelection&&<button type="button" onClick={()=>router.push(`/master?tab=${tab}`)} className="md:hidden min-h-[44px] mb-3 underline text-[12px]">← アカウント一覧へ戻る</button>}
-          {tab === 'clients' &&
-            (selectedClient ? (
-              <ClientDetail client={selectedClient.client} rollup={selectedClient.rollup} />
-            ) : (
-              <EmptyDetail message="一覧からクライアントを選んでください" />
-            ))}
           {tab === 'factories' &&
             (selectedFactory ? (
               <FactoryDetail factory={selectedFactory.factory} rollup={selectedFactory.rollup} />
@@ -366,12 +353,12 @@ function NewClientModal({ onClose }: { onClose: () => void }) {
         return
       }
       onClose()
-      router.push(`/master?tab=clients&id=${r.data.id}`)
+      router.push(`/clients/${r.data.id}`)
     })
   }
 
   return (
-    <ModalShell title="新規クライアント" onClose={onClose}>
+    <WorkDialog title="取引先を登録" close={onClose} busy={pending}>
       <form onSubmit={handleSave} className="space-y-3">
         {error && <ErrorBanner message={error} />}
         <Field label="会社名" required>
@@ -381,16 +368,17 @@ function NewClientModal({ onClose }: { onClose: () => void }) {
           <Field label="短縮名"><input name="short_name" className={inputClass} /></Field>
           <Field label="業種"><input name="industry" className={inputClass} /></Field>
         </div>
-        <Field label="担当者"><input name="contact_name" className={inputClass} /></Field>
-        <Field label="メール"><input type="email" name="email" className={inputClass} /></Field>
+        <Field label="代表窓口"><input name="contact_name" className={inputClass} /></Field>
+        <Field label="代表メール"><input type="email" name="email" className={inputClass} /></Field>
+        <p className="hub-note">登録後、取引先の詳細で案件ごとの担当者やブランドを追加できます。</p>
         <div className="flex justify-end gap-2 pt-2">
-          <button type="button" onClick={onClose} className="text-[12px] text-[#351E28] border border-[#E2E1DA] rounded-[8px] px-3 py-1">キャンセル</button>
+          <button type="button" onClick={onClose} disabled={pending} className="text-[12px] text-[#351E28] border border-[#E2E1DA] rounded-[8px] px-3 py-1">キャンセル</button>
           <button type="submit" disabled={pending} className="text-[12px] text-[#C9A2B8] bg-[#351E28] rounded-[8px] px-3 py-1 disabled:opacity-50">
             {pending ? '作成中...' : '作成'}
           </button>
         </div>
       </form>
-    </ModalShell>
+    </WorkDialog>
   )
 }
 
@@ -415,7 +403,7 @@ function NewFactoryModal({ onClose }: { onClose: () => void }) {
   }
 
   return (
-    <ModalShell title="新規工場" onClose={onClose}>
+    <WorkDialog title="新規工場" close={onClose} busy={pending}>
       <form onSubmit={handleSave} className="space-y-3">
         {error && <ErrorBanner message={error} />}
         <Field label="工場名" required><input name="factory_name" required className={inputClass} /></Field>
@@ -426,13 +414,13 @@ function NewFactoryModal({ onClose }: { onClose: () => void }) {
           <Field label="リードタイム"><input name="lead_time_range" placeholder="25-30日" className={inputClass} /></Field>
         </div>
         <div className="flex justify-end gap-2 pt-2">
-          <button type="button" onClick={onClose} className="text-[12px] text-[#351E28] border border-[#E2E1DA] rounded-[8px] px-3 py-1">キャンセル</button>
+          <button type="button" onClick={onClose} disabled={pending} className="text-[12px] text-[#351E28] border border-[#E2E1DA] rounded-[8px] px-3 py-1">キャンセル</button>
           <button type="submit" disabled={pending} className="text-[12px] text-[#C9A2B8] bg-[#351E28] rounded-[8px] px-3 py-1 disabled:opacity-50">
             {pending ? '作成中...' : '作成'}
           </button>
         </div>
       </form>
-    </ModalShell>
+    </WorkDialog>
   )
 }
 
@@ -458,7 +446,7 @@ function NewPartnerModal({ onClose }: { onClose: () => void }) {
   }
 
   return (
-    <ModalShell title="新規パートナー" onClose={onClose}>
+    <WorkDialog title="新規パートナー" close={onClose} busy={pending}>
       <form onSubmit={handleSave} className="space-y-3">
         {error && <ErrorBanner message={error} />}
         <Field label="種別" required>
@@ -491,29 +479,13 @@ function NewPartnerModal({ onClose }: { onClose: () => void }) {
           <input value={name} onChange={(e) => setName(e.target.value)} required className={inputClass} />
         </Field>
         <div className="flex justify-end gap-2 pt-2">
-          <button type="button" onClick={onClose} className="text-[12px] text-[#351E28] border border-[#E2E1DA] rounded-[8px] px-3 py-1">キャンセル</button>
+          <button type="button" onClick={onClose} disabled={pending} className="text-[12px] text-[#351E28] border border-[#E2E1DA] rounded-[8px] px-3 py-1">キャンセル</button>
           <button type="submit" disabled={pending} className="text-[12px] text-[#C9A2B8] bg-[#351E28] rounded-[8px] px-3 py-1 disabled:opacity-50">
             {pending ? '作成中...' : '作成'}
           </button>
         </div>
       </form>
-    </ModalShell>
-  )
-}
-
-function ModalShell({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
-  return (
-    <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4" onClick={onClose}>
-      <div className="bg-white rounded-[12px] max-w-md w-full" onClick={(e) => e.stopPropagation()}>
-        <div className="flex items-center justify-between px-4 py-2.5 border-b border-[rgba(53,30,40,0.06)]">
-          <h3 className="font-display text-[14px] font-semibold">{title}</h3>
-          <button onClick={onClose} className="p-1 text-[#84787D] hover:bg-[#EFEFEA] rounded">
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-        <div className="p-4">{children}</div>
-      </div>
-    </div>
+    </WorkDialog>
   )
 }
 
@@ -527,7 +499,7 @@ function Field({ label, required, children }: { label: string; required?: boolea
 }
 
 function ErrorBanner({ message }: { message: string }) {
-  return <div className="bg-[#FFD8C2] border border-[#FF5C34] rounded-[8px] px-2 py-1 text-[11px] text-[#B03616]">{message}</div>
+  return <div role="alert" className="bg-[#FFD8C2] border border-[#FF5C34] rounded-[8px] px-2 py-1 text-[11px] text-[#B03616]">{message}</div>
 }
 
 const inputClass =

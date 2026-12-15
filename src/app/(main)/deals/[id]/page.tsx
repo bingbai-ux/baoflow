@@ -20,7 +20,8 @@ import { listDealReceipts } from '@/lib/actions/deal-receipt'
 import { getTalkContext } from '@/lib/actions/deal-talk'
 import { approvedAmount, waitingLabel } from '@/lib/deals/case-workspace'
 import { CaseReturnLink } from '@/components/deals/case-return-link'
-import { inventoryProgress, invoiceTotal } from '@/lib/process/work'
+import { readPages } from '@/lib/supabase/read-pages'
+import { inventoryProgress, invoiceTotal, rfqProgress, type RfqEvidence } from '@/lib/process/work'
 import { formatJPY } from '@/lib/utils/format'
 import { todayInJapan } from '@/lib/process/stages'
 
@@ -67,12 +68,9 @@ export default async function DealDetailPage({ params }: Props) {
   if (dealError && dealError.code !== 'PGRST116') throw new Error('Deal could not be loaded')
   if (!deal) notFound()
 
-  const [factoryOrderResult, factories, options, confirmation, offers, factoryExtras, agreements, issuers, intake, production, shipment, receipts, talkContext, settings] = await Promise.all([listFactoryOrders(id), listFactoriesForRfq(), listOptionItems(), getConfirmationState(id), listPriceOffers(id), getFactoryExtras(id), listOrderAgreements(id), listIssuerChoices(), getDealIntake(id), getDealProduction(id), getDealShipment(id), listDealReceipts(id), getTalkContext(id),
-    supabase.from('system_settings').select('default_exchange_rate, default_tax_rate, default_cost_ratio').limit(1).maybeSingle()])
-  if (settings.error || !settings.data || settings.data.default_tax_rate == null) throw new Error('Settings could not be loaded')
-  if (factoryOrderResult.error) throw new Error('Factory orders could not be loaded')
-
+  // 認証と案件へのアクセスを確認してから、互いに依存しない読み込みを同時に開始する。
   const [
+    factoryOrderResult, factories, options, confirmation, offers, factoryExtras, agreements, issuers, intake, production, shipment, receipts, talkContext, settings, finance,
     { data: products, error: productsError },
     { data: variantsRaw, error: variantsError },
     { data: quotes, error: quotesError },
@@ -81,9 +79,12 @@ export default async function DealDetailPage({ params }: Props) {
     { data: statusHistory, error: historyError },
     { data: communications, error: communicationsError },
     { data: documents, error: documentsError },
-    { count: rfqCount, error: rfqError },
+    { rows: requests, error: rfqError },
     inbound,
   ] = await Promise.all([
+    listFactoryOrders(id), listFactoriesForRfq(), listOptionItems(), getConfirmationState(id), listPriceOffers(id), getFactoryExtras(id), listOrderAgreements(id), listIssuerChoices(), getDealIntake(id), getDealProduction(id), getDealShipment(id), listDealReceipts(id), getTalkContext(id),
+    supabase.from('system_settings').select('default_exchange_rate, default_tax_rate, default_cost_ratio').limit(1).maybeSingle(),
+    supabase.rpc('staff_client_finance_summary',{p_deal_id:id}),
     supabase
       .from('deal_products')
       .select('*')
@@ -120,19 +121,21 @@ export default async function DealDetailPage({ params }: Props) {
       .select('id, document_type, document_number, file_url, created_at')
       .eq('deal_id', id)
       .order('created_at', { ascending: false }),
-    supabase
+    readPages<RfqEvidence>((from, to) => supabase
       .from('rfq_requests')
-      .select('id', { count: 'exact', head: true })
-      .eq('deal_id', id),
+      .select('id,status,rfq_factory_invitations(invitation_sent_at,responded_at,rfq_email_receipts(status))', { count: 'exact' })
+      .eq('deal_id', id).order('id').range(from, to).returns<RfqEvidence[]>()),
     supabase.from('inbound_shipments').select('status').eq('deal_id', id),
   ])
 
+  if (settings.error || !settings.data || settings.data.default_tax_rate == null) throw new Error('Settings could not be loaded')
+  if (factoryOrderResult.error) throw new Error('Factory orders could not be loaded')
+  const rfqCount = requests.length
   if ([productsError, variantsError, quotesError, historyError, communicationsError, documentsError, rfqError, inbound.error].some(Boolean)) throw new Error('Deal workflow data could not be loaded')
 
   const hasLegacyQuotes=(quotes||[]).some(q=>!q.variant_id)
   const legacy=hasLegacyQuotes?await supabase.from('deal_specifications').select('id,product_name,product_category,height_mm,width_mm,depth_mm,material_category,printing_method,print_colors,processing_list').eq('deal_id',id):{data:[],error:null}
   if(legacy.error)throw new Error('Legacy specifications could not be loaded')
-  const finance=await supabase.rpc('staff_client_finance_summary',{p_deal_id:id})
   if(finance.error)throw new Error('Financial workflow facts could not be loaded')
   const financeHold=financeNextAction((finance.data||[]) as FinanceEvidence[])
 
@@ -173,13 +176,13 @@ export default async function DealDetailPage({ params }: Props) {
         {!invoice && amount.missing > 0 && <p role="alert">金額未登録 {amount.missing}件 · 登録済み分 {formatJPY(amount.total)}</p>}
         <div className="deal-facts">
           <dl aria-label="案件の状況">
-            <div><dt>担当</dt><dd>{flowDeal.sales_user?.display_name || <Link href={`/deals/${id}/edit`}>担当を設定</Link>}</dd></div>
+            <div><dt>運営担当</dt><dd>{flowDeal.sales_user?.display_name || <Link href={`/deals/${id}/edit`}>担当を設定</Link>}</dd></div>
             <div><dd><details><summary>連絡待ちの設定</summary>
               <div className="manual-wait">{deal.archived_at ? waitingLabel(deal.waiting_on) : <WaitingOnBadge dealId={deal.id} value={deal.waiting_on} />}
-              <p>連絡用の手動設定です。工程の記録には影響しません。</p></div>
+              <p>連絡のための手動メモです。次の担当は工程の記録から表示します。</p></div>
             </details></dd></div>
           </dl>
-          <details className="deal-ledger"><summary>業務台帳を開く</summary>
+          <details className="deal-ledger"><summary aria-label="業務台帳を開く">業務台帳<span>を開く</span></summary>
             <nav aria-label="案件の業務台帳">
               <Link href={`/deals/${id}/samples`}>サンプル手配・未請求費用を確認</Link>
               <Link href={`/deals/${id}/settlement`}>顧客承認・実着金を確認</Link>
@@ -217,7 +220,8 @@ export default async function DealDetailPage({ params }: Props) {
         quotes={(quotes || []) as never}
         designFiles={designFiles}
         documents={(documents || []) as FlowDocument[]}
-        rfqCount={rfqCount || 0}
+        rfqCount={rfqCount}
+        rfqState={rfqProgress(requests)}
         factoryOrders={factoryOrderResult.orders}
         factories={factories}
         statusHistory={historyLite}

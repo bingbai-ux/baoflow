@@ -1,124 +1,89 @@
 'use client'
 
-// Sprint 8-5: マスター画面の「+ 招待」ボタン。クリックでトークン生成、URL を表示。
-// メール送信は実装しない (§0.5-3、リンクコピーのみ)。
-
 import { useState, useTransition } from 'react'
-import { Copy, Link as LinkIcon, X } from 'lucide-react'
+import { Copy, Link as LinkIcon } from 'lucide-react'
 import {
   createClientInvitation,
   createFactoryInvitation,
   createPartnerInvitation,
 } from '@/lib/actions/external-forms'
-import { useUi } from '@/components/ui/ui-store'
+import { WorkDialog } from '@/components/ui/work-dialog'
 
-interface Props {
-  kind: 'client' | 'factory' | 'shipping' | 'logistics'
-}
+const labels = {
+  client: '取引先',
+  factory: '工場',
+  shipping: '発送業者',
+  logistics: '物流会社',
+} as const
+type Kind = keyof typeof labels
 
-const KIND_LABEL: Record<Props['kind'], { button: string; title: string; target: string }> = {
-  client: { button: '+ 招待リンク', title: 'クライアント招待リンク', target: 'クライアント' },
-  factory: { button: '+ 工場招待', title: '工場招待リンク', target: '工場' },
-  shipping: { button: '+ 発送業者招待', title: '発送業者招待リンク', target: '発送業者' },
-  logistics: { button: '+ ロジ会社招待', title: 'ロジ会社招待リンク', target: 'ロジ会社' },
-}
-
-export function InviteButton({ kind }: Props) {
-  const { toast } = useUi()
-  const [pending, startTransition] = useTransition()
+/** 相手が新しい会社の情報を入力するフォーム。既存の会社へのログイン招待とは別。 */
+export function InviteButton({ kind }: {kind: Kind}) {
+  const [pending, start] = useTransition()
   const [open, setOpen] = useState(false)
-  const [url, setUrl] = useState<string>('')
-
-  const handleClick = () => {
+  const [url, setUrl] = useState('')
+  const [error, setError] = useState('')
+  const [copied, setCopied] = useState(false)
+  const name = labels[kind]
+  const close = () => {
     if (pending) return
-    startTransition(async () => {
-      const r =
-        kind === 'client'
-          ? await createClientInvitation()
-          : kind === 'factory'
-            ? await createFactoryInvitation()
-            : await createPartnerInvitation(kind)
-      if (!r.token || r.error) {
-        toast(r.error || 'リンク生成に失敗しました', 'warn')
-        return
+    setOpen(false)
+    setUrl('')
+    setError('')
+    setCopied(false)
+  }
+  const generate = () => {
+    if (pending || url) return
+    setError('')
+    start(async () => {
+      try {
+        const result = kind === 'client' ? await createClientInvitation()
+          : kind === 'factory' ? await createFactoryInvitation() : await createPartnerInvitation(kind)
+        if (!result.token || result.error) {
+          setError(result.error || 'リンクを発行できませんでした。')
+          return
+        }
+        setUrl(`${window.location.origin}/external/${result.token}`)
+      } catch {
+        setError('発行結果を確認できません。再発行の前に運営へご確認ください。')
       }
-      const origin =
-        typeof window !== 'undefined' ? window.location.origin : ''
-      setUrl(`${origin}/external/${r.token}`)
-      setOpen(true)
     })
   }
-
   const copy = async () => {
-    if (!url) return
+    setError('')
+    setCopied(false)
     try {
       await navigator.clipboard.writeText(url)
-      toast('URL をコピーしました')
+      setCopied(true)
     } catch {
-      toast('クリップボードへのコピーに失敗しました', 'warn')
+      setError('コピーできませんでした。リンク欄を選択してコピーしてください。')
     }
   }
 
-  return (
-    <>
-      <button
-        type="button"
-        onClick={handleClick}
-        disabled={pending}
-        className="text-[11px] px-2.5 py-1 border border-[#E2E1DA] rounded-[8px] bg-white hover:bg-[#FBFAF6] inline-flex items-center gap-1 disabled:opacity-50"
-        title={`${KIND_LABEL[kind].title}を生成`}
-      >
-        <LinkIcon className="w-3 h-3" />
-        {pending ? '生成中…' : KIND_LABEL[kind].button}
-      </button>
-
-      {open && url && (
-        <div
-          className="fixed inset-0 z-[1100] bg-black/40 flex items-center justify-center p-4"
-          onClick={() => setOpen(false)}
-        >
-          <div
-            className="bg-white rounded-[16px] shadow-2xl max-w-md w-full p-5"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between mb-3">
-              <h3 className="font-display text-[14px] font-semibold">
-                {KIND_LABEL[kind].title}
-              </h3>
-              <button
-                type="button"
-                onClick={() => setOpen(false)}
-                className="p-1 text-[#84787D] hover:bg-[#FBFAF6] rounded"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <p className="text-[11px] text-[#351E28] mb-3">
-              このリンクを WeChat / メール / Slack 等で先方に送ってください。**有効期限は 7 日**。
-            </p>
-            <div className="flex items-center gap-2 bg-[#FBFAF6] border border-[#E2E1DA] rounded-[12px] px-3 py-2 mb-3">
-              <input
-                value={url}
-                readOnly
-                onFocus={(e) => e.currentTarget.select()}
-                className="flex-1 bg-transparent border-none outline-none text-[11px] font-mono"
-              />
-              <button
-                type="button"
-                onClick={copy}
-                className="text-[11px] px-2.5 py-1 bg-[#351E28] text-[#C9A2B8] rounded-[8px] inline-flex items-center gap-1 hover:brightness-95"
-              >
-                <Copy className="w-3 h-3" />
-                コピー
-              </button>
-            </div>
-            <p className="text-[10px] text-[#84787D]">
-              リンクを開くと相手側の入力フォームが表示され、送信後に自動で
-              {KIND_LABEL[kind].target}マスターに登録されます。
-            </p>
+  return <>
+    <button type="button" className="ux-secondary" onClick={() => setOpen(true)}>
+      <LinkIcon aria-hidden="true" size={15}/>{kind === 'client' ? '相手に登録を依頼' : name + 'の登録フォーム'}
+    </button>
+    {open && <WorkDialog title={name + '情報の登録を依頼'} close={close} busy={pending}>
+      <div className="hub-form">
+        {!url ? <>
+          <p>新しい{name}に会社情報を入力してもらうためのリンクを発行します。メールは送られません。</p>
+          <p>登録済みの{name}にログインしてもらう場合は、該当する会社の詳細から「ログイン招待」を選んでください。</p>
+          <div className="ux-actions">
+            <button type="button" className="ux-secondary" disabled={pending} onClick={close}>やめる</button>
+            <button type="button" className="ux-primary" disabled={pending} onClick={generate}>{pending ? '発行中…' : '登録用リンクを発行'}</button>
           </div>
-        </div>
-      )}
-    </>
-  )
+        </> : <>
+          <p>有効期限は7日間です。下のリンクをコピーし、登録を依頼する相手に渡してください。</p>
+          <label>登録用リンク<input value={url} readOnly onFocus={e=>e.currentTarget.select()}/></label>
+          <div className="ux-actions">
+            <button type="button" className="ux-secondary" onClick={close}>閉じる</button>
+            <button type="button" className="ux-primary" onClick={copy}><Copy size={15} aria-hidden="true"/>リンクをコピー</button>
+          </div>
+          {copied && <p role="status">リンクをコピーしました。</p>}
+        </>}
+        {error && <p role="alert">{error}</p>}
+      </div>
+    </WorkDialog>}
+  </>
 }

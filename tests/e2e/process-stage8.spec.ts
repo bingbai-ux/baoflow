@@ -91,7 +91,9 @@ test('完了報告 → 届け先とラベルPDF → 発送依頼 → 梱包写�
   await finish.click()
   const review = page.getByRole('dialog', { name: '発送完了を記録する' })
   for (const text of ['物流センター','3箱','ヤマト運輸','1234-5678-9012']) await expect(review).toContainText(text)
-  await page.getByRole('dialog', { name: '発送完了を記録する' }).getByRole('button', { name: '記録する', exact: true }).click()
+  await expect(review).toContainText(day(40).replace(/-/g, '/'))
+  await expect(review).toContainText('輸送 30日 ＋ 食品検査 10日')
+  await review.getByRole('button', { name: '記録する', exact: true }).click()
   await expect(panel(page).getByRole('alert')).toContainText('メール送信の設定が無いため、顧客へのお知らせメールは送っていません') // テスト環境は送信設定なし
   const result = panel(page).getByLabel('発送の内容')
   await expect(result).toContainText('1234-5678-9012'); await expect(result).toContainText('（ヤマト運輸）')

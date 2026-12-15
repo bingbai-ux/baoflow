@@ -1,5 +1,9 @@
 'use client'
 
+import { TaskChecklist } from './task-checklist'
+
+import { addDays, diffDays, type DeliveryOutlook } from '@/lib/process/delivery'
+
 // 再設計 工程7: サンプル製造（必要な案件だけ）と本製造。完成まであと何日か・到着目安を常に出す。
 
 import { copyLink } from '@/lib/process/copy-link'
@@ -23,12 +27,10 @@ const field = 'min-h-[44px] rounded-[12px] border border-transparent bg-[#EFEFEA
 const day = (iso: string | null) => iso ? new Date(iso).toLocaleDateString('ja-JP', { timeZone: 'Asia/Tokyo', month: 'numeric', day: 'numeric' }) : ''
 const ymd = (d: string | null) => d ? d.replace(/-/g, '/') : ''
 const size = (n: number | null) => n == null ? '' : n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`
-const stamp = (d: string) => Date.parse(d + 'T00:00:00Z')
-export const addDays = (d: string, n: number) => new Date(stamp(d) + n * 86400000).toISOString().slice(0, 10)
-export const diffDays = (from: string, to: string) => Math.round((stamp(to) - stamp(from)) / 86400000)
+export { addDays, diffDays } from '@/lib/process/delivery'
 
-export function ProductionPanel({ dealId, production, files, sampleRequired, intakeStarted, desiredDate, today, readOnly }: {
-  dealId: string; production: DealProduction; files: ProductionFile[]; sampleRequired: boolean; intakeStarted: boolean; desiredDate: string | null; today: string; readOnly?: boolean
+export function ProductionPanel({ dealId, production, outlook, files, sampleRequired, intakeStarted, desiredDate, today, readOnly }: {
+  dealId: string; production: DealProduction; outlook: DeliveryOutlook; files: ProductionFile[]; sampleRequired: boolean; intakeStarted: boolean; desiredDate: string | null; today: string; readOnly?: boolean
 }) {
   const router = useRouter()
   const { toast } = useUi()
@@ -57,9 +59,14 @@ export function ProductionPanel({ dealId, production, files, sampleRequired, int
   const changedDates = !locked && (!started || editing) && (
     dueOn !== (production.dueOn ?? '') || transit !== String(production.transitDays ?? '') ||
     startedOn !== (production.startedOn || today))
-  const arrival = production.dueOn && production.transitDays != null ? addDays(production.dueOn, production.transitDays) : null
+  const dispatched = outlook.source !== 'production'
+  const plannedArrival = production.dueOn && production.transitDays != null ? addDays(production.dueOn, production.transitDays) : null
   const left = production.dueOn ? diffDays(today, production.dueOn) : null
-  const margin = arrival && desiredDate ? diffDays(arrival, desiredDate) : null // 正: 希望納期より前に着く
+  const margin = outlook.kind === 'stale' ? null : outlook.difference
+  const marginText = outlook.kind === 'stale' ? '日程を再確認'
+    : margin == null ? '—' : margin < 0 ? `${-margin}日 遅れ`
+    : margin === 0 ? '希望日と同日'
+    : outlook.kind === 'actual' ? `${margin}日前に到着` : `${margin}日前に着く見込み`
 
   const run = (action: ProductionAction, payload: Record<string, unknown>, done: string, after?: () => void) => { setAsk(null); setError(null); startTransition(async () => {
     const r = await saveProduction(dealId, action, payload)
@@ -105,10 +112,26 @@ export function ProductionPanel({ dealId, production, files, sampleRequired, int
     <section aria-label="サンプルと本製造" className="space-y-3"
       data-case-unsaved={!!(changedDates || (canStartSample && expectedOn) || (ask === 'revise' && feedback.trim()) || uploading) || undefined}>
       {!intakeStarted && <p className="rounded-[16px] border border-[#E2E1DA] bg-[#FBFAF6] p-3 text-[12.5px]">入稿と前払いを済ませて「製作開始へ進む」を押すと始められます<Link href={`/deals/${dealId}?step=9`} className="ml-2 underline">入稿を開く</Link></p>}
+      {!locked && (!started || editing) && <TaskChecklist title={started ? '製造予定の変更' : '本製造の開始'} items={[
+        ...(!started && (sampleRequired || open || approved) ? [{
+          label: 'サンプルの確認', done: approved,
+          detail: !open ? 'サンプルを依頼して、顧客の承認まで記録します。'
+            : !open.completedAt ? '工場から届いたサンプルの写真を登録し、完成を記録します。'
+            : !open.sharedAt ? 'サンプルを顧客に共有し、共有済みと記録します。' : '顧客の承認か修正指示を記録してください。',
+          fix: { name: 'サンプルへ', target: 'production-sample' },
+        }] : []),
+        {
+          label: '開始日・完成予定日と輸送日数', done: !!startedOn && !!dueOn && dueOn >= startedOn && transitN != null,
+          detail: '開始日以降の完成予定日と、完成から到着までの日数（0〜365日）を入力してください。',
+          fix: { name: '予定を入力', target: !startedOn ? 'production-start' : !dueOn || dueOn < startedOn ? 'production-due' : 'production-transit' },
+        },
+      ]} ready={<>保存前の到着目安　{dueOn && transitN != null && ymd(addDays(dueOn, transitN))}（完成予定日 ＋ {transitN}日・検査日数を除く）</>} />}
+      {!locked && started && !editing && <p className="ux-callout">工場の完成報告を待ち、変更があれば日程を直します。完成を確認したら発送に進みます。</p>}
+      {finished && <p className="ux-callout">製造完了を記録しました。<Link href={`/deals/${dealId}?step=11`} className="ux-text-action">発送を開く</Link></p>}
       {error && <p role="alert" className="rounded-[16px] border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] p-3 text-[12.5px] text-[#B03616] break-words">{error}</p>}
 
       <div className="rounded-[16px] border border-[#E2E1DA] bg-white p-4">
-        <h3 className="flex flex-wrap items-center gap-2 text-[15px] font-bold"><span className="tabular-nums text-[#84787D]">1</span>サンプル
+        <h3 id="production-sample" tabIndex={-1} className="flex flex-wrap items-center gap-2 text-[15px] font-bold"><span className="tabular-nums text-[#84787D]">1</span>サンプル
           {approved ? <span className={pill + ' bg-[#D7EFFF] text-[#33566F]'}>承認済み</span> : open ? null : sampleRequired ? <span className={pill + ' bg-[#FFD8C2] text-[#B03616]'}>必要</span> : <span className={pill + ' border border-[#E2E1DA] bg-[#EFEFEA] text-[#351E28]'}>なし</span>}</h3>
         {previous && current && <div className="review-instruction">
           <div><strong>第{previous.round}回の修正指示</strong>
@@ -163,22 +186,30 @@ export function ProductionPanel({ dealId, production, files, sampleRequired, int
       </div>
 
       <div className="rounded-[16px] border border-[#E2E1DA] bg-white p-4">
-        <h3 className="flex flex-wrap items-center gap-2 text-[15px] font-bold"><span className="tabular-nums text-[#84787D]">2</span>本製造
+        <h3 id="production-dates" tabIndex={-1} className="flex flex-wrap items-center gap-2 text-[15px] font-bold"><span className="tabular-nums text-[#84787D]">2</span>本製造
           {finished ? <span className={pill + ' bg-[#D7EFFF] text-[#33566F]'}>製造完了 {day(production.finishedAt)}</span> : started ? <span className={pill + ' bg-[#FFD8C2] text-[#B03616]'}>製造中</span> : <span className={pill + ' border border-[#E2E1DA] bg-[#EFEFEA] text-[#351E28]'}>{canStartProduction ? '未開始' : 'サンプルの承認後'}</span>}</h3>
         {started && (
           <dl aria-label="製造の予定" className="mt-3 grid gap-2 sm:grid-cols-3">
             <div className={`rounded-[16px] p-3 ${!finished && left != null && left < 0 ? 'border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] text-[#B03616]' : 'bg-[#D7EFFF] text-[#33566F]'}`}><dt className="text-[11px]">完成予定 {ymd(production.dueOn)}</dt>
               <dd className="text-[24px] font-extrabold tabular-nums">{finished ? '完了' : left == null ? '—' : left < 0 ? `${-left}日 超過` : left === 0 ? '今日' : `あと ${left}日`}</dd></div>
-            <div className="rounded-[16px] bg-[#D7EFFF] p-3 text-[#33566F]"><dt className="text-[11px]">到着目安（完成 + {production.transitDays}日）</dt><dd className="text-[24px] font-extrabold tabular-nums">{ymd(arrival)}</dd></div>
+            <div className="rounded-[16px] bg-[#D7EFFF] p-3 text-[#33566F]"><dt className="text-[11px]">{outlook.title}
+              {outlook.excludesInspection && '（検査日数を除く）'}
+              {outlook.date && outlook.kind !== 'actual' && !outlook.excludesInspection && (dispatched ? '（発送記録から）' : `（完成予定 + ${production.transitDays}日）`)}
+            </dt><dd className="text-[24px] font-extrabold tabular-nums">{outlook.date ? ymd(outlook.date) : outlook.source === 'receipt' ? '記録なし' : '未算出'}</dd></div>
             <div className={`rounded-[16px] p-3 ${margin != null && margin < 0 ? 'border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] text-[#B03616]' : 'bg-[#D7EFFF] text-[#33566F]'}`}><dt className="text-[11px]">希望納期 {desiredDate ? ymd(desiredDate) : '未設定'}</dt>
-              <dd className="text-[24px] font-extrabold tabular-nums">{margin == null ? '—' : margin < 0 ? `${-margin}日 遅れ` : margin === 0 ? '当日着' : `${margin}日前に着`}</dd></div>
+              <dd className="text-[24px] font-extrabold tabular-nums">{marginText}</dd></div>
           </dl>
+        )}
+        {dispatched && plannedArrival && (
+          <details className="mt-2 text-xs"><summary>製造時の計画を確認</summary>
+            <p>製造計画での到着目安　{ymd(plannedArrival)}（完成予定日 ＋ 輸送 {production.transitDays}日・検査日数を除く）</p>
+          </details>
         )}
         {!locked && (!started || editing) && (
           <div className="mt-3 flex flex-wrap items-end justify-end gap-2">
-            {!started && <label className="text-[11px] text-[#84787D]">開始日<br /><input type="date" value={startedOn} onChange={e => setStartedOn(e.target.value)} className={field} /></label>}
-            <label className="text-[11px] text-[#84787D]">完成予定日<br /><input type="date" value={dueOn} min={started ? production.startedOn! : startedOn} onChange={e => setDueOn(e.target.value)} className={field} /></label>
-            <label className="text-[11px] text-[#84787D]">完成から到着までの日数<br /><input inputMode="numeric" value={transit} onChange={e => setTransit(e.target.value)} className={field + ' w-[96px] text-right'} /></label>
+            {!started && <label className="text-[11px] text-[#84787D]">開始日<br /><input type="date" id="production-start" value={startedOn} onChange={e => setStartedOn(e.target.value)} className={field} /></label>}
+            <label className="text-[11px] text-[#84787D]">完成予定日<br /><input type="date" id="production-due" value={dueOn} min={started ? production.startedOn! : startedOn} onChange={e => setDueOn(e.target.value)} className={field} /></label>
+            <label className="text-[11px] text-[#84787D]">完成から到着までの日数<br /><input inputMode="numeric" id="production-transit" value={transit} onChange={e => setTransit(e.target.value)} className={field + ' w-[96px] text-right'} /></label>
             {transit && transitN == null && <p role="alert" className="stock-diff">輸送日数は0〜365の整数で入力してください。</p>}
             {dueOn && dueOn < startedOn && <p role="alert" className="stock-diff">完成予定日は開始日以降にしてください。</p>}
             {started
@@ -197,20 +228,20 @@ export function ProductionPanel({ dealId, production, files, sampleRequired, int
       </div>
 
       {ask && (
-        <div role="dialog" aria-modal="true" aria-label={{ approve: '顧客が承認した', revise: '修正の指示があった', finish: '製造完了' }[ask]} className="fixed inset-0 z-[70] flex items-center justify-center bg-[#351E28]/40 p-4">
-          <div className="w-full max-w-[440px] rounded-[16px] border border-[#E2E1DA] bg-white p-4 shadow-[0_20px_50px_rgba(53,30,40,.12)]">
+        <WorkDialog title={{ approve: '顧客が承認した', revise: '修正の指示があった', finish: '製造完了' }[ask]} closeLabel="確認画面を閉じる" close={() => setAsk(null)}>
+          <div className="ux-prompt">
             <p className="text-[15px] font-bold">{{ approve: `第${open?.round}回サンプルを顧客が承認しましたか？`, revise: `第${open?.round}回サンプルの修正内容`, finish: '製造完了を記録して発送へ進みますか？' }[ask]}</p>
             {ask === 'finish' && <p className="mt-1 text-[12.5px] text-[#84787D]">進んだあとは、サンプルと製造の記録を変更できません。</p>}
             {ask === 'revise' && <label className="mt-2 block text-[11px] text-[#84787D]">顧客からの指示
               <textarea value={feedback} onChange={e => setFeedback(e.target.value)} rows={3} maxLength={2000} className="mt-1 w-full rounded-[12px] border border-transparent bg-[#EFEFEA] p-3 text-[14px] text-[#351E28] outline-none focus:border-[#351E28]" /></label>}
-            <div className="mt-4 flex justify-end gap-2">
+            <div className="ux-actions">
               <button type="button" className={ghost} onClick={() => setAsk(null)}>やめる</button>
               {ask === 'approve' && <button type="button" className={dark} onClick={() => run('sample_result', { result: 'approved' }, '承認を記録しました')}>記録する</button>}
               {ask === 'revise' && <button type="button" className={dark} disabled={!feedback.trim()} onClick={() => run('sample_result', { result: 'revise', feedback }, '修正の指示を記録しました')}>記録する</button>}
               {ask === 'finish' && <button type="button" className={dark} onClick={() => run('production_finish', {}, '発送へ進みました')}>進む</button>}
             </div>
           </div>
-        </div>
+        </WorkDialog>
       )}
     </section>
   )
