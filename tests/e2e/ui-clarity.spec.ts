@@ -1,3 +1,4 @@
+import { viewStage } from './process-fixture'
 import {test,expect} from '@playwright/test'
 import {mkdir} from 'node:fs/promises'
 const fixture='http://127.0.0.1:55440', actor='11111111-1111-4111-8111-111111111111'
@@ -27,9 +28,12 @@ test('mobile work stays visible, sections survive reload and Back, and missing i
  await page.setViewportSize({width:390,height:844});await page.goto(deal+'?step=3')
  const next=page.getByRole('button',{name:'工場に見積を依頼する',exact:true})
  await expect(next).toBeVisible();expect((await next.boundingBox())!.y).toBeLessThan(740)
- await page.getByRole('combobox',{name:'表示する工程'}).selectOption('5')
- await expect(page).toHaveURL(/step=8/);await page.reload();await expect(page.getByRole('combobox',{name:'表示する工程'})).toHaveValue('5')
- await page.goBack();await expect(page.getByRole('combobox',{name:'表示する工程'})).toHaveValue('3')
+ await viewStage(page,5)
+ await expect(page).toHaveURL(/step=8/);await page.reload()
+ await expect(page.getByRole('region',{name:'請求書と契約'})).toBeVisible()
+ await expect(page.getByText('表示中　5 請求・契約',{exact:true})).toBeVisible()
+ await page.goBack();await expect(page).toHaveURL(/step=3/)
+ await expect(page.getByText('表示中　3 工場見積',{exact:true})).toBeVisible()
  await page.goto('/inventory');await page.getByRole('button',{name:'保管料',exact:true}).click();await expect(page).toHaveURL(/tab=fees/)
  await page.reload();await expect(page.getByRole('button',{name:'保管請求書を作成',exact:true})).toBeVisible()
  await expect(page.getByText('参考: 現在庫の概算・単価設定・在庫証明書',{exact:true})).toBeVisible()

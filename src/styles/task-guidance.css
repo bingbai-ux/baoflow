@@ -100,71 +100,6 @@
 .case-preview .preview-arrival {border-left:3px solid var(--active);background:var(--row);padding:10px 12px;margin-bottom:16px}
 .case-preview .preview-arrival>strong {font-size:14px}
 .case-preview .preview-arrival>p {font-size:12px;margin:4px 0 0}
-.deal-stages {grid-template-columns:minmax(0,1fr) auto;gap:6px}
-.stage-current {font-size:12px;color:var(--muted)}
-.stage-current strong {font-size:14px;margin-left:6px;color:var(--ink)}
-.stage-view {font-size:12px;border-radius:6px;border:var(--rule);padding:3px 7px}
-.delivery-dates {display:flex;align-items:center;flex-wrap:wrap;grid-column:1/-1;gap:6px 20px;padding:5px 0;min-width:0}
-.delivery-dates :is(.stage-due,.arrival) {display:flex;gap:7px;flex-wrap:wrap;align-items:center;font-size:12px;color:var(--muted);margin:0}
-.delivery-dates .stage-due>.due-label {display:inline}
-.delivery-dates time {font-size:15px;color:var(--ink);font-weight:600}
-.arrival b {border-radius:5px;padding:2px 6px;color:var(--green);background:#e5f6f1;font-weight:550}
-.arrival[data-risk=true] b {color:var(--amber);background:var(--alert)}
-.arrival-basis,.arrival-missing {color:var(--muted);font-size:12px}
-.arrival-basis[open] {flex-basis:100%}
-.arrival-basis summary {cursor:pointer;min-height:30px;align-content:center;color:var(--accent)}
-.arrival-basis p {padding:6px 9px;background:var(--row)}
-.work-progress {gap:4px;padding-top:8px;border:0;container:progress / inline-size}
-.work-progress button {border:1px solid var(--line);border-radius:7px;min-height:44px;font-weight:500;font-size:12.5px;line-height:1.4;padding:5px 3px;gap:5px;top:0}
-.work-progress button[aria-pressed=true] {border-color:var(--accent);color:var(--accent);box-shadow:inset 0 -2px 0 var(--active)}
-.work-progress [aria-current] button {background:var(--tint);color:var(--accent);font-weight:600}
-.work-progress button {white-space:nowrap}
-.work-progress button small {position:absolute;top:-8px;left:50%;transform:translateX(-50%);font-size:10px;font-weight:600;padding:0 6px;border:1px solid var(--line);background:white;color:var(--muted);line-height:14px;border-radius:6px;white-space:nowrap}
-.work-progress [aria-current] button small {color:white;background:var(--accent);border-color:var(--accent)}
-@container progress (max-width:790px) {
-  .work-progress button {flex-direction:column;gap:3px;padding:9px 0 5px;font-size:12px}
-}
-@container progress (max-width:565px) {
-  .work-progress button {font-size:11px;letter-spacing:-.04em}
-}
-.work-progress button span:first-child {flex:none}
-.work-next {align-items:flex-start;flex-wrap:wrap;gap:8px;padding:14px 0 12px}
-.work-next .turn-guide {flex:1;gap:12px;align-items:flex-start;min-width:min(340px,100%);border-left:3px solid var(--active);padding:3px 12px}
-.work-next span.turn-party {flex:none;font-size:12.5px;font-weight:600;padding:5px 9px;background:var(--tint);color:var(--accent);border-radius:6px}
-.work-next span.turn-party:not([data-party=us]) {color:#006855;background:#e5f6f1}
-.work-next .turn-content {display:grid;gap:2px}
-.turn-content strong {font-size:14px}
-.turn-content p,.turn-operation small {font-size:12.5px;color:var(--muted)}
-.turn-operation small {white-space:nowrap}
-.work-next .turn-operation :is(button,a) {min-height:28px;font-weight:600;gap:5px}
-.work-next .turn-operation button svg {flex:none}
-.return-task {border:var(--rule);padding:6px 10px;color:var(--accent);font-size:12px;border-radius:6px;min-height:36px}
-.deal-step>header small {max-width:100%;overflow-wrap:anywhere}
-@media (max-width:1150px) {
-  .work-progress button {font-size:12px;gap:3px}
-}
-@media (max-width:767px) {
-  .work-frame .stage-picker {width:100%;border:var(--rule);border-radius:7px}
-  .delivery-dates {gap:4px 12px;align-items:center}
-  .delivery-dates time {font-size:14px}
-  .delivery-dates :is(.stage-due,.arrival) {flex:1 1 218px}
-  .delivery-dates .stage-due:not(:has(time)),
-  .delivery-dates .arrival:not(:has(time)) {flex:0 1 auto}
-  .delivery-dates .arrival:not(:has(time))>span:first-child {min-width:auto}
-  .delivery-dates :is(.stage-due,.arrival)>span:first-child {min-width:63px}
-  .delivery-dates .arrival-basis summary {min-height:36px}
-  .work-next {align-items:center;gap:4px 8px;padding:7px 0}
-  .work-next .turn-guide {gap:4px 9px;flex-basis:100%;padding:4px 9px;flex-wrap:wrap;align-items:center}
-  .work-next .turn-content {flex:1 1 156px;gap:1px}
-  .work-next span.turn-party {font-size:12px;padding:4px 6px}
-  .work-next .turn-operation {flex-wrap:wrap;gap:2px 6px}
-  .work-next .turn-operation :is(button,a) {min-height:40px;display:flex;align-items:center}
-  .work-next>button {margin-left:auto}
-  .work-next .record-menu {margin-left:auto}
-  .work-next .record-menu+button {margin-left:0}
-  .work-next .turn-content p {font-size:12px}
-  .return-task {min-height:42px}
-}
 }
 
 @media screen {
@@ -192,17 +127,14 @@
 .ux-checks details li {padding-block:5px;border-top:0}
 .ux-checks details ul {padding-bottom:8px}
 .ux-checks summary {cursor:pointer;padding:9px 16px}
-.ux-checks[data-ready=true] {display:grid;grid-template-columns:minmax(0,1fr) auto;background:#fbfdfc}
-.ux-checks[data-ready=true]>header {justify-content:flex-start;border:0;background:none;padding-block:9px 0;gap:4px 12px}
-.ux-checks[data-ready=true] .ux-checks-ready {grid-column:1/-1;padding-block:4px 10px}
-.ux-checks[data-ready=true] details:not([open]) {grid-area:1/2;border:0}
-.ux-checks[data-ready=true] details:not([open]) summary {padding-bottom:0}
-.ux-checks[data-ready=true] details[open] {grid-column:1/-1}
-@container panel (max-width:510px) {
-  .ux-checks[data-ready=true] {display:block}
-  .ux-checks[data-ready=true] details:not([open]) {border-top:var(--rule)}
-  .ux-checks[data-ready=true] details:not([open]) summary {padding:10px 12px}
-}
+.ux-checks details:first-child {border:0}
+.ux-checks summary {min-height:44px;align-content:center;font-size:13px}
+.ux-checks summary:hover {color:var(--accent)}
+.ux-checks summary span {color:var(--amber);font-weight:600}
+.ux-checks[data-ready=true] summary {color:var(--muted)}
+.ux-checks details p {padding:0 16px 8px}
+.ux-checks details li>svg {color:var(--green)}
+.ux-checks details li:has(button,a)>svg {color:var(--amber)}
 @container checks (max-width:510px) {
   .ux-checks>header,.ux-checks li,.ux-checks-ready,.ux-checks summary {padding-inline:12px}
   .ux-checks li {display:grid;grid-template-columns:16px minmax(0,1fr);align-items:baseline;gap:6px 8px}
@@ -215,24 +147,25 @@
 .ux-callout,.ux-confirm {background:white;border:var(--rule);border-radius:10px;padding:14px 16px;font-size:13px;line-height:1.6;overflow-wrap:anywhere}
 .ux-callout,.ux-confirm>div:first-child {display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between;gap:5px 12px}
 .ux-callout {background:var(--row);padding-block:8px}
-.ux-confirm {container:confirm / inline-size}
+.ux-confirm,.case-confirmed {container:confirm / inline-size}
+.case-confirmed p[role=alert] {padding:8px 0;color:var(--red);font-size:13px}
+.case-quantities {font-size:13px;line-height:1.6;margin-top:8px;font-variant-numeric:tabular-nums}
+.case-quantities li {display:flex;flex-wrap:wrap;gap:2px 16px;align-items:baseline}
+.case-quantities li+li {margin-top:6px}
+.case-quantities span {color:var(--muted)}
 .ux-confirm>div:first-child b {color:var(--accent);font-size:12px}
 .ux-confirm h3 {font-weight:650;font-size:15px}
 .ux-confirm p {color:var(--muted)}
 .ux-confirm>p {margin-top:8px}
 .ux-confirm a {color:var(--accent);text-decoration:underline}
 .ux-confirm p[role=alert] {color:var(--red);background:#fff4f3;padding:12px;border-radius:8px}
-.ux-choice {margin-top:14px;display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(245px,100%),1fr))}
-.ux-choice>div {display:flex;flex-direction:column;gap:6px;align-items:start;background:var(--row);padding:12px 15px;border-radius:8px}
-.ux-choice h4 {font-weight:650;font-size:14px}
-.ux-choice p {flex-grow:1;font-size:12px;margin-bottom:5px}
 .ux-history {margin-top:14px;border-top:var(--rule)}
 .ux-history summary {padding:12px 0 0;cursor:pointer;font-weight:600}
 .ux-history li {display:grid;grid-template-columns:1fr 1fr;gap:4px 12px;padding:10px 0;font-size:12px}
 .ux-history li+li {border-top:var(--rule)}
 .ux-history li span {color:var(--muted)}
 @container confirm (max-width:480px) {
-  .ux-choice button {width:100%;min-height:44px}
+  .case-choice button {width:100%;min-height:44px}
   .ux-history li {display:flex;flex-direction:column}
 }
 }
@@ -299,8 +232,6 @@
 
 @media screen {
 .ux-page-hint {font-size:13px;line-height:1.6;color:var(--muted);margin:5px 0 12px}
-.arrival-missing {display:flex;align-items:center;gap:0 8px;flex-wrap:wrap}
-.arrival-missing button.ux-text-action {min-height:32px;font-size:12px}
 .delivery-trial p {font-size:13px;color:var(--muted);line-height:1.6}
 .delivery-trial .trial-result {font-size:13px;border-radius:8px;padding:12px;background:var(--tint);color:var(--ink)}
 .delivery-trial strong {font-size:16px;color:var(--accent)}
@@ -315,11 +246,6 @@
 .ux-busy span {display:block;height:15px;margin:12px 0;background:var(--work-bg);border-radius:5px}
 .ux-busy span:first-child {max-width:240px}
 .ux-busy span:last-child {width:70%}
-@media (max-width:767px) {
-  .arrival-missing {display:grid;grid-template-columns:1fr auto;width:100%;padding-right:4px}
-  .arrival-missing button.ux-text-action {min-height:42px}
-  .work-next .turn-content .away-reason {display:none}
-}
 }
 
 @media screen {
@@ -341,17 +267,9 @@
 .intake-amounts>div {display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px}
 .intake-amounts>div button {min-height:40px}
 @media (max-width:767px) {
-  .deal-ledger summary span {display:none}
-  .deal-facts summary {padding-inline:3px}
-  .deal-facts dl {gap:0 4px}
-  .work-next .turn-content {min-width:0;flex-basis:122px}
-  .work-next .turn-guide {padding-right:2px}
-  .work-next .turn-guide .turn-party:not([data-party=us])+.turn-content {flex-basis:100%}
   .master-nav {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));width:100%;gap:3px}
   .master-nav button {padding:5px 0;min-width:0;margin-bottom:0;line-height:1.35;display:grid;place-content:center;min-height:48px}
   .master-nav button span {margin:1px 0 0}
-  .work-next .turn-operation button {overflow-wrap:anywhere;white-space:normal}
-  .work-next:has(.turn-operation button)+.deal-split .return-task {display:none}
   .intake-amounts {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:end}
   .intake-amounts>div,.intake-amounts>p,.intake-amounts>label:last-of-type,.intake-amounts>button {grid-column:1/-1}
   .intake-amounts input {width:100%;min-width:0!important;padding-inline:7px}
@@ -362,23 +280,11 @@
 }
 }
 
-@media screen {
-.work-next span.turn-name {color:var(--ink);font-weight:650;font-size:14px;white-space:normal;overflow-wrap:anywhere}
-.work-next .turn-content {min-width:0;overflow-wrap:anywhere}
-.arrival-options {display:flex;align-items:center;gap:3px 15px;flex-wrap:wrap;min-width:0}
-.arrival-options:has(details[open]) {flex-basis:100%}
-.arrival-options .ux-text-action {min-height:30px;font-size:12px}
-.arrival .arrival-partial {font-size:11.5px;color:#80530e}
-.arrival[data-partial=true]:not([data-risk=true]) b {background:var(--row);color:var(--ink)}
-.compact-progress {display:none}
-.work-progress li[data-past=true] button:not([aria-pressed=true]) {border-bottom:3px solid #c7bfff;padding-bottom:3px}
-.work-progress li[aria-current=step] button {border-bottom:3px solid var(--active);padding-bottom:3px}
-@media (max-width:767px) {
-  .delivery-dates .arrival>span.arrival-partial {order:1}
-  .arrival-options .ux-text-action {min-height:40px}
-  .compact-progress {display:flex;flex:0 0 100%;align-items:center;gap:3px;margin:2px 0}
-  .compact-progress span {flex:1;height:4px;border-radius:5px;background:var(--line)}
-  .compact-progress span[data-stage=past] {background:#b6aaff}
-  .compact-progress span[data-stage=now] {height:6px;background:var(--active)}
-}
-}
+.offer-review {border:var(--rule);border-radius:10px;font-size:13px;font-variant-numeric:tabular-nums}
+.offer-review section {padding:12px 16px}
+.offer-review section+section,.offer-review>p {border-top:var(--rule)}
+.offer-review h4 {font-weight:650;margin-bottom:4px}
+.offer-review li {display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 12px;padding:4px 0}
+.offer-review li span:first-child {min-width:6em}
+.offer-review strong {margin-left:auto;font-size:14px}
+.offer-review>p {padding:10px 16px;color:var(--muted);font-size:12px}

@@ -48,11 +48,14 @@ test.beforeEach(async ({ context, request }) => {
 
 test('到着を記録 → 顧客が「受領しました」→ 案件完了。納品書（金額なし）を開け、同じ内容で次の案件をつくれる', async ({ page, request, browser }) => {
   await open(page)
-  await expect(panel(page)).toContainText('到着の記録前')
+  await expect(panel(page).getByRole('button',{ name:'到着を記録して確認を依頼' })).toBeHidden()
+  await panel(page).getByRole('button',{ name:'顧客に届いたら、到着日を入力' }).click()
+  await expect(panel(page).getByLabel('到着日')).toBeFocused()
+  await expect(panel(page)).toContainText('納品書は既定の発行元')
   await expect(panel(page).getByRole('table', { name: '納品の内容' }).getByRole('row')).toHaveCount(2) // 見出し + 承認済みの数量だけ
   expect((await page.request.get(`/deals/${deal}/delivery-note`)).status()).toBe(409) // 受領の前は納品書を開けない
   const link = await ask(page)
-  await expect(panel(page)).toContainText('顧客の確認待ち（メール未送信）'); await expect(panel(page)).toContainText('納品書 PF-TEST-009-D1')
+  await expect(panel(page)).toContainText('メール未送信・共有を確認'); await expect(panel(page)).toContainText('納品書 PF-TEST-009-D1')
 
   const customer = await customerPage(browser)
   await customer.page.goto(link); await customer.page.waitForLoadState('networkidle')
@@ -91,7 +94,7 @@ test('到着を記録 → 顧客が「受領しました」→ 案件完了。�
 
   // 別工程に戻っても、現在の日付と以前の製造計画を混同しない。
   for (const [step, section] of [[10,'製造の予定'],[11,'発送の内容']] as const) {
-    await page.goto(`/deals/${deal}?step=${step}`)
+    await page.goto(`/deals/${deal}?step=${step}&from=%2Fdeals%3Fscope%3Dtodo`)
     const info=page.getByLabel(section,{exact:true})
     await expect(info).toContainText('到着日')
     await expect(info).toContainText(s.deal_receipts[0].arrived_on.replaceAll('-','/'))
@@ -101,7 +104,20 @@ test('到着を記録 → 顧客が「受領しました」→ 案件完了。�
       await expect(page.getByText(/製造計画での到着目安/)).toContainText(day(-5).replaceAll('-','/'))
     } else {
       await expect(page.getByText('顧客に届いたら到着日を記録します。',{exact:false})).toHaveCount(0)
-      await page.getByRole('link',{name:'検収を開く',exact:true}).click()
+      const openReceipt=page.getByRole('link',{name:'検収を開く',exact:true})
+      await expect(openReceipt).toHaveAttribute('href',`/deals/${deal}?step=12`)
+      const requests: string[] = []
+      page.on('request',r=>{
+        const url = new URL(r.url())
+        if (r.method()==='GET' && url.pathname===`/deals/${deal}` && url.searchParams.get('step')==='12') requests.push(url.pathname)
+      })
+      await openReceipt.click()
+      await expect(panel(page)).toContainText('案件完了')
+      await expect(page.locator('#case-step-work')).toBeFocused()
+      expect(new URL(page.url()).searchParams.get('from')).toBe('/deals?scope=todo')
+      expect(requests).toHaveLength(0)
+      await page.reload()
+      await expect(page.getByRole('link',{name:'← 案件一覧へ戻る'})).toHaveAttribute('href','/deals?scope=todo')
       await expect(panel(page)).toContainText('案件完了')
     }
   }
@@ -120,10 +136,14 @@ test('到着を記録 → 顧客が「受領しました」→ 案件完了。�
 
 test('取り消して依頼し直せる。電話での受領は営業が記録。取り消したリンクとスマホ幅も確認', async ({ page, request, browser }) => {
   await open(page)
+  await panel(page).getByRole('button',{ name:'顧客に届いたら、到着日を入力' }).click()
   const first = await ask(page)
+  await panel(page).getByText('別途受領の連絡があった場合・依頼の取り消し').click()
   await panel(page).getByRole('button', { name: '確認依頼を取り消す' }).click()
   await page.getByRole('dialog', { name: '確認依頼を取り消す' }).getByRole('button', { name: '取り消す' }).click()
-  await expect(panel(page)).toContainText('到着の記録前')
+  await expect(panel(page).getByRole('button',{ name:'到着を記録して確認を依頼' })).toBeHidden()
+  await panel(page).getByRole('button',{ name:'顧客に届いたら、到着日を入力' }).click()
+  await expect(panel(page).getByLabel('到着日')).toBeFocused()
   const gone = await customerPage(browser, 390)
   await gone.page.goto(first)
   await expect(gone.page.getByRole('status')).toContainText('取り消されました')
@@ -135,7 +155,7 @@ test('取り消して依頼し直せる。電話での受領は営業が記録�
   await expect(panel(page)).toContainText(`到着日 ${day(-2).replace(/-/g, '/')}`)
   const dates = page.getByRole('group',{name:'希望日と到着日'})
   await expect(dates.locator('.arrival time')).toHaveAttribute('datetime',day(-2))
-  await dates.getByText('日付の根拠').click()
+  await dates.getByRole('button',{name:/日付の根拠/}).click()
   await expect(dates).toContainText('受領確認中')
   await expect(page.getByRole('region',{name:'次の対応'})).not.toContainText('対応完了')
   await gone.page.goto(second)
@@ -143,6 +163,7 @@ test('取り消して依頼し直せる。電話での受領は営業が記録�
   expect(await gone.page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0)
   await shot(gone.page, '92-mobile-receipt')
   await gone.context.close()
+  await panel(page).getByText('別途受領の連絡があった場合・依頼の取り消し').click()
   await panel(page).getByRole('button', { name: '受領済みとして記録' }).click()
   await page.getByRole('dialog', { name: '受領済みとして記録' }).getByRole('button', { name: '記録する' }).click()
   await expect(panel(page)).toContainText('（営業が記録）'); await expect(panel(page)).toContainText('案件完了')
@@ -162,4 +183,20 @@ test('発送完了の前は検収を始められない', async ({ page, request 
   await expect(panel(page).getByRole('button')).toHaveCount(0)
   await panel(page).getByRole('link', { name: '発送を開く' }).click()
   await expect(page).toHaveURL(/step=11/)
+})
+
+test('請求書と会社設定のどちらにも発行元がなければ、到着記録の前に不足と解消先を示す', async ({ page, request }) => {
+  await post(request, 'order_agreements', { deal_id: deal, status:'agreed', snapshot:{lines:[], total_jpy:330000} })
+  const result = await request.patch(`${fixture}/rest/v1/issuer_companies?is_default=eq.true`, {data:{is_default:false}})
+  expect(result.ok()).toBe(true)
+  const before=await state(request)
+  expect(before.issuer_companies.some((i:{is_default:boolean})=>i.is_default)).toBe(false)
+  await open(page)
+  await panel(page).getByRole('button',{ name:'顧客に届いたら、到着日を入力' }).press('Enter')
+  await expect(panel(page).getByText('納品書の発行元',{exact:true})).toBeVisible()
+  await expect(panel(page).getByRole('link',{name:'会社の設定へ'})).toHaveAttribute('href','/settings/companies')
+  await expect(panel(page).getByRole('button',{name:'到着を記録して確認を依頼'})).toBeDisabled()
+  const after=await state(request)
+  expect(after.deal_receipts).toEqual(before.deal_receipts)
+  expect(after.notifications).toEqual(before.notifications)
 })

@@ -57,9 +57,10 @@ test('承認済みの見積から請求書を発行 → 顧客がボタンを押
   await expect(page.getByRole('button', { name: '請求書をつくる', exact: true })).toHaveCount(0) // 従来の帳票操作は出さない
   await shot(page, '50-invoice-before')
   const link = await issue(page)
-  await expect(page.locator('.deal-identity')).toContainText('請求額（税込）')
-  await expect(page.locator('.deal-identity')).toContainText('¥185,493')
-  await expect(panel(page)).toContainText('承認待ち（メール未送信）')
+  await page.getByRole('button',{name:'案件情報',exact:true}).click()
+  await expect(page.getByLabel('案件の状況')).toContainText('請求額（税込）')
+  await expect(page.getByLabel('案件の状況')).toContainText('¥185,493')
+  await expect(panel(page)).toContainText('メール未送信・共有を確認')
   await expect(panel(page)).toContainText('PF-TEST-005-I1 ・ 株式会社FOOD&COMPANY')
 
   const customer = await customerPage(browser)

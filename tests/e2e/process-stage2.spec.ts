@@ -69,6 +69,14 @@ test('商品を登録すると、名前が自動で付き、仕様・数量・�
   expect(variant).toMatchObject({ size_mode: 'box', width_mm: 120, height_mm: 200, depth_mm: 40, material: 'クラフト紙', print_color_count: '4色（フルカラー）', accessories: ['ジップ', 'バルブ'] })
   expect(s.deal_quotes.filter((q: { variant_id: string }) => q.variant_id === variant.id).map((q: { quantity: number }) => q.quantity).sort((a: number, b: number) => a - b)).toEqual([1000, 5000, 12000, 20000])
   expect(s.deals.find((d: { id: string }) => d.id === newDeal).process_stage).toBe(2)
+  const next=page.getByRole('region',{name:'次の対応',exact:true})
+  await expect(next.getByRole('heading')).toHaveText('仕様・数量の確認を依頼')
+  await expect(page.getByRole('button',{name:'顧客確認・工場見積を開く'})).toHaveCount(0)
+  await next.getByRole('button',{name:'次の作業へ'}).press('Enter')
+  await expect(page).toHaveURL(/step=3/)
+  await expect(page.getByRole('list',{name:'現在の商品と見積数量'})).toContainText('1,000個 / 5,000個 / 12,000個 / 20,000個')
+  await expect(page.getByRole('button',{name:'確認メールを送る'})).toBeEnabled()
+  expect((await state(request)).customer_confirmations).toEqual(s.customer_confirmations)
 })
 
 test('キーボードなし（押すだけ）で登録でき、大きさ未定でも登録できる。数量なしは理由つきで止まる', async ({ page, request }) => {
@@ -257,6 +265,7 @@ test('入力の途中で別の工程へ移ろうとすると確認が出て、�
   await pick(page, '種類', '袋'); await pick(page, 'よく使う数量', '1,000')
   let asked = ''
   page.once('dialog', d => { asked = d.message(); d.dismiss() })
+  await page.getByRole('button', { name: /全工程を表示/ }).click()
   await page.getByRole('list', { name: '工程の進み具合' }).getByRole('button', { name: /3 工場見積/ }).click()
   expect(asked).toContain('未保存')
   await expect(page).toHaveURL(/step=2/)

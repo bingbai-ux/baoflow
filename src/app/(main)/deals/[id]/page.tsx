@@ -19,7 +19,6 @@ import { getDealShipment } from '@/lib/actions/deal-shipment'
 import { listDealReceipts } from '@/lib/actions/deal-receipt'
 import { getTalkContext } from '@/lib/actions/deal-talk'
 import { approvedAmount, waitingLabel } from '@/lib/deals/case-workspace'
-import { CaseReturnLink } from '@/components/deals/case-return-link'
 import { readPages } from '@/lib/supabase/read-pages'
 import { inventoryProgress, invoiceTotal, rfqProgress, type RfqEvidence } from '@/lib/process/work'
 import { formatJPY } from '@/lib/utils/format'
@@ -160,29 +159,29 @@ export default async function DealDetailPage({ params }: Props) {
   const billed = invoiceTotal(invoice?.snapshot?.total_jpy)
 
   return (
-    <>
-      <header className="deal-title">
-        <div className="deal-trail">
-          <CaseReturnLink /><span>/</span><span>{deal.deal_code}</span>
-          <Link href={`/deals/${id}/edit`}>編集</Link>
-        </div>
-        <div className="deal-identity">
-          <h1>{deal.deal_name || '案件名未設定'}</h1>
-          <span>{deal.client_name_text || '取引先未設定'}{deal.brand_text && ' ・ ' + deal.brand_text}</span>
-          <div><small>{invoice ? '請求額（税込）' : '採用額（税込）'}</small>
-            <strong>{invoice ? billed == null ? '金額を確認できません' : formatJPY(billed) : amount.label || formatJPY(amount.total)}</strong>
-          </div>
-        </div>
+    <DealFlow
+      actorId={user.id}
+      title={<>
+        <h1>{deal.deal_name || '案件名未設定'}</h1>
+        <span>{deal.client_name_text || '取引先未設定'}{deal.brand_text && ' ・ ' + deal.brand_text}</span>
         {!invoice && amount.missing > 0 && <p role="alert">金額未登録 {amount.missing}件 · 登録済み分 {formatJPY(amount.total)}</p>}
-        <div className="deal-facts">
-          <dl aria-label="案件の状況">
+        {hasLegacyQuotes&&<details className="mb-3 rounded-card border border-[#E2E1DA] p-3"><summary className="min-h-11 cursor-pointer font-bold">旧仕様・見積との対応を確認</summary><p className="text-xs mb-3">出自と採用見積との対応は未確認です。旧仕様を閲覧しても新商品へ自動紐付けしません。新発注の前に原仕様・工場見積と照合し、確認した商品・仕様で新価格版を作成してください。旧履歴・金額は保持します。</p>{legacy.data?.length?legacy.data.map(spec=><div key={spec.id} className="border-t border-[#E2E1DA] py-3 text-xs"><p className="font-bold">{spec.product_name||'名称未登録'} · 旧仕様 {spec.id.slice(0,8)}</p><p>分類 {spec.product_category||'未登録'} ／ 高さ {spec.height_mm??'未登録'}・幅 {spec.width_mm??'未登録'}・奥行 {spec.depth_mm??'未登録'} mm</p><p>素材 {spec.material_category||'未登録'} ／ 印刷 {spec.printing_method||'未登録'} ／ 色 {spec.print_colors||'未登録'}</p><p>加工 {spec.processing_list?.join('・')||'未登録'}</p></div>):<p className="text-xs">旧仕様の記録はありません。原資料から確認が必要です。</p>}</details>}
+      </>}
+      caseInfo={
+        <div className="deal-facts" role="group" aria-label="案件の状況">
+          <dl>
             <div><dt>運営担当</dt><dd>{flowDeal.sales_user?.display_name || <Link href={`/deals/${id}/edit`}>担当を設定</Link>}</dd></div>
-            <div><dd><details><summary>連絡待ちの設定</summary>
+            <div><dt>{invoice ? '請求額（税込）' : '採用額（税込）'}</dt>
+              <dd>{invoice ? billed == null ? '金額を確認できません' : formatJPY(billed) : amount.label || formatJPY(amount.total)}</dd></div>
+          </dl>
+          <div className="case-settings">
+            <Link href={`/deals/${id}/edit`}>案件を編集</Link>
+            <details><summary>連絡待ちの設定</summary>
               <div className="manual-wait">{deal.archived_at ? waitingLabel(deal.waiting_on) : <WaitingOnBadge dealId={deal.id} value={deal.waiting_on} />}
               <p>連絡のための手動メモです。次の担当は工程の記録から表示します。</p></div>
-            </details></dd></div>
-          </dl>
-          <details className="deal-ledger"><summary aria-label="業務台帳を開く">業務台帳<span>を開く</span></summary>
+            </details>
+          </div>
+          <details className="deal-ledger"><summary>業務台帳を開く</summary>
             <nav aria-label="案件の業務台帳">
               <Link href={`/deals/${id}/samples`}>サンプル手配・未請求費用を確認</Link>
               <Link href={`/deals/${id}/settlement`}>顧客承認・実着金を確認</Link>
@@ -192,41 +191,38 @@ export default async function DealDetailPage({ params }: Props) {
             </nav>
           </details>
         </div>
-      </header>
-      {hasLegacyQuotes&&<details className="mb-3 rounded-card border border-[#E2E1DA] p-3"><summary className="min-h-11 cursor-pointer font-bold">旧仕様・見積との対応を確認</summary><p className="text-xs mb-3">出自と採用見積との対応は未確認です。旧仕様を閲覧しても新商品へ自動紐付けしません。新発注の前に原仕様・工場見積と照合し、確認した商品・仕様で新価格版を作成してください。旧履歴・金額は保持します。</p>{legacy.data?.length?legacy.data.map(spec=><div key={spec.id} className="border-t border-[#E2E1DA] py-3 text-xs"><p className="font-bold">{spec.product_name||'名称未登録'} · 旧仕様 {spec.id.slice(0,8)}</p><p>分類 {spec.product_category||'未登録'} ／ 高さ {spec.height_mm??'未登録'}・幅 {spec.width_mm??'未登録'}・奥行 {spec.depth_mm??'未登録'} mm</p><p>素材 {spec.material_category||'未登録'} ／ 印刷 {spec.printing_method||'未登録'} ／ 色 {spec.print_colors||'未登録'}</p><p>加工 {spec.processing_list?.join('・')||'未登録'}</p></div>):<p className="text-xs">旧仕様の記録はありません。原資料から確認が必要です。</p>}</details>}
-      <DealFlow
-        financeHold={financeHold}
-        inbound={inventoryProgress(inbound.data || [])}
-        processStage={deal.process_stage}
-        options={options}
-        confirmation={confirmation}
-        offers={offers}
-        agreements={agreements}
-        issuers={issuers}
-        intake={intake}
-        production={production}
-        shipment={shipment}
-        receipts={receipts}
-        talkContext={talkContext}
-        factoryExtras={factoryExtras}
-        pricingDefaults={{ fx: Number(settings.data.default_exchange_rate) || 0, tax: Number(settings.data.default_tax_rate), ratio: Number(settings.data.default_cost_ratio) || null }}
-        dueDate={deal.desired_delivery_date}
-        today={todayInJapan()}
-        archived={!!deal.archived_at}
-        deal={flowDeal as never}
-        products={(products || []) as never}
-        catalog={catalog}
-        variants={variants as never}
-        quotes={(quotes || []) as never}
-        designFiles={designFiles}
-        documents={(documents || []) as FlowDocument[]}
-        rfqCount={rfqCount}
-        rfqState={rfqProgress(requests)}
-        factoryOrders={factoryOrderResult.orders}
-        factories={factories}
-        statusHistory={historyLite}
-        communications={(communications || []) as never}
-      />
-    </>
+      }
+      financeHold={financeHold}
+      inbound={inventoryProgress(inbound.data || [])}
+      processStage={deal.process_stage}
+      options={options}
+      confirmation={confirmation}
+      offers={offers}
+      agreements={agreements}
+      issuers={issuers}
+      intake={intake}
+      production={production}
+      shipment={shipment}
+      receipts={receipts}
+      talkContext={talkContext}
+      factoryExtras={factoryExtras}
+      pricingDefaults={{ fx: Number(settings.data.default_exchange_rate) || 0, tax: Number(settings.data.default_tax_rate), ratio: Number(settings.data.default_cost_ratio) || null }}
+      dueDate={deal.desired_delivery_date}
+      today={todayInJapan()}
+      archived={!!deal.archived_at}
+      deal={flowDeal as never}
+      products={(products || []) as never}
+      catalog={catalog}
+      variants={variants as never}
+      quotes={(quotes || []) as never}
+      designFiles={designFiles}
+      documents={(documents || []) as FlowDocument[]}
+      rfqCount={rfqCount}
+      rfqState={rfqProgress(requests)}
+      factoryOrders={factoryOrderResult.orders}
+      factories={factories}
+      statusHistory={historyLite}
+      communications={(communications || []) as never}
+    />
   )
 }

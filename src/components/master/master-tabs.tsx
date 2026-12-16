@@ -6,7 +6,7 @@ import { Search, Plus } from 'lucide-react'
 import { WorkDialog } from '@/components/ui/work-dialog'
 import type { Client, Factory, Profile } from '@/lib/types'
 import { formatJPY } from '@/lib/utils/format'
-import Link from 'next/link'
+import { ClientProfileLink } from '@/components/process/client-profile-link'
 import { FactoryDetail } from './factory-detail'
 import { StaffDetail } from './staff-detail'
 import { PartnerDetail } from './partner-detail'
@@ -160,16 +160,13 @@ export function MasterTabs({
               <ul>
                 {filteredClients.map((c) => (
                   <li key={c.id}>
-                    <Link href={`/clients/${c.id}`} className="client-index-row">
-                      <div className="text-[12px] font-display font-semibold text-[#351E28] truncate">
-                        {c.short_name || c.company_name}
-                      </div>
+                    <ClientProfileLink id={c.id} name={c.short_name || c.company_name}>
                       <div className="text-[10px] text-[#84787D] mt-0.5 truncate">{c.industry || '業種未設定'}</div>
                       <div className="text-[10px] text-[#666C14] font-display tabular-nums mt-0.5">
                         {c.missing_amounts > 0 ? <>登録分 {formatJPY(c.approved_total_jpy)}・金額未登録 {c.missing_amounts}件</> : <>採用額 {formatJPY(c.approved_total_jpy)}</>}
                         <span className="ml-2">納品済み以外 {c.in_progress_count}件</span>
                       </div>
-                    </Link>
+                    </ClientProfileLink>
                   </li>
                 ))}
               </ul>

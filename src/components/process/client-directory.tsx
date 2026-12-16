@@ -2,7 +2,7 @@
 
 // 再設計 工程1: 取引先マスターの一覧（1行=1社の表・並び替え・検索・新規登録）。
 
-import Link from 'next/link'
+import { ClientProfileLink } from './client-profile-link'
 import { useMemo, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { NewClientForm } from '@/components/process/new-project-flow'
@@ -47,7 +47,10 @@ export function ClientDirectory({ clients }: { clients: DirectoryClient[] }) {
         </div>
         {rows.map(c => (
           <div key={c.id} role="row" className={grid + ' grid grid-cols-2 gap-x-3 border-b border-[#E2E1DA] p-3 last:border-0 hover:bg-[#FBFAF6] lg:gap-0 lg:p-0'}>
-            <div role="cell" className="col-span-2 lg:col-span-1 lg:p-3"><Link href={`/clients/${c.id}`} className="block min-h-[24px] text-[13px] font-bold underline-offset-4 hover:underline">{c.name}</Link>{c.industry && <span className="block text-[11px] text-[#84787D]">{c.industry}</span>}</div>
+            <div role="cell" className="col-span-2 min-w-0 lg:col-span-1 lg:px-3">
+              <ClientProfileLink id={c.id} name={c.name} />
+              {c.industry && <span className="block pb-2 text-[11px] text-[#84787D]">{c.industry}</span>}
+            </div>
             <div role="cell" className="text-[12px] lg:p-3"><span className="text-[11px] text-[#84787D] lg:hidden">ブランド </span>{c.brands.join('・') || '—'}</div>
             <div role="cell" className="text-[12px] lg:p-3"><span className="text-[11px] text-[#84787D] lg:hidden">担当者 </span>{c.contacts.join('・') || '未登録'}</div>
             <div role="cell" className="text-[12px] tabular-nums lg:p-3"><span className="text-[11px] text-[#84787D] lg:hidden">案件 </span>{c.dealCount}件</div>

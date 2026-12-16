@@ -75,8 +75,12 @@ test('原価率と提示単価が相互に計算され、保存 → 提示 → �
   await expect(panel(page).getByRole('button', { name: '第1回お見積を送る' })).toBeEnabled()
   expect((await state(request)).deal_quotes.find((x: { id: string }) => x.id === q(1))).toMatchObject({ selling_price_jpy: 60, total_billing_jpy: 60000, total_billing_tax_jpy: 66000, exchange_rate: 150 })
 
+  const review=panel(page).getByRole('group',{name:'提示する見積の金額'})
+  await expect(review).toContainText('単価 ¥25.5（税別）')
+  await expect(review).toContainText('税込 ¥140,250')
+  await expect(review.getByRole('listitem')).toHaveCount(3)
   const link = await sendOffer(page, 1)
-  await expect(panel(page)).toContainText('第1回 返事待ち（メール未送信）')
+  await expect(panel(page)).toContainText('第1回 メール未送信・共有を確認')
   await expect(field(page, '平袋 1,000個 提示単価')).toBeDisabled() // 返事待ちの間は価格を変えられない
   await shot(page, '41-price-waiting')
 
@@ -168,6 +172,7 @@ test('原価割れは保存できず、提示の取り消しで価格を直せ�
   await panel(page).getByRole('button', { name: '提示を取り消す' }).click()
   await page.getByRole('dialog', { name: '提示を取り消す' }).getByRole('button', { name: '取り消す' }).click()
   await expect(panel(page)).toContainText('未提示')
+  await panel(page).getByRole('button',{name:'原価・提示価格の確認と編集'}).click()
   await expect(field(page, '平袋 1,000個 提示単価')).toBeEnabled()
   await expect(panel(page).getByRole('button', { name: '第2回お見積を送る' })).toBeEnabled()
 
@@ -189,6 +194,6 @@ test('原価割れは保存できず、提示の取り消しで価格を直せ�
   await phone.context.close()
   await page.setViewportSize({ width: 390, height: 844 })
   await open(page)
-  await expect(panel(page)).toContainText('第2回 返事待ち')
+  await expect(panel(page)).toContainText('第2回 メール未送信・共有を確認')
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0)
 })

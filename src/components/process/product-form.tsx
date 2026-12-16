@@ -4,7 +4,7 @@
 // 基本はすべて「押して選ぶ」。選択肢にないときだけ各項目の自由記入欄を使う。
 // 順番: ①種類・形状・ディテール → ②素材・印刷・付属品 → ③大きさ → ④数量 → ⑤配送 → ⑥サンプル・食品検査 → ⑦備考
 
-import { useEffect, useMemo, useRef, useState, useTransition } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useTransition } from 'react'
 import Link from 'next/link'
 import type { CatalogNode } from '@/lib/actions/catalog'
 import type { OptionItem } from '@/lib/actions/product-master'
@@ -191,13 +191,17 @@ export function ProductForm({ dealId, productId, initial, source, catalog, optio
       ['備考', f.memo],
     ],
   ]
+  const [focusRequest, setFocusRequest] = useState<{ id:string } | null>(null)
+  useLayoutEffect(() => {
+    if (focusRequest) focusTask(focusRequest.id)
+  }, [focusRequest])
   const go = (n: number, focus = 'part-guide') => {
     setAll(false)
     setPart(n)
-    requestAnimationFrame(() => focusTask(focus))
+    setFocusRequest({ id:focus })
   }
   const correct = (n: number, id: string) => {
-    if (all) requestAnimationFrame(() => focusTask(id))
+    if (all) setFocusRequest({ id })
     else go(n, id)
     return false
   }

@@ -22,7 +22,9 @@ const record = async (page: Page, name: string) => {
   if (name === '工場がデータを確認') {
     await expect(panel(page).getByText(/工場確認済み/)).toBeVisible()
     await expect(panel(page).locator('ol[aria-label="入稿の手順"]')).toBeHidden()
-  } else await expect(step(page, name)).toContainText('記録済み')
+  } else {
+    await expect(panel(page).getByRole('list', { name: '入稿の手順' }).locator(':scope > li').filter({ hasText: name })).toContainText('記録済み')
+  }
 }
 const attach = (page: Page, label: string, name: string) => panel(page).getByLabel(label).setInputFiles({ name, mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.4 test') })
 
@@ -42,9 +44,12 @@ test('顧客がデータを用意: ファイル登録 → 受領 → 工場へ �
   await post(request, 'order_agreements', { deal_id: deal, seq: 1, invoice_number: 'PF-TEST-006-I1', token: 'seeded-agreement-6', status: 'agreed', issue_date: '2026-11-20', due_date: '2026-12-20', snapshot: { lines: [], subtotal_jpy: 300000, total_jpy: 330000, issuer: { name: '株式会社FOOD&COMPANY' } }, created_at: '2026-11-20T00:00:00Z' })
   await open(page)
   await expect(panel(page)).toContainText('進め方を選ぶ'); await expect(panel(page)).toContainText('未払い')
-  const start = panel(page).getByRole('button', { name: '製作開始へ進む' })
+  const start = panel(page).locator('#intake-start')
+  await expect(start).toBeHidden()
   await expect(start).toBeDisabled()
   await panel(page).getByRole('button', { name: '顧客がデータを用意' }).click()
+  await expect(panel(page).getByRole('list', { name: '入稿の手順' }).locator(':scope > li:visible')).toHaveCount(1)
+  await panel(page).getByRole('button',{name:/全3手順/}).click()
   await expect(panel(page).getByRole('list', { name: '入稿の手順' }).getByRole('listitem').filter({ has: page.locator('p.font-bold') })).toHaveCount(3)
   await expect(step(page, '顧客から入稿データを受け取る').getByRole('button', { name: '記録する' })).toBeDisabled() // ファイルを登録するまで記録できない
   await attach(page, '入稿データのファイルを選ぶ', 'デザイン final.pdf')
@@ -55,6 +60,7 @@ test('顧客がデータを用意: ファイル登録 → 受領 → 工場へ �
   await record(page, '顧客から入稿データを受け取る')
   await expect(panel(page).getByRole('button', { name: /を削除$/ })).toHaveCount(0) // 受領を記録したファイルは消せない
   await record(page, '入稿データを工場へ渡す')
+  await panel(page).getByText('入稿方法　顧客が用意', {exact:true}).click()
   await expect(panel(page).getByRole('button', { name: '工場の雛形を使う' })).toBeDisabled() // 記録を始めたら進め方は変えられない
   await record(page, '工場がデータを確認')
   await expect(panel(page)).toContainText('工場確認済み')
@@ -92,7 +98,8 @@ test('工場の雛形を使う: 5つの手順を順に記録。直前の記録�
   await post(request, 'order_agreements', { deal_id: deal, seq: 1, invoice_number: 'PF-TEST-006-I1', token: 'seeded-agreement-6', status: 'agreed', issue_date: '2026-11-20', due_date: '2026-12-20', snapshot: { lines: [], subtotal_jpy: 300000, total_jpy: 330000, issuer: { name: '株式会社FOOD&COMPANY' } }, created_at: '2026-11-20T00:00:00Z' })
   await open(page)
   await panel(page).getByRole('button', { name: '工場の雛形を使う' }).click()
-  await expect(panel(page)).toContainText('次: 工場から雛形を受け取る')
+  await expect(step(page,'工場から雛形を受け取る')).toBeVisible()
+  await expect(panel(page).locator('#intake-steps')).toContainText('1 / 5')
   await attach(page, '雛形のファイルを選ぶ', 'template.ai'); await attach(page, '雛形のファイルを選ぶ', 'wrong.ai')
   const templates = panel(page).getByRole('list', { name: '雛形のファイル' })
   await expect(templates.getByRole('listitem')).toHaveCount(2)
@@ -101,6 +108,7 @@ test('工場の雛形を使う: 5つの手順を順に記録。直前の記録�
   expect((await state(request)).storage_objects).toHaveLength(1) // 保管場所からも消える
   await record(page, '工場から雛形を受け取る'); await record(page, '雛形を顧客へ渡す')
   expect((await state(request)).deals.find((d: { id: string }) => d.id === deal).waiting_on).toBe('client')
+  await panel(page).getByRole('button',{name:/全5手順/}).click()
   // 取り消せるのは直前の記録だけ
   await expect(step(page, '工場から雛形を受け取る').getByRole('button', { name: '取り消す' })).toHaveCount(0)
   await step(page, '雛形を顧客へ渡す').getByRole('button', { name: '取り消す' }).click()
@@ -115,7 +123,8 @@ test('工場の雛形を使う: 5つの手順を順に記録。直前の記録�
   await expect(panel(page)).toContainText('$300.00（30%）')
   await panel(page).getByRole('button', { name: '振込の記録を取り消す' }).click()
   await expect(panel(page)).toContainText('未払い')
-  await expect(panel(page).getByRole('button', { name: '製作開始へ進む' })).toBeDisabled()
+  await expect(panel(page).locator('#intake-start')).toBeHidden()
+  await expect(panel(page).locator('#intake-start')).toBeDisabled()
   const s = await state(request)
   expect(Object.entries(s.deal_intakes[0]).filter(([k, v]) => k.endsWith('_at') && k !== 'production_started_at' && v).length).toBe(5)
   await page.setViewportSize({ width: 390, height: 844 })
@@ -139,4 +148,29 @@ test('契約成立の前は入稿を始められない', async ({ page, request 
   await panel(page).getByRole('link', { name: '請求・契約を開く' }).click()
   await expect(page).toHaveURL(/step=8/)
   expect((await state(request)).deal_intakes || []).toHaveLength(0)
+})
+
+test('入稿の作業から未完了の振込確認へキーで移動しても、記録は変わらない', async ({ page, request }) => {
+  await post(request, 'order_agreements', { deal_id: deal, seq: 1, invoice_number: 'PF-TEST-006-I1', status: 'agreed',
+    issue_date: '2026-11-20', due_date: '2026-12-20', snapshot: { lines: [{ name:'平袋', quantity:5000, unit_jpy:60, net_jpy:300000 }], subtotal_jpy:300000, tax_rate:10, total_jpy:330000 } })
+  // 代役DBは最初の参照で空の一覧を用意する。入稿が0件であることを先に読み取る。
+  const rows = await request.get(fixture+'/rest/v1/deal_intakes?deal_id=eq.'+deal)
+  expect(rows.ok()).toBe(true)
+  expect(await rows.json()).toEqual([])
+  const before = await state(request)
+  await page.setViewportSize({ width: 320, height: 720 })
+  await open(page)
+  const payment = page.locator('#intake-payment')
+  await expect(payment).toBeHidden()
+  const checks = panel(page).getByRole('group',{name:'製作開始の準備のチェックリスト'})
+  await checks.locator('summary').press('Enter')
+  await checks.getByRole('button',{name:'振込の記録へ'}).press('Enter')
+  await expect(payment).toBeFocused()
+  await expect(payment).toBeInViewport()
+  await page.goto(`/deals/${deal}?step=8`)
+  const invoice=page.getByRole('region',{name:'請求書と契約'})
+  await expect(invoice).toContainText('発行元の記録なし')
+  await expect(invoice.getByRole('table')).toContainText('330,000')
+  const after = await state(request)
+  for (const key of ['deals','deal_intakes','order_agreements','notifications']) expect(after[key]).toEqual(before[key])
 })

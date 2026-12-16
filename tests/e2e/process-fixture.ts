@@ -19,7 +19,34 @@ export const post = (request: APIRequestContext, table: string, data: object) =>
 export async function fits(page:Page) {
   const widths = await page.evaluate(() => {
     const container = document.querySelector('#main-content, #portal-content') ?? document.documentElement
-    return [document.documentElement.scrollWidth - innerWidth, container.scrollWidth - container.clientWidth]
+    const flow = document.querySelectorAll('.deal-work, .case-route, .case-focus, .step-fields')
+    return [document.documentElement.scrollWidth - innerWidth, container.scrollWidth - container.clientWidth,
+      Math.max(0, ...Array.from(flow, el => el.scrollWidth - el.clientWidth))]
   })
-  expect(widths).toEqual([0,0])
+  expect(widths).toEqual([0,0,0])
+}
+
+/** 案件の工程を閲覧する。手動の工程変更は使わない。 */
+export async function viewStage(page: Page, stage: number) {
+  const toggle = page.getByRole('button', { name: /全工程を表示/ })
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+  await toggle.click()
+  const bar = page.getByRole('list', { name: '工程の進み具合' })
+  await bar.getByRole('button', { name: new RegExp('^' + stage + ' ') }).click()
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+}
+
+/** 欄が現れた直後に操作したとき、次の描画で別の欄に戻されないことを確認する。 */
+export async function focusOnAppearance(page: Page, selector: string, open: () => Promise<void>) {
+  await page.evaluate(selector => {
+    const observer = new MutationObserver(() => {
+      const field = document.querySelector<HTMLInputElement>(selector)
+      if (field) { observer.disconnect(); field.focus() }
+    })
+    observer.observe(document.getElementById('case-step-work')!, {subtree:true,childList:true})
+  }, selector)
+  await open()
+  await page.locator(selector).first().waitFor()
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+  await expect(page.locator(selector).first()).toBeFocused()
 }

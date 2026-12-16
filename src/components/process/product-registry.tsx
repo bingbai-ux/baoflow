@@ -2,7 +2,7 @@
 
 // 再設計 工程2: 案件の商品一覧（1商品=1カード）。追加・編集・コピー・並べ替え（つかんで動かす / 上下ボタン）・削除。
 
-import { useEffect, useRef, useState, useTransition } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
 import { Copy, GripVertical, Pencil, Trash2 } from 'lucide-react'
 import type { CatalogNode } from '@/lib/actions/catalog'
@@ -46,7 +46,7 @@ function toForm(p: Product, v: Variant | undefined, quantities: number[]): Produ
 
 export function ProductRegistry({ dealId, products: rows, variants, quotes, catalog, options, readOnly, onEditorChange, onContinue }: {
   dealId: string; products: DealProduct[]; variants: DealProductVariant[]; quotes: QuoteLite[]; catalog: CatalogNode[]; options: OptionItem[]
-  onContinue: () => void; readOnly?: boolean; onEditorChange?: (editing: boolean) => void
+  onContinue?: () => void; readOnly?: boolean; onEditorChange?: (editing: boolean) => void
 }) {
   const router = useRouter()
   const { toast } = useUi()
@@ -65,19 +65,22 @@ export function ProductRegistry({ dealId, products: rows, variants, quotes, cata
   const quantitiesOf = (v?: Variant) => v ? [...new Set(quotes.filter(q => q.variant_id === v.id && q.quantity != null).map(q => Number(q.quantity)))].sort((a, b) => a - b) : []
 
   const needsQuantity = products.filter(p => !quantitiesOf(variantsOf(p.id)[0]).length)
-  const closeEditor = () => {
-    setEditor(null)
-    requestAnimationFrame(() => opener.current?.focus())
-  }
+  // 開閉後の最初の描画までに移動を済ませ、利用者が続けて選んだ入力欄からフォーカスを奪わない。
+  useLayoutEffect(() => {
+    if (editor) {
+      const form = document.getElementById('product-editor')
+      form?.focus({ preventScroll: true })
+      form?.scrollIntoView({ block:'start' })
+    } else {
+      opener.current?.focus()
+      opener.current = null
+    }
+  }, [editor])
+  const closeEditor = () => setEditor(null)
   const open = (mode: 'new' | 'edit' | 'copy', p?: Product) => {
     if (editor && !window.confirm('入力中の内容を捨てて、別の入力を始めますか？')) return
     setError(null)
     opener.current = document.activeElement as HTMLElement | null
-    requestAnimationFrame(() => {
-      const editor = document.getElementById('product-editor')
-      editor?.focus({ preventScroll: true })
-      editor?.scrollIntoView({ block:'start' })
-    })
     const variant = p && variantsOf(p.id)[0]
     setEditor({ mode, source: { mode, sample: p?.sample_required, food: p?.food_inspection_required }, productId: mode === 'edit' && p ? p.id : null, initial: p ? toForm(p, variant, quantitiesOf(variant)) : EMPTY_PRODUCT, key: Date.now() })
   }
@@ -107,16 +110,16 @@ export function ProductRegistry({ dealId, products: rows, variants, quotes, cata
 
   return (
     <div className="space-y-3">
-      {!editor && !readOnly && !!products.length && <div className="ux-callout">
+      {!editor && !readOnly && !!products.length && (!!needsQuantity.length || onContinue) && <div className="ux-callout">
         {needsQuantity.length ? <>
           <p>先頭の仕様に見積数量がない商品が {needsQuantity.length} 件あります。</p>
           <button type="button" className="ux-text-action" onClick={() => open('edit', needsQuantity[0])}>数量を入力する</button>
         </> : <>
-          <p>商品の仕様と数量を確認し、顧客の確認と工場への見積依頼に進みます。</p>
-          <button type="button" className="ux-text-action" onClick={onContinue}>工程3を開く</button>
+          <p>見積数量を登録済みです。</p>
+          <button type="button" className="ux-text-action" onClick={onContinue}>顧客確認・工場見積を開く</button>
         </>}
       </div>}
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div hidden={!!editor} className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-[12.5px] text-[#84787D] tabular-nums">{products.length}商品</p>
         {!readOnly && <button type="button" onClick={() => open('new')} className={ghost + ' !bg-[#351E28] !text-[#C9A2B8] !border-[#351E28]'}>＋ 商品を追加</button>}
       </div>
@@ -129,13 +132,13 @@ export function ProductRegistry({ dealId, products: rows, variants, quotes, cata
           const notes = [p.category_note, v?.material_note, v?.print_note, v?.accessories_note, v?.size_note].filter(Boolean).join(' / ')
           const isEditing = editor?.mode === 'edit' && editor.productId === p.id
           return (
-            <li key={p.id} data-product-id={p.id} draggable={!readOnly && !editor && products.length > 1}
+            <li key={p.id} hidden={!!editor && !isEditing} data-product-id={p.id} draggable={!readOnly && !editor && products.length > 1}
               onDragStart={e => { setDragging(p.id); e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', p.id) }}
               onDragOver={e => { if (dragging && dragging !== p.id) { e.preventDefault(); e.dataTransfer.dropEffect = 'move' } }}
               onDrop={e => { e.preventDefault(); if (dragging) move(dragging, i); setDragging(null) }}
               onDragEnd={() => setDragging(null)}
-              className={'rounded-[16px] border bg-white ' + (isEditing ? 'border-[#351E28]' : 'border-[#E2E1DA]') + (dragging === p.id ? ' opacity-50' : '')}>
-              <div className="flex gap-2 p-3 sm:gap-3 sm:p-4">
+              className={(isEditing ? '' : 'rounded-[16px] border bg-white border-[#E2E1DA]') + (dragging === p.id ? ' opacity-50' : '')}>
+              <div hidden={isEditing} className="flex gap-2 p-3 sm:gap-3 sm:p-4">
                 {!readOnly && products.length > 1 && <span aria-hidden="true" title="つかんで並べ替え" className="hidden cursor-grab select-none self-start pt-1 text-[#84787D] sm:block"><GripVertical className="h-4 w-4" /></span>}
                 <div className="min-w-0 flex-1">
                   <p className="text-[14px] font-bold text-[#351E28] break-words"><span className="mr-2 tabular-nums text-[#84787D]">{i + 1}</span>{p.description}</p>
@@ -171,7 +174,7 @@ export function ProductRegistry({ dealId, products: rows, variants, quotes, cata
                   <button type="button" onClick={() => setConfirm(p)} disabled={pending || !!editor} aria-label={`${i + 1}番目の商品を削除`} className={ghost + ' !border-[#FF5C34] !text-[#B03616] !px-0 w-[44px]'}><Trash2 className="h-4 w-4" aria-hidden="true" /></button>
                 </div>}
               </div>
-              {isEditing && editor && <div className="border-t border-[#E2E1DA] p-3 sm:p-4">
+              {isEditing && editor && <div>
                 <ProductForm key={editor.key} source={editor.source} dealId={dealId} productId={p.id} initial={editor.initial} catalog={catalog} options={options} title={`${i + 1}番目の商品を編集`}
                   onCancel={closeEditor} onSaved={() => { closeEditor(); toast('商品を保存しました'); router.refresh() }} />
               </div>}

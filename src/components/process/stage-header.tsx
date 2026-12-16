@@ -3,7 +3,8 @@
 // 再設計 工程1: 案件画面の9工程バー・残り日数・工程の手動変更。
 // 進み具合の表示はこの1本だけ（従来の13ステップの帯は、このバーに統合した）。
 
-import { useState, useTransition } from 'react'
+import { ChevronDown } from 'lucide-react'
+import { useRef, useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
 import { PROCESS_STAGES, clampStage, daysLeft, stageLabel } from '@/lib/process/stages'
 import { ProcessBar, DaysLeftBadge } from '@/components/process/process-bar'
@@ -15,17 +16,20 @@ import { useUi } from '@/components/ui/ui-store'
 export function StageHeader({ dealId, stage, dueDate, today, outlook, complete, delivery, archived, selected, onSelect, minStage = 1, children }: {
   dealId: string; stage: number; dueDate: string | null; today: string; outlook: DeliveryOutlook; delivery: DeliveryFacts; complete?: boolean; archived?: boolean
   /** いま作業欄に表示している工程（1〜9）と、その切り替え */
-  selected?: number; onSelect?: (stage: number) => void
+  selected: number; onSelect: (stage: number) => boolean
   /** 記録（見積・発行済み書類など）から分かる最低の工程。これより前へは手で戻せない */
   minStage?: number
   /** 表示中の工程の中の作業（複数あるときだけ）を並べる場所 */
-  children?: React.ReactNode
+  children?: (close: () => void) => React.ReactNode
 }) {
   const router = useRouter()
   const { toast } = useUi()
   const [pending, startTransition] = useTransition()
   const [estimating, setEstimating] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [panel, setPanel] = useState<'stages' | 'dates' | null>(null)
+  const stagesButton = useRef<HTMLButtonElement>(null)
+  const datesButton = useRef<HTMLButtonElement>(null)
   const current = clampStage(stage)
   const canPlan = !archived && !delivery.shipped && !delivery.arrived && !complete
   const trial = canPlan && <button type="button" className="ux-text-action" onClick={() => setEstimating(true)}>日付を試算</button>
@@ -37,58 +41,75 @@ export function StageHeader({ dealId, stage, dueDate, today, outlook, complete, 
       const res = await setProcessStage(dealId, next)
       if (!res.success) { setError(res.error || '工程を変更できませんでした'); return }
       toast(`工程を「${stageLabel(next)}」に変更しました`)
+      setPanel(null)
+      stagesButton.current?.focus()
       router.refresh()
     })
   }
   return (
-    <section aria-label="工程と納期" className="deal-stages">
-      <div className="stage-info">
-        <p className="stage-current">現在の工程 <strong>{current} / 9 {stageLabel(current)}</strong></p>
-        {selected && selected !== current && <p className="stage-view">表示中　{selected} {stageLabel(selected)}</p>}
-        <div className="compact-progress" aria-hidden="true">
-          {PROCESS_STAGES.map(s => <span key={s.n} data-stage={s.n === current ? 'now' : s.n < current ? 'past' : 'future'} />)}
-        </div>
-      </div>
-      <div className="delivery-dates" aria-label="希望日と到着日" role="group">
-        <div className="stage-due">{dueDate && <span className="due-label">希望納期</span>}
-          {dueDate && <time dateTime={dueDate}>{dateText(dueDate)}</time>}<DaysLeftBadge value={left}/>
-        </div>
-        <div className="arrival" data-partial={outlook.excludesInspection} data-risk={outlook.kind === 'stale' || (outlook.difference != null && outlook.difference < 0)}>
-          <span>{outlook.title}</span>
-          {outlook.date ? <time dateTime={outlook.date}>{dateText(outlook.date)}</time> : <strong>{outlook.source === 'receipt' ? '記録なし' : '未算出'}</strong>}
-          {outlook.excludesInspection && <span className="arrival-partial">検査日数を除く</span>}
-          {outlook.comparison && <b>{outlook.comparison}</b>}
-        </div>
-        {outlook.date ?
-          <div className="arrival-options">
-            <details className="arrival-basis"><summary>日付の根拠</summary><p>{outlook.basis}</p></details>
+    <section aria-label="工程と納期" className="case-route" onKeyDown={e => {
+      if (e.key !== 'Escape' || !panel || estimating || pending) return
+      e.preventDefault()
+      const trigger = panel === 'stages' ? stagesButton : datesButton
+      trigger.current?.focus()
+      setPanel(null)
+    }}>
+      <div className="case-route-line">
+        <button className="route-switch" type="button" ref={stagesButton}
+          aria-expanded={panel === 'stages'} aria-controls="case-stages"
+          onClick={() => setPanel(panel === 'stages' ? null : 'stages')}>
+          <span className="route-name"><span className="sr-only">現在の工程 </span>
+            <strong>{current} / 9 {stageLabel(current)}</strong>
+            <ChevronDown size={15} aria-hidden="true" />
+          </span>
+          <span aria-hidden="true" className="route-track">
+            {PROCESS_STAGES.map(s => <span key={s.n} data-stage={s.n === current ? 'now' : s.n < current ? 'past' : 'future'} />)}
+          </span>
+          <span className="sr-only">全工程を表示</span>
+        </button>
+        <div role="group" aria-label="希望日と到着日" className="route-schedule">
+        <button type="button" className="route-dates" ref={datesButton} aria-expanded={panel === 'dates'}
+          aria-controls="case-dates" onClick={() => setPanel(panel === 'dates' ? null : 'dates')}>
+          <span className="arrival" data-partial={outlook.excludesInspection} data-risk={outlook.kind === 'stale' || (outlook.difference != null && outlook.difference < 0)}>
+            <span>{outlook.title}</span>
+            {outlook.date ? <time dateTime={outlook.date}>{dateText(outlook.date)}</time> : <strong>{outlook.source === 'receipt' ? '記録なし' : '未算出'}</strong>}
+            {outlook.comparison && <b>{outlook.comparison}</b>}
+            {outlook.excludesInspection && <span className="arrival-partial">検査日数を除く</span>}
+          </span>
+          <span className="stage-due">
+            {dueDate && <><span>希望納期</span><time dateTime={dueDate}>{dateText(dueDate)}</time></>}
+            <DaysLeftBadge value={left}/>
+          </span>
+          <span className="sr-only">日付の根拠{canPlan && 'と試算'}</span>
+          <ChevronDown size={15} aria-hidden="true" />
+        </button>
+          <div id="case-dates" hidden={panel !== 'dates'} className="route-basis">
+            <p>{outlook.basis}</p>
             {trial}
-          </div> :
-          <div className="arrival-missing"><p>{outlook.basis}</p>{trial}</div>}
-        {estimating && <DeliveryTrial desired={dueDate} today={today} plan={delivery} close={() => setEstimating(false)} />}
-      </div>
-      <ProcessBar stage={current} selected={selected} onSelect={onSelect} />
-      <select className="stage-picker" aria-label="表示する工程" value={selected || current}
-        onChange={e => onSelect?.(Number(e.target.value))}>
-        {PROCESS_STAGES.map(s => <option key={s.n} value={s.n}>{s.n}　{s.short}{s.n === current ? '（現在）' : ''}</option>)}
-      </select>
-      {children}
-      {!archived && (
-        <details className="stage-edit">
-          <summary>工程を手で直す</summary>
-          <div role="group" aria-label="工程を選ぶ" className="flex flex-wrap gap-1">
-            {PROCESS_STAGES.map(s => (
-              <button key={s.n} type="button" disabled={pending || s.n < minStage} aria-pressed={s.n === current} onClick={() => change(s.n)}
-                className="rounded-input border px-3 text-[12px] font-bold disabled:opacity-40">
-                {s.n} {s.label}
-              </button>
-            ))}
+            {estimating && <DeliveryTrial desired={dueDate} today={today} plan={delivery} close={() => setEstimating(false)} />}
           </div>
-          <p className="mt-2 text-xs">現在の工程のみ変更します。契約や入金の記録は変わりません。</p>
-          {minStage > 1 && <p className="mt-1 text-xs">記録があるため「{stageLabel(minStage)}」より前には戻せません。</p>}
-        </details>
-      )}
-      {error && <p role="alert" className="mt-2">{error}</p>}
+        </div>
+      </div>
+      <div id="case-stages" hidden={panel !== 'stages'}>
+        <ProcessBar stage={current} selected={selected} onSelect={n => { if (onSelect(n)) setPanel(null) }} />
+        {children?.(() => setPanel(null))}
+        {!archived && (
+          <details className="stage-edit">
+            <summary>工程を手で直す</summary>
+            <div role="group" aria-label="工程を選ぶ" className="flex flex-wrap gap-1">
+              {PROCESS_STAGES.map(s => (
+                <button key={s.n} type="button" disabled={pending || s.n < minStage} aria-pressed={s.n === current} onClick={() => change(s.n)}
+                  className="rounded-input border px-3 text-[12px] font-bold disabled:opacity-40">
+                  {s.n} {s.label}
+                </button>
+              ))}
+            </div>
+            <p className="mt-2 text-xs">現在の工程のみ変更します。契約や入金の記録は変わりません。</p>
+            {minStage > 1 && <p className="mt-1 text-xs">記録があるため「{stageLabel(minStage)}」より前には戻せません。</p>}
+          </details>
+        )}
+        {error && <p role="alert" className="mt-2">{error}</p>}
+      </div>
     </section>
   )
 }

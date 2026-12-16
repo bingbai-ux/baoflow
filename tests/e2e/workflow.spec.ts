@@ -72,6 +72,7 @@ test('password recovery page remains public without a session',async({page,conte
 test('invoice step opens the invoice issuer and prints its modal',async({page})=>{
  await page.goto(deal+'/quote-builder');await page.getByRole('button',{name:'この価格で採用',exact:true}).click();await expect(page.getByRole('button',{name:'採用を解除',exact:true})).toBeVisible()
  await page.goto(deal+'?step=8')
+ await page.getByText('以前の方式の請求書・支払条件',{exact:true}).press('Enter')
  await page.getByRole('button',{name:'請求書をつくる',exact:true}).click()
  await expect(page.getByRole('dialog',{name:'帳票発行'})).toBeVisible()
  await expect(page.locator('.document-frame')).toContainText('請求書')

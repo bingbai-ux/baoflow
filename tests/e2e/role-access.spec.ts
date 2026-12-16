@@ -66,6 +66,7 @@ test('deal decision summary and responsive workflow screenshots',async({page})=>
   for(const width of [390,1280]){
     await page.setViewportSize({width,height:900})
     await page.goto(deal)
+    await page.getByRole('button',{name:'案件情報',exact:true}).click()
     const summary=page.getByLabel('案件の状況')
     const stage='after'
     await expect(summary).toBeVisible()
@@ -85,6 +86,7 @@ test('deal decision summary and responsive workflow screenshots',async({page})=>
 
 test('waiting party is chosen directly and reflected in the decision summary',async({page,request})=>{
   await page.goto(deal)
+  await page.getByRole('button',{name:'案件情報',exact:true}).click()
   await page.getByText('連絡待ちの設定',{exact:true}).click()
   await page.getByRole('combobox',{name:'案件の待ち先',exact:true}).selectOption('factory')
   await expect(page.getByLabel('案件の状況').locator('option:checked')).toHaveText('工場待ち')

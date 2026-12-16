@@ -1,6 +1,6 @@
 'use client'
 
-import { TaskChecklist } from './task-checklist'
+import { TaskChecklist, WorkDetails } from './task-checklist'
 
 import { addDays, diffDays, type DeliveryOutlook } from '@/lib/process/delivery'
 
@@ -8,7 +8,7 @@ import { addDays, diffDays, type DeliveryOutlook } from '@/lib/process/delivery'
 
 import { copyLink } from '@/lib/process/copy-link'
 import { useState, useTransition } from 'react'
-import Link from 'next/link'
+import { CaseStepLink } from './case-step-link'
 import { useRouter } from 'next/navigation'
 import { saveProduction, type DealProduction, type ProductionAction, type SampleRound } from '@/lib/actions/deal-production'
 import { deleteDesignImage } from '@/lib/actions/designs'
@@ -111,8 +111,8 @@ export function ProductionPanel({ dealId, production, outlook, files, sampleRequ
   return (
     <section aria-label="サンプルと本製造" className="space-y-3"
       data-case-unsaved={!!(changedDates || (canStartSample && expectedOn) || (ask === 'revise' && feedback.trim()) || uploading) || undefined}>
-      {!intakeStarted && <p className="rounded-[16px] border border-[#E2E1DA] bg-[#FBFAF6] p-3 text-[12.5px]">入稿と前払いを済ませて「製作開始へ進む」を押すと始められます<Link href={`/deals/${dealId}?step=9`} className="ml-2 underline">入稿を開く</Link></p>}
-      {!locked && (!started || editing) && <TaskChecklist title={started ? '製造予定の変更' : '本製造の開始'} items={[
+      {!intakeStarted && <p className="rounded-[16px] border border-[#E2E1DA] bg-[#FBFAF6] p-3 text-[12.5px]">入稿と前払いを済ませて「製作開始へ進む」を押すと始められます<CaseStepLink dealId={dealId} step={9} className="ml-2 underline">入稿を開く</CaseStepLink></p>}
+      {!locked && (!started || editing) && <TaskChecklist compact title={started ? '製造予定の変更' : '本製造の開始'} items={[
         ...(!started && (sampleRequired || open || approved) ? [{
           label: 'サンプルの確認', done: approved,
           detail: !open ? 'サンプルを依頼して、顧客の承認まで記録します。'
@@ -120,112 +120,117 @@ export function ProductionPanel({ dealId, production, outlook, files, sampleRequ
             : !open.sharedAt ? 'サンプルを顧客に共有し、共有済みと記録します。' : '顧客の承認か修正指示を記録してください。',
           fix: { name: 'サンプルへ', target: 'production-sample' },
         }] : []),
-        {
+        ...(canStartProduction || editing ? [{
           label: '開始日・完成予定日と輸送日数', done: !!startedOn && !!dueOn && dueOn >= startedOn && transitN != null,
           detail: '開始日以降の完成予定日と、完成から到着までの日数（0〜365日）を入力してください。',
           fix: { name: '予定を入力', target: !startedOn ? 'production-start' : !dueOn || dueOn < startedOn ? 'production-due' : 'production-transit' },
-        },
+        }] : []),
       ]} ready={<>保存前の到着目安　{dueOn && transitN != null && ymd(addDays(dueOn, transitN))}（完成予定日 ＋ {transitN}日・検査日数を除く）</>} />}
-      {!locked && started && !editing && <p className="ux-callout">工場の完成報告を待ち、変更があれば日程を直します。完成を確認したら発送に進みます。</p>}
-      {finished && <p className="ux-callout">製造完了を記録しました。<Link href={`/deals/${dealId}?step=11`} className="ux-text-action">発送を開く</Link></p>}
+      {finished && <p className="ux-callout">製造完了を記録しました。<CaseStepLink dealId={dealId} step={11} className="ux-text-action">発送を開く</CaseStepLink></p>}
       {error && <p role="alert" className="rounded-[16px] border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] p-3 text-[12.5px] text-[#B03616] break-words">{error}</p>}
 
-      <div className="rounded-[16px] border border-[#E2E1DA] bg-white p-4">
-        <h3 id="production-sample" tabIndex={-1} className="flex flex-wrap items-center gap-2 text-[15px] font-bold"><span className="tabular-nums text-[#84787D]">1</span>サンプル
-          {approved ? <span className={pill + ' bg-[#D7EFFF] text-[#33566F]'}>承認済み</span> : open ? null : sampleRequired ? <span className={pill + ' bg-[#FFD8C2] text-[#B03616]'}>必要</span> : <span className={pill + ' border border-[#E2E1DA] bg-[#EFEFEA] text-[#351E28]'}>なし</span>}</h3>
-        {previous && current && <div className="review-instruction">
-          <div><strong>第{previous.round}回の修正指示</strong>
-            <p>{previous.feedback || '修正内容の記録がありません'}</p>
-            {files.filter(f => f.category === `sample_fix_r${previous.round}`).map(f =>
-              <a key={f.id} href={f.url} target="_blank" rel="noreferrer">{f.name} ↗</a>)}
-          </div>
-          <button type="button" className={ghost} onClick={() => setComparing(true)}>前回と今回を比較</button>
-          {comparing && <WorkDialog title="サンプルの比較" close={() => setComparing(false)}>
-            <div className="sample-compare">
-              <p>確認する修正点　{previous.feedback || '記録なし'}</p>
-              {[previous,current].map(r => <ReviewPhoto key={r.id} round={r}
-                files={files.filter(f => f.category === `sample_r${r.round}`)}/>)}
+      {(!started || rounds.length > 0 || sampleRequired) && <WorkDetails
+        fold={started || approved || (!sampleRequired && !rounds.length)}
+        title={started || approved ? 'サンプルの記録' : 'サンプルを追加する場合'}>
+        <div className="rounded-[16px] border border-[#E2E1DA] bg-white p-4">
+          <h3 id="production-sample" tabIndex={-1} className="flex flex-wrap items-center gap-2 text-[15px] font-bold"><span className="tabular-nums text-[#84787D]">1</span>サンプル
+            {approved ? <span className={pill + ' bg-[#D7EFFF] text-[#33566F]'}>承認済み</span> : open ? null : sampleRequired ? <span className={pill + ' bg-[#FFD8C2] text-[#B03616]'}>必要</span> : <span className={pill + ' border border-[#E2E1DA] bg-[#EFEFEA] text-[#351E28]'}>なし</span>}</h3>
+          {previous && current && <div className="review-instruction">
+            <div><strong>第{previous.round}回の修正指示</strong>
+              <p>{previous.feedback || '修正内容の記録がありません'}</p>
+              {files.filter(f => f.category === `sample_fix_r${previous.round}`).map(f =>
+                <a key={f.id} href={f.url} target="_blank" rel="noreferrer">{f.name} ↗</a>)}
             </div>
-          </WorkDialog>}
-        </div>}
-        <ol aria-label="サンプルの回" className="mt-2 space-y-2">
-          {rounds.slice(-1).map(r => (
-            <li key={r.id} className="rounded-[12px] border border-[#E2E1DA] p-3">
-              <p className="flex flex-wrap items-center gap-2 text-[13px] font-bold">第{r.round}回 {roundBadge(r)}</p>
-              {r.feedback && <p className="mt-1 break-words text-[12.5px]"><span className="text-[#84787D]">修正の内容: </span>{r.feedback}</p>}
-              {fileList(`sample_r${r.round}`, `第${r.round}回の写真・動画`, r === open && !r.completedAt)}
-              {(r.result === 'revise' || files.some(f => f.category === `sample_fix_r${r.round}`)) && fileList(`sample_fix_r${r.round}`, `第${r.round}回の修正データ`, r.result === 'revise' && r === current && !started)}
-              {r === open && !locked && (
-                <div className="mt-2 flex flex-wrap justify-end gap-2">
-                  {!r.completedAt && <button type="button" disabled={pending || !!uploading || !files.some(f => f.category === `sample_r${r.round}`)} className={dark} onClick={() => run('sample_done', {}, '記録しました')}>工場から受け取った</button>}
-                  {r.completedAt && !r.sharedAt && <button type="button" disabled={pending} className={dark} onClick={() => run('sample_shared', {}, '記録しました')}>顧客へ渡した</button>}
-                  {r.sharedAt && <><button type="button" disabled={pending} className={ghost} onClick={() => { setFeedback(''); setAsk('revise') }}>修正の指示があった</button>
-                    <button type="button" disabled={pending} className={dark} onClick={() => setAsk('approve')}>顧客が承認した</button></>}
-                </div>
-              )}
-            </li>
-          ))}
-        </ol>
-        {previous && <details className="past-samples">
-          <summary>過去のサンプルと修正履歴（{rounds.length-1}件）</summary>
-          {rounds.slice(0,-1).reverse().map(r =>
-            <div key={r.id}>
-              <strong>第{r.round}回 </strong>{roundBadge(r)}
-              {r.feedback && <p>{r.feedback}</p>}
-              {fileList(`sample_r${r.round}`, `第${r.round}回の写真・動画`,false)}
-              {files.some(f => f.category === `sample_fix_r${r.round}`) &&
-                fileList(`sample_fix_r${r.round}`, `第${r.round}回の修正データ`,false)}
-            </div>)}
-        </details>}
-        {!locked && canStartSample && (
-          <div className="mt-2 flex flex-wrap items-end justify-end gap-2">
-            <label className="text-[11px] text-[#84787D]">サンプルの完成予定日<br /><input type="date" value={expectedOn} min={today} onChange={e => setExpectedOn(e.target.value)} className={field} /></label>
-            <button type="button" disabled={pending || !expectedOn} className={sampleRequired || rounds.length ? dark : ghost} onClick={() => run('sample_start', { expected_on: expectedOn }, `第${rounds.length + 1}回サンプルを依頼しました`, () => setExpectedOn(''))}>第{rounds.length + 1}回サンプルを依頼</button>
-          </div>
-        )}
-      </div>
+            <button type="button" className={ghost} onClick={() => setComparing(true)}>前回と今回を比較</button>
+            {comparing && <WorkDialog title="サンプルの比較" close={() => setComparing(false)}>
+              <div className="sample-compare">
+                <p>確認する修正点　{previous.feedback || '記録なし'}</p>
+                {[previous,current].map(r => <ReviewPhoto key={r.id} round={r}
+                  files={files.filter(f => f.category === `sample_r${r.round}`)}/>)}
+              </div>
+            </WorkDialog>}
+          </div>}
+          <ol aria-label="サンプルの回" className="mt-2 space-y-2">
+            {rounds.slice(-1).map(r => (
+              <li key={r.id} className="rounded-[12px] border border-[#E2E1DA] p-3">
+                <p className="flex flex-wrap items-center gap-2 text-[13px] font-bold">第{r.round}回 {roundBadge(r)}</p>
+                {r.feedback && <p className="mt-1 break-words text-[12.5px]"><span className="text-[#84787D]">修正の内容: </span>{r.feedback}</p>}
+                {fileList(`sample_r${r.round}`, `第${r.round}回の写真・動画`, r === open && !r.completedAt)}
+                {(r.result === 'revise' || files.some(f => f.category === `sample_fix_r${r.round}`)) && fileList(`sample_fix_r${r.round}`, `第${r.round}回の修正データ`, r.result === 'revise' && r === current && !started)}
+                {r === open && !locked && (
+                  <div className="mt-2 flex flex-wrap justify-end gap-2">
+                    {!r.completedAt && <button type="button" disabled={pending || !!uploading || !files.some(f => f.category === `sample_r${r.round}`)} className={dark} onClick={() => run('sample_done', {}, '記録しました')}>工場から受け取った</button>}
+                    {r.completedAt && !r.sharedAt && <button type="button" disabled={pending} className={dark} onClick={() => run('sample_shared', {}, '記録しました')}>顧客へ渡した</button>}
+                    {r.sharedAt && <><button type="button" disabled={pending} className={ghost} onClick={() => { setFeedback(''); setAsk('revise') }}>修正の指示があった</button>
+                      <button type="button" disabled={pending} className={dark} onClick={() => setAsk('approve')}>顧客が承認した</button></>}
+                  </div>
+                )}
+              </li>
+            ))}
+          </ol>
+          {previous && <details className="past-samples">
+            <summary>過去のサンプルと修正履歴（{rounds.length-1}件）</summary>
+            {rounds.slice(0,-1).reverse().map(r =>
+              <div key={r.id}>
+                <strong>第{r.round}回 </strong>{roundBadge(r)}
+                {r.feedback && <p>{r.feedback}</p>}
+                {fileList(`sample_r${r.round}`, `第${r.round}回の写真・動画`,false)}
+                {files.some(f => f.category === `sample_fix_r${r.round}`) &&
+                  fileList(`sample_fix_r${r.round}`, `第${r.round}回の修正データ`,false)}
+              </div>)}
+          </details>}
+          {!locked && canStartSample && (
+            <div className="mt-2 flex flex-wrap items-end justify-end gap-2">
+              <label className="text-[11px] text-[#84787D]">サンプルの完成予定日<br /><input type="date" value={expectedOn} min={today} onChange={e => setExpectedOn(e.target.value)} className={field} /></label>
+              <button type="button" disabled={pending || !expectedOn} className={sampleRequired || rounds.length ? dark : ghost} onClick={() => run('sample_start', { expected_on: expectedOn }, `第${rounds.length + 1}回サンプルを依頼しました`, () => setExpectedOn(''))}>第{rounds.length + 1}回サンプルを依頼</button>
+            </div>
+          )}
+        </div>
+      </WorkDetails>}
 
-      <div className="rounded-[16px] border border-[#E2E1DA] bg-white p-4">
-        <h3 id="production-dates" tabIndex={-1} className="flex flex-wrap items-center gap-2 text-[15px] font-bold"><span className="tabular-nums text-[#84787D]">2</span>本製造
-          {finished ? <span className={pill + ' bg-[#D7EFFF] text-[#33566F]'}>製造完了 {day(production.finishedAt)}</span> : started ? <span className={pill + ' bg-[#FFD8C2] text-[#B03616]'}>製造中</span> : <span className={pill + ' border border-[#E2E1DA] bg-[#EFEFEA] text-[#351E28]'}>{canStartProduction ? '未開始' : 'サンプルの承認後'}</span>}</h3>
-        {started && (
-          <dl aria-label="製造の予定" className="mt-3 grid gap-2 sm:grid-cols-3">
-            <div className={`rounded-[16px] p-3 ${!finished && left != null && left < 0 ? 'border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] text-[#B03616]' : 'bg-[#D7EFFF] text-[#33566F]'}`}><dt className="text-[11px]">完成予定 {ymd(production.dueOn)}</dt>
-              <dd className="text-[24px] font-extrabold tabular-nums">{finished ? '完了' : left == null ? '—' : left < 0 ? `${-left}日 超過` : left === 0 ? '今日' : `あと ${left}日`}</dd></div>
-            <div className="rounded-[16px] bg-[#D7EFFF] p-3 text-[#33566F]"><dt className="text-[11px]">{outlook.title}
-              {outlook.excludesInspection && '（検査日数を除く）'}
-              {outlook.date && outlook.kind !== 'actual' && !outlook.excludesInspection && (dispatched ? '（発送記録から）' : `（完成予定 + ${production.transitDays}日）`)}
-            </dt><dd className="text-[24px] font-extrabold tabular-nums">{outlook.date ? ymd(outlook.date) : outlook.source === 'receipt' ? '記録なし' : '未算出'}</dd></div>
-            <div className={`rounded-[16px] p-3 ${margin != null && margin < 0 ? 'border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] text-[#B03616]' : 'bg-[#D7EFFF] text-[#33566F]'}`}><dt className="text-[11px]">希望納期 {desiredDate ? ymd(desiredDate) : '未設定'}</dt>
-              <dd className="text-[24px] font-extrabold tabular-nums">{marginText}</dd></div>
-          </dl>
-        )}
-        {dispatched && plannedArrival && (
-          <details className="mt-2 text-xs"><summary>製造時の計画を確認</summary>
-            <p>製造計画での到着目安　{ymd(plannedArrival)}（完成予定日 ＋ 輸送 {production.transitDays}日・検査日数を除く）</p>
-          </details>
-        )}
-        {!locked && (!started || editing) && (
-          <div className="mt-3 flex flex-wrap items-end justify-end gap-2">
-            {!started && <label className="text-[11px] text-[#84787D]">開始日<br /><input type="date" id="production-start" value={startedOn} onChange={e => setStartedOn(e.target.value)} className={field} /></label>}
-            <label className="text-[11px] text-[#84787D]">完成予定日<br /><input type="date" id="production-due" value={dueOn} min={started ? production.startedOn! : startedOn} onChange={e => setDueOn(e.target.value)} className={field} /></label>
-            <label className="text-[11px] text-[#84787D]">完成から到着までの日数<br /><input inputMode="numeric" id="production-transit" value={transit} onChange={e => setTransit(e.target.value)} className={field + ' w-[96px] text-right'} /></label>
-            {transit && transitN == null && <p role="alert" className="stock-diff">輸送日数は0〜365の整数で入力してください。</p>}
-            {dueOn && dueOn < startedOn && <p role="alert" className="stock-diff">完成予定日は開始日以降にしてください。</p>}
-            {started
-              ? <><button type="button" className={ghost} onClick={() => {
-                setDueOn(production.dueOn || '');setTransit(String(production.transitDays ?? ''));setEditing(false)
-              }}>やめる</button><button type="button" disabled={pending || !dueOn || dueOn < startedOn || transitN == null} className={dark} onClick={() => run('production_update', { due_on: dueOn, transit_days: transitN }, '予定を変更しました', () => setEditing(false))}>予定を変更する</button></>
-              : <button type="button" disabled={pending || !canStartProduction || !startedOn || !dueOn || transitN == null || dueOn < startedOn} className={dark} onClick={() => run('production_start', { started_on: startedOn, due_on: dueOn, transit_days: transitN }, '本製造を開始しました')}>本製造を開始</button>}
-          </div>
-        )}
-        {!locked && started && !editing && (
-          <div className="mt-3 flex flex-wrap justify-end gap-2">
-            <button type="button" disabled={pending} className={ghost} onClick={() => setEditing(true)}>予定を直す</button>
+      <WorkDetails fold={!started && !canStartProduction} title="サンプルの承認後に本製造へ">
+        <div className="rounded-[16px] border border-[#E2E1DA] bg-white p-4">
+          {(!started || finished) && <h3 id="production-dates" tabIndex={-1} className="flex flex-wrap items-center gap-2 text-[15px] font-bold"><span className="tabular-nums text-[#84787D]">2</span>本製造
+            {finished ? <span className={pill + ' bg-[#D7EFFF] text-[#33566F]'}>製造完了 {day(production.finishedAt)}</span> : started ? <span className={pill + ' bg-[#FFD8C2] text-[#B03616]'}>製造中</span> : <span className={pill + ' border border-[#E2E1DA] bg-[#EFEFEA] text-[#351E28]'}>{canStartProduction ? '未開始' : 'サンプルの承認後'}</span>}</h3>}
+          {started && <div aria-label="製造の予定" role="group" className="case-production">
+            <div>
+              <span>完成予定</span><strong>{ymd(production.dueOn) || '未登録'}</strong>
+              {!finished && left != null && <b data-late={left < 0}>{left < 0 ? `${-left}日 超過` : left === 0 ? '今日' : `あと ${left}日`}</b>}
+              {!locked && !editing && <button type="button" disabled={pending} className={ghost} onClick={() => setEditing(true)}>予定を直す</button>}
+            </div>
+            <WorkDetails fold={!dispatched} title="製造日程の内訳">
+              <p>開始日 {ymd(production.startedOn)} ・ 輸送 {production.transitDays ?? '未登録'}{production.transitDays != null && '日'}</p>
+              <p>{outlook.title}　{outlook.date ? ymd(outlook.date) : outlook.source === 'receipt' ? '記録なし' : '未算出'}
+                {outlook.excludesInspection && '（検査日数を除く）'}
+                {outlook.date && outlook.kind !== 'actual' && !outlook.excludesInspection && (dispatched ? '（発送記録から）' : `（完成予定 + ${production.transitDays}日）`)}
+              </p>
+              <p>希望納期 {desiredDate ? ymd(desiredDate) : '未設定'} ・ {marginText}</p>
+            </WorkDetails>
+          </div>}
+          {dispatched && plannedArrival && (
+            <details className="mt-2 text-xs"><summary>製造時の計画を確認</summary>
+              <p>製造計画での到着目安　{ymd(plannedArrival)}（完成予定日 ＋ 輸送 {production.transitDays}日・検査日数を除く）</p>
+            </details>
+          )}
+          {!locked && (!started || editing) && (
+            <div className="mt-3 flex flex-wrap items-end justify-end gap-2">
+              {!started && <label className="text-[11px] text-[#84787D]">開始日<br /><input type="date" id="production-start" value={startedOn} onChange={e => setStartedOn(e.target.value)} className={field} /></label>}
+              <label className="text-[11px] text-[#84787D]">完成予定日<br /><input type="date" id="production-due" value={dueOn} min={started ? production.startedOn! : startedOn} onChange={e => setDueOn(e.target.value)} className={field} /></label>
+              <label className="text-[11px] text-[#84787D]">完成から到着までの日数<br /><input inputMode="numeric" id="production-transit" value={transit} onChange={e => setTransit(e.target.value)} className={field + ' w-[96px] text-right'} /></label>
+              {transit && transitN == null && <p role="alert" className="stock-diff">輸送日数は0〜365の整数で入力してください。</p>}
+              {dueOn && dueOn < startedOn && <p role="alert" className="stock-diff">完成予定日は開始日以降にしてください。</p>}
+              {started
+                ? <><button type="button" className={ghost} onClick={() => {
+                  setDueOn(production.dueOn || '');setTransit(String(production.transitDays ?? ''));setEditing(false)
+                }}>やめる</button><button type="button" disabled={pending || !dueOn || dueOn < startedOn || transitN == null} className={dark} onClick={() => run('production_update', { due_on: dueOn, transit_days: transitN }, '予定を変更しました', () => setEditing(false))}>予定を変更する</button></>
+                : <button type="button" disabled={pending || !canStartProduction || !startedOn || !dueOn || transitN == null || dueOn < startedOn} className={dark} onClick={() => run('production_start', { started_on: startedOn, due_on: dueOn, transit_days: transitN }, '本製造を開始しました')}>本製造を開始</button>}
+            </div>
+          )}
+          {!locked && started && !editing && <WorkDetails title="工場から完成の連絡が来たら">
             <button type="button" disabled={pending} className={main} onClick={() => setAsk('finish')}>製造完了 → 発送へ進む</button>
-          </div>
-        )}
-      </div>
+          </WorkDetails>}
+        </div>
+      </WorkDetails>
 
       {ask && (
         <WorkDialog title={{ approve: '顧客が承認した', revise: '修正の指示があった', finish: '製造完了' }[ask]} closeLabel="確認画面を閉じる" close={() => setAsk(null)}>

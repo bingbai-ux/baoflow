@@ -1,22 +1,20 @@
 'use client'
 import {CaseChat} from '@/components/chat/case-chat'
 
-// Sprint 10 (#18): 案件詳細 =「一本の線」画面。
-// 13工程の一覧と、選択した1工程の作業を表示し、
-// 各ステップをその場で開いて入力・進行できるようにする。
-// タブ分散(基本情報/商品/見積/画像/通信/履歴)をやめ、線の上に統合した。
-//
-// ステップの実行者: ● 自分 / ▲ 工場 / ◯ クライアント
-// 完了判定は実データ(商品数・RFQ数・単価・カートン・採用・帳票・ステータス)から。
+// 9工程のうち、記録から分かった「今やる作業」を開く。
+// 旧URLの13ステップは表示の切り替えにだけ使い、閲覧で保存済みの工程は変更しない。
 
 import { useCallback, useEffect, useMemo, useRef, useState, useTransition } from 'react'
 import Link from 'next/link'
 import { hasFactoryPrice, hasCarton, hasFactoryReplies } from '@/lib/deals/readiness'
 import { useRouter, useSearchParams } from 'next/navigation'
-import { ArrowLeft, ArrowRight, MessagesSquare, X } from 'lucide-react'
+import { ArrowRight, ChevronDown, MessagesSquare, X } from 'lucide-react'
 import { isComplete, nextWork, PARTY, partnerTask, type Progress } from '@/lib/process/work'
 import { hasInvoiceAmounts } from '@/lib/process/invoice-format'
-import { deliveryOutlook } from '@/lib/process/delivery'
+import { deliveryOutlook, needsScheduleReview } from '@/lib/process/delivery'
+import { readPendingRequest, workflowRequestKey } from '@/lib/utils/request-key'
+import { CaseStepLink, showCaseStep } from '@/components/process/case-step-link'
+import { CaseReturnLink } from './case-return-link'
 import { StageHeader } from '@/components/process/stage-header'
 import { STAGE_STEPS, stageOfStep, stageLabel } from '@/lib/process/stages'
 import { InlineCell } from '@/components/deals/inline-cell'
@@ -44,7 +42,7 @@ import { updateDealStatus } from '@/lib/actions/deal-status'
 import { createQuote } from '@/lib/actions/quotes'
 import { createFactoryOrder, createInboundForFactoryOrder, type FactoryOrderRow } from '@/lib/actions/factory-orders'
 import { ProductRegistry } from '@/components/process/product-registry'
-import { TaskChecklist, focusTask } from '@/components/process/task-checklist'
+import { WorkDetails, TaskChecklist } from '@/components/process/task-checklist'
 import { CustomerConfirmPanel } from '@/components/process/customer-confirm-panel'
 import { PriceOfferPanel } from '@/components/process/price-offer-panel'
 import type { FactoryExtras, OfferRow } from '@/lib/actions/price-offer'
@@ -116,6 +114,9 @@ export interface FlowHistoryRow {
 }
 
 interface DealFlowProps {
+  actorId: string
+  title: React.ReactNode
+  caseInfo: React.ReactNode
   inbound: {pending: number; received: number}
   financeHold?:{label:string;reason:string;step:number}
 
@@ -162,15 +163,12 @@ interface DealFlowProps {
 }
 
 
-type Actor = 'us' | 'factory' | 'client'
-
-
-
 // ---------------------------------------------------------------------------
 // 本体
 // ---------------------------------------------------------------------------
 
 export function DealFlow({
+  title, caseInfo, actorId,
   deal,
   products,
   catalog,
@@ -219,22 +217,6 @@ export function DealFlow({
     client_name_text: deal.client_name_text,
   }
 
-  // 各ステップの完了判定(status が先へ進んでいれば前段は完了扱い)
-  const doneList: boolean[] = [
-    true, // 1 案件作成
-    products.length > 0 && products.every(p => variants.some(v => v.product_id === p.id)) && variants.every(v => quotes.some(q => q.variant_id === v.id && Number.isInteger(Number(q.quantity)) && Number(q.quantity) > 0)), // 2 仕様と数量の登録
-    rfqCount > 0, // 3 RFQ
-    factoryReady, // 4 工場回答
-    factoryReady, // 5 原価(自動)
-    approvedQuotes.length > 0, // 6 売値
-    quoteDocs.length > 0, // 7 発行の事実のみ
-    statusIdx >= 2, // 8 請求書→入金
-    statusIdx >= 3, // 9 前払い・入稿データ
-    statusIdx >= 4, // 10 製作開始
-    statusIdx >= 5, // 11 出荷・輸送
-    statusIdx >= 6, // 12 到着・検品・入庫
-    false, // 13 完了(最終)
-  ]
   const amount = approvedAmount(quotes)
   const documentReady = amount.count > 0 && amount.missing === 0 && invalidDocumentQuotes(quotes) === 0
   const legacy = caseAction(deal.simple_status, { products: products.length, variants: variants.length, incompleteProducts: products.filter(p => !variants.some(v => v.product_id === p.id)).length, missingQuantities: variants.filter(v => !quotes.some(q => q.variant_id === v.id && Number.isInteger(Number(q.quantity)) && Number(q.quantity) > 0)).length, rfqs: rfqCount, pricedQuotes, approvedQuotes: amount.count, missingAmounts: amount.missing, invalidApprovedQuotes: invalidDocumentQuotes(quotes), quotationDocs: quoteDocs.length, invoiceDocs: invoiceDocs.length })
@@ -249,6 +231,9 @@ export function DealFlow({
     requested: !!shipment.requestedAt, shipped: !!shipment.shippedOn,
     receipt: receipts.find(r => r.status !== 'cancelled'),
   }
+  // 納品書は請求書の発行元を優先し、IDがなければ既定の会社を使う（検収のSQLと同じ）。
+  const invoiceIssuerId = agreements.find(a => a.status === 'agreed')?.snapshot.issuer?.id
+  const defaultIssuer = !invoiceIssuerId ? issuers.find(i => i.isDefault) : undefined
   const complete = isComplete(deal.simple_status, facts)
   const work = nextWork(deal.simple_status, legacy, facts)
   const action = financeHold || work
@@ -258,7 +243,8 @@ export function DealFlow({
   const customerContact = action.step === 3 ? confirmation.contactName : action.step === 6 ? facts.offer?.contactName
     : action.step === 8 ? facts.invoice?.contactName : action.step === 12 ? facts.receipt?.contactName : null
   const ordered = new Set(factoryOrders.filter(o => o.status === 'ordered').map(o => o.factory_id))
-  const responsible = party === 'client' ? customerContact || deal.client_name_text
+  const responsible = party === 'us' ? deal.sales_user?.display_name
+    : party === 'client' ? customerContact || deal.client_name_text
     : party === 'carrier' ? shipment.carrier
     : party === 'factory' && action.step >= 9 && ordered.size === 1
       ? factories.find(f => ordered.has(f.id))?.factory_name : null
@@ -269,14 +255,12 @@ export function DealFlow({
     arrived: !!facts.receipt, arrivedOn: facts.receipt?.arrivedOn, complete,
   }
   const outlook = deliveryOutlook(delivery, dueDate, today)
-  if (facts.offer) doneList[5] = facts.offer.status === 'approved'
-  if (facts.invoice) doneList[7] = facts.invoice.status === 'agreed'
-  if (facts.offer?.status === 'approved') {
-    doneList[8] = facts.started
-    doneList[9] = facts.finished
-    doneList[10] = facts.shipped
-    doneList[11] = complete
+  // 全工程の中で、作業を分けて選べるのは見積依頼と検収だけ。
+  const subStepDone: Record<number, boolean> = {
+    2: rfqCount > 0, 3: factoryReady,
+    11: facts.offer?.status === 'approved' ? complete : statusIdx >= 6,
   }
+  const [infoOpen, setInfoOpen] = useState(false)
   const [contactsOpen, setContactsOpen] = useState(false)
   const [contactChannel, setContactChannel] = useState<'record' | 'chat'>('record')
   const chatRef = useRef<HTMLElement>(null)
@@ -300,19 +284,23 @@ export function DealFlow({
   const requested = Number(params.get('step'))
   const [initial] = useState(currentIdx)
   const selected = Number.isInteger(requested) && requested >= 1 && requested <= 13 ? requested - 1 : initial
+  const previousStep = useRef(selected)
+  useEffect(() => {
+    if (previousStep.current === selected) return
+    previousStep.current = selected
+    document.getElementById('case-step-work')?.focus({ preventScroll: true })
+    document.getElementById('main-content')?.scrollTo({ top:0 })
+  }, [selected])
   const viewStep = (value: number) => {
     if (value === selected) {
       const work = document.getElementById('case-step-work')
       work?.focus({preventScroll:true})
       work?.scrollIntoView({block:'start'})
-      return
+      return true
     }
-    if (document.querySelector('[data-case-unsaved="true"]') && !window.confirm('未保存の入力を閉じて別の工程を表示しますか？')) return
-    const url = new URL(window.location.href)
-    url.hash = ''
-    url.searchParams.set('step', String(value + 1))
-    window.history.pushState(null, '', url)
-    document.getElementById('main-content')?.scrollTo({ top:0 })
+    if (document.querySelector('[data-case-unsaved="true"]') && !window.confirm('未保存の入力を閉じて別の工程を表示しますか？')) return false
+    showCaseStep(value + 1)
+    return true
   }
   const pinSpecStep = useCallback((editing: boolean) => {
     if (!editing) return
@@ -327,19 +315,17 @@ export function DealFlow({
     ? <Link href={warehouseHref}>入庫予定 {inbound.pending}件・入庫済み {inbound.received}件 →</Link>
     : !archived && <Link href={'/inventory?tab=inbound&deal=' + deal.id}>倉庫に預ける分の入庫予定を作成 →</Link>
   const arrangements = new Set(products.map(p => (p as {shipping_arranger?:string}).shipping_arranger))
+  const showLegacy = !offers.some(o => o.status === 'approved')
+  const legacyCurrent = showLegacy && !facts.offer && !facts.invoice && !intake.pattern &&
+    !facts.started && !facts.producing && !facts.finished && !shipment.completionAt && !facts.shipped && !facts.receipt &&
+    statusIdx >= 1 && (legacy.step > selected || (selected === 10 && statusIdx >= 4)) && !financeHold
   const byPartner = arrangements.has('partner')
   const steps: Array<{
     title: string
-    actor: Actor
-    summary: string
     body: React.ReactNode
   }> = [
     {
       title: '案件の基本情報',
-      actor: 'us',
-      summary: `${deal.client_name_text || 'クライアント未設定'} · 希望納期 ${
-        deal.desired_delivery_date ? formatDate(deal.desired_delivery_date) : '未設定'
-      }`,
       body: <div className="space-y-3">
         {!archived && <div className="ux-callout">
           <p>取引先と希望納期を確認します。担当を変更する場合は<Link href={`/deals/${deal.id}/edit`} className="underline">案件を編集</Link>してください。</p>
@@ -350,11 +336,6 @@ export function DealFlow({
     },
     {
       title: '商品と数量を登録',
-      actor: 'us',
-      summary:
-        products.length > 0
-          ? `${products.length}商品 · 仕様 ${variants.length}件`
-          : 'まだ商品がありません',
       body: (
         <StepSpecs
           deal={deal}
@@ -366,23 +347,20 @@ export function DealFlow({
           options={options}
           archived={archived}
           onEditorChange={pinSpecStep}
-          onContinue={() => viewStep(2)}
+          onContinue={currentIdx === 2 ? undefined : () => viewStep(2)}
         />
       ),
     },
     {
       title: '顧客の確認と工場への見積依頼',
-      actor: 'us',
-      summary: rfqCount > 0 ? `${rfqCount}件 作成済み` : 'まだ作成していません',
-      body: <StepRfq deal={deal} quotes={quotes} rfqState={rfqState} viewStep={viewStep} products={products} variants={variants} rfqCount={rfqCount} confirmation={confirmation} archived={archived} />,
+      body: <StepRfq actorId={actorId} deal={deal} quotes={quotes} rfqState={rfqState} viewStep={viewStep} products={products} variants={variants} rfqCount={rfqCount} confirmation={confirmation} archived={archived} />,
     },
     {
       title: '工場からの回答',
-      actor: 'factory',
-      summary: `単価入力 ${pricedQuotes}行 · カートン情報 ${cartonReady}/${variants.length}件`,
       body: (
         <StepFactoryReply
           deal={deal}
+          waiting={rfqState === 'waiting'}
           products={products}
           variants={variants}
           quotes={quotes}
@@ -393,11 +371,6 @@ export function DealFlow({
     },
     {
       title: '原価を計算(単価+型代+送料+手数料)',
-      actor: 'us',
-      summary:
-        cartonReady > 0
-          ? 'カートン情報から容積重量→送料を自動計算'
-          : 'カートン情報が無いと送料が出せません',
       body: (
         <StepCost
           products={products}
@@ -409,13 +382,8 @@ export function DealFlow({
     },
     {
       title: '数量ごとの価格',
-      actor: 'us',
-      summary:
-        approvedQuotes.length > 0
-          ? `${approvedQuotes.length}パターン採用 · ${amount.missing ? '税込金額を要確認' : '税込 ' + formatJPY(amount.total)}`
-          : offers.some(o => o.status === 'sent') ? '顧客の返事待ち' : '原価率か提示単価を入力',
       body: (
-        <PriceOfferPanel viewStep={viewStep} dealId={deal.id} offers={offers} extras={factoryExtras} readOnly={archived}
+        <PriceOfferPanel invoiceIsCurrent={currentIdx === 7} viewStep={viewStep} dealId={deal.id} offers={offers} extras={factoryExtras} readOnly={archived}
           products={products.map(p => ({ id: p.id, name: p.description || '商品', productionDays: (p as { production_days?: number | null }).production_days ?? null }))}
           lines={quotes.flatMap(q => {
             const variant = variants.find(v => v.id === q.variant_id)
@@ -426,111 +394,120 @@ export function DealFlow({
               supplier:q.factory?.factory_name || factories.find(f=>f.id===q.factory_id)?.factory_name || (q.factory_id ? '工場名未取得' : null),
               unitUsd: q.factory_unit_price_usd == null ? null : Number(q.factory_unit_price_usd),
               feesUsd: sum(q.plate_fee_usd, q.other_fees_usd, q.pantone_color_fee_usd), freightUsd: sum(q.china_freight_usd, q.domestic_china_freight_usd, q.factory_calculated_freight_usd),
-              netJpy: q.total_billing_jpy == null ? null : Number(q.total_billing_jpy), sellJpy: q.selling_price_jpy == null ? null : Number(q.selling_price_jpy), status: q.status, locked: q.pricing_snapshot != null }]
+              netJpy: q.total_billing_jpy == null ? null : Number(q.total_billing_jpy),
+              taxJpy: q.total_billing_tax_jpy == null ? null : Number(q.total_billing_tax_jpy),
+              sellJpy: q.selling_price_jpy == null ? null : Number(q.selling_price_jpy), status: q.status, locked: q.pricing_snapshot != null }]
           })}
           defaults={{ ...pricingDefaults, fx: Number(quotes.find(q => Number(q.exchange_rate) > 0)?.exchange_rate) || pricingDefaults.fx }} />
       ),
     },
     {
       title: '以前の方式で見積書を発行',
-      actor: 'client',
-      summary:
-        quoteDocs.length > 0 ? `見積書 ${quoteDocs.length}通 発行済み` : 'まだ発行していません',
       body: <StepQuoteDoc deal={deal} docs={quoteDocs} statusIdx={statusIdx} canIssue={documentReady} />,
     },
     {
       title: '請求書を発行 → 承認で契約成立',
-      actor: 'client',
-      summary:
-        agreements.some(a => a.status === 'agreed') ? '契約成立' : agreements.some(a => a.status === 'sent') ? '顧客の承認待ち' : invoiceDocs.length > 0 ? `請求書 ${invoiceDocs.length}通 発行済み` : '承認後に請求書を発行',
       body: (
         <div className="space-y-4">
-          <InvoicePanel dealId={deal.id} agreements={agreements} issuers={issuers} taxRate={pricingDefaults.tax} today={today} readOnly={archived}
-            showPrices={() => viewStep(5)} legacyMissing={!offers.some(o => o.status === 'approved') && !documentReady}
-            lines={approvedQuotes.map(q => {
-              const at = products.findIndex(p => p.id === variants.find(v => v.id === q.variant_id)?.product_id) // products は並び順どおり
-              return { at: at < 0 ? products.length : at, name: products[at]?.description || '商品', quantity: Number(q.quantity), unitJpy: Number(q.selling_price_jpy), netJpy: Number(q.total_billing_jpy) }
-            }).sort((a, b) => a.at - b.at || a.quantity - b.quantity)} />
+          <WorkDetails title="請求書を顧客に送り、承認を記録する方式" fold={legacyCurrent}>
+            <InvoicePanel dealId={deal.id} agreements={agreements} issuers={issuers} taxRate={pricingDefaults.tax} today={today} readOnly={archived}
+              showPrices={() => viewStep(5)} legacyMissing={!offers.some(o => o.status === 'approved') && !documentReady}
+              lines={approvedQuotes.map(q => {
+                const at = products.findIndex(p => p.id === variants.find(v => v.id === q.variant_id)?.product_id) // products は並び順どおり
+                return { at: at < 0 ? products.length : at, name: products[at]?.description || '商品', quantity: Number(q.quantity), unitJpy: Number(q.selling_price_jpy), netJpy: Number(q.total_billing_jpy) }
+              }).sort((a, b) => a.at - b.at || a.quantity - b.quantity)} />
+          </WorkDetails>
           {/* 新しい流れ（お見積の承認）を通っていない案件だけ、従来の帳票操作を残す */}
-          {!offers.some(o => o.status === 'approved') && <StepInvoice deal={deal} docs={invoiceDocs} statusIdx={statusIdx} canIssue={documentReady} />}
+          {showLegacy && <WorkDetails title="以前の方式の請求書・支払条件" fold={!legacyCurrent}>
+            <StepInvoice deal={deal} docs={invoiceDocs} statusIdx={statusIdx} canIssue={documentReady} />
+          </WorkDetails>}
         </div>
       ),
     },
     {
       title: '入稿 → 工場へ前払い → 製作開始へ',
-      actor: 'us',
-      summary: intake.startedAt ? '製作開始へ進行済み' : intake.done.factory_ok ? (intake.prepayPaidOn ? '製作開始へ進めます' : '前払い 未払い') : `入稿データ ${designFiles.filter(f => f.category === 'intake_artwork').length}件`,
       body: (
         <div className="space-y-4">
-          <IntakePanel dealId={deal.id} intake={intake} today={today} readOnly={archived} agreed={agreements.some(a => a.status === 'agreed')}
-            costUsd={approvedQuotes.length > 0 && approvedQuotes.every(q => Number(q.total_cost_usd) > 0) ? approvedQuotes.reduce((s, q) => s + Number(q.total_cost_usd), 0) : null}
-            files={designFiles.filter(f => f.category === 'intake_template' || f.category === 'intake_artwork').map(f => ({ id: f.id, kind: f.category === 'intake_template' ? 'template' as const : 'artwork' as const,
-              name: f.file_name || 'ファイル', url: f.file_url, sizeBytes: f.file_size_bytes, createdAt: f.created_at })).sort((a, b) => a.createdAt.localeCompare(b.createdAt))} />
+          <WorkDetails title="契約の承認から進める入稿と前払い" fold={legacyCurrent}>
+            <IntakePanel dealId={deal.id} intake={intake} today={today} readOnly={archived} agreed={agreements.some(a => a.status === 'agreed')}
+              costUsd={approvedQuotes.length > 0 && approvedQuotes.every(q => Number(q.total_cost_usd) > 0) ? approvedQuotes.reduce((s, q) => s + Number(q.total_cost_usd), 0) : null}
+              files={designFiles.filter(f => f.category === 'intake_template' || f.category === 'intake_artwork').map(f => ({ id: f.id, kind: f.category === 'intake_template' ? 'template' as const : 'artwork' as const,
+                name: f.file_name || 'ファイル', url: f.file_url, sizeBytes: f.file_size_bytes, createdAt: f.created_at })).sort((a, b) => a.createdAt.localeCompare(b.createdAt))} />
+          </WorkDetails>
           {/* 新しい流れ（お見積の承認）を通っていない案件だけ、従来の操作を残す */}
-          {!offers.some(o => o.status === 'approved') && <StepDataCheck deal={deal} designFiles={designFiles} statusIdx={statusIdx} />}
+          {showLegacy && <WorkDetails title="以前の方式の入稿確認" fold={!legacyCurrent}>
+            <StepDataCheck deal={deal} designFiles={designFiles} statusIdx={statusIdx} />
+          </WorkDetails>}
         </div>
       ),
     },
     {
       title: 'サンプル → 本製造',
-      actor: 'factory',
-      summary:
-        production.finishedAt ? '製造完了' : production.startedOn ? '製造中' : production.rounds.length ? `サンプル 第${production.rounds.length}回` : statusIdx >= 4 ? '製作中(工場待ち)' : statusIdx === 3 ? '指示待ち' : 'データ確認後',
       body: (
         <div className="space-y-4">
-          <ProductionPanel dealId={deal.id} production={production} outlook={outlook} today={today} readOnly={archived} intakeStarted={!!intake.startedAt} desiredDate={dueDate}
-            sampleRequired={products.some(p => (p as { sample_required?: boolean }).sample_required === true)}
-            files={designFiles.filter(f => /^sample(_fix)?_r\d+$/.test(f.category || '')).map(f => ({ id: f.id, category: f.category!, name: f.file_name || 'ファイル', url: f.file_url, sizeBytes: f.file_size_bytes, createdAt: f.created_at })).sort((a, b) => a.createdAt.localeCompare(b.createdAt))} />
+          <WorkDetails title="入稿と前払いから進める製造" fold={legacyCurrent}>
+            <ProductionPanel dealId={deal.id} production={production} outlook={outlook} today={today} readOnly={archived} intakeStarted={!!intake.startedAt} desiredDate={dueDate}
+              sampleRequired={products.some(p => (p as { sample_required?: boolean }).sample_required === true)}
+              files={designFiles.filter(f => /^sample(_fix)?_r\d+$/.test(f.category || '')).map(f => ({ id: f.id, category: f.category!, name: f.file_name || 'ファイル', url: f.file_url, sizeBytes: f.file_size_bytes, createdAt: f.created_at })).sort((a, b) => a.createdAt.localeCompare(b.createdAt))} />
+          </WorkDetails>
           {/* 新しい流れ（お見積の承認）を通っていない案件だけ、従来の操作を残す */}
-          {!offers.some(o => o.status === 'approved') && <StepProduction deal={deal} statusIdx={statusIdx} quotes={quotes} orders={factoryOrders} factories={factories} />}
+          {showLegacy && <WorkDetails title="以前の方式の工場発注・製作開始" fold={!legacyCurrent}>
+            <StepProduction deal={deal} statusIdx={statusIdx} quotes={quotes} orders={factoryOrders} factories={factories} />
+            {statusIdx === 4 && !archived && <button type="button" className="ux-text-action" onClick={() => viewStep(10)}>発送の記録を開く</button>}
+          </WorkDetails>}
         </div>
       ),
     },
     {
       title: '完了報告 → ラベル → 発送',
-      actor: 'factory',
-      summary: shipment.shippedOn ? `発送済み ${shipment.trackingNumber || ''}` : shipment.requestedAt ? '工場の発送待ち' : statusIdx >= 5 ? '発送済み・輸送中' : '工場の発送待ち',
       body: (
         <div className="space-y-4">
           {byPartner && <div className="shipment-info">
             <span>{arrangements.size > 1 ? '一部の商品は提携業者が配送します。商品ごとの手配先を確認してください。' : '提携配送業者の手配です。箱数・届け先・追跡番号を照合してください。'}</span>
             {factoryOrders.length > 0 && <Link href={`/deals/${deal.id}/shipping`}>発注ごとの輸送・検査を確認 →</Link>}
           </div>}
-          <ShippingPanel dealId={deal.id} shipment={shipment} outlook={outlook} desiredDate={dueDate} today={today} readOnly={archived} productionFinished={!!production.finishedAt} transitDays={production.transitDays} defaultName={deal.client_name_text || ''}
-            foodInspection={products.some(p => (p as { food_inspection_required?: boolean }).food_inspection_required === true)}
-            files={designFiles.filter(f => /^ship_(done|pack|label)$/.test(f.category || '')).map(f => ({ id: f.id, category: f.category!, name: f.file_name || 'ファイル', url: f.file_url, sizeBytes: f.file_size_bytes, createdAt: f.created_at })).sort((a, b) => a.createdAt.localeCompare(b.createdAt))} />
+          <WorkDetails title="完成写真とラベルを使う発送" fold={legacyCurrent}>
+            <ShippingPanel dealId={deal.id} shipment={shipment} outlook={outlook} desiredDate={dueDate} today={today} readOnly={archived} productionFinished={!!production.finishedAt} transitDays={production.transitDays} defaultName={deal.client_name_text || ''}
+              foodInspection={products.some(p => (p as { food_inspection_required?: boolean }).food_inspection_required === true)}
+              files={designFiles.filter(f => /^ship_(done|pack|label)$/.test(f.category || '')).map(f => ({ id: f.id, category: f.category!, name: f.file_name || 'ファイル', url: f.file_url, sizeBytes: f.file_size_bytes, createdAt: f.created_at })).sort((a, b) => a.createdAt.localeCompare(b.createdAt))} />
+          </WorkDetails>
           {/* 新しい流れ（お見積の承認）を通っていない案件だけ、従来の操作を残す */}
-          {offers.some(o => o.status === 'approved') && !archived && factoryOrders.filter(o => o.status === 'ordered').map(o => <OrderInboundButton key={o.id} order={o} />)}
-          {!offers.some(o => o.status === 'approved') && <StepShipping deal={deal} statusIdx={statusIdx} orders={factoryOrders} />}
+          {!showLegacy && !archived && factoryOrders.filter(o => o.status === 'ordered').map(o => <OrderInboundButton key={o.id} order={o} />)}
+          {showLegacy && <WorkDetails title="以前の方式の発送・入庫" fold={!legacyCurrent}>
+            <StepShipping deal={deal} statusIdx={statusIdx} orders={factoryOrders} />
+          </WorkDetails>}
         </div>
       ),
     },
     {
       title: '到着 → 受領の確認 → 納品書',
-      actor: 'us',
-      summary: receipts.some(r => r.status === 'received') ? '受領済み・案件完了' : receipts.some(r => r.status === 'sent') ? '顧客の確認待ち' : statusIdx >= 6 ? '納品済み' : '到着したら顧客へ確認を依頼',
       body: (
         <div className="space-y-4">
-          {shipment.shippedOn && <div className="shipment-info">
-            <span>{shipment.carrier || '配送業者未登録'}　{shipment.trackingNumber || '追跡番号未登録'}</span>
-            {shipment.trackingUrl && /^https:\/\//i.test(shipment.trackingUrl) && <a target="_blank" rel="noreferrer" href={shipment.trackingUrl}>荷物を追跡 ↗</a>}
-            {warehouseLink}
-            {!!(inbound.pending || inbound.received) && <p>倉庫への入庫と顧客への納品は別の記録です。顧客に届いた分だけ受領を確認してください。</p>}
+          {shipment.shippedOn && !facts.receipt && <ShipmentTracking shipment={shipment} carrierShown={!archived && party === 'carrier'} />}
+          {shipment.shippedOn && !!(inbound.pending || inbound.received) && <div className="shipment-info">
+            {party !== 'warehouse' && warehouseLink}
+            <p>倉庫への入庫と顧客への納品は別の記録です。顧客に届いた分だけ受領を確認してください。</p>
           </div>}
-          <ReceiptPanel hasIssuer={!!(agreements.find(a => a.status === 'agreed')?.snapshot.issuer.id || issuers.some(i => i.isDefault))} dealId={deal.id} receipts={receipts} shippedOn={shipment.shippedOn} today={today} readOnly={archived}
-            lines={approvedQuotes.filter(q => Number(q.quantity) > 0).map(q => {
-              const at = products.findIndex(p => p.id === variants.find(v => v.id === q.variant_id)?.product_id)
-              return { at: at < 0 ? products.length : at, name: products[at]?.description || '商品', quantity: Number(q.quantity) }
-            }).sort((a, b) => a.at - b.at || a.quantity - b.quantity)} />
+          <WorkDetails title="到着を記録して受領を依頼する方式" fold={legacyCurrent}>
+            <ReceiptPanel hasIssuer={!!(invoiceIssuerId || defaultIssuer)} defaultIssuer={defaultIssuer?.name}
+              dealId={deal.id} receipts={receipts} shippedOn={shipment.shippedOn} today={today} readOnly={archived}
+              lines={approvedQuotes.filter(q => Number(q.quantity) > 0).map(q => {
+                const at = products.findIndex(p => p.id === variants.find(v => v.id === q.variant_id)?.product_id)
+                return { at: at < 0 ? products.length : at, name: products[at]?.description || '商品', quantity: Number(q.quantity) }
+              }).sort((a, b) => a.at - b.at || a.quantity - b.quantity)} />
+            {shipment.shippedOn && !archived && !inbound.pending && !inbound.received &&
+              <WorkDetails title="倉庫にも届ける場合"><div className="shipment-info">{warehouseLink}</div></WorkDetails>}
+            {shipment.shippedOn && facts.receipt && <WorkDetails title="配送記録"><ShipmentTracking shipment={shipment} /></WorkDetails>}
+          </WorkDetails>
           {/* 新しい流れ（お見積の承認）を通っていない案件だけ、従来の操作を残す */}
-          {!offers.some(o => o.status === 'approved') && <StepArrival deal={deal} statusIdx={statusIdx} />}
+          {showLegacy && <WorkDetails title="以前の方式の到着・検品・入庫" fold={!legacyCurrent}>
+            <StepArrival deal={deal} statusIdx={statusIdx} />
+          </WorkDetails>}
         </div>
       ),
     },
     {
       title: '納品完了 → アーカイブ / リピート',
-      actor: 'us',
-      summary: statusIdx >= 6 ? 'この案件は完了しています' : '納品完了後',
       body: <StepDone deal={deal} />,
     },
   ]
@@ -541,76 +518,91 @@ export function DealFlow({
   const shownStage = Math.max(processStage, derivedStage)
   const selStage = stageOfStep(sel)
   const pills = (n: number) => n === 4 ? (currentIdx === 6 ? [6] : [5]) : n === 9 && (!complete || facts.receipt?.status === 'received') ? [11] : STAGE_STEPS[n - 1]
-  const viewStage = (n: number) => { const group = pills(n); viewStep(group.includes(currentIdx) ? currentIdx : group[0]) }
+  const viewStage = (n: number) => { const group = pills(n); return viewStep(group.includes(currentIdx) ? currentIdx : group[0]) }
   const selCurrent = sel === currentIdx
   const subSteps: Record<number,string> = {2:'確認・依頼', 3:'工場回答', 11:'到着・検収', 12:'完了・再注文'}
+  const late = needsScheduleReview(outlook)
+  const inTransit = party === 'carrier' && !!shipment.shippedOn
+  const inProduction = party === 'factory' && currentIdx === 9 && facts.producing
+  const taskTitle = inTransit ? '配送中' : party === 'warehouse' ? '入庫待ち' : action.label
+  let advice = partner ? `${PARTY[party]}が${partner}します。` : null
+  if (financeHold) advice = financeHold.reason
+  else if ((inTransit || inProduction) && outlook.kind === 'missing') advice = outlook.basis
+  else if (inTransit) advice = late ? '配送業者に到着予定を確認してください。' : '配達が確認できるまで、受領依頼は不要です。'
+  else if (inProduction) advice = late ? '工場に完成予定日を確認してください。' : '工場から完成の連絡が来るまで、操作は不要です。'
+  else if (party === 'client' && [2,5,7,11].includes(currentIdx)) advice = 'リンクからの回答を待ちます。'
+  else if (deal.simple_status === 'quote_confirmed' && currentIdx === 5) advice = action.reason
   return (
     <div className="deal-work">
+      <header className="case-head">
+        <div className="case-trail">
+          <CaseReturnLink />
+          <span>{deal.deal_code}</span>
+          <button type="button" aria-expanded={infoOpen} aria-controls="case-info" onClick={() => setInfoOpen(v => !v)}>
+            案件情報<ChevronDown size={14} aria-hidden="true" />
+          </button>
+          <button ref={chatButton} type="button" aria-expanded={contactsOpen} aria-controls="case-contact-records"
+            aria-label={contactsOpen ? '会話・連絡記録を閉じる' : '会話・連絡記録を開く'} onClick={() => setContactsOpen(v => !v)}>
+            <MessagesSquare size={16}/>トーク{communications.length > 0 ? ' ' + communications.length : ''}
+          </button>
+        </div>
+        <div className="deal-identity">{title}</div>
+        <div id="case-info" hidden={!infoOpen}>{caseInfo}</div>
+      </header>
       <StageHeader delivery={delivery}
         complete={complete} dealId={deal.id} stage={shownStage} dueDate={dueDate} today={today} outlook={outlook}
         archived={archived} selected={selStage} onSelect={viewStage} minStage={derivedStage}>
-        {pills(selStage).length > 1 &&
+        {close => pills(selStage).length > 1 &&
           <div role="group" aria-label="この工程の作業" className="stage-sub">
-            {pills(selStage).map(i => <button type="button" key={i} aria-pressed={i === sel} onClick={() => viewStep(i)}>
-              {subSteps[i]}{doneList[i] ? ' ✓' : ''}
+            {pills(selStage).map(i => <button type="button" key={i} aria-pressed={i === sel} onClick={() => { if (viewStep(i)) close() }}>
+              {subSteps[i]}{subStepDone[i] ? ' ✓' : ''}
             </button>)}
           </div>}
       </StageHeader>
-      <section aria-label="次の対応" className="work-next" data-away={!selCurrent}>
-        <div className="turn-guide" aria-live="polite" aria-atomic="true">
-          <span className="turn-party" data-party={archived ? 'none' : party}>
-            {archived ? 'アーカイブ済み' : party === 'none' ? '対応完了' : `いまの担当　${PARTY[party]}`}
+      <section aria-label="次の対応" className="case-focus" data-away={!selCurrent} aria-live="polite">
+        <div className="case-focus-main">
+          <span className="case-owner" data-party={archived ? 'none' : party}>
+            {archived ? 'アーカイブ済み' : party === 'none' ? '対応完了' :
+              <><span className="sr-only">いまの担当　</span>{PARTY[party]}{responsible && <strong>{responsible}</strong>}</>}
           </span>
-          {archived ? <p>記録を確認できます。</p> : <div className="turn-content">
-            {partner && <strong>{responsible && <span className="turn-name">{responsible}　</span>}{partner}</strong>}
-            <div className="turn-operation">
-              {partner && <small>運営の確認</small>}
-              {financeHold ? <Link href={`/deals/${deal.id}/settlement`}>{action.label} →</Link> :
-                party === 'warehouse' ? <Link href={warehouseHref}>{action.label} →</Link> :
-                <button type="button" onClick={() => viewStep(currentIdx)}>{action.label}<ArrowRight size={14}/></button>}
-            </div>
-            <p className={!selCurrent && !partner ? 'away-reason' : undefined}>{action.reason}</p>
-          </div>}
+          <h2>{archived ? '案件の記録' : financeHold ? <Link className="ux-primary" href={`/deals/${deal.id}/settlement`}>{action.label}<ArrowRight size={15} /></Link> : taskTitle}</h2>
+          {!archived && party === 'warehouse' && <Link className="ux-primary" href={warehouseHref}>{action.label}<ArrowRight size={15} /></Link>}
+          {!archived && <CurrentWorkButton key={sel} current={currentIdx} selected={sel} onSelect={viewStep} />}
         </div>
-        {(offers.length > 0 || agreements.length > 0 || shipment.requestedAt || shipment.shippedOn || inbound.pending || inbound.received) ?
-        <details className="record-menu">
-          <summary>関連記録</summary>
-          <nav className="record-links" aria-label="この案件の関連記録" onClick={e => { e.currentTarget.closest('details')?.removeAttribute('open') }}>
-          {offers.length > 0 && <button type="button" onClick={() => viewStep(5)} aria-current={sel === 5 ? 'page' : undefined}>見積履歴 <span>{offers.length}</span></button>}
-          {agreements.length > 0 && <button type="button" onClick={() => viewStep(7)} aria-current={sel === 7 ? 'page' : undefined}>請求・契約 <span>{agreements.length}</span></button>}
-          {(shipment.requestedAt || shipment.shippedOn) && <button type="button" onClick={() => viewStep(10)} aria-current={sel === 10 ? 'page' : undefined}>{shipment.shippedOn ? '発送記録' : '発送依頼'}</button>}
-          {facts.receipt?.status === 'received' && <a href={`/deals/${deal.id}/delivery-note`} target="_blank" rel="noreferrer">納品書 ↗</a>}
-          {inbound.pending + inbound.received > 0 && <Link href={warehouseHref}>倉庫の入庫記録</Link>}
-          </nav>
-        </details> : null}
-        <button ref={chatButton} type="button" aria-expanded={contactsOpen} aria-controls="case-contact-records"
-          aria-label={contactsOpen ? '会話・連絡記録を閉じる' : '会話・連絡記録を開く'} onClick={() => setContactsOpen(v => !v)}>
-          <MessagesSquare size={16}/>トーク{communications.length > 0 ? ' ' + communications.length : ''}
-        </button>
+        {!archived && advice && selCurrent && <p>{advice}</p>}
       </section>
       <div className="deal-split">
       <div className="min-w-0 flex-1">
       {approvedQuotes.some(q => !q.variant_id) && products.length === 0 && <p role="status" className="mb-3 rounded-[12px] border border-[#E2E1DA] bg-[#FFD8C2] p-3 text-[12px] text-[#351E28]">過去の採用見積には商品・仕様の紐付けがありません。元の見積と帳票は保持しています。閲覧・再発行はできますが、新しい工場発注の前に元資料で仕様を確認し、新しい商品・仕様と見積を登録してください。過去の見積を推測で紐付けないでください。</p>}
-      <section id="case-step-work" tabIndex={-1} className="deal-step">
-        <header>
+      <div id="case-step-work" role="group" aria-label={step.title} tabIndex={-1} className="deal-step">
+        {(!selCurrent || archived || selStage !== shownStage) && <div className="case-view">
+          <span>表示中　{selStage} {stageLabel(selStage)}</span>
           <h2>{step.title}</h2>
-          {!selCurrent && !archived && <button type="button" className="return-task" onClick={()=>viewStep(currentIdx)}>いまの作業に戻る</button>}
-          {!selCurrent && <small>{step.summary}</small>}
-        </header>
-        <div key={sel} className="step-fields">{step.body}</div>
-        <footer>
-          {selStage > 1 && <button type="button" onClick={() => viewStage(selStage - 1)}><ArrowLeft size={14}/>{stageLabel(selStage - 1)}</button>}
-          {selStage < 9 && <button type="button" onClick={() => viewStage(selStage + 1)}>{stageLabel(selStage + 1)}を表示<ArrowRight size={14}/></button>}
-        </footer>
-      </section>
-      {selStage === 4 && !facts.offer && <UtilitySection title="以前の方式の原価・見積書">
+        </div>}
+        <div key={sel} className="step-fields">
+          <WorkDetails fold={!!financeHold && selCurrent && !archived} title="この工程の明細と操作">
+            {step.body}
+          </WorkDetails>
+        </div>
+      </div>
+      {selStage === 4 && !facts.offer && <WorkDetails title="以前の方式の原価・見積書">
         <div className="flex gap-4 text-xs underline"><button onClick={() => viewStep(4)}>原価計算</button><button onClick={() => viewStep(6)}>見積書の発行</button></div>
-      </UtilitySection>}
-
-      <UtilitySection title={`変更履歴 (${statusHistory.length})`}>
+      </WorkDetails>}
+      <WorkDetails title="関連記録・履歴と書類">
+        {(offers.length > 0 || agreements.length > 0 || shipment.requestedAt || shipment.shippedOn || inbound.pending || inbound.received) ?
+          <nav className="record-links" aria-label="この案件の関連記録">
+            {offers.length > 0 && <button type="button" onClick={() => viewStep(5)} aria-current={sel === 5 ? 'page' : undefined}>見積履歴 <span>{offers.length}</span></button>}
+            {agreements.length > 0 && <button type="button" onClick={() => viewStep(7)} aria-current={sel === 7 ? 'page' : undefined}>請求・契約 <span>{agreements.length}</span></button>}
+            {(shipment.requestedAt || shipment.shippedOn) && <button type="button" onClick={() => viewStep(10)} aria-current={sel === 10 ? 'page' : undefined}>{shipment.shippedOn ? '発送記録' : '発送依頼'}</button>}
+            {facts.receipt?.status === 'received' && <a href={`/deals/${deal.id}/delivery-note`} target="_blank" rel="noreferrer">納品書 ↗</a>}
+            {inbound.pending + inbound.received > 0 && <Link href={warehouseHref}>倉庫の入庫記録</Link>}
+          </nav> : null}
+        <h3>変更履歴（{statusHistory.length}）</h3>
         <HistoryList rows={statusHistory} />
-      </UtilitySection>
-      <UtilitySection title={`過去書類 (${documents.length})`}><DocList docs={documents} /><Link href={`/deals/${deal.id}/documents`} className="min-h-[44px] inline-flex items-center text-[12px] underline">帳票履歴を開く</Link></UtilitySection>
+        <h3>過去書類（{documents.length}）</h3>
+        <DocList docs={documents} />
+        <Link href={`/deals/${deal.id}/documents`} className="ux-text-action">帳票履歴を開く</Link>
+      </WorkDetails>
       </div>
       <aside ref={chatRef} id="case-contact-records" tabIndex={-1} hidden={!contactsOpen} aria-label="案件の連絡記録">
         <div className="contact-switch">
@@ -636,21 +628,43 @@ export function DealFlow({
 // 共通部品
 // ---------------------------------------------------------------------------
 
-function UtilitySection({ title, children }: { title: string; children: React.ReactNode }) {
-  const [open, setOpen] = useState(false)
-  return (
-    <div className="mt-2 bg-[#FBFAF6] rounded-[16px] border border-[#E2E1DA]">
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="w-full text-left px-4 py-2.5 flex items-center justify-between cursor-pointer"
-      >
-        <span className="text-[12.5px] font-display font-bold text-[#351E28]">{title}</span>
-        <span className="text-[#84787D] text-[11px]">{open ? '▴' : '▾'}</span>
-      </button>
-      {open && <div className="px-4 pb-4">{children}</div>}
-    </div>
-  )
+// 入力や保存結果を勝手に閉じない。今の作業から先へ進んだ場合と、他の工程を参照中の場合を分ける。
+function CurrentWorkButton({ selected, current, onSelect }: {
+  selected: number; current: number; onSelect: (i: number) => void
+}) {
+  const [entry] = useState(current)
+  const button = useRef<HTMLButtonElement>(null)
+  const advanced = selected === entry && current > selected
+  useEffect(() => {
+    if (!advanced || document.querySelector('dialog[open], [data-case-unsaved="true"]')) return
+    button.current?.focus({ preventScroll: true })
+    button.current?.closest('section')?.scrollIntoView({ block: 'nearest' })
+  }, [advanced])
+  if (current === selected) return null
+  return <button type="button" ref={button} className={advanced ? 'ux-primary ml-auto' : 'case-return'} onClick={() => onSelect(current)}>
+    {advanced ? '次の作業へ' : '今の作業に戻る'}<ArrowRight size={15} />
+  </button>
+}
+
+function ShipmentTracking({ shipment, carrierShown }: { shipment: DealShipment; carrierShown?: boolean }) {
+  const { toast } = useUi()
+  const number = shipment.trackingNumber
+  async function copyNumber() {
+    if (!number) return
+    try {
+      await navigator.clipboard.writeText(number)
+      toast('追跡番号をコピーしました')
+    } catch {
+      toast('コピーできません。追跡番号を選択してコピーしてください。', 'warn')
+    }
+  }
+  return <div className="case-tracking" role="group" aria-label="配送の確認">
+    <span>追跡番号</span><strong>{number || '未登録'}</strong>
+    {number && <button type="button" className="ux-secondary" onClick={copyNumber}>番号をコピー</button>}
+    {shipment.trackingUrl && /^https:\/\//i.test(shipment.trackingUrl) &&
+      <a className="ux-primary" target="_blank" rel="noreferrer" href={shipment.trackingUrl}>荷物を追跡 ↗</a>}
+    <span>{(!carrierShown || !shipment.carrier) && (shipment.carrier || '配送業者未登録') + '　'}{shipment.shippedOn?.replaceAll('-', '/')} 発送</span>
+  </div>
 }
 
 /** ステータスを進めるボタン(dark ピル。今のステップの主ボタンのみ Wasabi) */
@@ -821,7 +835,7 @@ function StepSpecs({
   catalog: CatalogNode[]
   options: OptionItem[]
   archived?: boolean
-  onContinue: () => void
+  onContinue?: () => void
   onEditorChange: (editing: boolean) => void
 }) {
   return (
@@ -841,6 +855,7 @@ function StepSpecs({
 // ---------------------------------------------------------------------------
 
 function StepRfq({
+  actorId,
   deal,
   products,
   variants,
@@ -851,6 +866,7 @@ function StepRfq({
   confirmation,
   archived,
 }: {
+  actorId: string
   deal: FlowDeal
   products: DealProduct[]
   variants: DealProductVariant[]
@@ -862,52 +878,68 @@ function StepRfq({
   archived?: boolean
 }) {
   const [modalOpen, setModalOpen] = useState(false)
+  // このタブで本人がこの案件の処理を中断したかだけを読む。保存結果は既存の画面で権限を確認して復元。
+  const [interrupted, setInterrupted] = useState<'check'|'error'|null>(null)
+  useEffect(() => {
+    if (modalOpen || archived) return
+    try {
+      const key = workflowRequestKey(actorId, `rfq/${deal.id}`)
+      setInterrupted(readPendingRequest(sessionStorage, key) ? 'check' : null)
+    } catch {
+      setInterrupted('error')
+    }
+  }, [actorId, deal.id, archived, modalOpen])
   // 顧客の確認が一度取れていれば依頼に進める（あとで商品を直しても再確認は不要）。再設計より前に依頼済みの案件もそのまま進める。
   const unlocked = confirmation.everConfirmed || rfqCount > 0
   const hasAlternatives = new Set(variants.map(v => v.product_id)).size !== variants.length
   // SQL が使うのは各商品の先頭案。variants は variant_order, created_at の順に取得済み。
-  const missing = products.filter(p => {
+  const items = products.map(p => {
     const first = variants.find(v => v.product_id === p.id)
-    return !first || !quotes.some(q => q.variant_id === first.id && q.quantity != null)
+    const quantities = first ? Array.from(new Set(quotes
+      .filter(q => q.variant_id === first.id && q.quantity != null)
+      .map(q => Number(q.quantity)))).sort((a,b) => a-b) : []
+    return { id: p.id, name: p.description || '商品', quantities }
   })
+  const missing = items.filter(item => !item.quantities.length)
   const canRequest = products.length > 0 && !missing.length
-  const confirmPanel = <CustomerConfirmPanel dealId={deal.id} state={confirmation} canRequest={canRequest} readOnly={archived} />
+  const confirmPanel = <CustomerConfirmPanel dealId={deal.id} state={confirmation} items={items} canRequest={canRequest} readOnly={archived} />
   const verify = rfqState === 'verify'
   return (
     <div className="space-y-3">
-      {!archived && (!unlocked || !canRequest) && <TaskChecklist title="工場への見積依頼" items={[
+      {!archived && !canRequest && <TaskChecklist title="工場への見積依頼" items={[
         {
           label: '商品と見積数量',
           done: canRequest,
-          detail: missing.length ? `先頭の仕様に数量がありません。対象は ${missing.map(p => p.description || '商品').join('、')} です。` : '先に商品を登録してください。',
+          detail: missing.length ? `先頭の仕様に数量がありません。対象は ${missing.map(p => p.name).join('、')} です。` : '先に商品を登録してください。',
           fix: { name: products.length ? '仕様と数量を直す' : '商品を登録する', run: () => viewStep(1) },
         },
         {
-          label: unlocked && !confirmation.everConfirmed ? '以前の依頼があるため再確認は任意' : '顧客の確認',
-          done: unlocked,
-          detail: <><span>顧客の確認後に依頼できます</span>。{confirmation.expired ? 'リンクの有効期限が切れています。' : confirmation.status === 'pending'
-            ? confirmation.sendStatus === 'accepted' ? '顧客の回答を待ちます。' : '共有済みか確認してください。'
-            : '確認方法を選んでください。'}</>,
-          fix: canRequest || confirmation.status === 'pending' ? { name: '確認方法を見る', target: 'customer-confirm' } : undefined,
+          label: '顧客の確認', done: unlocked,
+          detail: '仕様と数量が揃ったら、顧客に確認を依頼します。',
+          fix: confirmation.status === 'pending' ? { name: '確認方法を見る', target: 'customer-confirm' } : undefined,
         },
-      ]} ready="見積を依頼する工場と数量を選びます。作成後に送付状況も確認してください。" />}
-      {!archived && rfqCount > 0 && <div className="ux-callout">
-        <p>{verify ? '送付を確認できない依頼があります。工場ごとの履歴と、別途リンクを渡したかを確認してください。' :
-          rfqState === 'waiting' ? '工場の回答待ちです。届いた単価と梱包条件を確認してください。' :
-          '工場回答と取り込み状況を確認し、数量ごとの単価を照合します。'}</p>
-        <button type="button" className="ux-text-action" onClick={() => {
-          if (verify) {
-            const details = document.getElementById('rfq-history') as HTMLDetailsElement
-            details.open = true
-            focusTask('rfq-history-title')
-          } else viewStep(3)
-        }}>{verify ? '送付履歴を開く' : '回答を確認する'}</button>
+      ]} ready="数量と確認記録が揃いました。" />}
+      {!archived && interrupted === 'check' && <div className="ux-callout" role="status">
+        <p>前回の見積依頼が保存されたか確認してください。</p>
+        <button type="button" className="ux-primary" onClick={() => setModalOpen(true)}>前回の作成結果を確認</button>
       </div>}
-      {hasAlternatives && <p className="text-[13px]">顧客への確認は各商品の先頭の仕様が対象です。<Link className="underline min-h-11 inline-flex items-center" href={`/deals/${deal.id}?step=2`}>仕様案を見比べる</Link></p>}
+      {!archived && interrupted === 'error' && <p role="alert">前回の保存結果をこのタブで読み取れません。重複を防ぐため、見積依頼の作成を止めています。</p>}
+      {!archived && rfqCount > 0 && !interrupted && (verify ?
+        <p className="text-[13px]">工場ごとの送信状態と、別途リンクを渡したかを確認してください。</p>
+        : <div className="ux-callout">
+          <p>{rfqState === 'waiting' ? '工場の回答待ちです。' : '依頼履歴と届いた単価・梱包条件を照合します。'}</p>
+          <button type="button" className="ux-text-action" onClick={() => viewStep(3)}>回答を確認する</button>
+        </div>)}
+      {hasAlternatives && <p className="text-[13px]">顧客への確認は各商品の先頭の仕様が対象です。<CaseStepLink className="underline min-h-11 inline-flex items-center" dealId={deal.id} step={2}>仕様案を見比べる</CaseStepLink></p>}
       {!unlocked && confirmPanel}
+      {!archived && rfqCount > 0 && <PendingRfqAnswers dealId={deal.id} />}
+      {rfqCount > 0 && <RfqHistory dealId={deal.id} />}
+      <WorkDetails fold={!unlocked || rfqCount > 0 || !!interrupted}
+        title={rfqCount || interrupted ? '工場への追加の依頼・連絡待ちの設定' : '工場への見積は、顧客の確認後に依頼できます'}>
       <section aria-label="工場への見積依頼" className="rounded-[16px] border border-[#E2E1DA] bg-white p-4">
       <div className="flex items-center justify-between gap-2.5 flex-wrap">
-        <h3 className="flex flex-wrap items-center gap-2 text-[15px] font-bold">工場に見積を依頼
+        <h3 className="flex flex-wrap items-center gap-2 text-[15px] font-bold">
+          {rfqCount || !unlocked ? '工場見積' : `登録商品　${products.length}件`}
         {rfqCount > 0 && (
           <span className="rounded-full bg-[#D7EFFF] text-[#33566F] text-[11px] font-bold px-2.5 py-1">
             {rfqCount}件 作成済み
@@ -918,20 +950,22 @@ function StepRfq({
         <button
           type="button"
           onClick={() => setModalOpen(true)}
-          disabled={archived || products.length===0 || !unlocked}
+          disabled={archived || products.length===0 || !unlocked || !!interrupted}
           className="min-h-[44px] rounded-full bg-[#E9F056] text-[#666C14] text-[12px] font-bold px-4 py-2 disabled:opacity-40 hover:brightness-95"
         >
           工場に見積を依頼する
         </button>
-        {!archived && <BallButton dealId={deal.id} to="factory" label="送付済み・連絡待ちを工場に変更" />}
+
         </span>
       </div>
       {unlocked && !rfqCount && canRequest && <p className="mt-1 text-[13px] text-[var(--muted)]">
         {confirmation.status === 'pending' ? '以前の確認記録がありますが、最新の依頼は未回答です。最新の仕様を確認してください。'
-          : '顧客の確認済みです。工場と数量を選び、依頼を作成したら送付結果を確認してください。'}</p>}
-      {!archived && <PendingRfqAnswers dealId={deal.id} />}
-      <RfqHistory dealId={deal.id} />
+          : '依頼先の工場、仕様、見積数量を選びます。'}</p>}
+      {!archived && <WorkDetails title="送付後の連絡待ちを手で設定">
+        <BallButton dealId={deal.id} to="factory" label="送付済み・連絡待ちを工場に変更" />
+      </WorkDetails>}
       </section>
+      </WorkDetails>
       {unlocked && confirmPanel}
       {modalOpen && (
         <RfqCreateModal
@@ -950,12 +984,14 @@ function StepRfq({
 
 function StepFactoryReply({
   deal,
+  waiting,
   products,
   variants,
   quotes,
   viewStep,
   archived,
 }: {
+  waiting: boolean
   deal: FlowDeal
   products: DealProduct[]
   variants: DealProductVariant[]
@@ -970,28 +1006,31 @@ function StepFactoryReply({
   const unpacked = variants.filter(v => !unpriced.includes(v) && !hasFactoryReplies([v], quotes))
   return (
     <div className="space-y-3">
-      {!archived && <TaskChecklist title="工場回答の照合" items={[
-        { label: '商品と仕様', done: !!variants.length, detail: '先に商品・仕様と数量を登録してください。',
-          fix: { name: '商品登録を開く', run: () => viewStep(1) } },
-        ...(variants.length ? [
-          { label: '各仕様の工場単価', done: !unpriced.length,
-            detail: `${unpriced.length}案の単価が未入力です。依頼履歴と工場の回答を照合してください。`,
-            fix: { name: '単価を確認', target: 'factory-reply-' + unpriced[0]?.id } },
-          { label: '単価に対応する梱包条件', done: !unpriced.length && !unpacked.length,
-            detail: '送料の確認には、同じ仕様の1箱入数・箱の寸法・総重量を使います。',
-            fix: { name: '箱の情報を確認', target: 'factory-reply-' + (unpacked[0] ?? unpriced[0])?.id } },
-        ] : []),
-      ]} ready={<>回答と梱包条件が揃いました。<button type="button" onClick={() => viewStep(5)}>価格提示を開く</button></>} />}
-      {variants.map((v) => (
-        <VariantReplyCard
-          key={v.id}
-          deal={deal}
-          label={`${productName(v.product_id)} / ${v.variant_label || 'バリエ'}`}
-          variant={v}
-          quotes={quotes.filter((q) => q.variant_id === v.id)}
-        />
-      ))}
-      {!archived && <BallButton dealId={deal.id} to="us" label="回答を記録済み・連絡待ちを運営に変更" />}
+      {waiting && <RfqHistory dealId={deal.id} />}
+      <WorkDetails fold={waiting} title="工場から回答が届いたら、単価と箱の情報を確認">
+        {!archived && <TaskChecklist title="工場回答の照合" items={[
+          { label: '商品と仕様', done: !!variants.length, detail: '先に商品・仕様と数量を登録してください。',
+            fix: { name: '商品登録を開く', run: () => viewStep(1) } },
+          ...(variants.length ? [
+            { label: '各仕様の工場単価', done: !unpriced.length,
+              detail: `${unpriced.length}案の単価が未入力です。依頼履歴と工場の回答を照合してください。`,
+              fix: { name: '単価を確認', target: 'factory-reply-' + unpriced[0]?.id } },
+            { label: '単価に対応する梱包条件', done: !unpriced.length && !unpacked.length,
+              detail: '送料の確認には、同じ仕様の1箱入数・箱の寸法・総重量を使います。',
+              fix: { name: '箱の情報を確認', target: 'factory-reply-' + (unpacked[0] ?? unpriced[0])?.id } },
+          ] : []),
+        ]} ready={<>回答と梱包条件が揃いました。<button type="button" onClick={() => viewStep(5)}>価格提示を開く</button></>} />}
+        {variants.map((v) => (
+          <VariantReplyCard
+            key={v.id}
+            deal={deal}
+            label={`${productName(v.product_id)} / ${v.variant_label || 'バリエ'}`}
+            variant={v}
+            quotes={quotes.filter((q) => q.variant_id === v.id)}
+          />
+        ))}
+        {!archived && <WorkDetails title="回答後の連絡待ちを手で設定"><BallButton dealId={deal.id} to="us" label="回答を記録済み・連絡待ちを運営に変更" /></WorkDetails>}
+      </WorkDetails>
     </div>
   )
 }

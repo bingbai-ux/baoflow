@@ -1,14 +1,14 @@
 'use client'
 
-import { TaskChecklist } from './task-checklist'
+import { TaskChecklist, WorkDetails } from './task-checklist'
 
 import { deliveryOutlook, type DeliveryOutlook } from '@/lib/process/delivery'
 
 // 再設計 工程8: 発送（完了報告 → 届け先とラベル → 発送依頼・梱包確認 → 発送完了）。
 
-import { useState, useTransition, type ReactNode } from 'react'
+import { useState, useTransition } from 'react'
 import { WorkDialog } from '@/components/ui/work-dialog'
-import Link from 'next/link'
+import { CaseStepLink } from './case-step-link'
 import { useRouter } from 'next/navigation'
 import { recordShipped, saveShipment, type DealShipment } from '@/lib/actions/deal-shipment'
 import { ProcessFiles, type ProcessFile } from '@/components/process/process-files'
@@ -24,14 +24,6 @@ const card = 'rounded-[16px] border border-[#E2E1DA] bg-white p-4'
 const day = (iso: string | null) => iso ? new Date(iso).toLocaleDateString('ja-JP', { timeZone: 'Asia/Tokyo', month: 'numeric', day: 'numeric' }) : ''
 const ymd = (d: string) => d.replace(/-/g, '/')
 const done = (at: string | null) => at ? <span className={pill + ' bg-[#D7EFFF] text-[#33566F]'}>確認済み {day(at)}</span> : null
-
-function ReviewBlock({ fold, label, children }: { fold: boolean; label: string; children: ReactNode }) {
-  if (!fold) return children
-  return <details className="mt-1 text-[13px]">
-    <summary className="min-h-11 cursor-pointer break-words py-3 font-semibold">{label}</summary>
-    {children}
-  </details>
-}
 
 export function ShippingPanel({ dealId, shipment, outlook, desiredDate, files, productionFinished, foodInspection, transitDays, defaultName, today, readOnly }: {
   dealId: string; shipment: DealShipment; outlook: DeliveryOutlook; desiredDate: string | null; files: ProcessFile[]; productionFinished: boolean; foodInspection: boolean; /** 工程7で入れた「完成から到着までの日数」 */ transitDays: number | null; defaultName: string; today: string; readOnly?: boolean
@@ -77,15 +69,15 @@ export function ShippingPanel({ dealId, shipment, outlook, desiredDate, files, p
   if (!productionFinished && !files.length && !shipment.completionAt && !savedTo && !shipment.requestedAt && !shipped) {
     return <section aria-label="発送" className={card}>
       <p className="text-[13px]">製造完了を記録すると始められます。{foodInspection && '食品検査の日数も確認してください。'}</p>
-      <Link href={`/deals/${dealId}?step=10`} className="inline-flex min-h-11 items-center text-[13px] underline">製造を開く</Link>
+      <CaseStepLink dealId={dealId} step={10} className="inline-flex min-h-11 items-center text-[13px] underline">製造を開く</CaseStepLink>
     </section>
   }
   const invalidUrl = !!ship.url.trim() && !/^https?:\/\/\S+$/i.test(ship.url.trim())
   return (
     <section aria-label="発送" className="space-y-3"
       data-case-unsaved={!locked && (toDirty || (!shipment.completionAt && !!note.trim()) || !!(ship.carrier || ship.number || ship.url || ship.on !== today)) || undefined}>
-      {!productionFinished && <p className="rounded-[16px] border border-[#E2E1DA] bg-[#FBFAF6] p-3 text-[12.5px]">製造完了を記録すると始められます<Link href={`/deals/${dealId}?step=10`} className="ml-2 underline">製造を開く</Link></p>}
-      {!locked && <TaskChecklist title={shipment.packedAt ? '発送完了の記録' : shipment.requestedAt ? '梱包の確認' : '工場への発送依頼'} items={[
+      {!productionFinished && <p className="rounded-[16px] border border-[#E2E1DA] bg-[#FBFAF6] p-3 text-[12.5px]">製造完了を記録すると始められます<CaseStepLink dealId={dealId} step={10} className="ml-2 underline">製造を開く</CaseStepLink></p>}
+      {!locked && <TaskChecklist compact title={shipment.packedAt ? '発送完了の記録' : shipment.requestedAt ? '梱包の確認' : '工場への発送依頼'} items={[
         { label: '工場の完了報告', done: !!shipment.completionAt,
           detail: has('ship_done') ? '完成写真を確認して記録します。' : '完成した商品の写真を登録します。',
           fix: { name: '完了報告へ', target: 'ship-completion' } },
@@ -105,16 +97,16 @@ export function ShippingPanel({ dealId, shipment, outlook, desiredDate, files, p
           fix: { name: '追跡情報へ', target: 'ship-tracking' },
         }] : []),
       ]} ready={shipment.packedAt ? '発送内容を照合し、確認画面で記録します。' : shipment.requestedAt ? '写真を確認済みとして記録してください。' : 'ラベルを工場に渡し、発送の依頼を記録してください。'} />}
-      {shipped && <p className="ux-callout">{outlook.source === 'receipt' ? outlook.basis : '発送を記録しました。顧客に届いたら到着日を記録します。'} <Link href={`/deals/${dealId}?step=12`} className="ux-text-action">検収を開く</Link></p>}
+      {shipped && <p className="ux-callout">{outlook.source === 'receipt' ? outlook.basis : '発送を記録しました。顧客に届いたら到着日を記録します。'} <CaseStepLink dealId={dealId} step={12} className="ux-text-action">検収を開く</CaseStepLink></p>}
       {error && <p role="alert" className="rounded-[16px] border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] p-3 text-[12.5px] text-[#B03616] break-words">{error}</p>}
       {notice && <p role="alert" className="rounded-[16px] border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] p-3 text-[12.5px] text-[#B03616] break-words">{notice}</p>}
 
       <div className={card}>
         <h3 id="ship-completion" tabIndex={-1} className="flex flex-wrap items-center gap-2 text-[15px] font-bold"><span className="tabular-nums text-[#84787D]">1</span>工場の完了報告 {done(shipment.completionAt)}</h3>
-        <ReviewBlock fold={!!shipment.completionAt} label="完成品の写真・備考を見る">
+        <WorkDetails fold={!!shipment.completionAt} title="完成品の写真・備考を見る">
         {shipment.completionNote && <p className="mt-1 break-words text-[12.5px] text-[#84787D]">{shipment.completionNote}</p>}
         <ProcessFiles dealId={dealId} category="ship_done" title="完成品の写真・動画" files={files} editable={!locked && !shipment.completionAt} onError={setError} />
-        </ReviewBlock>
+        </WorkDetails>
         {!locked && !shipment.completionAt && (
           <div className="mt-2 flex flex-wrap items-end justify-end gap-2">
             <label className={label + ' min-w-[200px] flex-1'}>備考<input value={note} onChange={e => setNote(e.target.value)} maxLength={2000} className={field} /></label>
@@ -123,68 +115,74 @@ export function ShippingPanel({ dealId, shipment, outlook, desiredDate, files, p
         )}
       </div>
 
-      <div className={card}>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 id="ship-destination" tabIndex={-1} className="flex flex-wrap items-center gap-2 text-[15px] font-bold"><span className="tabular-nums text-[#84787D]">2</span>届け先と段ボールラベル
-            {savedTo ? <span className={pill + ' bg-[#D7EFFF] text-[#33566F]'}>{shipment.cartonCount}箱</span> : <span className={pill + ' bg-[#FFD8C2] text-[#B03616]'}>未入力</span>}
-            {foodInspection && <span className={pill + ' bg-[#FFD8C2] text-[#B03616]'}>食品検査あり</span>}</h3>
-          {savedTo && !toDirty && !pending && <a href={`/deals/${dealId}/carton-labels`} target="_blank" rel="noreferrer" className={ghost}>ラベルPDFを開く</a>}
-        </div>
-        <ReviewBlock fold={!!shipment.requestedAt && savedTo} label={`${shipment.shipTo.name}　届け先を確認`}>
-        {!locked && shipment.requestedAt && <p className="mt-1 text-[13px]">変更したらラベルを再発行し、工場に差し替えを依頼してください。</p>}
-        <div className="mt-3 grid gap-3 sm:grid-cols-4">
-          <label className={label + ' sm:col-span-2'}>届け先の名前<input value={to.name} disabled={locked || savingTo} onChange={e => editTo({ name: e.target.value })} className={field} /></label>
-          <label className={label}>郵便番号<input value={to.postal} disabled={locked || savingTo} onChange={e => editTo({ postal: e.target.value })} className={field} /></label>
-          <label className={label}>電話<input type="tel" value={to.phone} disabled={locked || savingTo} onChange={e => editTo({ phone: e.target.value })} className={field} /></label>
-          <label className={label + ' sm:col-span-2'}>住所<input value={to.address} disabled={locked || savingTo} onChange={e => editTo({ address: e.target.value })} className={field} /></label>
-          <label className={label}>箱数<input inputMode="numeric" value={to.cartons} disabled={locked || savingTo} onChange={e => editTo({ cartons: e.target.value })} className={field + ' text-right tabular-nums'} /></label>
-          {foodInspection && <label className={label}>食品検査の日数<input inputMode="numeric" value={to.inspection} disabled={locked || savingTo} onChange={e => editTo({ inspection: e.target.value })} className={field + ' text-right tabular-nums'} /></label>}
-        </div>
-        {to.cartons && !cartonsOk && <p className="stock-diff" role="alert">箱数は1〜999の整数で入力してください。</p>}
-        {foodInspection && to.inspection && !inspectionOk && <p className="stock-diff" role="alert">食品検査の日数は0〜365の整数で入力してください。</p>}
-        {!locked && <div className="mt-2 flex justify-end"><button type="button" disabled={pending || !toDirty || !toReady} className={dark}
-          onClick={() => run('destination', { name: to.name, postal_code: to.postal, address: to.address, phone: to.phone, carton_count: to.cartons, inspection_days: to.inspection }, '届け先を保存しました', () => setToDirty(false))}>届け先を保存する</button></div>}
-        </ReviewBlock>
-        {toDirty && savedTo && <p role="status" className="mt-2 text-[13px]">届け先を編集中です。保存後にラベルと発送内容を確認できます。</p>}
-      </div>
-
-      <div className={card}>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 id="ship-package" tabIndex={-1} className="flex flex-wrap items-center gap-2 text-[15px] font-bold"><span className="tabular-nums text-[#84787D]">3</span>発送依頼と梱包の確認
-            {shipment.packedAt ? done(shipment.packedAt) : shipment.requestedAt ? <span className={pill + ' bg-[#FFD8C2] text-[#B03616]'}>依頼済み {day(shipment.requestedAt)} ・ 梱包写真待ち</span> : <span className={pill + ' border border-[#E2E1DA] bg-[#EFEFEA] text-[#351E28]'}>未依頼</span>}</h3>
-          {!locked && !shipment.requestedAt && <button type="button" disabled={pending || !shipment.completionAt || !savedTo || toDirty} className={dark} onClick={() => run('request', {}, '記録しました')}>工場へ発送を依頼した</button>}
-        </div>
-        {shipment.requestedAt && <ReviewBlock fold={!!shipment.packedAt} label="梱包とラベルの写真を見る">
-          <ProcessFiles dealId={dealId} category="ship_pack" title="梱包の写真" files={files} editable={!locked && !shipment.packedAt} onError={setError} />
-          <ProcessFiles dealId={dealId} category="ship_label" title="ラベルを貼った写真" files={files} editable={!locked && !shipment.packedAt} onError={setError} />
-          {!locked && !shipment.packedAt && <div className="mt-2 flex justify-end"><button type="button" disabled={pending || toDirty || !has('ship_pack') || !has('ship_label')} className={dark} onClick={() => run('packed', {}, '記録しました')}>梱包とラベルを確認した</button></div>}
-        </ReviewBlock>}
-      </div>
-
-      <div className={card}>
-        <h3 id="ship-tracking" tabIndex={-1} className="flex flex-wrap items-center gap-2 text-[15px] font-bold"><span className="tabular-nums text-[#84787D]">4</span>発送完了
-          {shipped ? <span className={pill + ' bg-[#D7EFFF] text-[#33566F]'}>発送済み {ymd(shipment.shippedOn!)}</span> : <span className={pill + ' border border-[#E2E1DA] bg-[#EFEFEA] text-[#351E28]'}>未発送</span>}
-          {shipped && shipment.notifyStatus && <span className={pill + (shipment.notifyStatus === 'accepted' ? ' bg-[#D7EFFF] text-[#33566F]' : ' bg-[#FFD8C2] text-[#B03616]')}>{shipment.notifyStatus === 'accepted' ? '顧客へ通知済み' : '顧客へ未通知'}</span>}</h3>
-        {shipped ? (
-          <dl aria-label="発送の内容" className="mt-3 grid gap-2 sm:grid-cols-2">
-            <div className="rounded-[16px] bg-[#D7EFFF] p-3 text-[#33566F]"><dt className="text-[11px]">追跡番号{shipment.carrier ? `（${shipment.carrier}）` : ''}</dt>
-              <dd className="break-all text-[21px] font-extrabold tabular-nums">{shipment.trackingNumber}</dd>
-              {shipment.trackingUrl && <dd><a href={shipment.trackingUrl} target="_blank" rel="noreferrer" className="break-all text-[12.5px] underline">追跡ページを開く</a></dd>}</div>
-            <div className="rounded-[16px] bg-[#D7EFFF] p-3 text-[#33566F]"><dt className="text-[11px]">{outlook.title}{arrival && outlook.kind !== 'actual' && transitDays != null ? `（発送 + ${transitDays + (shipment.inspectionDays || 0)}日${shipment.inspectionDays ? '・検査を含む' : ''}）` : ''}</dt>
-              <dd className="text-[21px] font-extrabold tabular-nums">{arrival ? ymd(arrival) : outlook.source === 'receipt' ? '記録なし' : '未算出'}</dd></div>
-          </dl>
-        ) : !shipment.packedAt ? <p className="mt-2 text-[13px]">梱包とラベルを確認すると、追跡番号と発送日を入力できます。</p> : !locked && (
-          <div className="mt-3 flex flex-wrap items-end gap-2">
-            <label className={label + ' w-[140px]'}>配送業者<input value={ship.carrier} onChange={e => setShip({ ...ship, carrier: e.target.value })} maxLength={100} className={field} /></label>
-            <label className={label + ' w-[180px]'}>追跡番号<input value={ship.number} onChange={e => setShip({ ...ship, number: e.target.value })} maxLength={100} className={field + ' tabular-nums'} /></label>
-            <label className={label + ' min-w-[200px] flex-1'}>追跡URL<input type="url" value={ship.url} onChange={e => setShip({ ...ship, url: e.target.value })} maxLength={500} placeholder="https://" className={field} /></label>
-            <label className={label}>発送日<input type="date" value={ship.on} max={today} onChange={e => setShip({ ...ship, on: e.target.value })} className={field + ' tabular-nums'} /></label>
-            <button type="button" disabled={pending || toDirty || !ship.number.trim() || !ship.on || ship.on > today || invalidUrl} className={main} onClick={() => setAsk(true)}>発送完了を記録する</button>
-            {invalidUrl && <p className="stock-diff" role="alert">追跡URLは https:// または http:// で始めてください。</p>}
-            {ship.on > today && <p className="stock-diff" role="alert">発送日は今日までの日付を選んでください。</p>}
+      <WorkDetails title="先に届け先・箱数を入力する場合" fold={!shipment.completionAt && !savedTo}>
+        <div className={card}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 id="ship-destination" tabIndex={-1} className="flex flex-wrap items-center gap-2 text-[15px] font-bold"><span className="tabular-nums text-[#84787D]">2</span>届け先と段ボールラベル
+              {savedTo ? <span className={pill + ' bg-[#D7EFFF] text-[#33566F]'}>{shipment.cartonCount}箱</span> : <span className={pill + ' bg-[#FFD8C2] text-[#B03616]'}>未入力</span>}
+              {foodInspection && <span className={pill + ' bg-[#FFD8C2] text-[#B03616]'}>食品検査あり</span>}</h3>
+            {savedTo && !toDirty && !pending && <a href={`/deals/${dealId}/carton-labels`} target="_blank" rel="noreferrer" className={ghost}>ラベルPDFを開く</a>}
           </div>
-        )}
+          <WorkDetails fold={!!shipment.requestedAt && savedTo} title={`${shipment.shipTo.name}　届け先を確認`}>
+          {!locked && shipment.requestedAt && <p className="mt-1 text-[13px]">変更したらラベルを再発行し、工場に差し替えを依頼してください。</p>}
+          <div className="mt-3 grid gap-3 sm:grid-cols-4">
+            <label className={label + ' sm:col-span-2'}>届け先の名前<input value={to.name} disabled={locked || savingTo} onChange={e => editTo({ name: e.target.value })} className={field} /></label>
+            <label className={label}>郵便番号<input value={to.postal} disabled={locked || savingTo} onChange={e => editTo({ postal: e.target.value })} className={field} /></label>
+            <label className={label}>電話<input type="tel" value={to.phone} disabled={locked || savingTo} onChange={e => editTo({ phone: e.target.value })} className={field} /></label>
+            <label className={label + ' sm:col-span-2'}>住所<input value={to.address} disabled={locked || savingTo} onChange={e => editTo({ address: e.target.value })} className={field} /></label>
+            <label className={label}>箱数<input inputMode="numeric" value={to.cartons} disabled={locked || savingTo} onChange={e => editTo({ cartons: e.target.value })} className={field + ' text-right tabular-nums'} /></label>
+            {foodInspection && <label className={label}>食品検査の日数<input inputMode="numeric" value={to.inspection} disabled={locked || savingTo} onChange={e => editTo({ inspection: e.target.value })} className={field + ' text-right tabular-nums'} /></label>}
+          </div>
+          {to.cartons && !cartonsOk && <p className="stock-diff" role="alert">箱数は1〜999の整数で入力してください。</p>}
+          {foodInspection && to.inspection && !inspectionOk && <p className="stock-diff" role="alert">食品検査の日数は0〜365の整数で入力してください。</p>}
+          {!locked && <div className="mt-2 flex justify-end"><button type="button" disabled={pending || !toDirty || !toReady} className={dark}
+            onClick={() => run('destination', { name: to.name, postal_code: to.postal, address: to.address, phone: to.phone, carton_count: to.cartons, inspection_days: to.inspection }, '届け先を保存しました', () => setToDirty(false))}>届け先を保存する</button></div>}
+          </WorkDetails>
+          {toDirty && savedTo && <p role="status" className="mt-2 text-[13px]">届け先を編集中です。保存後にラベルと発送内容を確認できます。</p>}
+        </div>
+      </WorkDetails>
+
+      <div hidden={!shipment.requestedAt && (!shipment.completionAt || !savedTo)}>
+        <div className={card}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 id="ship-package" tabIndex={-1} className="flex flex-wrap items-center gap-2 text-[15px] font-bold"><span className="tabular-nums text-[#84787D]">3</span>発送依頼と梱包の確認
+              {shipment.packedAt ? done(shipment.packedAt) : shipment.requestedAt ? <span className={pill + ' bg-[#FFD8C2] text-[#B03616]'}>依頼済み {day(shipment.requestedAt)} ・ 梱包写真待ち</span> : <span className={pill + ' border border-[#E2E1DA] bg-[#EFEFEA] text-[#351E28]'}>未依頼</span>}</h3>
+            {!locked && !shipment.requestedAt && <button type="button" disabled={pending || !shipment.completionAt || !savedTo || toDirty} className={dark} onClick={() => run('request', {}, '記録しました')}>工場へ発送を依頼した</button>}
+          </div>
+          {shipment.requestedAt && <WorkDetails fold={!!shipment.packedAt} title="梱包とラベルの写真を見る">
+            <ProcessFiles dealId={dealId} category="ship_pack" title="梱包の写真" files={files} editable={!locked && !shipment.packedAt} onError={setError} />
+            <ProcessFiles dealId={dealId} category="ship_label" title="ラベルを貼った写真" files={files} editable={!locked && !shipment.packedAt} onError={setError} />
+            {!locked && !shipment.packedAt && <div className="mt-2 flex justify-end"><button type="button" disabled={pending || toDirty || !has('ship_pack') || !has('ship_label')} className={dark} onClick={() => run('packed', {}, '記録しました')}>梱包とラベルを確認した</button></div>}
+          </WorkDetails>}
+        </div>
       </div>
+
+      {(shipped || shipment.packedAt) &&
+        <div className={card}>
+          <h3 id="ship-tracking" tabIndex={-1} className="flex flex-wrap items-center gap-2 text-[15px] font-bold"><span className="tabular-nums text-[#84787D]">4</span>発送完了
+            {shipped ? <span className={pill + ' bg-[#D7EFFF] text-[#33566F]'}>発送済み {ymd(shipment.shippedOn!)}</span> : <span className={pill + ' border border-[#E2E1DA] bg-[#EFEFEA] text-[#351E28]'}>未発送</span>}
+            {shipped && shipment.notifyStatus && <span className={pill + (shipment.notifyStatus === 'accepted' ? ' bg-[#D7EFFF] text-[#33566F]' : ' bg-[#FFD8C2] text-[#B03616]')}>{shipment.notifyStatus === 'accepted' ? '顧客へ通知済み' : '顧客へ未通知'}</span>}</h3>
+          {shipped ? (
+            <dl aria-label="発送の内容" className="mt-3 grid gap-2 sm:grid-cols-2">
+              <div className="rounded-[16px] bg-[#D7EFFF] p-3 text-[#33566F]"><dt className="text-[11px]">追跡番号{shipment.carrier ? `（${shipment.carrier}）` : ''}</dt>
+                <dd className="break-all text-[21px] font-extrabold tabular-nums">{shipment.trackingNumber}</dd>
+                {shipment.trackingUrl && <dd><a href={shipment.trackingUrl} target="_blank" rel="noreferrer" className="break-all text-[12.5px] underline">追跡ページを開く</a></dd>}</div>
+              <div className="rounded-[16px] bg-[#D7EFFF] p-3 text-[#33566F]"><dt className="text-[11px]">{outlook.title}{arrival && outlook.kind !== 'actual' && transitDays != null ? `（発送 + ${transitDays + (shipment.inspectionDays || 0)}日${shipment.inspectionDays ? '・検査を含む' : ''}）` : ''}</dt>
+                <dd className="text-[21px] font-extrabold tabular-nums">{arrival ? ymd(arrival) : outlook.source === 'receipt' ? '記録なし' : '未算出'}</dd></div>
+            </dl>
+          ) : !locked && (
+            <div className="mt-3 flex flex-wrap items-end gap-2">
+              <label className={label + ' w-[140px]'}>配送業者<input value={ship.carrier} onChange={e => setShip({ ...ship, carrier: e.target.value })} maxLength={100} className={field} /></label>
+              <label className={label + ' w-[180px]'}>追跡番号<input value={ship.number} onChange={e => setShip({ ...ship, number: e.target.value })} maxLength={100} className={field + ' tabular-nums'} /></label>
+              <label className={label + ' min-w-[200px] flex-1'}>追跡URL<input type="url" value={ship.url} onChange={e => setShip({ ...ship, url: e.target.value })} maxLength={500} placeholder="https://" className={field} /></label>
+              <label className={label}>発送日<input type="date" value={ship.on} max={today} onChange={e => setShip({ ...ship, on: e.target.value })} className={field + ' tabular-nums'} /></label>
+              <button type="button" disabled={pending || toDirty || !ship.number.trim() || !ship.on || ship.on > today || invalidUrl} className={main} onClick={() => setAsk(true)}>発送完了を記録する</button>
+              {invalidUrl && <p className="stock-diff" role="alert">追跡URLは https:// または http:// で始めてください。</p>}
+              {ship.on > today && <p className="stock-diff" role="alert">発送日は今日までの日付を選んでください。</p>}
+            </div>
+          )}
+        </div>
+      }
 
       {ask && (
         <WorkDialog title="発送完了を記録する" close={() => setAsk(false)}>

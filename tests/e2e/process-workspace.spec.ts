@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test'
-import { prepareProcess, deal, fixture, clientId, state, post, fits } from './process-fixture'
+import { prepareProcess, deal, fixture, clientId, state, post, fits, viewStage, focusOnAppearance } from './process-fixture'
 
 test.beforeEach(prepareProcess)
 
@@ -16,10 +16,9 @@ test('案件の検索・概要・戻るをスマホで操作し、工程を眺�
   await expect(page.getByRole('dialog')).toHaveCount(0)
   await page.locator('#case-' + deal).click()
   await expect(page).toHaveURL(/step=6.*from=/)
-  const picker = page.getByLabel('表示する工程')
-  await picker.selectOption('8')
+  await viewStage(page, 8)
   await expect(page.getByRole('region',{name:'発送',exact:true})).toBeVisible()
-  await picker.selectOption('4')
+  await viewStage(page, 4)
   await expect(page.getByRole('region',{name:'価格の提示'})).toBeVisible()
   await fits(page)
   await page.getByRole('link',{name:'← 今日の仕事に戻る'}).click()
@@ -114,8 +113,15 @@ test.describe('商品グリッド', () => {
 test('価格の消去・費用の誤入力・未保存のままの画面移動を検知する',async({page,request})=>{
   await page.goto('/deals/'+deal+'?step=6')
   await page.waitForLoadState('networkidle')
+  await focusOnAppearance(page, 'input[aria-label$="原価率"]', () =>
+    page.getByRole('button',{name:'原価・提示価格の確認と編集'}).click())
   const ratio=page.getByRole('spinbutton',{name:/1,000個 原価率/})
-  await ratio.fill('')
+  await expect(ratio).toBeFocused()
+  const rate = page.locator('#offer-fx')
+  const originalRate = await rate.inputValue()
+  await page.keyboard.press('ControlOrMeta+a')
+  await page.keyboard.press('Backspace')
+  await expect(rate).toHaveValue(originalRate)
   await expect(page.getByLabel('パウチ 1,000個 提示単価')).toHaveValue('')
   await ratio.fill('50')
   await expect(page.getByLabel('パウチ 1,000個 提示単価')).toHaveValue('42')
@@ -193,6 +199,7 @@ test('運営が発送記録から入庫予定を作成し、倉庫が実数で�
   await expect(page.getByRole('region',{name:'工程と納期'})).toContainText('9 / 9 検収')
   await expect(page.locator('.stage-due')).toContainText('超過')
   await expect(page.getByRole('region',{name:'工程と納期'})).not.toContainText('完了')
+  await page.getByText('倉庫にも届ける場合').click()
   await page.getByRole('link',{name:/倉庫に預ける分/}).click()
   await expect(page.getByRole('link',{name:/← 検証用パウチ/})).toHaveAttribute('href','/deals/'+deal+'?step=12')
   await expect(page.getByLabel('クライアント',{exact:false}).first()).toBeDisabled()
@@ -474,4 +481,19 @@ test('分析は金額未登録を明示し、進行中の件数から受領済�
   await page.goto('/analytics')
   await expect(page.locator('#main-content [role=alert]')).toContainText('金額未確認の採用見積 1件')
   await expect(page.getByText('進行中の案件はありません。')).toBeVisible()
+})
+
+test('商品を開いた直後や手順を切り替えた直後に選んだ入力欄を維持し、閉じると元の操作へ戻る', async ({page,request})=>{
+  await page.setViewportSize({width:390,height:844})
+  await page.goto('/deals/'+deal+'?step=2')
+  await page.locator('#case-step-work').waitFor()
+  const before=await state(request)
+  const edit=page.getByRole('button',{name:'1番目の商品を編集'})
+  await focusOnAppearance(page, '#product-editor input:not([type=hidden]):not([disabled]):not([type=file])', () => edit.press('Enter'))
+  const form=page.locator('#product-editor')
+  await focusOnAppearance(page, '#manual-quantity', () => form.getByRole('button',{name:/次へ.*数量・配送/}).press('Enter'))
+  await form.getByRole('button',{name:'やめる',exact:true}).press('Enter')
+  await expect(edit).toBeFocused()
+  const after=await state(request)
+  for(const key of ['deal_products','deal_product_variants','deal_quotes']) expect(after[key]).toEqual(before[key])
 })

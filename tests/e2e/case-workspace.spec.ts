@@ -1,3 +1,4 @@
+import { viewStage } from './process-fixture'
 import { test, expect } from '@playwright/test'
 import { mkdir } from 'node:fs/promises'
 
@@ -23,7 +24,9 @@ test('capture the same synthetic case at desktop and mobile', async ({ page }) =
     await page.evaluate(() => document.fonts.ready)
     if (name === 'new') await expect(page.getByRole('button', { name: /既存の取引先/ })).toBeVisible() // 再設計 工程1: 新しい作成画面
     if (name === 'case' && phase === 'after') {
-      const action = page.getByRole('region', { name: '次の対応' }).getByRole('button', { name: '価格を決めて提示', exact: true })
+      const guide = page.getByRole('region', { name: '次の対応' })
+      await expect(guide.getByRole('heading', { name: '価格を決めて提示', exact: true })).toBeVisible()
+      const action = guide.getByRole('button', { name: '今の作業に戻る', exact: true })
       await expect(action).toBeVisible()
       const box = await action.boundingBox()
       expect(box).not.toBeNull()
@@ -61,8 +64,11 @@ test('legacy confirmed without adoption guides to adoption, not invoice or paid,
   await request.patch(fixture + '/rest/v1/deals?id=eq.33333333-3333-4333-8333-333333333333', { data: { simple_status: 'quote_confirmed' } })
   await page.goto(deal)
   await expect(page.getByRole('region', { name: '次の対応' })).toContainText('採用見積を確認')
+  await expect(page.getByRole('region',{ name: '次の対応' })).toContainText('採用見積がありません')
+  await page.getByRole('button', { name: '案件情報', exact: true }).click()
   await expect(page.getByText('未採用', { exact: true })).toBeVisible()
-  await page.getByRole('list', { name: '工程の進み具合' }).getByRole('button', { name: /5 請求/ }).click() // 再設計: 工程の切り替えは9工程バーで行う
+  await viewStage(page, 5)
+  await page.getByText('以前の方式の請求書・支払条件').click()
   await expect(page.getByRole('button', { name: '請求書をつくる', exact: true })).toBeDisabled()
   await expect(page.getByRole('button', { name: '支払条件を確認した → 発注準備へ', exact: true })).toBeDisabled()
   const state = await (await request.get(fixture + '/__state')).json()
@@ -126,7 +132,10 @@ test('keyboard search and return restore the case list scroll and focus', async 
   await row.press('Enter')
   await expect(page.getByRole('heading', { name: '合成案件30', exact: true })).toBeVisible()
   const back = page.getByRole('link', { name: '← 案件一覧へ戻る', exact: true })
-  await back.focus(); await back.press('Enter')
+  await expect(back).toHaveAttribute('href','/deals?scope=todo')
+  await back.focus()
+  await expect(back).toBeFocused()
+  await back.press('Enter')
   await expect(page).toHaveURL(/scope=todo/)
   await expect(row).toBeFocused()
   await expect.poll(() => page.locator('#main-content').evaluate(e => e.scrollTop)).toBe(top)

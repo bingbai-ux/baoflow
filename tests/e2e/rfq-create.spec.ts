@@ -83,6 +83,7 @@ test('legacy adopted quote remains readable, blocks speculative factory order an
  await request.post(fixture+'/rest/v1/documents',{data:old})
  const response=await page.goto(deal+'?step=10');expect(response?.status()).toBe(200)
  await expect(page.getByText('過去の採用見積には商品・仕様の紐付けがありません。',{exact:false})).toBeVisible()
+ await page.getByText('以前の方式の工場発注・製作開始',{exact:true}).press('Enter')
  await expect(page.getByRole('button',{name:'この内容で工場に発注する',exact:true})).toBeDisabled()
  const docResponse=await page.goto(deal+'/documents');expect(docResponse?.status()).toBe(200)
  await page.getByRole('button',{name:/QUO-LEGACY-001.*を表示/}).click()

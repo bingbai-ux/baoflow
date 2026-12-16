@@ -38,7 +38,8 @@ test('T1 既存取引先からクリックだけでプロジェクトが工程1�
   await expect(page).toHaveURL(/\/deals\/[0-9a-f-]{36}$/)
   // 作成が済んだので、現在地は「2 商品登録」と表示される（開いただけでは保存値は書き換えない）
   await expect(page.getByText('2 / 9 商品登録')).toBeVisible()
-  await expect(page.getByRole('list', { name: '工程の進み具合' })).toHaveCount(1) // 進み具合の表示は1本だけ
+  await expect(page.getByRole('button', { name: /全工程を表示/ })).toHaveAttribute('aria-expanded', 'false')
+  await expect(page.getByRole('list', { name: '工程の進み具合', includeHidden: true })).toHaveCount(1) // 進み具合の表示は1本だけ
   await shot(page, '04-deal-header-new-project')
   const s = await state(request)
   expect(s.deals).toHaveLength(2)
@@ -152,7 +153,10 @@ test('T5 案件一覧に9工程と残り日数（7日以内・超過・未設定
 
 test('工程バーは1本で、押すと作業欄が切り替わる。手直しは履歴に残り、記録より前には戻せない', async ({ page, request }) => {
   await page.goto('/deals/33333333-3333-4333-8333-333333333333')
+  const toggle = page.getByRole('button', { name: /全工程を表示/ })
   const bar = page.getByRole('list', { name: '工程の進み具合' })
+  await expect(bar).toBeHidden()
+  await toggle.click()
   await expect(bar).toHaveCount(1)
   // 代役DBの案件は工場の価格まで入っている → 記録から「4 価格提示」が現在地と分かる（表示だけ。保存値は書き換えない）
   await expect(page.getByText('4 / 9 価格提示')).toBeVisible()
@@ -162,9 +166,11 @@ test('工程バーは1本で、押すと作業欄が切り替わる。手直し�
   await bar.getByRole('button', { name: /2 商品/ }).click()
   await expect(page).toHaveURL(/step=2/)
   const sub = page.getByRole('group', { name: 'この工程の作業' })
+  await toggle.click()
   await expect(sub).toHaveCount(0) // 作業が1つだけの工程では出さない
   await bar.getByRole('button', { name: /3 工場見積/ }).click()
   await expect(page).toHaveURL(/step=3/)
+  await toggle.click()
   await expect(sub.getByRole('button')).toHaveCount(2) // RFQ・工場回答
   await bar.getByRole('button', { name: /4 価格提示/ }).click()
   await expect(page).toHaveURL(/step=6/) // 工程4は「価格を決めて提示」の1画面
@@ -172,6 +178,7 @@ test('工程バーは1本で、押すと作業欄が切り替わる。手直し�
   await expect(page.getByRole('region', { name: '価格の提示' })).toBeVisible()
   await shot(page, '08-deal-single-bar')
   // 手直し: 先へは進められ、記録より前(1,2)には戻せない
+  await toggle.click()
   await page.getByText('工程を手で直す').click()
   const pick = page.getByRole('group', { name: '工程を選ぶ' })
   await expect(pick.getByRole('button', { name: /3 工場見積/ })).toBeDisabled()
