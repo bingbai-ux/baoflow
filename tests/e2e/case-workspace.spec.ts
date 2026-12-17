@@ -1,4 +1,5 @@
-import { viewStage } from './process-fixture'
+import { randomUUID } from 'node:crypto'
+import { fits, viewStage } from './process-fixture'
 import { test, expect } from '@playwright/test'
 import { mkdir } from 'node:fs/promises'
 
@@ -76,36 +77,65 @@ test('legacy confirmed without adoption guides to adoption, not invoice or paid,
   expect(state.deal_status_history).toHaveLength(0)
 })
 
-// 再設計 工程2: この画面（旧・仕様入力）は新しい商品登録に置き換えたため休止。同じ観点は tests/e2e/process-stage2.spec.ts で確認している。
-test.skip('two products each save two specifications with three quantity patterns using the existing atomic API', async ({ page, request }) => {
+test('2商品に旧方式の別仕様を追加しても、各2仕様・各3数量の全12明細を保つ', async ({ page, request }) => {
   test.setTimeout(120000)
-  // 再設計 工程1: 作成画面は取引先を選ぶだけになった。旧ウィザードが作っていた商品の枠2つは、仕様保存の確認用にここで用意する。
-  await page.goto('/deals/new?client=22222222-2222-4222-8222-222222222222')
+  const client = '22222222-2222-4222-8222-222222222222'
+  const contact = await request.post(fixture + '/rest/v1/client_contacts', {
+    data: { client_id:client, name:'検証担当', email:'tanto@example.test', is_primary:true },
+  })
+  expect(contact.ok()).toBe(true)
+  await page.goto('/deals/new?client=' + client)
   await page.getByRole('button', { name: 'このプロジェクトをつくる' }).click()
   await expect(page).toHaveURL(/\/deals\/[0-9a-f-]{36}$/)
   const newId = new URL(page.url()).pathname.split('/').pop()
-  for (const n of [1, 2]) await request.post(`http://127.0.0.1:55440/rest/v1/deal_products`, { data: { deal_id: newId, product_no: n, description: 'パウチ', category_l1: 'パウチ', is_selected: false } })
-  await page.goto(`/deals/${newId}?step=2`)
-  for (let p = 0; p < 2; p++) {
-    await page.getByRole('navigation', { name: '案件の商品' }).getByRole('button').nth(p).click()
-    for (let v = 0; v < 2; v++) {
-      await page.getByRole('button', { name: v ? '別の仕様案を追加' : '仕様・数量を入力', exact: true }).click()
-      const editor = page.getByRole('region', { name: '商品仕様の入力' })
-      await editor.getByLabel('幅（mm）', { exact: true }).fill(String(100 + v * 10))
-      await editor.getByLabel('高さ（mm）', { exact: true }).fill('150')
-      await editor.getByLabel('素材', { exact: true }).selectOption('PET')
-      await editor.getByLabel('数量パターン 1', { exact: true }).fill('1000')
-      await editor.getByLabel('数量パターン 2', { exact: true }).fill('2000')
-      await editor.getByLabel('数量パターン 3', { exact: true }).fill('3000')
-      await editor.getByRole('button', { name: '仕様と数量を保存', exact: true }).click()
-      await expect(editor).toHaveCount(0)
+  const cards = page.getByRole('list', { name:'登録した商品' }).getByRole('listitem')
+  for (const width of [100, 120]) {
+    await page.getByRole('button', { name:'＋ 商品を追加' }).first().click()
+    const editor = page.locator('#product-editor')
+    await editor.getByRole('group', {name:'種類', exact:true}).getByRole('button',{name:'パウチ'}).click()
+    await editor.getByRole('group', {name:'素材', exact:true}).getByRole('button',{name:'PET'}).click()
+    await editor.getByRole('button',{ name:'縦×横×奥行', exact:true }).click()
+    await editor.getByLabel('横（幅）（mm）').fill(String(width))
+    await editor.getByLabel('縦（高さ）（mm）').fill('150')
+    await editor.getByRole('button', { name:/次へ.*数量・配送/ }).click()
+    for (const q of ['1,000','3,000']) {
+      await editor.getByRole('group',{name:'よく使う数量'}).getByRole('button',{name:q,exact:true}).click()
     }
+    await editor.getByLabel('数量を手で入力').fill('2000')
+    await editor.getByRole('button',{name:'この数量を追加'}).click()
+    await editor.getByRole('button', {name:/次へ.*検査・備考/}).click()
+    await editor.getByRole('button', {name:/次へ.*入力確認/}).click()
+    await editor.getByRole('button', {name:'この内容で登録する'}).click()
+    await expect(editor).toHaveCount(0)
+    await expect(cards).toHaveCount(width === 100 ? 1 : 2)
+  }
+  // 現行フォームは商品ごとの先頭仕様を編集する。旧画面から残る別仕様は以前と同じ保存APIで用意する。
+  const saved = await (await request.get(fixture + '/__state')).json()
+  const products = saved.deal_products.filter((row: {deal_id:string}) => row.deal_id === newId)
+  expect(products).toHaveLength(2)
+  for (const [index, product] of products.entries()) {
+    const payload = { deal_id:newId, product_id:product.id, category_l1:'パウチ', material:'PET',
+      width_mm:110 + index * 20, height_mm:150, quantities:[1000,2000,3000] }
+    const data = {p_request_id:randomUUID(), p_operation:'spec', p_payload:payload}
+    const insert = () => request.post(fixture + '/rest/v1/rpc/wizard_atomic', { data })
+    const added = await (await insert()).json()
+    expect(added).toMatchObject({success:true, productId:product.id})
+    expect(await (await insert()).json()).toEqual(added)
   }
   await page.reload()
-  await mkdir('tmp/case-workspace/after', { recursive: true })
-  for (const width of [1366, 390]) {
-    await page.setViewportSize({ width, height: 900 })
-    await page.screenshot({ path: `tmp/case-workspace/after/two-products-${width}.png`, fullPage: true })
+  await expect(cards).toHaveCount(2)
+  for (const index of [0,1]) {
+    const card = cards.nth(index)
+    await card.getByText('仕様案 2件を比較').click()
+    await expect(card.getByText(/顧客確認の対象/)).toBeVisible()
+    await expect(card.getByText(/数量.*1,000個.*2,000個.*3,000個/)).toHaveCount(2)
+    for (const width of [100 + 20 * index,110 + 20 * index]) {
+      await expect(card.getByText(new RegExp('幅' + width + '.*高さ150.*PET'))).toBeVisible()
+    }
+  }
+  for (const width of [1366,390]) {
+    await page.setViewportSize({ width, height:900 })
+    await fits(page)
   }
   const state = await (await request.get(fixture + '/__state')).json()
   const ps = state.deal_products.filter((p: { deal_id: string }) => p.deal_id === newId)
@@ -145,40 +175,77 @@ test('keyboard search and return restore the case list scroll and focus', async 
   await expect(page.getByRole('table', { name: '案件一覧' })).not.toContainText('合成案件29')
 })
 
-// 再設計 工程2: この画面（旧・仕様入力）は新しい商品登録に置き換えたため休止。同じ観点は tests/e2e/process-stage2.spec.ts で確認している。
-test.skip('invalid quantities are explained and unsaved specification input survives cancelled navigation', async ({ page }) => {
+test('見積数量の小数と重複を説明し、案件を離れる操作を取り消すと未保存入力を保つ', async ({ page, request }) => {
+  const before = await (await request.get(fixture + '/__state')).json()
   await page.goto(deal + '?step=2')
-  await page.getByRole('button', { name: '別の仕様案を追加', exact: true }).click()
-  const editor = page.getByRole('region', { name: '商品仕様の入力' })
-  await editor.getByLabel('大分類', { exact: true }).selectOption('パウチ')
-  await editor.getByLabel('数量パターン 1', { exact: true }).fill('1.5')
-  await expect(editor.locator('#spec-save-reason')).toContainText('整数')
-  await expect(editor.getByRole('button', { name: '仕様と数量を保存' })).toBeDisabled()
-  await editor.getByLabel('数量パターン 1', { exact: true }).fill('1000')
-  await editor.getByLabel('数量パターン 2', { exact: true }).fill('1000')
-  await expect(editor.locator('#spec-save-reason')).toContainText('重複')
-  page.once('dialog', dialog => dialog.dismiss())
-  await page.getByRole('link', { name: '← 案件一覧へ戻る', exact: true }).click()
-  await expect(editor.getByLabel('数量パターン 1', { exact: true })).toHaveValue('1000')
-  await expect(page).toHaveURL(/step=2/)
+  await page.getByRole('button',{ name:'1番目の商品を編集' }).click()
+  const editor = page.locator('#product-editor')
+  await editor.getByRole('button',{ name:/次へ.*数量・配送/ }).click()
+  const quantity = editor.getByLabel('数量を手で入力')
+  const problem = editor.locator('#quantity-error')
+  for (const [value, reason] of [['1.5','整数'],['1000','すでに選んでいます']]) {
+    await quantity.fill(value)
+    await quantity.press('Enter')
+    await expect(problem).toContainText(reason)
+    await expect(quantity).toHaveAttribute('aria-invalid','true')
+    await editor.getByRole('button',{ name:/次へ.*検査・備考/ }).click()
+    await expect(quantity).toBeFocused()
+    await expect(quantity).toHaveValue(value)
+    await expect(editor.getByRole('list',{ name:'選んだ数量' }).getByRole('listitem')).toHaveCount(1)
+  }
+  await quantity.fill('2500')
+  await quantity.press('Enter')
+  await quantity.fill('3200')
+  const dialog = page.waitForEvent('dialog')
+  const leave = page.getByRole('link', { name:'← 案件一覧へ戻る', exact:true }).click()
+  const confirmation = await dialog
+  const message = confirmation.message()
+  await confirmation.dismiss()
+  await leave
+  expect(message).toContain('保存していない入力')
+  await expect(page).toHaveURL(url => url.pathname === deal && url.searchParams.get('step') === '2')
+  await expect(quantity).toHaveValue('3200')
+  await expect(editor.getByRole('list',{name:'選んだ数量'})).toContainText('2,500')
+  const after = await (await request.get(fixture + '/__state')).json()
+  for (const key of ['deal_products','deal_product_variants','deal_quotes']) expect(after[key]).toEqual(before[key])
 })
 
-// 再設計 工程2: この画面（旧・仕様入力）は新しい商品登録に置き換えたため休止。同じ観点は tests/e2e/process-stage2.spec.ts で確認している。
-test.skip('mobile specification cards and empty input reasons are readable; navigation and contacts collapse', async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 })
+test('狭い画面で商品の未入力箇所へ戻り、トークとナビをキー操作で開閉できる', async ({ page, request }) => {
+  const before = await (await request.get(fixture + '/__state')).json()
+  await page.setViewportSize({ width:390, height:844 })
   await page.goto(deal + '?step=2')
-  await expect(page.getByRole('region', { name: '仕様 100g', exact: true })).toBeVisible()
-  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
-  await page.getByRole('button', { name: '別の仕様案を追加', exact: true }).click()
-  const editor = page.getByRole('region', { name: '商品仕様の入力' })
-  await expect(editor.getByRole('button', { name: '仕様と数量を保存', exact: true })).toBeDisabled()
-  await expect(editor.locator('#spec-save-reason')).toContainText('大分類')
-  await editor.getByRole('button', { name: '入力を閉じる', exact: true }).click()
-  await page.getByRole('button', { name: '会話・連絡記録を開く', exact: true }).click()
-  await expect(page.getByRole('complementary', { name: '案件の連絡記録' })).toContainText('15秒ごとに確認します')
-  await page.getByRole('button', { name: '会話・連絡記録を閉じる', exact: true }).click()
-  await page.setViewportSize({ width: 1366, height: 900 })
-  await page.getByRole('button', { name: 'ナビを閉じる', exact: true }).click()
-  await expect(page.getByRole('button', { name: 'ナビを開く', exact: true })).toBeVisible()
-  await page.getByRole('button', { name: 'ナビを開く', exact: true }).click()
+  const cards = page.getByRole('list',{name:'登録した商品'})
+  await expect(cards).toContainText('パウチ')
+  await expect(cards).toContainText('1,000')
+  await fits(page)
+  await page.getByRole('button',{name:'＋ 商品を追加'}).first().press('Enter')
+  const editor = page.locator('#product-editor')
+  await editor.getByRole('button',{name:/次へ.*数量・配送/}).press('Enter')
+  await editor.getByRole('button',{name:/次へ.*検査・備考/}).press('Enter')
+  await expect(editor.getByRole('alert')).toContainText('数量を1つ以上')
+  await expect(editor.getByLabel('数量を手で入力')).toBeFocused()
+  await fits(page)
+  await editor.getByRole('button',{name:'やめる'}).press('Enter')
+  await expect(editor).toHaveCount(0)
+  const open = page.getByRole('button',{name:'会話・連絡記録を開く',exact:true})
+  await open.press('Enter')
+  const talk = page.getByRole('complementary',{name:'案件の連絡記録'})
+  await expect(talk).toBeVisible()
+  await talk.getByRole('button',{name:'個別チャット'}).press('Enter')
+  const chat = talk.getByRole('region',{name:'案件の会話'})
+  await expect(chat.getByRole('combobox',{name:'会話相手'})).toBeVisible()
+  await expect(chat).toContainText('選んだ相手だけ')
+  await chat.getByRole('button',{name:'更新',exact:true}).press('Enter')
+  await fits(page)
+  await page.keyboard.press('Escape')
+  await expect(talk).toBeHidden()
+  await expect(open).toBeFocused()
+  await page.setViewportSize({ width:1366, height:900 })
+  await page.getByRole('button',{ name:'ナビを閉じる',exact:true }).press('Enter')
+  await expect(page.getByRole('button',{ name:'ナビを開く',exact:true })).toHaveAttribute('aria-expanded','false')
+  await page.getByRole('button',{ name:'ナビを開く',exact:true }).press('Enter')
+  await expect(page.getByRole('button',{ name:'ナビを閉じる',exact:true })).toHaveAttribute('aria-expanded','true')
+  const after = await (await request.get(fixture + '/__state')).json()
+  expect(after.deal_products).toEqual(before.deal_products)
+  expect(after.deal_quotes).toEqual(before.deal_quotes)
 })

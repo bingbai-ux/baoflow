@@ -698,3 +698,56 @@ body button[data-secondary=true] {background:white!important;color:var(--accent)
 .issued-copy dd {font-size:13px;line-height:1.8}
 .issued-copy a.work-primary {display:flex;color:white;justify-self:stretch;justify-content:center;align-items:center}
 @container (max-width:760px){.doc-library .copy-open {justify-self:start}}
+
+/* 工場発注とQCは1件ずつ操作する。金額や製造の履歴は現在の入力欄の後ろで開く。 */
+.factory-order-work,.factory-flow,.factory-history {min-width:0;overflow-wrap:anywhere;font-size:14px}
+.factory-order-work>nav {display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px}
+.factory-order-work>footer {margin-top:12px;border-top:var(--rule)}
+.factory-order-work>nav :is(a,button),.factory-order-work>footer a,.factory-turn :is(a,button),.factory-flow [role="status"] button {
+  display:inline-flex;align-items:center;min-height:44px;gap:6px;font-size:13px;font-weight:600;color:var(--accent);text-align:left
+}
+.factory-order-work>nav a {font-weight:500;color:var(--muted)}
+.factory-order-work>nav button {padding-inline:10px;border:var(--rule);border-radius:7px;background:white}
+.factory-order-name {margin-bottom:10px;font-weight:600}
+.factory-flow {max-width:760px}
+.factory-turn,.factory-terms,.factory-task {padding:16px;border:var(--rule);border-radius:10px;background:white}
+.factory-turn {display:grid;gap:4px;margin-bottom:10px}
+.factory-turn h2 {font-size:17px;line-height:1.4;font-weight:600}
+.factory-turn p,.factory-conditions,.factory-task>p,.factory-history>p {color:var(--muted);font-size:13px;line-height:1.6}
+.factory-turn strong {font-size:16px;font-weight:600;color:var(--accent);margin-top:4px}
+.factory-turn button:disabled {opacity:.65}
+.factory-turn p button {margin-left:4px}
+.factory-turn :is(a,button) {width:fit-content;text-decoration:underline;text-underline-offset:3px}
+.factory-terms,.factory-task,.factory-flow>div.grid {margin-bottom:12px}
+.factory-terms h3,.factory-task h3 {font-size:15px;font-weight:600}
+.factory-terms p,.factory-conditions {margin-top:4px}
+.factory-history {border-top:var(--rule);padding-block:4px;scroll-margin-top:100px}
+.factory-history>summary {min-height:44px;align-content:center;padding-block:10px;color:var(--muted);cursor:pointer;font-weight:500}
+.factory-history[open]>summary {color:var(--ink);font-weight:600}
+.factory-history[open] {padding-bottom:14px}
+.factory-task {display:grid;gap:12px;grid-template-columns:minmax(0,1fr)}
+.factory-task label {display:grid;gap:5px;grid-template-columns:minmax(0,1fr);font-size:14px;font-weight:500}
+.factory-task label.verify {display:flex;align-items:center;gap:9px;min-height:44px;cursor:pointer}
+.factory-task input[type=checkbox] {flex:none;accent-color:var(--active);height:18px;width:18px}
+.factory-task :is(select,input:not([type=checkbox]),textarea) {display:block;width:100%;min-width:0;max-width:100%;min-height:44px;padding:8px 10px;font-size:15px;font-weight:400}
+.factory-task input[type=file] {padding-inline:0}
+.factory-task textarea {min-height:84px;resize:vertical}
+.factory-task button {min-height:44px;padding:10px 16px;justify-self:start;color:white;background:var(--active);border-radius:7px;font-weight:600}
+.factory-task button:hover:not(:disabled) {background:var(--accent)}
+.factory-task button:disabled,.factory-future button {color:var(--muted);background:var(--work-bg);border:var(--rule)}
+.factory-future {display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:13px;color:var(--muted);margin:10px 0}
+.factory-future button {padding-inline:12px;border-radius:7px}
+.factory-flow :is([role=status],[role=alert]) {padding:10px 12px;border-radius:7px;margin-bottom:10px;font-size:13px}
+.factory-flow [role=status] {color:#006347;background:#e6f6ef}
+.factory-flow [role=alert] {background:var(--alert);color:#852f04}
+.factory-flow input[aria-invalid=true] {border-color:var(--amber)}
+.factory-flow :is(.factory-feedback,.factory-task,summary) {scroll-margin-top:110px}
+.factory-delay {color:var(--amber);font-weight:600}
+@media(max-width:640px){
+  .factory-turn,.factory-task,.factory-terms {padding:13px}
+  .factory-task button,.factory-future button {width:100%}
+  .factory-task :is(select,input:not([type=checkbox]),textarea) {font-size:16px}
+}
+.factory-credit {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.factory-credit dt {color:var(--muted);font-size:12px}
+.factory-credit dd {font-weight:600;font-size:14px}

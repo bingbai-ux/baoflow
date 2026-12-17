@@ -1,9 +1,10 @@
+import { localRole } from './local-session'
 import {test,expect} from '@playwright/test'
 import {createClient} from '@supabase/supabase-js'
 import {randomUUID} from 'node:crypto'
 import {mkdir,writeFile} from 'node:fs/promises'
-const url=process.env.LOCAL_SUPABASE_URL!
-if(url!=='http://127.0.0.1:55321')throw Error('Synthetic localhost only')
+import {checkedTarget} from '../../scripts/local-supabase-target.cjs'
+const {url,mailpit}=checkedTarget(process.env)
 const admin=createClient(url,process.env.LOCAL_SUPABASE_SERVICE_KEY!,{auth:{persistSession:false,autoRefreshToken:false}})
 test('real customer approval → invoice PDF/Mailpit → declaration → staff bank evidence; role and replay isolation',async({page,context})=>{
  const checked=async(r:PromiseLike<any>)=>{const v=await r;if(v.error)throw Error(v.error.message);return v.data}
@@ -23,7 +24,7 @@ test('real customer approval → invoice PDF/Mailpit → declaration → staff b
  const publish=async(id:string,approval:string|null=null)=>{const expected=await checked(sales.rpc('preview_client_document',{p_document_id:id,p_approval_packet_id:approval}));return cmd(sales,'publish_document',{document_id:id,approval_packet_id:approval,expected})}
  const quotedoc=await issueSyntheticDocument('quotation'),quotation=await publish(quotedoc)
  await context.route('**/*',route=>['127.0.0.1','localhost'].includes(new URL(route.request().url()).hostname)?route.continue():route.abort())
- const role=async(name:string)=>{await context.clearCookies();await context.addCookies([{name:'sb-127-auth-token',value:'base64-'+Buffer.from(JSON.stringify(sessions.get(name))).toString('base64url'),domain:'127.0.0.1',path:'/'}])}
+ const role = localRole(page, sessions)
  await role('client');await page.goto(`/portal/documents/${quotation.packet_id}?token=${quotation.token}`);await expect(page.getByRole('button',{name:'この版を承認する'})).toBeDisabled();await page.getByLabel('数量・仕様・税込金額・支払条件を確認しました').check();await expect(page.getByRole('button',{name:'この版を承認する'})).toBeEnabled();await page.getByRole('button',{name:'この版を承認する'}).click();await expect(page.getByText('回答済み：承認・営業確認待ち')).toBeVisible()
  await cmd(sales,'advance_quote',{packet_id:quotation.packet_id});const invoice=await publish(await issueSyntheticDocument('invoice'),quotation.packet_id)
  await page.goto(`/portal/documents/${invoice.packet_id}?token=${invoice.token}`);await page.getByLabel('振込金額（円）').fill('1100');await page.getByLabel('振込日',{exact:true}).fill('2026-10-01');await page.getByLabel('振込名義・確認用情報').fill('Synthetic remittance')
@@ -42,7 +43,7 @@ test('real customer approval → invoice PDF/Mailpit → declaration → staff b
  expect((await checked(admin.from('deals').select('simple_status').eq('id',deal).single())).simple_status).toBe('quote_confirmed');await cmd(sales,'advance_paid',{packet_id:invoice.packet_id})
  await page.reload();await page.getByText('共有版のPDF・メール送付',{exact:true}).click();const pdf=await context.request.get(`/api/client-documents/${invoice.packet_id}/pdf`);expect(pdf.status()).toBe(200);const bytes=await pdf.body();await mkdir('tmp/pdfs',{recursive:true});await writeFile('tmp/pdfs/client-invoice.pdf',bytes)
  await page.getByRole('button',{name:'メール内容を確認',exact:true}).first().click();const mail=page.getByRole('region',{name:'メール送信前確認'});await expect(mail).toContainText('settlement-customer@example.test');await mail.getByRole('button',{name:'確認した宛先へPDFを送付する'}).click();await expect(mail).toContainText('メールサービス受付済み・到達は未確認')
- const receipt=await checked(admin.from('client_document_mail_receipts').select('*').eq('packet_id',invoice.packet_id).single()),captured=await(await fetch(`http://127.0.0.1:55324/api/v1/message/${receipt.provider_id}`)).json();expect(captured.To[0].Address).toBe('settlement-customer@example.test');expect(captured.Text).toContain('1,100');expect(captured.Text).toContain('2026-10-31');const attachment=captured.Attachments[0],attached=Buffer.from(await(await fetch(`http://127.0.0.1:55324/api/v1/message/${receipt.provider_id}/part/${attachment.PartID}`)).arrayBuffer());expect(attached.equals(bytes)).toBe(true)
+ const receipt=await checked(admin.from('client_document_mail_receipts').select('*').eq('packet_id',invoice.packet_id).single()),captured=await(await fetch(`${mailpit}/api/v1/message/${receipt.provider_id}`)).json();expect(captured.To[0].Address).toBe('settlement-customer@example.test');expect(captured.Text).toContain('1,100');expect(captured.Text).toContain('2026-10-31');const attachment=captured.Attachments[0],attached=Buffer.from(await(await fetch(`${mailpit}/api/v1/message/${receipt.provider_id}/part/${attachment.PartID}`)).arrayBuffer());expect(attached.equals(bytes)).toBe(true)
  await mkdir('artifacts/client-settlement-stage4',{recursive:true});await page.setViewportSize({width:390,height:844});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);await page.locator('#main-content').screenshot({path:'artifacts/client-settlement-stage4/staff-bank-confirmed-390.png'})
  for(const name of ['foreign','factory','logistics']){await role(name);expect((await context.request.get(`/api/client-documents/${invoice.packet_id}/pdf`)).status()).toBe(404);expect((await clients.get(name)!.rpc('client_finance_context',{p_packet_id:invoice.packet_id,p_token:invoice.token})).error).not.toBeNull()}
  expect((await customer.from('client_payment_receipts').select('*')).data).toEqual([])

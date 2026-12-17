@@ -346,10 +346,18 @@ test('取引先の遅い読込、存在しない会社、一覧に戻る操作�
   await expect(page.getByRole('status').filter({hasText:/取引先の情報を読み込んでいます/})).toBeVisible()
   await expect(page.getByRole('heading',{name:'検証用カフェ'})).toBeVisible()
   await expect(page.locator('.ux-busy')).toHaveCount(0)
-  await page.goto('/clients/22222222-2222-4222-8222-222222222299')
-  await expect(page.getByRole('heading',{name:'取引先が見つかりません'})).toBeVisible()
-  await page.getByRole('link',{name:'取引先一覧へ戻る'}).click()
-  await expect(page.getByRole('link',{name:'検証用カフェ'})).toBeVisible()
+  const missing='22222222-2222-4222-8222-222222222299'
+  for(const href of ['/clients/'+missing,'/master?tab=clients&id='+missing]){
+    await page.goto(href)
+    await expect(page.getByRole('heading',{name:'取引先が見つかりません'})).toBeVisible()
+    const back=page.getByRole('link',{name:'取引先一覧へ戻る'})
+    await Promise.all([
+      page.waitForRequest(r=>r.isNavigationRequest() && new URL(r.url()).pathname==='/clients'),
+      href.startsWith('/master') ? back.press('Enter') : back.click(),
+    ])
+    await expect(page).toHaveURL('/clients')
+    await expect(page.getByRole('link',{name:'検証用カフェ'})).toBeVisible()
+  }
 })
 
 test('取引先の一覧・履歴で受領とアーカイブを同じく扱い、古い200件超の記録や未登録額も見落とさない',async({page,request})=>{

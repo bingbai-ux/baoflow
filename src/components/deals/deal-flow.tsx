@@ -1479,7 +1479,12 @@ function FactoryOrderLine({ quote, order, factories }: { quote: BuilderQuote; or
   const [factoryId, setFactoryId] = useState(quote.factory_id || '')
   const [pending, start] = useTransition()
   const router = useRouter(); const { toast } = useUi()
-  if (order) return <div className="rounded-[12px] border border-[#AEB8A0] bg-[#FBFAF6] p-3 text-[12px]" role="status">発注済み {order.order_no} · {order.factory?.factory_name || factories.find(f => f.id === order.factory_id)?.factory_name} · {order.quantity.toLocaleString()} 個 · 工場単価 ${Number(order.unit_price_usd).toFixed(4)}</div>
+  if (order) return <div className="rounded-[12px] border border-[#AEB8A0] bg-[#FBFAF6] p-3 text-[12px]" role="status">発注済み {order.order_no} · {order.factory?.factory_name || factories.find(f => f.id === order.factory_id)?.factory_name} · {order.quantity.toLocaleString()} 個 · 工場単価 ${Number(order.unit_price_usd).toFixed(4)}
+    <Link href={`/deals/${order.deal_id}/production?order=${order.id}`} prefetch={false}
+      className="ux-text-action flex w-fit items-center min-h-11" aria-label={`発注 ${order.order_no} の条件・着金・製造を確認`}>
+      この発注の条件・着金・製造を確認 →
+    </Link>
+  </div>
   return <div className="rounded-[12px] border border-[#E2E1DA] p-3 flex gap-2 flex-wrap items-center">
     <span className="text-[12px]">見積 v{quote.version} · {quote.quantity?.toLocaleString()} 個 · 工場単価 ${Number(quote.factory_unit_price_usd).toFixed(4)}</span>
     <select aria-label={`見積v${quote.version}の発注先工場`} value={factoryId} disabled={pending || !!quote.factory_id} onChange={e => setFactoryId(e.target.value)} className="min-h-11 rounded-[10px] border border-[#E2E1DA] px-3 text-[12px]"><option value="">発注先工場を選ぶ</option>{factories.map(f => <option key={f.id} value={f.id}>{f.factory_name}</option>)}</select>

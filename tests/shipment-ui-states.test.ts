@@ -4,11 +4,28 @@ import {readFileSync} from 'node:fs'
 import {runInNewContext} from 'node:vm'
 import ts from 'typescript'
 import React from 'react'
+import * as factoryLanguage from '../src/lib/hooks/use-factory-text'
 import * as jsx from 'react/jsx-runtime'
 import {renderToStaticMarkup} from 'react-dom/server'
 import {partnerWork,partnerRows} from '../src/lib/shipping/partner-work'
 import {milestoneNames,nextMilestone,type ShipmentContext,type ShipmentPlan} from '../src/lib/shipping/types'
-const exports:any={};runInNewContext(ts.transpileModule(readFileSync('src/components/shipping/shipment-panel.tsx','utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.ReactJSX}}).outputText,{exports,require:(name:string)=>name==='react'?React:name==='react/jsx-runtime'?jsx:name==='next/navigation'?{useRouter:()=>({refresh(){}})}:name.includes('use-workflow-request')?{useWorkflowRequest:()=>({ready:true,recovered:null,error:null})}:name.includes('shipping/types')?{milestoneNames,nextMilestone}:name.includes('shipping/partner-work')?{partnerWork}:{}})
+const exports:any={}
+const modules: Record<string, unknown> = {
+  react:React,
+  'react/jsx-runtime':jsx,
+  'next/navigation':{useRouter:()=>({refresh(){}})},
+  '@/lib/hooks/use-workflow-request':{useWorkflowRequest:()=>({ready:true,recovered:null,error:null})},
+  '@/lib/hooks/use-factory-text':factoryLanguage,
+  '@/lib/shipping/types':{milestoneNames,nextMilestone},
+  '@/lib/shipping/partner-work':{partnerWork},
+  '@/lib/actions/shipment-workflow':{},
+}
+runInNewContext(ts.transpileModule(readFileSync('src/components/shipping/shipment-panel.tsx','utf8'),{
+  compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.ReactJSX},
+}).outputText,{exports,require:(name:string)=>{
+  if (!Object.hasOwn(modules,name)) throw Error(`Missing shipment test dependency ${name}`)
+  return modules[name]
+}})
 const base:ShipmentContext={actor:'staff',deal_status:'in_production',order:{id:'order',deal_id:'deal',number:'Synthetic PO',quantity:100,item_name:'Synthetic package'},ship_ready:true,plans:[],options:{partners:[],actors:[],customer_default:null},saved_destination:null,tracking_integration:false,today:'2026-10-01'}
 const plan:ShipmentPlan={id:'plan',quantity:100,created_at:'2026-10-01',snapshot:{method:'sea',food_required:false,food_basis:'Synthetic verified non-food',china_address:'Synthetic China address',china_source:'Synthetic verified',partner_name:'Synthetic logistics',destination_address:'Synthetic destination',destination_source:'manual',recipient:'Synthetic recipient',phone:'000000000',item_name:'Synthetic package'},events:[],received_quantity:0,receipts:[],document:null}
 const render=(c:ShipmentContext)=>renderToStaticMarkup(React.createElement(exports.ShipmentPanel,{context:c}))
@@ -37,4 +54,24 @@ test('customer awaits real carrier delivery; factory and logistics see only thei
  const dispatched={...plan,events:[{id:'event',kind:'factory_dispatched' as const,occurred_at:'2026-10-01',tracking_number:'Synthetic'}]}
  assert.deepEqual(primary(render({...base,actor:'factory',plans:[plan]})),['この内容で記録する']);assert.deepEqual(primary(render({...base,actor:'logistics',plans:[dispatched]})),['この内容で記録する']);assert.deepEqual(primary(render({...base,actor:'client',plans:[dispatched]})),[])
  const delivered={...dispatched,events:[...dispatched.events,{id:'arrived',kind:'japan_arrived' as const,occurred_at:'2026-10-01',tracking_number:'Synthetic'},{id:'delivered',kind:'carrier_delivered' as const,occurred_at:'2026-10-01',tracking_number:'Synthetic'}]};const html=render({...base,actor:'client',plans:[delivered]});assert.deepEqual(primary(html),['今回の実受領を記録する']);assert.doesNotMatch(html,/到着予定日は未確認/)
+})
+
+test('中国語の工場画面は工場の発送だけを案内し、顧客の配送先を見せない',()=>{
+  function factory(order:ShipmentContext) {
+    return renderToStaticMarkup(React.createElement(factoryLanguage.FactoryLanguageContext.Provider, {value:'zh-CN'},
+      React.createElement(exports.ShipmentPanel,{context:{...order,actor:'factory'}})))
+  }
+  const current = factory({...base,plans:[plan]})
+  assert.deepEqual(primary(current),['确认并登记'])
+  assert.match(current,/工厂：从工厂发往中国物流中心/)
+  assert.match(current,/中国收货地址/)
+  assert.doesNotMatch(current,/Synthetic destination|Synthetic recipient|000000000/)
+  const waiting = factory({...base,ship_ready:false,plans:[plan]})
+  assert.deepEqual(primary(waiting),[])
+  assert.match(waiting,/等待 BAO 核对发货条件/)
+  const dispatched = {...plan,events:[{id:'event',kind:'factory_dispatched' as const,occurred_at:'2026-10-01',tracking_number:'Synthetic'}]}
+  const after = factory({...base,plans:[dispatched]})
+  assert.deepEqual(primary(after),[])
+  assert.match(after,/物流方：中国物流中心收货/)
+  assert.doesNotMatch(after,/Synthetic destination|Synthetic recipient|000000000/)
 })

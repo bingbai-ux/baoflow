@@ -1,9 +1,10 @@
+import { localRole } from './local-session'
 import {test,expect} from '@playwright/test'
 import {createClient} from '@supabase/supabase-js'
 import {randomUUID} from 'node:crypto'
 import {mkdir,writeFile} from 'node:fs/promises'
-const url=process.env.LOCAL_SUPABASE_URL!
-if(url!=='http://127.0.0.1:55321')throw Error('This test refuses non-local databases')
+import {checkedTarget} from '../../scripts/local-supabase-target.cjs'
+const {url,mailpit}=checkedTarget(process.env)
 const admin=createClient(url,process.env.LOCAL_SUPABASE_SERVICE_KEY!,{auth:{persistSession:false,autoRefreshToken:false}})
 const publicClient=createClient(url,process.env.LOCAL_SUPABASE_ANON_KEY!,{auth:{persistSession:false,autoRefreshToken:false}})
 const clientId=randomUUID(),clientName=`Synthetic browser client ${clientId}`,factoryId=randomUUID(),factoryName=`代表検証工場 ${factoryId}`
@@ -17,9 +18,21 @@ test('actual local Supabase representative workflow with distinct authenticated 
   const configured=config.data?await admin.from('system_settings').update({company_info_phase1:issuer}).eq('id',config.data.id):await admin.from('system_settings').insert({company_info_phase1:issuer})
   if(configured.error)throw Error(configured.error.message)
   const f=await admin.from('factories').insert({id:factoryId,factory_name:factoryName,basic_info_completed:true,contact_email:'factory@example.test'});if(f.error)throw Error(f.error.message)
-  const catalog=await admin.from('product_catalog').select('id').eq('level',1).eq('name','パウチ')
-  if(catalog.error)throw Error(catalog.error.message)
-  if(!catalog.data.length){const seeded=await admin.from('product_catalog').insert({level:1,name:'パウチ',sort:0});if(seeded.error)throw Error(seeded.error.message)}
+  const contact=await admin.from('client_contacts').insert({client_id:clientId,name:'受付担当',email:'client@example.test',is_primary:true})
+  if(contact.error)throw Error(contact.error.message)
+  async function ensureCategory(level:number, name:string, parent:string|null):Promise<string>{
+    const search=admin.from('product_catalog').select('id').eq('level',level).eq('name',name)
+    const existing=await (parent?search.eq('parent_id',parent):search.is('parent_id',null)).maybeSingle()
+    if(existing.error)throw Error(existing.error.message)
+    if(existing.data)return existing.data.id
+    const created=await admin.from('product_catalog').insert({level,parent_id:parent,name,sort:0}).select('id').single()
+    if(created.error)throw Error(created.error.message)
+    return created.data.id
+  }
+  let parent:string|null=null
+  for(const [idx,name] of ['パウチ','Synthetic pouch','Synthetic size'].entries()){
+    parent=await ensureCategory(idx+1,name,parent)
+  }
   for(const role of ['sales','client','factory','logistics']){
    const email=`${role}-${randomUUID()}@example.test`,password=randomUUID()+randomUUID()
    const created=await admin.auth.admin.createUser({email,password,email_confirm:true,user_metadata:{display_name:`Synthetic ${role}`}})
@@ -31,7 +44,7 @@ test('actual local Supabase representative workflow with distinct authenticated 
    sessions.set(role,logged.data.session)
   }
   await context.route('**/*',route=>['127.0.0.1','localhost'].includes(new URL(route.request().url()).hostname)?route.continue():route.abort())
-  const role=async(name:string)=>{await context.clearCookies();await context.addCookies([{name:'sb-127-auth-token',value:'base64-'+Buffer.from(JSON.stringify(sessions.get(name))).toString('base64url'),domain:'127.0.0.1',path:'/'}])}
+  const role = localRole(page, sessions)
   await role('sales')
   const state=async()=>{
    const dealResult=await admin.from('deals').select('*').eq('client_id',clientId);if(dealResult.error)throw Error(dealResult.error.message)
@@ -40,16 +53,44 @@ test('actual local Supabase representative workflow with distinct authenticated 
    for(const r of [q,docs,orders,items,requests])if(r.error)throw Error(r.error.message)
    return {deals,deal_quotes:q.data!,documents:docs.data!,factory_purchase_orders:orders.data!,inventory_items:items.data!,shipment_requests:requests.data!}
   }
- await page.goto('/deals/new');await page.getByLabel('クライアント',{exact:true}).selectOption(clientId);await page.getByRole('button',{name:'パウチ',exact:true}).click();await page.getByRole('button',{name:'案件を保存して商品仕様へ',exact:true}).click();await expect(page).toHaveURL(/\/deals\/[0-9a-f-]{36}\?step=2/)
- const dealPath=new URL(page.url()).pathname, dealId=dealPath.split('/').pop()
- await page.getByRole('button',{name:'仕様・数量を入力',exact:true}).click();await page.getByRole('combobox',{name:'中分類',exact:true}).selectOption('__other__');await page.getByLabel('中分類（自由入力）',{exact:true}).fill('Synthetic pouch');await page.getByRole('combobox',{name:'小分類',exact:true}).selectOption('__other__');await page.getByLabel('小分類（自由入力）',{exact:true}).fill('Synthetic size');await page.getByLabel('幅（mm）',{exact:true}).fill('100');await page.getByLabel('高さ（mm）',{exact:true}).fill('150');await page.getByLabel('数量パターン 1',{exact:true}).fill('1000');await page.getByRole('button',{name:'仕様と数量を保存',exact:true}).click();await expect(page.getByRole('region',{name:'商品仕様の入力',exact:true})).toHaveCount(0)
- await page.goto(dealPath+'?step=3');await page.getByRole('button',{name:'工場に見積を依頼する',exact:true}).click();const rfq=page.getByRole('dialog',{name:'見積依頼を作成',exact:true});await rfq.getByLabel(factoryName,{exact:false}).check();await rfq.getByRole('button',{name:'依頼内容を確認',exact:true}).click();await page.getByRole('button',{name:'この内容で回答リンクを作成',exact:true}).click();await expect(page.getByRole('dialog',{name:'見積依頼を作成しました',exact:true})).toBeVisible()
+ await page.goto('/deals/new')
+ await page.getByRole('button',{name:/既存の取引先/}).click()
+ await page.getByRole('button',{name:new RegExp(clientName)}).click()
+ await expect(page.getByRole('button',{name:/受付担当/})).toHaveAttribute('aria-pressed','true')
+ await page.getByRole('button',{name:'このプロジェクトをつくる'}).click()
+ await expect(page).toHaveURL(/\/deals\/[0-9a-f-]{36}$/)
+ const dealPath=new URL(page.url()).pathname, dealId=dealPath.split('/').pop()!
+ await page.getByRole('button',{name:'＋ 商品を追加'}).first().click()
+ for(const [group,name] of [['種類','パウチ'],['形状','Synthetic pouch'],['ディテール','Synthetic size']]){
+  await page.getByRole('group',{name:group,exact:true}).getByRole('button',{name,exact:true}).click()
+ }
+ await page.getByRole('button',{name:'縦×横×奥行',exact:true}).click()
+ await page.getByLabel('横（幅）（mm）',{exact:true}).fill('100')
+ await page.getByLabel('縦（高さ）（mm）',{exact:true}).fill('150')
+ await page.getByRole('button',{name:/次へ.*数量・配送/}).click()
+ await page.getByRole('group',{name:'よく使う数量'}).getByRole('button',{name:'1,000',exact:true}).click()
+ await page.getByRole('button',{name:/次へ.*検査・備考/}).click()
+ await page.getByRole('button',{name:/次へ.*入力確認/}).click()
+ await page.getByRole('button',{name:'この内容で登録する',exact:true}).click()
+ await expect(page.getByRole('list',{name:'登録した商品'})).toContainText('1,000')
+ const savedProduct=await admin.from('deal_products').select('id, category_l1, category_l2, category_l3').eq('deal_id',dealId).single()
+ if(savedProduct.error) throw Error(savedProduct.error.message)
+ expect(savedProduct.data).toMatchObject({category_l1:'パウチ',category_l2:'Synthetic pouch',category_l3:'Synthetic size'})
+ const savedSpec=await admin.from('deal_product_variants').select('width_mm,height_mm').eq('product_id',savedProduct.data.id).single()
+ expect(savedSpec.data).toMatchObject({width_mm:100,height_mm:150})
+ await page.getByRole('button',{name:'次の作業へ'}).click()
+ await expect(page).toHaveURL(/step=3/)
+ await expect(page.getByRole('button',{name:'工場に見積を依頼する'})).toBeHidden()
+ await page.getByText('電話などで確認済みの場合').click()
+ await page.getByRole('button',{name:'確認済みとして記録'}).click()
+ await page.getByRole('dialog',{name:'確認済みとして記録'}).getByRole('button',{name:'記録する'}).click()
+ await page.getByRole('button',{name:'工場に見積を依頼する',exact:true}).click();const rfq=page.getByRole('dialog',{name:'見積依頼を作成',exact:true});await rfq.getByLabel(factoryName,{exact:false}).check();await rfq.getByRole('button',{name:'依頼内容を確認',exact:true}).click();await page.getByRole('button',{name:'この内容で回答リンクを作成',exact:true}).click();await expect(page.getByRole('dialog',{name:'見積依頼を作成しました',exact:true})).toBeVisible()
  const resultDialog=page.getByRole('dialog',{name:'見積依頼を作成しました',exact:true}),savedLink=await resultDialog.locator('input[readonly]').inputValue()
- await page.reload();await page.getByRole('button',{name:'工場に見積を依頼する',exact:true}).click();await expect(resultDialog).toBeVisible();await expect(resultDialog.locator('input[readonly]')).toHaveValue(savedLink)
+ await page.reload();await page.getByRole('button',{name:'前回の作成結果を確認',exact:true}).click();await expect(resultDialog).toBeVisible();await expect(resultDialog.locator('input[readonly]')).toHaveValue(savedLink)
  expect((await admin.from('rfq_requests').select('id').eq('deal_id',dealId)).data).toHaveLength(1)
  await resultDialog.getByRole('button',{name:'工場へのメール内容を確認',exact:true}).click();await expect(resultDialog.getByRole('region',{name:'メール送信内容の確認',exact:true})).toContainText('factory@example.test');await resultDialog.getByRole('button',{name:'この宛先・内容で送信を確定',exact:true}).click();await expect(resultDialog).toContainText('メール受付済み')
  const requestsForMail=await admin.from('rfq_requests').select('id').eq('deal_id',dealId);const invitationForMail=await admin.from('rfq_factory_invitations').select('id').eq('rfq_id',requestsForMail.data![0].id).single();const emailReceipt=await admin.from('rfq_email_receipts').select('status,provider_message_id,mail_payload').eq('invitation_id',invitationForMail.data!.id).single();if(emailReceipt.error)throw Error(emailReceipt.error.message);expect(emailReceipt.data.status).toBe('accepted');expect(emailReceipt.data.mail_payload.to).toBe('factory@example.test')
- const capturedRfqMail=await(await fetch(`http://127.0.0.1:55324/api/v1/message/${emailReceipt.data.provider_message_id}`)).json();expect(capturedRfqMail.To[0].Address).toBe('factory@example.test');expect(capturedRfqMail.HTML).toContain(savedLink);expect(capturedRfqMail.Subject).toContain('Quotation Request')
+ const capturedRfqMail=await(await fetch(`${mailpit}/api/v1/message/${emailReceipt.data.provider_message_id}`)).json();expect(capturedRfqMail.To[0].Address).toBe('factory@example.test');expect(capturedRfqMail.HTML).toContain(savedLink);expect(capturedRfqMail.Subject).toContain('Quotation Request')
  await resultDialog.getByRole('button',{name:'見積依頼を閉じる',exact:true}).click();await expect(resultDialog).not.toBeVisible()
  await role('factory');await page.goto('/factory');await page.getByRole('link',{name:'Submit quotation / 提交报价 →',exact:true}).click();await expect(page.getByText('Quantity / 数量: 1,000 pcs',{exact:false})).toBeVisible()
  await expect(page.getByLabel('Unit USD / 单价',{exact:true})).toBeEnabled();
@@ -68,7 +109,21 @@ test('actual local Supabase representative workflow with distinct authenticated 
  await page.goto(dealPath+'?step=7');await page.getByRole('button',{name:'承認された → 見積確定へ',exact:true}).click();await expect.poll(async()=>(await state()).deals.find((d:{id:string})=>d.id===dealId).simple_status).toBe('quote_confirmed')
  await page.goto(dealPath+'?step=8');await page.getByRole('button',{name:'請求書をつくる',exact:true}).click();await page.getByRole('button',{name:'この内容で発行する',exact:true}).click();await expect(page.getByText('発行履歴 (1)',{exact:true})).toBeVisible();await page.getByRole('button',{name:'閉じる',exact:true}).click();await page.getByRole('button',{name:'支払条件を確認した → 発注準備へ',exact:true}).click();await expect.poll(async()=>(await state()).deals.find((d:{id:string})=>d.id===dealId).simple_status).toBe('paid')
  await page.goto(dealPath+'?step=9');await page.getByRole('button',{name:'最終確認できた → 入稿データ確認完了へ',exact:true}).click();await expect.poll(async()=>(await state()).deals.find((d:{id:string})=>d.id===dealId).simple_status).toBe('data_confirmed')
- await page.goto(dealPath+'?step=10');await page.getByRole('button',{name:'この内容で工場に発注する',exact:true}).click();await expect(page.getByText('工場発注を保存しました',{exact:true})).toBeVisible();await page.getByRole('button',{name:'発注内容を確認した → 製作中へ',exact:true}).click();await expect.poll(async()=>(await state()).deals.find((d:{id:string})=>d.id===dealId).simple_status).toBe('in_production')
+ await page.goto(dealPath+'?step=10')
+ await page.getByRole('button',{name:'この内容で工場に発注する',exact:true}).click()
+ await expect(page.getByText('工場発注を保存しました',{exact:true})).toBeVisible()
+ const newOrder=(await state()).factory_purchase_orders.find(o=>o.deal_id===dealId)
+ if(!newOrder)throw Error('工場発注の保存結果がありません')
+ const openedOrder=page.getByRole('link',{name:`発注 ${newOrder.order_no} の条件・着金・製造を確認`})
+ await expect(openedOrder).toHaveAttribute('href',`${dealPath}/production?order=${newOrder.id}`)
+ await openedOrder.focus()
+ await page.keyboard.press('Enter')
+ await expect(page.getByRole('region',{name:'工場発注の次の対応'})).toContainText('工場が製造日数と支払条件を提示')
+ await page.getByRole('link',{name:'案件へ戻る',exact:true}).click()
+ await expect(page.getByRole('button',{name:'発注内容を確認した → 製作中へ',exact:true})).toBeVisible()
+ expect((await state()).factory_purchase_orders.filter(o=>o.deal_id===dealId)).toHaveLength(1)
+ await page.getByRole('button',{name:'発注内容を確認した → 製作中へ',exact:true}).click()
+ await expect.poll(async()=>(await state()).deals.find((d:{id:string})=>d.id===dealId).simple_status).toBe('in_production')
  await role('factory');await page.goto('/factory');await expect(page.getByText('Purchase orders / 工厂订单',{exact:true})).toBeVisible();await expect(page.getByText('1,000 pcs · USD 0.1000 / pc',{exact:false})).toBeVisible()
  await role('sales');await page.goto(dealPath+'?step=11');await page.getByRole('button',{name:'工場が発送した → 工場発送完了へ',exact:true}).click();await expect.poll(async()=>(await state()).deals.find((d:{id:string})=>d.id===dealId).simple_status).toBe('shipped');await page.getByRole('button',{name:/を入庫予定にする$/}).click();await expect(page.getByText('発注の数量・仕様で入庫予定を保存しました',{exact:true})).toBeVisible()
  await role('logistics');await page.goto('/logistics');await page.getByRole('button',{name:'届いた → 検収して入庫',exact:true}).click();await page.getByRole('button',{name:'この数で入庫を確定する',exact:true}).click();await expect.poll(async()=>(await state()).inventory_items[0]?.quantity_on_hand).toBe(1000)
@@ -93,19 +148,40 @@ test('actual local Supabase representative workflow with distinct authenticated 
  const pdfBytes=await pdf.body();expect(pdfBytes.subarray(0,5).toString()).toBe('%PDF-')
  await invoiceRow.getByRole('button',{name:'送付先を確認',exact:true}).click();await page.getByRole('button',{name:'この宛先へPDFを送信',exact:true}).click();await expect(page.getByText('メールサービスで受理されました。到達は履歴で確認してください',{exact:true})).toBeVisible()
  const receipt=await admin.from('document_email_receipts').select('status,provider_message_id').eq('document_id',billing.data.invoice_document_id).single();if(receipt.error)throw Error(receipt.error.message);expect(receipt.data.status).toBe('accepted')
- const captured=await(await fetch(`http://127.0.0.1:55324/api/v1/message/${receipt.data.provider_message_id}`)).json();expect(captured.To[0].Address).toBe('client@example.test');expect(captured.Text).toContain('3960');expect(captured.Text).toContain('2026-10-31');expect(captured.Attachments).toHaveLength(1)
- const attachment=await fetch(`http://127.0.0.1:55324/api/v1/message/${receipt.data.provider_message_id}/part/${captured.Attachments[0].PartID}`);expect(attachment.status).toBe(200)
+ const captured=await(await fetch(`${mailpit}/api/v1/message/${receipt.data.provider_message_id}`)).json();expect(captured.To[0].Address).toBe('client@example.test');expect(captured.Text).toContain('3960');expect(captured.Text).toContain('2026-10-31');expect(captured.Attachments).toHaveLength(1)
+ const attachment=await fetch(`${mailpit}/api/v1/message/${receipt.data.provider_message_id}/part/${captured.Attachments[0].PartID}`);expect(attachment.status).toBe(200)
  const receivedPDF=Buffer.from(await attachment.arrayBuffer());expect(receivedPDF.subarray(0,5).toString()).toBe('%PDF-');expect(receivedPDF.equals(pdfBytes)).toBe(true)
  await mkdir('tmp/pdfs',{recursive:true});await writeFile('tmp/pdfs/storage-invoice-mailpit.pdf',receivedPDF)
  await page.reload();await expect(invoiceRow).toContainText('メールサービス受理済み');await expect(invoiceRow.getByRole('button',{name:'送付先を確認',exact:true})).toHaveCount(0)
  const receiptAgain=await admin.from('document_email_receipts').select('provider_message_id').eq('document_id',billing.data.invoice_document_id).single();expect(receiptAgain.data?.provider_message_id).toBe(receipt.data.provider_message_id)
- const mailbox=await(await fetch('http://127.0.0.1:55324/api/v1/messages')).json();expect(mailbox.messages.filter((m:{Subject:string})=>m.Subject===captured.Subject)).toHaveLength(1)
+ const mailbox=await(await fetch(mailpit+'/api/v1/messages')).json();expect(mailbox.messages.filter((m:{Subject:string})=>m.Subject===captured.Subject)).toHaveLength(1)
  await role('client');await page.goto('/portal/invoices');const clientInvoice=page.locator('article').filter({hasText:billing.data.snapshot.document_number});await expect(clientInvoice).toContainText('2026-09の保管料');await expect(clientInvoice).toContainText('¥3,960');expect((await context.request.get(`/api/storage-invoices/${billing.data.id}/pdf`)).status()).toBe(200)
  await role('factory');expect((await context.request.get(`/api/storage-invoices/${billing.data.id}/pdf`)).status()).toBe(404)
  await role('logistics');expect((await context.request.get(`/api/storage-invoices/${billing.data.id}/pdf`)).status()).toBe(404)
- await role('client');await page.goto('/portal');await page.getByRole('button',{name:'出荷を依頼',exact:true}).click();await page.locator('input[type="number"]').fill('1000');await page.getByPlaceholder('例: 渋谷店').fill('代表検証店舗');await page.getByRole('button',{name:'1品目をこの内容で出荷を依頼',exact:true}).click();await expect.poll(async()=>(await state()).shipment_requests.length).toBe(1)
- await role('sales');await page.goto('/inventory?tab=requests');await page.getByRole('button',{name:'内容OK → 確認済みにする',exact:true}).click();await expect.poll(async()=>(await state()).shipment_requests[0].status).toBe('confirmed')
- await role('logistics');await page.goto('/logistics');await page.getByRole('button',{name:/出荷依頼 \(/}).click();await page.getByRole('button',{name:'出荷した → 在庫から引き落とす',exact:true}).click();await expect.poll(async()=>(await state()).inventory_items[0].quantity_on_hand).toBe(0);await page.getByRole('button',{name:'届いた → 納品完了',exact:true}).click();await expect.poll(async()=>(await state()).shipment_requests[0].status).toBe('delivered')
+ await role('client')
+ await page.goto('/portal')
+ await page.getByRole('button',{name:'出荷を依頼',exact:true}).click()
+ await page.locator('input[type="number"]').fill('1000')
+ await page.getByPlaceholder('例: 渋谷店').fill('代表検証店舗')
+ await page.getByRole('button',{name:'1品目をこの内容で出荷を依頼',exact:true}).click()
+ await expect(page.getByText('出荷依頼を保存しました。営業の承認をお待ちください。',{exact:true})).toBeVisible()
+ await expect.poll(async()=>(await state()).shipment_requests.length).toBe(1)
+
+ await role('sales')
+ await page.goto('/inventory?tab=requests')
+ await page.getByRole('button',{name:'内容OK → 確認済みにする',exact:true}).click()
+ await expect(page.getByText('確認済み',{exact:true})).toBeVisible()
+ await expect.poll(async()=>(await state()).shipment_requests[0].status).toBe('confirmed')
+
+ await role('logistics')
+ await page.goto('/logistics')
+ await page.getByRole('button',{name:/出荷依頼 \(/}).click()
+ await page.getByRole('button',{name:'出荷した → 在庫から引き落とす',exact:true}).click()
+ await expect(page.getByText('出荷済み',{exact:true})).toBeVisible()
+ await expect.poll(async()=>(await state()).inventory_items[0].quantity_on_hand).toBe(0)
+ await page.getByRole('button',{name:'届いた → 納品完了',exact:true}).click()
+ await expect(page.getByText('完了・キャンセル (1)',{exact:true})).toBeVisible()
+ await expect.poll(async()=>(await state()).shipment_requests[0].status).toBe('delivered')
  await role('sales');await page.goto(dealPath+'?step=12');await page.getByRole('button',{name:'納品できた → 納品完了へ',exact:true}).click();await expect.poll(async()=>(await state()).deals.find((d:{id:string})=>d.id===dealId).simple_status).toBe('delivered');
  const final=await state();expect(final.documents.filter((d:{deal_id:string})=>d.deal_id===dealId).map((d:{document_type:string})=>d.document_type).sort()).toEqual(['invoice','quotation']);expect(final.factory_purchase_orders[0].quantity).toBe(1000)
 

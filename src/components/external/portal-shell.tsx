@@ -21,12 +21,14 @@ export function PortalShell({
   userLabel,
   wide = false,
   factoryTasks,
+  factoryLanguage,
   children,
 }: {
   title: string
   loginPath: string
   userLabel: string | null
   wide?: boolean
+  factoryLanguage?: 'ja' | 'zh-CN'
   factoryTasks?: { view: 'rfqs' | 'orders'; rfqs: number; orders: number | null }
   children: React.ReactNode
 }) {
@@ -35,6 +37,8 @@ export function PortalShell({
   const path = usePathname()
   const nav = links[loginPath]
   const factory = loginPath === '/factory/login'
+  const chinese = factory && factoryLanguage !== 'ja'
+  const labels = ['見積依頼', '発注', 'BAOに連絡']
   const factoryPage = path === '/factory/messages' ? 2
     : path.startsWith('/factory/orders/') || factoryTasks?.view === 'orders' ? 1 : 0
   const counts = [factoryTasks?.rfqs, factoryTasks?.orders]
@@ -49,14 +53,14 @@ export function PortalShell({
       if (error) throw error
       router.push(path.startsWith('/logistics/shipments') ? '/logistics/login?task=delivery' : loginPath)
       router.refresh()
-    } catch { setError(factory ? '退出失败，请重试。' : 'ログアウトできませんでした。もう一度お試しください。'); setPending(false) }
+    } catch { setError(chinese ? '退出失败，请重试。' : 'ログアウトできませんでした。もう一度お試しください。'); setPending(false) }
   }
 
   return (
     <UiProvider>
     <div className="partner-work min-h-screen font-body">
-      <a href="#portal-content" className="sr-only focus:not-sr-only">{factory ? '跳至正文' : '本文へ移動'}</a>
-      <header lang={factory ? 'zh-CN' : 'ja'} className="border-b border-[#E2E1DA]">
+      <a href="#portal-content" className="sr-only focus:not-sr-only">{chinese ? '跳至正文' : '本文へ移動'}</a>
+      <header lang={chinese ? 'zh-CN' : 'ja'} className="border-b border-[#E2E1DA]">
         <div className={`${maxW} mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-2`}>
           <div className="flex min-w-0 items-center gap-2">
             <Link href={factory ? '/factory' : path.startsWith('/logistics/shipments') ? '/logistics/shipments' : nav[0][0]} className="partner-brand"><span className="login-mark">B</span>BAO Connect</Link>
@@ -70,15 +74,15 @@ export function PortalShell({
               disabled={pending}
               className="rounded-full bg-white border border-[#E2E1DA] text-[#351E28] text-[11px] font-bold px-3 min-h-[44px] whitespace-nowrap disabled:opacity-40 hover:bg-[#EFEFEA]"
             >
-              {factory ? (pending ? '正在退出…' : '退出登录') : (pending ? 'ログアウト中…' : 'ログアウト')}
+              {chinese ? (pending ? '正在退出…' : '退出登录') : (pending ? 'ログアウト中…' : 'ログアウト')}
             </button>
           </div>
         </div>
-        <nav className={`${maxW} mx-auto px-4 sm:px-6`} aria-label={factory ? '工厂工作台' : '作業メニュー'}>
+        <nav className={`${maxW} mx-auto px-4 sm:px-6`} aria-label={chinese ? '工厂工作台' : '作業メニュー'}>
           {nav.map(([href,label],i) => {
             const active = factory ? i === factoryPage : (path === href || i > 0 && path.startsWith(href + '/'))
             return <Link key={href} href={href} prefetch={false} aria-current={active ? 'page' : undefined}>
-              {label}{counts[i] != null && ` (${counts[i]})`}
+              {factory && !chinese ? labels[i] : label}{counts[i] != null && ` (${counts[i]})`}
             </Link>
           })}
         </nav>
