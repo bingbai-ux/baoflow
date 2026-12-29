@@ -413,3 +413,8 @@ clients (クライアント) — 既存
 - 既存 Phase 1.5 の `deal_quotes.spec_id` は残す (NULL 許容)、新規見積は `variant_id` を使う
 - 帳票発行 (`/documents`) は 4 階層対応に書き換え (variant 経由)
 - migration 番号: 022 は Phase 1.5 で取得済み、Sprint 5 は **023 から**
+
+
+## Production Readiness v1.0
+
+新アプリの初期設計・新機能・重要変更は [共通標準](docs/Production_Readiness_Standard.md) の10分野を検証する。PRに前後の実測と未確認事項を記録し、公開前に既存の検査に加えて `node scripts/readiness.mjs --release evidence.json` を実行。自己テスト合格と本番合格を区別し、従来の承認条件を維持する。

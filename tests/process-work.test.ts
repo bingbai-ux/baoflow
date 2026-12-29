@@ -114,3 +114,24 @@ test('一覧は最後のページまで読み、件数変更・重複・途中�
     assert.deepEqual(invalid.rows,[])
   }
 })
+
+test('取引先一覧は500件単位で上限縮小・境界・重複を検査する', async () => {
+  const { readPages } = await import('../src/lib/supabase/read-pages')
+  for (const size of [0,401,500,501,1201]) {
+    const values = Array.from({length:size},(_,id)=>({id:String(id)}))
+    for (const cap of [100,500]) {
+      let calls=0
+      const result=await readPages(async(from,to)=>{
+        calls++
+        assert.equal(to-from+1,500)
+        return {data:values.slice(from,from+cap),count:size,error:null}
+      },500)
+      assert.deepEqual(result.rows,values)
+      assert.equal(result.error,null)
+      assert.equal(calls,Math.max(1,Math.ceil(size/cap)))
+    }
+  }
+  const dup=await readPages(async()=>({data:[{id:'a'}],count:2,error:null}),500)
+  assert.ok(dup.error)
+  assert.deepEqual(dup.rows,[])
+})

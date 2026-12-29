@@ -4,6 +4,10 @@
 @tailwind components;
 @tailwind utilities;
 
+html {
+  --font-mplus: var(--font-mplus-ui), var(--font-mplus-full);
+}
+
 @layer base {
   * {
     border-color: var(--fc-line);
