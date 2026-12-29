@@ -2,7 +2,7 @@
 
 import Link from 'next/link'
 import { useSearchParams, useRouter } from 'next/navigation'
-import { useEffect, useState, useTransition, type ReactNode } from 'react'
+import { Fragment, useEffect, useState, useTransition, type ReactNode } from 'react'
 import { Truck, Warehouse, ArrowUpRight, CheckCheck, ChevronRight, CircleAlert, Clock3, Inbox, Layers, PanelRight, Plus, Search, UserRoundCheck } from 'lucide-react'
 import { formatJPY, formatDate } from '@/lib/utils/format'
 import { dateText, deliveryOutlook, needsScheduleReview, type DeliveryOutlook } from '@/lib/process/delivery'
@@ -19,7 +19,7 @@ const scopes = [
 ] as const
 type Scope = typeof scopes[number][0]
 const shortNames = { active:'進行中',todo:'自分',late:'超過',soon:'7日以内',done:'完了',all:'すべて',client:'顧客待ち',factory:'工場待ち',carrier:'配送',warehouse:'倉庫',risk:'日程要確認' }
-const sorts = [['due','納期順','納期が近い順'], ['stage','工程順','工程番号順'], ['updated','更新順','更新が新しい順']]
+const sorts = [['priority','優先順位','納期リスク、自社対応、納期順'], ['due','納期順','納期が近い順'], ['stage','工程順','工程番号順'], ['updated','更新順','更新が新しい順']]
 function money(r: CaseListRow) {
   if (r.invoice) return r.invoice.total == null ? '請求額不明' : formatJPY(r.invoice.total)
   return r.amount.label || formatJPY(r.amount.total)
@@ -32,7 +32,8 @@ export function CaseList({ rows, selfId, today, home = false, children }: {
   const q = params.get('q') || '', client = params.get('client') || '', status = params.get('status') || ''
   const stage = Number(params.get('stage')) || 0
   const scope = scopes.find(s => s[0] === params.get('scope'))?.[0] ?? (status === 'delivered' ? 'done' : status ? 'all' : 'active')
-  const sort = sorts.find(s => s[0] === params.get('sort'))?.[0] ?? 'due'
+  const sort = sorts.find(s => s[0] === params.get('sort'))?.[0] ?? (home ? 'priority' : 'due')
+  const grouped = params.get('group') === 'client' || (!home && !params.has('group'))
   const path = home ? '/' : '/deals'
   const from = path + (params.size ? '?' + params.toString() : '')
   const [archiveTarget,setArchiveTarget] = useState<CaseListRow|null>(null)
@@ -83,10 +84,24 @@ export function CaseList({ rows, selfId, today, home = false, children }: {
   const filtered = base.filter(r => matches(r, scope)).sort((a,b) => {
     const due = (a.desired_delivery_date || '9999').localeCompare(b.desired_delivery_date || '9999')
     const updated = (b.last_activity_at || '').localeCompare(a.last_activity_at || '')
+    if (sort === 'priority') {
+      const priority = (r: typeof a) => r.complete ? 4 : needsScheduleReview(r.arrival) || daysLeft(r.desired_delivery_date,today).tone === 'over' ? 0 : r.action.party === 'us' && r.sales_user_id === selfId ? 1 : r.action.party === 'us' ? 2 : 3
+      return priority(a) - priority(b) || due || updated
+    }
     if (sort === 'stage') return a.stage - b.stage || due || updated
     if (sort === 'updated') return updated
     return due || updated
   })
+  // Group by immutable customer ID, never by a possibly identical display name.
+  // Preserve priority/due ordering within each group, and the first occurrence across groups.
+  const groups = new Map<string, typeof filtered>()
+  if (grouped) for (const row of filtered) {
+    const key = row.client_id || '__unassigned__'
+    const group = groups.get(key) || []
+    group.push(row)
+    groups.set(key, group)
+  }
+  const ordered = grouped ? [...groups.values()].flat() : filtered
   const preview = filtered.find(r => r.id === params.get('selected'))
   const remember = (id: string) => {
     try { sessionStorage.setItem('bao-case-return-v1', JSON.stringify({ path: from, top: document.getElementById('main-content')?.scrollTop || 0, id })) }
@@ -149,15 +164,22 @@ export function CaseList({ rows, selfId, today, home = false, children }: {
       <select name="sort" disabled={controlsBusy} aria-label="並び順" value={sort} onChange={e => update({sort:e.target.value})}>
         {sorts.map(([key,label,description]) => <option key={key} value={key} title={description}>{label}</option>)}
       </select>
+      <select name="group" disabled={controlsBusy} aria-label="案件のグループ化" value={grouped ? 'client' : 'none'} onChange={e => update({group:e.target.value})}><option value="none">グループなし</option><option value="client">取引先別</option></select>
     </form>
-    <div className="case-table" aria-busy={changing} role="table" aria-label="案件一覧">
+    <div className="case-table phase1-case-table" aria-busy={changing} role="table" aria-label="案件一覧">
       <div role="row" className="case-line case-columns">
-        {['案件名・番号','取引先','工程','次の対応','希望納期 / 到着','運営担当','概要'].map(t => <span key={t} role="columnheader">{t}</span>)}
+        {['案件名・番号','取引先','工程','ボール / 次の対応','希望納期 / 到着','運営担当','概要'].map(t => <span key={t} role="columnheader">{t}</span>)}
       </div>
-      {filtered.map(r => {
+      {ordered.map((r, index) => {
         const left = daysLeft(r.desired_delivery_date,today,r.complete)
         const eta = r.arrival
-        return <div role="row" key={r.id} className="case-line" data-active={preview?.id === r.id}>
+        const groupKey = r.client_id || '__unassigned__'
+        const startsGroup = grouped && (index === 0 || (ordered[index-1].client_id || '__unassigned__') !== groupKey)
+        return <Fragment key={r.id}>{startsGroup && <div className="case-customer-group" role="row">
+          <div role="cell" aria-colspan={7}><strong>{r.client_id ? r.client_name_text || '取引先名未登録' : '取引先未設定'}</strong><small>{groups.get(groupKey)?.length || 0}件</small>
+            {r.client_id && <Link href={'/deals/new?client=' + encodeURIComponent(r.client_id)} aria-label={(r.client_name_text || '取引先') + 'の新規案件を追加'}><Plus size={14}/> 案件追加</Link>}
+          </div>
+        </div>}<div role="row" className="case-line" data-active={preview?.id === r.id}>
           <div role="cell"><Link id={'case-' + r.id} href={href(r)} onClick={() => remember(r.id)} title={r.deal_name || r.deal_code}>
             <span>{r.deal_name || '案件名未設定'}</span><small>{r.deal_code}</small></Link></div>
           <div role="cell" title={r.client_name_text || ''}>{r.client_name_text || '取引先未設定'}{r.brand_text && <small>{r.brand_text}</small>}</div>
@@ -169,13 +191,14 @@ export function CaseList({ rows, selfId, today, home = false, children }: {
                 {!r.complete && <b data-party={r.action.party}>{PARTY[r.action.party]}</b>}{r.action.label}<ChevronRight size={14}/></Link>}</div>
           <div role="cell" data-tone={left.tone} title={eta.basis}>
             <span>{left.text}</span>{r.desired_delivery_date && <small>{formatDate(r.desired_delivery_date)}</small>}
+            {!eta.date && !r.complete && <small className="case-eta" title={eta.basis}>到着見込み未確定</small>}
             {eta.date && <small className="case-eta" data-risk={eta.kind === 'stale' || (eta.difference ?? 0) < 0}>{eta.kind==='actual'?'到着':eta.kind==='stale'?'要確認':eta.excludesInspection?'検査前':'着見込'} <time dateTime={eta.date}>{dateText(eta.date).slice(5)}</time>
               {eta.kind === 'estimate' && eta.difference != null && eta.difference < 0 && <span>{-eta.difference}日遅れの見込</span>}
             </small>}
           </div>
           <div role="cell" title={r.owner || '未設定'}>{r.owner || '—'}</div>
           <div role="cell"><button type="button" disabled={!ready} aria-label={(r.deal_name || r.deal_code) + 'の概要'} title="概要" onClick={() => update({selected:r.id})}><PanelRight size={16}/></button></div>
-        </div>
+        </div></Fragment>
       })}
     </div>
     {!filtered.length && <div className="case-empty"><Inbox size={30}/>
