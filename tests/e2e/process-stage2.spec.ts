@@ -286,3 +286,25 @@ test('スマホ幅(390px)で商品登録と商品マスターが横にはみ出�
     await shot(page, check === 'deal' ? '25-mobile-product-form' : '26-mobile-product-master')
   }
 })
+
+
+test('数量比較セットの重複を除き、選択した数量候補だけを保存する', async ({page,request})=>{
+  await page.goto('/deals/'+newDeal+'?step=2')
+  await add(page)
+  await pick(page,'種類','袋')
+  await pick(page,'形状','平袋')
+  await pick(page,'よく使う数量','5,000')
+  const preset = group(page,'数量比較セット').getByRole('button',{name:/標準比較/})
+  await preset.click()
+  await expect(preset).toBeDisabled()
+  await expect(page.getByRole('list',{name:'選んだ数量'}).getByRole('listitem')).toHaveCount(3)
+  await page.getByRole('button',{name:'数量 10,000 を外す'}).click()
+  await expect(preset).toBeEnabled()
+  await preset.click()
+  await page.getByRole('button',{name:'この内容で登録する'}).click()
+  await expect(cards(page).first()).toContainText('20,000')
+  const s=await state(request)
+  const product=s.deal_products.find((p:{deal_id:string})=>p.deal_id===newDeal)
+  const variant=s.deal_product_variants.find((v:{product_id:string})=>v.product_id===product.id)
+  expect(s.deal_quotes.filter((q:{variant_id:string})=>q.variant_id===variant.id).map((q:{quantity:number})=>q.quantity).sort((a:number,b:number)=>a-b)).toEqual([5000,10000,20000])
+})
