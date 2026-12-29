@@ -11,6 +11,7 @@ import type { OptionItem } from '@/lib/actions/product-master'
 import { saveProjectProduct, type ProjectProductInput } from '@/lib/actions/project-products'
 import { focusTask } from './task-checklist'
 import { productName } from '@/lib/process/product-name'
+import { ROLL_FIELDS, hasRollNotes, readRollField, freeSizeNote, replaceFreeSizeNote, updateRollField, validRollValue, invalidRollField } from '@/lib/process/roll-spec-notes'
 
 export interface ProductFormValue {
   l1: string | null; l2: string | null; l3: string | null; categoryNote: string
@@ -114,6 +115,7 @@ export function ProductForm({ dealId, productId, initial, source, catalog, optio
   source: ProductSource; title: string; onSaved: (name: string) => void; onCancel: () => void
 }) {
   const [part, setPart] = useState(0)
+  const [rollOpen, setRollOpen] = useState(false)
   const [all, setAll] = useState(false)
   const [touched, setTouched] = useState({ sample: false, food: false })
   const [f, setF] = useState<ProductFormValue>(initial)
@@ -130,6 +132,8 @@ export function ProductForm({ dealId, productId, initial, source, catalog, optio
     setF(s => ({ ...s, [k]: v }))
   }
   const dirty = !!manual.trim() || JSON.stringify(f) !== JSON.stringify(initial)
+  const rollSelected = hasRollNotes(f.sizeNote) || /フィルム|ロール|film|roll/i.test([f.l1, f.l2, f.l3, f.categoryNote].filter(Boolean).join(' '))
+  const showRoll = rollOpen || rollSelected
 
   const l1s = useMemo(() => catalog.filter(c => c.level === 1), [catalog])
   const l1 = l1s.find(c => c.name === f.l1)
@@ -220,6 +224,11 @@ export function ProductForm({ dealId, productId, initial, source, catalog, optio
       setQuantityError('見積を取りたい数量を1つ以上選んでください')
       return correct(1, 'manual-quantity')
     }
+    const rollInvalid = invalidRollField(f.sizeNote)
+    if (n === 0 && rollInvalid) {
+      setError(rollInvalid.label + ' の入力を確認してください。未定なら空欄にできます。')
+      return correct(0, 'roll-field-' + rollInvalid.key)
+    }
     const invalid = sizeFields.find(([k]) => !numeric(f[k].trim()))
     if (n === 0 && invalid) {
       setError('大きさは 0 より大きい数字（mm）で入力してください。決まっていなければ空欄のままで登録できます')
@@ -287,7 +296,27 @@ export function ProductForm({ dealId, productId, initial, source, catalog, optio
           </div>}
           {f.sizeMode === 'capacity' && <div><Chips label="入る量" options={[...CAPACITIES, ...(f.capacity && !CAPACITIES.includes(f.capacity) ? [f.capacity] : [])]} value={f.capacity || null} onChange={v => set('capacity', v || '')} />
             <label className="block text-[11px] text-[#84787D]"><span className="sr-only">入る量の自由記入</span><input value={CAPACITIES.includes(f.capacity) ? '' : f.capacity} onChange={e => set('capacity', e.target.value)} placeholder="自由記入（例: 350ml）" className={freeInput} /></label></div>}
-          <label className="block text-[11px] text-[#84787D]"><span className="sr-only">大きさの自由記入</span><input value={f.sizeNote} onChange={e => set('sizeNote', e.target.value)} placeholder="自由記入" className={freeInput} /></label>
+          <label className="block text-[11px] text-[#84787D]"><span className="sr-only">大きさの自由記入</span><textarea rows={2} value={freeSizeNote(f.sizeNote)} onChange={e => set('sizeNote', replaceFreeSizeNote(f.sizeNote, e.target.value))} placeholder="自由記入" className={freeInput + ' py-2'} /></label>
+          {!rollSelected && <button type="button" className={chipOff} aria-expanded={showRoll} onClick={() => setRollOpen(v => !v)}>{showRoll ? 'ロールフィルム仕様を閉じる' : 'ロールフィルム仕様を設定'}</button>}
+          {showRoll && <section aria-label="ロールフィルム仕様" className="rounded-card border border-[#E2E1DA] bg-[#FBFAF6] p-4 space-y-3">
+            <div><h5 className="text-[15px] font-bold">ロールフィルム仕様</h5>
+              <p className="mt-1 text-[12.5px] text-[#84787D]">候補を選ぶか数値を入力。未定は空欄のまま。巻き方向・テープ位置は図面と基準面を照合して確定します。</p>
+            </div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              {ROLL_FIELDS.map(field => {
+                const value = readRollField(f.sizeNote, field)
+                const change = (v: string) => set('sizeNote', updateRollField(f.sizeNote, field, v))
+                return <div key={field.key} id={'roll-field-' + field.key} tabIndex={-1} className="min-w-0 rounded-input border border-[#E2E1DA] bg-white p-3">
+                  <p className={groupTitle}>{field.label}</p>
+                  {field.options && <Chips label={field.label} options={[...field.options]} value={value || null} onChange={v => change(v || '')} />}
+                  {field.kind !== 'choice' && <label className="block"><span className="sr-only">{field.label}</span><input aria-invalid={!validRollValue(field, value)} inputMode={field.kind === 'integer' ? 'numeric' : field.kind === 'decimal' ? 'decimal' : 'text'} maxLength={1000} value={value} onChange={e => change(e.target.value)} placeholder="未定" className={input + ' mt-2'} /></label>}
+                  {!validRollValue(field, value) && <p className="stock-diff" role="alert">入力内容を確認してください。</p>}
+                </div>
+              })}
+            </div>
+            <p className="text-[12.5px] font-bold">仕様の保存先：既存の大きさの補足欄。顧客確認資料には反映されますが、工場見積の固定明細・数量単位にはまだ自動連携しません。送信前に工場向け依頼文へ仕様と図面を明記してください。</p>
+            <details><summary className="min-h-11 cursor-pointer font-bold">保存する仕様を確認</summary><pre className="whitespace-pre-wrap break-words font-body text-[12.5px]">{f.sizeNote || '未入力'}</pre></details>
+          </section>
         </Section>
 
         </>}
