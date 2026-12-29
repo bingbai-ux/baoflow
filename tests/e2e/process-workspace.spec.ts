@@ -497,3 +497,24 @@ test('商品を開いた直後や手順を切り替えた直後に選んだ入�
   const after=await state(request)
   for(const key of ['deal_products','deal_product_variants','deal_quotes']) expect(after[key]).toEqual(before[key])
 })
+
+
+test('取引先の同一IDで案件をまとめ、既存取引先を指定して追加画面を開く', async ({page,request}) => {
+  await post(request,'deals',[{
+    deal_code:'GROUP-001',deal_name:'別の商品見積',client_id:clientId,client_name_text:'検証用カフェ',
+    simple_status:'quoting',waiting_on:'us',desired_delivery_date:null,
+  }])
+  await page.goto('/deals')
+  const table = page.getByRole('table',{name:'案件一覧'})
+  const toggle = page.getByRole('button',{name:'取引先別にまとめる'})
+  await expect(toggle).toHaveAttribute('aria-pressed','true')
+  const group = table.locator('.case-customer-group').filter({hasText:'検証用カフェ'})
+  await expect(group).toHaveCount(1)
+  await expect(group).toContainText('2件')
+  await expect(table).toContainText('GROUP-001')
+  await toggle.click()
+  await expect(table.locator('.case-customer-group')).toHaveCount(0)
+  await toggle.click()
+  await group.getByRole('link',{name:'検証用カフェの新規案件を追加'}).click()
+  await expect(page).toHaveURL(new RegExp('/deals/new\\?client='+clientId+'$'))
+})
