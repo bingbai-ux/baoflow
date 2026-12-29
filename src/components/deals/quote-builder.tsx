@@ -138,6 +138,14 @@ export function QuoteBuilder({
       </div></details>
       {!visibleQuotes.length && quotes.length>0 && <p className="mb-4 text-[13px]">条件に合う見積がありません。絞込を解除するか、対象の工場回答を確認してください。</p>}
 
+
+      <QuantityComparison
+        dealId={deal.id}
+        products={products.filter(p => !productFilter || p.id === productFilter)}
+        variants={variants}
+        quotes={visibleQuotes}
+      />
+
       {variants.length === 0 && dealLevelQuotes.length === 0 && (
         <div className="bg-white rounded-[16px] border border-[#E2E1DA] px-5 py-8 text-[12.5px] text-[#84787D] font-body">
           商品・バリエーションがまだありません。
@@ -185,6 +193,125 @@ export function QuoteBuilder({
         </div>
       )}
     </div>
+  )
+}
+
+
+/** Read-only overview of saved quote candidates. No pricing or adoption logic here. */
+function QuantityComparison({ dealId, products, variants, quotes }: {
+  dealId: string
+  products: ProductHead[]
+  variants: VariantHead[]
+  quotes: BuilderQuote[]
+}) {
+  const [columnPage, setColumnPage] = useState(0)
+  const [rowPage, setRowPage] = useState(0)
+  const productById = new Map(products.map(p => [p.id, p]))
+  const rows = variants.filter(v => productById.has(v.product_id))
+    .sort((a, b) => (productById.get(a.product_id)!.product_no - productById.get(b.product_id)!.product_no))
+  const visibleVariantIds = new Set(rows.map(v => v.id))
+  const cells = new Map<string, Map<number, BuilderQuote[]>>()
+  const quantities = new Set<number>()
+  for (const quote of quotes) {
+    if (!quote.variant_id || !visibleVariantIds.has(quote.variant_id) || quote.quantity == null) continue
+    const quantity = Number(quote.quantity)
+    if (!Number.isSafeInteger(quantity) || quantity <= 0) continue
+    quantities.add(quantity)
+    let byQuantity = cells.get(quote.variant_id)
+    if (!byQuantity) {
+      byQuantity = new Map()
+      cells.set(quote.variant_id, byQuantity)
+    }
+    const group = byQuantity.get(quantity) || []
+    group.push(quote)
+    byQuantity.set(quantity, group)
+  }
+  const columns = [...quantities].sort((a, b) => a - b)
+  const columnsPerPage = 8
+  const rowsPerPage = 20
+  const lastColumnPage = Math.max(0, Math.ceil(columns.length / columnsPerPage) - 1)
+  const lastRowPage = Math.max(0, Math.ceil(rows.length / rowsPerPage) - 1)
+  const cp = Math.min(columnPage, lastColumnPage)
+  const rp = Math.min(rowPage, lastRowPage)
+  const shownColumns = columns.slice(cp * columnsPerPage, (cp + 1) * columnsPerPage)
+  const shownRows = rows.slice(rp * rowsPerPage, (rp + 1) * rowsPerPage)
+  const control = "min-h-11 rounded-full border border-[#E2E1DA] bg-white px-3 text-[12.5px] font-bold disabled:opacity-40"
+
+  if (!rows.length) return null
+  return (
+    <section className="mb-6 min-w-0 rounded-card border border-[#E2E1DA] bg-white" aria-label="数量別比較ワークシート">
+      <header className="flex flex-wrap items-center justify-between gap-2 p-4">
+        <div>
+          <h2 className="font-bold text-[15px]">数量別比較</h2>
+          <p className="mt-1 text-[12.5px] text-[#84787D]">商品・仕様を行、数量を列で比較。単価は税抜、合計は税込です。</p>
+        </div>
+        <Link className={control + " inline-flex items-center"} href={`/deals/${dealId}?step=2`}>仕様・数量を追加する</Link>
+      </header>
+      {!columns.length ? (
+        <p className="px-4 pb-4 text-[12.5px] text-[#84787D]">比較できる数量がありません。商品仕様・数量を追加してください。</p>
+      ) : (
+        <>
+          <div className="max-w-full overflow-x-auto" tabIndex={0} role="region" aria-label="横にスクロールできる数量別比較表">
+            <table className="w-full border-separate border-spacing-0 text-[12.5px] tabular-nums">
+              <thead>
+                <tr className="bg-[#FBFAF6] text-left text-[11px] text-[#84787D]">
+                  <th scope="col" className="sticky left-0 z-10 min-w-[184px] border-b border-r border-[#E2E1DA] bg-[#FBFAF6] px-3 py-2">商品・仕様</th>
+                  {shownColumns.map(quantity => (
+                    <th key={quantity} scope="col" className="min-w-[148px] border-b border-r border-[#E2E1DA] px-3 py-2 text-right">{num(quantity)} 個</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {shownRows.map((variant, i) => {
+                  const product = productById.get(variant.product_id)!
+                  const size = [variant.width_mm, variant.height_mm, variant.depth_mm].filter(v => v != null).join('×')
+                  const bg = i % 2 ? 'bg-[#FBFAF6]' : 'bg-white'
+                  return (
+                    <tr key={variant.id} className={bg}>
+                      <th scope="row" className={`sticky left-0 z-10 border-b border-r border-[#E2E1DA] px-3 py-2 text-left align-top font-normal ${bg}`}>
+                        <span className="block font-bold">{product.product_no}. {product.description || '商品名未設定'}</span>
+                        <span className="block">{variant.variant_label || '仕様未設定'}</span>
+                        <span className="block text-[11px] text-[#84787D]">{[size && size + 'mm', variant.material].filter(Boolean).join(' · ')}</span>
+                      </th>
+                      {shownColumns.map(quantity => {
+                        const candidates = cells.get(variant.id)?.get(quantity) || []
+                        return (
+                          <td key={quantity} className="border-b border-r border-[#E2E1DA] px-2 py-2 align-top">
+                            {!candidates.length ? <span className="block text-right text-[#84787D]">—</span> : candidates.map(quote => (
+                              <a key={quote.id} href={`#quote-row-${quote.id}`} className="block min-h-11 rounded-input px-2 py-2 text-right hover:bg-[#EFEFEA] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#351E28]" aria-label={`${product.description || '商品'} ${variant.variant_label} ${num(quantity)}個 v${quote.version ?? '—'} の見積詳細`}>
+                                <span className="block font-bold">{quote.selling_price_jpy == null ? '未計算' : formatJPY(Number(quote.selling_price_jpy)) + '/個'}</span>
+                                <span className="block text-[11px]">{quote.total_billing_tax_jpy == null ? '合計未計算' : formatJPY(Number(quote.total_billing_tax_jpy))}</span>
+                                <span className="block text-[11px] text-[#84787D]">{quote.factory?.factory_name || '工場未登録'} · v{quote.version ?? '—'}</span>
+                                {quote.status === 'approved' && <span className="inline-block rounded-full bg-[#D7EFFF] px-2 py-1 text-[11px] font-bold text-[#33566F]">採用済み</span>}
+                              </a>
+                            ))}
+                          </td>
+                        )
+                      })}
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+          {(lastColumnPage > 0 || lastRowPage > 0) && (
+            <div className="flex flex-wrap items-center justify-between gap-2 p-3">
+              {lastColumnPage > 0 && <div className="flex items-center gap-2" aria-label="数量のページ">
+                <button type="button" className={control} disabled={cp === 0} onClick={() => setColumnPage(cp - 1)}>前の数量</button>
+                <span className="text-[11px]">{cp + 1} / {lastColumnPage + 1}</span>
+                <button type="button" className={control} disabled={cp === lastColumnPage} onClick={() => setColumnPage(cp + 1)}>次の数量</button>
+              </div>}
+              {lastRowPage > 0 && <div className="flex items-center gap-2" aria-label="仕様のページ">
+                <button type="button" className={control} disabled={rp === 0} onClick={() => setRowPage(rp - 1)}>前の仕様</button>
+                <span className="text-[11px]">{rp + 1} / {lastRowPage + 1}</span>
+                <button type="button" className={control} disabled={rp === lastRowPage} onClick={() => setRowPage(rp + 1)}>次の仕様</button>
+              </div>}
+            </div>
+          )}
+          <p className="px-4 py-3 text-[11px] text-[#84787D]">価格を押すと下の見積詳細へ移動します。複数の回答・版は別々に表示し、自動採用や合算はしません。</p>
+        </>
+      )}
+    </section>
   )
 }
 
@@ -318,7 +445,7 @@ function QuoteRow({ deal, q, index }: { deal: DealHead; q: BuilderQuote; index: 
   }
 
   return (
-    <tr data-quote-id={q.id} className={`grid grid-cols-2 md:table-row gap-y-2 p-3 md:p-0 border-b border-[#EFEFEA] last:border-b-0 ${approvedRow ? 'bg-[rgba(233,240,86,0.28)]' : index % 2 ? 'bg-[#FBFAF6]' : 'bg-white'}`}>
+    <tr id={`quote-row-${q.id}`} data-quote-id={q.id} className={`grid grid-cols-2 md:table-row gap-y-2 p-3 md:p-0 border-b border-[#EFEFEA] last:border-b-0 ${approvedRow ? 'bg-[rgba(233,240,86,0.28)]' : index % 2 ? 'bg-[#FBFAF6]' : 'bg-white'}`}>
       <td className="col-span-2 md:table-cell px-3 py-2 whitespace-nowrap">
         <span className="text-[10.5px] text-[#84787D] fc-num">v{q.version ?? '—'}</span>
         {q.factory_id && <span className="block text-[10px] text-[#84787D]">{q.factory?.factory_name || '工場回答'}</span>}
