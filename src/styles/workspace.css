@@ -751,3 +751,16 @@ body button[data-secondary=true] {background:white!important;color:var(--accent)
 .factory-credit {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
 .factory-credit dt {color:var(--muted);font-size:12px}
 .factory-credit dd {font-weight:600;font-size:14px}
+
+/* Phase 1: 既存業務導線を維持した横型案件一覧。 */
+.case-tools .case-group-toggle {border:var(--rule);border-radius:6px;flex:none;min-height:30px;padding:0 10px}
+.case-tools .case-group-toggle[aria-pressed=true] {background:var(--tint);color:var(--accent);font-weight:600}
+.phase1-case-table .case-customer-group {border-top:var(--rule);background:var(--work-bg);font-size:12px}
+.phase1-case-table .case-customer-group + .case-line {border-top:var(--rule)}
+.phase1-case-table .case-customer-group > div {display:flex;align-items:center;gap:10px;padding:4px 14px;min-height:36px}
+.phase1-case-table .case-customer-group strong {font-weight:600;overflow-wrap:anywhere}
+.phase1-case-table .case-customer-group small {color:var(--muted);flex:none}
+.phase1-case-table .case-customer-group a {display:inline-flex;align-items:center;gap:4px;margin-left:auto;color:var(--accent);font-weight:500;flex:none;padding:4px 6px;min-height:32px}
+.phase1-case-table .case-customer-group a:hover {background:var(--tint);border-radius:5px}
+.phase1-case-table .case-line .case-eta[data-risk=true] {color:var(--red);font-weight:600}
+@container(max-width:720px){.case-tools .case-group-toggle{min-height:40px}.phase1-case-table .case-customer-group>div{padding-inline:12px}.phase1-case-table .case-customer-group a{min-height:44px}.phase1-case-table .case-line>div:nth-child(5) small.case-eta{display:block}}
