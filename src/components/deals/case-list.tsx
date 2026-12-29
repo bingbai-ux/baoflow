@@ -164,7 +164,7 @@ export function CaseList({ rows, selfId, today, home = false, children }: {
       <select name="sort" disabled={controlsBusy} aria-label="並び順" value={sort} onChange={e => update({sort:e.target.value})}>
         {sorts.map(([key,label,description]) => <option key={key} value={key} title={description}>{label}</option>)}
       </select>
-      <select name="group" disabled={controlsBusy} aria-label="案件のグループ化" value={grouped ? 'client' : 'none'} onChange={e => update({group:e.target.value})}><option value="none">グループなし</option><option value="client">取引先別</option></select>
+      <button type="button" className="case-group-toggle" disabled={controlsBusy} aria-pressed={grouped} onClick={() => update({group:grouped ? 'none' : 'client'})}>取引先別にまとめる</button>
     </form>
     <div className="case-table phase1-case-table" aria-busy={changing} role="table" aria-label="案件一覧">
       <div role="row" className="case-line case-columns">
