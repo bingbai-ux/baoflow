@@ -40,6 +40,11 @@ const GUIDE = [
 export type ProductSource = { mode: 'new' | 'copy' | 'edit'; sample?: boolean | null; food?: boolean | null }
 
 const QUICK_QUANTITIES = [500, 1000, 3000, 5000, 10000, 30000]
+const QUANTITY_PRESETS = [
+  { label: '小ロット比較', values: [500, 1000, 3000] },
+  { label: '標準比較', values: [5000, 10000, 20000] },
+  { label: '量産比較', values: [10000, 30000, 50000] },
+] as const
 const WHEEL_QUANTITIES = [100, 200, 300, 500, 800, 1000, 1500, 2000, 3000, 5000, 8000, 10000, 15000, 20000, 30000, 50000, 80000, 100000, 200000, 300000, 500000, 1000000]
 const CAPACITIES = ['100g', '200g', '250g', '500g', '1kg', '2kg', '5kg']
 const fmt = (n: number) => n.toLocaleString('ja-JP')
@@ -289,6 +294,16 @@ export function ProductForm({ dealId, productId, initial, source, catalog, optio
         {(part === 1 || all) && <>
         <Section n={4} title="数量" hint="個・必須・複数選択可">
           <p className="prod-note">数量別に見積を比較します。承認時に商品ごとに1つ選びます。合算されず、この登録だけで発注されることもありません。</p>
+          <div role="group" aria-label="数量比較セット" className="flex flex-wrap gap-2 mb-2">
+            {QUANTITY_PRESETS.map(preset => {
+              const added = preset.values.every(q => f.quantities.includes(q))
+              return <button key={preset.label} type="button" disabled={added || pending}
+                className={chipOff + ' disabled:opacity-50'} title={preset.values.map(fmt).join(' / ')}
+                onClick={() => set('quantities', [...new Set([...f.quantities, ...preset.values])].sort((a,b) => a-b))}>
+                {added ? '✓ ' : '＋ '}{preset.label} ({preset.values.map(fmt).join(' / ')})
+              </button>
+            })}
+          </div>
           <div role="group" aria-label="よく使う数量" className="flex flex-wrap gap-2">
             {QUICK_QUANTITIES.map(q => { const on = f.quantities.includes(q); return <button key={q} type="button" aria-pressed={on} onClick={() => set('quantities', on ? f.quantities.filter(x => x !== q) : [...f.quantities, q].sort((a, b) => a - b))} className={(on ? chipOn : chipOff) + ' tabular-nums'}>{fmt(q)}</button> })}
             <button type="button" aria-expanded={wheel} onClick={() => setWheel(v => !v)} className={chipOff}>{wheel ? 'スロットを閉じる' : 'スロットで選ぶ'}</button>
