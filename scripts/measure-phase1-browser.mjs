@@ -167,7 +167,7 @@ async function benchmark({page,cohort,events,round,report,full}){
   return byKind
 }
 
-export async function measureBrowser({env,staff,buyer,actor,rounds,report,percentiles,mixed}){
+export async function measureBrowser({env,staff,buyer,actor,rounds,report,percentiles,mixed,portal}){
   const {url}=checkedTarget(env)
   if(url!=='http://127.0.0.1:56081'||env.NEXT_PUBLIC_APP_URL!==origin||existsSync('.next'))throw Error('Clean isolated build required')
   const pidEnv={...env,BAO_TEST_MIXED:mixed?'1':'0',NODE_OPTIONS:'--require='+JSON.stringify(resolve('scripts/measure-phase1-observe.cjs'))}
@@ -200,8 +200,8 @@ export async function measureBrowser({env,staff,buyer,actor,rounds,report,percen
     report('runtime',{chrome:browser.version(),node:process.versions.node,rounds})
     const zones=[['desktop',1366,860],['mobile',390,844]]
     const violations=[]
-    async function observe(context,cohort){
-      await context.addCookies([cookie(staff.session)])
+    async function observe(context,cohort,session=staff.session){
+      await context.addCookies([cookie(session)])
       const page=await context.newPage()
       page.setDefaultTimeout(20000)
       page.on('pageerror',()=>violations.push('browser error'))
@@ -214,6 +214,12 @@ export async function measureBrowser({env,staff,buyer,actor,rounds,report,percen
           downloadThroughput:10e6/8,uploadThroughput:3e6/8})
       }
       return page
+    }
+    if(portal){
+      const {measurePortal}=await import('./measure-phase1-portal.mjs')
+      await measurePortal({...portal,env,staff,buyer,origin,rounds,report,percentiles,browser,zones,observe,frame})
+      assert.deepEqual(violations,[])
+      return
     }
     for(const [cohort,width,height] of zones){
       const data=[]

@@ -11,11 +11,13 @@ import {inspectStack} from './run-local-supabase-e2e.mjs'
 import {checkedTarget} from './local-supabase-target.cjs'
 
 const flags=process.argv.slice(2)
-if(flags[0]!=='--isolated'||flags.slice(1).some(x=>!['--database-only','--smoke','--session-profile','--session-load','--job-recovery','--mixed-load','--query-profile'].includes(x))){
-  throw Error('Use --isolated [--database-only] [--smoke] [--session-load | --session-profile | --job-recovery | --mixed-load | --query-profile]. No target arguments are allowed.')
+if(flags[0]!=='--isolated'||flags.slice(1).some(x=>!['--database-only','--smoke','--session-profile','--session-load','--job-recovery','--mixed-load','--query-profile','--portal-load'].includes(x))){
+  throw Error('Use --isolated [--database-only] [--smoke] [--session-load | --session-profile | --job-recovery | --mixed-load | --query-profile | --portal-load]. No target arguments are allowed.')
 }
 const screens=!flags.includes('--database-only'),mixed=flags.includes('--mixed-load')
 if(mixed&&!screens)throw Error('The mixed workload needs the application server')
+const portal=flags.includes('--portal-load')
+if(portal&&(!screens||mixed))throw Error('The customer portal workload needs its own application server')
 const profile=flags.includes('--session-profile'),sessions=profile||flags.includes('--session-load'),jobs=flags.includes('--job-recovery')
 const queryProfile=flags.includes('--query-profile')
 if(queryProfile&&(screens||sessions||jobs))throw Error('Run --query-profile with --database-only')
@@ -185,7 +187,7 @@ try{
   }
   if(screens){
     const {measureBrowser}=await import('./measure-phase1-browser.mjs')
-    await measureBrowser({env,staff,buyer,actor,rounds,report,percentiles,mixed:mixed?{cases,sql,ok}:null})
+    await measureBrowser({env,staff,buyer,actor,rounds,report,percentiles,portal:portal?{sql,firstClient}:null,mixed:mixed?{cases,sql,ok}:null})
   }
 }finally{
   stack.close()
