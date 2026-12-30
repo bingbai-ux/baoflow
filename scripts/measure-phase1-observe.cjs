@@ -27,6 +27,8 @@ const {monitorEventLoopDelay}=require('node:perf_hooks')
 const {subscribe}=require('node:diagnostics_channel')
 const starts=new WeakMap()
 const lag=monitorEventLoopDelay({resolution:10})
+const knownCodes=new Set(['ECONNRESET','EPIPE','UND_ERR_SOCKET','UND_ERR_CONNECT_TIMEOUT','UND_ERR_HEADERS_TIMEOUT',
+  'ETIMEDOUT','ECONNREFUSED','ENOBUFS','EADDRNOTAVAIL','EMFILE','ABORT_ERR','UND_ERR_ABORTED'])
 let times={},failures={},previous=performance.eventLoopUtilization()
 if(process.send&&process.env.BAO_TEST_MIXED==='1'){
   lag.enable()
@@ -42,10 +44,13 @@ if(process.send&&process.env.BAO_TEST_MIXED==='1'){
     starts.delete(request)
     const {group,at}=mark
     ;(times[group]??=[]).push(performance.now()-at)
-    if(failed)failures[group]=(failures[group]??0)+1
+    if(failed){
+      const reasons=(failures[group]??={})
+      reasons[failed]=(reasons[failed]??0)+1
+    }
   }
-  subscribe('undici:request:headers',({request,response})=>finish(request,response.statusCode>=400))
-  subscribe('undici:request:error',({request})=>finish(request,true))
+  subscribe('undici:request:headers',({request,response})=>finish(request,response.statusCode>=400?String(response.statusCode):null))
+  subscribe('undici:request:error',({request,error})=>finish(request,knownCodes.has(error?.code)?error.code:'transport'))
 }
 
 // Only aggregate resource use of our own local app server. This hook is
@@ -60,7 +65,8 @@ if(process.send)process.on('message',message=>{
   const transport={}
   for(const [group,durations] of Object.entries(times)){
     durations.sort((a,b)=>a-b)
-    transport[group]={count:durations.length,failed:failures[group]||0,
+    transport[group]={count:durations.length,failed:Object.values(failures[group]??{}).reduce((n,k)=>n+k,0),
+      reasons:failures[group]??{},
       p95:Math.round(durations[Math.ceil(durations.length*0.95)-1]*10)/10}
   }
   times={};failures={}

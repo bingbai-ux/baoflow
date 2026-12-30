@@ -11,6 +11,17 @@ const pad = n => String(n).padStart(2,'0')
 const kinds=['sales','client','factory','client','carrier','client','warehouse','client','client','client']
 const paths={client:'/portal?tab=deals',factory:'/factory',carrier:'/logistics/shipments',warehouse:'/logistics'}
 const sample=(xs,percentiles)=>xs.length?percentiles(xs):null
+function failureCode(response,origin){
+  const status=String(response.status)
+  if(response.status<300||response.status>=400)return status
+  try{
+    const to=new URL(response.headers.get('location')||'/',origin)
+    if(to.origin!==origin)return status+'_unexpected'
+    if(['/login','/portal/login','/factory/login','/logistics/login'].includes(to.pathname))return status+'_login'
+    if(['/','/portal','/factory','/logistics'].includes(to.pathname))return status+'_home'
+  }catch{return status+'_malformed'}
+  return status+'_other'
+}
 
 // Check server-rendered content and serialized client props. Never record raw
 // responses, headers, auth data, identifiers or rows in the measurement log.
@@ -153,7 +164,7 @@ export async function measureMixed({env,origin,actor,cookie,cases,sql,ok,events,
         outside.push(performance.now()-sent)
         times.push(elapsed)
         ;(byRole[u.role]??=[]).push(elapsed)
-        if(response.status!==200){add(errors,String(response.status));return}
+        if(response.status!==200){add(errors,failureCode(response,origin));return}
         sizes.push(Buffer.byteLength(html)/1024)
         for(const key of validate(html,u)){
           add(checks,key)
@@ -211,6 +222,14 @@ export async function measureMixed({env,origin,actor,cookie,cases,sql,ok,events,
     }
     if(!failures.length)for(const size of sizes)if(!await stage('burst',size,0))break
     if(!failures.length)await stage('repeat',count,0)
+    // 100 separate logins, 5 and 10 concurrent pages each, no extra users.
+    // Expose failures cheaply before a full run with 1,000 distinct logins.
+    if(smoke&&!failures.length){
+      for(const n of [500,1000]){
+        if(!await stage('multiTabLimited',n,0,32))break
+        if(!await stage('multiTab',n,0))break
+      }
+    }
   }
   await stage('recovery',10,0)
   // Keep this out of the timed page trials. Use each account's own local
