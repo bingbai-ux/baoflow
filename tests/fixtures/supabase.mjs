@@ -106,20 +106,28 @@ const server=http.createServer(async(req,res)=>{
     return send({id,role,label:['factory','logistics'].includes(role)?display_name||email:null,
       factoryId:role==='factory'?factory_id??null:null})
   }
+   // Same precedence as bao_handoffs.arrival for the original receipt flow.
+   const confirmedArrival=id=>(db.factory_purchase_orders??[]).some(o=>o.deal_id===id&&o.status==='ordered')?null:
+     (db.deal_receipts??[]).filter(r=>r.deal_id===id&&r.status==='received').map(r=>r.arrived_on).sort().at(-1)??null
+   const summary=id=>({desiredOn:db.deals.find(d=>d.id===id)?.desired_delivery_date??null,firstForecastOn:null,originalOn:null,agreedOn:null,etaOn:null,etaFrom:null,actualOn:confirmedArrival(id),proposedOn:null,updatedAt:null,nextUpdateAt:null,risk:false,openCount:0,next:null,planCount:0,receivedCount:0,partial:false})
   if(table==='phase1_customer_workspace'){
     const profile=db.profiles[0],company_id=profile.client_id
     if(profile.role!=='client')return send({message:'PORTAL_DENIED'},403)
     const mine=r=>r.client_id===company_id
     const customer=db.clients.find(r=>r.id===company_id)
+    const deals=customer?db.deals.filter(d=>mine(d)&&!d.archived_at):[]
+    const inline=input.p_dates===true&&deals.length<=200
     const rows=[{id:'account',company_id,section:'account',ordinal:0,
-      payload:{id:profile.id,label:profile.display_name,company:customer?.short_name||customer?.company_name||null}}]
+      payload:{id:profile.id,profileId:profile.id,role:profile.role,label:profile.display_name,
+        company:customer?.short_name||customer?.company_name||null,dateMode:inline?'inline':'separate',
+        dates:inline?Object.fromEntries(deals.map(d=>[d.id,summary(d.id)])):{}}}]
     const add=(section,values)=>values.forEach((payload,i)=>rows.push({id:section+':'+payload.id,company_id,section,ordinal:i+1,payload}))
     if(customer){
       const stock=(db.inventory_items||[]).filter(mine)
       const item=x=>stock.find(i=>i.id===x.item_id)
       add('arrival',(db.inbound_shipments||[]).filter(s=>mine(s)&&s.status==='in_transit').map(s=>({...s,
         lines:(db.inbound_shipment_items||[]).filter(l=>l.shipment_id===s.id)})))
-      add('deal',db.deals.filter(d=>mine(d)&&!d.archived_at))
+      add('deal',deals)
       add('request',(db.shipment_requests||[]).filter(mine).map(r=>({...r,items:(db.shipment_request_items||[])
         .filter(l=>l.request_id===r.id&&item(l)).map(l=>({...l,item:item(l)}))})))
       add('sent',(db.inventory_transactions||[]).filter(t=>t.tx_type==='outbound'&&item(t)).map(t=>({...t,item:item(t)})))
@@ -176,10 +184,6 @@ const server=http.createServer(async(req,res)=>{
    send(rows.slice(offset,offset+limit).map(f=>({marks:{},...f})));return
   }
   if(table==='phase1_handoff_summaries'||table==='phase1_customer_dates'||table==='phase1_handoff_details'){
-   // Same precedence as bao_handoffs.arrival for the original receipt flow.
-   const confirmedArrival=id=>(db.factory_purchase_orders??[]).some(o=>o.deal_id===id&&o.status==='ordered')?null:
-     (db.deal_receipts??[]).filter(r=>r.deal_id===id&&r.status==='received').map(r=>r.arrived_on).sort().at(-1)??null
-   const summary=id=>({desiredOn:db.deals.find(d=>d.id===id)?.desired_delivery_date??null,firstForecastOn:null,originalOn:null,agreedOn:null,etaOn:null,etaFrom:null,actualOn:confirmedArrival(id),proposedOn:null,updatedAt:null,nextUpdateAt:null,risk:false,openCount:0,next:null,planCount:0,receivedCount:0,partial:false})
    if(table==='phase1_handoff_details'){
     send({audience:input.p_audience,dateId:null,moreDates:false,readonly:false,dates:[],tasks:[],recent:[],staff:[],scopes:[],notices:[],summary:summary(input.p_deal_id)})
    }else send(Object.fromEntries(input.p_deal_ids.map(id=>[id,summary(id)])))

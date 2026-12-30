@@ -35,6 +35,10 @@ function validate(text,user){
   const cases=seen(/PAPER-\d{3}\b/g)
   if(cases.some(code=>!expected.includes(code)))checks.push('foreignCase')
   if(cases.length<expected.length)checks.push('missingCase')
+  // Even when inventory is the visible tab, all five verified customer
+  // calendars are present in the server payload. Count them, not just cards.
+  if(role==='client'&&((text.match(/firstForecastOn/g)||[]).length!==expected.length||
+     text.includes('一部の納期・引き継ぎを取得できません')||text.includes('日程を読み込めない案件')))checks.push('calendar')
   const inventory=seen(/STOCK-PROBE-\d{2}\b/g)
   const factories=seen(/MAKER-PROBE-\d{2}\b/g)
   if(inventory.some(item=>!['client','warehouse'].includes(role)||item!==`STOCK-PROBE-${company}`))
@@ -191,10 +195,11 @@ export async function measureMixed({env,origin,actor,cookie,cases,sql,ok,events,
     // A hidden tab may still render a valid shell if its date read was
     // rejected before any HTTP call. Check the actual read count as well.
     const expected=role=>Array.from({length:size},(_,i)=>users[i%users.length]).filter(u=>u.role===role).length
-    for(const [api,role] of [['phase1_handoff_summaries','sales'],['phase1_customer_dates','client']]){
+    for(const [api,role] of [['phase1_handoff_summaries','sales'],['phase1_customer_workspace','client']]){
       const missing=expected(role)-(rest[api]?.length??0)
       if(missing)checks[api+'_difference']=missing
     }
+    if(rest.phase1_customer_dates?.length)checks.unexpectedCalendarRead=rest.phase1_customer_dates.length
     const restErrors=calls.filter(e=>!e.status||e.status>=400)
     const breakdown={}
     for(const e of restErrors)add(breakdown,e.category+'_'+e.status)

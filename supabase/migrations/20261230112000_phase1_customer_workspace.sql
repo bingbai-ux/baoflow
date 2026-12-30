@@ -1,25 +1,49 @@
 -- One request for the initial customer view, still subject to every RLS
 -- policy. No customer/actor arguments, privileged session, or shared cache.
 -- A row per visible entity lets PostgREST count and page large accounts.
-create function public.phase1_customer_workspace()
+create function public.phase1_customer_workspace(p_dates boolean default false)
 returns table(id text,company_id uuid,section text,ordinal bigint,payload jsonb)
 language plpgsql stable security invoker set search_path='' as $$
 declare
-  actor uuid:=auth.uid(); company uuid; actor_label text; company_label text;
+  actor uuid:=auth.uid(); profile_id uuid; profile_role text;
+  company uuid; actor_label text; company_label text;
+  cases jsonb:='[]'; dates jsonb:='{}'; mode text:='separate';
 begin
-  select p.client_id,coalesce(nullif(p.display_name,''),p.email)
-    into company,actor_label from public.profiles p where p.id=actor and p.role::text='client';
+  -- Check the live role and the verified principal in this same snapshot.
+  -- The protected route still requires the middleware Auth check.
+  select p.id,p.role::text,p.client_id,coalesce(nullif(p.display_name,''),p.email)
+    into profile_id,profile_role,company,actor_label from public.profiles p where p.id=actor and p.role::text='client';
   if not found then raise exception 'PORTAL_DENIED'; end if;
   if company is not null then
     select coalesce(nullif(c.short_name,''),c.company_name) into company_label from public.clients c where c.id=company;
     if not found then raise exception 'PORTAL_COMPANY_UNAVAILABLE'; end if;
+    cases:=public.portal_my_deals();
+    if cases is null or jsonb_typeof(cases)<>'array' then raise exception 'PORTAL_CASES_UNAVAILABLE'; end if;
+  end if;
+  -- Only the first page needs the calendar. Respect the existing 200-ID
+  -- boundary. Large accounts retain the bounded, independently checked RPC.
+  if p_dates and jsonb_array_length(cases)<=200 then
+    mode:='inline';
+    if jsonb_array_length(cases)>0 then
+      begin
+        dates:=public.phase1_customer_dates(array(
+          select (d.v->>'id')::uuid from jsonb_array_elements(cases) d(v)
+        ));
+      exception
+        when insufficient_privilege or invalid_authorization_specification or raise_exception then raise;
+        when others then
+          -- Never convert a failed calendar into an empty successful one.
+          mode:='unavailable'; dates:=null;
+      end;
+    end if;
   end if;
   return query select 'account'::text,company,'account'::text,0::bigint,
-    jsonb_build_object('id',actor,'label',actor_label,'company',company_label);
+    jsonb_build_object('id',actor,'profileId',profile_id,'role',profile_role,'label',actor_label,'company',company_label,
+      'dateMode',mode,'dates',dates);
   if company is null then return; end if;
   return query
     select 'deal:'||(d.v->>'id'),company,'deal'::text,d.n,d.v
-      from jsonb_array_elements(public.portal_my_deals()) with ordinality d(v,n)
+      from jsonb_array_elements(cases) with ordinality d(v,n)
     union all
     select 'stock:'||i.id,company,'stock',row_number() over(order by i.updated_at desc,i.id),
       jsonb_build_object('id',i.id,'item_name',i.item_name,'item_code',i.item_code,'unit',i.unit,
@@ -49,5 +73,5 @@ begin
       from public.inventory_transactions t join public.inventory_items i on i.id=t.item_id and i.client_id=company
       where t.tx_type='outbound';
 end $$;
-revoke all on function public.phase1_customer_workspace() from public,anon,authenticated;
-grant execute on function public.phase1_customer_workspace() to authenticated;
+revoke all on function public.phase1_customer_workspace(boolean) from public,anon,authenticated;
+grant execute on function public.phase1_customer_workspace(boolean) to authenticated;

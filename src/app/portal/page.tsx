@@ -1,4 +1,3 @@
-import {pageActor} from '@/lib/supabase/page-actor'
 import { customerWorkspace } from '@/lib/portal/customer-workspace'
 // Sprint 12: クライアントポータル本実装。
 // 自社在庫のリアルタイム閲覧 / 発注 (出荷依頼) / 発注履歴 / 入庫予定 / 発送履歴。
@@ -8,13 +7,10 @@ import { createClient } from '@/lib/supabase/server'
 import { PortalShell } from '@/components/external/portal-shell'
 import { ClientPortal } from '@/components/portal/client-portal'
 import { todayInJapan } from '@/lib/process/stages'
-import { loadCustomerDateSummaries } from '@/lib/handoffs/load'
 
 export default async function PortalHome() {
   const supabase = await createClient()
-  const user=await pageActor(supabase,'client')
-
-  const {userLabel,company,deals,items,inbound,requests,outbound}=await customerWorkspace(supabase,user.id)
+  const {userLabel,company,deals,items,inbound,requests,outbound,dates}=await customerWorkspace(supabase)
   const shell = {
     title: 'お客様ページ',
     loginPath: '/portal/login',
@@ -35,7 +31,6 @@ export default async function PortalHome() {
     )
   }
 
-  const dates=await loadCustomerDateSummaries(supabase,deals.map(d=>d.id))
   return (
     <PortalShell {...shell} wide>
       <ClientPortal clientName={company} items={items} requests={requests} today={todayInJapan()}

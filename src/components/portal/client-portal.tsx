@@ -4,7 +4,7 @@ import Link from 'next/link'
 // Sprint 12: クライアントポータル。
 // 自社の在庫をリアルタイム閲覧 / 発注 (出荷依頼) / 出荷依頼履歴 / 入庫予定 / 発送履歴。
 
-import { useEffect, useMemo, useState, useTransition } from 'react'
+import { useEffect, useMemo, useRef, useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
 import { SectionNavigation, useSectionNavigation } from '@/components/ui/section-navigation'
 import { createShipmentRequest } from '@/lib/actions/shipment-requests'
@@ -41,7 +41,24 @@ export function ClientPortal({ clientName, items, requests, inbound, outbound, d
   const [startOrder, setStartOrder] = useState<string | null>(null)
   const [tab, setTab] = useSectionNavigation<Tab>(['stock', 'order', 'history', 'shipping', 'deals'], 'stock')
 
-  const awaiting = deals.filter(d=>dates.rows[d.id]?.proposedOn).length
+  const offers=deals.filter(d=>dates.rows[d.id]?.proposedOn)
+  const awaiting=offers.length
+  const offer=awaiting===1&&!dates.error?offers[0]:null
+  const stockHint=dates.error?'日程を読み込めない案件があります。':offer?
+    `「${offer.deal_name||offer.deal_code}」に納品日の提案が届いています。ご回答をお願いします。`:
+    awaiting?'回答待ちの納品日があります。案件ごとに内容をご確認ください。':
+    !items.length&&deals.length?'案件の進み具合と到着見込みをご確認いただけます。':'倉庫にお預かりしている商品です。'
+  const jump=useRef<string|null>(null)
+  useEffect(()=>{
+    if(!jump.current||tab!=='deals')return
+    const item=document.getElementById(jump.current)
+    jump.current=null
+    if(item instanceof HTMLDetailsElement){
+      item.open=true
+      item.querySelector('summary')?.focus({preventScroll:true})
+      item.scrollIntoView({block:'center'})
+    }else item?.focus()
+  },[tab])
   const TABS: Array<{ id: Tab; label: string }> = [
     { id: 'stock', label: `在庫 (${items.length})` },
     { id: 'order', label: '出荷を依頼' },
@@ -54,8 +71,8 @@ export function ClientPortal({ clientName, items, requests, inbound, outbound, d
     <div className="space-y-4">
       <div>
         <h1 className="font-display text-[20px] font-bold">{clientName} さま</h1>
-        <p className="text-[12px] text-[#84787D] mt-0.5">
-          {tab === 'order' ? '商品ごとの出荷数とお届け先を入力してください。' : tab === 'stock' ? '倉庫にお預かりしている商品です。' : tab === 'deals' ? '日程を開いて、到着見込みや納品日の提案をご確認ください。'
+        <p className="text-[13px] text-[var(--muted)] mt-1 [overflow-wrap:anywhere]">
+          {tab === 'order' ? '商品ごとの出荷数とお届け先を入力してください。' : tab === 'stock' ? stockHint : tab === 'deals' ? (awaiting?'提案に合意するか、再調整を依頼してください。':'日程を開いて、到着見込みや納品日の履歴をご確認ください。')
             : tab === 'history' ? '依頼ごとの承認と出荷の状況を確認できます。' : '発送済みの便を選び、数量と追跡番号を確認します。'}
           {tab === 'stock' && inbound.length > 0 && (
             <span className="inline-block ml-2 rounded-full bg-[#D7EFFF] text-[#33566F] text-[10.5px] font-bold px-2 py-[2px]">
@@ -65,6 +82,14 @@ export function ClientPortal({ clientName, items, requests, inbound, outbound, d
         </p>
       </div>
 
+      {tab==='stock'&&(awaiting>0||dates.error||(!items.length&&deals.length>0))&&
+        <button type="button" className="work-primary" onClick={()=>{
+          jump.current=dates.error?'retry-customer-dates':awaiting===1?'delivery-'+offers[0].id:'customer-deals'
+          setTab('deals')
+        }}>
+          {dates.error?'案件を開いて日程を再確認':awaiting?
+            `納品日の提案を確認する（${awaiting}件）`:'案件の進捗を確認する'}
+        </button>}
       <SectionNavigation label="お客様の表示" items={TABS} value={tab} onChange={setTab} />
 
       {tab === 'stock' && <StockTab today={today} items={items} inbound={inbound} request={id => {setStartOrder(id);setTab('order')}} />}
@@ -112,11 +137,11 @@ function DealsTab({ deals, dates, inbound, today }: Pick<Props,'deals'|'dates'|'
   const ordered = [...deals].sort((a,b)=>Number(!!dates.rows[b.id]?.proposedOn)-Number(!!dates.rows[a.id]?.proposedOn))
   return <>
     {dates.error && <div role="alert">一部の日程を取得できませんでした。
-      <button className="min-h-11 underline" type="button" disabled={refreshing} onClick={()=>refresh(()=>router.refresh())}>
+      <button id="retry-customer-dates" className="min-h-11 underline" type="button" disabled={refreshing} onClick={()=>refresh(()=>router.refresh())}>
         {refreshing ? '読み込み中…' : '日程を再取得'}
       </button>
     </div>}
-    <ul className="space-y-3" aria-label="案件の進捗">
+    <ul id="customer-deals" tabIndex={-1} className="space-y-3" aria-label="案件の進捗">
     {ordered.map(d => {
       const status = d.simple_status as SimpleStatus
       const index = SIMPLE_STATUS_ORDER.indexOf(status)

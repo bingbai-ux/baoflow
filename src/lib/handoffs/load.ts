@@ -72,6 +72,20 @@ export function loadHandoffSummaries(db: Pick<Database, 'rpc'>, ids: readonly st
   return summaries(db,ids,false)
 }
 
+// The initial portal joins the same customer projection into the first
+// page. Keep the allowlist and missing-data behavior of the paged API.
+export function customerCalendar(ids:readonly string[],raw:unknown) {
+  const rows:Record<string,HandoffSummary>={}
+  if(raw && typeof raw==='object'&&!Array.isArray(raw)){
+    for(const id of ids){
+      if(!handoffId.test(id))continue
+      const value=(raw as Record<string,unknown>)[id.toLowerCase()]
+      if(isSummary(value)&&!hasStaffFields(value))rows[id]=publicDates(value)
+    }
+  }
+  return {rows,error:Object.keys(rows).length===ids.length?null:summaryError}
+}
+
 export function loadCustomerDateSummaries(db: Pick<Database, 'rpc'>, ids: readonly string[]) {
   return summaries(db,ids,true)
 }
@@ -90,10 +104,10 @@ async function summaries(db: Pick<Database, 'rpc'>, ids: readonly string[], cust
         return typeof read.abortSignal==='function' ? read.abortSignal(AbortSignal.timeout(8000)) : read
       })
       if (error || !data) break
-      for (const id of page) {
+      if(customer) Object.assign(rows,customerCalendar(page,data).rows)
+      else for (const id of page) {
         const row: unknown = data[id.toLowerCase()]
-        if (!isSummary(row) || (customer && hasStaffFields(row))) continue
-        rows[id] = customer ? publicDates(row) : row
+        if (isSummary(row)) rows[id]=row
       }
     } catch (error) {
       if (error instanceof HandoffReadBusy) return { rows, error:error.message }

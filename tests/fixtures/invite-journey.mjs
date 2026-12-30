@@ -124,7 +124,7 @@ http.createServer(async(req,res)=>{
    send(await runAs(id,async tx=>(await tx.query('select phase1_page_actor() actor')).rows[0].actor));return
   }
   if(path==='/rest/v1/rpc/phase1_customer_workspace'){
-   const rows=await runAs(id,async tx=>(await tx.query('select * from phase1_customer_workspace() order by section,ordinal,id')).rows)
+   const rows=await runAs(id,async tx=>(await tx.query('select * from phase1_customer_workspace($1) order by section,ordinal,id',[input.p_dates===true])).rows)
    const from=Number(url.searchParams.get('offset')||0)
    const page=rows.slice(from,from+Number(url.searchParams.get('limit')||rows.length))
    res.setHeader('content-range',page.length?`${from}-${from+page.length-1}/${rows.length}`:`*/${rows.length}`)

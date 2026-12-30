@@ -36,7 +36,7 @@ http.createServer(async (req, res) => {
   }
   if (path === '/rest/v1/rpc/phase1_customer_workspace') {
     res.setHeader('content-range','0-0/1')
-    send([{id:'account',section:'account',ordinal:0,company_id:null,payload:{id,label:'Synthetic invite user',company:null}}]);return
+    send([{id:'account',section:'account',ordinal:0,company_id:null,payload:{id,profileId:id,role:'client',label:'Synthetic invite user',company:null,dateMode:'inline',dates:{}}}]);return
   }
   if (path === '/rest/v1/profiles') {
     const profile = { ...user, display_name: 'Synthetic invite user', role: 'client', client_id: null }

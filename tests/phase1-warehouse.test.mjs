@@ -233,6 +233,14 @@ test('customer workspace · live RLS and account scope, no other stock, addresse
       ('${product}','outbound',-1,'${sales}'),('${otherProduct}','outbound',-1,'${sales}');`)
   await db.exec(deals.slice(deals.indexOf('create or replace function public.portal_my_deals()'),
     deals.indexOf('grant execute on function public.portal_my_deals() to authenticated;')+'grant execute on function public.portal_my_deals() to authenticated;'.length))
+  // Isolate workspace scoping from the independently tested handoff SQL.
+  await db.exec(`create function phase1_customer_dates(ids uuid[]) returns jsonb language plpgsql stable as $$
+    begin
+      if cardinality(ids)>200 then raise exception 'too many';end if;
+      if current_setting('test.fail_calendar',true)='data' then raise data_exception; end if;
+      if current_setting('test.fail_calendar',true)='role' then raise insufficient_privilege; end if;
+      return (select jsonb_object_agg(id::text,jsonb_build_object('agreedOn','2027-01-20')) from unnest(ids) d(id));
+    end $$`)
   await db.exec(await migration('20261230112000_phase1_customer_workspace'))
   const load=()=>q(db,'select * from phase1_customer_workspace() order by section,ordinal,id')
   for(const user of [driver,operator,admin,sales,unassigned]){
@@ -248,6 +256,19 @@ test('customer workspace · live RLS and account scope, no other stock, addresse
   const by=section=>rows.find(r=>r.section===section).payload
   assert.equal(by('request').items[0].item.item_name,'紙カップ')
   assert.equal(by('deal').deal_code,'OWN')
+  const header=async()=>(await q(db,"select payload from phase1_customer_workspace(true) where section='account'"))[0].payload
+  assert.deepEqual(by('account').dates,{})
+  assert.deepEqual(await header(),{...by('account'),profileId:customer,role:'client',dateMode:'inline',
+    dates:{[by('deal').id]:{agreedOn:'2027-01-20'}}})
+  await db.exec("set test.fail_calendar='data'")
+  assert.deepEqual(await header(),{...by('account'),dates:null,dateMode:'unavailable'})
+  await db.exec("set test.fail_calendar='role'")
+  await assert.rejects(header(),/insufficient_privilege|insufficient privilege/)
+  await db.exec(`reset test.fail_calendar; reset role;
+    insert into public.deals(id,client_id,deal_code,simple_status)
+      select gen_random_uuid(),'${client}','more-'||n,'quoting' from generate_series(1,200) n`)
+  await login(db,customer)
+  assert.deepEqual(await header(),by('account'))
   assert.equal(by('stock').quantity_on_hand,99)
   assert.equal(by('sent').quantity_delta,-1)
   assert.equal(by('arrival').lines[0].expected_quantity,30)

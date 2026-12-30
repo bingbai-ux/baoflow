@@ -26,14 +26,14 @@ test('handoffs · date version, identity, partial retry, parallel work and custo
   const company = uuid(), foreign = uuid(), deal = uuid(), other = uuid(), product = uuid()
   const sessions = new Map<string,Session>()
   await checked(admin.from('clients').insert([
-    {id:company,company_name:'Synthetic dates customer'}, {id:foreign,company_name:'Synthetic unrelated customer'},
+    {id:company,company_name:'カフェあおぞら（検証用）'}, {id:foreign,company_name:'Synthetic unrelated customer'},
   ]))
   async function account(name: string, role: string, clientId: string | null) {
     const email = `dates-${name}-${uuid()}@example.test`, password = uuid() + uuid()
     const created = await admin.auth.admin.createUser({email,password,email_confirm:true})
     if (created.error || !created.data.user) throw Error('Synthetic account creation failed')
     const id = created.data.user.id
-    await checked(admin.from('profiles').update({role,display_name:'Synthetic '+name,client_id:clientId}).eq('id',id))
+    await checked(admin.from('profiles').update({role,display_name:name==='customer'?'購買担当（検証用）':'Synthetic '+name,client_id:clientId}).eq('id',id))
     const db = anonymous()
     const login = await db.auth.signInWithPassword({email,password})
     if (login.error || !login.data.session) throw Error('Synthetic session creation failed')
@@ -46,7 +46,7 @@ test('handoffs · date version, identity, partial retry, parallel work and custo
   const wrongRole = await account('unassigned','logistics',null)
   const ownerId = sessions.get('sales')!.user.id
   await checked(admin.from('deals').insert([deal,other].map((id,i) => ({
-    id,deal_code:'ETA-'+id.slice(0,8),deal_name:'Synthetic delivery '+i,client_id:i ? foreign : company,
+    id,deal_code:'ETA-'+id.slice(0,8),deal_name:i?'Synthetic unrelated':'テイクアウト用 紙カップ 12oz',client_id:i ? foreign : company,
     sales_user_id:ownerId,desired_delivery_date:day(8),waiting_on:'us',
   }))))
   await checked(admin.from('deal_products').insert({id:product,deal_id:deal,product_no:1,description:'Synthetic cup'}))
@@ -179,11 +179,19 @@ test('handoffs · date version, identity, partial retry, parallel work and custo
   const login = localRole(page,sessions)
   await login('customer')
   await page.setViewportSize({width:390,height:844})
-  await page.goto('/portal?tab=deals')
+  await page.goto('/portal')
+  const offer=page.getByRole('button',{name:'納品日の提案を確認する（1件）'})
+  await expect(offer).toBeVisible()
+  await expect(page.getByText(/紙カップ 12oz.*提案が届いています/)).toBeVisible()
+  await expect(offer).toBeInViewport({ratio:1})
+  await page.screenshot({path:testInfo.outputPath('customer-proposal.png'),animations:'disabled'})
+  await offer.press('Enter')
+  await expect(page).toHaveURL(/\/portal\?tab=deals/)
   const panel = page.locator('#delivery-'+deal)
   await expect(panel).toBeVisible({timeout:30000})
   await expect(panel.locator(':scope > summary')).toContainText('要回答')
-  await panel.locator(':scope > summary').press('Enter')
+  await expect(panel.locator(':scope > summary')).toBeFocused()
+  await expect(panel).toHaveAttribute('open','')
   const answer = panel.getByRole('button',{name:'納品日に合意する'})
   await expect(answer).toBeVisible({timeout:20000})
   const card=panel.locator('..')

@@ -1,3 +1,4 @@
+import { customerCalendar, handoffId, loadCustomerDateSummaries } from '../handoffs/load'
 import { readPages } from '../supabase/read-pages'
 import type { createClient } from '../supabase/server'
 import type { PortalDeal } from '../actions/portal-data'
@@ -13,7 +14,8 @@ export type CustomerRequest = Pick<ShipmentRequestRow,'id'|'request_no'|'destina
 export type CustomerInbound = Pick<InboundShipmentRow,'id'|'deal_id'|'shipment_no'|'tracking_number'|'eta_date'> & {
   lines:Pick<InboundShipmentRow['lines'][number],'item_name'|'expected_quantity'>[]
 }
-type Account = {id:string; label:string|null; company:string|null}
+type Account = {id:string; profileId:string; role:string; label:string|null; company:string|null
+  dateMode:'inline'|'separate'|'unavailable';dates:unknown}
 type Entry =
   | {section:'account';payload:Account}
   | {section:'deal';payload:PortalDeal}
@@ -28,14 +30,15 @@ const invalid=()=>new Error('会社と入出庫の記録を照合できません
 
 // The RPC projects only customer-facing fields. Reconstruct the objects
 // explicitly before passing them to the browser, including nested lines.
-export async function customerWorkspace(db:Pick<Database,'rpc'>,actor:string) {
+export async function customerWorkspace(db:Pick<Database,'rpc'>) {
   const {rows,error}=await readPages<Row>(async (from,to)=>{
-    const page=await db.rpc('phase1_customer_workspace',{}, {count:'exact'})
+    const page=await db.rpc('phase1_customer_workspace',{p_dates:from===0}, {count:'exact'})
       .order('section').order('ordinal').order('id').range(from,to)
     return {data:Array.isArray(page.data)?page.data:null,count:page.count,error:page.error}
   })
   const head=rows[0]
-  if (error || head?.section!=='account' || head.id!=='account' || head.payload?.id!==actor ||
+  if (error || head?.section!=='account' || head.id!=='account' || !handoffId.test(head.payload?.id) ||
+      head.payload.profileId!==head.payload.id || head.payload.role!=='client' ||
       head.ordinal!==0 || (head.company_id===null ? rows.length!==1 : !head.company_id || !head.payload.company)) throw invalid()
 
   const deals:PortalDeal[]=[],items:CustomerStock[]=[],inbound:CustomerInbound[]=[]
@@ -82,5 +85,10 @@ export async function customerWorkspace(db:Pick<Database,'rpc'>,actor:string) {
       default:throw invalid()
     }
   }
-  return {userLabel:head.payload.label,company:head.payload.company,items,inbound,requests,outbound,deals}
+  const ids=deals.map(d=>d.id)
+  const {dateMode}=head.payload
+  if(!['inline','separate','unavailable'].includes(dateMode) || (dateMode==='separate')!==(ids.length>200))throw invalid()
+  const dates=dateMode==='separate'?await loadCustomerDateSummaries(db,ids):
+    customerCalendar(ids,dateMode==='inline'?head.payload.dates:null)
+  return {userLabel:head.payload.label,company:head.payload.company,items,inbound,requests,outbound,deals,dates}
 }
