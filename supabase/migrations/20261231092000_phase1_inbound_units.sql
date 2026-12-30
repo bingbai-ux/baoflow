@@ -17,25 +17,38 @@ declare item public.inventory_items; plan public.inbound_shipments; po jsonb; u 
 begin
   if tg_table_name='inventory_items' then
     if tg_op='INSERT' then
+      if auth.uid() is not null and (new.quantity_on_hand<>0 or coalesce(new.cartons_on_hand,0)<>0) then
+        raise exception '初期在庫は入出庫の記録から登録してください';
+      end if;
       new.cartons_verified:=null;
     else
-      if new.unit is distinct from old.unit and
-        (old.quantity_on_hand<>0
+      if (tg_op='DELETE' or new.unit is distinct from old.unit or new.client_id is distinct from old.client_id) and
+        (old.quantity_on_hand<>0 or coalesce(old.cartons_on_hand,0)<>0
           or exists(select 1 from public.inventory_transactions where item_id=old.id)
-          or exists(select 1 from public.inbound_shipment_items where item_id=old.id)) then
-        raise exception '入出庫に使った商品の単位は変更できません';
+          or exists(select 1 from public.inbound_shipment_items where item_id=old.id)
+          or exists(select 1 from public.shipment_request_items where item_id=old.id)) then
+        raise exception '入出庫の履歴がある商品の削除、取引先・単位の変更はできません';
       end if;
+      if tg_op='DELETE' then return old;end if;
       if pg_trigger_depth()<2 and (new.cartons_on_hand is distinct from old.cartons_on_hand
         or new.cartons_verified is distinct from old.cartons_verified or new.quantity_on_hand<>old.quantity_on_hand) then
+        -- Only the ledger trigger may change a signed-in user's balance.
+        -- Corrections are new positive/negative adjust entries, never edits.
+        if auth.uid() is not null then
+          raise exception '数量と箱数は入出庫から訂正し、履歴を残してください';
+        end if;
         new.cartons_verified:=false;
       end if;
     end if;
     return new;
   elsif tg_table_name='inventory_transactions' then
-    if tg_op='UPDATE' then
-      if row(new.item_id,new.quantity_unit,new.cartons_delta,new.quantity_delta) is distinct from
-         row(old.item_id,old.quantity_unit,old.cartons_delta,old.quantity_delta) then
-        raise exception '入出庫の数量と単位は書き換えられません';
+    if tg_op='DELETE' then
+      raise exception '入出庫の履歴は削除できません。訂正を追加してください';
+    elsif tg_op='UPDATE' then
+      if row(new.id,new.item_id,new.quantity_unit,new.cartons_delta,new.quantity_delta,new.tx_type,new.occurred_on,new.created_at) is distinct from
+         row(old.id,old.item_id,old.quantity_unit,old.cartons_delta,old.quantity_delta,old.tx_type,old.occurred_on,old.created_at)
+         or (pg_trigger_depth()<2 and new.created_by is distinct from old.created_by) then
+        raise exception '入出庫の数量・単位と記録は書き換えられません';
       end if;
     else
       select * into item from public.inventory_items where id=new.item_id for update;
@@ -88,9 +101,9 @@ begin
   return new;
 end $$;
 revoke all on function bao_stock.guard_units() from public,anon,authenticated;
-create trigger phase1_stock_unit_guard before insert or update of unit,cartons_verified,cartons_on_hand,quantity_on_hand
+create trigger phase1_stock_unit_guard before insert or delete or update of client_id,unit,cartons_verified,cartons_on_hand,quantity_on_hand
   on public.inventory_items for each row execute function bao_stock.guard_units();
-create trigger phase1_movement_unit_guard before insert or update of item_id,quantity_unit,quantity_delta,cartons_delta
+create trigger phase1_movement_unit_guard before insert or delete or update of id,item_id,quantity_unit,quantity_delta,cartons_delta,tx_type,occurred_on,created_at,created_by
   on public.inventory_transactions for each row execute function bao_stock.guard_units();
 create trigger phase1_inbound_unit_guard before insert or update of quantity_unit,item_id,received_quantity,received_cartons
   on public.inbound_shipment_items for each row execute function bao_stock.guard_units();

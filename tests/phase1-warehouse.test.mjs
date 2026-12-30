@@ -404,6 +404,24 @@ test('warehouse · typed inbound on the existing stock ledger',async t=>{
       assert.deepEqual(await balance(ack.item_id),{unit,quantity_on_hand:102,cartons_on_hand:actual+1,cartons_verified:false})
     }
   })
+  await t.test('correcting a recorded balance requires a new movement and preserves the original customer',async()=>{
+    await login(db,sales)
+    const [receipt]=await q(db,'select id,quantity_delta,tx_type from inventory_transactions where item_id=$1 order by created_at,id limit 1',[product])
+    const before=await balance(product)
+    await assert.rejects(q(db,'update inventory_items set quantity_on_hand=122 where id=$1',[product]),/入出庫/)
+    await assert.rejects(q(db,'update inventory_items set cartons_on_hand=8 where id=$1',[product]),/入出庫/)
+    await assert.rejects(q(db,'update inventory_items set client_id=$1 where id=$2',[other,product]),/取引先/)
+    await assert.rejects(q(db,'delete from inventory_transactions where id=$1',[receipt.id]),/入出庫/)
+    await assert.rejects(q(db,"update inventory_transactions set tx_type='adjust' where id=$1",[receipt.id]),/入出庫/)
+    await assert.rejects(q(db,'delete from inventory_items where id=$1',[product]),/入出庫/)
+    await assert.rejects(q(db,"insert into inventory_items(client_id,item_name,quantity_on_hand) values($1,'箱',4)",[client]),/入出庫/)
+    assert.deepEqual(await balance(product),before)
+    await q(db,"update inventory_items set location_note='通路2' where id=$1",[product])
+    await q(db,"select record_inventory_transaction_atomic($1)",[JSON.stringify({item_id:product,tx_type:'adjust',quantity:-1,note:'棚卸訂正'})])
+    assert.equal((await balance(product)).quantity_on_hand,before.quantity_on_hand-1)
+    assert.deepEqual(await q(db,'select id,quantity_delta,tx_type from inventory_transactions where id=$1',[receipt.id]),[receipt])
+    await login(db,admin)
+  })
   await t.test('manual stock, matching units, exact retries, distinct IDs and unconfirmed balances',async()=>{
     await login(db,sales)
     const created=(await q(db,'select create_inventory_item_atomic($1) result',[JSON.stringify({
