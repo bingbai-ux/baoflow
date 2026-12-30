@@ -6,7 +6,7 @@ import Link from 'next/link'
 // - 輸送中のものは「検収して入庫」: 予定数のまま OK / その場で修正して確定
 // - 新規作成: クライアント・輸送情報・明細 (既存在庫アイテム or 新規商品名)
 
-import { useState, useTransition } from 'react'
+import { useRef, useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
 import {
   createInboundShipment,
@@ -18,6 +18,8 @@ import type { InventoryItemRow } from '@/lib/actions/inventory'
 import { useUi } from '@/components/ui/ui-store'
 import { SearchField, matchesSearch } from '@/components/ui/search-field'
 import { formatDate } from '@/lib/utils/format'
+import { QUANTITY_UNITS } from '@/lib/process/package-spec'
+import { isInventoryInteger } from '@/lib/utils/inventory-validation'
 
 interface ClientOpt {
   id: string
@@ -41,6 +43,7 @@ const inputCls =
   'bg-[#EFEFEA] rounded-[12px] px-3 py-2 text-[12px] font-body text-[#351E28] border border-transparent outline-none focus:border-[#351E28] w-full'
 
 export function InboundSection({ shipments, clients, items, focus }: Props) {
+  const itemUnits = new Map(items.map(i => [i.id, i.unit]))
   const canAdd = !focus || (!focus.ordered && !focus.archived_at && !!focus.client_id && clients.some(c => c.id === focus.client_id))
   const [showNew, setShowNew] = useState(canAdd && !!focus?.openForm && !shipments.some(s => s.status !== 'cancelled'))
   const [search,setSearch] = useState('')
@@ -76,8 +79,9 @@ export function InboundSection({ shipments, clients, items, focus }: Props) {
       </div>
 
       {(shipments.length > 3 || !!search) && <SearchField label="追跡番号・取引先・商品を検索" value={search} onChange={setSearch} count={visible.length}/>}
-      {showNew && (
+      {showNew && canAdd && (
         <NewInboundForm
+          key={(focus?.id || '') + '/' + (focus?.client_id || '')}
           clients={clients}
           items={items}
           focus={focus}
@@ -91,7 +95,7 @@ export function InboundSection({ shipments, clients, items, focus }: Props) {
         </p>
       )}
       {inTransit.map((s) => (
-        <ShipmentCard key={s.id} shipment={s} />
+        <ShipmentCard key={s.id} shipment={s} itemUnits={itemUnits} />
       ))}
 
       {done.length > 0 && (
@@ -101,7 +105,7 @@ export function InboundSection({ shipments, clients, items, focus }: Props) {
           </summary>
           <div className="px-2 pb-2 space-y-2">
             {done.map((s) => (
-              <ShipmentCard key={s.id} shipment={s} />
+              <ShipmentCard key={s.id} shipment={s} itemUnits={itemUnits} />
             ))}
           </div>
         </details>
@@ -114,12 +118,16 @@ function trackingUrl(no: string) {
   return `https://t.17track.net/ja#nums=${encodeURIComponent(no)}`
 }
 
-function ShipmentCard({ shipment: s }: { shipment: InboundShipmentRow }) {
+function ShipmentCard({ shipment: s, itemUnits }: { shipment: InboundShipmentRow; itemUnits: Map<string, string> }) {
   const router = useRouter()
   const { toast } = useUi()
   const [pending, startTransition] = useTransition()
   const [receiving, setReceiving] = useState(false)
   const [qtys, setQtys] = useState<Record<string, string>>({})
+  const [cartons, setCartons] = useState<Record<string, string>>({})
+  const [units, setUnits] = useState<Record<string, string>>({})
+  const unitOf = (l: InboundShipmentRow['lines'][number]) =>
+    l.quantity_unit || (s.status === 'in_transit' && l.item_id ? itemUnits.get(l.item_id) : '') || units[l.id] || ''
   const [notice,setNotice] = useState('')
   const [confirmCancel,setConfirmCancel] = useState(false)
 
@@ -140,16 +148,24 @@ function ShipmentCard({ shipment: s }: { shipment: InboundShipmentRow }) {
       const payload = s.lines.map((l) => ({
         line_id: l.id,
         received_quantity: Number(qtys[l.id] ?? l.expected_quantity),
+        quantity_unit: unitOf(l) || null,
+        received_cartons: cartons[l.id]?.trim() ? Number(cartons[l.id]) : null,
       }))
-      if (payload.some(row => !Number.isSafeInteger(row.received_quantity) || row.received_quantity < 0))
+      if (payload.some(row => !isInventoryInteger(row.received_quantity, 0)))
         return setNotice('受入数は0以上の整数で入力してください。')
-      const r = await receiveInboundShipment(s.id, payload)
-      if (r.success) {
-        toast('検収して入庫しました')
-        setReceiving(false)
-        router.refresh()
-      } else {
-        setNotice(r.error || '入庫に失敗しました')
+      if (payload.some(row => row.received_quantity > 0 && !row.quantity_unit))
+        return setNotice('単位が未記録の商品は、納品書を確認して受入単位を選んでください。')
+      if (payload.some(row => row.received_cartons != null && (!isInventoryInteger(row.received_cartons, 0) || (!row.received_quantity && row.received_cartons > 0))))
+        return setNotice('実際の箱数は0以上の整数で入力してください。未着分は0か空欄です。')
+      try {
+        const r = await receiveInboundShipment(s.id, payload)
+        if (r.success) {
+          toast('検収して入庫しました')
+          setReceiving(false)
+          router.refresh()
+        } else setNotice(r.error || '入庫に失敗しました')
+      } catch {
+        setNotice('受入結果を確認できません。同じ内容で再試行するか、入庫記録を確認してください。')
       }
     })
 
@@ -163,7 +179,7 @@ function ShipmentCard({ shipment: s }: { shipment: InboundShipmentRow }) {
     })
 
   return (
-    <div className="inbound-card bg-white rounded-[16px] border border-[#E2E1DA]" data-case-unsaved={receiving && Object.keys(qtys).length > 0 || undefined}>
+    <div className="inbound-card bg-white rounded-[16px] border border-[#E2E1DA]" data-case-unsaved={receiving && Object.keys({...qtys,...cartons,...units}).length > 0 || undefined}>
       <div className="px-4 py-2.5 flex items-center gap-2.5 flex-wrap border-b border-[#EFEFEA]">
         <span className="fc-num text-[11px] text-[#84787D]">{s.shipment_no}</span>
         <span className="text-[12.5px] font-bold text-[#351E28]">
@@ -212,20 +228,35 @@ function ShipmentCard({ shipment: s }: { shipment: InboundShipmentRow }) {
               <strong>{l.item_name}</strong>
               {!l.item_id && s.status === 'in_transit' && <small>新規商品</small>}
             </div>
-            <div>予定 <strong>{l.expected_quantity.toLocaleString('ja-JP')}</strong>
+            <div>予定 <strong>{l.expected_quantity.toLocaleString('ja-JP')}{l.quantity_unit || (l.item_id && s.status === 'in_transit' ? itemUnits.get(l.item_id) : null) || '（単位未記録）'}</strong>
               {l.expected_cartons != null && <small>（{l.expected_cartons.toLocaleString('ja-JP')}箱）</small>}
             </div>
             {(s.status === 'received' || receiving) && <div className="inbound-count">
               {s.status === 'received'
-                ? <span>受入 <strong>{l.received_quantity?.toLocaleString('ja-JP') ?? '未登録'}</strong></span>
-                : <label>受入数
+                ? <><span>受入 <strong>{l.received_quantity?.toLocaleString('ja-JP') ?? '未登録'}{l.quantity_unit}</strong></span>
+                    <small className="block">{l.received_cartons == null ? '実箱数未確認' : '実箱数 ' + l.received_cartons.toLocaleString('ja-JP') + '箱'}</small></>
+                : <>
+                  {!l.quantity_unit && !l.item_id && <label className="block">受入単位
+                    <select value={units[l.id] ?? ''} aria-label={l.item_name + ' の受入単位'} disabled={pending}
+                      className="ml-2 min-h-11" onChange={e => { setNotice(''); setUnits(u => ({ ...u, [l.id]: e.target.value })) }}>
+                      <option value="">選択してください</option>
+                      {QUANTITY_UNITS.map(unit => <option key={unit}>{unit}</option>)}
+                    </select>
+                  </label>}
+                  <label className="block">受入数 {unitOf(l)}
                     <input type="number" inputMode="numeric" min={0} step={1} disabled={pending}
                       value={qtys[l.id] ?? String(l.expected_quantity)}
                       aria-label={l.item_name + ' の受入数'}
                       onChange={e => { setNotice(''); setQtys(q => ({ ...q, [l.id]: e.target.value })) }}/>
-                  </label>}
-              {difference != null && difference !== 0 && <small role="status" className="stock-diff">
-                予定より {Math.abs(difference).toLocaleString('ja-JP')} {difference < 0 ? '不足' : '超過'}
+                  </label>
+                  <label className="block mt-1">実箱数
+                    <input type="number" inputMode="numeric" min={0} step={1} disabled={pending}
+                      placeholder="未確認" aria-label={l.item_name + ' の実箱数'} value={cartons[l.id] ?? ''}
+                      onChange={e => { setNotice(''); setCartons(c => ({ ...c, [l.id]: e.target.value })) }}/>
+                  </label>
+                </>}
+              {difference != null && difference !== 0 && <small role="status" className="stock-diff block">
+                予定より {Math.abs(difference).toLocaleString('ja-JP')}{unitOf(l)} {difference < 0 ? '不足' : '超過'}
               </small>}
             </div>}
           </li>
@@ -250,12 +281,12 @@ function ShipmentCard({ shipment: s }: { shipment: InboundShipmentRow }) {
               </button>
               <button
                 type="button"
-                disabled={pending} onClick={() => {setReceiving(false);setNotice('');setQtys({})}}
+                disabled={pending} onClick={() => {setReceiving(false);setNotice('');setQtys({});setCartons({});setUnits({})}}
                 className="rounded-full bg-white border border-[#E2E1DA] text-[#84787D] text-[11.5px] font-bold px-3 py-2"
               >
                 やめる
               </button>
-              <span className="text-[10.5px] text-[#84787D]">確定すると受入数が在庫に加わります。</span>
+              <span className="text-[12px] text-[#84787D]">確定すると受入数が在庫に加わります。実箱数は空欄なら未確認のままです。</span>
             </>
           ) : (
             <>
@@ -285,9 +316,12 @@ function ShipmentCard({ shipment: s }: { shipment: InboundShipmentRow }) {
 interface NewLine {
   item_id: string
   item_name: string
+  unit: string
   qty: string
   cartons: string
 }
+
+const blankLine = (): NewLine => ({ item_id: '', item_name: '', unit: '個', qty: '', cartons: '' })
 
 function NewInboundForm({
   clients,
@@ -308,7 +342,20 @@ function NewInboundForm({
   const [tracking, setTracking] = useState(focus?.tracking_number || '')
   const [eta, setEta] = useState('')
   const [note, setNote] = useState('')
-  const [lines, setLines] = useState<NewLine[]>([{ item_id: '', item_name: '', qty: '', cartons: '' }])
+  const [lines, setLines] = useState<NewLine[]>(() => [blankLine()])
+  const requestKey = useRef<string | null>(null)
+  const changeClient = (next: string) => {
+    if (next === clientId || pending || focus) return
+    const dirty = carrier || tracking || eta || note || lines.some(l => l.item_id || l.item_name || l.qty || l.cartons || l.unit !== '個')
+    if (dirty && !window.confirm('クライアントを変更すると、商品・数量・配送情報・メモが消えます。変更しますか？')) return
+    setClientId(next)
+    setLines([blankLine()])
+    setCarrier('')
+    setTracking('')
+    setEta('')
+    setNote('')
+    requestKey.current = null
+  }
 
   const clientItems = items.filter((i) => i.client_id === (clientId || null))
 
@@ -317,11 +364,13 @@ function NewInboundForm({
 
   const submit = () =>
     startTransition(async () => {
-      if (lines.some(l => (!l.item_id && !l.item_name.trim()) || !l.qty || Number(l.qty) <= 0)) {
+      if (lines.some(l => (l.item_id ? !clientItems.some(i => i.id === l.item_id && i.unit === l.unit) : !l.item_name.trim()) || !isInventoryInteger(Number(l.qty), 1))) {
         toast('各行に商品と予定数を入力してください。不要な行は削除できます。', 'warn')
         return
       }
+      requestKey.current ??= crypto.randomUUID()
       const r = await createInboundShipment({
+        request_key: requestKey.current,
         client_id: clientId || null,
         deal_id: focus?.id || null,
         shipped_on: focus?.shipped_on || null,
@@ -331,15 +380,16 @@ function NewInboundForm({
         note,
         lines: lines
           .map((l) => {
-            const existing = l.item_id ? items.find((i) => i.id === l.item_id) : null
+            const existing = l.item_id ? clientItems.find((i) => i.id === l.item_id) : null
             return {
               item_id: l.item_id || null,
               item_name: existing?.item_name || l.item_name,
+              quantity_unit: l.unit,
               expected_quantity: Number(l.qty),
               expected_cartons: l.cartons ? Number(l.cartons) : null,
             }
           }),
-      })
+      }).catch(() => ({ success: false, error: '作成結果を確認できません。入庫記録を確認するか、同じ内容で再試行してください。' }))
       if (r.success) {
         toast('入庫予定を作成しました')
         onDone()
@@ -350,15 +400,12 @@ function NewInboundForm({
     })
 
   return (
-    <div className="bg-white rounded-[16px] border-[1.5px] border-[#E9F056] p-4 space-y-3">
+    <fieldset disabled={pending} className="min-w-0 bg-white rounded-[16px] border-[1.5px] border-[#E9F056] p-4 space-y-3">
       <p className="text-[13px] font-display font-bold text-[#351E28]">入庫予定をつくる</p>
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
         <label className="text-[10.5px] text-[#84787D] font-body">
           クライアント
-          <select value={clientId} disabled={!!focus} onChange={(e) => {
-            setClientId(e.target.value)
-            setLines(ls => ls.map(l => l.item_id ? { ...l, item_id: '', item_name: '' } : l))
-          }} className={inputCls}>
+          <select value={clientId} disabled={!!focus} onChange={e => changeClient(e.target.value)} className={inputCls}>
             <option value="">— 選択 —</option>
             {clients.map((c) => (
               <option key={c.id} value={c.id}>
@@ -388,8 +435,12 @@ function NewInboundForm({
             <select
               aria-label={`商品 ${idx + 1}`}
               value={l.item_id}
-              onChange={(e) => setLine(idx, { item_id: e.target.value })}
-              className={`${inputCls} w-auto min-w-[180px] flex-1`}
+              onChange={(e) => {
+                const selected = clientItems.find(i => i.id === e.target.value)
+                if ((l.item_name || l.qty || l.cartons) && !window.confirm('商品を変更すると、この行の入力が消えます。変更しますか？')) return
+                setLine(idx, { ...blankLine(), item_id: e.target.value, unit: selected?.unit ?? '個' })
+              }}
+              className={`${inputCls} w-auto min-w-[180px] max-w-full flex-1`}
             >
               <option value="">新規商品（名前を入力）</option>
               {clientItems.map((i) => (
@@ -401,12 +452,17 @@ function NewInboundForm({
             </select>
             {!l.item_id && (
               <input
+                aria-label={`新規商品名 ${idx + 1}`}
                 value={l.item_name}
                 onChange={(e) => setLine(idx, { item_name: e.target.value })}
                 className={`${inputCls} w-auto flex-1 min-w-[160px]`}
                 placeholder="新規商品名"
               />
             )}
+            {!l.item_id && <select aria-label={`数量単位 ${idx + 1}`} value={l.unit}
+              onChange={e => setLine(idx, {unit:e.target.value})} className={`${inputCls} w-[80px] min-h-11`}>
+              {QUANTITY_UNITS.map(unit => <option key={unit}>{unit}</option>)}
+            </select>}
             <input
               type="number"
               min={1}
@@ -429,14 +485,14 @@ function NewInboundForm({
         ))}
         <button
           type="button"
-          onClick={() => setLines((ls) => [...ls, { item_id: '', item_name: '', qty: '', cartons: '' }])}
+          onClick={() => setLines((ls) => [...ls, blankLine()])}
           className="rounded-full bg-white border border-[#E2E1DA] text-[#351E28] text-[10.5px] font-bold px-2.5 py-1"
         >
           + 行を追加
         </button>
       </div>
 
-      <div className="flex items-center gap-2.5">
+      <div className="flex items-center gap-2.5 flex-wrap">
         <button
           type="button"
           onClick={submit}
@@ -447,11 +503,12 @@ function NewInboundForm({
         </button>
         <input
           value={note}
+          aria-label="入庫予定のメモ"
           onChange={(e) => setNote(e.target.value)}
           className={`${inputCls} flex-1`}
           placeholder="メモ(任意)"
         />
       </div>
-    </div>
+    </fieldset>
   )
 }

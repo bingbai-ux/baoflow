@@ -57,14 +57,19 @@ export async function createInboundForFactoryOrder(orderId: string, input?: { re
   const { data: order, error } = await supabase.from('factory_purchase_orders').select('*').eq('id', orderId).single()
   if (error || !order) return { success: false, error: '工場発注が見つかりません' }
   const snapshot = order.snapshot as FactoryOrderRow['snapshot']
+  const unit = snapshot.quantity_unit
+  if (snapshot.spec_revision && !unit) {
+    return { success: false, error: '発注の数量単位を確認できません。発注内容を確認してください。' }
+  }
   const quantity = input?.quantity ?? order.quantity
   const result = await createInboundShipment({
     purchase_order_id: order.id, deal_id: order.deal_id,
     request_key: input?.requestKey || (quantity === order.quantity ? `${order.id}:full` : null),
     tracking_number: input?.tracking_number, carrier_name: input?.carrier_name,
     eta_date: input?.eta_date || order.expected_delivery_date,
-    lines: [{ item_name: snapshot.item_name || '発注商品', expected_quantity: quantity,
-      expected_cartons: typeof snapshot.pcs_per_carton === 'number' && snapshot.pcs_per_carton > 0 ? Math.ceil(quantity / snapshot.pcs_per_carton) : null }],
+    lines: [{ item_name: snapshot.item_name || '発注商品', quantity_unit: unit, expected_quantity: quantity,
+      expected_cartons: (!unit || unit === '個') && typeof snapshot.pcs_per_carton === 'number' && snapshot.pcs_per_carton > 0
+        ? Math.ceil(quantity / snapshot.pcs_per_carton) : null }],
   })
   if (result.success) revalidatePath(`/deals/${order.deal_id}`)
   return result

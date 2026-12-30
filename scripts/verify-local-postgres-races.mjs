@@ -63,8 +63,10 @@ try{
  values('${id.q1}','${id.deal}','${id.variant}',100,50,1,300,30000,33000,0.5,150,'drafting'),('${id.q2}','${id.deal}','${id.variant}',200,50,1,300,60000,66000,0.5,150,'drafting');
  insert into inventory_items(id,client_id,item_name) values('${id.stock1}','${id.client}','Synthetic same request'),('${id.stock2}','${id.client}','Synthetic oversell'),('${id.stock3}','${id.client}','Synthetic manual'),('${id.otherStock}','${id.otherClient}','Synthetic other company');
  insert into inventory_transactions(item_id,tx_type,quantity_delta,created_by) values('${id.stock1}','inbound',10,'${id.sales}'),('${id.stock2}','inbound',10,'${id.sales}'),('${id.stock3}','inbound',10,'${id.sales}'),('${id.otherStock}','inbound',10,'${id.sales}');
- insert into shipment_requests(id,request_no,client_id,status,requested_by) values('${id.r1}','R1-${runId}','${id.client}','confirmed','${id.clientUser}'),('${id.r2}','R2-${runId}','${id.client}','confirmed','${id.clientUser}'),('${id.r3}','R3-${runId}','${id.client}','confirmed','${id.clientUser}');
+ ${auth(id.clientUser)}
+ insert into shipment_requests(id,request_no,client_id,status,requested_by) values('${id.r1}','R1-${runId}','${id.client}','requested','${id.clientUser}'),('${id.r2}','R2-${runId}','${id.client}','requested','${id.clientUser}'),('${id.r3}','R3-${runId}','${id.client}','requested','${id.clientUser}');
  insert into shipment_request_items(request_id,item_id,quantity) values('${id.r1}','${id.stock1}',6),('${id.r2}','${id.stock2}',6),('${id.r3}','${id.stock2}',6);
+ reset role;select set_config('request.jwt.claim.sub','',true);select set_config('request.jwt.claims','{}',true);
  insert into inbound_shipments(id,shipment_no,client_id,created_by) values('${id.receive}','IB-${runId}','${id.client}','${id.sales}');
  insert into inbound_shipment_items(id,shipment_id,item_name,expected_quantity) values('${id.receiveLine}','${id.receive}','Synthetic receipt',5);
  commit;`)
@@ -78,9 +80,15 @@ try{
  assert.equal(await scalar(id.logistics,`select count(*) from inventory_items`),'0')
  assert.equal(await scalar(id.admin,access(true)),grant)
 
+ const approve=request=>`update shipment_requests set status='confirmed',confirmed_by=auth.uid() where id='${request}'`
+ await scalar(id.sales,approve(id.r1))
+ await race('competing-reservations',id.sales,approve(id.r2),approve(id.r3),{oneFails:true})
+ assert.equal(await number(`select count(*) from shipment_requests where status='confirmed' and id in ('${id.r2}','${id.r3}')`),1)
+ await denied(id.logistics,`select record_inventory_transaction_atomic('{"item_id":"${id.stock2}","tx_type":"outbound","quantity":5}')`,/出荷承認済み/)
+ assert.equal(await number(`select quantity_on_hand from inventory_items where id='${id.stock2}'`),10)
  await race('same-shipment',id.logistics,`select ship_shipment_request_atomic('${id.r1}')`,`select ship_shipment_request_atomic('${id.r1}')`)
  assert.equal(await number(`select quantity_on_hand from inventory_items where id='${id.stock1}'`),4);assert.equal(await number(`select count(*) from inventory_transactions where item_id='${id.stock1}' and tx_type='outbound'`),1)
- await race('oversell',id.logistics,`select ship_shipment_request_atomic('${id.r2}')`,`select ship_shipment_request_atomic('${id.r3}')`,{oneFails:true});assert.equal(await number(`select quantity_on_hand from inventory_items where id='${id.stock2}'`),4)
+ await race('oversell',id.logistics,`select ship_shipment_request_atomic('${id.r2}')`,`select record_inventory_transaction_atomic('{"item_id":"${id.stock2}","tx_type":"outbound","quantity":6}')`,{oneFails:true});assert.equal(await number(`select quantity_on_hand from inventory_items where id='${id.stock2}'`),4)
  await race('same-receipt',id.logistics,`select receive_inbound_shipment_atomic('${id.receive}','[{"line_id":"${id.receiveLine}","received_quantity":5}]')`,`select receive_inbound_shipment_atomic('${id.receive}','[{"line_id":"${id.receiveLine}","received_quantity":5}]')`);assert.equal(await number(`select quantity_on_hand from inventory_items where id=(select item_id from inbound_shipment_items where id='${id.receiveLine}')`),5)
  const manual=`select record_inventory_transaction_atomic('{"item_id":"${id.stock3}","tx_type":"outbound","quantity":7}')`
  await race('manual-oversell',id.logistics,manual,manual,{oneFails:true});assert.equal(await number(`select quantity_on_hand from inventory_items where id='${id.stock3}'`),3)

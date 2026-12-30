@@ -222,7 +222,10 @@ test('pictures · scope is the actual customer, item, current version and privat
 test('customer workspace · live RLS and account scope, no other stock, addresses, staff notes, private or archived rows',async t=>{
   const db=await secured(t)
   const deals=(await migration('036_portal_extensions'))
-  await db.exec(`alter table public.deals add column deal_code text,add column deal_name text,add column simple_status text,
+  await db.exec(`alter table public.inventory_items add column cartons_verified boolean;
+    alter table public.inventory_transactions add column quantity_unit text, add column cartons_delta integer;
+    alter table public.inbound_shipment_items add column quantity_unit text, add column received_cartons integer;
+    alter table public.deals add column deal_code text,add column deal_name text,add column simple_status text,
     add column desired_delivery_date date,add column last_activity_at timestamptz,add column archived_at timestamptz;
     insert into deals(id,client_id,deal_code,simple_status,archived_at) values
       (gen_random_uuid(),'${client}','OWN','quoting',null),(gen_random_uuid(),'${other}','OTHER','quoting',null),
@@ -297,4 +300,126 @@ test('customer workspace · live RLS and account scope, no other stock, addresse
   await db.exec(`reset role;update profiles set client_id=null where id='${customer}'`)
   await login(db,customer)
   assert.deepEqual((await load()).map(r=>[r.section,r.company_id]),[['account',null]])
+})
+
+test('warehouse · typed inbound on the existing stock ledger',async t=>{
+  const db=await secured(t)
+  const deal=uuid(), factory=uuid()
+  await db.exec(`
+    alter table deals add column simple_status text, add column archived_at timestamptz;
+    create table deal_quotes(id uuid primary key);
+    create table deal_product_variants(id uuid primary key);
+    create table factories(id uuid primary key);
+    create function public.my_factory_id() returns uuid language sql stable as $$select null::uuid$$;
+    insert into deals(id,client_id,simple_status) values('${deal}','${client}','in_production');
+    insert into factories values('${factory}');
+    insert into inventory_transactions(item_id,tx_type,quantity_delta,created_by)
+      values('${product}','inbound',1,'${sales}');
+    update inventory_items set cartons_on_hand=7 where id='${product}';
+  `)
+  await db.exec(await migration('044_factory_orders_and_logistics'))
+  await db.exec(await migration('20261230123000_phase1_stock_entry'))
+  await db.exec(await migration('20261231092000_phase1_inbound_units'))
+  await login(db,admin)
+  await grant(db)
+  const order=async unit=>{
+    const id=uuid()
+    await q(db,`insert into factory_purchase_orders(id,order_no,deal_id,factory_id,quantity,unit_price_usd,snapshot)
+      values($1,$2,$3,$4,100,0.10,$5)`,[id,id,deal,factory,JSON.stringify({spec_revision:uuid(),quantity_unit:unit})])
+    return id
+  }
+  const plan=async data=>(await q(db,'select create_inbound_shipment_atomic($1,$2) result',[JSON.stringify(data),uuid()]))[0].result.shipmentId
+  const lines=id=>q(db,'select * from inbound_shipment_items where shipment_id=$1 order by id',[id])
+  const receive=async(id,items)=>(await q(db,'select receive_inbound_shipment_atomic($1,$2) result',[id,JSON.stringify(items)]))[0].result
+  const balance=async id=>(await q(db,'select unit,quantity_on_hand,cartons_on_hand,cartons_verified from inventory_items where id=$1',[id]))[0]
+  const base={item_name:'合成資材',expected_quantity:100,expected_cartons:10}
+  await t.test('old stock, labels and receipts retain their values, unknown evidence stays unknown',async()=>{
+    assert.deepEqual(await balance(product),{unit:'個',quantity_on_hand:101,cartons_on_hand:7,cartons_verified:null})
+    assert.deepEqual(await q(db,'select quantity_unit,cartons_delta from inventory_transactions'),[{quantity_unit:null,cartons_delta:null}])
+    const [legacy]=await lines(inbound)
+    assert.equal(legacy.quantity_unit,null)
+    await receive(inbound,[{line_id:legacy.id,received_quantity:20}])
+    assert.deepEqual(await balance(product),{unit:'個',quantity_on_hand:121,cartons_on_hand:7,cartons_verified:false})
+    const oldCall=await plan({client_id:client,lines:[base]})
+    const [pending]=await lines(oldCall)
+    await receive(oldCall,[{line_id:pending.id,received_quantity:50}])
+    const [ack]=await lines(oldCall)
+    assert.equal(ack.received_cartons,null)
+    assert.deepEqual(await balance(ack.item_id),{unit:'個',quantity_on_hand:50,cartons_on_hand:null,cartons_verified:false})
+  })
+  await t.test('PO units and clients are authoritative, including direct input, mismatched retries and order quantity bounds',async()=>{
+    const po=await order('巻')
+    const data={purchase_order_id:po,request_key:uuid(),lines:[base]}
+    await assert.rejects(plan({...data,client_id:other}),/クライアント/)
+    await assert.rejects(plan({...data,lines:[{...base,item_id:otherProduct}]}),/クライアント/)
+    await assert.rejects(plan({...data,lines:[{...base,item_id:product}]}),/単位/)
+    await assert.rejects(plan({...data,lines:[{...base,quantity_unit:'kg'}]}),/単位/)
+    await assert.rejects(plan({...data,purchase_order_id:await order(null)}),/単位/)
+    const id=await plan(data)
+    assert.equal(await plan(data),id)
+    await assert.rejects(plan({...data,client_id:other}),/クライアント/)
+    await assert.rejects(plan({...data,tracking_number:'別便'}),/前回/)
+    await assert.rejects(plan({...data,request_key:uuid()}),/超えています/)
+    const [line]=await lines(id)
+    assert.equal(line.quantity_unit,'巻')
+    const input={line_id:line.id,received_quantity:40,received_cartons:3}
+    for(const actor of [peer,driver,customer]){
+      await login(db,actor)
+      await assert.rejects(receive(id,[input]))
+    }
+    await login(db,operator)
+    assert.equal(await count(db,'factory_purchase_orders'),0)
+    for(const patch of [{received_quantity:101},{quantity_unit:'m'},{received_cartons:-1},{received_cartons:1.3},{received_quantity:0}]){
+      await assert.rejects(receive(id,[{...input,...patch}]))
+    }
+    assert.deepEqual(await receive(id,[input]),{success:true})
+    assert.deepEqual(await receive(id,[input]),{success:true})
+    await assert.rejects(receive(id,[{...input,received_cartons:1}]),/入庫済み/)
+    await assert.rejects(receive(id,[{...input,received_quantity:30}]),/入庫済み/)
+    const [ack]=await lines(id)
+    assert.equal(ack.expected_cartons,10)
+    assert.equal(ack.received_cartons,3)
+    assert.deepEqual(await balance(ack.item_id),{unit:'巻',quantity_on_hand:40,cartons_on_hand:3,cartons_verified:true})
+    assert.deepEqual(await q(db,'select quantity_delta,quantity_unit,cartons_delta from inventory_transactions where item_id=$1',[ack.item_id]),
+      [{quantity_delta:40,quantity_unit:'巻',cartons_delta:3}])
+    for(const actor of [operator,sales]){
+      await login(db,actor)
+      await assert.rejects(q(db,"update inventory_items set unit='個' where id=$1",[ack.item_id]),/単位/)
+    }
+    await assert.rejects(q(db,"update inventory_transactions set quantity_unit='個' where item_id=$1",[ack.item_id]),/単位/)
+    assert.equal(await plan(data),id)
+  })
+  await t.test('個, m and kg survive entry, manual adjustment and outbound with unknown carton movement',async()=>{
+    await login(db,sales)
+    for(const unit of ['個','m','kg']){
+      const id=await plan({purchase_order_id:await order(unit),lines:[{...base,quantity_unit:unit}]})
+      const [line]=await lines(id)
+      const actual=unit==='kg'?0:2
+      await receive(id,[{line_id:line.id,received_quantity:100,received_cartons:actual}])
+      const [ack]=await lines(id)
+      assert.deepEqual(await balance(ack.item_id),{unit,quantity_on_hand:100,cartons_on_hand:actual,cartons_verified:true})
+      await q(db,'select record_inventory_transaction_atomic($1)',[JSON.stringify({item_id:ack.item_id,tx_type:'inbound',quantity:7,cartons_delta:1})])
+      assert.deepEqual(await balance(ack.item_id),{unit,quantity_on_hand:107,cartons_on_hand:actual+1,cartons_verified:true})
+      await q(db,'select record_inventory_transaction_atomic($1)',[JSON.stringify({item_id:ack.item_id,tx_type:'outbound',quantity:5})])
+      assert.deepEqual(await balance(ack.item_id),{unit,quantity_on_hand:102,cartons_on_hand:actual+1,cartons_verified:false})
+    }
+  })
+  await t.test('manual stock, matching units, exact retries, distinct IDs and unconfirmed balances',async()=>{
+    await login(db,sales)
+    const created=(await q(db,'select create_inventory_item_atomic($1) result',[JSON.stringify({
+      client_id:client,item_name:'袋',first_quantity:10,first_cartons:1,unit:'枚'})]))[0].result.itemId
+    const data={client_id:client,request_key:uuid(),lines:[{...base,item_id:created},{...base,item_id:created}]}
+    const id=await plan(data)
+    assert.equal(await plan(data),id)
+    await assert.rejects(plan({...data,client_id:other}),/前回/)
+    const [a,b]=await lines(id)
+    const A={line_id:a.id,received_quantity:5,received_cartons:2}
+    const B={line_id:b.id,received_quantity:3,received_cartons:1}
+    await assert.rejects(receive(id,[A,{...B,line_id:a.id.toUpperCase()}]),/一度ずつ/)
+    await assert.rejects(receive(id,[A,{...B,quantity_unit:'個'}]),/単位/)
+    assert.deepEqual(await balance(created),{unit:'枚',quantity_on_hand:10,cartons_on_hand:1,cartons_verified:true})
+    await receive(id,[A,B])
+    await receive(id,[B,A])
+    assert.deepEqual(await balance(created),{unit:'枚',quantity_on_hand:18,cartons_on_hand:4,cartons_verified:true})
+  })
 })

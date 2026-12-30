@@ -60,21 +60,26 @@ begin
     union all
     select 'stock:'||i.id,company,'stock',row_number() over(order by i.updated_at desc,i.id),
       jsonb_build_object('id',i.id,'item_name',i.item_name,'item_code',i.item_code,'unit',i.unit,
-        'quantity_on_hand',i.quantity_on_hand,'cartons_on_hand',i.cartons_on_hand,'thumbnail_url',i.thumbnail_url,
+        'quantity_on_hand',i.quantity_on_hand,'reserved_quantity',coalesce(holds.q,0),
+        'cartons_on_hand',i.cartons_on_hand,'cartons_verified',i.cartons_verified,'thumbnail_url',i.thumbnail_url,
         'warehouse_name',i.warehouse_name,'location_note',i.location_note)
-      from public.inventory_items i where i.client_id=company
+      from public.inventory_items i left join (
+        select line.item_id,sum(line.quantity) as q from public.shipment_requests header
+          join public.shipment_request_items line on line.request_id=header.id
+          where header.client_id=company and header.status='confirmed' group by line.item_id
+      ) holds on holds.item_id=i.id where i.client_id=company
     union all
     select 'arrival:'||s.id,company,'arrival',row_number() over(order by s.created_at desc,s.id),
       jsonb_build_object('id',s.id,'deal_id',s.deal_id,'shipment_no',s.shipment_no,
         'tracking_number',s.tracking_number,'eta_date',s.eta_date,'lines',coalesce((
-          select jsonb_agg(jsonb_build_object('item_name',l.item_name,'expected_quantity',l.expected_quantity) order by l.id)
+          select jsonb_agg(jsonb_build_object('item_name',l.item_name,'expected_quantity',l.expected_quantity,'quantity_unit',l.quantity_unit) order by l.id)
           from public.inbound_shipment_items l where l.shipment_id=s.id),'[]'::jsonb))
       from public.inbound_shipments s where s.client_id=company and s.status='in_transit'
     union all
     select 'request:'||r.id,company,'request',row_number() over(order by r.created_at desc,r.id),
       jsonb_build_object('id',r.id,'request_no',r.request_no,'destination_name',r.destination_name,
         'status',r.status,'created_at',r.created_at,'desired_date',r.desired_date,'items',coalesce((
-          select jsonb_agg(jsonb_build_object('quantity',l.quantity,'item',jsonb_build_object('item_name',i.item_name)) order by l.id)
+          select jsonb_agg(jsonb_build_object('quantity',l.quantity,'item',jsonb_build_object('item_name',i.item_name,'unit',i.unit)) order by l.id)
           from public.shipment_request_items l join public.inventory_items i on i.id=l.item_id and i.client_id=company
           where l.request_id=r.id),'[]'::jsonb))
       from public.shipment_requests r where r.client_id=company

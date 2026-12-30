@@ -23,6 +23,7 @@ export interface InventoryItemRow {
   unit: string
   quantity_on_hand: number
   cartons_on_hand: number | null
+  cartons_verified?: boolean | null
   warehouse_name: string | null
   location_note: string | null
   thumbnail_url: string | null
@@ -39,6 +40,8 @@ export interface InventoryTxRow {
   item_id: string
   tx_type: 'inbound' | 'outbound' | 'adjust'
   quantity_delta: number
+  quantity_unit?: string | null
+  cartons_delta?: number | null
   occurred_on: string
   destination: string | null
   note: string | null
@@ -88,11 +91,14 @@ export async function listItemTransactions(
   const supabase = await createClient()
   const {rows,error}=await readPages<InventoryTxRow>((from,to)=>supabase
     .from('inventory_transactions')
-    .select('id,item_id,tx_type,quantity_delta,occurred_on,destination,note,created_at',{count:'exact'})
+    .select('*',{count:'exact'})
     .eq('item_id',itemId).order('occurred_on',{ascending:false}).order('created_at',{ascending:false})
     .order('id').range(from,to).returns<InventoryTxRow[]>())
   if(error||rows.some(t=>t.item_id!==itemId))return {txs:[],error:'入出庫の記録を確認できませんでした。'}
-  return {txs:rows,error:null}
+  // Older databases do not have movement units or carton counts. Only return
+  // the public display fields, without re-labelling these rows in today's unit.
+  return {txs:rows.map(({id,item_id,tx_type,quantity_delta,quantity_unit,cartons_delta,occurred_on,destination,note,created_at})=>
+    ({id,item_id,tx_type,quantity_delta,quantity_unit,cartons_delta,occurred_on,destination,note,created_at})),error:null}
 }
 
 export interface CreateInventoryItemInput {
@@ -178,7 +184,7 @@ export async function updateClientStorageRate(
   const supabase = await createClient()
   const denied=await requireSalesAccess(supabase)
   if(denied)return {success:false,error:denied}
-  const rate = Number(monthlyPerCarton)
+  const rate = monthlyPerCarton
   if (!Number.isFinite(rate) || rate < 0)
     return { success: false, error: '単価は0以上で入力してください' }
   const { data: current, error: currentError } = await supabase

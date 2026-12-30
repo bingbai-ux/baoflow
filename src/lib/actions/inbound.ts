@@ -8,15 +8,18 @@ import { readPages } from '@/lib/supabase/read-pages'
 import { revalidatePath } from 'next/cache'
 import { createClient } from '@/lib/supabase/server'
 import { inventoryRpcError, isInventoryInteger } from '@/lib/utils/inventory-validation'
+import { isQuantityUnit } from '@/lib/process/package-spec'
 
 export interface InboundLine {
   id: string
   shipment_id: string
   item_id: string | null
   item_name: string
+  quantity_unit?: string | null
   expected_quantity: number
   expected_cartons: number | null
   received_quantity: number | null
+  received_cartons?: number | null
   note: string | null
 }
 
@@ -43,6 +46,13 @@ function genShipmentNo(): string {
   const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`
   const rand = Math.random().toString(36).slice(2, 6).toUpperCase()
   return `IB-${ymd}-${rand}`
+}
+
+// 044 ignores unknown JSON fields. During staged rollout, never let an older
+// function silently drop the submitted unit or turn planned boxes into actuals.
+async function verifyInboundSchema(db: Awaited<ReturnType<typeof createClient>>) {
+  const {error} = await db.from('inbound_shipment_items').select('quantity_unit,received_cartons').limit(0)
+  return error ? '単位・実箱数の保存先を確認できません。更新状況を管理者に確認してください。' : null
 }
 
 export async function listInboundShipments(dealId?: string): Promise<{
@@ -75,6 +85,7 @@ export interface CreateInboundInput {
   lines: Array<{
     item_id?: string | null
     item_name: string
+    quantity_unit?: string | null
     expected_quantity: number
     expected_cartons?: number | null
   }>
@@ -91,6 +102,13 @@ export async function createInboundShipment(
 
   if (!input.lines?.length || input.lines.some((l) => !l.item_name?.trim() || !isInventoryInteger(l.expected_quantity, 1) || (l.expected_cartons != null && !isInventoryInteger(l.expected_cartons, 0)))) {
     return { success: false, error: '商品名と1以上の整数数量を入力してください。カートン数は0以上の整数です' }
+  }
+  if (input.lines.some(l => !l.item_id && l.quantity_unit != null && !isQuantityUnit(l.quantity_unit))) {
+    return { success:false, error:'商品の数量単位を確認してください。' }
+  }
+  if (input.lines.some(l => l.quantity_unit != null) || (input.request_key && !input.purchase_order_id)) {
+    const error = await verifyInboundSchema(supabase)
+    if (error) return { success:false, error }
   }
   if (input.deal_id && !input.purchase_order_id) {
     const orders = await supabase.from('factory_purchase_orders').select('id').eq('deal_id',input.deal_id).eq('status','ordered').limit(1)
@@ -123,7 +141,7 @@ export async function createInboundShipment(
  */
 export async function receiveInboundShipment(
   shipmentId: string,
-  received: Array<{ line_id: string; received_quantity: number }>
+  received: Array<{ line_id: string; received_quantity: number; received_cartons?: number | null; quantity_unit?: string | null }>
 ): Promise<{ success: boolean; error?: string }> {
   const supabase = await createClient()
   const {
@@ -131,8 +149,15 @@ export async function receiveInboundShipment(
   } = await supabase.auth.getUser()
   if (!user) return { success: false, error: 'ログインしてください' }
 
-  if (!received.length || received.some((r) => !r.line_id || !isInventoryInteger(r.received_quantity, 0)) || new Set(received.map((r) => r.line_id)).size !== received.length) {
+  if (!received.length || received.some((r) => !r.line_id || !isInventoryInteger(r.received_quantity, 0)) || new Set(received.map((r) => r.line_id.toLowerCase())).size !== received.length) {
     return { success: false, error: '各明細を一度ずつ選び、受入数を0以上の整数で入力してください' }
+  }
+  if (received.some(r => r.received_cartons != null && (!isInventoryInteger(r.received_cartons, 0) || (!r.received_quantity && r.received_cartons > 0)))) {
+    return { success: false, error: '実際の箱数は0以上の整数で入力してください。未着分の箱数は0か空欄です。' }
+  }
+  if (received.some(r => 'received_cartons' in r || 'quantity_unit' in r)) {
+    const error = await verifyInboundSchema(supabase)
+    if (error) return { success:false, error }
   }
   const { data, error } = await supabase.rpc('receive_inbound_shipment_atomic', {
     p_shipment_id: shipmentId, p_received: received,

@@ -24,6 +24,8 @@ import { customerRank, customerMilestone, needsShipmentReview } from '@/lib/port
 import type { CustomerShipment } from '@/lib/portal/customer-shipping'
 
 interface Props {
+  actorId:string
+  companyId:string
   clientName: string
   items: CustomerStock[]
   requests: CustomerRequest[]
@@ -40,7 +42,7 @@ type Tab = 'stock' | 'order' | 'history' | 'shipping' | 'deals'
 const inputCls =
   'bg-[#EFEFEA] rounded-[12px] px-3 py-2 text-[13px] font-body text-[#351E28] border border-transparent outline-none focus:border-[#B03616] w-full'
 
-export function ClientPortal({ clientName, items, requests, inbound, outbound, deals, dates, today, asOf }: Props) {
+export function ClientPortal({ actorId, companyId, clientName, items, requests, inbound, outbound, deals, dates, today, asOf }: Props) {
   const {toast}=useUi()
   const [startOrder, setStartOrder] = useState<string | null>(null)
   const offers=deals.filter(d=>dates.rows[d.id]?.proposedOn)
@@ -118,7 +120,7 @@ export function ClientPortal({ clientName, items, requests, inbound, outbound, d
 
       {tab === 'stock' && <StockTab today={today} items={items} inbound={inbound} request={id => {setStartOrder(id);setTab('order')}} />}
       <div hidden={tab !== 'order'}>
-        <OrderTab items={items} focus={tab === 'order' ? startOrder : null}
+        <OrderTab actorId={actorId} companyId={companyId} requests={requests} items={items} focus={tab === 'order' ? startOrder : null}
           onDone={() => {setStartOrder(null);setTab('history');toast('出荷依頼を保存しました。営業の承認をお待ちください。')}} />
       </div>
       {tab === 'history' && <HistoryTab requests={requests} />}
@@ -255,6 +257,10 @@ function DealsTab({ deals, dates, inbound, today, asOf }: Pick<Props,'deals'|'da
   </ul></>
 }
 
+function available(item:CustomerStock) {
+  return Math.max(0,item.quantity_on_hand-item.reserved_quantity)
+}
+
 function StockTab({ items, inbound, request, today }: { today:string; items: CustomerStock[]; inbound: CustomerInbound[]; request: (id:string) => void }) {
   const [search,setSearch]=useState('')
   const visible=items.filter(i=>matchesSearch(search,[i.item_name,i.item_code,i.warehouse_name,i.location_note]))
@@ -280,11 +286,12 @@ function StockTab({ items, inbound, request, today }: { today:string; items: Cus
                 </div>
               </div>
               <div className="stock-units"><strong>{i.quantity_on_hand.toLocaleString('ja-JP')}</strong> {i.unit}
-                {i.cartons_on_hand != null && <small>{i.cartons_on_hand.toLocaleString('ja-JP')} 箱</small>}
+                {i.reserved_quantity > 0 && <small>うち確保済み {i.reserved_quantity.toLocaleString('ja-JP')} {i.unit} ・ 依頼可能 {available(i).toLocaleString('ja-JP')} {i.unit}</small>}
+                {i.cartons_verified === true && i.cartons_on_hand != null && <small>{i.cartons_on_hand.toLocaleString('ja-JP')} 箱</small>}
               </div>
-              {i.quantity_on_hand > 0
+              {available(i) > 0
                 ? <button type="button" onClick={() => request(i.id)} aria-label={i.item_name + ' の出荷を依頼'}>出荷依頼 →</button>
-                : <span>在庫なし</span>}
+                : <span>{i.reserved_quantity > 0 ? '確保済み' : '在庫なし'}</span>}
             </li>
           ))}
         </ul>
@@ -297,7 +304,7 @@ function StockTab({ items, inbound, request, today }: { today:string; items: Cus
             {inbound.map((s) => (
               <li key={s.id} className="text-[11.5px] flex items-center gap-2 flex-wrap">
                 <span className="fc-num text-[#84787D]">{s.shipment_no}</span>
-                <span>{s.lines.map((l) => `${l.item_name} ×${l.expected_quantity.toLocaleString()}`).join(' / ')}</span>
+                <span>{s.lines.map((l) => `${l.item_name} ×${l.expected_quantity.toLocaleString()} ${l.quantity_unit || "単位未確認"}`).join(' / ')}</span>
                 {s.eta_date && <WarehouseDate date={s.eta_date} today={today} />}
                 {s.tracking_number && (
                   <a
@@ -318,9 +325,11 @@ function StockTab({ items, inbound, request, today }: { today:string; items: Cus
   )
 }
 
-function OrderTab({ items, focus, onDone }: { items: CustomerStock[]; focus: string | null; onDone: () => void }) {
+function OrderTab({ items, requests, actorId, companyId, focus, onDone }: Pick<Props,'items'|'requests'|'actorId'|'companyId'> & { focus: string | null; onDone: () => void }) {
   const router = useRouter()
   const [pending, startTransition] = useTransition()
+  const inFlight = useRef(false)
+  const receiptKey = 'bao:shipment:'+actorId+':'+companyId
   const [qty, setQty] = useState<Record<string, string>>({})
   const [destName, setDestName] = useState('')
   const [destAddr, setDestAddr] = useState('')
@@ -345,22 +354,41 @@ function OrderTab({ items, focus, onDone }: { items: CustomerStock[]; focus: str
     if (!value) return []
     const reason = !/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))
       ? '出荷数は0以上の整数で入力してください。'
-      : Number(value) > item.quantity_on_hand ? '現在庫を超えています。' : null
+      : Number(value) > item.quantity_on_hand ? '現在庫を超えています。'
+      : Number(value) > available(item) ? '確保済み分を除いた依頼可能数を超えています。' : null
     return reason ? [{id:item.id, name:item.item_name, reason}] : []
   })
   const submit = () =>
     startTransition(async () => {
-      if (errors.length || !selected.length || !destName.trim()) return
+      if (errors.length || !selected.length || !destName.trim() || inFlight.current) return
+      inFlight.current=true
       setMsg(null)
-      const r = await createShipmentRequest({
-        destination_name: destName,
-        destination_address: destAddr,
-        desired_date: desired || null,
-        note,
-        items: selected.map((s) => ({ item_id: s.item.id, quantity: s.q })),
-      })
-      if (r.success) {
-        setMsg({ ok: true, text: `発注を受け付けました(${r.requestNo})。担当者が確認して出荷します。` })
+      try {
+        // Only keep an opaque key in this tab. Never store shipping addresses or lines.
+        const pendingId=sessionStorage.getItem(receiptKey)
+        const previous=pendingId && requests.find(r=>r.request_no==='SR-'+pendingId.replaceAll('-',''))
+        if (previous) {
+          sessionStorage.removeItem(receiptKey)
+          setMsg({ok:false,text:'前回の依頼は履歴にあります。重複しないよう、履歴で内容を確認してください。'})
+          setQty({})
+          return
+        }
+        const requestId=pendingId || crypto.randomUUID()
+        sessionStorage.setItem(receiptKey,requestId)
+        const r = await createShipmentRequest({
+          client_id:companyId,
+          destination_name: destName,
+          destination_address: destAddr,
+          desired_date: desired || null,
+          note,
+          items: selected.map((s) => ({ item_id: s.item.id, quantity: s.q })),
+        },requestId,actorId)
+        if (!r.success) {
+          setMsg({ ok: false, text: r.error || '受付結果が不明です。履歴を確認してください。' })
+          router.refresh()
+          return
+        }
+        sessionStorage.removeItem(receiptKey)
         setQty({})
         setDestName('')
         setDestAddr('')
@@ -368,8 +396,11 @@ function OrderTab({ items, focus, onDone }: { items: CustomerStock[]; focus: str
         setNote('')
         router.refresh()
         onDone()
-      } else {
-        setMsg({ ok: false, text: r.error || '送信に失敗しました' })
+      } catch {
+        setMsg({ok:false,text:'受付を確認できません。履歴にない場合は、同じタブから同じ内容で再度お試しください。'})
+        router.refresh()
+      } finally {
+        inFlight.current=false
       }
     })
 
@@ -387,7 +418,7 @@ function OrderTab({ items, focus, onDone }: { items: CustomerStock[]; focus: str
           <thead>
             <tr className="bg-[#FBFAF6] text-[#84787D] text-[10.5px] font-bold border-b border-[#E2E1DA]">
               <th className="text-left px-4 py-2">商品</th>
-              <th className="text-right px-3 py-2">現在庫</th>
+              <th className="text-right px-3 py-2">依頼可能数</th>
               <th className="text-right px-4 py-2 w-[140px]">出荷数</th>
             </tr>
           </thead>
@@ -398,22 +429,26 @@ function OrderTab({ items, focus, onDone }: { items: CustomerStock[]; focus: str
                   {i.item_code && <small className="block">{i.item_code}</small>}
                 </td>
                 <td className="px-3 py-2 text-right fc-num">
-                  {i.quantity_on_hand.toLocaleString()} {i.unit}
+                  {available(i).toLocaleString('ja-JP')} {i.unit}
+                  {i.reserved_quantity>0 && <small className="block">確保済み {i.reserved_quantity.toLocaleString('ja-JP')} {i.unit}</small>}
                 </td>
                 <td className="px-4 py-2 text-right">
                   <input
                     type="number" inputMode="numeric" step={1}
                     id={'order-' + i.id} aria-label={i.item_name + ' の出荷数'}
                     aria-invalid={errors.some(e => e.id === i.id)}
-                    aria-describedby={errors.some(e => e.id === i.id) ? 'shipment-errors' : undefined}
-                    disabled={pending || i.quantity_on_hand <= 0}
+                    aria-describedby={errors.some(e => e.id === i.id) ? 'limit-' + i.id : undefined}
+                    disabled={pending || (available(i) <= 0 && !qty[i.id])}
                     min={0}
-                    max={i.quantity_on_hand}
+                    max={available(i)}
                     value={qty[i.id] || ''}
                     onChange={(e) => setQty((q) => ({ ...q, [i.id]: e.target.value }))}
                     className="w-[100px] text-right fc-num bg-[#EFEFEA] rounded-[10px] px-2.5 py-1.5 border border-transparent outline-none focus:border-[#B03616]"
                     placeholder="0"
                   />
+                  {errors.some(e=>e.id===i.id) && <small className="block text-[var(--red)]" id={'limit-'+i.id}>
+                    0〜{available(i).toLocaleString('ja-JP')} {i.unit}の整数
+                  </small>}
                 </td>
               </tr>
             ))}
@@ -450,7 +485,7 @@ function OrderTab({ items, focus, onDone }: { items: CustomerStock[]; focus: str
         {errors.length > 0 && <div role="alert" id="shipment-errors">
           {errors.map(e => <a key={e.id} href={'#order-' + e.id}>{e.name}　{e.reason}</a>)}
         </div>}
-        <p id="shipment-requirement" hidden={errors.length > 0} role="status" className="text-[12px] text-[#84787D]">{selected.length===0?'商品ごとの出荷数量を入力してください。':!destName.trim()?'届け先名を入力してください。':'依頼後は営業が内容を確認し、承認後に倉庫が出荷します。'}</p>
+        <p id="shipment-requirement" hidden={errors.length > 0} role="status" className="text-[12px] text-[#84787D]">{selected.length===0?'商品ごとの出荷数量を入力してください。':!destName.trim()?'届け先名を入力してください。':'営業の承認で在庫を確保し、倉庫が出荷します。'}</p>
         <button
           type="button"
           aria-describedby="shipment-requirement"
@@ -485,7 +520,7 @@ function HistoryTab({ requests }: { requests: CustomerRequest[] }) {
       {visible.map((r) => (
         <div key={r.id} className="bg-white rounded-[16px] border border-[#E2E1DA] px-4 py-3">
           <div className="flex items-center gap-2.5 flex-wrap">
-            <span className="fc-num text-[11px] text-[#84787D]">{r.request_no}</span>
+            <span className="fc-num break-all text-[11px] text-[#84787D]">{r.request_no}</span>
             <span className={`rounded-full text-[10px] font-bold px-2 py-[2px] ${REQUEST_STATUS_BADGE[r.status]}`}>
               {REQUEST_STATUS_LABEL[r.status]}
             </span>
@@ -497,7 +532,7 @@ function HistoryTab({ requests }: { requests: CustomerRequest[] }) {
             </span>
           </div>
           <p className="text-[11.5px] text-[#351E28] mt-1.5">
-            {r.items.map((i) => `${i.item?.item_name || '—'} ×${i.quantity.toLocaleString()}`).join(' / ')}
+            {r.items.map((i) => `${i.item?.item_name || '—'} ×${i.quantity.toLocaleString()} ${i.item.unit || '単位未確認'}`).join(' / ')}
           </p>
         </div>
       ))}

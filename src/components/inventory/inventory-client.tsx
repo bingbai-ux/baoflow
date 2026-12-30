@@ -173,7 +173,9 @@ function ItemRow({ item,actor }: { item: InventoryItemRow;actor:string }) {
           <span className="text-[10px] font-normal ml-0.5">{item.unit}</span>
         </span>
         <span className={`text-right fc-num text-[11.5px] ${empty ? 'text-[#B03616]' : 'text-[#84787D]'}`}>
-          {item.cartons_on_hand ?? '—'}<span className="lg:hidden"> 箱</span>
+          {item.cartons_verified && item.cartons_on_hand != null
+            ? <>{item.cartons_on_hand.toLocaleString('ja-JP')}<span className="lg:hidden"> 箱</span></>
+            : <>箱数未確認{item.cartons_on_hand != null && <small className="block">記録 {item.cartons_on_hand.toLocaleString('ja-JP')}箱</small>}</>}
         </span>
         <span className={`text-[11px] truncate ${empty ? 'text-[#B03616]' : 'text-[#84787D]'}`}>
           <span className="lg:hidden">倉庫　</span>{item.warehouse_name || '—'}
@@ -227,7 +229,10 @@ function ItemRow({ item,actor }: { item: InventoryItemRow;actor:string }) {
                     {TX_LABEL[t.tx_type]}
                   </span>
                   <span className="fc-num text-right text-[#351E28]">
-                    {t.quantity_delta > 0 ? '+' : ''}{t.quantity_delta.toLocaleString('ja-JP')} {item.unit}
+                    {t.quantity_delta > 0 ? '+' : ''}{t.quantity_delta.toLocaleString('ja-JP')} {t.quantity_unit || '単位未記録'}
+                    <small className="block text-[var(--muted)]">
+                      {t.cartons_delta == null ? '箱数未確認' : (t.cartons_delta > 0 ? '+' : '') + t.cartons_delta.toLocaleString('ja-JP') + '箱'}
+                    </small>
                   </span>
                   <span className="text-[var(--muted)] max-md:col-span-full">
                     {[t.destination, t.note].filter(Boolean).join(' · ') || ''}
@@ -312,7 +317,10 @@ function TxForm({
   onCancel: () => void
 }) {
   const {submit:save,locked,pending,feedback}=useStockEntry(actor,'movement/'+item.id,onDone)
-  const [seen]=useState(()=>stockVersion(item))
+  // Follow incoming refreshes until the first edit. After editing, preserve
+  // the exact version the operator used so concurrent changes are rejected.
+  const [editing,setEditing]=useState<ReturnType<typeof stockVersion>|null>(null)
+  const seen=editing ?? stockVersion(item)
   const [qty, setQty] = useState('')
   const [date, setDate] = useState(todayInJapan())
   const [destination, setDestination] = useState('')
@@ -333,7 +341,7 @@ function TxForm({
         {isOut ? 'この商品を出庫する' : 'この商品を追加入庫する'}
       </p>
       {feedback}
-      <fieldset disabled={locked} className="flex min-w-0 flex-wrap items-end gap-2">
+      <fieldset disabled={locked} onChangeCapture={()=>{if(!editing)setEditing(seen)}} className="flex min-w-0 flex-wrap items-end gap-2">
         <legend className="text-[13px] mb-2">保存前の在庫　{seen.quantity.toLocaleString('ja-JP')}{seen.unit}
           {qty&&Number.isSafeInteger(Number(qty))&&Number(qty)>0&&
             <> → 保存後　{(seen.quantity+(isOut?-1:1)*Number(qty)).toLocaleString('ja-JP')}{seen.unit}</>}

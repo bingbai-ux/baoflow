@@ -9,12 +9,12 @@ import type { InventoryItemRow, OutboundHistoryRow } from '../actions/inventory'
 import type { ShipmentRequestRow } from '../actions/shipment-requests'
 
 export type CustomerStock = Pick<InventoryItemRow,'id'|'item_name'|'item_code'|'unit'|'quantity_on_hand'|
-  'cartons_on_hand'|'thumbnail_url'|'warehouse_name'|'location_note'>
+  'cartons_on_hand'|'thumbnail_url'|'warehouse_name'|'location_note'|'cartons_verified'> & {reserved_quantity:number}
 export type CustomerRequest = Pick<ShipmentRequestRow,'id'|'request_no'|'destination_name'|'created_at'|'desired_date'|'status'> & {
-  items: { quantity:number; item:{item_name:string} }[]
+  items: { quantity:number; item:{item_name:string;unit:string} }[]
 }
 export type CustomerInbound = Pick<InboundShipmentRow,'id'|'deal_id'|'shipment_no'|'tracking_number'|'eta_date'> & {
-  lines:Pick<InboundShipmentRow['lines'][number],'item_name'|'expected_quantity'>[]
+  lines:Pick<InboundShipmentRow['lines'][number],'item_name'|'expected_quantity'|'quantity_unit'>[]
 }
 type Account = {id:string; profileId:string; role:string; label:string|null; company:string|null
   dateMode:'inline'|'separate'|'unavailable';dates:unknown;orders:unknown}
@@ -59,23 +59,24 @@ export async function customerWorkspace(db:Pick<Database,'rpc'>) {
         break
       }
       case 'stock': {
-        const {id,item_name,item_code,unit,quantity_on_hand,cartons_on_hand,thumbnail_url,warehouse_name,location_note}=row.payload
-        if(!Number.isSafeInteger(quantity_on_hand))throw invalid()
-        items.push({id,item_name,item_code,unit,quantity_on_hand,cartons_on_hand,thumbnail_url,warehouse_name,location_note})
+        const {id,item_name,item_code,unit,quantity_on_hand,reserved_quantity,cartons_on_hand,cartons_verified,thumbnail_url,warehouse_name,location_note}=row.payload
+        if(!Number.isSafeInteger(quantity_on_hand) || !Number.isSafeInteger(reserved_quantity) || reserved_quantity < 0 ||
+           (cartons_verified === true && (!Number.isSafeInteger(cartons_on_hand) || Number(cartons_on_hand) < 0))) throw invalid()
+        items.push({id,item_name,item_code,unit,quantity_on_hand,reserved_quantity,cartons_on_hand,cartons_verified,thumbnail_url,warehouse_name,location_note})
         break
       }
       case 'arrival': {
         const {id,deal_id,shipment_no,tracking_number,eta_date,lines}=row.payload
         if(!Array.isArray(lines)||lines.some(x=>!Number.isSafeInteger(x.expected_quantity)))throw invalid()
-        inbound.push({id,deal_id,shipment_no,tracking_number,eta_date,lines:lines.map(({item_name,expected_quantity})=>
-          ({item_name,expected_quantity}))})
+        inbound.push({id,deal_id,shipment_no,tracking_number,eta_date,lines:lines.map(({item_name,expected_quantity,quantity_unit})=>
+          ({item_name,expected_quantity,quantity_unit}))})
         break
       }
       case 'request': {
         const {id,request_no,destination_name,created_at,desired_date,status,items:lines}=row.payload
         if(!Array.isArray(lines)||lines.some(x=>!x.item||!Number.isSafeInteger(x.quantity)))throw invalid()
         requests.push({id,request_no,destination_name,created_at,desired_date,status,
-          items:lines.map(({quantity,item})=>({quantity,item:{item_name:item.item_name}}))})
+          items:lines.map(({quantity,item})=>({quantity,item:{item_name:item.item_name,unit:item.unit}}))})
         break
       }
       case 'sent': {
@@ -97,5 +98,5 @@ export async function customerWorkspace(db:Pick<Database,'rpc'>) {
   if(!['inline','separate','unavailable'].includes(dateMode) || (dateMode==='separate')!==(ids.length>200))throw invalid()
   const dates=dateMode==='separate'?await loadCustomerDateSummaries(db,ids):
     customerCalendar(ids,dateMode==='inline'?head.payload.dates:null)
-  return {userLabel:head.payload.label,company:head.payload.company,items,inbound,requests,outbound,deals,dates}
+  return {actorId:head.payload.id,companyId:head.company_id,userLabel:head.payload.label,company:head.payload.company,items,inbound,requests,outbound,deals,dates}
 }

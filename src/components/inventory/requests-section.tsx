@@ -24,6 +24,13 @@ interface Props {
 
 export function RequestsSection({ requests, mode }: Props) {
   const [search,setSearch]=useState('')
+  // Always count the whole authorized queue, including rows hidden by search.
+  const reserved = new Map<string,number>()
+  for (const r of requests) {
+    if (r.status === 'confirmed') for (const line of r.items) {
+      reserved.set(line.item_id,(reserved.get(line.item_id) ?? 0) + line.quantity)
+    }
+  }
   const visible=requests.filter(r=>matchesSearch(search,[r.request_no,r.client?.company_name,r.destination_name,...r.items.map(i=>i.item?.item_name)]))
   const order = mode === 'staff' ? ['requested','confirmed','shipped'] : ['confirmed','shipped','requested']
   const active = visible.filter((r) => r.status === 'requested' || r.status === 'confirmed' || r.status === 'shipped')
@@ -33,7 +40,7 @@ export function RequestsSection({ requests, mode }: Props) {
   return (
     <div className="space-y-3">
       <p className="text-[12px] text-[#84787D] font-body">
-        {mode==='staff'?'依頼内容と在庫を確認して承認してください。承認後は倉庫が出荷・納品を記録します。':'承認済みの依頼を出荷し、到着後に納品完了を記録してください。営業承認待ちの依頼は操作できません。'}
+        {mode==='staff'?'依頼内容と在庫を確認して承認してください。承認すると在庫を確保し、倉庫が出荷・納品を記録します。':'承認済みの依頼を出荷し、到着後に納品完了を記録してください。営業承認待ちの依頼は操作できません。'}
       </p>
       {requests.length>0&&<SearchField label="依頼番号・商品・届け先で検索" value={search} onChange={setSearch} count={visible.length}/>}
       {active.length === 0 && (!search || !done.length) && (
@@ -42,7 +49,7 @@ export function RequestsSection({ requests, mode }: Props) {
         </p>
       )}
       {active.map((r) => (
-        <RequestCard key={r.id} request={r} mode={mode} />
+        <RequestCard key={r.id} request={r} mode={mode} reserved={reserved} />
       ))}
       {done.length > 0 && (
         <details open={!!search || undefined} className="bg-[#FBFAF6] rounded-[16px] border border-[#E2E1DA]">
@@ -51,7 +58,7 @@ export function RequestsSection({ requests, mode }: Props) {
           </summary>
           <div className="px-2 pb-2 space-y-2">
             {done.map((r) => (
-              <RequestCard key={r.id} request={r} mode={mode} />
+              <RequestCard key={r.id} request={r} mode={mode} reserved={reserved} />
             ))}
           </div>
         </details>
@@ -60,15 +67,27 @@ export function RequestsSection({ requests, mode }: Props) {
   )
 }
 
-function RequestCard({ request: r, mode }: { request: ShipmentRequestRow; mode: 'staff' | 'logistics' }) {
+function RequestCard({ request: r, mode, reserved }: { request: ShipmentRequestRow; reserved: Map<string,number>; mode: 'staff' | 'logistics' }) {
   const router = useRouter()
   const { toast } = useUi()
   const [pending, startTransition] = useTransition()
 
   const demand = new Map<string, number>()
-  for (const line of r.items) demand.set(line.item_id,(demand.get(line.item_id) || 0) + line.quantity)
+  const grouped = new Map<string,ShipmentRequestRow['items']>()
+  for (const line of r.items) {
+    demand.set(line.item_id,(demand.get(line.item_id) || 0) + line.quantity)
+    if(!grouped.has(line.item_id))grouped.set(line.item_id,[])
+    grouped.get(line.item_id)!.push(line)
+  }
   const checkStock = r.status === 'confirmed' || r.status === 'requested'
-  const unavailable = !r.items.length || r.items.some(i => i.item?.quantity_on_hand == null || i.item.quantity_on_hand < demand.get(i.item_id)!)
+  const heldElsewhere = (id:string) => (reserved.get(id) ?? 0) - (r.status === 'confirmed' ? demand.get(id)! : 0)
+  const unavailable = !r.items.length || r.items.some(i => i.item?.quantity_on_hand == null ||
+    i.item.quantity_on_hand - heldElsewhere(i.item_id) < demand.get(i.item_id)!)
+  const shortages=Array.from(grouped.values(),([line])=>{
+    if(line.item?.quantity_on_hand==null)return null
+    const missing=demand.get(line.item_id)!-Math.max(0,line.item.quantity_on_hand-heldElsewhere(line.item_id))
+    return missing>0 ? line.item.item_name+' は '+missing.toLocaleString('ja-JP')+' '+line.item.unit+' 不足' : null
+  }).filter(Boolean)
   const run = (fn: (id: string) => Promise<{ success: boolean; error?: string }>, ok: string) =>
     startTransition(async () => {
       const res = await fn(r.id)
@@ -76,14 +95,15 @@ function RequestCard({ request: r, mode }: { request: ShipmentRequestRow; mode: 
         toast(ok)
         router.refresh()
       } else {
-        toast(res.error || '失敗しました', 'warn')
+        toast(res.error || '再読込して依頼の状態をご確認ください。', 'warn')
+        router.refresh()
       }
     })
 
   return (
     <div className="bg-white rounded-[16px] border border-[#E2E1DA]">
       <div className="px-4 py-2.5 flex items-center gap-2.5 flex-wrap border-b border-[#EFEFEA]">
-        <span className="fc-num text-[11px] text-[#84787D]">{r.request_no}</span>
+        <span className="fc-num break-all text-[11px] text-[#84787D]">{r.request_no}</span>
         <span className="text-[12.5px] font-bold text-[#351E28]">
           {r.client?.short_name || r.client?.company_name || '—'}
         </span>
@@ -105,15 +125,26 @@ function RequestCard({ request: r, mode }: { request: ShipmentRequestRow; mode: 
       </div>
 
       <ul className="inbound-lines" aria-label="出荷明細">
-        {r.items.map(i => (
-          <li key={i.id}>
-            <div className="inbound-name"><strong>{i.item?.item_name || '商品未確認'}</strong></div>
-            <div>出荷数 <strong>{i.quantity.toLocaleString('ja-JP')} {i.item?.unit}</strong></div>
-            {checkStock && <div>現在庫 {i.item?.quantity_on_hand?.toLocaleString('ja-JP') ?? '未確認'}</div>}
+        {Array.from(grouped.values(),lines => {
+          const i=lines[0]
+          return <li key={i.item_id}>
+            <div className="inbound-name"><strong>{i.item?.item_name || '商品未確認'}</strong>
+              {lines.some(l=>l.note) && lines.map(l=><small key={l.id} className="block">{l.quantity.toLocaleString('ja-JP')} {i.item?.unit}　{l.note}</small>)}
+            </div>
+            <div>出荷数 <strong>{demand.get(i.item_id)!.toLocaleString('ja-JP')} {i.item?.unit}</strong>
+              {lines.length>1 && <small className="block">内訳 {lines.map(l=>l.quantity.toLocaleString('ja-JP')).join(' + ')}</small>}
+            </div>
+            {checkStock && <div>現在庫 {i.item?.quantity_on_hand?.toLocaleString('ja-JP') ?? '未確認'} {i.item?.unit}
+              {!!heldElsewhere(i.item_id) && i.item && <small className="block">
+                他の依頼で {heldElsewhere(i.item_id).toLocaleString('ja-JP')} {i.item.unit} 確保済み ・ この依頼に使える数 {Math.max(0,i.item.quantity_on_hand-heldElsewhere(i.item_id)).toLocaleString('ja-JP')} {i.item.unit}
+              </small>}
+            </div>}
           </li>
-        ))}
+        })}
       </ul>
-      {unavailable && checkStock && <p role="alert" className="stock-diff px-4 py-2">必要な数量の在庫を確認できません。運営担当者と在庫を確認してください。</p>}
+      {unavailable && checkStock && <p role="alert" className="stock-diff px-4 py-2">{
+        shortages.length ? shortages.join('、')+'しています。' : '必要な数量の在庫を確認できません。'
+      }{mode==='staff' ? '入庫予定と他の承認済み依頼を確認してください。' : '運営担当者と在庫を確認してください。'}</p>}
       {(r.status === 'requested' || r.status === 'confirmed' || r.status === 'shipped') && (
         <div className="px-4 py-2.5 border-t border-[#EFEFEA] flex items-center gap-2 flex-wrap">
           {r.status !== 'requested' && <a
@@ -128,7 +159,7 @@ function RequestCard({ request: r, mode }: { request: ShipmentRequestRow; mode: 
           {r.status === 'requested' && mode === 'staff' && (
             <button
               type="button"
-              onClick={() => run(confirmShipmentRequest, '依頼を確認済みにしました')}
+              onClick={() => run(id => confirmShipmentRequest(id,r.items.map(i=>[i.id,i.item_id,i.quantity])), '承認して出荷分を確保しました')}
               disabled={pending || unavailable}
               className="rounded-full bg-[#351E28] text-[#C9A2B8] text-[12px] font-bold px-4 min-h-[44px] disabled:opacity-40 hover:brightness-95"
             >

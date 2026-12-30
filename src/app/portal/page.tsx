@@ -10,14 +10,14 @@ import { todayInJapan } from '@/lib/process/stages'
 
 export default async function PortalHome() {
   const supabase = await createClient()
-  const {userLabel,company,deals,items,inbound,requests,outbound,dates}=await customerWorkspace(supabase)
+  const {userLabel,company,companyId,actorId,deals,items,inbound,requests,outbound,dates}=await customerWorkspace(supabase)
   const shell = {
     title: 'お客様ページ',
     loginPath: '/portal/login',
     userLabel,
   }
 
-  if (!company) {
+  if (!company || !companyId) {
     return (
       <PortalShell {...shell}>
         <div className="bg-white rounded-[16px] border p-8" style={{ borderColor: 'rgba(229,163,46,0.25)' }}>
@@ -33,7 +33,7 @@ export default async function PortalHome() {
 
   return (
     <PortalShell {...shell} wide>
-      <ClientPortal asOf={Date.now()} clientName={company} items={items} requests={requests} today={todayInJapan()}
+      <ClientPortal key={actorId+companyId} actorId={actorId} companyId={companyId} asOf={Date.now()} clientName={company} items={items} requests={requests} today={todayInJapan()}
         inbound={inbound} outbound={outbound} deals={deals} dates={dates}/>
     </PortalShell>
   )

@@ -12,6 +12,10 @@ import {SearchField,matchesSearch} from '@/components/ui/search-field'
 const fields=[['cartons','請求対象カートン数'],['monthly_rate','保管単価（円/CTN・月）'],['in_count','入庫回数'],['in_rate','入庫単価（円/回）'],['out_count','出庫回数'],['out_rate','出庫単価（円/回）'],['tax_rate','消費税率（%）']] as const
 const control='w-full rounded-[10px] border border-[#E2E1DA] bg-white p-2 text-[12px] min-h-[44px]'
 const button='rounded-full min-h-[44px] px-4 text-[12px] font-bold border border-[#E2E1DA] disabled:opacity-40'
+function blankInvoice(recipient=''){
+ return {month:'',issue_date:'',due_date:'',cartons:'',monthly_rate:'',in_count:'0',in_rate:'0',out_count:'0',out_rate:'0',tax_rate:'',recipient,payment_details:'',basis:''}
+}
+
 export function StorageInvoices({clients}:{clients:{id:string;company_name:string;email?:string|null}[]}){
  const {toast,mailReady}=useUi(),recovery=useWorkflowRequest('storage-invoice','storage_invoice')
  const [saving,start]=useTransition()
@@ -24,8 +28,18 @@ export function StorageInvoices({clients}:{clients:{id:string;company_name:strin
  const pending=saving||sending
  const [bills,setBills]=useState<StorageBill[]>([]),[error,setError]=useState<string|null>(null),[loading,setLoading]=useState(true),[search,setSearch]=useState(''),[showForm,setShowForm]=useState(false),[issued,setIssued]=useState<StorageBill|null>(null)
  const [clientId,setClient]=useState(''),[sendBill,setSendBill]=useState<StorageBill|null>(null)
- const [text,setText]=useState({month:'',issue_date:'',due_date:'',cartons:'',monthly_rate:'',in_count:'0',in_rate:'0',out_count:'0',out_rate:'0',tax_rate:'',recipient:'',payment_details:'',basis:''})
+ const [text,setText]=useState(()=>blankInvoice())
  const [method,setMethod]=useState<'end_of_month'|'mid_month_avg'>('end_of_month'),[confirmed,setConfirmed]=useState(false)
+ const changeClient=(next:string)=>{
+  if(next===clientId||pending)return
+  const initial=blankInvoice(clients.find(c=>c.id===clientId)?.email||'')
+  const dirty=confirmed||method!=='end_of_month'||Object.entries(initial).some(([key,value])=>text[key as keyof typeof text]!==value)
+  if(dirty&&!window.confirm('請求先を変更すると、入力した期間・数量・料金・振込先などが消えます。変更しますか？'))return
+  setClient(next)
+  setText(blankInvoice(clients.find(c=>c.id===next)?.email||''))
+  setMethod('end_of_month')
+  setConfirmed(false)
+ }
  const refresh=useCallback(async()=>{
   const sequence=Symbol()
   generation.current=sequence
@@ -88,7 +102,7 @@ export function StorageInvoices({clients}:{clients:{id:string;company_name:strin
   {issued&&<div role="status" className="rounded-[16px] bg-[#D7EFFF] p-4 text-[12px] space-y-2"><p className="font-bold">{issued.snapshot?.document_number} を保存しました。次はPDFの内容を確認してください。</p><a className={`${button} bg-white inline-flex items-center`} href={`/api/storage-invoices/${issued.id}/pdf`} target="_blank" rel="noreferrer">発行したPDFを確認</a><button type="button" className={`${button} ml-2`} onClick={()=>{setIssued(null);setShowForm(true)}}>新しい請求を入力</button></div>}
   {showForm&&<div className="bg-white border border-[#E2E1DA] rounded-[16px] p-4 space-y-3">
    <h3 className="font-bold text-[13px]">1. 請求先・対象期間</h3>
-   <label className="block text-[12px]">クライアント<select aria-label="クライアント" className={control} value={clientId} onChange={e=>{setClient(e.target.value);setConfirmed(false);setText(t=>({...t,recipient:clients.find(c=>c.id===e.target.value)?.email||''}))}} disabled={pending}><option value="">選択してください</option>{clients.map(c=><option key={c.id} value={c.id}>{c.company_name}</option>)}</select></label>
+   <label className="block text-[12px]">クライアント<select aria-label="クライアント" className={control} value={clientId} onChange={e=>changeClient(e.target.value)} disabled={pending}><option value="">選択してください</option>{clients.map(c=><option key={c.id} value={c.id}>{c.company_name}</option>)}</select></label>
    <div className="grid gap-3 sm:grid-cols-3">{(['month','issue_date','due_date'] as const).map((key,n)=><label key={key} className="text-[12px]">{['請求対象月','発行日','支払期限'][n]}<input className={control} type={key==='month'?'month':'date'} value={text[key]} onChange={e=>{setConfirmed(false);setText(t=>({...t,[key]:e.target.value}))}} disabled={pending}/></label>)}</div>
    <label className="block text-[12px]">算定方式<select aria-label="算定方式" className={control} value={method} onChange={e=>{setMethod(e.target.value as typeof method);setConfirmed(false)}} disabled={pending}><option value="end_of_month">月末確定量</option><option value="mid_month_avg">月中平均確定量</option></select></label>
    <h3 className="font-bold text-[13px] pt-2 border-t border-[#EFEFEA]">2. 倉庫で確定した数量・契約料金</h3>

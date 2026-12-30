@@ -8,7 +8,7 @@ const actor='11111111-1111-4111-8111-111111111111'
 const account={id:'account',section:'account',company_id:'client',ordinal:0,
   payload:{id:actor,profileId:actor,role:'client',orders:[],dateMode:'inline',dates:{},company:'青空',label:'検証担当',email:'INTERNAL'}}
 const inventory=Array.from({length:402},(_,i)=>({id:'stock:'+i,section:'stock',company_id:'client',ordinal:i+1,
-  payload:{id:String(i),quantity_on_hand:i,item_name:'紙カップ',note:'INTERNAL'}}))
+  payload:{id:String(i),quantity_on_hand:i,reserved_quantity:0,item_name:'紙カップ',note:'INTERNAL'}}))
 const source=[account,...inventory]
 type Page=Parameters<typeof customerWorkspace>[0]
 function runtime(rows:unknown[],calls:number[],errorAt=-1){
@@ -82,7 +82,10 @@ test('changed actor, tenant, missing page, unknown row, bad quantity or noncumul
     await assert.rejects(load([{...account,payload:{...account.payload,...patch}},...inventory]))
   await assert.rejects(load(source,200))
   for(const change of [{company_id:'other'},{section:'private'},{ordinal:1},{id:'stock:foreign'},
-    {payload:{...inventory[399].payload,quantity_on_hand:null}}]){
+    {payload:{...inventory[399].payload,quantity_on_hand:null}},
+    {payload:{...inventory[399].payload,reserved_quantity:undefined}},
+    {payload:{...inventory[399].payload,reserved_quantity:-1}},
+    {payload:{...inventory[399].payload,cartons_on_hand:null,cartons_verified:true}}]){
     const altered=[...source]
     altered[400]={...inventory[399],...change} as typeof inventory[number]
     await assert.rejects(load(altered))

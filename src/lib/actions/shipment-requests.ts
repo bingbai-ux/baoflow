@@ -38,13 +38,6 @@ export interface ShipmentRequestRow {
   items: ShipmentRequestItemRow[]
 }
 
-function genRequestNo(): string {
-  const d = new Date()
-  const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`
-  const rand = Math.random().toString(36).slice(2, 6).toUpperCase()
-  return `SR-${ymd}-${rand}`
-}
-
 export async function listShipmentRequests(): Promise<{
   requests: ShipmentRequestRow[]
   error: string | null
@@ -68,7 +61,7 @@ export interface CreateRequestInput {
 }
 
 export async function createShipmentRequest(
-  input: CreateRequestInput
+  input: CreateRequestInput, requestId: string, expectedActor: string
 ): Promise<{ success: boolean; error?: string; requestNo?: string }> {
   const supabase = await createClient()
   const {
@@ -76,17 +69,20 @@ export async function createShipmentRequest(
   } = await supabase.auth.getUser()
   if (!user) return { success: false, error: 'ログインしてください' }
 
+  if (user.id!==expectedActor) return {success:false,error:'ログイン中の担当者が変わりました。再読込して確認してください。'}
   if (!input.items?.length || input.items.some((i) => !i.item_id || !isInventoryInteger(i.quantity, 1))) {
     return { success: false, error: '商品を選び、数量を1以上の整数で入力してください' }
   }
   if (!input.destination_name?.trim()) return { success: false, error: 'お届け先を入力してください' }
-  const requestNo = genRequestNo()
-  const { data, error } = await supabase.rpc('create_shipment_request_atomic', {
-    p_input: input, p_request_no: requestNo,
+  const { data, error } = await supabase.rpc('phase1_request_shipment', {
+    p_input: input, p_request_id: requestId,
   })
   if (error) return { success: false, error: inventoryRpcError(error) }
 
-  if (!data?.success) return {success:false, error:'出荷の記録を確認できません。再読込して履歴をご確認ください。'}
+  if (!data?.success || data.requestNo !== 'SR-' + requestId.toLowerCase().replaceAll('-', '')) {
+    return {success:false, error:'受付を確認できません。出荷依頼履歴を確認してください。'}
+  }
+  const requestNo = data.requestNo
   revalidatePath('/')
   revalidatePath('/inventory')
   revalidatePath('/portal')
@@ -97,8 +93,7 @@ export async function createShipmentRequest(
 async function setRequestStatus(
   requestId: string,
   from: RequestStatus[],
-  to: RequestStatus,
-  extra?: Record<string, unknown>
+  to: 'cancelled' | 'delivered'
 ): Promise<{ success: boolean; error?: string }> {
   const supabase = await createClient()
   const {
@@ -106,7 +101,7 @@ async function setRequestStatus(
   } = await supabase.auth.getUser()
   if (!user) return { success: false, error: 'ログインしてください' }
 
-  if (to === 'confirmed' || to === 'cancelled') {
+  if (to === 'cancelled') {
     const denied = await requireSalesAccess(supabase)
     if (denied) return { success:false, error:denied }
   }
@@ -121,7 +116,7 @@ async function setRequestStatus(
 
   const { error } = await supabase
     .from('shipment_requests')
-    .update({ status: to, ...(extra || {}) })
+    .update({ status: to })
     .eq('id', requestId)
     .in('status', from)
     .select('id')
@@ -135,12 +130,17 @@ async function setRequestStatus(
   return { success: true }
 }
 
-export async function confirmShipmentRequest(requestId: string) {
+export async function confirmShipmentRequest(requestId: string, lines: [string,string,number][]) {
   const supabase = await createClient()
-  const {
-    data: { user },
-  } = await supabase.auth.getUser()
-  return setRequestStatus(requestId, ['requested'], 'confirmed', { confirmed_by: user?.id })
+  const denied = await requireSalesAccess(supabase)
+  if (denied) return {success:false,error:denied}
+  const {data,error}=await supabase.rpc('phase1_confirm_shipment',{p_id:requestId,p_lines:lines})
+  if (error || data?.success !== true) return {success:false,error:error ? inventoryRpcError(error) : '承認結果を確認できません。再読込してください。'}
+  revalidatePath('/')
+  revalidatePath('/inventory')
+  revalidatePath('/portal')
+  revalidatePath('/logistics')
+  return {success:true}
 }
 
 export async function cancelShipmentRequest(requestId: string) {

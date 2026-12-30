@@ -226,7 +226,7 @@ test('運営が発送記録から入庫予定を作成し、倉庫が実数で�
   await save.click()
   await expect(page.getByText(/受入数を入力してください/)).toBeVisible()
   await qty.fill('498')
-  await expect(page.getByText('予定より 2 不足')).toBeVisible()
+  await expect(page.getByText('予定より 2個 不足')).toBeVisible()
   await fits(page)
   await save.click()
   await expect.poll(async()=>(await state(request)).inventory_items[0]?.quantity_on_hand).toBe(498)

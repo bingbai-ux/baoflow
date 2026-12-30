@@ -59,6 +59,9 @@ await db.exec('create policy factory_read_own_order on factory_purchase_orders f
 
 await db.exec(readFileSync(new URL('../../supabase/migrations/20261230110000_phase1_warehouse_scope.sql',import.meta.url),'utf8'))
 
+// Columns added by the separate unit migration. This suite isolates invitation and portal access.
+await db.exec(`alter table inventory_items add column if not exists cartons_verified boolean;
+  alter table inbound_shipment_items add column if not exists quantity_unit text;`)
 await db.exec(readFileSync(new URL('../../supabase/migrations/20261230112000_phase1_customer_workspace.sql',import.meta.url),'utf8'))
 
 await db.exec(readFileSync(new URL('../../supabase/migrations/20261230115000_phase1_page_actor.sql',import.meta.url),'utf8'))

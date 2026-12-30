@@ -203,7 +203,10 @@ test('actual local Supabase representative workflow with distinct authenticated 
  await permission(true)
  await checkCosts('logistics',connections.get('logistics')!)
 
- await role('logistics');await page.goto('/logistics');await page.getByRole('button',{name:'届いた → 検収して入庫',exact:true}).click();await page.getByRole('button',{name:'この数で入庫を確定する',exact:true}).click();await expect.poll(async()=>(await state()).inventory_items[0]?.quantity_on_hand).toBe(1000)
+ await role('logistics');await page.goto('/logistics');await page.getByRole('button',{name:'届いた → 検収して入庫',exact:true}).click();
+ await page.getByRole('combobox',{name:/の受入単位$/}).selectOption('個')
+ await page.getByRole('spinbutton',{name:/の実箱数$/}).fill('10')
+ await page.getByRole('button',{name:'この数で入庫を確定する',exact:true}).click();await expect.poll(async()=>(await state()).inventory_items[0]?.quantity_on_hand).toBe(1000)
  // Extend the actual journey through storage billing and a captured PDF email before shipment.
  await role('sales');await page.goto('/inventory');await page.getByText(clientName,{exact:true}).click()
  const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jhJkAAAAASUVORK5CYII=','base64')
