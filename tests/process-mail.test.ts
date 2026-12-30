@@ -107,9 +107,10 @@ test('受信口: 署名が正しい知らせだけ受け、本文を取りに行
     if (path === '/emails/receiving/mail-0001') return res.end(JSON.stringify({ text: '了解しました。\n\n> 引用', html: null }))
     if (path === '/emails/receiving/mail-0001/attachments') return res.end(JSON.stringify({ data: [{ filename: '写真 1.jpg', content_type: 'image/jpeg', size: 3, download_url: `http://127.0.0.1:${port}/dl/1` }, { filename: 'logo.png', content_disposition: 'inline', download_url: `http://127.0.0.1:${port}/dl/2` }] }))
     if (path === '/dl/1') return res.end(Buffer.from([1, 2, 3]))
-    if (path === '/rest/v1/rpc/record_inbound_mail') return res.end(JSON.stringify({ success: true, already: false }))
-    if (path === '/rest/v1/rpc/add_inbound_mail_files') return res.end(JSON.stringify({ success: true, saved: 1 }))
-    if (path.startsWith('/storage/v1/object/deal-images/')) return res.end(JSON.stringify({ Key: path }))
+    if (path === '/rest/v1/rpc/phase1_receive_mail') return res.end(JSON.stringify({ success: true, already: false, parts:[{id:deal,state:'pending',position:1}] }))
+    if (path === '/rest/v1/rpc/phase1_receive_part') return res.end('true')
+    if (path.startsWith('/storage/v1/object/bao-case-files/')&&req.method==='POST') return res.end(JSON.stringify({ Key: path }))
+    if (path.includes('/bao-case-files/')&&req.method==='GET')return res.end(Buffer.from([1,2,3]))
     res.statusCode = 404; res.end('{}')
   })
   await new Promise<void>(r => server.listen(0, '127.0.0.1', r))
@@ -125,14 +126,22 @@ test('受信口: 署名が正しい知らせだけ受け、本文を取りに行
     assert.equal(calls.length, 0, '署名が違うときは、どこにも問い合わせない')
     assert.deepEqual(await (await send(JSON.stringify({ type: 'email.sent', data: {} }))).json(), { ignored: 'not_email_received' })
     assert.deepEqual(await (await send(JSON.stringify({ type: 'email.received', data: { email_id: 'mail-0009', to: ['someone@reply.example.test'] } }))).json(), { ignored: 'not_reply_address' })
+    const mixed=JSON.parse(event)
+    mixed.data.cc=[mixed.data.to[0].replace('c-','f-')]
+    assert.equal((await send(JSON.stringify(mixed))).status,409)
+    assert.equal(calls.length,0)
     const res = await send(event)
     assert.deepEqual(await res.json(), { ok: true, files: 1, failed: 0 })
-    const rec = calls.find(c => c.path === '/rest/v1/rpc/record_inbound_mail')!.body as Record<string, unknown>
+    const rec = calls.find(c => c.path === '/rest/v1/rpc/phase1_receive_mail')!.body as Record<string, unknown>
     assert.deepEqual([rec.p_deal_id, rec.p_party, rec.p_body, rec.p_subject], [deal, 'client', '了解しました。', 'Re: お見積書'])
-    const reg = calls.find(c => c.path === '/rest/v1/rpc/add_inbound_mail_files')!.body as { p_files: Array<{ name: string; saved: boolean; storage_path: string }> }
-    assert.equal(reg.p_files.length, 1, '本文に埋め込まれた画像（署名のロゴなど）は添付として扱わない')
-    assert.equal(reg.p_files[0].saved, true); assert.match(reg.p_files[0].storage_path, new RegExp(`^${deal}/[0-9a-f-]{36}_[_]+1\\.jpg$`))
-    assert.ok(calls.some(c => c.path.startsWith(`/storage/v1/object/deal-images/${deal}/`)))
+    assert.deepEqual(rec.p_attachments,[{name:'写真 1.jpg',type:'image/jpeg',source:null}])
+    const reg=calls.filter(c=>c.path==='/rest/v1/rpc/phase1_receive_part')
+    assert.equal(reg.length,1,'本文に埋め込まれた画像（署名のロゴなど）は添付として扱わない')
+    const saved=reg[0].body as Record<string,unknown>
+    assert.deepEqual([saved.p_bytes,saved.p_hold,saved.p_id],[3,null,deal])
+    assert.match(String(saved.p_digest),/^[a-f0-9]{64}$/)
+    assert.ok(calls.some(c=>c.path.startsWith('/storage/v1/object/bao-case-files/'+deal+'/mail/')))
+    assert.equal(calls.some(c=>c.path.includes('deal-images')||c.path.includes('public/')||c.path==='/dl/2'),false)
   } finally { server.close() }
 })
 

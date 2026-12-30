@@ -152,11 +152,13 @@ export async function deleteDesignImage(
 
   const { data: existing } = await supabase
     .from('deal_design_files')
-    .select('id, deal_id, storage_path')
+    .select('id, deal_id, storage_path, file_url, category')
     .eq('id', fileId)
     .single()
 
   if (!existing) return { success: false, error: '対象が見つかりません' }
+  if (existing.file_url?.startsWith('/api/case-files/')&&existing.category==='mail_in')
+    return {success:false,error:'受信原本はここでは削除できません。'}
 
   const { error } = await supabase.from('deal_design_files').delete().eq('id', fileId).select('id').single()
   if (error) return { success: false, error: error.message }

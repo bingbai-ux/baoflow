@@ -1,5 +1,6 @@
 // Only disposable fixtures. Do not print CLI status, Docker environments or test credentials.
 import { spawnSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -71,6 +72,8 @@ function run(workdir) {
       NEXT_PUBLIC_SUPABASE_URL:status.API_URL,NEXT_PUBLIC_SUPABASE_ANON_KEY:status.ANON_KEY,
       SUPABASE_SERVICE_ROLE_KEY:status.SERVICE_ROLE_KEY,NEXT_PUBLIC_APP_URL:'http://127.0.0.1:3200',
       RESEND_API_KEY:'local-capture-only-no-provider-key',RFQ_MAIL_FROM:'Synthetic BAO <sender@example.test>',
+      ...(provision?{RESEND_WEBHOOK_SECRET:randomBytes(32).toString('base64'),
+        RESEND_API_BASE:'http://127.0.0.1:1/mail-fixture',MAIL_REPLY_DOMAIN:'reply.example.test'}:{}),
       ...(reviewFixture?{BAO_REVIEW_AI_APPROVED:'1',BAO_TEST_REVIEW:'fixture',
         OPENAI_BASE_URL:'http://127.0.0.1:1/fixture',OPENAI_API_KEY:'test-placeholder-in-memory'}:{}),
       NODE_OPTIONS:'--require='+JSON.stringify(preload)

@@ -201,7 +201,7 @@ function Card({
             {formatFileSize(file.file_size_bytes)}
           </p>
         </div>
-        <button
+        {file.file_url.startsWith('/api/case-files/')&&file.category==='mail_in'?<span className="text-xs">受信原本</span>:<button
           type="button"
           onClick={(e) => {
             e.preventDefault()
@@ -214,7 +214,7 @@ function Card({
           title="削除"
         >
           <Trash2 className="w-3 h-3" />
-        </button>
+        </button>}
       </div>
     </div>
   )

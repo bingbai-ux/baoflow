@@ -8,6 +8,41 @@ import { createTalkLink, draftTalkReply, postTalk, type TalkContext, type TalkPa
 import type { CommChannel, DealCommunication } from '@/lib/types'
 import { WorkDialog } from '@/components/ui/work-dialog'
 import { useUi } from '@/components/ui/ui-store'
+import { createClient } from '@/lib/supabase/client'
+import { readPages } from '@/lib/supabase/read-pages'
+
+type Receipt={id:string;message:string;ordinal:number;file_id:string|null;state:'stored'|'pending'|'held';reason:string|null;name:string}
+function useMailReceipts(deal:string,talks:DealCommunication[]){
+  const source=deal+'/'+talks.filter(t=>t.channel==='email'&&t.author_role!=='staff')
+    .map(t=>t.id).join(',')
+  const [version,refresh]=useState(0)
+  const [result,update]=useState<{key:string;rows:Receipt[];failed:boolean}>()
+  const key=source+'/'+version
+  const needed=!source.endsWith('/')
+  useEffect(()=>{
+    if(!needed)return
+    let gone=false
+    const db=createClient()
+    readPages<Receipt>((from,to)=>db.rpc('phase1_mail_progress',{p_deal_id:deal},{count:'exact'}).order('id').range(from,to))
+      .then(({rows,error})=>{
+        if(!gone)update({key,rows,failed:!!error||rows.some(p=>!['stored','pending','held'].includes(p.state)||(p.state==='stored'&&p.id!==p.file_id))})
+      }).catch(()=>{if(!gone)update({key,rows:[],failed:true})})
+    return ()=>{gone=true}
+  },[deal,key,needed])
+  const current=result?.key===key?result:null
+  const rows=current&&!current.failed?current.rows:[]
+  const busy=needed&&!current
+  const pending=rows.filter(p=>p.state==='pending').length
+  const held=rows.filter(p=>p.state==='held').length
+  const status=busy?<p role="status">受信添付を照合中…</p>:current?.failed||pending||held?
+    <div className="ux-callout" role={current?.failed?'alert':'status'}>
+      {current?.failed?'受信添付を確認できません。':
+        [pending?'未保存 '+pending+'件。再読込しても残る場合は受信記録を確認してください。':'',
+         held?'要確認 '+held+'件。添付ごとの理由を確認してください。':''].filter(Boolean).join(' ')}
+      <button type="button" className="ux-text-action min-h-11" onClick={()=>refresh(x=>x+1)}>添付の状態を再読込</button>
+    </div>:null
+  return {status,rows}
+}
 
 const ghost = 'min-h-[44px] inline-flex items-center justify-center rounded-full border border-[#E2E1DA] bg-white px-3 text-[12px] font-bold text-[#351E28] hover:bg-[#FBFAF6] disabled:opacity-40'
 const dark = 'min-h-[44px] inline-flex items-center justify-center rounded-full bg-[#351E28] px-4 text-[12px] font-bold text-[#C9A2B8] hover:brightness-95 disabled:opacity-40'
@@ -17,6 +52,7 @@ const CHANNEL: Record<CommChannel, string> = { email: 'メール', wechat: 'WeCh
 const when = (iso: string) => new Date(iso).toLocaleString('ja-JP', { timeZone: 'Asia/Tokyo', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 
 export function TalkPanel({ dealId, talks, context }: { dealId: string; talks: DealCommunication[]; context: TalkContext }) {
+  const receipts=useMailReceipts(dealId,talks)
   const router = useRouter()
   const { toast } = useUi()
   const [pending, startTransition] = useTransition()
@@ -72,6 +108,7 @@ export function TalkPanel({ dealId, talks, context }: { dealId: string; talks: D
     <section aria-label="トーク" className="min-w-0"
       data-talk-draft={Object.values(drafts).some(d => d.body.trim() || d.hint.trim()) || undefined}>
       <h2 className="text-[15px] font-bold">トーク <span className="text-[12.5px] font-normal text-[#84787D] tabular-nums">{list.length}件</span></h2>
+      {receipts.status}
       <ol aria-label="やり取り" className="mt-2 max-h-[420px] space-y-2 overflow-y-auto rounded-[12px] bg-[#EFEFEA] p-2">
         {list.map(t => {
           const mine = t.author_role === 'staff' || t.author_role == null, memo = t.channel === 'memo'
@@ -81,6 +118,13 @@ export function TalkPanel({ dealId, talks, context }: { dealId: string; talks: D
                 <p className="text-[11px] tabular-nums opacity-80">{mine ? 'BAO' : t.author_role === 'client' ? '顧客' : '工場'} ・ {CHANNEL[t.channel] || t.channel} ・ {when(t.occurred_at)}</p>
                 {t.subject && <p className="break-words font-bold">{t.subject}</p>}
                 <p className="whitespace-pre-wrap break-words">{t.body}</p>
+                {receipts.rows.filter(p=>p.message===t.id).sort((a,b)=>a.ordinal-b.ordinal).map(p=>
+                  <div key={p.id} className="[overflow-wrap:anywhere]">
+                    {p.state==='stored'?<a className="inline-flex items-center min-h-11 underline" href={'/api/case-files/'+p.id} download>
+                      <bdi>{p.name}</bdi>　ダウンロード</a>:<>
+                      <bdi>{p.name}</bdi> · {p.state==='pending'?'未保存':p.reason==='limit'?'件数上限・原本を確認':
+                        p.reason==='size'?'容量を確認し、必要なら25MB以内で再送を依頼':'保留・原本を照合'}</>}
+                  </div>)}
               </div>
             </li>
           )

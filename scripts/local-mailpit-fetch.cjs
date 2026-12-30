@@ -1,8 +1,26 @@
 // Test-process preload only. Never configured in production or committed as a sender fallback.
 const original=globalThis.fetch
+const interrupted=new Set()
 const { url: api, mailpit } = require('./local-supabase-target.cjs').checkedTarget(process.env)
 globalThis.fetch=async(input,options={})=>{
  const url=typeof input==='string'?input:input instanceof URL?input.href:input.url
+ const inbox='http://127.0.0.1:1/mail-fixture'
+ if(url.startsWith(inbox+'/')&&process.env.RESEND_API_BASE===inbox&&api==='http://127.0.0.1:56081'){
+  const [,kind,id,action]=url.slice(inbox.length).match(/^\/(emails\/receiving|asset)\/(resume-[0-9a-f-]+|twin-[0-9a-f-]+)(?:\/(attachments|1|2|3))?$/)||[]
+  if(!id)throw Error('Unrecognized synthetic mail')
+  if(kind==='asset'){
+   if(options.headers?.Authorization||options.redirect!=='error'||!['1','2'].includes(action))throw Error('Disallowed asset request')
+   if(id.startsWith('resume-')&&action==='2'&&!interrupted.has(id)){
+    interrupted.add(id)
+    return new Response(null,{status:503})
+   }
+   return new Response('SYNTHETIC-'+action)
+  }
+  if(!action)return Response.json({id,text:'SYNTHETIC-MAIL\n納期を確認してください。'})
+  if(action==='attachments')return Response.json({data:[3,2,1].map(n=>({id:'slot-'+n,
+   filename:'資料'+n+'.pdf',size:n===3?27000000:11,content_type:'application/pdf',download_url:inbox+'/asset/'+id+'/'+n}))})
+  throw Error('Unexpected receipt lookup')
+ }
  // In-memory, loopback-only fixture. There is no HTTP request to a model.
  if(url==='http://127.0.0.1:1/fixture/responses'&&process.env.BAO_TEST_REVIEW==='fixture'){
   const body=JSON.parse(options.body)
