@@ -2,6 +2,7 @@
 import { canLeaveWork } from './staff-content'
 
 import Link from 'next/link'
+import { WorkspacePending } from '@/components/shell/workspace-loading'
 import { useRouter } from 'next/navigation'
 import { Bell, PanelLeft, Plus, Search, RotateCw, LogOut, Menu } from 'lucide-react'
 import { useEffect, useRef, useState, useTransition } from 'react'
@@ -38,7 +39,7 @@ export function TopBar() {
   }
   return <header className="work-top no-print">
     <div className="work-brand">
-      <Link href="/" aria-label="BAO Connect ホーム"><b>B</b>BAO Connect</Link>
+      <Link href="/" aria-label="BAO Connect ホーム"><b>B</b>BAO Connect<WorkspacePending /></Link>
       <button aria-label={sidebarCollapsed ? 'ナビを開く' : 'ナビを閉じる'} aria-expanded={!sidebarCollapsed}
         onClick={toggleSidebar} title="サイドバーの表示切替"><PanelLeft size={16}/></button>
     </div>

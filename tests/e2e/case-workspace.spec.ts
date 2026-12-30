@@ -251,3 +251,15 @@ test('狭い画面で商品の未入力箇所へ戻り、トークとナビを�
   expect(after.deal_products).toEqual(before.deal_products)
   expect(after.deal_quotes).toEqual(before.deal_quotes)
 })
+
+test('案件の取得が遅い時だけ読込状況を知らせ、ホームと一覧で再操作できる', async ({ page, request }) => {
+  for (const path of ['/', '/deals']) {
+    await request.post(fixture + '/__slowRead', { data: { table: 'deals' } })
+    await page.goto(path, { waitUntil: 'commit' })
+    const status = page.getByRole('status').filter({ hasText: '案件と次の対応を読み込んでいます' })
+    await expect(status).toBeVisible()
+    await expect(page.locator('form.case-tools input[type=search]')).toBeEnabled()
+    await expect(status).toHaveCount(0)
+    await expect(page.locator('.case-matrix-row:not(.case-matrix-head)')).toHaveCount(1)
+  }
+})

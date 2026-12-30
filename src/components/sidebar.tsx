@@ -2,6 +2,7 @@
 
 import { usePathname, useSearchParams } from 'next/navigation'
 import Link from 'next/link'
+import { WorkspacePending } from '@/components/shell/workspace-loading'
 import { useUi } from '@/components/ui/ui-store'
 import {
   Boxes, Building2, CalendarClock, CheckCheck, CircleAlert, Factory, FileText, FolderOpen,
@@ -68,7 +69,7 @@ export function Sidebar() {
   function items(list: Item[], rail = false) {
     return list.map(([label,href,Icon]) => <Link key={href} href={href} prefetch={false} title={label}
       onClick={() => setDrawer(false)} aria-current={(rail ? current === href.split('?')[0] : selected(href)) ? 'page' : undefined}>
-      <Icon size={rail ? 20 : 16} strokeWidth={1.75} aria-hidden="true"/><span>{label}</span>
+      <Icon size={rail ? 20 : 16} strokeWidth={1.75} aria-hidden="true"/><span>{label}</span><WorkspacePending />
     </Link>)
   }
   const links = (mobile = false) => <div className="work-shortcuts">

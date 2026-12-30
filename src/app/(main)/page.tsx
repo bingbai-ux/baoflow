@@ -5,9 +5,14 @@ import { ArrowUpRight } from 'lucide-react'
 import { CaseList } from '@/components/deals/case-list'
 import { loadCaseWorkspace } from '@/lib/process/cases'
 import { todayInJapan } from '@/lib/process/stages'
+import { presentWorkspace } from '@/components/shell/present-workspace'
 import { createClient } from '@/lib/supabase/server'
 
-export default async function DashboardPage() {
+export default function DashboardPage() {
+  return presentWorkspace(dashboard())
+}
+
+async function dashboard() {
   const db = await createClient()
   const { data: { user } } = await db.auth.getUser()
   if (!user) redirect('/login')
