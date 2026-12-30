@@ -55,7 +55,7 @@ export async function sendPriceOffer(dealId: string): Promise<{ link: string | n
   const supabase = await createClient()
   const accessError = await requireSalesAccess(supabase)
   if (accessError) return { link: null, sent: false, to: null, error: accessError }
-  const { data, error } = await supabase.rpc('create_price_offer', { p_deal_id: dealId })
+  const { data, error } = await supabase.rpc('phase1_create_offer', { p_deal_id: dealId })
   if (error || !data?.success) return { link: null, sent: false, to: null, error: error?.message || 'お見積をつくれませんでした' }
   revalidatePath(`/deals/${dealId}`); revalidatePath('/deals')
   const origin = (process.env.NEXT_PUBLIC_APP_URL || '').replace(/\/$/, '')

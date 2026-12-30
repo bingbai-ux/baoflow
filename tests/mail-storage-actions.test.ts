@@ -71,6 +71,8 @@ function harness(role='sales'){
    if(id==='next/cache')return {revalidatePath:(path:string)=>calls.push({kind:'revalidate',value:path})}
    if(id==='./deal-access')return load('lib/actions/deal-access.ts')
    if(id==='@/lib/deals/rfq-preview')return load('lib/deals/rfq-preview.ts')
+   if(id==='@/lib/process/package-spec')return load('lib/process/package-spec.ts')
+   if(relative==='lib/process/package-spec.ts'&&id==='./roll-spec-notes')return load('lib/process/roll-spec-notes.ts')
    if(id==='@/lib/utils/file-classify')return load('lib/utils/file-classify.ts')
    if(id==='@/lib/utils/storage-invoice')return load('lib/utils/storage-invoice.ts')
    if(id==='@/lib/utils/inventory-validation')return load('lib/utils/inventory-validation.ts')

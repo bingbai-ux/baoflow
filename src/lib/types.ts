@@ -256,6 +256,9 @@ export interface DealFactoryAssignment {
 }
 
 export interface DealQuote {
+  spec_revision?: string | null
+  price_revision?: string | null
+  quantity_unit?: import('./process/package-spec').QuantityUnit | null
   id: string
   deal_id: string
   factory_id: string | null
@@ -857,6 +860,10 @@ export interface UserPreferences {
 }
 
 export interface DealProductVariant {
+  spec_revision?: string | null
+  quantity_unit?: import('./process/package-spec').QuantityUnit | null
+  requested_quantities?: number[] | null
+  specification?: import('./process/package-spec').PackageSpec | null
   id: string
   product_id: string
   variant_label: string

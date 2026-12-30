@@ -33,12 +33,12 @@ export default async function QuoteBuilderPage({
       .order('product_no'),
     supabase
       .from('deal_product_variants')
-      .select('id, product_id, variant_label, material, width_mm, height_mm, depth_mm, deal_products!inner(deal_id)')
+      .select('id, product_id, variant_label, quantity_unit, spec_revision, requested_quantities, material, width_mm, height_mm, depth_mm, deal_products!inner(deal_id)')
       .eq('deal_products.deal_id', id),
     supabase
       .from('deal_quotes')
       .select(
-        'id, deal_id, variant_id, factory_id, factory_response, pricing_snapshot, factory:factories(factory_name), version, quantity, moq, factory_unit_price_usd, factory_calculated_freight_usd, domestic_china_freight_usd, china_freight_usd, plate_fee_usd, pantone_color_fee_usd, sample_cost_usd, sample_shipping_usd, other_fees_usd, exchange_rate, cost_ratio, unit_cost_usd, total_cost_usd, selling_price_jpy, total_billing_jpy, total_billing_tax_jpy, status'
+        'id, deal_id, variant_id, factory_id, factory_response, pricing_snapshot, factory:factories(factory_name), version, quantity, quantity_unit, spec_revision, price_revision, moq, factory_unit_price_usd, factory_calculated_freight_usd, domestic_china_freight_usd, china_freight_usd, plate_fee_usd, pantone_color_fee_usd, sample_cost_usd, sample_shipping_usd, other_fees_usd, exchange_rate, cost_ratio, unit_cost_usd, total_cost_usd, selling_price_jpy, total_billing_jpy, total_billing_tax_jpy, status'
       )
       .eq('deal_id', id)
       .order('quantity'),
@@ -50,6 +50,9 @@ export default async function QuoteBuilderPage({
     id: v.id,
     product_id: v.product_id,
     variant_label: v.variant_label,
+    quantity_unit: v.quantity_unit,
+    spec_revision: v.spec_revision,
+    requested_quantities: v.requested_quantities,
     material: v.material,
     width_mm: v.width_mm,
     height_mm: v.height_mm,

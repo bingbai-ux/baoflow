@@ -12,6 +12,8 @@ import { REQUEST_STATUS_LABEL, REQUEST_STATUS_BADGE } from '@/lib/utils/shipment
 import type { InventoryItemRow, OutboundHistoryRow } from '@/lib/actions/inventory'
 import type { InboundShipmentRow } from '@/lib/actions/inbound'
 import type { PortalDeal } from '@/lib/actions/portal-data'
+import type { HandoffSummary } from '@/lib/handoffs/types'
+import { CustomerDates } from '@/components/handoffs/handoff-panel'
 import { ShippingHistory } from '@/components/inventory/shipping-history'
 import { formatDate } from '@/lib/utils/format'
 import {SearchField,matchesSearch} from '@/components/ui/search-field'
@@ -29,6 +31,7 @@ interface Props {
   inbound: PortalInbound[]
   outbound: OutboundHistoryRow[]
   deals: PortalDeal[]
+  dates: { rows: Record<string,HandoffSummary>; error: string | null }
   today: string
 }
 
@@ -37,17 +40,18 @@ type Tab = 'stock' | 'order' | 'history' | 'shipping' | 'deals'
 const inputCls =
   'bg-[#EFEFEA] rounded-[12px] px-3 py-2 text-[13px] font-body text-[#351E28] border border-transparent outline-none focus:border-[#B03616] w-full'
 
-export function ClientPortal({ clientName, items, requests, inbound, outbound, deals, today }: Props) {
+export function ClientPortal({ clientName, items, requests, inbound, outbound, deals, dates, today }: Props) {
   const {toast}=useUi()
   const [startOrder, setStartOrder] = useState<string | null>(null)
   const [tab, setTab] = useSectionNavigation<Tab>(['stock', 'order', 'history', 'shipping', 'deals'], 'stock')
 
+  const awaiting = deals.filter(d=>dates.rows[d.id]?.proposedOn).length
   const TABS: Array<{ id: Tab; label: string }> = [
     { id: 'stock', label: `在庫 (${items.length})` },
     { id: 'order', label: '出荷を依頼' },
     { id: 'history', label: `出荷依頼履歴 (${requests.length})` },
     { id: 'shipping', label: `発送履歴 (${outbound.length})` },
-    { id: 'deals', label: `案件の進捗 (${deals.length})` },
+    { id: 'deals', label: `案件の進捗 (${deals.length})` + (awaiting ? ` ・ 要回答 ${awaiting}件` : '') },
   ]
 
   return (
@@ -55,7 +59,7 @@ export function ClientPortal({ clientName, items, requests, inbound, outbound, d
       <div>
         <h1 className="font-display text-[20px] font-bold">{clientName} さま</h1>
         <p className="text-[12px] text-[#84787D] mt-0.5">
-          {tab === 'order' ? '商品ごとの出荷数とお届け先を入力してください。' : tab === 'stock' ? '倉庫にお預かりしている商品です。' : tab === 'deals' ? '案件ごとに状況を確認します。希望納期はご希望の日付です。お届け日の確認は運営にご連絡ください。'
+          {tab === 'order' ? '商品ごとの出荷数とお届け先を入力してください。' : tab === 'stock' ? '倉庫にお預かりしている商品です。' : tab === 'deals' ? '日程を開くと、到着見込みと合意日を確認できます。新しい納品日の提案にはご回答ください。'
             : tab === 'history' ? '依頼ごとの承認と出荷の状況を確認できます。' : '発送済みの便を選び、数量と追跡番号を確認します。'}
           {tab === 'stock' && inbound.length > 0 && (
             <span className="inline-block ml-2 rounded-full bg-[#D7EFFF] text-[#33566F] text-[10.5px] font-bold px-2 py-[2px]">
@@ -74,7 +78,7 @@ export function ClientPortal({ clientName, items, requests, inbound, outbound, d
       </div>
       {tab === 'history' && <HistoryTab requests={requests} />}
       {tab === 'shipping' && <ShippingHistory txs={outbound} />}
-      {tab === 'deals' && <DealsTab deals={deals} inbound={inbound} today={today} />}
+      {tab === 'deals' && <DealsTab deals={deals} dates={dates} inbound={inbound} today={today} />}
       <details className="partner-extras"><summary>保管料・サンプルの請求書</summary>
         <Link href="/portal/invoices">保管料請求書を確認</Link>
         <Link href="/portal/samples">サンプル請求を確認</Link>
@@ -97,7 +101,9 @@ function WarehouseDate({date,today}:{date:string;today:string}) {
   return <span>{date < today ? '倉庫到着予定を経過' : '倉庫到着予定'} <time dateTime={date}>{formatDate(date)}</time></span>
 }
 
-function DealsTab({ deals, inbound, today }: { deals: PortalDeal[]; inbound:PortalInbound[]; today:string }) {
+function DealsTab({ deals, dates, inbound, today }: Pick<Props,'deals'|'dates'|'inbound'|'today'>) {
+  const router = useRouter()
+  const [refreshing,refresh] = useTransition()
   if (!deals.length) return <p className="client-journey">表示できる案件はありません。<Link href="/portal/messages">運営に連絡する</Link></p>
   const shipments = new Map<string,PortalInbound[]>()
   for (const item of inbound) {
@@ -106,8 +112,16 @@ function DealsTab({ deals, inbound, today }: { deals: PortalDeal[]; inbound:Port
     list.push(item)
     shipments.set(item.deal_id,list)
   }
-  return <ul className="space-y-3" aria-label="案件の進捗">
-    {deals.map(d => {
+  // Keep the existing portal order inside each group; show unanswered proposals first.
+  const ordered = [...deals].sort((a,b)=>Number(!!dates.rows[b.id]?.proposedOn)-Number(!!dates.rows[a.id]?.proposedOn))
+  return <>
+    {dates.error && <div role="alert">一部の日程を取得できませんでした。
+      <button className="min-h-11 underline" type="button" disabled={refreshing} onClick={()=>refresh(()=>router.refresh())}>
+        {refreshing ? '読み込み中…' : '日程を再取得'}
+      </button>
+    </div>}
+    <ul className="space-y-3" aria-label="案件の進捗">
+    {ordered.map(d => {
       const status = d.simple_status as SimpleStatus
       const index = SIMPLE_STATUS_ORDER.indexOf(status)
       const next = index >= 0 ? clientSteps[status] : null
@@ -119,6 +133,7 @@ function DealsTab({ deals, inbound, today }: { deals: PortalDeal[]; inbound:Port
           {SIMPLE_STATUS_ORDER.map((s,i)=><span key={s} data-stage={i===index?'now':i<index?'past':'future'} />)}
         </div>}
         <div><span>希望納期　{d.desired_delivery_date ? <time dateTime={d.desired_delivery_date}>{formatDate(d.desired_delivery_date)}</time> : '未設定'}</span></div>
+        <CustomerDates dealId={d.id} initial={dates.rows[d.id]} />
         {pending.length > 0 && <details>
           <summary>倉庫への入庫予定 {pending.length}件</summary>
           <p>倉庫に届く便の予定です。ご指定先へのお届け日は別途ご確認ください。</p>
@@ -129,7 +144,7 @@ function DealsTab({ deals, inbound, today }: { deals: PortalDeal[]; inbound:Port
         </div>
       </li>
     })}
-  </ul>
+  </ul></>
 }
 
 function StockTab({ items, inbound, request, today }: { today:string; items: InventoryItemRow[]; inbound: PortalInbound[]; request: (id:string) => void }) {

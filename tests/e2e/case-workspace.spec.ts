@@ -127,7 +127,9 @@ test('2商品に旧方式の別仕様を追加しても、各2仕様・各3数�
   for (const index of [0,1]) {
     const card = cards.nth(index)
     await card.getByText('仕様案 2件を比較').click()
-    await expect(card.getByText(/顧客確認の対象/)).toBeVisible()
+    await expect(card.getByText(/顧客確認の対象/)).toHaveCount(2)
+    await expect(card.getByText('標準（顧客確認の対象）')).toBeVisible()
+    await expect(card.getByText('B（顧客確認の対象）')).toBeVisible()
     await expect(card.getByText(/数量.*1,000個.*2,000個.*3,000個/)).toHaveCount(2)
     for (const width of [100 + 20 * index,110 + 20 * index]) {
       await expect(card.getByText(new RegExp('幅' + width + '.*高さ150.*PET'))).toBeVisible()

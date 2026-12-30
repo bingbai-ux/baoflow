@@ -1,5 +1,7 @@
 'use server'
 
+import {conditions, type ContractTerms} from '@/lib/process/contract-terms'
+
 // 再設計 工程5: 請求書の発行（メール + PDF + ログイン不要のページ）→ 顧客の承認 = 契約成立。
 
 import { headers } from 'next/headers'
@@ -37,7 +39,7 @@ export async function listOrderAgreements(dealId: string): Promise<AgreementRow[
 }
 
 /** 請求書をつくり、PDFを付けたメールを送る。メールの設定や宛先が無いときは送らず、ページのリンクだけ返す。 */
-export async function issueOrderInvoice(dealId: string, issueDate: string, dueDate: string, issuerId: string): Promise<{ link: string | null; sent: boolean; to: string | null; error: string | null }> {
+export async function issueOrderInvoice(dealId: string, issueDate: string, dueDate: string, issuerId: string, terms?: ContractTerms): Promise<{ link: string | null; sent: boolean; to: string | null; error: string | null }> {
   const fail = (error: string) => ({ link: null, sent: false, to: null, error })
   if (!UUID.test(dealId || '')) return fail('案件が見つかりません')
   if (!DAY.test(issueDate || '') || !DAY.test(dueDate || '')) return fail('発行日と振込期限を選んでください')
@@ -45,7 +47,11 @@ export async function issueOrderInvoice(dealId: string, issueDate: string, dueDa
   const supabase = await createClient()
   const accessError = await requireSalesAccess(supabase)
   if (accessError) return fail(accessError)
-  const { data, error } = await supabase.rpc('create_order_agreement', { p_deal_id: dealId, p_issue_date: issueDate, p_due_date: dueDate, p_issuer_id: issuerId })
+  const args={p_deal_id:dealId,p_issue_date:issueDate,p_due_date:dueDate,p_issuer_id:issuerId}
+  const rule=terms?.choice&&Object.hasOwn(conditions,terms.choice)?conditions[terms.choice]:null
+  if(terms&&(!rule||!terms.freight?.trim()||!terms.schedule?.trim()))return fail('支払条件・送料・納期を確認してください')
+  const {data,error}=rule&&terms?await supabase.rpc('phase1_issue_contract',{...args,p_mode:rule.mode,p_balance:rule.balance,
+    p_scope:terms.freight.trim(),p_schedule:terms.schedule.trim()}):await supabase.rpc('phase1_create_agreement',args)
   if (error || !data?.success) return fail(error?.message || '請求書をつくれませんでした')
   revalidatePath(`/deals/${dealId}`); revalidatePath('/deals')
   const origin = (process.env.NEXT_PUBLIC_APP_URL || '').replace(/\/$/, '')
@@ -112,7 +118,7 @@ export async function agreeByCustomer(token: string): Promise<{ success: boolean
   if (error || !data?.success) return { success: false, error: error?.message || '記録できませんでした。時間をおいてもう一度お試しください。' }
   if (!data.already) {
     const origin = (process.env.NEXT_PUBLIC_APP_URL || '').replace(/\/$/, '')
-    const summary = `<p>請求書番号: ${esc(String(data.invoiceNumber))}<br>ご請求金額（税込）: ${esc(yen(Number(data.totalJpy)))}</p>`
+    const summary = `<p>請求書番号: ${esc(String(data.invoiceNumber))}<br>ご請求金額（税込）: ${esc(yen(data.totalJpy == null ? null : Number(data.totalJpy)))}</p>`
     // 双方への成立メール。失敗しても成立は記録済み（営業にはアプリ内のお知らせも出る）
     if (data.notifyEmail) await sendEmail({ to: data.notifyEmail, subject: `[bao] 契約成立: ${data.notifyClientName || '顧客'}（${data.notifyDealName}）`,
       body: `<p>${esc(data.notifyClientName || '顧客')} が「${esc(data.notifyDealName || '')}」の請求書を承認し、契約が成立しました。入稿に進めます。</p>${summary}${origin ? `<p><a href="${origin}/deals/${data.notifyDealId}?step=9">案件を開く</a></p>` : ''}` })

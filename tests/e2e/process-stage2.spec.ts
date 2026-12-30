@@ -320,6 +320,7 @@ test('roll film specification notes survive save and preserve other size notes',
   await roll.getByRole('group',{name:'紙管内径（mm）',exact:true}).getByRole('button',{name:'76.2',exact:true}).click()
   await roll.getByRole('group',{name:'印刷面',exact:true}).getByRole('button',{name:'外巻き',exact:true}).click()
   await roll.getByLabel('継ぎ目許容数（1巻）',{exact:true}).fill('0')
+  await pick(page,'見積数量の単位','巻')
   await pick(page,'よく使う数量','1,000')
   await page.getByRole('button',{name:'この内容で登録する'}).click()
   await expect(cards(page).first()).toContainText('原反幅（mm）：300')

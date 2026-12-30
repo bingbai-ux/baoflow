@@ -1,0 +1,121 @@
+// Synthetic, localhost only. No connection string or external project parameter.
+// One empty pre-Phase-1 stack, two streamed restores and an injected failed upgrade.
+import assert from 'node:assert/strict'
+import {spawn,spawnSync} from 'node:child_process'
+import {randomUUID} from 'node:crypto'
+import {readFileSync,realpathSync} from 'node:fs'
+import {join} from 'node:path'
+import {docker,sourceMigrations,startSandbox,testEnv} from './local-supabase-stack.mjs'
+
+if(process.argv.length!==2)throw Error('This check does not accept a database or project')
+const read=path=>readFileSync(path,'utf8')
+const migrations=sourceMigrations().slice(73)
+assert(migrations.length>0 && migrations.every(file=>/^20261230\d{6}_phase1_[a-z_]+\.sql$/.test(file)),
+  'Confirm the set of Phase 1 candidate migrations')
+const upgrade=migrations.map(name=>read('supabase/migrations/'+name)).join('\n')
+const before=read('tests/fixtures/phase1-before.sql')
+const after=read('tests/fixtures/phase1-after.sql')
+const {workdir,close}=startSandbox({beforePhase1:true})
+try {
+  const project=read(join(workdir,'supabase/config.toml')).match(/^project_id = "(bao-check-[a-f0-9]{12})"$/m)?.[1]
+  assert(project)
+  const db='supabase_db_'+project
+  assert.equal(realpathSync(docker('inspect','--format','{{index .Config.Labels "com.supabase.cli.workdir"}}',db)),workdir)
+  assert.equal(docker('inspect','--format','{{index .Config.Labels "com.supabase.cli.project"}}',db),project)
+  assert.equal(docker('port',db,'5432/tcp'),'127.0.0.1:56082')
+  const exec=['--context','colima','exec','-i',db]
+  const brief=err=>String(err).split(/\n/).filter(s=>/ERROR|error:|FATAL/i.test(s)).map(s=>s.replace(/[A-Za-z0-9_+=-]{32,}/g,'[omitted]').slice(0,170)).slice(0,2).join(' ')
+  function sql(database,input,force=false){
+    const r=spawnSync('docker',[...exec,'psql','-X','-qAt','-v','ON_ERROR_STOP=1','-v','VERBOSITY=terse','-U','postgres','-d',database],
+      {input,encoding:'utf8',env:testEnv})
+    if(force){
+      assert(r.status!==0 && /BAO_SYNTHETIC_ROLLBACK/.test(r.stderr),'Expected the deliberate rollback marker. '+brief(r.stderr))
+    }else assert.equal(r.status,0,brief(r.stderr))
+    return r.stdout.trim()
+  }
+  const history=database=>sql(database,`select md5(jsonb_build_object(
+    'quotes',(select jsonb_agg(jsonb_build_array(id,deal_id,quantity,selling_price_jpy,total_billing_jpy,total_billing_tax_jpy,status) order by id) from public.deal_quotes),
+    'variants',(select jsonb_agg(jsonb_build_array(id,product_id,variant_label,size_note) order by id) from public.deal_product_variants),
+    'confirmations',(select jsonb_agg(to_jsonb(c) order by id) from public.customer_confirmations c),
+    'offers',(select jsonb_agg(to_jsonb(o) order by id) from public.price_offers o),
+    'contracts',(select jsonb_agg(to_jsonb(a) order by id) from public.order_agreements a),
+    'events',(select jsonb_agg(to_jsonb(h) order by id) from public.deal_status_history h),
+    'contacts',(select jsonb_agg(to_jsonb(t) order by id) from public.client_contacts t)
+  )::text)`)
+  const access=database=>sql(database,`select md5(jsonb_build_object(
+    'policies',(select jsonb_agg(to_jsonb(p) order by schemaname,tablename,policyname) from pg_policies p where schemaname in ('public','storage') or schemaname like 'bao\\_%'),
+    'routines',(select jsonb_agg(jsonb_build_array(n.nspname,p.oid::regprocedure::text,p.prosecdef,p.prosrc,
+      has_function_privilege('anon',p.oid,'execute'),has_function_privilege('authenticated',p.oid,'execute')) order by n.nspname,p.oid::regprocedure::text)
+       from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname='public' or n.nspname like 'bao\\_%'),
+    'tables',(select jsonb_agg(jsonb_build_array(n.nspname,c.relname,c.relrowsecurity,has_table_privilege('anon',c.oid,'select'),
+      has_table_privilege('authenticated',c.oid,'select'),has_table_privilege('authenticated',c.oid,'update'))
+      order by n.nspname,c.relname) from pg_class c join pg_namespace n on n.oid=c.relnamespace
+      where c.relkind='r' and (n.nspname='public' or n.nspname like 'bao\\_%'))
+    )::text)`)
+  const privacy=database=>{
+    assert.equal(sql(database,`select count(*) from pg_class c join pg_namespace n on n.oid=c.relnamespace
+      where c.relkind='r' and (n.nspname='public' or n.nspname in ('bao_spec','bao_handoffs','bao_freight'))
+      and (not c.relrowsecurity or has_table_privilege('anon',c.oid,'truncate') or has_table_privilege('authenticated',c.oid,'truncate')
+        or (n.nspname<>'public' and (has_table_privilege('anon',c.oid,'select') or has_table_privilege('authenticated',c.oid,'select'))))`),'0')
+    assert.equal(sql(database,`select string_agg(proname,',' order by proname) from pg_proc p
+      where pronamespace='public'::regnamespace and proname like 'phase1\\_%' and has_function_privilege('anon',p.oid,'execute')`),
+      'phase1_read_confirmation,phase1_rfq_context')
+    assert.equal(sql(database,`begin; set local role anon;
+      select (select count(*) from public.deal_products)+(select count(*) from public.deal_product_variants);
+      rollback;`),'0')
+    assert.equal(sql(database,`select (not public)::text from storage.buckets where id='bao-spec-proofs'`),'true')
+  }
+  // Stream directly into a new DB in this stack only. No file or real customer copy.
+  async function restore(label,exercise){
+    const target='check_'+randomUUID().replaceAll('-','')
+    const rows=history('postgres'),permissions=access('postgres')
+    sql('postgres','create database '+target)
+    try {
+      const flags=['--no-publications','--no-subscriptions']
+      const dump=spawn('docker',[...exec,'pg_dump','-U','postgres','-d','postgres','--format=custom',...flags],
+        {stdio:['ignore','pipe','pipe'],env:testEnv})
+      const apply=spawn('docker',[...exec,'pg_restore','-U','supabase_admin','-d',target,'--exit-on-error',...flags],
+        {stdio:['pipe','ignore','pipe'],env:testEnv})
+      let err=''
+      for(const p of [dump,apply])p.stderr.on('data',b=>{if(err.length<8192)err+=b})
+      apply.stdin.on('error',e=>{if(e.code!=='EPIPE')err+=e.message})
+      apply.on('exit',()=>{if(dump.exitCode===null)dump.stdout.resume()})
+      dump.stdout.pipe(apply.stdin)
+      const result=await Promise.all([dump,apply].map(p=>new Promise((resolve,reject)=>{
+        p.once('error',reject);p.once('close',resolve)
+      })))
+      assert.deepEqual(result,[0,0],brief(err))
+      assert.equal(history(target),rows,'Restored business records differ')
+      assert.equal(access(target),permissions,'Restored policies, grants or functions differ')
+      exercise(target)
+      console.log('PASS '+label+': streamed backup, independent restore, records, access and executable checks')
+    } finally { sql('postgres','drop database '+target) }
+  }
+  assert.equal(sql('postgres','select count(*) from supabase_migrations.schema_migrations'),'73')
+  sql('postgres','begin;\n'+before+'\ncommit;')
+  const initial=history('postgres'),permissions=access('postgres')
+  await restore('Pre-upgrade',target=>{
+    assert.equal(sql(target,`select public.order_agreement_by_token((select token from public.order_agreements
+      where deal_id=(select id from public.deals where deal_code='QA-3')))->>'status'`),'sent')
+  })
+  sql('postgres',`begin;\n${upgrade}\ndo $$begin raise exception 'BAO_SYNTHETIC_ROLLBACK';end $$;\ncommit;`,true)
+  assert.equal(history('postgres'),initial)
+  assert.equal(access('postgres'),permissions)
+  assert.equal(sql('postgres',"select to_regnamespace('bao_spec') is null"),'t')
+  console.log('PASS injected failure leaves data, schema and access unchanged')
+  sql('postgres','begin;\n'+upgrade+'\ncommit;')
+  assert.equal(history('postgres'),initial)
+  privacy('postgres')
+  sql('postgres','begin;\n'+after+'\nrollback;')
+  assert.equal(history('postgres'),initial)
+  console.log('PASS '+migrations.length+' candidates, 10 old cases, valid, expired, wrong-purpose, changed and cancelled links')
+  await restore('Post-upgrade',target=>{
+    privacy(target)
+    sql(target,'begin;\n'+after+'\ncommit;')
+    assert.equal(sql(target,"select count(*) from public.order_agreements where status='agreed'"),'1')
+    assert.equal(history('postgres'),initial)
+  })
+} finally {
+  close()
+  console.log('CLEANUP removed the temporary local stack and its volumes')
+}

@@ -1,3 +1,4 @@
+import {loadHandoffSummaries} from '@/lib/handoffs/load'
 import {financeNextAction,type FinanceEvidence} from '@/lib/deals/finance-next-action'
 import { createClient } from '@/lib/supabase/server'
 import { redirect, notFound } from 'next/navigation'
@@ -49,6 +50,7 @@ export default async function DealDetailPage({ params }: Props) {
       deal_code,
       deal_name,
       client_name_text,
+      contact_id,
       brand_text,
       desired_delivery_date,
       memo,
@@ -69,7 +71,7 @@ export default async function DealDetailPage({ params }: Props) {
 
   // 認証と案件へのアクセスを確認してから、互いに依存しない読み込みを同時に開始する。
   const [
-    factoryOrderResult, factories, options, confirmation, offers, factoryExtras, agreements, issuers, intake, production, shipment, receipts, talkContext, settings, finance,
+    factoryOrderResult, factories, options, confirmation, offers, factoryExtras, agreements, issuers, intake, production, shipment, receipts, talkContext, settings, finance, schedule,
     { data: products, error: productsError },
     { data: variantsRaw, error: variantsError },
     { data: quotes, error: quotesError },
@@ -83,7 +85,7 @@ export default async function DealDetailPage({ params }: Props) {
   ] = await Promise.all([
     listFactoryOrders(id), listFactoriesForRfq(), listOptionItems(), getConfirmationState(id), listPriceOffers(id), getFactoryExtras(id), listOrderAgreements(id), listIssuerChoices(), getDealIntake(id), getDealProduction(id), getDealShipment(id), listDealReceipts(id), getTalkContext(id),
     supabase.from('system_settings').select('default_exchange_rate, default_tax_rate, default_cost_ratio').limit(1).maybeSingle(),
-    supabase.rpc('staff_client_finance_summary',{p_deal_id:id}),
+    supabase.rpc('staff_client_finance_summary',{p_deal_id:id}), loadHandoffSummaries(supabase,[id]),
     supabase
       .from('deal_products')
       .select('*')
@@ -136,7 +138,13 @@ export default async function DealDetailPage({ params }: Props) {
   const legacy=hasLegacyQuotes?await supabase.from('deal_specifications').select('id,product_name,product_category,height_mm,width_mm,depth_mm,material_category,printing_method,print_colors,processing_list').eq('deal_id',id):{data:[],error:null}
   if(legacy.error)throw new Error('Legacy specifications could not be loaded')
   if(finance.error)throw new Error('Financial workflow facts could not be loaded')
-  const financeHold=financeNextAction((finance.data||[]) as FinanceEvidence[])
+  const signed=agreements.find(a=>a.status==='agreed'&&a.snapshot.settlement==='portal')
+  const financeHold=financeNextAction((finance.data||[]) as FinanceEvidence[],
+    signed&&deal.simple_status==='delivered'?signed.snapshot.total_jpy??null:undefined)
+  const activePOs=factoryOrderResult.orders.filter(o=>o.status==='ordered'&&o.snapshot.spec_revision)
+  const readiness=activePOs.length?await supabase.rpc('phase1_order_readiness',{p_deal_id:id}):{data:[],error:null}
+  if(readiness.error||!Array.isArray(readiness.data)||readiness.data.length!==activePOs.length||
+    activePOs.some(o=>!readiness.data.some((r:{id:string})=>r?.id===o.id)))throw new Error('発注が更新されました。再読込してください。')
 
   // strip the joined deal_products from variants
   const variants = (variantsRaw || []).map((v) => {
@@ -192,7 +200,7 @@ export default async function DealDetailPage({ params }: Props) {
           </details>
         </div>
       }
-      financeHold={financeHold}
+      financeHold={financeHold} asOf={Date.now()} orderFacts={readiness.data} handoff={schedule.rows[id]} handoffError={schedule.error}
       inbound={inventoryProgress(inbound.data || [])}
       processStage={deal.process_stage}
       options={options}

@@ -12,7 +12,7 @@ import { WorkDialog } from '@/components/ui/work-dialog'
 
 type Item = [string, string, LucideIcon]
 const primary: Item[] = [
-  ['ホーム', '/', Home], ['案件', '/deals', Layers], ['取引先', '/clients', Users],
+  ['ホーム', '/', Home], ['案件', '/deals', Layers], ['リード', '/leads', Contact], ['取引先', '/clients', Users],
   ['工場', '/master?tab=factories', Factory], ['帳票', '/docs', FileText],
   ['在庫', '/inventory', Boxes], ['分析', '/analytics', ChartColumn], ['設定', '/settings', Settings],
 ]
@@ -47,10 +47,10 @@ export function Sidebar() {
   const { drawer,setDrawer } = useUi()
   const clientArea = path === '/master' && !['factories', 'staff', 'logistics'].includes(params.get('tab') || '')
   const current = clientArea ? '/clients' : path === '/archive' ? '/deals' : '/' + path.split('/')[1]
-  const title = current === '/' || current === '/deals' ? '案件管理' : current === '/settings' ? '設定' :
+  const title = current === '/' || current === '/deals' || current === '/leads' ? '案件管理' : current === '/settings' ? '設定' :
     ['/master','/clients'].includes(current) ? '取引先・工場' : '帳票・在庫'
   const groups: [string,Item[]][] = title === '案件管理'
-    ? [['',work], ['受け渡し',exchanges], ['資料',extras]]
+    ? [['',work], ['商談', [['リード一覧','/leads',Contact]]], ['受け渡し',exchanges], ['資料',extras]]
     : title === '設定' ? [['',setup], ['メンバー・取引先',partners]]
     : title === '取引先・工場' ? [['',partners], ['登録・設定',setup]] : [['',library], ['案件',work.slice(0,4)]]
   const selected = (href: string) => {

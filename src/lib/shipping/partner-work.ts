@@ -20,6 +20,8 @@ export function partnerWork(actor:Partner, plan:ShipmentPlan, ready:boolean) {
 // 配送先・電話番号・伝票本文は一覧へ渡さない。追跡番号が変わった場合も前の番号で検索可能。
 export function partnerRows(actor:Partner, orderId:string, context:ShipmentContext | null) {
   if (context?.actor !== actor || context.order.id !== orderId || !context.plans?.length) return null
+  // Never let a typed plan fall back to legacy quantities, stages or links.
+  if (context.plans.some(p => p.snapshot?.phase1 === true)) return context.plans.every(p => p.snapshot?.phase1 === true) ? [] : null
   return context.plans.map((p,i) => {
     const { order } = context
     const last = p.events.at(-1)

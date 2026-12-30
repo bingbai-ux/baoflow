@@ -17,7 +17,7 @@ export interface FactoryOrderRow {
   unit_price_usd: number
   expected_delivery_date: string | null
   status: 'ordered' | 'cancelled'
-  snapshot: { item_name?: string; pcs_per_carton?: number; [key: string]: unknown }
+  snapshot: import('@/lib/process/package-spec').FrozenFields & { item_name?: string; pcs_per_carton?: number; [key: string]: unknown }
   created_at: string
   factory?: { factory_name: string } | null
 }

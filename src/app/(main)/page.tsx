@@ -3,7 +3,7 @@ import Link from 'next/link'
 import { redirect } from 'next/navigation'
 import { ArrowUpRight } from 'lucide-react'
 import { CaseList } from '@/components/deals/case-list'
-import { loadCases } from '@/lib/process/cases'
+import { loadCaseWorkspace } from '@/lib/process/cases'
 import { todayInJapan } from '@/lib/process/stages'
 import { createClient } from '@/lib/supabase/server'
 
@@ -11,8 +11,8 @@ export default async function DashboardPage() {
   const db = await createClient()
   const { data: { user } } = await db.auth.getUser()
   if (!user) redirect('/login')
-  const [rows,requests,inbound,stock,history] = await Promise.all([
-    loadCases(db),
+  const [workspace,requests,inbound,stock,history] = await Promise.all([
+    loadCaseWorkspace(db),
     db.from('shipment_requests').select('id',{count:'exact',head:true}).in('status',['requested','confirmed']),
     db.from('inbound_shipments').select('id',{count:'exact',head:true}).eq('status','in_transit'),
     readPages<{id:string;quantity_on_hand:number;low_stock_threshold:number}>((from,to) =>
@@ -22,10 +22,10 @@ export default async function DashboardPage() {
   ])
   const low = stock.rows.filter(i => i.low_stock_threshold != null && i.quantity_on_hand <= i.low_stock_threshold).length
   const updates = (history.data || []).flatMap(h => {
-    const deal = rows.find(r => r.id === h.deal_id)
+    const deal = workspace.rows.find(r => r.id === h.deal_id)
     return deal ? [{...h, name:deal.deal_name || deal.deal_code}] : []
   })
-  return <CaseList rows={rows} today={todayInJapan()} selfId={user.id} home>
+  return <CaseList {...workspace} today={todayInJapan()} selfId={user.id} home>
     <div className="work-activity">
       <section>
         <h2>最近の更新</h2>

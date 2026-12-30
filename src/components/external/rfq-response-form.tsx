@@ -1,5 +1,10 @@
 'use client'
 
+import {ReadOriginal} from '@/components/process/artwork-panel'
+
+import { readSupply, supplyState, supplyToday, type SupplyDraft } from '@/lib/process/supply-terms'
+import { sharedFields, exportUnit, type FrozenFields } from '@/lib/process/package-spec'
+
 // Sprint 8-7: 工場が見る RFQ 回答フォーム (anonymous)。
 // §0.5-5 通り、案件名は表示しない。商品仕様+入力欄のみ。
 
@@ -31,7 +36,8 @@ function canCopyPacking(previous:RfqResponseProductLine | undefined, current:Rfq
     packingFields.every(k=>Number(previous[k])>0 && current[k]==null)
 }
 
-interface MaskedVariant {
+interface MaskedVariant extends FrozenFields {
+  supply_terms_required?: boolean
   id: string
   label: string
   width_mm: number | null
@@ -74,12 +80,15 @@ export function RfqResponseForm({
 
   // 各 product (variant が無い場合) または各 variant ごとに 1 line
   const initLines: RfqResponseProductLine[] = []
+  // This flag is frozen at issue time. An older link keeps its original fields.
+  const termsRequired = new Set<string>()
   for (const p of products) {
     if (p.variants.length === 0) {
       initLines.push({ product_id: p.id })
     } else {
       for (const v of p.variants) {
-        if (schemaVersion === 2) for (const quantity of v.requested_quantities || []) initLines.push({ product_id: p.id, variant_id: v.id, quantity })
+        if (schemaVersion === 2 && v.supply_terms_required) termsRequired.add(v.id)
+        if (schemaVersion === 2) for (const quantity of v.requested_quantities || []) initLines.push({ product_id: p.id, variant_id: v.id, quantity, ...(v.spec_revision?{quantity_unit:v.quantity_unit,spec_revision:v.spec_revision}:{}) })
         else initLines.push({ product_id: p.id, variant_id: v.id })
       }
     }
@@ -110,7 +119,7 @@ export function RfqResponseForm({
       const raw = window.localStorage.getItem(draftKey)
       if (!raw) return
       const d = JSON.parse(raw)
-      if (!Array.isArray(d.lines) || d.lines.length !== initLines.length || d.lines.some((l: RfqResponseProductLine, i: number) => l.product_id !== initLines[i].product_id || (l.variant_id || null) !== (initLines[i].variant_id || null) || (l.quantity ?? null) !== (initLines[i].quantity ?? null))) {
+      if (!Array.isArray(d.lines) || d.lines.length !== initLines.length || d.lines.some((l: RfqResponseProductLine, i: number) => l.product_id !== initLines[i].product_id || (l.variant_id || null) !== (initLines[i].variant_id || null) || (l.quantity ?? null) !== (initLines[i].quantity ?? null) || l.quantity_unit!==initLines[i].quantity_unit || l.spec_revision!==initLines[i].spec_revision)) {
         setError('The draft does not match these specifications. / 草稿与本次规格不符，请重新核对。')
         return
       }
@@ -139,9 +148,32 @@ export function RfqResponseForm({
     setLines((s) => s.map((l, i) => (i === idx ? { ...l, [key]: value } : l)))
   }
 
+  function changeTerms(index: number, values: Partial<SupplyDraft>) {
+    updateLine(index, 'supply_terms', {
+      incoterm: '', named_place: '', valid_until: '', ...lines[index].supply_terms, ...values,
+    })
+  }
+  const missingTerms = (line: RfqResponseProductLine) =>
+    termsRequired.has(line.variant_id ?? '') && !line.supply_terms?.incoterm &&
+      !line.supply_terms?.named_place && !line.supply_terms?.valid_until
+  const blankCount = lines.filter(missingTerms).length
+  function copyTerms(index: number) {
+    const terms = readSupply(lines[index].supply_terms)
+    if (!terms || supplyState(terms) !== 'valid') return
+    setLines(old => old.map(line => missingTerms(line) ? { ...line, supply_terms: { ...terms } } : line))
+    markChanged()
+  }
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault()
     setError(null)
+    const today = supplyToday()
+    const invalid = lines.findIndex(line => termsRequired.has(line.variant_id ?? '') && supplyState(line.supply_terms, today) !== 'valid')
+    if (invalid !== -1) {
+      setError(`Row ${invalid + 1} · Check delivery terms, place and validity (Japan time). / 第 ${invalid + 1} 行，请核对交货条件、地点和有效期（日本时间）。`)
+      e.currentTarget.querySelector<HTMLElement>(`[data-supply-row="${invalid}"] select`)?.focus()
+      return
+    }
     const payload: RfqResponsePayload = {
       factory_email: factoryEmail || null,
       payment_terms: paymentTerms || null,
@@ -213,6 +245,7 @@ export function RfqResponseForm({
                   <div className="space-y-2.5">
                     {(schemaVersion === 2 ? p.variants.flatMap(v => (v.requested_quantities || []).map(quantity => ({ ...v, requested_quantities: [quantity] }))) : p.variants).map((v, vi) => {
                       const idx = startIdx + vi
+                      const terms = lines[idx]?.supply_terms
                       return (
                         <div key={`${v.id}/${schemaVersion === 2 ? v.requested_quantities?.[0] : ''}`} className="bg-[#FBFAF6] rounded-[12px] p-2.5">
                           <div className="flex flex-wrap gap-2 text-[10.5px] text-[#351E28] mb-2">
@@ -223,7 +256,10 @@ export function RfqResponseForm({
                                 {v.depth_mm ? `×${v.depth_mm}` : ''} mm
                               </span>
                             )}
-                            {!!v.requested_quantities?.length && <span>Quantity / 数量: {v.requested_quantities.map(q => q.toLocaleString()).join(' / ')} pcs</span>}
+                            {!!v.requested_quantities?.length && <span>Quantity / 数量: {v.requested_quantities.map(q => q.toLocaleString()).join(' / ')} {exportUnit(v.quantity_unit)}</span>}
+                            {v.diagram&&<ReadOriginal drawing={v.diagram} token={token} label="Download drawing / 下载图纸"/>}
+                            {v.spec_revision&&<span>版本 {v.spec_revision.slice(0,8)}</span>}
+                            {!!sharedFields(v,'zh').length&&<span className="block w-full break-words whitespace-pre-line">{sharedFields(v,'zh').join(' ／ ')}</span>}
                             {v.material && <span>· {v.material}</span>}
                             {v.print_color_count && <span>· print {v.print_color_count}</span>}
                             {[v.print_method, v.processing, v.color_description, v.pantone_colors].filter(Boolean).map((value, i) => <span key={i}>{value}</span>)}
@@ -236,6 +272,33 @@ export function RfqResponseForm({
                             line={lines[idx]}
                             onChange={(k, val) => updateLine(idx, k, val)}
                           />
+                          {termsRequired.has(v.id) && (
+                            <fieldset data-supply-row={idx} className="mt-3 min-w-0">
+                              <legend className="mb-1 text-[12px] font-semibold">Delivery terms · Required / 交货条件 · 必填</legend>
+                              <div className="grid min-w-0 gap-2 sm:grid-cols-[1fr_2fr_1.5fr]">
+                                <SmallField label="Term / 贸易术语">
+                                  <select className={inputCls} required value={terms?.incoterm ?? ''}
+                                    onChange={e => changeTerms(idx, { incoterm: e.target.value as SupplyDraft['incoterm'] })}>
+                                    <option value="">Select / 请选择</option>
+                                    <option value="FCA">FCA</option>
+                                    <option value="EXW">EXW</option>
+                                  </select>
+                                </SmallField>
+                                <SmallField label="Named place / 指定交货地点">
+                                  <input className={inputCls} required maxLength={200} value={terms?.named_place ?? ''}
+                                    onChange={e => changeTerms(idx, { named_place: e.target.value })} />
+                                </SmallField>
+                                <SmallField label="Valid through (JST) / 报价有效期至（日本时间）">
+                                  <input className={inputCls} required type="date" min={ready ? supplyToday() : undefined}
+                                    value={terms?.valid_until ?? ''} onChange={e => changeTerms(idx, { valid_until: e.target.value })} />
+                                </SmallField>
+                              </div>
+                              {blankCount > 0 && supplyState(terms) === 'valid' &&
+                                <button type="button" className="rfq-copy" onClick={() => copyTerms(idx)}>
+                                  Copy terms to {blankCount} empty rows / 复制交货条件至 {blankCount} 个空白行
+                                </button>}
+                            </fieldset>
+                          )}
                         </div>
                       )
                     })}
@@ -340,7 +403,7 @@ function ProductLineInputs({
   const num = (v: string): number | null => (v.trim() === '' ? null : Number(v))
   return (
     <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-      <SmallField label="Unit USD / 单价">
+      <SmallField label={line.quantity_unit?'Unit USD / 单价 ('+exportUnit(line.quantity_unit)+')':'Unit USD / 单价'}>
         <input
           type="number"
           required
@@ -351,7 +414,7 @@ function ProductLineInputs({
           className={smallInputCls}
         />
       </SmallField>
-      <SmallField label="MOQ">
+      <SmallField label={line.quantity_unit?'MOQ ('+exportUnit(line.quantity_unit)+')':'MOQ'}>
         <input
           type="number"
           required
@@ -362,7 +425,7 @@ function ProductLineInputs({
           className={smallInputCls}
         />
       </SmallField>
-      <SmallField label="PCS/CTN">
+      <SmallField label={exportUnit(line.quantity_unit).toUpperCase()+'/CTN'}>
         <input
           type="number"
           required

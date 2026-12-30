@@ -11,6 +11,7 @@ import { listShipmentRequests } from '@/lib/actions/shipment-requests'
 import { listInboundShipments } from '@/lib/actions/inbound'
 import { todayInJapan } from '@/lib/process/stages'
 import { portalMyDeals } from '@/lib/actions/portal-data'
+import { loadCustomerDateSummaries } from '@/lib/handoffs/load'
 
 export default async function PortalHome() {
   const supabase = await createClient()
@@ -46,13 +47,15 @@ export default async function PortalHome() {
     )
   }
 
-  const [{ data: client, error: clientError }, inv, reqs, inb, out, deals] = await Promise.all([
+  const mine = portalMyDeals()
+  const [{ data: client, error: clientError }, inv, reqs, inb, out, deals, dates] = await Promise.all([
     supabase.from('clients').select('company_name, short_name').eq('id', profile.client_id).single(),
     listInventory(),
     listShipmentRequests(),
     listInboundShipments(),
     listOutboundHistory(),
-    portalMyDeals(),
+    mine,
+    mine.then(rows=>loadCustomerDateSummaries(supabase,rows.map(d=>d.id))),
   ])
 
   if ([clientError, inv.error, reqs.error, inb.error, out.error].some(Boolean)) throw new Error('在庫と依頼を取得できませんでした')
@@ -71,6 +74,7 @@ export default async function PortalHome() {
           }))}
         outbound={out.txs}
         deals={deals}
+        dates={dates}
       />
     </PortalShell>
   )

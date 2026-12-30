@@ -1,7 +1,7 @@
 import { createClient } from '@/lib/supabase/server'
 import { redirect } from 'next/navigation'
 import { CaseList } from '@/components/deals/case-list'
-import { loadCases } from '@/lib/process/cases'
+import { loadCaseWorkspace } from '@/lib/process/cases'
 import { todayInJapan } from '@/lib/process/stages'
 import GridView from './grid-view'
 
@@ -11,5 +11,5 @@ export default async function DealsPage({ searchParams }: { searchParams: Promis
   const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) redirect('/login')
-  return <CaseList rows={await loadCases(supabase)} selfId={user.id} today={todayInJapan()} />
+  return <CaseList {...await loadCaseWorkspace(supabase)} selfId={user.id} today={todayInJapan()} />
 }

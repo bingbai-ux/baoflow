@@ -4,10 +4,11 @@ import { createHash } from 'node:crypto'
 import { createClient } from '@/lib/supabase/server'
 import { requireSalesAccess } from './deal-access'
 import type { CreatedRfq } from './rfq'
+import { quantityUnit, quoteCandidates } from '@/lib/process/package-spec'
 import { canonicalRfqInput, type RfqV2Input, type RfqPreview } from '@/lib/deals/rfq-preview'
 
 const params = (input: RfqV2Input) => ({ p_deal_id: input.dealId, p_selection: canonicalRfqInput(input).selection, p_factory_ids: [...input.factoryIds].sort(), p_pending_factories: canonicalRfqInput(input).pendingFactories, p_deadline: input.responseDeadline, p_message: input.requestMessage })
-const message = (value?: string) => value?.includes('Preview changed') ? '仕様・数量・宛先が変更されました。依頼内容をもう一度確認してください' : value?.includes('different input') ? '保存結果を確認してから新しい依頼を始めてください' : '依頼内容を確認できません。仕様・数量・工場の登録状態を確認して再試行してください'
+const message = (value?: string) => value&&/^(顧客に最新|依頼文に|工場向けの明細に|回答期限を|依頼数量が)/.test(value)?value:value?.includes('Preview changed') ? '仕様・数量・宛先が変更されました。依頼内容をもう一度確認してください' : value?.includes('different input') ? '保存結果を確認してから新しい依頼を始めてください' : '依頼内容を確認できません。仕様・数量・工場の登録状態を確認して再試行してください'
 
 export async function getRfqSelectionOptions(dealId: string) {
   const db = await createClient()
@@ -17,18 +18,23 @@ export async function getRfqSelectionOptions(dealId: string) {
   if (products.error) throw new Error('商品を取得できませんでした')
   if (!products.data?.length) return []
   const [variants, quotes] = await Promise.all([
-    db.from('deal_product_variants').select('id,product_id,variant_label,width_mm,height_mm,depth_mm,material').in('product_id', products.data.map(p => p.id)).order('variant_order').order('created_at'),
+    db.from('deal_product_variants').select('id,product_id,variant_label,width_mm,height_mm,depth_mm,material,quantity_unit,requested_quantities').in('product_id', products.data.map(p => p.id)).order('variant_order').order('created_at'),
     db.from('deal_quotes').select('variant_id,quantity').eq('deal_id', dealId),
   ])
   if (variants.error || quotes.error) throw new Error('仕様・数量を取得できませんでした')
-  return (variants.data || []).map(v => ({ ...v, quantities: [...new Set((quotes.data || []).filter(q => q.variant_id === v.id && Number.isInteger(q.quantity) && q.quantity > 0).map(q => q.quantity))].sort((a, b) => a - b) }))
+  const rows = new Map<string,number[]>()
+  for(const q of quotes.data||[]) {
+    if(!rows.has(q.variant_id)) rows.set(q.variant_id,[])
+    rows.get(q.variant_id)?.push(q.quantity)
+  }
+  return (variants.data || []).map(v => ({ ...v, quantity_unit:quantityUnit(v.quantity_unit), quantities:quoteCandidates(v.requested_quantities,rows.get(v.id)??[]) }))
 }
 
 export async function previewRfq(input: RfqV2Input): Promise<{ preview?: RfqPreview; error?: string }> {
   const db = await createClient()
   const access = await requireSalesAccess(db)
   if (access) return { error: access }
-  const { data, error } = await db.rpc('preview_rfq_v2', params(input))
+  const { data, error } = await db.rpc('phase1_preview_rfq', params(input))
   return error || !data ? { error: message(error?.message) } : { preview: data as RfqPreview }
 }
 
@@ -37,7 +43,7 @@ export async function createConfirmedRfq(input: RfqV2Input, expected: RfqPreview
   const access = await requireSalesAccess(db)
   if (access) return { error: access }
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId)) return { error: '再試行用の依頼IDが無効です' }
-  const { data, error } = await db.rpc('create_rfq_v2', { ...params(input), p_request_id: requestId, p_expected: expected })
+  const { data, error } = await db.rpc('phase1_create_rfq', { ...params(input), p_request_id: requestId, p_expected: expected })
   if (error || !data) return { error: message(error?.message) }
   const r = data as CreatedRfq
   return { data: { ...r, invitations: r.invitations.map(i => ({ ...i, formUrl: `/external/${i.formToken}` })) } }

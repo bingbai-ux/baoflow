@@ -12,6 +12,12 @@ export interface ProjectProductInput {
   request_id: string
   deal_id: string
   product_id?: string | null
+  quantity_unit?: import('../process/package-spec').QuantityUnit | null
+  specification?: import('../process/package-spec').PackageSpec | null
+  variant_id?: string | null
+  spec_revision?: string | null
+  alternative?: boolean
+  variant_label?: string
   category_l1: string | null; category_l2: string | null; category_l3: string | null; category_note: string | null
   size_mode: 'box' | 'round' | 'capacity' | 'undecided'
   width_mm: string | null; height_mm: string | null; depth_mm: string | null; diameter_mm: string | null
@@ -32,7 +38,8 @@ export async function saveProjectProduct(input: ProjectProductInput): Promise<{ 
   const supabase = await createClient()
   const accessError = await requireSalesAccess(supabase)
   if (accessError) return { productId: null, error: accessError }
-  const { data, error } = await supabase.rpc('save_project_product_v1', { p_request_id: request_id, p_payload: { ...payload, product_id: payload.product_id || null } })
+  if (!payload.quantity_unit || !['個','巻','m','kg'].includes(payload.quantity_unit)) return { productId:null,error:'見積数量の単位を選んでください' }
+  const { data, error } = await supabase.rpc('phase1_save_product', { p_request_id: request_id, p_payload: { ...payload, product_id: payload.product_id || null } })
   if (error) return { productId: null, error: error.code === 'PGRST202' ? '商品登録のDB準備ができていません。管理者に連絡してください。保存されていません。' : error.message }
   if (!data?.success || !data.productId) return { productId: null, error: '保存を確認できませんでした。同じ内容でもう一度お試しください' }
   revalidatePath(`/deals/${payload.deal_id}`)

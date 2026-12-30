@@ -1,5 +1,7 @@
 'use client'
 
+import { quantityText, specDetails } from '@/lib/process/package-spec'
+import type { ConfirmationItem } from '@/lib/pdf/customer-confirmation'
 import { copyLink } from '@/lib/process/copy-link'
 import { useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
@@ -31,7 +33,7 @@ function ConfirmationHistory({ history }: Pick<ConfirmationState, 'history'>) {
 }
 
 export function CustomerConfirmPanel({ dealId, state, items, canRequest, readOnly }: {
-  items: Array<{ id: string; name: string; quantities: number[] }>
+  items: Array<ConfirmationItem & { id:string }>
   dealId: string; state: ConfirmationState; canRequest: boolean; readOnly?: boolean
 }) {
   const router = useRouter()
@@ -40,58 +42,70 @@ export function CustomerConfirmPanel({ dealId, state, items, canRequest, readOnl
   const [ask, setAsk] = useState<'send' | 'record' | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [link, setLink] = useState<string | null>(null)
-  // 今の先頭仕様は新しい依頼用。前回の回答や記録の内容としては表示しない。
+  const [requestId,setRequestId]=useState('')
+  const [reviewKey,setReviewKey]=useState('')
+  const [basis,setBasis]=useState('')
+  const open = (action:'send'|'record')=>{
+    if(!state.reviewKey)return
+    setRequestId(crypto.randomUUID());setReviewKey(state.reviewKey)
+    setBasis('');setAsk(action)
+  }
   const preview = canRequest && <ul aria-label="現在の商品と見積数量" className="case-quantities">
     {items.map(item => <li key={item.id}>
-      <strong>{item.name}</strong>
-      <span>見積数量　{item.quantities.map(q => q.toLocaleString('ja-JP') + '個').join(' / ')}</span>
+      <strong>{item.name}{item.variant_label&&item.variant_label!=='標準'?' ／ '+item.variant_label:''}</strong>
+      {item.specification&&<details><summary>仕様の内訳</summary>{specDetails(item.specification).map((s,i)=><p key={i}>{s}</p>)}</details>}
+      <span>見積数量　{item.quantities.map(q => quantityText(q,item.quantity_unit)).join(' / ')}</span>
     </li>)}
   </ul>
-  const confirmed = state.status === 'confirmed'
-  const waiting = state.status === 'pending'
-  const badge = confirmed ? `確認済み ${date(state.confirmedAt)}（${source(state.via)}）`
+  const confirmed = state.current
+  const waiting = state.status === 'pending' && !state.stale
+  const badge = state.stale?'の再確認が必要です':confirmed ? `確認済み ${date(state.confirmedAt)}（${source(state.via)}）`
     : state.expired ? '確認リンクの期限切れ'
     : waiting ? `${mail(state.sendStatus)}${state.sentAt ? '　' + date(state.sentAt) : ''}` : '未依頼'
   const send = () => { setAsk(null); setError(null); startTransition(async () => {
-    const r = await sendCustomerConfirmation(dealId)
+    const r = await sendCustomerConfirmation(dealId,reviewKey,requestId)
     setLink(r.link); setError(r.error)
     if (r.sent) toast(`${r.to} 宛てのメール送信を受け付けました`)
     router.refresh()
   }) }
   const record = () => { setAsk(null); setError(null); startTransition(async () => {
-    const r = await recordCustomerConfirmed(dealId)
+    const r = await recordCustomerConfirmed(dealId,reviewKey,requestId,basis)
     if (r.error) { setError(r.error); return }
     setLink(null)
     toast('確認済みとして記録しました'); router.refresh()
   }) }
 
   return <section aria-label="顧客の確認" id="customer-confirm" tabIndex={-1} className={confirmed ? 'case-confirmed' : 'ux-confirm'}>
+    {state.unavailable&&<div className="ux-callout" role="alert"><p>最新の仕様と履歴を照合できません。再取得してから確認してください。</p>
+      <button type="button" className="ux-text-action" onClick={()=>router.refresh()}>再試行</button></div>}
+    {state.stale&&<p className="ux-callout" role="status">以前の回答は旧版です。{state.changes.length?state.changes.join('・'):'確認先または版'}が変わりました。最新の内容を顧客に確認してください。</p>}
     <WorkDetails fold={confirmed} title={`商品${badge}`}>
       {!confirmed && <div><h3>{waiting ? '依頼の記録' : '顧客への確認内容'}</h3><b>{badge}</b></div>}
       {state.status !== 'none' && <p>{state.contactName || '担当者未登録'}{state.contactEmail && ` <${state.contactEmail}>`}</p>}
       {waiting && <p>{state.expired ? 'このリンクは期限切れです。回答がなければ再依頼してください。'
         : state.sendStatus === 'accepted' ? 'メールの到着は未確認です。'
         : '確認リンクを共有済みか確認してください。'}</p>}
-      {state.status === 'none' && canRequest && (items.length === 1 ? preview :
+      {(state.status === 'none'||state.stale) && canRequest && (items.length === 1 ? preview :
         <details className="case-extra"><summary>商品と見積数量（{items.length}商品）</summary>{preview}</details>)}
-      {!readOnly && state.status === 'none' && <div className="case-choice">
+      {!readOnly && (state.status === 'none'||state.stale) && <div className="case-choice">
         <p>明細PDFと回答リンクを送ります。顧客が回答すると確認済みになります。</p>
-        <button type="button" disabled={pending || !canRequest} className="ux-primary" onClick={() => setAsk('send')}>確認メールを送る</button>
+        <button type="button" disabled={pending || !canRequest} className="ux-primary" onClick={() => open('send')}>確認メールを送る</button>
       </div>}
-      {!readOnly && !confirmed && <details className="case-extra">
+      {!readOnly && !confirmed && !state.expired && !(state.stale&&state.status==='pending') && <details className="case-extra">
         <summary>電話などで確認済みの場合</summary>
         <div className="case-choice">
           <p>メールは送りません。{waiting ? '前回の依頼内容' : '現在の商品内容'}への回答を営業が記録します。</p>
-          <button type="button" disabled={pending || (!waiting && !canRequest)} className="ux-secondary" onClick={() => setAsk('record')}>確認済みとして記録</button>
+          <button type="button" disabled={pending || !canRequest} className="ux-secondary" onClick={() => open('record')}>確認済みとして記録</button>
         </div>
       </details>}
-      {!readOnly && state.status !== 'none' && <details className="case-extra">
+      {!readOnly && !state.stale && state.status !== 'none' && <details className="case-extra">
         <summary>確認メールを再依頼する場合</summary>
         <div className="case-choice">
           <p>{waiting ? '再発行すると前の未回答リンクは使えなくなります。' : '変更内容をもう一度確認するときに送ります。'}</p>
-          <button type="button" disabled={pending || !canRequest} className="ux-secondary" onClick={() => setAsk('send')}>送り直す</button>
+          <button type="button" disabled={pending || !canRequest} className="ux-secondary" onClick={() => open('send')}>送り直す</button>
         </div>
       </details>}
+      {state.evidence&&<p>記録の根拠　{state.evidence}</p>}
       {!!state.history.length && <ConfirmationHistory history={state.history} />}
     </WorkDetails>
     {pending && <p role="status">処理中です。完了までお待ちください。</p>}
@@ -103,10 +117,15 @@ export function CustomerConfirmPanel({ dealId, state, items, canRequest, readOnl
         <p>{ask === 'send' ? '案件の担当者へ明細PDFと確認ページのリンクを送ります。' : '顧客からこの内容で進めてよいと返答がありましたか？'}</p>
         <p>{ask === 'record' ? `メールは送りません。${waiting ? '依頼時点' : '現在'}の内容で、確認済みとして記録します。`
           : waiting ? '前の未回答リンクは使えなくなります。送信後は新しいリンクからの回答を待ちます。' : '顧客の回答後に確認済みとなります。'}</p>
-        {(ask === 'send' || !waiting) && preview}
+        {state.revision&&<p>確認版　{state.revision.slice(0,8)}</p>}
+        {ask==='send'&&<p>送付先　{state.recipient||'未登録・リンクの発行のみ'}</p>}
+        {preview}
+        {ask==='record'&&<label>確認方法と回答の根拠<input className="spec-input" value={basis} maxLength={600}
+          placeholder="確認日時・相手・回答内容を記録" onChange={e=>setBasis(e.target.value)}/></label>}
+        {reviewKey!==state.reviewKey&&<p role="alert">内容が更新されました。閉じて再確認してください。</p>}
         <div className="ux-actions">
           <button type="button" className="ux-secondary" onClick={() => setAsk(null)}>やめる</button>
-          <button type="button" className="ux-primary" onClick={ask === 'send' ? send : record}>{ask === 'send' ? '送る' : '記録する'}</button>
+          <button type="button" className="ux-primary" disabled={!reviewKey||reviewKey!==state.reviewKey||(ask==='record'&&!basis.trim())} onClick={ask === 'send' ? send : record}>{ask === 'send' ? '送る' : '記録する'}</button>
         </div>
       </div>
     </WorkDialog>}

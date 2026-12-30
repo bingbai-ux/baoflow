@@ -1,0 +1,286 @@
+import {expect,test,type Page} from '@playwright/test'
+import {createClient, type Session, type SupabaseClient} from '@supabase/supabase-js'
+import {randomUUID as uuid,createHash} from 'node:crypto'
+import {checkedTarget} from '../../scripts/local-supabase-target.cjs'
+import {localRole} from './local-session'
+import {productionDates} from './production-dates'
+import {leadToProject} from './phase1-leads-flow'
+import {enterFreight,reconcileFreight} from './phase1-freight-flow'
+import {runFulfillmentFlow} from './phase1-fulfillment-flow'
+
+const {url}=checkedTarget(process.env)
+if(!/^bao-check-[a-f0-9]{12}$/.test(process.env.BAO_TEST_PROJECT||'')||
+   !process.env.NODE_OPTIONS?.includes('local-mailpit-fetch.cjs')||process.env.NEXT_PUBLIC_APP_URL!=='http://127.0.0.1:3200')throw Error('Disposable stack and local capture required')
+const local=(key:string)=>createClient(url,key,{auth:{persistSession:false,autoRefreshToken:false}})
+const admin=local(process.env.LOCAL_SUPABASE_SERVICE_KEY!)
+const anon=()=>local(process.env.LOCAL_SUPABASE_ANON_KEY!)
+async function ok<T>(r:PromiseLike<{data:T,error:{message:string}|null}>){
+  const {data,error}=await r
+  if(error)throw Error(error.message)
+  return data
+}
+async function blocked(r:PromiseLike<{error:{message:string}|null}>,reason:RegExp){
+  const {error}=await r
+  expect(error?.message).toMatch(reason)
+}
+const getProofs=(db:SupabaseClient,orderId:string)=>ok(db.rpc('phase1_proofs',{p_order_id:orderId}))
+const date=(n=0)=>new Date(Date.now()+n*86400000).toISOString().slice(0,10)
+async function width(page:Page){
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth-window.innerWidth)).toBeLessThanOrEqual(1)
+}
+async function fileRequest(page:Page,id:string,token?:string){
+  return page.context().request.post('/external/packaging-file',{headers:{'X-BAO-File':'read'},data:{id,token}})
+}
+async function download(page:Page,name:RegExp){
+  const [file]=await Promise.all([page.waitForEvent('download'),page.getByRole('button',{name}).click()])
+  const hash=createHash('sha256')
+  for await(const chunk of await file.createReadStream())hash.update(chunk)
+  return hash.digest('hex')
+}
+const issuer={name:'試験用発行元',postal_code:'0000000',address:'検証のみ',phone:'0000000000',email:'sales@example.test',registration_number:'T0000000000000',
+  bank_name:'検証専用銀行',branch_name:'試験支店',account_type:'普通',account_number:'0000000',account_holder:'TEST'}
+const cup={"category_l1":"紙カップ","size_mode":"capacity","capacity_text":"350ml","material":"紙","print_color_count":"1色","quantities":[100,200,300],"quantity_unit":"個","sample_required":false,"food_inspection_required":true,"shipping_mode":"sea","accessories":[],"specification":{"schema_version":1,"template":"cup","fields":{"capacity":350,"rim":90,"base":55,"height":110,"thickness":0.35,"basisWeight":320,"coating":"片面PE","lid":"90 mm","printing":"単色","foodContact":"あり","packing":"100個箱入り"},"extra":[],"drawing":null}}
+
+test('合成紙カップをリードから版の固定、半額前受、工場の両者校正、製造、分便の検収まで進める',async({page,context},testInfo)=>{
+  test.setTimeout(300000)
+  await context.route('**/*',r=>['127.0.0.1','localhost'].includes(new URL(r.request().url()).hostname)?r.continue():r.abort())
+  const company=uuid(),other=uuid(),supplier=uuid(),otherFactory=uuid(),contactId=uuid(),companyName='合成カフェ '+company.slice(0,6)
+  const sessions=new Map<string,Session>()
+  const role=localRole(page,sessions)
+  const btn=(name:string)=>page.getByRole('button',{name,exact:true})
+  const view=async(path:string)=>{await page.goto(path);await expect(page.getByText('Application error:',{exact:false})).toHaveCount(0)}
+  const image=async(name:string)=>{await width(page); await page.screenshot({path:testInfo.outputPath(name+'.png'),animations:'disabled'})}
+  const customerMail='cup-'+company+'@example.test'
+  await ok(admin.from('clients').insert([{id:company,company_name:companyName,email:customerMail},{id:other,company_name:'別の合成取引先'}]))
+  await ok(admin.from('client_contacts').insert({id:contactId,client_id:company,name:'カップ係',email:customerMail,is_primary:true}))
+  await ok(admin.from('factories').insert([supplier,otherFactory].map((id,i)=>({id,factory_name:'合成製造所 '+i,
+    basic_info_completed:true,contact_email:'cup-'+id+'@example.test',bank_info:{raw:'Synthetic factory bank original'}}))))
+  async function actor(name:string,type:string,clientId?:string,factoryId?:string){
+    const email='cup-'+uuid()+'@example.test',password=uuid()+uuid()
+    const response=await admin.auth.admin.createUser({email,password,email_confirm:true,user_metadata:{display_name:'合成 '+name}})
+    if(response.error||!response.data.user)throw Error('Synthetic account unavailable')
+    await ok(admin.from('profiles').update({role:type,client_id:clientId||null,factory_id:factoryId||null}).eq('id',response.data.user.id))
+    const db=anon(),login=await db.auth.signInWithPassword({email,password})
+    if(login.error||!login.data.session)throw Error('Synthetic session unavailable')
+    sessions.set(name,login.data.session)
+    return db
+  }
+  const staff=await actor('staff','sales'),client=await actor('client','client',company),factory=await actor('factory','factory',undefined,supplier)
+  const foreign=await actor('foreign','client',other),rival=await actor('rival','factory',undefined,otherFactory)
+  const external=anon()
+  await role('staff')
+  await page.setViewportSize({width:390,height:844})
+  const {dealId,leadId}=await leadToProject(page,{clientId:company,company:companyName,title:'コーヒースタンド 紙カップ',contactId,deliveryDate:date(45)})
+  expect(leadId).toBeTruthy()
+  const detail='/deals/'+dealId
+  const deal={p_deal_id:dealId}
+  const payload={...cup,deal_id:dealId,shipping_arranger:'partner',specification:{...cup.specification,drawing:{number:'CUP-350',version:'D1',position:'本体正面'}}}
+  const product=(values:object)=>staff.rpc('phase1_save_product',{p_request_id:uuid(),p_payload:values})
+  const state=()=>ok(staff.rpc('phase1_confirmation_state',deal))
+  const invite=async()=>ok(staff.rpc('phase1_customer_request',{...deal,p_request_id:uuid(),p_review_key:(await state()).reviewKey,p_basis:null}))
+  const save=await ok(product(payload))
+  expect((await state()).items[0]).toMatchObject({quantity_unit:'個',quantities:[100,200,300],sample_required:false,food_inspection_required:true})
+  const first=await invite()
+  const changed={...payload,product_id:save.productId,variant_id:save.variantId}
+  const second=await ok(product({...changed,spec_revision:save.spec_revision,specification:{...payload.specification,fields:{...payload.specification.fields,rim:92}}}))
+  await blocked(product({...changed,spec_revision:save.spec_revision}),/他の人が仕様を変更/)
+  const restored=await ok(product({...changed,spec_revision:second.spec_revision}))
+  expect(restored.spec_revision).not.toBe(save.spec_revision)
+  const confirm=(token:string)=>external.rpc('confirm_customer_confirmation',{p_token:token})
+  await blocked(confirm(first.token),/変更|変わり|期限切れ|取り消し|最新/)
+  expect((await state()).current).toBe(false)
+  await view(detail+'?step=2')
+  await expect(page.getByLabel(/図面ファイル/)).toBeVisible()
+  // Generate harmless synthetic PNGs without loading a real file.
+  const bytes=await page.screenshot({clip:{x:0,y:0,width:16,height:16}})
+  const sha=createHash('sha256').update(bytes).digest('hex')
+  const file={name:'proof.png',mimeType:'image/png',buffer:bytes}
+  await page.getByLabel(/図面ファイル/).setInputFiles(file)
+  await btn('図面を登録').click()
+  await expect(page.getByRole('button',{name:/図面をダウンロード/})).toBeVisible()
+  const before=await state(),diagram=before.items[0].diagram
+  expect(diagram.sha256).toBe(sha)
+  await image('cup-spec-mobile')
+  const request=await invite()
+  expect((await fileRequest(page,diagram.id,first.token)).status()).toBe(403)
+  expect((await fileRequest(page,diagram.id,request.token)).status()).toBe(200)
+  await ok(confirm(request.token))
+  expect((await state()).current).toBe(true)
+  const line={product_id:save.productId,variant_id:save.variantId,quantities:[100]}
+  const args={...deal,p_selection:[line],p_factory_ids:[supplier]}
+  const preview=await ok(staff.rpc('phase1_preview_rfq',args))
+  const created=await ok(staff.rpc('phase1_create_rfq',{...args,p_request_id:uuid(),p_expected:preview}))
+  const token=created.invitations[0].formToken
+  const form=await ok(external.rpc('phase1_rfq_context',{p_token:token}))
+  expect(form.products[0].variants[0].diagram.id).toBe(diagram.id)
+  expect((await fileRequest(page,diagram.id,token)).status()).toBe(200)
+  const supply_terms={incoterm:'FCA',named_place:'合成工場A・出荷口',valid_until:date(30)}
+  const response={...line,supply_terms,quantity:100,unit_price_usd:0.1,moq:100,pcs_per_carton:20,carton_w_cm:30,carton_h_cm:30,
+    carton_d_cm:30,gross_weight_kg:10,production_lead_days:20,spec_revision:restored.spec_revision,quantity_unit:'個'}
+  await ok(external.rpc('ext_submit_rfq',{p_token:token,p_payload:{products:[response]}}))
+  const quote=await ok(staff.from('deal_quotes').select('id,quantity_unit,spec_revision').eq('deal_id',dealId).eq('factory_id',supplier).single())
+  if(!quote?.id)throw Error('Factory quote was not created')
+  expect(quote).toMatchObject({spec_revision:restored.spec_revision,quantity_unit:'個'})
+  const price=(selling:number)=>staff.rpc('save_offer_prices_v1',{...deal,p_payload:{exchange_rate:150,tax_rate:10,lines:[{
+    quote_id:quote.id,factory_unit_price_usd:.1,fees_usd:2,freight_usd:1,selling_price_jpy:selling}]}})
+  await blocked(price(18),/原価/)
+  await ok(price(25.33))
+  await enterFreight(page,dealId)
+  await image('cup-freight')
+  const offer=await ok(staff.rpc('phase1_create_offer',deal))
+  await ok(external.rpc('decide_price_offer',{p_token:offer.token,p_decision:'approve',p_choices:{[save.productId]:quote.id}}))
+  const issued=await ok(staff.rpc('save_issuer_company',{p_payload:issuer}))
+  const contractArgs={...deal,p_issue_date:date(),p_due_date:date(30),p_issuer_id:issued.id}
+  await blocked(staff.rpc('phase1_create_agreement',contractArgs),/支払条件/)
+  const contract=await ok(staff.rpc('phase1_issue_contract',{...contractArgs,p_mode:'half_prepaid',p_balance:'after_delivery',
+    p_scope:'指定納品先までの送料を含む',p_schedule:'校正承認後に製造、納期を双方で合意'}))
+  expect(contract.snapshot).toMatchObject({subtotal_jpy:2533,tax_jpy:254,total_jpy:2787,payment_conditions:{upfront_jpy:'1394'}})
+  await ok(external.rpc('agree_order_agreement',{p_token:contract.token}))
+  const packet=async(type:string)=>{
+    const doc=await ok(client.from('client_document_packets').select('id,snapshot').eq('deal_id',dealId).eq('document_type',type).single())
+    if(!doc)throw Error('Customer document not found')
+    expect(JSON.stringify(doc.snapshot)).not.toMatch(/factory_|unit_price_usd|合成製造所|bank_info|supply_terms|合成工場A|合成資料/)
+    return doc
+  }
+  await blocked(staff.from('deal_product_variants').update({material:'別の紙'}).eq('id',save.variantId),/契約時の版/)
+  await blocked(staff.from('deal_quotes').update({factory_id:otherFactory}).eq('id',quote.id),/契約済み|工場|変更/)
+  await ok(staff.from('deals').update({desired_delivery_date:date(46)}).eq('id',dealId))
+  expect((await state()).current).toBe(true)
+  const signed=await packet('quotation')
+  const poArgs={p_quote_id:quote.id,p_factory_id:supplier,p_order_no:'TEST-'+uuid().slice(0,12)}
+  const po=()=>staff.rpc('create_factory_order_atomic',poArgs)
+  await blocked(po(),/顧客本人|Formal PO/)
+  const finance=(db:SupabaseClient,p_operation:string,p_input:object)=>db.rpc('client_finance_command',{p_request_id:uuid(),p_operation,p_input})
+  const approved={packet_id:signed.id,decision:'approved',note:'合計と前払い・送料を確認'}
+  await blocked(finance(foreign,'respond_quote',approved),/required|available|current|Invalid|denied/i)
+  await ok(finance(client,'respond_quote',approved))
+  const invoice=await packet('invoice')
+  const inv={packet_id:invoice.id}
+  const report=await ok(finance(client,'report_payment',{...inv,amount_jpy:1394,paid_on:date(),reference:'TEST-'+uuid()}))
+  await blocked(finance(staff,'advance_paid',inv),/Confirmed agreed/)
+  await blocked(po(),/顧客本人|Formal PO/)
+  await ok(finance(staff,'confirm_receipt',{...inv,report_id:report.report_id,amount_jpy:1394,received_on:date(),bank_reference:'TEST-'+uuid(),bank_confirmed:true}))
+  await ok(finance(staff,'advance_paid',inv))
+  const advance=(status:string)=>staff.rpc('set_deal_simple_status',{...deal,p_to:status})
+  await blocked(advance('in_production'),/入稿|工場|製造|production/i)
+  await view(detail+'?step=9')
+  await expect(btn('この内容で工場に発注する')).toBeDisabled()
+  await page.getByRole('checkbox',{name:'仕様・数量・発注先を確認しました'}).check()
+  await btn('この内容で工場に発注する').click()
+  await expect(page.getByRole('region',{name:'入稿・校正'})).toBeVisible()
+  const orders=await ok(staff.from('factory_purchase_orders').select('id,snapshot').eq('deal_id',dealId))
+  if(orders?.length!==1)throw Error('Expected exactly one factory order')
+  const orderId=orders[0].id
+  expect(orders[0].snapshot).toMatchObject({supply_terms,quantity:100,quantity_unit:'個',spec_revision:restored.spec_revision,diagram:{id:diagram.id}})
+  expect(JSON.stringify(orders[0].snapshot)).not.toMatch(/selling_price|total_billing|合成カフェ|customer_name/)
+  await image('cup-release-mobile')
+  const same=await ok(po())
+  expect(same.orderId).toBe(orderId)
+  const matrix=async()=> (await ok(staff.rpc('phase1_order_matrix',{p_deal_ids:[dealId]})))[dealId]
+  expect((await matrix()).orders).toMatchObject([{id:orderId,proof:'missing',customerReady:true}])
+  const factoryAction=(db:SupabaseClient,p_operation:string,p_input:object)=>db.rpc('factory_workflow_command',{p_request_id:uuid(),p_order_id:orderId,p_operation,p_input})
+  const workflow=(db:SupabaseClient)=>ok(db.rpc('factory_order_context',{p_order_id:orderId}))
+  const proposal=await ok(factoryAction(factory,'propose_terms',{total_usd:'10',upfront_usd:'10',lead_days:20,payment_mode:'full_prepaid',
+    balance_due:'before_shipment',expected_bank:(await workflow(factory)).registered_bank}))
+  await ok(factoryAction(staff,'agree_terms',{terms_id:proposal.terms_id,expected_terms:(await workflow(staff)).terms[0],bank_verified:true,bank_evidence:'合成原本を照合',note:'合成合意'}))
+  const days=await productionDates(admin,orderId)
+  const transfer=await ok(factoryAction(staff,'report_transfer',{amount_usd:10,sent_on:days.start,reference:'TEST-'+uuid(),sent_confirmed:true}))
+  const start=()=>factoryAction(factory,'start_production',{started_on:days.start,note:'合成製造開始の報告'})
+  await blocked(start(),/upfront receipt/)
+  await ok(factoryAction(factory,'ack_receipt',{report_id:transfer.report_id,amount_usd:10,received_on:days.start,bank_reference:'TEST-'+uuid(),bank_confirmed:true}))
+  await blocked(start(),/校正/)
+  const revisedBytes=await page.screenshot({clip:{x:0,y:0,width:32,height:24}})
+  const revisedSha=createHash('sha256').update(revisedBytes).digest('hex')
+  expect(revisedSha).not.toBe(sha)
+  const submitVersion=async(version:string)=>{
+    const versionField=page.getByLabel('校正版番号')
+    await expect(versionField).toBeVisible({timeout:12000})
+    await versionField.fill(version)
+    await page.getByLabel('校正ファイル').setInputFiles(version==='V1'?file:{...file,buffer:revisedBytes})
+    await btn('校正版を登録').click()
+    await expect(page.getByRole('button',{name:'校正をダウンロード · '+version})).toBeVisible()
+    const latest=(await getProofs(staff,orderId))[0].history[0]
+    expect(latest.version).toBe(version)
+    return latest
+  }
+  const firstProof=await submitVersion('V1')
+  expect(await getProofs(foreign,orderId)).toEqual([])
+  expect(await getProofs(rival,orderId)).toEqual([])
+  const answer=(db:SupabaseClient,id:string,decision='approve',digest=sha)=>db.rpc('phase1_review_proof',{p_file_id:id,p_digest:digest,p_decision:decision,p_basis:'確認'})
+  await blocked(answer(staff,firstProof.id),/承認者/)
+  await blocked(answer(client,firstProof.id),/先に校正/)
+  await role('foreign')
+  expect((await fileRequest(page,firstProof.id)).status()).toBe(403)
+  expect((await fileRequest(page,diagram.id)).status()).toBe(403)
+  await role('client')
+  await view('/portal/shipments/'+orderId)
+  expect(await download(page,/校正をダウンロード · V1/)).toBe(sha)
+  await btn('修正を依頼').click()
+  await page.getByLabel('修正する箇所').fill('口径の位置を確認')
+  await btn('V1 · 差し戻しを確定').click()
+  await expect(page.getByLabel('修正する箇所')).toHaveCount(0)
+  await expect.poll(async()=>(await matrix()).orders[0].proof).toBe('returned')
+  await expect(page.getByText('差し戻し済み。修正版を登録してください。')).toBeVisible()
+  await expect(page.getByText('口径の位置を確認',{exact:false})).toBeVisible()
+  await role('staff');await view(detail+'?step=9')
+  const finalProof=await submitVersion('V2')
+  expect(finalProof.id).not.toBe(firstProof.id)
+  await role('factory')
+  await view('/factory/orders/'+orderId)
+  await expect(page.getByRole('button',{name:/V2/})).toBeVisible({timeout:12000})
+  expect((await fileRequest(page,firstProof.id)).status()).toBe(200)
+  await blocked(answer(factory,firstProof.id),/差し戻し/)
+  expect((await fileRequest(page,finalProof.id)).status()).toBe(200)
+  await blocked(answer(factory,finalProof.id),/一致しません/)
+  await ok(answer(factory,finalProof.id,'approve',revisedSha))
+  expect((await ok(answer(factory,finalProof.id,'approve',revisedSha))).replayed).toBe(true)
+  await blocked(start(),/校正/)
+  await role('client');await view('/portal/shipments/'+orderId)
+  expect(await download(page,/校正をダウンロード · V2/)).toBe(revisedSha)
+  await btn('この版を承認').click()
+  await page.getByLabel('確認した点').fill('口径と刷色を確認')
+  await btn('V2 · 承認を確定').click()
+  await expect(page.getByText('同じ校正版を顧客と工場が承認済みです。')).toBeVisible()
+  await image('cup-signed-mobile')
+  await blocked(start(),/引き継ぎ/)
+  await role('staff')
+  await page.setViewportSize({width:1366,height:900})
+  await view(detail+'?step=9')
+  await btn('製造準備へ引き継ぐ').click()
+  await page.getByRole('dialog').getByRole('button',{name:'確認して進む',exact:true}).click()
+  await expect(page.getByRole('link',{name:'製造を開く',exact:true})).toBeVisible()
+  await ok(start())
+  await view(detail+'?step=10')
+  await btn('製造開始を案件に反映').click()
+  await page.getByRole('dialog').getByRole('button',{name:'確認して進む',exact:true}).click()
+  await expect(page.getByRole('link',{name:'検品・出荷条件を確認',exact:true})).toBeVisible()
+  await runFulfillmentFlow({orderId,admin,staff,client,factory,page})
+  await view(detail)
+  const agenda=page.getByRole('region',{name:'次の対応'})
+  await expect(agenda).toContainText('納品後の残額を確認する')
+  await expect(agenda).toContainText('未収 1,393円')
+  await expect(page.getByRole('region',{name:'工程と納期'})).toContainText('受領済み')
+  await expect(page.getByRole('region',{name:'工程と納期'})).not.toContainText('記録なし')
+  const dates=await ok(staff.rpc('phase1_handoff_summaries',{p_deal_ids:[dealId]}))
+  const row=Array.isArray(dates)?dates[0]:dates[dealId]
+  expect(row?.actualOn).toMatch(/^\d{4}-\d\d-\d\d$/)
+  await expect(page.getByRole('region',{name:'工程と納期'})).toContainText(row.actualOn.replaceAll('-','/'))
+  const close=()=>staff.rpc('archive_deal_safely',{...deal,p_archive:true,p_reason:'completed'})
+  await blocked(close(),/残額/)
+  await image('cup-balance')
+  await reconcileFreight(page,dealId)
+  const last=await ok(finance(client,'report_payment',{...inv,amount_jpy:1393,paid_on:date(),reference:'TEST-'+uuid()}))
+  await blocked(close(),/残額/)
+  const final=await ok(finance(staff,'confirm_receipt',{...inv,report_id:last.report_id,amount_jpy:1393,received_on:date(),bank_reference:'TEST-'+uuid(),bank_confirmed:true}))
+  expect(final.paid_in_full).toBe(true)
+  await view(detail)
+  await expect(agenda).toContainText('納品書・再注文を確認')
+  await image('cup-received')
+  await ok(close())
+  await view(detail)
+  await expect(agenda).toContainText('アーカイブ済み')
+  await blocked(advance('paid'),/アーカイブ|終了|履歴|変更|案件|archived/i)
+  await ok(staff.rpc('archive_deal_safely',{...deal,p_archive:false}))
+  await view(detail)
+  await expect(agenda).toContainText('納品書・再注文を確認')
+})

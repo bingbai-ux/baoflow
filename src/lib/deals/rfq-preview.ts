@@ -1,5 +1,6 @@
 export interface RfqSelection { product_id: string; variant_id: string; quantities: number[] }
-export interface RfqLine extends RfqSelection {
+import type { FrozenFields } from '../process/package-spec'
+export interface RfqLine extends RfqSelection,FrozenFields {
   product_description: string; product_no: number; variant_label: string
   width_mm: number | null; height_mm: number | null; depth_mm: number | null
   material: string | null; print_color_count: string | null; print_method: string | null

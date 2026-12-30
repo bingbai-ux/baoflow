@@ -1,0 +1,257 @@
+import { expect, test } from '@playwright/test'
+import { createClient, type Session } from '@supabase/supabase-js'
+import { randomUUID as uuid } from 'node:crypto'
+import { checkedTarget } from '../../scripts/local-supabase-target.cjs'
+import { localRole } from './local-session'
+import { loadCustomerDateSummaries, loadHandoffSummaries } from '../../src/lib/handoffs/load'
+import type { HandoffDetails } from '../../src/lib/handoffs/types'
+
+const { url } = checkedTarget(process.env)
+const auth = { persistSession: false, autoRefreshToken: false }
+const admin = createClient(url, process.env.LOCAL_SUPABASE_SERVICE_KEY!, { auth })
+const anonymous = () => createClient(url, process.env.LOCAL_SUPABASE_ANON_KEY!, { auth })
+type DB = ReturnType<typeof anonymous>
+const after = (days: number) => new Date(Date.now() + 86400000 * days).toISOString()
+const day = (n: number) => after(n).slice(0, 10)
+
+async function checked<T>(call: PromiseLike<{ data: T; error: { message: string } | null }>) {
+  const { data, error } = await call
+  if (error) throw Error(error.message)
+  return data
+}
+
+test('handoffs · date version, identity, partial retry, parallel work and customer approval', async ({page,context}) => {
+  await context.route('**/*', route => ['localhost','127.0.0.1'].includes(new URL(route.request().url()).hostname)
+    ? route.continue() : route.abort())
+  const company = uuid(), foreign = uuid(), deal = uuid(), other = uuid(), product = uuid()
+  const sessions = new Map<string,Session>()
+  await checked(admin.from('clients').insert([
+    {id:company,company_name:'Synthetic dates customer'}, {id:foreign,company_name:'Synthetic unrelated customer'},
+  ]))
+  async function account(name: string, role: string, clientId: string | null) {
+    const email = `dates-${name}-${uuid()}@example.test`, password = uuid() + uuid()
+    const created = await admin.auth.admin.createUser({email,password,email_confirm:true})
+    if (created.error || !created.data.user) throw Error('Synthetic account creation failed')
+    const id = created.data.user.id
+    await checked(admin.from('profiles').update({role,display_name:'Synthetic '+name,client_id:clientId}).eq('id',id))
+    const db = anonymous()
+    const login = await db.auth.signInWithPassword({email,password})
+    if (login.error || !login.data.session) throw Error('Synthetic session creation failed')
+    sessions.set(name,login.data.session)
+    return db
+  }
+  const sales = await account('sales','sales',null)
+  const customer = await account('customer','client',company)
+  const unrelated = await account('unrelated','client',foreign)
+  const wrongRole = await account('unassigned','logistics',null)
+  const ownerId = sessions.get('sales')!.user.id
+  await checked(admin.from('deals').insert([deal,other].map((id,i) => ({
+    id,deal_code:'ETA-'+id.slice(0,8),deal_name:'Synthetic delivery '+i,client_id:i ? foreign : company,
+    sales_user_id:ownerId,desired_delivery_date:day(8),waiting_on:'us',
+  }))))
+  await checked(admin.from('deal_products').insert({id:product,deal_id:deal,product_no:1,description:'Synthetic cup'}))
+  const read = (db: DB, audience: string, id = deal, before: string | null = null) => db.rpc('phase1_handoff_details',
+    {p_deal_id:id,p_audience:audience,p_before:before})
+  const apply = (db: DB, input: object, requestId: string = uuid(), id: string = deal) => db.rpc('phase1_handoff_apply',
+    {p_deal_id:id,p_request_id:requestId,p_input:input})
+  const staffView = async (): Promise<HandoffDetails> => checked(read(sales,'staff'))
+  const customerView = async (): Promise<HandoffDetails> => checked(read(customer,'customer'))
+  const initial = await staffView()
+  expect(initial.summary).toMatchObject({desiredOn:day(8),firstForecastOn:null,originalOn:null,etaOn:null,actualOn:null})
+  for (const db of [unrelated,wrongRole,anonymous()]) {
+    expect((await read(db,'customer')).error).toBeTruthy()
+    expect((await read(db,'staff')).error).toBeTruthy()
+  }
+  expect((await read(customer,'staff')).error).toBeTruthy()
+  expect((await read(customer,'customer',other)).error).toBeTruthy()
+  expect((await customer.rpc('phase1_handoff_summaries',{p_deal_ids:[deal]})).error).toBeTruthy()
+  expect((await sales.rpc('phase1_handoff_summaries',{p_deal_ids:Array(201).fill(deal)})).error).toBeTruthy()
+
+  const forecast = {kind:'forecast',dateId:null,day:day(8),from:day(7),basis:'logistics',
+    reason:'最終便の入港予定',nextAt:after(1),evidence:'INTERNAL-BOOKING',share:true}
+  expect((await apply(customer,forecast)).error).toBeTruthy()
+  expect((await apply(sales,{...forecast,share:false})).error).toBeTruthy()
+  expect((await apply(sales,{...forecast,evidence:' '})).error).toBeTruthy()
+  expect((await apply(sales,{...forecast,from:day(9)})).error).toBeTruthy()
+  expect((await apply(sales,{...forecast,nextAt:day(2)+'T14:30'})).error).toBeTruthy()
+  expect((await staffView()).dates).toHaveLength(0)
+  const first = uuid()
+  const duplicates = await Promise.all([checked(apply(sales,forecast,first)),checked(apply(sales,forecast,first))])
+  expect(duplicates.map(r=>r.replayed).sort()).toEqual([false,true])
+  expect((await apply(sales,{...forecast,reason:'changed payload'},first)).error).toBeTruthy()
+  expect((await staffView()).notices).toHaveLength(1)
+  const proposal = {...forecast,kind:'propose',dateId:first,from:null}
+  const pending = uuid()
+  await checked(apply(sales,proposal,pending))
+  const decision = {kind:'accept',dateId:pending,day:day(8),confirmed:true,reason:''}
+  for (const db of [sales,unrelated,wrongRole,anonymous()]) expect((await apply(db,decision)).error).toBeTruthy()
+  expect((await apply(customer,{...decision,day:day(9)})).error).toBeTruthy()
+  expect((await apply(customer,{...decision,confirmed:false})).error).toBeTruthy()
+  const clientState = await customerView()
+  expect(clientState.summary.proposedOn).toBe(day(8))
+  expect(JSON.stringify(clientState)).not.toContain('INTERNAL-BOOKING')
+  expect(clientState.notices).toHaveLength(0)
+  const racers = await Promise.all([apply(customer,decision),apply(customer,decision)])
+  expect(racers.filter(r => !r.error)).toHaveLength(1)
+  const agreed = await customerView()
+  expect(agreed.summary).toMatchObject({originalOn:day(8),agreedOn:day(8),proposedOn:null})
+  const change = uuid()
+  await checked(apply(sales,{...forecast,day:day(11),from:day(10),dateId:agreed.dateId},change))
+  expect((await staffView()).notices.some(n=>n.kind==='risk' && n.status==='draft')).toBe(true)
+  const superseded = uuid()
+  await checked(apply(sales,{...proposal,dateId:change,day:day(11)},superseded))
+  await checked(admin.from('deals').update({desired_delivery_date:day(7)}).eq('id',deal))
+  await checked(admin.from('deals').update({desired_delivery_date:day(8)}).eq('id',deal))
+  expect((await apply(customer,{...decision,day:day(11),dateId:superseded})).error).toBeTruthy()
+  const beforeReview = await staffView()
+  expect(beforeReview.summary).toMatchObject({firstForecastOn:day(8),etaFrom:day(10),etaOn:day(11),
+    originalOn:day(8),agreedOn:day(8),proposedOn:null,risk:true})
+  const declinedId = uuid()
+  await checked(apply(sales,{...proposal,day:day(11),dateId:beforeReview.dateId},declinedId))
+  await checked(apply(customer,{...decision,kind:'decline',day:day(11),dateId:declinedId,reason:'再調整を希望'}))
+  const declined = await customerView()
+  expect(declined.summary.agreedOn).toBe(day(8))
+  expect(declined.summary.proposedOn).toBeNull()
+  const fresh = uuid()
+  await checked(apply(sales,{...proposal,day:day(11),dateId:declined.dateId},fresh))
+
+  const task = {kind:'add',subject:'product',subjectId:product,action:'INTERNAL-QC',party:'us',ownerId,
+    importance:'critical',dueAt:after(1),dependsOn:null}
+  const parent = uuid(), dependent = uuid()
+  expect((await apply(sales,task,uuid(),other)).error).toBeTruthy()
+  expect((await apply(sales,{...task,ownerId:sessions.get('customer')!.user.id})).error).toBeTruthy()
+  expect((await apply(sales,{...task,dueAt:after(-1)})).error).toBeTruthy()
+  await checked(apply(sales,task,parent))
+  expect((await apply(sales,task)).error).toBeTruthy()
+  await checked(apply(sales,{...task,action:'INTERNAL-RELEASE',dependsOn:parent},dependent))
+  expect((await staffView()).summary).toMatchObject({openCount:3,next:{id:parent,owner:'Synthetic sales',priority:0}})
+  const done = {kind:'complete',taskId:dependent,evidence:'staff proof'}
+  expect((await apply(sales,done)).error).toBeTruthy()
+  expect((await apply(customer,{...done,taskId:parent})).error).toBeTruthy()
+  const response = {kind:'respond',taskId:parent,evidence:'staff reply'}
+  await checked(apply(sales,response))
+  expect((await apply(sales,response)).error).toBeTruthy()
+  const transfer = {kind:'transfer',taskId:parent,evidence:'factory review needed',action:'INTERNAL-REWORK',
+    party:'factory',ownerId:null,dueAt:after(2),importance:'review'}
+  expect((await apply(sales,{...transfer,dueAt:after(-1)})).error).toBeTruthy()
+  expect((await staffView()).tasks.find(t=>t.id===parent)?.respondedAt).toBeTruthy()
+  const next = uuid()
+  await checked(apply(sales,transfer,next))
+  expect((await apply(sales,transfer)).error).toBeTruthy()
+  expect((await apply(sales,done)).error).toBeTruthy()
+  await checked(apply(sales,{...done,taskId:next}))
+  await checked(apply(sales,done))
+  const afterHandoff = await staffView()
+  expect(afterHandoff.tasks).toHaveLength(0)
+  expect(afterHandoff.recent).toHaveLength(3)
+  expect(afterHandoff.summary.next?.party).toBe('client')
+  expect(afterHandoff.recent.find(t=>t.id===parent)?.response).toBe('staff reply')
+  expect(JSON.stringify(await customerView())).not.toContain('INTERNAL-')
+  const list = await loadHandoffSummaries(sales,[deal,other])
+  expect(list.error).toBeNull()
+  expect(list.rows[deal]).toEqual(afterHandoff.summary)
+  const safe = await loadCustomerDateSummaries(customer,[deal])
+  expect(safe.error).toBeNull()
+  expect(safe.rows[deal].proposedOn).toBe(day(11))
+  expect(safe.rows[deal].next).toBeNull()
+  const foreignRead = await loadCustomerDateSummaries(unrelated,[deal])
+  expect(foreignRead.error).not.toBeNull()
+  expect(foreignRead.rows).toEqual({})
+
+  const login = localRole(page,sessions)
+  await login('customer')
+  await page.setViewportSize({width:390,height:844})
+  await page.goto('/portal?tab=deals')
+  const panel = page.locator('#delivery-'+deal)
+  await expect(panel).toBeVisible({timeout:30000})
+  await expect(panel.locator(':scope > summary')).toContainText('要回答')
+  await panel.locator(':scope > summary').press('Enter')
+  const answer = panel.getByRole('button',{name:'納品日に合意する'})
+  await expect(answer).toBeVisible({timeout:20000})
+  expect(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth+1)).toBe(true)
+  await expect(panel).not.toContainText('INTERNAL-')
+  await expect(panel.getByText('準備状況と便の予定から試算する')).toHaveCount(0)
+  await answer.click()
+  const dialog = page.getByRole('dialog',{name:'納品日に合意する'})
+  await dialog.getByRole('checkbox').check()
+  await dialog.getByRole('button',{name:'納品日に合意する',exact:true}).click()
+  // A previous acceptance has the same phrase in folded history. Wait for
+  // this save's live confirmation and the newly loaded proposal state.
+  await expect(dialog).not.toBeVisible({timeout:20000})
+  await expect(panel.getByRole('status')).toHaveText('納品日に合意しました。',{timeout:20000})
+  await expect(panel.locator(':scope > div[aria-busy]')).toHaveAttribute('aria-busy','false',{timeout:20000})
+  await expect(panel.locator(':scope > summary')).not.toContainText('要回答')
+  await expect(panel.getByRole('alert')).toHaveCount(0)
+  const accepted = await customerView()
+  expect(accepted.summary).toMatchObject({originalOn:day(8),agreedOn:day(11),etaOn:day(11),proposedOn:null})
+  expect((await apply(customer,{...decision,day:day(11),dateId:fresh})).error).toBeTruthy()
+  await login('sales')
+  await page.setViewportSize({width:1366,height:900})
+  await page.goto('/deals?q=ETA-'+deal.slice(0,8))
+  const matrix = page.getByRole('table',{name:'案件一覧'})
+  const row = matrix.getByRole('row').filter({has:page.locator('#case-'+deal)})
+  await expect(row.locator('[data-col=agreement]')).toContainText('当初 '+day(8).slice(5).replace('-','/'),{timeout:30000})
+  await expect(row.locator('[data-col=eta] time')).toHaveAttribute('datetime',day(11))
+  await expect(row).not.toContainText('INTERNAL-')
+  const adjust = page.getByRole('button',{name:'表示する列',exact:true})
+  await expect(adjust).toBeEnabled({timeout:20000})
+  await adjust.press('Enter')
+  const options = page.getByRole('dialog',{name:'表示する列と順番'})
+  await options.getByRole('checkbox',{name:'当初との差'}).check()
+  await options.getByRole('checkbox',{name:/2列目/}).check()
+  await options.getByRole('button',{name:'当初との差を前の列へ'}).press('Enter')
+  await options.getByRole('checkbox',{name:'最終更新'}).uncheck()
+  await options.getByRole('button',{name:'一覧に反映'}).click()
+  await expect(page).toHaveURL(/cols=.*change/)
+  await expect(row.locator('[data-col=change]')).toHaveText('+3日')
+  await expect(row.locator('[data-col=updated]')).toHaveCount(0)
+  await expect(row.locator('[data-col=case]')).toHaveCSS('position','sticky')
+  await expect(row.locator('[data-col=stage]')).toHaveCSS('position','sticky')
+  await page.setViewportSize({width:320,height:760})
+  await expect(row.locator('[data-col=next]')).toBeVisible()
+  await expect(row.locator('[data-col=eta]')).toBeVisible()
+  expect(await matrix.evaluate(el=>el.scrollWidth<=el.clientWidth+1)).toBe(true)
+  await page.setViewportSize({width:1366,height:900})
+  await page.goto('/deals/'+deal+'#handoff-'+deal)
+  const staffPanel = page.locator('#handoff-'+deal)
+  await expect(staffPanel.getByRole('button',{name:'見込みを更新'})).toBeVisible({timeout:30000})
+  await expect(staffPanel).toContainText('INTERNAL-BOOKING')
+  await page.setViewportSize({width:320,height:760})
+  await staffPanel.getByRole('button',{name:'見込みを更新'}).click()
+  const preview = page.getByRole('dialog',{name:'見込みを更新'})
+  const manual = preview.locator('form')
+  await manual.locator('[name=share]').check()
+  await preview.getByText('準備状況と便の予定から試算する').press('Enter')
+  await preview.getByRole('button',{name:'到着見込みを試算'}).click()
+  await expect(preview.getByRole('alert')).toContainText('未確認')
+  for (const [label,date] of Object.entries({
+    製造完了:'2099-01-05',製造後の品質確認:'2099-01-05',輸入書類の準備:'2099-01-06',
+    集荷締切:'2099-01-05',出発日:'2099-01-06',日本到着日:'2099-01-07',
+  })) await preview.getByLabel(label,{exact:true}).fill(date)
+  await preview.getByLabel('出荷前の食品確認').selectOption('not_required')
+  await preview.getByLabel('輸入時の食品届').selectOption('not_required')
+  await preview.getByLabel('通関（営業日）').fill('0-1')
+  await preview.getByLabel('国内配送（営業日）').fill('0-1')
+  await preview.getByLabel('国内配送（営業日）').press('Enter')
+  await expect(manual.locator('[name=day]')).toHaveValue('')
+  await preview.getByRole('checkbox',{name:/過去の工程/}).check()
+  await preview.getByRole('button',{name:'到着見込みを試算'}).click()
+  await expect(preview.getByRole('status')).toContainText('2099/01/07 〜 2099/01/09')
+  expect(await preview.evaluate(el=>el.scrollWidth<=el.clientWidth+1)).toBe(true)
+  await expect(manual.locator('[name=share]')).toBeChecked()
+  await preview.getByRole('button',{name:'到着見込みと社内の根拠に転記'}).press('Enter')
+  await expect(manual.locator('[name=from]')).toHaveValue('2099-01-07')
+  await expect(manual.locator('[name=day]')).toHaveValue('2099-01-09')
+  await expect(manual.locator('[name=basis]')).toHaveValue('schedule')
+  await expect(manual.locator('[name=evidence]')).toHaveValue(/手動試算/)
+  await expect(manual.locator('[name=reason]')).toHaveValue('')
+  await expect(manual.locator('[name=share]')).not.toBeChecked()
+  await manual.locator('[name=day]').fill('2099-01-10')
+  await expect(manual.locator('[name=evidence]')).toHaveValue('')
+  await manual.getByRole('button',{name:'閉じる',exact:true}).click()
+  expect((await staffView()).dateId).toBe(accepted.dateId)
+  await checked(admin.from('deals').update({archived_at:new Date().toISOString()}).eq('id',deal))
+  expect((await read(customer,'customer')).error).toBeTruthy()
+  expect((await apply(sales,task)).error).toBeTruthy()
+  expect((await staffView()).readonly).toBe(true)
+})

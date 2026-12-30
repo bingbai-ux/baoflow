@@ -1,5 +1,7 @@
 'use client'
 
+import { quantityUnit, sharedFields } from '@/lib/process/package-spec'
+
 import { useRef, useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
 import { useWorkflowRequest } from '@/lib/hooks/use-workflow-request'
@@ -233,8 +235,11 @@ export function FactoryWorkflowPanel({ context: c }: {context: FactoryWorkflowCo
   return (
     <div className="factory-flow" aria-busy={busy || refreshing || (!request.ready && !request.error)}>
       <section className="factory-turn" aria-label={t('工場発注の次の対応', '订单下一步')}>
-        <p>{c.order.order_no} · {c.order.quantity.toLocaleString()}{t('個', '件')} · USD {c.order.factory_total_usd}</p>
+        <p>{c.order.order_no} · {c.order.quantity.toLocaleString()}{quantityUnit(c.order.snapshot.quantity_unit)==='個'?t('個', '件'):quantityUnit(c.order.snapshot.quantity_unit)==='巻'?t('巻','卷'):quantityUnit(c.order.snapshot.quantity_unit)} · USD {c.order.factory_total_usd}</p>
         <h2>{c.order.snapshot.item_name || t('発注商品', '订单商品')}</h2>
+        {c.order.snapshot.spec_revision?<details><summary className="cursor-pointer py-3">{t('発注時の仕様を確認','查看订单规格')}</summary>
+          {sharedFields(c.order.snapshot,t('ja','zh')==='ja'?'ja':'zh').map((line,i)=><p className="break-words" key={i}>{line}</p>)}
+        </details>:null}
         {staff && <p>担当工場　{c.factory_name}</p>}
         <strong>{instruction}</strong>
         {waiting && <p>{t('相手の記録を待っています。', '正在等待对方登记。')} <button type="button" disabled={refreshing} onClick={() => startRefresh(() => router.refresh())}>

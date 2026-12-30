@@ -28,20 +28,32 @@ export interface ConfirmationEvent {
 }
 export interface ConfirmationState extends Omit<ConfirmationEvent, 'id' | 'createdAt'> {
   history: ConfirmationEvent[]
-  everConfirmed: boolean // 一度でも確認が取れていれば、あとで商品を直しても工場への依頼に進める
+  current: boolean
+  stale: boolean
+  reviewKey: string | null
+  revision: string | null
+  evidence: string | null
+  changes: string[]
+  recipient: string | null
+  items: ConfirmationSnapshot['items']
+  unavailable: boolean
 }
 
 export async function getConfirmationState(dealId: string): Promise<ConfirmationState> {
   const supabase = await createClient()
-  // 既に確認済みの案件は、新しい依頼を取り消した後も工場依頼に進める。
+  // Read the frozen versions and the decision log together. A racing read
+  // cannot authorize anything: the DB rechecks the review key under a deal lock.
   // 過去の履歴にトークンや確認時のIP、添付書類を含めない。
-  const { rows, error } = await readPages<{
+  const [review, { rows, error }] = await Promise.all([
+    supabase.rpc('phase1_confirmation_state',{p_deal_id:dealId}),
+    readPages<{
     id: string; created_at: string; expires_at: string; status: ConfirmationState['status']; confirmed_via: ConfirmationState['via']
     contact_name: string | null; contact_email: string | null; send_status: ConfirmationState['sendStatus']
     sent_at: string | null; confirmed_at: string | null
   }>((from, to) => supabase.from('customer_confirmations')
     .select('id, created_at, expires_at, status, confirmed_via, contact_name, contact_email, send_status, sent_at, confirmed_at', { count: 'exact' })
-    .eq('deal_id', dealId).order('created_at', { ascending: false }).order('id').range(from, to))
+    .eq('deal_id', dealId).order('created_at', { ascending: false }).order('id').range(from, to)),
+  ])
   if (error) throw new Error('Customer confirmation could not be loaded')
   const history = rows.map(r => ({
     id: r.id, createdAt: r.created_at, status: r.status, via: r.confirmed_via,
@@ -50,21 +62,28 @@ export async function getConfirmationState(dealId: string): Promise<Confirmation
     sentAt: r.sent_at, confirmedAt: r.confirmed_at,
   }))
   const latest = history.find(r => r.status !== 'cancelled')
+  const audited = review.data as null | {current:boolean;stale:boolean;reviewKey:string;revision:string;changes:string[];latestId:string|null;recipientEmail:string|null;items:ConfirmationSnapshot['items'];evidence:string|null}
+  const unavailable = !!review.error || !audited?.reviewKey || (latest?.id??null)!==audited.latestId || !Array.isArray(audited.items)
   return {
     status: latest?.status || 'none', via: latest?.via || null, expired: !!latest?.expired,
     contactName: latest?.contactName || null, contactEmail: latest?.contactEmail || null, sendStatus: latest?.sendStatus || null,
-    sentAt: latest?.sentAt || null, confirmedAt: latest?.confirmedAt || null, everConfirmed: history.some(r => r.status === 'confirmed'),
+    sentAt: latest?.sentAt || null, confirmedAt: latest?.confirmedAt || null, current: !unavailable && audited?.current===true && latest?.status==='confirmed',
+    stale: audited?.stale===true,revision:audited?.revision||null,evidence:audited?.evidence||null,
+    changes:audited?.changes||[],recipient:audited?.recipientEmail||null,
+    items:audited?.items||[],reviewKey:unavailable?null:audited?.reviewKey||null,unavailable,
     history,
   }
 }
 
 /** 確認依頼をつくり、明細PDFを付けたメールを送る。メールの設定や宛先が無いときは送らず、確認ページのリンクだけ返す。 */
-export async function sendCustomerConfirmation(dealId: string): Promise<{ link: string | null; sent: boolean; to: string | null; error: string | null }> {
+export async function sendCustomerConfirmation(dealId: string, reviewKey:string, requestId:string): Promise<{ link: string | null; sent: boolean; to: string | null; error: string | null }> {
   if (!UUID.test(dealId || '')) return { link: null, sent: false, to: null, error: '案件が見つかりません' }
   const supabase = await createClient()
   const accessError = await requireSalesAccess(supabase)
   if (accessError) return { link: null, sent: false, to: null, error: accessError }
-  const { data, error } = await supabase.rpc('create_customer_confirmation', { p_deal_id: dealId })
+  if (!UUID.test(requestId)||!reviewKey) return {link:null,sent:false,to:null,error:'確認する版を読み直してください。'}
+  const { data, error } = await supabase.rpc('phase1_customer_request', { p_request_id:requestId,p_deal_id:dealId,p_review_key:reviewKey,p_basis:null })
+  if(data?.replayed) return {link:null,sent:false,to:null,error:'この操作は記録済みです。送信状況を履歴で確認してください。'}
   if (error || !data?.success) return { link: null, sent: false, to: null, error: error?.message || '確認依頼をつくれませんでした' }
   const origin = (process.env.NEXT_PUBLIC_APP_URL || '').replace(/\/$/, '')
   if (!/^https?:\/\//.test(origin)) { revalidatePath(`/deals/${dealId}`); return { link: null, sent: false, to: null, error: '公開URL（NEXT_PUBLIC_APP_URL）が未設定のため、確認ページのリンクをつくれません。管理者に連絡してください。' } }
@@ -99,12 +118,13 @@ export async function sendCustomerConfirmation(dealId: string): Promise<{ link: 
 }
 
 /** 電話などで確認が取れたとき、営業が確認済みとして記録する。 */
-export async function recordCustomerConfirmed(dealId: string): Promise<{ error: string | null }> {
+export async function recordCustomerConfirmed(dealId: string, reviewKey:string, requestId:string, basis:string): Promise<{ error: string | null }> {
   if (!UUID.test(dealId || '')) return { error: '案件が見つかりません' }
   const supabase = await createClient()
   const accessError = await requireSalesAccess(supabase)
   if (accessError) return { error: accessError }
-  const { data, error } = await supabase.rpc('staff_confirm_customer_confirmation', { p_deal_id: dealId })
+  if(!UUID.test(requestId)||!reviewKey||!basis?.trim()||basis.length>600) return {error:'確認方法と回答の根拠を入力してください。'}
+  const { data, error } = await supabase.rpc('phase1_customer_request', { p_request_id:requestId,p_deal_id:dealId,p_review_key:reviewKey,p_basis:basis.trim() })
   if (error || !data?.success) return { error: error?.message || '記録できませんでした' }
   revalidatePath(`/deals/${dealId}`); revalidatePath('/deals')
   return { error: null }
@@ -112,10 +132,10 @@ export async function recordCustomerConfirmed(dealId: string): Promise<{ error: 
 
 // ---- ここから下は、ログインしていない顧客がリンクから使う ----
 
-export async function loadConfirmation(token: string): Promise<{ status: 'pending' | 'confirmed' | 'cancelled' | 'expired' | 'missing'; snapshot: ConfirmationSnapshot | null; confirmedAt: string | null }> {
+export async function loadConfirmation(token: string): Promise<{ status: 'pending' | 'confirmed' | 'cancelled' | 'expired' | 'stale' | 'missing'; snapshot: ConfirmationSnapshot | null; confirmedAt: string | null }> {
   if (!TOKEN.test(token || '')) return { status: 'missing', snapshot: null, confirmedAt: null }
   const supabase = await createClient()
-  const { data, error } = await supabase.rpc('customer_confirmation_by_token', { p_token: token })
+  const { data, error } = await supabase.rpc('phase1_read_confirmation', { p_token: token })
   if (error) throw new Error('Confirmation could not be loaded')
   if (!data?.found) return { status: 'missing', snapshot: null, confirmedAt: null }
   return { status: data.status, snapshot: data.snapshot as ConfirmationSnapshot, confirmedAt: data.confirmedAt || null }

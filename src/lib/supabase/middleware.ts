@@ -141,7 +141,7 @@ export async function updateSession(request: NextRequest) {
   }
 
   // Sales/Admin routes - not for external roles
-  const salesRoutes = ['/', '/deals', '/clients', '/factories', '/analytics', '/payments', '/settings', '/registry', '/inventory', '/smart-quote', '/shipments', '/master', '/archive', '/docs']
+  const salesRoutes = ['/', '/leads', '/deals', '/clients', '/factories', '/analytics', '/payments', '/settings', '/registry', '/inventory', '/smart-quote', '/shipments', '/master', '/archive', '/docs']
   const isSalesRoute = salesRoutes.some(route =>
     pathname === route || pathname.startsWith(`${route}/`)
   )

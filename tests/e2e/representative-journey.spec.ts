@@ -27,6 +27,7 @@ test('representative local case traverses staff, factory, warehouse and client s
  await expect(page).toHaveURL(/step=3/)
  await page.getByText('電話などで確認済みの場合').click()
  await page.getByRole('button',{name:'確認済みとして記録'}).click()
+ await page.getByLabel('確認方法と回答の根拠').fill('検証用の顧客から電話で内容確認済み')
  await page.getByRole('dialog',{name:'確認済みとして記録'}).getByRole('button',{name:'記録する'}).click()
 await page.getByRole('button',{name:'工場に見積を依頼する',exact:true}).click();const rfq=page.getByRole('dialog',{name:'見積依頼を作成',exact:true});await rfq.getByLabel('代表検証工場',{exact:false}).check();await rfq.getByRole('button',{name:'依頼内容を確認',exact:true}).click();await page.getByRole('button',{name:'この内容で回答リンクを作成',exact:true}).click();await expect(page.getByRole('dialog',{name:'見積依頼を作成しました',exact:true})).toBeVisible()
  await role('factory');await page.goto('/factory');await page.getByRole('link',{name:'Submit quotation / 提交报价 →',exact:true}).click();await expect(page.getByText('Quantity / 数量: 1,000 pcs',{exact:false})).toBeVisible()

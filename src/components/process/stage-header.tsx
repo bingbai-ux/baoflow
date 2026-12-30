@@ -13,7 +13,8 @@ import { WorkDialog } from '@/components/ui/work-dialog'
 import { dateText, deliveryOutlook, shipBy, type DeliveryFacts, type DeliveryOutlook } from '@/lib/process/delivery'
 import { useUi } from '@/components/ui/ui-store'
 
-export function StageHeader({ dealId, stage, dueDate, today, outlook, complete, delivery, archived, selected, onSelect, minStage = 1, children }: {
+export function StageHeader({ dealId, stage, dueDate, today, outlook, agreedOn, etaFrom, complete, delivery, archived, selected, onSelect, minStage = 1, children }: {
+  agreedOn?:string|null; etaFrom?:string|null
   dealId: string; stage: number; dueDate: string | null; today: string; outlook: DeliveryOutlook; delivery: DeliveryFacts; complete?: boolean; archived?: boolean
   /** いま作業欄に表示している工程（1〜9）と、その切り替え */
   selected: number; onSelect: (stage: number) => boolean
@@ -33,7 +34,7 @@ export function StageHeader({ dealId, stage, dueDate, today, outlook, complete, 
   const current = clampStage(stage)
   const canPlan = !archived && !delivery.shipped && !delivery.arrived && !complete
   const trial = canPlan && <button type="button" className="ux-text-action" onClick={() => setEstimating(true)}>日付を試算</button>
-  const left = daysLeft(dueDate, today, complete)
+  const left = daysLeft(agreedOn || dueDate, today, complete || outlook.kind==='actual')
   const change = (next: number) => {
     if (next === current) return
     setError(null)
@@ -72,19 +73,22 @@ export function StageHeader({ dealId, stage, dueDate, today, outlook, complete, 
           aria-controls="case-dates" onClick={() => setPanel(panel === 'dates' ? null : 'dates')}>
           <span className="arrival" data-partial={outlook.excludesInspection} data-risk={outlook.kind === 'stale' || (outlook.difference != null && outlook.difference < 0)}>
             <span>{outlook.title}</span>
+            {etaFrom && outlook.date && etaFrom!==outlook.date && <time dateTime={etaFrom}>{dateText(etaFrom)} 〜 </time>}
             {outlook.date ? <time dateTime={outlook.date}>{dateText(outlook.date)}</time> : <strong>{outlook.source === 'receipt' ? '記録なし' : '未算出'}</strong>}
             {outlook.comparison && <b>{outlook.comparison}</b>}
             {outlook.excludesInspection && <span className="arrival-partial">検査日数を除く</span>}
           </span>
           <span className="stage-due">
-            {dueDate && <><span>希望納期</span><time dateTime={dueDate}>{dateText(dueDate)}</time></>}
-            <DaysLeftBadge value={left}/>
+            {agreedOn ? <><span>合意納期</span><time dateTime={agreedOn}>{dateText(agreedOn)}</time></>
+              :dueDate && <><span>希望納期</span><time dateTime={dueDate}>{dateText(dueDate)}</time></>}
+            {outlook.kind==='actual'&&!complete ? <strong>受領済み</strong> : <DaysLeftBadge value={left}/>}
           </span>
           <span className="sr-only">日付の根拠{canPlan && 'と試算'}</span>
           <ChevronDown size={15} aria-hidden="true" />
         </button>
           <div id="case-dates" hidden={panel !== 'dates'} className="route-basis">
             <p>{outlook.basis}</p>
+            {agreedOn&&dueDate&&<p>希望納期　{dateText(dueDate)} ・ 合意納期　{dateText(agreedOn)}</p>}
             {trial}
             {estimating && <DeliveryTrial desired={dueDate} today={today} plan={delivery} close={() => setEstimating(false)} />}
           </div>

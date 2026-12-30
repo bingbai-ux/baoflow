@@ -83,6 +83,7 @@ test('actual local Supabase representative workflow with distinct authenticated 
  await expect(page.getByRole('button',{name:'工場に見積を依頼する'})).toBeHidden()
  await page.getByText('電話などで確認済みの場合').click()
  await page.getByRole('button',{name:'確認済みとして記録'}).click()
+ await page.getByLabel('確認方法と回答の根拠').fill('検証用の顧客から電話で全仕様と数量の確認を取得')
  await page.getByRole('dialog',{name:'確認済みとして記録'}).getByRole('button',{name:'記録する'}).click()
  await page.getByRole('button',{name:'工場に見積を依頼する',exact:true}).click();const rfq=page.getByRole('dialog',{name:'見積依頼を作成',exact:true});await rfq.getByLabel(factoryName,{exact:false}).check();await rfq.getByRole('button',{name:'依頼内容を確認',exact:true}).click();await page.getByRole('button',{name:'この内容で回答リンクを作成',exact:true}).click();await expect(page.getByRole('dialog',{name:'見積依頼を作成しました',exact:true})).toBeVisible()
  const resultDialog=page.getByRole('dialog',{name:'見積依頼を作成しました',exact:true}),savedLink=await resultDialog.locator('input[readonly]').inputValue()
@@ -93,9 +94,9 @@ test('actual local Supabase representative workflow with distinct authenticated 
  const capturedRfqMail=await(await fetch(`${mailpit}/api/v1/message/${emailReceipt.data.provider_message_id}`)).json();expect(capturedRfqMail.To[0].Address).toBe('factory@example.test');expect(capturedRfqMail.HTML).toContain(savedLink);expect(capturedRfqMail.Subject).toContain('Quotation Request')
  await resultDialog.getByRole('button',{name:'見積依頼を閉じる',exact:true}).click();await expect(resultDialog).not.toBeVisible()
  await role('factory');await page.goto('/factory');await page.getByRole('link',{name:'Submit quotation / 提交报价 →',exact:true}).click();await expect(page.getByText('Quantity / 数量: 1,000 pcs',{exact:false})).toBeVisible()
- await expect(page.getByLabel('Unit USD / 单价',{exact:true})).toBeEnabled();
- for(const [label,value] of [['Unit USD / 单价','0.1'],['MOQ','1000'],['PCS/CTN','100'],['Lead days / 交期','15'],['Carton W cm','30'],['Carton H cm','40'],['Carton D cm','30'],['G.W kg','10']])await page.getByLabel(label,{exact:true}).fill(value)
- await page.getByLabel('Unit USD / 单价',{exact:true}).fill('0.1');await expect(page.getByLabel('Unit USD / 单价',{exact:true})).toHaveValue('0.1');
+ await expect(page.getByLabel('Unit USD / 单价 (pcs)',{exact:true})).toBeEnabled();
+ for(const [label,value] of [['Unit USD / 单价 (pcs)','0.1'],['MOQ (pcs)','1000'],['PCS/CTN','100'],['Lead days / 交期','15'],['Carton W cm','30'],['Carton H cm','40'],['Carton D cm','30'],['G.W kg','10']])await page.getByLabel(label,{exact:true}).fill(value)
+ await page.getByLabel('Unit USD / 单价 (pcs)',{exact:true}).fill('0.1');await expect(page.getByLabel('Unit USD / 单价 (pcs)',{exact:true})).toHaveValue('0.1');
  await page.getByRole('button',{name:'Submit quotation / 提交报价',exact:true}).click();await expect(page.getByText('Thank you for your quotation.',{exact:false})).toBeVisible()
  await role('sales');await page.goto(dealPath+'/quote-builder');await page.getByRole('button',{name:'工場回答から売値を計算',exact:true}).click();await expect(page.getByText('工場回答のカートン条件から原価・売値を計算しました',{exact:true})).toBeVisible();await page.getByRole('row').filter({hasText:factoryName}).getByRole('button',{name:'価格を改訂して確認',exact:true}).click()
  const pricingDialog=page.getByRole('dialog',{name:'価格改訂の確認',exact:true})

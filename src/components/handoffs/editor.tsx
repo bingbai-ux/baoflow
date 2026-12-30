@@ -1,0 +1,167 @@
+'use client'
+
+import { useState } from 'react'
+import { WorkDialog } from '@/components/ui/work-dialog'
+import { ForecastTrial, type ForecastDraft } from './forecast-trial'
+import { PARTY } from '@/lib/process/work'
+import { dateText } from '@/lib/process/delivery'
+import { todayInJapan } from '@/lib/process/stages'
+import { bases, priorities, type Basis, type HandoffDetails, type HandoffInput, type Task, type TaskInput } from '@/lib/handoffs/types'
+
+export const operations = {
+  forecast: '見込みを更新', propose: '納品日を提案', accept: '納品日に合意する', decline: '再調整を依頼',
+  add: '作業を追加', respond: '一次応答を記録', transfer: '次の担当に渡す', return: '差し戻す', complete: '作業を完了',
+} as const
+
+export type Edit = { kind: keyof typeof operations; task?: Task }
+const input = 'block mt-1 min-h-11 min-w-0 w-full rounded-input border text-[14px] px-3 py-2'
+export const button = 'min-h-11 rounded-full px-3 py-2 border font-bold text-[12.5px] hover:bg-[var(--row)] disabled:opacity-50'
+const muted = 'text-[12.5px] text-[var(--muted)]'
+const value = (data: FormData, key: string) => String(data.get(key) ?? '').trim()
+const jst = (data: FormData, key: string) => value(data, key) + '+09:00'
+
+function readForm(d: HandoffDetails, { kind, task }: Edit, data: FormData): HandoffInput {
+  const reason = value(data, 'reason')
+  const evidence = value(data, 'evidence')
+  if (kind === 'forecast' || kind === 'propose') return {
+    kind, dateId: d.dateId, day: value(data, 'day'), from: value(data, 'from') || null,
+    nextAt: jst(data, 'next'), basis: value(data, 'basis') as Basis, reason,
+    evidence, share: data.has('share'),
+  }
+  if (kind === 'accept' || kind === 'decline') return {
+    kind, dateId: d.dateId!, day: d.summary.proposedOn!, reason, confirmed: data.has('confirmed'),
+  }
+  if (kind === 'respond' || kind === 'complete') return { kind, taskId: task!.id, evidence }
+  const assignment: TaskInput = {
+    action: value(data, 'action'), party: value(data, 'party') as TaskInput['party'],
+    dueAt: jst(data, 'dueAt'), ownerId: value(data, 'owner') || null,
+    importance: value(data, 'importance') as TaskInput['importance'],
+  }
+  if (kind === 'add') {
+    const scope = d.scopes[Number(value(data, 'scope'))]
+    return { ...assignment, kind, subject: scope.subject, subjectId: scope.id, dependsOn: value(data, 'dependsOn') || null }
+  }
+  return { ...assignment, kind, taskId: task!.id, evidence }
+}
+
+function DateFields({ propose, hasProposal, draft, change, shared, setShared }: {
+  propose: boolean; hasProposal: boolean; draft: ForecastDraft; change: (draft: ForecastDraft) => void
+  shared: boolean; setShared: (value: boolean) => void
+}) {
+  const { date,from,basis,estimate } = draft
+  const [proof,setProof] = useState('')
+  const evidence = [proof.trim(),estimate].filter(Boolean).join('　')
+  const tooLong = evidence.length > 500 ? '試算と追記を合わせて500文字までです。日付または追記を見直してください。' : ''
+  return <>
+    <p className={muted}>{propose ? 'お客様が回答するまで、合意日は変わりません。' :
+      '分便の場合は、全数が届く見込みを入力します。日付に幅がある場合は、両端の日を指定してください。'}</p>
+    {hasProposal && <p role="alert">更新すると現在の提案への回答を締め切ります。必要に応じ、新しい納品日を提案してください。</p>}
+    {!propose && <label>最も早い到着日（幅がある場合）<input type="date" name="from" min={todayInJapan()} className={input}
+      max={date || undefined} value={from} onChange={e=>change({...draft,from:e.target.value,estimate:''})} /></label>}
+    <label>{propose ? '提案する納品日' : '到着見込み（幅がある場合は最終日）'}
+      <input type="date" name="day" min={todayInJapan()} className={input} required value={date}
+        onChange={e=>change({...draft,date:e.target.value,estimate:''})} /></label>
+    <label>見込みの根拠
+      <select name="basis" required value={basis} onChange={e=>change({...draft,basis:e.target.value,estimate:''})} className={input}><option value="">選んでください</option>
+        {Object.entries(bases).map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+      </select>
+    </label>
+    <label>お客様に伝える理由
+      <textarea name="reason" className={input} required maxLength={240} rows={2} placeholder="例　現地の休日で出発便が変わるため" />
+    </label>
+    <label>{propose ? '回答期限' : '次の更新予定'}（日本時間）<input name="next" type="datetime-local" className={input} required /></label>
+    {estimate && <p role="status" className={muted}>転記しました。試算を変えたら再度転記してください。下書きの日付や根拠の種類を変えると試算を外します。<br />{estimate}</p>}
+    <input type="hidden" name="evidence" value={evidence} />
+    <label>社内用の確認根拠{estimate && '（試算への追記）'}
+      <textarea className={input} required={!estimate} value={proof} maxLength={500} rows={2} ref={el=>{el?.setCustomValidity(tooLong)}}
+        onChange={e=>setProof(e.target.value)} placeholder="確認した資料の番号、報告日時など" />
+    </label>
+    {tooLong && <p role="alert">{tooLong}</p>}
+    <label className="flex items-start gap-2 min-h-11"><input type="checkbox" required name="share" className="mt-1"
+      checked={shared} onChange={e=>setShared(e.target.checked)} />
+      <span>日付、根拠の種類、理由と予定をお客様ページに掲載します。理由に工場名・原価・個人情報は含まれていません。</span>
+    </label>
+  </>
+}
+
+function AssignmentFields({ details: d, add }: { details: HandoffDetails; add: boolean }) {
+  const [party, setParty] = useState('')
+  return <>
+    {add && <>
+      <label>作業の対象<select className={input} name="scope" defaultValue={d.scopes.findIndex(s => s.subject === 'deal')} required>
+        {d.scopes.map((s, i) => <option key={s.subject + s.id} value={i}>{s.name}</option>)}
+      </select></label>
+      {d.tasks.length > 0 && <label>開始する前に必要な作業<select className={input} name="dependsOn">
+        <option value="">なし・並行して進める</option>
+        {d.tasks.map(t => <option key={t.id} value={t.threadId}>{PARTY[t.party]} ・ {t.action}</option>)}
+      </select></label>}
+    </>}
+    <label>次にすること<input className={input} name="action" required maxLength={160} placeholder="例　試作品と図面の寸法を照合する" /></label>
+    <label>次の担当<select className={input} name="party" required value={party} onChange={e => setParty(e.target.value)}>
+      <option value="">選んでください</option>
+      {Object.entries(PARTY).filter(([k]) => k !== 'none').map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+    </select></label>
+    {party === 'us' && <label>社内の担当者<select className={input} name="owner">
+      <option value="">未定・担当者を要確認</option>
+      {d.staff.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+    </select></label>}
+    <label>回答期限（日本時間）<input className={input} type="datetime-local" name="dueAt" required /></label>
+    <label>優先する理由<select className={input} name="importance" required defaultValue="">
+      <option value="">選んでください</option>
+      {Object.entries(priorities).map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+    </select></label>
+  </>
+}
+
+export function Editor({ edit, details: d, save, close, busy, error }: {
+  edit: Edit; details: HandoffDetails; save: (input: HandoffInput) => void
+  close: () => void; busy: boolean; error: string | null
+}) {
+  const { kind, task } = edit
+  const decision = kind === 'accept' || kind === 'decline'
+  const schedule = kind === 'forecast' || kind === 'propose'
+  const [draft,setDraft] = useState<ForecastDraft>({ date:'',from:'',basis:'',estimate:'' })
+  const [shared,setShared] = useState(false)
+  const target = d.summary.agreedOn || d.summary.desiredOn
+  return <WorkDialog title={operations[kind]} close={close} busy={busy}>
+    {kind === 'forecast' && d.audience === 'staff' && !d.readonly && !d.summary.actualOn &&
+      <div className="px-4 pt-4 [overflow-wrap:anywhere]">
+        <ForecastTrial key={target} target={target} label={d.summary.agreedOn ? '合意日' : '希望日'}
+          replace={!!(draft.date || draft.from || draft.basis)}
+          apply={next=>{ setShared(false); setDraft(next) }} />
+      </div>}
+    <form className="grid min-w-0 gap-4 p-4 text-[14px] [overflow-wrap:anywhere]" onChange={event => {
+      if (schedule && (!(event.target instanceof HTMLInputElement) || event.target.name !== 'share')) setShared(false)
+    }} onSubmit={event => {
+      event.preventDefault()
+      if (!busy) save(readForm(d, edit, new FormData(event.currentTarget)))
+    }}>
+      {schedule && <DateFields propose={kind === 'propose'} hasProposal={!!d.summary.proposedOn}
+        draft={draft} change={setDraft} shared={shared} setShared={setShared} />}
+      {decision && d.summary.proposedOn && <>
+        <p>ご提案の日付　<strong>{dateText(d.summary.proposedOn)}</strong></p>
+        <p>{d.dates[0]?.reason}</p>
+        {d.summary.agreedOn && <p>現在の合意日　{dateText(d.summary.agreedOn)}</p>}
+        {kind === 'decline' && <label>再調整が必要な理由
+          <textarea name="reason" rows={3} className={input} required maxLength={240} />
+        </label>}
+        <label className="flex items-start gap-2 min-h-11"><input type="checkbox" required name="confirmed" className="mt-1" />
+          <span>{kind === 'accept' ? `納品日を${dateText(d.summary.proposedOn)}とすることに合意します。` :
+            'この提案を差し戻し、担当者に再調整を依頼します。'}</span>
+        </label>
+      </>}
+      {task && <><p><strong>{PARTY[task.party]} ・ {task.action}</strong></p>
+        <label>{kind === 'return' ? '差し戻しの理由・根拠' : '確認結果と根拠（社内用）'}
+          <textarea name="evidence" rows={2} className={input} required maxLength={500} placeholder="例　提出書類の版と回答日時" />
+        </label>
+      </>}
+      {['add','transfer','return'].includes(kind) && <AssignmentFields details={d} add={kind === 'add'} />}
+      {!schedule && !decision && <p className={muted}>社内の作業記録です。正式な承認、工程の完了、相手への送信は各工程で行ってください。</p>}
+      {error && <p role="alert">{error}</p>}
+      <div className="flex flex-wrap gap-2 justify-end">
+        <button className={button} disabled={busy} type="button" onClick={close}>閉じる</button>
+        <button className="work-primary min-h-11" disabled={busy} type="submit">{busy ? '保存中…' : operations[kind]}</button>
+      </div>
+    </form>
+  </WorkDialog>
+}
