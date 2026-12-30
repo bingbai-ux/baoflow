@@ -96,7 +96,7 @@ function QueuePanel({ dealId, orderId, planId, staff, audience }: ExternalScope 
         pending.current=null
         const plan=result.planId ?? (typeof command.input.plan_id==='string' ? command.input.plan_id : undefined)
         await load({id:command.orderId,cursor:target.cursor,plan},cn?'已保存。':'記録しました。')
-        if (command.op==='advance_shipped' || command.op==='advance_delivered') router.refresh()
+        if (command.op==='advance_shipped' || command.op==='advance_delivered' || (actor==='factory' && command.op==='report')) router.refresh()
       } else {
         if (result.outcome==='rejected') pending.current=null
         setMode(result.outcome==='unknown'?'unknown':'editing')
@@ -150,7 +150,10 @@ function QueuePanel({ dealId, orderId, planId, staff, audience }: ExternalScope 
       {current && <>
         <p className="text-base font-bold">{current.number && `${current.number}・`}{current.item_name}</p>
         {staff && isStaffOrder(current) ? <Steps order={current} initialId={target.plan} save={save} reload={plan=>void load({...target,id:current.id,plan})}/> : <>
-          {actor==='factory' && current.production && <LabelUpload order={current} onComplete={()=>void load({...target,id:current.id},'已登记贴标照片。')}/>}
+          {actor==='factory' && current.production && <div id="factory-label" className="scroll-mt-20"><LabelUpload order={current} onComplete={()=>{
+            void load({...target,id:current.id},'已登记贴标照片。')
+            router.refresh()
+          }}/></div>}
           <PlanView order={current} actor={data.actor} save={save} initialId={target.plan}/>
         </>}
       </>}

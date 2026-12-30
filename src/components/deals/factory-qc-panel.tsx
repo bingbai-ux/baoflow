@@ -4,6 +4,7 @@
 import { useState, useTransition } from 'react'
 import Link from 'next/link'
 import { visibleQc } from '@/lib/factory-workflow/qc-snapshot'
+import { factoryTask, type FactoryStep } from '@/lib/factory-workflow/work'
 import { orderUnit } from '@/lib/factory-workflow/order-unit'
 import { qcProgress } from '@/lib/factory-workflow/next-action'
 import { useFactoryMessage, useFactoryText } from '@/lib/hooks/use-factory-text'
@@ -14,11 +15,12 @@ import {registerFactoryQcUpload,factoryQcCommand} from '@/lib/actions/factory-qc
 import {qcKindNames,validQcBytes,type QcContext,type QcKind} from '@/lib/factory-workflow/qc-types'
 import type {FactoryWorkflowContext} from '@/lib/factory-workflow/types'
 
-export function FactoryQcPanel({ workflow: w, qc: server }: {workflow: FactoryWorkflowContext; qc: QcContext}) {
+export function FactoryQcPanel({ workflow: w, qc: server, factoryStep }: {workflow: FactoryWorkflowContext; qc: QcContext; factoryStep?: FactoryStep}) {
   const router = useRouter()
   const staff = w.actor_role === 'staff'
   const t = useFactoryText()
   const unit = orderUnit(w.order.snapshot)
+  const action = factoryStep ? factoryTask(factoryStep) : null
   const suffix = unit ? t(unit.ja, ' ' + unit.zh) : t('（単位未確認）', '（单位待确认）')
   const request = useWorkflowRequest(`factory-qc:${w.order.id}`, 'factory_qc', w.order.id)
   const [saved, setSaved] = useState<{ order: string; qc: QcContext } | null>(null)
@@ -200,13 +202,14 @@ export function FactoryQcPanel({ workflow: w, qc: server }: {workflow: FactoryWo
         <p>{t(`QC承認累計 ${approved} / 発注 ${w.order.quantity}${suffix}`, `累计通过质检 ${approved} / 订单 ${w.order.quantity}${suffix}`)}
           {qc.reserved_quantity !== undefined && t(` · 配送/入庫割当 ${reserved}${suffix}`, ` · 已分配发货或入库 ${reserved}${suffix}`)}
         </p>
-        <strong>{unit ? instruction : <span role="alert">{t('数量単位を営業へご確認ください', '数量单位待确认，请联系 BAO')}</span>}</strong>
-        {(next === 'receipt' || next === 'transfer' || next === 'reflect') && <button type="button" onClick={finance}>
+        <strong>{unit ? action ? t(action.ja,action.zh) : instruction : <span role="alert">{t('数量単位を営業へご確認ください', '数量单位待确认，请联系 BAO')}</span>}</strong>
+        {(factoryStep==='receipt' || next === 'receipt' || next === 'transfer' || next === 'reflect') && <button type="button" onClick={finance}>
           {next === 'reflect' ? t('開始記録と案件への反映を確認', '查看开工记录')
             : t('残金の支払記録・工場着金確認を開く', '查看尾款汇款与工厂到账记录')}
         </button>}
-        {(next === 'allocate' || next === 'allocated' || (staff && qc.ship_ready && approved > reserved)) &&
-          <Link href={shipping}>{staff && approved > reserved ? `未割当 ${approved - reserved}${suffix}の発送を手配` : t('発送状況を確認', '查看发货进度')} →</Link>}
+        {factoryStep==='label' && <a className="inline-flex items-center underline min-h-11" href="#factory-label">{t('写真の提出へ','前往上传照片')} →</a>}
+        {factoryStep!=='label' && (factoryStep==='dispatch' || next === 'allocate' || next === 'allocated' || (staff && qc.ship_ready && approved > reserved)) &&
+          <Link href={shipping}>{staff && approved > reserved ? `未割当 ${approved - reserved}${suffix}の発送を手配` : factoryStep==='dispatch'?t('発送の記録へ','前往登记发货'):t('発送状況を確認', '查看发货进度')} →</Link>}
         {next === 'check' && <button type="button" disabled={refreshing} onClick={() => startRefresh(() => router.refresh())}>
           {t('再読み込み', '重新加载')}
         </button>}

@@ -1,5 +1,6 @@
 'use client'
 
+import { factoryTask, type FactoryStep } from '@/lib/factory-workflow/work'
 import { orderUnit } from '@/lib/factory-workflow/order-unit'
 import { sharedFields } from '@/lib/process/package-spec'
 
@@ -13,14 +14,15 @@ import { useFactoryMessage, useFactoryText } from '@/lib/hooks/use-factory-text'
 
 const emptyPayment = { amount: '', date: '', reference: '' }
 
-export function FactoryWorkflowPanel({ context: c }: {context: FactoryWorkflowContext}) {
+export function FactoryWorkflowPanel({ context: c, factoryStep }: {context: FactoryWorkflowContext;factoryStep?: FactoryStep}) {
   const router = useRouter()
   const t = useFactoryText()
   const unit = orderUnit(c.order.snapshot)
   const request = useWorkflowRequest(`factory-production:${c.order.id}`, 'factory_workflow', c.order.id)
   const staff = c.actor_role === 'staff'
   const latest = c.terms[0]
-  const active = c.order.status === 'ordered'
+  const action = factoryStep ? factoryTask(factoryStep) : null
+  const active = c.order.status === 'ordered' && factoryStep !== 'history'
   const bankPresent = !!c.registered_bank.data?.raw?.trim()
   const [refreshing, startRefresh] = useTransition()
   const [busy, setBusy] = useState(false)
@@ -60,7 +62,7 @@ export function FactoryWorkflowPanel({ context: c }: {context: FactoryWorkflowCo
   const blocked = !unit || busy || refreshing || !request.ready || !!request.recovered || !active
   const paymentBlocked = blocked || !checked || limit == null || !amount || !!amountError || beforeTransfer
   const canRecord = staff ? transferOutstanding : pending.length > 0
-  const primaryPayment = c.production || (staff ? next === 'transfer' : next === 'receipt')
+  const primaryPayment = factoryStep==='receipt' || c.production || (staff ? next === 'transfer' : next === 'receipt')
   const paymentNames = {
     full_prepaid: t('全額前払', '全额预付'),
     partial_prepaid: t('一部前払', '部分预付'),
@@ -230,7 +232,7 @@ export function FactoryWorkflowPanel({ context: c }: {context: FactoryWorkflowCo
     </form>
   )
 
-  const waiting = active && !c.production && next !== 'check' && (staff
+  const waiting = active && !c.production && next !== 'check' && (action ? !action.mine : staff
     ? next === 'propose' || next === 'receipt' || next === 'start'
     : next === 'agree' || next === 'transfer')
 
@@ -243,7 +245,7 @@ export function FactoryWorkflowPanel({ context: c }: {context: FactoryWorkflowCo
           {sharedFields(c.order.snapshot,t('ja','zh')==='ja'?'ja':'zh').map((line,i)=><p className="break-words" key={i}>{line}</p>)}
         </details>:null}
         {staff && <p>担当工場　{c.factory_name}</p>}
-        <strong>{instruction}</strong>
+        <strong>{action && !c.production ? t(action.ja,action.zh) : instruction}</strong>
         {waiting && <p>{t('相手の記録を待っています。', '正在等待对方登记。')} <button type="button" disabled={refreshing} onClick={() => startRefresh(() => router.refresh())}>
           {refreshing ? t('確認中…', '正在刷新…') : t('最新の状態を確認', '刷新进度')}
         </button></p>}
@@ -308,7 +310,7 @@ export function FactoryWorkflowPanel({ context: c }: {context: FactoryWorkflowCo
       </div>}
 
       {primaryPayment && payment}
-      {terms && active && !c.production && !staff && next !== 'check' && (
+      {terms && active && !c.production && !staff && next !== 'check' && (!factoryStep || factoryStep==='start') && (
         canStart ? <form className="factory-task" onSubmit={e => {
           e.preventDefault()
           if (tooEarly || !startDate || !startNote.trim()) return

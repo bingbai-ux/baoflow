@@ -23,14 +23,15 @@ export interface FactoryOrderRow {
   factory?: { factory_name: string } | null
 }
 
-export async function listFactoryOrders(dealId?: string): Promise<{ orders: FactoryOrderRow[]; error: string | null }> {
+export async function listFactoryOrders(dealId?: string, factoryId?: string): Promise<{ orders: FactoryOrderRow[]; error: string | null }> {
   const supabase = await createClient()
   const {rows,error}=await readPages<FactoryOrderRow>((from,to)=>{
     let query=supabase.from('factory_purchase_orders').select('*,factory:factories(factory_name)',{count:'exact'})
     if(dealId)query=query.eq('deal_id',dealId)
+    if(factoryId)query=query.eq('factory_id',factoryId)
     return query.order('created_at',{ascending:false}).order('id').range(from,to).returns<FactoryOrderRow[]>()
   })
-  if(error||(dealId&&rows.some(row=>row.deal_id!==dealId)))return {orders:[],error:'発注情報を確認できませんでした。もう一度読み込んでください。'}
+  if(error||rows.some(row=>(dealId&&row.deal_id!==dealId)||(factoryId&&row.factory_id!==factoryId)))return {orders:[],error:'発注情報を確認できませんでした。もう一度読み込んでください。'}
   return {orders:rows,error:null}
 }
 

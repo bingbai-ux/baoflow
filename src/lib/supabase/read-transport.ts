@@ -7,7 +7,7 @@ const reads=new Set([
   // phase1_customer_dates and phase1_handoff_summaries already have an
   // independent readHandoffPage limit and timeout. Do not queue them twice.
   'phase1_followup_review','phase1_page_actor','phase1_customer_workspace','phase1_customer_documents','portal_factory_rfqs',
-  'phase1_shared_finance','phase1_shipping_queue','my_shipment_orders','phase1_warehouse_directory',
+  'phase1_shared_finance','phase1_factory_work','phase1_shipping_queue','my_shipment_orders','phase1_warehouse_directory',
 ])
 
 export function createReadTransport(limit:ReturnType<typeof createReadQueue>,send:typeof fetch):typeof fetch {

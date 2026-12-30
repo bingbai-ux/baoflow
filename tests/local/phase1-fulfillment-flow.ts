@@ -115,16 +115,20 @@ export async function runFulfillmentFlow({orderId,page,admin,staff,client,factor
   const overall=await upload('overall_photo',Buffer.from(proof.images[0],'base64'))
   const packed=await upload('packing_photo',Buffer.from(proof.images[1],'base64'))
   const video=await upload('video',Buffer.from(proof.video))
-  const label=await upload('packing_photo',Buffer.from(proof.images[2],'base64'))
+  const task=async()=> (await checked(factory.rpc('phase1_factory_work',{p_ids:[orderId]})))[orderId].step
   const qcInfo=await checked(factory.rpc('factory_qc_context',{p_order_id:orderId}))
   const submission=await checked(qc(factory,'submit_qc',{
     asset_ids:[overall,packed,video],quantity:100,completed_on:qcInfo.today,note:'Synthetic production',completion_confirmed:true,
   }))
+  expect(await task()).toBe('review')
   const lot={submission_id:submission.submission_id,lot_code:'SYNTH-'+uuid(),quantity:100,expected_allocated:0}
   expect((await execute(staff,'lot',lot)).error).not.toBeNull()
   const review={submission_id:submission.submission_id,decision:'approved',note:'Synthetic QC approved',evidence_checked:true}
   expect((await qc(factory,'review_qc',review)).error).not.toBeNull()
   await checked(qc(staff,'review_qc',review))
+  expect(await task()).toBe('label')
+  const label=await upload('packing_photo',Buffer.from(proof.images[2],'base64'))
+  expect(await task()).toBe('allocate')
   expect((await current()).qc_current).toBe(true)
   const lotId=uuid()
   await checked(execute(staff,'lot',lot,lotId))
@@ -197,6 +201,7 @@ export async function runFulfillmentFlow({orderId,page,admin,staff,client,factor
   })
   expect((await execute(staff,'advance_shipped',{plan_id:planIds[0]})).error).not.toBeNull()
   await role('factory')
+  expect(await task()).toBe('dispatch')
   const factoryView=page.getByRole('region',{name:'出货与交接',exact:true})
   await page.goto(`/factory/orders/${orderId}/shipping?plan=${planIds[1]}`)
   await expect(factoryView.getByLabel('选择批次')).toHaveValue(planIds[1])
@@ -213,6 +218,7 @@ export async function runFulfillmentFlow({orderId,page,admin,staff,client,factor
   for (const p of planned.slice(1)) await checked(execute(factory,'report',{
     plan_id:p.id,kind:'factory_dispatched',clearance_id:p.clearance_id,occurred_at,source:'Synthetic dispatch',reference:'CN-'+uuid(),
   }))
+  expect(await task()).toBe('tracking')
   await checked(execute(staff,'advance_shipped',{plan_id:planIds[0]}))
   expect((await current()).deal_status).toBe('shipped')
   await role('export')

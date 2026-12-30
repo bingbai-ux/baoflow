@@ -21,7 +21,7 @@ create schema storage;
 create schema bao_spec;
 create table bao_spec.files(id uuid,order_id uuid,kind text,uploaded_at timestamptz default clock_timestamp());
 create table bao_spec.decisions(file_id uuid,party text,verdict text);
-create type simple_status as enum('in_production','shipped','delivered');
+create type simple_status as enum('data_confirmed','in_production','shipped','delivered');
 create table profiles(id uuid primary key,role text,client_id uuid,factory_id uuid,logistics_partner_id uuid,display_name text);
 create function auth.uid() returns uuid language sql as $$select nullif(current_setting('test.actor',true),'')::uuid$$;
 grant usage on schema auth to authenticated;
@@ -86,6 +86,16 @@ insert into factory_production_starts values('${id.order}');
 insert into factory_final_terms values('${id.terms}','before_shipment',100);
 insert into factory_terms_agreements values('${id.order}','${id.terms}');
 insert into factory_bank_acknowledgments values('${id.order}',100);
+alter table factory_production_starts add column expected_completion_on date default current_date+10;
+alter table factory_final_terms add column order_id uuid default '${id.order}', add column upfront_usd numeric default 100;
+alter table factories add column bank_info jsonb;
+create table factory_transfer_reports(order_id uuid,amount_usd numeric);
+insert into factory_transfer_reports values('${id.order}',100);
+create table production_sample_rounds(deal_id uuid,round integer,result text);
+create function my_factory_id() returns uuid language sql security definer as $$select factory_id from public.profiles where id=auth.uid() and role='factory'$$;
+create function current_app_role() returns text language sql security definer as $$select role from public.profiles where id=auth.uid()$$;
+create function bao_spec.customer_funded(d uuid) returns boolean language sql as $$select true$$;
+create function bao_spec.in_custody(f uuid) returns boolean language sql as $$select true$$;
 insert into factory_qc_assets(id,order_id,kind,object_path,mime,byte_size,sha256) values
   ${['overall','packing','video','label'].map((name,index)=>`('${id[name]}','${id.order}','${name==='label'?'packing_photo':name==='video'?'video':name+'_photo'}','${name}','${name==='video'?'video/mp4':'image/png'}',1024,repeat('${index}',64))`).join(',')};
 insert into storage.objects select object_path,'factory-qc',jsonb_build_object('size',byte_size,'mimetype',mime),jsonb_build_object('sha256',sha256) from factory_qc_assets;
@@ -94,7 +104,7 @@ insert into factory_qc_reviews values(gen_random_uuid(),'${id.order}','${id.subm
 `
 async function setup(db:PGlite) {
   await db.exec(fixture)
-  for (const file of ['20261001145000_shipment_workflow_v1','20261001170000_partial_factory_qc_v1','20261230091000_phase1_fulfillment']) {
+  for (const file of ['20261001145000_shipment_workflow_v1','20261001170000_partial_factory_qc_v1','20261230091000_phase1_fulfillment','20261230124000_phase1_factory_work']) {
     await db.exec(await readFile(`supabase/migrations/${file}.sql`,'utf8'))
   }
   await db.exec(`set role authenticated; set test.actor='${id.staff}'`)
@@ -249,13 +259,23 @@ test('Phase 1 release blockers, old path protection, role isolation and reassign
     assert.equal((await queue('logistics',id.order))[0].plans[0].id,plan_id)
     assert.equal((await context()).plans.length,1)
     await actor('staff')
+    const work=async()=>{
+      await actor('factory')
+      const row=await db.query<{step:string}>("select phase1_factory_work(array[$1::uuid])->($1::uuid)::text->>'step' as step",[id.order])
+      return row.rows[0].step
+    }
+    assert.equal(await work(),'dispatch')
+    await actor('staff')
     await rpc('food',{approved:false,expected_revision:1})
+    assert.equal(await work(),'hold')
     await assert.rejects(report('factory',plan_id,'factory_dispatched'),/再承認/)
     await actor('staff')
     const newFood=await rpc('food',{...food,expected_revision:2})
     await rpc('reconfirm',{plan_id,...clearance,expected_revision:1,food_id:newFood.id})
     await assert.rejects(report('factory',plan_id,'factory_dispatched',{clearance_id:randomUUID()}),/再承認/)
+    assert.equal(await work(),'dispatch')
     await report('factory',plan_id,'factory_dispatched')
+    assert.equal(await work(),'allocate')
     await actor('replacement')
     assert.equal((await queue('logistics'))[0].plans[0].next,'china_received')
     await report('replacement',plan_id,'china_received')

@@ -94,6 +94,10 @@ export function planAction(actor: Audience, plan: DeliveryPlan) {
 }
 
 export function priorityPlan(actor: Audience, plans: DeliveryPlan[]) {
+  if(actor==='factory'){
+    const ready=plans.find(p=>p.dispatch_ready&&p.actions.some(a=>a.mine&&a.kind==='factory_dispatched'))
+    if(ready)return ready
+  }
   return plans.find(p => p.actions.some(a => a.mine))
     ?? plans.find(p => (p.open?.length ?? 0) > 0 || (actor === 'staff' && p.legs.some(l => !l.live)))
     ?? plans.find(p => p.reports.some(e => e.kind === 'carrier_delivered') && (

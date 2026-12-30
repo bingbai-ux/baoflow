@@ -5,6 +5,8 @@ import {pageActor} from '@/lib/supabase/page-actor'
 import { createClient } from '@/lib/supabase/server'
 import { PortalShell } from '@/components/external/portal-shell'
 import { portalFactoryRfqs } from '@/lib/actions/portal-data'
+import { factoryTask } from '@/lib/factory-workflow/work'
+import { factoryWork } from '@/lib/factory-workflow/read-work'
 import { orderUnit } from '@/lib/factory-workflow/order-unit'
 import { listFactoryOrders } from '@/lib/actions/factory-orders'
 import Link from 'next/link'
@@ -22,7 +24,7 @@ export default async function FactoryHome({ searchParams }: { searchParams: Prom
 
   const [rfqs, purchaseOrders, { view: requested }, {data:factory,error:factoryError}] = await Promise.all([
     portalFactoryRfqs().catch(() => null),
-    listFactoryOrders(),
+    profile.factory_id ? listFactoryOrders(undefined,profile.factory_id) : {orders:[],error:null},
     searchParams,
     profile.factory_id
       ? supabase.from('factories').select('factory_name, name_cn').eq('id', profile.factory_id).single()
@@ -41,9 +43,21 @@ export default async function FactoryHome({ searchParams }: { searchParams: Prom
     .sort((a,b) => (a.response_deadline || '9999').localeCompare(b.response_deadline || '9999'))
   const done = rfqs.filter((r) => r.responded_at)
   const closed = rfqs.filter((r) => !r.responded_at && (!r.form_token || r.form_status !== 'pending'))
-  const orders = [...purchaseOrders.orders].sort((a,b) => Number(a.status === 'cancelled') - Number(b.status === 'cancelled'))
+  const typed=purchaseOrders.orders.filter(o=>o.status==='ordered'&&o.snapshot.spec_revision).map(o=>o.id)
+  const work=await factoryWork(supabase,typed)
+  const orders=purchaseOrders.orders.map(order=>{
+    const state=work?.get(order.id)
+    const task=state?factoryTask(state.step):null
+    const category=order.status==='cancelled'?'cancelled':task?.mine?'mine':task?'waiting':'ordered'
+    const rank=category==='mine'?0:category==='ordered'?1:category==='waiting'?2:3
+    return {order,state,task,category,rank}
+  }).sort((a,b)=>a.rank-b.rank||
+    (a.state?.completion??a.order.expected_delivery_date??'9999').localeCompare(b.state?.completion??b.order.expected_delivery_date??'9999'))
+  const mine=orders.filter(o=>o.task?.mine).length
+  const categories=[{value:'mine',label:'待我处理'},{value:'waiting',label:'跟进与历史'},
+    {value:'ordered',label:'已下单'},{value:'cancelled',label:'已取消'}].filter(c=>orders.some(row=>row.category===c.value))
   const view = requested === 'orders' || requested === 'rfqs' ? requested
-    : !open.length && orders.length > 0 ? 'orders' : 'rfqs'
+    : (mine>0||(!open.length && orders.length>0))?'orders':'rfqs'
 
   return (
     <PortalShell
@@ -121,15 +135,20 @@ export default async function FactoryHome({ searchParams }: { searchParams: Prom
 
             {view === 'orders' && !purchaseOrders.error && <section className="bg-white rounded-[16px] border border-[#E2E1DA] p-4">
               <h2 className="text-[14px] font-bold mb-2">Purchase orders / 工厂订单</h2>
-              {!orders.length ? <p className="text-[12px] text-[#84787D]">No purchase orders yet. / 暂无订单。</p> : <SearchableCollection key="orders" locale="zh-CN" pageSize={10} label="搜索订单号或商品" empty={<p>暂无订单。</p>} categories={[{value:'ordered',label:'已下单'},{value:'cancelled',label:'已取消'}]} rows={orders.map(order => {
+              {work===null ? <p role="alert">订单进度读取失败，请检查订单详情。 <a className="underline inline-flex items-center min-h-11" href="/factory?view=orders">重新加载</a></p>
+                : typed.length>0 ? <p className="mb-2 text-[13px]">{mine>0?'待我处理 '+mine+' 单 · 优先查看下方订单':'暂无待处理的新版订单'}</p>:null}
+              {!orders.length ? <p className="text-[12px] text-[#84787D]">No purchase orders yet. / 暂无订单。</p> : <SearchableCollection key="orders" locale="zh-CN" pageSize={10} label="搜索订单号或商品" empty={<p>暂无订单。</p>} categories={categories} rows={orders.map(({order,state,task,category}) => {
                   const unit = orderUnit(order.snapshot)
-                  return {id:order.id,text:`${order.order_no} ${order.snapshot.item_name||''}`,category:order.status,content:
-                <div key={order.id} className="py-3 border-b border-[#E2E1DA] last:border-b-0 text-[12.5px]">
+                  return {id:order.id,text:`${order.order_no} ${order.snapshot.item_name||''} ${task?.zh||''}`,category,content:
+                <div key={order.id} className="py-3 border-b border-[#E2E1DA] last:border-b-0 text-[12.5px] [overflow-wrap:anywhere]">
                   <p className="font-bold">{order.order_no} · {order.snapshot.item_name || 'Product'}</p>
                   <p>{order.quantity.toLocaleString('zh-CN')} {unit ? <>{unit.count} · USD {Number(order.unit_price_usd).toFixed(4)} / {unit.price}</> :
                     <strong role="alert">单位待确认，请联系 BAO</strong>} · {order.status === 'ordered' ? 'Ordered / 已下单' : 'Cancelled / 已取消'}</p>
+                  {state?.completion && <p>预计完工　{state.completion}</p>}
                   {order.expected_delivery_date && <p className="text-[11px] text-[#84787D]">Requested delivery / 客户希望交货日期　{fmt(order.expected_delivery_date)}</p>}
-                  {order.status==='ordered'?<Link href={`/factory/orders/${order.id}`} className="min-h-11 inline-flex items-center underline">确认订单条件、收款和生产 →</Link>:<p>订单已取消。如需新订单，请联系 BAO。</p>}
+                  {order.status==='ordered' && state?.step!=='history'?<Link href={`/factory/orders/${order.id}`}
+                    className={`min-h-11 inline-flex items-center mt-1 ${task?.mine?'rounded-full px-4 font-bold bg-[#E9F056] text-[#351E28]':'underline'}`}>
+                    {task?.zh || (order.snapshot.spec_revision?'查看订单详情':'确认订单条件、收款和生产')} →</Link>:state?.step==='history'?<p>历史订单</p>:<p>订单已取消。如需新订单，请联系 BAO。</p>}
                 </div>
               }})}/>}
             </section>}
