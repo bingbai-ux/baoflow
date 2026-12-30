@@ -1,3 +1,4 @@
+import {pageActor} from '@/lib/supabase/page-actor'
 import { redirect } from 'next/navigation'
 import Link from 'next/link'
 import { createClient } from '@/lib/supabase/server'
@@ -10,17 +11,13 @@ import { readWarehouseDirectory } from '@/lib/warehouse/access'
 
 export default async function LogisticsHome() {
   const db = await createClient()
-  const { data:{user} } = await db.auth.getUser()
-  if (!user) redirect('/logistics/login')
-  const [profile,access] = await Promise.all([
-    db.from('profiles').select('display_name, email').eq('id',user.id).single(),
-    db.rpc('phase1_warehouse_directory'),
-  ])
+  const profile=await pageActor(db,'logistics')
+  const access=await db.rpc('phase1_warehouse_directory')
   const directory = readWarehouseDirectory(access.data)
-  if (access.error || profile.error || !directory) throw new Error('担当する物流業務を確認できませんでした')
+  if (access.error || !directory) throw new Error('担当する物流業務を確認できませんでした')
   if (directory.kind==='shipping') redirect('/logistics/shipments')
   const shell = {title:'物流パートナー',wide:true,loginPath:'/logistics/login',
-    userLabel:profile.data?.display_name || profile.data?.email || null}
+    userLabel:profile.label}
   if (!directory.clients.length) return <PortalShell {...shell}>
     <section className="space-y-3">
       <h1 className="text-xl font-bold">{directory.kind==='warehouse'?'担当する顧客が未設定です':'物流の担当先を確認してください'}</h1>

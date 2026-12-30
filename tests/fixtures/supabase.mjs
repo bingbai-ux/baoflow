@@ -99,6 +99,11 @@ const server=http.createServer(async(req,res)=>{
  if(req.method==='GET' && slowRead===table){slowRead=null;await new Promise(resolve=>setTimeout(resolve,1600))}
  if(failure===table||failure===rpc){failure=null;send({code:'XX000',message:'Local simulated database failure'},500);return}
  if(url.pathname.includes('/rpc/')){
+  if(table==='phase1_page_actor'){
+    const {id,role,display_name,email,factory_id}=db.profiles[0]
+    return send({id,role,label:['factory','logistics'].includes(role)?display_name||email:null,
+      factoryId:role==='factory'?factory_id??null:null})
+  }
   if(table==='phase1_customer_workspace'){
     const profile=db.profiles[0],company_id=profile.client_id
     if(profile.role!=='client')return send({message:'PORTAL_DENIED'},403)

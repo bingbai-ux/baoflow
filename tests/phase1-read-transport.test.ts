@@ -49,7 +49,8 @@ test('a cancelled or failed read never runs again and never strands a permit',as
 
 test('updates, session refresh, unreviewed procedures and file transfer are never queued or retried',async()=>{
   const {first,send,release,seen}=gate()
-  const other=['/rest/v1/rpc/phase1_handoff_apply','/auth/v1/token','/rest/v1/profiles','/storage/v1/object/x','/rest/v1/rpc/phase1_customer_workspace_copy']
+  const other=['/rest/v1/rpc/phase1_handoff_apply','/auth/v1/token','/rest/v1/profiles','/storage/v1/object/x','/rest/v1/rpc/phase1_customer_workspace_copy',
+    '/rest/v1/rpc/phase1_customer_dates','/rest/v1/rpc/phase1_handoff_summaries']
   for(const path of other)await send(base+path,{method:'POST'})
   await send(base+'/storage/v1/object/x')
   assert.deepEqual(seen,['first',...other,'/storage/v1/object/x'])

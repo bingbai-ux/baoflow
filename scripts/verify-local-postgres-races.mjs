@@ -91,6 +91,11 @@ try{
  // Real policies / helpers from migrations, not substitute policies or role stubs.
  for(const [role,user] of [['admin',id.admin],['sales',id.sales],['client',id.clientUser],['logistics',id.logistics],['factory',id.factoryUser]]){
   assert.equal(await scalar(user,'select current_app_role()'),role)
+  const principal=JSON.parse(await scalar(user,'select public.phase1_page_actor()'))
+  assert.equal(principal.role,role)
+  assert.equal(principal.id,user)
+  assert.equal(principal.factoryId,role==='factory'?id.factory:null)
+  if(role!=='factory'&&role!=='logistics')assert.equal(principal.label,null)
   const ownOrders=Number(await scalar(user,`select count(*) from factory_purchase_orders where deal_id='${id.deal}'`));assert.equal(ownOrders,['admin','sales','factory'].includes(role)?1:0)
   const ownStock=Number(await scalar(user,`select count(*) from inventory_items where id='${id.stock1}'`));assert.equal(ownStock,role==='factory'?0:1)
   const otherStock=Number(await scalar(user,`select count(*) from inventory_items where id='${id.otherStock}'`));assert.equal(otherStock,['admin','sales'].includes(role)?1:0)
@@ -104,6 +109,8 @@ try{
  await denied(id.clientUser,`select create_shipment_request_atomic('{"destination_name":"Synthetic destination","items":[{"item_id":"${id.otherStock}","quantity":1}]}','SR-FORBIDDEN-${runId}')`,/クライアント/)
  await denied(id.clientUser,`select record_inventory_transaction_atomic('{"item_id":"${id.stock1}","tx_type":"inbound","quantity":1}')`,/権限/)
  await denied(id.logistics,`update shipment_requests set status='cancelled' where id='${id.r3}'`,/営業・管理者|変更|WAREHOUSE_REQUEST/)
+ const unassigned=await raw(`begin;${auth(null,'anon')}select public.phase1_page_actor();rollback;`)
+ assert.notEqual(unassigned.code,0)
  const anon=await raw(`begin;${auth(null,'anon')}select create_factory_order_atomic('${selected}','${id.factory}','PO-ANON');rollback;`);assert.notEqual(anon.code,0)
  console.log('PASS actual RLS: admin / sales / client / logistics / factory / other factory / anonymous')
  // Simultaneous withdrawal and stock adjustment use independent sessions.

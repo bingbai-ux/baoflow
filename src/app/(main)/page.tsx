@@ -1,6 +1,6 @@
+import {pageActor} from '@/lib/supabase/page-actor'
 import { readPages } from '@/lib/supabase/read-pages'
 import Link from 'next/link'
-import { redirect } from 'next/navigation'
 import { ArrowUpRight } from 'lucide-react'
 import { CaseList } from '@/components/deals/case-list'
 import { loadCaseWorkspace } from '@/lib/process/cases'
@@ -14,8 +14,7 @@ export default function DashboardPage() {
 
 async function dashboard() {
   const db = await createClient()
-  const { data: { user } } = await db.auth.getUser()
-  if (!user) redirect('/login')
+  const user=await pageActor(db,'staff')
   const [workspace,requests,inbound,stock,history] = await Promise.all([
     loadCaseWorkspace(db),
     db.from('shipment_requests').select('id',{count:'exact',head:true}).in('status',['requested','confirmed']),

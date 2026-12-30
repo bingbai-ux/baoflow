@@ -1,6 +1,6 @@
+import {pageActor} from '@/lib/supabase/page-actor'
 import { presentWorkspace } from '@/components/shell/present-workspace'
 import { createClient } from '@/lib/supabase/server'
-import { redirect } from 'next/navigation'
 import { CaseList } from '@/components/deals/case-list'
 import { loadCaseWorkspace } from '@/lib/process/cases'
 import { todayInJapan } from '@/lib/process/stages'
@@ -16,7 +16,6 @@ async function deals({ searchParams }: Props) {
   const params = await searchParams
   if (params.view === 'grid') return <GridView searchParams={Promise.resolve(params)} />
   const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
-  if (!user) redirect('/login')
+  const user=await pageActor(supabase,'staff')
   return <CaseList {...await loadCaseWorkspace(supabase)} selfId={user.id} today={todayInJapan()} />
 }

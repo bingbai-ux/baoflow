@@ -188,6 +188,13 @@ export async function measureMixed({env,origin,actor,cookie,cases,sql,ok,events,
       admission:cap,wait:sample(waits,percentiles),outside:sample(outside,percentiles)})
     report('mixedRuntime',{kind,size,loop: end.delay,busy:end.utilization,undici:end.transport})
     report('mixedRest',{kind,size,breakdown:Object.fromEntries(Object.entries(rest).map(([k,t])=>[k,percentiles(t)]))})
+    // A hidden tab may still render a valid shell if its date read was
+    // rejected before any HTTP call. Check the actual read count as well.
+    const expected=role=>Array.from({length:size},(_,i)=>users[i%users.length]).filter(u=>u.role===role).length
+    for(const [api,role] of [['phase1_handoff_summaries','sales'],['phase1_customer_dates','client']]){
+      const missing=expected(role)-(rest[api]?.length??0)
+      if(missing)checks[api+'_difference']=missing
+    }
     const restErrors=calls.filter(e=>!e.status||e.status>=400)
     const breakdown={}
     for(const e of restErrors)add(breakdown,e.category+'_'+e.status)

@@ -1,8 +1,8 @@
+import {pageActor} from '@/lib/supabase/page-actor'
 // Sprint 13: 工場ポータル本実装。自社宛の RFQ (見積依頼) 一覧と回答状況。
 // role='factory' のみ (middleware)。回答は既存のトークン式フォームへ誘導する。
 
 import { createClient } from '@/lib/supabase/server'
-import { redirect } from 'next/navigation'
 import { PortalShell } from '@/components/external/portal-shell'
 import { portalFactoryRfqs } from '@/lib/actions/portal-data'
 import { listFactoryOrders } from '@/lib/actions/factory-orders'
@@ -17,24 +17,20 @@ function fmt(d: string | null): string {
 
 export default async function FactoryHome({ searchParams }: { searchParams: Promise<{ view?: string }> }) {
   const supabase = await createClient()
-  const {
-    data: { user },
-  } = await supabase.auth.getUser()
-  if (!user) redirect('/factory/login')
+  const profile=await pageActor(supabase,'factory')
 
-  const [{ data: profile, error: profileError }, rfqs, purchaseOrders, { view: requested }] = await Promise.all([
-    supabase.from('profiles').select('display_name, email, factory_id').eq('id', user.id).single(),
+  const [rfqs, purchaseOrders, { view: requested }] = await Promise.all([
     portalFactoryRfqs().catch(() => null),
     listFactoryOrders(),
     searchParams,
   ])
 
-  const { data: factory, error: factoryError } = profile?.factory_id
+  const { data: factory, error: factoryError } = profile.factory_id
     ? await supabase.from('factories').select('factory_name, name_cn').eq('id', profile.factory_id).single()
     : { data: null, error: null }
-  if (profileError || factoryError || !rfqs || (profile?.factory_id && !factory)) {
+  if (factoryError || !rfqs || (profile.factory_id && !factory)) {
     return (
-      <PortalShell title="Factory Portal / 工厂端" loginPath="/factory/login" userLabel={profile?.display_name || null}>
+      <PortalShell title="Factory Portal / 工厂端" loginPath="/factory/login" userLabel={profile.label}>
         <p role="alert" lang="zh-CN">{!rfqs ? '无法加载询价记录。' : '无法确认工厂账号。'}请重新加载。如仍有问题，请联系 BAO。</p>
         <a className="inline-flex items-center min-h-11 underline" href={requested === 'orders' ? '/factory?view=orders' : '/factory'}>重新加载 / Reload</a>
       </PortalShell>
@@ -54,8 +50,8 @@ export default async function FactoryHome({ searchParams }: { searchParams: Prom
       title="Factory Portal / 工厂端"
       wide
       loginPath="/factory/login"
-      userLabel={profile?.display_name || profile?.email || null}
-      factoryTasks={profile?.factory_id ? { view, rfqs: open.length, orders: purchaseOrders.error ? null : orders.length } : undefined}
+      userLabel={profile.label}
+      factoryTasks={profile.factory_id ? { view, rfqs: open.length, orders: purchaseOrders.error ? null : orders.length } : undefined}
     >
       <div className="space-y-4" lang="zh-CN">
         <div>
@@ -68,7 +64,7 @@ export default async function FactoryHome({ searchParams }: { searchParams: Prom
           </p>}
         </div>
 
-        {!profile?.factory_id ? (
+        {!profile.factory_id ? (
           <div className="bg-white rounded-[16px] border p-8" style={{ borderColor: '#E2E1DA' }}>
             <p className="text-[13px]">
               This account is not linked to a factory yet. Please contact (bao) staff.
