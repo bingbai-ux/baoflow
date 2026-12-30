@@ -122,7 +122,10 @@ test('トーク送付 · 別画面の同時操作は1件、工場向けの応答
   await expect(editor).toHaveValue(manual)
   expect(await assignment()).toMatchObject({id:task,respondedAt:null,closedAt:null})
   expect(await sentTo(incoming)).toHaveLength(2)
-  expect((await messages())?.map(m=>m.body)).toContain(reviewed)
+  const confirmed=await messages()
+  expect(confirmed).toHaveLength(2)
+  expect(confirmed?.filter(m=>m.body===reviewed)).toHaveLength(1)
+  expect(await ok(staff.from('deal_status_history').select('id').eq('deal_id',deal).eq('kind','comm'))).toHaveLength(2)
   await editor.fill('')
 
   await page.goto(path)

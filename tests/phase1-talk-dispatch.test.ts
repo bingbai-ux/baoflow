@@ -16,7 +16,7 @@ test('the delivery check projects only current distinct destinations and handles
     [{...row,revision:-2}],[{...row,state:'cancelled'}],[{...row,at:'n/a'}]])assert.equal(readTalkReceipts(invalid),null)
 })
 
-function attempt(reply:()=>Promise<Response>,start=db(claimed),finishError=false){
+function attempt(reply:()=>Promise<Response>,start=db(claimed),finishError:boolean|'network'|'lost'|'permanent'|'offline'=false){
   let sent=0,finished=0
   const end={state:'',provider:'' as string|null}
   const callback={rpc:async(name:string,input:Record<string,string>)=>{
@@ -26,7 +26,10 @@ function attempt(reply:()=>Promise<Response>,start=db(claimed),finishError=false
     assert.equal(input.p_receipt,receipt)
     end.state=input.p_state
     end.provider=input.p_provider
-    if(finishError)throw Error('lost callback')
+    if(finishError===true)throw Error('lost callback')
+    if(finishError==='offline'||finishError==='network'&&finished===1)throw TypeError('transport')
+    if(finishError==='permanent')return {status:403,data:null,error:{message:'denied'}}
+    if(finishError==='lost'&&finished===1)return {status:503,data:null,error:{message:'response lost'}}
     return {data:{state:input.p_state,messageId:input.p_state==='accepted'?message:null},error:null}
   }} as unknown as Parameters<typeof dispatchTalk>[1]
   const run=async()=>{
@@ -76,5 +79,23 @@ test('success requires a committed message ID, repeated, stale and blocked claim
     const failed=await attempt(provider,first)
     assert.equal(failed.sent+failed.finished,0)
     assert.ok(failed.result.error)
+  }
+})
+
+test('only a verified acceptance can retry the original database finalization once and never resends mail',async()=>{
+  const read=async()=>Response.json({id:'synthetic-ack'})
+  for(const fault of ['network','lost'] as const){
+    const result=await attempt(read,db(claimed),fault)
+    assert.deepEqual(result,{sent:1,finished:2,provider:'synthetic-ack',state:'accepted',result:{error:null,messageId:message}})
+  }
+  for(const [response,fault,writes] of [
+    [read,'offline',2],[read,'permanent',1],
+    [async()=>new Response('',{status:422}),'network',1],
+    [async()=>new Response('',{status:503}),'lost',1],
+  ] as const){
+    const result=await attempt(response,db(claimed),fault)
+    assert.equal(result.sent,1)
+    assert.equal(result.finished,writes)
+    assert.match(result.result.error!,/再送せず/)
   }
 })

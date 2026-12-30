@@ -76,17 +76,23 @@ export async function dispatchTalk(db:RPC,callback:RPC|null,deal:string,request:
     // A lost response is not proof of rejection. Keep the destination locked.
     state='unknown'
   }
-  try{
-    const {data,error}=await callback.rpc('phase1_finish_talk_mail',{
-      p_request:request,p_receipt:receipt,p_state:state,p_provider:state==='accepted'?provider:null,
-    })
-    if(!error && data?.state===state){
-      if(state==='accepted'&&uuid.test(data.messageId))return {error:null,messageId:data.messageId}
-      if(state==='rejected')return {error:rejected}
+  // Never repeat a provider call. On a lost DB acknowledgement replay
+  // only the very same finalization once, using the original provider ID.
+  // SQL compares request, receipt, state and provider even after commit.
+  const input={p_request:request,p_receipt:receipt,p_state:state,p_provider:state==='accepted'?provider:null}
+  for(let n=0;n<2;n++){
+    const recover=n===0&&state==='accepted'&&!!provider
+    try{
+      const {data,error,status}=await callback.rpc('phase1_finish_talk_mail',input)
+      if(!error && data?.state===state){
+        if(state==='accepted'&&uuid.test(data.messageId))return {error:null,messageId:data.messageId}
+        if(state==='rejected')return {error:rejected}
+      }
+      if(recover && error && [0,408,502,503,504].includes(status))continue
+    }catch(e){
+      if(recover&&(e instanceof TypeError||e instanceof DOMException && ['TimeoutError','AbortError'].includes(e.name)))continue
     }
-  }catch{
-    // Even if the provider returned an ID, the write may not be confirmed.
-    return {error:review}
+    break
   }
   return {error:review}
 }

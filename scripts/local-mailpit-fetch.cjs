@@ -1,6 +1,7 @@
 // Test-process preload only. Never configured in production or committed as a sender fallback.
 const original=globalThis.fetch
 const interrupted=new Set()
+const finishOnce=new Set()
 const { url: api, mailpit } = require('./local-supabase-target.cjs').checkedTarget(process.env)
 globalThis.fetch=async(input,options={})=>{
  const url=typeof input==='string'?input:input instanceof URL?input.href:input.url
@@ -37,12 +38,30 @@ globalThis.fetch=async(input,options={})=>{
   const midnight=Math.floor(Date.now()/86400000)*86400
   return new Response(JSON.stringify({result:'success',base_code:'USD',time_last_update_unix:midnight,time_next_update_unix:midnight+86400,rates:{USD:1,JPY:150,CNY:7.5}}),{status:200,headers:{'Content-Type':'application/json'}})
  }
+ if(api==='http://127.0.0.1:56081'&&url===api+'/rest/v1/rpc/phase1_finish_talk_mail'&&
+    options.method==='POST'&&finishOnce.size){
+  const args=JSON.parse(options.body)
+  if(args.p_state==='accepted'&&finishOnce.delete(args.p_request)){
+   const saved=await original(input,{...options,redirect:'error'})
+   if(!saved.ok)return saved
+   const result=await saved.json()
+   if(result?.state!=='accepted'||!result.messageId)throw Error('Missing synthetic commit')
+   console.info('Synthetic talk database acknowledgement withheld after commit')
+   return Response.json({message:'Synthetic gateway failure'},{status:503})
+  }
+ }
  if(url==='https://api.resend.com/emails'){
   const body=JSON.parse(options.body)
   if(!Array.isArray(body.to)||!body.to.length||body.cc||body.bcc||!body.to.every(a=>/^[^@\s,;<>]+@example\.test$/.test(a)))throw Error('Synthetic recipients only')
   const captured=await original(mailpit+'/api/v1/send',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({From:{Email:'sender@example.test',Name:'Synthetic BAO'},To:body.to.map(Email=>({Email})),Subject:body.subject,Text:body.text,HTML:body.html,Tags:['baoflow-synthetic-e2e'],Attachments:(body.attachments||[]).map(a=>({Filename:a.filename,Content:a.content,ContentType:'application/pdf'}))})})
   if(!captured.ok)throw Error('Local Mailpit rejected synthetic capture')
   const result=await captured.json()
+  if(api==='http://127.0.0.1:56081' && body.to.length===1 &&
+    /^customer-[a-f0-9-]{36}@example\.test$/.test(body.to[0])&&body.text?.includes('紙カップの数量を金曜日までに確認いただけますか。')){
+   const key=new Headers(options.headers).get('Idempotency-Key')
+   if(!/^talk-[a-f0-9-]{36}-[a-f0-9-]{36}$/.test(key))throw Error('Expected synthetic talk key')
+   finishOnce.add(key.slice(-36))
+  }
   // Test-only acknowledgement loss, after the disposable inbox accepted
   // one uniquely addressed message. Never match a non-talk request.
   if(body.to.length===1 && /^talk-lost-[a-f0-9-]{36}@example\.test$/.test(body.to[0]) &&
