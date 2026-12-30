@@ -388,6 +388,18 @@ for(const pendingSpec of [false,true])test(pendingSpec
   expect(await checked(admin.from('rfq_email_receipts').select('invitation_id')
     .in('invitation_id',rfq.invitations.map(i=>i.invitationId)))).toEqual([])
 
+  // Exercise the existing issuer route, without touching the computer's clipboard
+  // or issuing an additional document in this workflow.
+  await localRole(page,sessions)('sales')
+  await page.setViewportSize({width:1280,height:850})
+  await page.goto(`/deals/${deal}/documents`)
+  await expect(page.getByRole('cell',{name:'300kg',exact:true})).toBeVisible()
+  await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{configurable:true,value:{
+    writeText:async(value:string)=>{document.documentElement.dataset.syntheticCopy=value},
+  }}))
+  await page.getByRole('button',{name:/全テキスト/}).click()
+  await expect.poll(()=>page.evaluate(()=>document.documentElement.dataset.syntheticCopy)).toContain('300kg ×')
+  await page.goto('about:blank')
   // Confirmed quantities are alternatives. An invoice is the sum of the
   // three accepted monetary amounts, never 18 quantities, 35 options or 36 costs.
   const issuer=await required(sales.rpc('save_issuer_company',{p_payload:{

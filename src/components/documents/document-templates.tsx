@@ -1,6 +1,7 @@
 'use client'
 import {frozenFxNote,FX_NOTE_PREFIX,usesDailyReference} from '@/lib/calc/fx-reference'
 
+import { documentQuantity } from '@/lib/calc/document-quantity'
 import { documentTotals } from '@/lib/calc/document-totals'
 import { formatJPY, formatDate } from '@/lib/utils/format'
 import {
@@ -64,6 +65,8 @@ export interface QuoteLite {
   variant_id: string | null
   version: number | null
   quantity: number | null
+  quantity_unit?: string | null
+  spec_revision?: string | null
   moq: number | null
   selling_price_jpy: number | null
   total_billing_jpy: number | null
@@ -270,7 +273,7 @@ function PricedTemplate({ type, deal, specs, products, variants, quotes, fees, c
                   <td className="py-2 pr-2 tabular-nums text-[#84787D]">{idx + 1}</td>
                   <td className="py-2 pr-2">{desc.name}</td>
                   <td className="py-2 pr-2 text-[10px] text-[#351E28]">{desc.spec}</td>
-                  <td className="py-2 pr-2 text-right tabular-nums">{q.quantity?.toLocaleString() || '-'}</td>
+                  <td className="py-2 pr-2 text-right tabular-nums">{documentQuantity(q)}</td>
                   <td className="py-2 pr-2 text-right tabular-nums">
                     {q.selling_price_jpy != null ? formatJPY(q.selling_price_jpy) : '-'}
                   </td>
