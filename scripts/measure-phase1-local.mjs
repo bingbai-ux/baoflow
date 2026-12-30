@@ -11,12 +11,14 @@ import {inspectStack} from './run-local-supabase-e2e.mjs'
 import {checkedTarget} from './local-supabase-target.cjs'
 
 const flags=process.argv.slice(2)
-if(flags[0]!=='--isolated'||flags.slice(1).some(x=>!['--database-only','--smoke','--session-profile','--session-load','--job-recovery','--mixed-load'].includes(x))){
-  throw Error('Use --isolated [--database-only] [--smoke] [--session-load | --session-profile | --job-recovery | --mixed-load]. No target arguments are allowed.')
+if(flags[0]!=='--isolated'||flags.slice(1).some(x=>!['--database-only','--smoke','--session-profile','--session-load','--job-recovery','--mixed-load','--query-profile'].includes(x))){
+  throw Error('Use --isolated [--database-only] [--smoke] [--session-load | --session-profile | --job-recovery | --mixed-load | --query-profile]. No target arguments are allowed.')
 }
 const screens=!flags.includes('--database-only'),mixed=flags.includes('--mixed-load')
 if(mixed&&!screens)throw Error('The mixed workload needs the application server')
 const profile=flags.includes('--session-profile'),sessions=profile||flags.includes('--session-load'),jobs=flags.includes('--job-recovery')
+const queryProfile=flags.includes('--query-profile')
+if(queryProfile&&(screens||sessions||jobs))throw Error('Run --query-profile with --database-only')
 if(profile&&flags.includes('--session-load'))throw Error('Choose one session workload')
 if((sessions||jobs)&&(screens||sessions&&jobs))throw Error('Run each DB workload independently using --database-only')
 if(jobs&&!existsSync('scripts/perf/jobs/candidate.sql'))throw Error('The recovery test requires the isolated #11 integration checkout')
@@ -169,6 +171,10 @@ try{
     assert.ok(!JSON.stringify(metrics).includes('INTERNAL-'))
   }
   report('operations',{ms:percentiles(reports),work:100,messages:400,denied:2})
+  if(queryProfile){
+    const {measureQueries}=await import('./measure-phase1-queries.mjs')
+    await measureQueries({env,staff,buyer,sql,ok,report,rounds,percentiles})
+  }
   if(sessions){
     const {measureSessions}=await import('./measure-phase1-sessions.mjs')
     await measureSessions({env,actor,cases,smoke:rounds===2,report,percentiles,sql,network,profile})
