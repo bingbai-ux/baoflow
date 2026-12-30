@@ -3,7 +3,8 @@
 import { useState, useEffect, useRef, type FormEvent } from 'react'
 import Link from 'next/link'
 import { WorkDialog } from '@/components/ui/work-dialog'
-import { operationCase, operationMessages, recordOperation } from '@/lib/actions/operations'
+import { clues, inspectMessage, type ReviewResult } from '@/lib/handoffs/message-review'
+import { interpretReceived, operationCase, operationMessages, recordOperation } from '@/lib/actions/operations'
 import { japanTime } from '@/lib/handoffs/domain'
 import { answerChoices, CATEGORIES, CLASS, MONEY, REPLY, yen, type Work, type HistoryRow, type Ledger,
   type Message, type Operation, type Reconcile, type Reply } from '@/lib/operations/records'
@@ -119,15 +120,15 @@ export function LedgerPanel({deal,code,source,close}:{deal:string;code:string;so
             <button className={styles.button} type="button" disabled={paging} onClick={()=>move({page:'work',row:r})}>作業を訂正</button>}
         </article>)}
         {(ledger.history.at(-1)?.revision??0)>1&&<button className={styles.button} type="button" disabled={paging} onClick={previous}>{paging?'読込中…':'前の記録を表示'}</button>}
-      </>:ledger&&tab.page!=='history'&&<RecordForm key={tab.page} ledger={ledger} page={tab.page} row={tab.row}
+      </>:ledger&&tab.page!=='history'&&<RecordForm deal={deal} key={tab.page} ledger={ledger} page={tab.page} row={tab.row}
         messages={messages||[]} source={source} change={()=>change(true)} submit={submit} busy={saving}
         back={()=>move({page:'history'})} fail={fail}/>}
     </section>
   </WorkDialog>
 }
 
-function RecordForm({ledger,page,row,messages,source,submit,change,busy,back,fail}:{
-  ledger:Ledger;page:Operation['kind'];row?:HistoryRow;messages:Message[];source:string|null
+function RecordForm({deal,ledger,page,row,messages,source,submit,change,busy,back,fail}:{
+  deal:string;ledger:Ledger;page:Operation['kind'];row?:HistoryRow;messages:Message[];source:string|null
   submit:(record:Operation)=>void;change:()=>void;busy:boolean;back:()=>void;fail:(text:string)=>void
 }){
   const incoming=messages.filter(m=>m.party!=='staff')
@@ -193,7 +194,8 @@ function RecordForm({ledger,page,row,messages,source,submit,change,busy,back,fai
           </select></label>
           {selected&&!target&&<p role="alert">指定の受信記録がありません。最新の会話を確認してください。</p>}
           {target&&<>
-            <blockquote>{target.excerpt}</blockquote>
+            <blockquote className="whitespace-pre-wrap"><bdi>{target.excerpt}</bdi></blockquote>
+            <ReceivedReview key={target.id+'-'+target.stamp} deal={deal} message={target}/>
             <label>対応状況<select required value={mode} onChange={e=>decide(e.target.value)}>
               <option value="" disabled>判断を選択</option>
               <option value="matched" disabled={!options.length}>最初の応答を照合</option>
@@ -214,4 +216,62 @@ function RecordForm({ledger,page,row,messages,source,submit,change,busy,back,fai
       </div>
     </fieldset>
   </form>
+}
+
+function ReceivedReview({deal,message}:{deal:string;message:Message}) {
+  const {party,excerpt,id,stamp}=message
+  const hints=inspectMessage(excerpt)
+  const [response,show]=useState<ReviewResult>()
+  const [confirmed,consent]=useState(false)
+  const [pending,load]=useState(false)
+  const locked=useRef(false)
+  async function translate() {
+    if(locked.current||!confirmed||!message.canTranslate||party==='staff')return
+    locked.current=true
+    load(true)
+    show(undefined)
+    try {
+      show(await interpretReceived(deal,id,{party,stamp,excerpt},confirmed))
+    } catch {
+      show({error:'翻訳結果を確認できません。通信と原文を確認してください。'})
+    } finally {
+      consent(false)
+      load(false)
+      locked.current=false
+    }
+  }
+  if(party==='staff')return null
+  return <details>
+    <summary className="min-h-11 cursor-pointer content-center font-semibold">受信の要点と確認文案</summary>
+    <p>冒頭の抜粋をもとにした確認候補です。トークで全文と差出人を確認してください。承認や返信には使われません。</p>
+    {!hints.length&&<p className={styles.hint}>抜粋から話題を判断できませんでした。</p>}
+    {hints.map(item=>{
+      const topic=clues[item.topic]
+      const translated=response?.result?.items.find(r=>r.topic===item.topic)
+      return <section key={item.topic} className={styles.history}>
+        <h4>{topic.label} · {item.line}行目</h4>
+        <p><bdi>{item.quote}</bdi></p>
+        {translated&&<div className={styles.hint}>
+          <small>AI翻訳案 · 数量、単位、否定表現を原文と照合してください</small>
+          <p><bdi>{translated.ja}</bdi></p>{translated.zh&&<p lang="zh-Hans"><bdi>{translated.zh}</bdi></p>}
+        </div>}
+        <small>確認文案</small>
+        <p>{topic.ja}</p>
+        {party==='factory'&&<p lang="zh-Hans">{topic.zh}</p>}
+      </section>
+    })}
+    {hints.length>0&&<div className={styles.history}>
+      {message.canTranslate?<>
+        <label className={styles.check}>
+          <input type="checkbox" checked={confirmed} disabled={pending} onChange={e=>{e.stopPropagation();consent(e.target.checked)}}/>
+          各話題の引用行を社外のAIに渡す許可があり、個人情報・機密が含まれないことを確認しました（有料）
+        </label>
+        <button type="button" className={styles.button} disabled={pending||!confirmed} onClick={translate}>
+          {pending?'原文と照合しています…':'翻訳案を取得'}
+        </button>
+        {response?.error&&<p role="alert" className={styles.problem}>{response.error}</p>}
+        {response?.result&&<p role="status">照合できた{response.result.items.length}件の案を各引用の下に表示しました。</p>}
+      </>:<small>この記録では外部AIを使いません。</small>}
+    </div>}
+  </details>
 }

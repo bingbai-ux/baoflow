@@ -24,7 +24,7 @@ export type Reply = {
 }
 export type Operation = Work | Reconcile | Reply
 export type Message = {
-  id:string; party:'staff'|'client'|'factory'; happened:string; medium:string; excerpt:string; stamp:string
+  id:string; party:'staff'|'client'|'factory'; happened:string; medium:string; excerpt:string; stamp:string; canTranslate?:boolean
   assessment: { state:ReplyState; replyId?:string; replyAt?:string } | null
 }
 export type HistoryRow = {

@@ -84,7 +84,7 @@ export async function verifyOperations(page:Page,info:TestInfo,deal:string,admin
   const incoming=uuid(),outgoing=uuid(),unrelated=uuid(),internal=uuid()
   const time=(minutes:number)=>new Date(Date.now()-minutes*60000).toISOString()
   await value(admin.from('deal_communications').insert([
-    {id:incoming,deal_id:deal,channel:'email',author_role:'client',body:'SYNTH-INCOMING https://example.test/hidden',occurred_at:time(20)},
+    {id:incoming,deal_id:deal,channel:'email',author_role:'client',body:'SYNTH-INCOMING https://example.test/hidden\n到着予定 2027-02-03、数量100個',occurred_at:time(20)},
     {id:outgoing,deal_id:deal,channel:'email',author_role:'staff',body:'SYNTH-REPLY',occurred_at:time(1)},
     {id:unrelated,deal_id:deal,channel:'email',author_role:'staff',body:'SYNTH-EARLIER',occurred_at:time(32)},
     {id:internal,deal_id:deal,channel:'memo',author_role:'staff',body:'SYNTH-MEMO',occurred_at:time(10)},
@@ -110,6 +110,13 @@ export async function verifyOperations(page:Page,info:TestInfo,deal:string,admin
   await page.locator('a[href*="source='+incoming+'"]').press('Enter')
   await expect(dialog).toBeVisible()
   await expect(dialog.locator('blockquote')).toContainText('SYNTH-INCOMING ［リンク省略］')
+  await dialog.getByText('受信の要点と確認文案').press('Enter')
+  await expect(dialog.getByText('納期・輸送 · 2行目')).toBeVisible()
+  await expect(dialog.getByText('仕様・数量 · 2行目')).toBeVisible()
+  await expect(dialog.getByText(/対象の仕様、数量と単位/)).toBeVisible()
+  await expect(dialog.getByRole('button',{name:'翻訳案を取得'})).toHaveCount(0)
+  await expect(dialog).not.toContainText('example.test/hidden')
+  await fits()
   await dialog.getByLabel('対応状況').selectOption('matched')
   const pick=dialog.getByRole('combobox',{name:'最初の応答',exact:true})
   await expect(pick).not.toContainText('SYNTH-EARLIER')
@@ -143,4 +150,31 @@ export async function verifyOperations(page:Page,info:TestInfo,deal:string,admin
   await page.getByRole('button',{name:'作業と滞留'}).click()
   await fits()
   await page.screenshot({path:info.outputPath('operations.png'),animations:'disabled'})
+  const factory=uuid()
+  await value(admin.from('deal_communications').insert({id:factory,deal_id:deal,channel:'email',author_role:'factory',
+    body:'您好\n预计到达 2027-02-03',occurred_at:time(5)}))
+  await page.goto('/deals/'+deal+'?worklog=reply&source='+factory)
+  await dialog.getByText('受信の要点と確認文案').press('Enter')
+  await expect(dialog.getByText(/请告知目前的进度/)).toBeVisible()
+  const getTranslation=dialog.getByRole('button',{name:'翻訳案を取得'})
+  if(process.env.BAO_TEST_REVIEW==='fixture'){
+    await expect(getTranslation).toBeDisabled()
+    const consent=dialog.getByRole('checkbox',{name:/各話題の引用行/})
+    await consent.check()
+    await getTranslation.press('Enter')
+    await expect(dialog.getByText('到着見込み 2027-02-03')).toBeVisible()
+    await expect(consent).not.toBeChecked()
+    await value(admin.from('deal_communications').update({body:'预计到达 2027-02-04'}).eq('id',factory))
+    await consent.check()
+    await getTranslation.press('Enter')
+    await expect(dialog.getByRole('alert')).toContainText('変わりました')
+    await expect(dialog.getByText('到着見込み 2027-02-03')).toHaveCount(0)
+  }else{
+    await expect(getTranslation).toHaveCount(0)
+    await expect(dialog.getByText('この記録では外部AIを使いません。')).toBeVisible()
+  }
+  await expect(dialog.getByLabel('対応状況')).toHaveValue('')
+  await expect(dialog.getByLabel('確認の根拠・修正理由')).toHaveValue('')
+  await page.keyboard.press('Escape')
+  expect((await value(details(staff))).revision).toBe(7)
 }

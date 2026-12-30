@@ -10,6 +10,11 @@ import { checkDocker, docker, sourceMigrations, startSandbox, supabase, testEnv 
 const args = process.argv.slice(2)
 const provision = args[0] === '--isolated'
 if (provision) args.shift()
+const reviewFixture = args.includes('--review-fixture')
+if (reviewFixture) {
+  if (!provision) throw Error('Review fixture requires an isolated database')
+  args.splice(args.indexOf('--review-fixture'),1)
+}
 
 export function inspectStack(workdir) {
   const base = join(workdir,'supabase')
@@ -66,6 +71,8 @@ function run(workdir) {
       NEXT_PUBLIC_SUPABASE_URL:status.API_URL,NEXT_PUBLIC_SUPABASE_ANON_KEY:status.ANON_KEY,
       SUPABASE_SERVICE_ROLE_KEY:status.SERVICE_ROLE_KEY,NEXT_PUBLIC_APP_URL:'http://127.0.0.1:3200',
       RESEND_API_KEY:'local-capture-only-no-provider-key',RFQ_MAIL_FROM:'Synthetic BAO <sender@example.test>',
+      ...(reviewFixture?{BAO_REVIEW_AI_APPROVED:'1',BAO_TEST_REVIEW:'fixture',
+        OPENAI_BASE_URL:'http://127.0.0.1:1/fixture',OPENAI_API_KEY:'test-placeholder-in-memory'}:{}),
       NODE_OPTIONS:'--require='+JSON.stringify(preload)
     }})
     return child.status ?? 1

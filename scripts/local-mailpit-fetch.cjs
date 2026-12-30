@@ -3,6 +3,17 @@ const original=globalThis.fetch
 const { url: api, mailpit } = require('./local-supabase-target.cjs').checkedTarget(process.env)
 globalThis.fetch=async(input,options={})=>{
  const url=typeof input==='string'?input:input instanceof URL?input.href:input.url
+ // In-memory, loopback-only fixture. There is no HTTP request to a model.
+ if(url==='http://127.0.0.1:1/fixture/responses'&&process.env.BAO_TEST_REVIEW==='fixture'){
+  const body=JSON.parse(options.body)
+  const quote='预计到达 2027-02-03'
+  const row={topic:'date',line:2,quote}
+  if(body.store!==false||body.input.length!==1||body.input[0].content.length!==1||
+    body.input[0].content[0].text!==JSON.stringify({translateToChinese:true,quotes:[row]}))
+    throw Error('Unexpected review payload')
+  const text=JSON.stringify({items:[{...row,ja:'到着見込み 2027-02-03',zh:quote}]})
+  return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text}]}]})
+ }
  // Deterministic public-FX contract fixture. No exception to remote-network refusal.
  if(url==='https://open.er-api.com/v6/latest/USD'){
   const midnight=Math.floor(Date.now()/86400000)*86400

@@ -1,6 +1,7 @@
 'use client'
 
 import * as React from 'react'
+import Link from 'next/link'
 import { contactCheck, reviewedWording, requestTitle, reviewRequests, type Correspondence } from '@/lib/handoffs/correspondence'
 import { japanTime } from '@/lib/handoffs/domain'
 import type { HandoffDetails } from '@/lib/handoffs/types'
@@ -11,7 +12,8 @@ const labels={email:'メール',wechat:'WeChat',link:'返信ページ',phone:'�
 const sendState={draft:'未送信',accepted:'送信受付済み・回答は未確認',unknown:'送信結果不明',rejected:'送信失敗'}
 type Request = ReturnType<typeof reviewRequests>[number]
 
-export function ContactEvidence({item,check,open}:{
+export function ContactEvidence({item,check,open,dealId}:{
+  dealId?:string
   item:Request; check:ReturnType<typeof contactCheck>; open:Correspondence['open']
 }) {
   const [verified,setVerified]=React.useState<number|null>(null)
@@ -41,6 +43,9 @@ export function ContactEvidence({item,check,open}:{
       </blockquote>)}
     </details>}
     <div className="flex flex-wrap gap-x-4">
+      {dealId&&item.recordId&&<Link prefetch={false} className={button+' inline-flex items-center'}
+        href={'/deals/'+encodeURIComponent(dealId)+'?worklog=reply&source='+encodeURIComponent(item.recordId)}>
+        この受信の要点・応答を照合</Link>}
       <button className={button} type="button" onClick={()=>inspect('record')}>トークで照合</button>
       <button className={button} type="button" onClick={()=>inspect('chat')}>個別チャットを確認（既読になります）</button>
     </div>
@@ -87,7 +92,7 @@ export function ContactReview({dealId,details,correspondence:c,now}:{
         </select>
       </label>}
       {item && check && <ContactEvidence key={[item.id,now,item.status,check.target?.address,check.stop].join('/')}
-        item={item} check={check} open={c.open}/>}
+        dealId={dealId} item={item} check={check} open={c.open}/>}
     </>}
   </details>
 }

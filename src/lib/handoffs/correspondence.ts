@@ -1,6 +1,7 @@
 import type { DealCommunication } from '../types'
 import type { TalkContext } from '../actions/deal-talk'
 import type { FactoryOrderRow } from '../actions/factory-orders'
+import { reviewExcerpt } from './message-review'
 import { PARTY } from '../process/work'
 import type { HandoffDetails, NoticeStatus, Party } from './types'
 
@@ -40,7 +41,7 @@ export function quoteRecord(record:RecordRow) {
   let index=lines.findIndex(line=>topics.some(([,match])=>match.test(line)))
   if (index<0) index=lines.findIndex(line=>line.trim())
   const raw=index<0?'':lines[index].replace(restricted,' ').trim()
-  const safe=raw.replace(/(?:https?:\/\/|www\.)\S+/giu,'［リンク省略］').replace(/[A-Za-z0-9_-]{32,}/gu,'［識別子省略］')
+  const safe=reviewExcerpt(raw)
   return {id:record.id,channel:record.channel,when:record.occurred_at,line:index+1,
     topic:topics.filter(([,match])=>match.test(raw)).map(([label])=>label).join('・'),
     text:safe.slice(0,160)+(safe.length>160?'…':'')}

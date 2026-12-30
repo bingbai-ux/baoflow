@@ -1,5 +1,8 @@
 'use server'
 
+import { aiReady, askAi, loadAiModels } from '@/lib/ai/ai'
+import { canInterpret, reviewExcerpt, reviewInstructions, runInterpretation,
+  type ReviewResult, type ReviewSource } from '@/lib/handoffs/message-review'
 import { revalidatePath } from 'next/cache'
 import { createClient } from '@/lib/supabase/server'
 import { requireSalesAccess } from './deal-access'
@@ -21,6 +24,9 @@ export async function operationCase(deal:string, before:number|null = null):Prom
   return {value:data}
 }
 
+const translationEnabled=()=>process.env.BAO_REVIEW_AI_APPROVED==='1' && aiReady()
+const uuid=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+
 export async function operationMessages(deal:string):Promise<Result<Message[]>> {
   const db=await createClient()
   const denied=await requireSalesAccess(db)
@@ -31,8 +37,33 @@ export async function operationMessages(deal:string):Promise<Result<Message[]>> 
     return {error:replyError}
   // The screen only needs a recognisable excerpt. Strip embedded control
   // characters, links and long identifiers from this secondary display.
-  return { value:result.rows.map(m=>({...m,excerpt:m.excerpt.replace(/[\p{Cc}\p{Cf}]/gu,' ')
-    .replace(/(?:https?:\/\/|www\.)\S+/giu,'［リンク省略］').replace(/[A-Za-z0-9_-]{32,}/gu,'［識別子省略］')})) }
+  return { value:result.rows.map(m=>({...m,excerpt:reviewExcerpt(m.excerpt),
+    canTranslate:translationEnabled() && m.party!=='staff' && canInterpret(m.excerpt)})) }
+}
+
+// No client-supplied prompt, recipient, model or target language. Read the
+// exact stored row under the actor's session both before and after the call.
+export async function interpretReceived(deal:string,id:string,expected:ReviewSource,consent:boolean):Promise<ReviewResult>{
+  if(!translationEnabled())return {error:'外部AIの利用許可または設定がありません。'}
+  if(typeof deal!=='string'||!uuid.test(deal)||typeof id!=='string'||!uuid.test(id)||
+    !expected||typeof expected.excerpt!=='string'||expected.excerpt.length>180||
+    typeof expected.stamp!=='string'||!/^[a-f0-9]{64}$/.test(expected.stamp))return {error:replyError}
+  const db=await createClient()
+  const read=async ():Promise<ReviewSource|null>=>{
+    if(!translationEnabled()||await requireSalesAccess(db))return null
+    const [active,msg]=await Promise.all([
+      db.from('deals').select('id,archived_at').eq('id',deal).maybeSingle(),
+      db.rpc('phase1_operation_messages',{p_deal:deal}).eq('id',id).maybeSingle(),
+    ])
+    if(active.error||active.data?.id!==deal||active.data.archived_at!==null||msg.error)return null
+    const m=msg.data as Message|null
+    if(!m||m.id!==id||m.medium==='memo'||(m.party!=='client'&&m.party!=='factory')||!canInterpret(m.excerpt))return null
+    return {party:m.party,stamp:m.stamp,excerpt:m.excerpt}
+  }
+  return runInterpretation(expected,consent,read,async content=>{
+    const {draft}=await loadAiModels(db)
+    return askAi({system:reviewInstructions,content,maxTokens:1300,model:draft,timeoutMs:15000})
+  })
 }
 
 export async function recordOperation(deal:string,id:string,revision:number,entry:Operation):Promise<Result<number>> {
