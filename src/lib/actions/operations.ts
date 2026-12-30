@@ -14,13 +14,17 @@ const unavailable = '業務記録を取得できません。通信と閲覧権�
 const replyError = '応答の記録を取得できません。もう一度お試しください。'
 const unknownSave = '保存結果を確認できませんでした。内容を変えずに再試行すると同じ記録を照合します。'
 
+function isLedger(data:Partial<Ledger>|null|undefined): data is Ledger {
+  return !!data&&Number.isInteger(data.revision)&&Array.isArray(data.history)&&typeof data.readOnly==='boolean'&&
+    typeof data.complete==='boolean'&&!!data.day&&!!data.firstDay
+}
+
 export async function operationCase(deal:string, before:number|null = null):Promise<Result<Ledger>> {
   const db=await createClient()
   const denied=await requireSalesAccess(db)
   if (denied) return { error:denied }
   const { data,error }=await db.rpc('phase1_operation_case',{p_deal:deal,p_before:before})
-  if(error||!data||!Number.isInteger(data.revision)||!Array.isArray(data.history)||typeof data.readOnly!=='boolean'||
-     typeof data.complete!=='boolean'||!data.day||!data.firstDay)return { error:unavailable }
+  if(error||!isLedger(data))return { error:unavailable }
   return {value:data}
 }
 
@@ -66,12 +70,13 @@ export async function interpretReceived(deal:string,id:string,expected:ReviewSou
   })
 }
 
-export async function recordOperation(deal:string,id:string,revision:number,entry:Operation):Promise<Result<number>> {
+export async function recordOperation(deal:string,id:string,revision:number,entry:Operation):Promise<Result<{saved:number;ledger:Ledger}>> {
   const db=await createClient()
   const denied=await requireSalesAccess(db)
   if (denied) return {error:denied}
-  const {data,error}=await db.rpc('phase1_record_operation',{p_deal:deal,p_request:id,p_revision:revision,p_entry:entry})
-  if(error||data!==revision+1)return {error:error?.code==='P0001'&&error.message.length<120?error.message:unknownSave}
+  const {data,error}=await db.rpc('phase1_save_operation',{p_deal:deal,p_request:id,p_revision:revision,p_entry:entry})
+  if(error||data?.saved!==revision+1||!isLedger(data.ledger)||data.ledger.revision<data.saved)
+    return {error:error?.code==='P0001'&&error.message.length<120?error.message:unknownSave}
   revalidatePath('/analytics/operations')
   return {value:data}
 }

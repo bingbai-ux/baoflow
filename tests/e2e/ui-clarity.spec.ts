@@ -54,7 +54,7 @@ test('search returns a clear empty result and reset; warehouse waiting work has 
  await request.post(fixture+'/rest/v1/inventory_items',{data:{id:item,client_id:client,item_name:'合成パウチ',quantity_on_hand:1000,cartons_on_hand:10,unit:'pcs'}})
  await page.goto('/inventory');await page.getByRole('searchbox',{name:'商品・クライアントで検索'}).fill('該当しない商品')
  await expect(page.getByText('一致する商品がありません。検索を解除してください。',{exact:true})).toBeVisible()
- await page.getByRole('button',{name:'検索を解除',exact:true}).click();await expect(page.getByText('合成パウチ',{exact:true})).toBeVisible()
+ await page.getByRole('button',{name:'検索を解除',exact:true}).click();await expect(page.getByRole('button',{name:'合成パウチの入出庫と写真',exact:true})).toBeVisible()
  const req='99999999-9999-4999-8999-999999999999'
  await request.post(fixture+'/rest/v1/shipment_requests',{data:{id:req,client_id:client,request_no:'SO-SYNTHETIC',status:'requested',destination_name:'検証用届け先'}})
  await request.post(fixture+'/rest/v1/shipment_request_items',{data:{request_id:req,item_id:item,quantity:100}})

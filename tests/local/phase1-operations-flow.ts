@@ -25,8 +25,9 @@ export async function verifyOperations(page:Page,info:TestInfo,deal:string,admin
   const report=(db:DB,from=day(-1))=>db.rpc('phase1_operations_report',{p_from:from,p_through:day()})
   const messages=(db:DB)=>db.rpc('phase1_operation_messages',{p_deal:deal})
   const work={kind:'work',category:'quality',day:day(),minutes:'22',evidence:'SYNTH-CHECK'}
+  const save=(db:DB,id:string)=>db.rpc('phase1_save_operation',{p_deal:deal,p_request:id,p_revision:0,p_entry:work})
   for(const db of outsiders){
-    for(const call of [entry(db,0,work),details(db),report(db),messages(db)])await blocked(call,/営業|permission|schema/i)
+    for(const call of [entry(db,0,work),save(db,uuid()),details(db),report(db),messages(db)])await blocked(call,/営業|permission|schema/i)
   }
   const before:OpsReport=await value(report(staff))
   expect((await value(details(staff))).minutes).toBeNull()
@@ -35,7 +36,7 @@ export async function verifyOperations(page:Page,info:TestInfo,deal:string,admin
   await blocked(entry(staff,0,{...work,minutes:'0'}),/1分/)
   await blocked(entry(staff,0,{...work,actor:uuid()}),/形式/)
   const request=uuid()
-  expect(await value(entry(staff,0,work,request))).toBe(1)
+  expect(await value(save(staff,request))).toMatchObject({saved:1,ledger:{revision:1,minutes:22,complete:false}})
   expect(await value(entry(staff,0,work,request))).toBe(1)
   await blocked(entry(staff,0,{...work,minutes:'21'},request),/一致しません/)
   await blocked(entry(staff,0,work),/更新されました/)
@@ -45,6 +46,8 @@ export async function verifyOperations(page:Page,info:TestInfo,deal:string,admin
   const fix={...work,replaces:first.history[0].id,minutes:'18',evidence:'SYNTH-FIX'}
   await blocked(entry(colleague,1,fix),/自分/)
   await value(entry(staff,1,fix))
+  expect(await value(save(staff,request))).toMatchObject({saved:1,ledger:{revision:2,minutes:18}})
+  await blocked(save(colleague,request),/一致しません/)
   await blocked(entry(staff,2,fix),/自分/)
   const totals={kind:'reconcile',standard:'yes',complete:'yes',estimated:'2200',actual:'2330',additional:'0',storage:'0',evidence:'SYNTH-FINAL'}
   await blocked(entry(staff,2,{...totals,storage:'100'}),/内数/)
@@ -77,8 +80,16 @@ export async function verifyOperations(page:Page,info:TestInfo,deal:string,admin
   await dialog.getByLabel('作業時間の確認').selectOption('yes')
   await dialog.getByLabel('確認の根拠・修正理由').fill('SYNTHETIC 正本で照合')
   page.once('dialog',d=>d.accept())
+  const actions:string[]=[]
+  const watch=(request:import('@playwright/test').Request)=>{
+    if(request.headers()['next-action'])actions.push(request.method())
+  }
+  page.on('request',watch)
   await dialog.getByRole('button',{name:'社内記録を保存'}).click()
   await expect(dialog).toContainText('全員の記録を確認済み')
+  await expect(dialog).toContainText('記録しました（履歴 6）')
+  page.off('request',watch)
+  expect(actions).toEqual(['POST'])
   await page.keyboard.press('Escape')
   await expect(dialog).toHaveCount(0)
   const incoming=uuid(),outgoing=uuid(),unrelated=uuid(),internal=uuid()

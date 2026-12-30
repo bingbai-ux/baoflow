@@ -28,9 +28,9 @@ export function LedgerPanel({deal,code,source,close}:{deal:string;code:string;so
   const lock=useRef(false), attempted=useRef<{id:string;payload:string}|null>(null)
   const reply=tab.page==='reply'
   useEffect(()=>{
+    if(ledger)return
     let gone=false
     fail('')
-    set(undefined)
     setMessages(undefined)
     Promise.all([operationCase(deal),reply?operationMessages(deal):null]).then(([records,contacts])=>{
       if(gone)return
@@ -40,7 +40,7 @@ export function LedgerPanel({deal,code,source,close}:{deal:string;code:string;so
       setMessages(contacts?.value)
     }).catch(()=>{if(!gone)fail('業務記録を読み込めませんでした。通信を確認して再試行してください。')})
     return ()=>{gone=true}
-  },[deal,retry,reply])
+  },[deal,retry,reply,ledger])
   useEffect(()=>{title.current?.focus()},[tab])
   useEffect(()=>{if(problem)alert.current?.focus()},[problem])
   function move(next:EditState|null){
@@ -81,12 +81,12 @@ export function LedgerPanel({deal,code,source,close}:{deal:string;code:string;so
       if(attempted.current?.payload!==payload)attempted.current={payload,id:crypto.randomUUID()}
       const response=await recordOperation(deal,attempted.current.id,ledger.revision,entry)
       if(!response.value){fail(response.error||'記録を確認できません。');return}
-      notice('記録しました（履歴 '+response.value+'）')
+      notice('記録しました（履歴 '+response.value.saved+'）')
       attempted.current=null
       change(false)
       select({page:'history'})
-      set(undefined)
-      load(v=>v+1)
+      setMessages(undefined)
+      set(response.value.ledger)
     }catch{fail('保存結果が不明です。内容を変えずに再試行すると同じ記録を照合します。')}
     finally{save(false);lock.current=false}
   }
@@ -96,7 +96,7 @@ export function LedgerPanel({deal,code,source,close}:{deal:string;code:string;so
       <h3 tabIndex={-1} ref={title}>{tab.page==='history'?'この案件の実績':modes[tab.page]}</h3>
       {result&&<p role="status" className={styles.hint}>{result}</p>}
       {problem&&<p role="alert" className={styles.problem} tabIndex={-1} ref={alert}>{problem}
-        {(!ledger||tab.page==='history')&&<button type="button" className={styles.button} onClick={()=>load(v=>v+1)}>再読込</button>}
+        {(!ledger||tab.page==='history')&&<button type="button" className={styles.button} onClick={()=>{set(undefined);load(v=>v+1)}}>再読込</button>}
       </p>}
       {!ledger&&!problem&&<p role="status">記録を確認しています…</p>}
       {ledger&&(tab.page==='history'||ledger.readOnly)?<>

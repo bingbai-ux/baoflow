@@ -216,6 +216,22 @@ begin
     'legacy',exists(select from public.deal_actuals a where a.deal_id=d.id and a.actual_total is not null),
     'costs',rec.payload,'complete',coalesce(rec.payload->>'complete'='yes' and rec.revision>final_revision,false));
 end $$;
+-- Return the new ledger while the per-deal lock is still held. A replay of
+-- a previous save returns its original receipt and the *current* ledger.
+-- Keep the integer-returning entry point used by handoffs and old clients.
+create function public.phase1_save_operation(p_deal uuid,p_request uuid,p_revision integer,p_entry jsonb)
+returns jsonb language plpgsql volatile security invoker set search_path='' as $$
+declare saved integer; ledger jsonb;
+begin
+  saved:=public.phase1_record_operation(p_deal,p_request,p_revision,p_entry);
+  ledger:=public.phase1_operation_case(p_deal,null);
+  if saved is distinct from p_revision+1 or coalesce((ledger->>'revision')::integer,-1)<saved then
+    raise exception '作業記録と履歴が一致しないため保存を取り消しました。履歴を確認してください。';
+  end if;
+  return jsonb_build_object('saved',saved,'ledger',ledger);
+end $$;
+revoke all on function public.phase1_save_operation(uuid,uuid,integer,jsonb) from public,anon,authenticated;
+grant execute on function public.phase1_save_operation(uuid,uuid,integer,jsonb) to authenticated;
 create function public.phase1_operation_messages(p_deal uuid)
 returns table(id uuid,party text,medium text,happened timestamptz,excerpt text,stamp text,assessment jsonb)
 language plpgsql stable security definer set search_path='' as $$

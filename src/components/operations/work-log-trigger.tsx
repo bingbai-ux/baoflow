@@ -16,6 +16,6 @@ export function WorkLog({deal,code}:{deal:string;code:string}) {
   useEffect(()=>{if(source)show(true)},[source])
   return <>
     <button type="button" className="ux-text-action min-h-11" onClick={()=>show(true)}>作業時間・応答・原価を記録</button>
-    {open&&createPortal(<Panel deal={deal} code={code} source={source} close={()=>show(false)} />,document.body)}
+    {open&&createPortal(<Panel key={deal} deal={deal} code={code} source={source} close={()=>show(false)} />,document.body)}
   </>
 }
