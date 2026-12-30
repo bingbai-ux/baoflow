@@ -9,18 +9,19 @@ function observeActions(page:Page){
   if(checkedTarget(process.env).url!=='http://127.0.0.1:56081')throw Error('Wrong local test target')
   watching.add(page)
   let count=0
-  const open=new Map<import('@playwright/test').Request,{at:number;first?:number;status?:number}>()
+  const open=new Map<import('@playwright/test').Request,{at:number;screen:'narrow'|'wide';first?:number;status?:number}>()
   const finish=(req:import('@playwright/test').Request,result:string)=>{
     const current=open.get(req)
     if(!current)return
     open.delete(req)
     const elapsed=Math.round(performance.now()-current.at)
-    if(elapsed>=1000||result!=='finished'||(current.status??500)>=400)
-      console.log('ACTION',result,'first',current.first??'-','total',elapsed,'status',current.status??'-')
+    // One numeric sample per ordinary action, including interruptions.
+    // The former slow-only samples cannot be used to compute percentiles.
+    console.log('ACTION',result,'first',current.first??'-','total',elapsed,'status',current.status??'-','screen',current.screen)
   }
   page.on('request',req=>{
     if(req.method()!=='POST'||!req.headers()['next-action']||new URL(req.url()).origin!=='http://127.0.0.1:3200')return
-    open.set(req,{at:performance.now()})
+    open.set(req,{at:performance.now(),screen:(page.viewportSize()?.width??0)<768?'narrow':'wide'})
     count++
   })
   page.on('response',res=>{

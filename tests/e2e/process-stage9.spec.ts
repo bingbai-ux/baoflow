@@ -171,7 +171,8 @@ test('取り消して依頼し直せる。電話での受領は営業が記録�
   await panel(page).getByRole('button', { name: '受領済みとして記録' }).click()
   await page.getByRole('dialog', { name: '受領済みとして記録' }).getByRole('button', { name: '記録する' }).click()
   await expect(panel(page)).toContainText('（営業が記録）'); await expect(panel(page)).toContainText('案件完了')
-  await expect(panel(page).getByRole('alert')).toContainText('メール送信の設定が無いため、納品書はメールで送っていません')
+  await expect(panel(page).getByRole('alert')).toContainText('受領は記録しました。')
+  await expect(panel(page).getByRole('alert')).toContainText('メール設定がないため納品書の送付は保留中です。')
   const s = await state(request)
   expect(s.deal_receipts.map((r: { seq: number; status: string; received_via: string | null }) => [r.seq, r.status, r.received_via])).toEqual([[1, 'cancelled', null], [2, 'received', 'staff']])
   expect((s.notifications || []).filter((n: { deal_id: string }) => n.deal_id === deal)).toHaveLength(0) // 営業自身の記録ではお知らせを出さない
