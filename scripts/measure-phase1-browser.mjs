@@ -170,7 +170,10 @@ async function benchmark({page,cohort,events,round,report,full}){
 export async function measureBrowser({env,staff,buyer,actor,rounds,report,percentiles,mixed,portal}){
   const {url}=checkedTarget(env)
   if(url!=='http://127.0.0.1:56081'||env.NEXT_PUBLIC_APP_URL!==origin||existsSync('.next'))throw Error('Clean isolated build required')
-  const pidEnv={...env,BAO_TEST_MIXED:mixed?'1':'0',NODE_OPTIONS:'--require='+JSON.stringify(resolve('scripts/measure-phase1-observe.cjs'))}
+  // One server × 32 slots and four × 8 use the same per-layer budget.
+  const slots=mixed?.replicas?8:32
+  if(mixed)report('mixedCapacity',{workers:mixed.replicas?4:1,slots})
+  const pidEnv={...env,BAO_READ_PARALLELISM:String(slots),BAO_TEST_MIXED:mixed?'1':'0',NODE_OPTIONS:'--require='+JSON.stringify(resolve('scripts/measure-phase1-observe.cjs'))}
   const build=spawnSync(process.execPath,[cli,'build'],{env:pidEnv,timeout:240000,encoding:'utf8'})
   if(build.status!==0)throw Error('Isolated application build failed. Verify the same revision with npm run build.')
   const replicated=!!mixed?.replicas

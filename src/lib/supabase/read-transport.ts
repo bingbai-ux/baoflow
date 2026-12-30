@@ -1,5 +1,5 @@
 import {createReadHealth} from './read-health'
-import {createReadQueue} from './read-queue'
+import {createReadQueue,readConcurrency} from './read-queue'
 
 // PostgREST uses POST for calls to SQL functions, including these reads.
 // Classify only the reviewed read paths. Never replay an HTTP request or
@@ -44,6 +44,6 @@ export function createReadTransport(limit:ReturnType<typeof createReadQueue>,sen
 // The middleware and page server can run in separate runtimes. Each has its
 // own budget. Fetch is resolved on use so that Next's request context and
 // the caller's AbortSignal always belong to the current request.
-const permits=createReadQueue(32,1100,15000,()=>new Error('読み込みが集中しています。少し待ってからもう一度お試しください。'))
+const permits=createReadQueue(readConcurrency,1100,15000,()=>new Error('読み込みが集中しています。少し待ってからもう一度お試しください。'))
 const health=createReadHealth(summary=>console.warn(JSON.stringify(summary)))
 export const serverReadFetch=createReadTransport(permits,(input,init)=>fetch(input,init),health)

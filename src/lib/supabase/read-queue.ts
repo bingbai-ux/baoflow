@@ -1,3 +1,14 @@
+// Operator-set ceiling per runtime. Increasing the number of workers must
+// not silently multiply pressure on the shared DB gateway. Never raise the
+// tested per-process maximum or accept a limit from request parameters.
+export function readParallelism(value:string|undefined){
+  if(value===undefined)return 32
+  if(!/^(?:[1-9]|[12][0-9]|3[0-2])$/.test(value))throw new RangeError('BAO_READ_PARALLELISM must be an integer from 1 to 32')
+  return Number(value)
+}
+
+export const readConcurrency=readParallelism(process.env.BAO_READ_PARALLELISM)
+
 // Per-runtime FIFO. A waiting entry only resolves a permit. It never owns
 // a database client, token, request or result to hand to another caller.
 export function createReadQueue(parallel:number, maxWaiting:number, waitMs:number, busy:()=>Error){

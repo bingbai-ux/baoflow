@@ -1,4 +1,4 @@
-import {createReadQueue} from '../supabase/read-queue'
+import {createReadQueue,readConcurrency} from '../supabase/read-queue'
 
 // Only the per-process number of in-flight list reads is shared.
 // A permit never carries a client, a request parameter or a result.
@@ -13,5 +13,5 @@ export function createHandoffLimit(parallel: number, maxWaiting: number, waitMs:
 // Calibrated on the isolated staff/customer mix. Serialising every read
 // slowed the tail, while 500 simultaneous sockets failed before HTTP.
 // This budget is instance-local and does not limit other routes or writes.
-export const handoffConcurrency = 32
+export const handoffConcurrency = readConcurrency
 export const readHandoffPage = createHandoffLimit(handoffConcurrency,1000,3500)

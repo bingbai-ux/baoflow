@@ -1,10 +1,17 @@
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
 import {createReadHealth,type ReadReport} from '../src/lib/supabase/read-health'
-import {createReadQueue} from '../src/lib/supabase/read-queue'
+import {createReadQueue,readParallelism} from '../src/lib/supabase/read-queue'
 import {createReadTransport} from '../src/lib/supabase/read-transport'
 
 const base='http://127.0.0.1:56081'
+test('each worker has a bounded number of reads even if a deployment is misconfigured',()=>{
+  assert.equal(readParallelism(undefined),32)
+  for(const value of [1,8,16,32])assert.equal(readParallelism(String(value)),value)
+  for(const invalid of ['','8.5','-1','0','00',' 8','33','1e2','999','16foo']){
+    assert.throws(()=>readParallelism(invalid),/BAO_READ_PARALLELISM/)
+  }
+})
 function gate(){
   let release!:()=>void
   const until=new Promise<void>(accept=>{release=accept})
