@@ -57,6 +57,7 @@ import type { DealIntake } from '@/lib/actions/deal-intake'
 import type { DealProduction } from '@/lib/actions/deal-production'
 import type { DealShipment } from '@/lib/actions/deal-shipment'
 import type { ReceiptRow } from '@/lib/actions/deal-receipt'
+import type { CompletedNote } from '@/lib/shipping/completed-notes'
 import type { TalkContext } from '@/lib/actions/deal-talk'
 import type { ConfirmationState } from '@/lib/actions/customer-confirmation'
 import type { OptionItem } from '@/lib/actions/product-master'
@@ -148,6 +149,7 @@ export interface FlowHistoryRow {
 interface DealFlowProps {
   asOf:number
   orderFacts:OrderFact[]
+  deliveryNotes?:CompletedNote[]|null
   handoff?:HandoffSummary
   handoffError?:string|null
   actorId: string
@@ -219,7 +221,7 @@ export function DealFlow({
   statusHistory,
   communications,
   financeHold,
-  orderFacts, handoff, handoffError, asOf,
+  orderFacts, deliveryNotes, handoff, handoffError, asOf,
   processStage,
   dueDate,
   today,
@@ -614,6 +616,11 @@ export function DealFlow({
     steps[10]={title:'発注ごとに検品・出荷を確認',body:dispatch}
     steps[11]={title:'便ごとの検収・納品書',body:dispatch}
   }
+  const receiptLinks = deliveryNotes?.map(doc=><li key={doc.id} className="flex gap-3 items-center flex-wrap">
+    <a className="ux-text-action inline-flex items-center min-h-11" href={`/api/delivery-notes/${encodeURIComponent(doc.id)}/pdf`}
+      target="_blank" rel="noreferrer">納品書 {doc.number} ↗</a>
+    <span className="text-[13px]">{doc.reference} ・ {doc.quantity.toLocaleString('ja-JP')}{doc.unit}</span>
+  </li>)
   const sel = selected
   const step = steps[sel]
   const derivedStage = stageOfStep(work.step - 1)
@@ -693,6 +700,15 @@ export function DealFlow({
         </div>}
         <div key={sel} className="step-fields">
           <WorkDetails fold={!!financeHold && selCurrent && !archived} title="この工程の明細と操作">
+            {sel===12 && deliveryNotes!==undefined && <section aria-label="便ごとの納品書" className="mb-4">
+              {receiptLinks?.length ? <>
+                <h3 className="font-bold text-sm">納品書　{receiptLinks.length}便</h3>
+                <ul>{receiptLinks.slice(0,3)}</ul>
+                {receiptLinks.length>3 && <details><summary className="min-h-11 content-center cursor-pointer">ほかの{receiptLinks.length-3}便を表示</summary>
+                  <ul>{receiptLinks.slice(3)}</ul></details>}
+              </> : <p role="alert" className="ux-callout">発注内容と全便の納品書を照合できません。配送と検収の記録を確認してください。</p>}
+              <Link className="ux-text-action inline-flex items-center min-h-11" href={`/deals/${deal.id}/shipping`}>便ごとの検収・送付履歴を確認 →</Link>
+            </section>}
             {step.body}
           </WorkDetails>
         </div>

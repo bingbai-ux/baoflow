@@ -22,6 +22,7 @@ import { listDealReceipts } from '@/lib/actions/deal-receipt'
 import { getTalkContext } from '@/lib/actions/deal-talk'
 import { approvedAmount, waitingLabel } from '@/lib/deals/case-workspace'
 import { readPages } from '@/lib/supabase/read-pages'
+import { completedNotes, type DeliveryNoteRow } from '@/lib/shipping/completed-notes'
 import { inventoryProgress, invoiceTotal, rfqProgress, type RfqEvidence } from '@/lib/process/work'
 import { formatJPY } from '@/lib/utils/format'
 import { todayInJapan } from '@/lib/process/stages'
@@ -55,6 +56,7 @@ async function content({ params }: Props) {
       deal_code,
       deal_name,
       client_name_text,
+      client_id,
       contact_id,
       brand_text,
       desired_delivery_date,
@@ -147,7 +149,17 @@ async function content({ params }: Props) {
   const financeHold=financeNextAction((finance.data||[]) as FinanceEvidence[],
     signed&&deal.simple_status==='delivered'?signed.snapshot.total_jpy??null:undefined)
   const activePOs=factoryOrderResult.orders.filter(o=>o.status==='ordered'&&o.snapshot.spec_revision)
-  const readiness=activePOs.length?await supabase.rpc('phase1_order_readiness',{p_deal_id:id}):{data:[],error:null}
+  const needsNotes=!!signed && deal.simple_status==='delivered'
+  const [readiness,issued]=await Promise.all([
+    activePOs.length?supabase.rpc('phase1_order_readiness',{p_deal_id:id}):{data:[],error:null},
+    needsNotes && activePOs.length ? readPages<DeliveryNoteRow>((from,to)=>supabase
+      .from('shipment_plans')
+      .select(`id,deal_id,client_id,order_id,quantity,fulfillment_loads!inner(shipping_ref),
+        shipment_delivery_documents(id,document_number,client:snapshot->>client_id,plan:snapshot->>plan_id,
+          units:snapshot->>quantity_unit,qty:snapshot->>quantity,ref:snapshot->>shipping_ref)`,{count:'exact'})
+      .eq('deal_id',id).order('created_at').order('id').range(from,to).returns<DeliveryNoteRow[]>()) : null,
+  ])
+  const notes=needsNotes ? issued && !issued.error ? completedNotes(id,deal.client_id,activePOs,issued.rows) : null : undefined
   if(readiness.error||!Array.isArray(readiness.data)||readiness.data.length!==activePOs.length||
     activePOs.some(o=>!readiness.data.some((r:{id:string})=>r?.id===o.id)))throw new Error('発注が更新されました。再読込してください。')
 
@@ -205,7 +217,7 @@ async function content({ params }: Props) {
           </details>
         </div>
       }
-      financeHold={financeHold} asOf={Date.now()} orderFacts={readiness.data} handoff={schedule.rows[id]} handoffError={schedule.error}
+      deliveryNotes={notes} financeHold={financeHold} asOf={Date.now()} orderFacts={readiness.data} handoff={schedule.rows[id]} handoffError={schedule.error}
       inbound={inventoryProgress(inbound.data || [])}
       processStage={deal.process_stage}
       options={options}
