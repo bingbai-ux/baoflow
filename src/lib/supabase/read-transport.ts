@@ -1,3 +1,4 @@
+import {createReadHealth} from './read-health'
 import {createReadQueue} from './read-queue'
 
 // PostgREST uses POST for calls to SQL functions, including these reads.
@@ -10,7 +11,7 @@ const reads=new Set([
   'phase1_shared_finance','phase1_factory_work','phase1_shipping_queue','my_shipment_orders','phase1_warehouse_directory',
 ])
 
-export function createReadTransport(limit:ReturnType<typeof createReadQueue>,send:typeof fetch):typeof fetch {
+export function createReadTransport(limit:ReturnType<typeof createReadQueue>,send:typeof fetch,observe?:ReturnType<typeof createReadHealth>):typeof fetch {
   return function request(input,init){
     const message=typeof input==='object' && 'url' in input ? input : null
     const path=new URL(message?.url ?? String(input)).pathname
@@ -18,7 +19,25 @@ export function createReadTransport(limit:ReturnType<typeof createReadQueue>,sen
     const get=(method==='GET'||method==='HEAD') && (path==='/auth/v1/user'||path.startsWith('/rest/v1/'))
     const rpc=method==='POST' && path.startsWith('/rest/v1/rpc/') && reads.has(path.slice('/rest/v1/rpc/'.length))
     if(!get&&!rpc)return send(input,init)
-    return limit(()=>send(input,init),init?.signal ?? message?.signal)
+    const signal=init?.signal ?? message?.signal
+    if(!observe)return limit(()=>send(input,init),signal)
+    const source=path==='/auth/v1/user'?'identity':path==='/rest/v1/profiles'?'profile':'data'
+    const start=performance.now()
+    let dispatched:number|undefined
+    const mark=(outcome:number|'aborted'|'busy'|'network')=>{
+      const end=performance.now(), sent=dispatched??end
+      observe(source,sent-start,end-sent,outcome)
+    }
+    return limit(()=>{
+      dispatched=performance.now()
+      return send(input,init)
+    },signal).then(response=>{
+      mark(response.status)
+      return response
+    },error=>{
+      mark(signal?.aborted?'aborted':dispatched===undefined?'busy':'network')
+      throw error
+    })
   }
 }
 
@@ -26,4 +45,5 @@ export function createReadTransport(limit:ReturnType<typeof createReadQueue>,sen
 // own budget. Fetch is resolved on use so that Next's request context and
 // the caller's AbortSignal always belong to the current request.
 const permits=createReadQueue(32,1100,15000,()=>new Error('読み込みが集中しています。少し待ってからもう一度お試しください。'))
-export const serverReadFetch=createReadTransport(permits,(input,init)=>fetch(input,init))
+const health=createReadHealth(summary=>console.warn(JSON.stringify(summary)))
+export const serverReadFetch=createReadTransport(permits,(input,init)=>fetch(input,init),health)
