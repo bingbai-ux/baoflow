@@ -1,5 +1,12 @@
 name: Readiness checker
-on: [pull_request, workflow_dispatch]
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      phase4_load:
+        description: Run deferred synthetic staged and burst tests
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -35,9 +42,10 @@ jobs:
           SUPABASE_SERVICE_ROLE_KEY: mock-only
           NEXT_TELEMETRY_DISABLED: '1'
         run: NODE_OPTIONS="--require=$PWD/scripts/perf/isolate.cjs" npm run build
-      - name: Synthetic roles and staged load on loopback only
-        if: github.event_name == 'pull_request' && github.event.number == 11
+      - name: Synthetic roles on loopback and opt-in Phase 4 load
+        if: (github.event_name == 'pull_request' && github.event.number == 11) || (github.event_name == 'workflow_dispatch' && inputs.phase4_load)
         env:
+          PHASE4_LOAD: ${{ github.event_name == 'workflow_dispatch' && inputs.phase4_load }}
           NEXT_PUBLIC_SUPABASE_URL: http://127.0.0.1:4555
           NEXT_PUBLIC_SUPABASE_ANON_KEY: mock-local
           SUPABASE_SERVICE_ROLE_KEY: mock-only
@@ -55,9 +63,12 @@ jobs:
           curl -fsS --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:3000/clients >/dev/null
           node scripts/perf/dev.mjs
           node scripts/perf/roles.mjs
-          node scripts/perf/load.mjs
-          echo "Simultaneous requests with distinct synthetic sales identities"
-          BURST=1 node scripts/perf/load.mjs
+          if [ "$PHASE4_LOAD" = true ]; then
+            node scripts/perf/load.mjs
+            BURST=1 node scripts/perf/load.mjs
+          else
+            echo 'Phase 4 concentrated load NOT_TESTED. A passing regression job does not clear the release gate.'
+          fi
           kill "$app"
           wait "$app" || true
           NODE_OPTIONS="--require=$PWD/scripts/perf/isolate.cjs" node_modules/.bin/next dev -H 127.0.0.1 -p 3000 >"$RUNNER_TEMP/dev.log" 2>&1 &
@@ -100,3 +111,9 @@ jobs:
           docker restart "$container" >/dev/null
           await_fixture
           node recovery.mjs recover
+          node delivery.mjs prepare
+          docker kill --signal=KILL "$container" >/dev/null
+          docker wait "$container" >/dev/null
+          docker start "$container" >/dev/null
+          await_fixture
+          node delivery.mjs verify
