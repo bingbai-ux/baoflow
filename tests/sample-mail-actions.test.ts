@@ -1,3 +1,4 @@
+import * as mailTransport from '../src/lib/process/mail-transport'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
@@ -13,7 +14,7 @@ function harness({finishFailure=false,provider='accepted',role='sales'}={}){
   throw Error('Unexpected synthetic RPC')
  }}
  const exports:any={},compiled=ts.transpileModule(readFileSync(new URL('../src/lib/actions/sample-ledger.ts',import.meta.url),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText
- runInNewContext(compiled,{exports,Buffer,process:{env:{RESEND_API_KEY:'local-dummy',RFQ_MAIL_FROM:'Synthetic <sender@example.test>'}},require:(name:string)=>name==='node:crypto'?{createHash}:name==='next/cache'?{revalidatePath:()=>{}}:name.includes('supabase/server')?{createClient:async()=>db}:name.includes('deal-access')?{requireSalesAccess:async()=>role==='sales'?null:'Sales only'}:name.includes('pdf/sample-invoice')?{sampleInvoicePDF:async()=>Buffer.from(pdf)}:(()=>{throw Error('Unexpected module')})(),fetch:async(_url:string,options:any)=>{posts++;const body=JSON.parse(options.body);assert.equal(body.to[0],to);assert.equal(body.attachments[0].content,Buffer.from(pdf).toString('base64'));if(provider==='throw')throw Error('Synthetic response lost');return {ok:provider!=='rejected',json:async()=>provider==='invalid'?{}:{id:'mailpit-synthetic'}}},console})
+ runInNewContext(compiled,{exports,Buffer,process:{env:{RESEND_API_KEY:'local-dummy',RFQ_MAIL_FROM:'Synthetic <sender@example.test>'}},require:(name:string)=>name==='@/lib/process/mail-transport'?mailTransport:name==='node:crypto'?{createHash}:name==='next/cache'?{revalidatePath:()=>{}}:name.includes('supabase/server')?{createClient:async()=>db}:name.includes('deal-access')?{requireSalesAccess:async()=>role==='sales'?null:'Sales only'}:name.includes('pdf/sample-invoice')?{sampleInvoicePDF:async()=>Buffer.from(pdf)}:(()=>{throw Error('Unexpected module')})(),fetch:async(_url:string,options:any)=>{posts++;const body=JSON.parse(options.body);assert.equal(body.to[0],to);assert.equal(body.attachments[0].content,Buffer.from(pdf).toString('base64'));if(provider==='throw')throw Error('Synthetic response lost');return {ok:provider!=='rejected',status:provider==='rejected'?422:200,json:async()=>provider==='invalid'?{}:{id:'mailpit-synthetic'}}},console})
  return {preview:()=>exports.previewSampleMail('invoice'),send:(fingerprint:string)=>exports.sendSampleMail('invoice',fingerprint),posts:()=>posts,claims:()=>claims,reads:()=>reads,receipt:()=>receipt,changePdf:()=>{pdf='REVISED-PDF'},changeTo:()=>{to='other@example.test'}}
 }
 test('sample mail preview is read-only; changed PDF/recipient requires another preview before claim',async()=>{

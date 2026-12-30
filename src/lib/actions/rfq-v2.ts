@@ -1,4 +1,5 @@
 'use server'
+import { submitReservedMail } from '@/lib/process/mail-transport'
 
 import { createHash } from 'node:crypto'
 import { createClient } from '@/lib/supabase/server'
@@ -114,9 +115,8 @@ export async function sendConfirmedRfqEmail(invitationId: string, expectedFinger
   if (!claim.claimed) return { status: claim.status, error: claim.status === 'accepted' ? undefined : '送信予約済みのため再送を停止しています' }
   let status = 'unknown', providerId: string | null = null
   try {
-    const res = await fetch('https://api.resend.com/emails', { method: 'POST', headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json', 'Idempotency-Key': `rfq-invitation/${invitationId}` }, body: JSON.stringify({ from: mail.from, to: [mail.to], subject: mail.subject, html: mail.html }) })
-    if (!res.ok) status = 'rejected'
-    else { const body = await res.json(); if (typeof body.id === 'string' && body.id) { status = 'accepted'; providerId = body.id } }
+    const res = await submitReservedMail(fetch, { method: 'POST', headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json', 'Idempotency-Key': `rfq-invitation/${invitationId}` }, body: JSON.stringify({ from: mail.from, to: [mail.to], subject: mail.subject, html: mail.html }) })
+    status=res.status;providerId=res.providerId??null
   } catch { /* An uncertain provider call never permits another attempt. */ }
   const result = await db.rpc('finish_rfq_email', { p_invitation_id: invitationId, p_attempt_id: claim.attemptId, p_status: status, p_provider_id: providerId })
   if (result.error) return { status: 'unknown', error: '送信結果の保存を確認できません。重複防止のため再送を停止しています' }

@@ -1,4 +1,5 @@
 'use server'
+import { submitReservedMail } from '@/lib/process/mail-transport'
 
 // Sprint 8-6: 見積依頼 (RFQ) 作成。複数工場へ同条件で依頼。
 
@@ -50,7 +51,7 @@ async function sendRfqEmail(args: {
   const from = process.env.RFQ_MAIL_FROM
   if (!key || !from || !args.to) return { status: 'rejected' }
   try {
-    const res = await fetch('https://api.resend.com/emails', {
+    const res = await submitReservedMail(fetch, {
       method: 'POST',
       headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', 'Idempotency-Key': `rfq-invitation/${args.invitationId}` },
       body: JSON.stringify({
@@ -67,9 +68,7 @@ async function sendRfqEmail(args: {
           <p>(bao) — Packaging procurement service</p>`,
       }),
     })
-    if (!res.ok) return { status: 'rejected' }
-    const result = await res.json()
-    return typeof result.id === 'string' && result.id ? { status: 'accepted', providerId: result.id } : { status: 'unknown' }
+    return res
   } catch {
     return { status: 'unknown' }
   }

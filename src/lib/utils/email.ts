@@ -23,27 +23,25 @@ export interface EmailParams {
  */
 export async function sendEmail({ to, subject, body }: EmailParams): Promise<boolean> {
   if (!resend || !mailFrom) {
-    console.log('[Email] RESEND_API_KEY or RFQ_MAIL_FROM not set; email not sent')
+    console.warn('[mail] configuration missing')
     return false
   }
 
   try {
-    const { error } = await resend.emails.send({
+    const { data, error } = await resend.emails.send({
       from: mailFrom,
       to,
       subject,
       html: body,
     })
 
-    if (error) {
-      console.error('[Email] Failed to send:', error)
+    if (error || !data || typeof data.id !== 'string' || !data.id.trim()) {
+      console.warn('[mail] acceptance unconfirmed')
       return false
     }
-
-    console.log('[Email] Sent successfully:', subject, 'to', to)
     return true
-  } catch (error) {
-    console.error('[Email] Error:', error)
+  } catch {
+    console.warn('[mail] transport unavailable')
     return false
   }
 }

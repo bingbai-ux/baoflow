@@ -1,4 +1,5 @@
 'use server'
+import { submitReservedMail } from '@/lib/process/mail-transport'
 
 // 再設計 工程3: 顧客への商品内容の確認（メール + 明細PDF + ログイン不要の確認ページ）。
 
@@ -101,13 +102,12 @@ export async function sendCustomerConfirmation(dealId: string, reviewKey:string,
   const text = `${s.client_name || ''} ${data.contactName || 'ご担当者'} 様\n\nお世話になっております。(bao) です。\nご依頼の商品内容をまとめました。添付の明細をご確認のうえ、問題がなければ下のページで「この内容で進める」を押してください（ログインは不要です）。\n\n${link}\n\n内容に修正がある場合は、このメールにご返信ください。\n\n(bao) / 株式会社FOOD&COMPANY`
   let status: 'accepted' | 'rejected' | 'unknown' = 'unknown'
   try {
-    const res = await fetch('https://api.resend.com/emails', {
+    const res = await submitReservedMail(fetch, {
       method: 'POST',
       headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json', 'Idempotency-Key': `customer-confirmation/${data.id}` },
       body: JSON.stringify({ from, to: [to], subject, text, ...replyToField(dealId, 'client'), attachments: [{ filename: `商品内容のご確認_${s.deal_code || 'bao'}.pdf`, content: Buffer.from(pdf).toString('base64') }] }),
     })
-    if (!res.ok) status = 'rejected'
-    else { const body = await res.json(); if (typeof body.id === 'string' && body.id) status = 'accepted' }
+    status = res.status
   } catch { /* 結果が分からないときは unknown のまま記録する */ }
   const mark = await supabase.rpc('mark_customer_confirmation_sent', { p_id: data.id, p_status: status })
   if (status === 'accepted') await logSentMail(supabase, dealId, subject, `商品内容の確認を依頼しました（明細PDFつき）。\n確認ページ: ${link}`)

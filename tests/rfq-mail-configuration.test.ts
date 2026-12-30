@@ -1,3 +1,4 @@
+import * as mailTransport from '../src/lib/process/mail-transport'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -35,6 +36,7 @@ function harness(settings: Record<string, string | undefined> = env, formChanges
     sent.push(JSON.parse(options.body))
     return {ok: true, json: async () => ({id: 'synthetic-provider-id'})}
   }, require: (name: string) => {
+    if(name==='@/lib/process/mail-transport')return mailTransport
     if (name === 'node:crypto') return {createHash}
     if (name === '@/lib/supabase/server') return {createClient: async () => db}
     if (name === './deal-access') return {requireSalesAccess}

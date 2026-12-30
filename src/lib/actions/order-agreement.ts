@@ -1,4 +1,5 @@
 'use server'
+import { submitReservedMail } from '@/lib/process/mail-transport'
 
 import {conditions, type ContractTerms} from '@/lib/process/contract-terms'
 
@@ -68,13 +69,12 @@ export async function issueOrderInvoice(dealId: string, issueDate: string, dueDa
   const text = `${s.client_name || ''} ${data.contactName || 'ご担当者'} 様\n\nお世話になっております。${s.issuer.name} です。\nご請求書をお送りします（ご請求金額 ${yen(s.total_jpy)}・お振込期限 ${jpDate(s.due_date)}）。\n添付をご確認のうえ、下のページで「この内容で発注する」を押してください（ログインは不要です）。ボタンを押した時点でご契約成立となります。\n\n${link}\n\n${s.issuer.name}`
   let status: 'accepted' | 'rejected' | 'unknown' = 'unknown'
   try {
-    const res = await fetch('https://api.resend.com/emails', {
+    const res = await submitReservedMail(fetch, {
       method: 'POST',
       headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json', 'Idempotency-Key': `order-agreement/${data.id}` },
       body: JSON.stringify({ from, to: [to], subject, text, ...replyToField(dealId, 'client'), attachments: [{ filename: `請求書_${s.invoice_number}.pdf`, content: Buffer.from(pdf).toString('base64') }] }),
     })
-    if (!res.ok) status = 'rejected'
-    else { const body = await res.json(); if (typeof body.id === 'string' && body.id) status = 'accepted' }
+    status = res.status
   } catch { /* 結果が分からないときは unknown のまま記録する */ }
   const mark = await supabase.rpc('mark_order_agreement_sent', { p_id: data.id, p_status: status })
   if (status === 'accepted') await logSentMail(supabase, dealId, subject, `請求書 ${s.invoice_number} を送りました（ご請求金額 ${yen(s.total_jpy)}・お振込期限 ${jpDate(s.due_date)}）。\n請求書ページ: ${link}`)

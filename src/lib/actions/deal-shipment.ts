@@ -1,4 +1,5 @@
 'use server'
+import { submitReservedMail } from '@/lib/process/mail-transport'
 
 // 再設計 工程8: 発送（完了報告の確認 → 届け先と段ボールラベル → 発送依頼 → 梱包写真の確認 → 追跡番号つきで発送完了 → 顧客へ知らせる）。
 
@@ -86,13 +87,11 @@ export async function recordShipped(dealId: string, input: { carrier: string; tr
     const issuerName = await defaultIssuerName()
     const text = `${data.clientName || ''} ${data.contactName || 'ご担当者'} 様\n\nお世話になっております。(bao) です。\n「${data.dealName}」を発送しました。\n\n発送日: ${input.shippedOn.replace(/-/g, '/')}\n${input.carrier ? `配送業者: ${input.carrier}\n` : ''}追跡番号: ${input.trackingNumber}\n${input.trackingUrl ? `追跡ページ: ${input.trackingUrl}\n` : ''}\n到着しましたら、内容をご確認ください。\n\n(bao) ${issuerName}`
     try {
-      const res = await fetch('https://api.resend.com/emails', {
-        method: 'POST', signal: AbortSignal.timeout(15000), redirect: 'error',
-        headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json', 'Idempotency-Key': `deal-shipped/${dealId}` },
+      const res = await submitReservedMail(fetch, {
+        method: 'POST', headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json', 'Idempotency-Key': `deal-shipped/${dealId}` },
         body: JSON.stringify({ from, to: [to], subject: `【発送のお知らせ】${data.dealName}`, text, ...replyToField(dealId, 'client') }),
       })
-      if (!res.ok) status = res.status>=400 && res.status<500 && ![408,409,429].includes(res.status) ? 'rejected' : 'unknown'
-      else { const body = await res.json(); if (typeof body.id === 'string' && body.id) status = 'accepted' }
+      status = res.status
     } catch { /* 結果が分からないときは unknown のまま記録する */ }
     if (status === 'accepted') await logSentMail(supabase, dealId, `【発送のお知らせ】${data.dealName}`, text)
     if (status !== 'accepted') notice = status === 'rejected' ? '顧客へのお知らせメールを送れませんでした。追跡番号を直接お伝えください。' : '顧客へのお知らせメールが届いたか確認できません。追跡番号を直接お伝えください。'

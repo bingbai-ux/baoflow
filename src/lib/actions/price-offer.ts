@@ -1,4 +1,5 @@
 'use server'
+import { submitReservedMail } from '@/lib/process/mail-transport'
 
 // 再設計 工程4: 価格の保存 → お見積の提示（メール + PDF + ログイン不要のページ）→ 承認 / 差し戻し。
 
@@ -74,13 +75,12 @@ export async function sendPriceOffer(dealId: string): Promise<{ link: string | n
   const text = `${s.client_name || ''} ${data.contactName || 'ご担当者'} 様\n\nお世話になっております。(bao) です。\nお見積書（第${s.round}回）をお送りします。添付をご確認のうえ、下のページで「承認」または「変更を依頼」をお選びください（ログインは不要です）。\n\n${link}\n\n(bao) ${issuerName}`
   let status: 'accepted' | 'rejected' | 'unknown' = 'unknown'
   try {
-    const res = await fetch('https://api.resend.com/emails', {
+    const res = await submitReservedMail(fetch, {
       method: 'POST',
       headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json', 'Idempotency-Key': `price-offer/${data.id}` },
       body: JSON.stringify({ from, to: [to], subject, text, ...replyToField(dealId, 'client'), attachments: [{ filename: `お見積書_${offerNumber(s)}.pdf`, content: Buffer.from(pdf).toString('base64') }] }),
     })
-    if (!res.ok) status = 'rejected'
-    else { const body = await res.json(); if (typeof body.id === 'string' && body.id) status = 'accepted' }
+    status = res.status
   } catch { /* 結果が分からないときは unknown のまま記録する */ }
   const mark = await supabase.rpc('mark_price_offer_sent', { p_id: data.id, p_status: status })
   if (status === 'accepted') await logSentMail(supabase, dealId, subject, `お見積書（第${s.round}回）を送りました（PDFつき）。\nお見積ページ: ${link}`)

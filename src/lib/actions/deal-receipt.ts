@@ -1,4 +1,5 @@
 'use server'
+import { submitReservedMail } from '@/lib/process/mail-transport'
 
 // 再設計 工程9: 検収（到着 → 顧客へ受領の確認を依頼 → 受領で納品書を送って完了）と、同じ内容での次回オーダー（リピート）。
 
@@ -36,14 +37,12 @@ export async function listDealReceipts(dealId: string): Promise<ReceiptRow[]> {
 
 async function resend(to: string, subject: string, text: string, key: string, attachment?: { filename: string; bytes: Uint8Array }, replyTo: { reply_to?: string } = {}): Promise<Mail> {
   try {
-    const res = await fetch('https://api.resend.com/emails', {
+    const res = await submitReservedMail(fetch, {
       method: 'POST',
       headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json', 'Idempotency-Key': key },
       body: JSON.stringify({ from: process.env.RFQ_MAIL_FROM, to: [to], subject, text, ...replyTo, ...(attachment ? { attachments: [{ filename: attachment.filename, content: Buffer.from(attachment.bytes).toString('base64') }] } : {}) }),
     })
-    if (!res.ok) return 'rejected'
-    const body = await res.json()
-    return typeof body.id === 'string' && body.id ? 'accepted' : 'unknown'
+    return res.status
   } catch { return 'unknown' }
 }
 const mailReady = () => !!process.env.RESEND_API_KEY && !!process.env.RFQ_MAIL_FROM

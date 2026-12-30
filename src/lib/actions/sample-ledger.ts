@@ -1,4 +1,5 @@
 'use server'
+import { submitReservedMail } from '@/lib/process/mail-transport'
 import {createClient} from '@/lib/supabase/server'
 import {requireSalesAccess} from './deal-access'
 import {revalidatePath} from 'next/cache'
@@ -66,7 +67,7 @@ export async function sendSampleMail(id:string,fingerprint:string){
  if(claim.error||!claim.data)return {error:'送信予約を確認できません。再送前に履歴を確認してください'}
  if(!claim.data.claimed)return {status:claim.data.status,error:claim.data.status==='accepted'?undefined:'送信予約済みのため再送を停止しています'}
  let status='unknown',providerId:string|null=null
- try{const p=r.payload!,response=await fetch('https://api.resend.com/emails',{method:'POST',headers:{Authorization:`Bearer ${process.env.RESEND_API_KEY}`,'Content-Type':'application/json','Idempotency-Key':`sample-invoice/${id}`},body:JSON.stringify({from:p.from,to:[p.to],subject:p.subject,text:p.body,attachments:[{filename:p.attachment,content:Buffer.from(r.pdf!).toString('base64')}]})});if(!response.ok)status='rejected';else{const body=await response.json();if(typeof body.id==='string'&&body.id){status='accepted';providerId=body.id}}}catch{/* uncertain provider result never permits another POST */}
+ try{const p=r.payload!,response = await submitReservedMail(fetch,{method:'POST',headers:{Authorization:`Bearer ${process.env.RESEND_API_KEY}`,'Content-Type':'application/json','Idempotency-Key':`sample-invoice/${id}`},body:JSON.stringify({from:p.from,to:[p.to],subject:p.subject,text:p.body,attachments:[{filename:p.attachment,content:Buffer.from(r.pdf!).toString('base64')}]})});status=response.status;providerId=response.providerId??null}catch{/* uncertain provider result never permits another POST */}
  const finish=await db.rpc('finish_sample_email',{p_invoice_id:id,p_attempt_id:claim.data.attempt_id,p_status:status,p_provider_id:providerId})
  revalidatePath(`/deals/${(await getSampleInvoice(id))?.deal_id}/samples`)
  return finish.error?{status:'unknown',error:'送信結果の保存を確認できません。重複防止のため再送停止'}:{status,error:status==='accepted'?undefined:'送信結果を確認できません。再送せず履歴を確認してください'}

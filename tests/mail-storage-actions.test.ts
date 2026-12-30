@@ -1,3 +1,4 @@
+import * as mailTransport from '../src/lib/process/mail-transport'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -80,6 +81,7 @@ function harness(role='sales'){
   const exports:Record<string,any>={};modules.set(relative,exports)
   if(!compiled.has(relative))compiled.set(relative,ts.transpileModule(readFileSync(new URL('../src/'+relative,import.meta.url),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,esModuleInterop:true}}).outputText)
   const require=(id:string):unknown=>{
+   if(id==='@/lib/process/mail-transport')return mailTransport
    if(id==='@/lib/supabase/server')return {createClient:async()=>client}
    if(id==='@/lib/supabase/read-pages')return load('lib/supabase/read-pages.ts')
    if(id==='next/cache')return {revalidatePath:(path:string)=>calls.push({kind:'revalidate',value:path})}
