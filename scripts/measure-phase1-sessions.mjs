@@ -5,11 +5,11 @@ import {setTimeout as wait} from 'node:timers/promises'
 import {performance} from 'node:perf_hooks'
 import {checkedTarget} from './local-supabase-target.cjs'
 
-export async function measureSessions({env,actor,cases,smoke,report,percentiles,sql}){
+export async function measureSessions({env,actor,cases,smoke,report,percentiles,sql,network,profile}){
   const {url}=checkedTarget(env)
   if(url!=='http://127.0.0.1:56081'||!/^bao-check-[a-f0-9]{12}$/.test(env.BAO_TEST_PROJECT))
     throw Error('Authenticated workload needs an isolated local stack')
-  const target=smoke?100:1000
+  const target=smoke||profile?100:1000
   const companies=[...new Set(cases.map(d=>d.client_id))]
   assert.equal(companies.length,20)
   const sessions=[],identities=new Set()
@@ -38,7 +38,23 @@ export async function measureSessions({env,actor,cases,smoke,report,percentiles,
   report('loadSetup',{users:identities.size,staff:target/10,client:target-target/10,companies:companies.length,
     maxConnections:db0.max,node:process.version,preparedSeconds:Math.round((performance.now()-start)/1000)})
   let left=0
-  async function stage(kind,count,spacing){
+  async function stage(kind,count,spacing,limit=count){
+    const queue=[],waits=[],service=[],failureCodes={},networkTimes=[]
+    let busy=0,maxBusy=0,sockets=0,maxSockets=0
+    network.start=()=>{
+      const started=performance.now()
+      maxSockets=Math.max(maxSockets,++sockets)
+      return error=>{
+        sockets--
+        networkTimes.push(performance.now()-started)
+        if(error){
+          // No headers, bodies, messages, auth details or arbitrary strings in output.
+          const raw=error.cause?.code??error.name
+          const code=/^(?:E[A-Z_]{2,24}|UND_ERR_[A-Z_]+|TimeoutError|AbortError)$/.test(raw)?raw:'other'
+          failureCodes[code]=(failureCodes[code]??0)+1
+        }
+      }
+    }
     const times=[],staffTimes=[],buyerTimes=[],errors={}
     let peak=0,requests=0,deniedRows=0,invalid=0
     const start=performance.now()
@@ -49,6 +65,10 @@ export async function measureSessions({env,actor,cases,smoke,report,percentiles,
       requests++
       peak=Math.max(peak,left)
       const t=performance.now()
+      if(busy>=limit)await new Promise(resolve=>queue.push(resolve))
+      else maxBusy=Math.max(maxBusy,++busy)
+      const admitted=performance.now()
+      waits.push(admitted-t)
       try{
         const {data,error,status}=await client.rpc(internal?'phase1_handoff_summaries':'phase1_customer_dates',{p_deal_ids:query})
         if(error||status!==200){
@@ -65,7 +85,10 @@ export async function measureSessions({env,actor,cases,smoke,report,percentiles,
       }catch{
         errors.transport=(errors.transport??0)+1
       }finally{
-        const duration=performance.now()-t
+        const finished=performance.now(),duration=finished-t
+        service.push(finished-admitted)
+        if(queue.length)queue.shift()()
+        else busy--
         times.push(duration)
         ;(internal?staffTimes:buyerTimes).push(duration)
         left--
@@ -74,6 +97,11 @@ export async function measureSessions({env,actor,cases,smoke,report,percentiles,
     const elapsed=performance.now()-start
     report('traffic',{kind,requests,actors:Math.min(count,target),peak,ms:percentiles(times),wallMs:Math.round(elapsed),
       perSecond:Math.round(1000*requests/elapsed),errors,deniedRows,invalid})
+    network.start=null
+    assert.equal(busy,0)
+    assert.equal(sockets,0)
+    report('transport',{kind,count,limit,maxBusy,maxInFlight:maxSockets,errors:failureCodes,wait:percentiles(waits),
+      service:percentiles(service),http:networkTimes.length?percentiles(networkTimes):null})
     report('trafficRole',{kind,staff:percentiles(staffTimes),customer:percentiles(buyerTimes)})
     assert.equal(invalid,0,'Wrong company, visibility or missing expected data')
     assert.equal(left,0)
@@ -81,12 +109,19 @@ export async function measureSessions({env,actor,cases,smoke,report,percentiles,
     return Object.values(errors).reduce((sum,n)=>sum+n,0)
   }
   let failures=0
-  for(const n of [10,100,500,1000].filter(n=>n<=target)){
+  if(profile){
+    // Same 100 people for every trial. These are reads, not 1000 identities.
+    for(const limit of [100,4,8,16,32,64,100]){
+      const errors=await stage('profile',100,0,limit)
+      failures+=errors
+      if(errors>5)break
+    }
+  }else for(const n of [10,100,500,1000].filter(n=>n<=target)){
     const errors=await stage('burst',n,0)
     failures+=errors
     if(errors>n*.05)break
   }
-  if(!failures){
+  if(!profile&&!failures){
     failures+=await stage('sustained',smoke?100:2000,smoke?10:15)
     failures+=await stage('repeat',target,0)
   }

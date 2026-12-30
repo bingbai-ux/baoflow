@@ -11,11 +11,12 @@ import {inspectStack} from './run-local-supabase-e2e.mjs'
 import {checkedTarget} from './local-supabase-target.cjs'
 
 const flags=process.argv.slice(2)
-if(flags[0]!=='--isolated'||flags.slice(1).some(x=>!['--database-only','--smoke','--session-load','--job-recovery'].includes(x))){
-  throw Error('Use --isolated [--database-only] [--smoke] [--session-load | --job-recovery]. No target arguments are allowed.')
+if(flags[0]!=='--isolated'||flags.slice(1).some(x=>!['--database-only','--smoke','--session-profile','--session-load','--job-recovery'].includes(x))){
+  throw Error('Use --isolated [--database-only] [--smoke] [--session-load | --session-profile | --job-recovery]. No target arguments are allowed.')
 }
 const screens=!flags.includes('--database-only')
-const sessions=flags.includes('--session-load'),jobs=flags.includes('--job-recovery')
+const profile=flags.includes('--session-profile'),sessions=profile||flags.includes('--session-load'),jobs=flags.includes('--job-recovery')
+if(profile&&flags.includes('--session-load'))throw Error('Choose one session workload')
 if((sessions||jobs)&&(screens||sessions&&jobs))throw Error('Run each DB workload independently using --database-only')
 if(jobs&&!existsSync('scripts/perf/jobs/candidate.sql'))throw Error('The recovery test requires the isolated #11 integration checkout')
 const rounds=flags.includes('--smoke')?2:10
@@ -32,9 +33,12 @@ try{
     NEXT_PUBLIC_SUPABASE_ANON_KEY:status.ANON_KEY,SUPABASE_SERVICE_ROLE_KEY:status.SERVICE_ROLE_KEY,
     RESEND_API_KEY:'local-capture-only-no-provider-key',NEXT_PUBLIC_APP_URL:'http://127.0.0.1:3200'}
   const {url}=checkedTarget(env)
+  const network={start:null}
   const db=key=>createClient(url,key,{auth:{autoRefreshToken:false,persistSession:false},global:{fetch:(input,init={})=>{
     if(new URL(typeof input==='string'?input:input.url??input).origin!==url)throw Error('Non-local REST request')
-    return fetch(input,{...init,signal:AbortSignal.timeout(10000),redirect:'error'})
+    const done=network.start?.()
+    return fetch(input,{...init,signal:AbortSignal.timeout(10000),redirect:'error'}).then(
+      res=>{done?.(null);return res},error=>{done?.(error);throw error})
   }}})
   const admin=db(status.SERVICE_ROLE_KEY)
   const firstClient=randomUUID()
@@ -165,7 +169,7 @@ try{
   report('operations',{ms:percentiles(reports),work:100,messages:400,denied:2})
   if(sessions){
     const {measureSessions}=await import('./measure-phase1-sessions.mjs')
-    await measureSessions({env,actor,cases,smoke:rounds===2,report,percentiles,sql})
+    await measureSessions({env,actor,cases,smoke:rounds===2,report,percentiles,sql,network,profile})
   }
   if(jobs){
     const {verifyJobs}=await import('./verify-phase1-jobs.mjs')
