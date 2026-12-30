@@ -87,6 +87,10 @@ create function bao_spec.catalog() returns jsonb language sql immutable set sear
   $catalog$::jsonb
 $$;
 
+-- A blank, whitespace or a pending answer may travel in an RFQ, never a PO.
+create function bao_spec.unresolved(v text) returns boolean language sql immutable set search_path='' as $$
+  select regexp_replace(coalesce(v,''),'^[[:space:]　]+|[[:space:]　]+$','','g') in ('','要確認','未定','未確認')
+$$;
 create function bao_spec.check_spec(s jsonb) returns text[] language plpgsql immutable set search_path='' as $$
 declare defs jsonb; k text; f jsonb; val jsonb; d jsonb; h jsonb; missing text[]:='{}'; labels text[]:='{}';
 begin
@@ -104,7 +108,8 @@ begin
       if val is not null then raise exception '表示条件と異なる項目があります'; end if;
       continue;
     end if;
-    if val is null or btrim(val#>>'{}') in ('要確認','未定','未確認') then
+    if val is null or bao_spec.unresolved(val#>>'{}') then
+      if val is not null and jsonb_typeof(val)<>'string' then raise exception '入力形式を確認してください'; end if;
       if val is not null and f->>0='choice' and not(f->2 ? (val#>>'{}')) then raise exception '選択肢を確認してください'; end if;
       if val is not null and f->>0 in ('decimal','integer') then raise exception '数値を確認してください'; end if;
       if (f->>1)::boolean then missing:=array_append(missing,k); end if;
@@ -125,6 +130,7 @@ begin
       or length(btrim(h->>'value')) not between 1 and 500 or length(h->>'unit')>16 or btrim(h->>'label')=any(labels) then
       raise exception '追加仕様を確認してください';
     end if;
+    if bao_spec.unresolved(h->>'label') or bao_spec.unresolved(h->>'value') then missing:=array_append(missing,'extra'); end if;
     labels:=array_append(labels,btrim(h->>'label'));
   end loop;
   d:=s->'drawing';
@@ -132,10 +138,12 @@ begin
     if jsonb_typeof(d)<>'object' or d-array['number','version','position']<>'{}'::jsonb or d::text~'://|[<>]' or
        exists(select 1 from unnest(array['number','version','position']) x where jsonb_typeof(d->x) is distinct from 'string' or length(btrim(d->>x)) not between 1 and 120)
       then raise exception '図面番号・版・参照位置を確認してください'; end if;
+    if exists(select 1 from unnest(array['number','version','position']) x where bao_spec.unresolved(d->>x)) then
+      missing:=array_append(missing,'drawing'); end if;
   elsif s->>'template' in ('box','film') then missing:=array_append(missing,'drawing'); end if;
   if s->>'template'='film' then
-    if s#>>'{fields,tape}'<>'なし' and nullif(s#>>'{fields,tapeDetail}','') is null then missing:=array_append(missing,'tapeDetail'); end if;
-    if (s#>>'{fields,splice}')::numeric>0 and nullif(s#>>'{fields,splicePosition}','') is null then missing:=array_append(missing,'splicePosition'); end if;
+    if s#>>'{fields,tape}'<>'なし' and bao_spec.unresolved(s#>>'{fields,tapeDetail}') then missing:=array_append(missing,'tapeDetail'); end if;
+    if (s#>>'{fields,splice}')::numeric>0 and bao_spec.unresolved(s#>>'{fields,splicePosition}') then missing:=array_append(missing,'splicePosition'); end if;
   end if;
   return missing;
 end $$;
@@ -367,7 +375,7 @@ create table bao_spec.decisions (
   file_id uuid references bao_spec.files(id), party text not null check(party in ('client','factory')),
   actor uuid not null references public.profiles(id), organization uuid not null, verdict text not null check(verdict in ('approve','return')),
   basis text not null check(length(btrim(basis)) between 1 and 500), recorded_at timestamptz not null default clock_timestamp(),
-  primary key(file_id,party)
+  primary key(file_id,party), unique(file_id,actor)
 );
 alter table bao_spec.files enable row level security;
 alter table bao_spec.decisions enable row level security;

@@ -19,7 +19,7 @@ async function setup(db:PGlite) {
     create schema auth;create table auth.users(id uuid primary key,email text,raw_user_meta_data jsonb);
     create function auth.uid() returns uuid language sql stable as $$select nullif(current_setting('test.actor',true),'')::uuid$$;
     create schema storage;create table storage.buckets(id text primary key,name text,public boolean,file_size_limit bigint,allowed_mime_types text[]);
-    create table storage.objects(id uuid primary key default gen_random_uuid(),bucket_id text,name text,owner_id text,metadata jsonb,user_metadata jsonb);
+    create table storage.objects(id uuid primary key default gen_random_uuid(),bucket_id text,name text,owner_id text,metadata jsonb,user_metadata jsonb,version text,updated_at timestamptz);
     alter table storage.objects enable row level security;`)
   const files=(await readdir(root)).sort().filter(f=>f.endsWith('.sql')&&!f.startsWith('011')&&!f.startsWith('015'))
   assert.ok(files.includes(cutover))

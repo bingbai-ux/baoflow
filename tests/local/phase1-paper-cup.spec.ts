@@ -104,6 +104,46 @@ test('合成紙カップをリードから版の固定、半額前受、工場�
   const request=await invite()
   expect((await fileRequest(page,diagram.id,first.token)).status()).toBe(403)
   expect((await fileRequest(page,diagram.id,request.token)).status()).toBe(200)
+  // Destroy only this synthetic file in the disposable test stack, after
+  // verifying a byte-for-byte backup. Restoring different bytes must fail.
+  const objects=admin.storage.from('bao-spec-proofs')
+  const location=(id:string)=>dealId+'/'+save.variantId+'/'+id+'.png'
+  async function originalRecovery(id:string,expected:Buffer,alternate:Buffer,prevent:()=>Promise<void>){
+    expect(expected.equals(alternate)).toBe(false)
+    const path=location(id)
+    const source=await ok(objects.download(path))
+    if(!source)throw Error('No original to back up')
+    const backup=Buffer.from(await source.arrayBuffer())
+    expect(backup.equals(expected)).toBe(true)
+    for(const denied of [external,foreign,rival,client,factory,staff]){
+      const raw=denied.storage.from('bao-spec-proofs')
+      expect((await raw.download(path)).data).toBeNull()
+      expect((await raw.update(path,alternate,{contentType:'image/png'})).error).toBeTruthy()
+    }
+    expect(await ok(admin.rpc('phase1_discard_rejected',{p_id:id}))).toBe(false)
+    expect((await staff.rpc('phase1_discard_rejected',{p_id:id})).error).toBeTruthy()
+    const put=(body:Buffer)=>ok(objects.upload(path,body,{upsert:false,contentType:'image/png',cacheControl:'0'}))
+    await ok(objects.remove([path]))
+    let swapped=false
+    try{
+      expect((await fileRequest(page,id)).status()).toBe(502)
+      await prevent()
+      await put(alternate)
+      swapped=true
+      expect((await fileRequest(page,id)).status()).toBe(409)
+      await prevent()
+    }finally{
+      if(swapped)await ok(objects.remove([path]))
+      await put(backup)
+    }
+    await prevent()
+    const recovered=await fileRequest(page,id)
+    expect(recovered.status()).toBe(200)
+    expect((await recovered.body()).equals(expected)).toBe(true)
+  }
+  await originalRecovery(diagram.id,bytes,await page.screenshot({clip:{x:0,y:0,width:26,height:24}}),
+    ()=>blocked(confirm(request.token),/図面の原本/))
+  expect((await state()).items).toEqual(before.items)
   await ok(confirm(request.token))
   expect((await state()).current).toBe(true)
   const line={product_id:save.productId,variant_id:save.variantId,quantities:[100]}
@@ -232,9 +272,21 @@ test('合成紙カップをリードから版の固定、半額前受、工場�
   await blocked(answer(factory,firstProof.id),/差し戻し/)
   expect((await fileRequest(page,finalProof.id)).status()).toBe(200)
   await blocked(answer(factory,finalProof.id),/一致しません/)
+  await originalRecovery(finalProof.id,revisedBytes,bytes,()=>blocked(answer(factory,finalProof.id,'approve',revisedSha),/校正の原本/))
   await ok(answer(factory,finalProof.id,'approve',revisedSha))
   expect((await ok(answer(factory,finalProof.id,'approve',revisedSha))).replayed).toBe(true)
   await blocked(start(),/校正/)
+  // The same identity cannot reuse a prior download after a role change
+  // and cannot approve on behalf of both parties even after opening it again.
+  const employee=sessions.get('factory')!.user.id
+  const changeProfile=(values:object)=>ok(admin.from('profiles').update(values).eq('id',employee).select('id').single())
+  await changeProfile({role:'client',factory_id:null,client_id:company})
+  try{
+    await blocked(answer(factory,finalProof.id,'approve',revisedSha),/先に校正/)
+    expect((await fileRequest(page,finalProof.id)).status()).toBe(200)
+    await blocked(answer(factory,finalProof.id,'approve',revisedSha),/別の担当者/)
+    expect((await getProofs(staff,orderId))[0].history[0].decisions).toHaveLength(1)
+  }finally{await changeProfile({role:'factory',factory_id:supplier,client_id:null})}
   await role('client');await view('/portal/shipments/'+orderId)
   expect(await download(page,/校正をダウンロード · V2/)).toBe(revisedSha)
   await btn('この版を承認').click()
@@ -280,6 +332,11 @@ test('合成紙カップをリードから版の固定、半額前受、工場�
   await view(detail)
   await expect(agenda).toContainText('アーカイブ済み')
   await blocked(advance('paid'),/アーカイブ|終了|履歴|変更|案件|archived/i)
+  expect((await getProofs(staff,orderId))[0].history).toHaveLength(2)
+  expect((await fileRequest(page,finalProof.id)).status()).toBe(200)
+  expect(await getProofs(client,orderId)).toEqual([])
+  await blocked(answer(factory,finalProof.id,'approve',revisedSha),/承認者/)
+  expect(await ok(staff.rpc('phase1_upload_scope',{...deal,p_variant_id:save.variantId,p_revision:restored.spec_revision,p_order_id:orderId}))).toBe(false)
   await ok(staff.rpc('archive_deal_safely',{...deal,p_archive:false}))
   await view(detail)
   await expect(agenda).toContainText('納品書・再注文を確認')

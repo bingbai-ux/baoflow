@@ -52,7 +52,7 @@ import type {HandoffSummary} from '@/lib/handoffs/types'
 import {workspaceAgenda, workspaceOutlook} from '@/lib/handoffs/workspace'
 import {japanTime} from '@/lib/handoffs/domain'
 import {shippingPath,signalEvidence} from '@/lib/handoffs/signals'
-import { quantityUnit } from '@/lib/process/package-spec'
+import { quantityUnit, specIssues } from '@/lib/process/package-spec'
 import { ProductRegistry } from '@/components/process/product-registry'
 import { WorkDetails, TaskChecklist } from '@/components/process/task-checklist'
 import { CustomerConfirmPanel } from '@/components/process/customer-confirm-panel'
@@ -418,10 +418,16 @@ export function DealFlow({
             if (!productId || !q.quantity || q.quantity <= 0) return []
             const sum = (...v: Array<number | null | undefined>) => v.reduce<number>((a, b) => a + (Number(b) || 0), 0)
             const context=quoteContext(q,variant)
+            const material=confirmation.items.find(i=>i.variant_id===q.variant_id&&i.spec_revision===q.spec_revision)
+            const preparation=typed&&variant?.specification?specIssues(variant.specification):[]
+            if(typed&&(!variant?.specification||!variant.spec_revision))preparation.push('保存済みの製造仕様')
+            if(typed&&variant?.specification?.drawing&&!material?.diagram)preparation.push('図面ファイル')
             const supply=q.factory_response?.line?.supply_terms
             const state=supplyState(supply,today)
             return [{ quoteId: q.id, productId, quantity: q.quantity, variantId:q.variant_id, ...context,
               current:context.current&&state!=='invalid'&&state!=='expired',
+              preparation, needsFactory:typed&&(!q.factory_id||!(Number(q.factory_unit_price_usd)>0)),
+              needsReview:typed&&(!confirmation.current||!material),
               terms:q.factory_id?supplySummary(supply,today):null,
               supplier:q.factory?.factory_name || factories.find(f=>f.id===q.factory_id)?.factory_name || (q.factory_id ? '工場名未取得' : null),
               unitUsd: q.factory_unit_price_usd == null ? null : Number(q.factory_unit_price_usd),

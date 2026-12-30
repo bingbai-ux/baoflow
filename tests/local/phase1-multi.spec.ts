@@ -60,7 +60,9 @@ function productSpec(template:'cup'|'bag'|'film', large:boolean):PackageSpec {
   }}
 }
 
-test('3商品・各2仕様・各3数量を2工場で比較し、顧客が選んだ3行だけを採用する',async({page,context})=>{
+for(const pendingSpec of [false,true])test(pendingSpec
+  ? '未定の巻取条件と図面不足を工場へ照会できるが、そのまま顧客の価格承認を依頼できない'
+  : '3商品・各2仕様・各3数量を2工場で比較し、顧客が選んだ3行だけを合意・請求し工場別に発注する',async({page,context},testInfo)=>{
   await context.route('**/*',r=>['127.0.0.1','localhost'].includes(new URL(r.request().url()).hostname)?r.continue():r.abort())
   const deal=uuid(), company=uuid(), contact=uuid(), companyName='SYNTH-CLIENT-'+company
   const factories=[uuid(),uuid()], factoryNames=factories.map((id,i)=>`SYNTH-${i}-${id.slice(0,8)}`)
@@ -70,7 +72,7 @@ test('3商品・各2仕様・各3数量を2工場で比較し、顧客が選ん�
   await checked(admin.from('factories').insert(factories.map((id,i)=>({
     id,factory_name:factoryNames[i],basic_info_completed:true,contact_email:`multi-${id}@example.test`,
   }))))
-  async function account(name:string,role:'sales'|'factory'|'client',factoryId:string|null=null) {
+  async function account(name:string,role:'sales'|'factory'|'client'|'admin',factoryId:string|null=null) {
     const email=`multi-${name}-${uuid()}@example.test`,password=uuid()+uuid()
     const user=await admin.auth.admin.createUser({email,password,email_confirm:true})
     if (user.error||!user.data.user) throw Error('合成利用者を作成できません')
@@ -97,6 +99,9 @@ test('3商品・各2仕様・各3数量を2工場で比較し、顧客が選ん�
       const unit:QuantityUnit=template==='film'?(large?'kg':'巻'):'個'
       const label=large?'幅広・大容量':'標準'
       const specification=productSpec(template,large)
+      if(pendingSpec&&template==='film'&&!large)Object.assign(specification.fields,{
+        tape:'中央',tapeDetail:'　未定　',splice:1,splicePosition:'未確認',
+      })
       const payload={
         deal_id:deal,category_l1:names[i],quantities,quantity_unit:unit,specification,shipping_mode:'sea',
         shipping_arranger:'partner',sample_required:false,food_inspection_required:false,accessories:[],
@@ -122,6 +127,19 @@ test('3商品・各2仕様・各3数量を2工場で比較し、顧客が選ん�
   const args={p_deal_id:deal,p_selection:selection,p_factory_ids:factories,p_message:'合成条件の数量別見積'}
   const preview=(db:DB,override:object={})=>db.rpc('phase1_preview_rfq',{...args,...override})
   await rejected(preview(sales),/顧客.*仕様/)
+  await localRole(page,sessions)('sales')
+  async function uploadDrawing(index:number,version:string){
+    const variant=variants[index]
+    const diagram=await context.request.post('/external/packaging-file',{headers:{'X-BAO-File':'upload'},multipart:{
+      dealId:deal,variantId:variant.variant_id,revision:variant.spec_revision,requestId:uuid(),version,
+      file:{name:'film.png',mimeType:'image/png',buffer:await page.screenshot({clip:{x:0,y:0,width:19,height:29}})},
+    }})
+    expect(diagram.status()).toBe(200)
+    return diagram.json()
+  }
+  if(!pendingSpec)await uploadDrawing(4,'A')
+  const drawing=await uploadDrawing(5,'B')
+  await context.clearCookies()
   const state=await checked(sales.rpc('phase1_confirmation_state',{p_deal_id:deal}))
   expect(state.items).toHaveLength(6)
   await checked(sales.rpc('phase1_customer_request',{p_request_id:uuid(),p_deal_id:deal,
@@ -133,7 +151,9 @@ test('3商品・各2仕様・各3数量を2工場で比較し、顧客が選ん�
   await rejected(preview(sales,{p_deadline:'2000-01-01'}),/回答期限/)
   const expected=await checked(preview(sales))
   expect(expected.requested_lines).toHaveLength(6)
-  for (const v of variants) expect(expected.requested_lines).toContainEqual(expect.objectContaining({...v,pending_fields:[]}))
+  for (const v of variants) expect(expected.requested_lines).toContainEqual(expect.objectContaining({...v,
+    pending_fields:pendingSpec&&v===variants[4]?expect.arrayContaining(['tapeDetail','splicePosition']):[]}))
+
   const request={...args,p_request_id:uuid(),p_expected:expected}
   await rejected(sales.rpc('phase1_create_rfq',{...request,p_expected:{...expected,requested_lines:[]}}),/Preview changed/)
   const issue=()=>checked(sales.rpc('phase1_create_rfq',request)) as Promise<Rfq>
@@ -297,6 +317,21 @@ test('3商品・各2仕様・各3数量を2工場で比較し、顧客が選ん�
   await expect(weight).toContainText('EXW SYNTH-HANDOVER-B')
   expect(await page.locator('main').evaluate(el=>el.scrollWidth<=el.clientWidth+1)).toBe(true)
   await page.goto(`/deals/${deal}?step=6`)
+  const sendPrice=page.getByRole('button',{name:'第1回お見積を送る',exact:true})
+  if(pendingSpec){
+    await expect(sendPrice).toBeDisabled()
+    const checks=page.getByRole('group',{name:'お見積の送付のチェックリスト'})
+    for(const missing of ['テープの正式名称・基準','継ぎ目の位置・条件','図面ファイル'])await expect(checks).toContainText(missing)
+    await rejected(offer(),/製造仕様/)
+    expect(await required(sales.from('price_offers').select('id').eq('deal_id',deal))).toEqual([])
+    expect(await answers()).toEqual(priced)
+    await checks.scrollIntoViewIfNeeded()
+    await page.screenshot({path:testInfo.outputPath('film-missing.png'),animations:'disabled'})
+    await checks.getByRole('button',{name:'商品仕様を確認'}).press('Enter')
+    await expect(page).toHaveURL(/step=2(?:&|#|$)/)
+    return
+  }
+  await expect(sendPrice).toBeEnabled()
   await page.getByRole('button',{name:'原価・提示価格の確認と編集',exact:true}).click()
   await page.locator('tr').filter({has:page.locator('#offer-unit-'+selected[2].id)}).getByRole('button',{name:/計算根拠/}).press('Enter')
   const reasoning=page.getByRole('dialog',{name:'見積の計算根拠',exact:true})
@@ -352,4 +387,88 @@ test('3商品・各2仕様・各3数量を2工場で比較し、顧客が選ん�
   expect(await checked(sales.from('price_offers').select('id').eq('deal_id',deal))).toEqual([{id:sent.id}])
   expect(await checked(admin.from('rfq_email_receipts').select('invitation_id')
     .in('invitation_id',rfq.invitations.map(i=>i.invitationId)))).toEqual([])
+
+  // Confirmed quantities are alternatives. An invoice is the sum of the
+  // three accepted monetary amounts, never 18 quantities, 35 options or 36 costs.
+  const issuer=await required(sales.rpc('save_issuer_company',{p_payload:{
+    name:'合成取引会社',postal_code:'0000000',address:'検証のみ',phone:'0000000000',email:'multi@example.test',registration_number:'T0000000000000',
+    bank_name:'検証専用銀行',branch_name:'検証支店',account_type:'普通',account_number:'0000000',account_holder:'TEST',
+  }}))
+  const today=new Date().toISOString().slice(0,10)
+  const contract=await required(sales.rpc('phase1_issue_contract',{p_deal_id:deal,p_issue_date:today,p_due_date:validUntil,
+    p_issuer_id:issuer.id,p_mode:'postpaid',p_balance:'after_delivery',p_scope:'指定先への送料込み',p_schedule:'全商品を校正承認後に製造'}))
+  expect(contract.snapshot.lines).toHaveLength(3)
+  expect(contract.snapshot.total_jpy).toBe(77013)
+  expect(contract.snapshot.payment_conditions).toMatchObject({upfront_jpy:'0',mode:'postpaid'})
+  for(const q of selected)expect(contract.snapshot.lines).toContainEqual(expect.objectContaining({
+    quote_id:q.id,quantity_unit:q.quantity_unit,quantity:q.quantity,unit_jpy:q.selling_price_jpy,net_jpy:q.total_billing_jpy,
+  }))
+  await checked(anonymous.rpc('agree_order_agreement',{p_token:contract.token}))
+  const customerDocument=(type:string)=>required(customer.from('client_document_packets').select('id,snapshot')
+    .eq('deal_id',deal).eq('document_type',type).single())
+  const quote=await customerDocument('quotation')
+  const order=(q:Quote,db=sales,factory=q.factory_id)=>db.rpc('create_factory_order_atomic',{
+    p_quote_id:q.id,p_factory_id:factory,p_order_no:'SYNTH-'+uuid().slice(0,15),
+  })
+  await rejected(order(selected[0]),/顧客本人|Formal PO/)
+  const finance=(db:DB,p_operation:string,p_input:object)=>db.rpc('client_finance_command',{p_request_id:uuid(),p_operation,p_input})
+  await checked(finance(customer,'respond_quote',{packet_id:quote.id,decision:'approved',note:'採用明細と後払いを確認'}))
+  const invoice=await customerDocument('invoice')
+  for(const doc of [quote,invoice]){
+    expect(doc.snapshot.lines).toHaveLength(3)
+    expect(JSON.stringify(doc.snapshot)).not.toMatch(/unit_price_usd|factory_|SYNTH-HANDOVER|INTERNAL-MULTI/)
+    for(const q of selected)expect(doc.snapshot.lines).toContainEqual(expect.objectContaining({
+      quote_id:q.id,quantity:String(q.quantity),quantity_unit:q.quantity_unit,
+    }))
+  }
+  await checked(finance(sales,'advance_paid',{packet_id:invoice.id}))
+  await rejected(order(selected[0],customer),/営業|permission/i)
+  await rejected(order(selected[0],sales,factories[1]),/発注先/)
+  await rejected(order(belowMinimum),/採用見積/)
+  const orders=()=>required(sales.from('factory_purchase_orders').select('id,source_quote_id,factory_id,snapshot,quantity,unit_price_usd').eq('deal_id',deal))
+  expect(await orders()).toEqual([])
+  const calls=await Promise.all([...selected,selected[2]].map(q=>required(order(q))))
+  expect(calls[2].orderId).toEqual(calls[3].orderId)
+  const issued=await orders()
+  expect(issued).toHaveLength(3)
+  expect(issued.filter(o=>o.factory_id===factories[0])).toHaveLength(1)
+  expect(issued.filter(o=>o.factory_id===factories[1])).toHaveLength(2)
+  const matrix=await required(sales.rpc('phase1_order_matrix',{p_deal_ids:[deal]}))
+  expect(matrix[deal].orders.map((o:{id:string})=>o.id).sort()).toEqual(issued.map(o=>o.id).sort())
+  for(const q of selected){
+    const po=issued.find(o=>o.source_quote_id===q.id)!
+    expect(po).toMatchObject({factory_id:q.factory_id,unit_price_usd:q.factory_unit_price_usd,quantity:q.quantity,
+      snapshot:{variant_id:q.variant_id,spec_revision:q.spec_revision,quantity_unit:q.quantity_unit,quantity:q.quantity,
+        supply_terms:q.factory_response.line.supply_terms}})
+    if(q.quantity_unit==='kg')expect(po.snapshot.diagram).toMatchObject({id:drawing.id,version:'B',sha256:drawing.sha256})
+    expect(JSON.stringify(po.snapshot)).not.toMatch(/SYNTH-CLIENT|selling_price|INTERNAL-MULTI|total_billing|cost_ratio/)
+    const [owner,other]=q.factory_id===factories[0]?[factoryA,factoryB]:[factoryB,factoryA]
+    expect(await required(owner.rpc('phase1_proofs',{p_order_id:po.id}))).toHaveLength(1)
+    expect(await checked(other.rpc('phase1_proofs',{p_order_id:po.id}))).toEqual([])
+    expect(await checked(customer.rpc('phase1_proofs',{p_order_id:po.id}))).toHaveLength(1)
+  }
+  expect((await required(sales.from('deal_quotes').select('id').eq('deal_id',deal).eq('status','approved')))).toHaveLength(3)
+  // Positive and negative controls: a read of an empty table must never be
+  // mistaken for isolation. These are disposable records in this case alone.
+  const legacyDoc=await required(admin.from('documents').insert({document_type:'rfq',deal_id:deal}).select('id').single())
+  const address=await required(admin.from('client_addresses').insert({client_id:company,label:'合成先',address_line1:'合成住所'}).select('id').single())
+  const responseId=await required(admin.from('factory_rfq_responses').insert({rfq_document_id:legacyDoc.id,factory_id:factories[0]}).select('id').single())
+  const fee=await required(admin.from('deal_fees').insert({deal_id:deal,fee_type:'other',amount_jpy:1}).select('id').single())
+  const log=await required(admin.from('deal_communications').insert({deal_id:deal,channel:'note',body:'合成の社内記録'}).select('id').single())
+  const accessChecks:[string,'id'|'related_id',string][]=[
+    ['client_addresses','id',address.id],['deal_communications','id',log.id],['deal_fees','id',fee.id],
+    ['deal_products','id',variants[0].product_id],['deal_product_variants','id',variants[0].variant_id],
+    ['external_forms','related_id',invitation(0).invitationId],['factory_rfq_responses','id',responseId.id],
+    ['rfq_factory_invitations','id',invitation(0).invitationId],['rfq_requests','id',rfq.rfqId],
+  ]
+  const operator=await account('operations','admin')
+  for(const [table,column,id] of accessChecks){
+    const rows=(actor:DB)=>actor.from(table).select('id').eq(column,id)
+    const visible=await required(rows(sales))
+    expect(visible,table).toHaveLength(1)
+    expect(await required(rows(operator))).toEqual(visible)
+    for(const outsider of [customer,factoryA,factoryB,anonymous])await privateRows(rows(outsider))
+    await privateRows(customer.from(table).update({id:visible[0].id}).eq(column,id).select('id'))
+    expect(await required(rows(sales))).toEqual(visible)
+  }
 })

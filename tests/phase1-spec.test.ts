@@ -57,10 +57,15 @@ test('roll film · preserve custom details and drawing reference, require tape a
   assert.equal(film.fields.width,305.2)
   assert.equal(film.fields.requestedUnit,undefined)
   assert.deepEqual(specIssues(film),['図面番号・版・参照位置','テープの正式名称・基準','継ぎ目の位置・条件'])
+  film.fields.tapeDetail=' 未定　'
+  film.fields.splicePosition='要確認'
+  film.drawing={number:'FILM-1',version:'未確認',position:'中央'}
+  assert.deepEqual(specIssues(film),['図面番号・版・参照位置','テープの正式名称・基準','継ぎ目の位置・条件'])
   film.fields.tapeDetail='接続部の中央'
   film.fields.splicePosition='先端から10mを除く'
   film.drawing={number:'REF',version:'03',position:'B2'}
   assert.deepEqual(specIssues(cleanSpec(film)),[])
+  assert.deepEqual(specIssues({...film,extra:[{label:'目印',value:'未定',unit:''}]}),['追加仕様の項目名・内容'])
   const fields=sharedFields({size_note:note,specification:cleanSpec(film)})
   assert.equal(fields[0],'個別の切り取り位置')
   assert.equal(fields.filter(v=>v.includes('305.2')).length,1)

@@ -38,10 +38,8 @@ export async function POST(req:Request){
       const kind=artworkFormat(new Uint8Array(bytes))
       if(!kind||digest(new Uint8Array(bytes))!==scope.digest||!scope.path.endsWith('/'+id+'.'+kind))
         return failure('原本と登録内容が一致しません。承認を中止してください。',409)
-      if(scope.proof){
-        const receipt=await service.rpc('phase1_fetched',{p_id:id,p_actor:actor,p_digest:scope.digest})
-        if(receipt.error||receipt.data!==true)return denied()
-      }
+      const receipt=await service.rpc('phase1_fetched',{p_id:id,p_actor:actor,p_digest:scope.digest,p_stamp:scope.stamp})
+      if(receipt.error||receipt.data!==true)return failure('原本の照合が完了しませんでした。再取得してください。',409)
       return new Response(bytes,{headers:{...nonCache,'Content-Type':artworkTypes[kind],
         'Content-Disposition':`attachment; filename="BAO-${id}.${kind}"`,'Content-Security-Policy':"sandbox; default-src 'none'",
         'X-BAO-Digest':scope.digest}})
@@ -78,8 +76,9 @@ export async function POST(req:Request){
     if(result.error?.code==='P0001'){
       // A definitive database rejection, never a timeout. Keep an object if
       // another copy of this request registered it in the meantime.
-      const known=await service.rpc('phase1_file_path',{p_id:id,p_actor:user.id,p_token:null})
-      if(!known.error&&!known.data&&!saved.error){
+      const discard=await service.rpc('phase1_discard_rejected',{p_id:id})
+      if(discard.error)return failure('保管結果を確認できません。登録履歴を確認してください。',502)
+      if(discard.data===true){
         const removed=await objects.remove([path])
         if(removed.error)return failure('登録は失敗しました。保管側の照合を管理者に依頼してください。',500)
       }

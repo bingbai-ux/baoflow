@@ -79,18 +79,21 @@ export function filmFromInputs(spec:PackageSpec, note:string):PackageSpec {
   }
   return {...spec,template:'film',fields}
 }
+const unresolved=(value:unknown)=>['','要確認','未定','未確認'].includes(String(value??'').trim())
 export function specIssues(spec:PackageSpec):string[] {
   const out=displayedFields(spec).filter(f=>{
     const value=spec.fields[f.id]
-    if (value==null || String(value).trim()==='' || value==='要確認' || value==='未定' || value==='未確認') return f.required
+    if (unresolved(value)) return f.required
     if(f.type==='choice') return !f.options?.includes(String(value))
     if(f.type==='text') return typeof value!=='string'||value.length>1000
     return !Number.isFinite(Number(value)) || Number(value)>1e9 || (f.type==='integer'&&!Number.isInteger(Number(value))) || (f.id==='splice'?Number(value)<0:Number(value)<=0)
   }).map(f=>f.label)
-  if ((spec.template==='film'||spec.template==='box') && (!spec.drawing?.number.trim()||!spec.drawing.version.trim()||!spec.drawing.position.trim())) out.push('図面番号・版・参照位置')
+  if (spec.drawing ? [spec.drawing.number,spec.drawing.version,spec.drawing.position].some(unresolved)
+    : spec.template==='film'||spec.template==='box') out.push('図面番号・版・参照位置')
+  if (spec.extra.some(row=>unresolved(row.label)||unresolved(row.value))) out.push('追加仕様の項目名・内容')
   if (spec.template==='film') {
-    if(spec.fields.tape && spec.fields.tape!=='なし' && !spec.fields.tapeDetail) out.push('テープの正式名称・基準')
-    if(Number(spec.fields.splice)>0 && !spec.fields.splicePosition) out.push('継ぎ目の位置・条件')
+    if(spec.fields.tape && spec.fields.tape!=='なし' && unresolved(spec.fields.tapeDetail)) out.push('テープの正式名称・基準')
+    if(Number(spec.fields.splice)>0 && unresolved(spec.fields.splicePosition)) out.push('継ぎ目の位置・条件')
   }
   return out
 }

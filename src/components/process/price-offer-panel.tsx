@@ -13,6 +13,7 @@ import { WorkDetails, TaskChecklist, focusTask, type TaskCheck } from './task-ch
 import { useUi } from '@/components/ui/ui-store'
 
 export interface OfferLine extends Partial<QuoteContext> {
+  preparation?:string[]; needsFactory?:boolean; needsReview?:boolean
   quoteId: string; productId: string; variantId: string|null; variantName: string|null; supplier: string|null; terms?:string|null
   quantity: number; unitUsd: number | null; feesUsd: number; freightUsd: number; sellJpy: number | null; netJpy: number | null; taxJpy: number | null; status: string | null; locked: boolean
 }
@@ -152,8 +153,16 @@ export function PriceOfferPanel({ dealId, products, lines, offers, extras, defau
   const explainLine = active.find(l => l.quoteId === explainId)
   const at = (id: string) => draft[id] || EMPTY
   const saved = (line: OfferLine): line is OfferLine & {sellJpy:number; netJpy:number} => positiveAmount(line.sellJpy) && positiveAmount(line.netJpy) && line.status != null
+  // A price can be drafted while factory details are pending. The customer
+  // must not be asked to commit to a line that cannot become a formal PO.
+  const priced=active.filter(saved)
+  const materials=Array.from(new Set(priced.filter(l=>l.preparation?.length).map(l=>
+    [products.find(p=>p.id===l.productId)?.name,l.variantName].filter(Boolean).join(' ・ ')+'　'+l.preparation!.join('、'))))
+  const needsFactory=priced.some(l=>l.needsFactory)
+  const needsReview=priced.some(l=>l.needsReview)
   const complete = products.length > 0 && products.every(p => active.some(l => l.productId === p.id && saved(l)))
   // 提示に使うのは保存済みの金額。現在の設定や試算で上書きしない。
+  const sendable=complete&&!materials.length&&!needsFactory&&!needsReview
   const review = complete && !dirty && !editing && !lastReturned && !readOnly && !open && !approved && !hasLegacy
   const missing = products.filter(p => !active.some(l => l.productId === p.id))
   const unsold = products.filter(p => active.some(l => l.productId === p.id) &&
@@ -200,6 +209,14 @@ export function PriceOfferPanel({ dealId, products, lines, offers, extras, defau
       detail: '変更は未保存です。保存後に見積を送れます。', fix: { name: '保存欄に移動', target: 'offer-save' },
     }] : []),
   ]
+  if(materials.length)checks.push({label:'製造仕様と図面',done:false,
+    detail:<>{materials[0]}{materials.length>1&&<details><summary>ほかの仕様（{materials.length-1}件）</summary>
+      {materials.slice(1).map(m=><p key={m}>{m}</p>)}</details>}</>,
+    fix:{name:'商品仕様を確認',run:()=>viewStep(1)}})
+  else if(needsReview)checks.push({label:'現在の仕様を顧客と確認',done:false,detail:'承認する仕様と数量を顧客と確認してください。',
+    fix:{name:'顧客確認を開く',run:()=>viewStep(2)}})
+  if(needsFactory)checks.push({label:'発注先と工場単価',done:false,detail:'工場ごとの回答から、発注先と単価を確認してください。',
+    fix:{name:'工場回答を開く',run:()=>viewStep(3)}})
   const nextRound = Math.max(0, ...offers.map(o => o.round)) + 1
 
   const edit = (id: string, patch: Partial<Draft>) => { setError(null); setDraft(d => ({ ...d, [id]: { ...(d[id] || EMPTY), ...patch } })); setDirty(true) }
@@ -390,7 +407,7 @@ export function PriceOfferPanel({ dealId, products, lines, offers, extras, defau
             </div>
           </WorkDetails> : <>
             {!review && <button type="button" id="offer-save" disabled={pending || !dirty} className={dirty ? dark : ghost} onClick={save}>価格を保存する</button>}
-            <button type="button" disabled={pending || dirty || !complete} className={dirty || !complete ? ghost : main} onClick={() => setAsk('send')}>第{nextRound}回お見積を送る</button>
+            <button type="button" disabled={pending || dirty || !sendable} className={dirty || !sendable ? ghost : main} onClick={() => setAsk('send')}>第{nextRound}回お見積を送る</button>
           </>}
         </div>
       )}

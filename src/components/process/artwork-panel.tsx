@@ -61,7 +61,10 @@ export function DocumentUpload({scope,version,refresh}:{scope:DocumentScope;vers
     try{
       const res=await fetch(endpoint,{method:'POST',headers:{'X-BAO-File':'upload'},referrerPolicy:'no-referrer',body:payload})
       const data=await res.json()
-      if(!res.ok){setError(data.error);return}
+      if(!res.ok){
+        if(res.status===409)setKey('') // definite rejection, never reuse its discarded object id
+        setError(data.error);return
+      }
       setSaved(data)
       if(refresh)refresh()
       else router.refresh()
