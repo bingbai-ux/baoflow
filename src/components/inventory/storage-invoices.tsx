@@ -1,5 +1,7 @@
 'use client'
 import {useCallback,useEffect,useRef,useState,useTransition} from 'react'
+import {useSearchParams} from 'next/navigation'
+import Link from 'next/link'
 import {WorkDialog} from '@/components/ui/work-dialog'
 import {listStorageBills,issueStorageInvoice,emailStorageInvoice,type StorageBill,type StorageMailResult} from '@/lib/actions/storage-billing'
 import {storageInvoiceAmounts,validateStorageInvoice,type StorageInvoiceInput} from '@/lib/utils/storage-invoice'
@@ -44,7 +46,8 @@ export function StorageInvoices({clients}:{clients:{id:string;company_name:strin
  let total='—';try{if(fields.every(([k])=>text[k]!==''&&Number(text[k])>=0))total=storageInvoiceAmounts(input).total.toLocaleString('ja-JP')}catch{/* incomplete input remains uncalculated */}
  const missing=!clientId?'クライアントを選択してください':fields.some(([k])=>text[k]==='')?'請求対象量・単価・税率を入力してください':validateStorageInvoice({...input,confirmed:true})
  const blocked=!recovery.ready?'前回の保存結果を確認しています…':recovery.recovered?'保存済みの請求書を確認してください':missing||(!confirmed?'対象量・料金・期間・宛先・振込先を確認してチェックしてください':null)
- const visible=bills.filter(b=>matchesSearch(search,[b.billing_month,b.snapshot?.document_number,b.snapshot?.client.name,clients.find(c=>c.id===b.client_id)?.company_name]))
+ const documentId=useSearchParams().get('invoice')
+ const visible=bills.filter(b=>(!documentId||b.invoice_document_id===documentId)&&matchesSearch(documentId?'':search,[b.billing_month,b.snapshot?.document_number,b.snapshot?.client.name,clients.find(c=>c.id===b.client_id)?.company_name]))
  const send=async()=>{
   if(active.current||pending||!mailReady||!sendBill||loading||error)return
   const bill=bills.find(b=>b.id===sendBill.id)
@@ -99,8 +102,9 @@ export function StorageInvoices({clients}:{clients:{id:string;company_name:strin
   </div>}
   <h3 className="text-[14px] font-bold pt-3">発行済みの保管請求</h3>
   {!mailReady&&<p className="text-[12px] text-[#84787D]">メール送信の設定が未完了です。PDFを共有するか、管理者に送信設定を依頼してください。</p>}
-  {loading?<p role="status" className="text-[12px]">請求履歴を読み込んでいます…</p>:error?<button type="button" className={button} onClick={()=>void refresh()}>履歴を再読込</button>:bills.length===0?<p className="text-[12px] text-[#84787D]">発行済みの請求書はありません。上の確定内容を入力して発行してください。</p>:<SearchField label="請求先・請求月・帳票番号で検索" value={search} onChange={value=>{setShown(50);setSearch(value)}} count={visible.length}/>}
-  {!loading&&!error&&bills.length>0&&visible.length===0&&<p className="text-[12px]">一致する請求書がありません。検索を解除してください。</p>}
+  {loading?<p role="status" className="text-[12px]">請求履歴を読み込んでいます…</p>:error?<button type="button" className={button} onClick={()=>void refresh()}>履歴を再読込</button>:documentId?<div className="flex flex-wrap items-center gap-3 text-[13px]"><b>照合する保管料請求書</b>
+   <Link className="inline-flex items-center min-h-11 underline" href="/inventory?tab=fees" onClick={()=>setSearch('')}>すべての請求書に戻る</Link></div>:bills.length===0?<p className="text-[12px] text-[#84787D]">発行済みの請求書はありません。上の確定内容を入力して発行してください。</p>:<SearchField label="請求先・請求月・帳票番号で検索" value={search} onChange={value=>{setShown(50);setSearch(value)}} count={visible.length}/>}
+  {!loading&&!error&&(bills.length>0||documentId)&&visible.length===0&&<p className="text-[12px]">{documentId?'該当する請求書を確認できません。元の記録を確認してください。':'一致する請求書がありません。検索を解除してください。'}</p>}
   <div role="list" aria-label="保管請求履歴" className="space-y-2">{visible.slice(0,shown).map(b=><div role="listitem" aria-label={b.snapshot?.document_number||`${b.billing_month}の旧請求`} key={b.id} className="rounded-[16px] border border-[#E2E1DA] bg-white p-3 flex flex-wrap items-center gap-3 text-[12px]">
    <span>{b.snapshot?.client.name||clients.find(c=>c.id===b.client_id)?.company_name||'旧請求'} / {b.billing_month} / ¥{Number(b.total_amount).toLocaleString('ja-JP')}</span>
    <span>{loading?'送付履歴を確認中…':error?'送付履歴が未確認のため送信停止':!b.invoice_document_id?'発行記録を確認':b.email_status?({accepted:'メールサービス受理済み・到達は未確認',attempting:'送信処理中または結果未確認・再送停止',unknown:'送信結果不明・再送停止',rejected:'送信拒否・再送停止'}[b.email_status]):review(b)?'送信履歴の確認待ち・再送停止':'未送信'}</span>

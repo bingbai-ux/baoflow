@@ -60,3 +60,15 @@
   .report { padding-top: 10px; }
   .panel { padding: 14px; }
 }
+
+.reviewFilters { display:flex; flex-wrap:wrap; gap:8px; }
+.reviewFilters a { gap:8px; padding-inline:14px; border:var(--rule); border-radius:12px; color:var(--ink); }
+.reviewFilters a[aria-current] { background:var(--ink); color:var(--surface,#fff); }
+.deliveryRows { margin:0; padding:0; list-style:none; }
+.reviewItem { display:grid; grid-template-columns:6em minmax(0,1fr) minmax(180px,.7fr) auto; gap:12px;
+  align-items:center; padding:14px 0; border-block-start:var(--rule); }
+@media (max-width:820px) {
+  .reviewItem { grid-template-columns:minmax(0,1fr) auto; gap:2px 8px; }
+  .reviewItem > strong, .reviewItem > div:nth-child(2) { grid-column:1/-1; }
+  .reviewItem > a { justify-self:end; }
+}

@@ -16,7 +16,10 @@ export default async function OperationsPage({searchParams}:{searchParams:Promis
     <div className={styles.stack}>
       <div className={styles.row}>
         <h1>運用実績</h1>
-        <Link href="/analytics">売上分析へ →</Link>
+        <div className={styles.row}>
+          <Link href="/analytics/operations/delivery" prefetch={false}>送付結果を確認</Link>
+          <Link href="/analytics">売上分析へ →</Link>
+        </div>
       </div>
       <p>運営の作業と相手の回答待ちを分けて確認します。案件の「関連記録・履歴と書類」から記録を追加できます。</p>
       <form className={styles.filters} action="/analytics/operations" method="get">
