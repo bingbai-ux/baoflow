@@ -9,6 +9,7 @@ import { readPages } from '@/lib/supabase/read-pages'
 import { revalidatePath } from 'next/cache'
 import { createClient } from '@/lib/supabase/server'
 import { inventoryRpcError, isInventoryInteger } from '@/lib/utils/inventory-validation'
+import { writeItemImage } from '@/lib/process/item-image'
 import { requireSalesAccess } from './deal-access'
 
 export interface InventoryItemRow {
@@ -157,57 +158,18 @@ export async function recordInventoryTransaction(input: {
   return { success: true }
 }
 
-/** Sprint 13: 商品写真アップロード (deal-images バケットを流用、公開URL) */
 export async function uploadInventoryItemPhoto(
-  itemId: string,
-  formData: FormData
-): Promise<{ success: boolean; error?: string; url?: string }> {
-  const supabase = await createClient()
-  const denied = await requireSalesAccess(supabase)
-  if (denied) return { success: false, error: denied }
-  const {
-    data: { user },
-  } = await supabase.auth.getUser()
-  if (!user) return { success: false, error: 'ログインしてください' }
-
-  const file = formData.get('file') as File | null
-  if (!file || file.size === 0) return { success: false, error: 'ファイルを選択してください' }
-  if (!['image/png','image/jpeg','image/gif','image/webp'].includes(file.type))
-    return { success: false, error: '画像ファイルを選択してください' }
-  if (file.size > 10 * 1024 * 1024)
-    return { success: false, error: '10MB以下の画像にしてください' }
-
-  const {data:item,error:itemError}=await supabase.from('inventory_items').select('deal_id').eq('id',itemId).single()
-  if(itemError||!item?.deal_id)return {success:false,error:'写真の保存には根拠のある案件への紐付けが必要です'}
-  const {data:deal,error:dealError}=await supabase.from('deals').select('id').eq('id',item.deal_id).is('archived_at',null).maybeSingle()
-  if(dealError||!deal)return {success:false,error:'有効な案件を確認できません'}
-  const ext=({'image/png':'png','image/jpeg':'jpg','image/gif':'gif','image/webp':'webp'} as Record<string,string>)[file.type]
-  const path = `${deal.id}/inventory/${itemId}/${crypto.randomUUID()}.${ext}`
-  const { error: upErr } = await supabase.storage.from('deal-images').upload(path, file, {
-    contentType: file.type,
-    upsert: false,
-  })
-  if (upErr) return { success: false, error: upErr.message }
-
-  const {
-    data: { publicUrl },
-  } = supabase.storage.from('deal-images').getPublicUrl(path)
-
-  const { error } = await supabase
-    .from('inventory_items')
-    .update({ thumbnail_url: publicUrl })
-    .eq('id', itemId)
-    .select('id')
-    .single()
-  if (error) {
-    const cleanup=await supabase.storage.from('deal-images').remove([path])
-    return { success: false, error: cleanup.error?'写真履歴の保存とアップロード取消に失敗しました。担当者へ確認してください':'写真履歴を保存できなかったためアップロードを取り消しました' }
-  }
-
+  itemId:string,formData:FormData
+):Promise<{success:boolean;error?:string;url?:string}> {
+  const previous=formData.get('previous')
+  if(previous!==null&&typeof previous!=='string')return {success:false,error:'現在の写真を確認してください。'}
+  const result=await writeItemImage(await createClient(),'inventory',itemId,formData.get('file') as File,
+    previous===null?undefined:previous||null)
+  if(!result.url)return {success:false,error:result.error||'写真の保存結果を確認できません。'}
   revalidatePath('/inventory')
   revalidatePath('/portal')
   revalidatePath('/logistics')
-  return { success: true, url: publicUrl }
+  return {success:true,url:result.url}
 }
 
 /** Sprint 13: クライアント別の保管料単価 (円/CTN・月) を clients.storage_rate_config に保存 */

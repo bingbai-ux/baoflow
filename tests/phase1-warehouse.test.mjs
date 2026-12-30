@@ -163,3 +163,58 @@ test('warehouse · receive and ship keep verified ledger quantities; no cross-cl
   await assert.rejects(q(db,'insert into shipment_request_items(request_id,item_id,quantity) values($1,$2,2)',[created[0].id,otherProduct]))
   await q(db,'insert into shipment_request_items(request_id,item_id,quantity) values($1,$2,2)',[created[0].id,product])
 })
+
+test('pictures · scope is the actual customer, item, current version and private bucket, including after access is withdrawn',async t=>{
+  const db=await secured(t)
+  const deal=uuid(),version=uuid()+'_'+'a'.repeat(64),second=uuid()+'_'+'b'.repeat(64)
+  const path=[deal,'inventory',product,client,version].join('/')
+  const photo='/api/item-images/inventory/'+product+'/'+version
+  const thumbnail='/api/item-images/product/'+product+'/'+version
+  const internal=[deal,'product',product,'_',version].join('/')
+  await db.exec(`create schema storage;
+    create table storage.buckets(id text primary key,name text,public boolean,file_size_limit bigint,allowed_mime_types text[]);
+    create table storage.objects(bucket_id text,name text,owner_id text,created_at timestamptz default now(),primary key(bucket_id,name));
+    grant usage on schema storage to anon,authenticated;
+    grant all on storage.objects to anon,authenticated;
+    alter table storage.objects enable row level security;
+    create policy historical on storage.objects for all using(true) with check(true);
+    alter table deals add column archived_at timestamptz;
+    alter table deal_products add column thumbnail_url text;
+    insert into deals(id,client_id) values('${deal}','${client}');
+    insert into deal_products(id,deal_id) values('${product}','${deal}');
+    update inventory_items set deal_id='${deal}' where id='${product}';`)
+  await db.exec(await migration('20261230111000_phase1_item_images'))
+  await login(db,admin)
+  const key=await grant(db)
+  const objects=async()=>q(db,"select name from storage.objects where bucket_id='bao-item-images'")
+  const put=(key)=>q(db,"insert into storage.objects(bucket_id,name,owner_id) values('bao-item-images',$1,auth.uid()::text)",[key])
+  await login(db,sales)
+  await put(path)
+  await put(internal)
+  assert.equal((await objects()).length,2)
+  await assert.rejects(put(path.replace(client,other)))
+  await login(db,customer)
+  assert.deepEqual(await objects(),[])
+  await login(db,sales)
+  await q(db,'update inventory_items set thumbnail_url=$1 where id=$2',[photo,product])
+  await q(db,'update deal_products set thumbnail_url=$1 where id=$2',[thumbnail,product])
+  assert.deepEqual(await q(db,'delete from storage.objects returning name'),[])
+  await db.exec('reset role; set role anon;')
+  assert.deepEqual(await objects(),[])
+  for(const user of [operator,customer,driver,unassigned,peer]){
+    await login(db,user)
+    assert.deepEqual(await objects(),[customer,operator].includes(user)?[{name:path}]:[])
+    await assert.rejects(put(path.replace(version,second)))
+    assert.deepEqual(await q(db,'delete from storage.objects returning name'),[])
+    assert.deepEqual(await q(db,'update storage.objects set name=$1 returning name',['changed']),[])
+  }
+  await login(db,admin)
+  await grant(db,{...command,previous:key,decision:'revoke',through:null})
+  await login(db,operator)
+  assert.deepEqual(await objects(),[])
+  await login(db,sales)
+  await put(path.replace(version,second))
+  await q(db,'update inventory_items set thumbnail_url=$1 where id=$2',[photo.replace(version,second),product])
+  await login(db,customer)
+  assert.deepEqual(await objects(),[{name:path.replace(version,second)}])
+})

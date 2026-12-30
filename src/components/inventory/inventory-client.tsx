@@ -247,6 +247,7 @@ function PhotoUpload({ item }: { item: InventoryItemRow }) {
     if (!file) return
     const fd = new FormData()
     fd.append('file', file)
+    fd.append('previous',item.thumbnail_url||'')
     startUpload(async () => {
       const r = await uploadInventoryItemPhoto(item.id, fd)
       if (r.success) {

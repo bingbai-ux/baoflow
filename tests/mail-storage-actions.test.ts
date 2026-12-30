@@ -20,7 +20,7 @@ function harness(role='sales'){
   rfq_requests:[{id:'rfq',rfq_number:'RFQ-TEST',status:'open',request_message:'<b>Customer message</b>',response_deadline:null}],
   external_forms:[{id:'form',form_type:'rfq_response',related_id:'invitation',token:'synthetic-only-token',status:'pending',cancelled_at:null,expires_at:'2100-01-01T00:00:00Z'}],
   factories:[{id:'factory',factory_name:'<script>Factory</script>',contact_email:'factory@example.test'}],
-  inventory_items:[{id:'item',deal_id:'deal',thumbnail_url:'old.png'}],
+  inventory_items:[{id:'item',deal_id:'deal',client_id:'buyer',thumbnail_url:'old.png'}],
   storage_billing:[{id:'bill',invoice_document_id:'storage-doc',snapshot:{document_number:'STI-TEST',total:4510,input:{recipient:'client@example.test',month:'2026-08',due_date:'2026-09-30'}}}],
  } as Record<string,Array<Record<string,unknown>>>}
  const privatePath=staffDeal+'/work/44444444-4444-4444-8444-444444444444'
@@ -30,9 +30,9 @@ function harness(role='sales'){
    calls.push({kind:'download',value:path})
    return {data:state.dbFailures.has('corrupt_file')?attachment().slice(1):bytes,error:null}
   },
-  upload:async(path:string,file:Blob)=>{calls.push({kind:'upload',value:path});if(!state.uploadFailure&&path===privatePath)bytes=file;return {error:state.uploadFailure?{message:'synthetic upload failure'}:null}},
+  upload:async(path:string,file:Blob)=>{calls.push({kind:'upload',value:path});if(!state.uploadFailure&&(path===privatePath||path.includes('/inventory/')||path.includes('/product/')))bytes=file;return {error:state.uploadFailure?{message:'synthetic upload failure'}:null}},
   getPublicUrl:(path:string)=>({data:{publicUrl:`https://storage.example.test/storage/v1/object/public/deal-images/${path}`}}),
-  remove:async(paths:string[])=>{calls.push({kind:'remove',value:structuredClone(paths)});return {error:state.cleanupFailure?{message:'synthetic cleanup failure'}:null}},
+  remove:async(paths:string[])=>{calls.push({kind:'remove',value:structuredClone(paths)});return {data:state.cleanupFailure?null:paths.map(name=>({name})),error:state.cleanupFailure?{message:'synthetic cleanup failure'}:null}},
  }
  const receipts=new Map<string, {status:string;attemptId:string}>()
  const client={rpc:async(name:string,args:Record<string,any>)=>{
@@ -60,7 +60,7 @@ function harness(role='sales'){
   let operation='read';let payload:Record<string,unknown>={};const filters:Array<[string,unknown]>=[];let limit=Infinity
   const resolve=(single=false)=>{
    calls.push({kind:`${operation}:${table}`})
-   if(state.dbFailures.has(`${operation}:${table}`))return {data:null,error:{message:'synthetic DB failure'}}
+   if(state.dbFailures.has(`${operation}:${table}`))return {data:null,error:{code:'42501',message:'synthetic DB failure'}}
    if(table==='profiles')return {data:{role:state.role},error:null}
    let rows=(state.rows[table]||[]).filter(row=>filters.every(([key,value])=>row[key]===value)).slice(0,limit)
    if(operation==='update')rows.forEach(row=>Object.assign(row,payload))
@@ -80,6 +80,8 @@ function harness(role='sales'){
    if(id==='@/lib/supabase/server')return {createClient:async()=>client}
    if(id==='@/lib/supabase/read-pages')return load('lib/supabase/read-pages.ts')
    if(id==='next/cache')return {revalidatePath:(path:string)=>calls.push({kind:'revalidate',value:path})}
+   if(id==='@/lib/process/item-image')return load('lib/process/item-image.ts')
+   if(id==='@/lib/process/file-preview')return load('lib/process/file-preview.ts')
    if(id==='@/lib/process/staff-file-server')return load('lib/process/staff-file-server.ts')
    if(id==='@/lib/actions/deal-access')return load('lib/actions/deal-access.ts')
    if(id==='./deal-access')return load('lib/actions/deal-access.ts')
@@ -103,7 +105,7 @@ function harness(role='sales'){
  }
  return {state,calls,env,designs:load('lib/actions/designs.ts'),thumbnails:load('lib/actions/product-thumbnail.ts'),rfq:load('lib/actions/rfq.ts'),rfqV2:load('lib/actions/rfq-v2.ts'),billing:load('lib/actions/storage-billing.ts'),inventory:load('lib/actions/inventory.ts')}
 }
-const image=()=>new File(['synthetic image'],'photo.png',{type:'image/png'})
+const image=()=>new File([Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jhJkAAAAASUVORK5CYII=','base64')],'photo.png',{type:'image/png'})
 const attachment=()=>new File(['synthetic PDF'],'design.pdf',{type:'application/pdf'})
 
 test('v2 email preview performs no send/reservation; changed address invalidates confirmation before external I/O',async()=>{
@@ -166,12 +168,12 @@ for(const condition of ['closed','expired','mismatch','cancelled'])test(`RFQ ${c
 for(const action of ['design','thumbnail'])test(`${action} upload failure makes no DB record and preserves old file`,async()=>{
  const h=harness();h.state.uploadFailure=true
  const result=action==='design'?await h.designs.uploadDesignImage(staffDeal,attachment()):await h.thumbnails.uploadProductThumbnail('product',image())
- assert.match(result.error,action==='design'?/保存できません/:/Storage/);assert.equal(h.calls.filter(c=>c.kind.startsWith('insert:')||c.kind.startsWith('update:')).length,0);assert.equal(h.calls.filter(c=>c.kind==='remove').length,0)
+ assert.match(result.error,action==='design'?/保存できません/:/非公開/);assert.equal(h.calls.filter(c=>c.kind.startsWith('insert:')||c.kind.startsWith('update:')).length,0);assert.equal(h.calls.filter(c=>c.kind==='remove').length,0)
 })
 test('thumbnail DB registration failure removes only the newly uploaded thumbnail',async()=>{
  const h=harness();h.state.dbFailures.add('update:deal_products')
  const result=await h.thumbnails.uploadProductThumbnail('product',image())
- assert.match(result.error,/synthetic DB failure/)
+ assert.match(result.error,/登録に失敗/)
  const path=h.calls.find(c=>c.kind==='upload')!.value
  assert.deepEqual(h.calls.filter(c=>c.kind==='remove').map(c=>c.value),[[path]])
  assert.match(String(h.state.rows.deal_products[0].thumbnail_url),/old\.png$/)
@@ -196,9 +198,10 @@ test('failed thumbnail cleanup is surfaced and failed DB deletion never removes 
   assert.equal(result.success,false);assert.equal(x.calls.filter(c=>c.kind==='remove').length,0)
  }
 })
-test('thumbnail clear writes DB before removing its owned bucket blob; foreign bucket URLs are not deleted',async()=>{
+test('thumbnail clear detaches only the displayed version; legacy and foreign bucket objects remain untouched',async()=>{
  const h=harness();assert.equal((await h.thumbnails.clearProductThumbnail('product')).success,true)
- assert.ok(h.calls.findIndex(c=>c.kind==='update:deal_products')<h.calls.findIndex(c=>c.kind==='remove'))
+ assert.equal(h.state.rows.deal_products[0].thumbnail_url,null)
+ assert.equal(h.calls.filter(c=>c.kind==='remove').length,0)
  const foreign=harness();foreign.state.rows.deal_products[0].thumbnail_url='https://storage.example.test/storage/v1/object/public/other-bucket/deal/old.png'
  assert.equal((await foreign.thumbnails.clearProductThumbnail('product')).success,true);assert.equal(foreign.calls.filter(c=>c.kind==='remove').length,0)
 })
@@ -262,7 +265,42 @@ test('inventory photo uses a real deal path and preserves old image on DB failur
  const h=harness();h.state.dbFailures.add('update:inventory_items')
  const form=new FormData();form.set('file',image())
  assert.match((await h.inventory.uploadInventoryItemPhoto('item',form)).error,/取り消しました/)
- const path=h.calls.find(c=>c.kind==='upload')!.value;assert.match(String(path),/^deal\/inventory\/item\/[a-f0-9-]+\.png$/)
+ const path=h.calls.find(c=>c.kind==='upload')!.value;assert.match(String(path),/^deal\/inventory\/item\/buyer\/[a-f0-9-]{36}_[0-9a-f]{64}$/)
  assert.deepEqual(h.calls.filter(c=>c.kind==='remove').map(c=>c.value),[[path]])
  assert.equal(h.state.rows.inventory_items[0].thumbnail_url,'old.png')
+})
+
+test('new inventory and product images use the latest item-bound route, never a public bucket URL',async()=>{
+ const h=harness()
+ const loaded=await h.thumbnails.uploadProductThumbnail('product',image())
+ assert.equal(loaded.error,null)
+ assert.match(loaded.url,/^\/api\/item-images\/product\/product\/[a-f0-9-]{36}_[a-f0-9]{64}$/)
+ const latest=await h.thumbnails.uploadProductThumbnail('product',image(),loaded.url)
+ assert.equal(latest.error,null)
+ assert.notEqual(latest.url,loaded.url)
+ assert.ok((await h.thumbnails.clearProductThumbnail('product',loaded.url)).error)
+ assert.ok((await h.thumbnails.uploadProductThumbnail('product',image(),loaded.url)).error)
+ assert.equal(h.state.rows.deal_products[0].thumbnail_url,latest.url)
+ const form=new FormData()
+ form.set('file',image())
+ form.set('previous','old.png')
+ const saved=await h.inventory.uploadInventoryItemPhoto('item',form)
+ assert.equal(saved.success,true)
+ assert.match(saved.url,/^\/api\/item-images\/inventory\/item\/[a-f0-9-]{36}_[a-f0-9]{64}$/)
+ assert.equal((await h.inventory.uploadInventoryItemPhoto('item',form)).success,false)
+ assert.equal(h.state.rows.inventory_items[0].thumbnail_url,saved.url)
+ assert.equal(h.calls.filter(c=>c.kind==='remove').length,0)
+ assert.equal(h.calls.filter(c=>c.kind==='upload').length,3)
+})
+test('photo readback mismatch or a forged type never replaces a reference',async()=>{
+ const h=harness()
+ const html=new File(['<html>not a photo</html>'],'forged.png',{type:'image/png'})
+ assert.ok((await h.thumbnails.uploadProductThumbnail('product',html)).error)
+ assert.equal(h.calls.filter(c=>c.kind==='upload').length,0)
+ h.state.dbFailures.add('corrupt_file')
+ const input=new FormData();input.set('file',image())
+ assert.equal((await h.inventory.uploadInventoryItemPhoto('item',input)).success,false)
+ assert.equal(h.state.rows.inventory_items[0].thumbnail_url,'old.png')
+ assert.equal(h.calls.filter(c=>c.kind==='remove').length,1)
+ assert.equal(h.calls.filter(c=>c.kind==='update:inventory_items').length,0)
 })
