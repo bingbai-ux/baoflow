@@ -12,8 +12,10 @@ const cli=resolve('node_modules/next/dist/bin/next')
 const matrix='.case-matrix-row:not(.case-matrix-head)'
 const ready='form.case-tools input[type=search]:enabled'
 const rows=async(page,n)=>{
-  await page.waitForFunction(({matrix,n})=>document.querySelectorAll(matrix).length===n,{matrix,n})
-  await page.locator(ready).waitFor()
+  // Sample readiness on each frame. A locator's retry intervals would add
+  // 100/500 ms plateaus to the render time we are trying to measure.
+  await page.waitForFunction(({matrix,ready,n})=>document.querySelectorAll(matrix).length===n&&
+    !!document.querySelector(ready),{matrix,ready,n})
 }
 const frame=page=>page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done(performance.now())))))
 const cookie=session=>({name:'sb-127-auth-token',value:'base64-'+Buffer.from(JSON.stringify(session)).toString('base64url'),
@@ -27,7 +29,8 @@ async function benchmark({page,cohort,events,round,report,full}){
   for(const cycle of ['first','reload']){
     const r=await (cycle==='first'?page.goto(origin+'/deals',{waitUntil:'commit'}):page.reload({waitUntil:'commit'}))
     assert.equal(r?.status(),200)
-    const at=events.length
+    await page.waitForFunction(matrix=>document.querySelector(matrix)?.getBoundingClientRect().height>0,matrix)
+    const visible=await frame(page)
     await rows(page,100)
     const usable=await frame(page)
     const perf=await page.evaluate(async()=>{
@@ -39,7 +42,7 @@ async function benchmark({page,cohort,events,round,report,full}){
     })
     assert.ok(perf.width<=1,'Layout extends outside viewport')
     if(await page.locator('main [role=alert]').count())throw Error('Case list reported an error')
-    byKind[cycle]={usable,ttfb:perf.ttfb,html:perf.html,kb:perf.transferred/1024,resources:perf.resources,font:perf.font,afterHeaders:events.length-at}
+    byKind[cycle]={usable,visible,ttfb:perf.ttfb,html:perf.html,kb:perf.transferred/1024,resources:perf.resources,font:perf.font}
   }
   const calls=events.slice(begin)
   if(calls.some(c=>c.status>=400||!c.status))throw Error('REST failure during list measurement')
@@ -67,7 +70,7 @@ async function benchmark({page,cohort,events,round,report,full}){
   const see=page.locator('[data-col=preview] button').first()
   t=await frame(page)
   await see.press('Enter')
-  await page.locator('dialog[aria-label="案件の概要"]').waitFor()
+  await page.waitForFunction(()=>document.querySelector('dialog[aria-label="案件の概要"]')?.open)
   const preview=(await frame(page))-t
   await page.keyboard.press('Escape')
   await page.locator('dialog[aria-label="案件の概要"]').waitFor({state:'hidden'})
@@ -84,10 +87,16 @@ async function benchmark({page,cohort,events,round,report,full}){
     if(!action?.startsWith('/deals/'))throw Error('Missing next action')
     const beforeAction=performance.now()
     await item.press('Enter')
-    await page.locator('#case-step-work').waitFor()
+    await page.waitForFunction(()=>document.querySelector('#case-step-work')?.getBoundingClientRect().height>0)
     assert.equal(new URL(page.url()).pathname,new URL(action,origin).pathname)
     await frame(page)
     byKind.actions.detail=performance.now()-beforeAction
+    // Real entry point (with inventory and history reads); warm assets.
+    const homeResponse=await page.goto(origin+'/',{waitUntil:'commit'})
+    assert.equal(homeResponse?.status(),200)
+    await rows(page,100)
+    byKind.actions.home=await frame(page)
+    if(await page.locator('main [role=alert]').count())throw Error('Home reported a data error')
   }
   return byKind
 }

@@ -47,7 +47,7 @@ try{
   }
   async function ok(p){
     const {data,error}=await p
-    if(error)throw Error('Local fixture error '+(error.code||error.name))
+    if(error)throw Error('Local fixture error '+(error.code||error.name)+' '+(String(error.message).match(/^HANDOFF_[A-Z_]+/)?.[0]||''))
     return data
   }
   async function actor(role,extra={}){
@@ -121,7 +121,7 @@ try{
   report('commit',{ms:percentiles(writeTimes),retried:rounds,duplicates:0})
   if(screens){
     const {measureBrowser}=await import('./measure-phase1-browser.mjs')
-    await measureBrowser({env,staff,buyer,actor,cases,rounds,report,percentiles})
+    await measureBrowser({env,staff,buyer,actor,rounds,report,percentiles})
   }
 }finally{
   stack.close()
