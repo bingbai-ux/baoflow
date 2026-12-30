@@ -1,5 +1,5 @@
 // #9: a real, disposable local stack and an authenticated synthetic workload.
-// #11 owns mock traffic / concurrency. No remote host, CLI key or database input.
+// #11 owns mock traffic and its candidate queue. No target or credential arguments are accepted.
 import assert from 'node:assert/strict'
 import {execFileSync,spawnSync} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
@@ -11,10 +11,13 @@ import {inspectStack} from './run-local-supabase-e2e.mjs'
 import {checkedTarget} from './local-supabase-target.cjs'
 
 const flags=process.argv.slice(2)
-if(flags[0]!=='--isolated'||flags.slice(1).some(x=>!['--database-only','--smoke'].includes(x))){
-  throw Error('Use --isolated [--database-only] [--smoke]. No target arguments are allowed.')
+if(flags[0]!=='--isolated'||flags.slice(1).some(x=>!['--database-only','--smoke','--session-load','--job-recovery'].includes(x))){
+  throw Error('Use --isolated [--database-only] [--smoke] [--session-load | --job-recovery]. No target arguments are allowed.')
 }
 const screens=!flags.includes('--database-only')
+const sessions=flags.includes('--session-load'),jobs=flags.includes('--job-recovery')
+if((sessions||jobs)&&(screens||sessions&&jobs))throw Error('Run each DB workload independently using --database-only')
+if(jobs&&!existsSync('scripts/perf/jobs/candidate.sql'))throw Error('The recovery test requires the isolated #11 integration checkout')
 const rounds=flags.includes('--smoke')?2:10
 const sha=execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim()
 if(screens&&(['.next','.env','.env.local','.env.production','.env.production.local'].some(f=>existsSync(f))||
@@ -160,6 +163,14 @@ try{
     assert.ok(!JSON.stringify(metrics).includes('INTERNAL-'))
   }
   report('operations',{ms:percentiles(reports),work:100,messages:400,denied:2})
+  if(sessions){
+    const {measureSessions}=await import('./measure-phase1-sessions.mjs')
+    await measureSessions({env,actor,cases,smoke:rounds===2,report,percentiles,sql})
+  }
+  if(jobs){
+    const {verifyJobs}=await import('./verify-phase1-jobs.mjs')
+    await verifyJobs({env,sql,report,workdir:stack.workdir,staff,buyer,cases,ok})
+  }
   if(screens){
     const {measureBrowser}=await import('./measure-phase1-browser.mjs')
     await measureBrowser({env,staff,buyer,actor,rounds,report,percentiles})
