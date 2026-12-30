@@ -10,6 +10,43 @@ export async function measureQueries({env,staff,buyer,sql,ok,report,rounds,perce
   const projection=readFileSync('src/lib/process/cases.ts','utf8').split('const projection = '+String.fromCharCode(96))[1]?.split(String.fromCharCode(96))[0]
   assert.ok(projection?.includes('deal_quotes(')&&projection.includes('sales_user:profiles'))
   assert.match(staff.id,/^[a-f0-9-]{36}$/)
+  // Count nested reads on the disposable server, with the real caller
+  // role. Never persist plans, user inputs, selected data or credentials.
+  const targets=sql("select string_agg(id::text,',' order by deal_code,id) from public.deals").split(',')
+  assert.equal(targets.length,100)
+  assert.ok(targets.every(value=>/^[a-f0-9-]{36}$/.test(value)))
+  const work=(audience,id,entry,limit,expected)=>{
+    assert.match(id,/^[a-f0-9-]{36}$/)
+    assert.ok(['phase1_handoff_summaries','phase1_customer_dates'].includes(entry))
+    assert.ok([1,100].includes(limit)&&[2,10].includes(rounds))
+    const totals=JSON.parse(sql(`begin read only;
+      set local track_functions='all';
+      set local role authenticated;
+      set local request.jwt.claims='{"role":"authenticated","sub":"${id}"}';
+      do $$
+      declare ids uuid[]; found_rows integer; payload jsonb; baseline jsonb;
+      begin
+        ids:=array['${targets.slice(0,limit).join("','")}']::uuid[];
+        for round in 1..${rounds} loop
+          payload:=public.${entry}(ids);
+          select count(*) into found_rows from jsonb_object_keys(payload);
+          if found_rows<>${expected} or (baseline is not null and payload is distinct from baseline)
+            then raise exception 'Summary contents changed'; end if;
+          baseline:=payload;
+        end loop;
+      end $$;
+      reset role;
+      select coalesce(json_agg(json_build_object(
+        'fn',funcname,'calls',calls,'ms',round(total_time::numeric,2),'ownMs',round(self_time::numeric,2)
+      ) order by total_time desc),'[]') from pg_stat_xact_user_functions
+        where schemaname='bao_handoffs' and calls>0;
+      rollback;`))
+    assert.ok(totals.some(f=>f.calls===rounds&&['summaries','customer_summaries'].includes(f.fn)))
+    report('summaryProfile',{audience,limit,rounds,totals})
+  }
+  work('staff',staff.id,'phase1_handoff_summaries',1,1)
+  work('staff',staff.id,'phase1_handoff_summaries',100,100)
+  work('customer',buyer.id,'phase1_customer_dates',100,5)
   const plan=stmt=>{
     const [result]=JSON.parse(sql(`begin read only;
       set local role authenticated;
