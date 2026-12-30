@@ -311,13 +311,30 @@ test('handoffs SQL · authorization, immutable versions, obligations, per-plan e
       const api = (id:string, input:object) => db.query('select public.phase1_handoff_apply($1,$2,$3)',[second,id,JSON.stringify(input)])
       const portal = async (cursor:string|null=null) => (await db.query<{d:HandoffDetails}>(
         "select public.phase1_handoff_details($1,'customer',$2) d",[second,cursor])).rows[0].d
+      const initialForecast=uuid(), updatedForecast=uuid()
+      await api(initialForecast,{...proposal,kind:'forecast',day:day(6)})
+      await api(updatedForecast,{...proposal,kind:'forecast',dateId:initialForecast,day:day(8),reason:'新しい到着枠',from:day(7)})
+      await setup(`update bao_handoffs.notices set status='unknown' where source_id='${updatedForecast}' and party='client'`)
+      await actor(staff)
+      previous=updatedForecast
       for (let i=0;i<22;i++) {
         const id=uuid()
         await api(id,{...proposal,dateId:previous,reason:'日程 '+i})
         previous=id
       }
+      const admin=(await db.query<{d:HandoffDetails}>(
+        "select public.phase1_handoff_details($1,'staff') d",[second])).rows[0].d
+      assert.equal(admin.notices.length,20)
+      assert.equal(admin.notices.some(n=>n.status==='unknown'),false)
+      assert.deepEqual(admin.unresolvedParties,['client'])
+      assert.equal(admin.proposalNotice,'draft')
       await actor(customer)
       const first=await portal()
+      assert.equal(first.publication?.reason,'新しい到着枠')
+      assert.equal(first.publication?.day,day(8))
+      assert.equal(first.publication?.beforeOn,day(6))
+      assert.equal(first.dates.some(e=>e.kind==='forecast'),false)
+      assert.doesNotMatch(JSON.stringify(first),/unresolvedParties|proposalNotice|Private note|evidence/)
       assert.equal(first.dates.length,20)
       assert.equal(first.moreDates,true)
       const last=await portal(first.dates[19].id)

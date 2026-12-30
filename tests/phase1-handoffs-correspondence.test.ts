@@ -43,6 +43,10 @@ const check=(c:Correspondence=source,t:Task=task)=>{
 test('contact review · an explicit ordered PO determines a factory, never list position or inbound prose',()=>{
   const r=reviewRequests(dealId,details,source)[0]
   const result=check()
+  const earlierUnknown={...details,unresolvedParties:['factory' as const]}
+  const blocked=contactCheck(dealId,earlierUnknown,source,reviewRequests(dealId,earlierUnknown,source)[0],now)
+  assert.equal(blocked.template,null)
+  assert.match(blocked.stop,/送信結果が不明/)
   assert.deepEqual(result.target,{name:'Factory B',address:'b@example.test',basis:'正式発注 PO-002'})
   assert.equal(result.template,'remind')
   assert.equal(reviewedWording(r,result,null,now),null)

@@ -186,6 +186,8 @@ test('handoffs · date version, identity, partial retry, parallel work and custo
   await panel.locator(':scope > summary').press('Enter')
   const answer = panel.getByRole('button',{name:'納品日に合意する'})
   await expect(answer).toBeVisible({timeout:20000})
+  await expect(panel).toContainText('前回の最終日より3日遅い')
+  await page.screenshot({path:testInfo.outputPath('customer-new-date.png'),animations:'disabled'})
   expect(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth+1)).toBe(true)
   await expect(panel).not.toContainText('INTERNAL-')
   await expect(panel.getByText(/対応の優先条件/)).toHaveCount(0)

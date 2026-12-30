@@ -32,7 +32,9 @@ function Dates({ d, now, open, more, busy }: {
   const latest = d.dates[0]
   const answer = canAnswer(d, now)
   const comparison = compareDay(s.actualOn || s.etaOn, s.agreedOn || s.desiredOn, s.agreedOn ? '合意日' : '希望日')
-  const forecast = d.dates.find(e => e.kind === 'forecast')
+  const forecast = d.publication ?? d.dates.find(e => e.kind === 'forecast' && e.day === s.etaOn)
+  const before = d.publication?.beforeOn
+  const shifted = before && (before !== s.etaOn || d.publication?.beforeFrom !== s.etaFrom)
   const variance = staff && s.actualOn ? receiptVariance(s) : null
   return <>
     <section aria-label="納期の確認" className="space-y-2 text-[14px]">
@@ -44,6 +46,9 @@ function Dates({ d, now, open, more, busy }: {
         {s.partial && s.planCount === s.receivedCount && ' ・ 未手配の残数を確認してください'}</p>}
       <p>合意日　<strong>{s.agreedOn ? day(s.agreedOn) : '未合意'}</strong>　希望日　{day(s.desiredOn)}</p>
       {!s.actualOn && (forecast || s.nextUpdateAt) && <p className={muted}>
+        {shifted && <span className="block font-semibold text-[var(--ink)]">
+          前回の見込み　{showRange(d.publication?.beforeFrom||null,before)} ・ {compareDay(s.etaOn,before,'前回の最終日')}
+        </span>}
         {forecast && <>{bases[forecast.basis]} ・ {forecast.reason}<br />見込みの更新　{japanTime(forecast.at)}<br /></>}
         次の更新予定　{japanTime(s.nextUpdateAt)}（日本時間）
       </p>}
@@ -170,6 +175,7 @@ function Assignments({ d, now, open, busy }: { d: HandoffDetails; now: number; o
     </li>)}</ol>
     <details><summary className={summary}>直近の引き継ぎと通知候補</summary>
       <p className={muted}>各20件まで表示。通知候補はこの画面から送信されません。</p>
+      {!!d.unresolvedParties?.length && <p role="alert">送信結果が不明です。再送せず、{d.unresolvedParties.map(p=>PARTY[p]).join('・')}への送信記録を照合してください。</p>}
       {!d.recent.length && !d.notices.length && <p>まだ記録がありません。</p>}
       <ol>{d.recent.map(t => <li className="py-2 border-b" key={t.id}>
         <b>{t.owner || PARTY[t.party]} ・ {t.action}</b>

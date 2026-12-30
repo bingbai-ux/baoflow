@@ -99,6 +99,11 @@ export interface HandoffDetails {
   summary: HandoffSummary
   /** The date event last shown, including a rejection or a request change. */
   dateId: string | null
+  publication?: { id:string; day:string; from:string|null; at:string; nextAt:string; basis:Basis;
+    reason:string; beforeOn:string|null; beforeFrom:string|null }
+  // These checks cover all live notices. Customers never receive these fields.
+  unresolvedParties?: Party[]
+  proposalNotice?: NoticeStatus|null
   dates: DateEvent[]
   moreDates: boolean
   tasks: Task[]

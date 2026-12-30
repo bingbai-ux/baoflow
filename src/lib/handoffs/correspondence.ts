@@ -57,7 +57,7 @@ export function reviewRequests(dealId:string,d:HandoffDetails,c:Correspondence):
   const latest=d.dates[0]
   if (latest?.kind==='propose' && latest.id===d.dateId && latest.day && latest.day===d.summary.proposedOn) {
     items.push({id:latest.id,party:'client',openedAt:latest.at,dueAt:latest.nextAt,topic:'date',
-      title:'納品日の提案 '+latest.day,status:d.summary.next?.id===latest.id?d.summary.next.noticeStatus:null})
+      title:'納品日の提案 '+latest.day,status:'proposalNotice' in d?d.proposalNotice:d.summary.next?.id===latest.id?d.summary.next.noticeStatus:null})
   }
   for (const t of d.tasks) {
     if (t.party==='us' || t.blocked || t.respondedAt || t.closedAt) continue
@@ -119,7 +119,7 @@ export function contactCheck(dealId:string,d:HandoffDetails,c:Correspondence,r:R
     !Number.isFinite(Date.parse(row.occurred_at)) || !Number.isFinite(Date.parse(row.created_at)) ||
     row.needs_followup || Date.parse(row.occurred_at)>=starts || Date.parse(row.created_at)>=starts))
   const evidence=records.filter(row=>external(row) && row.author_role===r.party)
-  const unknown = r.status==='unknown' || d.notices.some(n=>n.party===r.party && n.status==='unknown' && !n.confirmedAt && !n.supersededAt)
+  const unknown = r.status==='unknown' || d.unresolvedParties?.includes(r.party) || d.notices.some(n=>n.party===r.party && n.status==='unknown' && !n.confirmedAt && !n.supersededAt)
   const due=r.dueAt ? Date.parse(r.dueAt) : NaN
   let stop=''
   if (!Number.isFinite(now) || !Number.isFinite(starts) || starts>now) stop='最新の案件記録を確認してください。'

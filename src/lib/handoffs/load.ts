@@ -1,5 +1,5 @@
 import type { createClient } from '@/lib/supabase/server'
-import type { HandoffDetails, HandoffSummary } from './types'
+import { bases, type HandoffDetails, type HandoffSummary } from './types'
 import { shippingLabels, type ShippingSignal } from './signals'
 import { readHandoffPage, HandoffReadBusy } from './read-limit'
 
@@ -113,11 +113,21 @@ export function readHandoffDetails(raw: unknown, audience: HandoffDetails['audie
   if (d.dates.some(e => !e || !handoffId.test(e.id) || !instant(e.at)
     || !['forecast', 'propose', 'accept', 'decline', 'request'].includes(e.kind)
     || typeof e.reason !== 'string' || (e.day !== null && !day.test(e.day)))) return null
+  const pub=d.publication
+  if (pub !== undefined && (!pub || !handoffId.test(pub.id) || !day.test(pub.day) ||
+    pub.day!==d.summary.etaOn || pub.from!==d.summary.etaFrom || pub.nextAt!==d.summary.nextUpdateAt ||
+    !instant(pub.at) || !instant(pub.nextAt) || !Object.hasOwn(bases,pub.basis) || typeof pub.reason!=='string' ||
+    (pub.beforeOn!==null && !day.test(pub.beforeOn)) || (pub.beforeFrom!==null &&
+      (!pub.beforeOn || !day.test(pub.beforeFrom) || pub.beforeFrom>pub.beforeOn)) ||
+    Object.keys(pub).some(k=>!['id','day','from','at','nextAt','basis','reason','beforeOn','beforeFrom'].includes(k)))) return null
+  if (d.unresolvedParties!==undefined && (!Array.isArray(d.unresolvedParties) ||
+    d.unresolvedParties.some(p=>!['us','client','factory','carrier','warehouse'].includes(p)))) return null
+  if (d.proposalNotice!=null && !['accepted','draft','rejected','unknown'].includes(d.proposalNotice)) return null
   if (audience === 'customer') {
-    if (hasStaffFields(d.summary) || d.dates.some(e => 'evidence' in e)
+    if ('unresolvedParties' in d || 'proposalNotice' in d || hasStaffFields(d.summary) || d.dates.some(e => 'evidence' in e)
       || d.tasks.length || d.recent.length || d.staff.length || d.scopes.length || d.notices.length) return null
     return {
-      audience, moreDates: d.moreDates, dateId: d.dateId, readonly: d.readonly,
+      audience, moreDates: d.moreDates, dateId: d.dateId, readonly: d.readonly, ...(pub ? {publication:pub} : {}),
       dates: d.dates.map(({id, kind, day, from, at, reason, nextAt, basis}) => ({id, kind, day, from, at, reason, nextAt, basis})),
       summary: publicDates(d.summary),
       tasks: [], recent: [], staff: [], scopes: [], notices: [],

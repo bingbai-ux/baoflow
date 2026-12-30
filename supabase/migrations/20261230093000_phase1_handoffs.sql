@@ -519,8 +519,29 @@ begin
   state:=state||jsonb_build_object('audience',p_audience,'dates',history,'moreDates',more,
     'readonly',d.archived_at is not null,'tasks','[]'::jsonb,'recent','[]'::jsonb,
     'notices','[]'::jsonb,'scopes','[]'::jsonb,'staff','[]'::jsonb);
+  -- The latest two published estimates need not be in the first page of
+  -- the timeline. Never project actor, evidence or operational flags here.
+  if p_before is null and state->'summary'->>'etaOn' is not null then
+    with forecasts as (
+      select id,day,starts_on,recorded_at,next_at,basis,reason,seq
+        from bao_handoffs.dates where deal_id=d.id and client_id=d.client_id and kind='forecast'
+        order by seq desc limit 2
+    )
+    select state||jsonb_build_object('publication',jsonb_build_object(
+      'id',id,'day',day,'from',starts_on,'at',recorded_at,'nextAt',next_at,'basis',basis,'reason',reason,
+      'beforeOn',lead(day) over w,'beforeFrom',lead(starts_on) over w))
+      into strict state from forecasts window w as (order by seq desc) order by seq desc limit 1;
+  end if;
   if not staff or p_before is not null then return state; end if;
   return state||jsonb_build_object(
+    -- History is capped, but an unresolved delivery result must never fall
+    -- outside the safety check just because unrelated work was added.
+    'unresolvedParties',coalesce((select jsonb_agg(distinct party order by party)
+      from bao_handoffs.notices n where n.deal_id=d.id and n.client_id is not distinct from d.client_id
+        and n.status='unknown' and n.confirmed_at is null and n.superseded_at is null),'[]'::jsonb),
+    'proposalNotice',(select n.status from bao_handoffs.notices n where n.deal_id=d.id
+      and n.source_id=(state->>'dateId')::uuid and n.kind='propose' and n.party='client'
+      and n.client_id=d.client_id and n.confirmed_at is null and n.superseded_at is null),
     'tasks',coalesce((select jsonb_agg(a order by (a->>'priority')::int,due_at,a->>'id')
       from (select bao_handoffs.assignment(t) as a,t.due_at from bao_handoffs.tasks t
         where t.deal_id=d.id and t.closed_at is null) q),'[]'::jsonb),

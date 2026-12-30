@@ -57,6 +57,13 @@ test('delivery · only a live proposal in the correct customer projection can be
   assert.equal(readHandoffDetails({...record,staff:[{name:'private'}]},'customer'),null)
   assert.equal(readHandoffDetails({...record,summary:{...summary,openCount:1}},'customer'),null)
   assert.deepEqual(readHandoffDetails({...record,privateMetadata:'internal'},'customer'),record)
+  const publication={id:dateId,day:summary.etaOn,from:summary.etaFrom,beforeFrom:null,beforeOn:null,
+    at,nextAt:summary.nextUpdateAt,basis:'production',reason:'出荷週の見直し'}
+  assert.deepEqual(readHandoffDetails({...record,publication},'customer')?.publication,publication)
+  assert.equal(readHandoffDetails({...record,publication:{...publication,evidence:'private'}},'customer'),null)
+  assert.equal(readHandoffDetails({...record,publication:{...publication,day:'2027-04-01'}},'customer'),null)
+  assert.equal(readHandoffDetails({...record,unresolvedParties:['client']},'customer'),null)
+
 })
 
 test('list · one call per 200 distinct deal IDs, exact scopes, missing and partial failures are visible',async()=>{
