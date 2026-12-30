@@ -173,15 +173,20 @@ export async function measureBrowser({env,staff,buyer,actor,rounds,report,percen
   const pidEnv={...env,BAO_TEST_MIXED:mixed?'1':'0',NODE_OPTIONS:'--require='+JSON.stringify(resolve('scripts/measure-phase1-observe.cjs'))}
   const build=spawnSync(process.execPath,[cli,'build'],{env:pidEnv,timeout:240000,encoding:'utf8'})
   if(build.status!==0)throw Error('Isolated application build failed. Verify the same revision with npm run build.')
-  const server=spawn(process.execPath,[cli,'start','--hostname','127.0.0.1','--port','3200'],{
-    stdio:['ignore','ignore','ignore','ipc'],env:pidEnv})
+  const replicated=!!mixed?.replicas
+  const startup=replicated?[resolve('scripts/measure-phase1-replicas.cjs')]:[cli,'start','--hostname','127.0.0.1','--port','3200']
+  const server=spawn(process.execPath,startup,{
+    stdio:['ignore','ignore','ignore','ipc'],env:replicated?{...pidEnv,NODE_OPTIONS:''}:pidEnv})
+  let listening=!replicated
+  if(replicated)server.on('message',m=>{if(m.kind==='phase1-local-ready' && m.size===4)listening=true})
   const events=[]
   server.on('message',entry=>{if(entry.kind==='phase1-local-rest')events.push({...entry,seenAt:performance.now()})})
   let browser
   try{
     let ready=false
     for(let i=0;i<160&&!ready;i++){
-      if(server.exitCode!==null)throw Error('Local server stopped')
+      if(server.exitCode!==null||server.signalCode)throw Error('Local server stopped')
+      if(!listening){await delay(100);continue}
       try{ready=(await fetch(origin+'/login',{redirect:'error',signal:AbortSignal.timeout(2000)})).ok}
       catch(err){if(err.cause?.code!=='ECONNREFUSED')throw Error('Local server preflight failed')}
       if(!ready)await delay(100)
@@ -297,7 +302,7 @@ export async function measureBrowser({env,staff,buyer,actor,rounds,report,percen
     report('roles',{externalRedirects:roles.length*2,customerOwnCases:5})
   }finally{
     if(browser)await browser.close()
-    if(server.exitCode===null){
+    if(server.exitCode===null&&!server.signalCode){
       const stopped=once(server,'exit')
       server.kill('SIGTERM')
       const shutdown=setTimeout(()=>server.kill('SIGKILL'),8000)

@@ -190,7 +190,13 @@ export async function measureMixed({env,origin,actor,cookie,cases,sql,ok,events,
     report('mixedResources',{kind,size,cpuMs:Math.round((end.cpuMicroseconds-begin.cpuMicroseconds)/1000),
       elapsedMs:Math.round(duration),rssMiB:Math.round(end.rss/1048576),peakMiB:Math.round(end.peakKiB/1024),
       admission:cap,wait:sample(waits,percentiles),outside:sample(outside,percentiles)})
-    report('mixedRuntime',{kind,size,loop: end.delay,busy:end.utilization,undici:end.transport})
+    if(end.replicas){
+      // Keep the separate distributions. A mean of per-worker percentiles
+      // would not represent the latency experienced by any given user.
+      const calls=end.replicas.map(r=>r.transport?.identity?.count??0)
+      if(calls.length!==4||kind==='burst'&&size>=100&&calls.some(n=>n===0))throw Error('Expected four serving workers')
+      report('mixedReplicas',{kind,size,calls,workers:end.replicas})
+    } else report('mixedRuntime',{kind,size,loop:end.delay,busy:end.utilization,undici:end.transport})
     report('mixedRest',{kind,size,breakdown:Object.fromEntries(Object.entries(rest).map(([k,t])=>[k,percentiles(t)]))})
     // A hidden tab may still render a valid shell if its date read was
     // rejected before any HTTP call. Check the actual read count as well.
