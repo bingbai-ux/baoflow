@@ -21,11 +21,50 @@ globalThis.fetch=async (input,init)=>{
   }
 }
 
+// The middleware can issue its own HTTP requests outside the instrumented
+// app fetch. Observe their combined transport without reading any payloads.
+const {monitorEventLoopDelay}=require('node:perf_hooks')
+const {subscribe}=require('node:diagnostics_channel')
+const starts=new WeakMap()
+const lag=monitorEventLoopDelay({resolution:10})
+let times={},failures={},previous=performance.eventLoopUtilization()
+if(process.send&&process.env.BAO_TEST_MIXED==='1'){
+  lag.enable()
+  subscribe('undici:request:create',({request})=>{
+    if(String(request.origin)!==url||typeof request.path!=='string')return
+    const path=request.path.split('?',1)[0]
+    const group=path==='/auth/v1/user'?'identity':path==='/rest/v1/profiles'?'profile':'data'
+    starts.set(request,{group,at:performance.now()})
+  })
+  const finish=(request,failed)=>{
+    const mark=starts.get(request)
+    if(!mark)return
+    starts.delete(request)
+    const {group,at}=mark
+    ;(times[group]??=[]).push(performance.now()-at)
+    if(failed)failures[group]=(failures[group]??0)+1
+  }
+  subscribe('undici:request:headers',({request,response})=>finish(request,response.statusCode>=400))
+  subscribe('undici:request:error',({request})=>finish(request,true))
+}
+
 // Only aggregate resource use of our own local app server. This hook is
 // outside the application and cannot be enabled by an incoming HTTP request.
 if(process.send)process.on('message',message=>{
   if(message?.kind!=='phase1-local-resources'||!process.connected)return
   const cpu=process.cpuUsage()
+  const elapsed=performance.eventLoopUtilization(previous)
+  previous=performance.eventLoopUtilization()
+  const delay=lag.count?{p95:Math.round(lag.percentile(95)/1e5)/10,max:Math.round(lag.max/1e5)/10}:null
+  lag.reset()
+  const transport={}
+  for(const [group,durations] of Object.entries(times)){
+    durations.sort((a,b)=>a-b)
+    transport[group]={count:durations.length,failed:failures[group]||0,
+      p95:Math.round(durations[Math.ceil(durations.length*0.95)-1]*10)/10}
+  }
+  times={};failures={}
   process.send({kind:'phase1-local-resources',cpuMicroseconds:cpu.user+cpu.system,
+    delay,transport,utilization:Math.round(elapsed.utilization*1000)/10,
     rss:process.memoryUsage().rss,peakKiB:process.resourceUsage().maxRSS})
 })

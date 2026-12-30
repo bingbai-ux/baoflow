@@ -175,12 +175,14 @@ export async function measureMixed({env,origin,actor,cookie,cases,sql,ok,events,
     report('mixedResources',{kind,size,cpuMs:Math.round((end.cpuMicroseconds-begin.cpuMicroseconds)/1000),
       elapsedMs:Math.round(duration),rssMiB:Math.round(end.rss/1048576),peakMiB:Math.round(end.peakKiB/1024),
       admission:cap,wait:sample(waits,percentiles),outside:sample(outside,percentiles)})
+    report('mixedRuntime',{kind,size,loop: end.delay,busy:end.utilization,undici:end.transport})
     report('mixedRest',{kind,size,breakdown:Object.fromEntries(Object.entries(rest).map(([k,t])=>[k,percentiles(t)]))})
     const restErrors=calls.filter(e=>!e.status||e.status>=400)
     const breakdown={}
     for(const e of restErrors)add(breakdown,e.category+'_'+e.status)
     const stats=Object.fromEntries(Object.entries(byRole).map(([k,v])=>[k,percentiles(v)]))
-    const verdict=Object.keys(errors).length||Object.keys(checks).length||restErrors.length||
+    const transportFailed=Object.values(end.transport).some(row=>row.failed>0)
+    const verdict=transportFailed||Object.keys(errors).length||Object.keys(checks).length||restErrors.length||
       times.length!==size||active!==0||after.deadlocks!==before.deadlocks||stopped
     report('mixedStage',{kind,size,peak,pace,wallMs:Math.round(duration),actors:Math.min(size,users.length),
       html:sample(times,percentiles),headers:sample(headers,percentiles),kb:sample(sizes,percentiles),
@@ -211,6 +213,30 @@ export async function measureMixed({env,origin,actor,cookie,cases,sql,ok,events,
     if(!failures.length)await stage('repeat',count,0)
   }
   await stage('recovery',10,0)
+  // Keep this out of the timed page trials. Use each account's own local
+  // session, validating each identity against the user and current profile.
+  if(smoke&&!failures.length){
+    for(const cap of [16,count]){
+      const auth=[],roles=[],total=[],start=performance.now()
+      let cursor=0
+      const validateActor=async()=>{
+        while(cursor<count){
+          const {account,role}=users[cursor++]
+          const t=performance.now()
+          const result=await account.client.auth.getUser()
+          if(result.error||result.data.user?.id!==account.id)throw Error('Direct local identity failed')
+          const mid=performance.now()
+          const row=await ok(account.client.from('profiles').select('role').eq('id',account.id).single())
+          if(row.role!==(['warehouse','carrier'].includes(role)?'logistics':role))throw Error('Direct profile mismatch')
+          const end=performance.now()
+          auth.push(mid-t);roles.push(end-mid);total.push(end-start)
+        }
+      }
+      await Promise.all(Array.from({length:cap},validateActor))
+      assert.equal(total.length,count)
+      report('mixedDirect',{cap,auth:percentiles(auth),roles:percentiles(roles),includingWait:percentiles(total)})
+    }
+  }
   report('mixedDone',{writes,failures})
   assert.equal(failures.length,0,'Mixed role load failed')
 }
