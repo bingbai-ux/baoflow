@@ -33,7 +33,7 @@ if(screens&&(['.next','.env','.env.local','.env.production','.env.production.loc
   throw Error('Use a clean, disposable checkout with no prior build or environment files.')
 }
 const stack=startSandbox()
-try{
+async function run(){
   const {project,status}=inspectStack(realpathSync(stack.workdir))
   if(!/^bao-check-[0-9a-f]{12}$/.test(project))throw Error('Disposable local stack required')
   const env={...testEnv,BAO_TEST_PROJECT:project,LOCAL_SUPABASE_URL:status.API_URL,NEXT_PUBLIC_SUPABASE_URL:status.API_URL,
@@ -82,6 +82,21 @@ try{
     return {n:list.length,p50:percentile(.50),p95:percentile(.95)}
   }
   const staff=await actor('sales')
+  if(jobs){
+    // Recovery checks use one synthetic case. Do not run benchmarks, seed the
+    // performance cohort, start the app or provision external workers here.
+    const {verifyJobs}=await import('./verify-phase1-jobs.mjs')
+    await ok(admin.from('clients').insert({id:firstClient,company_name:'Synthetic job recovery'}))
+    const buyer=await actor('client',{client_id:firstClient})
+    const colleague=await actor('sales')
+    const deal=randomUUID()
+    await ok(admin.from('deals').insert({id:deal,client_id:firstClient,sales_user_id:staff.id,
+      deal_name:'Synthetic recovery',deal_code:'QA-QUEUE',waiting_on:'client'}))
+    const cases=await ok(staff.client.from('deals').select('id,client_id').eq('id',deal))
+    assert.deepEqual(cases,[{id:deal,client_id:firstClient}])
+    report('recoveryFixture',{sha,deals:1,staff:2,buyers:1})
+    return verifyJobs({env,sql,report,workdir:stack.workdir,staff,buyer,colleague,cases,ok})
+  }
   const seed=readFileSync('tests/fixtures/phase1-load.sql','utf8')
   const counts=sql(seed.replaceAll('__ACTOR__',staff.id).replaceAll('__CLIENT__',firstClient))
   assert.equal(counts,'100|200|400|1200|60|80|20')
@@ -183,14 +198,13 @@ try{
     const {measureSessions}=await import('./measure-phase1-sessions.mjs')
     await measureSessions({env,actor,cases,smoke:rounds===2,report,percentiles,sql,network,profile})
   }
-  if(jobs){
-    const {verifyJobs}=await import('./verify-phase1-jobs.mjs')
-    await verifyJobs({env,sql,report,workdir:stack.workdir,staff,buyer,cases,ok})
-  }
   if(screens){
     const {measureBrowser}=await import('./measure-phase1-browser.mjs')
     await measureBrowser({env,staff,buyer,actor,rounds,report,percentiles,portal:portal?{sql,firstClient}:null,mixed:mixed?{cases,sql,ok,replicas}:null})
   }
+}
+try{
+  await run()
 }finally{
   stack.close()
   console.log('CLEANUP closed the disposable local stack')
