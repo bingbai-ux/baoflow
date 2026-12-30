@@ -270,6 +270,7 @@ test('トーク送付 · 別画面の同時操作は1件、工場向けの応答
   await page.goto('/analytics/operations/delivery?filter=unknown')
   const target=page.getByRole('list',{name:'照合する送付記録'}).getByRole('listitem').filter({hasText:code})
   await target.getByRole('link').press('Enter')
+  await expect(page.locator('.work-side > header > strong')).toHaveText('案件管理')
   await expect(panel(page).getByRole('button',{name:'工場',exact:true})).toHaveAttribute('aria-pressed','true')
   await expect(panel(page)).toContainText('再送を止めています')
   await panel(page).getByRole('textbox',{name:'本文',exact:true}).fill('请确认')
@@ -325,9 +326,15 @@ test('トーク送付 · 別画面の同時操作は1件、工場向けの応答
     dueAt:new Date(Date.now()+86400000).toISOString(),dependsOn:null,
   }}))
   expect((await pending(active)).reason).toBe('initial')
-  await page.goto(pendingPath)
-  await openEntry(checkAction).press('Enter')
-  await expect(handoff.getByLabel('確認する連絡')).toHaveValue(active)
+  // Follow the result as soon as the server markup is interactive, before
+  // waiting for the sidebar to mount. It must always describe the new case.
+  for(let pass=0;pass<3;pass++){
+    await page.goto(pendingPath,{waitUntil:'domcontentloaded'})
+    await openEntry(checkAction).press('Enter')
+    await expect(handoff.getByLabel('確認する連絡')).toHaveValue(active)
+    await expect(page.locator('.work-side > header > strong')).toHaveText('案件管理')
+    await expect(page.locator('.work-rail a[href="/deals"]')).toHaveAttribute('aria-current','page')
+  }
   await handoff.getByLabel('上の宛先が今回の連絡先です').check()
   await handoff.getByLabel('別の手段でも未連絡です').check()
   await handoff.getByRole('button',{name:'トークで文案を編集する'}).press('Enter')
