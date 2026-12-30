@@ -92,6 +92,39 @@ test('トーク送付 · 別画面の同時操作は1件、工場向けの応答
     expect(await status()).toHaveLength(1)
   }finally{await other.close()}
 
+  await ok(admin.from('client_contacts').update({email:incoming}).eq('id',contact))
+  const task=uuid(),manual='手入力した送付前の下書き',internal='試験専用の社内記録'
+  await ok(staff.rpc('phase1_handoff_apply',{p_deal_id:deal,p_request_id:task,p_input:{
+    kind:'add',subject:'deal',subjectId:deal,party:'client',ownerId:null,action:internal,importance:'review',
+    dueAt:new Date(Date.now()+86400000).toISOString(),dependsOn:null,
+  }}))
+  const assignment=async()=> (await ok(staff.rpc('phase1_handoff_details',
+      {p_deal_id:deal,p_audience:'staff',p_before:null}))).tasks[0]
+  expect(await assignment()).toMatchObject({id:task,noticeStatus:'draft',respondedAt:null,closedAt:null})
+  await page.goto(path)
+  const editor=panel(page).getByLabel('本文',{exact:true})
+  await editor.fill(manual)
+  await page.getByRole('button',{name:'トークを閉じる'}).press('Enter')
+  const handoff=page.locator('#handoff-'+deal)
+  if(!await handoff.evaluate(e=>e.hasAttribute('open')))await handoff.locator(':scope > summary').press('Enter')
+  await handoff.locator('summary').filter({hasText:'受信・返信の確認'}).press('Enter')
+  await handoff.getByLabel('上の宛先が今回の連絡先です').check()
+  await handoff.getByLabel('別の手段でも未連絡です').check()
+  await handoff.getByRole('button',{name:'トークで文案を編集する'}).press('Enter')
+  await expect(editor).toHaveValue(/現在の状況/)
+  await expect(editor).not.toHaveValue(/試験専用|手入力|外部に出さない/)
+  const reviewed='紙カップの数量を金曜日までに確認いただけますか。'
+  await expect(await compose(page,reviewed)).toContainText(incoming)
+  expect(await sentTo(incoming)).toHaveLength(1)
+  expect((await assignment()).noticeStatus).toBe('draft')
+  await confirm(page)
+  await expect.poll(async()=> (await assignment()).noticeStatus,{timeout:24000}).toBe('accepted')
+  await expect(editor).toHaveValue(manual)
+  expect(await assignment()).toMatchObject({id:task,respondedAt:null,closedAt:null})
+  expect(await sentTo(incoming)).toHaveLength(2)
+  expect((await messages())?.map(m=>m.body)).toContain(reviewed)
+  await editor.fill('')
+
   await page.goto(path)
   await panel(page).getByRole('button',{name:'工場',exact:true}).press('Enter')
   const note='请确认杯口直径。'
@@ -99,7 +132,7 @@ test('トーク送付 · 別画面の同時操作は1件、工場向けの応答
   await expect(current).toContainText(lost)
   await expect(current).not.toContainText('日本語は社内だけ')
   await confirm(page)
-  await expect.poll(async()=>(await status()).map(r=>r.status),{timeout:24000}).toEqual(['accepted','unknown'])
+  await expect.poll(async()=>(await status()).map(r=>r.status),{timeout:24000}).toEqual(['accepted','accepted','unknown'])
   await expect(panel(page)).toContainText('再送を止めています')
   const records=await sentTo(lost)
   expect(records).toHaveLength(1)
@@ -121,7 +154,7 @@ test('トーク送付 · 別画面の同時操作は1件、工場向けの応答
   expect(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth)).toBeLessThanOrEqual(1)
   await page.screenshot({path:testInfo.outputPath('talk-unknown.png')})
   expect(await sentTo(lost)).toHaveLength(1)
-  expect(await messages()).toHaveLength(1)
+  expect(await messages()).toHaveLength(2)
   expect(await ok(customer.from('phase1_talk_receipts').select('*').eq('deal_id',deal))).toEqual([])
   expect((await customer.rpc('phase1_talk_status',{p_deal:deal})).error).toBeTruthy()
   expect((await staff.rpc('phase1_finish_talk_mail',{p_request:uuid(),p_receipt:uuid(),p_state:'accepted',p_provider:'pretend'})).error).toBeTruthy()

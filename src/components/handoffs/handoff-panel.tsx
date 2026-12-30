@@ -307,7 +307,7 @@ function Panel({ dealId, audience, defaultOpen, readOnly, initial, correspondenc
       {data && <>
         {taskFirst && assignments}
         {staff && <SourceWork dealId={dealId} s={data.summary}/>}
-        {staff && correspondence && !data.readonly && <ContactReview dealId={dealId} details={data} correspondence={correspondence} now={now}/>}
+        {staff && correspondence && !data.readonly && <ContactReview refresh={()=>void request()} dealId={dealId} details={data} correspondence={correspondence} now={now}/>}
         <Dates d={data} now={now} busy={busy} open={setEdit} more={() => void request(undefined, data.dates.at(-1)?.id)} />
         {staff && <PriorityNote d={data} now={now} open={setEdit} busy={busy} />}
         {!taskFirst && assignments}

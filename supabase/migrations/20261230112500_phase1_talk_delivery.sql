@@ -34,6 +34,9 @@ create policy phase1_staff_talk_status on public.phase1_talk_receipts for select
 create table bao_talk.requests (
   id uuid primary key,
   receipt_id uuid not null unique references public.phase1_talk_receipts(id),
+  notice_id uuid unique references bao_handoffs.notices(id),
+  source_id uuid,
+  check((notice_id is null)=(source_id is null)),
   fingerprint text not null check(fingerprint ~ '^[a-f0-9]{64}$'),
   subject text,
   body text,
@@ -63,6 +66,9 @@ declare
   d public.deals;
   x public.phase1_talk_receipts;
   prior bao_talk.requests;
+  notice bao_handoffs.notices;
+  source uuid:=(p_letter->>'noticeSource')::uuid;
+  started timestamptz;
   contact public.client_contacts;
   factory public.factories;
   party_name text:=p_letter->>'party';
@@ -108,7 +114,7 @@ begin
   if found then
     select * into strict x from public.phase1_talk_receipts where id=prior.receipt_id;
     if x.deal_id<>d.id or x.created_by<>actor or x.party<>party_name
-      or x.factory_id is distinct from selected or prior.fingerprint<>stamp then raise exception 'TALK_CHANGED'; end if;
+      or x.factory_id is distinct from selected or prior.fingerprint<>stamp or prior.source_id is distinct from source then raise exception 'TALK_CHANGED'; end if;
     return jsonb_build_object('claimed',false,'state',x.status,'messageId',x.communication_id);
   end if;
   select * into x from public.phase1_talk_receipts
@@ -116,9 +122,46 @@ begin
     order by revision desc limit 1;
   if x.status in ('attempting','unknown') then raise exception 'TALK_PENDING'; end if;
   if previous<>coalesce(x.revision,0) then raise exception 'TALK_CHANGED'; end if;
+  -- Linking is opt-in. Opening the template, selecting a recipient or
+  -- saving a local memo is not a send, a reply, or customer agreement.
+  if source is not null then
+    select * into notice from bao_handoffs.notices n where
+      n.deal_id=d.id and n.client_id is not distinct from d.client_id and n.source_id=source
+      and n.party=party_name and n.kind in ('task','propose') and n.status='draft'
+      and n.superseded_at is null and n.confirmed_at is null for update;
+    if not found or (party_name='client' and d.contact_id is distinct from contact.id)
+      or exists(select from bao_handoffs.notices n where n.deal_id=d.id and n.party=party_name
+        and n.status='unknown' and n.confirmed_at is null and n.superseded_at is null)
+      then raise exception 'TALK_NOTICE_CHANGED'; end if;
+    if notice.kind='task' then
+      select t.opened_at into started from bao_handoffs.tasks t
+        where t.id=source and t.deal_id=d.id and t.client_id is not distinct from d.client_id
+        and t.party=party_name and t.responded_at is null and t.closed_at is null
+        and not exists(select from bao_handoffs.tasks prior_task where prior_task.thread_id=t.depends_on and prior_task.closed_at is null)
+        and (party_name='client' or (t.subject='order' and exists(
+          select from public.factory_purchase_orders po where po.deal_id=d.id and po.id=t.subject_id
+            and po.factory_id=selected and po.status='ordered' for share)));
+    else
+      select a.recorded_at into started from bao_handoffs.dates a where a.id=source and a.deal_id=d.id
+        and a.client_id=d.client_id and a.kind='propose' and a.next_at>clock_timestamp() and party_name='client'
+        and not exists(select from bao_handoffs.dates newer
+          where newer.deal_id=d.id and newer.client_id=d.client_id and newer.seq>a.seq);
+    end if;
+    if started is null or exists(select from public.deal_communications m where m.deal_id=d.id and m.channel<>'memo'
+        and (m.needs_followup or m.occurred_at>=started or m.created_at>=started))
+      or exists(select from public.factories f where f.id is distinct from selected
+        and lower(btrim(f.contact_email))=lower(address)
+        and exists(select from public.deal_quotes q where q.deal_id=d.id and q.factory_id=f.id))
+      or (selected is not null and exists(select from public.client_contacts c where c.client_id=d.client_id
+        and lower(btrim(c.email))=lower(address))) then raise exception 'TALK_NOTICE_CHANGED'; end if;
+    -- The claim itself removes permission to send again. Even a worker
+    -- crash must not leave this source marked as an unsent draft.
+    update bao_handoffs.notices set status='unknown' where id=notice.id;
+  end if;
   insert into public.phase1_talk_receipts(deal_id,created_by,party,factory_id)
      values(d.id,actor,party_name,selected) returning * into x;
-  insert into bao_talk.requests(id,receipt_id,fingerprint,subject,body) values(p_request,x.id,stamp,title,message);
+  insert into bao_talk.requests(id,receipt_id,notice_id,source_id,fingerprint,subject,body)
+    values(p_request,x.id,notice.id,source,stamp,title,message);
   return jsonb_build_object('claimed',true,'state','attempting','receipt',x.id);
 end $$;
 revoke all on function public.phase1_claim_talk_mail(uuid,uuid,jsonb) from public,anon,authenticated;
@@ -151,6 +194,12 @@ begin
     insert into public.deal_status_history(deal_id,from_status,to_status,from_simple_status,to_simple_status,changed_by,note,kind)
       values(r.deal_id,null,'M01',null,null,r.created_by,letter.subject,'comm');
     update bao_talk.requests set body=null,subject=null,provider_id=p_provider where id=p_request;
+  end if;
+  if letter.notice_id is not null then
+    -- Preserve superseded/confirmed flags if the business moved on in flight.
+    update bao_handoffs.notices set status=p_state where id=letter.notice_id
+      and deal_id=r.deal_id and party=r.party and source_id=letter.source_id and status='unknown';
+    if not found then raise exception 'TALK_NOTICE_CHANGED'; end if;
   end if;
   update public.phase1_talk_receipts set status=p_state,finished_at=at_time,
     first_unknown_at=case when p_state='unknown' then at_time else first_unknown_at end,

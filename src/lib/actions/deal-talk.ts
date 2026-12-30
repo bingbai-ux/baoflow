@@ -61,7 +61,7 @@ async function clientContact(supabase: Awaited<ReturnType<typeof createClient>>,
  * - from 'staff' + send=false: 自分が送った・話した内容の記録だけ
  * - from 'client' / 'factory': 相手から受け取った連絡の記録
  */
-export async function postTalk(dealId: string, input: { from: 'staff' | TalkParty; party: TalkParty; channel: CommChannel; body: string; subject?: string; send?: boolean; factoryId?: string; recipient?: string; requestId?: string; contactId?:string|null; recipientName?:string|null; revision?:number }): Promise<{ error: string | null; row?: DealCommunication }> {
+export async function postTalk(dealId: string, input: { from: 'staff' | TalkParty; party: TalkParty; channel: CommChannel; body: string; subject?: string; send?: boolean; factoryId?: string; recipient?: string; requestId?: string; noticeSource?:string; contactId?:string|null; recipientName?:string|null; revision?:number }): Promise<{ error: string | null; row?: DealCommunication }> {
   if (!UUID.test(dealId || '')) return { error: '案件が見つかりません' }
   const body = (input.body || '').trim()
   if (!body) return { error: '本文を入力してください' }
@@ -103,13 +103,14 @@ export async function postTalk(dealId: string, input: { from: 'staff' | TalkPart
     }
     if (to !== input.recipient) return { error: '宛先が変わりました。画面を更新し、宛先を確認してください。送信していません。' }
     if(!input.requestId||input.recipientName!==recipientName||!Number.isSafeInteger(input.revision))return {error:'送信内容を再確認してください。'}
+    if(input.noticeSource!==undefined&&!UUID.test(input.noticeSource))return {error:'引き継ぎを再確認してください。'}
     const d=deal.data[0]
     const letter={
       party:input.party,factoryId:input.party==='factory'?input.factoryId:null,contactId:input.party==='client'?input.contactId:null,
-      name:recipientName,recipient:to,revision:input.revision,dealCode:d.deal_code,dealName:d.deal_name,
+      name:recipientName,recipient:to,noticeSource:input.noticeSource??null,revision:input.revision,dealCode:d.deal_code,dealName:d.deal_name,
       company:d.client_name_text,clientId:d.client_id,body,
       subject:input.party==='factory'?`${recipientName} あて「${subject}」`:subject,
-      fingerprint:createHash('sha256').update(JSON.stringify([dealId,input.party,to,subject,text,body])).digest('hex'),
+      fingerprint:createHash('sha256').update(JSON.stringify([dealId,input.party,to,subject,text,body,input.noticeSource??null])).digest('hex'),
     }
     // Preserve the transport's idempotency key and failure classification.
     const delivery=await dispatchTalk(supabase,createAdminClient(),dealId,input.requestId,letter,async fetch=>{

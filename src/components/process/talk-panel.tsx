@@ -6,6 +6,7 @@ import { useEffect, useRef, useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
 import { createTalkLink, draftTalkReply, postTalk, type TalkContext, type TalkParty } from '@/lib/actions/deal-talk'
 import type { CommChannel, DealCommunication } from '@/lib/types'
+import type {PreparedTalk} from '@/lib/handoffs/correspondence'
 import { WorkDialog } from '@/components/ui/work-dialog'
 import { useUi } from '@/components/ui/ui-store'
 import { createClient } from '@/lib/supabase/client'
@@ -55,20 +56,26 @@ const field = 'w-full min-h-[44px] rounded-[12px] border border-transparent bg-[
 const CHANNEL: Record<CommChannel, string> = { email: 'メール', wechat: 'WeChat', phone: '電話', memo: '社内メモ', meeting: '打合せ', link: '返信ページ' }
 const when = (iso: string) => new Date(iso).toLocaleString('ja-JP', { timeZone: 'Asia/Tokyo', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 
-export function TalkPanel({ dealId, talks, context, requestedFactory }: { requestedFactory?:string|null; dealId: string; talks: DealCommunication[]; context: TalkContext }) {
+export function TalkPanel({ dealId, talks, context, requestedFactory, prepared, closePrepared }: {
+  prepared?:PreparedTalk|null;closePrepared?:()=>void;requestedFactory?:string|null; dealId: string; talks: DealCommunication[]; context: TalkContext }) {
   const receipts=useMailReceipts(dealId,talks)
   const router = useRouter()
   const { toast } = useUi()
   const [pending, startTransition] = useTransition()
   const [drafting, setDrafting] = useState(false)
-  const [party, setParty] = useState<TalkParty>(requestedFactory?'factory':'client')
-  const [mode, setMode] = useState<'out' | 'in'>('out') // out: こちらから / in: 相手から受け取った連絡を記録
-  const [channel, setChannel] = useState<CommChannel>('email')
-  const [factoryId, setFactoryId] = useState(requestedFactory || context.factories[0]?.id || '')
+  const [manualParty, setParty] = useState<TalkParty>(requestedFactory?'factory':'client')
+  const [manualMode, setMode] = useState<'out' | 'in'>('out') // out: こちらから / in: 相手から受け取った連絡を記録
+  const [manualChannel, setChannel] = useState<CommChannel>('email')
+  const [manualFactoryId, setFactoryId] = useState(requestedFactory || context.factories[0]?.id || '')
+  const party=prepared?.party??manualParty
+  const mode=prepared?'out':manualMode
+  const channel=prepared?'email':manualChannel
+  const factoryId=prepared?.factoryId??manualFactoryId
   const [drafts, setDrafts] = useState<Record<string, {body: string; hint: string; requestId?: string}>>({})
   const address = party === 'client' ? 'client:' + context.clientEmail : 'factory:' + factoryId
-  const key = address + ':' + mode + (channel === 'memo' ? ':memo' : '')
-  const { body, hint } = drafts[key] ?? { body: '', hint: '' }
+  const key = prepared?'notice:'+prepared.source:address + ':' + mode + (channel === 'memo' ? ':memo' : '')
+  const { body, hint } = drafts[key] ?? { body:prepared?.body??'', hint: '' }
+  const formId=drafts[key]?.requestId??prepared?.id
   const edit = (patch: {body?: string; hint?: string}, target = key) => {
     const requestId = crypto.randomUUID()
     setDrafts(prev => ({ ...prev, [target]: { ...(prev[target] ?? { body: '', hint: '' }), ...patch, requestId } }))
@@ -90,8 +97,10 @@ export function TalkPanel({ dealId, talks, context, requestedFactory }: { reques
   const recipientName=party==='client'?context.clientContact:factory?.name??null
   const receipt=context.deliveries?.find(r=>r.party===party&&(party==='client'||r.factoryId===factoryId))
   const revision=receipt?.revision??0
-  const snapshot=JSON.stringify([key,mailTo,recipientName,context.contactId,revision,drafts[key]?.requestId])
-  const blocked=checking || !context.deliveries || receipt?.state==='unknown' || receipt?.state==='attempting' || uncertain===key
+  const snapshot=JSON.stringify([key,mailTo,recipientName,context.contactId,revision,formId])
+  const stale=!!prepared&&(mailTo!==prepared.address||recipientName!==prepared.recipientName||
+    prepared.revision!==revision||party==='client'&&context.contactId!==prepared.contactId)
+  const blocked=stale || checking || !context.deliveries || receipt?.state==='unknown' || receipt?.state==='attempting' || uncertain===key
   const receiptText=receipt?{
     attempting:'受付を確認中です。再送せずに履歴を確認してください。',
     unknown:'送信結果が不明です。再送を止めています。管理者と受付記録を照合してください。',
@@ -110,13 +119,14 @@ export function TalkPanel({ dealId, talks, context, requestedFactory }: { reques
       try{
         const r = await postTalk(dealId, { from: mode === 'out' ? 'staff' : party, party, channel, body, send,
           recipient:mailTo??undefined,contactId:context.contactId,recipientName,revision,
-          requestId:drafts[key]?.requestId,factoryId:party==='factory'?factoryId:undefined })
+          requestId:formId,noticeSource:prepared?.source,factoryId:party==='factory'?factoryId:undefined })
         if(r.error){
           setError(r.error)
-          if(send){setUncertain(key);router.refresh()}
+          if(send){setUncertain(key);prepared?.refresh();router.refresh()}
           return
         }
         edit({body:'',hint:''},key)
+        if(prepared){prepared.refresh();closePrepared?.()}
         toast(send?'メールの受付と記録を確認しました':'記録しました')
         router.refresh()
       }catch{
@@ -143,7 +153,7 @@ export function TalkPanel({ dealId, talks, context, requestedFactory }: { reques
 
   return (
     <section aria-label="トーク" className="min-w-0"
-      data-talk-draft={Object.values(drafts).some(d => d.body.trim() || d.hint.trim()) || undefined}>
+      data-talk-draft={!!prepared||Object.values(drafts).some(d => d.body.trim() || d.hint.trim()) || undefined}>
       <h2 className="text-[15px] font-bold">トーク <span className="text-[12.5px] font-normal text-[#84787D] tabular-nums">{list.length}件</span></h2>
       {receipts.status}
       <ol aria-label="やり取り" className="mt-2 max-h-[420px] space-y-2 overflow-y-auto rounded-[12px] bg-[#EFEFEA] p-2">
@@ -173,6 +183,12 @@ export function TalkPanel({ dealId, talks, context, requestedFactory }: { reques
 
       {error && <p role="alert" className="mt-2 rounded-[16px] border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] p-3 text-[12.5px] text-[#B03616] break-words">{error}</p>}
       <fieldset disabled={pending || drafting} className="mt-2 min-w-0 space-y-2">
+        {prepared?<div className="ux-callout">
+          <p className="font-bold">引き継ぎの確認依頼 ・ {party==='factory'?'工場':'顧客'}</p>
+          <p>文案に依頼内容を補ってください。送付を受け付けても、回答や合意は別に確認します。</p>
+          {stale&&<p role="alert">担当者や送付履歴が変わりました。送信を止めています。</p>}
+          <button type="button" className="ux-text-action min-h-11" onClick={()=>{setError(null);closePrepared?.()}}>通常のトークに戻る</button>
+        </div>:<>
         <div role="group" aria-label="相手" className="flex gap-1">
           <button type="button" aria-pressed={party === 'client'} className={seg(party === 'client')} onClick={() => setParty('client')}>顧客</button>
           <button type="button" aria-pressed={party === 'factory'} className={seg(party === 'factory')} onClick={() => { setParty('factory'); if (channel === 'email' && !context.factories.some(f => f.email)) setChannel('wechat') }}>工場</button>
@@ -183,11 +199,12 @@ export function TalkPanel({ dealId, talks, context, requestedFactory }: { reques
         </div>
         <label className="block text-[11px] text-[#84787D]">手段
           <select value={channel} onChange={e => setChannel(e.target.value as CommChannel)} className={field}>{(['email', 'wechat', 'phone', 'meeting', 'memo'] as CommChannel[]).map(c => <option key={c} value={c}>{CHANNEL[c]}</option>)}</select></label>
+        </>}
         <label className="block text-[11px] text-[#84787D]">本文
           <textarea disabled={pending} value={body} onChange={e => edit({ body: e.target.value })} rows={5} maxLength={4000} className={field + ' py-2'} /></label>
         {party==='factory' && requestedFactory && !factory && <p role="alert" className="ux-callout">
           送付時の工場を現在の見積先で確認できません。記録を管理者と照合してください。</p>}
-        {party === 'factory' && mode === 'out' && (context.factories.length > 1 || !factory&&!!context.factories.length) && <label className="block text-[11px] text-[#84787D]">送り先の工場
+        {!prepared && party === 'factory' && mode === 'out' && (context.factories.length > 1 || !factory&&!!context.factories.length) && <label className="block text-[11px] text-[#84787D]">送り先の工場
           <select value={factoryId} onChange={e => setFactoryId(e.target.value)} className={field}>{!factory&&<option value={factoryId} disabled>工場を選択</option>}{context.factories.map(f => <option key={f.id} value={f.id}>{f.name}</option>)}</select></label>}
         {canMail && party === 'client' && <p className="break-all text-[11px] text-[#84787D]">宛先: {context.clientEmail ? `${context.clientContact || '担当者'} <${context.clientEmail}>` : '担当者のメールアドレスが未登録'}</p>}
         {canMail && party === 'factory' && <p className="break-all text-[11px] text-[#84787D]">宛先: {!factory ? 'この案件で見積をもらっている工場がありません' : factory.email ? `${factory.name} <${factory.email}>（中国語の部分だけ送ります）` : `${factory.name} のメールアドレスが未登録`}</p>}
@@ -203,15 +220,15 @@ export function TalkPanel({ dealId, talks, context, requestedFactory }: { reques
           </div>}
         {canMail && <p className="text-[11px] text-[#84787D]">{context.replyReady ? '相手がこのメールに返信すると、ここに自動で入ります' : '返信の自動取り込みは未設定です（届いた返信は「相手から届いた」で記録してください）'}</p>}
         <div className="flex flex-wrap justify-end gap-2">
-          <button type="button" disabled={pending || !body.trim()} className={ghost} onClick={() => submit(false)}>記録する</button>
+          {!prepared&&<button type="button" disabled={pending || !body.trim()} className={ghost} onClick={() => submit(false)}>記録する</button>}
           {party === 'factory' && mode === 'out' && channel === 'wechat' && <button type="button" disabled={!forFactory} className={ghost} onClick={copy}>{copied ? 'コピーしました' : '中国語の部分をコピー'}</button>}
-          {party === 'factory' && mode === 'out' && factory && <button type="button" disabled={pending || !context.linkReady} className={ghost} onClick={makeLink}>返信ページのリンクをコピー</button>}
+          {!prepared&&party === 'factory' && mode === 'out' && factory && <button type="button" disabled={pending || !context.linkReady} className={ghost} onClick={makeLink}>返信ページのリンクをコピー</button>}
           {canMail && <button type="button" disabled={pending || blocked || !body.trim() || !mailTo || !context.mailReady} className={dark} onClick={() => setReview(snapshot)}>メールで送る</button>}
         </div>
         {party === 'factory' && mode === 'out' && link?.factoryId === factoryId && <p role="status" className="break-all rounded-[12px] border border-[#E2E1DA] bg-[#FBFAF6] p-2 text-[11px]">{link.copied ? 'コピーしました。' : 'コピーできませんでした。下のリンクを写してください。'}{factory?.name} がこのページに書いた返事と写真は、ここに自動で入ります。<br />{link.url}</p>}
         {party === 'factory' && mode === 'out' && factory && !context.linkReady && <p><span className="inline-block rounded-full bg-[#FFD8C2] px-2.5 py-1 text-[11px] font-bold text-[#B03616]">返信ページの設定がありません</span></p>}
         {canMail && !context.mailReady && <p><span className="inline-block rounded-full bg-[#FFD8C2] px-2.5 py-1 text-[11px] font-bold text-[#B03616]">メール送信の設定がありません</span></p>}
-        <div className="rounded-[12px] border border-[#E2E1DA] p-2">
+        {!prepared&&<div className="rounded-[12px] border border-[#E2E1DA] p-2">
           {party === 'factory' && context.factories.length > 1 && <p className="text-xs">複数の工場があるため、受信履歴は下書きに使いません。</p>}
           <label className="block text-[11px] text-[#84787D]">AIへの指示（空でも可）
             <input value={hint} onChange={e => edit({ hint: e.target.value })} maxLength={500} className={field} /></label>
@@ -219,12 +236,13 @@ export function TalkPanel({ dealId, talks, context, requestedFactory }: { reques
             {!context.aiReady && <p className="mr-auto"><span className="inline-block rounded-full bg-[#FFD8C2] px-2.5 py-1 text-[11px] font-bold text-[#B03616]">AIの設定がありません</span></p>}
             <button type="button" disabled={drafting || pending || !context.aiReady || channel === 'memo'} className={ghost} onClick={draft}>{drafting ? '下書き中…' : `${party === 'client' ? '顧客' : '工場'}あての下書きをAIでつくる`}</button>
           </div>
-        </div>
+        </div>}
       </fieldset>
       {review && <WorkDialog title="メールの送信確認" close={() => setReview(null)}>
         <div className="work-review">
           <p>{party === 'client' ? '顧客　' + (context.clientContact || '') : '工場　' + factory?.name}</p>
-          <strong>{mailTo}</strong>
+          <strong className="break-all">{mailTo}</strong>
+          {prepared&&<p>引き継ぎの初回連絡として受付結果を記録します。</p>}
           <p className="whitespace-pre-wrap">{party === 'client' ? body : forFactory}</p>
           {(blocked||snapshot!==review)&&<p role="alert">宛先か履歴が変わりました。閉じて確認し直してください。</p>}
           <button className="work-primary" type="button" disabled={pending || blocked || snapshot!==review || !mailTo || (party === 'factory' && !forFactory)} onClick={() => submit(true)}>この宛先に送信する</button>

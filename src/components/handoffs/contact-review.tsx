@@ -2,7 +2,7 @@
 
 import * as React from 'react'
 import Link from 'next/link'
-import { contactCheck, reviewedWording, requestTitle, reviewRequests, type Correspondence } from '@/lib/handoffs/correspondence'
+import { contactCheck, prepareFirstContact, reviewedWording, requestTitle, reviewRequests, type Correspondence } from '@/lib/handoffs/correspondence'
 import { japanTime } from '@/lib/handoffs/domain'
 import type { HandoffDetails } from '@/lib/handoffs/types'
 
@@ -12,10 +12,12 @@ const labels={email:'メール',wechat:'WeChat',link:'返信ページ',phone:'�
 const sendState={draft:'未送信',accepted:'送信受付済み・回答は未確認',unknown:'送信結果不明',rejected:'送信失敗'}
 type Request = ReturnType<typeof reviewRequests>[number]
 
-export function ContactEvidence({item,check,open,dealId}:{
+export function ContactEvidence({item,check,open,dealId,prepare}:{
+  prepare?:(verified:number|null,unanswered:number|null)=>boolean
   dealId?:string
   item:Request; check:ReturnType<typeof contactCheck>; open:Correspondence['open']
 }) {
+  const [stale,setStale]=React.useState(false)
   const [verified,setVerified]=React.useState<number|null>(null)
   const [unanswered,setUnanswered]=React.useState<number|null>(null)
   const inspect=(channel:'record'|'chat')=>{
@@ -65,12 +67,19 @@ export function ContactEvidence({item,check,open,dealId}:{
         <p lang="ja">{template.ja}</p>
         {template.zh && <p lang="zh-CN"><span className={muted} lang="ja">中国語訳　</span>{template.zh}</p>}
         <p className={muted}>定型文です。案件の情報や受信本文は含みません。ここからは送信されません。</p>
+        {check.template==='ask'&&prepare&&<button className={button} type="button" onClick={()=>{
+          const moved=prepare(verified,unanswered)
+          setStale(!moved)
+          if(moved){setVerified(null);setUnanswered(null)}
+        }}>トークで文案を編集する</button>}
+        {stale&&<p role="alert">宛先や前回の送付を確認できません。再読み込みして送付履歴を確認してください。</p>}
       </div>}
     </fieldset>}
   </div>
 }
 
-export function ContactReview({dealId,details,correspondence:c,now}:{
+export function ContactReview({dealId,details,correspondence:c,now,refresh}:{
+  refresh?:()=>void
   dealId:string;details:HandoffDetails;correspondence:Correspondence;now:number
 }) {
   const items=reviewRequests(dealId,details,c)
@@ -92,7 +101,13 @@ export function ContactReview({dealId,details,correspondence:c,now}:{
         </select>
       </label>}
       {item && check && <ContactEvidence key={[item.id,now,item.status,check.target?.address,check.stop].join('/')}
-        dealId={dealId} item={item} check={check} open={c.open}/>}
+        dealId={dealId} item={item} check={check} open={c.open}
+        prepare={c.prepare&&c.context.mailReady&&refresh?(verified,unanswered)=>{
+          const draft=prepareFirstContact(dealId,details,c,item,verified,unanswered,Date.now(),crypto.randomUUID(),refresh)
+          if(!draft||!c.prepare)return false
+          c.prepare(draft)
+          return true
+        }:undefined}/>}
     </>}
   </details>
 }

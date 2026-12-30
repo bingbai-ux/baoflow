@@ -11,6 +11,14 @@ test('staff mail claim rechecks the active case, destination and version. Only a
     await db.exec(`
       create role anon; create role authenticated; create role service_role;
       create schema auth;
+      create schema bao_handoffs;
+      create table bao_handoffs.notices(id uuid primary key default gen_random_uuid(),source_id uuid,deal_id uuid,client_id uuid,
+        party text,kind text,status text default 'draft',superseded_at timestamptz,confirmed_at timestamptz);
+      create table bao_handoffs.tasks(id uuid,deal_id uuid,client_id uuid,party text,subject text,subject_id uuid,
+        thread_id uuid,depends_on uuid,opened_at timestamptz default clock_timestamp(),responded_at timestamptz,closed_at timestamptz);
+      create table bao_handoffs.dates(id uuid,deal_id uuid,client_id uuid,kind text,next_at timestamptz,
+        recorded_at timestamptz default clock_timestamp(),seq bigint generated always as identity);
+      create table factory_purchase_orders(id uuid,deal_id uuid,factory_id uuid,status text);
       create table profiles(id uuid primary key,role text);
       create function auth.uid() returns uuid language sql stable as $$ select current_setting('test.actor',true)::uuid $$;
       create function is_staff() returns boolean language sql stable security definer as $$
@@ -21,7 +29,7 @@ test('staff mail claim rechecks the active case, destination and version. Only a
       create table factories(id uuid primary key,factory_name text,contact_email text);
       create table deal_quotes(deal_id uuid,factory_id uuid);
       create table deal_communications(id uuid primary key default gen_random_uuid(),deal_id uuid,author_user_id uuid,author_role text,
-        channel text,subject text,body text,occurred_at timestamptz);
+        channel text,subject text,body text,occurred_at timestamptz,created_at timestamptz default clock_timestamp(),needs_followup boolean default false);
       create table deal_status_history(deal_id uuid,from_status text,to_status text,from_simple_status text,to_simple_status text,
         changed_by uuid,note text,kind text);
       insert into profiles values('${actor}','sales'),('${boss}','admin'),('${other}','client');
@@ -50,9 +58,25 @@ test('staff mail claim rechecks the active case, destination and version. Only a
       {dealCode:'other'},{company:null},{clientId:uuid()},{revision:2},{subject:'bad\r\nCC: leak'},plant]){
       await assert.rejects(send(uuid(),changed),/CHANGED|INVALID/)
     }
+    const notice=uuid()
+    await root(`insert into bao_handoffs.notices(source_id,deal_id,client_id,party,kind) values
+      ('${notice}','${deal}','${customer}','client','propose');
+      insert into bao_handoffs.dates(id,deal_id,client_id,kind,next_at) values
+        ('${notice}','${deal}','${customer}','propose',now()+interval '1 day')`)
+    await as()
+    await assert.rejects(send(uuid(),{noticeSource:notice}),/TALK_NOTICE_CHANGED/)
+    await root(`update deals set contact_id='${contact}';update bao_handoffs.dates set next_at=now()-interval '1 hour'`)
+    await as()
+    await assert.rejects(send(uuid(),{noticeSource:notice}),/TALK_NOTICE_CHANGED/)
+    await root("update bao_handoffs.dates set next_at=now()+interval '1 day'")
+    await as()
     const key=uuid()
+    envelope.noticeSource=notice
     const first=await send(key)
     assert.equal(first.claimed,true)
+    await root('select 1;')
+    assert.equal(await one('select status from bao_handoffs.notices'),'unknown')
+    await as()
     assert.equal((await send(key)).claimed,false)
     await assert.rejects(send(key,{fingerprint:'0'.repeat(64)}),/CHANGED/)
     await assert.rejects(send(),/PENDING/)
@@ -84,10 +108,14 @@ test('staff mail claim rechecks the active case, destination and version. Only a
     assert.equal(await count('deal_communications'),1)
     assert.equal(await count('deal_status_history'),1)
     assert.equal(await one('select body from bao_talk.requests'),null)
+    assert.equal(await one('select status from bao_handoffs.notices'),'accepted')
+    assert.equal(await one('select confirmed_at from bao_handoffs.notices'),null)
+    assert.equal(await count('bao_handoffs.dates'),1)
     assert.equal(await one('select body from deal_communications'),'CONFIDENTIAL')
     await as()
     assert.equal((await send(key)).messageId,ack.messageId)
     await assert.rejects(send(),/CHANGED/)
+    delete envelope.noticeSource
     const secondKey=uuid(),second=await send(secondKey,{revision:statuses[0].revision})
     const plantKey=uuid(),third=await send(plantKey,plant)
     await root('set role service_role;')
@@ -107,13 +135,36 @@ test('staff mail claim rechecks the active case, destination and version. Only a
     assert.equal(await count('deal_communications'),2)
     assert.equal(await count('deal_status_history'),2)
     assert.equal(await one("select count(*)::int from phase1_talk_receipts where status='accepted' and first_unknown_at is not null"),1)
+    const task=uuid(),po=uuid(),job=uuid()
+    const guided={...plant,revision:latest[0].revision,noticeSource:task}
+    await root(`insert into bao_handoffs.notices(source_id,deal_id,client_id,party,kind)
+      values('${task}','${deal}','${customer}','factory','task');
+      insert into bao_handoffs.tasks(id,deal_id,client_id,party,subject,subject_id)
+        values('${task}','${deal}','${customer}','factory','order','${po}');
+      insert into factory_purchase_orders values('${po}','${deal}','${factory}','cancelled');`)
+    await as()
+    await assert.rejects(send(job,guided),/NOTICE_CHANGED/)
+    await root("update factory_purchase_orders set status='ordered';update bao_handoffs.tasks set responded_at=now()")
+    await as()
+    await assert.rejects(send(job,guided),/NOTICE_CHANGED/)
+    await root("update bao_handoffs.tasks set responded_at=null;update deal_communications set needs_followup=true")
+    await as()
+    await assert.rejects(send(job,guided),/NOTICE_CHANGED/)
+    await root("update deal_communications set needs_followup=false")
+    await as()
+    const reserved=await send(job,guided)
+    assert.equal(reserved.claimed,true)
+    await root("update bao_handoffs.notices set superseded_at=now() where kind='task';set role service_role;")
+    await finish(job,reserved.receipt,'accepted','factory-proof')
+    await root("select 1;")
+    assert.equal(await one("select status='accepted' and superseded_at is not null and confirmed_at is null from bao_handoffs.notices where kind='task'"),true)
     await root(`update factories set contact_email='different@example.test';`)
     await as()
     await assert.rejects(send(uuid(),{...plant,revision:latest[0].revision}),/CHANGED/)
     await root(`update deals set archived_at=now();`)
     await as()
     await assert.rejects(send(key),/CHANGED/)
-    assert.equal(await count('phase1_talk_receipts'),3)
+    assert.equal(await count('phase1_talk_receipts'),4)
     await db.exec('reset role;set role anon;')
     await assert.rejects(status(),/permission denied/)
   } finally {await db.close()}

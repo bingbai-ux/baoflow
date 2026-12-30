@@ -38,6 +38,7 @@ import { updateDealStatus } from '@/lib/actions/deal-status'
 import { createQuote } from '@/lib/actions/quotes'
 import { createFactoryOrder, createInboundForFactoryOrder, type FactoryOrderRow } from '@/lib/actions/factory-orders'
 import { WorkLog } from '@/components/operations/work-log-trigger'
+import type { PreparedTalk } from '@/lib/handoffs/correspondence'
 import { HandoffPanel } from '@/components/handoffs/handoff-panel'
 import { orderWork,type OrderFact } from '@/lib/process/order-work'
 import type {HandoffSummary} from '@/lib/handoffs/types'
@@ -311,6 +312,7 @@ export function DealFlow({
   const [infoOpen, setInfoOpen] = useState(false)
   const params = useSearchParams()
   const [contactsOpen, setContactsOpen] = useState(()=>params.get('panel')==='talk')
+  const [preparedMail,setPreparedMail]=useState<PreparedTalk|null>(null)
   const [contactChannel, setContactChannel] = useState<'record' | 'chat'>('record')
   const chatRef = useRef<HTMLElement>(null)
   const chatButton = useRef<HTMLButtonElement>(null)
@@ -689,7 +691,9 @@ export function DealFlow({
       </section>
       {handoffError&&<p className="ux-callout" role="alert">{handoffError}</p>}
       <HandoffPanel key={deal.id} initial={handoff}
-        correspondence={{records:communications,context:talkContext,orders:factoryOrders,contactBound:!!deal.contact_id,open:(channel)=>{setContactChannel(channel);setContactsOpen(true)}}} dealId={deal.id} readOnly={archived}/>
+        correspondence={{records:communications,context:talkContext,orders:factoryOrders,contactBound:!!deal.contact_id,
+          prepare:draft=>{setPreparedMail(draft);setContactChannel('record');setContactsOpen(true)},
+          open:(channel)=>{setContactChannel(channel);setContactsOpen(true)}}} dealId={deal.id} readOnly={archived}/>
       <div className="deal-split">
       <div className="min-w-0 flex-1">
       {approvedQuotes.some(q => !q.variant_id) && products.length === 0 && <p role="status" className="mb-3 rounded-[12px] border border-[#E2E1DA] bg-[#FFD8C2] p-3 text-[12px] text-[#351E28]">過去の採用見積には商品・仕様の紐付けがありません。元の見積と帳票は保持しています。閲覧・再発行はできますが、新しい工場発注の前に元資料で仕様を確認し、新しい商品・仕様と見積を登録してください。過去の見積を推測で紐付けないでください。</p>}
@@ -745,6 +749,7 @@ export function DealFlow({
         <div hidden={contactChannel !== 'record'}>
           <ContactEditor key={deal.id} active={contactsOpen && contactChannel === 'record'}>
             <TalkPanel key={deal.id} dealId={deal.id} talks={communications} context={talkContext}
+              prepared={preparedMail} closePrepared={()=>setPreparedMail(null)}
               requestedFactory={params.get('panel')==='talk'?params.get('forFactory'):null} />
           </ContactEditor>
         </div>

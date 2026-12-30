@@ -5,7 +5,7 @@ import type { Message } from '../src/lib/operations/records'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { ContactEvidence, ContactReview } from '../src/components/handoffs/contact-review'
-import { contactCheck, reviewedWording, quoteRecord, reviewRequests, type Correspondence } from '../src/lib/handoffs/correspondence'
+import { contactCheck, prepareFirstContact, reviewedWording, quoteRecord, reviewRequests, type Correspondence } from '../src/lib/handoffs/correspondence'
 import type { HandoffDetails, Task } from '../src/lib/handoffs/types'
 
 const dealId='example-deal'
@@ -170,4 +170,30 @@ test('response evidence · no guessed pairing or memo, enforce chronology, curre
     incoming:incoming.id,incomingVersion:incoming.stamp,confirmed:true,
   })
   assert.equal(recordedReply(task,external,0,incoming.id,answer.id,true),null)
+})
+
+test('a first-contact draft carries only the verified order and its public template to the existing talk composer',()=>{
+  const d={...details,tasks:[{...task,noticeStatus:'draft' as const}]}
+  const c={...source,context:{...source.context,mailReady:true,deliveries:[]}}
+  const prepare=(user:Correspondence=c,at:number|null=now)=>{
+    const r=reviewRequests(dealId,d,user)[0]
+    return prepareFirstContact(dealId,d,user,r,at,now,now,'one',()=>assert.fail('No writes or reload on preparation'))
+  }
+  const letter=prepare()!
+  assert.equal(letter.factoryId,'B')
+  assert.equal(letter.address,'b@example.test')
+  assert.equal(letter.party,'factory')
+  assert.equal(letter.source,task.id)
+  assert.match(letter.body,/请/)
+  assert.doesNotMatch(letter.body,/Inspect|internal|prototype|a@example|customer|订单金额/)
+  assert.equal(prepare(c,null),null)
+  assert.equal(prepare(c,now+1),null)
+  assert.equal(prepare({...c,records:[record]}),null)
+  assert.equal(prepare({...c,context:{...c.context,deliveries:null}}),null)
+  assert.equal(prepare({...c,context:{...c.context,mailReady:false}}),null)
+  for(const state of ['accepted','unknown','attempting','rejected'] as const){
+    const receipt={state,at:due,factoryId:'B',revision:1,party:'factory' as const}
+    assert.equal(prepare({...c,context:{...c.context,deliveries:[receipt]}}),null)
+    assert.ok(prepare({...c,context:{...c.context,deliveries:[{...receipt,factoryId:'A'}]}}))
+  }
 })

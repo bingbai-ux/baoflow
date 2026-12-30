@@ -44,6 +44,7 @@ export async function dispatchTalk(db:RPC,callback:RPC|null,deal:string,request:
   let receipt:string
   try{
     const {data,error}=await db.rpc('phase1_claim_talk_mail',{p_deal:deal,p_request:request,p_letter:letter})
+    if(error?.message==='TALK_NOTICE_CHANGED')return {error:'引き継ぎや連絡記録が変わりました。送信せずに最新の依頼を確認してください。'}
     if(error)return {error:error.message==='TALK_CHANGED'?changed:error.message==='TALK_INVALID'?'入力と送付先を確認してください。':review}
     if(data?.claimed===false){
       return data.state==='accepted'&&uuid.test(data.messageId)?{error:null,messageId:data.messageId}:

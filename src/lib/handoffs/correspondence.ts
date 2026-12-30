@@ -6,9 +6,22 @@ import { PARTY } from '../process/work'
 import type { HandoffDetails, NoticeStatus, Party } from './types'
 
 type RecordRow = Pick<DealCommunication,'id'|'deal_id'|'author_role'|'channel'|'body'|'occurred_at'|'created_at'|'is_read'|'needs_followup'|'followup_date'>
+export interface PreparedTalk {
+  source:string
+  id:string
+  party:'client'|'factory'
+  address:string
+  recipientName:string
+  contactId:string|null
+  factoryId:string|null
+  body:string
+  revision:number
+  refresh:()=>void
+}
 export interface Correspondence {
   records: readonly RecordRow[]
-  context: Pick<TalkContext,'clientEmail'|'clientContact'|'factories'>
+  context: Pick<TalkContext,'clientEmail'|'clientContact'|'factories'|'contactId'|'deliveries'> & {mailReady?:boolean}
+  prepare?:(draft:PreparedTalk)=>void
   orders?: readonly Pick<FactoryOrderRow,'id'|'order_no'|'factory_id'|'deal_id'|'status'>[]
   contactBound?: boolean
   open: (tab:'record'|'chat')=>void
@@ -119,11 +132,14 @@ export function contactCheck(dealId:string,d:HandoffDetails,c:Correspondence,r:R
     !Number.isFinite(Date.parse(row.occurred_at)) || !Number.isFinite(Date.parse(row.created_at)) ||
     row.needs_followup || Date.parse(row.occurred_at)>=starts || Date.parse(row.created_at)>=starts))
   const evidence=records.filter(row=>external(row) && row.author_role===r.party)
-  const unknown = r.status==='unknown' || d.unresolvedParties?.includes(r.party) || d.notices.some(n=>n.party===r.party && n.status==='unknown' && !n.confirmedAt && !n.supersededAt)
+  const selectedFactory=target&&r.party==='factory'?c.context.factories.find(f=>f.email===target.address)?.id:null
+  const dispatch=target&&c.context.deliveries?.find(n=>n.party===r.party&&n.factoryId===selectedFactory)
+  const unknown = dispatch?.state==='unknown' || r.status==='unknown' || d.unresolvedParties?.includes(r.party) || d.notices.some(n=>n.party===r.party && n.status==='unknown' && !n.confirmedAt && !n.supersededAt)
   const due=r.dueAt ? Date.parse(r.dueAt) : NaN
   let stop=''
   if (!Number.isFinite(now) || !Number.isFinite(starts) || starts>now) stop='最新の案件記録を確認してください。'
   else if (unknown) stop='送信結果が不明です。再送せず送信記録を照合してください。'
+  else if (c.context.deliveries===null || dispatch?.state==='attempting') stop='トークの受付状況を照合してください。'
   else if (r.status==='rejected') stop='送信に失敗しています。宛先と失敗理由を確認してください。'
   else if (r.recordId || evidence.length) stop='受信記録があります。送信者と、この依頼への回答かどうかを確認してください。'
   else if (records.length) stop='この依頼との対応が不明な連絡記録があります。トークで確認してください。'
@@ -155,3 +171,22 @@ export function reviewedWording(request:Request,check:ReturnType<typeof contactC
 }
 
 export const requestTitle=(r:Request)=>PARTY[r.party]+' ・ '+r.title.replace(restricted,' ')
+
+// Copy a vetted template only. Internal task titles, original correspondence
+// and prior drafts never become outbound content on their own.
+export function prepareFirstContact(dealId:string,d:HandoffDetails,c:Correspondence,r:Request,
+  verifiedAt:number|null,unansweredAt:number|null,now:number,requestId:string,refresh:()=>void):PreparedTalk|null{
+  const check=contactCheck(dealId,d,c,r,now)
+  if (!c.context.mailReady || !c.context.deliveries || check.template!=='ask'|| !check.target ||
+    !(r.party==='client'||r.party==='factory')||!verifiedAt||!unansweredAt||verifiedAt>now||unansweredAt>now)return null
+  const text=reviewedWording(r,check,verifiedAt,unansweredAt)
+  if(!text)return null
+  const factoryId=r.party==='factory'?c.context.factories.find(f=>f.email===check.target!.address)?.id??null:null
+  const contactId=r.party==='client'?c.context.contactId??null:null
+  if (r.party==='client'?!contactId:!factoryId||!text.zh)return null
+  const last=c.context.deliveries.find(n=>n.party===r.party&&n.factoryId===factoryId)
+  if(last&&(last.state!=='accepted'||Date.parse(last.at)>=Date.parse(r.openedAt)))return null
+  return {source:r.id,id:requestId,party:r.party,address:check.target.address,
+    recipientName:check.target.name,contactId,factoryId,body:r.party==='factory'?text.zh!:text.ja,
+    revision:last?.revision??0,refresh}
+}
