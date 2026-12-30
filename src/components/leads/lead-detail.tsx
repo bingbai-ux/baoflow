@@ -1,11 +1,12 @@
 'use client'
 
 import Link from 'next/link'
+import { LeadEvidence } from './lead-evidence'
 import { useCallback, useState } from 'react'
 import { ClientProfileLink } from '@/components/process/client-profile-link'
 import { fetchLeadEvents } from '@/lib/actions/leads'
 import {
-  actions, channels, commissionPreview, nextLeadTask, phases, sources, staffLabel,
+  actions, channels, commissionPreview, nextLeadTask, phases, referralCheck, sources, staffLabel,
   type Lead, type LeadAction, type LeadEvent, type LinkedDeal, type Staff, type Term,
 } from '@/lib/leads/lead'
 import { LeadDialog } from './lead-dialog'
@@ -24,6 +25,7 @@ export function LeadDetail({ actor,today,lead,owners,deals,terms,history }:Props
   const dismiss=useCallback(()=>setEditor(undefined),[])
   const current = deals.find(d=>!d.mismatched && !d.archived)
   const lost=!!lead.lost_reason
+  const hasCandidate=deals.some(d=>d.term_revision!=null)
   const eligible=!!lead.qualified_at && !lost && lead.phase!=='review'
   const activeTerms=!lead.retired && terms[0]
   const edit=(action:LeadAction,main=false,deal?:LinkedDeal,title?:string)=>
@@ -48,7 +50,8 @@ export function LeadDetail({ actor,today,lead,owners,deals,terms,history }:Props
             {lead.due_on<today && <strong className="text-[var(--red)]"> 期限超過</strong>}</>}</p>
         <h2 className="text-base font-semibold">{nextLeadTask(lead)}</h2>
         {lost && <p className="mt-2 text-sm">失注理由　{lead.lost_reason}</p>}
-        {lead.phase==='review' && <p role="alert">担当者の在籍状況・取引先の関連付け・契約日時を確認してください。</p>}
+        {lead.phase==='review' && <p role="alert">{deals.some(d=>d.referral_check==='outside'||d.referral_check==='first') ?
+          '関連案件の紹介条件と受注日を照合してください。' : '担当者の在籍状況・取引先の関連付け・契約日時を確認してください。'}</p>}
       </div>
       <div className="flex flex-wrap gap-2">
         {lost ? edit('reopen',true) : <>
@@ -64,7 +67,10 @@ export function LeadDetail({ actor,today,lead,owners,deals,terms,history }:Props
           <h2 className="font-semibold">案件 {deals.length}件 <span className={hint}>うち契約済み {lead.won}件</span></h2>
           {!deals.length && <p className={hint}>{lead.qualified_at ? '作成済みの案件があれば関連付けてください。' : '商談を開始すると、案件を作成・関連付けできます。'}</p>}
           {deals.map(d=><div key={d.deal_id} className="space-y-2 border-t border-[var(--line)] pt-3">
-            {d.mismatched ? <p role="alert">取引先が一致しません。関連を再確認してください。</p> : <>
+            {d.mismatched ? <>
+              <p role="alert">取引先が一致しません。関連を再確認してください。</p>
+              {d.term_revision!=null && <div>元の紹介条件 第{d.term_revision}版　{edit('cancel_candidate',false,d)}</div>}
+            </> : <>
               <Link href={`/deals/${d.deal_id}`} prefetch={false} className="inline-flex min-h-11 items-center text-[14px] font-semibold text-[var(--accent)] hover:underline">
                 {d.deal_code}　{d.deal_name || '案件を開く'}
               </Link>
@@ -73,6 +79,9 @@ export function LeadDetail({ actor,today,lead,owners,deals,terms,history }:Props
                 {d.archived && ' · 保管済み'}
                 {d.term_revision!=null && ` · 紹介条件 第${d.term_revision}版で確認中（未精算）`}
               </p>
+              {d.term_revision!=null && <p className={hint}>
+                {referralCheck[d.referral_check ?? 'conflict'] || referralCheck.conflict}
+              </p>}
               <div className="flex flex-wrap gap-2">
                 {!d.archived && eligible && edit('channel',false,d)}
                 {d.term_revision!=null ? edit('cancel_candidate',false,d)
@@ -108,9 +117,11 @@ export function LeadDetail({ actor,today,lead,owners,deals,terms,history }:Props
               <div key={k} className="contents"><dt className={hint}>{k}</dt><dd className="whitespace-pre-wrap">{v || '未確認'}</dd></div>)}
           </dl>
           {!lost && <div className="flex flex-wrap gap-2">
-            {edit('profile')}{lead.won===0 && lead.phase!=='review' && edit('lose')}
+            {edit('profile')}{lead.won===0 && lead.phase!=='review' && (hasCandidate ?
+              <p className={hint}>失注にする場合は、先に関連案件の報酬候補を取り消してください。</p> : edit('lose'))}
           </div>}
         </section>
+        <LeadEvidence leadId={lead.id} clientId={lead.client_id} actorId={actor} />
         <History initial={history} leadId={lead.id} owners={owners} deals={deals} />
       </div>
     </div>

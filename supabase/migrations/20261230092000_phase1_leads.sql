@@ -122,13 +122,32 @@ select ld.lead_id, ld.deal_id, ld.channel, ld.term_revision, ld.linked_at,
        d.deal_code, d.deal_name, d.id is null as mismatched, d.archived_at is not null as archived,
        coalesce((select o.status in ('sent','approved') from public.price_offers o
                  where o.deal_id=d.id order by o.round desc limit 1),false) as quoted,
-       exists(select 1 from public.order_agreements a
-              where a.deal_id=d.id and a.status='agreed' and a.agreed_at is null) as missing_evidence,
-       exists(select 1 from public.order_agreements a
-              where a.deal_id=d.id and a.status='agreed' and a.agreed_at is not null) as agreed
+       signed.n<>signed.dated or signed.n>1 as missing_evidence,
+       signed.dated>0 as agreed,
+       -- Recheck provisional attributions after the agreement arrives. This
+       -- is never an authorization to post a fee, and never switches revisions.
+       case
+         when ld.term_revision is null then null
+         when d.id is null or d.archived_at is not null or l.lost_reason is not null or terms.lead_id is null
+           or signed.n<>signed.dated or signed.n>1 then 'conflict'
+         when terms.coverage='first' and exists(
+           select 1 from public.order_agreements a join public.deals original on original.id=a.deal_id
+           where original.client_id=l.client_id and a.deal_id<>ld.deal_id and a.status='agreed'
+             and (signed.sold_on is null or a.agreed_at is null or (a.agreed_at at time zone 'Asia/Tokyo')::date<=signed.sold_on)
+         ) then 'first'
+         when coalesce(signed.sold_on,(statement_timestamp() at time zone 'Asia/Tokyo')::date)
+              not between terms.starts_on and terms.ends_on then 'outside'
+         when signed.n=0 then 'waiting'
+         else 'verify'
+       end as referral_check
 from public.sales_lead_deals ld
 join public.sales_leads l on l.id=ld.lead_id
 left join public.deals d on d.id=ld.deal_id and d.client_id=l.client_id
+left join public.sales_referral_terms terms on terms.lead_id=l.id and terms.revision=ld.term_revision
+cross join lateral (
+  select count(*) as n,count(a.agreed_at) as dated,min((a.agreed_at at time zone 'Asia/Tokyo')::date) as sold_on
+  from public.order_agreements a where a.deal_id=d.id and a.status='agreed'
+) signed
 where public.is_staff();
 
 create view public.sales_lead_queue with (security_invoker = true) as
@@ -150,7 +169,7 @@ from public.sales_leads l
 join public.profiles p on p.id=l.owner_id
 cross join lateral (
   select count(*) as case_count, count(*) filter (where c.agreed) as won, bool_or(c.quoted) as quoted,
-         bool_or(c.mismatched or c.missing_evidence) as mismatch
+         bool_or(c.mismatched or c.missing_evidence or c.referral_check in ('outside','first','conflict')) as mismatch
   from public.sales_lead_cases c where c.lead_id=l.id
 ) agg
 where public.is_staff();
@@ -325,6 +344,9 @@ begin
                 or exists(select 1 from public.order_agreements a where a.deal_id=x.deal_id and a.status in ('sent','agreed')))) then
       raise exception '請求・契約または取引先を案件で確認してください。失注として記録できません';
     end if;
+    if exists(select from public.sales_lead_deals x where x.lead_id=l.id and x.term_revision is not null) then
+      raise exception '案件に報酬候補が残っています。先に候補を取り消してから失注を記録してください';
+    end if;
     l.lost_reason:=note_text;
     l.next_action:=null;
     l.due_on:=null;
@@ -387,7 +409,10 @@ begin
     select * into ld from public.sales_lead_deals x where x.lead_id=l.id and x.deal_id=linked for update;
     if not found then raise exception 'このリードの案件を確認してください'; end if;
     select * into d from public.deals where id=linked for update;
-    if not found or d.client_id is distinct from l.client_id then raise exception '案件の取引先が変わっています'; end if;
+    -- A correction can release only an existing binding. Never return the
+    -- reassigned customer's details, create a new candidate or change a channel.
+    if not found or (cmd<>'cancel_candidate' and d.client_id is distinct from l.client_id)
+    then raise exception '案件の取引先が変わっています'; end if;
     if cmd='channel' then
       if d.archived_at is not null or ld.channel=p_input->>'channel' then raise exception '変更する受注経路を確認してください'; end if;
       update public.sales_lead_deals set channel=p_input->>'channel' where deal_id=linked;

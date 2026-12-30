@@ -30,7 +30,15 @@ export type Lead = Summary & {
   potential_sen: number | null; acquisition_sen: number | null; introduced_on: string | null
   qualified_at: string | null; lost_reason: string | null; last_term: number; retired: boolean
 }
+export const referralCheck = {
+  waiting:'受注前の候補です。契約後に対象期間を照合します。',
+  verify:'契約日と対象期間を照合済み。発生条件と金額を確認してください。',
+  conflict:'会社・案件・契約日時を照合できません。報酬の確認を保留してください。',
+  outside:'対象期間外です。候補を取り消し、適用する条件を確認してください。',
+  first:'初回限定です。先行または同日の受注を確認してください。',
+} as const
 export type LinkedDeal = {
+  referral_check: keyof typeof referralCheck | null
   deal_id: string; deal_code: string | null; deal_name: string | null; channel: Channel
   term_revision: number | null; mismatched: boolean; missing_evidence: boolean; archived: boolean; quoted: boolean; agreed: boolean
 }

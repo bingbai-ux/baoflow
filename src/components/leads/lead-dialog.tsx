@@ -118,7 +118,7 @@ export function LeadDialog({ action, actor, today, owners, lead, deal, dismiss }
     </div> : project && !clientId && lead ? <CompanySelection lead={lead} allowNew={action==='project'} choose={choose} />
       : <form onSubmit={submit} onChange={()=>setDirty(true)} data-case-unsaved={dirty} aria-busy={busy}>
         <fieldset disabled={busy || checking || !!frozen} className="grid min-w-0 gap-4 p-4 disabled:opacity-70">
-          {deal && <p className="text-sm font-semibold">{deal.deal_code} {deal.deal_name}</p>}
+          {deal && <p className="text-sm font-semibold">{deal.mismatched ? '取引先が変わった案件の元の候補を取り消します' : <>{deal.deal_code} {deal.deal_name}</>}</p>}
           {(action==='candidate' || action==='cancel_candidate') && <p className={hint}>
             {lead?.partner} の第{version}版。支払いや送金は行いません。
           </p>}

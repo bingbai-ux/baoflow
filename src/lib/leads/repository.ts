@@ -53,7 +53,7 @@ export async function readLeadDetail(db: Db, id: string) {
     db.from('sales_leads').select('version,industry,contact_name,challenge,potential_sen,acquisition_sen,introduced_on,qualified_at,lost_reason,last_term,retired').eq('id',id).maybeSingle(),
     readOwners(db),
     readPages<LinkedDeal & {id:string}>((from,to) => db.from('sales_lead_cases')
-      .select('id:deal_id,deal_id,deal_code,deal_name,channel,term_revision,mismatched,missing_evidence,archived,quoted,agreed',{count:'exact'})
+      .select('id:deal_id,deal_id,deal_code,deal_name,channel,term_revision,referral_check,mismatched,missing_evidence,archived,quoted,agreed',{count:'exact'})
       .eq('lead_id',id).order('linked_at',{ascending:false}).order('deal_id').range(from,to)),
     readPages<Term & {id:string}>(async(from,to) => {
       const page = await db.from('sales_referral_terms').select('revision,partner,coverage,starts_on,ends_on,rate_bps,tax_basis,freight_basis,exclusions,earned_when,cancelled_when,payment_terms,evidence,created_at',{count:'exact'})

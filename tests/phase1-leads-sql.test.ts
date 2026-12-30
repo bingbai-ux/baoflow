@@ -84,10 +84,26 @@ test('LMS単体SQL：既存案件作成の原子性、版履歴、実績由来�
     await save({...v(5),...terms})
     const target={action:'candidate',revision:'1',deal_id:deal.deal_id,note:'根拠'}
     await save({...v(6),...target})
+    await assert.rejects(save({...v(7),action:'lose',note:'失注'}),/報酬候補/)
     await save({...v(7),...terms,rate:'3.25',evidence:'版B'})
     await assert.rejects(save({...v(8),...target,revision:'2'}),/既存/)
     assert.deepEqual((await db.query('select term_revision from sales_lead_cases')).rows,[{term_revision:1}])
     assert.deepEqual((await db.query('select rate_bps from sales_referral_terms order by revision')).rows,[{rate_bps:685},{rate_bps:325}])
+    const check=async()=>(await db.query("select referral_check from sales_lead_cases")).rows
+    assert.deepEqual(await check(),[{referral_check:'waiting'}])
+    await db.exec(`reset role;insert into order_agreements values('${deal.deal_id}','agreed','2100-02-01');
+      set role authenticated`)
+    assert.deepEqual(await check(),[{referral_check:'outside'}])
+    assert.equal(await phase(),'review')
+    await db.exec(`reset role;update order_agreements set agreed_at='2027-01-01' where deal_id='${deal.deal_id}';
+      set role authenticated`)
+    assert.deepEqual(await check(),[{referral_check:'verify'}])
+    const preceding=randomUUID()
+    await db.exec(`reset role;insert into deals(id,deal_code,client_id) values('${preceding}','PRECEDING','${a}');
+      insert into order_agreements values('${preceding}','agreed','2026-12-31');set role authenticated`)
+    assert.deepEqual(await check(),[{referral_check:'first'}])
+    await db.exec(`reset role;delete from order_agreements where deal_id in ('${deal.deal_id}','${preceding}');
+      delete from deals where id='${preceding}';set role authenticated`)
     await save({...v(8),...target,action:'cancel_candidate'})
     await assert.rejects(save({...v(9),...target}),/有効/)
     await save({...v(9),action:'retire',note:'契約見直し'})
