@@ -86,15 +86,13 @@ export async function listItemTransactions(
   itemId: string
 ): Promise<{ txs: InventoryTxRow[]; error: string | null }> {
   const supabase = await createClient()
-  const { data, error } = await supabase
+  const {rows,error}=await readPages<InventoryTxRow>((from,to)=>supabase
     .from('inventory_transactions')
-    .select('id, item_id, tx_type, quantity_delta, occurred_on, destination, note, created_at')
-    .eq('item_id', itemId)
-    .order('occurred_on', { ascending: false })
-    .order('created_at', { ascending: false })
-    .limit(50)
-  if (error) return { txs: [], error: error.message }
-  return { txs: (data || []) as InventoryTxRow[], error: null }
+    .select('id,item_id,tx_type,quantity_delta,occurred_on,destination,note,created_at',{count:'exact'})
+    .eq('item_id',itemId).order('occurred_on',{ascending:false}).order('created_at',{ascending:false})
+    .order('id').range(from,to).returns<InventoryTxRow[]>())
+  if(error||rows.some(t=>t.item_id!==itemId))return {txs:[],error:'入出庫の記録を確認できませんでした。'}
+  return {txs:rows,error:null}
 }
 
 export interface CreateInventoryItemInput {

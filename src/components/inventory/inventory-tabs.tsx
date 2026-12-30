@@ -13,14 +13,15 @@ import type { InventoryItemRow, OutboundHistoryRow } from '@/lib/actions/invento
 import type { InboundShipmentRow } from '@/lib/actions/inbound'
 import type { ShipmentRequestRow } from '@/lib/actions/shipment-requests'
 
-interface ClientOpt {
+export interface ClientOpt {
   id: string
   email?: string | null
   company_name: string
   short_name: string | null
   storage_rate_config?: Record<string, unknown> | null
 }
-interface DealOpt {
+export interface DealOpt {
+  client_id:string|null
   id: string
   deal_code: string
   deal_name: string | null

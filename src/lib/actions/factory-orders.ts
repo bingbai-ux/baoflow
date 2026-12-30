@@ -2,6 +2,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { revalidatePath } from 'next/cache'
+import { readPages } from '@/lib/supabase/read-pages'
 import { createClient } from '@/lib/supabase/server'
 import { requireSalesAccess } from './deal-access'
 import { createInboundShipment } from './inbound'
@@ -24,10 +25,13 @@ export interface FactoryOrderRow {
 
 export async function listFactoryOrders(dealId?: string): Promise<{ orders: FactoryOrderRow[]; error: string | null }> {
   const supabase = await createClient()
-  let query = supabase.from('factory_purchase_orders').select('*,factory:factories(factory_name)').order('created_at', { ascending: false })
-  if (dealId) query = query.eq('deal_id', dealId)
-  const { data, error } = await query
-  return { orders: (data || []) as FactoryOrderRow[], error: error ? inventoryRpcError(error) : null }
+  const {rows,error}=await readPages<FactoryOrderRow>((from,to)=>{
+    let query=supabase.from('factory_purchase_orders').select('*,factory:factories(factory_name)',{count:'exact'})
+    if(dealId)query=query.eq('deal_id',dealId)
+    return query.order('created_at',{ascending:false}).order('id').range(from,to).returns<FactoryOrderRow[]>()
+  })
+  if(error||(dealId&&rows.some(row=>row.deal_id!==dealId)))return {orders:[],error:'発注情報を確認できませんでした。もう一度読み込んでください。'}
+  return {orders:rows,error:null}
 }
 
 /** Approval and immutable factory-facing purchase snapshot; does not send email. */

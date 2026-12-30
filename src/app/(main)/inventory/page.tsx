@@ -1,9 +1,10 @@
+import { readPages } from '@/lib/supabase/read-pages'
 import { createClient } from '@/lib/supabase/server'
 import { notFound, redirect } from 'next/navigation'
 import { listInventory, listOutboundHistory } from '@/lib/actions/inventory'
 import { listInboundShipments } from '@/lib/actions/inbound'
 import { listShipmentRequests } from '@/lib/actions/shipment-requests'
-import { InventoryTabs, type InventoryTab } from '@/components/inventory/inventory-tabs'
+import { InventoryTabs, type InventoryTab, type ClientOpt as ClientOption, type DealOpt as DealOption } from '@/components/inventory/inventory-tabs'
 
 // Sprint 12: 在庫保管サービス (スタッフ)。
 // 在庫台帳 / 入庫予定(輸送追跡・検収) / 出荷依頼 / 発送履歴 / 保管料。
@@ -22,15 +23,14 @@ export default async function InventoryPage({ searchParams }: Props) {
 
   const dealId = params.forDeal || params.deal
   if (dealId && !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(dealId)) notFound()
-  const [stock, { data: clients, error: clientsError }, { data: deals, error: dealsError }, inb, reqs, out, focus, freight] = await Promise.all([
+  const [stock, { rows: clients, error: clientsError }, { rows: deals, error: dealsError }, inb, reqs, out, focus, freight] = await Promise.all([
     listInventory(),
-    supabase.from('clients').select('id, company_name, short_name, email, storage_rate_config').order('company_name'),
-    supabase
-      .from('deals')
-      .select('id, deal_code, deal_name')
-      .is('archived_at', null)
-      .order('last_activity_at', { ascending: false })
-      .limit(100),
+    readPages<ClientOption>((from,to)=>supabase.from('clients')
+      .select('id,company_name,short_name,email,storage_rate_config',{count:'exact'})
+      .order('company_name').order('id').range(from,to).returns<ClientOption[]>()),
+    readPages<DealOption>((from,to)=>supabase.from('deals')
+      .select('id,deal_code,deal_name,client_id',{count:'exact'})
+      .is('archived_at',null).order('last_activity_at',{ascending:false}).order('id').range(from,to).returns<DealOption[]>()),
     listInboundShipments(dealId),
     listShipmentRequests(),
     listOutboundHistory(),

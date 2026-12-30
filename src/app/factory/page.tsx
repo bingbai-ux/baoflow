@@ -19,15 +19,14 @@ export default async function FactoryHome({ searchParams }: { searchParams: Prom
   const supabase = await createClient()
   const profile=await pageActor(supabase,'factory')
 
-  const [rfqs, purchaseOrders, { view: requested }] = await Promise.all([
+  const [rfqs, purchaseOrders, { view: requested }, {data:factory,error:factoryError}] = await Promise.all([
     portalFactoryRfqs().catch(() => null),
     listFactoryOrders(),
     searchParams,
+    profile.factory_id
+      ? supabase.from('factories').select('factory_name, name_cn').eq('id', profile.factory_id).single()
+      : {data:null,error:null},
   ])
-
-  const { data: factory, error: factoryError } = profile.factory_id
-    ? await supabase.from('factories').select('factory_name, name_cn').eq('id', profile.factory_id).single()
-    : { data: null, error: null }
   if (factoryError || !rfqs || (profile.factory_id && !factory)) {
     return (
       <PortalShell title="Factory Portal / 工厂端" loginPath="/factory/login" userLabel={profile.label}>
@@ -74,7 +73,9 @@ export default async function FactoryHome({ searchParams }: { searchParams: Prom
           </div>
         ) : (
           <>
-            {purchaseOrders.error && <p role="alert">Orders could not be loaded. / 订单暂时无法加载，请重试。</p>}
+            {purchaseOrders.error && <p role="alert">Orders could not be loaded. / 订单暂时无法加载。
+              <a className="inline-flex items-center min-h-11 underline" href="/factory?view=orders">重新加载 / Reload</a>
+            </p>}
             {view === 'rfqs' && <section>
               <h2 className="text-[14px] font-display font-bold mb-2">
                 Open RFQs / 待回复询价 ({open.length})

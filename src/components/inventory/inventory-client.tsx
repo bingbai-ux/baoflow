@@ -16,18 +16,9 @@ import {
 } from '@/lib/actions/inventory'
 import { useUi } from '@/components/ui/ui-store'
 import { formatDate } from '@/lib/utils/format'
+import { quantityGroups } from '@/lib/warehouse/stock-ledger'
+import type { ClientOpt as ClientOption, DealOpt as DealOption } from './inventory-tabs'
 import {SearchField,matchesSearch} from '@/components/ui/search-field'
-
-interface ClientOption {
-  id: string
-  company_name: string
-  short_name: string | null
-}
-interface DealOption {
-  id: string
-  deal_code: string
-  deal_name: string | null
-}
 
 const TX_LABEL: Record<InventoryTxRow['tx_type'], string> = {
   inbound: '入庫',
@@ -45,9 +36,11 @@ export function InventoryClient({
   deals: DealOption[]
 }) {
   const [search, setSearch] = useState('')
-  const visibleItems=items.filter(item=>matchesSearch(search,[item.item_name,clients.find(c=>c.id===item.client_id)?.company_name]))
+  const companies=new Map(clients.map(client=>[client.id,client.company_name]))
+  const visibleItems=items.filter(item=>matchesSearch(search,[item.item_name,item.item_code,item.warehouse_name,
+    item.client_id?companies.get(item.client_id):null,item.client?.short_name,item.deal?.deal_code]))
   const [showNew, setShowNew] = useState(false)
-  const totalQty = items.reduce((s, i) => s + i.quantity_on_hand, 0)
+  const groups=quantityGroups(items)
   const lowCount = items.filter((i) => i.quantity_on_hand <= 0).length
 
   return (
@@ -56,12 +49,12 @@ export function InventoryClient({
         <div>
           <h2 className="font-display text-[15px] font-extrabold text-[#351E28]">在庫台帳</h2>
           <p className="text-[12.5px] text-[#84787D] font-body mt-1">
-            物流倉庫にある商品 <span className="fc-num">{items.length}件</span> · 合計{' '}
-            <span className="fc-num">{totalQty.toLocaleString()}点</span>
+            倉庫の商品 <span className="fc-num">{items.length}件</span>
+            {groups.map(g=><span className="fc-num" key={g.unit}> ・ {g.quantity.toLocaleString('ja-JP')}{g.unit}</span>)}
             {lowCount > 0 && (
               <span className="ml-1 text-[#B03616]">· 在庫切れ {lowCount}件</span>
             )}
-            。入庫・出庫はこの台帳に記録します。
+            <span className="block mt-1">既存商品は行の「入庫」「出庫」から記録します。</span>
           </p>
         </div>
         <button
@@ -86,7 +79,7 @@ export function InventoryClient({
         </div>
       ) : (
         <div className="bg-white rounded-[16px] border border-[#E2E1DA] overflow-x-auto">
-          <div className="min-w-[800px] grid grid-cols-[minmax(0,2fr)_minmax(0,1.2fr)_minmax(0,1fr)_90px_70px_minmax(0,1fr)_150px] gap-2 px-4 py-2 bg-[#FBFAF6] border-b border-[#E2E1DA] text-[11px] font-bold text-[#84787D]">
+          <div className="hidden lg:grid grid-cols-[minmax(0,2fr)_minmax(0,1.2fr)_minmax(0,1fr)_90px_70px_minmax(0,1fr)_150px] gap-2 px-4 py-2 bg-[#FBFAF6] border-b border-[#E2E1DA] text-[11px] font-bold text-[#84787D]">
             <span>商品</span>
             <span>クライアント</span>
             <span>案件</span>
@@ -109,31 +102,36 @@ function ItemRow({ item }: { item: InventoryItemRow }) {
   const [form, setForm] = useState<'inbound' | 'outbound' | null>(null)
   const [txs, setTxs] = useState<InventoryTxRow[] | null>(null)
 
-  const toggleOpen = async () => {
-    const next = !open
-    setOpen(next)
-    if (next && txs === null) {
-      const r = await listItemTransactions(item.id)
-      setTxs(r.txs)
-    }
+  const [problem,setProblem]=useState(false)
+  const [limit,setLimit]=useState(50)
+  const ticket=useRef(0)
+  async function refreshTxs(){
+    const current=++ticket.current
+    setTxs(null)
+    setProblem(false)
+    setLimit(50)
+    try{
+      const result=await listItemTransactions(item.id)
+      if(current!==ticket.current)return
+      if(result.error)setProblem(true)
+      else setTxs(result.txs)
+    }catch{if(current===ticket.current)setProblem(true)}
   }
-
-  const refreshTxs = async () => {
-    const r = await listItemTransactions(item.id)
-    setTxs(r.txs)
+  function toggleOpen(){
+    setOpen(!open)
+    if(!open)void refreshTxs()
   }
-
   const empty = item.quantity_on_hand <= 0
 
   return (
-    <div className="min-w-[800px] border-b border-[#EFEFEA] last:border-b-0">
+    <div className="min-w-0 border-b border-[#EFEFEA] last:border-b-0 [overflow-wrap:anywhere]">
       <div
-        className={`grid grid-cols-[minmax(0,2fr)_minmax(0,1.2fr)_minmax(0,1fr)_90px_70px_minmax(0,1fr)_150px] gap-2 px-4 py-2.5 items-center cursor-pointer hover:bg-[#FBFAF6] ${
+        className={`grid grid-cols-[minmax(0,1fr)_auto] lg:grid-cols-[minmax(0,2fr)_minmax(0,1.2fr)_minmax(0,1fr)_90px_70px_minmax(0,1fr)_150px] gap-2 px-4 py-2.5 items-center cursor-pointer hover:bg-[#FBFAF6] ${
           empty ? 'bg-[#FFD8C2]' : ''
         }`}
         onClick={toggleOpen}
       >
-        <div className="min-w-0 flex items-center gap-2">
+        <div className="min-w-0 flex items-center gap-2 max-lg:col-span-full">
           {item.thumbnail_url ? (
             // eslint-disable-next-line @next/next/no-img-element
             <img src={item.thumbnail_url} alt="" className="w-8 h-8 rounded-[8px] object-cover flex-shrink-0" />
@@ -141,9 +139,11 @@ function ItemRow({ item }: { item: InventoryItemRow }) {
             <span className="w-8 h-8 rounded-[8px] bg-[#EFEFEA] border border-[#E2E1DA] flex-shrink-0" />
           )}
           <div className="min-w-0">
-            <p className={`text-[12.5px] font-bold truncate ${empty ? 'text-[#B03616]' : 'text-[#351E28]'}`}>
-              {item.item_name}
-            </p>
+            <button type="button" aria-expanded={open} aria-controls={open?'movements-'+item.id:undefined}
+              aria-label={item.item_name+'の入出庫と写真'} onClick={event=>{event.stopPropagation();toggleOpen()}}
+              className="block min-h-11 text-left font-bold text-[14px] text-[var(--ink)]">
+              <span aria-hidden="true">{open?'▾ ':'▸ '}</span>{item.item_name}
+            </button>
             <p className={`text-[10.5px] truncate ${empty ? 'text-[#B03616] opacity-80' : 'text-[#84787D]'}`}>
               {item.item_code || ''}{item.spec_note ? ` · ${item.spec_note}` : ''}
             </p>
@@ -166,27 +166,28 @@ function ItemRow({ item }: { item: InventoryItemRow }) {
           )}
         </span>
         <span className={`text-right fc-num text-[13px] font-extrabold ${empty ? 'text-[#B03616]' : 'text-[#351E28]'}`}>
-          {item.quantity_on_hand.toLocaleString()}
+          <span className="lg:hidden mr-1">現在庫</span>
+          {item.quantity_on_hand.toLocaleString('ja-JP')}
           <span className="text-[10px] font-normal ml-0.5">{item.unit}</span>
         </span>
         <span className={`text-right fc-num text-[11.5px] ${empty ? 'text-[#B03616]' : 'text-[#84787D]'}`}>
-          {item.cartons_on_hand ?? '—'}
+          {item.cartons_on_hand ?? '—'}<span className="lg:hidden"> 箱</span>
         </span>
         <span className={`text-[11px] truncate ${empty ? 'text-[#B03616]' : 'text-[#84787D]'}`}>
-          {item.warehouse_name || '—'}
+          <span className="lg:hidden">倉庫　</span>{item.warehouse_name || '—'}
         </span>
-        <span className="text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+        <span className="text-right whitespace-nowrap max-lg:col-span-full" onClick={(e) => e.stopPropagation()}>
           <button
             type="button"
             onClick={() => { setOpen(true); setForm('inbound'); if (txs === null) refreshTxs() }}
-            className="rounded-full bg-white border border-[#E2E1DA] text-[#351E28] text-[10.5px] font-bold px-2.5 py-1 hover:bg-[#FBFAF6] mr-1"
+            className="rounded-full bg-white border border-[#E2E1DA] text-[var(--ink)] text-[13px] font-bold min-h-11 px-3 mr-1"
           >
             入庫
           </button>
           <button
             type="button"
             onClick={() => { setOpen(true); setForm('outbound'); if (txs === null) refreshTxs() }}
-            className="rounded-full bg-[#351E28] text-[#C9A2B8] text-[10.5px] font-bold px-2.5 py-1 hover:brightness-95"
+            className="rounded-full bg-[var(--ink)] text-white text-[13px] font-bold min-h-11 px-3"
           >
             出庫
           </button>
@@ -194,7 +195,7 @@ function ItemRow({ item }: { item: InventoryItemRow }) {
       </div>
 
       {open && (
-        <div className="bg-[#FBFAF6] border-t border-[#E2E1DA] px-4 py-3">
+        <div id={`movements-${item.id}`} className="min-w-0 bg-[var(--row)] border-t px-4 py-3">
           {form && (
             <TxForm
               item={item}
@@ -204,15 +205,19 @@ function ItemRow({ item }: { item: InventoryItemRow }) {
             />
           )}
           <PhotoUpload item={item} />
-          <p className="text-[11px] font-bold text-[#84787D] mb-1.5">入出庫の記録</p>
-          {txs === null ? (
-            <p className="text-[11px] text-[#84787D]">読み込み中…</p>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-[14px] font-bold">入出庫の記録{txs&&'　'+txs.length+'件'}</h3>
+            <button type="button" disabled={txs===null&&!problem} className="min-h-11 text-[13px] font-semibold text-[var(--accent)]"
+              onClick={()=>void refreshTxs()}>{problem?'もう一度読み込む':'記録を更新'}</button>
+          </div>
+          {problem?<p role="alert">入出庫の記録を確認できませんでした。再読み込みしてください。</p>:txs === null ? (
+            <p role="status">読み込み中…</p>
           ) : txs.length === 0 ? (
             <p className="text-[11px] text-[#84787D]">まだ記録がありません。</p>
           ) : (
             <ul className="space-y-1">
-              {txs.map((t) => (
-                <li key={t.id} className="grid grid-cols-[70px_52px_80px_minmax(0,1fr)] gap-2 text-[11px] items-baseline">
+              {txs.slice(0,limit).map((t) => (
+                <li key={t.id} className="grid grid-cols-[minmax(0,1fr)_42px_auto] md:grid-cols-[90px_52px_100px_minmax(0,1fr)] gap-2 border-b py-2 text-[12px] items-baseline">
                   <span className="fc-num text-[#84787D]">{formatDate(t.occurred_on)}</span>
                   <span className={`font-bold ${
                     t.tx_type === 'inbound' ? 'text-[#666C14]' : t.tx_type === 'outbound' ? 'text-[#B03616]' : 'text-[#33566F]'
@@ -220,15 +225,17 @@ function ItemRow({ item }: { item: InventoryItemRow }) {
                     {TX_LABEL[t.tx_type]}
                   </span>
                   <span className="fc-num text-right text-[#351E28]">
-                    {t.quantity_delta > 0 ? `+${t.quantity_delta.toLocaleString()}` : t.quantity_delta.toLocaleString()}
+                    {t.quantity_delta > 0 ? '+' : ''}{t.quantity_delta.toLocaleString('ja-JP')} {item.unit}
                   </span>
-                  <span className="text-[#84787D] truncate">
+                  <span className="text-[var(--muted)] max-md:col-span-full">
                     {[t.destination, t.note].filter(Boolean).join(' · ') || ''}
                   </span>
                 </li>
               ))}
             </ul>
           )}
+          {txs&&txs.length>limit&&<button type="button" className="min-h-11 text-[var(--accent)]"
+            onClick={()=>setLimit(n=>n+50)}>前の記録を表示（残り{txs.length-limit}件）</button>}
         </div>
       )}
     </div>
@@ -447,7 +454,10 @@ function NewItemForm({
         </label>
         <label className={labelCls}>
           クライアント
-          <select value={f.client_id} onChange={set('client_id')} className={inputCls}>
+          <select value={f.client_id} onChange={e=>{
+            const client_id=e.currentTarget.value
+            setF(prev=>({...prev,client_id,deal_id:''}))
+          }} className={inputCls}>
             <option value="">(選択)</option>
             {clients.map((c) => (
               <option key={c.id} value={c.id}>{c.short_name || c.company_name}</option>
@@ -456,9 +466,13 @@ function NewItemForm({
         </label>
         <label className={labelCls}>
           関連案件
-          <select value={f.deal_id} onChange={set('deal_id')} className={inputCls}>
+          <select value={f.deal_id} onChange={e=>{
+            const deal_id=e.currentTarget.value
+            const customer=deals.find(d=>d.id===deal_id)?.client_id
+            setF(prev=>({...prev,deal_id,client_id:customer||prev.client_id}))
+          }} className={inputCls}>
             <option value="">(なし)</option>
-            {deals.map((d) => (
+            {deals.filter(d=>!f.client_id||!d.client_id||d.client_id===f.client_id).map((d) => (
               <option key={d.id} value={d.id}>{d.deal_code} {d.deal_name || ''}</option>
             ))}
           </select>
