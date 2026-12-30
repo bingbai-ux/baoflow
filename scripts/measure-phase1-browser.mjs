@@ -23,6 +23,20 @@ const cookie=session=>({name:'sb-127-auth-token',value:'base64-'+Buffer.from(JSO
 
 async function benchmark({page,cohort,events,round,report,full}){
   const byKind={}
+  const reportRequests=(window,start)=>{
+    const calls=events.slice(start)
+    if(!calls.length||calls.some(c=>c.status>=400||!c.status))throw Error('REST failure during '+window)
+    if(!round){
+      const categories={}
+      for(const c of calls){
+        const item=categories[c.category]??={count:0,maxMs:0}
+        item.count++
+        item.maxMs=Math.max(item.maxMs,Math.round(c.ms))
+      }
+      report('requests',{cohort,window,count:calls.length,categories})
+    }
+    return calls
+  }
   const begin=events.length
   // The cold measurement uses a new browser context (empty HTTP cache).
   // Warm is a full reload of the same document, not a client-side swap.
@@ -44,20 +58,10 @@ async function benchmark({page,cohort,events,round,report,full}){
     if(await page.locator('main [role=alert]').count())throw Error('Case list reported an error')
     byKind[cycle]={usable,visible,ttfb:perf.ttfb,html:perf.html,kb:perf.transferred/1024,resources:perf.resources,font:perf.font}
   }
-  const calls=events.slice(begin)
-  if(calls.some(c=>c.status>=400||!c.status))throw Error('REST failure during list measurement')
+  const calls=reportRequests('first+reload',begin)
   if(!calls.length||!calls.some(c=>c.category==='phase1_handoff_summaries'))throw Error('Insufficient server measurement')
   if(calls.some(c=>c.category==='staff_client_finance_summary')||
     calls.filter(c=>c.category==='phase1_shared_finance').length!==2)throw Error('Finance must be read once per list')
-  if(!round){
-    const categories={}
-    for(const c of calls){
-      const item=categories[c.category]??={count:0,maxMs:0}
-      item.count++
-      item.maxMs=Math.max(item.maxMs,Math.round(c.ms))
-    }
-    report('requests',{cohort,window:'first+reload',categories})
-  }
   const search=page.locator(ready)
   await search.fill('PAPER-100')
   const measured=async(start,n)=>{
@@ -87,22 +91,36 @@ async function benchmark({page,cohort,events,round,report,full}){
     const item=page.locator(matrix+' [data-col=next] a').first()
     const action=await item.getAttribute('href')
     if(!action?.startsWith('/deals/'))throw Error('Missing next action')
+    const detailStart=events.length
+    await page.evaluate(()=>performance.clearResourceTimings())
     const beforeAction=performance.now()
     await item.press('Enter')
     await page.waitForFunction(()=>document.querySelector('#case-step-work')?.getBoundingClientRect().height>0)
     assert.equal(new URL(page.url()).pathname,new URL(action,origin).pathname)
     await frame(page)
     byKind.actions.detail=performance.now()-beforeAction
+    const detail=reportRequests('detail',detailStart)
+    const resources=await page.evaluate(()=>performance.getEntriesByType('resource').map(r=>({
+      latency:r.responseStart-r.startTime,size:r.transferSize,duration:r.duration,script:r.name.includes('/_next/static/')})))
+    byKind.detail={rest:detail.length,auth:detail.filter(c=>c.category==='auth').length,
+      profiles:detail.filter(c=>c.category==='profiles').length,
+      kb:resources.reduce((s,r)=>s+r.size,0)/1024,scriptKb:resources.filter(r=>r.script).reduce((s,r)=>s+r.size,0)/1024,
+      ttfb:Math.max(0,...resources.filter(r=>!r.script).map(r=>r.latency)),
+      longest:Math.max(0,...resources.map(r=>r.duration))}
     // Real entry point (with inventory and history reads); warm assets.
+    const homeStart=events.length
     const homeResponse=await page.goto(origin+'/',{waitUntil:'commit'})
     assert.equal(homeResponse?.status(),200)
     await rows(page,100)
     byKind.actions.home=await frame(page)
+    reportRequests('home',homeStart)
     if(await page.locator('main [role=alert]').count())throw Error('Home reported a data error')
+    const opsStart=events.length
     const ops=await page.goto(origin+'/analytics/operations',{waitUntil:'commit'})
     assert.equal(ops?.status(),200)
     await page.waitForFunction(()=>document.querySelector('main [aria-label="日別の対応"] tbody tr')?.getBoundingClientRect().height>0)
     byKind.actions.operations=await frame(page)
+    reportRequests('operations',opsStart)
     if(await page.locator('main [role=alert]').count())throw Error('Operation report reported a data error')
     if(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1))throw Error('Operation report overflow')
   }
@@ -158,7 +176,7 @@ export async function measureBrowser({env,staff,buyer,actor,rounds,report,percen
           data.push(sample)
         }finally{await context.close()}
       }
-      for(const label of ['first','reload','actions']){
+      for(const label of ['first','reload','actions','detail']){
         report('timing',{cohort,label,...Object.fromEntries(Object.keys(data[0][label]).map(field=>
           [field,percentiles(data.map(r=>r[label][field]))]))})
       }
