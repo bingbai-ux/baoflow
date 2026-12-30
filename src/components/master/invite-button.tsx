@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useTransition } from 'react'
+import { useRef, useState } from 'react'
 import { Copy, Link as LinkIcon } from 'lucide-react'
 import {
   createClientInvitation,
@@ -19,35 +19,41 @@ type Kind = keyof typeof labels
 
 /** 相手が新しい会社の情報を入力するフォーム。既存の会社へのログイン招待とは別。 */
 export function InviteButton({ kind }: {kind: Kind}) {
-  const [pending, start] = useTransition()
+  // Only this submission owns the close lock. A page refresh can outlive
+  // the action and must not keep the already displayed result modal locked.
+  const [pending, setPending] = useState(false)
+  const submitting = useRef(false)
   const [open, setOpen] = useState(false)
   const [url, setUrl] = useState('')
   const [error, setError] = useState('')
   const [copied, setCopied] = useState(false)
   const name = labels[kind]
   const close = () => {
-    if (pending) return
+    if (submitting.current) return
     setOpen(false)
     setUrl('')
     setError('')
     setCopied(false)
   }
-  const generate = () => {
-    if (pending || url) return
+  const generate = async () => {
+    if (submitting.current || url) return
+    submitting.current = true
+    setPending(true)
     setError('')
-    start(async () => {
-      try {
-        const result = kind === 'client' ? await createClientInvitation()
-          : kind === 'factory' ? await createFactoryInvitation() : await createPartnerInvitation(kind)
-        if (!result.token || result.error) {
-          setError(result.error || 'リンクを発行できませんでした。')
-          return
-        }
-        setUrl(`${window.location.origin}/external/${result.token}`)
-      } catch {
-        setError('発行結果を確認できません。再発行の前に運営へご確認ください。')
+    try {
+      const result = kind === 'client' ? await createClientInvitation()
+        : kind === 'factory' ? await createFactoryInvitation() : await createPartnerInvitation(kind)
+      if (!result.token || result.error) {
+        setError(result.error || 'リンクを発行できませんでした。')
+        return
       }
-    })
+      setUrl(`${window.location.origin}/external/${result.token}`)
+    } catch {
+      setError('発行結果を確認できません。再発行の前に運営へご確認ください。')
+    } finally {
+      submitting.current = false
+      setPending(false)
+    }
   }
   const copy = async () => {
     setError('')
