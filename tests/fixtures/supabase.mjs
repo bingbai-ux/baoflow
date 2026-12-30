@@ -97,6 +97,10 @@ const server=http.createServer(async(req,res)=>{
    send({messages:[],has_more:false});return
   }
   if(['case_chat_targets','client_sample_invoices'].includes(table)){send([]);return}
+  if(table==='phase1_shared_finance'){
+   send(Object.fromEntries(input.p_deal_ids.map(id=>[id,(db.fixture_finance||[]).filter(r=>r.deal_id===id&&r.status==='active')])))
+   return
+  }
   if(table==='staff_client_finance_summary'){send((db.fixture_finance||[]).filter(r=>r.deal_id===input.p_deal_id));return}
   if(table==='preview_quote_pricing_v2'||table==='save_quote_pricing_v2'){
    try{

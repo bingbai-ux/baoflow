@@ -192,14 +192,18 @@ async function withFinance(db: Database, rows: RawCase[]) {
     }
   }
   const active = rows.filter(r => !current.has(r.id)&&r.client_document_packets.some(p => p.status === 'active'))
-  for (let start=0; start<active.length; start+=6) {
-    await Promise.all(active.slice(start,start+6).map(async row => {
-      const {data,error} = await db.rpc('staff_client_finance_summary',{p_deal_id:row.id})
-      if (error || !Array.isArray(data) || !data.some(p => p.status === 'active')) {
+  for (let start=0; start<active.length; start+=200) {
+    const ids=active.slice(start,start+200).map(row=>row.id)
+    const {data,error}=await db.rpc('phase1_shared_finance',{p_deal_ids:ids})
+    for(const id of ids){
+      const records=data?.[id]
+      if(error||!Array.isArray(records)||!records.length||records.some(r=>!r||r.status!=='active'||
+        !['quotation','invoice'].includes(r.document_type)||typeof r.current_price!=='boolean'||
+        (r.document_type==='invoice'&&(!/^\d+$/.test(r.upfront_jpy)||!/^-?\d+$/.test(r.payment_totals?.net_jpy))))){
         throw new Error('共有済みの帳票と承認の状況を確認できませんでした')
       }
-      holds.set(row.id,financeNextAction(data as FinanceEvidence[]))
-    }))
+      holds.set(id,financeNextAction(records as FinanceEvidence[]))
+    }
   }
   return rows.map(row => caseRow(row,holds.get(row.id),current.get(row.id)))
 }

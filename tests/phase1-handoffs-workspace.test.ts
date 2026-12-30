@@ -32,17 +32,23 @@ test('case list · 100 synthetic deals share a single summary request and retain
     rfq_requests:[],customer_confirmations:[],price_offers:[],order_agreements:[],deal_receipts:[],
     production_sample_rounds:[],inbound_shipments:[],deal_intakes:null,deal_shipments:null,deal_productions:null,
     desired_delivery_date:schedule.desiredOn,sales_user:{display_name:'Same name'},sales_user_id:other,
-    client_document_packets:i===0 ? [{status:'active'}] : [],
+    client_document_packets:i%5===0 ? [{status:'active'}] : [],
   }))
   const c = { summaries:0,finance:0 }
+  let omit=false
   const db = {
     from(table:string){assert.equal(table,'deals'); return this},
     select(){return this},is(){return this},order(){return this},range(){return this},
     returns(){return Promise.resolve({data:raw,count:raw.length,error:null})},
     async rpc(name:string,args:{p_deal_ids:string[]}) {
-      if (name==='staff_client_finance_summary') {
+      if (name==='phase1_shared_finance') {
         c.finance++
-        return {data:[{document_type:'quotation',status:'active',current_price:true,decision:'revision_requested'}],error:null}
+        const ids=raw.filter(r=>r.client_document_packets.length).map(r=>r.id)
+        assert.deepEqual(args.p_deal_ids,ids)
+        if(omit)ids.pop()
+        return {data:Object.fromEntries(ids.map(id=>[id,[{
+          document_type:'quotation',status:'active',current_price:true,decision:'revision_requested',
+        }]])),error:null}
       }
       assert.equal(name,'phase1_handoff_summaries')
       assert.deepEqual(args.p_deal_ids,raw.map(d=>d.id))
@@ -60,6 +66,9 @@ test('case list · 100 synthetic deals share a single summary request and retain
   assert.deepEqual(c,{summaries:1,finance:1})
   assert.deepEqual(await loadCases(db),workspace.rows)
   assert.deepEqual(c,{summaries:1,finance:2})
+  assert.equal(workspace.rows.filter(r=>r.financialHold).length,20)
+  omit=true
+  await assert.rejects(loadCases(db),/共有済みの帳票/)
 })
 
 test('case list · safety, expired deadlines, payment checks and approvals precede routine work',()=>{

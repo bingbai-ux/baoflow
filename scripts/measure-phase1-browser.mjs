@@ -47,6 +47,8 @@ async function benchmark({page,cohort,events,round,report,full}){
   const calls=events.slice(begin)
   if(calls.some(c=>c.status>=400||!c.status))throw Error('REST failure during list measurement')
   if(!calls.length||!calls.some(c=>c.category==='phase1_handoff_summaries'))throw Error('Insufficient server measurement')
+  if(calls.some(c=>c.category==='staff_client_finance_summary')||
+    calls.filter(c=>c.category==='phase1_shared_finance').length!==2)throw Error('Finance must be read once per list')
   if(!round){
     const categories={}
     for(const c of calls){
@@ -78,7 +80,7 @@ async function benchmark({page,cohort,events,round,report,full}){
   t=await frame(page)
   await search.press('Enter')
   const clear=await measured(t,100)
-  if(events.slice(before).some(c=>['deals','phase1_handoff_summaries','staff_client_finance_summary'].includes(c.category)))
+  if(events.slice(before).some(c=>['deals','phase1_handoff_summaries','staff_client_finance_summary','phase1_shared_finance'].includes(c.category)))
     throw Error('List navigation refetched the same dataset')
   byKind.actions={filter,preview,clear}
   if(full){

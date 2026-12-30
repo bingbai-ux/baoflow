@@ -82,6 +82,20 @@ try{
   const customer=await ok(buyer.client.rpc('phase1_customer_dates',{p_deal_ids:ids}))
   assert.deepEqual(Object.keys(customer).sort(),own.sort())
   assert.ok(!/INTERNAL|ownerId|action|evidence|signals/.test(JSON.stringify(customer)))
+  const finance=(client,group)=>client.rpc('phase1_shared_finance',{p_deal_ids:group})
+  const legacy=ids.filter((_,i)=>(i+1)%5===0)
+  for(const actor of [buyer.client,db(status.ANON_KEY)])assert.ok((await finance(actor,legacy)).error)
+  for(const group of [[],[null],Array(201).fill(legacy[0])])assert.ok((await finance(staff.client,group)).error)
+  const combined=await ok(finance(staff.client,ids))
+  assert.deepEqual(Object.keys(combined).sort(),[...legacy].sort())
+  for(const id of legacy){
+    const old=await ok(staff.client.rpc('staff_client_finance_summary',{p_deal_id:id}))
+    assert.deepEqual(combined[id],old.filter(r=>r.status==='active').map(r=>({
+      document_type:r.document_type,status:r.status,decision:r.decision,current_price:r.current_price,
+      upfront_jpy:r.upfront_jpy,payment_totals:{net_jpy:r.payment_totals.net_jpy},
+    })))
+  }
+  report('assert',{sharedSummaries:legacy.length,invalidBatches:3,accessDenied:2})
   const baseline=await ok(summary(staff.client))
   assert.equal(Object.keys(baseline).length,100)
   assert.equal(Object.values(baseline).filter(row=>row.openCount).length,60)
