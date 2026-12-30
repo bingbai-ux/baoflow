@@ -71,13 +71,21 @@ export function ClientPortal({ clientName, items, requests, inbound, outbound, d
       item.scrollIntoView({block:'center'})
     }else item?.focus()
   },[tab])
+  // The active case takes priority. Keep the full dispatch menu on Stock and
+  // when opened by a saved URL. Do not invite an order for an empty stockroom.
+  const noStock=tab==='deals' && !items.length && !inbound.length
   const TABS: Array<{ id: Tab; label: string }> = [
     { id: 'deals', label: `案件の進捗 (${deals.length})` + (shipmentCount ? ` ・ 要確認 ${shipmentCount+answers}件` : answers ? ` ・ 要回答 ${answers}件` : '') },
-    { id: 'stock', label: `在庫 (${items.length})` },
+    { id: 'stock', label: noStock?'在庫 ・ 出荷':`在庫 (${items.length})` },
     { id: 'order', label: '出荷を依頼' },
     { id: 'history', label: `出荷依頼履歴 (${requests.length})` },
     { id: 'shipping', label: `発送履歴 (${outbound.length})` },
   ]
+  const visibleTabs=tab==='deals'?TABS.filter(({id})=>{
+    if(id==='history')return requests.length>0
+    if(id==='shipping')return outbound.length>0
+    return id!=='order'||items.length>0
+  }):TABS
 
   return (
     <div className="space-y-4">
@@ -105,7 +113,7 @@ export function ClientPortal({ clientName, items, requests, inbound, outbound, d
           {dates.error?'案件を開いて日程を再確認':awaiting?
             `納品日の提案を確認する（${awaiting}件）`:shipmentFirst?'確認が必要な案件を開く':'案件の進捗を確認する'}
         </button>}
-      <SectionNavigation label="お客様の表示" items={TABS} value={tab} onChange={setTab} />
+      <SectionNavigation label="お客様の表示" items={visibleTabs} value={tab} onChange={setTab} />
 
       {tab === 'stock' && <StockTab today={today} items={items} inbound={inbound} request={id => {setStartOrder(id);setTab('order')}} />}
       <div hidden={tab !== 'order'}>

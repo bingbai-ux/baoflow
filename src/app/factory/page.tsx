@@ -136,8 +136,8 @@ export default async function FactoryHome({ searchParams }: { searchParams: Prom
             {view === 'orders' && !purchaseOrders.error && <section className="bg-white rounded-[16px] border border-[#E2E1DA] p-4">
               <h2 className="text-[14px] font-bold mb-2">Purchase orders / 工厂订单</h2>
               {work===null ? <p role="alert">订单进度读取失败，请检查订单详情。 <a className="underline inline-flex items-center min-h-11" href="/factory?view=orders">重新加载</a></p>
-                : typed.length>0 ? <p className="mb-2 text-[13px]">{mine>0?'待我处理 '+mine+' 单 · 优先查看下方订单':'暂无待处理的新版订单'}</p>:null}
-              {!orders.length ? <p className="text-[12px] text-[#84787D]">No purchase orders yet. / 暂无订单。</p> : <SearchableCollection key="orders" locale="zh-CN" pageSize={10} label="搜索订单号或商品" empty={<p>暂无订单。</p>} categories={categories} rows={orders.map(({order,state,task,category}) => {
+                : typed.length>0 && orders.length>1 ? <p className="mb-2 text-[13px]">{mine>0?'待我处理 '+mine+' 单':'已更新进度，请查看下方订单'}</p>:null}
+              {!orders.length ? <p className="text-[12px] text-[#84787D]">No purchase orders yet. / 暂无订单。</p> : <SearchableCollection hideSingle key="orders" locale="zh-CN" pageSize={10} label="搜索订单号或商品" empty={<p>暂无订单。</p>} categories={categories} rows={orders.map(({order,state,task,category}) => {
                   const unit = orderUnit(order.snapshot)
                   return {id:order.id,text:`${order.order_no} ${order.snapshot.item_name||''} ${task?.zh||''}`,category,content:
                 <div key={order.id} className="py-3 border-b border-[#E2E1DA] last:border-b-0 text-[12.5px] [overflow-wrap:anywhere]">
