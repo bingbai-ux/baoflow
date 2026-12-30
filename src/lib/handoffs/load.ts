@@ -1,6 +1,7 @@
 import type { createClient } from '@/lib/supabase/server'
 import type { HandoffDetails, HandoffSummary } from './types'
 import { shippingLabels, type ShippingSignal } from './signals'
+import { readHandoffPage, HandoffReadBusy } from './read-limit'
 
 type Database = Awaited<ReturnType<typeof createClient>>
 export const handoffId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -83,14 +84,18 @@ async function summaries(db: Pick<Database, 'rpc'>, ids: readonly string[], cust
   for (let pos = 0; pos < valid.length; pos += 200) {
     const page = valid.slice(pos, pos + 200)
     try {
-      const { data, error } = await db.rpc(customer ? 'phase1_customer_dates' : 'phase1_handoff_summaries', { p_deal_ids: page })
+      const { data, error } = await readHandoffPage(() => {
+        const read = db.rpc(customer ? 'phase1_customer_dates' : 'phase1_handoff_summaries', { p_deal_ids: page })
+        return typeof read.abortSignal==='function' ? read.abortSignal(AbortSignal.timeout(8000)) : read
+      })
       if (error || !data) break
       for (const id of page) {
         const row: unknown = data[id.toLowerCase()]
         if (!isSummary(row) || (customer && hasStaffFields(row))) continue
         rows[id] = customer ? publicDates(row) : row
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof HandoffReadBusy) return { rows, error:error.message }
       break
     }
   }

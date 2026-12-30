@@ -37,7 +37,8 @@ try{
   const db=key=>createClient(url,key,{auth:{autoRefreshToken:false,persistSession:false},global:{fetch:(input,init={})=>{
     if(new URL(typeof input==='string'?input:input.url??input).origin!==url)throw Error('Non-local REST request')
     const done=network.start?.()
-    return fetch(input,{...init,signal:AbortSignal.timeout(10000),redirect:'error'}).then(
+    const timer=AbortSignal.timeout(10000)
+    return fetch(input,{...init,signal:init.signal?AbortSignal.any([timer,init.signal]):timer,redirect:'error'}).then(
       res=>{done?.(null);return res},error=>{done?.(error);throw error})
   }}})
   const admin=db(status.SERVICE_ROLE_KEY)

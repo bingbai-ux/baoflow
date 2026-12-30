@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict'
 import {setTimeout as wait} from 'node:timers/promises'
 import {performance} from 'node:perf_hooks'
+import {createHandoffLimit,readHandoffPage,handoffConcurrency,HandoffReadBusy} from '../src/lib/handoffs/read-limit.ts'
 import {checkedTarget} from './local-supabase-target.cjs'
 
 export async function measureSessions({env,actor,cases,smoke,report,percentiles,sql,network,profile}){
@@ -38,8 +39,9 @@ export async function measureSessions({env,actor,cases,smoke,report,percentiles,
   report('loadSetup',{users:identities.size,staff:target/10,client:target-target/10,companies:companies.length,
     maxConnections:db0.max,node:process.version,preparedSeconds:Math.round((performance.now()-start)/1000)})
   let left=0
-  async function stage(kind,count,spacing,limit=count){
-    const queue=[],waits=[],service=[],failureCodes={},networkTimes=[]
+  async function stage(kind,count,spacing,limit=handoffConcurrency){
+    const read=kind==='profile'?createHandoffLimit(limit,1000,10000):readHandoffPage
+    const waits=[],service=[],failureCodes={},networkTimes=[]
     let busy=0,maxBusy=0,sockets=0,maxSockets=0
     network.start=()=>{
       const started=performance.now()
@@ -65,12 +67,19 @@ export async function measureSessions({env,actor,cases,smoke,report,percentiles,
       requests++
       peak=Math.max(peak,left)
       const t=performance.now()
-      if(busy>=limit)await new Promise(resolve=>queue.push(resolve))
-      else maxBusy=Math.max(maxBusy,++busy)
-      const admitted=performance.now()
-      waits.push(admitted-t)
       try{
-        const {data,error,status}=await client.rpc(internal?'phase1_handoff_summaries':'phase1_customer_dates',{p_deal_ids:query})
+        const {data,error,status}=await read(async()=>{
+          maxBusy=Math.max(maxBusy,++busy)
+          const admitted=performance.now()
+          waits.push(admitted-t)
+          try{
+            return await client.rpc(internal?'phase1_handoff_summaries':'phase1_customer_dates',{p_deal_ids:query})
+              .abortSignal(AbortSignal.timeout(8000))
+          }finally{
+            service.push(performance.now()-admitted)
+            busy--
+          }
+        })
         if(error||status!==200){
           const label=String(status??0)
           errors[label]=(errors[label]??0)+1
@@ -82,13 +91,11 @@ export async function measureSessions({env,actor,cases,smoke,report,percentiles,
           return
         }
         if(!internal)deniedRows++
-      }catch{
-        errors.transport=(errors.transport??0)+1
+      }catch(error){
+        const reason=error instanceof HandoffReadBusy?'busy':'transport'
+        errors[reason]=(errors[reason]??0)+1
       }finally{
-        const finished=performance.now(),duration=finished-t
-        service.push(finished-admitted)
-        if(queue.length)queue.shift()()
-        else busy--
+        const duration=performance.now()-t
         times.push(duration)
         ;(internal?staffTimes:buyerTimes).push(duration)
         left--
@@ -100,6 +107,7 @@ export async function measureSessions({env,actor,cases,smoke,report,percentiles,
     network.start=null
     assert.equal(busy,0)
     assert.equal(sockets,0)
+    assert.ok(maxBusy<=limit&&maxSockets<=limit)
     report('transport',{kind,count,limit,maxBusy,maxInFlight:maxSockets,errors:failureCodes,wait:percentiles(waits),
       service:percentiles(service),http:networkTimes.length?percentiles(networkTimes):null})
     report('trafficRole',{kind,staff:percentiles(staffTimes),customer:percentiles(buyerTimes)})
