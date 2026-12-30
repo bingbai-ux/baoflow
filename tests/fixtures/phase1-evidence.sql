@@ -58,8 +58,7 @@ begin
         (d.id,d.client_id,'forecast',null,today,'logistics','synthetic',who,stamp,stamp+interval '2 hours','too late');
     end if;
     if n in (1,4) then
-      insert into public.deal_receipts(deal_id,seq,delivery_note_number,token,status,arrived_on,snapshot,received_at,expires_at)
-        values(d.id,1,'synthetic-'||n,gen_random_uuid()::text,'received',today,'{}',now(),now()+interval '4 days');
+      perform pg_temp.receive_for_test(d,today);
     end if;
     if n=1 then
       perform public.phase1_record_operation(d.id,gen_random_uuid(),0,jsonb_build_object(

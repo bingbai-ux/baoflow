@@ -164,7 +164,8 @@ const server=http.createServer(async(req,res)=>{
       add('request',(db.shipment_requests||[]).filter(mine).map(r=>({...r,items:(db.shipment_request_items||[])
         .filter(l=>l.request_id===r.id&&item(l)).map(l=>({...l,item:item(l)}))})))
       add('sent',(db.inventory_transactions||[]).filter(t=>t.tx_type==='outbound'&&item(t)).map(t=>({...t,item:item(t)})))
-      add('stock',stock)
+      const held=new Set((db.shipment_requests||[]).filter(r=>mine(r)&&r.status==='confirmed').map(r=>r.id))
+      add('stock',stock.map(i=>({...i,reserved_quantity:(db.shipment_request_items||[]).filter(l=>held.has(l.request_id)&&l.item_id===i.id).reduce((n,l)=>n+l.quantity,0)})))
     }
     const offset=Number(url.searchParams.get('offset')||0),limit=Number(url.searchParams.get('limit')||200)
     res.setHeader('content-range',offset+'-'+Math.min(rows.length-1,offset+limit-1)+'/'+rows.length)
@@ -369,8 +370,9 @@ const server=http.createServer(async(req,res)=>{
     db.deal_status_history.push({id:randomUUID(),deal_id:d.id,note:`受領 納品書 ${r.delivery_note_number}。案件完了${via==='staff'?'（営業が記録）':''}`,kind:'status',created_at:now})
     if(via==='link')db.notifications.push({id:randomUUID(),user_id:d.sales_user_id,deal_id:d.id,type:'dashboard',status:'pending',content:`${d.client_name_text||'顧客'} が「${d.deal_name}」の受領を確認しました。案件完了です。`,created_at:now})}
    try{
-    if(table==='deal_receipt_by_token'){const r=db.deal_receipts.find(x=>x.token===input.p_token),i=db.issuer_companies.find(c=>c.id===r?.snapshot.issuer.id);send(r?{found:true,status:r.status,snapshot:r.snapshot,receivedAt:r.received_at,logo:i?.logo_data||null,stamp:i?.stamp_data||null}:{found:false});return}
-    if(table==='confirm_deal_receipt'){const r=db.deal_receipts.find(x=>x.token===input.p_token);if(!r)throw new Error('このページは見つかりません');if(r.status==='received'){send({success:true,already:true});return}if(r.status!=='sent')throw new Error('この確認依頼は取り消されました。担当者から届いた新しいメールをご確認ください');finish(r,'link');send({success:true,already:false,customerEmail:r.contact_email,customerName:r.contact_name,snapshot:r.snapshot});return}
+    if(table==='deal_receipt_by_token'){const r=db.deal_receipts.find(x=>x.token===input.p_token),i=db.issuer_companies.find(c=>c.id===r?.snapshot.issuer.id);send(r?.status==='cancelled'?{found:true,status:'cancelled'}:r?{found:true,status:r.status,snapshot:r.snapshot,receivedAt:r.received_at,
+      logo:r.status==='received'?i?.logo_data||null:null,stamp:r.status==='received'?i?.stamp_data||null:null}:{found:false});return}
+    if(table==='confirm_deal_receipt'){const r=db.deal_receipts.find(x=>x.token===input.p_token);if(!r)throw new Error('このページは見つかりません');if(r.status==='received'){send({success:true,already:true});return}if(r.status!=='sent')throw new Error('この確認依頼は取り消されました。担当者から届いた新しいメールをご確認ください');finish(r,'link');send({success:true,already:false});return}
     if(!staff){send({code:'42501',message:'この操作は営業・管理者のみ利用できます'},403);return}
     const d=db.deals.find(d=>d.id===input.p_deal_id)
     if(table==='create_deal_receipt'){
@@ -664,7 +666,7 @@ const server=http.createServer(async(req,res)=>{
    if(changed){db.deal_status_history.push({id:randomUUID(),deal_id:d.id,changed_at:now,kind:'status',note:`工程を ${d.process_stage} から ${input.p_stage} に変更`});d.process_stage=input.p_stage}
    send({success:true,changed});return
   }
-  if(['ext_form_by_token','ext_rfq_context','ext_submit_rfq','portal_factory_rfqs','portal_my_deals','create_factory_order_atomic','create_inbound_shipment_atomic','receive_inbound_shipment_atomic','create_shipment_request_atomic','ship_shipment_request_atomic'].includes(table)){try{send(workflowRpc(table,input))}catch(error){send({code:'P0001',message:error.message},400)}return}
+  if(['ext_form_by_token','ext_rfq_context','ext_submit_rfq','portal_factory_rfqs','portal_my_deals','create_factory_order_atomic','create_inbound_shipment_atomic','receive_inbound_shipment_atomic','create_shipment_request_atomic','phase1_request_shipment','phase1_confirm_shipment','ship_shipment_request_atomic'].includes(table)){try{send(workflowRpc(table,input))}catch(error){send({code:'P0001',message:error.message},400)}return}
   send(null);return
  }
  if(!db[table])db[table]=[]
@@ -822,7 +824,18 @@ function workflowRpc(name,input) {
  }
  if(name==='receive_inbound_shipment_atomic'){
   if(!staff&&!logistics)throw new Error('Warehouse or staff only');const s=db.inbound_shipments.find(s=>s.id===input.p_shipment_id);if(s.status==='received')return {success:true}
-  for(const r of input.p_received){const line=db.inbound_shipment_items.find(l=>l.id===r.line_id);const item={id:randomUUID(),client_id:s.client_id,deal_id:s.deal_id,item_name:line.item_name,unit:'個',quantity_on_hand:r.received_quantity,cartons_on_hand:line.expected_cartons,created_at:now,updated_at:now};db.inventory_items.push(item);line.item_id=item.id;line.received_quantity=r.received_quantity;db.inventory_transactions.push({id:randomUUID(),item_id:item.id,tx_type:'inbound',quantity_delta:r.received_quantity,created_at:now})}s.status='received';return {success:true}
+  for(const r of input.p_received){const line=db.inbound_shipment_items.find(l=>l.id===r.line_id);const item={id:randomUUID(),client_id:s.client_id,deal_id:s.deal_id,item_name:line.item_name,unit:line.quantity_unit || r.quantity_unit,quantity_on_hand:r.received_quantity,cartons_on_hand:r.received_cartons??null,cartons_verified:r.received_cartons!=null,created_at:now,updated_at:now};db.inventory_items.push(item);line.item_id=item.id;line.received_quantity=r.received_quantity;db.inventory_transactions.push({id:randomUUID(),item_id:item.id,tx_type:'inbound',quantity_delta:r.received_quantity,created_at:now})}s.status='received';return {success:true}
+ }
+ if(name==='phase1_confirm_shipment'){
+  const request=db.shipment_requests.find(r=>r.id===input.p_id)
+  if(!staff||request?.status!=='requested')throw new Error('確認できません')
+  request.status='confirmed'
+  return {success:true}
+ }
+ if(name==='phase1_request_shipment'){
+  const requestNo='SR-'+input.p_request_id.replaceAll('-','')
+  if(!db.shipment_requests.some(r=>r.request_no===requestNo))workflowRpc('create_shipment_request_atomic',{...input,p_request_no:requestNo})
+  return {success:true,requestNo}
  }
  if(name==='create_shipment_request_atomic'){
   const p=input.p_input;const clientId=staff?p.client_id:db.profiles[0].client_id;db.shipment_request_items ||= []

@@ -10,7 +10,12 @@ import {docker,sourceMigrations,startSandbox,testEnv} from './local-supabase-sta
 if(process.argv.length!==2)throw Error('This check does not accept a database or project')
 const read=path=>readFileSync(path,'utf8')
 const migrations=sourceMigrations().slice(73)
-assert(migrations.length>0 && migrations.every(file=>/^20261230\d{6}_phase1_[a-z_]+\.sql$/.test(file)),
+const reviewed=[
+  '20261231090000_phase1_lead_evidence.sql','20261231091000_phase1_reservations.sql',
+  '20261231092000_phase1_inbound_units.sql','20261231093000_phase1_receipt_scope.sql',
+]
+assert(migrations.length===35+reviewed.length && reviewed.every(file=>migrations.includes(file)) &&
+  migrations.every(file=>/^20261230\d{6}_phase1_[a-z_]+\.sql$/.test(file) || reviewed.includes(file)),
   'Confirm the set of Phase 1 candidate migrations')
 const upgrade=migrations.map(name=>read('supabase/migrations/'+name)).join('\n')
 const before=read('tests/fixtures/phase1-before.sql')
@@ -66,8 +71,10 @@ try {
     assert(!changed.length,stage+' data changed in '+changed.map(t=>t.schema+'.'+t.name).join(', '))
   }
   const history=database=>sql(database,`select md5(jsonb_build_object(
-    'stock',(select jsonb_agg(to_jsonb(i) order by id) from public.inventory_items i),
-    'movements',(select jsonb_agg(to_jsonb(t) order by id) from public.inventory_transactions t),
+    -- Unknown additions are compared as explicit nulls on the old side.
+    -- Concatenate the real row last so any non-null backfill fails the comparison.
+    'stock',(select jsonb_agg('{"cartons_verified":null}'::jsonb||to_jsonb(i) order by id) from public.inventory_items i),
+    'movements',(select jsonb_agg('{"quantity_unit":null,"cartons_delta":null}'::jsonb||to_jsonb(t) order by id) from public.inventory_transactions t),
     'quotes',(select jsonb_agg(jsonb_build_array(id,deal_id,quantity,selling_price_jpy,total_billing_jpy,total_billing_tax_jpy,status) order by id) from public.deal_quotes),
     'variants',(select jsonb_agg(jsonb_build_array(id,product_id,variant_label,size_note) order by id) from public.deal_product_variants),
     'confirmations',(select jsonb_agg(to_jsonb(c) order by id) from public.customer_confirmations c),
@@ -200,11 +207,32 @@ try {
   assert.equal(history('postgres'),initial)
   privacy('postgres')
   sql('postgres','begin;\n'+after+'\nrollback;')
-  sql('postgres','begin;\n'+read('tests/fixtures/phase1-forecast.sql')+'\nrollback;')
+  // Exercise the same audience, receipt and send-reservation guards as the application.
+  // Build a synthetic fixture in this connection only. Do not rewrite older snapshots.
+  const receiptFixture=`create function pg_temp.receive_for_test(d public.deals,day date) returns void
+    language plpgsql as $$
+    declare code text:='test-'||d.deal_code; who uuid:=auth.uid(); r uuid;
+    begin
+      if current_database()<>'postgres' or who is distinct from '11111111-1111-4111-a111-111111111111'::uuid
+         or d.deal_code not like 'QA-%' then raise exception 'Expected synthetic rehearsal'; end if;
+      insert into public.deal_shipments(deal_id,shipped_on,shipped_recorded_at) values(d.id,day-2,now());
+      insert into public.deal_receipts(deal_id,seq,delivery_note_number,token,arrived_on,snapshot,
+        contact_name,contact_email,expires_at,created_by)
+      select d.id,1,code,replace(gen_random_uuid()::text||gen_random_uuid()::text,'-',''),day,
+        jsonb_build_object('delivery_note_number',code,'shipped_on',day-2,'arrived_on',day,
+          'deal_code',d.deal_code,'client_name',d.client_name_text,
+          'issuer',jsonb_build_object('id',i.id,'name',i.name),
+          'lines',jsonb_build_array(jsonb_build_object('name','Existing paper cup','quantity',1000))),
+        c.name,c.email,now()+interval '4 days',who
+      from issuer_companies i,client_contacts c where i.archived_at is null and c.id=d.contact_id
+      order by i.is_default desc,i.id limit 1 returning id into strict r;
+      update public.deal_receipts set status='received',received_at=now(),received_by=who,received_via='staff' where id=r;
+    end $$;`
+  sql('postgres','begin;\n'+receiptFixture+'\n'+read('tests/fixtures/phase1-forecast.sql')+'\nrollback;')
   console.log('PASS ETA windows, previous audience, changed promise and advance/same-day/late warnings')
   assert.equal(history('postgres'),initial)
   console.log('PASS '+migrations.length+' candidates, 10 old cases, valid, expired, wrong-purpose, changed and cancelled links')
-  sql('postgres','begin;\n'+read('tests/fixtures/phase1-evidence.sql')+'\ncommit;')
+  sql('postgres','begin;\n'+receiptFixture+'\n'+read('tests/fixtures/phase1-evidence.sql')+'\ncommit;')
   assert.equal(history('postgres'),initial)
   // A staff-only new item, independent of the old customer stock above.
   // It must be restored together with the receipt for its first transaction.
@@ -216,6 +244,24 @@ try {
     set local request.jwt.claim.sub='11111111-1111-4111-a111-111111111111';
     ${stockCommand};
     commit;`))
+  const requestKey='f3000000-0000-4000-8000-000000000020'
+  const request=`select public.phase1_request_shipment('${requestKey}','{"client_id":"22222222-2222-4222-a222-222222222222",
+    "destination_name":"Synthetic location","items":[{"item_id":"c0000000-0000-4000-8000-000000000001","quantity":60}]}')`
+  const staffContext=`set local role authenticated;
+    set local request.jwt.claim.sub='11111111-1111-4111-a111-111111111111';`
+  sql('postgres',`begin;${staffContext}${request};
+    update shipment_requests set status='confirmed',confirmed_by=auth.uid()
+      where request_no='SR-${requestKey.replaceAll('-','')}';
+    commit;`)
+  const company='22222222-2222-4222-a222-222222222222'
+  const evidenceKey='f3000000-0000-4000-8000-000000000030'
+  const lead=JSON.parse(sql('postgres',`begin;${staffContext}select public.save_sales_lead_v1(gen_random_uuid(),
+    jsonb_build_object('action','open','client_id','${company}','company_name','Synthetic customer','title','Paper cup',
+    'source','sales','owner_id',auth.uid()::text,'next_action','Check restrictions','due_on',(current_date+2)::text));commit;`))
+  assert.match(lead.lead_id,/^[0-9a-f-]{36}$/)
+  const stop=`select public.phase1_save_lead_evidence('${lead.lead_id}','${company}',auth.uid(),
+    '${evidenceKey}',1,0,'{"basis":"Synthetic opt-out","confidence":"reported","consent":"denied","purpose":"none","stopped":true}')`
+  assert.equal(sql('postgres',`begin;${staffContext}${stop};commit;`),'1')
   const posted=postStock('postgres')
   assert.equal(posted.state,'recorded')
   const includingNewStock=history('postgres')
@@ -232,6 +278,11 @@ try {
     (select jsonb_agg(to_jsonb(x) order by x.id) from public.deal_communications x),
     (select jsonb_agg(to_jsonb(x) order by x.id) from bao_files.staff_parts x),
     (select jsonb_agg(to_jsonb(x) order by x.id) from public.deal_receipts x),
+    (select jsonb_agg(to_jsonb(x) order by x.receipt_id) from bao_receipt.audience x),
+    (select jsonb_agg(to_jsonb(x) order by x.receipt_id) from bao_receipt.delivery x),
+    (select jsonb_agg(to_jsonb(x) order by x.id) from public.shipment_requests x),
+    (select jsonb_agg(to_jsonb(x) order by x.id) from public.shipment_request_items x),
+    (select jsonb_agg(to_jsonb(x) order by x.request_id) from bao_evidence.entries x),
     (select jsonb_agg(to_jsonb(x) order by x.id) from bao_supplier.reviews x)
   )::text)`)
   const verifyReport=database=>{
@@ -266,6 +317,21 @@ try {
     assert.equal(evidence(target),preserved,'New work entries, promises, receipts or factory assessments differ')
     verifyReport(target)
     assert.deepEqual(postStock(target),posted)
+    assert.equal(JSON.parse(sql(target,`begin;${staffContext}${request};rollback;`)).replayed,true)
+    assert.equal(sql(target,`begin;${staffContext}${stop};
+      select public.phase1_lead_growth('${lead.lead_id}','${company}','88888888-8888-4888-a888-888888888888');
+      rollback;`),'1\nstopped')
+    console.log('PASS restored opt-out and evidence retry stay blocked without new consent')
+    assert.equal(sql(target,`begin;${staffContext}
+      select count(*) from jsonb_array_elements(public.phase1_delivery_review('pending',0)->'rows') entry
+       where entry->>'kind'='delivery_note' and entry->>'status'='reserved';
+      select count(*) from shipment_requests where status='confirmed';
+      select sum(quantity_on_hand) from inventory_items where client_id='22222222-2222-4222-a222-222222222222';
+      rollback;`),'2\n1\n88')
+    assert.throws(()=>sql(target,`begin;${staffContext} select record_inventory_transaction_atomic(
+      '{"item_id":"c0000000-0000-4000-8000-000000000001","tx_type":"outbound","quantity":29}');commit;`),
+      /出荷承認済み/)
+    console.log('PASS restored pending delivery notes, duplicate request and 60 reserved out of 88')
     assert.equal(history(target),includingNewStock)
     assert.equal(sql(target,`select count(*),sum(quantity_on_hand) from inventory_items
       where item_name='Synthetic separate stock'`),'1|13')

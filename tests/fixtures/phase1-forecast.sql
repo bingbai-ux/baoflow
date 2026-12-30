@@ -44,8 +44,7 @@ begin
         values(d.id,d.client_id,'request','client','audience changed',who,midnight-interval '5 days',true);
     end if;
     if n<>6 then
-      insert into public.deal_receipts(deal_id,seq,delivery_note_number,token,status,arrived_on,snapshot,received_at,expires_at)
-        values(d.id,1,'mock-'||n,gen_random_uuid()::text,'received',today,'{}',now(),now()+interval '1 day');
+      perform pg_temp.receive_for_test(d,today);
     end if;
   end loop;
   report:=public.phase1_operations_report(today,today);
