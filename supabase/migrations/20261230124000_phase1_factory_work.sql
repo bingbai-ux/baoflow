@@ -83,7 +83,8 @@ begin
       -- Use the same unaltered custody, parties, agreement and sample guard as
       -- production start. A business rejection is an explicit manual check.
       begin
-        perform bao_spec.require_proof(o) from public.factory_purchase_orders o where o.id=item.id;
+        perform bao_spec.proof_at(o,true,bao_spec.agreed_at(o.deal_id,bao_spec.confirmed_revision(o.deal_id)))
+          from public.factory_purchase_orders o where o.id=item.id;
       exception when raise_exception then step:='check';
       end;
     end if;

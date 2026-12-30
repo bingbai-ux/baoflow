@@ -300,14 +300,17 @@ create trigger zz_phase1_material_offer before insert or update of status on pub
 create trigger zz_phase1_material_invoice before insert or update of status on public.order_agreements
  for each row execute function bao_spec.orderable();
 
-create function bao_spec.agreed(d uuid) returns uuid language plpgsql security definer set search_path='' as $$
-declare rev uuid; a public.order_agreements;
+create function bao_spec.agreed_at(d uuid,rev uuid) returns uuid language plpgsql stable security definer set search_path='' as $$
+declare a public.order_agreements;
 begin
-  rev:=bao_spec.assert_confirmed(d);
   select * into a from public.order_agreements where deal_id=d and status='agreed' order by seq desc limit 1;
-  if not found or a.snapshot->>'revision' is distinct from rev::text or a.snapshot->'lines' is distinct from bao_spec.invoice_lines(d)
+  if not found or a.snapshot->>'revision' is distinct from rev::text or a.snapshot->'lines' is distinct from bao_spec.invoice_lines_at(d,rev)
     then raise exception '現在の仕様・採用見積に対する顧客の契約が必要です'; end if;
   return rev;
+end $$;
+create function bao_spec.agreed(d uuid) returns uuid language plpgsql security definer set search_path='' as $$
+begin
+  return bao_spec.agreed_at(d,bao_spec.assert_confirmed(d));
 end $$;
 create function bao_spec.order_guard() returns trigger language plpgsql security definer set search_path='' as $$
 declare q public.deal_quotes; v public.deal_product_variants; p public.deal_products; rev uuid; diagram jsonb;
@@ -346,10 +349,9 @@ begin
 end $$;
 create trigger a_phase1_po before insert on public.factory_purchase_orders for each row execute function bao_spec.order_guard();
 
-create function bao_spec.require_proof(po public.factory_purchase_orders, check_samples boolean default true) returns void language plpgsql security definer set search_path='' as $$
-declare a bao_spec.files; rev uuid;
+create function bao_spec.proof_at(po public.factory_purchase_orders,check_samples boolean,rev uuid) returns void language plpgsql stable security definer set search_path='' as $$
+declare a bao_spec.files;
 begin
-  rev:=bao_spec.agreed(po.deal_id);
   select * into a from bao_spec.files where order_id=po.id order by uploaded_at desc,id desc limit 1;
   if not found or po.status<>'ordered' or po.snapshot->>'agreement_revision' is distinct from rev::text
     or po.snapshot->>'spec_revision' is distinct from a.spec_revision::text or po.snapshot->>'variant_id' is distinct from a.variant_id::text
@@ -361,6 +363,10 @@ begin
   if check_samples and (po.snapshot->>'sample_required')::boolean is true and
      (select result from public.production_sample_rounds where deal_id=po.deal_id order by round desc limit 1) is distinct from 'approved'
     then raise exception 'サンプル承認が必要です'; end if;
+end $$;
+create function bao_spec.require_proof(po public.factory_purchase_orders, check_samples boolean default true) returns void language plpgsql security definer set search_path='' as $$
+begin
+  perform bao_spec.proof_at(po,check_samples,bao_spec.agreed(po.deal_id));
 end $$;
 create function bao_spec.start_guard() returns trigger language plpgsql security definer set search_path='' as $$
 declare o public.factory_purchase_orders; d uuid;

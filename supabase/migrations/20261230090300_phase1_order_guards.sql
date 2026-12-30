@@ -24,13 +24,21 @@ create function bao_spec.managed(d uuid) returns boolean language sql stable sec
       where p.deal_id=d and (v.specification is not null or v.quantity_unit is not null))
 $$;
 
-create function bao_spec.assert_confirmed(d uuid) returns uuid language plpgsql security definer set search_path='' as $$
+-- Share factual checks with the read-only work list. All original write
+-- entry points still lock the deal before validating the current revision.
+create function bao_spec.confirmed_revision(d uuid) returns uuid language plpgsql stable security definer set search_path='' as $$
 declare revision uuid;
 begin
-  perform 1 from public.deals where id=d and archived_at is null for update;
+  select coalesce(h.revision,a.id) into revision from public.deals a left join bao_spec.heads h on h.deal_id=a.id
+    where a.id=d and a.archived_at is null;
   if not found or not bao_spec.current_confirmation(d) then raise exception '現在の仕様について顧客の確認が必要です'; end if;
-  select coalesce(h.revision,a.id) into strict revision from public.deals a left join bao_spec.heads h on h.deal_id=a.id where a.id=d;
   return revision;
+end $$;
+create function bao_spec.assert_confirmed(d uuid) returns uuid language plpgsql security definer set search_path='' as $$
+begin
+  perform 1 from public.deals where id=d and archived_at is null for update;
+  if not found then raise exception '現在の仕様について顧客の確認が必要です'; end if;
+  return bao_spec.confirmed_revision(d);
 end $$;
 create function bao_spec.offer(d uuid,s jsonb) returns jsonb language plpgsql security definer set search_path='' as $$
 declare revision uuid; it jsonb; choices jsonb; items jsonb:='[]';
@@ -50,10 +58,9 @@ begin
   end loop;
   return s||jsonb_build_object('revision',revision,'items',items);
 end $$;
-create function bao_spec.assert_chosen(d uuid,s jsonb,ids jsonb) returns void language plpgsql security definer set search_path='' as $$
-declare it jsonb; x jsonb; n integer; prior boolean:=not s?'revision'; revision uuid;
+create function bao_spec.chosen_at(d uuid,s jsonb,ids jsonb,revision uuid) returns void language plpgsql stable security definer set search_path='' as $$
+declare it jsonb; x jsonb; n integer; prior boolean:=not s?'revision';
 begin
-  revision:=bao_spec.assert_confirmed(d);
   if (prior and not bao_spec.legacy_shape(d)) or (not prior and s->>'revision' is distinct from revision::text) or jsonb_typeof(ids) is distinct from 'array' or
      jsonb_array_length(ids)<>jsonb_array_length(s->'items') or jsonb_array_length(ids)=0 then
      raise exception '見積の仕様が変わりました。顧客へ再提示してください'; end if;
@@ -77,6 +84,10 @@ begin
     if n<>1 then raise exception '商品ごとに1つの見積条件が必要です'; end if;
   end loop;
 end $$;
+create function bao_spec.assert_chosen(d uuid,s jsonb,ids jsonb) returns void language plpgsql security definer set search_path='' as $$
+begin
+  perform bao_spec.chosen_at(d,s,ids,bao_spec.assert_confirmed(d));
+end $$;
 create function bao_spec.offer_guard() returns trigger language plpgsql security definer set search_path='' as $$
 begin
   if tg_op='INSERT' then
@@ -89,12 +100,12 @@ begin
 end $$;
 create trigger phase1_offer before insert or update of status on public.price_offers for each row execute function bao_spec.offer_guard();
 
-create function bao_spec.invoice_lines(d uuid) returns jsonb language plpgsql security definer set search_path='' as $$
+create function bao_spec.invoice_lines_at(d uuid,rev uuid) returns jsonb language plpgsql stable security definer set search_path='' as $$
 declare o public.price_offers; lines jsonb;
 begin
   select * into o from public.price_offers where deal_id=d and status='approved' order by round desc limit 1;
   if not found then raise exception '承認済みの見積が必要です'; end if;
-  perform bao_spec.assert_chosen(d,o.snapshot,o.choices);
+  perform bao_spec.chosen_at(d,o.snapshot,o.choices,rev);
   select jsonb_agg(jsonb_build_object('name',coalesce(p.description,'商品'),'variant_label',v.variant_label,
     'quote_id',q.id,'price_revision',coalesce(q.price_revision,q.id),'quantity',q.quantity,'quantity_unit',coalesce(v.quantity_unit,'個'),
     'unit_jpy',q.selling_price_jpy,'net_jpy',q.total_billing_jpy) order by p.sort_order nulls last,p.product_no,p.id)
@@ -104,6 +115,10 @@ begin
     exists(select 1 from public.deal_quotes q where deal_id=d and status::text='approved' and not(o.choices?q.id::text)) then
     raise exception '承認された見積と採用行が一致しません'; end if;
   return lines;
+end $$;
+create function bao_spec.invoice_lines(d uuid) returns jsonb language plpgsql security definer set search_path='' as $$
+begin
+  return bao_spec.invoice_lines_at(d,bao_spec.assert_confirmed(d));
 end $$;
 create function bao_spec.invoice_guard() returns trigger language plpgsql security definer set search_path='' as $$
 declare lines jsonb; legacy jsonb; rev uuid;
