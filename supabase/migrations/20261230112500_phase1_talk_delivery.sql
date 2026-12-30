@@ -73,7 +73,7 @@ declare
   factory public.factories;
   party_name text:=p_letter->>'party';
   selected uuid:=(p_letter->>'factoryId')::uuid;
-  address text:=p_letter->>'recipient';
+  expected_address text:=p_letter->>'recipient';
   stamp text:=p_letter->>'fingerprint';
   message text:=p_letter->>'body';
   title text:=p_letter->>'subject';
@@ -85,7 +85,7 @@ begin
     or (party_name='factory')<>(selected is not null)
     or message is null or length(btrim(message)) not between 1 and 4000
     or title is null or length(btrim(title)) not between 1 and 800 or title ~ '[[:cntrl:]]'
-    or address is null or length(address)>320 or address !~ '^[^@,;<>[:space:][:cntrl:]]+@[^@,;<>[:space:][:cntrl:]]+$'
+    or expected_address is null or length(expected_address)>320 or expected_address !~ '^[^@,;<>[:space:][:cntrl:]]+@[^@,;<>[:space:][:cntrl:]]+$'
     or stamp is null or stamp !~ '^[a-f0-9]{64}$' or previous is null or previous<0
     then raise exception 'TALK_INVALID'; end if;
 
@@ -101,12 +101,12 @@ begin
       (d.contact_id is null or c.id=d.contact_id)
       order by coalesce(c.is_primary,false) desc,c.created_at asc,c.id asc limit 1 for share;
     if not found or contact.id::text is distinct from p_letter->>'contactId'
-      or contact.name is distinct from p_letter->>'name' or btrim(contact.email) is distinct from address
+      or contact.name is distinct from p_letter->>'name' or btrim(contact.email) is distinct from expected_address
       then raise exception 'TALK_CHANGED'; end if;
   else
     select * into factory from public.factories where id=selected for share;
     if not found or factory.factory_name is distinct from p_letter->>'name'
-       or btrim(factory.contact_email) is distinct from address then raise exception 'TALK_CHANGED'; end if;
+       or btrim(factory.contact_email) is distinct from expected_address then raise exception 'TALK_CHANGED'; end if;
     perform 1 from public.deal_quotes q where q.deal_id=d.id and q.factory_id=selected limit 1 for share;
     if not found then raise exception 'TALK_CHANGED'; end if;
   end if;
@@ -150,10 +150,10 @@ begin
     if started is null or exists(select from public.deal_communications m where m.deal_id=d.id and m.channel<>'memo'
         and (m.needs_followup or m.occurred_at>=started or m.created_at>=started))
       or exists(select from public.factories f where f.id is distinct from selected
-        and lower(btrim(f.contact_email))=lower(address)
+        and lower(btrim(f.contact_email))=lower(expected_address)
         and exists(select from public.deal_quotes q where q.deal_id=d.id and q.factory_id=f.id))
       or (selected is not null and exists(select from public.client_contacts c where c.client_id=d.client_id
-        and lower(btrim(c.email))=lower(address))) then raise exception 'TALK_NOTICE_CHANGED'; end if;
+        and lower(btrim(c.email))=lower(expected_address))) then raise exception 'TALK_NOTICE_CHANGED'; end if;
     -- The claim itself removes permission to send again. Even a worker
     -- crash must not leave this source marked as an unsent draft.
     update bao_handoffs.notices set status='unknown' where id=notice.id;

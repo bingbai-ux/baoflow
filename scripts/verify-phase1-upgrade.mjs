@@ -136,6 +136,11 @@ try {
     (select jsonb_agg(to_jsonb(x) order by x.id) from bao_operations.entries x),
     (select jsonb_agg(to_jsonb(x) order by x.id) from bao_handoffs.dates x),
     (select jsonb_agg(to_jsonb(x) order by x.seq) from bao_handoffs.requests x),
+    (select jsonb_agg(to_jsonb(x) order by x.id) from bao_handoffs.tasks x),
+    (select jsonb_agg(to_jsonb(x) order by x.id) from bao_handoffs.notices x),
+    (select jsonb_agg(to_jsonb(x) order by x.id) from bao_talk.requests x),
+    (select jsonb_agg(to_jsonb(x) order by x.id) from public.phase1_talk_receipts x),
+    (select jsonb_agg(to_jsonb(x) order by x.id) from public.deal_communications x),
     (select jsonb_agg(to_jsonb(x) order by x.id) from bao_files.staff_parts x),
     (select jsonb_agg(to_jsonb(x) order by x.id) from public.deal_receipts x),
     (select jsonb_agg(to_jsonb(x) order by x.id) from bao_supplier.reviews x)
@@ -169,6 +174,43 @@ try {
   await restore('Post-upgrade',target=>{
     assert.equal(evidence(target),preserved,'New work entries, promises, receipts or factory assessments differ')
     verifyReport(target)
+    // A restored pending letter cannot be sent again. Exercise the late
+    // positive proof twice against this independent copy, then roll it back.
+    sql(target,`begin;
+      set local request.jwt.claim.sub='11111111-1111-4111-a111-111111111111';
+      do $$
+      declare d public.deals; r public.phase1_talk_receipts; x bao_talk.requests; answer jsonb;
+      begin
+        select * into strict d from public.deals where deal_code='QA-6';
+        select * into strict r from public.phase1_talk_receipts
+          where deal_id=d.id and status='unknown' and first_unknown_at is not null;
+        select * into strict x from bao_talk.requests
+          where receipt_id=r.id and notice_id is not null and body='Synthetic question';
+        begin
+          perform public.phase1_claim_talk_mail(d.id,gen_random_uuid(),jsonb_build_object(
+            'party','client','contactId',d.contact_id,'clientId',d.client_id,'company',d.client_name_text,
+            'dealCode',d.deal_code,'dealName',d.deal_name,'recipient','synthetic-customer@example.test',
+            'name','Test client','fingerprint',repeat('b',64),'subject','Repeat','body','Repeat','revision',r.revision));
+          raise exception 'Duplicate mail accepted after restore';
+        exception when raise_exception then
+          if sqlerrm<>'TALK_PENDING' then raise; end if;
+        end;
+        answer:=public.phase1_finish_talk_mail(x.id,r.id,'accepted','test-id-after-restore');
+        if answer->>'state' is distinct from 'accepted' or answer is distinct from
+           public.phase1_finish_talk_mail(x.id,r.id,'accepted','test-id-after-restore')
+        then raise exception 'Lost replay protection after restore'; end if;
+        if (select count(*) from public.deal_communications where deal_id=d.id and body='Synthetic question')<>1
+          or (select count(*) from public.deal_status_history where deal_id=d.id and kind='comm' and note='Synthetic follow-up')<>1
+          or not exists(select from public.phase1_talk_receipts c join bao_talk.requests a on c.id=a.receipt_id
+            join bao_handoffs.notices n on n.id=a.notice_id join bao_handoffs.tasks t on t.id=n.source_id
+            where c.id=r.id and c.status='accepted' and c.first_unknown_at=r.first_unknown_at
+              and c.communication_id=(answer->>'messageId')::uuid and a.body is null and a.provider_id='test-id-after-restore'
+              and n.status='accepted' and n.confirmed_at is null and t.responded_at is null and t.closed_at is null)
+        then raise exception 'Restored delivery evidence or reply status invalid'; end if;
+      end $$;
+      rollback;`)
+    assert.equal(evidence(target),preserved,'Recovery exercise leaked changes')
+    console.log('PASS restored unknown blocks another email, duplicate positive proof records one message and leaves the task open')
     assert.equal(sql(target,`begin;
       set local role authenticated;
       set local request.jwt.claim.sub='11111111-1111-4111-a111-111111111111';

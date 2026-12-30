@@ -36,6 +36,8 @@ test('staff mail claim rechecks the active case, destination and version. Only a
       insert into deals values('${deal}','Coffee','CUP-1',null,'${customer}',null,'Shop');
       insert into client_contacts values('${contact}','${customer}','Contact','buyer@example.test',true,now());
       insert into factories values('${factory}','Plant','factory@example.test');
+      alter table factories add column address text;
+      alter table client_contacts add column address text;
       grant usage on schema auth to authenticated;grant select on public.deals to authenticated;
     `)
     await db.exec(await readFile(new URL('../supabase/migrations/20261230112500_phase1_talk_delivery.sql',import.meta.url),'utf8'))

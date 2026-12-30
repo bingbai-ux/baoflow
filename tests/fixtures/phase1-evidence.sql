@@ -5,6 +5,7 @@ declare
   today date:=(statement_timestamp() at time zone 'Asia/Tokyo')::date;
   who uuid:='11111111-1111-4111-a111-111111111111'; d public.deals; proposed uuid;
   n integer; i integer; deadline date; stamp timestamptz;
+  task uuid:=gen_random_uuid(); reservation uuid:=gen_random_uuid(); claim jsonb;
 begin
   if current_database()<>'postgres' or (select count(*) from auth.users)<>1 or
     not exists(select from auth.users where id=who and email='synthetic@example.test')
@@ -58,6 +59,20 @@ begin
         '{"kind":"reconcile","standard":"yes","complete":"yes","estimated":"4000","actual":"3950","storage":"0","additional":"0","evidence":"Synthetic check"}');
     end if;
   end loop;
+  -- No sender is invoked. Keep one interrupted, linked request in the
+  -- snapshot to test whether restoration still blocks another delivery.
+  select * into strict d from public.deals where deal_code='QA-6';
+  perform public.phase1_handoff_apply(d.id,task,jsonb_build_object(
+    'kind','add','subject','deal','subjectId',d.id,'party','client','action','Synthetic inquiry',
+    'importance','review','dueAt',now()+interval '1 day'));
+  claim:=public.phase1_claim_talk_mail(d.id,reservation,jsonb_build_object(
+    'party','client','contactId',d.contact_id,'clientId',d.client_id,'company',d.client_name_text,
+    'dealCode',d.deal_code,'dealName',d.deal_name,'recipient','synthetic-customer@example.test',
+    'name','Test client','fingerprint',repeat('a',64),'subject','Synthetic follow-up','body','Synthetic question',
+    'revision',0,'noticeSource',task));
+  if claim->>'claimed' is distinct from 'true' then raise exception 'Synthetic claim missing';end if;
+  perform public.phase1_finish_talk_mail(reservation,(claim->>'receipt')::uuid,'unknown',null);
+
   perform public.phase1_record_factory_review(gen_random_uuid(),'44444444-4444-4444-a444-444444444444',0,
     jsonb_build_object('kind','cup','decision','approved','reviewed_on',today::text,'valid_through',(today+1)::text,
       'equipment','Synthetic press','checks','Synthetic lab','capacity','100','unit','個','action','Synthetic check','evidence','Synthetic evidence'));

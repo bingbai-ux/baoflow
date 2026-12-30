@@ -15,13 +15,13 @@ const dockerRun=args=>new Promise(resolve=>{const p=spawn(docker,['--context',co
 function raw(sql){return new Promise(resolve=>{const p=spawn(docker,['--context',context,'exec','-i',container,'psql','-X','-qAt','-v','ON_ERROR_STOP=1','-U','postgres','-d','postgres'],{stdio:['pipe','pipe','pipe']});let stdout='',stderr='';p.stdout.on('data',b=>stdout+=b);p.stderr.on('data',b=>stderr+=b);p.on('error',e=>resolve({code:-1,stdout,stderr:e.message}));p.on('close',code=>resolve({code,stdout,stderr}));p.stdin.end(sql)})}
 async function sql(text){const r=await raw(text);assert.equal(r.code,0,r.stderr);return r.stdout.trim()}
 function auth(user,role='authenticated'){return `set local role ${role};select set_config('request.jwt.claim.sub','${user||''}',true);select set_config('request.jwt.claims','${JSON.stringify(user?{sub:user,role}:{role})}',true);`}
-const tx=(user,text,hold=0,name=app)=>raw(`begin;set local application_name='${name}';set local statement_timeout='8s';${auth(user)}${text};${hold?`select pg_sleep(${hold});`:''}commit;`)
+const tx=(user,text,hold=0,name=app,role='authenticated')=>raw(`begin;set local application_name='${name}';set local statement_timeout='8s';${auth(user,role)}${text};${hold?`select pg_sleep(${hold});`:''}commit;`)
 const number=async q=>Number(await sql(q))
 const scalar=async(user,q)=>{const r=await tx(user,q);assert.equal(r.code,0,r.stderr);return r.stdout.trim().split('\n').at(-1)}
-async function race(label,user,a,b,{oneFails=false,sameResult=false,second=user,denial=/在庫|足りません|超え/}={}){
- const name=`${app}-${label}`;const pa=tx(user,a,1.5,name);let holding=false;
+async function race(label,user,a,b,{oneFails=false,sameResult=false,role='authenticated',second=user,denial=/在庫|足りません|超え/}={}){
+ const name=`${app}-${label}`;const pa=tx(user,a,1.5,name,role);let holding=false;
  for(let i=0;i<10;i++){if(await number(`select count(*) from pg_stat_activity where application_name='${name}' and wait_event='PgSleep'`)>0){holding=true;break}await new Promise(r=>setTimeout(r,80))}
- if(!holding){const failure=await pa;assert.fail(`${label}: first transaction did not hold lock: ${failure.stderr}`)}const pb=tx(second,b,0,name);
+ if(!holding){const failure=await pa;assert.fail(`${label}: first transaction did not hold lock: ${failure.stderr}`)}const pb=tx(second,b,0,name,role);
  let blocked=false;
  for(let i=0;i<6;i++){await new Promise(r=>setTimeout(r,90));if(await number(`select count(*) from pg_stat_activity where application_name='${name}' and wait_event_type='Lock'`)>0){blocked=true;break}}
  const results=await Promise.all([pa,pb]);assert.ok(blocked,`${label}: no database lock wait observed`);
@@ -158,6 +158,41 @@ try{
    {oneFails:true,second:id.admin,denial:/発送済み/})
  assert.equal(await number(`select count(*) from deal_shipments where deal_id='${legacy}'
     and tracking_number='CHECK-1' and shipped_on is not null and notify_status is null`),1)
+ // Separate, synthetic mailbox. These exercises use only database
+ // receipts, with no mail provider, external credential or outbound worker.
+ const mailDeal=randomUUID(),contact=randomUUID(),form=randomUUID()
+ await sql(`begin;
+   insert into client_contacts(id,client_id,name,email,is_primary)
+     values('${contact}','${id.client}','Buyer','initial@example.test',true);
+   insert into deals(id,deal_code,deal_name,client_id,contact_id,sales_user_id)
+     values('${mailDeal}','POST-${runId}','Mail concurrency','${id.client}','${contact}','${id.sales}');
+   commit;`)
+ const claim=(key,address)=>`select public.phase1_claim_talk_mail('${mailDeal}','${key}',jsonb_build_object(
+    'party','client','clientId','${id.client}','contactId','${contact}','name','Buyer','recipient','${address}',
+    'dealCode','POST-${runId}','dealName','Mail concurrency','subject','Single note',
+    'body','Synthetic question','fingerprint',repeat('d',64),'revision',0))`
+ const rows=()=>number(`select count(*) from phase1_talk_receipts where deal_id='${mailDeal}'`)
+ const send=claim(form,'current@example.test')
+ await denied(id.clientUser,send,/TALK_DENIED/)
+ await race('talk-contact-change',id.admin,
+   `update client_contacts set email='current@example.test' where id='${contact}'`,claim(form,'initial@example.test'),
+   {oneFails:true,second:id.sales,denial:/TALK_CHANGED/})
+ assert.equal(await rows(),0)
+ await race('talk-double-claim',id.sales,send,claim(randomUUID(),'current@example.test'),
+   {oneFails:true,second:id.admin,denial:/TALK_PENDING/})
+ assert.equal(await rows(),1)
+ const receipt=await sql(`select id from phase1_talk_receipts where deal_id='${mailDeal}' and status='attempting'`)
+ assert.match(receipt,/^[a-f0-9-]{36}$/)
+ const acknowledge=`select public.phase1_finish_talk_mail('${form}','${receipt}','accepted','proof-${runId}')`
+ await denied(id.admin,acknowledge,/permission denied/)
+ await race('talk-proof-replay',null,acknowledge,acknowledge,{role:'service_role'})
+ assert.equal(await rows(),1)
+ assert.equal(await number(`select count(*) from deal_communications where deal_id='${mailDeal}' and body='Synthetic question'`),1)
+ assert.equal(await number(`select count(*) from deal_status_history where deal_id='${mailDeal}' and kind='comm'`),1)
+ const replay=JSON.parse(await scalar(id.sales,send))
+ assert.equal(replay.state,'accepted')
+ assert.equal(replay.claimed,false)
+ assert.equal(replay.messageId,await sql(`select communication_id from phase1_talk_receipts where id='${receipt}'`))
  console.log('PASS all local PostgreSQL concurrency and role checks')
 }finally{
  stack.close()
