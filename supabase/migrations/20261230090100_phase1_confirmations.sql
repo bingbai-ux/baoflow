@@ -94,7 +94,7 @@ begin
   if s is null then raise exception '案件が見つかりません'; end if;
   select * into c from public.customer_confirmations where deal_id=p_deal_id and status<>'cancelled' order by created_at desc,id desc limit 1;
   changed:=c.id is not null and (not bao_spec.confirmation_matches(p_deal_id,c.snapshot,s) or (c.status='pending' and
-    (c.contact_email is distinct from t->>'email' or c.contact_name is distinct from t->>'name')));
+    not bao_spec.link_visible('confirmation',c.id)));
   if changed then
     with before as (select value,ordinality from jsonb_array_elements(c.snapshot->'items') with ordinality),
        after as (select value,ordinality from jsonb_array_elements(s->'items') with ordinality)
@@ -148,14 +148,11 @@ end $$;
 -- specification. The trigger above also guards calls made through the old API.
 create function public.phase1_read_confirmation(p_token text) returns jsonb
 language plpgsql stable security definer set search_path='' as $$
-declare c public.customer_confirmations; t jsonb;
+declare c public.customer_confirmations;
 begin
   if p_token is null or p_token !~ '^[0-9a-f]{64}$' then return jsonb_build_object('found',false); end if;
   select * into c from public.customer_confirmations where token=p_token;
-  if not found then return jsonb_build_object('found',false); end if;
-  t:=bao_spec.recipient(c.deal_id);
-  if c.contact_name is distinct from t->>'name' or c.contact_email is distinct from t->>'email' or
-    not exists(select 1 from public.deals where id=c.deal_id and archived_at is null) then return jsonb_build_object('found',false); end if;
+  if not found or not bao_spec.link_visible('confirmation',c.id) then return jsonb_build_object('found',false); end if;
   if c.status='cancelled' or c.expires_at<=clock_timestamp() then
     return jsonb_build_object('found',true,'status',case when c.status='cancelled' then 'cancelled' else 'expired' end);
   end if;

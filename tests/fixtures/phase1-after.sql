@@ -55,12 +55,17 @@ begin
     or exists(select 1 from public.price_offers where token=o and status<>'sent')
     or exists(select 1 from public.customer_confirmations where token=c and status<>'pending')
     then raise exception 'Failed decision did not roll back';end if;
+  begin
   update public.client_contacts set email='different@example.test' where email='synthetic-customer@example.test';
   if public.order_agreement_by_token(a) is distinct from '{"found":false}'::jsonb or
      public.customer_confirmation_by_token(c) is distinct from '{"found":false}'::jsonb or
      public.price_offer_by_token(o) is distinct from '{"found":false}'::jsonb then
     raise exception 'New contact can use previous link';end if;
   update public.client_contacts set email='synthetic-customer@example.test' where email='different@example.test';
+  if public.phase1_read_confirmation(c)?'snapshot' or public.price_offer_by_token(o)?'snapshot'
+    or public.order_agreement_by_token(a)?'snapshot' then raise exception 'Old link revived by reverting the contact';end if;
+  raise exception 'EMAIL_ROLLBACK';
+  exception when raise_exception then if sqlerrm<>'EMAIL_ROLLBACK' then raise;end if;end;
   select token into strict c from public.customer_confirmations where deal_id=(select id from public.deals where deal_code='QA-10');
   update public.customer_confirmations set status='cancelled' where token=c;
   update public.order_agreements set status='cancelled' where token=a;

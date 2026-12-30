@@ -9,14 +9,13 @@ import { createClient } from '@/lib/supabase/server'
 import { requireSalesAccess } from './deal-access'
 import { defaultIssuerName } from './issuer-companies'
 import { logSentMail } from '@/lib/process/talk-log'
-import { sendEmail } from '@/lib/utils/email'
+import { notifyReply } from '@/lib/process/reply-notices'
 import { priceOfferPDF } from '@/lib/pdf/price-offer'
 import { replyToField } from '@/lib/process/reply-address'
 import { offerNumber, type OfferSnapshot } from '@/lib/process/offer-format'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const TOKEN = /^[0-9a-f]{64}$/
-const esc = (s: string) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')
 const jstDay = (d: Date) => d.toLocaleDateString('sv-SE', { timeZone: 'Asia/Tokyo' })
 
 export interface OfferRow {
@@ -123,22 +122,22 @@ export async function loadOffer(token: string): Promise<{ status: 'sent' | 'appr
   return { status: data.status, snapshot: data.snapshot as OfferSnapshot, choices: (data.choices as string[] | null) || [], createdAt: data.createdAt || null, expiresAt: data.expiresAt || null }
 }
 
-export async function decideOfferByCustomer(token: string, decision: 'approve' | 'return', choices: Record<string, string>, comment: string): Promise<{ success: boolean; error?: string }> {
+export async function decideOfferByCustomer(token: string, decision: 'approve' | 'return', choices: Record<string, string>, comment: string): Promise<{ success: boolean; error?: string; approvedIds?: string[] }> {
   if (!TOKEN.test(token || '')) return { success: false, error: 'このお見積のページは見つかりません' }
   const supabase = await createClient()
   const h = await headers()
   const ip = h.get('x-forwarded-for')?.split(',')[0].trim() || h.get('x-real-ip') || null
   const { data, error } = await supabase.rpc('decide_price_offer', { p_token: token, p_decision: decision, p_choices: choices, p_comment: comment || null, p_ip: ip, p_ua: h.get('user-agent') })
   if (error || !data?.success) return { success: false, error: error?.message || '記録できませんでした。時間をおいてもう一度お試しください。' }
-  if (!data.already && data.notifyEmail) {
-    const origin = (process.env.NEXT_PUBLIC_APP_URL || '').replace(/\/$/, '')
-    const what = decision === 'approve' ? '承認しました' : '差し戻しました'
-    // 営業へのお知らせメール。失敗しても顧客の返事は記録済み（アプリ内のお知らせにも出る）
-    await sendEmail({
-      to: data.notifyEmail, subject: `[bao] ${data.notifyClientName || '顧客'} がお見積を${what}（${data.notifyDealName}）`,
-      body: `<p>${esc(data.notifyClientName || '顧客')} が「${esc(data.notifyDealName || '')}」の第${Number(data.round)}回お見積を${what}。</p>${decision === 'return' ? `<p>${esc(comment)}</p>` : ''}${origin ? `<p><a href="${origin}/deals/${data.notifyDealId}?step=6">案件を開く</a></p>` : ''}`,
-    })
+  const notice = data.already===false ? notifyReply('offer',token) : undefined
+  if (decision==='approve') {
+    // Another tab may have approved a different line first. Show only what
+    // this link can read back, never the unconfirmed local radio selection.
+    const persisted = await loadOffer(token).catch(()=>null)
+    await notice
+    return {success:true,approvedIds:persisted?.status==='approved' ? persisted.choices : []}
   }
+  await notice
   return { success: true }
 }
 

@@ -13,6 +13,7 @@ const migrations=sourceMigrations().slice(73)
 const reviewed=[
   '20261231090000_phase1_lead_evidence.sql','20261231091000_phase1_reservations.sql',
   '20261231092000_phase1_inbound_units.sql','20261231093000_phase1_receipt_scope.sql',
+  '20261231094000_phase1_link_audience.sql','20261231095000_phase1_reply_notices.sql',
 ]
 assert(migrations.length===35+reviewed.length && reviewed.every(file=>migrations.includes(file)) &&
   migrations.every(file=>/^20261230\d{6}_phase1_[a-z_]+\.sql$/.test(file) || reviewed.includes(file)),
@@ -207,6 +208,10 @@ try {
   assert.equal(history('postgres'),initial)
   privacy('postgres')
   sql('postgres','begin;\n'+after+'\nrollback;')
+  sql('postgres','begin;\n'+read('tests/fixtures/phase1-link-identity.sql')+'\nrollback;')
+  console.log('PASS shared contact, reassignment, reversion, old and new audiences, reads, claims and decisions')
+  sql('postgres','begin;\n'+read('tests/fixtures/phase1-reply-notices.sql')+'\nrollback;')
+  console.log('PASS public acknowledgements, team and buyer claims, delivery evidence and no duplicate dispatch')
   // Exercise the same audience, receipt and send-reservation guards as the application.
   // Build a synthetic fixture in this connection only. Do not rewrite older snapshots.
   const receiptFixture=`create function pg_temp.receive_for_test(d public.deals,day date) returns void

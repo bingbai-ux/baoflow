@@ -145,7 +145,7 @@ begin
     if exists(select 1 from public.customer_confirmations c join public.deals d on d.id=c.deal_id
         where c.token=p_token and c.deal_id=a.deal_id and c.expires_at>now() and c.status in ('pending','confirmed')
           and d.archived_at is null and c.snapshot=bao_spec.snapshot(d.id)
-          and c.contact_email is not distinct from (bao_spec.recipient(d.id)->>'email')
+          and bao_spec.link_visible('confirmation',c.id)
           and exists(select 1 from jsonb_array_elements(c.snapshot->'items') i where i#>>'{diagram,id}'=a.id::text)) then return bao_spec.file_result(a); end if;
     scope:=public.phase1_rfq_context(p_token);
     if scope->>'stale'='false' and exists(select 1 from jsonb_array_elements(scope->'products') p,

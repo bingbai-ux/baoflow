@@ -10,7 +10,7 @@ import { revalidatePath } from 'next/cache'
 import { createClient } from '@/lib/supabase/server'
 import { requireSalesAccess } from './deal-access'
 import { logSentMail } from '@/lib/process/talk-log'
-import { sendEmail } from '@/lib/utils/email'
+import { notifyReply } from '@/lib/process/reply-notices'
 import { orderInvoicePDF } from '@/lib/pdf/order-invoice'
 import { yen } from '@/lib/process/offer-format'
 import { replyToField } from '@/lib/process/reply-address'
@@ -19,7 +19,6 @@ import { jpDate, type InvoiceSnapshot } from '@/lib/process/invoice-format'
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const TOKEN = /^[0-9a-f]{64}$/
 const DAY = /^\d{4}-\d{2}-\d{2}$/
-const esc = (s: string) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')
 
 export interface AgreementRow {
   id: string; seq: number; invoiceNumber: string; status: 'sent' | 'agreed' | 'cancelled'; issueDate: string; dueDate: string; snapshot: InvoiceSnapshot
@@ -116,21 +115,18 @@ export async function loadAgreement(token: string): Promise<{ status: 'sent' | '
   return { status: data.status, snapshot: data.snapshot as InvoiceSnapshot, agreedAt: data.agreedAt || null, logo: image(data.logo), stamp: image(data.stamp) }
 }
 
-export async function agreeByCustomer(token: string): Promise<{ success: boolean; error?: string }> {
+export async function agreeByCustomer(token: string): Promise<{ success: boolean; error?: string; notice?: string }> {
   if (!TOKEN.test(token || '')) return { success: false, error: 'この請求書のページは見つかりません' }
   const supabase = await createClient()
   const h = await headers()
   const ip = h.get('x-forwarded-for')?.split(',')[0].trim() || h.get('x-real-ip') || null
   const { data, error } = await supabase.rpc('agree_order_agreement', { p_token: token, p_ip: ip, p_ua: h.get('user-agent') })
   if (error || !data?.success) return { success: false, error: error?.message || '記録できませんでした。時間をおいてもう一度お試しください。' }
-  if (!data.already) {
-    const origin = (process.env.NEXT_PUBLIC_APP_URL || '').replace(/\/$/, '')
-    const summary = `<p>請求書番号: ${esc(String(data.invoiceNumber))}<br>ご請求金額（税込）: ${esc(yen(data.totalJpy == null ? null : Number(data.totalJpy)))}</p>`
-    // 双方への成立メール。失敗しても成立は記録済み（営業にはアプリ内のお知らせも出る）
-    if (data.notifyEmail) await sendEmail({ to: data.notifyEmail, subject: `[bao] 契約成立: ${data.notifyClientName || '顧客'}（${data.notifyDealName}）`,
-      body: `<p>${esc(data.notifyClientName || '顧客')} が「${esc(data.notifyDealName || '')}」の請求書を承認し、契約が成立しました。入稿に進めます。</p>${summary}${origin ? `<p><a href="${origin}/deals/${data.notifyDealId}?step=9">案件を開く</a></p>` : ''}` })
-    if (data.customerEmail) await sendEmail({ to: data.customerEmail, subject: `【ご契約成立のお知らせ】${data.notifyDealName}`,
-      body: `<p>${esc(data.notifyClientName || '')} ${esc(data.customerName || 'ご担当者')} 様</p><p>「${esc(data.notifyDealName || '')}」のご発注を承りました。ご契約成立となります。ありがとうございます。</p>${summary}` })
+  if (data.already===false) {
+    const notice = await notifyReply('agreement',token)
+    if (!notice.buyerAccepted) return {
+      success:true, notice:'確認メールの受付は未確認です。この画面で内容をお確かめください。再度の発注は不要です。',
+    }
   }
   return { success: true }
 }

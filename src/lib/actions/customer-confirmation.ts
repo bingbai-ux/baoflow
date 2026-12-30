@@ -10,13 +10,12 @@ import { createClient } from '@/lib/supabase/server'
 import { requireSalesAccess } from './deal-access'
 import { defaultIssuerName } from './issuer-companies'
 import { logSentMail } from '@/lib/process/talk-log'
-import { sendEmail } from '@/lib/utils/email'
+import { notifyReply } from '@/lib/process/reply-notices'
 import { replyToField } from '@/lib/process/reply-address'
 import { customerConfirmationPDF, type ConfirmationSnapshot } from '@/lib/pdf/customer-confirmation'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const TOKEN = /^[0-9a-f]{64}$/
-const esc = (s: string) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')
 const today = () => new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Tokyo' })
 
 export interface ConfirmationEvent {
@@ -152,13 +151,6 @@ export async function confirmByCustomer(token: string): Promise<{ success: boole
   const ip = h.get('x-forwarded-for')?.split(',')[0].trim() || h.get('x-real-ip') || null
   const { data, error } = await supabase.rpc('confirm_customer_confirmation', { p_token: token, p_ip: ip, p_ua: h.get('user-agent') })
   if (error || !data?.success) return { success: false, error: error?.message || '確認を記録できませんでした。時間をおいてもう一度お試しください。' }
-  if (!data.already && data.notifyEmail) {
-    const origin = (process.env.NEXT_PUBLIC_APP_URL || '').replace(/\/$/, '')
-    // 営業へのお知らせメール。失敗しても顧客の確認は記録済み（アプリ内のお知らせにも出る）
-    await sendEmail({
-      to: data.notifyEmail, subject: `[bao] ${data.notifyClientName || '顧客'} が商品内容を確認しました（${data.notifyDealName}）`,
-      body: `<p>${esc(data.notifyClientName || '顧客')} が「${esc(data.notifyDealName || '')}」の商品内容を確認しました。</p><p>工場へ見積を依頼できます。</p>${origin ? `<p><a href="${origin}/deals/${data.notifyDealId}?step=3">案件を開く</a></p>` : ''}`,
-    })
-  }
+  if (data.already===false) await notifyReply('confirmation',token)
   return { success: true }
 }

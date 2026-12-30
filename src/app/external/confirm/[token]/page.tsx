@@ -41,7 +41,7 @@ export default async function ConfirmPage({ params }: { params: Promise<{ token:
           </ol>
           <div className="mt-4">
             {c.status === 'pending' && <ConfirmButton token={token} />}
-            {c.status === 'confirmed' && <p role="status" className="rounded-[16px] bg-[#D7EFFF] p-4 text-[14px] font-bold text-[#33566F]">この内容で確認済みです。ありがとうございます。</p>}
+            {c.status === 'confirmed' && <p role="status" className="rounded-[16px] bg-[#D7EFFF] p-4 text-[14px] font-bold text-[#33566F]">この内容で確認済みです。<span className="mt-1 block text-[13px] font-normal">お見積はBAOが手配します。担当者からの連絡をお待ちください。</span></p>}
           </div>
         </>
       )}

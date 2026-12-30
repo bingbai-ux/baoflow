@@ -98,8 +98,18 @@ test('原価率と提示単価が相互に計算され、保存 → 提示 → �
   expect((await state(request)).price_offers[0].status).toBe('sent') // 開いて選んだだけでは承認にならない
   await approve.click()
   await expect(customer.page.getByRole('status')).toContainText('ご承認を受け付けました')
+  const approved=customer.page.getByRole('status')
+  await expect(approved).toContainText('5,000個')
+  await expect(approved).toContainText('¥404,250')
+  await expect(approved).toContainText('次はBAO')
+  await expect(customer.page.getByRole('button',{name:'この内容で承認する'})).toHaveCount(0)
   await customer.page.reload()
   await expect(customer.page.getByRole('status')).toContainText('承認済みです')
+  await expect(approved).toContainText('¥404,250')
+  const breakdown=customer.page.getByText('提示された数量と単価を見る')
+  await breakdown.focus()
+  await breakdown.press('Enter')
+  await expect(customer.page.getByRole('list',{name:'商品'})).toContainText('単価')
   await customer.context.close()
 
   const s = await state(request)

@@ -54,6 +54,12 @@ begin
     response:=public.phase1_issue_reviewed_document(d,kind,args,checked->>'reviewKey');
     pending:=(response->>'id')::uuid;
     if pending is null or pending=old_id then raise exception 'Replacement missing %',kind; end if;
+    begin
+      if kind='offer' then perform public.mark_price_offer_sent(pending,'accepted');
+      elsif kind='agreement' then perform public.mark_order_agreement_sent(pending,'accepted');
+      else perform public.mark_deal_receipt_sent(pending,'accepted');end if;
+      raise exception 'Unclaimed result accepted %',kind;
+    exception when raise_exception then if sqlerrm not like '送付履歴を確認%' then raise;end if;end;
     if public.phase1_claim_link_delivery(d,kind,old_id,'synthetic-customer@example.test') or
        public.phase1_claim_link_delivery(d,kind,pending,'different@example.test') then
       raise exception 'Cancelled version or incorrect recipient allowed for %',kind;
@@ -96,6 +102,10 @@ begin
     raise exception 'The primary contact was not reserved';
   end if;
   perform public.mark_customer_confirmation_sent(pending,'unknown');
+  begin
+    perform public.mark_customer_confirmation_sent(pending,'accepted');
+    raise exception 'Rewrote an uncertain delivery as successful';
+  exception when raise_exception then if sqlerrm not like '送付履歴を確認%' then raise;end if;end;
   if public.phase1_claim_link_delivery(d,'confirmation',pending,'synthetic-customer@example.test') is not false then
     raise exception 'An uncertain notice may not be claimed again';
   end if;

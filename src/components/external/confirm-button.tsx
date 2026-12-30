@@ -7,7 +7,7 @@ export function ConfirmButton({ token }: { token: string }) {
   const [pending, startTransition] = useTransition()
   const [done, setDone] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  if (done) return <p role="status" className="rounded-[16px] bg-[#D7EFFF] p-4 text-[14px] font-bold text-[#33566F]">確認を受け付けました。ありがとうございます。</p>
+  if (done) return <p role="status" className="rounded-[16px] bg-[#D7EFFF] p-4 text-[14px] font-bold text-[#33566F]">確認を受け付けました。<span className="mt-1 block text-[13px] font-normal">お見積はBAOが手配します。担当者からの連絡をお待ちください。</span></p>
   return (
     <div>
       {error && <p role="alert" className="mb-3 rounded-[16px] border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] p-3 text-[13px] text-[#B03616]">{error}</p>}

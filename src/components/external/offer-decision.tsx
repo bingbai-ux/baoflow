@@ -4,13 +4,14 @@
 
 import { useState, useTransition } from 'react'
 import { decideOfferByCustomer } from '@/lib/actions/price-offer'
-import { optionCaption, priceUnit, selectedOfferGross, unitPrice, yen, type OfferItem } from '@/lib/process/offer-format'
+import { optionCaption, optionLine, priceUnit, selectedOfferGross, unitPrice, yen, type OfferItem } from '@/lib/process/offer-format'
 
 export function OfferDecision({ token, items, taxRate }: { token: string; items: OfferItem[]; taxRate: number | null }) {
   const [pending, startTransition] = useTransition()
   const [choices, setChoices] = useState<Record<string, string>>(() => Object.fromEntries(items.filter(i => i.options.length === 1).map(i => [i.product_id, i.options[0].quote_id])))
   const [mode, setMode] = useState<'choose' | 'return'>('choose')
   const [comment, setComment] = useState('')
+  const [saved, setSaved] = useState<string[]>([])
   const [done, setDone] = useState<'approve' | 'return' | null>(null)
   const [error, setError] = useState<string | null>(null)
   const unselected = items.filter(i => !i.options.some(o => o.quote_id === choices[i.product_id]))
@@ -18,10 +19,10 @@ export function OfferDecision({ token, items, taxRate }: { token: string; items:
   const ready = total != null
   const submit = (decision: 'approve' | 'return') => { setError(null); startTransition(async () => {
     const r = await decideOfferByCustomer(token, decision, choices, comment)
-    if (r.success) setDone(decision); else setError(r.error || '記録できませんでした')
+    if (r.success) { setSaved(r.approvedIds ?? []); setDone(decision) } else setError(r.error || '記録できませんでした')
   }) }
 
-  if (done) return <p role="status" className="mt-4 rounded-[16px] bg-[#D7EFFF] p-4 text-[14px] font-bold text-[#33566F]">{done === 'approve' ? 'ご承認を受け付けました。ありがとうございます。' : '変更のご依頼を受け付けました。新しいお見積をお送りします。'}</p>
+  if (done) return <OfferDecisionResult items={items} taxRate={taxRate} decision={done} saved={saved} fresh/>
   return (
     <div className="mt-4">
       <ol aria-label="商品" className="space-y-2">
@@ -68,6 +69,48 @@ export function OfferDecision({ token, items, taxRate }: { token: string; items:
           </div>
         </div>
       )}
+    </div>
+  )
+}
+
+
+// The same saved numbers and next step appear immediately and after reload.
+export function OfferDecisionResult({items,taxRate,decision,saved,fresh=false}:{
+  items:OfferItem[];taxRate:number|null;decision:'approve'|'return';saved:string[];fresh?:boolean
+}) {
+  const approved = decision==='approve'
+  const selected = items.map(item=>({item,options:item.options.filter(x=>saved.includes(x.quote_id))}))
+  const matched = approved && saved.length===items.length && selected.every(s=>s.options.length===1)
+  const total = matched ? selectedOfferGross(items,Object.fromEntries(selected.map(s=>
+    [s.item.product_id,s.options[0].quote_id])),taxRate) : null
+  return (
+    <div className="mt-4 space-y-3 [overflow-wrap:anywhere]">
+      <div role="status" className="rounded-[16px] bg-[#D7EFFF] p-4 text-[14px] text-[#33566F]">
+        <p className="font-bold">{approved ? fresh ? 'ご承認を受け付けました。' : 'このお見積は承認済みです。' : '変更のご依頼を受け付けました。'}</p>
+        {approved && total!=null && <>
+          <ul className="my-3 space-y-2">{selected.map(({item,options})=>
+            <li key={item.product_id} className="text-[13px]">{item.name}<br/><strong>{optionCaption(options[0])}</strong></li>)}</ul>
+          <p className="flex flex-wrap items-baseline justify-between gap-1 border-t border-current/20 pt-2">合計（税込）
+            <strong className="text-[21px] tabular-nums">{yen(total)}</strong>
+          </p>
+        </>}
+        <p className="mt-2 text-[13px]">{approved ? total==null
+          ? '承認した明細を確認できません。再度承認せず、ページを開き直してください。'
+          : '次はBAOが請求書を用意します。届いたら内容をご確認ください。'
+          : 'BAOが変更内容を確認します。担当者からの連絡をお待ちください。'}</p>
+      </div>
+      <details className="rounded-[16px] border border-[#E2E1DA] bg-white px-4 text-[13px]" open={!approved || total==null}>
+        <summary className="min-h-[44px] cursor-pointer py-3 font-bold">提示された数量と単価を見る</summary>
+        <ol aria-label="商品" className="space-y-3 pb-4">
+          {items.map(item=><li key={item.product_id}>
+            <p className="font-bold">{item.name}</p>
+            <ul className="mt-1 space-y-1">{item.options.map(x=>
+              <li key={x.quote_id} className="rounded-[12px] bg-[#FBFAF6] px-3 py-2 tabular-nums">
+                {saved.includes(x.quote_id) && <strong className="block text-[#33566F]">承認済み</strong>}{optionLine(x)}
+              </li>)}</ul>
+          </li>)}
+        </ol>
+      </details>
     </div>
   )
 }

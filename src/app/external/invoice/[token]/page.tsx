@@ -47,7 +47,7 @@ export default async function InvoicePage({ params }: { params: Promise<{ token:
           </div>
           {s.payment_conditions&&<section className="my-3 rounded-card bg-white p-4 text-sm [overflow-wrap:anywhere]">
             {contractNotes(s).map(n=><p key={n}>{n}</p>)}
-            <p className="mt-2">契約後は<Link className="underline" href="/portal/documents">顧客ポータル</Link>で支払条件を確認してください。振込の申告と銀行の入金確認は別々に記録されます。</p>
+            <p className="mt-2">{a.status==='sent' && <>契約後は<Link className="underline" href="/portal/documents">顧客ポータル</Link>で支払条件を確認してください。</>}振込の申告と銀行の入金確認は別々に記録されます。</p>
           </section>}
           <dl className="mt-2 rounded-[16px] border border-[#E2E1DA] bg-white p-4 text-[12.5px]">
             <dt className="text-[11px] text-[#84787D]">お振込先</dt><dd className="break-words tabular-nums">{bankLine(s.bank)}</dd>
@@ -57,8 +57,8 @@ export default async function InvoicePage({ params }: { params: Promise<{ token:
             {s.notes && <dd className="mt-2 whitespace-pre-line text-[11px] text-[#84787D]">{s.notes}</dd>}
           </dl>
           <div className="mt-4">
-            {a.status === 'sent' && <AgreeButton token={token} />}
-            {a.status === 'agreed' && <p role="status" className="rounded-[16px] bg-[#D7EFFF] p-4 text-[14px] font-bold text-[#33566F]">ご契約成立済みです。ありがとうございます。</p>}
+            {(a.status==='sent'||a.status==='agreed') &&
+              <AgreeButton token={token} portal={Boolean(s.payment_conditions)} agreed={a.status==='agreed'}/>}
           </div>
         </>
       )}

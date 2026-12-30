@@ -9,7 +9,7 @@ import {leadToProject} from './phase1-leads-flow'
 import {enterFreight,reconcileFreight} from './phase1-freight-flow'
 import {runFulfillmentFlow} from './phase1-fulfillment-flow'
 
-const {url}=checkedTarget(process.env)
+const {url,mailpit}=checkedTarget(process.env)
 if(!/^bao-check-[a-f0-9]{12}$/.test(process.env.BAO_TEST_PROJECT||'')||
    !process.env.NODE_OPTIONS?.includes('local-mailpit-fetch.cjs')||process.env.NEXT_PUBLIC_APP_URL!=='http://127.0.0.1:3200')throw Error('Disposable stack and local capture required')
 const local=(key:string)=>createClient(url,key,{auth:{persistSession:false,autoRefreshToken:false}})
@@ -42,7 +42,7 @@ const issuer={name:'試験用発行元',postal_code:'0000000',address:'検証の
   bank_name:'検証専用銀行',branch_name:'試験支店',account_type:'普通',account_number:'0000000',account_holder:'TEST'}
 const cup={"category_l1":"紙カップ","size_mode":"capacity","capacity_text":"350ml","material":"紙","print_color_count":"1色","quantities":[100,200,300],"quantity_unit":"個","sample_required":false,"food_inspection_required":true,"shipping_mode":"sea","accessories":[],"specification":{"schema_version":1,"template":"cup","fields":{"capacity":350,"rim":90,"base":55,"height":110,"thickness":0.35,"basisWeight":320,"coating":"片面PE","lid":"90 mm","printing":"単色","foodContact":"あり","packing":"100個箱入り"},"extra":[],"drawing":null}}
 
-test('合成紙カップをリードから版の固定、半額前受、工場の両者校正、製造、分便の検収まで進める',async({page,context},testInfo)=>{
+test('合成紙カップをリードから版の固定、半額前受、工場の両者校正、製造、分便の検収まで進める',async({page,context,browser},testInfo)=>{
   const verifyRender=watchRendering(page)
   test.setTimeout(300000)
   await context.route('**/*',r=>['127.0.0.1','localhost'].includes(new URL(r.request().url()).hostname)?r.continue():r.abort())
@@ -148,7 +148,26 @@ test('合成紙カップをリードから版の固定、半額前受、工場�
   await originalRecovery(diagram.id,bytes,await page.screenshot({caret:'initial',clip:{x:0,y:0,width:26,height:24}}),
     ()=>blocked(confirm(request.token),/図面の原本/))
   expect((await state()).items).toEqual(before.items)
-  await ok(confirm(request.token))
+  // Public replies run in a separate browser, without the operator's cookies.
+  const guest=await browser.newContext({viewport:{width:360,height:800},baseURL:'http://127.0.0.1:3200'})
+  await guest.route('**/*',r=>['127.0.0.1','localhost'].includes(new URL(r.request().url()).hostname)?r.continue():r.abort())
+  const buyerPage=await guest.newPage()
+  const buyerCheck=watchRendering(buyerPage)
+  const reply=async(path:string,token:string,button:string,expected:string)=>{
+    await buyerPage.goto('/external/'+path+'/'+token)
+    const submit=buyerPage.getByRole('button',{name:button,exact:true})
+    await expect(submit).toBeEnabled()
+    await width(buyerPage)
+    await submit.focus()
+    await submit.press('Enter')
+    const result=buyerPage.getByText(expected,{exact:false}).first()
+    await expect(result).toBeVisible()
+    await result.scrollIntoViewIfNeeded()
+    await width(buyerPage)
+    await buyerPage.screenshot({path:testInfo.outputPath('buyer-'+path+'.png'),animations:'disabled'})
+  }
+  await reply('confirm',request.token,'この内容で進める','確認を受け付けました')
+  expect(await ok(confirm(request.token))).toEqual({success:true,already:true})
   expect((await state()).current).toBe(true)
   const line={product_id:save.productId,variant_id:save.variantId,quantities:[100]}
   const args={...deal,p_selection:[line],p_factory_ids:[supplier]}
@@ -197,7 +216,10 @@ test('合成紙カップをリードから版の固定、半額前受、工場�
   expect(offer?.id).toBeTruthy()
   expect(await ok(staff.from('price_offers').select('id,status').eq('deal_id',dealId))).toEqual([{id:offer.id,status:'sent'}])
   await blocked(factory.rpc('phase1_decide_reviewed_document',{...deal,p_kind:'offer',p_document_id:offer.id,p_decision:'cancel'}),/営業/)
-  await ok(external.rpc('decide_price_offer',{p_token:offer.token,p_decision:'approve',p_choices:{[save.productId]:quote.id}}))
+  await reply('offer',offer.token,'この内容で承認する','ご承認を受け付けました')
+  await expect(buyerPage.getByRole('status').filter({hasText:'ご承認'})).toContainText('100個')
+  await expect(buyerPage.getByRole('status').filter({hasText:'ご承認'})).toContainText('¥2,787')
+  expect(await ok(external.rpc('decide_price_offer',{p_token:offer.token,p_decision:'approve',p_choices:{[save.productId]:quote.id}}))).toEqual({success:true,already:true})
   const issued=await ok(staff.rpc('save_issuer_company',{p_payload:issuer}))
   const contractArgs={...deal,p_issue_date:date(),p_due_date:date(30),p_issuer_id:issued.id}
   await blocked(staff.rpc('phase1_create_agreement',contractArgs),/支払条件/)
@@ -215,7 +237,27 @@ test('合成紙カップをリードから版の固定、半額前受、工場�
   const contract=issuedInvoices.find(r=>r.data)?.data
   expect(contract?.id).toBeTruthy()
   expect(contract.snapshot).toMatchObject({subtotal_jpy:2533,tax_jpy:254,total_jpy:2787,payment_conditions:{upfront_jpy:'1394'}})
-  await ok(external.rpc('agree_order_agreement',{p_token:contract.token}))
+  await reply('invoice',contract.token,'この内容で発注する','ご契約成立です')
+  expect(await ok(external.rpc('agree_order_agreement',{p_token:contract.token}))).toEqual({success:true,already:true})
+  await expect(buyerPage.getByText('確認メールの受付は未確認です',{exact:false})).toHaveCount(0)
+  buyerCheck()
+  await guest.close()
+  // Compare by exact synthetic recipient. Other cases share the test inbox.
+  const inbox=await fetch(mailpit+'/api/v1/messages')
+  expect(inbox.ok).toBeTruthy()
+  const {messages}=await inbox.json() as {messages:{ID:string;Subject:string;To:{Address:string}[]}[]}
+  const forPerson=(email:string)=>messages.filter(m=>m.To.some(to=>to.Address===email))
+  const forBuyer=forPerson(customerMail).filter(m=>m.Subject.startsWith('【ご契約成立のお知らせ】'))
+  expect(forBuyer).toHaveLength(1)
+  const salesEmail=sessions.get('staff')!.user.email!
+  for(const label of ['商品内容を確認しました','お見積を承認しました','契約成立']) {
+    expect(forPerson(salesEmail).filter(m=>m.Subject.includes(label))).toHaveLength(1)
+  }
+  const buyerText=(await (await fetch(mailpit+'/api/v1/message/'+forBuyer[0].ID)).json()).Text as string
+  expect(buyerText).toMatch(/2,787/)
+  expect(buyerText.includes(salesEmail)||buyerText.includes(dealId)||buyerText.includes('/deals/')).toBe(false)
+  const waiting=await ok(staff.rpc('phase1_reply_delivery_review'))
+  expect(waiting.filter((x:{deal_id:string})=>x.deal_id===dealId)).toHaveLength(0)
   const packet=async(type:string)=>{
     const doc=await ok(client.from('client_document_packets').select('id,snapshot').eq('deal_id',dealId).eq('document_type',type).single())
     if(!doc)throw Error('Customer document not found')

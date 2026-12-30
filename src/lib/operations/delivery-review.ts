@@ -5,6 +5,8 @@ export const deliverySources={
   talk:'トークのメール', rfq:'工場への見積依頼', sample:'試作費請求', invoice:'請求書', quotation:'見積書',
   terms:'顧客向け書類', storage:'保管料請求', shipping:'配送・検収',
   confirmation:'商品内容の確認', offer:'見積の提示', agreement:'請求・契約の依頼',
+  confirmation_reply:'商品確認の回答通知', offer_reply:'見積の回答通知',
+  agreement_reply:'契約成立の社内通知', agreement_buyer:'顧客への契約成立通知',
   receipt:'受領確認の依頼', delivery_note:'受領後の納品書', dispatch:'発送のお知らせ', resend:'自分が再送した書類',
 } as const
 export const deliveryRoute='/analytics/operations/delivery'
@@ -27,9 +29,9 @@ export function reviewTarget(r:Entry){
   const deal='/deals/'+r.dealId
   if(r.kind==='talk')return deal+'?panel=talk'+(r.talkFactory?'&forFactory='+r.talkFactory:'')
   if(r.archived)return deal
-  if(r.kind==='confirmation')return deal+'?step=3'
-  if(r.kind==='offer')return deal+'?step=6'
-  if(r.kind==='agreement')return deal+'?step=8'
+  if(r.kind==='confirmation'||r.kind==='confirmation_reply')return deal+'?step=3'
+  if(r.kind==='offer'||r.kind==='offer_reply')return deal+'?step=6'
+  if(r.kind==='agreement'||r.kind==='agreement_reply'||r.kind==='agreement_buyer')return deal+'?step=8'
   if(r.kind==='dispatch')return deal+'?step=11'
   if(r.kind==='receipt'||r.kind==='delivery_note')return deal+'?step=12'
   if(r.kind==='shipping'){

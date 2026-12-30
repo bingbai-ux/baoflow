@@ -24,6 +24,9 @@ test('dispatch ledgers · one scoped snapshot, original references, order, pages
       create table price_offers(like customer_confirmations,round int);
       create table order_agreements(like customer_confirmations,invoice_number text);
       create table deal_receipts(like customer_confirmations,delivery_note_number text);
+      create function phase1_reply_delivery_review()
+        returns table(kind text,ref uuid,deal_id uuid,status text,created_at timestamptz,created_by uuid)
+        language sql stable as $$select null::text,null::uuid,null::uuid,null::text,now(),null::uuid where false$$;
       create function phase1_receipt_delivery_review()
         returns table(receipt_id uuid,deal_id uuid,status text,created_at timestamptz,created_by uuid)
         language sql stable as $$select id,deal_id,
