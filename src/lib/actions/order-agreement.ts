@@ -1,5 +1,5 @@
 'use server'
-import { submitReservedMail } from '@/lib/process/mail-transport'
+import { claimLinkDelivery, linkClaimFailed, linkDeliveryOutcome, submitReservedMail } from '@/lib/process/mail-transport'
 
 import {agreementInput, type ContractTerms} from '@/lib/process/contract-terms'
 
@@ -66,9 +66,15 @@ export async function issueOrderInvoice(dealId: string, issueDate: string, dueDa
   if (!process.env.RESEND_API_KEY || !from) return { link, sent: false, to, error: 'メール送信の設定がありません。下のリンクを担当者へ直接お送りください。' }
 
   const s = data.snapshot as InvoiceSnapshot
-  const pdf = await orderInvoicePDF(s, { logo: data.logo as string | null, stamp: data.stamp as string | null })
+  let pdf:Uint8Array
+  try {
+    pdf = await orderInvoicePDF(s, { logo: data.logo as string | null, stamp: data.stamp as string | null })
+  } catch {
+    return {link,sent:false,to,error:'PDFを作成できず、メールは送っていません。発行済みの内容を確認してください。'}
+  }
   const subject = `【ご請求書】${s.deal_name || ''}（${s.invoice_number}）`
   const text = `${s.client_name || ''} ${data.contactName || 'ご担当者'} 様\n\nお世話になっております。${s.issuer.name} です。\nご請求書をお送りします（ご請求金額 ${yen(s.total_jpy)}・お振込期限 ${jpDate(s.due_date)}）。\n添付をご確認のうえ、下のページで「この内容で発注する」を押してください（ログインは不要です）。ボタンを押した時点でご契約成立となります。\n\n${link}\n\n${s.issuer.name}`
+  if(!await claimLinkDelivery(supabase,dealId,'agreement',data.id,to))return linkClaimFailed
   let status: 'accepted' | 'rejected' | 'unknown' = 'unknown'
   try {
     const res = await submitReservedMail(fetch, {
@@ -81,9 +87,7 @@ export async function issueOrderInvoice(dealId: string, issueDate: string, dueDa
   const mark = await supabase.rpc('mark_order_agreement_sent', { p_id: data.id, p_status: status })
   if (status === 'accepted') await logSentMail(supabase, dealId, subject, `請求書 ${s.invoice_number} を送りました（ご請求金額 ${yen(s.total_jpy)}・お振込期限 ${jpDate(s.due_date)}）。\n請求書ページ: ${link}`)
   revalidatePath(`/deals/${dealId}`); revalidatePath('/deals')
-  if (mark.error) return { link, sent: status === 'accepted', to, error: '送信結果を記録できませんでした。画面を読み直して状態を確認してください。' }
-  if (status !== 'accepted') return { link, sent: false, to, error: status === 'rejected' ? 'メールを送れませんでした。宛先を確認するか、下のリンクを直接お送りください。' : 'メールが届いたか確認できません。下のリンクを直接お送りください。' }
-  return { link, sent: true, to, error: null }
+  return linkDeliveryOutcome(status,!mark.error && mark.data?.success===true,link,to)
 }
 
 /** 電話などで承認をもらったときの記録（契約成立）と、発行の取り消し。 */

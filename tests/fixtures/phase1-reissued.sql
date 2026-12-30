@@ -7,8 +7,11 @@ set local request.jwt.claim.sub='11111111-1111-4111-a111-111111111111';
 do $$
 declare
   kind text; d uuid; old_id uuid; pending uuid; decision text;
-  args jsonb; checked jsonb; fresh jsonb; changed jsonb; response jsonb;
+  args jsonb; checked jsonb; fresh jsonb; changed jsonb; response jsonb; summary jsonb;
+  start_count integer;
 begin
+  summary:=public.phase1_delivery_review('pending',0);
+  start_count:=(summary#>>'{counts,pending}')::integer;
   foreach kind in array array['offer','agreement','receipt'] loop
     if kind='offer' then
       select id into strict d from public.deals where deal_code='QA-2';
@@ -51,6 +54,20 @@ begin
     response:=public.phase1_issue_reviewed_document(d,kind,args,checked->>'reviewKey');
     pending:=(response->>'id')::uuid;
     if pending is null or pending=old_id then raise exception 'Replacement missing %',kind; end if;
+    if public.phase1_claim_link_delivery(d,kind,old_id,'synthetic-customer@example.test') or
+       public.phase1_claim_link_delivery(d,kind,pending,'different@example.test') then
+      raise exception 'Cancelled version or incorrect recipient allowed for %',kind;
+    end if;
+    if public.phase1_claim_link_delivery(d,kind,pending,'synthetic-customer@example.test') is not true then
+      raise exception 'Current version was not reserved for %',kind;
+    end if;
+    if public.phase1_claim_link_delivery(d,kind,pending,'synthetic-customer@example.test') is not false then
+      raise exception 'Duplicate send attempt allowed for %',kind;
+    end if;
+    start_count:=start_count+1;
+    summary:=public.phase1_delivery_review('pending',0);
+    if (summary#>>'{counts,pending}')::integer is distinct from start_count
+       or summary::text like '%@example.test%' then raise exception 'Pending review incorrect for %',kind; end if;
     begin
       perform public.phase1_issue_reviewed_document(d,kind,args,checked->>'reviewKey');
       raise exception 'Duplicate % issued',kind;
@@ -73,5 +90,19 @@ begin
       if sqlerrm not like '%履歴が変わりました%' then raise; end if;
     end;
   end loop;
+  select id into strict d from public.deals where deal_code='QA-1';
+  select id into strict pending from public.customer_confirmations where deal_id=d and status='pending';
+  if public.phase1_claim_link_delivery(d,'confirmation',pending,'synthetic-customer@example.test') is not true then
+    raise exception 'The primary contact was not reserved';
+  end if;
+  perform public.mark_customer_confirmation_sent(pending,'unknown');
+  if public.phase1_claim_link_delivery(d,'confirmation',pending,'synthetic-customer@example.test') is not false then
+    raise exception 'An uncertain notice may not be claimed again';
+  end if;
+  summary:=public.phase1_delivery_review('unknown',0);
+  if not exists(select 1 from jsonb_array_elements(summary->'rows') x
+     where x->>'dealId'=d::text and x->>'kind'='confirmation' and x->>'status'='unknown') then
+    raise exception 'Lost reply was not visible to staff review';
+  end if;
 end $$;
 reset role;

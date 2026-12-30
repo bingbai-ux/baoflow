@@ -94,7 +94,7 @@ export async function recordShipped(dealId: string, input: { carrier: string; tr
       status = res.status
     } catch { /* 結果が分からないときは unknown のまま記録する */ }
     if (status === 'accepted') await logSentMail(supabase, dealId, `【発送のお知らせ】${data.dealName}`, text)
-    if (status !== 'accepted') notice = status === 'rejected' ? '顧客へのお知らせメールを送れませんでした。追跡番号を直接お伝えください。' : '顧客へのお知らせメールが届いたか確認できません。追跡番号を直接お伝えください。'
+    if (status !== 'accepted') notice = status === 'rejected' ? '顧客へのお知らせメールを送れませんでした。追跡番号を直接お伝えください。' : '顧客へのお知らせメールの受付結果が不明です。再送せず、メール履歴を確認してください。'
   }
   const mark = await supabase.rpc('save_deal_shipment', { p_deal_id: dealId, p_action: 'notified', p_payload: { status } })
   if (mark.error) notice = (notice ? notice + ' ' : '') + 'お知らせの送信結果を記録できませんでした。'

@@ -6,8 +6,11 @@ import { selectedOfferGross, type OfferSnapshot } from '../../src/lib/process/of
 import type { PackageSpec, QuantityUnit } from '../../src/lib/process/package-spec'
 import { localRole } from './local-session'
 
-// 専用の隔離環境のみ。メール送信・外部通知処理は呼ばない。
-const { url } = checkedTarget(process.env)
+// 専用の隔離環境。宛先は架空、メールはローカル受信箱だけに捕捉する。
+const { url,mailpit } = checkedTarget(process.env)
+if(url!=='http://127.0.0.1:56081'||!/^bao-check-[a-f0-9]{12}$/.test(process.env.BAO_TEST_PROJECT||'')||
+  !process.env.NODE_OPTIONS?.includes('local-mailpit-fetch.cjs')||process.env.NEXT_PUBLIC_APP_URL!=='http://127.0.0.1:3200')
+  throw Error('Disposable stack and synthetic inbox required')
 const auth = { persistSession:false, autoRefreshToken:false }
 const admin = createClient(url, process.env.LOCAL_SUPABASE_SERVICE_KEY!, { auth })
 const customerLink = () => createClient(url, process.env.LOCAL_SUPABASE_ANON_KEY!, { auth })
@@ -65,10 +68,11 @@ for(const pendingSpec of [false,true])test(pendingSpec
   : '3商品・各2仕様・各3数量を2工場で比較し、顧客が選んだ3行だけを合意・請求し工場別に発注する',async({page,context},testInfo)=>{
   await context.route('**/*',r=>['127.0.0.1','localhost'].includes(new URL(r.request().url()).hostname)?r.continue():r.abort())
   const deal=uuid(), company=uuid(), contact=uuid(), companyName='SYNTH-CLIENT-'+company
+  const recipient=`multi-quote-${deal}@example.test`
   const factories=[uuid(),uuid()], factoryNames=factories.map((id,i)=>`SYNTH-${i}-${id.slice(0,8)}`)
   const sessions=new Map<string,Session>()
   await checked(admin.from('clients').insert({id:company,company_name:companyName}))
-  await checked(admin.from('client_contacts').insert({id:contact,client_id:company,name:'合成担当',email:'multi@example.test',is_primary:true}))
+  await checked(admin.from('client_contacts').insert({id:contact,client_id:company,name:'合成担当',email:recipient,is_primary:true}))
   await checked(admin.from('factories').insert(factories.map((id,i)=>({
     id,factory_name:factoryNames[i],basic_info_completed:true,contact_email:`multi-${id}@example.test`,
   }))))
@@ -334,7 +338,7 @@ for(const pendingSpec of [false,true])test(pendingSpec
   await expect(sendPrice).toBeEnabled()
   await sendPrice.press('Enter')
   const review=page.getByRole('dialog',{name:'お見積を送る',exact:true})
-  await expect(review.getByRole('status')).toContainText('multi@example.test')
+  await expect(review.getByRole('status')).toContainText(recipient)
   await expect(review.getByRole('button',{name:'送る',exact:true})).toBeEnabled()
   expect(await review.evaluate(el=>el.scrollWidth<=el.clientWidth+1)).toBe(true)
   await page.screenshot({caret:'initial',path:testInfo.outputPath('offer-confirmation.png')})
@@ -343,7 +347,7 @@ for(const pendingSpec of [false,true])test(pendingSpec
   await review.getByRole('button',{name:'送る',exact:true}).press('Enter')
   await expect(page.getByText(/宛先・発行内容・履歴が変わりました/)).toBeVisible()
   expect(await required(sales.from('price_offers').select('id').eq('deal_id',deal))).toEqual([])
-  await checked(admin.from('client_contacts').update({email:'multi@example.test'}).eq('id',contact))
+  await checked(admin.from('client_contacts').update({email:recipient}).eq('id',contact))
   await page.getByRole('button',{name:'原価・提示価格の確認と編集',exact:true}).click()
   await page.locator('tr').filter({has:page.locator('#offer-unit-'+selected[2].id)}).getByRole('button',{name:/計算根拠/}).press('Enter')
   const reasoning=page.getByRole('dialog',{name:'見積の計算根拠',exact:true})
@@ -351,10 +355,36 @@ for(const pendingSpec of [false,true])test(pendingSpec
     await expect(reasoning).toContainText(text)
   }
   await page.keyboard.press('Escape')
-  await page.goto('about:blank')
   expect(await answers()).toEqual(priced)
-
-  const sent:{id:string;token:string;snapshot:OfferSnapshot}=await checked(offer())
+  await sendPrice.press('Enter')
+  await expect(review.getByRole('status')).toContainText(recipient)
+  await review.getByRole('button',{name:'送る',exact:true}).press('Enter')
+  await expect(page.getByText('メールの受付結果が不明です。再送せず、送付結果とメール履歴を照合してください。',{exact:true})).toBeVisible()
+  await expect(page.getByRole('link',{name:/external.*offer/})).toHaveCount(0)
+  await page.reload()
+  await expect(page.getByText('第1回 送信結果不明・再送保留',{exact:true})).toBeVisible()
+  await expect(sendPrice).toHaveCount(0)
+  const sent=await required(sales.from('price_offers').select('id,token,snapshot,send_status').eq('deal_id',deal).single()) as
+    {id:string;token:string;snapshot:OfferSnapshot;send_status:string}
+  expect(sent.send_status).toBe('unknown')
+  const second=await checked(sales.rpc('phase1_claim_link_delivery',{p_kind:'offer',p_deal_id:deal,p_record_id:sent.id,p_email:recipient}))
+  expect(second).toBe(false)
+  const inbox=await fetch(mailpit+'/api/v1/messages',{redirect:'error'})
+  expect(inbox.ok).toBe(true)
+  const list=(await inbox.json()).messages as {ID:string;To:{Address:string}[]}[]
+  const captures=list.filter(m=>m.To.some(to=>to.Address===recipient))
+  expect(captures).toHaveLength(1)
+  const message=mailpit+'/api/v1/message/'+encodeURIComponent(captures[0].ID)
+  const record=await (await fetch(message,{redirect:'error'})).json()
+  expect(record.To.map((to:{Address:string})=>to.Address)).toEqual([recipient])
+  expect(record.Text.includes('/external/offer/'+sent.token)).toBe(true)
+  expect(record.Attachments).toHaveLength(1)
+  const attachment=await fetch(message+'/part/'+encodeURIComponent(record.Attachments[0].PartID),{redirect:'error'})
+  expect(Buffer.from(await attachment.arrayBuffer()).subarray(0,5).toString()).toBe('%PDF-')
+  const reviewList=await required(sales.rpc('phase1_delivery_review',{p_filter:'unknown',p_offset:0}))
+  expect(reviewList.rows.some((r:{kind:string;dealId:string})=>r.kind==='offer'&&r.dealId===deal)).toBe(true)
+  expect(JSON.stringify(reviewList).includes(recipient)).toBe(false)
+  await page.goto('about:blank')
   expect(sent.snapshot.items).toHaveLength(3)
   expect(sent.snapshot.tax_rate).toBe(tax)
   const options=sent.snapshot.items.flatMap(item=>item.options)

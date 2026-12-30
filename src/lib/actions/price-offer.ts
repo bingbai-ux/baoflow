@@ -1,5 +1,5 @@
 'use server'
-import { submitReservedMail } from '@/lib/process/mail-transport'
+import { claimLinkDelivery, linkClaimFailed, linkDeliveryOutcome, submitReservedMail } from '@/lib/process/mail-transport'
 
 // 再設計 工程4: 価格の保存 → お見積の提示（メール + PDF + ログイン不要のページ）→ 承認 / 差し戻し。
 
@@ -74,9 +74,15 @@ export async function sendPriceOffer(dealId: string, reviewKey: string): Promise
   const s = data.snapshot as OfferSnapshot
   const now = new Date()
   const issuerName = await defaultIssuerName()
-  const pdf = await priceOfferPDF(s, jstDay(now), jstDay(new Date(now.getTime() + 30 * 86400000)), issuerName)
+  let pdf:Uint8Array
+  try {
+    pdf = await priceOfferPDF(s, jstDay(now), jstDay(new Date(now.getTime() + 30 * 86400000)), issuerName)
+  } catch {
+    return {link,sent:false,to,error:'PDFを作成できず、メールは送っていません。発行済みの内容を確認してください。'}
+  }
   const subject = `【お見積書】${s.deal_name || ''}（${offerNumber(s)}）`
   const text = `${s.client_name || ''} ${data.contactName || 'ご担当者'} 様\n\nお世話になっております。(bao) です。\nお見積書（第${s.round}回）をお送りします。添付をご確認のうえ、下のページで「承認」または「変更を依頼」をお選びください（ログインは不要です）。\n\n${link}\n\n(bao) ${issuerName}`
+  if(!await claimLinkDelivery(supabase,dealId,'offer',data.id,to))return linkClaimFailed
   let status: 'accepted' | 'rejected' | 'unknown' = 'unknown'
   try {
     const res = await submitReservedMail(fetch, {
@@ -89,9 +95,7 @@ export async function sendPriceOffer(dealId: string, reviewKey: string): Promise
   const mark = await supabase.rpc('mark_price_offer_sent', { p_id: data.id, p_status: status })
   if (status === 'accepted') await logSentMail(supabase, dealId, subject, `お見積書（第${s.round}回）を送りました（PDFつき）。\nお見積ページ: ${link}`)
   revalidatePath(`/deals/${dealId}`); revalidatePath('/deals')
-  if (mark.error) return { link, sent: status === 'accepted', to, error: '送信結果を記録できませんでした。画面を読み直して状態を確認してください。' }
-  if (status !== 'accepted') return { link, sent: false, to, error: status === 'rejected' ? 'メールを送れませんでした。宛先を確認するか、下のリンクを直接お送りください。' : 'メールが届いたか確認できません。下のリンクを直接お送りください。' }
-  return { link, sent: true, to, error: null }
+  return linkDeliveryOutcome(status,!mark.error && mark.data?.success===true,link,to)
 }
 
 /** 電話などで返事をもらったとき（承認 / 差し戻し）や、提示を取り消すときに営業が記録する。 */

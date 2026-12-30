@@ -1,5 +1,5 @@
 'use server'
-import { submitReservedMail } from '@/lib/process/mail-transport'
+import { claimLinkDelivery, linkClaimFailed, linkDeliveryOutcome, submitReservedMail } from '@/lib/process/mail-transport'
 
 // 再設計 工程9: 検収（到着 → 顧客へ受領の確認を依頼 → 受領で納品書を送って完了）と、同じ内容での次回オーダー（リピート）。
 
@@ -54,7 +54,7 @@ async function mailDeliveryNote(to: string | null, name: string | null, s: Recei
   const pdf = await deliveryNotePDF(s, images)
   const status = await resend(to, `【納品書】${s.deal_name || ''}（${s.delivery_note_number}）`,
     `${s.client_name || ''} ${name || 'ご担当者'} 様\n\nお世話になっております。${s.issuer.name} です。\n受領のご確認ありがとうございました。納品書をお送りします。\n\n${s.issuer.name}`, key, { filename: `納品書_${s.delivery_note_number}.pdf`, bytes: pdf })
-  return status === 'accepted' ? null : '納品書のメールを送れたか確認できません。納品書を開いて直接お渡しください。'
+  return status === 'accepted' ? null : '納品書メールの受付を確認できません。再送せず、メール履歴を確認してください。'
 }
 
 /** 到着を記録し、顧客へ受領の確認を依頼する。メールの設定や宛先が無いときは送らず、確認ページのリンクだけ返す。 */
@@ -79,14 +79,13 @@ export async function requestReceipt(dealId: string, arrivedOn: string, reviewKe
   if (!to) return { link, sent: false, to: null, error: '担当者のメールアドレスが未登録です。下のリンクを担当者へ直接お送りください。' }
   if (!mailReady()) return { link, sent: false, to, error: 'メール送信の設定がありません。下のリンクを担当者へ直接お送りください。' }
   const s = data.snapshot as ReceiptSnapshot
+  if(!await claimLinkDelivery(supabase,dealId,'receipt',data.id,to))return linkClaimFailed
   const status = await resend(to, `【お届けのご確認】${s.deal_name || ''}`,
     `${s.client_name || ''} ${data.contactName || 'ご担当者'} 様\n\nお世話になっております。${s.issuer.name} です。\n「${s.deal_name || ''}」をお届けしました。内容をご確認のうえ、下のページで「受領しました」を押してください（ログインは不要です）。納品書をお送りします。\n\n${link}\n\n${s.issuer.name}`, `deal-receipt/${data.id}`, undefined, replyToField(dealId, 'client'))
   const mark = await supabase.rpc('mark_deal_receipt_sent', { p_id: data.id, p_status: status })
   if (status === 'accepted') await logSentMail(supabase, dealId, `【お届けのご確認】${s.deal_name || ''}`, `お届けの確認を依頼しました（到着日 ${arrivedOn.replace(/-/g, '/')}）。\n確認ページ: ${link}`)
   revalidatePath(`/deals/${dealId}`)
-  if (mark.error) return { link, sent: status === 'accepted', to, error: '送信結果を記録できませんでした。画面を読み直して状態を確認してください。' }
-  if (status !== 'accepted') return { link, sent: false, to, error: status === 'rejected' ? 'メールを送れませんでした。宛先を確認するか、下のリンクを直接お送りください。' : 'メールが届いたか確認できません。下のリンクを直接お送りください。' }
-  return { link, sent: true, to, error: null }
+  return linkDeliveryOutcome(status,!mark.error && mark.data?.success===true,link,to)
 }
 
 /** 電話などで受領の連絡をもらったときの記録（納品書を送って完了）と、依頼の取り消し。 */

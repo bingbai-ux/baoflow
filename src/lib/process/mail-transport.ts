@@ -25,3 +25,34 @@ export async function submitReservedMail(send:typeof fetch,request:RequestInit):
     return {status:'unknown'}
   }
 }
+
+export type LinkKind='confirmation'|'offer'|'agreement'|'receipt'
+
+/** A document can be created purely for manual sharing. Only claim after
+ * every fallible attachment step has finished, immediately before sending. */
+export async function claimLinkDelivery(db:import('@supabase/supabase-js').SupabaseClient,
+    dealId:string,kind:LinkKind,recordId:string,to:string) {
+  try {
+    const {data,error}=await db.rpc('phase1_claim_link_delivery',{
+      p_kind:kind,p_record_id:recordId,p_deal_id:dealId,p_email:to,
+    })
+    return !error && data===true
+  } catch {
+    return false
+  }
+}
+
+export const linkClaimFailed={
+  link:null,sent:false,to:null,
+  error:'宛先・発行状況・送付履歴を照合できません。再送せず、案件と送付結果を確認してください。',
+}
+
+export function linkDeliveryOutcome(status:MailResult['status'],recorded:boolean,link:string,to:string) {
+  if(!recorded || status==='unknown')return {
+    link:null,sent:status==='accepted',to,
+    error:recorded?'メールの受付結果が不明です。再送せず、送付結果とメール履歴を照合してください。'
+      :'受付結果の記録を確認できません。再送せず、送付結果とメール履歴を照合してください。',
+  }
+  if(status==='rejected')return {link,sent:false,to,error:'メールの受付が拒否されました。宛先を確認し、共有方法を決めてください。'}
+  return {link,sent:true,to,error:null}
+}

@@ -80,7 +80,7 @@ test('原価率と提示単価が相互に計算され、保存 → 提示 → �
   await expect(review).toContainText('税込 ¥140,250')
   await expect(review.getByRole('listitem')).toHaveCount(3)
   const link = await sendOffer(page, 1)
-  await expect(panel(page)).toContainText('第1回 メール未送信・共有を確認')
+  await expect(panel(page)).toContainText('第1回 メール受付の記録なし・共有を確認')
   await expect(field(page, '平袋 1,000個 提示単価')).toBeDisabled() // 返事待ちの間は価格を変えられない
   await shot(page, '41-price-waiting')
 
@@ -194,6 +194,6 @@ test('原価割れは保存できず、提示の取り消しで価格を直せ�
   await phone.context.close()
   await page.setViewportSize({ width: 390, height: 844 })
   await open(page)
-  await expect(panel(page)).toContainText('第2回 メール未送信・共有を確認')
+  await expect(panel(page)).toContainText('第2回 メール受付の記録なし・共有を確認')
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0)
 })

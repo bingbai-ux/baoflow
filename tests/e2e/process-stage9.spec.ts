@@ -55,7 +55,7 @@ test('到着を記録 → 顧客が「受領しました」→ 案件完了。�
   await expect(panel(page).getByRole('table', { name: '納品の内容' }).getByRole('row')).toHaveCount(2) // 見出し + 承認済みの数量だけ
   expect((await page.request.get(`/deals/${deal}/delivery-note`)).status()).toBe(409) // 受領の前は納品書を開けない
   const link = await ask(page)
-  await expect(panel(page)).toContainText('メール未送信・共有を確認'); await expect(panel(page)).toContainText('納品書 PF-TEST-009-D1')
+  await expect(panel(page)).toContainText('メール受付の記録なし・共有を確認'); await expect(panel(page)).toContainText('納品書 PF-TEST-009-D1')
 
   const customer = await customerPage(browser)
   await customer.page.goto(link); await customer.page.waitForLoadState('networkidle')

@@ -92,7 +92,7 @@ export function InvoicePanel({ dealId, lines, taxRate, agreements, issuers, toda
   const issue = () => { setAsk(null); setError(null); startTransition(async () => {
     const r = await issueOrderInvoice(dealId, issueDate, dueDate, issuerId, reviewKey, typed?terms:undefined)
     setLink(r.link); setError(r.error)
-    if (r.sent) toast(`${r.to} へ請求書を送りました`)
+    if (r.sent) toast(`${r.to} 宛てのメール送信を受け付けました`)
     router.refresh()
   }) }
   const decide = (decision: 'agree' | 'cancel') => { setAsk(null); setError(null); startTransition(async () => {
@@ -106,7 +106,7 @@ export function InvoicePanel({ dealId, lines, taxRate, agreements, issuers, toda
   const cannotAgree = outdated || (!!open?.snapshot.revision && open.expired)
   const waiting = open?.sendStatus === 'accepted' && !open.expired && !outdated
   const badge = agreed ? <span className={pill + ' bg-[#D7EFFF] text-[#33566F]'}>契約成立 {day(agreed.agreedAt)}{agreed.agreedVia === 'staff' ? '（営業が記録）' : ''}</span>
-    : open ? <span className={pill + ' bg-[#FFD8C2] text-[#B03616]'}>{open.expired ? '承認リンクの期限切れ' : open.sendStatus === 'accepted' ? `${day(open.sentAt)} メール送信受付` : open.sendStatus === 'unknown' ? '送信結果不明・共有を確認' : 'メール未送信・共有を確認'}</span>
+    : open ? <span className={pill + ' bg-[#FFD8C2] text-[#B03616]'}>{open.expired ? '承認リンクの期限切れ' : open.sendStatus === 'accepted' ? `${day(open.sentAt)} メール送信受付` : open.sendStatus === 'unknown' ? '送信結果不明・再送保留' : 'メール受付の記録なし・共有を確認'}</span>
     : <span className={pill + ' border border-[#E2E1DA] bg-[#EFEFEA] text-[#351E28]'}>未発行</span>
 
   return (

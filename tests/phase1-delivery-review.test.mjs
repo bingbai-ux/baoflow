@@ -20,6 +20,12 @@ test('dispatch ledgers · one scoped snapshot, original references, order, pages
       create table client_document_packets(id uuid,deal_id uuid,document_type text,status text,document_id uuid);
       create table sample_invoices(id uuid,deal_id uuid,document_number text,status text);
       create table shipment_plans(id uuid,deal_id uuid,order_id uuid);
+      create table customer_confirmations(id uuid,deal_id uuid,status text,send_status text,sent_at timestamptz,created_at timestamptz,created_by uuid);
+      create table price_offers(like customer_confirmations,round int);
+      create table order_agreements(like customer_confirmations,invoice_number text);
+      create table deal_receipts(like customer_confirmations,delivery_note_number text);
+      create table deal_shipments(deal_id uuid,notify_status text,notified_at timestamptz);
+      create table client_finance_requests(id uuid,operation text,created_at timestamptz,created_by uuid,payload jsonb,result jsonb);
       create table factory_purchase_orders(id uuid,deal_id uuid,order_no text);
       create table phase1_talk_receipts(id uuid,deal_id uuid,created_by uuid,created_at timestamptz,status text,factory_id uuid);
       create table rfq_email_receipts(invitation_id uuid,status text,started_at timestamptz,actor_id uuid);
@@ -47,6 +53,7 @@ test('dispatch ledgers · one scoped snapshot, original references, order, pages
         (gen_random_uuid(),'unknown',now(),'${other}','${plan}');
       insert into document_email_receipts values('${doc}','attempting',now(),'${other}'),
         (gen_random_uuid(),'accepted',now(),'${actor}');`)
+    await db.exec(await readFile(new URL('../supabase/migrations/20261230112800_phase1_link_delivery.sql',import.meta.url),'utf8'))
     await db.exec(await readFile(new URL('../supabase/migrations/20261230113000_phase1_delivery_review.sql',import.meta.url),'utf8'))
     const query=async(mode='all',offset=0)=>(await db.query('select phase1_delivery_review($1,$2) d',[mode,offset])).rows[0].d
     await db.exec('set role anon')
@@ -80,7 +87,36 @@ test('dispatch ledgers · one scoped snapshot, original references, order, pages
       combined.push(...p.rows.map(r=>r.number))
     }
     assert.equal(new Set(combined).size,52)
-    await db.exec('reset role;revoke select on shipment_mail_receipts from authenticated;set role authenticated')
+    const [manual,interrupted,retry]=[uuid(),uuid(),uuid()]
+    await db.exec(`reset role;
+      insert into customer_confirmations values
+        ('${manual}','${deal}','pending',null,null,now(),'${actor}'),
+        ('${interrupted}','${deal}','pending',null,null,now(),'${actor}');
+      insert into phase1_link_attempts(kind,record_id,created_by) values('confirmation','${interrupted}','${actor}');
+      insert into price_offers values(gen_random_uuid(),'${deal}','cancelled','unknown',now(),now(),'${actor}',2);
+      insert into order_agreements values(gen_random_uuid(),'${deal}','sent','unknown',now(),now(),'${actor}','INV-1');
+      insert into deal_receipts values(gen_random_uuid(),'${deal}','sent','unknown',now(),now(),'${actor}','DLV-1');
+      insert into deal_shipments values('${deal}','unknown',now());
+      insert into client_finance_requests values
+        ('${retry}','reserve_document_resend',now(),'${actor}','{"packet_id":"${quote}"}','{}'),
+        (gen_random_uuid(),'finish_document_resend',now(),'${actor}','{"attempt_id":"${retry}"}','{"status":"unknown","provider_id":"SECRET"}'),
+        (gen_random_uuid(),'reserve_document_resend',now(),'${other}','{"packet_id":"${quote}"}','{}');
+      set role authenticated`)
+    const details=await query('unknown')
+    assert.equal(details.counts.unknown,7)
+    assert.equal(details.counts.pending,3)
+    assert.doesNotMatch(JSON.stringify(details),/SECRET|@example|payload|attemptId|provider|actor_id/)
+    for(const [kind,target] of Object.entries({offer:'?step=6',agreement:'?step=8',dispatch:'?step=11',receipt:'?step=12',resend:'/settlement'})){
+      assert.equal(reviewTarget(details.rows.find(r=>r.kind===kind)),'/deals/'+deal+target)
+    }
+    assert.equal(details.rows.find(r=>r.kind==='offer').inactive,true)
+    const pending=(await query('pending')).rows.filter(r=>r.kind==='confirmation')
+    assert.equal(pending.length,1)
+    assert.equal(reviewTarget(pending[0]),'/deals/'+deal+'?step=3')
+    await assert.rejects(db.exec(`insert into phase1_link_attempts(kind,record_id) values('receipt','${manual}')`),/permission denied/)
+    await db.exec(`reset role;set actor.id='${other}';set role authenticated`)
+    assert.equal((await db.query('select count(*) n from phase1_link_attempts')).rows[0].n,0)
+    await db.exec(`reset role;set actor.id='${actor}';revoke select on shipment_mail_receipts from authenticated;set role authenticated`)
     await assert.rejects(query(),/permission denied/)
   }finally{await db.close()}
 })

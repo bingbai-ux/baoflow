@@ -60,7 +60,7 @@ test('承認済みの見積から請求書を発行 → 顧客がボタンを押
   await page.getByRole('button',{name:'案件情報',exact:true}).click()
   await expect(page.getByLabel('案件の状況')).toContainText('請求額（税込）')
   await expect(page.getByLabel('案件の状況')).toContainText('¥185,493')
-  await expect(panel(page)).toContainText('メール未送信・共有を確認')
+  await expect(panel(page)).toContainText('メール受付の記録なし・共有を確認')
   await expect(panel(page)).toContainText('PF-TEST-005-I1 ・ 株式会社FOOD&COMPANY')
 
   const customer = await customerPage(browser)

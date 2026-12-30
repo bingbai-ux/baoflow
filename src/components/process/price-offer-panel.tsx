@@ -277,7 +277,7 @@ export function PriceOfferPanel({ dealId, products, lines, offers, extras, defau
   const send = () => { setAsk(null); setError(null); startTransition(async () => {
     const r = await sendPriceOffer(dealId,reviewKey)
     setLink(r.link); setError(r.error)
-    if (r.sent) toast(`${r.to} へお見積を送りました`)
+    if (r.sent) toast(`${r.to} 宛てのメール送信を受け付けました`)
     router.refresh()
   }) }
 
@@ -286,7 +286,7 @@ export function PriceOfferPanel({ dealId, products, lines, offers, extras, defau
     <span className="tabular-nums">消費税 {defaults.tax}%</span></label>
   const waiting = open?.sendStatus === 'accepted' && !open.expired && !staleOffer
   const badge = approved ? <span className={pill + ' bg-[#D7EFFF] text-[#33566F]'}>第{approved.round}回 承認済み {day(approved.decidedAt)}{approved.decidedVia === 'staff' ? '（営業が記録）' : ''}</span>
-    : open ? <span className={pill + ' bg-[#FFD8C2] text-[#B03616]'}>第{open.round}回 {open.expired ? '回答リンクの期限切れ' : open.sendStatus === 'accepted' ? `${day(open.sentAt)} メール送信受付` : open.sendStatus === 'unknown' ? '送信結果不明・共有を確認' : 'メール未送信・共有を確認'}</span>
+    : open ? <span className={pill + ' bg-[#FFD8C2] text-[#B03616]'}>第{open.round}回 {open.expired ? '回答リンクの期限切れ' : open.sendStatus === 'accepted' ? `${day(open.sentAt)} メール送信受付` : open.sendStatus === 'unknown' ? '送信結果不明・再送保留' : 'メール受付の記録なし・共有を確認'}</span>
     : lastReturned ? <span className={pill + ' bg-[#FFD8C2] text-[#B03616]'}>第{lastReturned.round}回 差し戻し</span>
     : <span className={pill + ' border border-[#E2E1DA] bg-[#EFEFEA] text-[#351E28]'}>未提示</span>
 

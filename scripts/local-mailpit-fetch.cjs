@@ -62,6 +62,11 @@ globalThis.fetch=async(input,options={})=>{
    if(!/^talk-[a-f0-9-]{36}-[a-f0-9-]{36}$/.test(key))throw Error('Expected synthetic talk key')
    finishOnce.add(key.slice(-36))
   }
+  // Discard only a synthetic price-offer acknowledgement, after capture.
+  if(api==='http://127.0.0.1:56081' && body.to.length===1 &&
+    /^multi-quote-[a-f0-9-]{36}@example\.test$/.test(body.to[0]) &&
+    /^price-offer\/[a-f0-9-]{36}$/.test(new Headers(options.headers).get('Idempotency-Key')||''))
+    return Response.json({message:'Synthetic lost result'},{status:503})
   // Test-only acknowledgement loss, after the disposable inbox accepted
   // one uniquely addressed message. Never match a non-talk request.
   if(body.to.length===1 && /^talk-lost-[a-f0-9-]{36}@example\.test$/.test(body.to[0]) &&

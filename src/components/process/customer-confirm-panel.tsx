@@ -15,7 +15,7 @@ const date = (iso: string | null) => iso && Number.isFinite(Date.parse(iso))
   : '日時の記録なし'
 const source = (via: ConfirmationEvent['via']) => via === 'staff' ? '営業が記録' : via === 'link' ? '顧客がリンクで確認' : '確認方法の記録なし'
 const mail = (status: ConfirmationEvent['sendStatus']) => status === 'accepted' ? 'メール送信受付'
-  : status === 'rejected' ? 'メール送信失敗' : status === 'unknown' ? '送信結果不明' : 'メール未送信'
+  : status === 'rejected' ? 'メール送信失敗' : status === 'unknown' ? '送信結果不明' : 'メール受付の記録なし'
 
 function ConfirmationHistory({ history }: Pick<ConfirmationState, 'history'>) {
   return <details className="ux-history">

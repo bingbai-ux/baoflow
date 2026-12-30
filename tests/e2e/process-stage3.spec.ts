@@ -51,7 +51,7 @@ test('顧客が確認するまで工場へ依頼できず、確認ページの�
   await page.getByRole('dialog', { name: '確認メールを送る' }).getByRole('button', { name: '送る', exact: true }).click()
   // テスト環境はメール送信の設定が無い → 送ったことにせず、リンクを直接渡せるようにする
   await expect(panel(page).getByRole('alert')).toContainText('メール送信の設定がありません')
-  await expect(panel(page)).toContainText('メール未送信')
+  await expect(panel(page)).toContainText('メール受付の記録なし')
   await expect(panel(page)).toContainText('佐藤 <sato@example.test>')
   const link = await panel(page).getByRole('link').getAttribute('href')
   expect(link).toMatch(/^http:\/\/127\.0\.0\.1:3100\/external\/confirm\/[0-9a-f]{64}$/)
@@ -199,7 +199,7 @@ test('電話などで確認できたときは「確認済みとして記録」�
   await panel(page).getByText(/確認の履歴/).click()
   const log = panel(page).getByRole('list', {name:'商品確認の履歴'})
   await expect(log).toContainText('営業が記録')
-  await expect(log).toContainText('メール未送信')
+  await expect(log).toContainText('メール受付の記録なし')
   await expect(rfqButton(page)).toBeEnabled()
   const s = await state(request)
   expect(s.customer_confirmations.find((c: { deal_id: string }) => c.deal_id === deal)).toMatchObject({ status: 'confirmed', confirmed_via: 'staff' })

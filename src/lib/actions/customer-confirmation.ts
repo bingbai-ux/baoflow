@@ -1,5 +1,5 @@
 'use server'
-import { submitReservedMail } from '@/lib/process/mail-transport'
+import { claimLinkDelivery, linkClaimFailed, linkDeliveryOutcome, submitReservedMail } from '@/lib/process/mail-transport'
 
 // 再設計 工程3: 顧客への商品内容の確認（メール + 明細PDF + ログイン不要の確認ページ）。
 
@@ -83,11 +83,11 @@ export async function sendCustomerConfirmation(dealId: string, reviewKey:string,
   const accessError = await requireSalesAccess(supabase)
   if (accessError) return { link: null, sent: false, to: null, error: accessError }
   if (!UUID.test(requestId)||!reviewKey) return {link:null,sent:false,to:null,error:'確認する版を読み直してください。'}
+  const origin = (process.env.NEXT_PUBLIC_APP_URL || '').replace(/\/$/, '')
+  if (!/^https?:\/\//.test(origin)) { revalidatePath(`/deals/${dealId}`); return { link: null, sent: false, to: null, error: '公開URL（NEXT_PUBLIC_APP_URL）が未設定のため、確認ページのリンクをつくれません。管理者に連絡してください。' } }
   const { data, error } = await supabase.rpc('phase1_customer_request', { p_request_id:requestId,p_deal_id:dealId,p_review_key:reviewKey,p_basis:null })
   if(data?.replayed) return {link:null,sent:false,to:null,error:'この操作は記録済みです。送信状況を履歴で確認してください。'}
   if (error || !data?.success) return { link: null, sent: false, to: null, error: error?.message || '確認依頼をつくれませんでした' }
-  const origin = (process.env.NEXT_PUBLIC_APP_URL || '').replace(/\/$/, '')
-  if (!/^https?:\/\//.test(origin)) { revalidatePath(`/deals/${dealId}`); return { link: null, sent: false, to: null, error: '公開URL（NEXT_PUBLIC_APP_URL）が未設定のため、確認ページのリンクをつくれません。管理者に連絡してください。' } }
   const link = `${origin}/external/confirm/${data.token}`
   const to = data.contactEmail as string | null
   const from = process.env.RFQ_MAIL_FROM
@@ -97,9 +97,15 @@ export async function sendCustomerConfirmation(dealId: string, reviewKey:string,
 
   const s = data.snapshot as ConfirmationSnapshot
   const issuerName = await defaultIssuerName()
-  const pdf = await customerConfirmationPDF(s, today(), issuerName)
+  let pdf:Uint8Array
+  try {
+    pdf = await customerConfirmationPDF(s, today(), issuerName)
+  } catch {
+    return {link,sent:false,to,error:'PDFを作成できず、メールは送っていません。発行済みの内容を確認してください。'}
+  }
   const subject = `【ご確認のお願い】${s.deal_name || '商品内容'}（${s.deal_code || ''}）`
   const text = `${s.client_name || ''} ${data.contactName || 'ご担当者'} 様\n\nお世話になっております。(bao) です。\nご依頼の商品内容をまとめました。添付の明細をご確認のうえ、問題がなければ下のページで「この内容で進める」を押してください（ログインは不要です）。\n\n${link}\n\n内容に修正がある場合は、このメールにご返信ください。\n\n(bao) / 株式会社FOOD&COMPANY`
+  if(!await claimLinkDelivery(supabase,dealId,'confirmation',data.id,to))return linkClaimFailed
   let status: 'accepted' | 'rejected' | 'unknown' = 'unknown'
   try {
     const res = await submitReservedMail(fetch, {
@@ -112,9 +118,7 @@ export async function sendCustomerConfirmation(dealId: string, reviewKey:string,
   const mark = await supabase.rpc('mark_customer_confirmation_sent', { p_id: data.id, p_status: status })
   if (status === 'accepted') await logSentMail(supabase, dealId, subject, `商品内容の確認を依頼しました（明細PDFつき）。\n確認ページ: ${link}`)
   revalidatePath(`/deals/${dealId}`); revalidatePath('/deals')
-  if (mark.error) return { link, sent: status === 'accepted', to, error: '送信結果を記録できませんでした。画面を読み直して状態を確認してください。' }
-  if (status !== 'accepted') return { link, sent: false, to, error: status === 'rejected' ? 'メールを送れませんでした。宛先を確認するか、下のリンクを直接お送りください。' : 'メールが届いたか確認できません。下のリンクを直接お送りください。' }
-  return { link, sent: true, to, error: null }
+  return linkDeliveryOutcome(status,!mark.error && mark.data?.success===true,link,to)
 }
 
 /** 電話などで確認が取れたとき、営業が確認済みとして記録する。 */

@@ -3,7 +3,7 @@ import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
-import { submitReservedMail } from '../src/lib/process/mail-transport'
+import { claimLinkDelivery, linkDeliveryOutcome, submitReservedMail } from '../src/lib/process/mail-transport'
 
 const settings={method:'POST',headers:{'Idempotency-Key':'synthetic/once'},body:'{"to":["fixture@example.test"]}'}
 test('a reserved email is attempted once with a deadline and without following redirects',async()=>{
@@ -63,4 +63,28 @@ test('legacy notification logs contain neither content, recipient nor provider f
   }
   assert.equal(seen.length,3)
   assert.equal(JSON.stringify(seen).includes(marker),false)
+})
+
+test('document mail requires a confirmed reservation and ambiguous results never expose a reshare link',async()=>{
+  let calls=0
+  for(const response of [{data:true,error:null},{data:false,error:null},{data:true,error:{message:'failed'}},{data:null,error:null},{}]){
+    const db={rpc:async(name:string,args:unknown)=>{
+      calls++
+      assert.equal(name,'phase1_claim_link_delivery')
+      assert.deepEqual(args,{p_kind:'offer',p_deal_id:'case',p_record_id:'version',p_email:'a@example.test'})
+      return response
+    }} as unknown as Parameters<typeof claimLinkDelivery>[0]
+    assert.equal(await claimLinkDelivery(db,'case','offer','version','a@example.test'),response.data===true&&response.error===null)
+  }
+  assert.equal(calls,5)
+  for(const status of ['accepted','rejected','unknown'] as const){
+    for(const recorded of [true,false]){
+      const result=linkDeliveryOutcome(status,recorded,'/same-version','a@example.test')
+      assert.equal(result.sent,status==='accepted')
+      if(!recorded||status==='unknown'){
+        assert.equal(result.link,null)
+        assert.match(result.error!,/再送せず/)
+      }else assert.equal(result.link,'/same-version')
+    }
+  }
 })
