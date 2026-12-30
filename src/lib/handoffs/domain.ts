@@ -39,7 +39,7 @@ export function canAnswer(d: HandoffDetails, now: number) {
 }
 
 export function foldedSummary(s: HandoffSummary | null | undefined, staff: boolean) {
-  const base = staff ? '納期と引き継ぎ' : '日程の確認・回答'
+  const base = staff ? '納期と引き継ぎ' : '納品日と到着見込み'
   if (!s) return { base, badge:'', detail:'' }
   if (!staff) {
     if (s.proposedOn) return { base:'納品日の提案に回答する', badge:'要回答', detail:dateText(s.proposedOn) }

@@ -44,6 +44,7 @@ test('delivery · only a live proposal in the correct customer projection can be
     moreDates:false,tasks:[],recent:[],notices:[],scopes:[],staff:[],
   }
   const now=Date.parse(at)
+  assert.doesNotMatch(foldedSummary({...summary,proposedOn:null},false).base,/回答/)
   assert.equal(foldedSummary(record.summary,false).badge,'要回答')
   assert.match(foldedSummary(record.summary,false).detail,/2027\/01\/25/)
   assert.equal(foldedSummary({...summary,risk:true},false).badge,'日程を確認')

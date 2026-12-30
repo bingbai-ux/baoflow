@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {randomUUID} from 'node:crypto'
 import {readFile} from 'node:fs/promises'
 import {PGlite} from '@electric-sql/pglite'
+import {documentReview, reviewSnapshot} from '../src/lib/portal/document-review'
 
 const staff=randomUUID(),client=randomUUID(),foreign=randomUUID(),party=randomUUID(),other=randomUUID(),deal=randomUUID(),quote=randomUUID(),variant=randomUUID(),product=randomUUID()
 async function setup(){
@@ -225,8 +226,28 @@ test('顧客向け一覧は訂正・回答・着金・実価格の変更を反�
     }finally{await db.exec('reset role');await actor(db,staff)}
   }
   const stage=async(packet:string)=>(await read(client)).find(r=>r.id===packet)?.stage
+  const detail=async(packet:string)=>{
+    await actor(db,client)
+    try{
+      const raw=(await db.query<{body:Record<string,unknown>}>('select client_finance_context($1,null) body',[packet])).rows[0].body
+      const parsed=documentReview(packet,raw)
+      assert.ok(parsed)
+      assert.doesNotMatch(JSON.stringify(parsed),/REFERENCE|bank_|created_by|factory_|internal|account_holder|quote_id/)
+      for(const override of [{current_price:null},{packet_id:foreign},{reports:{}},{confirmed_jpy:undefined}])
+        assert.equal(documentReview(packet,{...raw,...override}),null)
+      return parsed
+    }finally{await actor(db,staff)}
+  }
   const quote1=(await termsPublish(db,await document(db),null,'full_prepaid','before_shipment')).published.packet_id
   assert.equal(await stage(quote1),'reply')
+  const shared=await detail(quote1)
+  assert.equal(shared.kind,'current')
+  assert.equal(shared.snapshot.payment_conditions?.mode,'full_prepaid')
+  for(const update of [{number:null},{total:null},{lines:[]},{lines:[{gross:1}]},{tax:'NaN'},
+    {due_date:'2027-02-29'},{payment_conditions:{...shared.snapshot.payment_conditions,mode:'UNKNOWN'}},
+    {payment_conditions:{...shared.snapshot.payment_conditions,total_jpy:'0'}}]){
+    assert.equal(reviewSnapshot({...shared.snapshot,...update}),null)
+  }
   assert.deepEqual(await read(foreign),[])
   await assert.rejects(read(staff),/PORTAL_DENIED/)
   await actor(db,client)
@@ -246,11 +267,31 @@ test('顧客向け一覧は訂正・回答・着金・実価格の変更を反�
   await actor(db,client)
   const sent=await cmd(db,'report_payment',{packet_id:inv,amount_jpy:amount,paid_on:'2026-10-01',reference:'REFERENCE-SYNTH'})
   assert.equal(await stage(inv),'pending')
+  const pending=await detail(inv)
+  assert.equal(pending.kind,'current')
+  assert.equal(pending.reports[0].status,'pending')
   await cmd(db,'confirm_receipt',{packet_id:inv,report_id:sent.report_id,amount_jpy:amount,received_on:'2026-10-01',
     bank_reference:'REFERENCE-'+randomUUID(),bank_confirmed:true})
   assert.equal(await stage(inv),'settled')
+  const settled=await detail(inv)
+  assert.equal(settled.kind,'current')
+  assert.equal(settled.confirmed,amount)
   await db.exec('update deal_quotes set selling_price_jpy=501')
   assert.equal(await stage(inv),'hold')
+  await actor(db,client)
+  assert.equal(documentReview(inv,(await db.query<{body:unknown}>('select client_finance_context($1,null) body',[inv])).rows[0].body)?.kind,'hold')
+  await actor(db,staff)
   assert.equal(await stage(quote2),'hold')
+  await db.exec('update deal_quotes set selling_price_jpy=500')
+  for(const bad of [{total:'1100',lines:[]},{total:'bad',lines:[],number:'EXAMPLE'},
+    {total:'1000',lines:'legacy',number:'EXAMPLE',due_date:'2027-02-29'}]){
+    const older=await document(db)
+    await db.query("insert into client_document_packets (id,client_id,deal_id,document_id,snapshot,document_type,status,created_by) values($1,$2,$3,$4,$5,'quotation','superseded',$6)",
+      [randomUUID(),party,deal,older,JSON.stringify(bad),staff])
+  }
+  const mixed=await read(client)
+  assert.equal(mixed.filter(x=>x.stage==='history').length,4)
+  assert.equal(mixed.find(x=>x.id===inv)?.stage,'settled')
+  assert.ok(mixed.some(x=>x.stage==='history'&&x.total===null))
  }finally{await db.close()}
 })

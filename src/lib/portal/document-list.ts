@@ -1,3 +1,4 @@
+import {validDue} from './document-review'
 import {handoffId} from '../handoffs/load'
 import type { createClient } from '../supabase/server'
 import {readPages} from '../supabase/read-pages'
@@ -7,7 +8,7 @@ type Stage=keyof typeof priority
 export type DocumentPointer={id:string;deal:string;stage:Exclude<Stage,'history'>}
 type Summary={
   id:string;company_id:string;deal_id:string;document_type:'quotation'|'invoice';status:'active'|'superseded'|'cancelled'
-  created_at:string;title:string|null;number:string;total:string;due:string|null;stage:Stage
+  created_at:string;title:string|null;number:string|null;total:string|null;due:string|null;stage:Stage
 }
 
 export function documentPointer(value:unknown,deal:string):DocumentPointer|null{
@@ -20,19 +21,15 @@ export function documentPointer(value:unknown,deal:string):DocumentPointer|null{
   return {id:raw.id,deal,stage:raw.stage}
 }
 
-function validDue(value:unknown){
-  if(typeof value!=='string'||!/^\d{4}-\d\d-\d\d$/.test(value))return false
-  const day=new Date(value+'T00:00:00Z')
-  return Number.isFinite(day.valueOf())&&day.toISOString().slice(0,10)===value
-}
-
 const valid=(p:Summary,company:string)=>{
   if(p.company_id!==company||!handoffId.test(p.id)||!handoffId.test(p.deal_id)||
     !['quotation','invoice'].includes(p.document_type)||!['active','superseded','cancelled'].includes(p.status)||
     !Object.hasOwn(priority,p.stage)||(p.status==='active')===(p.stage==='history')||
-    typeof p.number!=='string'||!p.number.trim()||typeof p.total!=='string'||!/^\d{1,19}$/.test(p.total)||
+    (p.number!==null&&(typeof p.number!=='string'||!p.number.trim()))||
+    (p.total!==null&&(typeof p.total!=='string'||!/^\d{1,19}$/.test(p.total)))||
     (p.title!==null&&typeof p.title!=='string')||(p.due!==null&&!validDue(p.due)))return false
   if(p.stage==='history'||p.stage==='hold')return true
+  if(!p.number||!p.total||(p.document_type==='invoice'&&!p.due))return false
   return p.document_type==='quotation'?['reply','approved','revision'].includes(p.stage):['pending','invoice','settled'].includes(p.stage)
 }
 

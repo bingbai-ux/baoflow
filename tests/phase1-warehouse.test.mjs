@@ -247,7 +247,7 @@ test('customer workspace · live RLS and account scope, no other stock, addresse
     document_type text,status text,snapshot jsonb,created_at timestamptz default now());
     grant select on client_document_packets to authenticated;
     insert into client_document_packets(client_id,deal_id,document_type,status,snapshot)
-      select d.client_id,d.id,'quotation','active',jsonb_build_object('number','TEST','total','123','internal','HIDDEN')
+      select d.client_id,d.id,'quotation','active',jsonb_build_object('number','TEST','total','123','internal','HIDDEN','lines',jsonb_build_array('{}'::jsonb))
       from deals d where deal_code in('OWN','OTHER');
     create function client_finance_context(x uuid,t text) returns jsonb language sql as $$
     select jsonb_build_object('packet_id',x,'current_price',true,'decision',null,'reports',jsonb_build_array('REFERENCE')) $$;`)

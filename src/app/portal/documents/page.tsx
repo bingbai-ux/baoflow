@@ -39,13 +39,13 @@ export default async function ClientDocuments(){
           return {id:p.id,category:p.status,text:[p.title,p.number,type,state,p.status==='active'?'有効':''].join(' '),
             content:<article className="rounded-card border border-[var(--line)] bg-white p-4 [overflow-wrap:anywhere]">
               <div className="flex flex-wrap justify-between gap-2 items-center text-[13px]">
-                <span className="text-[var(--muted)]">{type} · {p.number}</span>
+                <span className="text-[var(--muted)]">{type} · {p.number??'番号未確認'}</span>
                 <strong className={p.stage==='reply'?'text-[var(--accent)]':'text-[var(--ink)]'}>{state}</strong>
               </div>
               <h2 className="font-bold text-[15px] mt-2">{p.title||'案件名未設定'}</h2>
               <div className="flex flex-wrap justify-between gap-2 items-center mt-1">
-                <div><p className="text-[20px] font-bold tabular-nums">¥{BigInt(p.total).toLocaleString('ja-JP')}</p>
-                  {p.due&&<p className="text-xs text-[var(--muted)]">支払期限 <time dateTime={p.due}>{p.due}</time></p>}</div>
+                <div><p className="text-[20px] font-bold tabular-nums">{p.total===null?'金額未確認':'¥'+BigInt(p.total).toLocaleString('ja-JP')}</p>
+                  <p className="text-xs text-[var(--muted)]">{p.due?<>支払期限 <time dateTime={p.due}>{p.due}</time></>:p.document_type==='invoice'?'支払期限 未確認':null}</p></div>
                 <Link href={'/portal/documents/'+p.id} prefetch={false}
                   className={p.stage==='reply'?'work-primary':'inline-flex items-center min-h-11 text-[13px] font-semibold text-[var(--accent)]'}>
                   {label} →</Link>

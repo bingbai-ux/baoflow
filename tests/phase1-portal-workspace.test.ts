@@ -131,5 +131,8 @@ test('帳票が1001件でも古い未回答の見積を先頭にし、ページ�
     {total:null},{total:''},{total:'1e2'},{due:'明日'},{due:'2027-02-29'},{due:'2026-13-01'},{status:'cancelled'}]){
     await assert.rejects(load([{...posted[1000],...patch}]))
   }
+  const partial=await load([posted[1000],{...posted[0],stage:'hold',status:'active',number:null,total:null}])
+  assert.equal(partial.found[1].total,null)
+  assert.equal(partial.found[0].stage,'reply')
   assert.deepEqual((await load([])).found,[])
 })
