@@ -39,7 +39,11 @@ begin
   end if;
   return query select 'account'::text,company,'account'::text,0::bigint,
     jsonb_build_object('id',actor,'profileId',profile_id,'role',profile_role,'label',actor_label,'company',company_label,
-      'dateMode',mode,'dates',dates);
+      'dateMode',mode,'dates',dates,
+      -- The first page already has the authorized customer and all deal
+      -- identities. Reuse the shipment queue's proof and receipt rules.
+      'orders',case when p_dates and company is not null and jsonb_array_length(cases)>0
+        then public.phase1_shipping_queue('client',null) else '[]'::jsonb end);
   if company is null then return; end if;
   return query
     select 'deal:'||(d.v->>'id'),company,'deal'::text,d.n,d.v||jsonb_build_object('document',a.instruction)

@@ -1,5 +1,5 @@
 import { createHash, randomUUID as uuid } from 'node:crypto'
-import { expect, type Page } from '@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
 import { createClient, type Session, type SupabaseClient } from '@supabase/supabase-js'
 import { checkedTarget } from '../../scripts/local-supabase-target.cjs'
 import { localRole } from './local-session'
@@ -252,7 +252,15 @@ export async function runFulfillmentFlow({orderId,page,admin,staff,client,factor
       await role('client')
       await page.goto('/portal/shipments')
       await expect(listLinks('portal')).toHaveCount(3)
-      await listLinks('portal').filter({hasText:p.shipping_ref}).click()
+      const here='/portal/shipments/'+orderId+'?plan='+pid
+      await expect(listLinks('portal').filter({hasText:p.shipping_ref})).toHaveAttribute('href',here)
+      await page.goto('/portal')
+      const next=page.getByRole('link',{name:/受領した数量を記録/})
+      await expect(next).toHaveAttribute('href',here)
+      await expect(page.getByRole('list',{name:'案件の進捗'})).toContainText(p.shipping_ref)
+      await expect(page.getByText('ほかの商品・便 2件',{exact:true})).toBeVisible()
+      await page.screenshot({path:test.info().outputPath('customer-plan.png'),caret:'initial',animations:'disabled'})
+      await next.press('Enter')
       await expect(page).toHaveURL(new RegExp(`/portal/shipments/${orderId}\\?plan=${pid}$`))
       await expect(page.getByText('校正版と回答履歴',{exact:true})).toBeVisible()
       const customerView=page.getByRole('region',{name:'お届けと検収'})
@@ -266,6 +274,10 @@ export async function runFulfillmentFlow({orderId,page,admin,staff,client,factor
       await expect(customerView).toContainText('不良保留中 1個')
       const held=(await context(client)).plans.find(item=>item.id===pid)?.open?.[0]
       if (!held) throw Error('Missing customer hold')
+      await page.goto('/portal')
+      await expect(page.getByRole('link',{name:/不良品の対応を確認/})).toHaveAttribute('href',here)
+      await expect(page.getByText(/不良 1個 は対応中/)).toBeVisible()
+      await expect(next).toHaveCount(0)
       await checked(execute(client,'inspect',{...receipt,accepted:10,expected_accepted:9,expected_defective:1}))
       expect((await execute(staff,'document',{plan_id:pid})).error).not.toBeNull()
       await checked(execute(client,'inspect',{...receipt,accepted:1,expected_accepted:19,expected_defective:1,resolves:held.id}))

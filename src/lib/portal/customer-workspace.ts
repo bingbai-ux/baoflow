@@ -3,6 +3,7 @@ import { readPages } from '../supabase/read-pages'
 import type { createClient } from '../supabase/server'
 import type { PortalDeal } from '../actions/portal-data'
 import { documentPointer } from './document-list'
+import { customerShipments } from './customer-shipping'
 import type { InboundShipmentRow } from '../actions/inbound'
 import type { InventoryItemRow, OutboundHistoryRow } from '../actions/inventory'
 import type { ShipmentRequestRow } from '../actions/shipment-requests'
@@ -16,7 +17,7 @@ export type CustomerInbound = Pick<InboundShipmentRow,'id'|'deal_id'|'shipment_n
   lines:Pick<InboundShipmentRow['lines'][number],'item_name'|'expected_quantity'>[]
 }
 type Account = {id:string; profileId:string; role:string; label:string|null; company:string|null
-  dateMode:'inline'|'separate'|'unavailable';dates:unknown}
+  dateMode:'inline'|'separate'|'unavailable';dates:unknown;orders:unknown}
 type Entry =
   | {section:'account';payload:Account}
   | {section:'deal';payload:PortalDeal}
@@ -88,6 +89,10 @@ export async function customerWorkspace(db:Pick<Database,'rpc'>) {
     }
   }
   const ids=deals.map(d=>d.id)
+  if(head.company_id){
+    const jobs=customerShipments(ids,head.payload.orders)
+    for(const deal of deals)if(jobs.has(deal.id))deal.jobs=jobs.get(deal.id)
+  }
   const {dateMode}=head.payload
   if(!['inline','separate','unavailable'].includes(dateMode) || (dateMode==='separate')!==(ids.length>200))throw invalid()
   const dates=dateMode==='separate'?await loadCustomerDateSummaries(db,ids):

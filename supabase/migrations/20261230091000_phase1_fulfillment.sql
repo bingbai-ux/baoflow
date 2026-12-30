@@ -815,7 +815,7 @@ begin
   then raise exception '担当する発注・便を確認できません。'; end if;
 
   with owned as materialized (
-    select o.id,o.snapshot->>'item_name' as item_name,o.snapshot->>'quantity_unit' as unit,
+    select o.id,o.deal_id,o.snapshot->>'item_name' as item_name,o.snapshot->>'quantity_unit' as unit,
       case when p_actor='client' then o.quantity end as quantity,
       exists(select 1 from factory_production_starts s where s.order_id=o.id) as started
     from factory_purchase_orders o join deals d on d.id=o.deal_id and d.archived_at is null
@@ -839,7 +839,8 @@ begin
       when not exists(select 1 from bao_spec.decisions d where d.file_id=proof.id and d.party='factory') then 'factory'
       else 'approved' end end,
     'plans',plans.items
-  ) order by o.id),'[]'::jsonb) into result
+  ) || case when p_actor='client' then jsonb_build_object('case_id',o.deal_id) else '{}'::jsonb end
+    order by o.id),'[]'::jsonb) into result
   from owned o
   left join lateral (
     select x.id from bao_spec.files x where p_actor='client' and not o.started and x.order_id=o.id and x.kind='proof'

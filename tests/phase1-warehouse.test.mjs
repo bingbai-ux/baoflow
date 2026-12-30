@@ -252,6 +252,11 @@ test('customer workspace · live RLS and account scope, no other stock, addresse
     create function client_finance_context(x uuid,t text) returns jsonb language sql as $$
     select jsonb_build_object('packet_id',x,'current_price',true,'decision',null,'reports',jsonb_build_array('REFERENCE')) $$;`)
   await db.exec(await migration('20261230111500_phase1_customer_documents'))
+  await db.exec(`create function phase1_shipping_queue(a text,o uuid) returns jsonb language plpgsql as $$
+    begin
+      if a<>'client' or o is not null then raise exception 'Unexpected audience';end if;
+      return '[]'::jsonb;
+    end $$`)
   await db.exec(await migration('20261230112000_phase1_customer_workspace'))
   const load=()=>q(db,'select * from phase1_customer_workspace() order by section,ordinal,id')
   for(const user of [driver,operator,admin,sales,unassigned]){

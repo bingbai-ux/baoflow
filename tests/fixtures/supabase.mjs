@@ -126,7 +126,7 @@ const server=http.createServer(async(req,res)=>{
     const inline=input.p_dates===true&&deals.length<=200
     const rows=[{id:'account',company_id,section:'account',ordinal:0,
       payload:{id:profile.id,profileId:profile.id,role:profile.role,label:profile.display_name,
-        company:customer?.short_name||customer?.company_name||null,dateMode:inline?'inline':'separate',
+        company:customer?.short_name||customer?.company_name||null,orders:[],dateMode:inline?'inline':'separate',
         dates:inline?Object.fromEntries(deals.map(d=>[d.id,summary(d.id)])):{}}}]
     const add=(section,values)=>values.forEach((payload,i)=>rows.push({id:section+':'+payload.id,company_id,section,ordinal:i+1,payload}))
     if(customer){

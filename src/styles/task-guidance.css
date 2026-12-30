@@ -250,6 +250,7 @@
 
 @media screen {
 .client-journey {display:grid;gap:12px;padding:16px;border:var(--rule);border-radius:12px;background:white;overflow-wrap:anywhere;font-size:13px}
+.client-journey[hidden] {display:none}
 .client-journey>div,.client-journey details>div {display:flex;flex-wrap:wrap;align-items:center;gap:5px 12px}
 .client-journey h2 {font-size:15px;font-weight:650}
 .client-journey small,.client-journey p,.client-journey details>div {color:var(--muted);line-height:1.65}

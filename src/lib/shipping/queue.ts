@@ -12,7 +12,7 @@ interface QueuePlan {
   history: string[]; next: EventName | null; accepted: number | null; held: number | null; document: boolean | null
 }
 export interface ShippingOrder {
-  id: string; actor: ShippingAudience; item_name: string; unit: Unit; quantity: number | null
+  id: string; case_id?: string; actor: ShippingAudience; item_name: string; unit: Unit; quantity: number | null
   proof: keyof typeof proofLabel | null; plans: QueuePlan[]
 }
 type LegacyRow = NonNullable<ReturnType<typeof partnerRows>>[number]

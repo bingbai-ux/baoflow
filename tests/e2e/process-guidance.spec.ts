@@ -675,3 +675,32 @@ test('取引先の両入口で選んだ会社だけを読み込み、応答待�
   }
   expect((await state(request)).clients).toEqual(before.clients)
 })
+
+test('顧客の案件一覧は必要な確認を優先し、キーボードで便名の検索と絞り込みの解除ができる',async({page,request})=>{
+  const doc='cccccccc-2222-4222-8222-222222222222'
+  await patch(request,'deals','id=eq.'+deal,{simple_status:'quote_confirmed',document:{id:doc,deal,stage:'reply'}})
+  const cases=Array.from({length:10},(_,i)=>({
+    id:'aaaaaaa1-1122-4111-8111-'+String(i+10).padStart(12,'0'),deal_name:'別注カップ '+i,
+    deal_code:'JOB-0'+i,client_id:clientId,simple_status:'quoting',
+  }))
+  await post(request,'deals',cases)
+  await post(request,'inbound_shipments',{deal_id:cases[9].id,client_id:clientId,shipment_no:'港便-09',status:'in_transit'})
+  await request.post(fixture+'/__role',{data:{role:'client'}})
+  await page.setViewportSize({width:360,height:800})
+  await page.goto('/portal')
+  const rows=page.getByRole('list',{name:'案件の進捗'}).getByRole('listitem')
+  await expect(rows).toHaveCount(11)
+  await expect(rows.first().getByRole('link',{name:/見積を確認して回答/})).toHaveAttribute('href','/portal/documents/'+doc)
+  await page.getByRole('button',{name:/要確認の案件だけ表示/}).press('Enter')
+  await expect(rows).toHaveCount(1)
+  const search=page.getByRole('searchbox',{name:/案件名・番号・商品・便/})
+  await search.fill('港便')
+  await expect(rows).toHaveCount(0)
+  await page.getByRole('button',{name:'絞り込みを解除',exact:true}).press('Enter')
+  await expect(rows).toHaveCount(11)
+  await search.fill('港便-０９')
+  await expect(rows).toHaveCount(1)
+  await expect(rows).toContainText('別注カップ 9')
+  await expect(rows.getByRole('img')).toHaveCount(0)
+  await fits(page)
+})

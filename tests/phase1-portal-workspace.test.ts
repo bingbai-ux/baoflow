@@ -1,11 +1,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {customerWorkspace} from '../src/lib/portal/customer-workspace'
+import {customerMilestone,customerRank,needsShipmentReview} from '../src/lib/portal/customer-progress'
 import {documentList, documentPointer} from '../src/lib/portal/document-list'
 
 const actor='11111111-1111-4111-8111-111111111111'
 const account={id:'account',section:'account',company_id:'client',ordinal:0,
-  payload:{id:actor,profileId:actor,role:'client',dateMode:'inline',dates:{},company:'青空',label:'検証担当',email:'INTERNAL'}}
+  payload:{id:actor,profileId:actor,role:'client',orders:[],dateMode:'inline',dates:{},company:'青空',label:'検証担当',email:'INTERNAL'}}
 const inventory=Array.from({length:402},(_,i)=>({id:'stock:'+i,section:'stock',company_id:'client',ordinal:i+1,
   payload:{id:String(i),quantity_on_hand:i,item_name:'紙カップ',note:'INTERNAL'}}))
 const source=[account,...inventory]
@@ -134,4 +135,44 @@ test('帳票が1001件でも古い未回答の見積を先頭にし、ページ�
   assert.equal(partial.found[1].total,null)
   assert.equal(partial.found[0].stage,'reply')
   assert.deepEqual((await load([])).found,[])
+})
+
+test('顧客の案件と発注・便を照合し、校正・分納・不良対応を混同しない',async()=>{
+  const order={case_id:dealId,id:actor,actor:'client',item_name:'テストカップ',unit:'個',
+    quantity:60,proof:'review',plans:[],internal:'INTERNAL'}
+  const load=async(orders:unknown)=>{
+    const workspace=await customerWorkspace(runtime([
+      {...account,payload:{...account.payload,orders,dates:{[dealId]:summary}}},
+      {...entry,payload:{...entry.payload,simple_status:'paid'}},
+    ],[]))
+    assert.doesNotMatch(JSON.stringify(workspace),/INTERNAL|unshared-tracking/)
+    return workspace.deals[0]
+  }
+  const proof=await load([order])
+  assert.equal(proof.jobs?.[0]?.href,'/portal/shipments/'+actor)
+  assert.equal(proof.jobs?.[0]?.label,'校正を確認して回答')
+  assert.equal(customerMilestone(proof).step,6)
+  assert.ok(needsShipmentReview(proof))
+  for(const state of ['factory','approved','returned','upload',null]){
+    const next=await load([{...order,proof:state}])
+    assert.equal(needsShipmentReview(next),false)
+    assert.notEqual(next.jobs?.[0]?.label,'校正を確認して回答')
+    assert.equal(customerMilestone(next).step,state?6:7)
+  }
+  const plan={id:'22222222-1111-4111-8111-222222222222',shipping_ref:'便A',updated:'2027-02-01',
+    quantity:20,delivered:true,accepted:9,held:0,history:['unshared-tracking'],next:null,document:false}
+  const done={...plan,id:'32222222-1111-4111-8111-222222222222',accepted:20,document:true,shipping_ref:'便B'}
+  const leg={...plan,id:'42222222-1111-4111-8111-222222222222',delivered:false,accepted:0,shipping_ref:'便C'}
+  const multi=await load([{...order,proof:null,plans:[done,leg,plan]}])
+  assert.equal(multi.jobs?.[0].href,'/portal/shipments/'+actor+'?plan='+plan.id)
+  assert.match(multi.jobs![0].hint,/残り 11個/)
+  assert.deepEqual(multi.jobs?.map(j=>j.stage),[9,8,9])
+  assert.equal(customerMilestone(multi).step,9)
+  const held=await load([{...order,proof:null,plans:[{...plan,held:1}]}])
+  assert.equal(held.jobs?.[0].label,'不良品の対応を確認')
+  assert.ok(customerRank(held,false)<customerRank(proof,true))
+  assert.equal(customerMilestone({...proof,simple_status:'quoting',jobs:[]}).step,null)
+  for(const input of [null,[order,order],[{...order,case_id:actor}],[{...order,actor:'factory'}],
+    [{...order,proof:'unknown'}],[{...order,id:'../../path'}],[{...order,proof:null,plans:[{...leg,accepted:1}]}],
+    [{...order,proof:null,plans:[{...leg,id:'other?plan=wrong'}]}]])await assert.rejects(load(input),/校正と配送/)
 })
