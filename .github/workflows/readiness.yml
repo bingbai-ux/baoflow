@@ -58,6 +58,12 @@ jobs:
           node scripts/perf/load.mjs
           echo "Simultaneous requests with distinct synthetic sales identities"
           BURST=1 node scripts/perf/load.mjs
+          kill "$app"
+          wait "$app" || true
+          NODE_OPTIONS="--require=$PWD/scripts/perf/isolate.cjs" node_modules/.bin/next dev -H 127.0.0.1 -p 3000 >"$RUNNER_TEMP/dev.log" 2>&1 &
+          app=$!
+          curl -fsS --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:3000/clients >/dev/null
+          node scripts/perf/dev.mjs
   job-recovery:
     runs-on: ubuntu-24.04
     timeout-minutes: 6

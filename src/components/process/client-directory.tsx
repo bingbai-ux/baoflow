@@ -7,11 +7,9 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { NewClientForm } from '@/components/process/new-project-flow'
 
-export interface DirectoryClient {
-  id: string; name: string; shortName: string | null; industry: string | null
-  contacts: string[]; brands: string[]; dealCount: number; activeCount: number; lastDealAt: string | null
-}
-type Sort = 'recent' | 'name' | 'count'
+import { orderClients, searchClients, type DirectoryClient, type Sort } from './directory-order'
+export type { DirectoryClient } from './directory-order'
+
 const button = 'min-h-[44px] inline-flex items-center justify-center rounded-full border border-[#E2E1DA] px-3 text-[12px] font-bold'
 const grid = 'lg:grid lg:grid-cols-[minmax(160px,1.5fr)_minmax(120px,1fr)_minmax(120px,1fr)_96px_96px_120px]'
 
@@ -22,13 +20,8 @@ export function ClientDirectory({ clients }: { clients: DirectoryClient[] }) {
   const [creating, setCreating] = useState(false)
   const [limit, setLimit] = useState(60)
   const more = useRef<HTMLButtonElement>(null)
-  const rows = useMemo(() => {
-    const q = query.trim().toLocaleLowerCase()
-    return clients.filter(c => !q || [c.name, c.shortName, c.industry, ...c.brands, ...c.contacts].some(v => v?.toLocaleLowerCase().includes(q)))
-      .sort((a, b) => sort === 'name' ? a.name.localeCompare(b.name, 'ja')
-        : sort === 'count' ? b.dealCount - a.dealCount || a.name.localeCompare(b.name, 'ja')
-        : (b.lastDealAt || '').localeCompare(a.lastDealAt || '') || a.name.localeCompare(b.name, 'ja'))
-  }, [clients, query, sort])
+  const ordered = useMemo(() => orderClients(clients, sort), [clients, sort])
+  const rows = useMemo(() => searchClients(ordered, query), [ordered, query])
   // Search and sort the entire authorized set before limiting DOM work.
   useEffect(() => {
     const target = more.current

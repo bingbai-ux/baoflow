@@ -8,13 +8,14 @@ let active=0
 const pending=[]
 function drain(){
  while(active<limit&&pending.length){
-  const {req,res}=pending.shift()
+  const {req,res,received}=pending.shift()
   if(res.destroyed)continue
+  res.setHeader('X-Fixture-Queue-Ms',String(Math.round(performance.now()-received)))
   active++
   Promise.resolve(handler(req,res)).catch(()=>res.destroy()).finally(()=>{active--;drain()})
  }
 }
 next.prepare().then(()=>require('node:http').createServer((req,res)=>{
  if(pending.length>=1000){res.writeHead(503,{'retry-after':'5'});res.end();return}
- pending.push({req,res});drain()
+ pending.push({req,res,received:performance.now()});drain()
 }).listen(3000,'127.0.0.1',2048))
