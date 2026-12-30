@@ -85,8 +85,15 @@ test('送付結果を照合 · 3状態と受付済みを分離し、開いた請
   await row.getByRole('button',{name:'送付履歴を再確認'}).press('Enter')
   await expect(row).toContainText('送信結果不明・再送停止')
   await login('client')
-  await page.goto('/analytics/operations/delivery')
-  await expect(page).toHaveURL(/\/portal$/)
+  // Next dev normalizes the redirect hostname to localhost. Session cookies
+  // are intentionally limited to 127.0.0.1. Check the original 307 first.
+  const blocked=await context.request.get('/analytics/operations/delivery',{maxRedirects:0})
+  expect(blocked.status()).toBe(307)
+  const home=new URL(blocked.headers().location)
+  expect(['http://127.0.0.1:3200','http://localhost:3200']).toContain(home.origin)
+  expect(home.pathname+home.search+home.hash).toBe('/portal')
+  await page.goto(home.pathname)
+  await expect(page.getByRole('heading',{name:'確認用のベーカリー さま'})).toBeVisible()
   await expect(page.getByRole('heading',{name:'送付結果の確認'})).toHaveCount(0)
   expect(await dbRows()).toEqual(before)
 })

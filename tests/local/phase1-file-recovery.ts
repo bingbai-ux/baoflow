@@ -11,9 +11,9 @@ import {checkedTarget} from '../../scripts/local-supabase-target.cjs'
 const flipFixture = String.raw`
 const fs=require('node:fs'), assert=require('node:assert/strict'), crypto=require('node:crypto')
 const [bucket,path,version,expected]=process.argv.slice(1)
-const root='/mnt/stub/'+bucket
+const root='/mnt/stub'
 assert.equal(fs.realpathSync(root),root)
-const names=fs.readdirSync(root,{recursive:true}).filter(s=>s.includes(path)&&s.includes(version))
+const names=fs.readdirSync(root,{recursive:true}).filter(s=>('/'+s).includes('/'+bucket+'/'+path)&&s.includes(version))
 const candidates=names.map(s=>root+'/'+s).filter(s=>fs.lstatSync(s).isFile())
 assert.equal(candidates.length,1,'Unknown local storage layout')
 const file=candidates[0]
@@ -23,7 +23,7 @@ try {
   const stat=fs.fstatSync(fd)
   assert.equal(stat.nlink,1)
   const data=fs.readFileSync(0)
-  assert.ok(data.length>0&&data.length<=1024&&data.length===stat.size)
+  assert.ok(data.length>0&&data.length<=1024&&data.length===stat.size,'Unexpected fixture size')
   assert.equal(crypto.createHash('sha256').update(fs.readFileSync(fd)).digest('hex'),expected)
   assert.equal(fs.writeSync(fd,data,0,data.length,0),data.length)
   fs.fsyncSync(fd)
@@ -46,7 +46,12 @@ export async function recoverFixture(bucket:'bao-work-files'|'bao-case-files',pa
       input,encoding:'utf8',timeout:10000,
       env:{NODE_ENV:'test',PATH:process.env.PATH,HOME:process.env.HOME,DOCKER_CONTEXT:'colima'},
     })
-    if(r.status!==0)throw Error('Isolated attachment drill failed at '+args[0]+' '+(r.stderr?.includes('Unknown local storage layout')?'(storage layout)':''))
+    if(r.status!==0){
+      // Never include arbitrary subprocess messages or paths in diagnostics.
+      const reason=r.stderr?.match(/Unknown local storage layout|Unexpected fixture size|ENOENT|ENOTDIR|EBADF|EACCES|EPIPE|EAGAIN|ERR_ASSERTION|EISDIR|EPERM|EIO|EROFS|ENOSYS|MODULE_NOT_FOUND|SyntaxError|TypeError|RangeError/g)
+      const line=r.stderr?.match(/\[eval\]:(\d+):/)?.[1]
+      throw Error('Isolated attachment drill failed at '+args[0]+' '+(line||'-')+' '+(reason?.join(',')||r.status))
+    }
     return r.stdout.trim()
   }
   expect(docker(['context','inspect','colima','--format','{{.Endpoints.docker.Host}}'])).toMatch(/^unix:\/\//)
