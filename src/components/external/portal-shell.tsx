@@ -11,7 +11,7 @@ import { ToastHost } from '@/components/ui/toast-host'
 
 const links: Record<string,[string,string][]> = {
   '/logistics/login': [['/logistics','倉庫・入出庫'],['/logistics/shipments','配送・検査'],['/logistics/messages','運営に連絡']],
-  '/portal/login': [['/portal','在庫・出荷'],['/portal/documents','見積・請求'],['/portal/shipments','配送・受領'],['/portal/messages','運営に連絡']],
+  '/portal/login': [['/portal','案件・在庫'],['/portal/documents','見積・請求'],['/portal/shipments','配送・受領'],['/portal/messages','運営に連絡']],
   '/factory/login': [['/factory?view=rfqs','询价'],['/factory?view=orders','订单'],['/factory/messages','联系 BAO']],
 }
 

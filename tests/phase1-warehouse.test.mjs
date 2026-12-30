@@ -241,11 +241,23 @@ test('customer workspace · live RLS and account scope, no other stock, addresse
       if current_setting('test.fail_calendar',true)='role' then raise insufficient_privilege; end if;
       return (select jsonb_object_agg(id::text,jsonb_build_object('agreedOn','2027-01-20')) from unnest(ids) d(id));
     end $$`)
+  // The finance RPC is covered by the separate settlement suite. Deliberately
+  // grant full fixture table access to exercise explicit organization scope too.
+  await db.exec(`create table client_document_packets (id uuid default gen_random_uuid(),client_id uuid,deal_id uuid,
+    document_type text,status text,snapshot jsonb,created_at timestamptz default now());
+    grant select on client_document_packets to authenticated;
+    insert into client_document_packets(client_id,deal_id,document_type,status,snapshot)
+      select d.client_id,d.id,'quotation','active',jsonb_build_object('number','TEST','total','123','internal','HIDDEN')
+      from deals d where deal_code in('OWN','OTHER');
+    create function client_finance_context(x uuid,t text) returns jsonb language sql as $$
+    select jsonb_build_object('packet_id',x,'current_price',true,'decision',null,'reports',jsonb_build_array('REFERENCE')) $$;`)
+  await db.exec(await migration('20261230111500_phase1_customer_documents'))
   await db.exec(await migration('20261230112000_phase1_customer_workspace'))
   const load=()=>q(db,'select * from phase1_customer_workspace() order by section,ordinal,id')
   for(const user of [driver,operator,admin,sales,unassigned]){
     await login(db,user)
     await assert.rejects(load(),/PORTAL_DENIED/)
+    await assert.rejects(q(db,'select * from phase1_customer_documents(false)'),/PORTAL_DENIED/)
   }
   await db.exec('reset role;set role anon')
   await assert.rejects(load(),/permission denied/)
@@ -256,6 +268,10 @@ test('customer workspace · live RLS and account scope, no other stock, addresse
   const by=section=>rows.find(r=>r.section===section).payload
   assert.equal(by('request').items[0].item.item_name,'紙カップ')
   assert.equal(by('deal').deal_code,'OWN')
+  const docs=await q(db,'select * from phase1_customer_documents(false)')
+  assert.equal(docs.length,1)
+  assert.deepEqual(by('deal').document,{id:docs[0].id,deal:by('deal').id,stage:'reply'})
+  assert.doesNotMatch(JSON.stringify([docs,rows]),/HIDDEN|REFERENCE|internal|123456789TEST/)
   const header=async()=>(await q(db,"select payload from phase1_customer_workspace(true) where section='account'"))[0].payload
   assert.deepEqual(by('account').dates,{})
   assert.deepEqual(await header(),{...by('account'),profileId:customer,role:'client',dateMode:'inline',

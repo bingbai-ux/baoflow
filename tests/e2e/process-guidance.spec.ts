@@ -418,7 +418,8 @@ test('取引先の一覧・履歴で受領とアーカイブを同じく扱い�
 })
 
 test('顧客の進捗は希望日と倉庫到着を区別し、運営だけの予定・別会社・アーカイブを出さない', async ({page,request})=>{
-  await patch(request,'deals','id=eq.'+deal,{simple_status:'shipped',desired_delivery_date:'2099-03-25',memo:'運営のみが見るメモ'})
+  await patch(request,'deals','id=eq.'+deal,{simple_status:'shipped',desired_delivery_date:'2099-03-25',memo:'運営のみが見るメモ',
+    document:{id:'082779fe-7c79-411f-a8cd-4e977481fe9f',deal,stage:'reply'}})
   await post(request,'deals',[
     {client_id:clientId,deal_name:'保管した旧案件',archived_at:'2026-01-01T00:00:00Z'},
     {client_id:'a2222222-2222-4222-8222-222222222222',deal_name:'別会社の案件'},
@@ -444,6 +445,7 @@ test('顧客の進捗は希望日と倉庫到着を区別し、運営だけの�
   await expect(cards).toContainText('倉庫到着予定')
   await expect(cards.locator('time[datetime="2099-03-05"]')).toBeVisible()
   await expect(cards).not.toContainText('取消便')
+  await expect(cards.getByRole('link',{name:/見積を確認して回答/})).toHaveAttribute('href','/portal/documents/082779fe-7c79-411f-a8cd-4e977481fe9f')
   await expect(cards.getByRole('link',{name:/配送・受領を確認/})).toHaveAttribute('href','/portal/shipments')
   await page.evaluate(()=>document.querySelector('.client-journey')?.scrollIntoView())
   await shot(page,'customer-320')

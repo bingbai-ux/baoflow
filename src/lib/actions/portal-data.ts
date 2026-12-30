@@ -6,6 +6,7 @@ import { createClient } from '@/lib/supabase/server'
 
 export interface PortalDeal {
   id: string
+  document?: import('../portal/document-list').DocumentPointer|null
   deal_code: string
   deal_name: string | null
   simple_status: string

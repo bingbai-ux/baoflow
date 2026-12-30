@@ -42,11 +42,16 @@ export function ClientPortal({ clientName, items, requests, inbound, outbound, d
   const [tab, setTab] = useSectionNavigation<Tab>(['stock', 'order', 'history', 'shipping', 'deals'], 'stock')
 
   const offers=deals.filter(d=>dates.rows[d.id]?.proposedOn)
+  const quotations=deals.filter(d=>d.document?.stage==='reply')
+  const answers=deals.filter(d=>dates.rows[d.id]?.proposedOn||d.document?.stage==='reply').length
+  const quoteFirst=!dates.error&&!offers.length&&!!quotations.length
   const awaiting=offers.length
   const offer=awaiting===1&&!dates.error?offers[0]:null
   const stockHint=dates.error?'日程を読み込めない案件があります。':offer?
     `「${offer.deal_name||offer.deal_code}」に納品日の提案が届いています。ご回答をお願いします。`:
     awaiting?'回答待ちの納品日があります。案件ごとに内容をご確認ください。':
+    quoteFirst?quotations.length===1?'「'+(quotations[0].deal_name||quotations[0].deal_code)+'」の見積が届いています。':
+      '回答待ちの見積が'+quotations.length+'件あります。':
     !items.length&&deals.length?'案件の進み具合と到着見込みをご確認いただけます。':'倉庫にお預かりしている商品です。'
   const jump=useRef<string|null>(null)
   useEffect(()=>{
@@ -64,7 +69,7 @@ export function ClientPortal({ clientName, items, requests, inbound, outbound, d
     { id: 'order', label: '出荷を依頼' },
     { id: 'history', label: `出荷依頼履歴 (${requests.length})` },
     { id: 'shipping', label: `発送履歴 (${outbound.length})` },
-    { id: 'deals', label: `案件の進捗 (${deals.length})` + (awaiting ? ` ・ 要回答 ${awaiting}件` : '') },
+    { id: 'deals', label: `案件の進捗 (${deals.length})` + (answers ? ` ・ 要回答 ${answers}件` : '') },
   ]
 
   return (
@@ -72,7 +77,7 @@ export function ClientPortal({ clientName, items, requests, inbound, outbound, d
       <div>
         <h1 className="font-display text-[20px] font-bold">{clientName} さま</h1>
         <p className="text-[13px] text-[var(--muted)] mt-1 [overflow-wrap:anywhere]">
-          {tab === 'order' ? '商品ごとの出荷数とお届け先を入力してください。' : tab === 'stock' ? stockHint : tab === 'deals' ? (awaiting?'提案に合意するか、再調整を依頼してください。':'日程を開いて、到着見込みや納品日の履歴をご確認ください。')
+          {tab === 'order' ? '商品ごとの出荷数とお届け先を入力してください。' : tab === 'stock' ? stockHint : tab === 'deals' ? (awaiting?'提案に合意するか、再調整を依頼してください。':answers?'見積を開いて金額と条件をご確認ください。':'日程を開いて、到着見込みや納品日の履歴をご確認ください。')
             : tab === 'history' ? '依頼ごとの承認と出荷の状況を確認できます。' : '発送済みの便を選び、数量と追跡番号を確認します。'}
           {tab === 'stock' && inbound.length > 0 && (
             <span className="inline-block ml-2 rounded-full bg-[#D7EFFF] text-[#33566F] text-[10.5px] font-bold px-2 py-[2px]">
@@ -82,7 +87,10 @@ export function ClientPortal({ clientName, items, requests, inbound, outbound, d
         </p>
       </div>
 
-      {tab==='stock'&&(awaiting>0||dates.error||(!items.length&&deals.length>0))&&
+      {tab==='stock'&&quoteFirst&&<Link className="work-primary" prefetch={false}
+        href={quotations.length===1?'/portal/documents/'+quotations[0].document!.id:'/portal/documents'}>
+        {quotations.length===1?'見積を確認して回答':'回答待ちの見積を確認'} →</Link>}
+      {tab==='stock'&&!quoteFirst&&(awaiting>0||dates.error||(!items.length&&deals.length>0))&&
         <button type="button" className="work-primary" onClick={()=>{
           jump.current=dates.error?'retry-customer-dates':awaiting===1?'delivery-'+offers[0].id:'customer-deals'
           setTab('deals')
@@ -106,6 +114,22 @@ export function ClientPortal({ clientName, items, requests, inbound, outbound, d
       </details>
     </div>
   )
+}
+
+function customerDocumentTask(d:PortalDeal){
+  const doc=d.document
+  if(!doc)return null
+  if(doc.stage!=='reply'&&!['quoting','quote_confirmed'].includes(d.simple_status))return null
+  const [hint,label]={
+    reply:['お客様の回答待ちです。見積の金額と支払条件をご確認ください。','見積を確認して回答'],
+    pending:['運営が入金申告を確認中です。同じ振込を再申告する必要はありません。','申告状況を見る'],
+    invoice:['請求書が届いています。入金を申告する前に履歴をご確認ください。','請求と申告履歴を確認'],
+    revision:['修正依頼を受け付けました。運営の回答をお待ちください。','修正依頼を確認'],
+    hold:['価格や条件を再確認中です。運営からのご案内をお待ちください。','共有された版を見る'],
+    approved:['見積への承認を受け付けました。運営からのご案内をお待ちください。','回答状況を見る'],
+    settled:['運営が全額の着金を確認しました。','入金状況を見る'],
+  }[doc.stage]
+  return {hint,label,href:'/portal/documents/'+doc.id,reply:doc.stage==='reply'}
 }
 
 // 顧客に公開済みの状況だけを使う。希望納期・倉庫到着予定から顧客への配達日は推定しない。
@@ -133,8 +157,8 @@ function DealsTab({ deals, dates, inbound, today }: Pick<Props,'deals'|'dates'|'
     list.push(item)
     shipments.set(item.deal_id,list)
   }
-  // Keep the existing portal order inside each group; show unanswered proposals first.
-  const ordered = [...deals].sort((a,b)=>Number(!!dates.rows[b.id]?.proposedOn)-Number(!!dates.rows[a.id]?.proposedOn))
+  const rank=(d:PortalDeal)=>dates.rows[d.id]?.proposedOn?0:d.document?.stage==='reply'?1:2
+  const ordered = [...deals].sort((a,b)=>rank(a)-rank(b))
   return <>
     {dates.error && <div role="alert">一部の日程を取得できませんでした。
       <button id="retry-customer-dates" className="min-h-11 underline" type="button" disabled={refreshing} onClick={()=>refresh(()=>router.refresh())}>
@@ -145,12 +169,14 @@ function DealsTab({ deals, dates, inbound, today }: Pick<Props,'deals'|'dates'|'
     {ordered.map(d => {
       const status = d.simple_status as SimpleStatus
       const index = SIMPLE_STATUS_ORDER.indexOf(status)
-      const next = index >= 0 ? clientSteps[status] : null
+      const proposed=!!dates.rows[d.id]?.proposedOn
+      const task=customerDocumentTask(d)
+      const next=task??(index>=0?clientSteps[status]:null)
       const pending = shipments.get(d.id) || []
       const agreement = dates.rows[d.id]?.agreedOn
       return <li className="client-journey" key={d.id}>
         <div><small>{d.deal_code}</small><h2>{d.deal_name || '案件名未設定'}</h2>
-          <b>{index >= 0 ? SIMPLE_STATUS_CONFIG[status].label : '状況を確認中'}</b></div>
+          <b>{index >= 0 ? (index+1)+' / '+SIMPLE_STATUS_ORDER.length+'　'+SIMPLE_STATUS_CONFIG[status].label : '状況を確認中'}</b></div>
         {index >= 0 && <div role="img" aria-label={`お客様向けの進捗 ${index + 1} / ${SIMPLE_STATUS_ORDER.length} ${SIMPLE_STATUS_CONFIG[status].label}`}>
           {SIMPLE_STATUS_ORDER.map((s,i)=><span key={s} data-stage={i===index?'now':i<index?'past':'future'} />)}
         </div>}
@@ -163,9 +189,12 @@ function DealsTab({ deals, dates, inbound, today }: Pick<Props,'deals'|'dates'|'
           <p>倉庫に届く便の予定です。ご指定先へのお届け日は別途ご確認ください。</p>
           {pending.map(s=><div key={s.id}><span>{s.shipment_no}</span>{s.eta_date ? <WarehouseDate date={s.eta_date} today={today}/> : <span>倉庫到着予定は未設定</span>}</div>)}
         </details>}
-        <div className="journey-next"><p>{next?.hint || '最新の状況を運営にご確認ください。'}</p>
-          <Link href={next?.href || '/portal/messages'}>{next?.label || '運営に連絡'} →</Link>
-        </div>
+        {(!proposed||task?.reply||status==='shipped'||status==='delivered')&&<div className="journey-next"><p>{next?.hint || '最新の状況を運営にご確認ください。'}</p>
+          <Link href={next?.href || '/portal/messages'} prefetch={false}>{next?.label || '運営に連絡'} →</Link>
+        </div>}
+        {task?.reply&&status==='shipped'&&<Link className="inline-flex min-h-11 items-center underline" href={clientSteps.shipped.href} prefetch={false}>
+          {clientSteps.shipped.label} →
+        </Link>}
       </li>
     })}
   </ul></>

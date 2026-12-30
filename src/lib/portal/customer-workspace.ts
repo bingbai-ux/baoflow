@@ -2,6 +2,7 @@ import { customerCalendar, handoffId, loadCustomerDateSummaries } from '../hando
 import { readPages } from '../supabase/read-pages'
 import type { createClient } from '../supabase/server'
 import type { PortalDeal } from '../actions/portal-data'
+import { documentPointer } from './document-list'
 import type { InboundShipmentRow } from '../actions/inbound'
 import type { InventoryItemRow, OutboundHistoryRow } from '../actions/inventory'
 import type { ShipmentRequestRow } from '../actions/shipment-requests'
@@ -52,7 +53,8 @@ export async function customerWorkspace(db:Pick<Database,'rpc'>) {
     switch(row.section) {
       case 'deal': {
         const {id,deal_code,deal_name,simple_status,desired_delivery_date,last_activity_at}=row.payload
-        deals.push({id,deal_code,deal_name,simple_status,desired_delivery_date,last_activity_at})
+        const document=documentPointer(row.payload.document,id)
+        deals.push({id,deal_code,deal_name,simple_status,desired_delivery_date,last_activity_at,document})
         break
       }
       case 'stock': {

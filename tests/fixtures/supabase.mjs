@@ -110,6 +110,14 @@ const server=http.createServer(async(req,res)=>{
    const confirmedArrival=id=>(db.factory_purchase_orders??[]).some(o=>o.deal_id===id&&o.status==='ordered')?null:
      (db.deal_receipts??[]).filter(r=>r.deal_id===id&&r.status==='received').map(r=>r.arrived_on).sort().at(-1)??null
    const summary=id=>({desiredOn:db.deals.find(d=>d.id===id)?.desired_delivery_date??null,firstForecastOn:null,originalOn:null,agreedOn:null,etaOn:null,etaFrom:null,actualOn:confirmedArrival(id),proposedOn:null,updatedAt:null,nextUpdateAt:null,risk:false,openCount:0,next:null,planCount:0,receivedCount:0,partial:false})
+  if(table==='phase1_customer_documents'){
+    const profile=db.profiles[0]
+    if(profile.role!=='client'||!profile.client_id)return send({message:'PORTAL_DENIED'},403)
+    const rows=(db.client_document_packets||[]).filter(p=>p.company_id===profile.client_id)
+    const offset=Number(url.searchParams.get('offset')||0),limit=Number(url.searchParams.get('limit')||200)
+    res.setHeader('content-range',offset+'-'+Math.max(offset,Math.min(rows.length-1,offset+limit-1))+'/'+rows.length)
+    return send(rows.slice(offset,offset+limit))
+  }
   if(table==='phase1_customer_workspace'){
     const profile=db.profiles[0],company_id=profile.client_id
     if(profile.role!=='client')return send({message:'PORTAL_DENIED'},403)
@@ -127,7 +135,7 @@ const server=http.createServer(async(req,res)=>{
       const item=x=>stock.find(i=>i.id===x.item_id)
       add('arrival',(db.inbound_shipments||[]).filter(s=>mine(s)&&s.status==='in_transit').map(s=>({...s,
         lines:(db.inbound_shipment_items||[]).filter(l=>l.shipment_id===s.id)})))
-      add('deal',deals)
+      add('deal',deals.map(d=>({document:null,...d})))
       add('request',(db.shipment_requests||[]).filter(mine).map(r=>({...r,items:(db.shipment_request_items||[])
         .filter(l=>l.request_id===r.id&&item(l)).map(l=>({...l,item:item(l)}))})))
       add('sent',(db.inventory_transactions||[]).filter(t=>t.tx_type==='outbound'&&item(t)).map(t=>({...t,item:item(t)})))

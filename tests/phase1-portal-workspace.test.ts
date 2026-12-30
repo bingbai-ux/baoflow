@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {customerWorkspace} from '../src/lib/portal/customer-workspace'
+import {documentList, documentPointer} from '../src/lib/portal/document-list'
 
 const actor='11111111-1111-4111-8111-111111111111'
 const account={id:'account',section:'account',company_id:'client',ordinal:0,
@@ -22,7 +23,7 @@ function runtime(rows:unknown[],calls:number[],errorAt=-1){
 }
 
 const dealId='11111111-1111-4111-8111-222222222222'
-const entry={id:'deal:'+dealId,section:'deal',ordinal:1,company_id:'client',payload:{id:dealId,deal_name:'紙カップ'}}
+const entry={id:'deal:'+dealId,section:'deal',ordinal:1,company_id:'client',payload:{id:dealId,deal_name:'紙カップ',document:null}}
 const summary={desiredOn:null,firstForecastOn:'2027-01-18',originalOn:'2027-01-20',agreedOn:'2027-01-23',
   etaOn:'2027-01-20',etaFrom:null,actualOn:null,proposedOn:'2027-01-25',updatedAt:null,nextUpdateAt:null,
   risk:false,openCount:0,next:null,partial:false,planCount:0,receivedCount:0}
@@ -86,4 +87,49 @@ test('changed actor, tenant, missing page, unknown row, bad quantity or noncumul
     await assert.rejects(load(altered))
   }
   await assert.rejects(load([{...account,company_id:null},...inventory]))
+})
+
+test('顧客画面では別案件の見積導線と不明な状態を拒否し、リンク情報以外を渡さない',async()=>{
+  const pointer={id:actor,deal:dealId,stage:'reply'}
+  const cases=(document:unknown)=>customerWorkspace(runtime([account,{...entry,payload:{...entry.payload,document}}],[]))
+  const task=(await cases({...pointer,token:'HIDDEN',snapshot:{internal:'never'}})).deals[0].document
+  assert.deepEqual(task,pointer)
+  assert.equal(documentPointer(null,dealId),null)
+  for(const value of [undefined,{}, {...pointer,stage:'history'},{...pointer,stage:'__proto__'},
+    {...pointer,id:'../admin'},{...pointer,deal:actor}]){
+    await assert.rejects(cases(value),/対応状況/)
+  }
+})
+
+test('帳票が1001件でも古い未回答の見積を先頭にし、ページの欠落、別会社、金額不明を空や0円に置き換えない',async()=>{
+  const posted=Array.from({length:1001},(_,n)=>({
+    id:'12345678-1111-4111-a111-'+String(n+1).padStart(12,'0'),company_id:'client',deal_id:dealId,
+    title:'コーヒー豆',document_type:'quotation',status:n===1000?'active':'superseded',
+    stage:n===1000?'reply':'history',number:'QT-'+n,due:null,total:'100',created_at:'2026-11-10',token:'PRIVATE',
+  }))
+  const load=async(rows:unknown[],errorAt=-1)=>{
+    const calls:number[]=[]
+    const db={rpc(name:string,args:object,options:object){
+      assert.equal(name,'phase1_customer_documents')
+      assert.deepEqual(args,{p_active_only:false})
+      assert.deepEqual(options,{count:'exact'})
+      return {order(){return this},range(start:number,end:number){
+        calls.push(start)
+        return {data:rows.slice(start,end+1),count:rows.length,error:start===errorAt?{message:'no'}:null}
+      }}
+    }} as unknown as Page
+    return {found:await documentList(db,'client'),calls}
+  }
+  const {found,calls}=await load(posted)
+  assert.deepEqual(calls,[0,200,400,600,800,1000])
+  assert.equal(found.length,1001)
+  assert.equal(found[0].number,'QT-1000')
+  assert.ok(!JSON.stringify(found).includes('PRIVATE'))
+  await assert.rejects(load(posted,800))
+  await assert.rejects(load([...posted,posted[0]]))
+  for(const patch of [{company_id:'other'},{stage:'invoice'},{stage:'history'},{document_type:'other'},
+    {total:null},{total:''},{total:'1e2'},{due:'明日'},{due:'2027-02-29'},{due:'2026-13-01'},{status:'cancelled'}]){
+    await assert.rejects(load([{...posted[1000],...patch}]))
+  }
+  assert.deepEqual((await load([])).found,[])
 })

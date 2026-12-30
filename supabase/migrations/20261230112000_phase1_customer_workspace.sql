@@ -42,8 +42,17 @@ begin
       'dateMode',mode,'dates',dates);
   if company is null then return; end if;
   return query
-    select 'deal:'||(d.v->>'id'),company,'deal'::text,d.n,d.v
+    select 'deal:'||(d.v->>'id'),company,'deal'::text,d.n,d.v||jsonb_build_object('document',a.instruction)
       from jsonb_array_elements(cases) with ordinality d(v,n)
+      left join (
+        -- The home screen carries only a pointer and a public state.
+        -- A new unanswered quote outranks a prior payment or correction.
+        select distinct on (p.deal_id) p.deal_id,
+          jsonb_build_object('id',p.id,'deal',p.deal_id,'stage',p.stage) as instruction
+        from public.phase1_customer_documents(true) p where p.company_id=company and p.status='active'
+        order by p.deal_id,case p.stage when 'reply' then 0 when 'pending' then 1 when 'invoice' then 2
+          when 'revision' then 3 when 'hold' then 4 when 'settled' then 5 else 6 end,p.created_at desc,p.id
+      ) a on a.deal_id::text=d.v->>'id'
     union all
     select 'stock:'||i.id,company,'stock',row_number() over(order by i.updated_at desc,i.id),
       jsonb_build_object('id',i.id,'item_name',i.item_name,'item_code',i.item_code,'unit',i.unit,

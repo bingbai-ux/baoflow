@@ -30,6 +30,10 @@ alter table inbound_shipment_items enable row level security;
 alter table shipment_request_items enable row level security;
 -- This invite fixture includes stock, no active cases.
 create function portal_my_deals() returns jsonb language sql as $$select '[]'::jsonb$$;
+-- This invitation fixture contains no deals or shared documents.
+create function phase1_customer_documents(boolean) returns table(id uuid,company_id uuid,deal_id uuid,
+  stage text,status text,created_at timestamptz) language sql as $$
+  select null::uuid,null::uuid,null::uuid,null::text,null::text,null::timestamptz where false $$;
 grant usage on schema public,auth to anon,authenticated;
 grant update on profiles,external_forms to authenticated;
 grant select on profiles,clients,factories,logistics_partners,inventory_items,factory_purchase_orders,inventory_transactions,inbound_shipments,shipment_requests,external_forms to authenticated;
