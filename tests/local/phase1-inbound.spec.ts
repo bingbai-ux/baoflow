@@ -3,6 +3,7 @@ import {createClient,type Session} from '@supabase/supabase-js'
 import {randomUUID as uuid,createHmac} from 'node:crypto'
 import {checkedTarget} from '../../scripts/local-supabase-target.cjs'
 import {localRole} from './local-session'
+import {recoverFixture} from './phase1-file-recovery'
 
 const {url}=checkedTarget(process.env)
 if(url!=='http://127.0.0.1:56081'||!/^bao-check-[a-f0-9]{12}$/.test(process.env.BAO_TEST_PROJECT||'')||
@@ -112,6 +113,7 @@ test('受信の途中失敗、同時到着、別案件、権限失効と添付�
   expect((await staff.storage.from(bucket).download(name)).data).toBeNull()
   await checked(admin.from('profiles').update({role:'sales',client_id:null}).eq('id',owner))
   expect((await api()).status()).toBe(200)
+  await recoverFixture(bucket,name,Buffer.from('SYNTHETIC-1'),api,async()=>(await buyer.storage.from(bucket).download(name)).data===null)
   await checked(admin.storage.from(bucket).update(name,Buffer.from('SYNTHETIC-X'),{contentType:'application/octet-stream'}))
   expect((await api()).status()).toBe(409)
   expect((await receipts()).find((x:{id:string})=>x.id===file)?.state).toBe('held')

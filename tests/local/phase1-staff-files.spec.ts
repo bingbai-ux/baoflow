@@ -3,6 +3,7 @@ import {createClient,type Session} from '@supabase/supabase-js'
 import {randomUUID as uuid, createHash} from 'node:crypto'
 import {checkedTarget} from '../../scripts/local-supabase-target.cjs'
 import {localRole} from './local-session'
+import {recoverFixture} from './phase1-file-recovery'
 
 const {url}=checkedTarget(process.env)
 if(url!=='http://127.0.0.1:56081'||!/^bao-check-[a-f0-9]{12}$/.test(process.env.BAO_TEST_PROJECT||''))
@@ -150,6 +151,7 @@ test('社内添付 · 非公開、通信断、同時操作、権限失効、取�
   expect((await access()).status()).toBe(404)
   await checked(admin.from('deals').update({client_id:client}).eq('id',deal))
   expect((await access()).status()).toBe(200)
+  await recoverFixture(bucket,path,png,access,async()=>(await customer.storage.from(bucket).download(path)).data===null)
   await checked(admin.storage.from(bucket).update(path,Buffer.alloc(png.length),{contentType:'application/octet-stream'}))
   expect((await access()).status()).toBe(409)
   expect((await sales.storage.from(bucket).download(path)).data).toBeNull()
