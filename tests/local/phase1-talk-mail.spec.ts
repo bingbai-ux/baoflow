@@ -2,7 +2,7 @@ import {expect,test,type Page} from '@playwright/test'
 import {createClient,type Session} from '@supabase/supabase-js'
 import {randomUUID as uuid} from 'node:crypto'
 import {checkedTarget} from '../../scripts/local-supabase-target.cjs'
-import {localRole} from './local-session'
+import {localRole,watchRendering} from './local-session'
 
 const {url,mailpit}=checkedTarget(process.env)
 if(url!=='http://127.0.0.1:56081'||!/^bao-check-[a-f0-9]{12}$/.test(process.env.BAO_TEST_PROJECT||'')||
@@ -16,6 +16,7 @@ async function ok<T>(result:PromiseLike<{data:T,error:{message:string}|null}>){
 }
 
 test('トーク送付 · 別画面の同時操作は1件、工場向けの応答消失は再送停止、照合画面から同じ宛先へ戻る',async({page,context},testInfo)=>{
+  const verifyRender=watchRendering(page)
   test.setTimeout(135000)
   await context.route('**/*',r=>['127.0.0.1','localhost'].includes(new URL(r.request().url()).hostname)?r.continue():r.abort())
   const deal=uuid(),company=uuid(),contact=uuid(),factory=uuid(),product=uuid(),variant=uuid(),code='M-'+deal.slice(0,8)
@@ -58,8 +59,16 @@ test('トーク送付 · 別画面の同時操作は1件、工場向けの応答
   }
   const panel=(p:Page)=>p.getByRole('region',{name:'トーク',exact:true})
   const compose=async(p:Page,content:string)=>{
-    await panel(p).getByLabel('本文',{exact:true}).fill(content)
-    await panel(p).getByRole('button',{name:'メールで送る',exact:true}).press('Enter')
+    const body=panel(p).getByRole('textbox',{name:'本文',exact:true})
+    await expect(body).toBeEditable()
+    await body.fill(content)
+    await expect(body).toHaveValue(content)
+    await expect(panel(p)).toHaveAttribute('data-talk-draft','true')
+    const submit=panel(p).getByRole('button',{name:'メールで送る',exact:true})
+    await expect(submit).toBeEnabled()
+    await submit.focus()
+    await expect(submit).toBeFocused()
+    await p.keyboard.press('Enter')
     const confirm=p.getByRole('dialog',{name:'メールの送信確認'})
     await expect(confirm).toBeVisible()
     return confirm
@@ -70,6 +79,7 @@ test('トーク送付 · 別画面の同時操作は1件、工場向けの応答
   try{
     const body='口径90mmの確認をお願いします。'
     for(const tab of [page,other]){
+      await tab.bringToFront()
       await tab.goto(path)
       await expect(await compose(tab,body)).toContainText(incoming)
     }
@@ -77,6 +87,19 @@ test('トーク送付 · 別画面の同時操作は1件、工場向けの応答
     await expect.poll(async()=>(await status()).map(r=>r.status),{timeout:24000}).toEqual(['accepted'])
     await expect.poll(async()=>(await sentTo(incoming)).length).toBe(1)
     for(const tab of [page,other])await expect(panel(tab)).toContainText('前回は受付済み',{timeout:15000})
+    // Either tab may win. The losing draft must stay blocked until the
+    // human checks whether that content was already accepted.
+    const value=(p:Page)=>panel(p).getByRole('textbox',{name:'本文',exact:true}).inputValue()
+    await expect.poll(async()=> (await Promise.all([value(page),value(other)])).sort()).toEqual(['',body])
+    const held=await value(page)===body?page:other
+    await expect(panel(held)).toContainText('この画面の下書きが受付済みの内容と同じか')
+    await expect(panel(held).getByRole('button',{name:'メールで送る'})).toBeDisabled()
+    await held.bringToFront()
+    await panel(held).getByRole('button',{name:'送付履歴を再確認'}).press('Enter')
+    await expect(panel(held)).not.toContainText('この画面の下書きが受付済みの内容と同じか')
+    await expect(panel(held)).toContainText('前回は受付済み')
+    expect(await sentTo(incoming)).toHaveLength(1)
+    await page.bringToFront()
     const delivered=await messages()
     expect(delivered).toEqual([{id:(await status())[0].communication_id,channel:'email',body}])
     const history=await ok(staff.from('deal_status_history').select('kind,note').eq('deal_id',deal).eq('kind','comm'))
@@ -101,8 +124,9 @@ test('トーク送付 · 別画面の同時操作は1件、工場向けの応答
   const assignment=async()=> (await ok(staff.rpc('phase1_handoff_details',
       {p_deal_id:deal,p_audience:'staff',p_before:null}))).tasks[0]
   expect(await assignment()).toMatchObject({id:task,noticeStatus:'draft',respondedAt:null,closedAt:null})
+  await page.bringToFront()
   await page.goto(path)
-  const editor=panel(page).getByLabel('本文',{exact:true})
+  const editor=panel(page).getByRole('textbox',{name:'本文',exact:true})
   await editor.fill(manual)
   await page.getByRole('button',{name:'トークを閉じる'}).press('Enter')
   const handoff=page.locator('#handoff-'+deal)
@@ -129,7 +153,16 @@ test('トーク送付 · 別画面の同時操作は1件、工場向けの応答
   await editor.fill('')
 
   await page.goto(path)
-  await panel(page).getByRole('button',{name:'工場',exact:true}).press('Enter')
+  await editor.fill('请确认杯口直径。\n--- 日本語訳 ---\n日本語は社内だけ')
+  await expect(panel(page)).toContainText('工場向けの日本語訳が含まれています')
+  await expect(panel(page).getByRole('button',{name:'メールで送る'})).toBeDisabled()
+  expect(await sentTo(incoming)).toHaveLength(2)
+  await editor.fill('')
+  const selectFactory=panel(page).getByRole('button',{name:'工場',exact:true})
+  await expect(selectFactory).toBeEnabled()
+  await selectFactory.press('Enter')
+  await expect(selectFactory).toHaveAttribute('aria-pressed','true')
+  await expect(panel(page)).toContainText(lost)
   const note='请确认杯口直径。'
   const current=await compose(page,note+'\n--- 日本語訳 ---\n日本語は社内だけ')
   await expect(current).toContainText(lost)
@@ -151,7 +184,7 @@ test('トーク送付 · 別画面の同時操作は1件、工場向けの応答
   await target.getByRole('link').press('Enter')
   await expect(panel(page).getByRole('button',{name:'工場',exact:true})).toHaveAttribute('aria-pressed','true')
   await expect(panel(page)).toContainText('再送を止めています')
-  await panel(page).getByLabel('本文',{exact:true}).fill('请确认')
+  await panel(page).getByRole('textbox',{name:'本文',exact:true}).fill('请确认')
   await panel(page).getByRole('button',{name:'送付履歴を再確認',exact:true}).press('Enter')
   await expect(panel(page).getByRole('button',{name:'メールで送る'})).toBeDisabled()
   expect(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth)).toBeLessThanOrEqual(1)
@@ -161,4 +194,5 @@ test('トーク送付 · 別画面の同時操作は1件、工場向けの応答
   expect(await ok(customer.from('phase1_talk_receipts').select('*').eq('deal_id',deal))).toEqual([])
   expect((await customer.rpc('phase1_talk_status',{p_deal:deal})).error).toBeTruthy()
   expect((await staff.rpc('phase1_finish_talk_mail',{p_request:uuid(),p_receipt:uuid(),p_state:'accepted',p_provider:'pretend'})).error).toBeTruthy()
+  verifyRender()
 })

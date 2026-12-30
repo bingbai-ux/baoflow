@@ -7,6 +7,7 @@ import { useRouter } from 'next/navigation'
 import { createTalkLink, draftTalkReply, postTalk, type TalkContext, type TalkParty } from '@/lib/actions/deal-talk'
 import type { CommChannel, DealCommunication } from '@/lib/types'
 import type {PreparedTalk} from '@/lib/handoffs/correspondence'
+import { outgoingText } from '@/lib/process/talk-content'
 import { WorkDialog } from '@/components/ui/work-dialog'
 import { useUi } from '@/components/ui/ui-store'
 import { createClient } from '@/lib/supabase/client'
@@ -58,6 +59,10 @@ const when = (iso: string) => new Date(iso).toLocaleString('ja-JP', { timeZone: 
 
 export function TalkPanel({ dealId, talks, context, requestedFactory, prepared, closePrepared }: {
   prepared?:PreparedTalk|null;closePrepared?:()=>void;requestedFactory?:string|null; dealId: string; talks: DealCommunication[]; context: TalkContext }) {
+  // A direct link can render the form before React can record edits.
+  // Keep the history readable, and enable typing only with handlers attached.
+  const [ready,setReady]=useState(false)
+  useEffect(()=>{setReady(true)},[])
   const receipts=useMailReceipts(dealId,talks)
   const router = useRouter()
   const { toast } = useUi()
@@ -82,7 +87,9 @@ export function TalkPanel({ dealId, talks, context, requestedFactory, prepared, 
   }
   const [review, setReview] = useState<string|null>(null)
   const submitting=useRef(false)
-  const [uncertain,setUncertain]=useState<string|null>(null)
+  const [unverified,markUnverified]=useState<Record<string,boolean>>({})
+  const unverifiedHere=unverified[key]===true
+  const requireReview=(needed:boolean)=>markUnverified(prev=>({...prev,[key]:needed}))
   const [checking,check]=useTransition()
   const [copied, setCopied] = useState(false)
   const [link, setLink] = useState<{ factoryId: string; url: string; copied: boolean } | null>(null)
@@ -100,7 +107,8 @@ export function TalkPanel({ dealId, talks, context, requestedFactory, prepared, 
   const snapshot=JSON.stringify([key,mailTo,recipientName,context.contactId,revision,formId])
   const stale=!!prepared&&(mailTo!==prepared.address||recipientName!==prepared.recipientName||
     prepared.revision!==revision||party==='client'&&context.contactId!==prepared.contactId)
-  const blocked=stale || checking || !context.deliveries || receipt?.state==='unknown' || receipt?.state==='attempting' || uncertain===key
+  const outgoing=outgoingText(party,body)
+  const blocked=!!outgoing.error || stale || checking || !context.deliveries || receipt?.state==='unknown' || receipt?.state==='attempting' || unverifiedHere
   const receiptText=receipt?{
     attempting:'受付を確認中です。再送せずに履歴を確認してください。',
     unknown:'送信結果が不明です。再送を止めています。管理者と受付記録を照合してください。',
@@ -108,7 +116,7 @@ export function TalkPanel({ dealId, talks, context, requestedFactory, prepared, 
     accepted:'前回は受付済みです。相手への到達は未確認です。',
   }[receipt.state]:null
   // 工場あての下書きは「中国語 → --- 日本語訳 ---」の形。工場へ渡すのは中国語の部分だけ
-  const forFactory = body.replace(/\n?-{3}\s*日本語訳\s*-{3}[\s\S]*$/, '').trim()
+  const forFactory = outgoing.text
   const copy = async () => { setError(null); try { await navigator.clipboard.writeText(forFactory); setCopied(true); setTimeout(() => setCopied(false), 2000) } catch { setError('コピーできませんでした。本文を選んでコピーしてください。') } }
   const submit = (send: boolean) => {
     if(submitting.current || (send&&(blocked||review!==snapshot)))return
@@ -122,7 +130,7 @@ export function TalkPanel({ dealId, talks, context, requestedFactory, prepared, 
           requestId:formId,noticeSource:prepared?.source,factoryId:party==='factory'?factoryId:undefined })
         if(r.error){
           setError(r.error)
-          if(send){setUncertain(key);prepared?.refresh();router.refresh()}
+          if(send){requireReview(true);prepared?.refresh();router.refresh()}
           return
         }
         edit({body:'',hint:''},key)
@@ -130,7 +138,7 @@ export function TalkPanel({ dealId, talks, context, requestedFactory, prepared, 
         toast(send?'メールの受付と記録を確認しました':'記録しました')
         router.refresh()
       }catch{
-        if(send)setUncertain(key)
+        if(send)requireReview(true)
         setError(send?'通信が切れました。再送せず、送付履歴を確認してください。':'結果を確認できません。追加する前に記録を確認してください。')
       }finally{submitting.current=false}
     })
@@ -182,7 +190,8 @@ export function TalkPanel({ dealId, talks, context, requestedFactory, prepared, 
       </ol>
 
       {error && <p role="alert" className="mt-2 rounded-[16px] border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] p-3 text-[12.5px] text-[#B03616] break-words">{error}</p>}
-      <fieldset disabled={pending || drafting} className="mt-2 min-w-0 space-y-2">
+      {!ready&&<p role="status" className="text-sm text-[var(--muted)]">入力欄を準備しています…</p>}
+      <fieldset disabled={!ready || pending || drafting} aria-busy={!ready} className="mt-2 min-w-0 space-y-2">
         {prepared?<div className="ux-callout">
           <p className="font-bold">引き継ぎの確認依頼 ・ {party==='factory'?'工場':'顧客'}</p>
           <p>文案に依頼内容を補ってください。送付を受け付けても、回答や合意は別に確認します。</p>
@@ -202,20 +211,22 @@ export function TalkPanel({ dealId, talks, context, requestedFactory, prepared, 
         </>}
         <label className="block text-[11px] text-[#84787D]">本文
           <textarea disabled={pending} value={body} onChange={e => edit({ body: e.target.value })} rows={5} maxLength={4000} className={field + ' py-2'} /></label>
+        {canMail&&outgoing.error&&<p role="alert" className="ux-callout">{outgoing.error}</p>}
         {party==='factory' && requestedFactory && !factory && <p role="alert" className="ux-callout">
           送付時の工場を現在の見積先で確認できません。記録を管理者と照合してください。</p>}
         {!prepared && party === 'factory' && mode === 'out' && (context.factories.length > 1 || !factory&&!!context.factories.length) && <label className="block text-[11px] text-[#84787D]">送り先の工場
           <select value={factoryId} onChange={e => setFactoryId(e.target.value)} className={field}>{!factory&&<option value={factoryId} disabled>工場を選択</option>}{context.factories.map(f => <option key={f.id} value={f.id}>{f.name}</option>)}</select></label>}
         {canMail && party === 'client' && <p className="break-all text-[11px] text-[#84787D]">宛先: {context.clientEmail ? `${context.clientContact || '担当者'} <${context.clientEmail}>` : '担当者のメールアドレスが未登録'}</p>}
         {canMail && party === 'factory' && <p className="break-all text-[11px] text-[#84787D]">宛先: {!factory ? 'この案件で見積をもらっている工場がありません' : factory.email ? `${factory.name} <${factory.email}>（中国語の部分だけ送ります）` : `${factory.name} のメールアドレスが未登録`}</p>}
-        {canMail && (!context.deliveries || receipt || uncertain===key) &&
+        {canMail && (!context.deliveries || receipt || unverifiedHere) &&
           <div className="ux-callout" aria-label="トークの送付履歴" role={blocked&&!checking?'alert':'status'}>
             {!context.deliveries?'送付履歴を取得できません。送信を止めています。':
               receipt?<p>{when(receipt.at)}　{receiptText}</p>:<p>送付前にこの宛先の履歴を再確認してください。</p>}
+            {unverifiedHere&&receipt?.state==='accepted'&&<p>この画面の下書きが受付済みの内容と同じか、履歴で確認してください。再確認だけでは送信しません。</p>}
             <button type="button" className="ux-text-action min-h-11" disabled={checking||pending}
               onClick={()=>check(()=>{
                 // A refresh cannot release a durable unknown / pending claim.
-                setUncertain(null);setError(null);router.refresh()
+                requireReview(false);setError(null);router.refresh()
               })}>{checking?'照合中…':'送付履歴を再確認'}</button>
           </div>}
         {canMail && <p className="text-[11px] text-[#84787D]">{context.replyReady ? '相手がこのメールに返信すると、ここに自動で入ります' : '返信の自動取り込みは未設定です（届いた返信は「相手から届いた」で記録してください）'}</p>}
@@ -243,7 +254,7 @@ export function TalkPanel({ dealId, talks, context, requestedFactory, prepared, 
           <p>{party === 'client' ? '顧客　' + (context.clientContact || '') : '工場　' + factory?.name}</p>
           <strong className="break-all">{mailTo}</strong>
           {prepared&&<p>引き継ぎの初回連絡として受付結果を記録します。</p>}
-          <p className="whitespace-pre-wrap">{party === 'client' ? body : forFactory}</p>
+          <p className="whitespace-pre-wrap">{outgoing.text}</p>
           {(blocked||snapshot!==review)&&<p role="alert">宛先か履歴が変わりました。閉じて確認し直してください。</p>}
           <button className="work-primary" type="button" disabled={pending || blocked || snapshot!==review || !mailTo || (party === 'factory' && !forFactory)} onClick={() => submit(true)}>この宛先に送信する</button>
         </div>

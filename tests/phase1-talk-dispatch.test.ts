@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
 import {randomUUID} from 'node:crypto'
+import {outgoingText} from '../src/lib/process/talk-content'
 import {dispatchTalk,readTalkReceipts,talkStatus} from '../src/lib/process/talk-dispatch'
 
 const deal=randomUUID(),request=randomUUID(),receipt=randomUUID(),message=randomUUID()
@@ -98,4 +99,16 @@ test('only a verified acceptance can retry the original database finalization on
     assert.equal(result.finished,writes)
     assert.match(result.result.error!,/再送せず/)
   }
+})
+
+test('the same factory translation separator protects customer drafts and limits the preview and delivery to the outgoing text',()=>{
+  const text='请确认。'
+  for(const separator of ['\n--- 日本語訳 ---\n','\r\n----日本語訳----\r\n','---　日本語訳　---']){
+    const draft=text+separator+'社内の日本語'
+    assert.deepEqual(outgoingText('factory',draft),{text,error:null})
+    assert.match(outgoingText('factory',separator+'社内の日本語').error!,/工場へ送る本文/)
+    assert.match(outgoingText('client',draft).error!,/宛先を確認/)
+    assert.equal(outgoingText('client',draft).text,'')
+  }
+  assert.deepEqual(outgoingText('client',' ご確認をお願いします。 '),{text:'ご確認をお願いします。',error:null})
 })

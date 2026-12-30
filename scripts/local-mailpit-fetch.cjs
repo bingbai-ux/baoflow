@@ -46,7 +46,7 @@ globalThis.fetch=async(input,options={})=>{
    if(!saved.ok)return saved
    const result=await saved.json()
    if(result?.state!=='accepted'||!result.messageId)throw Error('Missing synthetic commit')
-   console.info('Synthetic talk database acknowledgement withheld after commit')
+   console.warn('Synthetic talk database acknowledgement withheld after commit')
    return Response.json({message:'Synthetic gateway failure'},{status:503})
   }
  }

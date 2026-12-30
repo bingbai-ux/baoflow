@@ -3,7 +3,7 @@ import {expect,test,type Page} from '@playwright/test'
 import {createClient, type Session, type SupabaseClient} from '@supabase/supabase-js'
 import {randomUUID as uuid,createHash} from 'node:crypto'
 import {checkedTarget} from '../../scripts/local-supabase-target.cjs'
-import {localRole} from './local-session'
+import {localRole,watchRendering} from './local-session'
 import {productionDates} from './production-dates'
 import {leadToProject} from './phase1-leads-flow'
 import {enterFreight,reconcileFreight} from './phase1-freight-flow'
@@ -43,6 +43,7 @@ const issuer={name:'試験用発行元',postal_code:'0000000',address:'検証の
 const cup={"category_l1":"紙カップ","size_mode":"capacity","capacity_text":"350ml","material":"紙","print_color_count":"1色","quantities":[100,200,300],"quantity_unit":"個","sample_required":false,"food_inspection_required":true,"shipping_mode":"sea","accessories":[],"specification":{"schema_version":1,"template":"cup","fields":{"capacity":350,"rim":90,"base":55,"height":110,"thickness":0.35,"basisWeight":320,"coating":"片面PE","lid":"90 mm","printing":"単色","foodContact":"あり","packing":"100個箱入り"},"extra":[],"drawing":null}}
 
 test('合成紙カップをリードから版の固定、半額前受、工場の両者校正、製造、分便の検収まで進める',async({page,context},testInfo)=>{
+  const verifyRender=watchRendering(page)
   test.setTimeout(300000)
   await context.route('**/*',r=>['127.0.0.1','localhost'].includes(new URL(r.request().url()).hostname)?r.continue():r.abort())
   const company=uuid(),other=uuid(),supplier=uuid(),otherFactory=uuid(),contactId=uuid(),companyName='合成カフェ '+company.slice(0,6)
@@ -50,7 +51,7 @@ test('合成紙カップをリードから版の固定、半額前受、工場�
   const role=localRole(page,sessions)
   const btn=(name:string)=>page.getByRole('button',{name,exact:true})
   const view=async(path:string)=>{await page.goto(path);await expect(page.getByText('Application error:',{exact:false})).toHaveCount(0)}
-  const image=async(name:string)=>{await width(page); await page.screenshot({path:testInfo.outputPath(name+'.png'),animations:'disabled'})}
+  const image=async(name:string)=>{await width(page); await page.screenshot({caret:'initial',path:testInfo.outputPath(name+'.png'),animations:'disabled'})}
   const customerMail='cup-'+company+'@example.test'
   await ok(admin.from('clients').insert([{id:company,company_name:companyName,email:customerMail},{id:other,company_name:'別の合成取引先'}]))
   await ok(admin.from('client_contacts').insert({id:contactId,client_id:company,name:'カップ係',email:customerMail,is_primary:true}))
@@ -92,8 +93,10 @@ test('合成紙カップをリードから版の固定、半額前受、工場�
   expect((await state()).current).toBe(false)
   await view(detail+'?step=2')
   await expect(page.getByLabel(/図面ファイル/)).toBeVisible()
-  // Generate harmless synthetic PNGs without loading a real file.
-  const bytes=await page.screenshot({clip:{x:0,y:0,width:16,height:16}})
+  // Generate harmless synthetic PNGs without loading a real file. Never
+  // let the screenshot tool inject caret-color attributes on forms while
+  // the browser is attaching event handlers to the server-rendered markup.
+  const bytes=await page.screenshot({caret:'initial',clip:{x:0,y:0,width:16,height:16}})
   const sha=createHash('sha256').update(bytes).digest('hex')
   const file={name:'proof.png',mimeType:'image/png',buffer:bytes}
   await page.getByLabel(/図面ファイル/).setInputFiles(file)
@@ -142,7 +145,7 @@ test('合成紙カップをリードから版の固定、半額前受、工場�
     expect(recovered.status()).toBe(200)
     expect((await recovered.body()).equals(expected)).toBe(true)
   }
-  await originalRecovery(diagram.id,bytes,await page.screenshot({clip:{x:0,y:0,width:26,height:24}}),
+  await originalRecovery(diagram.id,bytes,await page.screenshot({caret:'initial',clip:{x:0,y:0,width:26,height:24}}),
     ()=>blocked(confirm(request.token),/図面の原本/))
   expect((await state()).items).toEqual(before.items)
   await ok(confirm(request.token))
@@ -293,7 +296,7 @@ test('合成紙カップをリードから版の固定、半額前受、工場�
   await blocked(start(),/upfront receipt/)
   await ok(factoryAction(factory,'ack_receipt',{report_id:transfer.report_id,amount_usd:10,received_on:days.start,bank_reference:'TEST-'+uuid(),bank_confirmed:true}))
   await blocked(start(),/校正/)
-  const revisedBytes=await page.screenshot({clip:{x:0,y:0,width:32,height:24}})
+  const revisedBytes=await page.screenshot({caret:'initial',clip:{x:0,y:0,width:32,height:24}})
   const revisedSha=createHash('sha256').update(revisedBytes).digest('hex')
   expect(revisedSha).not.toBe(sha)
   const submitVersion=async(version:string)=>{
@@ -423,4 +426,5 @@ test('合成紙カップをリードから版の固定、半額前受、工場�
   await ok(staff.rpc('archive_deal_safely',{...deal,p_archive:false}))
   await view(detail)
   await expect(agenda).toContainText('納品書・再注文を確認')
+  verifyRender()
 })

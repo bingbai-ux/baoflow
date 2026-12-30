@@ -14,6 +14,7 @@ import { createAdminClient } from '@/lib/supabase/admin'
 import { headers } from 'next/headers'
 import { createHash } from 'node:crypto'
 import { dispatchTalk, talkStatus, type TalkReceipt } from '@/lib/process/talk-dispatch'
+import { outgoingText } from '@/lib/process/talk-content'
 import { stageLabel } from '@/lib/process/stages'
 import { replyDomain, replyToField } from '@/lib/process/reply-address'
 import type { CommChannel, DealCommunication } from '@/lib/types'
@@ -23,7 +24,6 @@ const CHANNELS: CommChannel[] = ['email', 'wechat', 'phone', 'memo', 'meeting']
 export type TalkParty = 'client' | 'factory'
 export interface TalkFactory { id: string; name: string; email: string | null; wechat: string | null }
 export interface TalkContext { deliveries?:TalkReceipt[]|null; contactId?:string|null; clientEmail: string | null; clientContact: string | null; mailReady: boolean; aiReady: boolean; factories: TalkFactory[]; replyReady: boolean; linkReady: boolean }
-const TRANSLATION = /\n?-{3}\s*日本語訳\s*-{3}[\s\S]*$/ // AIの下書きに付く日本語訳（工場へは送らない）
 
 /** トーク欄を開くときに要る情報（顧客の宛先と、メール・AIが使える状態か）。 */
 export async function getTalkContext(dealId: string): Promise<TalkContext> {
@@ -94,6 +94,8 @@ export async function postTalk(dealId: string, input: { from: 'staff' | TalkPart
   if (input.from === 'staff' && input.send) {
     if (input.channel !== 'email') return { error: 'メールで送るときは、手段をメールにしてください' }
     if (!process.env.RESEND_API_KEY || !process.env.RFQ_MAIL_FROM) return { error: 'メール送信の設定がありません。管理者に連絡してください。' }
+    const outgoing=outgoingText(input.party,body)
+    if(outgoing.error)return {error:outgoing.error}
     const issuerName = await defaultIssuerName()
     let to: string, text: string
     if (input.party === 'client') {
@@ -109,7 +111,7 @@ export async function postTalk(dealId: string, input: { from: 'staff' | TalkPart
       const factory = (await dealFactories(supabase, dealId)).find(f => f.id === input.factoryId)
       if (!factory) return { error: '送り先の工場を選んでください' }
       if (!factory.email) return { error: `${factory.name} のメールアドレスが未登録です。工場の画面で登録してください。` }
-      const cn = body.replace(TRANSLATION, '').trim()
+      const cn = outgoing.text
       if (!cn) return { error: '本文を入力してください' }
       to = factory.email
       subject = subject || `[BAO] ${deal.data[0].deal_code || ''}`

@@ -2,7 +2,7 @@ import {expect,test,type Page} from '@playwright/test'
 import {createClient} from '@supabase/supabase-js'
 import {createHash,randomUUID as uuid} from 'node:crypto'
 import {checkedTarget} from '../../scripts/local-supabase-target.cjs'
-import {localRole} from './local-session'
+import {localRole,watchRendering} from './local-session'
 
 const {url}=checkedTarget(process.env)
 if(!/^bao-check-[a-f0-9]{12}$/.test(process.env.BAO_TEST_PROJECT||'')||
@@ -44,6 +44,7 @@ const inputs=[
 const choices=[['side','印刷面'],['winding','巻き方向'],['tape','プライステープ等の位置']] as const
 
 test('スマホからロールフィルムを登録し、図面と数量候補を巻・kgの仕様案別に保存する',async({page,context},testInfo)=>{
+  const verifyRender=watchRendering(page)
   test.setTimeout(180000)
   await context.route('**/*',r=>['127.0.0.1','localhost'].includes(new URL(r.request().url()).hostname)?r.continue():r.abort())
   await page.setViewportSize({width:390,height:844})
@@ -116,7 +117,7 @@ test('スマホからロールフィルムを登録し、図面と数量候補�
   await checkInputs(original)
   await width(page)
   await roll.evaluate(element=>element.scrollIntoView({block:'start'}))
-  await page.screenshot({path:testInfo.outputPath('film-mobile.png'),animations:'disabled'})
+  await page.screenshot({caret:'initial',path:testInfo.outputPath('film-mobile.png'),animations:'disabled'})
   await next('数量・配送')
   await next('検査・備考')
   await expect(editor.getByRole('alert')).toContainText('見積数量の単位を選んでください')
@@ -171,7 +172,7 @@ test('スマホからロールフィルムを登録し、図面と数量候補�
   await button('やめる').click()
 
   // No file from the host. This synthetic PNG verifies binding to this variant and revision only.
-  const file=await page.screenshot({type:'png',clip:{x:0,y:0,width:32,height:32},animations:'disabled'})
+  const file=await page.screenshot({caret:'initial',type:'png',clip:{x:0,y:0,width:32,height:32},animations:'disabled'})
   const sha256=createHash('sha256').update(file).digest('hex')
   await list.getByLabel(/図面ファイル.*A1/).setInputFiles({name:'film-A1.png',mimeType:'image/png',buffer:file})
   await list.getByRole('button',{name:'図面を登録',exact:true}).click()
@@ -274,5 +275,6 @@ test('スマホからロールフィルムを登録し、図面と数量候補�
   await expect(compare).toBeVisible()
   await compare.evaluate(element=>element.scrollIntoView({block:'start'}))
   await width(page)
-  await page.screenshot({path:testInfo.outputPath('film-desktop.png'),animations:'disabled'})
+  await page.screenshot({caret:'initial',path:testInfo.outputPath('film-desktop.png'),animations:'disabled'})
+  verifyRender()
 })
