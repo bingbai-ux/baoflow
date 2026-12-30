@@ -1,0 +1,189 @@
+// Run only through measure-phase1-local.mjs --isolated --mixed-load.
+// Real local login, HTML through Next, explicit warehouse grants and internal
+// writes. This is not a browser paint or a performance test of an external API.
+import assert from 'node:assert/strict'
+import {randomUUID} from 'node:crypto'
+import {setTimeout as wait} from 'node:timers/promises'
+import {checkedTarget} from './local-supabase-target.cjs'
+
+const delay = async ms => { if(ms>0)await wait(ms) }
+const pad = n => String(n).padStart(2,'0')
+const kinds=['sales','client','factory','client','carrier','client','warehouse','client','client','client']
+const paths={client:'/portal?tab=deals',factory:'/factory',carrier:'/logistics/shipments',warehouse:'/logistics'}
+const sample=(xs,percentiles)=>xs.length?percentiles(xs):null
+
+// Check server-rendered content and serialized client props. Never record raw
+// responses, headers, auth data, identifiers or rows in the measurement log.
+function validate(text,user){
+  const {role,company,display,expected}=user
+  const seen=re=>[...new Set(text.match(re)||[])].sort()
+  const checks=[]
+  if(!text.includes('</html>')||text.includes('data-dgst')||text.includes('role="alert"'))checks.push('render')
+  if(role!=='sales' && /INTERNAL-|MIXED-ACTION-|staff_client_finance_summary|factory_unit_price_usd/.test(text))
+    checks.push('staffOnly')
+  const cases=seen(/PAPER-\d{3}\b/g)
+  if(cases.some(code=>!expected.includes(code)))checks.push('foreignCase')
+  if(cases.length<expected.length)checks.push('missingCase')
+  const inventory=seen(/STOCK-PROBE-\d{2}\b/g)
+  const factories=seen(/MAKER-PROBE-\d{2}\b/g)
+  if(inventory.some(item=>!['client','warehouse'].includes(role)||item!==`STOCK-PROBE-${company}`))
+    checks.push('foreignStock')
+  if(factories.some(label=>role!=='factory'||label!==`MAKER-PROBE-${company}`))checks.push('foreignFactory')
+  if(['warehouse','client'].includes(role)&&inventory.length!==1)checks.push('missingStock')
+  if(role==='factory'&&factories.length!==1)checks.push('missingFactory')
+  if(role==='carrier'&&(!text.includes('担当便の配送・検査')||!text.includes('対象の発送計画はありません')))checks.push('carrier')
+  if(['client','factory','warehouse'].includes(role)){
+    const labels=seen(/MIXED-VIEWER-\d{4}\b/g)
+    if(labels.some(label=>label!==display))checks.push('wrongIdentity')
+    if(!labels.length)checks.push('missingIdentity')
+  }
+  return checks
+}
+
+export async function measureMixed({env,origin,actor,cookie,cases,sql,ok,events,report,percentiles,smoke}){
+  if(checkedTarget(env).url!=='http://127.0.0.1:56081'||origin!=='http://127.0.0.1:3200'||
+    !/^bao-check-[0-9a-f]{12}$/.test(env.BAO_TEST_PROJECT))throw Error('Disposable local stack required')
+  const count=smoke?100:1000
+  const companies=[...new Set(cases.map(d=>d.client_id))]
+  assert.equal(companies.length,20)
+  for(const id of companies)assert.match(id,/^[0-9a-f-]{36}$/)
+  const warehouse=randomUUID(),carrier=randomUUID()
+  const makers=companies.map(()=>randomUUID())
+  const stock=companies.map((id,i)=>`('${id}','STOCK-PROBE-${pad(i)}')`)
+  const factories=makers.map((id,i)=>`('${id}','MAKER-PROBE-${pad(i)}',true)`)
+  sql(`begin;
+    insert into public.logistics_partners(id,partner_kind,company_name)
+      values('${warehouse}','warehouse','Local warehouse'),('${carrier}','shipping','Local carrier');
+    insert into public.inventory_items(client_id,item_name) values ${stock.join(',')};
+    insert into public.factories(id,factory_name,basic_info_completed) values ${factories.join(',')};
+    commit;`)
+  const admin=await actor('admin')
+  const users=[],ids=new Set()
+  const through=sql("select (now() at time zone 'Asia/Tokyo')::date+1")
+  const start=performance.now()
+  let nextLogin=0
+  for(let i=0;i<count;i++){
+    // Same limit as the dedicated session test. No login retries or bypass.
+    if(i>=100)await delay(nextLogin-performance.now())
+    nextLogin=performance.now()+1650
+    const role=kinds[i%10],group=Math.floor(i/10)
+    const idx=(group+i%10)%companies.length
+    const display='MIXED-VIEWER-'+String(i).padStart(4,'0')
+    const binding=role==='client'?{client_id:companies[idx]}:role==='factory'?{factory_id:makers[idx]}:
+      role==='carrier'?{logistics_partner_id:carrier}:role==='warehouse'?{logistics_partner_id:warehouse}:{}
+    const account=await actor(['carrier','warehouse'].includes(role)?'logistics':role,{...binding,display_name:display})
+    if(ids.has(account.id)||!account.session.expires_at)throw Error('Invalid local identity')
+    ids.add(account.id)
+    if(role==='warehouse'){
+      const request=randomUUID()
+      const permission=await ok(admin.client.rpc('phase1_warehouse_access',{p_request:request,p_input:{
+        decision:'allow',operatorId:account.id,operator:[display,account.session.user.email],
+        partnerId:warehouse,partner:'Local warehouse',clientId:companies[idx],client:'試験カフェ '+pad(idx+1),
+        previous:null,through,confirmed:true,reason:'Isolated synthetic warehouse assignment',
+      }}))
+      if(permission!==request)throw Error('Local assignment mismatch')
+    }
+    const rows=role==='sales'?cases:role==='client'?cases.filter(x=>x.client_id===companies[idx]):[]
+    const path=role==='sales'?(group%2?'/':'/deals'):paths[role]
+    users.push({account,role,display,path,company:pad(idx),expected:rows.map(d=>d.deal_code)})
+    if(users.length%100===0)report('mixedSetup',{actors:users.length,elapsed:Math.round((performance.now()-start)/1000)})
+  }
+  if(users.some(x=>x.account.session.expires_at<Date.now()/1000+600))throw Error('Local session lifetime too short')
+  report('mixedPlan',{users:users.length,staff:count/10,clients:count*6/10,factory:count/10,warehouse:count/10,
+    carrier:count/10,companies:20,ordersForCarrier:0,stock:20,paceMs:40,peakIsUnpaced:true})
+
+  const counters=()=>JSON.parse(sql(`select json_build_object('reads',blks_read,'hits',blks_hit,
+    'deadlocks',deadlocks,'tmp',temp_bytes,'connections',numbackends) from pg_stat_database where datname=current_database()`))
+  const failures=[]
+  let writes=0
+  async function stage(kind,size,pace){
+    const before=counters(),offset=events.length
+    const times=[],headers=[],sizes=[],saves=[],errors={},checks={},byRole={}
+    let active=0,peak=0,confirmed=0
+    const add=(map,key)=>{map[key]=(map[key]||0)+1}
+    // The real app handles GETs; during the sustained run independently
+    // authenticated staff also add a private task and submit the same id
+    // twice. They must produce one original and one replay, in either order.
+    async function change(user,i){
+      const deal=cases[(i/10)%cases.length].id,request=randomUUID()
+      const command={p_deal_id:deal,p_request_id:request,p_input:{
+        kind:'add',subject:'deal',subjectId:deal,party:'us',ownerId:user.account.id,
+        action:'MIXED-ACTION-'+request,importance:'review',dueAt:new Date(Date.now()+86400000).toISOString(),dependsOn:null,
+      }}
+      const t=performance.now()
+      const result=await Promise.all([1,2].map(()=>ok(user.account.client.rpc('phase1_handoff_apply',command))))
+      if(!result.every(row=>row?.ok===true)||result.filter(r=>r.replayed===true).length!==1||
+        result.filter(r=>r.replayed===false).length!==1)throw Error('Duplicate acceptance')
+      saves.push(performance.now()-t)
+      confirmed++
+    }
+    let stopped=false
+    const start=performance.now()
+    await Promise.all(Array.from({length:size},async(_,i)=>{
+      const u=users[i%users.length]
+      await delay(start+pace*i-performance.now())
+      if(stopped)return
+      active++
+      peak=Math.max(peak,active)
+      const sent=performance.now()
+      // Never expose session cookies to another origin, including redirects.
+      const fetchHTML=async()=>{
+        const response=await fetch(origin+u.path,{redirect:'manual',signal:AbortSignal.timeout(20000),
+          headers:{cookie:'sb-127-auth-token='+cookie(u.account.session).value}})
+        headers.push(performance.now()-sent)
+        const html=await response.text()
+        const elapsed=performance.now()-sent
+        times.push(elapsed)
+        ;(byRole[u.role]??=[]).push(elapsed)
+        if(response.status!==200){add(errors,String(response.status));return}
+        sizes.push(Buffer.byteLength(html)/1024)
+        for(const key of validate(html,u)){
+          add(checks,key)
+          if(/^(foreign|wrong|staffOnly)/.test(key))stopped=true
+        }
+      }
+      try{
+        const work=[fetchHTML()]
+        if(kind==='sustained'&&u.role==='sales')work.push(change(u,i))
+        const done=await Promise.allSettled(work)
+        if(done[0].status==='rejected')add(errors,done[0].reason?.name==='TimeoutError'?'timeout':'transport')
+        if(done[1]?.status==='rejected')add(errors,'write')
+      }finally{active--}
+    }))
+    const duration=performance.now()-start,after=counters()
+    const calls=events.slice(offset)
+    const restErrors=calls.filter(e=>!e.status||e.status>=400)
+    const breakdown={}
+    for(const e of restErrors)add(breakdown,e.category+'_'+e.status)
+    const stats=Object.fromEntries(Object.entries(byRole).map(([k,v])=>[k,percentiles(v)]))
+    const verdict=Object.keys(errors).length||Object.keys(checks).length||restErrors.length||
+      times.length!==size||active!==0||after.deadlocks!==before.deadlocks||stopped
+    report('mixedStage',{kind,size,peak,pace,wallMs:Math.round(duration),actors:Math.min(size,users.length),
+      html:sample(times,percentiles),headers:sample(headers,percentiles),kb:sample(sizes,percentiles),
+      completedWrites:confirmed,savePair:sample(saves,percentiles),checks,errors})
+    report('mixedRole',{kind,size,...stats})
+    report('mixedDb',{kind,size,calls:calls.length,failed:breakdown,ms:sample(calls.map(e=>e.ms),percentiles),
+      reads:after.reads-before.reads,hits:after.hits-before.hits,temp:after.tmp-before.tmp,connections:after.connections,
+      deadlocks:after.deadlocks-before.deadlocks})
+    if(confirmed){
+      writes+=confirmed
+      const ledger=sql(`select count(*),count(distinct action),count(distinct id) from bao_handoffs.tasks
+        where action like 'MIXED-ACTION-%'`)
+      if(ledger!==[writes,writes,writes].join('|'))throw Error('Internal write count mismatch')
+    }
+    if(verdict)failures.push({kind,size})
+    if(stopped||Object.keys(checks).length||errors.write)throw Error('Local role, content or save check failed; stopping')
+    return !verdict
+  }
+  // Stop growth on an error; assess recovery with the same signed-in cohort.
+  const sizes=smoke?[10,100]:[10,100,500,1000]
+  if(await stage('warmup',10,200)){
+    for(const size of sizes)if(!await stage('paced',size,40))break
+    if(!failures.length)await stage('sustained',count*2,40)
+    if(!failures.length)for(const size of sizes)if(!await stage('burst',size,0))break
+    if(!failures.length)await stage('repeat',count,0)
+  }
+  await stage('recovery',10,0)
+  report('mixedDone',{writes,failures})
+  assert.equal(failures.length,0,'Mixed role load failed')
+}

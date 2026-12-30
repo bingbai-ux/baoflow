@@ -167,7 +167,7 @@ async function benchmark({page,cohort,events,round,report,full}){
   return byKind
 }
 
-export async function measureBrowser({env,staff,buyer,actor,rounds,report,percentiles}){
+export async function measureBrowser({env,staff,buyer,actor,rounds,report,percentiles,mixed}){
   const {url}=checkedTarget(env)
   if(url!=='http://127.0.0.1:56081'||env.NEXT_PUBLIC_APP_URL!==origin||existsSync('.next'))throw Error('Clean isolated build required')
   const pidEnv={...env,NODE_OPTIONS:'--require='+JSON.stringify(resolve('scripts/measure-phase1-observe.cjs'))}
@@ -187,6 +187,11 @@ export async function measureBrowser({env,staff,buyer,actor,rounds,report,percen
       if(!ready)await delay(100)
     }
     assert.ok(ready)
+    if(mixed){
+      const {measureMixed}=await import('./measure-phase1-mixed.mjs')
+      await measureMixed({...mixed,env,actor,origin,cookie,events,report,percentiles,smoke:rounds===2})
+      return
+    }
     browser=await chromium.launch({channel:'chrome',headless:true,args:[
       '--disable-background-networking','--disable-component-update','--disable-sync',
       '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1',
