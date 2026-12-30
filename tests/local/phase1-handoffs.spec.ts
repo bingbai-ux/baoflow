@@ -24,9 +24,10 @@ test('handoffs · date version, identity, partial retry, parallel work and custo
   await context.route('**/*', route => ['localhost','127.0.0.1'].includes(new URL(route.request().url()).hostname)
     ? route.continue() : route.abort())
   const company = uuid(), foreign = uuid(), deal = uuid(), other = uuid(), product = uuid()
+  const clientLabel='カフェあおぞら（検証用）'
   const sessions = new Map<string,Session>()
   await checked(admin.from('clients').insert([
-    {id:company,company_name:'カフェあおぞら（検証用）'}, {id:foreign,company_name:'Synthetic unrelated customer'},
+    {id:company,company_name:clientLabel}, {id:foreign,company_name:'Synthetic unrelated customer'},
   ]))
   async function account(name: string, role: string, clientId: string | null) {
     const email = `dates-${name}-${uuid()}@example.test`, password = uuid() + uuid()
@@ -46,7 +47,8 @@ test('handoffs · date version, identity, partial retry, parallel work and custo
   const wrongRole = await account('unassigned','logistics',null)
   const ownerId = sessions.get('sales')!.user.id
   await checked(admin.from('deals').insert([deal,other].map((id,i) => ({
-    id,deal_code:'ETA-'+id.slice(0,8),deal_name:i?'Synthetic unrelated':'テイクアウト用 紙カップ 12oz',client_id:i ? foreign : company,
+    id,deal_code:'ETA-'+id.slice(0,8),deal_name:i?'別会社の案件（検証用）':'テイクアウト用 紙カップ 12oz',client_id:i ? foreign : company,
+    client_name_text:i?null:clientLabel,
     sales_user_id:ownerId,desired_delivery_date:day(8),waiting_on:'us',
   }))))
   await checked(admin.from('deal_products').insert({id:product,deal_id:deal,product_no:1,description:'Synthetic cup'}))
@@ -370,19 +372,39 @@ test('handoffs · date version, identity, partial retry, parallel work and custo
   // but must no longer place the case in the overdue queue.
   const promised=uuid(),unagreed=uuid(),prefix='CAL-'+promised.slice(0,7)
   await checked(admin.from('deals').insert([promised,unagreed].map((id,index)=>({
-    id,deal_code:prefix+'-'+index,deal_name:index?'希望日を超過':'合意日を優先',
+    id,deal_code:prefix+'-'+index,deal_name:index?'持ち帰り用 サンドイッチ袋':'焼き菓子用 ロールフィルム',client_name_text:clientLabel,
     client_id:company,sales_user_id:ownerId,desired_delivery_date:day(-1),waiting_on:'us',
   }))))
   const proposing=uuid()
   await checked(apply(sales,{...proposal,dateId:null,day:day(5),nextAt:after(1)},proposing,promised))
   await checked(apply(customer,{...decision,dateId:proposing,day:day(5)},uuid(),promised))
   await page.goto('/?scope=late&q='+prefix)
-  await expect(matrix.locator('#case-'+unagreed)).toHaveText(/希望日を超過/)
+  await expect(matrix.locator('#case-'+unagreed)).toHaveText(/持ち帰り用 サンドイッチ袋/)
   await expect(matrix.locator('#case-'+promised)).toHaveCount(0)
   await page.goto('/?scope=soon&q='+prefix)
-  await expect(matrix.locator('#case-'+promised)).toHaveText(/合意日を優先/)
+  await expect(matrix.locator('#case-'+promised)).toHaveText(/焼き菓子用 ロールフィルム/)
   await expect(matrix.locator('#case-'+unagreed)).toHaveCount(0)
   await expect(matrix.locator('[data-col=desired]').last()).toContainText('合意 '+day(5).slice(5).replace('-','/'))
+  // Reopen the active task with just one keyboard activation on the operator's home.
+  // The case list and the detail must agree on who acts next, including after a transfer.
+  const filter='?q='+encodeURIComponent(clientLabel)
+  await page.setViewportSize({width:1440,height:900})
+  await page.goto('/'+filter)
+  await expect(matrix.locator('.case-matrix-row')).toHaveCount(3)
+  await expect(row).toContainText('工場')
+  await expect(row).toContainText('カートンに表示する個数を確認する')
+  await expect(row).not.toContainText('INTERNAL-')
+  await page.screenshot({caret:'initial',animations:'disabled',path:testInfo.outputPath('staff-home.png')})
+  await matrix.locator('#case-'+deal).press('Enter')
+  await expect(page.locator('.case-focus .case-owner')).toHaveText('いまの担当　工場')
+  await expect(page.locator('.case-focus')).toContainText('カートンに表示する個数を確認する')
+  await page.getByRole('link',{name:'← 今日の仕事に戻る'}).press('Enter')
+  await expect(matrix.locator('#case-'+deal)).toBeVisible()
+  expect(new URL(page.url()).searchParams.get('q')).toBe(clientLabel)
+  await page.goto('/deals'+filter)
+  await expect(matrix.locator('.case-customer-group').filter({hasText:clientLabel})).toHaveCount(1)
+  await expect(matrix.locator('.case-matrix-row')).toHaveCount(3)
+  await page.screenshot({caret:'initial',animations:'disabled',path:testInfo.outputPath('staff-cases.png')})
   // Stale tabs must not write old terms to another customer even if the new one has no saved terms.
   await checked(admin.from('deals').update({client_id:company}).eq('id',other))
   await checked(apply(sales,terms,uuid(),other))
