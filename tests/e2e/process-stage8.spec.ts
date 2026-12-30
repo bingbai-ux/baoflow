@@ -151,9 +151,10 @@ test('別画面で箱数が変わったら発送完了と通知を止める。�
     await expect(number).toBeDisabled()
   }finally{
     unlock()
-    await page.unroute(scripts)
   }
   await expect(number).toBeEnabled()
+  await page.waitForLoadState('load')
+  await page.unroute(scripts)
   await expect(panel(page)).toHaveAttribute('aria-busy','false')
   await number.fill('TEST-PACKAGE-40')
   await finish.click()
