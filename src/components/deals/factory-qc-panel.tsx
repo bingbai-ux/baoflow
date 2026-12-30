@@ -3,6 +3,7 @@
 /* eslint-disable @next/next/no-img-element */
 import { useState, useTransition } from 'react'
 import Link from 'next/link'
+import { visibleQc } from '@/lib/factory-workflow/qc-snapshot'
 import { qcProgress } from '@/lib/factory-workflow/next-action'
 import { useFactoryMessage, useFactoryText } from '@/lib/hooks/use-factory-text'
 import {useRouter} from 'next/navigation'
@@ -12,11 +13,14 @@ import {registerFactoryQcUpload,factoryQcCommand} from '@/lib/actions/factory-qc
 import {qcKindNames,validQcBytes,type QcContext,type QcKind} from '@/lib/factory-workflow/qc-types'
 import type {FactoryWorkflowContext} from '@/lib/factory-workflow/types'
 
-export function FactoryQcPanel({ workflow: w, qc }: {workflow: FactoryWorkflowContext; qc: QcContext}) {
+export function FactoryQcPanel({ workflow: w, qc: server }: {workflow: FactoryWorkflowContext; qc: QcContext}) {
   const router = useRouter()
   const staff = w.actor_role === 'staff'
   const t = useFactoryText()
   const request = useWorkflowRequest(`factory-qc:${w.order.id}`, 'factory_qc', w.order.id)
+  const [saved, setSaved] = useState<{ order: string; qc: QcContext } | null>(null)
+  const [readFailed, setReadFailed] = useState<string | null>(null)
+  const qc = visibleQc(w.order.id, server, saved)
   const { latest, review, approved, reserved, next } = qcProgress(w, qc)
   const labels = {
     overall_photo: t(qcKindNames.overall_photo, '产品整体照片'),
@@ -39,7 +43,7 @@ export function FactoryQcPanel({ workflow: w, qc }: {workflow: FactoryWorkflowCo
   const [rejectionScope, setRejectionScope] = useState<'all' | 'new_quantity'>('all')
   const [decision, setDecision] = useState<'approved' | 'rejected'>('approved')
   const selectedMissing = kinds.filter(kind => !qc.assets.some(a => selected.includes(a.id) && a.kind === kind))
-  const blocked = busy || refreshing || !request.ready || !!request.recovered || w.order.status !== 'ordered'
+  const blocked = readFailed === w.order.id || busy || refreshing || !request.ready || !!request.recovered || w.order.status !== 'ordered'
   const canSubmit = !staff && w.order.status === 'ordered' && (!latest || review?.decision === 'rejected' ||
     (review?.decision === 'approved' && latest.quantity < w.order.quantity))
   const canReview = staff && latest && !review && w.order.status === 'ordered'
@@ -58,6 +62,16 @@ export function FactoryQcPanel({ workflow: w, qc }: {workflow: FactoryWorkflowCo
     check: t('出荷条件を確認できません。営業に確認してください。', '无法确认发货条件，请联系 BAO。'),
   }[next]
 
+  function confirm(snapshot: QcContext | null | undefined) {
+    if (!snapshot) {
+      setReadFailed(w.order.id)
+      return false
+    }
+    request.complete()
+    setSaved({order:w.order.id, qc:snapshot})
+    return true
+  }
+
   async function save(operation: 'submit_qc' | 'review_qc', input: Record<string, unknown>) {
     if (blocked) return
     setBusy(true)
@@ -74,7 +88,7 @@ export function FactoryQcPanel({ workflow: w, qc }: {workflow: FactoryWorkflowCo
             : '无法确认是否已保存。请核对照片、视频、数量、日期和最新版本。')
         return
       }
-      request.complete()
+      if (!confirm(r.snapshot)) return
       if (operation === 'submit_qc') setSuccess('完工証跡を提出しました。', '已提交完工资料。')
       else setSuccess('BAOのQC判断を記録しました。')
       setChecked(false)
@@ -117,7 +131,7 @@ export function FactoryQcPanel({ workflow: w, qc }: {workflow: FactoryWorkflowCo
         setError(result.error, '未能核对文件。请确认文件格式及订单，使用同一文件重试。')
         return
       }
-      request.complete()
+      if (!confirm(result.snapshot)) return
       setFile(null)
       setSuccess('証跡を保存しました。', '资料已保存。')
       startRefresh(() => router.refresh())
@@ -159,6 +173,13 @@ export function FactoryQcPanel({ workflow: w, qc }: {workflow: FactoryWorkflowCo
         </article>
       ))}
     </div>
+  )
+
+  if (readFailed === w.order.id) return (
+    <section className="factory-flow" role="alert">
+      <p>{t('保存済みです。最新のQC履歴を取得できません。再送せず、履歴を読み直してください。', '已保存，但未能读取最新质检记录。请刷新确认，不要重复提交。')}</p>
+      <button type="button" onClick={() => window.location.reload()}>{t('履歴を読み直す', '刷新记录')}</button>
+    </section>
   )
 
   return (

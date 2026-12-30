@@ -1,5 +1,6 @@
 import { strict as assert } from 'node:assert'
 import test from 'node:test'
+import { confirmedQc, visibleQc } from '../src/lib/factory-workflow/qc-snapshot'
 import { factoryProgress, qcProgress } from '../src/lib/factory-workflow/next-action'
 import type { FactoryWorkflowContext } from '../src/lib/factory-workflow/types'
 import type { QcContext } from '../src/lib/factory-workflow/qc-types'
@@ -105,4 +106,24 @@ test('40個の承認後に100個版を提出しても、審査中・修正中に
   q.reviews.push({submission_id:'second',decision:'rejected',rejection_scope:'new_quantity',note:''})
   assert.equal(qcProgress(c,q).next,'revise')
   assert.equal(qcProgress(c,q).approved,40)
+})
+
+test('工場の提出とBAOの判断は読戻した同じ記録で確認。遅れた表示で再提出を促さない', () => {
+  const before = {...accepted(), submissions:[], reviews:[], approved_quantity:0}
+  const submitted = {...accepted(), reviews:[], approved_quantity:0}
+  const judged = accepted()
+  judged.reviews[0].id = 'review'
+  assert.equal(confirmedQc(before,{submission_id:'first'}), null)
+  assert.equal(confirmedQc(null,{submission_id:'first'}), null)
+  assert.equal(confirmedQc(submitted,{submission_id:'first'}), submitted)
+  assert.equal(confirmedQc(judged,{review_id:'review',decision:'rejected'}), null)
+  assert.equal(confirmedQc(judged,{review_id:'review',decision:'approved'}), judged)
+  assert.equal(confirmedQc(judged,{asset_id:'invalid'}), null)
+  const committed = {order:'po',qc:submitted}
+  assert.equal(visibleQc('po',before,committed), submitted)
+  assert.equal(visibleQc('po',judged,committed), judged)
+  assert.equal(visibleQc('po',submitted,{order:'po',qc:judged}), judged)
+  assert.equal(visibleQc('other',before,committed), before)
+  const paid = {...judged,ship_ready:true}
+  assert.equal(visibleQc('po',paid,{order:'po',qc:judged}), paid)
 })

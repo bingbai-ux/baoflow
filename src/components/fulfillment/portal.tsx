@@ -46,7 +46,7 @@ export function LabelUpload({ order, onComplete }: { order: Order; onComplete: (
           throw Error('Upload failed')
         }
         const applied=await registerFactoryQcUpload(id,order.id,'packing_photo',path,hash)
-        if (applied.error || !applied.result) throw Error('Not verified')
+        if (applied.error || !applied.result || !applied.snapshot) throw Error('Not verified')
         pending.current=null
         onComplete()
       } catch {
