@@ -262,4 +262,15 @@ test('案件の取得が遅い時だけ読込状況を知らせ、ホームと�
     await expect(status).toHaveCount(0)
     await expect(page.locator('.case-matrix-row:not(.case-matrix-head)')).toHaveCount(1)
   }
+  for (const [path, table, caption, target] of [
+    [deal, 'deals', '案件の進み具合と記録', '#case-step-work'],
+    ['/deals/new', 'clients', '取引先と登録項目', 'main h1'],
+  ]) {
+    await request.post(fixture + '/__slowRead', { data: { table } })
+    await page.goto(path, { waitUntil: 'commit' })
+    const status = page.getByRole('status').filter({ hasText: caption + 'を読み込んでいます' })
+    await expect(status).toBeVisible()
+    await expect(page.locator(target).first()).toBeVisible()
+    await expect(status).toHaveCount(0)
+  }
 })

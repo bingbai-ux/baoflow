@@ -1,5 +1,6 @@
 import {loadHandoffSummaries} from '@/lib/handoffs/load'
 import {financeNextAction,type FinanceEvidence} from '@/lib/deals/finance-next-action'
+import { presentWorkspace } from '@/components/shell/present-workspace'
 import { createClient } from '@/lib/supabase/server'
 import { redirect, notFound } from 'next/navigation'
 import Link from 'next/link'
@@ -33,7 +34,11 @@ interface Props {
   params: Promise<{ id: string }>
 }
 
-export default async function DealDetailPage({ params }: Props) {
+export default function DealDetailPage(props: Props) {
+  return presentWorkspace(content(props))
+}
+
+async function content({ params }: Props) {
   const { id } = await params
   const supabase = await createClient()
 

@@ -1,6 +1,7 @@
 'use client'
 
 import Link from 'next/link'
+import { WorkspacePending } from '@/components/shell/workspace-loading'
 import { useSearchParams, useRouter } from 'next/navigation'
 import { Fragment, useEffect, useState, useTransition, type CSSProperties, type ReactNode } from 'react'
 import { Truck, Warehouse, ArrowUpRight, CheckCheck, CircleAlert, Clock3, Inbox, Layers, PanelRight, Plus, Search, UserRoundCheck } from 'lucide-react'
@@ -172,7 +173,7 @@ export function CaseList({ rows, handoffs, handoffError, asOf, selfId, today, ho
             {r.reason && r.reason!==r.nextOwner && !r.complete && <em>{r.reason}</em>}
             {r.open>1 && <small>ほか{r.open-1}件</small>}
           </span>
-          <strong>{caption}</strong>
+          <strong>{caption}</strong><WorkspacePending />
         </Link>
       }
       case 'reply': {
@@ -216,7 +217,7 @@ export function CaseList({ rows, handoffs, handoffError, asOf, selfId, today, ho
     <div className="case-title">
       <h1>{title}</h1>
       {home && <time dateTime={today}>{new Date(today + 'T00:00:00+09:00').toLocaleDateString('ja-JP',{timeZone:'Asia/Tokyo',month:'long',day:'numeric',weekday:'short'})}</time>}
-      <Link className="work-primary" href="/deals/new"><Plus size={16}/><span>新規プロジェクトをつくる</span><span className="compact-new">新規案件</span></Link>
+      <Link className="work-primary" href="/deals/new"><Plus size={16}/><span>新規プロジェクトをつくる</span><span className="compact-new">新規案件</span><WorkspacePending /></Link>
     </div>
     <p className="case-start">{scope === 'risk' ? '到着見込み、回答期限、次の更新予定を確認する案件です。概要で根拠を確認できます。'
       : home ? '担当と納期を確認し、「次の対応」から作業を始めます。' : '案件名で詳細を開けます。概要では、次の担当と到着日の根拠を確認できます。'}</p>
@@ -286,7 +287,7 @@ export function CaseList({ rows, handoffs, handoffError, asOf, selfId, today, ho
             <div role="cell" data-col="case">
               <Link prefetch={false} id={'case-' + r.id} href={href(r)} onClick={()=>remember(r.id)}
                 title={name+' ・ '+(r.client_name_text || '取引先未設定')+' ・ '+r.deal_code} aria-label={name}>
-                <span>{r.deal_name || '案件名未設定'}</span>
+                <span>{r.deal_name || '案件名未設定'}</span><WorkspacePending />
                 <small>{!columns.includes('products') && <b>{r.productCount}点</b>}
                   {!grouped && !columns.includes('client') && <>{r.client_name_text || '取引先未設定'} ・ </>}
                   {r.brand_text && !columns.includes('client') && <>{r.brand_text} ・ </>}{r.deal_code}

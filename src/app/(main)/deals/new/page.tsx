@@ -1,3 +1,4 @@
+import { presentWorkspace } from '@/components/shell/present-workspace'
 import { createClient } from '@/lib/supabase/server'
 import { redirect } from 'next/navigation'
 import Link from 'next/link'
@@ -10,7 +11,11 @@ interface Props {
   searchParams: Promise<{ client?: string }>
 }
 
-export default async function NewProjectPage({ searchParams }: Props) {
+export default function NewProjectPage(props: Props) {
+  return presentWorkspace(content(props))
+}
+
+async function content({ searchParams }: Props) {
   const params = await searchParams
   const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
