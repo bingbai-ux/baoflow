@@ -210,7 +210,7 @@ export async function measureMixed({env,origin,actor,cookie,cases,sql,ok,events,
     const breakdown={}
     for(const e of restErrors)add(breakdown,e.category+'_'+e.status)
     const stats=Object.fromEntries(Object.entries(byRole).map(([k,v])=>[k,percentiles(v)]))
-    const transportFailed=Object.values(end.transport).some(row=>row.failed>0)
+    const transportFailed=(end.replicas??[end]).some(worker=>Object.values(worker.transport).some(row=>row.failed>0))
     const verdict=transportFailed||Object.keys(errors).length||Object.keys(checks).length||restErrors.length||
       times.length!==size||active!==0||after.deadlocks!==before.deadlocks||stopped
     report('mixedStage',{kind,size,peak,pace,wallMs:Math.round(duration),actors:Math.min(size,users.length),
