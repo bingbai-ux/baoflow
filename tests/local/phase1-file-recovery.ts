@@ -3,7 +3,7 @@ import {spawnSync} from 'node:child_process'
 import {createHash} from 'node:crypto'
 import {readFileSync,realpathSync} from 'node:fs'
 import {join,basename} from 'node:path'
-import {checkedTarget} from '../../scripts/local-supabase-target.cjs'
+import {checkedTarget,testEngine} from '../../scripts/local-supabase-target.cjs'
 
 // Mail and staff attachments pin both the bytes and the exact object generation.
 // Re-uploading even the right bytes creates a different generation. Exercise
@@ -41,10 +41,12 @@ export async function recoverFixture(bucket:'bao-work-files'|'bao-case-files',pa
   const original=await start.body()
   expect(original).toEqual(expected)
   expect(await foreignDenied()).toBe(true)
+  const {context,socket}=testEngine(process.env)
+  expect(process.env.DOCKER_CONTEXT).toBe(context)
   const docker=(args:string[],input?:Buffer)=>{
-    const r=spawnSync('docker',['--context','colima',...args],{
+    const r=spawnSync('docker',['--context',context,...args],{
       input,encoding:'utf8',timeout:10000,
-      env:{NODE_ENV:'test',PATH:process.env.PATH,HOME:process.env.HOME,DOCKER_CONTEXT:'colima'},
+      env:{NODE_ENV:'test',PATH:process.env.PATH,HOME:process.env.HOME,DOCKER_CONTEXT:context},
     })
     if(r.status!==0){
       // Never include arbitrary subprocess messages or paths in diagnostics.
@@ -54,7 +56,7 @@ export async function recoverFixture(bucket:'bao-work-files'|'bao-case-files',pa
     }
     return r.stdout.trim()
   }
-  expect(docker(['context','inspect','colima','--format','{{.Endpoints.docker.Host}}'])).toMatch(/^unix:\/\//)
+  expect(docker(['context','inspect',context,'--format','{{.Endpoints.docker.Host}}'])).toBe(socket)
   const locked=(service:string)=>{
     const name='supabase_'+service+'_'+project
     const info=(field:string)=>docker(['inspect','--format',field,name])

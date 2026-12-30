@@ -17,4 +17,17 @@ function checkedTarget(env) {
   }
   return target
 }
-module.exports = { localTarget, checkedTarget }
+// A dedicated disposable VM lets load tests run without competing with
+// other local projects. Never accept a user-supplied endpoint or context.
+function testEngine(env) {
+  const mode = env.BAO_TEST_STACK
+  if (mode !== undefined && mode !== 'isolated') throw Error('Unknown synthetic test stack')
+  if (typeof env.HOME !== 'string' || !env.HOME.startsWith('/') || /[\r\n]/.test(env.HOME)) {
+    throw Error('Local home directory required')
+  }
+  const isolated = mode === 'isolated'
+  const context = isolated ? 'colima-bao-phase1' : 'colima'
+  const socket = 'unix://' + env.HOME + '/.colima/' + (isolated ? 'bao-phase1' : 'default') + '/docker.sock'
+  return { context, socket }
+}
+module.exports = { localTarget, checkedTarget, testEngine }

@@ -23,7 +23,7 @@ try {
   assert.equal(realpathSync(docker('inspect','--format','{{index .Config.Labels "com.supabase.cli.workdir"}}',db)),workdir)
   assert.equal(docker('inspect','--format','{{index .Config.Labels "com.supabase.cli.project"}}',db),project)
   assert.equal(docker('port',db,'5432/tcp'),'127.0.0.1:56082')
-  const exec=['--context','colima','exec','-i',db]
+  const exec=['--context',testEnv.DOCKER_CONTEXT,'exec','-i',db]
   const brief=err=>String(err).split(/\n/).filter(s=>/ERROR|error:|FATAL/i.test(s)).map(s=>s.replace(/[A-Za-z0-9_+=-]{32,}/g,'[omitted]').slice(0,170)).slice(0,2).join(' ')
   function sql(database,input,force=false){
     const r=spawnSync('docker',[...exec,'psql','-X','-qAt','-v','ON_ERROR_STOP=1','-v','VERBOSITY=terse','-U','postgres','-d',database],

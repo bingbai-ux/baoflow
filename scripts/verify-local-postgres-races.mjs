@@ -1,18 +1,18 @@
 // One fresh local stack for each run. No caller-supplied projects or endpoints.
-import { startSandbox } from './local-supabase-stack.mjs'
+import { startSandbox, testEnv } from './local-supabase-stack.mjs'
 import { inspectStack } from './run-local-supabase-e2e.mjs'
 import { realpathSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import assert from 'node:assert/strict'
 if(process.argv.length!==2)throw Error('No project arguments allowed for this disposable run')
-const docker='/opt/homebrew/bin/docker', context='colima'
+const docker='/opt/homebrew/bin/docker', context=testEnv.DOCKER_CONTEXT
 let container
 const warehouse=randomUUID(),grant=randomUUID(),revocation=randomUUID()
 const runId=randomUUID(), app=`bao-race-${runId.slice(0,8)}`
 const id=Object.fromEntries(['admin','sales','clientUser','logistics','factoryUser','factoryOtherUser','client','otherClient','factory','otherFactory','deal','product','variant','q1','q2','stock1','stock2','stock3','otherStock','r1','r2','r3','receive','receiveLine'].map(k=>[k,randomUUID()]))
-const dockerRun=args=>new Promise(resolve=>{const p=spawn(docker,['--context',context,...args],{stdio:['pipe','pipe','pipe']});let stdout='',stderr='';p.stdout.on('data',b=>stdout+=b);p.stderr.on('data',b=>stderr+=b);p.on('error',e=>resolve({code:-1,stdout,stderr:e.message}));p.on('close',code=>resolve({code,stdout,stderr}));p.stdin.end()})
-function raw(sql){return new Promise(resolve=>{const p=spawn(docker,['--context',context,'exec','-i',container,'psql','-X','-qAt','-v','ON_ERROR_STOP=1','-U','postgres','-d','postgres'],{stdio:['pipe','pipe','pipe']});let stdout='',stderr='';p.stdout.on('data',b=>stdout+=b);p.stderr.on('data',b=>stderr+=b);p.on('error',e=>resolve({code:-1,stdout,stderr:e.message}));p.on('close',code=>resolve({code,stdout,stderr}));p.stdin.end(sql)})}
+const dockerRun=args=>new Promise(resolve=>{const p=spawn(docker,['--context',context,...args],{stdio:['pipe','pipe','pipe'],env:testEnv});let stdout='',stderr='';p.stdout.on('data',b=>stdout+=b);p.stderr.on('data',b=>stderr+=b);p.on('error',e=>resolve({code:-1,stdout,stderr:e.message}));p.on('close',code=>resolve({code,stdout,stderr}));p.stdin.end()})
+function raw(sql){return new Promise(resolve=>{const p=spawn(docker,['--context',context,'exec','-i',container,'psql','-X','-qAt','-v','ON_ERROR_STOP=1','-U','postgres','-d','postgres'],{stdio:['pipe','pipe','pipe'],env:testEnv});let stdout='',stderr='';p.stdout.on('data',b=>stdout+=b);p.stderr.on('data',b=>stderr+=b);p.on('error',e=>resolve({code:-1,stdout,stderr:e.message}));p.on('close',code=>resolve({code,stdout,stderr}));p.stdin.end(sql)})}
 async function sql(text){const r=await raw(text);assert.equal(r.code,0,r.stderr);return r.stdout.trim()}
 function auth(user,role='authenticated'){return `set local role ${role};select set_config('request.jwt.claim.sub','${user||''}',true);select set_config('request.jwt.claims','${JSON.stringify(user?{sub:user,role}:{role})}',true);`}
 const tx=(user,text,hold=0,name=app,role='authenticated')=>raw(`begin;set local application_name='${name}';set local statement_timeout='8s';${auth(user,role)}${text};${hold?`select pg_sleep(${hold});`:''}commit;`)

@@ -5,8 +5,11 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpa
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-export const testEnv = { DOCKER_CONTEXT: 'colima', NEXT_TELEMETRY_DISABLED: '1', SUPABASE_TELEMETRY_DISABLED: '1' }
-for (const key of ['HOME', 'USER', 'PATH', 'TMPDIR', 'LANG', 'LC_ALL', 'TZ', 'SHELL']) {
+import { testEngine } from './local-supabase-target.cjs'
+
+const { context, socket } = testEngine(process.env)
+export const testEnv = { DOCKER_CONTEXT: context, NEXT_TELEMETRY_DISABLED: '1', SUPABASE_TELEMETRY_DISABLED: '1' }
+for (const key of ['BAO_TEST_STACK', 'HOME', 'USER', 'PATH', 'TMPDIR', 'LANG', 'LC_ALL', 'TZ', 'SHELL']) {
   if (process.env[key]) testEnv[key] = process.env[key]
 }
 const offline = {
@@ -16,15 +19,15 @@ const offline = {
 }
 function capture(exe, args) {
   try {
-    return execFileSync(exe, args, { env: offline, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+    return execFileSync(exe, args, { env: exe === 'supabase' ? { ...offline, DOCKER_HOST: socket } : offline, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
   } catch {
     throw Error(`Local ${exe} ${args[0]} failed. Check the dedicated test stack and installed tools.`)
   }
 }
-export const docker = (...args) => capture('docker', ['--context', 'colima', ...args])
+export const docker = (...args) => capture('docker', ['--context', context, ...args])
 export const supabase = (...args) => capture('supabase', args)
 export function checkDocker() {
-  if (!docker('context', 'inspect', 'colima', '--format', '{{.Endpoints.docker.Host}}').startsWith('unix:///')) {
+  if (docker('context', 'inspect', context, '--format', '{{.Endpoints.docker.Host}}') !== socket) {
     throw Error('Local Docker only')
   }
 }

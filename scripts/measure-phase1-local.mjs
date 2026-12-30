@@ -47,7 +47,7 @@ try{
   const admin=db(status.SERVICE_ROLE_KEY)
   const firstClient=randomUUID()
   function sql(body){
-    const r=spawnSync('docker',['--context','colima','exec','-i','supabase_db_'+project,
+    const r=spawnSync('docker',['--context',testEnv.DOCKER_CONTEXT,'exec','-i','supabase_db_'+project,
       'psql','-XqAt','-v','ON_ERROR_STOP=1','-U','postgres','-d','postgres'],
       {input:body,encoding:'utf8',env:testEnv,timeout:45000})
     if(r.status!==0){
