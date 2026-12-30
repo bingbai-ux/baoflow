@@ -1,6 +1,6 @@
 // Local-only PostgREST/Auth fixture. Contains synthetic data and accepts no external URLs.
 import http from 'node:http'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {tsImport} from 'tsx/esm/api'
 const {calculatePricingRevision}=await tsImport('../../src/lib/calc/pricing-revision.ts',import.meta.url)
 export const IDs={user:'11111111-1111-4111-8111-111111111111',client:'22222222-2222-4222-8222-222222222222',deal:'33333333-3333-4333-8333-333333333333',product:'44444444-4444-4444-8444-444444444444',variant:'55555555-5555-4555-8555-555555555555',quote:'66666666-6666-4666-8666-666666666666'}
@@ -91,7 +91,7 @@ const server=http.createServer(async(req,res)=>{
  if(url.pathname.startsWith('/storage/v1/object/')){db.storage_objects ||= [];const path=decodeURIComponent(url.pathname.slice('/storage/v1/object/'.length));if(req.method==='POST'){db.storage_objects.push(path);send({Key:path,Id:randomUUID()})}else if(req.method==='DELETE'){const gone=(input.prefixes||[]).map(x=>path+'/'+x);db.storage_objects=db.storage_objects.filter(x=>!gone.includes(x));send(gone.map(name=>({name})))}else if(req.method==='GET'&&path.startsWith('catalog-imports/')){/* カタログ置き場の代役: 置かれたファイルの中身の代わりに、PDF なら23ページの見本、画像なら小さな見本を返す */if(!db.storage_objects.includes(path)){send({error:'not found'},404)}else{res.setHeader('content-type',path.endsWith('.pdf')?'application/pdf':'image/jpeg');res.end(path.endsWith('.pdf')?samplePdf:Buffer.from('/9j/4AAQSkZJRg==','base64'))}}else send({})
   return}
  const rpc=url.pathname.split('/').pop()
- const table=({
+ let table=({
   phase1_save_deal_shipment:'save_deal_shipment',phase1_save_product:'save_project_product_v1',phase1_read_confirmation:'customer_confirmation_by_token',
   phase1_customer_request:input.p_basis?'staff_confirm_customer_confirmation':'create_customer_confirmation',
   phase1_preview_rfq:'preview_rfq_v2',phase1_create_rfq:'create_rfq_v2',phase1_rfq_context:'ext_rfq_context',
@@ -100,6 +100,32 @@ const server=http.createServer(async(req,res)=>{
  if(req.method==='GET' && slowRead===table){slowRead=null;await new Promise(resolve=>setTimeout(resolve,1600))}
  if(failure===table||failure===rpc){failure=null;send({code:'XX000',message:'Local simulated database failure'},500);return}
  if(url.pathname.includes('/rpc/')){
+  if(['phase1_document_review','phase1_issue_reviewed_document','phase1_decide_reviewed_document'].includes(rpc)){
+   const deny=message=>send({code:'P0001',message},400)
+   if(!['sales','admin'].includes(db.profiles[0]?.role))return deny('営業・管理者だけが操作できます')
+   const d=db.deals.find(r=>r.id===input.p_deal_id)
+   const kind=input.p_kind
+   if(!d||!['offer','agreement','receipt'].includes(kind))return deny('案件と書類を確認してください')
+   const collection={offer:'price_offers',agreement:'order_agreements',receipt:'deal_receipts'}[kind]
+   const prior=db[collection].filter(r=>r.deal_id===d.id).sort((a,b)=>(b.round||b.seq)-(a.round||a.seq))[0]
+   if(rpc==='phase1_decide_reviewed_document'){
+    if(prior?.status!=='sent'||prior.id!==input.p_document_id)return deny('対象の書類が変わりました。再読み込みして履歴を確認してください')
+    table={offer:'staff_decide_price_offer',agreement:'staff_decide_order_agreement',receipt:'staff_decide_deal_receipt'}[kind]
+   }else{
+    if(prior?.status==='sent')return deny('すでに回答待ちです。再読み込みして発行履歴を確認してください')
+    const rows=db.deal_quotes.filter(q=>q.deal_id===d.id&&q.quantity>0 && (kind==='offer'?
+       q.status!=='rejected'&&q.selling_price_jpy>0&&q.total_billing_jpy>0:q.status==='approved'))
+    const amounts=Object.fromEntries(rows.map(q=>[q.id,[q.quantity,q.selling_price_jpy,q.total_billing_jpy]]))
+    const target=db.client_contacts.filter(c=>c.client_id===d.client_id&&(!d.contact_id||c.id===d.contact_id))
+      .sort((a,b)=>Number(!!b.is_primary)-Number(!!a.is_primary))[0]
+    const total=kind==='agreement'?Math.ceil(rows.reduce((sum,q)=>sum+Number(q.total_billing_jpy),0)*1.1-1e-9):null
+    const reviewKey=createHash('sha256').update(JSON.stringify([d.id,kind,input.p_input,rows,prior,target])).digest('hex')
+    if(rpc==='phase1_document_review')return send({latestId:prior?.id??null,reviewKey,amounts,total,contactName:target?.name,contactEmail:target?.email})
+    if(input.p_review_key!==reviewKey)return deny('宛先・発行内容・履歴が変わりました。再読み込みして確認してください')
+    table={offer:'create_price_offer',agreement:'create_order_agreement',receipt:'create_deal_receipt'}[kind]
+    input={...input.p_input,p_deal_id:d.id}
+   }
+  }
   if(table==='phase1_talk_status')return send([])
   if(table==='phase1_page_actor'){
     const {id,role,display_name,email,factory_id}=db.profiles[0]

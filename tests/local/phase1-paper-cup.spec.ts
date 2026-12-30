@@ -171,13 +171,48 @@ test('合成紙カップをリードから版の固定、半額前受、工場�
   await ok(price(25.33))
   await enterFreight(page,dealId)
   await image('cup-freight')
-  const offer=await ok(staff.rpc('phase1_create_offer',deal))
+  const reviewInput={...deal,p_kind:'offer',p_input:{p_mail_ready:false}}
+  await blocked(client.rpc('phase1_document_review',reviewInput),/営業/)
+  await blocked(factory.rpc('phase1_document_review',reviewInput),/営業/)
+  const reviewOffer=()=>ok(staff.rpc('phase1_document_review',reviewInput))
+  const issueOffer=(key:string)=>staff.rpc('phase1_issue_reviewed_document',{...reviewInput,p_review_key:key})
+  const firstLook=await reviewOffer()
+  expect(firstLook.contactEmail).toBe(customerMail)
+  expect(firstLook.amounts[quote.id]).toEqual([100,25.33,2533])
+  expect(JSON.stringify(firstLook)).not.toMatch(/factory_|unit_price_usd|bank_info|supply_terms/)
+  await ok(admin.from('client_contacts').update({email:'changed@example.test'}).eq('id',contactId))
+  await blocked(issueOffer(firstLook.reviewKey),/履歴が変わりました/)
+  await ok(admin.from('client_contacts').update({email:customerMail}).eq('id',contactId))
+  await ok(price(25.35))
+  await blocked(issueOffer(firstLook.reviewKey),/履歴が変わりました/)
+  await ok(price(25.33))
+  expect(await ok(staff.from('price_offers').select('id').eq('deal_id',dealId))).toHaveLength(0)
+  const reviewed=await reviewOffer()
+  await blocked(client.rpc('phase1_issue_reviewed_document',{...reviewInput,p_review_key:reviewed.reviewKey}),/営業/)
+  const competing=await Promise.all([issueOffer(reviewed.reviewKey),issueOffer(reviewed.reviewKey)])
+  expect(competing.filter(r=>!r.error)).toHaveLength(1)
+  expect(competing.find(r=>r.error)?.error?.message).toMatch(/回答待ち/)
+  const offer=competing.find(r=>r.data)?.data
+  expect(offer?.id).toBeTruthy()
+  expect(await ok(staff.from('price_offers').select('id,status').eq('deal_id',dealId))).toEqual([{id:offer.id,status:'sent'}])
+  await blocked(factory.rpc('phase1_decide_reviewed_document',{...deal,p_kind:'offer',p_document_id:offer.id,p_decision:'cancel'}),/営業/)
   await ok(external.rpc('decide_price_offer',{p_token:offer.token,p_decision:'approve',p_choices:{[save.productId]:quote.id}}))
   const issued=await ok(staff.rpc('save_issuer_company',{p_payload:issuer}))
   const contractArgs={...deal,p_issue_date:date(),p_due_date:date(30),p_issuer_id:issued.id}
   await blocked(staff.rpc('phase1_create_agreement',contractArgs),/支払条件/)
-  const contract=await ok(staff.rpc('phase1_issue_contract',{...contractArgs,p_mode:'half_prepaid',p_balance:'after_delivery',
-    p_scope:'指定納品先までの送料を含む',p_schedule:'校正承認後に製造、納期を双方で合意'}))
+  const invoiceInput={...deal,p_kind:'agreement',p_input:{p_issue_date:contractArgs.p_issue_date,
+    p_due_date:contractArgs.p_due_date,p_issuer_id:issued.id,p_mode:'half_prepaid',p_balance:'after_delivery',
+    p_scope:'指定納品先までの送料を含む',p_schedule:'校正承認後に製造、納期を双方で合意',p_mail_ready:false}}
+  const currentInvoice=await ok(staff.rpc('phase1_document_review',invoiceInput))
+  expect(currentInvoice.total).toBe(2787)
+  const issueInvoice=(p_input=invoiceInput.p_input)=>staff.rpc('phase1_issue_reviewed_document',{
+    ...invoiceInput,p_input,p_review_key:currentInvoice.reviewKey})
+  await blocked(issueInvoice({...invoiceInput.p_input,p_mode:'postpaid'}),/履歴が変わりました/)
+  const issuedInvoices=await Promise.all([issueInvoice(),issueInvoice()])
+  expect(issuedInvoices.filter(r=>!r.error)).toHaveLength(1)
+  expect(issuedInvoices.find(r=>r.error)?.error?.message).toMatch(/回答待ち/)
+  const contract=issuedInvoices.find(r=>r.data)?.data
+  expect(contract?.id).toBeTruthy()
   expect(contract.snapshot).toMatchObject({subtotal_jpy:2533,tax_jpy:254,total_jpy:2787,payment_conditions:{upfront_jpy:'1394'}})
   await ok(external.rpc('agree_order_agreement',{p_token:contract.token}))
   const packet=async(type:string)=>{

@@ -324,6 +324,10 @@ try {
     console.log('PASS restored original/revised deadlines, unresolved, unmeasured, zero, negative variance and work history')
 
     privacy(target)
+    const originalRecords=history(target)
+    sql(target,'begin;\n'+read('tests/fixtures/phase1-reissued.sql')+'\nrollback;')
+    assert.equal(history(target),originalRecords,'The reissue test must leave restored records untouched')
+    console.log('PASS restored offers, invoices and receipts reject substitute documents, mail mode changes and stale replies')
     sql(target,'begin;\n'+after+'\ncommit;')
     assert.equal(sql(target,"select count(*) from public.order_agreements where status='agreed'"),'1')
     assert.equal(history('postgres'),includingNewStock)

@@ -1,5 +1,7 @@
 'use client'
 
+import {useDocumentDialog} from './use-document-dialog'
+
 // 再設計 工程5: 請求書を発行して送る → 顧客の承認で契約成立。
 
 import { copyLink } from '@/lib/process/copy-link'
@@ -39,12 +41,12 @@ export function InvoicePanel({ dealId, lines, taxRate, agreements, issuers, toda
   const [issuerId, setIssuerId] = useState(() => issuers.find(i => i.isDefault)?.id || '')
   const issuer = issuers.find(i => i.id === issuerId) || null
   const issuerGaps = issuer ? issuer.missing : []
-  const [ask, setAsk] = useState<'issue' | 'agree' | 'cancel' | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [link, setLink] = useState<string | null>(null)
 
   const agreed = agreements.find(a => a.status === 'agreed') || null
   const open = agreements.find(a => a.status === 'sent') || null
+  const {ask,setAsk,reviewKey,reviewError,reviewNote,linkOnly,documentId}=useDocumentDialog<'issue' | 'agree' | 'cancel'>(dealId,open?.id)
   const shown = agreed || open
   const rows: InvoiceDraftLine[] = shown ? shown.snapshot.lines.map(l => ({
     name: l.name, quantity: l.quantity, quantityUnit: priceUnit(l), variantName: l.variant_label,
@@ -88,13 +90,13 @@ export function InvoicePanel({ dealId, lines, taxRate, agreements, issuers, toda
   const notes=shown?contractNotes(shown.snapshot):termsPreview?contractNotes(termsPreview):[]
   const canIssue = checks.every(i => i.done)
   const issue = () => { setAsk(null); setError(null); startTransition(async () => {
-    const r = await issueOrderInvoice(dealId, issueDate, dueDate, issuerId, typed?terms:undefined)
+    const r = await issueOrderInvoice(dealId, issueDate, dueDate, issuerId, reviewKey, typed?terms:undefined)
     setLink(r.link); setError(r.error)
     if (r.sent) toast(`${r.to} へ請求書を送りました`)
     router.refresh()
   }) }
   const decide = (decision: 'agree' | 'cancel') => { setAsk(null); setError(null); startTransition(async () => {
-    const r = await recordAgreementDecision(dealId, decision)
+    const r = await recordAgreementDecision(dealId, documentId, decision)
     if (r.error) { setError(r.error); return }
     setLink(null)
     toast(decision === 'agree' ? '契約成立として記録しました' : '請求書を取り消しました'); router.refresh()
@@ -163,7 +165,11 @@ export function InvoicePanel({ dealId, lines, taxRate, agreements, issuers, toda
             <label className="text-[11px] text-[#84787D]">発行元<br /><select id="invoice-issuer" value={issuerId} onChange={e => setIssuerId(e.target.value)} className={dateInput + ' max-w-[240px]'}>{!issuer && <option value="">選んでください</option>}{issuers.map(i => <option key={i.id} value={i.id}>{i.name}</option>)}</select></label>
             <label className="text-[11px] text-[#84787D]">発行日<br /><input id="invoice-date" type="date" value={issueDate} onChange={e => setIssueDate(e.target.value)} className={dateInput} /></label>
             <label className="text-[11px] text-[#84787D]">振込期限<br /><input id="invoice-due" type="date" value={dueDate} min={issueDate} onChange={e => setDueDate(e.target.value)} className={dateInput} /></label>
-            <button type="button" disabled={pending || !canIssue} className={canIssue ? main : ghost} onClick={() => setAsk('issue')}>請求書を発行して送る</button>
+            <button type="button" disabled={pending || !canIssue} className={canIssue ? main : ghost} onClick={() => setAsk('issue',{
+                kind:'agreement',latestId:agreements[0]?.id??null,issueDate,dueDate,issuerId,
+                terms:typed?terms:undefined,total:total??null,
+                lines:lines.map(l=>({quantity:l.quantity,unit:l.unitJpy,net:l.netJpy}))
+              })}>請求書を発行して送る</button>
           </>}
         </div>
       )}
@@ -184,9 +190,11 @@ export function InvoicePanel({ dealId, lines, taxRate, agreements, issuers, toda
             <p className="text-[15px] font-bold">{{ issue: '請求書を発行して送りますか？', agree: '顧客の承認が取れましたか？', cancel: '請求書を取り消しますか？' }[ask]}</p>
             <p className="mt-1 text-[12.5px] text-[#84787D] tabular-nums">{{ issue: `${issuer?.name || ''} ・ 合計 ${yen(total)} ・ 振込期限 ${jpDate(dueDate)}`, agree: '契約成立として履歴に残ります。', cancel: '送ったリンクは使えなくなります。' }[ask]}</p>
             {ask==='issue'&&notes.map(n=><p className="text-sm [overflow-wrap:anywhere]" key={n}>{n}</p>)}
+            {reviewNote && <p role="status" className="ux-callout [overflow-wrap:anywhere]">{reviewNote}</p>}
+            {reviewError && <p role="alert" className="ux-callout">{reviewError}</p>}
             <div className="ux-actions">
               <button type="button" className={ghost} onClick={() => setAsk(null)}>やめる</button>
-              {ask === 'issue' && <button type="button" className={dark} disabled={!canIssue} onClick={issue}>発行して送る</button>}
+              {ask === 'issue' && <button type="button" className={dark} disabled={!canIssue || !reviewKey} onClick={issue}>{linkOnly?'リンクを発行する':'発行して送る'}</button>}
               {ask === 'agree' && <button type="button" className={dark} disabled={cannotAgree} onClick={() => decide('agree')}>記録する</button>}
               {ask === 'cancel' && <button type="button" className={danger} onClick={() => decide('cancel')}>取り消す</button>}
             </div>

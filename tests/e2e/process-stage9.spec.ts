@@ -22,7 +22,7 @@ const localOnly = (context: import('@playwright/test').BrowserContext) => contex
 async function customerPage(browser: Browser, width = 1280) { const context = await browser.newContext({ viewport: { width, height: 844 } }); await localOnly(context); return { context, page: await context.newPage() } }
 async function ask(page: Page) {
   await panel(page).getByRole('button', { name: '到着を記録して確認を依頼' }).click()
-  await page.getByRole('dialog', { name: '到着を記録して確認を依頼' }).getByRole('button', { name: '依頼する' }).click()
+  await page.getByRole('dialog', { name: '到着を記録して確認を依頼' }).getByRole('button', { name: 'リンクを発行する', exact: true }).click()
   await expect(panel(page).getByRole('alert')).toContainText('メール送信の設定がありません') // テスト環境は送信設定なし → リンクを手渡しできる
   const link = await panel(page).getByRole('link', { name: /external\/receipt/ }).getAttribute('href')
   expect(link).toMatch(/^http:\/\/127\.0\.0\.1:3100\/external\/receipt\/[0-9a-f]{64}$/)

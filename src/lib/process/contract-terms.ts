@@ -27,3 +27,13 @@ export function contractNotes(s:AgreedTerms){
     '発注前 '+Number(c.upfront_jpy).toLocaleString('ja-JP')+'円 ／ 出荷前の累計 '+Number(c.shipment_required_jpy).toLocaleString('ja-JP')+'円'+(c.mode==='half_prepaid'?'（前払額の1円未満は切り上げ）':''),
     '送料　'+(s.freight_scope||'未記載'),'納期　'+(s.schedule||'未記載')]
 }
+
+/** Invoice review and issue must use the exact same normalised values. */
+export function agreementInput(issueDate:string,dueDate:string,issuerId:string,terms?:ContractTerms) {
+  const common={p_issue_date:issueDate,p_due_date:dueDate,p_issuer_id:issuerId}
+  if (!terms) return common
+  const rule=terms.choice && Object.hasOwn(conditions,terms.choice) ? conditions[terms.choice] : null
+  if (!rule || typeof terms.freight!=='string' || typeof terms.schedule!=='string' ||
+    !terms.freight.trim() || !terms.schedule.trim()) return null
+  return {...common,p_mode:rule.mode,p_balance:rule.balance,p_scope:terms.freight.trim(),p_schedule:terms.schedule.trim()}
+}

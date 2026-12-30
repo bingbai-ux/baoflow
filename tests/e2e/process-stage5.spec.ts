@@ -24,7 +24,7 @@ async function customerPage(browser: Browser, width = 1280) { // ログインし
 async function open(page: Page) { await page.goto(`/deals/${deal}?step=8`); await page.waitForLoadState('networkidle') }
 async function issue(page: Page) {
   await panel(page).getByRole('button', { name: '請求書を発行して送る' }).click()
-  await page.getByRole('dialog', { name: '請求書を発行して送る' }).getByRole('button', { name: '発行して送る' }).click()
+  await page.getByRole('dialog', { name: '請求書を発行して送る' }).getByRole('button', { name: 'リンクを発行する', exact: true }).click()
   await expect(panel(page).getByRole('alert')).toContainText('メール送信の設定がありません') // テスト環境は送信設定なし → リンクを手渡しできる
   const link = await panel(page).getByRole('link', { name: /external\/invoice/ }).getAttribute('href')
   expect(link).toMatch(/^http:\/\/127\.0\.0\.1:3100\/external\/invoice\/[0-9a-f]{64}$/)

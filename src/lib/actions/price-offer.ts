@@ -51,16 +51,20 @@ export async function saveOfferPrices(dealId: string, input: { exchangeRate: num
 }
 
 /** お見積をつくり、PDFを付けたメールを送る。メールの設定や宛先が無いときは送らず、ページのリンクだけ返す。 */
-export async function sendPriceOffer(dealId: string): Promise<{ link: string | null; sent: boolean; to: string | null; error: string | null }> {
+export async function sendPriceOffer(dealId: string, reviewKey: string): Promise<{ link: string | null; sent: boolean; to: string | null; error: string | null }> {
   if (!UUID.test(dealId || '')) return { link: null, sent: false, to: null, error: '案件が見つかりません' }
   const supabase = await createClient()
   const accessError = await requireSalesAccess(supabase)
   if (accessError) return { link: null, sent: false, to: null, error: accessError }
-  const { data, error } = await supabase.rpc('phase1_create_offer', { p_deal_id: dealId })
-  if (error || !data?.success) return { link: null, sent: false, to: null, error: error?.message || 'お見積をつくれませんでした' }
-  revalidatePath(`/deals/${dealId}`); revalidatePath('/deals')
   const origin = (process.env.NEXT_PUBLIC_APP_URL || '').replace(/\/$/, '')
   if (!/^https?:\/\//.test(origin)) return { link: null, sent: false, to: null, error: '公開URL（NEXT_PUBLIC_APP_URL）が未設定のため、お見積ページのリンクをつくれません。管理者に連絡してください。' }
+  if(!/^[a-f0-9]{64}$/.test(reviewKey||''))return {link:null,sent:false,to:null,error:'発行前に宛先と内容を確認してください'}
+  const { data, error } = await supabase.rpc('phase1_issue_reviewed_document', {
+    p_deal_id:dealId,p_kind:'offer',p_review_key:reviewKey,
+    p_input:{p_mail_ready:!!(process.env.RESEND_API_KEY&&process.env.RFQ_MAIL_FROM)},
+  })
+  if (error || !data?.success) return { link: null, sent: false, to: null, error: error?.message || 'お見積をつくれませんでした' }
+  revalidatePath(`/deals/${dealId}`); revalidatePath('/deals')
   const link = `${origin}/external/offer/${data.token}`
   const to = data.contactEmail as string | null
   const from = process.env.RFQ_MAIL_FROM
@@ -91,12 +95,13 @@ export async function sendPriceOffer(dealId: string): Promise<{ link: string | n
 }
 
 /** 電話などで返事をもらったとき（承認 / 差し戻し）や、提示を取り消すときに営業が記録する。 */
-export async function recordOfferDecision(dealId: string, decision: 'approve' | 'return' | 'cancel', choices: Record<string, string> = {}, comment = ''): Promise<{ error: string | null }> {
+export async function recordOfferDecision(dealId: string, documentId: string, decision: 'approve' | 'return' | 'cancel', choices: Record<string, string> = {}, comment = ''): Promise<{ error: string | null }> {
   if (!UUID.test(dealId || '')) return { error: '案件が見つかりません' }
   const supabase = await createClient()
   const accessError = await requireSalesAccess(supabase)
   if (accessError) return { error: accessError }
-  const { data, error } = await supabase.rpc('staff_decide_price_offer', { p_deal_id: dealId, p_decision: decision, p_choices: choices, p_comment: comment || null })
+  if(!UUID.test(documentId||''))return {error:'対象の書類を再読み込みして確認してください'}
+  const { data, error } = await supabase.rpc('phase1_decide_reviewed_document', { p_deal_id: dealId, p_kind:'offer', p_document_id:documentId, p_decision: decision, p_choices: choices, p_comment: comment || null })
   if (error || !data?.success) return { error: error?.message || '記録できませんでした' }
   revalidatePath(`/deals/${dealId}`); revalidatePath('/deals')
   return { error: null }

@@ -1,5 +1,7 @@
 'use client'
 
+import {useDocumentDialog} from './use-document-dialog'
+
 // 再設計 工程4: 原価 → 提示単価（原価率と相互に計算）→ お見積を送る → 承認 / 差し戻し。全ての回を残す。
 
 import { copyLink } from '@/lib/process/copy-link'
@@ -128,11 +130,11 @@ export function PriceOfferPanel({ dealId, products, lines, offers, extras, defau
   }, [editing])
   const [error, setError] = useState<string | null>(null)
   const [link, setLink] = useState<string | null>(null)
-  const [ask, setAsk] = useState<'send' | 'approve' | 'return' | 'cancel' | null>(null)
   const [choices, setChoices] = useState<Record<string, string>>({})
   const [comment, setComment] = useState('')
 
   const open = offers.find(o => o.status === 'sent') || null
+  const {ask,setAsk,reviewKey,reviewError,reviewNote,linkOnly,documentId}=useDocumentDialog<'send' | 'approve' | 'return' | 'cancel'>(dealId,open?.id)
   const approved = offers.find(o => o.status === 'approved') || null
   const lastReturned = !open && !approved && offers.find(o => o.status !== 'cancelled')?.status === 'returned' ? offers.find(o => o.status === 'returned')! : null
   const stale = lines.filter(l => !isCurrent(l))
@@ -273,7 +275,7 @@ export function PriceOfferPanel({ dealId, products, lines, offers, extras, defau
     }, '価格を保存しました')
   }
   const send = () => { setAsk(null); setError(null); startTransition(async () => {
-    const r = await sendPriceOffer(dealId)
+    const r = await sendPriceOffer(dealId,reviewKey)
     setLink(r.link); setError(r.error)
     if (r.sent) toast(`${r.to} へお見積を送りました`)
     router.refresh()
@@ -407,7 +409,10 @@ export function PriceOfferPanel({ dealId, products, lines, offers, extras, defau
             </div>
           </WorkDetails> : <>
             {!review && <button type="button" id="offer-save" disabled={pending || !dirty} className={dirty ? dark : ghost} onClick={save}>価格を保存する</button>}
-            <button type="button" disabled={pending || dirty || !sendable} className={dirty || !sendable ? ghost : main} onClick={() => setAsk('send')}>第{nextRound}回お見積を送る</button>
+            <button type="button" disabled={pending || dirty || !sendable} className={dirty || !sendable ? ghost : main} onClick={() => setAsk('send',{
+                kind:'offer',latestId:offers[0]?.id??null,
+                lines:priced.map(l=>({id:l.quoteId,quantity:l.quantity,unit:l.sellJpy,net:l.netJpy}))
+              })}>第{nextRound}回お見積を送る</button>
           </>}
         </div>
       )}
@@ -453,7 +458,7 @@ export function PriceOfferPanel({ dealId, products, lines, offers, extras, defau
           closeLabel="確認画面を閉じる" close={() => setAsk(null)}>
           <div className="ux-prompt">
             <p className="text-[15px] font-bold">{{ send: `第${nextRound}回お見積を送りますか？`, approve: '顧客の承認が取れましたか？', return: '顧客から変更の要望がありましたか？', cancel: '提示を取り消しますか？' }[ask]}</p>
-            {ask === 'send' && <p className="mt-1 text-[12.5px] text-[#84787D]">お見積書PDFとページのリンクを送ります。</p>}
+            {ask === 'send' && reviewKey && !linkOnly && <p className="mt-1 text-[12.5px] text-[#84787D]">お見積書PDFとページのリンクを送ります。</p>}
             {ask === 'cancel' && <p className="mt-1 text-[12.5px] text-[#84787D]">送ったリンクは使えなくなります。</p>}
             {ask === 'approve' && open && open.snapshot.items.map(i => (
               <fieldset key={i.product_id} className="mt-3 min-w-0 [overflow-wrap:anywhere]"><legend className="text-[12.5px] font-bold break-words">{i.name}</legend>
@@ -464,12 +469,14 @@ export function PriceOfferPanel({ dealId, products, lines, offers, extras, defau
             {ask === 'approve' && open && <p aria-live="polite">{approvedTotal == null ? '各商品の仕様・数量と金額を確認してください。' : '合計（税込） ' + yen(approvedTotal)}</p>}
             {ask === 'return' && <label className="mt-3 block text-[11px] text-[#84787D]">要望の内容
               <textarea value={comment} onChange={e => setComment(e.target.value)} rows={3} maxLength={2000} className="mt-1 w-full rounded-[12px] border border-transparent bg-[#EFEFEA] p-3 text-[14px] text-[#351E28] outline-none focus:border-[#351E28]" /></label>}
+            {reviewNote && <p role="status" className="ux-callout [overflow-wrap:anywhere]">{reviewNote}</p>}
+            {reviewError && <p role="alert" className="ux-callout">{reviewError}</p>}
             <div className="ux-actions">
               <button type="button" className={ghost} onClick={() => setAsk(null)}>やめる</button>
-              {ask === 'send' && <button type="button" className={dark} onClick={send}>送る</button>}
-              {ask === 'approve' && <button type="button" className={dark} disabled={!open || staleOffer || approvedTotal == null} onClick={() => run(() => recordOfferDecision(dealId, 'approve', choices), '承認として記録しました')}>記録する</button>}
-              {ask === 'return' && <button type="button" className={dark} disabled={!comment.trim()} onClick={() => run(() => recordOfferDecision(dealId, 'return', {}, comment), '差し戻しとして記録しました')}>記録する</button>}
-              {ask === 'cancel' && <button type="button" className={danger} onClick={() => run(() => recordOfferDecision(dealId, 'cancel'), '提示を取り消しました')}>取り消す</button>}
+              {ask === 'send' && <button type="button" className={dark} disabled={!reviewKey} onClick={send}>{linkOnly?'リンクを発行する':'送る'}</button>}
+              {ask === 'approve' && <button type="button" className={dark} disabled={!open || staleOffer || approvedTotal == null} onClick={() => run(() => recordOfferDecision(dealId, documentId, 'approve', choices), '承認として記録しました')}>記録する</button>}
+              {ask === 'return' && <button type="button" className={dark} disabled={!comment.trim()} onClick={() => run(() => recordOfferDecision(dealId, documentId, 'return', {}, comment), '差し戻しとして記録しました')}>記録する</button>}
+              {ask === 'cancel' && <button type="button" className={danger} onClick={() => run(() => recordOfferDecision(dealId, documentId, 'cancel'), '提示を取り消しました')}>取り消す</button>}
             </div>
           </div>
         </WorkDialog>

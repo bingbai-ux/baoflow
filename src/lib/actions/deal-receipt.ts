@@ -58,18 +58,22 @@ async function mailDeliveryNote(to: string | null, name: string | null, s: Recei
 }
 
 /** 到着を記録し、顧客へ受領の確認を依頼する。メールの設定や宛先が無いときは送らず、確認ページのリンクだけ返す。 */
-export async function requestReceipt(dealId: string, arrivedOn: string): Promise<{ link: string | null; sent: boolean; to: string | null; error: string | null }> {
+export async function requestReceipt(dealId: string, arrivedOn: string, reviewKey: string): Promise<{ link: string | null; sent: boolean; to: string | null; error: string | null }> {
   const fail = (error: string) => ({ link: null, sent: false, to: null, error })
   if (!UUID.test(dealId || '')) return fail('案件が見つかりません')
   if (!DAY.test(arrivedOn || '')) return fail('到着日を選んでください')
   const supabase = await createClient()
   const accessError = await requireSalesAccess(supabase)
   if (accessError) return fail(accessError)
-  const { data, error } = await supabase.rpc('create_deal_receipt', { p_deal_id: dealId, p_arrived_on: arrivedOn })
-  if (error || !data?.success) return fail(error?.message || '記録できませんでした')
-  revalidatePath(`/deals/${dealId}`); revalidatePath('/deals')
   const origin = (process.env.NEXT_PUBLIC_APP_URL || '').replace(/\/$/, '')
   if (!/^https?:\/\//.test(origin)) return fail('公開URL（NEXT_PUBLIC_APP_URL）が未設定のため、確認ページのリンクをつくれません。管理者に連絡してください。')
+  if(!/^[a-f0-9]{64}$/.test(reviewKey||''))return fail('発行前に宛先と内容を確認してください')
+  const { data, error } = await supabase.rpc('phase1_issue_reviewed_document', {
+    p_deal_id:dealId,p_kind:'receipt',p_review_key:reviewKey,
+    p_input:{p_arrived_on:arrivedOn,p_mail_ready:!!(process.env.RESEND_API_KEY&&process.env.RFQ_MAIL_FROM)},
+  })
+  if (error || !data?.success) return fail(error?.message || '記録できませんでした')
+  revalidatePath(`/deals/${dealId}`); revalidatePath('/deals')
   const link = `${origin}/external/receipt/${data.token}`
   const to = data.contactEmail as string | null
   if (!to) return { link, sent: false, to: null, error: '担当者のメールアドレスが未登録です。下のリンクを担当者へ直接お送りください。' }
@@ -86,12 +90,13 @@ export async function requestReceipt(dealId: string, arrivedOn: string): Promise
 }
 
 /** 電話などで受領の連絡をもらったときの記録（納品書を送って完了）と、依頼の取り消し。 */
-export async function recordReceiptDecision(dealId: string, decision: 'received' | 'cancel'): Promise<{ error: string | null; notice: string | null }> {
+export async function recordReceiptDecision(dealId: string, documentId: string, decision: 'received' | 'cancel'): Promise<{ error: string | null; notice: string | null }> {
   if (!UUID.test(dealId || '')) return { error: '案件が見つかりません', notice: null }
   const supabase = await createClient()
   const accessError = await requireSalesAccess(supabase)
   if (accessError) return { error: accessError, notice: null }
-  const { data, error } = await supabase.rpc('staff_decide_deal_receipt', { p_deal_id: dealId, p_decision: decision })
+  if(!UUID.test(documentId||''))return {error:'対象の書類を再読み込みして確認してください',notice:null}
+  const { data, error } = await supabase.rpc('phase1_decide_reviewed_document', { p_deal_id: dealId, p_kind:'receipt', p_document_id:documentId, p_decision: decision })
   if (error || !data?.success) return { error: error?.message || '記録できませんでした', notice: null }
   revalidatePath(`/deals/${dealId}`); revalidatePath('/deals')
   if (decision === 'cancel') return { error: null, notice: null }

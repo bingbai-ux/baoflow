@@ -332,6 +332,18 @@ for(const pendingSpec of [false,true])test(pendingSpec
     return
   }
   await expect(sendPrice).toBeEnabled()
+  await sendPrice.press('Enter')
+  const review=page.getByRole('dialog',{name:'お見積を送る',exact:true})
+  await expect(review.getByRole('status')).toContainText('multi@example.test')
+  await expect(review.getByRole('button',{name:'送る',exact:true})).toBeEnabled()
+  expect(await review.evaluate(el=>el.scrollWidth<=el.clientWidth+1)).toBe(true)
+  await page.screenshot({caret:'initial',path:testInfo.outputPath('offer-confirmation.png')})
+  // A second session edits the selected contact after the operator reviews the address.
+  await checked(admin.from('client_contacts').update({email:'other@example.test'}).eq('id',contact))
+  await review.getByRole('button',{name:'送る',exact:true}).press('Enter')
+  await expect(page.getByText(/宛先・発行内容・履歴が変わりました/)).toBeVisible()
+  expect(await required(sales.from('price_offers').select('id').eq('deal_id',deal))).toEqual([])
+  await checked(admin.from('client_contacts').update({email:'multi@example.test'}).eq('id',contact))
   await page.getByRole('button',{name:'原価・提示価格の確認と編集',exact:true}).click()
   await page.locator('tr').filter({has:page.locator('#offer-unit-'+selected[2].id)}).getByRole('button',{name:/計算根拠/}).press('Enter')
   const reasoning=page.getByRole('dialog',{name:'見積の計算根拠',exact:true})

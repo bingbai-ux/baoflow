@@ -1,7 +1,7 @@
 'use server'
 import { submitReservedMail } from '@/lib/process/mail-transport'
 
-import {conditions, type ContractTerms} from '@/lib/process/contract-terms'
+import {agreementInput, type ContractTerms} from '@/lib/process/contract-terms'
 
 // 再設計 工程5: 請求書の発行（メール + PDF + ログイン不要のページ）→ 顧客の承認 = 契約成立。
 
@@ -40,7 +40,7 @@ export async function listOrderAgreements(dealId: string): Promise<AgreementRow[
 }
 
 /** 請求書をつくり、PDFを付けたメールを送る。メールの設定や宛先が無いときは送らず、ページのリンクだけ返す。 */
-export async function issueOrderInvoice(dealId: string, issueDate: string, dueDate: string, issuerId: string, terms?: ContractTerms): Promise<{ link: string | null; sent: boolean; to: string | null; error: string | null }> {
+export async function issueOrderInvoice(dealId: string, issueDate: string, dueDate: string, issuerId: string, reviewKey: string, terms?: ContractTerms): Promise<{ link: string | null; sent: boolean; to: string | null; error: string | null }> {
   const fail = (error: string) => ({ link: null, sent: false, to: null, error })
   if (!UUID.test(dealId || '')) return fail('案件が見つかりません')
   if (!DAY.test(issueDate || '') || !DAY.test(dueDate || '')) return fail('発行日と振込期限を選んでください')
@@ -48,15 +48,17 @@ export async function issueOrderInvoice(dealId: string, issueDate: string, dueDa
   const supabase = await createClient()
   const accessError = await requireSalesAccess(supabase)
   if (accessError) return fail(accessError)
-  const args={p_deal_id:dealId,p_issue_date:issueDate,p_due_date:dueDate,p_issuer_id:issuerId}
-  const rule=terms?.choice&&Object.hasOwn(conditions,terms.choice)?conditions[terms.choice]:null
-  if(terms&&(!rule||!terms.freight?.trim()||!terms.schedule?.trim()))return fail('支払条件・送料・納期を確認してください')
-  const {data,error}=rule&&terms?await supabase.rpc('phase1_issue_contract',{...args,p_mode:rule.mode,p_balance:rule.balance,
-    p_scope:terms.freight.trim(),p_schedule:terms.schedule.trim()}):await supabase.rpc('phase1_create_agreement',args)
-  if (error || !data?.success) return fail(error?.message || '請求書をつくれませんでした')
-  revalidatePath(`/deals/${dealId}`); revalidatePath('/deals')
+  const input=agreementInput(issueDate,dueDate,issuerId,terms)
+  if(!input)return fail('支払条件・送料・納期を確認してください')
   const origin = (process.env.NEXT_PUBLIC_APP_URL || '').replace(/\/$/, '')
   if (!/^https?:\/\//.test(origin)) return fail('公開URL（NEXT_PUBLIC_APP_URL）が未設定のため、請求書ページのリンクをつくれません。管理者に連絡してください。')
+  if(!/^[a-f0-9]{64}$/.test(reviewKey||''))return fail('発行前に宛先と内容を確認してください')
+  const { data, error } = await supabase.rpc('phase1_issue_reviewed_document', {
+    p_deal_id:dealId,p_kind:'agreement',p_review_key:reviewKey,
+    p_input:{...input,p_mail_ready:!!(process.env.RESEND_API_KEY&&process.env.RFQ_MAIL_FROM)},
+  })
+  if (error || !data?.success) return fail(error?.message || '請求書をつくれませんでした')
+  revalidatePath(`/deals/${dealId}`); revalidatePath('/deals')
   const link = `${origin}/external/invoice/${data.token}`
   const to = data.contactEmail as string | null
   const from = process.env.RFQ_MAIL_FROM
@@ -85,12 +87,13 @@ export async function issueOrderInvoice(dealId: string, issueDate: string, dueDa
 }
 
 /** 電話などで承認をもらったときの記録（契約成立）と、発行の取り消し。 */
-export async function recordAgreementDecision(dealId: string, decision: 'agree' | 'cancel'): Promise<{ error: string | null }> {
+export async function recordAgreementDecision(dealId: string, documentId: string, decision: 'agree' | 'cancel'): Promise<{ error: string | null }> {
   if (!UUID.test(dealId || '')) return { error: '案件が見つかりません' }
   const supabase = await createClient()
   const accessError = await requireSalesAccess(supabase)
   if (accessError) return { error: accessError }
-  const { data, error } = await supabase.rpc('staff_decide_order_agreement', { p_deal_id: dealId, p_decision: decision })
+  if(!UUID.test(documentId||''))return {error:'対象の書類を再読み込みして確認してください'}
+  const { data, error } = await supabase.rpc('phase1_decide_reviewed_document', { p_deal_id: dealId, p_kind:'agreement', p_document_id:documentId, p_decision: decision })
   if (error || !data?.success) return { error: error?.message || '記録できませんでした' }
   revalidatePath(`/deals/${dealId}`); revalidatePath('/deals')
   return { error: null }

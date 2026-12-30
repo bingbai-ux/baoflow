@@ -36,7 +36,7 @@ async function fillPrices(page: Page) {
 }
 async function sendOffer(page: Page, round: number) {
   await panel(page).getByRole('button', { name: `第${round}回お見積を送る` }).click()
-  await page.getByRole('dialog', { name: 'お見積を送る' }).getByRole('button', { name: '送る', exact: true }).click()
+  await page.getByRole('dialog', { name: 'お見積を送る' }).getByRole('button', { name: 'リンクを発行する', exact: true }).click()
   await expect(panel(page).getByRole('alert')).toContainText('メール送信の設定がありません') // テスト環境は送信設定なし → リンクを手渡しできる
   const link = await panel(page).getByRole('link').getAttribute('href')
   expect(link).toMatch(/^http:\/\/127\.0\.0\.1:3100\/external\/offer\/[0-9a-f]{64}$/)

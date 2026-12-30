@@ -22,6 +22,7 @@ function isolated<T>(path: string, mocks: Record<string, unknown> = {}) {
   const inactive = Object.freeze({})
   const imports: Record<string, unknown> = {
     '@/lib/process/contract-terms': contractTerms,
+    './use-document-dialog':{useDocumentDialog:()=>({ask:null})},
     '@/lib/process/supply-terms': supplyTerms,
     '@/lib/actions/inline-edit': inactive, '@/lib/actions/quotes': inactive, './pricing-revision-editor': inactive,
     '@/lib/process/copy-link': inactive, '@/lib/actions/price-offer': inactive, '@/components/ui/work-dialog': inactive,
@@ -169,38 +170,42 @@ test('請求の下書きは不備のある採用行が混ざれば保留。発�
 test('権限・版の拒否時に旧処理への再試行をしない。案内URLと発行引数は保持し、実送信は行わない', async () => {
   const id = '12345678-1234-1234-1234-123456789abc'
   let deny = true, fail = false
-  const calls: Array<[string,Record<string,string>]> = []
+  const key='a'.repeat(64)
+  const calls: Array<[string,Record<string,unknown>]> = []
   const mocks = {
     './deal-access':{requireSalesAccess:()=>deny?'権限なし':null},
     'next/cache':{revalidatePath:()=>{}},
     '@/lib/supabase/server':{createClient:()=>({rpc:(name:string,payload:Record<string,string>)=>{
-      calls.push([name,{...payload}])
+      calls.push([name,structuredClone(payload)])
       return fail ? {error:{message:'旧版'}} : {data:{success:true,token:'synthetic',contactEmail:null}}
     }})},
   }
   const {sendPriceOffer}=isolated<typeof import('../src/lib/actions/price-offer')>('lib/actions/price-offer.ts',mocks)
   const {issueOrderInvoice}=isolated<typeof import('../src/lib/actions/order-agreement')>('lib/actions/order-agreement.ts',mocks)
-  const issue = ()=>issueOrderInvoice(id,'2027-01-01','2027-01-31',id)
-  assert.equal((await sendPriceOffer(id)).error,'権限なし')
+  const issue = ()=>issueOrderInvoice(id,'2027-01-01','2027-01-31',id,key)
+  assert.equal((await sendPriceOffer(id,key)).error,'権限なし')
   assert.equal((await issue()).error,'権限なし')
   assert.equal(calls.length,0)
   deny=false
-  assert.equal((await sendPriceOffer(id)).link,'https://example.invalid/external/offer/synthetic')
+  assert.equal((await sendPriceOffer(id,key)).link,'https://example.invalid/external/offer/synthetic')
   assert.equal((await issue()).link,'https://example.invalid/external/invoice/synthetic')
-  assert.deepEqual(calls,[['phase1_create_offer',{p_deal_id:id}],['phase1_create_agreement',
-    {p_deal_id:id,p_issue_date:'2027-01-01',p_due_date:'2027-01-31',p_issuer_id:id}]])
+  const issueRpc='phase1_issue_reviewed_document',base={p_deal_id:id,p_review_key:key}
+  assert.deepEqual(calls,[[issueRpc,{...base,p_kind:'offer',p_input:{p_mail_ready:false}}],
+    [issueRpc,{...base,p_kind:'agreement',p_input:{p_mail_ready:false,p_issue_date:'2027-01-01',p_due_date:'2027-01-31',p_issuer_id:id}}]])
   fail=true
-  assert.equal((await sendPriceOffer(id)).error,'旧版')
+  assert.equal((await sendPriceOffer(id,key)).error,'旧版')
   assert.equal((await issue()).error,'旧版')
   assert.equal(calls.length,4)
   fail=false
   const terms={choice:'full' as const,freight:'指定配送先まで送料含む',schedule:'顧客と合意した出荷日'}
-  const contract=(form:contractTerms.ContractTerms)=>issueOrderInvoice(id,'2027-01-01','2027-01-31',id,form)
+  const contract=(form:contractTerms.ContractTerms)=>issueOrderInvoice(id,'2027-01-01','2027-01-31',id,key,form)
   for (const missing of ['choice','freight','schedule']) {
     assert.match((await contract({...terms,[missing]:''})).error!,/支払条件・送料・納期/)
   }
   assert.equal(calls.length,4)
   assert.equal((await contract(terms)).link,'https://example.invalid/external/invoice/synthetic')
-  assert.deepEqual(calls[4],['phase1_issue_contract',{p_deal_id:id,p_issue_date:'2027-01-01',p_due_date:'2027-01-31',
-    p_issuer_id:id,p_mode:'full_prepaid',p_balance:'before_shipment',p_scope:terms.freight,p_schedule:terms.schedule}])
+  assert.deepEqual(calls[4],[issueRpc,{...base,p_kind:'agreement',p_input:{p_mail_ready:false,p_issue_date:'2027-01-01',p_due_date:'2027-01-31',
+    p_issuer_id:id,p_mode:'full_prepaid',p_balance:'before_shipment',p_scope:terms.freight,p_schedule:terms.schedule}}])
+  assert.match((await sendPriceOffer(id,'')).error!,/宛先/)
+  assert.equal(calls.length,5)
 })
