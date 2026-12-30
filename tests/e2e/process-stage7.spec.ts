@@ -48,7 +48,7 @@ test('サンプルが必要な案件: 写真を登録 → 顧客へ → 修正�
   await panel(page).getByRole('button', { name: '第1回サンプルを依頼' }).click()
   await expect(round(page, 1)).toContainText(`工場で製作中（完成予定 ${slash(day(7))}）`)
   await expect(round(page, 1).getByRole('button', { name: '工場から受け取った' })).toBeDisabled() // 写真・動画を登録するまで記録できない
-  await panel(page).getByLabel('第1回の写真・動画を選ぶ').setInputFiles([{ name: 'sample-front.jpg', mimeType: 'image/jpeg', buffer: Buffer.from('jpg') }, { name: 'sample.mp4', mimeType: 'video/mp4', buffer: Buffer.from('mp4') }])
+  await panel(page).getByLabel('第1回の写真・動画を選ぶ').setInputFiles([{ name: 'sample-front.jpg', mimeType: 'image/jpeg', buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==','base64') }, { name: 'sample.mp4', mimeType: 'video/mp4', buffer: Buffer.from('mp4') }])
   await expect(round(page, 1).getByRole('list', { name: '第1回の写真・動画' }).getByRole('listitem')).toHaveCount(2)
   await round(page, 1).getByRole('button', { name: '工場から受け取った' }).click()
   await round(page, 1).getByRole('button', { name: '顧客へ渡した' }).click()
@@ -68,12 +68,9 @@ test('サンプルが必要な案件: 写真を登録 → 顧客へ → 修正�
 
   await panel(page).getByLabel('サンプルの完成予定日').fill(day(14))
   await panel(page).getByRole('button', { name: '第2回サンプルを依頼' }).click()
-  await panel(page).getByLabel('第2回の写真・動画を選ぶ').setInputFiles({ name: 'sample2.jpg', mimeType: 'image/jpeg', buffer: Buffer.from('jpg') })
+  await panel(page).getByLabel('第2回の写真・動画を選ぶ').setInputFiles({ name: 'sample2.jpg', mimeType: 'image/jpeg', buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==','base64') })
   await expect(round(page, 2).getByRole('list', { name: '第2回の写真・動画' })).toContainText('sample2.jpg')
-  // アップロードは上の代役ストレージ。表示検査用に1pxの画像だけを返す。
-  await page.route('http://127.0.0.1:55440/storage/v1/object/public/deal-images/**',route=>route.fulfill({
-    contentType:'image/png', body:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==','base64'),
-  }))
+  // 比較資料は登録した1pxの原本を認証付きで読み出す。
   await expect(panel(page).getByRole('paragraph').filter({hasText:'ロゴをもう少し濃く'})).toBeVisible()
   await panel(page).getByRole('button',{name:'前回と今回を比較'}).click()
   const compare=page.getByRole('dialog',{name:'サンプルの比較'})

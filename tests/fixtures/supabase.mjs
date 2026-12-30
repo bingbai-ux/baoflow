@@ -14,7 +14,8 @@ const quote={id:IDs.quote,deal_id:IDs.deal,variant_id:IDs.variant,spec_id:null,q
 const {PDFDocument}=await import('pdf-lib');const samplePdf=Buffer.from(await (async()=>{const d=await PDFDocument.create();for(let i=0;i<23;i++)d.addPage([200,200]);return d.save()})())
 const caseUploads=new Map(),replyPlans=new Map()
 let db;let failure=null;let slowRead=null;let number=1
-function reset(){caseUploads.clear();replyPlans.clear(); db={ai_settings:[{id:true,draft_model:'gpt-6.2-sol',catalog_model:'gpt-6.2-astra'}],profiles:[{...user,display_name:'検証担当',role:'sales'}],clients:[structuredClone(client)],deals:[structuredClone(deal)],deal_products:[structuredClone(product)],deal_product_variants:[structuredClone(variant)],deal_quotes:[structuredClone(quote)],issuer_companies:[{id:'00000000-0000-4000-8000-0000000000e1',name:'株式会社FOOD&COMPANY',postal_code:'150-0001',address:'東京都検証区1-2-3',phone:null,email:null,registration_number:'T0000000000000',bank_name:'検証銀行',branch_name:'本店',account_type:'普通',account_number:'0000001',account_holder:'カ）フードアンドカンパニー',logo_data:null,stamp_data:'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',is_default:true,archived_at:null,created_at:'2026-01-01T00:00:00Z'},{id:'00000000-0000-4000-8000-0000000000e2',name:'株式会社Springroll',postal_code:null,address:null,phone:null,email:null,registration_number:null,bank_name:null,branch_name:null,account_type:null,account_number:null,account_holder:null,logo_data:null,stamp_data:null,is_default:false,archived_at:null,created_at:'2026-01-02T00:00:00Z'}],customer_confirmations:[{id:'00000000-0000-4000-8000-0000000000f1',deal_id:IDs.deal,token:'seeded',status:'confirmed',confirmed_via:'staff',confirmed_at:now,contact_name:null,contact_email:null,send_status:null,sent_at:null,created_at:now,snapshot:{items:[]}}],product_catalog:[{id:'pouch',name:'パウチ',level:1,parent_id:null,sort:1},{id:'bag',name:'袋',level:1,parent_id:null,sort:2},{id:'stand',name:'スタンド袋',level:2,parent_id:'bag',sort:1},{id:'flat',name:'平袋',level:2,parent_id:'bag',sort:2},{id:'zipstand',name:'ジップ付きスタンド',level:3,parent_id:'stand',sort:1}],product_option_items:[{id:'00000000-0000-4000-8000-0000000000a1',kind:'material',name:'クラフト紙',sort:10},{id:'00000000-0000-4000-8000-0000000000a2',kind:'material',name:'PET',sort:20},{id:'00000000-0000-4000-8000-0000000000b1',kind:'print_colors',name:'1色',sort:10},{id:'00000000-0000-4000-8000-0000000000b4',kind:'print_colors',name:'4色（フルカラー）',sort:20},{id:'00000000-0000-4000-8000-0000000000c1',kind:'accessory',name:'ジップ',sort:10},{id:'00000000-0000-4000-8000-0000000000c2',kind:'accessory',name:'バルブ',sort:20}],system_settings:[{id:1,default_exchange_rate:150,default_tax_rate:10,default_cost_ratio:0.5,company_info:{company_name:'ローカル検証',address:'テスト住所'},bank_accounts:[]}],client_contacts:[],brands:[],external_forms:[],notifications:[],deal_productions:[],deal_shipments:[],documents:[],rfq_requests:[],factories:[],inventory_items:[],inventory_transactions:[],inbound_shipments:[],shipment_requests:[],deal_status_history:[],deal_design_files:[],deal_communications:[],deal_receipts:[]};failure=null;slowRead=null;number=1}
+const workUploads=new Map(), workPlans=new Map()
+function reset(){workUploads.clear();workPlans.clear();caseUploads.clear();replyPlans.clear(); db={ai_settings:[{id:true,draft_model:'gpt-6.2-sol',catalog_model:'gpt-6.2-astra'}],profiles:[{...user,display_name:'検証担当',role:'sales'}],clients:[structuredClone(client)],deals:[structuredClone(deal)],deal_products:[structuredClone(product)],deal_product_variants:[structuredClone(variant)],deal_quotes:[structuredClone(quote)],issuer_companies:[{id:'00000000-0000-4000-8000-0000000000e1',name:'株式会社FOOD&COMPANY',postal_code:'150-0001',address:'東京都検証区1-2-3',phone:null,email:null,registration_number:'T0000000000000',bank_name:'検証銀行',branch_name:'本店',account_type:'普通',account_number:'0000001',account_holder:'カ）フードアンドカンパニー',logo_data:null,stamp_data:'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',is_default:true,archived_at:null,created_at:'2026-01-01T00:00:00Z'},{id:'00000000-0000-4000-8000-0000000000e2',name:'株式会社Springroll',postal_code:null,address:null,phone:null,email:null,registration_number:null,bank_name:null,branch_name:null,account_type:null,account_number:null,account_holder:null,logo_data:null,stamp_data:null,is_default:false,archived_at:null,created_at:'2026-01-02T00:00:00Z'}],customer_confirmations:[{id:'00000000-0000-4000-8000-0000000000f1',deal_id:IDs.deal,token:'seeded',status:'confirmed',confirmed_via:'staff',confirmed_at:now,contact_name:null,contact_email:null,send_status:null,sent_at:null,created_at:now,snapshot:{items:[]}}],product_catalog:[{id:'pouch',name:'パウチ',level:1,parent_id:null,sort:1},{id:'bag',name:'袋',level:1,parent_id:null,sort:2},{id:'stand',name:'スタンド袋',level:2,parent_id:'bag',sort:1},{id:'flat',name:'平袋',level:2,parent_id:'bag',sort:2},{id:'zipstand',name:'ジップ付きスタンド',level:3,parent_id:'stand',sort:1}],product_option_items:[{id:'00000000-0000-4000-8000-0000000000a1',kind:'material',name:'クラフト紙',sort:10},{id:'00000000-0000-4000-8000-0000000000a2',kind:'material',name:'PET',sort:20},{id:'00000000-0000-4000-8000-0000000000b1',kind:'print_colors',name:'1色',sort:10},{id:'00000000-0000-4000-8000-0000000000b4',kind:'print_colors',name:'4色（フルカラー）',sort:20},{id:'00000000-0000-4000-8000-0000000000c1',kind:'accessory',name:'ジップ',sort:10},{id:'00000000-0000-4000-8000-0000000000c2',kind:'accessory',name:'バルブ',sort:20}],system_settings:[{id:1,default_exchange_rate:150,default_tax_rate:10,default_cost_ratio:0.5,company_info:{company_name:'ローカル検証',address:'テスト住所'},bank_accounts:[]}],client_contacts:[],brands:[],external_forms:[],notifications:[],deal_productions:[],deal_shipments:[],documents:[],rfq_requests:[],factories:[],inventory_items:[],inventory_transactions:[],inbound_shipments:[],shipment_requests:[],deal_status_history:[],deal_design_files:[],deal_communications:[],deal_receipts:[]};failure=null;slowRead=null;number=1}
 reset()
 const server=http.createServer(async(req,res)=>{
  res.setHeader('access-control-allow-origin','*');res.setHeader('access-control-allow-headers','*');res.setHeader('access-control-allow-methods','GET,POST,PATCH,DELETE,HEAD,OPTIONS');res.setHeader('content-type','application/json')
@@ -45,7 +46,27 @@ const server=http.createServer(async(req,res)=>{
   const reply=db.ai_fail?null:system.includes('カタログ')?JSON.stringify({categories:[{l1:'袋',l2:'スタンド袋',l3:'ジップ付きスタンド'},{l1:'袋',l2:'ガゼット袋',l3:null},{l1:'カップ',l2:'紙カップ',l3:'二重断熱'},{l1:'袋',l2:'ガゼット袋',l3:null}],materials:['クラフト紙','アルミ蒸着','  '],print_colors:['1色','特色2色'],accessories:['バルブ','窓']}):system.includes('中国の工場あて')?'您好，样品已收到。\n--- 日本語訳 ---\nサンプルを受け取りました。':'お世話になっております。ご連絡の件、確認のうえご連絡します。'
   if(reply===null){send({error:{code:'server_error',message:'The server had an error'}},503);return}
   send({id:'resp_fixture',object:'response',status:'completed',model:input.model,output:[{type:'reasoning',summary:[]},{type:'message',role:'assistant',content:[{type:'output_text',text:reply}]}]});return}
- // ファイル保管の代役: アップロード・削除の要求があったことだけ記録する（中身は保存しない）
+ // Synthetic private storage. Never served from the public object route.
+ if(url.pathname.startsWith('/storage/v1/object/bao-work-files/')){
+   const path=url.pathname.slice('/storage/v1/object/bao-work-files/'.length)
+   const part=Array.from(workPlans.values()).find(p=>p.path===path)
+   if(!part||!['sales','admin'].includes(db.profiles[0].role)||part.removed)return send({message:'rejected'},403)
+   if(req.method==='POST'&&!workUploads.has(path)){
+     const form=await new Response(received,{headers:{'Content-Type':req.headers['content-type']}}).formData()
+     const file=[...form.values()].find(v=>v instanceof Blob)
+     if(!file)return send({message:'no upload'},400)
+     const bytes=Buffer.from(await file.arrayBuffer())
+     if(bytes.length!==part.attrs.size)return send({message:'size'},400)
+     workUploads.set(path,bytes);part.stamp={object:randomUUID(),generation:randomUUID()}
+     ;(db.storage_objects||=[]).push('bao-work-files/'+path)
+     return send({Key:path,Id:part.id})
+   }
+   if(req.method==='GET'&&workUploads.has(path)){
+     res.setHeader('Content-Type','application/octet-stream')
+     res.end(workUploads.get(path));return
+   }
+   return send({message:'rejected'},409)
+ }
  // 1回だけ使えるアップロード許可（工場の返信ページ）の代役
  if(req.method==='GET'&&url.pathname.startsWith('/storage/v1/object/bao-case-files/')){
    const file=caseUploads.get(url.pathname.slice('/storage/v1/object/bao-case-files/'.length))
@@ -75,6 +96,40 @@ const server=http.createServer(async(req,res)=>{
  if(url.pathname.includes('/rpc/')){
   if(table==='archive_deal_safely'){if(!['sales','admin'].includes(db.profiles[0].role)){send({message:'Sales only'},403);return}const d=db.deals.find(x=>x.id===input.p_deal_id);if(!d){send({message:'Not found'},404);return}Object.assign(d,{archived_at:input.p_archive?now:null,archived_by:input.p_archive?IDs.user:null,archive_reason:input.p_archive?input.p_reason:null,archive_note:input.p_note});send(null);return}
 
+  if(table==='phase1_plan_staff_file'){
+    if(!['sales','admin'].includes(db.profiles[0].role))return send({message:'STAFF_FILE_DENIED'},403)
+    let p=workPlans.get(input.p_request)
+    if(!p){
+      const id=randomUUID()
+      p={id,deal:input.p_deal,attrs:input.p_attributes,path:input.p_deal+'/work/'+id,stamp:null,complete:false}
+      workPlans.set(input.p_request,p)
+    }
+    if(p.removed||p.deal!==input.p_deal||JSON.stringify(p.attrs)!==JSON.stringify(input.p_attributes))
+      return send({message:'STAFF_FILE_CHANGED'},409)
+    return send(p)
+  }
+  if(table==='phase1_commit_staff_file'){
+    const p=Array.from(workPlans.values()).find(p=>p.id===input.p_id)
+    if(!p||!p.stamp||p.stamp.object!==input.p_stamp?.object||p.attrs.digest!==input.p_digest)
+      return send({message:'STAFF_FILE_CHANGED'},409)
+    if(p.complete)return send(db.deal_design_files.find(f=>f.id===p.id))
+    const a=p.attrs,record={id:p.id,deal_id:p.deal,file_url:'/api/case-files/'+p.id,storage_path:p.path,
+      file_type:a.type,file_name:a.name,file_extension:a.extension,file_size_bytes:a.size,category:a.category,
+      version_number:++number,created_at:new Date().toISOString(),uploaded_by_user_id:user.id}
+    ;(db.deal_design_files||=[]).push(record);p.complete=true
+    return send(record)
+  }
+  if(table==='phase1_case_file'){
+    const p=Array.from(workPlans.values()).find(p=>p.id===input.p_id)
+    return send(!p?.complete||p.removed?null:{valid:true,name:p.attrs.name,path:p.path,bytes:p.attrs.size,digest:p.attrs.digest})
+  }
+  if(table==='phase1_withdraw_staff_file'){
+    const p=Array.from(workPlans.values()).find(p=>p.id===input.p_id)
+    const f=db.deal_design_files.find(f=>f.id===p?.id)
+    if(!f||f.version_number!==input.p_version)return send({message:'STAFF_FILE_CHANGED'},409)
+    db.deal_design_files=db.deal_design_files.filter(row=>row.id!==p.id);p.removed=true
+    return send(true)
+  }
   if(table==='phase1_factory_choices'){
    const rows=[...db.factories].sort((a,b)=>a.factory_name.localeCompare(b.factory_name)||a.id.localeCompare(b.id))
    const offset=Number(url.searchParams.get('offset')||0),limit=Number(url.searchParams.get('limit')||200)

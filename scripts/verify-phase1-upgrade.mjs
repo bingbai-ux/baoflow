@@ -63,10 +63,12 @@ try {
     assert.equal(sql(database,`begin; set local role anon;
       select (select count(*) from public.deal_products)+(select count(*) from public.deal_product_variants);
       rollback;`),'0')
-    assert.equal(sql(database,`select (not public)::text from storage.buckets where id='bao-spec-proofs'`),'true')
+    assert.equal(sql(database,`select count(*) from storage.buckets where not public
+      and id in ('bao-spec-proofs','bao-case-files','bao-work-files')`),'3')
   }
   // Stream directly into a new DB in this stack only. No file or real customer copy.
   async function restore(label,exercise){
+    const started=performance.now()
     const target='check_'+randomUUID().replaceAll('-','')
     const rows=history('postgres'),permissions=access('postgres')
     sql('postgres','create database '+target)
@@ -87,7 +89,9 @@ try {
       assert.deepEqual(result,[0,0],brief(err))
       assert.equal(history(target),rows,'Restored business records differ')
       assert.equal(access(target),permissions,'Restored policies, grants or functions differ')
+      const restoredMs=Math.round(performance.now()-started)
       exercise(target)
+      console.log('TIME '+label+' streamed dump + restore + data/access checks '+restoredMs+'ms')
       console.log('PASS '+label+': streamed backup, independent restore, records, access and executable checks')
     } finally { sql('postgres','drop database '+target) }
   }
@@ -113,6 +117,8 @@ try {
   const evidence=database=>sql(database,`select md5(jsonb_build_array(
     (select jsonb_agg(to_jsonb(x) order by x.id) from bao_operations.entries x),
     (select jsonb_agg(to_jsonb(x) order by x.id) from bao_handoffs.dates x),
+    (select jsonb_agg(to_jsonb(x) order by x.seq) from bao_handoffs.requests x),
+    (select jsonb_agg(to_jsonb(x) order by x.id) from bao_files.staff_parts x),
     (select jsonb_agg(to_jsonb(x) order by x.id) from public.deal_receipts x),
     (select jsonb_agg(to_jsonb(x) order by x.id) from bao_supplier.reviews x)
   )::text)`)
@@ -136,6 +142,15 @@ try {
   await restore('Post-upgrade',target=>{
     assert.equal(evidence(target),preserved,'New work entries, promises, receipts or factory assessments differ')
     verifyReport(target)
+    assert.equal(sql(target,`begin;
+      set local role authenticated;
+      set local request.jwt.claim.sub='11111111-1111-4111-a111-111111111111';
+      select (public.phase1_handoff_details(id,'staff',null)#>'{summary,criteria}' @>
+        '{"reserveDays":2,"exposureYen":0,"contracted":null,"evidence":"Synthetic cost signed"}')::text
+        from public.deals where deal_code='QA-2';
+      rollback;`),'true')
+    assert.equal(sql(target,`select count(*) from bao_files.staff_parts where registered_at is null and file_id is null`),'1')
+    console.log('PASS unconfirmed upload is still pending, explicit zero and unknown contract preserved')
     console.log('PASS restored original/revised deadlines, unresolved, unmeasured, zero, negative variance and work history')
 
     privacy(target)

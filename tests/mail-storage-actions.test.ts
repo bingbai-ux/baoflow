@@ -9,6 +9,7 @@ import ts from 'typescript'
 // No host process.env, real fetch, Supabase client, Storage or Next runtime is loaded.
 const nodeRequire=createRequire(import.meta.url)
 const compiled=new Map<string,string>()
+const staffDeal='33333333-3333-4333-8333-333333333333'
 function harness(role='sales'){
  const env:Record<string,string>={RESEND_API_KEY:'synthetic-no-secret',RFQ_MAIL_FROM:'Synthetic Sender <sender@example.test>',NEXT_PUBLIC_APP_URL:'https://app.example.test'}
  const calls:{kind:string;value?:unknown}[]=[]
@@ -22,8 +23,14 @@ function harness(role='sales'){
   inventory_items:[{id:'item',deal_id:'deal',thumbnail_url:'old.png'}],
   storage_billing:[{id:'bill',invoice_document_id:'storage-doc',snapshot:{document_number:'STI-TEST',total:4510,input:{recipient:'client@example.test',month:'2026-08',due_date:'2026-09-30'}}}],
  } as Record<string,Array<Record<string,unknown>>>}
+ const privatePath=staffDeal+'/work/44444444-4444-4444-8444-444444444444'
+ let bytes:Blob|null=null
  const storage={
-  upload:async(path:string)=>{calls.push({kind:'upload',value:path});return {error:state.uploadFailure?{message:'synthetic upload failure'}:null}},
+  download:async(path:string)=>{
+   calls.push({kind:'download',value:path})
+   return {data:state.dbFailures.has('corrupt_file')?attachment().slice(1):bytes,error:null}
+  },
+  upload:async(path:string,file:Blob)=>{calls.push({kind:'upload',value:path});if(!state.uploadFailure&&path===privatePath)bytes=file;return {error:state.uploadFailure?{message:'synthetic upload failure'}:null}},
   getPublicUrl:(path:string)=>({data:{publicUrl:`https://storage.example.test/storage/v1/object/public/deal-images/${path}`}}),
   remove:async(paths:string[])=>{calls.push({kind:'remove',value:structuredClone(paths)});return {error:state.cleanupFailure?{message:'synthetic cleanup failure'}:null}},
  }
@@ -31,6 +38,10 @@ function harness(role='sales'){
  const client={rpc:async(name:string,args:Record<string,any>)=>{
   calls.push({kind:'rpc:'+name})
   if(state.dbFailures.has('rpc:'+name))return {data:null,error:{message:'synthetic DB failure'}}
+  if(name==='phase1_plan_staff_file')return {data:{id:privatePath.split('/')[2],path:privatePath,
+    stamp:bytes?{object:'55555555-5555-4555-8555-555555555555',generation:'original'}:null,complete:false},error:null}
+  if(name==='phase1_commit_staff_file')return {data:{id:args.p_id,deal_id:staffDeal,file_size_bytes:bytes?.size,
+    file_url:'/api/case-files/'+args.p_id,storage_path:privatePath,file_extension:'pdf'},error:null}
   if(name==='claim_rfq_email'||name==='claim_rfq_email_v2'||name==='claim_storage_invoice_email'){
    const receipt=receipts.get(args.p_invitation_id||args.p_document_id)
    if(receipt)return {data:{claimed:false,...receipt},error:null}
@@ -69,6 +80,8 @@ function harness(role='sales'){
    if(id==='@/lib/supabase/server')return {createClient:async()=>client}
    if(id==='@/lib/supabase/read-pages')return load('lib/supabase/read-pages.ts')
    if(id==='next/cache')return {revalidatePath:(path:string)=>calls.push({kind:'revalidate',value:path})}
+   if(id==='@/lib/process/staff-file-server')return load('lib/process/staff-file-server.ts')
+   if(id==='@/lib/actions/deal-access')return load('lib/actions/deal-access.ts')
    if(id==='./deal-access')return load('lib/actions/deal-access.ts')
    if(id==='@/lib/deals/rfq-preview')return load('lib/deals/rfq-preview.ts')
    if(id==='@/lib/process/package-spec')return load('lib/process/package-spec.ts')
@@ -152,20 +165,31 @@ for(const condition of ['closed','expired','mismatch','cancelled'])test(`RFQ ${c
 })
 for(const action of ['design','thumbnail'])test(`${action} upload failure makes no DB record and preserves old file`,async()=>{
  const h=harness();h.state.uploadFailure=true
- const result=action==='design'?await h.designs.uploadDesignImage('deal',attachment()):await h.thumbnails.uploadProductThumbnail('product',image())
- assert.match(result.error,/Storage/);assert.equal(h.calls.filter(c=>c.kind.startsWith('insert:')||c.kind.startsWith('update:')).length,0);assert.equal(h.calls.filter(c=>c.kind==='remove').length,0)
+ const result=action==='design'?await h.designs.uploadDesignImage(staffDeal,attachment()):await h.thumbnails.uploadProductThumbnail('product',image())
+ assert.match(result.error,action==='design'?/保存できません/:/Storage/);assert.equal(h.calls.filter(c=>c.kind.startsWith('insert:')||c.kind.startsWith('update:')).length,0);assert.equal(h.calls.filter(c=>c.kind==='remove').length,0)
 })
-for(const action of ['design','thumbnail'])test(`${action} DB registration failure removes only the newly uploaded blob`,async()=>{
- const h=harness();h.state.dbFailures.add(action==='design'?'insert:deal_design_files':'update:deal_products')
- const result=action==='design'?await h.designs.uploadDesignImage('deal',attachment()):await h.thumbnails.uploadProductThumbnail('product',image())
+test('thumbnail DB registration failure removes only the newly uploaded thumbnail',async()=>{
+ const h=harness();h.state.dbFailures.add('update:deal_products')
+ const result=await h.thumbnails.uploadProductThumbnail('product',image())
  assert.match(result.error,/synthetic DB failure/)
  const path=h.calls.find(c=>c.kind==='upload')!.value
  assert.deepEqual(h.calls.filter(c=>c.kind==='remove').map(c=>c.value),[[path]])
  assert.match(String(h.state.rows.deal_products[0].thumbnail_url),/old\.png$/)
 })
-test('failed upload cleanup is surfaced and failed DB deletion never removes the referenced blob',async()=>{
- const h=harness();h.state.dbFailures.add('insert:deal_design_files');h.state.cleanupFailure=true
- assert.match((await h.designs.uploadDesignImage('deal',attachment())).error,/取り消し.*失敗/)
+test('a private attachment readback failure or uncertain commit never removes a potentially committed original',async()=>{
+ for(const mode of ['corrupt_file','rpc:phase1_commit_staff_file']){
+  const h=harness();h.state.dbFailures.add(mode)
+  const result=await h.designs.uploadDesignImage(staffDeal,attachment())
+  assert.match(result.error,/一致しません|確認できません/)
+  assert.equal(h.calls.filter(c=>c.kind==='download').length,1)
+  assert.equal(h.calls.filter(c=>c.kind==='rpc:phase1_commit_staff_file').length,mode==='corrupt_file'?0:1)
+  assert.deepEqual(h.calls.filter(c=>c.kind==='remove'),[])
+ }
+})
+test('failed thumbnail cleanup is surfaced and failed DB deletion never removes the referenced blob',async()=>{
+ const h=harness();h.state.dbFailures.add('update:deal_products');h.state.cleanupFailure=true
+ assert.ok((await h.thumbnails.uploadProductThumbnail('product',image())).error)
+ assert.equal(h.calls.filter(c=>c.kind==='remove').length,1)
  for(const action of ['design','thumbnail']){
   const x=harness();x.state.dbFailures.add(action==='design'?'delete:deal_design_files':'update:deal_products')
   const result=action==='design'?await x.designs.deleteDesignImage('file'):await x.thumbnails.clearProductThumbnail('product')
@@ -180,16 +204,23 @@ test('thumbnail clear writes DB before removing its owned bucket blob; foreign b
 })
 for(const role of ['client','factory','logistics'])test(`${role} cannot call mail or mutate attachments/thumbnails`,async()=>{
  const h=harness(role)
- for(const call of [()=>h.rfq.emailRfqInvitation('invitation'),()=>h.designs.uploadDesignImage('deal',attachment()),()=>h.designs.deleteDesignImage('file'),()=>h.designs.updateDesignComment('file','x'),()=>h.designs.updateDesignCategory('file','photo'),()=>h.thumbnails.uploadProductThumbnail('product',image()),()=>h.thumbnails.clearProductThumbnail('product')])assert.match((await call()).error,/営業・管理者/)
+ for(const call of [()=>h.rfq.emailRfqInvitation('invitation'),()=>h.designs.uploadDesignImage(staffDeal,attachment()),()=>h.designs.deleteDesignImage('file'),()=>h.designs.updateDesignComment('file','x'),()=>h.designs.updateDesignCategory('file','photo'),()=>h.thumbnails.uploadProductThumbnail('product',image()),()=>h.thumbnails.clearProductThumbnail('product')])assert.match((await call()).error,/営業・管理者/)
  assert.equal(h.calls.filter(c=>['upload','remove','email'].includes(c.kind)||c.kind.startsWith('update:')||c.kind.startsWith('delete:')||c.kind.startsWith('insert:')).length,0)
 })
 
 
-test('attachment version lookup failure rolls back upload instead of silently issuing duplicate version',async()=>{
- const h=harness();h.state.dbFailures.add('read:deal_design_files')
- assert.match((await h.designs.uploadDesignImage('deal',attachment())).error,/添付履歴を取得/)
- assert.deepEqual(h.calls.filter(c=>c.kind==='remove').map(c=>c.value),[[h.calls.find(c=>c.kind==='upload')!.value]])
- assert.equal(h.calls.filter(c=>c.kind==='insert:deal_design_files').length,0)
+test('a failed staff reservation writes nothing; successful attachments are private and verified',async()=>{
+ const h=harness();h.state.dbFailures.add('rpc:phase1_plan_staff_file')
+ assert.match((await h.designs.uploadDesignImage(staffDeal,attachment())).error,/確認できません/)
+ assert.equal(h.calls.filter(c=>['upload','remove','insert:deal_design_files'].includes(c.kind)).length,0)
+ const ok=harness()
+ const row=await ok.designs.uploadDesignImage(staffDeal,attachment())
+ assert.equal(row.error,null)
+ assert.match(row.data.file_url,/^\/api\/case-files\//)
+ assert.match(row.data.storage_path,/\/work\//)
+ assert.equal(row.data.file_category,'pdf')
+ assert.equal(ok.calls.filter(c=>c.kind==='rpc:phase1_commit_staff_file').length,1)
+ assert.ok(ok.calls.findIndex(c=>c.kind==='download')<ok.calls.findIndex(c=>c.kind==='rpc:phase1_commit_staff_file'))
 })
 
 for(const setting of ['RESEND_API_KEY','RFQ_MAIL_FROM','NEXT_PUBLIC_APP_URL'])test(`missing ${setting} never consumes mail reservation`,async()=>{

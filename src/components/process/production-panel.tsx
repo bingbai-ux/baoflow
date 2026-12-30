@@ -11,12 +11,13 @@ import { useState, useTransition } from 'react'
 import { CaseStepLink } from './case-step-link'
 import { useRouter } from 'next/navigation'
 import { saveProduction, type DealProduction, type ProductionAction, type SampleRound } from '@/lib/actions/deal-production'
+import { filePreview } from '@/lib/process/file-preview'
 import { deleteDesignImage } from '@/lib/actions/designs'
 import { uploadProcessFiles } from '@/lib/process/upload'
 import { WorkDialog } from '@/components/ui/work-dialog'
 import { useUi } from '@/components/ui/ui-store'
 
-export interface ProductionFile { id: string; category: string; name: string; url: string; sizeBytes: number | null; createdAt: string }
+export interface ProductionFile { id: string; version?: number; category: string; name: string; url: string; sizeBytes: number | null; createdAt: string }
 
 const ghost = 'min-h-[44px] inline-flex items-center justify-center rounded-full border border-[#E2E1DA] bg-white px-4 text-[12px] font-bold text-[#351E28] hover:bg-[#FBFAF6] disabled:opacity-40'
 const dark = 'min-h-[44px] inline-flex items-center justify-center rounded-full bg-[#351E28] px-4 text-[12px] font-bold text-[#C9A2B8] hover:brightness-95 disabled:opacity-40'
@@ -81,7 +82,7 @@ export function ProductionPanel({ dealId, production, outlook, files, sampleRequ
     try { toast(`${await uploadProcessFiles(dealId, category, picked)}件のファイルを登録しました`) } catch (err) { setError(err instanceof Error ? err.message : 'アップロードできませんでした') } finally { setUploading(null); router.refresh() }
   }
   const remove = (f: ProductionFile) => { setError(null); startTransition(async () => {
-    const r = await deleteDesignImage(f.id)
+    const r = await deleteDesignImage(f.id,f.version)
     if (!r.success) { setError(r.error || '削除できませんでした'); return }
     toast('ファイルを削除しました'); router.refresh()
   }) }
@@ -266,7 +267,7 @@ function ReviewPhoto({round,files}:{round:SampleRound; files:ProductionFile[]}) 
     </select>}
     {photo && failed !== photo.id ?
       // eslint-disable-next-line @next/next/no-img-element
-      <img key={photo.id} src={photo.url} alt={`第${round.round}回　${photo.name}`} onError={() => setFailed(photo.id)} referrerPolicy="no-referrer"/>
+      <img key={photo.id} src={filePreview(photo.url)} alt={`第${round.round}回　${photo.name}`} onError={() => setFailed(photo.id)} referrerPolicy="no-referrer"/>
       : <p role="status">{!files.length ? '写真・動画は未登録です。' : photo ? '写真を読み込めません。原本を開いて確認してください。' : '以下の原本を開いて確認してください。'}</p>}
     {files.map(f => <a key={f.id} target="_blank" rel="noreferrer" href={f.url}>{f.name} ↗</a>)}
   </section>

@@ -103,7 +103,7 @@ grant execute on function public.phase1_prepare_reply(text,uuid,text,jsonb),publ
   to service_role;
 
 -- Same new authenticated entry point for the two incoming channels.
-create or replace function public.phase1_case_file(p_id uuid) returns jsonb
+create function bao_files.incoming_file(p_id uuid) returns jsonb
 language plpgsql stable security definer set search_path='' as $$
 declare info jsonb;
 begin
@@ -117,6 +117,12 @@ begin
  if found then return info;end if;
  return bao_files.mail_file(p_id);
 end $$;
+
+revoke all on function bao_files.incoming_file(uuid) from public,anon,authenticated;
+create or replace function public.phase1_case_file(p_id uuid) returns jsonb
+language sql stable security definer set search_path='' as $$
+ select bao_files.incoming_file(p_id)
+$$;
 
 -- Preserve the existing active-link contract. Invalidated links may show the
 -- reason, but do not hand over case and factory identifiers to the browser.

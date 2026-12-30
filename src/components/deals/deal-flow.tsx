@@ -490,7 +490,7 @@ export function DealFlow({
             <IntakePanel dealId={deal.id} intake={intake} today={today} readOnly={archived} agreed={agreements.some(a => a.status === 'agreed')}
               costUsd={approvedQuotes.length > 0 && approvedQuotes.every(q => Number(q.total_cost_usd) > 0) ? approvedQuotes.reduce((s, q) => s + Number(q.total_cost_usd), 0) : null}
               files={designFiles.filter(f => f.category === 'intake_template' || f.category === 'intake_artwork').map(f => ({ id: f.id, kind: f.category === 'intake_template' ? 'template' as const : 'artwork' as const,
-                name: f.file_name || 'ファイル', url: f.file_url, sizeBytes: f.file_size_bytes, createdAt: f.created_at })).sort((a, b) => a.createdAt.localeCompare(b.createdAt))} />
+                name: f.file_name || 'ファイル', url: f.file_url, version:f.version_number, sizeBytes: f.file_size_bytes, createdAt: f.created_at })).sort((a, b) => a.createdAt.localeCompare(b.createdAt))} />
           </WorkDetails>
           {/* 新しい流れ（お見積の承認）を通っていない案件だけ、従来の操作を残す */}
           {showLegacy && <WorkDetails title="以前の方式の入稿確認" fold={!legacyCurrent}>
@@ -506,7 +506,7 @@ export function DealFlow({
           <WorkDetails title="入稿と前払いから進める製造" fold={legacyCurrent}>
             <ProductionPanel dealId={deal.id} production={production} outlook={outlook} today={today} readOnly={archived} intakeStarted={!!intake.startedAt} desiredDate={dueDate}
               sampleRequired={products.some(p => (p as { sample_required?: boolean }).sample_required === true)}
-              files={designFiles.filter(f => /^sample(_fix)?_r\d+$/.test(f.category || '')).map(f => ({ id: f.id, category: f.category!, name: f.file_name || 'ファイル', url: f.file_url, sizeBytes: f.file_size_bytes, createdAt: f.created_at })).sort((a, b) => a.createdAt.localeCompare(b.createdAt))} />
+              files={designFiles.filter(f => /^sample(_fix)?_r\d+$/.test(f.category || '')).map(f => ({ id: f.id, category: f.category!, name: f.file_name || 'ファイル', url: f.file_url, version:f.version_number, sizeBytes: f.file_size_bytes, createdAt: f.created_at })).sort((a, b) => a.createdAt.localeCompare(b.createdAt))} />
           </WorkDetails>
           {/* 新しい流れ（お見積の承認）を通っていない案件だけ、従来の操作を残す */}
           {showLegacy && <WorkDetails title="以前の方式の工場発注・製作開始" fold={!legacyCurrent}>
@@ -527,7 +527,7 @@ export function DealFlow({
           <WorkDetails title="完成写真とラベルを使う発送" fold={legacyCurrent}>
             <ShippingPanel dealId={deal.id} shipment={shipment} outlook={outlook} desiredDate={dueDate} today={today} readOnly={archived} productionFinished={!!production.finishedAt} transitDays={production.transitDays} defaultName={deal.client_name_text || ''}
               foodInspection={products.some(p => (p as { food_inspection_required?: boolean }).food_inspection_required === true)}
-              files={designFiles.filter(f => /^ship_(done|pack|label)$/.test(f.category || '')).map(f => ({ id: f.id, category: f.category!, name: f.file_name || 'ファイル', url: f.file_url, sizeBytes: f.file_size_bytes, createdAt: f.created_at })).sort((a, b) => a.createdAt.localeCompare(b.createdAt))} />
+              files={designFiles.filter(f => /^ship_(done|pack|label)$/.test(f.category || '')).map(f => ({ id: f.id, category: f.category!, name: f.file_name || 'ファイル', url: f.file_url, version:f.version_number, sizeBytes: f.file_size_bytes, createdAt: f.created_at })).sort((a, b) => a.createdAt.localeCompare(b.createdAt))} />
           </WorkDetails>
           {/* 新しい流れ（お見積の承認）を通っていない案件だけ、従来の操作を残す */}
           {!showLegacy && !archived && factoryOrders.filter(o => o.status === 'ordered').map(o => <OrderInboundButton key={o.id} order={o} />)}
@@ -596,7 +596,7 @@ export function DealFlow({
     steps[9]={title:'サンプルと工場の製造報告',body:<div className="space-y-3">
       {facts.sampleRequired&&<ProductionPanel dealId={deal.id} production={production} outlook={outlook} today={today}
         intakeStarted={!!intake.startedAt} desiredDate={dueDate} sampleRequired sampleOnly readOnly={archived||deal.simple_status!=='data_confirmed'}
-        files={designFiles.filter(f=>/^sample(_fix)?_r\d+$/.test(f.category||'')).map(f=>({id:f.id,category:f.category!,name:f.file_name||'ファイル',url:f.file_url,sizeBytes:f.file_size_bytes,createdAt:f.created_at})).sort((a,b)=>a.createdAt.localeCompare(b.createdAt))}/>}
+        files={designFiles.filter(f=>/^sample(_fix)?_r\d+$/.test(f.category||'')).map(f=>({id:f.id,category:f.category!,name:f.file_name||'ファイル',url:f.file_url,version:f.version_number,sizeBytes:f.file_size_bytes,createdAt:f.created_at})).sort((a,b)=>a.createdAt.localeCompare(b.createdAt))}/>}
       <OrderRelease {...release} mode="start"/>
     </div>}
     const dispatch=<div className="space-y-2">

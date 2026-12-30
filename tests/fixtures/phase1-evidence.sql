@@ -13,6 +13,14 @@ begin
   perform set_config('request.jwt.claim.sub',who::text,true);
   for n in 1..4 loop
     select * into strict d from public.deals where deal_code='QA-'||n;
+    if n=2 then
+      perform public.phase1_handoff_apply(d.id,gen_random_uuid(),jsonb_build_object(
+        'kind','priority','previousId',null,'clientId',d.client_id,'evidence','Synthetic cost signed',
+        'reserveDays',2,'exposureYen',0,'contracted',null));
+      perform public.phase1_plan_staff_file(d.id,gen_random_uuid(),jsonb_build_object(
+        'name','synthetic.pdf','size',3,'type','application/pdf','extension','pdf','digest',repeat('f',64),
+        'category',null,'comment',null));
+    end if;
     -- First: late vs original, on time vs revised. Second: overdue with
     -- nothing received. Third: due today. Fourth: arrived without a promise.
     for i in 1..(case n when 1 then 2 when 4 then 0 else 1 end) loop
