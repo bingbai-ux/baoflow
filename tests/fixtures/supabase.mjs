@@ -35,6 +35,7 @@ const server=http.createServer(async(req,res)=>{
   Object.assign(db.profiles[0],{role:input.role,client_id:input.role==='client'?IDs.client:null,factory_id:factoryId})
   send({ok:true});return
  }
+ if(url.pathname==='/__cap_quote_pages'){db.capQuotePages=true;send({ok:true});return}
  if(url.pathname==='/__slowRead'){slowRead=input.table;send({ok:true});return}
  if(url.pathname==='/__access_failure'){accessFailure=input.kind;send({ok:true});return}
  if(url.pathname==='/auth/v1/user'&&accessFailure==='auth'){send({message:'Identity unavailable'},503);return}
@@ -680,6 +681,9 @@ const server=http.createServer(async(req,res)=>{
  const totalRows=rows.length
  if(url.searchParams.has('offset'))rows=rows.slice(Number(url.searchParams.get('offset')))
  if(url.searchParams.has('limit'))rows=rows.slice(0,Number(url.searchParams.get('limit')))
+ if(db.capQuotePages && req.method==='GET'&&['deal_quotes','deal_communications'].includes(table)){
+  rows=rows.slice(0,150)
+ }
  res.setHeader('content-range',`0-${Math.max(rows.length-1,0)}/${totalRows}`)
  if(req.method==='HEAD'){res.end();return}
  const single=req.headers.accept?.includes('vnd.pgrst.object')

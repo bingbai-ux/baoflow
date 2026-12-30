@@ -5,6 +5,7 @@
 
 import { revalidatePath } from 'next/cache'
 import { createClient } from '@/lib/supabase/server'
+import { readPages } from '@/lib/supabase/read-pages'
 import { requireSalesAccess } from './deal-access'
 import { createCommunication } from './communications'
 import { defaultIssuerName } from './issuer-companies'
@@ -34,13 +35,22 @@ export async function getTalkContext(dealId: string): Promise<TalkContext> {
 
 /** この案件で見積をもらっている工場（トーク欄からメールを送れる相手）。 */
 async function dealFactories(supabase: Awaited<ReturnType<typeof createClient>>, dealId: string): Promise<TalkFactory[]> {
-  const quotes = await supabase.from('deal_quotes').select('factory_id').eq('deal_id', dealId).not('factory_id', 'is', null)
+  // A factory present only on an older page must still count when deciding
+  // whether an unlabelled conversation could contain another factory's costs.
+  const quotes = await readPages((from,to)=>supabase.from('deal_quotes').select('id,factory_id',{count:'exact'})
+    .eq('deal_id',dealId).not('factory_id','is',null).order('id').range(from,to))
   if (quotes.error) throw new Error('Factories could not be loaded')
-  const ids = [...new Set((quotes.data || []).map(q => q.factory_id as string))]
-  if (!ids.length) return []
-  const rows = await supabase.from('factories').select('id, factory_name, contact_email, wechat').in('id', ids)
-  if (rows.error) throw new Error('Factories could not be loaded')
-  return (rows.data || []).map(f => ({ id: f.id, name: f.factory_name, email: (f.contact_email || '').trim() || null, wechat: (f.wechat || '').trim() || null })).sort((a, b) => a.name.localeCompare(b.name))
+  const ids = [...new Set(quotes.rows.map(q=>q.factory_id as string))]
+  const result:TalkFactory[]=[]
+  for(let i=0;i<ids.length;i+=80){
+    const requested=ids.slice(i,i+80)
+    const {rows,error}=await readPages((from,to)=>supabase.from('factories')
+      .select('id,factory_name,contact_email,wechat',{count:'exact'}).in('id',requested).order('id').range(from,to))
+    if(error||rows.length!==requested.length||rows.some(row=>!requested.includes(row.id)))
+      throw new Error('Factory contacts could not be verified')
+    for(const f of rows)result.push({id:f.id,name:f.factory_name,email:f.contact_email?.trim()||null,wechat:f.wechat?.trim()||null})
+  }
+  return result.sort((a,b)=>a.name.localeCompare(b.name)||a.id.localeCompare(b.id))
 }
 
 async function clientContact(supabase: Awaited<ReturnType<typeof createClient>>, dealId: string): Promise<{ id:string; name: string | null; email: string | null } | null> {
@@ -48,9 +58,14 @@ async function clientContact(supabase: Awaited<ReturnType<typeof createClient>>,
   if (deal.error) throw new Error('Deal could not be loaded')
   const d = deal.data?.[0]
   if (!d?.client_id) return null
-  const contacts = await supabase.from('client_contacts').select('id, name, email, is_primary, created_at').eq('client_id', d.client_id)
-  if (contacts.error) throw new Error('Contacts could not be loaded')
-  const rows = (contacts.data || []).filter(c => !d.contact_id || c.id === d.contact_id).sort((a, b) => Number(!!b.is_primary) - Number(!!a.is_primary) || String(a.created_at).localeCompare(String(b.created_at)) || String(a.id).localeCompare(String(b.id)))
+  const contacts=await readPages((from,to)=>{
+    const query=supabase.from('client_contacts').select('id,name,email,is_primary,created_at',{count:'exact'})
+      .eq('client_id',d.client_id)
+    return (d.contact_id?query.eq('id',d.contact_id):query).order('id').range(from,to)
+  })
+  if(contacts.error)throw new Error('Contacts could not be loaded')
+  const rows=contacts.rows.filter(c=>!d.contact_id||c.id===d.contact_id).sort((a,b)=>
+    Number(!!b.is_primary)-Number(!!a.is_primary)||String(a.created_at).localeCompare(String(b.created_at))||a.id.localeCompare(b.id))
   const c = rows[0]
   return c ? { id:c.id, name: c.name, email: (c.email || '').trim() || null } : null
 }

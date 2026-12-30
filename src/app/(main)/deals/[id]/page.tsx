@@ -79,61 +79,67 @@ async function content({ params }: Props) {
   // 認証と案件へのアクセスを確認してから、互いに依存しない読み込みを同時に開始する。
   const [
     factoryOrderResult, factories, options, confirmation, offers, factoryExtras, agreements, issuers, intake, production, shipment, receipts, talkContext, settings, finance, schedule,
-    { data: products, error: productsError },
-    { data: variantsRaw, error: variantsError },
-    { data: quotes, error: quotesError },
+    { rows: products, error: productsError },
+    { rows: variantsRaw, error: variantsError },
+    { rows: quotes, error: quotesError },
     designFiles,
     catalog,
-    { data: statusHistory, error: historyError },
-    { data: communications, error: communicationsError },
-    { data: documents, error: documentsError },
+    { rows: statusHistory, error: historyError },
+    { rows: communications, error: communicationsError },
+    { rows: documents, error: documentsError },
     { rows: requests, error: rfqError },
     inbound,
   ] = await Promise.all([
     listFactoryOrders(id), listFactoriesForRfq(), listOptionItems(), getConfirmationState(id), listPriceOffers(id), getFactoryExtras(id), listOrderAgreements(id), listIssuerChoices(), getDealIntake(id), getDealProduction(id), getDealShipment(id), listDealReceipts(id), getTalkContext(id),
     supabase.from('system_settings').select('default_exchange_rate, default_tax_rate, default_cost_ratio').limit(1).maybeSingle(),
     supabase.rpc('staff_client_finance_summary',{p_deal_id:id}), loadHandoffSummaries(supabase,[id]),
-    supabase
+    readPages((from,to)=>supabase
       .from('deal_products')
-      .select('*')
+      .select('*', { count: 'exact' })
       .eq('deal_id', id)
       .order('sort_order', { ascending: true, nullsFirst: false })
-      .order('product_no', { ascending: true }),
-    supabase
+      .order('product_no', { ascending: true })
+      .order('id').range(from,to)),
+    readPages((from,to)=>supabase
       .from('deal_product_variants')
-      .select('*, deal_products!inner(deal_id)')
+      .select('*, deal_products!inner(deal_id)', { count: 'exact' })
       .eq('deal_products.deal_id', id)
       .order('variant_order', { ascending: true })
-      .order('created_at', { ascending: true }),
-    supabase
+      .order('created_at', { ascending: true })
+      .order('id').range(from,to)),
+    readPages((from,to)=>supabase
       .from('deal_quotes')
-      .select('*,factory:factories(factory_name)')
+      .select('*,factory:factories(factory_name)', { count: 'exact' })
       .eq('deal_id', id)
-      .order('quantity', { ascending: true }),
+      .order('quantity', { ascending: true })
+      .order('id').range(from,to)),
     listDesignFiles(id),
     listCatalog(),
-    supabase
+    readPages((from,to)=>supabase
       .from('deal_status_history')
       .select(
-        'id, from_simple_status, to_simple_status, changed_at, note, kind, changer:profiles!deal_status_history_changed_by_fkey(display_name)'
-      )
+        'id, from_simple_status, to_simple_status, changed_at, note, kind, changer:profiles!deal_status_history_changed_by_fkey(display_name)', { count: 'exact' })
       .eq('deal_id', id)
-      .order('changed_at', { ascending: false }),
-    supabase
+      .order('changed_at', { ascending: false })
+      .order('id').range(from,to)),
+    readPages((from,to)=>supabase
       .from('deal_communications')
-      .select('*')
+      .select('*', { count: 'exact' })
       .eq('deal_id', id)
-      .order('occurred_at', { ascending: false }),
-    supabase
+      .order('occurred_at', { ascending: false })
+      .order('id').range(from,to)),
+    readPages((from,to)=>supabase
       .from('documents')
-      .select('id, document_type, document_number, file_url, created_at')
+      .select('id, document_type, document_number, file_url, created_at', { count: 'exact' })
       .eq('deal_id', id)
-      .order('created_at', { ascending: false }),
+      .order('created_at', { ascending: false })
+      .order('id').range(from,to)),
     readPages<RfqEvidence>((from, to) => supabase
       .from('rfq_requests')
       .select('id,status,rfq_factory_invitations(invitation_sent_at,responded_at,rfq_email_receipts(status))', { count: 'exact' })
       .eq('deal_id', id).order('id').range(from, to).returns<RfqEvidence[]>()),
-    supabase.from('inbound_shipments').select('status').eq('deal_id', id),
+    readPages((from,to)=>supabase.from('inbound_shipments').select('id,status',{count:'exact'})
+      .eq('deal_id',id).order('id').range(from,to)),
   ])
 
   if (settings.error || !settings.data || settings.data.default_tax_rate == null) throw new Error('Settings could not be loaded')
@@ -142,7 +148,9 @@ async function content({ params }: Props) {
   if ([productsError, variantsError, quotesError, historyError, communicationsError, documentsError, rfqError, inbound.error].some(Boolean)) throw new Error('Deal workflow data could not be loaded')
 
   const hasLegacyQuotes=(quotes||[]).some(q=>!q.variant_id)
-  const legacy=hasLegacyQuotes?await supabase.from('deal_specifications').select('id,product_name,product_category,height_mm,width_mm,depth_mm,material_category,printing_method,print_colors,processing_list').eq('deal_id',id):{data:[],error:null}
+  const legacy=hasLegacyQuotes?await readPages((from,to)=>supabase
+    .from('deal_specifications').select('id,product_name,product_category,height_mm,width_mm,depth_mm,material_category,printing_method,print_colors,processing_list',{count:'exact'})
+    .eq('deal_id',id).order('id').range(from,to)):{rows:[],error:null}
   if(legacy.error)throw new Error('Legacy specifications could not be loaded')
   if(finance.error)throw new Error('Financial workflow facts could not be loaded')
   const signed=agreements.find(a=>a.status==='agreed'&&a.snapshot.settlement==='portal')
@@ -190,7 +198,7 @@ async function content({ params }: Props) {
         <h1>{deal.deal_name || '案件名未設定'}</h1>
         <span>{deal.client_name_text || '取引先未設定'}{deal.brand_text && ' ・ ' + deal.brand_text}</span>
         {!invoice && amount.missing > 0 && <p role="alert">金額未登録 {amount.missing}件 · 登録済み分 {formatJPY(amount.total)}</p>}
-        {hasLegacyQuotes&&<details className="mb-3 rounded-card border border-[#E2E1DA] p-3"><summary className="min-h-11 cursor-pointer font-bold">旧仕様・見積との対応を確認</summary><p className="text-xs mb-3">出自と採用見積との対応は未確認です。旧仕様を閲覧しても新商品へ自動紐付けしません。新発注の前に原仕様・工場見積と照合し、確認した商品・仕様で新価格版を作成してください。旧履歴・金額は保持します。</p>{legacy.data?.length?legacy.data.map(spec=><div key={spec.id} className="border-t border-[#E2E1DA] py-3 text-xs"><p className="font-bold">{spec.product_name||'名称未登録'} · 旧仕様 {spec.id.slice(0,8)}</p><p>分類 {spec.product_category||'未登録'} ／ 高さ {spec.height_mm??'未登録'}・幅 {spec.width_mm??'未登録'}・奥行 {spec.depth_mm??'未登録'} mm</p><p>素材 {spec.material_category||'未登録'} ／ 印刷 {spec.printing_method||'未登録'} ／ 色 {spec.print_colors||'未登録'}</p><p>加工 {spec.processing_list?.join('・')||'未登録'}</p></div>):<p className="text-xs">旧仕様の記録はありません。原資料から確認が必要です。</p>}</details>}
+        {hasLegacyQuotes&&<details className="mb-3 rounded-card border border-[#E2E1DA] p-3"><summary className="min-h-11 cursor-pointer font-bold">旧仕様・見積との対応を確認</summary><p className="text-xs mb-3">出自と採用見積との対応は未確認です。旧仕様を閲覧しても新商品へ自動紐付けしません。新発注の前に原仕様・工場見積と照合し、確認した商品・仕様で新価格版を作成してください。旧履歴・金額は保持します。</p>{legacy.rows?.length?legacy.rows.map(spec=><div key={spec.id} className="border-t border-[#E2E1DA] py-3 text-xs"><p className="font-bold">{spec.product_name||'名称未登録'} · 旧仕様 {spec.id.slice(0,8)}</p><p>分類 {spec.product_category||'未登録'} ／ 高さ {spec.height_mm??'未登録'}・幅 {spec.width_mm??'未登録'}・奥行 {spec.depth_mm??'未登録'} mm</p><p>素材 {spec.material_category||'未登録'} ／ 印刷 {spec.printing_method||'未登録'} ／ 色 {spec.print_colors||'未登録'}</p><p>加工 {spec.processing_list?.join('・')||'未登録'}</p></div>):<p className="text-xs">旧仕様の記録はありません。原資料から確認が必要です。</p>}</details>}
       </>}
       caseInfo={
         <div className="deal-facts" role="group" aria-label="案件の状況">
@@ -218,7 +226,7 @@ async function content({ params }: Props) {
         </div>
       }
       deliveryNotes={notes} financeHold={financeHold} asOf={Date.now()} orderFacts={readiness.data} handoff={schedule.rows[id]} handoffError={schedule.error}
-      inbound={inventoryProgress(inbound.data || [])}
+      inbound={inventoryProgress(inbound.rows)}
       processStage={deal.process_stage}
       options={options}
       confirmation={confirmation}
