@@ -13,7 +13,7 @@ const variant={id:IDs.variant,product_id:IDs.product,variant_label:'100g',materi
 const quote={id:IDs.quote,deal_id:IDs.deal,variant_id:IDs.variant,spec_id:null,quantity:1000,moq:1000,version:1,status:'draft',factory_unit_price_usd:0.1,exchange_rate:150,cost_ratio:0.5,unit_cost_usd:0.12,total_cost_usd:120,selling_price_jpy:36,total_billing_jpy:36000,total_billing_tax_jpy:39600,factory_calculated_freight_usd:20,china_freight_usd:20}
 const {PDFDocument}=await import('pdf-lib');const samplePdf=Buffer.from(await (async()=>{const d=await PDFDocument.create();for(let i=0;i<23;i++)d.addPage([200,200]);return d.save()})())
 const caseUploads=new Map(),replyPlans=new Map()
-let db;let failure=null;let slowRead=null;let number=1
+let db;let accessFailure=null;let failure=null;let slowRead=null;let number=1
 const workUploads=new Map(), workPlans=new Map()
 function reset(){workUploads.clear();workPlans.clear();caseUploads.clear();replyPlans.clear(); db={ai_settings:[{id:true,draft_model:'gpt-6.2-sol',catalog_model:'gpt-6.2-astra'}],profiles:[{...user,display_name:'検証担当',role:'sales'}],clients:[structuredClone(client)],deals:[structuredClone(deal)],deal_products:[structuredClone(product)],deal_product_variants:[structuredClone(variant)],deal_quotes:[structuredClone(quote)],issuer_companies:[{id:'00000000-0000-4000-8000-0000000000e1',name:'株式会社FOOD&COMPANY',postal_code:'150-0001',address:'東京都検証区1-2-3',phone:null,email:null,registration_number:'T0000000000000',bank_name:'検証銀行',branch_name:'本店',account_type:'普通',account_number:'0000001',account_holder:'カ）フードアンドカンパニー',logo_data:null,stamp_data:'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',is_default:true,archived_at:null,created_at:'2026-01-01T00:00:00Z'},{id:'00000000-0000-4000-8000-0000000000e2',name:'株式会社Springroll',postal_code:null,address:null,phone:null,email:null,registration_number:null,bank_name:null,branch_name:null,account_type:null,account_number:null,account_holder:null,logo_data:null,stamp_data:null,is_default:false,archived_at:null,created_at:'2026-01-02T00:00:00Z'}],customer_confirmations:[{id:'00000000-0000-4000-8000-0000000000f1',deal_id:IDs.deal,token:'seeded',status:'confirmed',confirmed_via:'staff',confirmed_at:now,contact_name:null,contact_email:null,send_status:null,sent_at:null,created_at:now,snapshot:{items:[]}}],product_catalog:[{id:'pouch',name:'パウチ',level:1,parent_id:null,sort:1},{id:'bag',name:'袋',level:1,parent_id:null,sort:2},{id:'stand',name:'スタンド袋',level:2,parent_id:'bag',sort:1},{id:'flat',name:'平袋',level:2,parent_id:'bag',sort:2},{id:'zipstand',name:'ジップ付きスタンド',level:3,parent_id:'stand',sort:1}],product_option_items:[{id:'00000000-0000-4000-8000-0000000000a1',kind:'material',name:'クラフト紙',sort:10},{id:'00000000-0000-4000-8000-0000000000a2',kind:'material',name:'PET',sort:20},{id:'00000000-0000-4000-8000-0000000000b1',kind:'print_colors',name:'1色',sort:10},{id:'00000000-0000-4000-8000-0000000000b4',kind:'print_colors',name:'4色（フルカラー）',sort:20},{id:'00000000-0000-4000-8000-0000000000c1',kind:'accessory',name:'ジップ',sort:10},{id:'00000000-0000-4000-8000-0000000000c2',kind:'accessory',name:'バルブ',sort:20}],system_settings:[{id:1,default_exchange_rate:150,default_tax_rate:10,default_cost_ratio:0.5,company_info:{company_name:'ローカル検証',address:'テスト住所'},bank_accounts:[]}],client_contacts:[],brands:[],external_forms:[],notifications:[],deal_productions:[],deal_shipments:[],documents:[],rfq_requests:[],factories:[],inventory_items:[],inventory_transactions:[],inbound_shipments:[],shipment_requests:[],deal_status_history:[],deal_design_files:[],deal_communications:[],deal_receipts:[]};failure=null;slowRead=null;number=1}
 reset()
@@ -23,7 +23,7 @@ const server=http.createServer(async(req,res)=>{
  const parts=[];for await(const chunk of req)parts.push(chunk);const received=Buffer.concat(parts);const body=received.toString();let input={};try{input=body?JSON.parse(body):{}}catch{}
  const url=new URL(req.url,'http://127.0.0.1:55440')
  const send=(data,status=200)=>{res.statusCode=status;res.end(JSON.stringify(data))}
- if(url.pathname==='/__reset'){reset();send({ok:true});return}
+ if(url.pathname==='/__reset'){accessFailure=null;reset();send({ok:true});return}
  if(url.pathname==='/__role'){
   if(!['sales','client','factory','logistics'].includes(input.role)){send({error:'invalid local role'},400);return}
   const factoryId=input.role==='factory'?'77777777-7777-4777-8777-777777777777':null
@@ -36,6 +36,11 @@ const server=http.createServer(async(req,res)=>{
   send({ok:true});return
  }
  if(url.pathname==='/__slowRead'){slowRead=input.table;send({ok:true});return}
+ if(url.pathname==='/__access_failure'){accessFailure=input.kind;send({ok:true});return}
+ if(url.pathname==='/auth/v1/user'&&accessFailure==='auth'){send({message:'Identity unavailable'},503);return}
+ if(url.pathname==='/rest/v1/profiles'&&accessFailure==='profile'){send({message:'Role unavailable'},500);return}
+ if(url.pathname==='/rest/v1/profiles'&&accessFailure==='missing'){send({code:'PGRST116',message:'Unassigned'},406);return}
+ if(url.pathname==='/rest/v1/profiles'&&accessFailure==='unknown'){send({role:'unassigned'});return}
  if(url.pathname==='/__fail'){failure=input.table;send({ok:true});return}
  if(url.pathname==='/__state'){send(db);return}
  if(url.pathname==='/__ai_fail'){db.ai_fail=input.fail===true;send({ok:true});return}
@@ -164,7 +169,10 @@ const server=http.createServer(async(req,res)=>{
    send(rows.slice(offset,offset+limit).map(f=>({marks:{},...f})));return
   }
   if(table==='phase1_handoff_summaries'||table==='phase1_customer_dates'||table==='phase1_handoff_details'){
-   const summary=id=>({desiredOn:db.deals.find(d=>d.id===id)?.desired_delivery_date??null,firstForecastOn:null,originalOn:null,agreedOn:null,etaOn:null,etaFrom:null,actualOn:null,proposedOn:null,updatedAt:null,nextUpdateAt:null,risk:false,openCount:0,next:null,planCount:0,receivedCount:0,partial:false})
+   // Same precedence as bao_handoffs.arrival for the original receipt flow.
+   const confirmedArrival=id=>(db.factory_purchase_orders??[]).some(o=>o.deal_id===id&&o.status==='ordered')?null:
+     (db.deal_receipts??[]).filter(r=>r.deal_id===id&&r.status==='received').map(r=>r.arrived_on).sort().at(-1)??null
+   const summary=id=>({desiredOn:db.deals.find(d=>d.id===id)?.desired_delivery_date??null,firstForecastOn:null,originalOn:null,agreedOn:null,etaOn:null,etaFrom:null,actualOn:confirmedArrival(id),proposedOn:null,updatedAt:null,nextUpdateAt:null,risk:false,openCount:0,next:null,planCount:0,receivedCount:0,partial:false})
    if(table==='phase1_handoff_details'){
     send({audience:input.p_audience,dateId:null,moreDates:false,readonly:false,dates:[],tasks:[],recent:[],staff:[],scopes:[],notices:[],summary:summary(input.p_deal_id)})
    }else send(Object.fromEntries(input.p_deal_ids.map(id=>[id,summary(id)])))

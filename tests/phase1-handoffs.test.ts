@@ -25,6 +25,10 @@ test('delivery · the original promise, most recent agreement, estimate and rece
   assert.equal(japanTime(null),'未記録')
   assert.equal(deliveryMetrics([summary]).original.fraction,null)
   const delivered = {...summary,actualOn:'2027-01-23'}
+  const original = {...delivered,planCount:0,receivedCount:0,partial:false}
+  assert.equal(arrivalMessage(original,0).title,'到着日')
+  assert.equal(foldedSummary(original,false).detail,'到着日 2027/01/23')
+  assert.equal(arrivalMessage(delivered,0).title,'全数の受領日')
   const alternate = {...summary,actualOn:'2027-01-24',etaOn:null,originalOn:null}
   assert.deepEqual(deliveryMetrics([summary,delivered,alternate]),{
     original:{count:1,hit:0,fraction:0},latest:{count:2,hit:2,fraction:1},meanAbsoluteErrorDays:1,forecastCount:1,

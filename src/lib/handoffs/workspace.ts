@@ -55,7 +55,7 @@ export function workspaceOutlook(r: {delivery:DeliveryFacts;desired_delivery_dat
   }
   const info = arrivalMessage(s,asOf)
   const date = s.actualOn || s.etaOn!
-  const basis = s.actualOn ? '受領の記録で確認した日です。'
+  const basis = s.actualOn ? (s.planCount ? '全便の受領を確認した日です。' : '受領確認済みの納品記録にある到着日です。')
     : 'お客様と共有した見込みです。' + (s.partial ? '一部を受領済みです。' : '') +
       (s.nextUpdateAt ? ' 次の更新予定　'+japanTime(s.nextUpdateAt) : '')
   return {

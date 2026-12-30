@@ -23,7 +23,8 @@ export function compareDay(day: string | null, anchor: string | null, name: stri
 }
 
 export function arrivalMessage(s: HandoffSummary, now: number) {
-  if (s.actualOn) return { title: '全数の受領日', value: dateText(s.actualOn), stale: false }
+  // Legacy receipts record arrived_on. Planned legs record the customer's received_on.
+  if (s.actualOn) return { title: s.planCount ? '全数の受領日' : '到着日', value: dateText(s.actualOn), stale: false }
   const stale = (!!s.etaOn && Date.parse(s.etaOn + 'T23:59:59.999+09:00') < now)
     || (!!s.nextUpdateAt && Date.parse(s.nextUpdateAt) <= now)
   const title = stale ? '前回の見込み・再確認が必要' : s.partial ? '残りの到着見込み' : '到着見込み'
@@ -42,7 +43,7 @@ export function foldedSummary(s: HandoffSummary | null | undefined, staff: boole
   if (!s) return { base, badge:'', detail:'' }
   if (!staff) {
     if (s.proposedOn) return { base:'納品日の提案に回答する', badge:'要回答', detail:dateText(s.proposedOn) }
-    if (s.actualOn) return { base:'納品日程の履歴', badge:'', detail:'受領日 '+dateText(s.actualOn) }
+    if (s.actualOn) return { base:'納品日程の履歴', badge:'', detail:(s.planCount?'受領日 ':'到着日 ')+dateText(s.actualOn) }
     return { base, badge:s.risk ? '日程を確認' : s.partial ? '一部受領済み' : '',
       detail:s.etaOn ? '到着見込み '+showRange(s.etaFrom,s.etaOn) : '' }
   }
