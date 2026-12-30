@@ -1,5 +1,6 @@
 'use client'
-import {useEffect,useState,useTransition} from 'react'
+import {useEffect,useRef,useState,useTransition} from 'react'
+import {WorkDialog} from '@/components/ui/work-dialog'
 import {listStorageBills,issueStorageInvoice,emailStorageInvoice,type StorageBill} from '@/lib/actions/storage-billing'
 import {storageInvoiceAmounts,validateStorageInvoice,type StorageInvoiceInput} from '@/lib/utils/storage-invoice'
 import {useWorkflowRequest} from '@/lib/hooks/use-workflow-request'
@@ -11,7 +12,12 @@ const control='w-full rounded-[10px] border border-[#E2E1DA] bg-white p-2 text-[
 const button='rounded-full min-h-[44px] px-4 text-[12px] font-bold border border-[#E2E1DA] disabled:opacity-40'
 export function StorageInvoices({clients}:{clients:{id:string;company_name:string;email?:string|null}[]}){
  const {toast,mailReady}=useUi(),recovery=useWorkflowRequest('storage-invoice','storage_invoice')
- const [pending,start]=useTransition(),[bills,setBills]=useState<StorageBill[]>([]),[error,setError]=useState<string|null>(null),[loading,setLoading]=useState(true),[search,setSearch]=useState(''),[showForm,setShowForm]=useState(false),[issued,setIssued]=useState<StorageBill|null>(null)
+ const [saving,start]=useTransition()
+ const [sending,setSending]=useState(false)
+ const active=useRef(false)
+ const [feedback,setFeedback]=useState<{id:string;warning:string|null}|null>(null)
+ const pending=saving||sending
+ const [bills,setBills]=useState<StorageBill[]>([]),[error,setError]=useState<string|null>(null),[loading,setLoading]=useState(true),[search,setSearch]=useState(''),[showForm,setShowForm]=useState(false),[issued,setIssued]=useState<StorageBill|null>(null)
  const [clientId,setClient]=useState(''),[sendBill,setSendBill]=useState<StorageBill|null>(null)
  const [text,setText]=useState({month:'',issue_date:'',due_date:'',cartons:'',monthly_rate:'',in_count:'0',in_rate:'0',out_count:'0',out_rate:'0',tax_rate:'',recipient:'',payment_details:'',basis:''})
  const [method,setMethod]=useState<'end_of_month'|'mid_month_avg'>('end_of_month'),[confirmed,setConfirmed]=useState(false)
@@ -22,6 +28,29 @@ export function StorageInvoices({clients}:{clients:{id:string;company_name:strin
  const blocked=!recovery.ready?'前回の保存結果を確認しています…':recovery.recovered?'保存済みの請求書を確認してください':missing||(!confirmed?'対象量・料金・期間・宛先・振込先を確認してチェックしてください':null)
  const visible=bills.filter(b=>matchesSearch(search,[b.billing_month,b.snapshot?.document_number,b.snapshot?.client.name,clients.find(c=>c.id===b.client_id)?.company_name]))
  const refresh=async()=>{setLoading(true);try{const r=await listStorageBills();setBills(r.data);setError(r.error)}catch{setError('請求履歴を確認できません')}finally{setLoading(false)}}
+ const send=async()=>{
+  if(active.current||pending||!mailReady||!sendBill||loading||error)return
+  const bill=bills.find(b=>b.id===sendBill.id)
+  if(!bill||bill.email_status||!bill.invoice_document_id||bill.invoice_document_id!==sendBill.invoice_document_id){
+   setSendBill(null)
+   setError('履歴が更新されました。送付先を確認し直してください。')
+   return
+  }
+  active.current=true
+  setSending(true)
+  setFeedback(null)
+  try{
+   const result=await emailStorageInvoice(bill.id)
+   setFeedback({id:bill.id,warning:result.error||null})
+   await refresh()
+  }catch{
+   setError('送信結果を確認できません。再送せず、履歴を再読込してください。')
+  }finally{
+   setSendBill(null)
+   setSending(false)
+   active.current=false
+  }
+ }
  const issue=()=>start(async()=>{
   const invalid=validateStorageInvoice(input)
   if(!clientId||fields.some(([k])=>text[k]==='')||invalid){toast(invalid||'クライアント・数量・単価を入力してください','warn');return}
@@ -56,13 +85,23 @@ export function StorageInvoices({clients}:{clients:{id:string;company_name:strin
   {!loading&&!error&&bills.length>0&&visible.length===0&&<p className="text-[12px]">一致する請求書がありません。検索を解除してください。</p>}
   <div role="list" aria-label="保管請求履歴" className="space-y-2">{visible.map(b=><div role="listitem" aria-label={b.snapshot?.document_number||`${b.billing_month}の旧請求`} key={b.id} className="rounded-[16px] border border-[#E2E1DA] bg-white p-3 flex flex-wrap items-center gap-3 text-[12px]">
    <span>{b.snapshot?.client.name||clients.find(c=>c.id===b.client_id)?.company_name||'旧請求'} / {b.billing_month} / ¥{Number(b.total_amount).toLocaleString('ja-JP')}</span>
-   <span>{b.email_status?({accepted:'メールサービス受理済み',attempting:'送信処理中または結果未確認・再送停止',unknown:'送信結果不明・再送停止',rejected:'送信拒否・再送停止'}[b.email_status]):'未送信'}</span>
-   {b.snapshot?<><a className={`${button} inline-flex items-center`} target="_blank" rel="noreferrer" href={`/api/storage-invoices/${b.id}/pdf`}>PDFを確認</a>{!b.email_status&&<button className={button} disabled={pending||!mailReady} onClick={()=>setSendBill(b)}>送付先を確認</button>}</>:<span>旧請求のsnapshotなし・元資料を確認</span>}
+   <span>{loading?'送付履歴を確認中…':error?'送付履歴が未確認のため送信停止':!b.invoice_document_id?'発行記録を確認':b.email_status?({accepted:'メールサービス受理済み・到達は未確認',attempting:'送信処理中または結果未確認・再送停止',unknown:'送信結果不明・再送停止',rejected:'送信拒否・再送停止'}[b.email_status]):'未送信'}</span>
+   {b.snapshot?<><a className={`${button} inline-flex items-center`} target="_blank" rel="noreferrer" href={`/api/storage-invoices/${b.id}/pdf`}>PDFを確認</a>{!loading&&!error&&b.invoice_document_id&&!b.email_status&&!(feedback?.id===b.id&&!feedback.warning)&&<button type="button" className={button} disabled={pending||!mailReady} onClick={()=>setSendBill(b)}>送付先を確認</button>}</>:<span>旧請求のsnapshotなし・元資料を確認</span>}
+   {feedback?.id===b.id&&!pending&&!error&&!loading&&(
+    feedback.warning?<p role="alert" className="w-full text-[var(--red)]">{feedback.warning}</p>:
+    b.email_status==='accepted'?<p role="status" className="w-full">メールサービスで受理されました。到達は履歴で確認してください</p>:
+    <p role="alert">送付結果と履歴が一致しません。再送せず記録を確認してください。</p>
+   )}
   </div>)}</div>
-  {sendBill&&<div role="dialog" aria-label="請求書メールの確認" className="rounded-[16px] border border-[#351E28] bg-[#FBFAF6] p-4 space-y-2 text-[12px]">
+  {sendBill&&<WorkDialog title="請求書メールの確認" close={()=>setSendBill(null)} busy={pending}>
+   <div className="p-4 space-y-3 text-sm [overflow-wrap:anywhere]">
    <p>{sendBill.snapshot.document_number} / 宛先 {sendBill.snapshot.input.recipient}</p><p>¥{sendBill.snapshot.total.toLocaleString('ja-JP')} / 支払期限 {sendBill.snapshot.input.due_date} / PDF添付</p>
-   <button className={`${button} bg-[#E9F056]`} disabled={pending} onClick={()=>start(async()=>{try{const r=await emailStorageInvoice(sendBill.id);toast(r.error||'メールサービスで受理されました。到達は履歴で確認してください',r.error?'warn':undefined);if(!r.error)setSendBill(null);await refresh()}catch{toast('送信結果を確認できません。メール履歴を確認してください','warn')}})}>この宛先へPDFを送信</button>
-   <button className={`${button} ml-2`} disabled={pending} onClick={()=>setSendBill(null)}>閉じる</button>
-  </div>}
+   {sending&&<p role="status">PDFを準備し、送信結果を確認しています。画面を閉じずにお待ちください。</p>}
+   <div className="flex flex-wrap gap-2">
+    <button type="button" className="work-primary min-h-11" disabled={pending||!mailReady||loading||!!error} onClick={()=>void send()}>{sending?'送信を確認中…':'この宛先へPDFを送信'}</button>
+    <button type="button" className={button} disabled={pending} onClick={()=>setSendBill(null)}>閉じる</button>
+   </div>
+   </div>
+  </WorkDialog>}
  </section>
 }

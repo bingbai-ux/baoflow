@@ -114,3 +114,29 @@ test('factory order search and status filter explain empty results and restore t
  await expect(list).toContainText('订单已取消。');await list.getByRole('searchbox').fill('no matching order');await expect(list).toContainText('没有匹配的结果。');await list.getByRole('button',{name:'清除筛选'}).click()
  await list.getByRole('combobox').selectOption('ordered');await expect(list.getByRole('link')).toHaveCount(1);await expect(list).toContainText('PO-SYNTH-0');await page.setViewportSize({width:390,height:844});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true)
 })
+
+test('保管料請求の送付履歴が取得できない間は未送信と断定せず、再読込だけで回復する',async({page,request})=>{
+ const id='75000000-1200-4000-9100-000000000001'
+ const doc='75000000-1200-4000-9100-000000000002'
+ const create=async(table:string,data:object)=>{
+  const result=await request.post(fixture+'/rest/v1/'+table,{data})
+  expect(result.ok()).toBeTruthy()
+ }
+ await create('storage_billing',{id,client_id:'22222222-2222-4222-8222-222222222222',invoice_document_id:doc,
+  billing_month:'2026-08',total_amount:4510,snapshot:{document_number:'STI-RECHECK',client:{name:'保管試験用'},
+  total:4510,input:{recipient:'synthetic@example.test',due_date:'2026-09-30'}}})
+ await create('document_email_receipts',{document_id:doc,status:'accepted'})
+ await request.post(fixture+'/__fail',{data:{table:'document_email_receipts'}})
+ await page.setViewportSize({width:320,height:720})
+ await page.goto('/inventory?tab=fees')
+ const row=page.getByRole('listitem',{name:'STI-RECHECK'})
+ await expect(row).toContainText('送付履歴が未確認のため送信停止')
+ await expect(row).not.toContainText('未送信')
+ await expect(row.getByRole('button',{name:'送付先を確認'})).toHaveCount(0)
+ await expect(row.getByRole('link',{name:'PDFを確認'})).toBeVisible()
+ await page.getByRole('button',{name:'履歴を再読込',exact:true}).press('Enter')
+ await expect(row).toContainText('メールサービス受理済み・到達は未確認')
+ await expect(row.getByRole('button',{name:'送付先を確認'})).toHaveCount(0)
+ const db=await (await request.get(fixture+'/__state')).json()
+ expect(db.document_email_receipts).toHaveLength(1)
+})

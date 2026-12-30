@@ -62,13 +62,13 @@ function harness(role='sales'){
    calls.push({kind:`${operation}:${table}`})
    if(state.dbFailures.has(`${operation}:${table}`))return {data:null,error:{code:'42501',message:'synthetic DB failure'}}
    if(table==='profiles')return {data:{role:state.role},error:null}
-   let rows=(state.rows[table]||[]).filter(row=>filters.every(([key,value])=>row[key]===value)).slice(0,limit)
+   let rows=(state.rows[table]||[]).filter(row=>filters.every(([key,value])=>Array.isArray(value)?value.includes(row[key]):row[key]===value)).slice(0,limit)
    if(operation==='update')rows.forEach(row=>Object.assign(row,payload))
    if(operation==='delete')state.rows[table]=(state.rows[table]||[]).filter(row=>!rows.includes(row))
    if(operation==='insert'){const row={id:'new-file',...payload};(state.rows[table]||=[]).push(row);rows=[row]}
    return {data:structuredClone(single?(rows[0]||null):rows),error:null}
   }
-  const query: any={select:(_fields?:string)=>query,eq:(key:string,value:unknown)=>{filters.push([key,value]);return query},is:(key:string,value:unknown)=>{filters.push([key,value]);return query},order:()=>query,limit:(n:number)=>{limit=n;return query},insert:(data:Record<string,unknown>)=>{operation='insert';payload=data;return query},update:(data:Record<string,unknown>)=>{operation='update';payload=data;return query},delete:()=>{operation='delete';return query},single:async()=>resolve(true),maybeSingle:async()=>resolve(true),then:(fulfilled:(value:unknown)=>unknown,rejected?:(error:unknown)=>unknown)=>Promise.resolve(resolve()).then(fulfilled,rejected)}
+  const query: any={select:(_fields?:string)=>query,eq:(key:string,value:unknown)=>{filters.push([key,value]);return query},is:(key:string,value:unknown)=>{filters.push([key,value]);return query},order:()=>query,in:(key:string,values:unknown[])=>{filters.push([key,values]);return query},limit:(n:number)=>{limit=n;return query},insert:(data:Record<string,unknown>)=>{operation='insert';payload=data;return query},update:(data:Record<string,unknown>)=>{operation='update';payload=data;return query},delete:()=>{operation='delete';return query},single:async()=>resolve(true),maybeSingle:async()=>resolve(true),then:(fulfilled:(value:unknown)=>unknown,rejected?:(error:unknown)=>unknown)=>Promise.resolve(resolve()).then(fulfilled,rejected)}
   return query
  }}
  const modules=new Map<string,Record<string,any>>()
@@ -100,7 +100,7 @@ function harness(role='sales'){
    if(state.mailThrow)throw new Error('synthetic network timeout')
    return {ok:state.mailResponses.shift()??true,json:async()=>({id:'synthetic-provider-id'})}
   }
-  runInNewContext(compiled.get(relative)!,{exports,module:{exports},require,process:{env},fetch:fakeFetch,Date,File,Promise,Buffer,crypto:nodeRequire('node:crypto').webcrypto,setTimeout,console})
+  runInNewContext(compiled.get(relative)!,{exports,module:{exports},require,process:{env},fetch:fakeFetch,AbortSignal,Date,File,Promise,Buffer,crypto:nodeRequire('node:crypto').webcrypto,setTimeout,console})
   return exports
  }
  return {state,calls,env,designs:load('lib/actions/designs.ts'),thumbnails:load('lib/actions/product-thumbnail.ts'),rfq:load('lib/actions/rfq.ts'),rfqV2:load('lib/actions/rfq-v2.ts'),billing:load('lib/actions/storage-billing.ts'),inventory:load('lib/actions/inventory.ts')}
@@ -240,6 +240,25 @@ test('storage invoice mail attaches saved PDF once with a permanent document cla
  assert.equal(sent.headers['Idempotency-Key'],'storage-invoice/storage-doc')
  assert.deepEqual(body.to,['client@example.test']);assert.match(body.text,/4510/);assert.match(body.text,/2026-09-30/)
  assert.equal(body.attachments[0].filename,'STI-TEST.pdf');assert.equal(Buffer.from(body.attachments[0].content,'base64').toString(),'%PDF-synthetic')
+})
+test('storage billing keeps the PDF but fails closed on unreadable, conflicting or invalid send history',async()=>{
+ const h=harness()
+ const receipts='document_email_receipts'
+ h.state.dbFailures.add('read:'+receipts)
+ const unreadable=await h.billing.listStorageBills()
+ assert.ok(unreadable.error)
+ assert.equal(unreadable.data[0].id,'bill')
+ h.state.dbFailures.clear()
+ const receipt={document_id:'storage-doc',status:'accepted'}
+ for(const rows of [[receipt,receipt],[{...receipt,status:'unsupported'}]]){
+  h.state.rows[receipts]=rows
+  assert.ok((await h.billing.listStorageBills()).error)
+ }
+ h.state.rows[receipts]=[receipt]
+ const loaded=await h.billing.listStorageBills()
+ assert.equal(loaded.error,null)
+ assert.equal(loaded.data[0].email_status,'accepted')
+ assert.ok(!h.calls.some(c=>c.kind==='email'))
 })
 for(const failure of ['rejected','unknown','receipt-save'])test(`storage invoice ${failure} prevents another provider POST`,async()=>{
  const h=harness();if(failure==='rejected')h.state.mailResponses=[false]
