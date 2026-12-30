@@ -1,0 +1,167 @@
+import {chromium} from '@playwright/test'
+import {spawn,spawnSync} from 'node:child_process'
+import {existsSync} from 'node:fs'
+import {once} from 'node:events'
+import assert from 'node:assert/strict'
+import {resolve} from 'node:path'
+import {setTimeout as delay} from 'node:timers/promises'
+import {checkedTarget} from './local-supabase-target.cjs'
+
+const origin='http://127.0.0.1:3200'
+const cli=resolve('node_modules/next/dist/bin/next')
+const matrix='.case-matrix-row:not(.case-matrix-head)'
+const ready='form.case-tools input[type=search]:enabled'
+const rows=async(page,n)=>{
+  await page.waitForFunction(({matrix,n})=>document.querySelectorAll(matrix).length===n,{matrix,n})
+  await page.locator(ready).waitFor()
+}
+const frame=page=>page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done(performance.now())))))
+const cookie=session=>({name:'sb-127-auth-token',value:'base64-'+Buffer.from(JSON.stringify(session)).toString('base64url'),
+  domain:'127.0.0.1',path:'/'})
+
+async function benchmark({page,cohort,events,round,report,full}){
+  const byKind={}
+  const begin=events.length
+  // The cold measurement uses a new browser context (empty HTTP cache).
+  // Warm is a full reload of the same document, not a client-side swap.
+  for(const cycle of ['first','reload']){
+    const r=await (cycle==='first'?page.goto(origin+'/deals',{waitUntil:'commit'}):page.reload({waitUntil:'commit'}))
+    assert.equal(r?.status(),200)
+    const at=events.length
+    await rows(page,100)
+    const usable=await frame(page)
+    const perf=await page.evaluate(async()=>{
+      await document.fonts.ready
+      const n=performance.getEntriesByType('navigation')[0]
+      const resources=performance.getEntriesByType('resource')
+      return {ttfb:n.responseStart,transferred:n.transferSize+resources.reduce((s,r)=>s+r.transferSize,0),
+        html:n.decodedBodySize,resources:resources.length,font:performance.now(),width:document.documentElement.scrollWidth-innerWidth}
+    })
+    assert.ok(perf.width<=1,'Layout extends outside viewport')
+    if(await page.locator('main [role=alert]').count())throw Error('Case list reported an error')
+    byKind[cycle]={usable,ttfb:perf.ttfb,html:perf.html,kb:perf.transferred/1024,resources:perf.resources,font:perf.font,afterHeaders:events.length-at}
+  }
+  const calls=events.slice(begin)
+  if(calls.some(c=>c.status>=400||!c.status))throw Error('REST failure during list measurement')
+  if(!calls.length||!calls.some(c=>c.category==='phase1_handoff_summaries'))throw Error('Insufficient server measurement')
+  if(!round){
+    const categories={}
+    for(const c of calls){
+      const item=categories[c.category]??={count:0,maxMs:0}
+      item.count++
+      item.maxMs=Math.max(item.maxMs,Math.round(c.ms))
+    }
+    report('requests',{cohort,window:'first+reload',categories})
+  }
+  const search=page.locator(ready)
+  await search.fill('PAPER-100')
+  const measured=async(start,n)=>{
+    await rows(page,n)
+    return (await frame(page))-start
+  }
+  const before=events.length
+  let t=await frame(page)
+  await search.press('Enter')
+  const filter=await measured(t,1)
+  assert.match(await page.locator(matrix).innerText(),/PAPER-100/)
+  const see=page.locator('[data-col=preview] button').first()
+  t=await frame(page)
+  await see.press('Enter')
+  await page.locator('dialog[aria-label="案件の概要"]').waitFor()
+  const preview=(await frame(page))-t
+  await page.keyboard.press('Escape')
+  await page.locator('dialog[aria-label="案件の概要"]').waitFor({state:'hidden'})
+  await search.fill('')
+  t=await frame(page)
+  await search.press('Enter')
+  const clear=await measured(t,100)
+  if(events.slice(before).some(c=>['deals','phase1_handoff_summaries','staff_client_finance_summary'].includes(c.category)))
+    throw Error('List navigation refetched the same dataset')
+  byKind.actions={filter,preview,clear}
+  if(full){
+    const item=page.locator(matrix+' [data-col=next] a').first()
+    const action=await item.getAttribute('href')
+    if(!action?.startsWith('/deals/'))throw Error('Missing next action')
+    const beforeAction=performance.now()
+    await item.press('Enter')
+    await page.locator('#case-step-work').waitFor()
+    assert.equal(new URL(page.url()).pathname,new URL(action,origin).pathname)
+    await frame(page)
+    byKind.actions.detail=performance.now()-beforeAction
+  }
+  return byKind
+}
+
+export async function measureBrowser({env,staff,buyer,actor,rounds,report,percentiles}){
+  const {url}=checkedTarget(env)
+  if(url!=='http://127.0.0.1:56081'||env.NEXT_PUBLIC_APP_URL!==origin||existsSync('.next'))throw Error('Clean isolated build required')
+  const pidEnv={...env,NODE_OPTIONS:'--require='+JSON.stringify(resolve('scripts/measure-phase1-observe.cjs'))}
+  const build=spawnSync(process.execPath,[cli,'build'],{env:pidEnv,timeout:240000,encoding:'utf8'})
+  if(build.status!==0)throw Error('Isolated application build failed. Verify the same revision with npm run build.')
+  const server=spawn(process.execPath,[cli,'start','--hostname','127.0.0.1','--port','3200'],{
+    stdio:['ignore','ignore','ignore','ipc'],env:pidEnv})
+  const events=[]
+  server.on('message',entry=>{if(entry.kind==='phase1-local-rest')events.push(entry)})
+  let browser
+  try{
+    let ready=false
+    for(let i=0;i<160&&!ready;i++){
+      if(server.exitCode!==null)throw Error('Local server stopped')
+      try{ready=(await fetch(origin+'/login',{redirect:'error',signal:AbortSignal.timeout(2000)})).ok}
+      catch(err){if(err.cause?.code!=='ECONNREFUSED')throw Error('Local server preflight failed')}
+      if(!ready)await delay(100)
+    }
+    assert.ok(ready)
+    browser=await chromium.launch({channel:'chrome',headless:true,args:[
+      '--disable-background-networking','--disable-component-update','--disable-sync',
+      '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1',
+      '--proxy-server=http://127.0.0.1:9','--proxy-bypass-list=localhost;127.0.0.1',
+    ]})
+    report('runtime',{chrome:browser.version(),node:process.versions.node,rounds})
+    const zones=[['desktop',1366,860],['mobile',390,844]]
+    const violations=[]
+    for(const [cohort,width,height] of zones){
+      const data=[]
+      for(let round=0;round<rounds;round++){
+        const context=await browser.newContext({locale:'ja-JP',viewport:{width,height},serviceWorkers:'block'})
+        try{
+          await context.addCookies([cookie(staff.session)])
+          const page=await context.newPage()
+          page.setDefaultTimeout(20000)
+          page.on('pageerror',()=>violations.push('browser error'))
+          page.on('request',r=>{if(![origin,url,'null'].includes(new URL(r.url()).origin))violations.push('unexpected origin')})
+          page.on('response',r=>{if(r.status()>=500)violations.push('server failure')})
+          if(cohort==='mobile'){
+            const network=await context.newCDPSession(page)
+            await network.send('Network.enable')
+            await network.send('Network.emulateNetworkConditions',{offline:false,latency:60,
+              downloadThroughput:10e6/8,uploadThroughput:3e6/8})
+          }
+          const sample=await benchmark({page,cohort,events,round,report,full:true})
+          data.push(sample)
+        }finally{await context.close()}
+      }
+      for(const label of ['first','reload','actions']){
+        report('timing',{cohort,label,...Object.fromEntries(Object.keys(data[0][label]).map(field=>
+          [field,percentiles(data.map(r=>r[label][field]))]))})
+      }
+    }
+    assert.deepEqual(violations,[])
+    const roles=[['client',buyer,'/portal'],['factory',await actor('factory'),'/factory'],
+      ['logistics',await actor('logistics'),'/logistics']]
+    for(const [role,session,home] of roles){
+      const result=await fetch(origin+'/deals',{redirect:'manual',headers:{cookie:'sb-127-auth-token='+cookie(session.session).value}})
+      if(![302,303,307,308].includes(result.status)||new URL(result.headers.get('location'),origin).pathname!==home)
+        throw Error('Role routing failed: '+role)
+    }
+    report('roles',{externalRedirects:roles.length,customerOwnCases:5})
+  }finally{
+    if(browser)await browser.close()
+    if(server.exitCode===null){
+      const stopped=once(server,'exit')
+      server.kill('SIGTERM')
+      const shutdown=setTimeout(()=>server.kill('SIGKILL'),8000)
+      try{await stopped}finally{clearTimeout(shutdown)}
+    }
+  }
+}

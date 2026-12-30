@@ -11,7 +11,7 @@ const args = process.argv.slice(2)
 const provision = args[0] === '--isolated'
 if (provision) args.shift()
 
-function inspectStack(workdir) {
+export function inspectStack(workdir) {
   const base = join(workdir,'supabase')
   const project = readFileSync(join(base,'config.toml'),'utf8').match(/^project_id\s*=\s*"([^"]+)"/m)?.[1]
   const {url,mailpit,dbPort} = localTarget(project)
@@ -74,9 +74,11 @@ function run(workdir) {
   }
 }
 
-const sandbox = provision ? startSandbox() : null
-try {
-  process.exitCode = run(sandbox?.workdir ?? 'local-supabase')
-} finally {
-  sandbox?.close()
+if (resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)) {
+  const sandbox = provision ? startSandbox() : null
+  try {
+    process.exitCode = run(sandbox?.workdir ?? 'local-supabase')
+  } finally {
+    sandbox?.close()
+  }
 }
