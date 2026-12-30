@@ -34,6 +34,8 @@ try {
     return r.stdout.trim()
   }
   const history=database=>sql(database,`select md5(jsonb_build_object(
+    'stock',(select jsonb_agg(to_jsonb(i) order by id) from public.inventory_items i),
+    'movements',(select jsonb_agg(to_jsonb(t) order by id) from public.inventory_transactions t),
     'quotes',(select jsonb_agg(jsonb_build_array(id,deal_id,quantity,selling_price_jpy,total_billing_jpy,total_billing_tax_jpy,status) order by id) from public.deal_quotes),
     'variants',(select jsonb_agg(jsonb_build_array(id,product_id,variant_label,size_note) order by id) from public.deal_product_variants),
     'confirmations',(select jsonb_agg(to_jsonb(c) order by id) from public.customer_confirmations c),
@@ -64,7 +66,7 @@ try {
       select (select count(*) from public.deal_products)+(select count(*) from public.deal_product_variants);
       rollback;`),'0')
     assert.equal(sql(database,`select count(*) from storage.buckets where not public
-      and id in ('bao-spec-proofs','bao-case-files','bao-work-files')`),'3')
+      and id in ('bao-spec-proofs','bao-case-files','bao-work-files','bao-item-images')`),'4')
   }
   // Stream directly into a new DB in this stack only. No file or real customer copy.
   async function restore(label,exercise){
@@ -115,6 +117,7 @@ try {
   console.log('PASS '+migrations.length+' candidates, 10 old cases, valid, expired, wrong-purpose, changed and cancelled links')
   sql('postgres','begin;\n'+read('tests/fixtures/phase1-evidence.sql')+'\ncommit;')
   const evidence=database=>sql(database,`select md5(jsonb_build_array(
+    (select jsonb_agg(to_jsonb(x) order by x.seq) from bao_warehouse.access_events x),
     (select jsonb_agg(to_jsonb(x) order by x.id) from bao_operations.entries x),
     (select jsonb_agg(to_jsonb(x) order by x.id) from bao_handoffs.dates x),
     (select jsonb_agg(to_jsonb(x) order by x.seq) from bao_handoffs.requests x),
@@ -136,6 +139,15 @@ try {
     assert.equal(result.costs.complete,1)
     assert.equal(result.costs.withinTarget,1)
     assert.equal(result.costs.unclassified,1)
+    assert.equal(sql(database,`begin;
+      set local role authenticated;
+      set local request.jwt.claim.sub='a0000000-0000-4000-8000-000000000002';
+      select (select sum(quantity_on_hand) from inventory_items),(select sum(quantity_delta) from inventory_transactions),
+        (select count(*) from clients),jsonb_array_length(phase1_warehouse_directory()->'clients');
+      set local request.jwt.claim.sub='a0000000-0000-4000-8000-000000000003';
+      select (select count(*) from inventory_items),(select count(*) from inventory_transactions),
+        (select count(*) from clients),jsonb_array_length(phase1_warehouse_directory()->'clients');
+      rollback;`),'88|88|0|1\n0|0|0|0')
   }
   verifyReport('postgres')
   const preserved=evidence('postgres')
@@ -150,6 +162,7 @@ try {
         from public.deals where deal_code='QA-2';
       rollback;`),'true')
     assert.equal(sql(target,`select count(*) from bao_files.staff_parts where registered_at is null and file_id is null`),'1')
+    console.log('PASS legacy inventory 100-12=88, history, image URL and two warehouse accounts with different access')
     console.log('PASS unconfirmed upload is still pending, explicit zero and unknown contract preserved')
     console.log('PASS restored original/revised deadlines, unresolved, unmeasured, zero, negative variance and work history')
 

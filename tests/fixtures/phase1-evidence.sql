@@ -10,6 +10,21 @@ begin
     not exists(select from auth.users where id=who and email='synthetic@example.test')
     or (select count(*) from public.deals)<>10 or exists(select from bao_operations.entries)
     then raise exception 'Expected the disposable 10-case rehearsal'; end if;
+  insert into auth.users(id,email,raw_user_meta_data) values
+    ('a0000000-0000-4000-8000-000000000001','admin@example.test','{}'),
+    ('a0000000-0000-4000-8000-000000000002','warehouse@example.test','{}'),
+    ('a0000000-0000-4000-8000-000000000003','colleague@example.test','{}');
+  insert into public.logistics_partners(id,partner_kind,company_name)
+    values ('b0000000-0000-4000-8000-000000000001','warehouse','Synthetic warehouse');
+  update public.profiles set role='admin' where id='a0000000-0000-4000-8000-000000000001';
+  update public.profiles set role='logistics',logistics_partner_id='b0000000-0000-4000-8000-000000000001',
+    display_name='Custody' where id in ('a0000000-0000-4000-8000-000000000002','a0000000-0000-4000-8000-000000000003');
+  perform set_config('request.jwt.claim.sub','a0000000-0000-4000-8000-000000000001',true);
+  perform public.phase1_warehouse_access(gen_random_uuid(),jsonb_build_object(
+    'decision','allow','operatorId','a0000000-0000-4000-8000-000000000002','operator',jsonb_build_array('Custody','warehouse@example.test'),
+    'partnerId','b0000000-0000-4000-8000-000000000001','partner','Synthetic warehouse',
+    'clientId','22222222-2222-4222-a222-222222222222','client','Synthetic customer',
+    'previous',null,'through',(today+1)::text,'confirmed',true,'reason','Synthetic custody approval'));
   perform set_config('request.jwt.claim.sub',who::text,true);
   for n in 1..4 loop
     select * into strict d from public.deals where deal_code='QA-'||n;
