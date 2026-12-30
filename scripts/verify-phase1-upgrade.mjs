@@ -33,6 +33,38 @@ try {
     }else assert.equal(r.status,0,brief(r.stderr))
     return r.stdout.trim()
   }
+  // Build the comparison from the old schema, not a handpicked set of
+  // columns. The same projection after upgrade ignores fields we added.
+  // Hash rows in the disposable database. Never print or persist raw values.
+  const registry=database=>JSON.parse(sql(database,`
+    select jsonb_agg(jsonb_build_object('schema',n.nspname,'name',c.relname,'columns',(
+      select jsonb_agg(a.attname order by a.attnum) from pg_attribute a
+      where a.attrelid=c.oid and a.attnum>0 and not a.attisdropped
+    )) order by n.nspname,c.relname)
+    from pg_class c join pg_namespace n on n.oid=c.relnamespace
+    where c.relkind in ('r','p') and not c.relispartition
+      and (n.nspname='public' or left(n.nspname,4)='bao_' or
+        (n.nspname='storage' and c.relname='objects') or
+        (n.nspname='auth' and c.relname in ('users','identities')))
+      and not exists(select 1 from pg_depend d where d.classid='pg_class'::regclass
+        and d.objid=c.oid and d.deptype='e')`))
+  const quote=name=>{assert.match(name,/^[a-zA-Z_][a-zA-Z_0-9]*$/);return '"'+name+'"'}
+  const fingerprint=(database,tables,probe='')=>{
+    assert(tables.length && tables.every(t=>t.columns?.length))
+    const selects=tables.map(({schema,name,columns},index)=>`select ${index} as i,count(*) as n,
+      encode(sha256(convert_to(coalesce(string_agg(h,'' order by h),''),'UTF8')),'hex') as digest from (
+        select encode(sha256(convert_to(to_jsonb(row(${columns.map(k=>'r.'+quote(k)).join(',')}))::text,'UTF8')),'hex') h
+        from ${quote(schema)}.${quote(name)} r) q`)
+    const value=JSON.parse(sql(database,`begin ${probe?'':'read only'};set local time zone 'UTC';${probe}
+      select jsonb_agg(jsonb_build_array(n,digest) order by i) from (${selects.join(' union all ')}) all_tables;rollback;`))
+    assert.equal(value.length,tables.length)
+    return value
+  }
+  function assertPreservedFields(database,tables,expected,stage){
+    const current=fingerprint(database,tables)
+    const changed=tables.filter((_,i)=>expected[i][0]!==current[i][0]||expected[i][1]!==current[i][1])
+    assert(!changed.length,stage+' data changed in '+changed.map(t=>t.schema+'.'+t.name).join(', '))
+  }
   const history=database=>sql(database,`select md5(jsonb_build_object(
     'stock',(select jsonb_agg(to_jsonb(i) order by id) from public.inventory_items i),
     'movements',(select jsonb_agg(to_jsonb(t) order by id) from public.inventory_transactions t),
@@ -73,6 +105,7 @@ try {
     const started=performance.now()
     const target='check_'+randomUUID().replaceAll('-','')
     const rows=history('postgres'),permissions=access('postgres')
+    const all=registry('postgres'),baseline=fingerprint('postgres',all)
     sql('postgres','create database '+target)
     try {
       const flags=['--no-publications','--no-subscriptions']
@@ -89,6 +122,9 @@ try {
         p.once('error',reject);p.once('close',resolve)
       })))
       assert.deepEqual(result,[0,0],brief(err))
+      assert.deepEqual(registry(target),all,'Restored column list differs')
+      assertPreservedFields(target,all,baseline,label+' restore')
+      console.log('PASS '+label+' restore: '+all.length+' tables ('+baseline.filter(row=>row[0]).length+' populated) match across all fields')
       assert.equal(history(target),rows,'Restored business records differ')
       assert.equal(access(target),permissions,'Restored policies, grants or functions differ')
       const restoredMs=Math.round(performance.now()-started)
@@ -132,6 +168,15 @@ try {
   const principal=staffHelper()
   assert.ok(principal.endsWith('t\nf\nt'))
   const initial=history('postgres'),permissions=access('postgres')
+  const original=registry('postgres'),oldFields=fingerprint('postgres',original)
+  const client=original.findIndex(t=>t.schema==='public'&&t.name==='clients')
+  assert(client>=0&&oldFields[client][0]>0)
+  // Prove the check detects a same-size edit which the old financial digest
+  // did not include. This disposable synthetic update always rolls back.
+  const probe=fingerprint('postgres',[original[client]],`update public.clients
+    set company_name='QA field verification' where id='22222222-2222-4222-a222-222222222222';`)[0]
+  assert(probe[0]===oldFields[client][0]&&probe[1]!==oldFields[client][1],'Same-size negative control was missed')
+  assertPreservedFields('postgres',original,oldFields,'negative control rollback')
   await restore('Pre-upgrade',target=>{
     assert.deepEqual(memberships(target),previous)
     assert.equal(sql(target,`select public.order_agreement_by_token((select token from public.order_agreements
@@ -142,11 +187,14 @@ try {
   assert.equal(access('postgres'),permissions)
   assert.equal(sql('postgres',"select to_regnamespace('bao_spec') is null"),'t')
   assert.deepEqual(memberships('postgres'),previous)
+  assertPreservedFields('postgres',original,oldFields,'forced rollback')
   console.log('PASS injected failure leaves data, schema and access unchanged')
   sql('postgres','begin;\n'+upgrade+'\ncommit;')
   assert.ok(staffHelper()===principal,'The staff role helper changed privileges, attributes or user isolation')
   assert.deepEqual(orgMetadata(),oldOrganization)
   assert.deepEqual(memberships('postgres'),scoped)
+  assertPreservedFields('postgres',original,oldFields,'upgrade')
+  console.log('PASS all '+original.length+' original tables, '+oldFields.filter(v=>v[0]).length+' populated, same-size negative control detected')
   console.log('PASS customer and factory data follow the current role even with both previous IDs present')
   console.log('PASS staff helper keeps routine identity, owner, privileges and per-statement access')
   assert.equal(history('postgres'),initial)
