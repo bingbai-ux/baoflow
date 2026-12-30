@@ -43,6 +43,7 @@ import { HandoffPanel } from '@/components/handoffs/handoff-panel'
 import { orderWork,type OrderFact } from '@/lib/process/order-work'
 import type {HandoffSummary} from '@/lib/handoffs/types'
 import {workspaceAgenda, workspaceOutlook} from '@/lib/handoffs/workspace'
+import {schedulePriority} from '@/lib/handoffs/priority'
 import {japanTime} from '@/lib/handoffs/domain'
 import {shippingPath,signalEvidence} from '@/lib/handoffs/signals'
 import { reviewForOrder, type ChoosingFactory } from '@/lib/process/factory-review'
@@ -303,6 +304,7 @@ export function DealFlow({
     arrived: !!facts.receipt, receiptConfirmed:facts.receipt?.status==='received', arrivedOn: facts.receipt?.arrivedOn, complete:received,
   }
   const outlook = workspaceOutlook({delivery,desired_delivery_date:dueDate},handoff,today,asOf)
+  const {indicator}=schedulePriority(handoff,outlook,dueDate,today)
   const etaFrom=outlook.kind!=='actual'&&outlook.date===handoff?.etaOn ? handoff?.etaFrom : null
   // 全工程の中で、作業を分けて選べるのは見積依頼と検収だけ。
   const subStepDone: Record<number, boolean> = {
@@ -662,7 +664,7 @@ export function DealFlow({
         <div className="deal-identity">{title}</div>
         <div id="case-info" hidden={!infoOpen}>{caseInfo}</div>
       </header>
-      <StageHeader delivery={delivery} confirmedArrival={!!handoff?.actualOn || !!delivery.receiptConfirmed} etaFrom={etaFrom} agreedOn={handoff?.agreedOn}
+      <StageHeader delivery={delivery} indicator={indicator} confirmedArrival={!!handoff?.actualOn || !!delivery.receiptConfirmed} etaFrom={etaFrom} agreedOn={handoff?.agreedOn}
         complete={complete} dealId={deal.id} stage={shownStage} dueDate={dueDate} today={today} outlook={outlook}
         archived={archived} selected={selStage} onSelect={viewStage} minStage={derivedStage}>
         {close => pills(selStage).length > 1 &&

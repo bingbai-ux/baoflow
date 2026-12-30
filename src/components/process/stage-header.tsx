@@ -14,8 +14,10 @@ import { setProcessStage } from '@/lib/actions/projects'
 import { WorkDialog } from '@/components/ui/work-dialog'
 import { dateText, deliveryOutlook, shipBy, type DeliveryFacts, type DeliveryOutlook } from '@/lib/process/delivery'
 import { useUi } from '@/components/ui/ui-store'
+import type { ArrivalIndicator } from '@/lib/handoffs/priority'
 
-export function StageHeader({ dealId, stage, dueDate, today, outlook, agreedOn, confirmedArrival, etaFrom, complete, delivery, archived, selected, onSelect, minStage = 1, children }: {
+export function StageHeader({ dealId, stage, dueDate, today, outlook, indicator, agreedOn, confirmedArrival, etaFrom, complete, delivery, archived, selected, onSelect, minStage = 1, children }: {
+  indicator: ArrivalIndicator
   agreedOn?:string|null; confirmedArrival?:boolean; etaFrom?:string|null
   dealId: string; stage: number; dueDate: string | null; today: string; outlook: DeliveryOutlook; delivery: DeliveryFacts; complete?: boolean; archived?: boolean
   /** いま作業欄に表示している工程（1〜9）と、その切り替え */
@@ -73,11 +75,11 @@ export function StageHeader({ dealId, stage, dueDate, today, outlook, agreedOn, 
         <div role="group" aria-label="希望日と到着日" className="route-schedule">
         <button type="button" className="route-dates" ref={datesButton} aria-expanded={panel === 'dates'}
           aria-controls="case-dates" onClick={() => setPanel(panel === 'dates' ? null : 'dates')}>
-          <span className="arrival" data-partial={outlook.excludesInspection} data-risk={outlook.kind === 'stale' || (outlook.difference != null && outlook.difference < 0)}>
+          <span className="arrival" data-arrival={indicator.tone}>
             <span>{outlook.title}</span>
             {etaFrom && outlook.date && etaFrom!==outlook.date && <time dateTime={etaFrom}>{dateText(etaFrom)} 〜 </time>}
             {outlook.date ? <time dateTime={outlook.date}>{dateText(outlook.date)}</time> : <strong>{outlook.source === 'receipt' ? '記録なし' : '未算出'}</strong>}
-            {outlook.comparison && <b>{outlook.comparison}</b>}
+            {(outlook.comparison || indicator.note) && <b>{[outlook.comparison,indicator.note].filter(Boolean).join(' ・ ')}</b>}
             {outlook.excludesInspection && <span className="arrival-partial">検査日数を除く</span>}
           </span>
           <span className="stage-due">

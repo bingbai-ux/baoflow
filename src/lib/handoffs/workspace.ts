@@ -9,7 +9,7 @@ import { staffFocus, workCount } from './signals'
 
 export const columnLabels = {
   stage:'工程', next:'担当・次の対応', reply:'回答期限', desired:'希望納期',
-  agreement:'合意日', eta:'到着見込み', updated:'最終更新', owner:'運営担当',
+  agreement:'合意納期', eta:'到着見込み', updated:'最終更新', owner:'運営担当',
   products:'商品数', client:'取引先', change:'当初との差',
 }
 export type Column = keyof typeof columnLabels
@@ -94,7 +94,7 @@ export function caseView(r: CaseListRow, s: HandoffSummary | undefined, selfId: 
   const mine = party === 'us' && !!assigned && assigned === selfId
   const missingOwner = party === 'us' && (primary ? !primary.owner : !r.owner)
   const owner = signal?.owner || primary?.owner || (party === 'us' ? primary ? '担当未定' : r.owner || '担当未定' : PARTY[party])
-  const { target, spare, breach, uncertain } = schedulePriority(s,arrival,r.desired_delivery_date,today)
+  const { target, spare, breach, uncertain, indicator } = schedulePriority(s,arrival,r.desired_delivery_date,today)
   const funds = r.financialHold && r.fundsAtRisk
   const waiting = primary || focus?.origin === 'notice' ? s?.dependentCount ?? 0 : 0
   const short = spare !== null && spare <= 0
@@ -114,7 +114,7 @@ export function caseView(r: CaseListRow, s: HandoffSummary | undefined, selfId: 
   const etaFrom = s?.etaFrom && arrival.kind !== 'actual' && s.etaOn === arrival.date ? s.etaFrom : null
   const originalDiff = arrival.date && s?.originalOn ? diffDays(s.originalOn,arrival.date) : null
   return {
-    ...r, complete, arrival, target, deadline, spare, waiting, uncertain, priorityBasis:s && !complete ? tradeoffs(s,spare,waiting) : '', etaFrom, originalDiff, priority, reason, scheduleRisk, updatedAt, focus, signal, open,
+    ...r, complete, arrival, target, deadline, spare, waiting, uncertain, indicator, priorityBasis:s && !complete ? tradeoffs(s,spare,waiting) : '', etaFrom, originalDiff, priority, reason, scheduleRisk, updatedAt, focus, signal, open,
     party, mine, missingOwner, nextOwner:owner, nextLabel, reviewReceipts, assignedTask:primary, handoff:s, overdue,
     replyAt:signal || focus?.origin==='date' ? null : task?.dueAt || null,
     arrivalText:arrival.date ? (etaFrom && etaFrom!==arrival.date ? dateText(etaFrom)+' 〜 ' : '') + dateText(arrival.date) : '未登録',

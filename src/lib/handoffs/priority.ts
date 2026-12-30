@@ -16,11 +16,25 @@ export function schedulePriority(summary: HandoffSummary | undefined, arrival: D
   const promised = summary?.agreedOn
   const breach = !!promised && arrival.kind !== 'actual' && (promised < today || (days != null && days < 0))
   const uncertain = !!summary && arrival.kind !== 'actual' && !confirmed
-  return { target, confirmed, days, spare, breach, uncertain }
+  // A late reply can make work urgent without making the shipment late.
+  // Only compare against the current promise (or request), never the original one.
+  const indicator = arrivalIndicator(arrival,spare)
+  return { target, confirmed, days, spare, breach, uncertain, indicator }
 }
 
 export function spareLabel(spare: number) {
   return spare < 0 ? `予備日を含め${-spare}日不足` : spare === 0 ? '予備日を引くと余裕なし' : `余裕${spare}日`
+}
+
+export type ArrivalIndicator = { tone: 'normal' | 'review' | 'late' | 'tight'; note: string | null }
+
+function arrivalIndicator(arrival: DeliveryOutlook, spare: number | null): ArrivalIndicator {
+  if (arrival.kind === 'stale' || arrival.kind === 'missing')
+    return {tone:'review',note:null}
+  if (arrival.difference !== null && arrival.difference < 0) return {tone:'late',note:null}
+  if (arrival.excludesInspection) return {tone:'review',note:null}
+  if (spare !== null && spare <= 0) return {tone:'tight',note:spareLabel(spare)}
+  return {tone:'normal',note:null}
 }
 
 export function tradeoffs(s: HandoffSummary, spare: number | null, waiting: number) {

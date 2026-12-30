@@ -216,18 +216,19 @@ export function CaseList({ rows, handoffs, handoffError, asOf, selfId, today, ho
         return <div data-tone={r.deadline.tone}><span>{r.deadline.tone==='done' && !r.complete ? '到着記録あり' : r.deadline.text}</span>
           {r.desired_delivery_date && <small>希望 {dateText(r.desired_delivery_date).slice(5)}</small>}</div>
       }
-      case 'agreement': return <span data-tone={facts?.agreedOn ? r.deadline.tone : undefined} title={facts?.agreedOn ? '最新の合意日 '+dateText(facts.agreedOn) : undefined}>
+      case 'agreement': return <span data-tone={facts?.agreedOn ? r.deadline.tone : undefined} title={facts?.agreedOn ? '最新の合意納期 '+dateText(facts.agreedOn) : undefined}>
         {facts?.agreedOn ? <><span className="case-small-label">合意 </span>{dateText(facts.agreedOn).slice(5)}</> : facts ? '未合意' : '未取得'}
         {facts?.originalOn && <small title={dateText(facts.originalOn)}>当初 {dateText(facts.originalOn).slice(5)}</small>}
         {facts?.proposedOn && <small>再調整中</small>}
       </span>
       case 'change': return r.originalDiff === null ? <span className="case-unknown">比較不可</span> :
-        <span data-tone={r.originalDiff>0?'over':undefined}>{r.originalDiff>0?'+':''}{r.originalDiff}日</span>
+        <span>{r.originalDiff>0?'+':''}{r.originalDiff}日</span>
       case 'eta': return !eta.date
         ? <span className="case-unknown" title={eta.basis}>{r.complete ? '未記録' : facts ? '到着見込み未確定' : '見込み未取得'}</span>
-        : <div className="case-eta" title={r.arrivalText+' ・ '+eta.basis} data-risk={r.scheduleRisk}>
+        : <div className="case-eta" title={[r.arrivalText,eta.comparison,r.indicator.note,eta.basis].filter(Boolean).join(' ・ ')} data-arrival={r.indicator.tone}>
           <span>{eta.kind==='actual'?'到着':eta.kind==='stale'?'要確認':eta.excludesInspection?'検査前':'着見込'} <span className="case-day">{r.etaFrom && r.etaFrom!==eta.date && dateText(r.etaFrom).slice(5)+'〜'}<time dateTime={eta.date}>{dateText(eta.date).slice(5)}</time></span></span>
-          {eta.kind === 'estimate' && eta.difference != null && eta.difference < 0 && <small>{-eta.difference}日遅れの見込</small>}
+          {r.indicator.tone==='late' && eta.difference != null && <small>{-eta.difference}日遅れ{eta.kind==='estimate' && 'の見込'}</small>}
+          {r.indicator.note && r.reason!==r.indicator.note && <small>{r.indicator.note}</small>}
           {r.originalDiff !== null && r.originalDiff !== 0 && !columns.includes('change') && <small>当初比 {r.originalDiff>0?'+':''}{r.originalDiff}日</small>}
           {facts?.partial && <small>一部受領済み</small>}
         </div>
@@ -354,7 +355,7 @@ export function CaseList({ rows, handoffs, handoffError, asOf, selfId, today, ho
           ['希望納期',preview.desired_delivery_date ? formatDate(preview.desired_delivery_date) : '未設定'],
           ['初回の見込み',preview.handoff?.firstForecastOn ? dateText(preview.handoff.firstForecastOn) : preview.handoff ? '未記録' : '未取得'],
           ['当初の約束',preview.handoff?.originalOn ? dateText(preview.handoff.originalOn) : preview.handoff ? '未合意' : '未取得'],
-          ['最新の合意日',preview.handoff?.agreedOn ? dateText(preview.handoff.agreedOn) : preview.handoff ? '未合意' : '未取得'],
+          ['最新の合意納期',preview.handoff?.agreedOn ? dateText(preview.handoff.agreedOn) : preview.handoff ? '未合意' : '未取得'],
           ...(preview.handoff?.proposedOn ? [['回答待ちの提案',dateText(preview.handoff.proposedOn)]] : []),
           ['最終更新',preview.updatedAt ? japanTime(preview.updatedAt) : '未記録'],
           [preview.invoice ? '請求額（税込）' : '採用額（税込）',money(preview)],

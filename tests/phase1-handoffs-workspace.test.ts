@@ -191,6 +191,12 @@ test('queue · use the end of the range and the agreed day, preserve unknowns an
   assert.equal(close.spare,-2)
   assert.equal(close.reason,'予備日を含め2日不足')
   assert.equal(close.scheduleRisk,true)
+  assert.deepEqual(close.indicator,{tone:'tight',note:'予備日を含め2日不足'})
+  assert.equal(view({...schedule,criteria,agreedOn:'2027-01-23'}).indicator.tone,'late')
+  assert.equal(view({...schedule,criteria:{...criteria,reserveDays:0}}).indicator.tone,'tight')
+  assert.equal(view({...schedule,criteria:{...criteria,reserveDays:null}}).indicator.tone,'normal')
+  assert.equal(view({...schedule,criteria,actualOn:'2027-01-22'}).indicator.tone,'normal')
+  assert.equal(view({...schedule,criteria,dateIssue:'stale',nextUpdateAt:'2027-01-09T12:00Z'}).indicator.tone,'review')
   assert.equal(close.arrival.comparison,'合意日どおり')
   assert.doesNotMatch(close.priorityBasis,/費用|契約/)
   assert.equal(view({...schedule,criteria:{...criteria,reserveDays:0,exposureYen:0}}).spare,0)
@@ -204,6 +210,13 @@ test('queue · use the end of the range and the agreed day, preserve unknowns an
     assert.equal(unknown.spare,null)
     assert.equal(unknown.uncertain,true)
   }
+  const beforeInspection={...base.delivery,inspectionRequired:true}
+  assert.equal(view(undefined,{delivery:beforeInspection,desired_delivery_date:'2027-01-20'}).indicator.tone,'late')
+  assert.equal(view(undefined,{delivery:beforeInspection,desired_delivery_date:'2027-01-30'}).indicator.tone,'review')
+  const pending=view({...schedule,next:{...task,dueAt:'2027-01-09T06:00Z'},openCount:1})
+  assert.equal(pending.overdue,true)
+  assert.equal(pending.scheduleRisk,true)
+  assert.equal(pending.indicator.tone,'normal')
   assert.equal(view(undefined).uncertain,false) // failed loads remain explicitly separate
   assert.equal(view({...schedule,criteria,etaOn:null,planCount:0},{delivery:{
     ...base.delivery,inspectionRequired:true}}).uncertain,true)

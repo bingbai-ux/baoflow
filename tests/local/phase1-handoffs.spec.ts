@@ -393,6 +393,8 @@ test('handoffs · date version, identity, partial retry, parallel work and custo
   await expect(matrix.locator('[role=cell][data-col=case] a[id^=case-]')).toHaveCount(3)
   await expect(row).toContainText('工場')
   await expect(row).toContainText('カートンに表示する個数を確認する')
+  await expect(row.locator('.case-eta')).toHaveAttribute('data-arrival','tight')
+  await expect(row).toContainText('予備日を含め2日不足')
   await expect(row).not.toContainText('INTERNAL-')
   const fitsDates = async () => {
     const dates = row.locator('.case-day')
@@ -438,6 +440,9 @@ test('handoffs · date version, identity, partial retry, parallel work and custo
   await expect(page).toHaveURL(new RegExp('#handoff-'+deal+'$'))
   await expect(staffPanel).toBeInViewport()
   await expect(staffPanel).toContainText('カートンに表示する個数を確認する')
+  const arrivalBadge=page.locator('.route-dates .arrival')
+  await expect(arrivalBadge).toHaveAttribute('data-arrival','tight')
+  await expect(arrivalBadge).toContainText('合意日どおり ・ 予備日を含め2日不足')
   await page.screenshot({caret:'initial',animations:'disabled',path:testInfo.outputPath('staff-next-mobile.png')})
   await page.getByRole('link',{name:'← 案件一覧へ戻る'}).click()
   await expect(matrix.locator('#case-'+deal)).toBeVisible()
