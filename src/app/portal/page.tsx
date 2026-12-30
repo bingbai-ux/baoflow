@@ -33,7 +33,7 @@ export default async function PortalHome() {
 
   return (
     <PortalShell {...shell} wide>
-      <ClientPortal clientName={company} items={items} requests={requests} today={todayInJapan()}
+      <ClientPortal asOf={Date.now()} clientName={company} items={items} requests={requests} today={todayInJapan()}
         inbound={inbound} outbound={outbound} deals={deals} dates={dates}/>
     </PortalShell>
   )

@@ -38,14 +38,23 @@ export function canAnswer(d: HandoffDetails, now: number) {
     !!event.nextAt && Date.parse(event.nextAt) > now
 }
 
-export function foldedSummary(s: HandoffSummary | null | undefined, staff: boolean) {
+export function forecastDeadline(s:HandoffSummary|null|undefined){
+  if(!s||s.actualOn)return null
+  const deadline=Math.min(s.etaOn?Date.parse(s.etaOn+'T23:59:59.999+09:00')+1:Infinity,
+    s.nextUpdateAt?Date.parse(s.nextUpdateAt):Infinity)
+  return Number.isFinite(deadline)?deadline:null
+}
+
+export function foldedSummary(s: HandoffSummary | null | undefined, staff: boolean, asOf=0) {
   const base = staff ? '納期と引き継ぎ' : '納品日と到着見込み'
   if (!s) return { base, badge:'', detail:'' }
   if (!staff) {
-    if (s.proposedOn) return { base:'納品日の提案に回答する', badge:'要回答', detail:dateText(s.proposedOn) }
     if (s.actualOn) return { base:'納品日程の履歴', badge:'', detail:(s.planCount?'受領日 ':'到着日 ')+dateText(s.actualOn) }
-    return { base, badge:s.risk ? '日程を確認' : s.partial ? '一部受領済み' : '',
-      detail:s.etaOn ? '到着見込み '+showRange(s.etaFrom,s.etaOn) : '' }
+    const arrival=arrivalMessage(s,asOf)
+    const detail=s.etaOn?arrival.title+' '+arrival.value:
+      '到着見込み 未確認'+(s.nextUpdateAt&&!arrival.stale?' ・ 次回更新予定 '+japanTime(s.nextUpdateAt)+'（日本時間）':'')
+    if (s.proposedOn) return { base:'納品日の提案に回答する', badge:'要回答', detail:dateText(s.proposedOn)+' ・ '+detail }
+    return { base, badge:s.risk||arrival.stale ? '日程を確認' : s.partial ? '一部受領済み' : '',detail }
   }
   const task = s.next
   const derived = staffFocus(s)

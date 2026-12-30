@@ -6,7 +6,7 @@ import { contactReview, dateReview, staffFocus, workCount, shippingFocus, shippi
 import { getHandoffDetails, saveHandoff } from '@/lib/actions/handoffs'
 import { spareLabel } from '@/lib/handoffs/priority'
 import { receiptVariance } from '@/lib/handoffs/forecast'
-import { arrivalMessage, assignmentReason, canAnswer, compareDay, elapsed, foldedSummary, japanTime, noticeLabel, showRange } from '@/lib/handoffs/domain'
+import { arrivalMessage, forecastDeadline, assignmentReason, canAnswer, compareDay, elapsed, foldedSummary, japanTime, noticeLabel, showRange } from '@/lib/handoffs/domain'
 import { bases, type HandoffDetails, type HandoffInput, type HandoffSummary, type Task } from '@/lib/handoffs/types'
 import { PARTY } from '@/lib/process/work'
 import { dateText, diffDays } from '@/lib/process/delivery'
@@ -14,7 +14,7 @@ import { Editor, button, operations, type Edit } from './editor'
 import type { Correspondence } from '@/lib/handoffs/correspondence'
 import { ContactReview } from './contact-review'
 
-type PanelProps = { dealId: string; defaultOpen?: boolean; readOnly?: boolean; initial?: HandoffSummary }
+type PanelProps = { dealId: string; defaultOpen?: boolean; readOnly?: boolean; initial?: HandoffSummary; asOf?:number }
 type Open = (edit: Edit) => void
 const muted = 'text-[12.5px] text-[var(--muted)]'
 const links = 'flex items-center gap-2 flex-wrap'
@@ -197,7 +197,7 @@ function Assignments({ d, now, open, busy }: { d: HandoffDetails; now: number; o
   </section>
 }
 
-function Panel({ dealId, audience, defaultOpen, readOnly, initial, correspondence }: PanelProps & {
+function Panel({ dealId, audience, defaultOpen, readOnly, initial, asOf=0, correspondence }: PanelProps & {
   audience: HandoffDetails['audience']; correspondence?: Correspondence
 }) {
   const [data, setData] = useState<HandoffDetails | null>(null)
@@ -212,7 +212,16 @@ function Panel({ dealId, audience, defaultOpen, readOnly, initial, correspondenc
   const staff = audience === 'staff'
   const anchor = `${staff ? 'handoff' : 'delivery'}-${dealId}`
   const current = data?.summary || (error ? null : initial)
-  const preview = foldedSummary(current,staff)
+  const observedAt=Math.max(now,asOf)
+  const deadline=staff?null:forecastDeadline(current)
+  useEffect(()=>{
+    // Expiring an ETA changes the wording only. Do not request a new date or
+    // send a reminder from the browser, especially for a page of many cases.
+    if(!deadline||deadline<=observedAt)return
+    const timer=setTimeout(()=>setNow(Date.now()),Math.min(2_147_000_000,Math.max(1,deadline-Date.now())))
+    return ()=>clearTimeout(timer)
+  },[deadline,observedAt])
+  const preview = foldedSummary(current,staff,observedAt)
   const focus = staff && current ? staffFocus(current) : null
   const taskFirst = staff && (!focus || focus.origin === 'notice') && data?.tasks.some(t => t.id === data.summary.next?.id)
   const assignments = staff && data && <Assignments d={data} now={now} open={setEdit} busy={busy} />

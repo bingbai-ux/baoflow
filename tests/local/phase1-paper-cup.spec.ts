@@ -215,6 +215,7 @@ test('合成紙カップをリードから版の固定、半額前受、工場�
   await expect(progress).toContainText('お客様の回答待ち')
   await expect(progress.getByRole('img',{name:'お客様向けの進捗 4 / 9 見積提示済み'})).toBeVisible()
   await expect(progress).not.toContainText('見積確定')
+  await expect(progress).toContainText('到着見込み 未確認')
   await expect(progress.locator('summary').first()).not.toContainText('回答')
   await expect(answerQuote).toBeInViewport()
   await expect(answerQuote).toHaveAttribute('href','/portal/documents/'+signed.id)

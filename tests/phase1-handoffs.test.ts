@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { randomUUID } from 'node:crypto'
-import { arrivalMessage, canAnswer, compareDay, deliveryMetrics, elapsed, foldedSummary, japanTime, noticeLabel } from '../src/lib/handoffs/domain'
+import { arrivalMessage, canAnswer, compareDay, deliveryMetrics, elapsed, foldedSummary, forecastDeadline, japanTime, noticeLabel } from '../src/lib/handoffs/domain'
 import { loadCustomerDateSummaries, loadHandoffSummaries, readHandoffDetails } from '../src/lib/handoffs/load'
 import { estimateDelivery, reminderCandidate, responseMinutes, type DeliveryPlan, type ReviewPolicy } from '../src/lib/handoffs/timing'
 import type { HandoffDetails, HandoffSummary, Notice } from '../src/lib/handoffs/types'
@@ -169,4 +169,17 @@ test('follow-up · only eligible candidates, no repeat on reply, inactive target
   assert.equal(noticeLabel({...notice,status:'draft'}),'未送信')
   assert.equal(noticeLabel({...notice,status:'unknown'}),'送信結果不明・再送保留')
   assert.equal(noticeLabel({...notice,status:'rejected'}),'送信失敗')
+})
+
+test('folded ETAs expire at the review deadline or Japanese midnight without inventing a new promise',()=>{
+  const then=Date.parse('2027-01-12T08:00:00Z')
+  assert.equal(forecastDeadline(summary),then)
+  assert.match(foldedSummary(summary,false,then-1).detail,/残りの到着見込み 2027\/01\/22 〜 2027\/01\/24/)
+  assert.match(foldedSummary(summary,false,then).detail,/前回の見込み・再確認が必要/)
+  assert.equal(forecastDeadline({...summary,nextUpdateAt:null}),Date.parse('2027-01-24T15:00:00Z'))
+  assert.equal(forecastDeadline({...summary,actualOn:'2027-01-24'}),null)
+  assert.match(foldedSummary({...summary,etaOn:null},false,then-1).detail,/未確認 ・ 次回更新予定 2027\/01\/12 17:00/)
+  assert.doesNotMatch(foldedSummary({...summary,etaOn:null},false,then).detail,/次回更新予定/)
+  assert.match(foldedSummary({...summary,proposedOn:'2027-01-26'},false,then).detail,/2027\/01\/26 ・ 前回の見込み/)
+  assert.equal(foldedSummary(undefined,false,then).detail,'')
 })

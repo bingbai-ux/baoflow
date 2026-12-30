@@ -32,6 +32,7 @@ interface Props {
   deals: PortalDeal[]
   dates: { rows: Record<string,HandoffSummary>; error: string | null }
   today: string
+  asOf:number
 }
 
 type Tab = 'stock' | 'order' | 'history' | 'shipping' | 'deals'
@@ -39,7 +40,7 @@ type Tab = 'stock' | 'order' | 'history' | 'shipping' | 'deals'
 const inputCls =
   'bg-[#EFEFEA] rounded-[12px] px-3 py-2 text-[13px] font-body text-[#351E28] border border-transparent outline-none focus:border-[#B03616] w-full'
 
-export function ClientPortal({ clientName, items, requests, inbound, outbound, deals, dates, today }: Props) {
+export function ClientPortal({ clientName, items, requests, inbound, outbound, deals, dates, today, asOf }: Props) {
   const {toast}=useUi()
   const [startOrder, setStartOrder] = useState<string | null>(null)
   const offers=deals.filter(d=>dates.rows[d.id]?.proposedOn)
@@ -122,7 +123,7 @@ export function ClientPortal({ clientName, items, requests, inbound, outbound, d
       </div>
       {tab === 'history' && <HistoryTab requests={requests} />}
       {tab === 'shipping' && <ShippingHistory txs={outbound} />}
-      {tab === 'deals' && <DealsTab deals={deals} dates={dates} inbound={inbound} today={today} />}
+      {tab === 'deals' && <DealsTab asOf={asOf} deals={deals} dates={dates} inbound={inbound} today={today} />}
       <details className="partner-extras"><summary>保管料・サンプルの請求書</summary>
         <Link href="/portal/invoices">保管料請求書を確認</Link>
         <Link href="/portal/samples">サンプル請求を確認</Link>
@@ -168,7 +169,7 @@ function ShipmentAction({job,primary=false}:{job:CustomerShipment;primary?:boole
   </div>
 }
 
-function DealsTab({ deals, dates, inbound, today }: Pick<Props,'deals'|'dates'|'inbound'|'today'>) {
+function DealsTab({ deals, dates, inbound, today, asOf }: Pick<Props,'deals'|'dates'|'inbound'|'today'|'asOf'>) {
   const router = useRouter()
   const [refreshing,refresh] = useTransition()
   const [search,searchFor] = useState('')
@@ -231,7 +232,7 @@ function DealsTab({ deals, dates, inbound, today }: Pick<Props,'deals'|'dates'|'
           <p>{task.hint}</p>
           <Link href={task.href} prefetch={false} className="work-primary">{task.label} →</Link>
         </div>}
-        <CustomerDates dealId={d.id} initial={dates.rows[d.id]} />
+        <CustomerDates asOf={asOf} dealId={d.id} initial={dates.rows[d.id]} />
         {pending.length > 0 && <details>
           <summary>倉庫への入庫予定 {pending.length}件</summary>
           <p>倉庫に届く便の予定です。ご指定先へのお届け日は別途ご確認ください。</p>
