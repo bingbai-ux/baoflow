@@ -10,7 +10,7 @@ language sql stable security invoker set search_path='' as $$
     'factoryId',case when p.role::text='factory' then p.factory_id end
   )
   from public.profiles p
-  where p.id=auth.uid() and p.role::text in ('admin','sales','factory','client','logistics')
+  where p.id=(select auth.uid()) and p.role::text in ('admin','sales','factory','client','logistics')
 $$;
 revoke all on function public.phase1_page_actor() from public,anon,authenticated;
 grant execute on function public.phase1_page_actor() to authenticated;

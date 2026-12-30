@@ -99,6 +99,19 @@ try {
   }
   assert.equal(sql('postgres','select count(*) from supabase_migrations.schema_migrations'),'73')
   sql('postgres','begin;\n'+before+'\ncommit;')
+  const staffHelper=()=>sql('postgres',`select (to_jsonb(p)-'prosrc')::text from pg_proc p
+    where oid='public.is_staff()'::regprocedure;
+    begin read only;
+    set local role authenticated;
+    set local request.jwt.claim.sub='11111111-1111-4111-a111-111111111111';
+    select public.is_staff();
+    set local request.jwt.claim.sub='11111111-1111-4111-a111-111111111112';
+    select public.is_staff();
+    set local request.jwt.claim.sub='11111111-1111-4111-a111-111111111111';
+    select public.is_staff();
+    rollback;`)
+  const principal=staffHelper()
+  assert.ok(principal.endsWith('t\nf\nt'))
   const initial=history('postgres'),permissions=access('postgres')
   await restore('Pre-upgrade',target=>{
     assert.equal(sql(target,`select public.order_agreement_by_token((select token from public.order_agreements
@@ -110,6 +123,8 @@ try {
   assert.equal(sql('postgres',"select to_regnamespace('bao_spec') is null"),'t')
   console.log('PASS injected failure leaves data, schema and access unchanged')
   sql('postgres','begin;\n'+upgrade+'\ncommit;')
+  assert.ok(staffHelper()===principal,'The staff role helper changed privileges, attributes or user isolation')
+  console.log('PASS staff helper keeps routine identity, owner, privileges and per-statement access')
   assert.equal(history('postgres'),initial)
   privacy('postgres')
   sql('postgres','begin;\n'+after+'\nrollback;')
