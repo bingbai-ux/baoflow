@@ -316,7 +316,7 @@ export function ProductForm({ dealId, productId, initial, source, catalog, optio
             </div>
             <p className="text-[12.5px] font-bold">仕様の保存先：既存の大きさの補足欄。顧客確認資料には反映されますが、工場見積の固定明細・数量単位にはまだ自動連携しません。送信前に工場向け依頼文へ仕様と図面を明記してください。</p>
             <details><summary className="min-h-11 cursor-pointer font-bold">保存する仕様を確認</summary><pre className="whitespace-pre-wrap break-words font-body text-[12.5px]">{f.sizeNote || '未入力'}</pre></details>
-          </section>
+          </section>}
         </Section>
 
         </>}

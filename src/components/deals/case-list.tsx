@@ -176,7 +176,7 @@ export function CaseList({ rows, selfId, today, home = false, children }: {
         const groupKey = r.client_id || '__unassigned__'
         const startsGroup = grouped && (index === 0 || (ordered[index-1].client_id || '__unassigned__') !== groupKey)
         return <Fragment key={r.id}>{startsGroup && <div className="case-customer-group" role="row">
-          <div role="cell" aria-colspan={7}><strong>{r.client_id ? r.client_name_text || '取引先名未登録' : '取引先未設定'}</strong><small>{groups.get(groupKey)?.length || 0}件</small>
+          <div role="rowheader" aria-colspan={7}><strong>{r.client_id ? r.client_name_text || '取引先名未登録' : '取引先未設定'}</strong><small>{groups.get(groupKey)?.length || 0}件</small>
             {r.client_id && <Link href={'/deals/new?client=' + encodeURIComponent(r.client_id)} aria-label={(r.client_name_text || '取引先') + 'の新規案件を追加'}><Plus size={14}/> 案件追加</Link>}
           </div>
         </div>}<div role="row" className="case-line" data-active={preview?.id === r.id}>
