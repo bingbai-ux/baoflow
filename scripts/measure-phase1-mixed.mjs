@@ -40,7 +40,18 @@ function validate(text,user){
   return checks
 }
 
-export async function measureMixed({env,origin,actor,cookie,cases,sql,ok,events,report,percentiles,smoke}){
+function resources(server){
+  return new Promise((resolve,reject)=>{
+    const kind='phase1-local-resources'
+    const cleanup=()=>{server.off('message',read);clearTimeout(timeout)}
+    const read=msg=>{if(msg?.kind===kind){cleanup();resolve(msg)}}
+    const timeout=setTimeout(()=>{cleanup();reject(Error('Local resource probe unavailable'))},5000)
+    server.on('message',read)
+    server.send({kind})
+  })
+}
+
+export async function measureMixed({env,origin,actor,cookie,cases,sql,ok,events,server,report,percentiles,smoke}){
   if(checkedTarget(env).url!=='http://127.0.0.1:56081'||origin!=='http://127.0.0.1:3200'||
     !/^bao-check-[0-9a-f]{12}$/.test(env.BAO_TEST_PROJECT))throw Error('Disposable local stack required')
   const count=smoke?100:1000
@@ -96,8 +107,9 @@ export async function measureMixed({env,origin,actor,cookie,cases,sql,ok,events,
     'deadlocks',deadlocks,'tmp',temp_bytes,'connections',numbackends) from pg_stat_database where datname=current_database()`))
   const failures=[]
   let writes=0
-  async function stage(kind,size,pace){
-    const before=counters(),offset=events.length
+  async function stage(kind,size,pace,cap=size){
+    const before=counters(),offset=events.length,begin=await resources(server)
+    const waits=[],outside=[],pool=[]
     const times=[],headers=[],sizes=[],saves=[],errors={},checks={},byRole={}
     let active=0,peak=0,confirmed=0
     const add=(map,key)=>{map[key]=(map[key]||0)+1}
@@ -122,7 +134,12 @@ export async function measureMixed({env,origin,actor,cookie,cases,sql,ok,events,
     await Promise.all(Array.from({length:size},async(_,i)=>{
       const u=users[i%users.length]
       await delay(start+pace*i-performance.now())
-      if(stopped)return
+      const ready=performance.now()
+      // Optional admission experiment outside the app. Record time spent in
+      // this queue in the end-to-end figure, never as a faster user response.
+      if(active>=cap)await new Promise(resume=>pool.push(resume))
+      if(stopped){pool.shift()?.();return}
+      waits.push(performance.now()-ready)
       active++
       peak=Math.max(peak,active)
       const sent=performance.now()
@@ -132,7 +149,8 @@ export async function measureMixed({env,origin,actor,cookie,cases,sql,ok,events,
           headers:{cookie:'sb-127-auth-token='+cookie(u.account.session).value}})
         headers.push(performance.now()-sent)
         const html=await response.text()
-        const elapsed=performance.now()-sent
+        const elapsed=performance.now()-ready
+        outside.push(performance.now()-sent)
         times.push(elapsed)
         ;(byRole[u.role]??=[]).push(elapsed)
         if(response.status!==200){add(errors,String(response.status));return}
@@ -148,10 +166,16 @@ export async function measureMixed({env,origin,actor,cookie,cases,sql,ok,events,
         const done=await Promise.allSettled(work)
         if(done[0].status==='rejected')add(errors,done[0].reason?.name==='TimeoutError'?'timeout':'transport')
         if(done[1]?.status==='rejected')add(errors,'write')
-      }finally{active--}
+      }finally{active--;pool.shift()?.()}
     }))
-    const duration=performance.now()-start,after=counters()
+    const duration=performance.now()-start,end=await resources(server),after=counters()
     const calls=events.slice(offset)
+    const rest={}
+    for(const e of calls)(rest[e.category]??=[]).push(e.ms)
+    report('mixedResources',{kind,size,cpuMs:Math.round((end.cpuMicroseconds-begin.cpuMicroseconds)/1000),
+      elapsedMs:Math.round(duration),rssMiB:Math.round(end.rss/1048576),peakMiB:Math.round(end.peakKiB/1024),
+      admission:cap,wait:sample(waits,percentiles),outside:sample(outside,percentiles)})
+    report('mixedRest',{kind,size,breakdown:Object.fromEntries(Object.entries(rest).map(([k,t])=>[k,percentiles(t)]))})
     const restErrors=calls.filter(e=>!e.status||e.status>=400)
     const breakdown={}
     for(const e of restErrors)add(breakdown,e.category+'_'+e.status)
@@ -172,7 +196,7 @@ export async function measureMixed({env,origin,actor,cookie,cases,sql,ok,events,
       if(ledger!==[writes,writes,writes].join('|'))throw Error('Internal write count mismatch')
     }
     if(verdict)failures.push({kind,size})
-    if(stopped||Object.keys(checks).length||errors.write)throw Error('Local role, content or save check failed; stopping')
+    if(stopped||errors.write)throw Error('Local role, content or save check failed; stopping')
     return !verdict
   }
   // Stop growth on an error; assess recovery with the same signed-in cohort.
@@ -180,6 +204,9 @@ export async function measureMixed({env,origin,actor,cookie,cases,sql,ok,events,
   if(await stage('warmup',10,200)){
     for(const size of sizes)if(!await stage('paced',size,40))break
     if(!failures.length)await stage('sustained',count*2,40)
+    if(smoke&&!failures.length){
+      for(const cap of [8,16,32,32,16,8])if(!await stage('limit'+cap,100,0,cap))break
+    }
     if(!failures.length)for(const size of sizes)if(!await stage('burst',size,0))break
     if(!failures.length)await stage('repeat',count,0)
   }

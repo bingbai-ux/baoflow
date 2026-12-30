@@ -20,3 +20,12 @@ globalThis.fetch=async (input,init)=>{
     if(process.connected)process.send({kind:'phase1-local-rest',category,status,ms:performance.now()-start})
   }
 }
+
+// Only aggregate resource use of our own local app server. This hook is
+// outside the application and cannot be enabled by an incoming HTTP request.
+if(process.send)process.on('message',message=>{
+  if(message?.kind!=='phase1-local-resources'||!process.connected)return
+  const cpu=process.cpuUsage()
+  process.send({kind:'phase1-local-resources',cpuMicroseconds:cpu.user+cpu.system,
+    rss:process.memoryUsage().rss,peakKiB:process.resourceUsage().maxRSS})
+})

@@ -189,7 +189,7 @@ export async function measureBrowser({env,staff,buyer,actor,rounds,report,percen
     assert.ok(ready)
     if(mixed){
       const {measureMixed}=await import('./measure-phase1-mixed.mjs')
-      await measureMixed({...mixed,env,actor,origin,cookie,events,report,percentiles,smoke:rounds===2})
+      await measureMixed({...mixed,server,env,actor,origin,cookie,events,report,percentiles,smoke:rounds===2})
       return
     }
     browser=await chromium.launch({channel:'chrome',headless:true,args:[
