@@ -8,6 +8,7 @@ import { createTalkLink, draftTalkReply, postTalk, type TalkContext, type TalkPa
 import type { CommChannel, DealCommunication } from '@/lib/types'
 import type {PreparedTalk} from '@/lib/handoffs/correspondence'
 import { historyText, outgoingText } from '@/lib/process/talk-content'
+import { sameReceipt, talkStatus } from '@/lib/process/talk-receipts'
 import { reviewTalkFlag } from '@/lib/actions/communications'
 import { WorkDialog } from '@/components/ui/work-dialog'
 import { useUi } from '@/components/ui/ui-store'
@@ -130,6 +131,27 @@ export function TalkPanel({ dealId, talks, context, requestedFactory, prepared, 
   const recipientName=party==='client'?context.clientContact:factory?.name??null
   const receipt=context.deliveries?.find(r=>r.party===party&&(party==='client'||r.factoryId===factoryId))
   const revision=receipt?.revision??0
+  const recheck=()=>check(async()=>{
+    let latest
+    try{latest=await talkStatus(createClient(),dealId)}catch{latest=null}
+    if(!latest){
+      requireReview(true)
+      setError('送付履歴を確認できませんでした。送信を止めています。再確認してください。')
+      return
+    }
+    const current=latest.find(r=>r.party===party&&(party==='client'||r.factoryId===factoryId))
+    if(!context.deliveries||!sameReceipt(receipt,current)){
+      requireReview(true)
+      setError('送付履歴を更新しています。最新の記録を読んで再確認してください。')
+      router.refresh()
+      return
+    }
+    // An unchanged pending or unknown claim stays blocked by the receipt.
+    // No need to reread all products, quotes and files to check it.
+    setError(null)
+    requireReview(false)
+    toast('送付履歴を照合しました')
+  })
   const snapshot=JSON.stringify([key,mailTo,recipientName,context.contactId,revision,formId])
   const stale=!!prepared&&(mailTo!==prepared.address||recipientName!==prepared.recipientName||
     prepared.revision!==revision||party==='client'&&context.contactId!==prepared.contactId)
@@ -266,10 +288,7 @@ export function TalkPanel({ dealId, talks, context, requestedFactory, prepared, 
               receipt?<p>{when(receipt.at)}　{receiptText}</p>:<p>送付前にこの宛先の履歴を再確認してください。</p>}
             {unverifiedHere&&receipt?.state==='accepted'&&<p>この画面の下書きが受付済みの内容と同じか、履歴で確認してください。再確認だけでは送信しません。</p>}
             <button type="button" className="ux-text-action min-h-11" disabled={checking||pending}
-              onClick={()=>check(()=>{
-                // A refresh cannot release a durable unknown / pending claim.
-                requireReview(false);setError(null);router.refresh()
-              })}>{checking?'照合中…':'送付履歴を再確認'}</button>
+              onClick={recheck}>{checking?'照合中…':'送付履歴を再確認'}</button>
           </div>}
         {canMail && <p className="text-[11px] text-[#84787D]">{context.replyReady ? '相手がこのメールに返信すると、ここに自動で入ります' : '返信の自動取り込みは未設定です（届いた返信は「相手から届いた」で記録してください）'}</p>}
         <div className="flex flex-wrap justify-end gap-2">

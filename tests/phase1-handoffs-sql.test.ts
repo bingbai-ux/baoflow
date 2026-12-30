@@ -50,6 +50,8 @@ const schema = `
   $$;
   create table public.shipment_customer_receipts(plan_id uuid,quantity integer,received_on date,created_at timestamptz default now());
   create table public.deal_receipts(deal_id uuid,status text,arrived_on date,created_at timestamptz);
+  create table public.chat_rooms(id uuid primary key,deal_id uuid,peer_role text);
+  create table public.chat_messages(room_id uuid,created_at timestamptz,body text);
   create index on public.factory_purchase_orders(deal_id,status);
   create index on public.shipment_plans(deal_id,order_id);
   create index on public.shipment_customer_receipts(plan_id);
@@ -130,6 +132,16 @@ test('handoffs SQL · authorization, immutable versions, obligations, per-plan e
       const staffData=await details()
       assert.equal(staffData.notices.length,1)
       assert.equal(staffData.summary.next?.party,'client')
+      const room=uuid(),unrelated=uuid()
+      await setup(`insert into public.chat_rooms values('${room}','${deal}','client'),('${unrelated}',gen_random_uuid(),'factory');
+        insert into public.chat_messages values ('${room}',now(),'PRIVATE-CHAT'),('${unrelated}',now(),'PRIVATE-OTHER')`)
+      await actor(staff)
+      const active=await details()
+      assert.deepEqual(Object.keys(active.lastChat!),['client'])
+      assert.doesNotMatch(JSON.stringify(active),/PRIVATE-CHAT|PRIVATE-OTHER/)
+      await actor(customer)
+      assert.equal('lastChat' in await details('customer'),false)
+      await actor(staff)
       assert.equal(staffData.summary.agreedOn,null)
       await actor(customer)
       const visible=await details('customer')

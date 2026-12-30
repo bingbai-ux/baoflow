@@ -134,11 +134,13 @@ export function readHandoffDetails(raw: unknown, audience: HandoffDetails['audie
     (pub.beforeOn!==null && !day.test(pub.beforeOn)) || (pub.beforeFrom!==null &&
       (!pub.beforeOn || !day.test(pub.beforeFrom) || pub.beforeFrom>pub.beforeOn)) ||
     Object.keys(pub).some(k=>!['id','day','from','at','nextAt','basis','reason','beforeOn','beforeFrom'].includes(k)))) return null
+  if (d.lastChat!==undefined && (!d.lastChat || typeof d.lastChat!=='object'||Array.isArray(d.lastChat)||
+    Object.entries(d.lastChat).some(([key,time])=>!['client','factory','logistics','unknown'].includes(key)||!instant(time))))return null
   if (d.unresolvedParties!==undefined && (!Array.isArray(d.unresolvedParties) ||
     d.unresolvedParties.some(p=>!['us','client','factory','carrier','warehouse'].includes(p)))) return null
   if (d.proposalNotice!=null && !['accepted','draft','rejected','unknown'].includes(d.proposalNotice)) return null
   if (audience === 'customer') {
-    if ('unresolvedParties' in d || 'proposalNotice' in d || hasStaffFields(d.summary) || d.dates.some(e => 'evidence' in e)
+    if ('lastChat' in d || 'unresolvedParties' in d || 'proposalNotice' in d || hasStaffFields(d.summary) || d.dates.some(e => 'evidence' in e)
       || d.tasks.length || d.recent.length || d.staff.length || d.scopes.length || d.notices.length) return null
     return {
       audience, moreDates: d.moreDates, dateId: d.dateId, readonly: d.readonly, ...(pub ? {publication:pub} : {}),

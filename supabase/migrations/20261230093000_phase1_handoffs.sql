@@ -584,6 +584,15 @@ begin
   end if;
   if not staff or p_before is not null then return state; end if;
   return state||jsonb_build_object(
+    -- A same-party chat can be a reply even if nobody has opened the
+    -- room. Return the time only. Do not mark anything read.
+    'lastChat',coalesce((
+      select jsonb_object_agg(q.audience,q.last_at) from (
+        select coalesce(r.peer_role,'unknown') audience,max(c.created_at) last_at
+        from public.chat_rooms r join public.chat_messages c on c.room_id=r.id
+        where r.deal_id=d.id group by r.peer_role
+      ) q
+    ),'{}'::jsonb),
     -- History is capped, but an unresolved delivery result must never fall
     -- outside the safety check just because unrelated work was added.
     'unresolvedParties',coalesce((select jsonb_agg(distinct party order by party)

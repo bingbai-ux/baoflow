@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
 import {randomUUID} from 'node:crypto'
+import {sameReceipt,type TalkReceipt} from '../src/lib/process/talk-receipts'
 import type {DealCommunication} from '../src/lib/types'
 import {conversationRow,historyText,outgoingText} from '../src/lib/process/talk-content'
 import {dispatchTalk,readTalkReceipts,talkStatus} from '../src/lib/process/talk-dispatch'
@@ -33,6 +34,17 @@ test('only matching accepted receipts name the audience, and internal translatio
 })
 
 const db=(data:unknown,error?:string)=>({rpc:async()=>({data,error:error?{message:error}:null})}) as unknown as Parameters<typeof dispatchTalk>[0]
+
+test('a focused receipt recheck requires the identical destination, version and outcome',()=>{
+  const item:TalkReceipt={party:'client',at:new Date().toISOString(),revision:1,state:'unknown',factoryId:null}
+  assert.ok(sameReceipt(item,{...item}))
+  assert.ok(sameReceipt(undefined,undefined))
+  for(const candidate of [undefined,{...item,state:'accepted' as const},{...item,revision:2},
+    {...item,party:'factory' as const,factoryId:receipt},{...item,at:new Date(0).toISOString()}]){
+    assert.equal(sameReceipt(item,candidate),false)
+    assert.equal(sameReceipt(candidate,item),false)
+  }
+})
 
 test('the delivery check projects only current distinct destinations and handles missing or partial replies',async()=>{
   const row={party:'client',at:new Date().toISOString(),revision:1,state:'unknown',factoryId:null}

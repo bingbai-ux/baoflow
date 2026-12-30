@@ -79,6 +79,7 @@ create table bao_talk.requests (
   notice_id uuid unique references bao_handoffs.notices(id),
   source_id uuid,
   check((notice_id is null)=(source_id is null)),
+  address_version bytea,
   fingerprint text not null check(fingerprint ~ '^[a-f0-9]{64}$'),
   subject text,
   body text,
@@ -87,6 +88,27 @@ create table bao_talk.requests (
 );
 alter table bao_talk.requests enable row level security;
 revoke all on bao_talk.requests from public,anon,authenticated;
+
+-- Bind the reviewed destination to the original request without copying
+-- addresses into the list. Private versions are never returned to callers.
+create function bao_talk.address_version(d public.deals,party text,recipient uuid,display_name text,address text)
+returns bytea language sql stable set search_path='' as $$
+  select sha256(convert_to(jsonb_build_array(d.id,d.deal_code,d.deal_name,d.client_id,
+    d.client_name_text,party,recipient,display_name,btrim(address))::text,'UTF8'))
+$$;
+revoke all on function bao_talk.address_version(public.deals,text,uuid,text,text) from public,anon,authenticated;
+
+-- A private conversation or other communication is evidence to check,
+-- never proof that a particular request was answered. Only the exact
+-- receipt-bound original can be excluded, and never a marked follow-up.
+create function bao_talk.has_exchange(p_deal uuid,p_party text,p_began timestamptz,p_original uuid)
+returns boolean language sql stable set search_path='' as $$
+  select exists(select from public.deal_communications m where m.deal_id=p_deal and m.channel<>'memo'
+      and (m.needs_followup or (m.id is distinct from p_original and (m.occurred_at>=p_began or m.created_at>=p_began))))
+    or exists(select from public.chat_rooms r join public.chat_messages c on c.room_id=r.id
+      where r.deal_id=p_deal and (r.peer_role is null or r.peer_role=p_party) and c.created_at>=p_began)
+$$;
+revoke all on function bao_talk.has_exchange(uuid,text,timestamptz,uuid) from public,anon,authenticated;
 
 create function public.phase1_talk_status(p_deal uuid)
 returns jsonb language plpgsql security invoker stable set search_path='' as $$
@@ -189,8 +211,11 @@ begin
         and not exists(select from bao_handoffs.dates newer
           where newer.deal_id=d.id and newer.client_id=d.client_id and newer.seq>a.seq);
     end if;
-    if started is null or exists(select from public.deal_communications m where m.deal_id=d.id and m.channel<>'memo'
-        and (m.needs_followup or m.occurred_at>=started or m.created_at>=started))
+    -- send_case_chat also locks its room. Check again after an in-flight
+    -- exchange commits, before reserving an unsolicited first contact.
+    perform 1 from public.chat_rooms r where r.deal_id=d.id and (r.peer_role is null or r.peer_role=party_name)
+      order by r.id for share;
+    if started is null or bao_talk.has_exchange(d.id,party_name,started,null)
       or exists(select from public.factories f where f.id is distinct from selected
         and lower(btrim(f.contact_email))=lower(expected_address)
         and exists(select from public.deal_quotes q where q.deal_id=d.id and q.factory_id=f.id))
@@ -202,8 +227,10 @@ begin
   end if;
   insert into public.phase1_talk_receipts(deal_id,created_by,party,factory_id)
      values(d.id,actor,party_name,selected) returning * into x;
-  insert into bao_talk.requests(id,receipt_id,notice_id,source_id,fingerprint,subject,body)
-    values(p_request,x.id,notice.id,source,stamp,title,message);
+  insert into bao_talk.requests(id,receipt_id,notice_id,source_id,fingerprint,subject,body,address_version)
+    values(p_request,x.id,notice.id,source,stamp,title,message,
+      case when source is not null then bao_talk.address_version(d,party_name,coalesce(selected,contact.id),
+        p_letter->>'name',expected_address) end);
   return jsonb_build_object('claimed',true,'state','attempting','receipt',x.id);
 end $$;
 revoke all on function public.phase1_claim_talk_mail(uuid,uuid,jsonb) from public,anon,authenticated;

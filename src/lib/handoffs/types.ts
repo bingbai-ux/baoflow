@@ -102,6 +102,7 @@ export interface HandoffDetails {
   publication?: { id:string; day:string; from:string|null; at:string; nextAt:string; basis:Basis;
     reason:string; beforeOn:string|null; beforeFrom:string|null }
   // These checks cover all live notices. Customers never receive these fields.
+  lastChat?:Partial<Record<'client'|'factory'|'logistics'|'unknown',string>>
   unresolvedParties?: Party[]
   proposalNotice?: NoticeStatus|null
   dates: DateEvent[]

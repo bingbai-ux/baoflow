@@ -55,6 +55,12 @@ test('contact review · an explicit ordered PO determines a factory, never list 
   assert.match(wording.ja,/先日/)
   assert.match(wording.zh!,/预计回复时间/)
   assert.doesNotMatch(JSON.stringify(wording),/internal|PO-002|contact|Factory|@|approve|\d/)
+  for(const lastChat of [{factory:new Date(now).toISOString()},{unknown:new Date(now).toISOString()}]){
+    const result=contactCheck(dealId,{...details,lastChat},source,r,now)
+    assert.match(result.stop,/個別チャット/)
+    assert.equal(result.template,null)
+  }
+  assert.equal(contactCheck(dealId,{...details,lastChat:{client:new Date(now).toISOString()}},source,r,now).template,'remind')
   const draft=check(source,{...task,noticeStatus:'draft'})
   assert.equal(draft.template,'ask')
   assert.doesNotMatch(reviewedWording({...r,status:'draft'},draft,now,now)!.ja,/先日/)

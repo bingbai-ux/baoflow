@@ -28,6 +28,8 @@ test('staff mail claim rechecks the active case, destination and version. Only a
       create table client_contacts(id uuid primary key,client_id uuid,name text,email text,is_primary boolean,created_at timestamptz default now());
       create table factories(id uuid primary key,factory_name text,contact_email text);
       create table deal_quotes(deal_id uuid,factory_id uuid);
+      create table chat_rooms(id uuid primary key default gen_random_uuid(),deal_id uuid,peer_role text);
+      create table chat_messages(room_id uuid,created_at timestamptz default clock_timestamp());
       create table deal_communications(id uuid primary key default gen_random_uuid(),deal_id uuid,author_user_id uuid,author_role text,
         channel text,subject text,body text,occurred_at timestamptz,created_at timestamptz default clock_timestamp(),needs_followup boolean default false,
         followup_date date,is_read boolean default false,updated_at timestamptz default clock_timestamp());
@@ -73,6 +75,12 @@ test('staff mail claim rechecks the active case, destination and version. Only a
     await as()
     await assert.rejects(send(uuid(),{noticeSource:notice}),/TALK_NOTICE_CHANGED/)
     await root("update bao_handoffs.dates set next_at=now()+interval '1 day'")
+    await as()
+    await root(`insert into chat_rooms(deal_id,peer_role) values ('${deal}','client');
+      insert into chat_messages(room_id) select id from chat_rooms`)
+    await as()
+    await assert.rejects(send(uuid(),{noticeSource:notice}),/TALK_NOTICE_CHANGED/)
+    await root("update chat_rooms set peer_role='factory'")
     await as()
     const key=uuid()
     envelope.noticeSource=notice
