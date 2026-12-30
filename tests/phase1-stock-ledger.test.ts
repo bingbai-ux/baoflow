@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
+import {randomUUID} from 'node:crypto'
 import {readFileSync} from 'node:fs'
 import {runInNewContext} from 'node:vm'
 import ts from 'typescript'
 import {readPages} from '../src/lib/supabase/read-pages'
-import {quantityGroups} from '../src/lib/warehouse/stock-ledger'
+import {quantityGroups,stockResult,stockVersion} from '../src/lib/warehouse/stock-ledger'
 
 test('入出庫 · 巻と個を合計せず、未確認の単位も別にする',()=>{
   assert.deepEqual(quantityGroups([
@@ -67,5 +68,28 @@ test('工場発注と在庫履歴 · 1001件目まで照合し、途中の障害
     assert.equal(order.orders.length,0)
     assert.ok(history.error)
     assert.equal(history.txs.length,0)
+  }
+})
+
+test('受付結果 · 読み戻しは正しい記録と入出庫番号が必要。変更・応答不明・再照合を区別する',()=>{
+  const id=randomUUID()
+  const movementId=randomUUID()
+  const row={id,client_id:randomUUID(),deal_id:null,unit:'巻',quantity_on_hand:12,cartons_on_hand:null,updated_at:'2027-01-02T04:00Z'}
+  assert.deepEqual(stockVersion({...row,secret:'internal'} as unknown as Parameters<typeof stockVersion>[0]),
+    {id,client:row.client_id,deal:null,unit:'巻',quantity:12,cartons:null,updatedAt:row.updated_at})
+  const valid={state:'recorded',itemId:id,movementId,createdAt:row.updated_at}
+  for(const check of [true,false]){
+    assert.deepEqual(stockResult({...valid,private:'omit'},null,check),valid)
+    for(const data of [null,{},[],{...valid,movementId:undefined},{...valid,itemId:'bad'},{...valid,createdAt:'yesterday'}])
+      assert.equal(stockResult(data,null,check).state,'unknown')
+    for(const message of ['lost','STOCK_REQUEST_CHANGED','aborted']){
+      assert.equal(stockResult(valid,{message},check).state,'unknown')
+    }
+  }
+  assert.equal(stockResult({state:'unconfirmed'},null,false).state,'unknown')
+  assert.equal(stockResult({state:'unconfirmed'},null,true).state,'unconfirmed')
+  for(const message of ['STOCK_CHANGED','STOCK_DEAL_CHANGED','STOCK_DENIED','在庫が足りません']){
+    assert.equal(stockResult(null,{code:'P0001',message},false).state,'rejected')
+    assert.equal(stockResult(null,{code:'P0001',message},true).state,'unknown')
   }
 })

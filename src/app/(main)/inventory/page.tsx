@@ -48,7 +48,7 @@ export default async function InventoryPage({ searchParams }: Props) {
     : 'stock'
 
   return (
-    <InventoryTabs
+    <InventoryTabs actor={user.id}
       initialTab={initialTab}
       key={dealId || 'all'}
       focus={focus?.data ? { ...focus.data,

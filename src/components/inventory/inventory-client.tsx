@@ -9,14 +9,14 @@ import { useRouter } from 'next/navigation'
 import {
   type InventoryItemRow,
   type InventoryTxRow,
-  createInventoryItem,
-  recordInventoryTransaction,
   listItemTransactions,
   uploadInventoryItemPhoto,
 } from '@/lib/actions/inventory'
 import { useUi } from '@/components/ui/ui-store'
 import { formatDate } from '@/lib/utils/format'
-import { quantityGroups } from '@/lib/warehouse/stock-ledger'
+import { useStockEntry } from './stock-entry'
+import { todayInJapan } from '@/lib/process/stages'
+import { quantityGroups,stockVersion } from '@/lib/warehouse/stock-ledger'
 import type { ClientOpt as ClientOption, DealOpt as DealOption } from './inventory-tabs'
 import {SearchField,matchesSearch} from '@/components/ui/search-field'
 
@@ -27,10 +27,12 @@ const TX_LABEL: Record<InventoryTxRow['tx_type'], string> = {
 }
 
 export function InventoryClient({
+  actor,
   items,
   clients,
   deals,
 }: {
+  actor:string
   items: InventoryItemRow[]
   clients: ClientOption[]
   deals: DealOption[]
@@ -62,12 +64,12 @@ export function InventoryClient({
           onClick={() => setShowNew((v) => !v)}
           className="rounded-full bg-[#E9F056] text-[#666C14] text-[12.5px] font-extrabold px-5 py-2.5 hover:brightness-95 transition-[filter] whitespace-nowrap"
         >
-          {showNew ? '入庫フォームを閉じる' : '届いた商品を入庫する'}
+          {showNew ? '入庫フォームを閉じる' : '新しい商品を登録して入庫'}
         </button>
       </div>
 
       {showNew && (
-        <NewItemForm clients={clients} deals={deals} onDone={() => setShowNew(false)} />
+        <NewItemForm actor={actor} clients={clients} deals={deals} onDone={() => setShowNew(false)} />
       )}
 
       {items.length>0&&<SearchField label="商品・クライアントで検索" value={search} onChange={setSearch} count={visibleItems.length}/>}
@@ -75,7 +77,7 @@ export function InventoryClient({
       {items.length === 0 && !showNew ? (
         <div className="bg-white rounded-[16px] border border-[#E2E1DA] px-5 py-8 text-[12.5px] text-[#84787D] font-body">
           在庫はまだありません。発注した商品が物流倉庫に届いたら
-          「届いた商品を入庫する」から登録してください。
+          「新しい商品を登録して入庫」から登録してください。
         </div>
       ) : (
         <div className="bg-white rounded-[16px] border border-[#E2E1DA] overflow-x-auto">
@@ -89,7 +91,7 @@ export function InventoryClient({
             <span className="text-right">操作</span>
           </div>
           {visibleItems.map((item) => (
-            <ItemRow key={item.id} item={item} />
+            <ItemRow actor={actor} key={item.id} item={item} />
           ))}
         </div>
       )}
@@ -97,7 +99,7 @@ export function InventoryClient({
   )
 }
 
-function ItemRow({ item }: { item: InventoryItemRow }) {
+function ItemRow({ item,actor }: { item: InventoryItemRow;actor:string }) {
   const [open, setOpen] = useState(false)
   const [form, setForm] = useState<'inbound' | 'outbound' | null>(null)
   const [txs, setTxs] = useState<InventoryTxRow[] | null>(null)
@@ -197,7 +199,7 @@ function ItemRow({ item }: { item: InventoryItemRow }) {
       {open && (
         <div id={`movements-${item.id}`} className="min-w-0 bg-[var(--row)] border-t px-4 py-3">
           {form && (
-            <TxForm
+            <TxForm key={form} actor={actor}
               item={item}
               type={form}
               onDone={() => { setForm(null); refreshTxs() }}
@@ -297,45 +299,30 @@ function PhotoUpload({ item }: { item: InventoryItemRow }) {
 }
 
 function TxForm({
+  actor,
   item,
   type,
   onDone,
   onCancel,
 }: {
+  actor:string
   item: InventoryItemRow
   type: 'inbound' | 'outbound'
   onDone: () => void
   onCancel: () => void
 }) {
-  const router = useRouter()
-  const { toast } = useUi()
-  const [pending, startTransition] = useTransition()
+  const {submit:save,locked,pending,feedback}=useStockEntry(actor,'movement/'+item.id,onDone)
+  const [seen]=useState(()=>stockVersion(item))
   const [qty, setQty] = useState('')
-  const [date, setDate] = useState(new Date().toISOString().slice(0, 10))
+  const [date, setDate] = useState(todayInJapan())
   const [destination, setDestination] = useState('')
   const [note, setNote] = useState('')
 
   const isOut = type === 'outbound'
 
-  const submit = () => {
-    startTransition(async () => {
-      const r = await recordInventoryTransaction({
-        item_id: item.id,
-        tx_type: type,
-        quantity: Number(qty),
-        occurred_on: date,
-        destination: isOut ? destination : null,
-        note,
-      })
-      if (r.success) {
-        toast(`${isOut ? '出庫' : '入庫'}を記録しました(${item.item_name})`)
-        router.refresh()
-        onDone()
-      } else {
-        toast(r.error || '記録に失敗しました', 'warn')
-      }
-    })
-  }
+  const submit=()=>void save({kind:'movement',seen,input:{
+    item_id:item.id,tx_type:type,quantity:Number(qty),occurred_on:date,destination:isOut?destination:null,note,
+  }})
 
   const inputCls =
     'bg-white rounded-[12px] border border-[#E2E1DA] px-3 py-1.5 text-[12px] font-body text-[#351E28] outline-none focus:border-[#351E28]'
@@ -345,13 +332,18 @@ function TxForm({
       <p className="text-[12px] font-bold text-[#351E28] mb-2">
         {isOut ? 'この商品を出庫する' : 'この商品を追加入庫する'}
       </p>
-      <div className="flex flex-wrap items-end gap-2">
+      {feedback}
+      <fieldset disabled={locked} className="flex min-w-0 flex-wrap items-end gap-2">
+        <legend className="text-[13px] mb-2">保存前の在庫　{seen.quantity.toLocaleString('ja-JP')}{seen.unit}
+          {qty&&Number.isSafeInteger(Number(qty))&&Number(qty)>0&&
+            <> → 保存後　{(seen.quantity+(isOut?-1:1)*Number(qty)).toLocaleString('ja-JP')}{seen.unit}</>}
+        </legend>
         <label className="flex flex-col gap-1 text-[10.5px] text-[#84787D]">
-          数量({item.unit})
+          数量({seen.unit})
           <input type="number" min={1} value={qty} onChange={(e) => setQty(e.target.value)} className={`${inputCls} w-[100px] fc-num`} placeholder="0" />
         </label>
         <label className="flex flex-col gap-1 text-[10.5px] text-[#84787D]">
-          日付
+          日付（日本時間）
           <input type="date" value={date} onChange={(e) => setDate(e.target.value)} className={`${inputCls} fc-num`} />
         </label>
         {isOut && (
@@ -367,7 +359,7 @@ function TxForm({
         <button
           type="button"
           onClick={submit}
-          disabled={pending || !qty}
+          disabled={locked || !qty || !date}
           className="rounded-full bg-[#351E28] text-[#C9A2B8] text-[11.5px] font-bold px-4 py-2 hover:brightness-95 disabled:opacity-50"
         >
           {pending ? '記録中…' : isOut ? 'この内容で出庫する' : 'この内容で入庫する'}
@@ -379,23 +371,23 @@ function TxForm({
         >
           やめる
         </button>
-      </div>
+      </fieldset>
     </div>
   )
 }
 
 function NewItemForm({
+  actor,
   clients,
   deals,
   onDone,
 }: {
   clients: ClientOption[]
   deals: DealOption[]
+  actor:string
   onDone: () => void
 }) {
-  const router = useRouter()
-  const { toast } = useUi()
-  const [pending, startTransition] = useTransition()
+  const {submit:save,locked,pending,feedback}=useStockEntry(actor,'new',onDone)
   const [f, setF] = useState({
     item_name: '',
     item_code: '',
@@ -406,36 +398,25 @@ function NewItemForm({
     warehouse_name: '',
     first_quantity: '',
     first_cartons: '',
-    first_arrived_at: new Date().toISOString().slice(0, 10),
+    first_arrived_at: todayInJapan(),
     note: '',
   })
   const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) =>
     setF((prev) => ({ ...prev, [k]: e.target.value }))
 
-  const submit = () => {
-    startTransition(async () => {
-      const r = await createInventoryItem({
-        item_name: f.item_name,
-        item_code: f.item_code || null,
-        spec_note: f.spec_note || null,
-        unit: f.unit || '個',
-        client_id: f.client_id || null,
-        deal_id: f.deal_id || null,
-        warehouse_name: f.warehouse_name || null,
-        first_quantity: Number(f.first_quantity),
-        first_cartons: f.first_cartons ? Number(f.first_cartons) : null,
-        first_arrived_at: f.first_arrived_at || null,
-        note: f.note || null,
-      })
-      if (r.success) {
-        toast(`入庫を記録しました(${f.item_name})`)
-        router.refresh()
-        onDone()
-      } else {
-        toast(r.error || '登録に失敗しました', 'warn')
-      }
-    })
-  }
+  const submit=()=>void save({kind:'new',input:{
+    item_name: f.item_name,
+    item_code: f.item_code || null,
+    spec_note: f.spec_note || null,
+    unit: f.unit.trim(),
+    client_id: f.client_id || null,
+    deal_id: f.deal_id || null,
+    warehouse_name: f.warehouse_name || null,
+    first_quantity: Number(f.first_quantity),
+    first_cartons: f.first_cartons ? Number(f.first_cartons) : null,
+    first_arrived_at: f.first_arrived_at || null,
+    note: f.note || null,
+  }})
 
   const inputCls =
     'bg-[#EFEFEA] rounded-[12px] px-3 py-2 text-[12.5px] font-body text-[#351E28] border border-transparent outline-none focus:border-[#E2E1DA] w-full'
@@ -443,10 +424,12 @@ function NewItemForm({
 
   return (
     <div className="bg-white rounded-[16px] border border-[#E2E1DA] p-5 mb-3">
-      <p className="text-[15px] font-bold text-[#351E28] mb-1">届いた商品を入庫する</p>
+      <p className="text-[15px] font-bold text-[#351E28] mb-1">新しい商品を登録して入庫</p>
       <p className="text-[11.5px] text-[#84787D] font-body mb-4">
-        物流倉庫に届いた商品を台帳に登録します。どのクライアントの在庫かを必ず選んでください。
+        顧客から預かった商品はクライアントを選択してください。未指定の在庫は社内だけに表示されます。
       </p>
+      {feedback}
+      <fieldset disabled={locked} className="min-w-0">
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
         <label className={labelCls}>
           商品名(必須)
@@ -458,7 +441,7 @@ function NewItemForm({
             const client_id=e.currentTarget.value
             setF(prev=>({...prev,client_id,deal_id:''}))
           }} className={inputCls}>
-            <option value="">(選択)</option>
+            <option value="">未指定（社内のみ）</option>
             {clients.map((c) => (
               <option key={c.id} value={c.id}>{c.short_name || c.company_name}</option>
             ))}
@@ -478,6 +461,10 @@ function NewItemForm({
           </select>
         </label>
         <label className={labelCls}>
+          数量の単位
+          <input value={f.unit} onChange={set('unit')} className={inputCls} placeholder="個・枚・巻 など"/>
+        </label>
+        <label className={labelCls}>
           入庫数量(必須)
           <input type="number" min={1} value={f.first_quantity} onChange={set('first_quantity')} className={`${inputCls} fc-num`} placeholder="0" />
         </label>
@@ -486,7 +473,7 @@ function NewItemForm({
           <input type="number" min={0} value={f.first_cartons} onChange={set('first_cartons')} className={`${inputCls} fc-num`} placeholder="任意" />
         </label>
         <label className={labelCls}>
-          入庫日
+          入庫日（日本時間）
           <input type="date" value={f.first_arrived_at} onChange={set('first_arrived_at')} className={`${inputCls} fc-num`} />
         </label>
         <label className={labelCls}>
@@ -506,7 +493,7 @@ function NewItemForm({
         <button
           type="button"
           onClick={submit}
-          disabled={pending || !f.item_name || !f.first_quantity}
+          disabled={locked || !f.item_name.trim() || !f.unit.trim() || !f.first_quantity || !f.first_arrived_at}
           className="rounded-full bg-[#E9F056] text-[#666C14] text-[12.5px] font-extrabold px-5 py-2.5 hover:brightness-95 disabled:opacity-50"
         >
           {pending ? '登録中…' : 'この内容で入庫する'}
@@ -519,6 +506,7 @@ function NewItemForm({
           やめる
         </button>
       </div>
+      </fieldset>
     </div>
   )
 }

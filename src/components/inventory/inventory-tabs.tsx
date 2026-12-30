@@ -30,6 +30,7 @@ export interface DealOpt {
 export type InventoryTab = 'stock' | 'inbound' | 'requests' | 'shipping' | 'fees'
 
 interface Props {
+  actor:string
   initialTab: InventoryTab
   focus: InboundFocus | null
   items: InventoryItemRow[]
@@ -42,6 +43,7 @@ interface Props {
 
 export function InventoryTabs({
   initialTab,
+  actor,
   focus,
   items,
   clients,
@@ -77,7 +79,7 @@ export function InventoryTabs({
 
       </header>
       <SectionNavigation label="在庫管理の表示" items={TABS} value={tab} onChange={setTab} />
-      {tab === 'stock' && <InventoryClient items={items} clients={clients} deals={deals} />}
+      {tab === 'stock' && <InventoryClient actor={actor} items={items} clients={clients} deals={deals} />}
       {tab === 'inbound' && (
         <InboundSection
           shipments={shipments}

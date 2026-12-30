@@ -155,8 +155,23 @@ try {
   assert.equal(history('postgres'),initial)
   console.log('PASS '+migrations.length+' candidates, 10 old cases, valid, expired, wrong-purpose, changed and cancelled links')
   sql('postgres','begin;\n'+read('tests/fixtures/phase1-evidence.sql')+'\ncommit;')
+  assert.equal(history('postgres'),initial)
+  // A staff-only new item, independent of the old customer stock above.
+  // It must be restored together with the receipt for its first transaction.
+  const stockKey='f3000000-0000-4000-8000-000000000010'
+  const stockCommand=`select public.phase1_stock_entry('${stockKey}','new',
+    '{"item_name":"Synthetic separate stock","unit":"roll","first_quantity":13}',null)`
+  const postStock=database=>JSON.parse(sql(database,`begin;
+    set local role authenticated;
+    set local request.jwt.claim.sub='11111111-1111-4111-a111-111111111111';
+    ${stockCommand};
+    commit;`))
+  const posted=postStock('postgres')
+  assert.equal(posted.state,'recorded')
+  const includingNewStock=history('postgres')
   const evidence=database=>sql(database,`select md5(jsonb_build_array(
     (select jsonb_agg(to_jsonb(x) order by x.seq) from bao_warehouse.access_events x),
+    (select jsonb_agg(to_jsonb(x) order by x.request_id) from bao_stock.receipts x),
     (select jsonb_agg(to_jsonb(x) order by x.id) from bao_operations.entries x),
     (select jsonb_agg(to_jsonb(x) order by x.id) from bao_handoffs.dates x),
     (select jsonb_agg(to_jsonb(x) order by x.seq) from bao_handoffs.requests x),
@@ -199,6 +214,11 @@ try {
     assert.deepEqual(memberships(target),scoped)
     assert.equal(evidence(target),preserved,'New work entries, promises, receipts or factory assessments differ')
     verifyReport(target)
+    assert.deepEqual(postStock(target),posted)
+    assert.equal(history(target),includingNewStock)
+    assert.equal(sql(target,`select count(*),sum(quantity_on_hand) from inventory_items
+      where item_name='Synthetic separate stock'`),'1|13')
+    console.log('PASS restored manual entry returns the original receipt without another movement')
     // A restored pending letter cannot be sent again. Exercise the late
     // positive proof twice against this independent copy, then roll it back.
     sql(target,`begin;
@@ -255,7 +275,7 @@ try {
     privacy(target)
     sql(target,'begin;\n'+after+'\ncommit;')
     assert.equal(sql(target,"select count(*) from public.order_agreements where status='agreed'"),'1')
-    assert.equal(history('postgres'),initial)
+    assert.equal(history('postgres'),includingNewStock)
   })
 } finally {
   close()

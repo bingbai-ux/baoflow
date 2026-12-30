@@ -38,7 +38,7 @@ export default async function LogisticsHome() {
     throw new Error('担当範囲と入出庫の情報を確認できませんでした')
   }
   return <PortalShell {...shell}>
-    <LogisticsPortal
+    <LogisticsPortal actor={profile.id}
       shipments={inb.shipments.map(row=>({...row,client:clients.get(row.client_id!)!}))}
       requests={reqs.requests.map(row=>({...row,client:clients.get(row.client_id)!}))}
       items={inv.items.map(row=>({...row,client:clients.get(row.client_id!)!}))}

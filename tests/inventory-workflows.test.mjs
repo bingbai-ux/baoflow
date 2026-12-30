@@ -87,3 +87,74 @@ test('inventory atomic workflows: regression cases without external services',as
   await db.exec("set test.app_role='client'");await assert.rejects(rpc(db,'ship_shipment_request_atomic',client),/権限/);await assert.rejects(rpc(db,'receive_inbound_shipment_atomic',client,[]),/権限/);await db.exec("set test.app_role='sales'")
  })
 })
+
+test('manual stock · a lost success, an intervening edit, scope changes and trigger failure do not double or misdirect a delivery',async t=>{
+  const db=await setup()
+  t.after(()=>db.close())
+  await db.exec(`create role anon;
+    create schema bao_warehouse;
+    create function bao_warehouse.client_ids() returns uuid[] language sql stable as $$ select '{}'::uuid[] $$;
+    alter table deals add column client_id uuid,add column archived_at timestamptz;
+    insert into deals(id,client_id) values('${other}','${client}');`)
+  const request='b0000000-0000-4000-a000-000000000001'
+  const movement='b0000000-0000-4000-a000-000000000002'
+  const correction='b0000000-0000-4000-a000-000000000003'
+  const pending='b0000000-0000-4000-a000-000000000004'
+  await db.exec(await readFile(new URL('../supabase/migrations/20261230123000_phase1_stock_entry.sql',import.meta.url),'utf8'))
+  await db.exec('set role authenticated')
+  const command=(key,kind='check',fields=null,seen=null)=>rpc(db,'phase1_stock_entry',key,kind,fields,seen)
+  assert.deepEqual(await command(request),{state:'unconfirmed'})
+  const fields={item_name:'紙容器',client_id:client,deal_id:other,first_quantity:10,first_cartons:2,unit:'枚'}
+  await assert.rejects(command(request,'new',{...fields,client_id:other}),/STOCK_DEAL_CHANGED/)
+  const receipt=await command(request,'new',fields)
+  const id=receipt.itemId
+  assert.equal(receipt.state,'recorded')
+  assert.equal(await stock(db,id),10)
+  assert.deepEqual(await command(request,'new',fields),receipt)
+  assert.deepEqual(await command(request),receipt)
+  assert.equal(await count(db,'inventory_items'),1)
+  assert.equal(await count(db,'inventory_transactions'),1)
+  await assert.rejects(command(request,'new',{...fields,first_quantity:11}),/STOCK_REQUEST_CHANGED/)
+  const version=async()=> (await db.query(`select jsonb_build_object('id',id,'client',client_id,'deal',deal_id,
+    'unit',unit,'quantity',quantity_on_hand,'cartons',cartons_on_hand,'updatedAt',updated_at) as seen
+    from inventory_items where id=$1`,[id])).rows[0].seen
+  const original=await version()
+  const add={item_id:id,tx_type:'inbound',quantity:5,cartons_delta:1,note:'試験'}
+  await assert.rejects(command(movement,'movement',add,{...original,unit:'巻'}),/STOCK_CHANGED/)
+  const posted=await command(movement,'movement',add,original)
+  assert.equal(await stock(db,id),15)
+  assert.deepEqual(await command(movement,'movement',add,original),posted)
+  assert.equal(await stock(db,id),15)
+  assert.equal((await version()).cartons,3)
+  assert.equal(await count(db,'inventory_transactions'),2)
+  await assert.rejects(command(movement,'movement',{...add,quantity:6},original),/STOCK_REQUEST_CHANGED/)
+  await assert.rejects(command(correction,'movement',add,original),/STOCK_CHANGED/)
+  await assert.rejects(command(correction,'movement',{...add,quantity:20,tx_type:'outbound'},await version()),/在庫が足りません/)
+  assert.deepEqual(await command(correction),{state:'unconfirmed'})
+  await command(correction,'movement',{...add,tx_type:'outbound',cartons_delta:-1},await version())
+  assert.equal(await stock(db,id),10)
+  assert.equal((await version()).cartons,2)
+  assert.deepEqual(await command(movement),posted)
+  await assert.rejects(command(pending,'movement',add,original),/STOCK_CHANGED/)
+  await assert.rejects(db.exec('delete from bao_stock.receipts'),/permission denied/)
+  await assert.rejects(db.exec('insert into bao_stock.receipts default values'),/permission denied/)
+  await db.exec("set test.app_role='client'")
+  await assert.rejects(command(movement),/STOCK_DENIED/)
+  await db.exec("set test.app_role='factory'")
+  await assert.rejects(command(movement,'movement',add,original),/STOCK_DENIED/)
+  await db.exec("set test.app_role='admin'")
+  assert.deepEqual(await command(movement),{state:'unconfirmed'})
+  await assert.rejects(command(movement,'movement',add,await version()),/STOCK_REQUEST_CHANGED/)
+  await db.exec("set test.app_role='sales'")
+  assert.equal(await stock(db,id),10)
+  await db.exec(`reset role;alter table bao_stock.receipts add constraint simulate check(request_id<>'${pending}');set role authenticated`)
+  await assert.rejects(command(pending,'movement',add,await version()),/simulate/)
+  assert.equal(await stock(db,id),10)
+  assert.deepEqual(await command(pending),{state:'unconfirmed'})
+  assert.equal(await count(db,'inventory_transactions'),3)
+  await assert.rejects(count(db,'bao_stock.receipts'),/permission denied/)
+  await db.exec('reset role')
+  assert.equal(await count(db,'bao_stock.receipts'),3)
+  await db.exec('reset role;set role anon')
+  await assert.rejects(command(request),/permission denied/)
+})

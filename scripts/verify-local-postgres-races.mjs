@@ -27,7 +27,14 @@ async function race(label,user,a,b,{oneFails=false,sameResult=false,role='authen
  const results=await Promise.all([pa,pb]);assert.ok(blocked,`${label}: no database lock wait observed`);
  assert.equal(results.filter(r=>r.code===0).length,oneFails?1:2,results.map(r=>r.stderr).join('\n'));
  if(oneFails) assert.match(results.find(r=>r.code!==0).stderr,denial);
- if(sameResult){const parsed=results.map(r=>JSON.parse(r.stdout.split('\n').find(line=>line.startsWith('{'))));assert.equal(parsed[0].orderId,parsed[1].orderId)}
+ if(sameResult){
+   const field=sameResult===true?'orderId':sameResult
+   // set_config() prints the test claims before the business result.
+   // Missing identifiers must fail, even if both sessions omit them.
+   const ids=results.map(r=>JSON.parse(r.stdout.split('\n').filter(line=>line.startsWith('{')).at(-1))?.[field])
+   assert.ok(ids.every(v=>typeof v==='string'&&/^[a-f0-9-]{36}$/.test(v)))
+   assert.equal(ids[0],ids[1])
+ }
  console.log(`PASS ${label}: separate connections observed lock wait; ${oneFails?'one safely rejected':'both completed safely'}`)
 }
 async function denied(user,statement,pattern){const r=await tx(user,statement);assert.notEqual(r.code,0,'forbidden operation succeeded');if(pattern)assert.match(r.stderr,pattern)}
@@ -77,6 +84,21 @@ try{
  await race('same-receipt',id.logistics,`select receive_inbound_shipment_atomic('${id.receive}','[{"line_id":"${id.receiveLine}","received_quantity":5}]')`,`select receive_inbound_shipment_atomic('${id.receive}','[{"line_id":"${id.receiveLine}","received_quantity":5}]')`);assert.equal(await number(`select quantity_on_hand from inventory_items where id=(select item_id from inbound_shipment_items where id='${id.receiveLine}')`),5)
  const manual=`select record_inventory_transaction_atomic('{"item_id":"${id.stock3}","tx_type":"outbound","quantity":7}')`
  await race('manual-oversell',id.logistics,manual,manual,{oneFails:true});assert.equal(await number(`select quantity_on_hand from inventory_items where id='${id.stock3}'`),3)
+ const stockSeen=()=>sql(`select jsonb_build_object('id',id,'client',client_id,'deal',deal_id,'unit',unit,
+   'quantity',quantity_on_hand,'cartons',cartons_on_hand,'updatedAt',updated_at) from inventory_items where id='${id.stock3}'`)
+ const post=(request,seen)=>`select phase1_stock_entry('${request}','movement',
+   '{"item_id":"${id.stock3}","tx_type":"inbound","quantity":5}','${seen}')`
+ const stockRequest=randomUUID(), firstPost=post(stockRequest,await stockSeen())
+ const checkStock=`select phase1_stock_entry('${stockRequest}','check',null,null)->>'state'`
+ await race('stock-repeat',id.logistics,firstPost,firstPost,{sameResult:'movementId'})
+ assert.equal(await scalar(id.logistics,checkStock),'recorded')
+ assert.equal(await scalar(id.sales,checkStock),'unconfirmed')
+ assert.equal(await number(`select quantity_on_hand from inventory_items where id='${id.stock3}'`),8)
+ const sameView=await stockSeen()
+ await race('stock-two-views',id.logistics,post(randomUUID(),sameView),post(randomUUID(),sameView),
+   {oneFails:true,second:id.sales,denial:/STOCK_CHANGED/})
+ assert.equal(await number(`select quantity_on_hand from inventory_items where id='${id.stock3}'`),13)
+ assert.equal(await number(`select count(*) from bao_stock.receipts where item_id='${id.stock3}'`),2)
  await race('quote-selection',id.sales,`select select_quote_atomic('${id.q1}')`,`select select_quote_atomic('${id.q2}')`);assert.equal(await number(`select count(*) from deal_quotes where deal_id='${id.deal}' and status='approved'`),1)
  const selected=await sql(`select id from deal_quotes where deal_id='${id.deal}' and status='approved'`)
  await race('same-factory-order',id.sales,`select create_factory_order_atomic('${selected}','${id.factory}','PO-A-${runId}')`,`select create_factory_order_atomic('${selected}','${id.factory}','PO-B-${runId}')`,{sameResult:true});assert.equal(await number(`select count(*) from factory_purchase_orders where deal_id='${id.deal}'`),1)
@@ -121,6 +143,8 @@ try{
    {second:id.logistics,oneFails:true,denial:/WAREHOUSE_DENIED|row-level security|権限/})
  assert.equal(await number(`select quantity_on_hand from inventory_items where id='${id.stock1}'`),countBefore)
  assert.equal(await scalar(id.logistics,'select count(*) from inventory_items'),'0')
+ assert.equal(await scalar(id.logistics,checkStock),'unconfirmed')
+ await denied(id.logistics,firstPost,/STOCK_DENIED/)
  // A direct edit is allowed while assigned. Repeat the withdrawal while the
  // edit waits on an item lock. Its statement started with a valid grant.
  const renewed=randomUUID(),withdrawn=randomUUID()
