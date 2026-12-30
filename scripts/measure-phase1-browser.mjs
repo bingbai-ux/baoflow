@@ -176,7 +176,7 @@ export async function measureBrowser({env,staff,buyer,actor,rounds,report,percen
   const server=spawn(process.execPath,[cli,'start','--hostname','127.0.0.1','--port','3200'],{
     stdio:['ignore','ignore','ignore','ipc'],env:pidEnv})
   const events=[]
-  server.on('message',entry=>{if(entry.kind==='phase1-local-rest')events.push(entry)})
+  server.on('message',entry=>{if(entry.kind==='phase1-local-rest')events.push({...entry,seenAt:performance.now()})})
   let browser
   try{
     let ready=false
@@ -195,23 +195,27 @@ export async function measureBrowser({env,staff,buyer,actor,rounds,report,percen
     report('runtime',{chrome:browser.version(),node:process.versions.node,rounds})
     const zones=[['desktop',1366,860],['mobile',390,844]]
     const violations=[]
+    async function observe(context,cohort){
+      await context.addCookies([cookie(staff.session)])
+      const page=await context.newPage()
+      page.setDefaultTimeout(20000)
+      page.on('pageerror',()=>violations.push('browser error'))
+      page.on('request',r=>{if(![origin,url,'null'].includes(new URL(r.url()).origin))violations.push('unexpected origin')})
+      page.on('response',r=>{if(r.status()>=500)violations.push('server failure')})
+      if(cohort==='mobile'){
+        const network=await context.newCDPSession(page)
+        await network.send('Network.enable')
+        await network.send('Network.emulateNetworkConditions',{offline:false,latency:60,
+          downloadThroughput:10e6/8,uploadThroughput:3e6/8})
+      }
+      return page
+    }
     for(const [cohort,width,height] of zones){
       const data=[]
       for(let round=0;round<rounds;round++){
         const context=await browser.newContext({locale:'ja-JP',viewport:{width,height},serviceWorkers:'block'})
         try{
-          await context.addCookies([cookie(staff.session)])
-          const page=await context.newPage()
-          page.setDefaultTimeout(20000)
-          page.on('pageerror',()=>violations.push('browser error'))
-          page.on('request',r=>{if(![origin,url,'null'].includes(new URL(r.url()).origin))violations.push('unexpected origin')})
-          page.on('response',r=>{if(r.status()>=500)violations.push('server failure')})
-          if(cohort==='mobile'){
-            const network=await context.newCDPSession(page)
-            await network.send('Network.enable')
-            await network.send('Network.emulateNetworkConditions',{offline:false,latency:60,
-              downloadThroughput:10e6/8,uploadThroughput:3e6/8})
-          }
+          const page=await observe(context,cohort)
           const sample=await benchmark({page,cohort,events,round,report,full:true})
           data.push(sample)
         }finally{await context.close()}
@@ -220,6 +224,56 @@ export async function measureBrowser({env,staff,buyer,actor,rounds,report,percen
         report('timing',{cohort,label,...Object.fromEntries(Object.keys(data[0][label]).map(field=>
           [field,percentiles(data.map(r=>r[label][field]))]))})
       }
+    }
+    // Writes run after both read-only cohorts. Each write changes a new
+    // private evidence string on one synthetic case. Await the record from
+    // Postgres, the refreshed UI and a second, independent authenticated read.
+    const sample=await staff.client.from('deals').select('id').eq('deal_code','PAPER-001').single()
+    if(sample.error||!sample.data?.id)throw Error('Missing local measurement case')
+    const id=sample.data.id
+    for(const [cohort,width,height] of zones){
+      const context=await browser.newContext({locale:'ja-JP',viewport:{width,height},serviceWorkers:'block'})
+      try{
+        const page=await observe(context,cohort)
+        await page.goto(origin+'/deals/'+id+'#handoff-'+id)
+        const panel=page.locator('#handoff-'+id)
+        const times=[]
+        for(let i=0;i<rounds;i++){
+          const summary=panel.locator('summary').filter({hasText:'対応の優先条件'})
+          await summary.waitFor({state:'visible'})
+          if(!await summary.evaluate(el=>el.parentElement.open))await summary.press('Enter')
+          await panel.getByRole('button',{name:'優先条件を記録',exact:true}).press('Enter')
+          const form=page.getByRole('dialog',{name:'優先条件を記録'})
+          const proof='LOCAL-'+cohort+'-'+String(i).padStart(4,'0')
+          await form.getByLabel(/確認した根拠/).fill(proof)
+          const submit=form.getByRole('button',{name:'優先条件を記録',exact:true})
+          await submit.focus()
+          const start=events.length
+          const issued=performance.now()
+          await submit.press('Enter')
+          await page.waitForFunction(({id,proof})=>{
+            const node=document.getElementById('handoff-'+id)
+            return !!node && !node.querySelector('[aria-busy=true]') &&
+              node.textContent.includes(proof) && !document.querySelector('dialog[open]')
+          },{id,proof})
+          await frame(page)
+          const finished=performance.now()
+          const requests=events.slice(start)
+          if(requests.some(c=>c.status>=400||!c.status))throw Error('Unexpected server response during save')
+          const writes=requests.filter(c=>c.category==='phase1_handoff_apply')
+          assert.equal(writes.length,1,'Expected one handoff transaction')
+          const refresh=requests.filter(c=>c.category==='phase1_handoff_details')
+          assert.ok(refresh.length,'Post-save confirmation missing')
+          const fresh=await staff.client.rpc('phase1_handoff_details',{p_deal_id:id,p_audience:'staff',p_before:null})
+          if(fresh.error||fresh.data?.summary?.criteria?.evidence!==proof)throw Error('Saved value differs from the screen')
+          const first=writes[0]
+          assert.ok(first.seenAt>=issued && first.seenAt<=finished)
+          times.push({dbRoundTrip:first.ms,acknowledged:first.seenAt-issued,confirmed:finished-issued,
+            afterWrite:finished-first.seenAt,requests:requests.length})
+        }
+        report('timing',{cohort,label:'save',...Object.fromEntries(Object.keys(times[0]).map(k=>
+          [k,percentiles(times.map(x=>x[k]))]))})
+      }finally{await context.close()}
     }
     assert.deepEqual(violations,[])
     const roles=[['client',buyer,'/portal'],['factory',await actor('factory'),'/factory'],

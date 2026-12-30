@@ -6,11 +6,12 @@ import {mkdir,writeFile} from 'node:fs/promises'
 import {checkedTarget} from '../../scripts/local-supabase-target.cjs'
 const {url,mailpit}=checkedTarget(process.env)
 const admin=createClient(url,process.env.LOCAL_SUPABASE_SERVICE_KEY!,{auth:{persistSession:false,autoRefreshToken:false}})
-const publicClient=createClient(url,process.env.LOCAL_SUPABASE_ANON_KEY!,{auth:{persistSession:false,autoRefreshToken:false}})
+const caller=()=>createClient(url,process.env.LOCAL_SUPABASE_ANON_KEY!,{auth:{persistSession:false,autoRefreshToken:false}})
 const clientId=randomUUID(),clientName=`Synthetic browser client ${clientId}`,factoryId=randomUUID(),factoryName=`代表検証工場 ${factoryId}`
 test('actual local Supabase representative workflow with distinct authenticated business roles',async({page,context},testInfo)=>{
  const createdUsers:string[]=[];let currentDealId:string|undefined
  const sessions=new Map<string,unknown>()
+ const connections=new Map<string,ReturnType<typeof caller>>()
  try{
   const c=await admin.from('clients').insert({id:clientId,company_name:clientName,email:'client@example.test'});if(c.error)throw Error(c.error.message)
   const config=await admin.from('system_settings').select('id').limit(1).maybeSingle();if(config.error)throw Error(config.error.message)
@@ -50,6 +51,8 @@ test('actual local Supabase representative workflow with distinct authenticated 
     client_id:role==='client'?clientId:null,factory_id:role==='factory'?factoryId:null,
     logistics_partner_id:role==='driver'?carrier:role==='logistics'?warehouse:null}).eq('id',created.data.user.id)
    if(profile.error)throw Error(profile.error.message)
+   const publicClient=caller()
+   connections.set(role,publicClient)
    const logged=await publicClient.auth.signInWithPassword({email,password});if(logged.error||!logged.data.session)throw Error('Local authentication failed')
    sessions.set(role,logged.data.session)
   }
@@ -137,6 +140,36 @@ test('actual local Supabase representative workflow with distinct authenticated 
  for(const name of ['版代','色指定費','中国国内送料','国際送料','その他費用']){await pricingDialog.getByLabel(name+'の総額',{exact:true}).fill('0');await pricingDialog.getByLabel(name+'を確認',{exact:true}).check()}
  await pricingDialog.getByRole('button',{name:'価格・費目を確認',exact:true}).click();await expect(pricingDialog).toContainText('DB確認済み');await pricingDialog.getByRole('button',{name:'この内容で新しい価格版を保存',exact:true}).click();await expect(pricingDialog).not.toBeVisible()
  const revision=await admin.from('deal_quotes').select('id,pricing_snapshot').eq('deal_id',dealId).eq('source_type','pricing_revision').single();if(revision.error)throw Error(revision.error.message);expect(revision.data.pricing_snapshot.fx.kind).toBe('manual_confirmed');expect(revision.data.pricing_snapshot.sample_costs_included).toBe(false)
+ // Test the exact linked customer, factory, warehouse and carrier against
+ // known, nonempty cost lines. An empty table is not proof of isolation.
+ const pricingInput={mode:'ratio',value:0.5,tax_rate:10,fx:{rate:150,reference:'Synthetic source',as_of:'2026-09-30T00:00:00Z',confirmed:true},
+   cost_lines:['plate','color','domestic_freight','international_freight','other'].map(kind=>({key:kind,kind,name:kind,amount:0,currency:'USD',confirmed:true}))}
+ const priceArgs={p_quote_id:revision.data.id,p_input:pricingInput}
+ const preview=await connections.get('sales')!.rpc('preview_quote_pricing_v2',priceArgs)
+ expect(preview.error).toBeNull()
+ expect(preview.data).toBeTruthy()
+ const checkCosts=async(name:string,db:ReturnType<typeof caller>)=>{
+   const internal=name==='sales'||name==='admin'
+   const lines=await db.from('quote_cost_lines').select('id').eq('quote_id',priceArgs.p_quote_id)
+   expect(lines.error).toBeNull()
+   if(internal)expect(lines.data!.length).toBeGreaterThanOrEqual(5)
+   else expect(lines.data).toHaveLength(0)
+   const recalc=await db.rpc('preview_quote_pricing_v2',priceArgs)
+   if(internal){
+     expect(recalc.error).toBeNull()
+     expect(recalc.data).toEqual(preview.data)
+   } else {
+     expect(recalc.error?.message).toMatch(/Sales or administrator/)
+     const write=await db.rpc('save_quote_pricing_v2',{...priceArgs,p_request_id:randomUUID(),p_expected:preview.data})
+     expect(write.error?.message).toMatch(/Sales or administrator/)
+   }
+   const direct=await db.from('quote_cost_lines').insert({quote_id:priceArgs.p_quote_id,
+     line_key:'forbidden',kind:'custom',name:'Synthetic override',amount:1,currency:'USD',amount_usd:1})
+   expect(direct.error?.code).toBe('42501')
+ }
+ for(const [name,connection] of connections) await checkCosts(name,connection)
+ expect((await caller().rpc('preview_quote_pricing_v2',priceArgs)).error?.code).toBe('42501')
+
  await page.locator(`[data-quote-id="${revision.data.id}"]`).getByRole('button',{name:'この価格で採用',exact:true}).click();await expect(page.getByRole('button',{name:'採用を解除',exact:true})).toBeVisible()
  const quote=(await state()).deal_quotes.find((q:{deal_id:string,status:string})=>q.deal_id===dealId&&q.status==='approved');expect(quote.quantity).toBe(1000);expect(quote.factory_id).toBe(factoryId)
  await page.goto(dealPath+'/documents');await expect(page.getByRole('button',{name:'この内容で発行する',exact:true})).toBeDisabled();await page.getByLabel('発行時に確認したJPY/USD',{exact:true}).fill('150');await page.getByLabel('発行時レートと全採用版の金額・PDFを確認しました',{exact:true}).check();await page.getByRole('button',{name:'この内容で発行する',exact:true}).click();await expect(page.getByText('発行履歴 (1)',{exact:true})).toBeVisible()
@@ -168,6 +201,8 @@ test('actual local Supabase representative workflow with distinct authenticated 
  await role('logistics');await page.goto('/logistics')
  await expect(page.getByRole('heading',{name:'担当する顧客が未設定です'})).toBeVisible()
  await permission(true)
+ await checkCosts('logistics',connections.get('logistics')!)
+
  await role('logistics');await page.goto('/logistics');await page.getByRole('button',{name:'届いた → 検収して入庫',exact:true}).click();await page.getByRole('button',{name:'この数で入庫を確定する',exact:true}).click();await expect.poll(async()=>(await state()).inventory_items[0]?.quantity_on_hand).toBe(1000)
  // Extend the actual journey through storage billing and a captured PDF email before shipment.
  await role('sales');await page.goto('/inventory');await page.getByText(clientName,{exact:true}).click()

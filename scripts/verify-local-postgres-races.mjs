@@ -1,9 +1,14 @@
-// ONLY the explicitly authorized, isolated local Supabase container. No URLs/credentials.
-// Synthetic rows use random UUIDs and are cleaned in finally; no other containers are inspected.
+// One fresh local stack for each run. No caller-supplied projects or endpoints.
+import { startSandbox } from './local-supabase-stack.mjs'
+import { inspectStack } from './run-local-supabase-e2e.mjs'
+import { realpathSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import assert from 'node:assert/strict'
-const docker='/opt/homebrew/bin/docker', context='colima', container='supabase_db_baoflow-codex-20260930'
+if(process.argv.length!==2)throw Error('No project arguments allowed for this disposable run')
+const docker='/opt/homebrew/bin/docker', context='colima'
+let container
+const warehouse=randomUUID(),grant=randomUUID()
 const runId=randomUUID(), app=`bao-race-${runId.slice(0,8)}`
 const id=Object.fromEntries(['admin','sales','clientUser','logistics','factoryUser','factoryOtherUser','client','otherClient','factory','otherFactory','deal','product','variant','q1','q2','stock1','stock2','stock3','otherStock','r1','r2','r3','receive','receiveLine'].map(k=>[k,randomUUID()]))
 const dockerRun=args=>new Promise(resolve=>{const p=spawn(docker,['--context',context,...args],{stdio:['pipe','pipe','pipe']});let stdout='',stderr='';p.stdout.on('data',b=>stdout+=b);p.stderr.on('data',b=>stderr+=b);p.on('error',e=>resolve({code:-1,stdout,stderr:e.message}));p.on('close',code=>resolve({code,stdout,stderr}));p.stdin.end()})
@@ -13,21 +18,24 @@ function auth(user,role='authenticated'){return `set local role ${role};select s
 const tx=(user,text,hold=0,name=app)=>raw(`begin;set local application_name='${name}';set local statement_timeout='8s';${auth(user)}${text};${hold?`select pg_sleep(${hold});`:''}commit;`)
 const number=async q=>Number(await sql(q))
 const scalar=async(user,q)=>{const r=await tx(user,q);assert.equal(r.code,0,r.stderr);return r.stdout.trim().split('\n').at(-1)}
-async function race(label,user,a,b,{oneFails=false,sameResult=false}={}){
+async function race(label,user,a,b,{oneFails=false,sameResult=false,second=user,denial=/在庫|足りません|超え/}={}){
  const name=`${app}-${label}`;const pa=tx(user,a,1.5,name);let holding=false;
  for(let i=0;i<10;i++){if(await number(`select count(*) from pg_stat_activity where application_name='${name}' and wait_event='PgSleep'`)>0){holding=true;break}await new Promise(r=>setTimeout(r,80))}
- if(!holding){const failure=await pa;assert.fail(`${label}: first transaction did not hold lock: ${failure.stderr}`)}const pb=tx(user,b,0,name);
+ if(!holding){const failure=await pa;assert.fail(`${label}: first transaction did not hold lock: ${failure.stderr}`)}const pb=tx(second,b,0,name);
  let blocked=false;
  for(let i=0;i<6;i++){await new Promise(r=>setTimeout(r,90));if(await number(`select count(*) from pg_stat_activity where application_name='${name}' and wait_event_type='Lock'`)>0){blocked=true;break}}
  const results=await Promise.all([pa,pb]);assert.ok(blocked,`${label}: no database lock wait observed`);
  assert.equal(results.filter(r=>r.code===0).length,oneFails?1:2,results.map(r=>r.stderr).join('\n'));
- if(oneFails) assert.match(results.find(r=>r.code!==0).stderr,/在庫|足りません|超え/);
+ if(oneFails) assert.match(results.find(r=>r.code!==0).stderr,denial);
  if(sameResult){const parsed=results.map(r=>JSON.parse(r.stdout.split('\n').find(line=>line.startsWith('{'))));assert.equal(parsed[0].orderId,parsed[1].orderId)}
  console.log(`PASS ${label}: separate connections observed lock wait; ${oneFails?'one safely rejected':'both completed safely'}`)
 }
 async function denied(user,statement,pattern){const r=await tx(user,statement);assert.notEqual(r.code,0,'forbidden operation succeeded');if(pattern)assert.match(r.stderr,pattern)}
-let seeded=false;
+const stack=startSandbox()
 try{
+ const {project}=inspectStack(realpathSync(stack.workdir))
+ assert.match(project,/^bao-check-[a-f0-9]{12}$/)
+ container='supabase_db_'+project
  const inspect=await dockerRun(['inspect','--format','{{.Name}}',container]);assert.equal(inspect.code,0,`Authorized isolated container is not available: ${inspect.stderr}`);assert.equal(inspect.stdout.trim(),'/'+container)
  assert.equal(await sql(`select current_database()='postgres' and to_regprocedure('public.issue_document_atomic(uuid,uuid,text,jsonb,jsonb)') is not null and to_regprocedure('public.create_factory_order_atomic(uuid,uuid,text)') is not null`),'t','Local schema is not ready through migration 047')
  // All values below are synthetic, unrelated to customer records.
@@ -37,7 +45,9 @@ try{
  insert into auth.users(id,email,aud,role,raw_user_meta_data) values
  ${['admin','sales','clientUser','logistics','factoryUser','factoryOtherUser'].map(k=>`('${id[k]}','race-${k}-${runId}@example.invalid','authenticated','authenticated','{}')`).join(',')};
  update profiles set role='admin' where id='${id.admin}';update profiles set role='sales' where id='${id.sales}';
- update profiles set role='client',client_id='${id.client}' where id='${id.clientUser}';update profiles set role='logistics' where id='${id.logistics}';
+ update profiles set role='client',client_id='${id.client}' where id='${id.clientUser}';
+ insert into logistics_partners(id,partner_kind,company_name) values('${warehouse}','warehouse','Synthetic warehouse');
+ update profiles set role='logistics',display_name='Custody',logistics_partner_id='${warehouse}' where id='${id.logistics}';
  update profiles set role='factory',factory_id='${id.factory}' where id='${id.factoryUser}';update profiles set role='factory',factory_id='${id.otherFactory}' where id='${id.factoryOtherUser}';
  insert into deals(id,deal_code,deal_name,client_id,sales_user_id,simple_status) values('${id.deal}','RACE-${runId}','Synthetic concurrency ${runId}','${id.client}','${id.sales}','data_confirmed');
  insert into deal_products(id,deal_id,product_no,description) values('${id.product}','${id.deal}',1,'Synthetic bags');
@@ -50,7 +60,17 @@ try{
  insert into shipment_request_items(request_id,item_id,quantity) values('${id.r1}','${id.stock1}',6),('${id.r2}','${id.stock2}',6),('${id.r3}','${id.stock2}',6);
  insert into inbound_shipments(id,shipment_no,client_id,created_by) values('${id.receive}','IB-${runId}','${id.client}','${id.sales}');
  insert into inbound_shipment_items(id,shipment_id,item_name,expected_quantity) values('${id.receiveLine}','${id.receive}','Synthetic receipt',5);
- commit;`);seeded=true
+ commit;`)
+ const access=allow=>`select public.phase1_warehouse_access('${allow?grant:randomUUID()}',jsonb_build_object(
+   'decision','${allow?'allow':'revoke'}','operatorId','${id.logistics}',
+   'operator',jsonb_build_array('Custody',(select email from profiles where id='${id.logistics}')),
+   'partnerId','${warehouse}','partner','Synthetic warehouse','clientId','${id.client}','client','Synthetic race ${runId}',
+   'previous',${allow?'null':"'"+grant+"'"},
+   'through',${allow?"((now() at time zone 'Asia/Tokyo')::date+2)::text":"null"},'confirmed',true,
+   'reason','Verified warehouse assignment for this synthetic client'))`
+ assert.equal(await scalar(id.logistics,`select count(*) from inventory_items`),'0')
+ assert.equal(await scalar(id.admin,access(true)),grant)
+
  await race('same-shipment',id.logistics,`select ship_shipment_request_atomic('${id.r1}')`,`select ship_shipment_request_atomic('${id.r1}')`)
  assert.equal(await number(`select quantity_on_hand from inventory_items where id='${id.stock1}'`),4);assert.equal(await number(`select count(*) from inventory_transactions where item_id='${id.stock1}' and tx_type='outbound'`),1)
  await race('oversell',id.logistics,`select ship_shipment_request_atomic('${id.r2}')`,`select ship_shipment_request_atomic('${id.r3}')`,{oneFails:true});assert.equal(await number(`select quantity_on_hand from inventory_items where id='${id.stock2}'`),4)
@@ -73,7 +93,7 @@ try{
   assert.equal(await scalar(user,'select current_app_role()'),role)
   const ownOrders=Number(await scalar(user,`select count(*) from factory_purchase_orders where deal_id='${id.deal}'`));assert.equal(ownOrders,['admin','sales','factory'].includes(role)?1:0)
   const ownStock=Number(await scalar(user,`select count(*) from inventory_items where id='${id.stock1}'`));assert.equal(ownStock,role==='factory'?0:1)
-  const otherStock=Number(await scalar(user,`select count(*) from inventory_items where id='${id.otherStock}'`));assert.equal(otherStock,['admin','sales','logistics'].includes(role)?1:0)
+  const otherStock=Number(await scalar(user,`select count(*) from inventory_items where id='${id.otherStock}'`));assert.equal(otherStock,['admin','sales'].includes(role)?1:0)
   if(!['admin','sales'].includes(role)) await denied(user,`select select_quote_atomic('${selected}')`,/営業・管理者/)
  }
  assert.equal(Number(await scalar(id.factoryOtherUser,`select count(*) from factory_purchase_orders where deal_id='${id.deal}'`)),0)
@@ -83,18 +103,19 @@ try{
  assert.equal(await scalar(id.clientUser,'select current_app_role()'),'client');
  await denied(id.clientUser,`select create_shipment_request_atomic('{"destination_name":"Synthetic destination","items":[{"item_id":"${id.otherStock}","quantity":1}]}','SR-FORBIDDEN-${runId}')`,/クライアント/)
  await denied(id.clientUser,`select record_inventory_transaction_atomic('{"item_id":"${id.stock1}","tx_type":"inbound","quantity":1}')`,/権限/)
- await denied(id.logistics,`update shipment_requests set status='cancelled' where id='${id.r3}'`,/営業・管理者|変更/)
+ await denied(id.logistics,`update shipment_requests set status='cancelled' where id='${id.r3}'`,/営業・管理者|変更|WAREHOUSE_REQUEST/)
  const anon=await raw(`begin;${auth(null,'anon')}select create_factory_order_atomic('${selected}','${id.factory}','PO-ANON');rollback;`);assert.notEqual(anon.code,0)
  console.log('PASS actual RLS: admin / sales / client / logistics / factory / other factory / anonymous')
+ // Simultaneous withdrawal and stock adjustment use independent sessions.
+ // A write queued behind the manager must check the updated grant.
+ const sent=`select record_inventory_transaction_atomic('{"item_id":"${id.stock1}","tx_type":"outbound","quantity":1}')`
+ const countBefore=await number(`select quantity_on_hand from inventory_items where id='${id.stock1}'`)
+ await race('revoke-before-write',id.admin,access(false),sent,
+   {second:id.logistics,oneFails:true,denial:/WAREHOUSE_DENIED|row-level security|権限/})
+ assert.equal(await number(`select quantity_on_hand from inventory_items where id='${id.stock1}'`),countBefore)
+ assert.equal(await scalar(id.logistics,'select count(*) from inventory_items'),'0')
  console.log('PASS all local PostgreSQL concurrency and role checks')
 }finally{
- if(seeded){await sql(`begin;
- delete from inventory_transactions where item_id in (select id from inventory_items where client_id in ('${id.client}','${id.otherClient}'));
- delete from shipment_requests where client_id in ('${id.client}','${id.otherClient}');
- delete from inbound_shipments where client_id in ('${id.client}','${id.otherClient}');
- delete from factory_purchase_orders where deal_id='${id.deal}';
- delete from inventory_items where client_id in ('${id.client}','${id.otherClient}');
- delete from deals where id='${id.deal}';delete from clients where id in ('${id.client}','${id.otherClient}');
- delete from auth.users where id in (${['admin','sales','clientUser','logistics','factoryUser','factoryOtherUser'].map(k=>`'${id[k]}'`).join(',')});
- delete from factories where id in ('${id.factory}','${id.otherFactory}');commit;`);console.log('CLEANUP: removed only this run\'s synthetic rows')}
+ stack.close()
+ console.log('CLEANUP closed the disposable local stack')
 }
