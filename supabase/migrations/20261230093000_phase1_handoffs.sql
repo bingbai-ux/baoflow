@@ -196,8 +196,12 @@ $$;
 
 -- Same priority in the detail and in the multi-deal list. A dependency in
 -- progress cannot be acted on and never displaces its own prerequisite.
+-- Reuse the statement plan for all active rows on the page. Owners,
+-- dependencies and delivery states are still read in the caller's snapshot.
 create function bao_handoffs.assignment(p_task bao_handoffs.tasks)
-returns jsonb language sql stable set search_path='' as $$
+returns jsonb language plpgsql stable set search_path='' as $$
+declare result jsonb;
+begin
   with flags as (
     select exists(select from bao_handoffs.tasks t where t.thread_id=p_task.depends_on and t.closed_at is null) as blocked,
       (select nullif(btrim(p.display_name),'') from public.profiles p
@@ -217,8 +221,9 @@ returns jsonb language sql stable set search_path='' as $$
     'blocked',blocked,'threadId',p_task.thread_id,'subject',p_task.subject,'subjectId',p_task.subject_id,
     'dependsOn',p_task.depends_on,'importance',p_task.importance,'openedAt',p_task.opened_at,
     'respondedAt',p_task.responded_at,'closedAt',p_task.closed_at,'outcome',p_task.outcome,
-    'evidence',p_task.evidence,'response',p_task.response) from flags
-$$;
+    'evidence',p_task.evidence,'response',p_task.response) into result from flags;
+  return result;
+end $$;
 
 -- Read-only projections for assigned legs and inspected quantities. No
 -- duplicate task, send, booking or transition is created by viewing a case.
