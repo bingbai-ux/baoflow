@@ -94,6 +94,10 @@ const server=http.createServer(async(req,res)=>{
  if(req.method==='GET' && slowRead===table){slowRead=null;await new Promise(resolve=>setTimeout(resolve,1600))}
  if(failure===table||failure===rpc){failure=null;send({code:'XX000',message:'Local simulated database failure'},500);return}
  if(url.pathname.includes('/rpc/')){
+  if(table==='phase1_warehouse_directory'){
+    if(db.profiles[0].role!=='logistics')return send({message:'WAREHOUSE_DENIED'},403)
+    return send({kind:'warehouse',clients:db.clients.map(({id,company_name,short_name})=>({id,company_name,short_name:short_name??null}))})
+  }
   if(table==='archive_deal_safely'){if(!['sales','admin'].includes(db.profiles[0].role)){send({message:'Sales only'},403);return}const d=db.deals.find(x=>x.id===input.p_deal_id);if(!d){send({message:'Not found'},404);return}Object.assign(d,{archived_at:input.p_archive?now:null,archived_by:input.p_archive?IDs.user:null,archive_reason:input.p_archive?input.p_reason:null,archive_note:input.p_note});send(null);return}
 
   if(table==='phase1_plan_staff_file'){

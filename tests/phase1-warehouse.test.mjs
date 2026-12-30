@@ -1,0 +1,165 @@
+import {test} from 'node:test'
+import assert from 'node:assert/strict'
+import {randomUUID as uuid} from 'node:crypto'
+import {readFile} from 'node:fs/promises'
+import {PGlite} from '@electric-sql/pglite'
+
+const migration = name => readFile(new URL('../supabase/migrations/'+name+'.sql',import.meta.url),'utf8')
+const [client,other,warehouse,away,carrier,admin,sales,operator,peer,driver,customer,unassigned,product,otherProduct,request,inbound] = Array.from({length:16},uuid)
+const q = (db,query,args=[]) => db.query(query,args).then(r=>r.rows)
+const login = (db,user) => db.exec(`reset role; set request.jwt.claim.sub='${user}'; set role authenticated;`)
+const count = async(db,table) => (await q(db,'select count(*)::int n from public.'+table))[0].n
+async function baseline(db) {
+  await db.exec(`create role anon; create role authenticated; create role service_role;
+    create schema auth;
+    create function auth.uid() returns uuid language sql stable as $$ select nullif(current_setting('request.jwt.claim.sub',true),'')::uuid $$;
+    grant usage on schema auth to authenticated,anon;
+    create function update_updated_at_column() returns trigger language plpgsql as $$ begin NEW.updated_at=now();return NEW;end $$;
+    create table clients (id uuid primary key,company_name text,short_name text,notes text);
+    create table profiles (id uuid primary key,role text,display_name text,email text,client_id uuid);
+    create table deals (id uuid primary key,client_id uuid);
+    create table deal_products (id uuid primary key,deal_id uuid);
+    create table logistics_partners (id uuid primary key,partner_kind text,company_name text,is_active boolean);
+    alter table clients enable row level security;
+    alter table profiles enable row level security;
+    alter table logistics_partners enable row level security;
+    create policy authenticated_full_access on clients for all to authenticated using(true) with check(true);
+    create policy authenticated_full_access on profiles for all to authenticated using(true) with check(true);
+    create policy authenticated_full_access on logistics_partners for all to authenticated using(true) with check(true);`)
+  await db.exec(await migration('031_sprint10_waiting_on_and_inventory'))
+  await db.exec(await migration('034_role_based_rls'))
+  await db.exec((await migration('035_storage_service')).split('-- アカウント招待の受け取り')[0])
+  await db.exec(await migration('038_inventory_atomic_workflows'))
+  await db.exec(`grant select,insert,update,delete on all tables in schema public to authenticated;
+    insert into clients(id,company_name,notes) values('${client}','青空','社内用'),('${other}','草原','別の会社');
+    insert into logistics_partners values ('${warehouse}','warehouse','東京倉庫',true),('${away}','warehouse','関西倉庫',true),('${carrier}','shipping','運送会社',true);
+    insert into profiles(id,role,display_name,client_id,logistics_partner_id) values
+      ('${admin}','admin','管理者',null,null),('${sales}','sales','担当',null,null),
+      ('${operator}','logistics','倉庫担当',null,'${warehouse}'),('${peer}','logistics','同僚',null,'${warehouse}'),
+      ('${driver}','logistics','配送担当',null,'${carrier}'),('${unassigned}','logistics','未定',null,null),
+      ('${customer}','client','顧客','${client}',null);
+    insert into inventory_items(id,client_id,item_name,quantity_on_hand) values('${product}','${client}','紙カップ',100),('${otherProduct}','${other}','紙袋',80);
+    insert into shipment_requests(id,client_id,request_no,status,destination_name) values('${request}','${client}','A','confirmed','納品先'),(gen_random_uuid(),'${other}','B','requested','別の納品先');
+    insert into shipment_request_items(request_id,item_id,quantity) values('${request}','${product}',10);
+    insert into inbound_shipments(id,shipment_no,client_id) values('${inbound}','IN1','${client}'),(gen_random_uuid(),'IN2','${other}');
+    insert into inbound_shipment_items(shipment_id,item_id,item_name,expected_quantity) values('${inbound}','${product}','紙カップ',30);`)
+}
+
+test('warehouse · historical broad access is reproduced solely in the synthetic fixture',async t=>{
+  const db=new PGlite()
+  t.after(()=>db.close())
+  await baseline(db)
+  await login(db,driver)
+  assert.equal(await count(db,'clients'),2)
+  assert.equal(await count(db,'inventory_items'),2)
+  assert.equal(await count(db,'shipment_requests'),2)
+  await login(db,unassigned)
+  assert.equal(await count(db,'inbound_shipments'),2)
+})
+
+const command={decision:'allow',operatorId:operator,partnerId:warehouse,clientId:client,
+  reason:'保管委託書の担当欄を確認',through:'2099-01-10',confirmed:true,previous:null,
+  operator:['倉庫担当','operator@example.test'],partner:'東京倉庫',client:'青空'}
+const grant=async(db,input=command,key=uuid())=>(await q(db,'select public.phase1_warehouse_access($1,$2) id',[key,JSON.stringify(input)]))[0].id
+async function secured(t) {
+  const db=new PGlite()
+  t.after(()=>db.close())
+  await baseline(db)
+  await db.exec(`update profiles set email='operator@example.test' where id='${operator}';`)
+  await db.exec(await migration('20261230110000_phase1_warehouse_scope'))
+  return db
+}
+
+test('warehouse · only named individuals, current partner and explicit clients; no leaked client table or carrier access',async t=>{
+  const db=await secured(t)
+  const directory=async()=> (await q(db,'select phase1_warehouse_directory() d'))[0].d
+  for(const user of [driver,operator,unassigned,peer,customer,sales]){
+    await login(db,user)
+    await assert.rejects(grant(db),/WAREHOUSE_DENIED/)
+    await assert.rejects(q(db,'select phase1_warehouse_roster($1)',[warehouse]),/WAREHOUSE_DENIED/)
+  }
+  await login(db,admin)
+  const key=uuid()
+  for(const bad of [{confirmed:false},{reason:'　 '},{through:'2000-01-01'},{through:'infinity'},
+      {operatorId:driver},{partnerId:carrier},{operatorId:peer},{client:'別名'},{actor:admin},{previous:uuid()}]){
+    await assert.rejects(grant(db,{...command,...bad}),/WAREHOUSE_/)
+  }
+  assert.equal(await grant(db,command,key),key)
+  assert.equal(await grant(db,command,key),key)
+  await assert.rejects(grant(db,{...command,reason:'書換'},key),/WAREHOUSE_CHANGED/)
+  await assert.rejects(grant(db),/WAREHOUSE_CHANGED/)
+  const roster=(await q(db,'select phase1_warehouse_roster($1) snapshot',[warehouse]))[0].snapshot
+  assert.equal(roster.people.length,2)
+  assert.equal(roster.latest.length,1)
+  assert.equal(roster.latest[0].id,key)
+  for(const user of [unassigned,peer,driver]){
+    await login(db,user)
+    for(const table of ['inventory_items','inventory_transactions','inbound_shipments','inbound_shipment_items','shipment_requests','shipment_request_items','clients']){
+      assert.equal(await count(db,table),0)
+    }
+    assert.deepEqual((await directory()).clients,[])
+    await assert.rejects(q(db,'select ship_shipment_request_atomic($1)',[request]))
+    await assert.rejects(q(db,'select * from bao_warehouse.access_events'))
+  }
+  await login(db,operator)
+  assert.equal(await count(db,'clients'),0)
+  assert.deepEqual(await directory(),{kind:'warehouse',clients:[{id:client,company_name:'青空',short_name:null}]})
+  for(const table of ['inventory_items','inbound_shipments','inbound_shipment_items','shipment_requests','shipment_request_items'])assert.equal(await count(db,table),1)
+  await login(db,customer)
+  assert.equal(await count(db,'inventory_items'),1)
+  assert.equal(await count(db,'clients'),1)
+  await assert.rejects(directory(),/WAREHOUSE_DENIED/)
+  await login(db,sales)
+  assert.equal(await count(db,'inventory_items'),2)
+  assert.equal(await count(db,'clients'),2)
+  await login(db,admin)
+  const revoked=await grant(db,{...command,previous:key,decision:'revoke',through:null})
+  assert.equal(await grant(db,command,key),key)
+  await login(db,operator)
+  assert.deepEqual((await directory()).clients,[])
+  await login(db,admin)
+  await grant(db,{...command,previous:revoked})
+  await db.exec(`reset role;update profiles set logistics_partner_id='${away}' where id='${operator}';
+    update profiles set logistics_partner_id='${warehouse}' where id='${operator}';`)
+  await login(db,operator)
+  assert.equal(await count(db,'inventory_items'),0)
+})
+
+test('warehouse · receive and ship keep verified ledger quantities; no cross-client changes, relinking, deletion or stale authority',async t=>{
+  const db=await secured(t)
+  await login(db,admin)
+  await grant(db)
+  await login(db,operator)
+  const balance=async()=> (await q(db,'select quantity_on_hand n from inventory_items where id=$1',[product]))[0].n
+  await assert.rejects(q(db,'update inventory_items set quantity_on_hand=999 where id=$1',[product]),/WAREHOUSE_ITEM/)
+  await assert.rejects(q(db,"update inventory_items set thumbnail_url='https://example.test/image' where id=$1",[product]),/WAREHOUSE_ITEM/)
+  await assert.rejects(q(db,'update inventory_items set client_id=$1 where id=$2',[other,product]),/WAREHOUSE_ITEM/)
+  await assert.rejects(q(db,'update shipment_requests set destination_name=$1 where id=$2',['変更',request]),/WAREHOUSE_REQUEST/)
+  await assert.rejects(q(db,"select record_inventory_transaction_atomic(jsonb_build_object('item_id',$1::uuid,'tx_type','adjust','quantity_delta',8))",[otherProduct]))
+  await assert.rejects(q(db,"select create_inventory_item_atomic(jsonb_build_object('client_id',$1::uuid,'item_name','未許可','first_quantity',2))",[other]))
+  assert.deepEqual(await q(db,'delete from inventory_items returning id'),[])
+  assert.equal(await balance(),100)
+  const line=(await q(db,'select id from inbound_shipment_items'))[0].id
+  const intake=()=>q(db,'select receive_inbound_shipment_atomic($1,$2)',[inbound,JSON.stringify([{line_id:line,received_quantity:30}])])
+  await assert.rejects(q(db,"update inbound_shipments set status='received',received_at=now(),received_by=auth.uid() where id=$1",[inbound]),/WAREHOUSE_INBOUND/)
+  assert.deepEqual(await intake(),await intake())
+  assert.equal(await balance(),130)
+  await assert.rejects(q(db,"update shipment_requests set status='shipped',shipped_at=now(),shipped_by=auth.uid() where id=$1",[request]),/WAREHOUSE_REQUEST/)
+  const ship=()=>q(db,'select ship_shipment_request_atomic($1)',[request])
+  assert.deepEqual(await ship(),await ship())
+  assert.equal(await balance(),120)
+  assert.equal(await count(db,'inventory_transactions'),2)
+  await q(db,"update shipment_requests set status='delivered' where id=$1",[request])
+  assert.deepEqual(await q(db,'update inventory_transactions set quantity_delta=-1 returning id'),[])
+  await q(db,"select create_inventory_item_atomic(jsonb_build_object('client_id',$1::uuid,'item_name','箱','first_quantity',2))",[client])
+  assert.equal(await count(db,'inventory_items'),2)
+  await db.exec(`reset role;update logistics_partners set is_active=false where id='${warehouse}';
+    update logistics_partners set is_active=true where id='${warehouse}';`)
+  await login(db,operator)
+  assert.equal(await count(db,'inventory_items'),0)
+  assert.equal(await count(db,'inventory_transactions'),0)
+  await login(db,customer)
+  const created=await q(db,"insert into shipment_requests(request_no,client_id,requested_by) values('S',$1,auth.uid()) returning id",[client])
+  await assert.rejects(q(db,'insert into shipment_request_items(request_id,item_id,quantity) values($1,$2,2)',[created[0].id,otherProduct]))
+  await q(db,'insert into shipment_request_items(request_id,item_id,quantity) values($1,$2,2)',[created[0].id,product])
+})

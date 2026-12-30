@@ -8,7 +8,7 @@ const {url,mailpit}=checkedTarget(process.env)
 const admin=createClient(url,process.env.LOCAL_SUPABASE_SERVICE_KEY!,{auth:{persistSession:false,autoRefreshToken:false}})
 const publicClient=createClient(url,process.env.LOCAL_SUPABASE_ANON_KEY!,{auth:{persistSession:false,autoRefreshToken:false}})
 const clientId=randomUUID(),clientName=`Synthetic browser client ${clientId}`,factoryId=randomUUID(),factoryName=`代表検証工場 ${factoryId}`
-test('actual local Supabase representative workflow with distinct authenticated business roles',async({page,context})=>{
+test('actual local Supabase representative workflow with distinct authenticated business roles',async({page,context},testInfo)=>{
  const createdUsers:string[]=[];let currentDealId:string|undefined
  const sessions=new Map<string,unknown>()
  try{
@@ -33,18 +33,51 @@ test('actual local Supabase representative workflow with distinct authenticated 
   for(const [idx,name] of ['パウチ','Synthetic pouch','Synthetic size'].entries()){
     parent=await ensureCategory(idx+1,name,parent)
   }
-  for(const role of ['sales','client','factory','logistics']){
+  const warehouse=randomUUID(),carrier=randomUUID()
+  const partners=await admin.from('logistics_partners').insert([
+    {id:warehouse,partner_kind:'warehouse',company_name:'東雲テスト倉庫'},
+    {id:carrier,partner_kind:'shipping',company_name:'テスト便'},
+  ])
+  if(partners.error)throw Error(partners.error.message)
+  let keeper=''
+  for(const role of ['sales','client','factory','logistics','driver','admin']){
    const email=`${role}-${randomUUID()}@example.test`,password=randomUUID()+randomUUID()
    const created=await admin.auth.admin.createUser({email,password,email_confirm:true,user_metadata:{display_name:`Synthetic ${role}`}})
    if(created.error||!created.data.user)throw Error('Local test user creation failed')
    createdUsers.push(created.data.user.id)
-   const profile=await admin.from('profiles').update({role,client_id:role==='client'?clientId:null,factory_id:role==='factory'?factoryId:null}).eq('id',created.data.user.id)
+   if(role==='logistics')keeper=created.data.user.id
+   const profile=await admin.from('profiles').update({role:role==='driver'?'logistics':role,
+    client_id:role==='client'?clientId:null,factory_id:role==='factory'?factoryId:null,
+    logistics_partner_id:role==='driver'?carrier:role==='logistics'?warehouse:null}).eq('id',created.data.user.id)
    if(profile.error)throw Error(profile.error.message)
    const logged=await publicClient.auth.signInWithPassword({email,password});if(logged.error||!logged.data.session)throw Error('Local authentication failed')
    sessions.set(role,logged.data.session)
   }
   await context.route('**/*',route=>['127.0.0.1','localhost'].includes(new URL(route.request().url()).hostname)?route.continue():route.abort())
   const role = localRole(page, sessions)
+  const permission=async(allow:boolean)=>{
+   await role('admin')
+   await page.goto('/master?tab=logistics&id='+warehouse)
+   await page.getByRole('button',{name:'倉庫の担当範囲を確認'}).press('Enter')
+   const dialog=page.getByRole('dialog',{name:'倉庫の担当範囲'})
+   await dialog.getByRole('combobox',{name:'倉庫の担当者'}).selectOption(keeper,{timeout:15000})
+   await dialog.getByRole('combobox',{name:'顧客',exact:true}).selectOption(clientId)
+   if(allow)await dialog.getByLabel(/有効期限/).fill(new Date(Date.now()+7*86400000).toISOString().slice(0,10))
+   else await dialog.getByLabel(/変更する内容/).selectOption('revoke')
+   await dialog.getByLabel('確認した根拠').fill('保管委託テスト 17号')
+   await dialog.getByRole('checkbox').press('Space')
+   const viewport=page.viewportSize()!
+   await page.setViewportSize({width:320,height:760})
+   expect(await dialog.evaluate(d=>d.scrollWidth<=d.clientWidth+1)).toBe(true)
+   const save=dialog.getByRole('button',{name:allow?'担当範囲を保存する':'担当を解除する'})
+   await save.focus()
+   if(allow)await page.screenshot({path:testInfo.outputPath('warehouse-permission.png'),animations:'disabled'})
+   await save.press('Enter')
+   await expect(dialog.getByRole('status')).toContainText(allow?'保存しました':'解除しました',{timeout:15000})
+   await page.keyboard.press('Escape')
+   await expect(dialog).toHaveCount(0)
+   await page.setViewportSize(viewport)
+  }
   await role('sales')
   const state=async()=>{
    const dealResult=await admin.from('deals').select('*').eq('client_id',clientId);if(dealResult.error)throw Error(dealResult.error.message)
@@ -127,6 +160,14 @@ test('actual local Supabase representative workflow with distinct authenticated 
  await expect.poll(async()=>(await state()).deals.find((d:{id:string})=>d.id===dealId).simple_status).toBe('in_production')
  await role('factory');await page.goto('/factory');await expect(page.getByText('Purchase orders / 工厂订单',{exact:true})).toBeVisible();await expect(page.getByText('1,000 pcs · USD 0.1000 / pc',{exact:false})).toBeVisible()
  await role('sales');await page.goto(dealPath+'?step=11');await page.getByRole('button',{name:'工場が発送した → 工場発送完了へ',exact:true}).click();await expect.poll(async()=>(await state()).deals.find((d:{id:string})=>d.id===dealId).simple_status).toBe('shipped');await page.getByRole('button',{name:/を入庫予定にする$/}).click();await expect(page.getByText('発注の数量・仕様で入庫予定を保存しました',{exact:true})).toBeVisible()
+ await role('driver');await page.goto('/logistics')
+ await expect(page).toHaveURL(/\/logistics\/shipments$/)
+ await expect(page.getByRole('heading',{name:'担当便の配送・検査'})).toBeVisible()
+ await expect(page.getByRole('link',{name:'倉庫・入出庫'})).toHaveCount(0)
+ await expect(page.locator('body')).not.toContainText(clientName)
+ await role('logistics');await page.goto('/logistics')
+ await expect(page.getByRole('heading',{name:'担当する顧客が未設定です'})).toBeVisible()
+ await permission(true)
  await role('logistics');await page.goto('/logistics');await page.getByRole('button',{name:'届いた → 検収して入庫',exact:true}).click();await page.getByRole('button',{name:'この数で入庫を確定する',exact:true}).click();await expect.poll(async()=>(await state()).inventory_items[0]?.quantity_on_hand).toBe(1000)
  // Extend the actual journey through storage billing and a captured PDF email before shipment.
  await role('sales');await page.goto('/inventory');await page.getByText(clientName,{exact:true}).click()
@@ -186,6 +227,10 @@ test('actual local Supabase representative workflow with distinct authenticated 
  await role('sales');await page.goto(dealPath+'?step=12');await page.getByRole('button',{name:'納品できた → 納品完了へ',exact:true}).click();await expect.poll(async()=>(await state()).deals.find((d:{id:string})=>d.id===dealId).simple_status).toBe('delivered');
  const final=await state();expect(final.documents.filter((d:{deal_id:string})=>d.deal_id===dealId).map((d:{document_type:string})=>d.document_type).sort()).toEqual(['invoice','quotation']);expect(final.factory_purchase_orders[0].quantity).toBe(1000)
 
+ await permission(false)
+ await role('logistics');await page.goto('/logistics')
+ await expect(page.getByRole('heading',{name:'担当する顧客が未設定です'})).toBeVisible()
+ await expect(page.locator('body')).not.toContainText(clientName)
  console.log('PASS actual local Auth/PostgREST/Postgres/browser: case/spec/RFQ/response/adoption/quotation/invoice/order/receipt, confirmed storage charges and immutable invoice, Mailpit PDF attachment/content/retry, real Storage photo, client invoice access and role isolation, client request/staff confirmation/warehouse shipment/delivery')
  }finally{
   // Synthetic records stay in the isolated DB for inspection; no local credentials are saved.

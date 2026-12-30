@@ -1,3 +1,4 @@
+import {randomUUID} from 'node:crypto'
 import {test,expect,type Page,type APIRequestContext,type BrowserContext} from '@playwright/test'
 const fixture='http://127.0.0.1:55443'
 const company='/account-invite/synthetic-company-invitation-only'
@@ -48,13 +49,29 @@ for(const role of ['client','factory','logistics'] as const){
    await expect(page.getByText('Synthetic other stock',{exact:true})).toHaveCount(0)
   }else if(role==='factory')await expect(page.getByRole('heading',{name:'Synthetic own factory',exact:true})).toBeVisible()
   else{
+   await expect(page.getByRole('heading',{name:'担当する顧客が未設定です'})).toBeVisible()
+   const token=await browserJwt(context)
+   expect(await scopedRows(request,token,'inventory_items')).toEqual([])
+   const manager=await (await request.post(fixture+'/__session',{data:{actor:'staff'}})).json()
+   const allow=async(clientId:string,client:string)=>request.post(fixture+'/rest/v1/rpc/phase1_warehouse_access',{
+    headers:{Authorization:'Bearer '+manager.access_token},data:{p_request:randomUUID(),p_input:{
+      partnerId:ids.logistics,operatorId:actor,operator:[p.display_name,p.email],partner:'Synthetic shared warehouse',
+      decision:'allow',client,clientId,through:'2099-10-10',confirmed:true,reason:'Synthetic scope',previous:null,
+    }}})
+   expect((await allow(ids.client,'Synthetic own company')).ok()).toBe(true)
+   await page.reload()
    await page.getByRole('button',{name:/在庫一覧/}).click()
    await expect(page.getByText('Synthetic own stock',{exact:true})).toBeVisible()
+   await expect(page.getByText('Synthetic other stock',{exact:true})).toHaveCount(0)
+   expect(await scopedRows(request,token,'inventory_items')).toHaveLength(1)
+   // Previously shared warehouses can still handle both clients after explicit grants.
+   expect((await allow(ids.foreignClient,'Synthetic other company')).ok()).toBe(true)
+   await page.goto('/logistics?tab=stock')
    await expect(page.getByText('Synthetic other stock',{exact:true})).toBeVisible()
   }
   const token=await browserJwt(context)
   const foreignClients=await scopedRows(request,token,'clients','?id=eq.'+ids.foreignClient)
-  expect(foreignClients).toHaveLength(role==='logistics'?1:0) // warehouse scope deliberately covers all clients
+  expect(foreignClients).toHaveLength(0) // the warehouse only sees a name projection
   expect(await scopedRows(request,token,'factories','?id=eq.'+ids.foreignFactory)).toHaveLength(0)
   expect(await scopedRows(request,token,'external_forms')).toHaveLength(0)
   const inventory=await scopedRows(request,token,'inventory_items')

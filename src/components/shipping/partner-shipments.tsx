@@ -6,7 +6,7 @@ import { createClient } from '@/lib/supabase/server'
 import { partnerRows, type Partner } from '@/lib/shipping/partner-work'
 import { shippingOrders, shippingRows, type ShippingRow } from '@/lib/shipping/queue'
 
-export async function PartnerShipments({ actor }: { actor:Partner }) {
+export async function PartnerShipments({ actor, deliveryOnly }: { actor:Partner; deliveryOnly?:boolean }) {
   const client = actor === 'client'
   const base = client ? '/portal' : '/logistics'
   const title = client ? '配送・受領' : '担当便の配送・検査'
@@ -32,7 +32,7 @@ export async function PartnerShipments({ actor }: { actor:Partner }) {
     }
   }
   rows.sort((a,b)=>a.priority-b.priority || b.updated.localeCompare(a.updated) || a.number.localeCompare(b.number) || a.batch.localeCompare(b.batch,'ja',{numeric:true}))
-  return <PortalShell title={title} loginPath={base + '/login'} userLabel={null}>
+  return <PortalShell deliveryOnly={deliveryOnly} title={title} loginPath={base + '/login'} userLabel={null}>
     <h1 className="text-[21px] font-bold">{title}</h1>
     <p className="partner-instructions">{client
       ? scoped?.some(o=>o.proof) ? '製造前は商品を開いて校正を確認してください。商品が届いたら、該当の便を開いて検収します。'
