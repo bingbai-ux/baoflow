@@ -97,6 +97,7 @@ test('handoffs SQL · authorization, immutable versions, obligations, per-plan e
       await actor(staff)
       await assert.rejects(db.query('select * from bao_handoffs.dates'),/permission denied/)
       await assert.rejects(db.query('select bao_handoffs.state($1,true)',[deal]),/permission denied/)
+      await assert.rejects(db.query('select * from bao_handoffs.states(array[$1]::uuid[],true)',[deal]),/permission denied/)
       await assert.rejects(change(accept),/HANDOFF_DENIED/)
       for (const id of [outsider,logistics]) {
         await actor(id)
@@ -506,6 +507,34 @@ test('handoffs SQL · authorization, immutable versions, obligations, per-plan e
       assert.equal(Object.keys(result).length,100)
       assert.ok(ids.every(id=>result[id].etaOn===null && result[id].actualOn===null))
       await assert.rejects(summaries([...ids,...ids,deal]),/HANDOFF_DENIED/)
+      // Rows with different targets, dates, audiences and no activity may be
+      // next to one another in any order. No values carry over to other cases.
+      const [offered,planned,idle,foreign]=ids
+      await setup(`update public.deals set client_id='${other}' where id='${foreign}';
+        insert into bao_handoffs.dates (deal_id,client_id,kind,day,basis,reason,evidence,next_at,actor) values
+          ('${offered}','${company}','propose','${day(3)}','production','offer','proof','${instant(1)}','${staff}'),
+          ('${planned}','${company}','forecast','${day(6)}','production','plan','proof','${instant(2)}','${staff}'),
+          ('${planned}','${company}','forecast','${day(8)}','production','later','proof','${instant(2)}','${staff}'),
+          ('${planned}','${other}','forecast','${day(99)}','production','other','proof','${instant(2)}','${staff}')`)
+      await actor(staff)
+      const mixed=await summaries([...ids].reverse())
+      assert.equal(mixed[offered].next?.party,'client')
+      assert.equal(mixed[offered].proposedOn,day(3))
+      assert.equal(mixed[planned].next,null)
+      assert.equal(mixed[planned].firstForecastOn,day(6))
+      assert.equal(mixed[planned].etaOn,day(8))
+      assert.deepEqual(mixed[idle],result[idle])
+      assert.deepEqual(await summaries([planned,offered,planned,idle,uuid()]),
+        {[planned]:mixed[planned],[offered]:mixed[offered],[idle]:mixed[idle]})
+      await actor(customer)
+      const limited=await customerDates(ids)
+      assert.equal(Object.keys(limited).length,99)
+      assert.ok(!(foreign in limited))
+      assert.equal(limited[offered].proposedOn,day(3))
+      assert.equal(limited[offered].next,null)
+      assert.equal(limited[planned].etaOn,day(8))
+      assert.equal(limited[idle].etaOn,null)
+      assert.equal(limited[idle].proposedOn,null)
     })
     await t.test('100 active shipments with 400 assigned legs share one read and retain correct IDs',async t=>{
       await setup(`create temporary table sample as

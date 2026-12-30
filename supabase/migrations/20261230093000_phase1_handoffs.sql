@@ -369,102 +369,146 @@ begin
   return output;
 end $$;
 
-create function bao_handoffs.state(p_deal uuid,p_staff boolean,p_expanded boolean default false)
-returns jsonb language plpgsql stable set search_path='' as $$
+-- The list and an individual case use the same projection. Resolve the
+-- visible date revisions, open work and latest priority evidence once per
+-- requested page, not once per scalar field per case. Never materialize a
+-- shared result across callers. The two authorized callers filter IDs first.
+create function bao_handoffs.states(p_ids uuid[],p_staff boolean,p_expanded boolean default false)
+returns table(case_id uuid,value jsonb) language plpgsql stable set search_path='' as $$
 declare
+  entry record;
   d public.deals;
   recent bao_handoffs.dates;
   forecast bao_handoffs.dates;
   original_on date; agreed_on date; first_on date;
   arrival jsonb; pending boolean; completed boolean; risk boolean;
-  next_task jsonb; active integer:=0; task_time timestamptz; overdue boolean;
-  alerts jsonb:='{}'; issue text;
-  rules bao_handoffs.requests; dependents integer:=0;
+  next_task jsonb; active integer; task_time timestamptz; overdue boolean;
+  alerts jsonb; issue text; rules bao_handoffs.requests; dependents integer;
 begin
-  select * into strict d from public.deals where id=p_deal;
-  select * into recent from bao_handoffs.dates
-    where deal_id=d.id and client_id=d.client_id order by seq desc limit 1;
-  select * into forecast from bao_handoffs.dates
-    where deal_id=d.id and client_id=d.client_id and kind='forecast' order by seq desc limit 1;
-  select day into first_on from bao_handoffs.dates
-    where deal_id=d.id and client_id=d.client_id and kind='forecast' order by seq limit 1;
-  select day into original_on from bao_handoffs.dates
-    where deal_id=d.id and client_id=d.client_id and kind='accept' order by seq limit 1;
-  select day into agreed_on from bao_handoffs.dates
-    where deal_id=d.id and client_id=d.client_id and kind='accept' order by seq desc limit 1;
-
-  arrival:=bao_handoffs.arrival(d.id,d.client_id);
-  if not p_staff then arrival:=arrival-'awaitingPlan'; end if;
-  completed:=arrival->>'actualOn' is not null;
-  pending:=not completed and recent.kind='propose' and recent.next_at>now() and d.archived_at is null;
-  risk:=not completed and (
-    coalesce(forecast.day>coalesce(agreed_on,d.desired_delivery_date),false)
-    or coalesce(forecast.day<(now() at time zone 'Asia/Tokyo')::date,false)
-    or coalesce(forecast.next_at<=now(),false)
-    or coalesce(recent.kind='propose' and recent.next_at<=now(),false)
-    or coalesce(coalesce(agreed_on,d.desired_delivery_date)<(now() at time zone 'Asia/Tokyo')::date,false)
-  );
-  if p_staff then
-    with open_rows as materialized (
-      select t.due_at,coalesce(t.responded_at,t.opened_at) as activity,bao_handoffs.assignment(t) as item
-        from bao_handoffs.tasks t where t.deal_id=d.id and t.closed_at is null
+  for entry in
+    with targets as materialized (
+      select h.id,h.client_id,h as entity from public.deals h where h.id=any(p_ids)
+    ), revisions as (
+      select e.deal_id,max(e.seq) as latest,
+        max(e.seq) filter(where e.kind='forecast') as current_eta,
+        min(e.seq) filter(where e.kind='forecast') as first_eta,
+        min(e.seq) filter(where e.kind='accept') as first_promise,
+        max(e.seq) filter(where e.kind='accept') as last_promise
+      from targets h join bao_handoffs.dates e on e.deal_id=h.id and e.client_id=h.client_id
+      group by e.deal_id
+    ), calendar as materialized (
+      select h.id,h.entity,z as last_date,f as eta,i.day as first_eta,
+        a.day as original_day,b.day as agreed_day,bao_handoffs.arrival(h.id,h.client_id) as progress
+      from targets h left join revisions r on r.deal_id=h.id
+      left join bao_handoffs.dates z on z.seq=r.latest
+      left join bao_handoffs.dates f on f.seq=r.current_eta
+      left join bao_handoffs.dates i on i.seq=r.first_eta
+      left join bao_handoffs.dates a on a.seq=r.first_promise
+      left join bao_handoffs.dates b on b.seq=r.last_promise
+    ), dated as materialized (
+      select c.*,
+        c.progress->>'actualOn' is null and (c.last_date).kind='propose'
+          and (c.last_date).next_at>now() and (c.entity).archived_at is null as awaiting
+      from calendar c
+    ), open_rows as materialized (
+      select t.deal_id,t.due_at,coalesce(t.responded_at,t.opened_at) as activity,bao_handoffs.assignment(t) as item
+      from targets h join bao_handoffs.tasks t on t.deal_id=h.id where p_staff and t.closed_at is null
       union all
-      select recent.next_at,recent.recorded_at,jsonb_build_object('id',recent.id,'party','client',
-        'owner',null,'action','納品日の提案を確認','dueAt',recent.next_at,'priority',2,
-        'noticeStatus',(select n.status from bao_handoffs.notices n
-          where n.source_id=recent.id and n.party='client' and n.kind='propose'
-            and n.superseded_at is null and n.confirmed_at is null))
-        where pending
+      select c.id,(c.last_date).next_at,(c.last_date).recorded_at,
+        jsonb_build_object('id',(c.last_date).id,'party','client','owner',null,
+          'action','納品日の提案を確認','dueAt',(c.last_date).next_at,'priority',2,
+          'noticeStatus',(select n.status from bao_handoffs.notices n
+            where n.source_id=(c.last_date).id and n.party='client' and n.kind='propose'
+              and n.superseded_at is null and n.confirmed_at is null))
+      from dated c where p_staff and c.awaiting
+    ), totals as (
+      select o.deal_id,count(*)::int as live,max(o.activity) as activity,bool_or(o.due_at<=now()) as late
+      from open_rows o group by o.deal_id
+    ), first_task as (
+      select distinct on (o.deal_id) o.deal_id,o.item from open_rows o
+      order by o.deal_id,(o.item->>'priority')::int,o.due_at,o.item->>'id'
+    ), closed as (
+      select t.deal_id,max(t.closed_at) as ended from targets h join bao_handoffs.tasks t on t.deal_id=h.id
+      where p_staff and t.closed_at is not null group by t.deal_id
+    ), settings as (
+      select distinct on (r.deal_id) r.deal_id,r as selected_rule
+      from targets h join bao_handoffs.requests r on r.deal_id=h.id
+      where p_staff and r.operation->>'kind'='priority' order by r.deal_id,r.seq desc
     )
-    select count(*),greatest(max(activity),(select closed_at from bao_handoffs.tasks
-      where deal_id=d.id and closed_at is not null order by closed_at desc limit 1)),bool_or(due_at<=now()),
-      (select jsonb_build_object('id',item->'id','party',item->'party','owner',item->'owner','ownerId',item->'ownerId',
-        'action',item->'action','dueAt',item->'dueAt','priority',item->'priority','noticeStatus',item->'noticeStatus')
-        from open_rows order by (item->>'priority')::int,due_at,item->>'id' limit 1)
-      into active,task_time,overdue,next_task from open_rows;
-    risk:=risk or coalesce(overdue,false);
-    alerts:=bao_handoffs.shipping_work(d,p_expanded);
-    select * into rules from bao_handoffs.requests r
-      where r.deal_id=d.id and r.operation->>'kind'='priority'
-      order by r.seq desc limit 1;
-    if active>1 then
-      -- Follow the thread through transfers. One live assignment per thread.
-      -- UNION prevents duplicate counts even if old data contains a cycle.
-      with recursive waiting(thread_id) as (
-        select t.thread_id from bao_handoffs.tasks t
-          where t.id=(next_task->>'id')::uuid and t.deal_id=d.id and t.closed_at is null
-        union
-        select t.thread_id from waiting w join bao_handoffs.tasks t on t.depends_on=w.thread_id
-          where t.deal_id=d.id and t.closed_at is null
-      )
-      select greatest(0,count(*)-1) into dependents from waiting;
-    end if;
-    alerts:=alerts||jsonb_build_object('dependentCount',dependents);
-    if rules.id is not null and rules.client_id is not distinct from d.client_id then
-      alerts:=alerts||jsonb_build_object('criteria',jsonb_build_object(
-        'id',rules.id,'at',rules.recorded_at,'reserveDays',rules.operation->'reserveDays',
-        'exposureYen',rules.operation->'exposureYen','contracted',rules.operation->'contracted'
-      )||case when p_expanded then jsonb_build_object('evidence',rules.operation->'evidence') else '{}'::jsonb end);
-      task_time:=greatest(task_time,rules.recorded_at);
-    end if;
-    if p_expanded then
-      alerts:=alerts||jsonb_build_object('criteriaClient',d.client_id);
-    end if;
-    if not completed and d.archived_at is null then
-      issue:=case when recent.kind='propose' and recent.next_at<=now() then 'expired'
-        when recent.kind='decline' then 'declined'
-        when forecast.next_at<=now() or forecast.day<(now() at time zone 'Asia/Tokyo')::date then 'stale' end;
-      if issue is not null then
-        alerts:=alerts||jsonb_build_object('dateIssue',issue);
+    select c.*,coalesce(o.live,0) as live,o.late,greatest(o.activity,l.ended) as activity,
+      case when x.item is not null then jsonb_build_object(
+        'id',x.item->'id','party',x.item->'party','owner',x.item->'owner','ownerId',x.item->'ownerId',
+        'action',x.item->'action','dueAt',x.item->'dueAt','priority',x.item->'priority','noticeStatus',x.item->'noticeStatus'
+      ) end as first_work,k.selected_rule
+    from dated c left join totals o on c.id=o.deal_id left join first_task x on c.id=x.deal_id
+      left join closed l on c.id=l.deal_id left join settings k on c.id=k.deal_id
+  loop
+    d:=entry.entity; recent:=entry.last_date; forecast:=entry.eta;
+    first_on:=entry.first_eta; original_on:=entry.original_day; agreed_on:=entry.agreed_day;
+    arrival:=entry.progress; pending:=entry.awaiting; rules:=entry.selected_rule;
+    active:=entry.live; overdue:=entry.late; task_time:=entry.activity; next_task:=entry.first_work;
+    alerts:='{}'; dependents:=0;
+    if not p_staff then arrival:=arrival-'awaitingPlan'; end if;
+    completed:=arrival->>'actualOn' is not null;
+    risk:=not completed and (
+      coalesce(forecast.day>coalesce(agreed_on,d.desired_delivery_date),false)
+      or coalesce(forecast.day<(now() at time zone 'Asia/Tokyo')::date,false)
+      or coalesce(forecast.next_at<=now(),false)
+      or coalesce(recent.kind='propose' and recent.next_at<=now(),false)
+      or coalesce(coalesce(agreed_on,d.desired_delivery_date)<(now() at time zone 'Asia/Tokyo')::date,false)
+    );
+    if p_staff then
+      risk:=risk or coalesce(overdue,false);
+      alerts:=bao_handoffs.shipping_work(d,p_expanded);
+      if active>1 then
+        -- Follow the thread through transfers. One live assignment per thread.
+        -- UNION prevents duplicate counts even if old data contains a cycle.
+        with recursive waiting(thread_id) as (
+          select t.thread_id from bao_handoffs.tasks t
+            where t.id=(next_task->>'id')::uuid and t.deal_id=d.id and t.closed_at is null
+          union
+          select t.thread_id from waiting w join bao_handoffs.tasks t on t.depends_on=w.thread_id
+            where t.deal_id=d.id and t.closed_at is null
+        )
+        select greatest(0,count(*)-1) into dependents from waiting;
+      end if;
+      alerts:=alerts||jsonb_build_object('dependentCount',dependents);
+      if rules.id is not null and rules.client_id is not distinct from d.client_id then
+        alerts:=alerts||jsonb_build_object('criteria',jsonb_build_object(
+          'id',rules.id,'at',rules.recorded_at,'reserveDays',rules.operation->'reserveDays',
+          'exposureYen',rules.operation->'exposureYen','contracted',rules.operation->'contracted'
+        )||case when p_expanded then jsonb_build_object('evidence',rules.operation->'evidence') else '{}'::jsonb end);
+        task_time:=greatest(task_time,rules.recorded_at);
+      end if;
+      if p_expanded then
+        alerts:=alerts||jsonb_build_object('criteriaClient',d.client_id);
+      end if;
+      if not completed and d.archived_at is null then
+        issue:=case when recent.kind='propose' and recent.next_at<=now() then 'expired'
+          when recent.kind='decline' then 'declined'
+          when forecast.next_at<=now() or forecast.day<(now() at time zone 'Asia/Tokyo')::date then 'stale' end;
+        if issue is not null then
+          alerts:=alerts||jsonb_build_object('dateIssue',issue);
+        end if;
       end if;
     end if;
-  end if;
-  return jsonb_build_object('dateId',recent.id,'summary',arrival||alerts||jsonb_build_object(
-    'desiredOn',d.desired_delivery_date,'firstForecastOn',first_on,'originalOn',original_on,
-    'agreedOn',agreed_on,'etaOn',forecast.day,'etaFrom',forecast.starts_on,
-    'proposedOn',case when pending then recent.day end,
-    'updatedAt',greatest(recent.recorded_at,task_time,(alerts->>'shippingUpdatedAt')::timestamptz),
-    'nextUpdateAt',forecast.next_at,'risk',risk,'openCount',active,'next',next_task));
+    case_id:=d.id;
+    value:=jsonb_build_object('dateId',recent.id,'summary',arrival||alerts||jsonb_build_object(
+      'desiredOn',d.desired_delivery_date,'firstForecastOn',first_on,'originalOn',original_on,
+      'agreedOn',agreed_on,'etaOn',forecast.day,'etaFrom',forecast.starts_on,
+      'proposedOn',case when pending then recent.day end,
+      'updatedAt',greatest(recent.recorded_at,task_time,(alerts->>'shippingUpdatedAt')::timestamptz),
+      'nextUpdateAt',forecast.next_at,'risk',risk,'openCount',active,'next',next_task));
+    return next;
+  end loop;
+end $$;
+
+create function bao_handoffs.state(p_deal uuid,p_staff boolean,p_expanded boolean default false)
+returns jsonb language plpgsql stable set search_path='' as $$
+declare result jsonb;
+begin
+  select e.value into strict result from bao_handoffs.states(array[p_deal],p_staff,p_expanded) e;
+  return result;
 end $$;
 
 create function bao_handoffs.summaries(p_deal_ids uuid[])
@@ -474,8 +518,8 @@ begin
   if auth.uid() is null or not public.is_staff() or p_deal_ids is null
     or cardinality(p_deal_ids)>200 or array_position(p_deal_ids,null) is not null
   then raise exception 'HANDOFF_DENIED'; end if;
-  select coalesce(jsonb_object_agg(d.id,bao_handoffs.state(d.id,true)->'summary'),'{}'::jsonb)
-    into result from public.deals d where d.id=any(p_deal_ids);
+  select coalesce(jsonb_object_agg(x.case_id,x.value->'summary'),'{}'::jsonb)
+    into result from bao_handoffs.states(p_deal_ids,true) x;
   return result;
 end $$;
 
@@ -488,8 +532,9 @@ begin
   select client_id into company from public.profiles where id=auth.uid() and role::text='client';
   if company is null or p_deal_ids is null or cardinality(p_deal_ids)>200
     or array_position(p_deal_ids,null) is not null then raise exception 'HANDOFF_DENIED'; end if;
-  select coalesce(jsonb_object_agg(d.id,bao_handoffs.state(d.id,false)->'summary'),'{}'::jsonb)
-    into result from public.deals d where d.id=any(p_deal_ids) and d.client_id=company and d.archived_at is null;
+  select coalesce(jsonb_object_agg(x.case_id,x.value->'summary'),'{}'::jsonb)
+    into result from bao_handoffs.states(array(select d.id from public.deals d where
+      d.id=any(p_deal_ids) and d.client_id=company and d.archived_at is null),false) x;
   return result;
 end $$;
 
