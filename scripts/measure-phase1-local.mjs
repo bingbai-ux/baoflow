@@ -133,6 +133,33 @@ try{
     assert.equal(after.openCount,baseline[deal].openCount+1)
   }
   report('commit',{ms:percentiles(writeTimes),retried:rounds,duplicates:0})
+  // Independent staff-only evidence for 100 cases and 400 inbound
+  // records. Eligibility is explicit; no messages or money leave the stack.
+  const day=sql("select (now() at time zone 'Asia/Tokyo')::date")
+  const seeded=sql(`begin;
+    insert into public.deal_communications(deal_id,author_role,channel,body)
+      select id,'client','email','INTERNAL-OPS-'||g from public.deals cross join generate_series(1,4) g;
+    set local role authenticated;
+    set local request.jwt.claim.sub='${staff.id}';
+    do $$ declare d uuid; begin for d in select id from public.deals loop
+      perform public.phase1_record_operation(d,gen_random_uuid(),0,jsonb_build_object(
+        'kind','work','evidence','INTERNAL-ACTIVITY','day','${day}','category','regular','minutes','8'));
+    end loop; end $$;
+    select count(*) from public.deal_communications where body like 'INTERNAL-OPS-%';commit;`)
+  assert.equal(seeded,'400')
+  const getReport=client=>client.rpc('phase1_operations_report',{p_from:day,p_through:day})
+  for(const other of [buyer.client,db(status.ANON_KEY)])assert.ok((await getReport(other)).error)
+  const reports=[]
+  for(let n=0;n<rounds;n++){
+    const t=performance.now()
+    const metrics=await ok(getReport(staff.client))
+    reports.push(performance.now()-t)
+    assert.equal(metrics.incoming.length,400)
+    assert.equal(metrics.work[0].minutes,800)
+    assert.equal(metrics.work[0].actions,100)
+    assert.ok(!JSON.stringify(metrics).includes('INTERNAL-'))
+  }
+  report('operations',{ms:percentiles(reports),work:100,messages:400,denied:2})
   if(screens){
     const {measureBrowser}=await import('./measure-phase1-browser.mjs')
     await measureBrowser({env,staff,buyer,actor,rounds,report,percentiles})

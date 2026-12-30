@@ -109,7 +109,35 @@ try {
   sql('postgres','begin;\n'+after+'\nrollback;')
   assert.equal(history('postgres'),initial)
   console.log('PASS '+migrations.length+' candidates, 10 old cases, valid, expired, wrong-purpose, changed and cancelled links')
+  sql('postgres','begin;\n'+read('tests/fixtures/phase1-evidence.sql')+'\ncommit;')
+  const evidence=database=>sql(database,`select md5(jsonb_build_array(
+    (select jsonb_agg(to_jsonb(x) order by x.id) from bao_operations.entries x),
+    (select jsonb_agg(to_jsonb(x) order by x.id) from bao_handoffs.dates x),
+    (select jsonb_agg(to_jsonb(x) order by x.id) from public.deal_receipts x),
+    (select jsonb_agg(to_jsonb(x) order by x.id) from bao_supplier.reviews x)
+  )::text)`)
+  const verifyReport=database=>{
+    const result=JSON.parse(sql(database,`begin;
+      set local role authenticated;
+      set local request.jwt.claim.sub='11111111-1111-4111-a111-111111111111';
+      select public.phase1_operations_report((now() at time zone 'Asia/Tokyo')::date-1,(now() at time zone 'Asia/Tokyo')::date);
+      rollback;`))
+    assert.deepEqual(result.delivery,{arrived:2,withoutPromise:1,changed:1,
+      original:{due:3,pending:1,onTime:0},latest:{due:3,pending:1,onTime:1}})
+    assert.equal(result.costs.difference,'-50')
+    assert.equal(result.costs.storage,'0')
+    assert.equal(result.costs.storageCount,1)
+    assert.equal(result.costs.complete,1)
+    assert.equal(result.costs.withinTarget,1)
+    assert.equal(result.costs.unclassified,1)
+  }
+  verifyReport('postgres')
+  const preserved=evidence('postgres')
   await restore('Post-upgrade',target=>{
+    assert.equal(evidence(target),preserved,'New work entries, promises, receipts or factory assessments differ')
+    verifyReport(target)
+    console.log('PASS restored original/revised deadlines, unresolved, unmeasured, zero, negative variance and work history')
+
     privacy(target)
     sql(target,'begin;\n'+after+'\ncommit;')
     assert.equal(sql(target,"select count(*) from public.order_agreements where status='agreed'"),'1')

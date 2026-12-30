@@ -99,6 +99,12 @@ async function benchmark({page,cohort,events,round,report,full}){
     await rows(page,100)
     byKind.actions.home=await frame(page)
     if(await page.locator('main [role=alert]').count())throw Error('Home reported a data error')
+    const ops=await page.goto(origin+'/analytics/operations',{waitUntil:'commit'})
+    assert.equal(ops?.status(),200)
+    await page.waitForFunction(()=>document.querySelector('main [aria-label="日別の対応"] tbody tr')?.getBoundingClientRect().height>0)
+    byKind.actions.operations=await frame(page)
+    if(await page.locator('main [role=alert]').count())throw Error('Operation report reported a data error')
+    if(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1))throw Error('Operation report overflow')
   }
   return byKind
 }
@@ -160,12 +166,12 @@ export async function measureBrowser({env,staff,buyer,actor,rounds,report,percen
     assert.deepEqual(violations,[])
     const roles=[['client',buyer,'/portal'],['factory',await actor('factory'),'/factory'],
       ['logistics',await actor('logistics'),'/logistics']]
-    for(const [role,session,home] of roles){
-      const result=await fetch(origin+'/deals',{redirect:'manual',headers:{cookie:'sb-127-auth-token='+cookie(session.session).value}})
+    for(const [role,session,home] of roles)for(const route of ['/deals','/analytics/operations']){
+      const result=await fetch(origin+route,{redirect:'manual',headers:{cookie:'sb-127-auth-token='+cookie(session.session).value}})
       if(![302,303,307,308].includes(result.status)||new URL(result.headers.get('location'),origin).pathname!==home)
         throw Error('Role routing failed: '+role)
     }
-    report('roles',{externalRedirects:roles.length,customerOwnCases:5})
+    report('roles',{externalRedirects:roles.length*2,customerOwnCases:5})
   }finally{
     if(browser)await browser.close()
     if(server.exitCode===null){

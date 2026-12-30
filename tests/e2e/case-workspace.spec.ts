@@ -274,3 +274,17 @@ test('案件の取得が遅い時だけ読込状況を知らせ、ホームと�
     await expect(status).toHaveCount(0)
   }
 })
+
+test('速い表示から遅い再読込に移っても案件情報を閉じず、操作の位置を残す', async ({ page, request }) => {
+  await page.goto(deal)
+  const info = page.getByRole('button', { name: '案件情報', exact: true })
+  await info.press('Enter')
+  await expect(info).toHaveAttribute('aria-expanded', 'true')
+  await request.post(fixture + '/__slowRead', { data: { table: 'deals' } })
+  const refresh = page.getByRole('button', { name: '表示を更新', exact: true })
+  await refresh.click()
+  await expect(refresh).toBeDisabled()
+  await expect(refresh).toBeEnabled({timeout:15000})
+  await expect(info).toHaveAttribute('aria-expanded', 'true')
+  await expect(page.locator('#case-info')).toBeVisible()
+})

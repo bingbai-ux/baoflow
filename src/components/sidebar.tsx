@@ -33,7 +33,7 @@ const setup: Item[] = [
 const library: Item[] = [
   ['帳票管理', '/docs', FileText], ['在庫管理', '/inventory', Boxes],
   ['入庫予定', '/inventory?tab=inbound', PackageCheck], ['出荷依頼', '/inventory?tab=requests', Send],
-  ['売上分析', '/analytics', ChartColumn], ['アーカイブ', '/archive', Archive],
+  ['売上分析', '/analytics', ChartColumn], ['運用実績', '/analytics/operations', CalendarClock], ['アーカイブ', '/archive', Archive],
 ]
 const extras: Item[] = [['商品グリッド', '/deals?view=grid', Table2], ['商品マスター', '/settings/product-master', ShoppingBag], ['アーカイブ', '/archive', Archive]]
 const exchanges: Item[] = [

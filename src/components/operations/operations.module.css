@@ -1,0 +1,62 @@
+.panel, .report { color: var(--ink); font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; min-width: 0; }
+.panel { padding: 18px; }
+.panel, .history, .form fieldset, .stack { display: grid; gap: 14px; grid-template-columns: minmax(0,1fr); min-width: 0; }
+.panel h3, .report h2 { font-size: 17px; font-weight: 650; }
+.panel h4, .report h3, .history strong { font-weight: 600; }
+.history { border-top: var(--rule); padding-top: 14px; gap: 5px; }
+.history .button { justify-self: start; }
+.panel small, .report small { font-size: 12px; color: var(--muted); }
+.hint, .problem, .panel blockquote { border-radius: 8px; padding: 12px; background: var(--row); }
+.problem { background: var(--alert); color: #882e18; }
+.hint strong { font-size: 16px; font-weight: 600; }
+.buttons, .filters, .row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.buttons > button, .report button, .report summary, .button { min-height: 44px; }
+.button { border: var(--rule); border-radius: 8px; font-weight: 550; font-size: 13px; padding-inline: 12px; }
+.button:hover { background: var(--row); }
+.button:disabled { opacity: .6; }
+.form label, .filters label { display: grid; gap: 4px; min-width: 0; font-size: 13px; font-weight: 550; }
+.form :is(input:not([type=checkbox]), select, textarea), .filters :is(input:not([type=checkbox]), select, textarea) {
+  display: block; min-width: 0; width: 100%; border: var(--rule); min-height: 44px; border-radius: 8px;
+  padding-inline: 10px; font: inherit; font-size: 14px; font-weight: 400; text-overflow: ellipsis; background: white;
+}
+.form textarea, .filters textarea { min-height: 84px; padding-block: 8px; }
+.form .check, .filters .check { display: flex; gap: 8px; align-items: center; min-height: 44px; }
+.check input { flex: none; width: 18px; height: 18px; }
+.form, .form fieldset { max-width: 100%; min-width: 0; }
+.report { max-width: 1180px; margin-inline: auto; padding: 18px 0 60px; }
+.report h1 { font-size: 22px; font-weight: 700; }
+.report summary { cursor: pointer; align-content: center; font-weight: 550; }
+.report a { color: var(--accent); display: inline-flex; align-items: center; min-height: 44px; }
+.filters { gap: 12px; align-items: end; }
+.filters > * { min-width: 0; }
+.report section { min-width: 0; }
+.report .row { justify-content: space-between; }
+.tabs { display:flex; flex-wrap:wrap; gap: 6px 18px; border-bottom: var(--rule); }
+.tabs button { padding: 0 2px; border-bottom: 2px solid transparent; color:var(--muted); font-weight: 600; }
+.tabs button[aria-pressed=true] { color: var(--accent); border-bottom-color: currentColor; }
+.report em { color:var(--amber); font-weight:600; font-style:normal; }
+.report strong { font-weight: 650; }
+.scroll { overflow: auto; max-height: min(55vh,540px); border: var(--rule); border-radius: 9px; }
+.scroll table { border-spacing: 0; border-collapse: separate; width: 100%; font-size: 13px; }
+.scroll :is(td,th) { text-align: end; padding: 10px 12px; border-bottom: var(--rule); white-space: nowrap; }
+.scroll :is(th,td):first-child { text-align: left; position: sticky; left: 0; background: white; border-right: var(--rule); }
+.scroll thead th { position: sticky; top: 0; background: var(--row); z-index: 1; font-size: 12px; color: var(--muted); font-weight: 550; }
+.scroll thead th:first-child { background: var(--row); z-index: 2; }
+.scroll td a { min-height: 34px; }
+.metrics { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(215px,100%),1fr)); border:var(--rule); border-radius: 10px; }
+.metrics > div { padding: 16px; display: grid; gap: 6px; align-content: start; min-width: 0; }
+.metrics dt { color: var(--muted); font-size: 13px; }
+.metrics dd { font-size: 23px; font-weight: 620; letter-spacing: -.02em; }
+.metrics dd small { display:block; font-weight: 400; letter-spacing: 0; }
+@media(max-width:600px){
+  .filters > label { flex: 1 1 42%; }
+  .filters > label:has(textarea), .filters > .check { flex-basis: 100%; }
+  .metrics { grid-template-columns: minmax(0,1fr); }
+  .metrics > div { display:grid; grid-template-columns:minmax(96px,40%) 1fr; gap:10px; padding:12px; align-items:center; }
+  .metrics > div + div { border-top: var(--rule); }
+  .metrics dd { font-size: 19px; text-align: right; }
+  .tabs { gap: 5px 12px; }
+  .tabs button { font-size: 13px; }
+  .report { padding-top: 10px; }
+  .panel { padding: 14px; }
+}

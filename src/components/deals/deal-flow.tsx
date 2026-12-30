@@ -45,6 +45,7 @@ import {
 import { updateDealStatus } from '@/lib/actions/deal-status'
 import { createQuote } from '@/lib/actions/quotes'
 import { createFactoryOrder, createInboundForFactoryOrder, type FactoryOrderRow } from '@/lib/actions/factory-orders'
+import { WorkLog } from '@/components/operations/work-log-trigger'
 import { HandoffPanel } from '@/components/handoffs/handoff-panel'
 import { OrderRelease } from '@/components/process/order-release'
 import { orderWork,type OrderFact } from '@/lib/process/order-work'
@@ -683,6 +684,7 @@ export function DealFlow({
         <div className="flex gap-4 text-xs underline"><button onClick={() => viewStep(4)}>原価計算</button><button onClick={() => viewStep(6)}>見積書の発行</button></div>
       </WorkDetails>}
       <WorkDetails title="関連記録・履歴と書類">
+        <WorkLog key={deal.id} deal={deal.id} code={deal.deal_code} />
         {(offers.length > 0 || agreements.length > 0 || shipment.requestedAt || shipment.shippedOn || inbound.pending || inbound.received) ?
           <nav className="record-links" aria-label="この案件の関連記録">
             {offers.length > 0 && <button type="button" onClick={() => viewStep(5)} aria-current={sel === 5 ? 'page' : undefined}>見積履歴 <span>{offers.length}</span></button>}

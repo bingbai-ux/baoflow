@@ -93,7 +93,7 @@ const usable = (policy: ReviewPolicy | null): policy is ReviewPolicy => !!policy
   [policy.opens,policy.closes,policy.warningMinutes,policy.minGapMinutes].every(n=>Number.isSafeInteger(n) && n>=0) &&
   policy.opens < policy.closes && policy.closes<=1440 && policy.closures.every(day)
 
-export function responseMinutes(task: Pick<Task,'openedAt'|'respondedAt'>, now: number, policy: ReviewPolicy | null) {
+export function responseMillis(task: Pick<Task,'openedAt'|'respondedAt'>, now: number, policy: ReviewPolicy | null) {
   const begin = Date.parse(task.openedAt), end = task.respondedAt ? Date.parse(task.respondedAt) : now
   if (!usable(policy) || !Number.isFinite(end-begin) || end<begin) return null
   const first = tokyoDay(begin), last = tokyoDay(end)
@@ -108,7 +108,12 @@ export function responseMinutes(task: Pick<Task,'openedAt'|'respondedAt'>, now: 
     const base = startOfDay(date)
     total += Math.max(0, Math.min(end,base+policy.closes*60000) - Math.max(begin,base+policy.opens*60000))
   }
-  return Math.floor(total/60000)
+  return total
+}
+
+export function responseMinutes(task: Pick<Task,'openedAt'|'respondedAt'>, now: number, policy: ReviewPolicy | null) {
+  const duration = responseMillis(task,now,policy)
+  return duration === null ? null : Math.floor(duration/60000)
 }
 
 export function reminderCandidate(

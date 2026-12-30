@@ -87,6 +87,7 @@ export default async function AnalyticsPage() {
     <div className="pb-8">
       <div className="py-[18px]">
         <h1 className="font-display text-[21px] font-extrabold text-[#351E28]">売上分析</h1>
+        <Link className="ux-text-action inline-flex items-center min-h-11" href="/analytics/operations">作業・応答・納期・原価の実績を見る →</Link>
         <p className="text-[12.5px] text-[#84787D] font-body mt-1">
           採用見積（税込・金額登録済み）の累計{' '}
           <span className="fc-num font-bold text-[#351E28]">{formatJPY(grandTotal)}</span>

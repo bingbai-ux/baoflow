@@ -1,3 +1,4 @@
+import { verifyOperations } from './phase1-operations-flow'
 import {expect,test,type Page} from '@playwright/test'
 import {createClient, type Session, type SupabaseClient} from '@supabase/supabase-js'
 import {randomUUID as uuid,createHash} from 'node:crypto'
@@ -375,8 +376,9 @@ test('合成紙カップをリードから版の固定、半額前受、工場�
   expect(evidence.qc).toEqual({approved:1,rejected:0})
   expect(evidence.current.all.decision).toBe('hold')
   expect((await ok(inspector(staff,3))).history.map((r:{revision:number})=>r.revision)).toEqual([2,1])
-  const write=()=>audit(staff,6,{...evaluation,kind:'bag',reviewed_on:date()})
-  const both=await Promise.all([write(),write()])
+  const colleague=await actor('colleague','sales')
+  const write=(db:SupabaseClient)=>audit(db,6,{...evaluation,kind:'bag',reviewed_on:date()})
+  const both=await Promise.all([write(staff),write(colleague)])
   expect(both.filter(r=>r.data===7)).toHaveLength(1)
   expect(both.filter(r=>r.error?.message.includes('再読込'))).toHaveLength(1)
   await view(detail)
@@ -393,6 +395,7 @@ test('合成紙カップをリードから版の固定、半額前受、工場�
   await blocked(close(),/残額/)
   await image('cup-balance')
   await reconcileFreight(page,dealId)
+  await verifyOperations(page,testInfo,dealId,admin,staff,colleague,[client,foreign,factory,rival,external])
   const last=await ok(finance(client,'report_payment',{...inv,amount_jpy:1393,paid_on:date(),reference:'TEST-'+uuid()}))
   await blocked(close(),/残額/)
   const final=await ok(finance(staff,'confirm_receipt',{...inv,report_id:last.report_id,amount_jpy:1393,received_on:date(),bank_reference:'TEST-'+uuid(),bank_confirmed:true}))
@@ -401,6 +404,8 @@ test('合成紙カップをリードから版の固定、半額前受、工場�
   await expect(agenda).toContainText('納品書・再注文を確認')
   await image('cup-received')
   await ok(close())
+  await blocked(staff.rpc('phase1_record_operation',{p_deal:dealId,p_request:uuid(),p_revision:7,
+    p_entry:{kind:'work',minutes:'3',category:'regular',day:date(),evidence:'after archive'}}),/アーカイブ/)
   await view(detail)
   await expect(agenda).toContainText('アーカイブ済み')
   await blocked(advance('paid'),/アーカイブ|終了|履歴|変更|案件|archived/i)

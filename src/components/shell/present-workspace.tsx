@@ -11,8 +11,9 @@ export async function presentWorkspace(content: Promise<ReactElement>) {
       content.then(node => ({ node })),
       new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 180) }),
     ])
-    if (first) return first.node
-    return <Suspense fallback={<WorkspaceLoading />}>{content}</Suspense>
+    // Keep the boundary at the same position across fast and slow refreshes.
+    // Changing the tree here would remount dialogs and erase pending drafts.
+    return <Suspense fallback={<WorkspaceLoading />}>{first ? first.node : content}</Suspense>
   } finally {
     clearTimeout(timer)
   }

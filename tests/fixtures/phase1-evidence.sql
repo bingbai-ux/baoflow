@@ -1,0 +1,41 @@
+-- Exclusively for the generated pre-upgrade test cohort. Use dates relative
+-- to Japan so that a later rehearsal still checks a due-today delivery.
+do $$
+declare
+  today date:=(statement_timestamp() at time zone 'Asia/Tokyo')::date;
+  who uuid:='11111111-1111-4111-a111-111111111111'; d public.deals; proposed uuid;
+  n integer; i integer; deadline date; stamp timestamptz;
+begin
+  if current_database()<>'postgres' or (select count(*) from auth.users)<>1 or
+    not exists(select from auth.users where id=who and email='synthetic@example.test')
+    or (select count(*) from public.deals)<>10 or exists(select from bao_operations.entries)
+    then raise exception 'Expected the disposable 10-case rehearsal'; end if;
+  perform set_config('request.jwt.claim.sub',who::text,true);
+  for n in 1..4 loop
+    select * into strict d from public.deals where deal_code='QA-'||n;
+    -- First: late vs original, on time vs revised. Second: overdue with
+    -- nothing received. Third: due today. Fourth: arrived without a promise.
+    for i in 1..(case n when 1 then 2 when 4 then 0 else 1 end) loop
+      deadline:=case when n=3 or i=2 then today else today-1 end;
+      stamp:=statement_timestamp()-interval '4 days'+i*interval '1 day';
+      insert into bao_handoffs.dates(deal_id,client_id,kind,day,basis,reason,actor,recorded_at,next_at,evidence)
+        values(d.id,d.client_id,'propose',deadline,'schedule','synthetic',who,stamp,stamp+interval '1 hour','proposal')
+        returning id into proposed;
+      insert into bao_handoffs.dates(deal_id,client_id,kind,day,basis,reason,actor,recorded_at,proposal_id)
+        values(d.id,d.client_id,'accept',deadline,'client','agreed',who,stamp+interval '5 minutes',proposed);
+    end loop;
+    if n in (1,4) then
+      insert into public.deal_receipts(deal_id,seq,delivery_note_number,token,status,arrived_on,snapshot,received_at,expires_at)
+        values(d.id,1,'synthetic-'||n,gen_random_uuid()::text,'received',today,'{}',now(),now()+interval '4 days');
+    end if;
+    if n=1 then
+      perform public.phase1_record_operation(d.id,gen_random_uuid(),0,jsonb_build_object(
+        'kind','work','day',today::text,'minutes','29','category','regular','evidence','Synthetic work'));
+      perform public.phase1_record_operation(d.id,gen_random_uuid(),1,
+        '{"kind":"reconcile","standard":"yes","complete":"yes","estimated":"4000","actual":"3950","storage":"0","additional":"0","evidence":"Synthetic check"}');
+    end if;
+  end loop;
+  perform public.phase1_record_factory_review(gen_random_uuid(),'44444444-4444-4444-a444-444444444444',0,
+    jsonb_build_object('kind','cup','decision','approved','reviewed_on',today::text,'valid_through',(today+1)::text,
+      'equipment','Synthetic press','checks','Synthetic lab','capacity','100','unit','個','action','Synthetic check','evidence','Synthetic evidence'));
+end $$;
