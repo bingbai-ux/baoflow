@@ -394,6 +394,16 @@ test('handoffs · date version, identity, partial retry, parallel work and custo
   await expect(row).toContainText('工場')
   await expect(row).toContainText('カートンに表示する個数を確認する')
   await expect(row).not.toContainText('INTERNAL-')
+  const fitsDates = async () => {
+    const dates = row.locator('.case-day')
+    await expect(dates).toHaveCount(2)
+    await expect(row.locator('[data-col=reply] .case-day')).toContainText(day(2).slice(5).replace('-','/'))
+    expect(await dates.evaluateAll(nodes=>nodes.every(node=>{
+      const cell=node.closest('[role=cell]')!.getBoundingClientRect(),box=node.getBoundingClientRect()
+      return node.getClientRects().length===1 && box.width>0 && box.left>=cell.left-1 && box.right<=cell.right+1
+    }))).toBe(true)
+  }
+  await fitsDates()
   await page.screenshot({caret:'initial',animations:'disabled',path:testInfo.outputPath('staff-home.png')})
   await matrix.locator('#case-'+deal).press('Enter')
   await expect(page.locator('.case-focus .case-owner')).toHaveText('いまの担当　工場')
@@ -404,7 +414,20 @@ test('handoffs · date version, identity, partial retry, parallel work and custo
   await page.goto('/deals'+filter)
   await expect(matrix.locator('.case-customer-group').filter({hasText:clientLabel})).toHaveCount(1)
   await expect(matrix.locator('[role=cell][data-col=case] a[id^=case-]')).toHaveCount(3)
+  await fitsDates()
   await page.screenshot({caret:'initial',animations:'disabled',path:testInfo.outputPath('staff-cases.png')})
+  await page.setViewportSize({width:320,height:800})
+  await fitsDates()
+  await expect(row.locator('[data-col=agreement] .case-small-label')).toBeVisible()
+  await expect(row.locator('[data-col=agreement]')).toContainText('合意 '+day(11).slice(5).replace('-','/'))
+  await expect(row.locator('[data-col=desired]')).toBeHidden()
+  const waiting = matrix.getByRole('row').filter({has:page.locator('#case-'+unagreed)})
+  await expect(waiting.locator('[data-col=desired]')).toBeVisible()
+  await expect(waiting.locator('[data-col=agreement]')).toBeHidden()
+  expect(await matrix.evaluate(el=>el.scrollWidth<=el.clientWidth+1)).toBe(true)
+  await page.setViewportSize({width:390,height:844})
+  await fitsDates()
+  await page.screenshot({caret:'initial',animations:'disabled',path:testInfo.outputPath('staff-cases-mobile.png')})
   // Stale tabs must not write old terms to another customer even if the new one has no saved terms.
   await checked(admin.from('deals').update({client_id:company}).eq('id',other))
   await checked(apply(sales,terms,uuid(),other))

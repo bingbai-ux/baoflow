@@ -31,7 +31,7 @@ const sorts = [['priority','優先順位','重要な懸念や期限を優先。�
   ['reply','回答期限順','回答期限が近い順'],['eta','到着順','到着日または見込みが近い順'],
   ['stage','工程順','工程番号順'], ['updated','更新順','更新が新しい順']]
 const sortKeys: Partial<Record<Column,string>> = { stage:'stage', reply:'reply', desired:'due', eta:'eta', updated:'updated' }
-const widths: Record<Column,number> = {stage:104, next:198, reply:81, desired:87, agreement:96, eta:120, updated:81, owner:106, products:63, client:138, change:82}
+const widths: Record<Column,number> = {stage:104, next:198, reply:98, desired:87, agreement:96, eta:120, updated:98, owner:106, products:63, client:138, change:82}
 function money(r: CaseListRow) {
   if (r.invoice) return r.invoice.total == null ? '請求額不明' : formatJPY(r.invoice.total)
   return r.amount.label || formatJPY(r.amount.total)
@@ -201,7 +201,7 @@ export function CaseList({ rows, handoffs, handoffError, asOf, selfId, today, ho
         const deadline=compactTime(r.replyAt,today)
         return <Link href={href(r)+'#handoff-'+r.id} title={'回答期限　'+japanTime(r.replyAt)+'（日本時間）'}
           prefetch={false} data-tone={r.overdue ? 'over' : undefined} onClick={()=>remember(r.id)}>
-          <span className="case-small-label">回答 </span><time dateTime={r.replyAt}>{deadline.split(' ')[0]} <small>{deadline.split(' ')[1]}</small></time>
+          <span className="case-small-label">回答 </span><time dateTime={r.replyAt}><span className="case-day">{deadline.split(' ')[0]}</span> <small>{deadline.split(' ')[1]}</small></time>
           {!task && <small>別の作業</small>}
         </Link>
       }
@@ -212,12 +212,12 @@ export function CaseList({ rows, handoffs, handoffError, asOf, selfId, today, ho
               {r.deadline.tone!=='done' && <small>{r.deadline.text}</small>}
             </div>
           : <span title={r.desired_delivery_date ? dateText(r.desired_delivery_date) : undefined}>
-              {r.desired_delivery_date ? dateText(r.desired_delivery_date).slice(5) : '未設定'}</span>
+              <span className="case-small-label">希望 </span>{r.desired_delivery_date ? dateText(r.desired_delivery_date).slice(5) : '未設定'}</span>
         return <div data-tone={r.deadline.tone}><span>{r.deadline.tone==='done' && !r.complete ? '到着記録あり' : r.deadline.text}</span>
           {r.desired_delivery_date && <small>希望 {dateText(r.desired_delivery_date).slice(5)}</small>}</div>
       }
       case 'agreement': return <span data-tone={facts?.agreedOn ? r.deadline.tone : undefined} title={facts?.agreedOn ? '最新の合意日 '+dateText(facts.agreedOn) : undefined}>
-        {facts?.agreedOn ? dateText(facts.agreedOn).slice(5) : facts ? '未合意' : '未取得'}
+        {facts?.agreedOn ? <><span className="case-small-label">合意 </span>{dateText(facts.agreedOn).slice(5)}</> : facts ? '未合意' : '未取得'}
         {facts?.originalOn && <small title={dateText(facts.originalOn)}>当初 {dateText(facts.originalOn).slice(5)}</small>}
         {facts?.proposedOn && <small>再調整中</small>}
       </span>
@@ -226,7 +226,7 @@ export function CaseList({ rows, handoffs, handoffError, asOf, selfId, today, ho
       case 'eta': return !eta.date
         ? <span className="case-unknown" title={eta.basis}>{r.complete ? '未記録' : facts ? '到着見込み未確定' : '見込み未取得'}</span>
         : <div className="case-eta" title={r.arrivalText+' ・ '+eta.basis} data-risk={r.scheduleRisk}>
-          <span>{eta.kind==='actual'?'到着':eta.kind==='stale'?'要確認':eta.excludesInspection?'検査前':'着見込'} {r.etaFrom && r.etaFrom!==eta.date && dateText(r.etaFrom).slice(5)+'〜'}<time dateTime={eta.date}>{dateText(eta.date).slice(5)}</time></span>
+          <span>{eta.kind==='actual'?'到着':eta.kind==='stale'?'要確認':eta.excludesInspection?'検査前':'着見込'} <span className="case-day">{r.etaFrom && r.etaFrom!==eta.date && dateText(r.etaFrom).slice(5)+'〜'}<time dateTime={eta.date}>{dateText(eta.date).slice(5)}</time></span></span>
           {eta.kind === 'estimate' && eta.difference != null && eta.difference < 0 && <small>{-eta.difference}日遅れの見込</small>}
           {r.originalDiff !== null && r.originalDiff !== 0 && !columns.includes('change') && <small>当初比 {r.originalDiff>0?'+':''}{r.originalDiff}日</small>}
           {facts?.partial && <small>一部受領済み</small>}
@@ -306,6 +306,8 @@ export function CaseList({ rows, handoffs, handoffError, asOf, selfId, today, ho
         const groupKey = r.client_id || '__unassigned__'
         const startsGroup = grouped && (index === 0 || (ordered[index-1].client_id || '__unassigned__') !== groupKey)
         const name = r.deal_name || r.deal_code
+        // Compact rows have room for one deadline alongside the arrival window.
+        const compactDate = columns.includes('agreement') && (r.handoff?.agreedOn || !columns.includes('desired')) ? 'agreement' : 'desired'
         return <Fragment key={r.id}>
           {startsGroup && <div className="case-customer-group" role="row">
             <div role="rowheader" aria-colspan={columns.length+2}><strong>{r.client_id ? r.client_name_text || '取引先名未登録' : '取引先未設定'}</strong>
@@ -325,7 +327,7 @@ export function CaseList({ rows, handoffs, handoffError, asOf, selfId, today, ho
                 </small>
               </Link>
             </div>
-            {columns.map(key=><div key={key} role="cell" data-col={key}>{content(key,r)}</div>)}
+            {columns.map(key=><div key={key} role="cell" data-col={key} data-compact-date={key===compactDate || undefined}>{content(key,r)}</div>)}
             <div role="cell" data-col="preview"><button type="button" disabled={!ready} aria-label={name+'の概要'} title="概要"
               onClick={()=>update({selected:r.id})}><PanelRight size={16}/></button></div>
           </div>
