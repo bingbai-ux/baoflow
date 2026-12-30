@@ -390,7 +390,7 @@ test('handoffs · date version, identity, partial retry, parallel work and custo
   const filter='?q='+encodeURIComponent(clientLabel)
   await page.setViewportSize({width:1440,height:900})
   await page.goto('/'+filter)
-  await expect(matrix.locator('.case-matrix-row')).toHaveCount(3)
+  await expect(matrix.locator('[role=cell][data-col=case] a[id^=case-]')).toHaveCount(3)
   await expect(row).toContainText('工場')
   await expect(row).toContainText('カートンに表示する個数を確認する')
   await expect(row).not.toContainText('INTERNAL-')
@@ -403,7 +403,7 @@ test('handoffs · date version, identity, partial retry, parallel work and custo
   expect(new URL(page.url()).searchParams.get('q')).toBe(clientLabel)
   await page.goto('/deals'+filter)
   await expect(matrix.locator('.case-customer-group').filter({hasText:clientLabel})).toHaveCount(1)
-  await expect(matrix.locator('.case-matrix-row')).toHaveCount(3)
+  await expect(matrix.locator('[role=cell][data-col=case] a[id^=case-]')).toHaveCount(3)
   await page.screenshot({caret:'initial',animations:'disabled',path:testInfo.outputPath('staff-cases.png')})
   // Stale tabs must not write old terms to another customer even if the new one has no saved terms.
   await checked(admin.from('deals').update({client_id:company}).eq('id',other))
