@@ -4,11 +4,12 @@ import { useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
 import { contactReview, dateReview, shippingFocus, shippingPath, signalEvidence, type ShippingSignal } from '@/lib/handoffs/signals'
 import { getHandoffDetails, saveHandoff } from '@/lib/actions/handoffs'
+import { spareLabel } from '@/lib/handoffs/priority'
 import { receiptVariance } from '@/lib/handoffs/forecast'
 import { arrivalMessage, assignmentReason, canAnswer, compareDay, elapsed, foldedSummary, japanTime, noticeLabel, showRange } from '@/lib/handoffs/domain'
 import { bases, type HandoffDetails, type HandoffInput, type HandoffSummary, type Task } from '@/lib/handoffs/types'
 import { PARTY } from '@/lib/process/work'
-import { dateText } from '@/lib/process/delivery'
+import { dateText, diffDays } from '@/lib/process/delivery'
 import { Editor, button, operations, type Edit } from './editor'
 import type { Correspondence } from '@/lib/handoffs/correspondence'
 import { ContactReview } from './contact-review'
@@ -80,6 +81,29 @@ function Dates({ d, now, open, more, busy }: {
       {d.moreDates && <button type="button" disabled={busy} className={button} onClick={more}>以前の履歴を表示</button>}
     </details>
   </>
+}
+
+function PriorityNote({d, now, open, busy}: {d:HandoffDetails;now:number;open:Open;busy:boolean}) {
+  const s=d.summary, c=s.criteria
+  if (!('criteriaClient' in s) || (d.readonly && !c)) return null
+  const due=s.agreedOn || s.desiredOn
+  const usable=s.etaOn && !s.actualOn && s.dateIssue!=='stale' && !arrivalMessage(s,now).stale
+  const spare=due && usable && s.etaOn && c?.reserveDays!=null ? diffDays(s.etaOn,due)-c.reserveDays : null
+  return <details className="py-1 [overflow-wrap:anywhere]">
+    <summary className={summary}>対応の優先条件（社内用）{spare!=null && ' ・ '+spareLabel(spare)}</summary>
+    <div className="grid justify-items-start gap-2 py-2 text-[13px]">
+      {c ? <>
+        <p>{spare!=null && s.etaOn && due
+          ? (s.agreedOn ? '合意 ' : '希望 ')+dateText(due)+' － 最終到着見込み '+dateText(s.etaOn)+' － 予備 '+c.reserveDays+'日'
+          : '予備日数 '+(c.reserveDays == null ? '未確認' : c.reserveDays+'日')+(s.actualOn?' ・ 受領済み':' ・ 余裕は未計算')}</p>
+        <p>追加費用の見込み {c.exposureYen==null?'未確認':c.exposureYen.toLocaleString('ja-JP')+'円'}
+          {' ・ 契約上の優先対応 '}{c.contracted==null?'未確認':c.contracted?'あり':'なし'}</p>
+        <p className={muted}>{japanTime(c.at)}（日本時間）　{c.evidence}</p>
+      </> : <p className={muted}>予備日数、遅れた場合の追加費用、契約条件を確認できた時に記録します。</p>}
+      {!!s.dependentCount && <p>次の作業が終わるのを待っている作業　{s.dependentCount}件</p>}
+      {!d.readonly && <button className={button} type="button" disabled={busy} onClick={()=>open({kind:'priority'})}>{operations.priority}</button>}
+    </div>
+  </details>
 }
 
 function Times({ t, now }: { t: Task; now: number }) {
@@ -213,6 +237,7 @@ function Panel({ dealId, audience, defaultOpen, readOnly, initial, correspondenc
         retry.current = null
         setEdit(null)
         setMessage(result.data.replayed ? '同じ内容を保存済みです。' :
+          input.kind === 'priority' ? '社内の優先条件を記録しました。' :
           input.kind === 'accept' ? '納品日に合意しました。' : input.kind === 'decline' ? '再調整を依頼しました。' :
           input.kind === 'forecast' || input.kind === 'propose' ? 'お客様ページに掲載しました。メールは未送信です。' :
           '引き継ぎの記録を保存しました。')
@@ -262,6 +287,7 @@ function Panel({ dealId, audience, defaultOpen, readOnly, initial, correspondenc
         {staff && <SourceWork dealId={dealId} s={data.summary}/>}
         {staff && correspondence && !data.readonly && <ContactReview dealId={dealId} details={data} correspondence={correspondence} now={now}/>}
         <Dates d={data} now={now} busy={busy} open={setEdit} more={() => void request(undefined, data.dates.at(-1)?.id)} />
+        {staff && <PriorityNote d={data} now={now} open={setEdit} busy={busy} />}
         {staff && <Assignments d={data} now={now} open={setEdit} busy={busy} />}
         {edit && <Editor edit={edit} details={data} busy={busy} error={error} close={() => {
           setEdit(null)

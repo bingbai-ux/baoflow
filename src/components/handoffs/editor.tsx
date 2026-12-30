@@ -9,6 +9,7 @@ import { todayInJapan } from '@/lib/process/stages'
 import { bases, priorities, type Basis, type HandoffDetails, type HandoffInput, type Task, type TaskInput } from '@/lib/handoffs/types'
 
 export const operations = {
+  priority: '優先条件を記録',
   forecast: '見込みを更新', propose: '納品日を提案', accept: '納品日に合意する', decline: '再調整を依頼',
   add: '作業を追加', respond: '一次応答を記録', transfer: '次の担当に渡す', return: '差し戻す', complete: '作業を完了',
 } as const
@@ -23,6 +24,15 @@ const jst = (data: FormData, key: string) => value(data, key) + '+09:00'
 function readForm(d: HandoffDetails, { kind, task }: Edit, data: FormData): HandoffInput {
   const reason = value(data, 'reason')
   const evidence = value(data, 'evidence')
+  if (kind === 'priority') {
+    const count = (name:string) => value(data,name) ? Number(value(data,name)) : null
+    const contract = value(data,'contracted')
+    return {
+      kind, evidence, previousId:d.summary.criteria?.id || null, clientId:d.summary.criteriaClient ?? null,
+      reserveDays:count('reserve'), exposureYen:count('exposure'),
+      contracted:contract === 'yes' ? true : contract === 'no' ? false : null,
+    }
+  }
   if (kind === 'forecast' || kind === 'propose') return {
     kind, dateId: d.dateId, day: value(data, 'day'), from: value(data, 'from') || null,
     nextAt: jst(data, 'next'), basis: value(data, 'basis') as Basis, reason,
@@ -113,6 +123,31 @@ function AssignmentFields({ details: d, add }: { details: HandoffDetails; add: b
   </>
 }
 
+function PriorityFields({ details: { summary: s } }: { details: HandoffDetails }) {
+  const c = s.criteria
+  return <>
+    <p className={muted}>社内の対応順に使います。未確認の数値は空欄のままにしてください。見積や請求、納品日は変わりません。</p>
+    <label>確保したい予備日数（日）
+      <input className={input} name="reserve" type="text" inputMode="numeric" pattern="[0-9]{1,4}" maxLength={4}
+        title="半角数字で日数を入力してください" defaultValue={c?.reserveDays ?? ''} placeholder="未確認" />
+      <span className={muted}>合意日（なければ希望日）から、全数が届く見込みの日と予備日数を引いて余裕を計算します。</span>
+    </label>
+    <label>遅れた場合の追加費用の見込み（円・案件合計）
+      <input className={input} name="exposure" type="text" inputMode="numeric" pattern="[0-9]{1,15}" maxLength={15}
+        title="半角数字で円単位の金額を入力してください" defaultValue={c?.exposureYen ?? ''} placeholder="未確認" />
+    </label>
+    <label>契約上の優先対応
+      <select className={input} name="contracted" defaultValue={c?.contracted == null ? '' : c.contracted ? 'yes' : 'no'}>
+        <option value="">未確認</option><option value="yes">あり</option><option value="no">なし</option>
+      </select>
+    </label>
+    <label>確認した根拠・変更理由（社内用）
+      <textarea name="evidence" required maxLength={500} rows={2} className={input}
+        placeholder="根拠となる契約の条項、見積や運送会社の回答日など" />
+    </label>
+  </>
+}
+
 export function Editor({ edit, details: d, save, close, busy, error }: {
   edit: Edit; details: HandoffDetails; save: (input: HandoffInput) => void
   close: () => void; busy: boolean; error: string | null
@@ -136,6 +171,7 @@ export function Editor({ edit, details: d, save, close, busy, error }: {
       event.preventDefault()
       if (!busy) save(readForm(d, edit, new FormData(event.currentTarget)))
     }}>
+      {kind === 'priority' && d.audience === 'staff' && <PriorityFields details={d}/>}
       {schedule && <DateFields propose={kind === 'propose'} hasProposal={!!d.summary.proposedOn}
         draft={draft} change={setDraft} shared={shared} setShared={setShared} />}
       {decision && d.summary.proposedOn && <>
@@ -156,7 +192,7 @@ export function Editor({ edit, details: d, save, close, busy, error }: {
         </label>
       </>}
       {['add','transfer','return'].includes(kind) && <AssignmentFields details={d} add={kind === 'add'} />}
-      {!schedule && !decision && <p className={muted}>社内の作業記録です。正式な承認、工程の完了、相手への送信は各工程で行ってください。</p>}
+      {!schedule && !decision && kind!=='priority' && <p className={muted}>社内の作業記録です。正式な承認、工程の完了、相手への送信は各工程で行ってください。</p>}
       {error && <p role="alert">{error}</p>}
       <div className="flex flex-wrap gap-2 justify-end">
         <button className={button} disabled={busy} type="button" onClick={close}>閉じる</button>

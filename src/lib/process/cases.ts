@@ -134,7 +134,7 @@ function caseRow(row: RawCase, hold?: ReturnType<typeof financeNextAction>, matr
   const action = hold ? { ...hold, party:'us' as const } : work
   return {
     ...deal, owner: sales_user?.display_name || null, amount, action,
-    productCount: deal_products.length, financialHold: !!hold,
+    productCount: deal_products.length, financialHold: !!hold, fundsAtRisk: hold?.funds === true,
     invoice: invoice ? { total: invoiceTotal(invoice.total) } : null,
     complete: done, stage: workStage(deal.process_stage, work),
     inbound: facts.inbound,

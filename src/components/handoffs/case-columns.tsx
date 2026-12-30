@@ -4,8 +4,8 @@ import { useState } from 'react'
 import { WorkDialog } from '@/components/ui/work-dialog'
 import { allColumns, columnLabels, defaultColumns, moveColumn, required, type Column } from '@/lib/handoffs/workspace'
 
-export function CaseColumns({ columns, pinned, pinSecond, wide, close, apply }: {
-  columns: Column[]; pinned: boolean; pinSecond: boolean; wide: boolean; close: () => void
+export function CaseColumns({ columns, pinned, pinSecond, wide, close, apply, defaults=defaultColumns }: {
+  defaults?: Column[]; columns: Column[]; pinned: boolean; pinSecond: boolean; wide: boolean; close: () => void
   apply: (query: Record<string,string>) => void
 }) {
   const [keys,setKeys] = useState(columns)
@@ -33,9 +33,9 @@ export function CaseColumns({ columns, pinned, pinSecond, wide, close, apply }: 
         </li>)}
       </ol>
       <footer>
-        <button type="button" onClick={()=>{ setKeys(defaultColumns); setPin(true); setSecond(false); setHorizontal(false) }}>初期表示に戻す</button>
+        <button type="button" onClick={()=>{ setKeys(defaults); setPin(true); setSecond(false); setHorizontal(false) }}>初期表示に戻す</button>
         <button type="button" className="work-primary" onClick={()=>apply({
-          cols:keys.join('.')===defaultColumns.join('.') ? '' : keys.join('.'), pin:!pin ? 'off' : second ? 'two' : '', wide:horizontal ? '1' : '',
+          cols:keys.join('.')===defaults.join('.') ? '' : keys.join('.'), pin:!pin ? 'off' : second ? 'two' : '', wide:horizontal ? '1' : '',
         })}>一覧に反映</button>
       </footer>
     </section>

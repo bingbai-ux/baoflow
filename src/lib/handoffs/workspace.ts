@@ -3,6 +3,7 @@ import { dateText, deliveryOutlook, diffDays, needsScheduleReview, type Delivery
 import { PARTY } from '../process/work'
 import { arrivalMessage, compareDay, japanTime } from './domain'
 import type { HandoffSummary } from './types'
+import { compareImpact, schedulePriority, spareLabel, tradeoffs } from './priority'
 import { staffFocus, workCount } from './signals'
 
 export const columnLabels = {
@@ -13,6 +14,7 @@ export const columnLabels = {
 export type Column = keyof typeof columnLabels
 export const allColumns = Object.keys(columnLabels) as Column[]
 export const defaultColumns = allColumns.slice(0,7)
+export const homeColumns:Column[] = ['stage','next','reply','desired','eta']
 export const required: Column[] = ['next','eta']
 
 // Only known keys cross into grid definitions. Keep both navigation anchors
@@ -89,19 +91,26 @@ export function caseView(r: CaseListRow, s: HandoffSummary | undefined, selfId: 
   const mine = party === 'us' && !!assigned && assigned === selfId
   const missingOwner = party === 'us' && (primary ? !primary.owner : !r.owner)
   const owner = signal?.owner || primary?.owner || (party === 'us' ? primary ? '担当未定' : r.owner || '担当未定' : PARTY[party])
-  const scheduleRisk = !complete && (needsScheduleReview(arrival)
+  const { spare, breach, uncertain } = schedulePriority(s,arrival,r.desired_delivery_date,today)
+  const funds = r.financialHold && r.fundsAtRisk
+  const waiting = primary || focus?.origin === 'notice' ? s?.dependentCount ?? 0 : 0
+  const short = spare !== null && spare <= 0
+  const scheduleRisk = !complete && (needsScheduleReview(arrival) || short || breach
     || (arrival.kind !== 'actual' && (!!s?.risk || !!s?.dateIssue)) || overdue)
   const late = !complete && !!r.desired_delivery_date && r.desired_delivery_date < today && arrival.kind !== 'actual'
-  const priority = complete ? 8 : critical ? 0 : overdue || scheduleRisk || late ? 1 : r.financialHold ? 2
-    : (focus?.priority ?? task?.priority) === 2 ? 3 : missingOwner ? 4 : mine ? 5 : party === 'us' ? 6 : 7
-  const reason = focus ? focus.reason : critical ? '重要な懸念' : overdue ? '回答期限超過' : scheduleRisk ? '日程を確認' :
-    late ? '希望納期超過' : r.financialHold ? '金額・承認の確認' : task?.priority === 2 ? '次工程に必要' : missingOwner ? '担当未定' : ''
+  const priority = complete ? 9 : critical || funds || breach ? 0 : overdue || scheduleRisk || late ? 1 : r.financialHold ? 2
+    : (focus?.priority ?? task?.priority) === 2 || waiting ? 3 : missingOwner ? 4
+    : (focus?.priority ?? task?.priority) === 4 ? 5 : mine ? 6 : party === 'us' ? 7 : 8
+  const reason = critical ? (focus?.reason || '重要な懸念') : funds ? '着金確認' : breach ? '合意日超過の懸念'
+    : focus ? focus.reason : overdue ? '回答期限超過' : short ? spareLabel(spare) : scheduleRisk ? '日程を確認' :
+    late ? '希望納期超過' : r.financialHold ? '金額・承認の確認' : waiting ? '後続'+waiting+'件待ち'
+    : task?.priority === 2 ? '次工程に必要' : missingOwner ? '担当未定' : s?.criteria?.contracted ? '契約優先' : ''
   const updatedAt = s?.updatedAt && (!r.last_activity_at || Date.parse(s.updatedAt)>Date.parse(r.last_activity_at))
     ? s.updatedAt : r.last_activity_at
   const etaFrom = s?.etaFrom && arrival.kind !== 'actual' && s.etaOn === arrival.date ? s.etaFrom : null
   const originalDiff = arrival.date && s?.originalOn ? diffDays(s.originalOn,arrival.date) : null
   return {
-    ...r, complete, arrival, etaFrom, originalDiff, priority, reason, scheduleRisk, updatedAt, focus, signal, open,
+    ...r, complete, arrival, spare, waiting, uncertain, priorityBasis:s && !complete ? tradeoffs(s,spare,waiting) : '', etaFrom, originalDiff, priority, reason, scheduleRisk, updatedAt, focus, signal, open,
     party, mine, missingOwner, nextOwner:owner, nextLabel, reviewReceipts, assignedTask:primary, handoff:s, overdue,
     replyAt:signal || focus?.origin==='date' ? null : task?.dueAt || null,
     arrivalText:arrival.date ? (etaFrom && etaFrom!==arrival.date ? dateText(etaFrom)+' 〜 ' : '') + dateText(arrival.date) : '未登録',
@@ -122,7 +131,7 @@ export function compareCases(a: CaseView, b: CaseView, sort: string) {
   // stays date-only; do not imply the assignee agreed to a clock time.
   const deadline = timeOrder(replyOrder(a),replyOrder(b))
   switch (sort) {
-    case 'priority': return a.priority-b.priority || deadline || due || updated
+    case 'priority': return a.priority-b.priority || (!a.complete && compareImpact(a,b)) || deadline || due || updated
     case 'reply': return deadline || a.priority-b.priority || due || updated
     case 'eta': return timeOrder(a.arrival.date,b.arrival.date) || due || updated
     case 'stage': return a.stage-b.stage || due || updated

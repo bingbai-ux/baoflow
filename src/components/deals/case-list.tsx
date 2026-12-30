@@ -4,13 +4,13 @@ import Link from 'next/link'
 import { WorkspacePending } from '@/components/shell/workspace-loading'
 import { useSearchParams, useRouter } from 'next/navigation'
 import { Fragment, useEffect, useState, useTransition, type CSSProperties, type ReactNode } from 'react'
-import { Truck, Warehouse, ArrowUpRight, CheckCheck, CircleAlert, Clock3, Inbox, Layers, PanelRight, Plus, Search, UserRoundCheck } from 'lucide-react'
+import { Truck, Warehouse, ArrowUpRight, CheckCheck, CircleAlert, Clock3, Inbox, Layers, PanelRight, Plus, Search, SlidersHorizontal, UserRoundCheck } from 'lucide-react'
 import { formatJPY, formatDate } from '@/lib/utils/format'
 import { dateText } from '@/lib/process/delivery'
 import type { HandoffSummary } from '@/lib/handoffs/types'
 import { japanTime } from '@/lib/handoffs/domain'
 import { shippingPath, signalEvidence } from '@/lib/handoffs/signals'
-import { caseView, columnLabels, compactTime, compareCases, readColumns, type CaseView, type Column } from '@/lib/handoffs/workspace'
+import { caseView, columnLabels, compactTime, homeColumns, compareCases, readColumns, type CaseView, type Column } from '@/lib/handoffs/workspace'
 import { CaseColumns } from '@/components/handoffs/case-columns'
 import { PARTY } from '@/lib/process/work'
 import { daysLeft, PROCESS_STAGES, stageLabel } from '@/lib/process/stages'
@@ -27,11 +27,11 @@ const scopes = [
 ] as const
 type Scope = typeof scopes[number][0]
 const shortNames = { approval:'承認・金額',unknown:'見込み未定',waiting:'相手待ち',unassigned:'担当未定',active:'進行中',todo:'自分',late:'超過',soon:'7日以内',done:'完了',all:'すべて',client:'顧客待ち',factory:'工場待ち',carrier:'配送',warehouse:'倉庫',risk:'日程要確認' }
-const sorts = [['priority','優先順位','重要な懸念、期限、金額・承認、担当の順'], ['due','納期順','希望日が近い順'],
+const sorts = [['priority','優先順位','重要な懸念や期限を優先。同じ緊急度では納期の余裕、追加費用、後続の作業数、契約の順'], ['due','納期順','希望日が近い順'],
   ['reply','回答期限順','回答期限が近い順'],['eta','到着順','到着日または見込みが近い順'],
   ['stage','工程順','工程番号順'], ['updated','更新順','更新が新しい順']]
 const sortKeys: Partial<Record<Column,string>> = { stage:'stage', reply:'reply', desired:'due', eta:'eta', updated:'updated' }
-const widths: Record<Column,number> = {stage:93, next:198, reply:81, desired:87, agreement:96, eta:120, updated:81, owner:106, products:63, client:138, change:82}
+const widths: Record<Column,number> = {stage:104, next:198, reply:81, desired:87, agreement:96, eta:120, updated:81, owner:106, products:63, client:138, change:82}
 function money(r: CaseListRow) {
   if (r.invoice) return r.invoice.total == null ? '請求額不明' : formatJPY(r.invoice.total)
   return r.amount.label || formatJPY(r.amount.total)
@@ -47,7 +47,8 @@ export function CaseList({ rows, handoffs, handoffError, asOf, selfId, today, ho
   const scope = scopes.find(s => s[0] === params.get('scope'))?.[0] ?? (status === 'delivered' ? 'done' : status ? 'all' : 'active')
   const sort = sorts.find(s => s[0] === params.get('sort'))?.[0] ?? (home ? 'priority' : 'due')
   const grouped = params.get('group') === 'client' || (!home && !params.has('group'))
-  const columns = readColumns(params.get('cols'))
+  const columns = home && !params.has('cols') ? homeColumns : readColumns(params.get('cols'))
+  const [toolsOpen,setToolsOpen] = useState(false)
   const pinned = params.get('pin') !== 'off', wide = params.get('wide') === '1'
   const pinSecond = params.get('pin') === 'two'
   const reverse = sort !== 'priority' && params.get('dir') === 'reverse'
@@ -89,7 +90,7 @@ export function CaseList({ rows, handoffs, handoffError, asOf, selfId, today, ho
       case 'risk': return r.scheduleRisk
       case 'todo': return r.mine
       case 'approval': return r.financialHold || r.handoff?.next?.priority === 2 || r.focus?.priority===2
-      case 'unknown': return !!r.handoff && r.arrival.kind === 'missing'
+      case 'unknown': return r.uncertain
       case 'unassigned': return r.missingOwner
       case 'waiting': return r.party !== 'us' && r.party !== 'none'
       case 'late': return daysLeft(r.desired_delivery_date,today).tone === 'over'
@@ -136,12 +137,21 @@ export function CaseList({ rows, handoffs, handoffError, asOf, selfId, today, ho
     : href(r) + (r.focus || r.assignedTask || r.reviewReceipts ? '#handoff-'+r.id : '')
   const arrival = preview?.arrival
   const reset = () => { update({ q:'',client:'',stage:'',status:'',scope:'' }) }
-  const tabs = home ? ['active','todo','late','soon'] : ['active','todo','all','done']
+  const tabs = home ? ['active','todo','waiting','risk'] : ['active','todo','all','done']
   const views = scopes
-    .filter(([key]) => tabs.includes(key) || key === scope || ['approval','risk','waiting','unassigned'].includes(key) || (!home && key==='unknown'))
+    .filter(([key]) => tabs.includes(key) || key === scope || ['approval','risk','waiting','unassigned'].includes(key) || key==='unknown' || (home && ['late','soon'].includes(key)))
     .map(([key,label,Icon]) => ({ key, label, Icon, count:base.filter(r => matches(r,key)).length }))
     .filter(view => tabs.includes(view.key) || scope === view.key || view.count > 0)
-  const narrowed = !!(q || client || stage || status)
+  const secondary = home && !tabs.includes(scope)
+  const filters = [client,stage,status,secondary,sort!=='priority',grouped].filter(Boolean).length
+  function filtersFor(extra:boolean) {
+    return views.filter(({key})=>extra ? !tabs.includes(key) : !home || tabs.includes(key))
+      .map(({key,label,Icon,count}) => <button key={key} data-scope={key} type="button" disabled={controlsBusy}
+        aria-label={label + ' ' + count + '件'} aria-pressed={scope === key} onClick={() => update({scope:key,status:''})}>
+        <Icon size={home ? 18 : 15}/><span data-short={shortNames[key]}>{label}</span><small>{count}</small>
+      </button>)
+  }
+  const narrowed = !!(q || client || stage || status || secondary)
   const title = home ? '今日の仕事' : stage ? stageLabel(stage) : '案件'
   const total = filtered.reduce((sum,r) => sum + r.amount.total,0)
   const missing = filtered.filter(r => r.amount.missing).length
@@ -191,6 +201,10 @@ export function CaseList({ rows, handoffs, handoffError, asOf, selfId, today, ho
         </Link>
       }
       case 'desired': {
+        if (home && !columns.includes('agreement') && facts?.agreedOn) return <div>
+          <span>合意 {dateText(facts.agreedOn).slice(5)}</span>
+          {r.desired_delivery_date && <small>希望 {dateText(r.desired_delivery_date).slice(5)}</small>}
+        </div>
         const left = daysLeft(r.desired_delivery_date,today,r.complete)
         return <div data-tone={left.tone}><span>{left.text}</span>
           {r.desired_delivery_date && <small>希望 {dateText(r.desired_delivery_date).slice(5)}</small>}</div>
@@ -220,12 +234,10 @@ export function CaseList({ rows, handoffs, handoffError, asOf, selfId, today, ho
       <Link className="work-primary" href="/deals/new"><Plus size={16}/><span>新規プロジェクトをつくる</span><span className="compact-new">新規案件</span><WorkspacePending /></Link>
     </div>
     <p className="case-start">{scope === 'risk' ? '到着見込み、回答期限、次の更新予定を確認する案件です。概要で根拠を確認できます。'
+      : scope === 'unknown' ? '全数の到着見込みが未登録、更新待ち、または検査日数が未確定です。案件を開き、最新の予定を確認してください。'
       : home ? '担当と納期を確認し、「次の対応」から作業を始めます。' : '案件名で詳細を開けます。概要では、次の担当と到着日の根拠を確認できます。'}</p>
     <nav className="case-views"  aria-label="案件の絞り込み">
-      {views.map(({key,label,Icon,count}) =>
-        <button key={key} data-scope={key} type="button" disabled={controlsBusy} aria-label={label + ' ' + count + '件'} aria-pressed={scope === key} onClick={() => update({scope:key,status:''})}>
-          <Icon size={home ? 19 : 15}/><span data-short={shortNames[key]}>{label}</span><small>{count}</small>
-        </button>)}
+      {filtersFor(false)}
     </nav>
     <form method="get" action={path} aria-busy={controlsBusy} className="case-tools" onSubmit={e => {
       e.preventDefault()
@@ -233,10 +245,19 @@ export function CaseList({ rows, handoffs, handoffError, asOf, selfId, today, ho
     }}>
       {params.has('scope') && <input type="hidden" name="scope" value={scope}/>}
       {status && <input type="hidden" name="status" value={status}/>}
-      <div><Search size={15}/><input type="search" disabled={!ready} aria-label="案件名・番号・取引先で検索" placeholder="案件名・番号・取引先" name="q" key={q} defaultValue={q}/>
+      <div><Search size={15}/><input type="search" disabled={!ready} aria-label="案件名・番号・取引先で検索" placeholder={home?'案件・取引先':'案件名・番号・取引先'} name="q" key={q} defaultValue={q}/>
         <button type="submit" disabled={controlsBusy}>検索</button>
-        {narrowed && <button type="button" className="case-reset" aria-label="絞り込みを解除" disabled={controlsBusy} onClick={reset}>条件解除</button>}
+        {narrowed && <button type="button" className="case-reset" aria-label="絞り込みを解除" disabled={controlsBusy} onClick={reset}>{home?'解除':'条件解除'}</button>}
       </div>
+      {home && <button type="button" aria-label="絞り込みと表示" className="case-group-toggle queue-filter"
+        aria-controls="queue-options" aria-expanded={toolsOpen} disabled={controlsBusy} onClick={()=>setToolsOpen(!toolsOpen)}>
+        <SlidersHorizontal aria-hidden size={15}/><span>{secondary ? shortNames[scope] : '絞り込み・表示'}</span>
+        {!!filters && !secondary && <b>{filters}</b>}
+      </button>}
+      <fieldset className="case-options" id={home?'queue-options':undefined} hidden={home && !toolsOpen}>
+      {home && <nav className="queue-scopes" aria-label="その他の絞り込み">
+        {filtersFor(true)}
+      </nav>}
       <select name="client" disabled={controlsBusy} aria-label="取引先で絞り込む" title={client === '__none__' ? '取引先未設定' : client || '全取引先'} value={client} onChange={e => update({client:e.target.value})}>
         <option value="">全取引先</option>{clients.map(c => <option key={c}>{c}</option>)}
         {client && client !== '__none__' && !clients.includes(client) && <option value={client}>{client}</option>}
@@ -250,8 +271,9 @@ export function CaseList({ rows, handoffs, handoffError, asOf, selfId, today, ho
       </select>
       <button type="button" className="case-group-toggle" disabled={controlsBusy} aria-pressed={grouped} onClick={() => update({group:grouped ? 'none' : 'client'})}>取引先別にまとめる</button>
       <button type="button" className="case-group-toggle" disabled={controlsBusy} onClick={()=>setAdjusting(true)}>表示する列</button>
+      </fieldset>
     </form>
-    {adjusting && <CaseColumns columns={columns} pinned={pinned} pinSecond={pinSecond} wide={wide} close={()=>setAdjusting(false)}
+    {adjusting && <CaseColumns columns={columns} defaults={home?homeColumns:undefined} pinned={pinned} pinSecond={pinSecond} wide={wide} close={()=>setAdjusting(false)}
       apply={values=>{setAdjusting(false);update(values)}} />}
     {handoffError && <div role="alert" className="case-load-failed">{handoffError}
       <button type="button" disabled={controlsBusy} onClick={()=>startChange(()=>router.refresh())}>{changing?'取得中…':'再試行'}</button>
@@ -265,7 +287,7 @@ export function CaseList({ rows, handoffs, handoffError, asOf, selfId, today, ho
           const descending = (sort==='updated') !== reverse
           return <span key={key} data-col={key} role="columnheader" aria-sort={selected ? (descending?'descending':'ascending') : undefined}>
             {sortKey ? <button disabled={controlsBusy} type="button" onClick={()=>update({sort:sortKey,dir:selected&&!reverse?'reverse':''})}
-              title={columnLabels[key]+'で並べ替え'}>{columnLabels[key]}{selected && <span aria-hidden>{descending?' ↓':' ↑'}</span>}</button>
+              title={columnLabels[key]+'で並べ替え'}>{home && key==='desired' && !columns.includes('agreement')?'納期':columnLabels[key]}{selected && <span aria-hidden>{descending?' ↓':' ↑'}</span>}</button>
               : columnLabels[key]}
           </span>
         })}
@@ -334,6 +356,7 @@ export function CaseList({ rows, handoffs, handoffError, asOf, selfId, today, ho
         <strong>{!preview.focus && !preview.assignedTask && preview.partner && '運営の確認　'}{preview.nextLabel}</strong>
         <p>{preview.signal ? signalEvidence(preview.signal) : preview.reviewReceipts ? 'すべての便の受領記録がそろっていません。' :
           preview.assignedTask || preview.focus ? preview.reason : preview.action.reason}</p>
+        {preview.priorityBasis && <p>対応順の根拠　{preview.priorityBasis}</p>}
         {preview.signal?.lastReportAt && <p>最終の配送実績　{japanTime(preview.signal.lastReportAt)}（日本時間）</p>}
         <Link href={workHref(preview)} onClick={() => remember(preview.id)} className="work-primary">作業画面を開く<ArrowUpRight size={16}/></Link>
         {preview.assignedTask && <Link href={href(preview)} onClick={()=>remember(preview.id)}>工程の確認　{preview.action.label}</Link>}

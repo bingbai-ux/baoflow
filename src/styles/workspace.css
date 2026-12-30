@@ -852,3 +852,45 @@ body button[data-secondary=true] {background:white!important;color:var(--accent)
   .case-matrix[data-pin-second=true] {scroll-padding-inline-start:calc(156px + var(--case-second))}
   .case-matrix[data-pin-second=true] .case-matrix-row>[data-col]:nth-child(2) {position:sticky;left:152px;z-index:1;border-right:var(--rule)}
 }
+
+/* 今日の仕事では作業と到着見込みを優先し、詳細条件は必要なときだけ開く。 */
+.case-options:not([hidden]) {display:contents}
+.case-options[hidden] {display:none}
+.cases[data-home=true] .case-tools {gap:8px}
+.cases[data-home=true] .case-tools>div {flex:1;max-width:410px;min-width:0}
+.cases[data-home=true] .case-tools :is(.queue-filter,div>button) {height:36px}
+.cases[data-home=true] .case-tools .queue-filter {
+  display:inline-flex;align-items:center;gap:6px;padding-inline:12px;color:var(--ink);font-weight:500;
+}
+.cases[data-home=true] .case-tools .queue-filter:is([aria-expanded=true],:has(b)) {
+  border-color:var(--accent);background:var(--tint);color:var(--accent);
+}
+.cases[data-home=true] .case-views button[data-scope=waiting] svg {color:var(--muted)}
+.cases[data-home=true] .case-views button[data-scope=risk] svg {color:var(--red)}
+.cases[data-home=true] .queue-scopes {width:100%;display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-block:3px}
+.cases[data-home=true] .queue-scopes button {display:flex;align-items:center;gap:6px;border-radius:7px;padding-inline:10px}
+.cases[data-home=true] .queue-scopes button:is(:hover,[aria-pressed=true]) {color:var(--accent);background:var(--tint)}
+.queue-scopes small {font-size:12px;font-variant-numeric:tabular-nums}
+.case-matrix-row [data-col=stage] .case-stage {font-size:12px}
+@container(max-width:720px) {
+  .cases .case-options:not([hidden]) {display:flex;flex-wrap:wrap;gap:6px;flex-basis:100%;min-width:0}
+  body .cases .case-options select[name=client] {flex:1 1 103px;min-width:103px}
+  body .cases .case-options select[name=stage] {flex:1 1 95px;min-width:95px}
+  body .cases .case-options select[name=sort] {flex:1 1 70px;min-width:70px}
+  .cases[data-home=true] .case-tools {padding:10px 0;gap:6px}
+  .cases[data-home=true] .case-tools :is(.queue-filter,div>button,.queue-scopes button) {height:42px}
+  .cases[data-home=true] .case-tools input[type=search] {min-width:0;padding-inline:0}
+  .cases[data-home=true] .case-tools .queue-filter {padding-inline:8px}
+  .cases[data-home=true] .case-tools .queue-scopes button {padding-inline:7px}
+  .cases[data-home=true] .case-views button {height:44px;padding-inline:3px;gap:4px}
+  .cases[data-home=true] .case-views button+button:before {height:20px}
+}
+@container(max-width:415px) {
+  .cases[data-home=true] .case-views button {padding-inline:2px;gap:3px}
+  .cases[data-home=true] .case-tools .queue-filter span {font-size:12px}
+  .cases[data-home=true] .case-tools .case-reset {padding-inline:5px}
+}
+@container(max-width:350px) {
+  .cases[data-home=true] .case-tools .queue-filter span {display:none}
+  .cases[data-home=true] .case-tools .queue-filter {min-width:44px;justify-content:center}
+}

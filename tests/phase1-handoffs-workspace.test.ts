@@ -178,3 +178,57 @@ test('shipment and notice alerts · expired assumptions trigger staff review, ne
   assert.equal(view({...schedule,dateIssue:'declined'}).reason,'再調整の依頼あり')
   assert.equal(view({...schedule,dateIssue:'stale',actualOn:'2027-01-10'}).focus,null)
 })
+
+test('queue · use the end of the range and the agreed day, preserve unknowns and separate stale arrivals', () => {
+  const criteria = {id:randomUUID(),at:'2027-01-10T08:00+09:00',reserveDays:2,exposureYen:null,contracted:null}
+  const close = view({...schedule,criteria,desiredOn:'2027-01-30'},{desired_delivery_date:'2027-01-30'})
+  assert.equal(close.spare,-2)
+  assert.equal(close.reason,'予備日を含め2日不足')
+  assert.equal(close.scheduleRisk,true)
+  assert.equal(close.arrival.comparison,'合意日どおり')
+  assert.doesNotMatch(close.priorityBasis,/費用|契約/)
+  assert.equal(view({...schedule,criteria:{...criteria,reserveDays:0,exposureYen:0}}).spare,0)
+  assert.match(view({...schedule,criteria:{...criteria,reserveDays:null,exposureYen:0}}).priorityBasis,/0円/)
+  assert.equal(view({...schedule,criteria:{...criteria,reserveDays:null}}).spare,null)
+  assert.equal(view({...schedule,criteria,agreedOn:null},{desired_delivery_date:'2027-01-30'}).spare,4)
+  assert.equal(view({...schedule,criteria,agreedOn:'2027-01-23'}).priority,0)
+  assert.equal(view({...schedule,criteria,actualOn:'2027-01-22'}).spare,null)
+  for (const change of [{nextUpdateAt:'2027-01-09T12:00Z'}, {etaOn:null}, {etaOn:'2027-01-09'}]) {
+    const unknown=view({...schedule,criteria,...change})
+    assert.equal(unknown.spare,null)
+    assert.equal(unknown.uncertain,true)
+  }
+  assert.equal(view(undefined).uncertain,false) // failed loads remain explicitly separate
+  assert.equal(view({...schedule,criteria,etaOn:null,planCount:0},{delivery:{
+    ...base.delivery,inspectionRequired:true}}).uncertain,true)
+})
+
+test('queue · urgency before buffer, JPY exposure, stopped downstream work and explicit contract',()=>{
+  const item=(reserveDays:number, exposureYen:number, dependentCount:number, contracted:boolean)=>view({
+    ...schedule, next:{...task,priority:2},openCount:dependentCount+1,dependentCount,etaOn:'2027-01-22',
+    criteria:{id:randomUUID(),at:'2027-01-10T08:00+09:00', reserveDays,exposureYen,contracted},
+  })
+  const first=item(1,0,0,false),cost=item(0,200,0,false),downstream=item(0,100,2,false)
+  const term=item(0,100,1,true),last=item(0,100,1,false)
+  const cash=view(schedule,{financialHold:true,fundsAtRisk:true})
+  assert.equal(cash.priority,0)
+  assert.match(downstream.priorityBasis,/後続2件/)
+  assert.equal(downstream.reason,'後続2件待ち')
+  assert.match(term.priorityBasis,/契約上/)
+  assert.deepEqual([term,last,first,cost,cash,downstream].sort((a,b)=>compareCases(a,b,'priority')),
+    [cash,first,cost,downstream,term,last])
+})
+
+test('queue · customer readers reject any wrong projection and staff readers reject malformed terms',async()=>{
+  const id=randomUUID()
+  const rpc = (extra: object) => ({rpc:async()=>({data:{[id]:{...schedule,...extra}},error:null})}) as never
+  const valid={id,at:'2027-01-10T08:00+09:00',reserveDays:0,exposureYen:null,contracted:false}
+  for(const privateField of [{criteria:valid},{criteriaClient:null},{dependentCount:0}]) {
+    assert.ok((await loadCustomerDateSummaries(rpc(privateField),[id])).error)
+    assert.ok((await loadHandoffSummaries(rpc(privateField),[id])).rows[id])
+  }
+  for(const malformed of [{criteria:{...valid,reserveDays:-1}},{criteria:{...valid,exposureYen:'123'}},
+    {criteria:{...valid,contracted:'false'}},{dependentCount:1.2},{criteriaClient:'unknown'}]) {
+    assert.ok((await loadHandoffSummaries(rpc(malformed),[id])).error)
+  }
+})
