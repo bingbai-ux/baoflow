@@ -212,26 +212,6 @@ export async function measureMixed({env,origin,actor,cookie,cases,sql,ok,events,
     if(stopped||errors.write)throw Error('Local role, content or save check failed; stopping')
     return !verdict
   }
-  // Stop growth on an error; assess recovery with the same signed-in cohort.
-  const sizes=smoke?[10,100]:[10,100,500,1000]
-  if(await stage('warmup',10,200)){
-    for(const size of sizes)if(!await stage('paced',size,40))break
-    if(!failures.length)await stage('sustained',count*2,40)
-    if(smoke&&!failures.length){
-      for(const cap of [8,16,32,32,16,8])if(!await stage('limit'+cap,100,0,cap))break
-    }
-    if(!failures.length)for(const size of sizes)if(!await stage('burst',size,0))break
-    if(!failures.length)await stage('repeat',count,0)
-    // 100 separate logins, 5 and 10 concurrent pages each, no extra users.
-    // Expose failures cheaply before a full run with 1,000 distinct logins.
-    if(smoke&&!failures.length){
-      for(const n of [500,1000]){
-        if(!await stage('multiTabLimited',n,0,32))break
-        if(!await stage('multiTab',n,0))break
-      }
-    }
-  }
-  await stage('recovery',10,0)
   // Keep this out of the timed page trials. Use each account's own local
   // session, validating each identity against the user and current profile.
   if(smoke&&!failures.length){
@@ -256,6 +236,26 @@ export async function measureMixed({env,origin,actor,cookie,cases,sql,ok,events,
       report('mixedDirect',{cap,auth:percentiles(auth),roles:percentiles(roles),includingWait:percentiles(total)})
     }
   }
+  // Stop growth on an error; assess recovery with the same signed-in cohort.
+  const sizes=smoke?[10,100]:[10,100,500,1000]
+  if(await stage('warmup',10,200)){
+    for(const size of sizes)if(!await stage('paced',size,40))break
+    if(!failures.length)await stage('sustained',count*2,40)
+    if(smoke&&!failures.length){
+      for(const cap of [8,16,32,32,16,8])if(!await stage('limit'+cap,100,0,cap))break
+    }
+    if(!failures.length)for(const size of sizes)if(!await stage('burst',size,0))break
+    if(!failures.length)await stage('repeat',count,0)
+    // 100 separate logins, 5 and 10 concurrent pages each, no extra users.
+    // Expose failures cheaply before a full run with 1,000 distinct logins.
+    if(smoke&&!failures.length){
+      for(const n of [500,1000]){
+        if(!await stage('multiTabLimited',n,0,32))break
+        if(!await stage('multiTab',n,0))break
+      }
+    }
+  }
+  await stage('recovery',10,0)
   report('mixedDone',{writes,failures})
   assert.equal(failures.length,0,'Mixed role load failed')
 }
