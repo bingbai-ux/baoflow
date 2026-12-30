@@ -15,7 +15,7 @@ for (const n of [10,100,500,1000,1000,10]){
  const start=performance.now()
  const ms=await Promise.all(Array.from({length:n},async(_,i)=>{
   if(!process.env.BURST) await wait(i*Math.min(40,60000/n))
-  const index=round*1000+i
+  const index=(process.env.BURST?10000:0)+round*1000+i
   const user=distinct?'10000000-0000-4000-8000-'+String(index).padStart(12,'0'):id
   const token=distinct?'sample-'+index+'-sales':'local-'+i+'-sales'
   const cookie='sb-127-auth-token=base64-'+Buffer.from(JSON.stringify({access_token:token,refresh_token:'mock',expires_at:2e9,user:{id:user}})).toString('base64url')

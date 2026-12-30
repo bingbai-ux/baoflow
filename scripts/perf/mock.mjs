@@ -7,7 +7,7 @@ const deals=Array.from({length:11},(_,i)=>({id:i?'d'+i:id,deal_code:'TEST'+i,dea
 http.createServer((req,res)=>{
  const u=new URL(req.url,'http://localhost'),p=u.searchParams,t=u.pathname.split('/').at(-1)
  if(t==='sample-users'){res.end(String(seen.size));seen.clear();return}
- const tag=process.env.DISTINCT_SALES==='1' && /^Bearer sample-(\d{1,4})-sales$/i.exec(req.headers.authorization||'')
+ const tag=process.env.DISTINCT_SALES==='1' && /^Bearer sample-(\d{1,5})-sales$/i.exec(req.headers.authorization||'')
  const account=tag ? '10000000-0000-4000-8000-'+tag[1].padStart(12,'0') : id
  if(t==='user' && tag)seen.add(account)
  if(t==='stats'){res.end(JSON.stringify(stats));stats={};return}

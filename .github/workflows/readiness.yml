@@ -56,6 +56,8 @@ jobs:
           node scripts/perf/dev.mjs
           node scripts/perf/roles.mjs
           node scripts/perf/load.mjs
+          echo "Simultaneous requests with distinct synthetic sales identities"
+          BURST=1 node scripts/perf/load.mjs
   job-recovery:
     runs-on: ubuntu-24.04
     timeout-minutes: 6
