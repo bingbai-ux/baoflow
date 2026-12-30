@@ -5,7 +5,7 @@ create function public.phase1_document_review(p_deal_id uuid,p_kind text,p_input
 returns jsonb language plpgsql stable security definer set search_path='' set timezone='UTC' as $$
 declare
   d public.deals; prior uuid; state text; receiver jsonb; issuer uuid;
-  typed boolean; terms jsonb; basis jsonb; amounts jsonb; tax numeric; total numeric;
+  proposed jsonb; terms jsonb; basis jsonb; amounts jsonb; tax numeric; total numeric;
 begin
   if auth.uid() is null or not coalesce(public.is_staff(),false) then
     raise exception '営業・管理者だけが操作できます';
@@ -16,7 +16,6 @@ begin
   select * into d from public.deals where id=p_deal_id and archived_at is null;
   if not found then raise exception '案件が見つからないか、終了しています'; end if;
   receiver:=bao_spec.recipient(d.id);
-  typed:=bao_spec.typed(d.id);
   if p_kind='offer' then
     select id,status into prior,state from public.price_offers where deal_id=d.id order by round desc limit 1;
   elsif p_kind='agreement' then
@@ -40,15 +39,20 @@ begin
     select ceil(sum(total_billing_jpy)*(1+tax/100)) into total from public.deal_quotes
      where deal_id=d.id and status::text='approved';
   end if;
-  select coalesce(jsonb_object_agg(q.id::text,jsonb_build_array(q.quantity,q.selling_price_jpy,q.total_billing_jpy)),'{}')
-   into amounts from public.deal_quotes q
-   join public.deal_product_variants v on v.id=q.variant_id
-   join public.deal_products p on p.id=v.product_id and p.deal_id=d.id
-   where q.deal_id=d.id and q.quantity>0 and (
-    (p_kind='offer' and q.status::text<>'rejected' and q.selling_price_jpy>0 and q.total_billing_jpy>0
-      and (not typed or (q.spec_revision is not distinct from v.spec_revision
-         and coalesce(q.quantity_unit,'個')=coalesce(v.quantity_unit,'個'))))
-    or (p_kind<>'offer' and q.status::text='approved'));
+  if p_kind='offer' then
+    proposed:=public.price_offer_snapshot(d.id);
+    if bao_spec.managed(d.id) then
+      proposed:=bao_spec.offer_at(d.id,proposed,bao_spec.confirmed_revision(d.id));
+    end if;
+    select coalesce(jsonb_object_agg(opt->>'quote_id',
+      jsonb_build_array(opt->'quantity',opt->'unit_jpy',opt->'net_jpy')),'{}')
+      into amounts from jsonb_array_elements(proposed->'items') item,
+        lateral jsonb_array_elements(item->'options') opt;
+  else
+    select coalesce(jsonb_object_agg(q.id::text,jsonb_build_array(q.quantity,q.selling_price_jpy,q.total_billing_jpy)),'{}')
+      into amounts from public.deal_quotes q
+      where q.deal_id=d.id and q.quantity>0 and q.status::text='approved';
+  end if;
   basis:=jsonb_build_array(
     auth.uid(),p_kind,p_input,d.id,d.client_id,d.deal_name,d.deal_code,d.client_name_text,d.brand_text,
     prior,state,receiver,terms,amounts,total,

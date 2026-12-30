@@ -169,8 +169,6 @@ test('合成紙カップをリードから版の固定、半額前受、工場�
     quote_id:quote.id,factory_unit_price_usd:.1,fees_usd:2,freight_usd:1,selling_price_jpy:selling}]}})
   await blocked(price(18),/原価/)
   await ok(price(25.33))
-  await enterFreight(page,dealId)
-  await image('cup-freight')
   const reviewInput={...deal,p_kind:'offer',p_input:{p_mail_ready:false}}
   await blocked(client.rpc('phase1_document_review',reviewInput),/営業/)
   await blocked(factory.rpc('phase1_document_review',reviewInput),/営業/)
@@ -187,6 +185,9 @@ test('合成紙カップをリードから版の固定、半額前受、工場�
   await blocked(issueOffer(firstLook.reviewKey),/履歴が変わりました/)
   await ok(price(25.33))
   expect(await ok(staff.from('price_offers').select('id').eq('deal_id',dealId))).toHaveLength(0)
+  // Record the freight evidence on the price version we are about to offer.
+  await enterFreight(page,dealId)
+  await image('cup-freight')
   const reviewed=await reviewOffer()
   await blocked(client.rpc('phase1_issue_reviewed_document',{...reviewInput,p_review_key:reviewed.reviewKey}),/営業/)
   const competing=await Promise.all([issueOffer(reviewed.reviewKey),issueOffer(reviewed.reviewKey)])

@@ -40,10 +40,10 @@ begin
   if not found then raise exception '現在の仕様について顧客の確認が必要です'; end if;
   return bao_spec.confirmed_revision(d);
 end $$;
-create function bao_spec.offer(d uuid,s jsonb) returns jsonb language plpgsql security definer set search_path='' as $$
-declare revision uuid; it jsonb; choices jsonb; items jsonb:='[]';
+-- Preview and issue must filter the same MOQ, requested quantities, units and revisions.
+create function bao_spec.offer_at(d uuid,s jsonb,revision uuid) returns jsonb language plpgsql stable security definer set search_path='' as $$
+declare it jsonb; choices jsonb; items jsonb:='[]';
 begin
-  revision:=bao_spec.assert_confirmed(d);
   for it in select value from jsonb_array_elements(s->'items') loop
     select jsonb_agg(opt||jsonb_build_object('quantity_unit',coalesce(v.quantity_unit,'個'),'variant_label',v.variant_label,
       'spec_revision',coalesce(v.spec_revision,v.id),'price_revision',coalesce(q.price_revision,q.id)) order by v.variant_order,q.quantity,q.id)
@@ -57,6 +57,10 @@ begin
     items:=items||jsonb_build_array(it||jsonb_build_object('options',choices));
   end loop;
   return s||jsonb_build_object('revision',revision,'items',items);
+end $$;
+create function bao_spec.offer(d uuid,s jsonb) returns jsonb language plpgsql security definer set search_path='' as $$
+begin
+  return bao_spec.offer_at(d,s,bao_spec.assert_confirmed(d));
 end $$;
 create function bao_spec.chosen_at(d uuid,s jsonb,ids jsonb,revision uuid) returns void language plpgsql stable security definer set search_path='' as $$
 declare it jsonb; x jsonb; n integer; prior boolean:=not s?'revision';
