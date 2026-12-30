@@ -1,8 +1,16 @@
 'use client'
 
-import Link from 'next/link'
 import { useState, useTransition } from 'react'
 import { agreeByCustomer } from '@/lib/actions/order-agreement'
+
+// Cross the public / private boundary with a document navigation. A client
+// transition can prefetch the login redirect and send the link token as referrer.
+export function PaymentPortalLink({confirmed=false}:{confirmed?:boolean}) {
+  // eslint-disable-next-line @next/next/no-html-link-for-pages -- referrerPolicy requires native navigation
+  return <a href="/portal/documents" referrerPolicy="no-referrer" className={confirmed?'font-bold underline':'underline'}>
+    {confirmed?'顧客ポータルで支払条件を確認':'顧客ポータル'}
+  </a>
+}
 
 export function AgreeButton({ token, portal, agreed=false }: { token: string; portal:boolean; agreed?:boolean }) {
   const [pending, startTransition] = useTransition()
@@ -11,7 +19,7 @@ export function AgreeButton({ token, portal, agreed=false }: { token: string; po
   const [error, setError] = useState<string | null>(null)
   if (done || agreed) return <p role="status" className="rounded-[16px] bg-[#D7EFFF] p-4 text-[14px] font-bold text-[#33566F]">{agreed?'ご契約成立済みです。':'ご発注を承りました。ご契約成立です。'}
     <span className="mt-1 block text-[13px] font-normal">{portal
-      ? <>次は<Link className="font-bold underline" href="/portal/documents">顧客ポータルで支払条件を確認</Link>してください。</>
+      ? <>次は<PaymentPortalLink confirmed />してください。</>
       : '請求書の振込先とお支払期限をご確認ください。'}</span>
     {notice && <span className="mt-2 block text-[13px] font-normal">{notice}</span>}
   </p>

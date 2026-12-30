@@ -1,9 +1,8 @@
-import Link from 'next/link'
 import {contractNotes} from '@/lib/process/contract-terms'
 import { loadAgreement } from '@/lib/actions/order-agreement'
 import { priceUnit, quantityLabel, taxLabel, unitPrice, yen } from '@/lib/process/offer-format'
 import { bankLine, invoiceName, issuerAddress, jpDate } from '@/lib/process/invoice-format'
-import { AgreeButton } from '@/components/external/agree-button'
+import { AgreeButton, PaymentPortalLink } from '@/components/external/agree-button'
 
 // 再設計 工程5: 顧客が請求書を確認して承認する（= 契約成立）ページ（ログイン不要）。
 // 開いただけでは何も記録しない。
@@ -47,7 +46,7 @@ export default async function InvoicePage({ params }: { params: Promise<{ token:
           </div>
           {s.payment_conditions&&<section className="my-3 rounded-card bg-white p-4 text-sm [overflow-wrap:anywhere]">
             {contractNotes(s).map(n=><p key={n}>{n}</p>)}
-            <p className="mt-2">{a.status==='sent' && <>契約後は<Link className="underline" href="/portal/documents">顧客ポータル</Link>で支払条件を確認してください。</>}振込の申告と銀行の入金確認は別々に記録されます。</p>
+            <p className="mt-2">{a.status==='sent' && <>契約後は<PaymentPortalLink />で支払条件を確認してください。</>}振込の申告と銀行の入金確認は別々に記録されます。</p>
           </section>}
           <dl className="mt-2 rounded-[16px] border border-[#E2E1DA] bg-white p-4 text-[12.5px]">
             <dt className="text-[11px] text-[#84787D]">お振込先</dt><dd className="break-words tabular-nums">{bankLine(s.bank)}</dd>

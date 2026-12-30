@@ -155,6 +155,14 @@ test('合成紙カップをリードから版の固定、半額前受、工場�
   await guest.route('**/*',r=>['127.0.0.1','localhost'].includes(new URL(r.request().url()).hostname)?r.continue():r.abort())
   const buyerPage=await guest.newPage()
   const buyerCheck=watchRendering(buyerPage)
+  // A public document must never prefetch a private page or pass on the token.
+  const portalRequests:{path:string; document:boolean; referrer:boolean}[]=[]
+  buyerPage.on('request',r=>{
+    const path=new URL(r.url()).pathname
+    if(path==='/portal/documents'||path==='/portal/login') {
+      portalRequests.push({path,document:r.isNavigationRequest(),referrer:!!r.headers().referer})
+    }
+  })
   // Both faces are public assets when the optimization branch is present.
   // Compare the exact body, not a 200 after a redirect to the sign-in form.
   const fonts=resolve(testInfo.project.testDir,'../../public/fonts')
@@ -264,6 +272,15 @@ test('合成紙カップをリードから版の固定、半額前受、工場�
   await buyerPage.reload()
   await expect(buyerPage.getByText('ご契約成立済みです。',{exact:false})).toBeVisible()
   if (optimized) await faceLoaded('Full')
+  buyerCheck()
+  expect(portalRequests).toEqual([])
+  await buyerPage.getByRole('link',{name:'顧客ポータルで支払条件を確認'}).press('Enter')
+  await expect(buyerPage.getByRole('heading',{name:'クライアント様ログイン'})).toBeVisible()
+  expect(portalRequests).toEqual([
+    {path:'/portal/documents',document:true,referrer:false},
+    {path:'/portal/login',document:true,referrer:false},
+  ])
+  expect(await buyerPage.evaluate(()=>document.referrer.length)).toBe(0)
   buyerCheck()
   await guest.close()
   // Compare by exact synthetic recipient. Other cases share the test inbox.
