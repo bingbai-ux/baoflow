@@ -29,6 +29,48 @@ revoke all on sequence public.phase1_talk_receipts_revision_seq from public,anon
 grant select on public.phase1_talk_receipts to authenticated;
 create policy phase1_staff_talk_status on public.phase1_talk_receipts for select to authenticated using ((select public.is_staff()));
 
+-- An accepted message is also its receipt's durable content. The ordinary
+-- read/follow-up flags are editable. Imported and manual records keep their
+-- previous behavior. The foreign key already prevents deletion.
+create function bao_talk.guard_accepted_content() returns trigger
+language plpgsql security definer set search_path='' as $$
+begin
+  if row(old.id,old.deal_id,old.author_user_id,old.author_role,old.channel,old.subject,old.body,old.occurred_at,old.created_at)
+    is distinct from row(new.id,new.deal_id,new.author_user_id,new.author_role,new.channel,new.subject,new.body,new.occurred_at,new.created_at)
+    and exists(select from public.phase1_talk_receipts where communication_id=old.id)
+  then raise exception 'TALK_RECEIPT_LOCKED'; end if;
+  return new;
+end $$;
+revoke all on function bao_talk.guard_accepted_content() from public,anon,authenticated;
+create trigger phase1_protect_talk_record
+  before update of id,deal_id,author_user_id,author_role,channel,subject,body,occurred_at,created_at on public.deal_communications
+  for each row execute function bao_talk.guard_accepted_content();
+
+-- These two shared flags are independent of the delivery and response
+-- ledgers. Compare the entire row the operator saw, including any revised
+-- content on older imports and any new follow-up date. Preserve the date.
+create function public.phase1_review_talk_flag(p_deal uuid,p_previous jsonb,p_action text)
+returns uuid language plpgsql security invoker set search_path='' as $$
+declare expected public.deal_communications; changed uuid;
+begin
+  if auth.uid() is null or public.is_staff() is not true then raise exception 'TALK_DENIED'; end if;
+  perform 1 from public.deals where id=p_deal and archived_at is null for share;
+  if not found then raise exception 'TALK_CHANGED'; end if;
+  expected:=jsonb_populate_record(null::public.deal_communications,p_previous);
+  update public.deal_communications as m
+    set needs_followup=case when p_action='clear' then false else m.needs_followup end,
+      is_read=case when p_action='read' then true else m.is_read end,
+      updated_at=greatest(clock_timestamp(),m.updated_at+interval '1 microsecond')
+    where m.id=expected.id and m.deal_id=p_deal and m is not distinct from expected
+      and ((p_action='clear' and m.needs_followup)
+        or (p_action='read' and not m.is_read and m.author_role in ('client','factory') and m.channel<>'memo'))
+    returning m.id into changed;
+  if changed is null then raise exception 'TALK_CHANGED'; end if;
+  return changed;
+end $$;
+revoke all on function public.phase1_review_talk_flag(uuid,jsonb,text) from public,anon,authenticated;
+grant execute on function public.phase1_review_talk_flag(uuid,jsonb,text) to authenticated;
+
 -- Never project provider IDs, addresses or bodies into the review list.
 -- The pending body is cleared as part of the successful communication insert.
 create table bao_talk.requests (

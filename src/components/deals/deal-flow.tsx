@@ -748,7 +748,7 @@ export function DealFlow({
         </div>
         <div hidden={contactChannel !== 'record'}>
           <ContactEditor key={deal.id} active={contactsOpen && contactChannel === 'record'}>
-            <TalkPanel key={deal.id} dealId={deal.id} talks={communications} context={talkContext}
+            <TalkPanel key={deal.id} dealId={deal.id} talks={communications} context={talkContext} readOnly={archived}
               prepared={preparedMail} closePrepared={()=>setPreparedMail(null)}
               requestedFactory={params.get('panel')==='talk'?params.get('forFactory'):null} />
           </ContactEditor>

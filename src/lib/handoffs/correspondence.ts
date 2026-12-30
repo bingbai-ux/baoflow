@@ -141,6 +141,7 @@ export function contactCheck(dealId:string,d:HandoffDetails,c:Correspondence,r:R
   else if (unknown) stop='送信結果が不明です。再送せず送信記録を照合してください。'
   else if (c.context.deliveries===null || dispatch?.state==='attempting') stop='トークの受付状況を照合してください。'
   else if (r.status==='rejected') stop='送信に失敗しています。宛先と失敗理由を確認してください。'
+  else if (records.some(row=>row.needs_followup)) stop='要確認の連絡が残っています。トークで「要確認」を開き、内容を確認してください。'
   else if (r.recordId || evidence.length) stop='受信記録があります。送信者と、この依頼への回答かどうかを確認してください。'
   else if (records.length) stop='この依頼との対応が不明な連絡記録があります。トークで確認してください。'
   else if (!target) stop='この依頼の宛先を特定できません。案件の担当者と発注先を確認してください。'

@@ -7,7 +7,8 @@ import { useRouter } from 'next/navigation'
 import { createTalkLink, draftTalkReply, postTalk, type TalkContext, type TalkParty } from '@/lib/actions/deal-talk'
 import type { CommChannel, DealCommunication } from '@/lib/types'
 import type {PreparedTalk} from '@/lib/handoffs/correspondence'
-import { outgoingText } from '@/lib/process/talk-content'
+import { historyText, outgoingText } from '@/lib/process/talk-content'
+import { reviewTalkFlag } from '@/lib/actions/communications'
 import { WorkDialog } from '@/components/ui/work-dialog'
 import { useUi } from '@/components/ui/ui-store'
 import { createClient } from '@/lib/supabase/client'
@@ -57,7 +58,8 @@ const field = 'w-full min-h-[44px] rounded-[12px] border border-transparent bg-[
 const CHANNEL: Record<CommChannel, string> = { email: 'メール', wechat: 'WeChat', phone: '電話', memo: '社内メモ', meeting: '打合せ', link: '返信ページ' }
 const when = (iso: string) => new Date(iso).toLocaleString('ja-JP', { timeZone: 'Asia/Tokyo', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 
-export function TalkPanel({ dealId, talks, context, requestedFactory, prepared, closePrepared }: {
+export function TalkPanel({ dealId, talks, context, requestedFactory, prepared, closePrepared, readOnly=false }: {
+  readOnly?:boolean
   prepared?:PreparedTalk|null;closePrepared?:()=>void;requestedFactory?:string|null; dealId: string; talks: DealCommunication[]; context: TalkContext }) {
   // A direct link can render the form before React can record edits.
   // Keep the history readable, and enable typing only with handlers attached.
@@ -94,8 +96,32 @@ export function TalkPanel({ dealId, talks, context, requestedFactory, prepared, 
   const [copied, setCopied] = useState(false)
   const [link, setLink] = useState<{ factoryId: string; url: string; copied: boolean } | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const end = useRef<HTMLDivElement>(null)
-  const list = [...talks].sort((a, b) => a.occurred_at.localeCompare(b.occurred_at))
+  const end = useRef<HTMLLIElement>(null)
+  const [onlyMarked,setOnlyMarked]=useState(false)
+  const [flag,setFlag]=useState<{record:DealCommunication;action:'clear'|'read'}|null>(null)
+  const [flagError,showFlagError]=useState('')
+  const updating=useRef(false)
+  const marked=talks.filter(t=>t.needs_followup)
+  const filtered=onlyMarked&&marked.length>0
+  const list = [...(filtered?marked:talks)].sort((a, b) => a.occurred_at.localeCompare(b.occurred_at))
+  const applyFlag=()=>{
+    if(!flag||pending||updating.current||readOnly)return
+    updating.current=true
+    startTransition(async()=>{
+      try{
+        const result=await reviewTalkFlag(dealId,flag.record,flag.action)
+        if(result.error){showFlagError(result.error);return}
+        if(flag.action==='clear'&&marked.length===1)setOnlyMarked(false)
+        setFlag(null)
+        toast(flag.action==='clear'?'要確認を解除しました':'既読にしました')
+      }catch{
+        showFlagError('保存結果を確認できません。履歴を読み直してください。')
+      }finally{
+        updating.current=false
+        router.refresh()
+      }
+    })
+  }
   useEffect(() => { end.current?.scrollIntoView({ block: 'nearest' }) }, [list.length])
 
   const factory = context.factories.find(f => f.id === factoryId) || null
@@ -162,17 +188,33 @@ export function TalkPanel({ dealId, talks, context, requestedFactory, prepared, 
   return (
     <section aria-label="トーク" className="min-w-0"
       data-talk-draft={!!prepared||Object.values(drafts).some(d => d.body.trim() || d.hint.trim()) || undefined}>
-      <h2 className="text-[15px] font-bold">トーク <span className="text-[12.5px] font-normal text-[#84787D] tabular-nums">{list.length}件</span></h2>
+      <div className="flex items-center gap-2 justify-between flex-wrap">
+        <h2 className="text-[15px] font-bold">トーク <span className="text-[12.5px] font-normal text-[#84787D] tabular-nums">{talks.length}件</span></h2>
+        {marked.length>0&&<button type="button" className={ghost} aria-pressed={filtered} disabled={!ready}
+          onClick={()=>setOnlyMarked(!filtered)}>{filtered?'すべて表示':'要確認 '+marked.length+'件'}</button>}
+      </div>
       {receipts.status}
       <ol aria-label="やり取り" className="mt-2 max-h-[420px] space-y-2 overflow-y-auto rounded-[12px] bg-[#EFEFEA] p-2">
         {list.map(t => {
           const mine = t.author_role === 'staff' || t.author_role == null, memo = t.channel === 'memo'
+          const sender=t.sentParty ? (t.sentParty==='client' ? 'BAO → 顧客' : 'BAO → 工場')
+            : mine ? 'BAO' : t.author_role==='client' ? '顧客' : '工場'
+          const content=historyText(t)
           return (
             <li key={t.id} className={`flex ${mine ? 'justify-end' : 'justify-start'}`}>
               <div className={`max-w-[88%] rounded-[16px] px-3 py-2 text-[12.5px] ${memo ? 'border border-[#E2E1DA] bg-[#FBFAF6]' : mine ? 'bg-[#D7EFFF] text-[#33566F]' : 'border border-[#E2E1DA] bg-white'}`}>
-                <p className="text-[11px] tabular-nums opacity-80">{mine ? 'BAO' : t.author_role === 'client' ? '顧客' : '工場'} ・ {CHANNEL[t.channel] || t.channel} ・ {when(t.occurred_at)}</p>
+                <p className="text-[11px] tabular-nums opacity-80">{sender} ・ {CHANNEL[t.channel] || t.channel}{t.sentParty?'受付済み':''} ・ {when(t.occurred_at)}</p>
                 {t.subject && <p className="break-words font-bold">{t.subject}</p>}
-                <p className="whitespace-pre-wrap break-words">{t.body}</p>
+                <p className="whitespace-pre-wrap break-words">{content.text}</p>
+                {content.internal&&<details className="mt-1">
+                  <summary className="cursor-pointer font-medium py-2">社内用の日本語訳（送付対象外）</summary>
+                  <p className="whitespace-pre-wrap break-words">{content.internal}</p>
+                </details>}
+                {t.needs_followup&&<p className="mt-1 font-bold text-[#94421C]">要確認{t.followup_date?' ・ '+t.followup_date:''}</p>}
+                {!readOnly && t.needs_followup&&<button type="button" disabled={pending||!ready} className={ghost+' mt-1'}
+                  onClick={()=>{showFlagError('');setFlag({record:t,action:'clear'})}}>要確認を解除</button>}
+                {!readOnly && !mine && !memo && t.is_read===false&&<button type="button" disabled={pending||!ready}
+                  className="min-h-11 px-2 underline" onClick={()=>{showFlagError('');setFlag({record:t,action:'read'})}}>既読にする</button>}
                 {receipts.rows.filter(p=>p.message===t.id).sort((a,b)=>a.ordinal-b.ordinal).map(p=>
                   <div key={p.id} data-review-file={p.state!=='stored'||undefined} tabIndex={p.state==='stored'?undefined:-1}
                     className="[overflow-wrap:anywhere]">
@@ -186,7 +228,7 @@ export function TalkPanel({ dealId, talks, context, requestedFactory, prepared, 
           )
         })}
         {!list.length && <li className="py-6 text-center text-[12.5px] text-[#84787D]">やり取りはまだありません</li>}
-        <div ref={end} />
+        <li ref={end} aria-hidden="true" />
       </ol>
 
       {error && <p role="alert" className="mt-2 rounded-[16px] border-[1.5px] border-[#FF5C34] bg-[#FFD8C2] p-3 text-[12.5px] text-[#B03616] break-words">{error}</p>}
@@ -249,6 +291,17 @@ export function TalkPanel({ dealId, talks, context, requestedFactory, prepared, 
           </div>
         </div>}
       </fieldset>
+      {flag && <WorkDialog title={flag.action==='clear'?'要確認の解除':'既読の確認'} close={()=>{if(!updating.current)setFlag(null)}}>
+        <div className="work-review">
+          <p>{when(flag.record.occurred_at)}　{flag.record.subject}</p>
+          <p className="whitespace-pre-wrap break-words">{flag.record.body}</p>
+          <p>社内の全員に反映されます。相手への連絡、回答の記録、作業の完了は行いません。</p>
+          {flagError?<><p role="alert">{flagError}</p><button type="button" className="work-primary"
+            onClick={()=>{setFlag(null);router.refresh()}}>閉じて履歴を読み直す</button></>:
+          <button type="button" className="work-primary" disabled={pending} onClick={applyFlag}>
+            {flag.action==='clear'?'内容を確認して要確認を解除':'この連絡を既読にする'}</button>}
+        </div>
+      </WorkDialog>}
       {review && <WorkDialog title="メールの送信確認" close={() => setReview(null)}>
         <div className="work-review">
           <p>{party === 'client' ? '顧客　' + (context.clientContact || '') : '工場　' + factory?.name}</p>

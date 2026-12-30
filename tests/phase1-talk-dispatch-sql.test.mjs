@@ -29,7 +29,8 @@ test('staff mail claim rechecks the active case, destination and version. Only a
       create table factories(id uuid primary key,factory_name text,contact_email text);
       create table deal_quotes(deal_id uuid,factory_id uuid);
       create table deal_communications(id uuid primary key default gen_random_uuid(),deal_id uuid,author_user_id uuid,author_role text,
-        channel text,subject text,body text,occurred_at timestamptz,created_at timestamptz default clock_timestamp(),needs_followup boolean default false);
+        channel text,subject text,body text,occurred_at timestamptz,created_at timestamptz default clock_timestamp(),needs_followup boolean default false,
+        followup_date date,is_read boolean default false,updated_at timestamptz default clock_timestamp());
       create table deal_status_history(deal_id uuid,from_status text,to_status text,from_simple_status text,to_simple_status text,
         changed_by uuid,note text,kind text);
       insert into profiles values('${actor}','sales'),('${boss}','admin'),('${other}','client');
@@ -38,7 +39,8 @@ test('staff mail claim rechecks the active case, destination and version. Only a
       insert into factories values('${factory}','Plant','factory@example.test');
       alter table factories add column address text;
       alter table client_contacts add column address text;
-      grant usage on schema auth to authenticated;grant select on public.deals to authenticated;
+      grant usage on schema auth to authenticated;grant select,update on public.deals to authenticated;
+      grant select,update on public.deal_communications to authenticated;
     `)
     await db.exec(await readFile(new URL('../supabase/migrations/20261230112500_phase1_talk_delivery.sql',import.meta.url),'utf8'))
     const as=async(user=actor)=>db.exec(`reset role;set test.actor='${user}';set role authenticated;`)
@@ -114,6 +116,46 @@ test('staff mail claim rechecks the active case, destination and version. Only a
     assert.equal(await one('select confirmed_at from bao_handoffs.notices'),null)
     assert.equal(await count('bao_handoffs.dates'),1)
     assert.equal(await one('select body from deal_communications'),'CONFIDENTIAL')
+    for(const fields of ["body='rewritten'","subject='edited'","channel='memo'","author_role='client'",
+      "author_user_id=null","occurred_at=null","created_at=null","id=gen_random_uuid()","deal_id=gen_random_uuid()"]){
+      await assert.rejects(db.exec('update deal_communications set '+fields),/TALK_RECEIPT_LOCKED/)
+    }
+    await assert.rejects(db.exec('delete from deal_communications'),/foreign key/)
+    await db.exec("update deal_communications set needs_followup=true,body=body")
+    assert.equal(await one('select needs_followup from deal_communications'),true)
+    await db.exec("insert into deal_communications(body) values('manual'); update deal_communications set body='manual edit' where body='manual'")
+    assert.equal(await one("select count(*)::int from deal_communications where body='manual edit'"),1)
+    await db.exec("delete from deal_communications where body='manual edit'")
+    const snapshot=()=>one('select to_jsonb(m) from deal_communications m where id=$1',[ack.messageId])
+    const flag=(row,action='clear',id=deal)=>one('select phase1_review_talk_flag($1,$2,$3)',[id,JSON.stringify(row),action])
+    const seen=await snapshot()
+    await as(other)
+    await assert.rejects(flag(seen),/DENIED/)
+    await as()
+    await assert.rejects(flag(seen,'read'),/CHANGED/)
+    await assert.rejects(flag(seen,'clear',uuid()),/CHANGED/)
+    await assert.rejects(flag({...seen,body:'different'}),/CHANGED/)
+    await assert.rejects(flag(seen,'send'),/CHANGED/)
+    await root("update deal_communications set followup_date='2030-01-10'")
+    await as()
+    await assert.rejects(flag(seen),/CHANGED/)
+    const fresh=await snapshot()
+    assert.equal(await flag(fresh),ack.messageId)
+    const clear=await snapshot()
+    assert.equal(clear.followup_date,'2030-01-10')
+    assert.equal(clear.needs_followup,false)
+    assert.equal(clear.is_read,false)
+    await assert.rejects(flag(fresh),/CHANGED/)
+    await root("update deal_communications set needs_followup=true")
+    await as()
+    await assert.rejects(flag(fresh),/CHANGED/)
+    await root(`insert into deal_communications(deal_id,body,author_role,channel,needs_followup)
+      values('${deal}','reply','client','email',true)`)
+    const incoming=await one("select to_jsonb(m) from deal_communications m where author_role='client'")
+    await as()
+    assert.equal(await flag(incoming,'read'),incoming.id)
+    assert.deepEqual(await one("select jsonb_build_array(is_read,needs_followup) from deal_communications where author_role='client'"),[true,true])
+    await root(`delete from deal_communications where id='${incoming.id}'`)
     await as()
     assert.equal((await send(key)).messageId,ack.messageId)
     await assert.rejects(send(),/CHANGED/)

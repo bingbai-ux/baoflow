@@ -20,6 +20,8 @@ import { getDealProduction } from '@/lib/actions/deal-production'
 import { getDealShipment } from '@/lib/actions/deal-shipment'
 import { listDealReceipts } from '@/lib/actions/deal-receipt'
 import { getTalkContext } from '@/lib/actions/deal-talk'
+import { conversationRow } from '@/lib/process/talk-content'
+import type { DealCommunication } from '@/lib/types'
 import { approvedAmount, waitingLabel } from '@/lib/deals/case-workspace'
 import { readPages } from '@/lib/supabase/read-pages'
 import { completedNotes, type DeliveryNoteRow } from '@/lib/shipping/completed-notes'
@@ -124,7 +126,7 @@ async function content({ params }: Props) {
       .order('id').range(from,to)),
     readPages((from,to)=>supabase
       .from('deal_communications')
-      .select('*', { count: 'exact' })
+      .select('*, delivery:phase1_talk_receipts!communication_id(deal_id,communication_id,status,party,factory_id,created_by)', { count: 'exact' })
       .eq('deal_id', id)
       .order('occurred_at', { ascending: false })
       .order('id').range(from,to)),
@@ -255,7 +257,7 @@ async function content({ params }: Props) {
       factoryOrders={factoryOrderResult.orders}
       factories={factories}
       statusHistory={historyLite}
-      communications={(communications || []) as never}
+      communications={(communications as unknown as DealCommunication[]).map(conversationRow)}
     />
   )
 }

@@ -1,11 +1,37 @@
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
 import {randomUUID} from 'node:crypto'
-import {outgoingText} from '../src/lib/process/talk-content'
+import type {DealCommunication} from '../src/lib/types'
+import {conversationRow,historyText,outgoingText} from '../src/lib/process/talk-content'
 import {dispatchTalk,readTalkReceipts,talkStatus} from '../src/lib/process/talk-dispatch'
 
 const deal=randomUUID(),request=randomUUID(),receipt=randomUUID(),message=randomUUID()
 const claimed={claimed:true,receipt,state:'attempting'}
+
+test('only matching accepted receipts name the audience, and internal translations stay separate',()=>{
+  const body='请确认。\n--- 日本語訳 ---\nご確認ください。'
+  const row:DealCommunication={id:message,deal_id:deal,author_user_id:request,author_role:'staff',channel:'email',
+    subject:'工場あて',body,is_read:true,needs_followup:false,followup_date:null,occurred_at:'',created_at:'',updated_at:''}
+  const proof={status:'accepted',party:'client',factory_id:null,communication_id:message,deal_id:deal,created_by:request}
+  const factory={...proof,party:'factory',factory_id:randomUUID()}
+  const client=conversationRow({...row,delivery:[proof]})
+  const plant=conversationRow({...row,delivery:factory})
+  assert.equal('delivery' in plant,false)
+  assert.equal(client.sentParty,'client')
+  assert.equal(plant.sentParty,'factory')
+  assert.deepEqual(historyText(plant),{text:outgoingText('factory',body).text,internal:'ご確認ください。'})
+  assert.deepEqual(historyText(client),{text:body,internal:''})
+  for(const delivery of [null,[],[proof,factory],{...proof,status:'unknown'},{...proof,created_by:randomUUID()},
+    {...proof,communication_id:randomUUID()},{...proof,deal_id:randomUUID()},{...factory,factory_id:null},
+    {...proof,party:'carrier'},{...proof,factory_id:randomUUID()}]){
+    const entry=conversationRow({...row,delivery,sentParty:'client'})
+    assert.equal(entry.sentParty,undefined)
+    assert.deepEqual(historyText(entry),{text:body,internal:''})
+  }
+  assert.equal(conversationRow({...row,delivery:proof,author_role:'client'}).sentParty,undefined)
+  assert.equal(conversationRow({...row,delivery:proof,channel:'memo'}).sentParty,undefined)
+})
+
 const db=(data:unknown,error?:string)=>({rpc:async()=>({data,error:error?{message:error}:null})}) as unknown as Parameters<typeof dispatchTalk>[0]
 
 test('the delivery check projects only current distinct destinations and handles missing or partial replies',async()=>{
