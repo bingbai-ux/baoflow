@@ -3,6 +3,7 @@ import {expect,test,type Page} from '@playwright/test'
 import {createClient, type Session, type SupabaseClient} from '@supabase/supabase-js'
 import {randomUUID as uuid,createHash} from 'node:crypto'
 import {existsSync,readFileSync} from 'node:fs'
+import {resolve} from 'node:path'
 import {checkedTarget} from '../../scripts/local-supabase-target.cjs'
 import {localRole,watchRendering} from './local-session'
 import {productionDates} from './production-dates'
@@ -156,14 +157,15 @@ test('合成紙カップをリードから版の固定、半額前受、工場�
   const buyerCheck=watchRendering(buyerPage)
   // Both faces are public assets when the optimization branch is present.
   // Compare the exact body, not a 200 after a redirect to the sign-in form.
-  const optimized=existsSync('public/fonts/MPLUS2-UI.woff2')
+  const fonts=resolve(testInfo.project.testDir,'../../public/fonts')
+  const optimized=existsSync(resolve(fonts,'MPLUS2-UI.woff2'))
   const faces=optimized?['UI','Variable']:['Variable']
   for(const face of faces){
     const asset='/fonts/MPLUS2-'+face+'.woff2'
     const font=await guest.request.get(asset,{maxRedirects:0})
     expect(font.status()).toBe(200)
     expect(font.headers()['content-type']).toMatch(/font\/woff2/)
-    expect((await font.body()).equals(readFileSync('public'+asset))).toBe(true)
+    expect((await font.body()).equals(readFileSync(resolve(fonts,'MPLUS2-'+face+'.woff2')))).toBe(true)
   }
   const faceLoaded=async(name:'UI'|'Full')=>{
     await buyerPage.evaluate(()=>document.fonts.ready.then(()=>true))
