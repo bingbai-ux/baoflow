@@ -1,9 +1,20 @@
 import { strict as assert } from 'node:assert'
 import test from 'node:test'
+import { orderUnit } from '../src/lib/factory-workflow/order-unit'
 import { confirmedQc, visibleQc } from '../src/lib/factory-workflow/qc-snapshot'
 import { factoryProgress, qcProgress } from '../src/lib/factory-workflow/next-action'
 import type { FactoryWorkflowContext } from '../src/lib/factory-workflow/types'
 import type { QcContext } from '../src/lib/factory-workflow/qc-types'
+
+test('issued weight, length and roll units follow the order through inspection without converting quantities', () => {
+  assert.deepEqual(orderUnit({}), {ja:'個',zh:'件',count:'pcs',price:'pc'})
+  for (const [ja,zh] of [['個','件'],['巻','卷'],['kg','kg'],['m','m']]) {
+    assert.deepEqual(orderUnit({spec_revision:'A',quantity_unit:ja}), {ja,zh,count:zh,price:zh})
+  }
+  assert.equal(orderUnit({spec_revision:'A',quantity_unit:null}),null)
+  assert.equal(orderUnit({specification:{template:'film'}}),null)
+  assert.equal(orderUnit({quantity_unit:'bags'}),null)
+})
 
 function order(): FactoryWorkflowContext {
   return {

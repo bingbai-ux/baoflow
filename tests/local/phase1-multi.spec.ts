@@ -455,6 +455,21 @@ for(const pendingSpec of [false,true])test(pendingSpec
     expect(await checked(customer.rpc('phase1_proofs',{p_order_id:po.id}))).toHaveLength(1)
   }
   expect((await required(sales.from('deal_quotes').select('id').eq('deal_id',deal).eq('status','approved')))).toHaveLength(3)
+  const filmOrder=issued.find(o=>o.source_quote_id===selected[2].id)!
+  const otherOrder=issued.find(o=>o.factory_id===factories[0])!
+  await localRole(page,sessions)('later')
+  await page.setViewportSize({width:360,height:800})
+  await page.goto('/factory?view=orders')
+  const filmLink=page.locator('a[href="/factory/orders/'+filmOrder.id+'"]')
+  await expect(filmLink).toBeVisible()
+  const row=filmLink.locator('..')
+  await expect(row).toContainText('300 kg · USD '+Number(filmOrder.unit_price_usd).toFixed(4)+' / kg')
+  await expect(row).not.toContainText('pcs')
+  await expect(page.locator('a[href="/factory/orders/'+otherOrder.id+'"]')).toHaveCount(0)
+  await filmLink.press('Enter')
+  await expect(page).toHaveURL(new RegExp('/factory/orders/'+filmOrder.id))
+  await expect(page.getByText(/300kg · USD/)).toBeVisible()
+  await page.goto('about:blank')
   // Positive and negative controls: a read of an empty table must never be
   // mistaken for isolation. These are disposable records in this case alone.
   const legacyDoc=await required(admin.from('documents').insert({document_type:'rfq',deal_id:deal}).select('id').single())

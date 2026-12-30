@@ -4,6 +4,7 @@
 import { useState, useTransition } from 'react'
 import Link from 'next/link'
 import { visibleQc } from '@/lib/factory-workflow/qc-snapshot'
+import { orderUnit } from '@/lib/factory-workflow/order-unit'
 import { qcProgress } from '@/lib/factory-workflow/next-action'
 import { useFactoryMessage, useFactoryText } from '@/lib/hooks/use-factory-text'
 import {useRouter} from 'next/navigation'
@@ -17,6 +18,8 @@ export function FactoryQcPanel({ workflow: w, qc: server }: {workflow: FactoryWo
   const router = useRouter()
   const staff = w.actor_role === 'staff'
   const t = useFactoryText()
+  const unit = orderUnit(w.order.snapshot)
+  const suffix = unit ? t(unit.ja, ' ' + unit.zh) : t('（単位未確認）', '（单位待确认）')
   const request = useWorkflowRequest(`factory-qc:${w.order.id}`, 'factory_qc', w.order.id)
   const [saved, setSaved] = useState<{ order: string; qc: QcContext } | null>(null)
   const [readFailed, setReadFailed] = useState<string | null>(null)
@@ -43,7 +46,7 @@ export function FactoryQcPanel({ workflow: w, qc: server }: {workflow: FactoryWo
   const [rejectionScope, setRejectionScope] = useState<'all' | 'new_quantity'>('all')
   const [decision, setDecision] = useState<'approved' | 'rejected'>('approved')
   const selectedMissing = kinds.filter(kind => !qc.assets.some(a => selected.includes(a.id) && a.kind === kind))
-  const blocked = readFailed === w.order.id || busy || refreshing || !request.ready || !!request.recovered || w.order.status !== 'ordered'
+  const blocked = !unit || readFailed === w.order.id || busy || refreshing || !request.ready || !!request.recovered || w.order.status !== 'ordered'
   const canSubmit = !staff && w.order.status === 'ordered' && (!latest || review?.decision === 'rejected' ||
     (review?.decision === 'approved' && latest.quantity < w.order.quantity))
   const canReview = staff && latest && !review && w.order.status === 'ordered'
@@ -56,7 +59,7 @@ export function FactoryQcPanel({ workflow: w, qc: server }: {workflow: FactoryWo
     revise: t('工場が指摘箇所を修正して再提出', '工厂按意见整改后重新提交'),
     receipt: t('工場が残金の着金を確認', '工厂核对尾款到账情况'),
     transfer: t('営業が残金の送金を記録', '等待 BAO 登记尾款汇款记录'),
-    allocate: t(`営業　承認済み ${approved}個の支払条件確認済み・発送手配へ`, `已审核 ${approved} 件，付款条件已满足，等待 BAO 安排发货`),
+    allocate: t(`営業　承認済み ${approved}${suffix}の支払条件確認済み・発送手配へ`, `已审核 ${approved}${suffix}，付款条件已满足，等待 BAO 安排发货`),
     remaining: t('工場：残りの累計完工証跡を提出', '工厂提交剩余产品的累计完工资料'),
     allocated: t('発送・入庫の割当済み。配送状況を確認', '数量已分配，请核对发货及入库进度'),
     check: t('出荷条件を確認できません。営業に確認してください。', '无法确认发货条件，请联系 BAO。'),
@@ -194,16 +197,16 @@ export function FactoryQcPanel({ workflow: w, qc: server }: {workflow: FactoryWo
               ? t(`予定超過 ${-qc.days_remaining}暦日`, `已逾期 ${-qc.days_remaining} 天`)
               : t(`完了予定まで ${qc.days_remaining}暦日`, `剩余 ${qc.days_remaining} 天`)}</span>}
         </p>
-        <p>{t(`QC承認累計 ${approved} / 発注 ${w.order.quantity}個`, `累计通过质检 ${approved} / 订单 ${w.order.quantity} 件`)}
-          {qc.reserved_quantity !== undefined && t(` · 配送/入庫割当 ${reserved}個`, ` · 已分配发货或入库 ${reserved} 件`)}
+        <p>{t(`QC承認累計 ${approved} / 発注 ${w.order.quantity}${suffix}`, `累计通过质检 ${approved} / 订单 ${w.order.quantity}${suffix}`)}
+          {qc.reserved_quantity !== undefined && t(` · 配送/入庫割当 ${reserved}${suffix}`, ` · 已分配发货或入库 ${reserved}${suffix}`)}
         </p>
-        <strong>{instruction}</strong>
+        <strong>{unit ? instruction : <span role="alert">{t('数量単位を営業へご確認ください', '数量单位待确认，请联系 BAO')}</span>}</strong>
         {(next === 'receipt' || next === 'transfer' || next === 'reflect') && <button type="button" onClick={finance}>
           {next === 'reflect' ? t('開始記録と案件への反映を確認', '查看开工记录')
             : t('残金の支払記録・工場着金確認を開く', '查看尾款汇款与工厂到账记录')}
         </button>}
         {(next === 'allocate' || next === 'allocated' || (staff && qc.ship_ready && approved > reserved)) &&
-          <Link href={shipping}>{staff && approved > reserved ? `未割当 ${approved - reserved}個の発送を手配` : t('発送状況を確認', '查看发货进度')} →</Link>}
+          <Link href={shipping}>{staff && approved > reserved ? `未割当 ${approved - reserved}${suffix}の発送を手配` : t('発送状況を確認', '查看发货进度')} →</Link>}
         {next === 'check' && <button type="button" disabled={refreshing} onClick={() => startRefresh(() => router.refresh())}>
           {t('再読み込み', '重新加载')}
         </button>}
@@ -218,7 +221,7 @@ export function FactoryQcPanel({ workflow: w, qc: server }: {workflow: FactoryWo
       </p>}
       {latest && <section className="factory-terms">
         <h3>{t(`最新提出 第${latest.version}版`, `最新提交 第 ${latest.version} 版`)}</h3>
-        <p>{latest.completed_on} / {latest.quantity}{t('個', ' 件')} / {latest.note}</p>
+        <p>{latest.completed_on} / {latest.quantity}{suffix} / {latest.note}</p>
         <p>{review ? review.decision === 'approved' ? t('BAO QC承認済み', 'BAO 质检已通过')
           : t('BAO QC不承認・修正待ち', 'BAO 质检未通过，等待整改') : t('BAO QC判断待ち', '等待 BAO 质检')}</p>
         {review && <p className="whitespace-pre-wrap">{review.note}</p>}
@@ -256,7 +259,7 @@ export function FactoryQcPanel({ workflow: w, qc: server }: {workflow: FactoryWo
         {selectedMissing.length > 0 && <p>
           {t(`提出に不足：${selectedMissing.map(k => labels[k]).join('・')}を選択してください。`, `请勾选：${selectedMissing.map(k => labels[k]).join('、')}。`)}
         </p>}
-        <label>{t(`実際の累計完工数量（発注 ${w.order.quantity}個まで）`, `累计实际完工数量（最多 ${w.order.quantity} 件）`)}
+        <label>{t(`実際の累計完工数量（発注 ${w.order.quantity}${suffix}まで）`, `累计实际完工数量（最多 ${w.order.quantity}${suffix}）`)}
           <input required type="number" min="1" max={w.order.quantity} value={quantity} onChange={e => setQuantity(e.target.value)}/>
         </label>
         <p>{t('前回承認分を含む累計を入力します。追加分には新しい証跡が必要です。', '请填写包含之前通过数量的累计完工数量。新增部分需要新资料。')}</p>

@@ -5,6 +5,7 @@ import {pageActor} from '@/lib/supabase/page-actor'
 import { createClient } from '@/lib/supabase/server'
 import { PortalShell } from '@/components/external/portal-shell'
 import { portalFactoryRfqs } from '@/lib/actions/portal-data'
+import { orderUnit } from '@/lib/factory-workflow/order-unit'
 import { listFactoryOrders } from '@/lib/actions/factory-orders'
 import Link from 'next/link'
 import {SearchableCollection} from '@/components/ui/searchable-collection'
@@ -120,14 +121,17 @@ export default async function FactoryHome({ searchParams }: { searchParams: Prom
 
             {view === 'orders' && !purchaseOrders.error && <section className="bg-white rounded-[16px] border border-[#E2E1DA] p-4">
               <h2 className="text-[14px] font-bold mb-2">Purchase orders / 工厂订单</h2>
-              {!orders.length ? <p className="text-[12px] text-[#84787D]">No purchase orders yet. / 暂无订单。</p> : <SearchableCollection key="orders" locale="zh-CN" pageSize={10} label="搜索订单号或商品" empty={<p>暂无订单。</p>} categories={[{value:'ordered',label:'已下单'},{value:'cancelled',label:'已取消'}]} rows={orders.map((order) => ({id:order.id,text:`${order.order_no} ${order.snapshot.item_name||''}`,category:order.status,content:
+              {!orders.length ? <p className="text-[12px] text-[#84787D]">No purchase orders yet. / 暂无订单。</p> : <SearchableCollection key="orders" locale="zh-CN" pageSize={10} label="搜索订单号或商品" empty={<p>暂无订单。</p>} categories={[{value:'ordered',label:'已下单'},{value:'cancelled',label:'已取消'}]} rows={orders.map(order => {
+                  const unit = orderUnit(order.snapshot)
+                  return {id:order.id,text:`${order.order_no} ${order.snapshot.item_name||''}`,category:order.status,content:
                 <div key={order.id} className="py-3 border-b border-[#E2E1DA] last:border-b-0 text-[12.5px]">
                   <p className="font-bold">{order.order_no} · {order.snapshot.item_name || 'Product'}</p>
-                  <p>{order.quantity.toLocaleString()} pcs · USD {Number(order.unit_price_usd).toFixed(4)} / pc · {order.status === 'ordered' ? 'Ordered / 已下单' : 'Cancelled / 已取消'}</p>
+                  <p>{order.quantity.toLocaleString('zh-CN')} {unit ? <>{unit.count} · USD {Number(order.unit_price_usd).toFixed(4)} / {unit.price}</> :
+                    <strong role="alert">单位待确认，请联系 BAO</strong>} · {order.status === 'ordered' ? 'Ordered / 已下单' : 'Cancelled / 已取消'}</p>
                   {order.expected_delivery_date && <p className="text-[11px] text-[#84787D]">Requested delivery / 客户希望交货日期　{fmt(order.expected_delivery_date)}</p>}
                   {order.status==='ordered'?<Link href={`/factory/orders/${order.id}`} className="min-h-11 inline-flex items-center underline">确认订单条件、收款和生产 →</Link>:<p>订单已取消。如需新订单，请联系 BAO。</p>}
                 </div>
-              }))}/>}
+              }})}/>}
             </section>}
             {view === 'rfqs' && closed.length > 0 && (
               <details className="bg-white rounded-[16px] border border-[#E2E1DA] p-3 text-[13px]">
