@@ -15,6 +15,8 @@ create table public.phase1_talk_receipts (
   first_unknown_at timestamptz,
   check(first_unknown_at is null or status in ('accepted','unknown')),
   communication_id uuid unique references public.deal_communications(id),
+  handoff_source uuid unique,
+  check(handoff_source is null or status='accepted'),
   check((party='factory')=(factory_id is not null)),
   check((status='accepted')=(communication_id is not null)),
   check((status='attempting')=(finished_at is null))
@@ -201,6 +203,8 @@ begin
       select t.opened_at into started from bao_handoffs.tasks t
         where t.id=source and t.deal_id=d.id and t.client_id is not distinct from d.client_id
         and t.party=party_name and t.responded_at is null and t.closed_at is null
+        and exists(select from bao_handoffs.scopes(d.id,d.client_id) g
+          where g.subject=t.subject and g.id=t.subject_id)
         and not exists(select from bao_handoffs.tasks prior_task where prior_task.thread_id=t.depends_on and prior_task.closed_at is null)
         and (party_name='client' or (t.subject='order' and exists(
           select from public.factory_purchase_orders po where po.deal_id=d.id and po.id=t.subject_id
@@ -208,6 +212,7 @@ begin
     else
       select a.recorded_at into started from bao_handoffs.dates a where a.id=source and a.deal_id=d.id
         and a.client_id=d.client_id and a.kind='propose' and a.next_at>clock_timestamp() and party_name='client'
+        and bao_handoffs.arrival(a.deal_id,a.client_id)->>'actualOn' is null
         and not exists(select from bao_handoffs.dates newer
           where newer.deal_id=d.id and newer.client_id=d.client_id and newer.seq>a.seq);
     end if;
@@ -272,7 +277,8 @@ begin
   end if;
   update public.phase1_talk_receipts set status=p_state,finished_at=at_time,
     first_unknown_at=case when p_state='unknown' then at_time else first_unknown_at end,
-    communication_id=message where id=p_receipt;
+    communication_id=message,handoff_source=case when p_state='accepted' then letter.source_id end
+    where id=p_receipt;
   return jsonb_build_object('state',p_state,'messageId',message);
 end $$;
 revoke all on function public.phase1_finish_talk_mail(uuid,uuid,text,text) from public,anon,authenticated;

@@ -13,7 +13,8 @@ export function conversationRow(row:DealCommunication & {delivery?:unknown}):Dea
     proof.created_by===message.author_user_id &&
     ((proof.party==='client' && proof.factory_id===null) ||
      (proof.party==='factory' && typeof proof.factory_id==='string' && proof.factory_id.length>0))
-  return {...message,sentParty:verified?proof.party:undefined}
+  return {...message,sentParty:verified?proof.party:undefined,
+    sentSource:verified&&typeof proof.handoff_source==='string'?proof.handoff_source:undefined}
 }
 
 // The factory reply editor keeps the staff translation in the record.

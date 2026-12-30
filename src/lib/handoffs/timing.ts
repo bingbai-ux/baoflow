@@ -132,5 +132,5 @@ export function reminderCandidate(
   if (!Number.isFinite(remaining) || remaining>policy.warningMinutes) return null
   const stage = remaining<0 ? 'overdue' : tokyoDay(Date.parse(task.dueAt))===date ? 'today' : 'soon'
   const key = `handoff/${task.id}/${stage}`
-  return context.usedKeys.has(key) ? null : { key, stage }
+  return context.usedKeys.has(key) ? null : { key, stage } as const
 }

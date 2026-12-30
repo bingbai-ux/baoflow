@@ -126,7 +126,7 @@ async function content({ params }: Props) {
       .order('id').range(from,to)),
     readPages((from,to)=>supabase
       .from('deal_communications')
-      .select('*, delivery:phase1_talk_receipts!communication_id(deal_id,communication_id,status,party,factory_id,created_by)', { count: 'exact' })
+      .select('*, delivery:phase1_talk_receipts!communication_id(deal_id,communication_id,status,party,factory_id,created_by,handoff_source)', { count: 'exact' })
       .eq('deal_id', id)
       .order('occurred_at', { ascending: false })
       .order('id').range(from,to)),

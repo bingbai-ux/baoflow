@@ -47,6 +47,7 @@ async function dashboard() {
             <Link href="/inventory?tab=inbound">入庫予定<span>{inbound.count}件</span><ArrowUpRight size={15}/></Link>
             <Link href="/inventory">残りわずか<span>{low}件</span><ArrowUpRight size={15}/></Link>
           </>}
+        <Link href="/analytics/operations/follow-up" prefetch={false}>回答待ちを確認<ArrowUpRight size={15}/></Link>
         <Link href="/analytics">取引先別の売上分析<ArrowUpRight size={15}/></Link>
       </section>
     </div>

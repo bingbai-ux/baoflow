@@ -18,7 +18,14 @@ test('staff mail claim rechecks the active case, destination and version. Only a
         thread_id uuid,depends_on uuid,opened_at timestamptz default clock_timestamp(),responded_at timestamptz,closed_at timestamptz);
       create table bao_handoffs.dates(id uuid,deal_id uuid,client_id uuid,kind text,next_at timestamptz,
         recorded_at timestamptz default clock_timestamp(),seq bigint generated always as identity);
+      alter table bao_handoffs.tasks add due_at timestamptz default now()+interval '1 day',
+        add action text default '確認',add importance text default 'routine';
+      alter table bao_handoffs.dates add day date default current_date+7;
+      create function bao_handoffs.arrival(uuid,uuid) returns jsonb language sql as $$select '{"actualOn":null}'::jsonb$$;
       create table factory_purchase_orders(id uuid,deal_id uuid,factory_id uuid,status text);
+      create function bao_handoffs.scopes(uuid,uuid) returns table(subject text,id uuid,name text) language sql
+        as $$ select 'deal',$1,'案件' union all select 'order',o.id,'発注' from public.factory_purchase_orders o
+          where o.deal_id=$1 and o.status='ordered' $$;
       create table profiles(id uuid primary key,role text);
       create function auth.uid() returns uuid language sql stable as $$ select current_setting('test.actor',true)::uuid $$;
       create function is_staff() returns boolean language sql stable security definer as $$
@@ -45,6 +52,7 @@ test('staff mail claim rechecks the active case, destination and version. Only a
       grant select,update on public.deal_communications to authenticated;
     `)
     await db.exec(await readFile(new URL('../supabase/migrations/20261230112500_phase1_talk_delivery.sql',import.meta.url),'utf8'))
+    await db.exec(await readFile(new URL('../supabase/migrations/20261230121000_phase1_followup_review.sql',import.meta.url),'utf8'))
     const as=async(user=actor)=>db.exec(`reset role;set test.actor='${user}';set role authenticated;`)
     const root=async(query)=>db.exec('reset role;'+query)
     const one=async(sql,params=[])=>Object.values((await db.query(sql,params)).rows[0])[0]
@@ -55,8 +63,11 @@ test('staff mail claim rechecks the active case, destination and version. Only a
     const finish=(id,receipt,state='accepted',provider='synthetic')=>one(
       'select public.phase1_finish_talk_mail($1,$2,$3,$4)',[id,receipt,state,provider])
     const status=()=>one('select public.phase1_talk_status($1)',[deal])
+    const review=()=>db.query('select id,item from phase1_followup_review()').then(r=>r.rows)
+    const reason=async id=>(await review()).find(row=>row.id===id)?.item.reason
     const count=t=>one('select count(*)::int from '+t)
     await as(other)
+    await assert.rejects(review(),/FOLLOWUP_DENIED/)
     await assert.rejects(send(),/DENIED/)
     await assert.rejects(status(),/DENIED/)
     await as()
@@ -82,9 +93,19 @@ test('staff mail claim rechecks the active case, destination and version. Only a
     await assert.rejects(send(uuid(),{noticeSource:notice}),/TALK_NOTICE_CHANGED/)
     await root("update chat_rooms set peer_role='factory'")
     await as()
+    await root(`create or replace function bao_handoffs.arrival(uuid,uuid) returns jsonb language sql
+      as $$select '{"actualOn":"2026-01-01"}'::jsonb$$`)
+    await as()
+    assert.deepEqual(await review(),[])
+    await assert.rejects(send(uuid(),{noticeSource:notice}),/TALK_NOTICE_CHANGED/)
+    await root(`create or replace function bao_handoffs.arrival(uuid,uuid) returns jsonb language sql
+      as $$select '{"actualOn":null}'::jsonb$$`)
+    await as()
     const key=uuid()
     envelope.noticeSource=notice
+    assert.equal(await reason(notice),'initial')
     const first=await send(key)
+    assert.equal(await reason(notice),'unresolved')
     assert.equal(first.claimed,true)
     await root('select 1;')
     assert.equal(await one('select status from bao_handoffs.notices'),'unknown')
@@ -124,6 +145,24 @@ test('staff mail claim rechecks the active case, destination and version. Only a
     assert.equal(await one('select confirmed_at from bao_handoffs.notices'),null)
     assert.equal(await count('bao_handoffs.dates'),1)
     assert.equal(await one('select body from deal_communications'),'CONFIDENTIAL')
+    await as()
+    assert.equal(await reason(notice),'waiting')
+    const [{item}]=await review()
+    assert.equal(item.party,'client')
+    assert.equal(item.kind,'propose')
+    assert.ok(item.acceptedAt)
+    assert.doesNotMatch(JSON.stringify(item),/CONFIDENTIAL|synthetic|example|recipient|subject|provider|address_version|Contact/)
+    await root("update client_contacts set email='new@example.test'")
+    await as()
+    assert.equal(await reason(notice),'scope')
+    assert.equal((await review())[0].item.task,null)
+    await root("update client_contacts set email='buyer@example.test';update chat_rooms set peer_role='client'")
+    await as()
+    assert.equal(await reason(notice),'activity')
+    await root("update chat_rooms set peer_role='factory';update bao_handoffs.dates set next_at=now()-interval '5 minutes'")
+    await as()
+    assert.equal(await reason(notice),'expired')
+    await root("update bao_handoffs.dates set next_at=now()+interval '1 day'")
     for(const fields of ["body='rewritten'","subject='edited'","channel='memo'","author_role='client'",
       "author_user_id=null","occurred_at=null","created_at=null","id=gen_random_uuid()","deal_id=gen_random_uuid()"]){
       await assert.rejects(db.exec('update deal_communications set '+fields),/TALK_RECEIPT_LOCKED/)
@@ -137,6 +176,8 @@ test('staff mail claim rechecks the active case, destination and version. Only a
     const snapshot=()=>one('select to_jsonb(m) from deal_communications m where id=$1',[ack.messageId])
     const flag=(row,action='clear',id=deal)=>one('select phase1_review_talk_flag($1,$2,$3)',[id,JSON.stringify(row),action])
     const seen=await snapshot()
+    await as()
+    assert.equal(await reason(notice),'activity')
     await as(other)
     await assert.rejects(flag(seen),/DENIED/)
     await as()
@@ -152,6 +193,7 @@ test('staff mail claim rechecks the active case, destination and version. Only a
     const clear=await snapshot()
     assert.equal(clear.followup_date,'2030-01-10')
     assert.equal(clear.needs_followup,false)
+    assert.equal(await reason(notice),'waiting')
     assert.equal(clear.is_read,false)
     await assert.rejects(flag(fresh),/CHANGED/)
     await root("update deal_communications set needs_followup=true")
@@ -204,6 +246,13 @@ test('staff mail claim rechecks the active case, destination and version. Only a
     await assert.rejects(send(job,guided),/NOTICE_CHANGED/)
     await root("update deal_communications set needs_followup=false")
     await as()
+    await root("update bao_handoffs.tasks set subject='product'")
+    await as()
+    assert.equal(await reason(task),'scope')
+    await assert.rejects(send(uuid(),{...envelope,noticeSource:task}),/CHANGED/)
+    await root("update bao_handoffs.tasks set subject='order'")
+    await as()
+    assert.equal(await reason(task),'initial')
     const reserved=await send(job,guided)
     assert.equal(reserved.claimed,true)
     await root("update bao_handoffs.notices set superseded_at=now() where kind='task';set role service_role;")
@@ -212,12 +261,15 @@ test('staff mail claim rechecks the active case, destination and version. Only a
     assert.equal(await one("select status='accepted' and superseded_at is not null and confirmed_at is null from bao_handoffs.notices where kind='task'"),true)
     await root(`update factories set contact_email='different@example.test';`)
     await as()
+    assert.equal(await reason(task),'scope')
     await assert.rejects(send(uuid(),{...plant,revision:latest[0].revision}),/CHANGED/)
     await root(`update deals set archived_at=now();`)
     await as()
     await assert.rejects(send(key),/CHANGED/)
+    assert.deepEqual(await review(),[])
     assert.equal(await count('phase1_talk_receipts'),4)
     await db.exec('reset role;set role anon;')
     await assert.rejects(status(),/permission denied/)
+    await assert.rejects(review(),/permission denied/)
   } finally {await db.close()}
 })

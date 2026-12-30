@@ -902,6 +902,7 @@ export type CommAuthorRole = 'staff' | 'client' | 'factory'
 export interface DealCommunication {
   /** Only when an accepted mail receipt for this exact communication was verified. */
   sentParty?: 'client' | 'factory'
+  sentSource?: string
   id: string
   deal_id: string
   author_user_id: string | null

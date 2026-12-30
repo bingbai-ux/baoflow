@@ -691,7 +691,7 @@ export function DealFlow({
       </section>
       {handoffError&&<p className="ux-callout" role="alert">{handoffError}</p>}
       <HandoffPanel key={deal.id} initial={handoff}
-        correspondence={{records:communications,context:talkContext,orders:factoryOrders,contactBound:!!deal.contact_id,
+        correspondence={{focusId:params.get('replyTask'),records:communications,context:talkContext,orders:factoryOrders,contactBound:!!deal.contact_id,
           prepare:draft=>{setPreparedMail(draft);setContactChannel('record');setContactsOpen(true)},
           open:(channel)=>{setContactChannel(channel);setContactsOpen(true)}}} dealId={deal.id} readOnly={archived}/>
       <div className="deal-split">

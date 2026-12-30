@@ -17,6 +17,7 @@ export default async function OperationsPage({searchParams}:{searchParams:Promis
       <div className={styles.row}>
         <h1>運用実績</h1>
         <div className={styles.row}>
+          <Link href="/analytics/operations/follow-up" prefetch={false}>回答待ちを確認</Link>
           <Link href="/analytics/operations/delivery" prefetch={false}>送付結果を確認</Link>
           <Link href="/analytics">売上分析へ →</Link>
         </div>

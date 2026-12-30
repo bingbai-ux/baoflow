@@ -61,6 +61,11 @@ test('contact review · an explicit ordered PO determines a factory, never list 
     assert.equal(result.template,null)
   }
   assert.equal(contactCheck(dealId,{...details,lastChat:{client:new Date(now).toISOString()}},source,r,now).template,'remind')
+  const original={...record,author_role:'staff' as const,channel:'email' as const,sentSource:r.id,sentParty:'factory' as const}
+  const withRecord=(row:typeof original)=>contactCheck(dealId,details,{...source,records:[row]},r,now)
+  assert.equal(withRecord(original).template,'remind')
+  assert.equal(withRecord({...original,sentSource:'other'}).template,null)
+  assert.equal(withRecord({...original,needs_followup:true}).template,null)
   const draft=check(source,{...task,noticeStatus:'draft'})
   assert.equal(draft.template,'ask')
   assert.doesNotMatch(reviewedWording({...r,status:'draft'},draft,now,now)!.ja,/先日/)

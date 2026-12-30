@@ -16,7 +16,8 @@ test('only matching accepted receipts name the audience, and internal translatio
   const proof={status:'accepted',party:'client',factory_id:null,communication_id:message,deal_id:deal,created_by:request}
   const factory={...proof,party:'factory',factory_id:randomUUID()}
   const client=conversationRow({...row,delivery:[proof]})
-  const plant=conversationRow({...row,delivery:factory})
+  const plant=conversationRow({...row,delivery:{...factory,handoff_source:receipt}})
+  assert.equal(plant.sentSource,receipt)
   assert.equal('delivery' in plant,false)
   assert.equal(client.sentParty,'client')
   assert.equal(plant.sentParty,'factory')
@@ -27,6 +28,7 @@ test('only matching accepted receipts name the audience, and internal translatio
     {...proof,party:'carrier'},{...proof,factory_id:randomUUID()}]){
     const entry=conversationRow({...row,delivery,sentParty:'client'})
     assert.equal(entry.sentParty,undefined)
+    assert.equal(entry.sentSource,undefined)
     assert.deepEqual(historyText(entry),{text:body,internal:''})
   }
   assert.equal(conversationRow({...row,delivery:proof,author_role:'client'}).sentParty,undefined)

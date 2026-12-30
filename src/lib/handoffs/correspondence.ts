@@ -5,7 +5,7 @@ import { reviewExcerpt } from './message-review'
 import { PARTY } from '../process/work'
 import type { HandoffDetails, NoticeStatus, Party } from './types'
 
-type RecordRow = Pick<DealCommunication,'id'|'deal_id'|'author_role'|'channel'|'body'|'occurred_at'|'created_at'|'is_read'|'needs_followup'|'followup_date'>
+type RecordRow = Pick<DealCommunication,'id'|'deal_id'|'author_role'|'channel'|'body'|'occurred_at'|'created_at'|'is_read'|'needs_followup'|'followup_date'|'sentParty'|'sentSource'>
 export interface PreparedTalk {
   source:string
   id:string
@@ -24,6 +24,7 @@ export interface Correspondence {
   prepare?:(draft:PreparedTalk)=>void
   orders?: readonly Pick<FactoryOrderRow,'id'|'order_no'|'factory_id'|'deal_id'|'status'>[]
   contactBound?: boolean
+  focusId?:string|null
   open: (tab:'record'|'chat')=>void
 }
 
@@ -128,7 +129,11 @@ export function contactCheck(dealId:string,d:HandoffDetails,c:Correspondence,r:R
   const starts=Date.parse(r.openedAt)
   const target=destination(dealId,r,c)
   const same=(row:RecordRow)=>row.deal_id===dealId && row.channel!=='memo'
-  const records=c.records.filter(row=>same(row) && (r.recordId ? row.id===r.recordId :
+  // The receipt-linked original is expected. Never discard another record
+  // based on timestamps, a similar subject, or staff authorship alone.
+  const original=(row:RecordRow)=>r.status==='accepted' && !r.recordId && row.channel==='email'
+    && row.author_role==='staff' && row.sentSource===r.id && row.sentParty===r.party && !row.needs_followup
+  const records=c.records.filter(row=>same(row) && !original(row) && (r.recordId ? row.id===r.recordId :
     !Number.isFinite(Date.parse(row.occurred_at)) || !Number.isFinite(Date.parse(row.created_at)) ||
     row.needs_followup || Date.parse(row.occurred_at)>=starts || Date.parse(row.created_at)>=starts))
   const evidence=records.filter(row=>external(row) && row.author_role===r.party)

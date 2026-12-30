@@ -59,6 +59,10 @@ test('delivery · only a live proposal in the correct customer projection can be
   assert.equal(readHandoffDetails(record,'staff'),null)
   assert.equal(readHandoffDetails({...record,dates:[{...record.dates[0],evidence:'internal'}]},'customer'),null)
   assert.equal(readHandoffDetails({...record,staff:[{name:'private'}]},'customer'),null)
+  assert.equal(readHandoffDetails({...record,lastChat:{client:at}},'customer'),null)
+  for(const lastChat of [{operator:at},{client:'yesterday'},null,[]]){
+    assert.equal(readHandoffDetails({...record,audience:'staff',lastChat},'staff'),null)
+  }
   assert.equal(readHandoffDetails({...record,summary:{...summary,openCount:1}},'customer'),null)
   assert.deepEqual(readHandoffDetails({...record,privateMetadata:'internal'},'customer'),record)
   const publication={id:dateId,day:summary.etaOn,from:summary.etaFrom,beforeFrom:null,beforeOn:null,

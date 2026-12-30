@@ -34,7 +34,7 @@ export function ContactEvidence({item,check,open,dealId,prepare}:{
     {check.target ? <p>宛先 ・ <bdi>{check.target.name} 〈{check.target.address}〉</bdi>
       <span className="block text-[12px] text-[var(--muted)]">参照先　{check.target.basis}</span>
     </p> : <p>宛先は未確定です。受信本文からは判断できません。</p>}
-    {check.stop && <p className="text-[var(--amber)]">催促を保留 ・ {check.stop}</p>}
+    {check.stop && <p className="text-[var(--amber)]">{item.recordId?'受信を確認':item.status==='draft'?'初回の連絡を保留':'催促を保留'} ・ {check.stop}</p>}
     {check.count>0 && <details>
       <summary className="cursor-pointer min-h-11 content-center">受信の根拠を見る（{check.count}件）</summary>
       <p className={muted}>新しい順に3件まで。原文の抜粋です。差出人、依頼との対応、合意は未確認です。</p>
@@ -83,17 +83,29 @@ export function ContactReview({dealId,details,correspondence:c,now,refresh}:{
   dealId:string;details:HandoffDetails;correspondence:Correspondence;now:number
 }) {
   const items=reviewRequests(dealId,details,c)
-  const [choice,setChoice]=React.useState<string|null>(null)
+  const [choice,setChoice]=React.useState<string|null>(c.focusId||null)
   const [expanded,setExpanded]=React.useState(false)
-  if (!items.length) return null
+  const box=React.useRef<HTMLDetailsElement>(null)
+  React.useEffect(()=>{
+    const container=box.current
+    if(!container||!c.focusId||window.location.hash!=='#handoff-'+dealId)return
+    container.open=true
+    container.querySelector('summary')?.focus({preventScroll:true})
+    container.scrollIntoView({block:'start'})
+  },[c.focusId,dealId])
+  if (!items.length&&!c.focusId) return null
   const item=choice ? items.find(x=>x.id===choice) : items[0]
   const check=item && expanded ? contactCheck(dealId,details,c,item,now) : null
-  return <details className="border-t" onToggle={e=>{
+  return <details ref={box} className="border-t scroll-mt-24" onToggle={e=>{
     if(e.target===e.currentTarget) setExpanded(e.currentTarget.open)
   }}>
     <summary className="cursor-pointer font-semibold min-h-11 content-center">受信・返信の確認　{items.length}件</summary>
     {expanded && <>
-      {(items.length>1 || !item) && <label className="block text-[13px]">確認する連絡
+      {c.focusId&&<Link className={button+' inline-flex items-center'} prefetch={false} href="/analytics/operations/follow-up">
+        ← 回答待ちの一覧に戻る
+      </Link>}
+      {!item&&<p role="status">指定の依頼は変更されたか、回答待ちの対象から外れました。</p>}
+      {(items.length>1 || (!item&&items.length>0)) && <label className="block text-[13px]">確認する連絡
         <select className="block w-full min-w-0 min-h-11 border rounded-input" value={item?.id||''}
           onChange={e=>setChoice(e.currentTarget.value)}>
           {!item && <option value="" disabled>記録が変わりました。確認する連絡を選んでください</option>}
