@@ -218,3 +218,41 @@ test('pictures · scope is the actual customer, item, current version and privat
   await login(db,customer)
   assert.deepEqual(await objects(),[{name:path.replace(version,second)}])
 })
+
+test('customer workspace · live RLS and account scope, no other stock, addresses, staff notes, private or archived rows',async t=>{
+  const db=await secured(t)
+  const deals=(await migration('036_portal_extensions'))
+  await db.exec(`alter table public.deals add column deal_code text,add column deal_name text,add column simple_status text,
+    add column desired_delivery_date date,add column last_activity_at timestamptz,add column archived_at timestamptz;
+    insert into deals(id,client_id,deal_code,simple_status,archived_at) values
+      (gen_random_uuid(),'${client}','OWN','quoting',null),(gen_random_uuid(),'${other}','OTHER','quoting',null),
+      (gen_random_uuid(),'${client}','ARCHIVED','quoting',now());
+    update inventory_items set note='INTERNAL-STOCK';
+    update shipment_requests set destination_address='PRIVATE-ADDRESS';
+    insert into inventory_transactions(item_id,tx_type,quantity_delta,created_by) values
+      ('${product}','outbound',-1,'${sales}'),('${otherProduct}','outbound',-1,'${sales}');`)
+  await db.exec(deals.slice(deals.indexOf('create or replace function public.portal_my_deals()'),
+    deals.indexOf('grant execute on function public.portal_my_deals() to authenticated;')+'grant execute on function public.portal_my_deals() to authenticated;'.length))
+  await db.exec(await migration('20261230112000_phase1_customer_workspace'))
+  const load=()=>q(db,'select * from phase1_customer_workspace() order by section,ordinal,id')
+  for(const user of [driver,operator,admin,sales,unassigned]){
+    await login(db,user)
+    await assert.rejects(load(),/PORTAL_DENIED/)
+  }
+  await db.exec('reset role;set role anon')
+  await assert.rejects(load(),/permission denied/)
+  await login(db,customer)
+  const rows=await load()
+  assert.deepEqual(rows.map(r=>r.section),['account','arrival','deal','request','sent','stock'])
+  assert.ok(rows.every(r=>r.company_id===client))
+  const by=section=>rows.find(r=>r.section===section).payload
+  assert.equal(by('request').items[0].item.item_name,'紙カップ')
+  assert.equal(by('deal').deal_code,'OWN')
+  assert.equal(by('stock').quantity_on_hand,99)
+  assert.equal(by('sent').quantity_delta,-1)
+  assert.equal(by('arrival').lines[0].expected_quantity,30)
+  assert.doesNotMatch(JSON.stringify(rows),/OTHER|ARCHIVED|INTERNAL|PRIVATE|社内用|紙袋|別の会社|草原|別の納品先/)
+  await db.exec(`reset role;update profiles set client_id=null where id='${customer}'`)
+  await login(db,customer)
+  assert.deepEqual((await load()).map(r=>[r.section,r.company_id]),[['account',null]])
+})

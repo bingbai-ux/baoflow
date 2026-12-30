@@ -7,10 +7,10 @@ import Link from 'next/link'
 import { useEffect, useMemo, useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
 import { SectionNavigation, useSectionNavigation } from '@/components/ui/section-navigation'
-import { createShipmentRequest, type ShipmentRequestRow } from '@/lib/actions/shipment-requests'
+import { createShipmentRequest } from '@/lib/actions/shipment-requests'
 import { REQUEST_STATUS_LABEL, REQUEST_STATUS_BADGE } from '@/lib/utils/shipment-status'
-import type { InventoryItemRow, OutboundHistoryRow } from '@/lib/actions/inventory'
-import type { InboundShipmentRow } from '@/lib/actions/inbound'
+import type { OutboundHistoryRow } from '@/lib/actions/inventory'
+import type { CustomerInbound, CustomerRequest, CustomerStock } from '@/lib/portal/customer-workspace'
 import type { PortalDeal } from '@/lib/actions/portal-data'
 import type { HandoffSummary } from '@/lib/handoffs/types'
 import { CustomerDates } from '@/components/handoffs/handoff-panel'
@@ -20,15 +20,11 @@ import {SearchField,matchesSearch} from '@/components/ui/search-field'
 import {useUi} from '@/components/ui/ui-store'
 import { SIMPLE_STATUS_CONFIG, SIMPLE_STATUS_ORDER, type SimpleStatus } from '@/lib/types'
 
-type PortalInbound = Pick<InboundShipmentRow,'id'|'deal_id'|'shipment_no'|'tracking_number'|'eta_date'> & {
-  lines:Pick<InboundShipmentRow['lines'][number],'item_name'|'expected_quantity'>[]
-}
-
 interface Props {
   clientName: string
-  items: InventoryItemRow[]
-  requests: ShipmentRequestRow[]
-  inbound: PortalInbound[]
+  items: CustomerStock[]
+  requests: CustomerRequest[]
+  inbound: CustomerInbound[]
   outbound: OutboundHistoryRow[]
   deals: PortalDeal[]
   dates: { rows: Record<string,HandoffSummary>; error: string | null }
@@ -105,7 +101,7 @@ function DealsTab({ deals, dates, inbound, today }: Pick<Props,'deals'|'dates'|'
   const router = useRouter()
   const [refreshing,refresh] = useTransition()
   if (!deals.length) return <p className="client-journey">表示できる案件はありません。<Link href="/portal/messages">運営に連絡する</Link></p>
-  const shipments = new Map<string,PortalInbound[]>()
+  const shipments = new Map<string,CustomerInbound[]>()
   for (const item of inbound) {
     if (!item.deal_id) continue
     const list=shipments.get(item.deal_id) || []
@@ -150,7 +146,7 @@ function DealsTab({ deals, dates, inbound, today }: Pick<Props,'deals'|'dates'|'
   </ul></>
 }
 
-function StockTab({ items, inbound, request, today }: { today:string; items: InventoryItemRow[]; inbound: PortalInbound[]; request: (id:string) => void }) {
+function StockTab({ items, inbound, request, today }: { today:string; items: CustomerStock[]; inbound: CustomerInbound[]; request: (id:string) => void }) {
   const [search,setSearch]=useState('')
   const visible=items.filter(i=>matchesSearch(search,[i.item_name,i.item_code,i.warehouse_name,i.location_note]))
   return (
@@ -213,7 +209,7 @@ function StockTab({ items, inbound, request, today }: { today:string; items: Inv
   )
 }
 
-function OrderTab({ items, focus, onDone }: { items: InventoryItemRow[]; focus: string | null; onDone: () => void }) {
+function OrderTab({ items, focus, onDone }: { items: CustomerStock[]; focus: string | null; onDone: () => void }) {
   const router = useRouter()
   const [pending, startTransition] = useTransition()
   const [qty, setQty] = useState<Record<string, string>>({})
@@ -364,7 +360,7 @@ function OrderTab({ items, focus, onDone }: { items: InventoryItemRow[]; focus: 
   )
 }
 
-function HistoryTab({ requests }: { requests: ShipmentRequestRow[] }) {
+function HistoryTab({ requests }: { requests: CustomerRequest[] }) {
   const [search,setSearch]=useState('')
   const visible=requests.filter(r=>matchesSearch(search,[r.request_no,r.destination_name,...r.items.map(i=>i.item?.item_name)]))
   if (requests.length === 0)
