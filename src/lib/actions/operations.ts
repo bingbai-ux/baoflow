@@ -7,7 +7,7 @@ import { revalidatePath } from 'next/cache'
 import { createClient } from '@/lib/supabase/server'
 import { requireSalesAccess } from './deal-access'
 import { readPages } from '@/lib/supabase/read-pages'
-import type { Ledger, Message, Operation, OpsReport } from '@/lib/operations/records'
+import { validAccuracy, type Ledger, type Message, type Operation, type OpsReport } from '@/lib/operations/records'
 
 type Result<T> = { value:T; error?:never } | { value?:never; error:string }
 const unavailable = '業務記録を取得できません。通信と閲覧権限を確認して再試行してください。'
@@ -88,7 +88,8 @@ export async function operationsReport(from:string,through:string):Promise<Resul
   const {data,error}=await db.rpc('phase1_operations_report',{p_from:from,p_through:through})
   if(error||data?.from!==from||data?.through!==through||!data?.periodEnd||!data?.asOf||
      !Array.isArray(data?.incoming)||!Array.isArray(data.work)||!Array.isArray(data.capacity)||!Array.isArray(data.transfers)
-     ||!data.delivery?.original||!data.delivery?.latest||!data.costs||!data.sales||!data.freight)
+     ||!data.delivery?.original||!data.delivery?.latest||!data.costs||!data.sales||!data.freight
+     ||!validAccuracy(data.forecast,data.delivery.arrived,data.delivery.withoutPromise))
     return {error:error?.code==='P0001'&&error.message.length<120?error.message:'運用実績を取得できません。期間と通信を確認して再試行してください。'}
   return {value:data}
 }

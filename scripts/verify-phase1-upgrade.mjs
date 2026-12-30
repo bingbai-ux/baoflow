@@ -152,6 +152,8 @@ try {
   assert.equal(history('postgres'),initial)
   privacy('postgres')
   sql('postgres','begin;\n'+after+'\nrollback;')
+  sql('postgres','begin;\n'+read('tests/fixtures/phase1-forecast.sql')+'\nrollback;')
+  console.log('PASS ETA windows, previous audience, changed promise and advance/same-day/late warnings')
   assert.equal(history('postgres'),initial)
   console.log('PASS '+migrations.length+' candidates, 10 old cases, valid, expired, wrong-purpose, changed and cancelled links')
   sql('postgres','begin;\n'+read('tests/fixtures/phase1-evidence.sql')+'\ncommit;')
@@ -192,6 +194,7 @@ try {
       rollback;`))
     assert.deepEqual(result.delivery,{arrived:2,withoutPromise:1,changed:1,
       original:{due:3,pending:1,onTime:0},latest:{due:3,pending:1,onTime:1}})
+    assert.deepEqual(result.forecast,{measured:1,within:1,absoluteDays:2,late:0,early:0,leadDays:null,sameDay:0,after:0})
     assert.equal(result.costs.difference,'-50')
     assert.equal(result.costs.storage,'0')
     assert.equal(result.costs.storageCount,1)

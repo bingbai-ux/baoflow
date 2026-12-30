@@ -4,7 +4,7 @@ import Link from 'next/link'
 import { useMemo, useState, type ReactNode } from 'react'
 import { japanTime } from '@/lib/handoffs/domain'
 import { PARTY } from '@/lib/process/work'
-import { firstResponses, percentage, reviewCalendar, yen, type Calendar, type Deadline, type OpsReport } from '@/lib/operations/records'
+import { averageDays, firstResponses, percentage, reviewCalendar, yen, type Calendar, type Deadline, type OpsReport } from '@/lib/operations/records'
 import styles from './operations.module.css'
 
 const labels={activity:'作業と滞留',inbox:'初回応答',delivery:'納期と品質',cost:'原価と紹介元'}
@@ -104,7 +104,9 @@ function Inbox({report,policy,setPolicy}:{report:OpsReport;policy:Calendar|null;
 }
 
 function Delivery({report}:{report:OpsReport}){
-  const d=report.delivery
+  const d=report.delivery,f=report.forecast
+  const coverage=d.arrived-f.measured
+  const missed=f.late-f.early-f.sameDay-f.after
   const status=(label:string,raw:Deadline):Stat=>{
     const decided=raw.due-raw.pending
     return [label,percentage(raw.onTime,decided),ratio(raw.onTime,decided)+' · 本日締切で未判定 '+count(raw.pending)]
@@ -118,6 +120,21 @@ function Delivery({report}:{report:OpsReport}){
     <p>全数受領で判定し、期限を過ぎた未受領も分母に含めます。当日が期限の未受領は未判定です。希望日や予測日は約束に含めません。</p>
     <div className={styles.row}><strong>期間中に全数受領 {count(d.arrived)} · 約束日の記録なし {count(d.withoutPromise)}</strong>
       <Link href="/deals?scope=late">超過案件を確認 →</Link></div>
+    <h2>いつ届くか、遅れを早く伝えられたか</h2>
+    {d.arrived===0?<p>この期間に全数を受領した案件はありません。</p>:<>
+      <Metrics stats={[
+        ['到着予測の範囲内',percentage(f.within,f.measured),(f.measured?ratio(f.within,f.measured)+' · ':'')+'事前予測なし '+count(coverage)],
+        ['予測最終日との平均のずれ',averageDays(f.absoluteDays,f.measured),'早着と遅着の両方を日数で集計'],
+        ['遅れを前日までに共有',f.late?ratio(f.early,f.late):d.arrived===d.withoutPromise?'合意日なし':'遅延なし',f.early?'約束日の平均'+averageDays(f.leadDays,f.early)+'前':'最新の約束日を過ぎた案件が対象'],
+      ]}/>
+      <details className={styles.hint}>
+        <summary>予測の集計方法と遅れの内訳</summary>
+        <p>受領の前日までに顧客画面で共有した最後の到着予測を使います。幅のある予測は最終日からのずれを数えます。</p>
+        <p>遅れの共有日は、最新の合意後に約束日を超える予測を最初に表示した日です。平均は約束日の前日までに共有した案件で計算します。</p>
+        <p>約束日当日 {count(f.sameDay)} · 期限後 {count(f.after)} · 受領前日までに遅れの共有なし {count(missed)}</p>
+        <p>顧客画面への掲載を集計します。メールの到達やお客様の閲覧は未確認です。</p>
+      </details>
+    </>}
     <h2>出荷前の確認と検収</h2>
     <p>検収時の不良と出荷前の判定は工場ごとに確認します。再検収を二重に数えず、異なる単位は分けて集計します。</p>
     <Link href="/master?tab=factories">工場別の検収実績を確認 →</Link>

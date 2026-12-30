@@ -75,7 +75,19 @@ export function watchRendering(page:Page){
       .slice(0,8).map(r=>r[1]+r[2])
     errors.push([area,kind,'visit-'+visit,...components,...changes].join(' '))
   }
-  page.on('pageerror',event=>issue(event.name,event.stack??''))
+  page.on('pageerror',event=>{
+    // Only classify known failures and a numeric frame position. Production
+    // bundles otherwise reduce every error to a bare "Error" after navigation.
+    const react=event.message.match(/Minified React error #(\d+)/)?.[1]
+    const category=react?'react-'+react:
+      /failed to fetch|networkerror|load failed/i.test(event.message)?'network':
+      /abort|cancelled/i.test(event.message)?'cancelled':
+      /connection closed|terminated|stream.*closed/i.test(event.message)?'closed':
+      /server components render|server action|server response/i.test(event.message)?'server':
+      /hydration/i.test(event.message)?'hydration':'other'
+    const location=event.stack?.match(/\/_next\/static\/chunks\/([\da-f-]{5,80})\.js:(\d+):(\d+)/i)
+    issue([event.name,category,...(location?.slice(1)??[])].join('-'),event.stack??'')
+  })
   page.on('console',entry=>{
     if(!['warning','error'].includes(entry.type()))return
     const text=entry.text()

@@ -48,6 +48,15 @@ begin
       insert into bao_handoffs.dates(deal_id,client_id,kind,day,basis,reason,actor,recorded_at,proposal_id)
         values(d.id,d.client_id,'accept',deadline,'client','agreed',who,stamp+interval '5 minutes',proposed);
     end loop;
+    -- The final forecast before the receipt day is a window. A correction
+    -- at the JST date boundary is not evidence for predicting that day.
+    if n=1 then
+      stamp:=today::timestamp at time zone 'Asia/Tokyo';
+      insert into bao_handoffs.dates(deal_id,client_id,kind,starts_on,day,basis,reason,actor,recorded_at,next_at,evidence) values
+        (d.id,d.client_id,'forecast',null,today+5,'schedule','synthetic',who,stamp-interval '2 hours',stamp,'old'),
+        (d.id,d.client_id,'forecast',today-1,today+2,'logistics','synthetic',who,stamp-interval '1 second',stamp,'before'),
+        (d.id,d.client_id,'forecast',null,today,'logistics','synthetic',who,stamp,stamp+interval '2 hours','too late');
+    end if;
     if n in (1,4) then
       insert into public.deal_receipts(deal_id,seq,delivery_note_number,token,status,arrived_on,snapshot,received_at,expires_at)
         values(d.id,1,'synthetic-'||n,gen_random_uuid()::text,'received',today,'{}',now(),now()+interval '4 days');

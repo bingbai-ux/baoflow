@@ -1,6 +1,25 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { firstResponses, reviewCalendar, yen, percentage, answerChoices, type Message, type Incoming } from '../src/lib/operations/records'
+import { averageDays, validAccuracy, firstResponses, reviewCalendar, yen, percentage, answerChoices, type Message, type Incoming } from '../src/lib/operations/records'
+
+test('到着予測の実測ゼロと未集計を区別し、不整合な母数と合計を受け取らない',()=>{
+  const empty={measured:0,within:0,absoluteDays:null,late:0,early:0,leadDays:null,sameDay:0,after:0}
+  assert.equal(validAccuracy(empty,0,0),true)
+  assert.equal(validAccuracy(empty,1,1),true)
+  assert.equal(validAccuracy(undefined,1,1),false)
+  assert.equal(validAccuracy({...empty,absoluteDays:0},0,0),false)
+  const sample={measured:4,within:3,absoluteDays:5,late:4,early:2,leadDays:7,sameDay:1,after:1}
+  assert.equal(validAccuracy(sample,6,1),true)
+  assert.equal(validAccuracy(sample,6,3),false)
+  for(const invalid of [{measured:7},{within:5},{absoluteDays:null},{absoluteDays:0},{sameDay:-1},{sameDay:2},
+    {early:2.5},{leadDays:0},{leadDays:null},{after:NaN},{late:undefined}])
+    assert.equal(validAccuracy({...sample,...invalid} as typeof sample,6,1),false)
+  assert.equal(averageDays(null,1),'未集計')
+  assert.equal(averageDays(0,0),'未集計')
+  assert.equal(averageDays(0,1),'0日')
+  assert.equal(averageDays(1,20),'0.1日未満')
+  assert.equal(averageDays(5,4),'1.3日')
+})
 
 const cal=reviewCalendar('09:00','18:00','2027-01-11',true)
 const item=(at:string,review:Incoming['review']):Incoming=>({id:'in',deal:'d',code:'QA',party:'client',at,archived:false,review})

@@ -252,7 +252,7 @@ declare
   left_at timestamptz; right_at timestamptz; as_of timestamptz:=statement_timestamp();
   today date:=(statement_timestamp() at time zone 'Asia/Tokyo')::date;
   work jsonb; handovers jsonb; communications jsonb; leads jsonb; delivery jsonb; reconciliation jsonb;
-  capacity jsonb; freight jsonb; missing_sources integer;
+  capacity jsonb; freight jsonb; missing_sources integer; forecast jsonb;
 begin
   if auth.uid() is null or not coalesce(public.is_staff(),false) then raise exception '運用実績は営業・管理者のみ利用できます'; end if;
   if p_from is null or p_through is null or p_from>p_through or p_through>today or p_through-p_from>92 then
@@ -309,17 +309,33 @@ begin
         where s.deal_id=d.id and s.client_id=d.client_id and r.received_on between p_from and p_through)
     )
   ), basis as (
-    select d.id,d.arrived,
+    select d.id,d.client_id,d.arrived,max(a.seq) as accepted_seq,
       (array_agg(a.day order by a.seq))[1] as first_day,
       (array_agg(a.day order by a.seq desc))[1] as recent_day,
       count(distinct a.day)>1 as changed
       from dates d left join bao_handoffs.dates a on a.deal_id=d.id and a.client_id=d.client_id
         and a.kind='accept' and a.recorded_at<right_at
         and (d.arrived is null or (a.recorded_at at time zone 'Asia/Tokyo')::date<=d.arrived)
-      group by d.id,d.arrived
-  ), cohort as (
+      group by d.id,d.client_id,d.arrived
+  ), cohort as materialized (
     select *, (first_day between p_from and p_through) as first_due, (recent_day between p_from and p_through) as recent_due,
       (arrived between p_from and p_through) as finished from basis
+  ), outcomes as (
+    -- Arrival is day precision. Never use a correction from the day of
+    -- receipt (or later) to improve a historical forecast. Only a forecast
+    -- published *after* the final agreement can warn of breaking that promise.
+    select c.arrived,f.eta,f.earliest,c.arrived>c.recent_day as missed,c.recent_day-f.warned as lead_days
+    from cohort c cross join lateral (
+      select (array_agg(e.day order by e.seq desc))[1] as eta,
+        (array_agg(coalesce(e.starts_on,e.day) order by e.seq desc))[1] as earliest,
+        min((e.recorded_at at time zone 'Asia/Tokyo')::date)
+          filter(where e.seq>c.accepted_seq and e.day>c.recent_day) as warned
+      from bao_handoffs.dates e
+      where e.deal_id=c.id and e.client_id=c.client_id and e.kind='forecast'
+        and e.recorded_at < (c.arrived::timestamp at time zone 'Asia/Tokyo')
+        and e.seq>coalesce((select max(boundary.seq) from bao_handoffs.dates boundary
+          where boundary.deal_id=c.id and boundary.new_audience),0)
+    ) f where c.finished
   )
   select jsonb_build_object(
     'arrived',count(*) filter(where finished),'withoutPromise',count(*) filter(where finished and first_day is null),
@@ -330,7 +346,15 @@ begin
     'latest',jsonb_build_object('due',count(*) filter(where recent_due),
       'pending',count(*) filter(where recent_due and recent_day=today and arrived is null),
       'onTime',count(*) filter(where recent_due and arrived<=recent_day)))
-    into delivery from cohort;
+    ,(select jsonb_build_object(
+        'measured',count(eta),'within',count(*) filter(where arrived between earliest and eta),
+        'absoluteDays',sum(abs(arrived-eta)),'late',count(*) filter(where missed),
+        'early',count(*) filter(where missed and lead_days>0),
+        'leadDays',sum(lead_days) filter(where missed and lead_days>0),
+        'sameDay',count(*) filter(where missed and lead_days=0),
+        'after',count(*) filter(where missed and lead_days<0))
+      from outcomes)
+    into delivery,forecast from cohort;
 
   -- Latest verified values for each received deal in this period. Finance and
   -- inventory records are not modified. A new work entry invalidates the
@@ -388,7 +412,7 @@ begin
     ) r on true;
   return jsonb_build_object('from',p_from,'through',p_through,'asOf',as_of,'periodEnd',right_at,
     'missingSources',missing_sources,'work',work,'capacity',capacity,'transfers',handovers,'incoming',communications,
-    'sales',leads,'delivery',delivery,'costs',reconciliation,'freight',freight);
+    'sales',leads,'delivery',delivery,'forecast',forecast,'costs',reconciliation,'freight',freight);
 end $$;
 revoke all on all functions in schema bao_operations from public,anon,authenticated;
 revoke all on function public.phase1_record_operation(uuid,uuid,integer,jsonb),public.phase1_operation_case(uuid,integer),

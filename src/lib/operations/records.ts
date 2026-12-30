@@ -37,6 +37,25 @@ export type Ledger = {
   costs:Reconcile|null; complete:boolean
 }
 export type Deadline = {due:number; onTime:number; pending:number}
+export type ForecastAccuracy = {
+  measured:number; within:number; absoluteDays:number|null
+  late:number; early:number; leadDays:number|null; sameDay:number; after:number
+}
+
+const nonnegative=(n:unknown):n is number=>typeof n==='number'&&Number.isSafeInteger(n)&&n>=0
+export function validAccuracy(f:ForecastAccuracy|null|undefined,arrived:number,withoutPromise:number):f is ForecastAccuracy {
+  if(!f||![arrived,withoutPromise,f.measured,f.within,f.late,f.early,f.sameDay,f.after].every(nonnegative))return false
+  const warned=f.early+f.sameDay+f.after
+  return f.within<=f.measured&&f.measured<=arrived&&f.late<=arrived-withoutPromise&&warned<=Math.min(f.late,f.measured)&&
+    (f.measured?nonnegative(f.absoluteDays)&&f.absoluteDays>=f.measured-f.within:f.absoluteDays===null)&&
+    (f.early?nonnegative(f.leadDays)&&f.leadDays>=f.early:f.leadDays===null)
+}
+
+export function averageDays(total:number|null,n:number) {
+  if(!nonnegative(total)||!nonnegative(n)||n===0)return '未集計'
+  if(total>0&&total*10<n)return '0.1日未満'
+  return (total/n).toLocaleString('ja-JP',{maximumFractionDigits:1})+'日'
+}
 export type Incoming = {
   id:string; deal:string; code:string; archived:boolean; party:'client'|'factory'; at:string
   review:{state:ReplyState; replyAt?:string; replyId?:string}
@@ -49,6 +68,7 @@ export type OpsReport = {
   incoming:Incoming[]; missingSources:number
   sales:{total:number; unknown:number; referrals:number}
   delivery:{ original:Deadline; latest:Deadline; arrived:number; withoutPromise:number; changed:number }
+  forecast:ForecastAccuracy
   costs:{ received:number; standard:number; unclassified:number; complete:number; withinTarget:number; standardMinutes:number|null
     verifiedCosts:number; difference:string|null; absoluteError:string|null; legacy:number
     storage:string|null; storageCount:number; extras:string|null; extrasCount:number }
