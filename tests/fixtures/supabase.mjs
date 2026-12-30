@@ -91,7 +91,7 @@ const server=http.createServer(async(req,res)=>{
   return}
  const rpc=url.pathname.split('/').pop()
  const table=({
-  phase1_save_product:'save_project_product_v1',phase1_read_confirmation:'customer_confirmation_by_token',
+  phase1_save_deal_shipment:'save_deal_shipment',phase1_save_product:'save_project_product_v1',phase1_read_confirmation:'customer_confirmation_by_token',
   phase1_customer_request:input.p_basis?'staff_confirm_customer_confirmation':'create_customer_confirmation',
   phase1_preview_rfq:'preview_rfq_v2',phase1_create_rfq:'create_rfq_v2',phase1_rfq_context:'ext_rfq_context',
   phase1_create_offer:'create_price_offer',phase1_create_agreement:'create_order_agreement',
@@ -366,13 +366,22 @@ const server=http.createServer(async(req,res)=>{
     const has=c=>db.deal_design_files.some(f=>f.deal_id===d.id&&f.category===c),food=db.deal_products.some(x=>x.deal_id===d.id&&x.food_inspection_required===true)
     if(a==='notified'){s.notify_status=p.status;send({success:true});return}
     if(s.shipped_on)throw new Error('発送完了を記録したあとは変更できません')
+    if(rpc==='phase1_save_deal_shipment'){
+     const f=input.p_expected
+     if(!f||f.revision!==(s.updated_at??null)||f.requestedAt!==(s.requested_at??null)||f.packedAt!==(s.packed_at??null)
+       ||f.cartonCount!==(s.carton_count??null)||f.inspectionDays!==(s.inspection_days??null)
+       ||f.shipTo.name!==(s.ship_to_name||'')||f.shipTo.postalCode!==(s.ship_to_postal_code||'')
+       ||f.shipTo.address!==(s.ship_to_address||'')||f.shipTo.phone!==(s.ship_to_phone||''))
+       throw Error('発送内容が変更されました。再読み込みして届け先・箱数・ラベルを確認してください。')
+    }
     let wait='us',stage=8
     if(a==='completion'){if(!has('ship_done'))throw new Error('先に完成品の写真・動画を登録してください');s.completion_received_at ||= now;s.completion_note ||= String(p.note||'').trim()||null}
-    else if(a==='destination'){if(!String(p.name||'').trim()||!String(p.address||'').trim())throw new Error('届け先の名前と住所を入力してください');if(!(Number(p.carton_count)>=1))throw new Error('箱数を入力してください');if(food&&String(p.inspection_days??'')==='')throw new Error('食品検査の日数を入力してください');Object.assign(s,{ship_to_name:String(p.name).trim(),ship_to_postal_code:String(p.postal_code||'').trim()||null,ship_to_address:String(p.address).trim(),ship_to_phone:String(p.phone||'').trim()||null,carton_count:Number(p.carton_count),inspection_days:food?Number(p.inspection_days):null});send({success:true});return}
+    else if(a==='destination'){if(!String(p.name||'').trim()||!String(p.address||'').trim())throw new Error('届け先の名前と住所を入力してください');if(!(Number(p.carton_count)>=1))throw new Error('箱数を入力してください');if(food&&String(p.inspection_days??'')==='')throw new Error('食品検査の日数を入力してください');Object.assign(s,{ship_to_name:String(p.name).trim(),ship_to_postal_code:String(p.postal_code||'').trim()||null,ship_to_address:String(p.address).trim(),ship_to_phone:String(p.phone||'').trim()||null,carton_count:Number(p.carton_count),inspection_days:food?Number(p.inspection_days):null,updated_at:now});send({success:true});return}
     else if(a==='request'){if(!s.completion_received_at)throw new Error('先に工場の完了報告を確認してください');if(!s.ship_to_address||!s.carton_count)throw new Error('先に届け先と箱数を保存してください');s.requested_at ||= now;wait='factory'}
     else if(a==='packed'){if(!s.requested_at)throw new Error('先に工場へ発送を依頼してください');if(!has('ship_pack'))throw new Error('先に梱包の写真を登録してください');if(!has('ship_label'))throw new Error('先にラベルを貼った写真を登録してください');s.packed_at ||= now;wait='factory'}
     else if(a==='shipped'){if(!s.packed_at)throw new Error('先に梱包とラベル貼付の写真を確認してください');if(!String(p.tracking_number||'').trim())throw new Error('追跡番号を入力してください');Object.assign(s,{carrier:String(p.carrier||'').trim()||null,tracking_number:String(p.tracking_number).trim(),tracking_url:String(p.tracking_url||'').trim()||null,shipped_on:p.shipped_on});wait='client';stage=9}
     else throw new Error('操作が不正です')
+    s.updated_at=now
     d.process_stage=Math.max(d.process_stage||1,stage);d.waiting_on=wait;db.deal_status_history.push({id:randomUUID(),deal_id:d.id,note:'発送: '+a,kind:'status',created_at:now})
     if(a==='shipped'){const c=db.client_contacts.filter(c=>c.client_id===d.client_id).sort((x,y)=>Number(!!y.is_primary)-Number(!!x.is_primary))[0];send({success:true,contactName:c?.name||null,contactEmail:c?.email||null,clientName:d.client_name_text,dealName:d.deal_name});return}
     send({success:true});return

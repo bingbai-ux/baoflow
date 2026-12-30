@@ -125,6 +125,32 @@ try{
    {second:id.logistics,oneFails:true,denial:/WAREHOUSE_DENIED|row-level security|権限/})
  assert.equal(await sql(`select location_note from inventory_items where id='${id.stock1}'`),'Assigned')
  assert.equal(await scalar(id.logistics,'select count(*) from inventory_items'),'0')
+ // A legacy operator edits the label while another confirms dispatch.
+ // The new writer must observe the edited revision after waiting for the
+ // original writer's transaction, before a sender could receive a recipient.
+ const legacy=randomUUID()
+ await sql(`insert into deals(id,deal_code,deal_name,client_id,sales_user_id,simple_status)
+  values('${legacy}','SHIP-${runId}','Synthetic single shipment','${id.client}','${id.sales}','data_confirmed');
+  insert into deal_productions(deal_id,finished_at) values('${legacy}',now());
+  insert into deal_shipments(deal_id,completion_received_at,ship_to_name,ship_to_address,carton_count,requested_at,packed_at)
+    values('${legacy}',now(),'Dispatch','First address',3,now(),now());`)
+ const label=()=>sql(`select jsonb_build_object('shipTo',jsonb_build_object('name',ship_to_name,'address',ship_to_address,
+    'phone','','postalCode',''),'cartonCount',carton_count,'inspectionDays',inspection_days,'requestedAt',requested_at,
+    'packedAt',packed_at,'revision',updated_at)::text from deal_shipments where deal_id='${legacy}'`)
+ const changeLabel=`select save_deal_shipment('${legacy}','destination','{"name":"Dispatch","address":"Second address","carton_count":4}')`
+ const dispatch=expected=>`select phase1_save_deal_shipment('${legacy}','shipped',jsonb_build_object(
+   'carrier','Synthetic','tracking_number','CHECK-1','shipped_on',(now() at time zone 'Asia/Tokyo')::date),'${expected}')`
+ const staleDispatch=dispatch(await label())
+ await race('dispatch-label-revision',id.admin,changeLabel,staleDispatch,
+   {oneFails:true,second:id.sales,denial:/発送内容が変更/})
+ assert.equal(await number(`select count(*) from deal_shipments where deal_id='${legacy}' and carton_count=4
+   and ship_to_address='Second address' and shipped_on is null and notify_status is null`),1)
+ const currentDispatch=dispatch(await label())
+ await denied(id.clientUser,currentDispatch,/営業・管理者/)
+ await race('dispatch-once',id.sales,currentDispatch,currentDispatch,
+   {oneFails:true,second:id.admin,denial:/発送済み/})
+ assert.equal(await number(`select count(*) from deal_shipments where deal_id='${legacy}'
+    and tracking_number='CHECK-1' and shipped_on is not null and notify_status is null`),1)
  console.log('PASS all local PostgreSQL concurrency and role checks')
 }finally{
  stack.close()
