@@ -36,6 +36,14 @@ begin
      from originals s left join public.phase1_link_attempts l on l.kind=s.kind and l.record_id=s.ref
     where s.outcome in ('unknown','rejected') or l.record_id is not null
    union all
+   -- The delivery-note receipt is distinct from the initial confirmation link.
+   -- Resolved when invoked, after 20261231093000 has been installed.
+   select 'delivery_note',m.receipt_id,m.deal_id,r.delivery_note_number,r.status='cancelled',
+          m.status,m.created_at,m.created_by
+     from public.phase1_receipt_delivery_review() m
+       join public.deal_receipts r on r.id=m.receipt_id and r.deal_id=m.deal_id
+     where m.status<>'accepted'
+   union all
    select 'dispatch',deal_id,deal_id,null::text,false,notify_status,notified_at,null::uuid
      from public.deal_shipments where notify_status in ('unknown','rejected') and notified_at is not null
    union all

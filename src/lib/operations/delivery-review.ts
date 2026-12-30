@@ -5,7 +5,7 @@ export const deliverySources={
   talk:'トークのメール', rfq:'工場への見積依頼', sample:'試作費請求', invoice:'請求書', quotation:'見積書',
   terms:'顧客向け書類', storage:'保管料請求', shipping:'配送・検収',
   confirmation:'商品内容の確認', offer:'見積の提示', agreement:'請求・契約の依頼',
-  receipt:'受領確認の依頼', dispatch:'発送のお知らせ', resend:'自分が再送した書類',
+  receipt:'受領確認の依頼', delivery_note:'受領後の納品書', dispatch:'発送のお知らせ', resend:'自分が再送した書類',
 } as const
 export const deliveryRoute='/analytics/operations/delivery'
 export type ReviewFilter=keyof typeof deliveryFilters
@@ -31,7 +31,7 @@ export function reviewTarget(r:Entry){
   if(r.kind==='offer')return deal+'?step=6'
   if(r.kind==='agreement')return deal+'?step=8'
   if(r.kind==='dispatch')return deal+'?step=11'
-  if(r.kind==='receipt')return deal+'?step=12'
+  if(r.kind==='receipt'||r.kind==='delivery_note')return deal+'?step=12'
   if(r.kind==='shipping'){
     if(!r.orderId||!r.planId)return deal
     return deal+'/shipping?order='+r.orderId+'&plan='+r.planId

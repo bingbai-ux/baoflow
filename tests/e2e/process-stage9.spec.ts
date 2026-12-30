@@ -68,6 +68,8 @@ test('到着を記録 → 顧客が「受領しました」→ 案件完了。�
   expect((await state(request)).deal_receipts[0].status).toBe('sent') // 開いただけでは受領にならない
   await customer.page.getByRole('button', { name: '受領しました' }).click()
   await expect(customer.page.getByRole('status')).toContainText('受領のご確認ありがとうございました')
+  await expect(customer.page.getByRole('status')).toContainText('納品書メールの受付を確認できません')
+  await shot(customer.page,'receipt-link-unconfirmed')
   const note = await customer.page.request.get(link + '/delivery-note')
   expect(note.status()).toBe(200); expect(note.headers()['content-type']).toBe('application/pdf')
   expect((await PDFDocument.load(await note.body())).getPageCount()).toBe(1)
@@ -147,6 +149,8 @@ test('取り消して依頼し直せる。電話での受領は営業が記録�
   const gone = await customerPage(browser, 390)
   await gone.page.goto(first)
   await expect(gone.page.getByRole('status')).toContainText('取り消されました')
+  await expect(gone.page.getByRole('table')).toHaveCount(0)
+  await expect(gone.page.locator('body')).not.toContainText('検証用カフェ')
   await expect(gone.page.getByRole('button', { name: '受領しました' })).toHaveCount(0)
   await gone.page.goto(`/external/receipt/${'0'.repeat(64)}`)
   await expect(gone.page.getByRole('heading', { name: 'ページが見つかりません' })).toBeVisible()

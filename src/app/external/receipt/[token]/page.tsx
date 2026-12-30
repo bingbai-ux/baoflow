@@ -13,8 +13,10 @@ export default async function ReceiptPage({ params }: { params: Promise<{ token:
   const s = r.snapshot
   return (
     <div>
-      {!s || r.status === 'missing' ? (
-        <div className="rounded-[16px] border border-[#E2E1DA] bg-white p-6"><h1 className="text-[21px] font-extrabold">ページが見つかりません</h1><p className="mt-2 text-[14px]">リンクが正しいかご確認ください。</p></div>
+      {r.status === 'cancelled' || r.status === 'expired' ? (
+        <p role="status" className={warn}>{r.status === 'cancelled' ? 'この確認依頼は取り消されました。' : 'このページは期限が切れました。'}担当者に最新のリンクをご確認ください。</p>
+      ) : !s || r.status === 'missing' ? (
+        <div className="rounded-[16px] border border-[#E2E1DA] bg-white p-6"><h1 className="text-[21px] font-extrabold">ページが見つかりません</h1><p className="mt-2 text-[14px]">担当者に最新のリンクをご確認ください。</p></div>
       ) : (
         <>
           {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -33,8 +35,6 @@ export default async function ReceiptPage({ params }: { params: Promise<{ token:
             {r.status === 'sent' && <ReceiveButton token={token} />}
             {r.status === 'received' && <div role="status" className="rounded-[16px] bg-[#D7EFFF] p-4 text-[#33566F]"><p className="text-[14px] font-bold">受領のご確認済みです。ありがとうございます。</p>
               <a href={`/external/receipt/${token}/delivery-note`} target="_blank" rel="noreferrer" className="mt-2 inline-flex min-h-[44px] items-center text-[13px] font-bold underline">納品書を開く</a></div>}
-            {r.status === 'cancelled' && <p role="status" className={warn}>この確認依頼は取り消されました。新しいメールをご確認ください。</p>}
-            {r.status === 'expired' && <p role="status" className={warn}>このページは期限が切れました。担当者へご連絡ください。</p>}
           </div>
         </>
       )}

@@ -52,6 +52,7 @@ export default async function DeliveryPage({searchParams}:{searchParams:Promise<
                 <strong className={r.status==='unknown'?'text-[var(--red)]':''}>{state}</strong>
                 <div><b>{deliverySources[r.kind]}</b>
                   <p><bdi>{[r.code,r.number].filter(Boolean).join(' ・ ')||'元の記録を要確認'}</bdi></p>
+                  {r.kind==='delivery_note' && <small>受領は記録済みです。再送前に納品書メールの受付を確認してください。</small>}
                   {(r.archived||r.inactive)&&<small>{r.archived?'保管済み案件':'取消・差し替え済みの書類'}</small>}
                 </div>
                 <div><p>送付操作　<bdi>{r.owner||'担当者未確認'}</bdi></p>

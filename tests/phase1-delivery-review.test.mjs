@@ -24,6 +24,11 @@ test('dispatch ledgers · one scoped snapshot, original references, order, pages
       create table price_offers(like customer_confirmations,round int);
       create table order_agreements(like customer_confirmations,invoice_number text);
       create table deal_receipts(like customer_confirmations,delivery_note_number text);
+      create function phase1_receipt_delivery_review()
+        returns table(receipt_id uuid,deal_id uuid,status text,created_at timestamptz,created_by uuid)
+        language sql stable as $$select id,deal_id,
+          case delivery_note_number when 'DLV-3' then 'accepted' else 'unknown' end,
+          created_at,created_by from public.deal_receipts where status='received'$$;
       create table deal_shipments(deal_id uuid,notify_status text,notified_at timestamptz);
       create table client_finance_requests(id uuid,operation text,created_at timestamptz,created_by uuid,payload jsonb,result jsonb);
       create table factory_purchase_orders(id uuid,deal_id uuid,order_no text);
@@ -96,6 +101,8 @@ test('dispatch ledgers · one scoped snapshot, original references, order, pages
       insert into price_offers values(gen_random_uuid(),'${deal}','cancelled','unknown',now(),now(),'${actor}',2);
       insert into order_agreements values(gen_random_uuid(),'${deal}','sent','unknown',now(),now(),'${actor}','INV-1');
       insert into deal_receipts values(gen_random_uuid(),'${deal}','sent','unknown',now(),now(),'${actor}','DLV-1');
+      insert into deal_receipts values(gen_random_uuid(),'${deal}','received','accepted',now(),now(),'${actor}','DLV-2'),
+        (gen_random_uuid(),'${deal}','received','accepted',now(),now(),'${actor}','DLV-3');
       insert into deal_shipments values('${deal}','unknown',now());
       insert into client_finance_requests values
         ('${retry}','reserve_document_resend',now(),'${actor}','{"packet_id":"${quote}"}','{}'),
@@ -103,10 +110,11 @@ test('dispatch ledgers · one scoped snapshot, original references, order, pages
         (gen_random_uuid(),'reserve_document_resend',now(),'${other}','{"packet_id":"${quote}"}','{}');
       set role authenticated`)
     const details=await query('unknown')
-    assert.equal(details.counts.unknown,7)
+    assert.equal(details.counts.unknown,8)
+    assert.deepEqual(details.rows.filter(r=>r.kind==='delivery_note').map(r=>r.number),['DLV-2'])
     assert.equal(details.counts.pending,3)
     assert.doesNotMatch(JSON.stringify(details),/SECRET|@example|payload|attemptId|provider|actor_id/)
-    for(const [kind,target] of Object.entries({offer:'?step=6',agreement:'?step=8',dispatch:'?step=11',receipt:'?step=12',resend:'/settlement'})){
+    for(const [kind,target] of Object.entries({offer:'?step=6',agreement:'?step=8',dispatch:'?step=11',receipt:'?step=12',delivery_note:'?step=12',resend:'/settlement'})){
       assert.equal(reviewTarget(details.rows.find(r=>r.kind===kind)),'/deals/'+deal+target)
     }
     assert.equal(details.rows.find(r=>r.kind==='offer').inactive,true)
