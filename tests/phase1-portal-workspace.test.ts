@@ -109,14 +109,13 @@ test('帳票が1001件でも古い未回答の見積を先頭にし、ページ�
   }))
   const load=async(rows:unknown[],errorAt=-1)=>{
     const calls:number[]=[]
-    const db={rpc(name:string,args:object,options:object){
+    const db={rpc(name:string,args:{p_from:number;p_size:number}){
       assert.equal(name,'phase1_customer_documents')
-      assert.deepEqual(args,{p_active_only:false})
-      assert.deepEqual(options,{count:'exact'})
-      return {order(){return this},range(start:number,end:number){
-        calls.push(start)
-        return {data:rows.slice(start,end+1),count:rows.length,error:start===errorAt?{message:'no'}:null}
-      }}
+      const start=args.p_from
+      assert.deepEqual(args,{p_active_only:false,p_from:start,p_size:200})
+      calls.push(start)
+      return {data:rows.slice(start,start+args.p_size).map(row=>({record_count:rows.length,...row as object})),
+        error:start===errorAt?{message:'no'}:null}
     }} as unknown as Page
     return {found:await documentList(db,'client'),calls}
   }
@@ -128,7 +127,7 @@ test('帳票が1001件でも古い未回答の見積を先頭にし、ページ�
   await assert.rejects(load(posted,800))
   await assert.rejects(load([...posted,posted[0]]))
   for(const patch of [{company_id:'other'},{stage:'invoice'},{stage:'history'},{document_type:'other'},
-    {total:null},{total:''},{total:'1e2'},{due:'明日'},{due:'2027-02-29'},{due:'2026-13-01'},{status:'cancelled'}]){
+    {record_count:null},{record_count:0},{record_count:2},{total:null},{total:''},{total:'1e2'},{due:'明日'},{due:'2027-02-29'},{due:'2026-13-01'},{status:'cancelled'}]){
     await assert.rejects(load([{...posted[1000],...patch}]))
   }
   const partial=await load([posted[1000],{...posted[0],stage:'hold',status:'active',number:null,total:null}])

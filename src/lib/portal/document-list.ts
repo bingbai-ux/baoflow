@@ -8,7 +8,7 @@ type Stage=keyof typeof priority
 export type DocumentPointer={id:string;deal:string;stage:Exclude<Stage,'history'>}
 type Summary={
   id:string;company_id:string;deal_id:string;document_type:'quotation'|'invoice';status:'active'|'superseded'|'cancelled'
-  created_at:string;title:string|null;number:string|null;total:string|null;due:string|null;stage:Stage
+  created_at:string;record_count:number;title:string|null;number:string|null;total:string|null;due:string|null;stage:Stage
 }
 
 export function documentPointer(value:unknown,deal:string):DocumentPointer|null{
@@ -35,11 +35,14 @@ const valid=(p:Summary,company:string)=>{
 
 export async function documentList(db:Pick<Awaited<ReturnType<typeof createClient>>,'rpc'>,company:string){
   const {rows,error}=await readPages<Summary>(async(from,to)=>{
-    const page=await db.rpc('phase1_customer_documents',{p_active_only:false},{count:'exact'})
-      .order('created_at',{ascending:false}).order('id').range(from,to)
-    return {data:Array.isArray(page.data)?page.data:null,count:page.count,error:page.error}
+    const page=await db.rpc('phase1_customer_documents',{p_active_only:false,p_from:from,p_size:to-from+1})
+    const data:Summary[]|null=Array.isArray(page.data)?page.data:null
+    const total=data?.length?data[0].record_count:0
+    const consistent=Number.isSafeInteger(total)&&total>=0&&data&&data.length<=to-from+1&&
+      data.every(row=>row.record_count===total)
+    return {data,count:consistent?total:null,error:page.error}
   })
   if(error||!rows.every(row=>valid(row,company)))throw Error('共有帳票の一覧を確認できませんでした。')
   return rows.sort((a,b)=>priority[a.stage]-priority[b.stage])
-    .map(({id,deal_id,document_type,status,title,number,total,due,stage})=>({id,deal_id,document_type,status,title,number,total,due,stage}))
+    .map(({id,document_type,status,title,number,total,due,stage})=>({id,document_type,status,title,number,total,due,stage}))
 }

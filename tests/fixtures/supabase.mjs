@@ -114,9 +114,8 @@ const server=http.createServer(async(req,res)=>{
     const profile=db.profiles[0]
     if(profile.role!=='client'||!profile.client_id)return send({message:'PORTAL_DENIED'},403)
     const rows=(db.client_document_packets||[]).filter(p=>p.company_id===profile.client_id)
-    const offset=Number(url.searchParams.get('offset')||0),limit=Number(url.searchParams.get('limit')||200)
-    res.setHeader('content-range',offset+'-'+Math.max(offset,Math.min(rows.length-1,offset+limit-1))+'/'+rows.length)
-    return send(rows.slice(offset,offset+limit))
+    const offset=input.p_from,limit=input.p_size
+    return send(rows.slice(offset,offset+limit).map(row=>({...row,record_count:rows.length})))
   }
   if(table==='phase1_customer_workspace'){
     const profile=db.profiles[0],company_id=profile.client_id

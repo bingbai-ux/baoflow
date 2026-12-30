@@ -293,5 +293,16 @@ test('顧客向け一覧は訂正・回答・着金・実価格の変更を反�
   assert.equal(mixed.filter(x=>x.stage==='history').length,4)
   assert.equal(mixed.find(x=>x.id===inv)?.stage,'settled')
   assert.ok(mixed.some(x=>x.stage==='history'&&x.total===null))
+  await actor(db,client)
+  await db.exec('set role authenticated')
+  const paged=async(offset:number,limit:number)=>(await db.query<{id:string;record_count:number}>(
+    'select * from phase1_customer_documents(false,$1,$2)',[offset,limit])).rows
+  const all=[...await paged(0,2),...await paged(2,2),...await paged(4,2)]
+  assert.deepEqual(all.map(r=>r.id),mixed.map(r=>r.id))
+  assert.ok(all.every(r=>Number(r.record_count)===mixed.length))
+  await assert.rejects(paged(-1,1),/WINDOW_INVALID/)
+  await assert.rejects(paged(0,501),/WINDOW_INVALID/)
+  await actor(db,foreign)
+  assert.deepEqual(await paged(0,2),[])
  }finally{await db.close()}
 })
