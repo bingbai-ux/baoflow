@@ -479,6 +479,13 @@ body .case-tools select {max-width:160px;border:var(--rule);color:var(--muted)}
 .work-search span {min-width:0;overflow-wrap:anywhere}
 .work-search small {display:block;font-size:12px;color:var(--muted)}
 .work-search p {text-align:center;padding:15px}
+/* Public documents use the two F&C faces. Keep internal Work hub and print typography. */
+@media screen {
+  .external-work {
+    --work-font:var(--font-manrope),var(--font-mplus),system-ui,sans-serif;
+    font-family:var(--work-font);
+  }
+}
 .external-work {max-width:780px;margin:0 auto;padding:0 20px 50px;overflow-wrap:anywhere}
 .external-work>header {font-weight:600;display:flex;align-items:center;gap:7px;padding-block:20px}
 .external-work>footer {font-size:12px;color:var(--muted);text-align:center;padding-top:24px}

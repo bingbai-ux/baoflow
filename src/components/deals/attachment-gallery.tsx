@@ -8,7 +8,7 @@
 //   "実装可否を見極めて" とあるので、軽量パスを選択。Phase 2 で必要なら
 //   サーバー側 (pdf-poppler 等) で再検討。
 
-import { useRef, useState, useTransition } from 'react'
+import { useRef, useState, useSyncExternalStore, useTransition } from 'react'
 import { filePreview } from '@/lib/process/file-preview'
 import { uploadProcessFiles } from '@/lib/process/upload'
 import { restoreStaffFile, withdrawnStaffFiles, type WithdrawnFile } from '@/lib/actions/staff-files'
@@ -47,7 +47,10 @@ const TYPE_ICON: Record<FileType, { Icon: typeof FileIcon; bg: string; fg: strin
   other: { Icon: FileIcon, bg: '#FBFAF6', fg: '#84787D', label: 'FILE' },
 }
 
+// A native details section can open before its client code has loaded.
+const subscribe = () => () => {}
 export function AttachmentGallery({ dealId, initial }: Props) {
+  const interactive = useSyncExternalStore(subscribe, () => true, () => false)
   const router = useRouter()
   const { toast } = useUi()
   const inputRef = useRef<HTMLInputElement>(null)
@@ -110,11 +113,11 @@ export function AttachmentGallery({ dealId, initial }: Props) {
         }`}
       >
         <Upload className="w-4 h-4 inline mr-1.5 align-text-bottom" />
-        <span>ファイルをドラッグ&ドロップ、または </span>
+        {interactive ? <span>ファイルをドラッグ&ドロップ、または </span> : <span role="status">添付操作を準備中… </span>}
         <button
           type="button"
           onClick={() => inputRef.current?.click()}
-          disabled={isUploading}
+          disabled={!interactive || isUploading}
           className="underline text-[#351E28] disabled:opacity-50"
         >
           {isUploading ? 'アップロード中…' : '選択'}
@@ -124,6 +127,7 @@ export function AttachmentGallery({ dealId, initial }: Props) {
         </span>
         <input
           ref={inputRef}
+          disabled={!interactive || isUploading}
           type="file"
           multiple
           className="hidden"
@@ -132,7 +136,7 @@ export function AttachmentGallery({ dealId, initial }: Props) {
       </div>
 
       {uploadError && <p role="alert" className="text-sm text-[var(--red)]">{uploadError}</p>}
-      <RestoreAttachments key={dealId+revision} dealId={dealId} />
+      {interactive && <RestoreAttachments key={dealId+revision} dealId={dealId} />}
       {initial.length === 0 ? (
         <p className="text-[11px] text-[#84787D] text-center py-4">添付ファイルはまだありません</p>
       ) : (
@@ -143,7 +147,7 @@ export function AttachmentGallery({ dealId, initial }: Props) {
               key={f.id}
               file={f}
               onDelete={(fname) => handleDelete(f.id, fname,f.version_number)}
-              isDeleting={isDeleting}
+              isDeleting={!interactive || isDeleting}
             />
           ))}
         </div>

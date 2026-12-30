@@ -107,9 +107,35 @@ test('社内添付 · 非公開、通信断、同時操作、権限失効、取�
   expect((await sales.storage.from(bucket).download(path)).data).toBeNull()
   await checked(admin.from('profiles').update({role:'sales',client_id:null}).eq('id',owner))
   expect((await access()).status()).toBe(200)
-  await show()
-  page.once('dialog',dialog=>dialog.accept())
+  // A server-rendered button must not accept Enter until its handler is available.
+  // Hold only the scripts in a fresh document and check the state before / after.
+  let release!:()=>void
+  const ready=new Promise<void>(resolve=>{ release=resolve })
+  const staticFiles='**/_next/static/**'
+  await page.route(staticFiles,async route=>{
+    if(!['127.0.0.1','localhost'].includes(new URL(route.request().url()).hostname)) return route.abort()
+    if(route.request().resourceType()==='script') await ready
+    await route.continue()
+  })
+  const remove=gallery.locator('button[title="削除"]')
+  try {
+    await page.goto(route,{waitUntil:'commit'})
+    await expect(remove).toBeDisabled()
+    await expect(add).toBeDisabled()
+  } finally {
+    release()
+    await page.waitForLoadState('load')
+    await page.unroute(staticFiles)
+  }
+  await gallery.getByText('補足メモ・参考資料',{exact:true}).press('Enter')
+  await expect(remove).toBeEnabled()
+  const prompt=page.waitForEvent('dialog').then(async dialog=>{
+    const message=dialog.message()
+    await dialog.accept()
+    return message
+  })
   await gallery.getByRole('button',{name:packet.name+' を削除'}).press('Enter')
+  expect(await prompt).toBe('「'+packet.name+'」を削除しますか?')
   await expect.poll(async()=>(await files()).length).toBe(0)
   expect((await access()).status()).toBe(404)
   expect((await manager.storage.from(bucket).download(path)).data).toBeNull()
