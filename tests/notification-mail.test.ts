@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 
-function harness(env: Record<string, string | undefined>, response: () => Promise<{error: unknown}> = async () => ({error: null})) {
+function harness(env: Record<string, string | undefined>, response: () => Promise<{error: unknown;data?: {id:string}}> = async () => ({error: null,data:{id:'synthetic-id'}})) {
   let constructors = 0
   const calls: Record<string, any>[] = []
   class Resend {
@@ -15,7 +15,7 @@ function harness(env: Record<string, string | undefined>, response: () => Promis
   const compiled = ts.transpileModule(readFileSync(new URL('../src/lib/utils/email.ts', import.meta.url), 'utf8'), {
     compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022},
   }).outputText
-  runInNewContext(compiled, {exports, process: {env}, console: {log() {}, error() {}}, require: (name: string) => {
+  runInNewContext(compiled, {exports, process: {env}, console: {log() {}, error() {}, warn() {}}, require: (name: string) => {
     assert.equal(name, 'resend')
     return {Resend}
   }})
@@ -43,7 +43,7 @@ test('notification mail uses the configured sender and exact recipient rather th
 })
 
 test('provider rejection or an uncertain network result never reports notification success', async () => {
-  for (const response of [async () => ({error: {message: 'synthetic rejection'}}), async () => {throw Error('synthetic timeout')}]) {
+  for (const response of [async () => ({error:null}), async () => ({error:null,data:{id:'   '}}), async () => ({error: {message: 'synthetic rejection'}}), async () => {throw Error('synthetic timeout')}]) {
     const h = harness(configured, response)
     assert.equal(await h.send(message), false)
     assert.equal(h.calls.length, 1)

@@ -215,6 +215,7 @@ test('draft note uses the frozen document and a plan-specific link; inconsistent
   }}
   type Preview=(plan:string,key:string)=>Promise<{preview?:{body:string};error?:string}>
   const {previewShipmentMail}=moduleUnderTest<{previewShipmentMail:Preview}>('src/lib/actions/shipment-workflow.ts',{
+    '@/lib/process/mail-transport':{submitReservedMail:()=>assert.fail('A preview cannot send mail')},
     '@/lib/supabase/server':{createClient:async()=>db},'./deal-access':{requireSalesAccess:async()=>null},
     './workflow-recovery':{},'next/cache':{},'node:crypto':{createHash},'@/lib/shipping/types':types,
     '@/lib/pdf/delivery-note':{deliveryNotePDF:async()=>Buffer.from('fixture')},

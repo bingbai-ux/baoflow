@@ -29,7 +29,7 @@ function isolated<T>(path: string, mocks: Record<string, unknown> = {}) {
     '@/components/external/agree-button': inactive, './case-step-link': inactive,
     'next/headers': inactive, './issuer-companies': inactive, '@/lib/process/talk-log': inactive,
     '@/lib/utils/email': inactive, '@/lib/pdf/price-offer': inactive, '@/lib/pdf/order-invoice': inactive,
-    '@/lib/process/reply-address': inactive,
+    '@/lib/process/reply-address': inactive, '@/lib/process/mail-transport': inactive,
     react: React, 'react/jsx-runtime': jsx, 'next/link': {default:'a'}, 'next/navigation': {useRouter:()=>({})},
     '@/components/ui/ui-store': {useUi:()=>({})}, '@/lib/process/offer-format': prices,
     '@/lib/process/invoice-format': invoices, '@/lib/deals/readiness': readiness, '@/lib/utils/format': {formatJPY},
