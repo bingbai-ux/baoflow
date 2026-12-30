@@ -24,6 +24,9 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run lint
       - run: npm run typecheck
+      - name: Verify shipment SQL separately on the same runtime
+        if: github.event_name == 'pull_request' && github.event.number == 11
+        run: node --import tsx --test tests/shipment-workflow-sql.test.ts
       - run: npm test
       - name: Build using local placeholders only
         env:
@@ -32,6 +35,27 @@ jobs:
           SUPABASE_SERVICE_ROLE_KEY: mock-only
           NEXT_TELEMETRY_DISABLED: '1'
         run: NODE_OPTIONS="--require=$PWD/scripts/perf/isolate.cjs" npm run build
+      - name: Synthetic roles and staged load on loopback only
+        if: github.event_name == 'pull_request' && github.event.number == 11
+        env:
+          NEXT_PUBLIC_SUPABASE_URL: http://127.0.0.1:4555
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: mock-local
+          SUPABASE_SERVICE_ROLE_KEY: mock-only
+          NEXT_TELEMETRY_DISABLED: '1'
+          DISTINCT_SALES: '1'
+          RENDER_LIMIT: '48'
+        run: |
+          set -eu
+          node scripts/perf/mock.mjs >"$RUNNER_TEMP/mock.log" 2>&1 &
+          mock=$!
+          node scripts/perf/serve.cjs >"$RUNNER_TEMP/local.log" 2>&1 &
+          app=$!
+          trap 'kill "$app" "$mock" 2>/dev/null || true' EXIT
+          curl -fsS --retry 12 --retry-connrefused --retry-delay 1 http://127.0.0.1:4555/stats >/dev/null
+          curl -fsS --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:3000/clients >/dev/null
+          node scripts/perf/dev.mjs
+          node scripts/perf/roles.mjs
+          node scripts/perf/load.mjs
   job-recovery:
     runs-on: ubuntu-24.04
     timeout-minutes: 6
