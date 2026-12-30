@@ -56,6 +56,8 @@ await db.exec(readFileSync(new URL('../../supabase/migrations/20261230110000_pha
 
 await db.exec(readFileSync(new URL('../../supabase/migrations/20261230112000_phase1_customer_workspace.sql',import.meta.url),'utf8'))
 
+await db.exec(readFileSync(new URL('../../supabase/migrations/20261230115000_phase1_page_actor.sql',import.meta.url),'utf8'))
+
 let counters, sessions, passwordSet, authUsed, flags, targetRole, email, releasePassword, sessionSequence=0
 function jwt(id){return [{alg:'HS256',typ:'JWT'},{sub:id,exp:4102444800,iat:1700000000,role:'authenticated',session_id:'synthetic-session-'+(++sessionSequence)},'synthetic'].map(x=>typeof x==='string'?x:Buffer.from(JSON.stringify(x)).toString('base64url')).join('.')}
 async function user(id){return (await db.query('select id,email,email_confirmed_at from auth.users where id=$1',[id])).rows[0]}
@@ -117,6 +119,9 @@ http.createServer(async(req,res)=>{
     counters.updates++;passwordSet.add(id)
    }
    const u=await user(id);send({...u,aud:'authenticated',role:'authenticated',app_metadata:{},user_metadata:{},created_at:'2026-01-01T00:00:00Z'});return
+  }
+  if(path==='/rest/v1/rpc/phase1_page_actor'){
+   send(await runAs(id,async tx=>(await tx.query('select phase1_page_actor() actor')).rows[0].actor));return
   }
   if(path==='/rest/v1/rpc/phase1_customer_workspace'){
    const rows=await runAs(id,async tx=>(await tx.query('select * from phase1_customer_workspace() order by section,ordinal,id')).rows)

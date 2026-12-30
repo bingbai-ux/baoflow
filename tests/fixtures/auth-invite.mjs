@@ -30,6 +30,10 @@ http.createServer(async (req, res) => {
     }
     send(user); return
   }
+  if (path === '/rest/v1/rpc/phase1_page_actor') {
+    if(req.headers.authorization!=='Bearer '+token){send({msg:'Missing synthetic actor'},401);return}
+    send({id,role:'client',label:null,factoryId:null});return
+  }
   if (path === '/rest/v1/rpc/phase1_customer_workspace') {
     res.setHeader('content-range','0-0/1')
     send([{id:'account',section:'account',ordinal:0,company_id:null,payload:{id,label:'Synthetic invite user',company:null}}]);return
