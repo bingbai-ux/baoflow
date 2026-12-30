@@ -1,9 +1,10 @@
 'use client'
 
-import { FreightPanel } from '@/components/freight/panel'
+import dynamic from 'next/dynamic'
+import type { ReactNode } from 'react'
+
 import { supplyState, supplySummary } from '@/lib/process/supply-terms'
 import { quoteContext } from '@/lib/process/offer-format'
-import {CaseChat} from '@/components/chat/case-chat'
 
 // 9工程のうち、記録から分かった「今やる作業」を開く。
 // 旧URLの13ステップは表示の切り替えにだけ使い、閲覧で保存済みの工程は変更しない。
@@ -23,19 +24,10 @@ import { StageHeader } from '@/components/process/stage-header'
 import { STAGE_STEPS, stageOfStep, stageLabel } from '@/lib/process/stages'
 import { InlineCell } from '@/components/deals/inline-cell'
 import {
-  QuoteTable,
-  VariantQuoteTable,
   type BuilderQuote,
   type DealHead,
   type VariantHead,
 } from '@/components/deals/quote-builder'
-import { PendingRfqAnswers } from '@/components/deals/pending-rfq-answers'
-import { RfqCreateModal } from '@/components/deals/rfq-create-modal'
-import { RfqHistory } from '@/components/deals/rfq-history'
-import { DocumentModal } from '@/components/documents/document-modal'
-import { AttachmentGallery } from '@/components/deals/attachment-gallery'
-import { DealCommunicationTab } from '@/components/deals/deal-communication-tab'
-import { RepeatDealButton } from '@/components/deals/repeat-deal-button'
 import {
   updateDealField,
   updateProductField,
@@ -47,7 +39,6 @@ import { createQuote } from '@/lib/actions/quotes'
 import { createFactoryOrder, createInboundForFactoryOrder, type FactoryOrderRow } from '@/lib/actions/factory-orders'
 import { WorkLog } from '@/components/operations/work-log-trigger'
 import { HandoffPanel } from '@/components/handoffs/handoff-panel'
-import { OrderRelease } from '@/components/process/order-release'
 import { orderWork,type OrderFact } from '@/lib/process/order-work'
 import type {HandoffSummary} from '@/lib/handoffs/types'
 import {workspaceAgenda, workspaceOutlook} from '@/lib/handoffs/workspace'
@@ -60,18 +51,12 @@ import { WorkDetails, TaskChecklist } from '@/components/process/task-checklist'
 import { CustomerConfirmPanel } from '@/components/process/customer-confirm-panel'
 import { PriceOfferPanel } from '@/components/process/price-offer-panel'
 import type { FactoryExtras, OfferRow } from '@/lib/actions/price-offer'
-import { InvoicePanel } from '@/components/process/invoice-panel'
 import type { AgreementRow } from '@/lib/actions/order-agreement'
 import type { IssuerChoice } from '@/lib/actions/issuer-companies'
-import { IntakePanel } from '@/components/process/intake-panel'
 import type { DealIntake } from '@/lib/actions/deal-intake'
-import { ProductionPanel } from '@/components/process/production-panel'
 import type { DealProduction } from '@/lib/actions/deal-production'
-import { ShippingPanel } from '@/components/process/shipping-panel'
 import type { DealShipment } from '@/lib/actions/deal-shipment'
-import { ReceiptPanel } from '@/components/process/receipt-panel'
 import type { ReceiptRow } from '@/lib/actions/deal-receipt'
-import { TalkPanel } from '@/components/process/talk-panel'
 import type { TalkContext } from '@/lib/actions/deal-talk'
 import type { ConfirmationState } from '@/lib/actions/customer-confirmation'
 import type { OptionItem } from '@/lib/actions/product-master'
@@ -90,6 +75,38 @@ import {
 } from '@/lib/types'
 import type { DesignFileRow } from '@/lib/actions/designs'
 import type { ProductRow } from '@/components/deals/deals-nested-table'
+
+// The first action should not download all the later production and
+// settlement steps, PDF tools or two contact editors.
+function LoadingStep() {
+  return <p className="ux-callout" role="status" data-case-loading>操作を読み込んでいます…</p>
+}
+const FreightPanel = dynamic(() => import('@/components/freight/panel').then(m => m.FreightPanel), { loading: LoadingStep })
+const CaseChat = dynamic(() => import('@/components/chat/case-chat').then(m => m.CaseChat), { loading: LoadingStep })
+const PendingRfqAnswers = dynamic(() => import('@/components/deals/pending-rfq-answers').then(m => m.PendingRfqAnswers), { loading: LoadingStep })
+const RfqCreateModal = dynamic(() => import('@/components/deals/rfq-create-modal').then(m => m.RfqCreateModal), { loading: LoadingStep })
+const RfqHistory = dynamic(() => import('@/components/deals/rfq-history').then(m => m.RfqHistory), { loading: LoadingStep })
+const DocumentModal = dynamic(() => import('@/components/documents/document-modal').then(m => m.DocumentModal), { loading: LoadingStep })
+const AttachmentGallery = dynamic(() => import('@/components/deals/attachment-gallery').then(m => m.AttachmentGallery), { loading: LoadingStep })
+const RepeatDealButton = dynamic(() => import('@/components/deals/repeat-deal-button').then(m => m.RepeatDealButton), { loading: LoadingStep })
+const OrderRelease = dynamic(() => import('@/components/process/order-release').then(m => m.OrderRelease), { loading: LoadingStep })
+const InvoicePanel = dynamic(() => import('@/components/process/invoice-panel').then(m => m.InvoicePanel), { loading: LoadingStep })
+const IntakePanel = dynamic(() => import('@/components/process/intake-panel').then(m => m.IntakePanel), { loading: LoadingStep })
+const ProductionPanel = dynamic(() => import('@/components/process/production-panel').then(m => m.ProductionPanel), { loading: LoadingStep })
+const ShippingPanel = dynamic(() => import('@/components/process/shipping-panel').then(m => m.ShippingPanel), { loading: LoadingStep })
+const ReceiptPanel = dynamic(() => import('@/components/process/receipt-panel').then(m => m.ReceiptPanel), { loading: LoadingStep })
+const TalkPanel = dynamic(() => import('@/components/process/talk-panel').then(m => m.TalkPanel), { loading: LoadingStep })
+const QuoteTable = dynamic(() => import('@/components/deals/quote-builder').then(m => m.QuoteTable), { loading: LoadingStep })
+const VariantQuoteTable = dynamic(() => import('@/components/deals/quote-builder').then(m => m.VariantQuoteTable), { loading: LoadingStep })
+
+// Retain drafts when closing or switching tabs. Reading a case never opens
+// either editor. The visibility prop separately guards chat read receipts.
+function ContactEditor({active,children}:{active:boolean;children:ReactNode}) {
+  const [visited,setVisited]=useState(false)
+  useEffect(()=>{ if(active)setVisited(true) },[active])
+  return active||visited ? children : null
+}
+
 
 // ---------------------------------------------------------------------------
 // 型
@@ -709,10 +726,14 @@ export function DealFlow({
           <button type="button" aria-label="トークを閉じる" className="close-talk" onClick={() => {setContactsOpen(false); chatButton.current?.focus()}}><X size={17}/></button>
         </div>
         <div hidden={contactChannel !== 'record'}>
-          <TalkPanel key={deal.id} dealId={deal.id} talks={communications} context={talkContext} />
+          <ContactEditor key={deal.id} active={contactsOpen && contactChannel === 'record'}>
+            <TalkPanel key={deal.id} dealId={deal.id} talks={communications} context={talkContext} />
+          </ContactEditor>
         </div>
         <div hidden={contactChannel !== 'chat'}>
-          <CaseChat key={deal.id} dealId={deal.id} visible={contactsOpen && contactChannel === 'chat'} />
+          <ContactEditor key={deal.id} active={contactsOpen && contactChannel === 'chat'}>
+            <CaseChat key={deal.id} dealId={deal.id} visible={contactsOpen && contactChannel === 'chat'} />
+          </ContactEditor>
         </div>
       </aside>
       </div>

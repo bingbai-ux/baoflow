@@ -95,7 +95,8 @@ async function benchmark({page,cohort,events,round,report,full}){
     await page.evaluate(()=>performance.clearResourceTimings())
     const beforeAction=performance.now()
     await item.press('Enter')
-    await page.waitForFunction(()=>document.querySelector('#case-step-work')?.getBoundingClientRect().height>0)
+    await page.waitForFunction(()=>document.querySelector('#case-step-work')?.getBoundingClientRect().height>0&&
+      !document.querySelector('#case-step-work [data-case-loading]'))
     assert.equal(new URL(page.url()).pathname,new URL(action,origin).pathname)
     await frame(page)
     byKind.actions.detail=performance.now()-beforeAction
