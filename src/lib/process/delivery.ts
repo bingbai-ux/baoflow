@@ -22,6 +22,7 @@ export interface DeliveryFacts {
   inspectionRequired?: boolean
   arrivedOn?: string | null
   arrived?: boolean
+  receiptConfirmed?: boolean
   shipped?: boolean
   complete?: boolean
 }

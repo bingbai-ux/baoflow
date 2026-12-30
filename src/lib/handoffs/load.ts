@@ -25,7 +25,7 @@ function validSignal(item: unknown): item is ShippingSignal {
 }
 
 function hasStaffFields(s: HandoffSummary) {
-  return 'dependentCount' in s || 'criteria' in s || 'criteriaClient' in s || s.next || s.openCount || 'signals' in s || 'signalCount' in s || 'shippingUpdatedAt' in s || 'dateIssue' in s
+  return 'awaitingPlan' in s || 'dependentCount' in s || 'criteria' in s || 'criteriaClient' in s || s.next || s.openCount || 'signals' in s || 'signalCount' in s || 'shippingUpdatedAt' in s || 'dateIssue' in s
 }
 
 function isSummary(value: unknown): value is HandoffSummary {
@@ -41,6 +41,7 @@ function isSummary(value: unknown): value is HandoffSummary {
         (c.reserveDays !== null && (!isCount(c.reserveDays) || c.reserveDays>9999)) ||
         (c.exposureYen !== null && (!isCount(c.exposureYen) || c.exposureYen>999999999999999))) return false
   }
+  if (s.awaitingPlan !== undefined && (s.awaitingPlan!==true || s.actualOn)) return false
   if (s.dateIssue!==undefined && !['stale','expired','declined'].includes(s.dateIssue)) return false
   if (s.shippingUpdatedAt!=null && !instant(s.shippingUpdatedAt)) return false
   if ('signals' in s || 'signalCount' in s) {

@@ -153,7 +153,8 @@ begin
     where p.deal_id=p_deal and p.client_id=p_client
     group by p.id
   ), per_order as (
-    select o.id,count(p.id) as plans,count(p.id) filter (where p.received=p.quantity) as accepted,
+    select o.id,(o.snapshot->>'spec_revision' is not null and count(p.id)=0) as awaiting_plan,
+      count(p.id) as plans,count(p.id) filter (where p.received=p.quantity) as accepted,
       bool_or(p.received>0) as started,
       sum(p.quantity)=o.quantity and bool_and(coalesce(p.received=p.quantity,false)) as complete,
       max(p.arrived) as arrived
@@ -165,7 +166,8 @@ begin
     'planCount',coalesce(sum(plans),0),'receivedCount',coalesce(sum(accepted),0),
     'partial',coalesce(bool_or(started),false) and not coalesce(bool_and(coalesce(complete,false)),false),
     'actualOn',case when bool_and(coalesce(complete,false)) then max(arrived) end
-  ) into result from per_order;
+  ) || case when bool_or(awaiting_plan) then jsonb_build_object('awaitingPlan',true) else '{}'::jsonb end
+    into result from per_order;
   return result;
 end $$;
 
@@ -387,6 +389,7 @@ begin
     where deal_id=d.id and client_id=d.client_id and kind='accept' order by seq desc limit 1;
 
   arrival:=bao_handoffs.arrival(d.id,d.client_id);
+  if not p_staff then arrival:=arrival-'awaitingPlan'; end if;
   completed:=arrival->>'actualOn' is not null;
   pending:=not completed and recent.kind='propose' and recent.next_at>now() and d.archived_at is null;
   risk:=not completed and (

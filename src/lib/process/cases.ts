@@ -143,7 +143,7 @@ function caseRow(row: RawCase, hold?: ReturnType<typeof financeNextAction>, matr
       dueOn: deal_productions?.due_on, transitDays: deal_productions?.transit_days,
       shipped: facts.shipped || deal.simple_status === 'shipped', shippedOn:deal_shipments?.shipped_on,
       inspectionDays:deal_shipments?.inspection_days, inspectionRequired:deal_products.some(p=>p.food_inspection_required),
-      arrived:!!facts.receipt, arrivedOn:facts.receipt?.arrived_on, complete:done,
+      arrived:!!facts.receipt, receiptConfirmed:facts.receipt?.status==='received', arrivedOn:facts.receipt?.arrived_on, complete:done,
     },
   }
 }

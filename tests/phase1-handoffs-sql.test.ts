@@ -354,11 +354,14 @@ test('handoffs SQL · authorization, immutable versions, obligations, per-plan e
       assert.equal(before.actualOn,day(-1))
       assert.equal(before.partial,false)
       assert.equal(before.planCount,0)
-      await setup(`update public.factory_purchase_orders set status='ordered' where id='${order}'`)
+      await setup(`update public.factory_purchase_orders set status='ordered',snapshot='{"spec_revision":"verified"}' where id='${order}'`)
+      await actor(staff)
+      assert.equal((await summaries([legacy]))[legacy].awaitingPlan,true)
       await actor(customer)
       const after=(await customerDates([legacy]))[legacy]
       assert.equal(after.actualOn,null)
       assert.equal(after.receivedCount,0)
+      assert.ok(!('awaitingPlan' in after))
       assert.equal(after.partial,false)
     })
     await t.test('an unscoped legacy receipt date is not exposed to a replacement company',async()=>{

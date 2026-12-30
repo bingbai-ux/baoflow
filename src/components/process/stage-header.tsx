@@ -1,5 +1,7 @@
 'use client'
 
+import { compareDay } from '@/lib/handoffs/domain'
+
 // 再設計 工程1: 案件画面の9工程バー・残り日数・工程の手動変更。
 // 進み具合の表示はこの1本だけ（従来の13ステップの帯は、このバーに統合した）。
 
@@ -13,8 +15,8 @@ import { WorkDialog } from '@/components/ui/work-dialog'
 import { dateText, deliveryOutlook, shipBy, type DeliveryFacts, type DeliveryOutlook } from '@/lib/process/delivery'
 import { useUi } from '@/components/ui/ui-store'
 
-export function StageHeader({ dealId, stage, dueDate, today, outlook, agreedOn, etaFrom, complete, delivery, archived, selected, onSelect, minStage = 1, children }: {
-  agreedOn?:string|null; etaFrom?:string|null
+export function StageHeader({ dealId, stage, dueDate, today, outlook, agreedOn, confirmedArrival, etaFrom, complete, delivery, archived, selected, onSelect, minStage = 1, children }: {
+  agreedOn?:string|null; confirmedArrival?:boolean; etaFrom?:string|null
   dealId: string; stage: number; dueDate: string | null; today: string; outlook: DeliveryOutlook; delivery: DeliveryFacts; complete?: boolean; archived?: boolean
   /** いま作業欄に表示している工程（1〜9）と、その切り替え */
   selected: number; onSelect: (stage: number) => boolean
@@ -81,7 +83,7 @@ export function StageHeader({ dealId, stage, dueDate, today, outlook, agreedOn, 
           <span className="stage-due">
             {agreedOn ? <><span>合意納期</span><time dateTime={agreedOn}>{dateText(agreedOn)}</time></>
               :dueDate && <><span>希望納期</span><time dateTime={dueDate}>{dateText(dueDate)}</time></>}
-            {outlook.kind==='actual'&&!complete ? <strong>受領済み</strong> : <DaysLeftBadge value={left}/>}
+            {outlook.kind==='actual'&&!complete ? <strong>{confirmedArrival?'受領済み':'受領確認中'}</strong> : <DaysLeftBadge value={left}/>}
           </span>
           <span className="sr-only">日付の根拠{canPlan && 'と試算'}</span>
           <ChevronDown size={15} aria-hidden="true" />
@@ -90,7 +92,7 @@ export function StageHeader({ dealId, stage, dueDate, today, outlook, agreedOn, 
             <p>{outlook.basis}</p>
             {agreedOn&&dueDate&&<p>希望納期　{dateText(dueDate)} ・ 合意納期　{dateText(agreedOn)}</p>}
             {trial}
-            {estimating && <DeliveryTrial desired={dueDate} today={today} plan={delivery} close={() => setEstimating(false)} />}
+            {estimating && <DeliveryTrial desired={agreedOn || dueDate} agreement={!!agreedOn} today={today} plan={delivery} close={() => setEstimating(false)} />}
           </div>
         </div>
       </div>
@@ -119,9 +121,11 @@ export function StageHeader({ dealId, stage, dueDate, today, outlook, agreedOn, 
 }
 
 /** 工場の予定が決まる前の仮計算。実際の製造・出荷記録と切り離し、一切保存しない。 */
-function DeliveryTrial({ desired, today, plan, close }: {
+function DeliveryTrial({ desired, agreement, today, plan, close }: {
+  agreement: boolean
   desired: string | null; today: string; plan: DeliveryFacts; close: () => void
 }) {
+  const targetLabel=agreement?'合意納期':'希望納期'
   const inspectionRequired = !!plan.inspectionRequired
   const [ship, setShip] = useState(plan.dueOn && plan.dueOn >= today ? plan.dueOn : '')
   const [travel, setTravel] = useState(String(plan.transitDays ?? ''))
@@ -141,10 +145,10 @@ function DeliveryTrial({ desired, today, plan, close }: {
       <div role="status" aria-live="polite" className="trial-result">
         {estimate?.date ? <>
           <p>試算した到着日　<strong>{dateText(estimate.date)}</strong></p>
-          <p>{desired ? `希望納期 ${dateText(desired)} ・ ${estimate.comparison}` : '希望納期は未設定です。'}</p>
+          <p>{desired ? `${targetLabel} ${dateText(desired)} ・ ${agreement?compareDay(estimate.date,desired,'合意日'):estimate.comparison}` : '希望納期は未設定です。'}</p>
         </> : ship && ship < today ? '工場を出る日は今日以降で指定してください。'
           : '日付と日数をすべて入力してください。日数は0〜365の整数です。'}
-        {latest && <p>希望納期から逆算した出荷の目安　<strong>{dateText(latest)}</strong> まで{latest < today && '（経過しています）'}</p>}
+        {latest && <p>{targetLabel}から逆算した出荷の目安　<strong>{dateText(latest)}</strong> まで{latest < today && '（経過しています）'}</p>}
       </div>
       <div className="ux-actions"><button type="button" className="ux-secondary" onClick={close}>案件に戻る</button></div>
     </div>

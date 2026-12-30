@@ -279,7 +279,8 @@ export function DealFlow({
   const {focus,signal,primary,reviewReceipts,complete}=workspaceAgenda(handoff,asOf,!!financeHold,received)
   const followUp=archived?null:focus?{...work,label:focus.action,party:focus.party,reason:focus.reason}
     :primary?{...work,label:primary.action,party:primary.party,reason:'回答期限　'+japanTime(primary.dueAt)}
-    :reviewReceipts?{...work,label:'残りの便の受領を確認',party:'us' as const,reason:'まだ受領を確認できていない便があります。'}:null
+    :reviewReceipts?{...work,label:handoff?.awaitingPlan?'残りの出荷予定を確認':'残りの便の受領を確認',party:'us' as const,
+      reason:handoff?.awaitingPlan?'配送計画がない発注があります。':'まだ受領を確認できていない便があります。'}:null
   const action = followUp || financeHold || work
   const party = followUp?.party || (financeHold ? 'us' : work.party)
   const currentIdx = action.step - 1
@@ -296,7 +297,7 @@ export function DealFlow({
     dueOn: production.dueOn, transitDays: production.transitDays,
     shipped: facts.shipped || deal.simple_status === 'shipped', shippedOn: shipment.shippedOn,
     inspectionDays: shipment.inspectionDays, inspectionRequired: products.some(p => (p as {food_inspection_required?:boolean}).food_inspection_required),
-    arrived: !!facts.receipt, arrivedOn: facts.receipt?.arrivedOn, complete:received,
+    arrived: !!facts.receipt, receiptConfirmed:facts.receipt?.status==='received', arrivedOn: facts.receipt?.arrivedOn, complete:received,
   }
   const outlook = workspaceOutlook({delivery,desired_delivery_date:dueDate},handoff,today,asOf)
   const etaFrom=outlook.kind!=='actual'&&outlook.date===handoff?.etaOn ? handoff?.etaFrom : null
@@ -652,7 +653,7 @@ export function DealFlow({
         <div className="deal-identity">{title}</div>
         <div id="case-info" hidden={!infoOpen}>{caseInfo}</div>
       </header>
-      <StageHeader delivery={delivery} etaFrom={etaFrom} agreedOn={handoff?.agreedOn}
+      <StageHeader delivery={delivery} confirmedArrival={!!handoff?.actualOn || !!delivery.receiptConfirmed} etaFrom={etaFrom} agreedOn={handoff?.agreedOn}
         complete={complete} dealId={deal.id} stage={shownStage} dueDate={dueDate} today={today} outlook={outlook}
         archived={archived} selected={selStage} onSelect={viewStage} minStage={derivedStage}>
         {close => pills(selStage).length > 1 &&

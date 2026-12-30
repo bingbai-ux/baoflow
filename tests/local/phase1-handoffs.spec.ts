@@ -343,6 +343,23 @@ test('handoffs · date version, identity, partial retry, parallel work and custo
   expect(JSON.stringify(await customerView())).not.toMatch(/100個|BAOの電話|INTERNAL|カートンに表示/)
   await staffPanel.getByText('カートンに表示する個数を確認する',{exact:false}).first().scrollIntoViewIfNeeded()
   await page.screenshot({path:testInfo.outputPath('confirmed-transfer.png'),animations:'disabled'})
+  // The customer accepted a new date. The original requested date stays visible
+  // but must no longer place the case in the overdue queue.
+  const promised=uuid(),unagreed=uuid(),prefix='CAL-'+promised.slice(0,7)
+  await checked(admin.from('deals').insert([promised,unagreed].map((id,index)=>({
+    id,deal_code:prefix+'-'+index,deal_name:index?'希望日を超過':'合意日を優先',
+    client_id:company,sales_user_id:ownerId,desired_delivery_date:day(-1),waiting_on:'us',
+  }))))
+  const proposing=uuid()
+  await checked(apply(sales,{...proposal,dateId:null,day:day(5),nextAt:after(1)},proposing,promised))
+  await checked(apply(customer,{...decision,dateId:proposing,day:day(5)},uuid(),promised))
+  await page.goto('/?scope=late&q='+prefix)
+  await expect(matrix.locator('#case-'+unagreed)).toHaveText(/希望日を超過/)
+  await expect(matrix.locator('#case-'+promised)).toHaveCount(0)
+  await page.goto('/?scope=soon&q='+prefix)
+  await expect(matrix.locator('#case-'+promised)).toHaveText(/合意日を優先/)
+  await expect(matrix.locator('#case-'+unagreed)).toHaveCount(0)
+  await expect(matrix.locator('[data-col=desired]').last()).toContainText('合意 '+day(5).slice(5).replace('-','/'))
   // Stale tabs must not write old terms to another customer even if the new one has no saved terms.
   await checked(admin.from('deals').update({client_id:company}).eq('id',other))
   await checked(apply(sales,terms,uuid(),other))

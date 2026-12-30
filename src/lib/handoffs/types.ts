@@ -50,6 +50,7 @@ export interface HandoffSummary {
   receivedCount: number
   partial: boolean
   // Staff only. A list receives the first item and the full count.
+  awaitingPlan?: boolean
   dependentCount?: number
   criteria?: PriorityCriteria & { id: string; at: string; evidence?: string }
   criteriaClient?: string | null

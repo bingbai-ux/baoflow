@@ -3,7 +3,7 @@
 import Link from 'next/link'
 import { WorkspacePending } from '@/components/shell/workspace-loading'
 import { useSearchParams, useRouter } from 'next/navigation'
-import { Fragment, useEffect, useState, useTransition, type CSSProperties, type ReactNode } from 'react'
+import { Fragment, useEffect, useMemo, useState, useTransition, type CSSProperties, type ReactNode } from 'react'
 import { Truck, Warehouse, ArrowUpRight, CheckCheck, CircleAlert, Clock3, Inbox, Layers, PanelRight, Plus, Search, SlidersHorizontal, UserRoundCheck } from 'lucide-react'
 import { formatJPY, formatDate } from '@/lib/utils/format'
 import { dateText } from '@/lib/process/delivery'
@@ -13,7 +13,7 @@ import { shippingPath, signalEvidence } from '@/lib/handoffs/signals'
 import { caseView, columnLabels, compactTime, homeColumns, compareCases, readColumns, type CaseView, type Column } from '@/lib/handoffs/workspace'
 import { CaseColumns } from '@/components/handoffs/case-columns'
 import { PARTY } from '@/lib/process/work'
-import { daysLeft, PROCESS_STAGES, stageLabel } from '@/lib/process/stages'
+import { PROCESS_STAGES, stageLabel } from '@/lib/process/stages'
 import type { CaseListRow } from '@/lib/process/cases'
 import { WorkDialog } from '@/components/ui/work-dialog'
 import { ArchiveDealModal } from './archive-deal-modal'
@@ -27,7 +27,7 @@ const scopes = [
 ] as const
 type Scope = typeof scopes[number][0]
 const shortNames = { approval:'承認・金額',unknown:'見込み未定',waiting:'相手待ち',unassigned:'担当未定',active:'進行中',todo:'自分',late:'超過',soon:'7日以内',done:'完了',all:'すべて',client:'顧客待ち',factory:'工場待ち',carrier:'配送',warehouse:'倉庫',risk:'日程要確認' }
-const sorts = [['priority','優先順位','重要な懸念や期限を優先。同じ緊急度では納期の余裕、追加費用、後続の作業数、契約の順'], ['due','納期順','希望日が近い順'],
+const sorts = [['priority','優先順位','重要な懸念や期限を優先。同じ緊急度では納期の余裕、追加費用、後続の作業数、契約の順'], ['target','納期順','合意した納期を優先し、合意前は希望日で並べます'], ['due','希望納期順','希望日が近い順'],
   ['reply','回答期限順','回答期限が近い順'],['eta','到着順','到着日または見込みが近い順'],
   ['stage','工程順','工程番号順'], ['updated','更新順','更新が新しい順']]
 const sortKeys: Partial<Record<Column,string>> = { stage:'stage', reply:'reply', desired:'due', eta:'eta', updated:'updated' }
@@ -45,7 +45,7 @@ export function CaseList({ rows, handoffs, handoffError, asOf, selfId, today, ho
   const q = params.get('q') || '', client = params.get('client') || '', status = params.get('status') || ''
   const stage = Number(params.get('stage')) || 0
   const scope = scopes.find(s => s[0] === params.get('scope'))?.[0] ?? (status === 'delivered' ? 'done' : status ? 'all' : 'active')
-  const sort = sorts.find(s => s[0] === params.get('sort'))?.[0] ?? (home ? 'priority' : 'due')
+  const sort = sorts.find(s => s[0] === params.get('sort'))?.[0] ?? (home ? 'priority' : 'target')
   const grouped = params.get('group') === 'client' || (!home && !params.has('group'))
   const columns = home && !params.has('cols') ? homeColumns : readColumns(params.get('cols'))
   const [toolsOpen,setToolsOpen] = useState(false)
@@ -93,20 +93,25 @@ export function CaseList({ rows, handoffs, handoffError, asOf, selfId, today, ho
       case 'unknown': return r.uncertain
       case 'unassigned': return r.missingOwner
       case 'waiting': return r.party !== 'us' && r.party !== 'none'
-      case 'late': return daysLeft(r.desired_delivery_date,today).tone === 'over'
-      case 'soon': return daysLeft(r.desired_delivery_date,today).tone === 'soon'
+      case 'late': return r.deadline.tone === 'over'
+      case 'soon': return r.deadline.tone === 'soon'
       default: return r.party === key
     }
   }
-  const clients = [...new Set(rows.map(r => r.client_name_text).filter((v): v is string => !!v))].sort((a, b) => a.localeCompare(b, 'ja'))
+  const clients = useMemo(()=>[...new Set(rows.map(r => r.client_name_text).filter((v): v is string => !!v))]
+    .sort((a,b)=>a.localeCompare(b,'ja')),[rows])
+  // Bind only this render's access-checked data to its projection. Never
+  // retain it across actors, refreshed records or different clocks.
+  const cases = useMemo(()=>rows.map(r => caseView(r,handoffs[r.id],selfId,today,asOf)),
+    [rows,handoffs,selfId,today,asOf])
   const needle = q.toLocaleLowerCase()
-  const base = rows.filter(r => {
+  const base = cases.filter(r => {
     if (status && r.simple_status !== status || stage && r.stage !== stage) return false
     if (client === '__none__' ? !!r.client_name_text : client && r.client_name_text !== client) return false
     return !q || [r.deal_name,r.deal_code,r.client_name_text,r.brand_text,r.owner,handoffs[r.id]?.next?.owner,
       handoffs[r.id]?.next?.action,handoffs[r.id]?.signals?.[0]?.reference,handoffs[r.id]?.signals?.[0]?.owner,
       handoffs[r.id]?.signals?.[0]?.orderNo].some(v => v?.toLocaleLowerCase().includes(needle))
-  }).map(r => caseView(r,handoffs[r.id],selfId,today,asOf))
+  })
   const filtered = base.filter(r => matches(r, scope)).sort((a,b) => reverse ? compareCases(b,a,sort) : compareCases(a,b,sort))
   // Group by immutable customer ID, never by a possibly identical display name.
   // Preserve priority/due ordering within each group, and the first occurrence across groups.
@@ -143,7 +148,7 @@ export function CaseList({ rows, handoffs, handoffError, asOf, selfId, today, ho
     .map(([key,label,Icon]) => ({ key, label, Icon, count:base.filter(r => matches(r,key)).length }))
     .filter(view => tabs.includes(view.key) || scope === view.key || view.count > 0)
   const secondary = home && !tabs.includes(scope)
-  const filters = [client,stage,status,secondary,sort!=='priority',grouped].filter(Boolean).length
+  const filters = [client,stage,status,secondary,sort!==(home?'priority':'target'),grouped!==!home].filter(Boolean).length
   function filtersFor(extra:boolean) {
     return views.filter(({key})=>extra ? !tabs.includes(key) : !home || tabs.includes(key))
       .map(({key,label,Icon,count}) => <button key={key} data-scope={key} type="button" disabled={controlsBusy}
@@ -201,15 +206,17 @@ export function CaseList({ rows, handoffs, handoffError, asOf, selfId, today, ho
         </Link>
       }
       case 'desired': {
-        if (home && !columns.includes('agreement') && facts?.agreedOn) return <div>
-          <span>合意 {dateText(facts.agreedOn).slice(5)}</span>
-          {r.desired_delivery_date && <small>希望 {dateText(r.desired_delivery_date).slice(5)}</small>}
-        </div>
-        const left = daysLeft(r.desired_delivery_date,today,r.complete)
-        return <div data-tone={left.tone}><span>{left.text}</span>
+        if (facts?.agreedOn) return home && !columns.includes('agreement')
+          ? <div data-tone={r.deadline.tone} title={'合意納期 '+dateText(facts.agreedOn)}>
+              <span>合意 {dateText(facts.agreedOn).slice(5)}</span>
+              {r.deadline.tone!=='done' && <small>{r.deadline.text}</small>}
+            </div>
+          : <span title={r.desired_delivery_date ? dateText(r.desired_delivery_date) : undefined}>
+              {r.desired_delivery_date ? dateText(r.desired_delivery_date).slice(5) : '未設定'}</span>
+        return <div data-tone={r.deadline.tone}><span>{r.deadline.tone==='done' && !r.complete ? '到着記録あり' : r.deadline.text}</span>
           {r.desired_delivery_date && <small>希望 {dateText(r.desired_delivery_date).slice(5)}</small>}</div>
       }
-      case 'agreement': return <span title={facts?.agreedOn ? '最新の合意日 '+dateText(facts.agreedOn) : undefined}>
+      case 'agreement': return <span data-tone={facts?.agreedOn ? r.deadline.tone : undefined} title={facts?.agreedOn ? '最新の合意日 '+dateText(facts.agreedOn) : undefined}>
         {facts?.agreedOn ? dateText(facts.agreedOn).slice(5) : facts ? '未合意' : '未取得'}
         {facts?.originalOn && <small title={dateText(facts.originalOn)}>当初 {dateText(facts.originalOn).slice(5)}</small>}
         {facts?.proposedOn && <small>再調整中</small>}
@@ -283,11 +290,13 @@ export function CaseList({ rows, handoffs, handoffError, asOf, selfId, today, ho
       <div role="row" className="case-matrix-row case-matrix-head">
         <span role="columnheader" data-col="case">案件・取引先</span>
         {columns.map(key=>{
-          const sortKey=sortKeys[key], selected=sort===sortKey
+          const combined=home && key==='desired' && !columns.includes('agreement')
+          const sortKey=combined?'target':sortKeys[key], selected=sort===sortKey
+          const heading=combined?'納期':columnLabels[key]
           const descending = (sort==='updated') !== reverse
           return <span key={key} data-col={key} role="columnheader" aria-sort={selected ? (descending?'descending':'ascending') : undefined}>
             {sortKey ? <button disabled={controlsBusy} type="button" onClick={()=>update({sort:sortKey,dir:selected&&!reverse?'reverse':''})}
-              title={columnLabels[key]+'で並べ替え'}>{home && key==='desired' && !columns.includes('agreement')?'納期':columnLabels[key]}{selected && <span aria-hidden>{descending?' ↓':' ↑'}</span>}</button>
+              title={heading+'で並べ替え'}>{heading}{selected && <span aria-hidden>{descending?' ↓':' ↑'}</span>}</button>
               : columnLabels[key]}
           </span>
         })}

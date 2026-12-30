@@ -1,6 +1,7 @@
 import type { CaseListRow } from '../process/cases'
 import { dateText, deliveryOutlook, diffDays, needsScheduleReview, type DeliveryOutlook, type DeliveryFacts } from '../process/delivery'
 import { PARTY } from '../process/work'
+import { daysLeft } from '../process/stages'
 import { arrivalMessage, compareDay, japanTime } from './domain'
 import type { HandoffSummary } from './types'
 import { compareImpact, schedulePriority, spareLabel, tradeoffs } from './priority'
@@ -40,18 +41,20 @@ export function compactTime(time: string | null, today: string) {
 }
 
 export function workspaceOutlook(r: {delivery:DeliveryFacts;desired_delivery_date:string|null}, s: HandoffSummary | undefined, today: string, asOf: number): DeliveryOutlook {
-  const previous = deliveryOutlook(r.delivery,r.desired_delivery_date,today)
-  if (!s) return previous
-  if (!s.actualOn && !s.planCount && previous.kind === 'actual') return previous
+  const reference = s?.agreedOn || r.desired_delivery_date
+  const legacy = deliveryOutlook(r.delivery,reference,today)
+  if (!s) return legacy
+  const previous = s.agreedOn && legacy.date && legacy.kind !== 'stale'
+    ? { ...legacy, comparison:compareDay(legacy.date,s.agreedOn,'合意日') } : legacy
+  if (!s.actualOn && !s.planCount && !s.awaitingPlan && previous.kind === 'actual' && !r.delivery.receiptConfirmed) return previous
   if (!s.actualOn && !s.etaOn) {
     // A dated legacy shipment is not an estimate for a different outstanding leg.
-    if (!s.planCount) return previous
+    if (!s.planCount && !s.awaitingPlan && previous.kind !== 'actual') return previous
     return { source:'shipment',kind:'missing',date:null,title:'到着見込み',
       basis:'未受領分を含む最終の到着見込みを確認してください。',difference:null,comparison:'' }
   }
   const info = arrivalMessage(s,asOf)
   const date = s.actualOn || s.etaOn!
-  const reference = s.agreedOn || r.desired_delivery_date
   const basis = s.actualOn ? '受領の記録で確認した日です。'
     : 'お客様と共有した見込みです。' + (s.partial ? '一部を受領済みです。' : '') +
       (s.nextUpdateAt ? ' 次の更新予定　'+japanTime(s.nextUpdateAt) : '')
@@ -75,7 +78,7 @@ export function workspaceAgenda(s:HandoffSummary|undefined,asOf:number,financial
   const primary = !focus && task && (critical || overdue || !financialHold) ? task : null
   // The old single-delivery status cannot confirm receipt of outstanding
   // split shipments. Keep the case visible without changing stored status.
-  const outstanding = !!s && (s.partial || (s.planCount > 0 && !s.actualOn))
+  const outstanding = !!s && (s.partial || ((s.planCount > 0 || !!s.awaitingPlan) && !s.actualOn))
   const reviewReceipts = finished && outstanding && !primary && !focus && !financialHold
   const open = s ? workCount(s) : 0
   const complete = finished && !open && !outstanding && !financialHold
@@ -86,18 +89,19 @@ export function caseView(r: CaseListRow, s: HandoffSummary | undefined, selfId: 
   const arrival = workspaceOutlook(r,s,today,asOf)
   const {task,focus,signal,overdue,critical,primary,reviewReceipts,open,complete} = workspaceAgenda(s,asOf,r.financialHold,r.complete)
   const party = focus?.party ?? primary?.party ?? (reviewReceipts ? 'us' : r.action.party)
-  const nextLabel = focus?.action ?? primary?.action ?? (reviewReceipts ? '残りの便の受領を確認' : r.action.label)
+  const nextLabel = focus?.action ?? primary?.action ?? (reviewReceipts ? s?.awaitingPlan ? '残りの出荷予定を確認' : '残りの便の受領を確認' : r.action.label)
   const assigned = primary ? primary.ownerId : r.sales_user_id
   const mine = party === 'us' && !!assigned && assigned === selfId
   const missingOwner = party === 'us' && (primary ? !primary.owner : !r.owner)
   const owner = signal?.owner || primary?.owner || (party === 'us' ? primary ? '担当未定' : r.owner || '担当未定' : PARTY[party])
-  const { spare, breach, uncertain } = schedulePriority(s,arrival,r.desired_delivery_date,today)
+  const { target, spare, breach, uncertain } = schedulePriority(s,arrival,r.desired_delivery_date,today)
   const funds = r.financialHold && r.fundsAtRisk
   const waiting = primary || focus?.origin === 'notice' ? s?.dependentCount ?? 0 : 0
   const short = spare !== null && spare <= 0
   const scheduleRisk = !complete && (needsScheduleReview(arrival) || short || breach
     || (arrival.kind !== 'actual' && (!!s?.risk || !!s?.dateIssue)) || overdue)
-  const late = !complete && !!r.desired_delivery_date && r.desired_delivery_date < today && arrival.kind !== 'actual'
+  const deadline = daysLeft(target,today,complete || arrival.kind === 'actual')
+  const late = deadline.tone === 'over'
   const priority = complete ? 9 : critical || funds || breach ? 0 : overdue || scheduleRisk || late ? 1 : r.financialHold ? 2
     : (focus?.priority ?? task?.priority) === 2 || waiting ? 3 : missingOwner ? 4
     : (focus?.priority ?? task?.priority) === 4 ? 5 : mine ? 6 : party === 'us' ? 7 : 8
@@ -110,7 +114,7 @@ export function caseView(r: CaseListRow, s: HandoffSummary | undefined, selfId: 
   const etaFrom = s?.etaFrom && arrival.kind !== 'actual' && s.etaOn === arrival.date ? s.etaFrom : null
   const originalDiff = arrival.date && s?.originalOn ? diffDays(s.originalOn,arrival.date) : null
   return {
-    ...r, complete, arrival, spare, waiting, uncertain, priorityBasis:s && !complete ? tradeoffs(s,spare,waiting) : '', etaFrom, originalDiff, priority, reason, scheduleRisk, updatedAt, focus, signal, open,
+    ...r, complete, arrival, target, deadline, spare, waiting, uncertain, priorityBasis:s && !complete ? tradeoffs(s,spare,waiting) : '', etaFrom, originalDiff, priority, reason, scheduleRisk, updatedAt, focus, signal, open,
     party, mine, missingOwner, nextOwner:owner, nextLabel, reviewReceipts, assignedTask:primary, handoff:s, overdue,
     replyAt:signal || focus?.origin==='date' ? null : task?.dueAt || null,
     arrivalText:arrival.date ? (etaFrom && etaFrom!==arrival.date ? dateText(etaFrom)+' 〜 ' : '') + dateText(arrival.date) : '未登録',
@@ -125,7 +129,7 @@ function timeOrder(a: string | null, b: string | null, desc = false) {
 }
 
 export function compareCases(a: CaseView, b: CaseView, sort: string) {
-  const due = (a.desired_delivery_date || '9999').localeCompare(b.desired_delivery_date || '9999')
+  const due = (a.target || '9999').localeCompare(b.target || '9999')
   const updated = timeOrder(a.updatedAt,b.updatedAt,true)
   // A calendar deadline is sorted at the end of its local day. Its label
   // stays date-only; do not imply the assignee agreed to a clock time.
@@ -135,6 +139,8 @@ export function compareCases(a: CaseView, b: CaseView, sort: string) {
     case 'reply': return deadline || a.priority-b.priority || due || updated
     case 'eta': return timeOrder(a.arrival.date,b.arrival.date) || due || updated
     case 'stage': return a.stage-b.stage || due || updated
+    // Old explicit sort=due links refer to the desired column.
+    case 'due': return (a.desired_delivery_date || '9999').localeCompare(b.desired_delivery_date || '9999') || updated
     case 'updated': return updated
     default: return due || updated
   }

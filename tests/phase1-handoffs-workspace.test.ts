@@ -232,3 +232,37 @@ test('queue · customer readers reject any wrong projection and staff readers re
     assert.ok((await loadHandoffSummaries(rpc(malformed),[id])).error)
   }
 })
+
+test('delivery filters and the priority queue follow the accepted date until the final arrival',()=>{
+  const desired_delivery_date='2027-01-04'
+  const extended=view(schedule,{desired_delivery_date})
+  assert.equal(extended.deadline.tone,'ok')
+  assert.equal(extended.target,schedule.agreedOn)
+  assert.equal(extended.reason,'')
+  assert.equal(extended.scheduleRisk,false)
+  const early=view({...schedule,agreedOn:'2027-01-13',etaOn:'2027-01-13',etaFrom:null})
+  assert.equal(early.deadline.tone,'soon')
+  assert.equal(compareCases(early,extended,'target')<0,true)
+  assert.equal(compareCases(early,extended,'due')>0,true)
+  const proposal=view({...schedule,agreedOn:null,originalOn:null,proposedOn:today},{desired_delivery_date})
+  assert.equal(proposal.deadline.tone,'over')
+  assert.equal(proposal.target,desired_delivery_date)
+  const delivered=view({...schedule,agreedOn:desired_delivery_date,actualOn:today,partial:false,receivedCount:2})
+  assert.equal(delivered.deadline.tone,'done')
+  assert.equal(delivered.complete,false)
+  const old=view({...schedule,etaOn:null,etaFrom:null,partial:false,planCount:0,agreedOn:'2027-01-23'},{desired_delivery_date})
+  assert.equal(old.arrival.comparison,'合意日より2日早い')
+  assert.equal(old.arrival.difference,2)
+})
+
+test('a new order without a plan or an invalidated receipt cannot inherit a final arrival date',()=>{
+  const noPlan={...schedule,etaOn:null,etaFrom:null,partial:false,receivedCount:0,planCount:0}
+  const delivery={...base.delivery,arrived:true,arrivedOn:today,receiptConfirmed:true}
+  const awaiting=view({...noPlan,awaitingPlan:true},{delivery,complete:true})
+  assert.equal(awaiting.arrival.kind,'missing')
+  assert.equal(awaiting.complete,false)
+  assert.equal(awaiting.nextLabel,'残りの出荷予定を確認')
+  assert.equal(view(noPlan,{delivery}).arrival.kind,'missing')
+  assert.equal(view(noPlan,{delivery:{...delivery,receiptConfirmed:false}}).arrival.kind,'actual')
+  assert.equal(view({...noPlan,actualOn:today},{delivery}).arrival.kind,'actual')
+})
