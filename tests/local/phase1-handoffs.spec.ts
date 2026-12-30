@@ -400,7 +400,10 @@ test('handoffs · date version, identity, partial retry, parallel work and custo
     await expect(row.locator('[data-col=reply] .case-day')).toContainText(day(2).slice(5).replace('-','/'))
     expect(await dates.evaluateAll(nodes=>nodes.every(node=>{
       const cell=node.closest('[role=cell]')!.getBoundingClientRect(),box=node.getBoundingClientRect()
-      return node.getClientRects().length===1 && box.width>0 && box.left>=cell.left-1 && box.right<=cell.right+1
+      // A Japanese range mark can use a different font. Fragments on the same line share vertical space.
+      const pieces=Array.from(node.getClientRects())
+      const sameLine=pieces.length>0 && Math.max(...pieces.map(r=>r.top))<Math.min(...pieces.map(r=>r.bottom))
+      return sameLine && box.width>0 && box.left>=cell.left-1 && box.right<=cell.right+1
     }))).toBe(true)
   }
   await fitsDates()
