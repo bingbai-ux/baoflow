@@ -111,10 +111,10 @@ export async function measureSessions({env,actor,cases,smoke,report,percentiles,
   let failures=0
   if(profile){
     // Same 100 people for every trial. These are reads, not 1000 identities.
-    for(const limit of [100,4,8,16,32,64,100]){
-      const errors=await stage('profile',100,0,limit)
+    for(const limit of [8,16,32,4,32,16,4,8,500]){
+      const errors=await stage('profile',500,0,limit)
       failures+=errors
-      if(errors>5)break
+      if(errors>25)break
     }
   }else for(const n of [10,100,500,1000].filter(n=>n<=target)){
     const errors=await stage('burst',n,0)
