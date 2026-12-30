@@ -139,6 +139,56 @@ begin
   return head+1;
 end $$;
 
+-- Optional evidence for a handoff. Calls come from record_task after the
+-- current actor, case and open assignment are locked. No message is sent or
+-- marked read. Both the first-response match and the assignment commit or
+-- roll back together, including a failure while opening the next assignment.
+create function bao_operations.handoff_response(p_deal uuid,p_request uuid,p_opened timestamptz,
+  p_party text,p_source jsonb,out evidence text,out answered timestamptz)
+language plpgsql set search_path='' as $$
+declare
+  incoming public.deal_communications; outgoing public.deal_communications;
+  revision integer; assessment jsonb;
+  fields text[]:=array['confirmed','incoming','incomingVersion'];
+  media jsonb:='{"email":"メール","phone":"電話","wechat":"WeChat","meeting":"打合せ","link":"返信ページ"}';
+begin
+  if auth.uid() is null or not coalesce(public.is_staff(),false)
+    or p_party not in ('us','client','factory') or jsonb_typeof(p_source) is distinct from 'object'
+    or p_source->'confirmed' is distinct from 'true'::jsonb then raise exception 'HANDOFF_SOURCE'; end if;
+  if p_party='us' then fields:=fields||array['revision','outgoing','outgoingVersion']; end if;
+  if not (p_source ?& fields) or p_source-fields<>'{}'::jsonb then raise exception 'HANDOFF_SOURCE'; end if;
+  select * into incoming from public.deal_communications c where c.id=(p_source->>'incoming')::uuid
+    and c.deal_id=p_deal and c.author_role in ('client','factory') and media ? c.channel
+    and (p_party='us' or c.author_role=p_party and c.occurred_at>=p_opened)
+    and c.occurred_at<=statement_timestamp() and c.body ~ '[^[:space:]　]' for share;
+  if not found or p_source->>'incomingVersion' is distinct from bao_operations.stamp(incoming)
+    or exists(select from bao_handoffs.dates e where e.deal_id=p_deal and e.new_audience
+      and e.recorded_at>=least(incoming.created_at,incoming.occurred_at,p_opened))
+    then raise exception 'HANDOFF_SOURCE'; end if;
+  evidence:=format('%sの%s %s（%s）',case when incoming.author_role='client' then '顧客' else '工場' end,
+    media->>incoming.channel,to_char(incoming.occurred_at at time zone 'Asia/Tokyo','YYYY/MM/DD HH24:MI'),left(incoming.id::text,8));
+  answered:=incoming.occurred_at;
+  if p_party<>'us' then return; end if;
+  select coalesce(max(e.revision),0) into revision from bao_operations.entries e where e.deal_id=p_deal;
+  if p_source->'revision' is distinct from to_jsonb(revision) then raise exception 'HANDOFF_SOURCE'; end if;
+  select * into outgoing from public.deal_communications c where c.id=(p_source->>'outgoing')::uuid
+    and c.deal_id=p_deal and c.author_role='staff' and media ? c.channel and c.channel<>'link'
+    and c.occurred_at between greatest(incoming.occurred_at,p_opened) and statement_timestamp()
+    and c.body ~ '[^[:space:]　]' for share;
+  if not found or p_source->>'outgoingVersion' is distinct from bao_operations.stamp(outgoing)
+    then raise exception 'HANDOFF_SOURCE'; end if;
+  evidence:=evidence||format(' へのBAOの%s %s（%s・日本時間）',media->>outgoing.channel,
+    to_char(outgoing.occurred_at at time zone 'Asia/Tokyo','YYYY/MM/DD HH24:MI'),left(outgoing.id::text,8));
+  answered:=outgoing.occurred_at;
+  assessment:=bao_operations.assessment(incoming);
+  if assessment->>'state'='matched' and assessment->>'replyId'=outgoing.id::text then return; end if;
+  if assessment is not null and assessment->>'state' is distinct from 'pending'
+    then raise exception 'HANDOFF_SOURCE'; end if;
+  perform public.phase1_record_operation(p_deal,p_request,revision,jsonb_build_object(
+    'kind','reply','incoming',incoming.id,'incomingVersion',p_source->>'incomingVersion',
+    'state','matched','outgoing',outgoing.id,'outgoingVersion',p_source->>'outgoingVersion','evidence',evidence));
+end $$;
+
 create function public.phase1_operation_case(p_deal uuid,p_before integer)
 returns jsonb language plpgsql stable security definer set search_path='' as $$
 declare

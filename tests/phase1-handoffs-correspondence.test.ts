@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { responseOptions, recordedReply } from '../src/lib/handoffs/response'
+import type { Message } from '../src/lib/operations/records'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { ContactEvidence, ContactReview } from '../src/components/handoffs/contact-review'
@@ -133,4 +135,35 @@ test('contact review · no staff notes in customer, archived, cross-deal or init
   const initial=renderToStaticMarkup(createElement(ContactEvidence,{item:requests[0],check:check(),open:source.open}))
   assert.equal(initial.match(/type="checkbox"/g)?.length,2)
   assert.doesNotMatch(initial,/催促の文例|预计回复时间|<textarea|<form|href=/)
+})
+
+test('response evidence · no guessed pairing or memo, enforce chronology, current author and explicit review',()=>{
+  const incoming:Message={id:'question',party:'client',medium:'email',stamp:'1'.repeat(64),excerpt:'request',happened:opened,assessment:{state:'open'}}
+  const answer:Message={id:'reply',party:'staff',medium:'phone',stamp:'2'.repeat(64),excerpt:'answer',happened:due,assessment:null}
+  const bad:Message[]=[
+    {...answer,id:'note',medium:'memo'}, {...answer,id:'unverified',medium:'link'},
+    {...answer,id:'before',happened:'2027-01-02T01:00Z'}, {...answer,id:'unknown',stamp:''},
+  ]
+  const ours:Task={...task,party:'us'}
+  assert.deepEqual(responseOptions(ours,[incoming,...bad]),[])
+  assert.deepEqual(responseOptions({...ours,blocked:true},[incoming,answer]),[])
+  assert.deepEqual(responseOptions({...ours,closedAt:due},[incoming,answer]),[])
+  const rows=responseOptions(ours,[incoming,...bad,answer])
+  assert.deepEqual(rows,[{incoming,answers:[answer]}])
+  assert.equal(recordedReply(ours,rows,3,incoming.id,answer.id,false),null)
+  assert.equal(recordedReply(ours,rows,3,incoming.id,'note',true),null)
+  assert.deepEqual(recordedReply(ours,rows,3,incoming.id,answer.id,true),{
+    incoming:incoming.id,incomingVersion:incoming.stamp,outgoing:answer.id,outgoingVersion:answer.stamp,
+    revision:3,confirmed:true,
+  })
+  assert.deepEqual(responseOptions(ours,[{...incoming,assessment:{state:'unneeded'}},answer]),[])
+  assert.deepEqual(responseOptions(ours,[{...incoming,assessment:{state:'changed'}},answer]),[])
+  assert.deepEqual(responseOptions(ours,[{...incoming,assessment:{state:'matched',replyId:'another'}},answer]),[])
+  assert.deepEqual(responseOptions(task,[incoming,answer]),[])
+  const factory:Message={...incoming,party:'factory'}
+  const external=responseOptions(task,[factory,answer])
+  assert.deepEqual(recordedReply(task,external,0,incoming.id,'',true),{
+    incoming:incoming.id,incomingVersion:incoming.stamp,confirmed:true,
+  })
+  assert.equal(recordedReply(task,external,0,incoming.id,answer.id,true),null)
 })

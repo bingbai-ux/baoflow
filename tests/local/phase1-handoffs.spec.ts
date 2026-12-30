@@ -20,7 +20,7 @@ async function checked<T>(call: PromiseLike<{ data: T; error: { message: string 
   return data
 }
 
-test('handoffs · date version, identity, partial retry, parallel work and customer approval', async ({page,context}) => {
+test('handoffs · date version, identity, partial retry, parallel work and customer approval', async ({page,context},testInfo) => {
   await context.route('**/*', route => ['localhost','127.0.0.1'].includes(new URL(route.request().url()).hostname)
     ? route.continue() : route.abort())
   const company = uuid(), foreign = uuid(), deal = uuid(), other = uuid(), product = uuid()
@@ -292,6 +292,57 @@ test('handoffs · date version, identity, partial retry, parallel work and custo
   await expect(manual.locator('[name=evidence]')).toHaveValue('')
   await manual.getByRole('button',{name:'閉じる',exact:true}).click()
   expect((await staffView()).dateId).toBe(accepted.dateId)
+  // Pick a real stored reply. A changed record must stop the whole transfer
+  // until the actual excerpts have been reviewed and confirmed again.
+  const hand=uuid(),inbound=uuid(),outbound=uuid(),memo=uuid()
+  await checked(apply(sales,{...task,action:'紙カップの個数に回答する'},hand))
+  await checked(sales.from('deal_communications').insert([
+    {id:inbound,deal_id:deal,author_role:'client',channel:'email',body:'紙カップは何個ずつ梱包しますか？'},
+    {id:outbound,deal_id:deal,author_role:'staff',channel:'phone',body:'50個ずつ梱包します。'},
+    {id:memo,deal_id:deal,author_role:'staff',channel:'memo',body:'INTERNAL-MEMO'},
+  ]))
+  await staffPanel.getByRole('button',{name:'最新の情報に更新',exact:true}).press('Enter')
+  await staffPanel.getByRole('button',{name:'確認して次の担当に渡す',exact:true}).press('Enter')
+  const pass=page.getByRole('dialog',{name:'次の担当に渡す',exact:true})
+  const save=pass.getByRole('button',{name:'次の担当に渡す',exact:true})
+  await pass.getByRole('button',{name:'保存済みの連絡を使う'}).press('Enter')
+  const pick=async()=>{
+    await pass.getByLabel('受け取った連絡').selectOption(inbound)
+    await expect(pass.getByLabel('BAOの最初の返信').locator('option')).toHaveCount(2)
+    await pass.getByLabel('BAOの最初の返信').selectOption(outbound)
+    await expect(pass).not.toContainText('INTERNAL-MEMO')
+    await expect(save).toBeDisabled()
+    await pass.getByRole('checkbox',{name:/宛先と送信結果/}).check()
+  }
+  await pick()
+  await pass.getByLabel('次にすること').fill('カートンに表示する個数を確認する')
+  await pass.locator('select[name=party]').selectOption('factory')
+  await pass.locator('input[name=dueAt]').fill(day(2)+'T17:00')
+  await pass.locator('select[name=importance]').selectOption('review')
+  await checked(sales.from('deal_communications').update({body:'100個ずつ梱包します。'}).eq('id',outbound))
+  await save.press('Enter')
+  await expect(pass.getByRole('alert')).toContainText('連絡を読み直し')
+  expect((await staffView()).tasks[0].id).toBe(hand)
+  const ledger=()=>checked(sales.rpc('phase1_operation_case',{p_deal:deal,p_before:null}))
+  expect((await ledger()).revision).toBe(0)
+  await pass.getByRole('button',{name:'連絡を読み直す'}).press('Enter')
+  await pick()
+  await expect(pass).toContainText('100個ずつ梱包します。')
+  await expect(pass.getByLabel('次にすること')).toHaveValue('カートンに表示する個数を確認する')
+  expect(await pass.evaluate(el=>el.scrollWidth<=el.clientWidth+1)).toBe(true)
+  await save.press('Enter')
+  await expect(pass).toHaveCount(0)
+  await expect(staffPanel).toContainText('連絡記録を根拠に次の担当へ渡しました')
+  await expect(staffPanel).toContainText('カートンに表示する個数を確認する')
+  const linkedLedger=await ledger(), moveState=await staffView()
+  expect(linkedLedger.revision).toBe(1)
+  expect(linkedLedger.history[0].fields).toMatchObject({kind:'reply',state:'matched',incoming:inbound,outgoing:outbound})
+  expect(moveState.tasks.map(t=>t.party)).toEqual(['factory'])
+  expect(moveState.recent[0].evidence).toContain('BAOの電話')
+  expect(moveState.notices.filter(n=>n.kind==='task'&&!n.confirmedAt&&!n.supersededAt)).toHaveLength(1)
+  expect(JSON.stringify(await customerView())).not.toMatch(/100個|BAOの電話|INTERNAL|カートンに表示/)
+  await staffPanel.getByText('カートンに表示する個数を確認する',{exact:false}).first().scrollIntoViewIfNeeded()
+  await page.screenshot({path:testInfo.outputPath('confirmed-transfer.png'),animations:'disabled'})
   // Stale tabs must not write old terms to another customer even if the new one has no saved terms.
   await checked(admin.from('deals').update({client_id:company}).eq('id',other))
   await checked(apply(sales,terms,uuid(),other))

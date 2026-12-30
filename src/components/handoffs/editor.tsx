@@ -1,6 +1,10 @@
 'use client'
 
 import { useState } from 'react'
+import { handoffResponseRecords } from '@/lib/actions/handoffs'
+import { recordedReply, responseOptions } from '@/lib/handoffs/response'
+import { japanTime } from '@/lib/handoffs/domain'
+import type { Message } from '@/lib/operations/records'
 import { WorkDialog } from '@/components/ui/work-dialog'
 import { ForecastTrial, type ForecastDraft } from './forecast-trial'
 import { PARTY } from '@/lib/process/work'
@@ -148,11 +152,44 @@ function PriorityFields({ details: { summary: s } }: { details: HandoffDetails }
   </>
 }
 
-export function Editor({ edit, details: d, save, close, busy, error }: {
+const channelNames:Record<string,string>={email:'メール',phone:'電話',wechat:'WeChat',meeting:'打合せ',link:'返信ページ'}
+function recordLabel(m:Message) {
+  const party=m.party==='staff'?'BAO':PARTY[m.party]
+  return [party,channelNames[m.medium],japanTime(m.happened),m.excerpt.slice(0,44),'#'+m.id.slice(0,8)].join(' ・ ')
+}
+
+type ResponseState = { mode:'manual' } | { mode:'loading' } | { mode:'error'; problem:string }
+  | { mode:'records'; revision:number; rows:ReturnType<typeof responseOptions> }
+
+export function Editor({ dealId, edit, details: d, save, close, busy, error, clearError }: {
+  dealId:string; clearError: () => void
   edit: Edit; details: HandoffDetails; save: (input: HandoffInput) => void
   close: () => void; busy: boolean; error: string | null
 }) {
   const { kind, task } = edit
+  const [response,setResponse]=useState<ResponseState>({mode:'manual'})
+  const [received,chooseReceived]=useState('')
+  const [answered,chooseAnswer]=useState('')
+  const [checked,confirmSource]=useState(false)
+  const [draftProof,setProof]=useState('')
+  const linkable=task && (kind==='transfer'|| kind==='respond') && ['us','client','factory'].includes(task.party)
+  const matched=response.mode==='records' && task && linkable ? recordedReply(
+    task,response.rows,response.revision,received,answered,checked) : null
+  const selected=response.mode==='records' ? response.rows.find(r=>r.incoming.id===received):null
+  const reply=selected?.answers.find(m=>m.id===answered)
+  const ours=task?.party==='us'
+  const loadRecords=async()=>{
+    if(!task || !linkable || busy || response.mode==='loading')return
+    clearError()
+    setResponse({mode:'loading'});chooseReceived('');chooseAnswer('');confirmSource(false)
+    try {
+      const result=await handoffResponseRecords(dealId)
+      if (!result.data) { setResponse({mode:'error',problem:result.error}); return }
+      setResponse({mode:'records',revision:result.data.revision,rows:responseOptions(task,result.data.messages)})
+    } catch {
+      setResponse({mode:'error',problem:'通信が途切れました。連絡を読み直してください。'})
+    }
+  }
   const decision = kind === 'accept' || kind === 'decline'
   const schedule = kind === 'forecast' || kind === 'propose'
   const [draft,setDraft] = useState<ForecastDraft>({ date:'',from:'',basis:'',estimate:'' })
@@ -169,7 +206,10 @@ export function Editor({ edit, details: d, save, close, busy, error }: {
       if (schedule && (!(event.target instanceof HTMLInputElement) || event.target.name !== 'share')) setShared(false)
     }} onSubmit={event => {
       event.preventDefault()
-      if (!busy) save(readForm(d, edit, new FormData(event.currentTarget)))
+      if (busy || (response.mode!=='manual' && !matched)) return
+      const entry=readForm(d,edit,new FormData(event.currentTarget))
+      if(response.mode==='manual') save(entry)
+      else if(matched && (entry.kind==='respond'||entry.kind==='transfer')) save({...entry,evidence:'',source:matched})
     }}>
       {kind === 'priority' && d.audience === 'staff' && <PriorityFields details={d}/>}
       {schedule && <DateFields propose={kind === 'propose'} hasProposal={!!d.summary.proposedOn}
@@ -187,16 +227,56 @@ export function Editor({ edit, details: d, save, close, busy, error }: {
         </label>
       </>}
       {task && <><p><strong>{PARTY[task.party]} ・ {task.action}</strong></p>
-        <label>{kind === 'return' ? '差し戻しの理由・根拠' : '確認結果と根拠（社内用）'}
-          <textarea name="evidence" rows={2} className={input} required maxLength={500} placeholder="例　提出書類の版と回答日時" />
-        </label>
+        {response.mode==='manual' ? <div>
+          {linkable && <button type="button" className={button} disabled={busy} onClick={()=>void loadRecords()}>保存済みの連絡を使う</button>}
+          <label className="mt-2 block">{kind === 'return' ? '差し戻しの理由・根拠' : '確認結果と根拠（社内用）'}
+            <textarea name="evidence" rows={2} className={input} required maxLength={500} placeholder="例　提出書類の版と回答日時"
+              value={draftProof} onChange={e=>setProof(e.target.value)}/>
+          </label>
+        </div> : <fieldset className="min-w-0 grid gap-3" disabled={busy}>
+          <legend className="font-semibold mb-1">保存済みの連絡を使う</legend>
+          {response.mode==='loading' ? <p role="status">この案件の連絡を確認中…</p> : <>
+            {response.mode==='error' ? <p role="alert">{response.problem}</p>
+              : !response.rows.length ? <p role="status">{ours?'担当になった後のBAOの返信と受信を照合できません。':'担当になった後の相手からの連絡がありません。'} トークや業務記録を確認してください。</p> : <>
+                <label>受け取った連絡
+                  <select className={input} required value={received} onChange={e=>{
+                    chooseReceived(e.target.value);chooseAnswer('');confirmSource(false)
+                  }}>
+                    <option value="">連絡を選択</option>
+                    {response.rows.map(({incoming:m})=><option key={m.id} value={m.id}>{recordLabel(m)}</option>)}
+                  </select>
+                </label>
+                {selected && <p className={muted}>{selected.incoming.excerpt}</p>}
+                {ours && selected && <>
+                  <label>BAOの最初の返信
+                    <select className={input} required value={answered} onChange={e=>{chooseAnswer(e.target.value);confirmSource(false)}}>
+                      <option value="">返信を選択</option>
+                      {selected.answers.map(m=><option key={m.id} value={m.id}>{recordLabel(m)}</option>)}
+                    </select>
+                  </label>
+                  {reply && <p className={muted}>{reply.excerpt}</p>}
+                  {selected.incoming.assessment?.state==='matched' && <p>業務記録で照合済みです。変更する場合は業務記録で確認してください。</p>}
+                </>}
+                {selected && (!ours||reply) && <label className="flex gap-2 items-start min-h-11">
+                  <input type="checkbox" checked={checked} required onChange={e=>confirmSource(e.target.checked)} className="mt-1 size-4 shrink-0"/>
+                  <span>{ours?'宛先と送信結果を確認しました。この受信と最初の返信を業務記録にも反映します。':
+                    '相手と内容を確認しました。この作業への返答として記録します。'}</span>
+                </label>}
+              </>}
+            {draftProof && <p className={muted}>手入力した根拠は保存されません。手入力に戻ると再編集できます。</p>}
+            <div className="flex flex-wrap gap-2">
+              <button type="button" className={button} onClick={()=>void loadRecords()}>連絡を読み直す</button>
+              <button type="button" className={button} onClick={()=>{clearError();setResponse({mode:'manual'})}}>手入力に戻る</button>
+            </div>
+          </>}
+        </fieldset>}
       </>}
       {['add','transfer','return'].includes(kind) && <AssignmentFields details={d} add={kind === 'add'} />}
       {!schedule && !decision && kind!=='priority' && <p className={muted}>社内の作業記録です。正式な承認、工程の完了、相手への送信は各工程で行ってください。</p>}
       {error && <p role="alert">{error}</p>}
       <div className="flex flex-wrap gap-2 justify-end">
         <button className={button} disabled={busy} type="button" onClick={close}>閉じる</button>
-        <button className="work-primary min-h-11" disabled={busy} type="submit">{busy ? '保存中…' : operations[kind]}</button>
+        <button className="work-primary min-h-11" disabled={busy || response.mode!=='manual' && !matched} type="submit">{busy ? '保存中…' : operations[kind]}</button>
       </div>
     </form>
   </WorkDialog>

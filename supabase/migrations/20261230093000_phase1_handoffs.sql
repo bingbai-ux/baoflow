@@ -623,7 +623,7 @@ returns void language plpgsql set search_path='' as $$
 declare
   op text:=v->>'kind'; t bao_handoffs.tasks;
   proof text:=nullif(btrim(v->>'evidence'),''); owner uuid; assigned_to text:=v->>'party';
-  request_at timestamptz:=clock_timestamp();
+  request_at timestamptz:=clock_timestamp(); answered_at timestamptz:=request_at;
   scope text; scope_id uuid; dependency uuid; action_text text; due timestamptz;
 begin
   if op='add' then
@@ -636,17 +636,26 @@ begin
     select * into t from bao_handoffs.tasks
       where id=(v->>'taskId')::uuid and deal_id=d.id and closed_at is null for update;
     if not found then raise exception 'HANDOFF_CHANGED'; end if;
-    if proof is null or jsonb_typeof(v->'evidence') <> 'string' then raise exception 'HANDOFF_PROOF'; end if;
     if t.depends_on is not null and exists (select from bao_handoffs.tasks
       where thread_id=t.depends_on and closed_at is null)
     then raise exception 'HANDOFF_BLOCKED'; end if;
     if op<>'complete' and t.client_id is distinct from d.client_id then raise exception 'HANDOFF_CHANGED'; end if;
+    if v ? 'source' then
+      -- The private helper is installed with the operations ledger. A link
+      -- cannot bypass either ledger or silently become a manual response.
+      if proof is not null then raise exception 'HANDOFF_SOURCE'; end if;
+      select r.evidence,r.answered into strict proof,answered_at
+        from bao_operations.handoff_response(d.id,p_id,t.opened_at,t.party,v->'source') r;
+      if proof is null or answered_at is null then raise exception 'HANDOFF_SOURCE'; end if;
+    elsif proof is null or jsonb_typeof(v->'evidence') <> 'string' then
+      raise exception 'HANDOFF_PROOF';
+    end if;
     if op='respond' then
       if t.responded_at is not null then raise exception 'HANDOFF_CHANGED'; end if;
-      update bao_handoffs.tasks set responded_at=request_at,responded_by=auth.uid(),response=proof where id=t.id;
+      update bao_handoffs.tasks set responded_at=answered_at,responded_by=auth.uid(),response=proof where id=t.id;
     else
       update bao_handoffs.tasks set closed_at=request_at,closed_by=auth.uid(),outcome=op,evidence=proof,
-        responded_at=coalesce(responded_at,request_at),responded_by=coalesce(responded_by,auth.uid()),
+        responded_at=coalesce(responded_at,answered_at),responded_by=coalesce(responded_by,auth.uid()),
         response=coalesce(response,proof) where id=t.id;
     end if;
     update bao_handoffs.notices set confirmed_at=request_at where source_id=t.id and deal_id=d.id
@@ -688,6 +697,7 @@ begin
   then raise exception 'HANDOFF_INPUT'; end if;
   select * into actor from public.profiles where id=auth.uid() for share;
   if not found then raise exception 'HANDOFF_DENIED'; end if;
+  if p_input ? 'source' and op not in ('transfer','respond') then raise exception 'HANDOFF_SOURCE'; end if;
   decision:=op in ('accept','decline');
   select * into d from public.deals where id=p_deal_id and archived_at is null and (
     (decision and actor.role::text='client' and client_id=actor.client_id)

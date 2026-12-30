@@ -240,6 +240,9 @@ function Panel({ dealId, audience, defaultOpen, readOnly, initial, correspondenc
           input.kind === 'priority' ? '社内の優先条件を記録しました。' :
           input.kind === 'accept' ? '納品日に合意しました。' : input.kind === 'decline' ? '再調整を依頼しました。' :
           input.kind === 'forecast' || input.kind === 'propose' ? 'お客様ページに掲載しました。メールは未送信です。' :
+          'source' in input && input.source
+            ? input.kind === 'transfer' ? '連絡記録を根拠に次の担当へ渡しました。外部への送信はありません。'
+              : '一次応答を記録しました。担当は変わりません。' :
           '引き継ぎの記録を保存しました。')
       }
       const result = await getHandoffDetails(dealId, audience, before ?? null)
@@ -289,7 +292,7 @@ function Panel({ dealId, audience, defaultOpen, readOnly, initial, correspondenc
         <Dates d={data} now={now} busy={busy} open={setEdit} more={() => void request(undefined, data.dates.at(-1)?.id)} />
         {staff && <PriorityNote d={data} now={now} open={setEdit} busy={busy} />}
         {staff && <Assignments d={data} now={now} open={setEdit} busy={busy} />}
-        {edit && <Editor edit={edit} details={data} busy={busy} error={error} close={() => {
+        {edit && <Editor dealId={dealId} clearError={()=>setError(null)} edit={edit} details={data} busy={busy} error={error} close={() => {
           setEdit(null)
           setError(null)
         }} save={input => void request(input)} />}

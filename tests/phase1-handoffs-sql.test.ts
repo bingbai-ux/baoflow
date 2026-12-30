@@ -524,6 +524,75 @@ test('handoffs SQL · authorization, immutable versions, obligations, per-plan e
         assert.equal(s.signals?.[0].orderId,row.oid)
       }
     })
+    await t.test('a confirmed conversation and its next assignee commit together with no second reply, stale version or cross-case claim',async()=>{
+      const current=uuid(),foreign=uuid(),first=uuid(),next=uuid(),r=uuid(),inbound=uuid(),outbound=uuid(),elsewhere=uuid()
+      await setup(`create table public.deal_communications(id uuid primary key,deal_id uuid,author_role text,
+        author_user_id uuid,channel text,subject text,body text,occurred_at timestamptz default now(),created_at timestamptz default now());
+        insert into public.deals(id,client_id) values ('${current}','${company}'),('${foreign}','${other}');`)
+      await db.exec(await readFile('supabase/migrations/20261230101000_phase1_operations.sql','utf8'))
+      const apply=(operation:object,id=uuid())=>db.query<{value:{replayed:boolean}}>(
+        'select public.phase1_handoff_apply($1,$2,$3) value',[current,id,JSON.stringify(operation)])
+      const state=async()=> (await db.query<{d:HandoffDetails}>(
+        "select public.phase1_handoff_details($1,'staff') d",[current])).rows[0].d
+      const read=async(id:string,which=current)=>(await db.query<{stamp:string;assessment:{state:string;replyId?:string}}>(
+        "select stamp,assessment from public.phase1_operation_messages($1) where id=$2",[which,id])).rows[0]
+      const assignment={kind:'add',subject:'deal',subjectId:current,action:'Reply to quantity check',party:'us',
+        ownerId:staff,importance:'review',dueAt:instant(1)}
+      await actor(staff)
+      await apply(assignment,first)
+      await setup(`insert into public.deal_communications(id,deal_id,author_role,channel,body) values
+        ('${inbound}','${current}','client','email','PRIVATE customer question'),
+        ('${outbound}','${current}','staff','phone','PRIVATE first response'),
+        ('${elsewhere}','${foreign}','staff','email','PRIVATE other customer')`)
+      await actor(staff)
+      const source={confirmed:true,incoming:inbound,incomingVersion:(await read(inbound)).stamp,
+        outgoing:outbound,outgoingVersion:(await read(outbound)).stamp,revision:0}
+      const move={kind:'transfer',taskId:first,evidence:'',source,action:'Confirm the quantity',
+        party:'client',importance:'review',dueAt:instant(1)}
+      const cross={...source,outgoing:elsewhere,outgoingVersion:(await read(elsewhere,foreign)).stamp}
+      for(const values of [cross,{...source,revision:1},{...source,confirmed:false},
+        {...source,incomingVersion:'a'.repeat(64)},{...source,body:'do not copy'}]){
+        await assert.rejects(apply({...move,source:values}),/HANDOFF_SOURCE/)
+      }
+      await assert.rejects(apply({...move,kind:'complete'}),/HANDOFF_SOURCE/)
+      await actor(customer)
+      await assert.rejects(apply(move),/HANDOFF_DENIED/)
+      await assert.rejects(read(inbound))
+      await actor(staff)
+      await setup(`update public.deal_communications set body='PRIVATE edited response' where id='${outbound}'`)
+      await actor(staff)
+      await assert.rejects(apply(move),/HANDOFF_SOURCE/)
+      source.outgoingVersion=(await read(outbound)).stamp
+      // The match has already been processed inside the transaction when the new owner fails.
+      await assert.rejects(apply({...move,ownerId:outsider},next),/HANDOFF_OWNER/)
+      assert.equal((await read(inbound)).assessment.state,'open')
+      assert.equal((await state()).tasks[0].respondedAt,null)
+      assert.equal((await apply(move,next)).rows[0].value.replayed,false)
+      assert.equal((await apply(move,next)).rows[0].value.replayed,true)
+      assert.equal((await read(inbound)).assessment.replyId,outbound)
+      const moved=await state()
+      assert.deepEqual(moved.tasks.map(t=>t.id),[next])
+      assert.match(moved.recent[0].evidence!,/BAOの電話/)
+      assert.doesNotMatch(JSON.stringify(moved),/PRIVATE/)
+      assert.equal(moved.notices.filter(n=>!n.confirmedAt).length,1)
+      const respond={kind:'respond',taskId:next,evidence:'',source:{confirmed:true,incoming:inbound,incomingVersion:source.incomingVersion}}
+      await assert.rejects(apply(respond),/HANDOFF_SOURCE/)
+      await setup(`insert into public.deal_communications(id,deal_id,author_role,channel,body) values
+        ('${r}','${current}','client','email','PRIVATE second answer')`)
+      await actor(staff)
+      const response={...respond,source:{...respond.source,incoming:r,incomingVersion:(await read(r)).stamp}}
+      await apply(response)
+      const finished=await state()
+      assert.ok(finished.tasks[0].respondedAt)
+      assert.equal(finished.tasks[0].id,next)
+      assert.equal((await read(r)).assessment.state,'open')
+      await actor(customer)
+      const customerView=await customerDates([current])
+      assert.doesNotMatch(JSON.stringify(customerView),/PRIVATE|BAOの電話|evidence|response|incomingVersion/)
+      await setup('')
+      const totals=await db.query<{n:number}>("select count(*)::int n from bao_operations.entries where deal_id=$1",[current])
+      assert.equal(totals.rows[0].n,1)
+    })
   } finally {
     await db.close()
   }

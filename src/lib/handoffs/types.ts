@@ -114,12 +114,18 @@ export interface TaskInput {
   dueAt: string
   importance: Priority
 }
+export type RecordedReply = {
+  confirmed: true; incoming: string; incomingVersion: string
+} & ({ outgoing: string; outgoingVersion: string; revision: number } | { outgoing?: never })
+
 export type HandoffInput =
   | ({ kind: 'priority'; previousId: string | null; clientId: string | null; evidence: string } & PriorityCriteria)
   | { kind: 'forecast' | 'propose'; dateId: string | null; day: string; from: string | null; basis: Basis; reason: string; nextAt: string; evidence: string; share: boolean }
   | { kind: 'accept' | 'decline'; dateId: string; day: string; reason: string; confirmed: boolean }
   | ({ kind: 'add'; subject: Subject; subjectId: string; dependsOn: string | null } & TaskInput)
-  | ({ kind: 'transfer' | 'return'; taskId: string; evidence: string } & TaskInput)
-  | { kind: 'respond' | 'complete'; taskId: string; evidence: string }
+  | ({ kind: 'transfer'; taskId: string; evidence: string; source?: RecordedReply } & TaskInput)
+  | ({ kind: 'return'; taskId: string; evidence: string } & TaskInput)
+  | { kind: 'respond'; taskId: string; evidence: string; source?: RecordedReply }
+  | { kind: 'complete'; taskId: string; evidence: string }
 
 export type HandoffResult<T> = { data: T; error: null } | { data: null; error: string }
