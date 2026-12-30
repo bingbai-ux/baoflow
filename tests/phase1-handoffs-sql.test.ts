@@ -344,6 +344,23 @@ test('handoffs SQL · authorization, immutable versions, obligations, per-plan e
       await actor(customer)
       await assert.rejects(portal(),/HANDOFF_DENIED/)
     })
+    await t.test('a confirmed order takes precedence over a pre-order receipt even before any shipment is planned',async()=>{
+      const legacy=uuid(),order=uuid()
+      await setup(`insert into public.deals(id,client_id) values ('${legacy}','${company}');
+        insert into public.deal_receipts values ('${legacy}','received','${day(-1)}',now());
+        insert into public.factory_purchase_orders values ('${order}','${legacy}','draft',50,'PO-old')`)
+      await actor(customer)
+      const before=(await customerDates([legacy]))[legacy]
+      assert.equal(before.actualOn,day(-1))
+      assert.equal(before.partial,false)
+      assert.equal(before.planCount,0)
+      await setup(`update public.factory_purchase_orders set status='ordered' where id='${order}'`)
+      await actor(customer)
+      const after=(await customerDates([legacy]))[legacy]
+      assert.equal(after.actualOn,null)
+      assert.equal(after.receivedCount,0)
+      assert.equal(after.partial,false)
+    })
     await t.test('an unscoped legacy receipt date is not exposed to a replacement company',async()=>{
       const legacy=uuid()
       await setup(`insert into public.deals(id,client_id) values ('${legacy}','${company}');

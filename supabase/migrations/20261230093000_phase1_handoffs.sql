@@ -132,7 +132,21 @@ execute function bao_handoffs.changed_request();
 -- Quantity is checked separately per PO and plan. Never add different units.
 -- A carrier scan, partial receipt or unscheduled balance is not final receipt.
 create function bao_handoffs.arrival(p_deal uuid, p_client uuid) returns jsonb
-language sql stable set search_path='' as $$
+language plpgsql stable set search_path='' as $$
+declare result jsonb;
+begin
+  -- Before the first order, only the original receipt ledger can establish
+  -- arrival. Do not build shipment aggregates for inquiries and RFQs.
+  if not exists (select from public.factory_purchase_orders o
+    where o.deal_id=p_deal and o.status='ordered') then
+    return jsonb_build_object('planCount',0,'receivedCount',0,'partial',false,'actualOn',(
+      select max(r.arrived_on) from public.deal_receipts r
+      where r.deal_id=p_deal and r.status='received' and not exists (
+        select from bao_handoffs.dates e where e.deal_id=p_deal and e.new_audience and e.recorded_at>=r.created_at
+      )
+    ));
+  end if;
+
   with per_plan as (
     select p.id,p.order_id,p.quantity,sum(r.quantity) as received,max(r.received_on) as arrived
     from public.shipment_plans p left join public.shipment_customer_receipts r on r.plan_id=p.id
@@ -150,16 +164,10 @@ language sql stable set search_path='' as $$
   select jsonb_build_object(
     'planCount',coalesce(sum(plans),0),'receivedCount',coalesce(sum(accepted),0),
     'partial',coalesce(bool_or(started),false) and not coalesce(bool_and(coalesce(complete,false)),false),
-    'actualOn',case
-      when count(*)=0 then (
-        select max(r.arrived_on) from public.deal_receipts r
-        where r.deal_id=p_deal and r.status='received' and not exists (
-          select from bao_handoffs.dates e where e.deal_id=p_deal and e.new_audience and e.recorded_at>=r.created_at
-        )
-      )
-      when bool_and(coalesce(complete,false)) then max(arrived) end
-  ) from per_order
-$$;
+    'actualOn',case when bool_and(coalesce(complete,false)) then max(arrived) end
+  ) into result from per_order;
+  return result;
+end $$;
 
 -- Scope references are obtained from the existing order, lot and shipment
 -- ledgers. Staff cannot inject a task against an unrelated UUID.

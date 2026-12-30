@@ -35,7 +35,20 @@ export async function measureSessions({env,actor,cases,smoke,report,percentiles,
   }
   if(sessions.some(x=>x.session.expires_at<Date.now()/1000+300))throw Error('Insufficient session lifetime')
   const snapshot=()=>JSON.parse(sql("select json_build_object('connections',numbackends,'hits',blks_hit,'reads',blks_read,'deadlocks',deadlocks,'tmpBytes',temp_bytes,'max',current_setting('max_connections')::int) from pg_stat_database where datname=current_database()"))
+  // Only aggregate statement counters leave the disposable DB. Compare
+  // DB time with transport time without ever emitting SQL or bind values.
+  const statsSchema=sql(`select n.nspname from pg_catalog.pg_extension e
+    join pg_catalog.pg_namespace n on n.oid=e.extnamespace where e.extname='pg_stat_statements'`)
+  if(statsSchema&&!['public','extensions'].includes(statsSchema))throw Error('Unrecognized local query statistics schema')
+  const counters=()=>!statsSchema?null:JSON.parse(sql(`select json_build_object(
+    'calls',coalesce(sum(calls),0),'execution',coalesce(sum(total_exec_time),0),
+    'hits',coalesce(sum(shared_blks_hit),0),'reads',coalesce(sum(shared_blks_read),0),
+    'tempWrites',coalesce(sum(temp_blks_written),0))
+    from ${statsSchema}.pg_stat_statements where dbid=(select oid from pg_database where datname=current_database())
+      and userid=(select oid from pg_roles where rolname='authenticated') and toplevel
+      and (query ilike '%phase1_customer_dates%' or query ilike '%phase1_handoff_summaries%')`))
   const db0=snapshot()
+  const statementStart=counters()
   report('loadSetup',{users:identities.size,staff:target/10,client:target-target/10,companies:companies.length,
     maxConnections:db0.max,node:process.version,preparedSeconds:Math.round((performance.now()-start)/1000)})
   let left=0
@@ -135,6 +148,12 @@ export async function measureSessions({env,actor,cases,smoke,report,percentiles,
   }
   const recovery=await stage('recovery',10,0)
   const db1=snapshot()
+  const statementEnd=counters()
+  if(statementStart&&statementEnd&&statementEnd.calls>statementStart.calls){
+    const difference=key=>statementEnd[key]-statementStart[key]
+    report('loadExecution',{calls:difference('calls'),meanDbMs:+(difference('execution')/difference('calls')).toFixed(3),
+      hits:difference('hits'),reads:difference('reads'),tempWrites:difference('tempWrites')})
+  }else report('loadExecution',{unavailable:statsSchema?'no matching counters':'statement metrics not installed'})
   report('loadDB',{idleBefore:db0.connections,idleAfter:db1.connections,readIncrease:db1.reads-db0.reads,
     hitIncrease:db1.hits-db0.hits,deadlocks:db1.deadlocks-db0.deadlocks,tempBytesIncrease:db1.tmpBytes-db0.tmpBytes,
     failures,recovery})
