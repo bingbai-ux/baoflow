@@ -1,7 +1,7 @@
 'use client'
-import {useEffect,useRef,useState,useTransition} from 'react'
+import {useCallback,useEffect,useRef,useState,useTransition} from 'react'
 import {WorkDialog} from '@/components/ui/work-dialog'
-import {listStorageBills,issueStorageInvoice,emailStorageInvoice,type StorageBill} from '@/lib/actions/storage-billing'
+import {listStorageBills,issueStorageInvoice,emailStorageInvoice,type StorageBill,type StorageMailResult} from '@/lib/actions/storage-billing'
 import {storageInvoiceAmounts,validateStorageInvoice,type StorageInvoiceInput} from '@/lib/utils/storage-invoice'
 import {useWorkflowRequest} from '@/lib/hooks/use-workflow-request'
 import {useUi} from '@/components/ui/ui-store'
@@ -15,36 +15,54 @@ export function StorageInvoices({clients}:{clients:{id:string;company_name:strin
  const [saving,start]=useTransition()
  const [sending,setSending]=useState(false)
  const active=useRef(false)
- const [feedback,setFeedback]=useState<{id:string;warning:string|null}|null>(null)
+ const generation=useRef<symbol|null>(null)
+ const [feedback,setFeedback]=useState<Record<string,StorageMailResult>>({})
+ const [shown,setShown]=useState(50)
+ const review=(b:StorageBill)=>!!feedback[b.id]&&feedback[b.id].delivery!=='not-started'&&!b.email_status
  const pending=saving||sending
  const [bills,setBills]=useState<StorageBill[]>([]),[error,setError]=useState<string|null>(null),[loading,setLoading]=useState(true),[search,setSearch]=useState(''),[showForm,setShowForm]=useState(false),[issued,setIssued]=useState<StorageBill|null>(null)
  const [clientId,setClient]=useState(''),[sendBill,setSendBill]=useState<StorageBill|null>(null)
  const [text,setText]=useState({month:'',issue_date:'',due_date:'',cartons:'',monthly_rate:'',in_count:'0',in_rate:'0',out_count:'0',out_rate:'0',tax_rate:'',recipient:'',payment_details:'',basis:''})
  const [method,setMethod]=useState<'end_of_month'|'mid_month_avg'>('end_of_month'),[confirmed,setConfirmed]=useState(false)
- useEffect(()=>{let active=true;void listStorageBills().then(r=>{if(active){setBills(r.data);setError(r.error);setLoading(false)}}).catch(()=>{if(active){setError('請求履歴を確認できません');setLoading(false)}});return()=>{active=false}},[])
+ const refresh=useCallback(async()=>{
+  const sequence=Symbol()
+  generation.current=sequence
+  setLoading(true)
+  try {
+   const r=await listStorageBills()
+   if(sequence!==generation.current)return
+   setBills(r.data)
+   setError(r.error)
+  }catch{
+   if(sequence===generation.current){setBills([]);setError('請求履歴を確認できません')}
+  }finally{
+   if(sequence===generation.current)setLoading(false)
+  }
+ },[])
+ useEffect(()=>{void refresh();return()=>{generation.current=null}},[refresh])
  const input:StorageInvoiceInput={...text,cartons:Number(text.cartons),monthly_rate:Number(text.monthly_rate),in_count:Number(text.in_count),in_rate:Number(text.in_rate),out_count:Number(text.out_count),out_rate:Number(text.out_rate),tax_rate:Number(text.tax_rate),method,confirmed}
  let total='—';try{if(fields.every(([k])=>text[k]!==''&&Number(text[k])>=0))total=storageInvoiceAmounts(input).total.toLocaleString('ja-JP')}catch{/* incomplete input remains uncalculated */}
  const missing=!clientId?'クライアントを選択してください':fields.some(([k])=>text[k]==='')?'請求対象量・単価・税率を入力してください':validateStorageInvoice({...input,confirmed:true})
  const blocked=!recovery.ready?'前回の保存結果を確認しています…':recovery.recovered?'保存済みの請求書を確認してください':missing||(!confirmed?'対象量・料金・期間・宛先・振込先を確認してチェックしてください':null)
  const visible=bills.filter(b=>matchesSearch(search,[b.billing_month,b.snapshot?.document_number,b.snapshot?.client.name,clients.find(c=>c.id===b.client_id)?.company_name]))
- const refresh=async()=>{setLoading(true);try{const r=await listStorageBills();setBills(r.data);setError(r.error)}catch{setError('請求履歴を確認できません')}finally{setLoading(false)}}
  const send=async()=>{
   if(active.current||pending||!mailReady||!sendBill||loading||error)return
   const bill=bills.find(b=>b.id===sendBill.id)
-  if(!bill||bill.email_status||!bill.invoice_document_id||bill.invoice_document_id!==sendBill.invoice_document_id){
+  if(!bill||review(bill)||bill.email_status||!bill.invoice_document_id||bill.invoice_document_id!==sendBill.invoice_document_id){
    setSendBill(null)
    setError('履歴が更新されました。送付先を確認し直してください。')
    return
   }
   active.current=true
   setSending(true)
-  setFeedback(null)
+  const record=(result:StorageMailResult)=>setFeedback(all=>({...all,[bill.id]:result}))
   try{
    const result=await emailStorageInvoice(bill.id)
-   setFeedback({id:bill.id,warning:result.error||null})
+   record(result)
    await refresh()
   }catch{
-   setError('送信結果を確認できません。再送せず、履歴を再読込してください。')
+   record({delivery:'verify',error:'送信結果を確認できません。再送せず、履歴を再読込してください。'})
+   await refresh()
   }finally{
    setSendBill(null)
    setSending(false)
@@ -81,18 +99,22 @@ export function StorageInvoices({clients}:{clients:{id:string;company_name:strin
   </div>}
   <h3 className="text-[14px] font-bold pt-3">発行済みの保管請求</h3>
   {!mailReady&&<p className="text-[12px] text-[#84787D]">メール送信の設定が未完了です。PDFを共有するか、管理者に送信設定を依頼してください。</p>}
-  {loading?<p role="status" className="text-[12px]">請求履歴を読み込んでいます…</p>:error?<button type="button" className={button} onClick={()=>void refresh()}>履歴を再読込</button>:bills.length===0?<p className="text-[12px] text-[#84787D]">発行済みの請求書はありません。上の確定内容を入力して発行してください。</p>:<SearchField label="請求先・請求月・帳票番号で検索" value={search} onChange={setSearch} count={visible.length}/>}
+  {loading?<p role="status" className="text-[12px]">請求履歴を読み込んでいます…</p>:error?<button type="button" className={button} onClick={()=>void refresh()}>履歴を再読込</button>:bills.length===0?<p className="text-[12px] text-[#84787D]">発行済みの請求書はありません。上の確定内容を入力して発行してください。</p>:<SearchField label="請求先・請求月・帳票番号で検索" value={search} onChange={value=>{setShown(50);setSearch(value)}} count={visible.length}/>}
   {!loading&&!error&&bills.length>0&&visible.length===0&&<p className="text-[12px]">一致する請求書がありません。検索を解除してください。</p>}
-  <div role="list" aria-label="保管請求履歴" className="space-y-2">{visible.map(b=><div role="listitem" aria-label={b.snapshot?.document_number||`${b.billing_month}の旧請求`} key={b.id} className="rounded-[16px] border border-[#E2E1DA] bg-white p-3 flex flex-wrap items-center gap-3 text-[12px]">
+  <div role="list" aria-label="保管請求履歴" className="space-y-2">{visible.slice(0,shown).map(b=><div role="listitem" aria-label={b.snapshot?.document_number||`${b.billing_month}の旧請求`} key={b.id} className="rounded-[16px] border border-[#E2E1DA] bg-white p-3 flex flex-wrap items-center gap-3 text-[12px]">
    <span>{b.snapshot?.client.name||clients.find(c=>c.id===b.client_id)?.company_name||'旧請求'} / {b.billing_month} / ¥{Number(b.total_amount).toLocaleString('ja-JP')}</span>
-   <span>{loading?'送付履歴を確認中…':error?'送付履歴が未確認のため送信停止':!b.invoice_document_id?'発行記録を確認':b.email_status?({accepted:'メールサービス受理済み・到達は未確認',attempting:'送信処理中または結果未確認・再送停止',unknown:'送信結果不明・再送停止',rejected:'送信拒否・再送停止'}[b.email_status]):'未送信'}</span>
-   {b.snapshot?<><a className={`${button} inline-flex items-center`} target="_blank" rel="noreferrer" href={`/api/storage-invoices/${b.id}/pdf`}>PDFを確認</a>{!loading&&!error&&b.invoice_document_id&&!b.email_status&&!(feedback?.id===b.id&&!feedback.warning)&&<button type="button" className={button} disabled={pending||!mailReady} onClick={()=>setSendBill(b)}>送付先を確認</button>}</>:<span>旧請求のsnapshotなし・元資料を確認</span>}
-   {feedback?.id===b.id&&!pending&&!error&&!loading&&(
-    feedback.warning?<p role="alert" className="w-full text-[var(--red)]">{feedback.warning}</p>:
+   <span>{loading?'送付履歴を確認中…':error?'送付履歴が未確認のため送信停止':!b.invoice_document_id?'発行記録を確認':b.email_status?({accepted:'メールサービス受理済み・到達は未確認',attempting:'送信処理中または結果未確認・再送停止',unknown:'送信結果不明・再送停止',rejected:'送信拒否・再送停止'}[b.email_status]):review(b)?'送信履歴の確認待ち・再送停止':'未送信'}</span>
+   {b.snapshot?<><a className={`${button} inline-flex items-center`} target="_blank" rel="noreferrer" href={`/api/storage-invoices/${b.id}/pdf`}>PDFを確認</a>{!loading&&!error&&b.invoice_document_id&&!b.email_status&&!review(b)&&<button type="button" className={button} disabled={pending||!mailReady} onClick={()=>setSendBill(b)}>送付先を確認</button>}</>:<span>旧請求のため元資料を確認</span>}
+   {feedback[b.id]&&!pending&&!error&&!loading&&(
     b.email_status==='accepted'?<p role="status" className="w-full">メールサービスで受理されました。到達は履歴で確認してください</p>:
-    <p role="alert">送付結果と履歴が一致しません。再送せず記録を確認してください。</p>
+    <p role="alert" className="w-full text-[var(--red)]">{feedback[b.id].error||'送付結果と履歴が一致しません。再送せず記録を確認してください。'}</p>
    )}
+   {!loading&&!error&&(review(b)||b.email_status==='attempting'||b.email_status==='unknown')&&
+    <button type="button" className={button} disabled={pending} onClick={()=>void refresh()}>送付履歴を再確認</button>}
   </div>)}</div>
+  {!loading&&visible.length>shown&&<button type="button" className={button} onClick={()=>setShown(n=>n+50)}>
+   続きを表示（{shown} / {visible.length}件）
+  </button>}
   {sendBill&&<WorkDialog title="請求書メールの確認" close={()=>setSendBill(null)} busy={pending}>
    <div className="p-4 space-y-3 text-sm [overflow-wrap:anywhere]">
    <p>{sendBill.snapshot.document_number} / 宛先 {sendBill.snapshot.input.recipient}</p><p>¥{sendBill.snapshot.total.toLocaleString('ja-JP')} / 支払期限 {sendBill.snapshot.input.due_date} / PDF添付</p>
