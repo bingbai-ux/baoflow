@@ -2,6 +2,7 @@
 
 import { useEffect, useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
+import { reviewSummary } from '@/lib/process/factory-review'
 import { listFactoriesForRfq, type CreatedRfq } from '@/lib/actions/rfq'
 import { getRfqSelectionOptions, previewRfq, createConfirmedRfq, previewRfqEmail, sendConfirmedRfqEmail, type RfqMailPreview } from '@/lib/actions/rfq-v2'
 import { quantityUnit, sharedFields } from '@/lib/process/package-spec'
@@ -50,6 +51,7 @@ export function RfqConfirmFlow({ dealId, products, onClose }: { dealId: string; 
     const invites = recovery.recovered?.invitations
     if (Array.isArray(invites)) setCreated(invites.map(i => ({ ...i, factoryId: null, formUrl: `/external/${i.formToken}` })))
   }, [recovery.recovered])
+  const chosen = options.filter(v => v.quantities.some(q => selected.has(v.id + '/' + q)))
   const input = canonicalRfqInput({ dealId, selection: options.map(v => ({ product_id: v.product_id, variant_id: v.id, quantities: v.quantities.filter(q => selected.has(`${v.id}/${q}`)) })).filter(v => v.quantities.length), factoryIds: [...factoryIds], pendingFactories: name.trim() ? [{ name: name.trim(), email: email.trim() }] : [], responseDeadline: deadline || null, requestMessage: message })
   const signature = JSON.stringify(input)
   useEffect(() => { setPreview(null); setRecipient(0) }, [signature])
@@ -133,7 +135,9 @@ export function RfqConfirmFlow({ dealId, products, onClose }: { dealId: string; 
 <label className="block text-[12px]">工場名で検索<input type="search" value={factorySearch} onChange={e => setFactorySearch(e.target.value)} className="min-h-11 w-full border rounded p-2" />
 </label>
 <div className="flex flex-col gap-1">{factories.filter(f => f.factory_name.toLowerCase().includes(factorySearch.toLowerCase())).map(f => <label key={f.id} className="min-h-11 inline-flex gap-2 items-center text-[12px]">
-<input type="checkbox" checked={factoryIds.has(f.id)} disabled={!f.basic_info_completed} onChange={() => toggle(f.id, true)} />{f.factory_name}{!f.basic_info_completed ? ' — 基本情報を登録してから選択できます' : !f.contact_email ? ' — 宛先未登録（リンク共有可）' : ''}</label>)}</div>{!loading && !factories.length && <p className="text-[12px]">登録工場がありません。工場を登録するか、下の未登録工場を指定してください。</p>}</section>
+<input type="checkbox" checked={factoryIds.has(f.id)} disabled={!f.basic_info_completed || f.marks.all?.decision === 'hold'} onChange={() => toggle(f.id, true)} />
+<span>{f.factory_name}{!f.basic_info_completed ? ' — 基本情報を登録してから選択できます' : !f.contact_email ? ' — 宛先未登録（リンク共有可）' : ''}
+<small className="block text-xs text-[#68595F]">{reviewSummary(f.marks, chosen)}</small></span></label>)}</div>{!loading && !factories.length && <p className="text-[12px]">登録工場がありません。工場を登録するか、下の未登録工場を指定してください。</p>}</section>
       <details>
 <summary className="min-h-11 text-[12px] cursor-pointer">未登録工場への依頼 (任意)</summary>
 <p className="text-[12px]">回答は保存され、登録工場を選んだ後に明示的に取り込めます。</p>

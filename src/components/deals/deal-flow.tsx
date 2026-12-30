@@ -52,7 +52,8 @@ import type {HandoffSummary} from '@/lib/handoffs/types'
 import {workspaceAgenda, workspaceOutlook} from '@/lib/handoffs/workspace'
 import {japanTime} from '@/lib/handoffs/domain'
 import {shippingPath,signalEvidence} from '@/lib/handoffs/signals'
-import { quantityUnit, specIssues } from '@/lib/process/package-spec'
+import { reviewForOrder, type ChoosingFactory } from '@/lib/process/factory-review'
+import { quantityUnit, specIssues, type SpecKind } from '@/lib/process/package-spec'
 import { ProductRegistry } from '@/components/process/product-registry'
 import { WorkDetails, TaskChecklist } from '@/components/process/task-checklist'
 import { CustomerConfirmPanel } from '@/components/process/customer-confirm-panel'
@@ -148,7 +149,7 @@ interface DealFlowProps {
   rfqCount: number
   rfqState: Progress['rfq']
   factoryOrders: FactoryOrderRow[]
-  factories: Array<{ id: string; factory_name: string }>
+  factories: ChoosingFactory[]
   statusHistory: FlowHistoryRow[]
   communications: DealCommunication[]
   /** 再設計 工程3: 顧客の商品内容確認の状態 */
@@ -567,7 +568,7 @@ export function DealFlow({
             const variant=variants.find(v=>v.id===q.variant_id)
             return <div className="space-y-1" key={q.id}>
               <p className="font-bold">{products.find(p=>p.id===variant?.product_id)?.description} · {variant?.variant_label}</p>
-              {q.factory_id?<FactoryOrderLine quote={q} factories={factories} confirmPO/>:
+              {q.factory_id?<FactoryOrderLine quote={q} factories={factories} kind={variant?.specification?.template} confirmPO/>:
                 <p role="alert">工場が未確定の採用明細です。見積の発注先を確認してください。</p>}
             </div>
           })}
@@ -1546,7 +1547,7 @@ function StepDataCheck({
 // ⑩〜⑫ 製作・輸送・到着
 // ---------------------------------------------------------------------------
 
-function StepProduction({ deal, statusIdx, quotes, orders, factories }: { deal: FlowDeal; statusIdx: number; quotes: BuilderQuote[]; orders: FactoryOrderRow[]; factories: Array<{ id: string; factory_name: string }> }) {
+function StepProduction({ deal, statusIdx, quotes, orders, factories }: { deal: FlowDeal; statusIdx: number; quotes: BuilderQuote[]; orders: FactoryOrderRow[]; factories: ChoosingFactory[] }) {
   const approved = quotes.filter(q => q.status === 'approved')
   const allOrdered = approved.length > 0 && approved.every(q => orders.some(o => o.source_quote_id === q.id && o.status === 'ordered'))
   return <div className="space-y-3">
@@ -1561,9 +1562,12 @@ function StepProduction({ deal, statusIdx, quotes, orders, factories }: { deal: 
   </div>
 }
 
-function FactoryOrderLine({ quote, order, factories, confirmPO=false }: { confirmPO?:boolean;quote: BuilderQuote; order?: FactoryOrderRow; factories: Array<{ id: string; factory_name: string }> }) {
+function FactoryOrderLine({ quote, order, factories, kind, confirmPO=false }: { kind?:SpecKind;confirmPO?:boolean;quote: BuilderQuote; order?: FactoryOrderRow; factories: ChoosingFactory[] }) {
   const [confirmed,check]=useState(false)
   const [factoryId, setFactoryId] = useState(quote.factory_id || '')
+  const chosen = factories.find(item => item.id === factoryId)
+  const eligibility = chosen ? reviewForOrder(chosen.marks, kind, quantityUnit(quote.quantity_unit)) : null
+  const held = !chosen || !!eligibility?.blocked
   const [pending, start] = useTransition()
   const router = useRouter(); const { toast } = useUi()
   if (order) return <div className="rounded-[12px] border border-[#AEB8A0] bg-[#FBFAF6] p-3 text-[12px]" role="status">発注済み {order.order_no} · {order.factory?.factory_name || factories.find(f => f.id === order.factory_id)?.factory_name} · {order.quantity.toLocaleString()} {quantityUnit(order.snapshot.quantity_unit)} · 工場単価 ${Number(order.unit_price_usd).toFixed(4)}
@@ -1575,8 +1579,11 @@ function FactoryOrderLine({ quote, order, factories, confirmPO=false }: { confir
   return <div className="rounded-[12px] border border-[#E2E1DA] p-3 flex gap-2 flex-wrap items-center">
     <span className="text-[12px]">見積 v{quote.version} · {quote.quantity?.toLocaleString()} {quantityUnit(quote.quantity_unit)} · 工場単価 ${Number(quote.factory_unit_price_usd).toFixed(4)}</span>
     <select aria-label={`見積v${quote.version}の発注先工場`} value={factoryId} disabled={pending || !!quote.factory_id} onChange={e => setFactoryId(e.target.value)} className="min-h-11 rounded-[10px] border border-[#E2E1DA] px-3 text-[12px]"><option value="">発注先工場を選ぶ</option>{factories.map(f => <option key={f.id} value={f.id}>{f.factory_name}</option>)}</select>
-    {confirmPO&&<label className="inline-flex min-h-11 items-center gap-2 text-sm"><input type="checkbox" checked={confirmed} onChange={e=>check(e.target.checked)}/>仕様・数量・発注先を確認しました</label>}
-    <button type="button" disabled={pending || !factoryId || !quote.variant_id || (confirmPO&&!confirmed)} className="min-h-11 rounded-full bg-[#351E28] text-[#C9A2B8] px-4 text-[12px] font-bold disabled:opacity-50" onClick={() => start(async () => { const r = await createFactoryOrder(quote.id, factoryId); if (r.success) { toast('工場発注を保存しました'); router.refresh() } else toast(r.error || '発注を保存できませんでした', 'warn') })}>{pending ? '保存中…' : 'この内容で工場に発注する'}</button>
+    {eligibility&&<div role="status" className="basis-full text-sm">{eligibility.text}
+      {eligibility.blocked&&<Link href={'/master?tab=factories&id='+factoryId+'&review=1'} className="ux-text-action inline-flex items-center min-h-11 ml-2">工場の評価を確認 →</Link>}
+    </div>}
+    {confirmPO&&!held&&<label className="inline-flex min-h-11 items-center gap-2 text-sm"><input type="checkbox" checked={confirmed} onChange={e=>check(e.target.checked)}/>仕様・数量・発注先を確認しました</label>}
+    <button type="button" disabled={pending || held || !factoryId || !quote.variant_id || (confirmPO&&!confirmed)} className="min-h-11 rounded-full bg-[#351E28] text-[#C9A2B8] px-4 text-[12px] font-bold disabled:opacity-50" onClick={() => start(async () => { const r = await createFactoryOrder(quote.id, factoryId); if (r.success) { toast('工場発注を保存しました'); router.refresh() } else toast(r.error || '発注を保存できませんでした', 'warn') })}>{pending ? '保存中…' : 'この内容で工場に発注する'}</button>
   </div>
 }
 

@@ -54,7 +54,7 @@ try {
     )::text)`)
   const privacy=database=>{
     assert.equal(sql(database,`select count(*) from pg_class c join pg_namespace n on n.oid=c.relnamespace
-      where c.relkind='r' and (n.nspname='public' or n.nspname in ('bao_spec','bao_handoffs','bao_freight'))
+      where c.relkind='r' and (n.nspname='public' or n.nspname like 'bao\\_%')
       and (not c.relrowsecurity or has_table_privilege('anon',c.oid,'truncate') or has_table_privilege('authenticated',c.oid,'truncate')
         or (n.nspname<>'public' and (has_table_privilege('anon',c.oid,'select') or has_table_privilege('authenticated',c.oid,'select'))))`),'0')
     assert.equal(sql(database,`select string_agg(proname,',' order by proname) from pg_proc p

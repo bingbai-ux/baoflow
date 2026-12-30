@@ -427,6 +427,13 @@ for(const pendingSpec of [false,true])test(pendingSpec
   await rejected(order(belowMinimum),/採用見積/)
   const orders=()=>required(sales.from('factory_purchase_orders').select('id,source_quote_id,factory_id,snapshot,quantity,unit_price_usd').eq('deal_id',deal))
   expect(await orders()).toEqual([])
+  for (const [i,kind] of ['cup','bag','film'].entries()) {
+    const q=selected[i]
+    const review={kind,decision:'approved',reviewed_on:today,valid_through:validUntil,
+      equipment:'SYNTH-PRESS',checks:'SYNTH-CHECK',capacity:'500',unit:q.quantity_unit,
+      evidence:'SYNTH-AUDIT',action:'INTERNAL-MULTI'}
+    await required(sales.rpc('phase1_record_factory_review',{p_id:uuid(),p_factory:q.factory_id,p_revision:i===2?1:0,p_review:review}))
+  }
   const calls=await Promise.all([...selected,selected[2]].map(q=>required(order(q))))
   expect(calls[2].orderId).toEqual(calls[3].orderId)
   const issued=await orders()

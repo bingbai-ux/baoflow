@@ -61,6 +61,12 @@ const server=http.createServer(async(req,res)=>{
  if(url.pathname.includes('/rpc/')){
   if(table==='archive_deal_safely'){if(!['sales','admin'].includes(db.profiles[0].role)){send({message:'Sales only'},403);return}const d=db.deals.find(x=>x.id===input.p_deal_id);if(!d){send({message:'Not found'},404);return}Object.assign(d,{archived_at:input.p_archive?now:null,archived_by:input.p_archive?IDs.user:null,archive_reason:input.p_archive?input.p_reason:null,archive_note:input.p_note});send(null);return}
 
+  if(table==='phase1_factory_choices'){
+   const rows=[...db.factories].sort((a,b)=>a.factory_name.localeCompare(b.factory_name)||a.id.localeCompare(b.id))
+   const offset=Number(url.searchParams.get('offset')||0),limit=Number(url.searchParams.get('limit')||200)
+   res.setHeader('content-range',String(offset)+'-'+String(Math.max(offset,Math.min(offset+limit,rows.length)-1))+'/'+rows.length)
+   send(rows.slice(offset,offset+limit).map(f=>({marks:{},...f})));return
+  }
   if(table==='phase1_handoff_summaries'||table==='phase1_customer_dates'||table==='phase1_handoff_details'){
    const summary=id=>({desiredOn:db.deals.find(d=>d.id===id)?.desired_delivery_date??null,firstForecastOn:null,originalOn:null,agreedOn:null,etaOn:null,etaFrom:null,actualOn:null,proposedOn:null,updatedAt:null,nextUpdateAt:null,risk:false,openCount:0,next:null,planCount:0,receivedCount:0,partial:false})
    if(table==='phase1_handoff_details'){
