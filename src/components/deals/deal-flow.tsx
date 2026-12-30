@@ -278,7 +278,7 @@ export function DealFlow({
   const work=contracted?orderWork(deal.simple_status,approvedQuotes.length,orderFacts,regular,facts):regular
   const {focus,signal,primary,reviewReceipts,complete}=workspaceAgenda(handoff,asOf,!!financeHold,received)
   const followUp=archived?null:focus?{...work,label:focus.action,party:focus.party,reason:focus.reason}
-    :primary?{...work,label:primary.action,party:primary.party,reason:'回答期限　'+japanTime(primary.dueAt)}
+    :primary?{...work,label:primary.action,party:primary.party,reason:(primary.noticeStatus==='draft'?'通知未送信 ・ ':'')+'回答期限　'+japanTime(primary.dueAt)}
     :reviewReceipts?{...work,label:handoff?.awaitingPlan?'残りの出荷予定を確認':'残りの便の受領を確認',party:'us' as const,
       reason:handoff?.awaitingPlan?'配送計画がない発注があります。':'まだ受領を確認できていない便があります。'}:null
   const action = followUp || financeHold || work
@@ -288,7 +288,7 @@ export function DealFlow({
   const customerContact = action.step === 3 ? confirmation.contactName : action.step === 6 ? facts.offer?.contactName
     : action.step === 8 ? facts.invoice?.contactName : action.step === 12 ? facts.receipt?.contactName : null
   const ordered = new Set(factoryOrders.filter(o => o.status === 'ordered').map(o => o.factory_id))
-  const responsible = signal?.owner || (primary ? primary.owner || '担当未定' : party === 'us' ? deal.sales_user?.display_name
+  const responsible = signal?.owner || (primary ? primary.owner || (party === 'us' ? '担当未定' : null) : party === 'us' ? deal.sales_user?.display_name
     : party === 'client' ? customerContact || deal.client_name_text
     : party === 'carrier' ? shipment.carrier
     : party === 'factory' && action.step >= 9 && ordered.size === 1

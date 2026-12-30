@@ -168,6 +168,12 @@ test('shipment and notice alerts · expired assumptions trigger staff review, ne
   assert.match(contactReview({...due,noticeStatus:'rejected'})!.action,/失敗理由/)
   assert.match(contactReview({...due,noticeStatus:'accepted'})!.action,/回答と送付先を照合/)
   assert.equal(contactReview({...due,priority:4,noticeStatus:'accepted'}),null)
+  const unsent={...schedule,next:{...due,priority:4,dueAt:'2027-01-20T17:00+09:00',noticeStatus:'draft' as const},openCount:1}
+  assert.equal(foldedSummary(unsent,true).badge,'通知未送信')
+  assert.equal(view(unsent).reason,'通知未送信')
+  assert.equal(view(unsent).party,due.party)
+  assert.equal(view(unsent).nextLabel,due.action)
+  assert.equal(foldedSummary({...unsent,next:{...unsent.next,noticeStatus:'accepted'}},true).badge,'回答待ち')
   const late=view({...schedule,next:{...due,noticeStatus:'accepted'},openCount:1})
   assert.equal(late.party,'us')
   assert.equal(late.focus?.origin,'notice')

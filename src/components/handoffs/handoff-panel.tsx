@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
-import { contactReview, dateReview, shippingFocus, shippingPath, signalEvidence, type ShippingSignal } from '@/lib/handoffs/signals'
+import { contactReview, dateReview, staffFocus, workCount, shippingFocus, shippingPath, signalEvidence, type ShippingSignal } from '@/lib/handoffs/signals'
 import { getHandoffDetails, saveHandoff } from '@/lib/actions/handoffs'
 import { spareLabel } from '@/lib/handoffs/priority'
 import { receiptVariance } from '@/lib/handoffs/forecast'
@@ -44,16 +44,10 @@ function Dates({ d, now, open, more, busy }: {
       </div>
       {s.planCount > 0 && <p>{s.partial && '一部受領済み ・ '}全数受領した便　{s.receivedCount} / {s.planCount}便
         {s.partial && s.planCount === s.receivedCount && ' ・ 未手配の残数を確認してください'}</p>}
-      <p>合意日　<strong>{s.agreedOn ? day(s.agreedOn) : '未合意'}</strong>　希望日　{day(s.desiredOn)}</p>
-      {!s.actualOn && (forecast || s.nextUpdateAt) && <p className={muted}>
-        {shifted && <span className="block font-semibold text-[var(--ink)]">
-          前回の見込み　{showRange(d.publication?.beforeFrom||null,before)} ・ {compareDay(s.etaOn,before,'前回の最終日')}
-        </span>}
-        {forecast && <>{bases[forecast.basis]} ・ {forecast.reason}<br />見込みの更新　{japanTime(forecast.at)}<br /></>}
-        次の更新予定　{japanTime(s.nextUpdateAt)}（日本時間）
-      </p>}
+      {(staff || !s.proposedOn) && <p>合意日　<strong>{s.agreedOn ? day(s.agreedOn) : '未合意'}</strong>　希望日　{day(s.desiredOn)}</p>}
       {!!s.proposedOn && latest && <div className="rounded-input bg-[var(--tint)] p-3 space-y-2">
-        <p><strong>納品日の提案　{day(s.proposedOn)}</strong> ・ {staff ? 'お客様の回答待ち' : 'ご回答ください'}</p>
+        {!staff && <p>{s.agreedOn ? '現在の合意日　'+day(s.agreedOn) : '希望日　'+day(s.desiredOn)+' ・ 未合意'}</p>}
+        <p><strong>{staff ? '納品日の提案' : '変更案'}　{day(s.proposedOn)}</strong>{staff && ' ・ お客様の回答待ち'}</p>
         <p>{latest.reason}</p><p className={muted}>回答期限　{japanTime(latest.nextAt)}（日本時間）</p>
         {answer && <div className={links}>
           <button type="button" className="work-primary min-h-11" disabled={busy} onClick={() => open({kind:'accept'})}>{operations.accept}</button>
@@ -63,6 +57,14 @@ function Dates({ d, now, open, more, busy }: {
       {latest?.kind === 'propose' && !s.proposedOn && !s.actualOn && !d.readonly &&
         <p>提案の回答期限を過ぎました。{staff ? '日程を確認し、もう一度提案してください。' : '担当者に次の日程をご確認ください。'}</p>}
       {latest?.kind === 'decline' && !s.actualOn && <p>再調整の依頼 ・ {latest.reason}</p>}
+      {!s.actualOn && (forecast || s.nextUpdateAt) && <div className={muted}>
+        {shifted && <span className="block font-semibold text-[var(--ink)]">
+          前回の見込み　{showRange(d.publication?.beforeFrom||null,before)} ・ {compareDay(s.etaOn,before,'前回の最終日')}
+        </span>}
+        {forecast && <>{bases[forecast.basis]}{(!s.proposedOn || forecast.reason !== latest?.reason) && ' ・ '+forecast.reason}<br />
+          見込みの更新　{japanTime(forecast.at)}<br /></>}
+        次の更新予定　{japanTime(s.nextUpdateAt)}（日本時間）
+      </div>}
       {staff && !s.actualOn && !d.readonly && <div className={links}>
         <button className={button} disabled={busy} type="button" onClick={() => open({kind:'forecast'})}>{operations.forecast}</button>
         <button className={button} disabled={busy} type="button" onClick={() => open({kind:'propose'})}>{operations.propose}</button>
@@ -144,6 +146,9 @@ function SourceWork({ dealId, s }: { dealId: string; s: HandoffSummary }) {
 
 function Reminder({task}: {task:Task}) {
   const review=contactReview(task)
+  if (task.noticeStatus === 'draft' && !review) {
+    return <p className={muted}>通知は未送信です。連絡済みか確認してください。</p>
+  }
   return review ? <p className="text-[var(--amber)]">{review.reason} ・ 運営の対応　{review.action}。自動送信は行いません。</p> : null
 }
 
@@ -206,7 +211,14 @@ function Panel({ dealId, audience, defaultOpen, readOnly, initial, correspondenc
   const retry = useRef<{ id: string; content: string } | null>(null)
   const staff = audience === 'staff'
   const anchor = `${staff ? 'handoff' : 'delivery'}-${dealId}`
-  const preview = foldedSummary(data?.summary || (error ? null : initial),staff)
+  const current = data?.summary || (error ? null : initial)
+  const preview = foldedSummary(current,staff)
+  const focus = staff && current ? staffFocus(current) : null
+  const taskFirst = staff && (!focus || focus.origin === 'notice') && data?.tasks.some(t => t.id === data.summary.next?.id)
+  const assignments = staff && data && <Assignments d={data} now={now} open={setEdit} busy={busy} />
+  const refresh = !edit && <button type="button" disabled={busy} className="min-h-11 text-[var(--accent)] font-bold" onClick={() => void request()}>
+    {busy ? '読み込み中…' : error ? '再試行' : '最新の情報に更新'}
+  </button>
 
   useEffect(() => {
     const reveal = () => {
@@ -271,7 +283,7 @@ function Panel({ dealId, audience, defaultOpen, readOnly, initial, correspondenc
     }
   }
 
-  return <details ref={container} className="case-extra min-w-0 [overflow-wrap:anywhere]" id={anchor}
+  return <details ref={container} className="case-extra group/dates min-w-0 [overflow-wrap:anywhere]" id={anchor}
     onToggle={event => {
       if (event.target !== event.currentTarget || !event.currentTarget.open || edit || locked.current) return
       setData(null)
@@ -282,22 +294,24 @@ function Panel({ dealId, audience, defaultOpen, readOnly, initial, correspondenc
         ['回答待ち','一部受領済み'].includes(preview.badge) ? 'bg-[var(--row)]' : 'bg-[var(--alert)] text-[var(--amber)]'
       }`}>{preview.badge}</span>}
       {preview.base}
-      {preview.detail && <span className="ml-2 text-[12.5px] font-normal">{preview.detail}</span>}
+      {staff && current && workCount(current)>0
+        ? <span className="ml-2 text-[12.5px] font-normal">未完了 {workCount(current)}件</span>
+        : !staff && preview.detail && <span className="ml-2 text-[12.5px] font-normal group-open/dates:hidden">{preview.detail}</span>}
     </summary>
     <div className="min-w-0 space-y-3" aria-busy={busy}>
-      {!edit && <div className={links}>
-        <button type="button" disabled={busy} className="min-h-11 text-[var(--accent)] font-bold" onClick={() => void request()}>
-          {busy ? '読み込み中…' : error ? '再試行' : '最新の情報に更新'}
-        </button>
+      {!edit && (busy || error || message) && <div className={links}>
+        {(busy || error) && refresh}
         {message && <span role="status">{message}</span>}
         {error && <p role="alert">{error}</p>}
       </div>}
       {data && <>
+        {taskFirst && assignments}
         {staff && <SourceWork dealId={dealId} s={data.summary}/>}
         {staff && correspondence && !data.readonly && <ContactReview dealId={dealId} details={data} correspondence={correspondence} now={now}/>}
         <Dates d={data} now={now} busy={busy} open={setEdit} more={() => void request(undefined, data.dates.at(-1)?.id)} />
         {staff && <PriorityNote d={data} now={now} open={setEdit} busy={busy} />}
-        {staff && <Assignments d={data} now={now} open={setEdit} busy={busy} />}
+        {!taskFirst && assignments}
+        {!busy && !error && refresh}
         {edit && <Editor dealId={dealId} clearError={()=>setError(null)} edit={edit} details={data} busy={busy} error={error} close={() => {
           setEdit(null)
           setError(null)

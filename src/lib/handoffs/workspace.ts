@@ -107,7 +107,7 @@ export function caseView(r: CaseListRow, s: HandoffSummary | undefined, selfId: 
     : (focus?.priority ?? task?.priority) === 4 ? 5 : mine ? 6 : party === 'us' ? 7 : 8
   const reason = critical ? (focus?.reason || '重要な懸念') : funds ? '着金確認' : breach ? '合意日超過の懸念'
     : focus ? focus.reason : overdue ? '回答期限超過' : short ? spareLabel(spare) : scheduleRisk ? '日程を確認' :
-    late ? '希望納期超過' : r.financialHold ? '金額・承認の確認' : waiting ? '後続'+waiting+'件待ち'
+    late ? '希望納期超過' : r.financialHold ? '金額・承認の確認' : primary?.noticeStatus === 'draft' ? '通知未送信' : waiting ? '後続'+waiting+'件待ち'
     : task?.priority === 2 ? '次工程に必要' : missingOwner ? '担当未定' : s?.criteria?.contracted ? '契約優先' : ''
   const updatedAt = s?.updatedAt && (!r.last_activity_at || Date.parse(s.updatedAt)>Date.parse(r.last_activity_at))
     ? s.updatedAt : r.last_activity_at

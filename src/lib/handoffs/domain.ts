@@ -54,7 +54,7 @@ export function foldedSummary(s: HandoffSummary | null | undefined, staff: boole
   }
   const badge = task?.priority === 0 ? '重要' : task?.priority === 1 ? '期限超過' :
     task?.party === 'us' && !task.owner ? '担当未定' : s.risk ? '日程を確認' :
-      task?.party === 'us' ? '要対応' : task ? '回答待ち' : ''
+      task?.party === 'us' ? '要対応' : task?.noticeStatus === 'draft' ? '通知未送信' : task ? '回答待ち' : ''
   return { base, badge, detail:task ? `${task.owner || PARTY[task.party]} ・ ${task.action} ・ 未完了${workCount(s)}件` : '' }
 }
 

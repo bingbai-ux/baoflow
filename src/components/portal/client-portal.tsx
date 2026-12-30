@@ -59,7 +59,7 @@ export function ClientPortal({ clientName, items, requests, inbound, outbound, d
       <div>
         <h1 className="font-display text-[20px] font-bold">{clientName} さま</h1>
         <p className="text-[12px] text-[#84787D] mt-0.5">
-          {tab === 'order' ? '商品ごとの出荷数とお届け先を入力してください。' : tab === 'stock' ? '倉庫にお預かりしている商品です。' : tab === 'deals' ? '日程を開くと、到着見込みと合意日を確認できます。新しい納品日の提案にはご回答ください。'
+          {tab === 'order' ? '商品ごとの出荷数とお届け先を入力してください。' : tab === 'stock' ? '倉庫にお預かりしている商品です。' : tab === 'deals' ? '日程を開いて、到着見込みや納品日の提案をご確認ください。'
             : tab === 'history' ? '依頼ごとの承認と出荷の状況を確認できます。' : '発送済みの便を選び、数量と追跡番号を確認します。'}
           {tab === 'stock' && inbound.length > 0 && (
             <span className="inline-block ml-2 rounded-full bg-[#D7EFFF] text-[#33566F] text-[10.5px] font-bold px-2 py-[2px]">
@@ -126,13 +126,16 @@ function DealsTab({ deals, dates, inbound, today }: Pick<Props,'deals'|'dates'|'
       const index = SIMPLE_STATUS_ORDER.indexOf(status)
       const next = index >= 0 ? clientSteps[status] : null
       const pending = shipments.get(d.id) || []
+      const agreement = dates.rows[d.id]?.agreedOn
       return <li className="client-journey" key={d.id}>
         <div><small>{d.deal_code}</small><h2>{d.deal_name || '案件名未設定'}</h2>
           <b>{index >= 0 ? SIMPLE_STATUS_CONFIG[status].label : '状況を確認中'}</b></div>
         {index >= 0 && <div role="img" aria-label={`お客様向けの進捗 ${index + 1} / ${SIMPLE_STATUS_ORDER.length} ${SIMPLE_STATUS_CONFIG[status].label}`}>
           {SIMPLE_STATUS_ORDER.map((s,i)=><span key={s} data-stage={i===index?'now':i<index?'past':'future'} />)}
         </div>}
-        <div><span>希望納期　{d.desired_delivery_date ? <time dateTime={d.desired_delivery_date}>{formatDate(d.desired_delivery_date)}</time> : '未設定'}</span></div>
+        {agreement
+          ? <div><span>合意済みの納品日　<time dateTime={agreement}>{formatDate(agreement)}</time></span></div>
+          : <div><span>希望納期　{d.desired_delivery_date ? <time dateTime={d.desired_delivery_date}>{formatDate(d.desired_delivery_date)}</time> : '未設定'}</span></div>}
         <CustomerDates dealId={d.id} initial={dates.rows[d.id]} />
         {pending.length > 0 && <details>
           <summary>倉庫への入庫予定 {pending.length}件</summary>
