@@ -12,6 +12,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { PDFDocument, rgb } from 'pdf-lib'
 import fontkit from '@pdf-lib/fontkit'
 import * as queue from '../src/lib/shipping/queue'
+import * as warehouseAccess from '../src/lib/warehouse/access'
 import * as types from '../src/lib/shipping/types'
 import * as legacyWork from '../src/lib/shipping/partner-work'
 import type { ShippingAudience, ShippingOrder } from '../src/lib/shipping/queue'
@@ -73,7 +74,18 @@ test('customer, carrier and factory routes carry the exact PO and plan; invalid 
     './queue':queue,'@/lib/supabase/server':{createClient:async()=>db},
     '@/lib/actions/shipment-workflow':{getShipmentWorkflow:async()=>{legacyReads++;return legacy}},
   })
-  const page=(path:string)=>moduleUnderTest<Page>('src/app/'+path+'/page.tsx',{...pageModules,'@/lib/shipping/detail':detail})
+  let access:{data:unknown;error:boolean}={data:{kind:'shipping',clients:[]},error:false}
+  const navigation=moduleUnderTest('src/lib/warehouse/navigation.ts',{
+    './access':warehouseAccess,
+    '@/lib/supabase/server':{createClient:async()=>({rpc:async(name:string)=>{
+      assert.equal(name,'phase1_warehouse_directory')
+      return access
+    }})},
+  })
+  const page=(path:string)=>moduleUnderTest<Page>('src/app/'+path+'/page.tsx',{...pageModules,
+    '@/components/external/portal-shell':{PortalShell:({children,deliveryOnly}:{children:React.ReactNode;deliveryOnly?:boolean})=>
+      React.createElement('div',{'data-delivery':deliveryOnly?'only':'all'},children)},
+    '@/lib/warehouse/navigation':navigation,'@/lib/shipping/detail':detail})
   const paths={client:'portal/shipments/[id]',factory:'factory/orders/[id]/shipping',logistics:'logistics/shipments/[id]'}
   for (const actor of ['client','logistics','factory'] as ShippingAudience[]) {
     const target=page(paths[actor])
@@ -83,6 +95,16 @@ test('customer, carrier and factory routes carry the exact PO and plan; invalid 
     const html=await render('po','plan')
     assert.match(html,new RegExp('portal/'+actor+'/po/plan'))
     assert.equal(html.includes('proof/client/po'),actor==='client')
+    assert.equal(html.includes('data-delivery="only"'),actor==='logistics')
+    if (actor==='logistics') {
+      access={data:{kind:'warehouse',clients:[]},error:false}
+      assert.match(await render('po','plan'),/data-delivery="all"/)
+      access={data:{kind:'shipping',clients:[{company_name:'Unexpected'}]},error:false}
+      await assert.rejects(render('po','plan'),/物流の担当範囲/)
+      access={data:{kind:'shipping',clients:[]},error:true}
+      await assert.rejects(render('po','plan'),/物流の担当範囲/)
+      access={...access,error:false}
+    }
     assert.doesNotMatch(html,/legacy/)
     for (const invalid of ['', 'foreign',['plan','plan']]) assert.match(await render('po',invalid),/role="alert"/)
     assert.match(await render('foreign'),/role="alert"/)
