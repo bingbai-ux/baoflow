@@ -269,7 +269,7 @@ function PhotoUpload({ item }: { item: InventoryItemRow }) {
   }
 
   return (
-    <div className="flex items-center gap-2.5 mb-3">
+    <div className="flex flex-wrap items-center gap-2.5 mb-3">
       {item.thumbnail_url ? (
         // eslint-disable-next-line @next/next/no-img-element
         <img src={item.thumbnail_url} alt="" className="w-14 h-14 rounded-[12px] object-cover border border-[#E2E1DA]" />
@@ -282,11 +282,11 @@ function PhotoUpload({ item }: { item: InventoryItemRow }) {
         type="button"
         onClick={() => inputRef.current?.click()}
         disabled={uploading}
-        className="rounded-full bg-white border border-[#E2E1DA] text-[#351E28] text-[10.5px] font-bold px-2.5 py-1 hover:bg-white disabled:opacity-40"
+        className="min-h-11 shrink-0 whitespace-nowrap rounded-full bg-white border border-[#E2E1DA] text-[#351E28] text-[12px] font-bold px-3 focus-visible:outline-2 focus-visible:outline-[var(--accent)] disabled:opacity-40"
       >
         {uploading ? 'アップロード中…' : item.thumbnail_url ? '写真を差し替え' : '写真を追加'}
       </button>
-      <span className="text-[10px] text-[#84787D]">クライアントのポータルにも表示されます</span>
+      <span className="text-[11px] text-[var(--muted)]">お客様の画面にも表示されます</span>
       <input
         ref={inputRef}
         type="file"
@@ -388,7 +388,7 @@ function NewItemForm({
   onDone: () => void
 }) {
   const {submit:save,locked,pending,feedback}=useStockEntry(actor,'new',onDone)
-  const [f, setF] = useState({
+  const initial=()=>({
     item_name: '',
     item_code: '',
     spec_note: '',
@@ -401,6 +401,14 @@ function NewItemForm({
     first_arrived_at: todayInJapan(),
     note: '',
   })
+  const [f, setF] = useState(initial)
+  function changeRecipient(client_id:string,deal_id:string){
+    const switching=(f.client_id&&client_id!==f.client_id)||(f.deal_id&&deal_id!==f.deal_id)
+    const clear=switching&&(f.item_name||f.item_code||f.spec_note||f.first_quantity||f.first_cartons||
+      f.warehouse_name||f.note||f.unit!=='個'||f.first_arrived_at!==todayInJapan())
+    if(clear&&!window.confirm('登録先を変更すると、入力中の商品名・数量・メモなどを破棄します。変更しますか？'))return
+    setF({...(clear?initial():f),client_id,deal_id})
+  }
   const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) =>
     setF((prev) => ({ ...prev, [k]: e.target.value }))
 
@@ -439,7 +447,7 @@ function NewItemForm({
           クライアント
           <select value={f.client_id} onChange={e=>{
             const client_id=e.currentTarget.value
-            setF(prev=>({...prev,client_id,deal_id:''}))
+            changeRecipient(client_id,'')
           }} className={inputCls}>
             <option value="">未指定（社内のみ）</option>
             {clients.map((c) => (
@@ -452,7 +460,7 @@ function NewItemForm({
           <select value={f.deal_id} onChange={e=>{
             const deal_id=e.currentTarget.value
             const customer=deals.find(d=>d.id===deal_id)?.client_id
-            setF(prev=>({...prev,deal_id,client_id:customer||prev.client_id}))
+            changeRecipient(customer||f.client_id,deal_id)
           }} className={inputCls}>
             <option value="">(なし)</option>
             {deals.filter(d=>!f.client_id||!d.client_id||d.client_id===f.client_id).map((d) => (

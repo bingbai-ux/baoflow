@@ -93,7 +93,7 @@ function ManualInbound({ actor, clients, items }: { actor:string; clients: Clien
   const clientItems = items.filter((i) => i.client_id === clientId)
 
   const selected=clientItems.find(i=>i.id===itemId)
-  const {pending,locked,feedback,submit:save}=useStockEntry(actor,'warehouse',()=>{
+  function resetEntry(){
     setItemId('')
     setSeen(null)
     setNewName('')
@@ -102,7 +102,12 @@ function ManualInbound({ actor, clients, items }: { actor:string; clients: Clien
     setNote('')
     setDate(todayInJapan())
     setUnit('個')
-  })
+  }
+  const {pending,locked,feedback,submit:save}=useStockEntry(actor,'warehouse',resetEntry)
+  function canChangeTarget(){
+    const edited=qty||cartons||note||newName||unit!=='個'||date!==todayInJapan()
+    return !edited||window.confirm('入庫先を変更すると、入力中の商品名・数量・メモなどを破棄します。変更しますか？')
+  }
   const submit=()=>{
     if(!clientId)return toast('クライアントを選んでください','warn')
     if(itemId){
@@ -129,9 +134,9 @@ function ManualInbound({ actor, clients, items }: { actor:string; clients: Clien
         <select
           value={clientId}
           onChange={(e) => {
+            if(!canChangeTarget())return
             setClientId(e.target.value)
-            setItemId('')
-            setSeen(null)
+            resetEntry()
           }}
           className={inputCls}
         >
@@ -147,18 +152,17 @@ function ManualInbound({ actor, clients, items }: { actor:string; clients: Clien
         商品(登録済みから選ぶ / 新規)
         {!clientId&&<span className="block text-[11px] mb-1">先にクライアントを選択してください。</span>}
         <select value={itemId} onChange={e=>{
+          if(!canChangeTarget())return
           const value=e.currentTarget.value
           const item=clientItems.find(i=>i.id===value)
+          resetEntry()
           setSeen(item?stockVersion(item):null)
           setItemId(value)
-          setQty('')
-          setCartons('')
         }} className={inputCls} disabled={!clientId}>
           <option value="">新規商品(下に名前を入力)</option>
           {clientItems.map((i) => (
             <option key={i.id} value={i.id}>
-              {i.item_name}(現在 {i.quantity_on_hand}
-              {i.unit})
+              {i.item_name}{i.item_code?' · '+i.item_code:''}
             </option>
           ))}
         </select>
@@ -168,6 +172,7 @@ function ManualInbound({ actor, clients, items }: { actor:string; clients: Clien
         {qty&&Number.isSafeInteger(Number(qty))&&Number(qty)>0&&
           <> → 入庫後　{(seen.quantity+Number(qty)).toLocaleString('ja-JP')}{seen.unit}</>}
       </p>}
+      <fieldset disabled={!clientId} className="min-w-0 space-y-3">
       {!itemId && (
         <div className="grid grid-cols-[minmax(0,1fr)_5rem] gap-3">
         <label className="block text-[12px] text-[var(--muted)]">
@@ -202,6 +207,7 @@ function ManualInbound({ actor, clients, items }: { actor:string; clients: Clien
       >
         {pending ? '記録中…' : 'この内容で入庫する'}
       </button>
+      </fieldset>
       </fieldset>
     </div>
   )

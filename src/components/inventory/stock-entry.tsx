@@ -33,9 +33,10 @@ export function useStockEntry(actor:string,slot:string,onDone:()=>void){
   },[key])
 
   const uncertain=result?.state==='unknown'
+  const changed=result?.state==='rejected'&&!!result.review
   const disabled=ready!==key||pending||blocked
   async function submit(command:StockEntry|null){
-    if(busy.current||disabled||(uncertain&&command!==null)||(!command&&!request))return
+    if(busy.current||disabled||((uncertain||changed)&&command!==null)||(!command&&!request))return
     busy.current=true
     setPending(true)
     try{
@@ -66,7 +67,6 @@ export function useStockEntry(actor:string,slot:string,onDone:()=>void){
       }
       if(response.state==='recorded'){
         toast((command?'入出庫を記録しました':'前回の入出庫は記録済みです')+' ・ '+japanTime(response.createdAt))
-        router.refresh()
         onDone()
       }
     }finally{busy.current=false;setPending(false)}
@@ -74,11 +74,14 @@ export function useStockEntry(actor:string,slot:string,onDone:()=>void){
   const feedback=blocked?<p role="alert">{storageProblem}</p>:result&&result.state!=='recorded'?
     <div className="text-[13px] leading-relaxed my-2 p-3 rounded-input bg-[var(--row)]">
       <p role="alert">{result.message}</p>
+      {changed&&!request&&<button type="button" disabled={disabled}
+        onClick={()=>{setResult(null);onDone();router.refresh()}}
+        className="min-h-11 font-semibold text-[var(--accent)]">入力を破棄して最新の情報に戻る</button>}
       {request&&<div className="flex gap-3 flex-wrap items-center">
         <span>受付番号　{request.slice(0,8)}</span>
         <button type="button" disabled={disabled} onClick={()=>void submit(null)}
           className="min-h-11 font-semibold text-[var(--accent)]">{pending?'確認中…':'記録結果を照合'}</button>
       </div>}
     </div>:null
-  return {pending,locked:disabled||uncertain,feedback,submit}
+  return {pending,locked:disabled||uncertain||changed,feedback,submit}
 }

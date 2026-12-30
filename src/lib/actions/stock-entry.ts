@@ -34,7 +34,7 @@ export async function manualStock(actor:string,request:string,command:StockEntry
     p_seen:command?.kind==='movement'?command.seen:null,
   })
   const result=stockResult(data,error,command===null)
-  if(result.state==='recorded'||error?.message==='STOCK_DENIED'||error?.code==='42501'||error?.message==='WAREHOUSE_DENIED'){
+  if(result.state==='recorded'||(result.state==='rejected'&&result.review)||error?.message==='STOCK_DENIED'||error?.code==='42501'||error?.message==='WAREHOUSE_DENIED'){
     revalidatePath('/inventory')
     revalidatePath('/logistics')
   }

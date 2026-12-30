@@ -88,6 +88,11 @@ test('受付結果 · 読み戻しは正しい記録と入出庫番号が必要�
   }
   assert.equal(stockResult({state:'unconfirmed'},null,false).state,'unknown')
   assert.equal(stockResult({state:'unconfirmed'},null,true).state,'unconfirmed')
+  assert.match(stockResult(null,{message:'STOCK_CHANGED'},false).state,/rejected/)
+  assert.deepEqual(['STOCK_CHANGED','STOCK_DEAL_CHANGED','STOCK_DENIED'].map(message=>{
+    const result=stockResult(null,{message},false)
+    return result.state==='rejected'?result.review:null
+  }),['stock','deal',undefined])
   for(const message of ['STOCK_CHANGED','STOCK_DEAL_CHANGED','STOCK_DENIED','在庫が足りません']){
     assert.equal(stockResult(null,{code:'P0001',message},false).state,'rejected')
     assert.equal(stockResult(null,{code:'P0001',message},true).state,'unknown')

@@ -22,7 +22,8 @@ export type StockEntry =
 
 export type StockResult =
   | {state:'recorded';itemId:string;movementId:string;createdAt:string}
-  | {state:'unconfirmed'|'unknown'|'rejected';message:string}
+  | {state:'unconfirmed'|'unknown';message:string}
+  | {state:'rejected';message:string;review?:'stock'|'deal'}
 
 export const stockId=/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i
 export const lostStockResult:StockResult={state:'unknown',message:'記録結果を確認できません。この受付番号で結果を照合してください。'}
@@ -31,8 +32,8 @@ export function stockResult(data:unknown,error:{code?:string;message:string}|nul
   if(error){
     const rejected=(message:string):StockResult=>({state:'rejected',message})
     if(check||error.message==='STOCK_REQUEST_CHANGED')return lostStockResult
-    if(error.message==='STOCK_CHANGED')return rejected('入力中に在庫が変わりました。最新の数量と記録を確認し、もう一度入力してください。')
-    if(error.message==='STOCK_DEAL_CHANGED')return rejected('案件と取引先の組み合わせを確認してください。')
+    if(error.message==='STOCK_CHANGED')return {state:'rejected',review:'stock',message:'入力中に在庫が変わったため記録しませんでした。最新の数量と履歴を確認してから入力し直してください。'}
+    if(error.message==='STOCK_DEAL_CHANGED')return {state:'rejected',review:'deal',message:'案件と取引先の組み合わせが変わったため記録しませんでした。登録先を選び直してください。'}
     if(['42501','PGRST202','42883'].includes(error.code??'')||/^(STOCK_DENIED|WAREHOUSE_)/.test(error.message)){
       return rejected('現在の担当範囲で記録できませんでした。担当者と登録先を確認してください。')
     }
