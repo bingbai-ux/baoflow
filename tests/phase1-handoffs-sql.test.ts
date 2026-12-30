@@ -182,6 +182,46 @@ test('handoffs SQL · authorization, immutable versions, obligations, per-plan e
       assert.equal(current.etaOn,day(9))
       assert.equal(current.risk,false)
     })
+    await t.test('private priority terms cannot affect pricing, shared deadlines or the client view',async () => {
+      const input={kind:'priority',clientId:company,previousId:null,reserveDays:3,exposureYen:12345,contracted:true,evidence:'internal contract'}
+      const id=uuid()
+      await actor(customer)
+      await assert.rejects(change(input,id),/HANDOFF_DENIED/)
+      await actor(staff)
+      const before=await details()
+      assert.equal(before.summary.criteriaClient,company)
+      for(const wrong of [{reserveDays:-1},{reserveDays:0.2},{reserveDays:'5'},{reserveDays:10000},
+          {exposureYen:-3},{exposureYen:'0'},{exposureYen:1e15},{contracted:1},{extra:true},{evidence:' \t　'},
+          {previousId:undefined},{evidence:null},{contracted:undefined}]) {
+        await assert.rejects(change({...input,...wrong}),/HANDOFF_INPUT/)
+      }
+      await assert.rejects(change({...input,clientId:other}),/HANDOFF_CHANGED/)
+      assert.equal((await change(input,id)).rows[0].reply.replayed,false)
+      assert.equal((await change(input,id)).rows[0].reply.replayed,true)
+      await assert.rejects(change({...input,contracted:false},id),/HANDOFF_CHANGED/)
+      await assert.rejects(change(input),/HANDOFF_CHANGED/)
+      const after=await details()
+      assert.equal(after.summary.criteria?.id,id)
+      assert.equal(after.summary.criteria?.evidence,input.evidence)
+      assert.equal(after.summary.criteria?.contracted,true)
+      assert.equal(after.summary.criteria?.exposureYen,12345)
+      assert.deepEqual(after.dates,before.dates)
+      assert.deepEqual(after.notices,before.notices)
+      assert.deepEqual(after.tasks,before.tasks)
+      const list=(await summaries())[deal]
+      assert.equal(list.criteria?.reserveDays,3)
+      assert.ok(list.criteria && !('evidence' in list.criteria) && !('criteriaClient' in list))
+      await actor(customer)
+      for(const view of [(await customerDates())[deal],(await details('customer')).summary]){
+        assert.ok(!('dependentCount' in view) && !('criteria' in view) && !('criteriaClient' in view))
+      }
+      await actor(staff)
+      await change({...input,previousId:id,reserveDays:null,exposureYen:0,contracted:false})
+      const reset=(await details()).summary.criteria
+      assert.equal(reset?.reserveDays,null)
+      assert.equal(reset?.exposureYen,0)
+      assert.equal(reset?.contracted,false)
+    })
     await t.test('parallel tasks, priority, dependencies, failed handoff rollback, first response and private evidence', async () => {
       await actor(staff)
       const task = {kind:'add',party:'us',ownerId:staff,action:'Internal review',dueAt:instant(2),
@@ -194,6 +234,7 @@ test('handoffs SQL · authorization, immutable versions, obligations, per-plan e
       await change({...task,ownerId:null,action:'Assign',importance:'routine',dueAt:instant(1)},parallel)
       await change({...task,dependsOn:leader,action:'Requires first task'},dependent)
       const overview=(await summaries())[deal]
+      assert.equal(overview.dependentCount,1)
       assert.equal(overview.next?.id,leader)
       assert.equal(overview.next?.owner,'Staff')
       assert.equal(overview.next?.ownerId,staff)

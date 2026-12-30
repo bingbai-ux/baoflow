@@ -27,6 +27,11 @@ export interface Assignment {
   priority: number
   noticeStatus?: NoticeStatus | null
 }
+export interface PriorityCriteria {
+  reserveDays: number | null
+  exposureYen: number | null
+  contracted: boolean | null
+}
 export interface HandoffSummary {
   desiredOn: string | null
   firstForecastOn: string | null
@@ -45,6 +50,9 @@ export interface HandoffSummary {
   receivedCount: number
   partial: boolean
   // Staff only. A list receives the first item and the full count.
+  dependentCount?: number
+  criteria?: PriorityCriteria & { id: string; at: string; evidence?: string }
+  criteriaClient?: string | null
   signalCount?: number
   signals?: import('./signals').ShippingSignal[]
   shippingUpdatedAt?: string | null
@@ -107,6 +115,7 @@ export interface TaskInput {
   importance: Priority
 }
 export type HandoffInput =
+  | ({ kind: 'priority'; previousId: string | null; clientId: string | null; evidence: string } & PriorityCriteria)
   | { kind: 'forecast' | 'propose'; dateId: string | null; day: string; from: string | null; basis: Basis; reason: string; nextAt: string; evidence: string; share: boolean }
   | { kind: 'accept' | 'decline'; dateId: string; day: string; reason: string; confirmed: boolean }
   | ({ kind: 'add'; subject: Subject; subjectId: string; dependsOn: string | null } & TaskInput)

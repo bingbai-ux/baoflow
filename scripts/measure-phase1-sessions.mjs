@@ -39,7 +39,7 @@ export async function measureSessions({env,actor,cases,smoke,report,percentiles,
     maxConnections:db0.max,node:process.version,preparedSeconds:Math.round((performance.now()-start)/1000)})
   let left=0
   async function stage(kind,count,spacing){
-    const times=[],errors={}
+    const times=[],staffTimes=[],buyerTimes=[],errors={}
     let peak=0,requests=0,deniedRows=0,invalid=0
     const start=performance.now()
     await Promise.all(Array.from({length:count},async(_,i)=>{
@@ -57,7 +57,7 @@ export async function measureSessions({env,actor,cases,smoke,report,percentiles,
           return
         }
         if(!data||Array.isArray(data)||Object.keys(data).length!==expected.length||
-           expected.some(key=>!data[key])||(!internal&&/INTERNAL|ownerId|action|evidence|signals/.test(JSON.stringify(data)))){
+           expected.some(key=>!data[key])||(!internal&&/INTERNAL|ownerId|action|evidence|signals|criteria|dependentCount|exposureYen|contracted|reserveDays/.test(JSON.stringify(data)))){
           invalid++
           return
         }
@@ -65,13 +65,16 @@ export async function measureSessions({env,actor,cases,smoke,report,percentiles,
       }catch{
         errors.transport=(errors.transport??0)+1
       }finally{
-        times.push(performance.now()-t)
+        const duration=performance.now()-t
+        times.push(duration)
+        ;(internal?staffTimes:buyerTimes).push(duration)
         left--
       }
     }))
     const elapsed=performance.now()-start
     report('traffic',{kind,requests,actors:Math.min(count,target),peak,ms:percentiles(times),wallMs:Math.round(elapsed),
       perSecond:Math.round(1000*requests/elapsed),errors,deniedRows,invalid})
+    report('trafficRole',{kind,staff:percentiles(staffTimes),customer:percentiles(buyerTimes)})
     assert.equal(invalid,0,'Wrong company, visibility or missing expected data')
     assert.equal(left,0)
     assert.equal(requests,count)

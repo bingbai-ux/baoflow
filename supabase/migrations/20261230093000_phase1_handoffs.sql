@@ -65,14 +65,21 @@ create index past_assignments on bao_handoffs.tasks(deal_id,closed_at desc,id) w
 create unique index prevent_duplicate_assignment on bao_handoffs.tasks
   (deal_id,subject,subject_id,party,owner_id,lower(action)) nulls not distinct where closed_at is null;
 
+create index waiting_assignments on bao_handoffs.tasks(deal_id,depends_on)
+  where closed_at is null and depends_on is not null;
 create table bao_handoffs.requests (
   id uuid primary key,
+  seq bigint generated always as identity,
   deal_id uuid not null references public.deals(id),
   client_id uuid references public.clients(id),
   actor uuid not null references public.profiles(id),
   operation jsonb not null,
   recorded_at timestamptz not null default clock_timestamp()
 );
+-- A priority edit is a dated, private assertion. It never updates a
+-- customer promise, quote, invoice or the work/approval state.
+create index priority_by_deal on bao_handoffs.requests(deal_id,seq desc)
+  where operation->>'kind'='priority';
 -- Domain intent only. A job provider must recheck audience, policy and
 -- access before any send. No dispatch grants or vendor credentials here.
 create table bao_handoffs.notices (
@@ -357,6 +364,7 @@ declare
   arrival jsonb; pending boolean; completed boolean; risk boolean;
   next_task jsonb; active integer:=0; task_time timestamptz; overdue boolean;
   alerts jsonb:='{}'; issue text;
+  rules bao_handoffs.requests; dependents integer:=0;
 begin
   select * into strict d from public.deals where id=p_deal;
   select * into recent from bao_handoffs.dates
@@ -400,6 +408,32 @@ begin
       into active,task_time,overdue,next_task from open_rows;
     risk:=risk or coalesce(overdue,false);
     alerts:=bao_handoffs.shipping_work(d,p_expanded);
+    select * into rules from bao_handoffs.requests r
+      where r.deal_id=d.id and r.operation->>'kind'='priority'
+      order by r.seq desc limit 1;
+    if active>1 then
+      -- Follow the thread through transfers. One live assignment per thread.
+      -- UNION prevents duplicate counts even if old data contains a cycle.
+      with recursive waiting(thread_id) as (
+        select t.thread_id from bao_handoffs.tasks t
+          where t.id=(next_task->>'id')::uuid and t.deal_id=d.id and t.closed_at is null
+        union
+        select t.thread_id from waiting w join bao_handoffs.tasks t on t.depends_on=w.thread_id
+          where t.deal_id=d.id and t.closed_at is null
+      )
+      select greatest(0,count(*)-1) into dependents from waiting;
+    end if;
+    alerts:=alerts||jsonb_build_object('dependentCount',dependents);
+    if rules.id is not null and rules.client_id is not distinct from d.client_id then
+      alerts:=alerts||jsonb_build_object('criteria',jsonb_build_object(
+        'id',rules.id,'at',rules.recorded_at,'reserveDays',rules.operation->'reserveDays',
+        'exposureYen',rules.operation->'exposureYen','contracted',rules.operation->'contracted'
+      )||case when p_expanded then jsonb_build_object('evidence',rules.operation->'evidence') else '{}'::jsonb end);
+      task_time:=greatest(task_time,rules.recorded_at);
+    end if;
+    if p_expanded then
+      alerts:=alerts||jsonb_build_object('criteriaClient',d.client_id);
+    end if;
     if not completed and d.archived_at is null then
       issue:=case when recent.kind='propose' and recent.next_at<=now() then 'expired'
         when recent.kind='decline' then 'declined'
@@ -638,7 +672,7 @@ create function bao_handoffs.apply(p_deal_id uuid,p_request_id uuid,p_input json
 returns jsonb language plpgsql security definer set search_path='' as $$
 declare
   d public.deals; actor public.profiles; prior bao_handoffs.requests;
-  op text:=p_input->>'kind'; decision boolean;
+  op text:=p_input->>'kind'; decision boolean; current_rule uuid;
 begin
   if auth.uid() is null then raise exception 'HANDOFF_DENIED'; end if;
   if p_request_id is null or jsonb_typeof(p_input) is distinct from 'object'
@@ -659,11 +693,30 @@ begin
     then raise exception 'HANDOFF_CHANGED'; end if;
     return jsonb_build_object('ok',true,'replayed',true);
   end if;
+  if op='priority' then
+    if not (p_input ?& array['previousId','clientId','reserveDays','exposureYen','contracted','evidence'])
+      or p_input-array['kind','previousId','clientId','reserveDays','exposureYen','contracted','evidence']<>'{}'::jsonb
+      or jsonb_typeof(p_input->'contracted') not in ('boolean','null')
+      or jsonb_typeof(p_input->'reserveDays') not in ('number','null')
+      or jsonb_typeof(p_input->'exposureYen') not in ('number','null')
+      or p_input->>'reserveDays' !~ '^[0-9]{1,4}$'
+      or p_input->>'exposureYen' !~ '^[0-9]{1,15}$'
+      or jsonb_typeof(p_input->'evidence')<>'string'
+      or length(p_input->>'evidence')>500 or p_input->>'evidence' !~ '[^[:space:]　]'
+    then raise exception 'HANDOFF_INPUT'; end if;
+    select r.id into current_rule from bao_handoffs.requests r where r.deal_id=d.id
+      and r.operation->>'kind'='priority' and r.client_id is not distinct from d.client_id
+      and r.seq=(select max(q.seq) from bao_handoffs.requests q
+        where q.deal_id=d.id and q.operation->>'kind'='priority');
+    if (p_input->>'clientId') is distinct from d.client_id::text
+      or (p_input->>'previousId') is distinct from current_rule::text
+    then raise exception 'HANDOFF_CHANGED'; end if;
+  end if;
   insert into bao_handoffs.requests (id,deal_id,client_id,actor,operation)
     values (p_request_id,d.id,d.client_id,actor.id,p_input);
   if op in ('forecast','propose','accept','decline') then
     perform bao_handoffs.record_date(d,p_request_id,p_input);
-  else
+  elsif op<>'priority' then
     perform bao_handoffs.record_task(d,p_request_id,p_input);
   end if;
   return jsonb_build_object('ok',true,'replayed',false);

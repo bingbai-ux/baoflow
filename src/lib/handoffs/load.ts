@@ -24,12 +24,22 @@ function validSignal(item: unknown): item is ShippingSignal {
 }
 
 function hasStaffFields(s: HandoffSummary) {
-  return s.next || s.openCount || 'signals' in s || 'signalCount' in s || 'shippingUpdatedAt' in s || 'dateIssue' in s
+  return 'dependentCount' in s || 'criteria' in s || 'criteriaClient' in s || s.next || s.openCount || 'signals' in s || 'signalCount' in s || 'shippingUpdatedAt' in s || 'dateIssue' in s
 }
 
 function isSummary(value: unknown): value is HandoffSummary {
   if (typeof value !== 'object' || !value) return false
   const s = value as HandoffSummary
+  if (s.dependentCount !== undefined && !isCount(s.dependentCount)) return false
+  if ('criteriaClient' in s && s.criteriaClient !== null && !handoffId.test(s.criteriaClient!)) return false
+  if ('criteria' in s) {
+    const c = s.criteria
+    if (!c || !handoffId.test(c.id) || !instant(c.at) ||
+        (c.evidence !== undefined && (typeof c.evidence !== 'string' || !c.evidence.trim() || c.evidence.length>500)) ||
+        (c.contracted !== null && typeof c.contracted !== 'boolean') ||
+        (c.reserveDays !== null && (!isCount(c.reserveDays) || c.reserveDays>9999)) ||
+        (c.exposureYen !== null && (!isCount(c.exposureYen) || c.exposureYen>999999999999999))) return false
+  }
   if (s.dateIssue!==undefined && !['stale','expired','declined'].includes(s.dateIssue)) return false
   if (s.shippingUpdatedAt!=null && !instant(s.shippingUpdatedAt)) return false
   if ('signals' in s || 'signalCount' in s) {
