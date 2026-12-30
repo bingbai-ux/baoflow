@@ -27,7 +27,9 @@ export async function measurePortal({env,staff,buyer,firstClient,sql,origin,roun
           const first=await frame(page)
           await page.waitForLoadState('load')
           const load=await frame(page)
-          assert.equal(await page.locator('[role=alert]').count(),0)
+          // Next uses role=alert in its route-announcer shadow root for
+          // every navigation. It is not an error reported by the application.
+          assert.equal(await page.locator('[role=alert]:not(#__next-route-announcer__)').count(),0)
           const {bytes,wire,ttfb}=await page.evaluate(()=>{
             const n=performance.getEntriesByType('navigation')[0]
             return {bytes:n.decodedBodySize,wire:n.encodedBodySize,ttfb:n.responseStart}

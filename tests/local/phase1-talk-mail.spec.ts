@@ -209,7 +209,9 @@ test('トーク送付 · 別画面の同時操作は1件、工場向けの応答
   await expect(entry(internal)).toContainText('回答の有無を確認')
   const narrow=async()=>expect(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth)).toBeLessThanOrEqual(1)
   await narrow()
-  await page.screenshot({path:testInfo.outputPath('followup-review.png')})
+  // The default screenshot mode mutates the style of every input before
+  // hydration. Keep the real DOM intact, including fields in closed details.
+  await page.screenshot({caret:'initial',path:testInfo.outputPath('followup-review.png')})
   await page.getByText('再連絡のタイミングを試す',{exact:true}).press('Enter')
   await page.getByLabel('始業',{exact:true}).fill('09:00')
   await page.getByLabel('終業',{exact:true}).fill('09:00')
@@ -286,7 +288,7 @@ test('トーク送付 · 別画面の同時操作は1件、工場向けの応答
   await expect(thread).not.toContainText('BAO → 工場')
   await expect(panel(page).getByRole('button',{name:'メールで送る'})).toBeDisabled()
   expect(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth)).toBeLessThanOrEqual(1)
-  await page.screenshot({path:testInfo.outputPath('talk-unknown.png')})
+  await page.screenshot({caret:'initial',path:testInfo.outputPath('talk-unknown.png')})
   expect(await sentTo(lost)).toHaveLength(1)
   expect(await messages()).toHaveLength(2)
   expect(await ok(customer.from('phase1_talk_receipts').select('*').eq('deal_id',deal))).toEqual([])
@@ -313,7 +315,7 @@ test('トーク送付 · 別画面の同時操作は1件、工場向けの応答
   await receipt.locator('summary').press('Enter')
   await expect(receipt.getByText('日本語は社内だけ',{exact:true})).toBeVisible()
   expect(await sentTo(lost)).toHaveLength(1)
-  await page.screenshot({path:testInfo.outputPath('talk-reviewed.png')})
+  await page.screenshot({caret:'initial',path:testInfo.outputPath('talk-reviewed.png')})
 
   // A separate task is opened after the earlier mail. A chat arriving
   // between reviewing the draft and confirming it must prevent the claim.
@@ -351,7 +353,7 @@ test('トーク送付 · 別画面の同時操作は1件、工場向けの応答
   await expect(handoff.getByRole('link',{name:/回答待ちの一覧に戻る/})).toHaveAttribute('href',pendingPath)
   await expect(handoff.getByLabel('上の宛先が今回の連絡先です')).toHaveCount(0)
   expect(await unread()).toBe(1)
-  await page.screenshot({path:testInfo.outputPath('followup-chat.png')})
+  await page.screenshot({caret:'initial',path:testInfo.outputPath('followup-chat.png')})
   await page.goto('/deals/'+deal+'?replyTask='+uuid()+'#handoff-'+deal)
   await expect(handoff.getByText(/指定の依頼は変更/)).toBeVisible()
   await expect(handoff.getByLabel('確認する連絡')).toHaveValue('')
