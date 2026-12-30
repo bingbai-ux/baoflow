@@ -6,7 +6,7 @@ import { deliveryOutlook, type DeliveryOutlook } from '@/lib/process/delivery'
 
 // 再設計 工程8: 発送（完了報告 → 届け先とラベル → 発送依頼・梱包確認 → 発送完了）。
 
-import { useState, useTransition } from 'react'
+import { useEffect, useState, useTransition } from 'react'
 import { WorkDialog } from '@/components/ui/work-dialog'
 import { CaseStepLink } from './case-step-link'
 import { useRouter } from 'next/navigation'
@@ -30,6 +30,10 @@ export function ShippingPanel({ dealId, shipment, outlook, desiredDate, files, p
 }) {
   const router = useRouter()
   const { toast } = useUi()
+  // Form markup can arrive before the deferred client code. Prevent the
+  // DOM from accepting a tracking number that React has not observed.
+  const [ready,setReady]=useState(false)
+  useEffect(()=>setReady(true),[])
   const [pending, startTransition] = useTransition()
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -74,8 +78,10 @@ export function ShippingPanel({ dealId, shipment, outlook, desiredDate, files, p
   }
   const invalidUrl = !!ship.url.trim() && !/^https?:\/\/\S+$/i.test(ship.url.trim())
   return (
-    <section aria-label="発送" className="space-y-3"
+    <section aria-label="発送" aria-busy={!ready}
       data-case-unsaved={!locked && (toDirty || (!shipment.completionAt && !!note.trim()) || !!(ship.carrier || ship.number || ship.url || ship.on !== today)) || undefined}>
+      {!ready&&<p data-case-loading role="status">発送の入力欄を準備しています…</p>}
+      <fieldset disabled={!ready} className="min-w-0 space-y-3">
       {!productionFinished && <p className="rounded-[16px] border border-[#E2E1DA] bg-[#FBFAF6] p-3 text-[12.5px]">製造完了を記録すると始められます<CaseStepLink dealId={dealId} step={10} className="ml-2 underline">製造を開く</CaseStepLink></p>}
       {!locked && <TaskChecklist compact title={shipment.packedAt ? '発送完了の記録' : shipment.requestedAt ? '梱包の確認' : '工場への発送依頼'} items={[
         { label: '工場の完了報告', done: !!shipment.completionAt,
@@ -206,6 +212,7 @@ export function ShippingPanel({ dealId, shipment, outlook, desiredDate, files, p
           </div>
         </WorkDialog>
       )}
+      </fieldset>
     </section>
   )
 }
