@@ -21,6 +21,38 @@ const frame=page=>page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>
 const cookie=session=>({name:'sb-127-auth-token',value:'base64-'+Buffer.from(JSON.stringify(session)).toString('base64url'),
   domain:'127.0.0.1',path:'/'})
 
+// Measure the production rail/dock, not a direct goto. Both screens contain
+// an identically sized table, so require the destination form, not just 100
+// rows left over from the previous view. Feedback is separate from usability.
+async function switchMenu(page,cohort,path) {
+  const nav=cohort==='desktop'?'.work-rail':'.work-dock'
+  const link=page.locator(nav+' a[href="'+path+'"]')
+  assert.ok(await link.isVisible(),'Missing visible menu '+path)
+  await link.focus()
+  await link.evaluate((node,{path,matrix,ready})=>{
+    window.__menuSample=null
+    node.addEventListener('click',()=>{
+      const start=performance.now()
+      let feedback=null
+      function frame() {
+        const elapsed=performance.now()-start
+        const complete=location.pathname===path&&document.querySelector('form.case-tools')?.getAttribute('action')===path&&
+          document.querySelector(ready)&&document.querySelectorAll(matrix).length===100&&
+          document.querySelector(matrix).getBoundingClientRect().height>0
+        if(feedback===null&&(complete||node.querySelector('[role=status]')||document.querySelector('main .ux-busy')))feedback=elapsed
+        if(complete){
+          requestAnimationFrame(()=>{window.__menuSample={feedback,usable:performance.now()-start}})
+        }else if(elapsed<19000)requestAnimationFrame(frame)
+      }
+      requestAnimationFrame(frame)
+    },{once:true})
+  },{path,matrix,ready})
+  await link.press('Enter')
+  await page.waitForFunction(()=>window.__menuSample!==null&&window.__menuSample!==undefined)
+  if(await page.locator('main [role=alert]').count())throw Error('Menu destination reported an error')
+  return page.evaluate(()=>window.__menuSample)
+}
+
 async function benchmark({page,cohort,events,round,report,full}){
   const byKind={}
   const reportRequests=(window,start)=>{
@@ -116,6 +148,13 @@ async function benchmark({page,cohort,events,round,report,full}){
     byKind.actions.home=await frame(page)
     reportRequests('home',homeStart)
     if(await page.locator('main [role=alert]').count())throw Error('Home reported a data error')
+    const menuStart=events.length
+    const toDeals=await switchMenu(page,cohort,'/deals')
+    const toHome=await switchMenu(page,cohort,'/')
+    const calls=events.slice(menuStart)
+    if(calls.some(c=>c.status>=400||!c.status))throw Error('Menu data failure')
+    Object.assign(byKind.actions,{menuDeals:toDeals.usable,menuHome:toHome.usable,
+      feedbackDeals:toDeals.feedback,feedbackHome:toHome.feedback,menuRequests:calls.length})
     const opsStart=events.length
     const ops=await page.goto(origin+'/analytics/operations',{waitUntil:'commit'})
     assert.equal(ops?.status(),200)
