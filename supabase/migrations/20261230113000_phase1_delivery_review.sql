@@ -19,6 +19,8 @@ begin
    raise exception 'STAFF_REVIEW_FILTER';
  end if;
  with attempts(kind,ref,state,started,actor) as materialized (
+   select 'talk',id,status,created_at,created_by from public.phase1_talk_receipts where status<>'accepted'
+   union all
    select 'rfq',invitation_id,status,started_at,actor_id from public.rfq_email_receipts where status<>'accepted'
    union all
    select 'sample',invoice_id,status,created_at,created_by from public.sample_mail_receipts where status<>'accepted'
@@ -40,11 +42,13 @@ begin
      'number',case a.kind when 'rfq' then q.rfq_number when 'sample' then s.document_number
         when 'shipping' then o.order_no else doc.document_number end,
      'inactive',coalesce(c.status in ('cancelled','superseded') or s.status='cancelled',false),
+     'talkFactory',tr.factory_id,
      'storageDocument',case when a.kind='storage' then doc.id end,
      'orderId',o.id,'planId',case when o.id is not null then sp.id end
    ) as item
    from picked a
    left join public.profiles p on p.id=a.actor
+   left join public.phase1_talk_receipts tr on a.kind='talk' and tr.id=a.ref
    left join public.rfq_factory_invitations i on a.kind='rfq' and i.id=a.ref
    left join public.rfq_requests q on q.id=i.rfq_id
    left join public.sample_invoices s on a.kind='sample' and s.id=a.ref
@@ -53,7 +57,7 @@ begin
    left join public.shipment_mail_receipts sr on a.kind='shipping' and sr.id=a.ref
    left join public.shipment_plans sp on sp.id=sr.plan_id
    left join public.factory_purchase_orders o on o.id=sp.order_id and o.deal_id=sp.deal_id
-   left join public.deals d on d.id=coalesce(q.deal_id,s.deal_id,c.deal_id,sp.deal_id)
+   left join public.deals d on d.id=coalesce(q.deal_id,s.deal_id,c.deal_id,sp.deal_id,tr.deal_id)
  )
  select jsonb_build_object(
    'asOf',statement_timestamp(),

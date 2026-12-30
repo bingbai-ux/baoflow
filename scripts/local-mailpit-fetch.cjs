@@ -43,6 +43,10 @@ globalThis.fetch=async(input,options={})=>{
   const captured=await original(mailpit+'/api/v1/send',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({From:{Email:'sender@example.test',Name:'Synthetic BAO'},To:body.to.map(Email=>({Email})),Subject:body.subject,Text:body.text,HTML:body.html,Tags:['baoflow-synthetic-e2e'],Attachments:(body.attachments||[]).map(a=>({Filename:a.filename,Content:a.content,ContentType:'application/pdf'}))})})
   if(!captured.ok)throw Error('Local Mailpit rejected synthetic capture')
   const result=await captured.json()
+  // Test-only acknowledgement loss, after the disposable inbox accepted
+  // one uniquely addressed message. Never match a non-talk request.
+  if(body.to.length===1 && /^talk-lost-[a-f0-9-]{36}@example\.test$/.test(body.to[0]) &&
+    new Headers(options.headers).get('Idempotency-Key')?.startsWith('talk-'))throw Error('Synthetic talk acknowledgement lost')
   return new Response(JSON.stringify({id:result.ID}),{status:200,headers:{'Content-Type':'application/json'}})
  }
  if(![api,mailpit,'http://127.0.0.1:3200','http://localhost:3200'].includes(new URL(url).origin))throw Error('Local test refuses remote network request')

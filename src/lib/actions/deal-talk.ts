@@ -12,6 +12,7 @@ import { askAi, aiReady, AI_NOT_CONFIGURED, loadAiModels } from '@/lib/ai/ai'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { headers } from 'next/headers'
 import { createHash } from 'node:crypto'
+import { dispatchTalk, talkStatus, type TalkReceipt } from '@/lib/process/talk-dispatch'
 import { stageLabel } from '@/lib/process/stages'
 import { replyDomain, replyToField } from '@/lib/process/reply-address'
 import type { CommChannel, DealCommunication } from '@/lib/types'
@@ -20,14 +21,15 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const CHANNELS: CommChannel[] = ['email', 'wechat', 'phone', 'memo', 'meeting']
 export type TalkParty = 'client' | 'factory'
 export interface TalkFactory { id: string; name: string; email: string | null; wechat: string | null }
-export interface TalkContext { clientEmail: string | null; clientContact: string | null; mailReady: boolean; aiReady: boolean; factories: TalkFactory[]; replyReady: boolean; linkReady: boolean }
+export interface TalkContext { deliveries?:TalkReceipt[]|null; contactId?:string|null; clientEmail: string | null; clientContact: string | null; mailReady: boolean; aiReady: boolean; factories: TalkFactory[]; replyReady: boolean; linkReady: boolean }
 const TRANSLATION = /\n?-{3}\s*日本語訳\s*-{3}[\s\S]*$/ // AIの下書きに付く日本語訳（工場へは送らない）
 
 /** トーク欄を開くときに要る情報（顧客の宛先と、メール・AIが使える状態か）。 */
 export async function getTalkContext(dealId: string): Promise<TalkContext> {
   const supabase = await createClient()
-  const [contact, factories] = await Promise.all([clientContact(supabase, dealId), dealFactories(supabase, dealId)])
-  return { clientEmail: contact?.email || null, clientContact: contact?.name || null, mailReady: !!process.env.RESEND_API_KEY && !!process.env.RFQ_MAIL_FROM, aiReady: aiReady(), factories, replyReady: !!replyDomain(), linkReady: !!process.env.SUPABASE_SERVICE_ROLE_KEY && !!process.env.NEXT_PUBLIC_APP_URL }
+  if(!UUID.test(dealId)||await requireSalesAccess(supabase))throw Error('営業・管理者のみ確認できます')
+  const [contact, factories, deliveries] = await Promise.all([clientContact(supabase, dealId), dealFactories(supabase, dealId), talkStatus(supabase,dealId)])
+  return { deliveries, contactId:contact?.id||null, clientEmail: contact?.email || null, clientContact: contact?.name || null, mailReady: !!process.env.RESEND_API_KEY && !!process.env.RFQ_MAIL_FROM && !!process.env.SUPABASE_SERVICE_ROLE_KEY, aiReady: aiReady(), factories, replyReady: !!replyDomain(), linkReady: !!process.env.SUPABASE_SERVICE_ROLE_KEY && !!process.env.NEXT_PUBLIC_APP_URL }
 }
 
 /** この案件で見積をもらっている工場（トーク欄からメールを送れる相手）。 */
@@ -41,25 +43,25 @@ async function dealFactories(supabase: Awaited<ReturnType<typeof createClient>>,
   return (rows.data || []).map(f => ({ id: f.id, name: f.factory_name, email: (f.contact_email || '').trim() || null, wechat: (f.wechat || '').trim() || null })).sort((a, b) => a.name.localeCompare(b.name))
 }
 
-async function clientContact(supabase: Awaited<ReturnType<typeof createClient>>, dealId: string): Promise<{ name: string | null; email: string | null } | null> {
+async function clientContact(supabase: Awaited<ReturnType<typeof createClient>>, dealId: string): Promise<{ id:string; name: string | null; email: string | null } | null> {
   const deal = await supabase.from('deals').select('client_id, contact_id').eq('id', dealId).limit(1)
   if (deal.error) throw new Error('Deal could not be loaded')
   const d = deal.data?.[0]
   if (!d?.client_id) return null
   const contacts = await supabase.from('client_contacts').select('id, name, email, is_primary, created_at').eq('client_id', d.client_id)
   if (contacts.error) throw new Error('Contacts could not be loaded')
-  const rows = (contacts.data || []).filter(c => !d.contact_id || c.id === d.contact_id).sort((a, b) => Number(!!b.is_primary) - Number(!!a.is_primary) || String(a.created_at).localeCompare(String(b.created_at)))
+  const rows = (contacts.data || []).filter(c => !d.contact_id || c.id === d.contact_id).sort((a, b) => Number(!!b.is_primary) - Number(!!a.is_primary) || String(a.created_at).localeCompare(String(b.created_at)) || String(a.id).localeCompare(String(b.id)))
   const c = rows[0]
-  return c ? { name: c.name, email: (c.email || '').trim() || null } : null
+  return c ? { id:c.id, name: c.name, email: (c.email || '').trim() || null } : null
 }
 
 /**
  * トークを1件足す。
- * - from 'staff' + send=true: 顧客（または factoryId の工場）へメールで送り、送れたときだけ記録する（送れなかったら何も残さずエラーを返す）
+ * - from 'staff' + send=true: 顧客・工場への送付を先に予約する。受付後だけトークと履歴に記録し、不明なら再送を止める
  * - from 'staff' + send=false: 自分が送った・話した内容の記録だけ
  * - from 'client' / 'factory': 相手から受け取った連絡の記録
  */
-export async function postTalk(dealId: string, input: { from: 'staff' | TalkParty; party: TalkParty; channel: CommChannel; body: string; subject?: string; send?: boolean; factoryId?: string; recipient?: string; requestId?: string }): Promise<{ error: string | null; row?: DealCommunication }> {
+export async function postTalk(dealId: string, input: { from: 'staff' | TalkParty; party: TalkParty; channel: CommChannel; body: string; subject?: string; send?: boolean; factoryId?: string; recipient?: string; requestId?: string; contactId?:string|null; recipientName?:string|null; revision?:number }): Promise<{ error: string | null; row?: DealCommunication }> {
   if (!UUID.test(dealId || '')) return { error: '案件が見つかりません' }
   const body = (input.body || '').trim()
   if (!body) return { error: '本文を入力してください' }
@@ -68,10 +70,10 @@ export async function postTalk(dealId: string, input: { from: 'staff' | TalkPart
   const supabase = await createClient()
   const accessError = await requireSalesAccess(supabase)
   if (accessError) return { error: accessError }
-  const deal = await supabase.from('deals').select('deal_name, deal_code, client_name_text').eq('id', dealId).limit(1)
+  const deal = await supabase.from('deals').select('deal_name, deal_code, client_name_text, client_id').eq('id', dealId).limit(1)
   if (deal.error || !deal.data?.[0]) return { error: '案件が見つかりません' }
   let subject = (input.subject || '').trim().slice(0, 200) || null
-  let factoryName: string | null = null
+  let recipientName: string | null = null
 
   if (input.send && (input.from !== 'staff' || !UUID.test(input.requestId || ''))) return { error: '送信内容をもう一度確認してください' }
   if (input.from === 'staff' && input.send) {
@@ -82,6 +84,8 @@ export async function postTalk(dealId: string, input: { from: 'staff' | TalkPart
     if (input.party === 'client') {
       const contact = await clientContact(supabase, dealId)
       if (!contact?.email) return { error: '顧客の担当者のメールアドレスが未登録です。取引先の画面で登録してください。' }
+      if(contact.id!==input.contactId)return {error:'担当者が変わりました。再読み込みして確認してください。'}
+      recipientName=contact.name
       to = contact.email
       subject = subject || `${deal.data[0].deal_name || deal.data[0].deal_code || ''} の件`
       text = `${deal.data[0].client_name_text || ''} ${contact.name || 'ご担当者'} 様\n\n${body}\n\n(bao) ${issuerName}`
@@ -95,9 +99,20 @@ export async function postTalk(dealId: string, input: { from: 'staff' | TalkPart
       to = factory.email
       subject = subject || `[BAO] ${deal.data[0].deal_code || ''}`
       text = `${cn}\n\n(bao) ${issuerName}`
-      factoryName = factory.name
+      recipientName = factory.name
     }
     if (to !== input.recipient) return { error: '宛先が変わりました。画面を更新し、宛先を確認してください。送信していません。' }
+    if(!input.requestId||input.recipientName!==recipientName||!Number.isSafeInteger(input.revision))return {error:'送信内容を再確認してください。'}
+    const d=deal.data[0]
+    const letter={
+      party:input.party,factoryId:input.party==='factory'?input.factoryId:null,contactId:input.party==='client'?input.contactId:null,
+      name:recipientName,recipient:to,revision:input.revision,dealCode:d.deal_code,dealName:d.deal_name,
+      company:d.client_name_text,clientId:d.client_id,body,
+      subject:input.party==='factory'?`${recipientName} あて「${subject}」`:subject,
+      fingerprint:createHash('sha256').update(JSON.stringify([dealId,input.party,to,subject,text,body])).digest('hex'),
+    }
+    // Preserve the transport's idempotency key and failure classification.
+    const delivery=await dispatchTalk(supabase,createAdminClient(),dealId,input.requestId,letter,async fetch=>{
     let sent = false
     try {
       const res = await fetch('https://api.resend.com/emails', {
@@ -107,9 +122,18 @@ export async function postTalk(dealId: string, input: { from: 'staff' | TalkPart
       if (res.ok) { const out = await res.json(); sent = typeof out.id === 'string' && !!out.id }
     } catch { return { error: '送信結果を確認できません。再送前に送信記録を確認してください。' } }
     if (!sent) return { error: 'メールを送れませんでした。宛先を確認して、もう一度お試しください。' }
+    return {error:null}
+    })
+    revalidatePath(`/deals/${dealId}`)
+    if(delivery.error||!delivery.messageId)return {error:delivery.error||'再送せず、記録を確認してください。'}
+    const {data:row,error}=await supabase.from('deal_communications').select('*')
+      .eq('id',delivery.messageId).eq('deal_id',dealId).single()
+    if(error||!row)return {error:'メールは受付済みです。再送せず、画面を更新して記録を確認してください。'}
+    return {error:null,row:row as DealCommunication}
   }
-  const r = await createCommunication(dealId, { channel: input.channel, author_role: input.from === 'staff' ? 'staff' : input.from, subject: factoryName ? `${factoryName} あて${subject ? `「${subject}」` : ''}` : subject ?? (input.from === 'staff' ? `${input.party === 'client' ? '顧客' : '工場'}あて` : null), body })
-  if (r.error || !r.data) return { error: input.send ? `メールは送りましたが、トーク欄に残せませんでした（${r.error || '不明'}）` : r.error || '記録できませんでした' }
+  const r = await createCommunication(dealId, { channel: input.channel, author_role: input.from === 'staff' ? 'staff' : input.from,
+    subject: subject ?? (input.from === 'staff' ? `${input.party === 'client' ? '顧客' : '工場'}あて` : null), body })
+  if (r.error || !r.data) return { error: r.error || '記録できませんでした' }
   revalidatePath(`/deals/${dealId}`)
   return { error: null, row: r.data }
 }

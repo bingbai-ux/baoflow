@@ -2,7 +2,7 @@ import type { createClient } from '../supabase/server'
 
 export const deliveryFilters={all:'すべて',unknown:'結果不明',rejected:'受付拒否',pending:'処理中'} as const
 export const deliverySources={
-  rfq:'工場への見積依頼', sample:'試作費請求', invoice:'請求書', quotation:'見積書',
+  talk:'トークのメール', rfq:'工場への見積依頼', sample:'試作費請求', invoice:'請求書', quotation:'見積書',
   terms:'顧客向け書類', storage:'保管料請求', shipping:'配送・検収',
 } as const
 export const deliveryRoute='/analytics/operations/delivery'
@@ -11,7 +11,7 @@ type Entry={
   status:'unknown'|'rejected'|'attempting'|'reserved'
   kind:keyof typeof deliverySources; owner:string|null; started:string
   dealId:string|null; code:string|null; number:string|null
-  archived:boolean; inactive:boolean; orderId:string|null; planId:string|null; storageDocument:string|null
+  talkFactory?:string|null;archived:boolean; inactive:boolean; orderId:string|null; planId:string|null; storageDocument:string|null
 }
 export type DeliveryReview={asOf:string;counts:Record<ReviewFilter,number>;rows:Entry[]}
 export const reviewSize=25
@@ -23,6 +23,7 @@ export function reviewTarget(r:Entry){
   if(r.kind==='storage')return r.storageDocument?'/inventory?tab=fees&invoice='+r.storageDocument:null
   if(!r.dealId)return null
   const deal='/deals/'+r.dealId
+  if(r.kind==='talk')return deal+'?panel=talk'+(r.talkFactory?'&forFactory='+r.talkFactory:'')
   if(r.archived)return deal
   if(r.kind==='shipping'){
     if(!r.orderId||!r.planId)return deal
@@ -45,6 +46,7 @@ function validRow(r:Entry,filter:ReviewFilter){
     typeof r.archived==='boolean'&&typeof r.inactive==='boolean'&&
     [r.code,r.owner,r.number].every(v=>v===null||typeof v==='string')&&
     [r.dealId,r.orderId,r.planId,r.storageDocument].every(identifier)&&
+    (r.kind==='talk'?identifier(r.talkFactory):r.talkFactory==null)&&
     (r.kind==='shipping'||(!r.orderId&&!r.planId))&&
     (r.kind==='storage'?!r.dealId:!r.storageDocument)
 }
@@ -66,7 +68,8 @@ export async function deliveryReview(db:DB,query:NonNullable<ReturnType<typeof d
       const {status,kind,owner,started,dealId,code,number,archived,inactive,orderId,planId,storageDocument}=row as Entry
       const key=group(status)
       if(++seen[key]>counts[key])return null
-      rows.push({status,kind,owner,started,dealId,code,number,archived,inactive,orderId,planId,storageDocument})
+      rows.push({status,kind,owner,started,dealId,code,number,archived,inactive,orderId,planId,storageDocument,
+        ...(kind==='talk'?{talkFactory:row.talkFactory}:{})})
     }
     return {asOf:data.asOf,counts,rows}
   }catch{return null}

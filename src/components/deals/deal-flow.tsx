@@ -309,7 +309,8 @@ export function DealFlow({
     11: facts.offer?.status === 'approved' ? complete : statusIdx >= 6,
   }
   const [infoOpen, setInfoOpen] = useState(false)
-  const [contactsOpen, setContactsOpen] = useState(false)
+  const params = useSearchParams()
+  const [contactsOpen, setContactsOpen] = useState(()=>params.get('panel')==='talk')
   const [contactChannel, setContactChannel] = useState<'record' | 'chat'>('record')
   const chatRef = useRef<HTMLElement>(null)
   const chatButton = useRef<HTMLButtonElement>(null)
@@ -328,7 +329,6 @@ export function DealFlow({
 
   // URLで工程を指定されたら、同じ案件内のリンク・進む・戻るにも追従する。
   // 保存結果を読んでいる最中に別のフォームへ切り替わらないよう初期表示を保持する。
-  const params = useSearchParams()
   const requested = Number(params.get('step'))
   const [initial] = useState(currentIdx)
   const selected = Number.isInteger(requested) && requested >= 1 && requested <= 13 ? requested - 1 : initial
@@ -744,7 +744,8 @@ export function DealFlow({
         </div>
         <div hidden={contactChannel !== 'record'}>
           <ContactEditor key={deal.id} active={contactsOpen && contactChannel === 'record'}>
-            <TalkPanel key={deal.id} dealId={deal.id} talks={communications} context={talkContext} />
+            <TalkPanel key={deal.id} dealId={deal.id} talks={communications} context={talkContext}
+              requestedFactory={params.get('panel')==='talk'?params.get('forFactory'):null} />
           </ContactEditor>
         </div>
         <div hidden={contactChannel !== 'chat'}>

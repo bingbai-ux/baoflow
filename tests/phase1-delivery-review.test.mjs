@@ -5,7 +5,7 @@ import {randomUUID as uuid} from 'node:crypto'
 import {PGlite} from '@electric-sql/pglite'
 import {deliveryQuery,deliveryReview,reviewTarget} from '../src/lib/operations/delivery-review.ts'
 
-test('five dispatch ledgers · one scoped snapshot, original references, order, pages and no message data',async()=>{
+test('dispatch ledgers · one scoped snapshot, original references, order, pages and no message data',async()=>{
   const db=new PGlite()
   try{
     const [actor,other,deal,doc,plan,order,quote,rfq]=Array.from({length:8},uuid)
@@ -21,6 +21,7 @@ test('five dispatch ledgers · one scoped snapshot, original references, order, 
       create table sample_invoices(id uuid,deal_id uuid,document_number text,status text);
       create table shipment_plans(id uuid,deal_id uuid,order_id uuid);
       create table factory_purchase_orders(id uuid,deal_id uuid,order_no text);
+      create table phase1_talk_receipts(id uuid,deal_id uuid,created_by uuid,created_at timestamptz,status text,factory_id uuid);
       create table rfq_email_receipts(invitation_id uuid,status text,started_at timestamptz,actor_id uuid);
       create table sample_mail_receipts(invoice_id uuid,status text,created_at timestamptz,created_by uuid);
       create table client_document_mail_receipts(packet_id uuid,status text,created_at timestamptz,created_by uuid);

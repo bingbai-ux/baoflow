@@ -1,0 +1,128 @@
+import {expect,test,type Page} from '@playwright/test'
+import {createClient,type Session} from '@supabase/supabase-js'
+import {randomUUID as uuid} from 'node:crypto'
+import {checkedTarget} from '../../scripts/local-supabase-target.cjs'
+import {localRole} from './local-session'
+
+const {url,mailpit}=checkedTarget(process.env)
+if(url!=='http://127.0.0.1:56081'||!/^bao-check-[a-f0-9]{12}$/.test(process.env.BAO_TEST_PROJECT||'')||
+  !process.env.NODE_OPTIONS?.includes('local-mailpit-fetch.cjs'))throw Error('Disposable stack and synthetic inbox required')
+const db=(key:string)=>createClient(url,key,{auth:{persistSession:false,autoRefreshToken:false}})
+const admin=db(process.env.LOCAL_SUPABASE_SERVICE_KEY!)
+async function ok<T>(result:PromiseLike<{data:T,error:{message:string}|null}>){
+  const {data,error}=await result
+  if(error)throw Error(error.message)
+  return data
+}
+
+test('トーク送付 · 別画面の同時操作は1件、工場向けの応答消失は再送停止、照合画面から同じ宛先へ戻る',async({page,context},testInfo)=>{
+  test.setTimeout(135000)
+  await context.route('**/*',r=>['127.0.0.1','localhost'].includes(new URL(r.request().url()).hostname)?r.continue():r.abort())
+  const deal=uuid(),company=uuid(),contact=uuid(),factory=uuid(),product=uuid(),variant=uuid(),code='M-'+deal.slice(0,8)
+  const incoming='customer-'+deal+'@example.test',lost='talk-lost-'+deal+'@example.test'
+  const sessions=new Map<string,Session>()
+  const login=localRole(page,sessions)
+  await ok(admin.from('clients').insert({id:company,company_name:'合成コーヒー店'}))
+  await ok(admin.from('client_contacts').insert({id:contact,client_id:company,name:'購買窓口',email:incoming,is_primary:true}))
+  await ok(admin.from('factories').insert({id:factory,factory_name:'包材試験工場',contact_email:lost,basic_info_completed:true}))
+  const staff=db(process.env.LOCAL_SUPABASE_ANON_KEY!)
+  const customer=db(process.env.LOCAL_SUPABASE_ANON_KEY!)
+  for(const [role,client] of [['client',customer],['sales',staff]] as const){
+    const email='staff-mail-'+uuid()+'@example.test',password=uuid()+uuid()
+    const result=await admin.auth.admin.createUser({email,password,email_confirm:true})
+    const id=result.data.user?.id
+    if(!id)throw Error('Missing synthetic actor')
+    await ok(admin.from('profiles').update({role,display_name:'試験担当',client_id:role==='client'?company:null}).eq('id',id))
+    const session=(await client.auth.signInWithPassword({email,password})).data.session
+    if(!session)throw Error('Missing synthetic session')
+    sessions.set(role,session)
+  }
+  await ok(admin.from('deals').insert({id:deal,deal_code:code,deal_name:'紙カップのサイズ確認',sales_user_id:sessions.get('sales')!.user.id,
+    client_id:company,contact_id:contact,client_name_text:'外部に出さない顧客名',waiting_on:'us'}))
+  await ok(admin.from('deal_products').insert({id:product,deal_id:deal,product_no:1,description:'紙カップ'}))
+  await ok(admin.from('deal_product_variants').insert({id:variant,product_id:product,variant_label:'口径90mm',variant_order:0}))
+  await ok(admin.from('deal_quotes').insert({deal_id:deal,variant_id:variant,factory_id:factory,quantity:100}))
+  const status=async()=>{
+    const data=await ok(staff.from('phase1_talk_receipts').select('*').eq('deal_id',deal).order('revision'))
+    if(!Array.isArray(data))throw Error('Missing local dispatch results')
+    return data
+  }
+  const messages=()=>ok(staff.from('deal_communications').select('id,body,channel').eq('deal_id',deal))
+  const review=()=>ok(staff.rpc('phase1_delivery_review',{p_filter:'unknown',p_offset:0}))
+  const path='/deals/'+deal+'?panel=talk'
+  type Item={ID:string;To:{Address:string}[];Subject:string}
+  const sentTo=async(address:string)=>{
+    const res=await fetch(mailpit+'/api/v1/messages')
+    expect(res.ok).toBe(true)
+    return ((await res.json()).messages as Item[]).filter(m=>m.To.some(r=>r.Address===address))
+  }
+  const panel=(p:Page)=>p.getByRole('region',{name:'トーク',exact:true})
+  const compose=async(p:Page,content:string)=>{
+    await panel(p).getByLabel('本文',{exact:true}).fill(content)
+    await panel(p).getByRole('button',{name:'メールで送る',exact:true}).press('Enter')
+    const confirm=p.getByRole('dialog',{name:'メールの送信確認'})
+    await expect(confirm).toBeVisible()
+    return confirm
+  }
+  const confirm=(p:Page)=>p.getByRole('dialog',{name:'メールの送信確認'}).getByRole('button',{name:'この宛先に送信する'}).press('Enter')
+  await login('sales')
+  const other=await context.newPage()
+  try{
+    const body='口径90mmの確認をお願いします。'
+    for(const tab of [page,other]){
+      await tab.goto(path)
+      await expect(await compose(tab,body)).toContainText(incoming)
+    }
+    await Promise.all([confirm(page),confirm(other)])
+    await expect.poll(async()=>(await status()).map(r=>r.status),{timeout:24000}).toEqual(['accepted'])
+    await expect.poll(async()=>(await sentTo(incoming)).length).toBe(1)
+    for(const tab of [page,other])await expect(panel(tab)).toContainText('前回は受付済み',{timeout:15000})
+    const delivered=await messages()
+    expect(delivered).toEqual([{id:(await status())[0].communication_id,channel:'email',body}])
+    const history=await ok(staff.from('deal_status_history').select('kind,note').eq('deal_id',deal).eq('kind','comm'))
+    expect(history).toHaveLength(1)
+    // Changing the saved email while the old form remains open cannot
+    // redirect the message or leave a new reservation.
+    const wrong='changed-'+deal+'@example.test'
+    await compose(page,'この内容は送付しない')
+    await ok(admin.from('client_contacts').update({email:wrong}).eq('id',contact))
+    await confirm(page)
+    await expect(panel(page)).toContainText('宛先が変わりました')
+    expect(await sentTo(wrong)).toHaveLength(0)
+    expect(await status()).toHaveLength(1)
+  }finally{await other.close()}
+
+  await page.goto(path)
+  await panel(page).getByRole('button',{name:'工場',exact:true}).press('Enter')
+  const note='请确认杯口直径。'
+  const current=await compose(page,note+'\n--- 日本語訳 ---\n日本語は社内だけ')
+  await expect(current).toContainText(lost)
+  await expect(current).not.toContainText('日本語は社内だけ')
+  await confirm(page)
+  await expect.poll(async()=>(await status()).map(r=>r.status),{timeout:24000}).toEqual(['accepted','unknown'])
+  await expect(panel(page)).toContainText('再送を止めています')
+  const records=await sentTo(lost)
+  expect(records).toHaveLength(1)
+  const captured=await (await fetch(mailpit+'/api/v1/message/'+records[0].ID)).json()
+  expect(captured.Text).toContain(note)
+  expect(JSON.stringify([captured.Text,captured.Subject])).not.toMatch(/日本語は社内だけ|外部に出さない顧客名/)
+  const item=(await review()).rows.find((r:{dealId:string})=>r.dealId===deal)
+  expect(item).toMatchObject({kind:'talk',talkFactory:factory,status:'unknown'})
+  expect(JSON.stringify(item)).not.toContain(lost)
+  await page.setViewportSize({width:360,height:800})
+  await page.goto('/analytics/operations/delivery?filter=unknown')
+  const target=page.getByRole('list',{name:'照合する送付記録'}).getByRole('listitem').filter({hasText:code})
+  await target.getByRole('link').press('Enter')
+  await expect(panel(page).getByRole('button',{name:'工場',exact:true})).toHaveAttribute('aria-pressed','true')
+  await expect(panel(page)).toContainText('再送を止めています')
+  await panel(page).getByLabel('本文',{exact:true}).fill('请确认')
+  await panel(page).getByRole('button',{name:'送付履歴を再確認',exact:true}).press('Enter')
+  await expect(panel(page).getByRole('button',{name:'メールで送る'})).toBeDisabled()
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth)).toBeLessThanOrEqual(1)
+  await page.screenshot({path:testInfo.outputPath('talk-unknown.png')})
+  expect(await sentTo(lost)).toHaveLength(1)
+  expect(await messages()).toHaveLength(1)
+  expect(await ok(customer.from('phase1_talk_receipts').select('*').eq('deal_id',deal))).toEqual([])
+  expect((await customer.rpc('phase1_talk_status',{p_deal:deal})).error).toBeTruthy()
+  expect((await staff.rpc('phase1_finish_talk_mail',{p_request:uuid(),p_receipt:uuid(),p_state:'accepted',p_provider:'pretend'})).error).toBeTruthy()
+})
