@@ -8,7 +8,7 @@ import assert from 'node:assert/strict'
 if(process.argv.length!==2)throw Error('No project arguments allowed for this disposable run')
 const docker='/opt/homebrew/bin/docker', context='colima'
 let container
-const warehouse=randomUUID(),grant=randomUUID()
+const warehouse=randomUUID(),grant=randomUUID(),revocation=randomUUID()
 const runId=randomUUID(), app=`bao-race-${runId.slice(0,8)}`
 const id=Object.fromEntries(['admin','sales','clientUser','logistics','factoryUser','factoryOtherUser','client','otherClient','factory','otherFactory','deal','product','variant','q1','q2','stock1','stock2','stock3','otherStock','r1','r2','r3','receive','receiveLine'].map(k=>[k,randomUUID()]))
 const dockerRun=args=>new Promise(resolve=>{const p=spawn(docker,['--context',context,...args],{stdio:['pipe','pipe','pipe']});let stdout='',stderr='';p.stdout.on('data',b=>stdout+=b);p.stderr.on('data',b=>stderr+=b);p.on('error',e=>resolve({code:-1,stdout,stderr:e.message}));p.on('close',code=>resolve({code,stdout,stderr}));p.stdin.end()})
@@ -61,11 +61,11 @@ try{
  insert into inbound_shipments(id,shipment_no,client_id,created_by) values('${id.receive}','IB-${runId}','${id.client}','${id.sales}');
  insert into inbound_shipment_items(id,shipment_id,item_name,expected_quantity) values('${id.receiveLine}','${id.receive}','Synthetic receipt',5);
  commit;`)
- const access=allow=>`select public.phase1_warehouse_access('${allow?grant:randomUUID()}',jsonb_build_object(
+ const access=(allow,request=allow?grant:revocation,previous=allow?null:grant)=>`select public.phase1_warehouse_access('${request}',jsonb_build_object(
    'decision','${allow?'allow':'revoke'}','operatorId','${id.logistics}',
    'operator',jsonb_build_array('Custody',(select email from profiles where id='${id.logistics}')),
    'partnerId','${warehouse}','partner','Synthetic warehouse','clientId','${id.client}','client','Synthetic race ${runId}',
-   'previous',${allow?'null':"'"+grant+"'"},
+   'previous',${previous?"'"+previous+"'":'null'},
    'through',${allow?"((now() at time zone 'Asia/Tokyo')::date+2)::text":"null"},'confirmed',true,
    'reason','Verified warehouse assignment for this synthetic client'))`
  assert.equal(await scalar(id.logistics,`select count(*) from inventory_items`),'0')
@@ -113,6 +113,17 @@ try{
  await race('revoke-before-write',id.admin,access(false),sent,
    {second:id.logistics,oneFails:true,denial:/WAREHOUSE_DENIED|row-level security|権限/})
  assert.equal(await number(`select quantity_on_hand from inventory_items where id='${id.stock1}'`),countBefore)
+ assert.equal(await scalar(id.logistics,'select count(*) from inventory_items'),'0')
+ // A direct edit is allowed while assigned. Repeat the withdrawal while the
+ // edit waits on an item lock. Its statement started with a valid grant.
+ const renewed=randomUUID(),withdrawn=randomUUID()
+ assert.equal(await scalar(id.admin,access(true,renewed,revocation)),renewed)
+ const change=value=>`update inventory_items set location_note='${value}' where id='${id.stock1}' returning location_note`
+ assert.equal(await scalar(id.logistics,change('Assigned')), 'Assigned')
+ const hold=`select id from inventory_items where id='${id.stock1}' for update;${access(false,withdrawn,renewed)}`
+ await race('revoke-during-location-edit',id.admin,hold,change('Should be rejected'),
+   {second:id.logistics,oneFails:true,denial:/WAREHOUSE_DENIED|row-level security|権限/})
+ assert.equal(await sql(`select location_note from inventory_items where id='${id.stock1}'`),'Assigned')
  assert.equal(await scalar(id.logistics,'select count(*) from inventory_items'),'0')
  console.log('PASS all local PostgreSQL concurrency and role checks')
 }finally{

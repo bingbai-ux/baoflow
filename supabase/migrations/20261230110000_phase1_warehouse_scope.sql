@@ -220,9 +220,21 @@ end $$;
 
 create function bao_warehouse.protect() returns trigger
 language plpgsql security definer set search_path='' as $$
-declare customer uuid;
+declare
+  customer uuid; actor_id uuid:=auth.uid(); actor_role text; warehouse_id uuid;
+  permission bao_warehouse.access_events;
 begin
-  if not public.is_logistics() then return new; end if;
+  -- RLS used the snapshot at the start of the statement. A row edit may have
+  -- waited for a stock lock while the operator changed or access was revoked.
+  -- Synchronize with phase1_warehouse_access and reassignment, then read the
+  -- current decision in a separate statement under READ COMMITTED.
+  if actor_id is null then return new; end if; -- postgres maintenance; RLS still applies to API roles
+  select p.role::text,p.logistics_partner_id into actor_role,warehouse_id
+    from public.profiles p where p.id=actor_id for share;
+  if actor_role in ('sales','admin') then return new; end if;
+  if actor_role is distinct from 'logistics' or warehouse_id is null then raise exception 'WAREHOUSE_DENIED'; end if;
+  perform from public.logistics_partners where id=warehouse_id and is_active and partner_kind='warehouse' for share;
+  if not found then raise exception 'WAREHOUSE_DENIED'; end if;
   if tg_table_name='inventory_items' then
     if tg_op='INSERT' then
       if new.created_by is distinct from auth.uid() or new.quantity_on_hand<>0 or new.thumbnail_url is not null
@@ -253,7 +265,7 @@ begin
           and x.destination is not distinct from old.destination_name
           and x.created_at=transaction_timestamp() and x.created_by=auth.uid()
       ))) then raise exception 'WAREHOUSE_REQUEST'; end if;
-    return new;
+    customer:=new.client_id;
   elsif tg_table_name='inbound_shipments' then
     if tg_op='UPDATE' and (new.client_id is distinct from old.client_id or new.id<>old.id
       or new.deal_id is distinct from old.deal_id or new.created_by is distinct from old.created_by)
@@ -272,16 +284,23 @@ begin
           and x.created_at=transaction_timestamp() and x.created_by=auth.uid()
       ))) then raise exception 'WAREHOUSE_INBOUND'; end if;
     if old.status='received' and new.status<>'received' then raise exception 'WAREHOUSE_INBOUND'; end if;
-    return new;
+    customer:=new.client_id;
   elsif tg_table_name='inbound_shipment_items' then
     if new.shipment_id<>old.shipment_id or new.id<>old.id or (old.item_id is not null and new.item_id is distinct from old.item_id)
       or new.expected_quantity<>old.expected_quantity or old.received_quantity is not null
       or not exists (select from public.inbound_shipments where id=new.shipment_id and status='in_transit')
     then raise exception 'WAREHOUSE_INBOUND'; end if;
-    return new;
+    select client_id into customer from public.inbound_shipments where id=new.shipment_id;
   end if;
-  if new.deal_id is not null and not exists(select from public.deals where id=new.deal_id and client_id=customer)
-    then raise exception 'WAREHOUSE_ITEM'; end if;
+  select e.* into permission from bao_warehouse.access_events e
+    where e.operator_id=actor_id and e.client_id=customer order by e.seq desc limit 1;
+  if permission.decision is distinct from 'allow' or permission.partner_id is distinct from warehouse_id
+     or permission.through_day<(clock_timestamp() at time zone 'Asia/Tokyo')::date
+    then raise exception 'WAREHOUSE_DENIED'; end if;
+  if tg_table_name in ('inventory_items','inventory_transactions') then
+    if new.deal_id is not null and not exists(select from public.deals where id=new.deal_id and client_id=customer)
+      then raise exception 'WAREHOUSE_ITEM'; end if;
+  end if;
   return new;
 end $$;
 create trigger phase1_warehouse_inventory before insert or update on public.inventory_items for each row execute function bao_warehouse.protect();
