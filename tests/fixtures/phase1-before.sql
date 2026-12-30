@@ -13,7 +13,7 @@ insert into public.inventory_items(id,client_id,item_name,warehouse_name,thumbna
    'Legacy paper cup','Synthetic warehouse','https://images.example.invalid/previous.png');
 insert into public.inventory_transactions(item_id,tx_type,quantity_delta,note)
  values('c0000000-0000-4000-8000-000000000001','inbound',100,'Legacy receipt'),
-       ('c0000000-0000-4000-8000-000000000001','outbound',12,'Legacy shipment');
+       ('c0000000-0000-4000-8000-000000000001','outbound',-12,'Legacy shipment');
 insert into public.factories(id,factory_name,basic_info_completed) values ('44444444-4444-4444-a444-444444444444','Synthetic supplier',true);
 insert into public.client_contacts(id,client_id,name,email,is_primary) values ('88888888-8888-4888-a888-888888888888','22222222-2222-4222-a222-222222222222','Test client','synthetic-customer@example.test',true);
 insert into public.deals(id,client_id,contact_id,client_name_text,deal_code,deal_name)
