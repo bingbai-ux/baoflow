@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { SupabaseClient } from '@supabase/supabase-js'
 
 export const MAIL_LIMIT=25*1024*1024
@@ -64,12 +64,35 @@ export async function boundedBytes(response:Response,maximum:number) {
   return Buffer.concat(chunks,size)
 }
 
-export async function storeMailPart(input:{db:SupabaseClient;deal:string;email:string;expected:AttachmentMeta;
-  part:Reserved;resources:Part[];api:string;deadline:number}):Promise<Outcome>{
+type PartInput={db:SupabaseClient;deal:string;email:string;expected:AttachmentMeta;
+  part:Reserved;resources:Part[];api:string;deadline:number}
+export async function storeMailPart(input:PartInput):Promise<Outcome>{
+  const {db,deal,email,part,deadline}=input
+  const lease=randomUUID()
+  const claim=(release:boolean)=>db.rpc('phase1_claim_mail_part',{p_email_id:email,p_deal_id:deal,p_id:part.id,
+    p_lease:lease,p_release:release})
+  for(const delay of [0,70,180,400,800]){
+    if(Date.now()+delay>deadline)return 'pending'
+    if(delay)await new Promise(done=>setTimeout(done,delay))
+    const current=await claim(false)
+    if(current.error)return 'pending'
+    if(current.data==='stored'||current.data==='held')return current.data
+    if(current.data==='busy')continue
+    if(current.data!=='acquired')return 'pending'
+    let state:Outcome='pending'
+    try {
+      state=await processClaim(input,lease)
+      return state
+    } finally {
+      if(state==='pending')await claim(true)
+    }
+  }
+  return 'pending'
+}
+async function processClaim(input:PartInput,lease:string):Promise<Outcome>{
   const {db,deal,email,part,expected,resources,api,deadline}=input
-  if(part.state!=='pending')return part.state
   const finish=async(reason:string|null,bytes:Buffer|null):Promise<Outcome>=>{
-    const {data,error}=await db.rpc('phase1_receive_part',{p_email_id:email,p_deal_id:deal,p_id:part.id,
+    const {data,error}=await db.rpc('phase1_receive_part',{p_lease:lease,p_email_id:email,p_deal_id:deal,p_id:part.id,
       p_hold:reason,p_bytes:bytes?.length??null,p_digest:bytes?digest(bytes):null})
     return error||data!==true?'pending':reason?'held':'stored'
   }

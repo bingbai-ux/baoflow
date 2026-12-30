@@ -157,7 +157,7 @@ export async function deleteDesignImage(
     .single()
 
   if (!existing) return { success: false, error: '対象が見つかりません' }
-  if (existing.file_url?.startsWith('/api/case-files/')&&existing.category==='mail_in')
+  if (existing.file_url?.startsWith('/api/case-files/')&&['mail_in','talk_link'].includes(existing.category||''))
     return {success:false,error:'受信原本はここでは削除できません。'}
 
   const { error } = await supabase.from('deal_design_files').delete().eq('id', fileId).select('id').single()

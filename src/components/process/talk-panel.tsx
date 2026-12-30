@@ -39,7 +39,11 @@ function useMailReceipts(deal:string,talks:DealCommunication[]){
       {current?.failed?'受信添付を確認できません。':
         [pending?'未保存 '+pending+'件。再読込しても残る場合は受信記録を確認してください。':'',
          held?'要確認 '+held+'件。添付ごとの理由を確認してください。':''].filter(Boolean).join(' ')}
-      <button type="button" className="ux-text-action min-h-11" onClick={()=>refresh(x=>x+1)}>添付の状態を再読込</button>
+      <div className="flex flex-wrap gap-x-4">
+        {!!(pending||held)&&<button type="button" className="ux-text-action min-h-11" onClick={()=>
+          document.querySelector<HTMLElement>('[data-review-file]')?.focus()}>最初の未解決の添付へ</button>}
+        <button type="button" className="ux-text-action min-h-11" onClick={()=>refresh(x=>x+1)}>添付の状態を再読込</button>
+      </div>
     </div>:null
   return {status,rows}
 }
@@ -119,7 +123,8 @@ export function TalkPanel({ dealId, talks, context }: { dealId: string; talks: D
                 {t.subject && <p className="break-words font-bold">{t.subject}</p>}
                 <p className="whitespace-pre-wrap break-words">{t.body}</p>
                 {receipts.rows.filter(p=>p.message===t.id).sort((a,b)=>a.ordinal-b.ordinal).map(p=>
-                  <div key={p.id} className="[overflow-wrap:anywhere]">
+                  <div key={p.id} data-review-file={p.state!=='stored'||undefined} tabIndex={p.state==='stored'?undefined:-1}
+                    className="[overflow-wrap:anywhere]">
                     {p.state==='stored'?<a className="inline-flex items-center min-h-11 underline" href={'/api/case-files/'+p.id} download>
                       <bdi>{p.name}</bdi>　ダウンロード</a>:<>
                       <bdi>{p.name}</bdi> · {p.state==='pending'?'未保存':p.reason==='limit'?'件数上限・原本を確認':

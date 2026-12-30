@@ -108,6 +108,7 @@ test('受信口: 署名が正しい知らせだけ受け、本文を取りに行
     if (path === '/emails/receiving/mail-0001/attachments') return res.end(JSON.stringify({ data: [{ filename: '写真 1.jpg', content_type: 'image/jpeg', size: 3, download_url: `http://127.0.0.1:${port}/dl/1` }, { filename: 'logo.png', content_disposition: 'inline', download_url: `http://127.0.0.1:${port}/dl/2` }] }))
     if (path === '/dl/1') return res.end(Buffer.from([1, 2, 3]))
     if (path === '/rest/v1/rpc/phase1_receive_mail') return res.end(JSON.stringify({ success: true, already: false, parts:[{id:deal,state:'pending',position:1}] }))
+    if (path === '/rest/v1/rpc/phase1_claim_mail_part') return res.end(JSON.stringify('acquired'))
     if (path === '/rest/v1/rpc/phase1_receive_part') return res.end('true')
     if (path.startsWith('/storage/v1/object/bao-case-files/')&&req.method==='POST') return res.end(JSON.stringify({ Key: path }))
     if (path.includes('/bao-case-files/')&&req.method==='GET')return res.end(Buffer.from([1,2,3]))

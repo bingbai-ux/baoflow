@@ -23,6 +23,8 @@ create table bao_files.parts (
   bytes bigint check(bytes between 1 and 26214400),
   stamp jsonb,
   processed_at timestamptz,
+  lease uuid, lease_until timestamptz,
+  check((lease is null)=(lease_until is null) and (state='pending' or lease is null)),
   unique(receipt,position),
   check((state='held')=(reason is not null)),
   check((state='stored')=(file_id is not null)),
@@ -55,6 +57,13 @@ begin
    then raise exception '受信元または添付が不正です'; end if;
  perform pg_advisory_xact_lock(359627,hashtext(p_email_id));
  fp:=encode(sha256(convert_to(jsonb_build_array(p_deal_id,p_party,p_from,p_subject,p_body,p_attachments)::text,'UTF8')),'hex');
+ if not exists(select from public.inbound_mails where email_id=p_email_id) then
+   perform 1 from public.deals where id=p_deal_id and archived_at is null for update;
+   if not found then
+     if exists(select from public.deals where id=p_deal_id) then raise exception '保管済み案件への新しいメールです';end if;
+     return jsonb_build_object('success',false,'reason','deal_not_found');
+   end if;
+ end if;
  result:=public.record_inbound_mail(p_email_id,p_deal_id,p_party,p_from,p_to,p_subject,p_body,p_attachments);
  if (result->>'success')::boolean is not true then return result; end if;
  select * into strict m from public.inbound_mails where email_id=p_email_id for update;
@@ -84,8 +93,29 @@ begin
    from bao_files.parts p where p.receipt=m.id),'[]'::jsonb));
 end $$;
 
+-- The provider can deliver the same receipt in parallel. Only one request
+-- may touch each blob at a time. An interrupted process cannot hold it forever.
+create function public.phase1_claim_mail_part(p_email_id text,p_deal_id uuid,p_id uuid,p_lease uuid,p_release boolean)
+returns text language plpgsql security definer set search_path='' as $$
+declare a bao_files.parts;
+begin
+ if auth.role() is distinct from 'service_role' or p_lease is null then raise exception '権限がありません';end if;
+ select p.* into strict a from bao_files.parts p join public.inbound_mails m on m.id=p.receipt
+   where p.id=p_id and m.email_id=p_email_id and m.deal_id=p_deal_id for update of p;
+ if a.state<>'pending' then return a.state;end if;
+ if p_release then
+   update bao_files.parts set lease=null,lease_until=null where id=a.id and lease=p_lease;
+   return 'pending';
+ end if;
+ if a.lease is not null and a.lease<>p_lease and a.lease_until>clock_timestamp() then return 'busy';end if;
+ update bao_files.parts set lease=p_lease,lease_until=clock_timestamp()+interval '50 seconds' where id=a.id;
+ return 'acquired';
+end $$;
+revoke all on function public.phase1_claim_mail_part(text,uuid,uuid,uuid,boolean) from public,anon,authenticated;
+grant execute on function public.phase1_claim_mail_part(text,uuid,uuid,uuid,boolean) to service_role;
+
 -- Retry only missing parts. A known receipt never overwrites existing bytes.
-create function public.phase1_receive_part(p_email_id text,p_deal_id uuid,p_id uuid,
+create function public.phase1_receive_part(p_email_id text,p_deal_id uuid,p_id uuid,p_lease uuid,
  p_bytes bigint,p_digest text,p_hold text) returns boolean
 language plpgsql security definer set search_path='' as $$
 declare m public.inbound_mails; a bao_files.parts; path text; observed jsonb; v integer;
@@ -100,9 +130,11 @@ begin
      then raise exception '保存内容が一致しません'; end if;
    return true;
  end if;
+ if a.lease is null or a.lease is distinct from p_lease or a.lease_until<=clock_timestamp() then
+   raise exception '添付処理の有効期限切れ';end if;
  if p_hold is not null then
    if p_digest is not null or p_bytes is not null then raise exception '保留データが不正です'; end if;
-   update bao_files.parts set state='held',reason=p_hold,processed_at=clock_timestamp() where id=a.id;
+   update bao_files.parts set state='held',lease=null,lease_until=null,reason=p_hold,processed_at=clock_timestamp() where id=a.id;
  else
    if p_digest is null or p_bytes is null or p_bytes not between 1 and 26214400 then raise exception '添付が不正です'; end if;
    observed:=bao_files.stamp(path,p_bytes);
@@ -111,7 +143,7 @@ begin
    insert into public.deal_design_files(id,deal_id,file_url,file_name,file_type,file_size_bytes,version_number,category,comment)
      values(a.id,m.deal_id,'/api/case-files/'||a.id::text,a.name,nullif(a.media,''),p_bytes,v,'mail_in',
        case m.party when 'client' then '顧客' else '工場' end||'からのメールに添付・送信者未確認');
-   update bao_files.parts set state='stored',digest=p_digest,bytes=p_bytes,file_id=id,stamp=observed,processed_at=clock_timestamp()
+   update bao_files.parts set state='stored',lease=null,lease_until=null,digest=p_digest,bytes=p_bytes,file_id=id,stamp=observed,processed_at=clock_timestamp()
      where id=a.id;
  end if;
  update public.inbound_mails set attachments=(
@@ -135,7 +167,7 @@ begin
    order by m.received_at desc,m.id,p.position;
 end $$;
 
-create function public.phase1_case_file(p_id uuid) returns jsonb
+create function bao_files.mail_file(p_id uuid) returns jsonb
 language plpgsql stable security definer set search_path='' as $$
 declare info jsonb;
 begin
@@ -149,12 +181,16 @@ begin
  where p.id=p_id and p.state='stored' and m.communication_id is not null;
  return info;
 end $$;
+create function public.phase1_case_file(p_id uuid) returns jsonb
+language sql stable security definer set search_path='' as $$
+ select bao_files.mail_file(p_id)
+$$;
 revoke all on all functions in schema bao_files from public,anon,authenticated;
 revoke all on function public.phase1_receive_mail(text,uuid,text,text,text,text,text,jsonb),
- public.phase1_receive_part(text,uuid,uuid,bigint,text,text),public.phase1_mail_progress(uuid),
+ public.phase1_receive_part(text,uuid,uuid,uuid,bigint,text,text),public.phase1_mail_progress(uuid),
  public.phase1_case_file(uuid) from public,anon,authenticated;
 grant execute on function public.phase1_receive_mail(text,uuid,text,text,text,text,text,jsonb),
- public.phase1_receive_part(text,uuid,uuid,bigint,text,text) to service_role;
+ public.phase1_receive_part(text,uuid,uuid,uuid,bigint,text,text) to service_role;
 grant execute on function public.phase1_mail_progress(uuid),public.phase1_case_file(uuid) to authenticated;
 
 -- No anonymous or external access, even if another permissive object policy exists.
@@ -162,7 +198,7 @@ create function public.phase1_can_read_case_object(path text) returns boolean
 language plpgsql stable security definer set search_path='' as $$
 declare data jsonb;
 begin
- if path is null or path!~'^[0-9a-f-]{36}/mail/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' then return false; end if;
+ if path is null or path!~'^[0-9a-f-]{36}/(mail|link)/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' then return false; end if;
  data:=public.phase1_case_file(split_part(path,'/',3)::uuid);
  return coalesce(data->>'path'=path and (data->>'valid')::boolean,false);
 end $$;

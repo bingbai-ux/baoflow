@@ -11,6 +11,7 @@ import { defaultIssuerName } from './issuer-companies'
 import { askAi, aiReady, AI_NOT_CONFIGURED, loadAiModels } from '@/lib/ai/ai'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { headers } from 'next/headers'
+import { createHash } from 'node:crypto'
 import { stageLabel } from '@/lib/process/stages'
 import { replyDomain, replyToField } from '@/lib/process/reply-address'
 import type { CommChannel, DealCommunication } from '@/lib/types'
@@ -174,36 +175,65 @@ export async function loadTalkLink(token: string): Promise<TalkLinkView> {
   return { status, dealCode, factoryName }
 }
 
-/** 工場がファイルを置く前に、置き場所をサーバーが決めて、1回だけ使える許可を渡す。 */
-export async function prepareTalkUpload(token: string, file: { name: string; type: string; size: number }): Promise<{ error: string | null; path?: string; uploadToken?: string }> {
-  const link = await linkByToken(token)
-  if (link.status !== 'active' || !link.dealId) return { error: '此页面已失效（このページは使えなくなりました）' }
-  if (!file?.name || !FILE_TYPES.test(file.type || '') || !Number.isFinite(file.size) || file.size <= 0 || file.size > FILE_MAX) return { error: `${file?.name || ''}: 仅支持图片、视频、PDF，每个 25MB 以内（画像・動画・PDF、1件 25MB まで）` }
-  const admin = createAdminClient()
-  if (!admin) return { error: '系统尚未配置（設定がありません）' }
-  const path = `${link.dealId}/${crypto.randomUUID()}_${file.name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(-120) || 'file'}`
-  const signed = await admin.storage.from('deal-images').createSignedUploadUrl(path)
-  if (signed.error || !signed.data?.token) return { error: '上传失败，请重试（アップロードの準備に失敗しました）' }
-  return { error: null, path, uploadToken: signed.data.token }
+export type TalkUpload={name:string;type:string;size:number;digest:string}
+type UploadSlot={id:string;path:string;stored:boolean}
+type Ticket={path:string;uploadToken:string|null}
+const invalid='此页面已失效或内容不一致（返信期限、案件、前回の送信内容を確認してください）'
+const mismatch='文件有误，请检查原件（添付の原本を確認してください）'
+const uncertain='未确认结果，请保持内容不变并重试（結果が未確認です。同じ内容で再試行してください）'
+
+async function replyPlan(token:string,id:string,body:string,files:TalkUpload[]){
+  if(typeof token!=='string'||!TOKEN.test(token)||typeof id!=='string'||!/^[0-9a-f-]{36}$/.test(id)||
+     typeof body!=='string'||body.length>4000||!Array.isArray(files)||files.length>5||(!files.length&&!body.trim()))
+    return {error:invalid}
+  if(files.some(f=>!f||typeof f.name!=='string'||!f.name.trim()||f.name.length>200||/[\p{Cc}\p{Cf}\\/]/u.test(f.name)||
+     typeof f.type!=='string'||!FILE_TYPES.test(f.type)||!Number.isSafeInteger(f.size)||f.size<=0||f.size>FILE_MAX||
+     typeof f.digest!=='string'||!/^[0-9a-f]{64}$/.test(f.digest)))
+    return {error:'仅支持图片、视频、PDF，每个 25MB 以内（画像・動画・PDF、1件 25MB まで）'}
+  const db=createAdminClient()
+  if(!db)return {error:'系统尚未配置（設定がありません）'}
+  const inputs={p_token:token,p_request:id,p_body:body.trim(),
+    p_files:files.map(({name,type,size,digest})=>({name,type,size,digest}))}
+  const {data,error}=await db.rpc('phase1_prepare_reply',inputs)
+  if(error||!data||typeof data.complete!=='boolean'||!Array.isArray(data.slots))
+    return {error:error?.code==='P0001'?invalid:uncertain}
+  const slots=data.slots as UploadSlot[]
+  if(slots.length!==(data.complete?0:files.length)||slots.some(s=>!s||typeof s.stored!=='boolean'||
+    !/^[a-f0-9-]{36}\/link\/[a-f0-9-]{36}$/.test(s.path)||!s.path.endsWith('/'+s.id)))return {error:mismatch}
+  return {db,inputs,slots,complete:Boolean(data.complete)}
 }
 
-/** 工場の書き込みをトーク欄に入れる。 */
-export async function postFactoryTalk(token: string, body: string, files: Array<{ name: string; type: string; size: number; path: string }>): Promise<{ error: string | null }> {
-  const link = await linkByToken(token)
-  if (link.status !== 'active' || !link.dealId) return { error: '此页面已失效（このページは使えなくなりました）' }
-  const text = (body || '').trim()
-  if (!text && !files?.length) return { error: '请输入内容（本文を入力してください）' }
-  if (text.length > 4000 || (files || []).length > 5) return { error: '内容过长或文件过多（本文は4,000文字、ファイルは5件まで）' }
-  const admin = createAdminClient()
-  if (!admin) return { error: '系统尚未配置（設定がありません）' }
-  const pathOk = new RegExp(`^${link.dealId}/[0-9a-f-]{36}_[A-Za-z0-9._-]{1,120}$`, 'i')
-  const rows = []
-  for (const f of files || []) {
-    if (typeof f?.path !== 'string' || !pathOk.test(f.path)) return { error: '文件有误（ファイルを確認してください）' }
-    rows.push({ name: String(f.name || 'file').slice(0, 200), type: String(f.type || ''), size: Math.round(Number(f.size) || 0), storage_path: f.path, url: admin.storage.from('deal-images').getPublicUrl(f.path).data.publicUrl })
+/** Private, write-only tickets, bound to one link, request, file digest and ordinal. */
+export async function prepareTalkUpload(token:string,id:string,body:string,files:TalkUpload[]):Promise<{
+  error:string|null;tickets?:Ticket[];complete?:boolean
+}>{
+  const plan=await replyPlan(token,id,body,files)
+  if(!plan.db)return {error:plan.error||invalid}
+  const tickets:Ticket[]=[]
+  for(const {path,stored} of plan.slots){
+    if(stored){tickets.push({path,uploadToken:null});continue}
+    const signed=await plan.db.storage.from('bao-case-files').createSignedUploadUrl(path,{upsert:false})
+    if(signed.error||!signed.data?.token)return {error:uncertain}
+    tickets.push({path,uploadToken:signed.data.token})
   }
-  const h = await headers()
-  const { error } = await admin.rpc('post_talk_link', { p_token: token, p_body: text, p_files: rows, p_ip: (h.get('x-forwarded-for') || '').split(',')[0].trim() || null, p_ua: h.get('user-agent') })
-  if (error) { console.error('[talk-link] 書き込みを残せませんでした', error.message); return { error: '发送失败，请重试（送信できませんでした）' } }
-  return { error: null }
+  return {error:null,tickets,complete:plan.complete}
+}
+
+export async function postFactoryTalk(token:string,id:string,body:string,files:TalkUpload[]):Promise<{error:string|null}>{
+  const plan=await replyPlan(token,id,body,files)
+  if(!plan.db)return {error:plan.error||invalid}
+  if(plan.complete)return {error:null}
+  for(const [i,slot] of plan.slots.entries()){
+    if(!slot.stored)return {error:uncertain}
+    const file=await plan.db.storage.from('bao-case-files').download(slot.path)
+    if(file.error||!file.data)return {error:uncertain}
+    if(file.data.size!==files[i].size||
+      createHash('sha256').update(new Uint8Array(await file.data.arrayBuffer())).digest('hex')!==files[i].digest)
+      return {error:mismatch}
+  }
+  const h=await headers()
+  const {data,error}=await plan.db.rpc('phase1_post_reply',{...plan.inputs,
+    p_ip:(h.get('x-forwarded-for')||'').split(',')[0].trim().slice(0,60)||null,p_ua:h.get('user-agent')?.slice(0,200)||null})
+  if(error||data!==true)return {error:uncertain}
+  return {error:null}
 }

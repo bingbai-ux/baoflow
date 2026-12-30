@@ -78,6 +78,8 @@ test('受信の途中失敗、同時到着、別案件、権限失効と添付�
   await expect(talk.getByRole('link').first()).toContainText('資料1.pdf')
   await expect(talk).not.toContainText('http:')
   expect(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth)).toBeLessThanOrEqual(1)
+  await talk.getByRole('button',{name:'最初の未解決の添付へ'}).press('Enter')
+  await expect(talk.locator('[data-review-file]')).toBeFocused()
   await page.screenshot({path:info.outputPath('received.png'),animations:'disabled'})
   expect(await counts()).toEqual([1,1,1,2])
   expect((await receipts())[0].id).toBe(first[0].id)
@@ -103,7 +105,7 @@ test('受信の途中失敗、同時到着、別案件、権限失効と添付�
     expect((await viewer.rpc('phase1_mail_progress',{p_deal_id:deal})).error).toBeTruthy()
     expect((await viewer.storage.from(bucket).download(name)).data).toBeNull()
   }
-  expect((await staff.rpc('phase1_receive_part',{p_email_id:resume,p_deal_id:deal,p_id:file,
+  expect((await staff.rpc('phase1_receive_part',{p_email_id:resume,p_deal_id:deal,p_id:file,p_lease:uuid(),
     p_digest:null,p_bytes:null,p_hold:'limit'})).error).toBeTruthy()
   await checked(admin.from('profiles').update({role:'client',client_id:client}).eq('id',owner))
   expect([302,303,307,308,404]).toContain((await api()).status())
@@ -114,4 +116,89 @@ test('受信の途中失敗、同時到着、別案件、権限失効と添付�
   expect((await api()).status()).toBe(409)
   expect((await receipts()).find((x:{id:string})=>x.id===file)?.state).toBe('held')
   expect(await counts()).toEqual([2,2,2,4])
+})
+
+test('工場の返信で送信結果が届かなかった場合に同じ原本と投稿を照合する',async({page,context})=>{
+  await context.route('**/*',route=>['127.0.0.1','localhost'].includes(new URL(route.request().url()).hostname)?route.continue():route.abort())
+  await page.setViewportSize({width:390,height:844})
+  const [deal,supplier,link,other]=[uuid(),uuid(),uuid(),uuid()]
+  const email='sender-'+uuid()+'@example.test',password=uuid()+uuid()
+  const actor=await admin.auth.admin.createUser({email,password,email_confirm:true})
+  const owner=actor.data.user?.id
+  if(!owner)throw Error('Missing synthetic actor')
+  await checked(admin.from('profiles').update({role:'sales'}).eq('id',owner))
+  const staff=anonymous()
+  const session=(await staff.auth.signInWithPassword({email,password})).data.session
+  if(!session)throw Error('Missing synthetic session')
+  await checked(admin.from('factories').insert([supplier,other].map((id,i)=>({id,factory_name:'紙カップ工場 '+i}))))
+  await checked(admin.from('deals').insert({id:deal,deal_code:'T-'+deal.slice(0,8),sales_user_id:owner,waiting_on:'factory',
+    deal_name:'テスト用紙カップ',client_name_text:'外部共有禁止の会社名'}))
+  const token=()=> (uuid()+uuid()).replaceAll('-','')
+  const key=token(),another=token()
+  await checked(admin.from('talk_links').insert([key,another].map((t,i)=>({id:i?uuid():link,token:t,factory_id:i?other:supplier,
+    deal_id:deal,created_by:owner,expires_at:new Date(Date.now()+600000).toISOString()}))))
+  const messages=()=>checked(admin.from('deal_communications').select('id,author_role,channel').eq('deal_id',deal))
+  const original=Buffer.from('SYNTHETIC-CASE-FILE')
+  const input={name:'工場の確認.pdf',mimeType:'application/pdf',buffer:original}
+  const button=page.getByRole('button',{name:'发送（送信する）',exact:true})
+  const populate=async()=>{
+    await page.getByLabel(/内容/).fill('请确认杯子的规格。')
+    await page.getByLabel('文件（ファイル）').setInputFiles(input)
+  }
+  await page.goto('/external/talk/'+key)
+  await expect(page.locator('body')).not.toContainText('外部共有禁止の会社名')
+  await populate()
+  let dropped=false
+  await page.route('**/external/talk/*',async route=>{
+    if(route.request().method()!=='POST'||dropped)return route.fallback()
+    const response=await route.fetch()
+    if((await messages())!.length===1){dropped=true;return route.abort('failed')}
+    return route.fulfill({response})
+  })
+  await button.press('Enter')
+  await expect(page.locator('p[role=alert]')).toContainText('送信結果が不明です。内容を変えず再試行')
+  expect(dropped).toBe(true)
+  await page.reload()
+  const retained=await page.evaluate(()=>Object.keys(sessionStorage).filter(k=>k.startsWith('bao:reply:'))
+    .map(k=>k+sessionStorage.getItem(k)).join('/'))
+  expect(retained.length).toBeGreaterThan(70)
+  expect(retained.includes(key)||retained.includes('请确认')||retained.includes('工場の確認')).toBe(false)
+  await populate()
+  await button.press('Enter')
+  await expect(page.getByRole('status').filter({hasText:'已发送'})).toBeVisible()
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth)).toBeLessThanOrEqual(1)
+  const rows=(await messages())!
+  expect(rows).toHaveLength(1)
+  expect(rows[0]).toMatchObject({author_role:'factory',channel:'link'})
+  expect((await checked(admin.from('talk_links').select('post_count').eq('id',link).single()))?.post_count).toBe(1)
+  const files=(await checked(admin.from('deal_design_files').select('id,file_url,storage_path').eq('deal_id',deal)))!
+  expect(files).toHaveLength(1)
+  expect(files[0].file_url).toMatch(/^\/api\/case-files\/[0-9a-f-]{36}$/)
+  expect(files[0].storage_path.startsWith(deal+'/link/')).toBe(true)
+  expect(await checked(admin.from('notifications').select('id').eq('deal_id',deal))).toHaveLength(1)
+  const read=()=>context.request.get(files[0].file_url,{maxRedirects:0})
+  expect((await read()).ok()).toBe(false)
+  const path=files[0].storage_path
+  const bucket='bao-case-files'
+  expect((await anonymous().storage.from(bucket).download(path)).data).toBeNull()
+  expect((await checked(admin.storage.from(bucket).list(deal+'/link')))!).toHaveLength(1)
+  await localRole(page,new Map([['sales',session]]))('sales')
+  const delivered=await read()
+  expect(delivered.status()).toBe(200)
+  expect((await delivered.body()).equals(original)).toBe(true)
+  const input2={p_token:key,p_request:uuid(),p_body:'second',p_files:[]}
+  expect((await staff.rpc('phase1_prepare_reply',input2)).error).toBeTruthy()
+  expect((await anonymous().rpc('phase1_prepare_reply',input2)).error).toBeTruthy()
+  await checked(admin.rpc('phase1_prepare_reply',input2))
+  for(const changed of [{p_token:another},{p_body:'changed'}]){
+    expect((await admin.rpc('phase1_prepare_reply',{...input2,...changed})).error).toBeTruthy()
+  }
+  await checked(admin.from('talk_links').update({status:'cancelled'}).eq('id',link))
+  expect((await admin.rpc('phase1_post_reply',{...input2,p_ip:null,p_ua:null})).error).toBeTruthy()
+  expect(await messages()).toHaveLength(1)
+  const stale=await checked(anonymous().rpc('talk_link_by_token',{p_token:key}))
+  expect(stale).toEqual({found:true,status:'cancelled'})
+  await checked(admin.from('talk_links').update({expires_at:new Date(Date.now()-60000).toISOString()}).eq('token',another))
+  expect(await checked(anonymous().rpc('talk_link_by_token',{p_token:another}))).toEqual({found:true,status:'expired'})
+  expect((await read()).status()).toBe(200)
 })
