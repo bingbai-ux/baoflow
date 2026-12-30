@@ -110,10 +110,30 @@ try {
     set local request.jwt.claim.sub='11111111-1111-4111-a111-111111111111';
     select public.is_staff();
     rollback;`)
+  // Deliberately keep both organization links while switching roles.
+  // These changes use an isolated fixture and are always rolled back.
+  const memberships=database=>['client','factory','logistics'].map(role=>sql(database,`begin;
+    update public.profiles set role='${role}',
+      client_id='22222222-2222-4222-a222-222222222222',
+      factory_id='44444444-4444-4444-a444-444444444444'
+      where id='11111111-1111-4111-a111-111111111111';
+    set local role authenticated;
+    set local request.jwt.claim.sub='11111111-1111-4111-a111-111111111111';
+    select public.current_app_role(),public.my_client_id() is not null,
+      jsonb_array_length(public.portal_my_deals())>0,public.my_factory_id() is not null,
+      exists(select from public.factories where id='44444444-4444-4444-a444-444444444444');
+    rollback;`))
+  const orgMetadata=()=>sql('postgres',`select (to_jsonb(p)-'prosrc')::text from pg_proc p
+    where oid in ('public.my_client_id()'::regprocedure,'public.my_factory_id()'::regprocedure) order by oid`)
+  const oldOrganization=orgMetadata()
+  const previous=memberships('postgres')
+  assert.deepEqual(previous,['client|t|t|t|t','factory|t|t|t|t','logistics|t|t|t|t'])
+  const scoped=['client|t|t|f|f','factory|f|f|t|t','logistics|f|f|f|f']
   const principal=staffHelper()
   assert.ok(principal.endsWith('t\nf\nt'))
   const initial=history('postgres'),permissions=access('postgres')
   await restore('Pre-upgrade',target=>{
+    assert.deepEqual(memberships(target),previous)
     assert.equal(sql(target,`select public.order_agreement_by_token((select token from public.order_agreements
       where deal_id=(select id from public.deals where deal_code='QA-3')))->>'status'`),'sent')
   })
@@ -121,9 +141,13 @@ try {
   assert.equal(history('postgres'),initial)
   assert.equal(access('postgres'),permissions)
   assert.equal(sql('postgres',"select to_regnamespace('bao_spec') is null"),'t')
+  assert.deepEqual(memberships('postgres'),previous)
   console.log('PASS injected failure leaves data, schema and access unchanged')
   sql('postgres','begin;\n'+upgrade+'\ncommit;')
   assert.ok(staffHelper()===principal,'The staff role helper changed privileges, attributes or user isolation')
+  assert.deepEqual(orgMetadata(),oldOrganization)
+  assert.deepEqual(memberships('postgres'),scoped)
+  console.log('PASS customer and factory data follow the current role even with both previous IDs present')
   console.log('PASS staff helper keeps routine identity, owner, privileges and per-statement access')
   assert.equal(history('postgres'),initial)
   privacy('postgres')
@@ -172,6 +196,7 @@ try {
   verifyReport('postgres')
   const preserved=evidence('postgres')
   await restore('Post-upgrade',target=>{
+    assert.deepEqual(memberships(target),scoped)
     assert.equal(evidence(target),preserved,'New work entries, promises, receipts or factory assessments differ')
     verifyReport(target)
     // A restored pending letter cannot be sent again. Exercise the late
@@ -186,6 +211,8 @@ try {
           where deal_id=d.id and status='unknown' and first_unknown_at is not null;
         select * into strict x from bao_talk.requests
           where receipt_id=r.id and notice_id is not null and body='Synthetic question';
+        if (select item->>'reason' from public.phase1_followup_review() where id=x.source_id)
+          is distinct from 'unresolved' then raise exception 'Restored receipt was not held for review'; end if;
         begin
           perform public.phase1_claim_talk_mail(d.id,gen_random_uuid(),jsonb_build_object(
             'party','client','contactId',d.contact_id,'clientId',d.client_id,'company',d.client_name_text,
@@ -199,6 +226,8 @@ try {
         if answer->>'state' is distinct from 'accepted' or answer is distinct from
            public.phase1_finish_talk_mail(x.id,r.id,'accepted','test-id-after-restore')
         then raise exception 'Lost replay protection after restore'; end if;
+        if (select item->>'reason' from public.phase1_followup_review() where id=x.source_id)
+          is distinct from 'waiting' then raise exception 'Restored task missing from follow-up review'; end if;
         if (select count(*) from public.deal_communications where deal_id=d.id and body='Synthetic question')<>1
           or (select count(*) from public.deal_status_history where deal_id=d.id and kind='comm' and note='Synthetic follow-up')<>1
           or not exists(select from public.phase1_talk_receipts c join bao_talk.requests a on c.id=a.receipt_id

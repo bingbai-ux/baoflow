@@ -347,8 +347,29 @@ test('合成紙カップをリードから版の固定、半額前受、工場�
   // and cannot approve on behalf of both parties even after opening it again.
   const employee=sessions.get('factory')!.user.id
   const changeProfile=(values:object)=>ok(admin.from('profiles').update(values).eq('id',employee).select('id').single())
-  await changeProfile({role:'client',factory_id:null,client_id:company})
+  // The signed-in session survives reassignment. A stale ID must not
+  // survive as read access to the previous organization's orders or RFQs.
+  const oldTasks=async()=>((await ok(factory.rpc('portal_factory_rfqs'))) as {invitation_id:string}[])
+    .map(row=>row.invitation_id)
+  const oldCases=async()=>((await ok(factory.rpc('portal_my_deals'))) as {id:string}[]).map(row=>row.id)
+  const oldShop=()=>ok(factory.from('factories').select('id').eq('id',supplier))
+  const oldOrder=()=>ok(factory.from('factory_purchase_orders').select('id').eq('id',orderId))
   try{
+    await changeProfile({role:'factory',factory_id:supplier,client_id:company})
+    expect(await oldCases()).toEqual([])
+    expect(await oldTasks()).toContain(created.invitations[0].invitationId)
+    expect(await oldShop()).toEqual([{id:supplier}])
+    expect(await oldOrder()).toEqual([{id:orderId}])
+    await changeProfile({role:'logistics'})
+    expect(await oldCases()).toEqual([])
+    expect(await oldTasks()).toEqual([])
+    expect(await oldShop()).toEqual([])
+    expect(await oldOrder()).toEqual([])
+    await changeProfile({role:'client'})
+    expect(await oldCases()).toContain(dealId)
+    expect(await oldTasks()).toEqual([])
+    expect(await oldShop()).toEqual([])
+    expect(await oldOrder()).toEqual([])
     await blocked(answer(factory,finalProof.id,'approve',revisedSha),/先に校正/)
     expect((await fileRequest(page,finalProof.id)).status()).toBe(200)
     await blocked(answer(factory,finalProof.id,'approve',revisedSha),/別の担当者/)
