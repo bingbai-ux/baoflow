@@ -44,32 +44,38 @@ BEGIN
 END $$;
 
 CREATE FUNCTION bao_jobs.claim() RETURNS SETOF bao_jobs.work LANGUAGE plpgsql SET search_path='' AS $$
+DECLARE checked_at timestamptz;
 BEGIN
  PERFORM pg_advisory_xact_lock(813732,2);
+ checked_at := clock_timestamp();
  -- Expired external side effects need human reconciliation, never blind retries.
  UPDATE bao_jobs.work SET status=CASE WHEN kind IN ('mail','reminder') THEN 'review'
    WHEN attempts>=3 THEN 'failed' ELSE 'queued' END,
-   lease_until=NULL, available_at=now()+interval '30 seconds', updated_at=now()
- WHERE status='running' AND lease_until<=now();
+   lease_until=NULL, available_at=checked_at+interval '30 seconds', updated_at=checked_at
+ WHERE status='running' AND lease_until<=checked_at;
  IF (SELECT count(*) FROM bao_jobs.work WHERE status='running')>=4 THEN RETURN; END IF;
  RETURN QUERY WITH candidate AS (
-  SELECT id FROM bao_jobs.work WHERE status='queued' AND available_at<=now() AND attempts<3
+  SELECT id FROM bao_jobs.work WHERE status='queued' AND available_at<=checked_at AND attempts<3
   ORDER BY available_at,id LIMIT 1 FOR UPDATE SKIP LOCKED
- ) UPDATE bao_jobs.work w SET status='running', attempts=attempts+1, started_at=now(),
-   lease_until=now()+interval '5 minutes', updated_at=now() FROM candidate c WHERE w.id=c.id RETURNING w.*;
+ ) UPDATE bao_jobs.work w SET status='running', attempts=attempts+1, started_at=checked_at,
+   lease_until=checked_at+interval '5 minutes', updated_at=checked_at FROM candidate c WHERE w.id=c.id RETURNING w.*;
 END $$;
 
 CREATE FUNCTION bao_jobs.finish(job bigint, attempt int, outcome text, result uuid DEFAULT NULL)
 RETURNS text LANGUAGE plpgsql SET search_path='' AS $$
-DECLARE final_status text;
+DECLARE final_status text; checked_at timestamptz;
 BEGIN
  IF outcome IS NULL OR outcome NOT IN ('done','retry','failed','review') THEN RAISE EXCEPTION 'bad outcome'; END IF;
+ -- now() is fixed at transaction start. Check the real time after any row lock wait.
+ PERFORM 1 FROM bao_jobs.work WHERE id=job AND status='running' AND attempts=attempt FOR UPDATE;
+ IF NOT FOUND THEN RAISE EXCEPTION 'lease expired'; END IF;
+ checked_at := clock_timestamp();
  UPDATE bao_jobs.work SET
   status=CASE WHEN outcome='retry' AND kind IN ('mail','reminder') THEN 'review'
     WHEN outcome='retry' AND attempts<3 THEN 'queued'
     WHEN outcome='retry' THEN 'failed' ELSE outcome END,
-  result_id=result,lease_until=NULL,updated_at=now(),available_at=now()+interval '15 seconds'*attempts
- WHERE id=job AND status='running' AND attempts=attempt AND lease_until>now() RETURNING status INTO final_status;
+  result_id=result,lease_until=NULL,updated_at=checked_at,available_at=checked_at+interval '15 seconds'*attempts
+ WHERE id=job AND status='running' AND attempts=attempt AND lease_until>checked_at RETURNING status INTO final_status;
  IF NOT FOUND THEN RAISE EXCEPTION 'lease expired'; END IF;
  RETURN final_status;
 END $$;
