@@ -107,7 +107,9 @@ test('real source migrations 038–052 preserve six unbound adopted quotes and d
  await addSpecification(db)
  await assert.rejects(unreviewedRfq(db),/仕様を固定/)
  assert.equal((await db.query('select id from rfq_requests')).rows.length,0)
+ await assert.rejects(db.query("select phase1_customer_request($1,$2,phase1_confirmation_state($2)->>'reviewKey',null)",[id(44),id(6)]),/取引先/)
  await db.query("select phase1_customer_request($1,$2,phase1_confirmation_state($2)->>'reviewKey',$3)",[id(43),id(6),'Synthetic confirmation'])
+ assert.equal((await db.query<{kept:boolean}>("select bool_and(status='confirmed' and confirmed_via='staff' and not (customer_confirmation_by_token(token)?'snapshot')) as kept from customer_confirmations where deal_id=$1",[id(6)])).rows[0].kept,true)
  const args=[id(6),[{product_id:id(40),variant_id:id(41),quantities:[1234]}],[],[{name:'Synthetic pending respondent'}]]
  const expected=(await db.query<{r:{requested_lines:{spec_revision:string;quantity_unit:string}[]}}>(
    'select phase1_preview_rfq($1,$2,$3,$4) r',args)).rows[0].r

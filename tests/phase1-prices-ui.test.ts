@@ -29,7 +29,7 @@ function isolated<T>(path: string, mocks: Record<string, unknown> = {}) {
     '@/components/external/offer-decision': inactive, '@/lib/actions/order-agreement': inactive,
     '@/components/external/agree-button': inactive, './case-step-link': inactive,
     'next/headers': inactive, './issuer-companies': inactive, '@/lib/process/talk-log': inactive,
-    '@/lib/utils/email': inactive, '@/lib/pdf/price-offer': inactive, '@/lib/pdf/order-invoice': inactive,
+    '@/lib/utils/email': inactive, '@/lib/process/reply-notices': inactive, '@/lib/pdf/price-offer': inactive, '@/lib/pdf/order-invoice': inactive,
     '@/lib/process/reply-address': inactive, '@/lib/process/mail-transport': inactive,
     react: React, 'react/jsx-runtime': jsx, 'next/link': {default:'a'}, 'next/navigation': {useRouter:()=>({})},
     '@/components/ui/ui-store': {useUi:()=>({})}, '@/lib/process/offer-format': prices,
@@ -140,11 +140,13 @@ test('顧客ページの未選択時は合計・承認を保留。旧リンク�
   assert.doesNotMatch(sent,/社内専用工場|原価|¥0/)
   const params = Promise.resolve({token:'synthetic'})
   const offerPage = isolated<typeof import('../src/app/external/offer/[token]/page')>('app/external/offer/[token]/page.tsx',{
+    '@/components/external/offer-decision':decision,
     '@/lib/actions/price-offer':{loadOffer:()=>({snapshot:{round:1,items:[item],tax_rate:null},status:'approved',choices:['q0']})},
   })
   const offerMarkup = renderToStaticMarkup(await offerPage.default({params}))
   assert.match(offerMarkup,/消費税 未確認.*送付時の仕様.*1,000巻.*¥25.5\/巻.*承認済み/)
   const invoicePage = isolated<typeof import('../src/app/external/invoice/[token]/page')>('app/external/invoice/[token]/page.tsx',{
+    '@/components/external/agree-button':isolated('components/external/agree-button.tsx'),
     '@/lib/actions/order-agreement':{loadAgreement:()=>({snapshot:invoice,status:'agreed'})},
   })
   const invoiceMarkup = renderToStaticMarkup(await invoicePage.default({params}))

@@ -2,8 +2,7 @@
 -- names, signatures, caller grants, JSON for valid links and stored rows.
 -- An invalid address, expired link or cancellation must never reveal the old
 -- invoice, bank details, stamp, drawings or choices even via a direct RPC.
--- The shared company/contact binding and write checks are installed with
--- 20261231094000. Calls stay closed if the candidate set is incomplete.
+-- Reuse the company and contact binding installed with the confirmation guard.
 create or replace function public.customer_confirmation_by_token(p_token text)
 returns jsonb language sql stable security definer set search_path='' as $$
   select public.phase1_read_confirmation(p_token)

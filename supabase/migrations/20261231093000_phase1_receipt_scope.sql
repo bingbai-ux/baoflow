@@ -75,20 +75,11 @@ returns boolean language sql stable security definer set search_path='' as $$
   )
 $$;
 
-create function bao_receipt.lock_audience(d uuid)
-returns void language plpgsql security definer set search_path='' as $$
-begin
-  perform 1 from public.deals where id=d and archived_at is null for update;
-  if not found then raise exception '現在の受領依頼を確認できません。担当者にご連絡ください'; end if;
-  perform 1 from public.client_contacts c join public.deals a on a.client_id=c.client_id
-    where a.id=d order by c.id for share of c;
-end $$;
-
 create function bao_receipt.bind() returns trigger
 language plpgsql security definer set search_path='' as $$
 declare d public.deals; person uuid;
 begin
-  perform bao_receipt.lock_audience(new.deal_id);
+  perform bao_spec.lock_audience(new.deal_id);
   select * into strict d from public.deals where id=new.deal_id;
   person:=(bao_spec.recipient(new.deal_id)->>'id')::uuid;
   if d.client_id is null or person is null then raise exception '受領を確認する取引先と担当者を指定してください'; end if;
@@ -141,7 +132,7 @@ create trigger phase1_receipt_primary_added after insert on public.client_contac
 create function bao_receipt.reserve() returns trigger
 language plpgsql security definer set search_path='' as $$
 begin
-  perform bao_receipt.lock_audience(new.deal_id);
+  perform bao_spec.lock_audience(new.deal_id);
   if old.status is distinct from 'sent' or not bao_receipt.visible(new) or new.received_at is null
     or new.received_via is null or (new.received_via='staff' and
       (new.received_by is distinct from auth.uid() or auth.uid() is null or not coalesce(public.is_staff(),false))) then
@@ -162,7 +153,7 @@ language plpgsql security definer set search_path='' as $$
 declare r public.deal_receipts;
 begin
   select * into strict r from public.deal_receipts where id=new.record_id;
-  perform bao_receipt.lock_audience(r.deal_id);
+  perform bao_spec.lock_audience(r.deal_id);
   if r.status<>'sent' or not bao_receipt.visible(r) then raise exception '受領依頼の宛先が変わりました'; end if;
   return new;
 end $$;
@@ -194,7 +185,7 @@ begin
   if p_token is null or p_token !~ '^[0-9a-f]{64}$' then raise exception 'このページは見つかりません'; end if;
   select * into r from public.deal_receipts where token=p_token;
   if not found then raise exception 'このページは見つかりません'; end if;
-  perform bao_receipt.lock_audience(r.deal_id);
+  perform bao_spec.lock_audience(r.deal_id);
   select * into r from public.deal_receipts where id=r.id and token=p_token for update;
   if not found or r.status='cancelled' then raise exception 'この確認依頼は取り消されました'; end if;
   if r.expires_at<=clock_timestamp() then raise exception 'このページは期限が切れました。担当者へご連絡ください'; end if;
@@ -222,7 +213,7 @@ begin
   else raise exception 'RECEIPT_DENIED';
   end if;
   if r.id is null then raise exception 'RECEIPT_DENIED'; end if;
-  perform bao_receipt.lock_audience(r.deal_id);
+  perform bao_spec.lock_audience(r.deal_id);
   select * into strict d from public.deals where id=r.deal_id;
   select * into strict r from public.deal_receipts where id=r.id and deal_id=d.id for update;
   select * into l from bao_receipt.delivery where receipt_id=r.id for update;

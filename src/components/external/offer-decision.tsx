@@ -87,15 +87,15 @@ export function OfferDecisionResult({items,taxRate,decision,saved,fresh=false}:{
     <div className="mt-4 space-y-3 [overflow-wrap:anywhere]">
       <div role="status" className="rounded-[16px] bg-[#D7EFFF] p-4 text-[14px] text-[#33566F]">
         <p className="font-bold">{approved ? fresh ? 'ご承認を受け付けました。' : 'このお見積は承認済みです。' : '変更のご依頼を受け付けました。'}</p>
-        {approved && total!=null && <>
+        {matched && <>
           <ul className="my-3 space-y-2">{selected.map(({item,options})=>
             <li key={item.product_id} className="text-[13px]">{item.name}<br/><strong>{optionCaption(options[0])}</strong></li>)}</ul>
           <p className="flex flex-wrap items-baseline justify-between gap-1 border-t border-current/20 pt-2">合計（税込）
-            <strong className="text-[21px] tabular-nums">{yen(total)}</strong>
+            <strong className="text-[21px] tabular-nums">{total==null ? "金額未確認" : yen(total)}</strong>
           </p>
         </>}
         <p className="mt-2 text-[13px]">{approved ? total==null
-          ? '承認した明細を確認できません。再度承認せず、ページを開き直してください。'
+          ? matched ? '合計を確認できません。金額はBAOの担当者にご確認ください。' : '承認した明細を確認できません。再度承認せず、ページを開き直してください。'
           : '次はBAOが請求書を用意します。届いたら内容をご確認ください。'
           : 'BAOが変更内容を確認します。担当者からの連絡をお待ちください。'}</p>
       </div>
@@ -106,7 +106,7 @@ export function OfferDecisionResult({items,taxRate,decision,saved,fresh=false}:{
             <p className="font-bold">{item.name}</p>
             <ul className="mt-1 space-y-1">{item.options.map(x=>
               <li key={x.quote_id} className="rounded-[12px] bg-[#FBFAF6] px-3 py-2 tabular-nums">
-                {saved.includes(x.quote_id) && <strong className="block text-[#33566F]">承認済み</strong>}{optionLine(x)}
+                {optionLine(x)}{saved.includes(x.quote_id) && <strong className="block text-[#33566F]">承認済み</strong>}
               </li>)}</ul>
           </li>)}
         </ol>

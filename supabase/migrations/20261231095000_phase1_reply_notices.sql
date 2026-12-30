@@ -39,7 +39,7 @@ declare doc uuid:=bao_spec.link_id(k,t); d public.deals; r bao_spec.link_documen
 begin
   if doc is null then raise exception 'このページは見つかりません';end if;
   select * into strict d from public.deals where id=(select deal_id from bao_spec.link_documents where kind=k and id=doc) for update;
-  perform bao_receipt.lock_audience(d.id);
+  perform bao_spec.lock_audience(d.id);
   if k='confirmation' then
     perform 1 from public.customer_confirmations where id=doc and token=t for update;
     expected:='confirmed';
@@ -106,7 +106,7 @@ begin
   doc:=bao_spec.link_id(p_kind,p_token);
   if doc is null then return jsonb_build_object('claimed',false);end if;
   select * into strict d from public.deals where id=(select deal_id from bao_spec.link_documents where kind=p_kind and id=doc) for update;
-  perform bao_receipt.lock_audience(d.id);
+  perform bao_spec.lock_audience(d.id);
   select * into strict r from bao_spec.link_documents where kind=p_kind and id=doc and deal_id=d.id;
   select * into n from bao_spec.reply_notices where kind=p_kind and document_id=doc and audience=p_audience for update;
   if not found or n.status<>'reserved' or r.via is distinct from 'link' or r.expires_at<=clock_timestamp()

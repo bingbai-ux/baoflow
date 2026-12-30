@@ -39,7 +39,7 @@ test('receipt link · synthetic old receipts and the new private delivery record
     assert.deepEqual(await view(r.token),{found:false})
     await assert.rejects(accept(r.token),/確認|連絡|受領/)
     await as('authenticated',actor)
-    await assert.rejects(one("public.staff_decide_deal_receipt($1,'received')",[r.deal]),/期限|受領/)
+    await assert.rejects(one("public.staff_decide_deal_receipt($1,'received')",[r.deal]),/期限|受領|現在の発行先を確認できません/)
     await as('owner')
     assert.equal(await one<string>('(select status from public.deal_receipts where id=$1)',[r.id]),'sent')
   }

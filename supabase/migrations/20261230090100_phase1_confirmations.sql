@@ -23,6 +23,15 @@ create function bao_spec.recipient(d uuid) returns jsonb language sql stable sec
   from public.deals a join public.client_contacts cc on cc.client_id=a.client_id and (cc.id=a.contact_id or a.contact_id is null)
   where a.id=d order by (cc.id=a.contact_id) desc nulls last,cc.is_primary desc,cc.created_at,cc.id limit 1),'{}'::jsonb)
 $$;
+create function bao_spec.lock_audience(d uuid)
+returns void language plpgsql security definer set search_path='' as $$
+begin
+  perform 1 from public.deals where id=d and archived_at is null for update;
+  if not found then raise exception '現在の発行先を確認できません。担当者にご連絡ください'; end if;
+  perform 1 from public.client_contacts c join public.deals a on a.client_id=c.client_id
+    where a.id=d order by c.id for share of c;
+end $$;
+
 create table bao_spec.confirmation_evidence(
   confirmation_id uuid primary key references public.customer_confirmations(id),
   actor uuid not null, basis text not null check(length(btrim(basis)) between 1 and 600),
@@ -30,6 +39,142 @@ create table bao_spec.confirmation_evidence(
 );
 alter table bao_spec.confirmation_evidence enable row level security;
 revoke all on bao_spec.confirmation_evidence from public,anon,authenticated;
+
+-- Isolated candidate. Do not backfill guessed owners or touch issued documents.
+-- An address can belong to several companies. Name/email alone do not identify
+-- the company or a particular person, even when both match the current record.
+create table bao_spec.link_audience (
+  kind text not null check (kind in ('confirmation','offer','agreement')),
+  document_id uuid not null,
+  company uuid,
+  assigned uuid,
+  person uuid,
+  revoked boolean not null default false,
+  primary key(kind,document_id),
+  check(revoked or company is not null or (kind='confirmation' and assigned is null and person is null))
+);
+alter table bao_spec.link_audience enable row level security;
+create view bao_spec.link_documents as
+  select 'confirmation'::text kind,id,deal_id,contact_name,contact_email,created_at,
+    snapshot->>'client_name' client_label,status,expires_at,confirmed_via via from public.customer_confirmations
+  union all
+  select 'offer',id,deal_id,contact_name,contact_email,created_at,
+    snapshot->>'client_name',status,expires_at,decided_via from public.price_offers
+  union all
+  select 'agreement',id,deal_id,contact_name,contact_email,created_at,
+    snapshot->>'client_name',status,expires_at,agreed_via from public.order_agreements;
+revoke all on bao_spec.link_documents,bao_spec.link_audience from public,anon,authenticated;
+
+-- A legacy link needs evidence from that edition and an unambiguous contact
+-- already in place when it was issued. Expiry/cancellation are checked by
+-- callers so an unchanged audience can still see a safe end-of-link message.
+create function bao_spec.link_visible(k text,doc uuid)
+returns boolean language sql stable security definer set search_path='' as $$
+  select exists (
+    select 1 from bao_spec.link_documents r
+      join public.deals d on d.id=r.deal_id
+      left join public.client_contacts c on c.client_id=d.client_id and c.id=(bao_spec.recipient(d.id)->>'id')::uuid
+      left join bao_spec.link_audience a on a.document_id=r.id and a.kind=r.kind
+    where r.kind=k and r.id=doc and d.archived_at is null and d.client_id is not null
+      and (d.contact_id is null or d.contact_id=c.id)
+      and r.contact_name is not distinct from c.name
+      and r.contact_email is not distinct from nullif(btrim(c.email),'')
+      and case when a.document_id is not null then
+        not a.revoked and a.company=d.client_id and a.assigned is not distinct from d.contact_id
+        and a.person is not distinct from c.id
+      else
+        nullif(btrim(d.client_name_text),'') is not null and r.client_label=d.client_name_text
+        and c.created_at<=r.created_at and c.updated_at<=r.created_at
+        and nullif(btrim(r.contact_email),'') is not null and nullif(btrim(c.name),'') is not null
+        and not exists(select from public.client_contacts x where x.id<>c.id and lower(btrim(x.email))=lower(r.contact_email))
+      end
+  )
+$$;
+
+create function bao_spec.bind_link() returns trigger
+language plpgsql security definer set search_path='' as $$
+declare d public.deals; receiver jsonb;
+begin
+  perform bao_spec.lock_audience(new.deal_id);
+  select * into strict d from public.deals where id=new.deal_id;
+  receiver:=bao_spec.recipient(d.id);
+  if (d.client_id is null and tg_argv[0]<>'confirmation') or (d.contact_id is not null and (receiver->>'id')::uuid is distinct from d.contact_id)
+     or new.contact_name is distinct from receiver->>'name' or new.contact_email is distinct from receiver->>'email'
+     then raise exception '発行先の取引先と担当者を確認してください';end if;
+  -- A manually shared link without an email must also be bound to the
+  -- original company. The first assignment of a person invalidates it.
+  insert into bao_spec.link_audience(kind,document_id,company,assigned,person)
+    values(tg_argv[0],new.id,d.client_id,d.contact_id,(receiver->>'id')::uuid);
+  return null;
+end $$;
+create trigger phase1_confirmation_bind after insert on public.customer_confirmations
+ for each row execute function bao_spec.bind_link('confirmation');
+create trigger phase1_offer_bind after insert on public.price_offers
+ for each row execute function bao_spec.bind_link('offer');
+create trigger phase1_agreement_bind after insert on public.order_agreements
+ for each row execute function bao_spec.bind_link('agreement');
+
+-- Irreversible for the affected edition only. Reverting a reassignment, a
+-- change to the addressee, or an archive must never restore a shared URL.
+create function bao_spec.revoke_link() returns trigger
+language plpgsql security definer set search_path='' as $$
+declare old_org uuid; new_org uuid; old_person uuid;
+begin
+  if tg_table_name='deals' then
+    insert into bao_spec.link_audience(kind,document_id,revoked)
+      select kind,id,true from bao_spec.link_documents where deal_id=old.id
+      on conflict(kind,document_id) do update set revoked=true where not link_audience.revoked;
+    return null;
+  end if;
+  if tg_op<>'INSERT' then old_org:=old.client_id;old_person:=old.id;end if;
+  if tg_op<>'DELETE' then new_org:=new.client_id;end if;
+  insert into bao_spec.link_audience(kind,document_id,revoked)
+    select r.kind,r.id,true from public.deals d
+      join bao_spec.link_documents r on r.deal_id=d.id
+      left join bao_spec.link_audience a on a.document_id=r.id and a.kind=r.kind
+    where d.client_id in (old_org,new_org) and a.revoked is not true
+      and ((d.contact_id is null and not bao_spec.link_visible(r.kind,r.id))
+        or (d.client_id=old_org and (a.person=old_person or (a.document_id is null and d.contact_id=old_person))
+          and not bao_spec.link_visible(r.kind,r.id)))
+    on conflict(kind,document_id) do update set revoked=true where not link_audience.revoked;
+  return null;
+end $$;
+create trigger phase1_link_deal_change after update of client_id,contact_id,archived_at on public.deals
+  for each row when ((old.client_id,old.contact_id,old.archived_at) is distinct from (new.client_id,new.contact_id,new.archived_at))
+  execute function bao_spec.revoke_link();
+create trigger phase1_link_person_change after update of client_id,name,email,is_primary on public.client_contacts
+  for each row when ((old.client_id,old.name,old.email,old.is_primary) is distinct from (new.client_id,new.name,new.email,new.is_primary))
+  execute function bao_spec.revoke_link();
+create trigger phase1_link_person_removed after delete on public.client_contacts for each row execute function bao_spec.revoke_link();
+create trigger phase1_link_person_added after insert on public.client_contacts for each row execute function bao_spec.revoke_link();
+
+create function bao_spec.check_link() returns trigger
+language plpgsql security definer set search_path='' as $$
+begin
+  if new.status=old.status or new.status='cancelled' then return new;end if;
+  perform bao_spec.lock_audience(old.deal_id);
+  -- Some historical cases have no client link. Permit only a documented
+  -- staff confirmation of that exact internal edition. Public/claim paths
+  -- always require a company. Reassignment still invalidates the edition.
+  if tg_argv[0]='confirmation' then
+    if new.confirmed_via='staff' and old.expires_at>clock_timestamp() and exists(
+      select from bao_spec.link_audience a join bao_spec.confirmation_evidence e on e.confirmation_id=a.document_id
+        join public.deals d on d.id=old.deal_id
+      where a.kind='confirmation' and a.document_id=old.id and not a.revoked and a.company is null
+        and d.client_id is null and d.contact_id is null and e.actor=auth.uid()
+    ) then return new;end if;
+  end if;
+  if old.expires_at<=clock_timestamp() or not bao_spec.link_visible(tg_argv[0],old.id) then
+    raise exception '有効期限または宛先が変わりました。最新のリンクを確認してください';
+  end if;
+  return new;
+end $$;
+create trigger phase1_confirmation_recipient before update of status on public.customer_confirmations
+ for each row execute function bao_spec.check_link('confirmation');
+create trigger phase1_offer_recipient before update of status on public.price_offers
+ for each row execute function bao_spec.check_link('offer');
+create trigger phase1_agreement_recipient before update of status on public.order_agreements
+ for each row execute function bao_spec.check_link('agreement');
 
 -- Pre-upgrade links can prove the original one-variant, piece-only shape.
 -- They cannot certify an omitted variant, a changed product or an ABA edit.
@@ -117,6 +262,9 @@ begin
   r:=bao_spec.begin_command(p_request_id,p_deal_id,'confirmation',jsonb_build_object('key',p_review_key,'basis',p_basis));
   if r is not null then return (r-'token'-'snapshot')||jsonb_build_object('replayed',true); end if;
   if p_basis is not null and (basis is null or length(basis)>600) then raise exception '確認方法と根拠を記録してください'; end if;
+  if basis is null and not exists(select from public.deals where id=p_deal_id and client_id is not null) then
+    raise exception '共有する前に取引先を設定してください。社内確認は確認方法と根拠を記録できます';
+  end if;
   state:=public.phase1_confirmation_state(p_deal_id);
   if state->>'reviewKey' is distinct from p_review_key then raise exception '仕様・宛先・回答状況が変わりました。画面を開き直してください'; end if;
   select * into c from public.customer_confirmations where id=(state->>'latestId')::uuid for update;
