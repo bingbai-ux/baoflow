@@ -323,7 +323,12 @@ test('roll film specification notes survive save and preserve other size notes',
   await pick(page,'見積数量の単位','巻')
   await pick(page,'よく使う数量','1,000')
   await page.getByRole('button',{name:'この内容で登録する'}).click()
-  await expect(cards(page).first()).toContainText('原反幅（mm）：300')
+  const card=cards(page).first()
+  await expect(card).toContainText('既存の寸法補足')
+  await expect(card).not.toContainText('【ロール仕様】')
+  await card.getByText('製造仕様を確認',{exact:false}).press('Enter')
+  await expect(card.getByText('原反幅',{exact:true})).toBeVisible()
+  await expect(card.getByText('300 mm',{exact:true})).toBeVisible()
   const s = await state(request)
   const p = s.deal_products.find((p:{deal_id:string}) => p.deal_id === newDeal)
   const v = s.deal_product_variants.find((v:{product_id:string}) => v.product_id === p.id)
@@ -331,4 +336,51 @@ test('roll film specification notes survive save and preserve other size notes',
   expect(v.size_note).toContain('紙管内径（mm）：76.2')
   expect(v.size_note).toContain('印刷面：外巻き')
   expect(v.size_note).toContain('継ぎ目許容数（1巻）：0')
+})
+
+test('仕様比較は変更点と未確認を優先し、旧メモを守りながら横方向だけで3案を比べる',async({page,request},info)=>{
+  const item=(await state(request)).deal_product_variants[0]
+  const variants=fixture+'/rest/v1/deal_product_variants'
+  for(const [i,width] of [320,350,380].entries()){
+    const row={variant_label:['標準','重量見積','幅広'][i],variant_order:i+1,product_id:item.product_id,
+      requested_quantities:[12,24,36],quantity_unit:i===1?'kg':'巻',size_note:'【ロール仕様】原反幅（mm）：'+(i===2?390:width),
+      specification:{template:'film',schema_version:1,fields:{width,layers:'PET / PE',pitch:165,thickness:60,
+        length:500,weight:i===1?9:8,core:76.2,splice:0},extra:[],drawing:null}}
+    const response=i===0?await request.patch(variants+'?id=eq.'+item.id,{data:row}):
+      await request.post(variants,{data:{...row,id:'bbbbbbbb-0000-4000-8000-00000000000'+i,deal_products:item.deal_products}})
+    expect(response.ok()).toBe(true)
+  }
+  await page.setViewportSize({width:360,height:800})
+  await page.goto('/deals/'+seededDeal+'?step=2')
+  const card=cards(page).first()
+  const summary=card.getByText('仕様案 3件を比較')
+  await summary.press('Enter')
+  const table=card.getByRole('table',{name:'仕様と見積数量の比較'})
+  await expect(table.getByText('製造までに確認',{exact:true})).toBeVisible()
+  const common=table.getByText(/全案共通.*項目/)
+  await expect(common).toHaveCount(1)
+  await common.press('Enter')
+  await expect(table.getByText('ロール外径（mm）',{exact:true})).toBeVisible()
+  await common.press('Enter')
+  await expect(table.getByText('320 mm',{exact:true})).toBeVisible()
+  await expect(table).not.toContainText('【ロール仕様】原反幅（mm）：320')
+  await expect(table).toContainText('【ロール仕様】原反幅（mm）：390')
+  await expect(table).not.toContainText('PET / PE')
+  await expect(table).toContainText('数量 12kg ／ 24kg ／ 36kg')
+  const box=card.getByRole('checkbox',{name:'共通の項目も表示'})
+  await box.press('Space')
+  await expect(table.getByText('PET / PE')).toHaveCount(3)
+  await box.press('Space')
+  const region=card.getByRole('region',{name:/の比較表$/})
+  await region.focus()
+  await page.keyboard.press('ArrowRight')
+  await expect.poll(()=>region.evaluate(r=>r.scrollLeft)).toBeGreaterThan(0)
+  await region.evaluate(r=>{r.scrollLeft=0})
+  expect(await page.locator('main').evaluate(el=>el.scrollWidth-el.clientWidth)).toBeLessThanOrEqual(1)
+  await summary.evaluate(e=>e.scrollIntoView({block:'start'}))
+  await page.screenshot({path:info.outputPath('compare-small.png'),animations:'disabled'})
+  await page.setViewportSize({width:1280,height:880})
+  await expect.poll(()=>region.evaluate(r=>r.scrollWidth-r.clientWidth)).toBeLessThanOrEqual(1)
+  await expect(card.getByRole('button',{name:'この仕様を複製',exact:true})).toHaveCount(3)
+  await page.screenshot({path:info.outputPath('compare-wide.png'),animations:'disabled'})
 })

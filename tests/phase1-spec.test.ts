@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {TEMPLATE_FIELDS, emptySpec, cleanSpec, displayedFields, specIssues, sharedFields, filmFromInputs,
   quantityText, quantityUnit, quoteCandidates, exportUnit} from '../src/lib/process/package-spec'
-import {ROLL_FIELDS, updateRollField} from '../src/lib/process/roll-spec-notes'
+import {ROLL_FIELDS, updateRollField, visibleSizeNote} from '../src/lib/process/roll-spec-notes'
+import {compareSpecifications,specAttributes} from '../src/lib/process/variant-comparison'
 import {previewTerms, contractNotes} from '../src/lib/process/contract-terms'
 import {artworkFormat, MAX_ARTWORK_BYTES, proofState, type Proof} from '../src/lib/process/artwork'
 import {financeNextAction, type FinanceEvidence} from '../src/lib/deals/finance-next-action'
@@ -147,4 +148,28 @@ test('parallel purchase orders · one outstanding proof, receipt or sample holds
   assert.match(work({}).label,/引き継ぐ/)
   assert.equal(work({},'data_confirmed',true),sample)
   assert.equal(work({},'data_confirmed').party,'factory')
+})
+
+test('比較表は図面版・単位・ゼロ・未記録を区別し、違う旧メモを残す',()=>{
+  const field=(key:string)=>ROLL_FIELDS.find(f=>f.key===key)!
+  const note=updateRollField(updateRollField(updateRollField('輪転機の左端から',field('width'),'320.0'),field('requestedUnit'),'巻'),field('splice'),'0')
+  const film=emptySpec('film')
+  film.fields={width:320,splice:0,layers:'PE / PET'}
+  film.drawing={number:'図-1',position:'左',version:'A'}
+  film.extra=[{label:'入数',value:'50',unit:'枚'},{label:'入数',value:'100',unit:'枚'}]
+  assert.equal(visibleSizeNote(note),note)
+  assert.equal(visibleSizeNote(note,film.fields),'輪転機の左端から\n【ロール仕様】希望する見積単位（未連携）：巻')
+  const changed=visibleSizeNote(note,{...film.fields,width:350})
+  assert.match(changed,/原反幅.*320/)
+  assert.doesNotMatch(changed,/継ぎ目/)
+  assert.equal(specAttributes(film).find(x=>x.label==='原反幅')?.value,'320 mm')
+  const other=structuredClone(film)
+  delete other.fields.splice
+  other.drawing!.version='B'
+  other.extra[1].unit='袋'
+  const rows=compareSpecifications([film,other].map((specification,i)=>({specification,summary:'',notes:'',quantities:i?'12kg':'12巻'})))
+  assert.deepEqual(rows.filter(row=>row.different).map(r=>r.id),['quantity','issues','film/splice',JSON.stringify(['extra','入数',2]),'drawing'])
+  assert.deepEqual(rows.find(row=>row.id==='film/splice')?.values,['0',null])
+  assert.deepEqual(rows.find(row=>row.id==='drawing')?.values,['図-1 / A','図-1 / B'])
+  assert.deepEqual(film.fields,{width:320,splice:0,layers:'PE / PET'})
 })

@@ -40,6 +40,20 @@ export function readRollField(note: string, field: RollField): string {
 export function freeSizeNote(note: string): string {
   return split(note).filter(line => !generated(line)).join('\n')
 }
+// Some versions saved both a typed specification and its generated text.
+// Suppress only a provably identical line at display time. Preserve older
+// units, conflicting values and unrecognised notes for human review.
+export function visibleSizeNote(note:string,fields?:Readonly<Record<string,unknown>>) {
+  if(!fields)return note
+  return split(note).filter(line=>{
+    const field=ROLL_FIELDS.find(f=>line.startsWith(prefix(f)))
+    if(!field||field.key==='requestedUnit')return true
+    const value=fields[field.key]
+    const raw=line.slice(prefix(field).length).trim()
+    if(typeof value==='number')return !validRollValue(field,raw)||Number(raw)!==value
+    return !raw||raw!==value
+  }).join('\n').trim()
+}
 export function replaceFreeSizeNote(note: string, free: string): string {
   return [...(free ? [free] : []), ...split(note).filter(generated)].join('\n')
 }
