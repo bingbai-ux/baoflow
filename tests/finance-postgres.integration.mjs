@@ -15,6 +15,7 @@ if(process.argv.length!==2 || process.env.BAO_TEST_STACK!=='isolated' || testEnv
 const require=createRequire(import.meta.url)
 const {fundingSql,mapping,officer,reconcileExercise,reserveDemoSql,supplierExercise}=require('./fixtures/finance.ts')
 const {warehouseActor,asWarehouseStaff,stockRace}=require('./fixtures/finance-warehouse-race.ts')
+const {warehouseCheckTable,warehouseExample,checkWarehouse}=require('./fixtures/finance-warehouse-check.ts')
 const {mockAccounting}=require('../src/lib/finance/accounting.ts')
 const {mockPayout}=require('../src/lib/finance/treasury.ts')
 
@@ -79,22 +80,49 @@ function session(project){
 
 // Release only after PostgreSQL confirms the other backend actually blocked.
 // The short local wait is bounded by statement_timeout even on a test failure.
-async function race(first,second,otherPid,initial,repeat){
-  await first.sql('begin')
-  const winner=await first.sql(initial)
-  const waiting=second.sql(repeat).then(value=>({value}),()=>({failed:true}))
-  await first.sql(`do $lock$
+const lockWait=otherPid=>`do $lock$
     begin
       for i in 1..500 loop
         if pg_backend_pid()=any(pg_blocking_pids(${otherPid})) then return; end if;
         perform pg_sleep(0.01);
       end loop;
       raise exception 'no competing transaction observed';
-    end $lock$; commit`)
+    end $lock$`
+async function race(first,second,otherPid,initial,repeat){
+  await first.sql('begin')
+  const winner=await first.sql(initial)
+  const waiting=second.sql(repeat).then(value=>({value}),()=>({failed:true}))
+  await first.sql(lockWait(otherPid)+'; commit')
   const loser=await waiting
   assert.ok(!loser.failed,'Second connection did not finish safely')
   return [winner,loser.value]
 }
+async function warehouseContention(first,second,otherPid){
+  await first.sql(warehouseCheckTable)
+  const {request,ref,packet,corrected}=warehouseExample()
+  const record=(db,id=request,read=()=>packet)=>checkWarehouse(db,officer,id,ref,read,'record')
+  // The winner has inserted but cannot commit until the other backend waits.
+  const ready=Promise.withResolvers()
+  const winner=record({transaction:run=>first.transaction(async tx=>{
+    const result=await run(tx)
+    ready.resolve()
+    await first.sql(lockWait(otherPid))
+    return result
+  })})
+  const contender=Promise.race([ready.promise,winner]).then(()=>record(second))
+  const results=await Promise.allSettled([winner,contender])
+  for(const r of results)if(r.status==='rejected')throw r.reason
+  const [created,replayed]=results.map(r=>r.value)
+  assert.equal(created.state,'recorded')
+  assert.equal(created.requestId,request)
+  assert.deepEqual([created.review.units,created.review.cartons,created.review.fees.total],[90,2,407])
+  assert.deepEqual(replayed,{...created,state:'existing'})
+  await assert.rejects(record(second,'other'),/受付番号/)
+  await assert.rejects(record(second,request,()=>({...packet,documents:corrected})),/訂正/)
+  assert.deepEqual(await checkWarehouse(first,officer,request,ref,()=>packet,'read'),replayed)
+  assert.equal(await second.sql('select count(*) from exercise_warehouse_check'),'1')
+}
+
 const budget=`select daily_left,funds_left,(select count(*) from finance_exercise.attempt)
   from finance_exercise.funding`
 const sandbox=startSandbox()
@@ -137,6 +165,8 @@ try{
     assert.equal(match.journal?.state,'matched')
     assert.equal(await second.sql("select count(*) from finance_exercise.claim where kind in ('statement','receipt','provider','journal')"),'4')
     assert.equal(await second.sql(budget),'1643|4150|1')
+    step='warehouse monthly statement and accounting check under contention'
+    await warehouseContention(first,second,b)
     step='synthetic warehouse setup'
     await first.sql(warehouseActor)
     step='warehouse reservation, cancellation and duplicate shipment'
@@ -150,4 +180,4 @@ try{
 }finally{
   sandbox.close()
 }
-console.log('PASS isolated PostgreSQL: 2 backends, 4 verified lock waits, 1 acceptance, 1 rejected competing bill, 1 draft, 1 journal match, 1 stock rejection, 1 cancellation, 1 dispatch, 20 left. Sandbox removed.')
+console.log('PASS isolated PostgreSQL: 2 backends, 5 verified lock waits, 1 warehouse check and replay, 1 acceptance, 1 rejected competing bill, 1 draft, 1 journal match, 1 stock rejection, 1 cancellation, 1 dispatch, 20 left. Sandbox removed.')
