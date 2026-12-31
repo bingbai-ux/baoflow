@@ -58,7 +58,8 @@ export default function Handoff<Usage,Directory>({Product, Commerce, Finance, Ov
       {page==='quote' && selection && <>
         <div className="exercise-title"><b>{selection.ink} · {selection.design?`画像 第${selection.edition}版・審査前`:'画像なし'}</b>
           {selection.position && <span>　{selection.position.widthMm.toFixed(1)} × {selection.position.heightMm.toFixed(1)} mm
-            ・上から{selection.position.downMm.toFixed(1)} mm（仮）</span>}
+            ・{selection.position.downMm===0?'中央':
+              '中央から'+(selection.position.downMm<0?'上':'下')+Math.abs(selection.position.downMm).toFixed(1)+' mm'}（仮）</span>}
           <button type="button" onClick={()=>move('product')}>デザインに戻る</button></div>
         <Commerce design={selection.design} onReview={()=>{throw Error('未審査の画像は見積のみ')}}/>
       </>}

@@ -25,7 +25,13 @@ assert.equal(git(['status','--porcelain','--untracked-files=no']),'','Commit or 
 assert.equal(git(['merge-base',gate,base]),base)
 assert.equal(git(['merge-base',base,phase1]),phase1)
 const files=(a,b)=>git(['diff','--no-renames','--name-only',a,b]).split('\n')
-assert(files(base,gate).every(f=>/^(?:docs\/ADR-001-gate0\.md|src\/lib\/contracts\/operations\.ts|tests\/gate0-contracts\.test\.ts|scripts\/hq-[\w-]+\.mjs|tests\/(?:previews\/(?:handoff|preview|hq-)|hq-)[\w.-]+)$/.test(f)), 'Inspect a new shared change')
+const images=/^docs\/hq\/(?:cup-wide|cup-phone|compare|cart|growth|guide|case|portal|stock|finance|receipt|sites)\.png$/
+const changed=files(base,gate)
+for(const file of changed.filter(f=>images.test(f))){
+  assert.match(git(['ls-tree',gate,'--',file]),/^100644 blob /)
+  assert.ok(Number(git(['cat-file','-s',gate+':'+file]))<500000,'Oversized sample')
+}
+assert(changed.every(f=>images.test(f)||/^(?:docs\/(?:ADR-001-gate0|BAO_HQ_ACCEPTANCE)\.md|src\/lib\/contracts\/operations\.ts|tests\/gate0-contracts\.test\.ts|scripts\/hq-[\w-]+\.mjs|tests\/(?:previews\/(?:handoff|preview|hq-)|hq-)[\w.-]+)$/.test(f)), 'Inspect a new shared change')
 const occupied=new Set(git(['ls-tree','-r','--name-only',gate]).split('\n'))
 const result=git(['merge-tree','--write-tree',gate,perf])
 assert.match(result,fixed)

@@ -6,6 +6,7 @@ import preview from './preview.ts'
 import fixture from '../fixtures/standard-cup.ts'
 import operations from '../../src/lib/contracts/operations.ts'
 import supply from '../../src/lib/product/catalog.ts'
+import factory from '../fixtures/product-reply.ts'
 import cart from '../../src/lib/commerce/checkout.ts'
 import finance from '../../src/lib/finance/exercise.ts'
 import growth from '../../src/lib/growth/outcome.ts'
@@ -30,7 +31,7 @@ async function operate(page,name) {
 test('one paper cup, four consumers of the same revisions, no cart-to-agreement shortcut', async()=>{
   const material=supply.sampleD1.material
   const source=supply.cupReader({
-    buyer,product:paperCup,price:priceBook,material,
+    buyer,product:paperCup,price:priceBook,material,pricing:factory.cupReplyExample.source.pricing,
     supply:{factoryId:factoryPacking.factoryId,packingRevision:carton.packingRevision},
     cartons:[{...factoryPacking,materialRevision:material.revision}],
   })
@@ -152,9 +153,12 @@ for (const width of [320,360,1280]) test(`isolated review from product to all wo
       })
       await page.getByLabel('デザイン画像',{exact:true}).setInputFiles({
         name:'unreviewed.png',mimeType:'image/png',buffer:Buffer.from(bytes,'base64')})
+      await page.locator('summary:visible').first().press('Enter')
+      const vertical=page.getByRole('slider',{name:'上下'})
+      await vertical.press('ArrowLeft')
       await page.getByRole('checkbox',{name:/権利/}).check()
-      await step('このデザインで見積へ','深緑 · 画像 第1版・審査前')
-      await page.getByText(/mm.*上から.+mm（仮）/).waitFor()
+      await step('このデザインで見積へ','深緑 · 画像 第2版・審査前')
+      await page.getByText(/mm.*中央から上1.0 mm（仮）/).waitFor()
     } else await step('画像なしで見積へ','深緑 · 画像なし')
     await hundred()
     assert.equal(await button('カートに入れる').count(),0)

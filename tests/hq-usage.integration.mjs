@@ -140,12 +140,13 @@ test('既発注の遅延中に購入側が更新・撤回。通知の重複や�
     assert.equal(revoked.current,null)
     await assert.rejects(stopping,/使用量の原本と許諾/)
     unknown(sampleForecast(month,read))
-    await withdrawEstimate(db,scope,later,latest(later).authority)
+    const {evidenceId,consentId,consentRevision,revision} = revoked.expected
+    assert.equal(revision,month.revision+1)
+    await withdrawEstimate(db,scope,later,{...latest(later).authority,evidenceRevision:revision})
     await assert.rejects(save(wider,later),/利用停止/)
     await assert.rejects(save(pending,next),/利用停止/)
-    const {evidenceId,consentId,consentRevision,revision} = month
     assert.deepEqual(await rows(),[{projection:null,acknowledged_by:null,blocked_through:12,
-      withdrawn_origin:{evidenceId,consentId,consentRevision,revision,grantStopped:false}}])
+      withdrawn_origin:{source:'declared-estimate',evidenceId,consentId,consentRevision,revision,grantStopped:false}}])
 
     // A fresh customer declaration can resume review. Old events stay stale,
     // including when the new statement reports exactly the same monthly rate.
