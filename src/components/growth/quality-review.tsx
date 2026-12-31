@@ -1,12 +1,12 @@
 'use client'
 
-import { useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
+import { useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react'
 import { Check } from 'lucide-react'
 import type { Review } from '../../lib/growth/sales'
 
 import { axes, conditions } from '../../lib/growth/review'
 
-type Props={onReview:(result:Review)=>void;busy:boolean;canRevise:boolean;marketing:boolean}
+type Props={onReview:(result:Review)=>void;busy:boolean;canRevise:boolean;marketing:boolean;notice:ReactNode;permitted:boolean}
 
 function nextField(form:HTMLFormElement){
   const unchecked=form.querySelector<HTMLInputElement>('input[type=checkbox]:not(:checked)')
@@ -15,14 +15,14 @@ function nextField(form:HTMLFormElement){
   if(target instanceof HTMLElement)target.focus()
 }
 
-export function QualityReview({onReview,busy,canRevise,marketing}:Props) {
+export function QualityReview({onReview,busy,canRevise,marketing,notice,permitted}:Props) {
   const team=marketing?'集客':'営業'
   const [problem,setProblem]=useState('')
   const [count,setCount]=useState(0)
   const [scored,setScored]=useState(0)
   const [reason,setReason]=useState(false)
   const ready=count===conditions.length
-  const complete=ready&&scored===axes.length&&reason
+  const complete=permitted&&ready&&scored===axes.length&&reason
   function countScores(form:HTMLFormElement){
     setScored(Array.from(form.querySelectorAll('select')).filter(item=>item.value).length)
   }
@@ -74,7 +74,7 @@ export function QualityReview({onReview,busy,canRevise,marketing}:Props) {
       e.currentTarget.querySelector('textarea')?.focus()
       return
     }
-    if (!hold && (!Object.values(checks).every(Boolean) || !Object.values(scores).every(n=>n!==null && n>=1 && n<=5))){
+    if (!hold && (!permitted || !Object.values(checks).every(Boolean) || !Object.values(scores).every(n=>n!==null && n>=1 && n<=5))){
       setProblem('未確認の項目があります。すべての項目を確認するか、保留してください。')
       return
     }
@@ -113,6 +113,7 @@ export function QualityReview({onReview,busy,canRevise,marketing}:Props) {
       }} placeholder="提案に残したい点や、次に確認すること"/>
     </label>
     {canRevise&&ready&&<p className="proposal-help">質問をひとつに絞る修正は1回までです。ほかの修正は保留して担当者に戻してください。</p>}
+    {notice}
     {problem && <p role="alert">{problem}</p>}
     <div className="proposal-actions">
       <button className="ux-primary" type="submit" value="recommend" disabled={busy||!complete}><Check size={17} aria-hidden/>確認結果を{team}に戻す</button>

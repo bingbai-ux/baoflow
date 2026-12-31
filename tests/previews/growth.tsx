@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowRight, BookOpen, CalendarDays, Check, CirclePause, ClipboardCheck, Coffee, ShieldCheck, UserRound } from 'lucide-react'
 import { QualityReview } from '../../src/components/growth/quality-review'
 import { assess } from '../../src/lib/growth/lead'
@@ -7,6 +7,7 @@ import { projectOutcome } from '../../src/lib/growth/outcome'
 import { adviseGrowth } from '../../src/lib/growth/director'
 import { account, event, exercise, example, facts, reviewer, task, corrected, correctedFacts, director, conditions } from '../fixtures/growth'
 import { exerciseNow, sales, paperCup } from '../fixtures/standard-cup'
+import { previewPermission } from './growth-permission'
 import '../../src/components/growth/proposal.css'
 
 const labels = {
@@ -27,6 +28,7 @@ const hours=(Date.parse(exerciseNow)-Date.parse(task.since))/3600000
 function Case({reset}:{reset:()=>void}) {
   const [marketing,setMarketing]=useState(false)
   const session=useMemo(()=>exercise(undefined,undefined,marketing?'marketing':'sales'),[marketing])
+  const [verified,setVerified]=useState<{session:typeof session;step:Step;info:Awaited<ReturnType<typeof previewPermission>>|null}>()
   const [revision,setRevision]=useState(false)
   const active=revision?corrected:event
   const resultFacts=revision?correctedFacts:facts
@@ -45,6 +47,26 @@ function Case({reset}:{reset:()=>void}) {
   const stopped=step==='stop'
   const final=['stop','hold','result','advice'].includes(step)
   const taskHeading=step==='start'?(marketing?'新店向けの集客原稿を準備':task.action):heading
+  const decision=step==='review'||step==='start'
+  const permission=verified?.session===session&&verified.step===step ? verified.info : undefined
+  useEffect(()=>{
+    if(stopped)return
+    let current=true
+    previewPermission(session,active,marketing,step==='review').then(
+      info=>{if(current)setVerified({session,step,info})},
+      ()=>{if(current)setVerified({session,step,info:null})},
+    )
+    return ()=>{current=false}
+  },[active,marketing,session,step,stopped])
+  const notice=<div className="proposal-permission" role="group" aria-label="今回の用途と根拠">
+    {permission ? <>
+      <p className="proposal-ok"><ShieldCheck size={16} aria-hidden/>{permission.label}</p>
+      <p>根拠　{permission.basis}</p>
+      {step==='review'&&<p>未確認　価格・納期・製造条件</p>}
+      <p>{marketing?'購入目的と容量のみ。公開不可。':'相談の目的と容量のみ。送信不可。'}</p>
+    </> : <p role={permission===null?'alert':'status'}>{permission===null?
+      (marketing?'集客原稿の利用許可':'営業案内の同意')+'を確認できません。':'利用条件を確認中です。'}</p>}
+  </div>
   // Move focus with the committed step, never in a later frame that can
   // steal the first keystroke from the reviewer.
   useLayoutEffect(()=>{
@@ -124,7 +146,7 @@ function Case({reset}:{reset:()=>void}) {
           ?'購入目的と容量から原稿を作ります。会社名や相談の原文は使いません。':description}</p>
         {problem && <p role="alert">{problem}</p>}
         {step==='start'&&<div className="proposal-product">
-          <Coffee size={25} aria-hidden/><div><b>{paperCup.name}</b><p>{task.reason}</p></div>
+          <Coffee size={22} aria-hidden/><b>{paperCup.name}</b>{notice}
         </div>}
         {draft&&!final&&<article><h3>{marketing?'集客原稿':'提案文'} <span>第{draft.revision}版・未送信</span></h3><p>{draft.text}</p></article>}
         {review&&!stopped&&step!=='result'&&step!=='advice'&&<p className="proposal-note"><ClipboardCheck size={17} aria-hidden/><span><b>審査担当から</b>{review.note}</span></p>}
@@ -150,9 +172,9 @@ function Case({reset}:{reset:()=>void}) {
             <p>この1件だけでは施策による上積みを判断できません。案内をしなかった場合と比較し、供給余力・納期・運転資金を確認します。予算は変更しません。</p>
           </details>
         </section>}
-        {step==='review'&&<QualityReview busy={busy} onReview={judge} marketing={marketing} canRevise={!revision}/>}
+        {step==='review'&&<QualityReview notice={notice} permitted={!!permission} busy={busy} onReview={judge} marketing={marketing} canRevise={!revision}/>}
         <div className="proposal-actions">
-          {step==='start'&&<button disabled={busy} className="ux-primary" onClick={prepare}>下書きを作成<ArrowRight size={16} aria-hidden/></button>}
+          {step==='start'&&<button disabled={busy||!permission} className="ux-primary" onClick={prepare}>下書きを作成<ArrowRight size={16} aria-hidden/></button>}
           {step==='revise'&&<button disabled={busy} className="ux-primary" onClick={prepare}>修正版を作成</button>}
           {step==='result'&&<button disabled={busy} className="ux-primary" onClick={advise}>次の施策を検討</button>}
           {step==='draft'&&<button disabled={busy} className="ux-primary" onClick={()=>move('review')}>審査担当の画面へ<ArrowRight size={16} aria-hidden/></button>}
@@ -162,8 +184,8 @@ function Case({reset}:{reset:()=>void}) {
       </section>
       <aside aria-label="相談の根拠">
         <h2><BookOpen size={17} aria-hidden/>相談の記録</h2>
-        <p className={stopped?'proposal-stopped':'proposal-ok'}><ShieldCheck size={17} aria-hidden/>
-          {stopped?'営業連絡を停止中':'営業案内の同意あり'}</p>
+        {!decision&&permission&&<p className="proposal-ok"><ShieldCheck size={17} aria-hidden/>{permission.label}</p>}
+        {stopped&&<p className="proposal-stopped"><CirclePause size={17} aria-hidden/>営業連絡を停止中</p>}
         <dl><dt>取得元</dt><dd>{example.evidence.provider}</dd>
           <dt>受付</dt><dd>1月4日{!final&&step==='start'&&'（'+hours+'時間前）'}</dd>
           <dt>相談のきっかけ</dt><dd>新規出店</dd></dl>

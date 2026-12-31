@@ -1,13 +1,53 @@
 import { test } from 'node:test'
-import { expect } from '@playwright/test'
+import { expect, type Page } from '@playwright/test'
+import assert from 'node:assert/strict'
+import { exercise, event, id } from '../fixtures/growth'
+import { previewPermission } from './growth-permission'
 import { withPreview } from './preview'
 
-for (const width of [360,1280]) {
+test('営業同意だけで集客用の表示を許可しない。別用途・期限切れ・停止は保留',async()=>{
+  const session=exercise()
+  const {source}=session
+  const original=source.record
+  source.record={...original,campaignApproved:false}
+  assert.equal((await previewPermission(session,event,false)).label,'営業案内の同意あり')
+  await assert.rejects(previewPermission(session,event,true),/用途/)
+  for(const guide of [{...original.guide,uses:['sales'] as const},
+    {...original.guide,validUntil:'2027-01-04T00:00:00Z'}]){
+    source.record={...original,guide}
+    await assert.rejects(previewPermission(session,event,true),/用途/)
+  }
+  source.record={...original,reviewerId:id(712)}
+  await assert.rejects(previewPermission(session,event,true,true),/担当/)
+  source.record=original
+  source.decision='stopped'
+  for(const use of [true,false])await assert.rejects(previewPermission(session,event,use),/保留/)
+})
+
+async function checkPermission(page:Page,marketing:boolean,review=false){
+  const summary=page.getByRole('group',{name:'今回の用途と根拠'})
+  await expect(summary).toBeVisible()
+  await expect(summary).toContainText(marketing?'集客原稿は社内利用のみ許可':'営業案内の同意あり')
+  await expect(summary).toContainText(marketing?'社内原稿の合成利用許諾 第1版':'相談フォーム（模擬）')
+  await expect(summary).toContainText(marketing?'購入目的と容量のみ。公開不可。':'相談の目的と容量のみ。送信不可。')
+  await expect(page.getByText(marketing?'営業案内の同意あり':'集客原稿は社内利用のみ許可')).toHaveCount(0)
+  if(review){
+    await expect(summary).toContainText('未確認　価格・納期・製造条件')
+    expect(await summary.evaluate(el=>{
+      const button=el.closest('form')?.querySelector('button[value="recommend"]')
+      if(!button)return false
+      const box=el.getBoundingClientRect(), action=button.getBoundingClientRect()
+      return box.bottom<=action.top&&box.left>=0&&box.right<=innerWidth&&el.scrollWidth<=el.clientWidth
+    })).toBe(true)
+  }
+}
+
+for (const width of [320,360,390,1280]) {
   test('営業相談から下書き・独立審査・商談結果を確認 '+width,async()=>{
     await withPreview('growth',width,async(page,snap)=>{
       const button=(name:string)=>page.getByRole('button',{name,exact:true})
       const press=(name:string)=>button(name).press('Enter')
-      await expect(page.getByText('営業案内の同意あり')).toBeVisible()
+      await checkPermission(page,false)
       await snap('start')
       const evidence=page.getByText('根拠と未確認の項目')
       await evidence.press('Enter')
@@ -19,6 +59,7 @@ for (const width of [360,1280]) {
       await expect(page.getByRole('heading',{name:'下書きを確認する'})).toBeFocused()
       await snap('draft')
       await press('審査担当の画面へ')
+      await checkPermission(page,false,true)
       const ready=button('確認結果を営業に戻す')
       await expect(ready).toBeDisabled()
       await expect(page.getByRole('combobox')).toHaveCount(0)
@@ -36,6 +77,8 @@ for (const width of [360,1280]) {
       await expect(ready).toBeDisabled()
       await page.getByLabel('営業への申し送り').fill('価格・日程を確約せず、ご希望を先に伺います。')
       await expect(ready).toBeEnabled()
+      await ready.focus()
+      await expect(page.getByRole('group',{name:'今回の用途と根拠'})).toBeInViewport({ratio:1})
       await snap('review',true)
       await ready.press('Enter')
       await expect(page.getByText('審査結果を確認する')).toBeVisible()
@@ -70,23 +113,28 @@ test('保留理由、やり直し、連絡停止後の下書き非表示',async(
   })
 })
 
-for(const width of [320,1280]){
+for(const width of [320,360,390,1280]){
   test('集客原稿を1回修正し、費用と施策保留の理由を確認 '+width,async()=>{
     await withPreview('growth',width,async(page,snap)=>{
       const button=(name:string)=>page.getByRole('button',{name,exact:true})
       const press=(name:string)=>button(name).press('Enter')
       await page.getByRole('radio',{name:'集客原稿'}).press('Space')
       await expect(page.getByText('新店向けの集客原稿を準備')).toBeVisible()
+      await checkPermission(page,true)
       await snap('campaign',true)
       await press('下書きを作成')
       await expect(page.getByRole('article')).toContainText('使う飲み物')
       const review=async()=>{
         await press('審査担当の画面へ')
+        await checkPermission(page,true,true)
         for(const item of await page.getByRole('checkbox').all())await item.press('Space')
         for(const score of await page.getByRole('combobox').all())await score.selectOption('4')
         await page.getByLabel('集客への申し送り').fill('最初の質問をひとつに絞ります。')
       }
       await review()
+      await button('確認結果を集客に戻す').focus()
+      await expect(page.getByRole('group',{name:'今回の用途と根拠'})).toBeInViewport({ratio:1})
+      await snap('campaign-review',true)
       await press('修正を依頼')
       await expect(page.getByText('下書きを修正する')).toBeVisible()
       await press('修正版を作成')

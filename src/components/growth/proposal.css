@@ -81,3 +81,11 @@
 .proposal-kind label {min-height:44px;font-size:13px}
 .proposal-kind input {margin:0}
 .proposal-review .proposal-actions button {min-height:44px}
+
+.proposal-product {display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 10px}
+.proposal-product .proposal-permission {grid-column:1/-1}
+.proposal-permission {font-size:13px;color:var(--muted);line-height:1.65}
+.proposal-permission .proposal-ok {margin:0 0 3px;color:var(--green)}
+.proposal-permission .proposal-ok svg {color:inherit;margin:0}
+.proposal-review .proposal-permission {margin-top:12px;padding-top:12px;border-top:var(--rule)}
+.proposal-review .proposal-actions {margin-top:14px}
