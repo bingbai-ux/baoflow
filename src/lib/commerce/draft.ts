@@ -207,6 +207,10 @@ function factoryVersions(tx:DraftTransaction,{draft,expected}:Prepared) {
 function receipt(draft: ReceiptRef): DraftReceipt {
   return { state: 'review', requestId: draft.requestId, dealId: draft.dealId, fingerprint: draft.fingerprint }
 }
+// A history receipt belongs to its issuing confirmation. Only the history
+// reader can verify and remove that marker, even when the amounts match.
+const ordinary = (row: ReceiptRef) => !('historyReview' in row)
+
 export function draftReceiver(transact: Transact): DraftClient {
   return {
     accept: (intent, confirmation) => transact<DraftReceipt | DraftBlock>(async tx => {
@@ -217,7 +221,7 @@ export function draftReceiver(transact: Transact): DraftClient {
       const next = prepared.draft
       const prior = await tx.byRequest(next.requestId)
       if (prior) {
-        if (prior.requestId !== next.requestId || prior.clientId !== next.clientId || prior.actorId !== next.actorId ||
+        if (!ordinary(prior) || prior.requestId !== next.requestId || prior.clientId !== next.clientId || prior.actorId !== next.actorId ||
           prior.dealId !== next.dealId || prior.target !== next.target || prior.fingerprint !== next.fingerprint ||
           prior.selectionKey !== next.selectionKey) return denied
       } else if (await tx.bySelection(next.dealId, next.selectionKey))
@@ -250,7 +254,7 @@ export function draftReceiver(transact: Transact): DraftClient {
       const context = await tx.current()
       if (!context || !assigned(context) || !requestNumber(requestId)) return null
       const prior = await tx.byRequest(requestId)
-      return prior && prior.requestId === requestId && prior.dealId === context.deal.id &&
+      return prior && ordinary(prior) && prior.requestId === requestId && prior.dealId === context.deal.id &&
         prior.actorId === context.scope.actorId && prior.clientId === context.scope.clientId ? receipt(prior) : null
     }),
   }

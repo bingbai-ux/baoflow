@@ -1,8 +1,8 @@
 import type { LineSelection } from '../contracts/operations'
-import { reselect, type CartEntry, type Payment, type Shop } from './checkout'
+import { reselect, selectionKey, stableStamp, type CartEntry, type Payment, type Shop } from './checkout'
 import { isRecord, requestNumber, reviewFingerprint, validPayment, validSelection } from './draft'
 
-// Only the offline sample enrolls in resume. No artwork, personal details, forecasts,
+// Offline and isolated repeat reviews use one cart. No artwork, personal details, forecasts,
 // raw prices, payment credentials or authority are kept in the browser.
 export type Basket = Readonly<{
   revision: number
@@ -23,11 +23,14 @@ const digest = (v: unknown) => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v)
 export function storageMessage(e: unknown) {
   return e instanceof Error && [conflict, corrupt, storageError].includes(e.message) ? e.message : storageError
 }
-const ownerOf = (shop: Shop) => JSON.stringify([shop.scope.clientId, shop.scope.actorId])
+const ownerOf = (scope: Shop['scope']) => {
+  if (scope.role!=='client' || !scope.clientId?.trim() || !scope.actorId?.trim()) throw Error(corrupt)
+  return JSON.stringify([scope.clientId, scope.actorId])
+}
 
 // One read-write transaction covers both the version check and the replacement.
 // IndexedDB serializes these across tabs, including two simultaneous first saves.
-function exchange(owner: string, next?: Stored): Promise<Stored | undefined> {
+function exchange(owner: string, next?: Stored, active?: () => boolean): Promise<Stored | undefined> {
   return new Promise((resolve, reject) => {
     const start = indexedDB.open('bao-commerce-exercise-v1', 1)
     const failed = () => reject(Error(storageError))
@@ -44,8 +47,8 @@ function exchange(owner: string, next?: Stored): Promise<Stored | undefined> {
         get.onsuccess = () => {
           if (!next) return
           const old = get.result
-          if (old === undefined ? next.revision !== 1 :
-            old?.owner !== owner || old?.revision !== next.revision - 1) {
+          if (active && !active() || (old === undefined ? next.revision !== 1 :
+            old?.owner !== owner || old?.revision !== next.revision - 1)) {
             reject(Error(conflict))
             tx.abort()
           } else carts.put(next, owner)
@@ -56,30 +59,70 @@ function exchange(owner: string, next?: Stored): Promise<Stored | undefined> {
   })
 }
 
-export async function readBasket(shop: Shop, choices: readonly Shop[]): Promise<Basket> {
-  const owner = ownerOf(shop)
+async function saved(scope:Shop['scope']) {
+  const owner = ownerOf(scope)
   const data = await exchange(owner)
-  if (data === undefined) return emptyBasket
+  if (data === undefined) return
   if (!isRecord(data, ['owner','revision','lines','payment','pending','accepted']) || data.owner !== owner ||
       !Number.isSafeInteger(data.revision) || data.revision < 1 || !validPayment(data.payment) ||
       !Array.isArray(data.lines) || !Array.isArray(data.accepted) || !data.accepted.every(digest) ||
       data.pending !== null && (!data.lines.length ||
         !isRecord(data.pending, ['requestId','fingerprint','selection']) || !requestNumber(data.pending.requestId) ||
         !digest(data.pending.fingerprint) || !digest(data.pending.selection))) throw Error(corrupt)
-  const lines = await Promise.all(data.lines.map(async row => {
-    if (!isRecord(row, ['selection','digest']) || !validSelection(row.selection, shop.scope.clientId) ||
+  for (const row of data.lines) {
+    if (!isRecord(row, ['selection','digest']) || !validSelection(row.selection, scope.clientId) ||
         !digest(row.digest)) throw Error(corrupt)
+  }
+  return data
+}
+
+// Keep an identical line on another original order separate without writing
+// that order's identifier to the device. The recipient still authorizes every read.
+export function repeatSelection(sourceId:string,lines:readonly LineSelection[]){
+  if(!sourceId?.trim())throw Error(corrupt)
+  return reviewFingerprint({stamp:stableStamp(['reorder',sourceId,selectionKey(lines)])})
+}
+
+// A pending number is local context, never authority to retrieve a receipt.
+// No price book, product, or new order is needed for read-only recovery.
+export async function heldReview(scope:Shop['scope']) {
+  const data=await saved(scope)
+  if(!data?.pending)return null
+  const {pending,revision,accepted}=data
+  const lines=data.lines.map(row=>row.selection)
+  const matches=async(sourceId:string)=>pending.selection===await repeatSelection(sourceId,lines)
+  return {pending,revision,accepted,matches}
+}
+export async function finishHeldReview(scope:Shop['scope'],held:NonNullable<Awaited<ReturnType<typeof heldReview>>>,
+  active:()=>boolean){
+  const owner=ownerOf(scope)
+  await exchange(owner,{owner,lines:[],payment:'transfer',pending:null,revision:held.revision+1,
+    accepted:[...held.accepted,held.pending.selection]},active)
+}
+
+// Bind unsent lines too. D1 × 5,000 from another order can be shown as an
+// occupied cart, but can never supply this order's quantity, even at the same price.
+function lineDigest(line:Pick<CartEntry,'stamp'>,sourceId?:string){
+  if(sourceId===undefined)return reviewFingerprint(line)
+  if(!sourceId.trim())throw Error(corrupt)
+  return reviewFingerprint({stamp:stableStamp(['reorder-line',sourceId,line.stamp])})
+}
+
+export async function readBasket(shop: Shop, choices: readonly Shop[],sourceId?:string): Promise<Basket> {
+  const data=await saved(shop.scope)
+  if(!data)return emptyBasket
+  const lines = await Promise.all(data.lines.map(async row => {
     const current = reselect(shop, row.selection, choices)
-    const same = current.state === 'line' && await reviewFingerprint(current) === row.digest
+    const same = current.state === 'line' && await lineDigest(current,sourceId) === row.digest
     // A stale line remains recoverable. It can only be removed or selected afresh.
     return { selection: row.selection, stamp: same ? current.stamp : '' }
   }))
   return { revision: data.revision, lines, payment: data.payment, pending: data.pending, accepted: data.accepted }
 }
 
-export async function saveBasket(shop: Shop, basket: Basket) {
-  const owner = ownerOf(shop)
+export async function saveBasket(shop: Shop, basket: Basket, active?:()=>boolean, sourceId?:string) {
+  const owner = ownerOf(shop.scope)
   const lines = await Promise.all(basket.lines.map(async line =>
-    ({ selection: line.selection, digest: await reviewFingerprint(line) })))
-  await exchange(owner, { ...basket, owner, lines })
+    ({ selection: line.selection, digest: await lineDigest(line,sourceId) })))
+  await exchange(owner, { ...basket, owner, lines },active)
 }

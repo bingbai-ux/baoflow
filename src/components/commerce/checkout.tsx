@@ -2,12 +2,12 @@
 
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { ArrowLeft, ArrowRight, Check, ChevronRight, Plus, ShoppingCart } from 'lucide-react'
-import type { CheckoutIntent } from '../../lib/contracts/operations'
+import type { CheckoutIntent, LineSelection } from '../../lib/contracts/operations'
 import type { Product } from '../../lib/contracts/catalog'
-import { confirmCheckout, designIssue, putLine, reviewCart, selectLine, selectionKey, shopFor,
+import { confirmCheckout, designIssue, lineKey, priceRows, putLine, reviewCart, selectLine, selectionKey, shopFor,
   type Comparison, type Payment, type Shop } from '../../lib/commerce/checkout'
 import { checkoutEntry, sameShop, type ApprovedEntry, type QuoteEntry } from '../../lib/commerce/entry'
-import { emptyBasket, readBasket, saveBasket, storageMessage, type Basket } from '../../lib/commerce/cart-store'
+import { emptyBasket, readBasket, repeatSelection, saveBasket, storageMessage, type Basket } from '../../lib/commerce/cart-store'
 import { reviewFingerprint, type DraftClient } from '../../lib/commerce/draft'
 import type { UsageExercise, UsageStatement, UsageView } from '../../lib/commerce/usage'
 import { CartItem, Costs } from './cart'
@@ -24,7 +24,17 @@ function requestId() {
   return Array.from(bytes, (n,i) => ([4,6,8,10].includes(i) ? '-' : '') + n.toString(16).padStart(2, '0')).join('')
 }
 
+// For an approved repeat the only editable field is the quantity. The
+// original agreement is held by the recipient, never taken from IndexedDB.
+export type RepeatReview = {
+  sourceId: string
+  resuming: boolean
+  line: LineSelection
+  check: (line: LineSelection, total: number) => Promise<boolean>
+  reload: () => void
+}
 type PurchaseTools = {
+  repeat?: RepeatReview
   visible?: boolean
   resume?: boolean
   onReview?: (intent: CheckoutIntent) => void | Promise<void>
@@ -36,17 +46,19 @@ type Shape = { shape?: (product: Product) => ReactNode }
 
 export function Checkout(props: Shape & (QuoteEntry | (ApprovedEntry & PurchaseTools))) {
   const entry = checkoutEntry(props)
-  if (!entry || (props.mode === 'approved' && props.draftClient && (!props.resume || props.onReview)))
+  if (!entry || (props.mode === 'approved' &&
+      ((props.draftClient && (!props.resume || props.onReview)) || (props.repeat && (!props.draftClient || !props.repeat.sourceId?.trim())))))
     return <p className="co-warning" role="alert">購入前に取引先と担当者を確認してください。</p>
   const {scope,offer,design} = entry.shop
   const key = JSON.stringify([props.mode,scope.clientId,scope.actorId,offer.product.sku,offer.product.specRevision,
-    design?.id,design?.revision,props.mode === 'approved' && !!props.resume])
+    design?.id,design?.revision,props.mode === 'approved' && !!props.resume,
+    props.mode === 'approved' && props.repeat?.sourceId])
   // A quote never mounts the recipient, usage directory or storage, even
   // when a caller passes purchase-only props at runtime.
   if (props.mode === 'quote') return <Session key={key} {...entry} shape={props.shape} />
-  const {shape,visible,resume,onReview,draftClient,usageFor,onUsage} = props
+  const {shape,visible,resume,onReview,draftClient,usageFor,onUsage,repeat} = props
   return <Session key={key} {...entry} shape={shape} visible={visible} resume={resume} onReview={onReview}
-    draftClient={draftClient} usageFor={usageFor} onUsage={onUsage} />
+    draftClient={draftClient} usageFor={usageFor} onUsage={onUsage} repeat={repeat} />
 }
 
 export function ReceiptCheck({ requestId, saving, resolve, notice }: {
@@ -63,7 +75,7 @@ export function ReceiptCheck({ requestId, saving, resolve, notice }: {
 }
 
 const blankForecast: ForecastDraft = { usage: { text: '', period: 'day' }, period: 'day', months: 3 }
-function Session({ shop: root, choices: catalog, visible = true, resume, onReview, draftClient, usageFor, onUsage, shape }:
+function Session({ shop: root, choices: catalog, visible = true, resume, onReview, draftClient, usageFor, onUsage, shape, repeat }:
   Shape & PurchaseTools & { shop: Shop; choices: readonly Shop[] }) {
   const [step, setStep] = useState<Step>('product')
   const [selection, setSelected] = useState<Shop>()
@@ -104,11 +116,11 @@ function Session({ shop: root, choices: catalog, visible = true, resume, onRevie
   const [reviewed, setReviewed] = useState('')
   // Read once per keyed session. Re-rendering a still-open cart is not a
   // restore. reviewCart and confirmCheckout always use the current catalog.
-  const [initial] = useState(() => ({root,catalog}))
+  const [initial] = useState(() => ({root,catalog,sourceId:repeat?.sourceId}))
   useEffect(() => {
     if (!resume) return
     let active = true
-    readBasket(initial.root, initial.catalog).then(value => {
+    readBasket(initial.root, initial.catalog,initial.sourceId).then(value => {
       if (!active) return
       setBasket(value)
       setRestoredRevision(value.revision)
@@ -158,7 +170,7 @@ function Session({ shop: root, choices: catalog, visible = true, resume, onRevie
   const current = step === 'product' ? 0 : step === 'cart' ? 1 : steps.length - 1
   const deliveryIssue = choice?.state === 'quote' && choice.changeDelivery ? choice.reason : ''
   const summary = reviewCart(root, cart, payment, catalog)
-  const restored = step === 'cart' && !saving && cart.length > 0 && basket.revision === restoredRevision
+  const restored = (!repeat || repeat.resuming) && step === 'cart' && !saving && cart.length > 0 && basket.revision === restoredRevision
   const changed = step === 'review' && (summary.state !== 'summary' || summary.stamp !== reviewed)
   const alert = message && <p role="alert" className="co-warning">{message}</p>
 
@@ -201,7 +213,7 @@ function Session({ shop: root, choices: catalog, visible = true, resume, onRevie
   }
   async function commit(value: Basket) {
     const next = { ...value, revision: value.revision + 1 }
-    if (resume) await saveBasket(root, next)
+    if (resume) await saveBasket(root, next, undefined,initial.sourceId)
     setBasket(next)
     return next
   }
@@ -268,7 +280,8 @@ function Session({ shop: root, choices: catalog, visible = true, resume, onRevie
       return current.state === 'review' ? screen : null
     }
     const key = selectionKey(intent.lines)
-    const selection = resume ? await reviewFingerprint({stamp: key}) : key
+    const selection = repeat ? await repeatSelection(repeat.sourceId,intent.lines)
+      : resume ? await reviewFingerprint({stamp: key}) : key
     if (basket.accepted.includes(selection)) return setMessage('この内容は確認済みです')
     if (!draftClient && !onReview) {
       if (!recipient()) return
@@ -294,6 +307,7 @@ function Session({ shop: root, choices: catalog, visible = true, resume, onRevie
       if (reply && (reply.state === 'blocked' || reply.state === 'quote') &&
         typeof reply.reason === 'string' && reply.reason.trim()) {
         await commit({ ...saved, pending: null })
+        if (repeat) return repeat.reload()
         return setMessage(reply.reason)
       }
       if (!reply || reply.state !== 'review' || reply.requestId !== intent.requestId ||
@@ -317,7 +331,34 @@ function Session({ shop: root, choices: catalog, visible = true, resume, onRevie
   if (basket.pending && (!saving || step !== 'review')) return <ReceiptCheck requestId={basket.pending.requestId}
     saving={saving} resolve={draftClient ? () => write(resolvePending) : undefined} notice={alert} />
 
-  return <main className="client-hub co-shop" tabIndex={-1} ref={panel} aria-label="購入の試作" aria-busy={saving} inert={saving}>
+  if (repeat && step !== 'done' && (payment !== 'transfer' || cart.length !== 1 ||
+      lineKey(cart[0].selection)!==lineKey({...repeat.line,quantity:cart[0].selection.quantity}) ||
+      summary.state!=='summary' || summary.reason || summary.total===null || changed)) {
+    return <section className="hub-section co-end co-recovery">
+      <p role="alert">カートか見積条件が変わりました。注文履歴で最新の条件を確認してください。</p>
+      <button type="button" className="ux-primary" onClick={repeat.reload}>履歴を読み直す</button>
+    </section>
+  }
+  function checkRepeat(quantity:number,edit:boolean) {
+    if (!repeat) return
+    return write(async()=>{
+      const row=selectLine(root,quantity,null)
+      if (row.state!=='line') return repeat.reload()
+      const next=reviewCart(root,[row],'transfer',catalog)
+      if (next.state!=='summary' || next.reason || next.total===null ||
+          !await repeat.check(row.selection,next.total)) return repeat.reload()
+      if (!active.current) return
+      if (edit) {
+        await commit({...basket,lines:[{selection:row.selection,stamp:row.stamp}]})
+        go('cart')
+      } else {
+        if (summary.state!=='summary' || next.stamp!==summary.stamp) return repeat.reload()
+        setReviewed(next.stamp)
+        go('review')
+      }
+    })
+  }
+  return <main className="client-hub co-shop" data-reorder={repeat ? true : undefined} tabIndex={-1} ref={panel} aria-label={repeat?'再注文の確認':'購入の試作'} aria-busy={saving} inert={saving}>
     <ol className="co-steps" aria-label="購入の流れ">
       {steps.map((label, i) =>
         <li key={label} aria-current={current === i ? 'step' : undefined}>
@@ -378,7 +419,7 @@ function Session({ shop: root, choices: catalog, visible = true, resume, onRevie
     </section>}
     {(step === 'cart' || step === 'review') && <>
       <div className="co-heading"><h1>{step === 'cart' ? 'カート' : '注文内容の確認'}</h1>
-        {step === 'cart' && !!cart.length && <button type="button" className="co-link" onClick={() => pick()}>
+        {!repeat && step === 'cart' && !!cart.length && <button type="button" className="co-link" onClick={() => pick()}>
           <Plus size={16} />商品・数量を追加</button>}</div>
       {restored && <p className="hub-note co-restored" role="status">カートを復元しました。まだ注文していません。</p>}
       {summary.state === 'quote' ? <section className="hub-section co-end">
@@ -392,16 +433,23 @@ function Session({ shop: root, choices: catalog, visible = true, resume, onRevie
         <button type="button" className="ux-primary" onClick={() => pick()}><ArrowLeft size={16} />数量を選ぶ</button>
       </section> : <div className="co-grid co-cart">
         <div>
+          {repeat && step==='cart' && <label className="co-plan">数量変更
+            <select value={cart[0].selection.quantity} disabled={saving}
+              onChange={event=>void checkRepeat(Number(event.currentTarget.value),true)}>
+              {priceRows(root).filter(row=>row.state==='review').map(({quantity:q})=>
+                <option key={q} value={q}>{number(q)}{root.offer.product.unit}</option>)}
+            </select>
+          </label>}
           {summary.lines.map((line, i) => <CartItem key={step + i} shop={summary.sources[i]} line={line}
             compact={cart.length > 1}
-            controls={step === 'cart' ? {
+            controls={!repeat && step === 'cart' ? {
               edit: () => pick(i),
               remove: () => changeCart(cart.filter((_,j) => i !== j)),
               change: id => apply(selectLine(summary.sources[i], line.selection.quantity, id), i),
             } : undefined} />)}
         </div>
         <aside className="hub-section">
-          <Costs shop={root} summary={summary} select={step === 'cart' ? value => changeCart(cart, value) : undefined} />
+          <Costs shop={root} summary={summary} select={!repeat && step === 'cart' ? value => changeCart(cart, value) : undefined} />
           <PriceTiming shops={summary.sources} />
           {step === 'cart' && !restored && <p className="hub-note" role="status">{saving ? '保存中です…' :
             resume ? 'この端末にカートを保存しました。' : 'この画面では閉じるとカートが消えます。'}</p>}
@@ -409,6 +457,7 @@ function Session({ shop: root, choices: catalog, visible = true, resume, onRevie
           {changed && <p className="co-warning" role="alert">条件が変わりました。カートで再確認してください。</p>}
           {step === 'cart' ? <button type="button" className="ux-primary" onClick={() => {
             if (summary.reason) return quote('cart', summary.reason)
+            if (repeat) return checkRepeat(cart[0].selection.quantity,false)
             setReviewed(summary.stamp)
             go('review')
           }}>{summary.reason ? '見積条件を確認' : '注文内容を確認'} <ArrowRight size={16} /></button> : <>
@@ -425,7 +474,7 @@ function Session({ shop: root, choices: catalog, visible = true, resume, onRevie
       <h1>注文内容を確認しました</h1>
       {draftClient && <p>演習用の案件に下書きを保存しました。</p>}
       <p>この試作では、注文・在庫の確保・決済は行いません。</p>
-      <button type="button" className="ux-secondary" onClick={() => pick()}>商品に戻る</button>
+      {!repeat && <button type="button" className="ux-secondary" onClick={() => pick()}>商品に戻る</button>}
     </section>}
   </main>
 }

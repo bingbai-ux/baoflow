@@ -2,11 +2,12 @@ import type { FactoryPacking, Product } from '../contracts/catalog'
 import { requireAgreement, type LineSelection, type OfferRef, type OrderRef } from '../contracts/operations'
 import type { ClientScope, OperationsPort, SupplyReader } from '../contracts/work'
 import type { customerWorkspace } from '../portal/customer-workspace'
-import { reselect, reviewCart, sameBuyer, shopFor, stableStamp, type Shop } from './checkout'
+import { reselect, reviewCart, sameBuyer, shopFor, stableStamp, type Shop, type Summary } from './checkout'
 import { assigned, draftReceiver, isRecord, requestNumber, reviewFingerprint, validSelection,
-  type DraftBlock, type DraftClient, type DraftTransaction } from './draft'
+  type CheckedDraft, type DraftBlock, type DraftClient, type DraftTransaction, type ReceiptRef } from './draft'
 import { checkoutEntry } from './entry'
 import { validDeadline } from './period'
+import { canReorder } from './reorder-eligibility'
 
 // Neither the customer workspace nor ApprovedOrder contains a reusable line.
 // The exercise supplies this private, version-bound join for a single bulk line.
@@ -24,8 +25,14 @@ export type HistoryBasis = Readonly<{
 export type AgreedLine = Omit<HistoryBasis,'currentFactoryId'> & Readonly<{
   price: NonNullable<Shop['offer']['price']>
 }>
-type Workspace = Pick<Awaited<ReturnType<typeof customerWorkspace>>, 'actorId' | 'companyId' | 'deals'>
-export interface HistoryTransaction extends DraftTransaction, Pick<OperationsPort,'agreement'>, SupplyReader {
+type WorkspaceData = Awaited<ReturnType<typeof customerWorkspace>>
+type Workspace = Pick<WorkspaceData, 'actorId' | 'companyId' | 'deals'> & Partial<Pick<WorkspaceData, 'dates'>>
+// Stored only inside the existing private draft. Legacy rows or other callers
+// may lack this field. Never infer the issuer from the amount or request ID.
+type Issue = Readonly<{historyReview:string}>
+export interface HistoryTransaction extends Omit<DraftTransaction,'byRequest'|'save'>, Pick<OperationsPort,'agreement'>, SupplyReader {
+  byRequest(requestId:string): Promise<(ReceiptRef & Partial<Issue>) | null>
+  save(draft:CheckedDraft & Issue): Promise<void>
   workspace(): Promise<Workspace | null>
   basis(scope: ClientScope, dealId: string): Promise<HistoryBasis | null>
   agreedLine(scope: ClientScope, ref: OrderRef & OfferRef): Promise<AgreedLine | null>
@@ -38,13 +45,29 @@ const denied = {state:'blocked',reason:'元の注文と担当者を確認して�
 const changed = {state:'quote',reason:'商品・利用権・納品条件と価格を再確認してください'} as const
 const same = (a:unknown,b:unknown) => stableStamp([a])===stableStamp([b])
 
-async function resolveHistory(tx:HistoryTransaction, sourceId:string) {
+// A portal display is built only from the same read as the decision. The
+// private binding and raw offer never become fields of the review response.
+type Portal = {
+  owner:ClientScope
+  inspect:(shop:Shop,line:LineSelection,origin:string,expired:boolean)=>boolean
+}
+async function visibleSource(tx:HistoryTransaction,scope:ClientScope,sourceId:string,mode:'review'|'reorder'|'receipt'){
+  const visible=await tx.workspace()
+  if(!visible || visible.actorId!==scope.actorId || visible.companyId!==scope.clientId) return false
+  const found=visible.deals.filter(d=>d.id===sourceId)
+  if(found.length!==1)return false
+  if(mode==='review')return true
+  // A change to inspection details can block a new purchase without hiding
+  // the outcome of an earlier save for the same assigned, visible delivery.
+  if(mode==='receipt')return found[0].simple_status==='delivered'
+  return canReorder(found[0],visible.dates)
+}
+
+async function resolveHistory(tx:HistoryTransaction, sourceId:string, owner?:ClientScope, inspect?:Portal['inspect']) {
   const ctx=await tx.current()
   if(!ctx || !assigned(ctx) || !sourceId?.trim() || sourceId===ctx.deal.id) return denied
   const {scope,choices}=ctx
-  const visible=await tx.workspace()
-  if(!visible || visible.actorId!==scope.actorId || visible.companyId!==scope.clientId ||
-    visible.deals.filter(d=>d.id===sourceId).length!==1) return denied
+  if((owner && !sameBuyer(owner,scope)) || !await visibleSource(tx,scope,sourceId,owner?'reorder':'review')) return denied
   const basis=await tx.basis(scope,sourceId)
   if(!basis || basis.ref.clientId!==scope.clientId || basis.ref.dealId!==sourceId) return denied
   const {ref,line,product,factory}=basis
@@ -78,9 +101,11 @@ async function resolveHistory(tx:HistoryTransaction, sourceId:string) {
   if(tiers.length!==1 || tiers[0].netJpy!==order.invoice.subtotal_jpy ||
     tiers[0].grossJpy!==order.invoice.total_jpy) return changed
   const selected=reselect(active.shop,line,active.choices)
+  const origin=stableStamp([scope,ctx.deal.id,order,basis,signed.price])
   // Only the deadline may differ. Do not reprice at a fictitious earlier time.
   if(selected.state==='quote'){
     if(Date.parse(current.price.expiresAt)>nowMs || selected.reason!=='有効な価格を再確認してください') return changed
+    if(inspect && !inspect(shop,line,origin,true)) return changed
     return {state:'quote' as const,reason:selected.reason,
       reference:{designRevision:line.design.revision,quantity:line.quantity}}
   }
@@ -89,8 +114,9 @@ async function resolveHistory(tx:HistoryTransaction, sourceId:string) {
   if(summary.state!=='summary' || summary.reason || !summary.comparison ||
     summary.comparison.subtotal!==order.invoice.subtotal_jpy || summary.goodsTax!==order.invoice.tax_jpy ||
     summary.comparison.rate!==order.invoice.tax_rate || summary.total!==order.invoice.total_jpy) return changed
+  if(inspect && !inspect(shop,line,origin,false)) return changed
   return {state:'ready' as const,ctx:{...ctx,choices:fresh},summary,original:ref,
-    binding:stableStamp([scope,ctx.deal.id,order,basis,signed.price,summary.stamp])}
+    binding:stableStamp([origin,summary.stamp])}
 }
 
 class HistoryChanged extends Error {
@@ -100,61 +126,123 @@ class HistoryChanged extends Error {
 // Isolated server-side review. A ready selection is not a saved draft.
 // The existing checkout reserves a new number before handing over its exact
 // intent. Do not issue a second number or reuse an old order as a receipt.
-export async function reviewHistory(transact:HistoryTransact, sourceId:string) {
-  const viewed=await transact(tx=>resolveHistory(tx,sourceId))
+export async function reviewHistory(transact:HistoryTransact, sourceId:string, portal?:Portal) {
+  const viewed=await transact(tx=>resolveHistory(tx,sourceId,portal?.owner,portal?.inspect))
   if(viewed.state!=='ready') return viewed
-  const {summary,binding}=viewed
-  const fingerprint=await reviewFingerprint(summary)
-  const recipient=(mode:'accept'|'receipt')=>draftReceiver(run=>transact(tx=>run({
-    current:async()=>{
-      if(mode==='receipt'){
-        // Scope stays tied to the original confirmation, even if the current
-        // assignment moved to a different case with identical merchandise.
-        const ctx=await tx.current()
-        return ctx && sameBuyer(viewed.ctx.scope,ctx.scope) && ctx.deal.id===viewed.ctx.deal.id ? ctx : null
-      }
-      const latest=await resolveHistory(tx,sourceId)
-      if(latest.state!=='ready') throw new HistoryChanged({state:latest.state,reason:latest.reason})
-      if(!sameBuyer(viewed.ctx.scope,latest.ctx.scope) || latest.ctx.deal.id!==viewed.ctx.deal.id)
-        throw new HistoryChanged(denied)
-      if(latest.binding!==binding) throw new HistoryChanged(changed)
-      return latest.ctx
-    },
-    factoryNow:tx.factoryNow?.bind(tx),factoryVersions:tx.factoryVersions?.bind(tx),
-    byRequest:id=>tx.byRequest(id),bySelection:(id,key)=>tx.bySelection(id,key),save:draft=>tx.save(draft),
-  })))
+  const {binding}=viewed
+  const owner={...viewed.ctx.scope}
+  const target=viewed.ctx.deal.id
   const {clientId,dealId,agreementId,offerId}=viewed.original
-  let attempted=false
-  let readable:string|undefined
-  const client:DraftClient={
-    async accept(intent,confirmation) {
-      if(attempted || !isRecord(intent,['clientId','dealId','requestId','lines']) ||
-        intent.clientId!==clientId || intent.dealId!==null || !requestNumber(intent.requestId) ||
-        [clientId,dealId,agreementId,offerId,viewed.ctx.deal.id].includes(intent.requestId) ||
-        !Array.isArray(intent.lines) || intent.lines.length!==1 || !validSelection(intent.lines[0],clientId) ||
-        !same(intent.lines[0],summary.selections[0]) ||
-        !isRecord(confirmation,['payment','fingerprint']) ||
-        confirmation.payment!=='transfer' || confirmation.fingerprint!==fingerprint) return denied
-      attempted=true
-      const {requestId}=intent
-      try {
-        const reply=await recipient('accept').accept({clientId,dealId:null,requestId,lines:summary.selections},
-          {payment:'transfer',fingerprint})
-        if(reply.state==='review') readable=requestId
-        return reply
-      } catch(error) {
-        if(error instanceof HistoryChanged) return error.result
-        readable=requestId
-        throw error
-      }
-    },
-    // Read only the number from this confirmation. A lost response never
-    // starts another draft or bypasses the recipient's current assignment.
-    async status(requestId){
-      if(!readable || requestId!==readable) return null
-      const receipt=await recipient('receipt').status(requestId)
-      return receipt?.fingerprint===fingerprint && receipt.dealId===viewed.ctx.deal.id ? receipt : null
-    },
+  const reread=async(tx:HistoryTransaction)=>{
+    const latest=await resolveHistory(tx,sourceId,portal?.owner)
+    if(latest.state!=='ready') return {state:latest.state,reason:latest.reason} as const
+    if(!sameBuyer(owner,latest.ctx.scope) || latest.ctx.deal.id!==target) return denied
+    if(latest.binding!==binding) return changed
+    return latest
   }
-  return {state:'ready' as const,line:structuredClone(summary.selections[0]),totalJpy:summary.total,...client}
+  // A prior receipt for the same number and selection has no agreement
+  // version. Only a new save that passed every post-save check can qualify.
+  const historyReview=crypto.randomUUID()
+  let preparedId:string|undefined
+  const recipient=(mode:'accept'|'receipt')=>draftReceiver(run=>transact(async tx=>{
+    if(mode==='accept') preparedId=undefined
+    let stagedId:string|undefined
+    const result=await run({
+      current:async()=>{
+        if(mode==='receipt'){
+          // Scope stays tied to the original confirmation, even if the current
+          // assignment moved to a different case with identical merchandise.
+          const ctx=await tx.current()
+          if(!ctx || !sameBuyer(owner,ctx.scope) || ctx.deal.id!==target) return null
+          if(portal && !await visibleSource(tx,ctx.scope,sourceId,'receipt')) return null
+          return ctx
+        }
+        const latest=await reread(tx)
+        if(latest.state!=='ready') throw new HistoryChanged(latest)
+        return latest.ctx
+      },
+      factoryNow:tx.factoryNow?.bind(tx),factoryVersions:tx.factoryVersions?.bind(tx),
+      byRequest:async id=>{
+        const row=await tx.byRequest(id)
+        if(mode!=='receipt' || !row)return row
+        if(row.historyReview!==historyReview)return null
+        const {requestId,dealId,clientId,actorId,target,selectionKey,fingerprint}=row
+        return {requestId,dealId,clientId,actorId,target,selectionKey,fingerprint}
+      },
+      bySelection:(id,key)=>tx.bySelection(id,key),
+      save:async draft=>{await tx.save({...draft,historyReview});stagedId=draft.requestId},
+    })
+    // Callback completion only enables a lookup. After a rollback a later
+    // draft with the same request number must carry a different issuer.
+    if(stagedId && isRecord(result,['state','requestId','dealId','fingerprint']) &&
+      result.state==='review' && result.requestId===stagedId) preparedId=stagedId
+    return result
+  }))
+  // All quantities share one attempt. Only the view that made it may read a receipt.
+  let generation=0
+  let attempted=false
+  async function present(summary:Summary,version:number){
+    if(summary.reason || summary.total===null || summary.comparison?.difference!==0) return changed
+    const fingerprint=await reviewFingerprint(summary)
+    if(attempted || version!==generation) return denied
+    let readable:string|undefined
+    const client:DraftClient={
+      async accept(intent,confirmation) {
+        if(attempted || version!==generation || !isRecord(intent,['clientId','dealId','requestId','lines']) ||
+          intent.clientId!==clientId || intent.dealId!==null || !requestNumber(intent.requestId) ||
+          [clientId,dealId,agreementId,offerId,target].includes(intent.requestId) ||
+          !Array.isArray(intent.lines) || intent.lines.length!==1 || !validSelection(intent.lines[0],clientId) ||
+          !same(intent.lines[0],summary.selections[0]) ||
+          !isRecord(confirmation,['payment','fingerprint']) ||
+          confirmation.payment!=='transfer' || confirmation.fingerprint!==fingerprint) return denied
+        attempted=true
+        const {requestId}=intent
+        try {
+          const reply=await recipient('accept').accept({clientId,dealId:null,requestId,lines:summary.selections},
+            {payment:'transfer',fingerprint})
+          if(reply.state==='review'){
+            if(preparedId!==requestId) return denied
+            readable=requestId
+          }
+          return reply
+        } catch(error) {
+          if(error instanceof HistoryChanged) return error.result
+          if(preparedId===requestId) readable=requestId
+          throw error
+        }
+      },
+      async status(requestId){
+        if(!readable || requestId!==readable) return null
+        const receipt=await recipient('receipt').status(requestId)
+        return receipt?.fingerprint===fingerprint && receipt.dealId===target ? receipt : null
+      },
+    }
+    return {state:'ready' as const,line:structuredClone(summary.selections[0]),totalJpy:summary.total,...client}
+  }
+
+  async function revise(quantity:number){
+    if(attempted) return denied
+    // Invalidate the previous choice before any await, even if the new quantity
+    // needs a quote. A slower earlier response must not replace the latest one.
+    const version=++generation
+    try {
+      // Price the new quantity while the same assigned originals are held.
+      const result=await transact(async tx=>{
+        const latest=await reread(tx)
+        if(latest.state!=='ready') return latest
+        const {choices}=latest.ctx
+        const selection={...latest.summary.selections[0],quantity}
+        const entry=reselect(choices[0],selection,choices)
+        if(entry.state==='quote') return {state:entry.state,reason:entry.reason} as const
+        return reviewCart(choices[0],[entry],'transfer',choices)
+      })
+      if(version!==generation) return denied
+      if(result.state!=='summary') return {state:result.state,reason:result.reason} as const
+      return await present(result,version)
+    } catch {
+      return {state:'blocked',reason:'元の注文と現在の条件を読み直してください'} as const
+    }
+  }
+  const first=await present(viewed.summary,generation)
+  return first.state==='ready'?{...first,revise}:first
 }
