@@ -1,4 +1,4 @@
-// One file, no server. The review suites exercise exactly the same bytes.
+// Exact local file(s), no server. The paired history test alone uses both.
 // Any page error, extra window or attempted external request fails the exercise.
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
@@ -9,7 +9,7 @@ import {pathToFileURL} from 'node:url'
 import {chromium} from 'playwright'
 import preview from './previews/preview.ts'
 
-export async function offlineReview(t,{allowGenerated=false,history=false,engine='chrome'}={}){
+export async function offlineReview(t,{allowGenerated=false,history=false,paired=false,engine='chrome'}={}){
   assert.ok(typeof history==='boolean' && (engine==='chrome'||engine?.name?.()==='webkit'))
   const stack=process.env.BAO_TEST_STACK
   const file=history?process.env.BAO_HQ_HISTORY_HTML:process.env.BAO_HQ_PREVIEW_HTML
@@ -30,6 +30,17 @@ export async function offlineReview(t,{allowGenerated=false,history=false,engine
   t.diagnostic(JSON.stringify({source:file?'specified':'generated',isolated:stack==='isolated',
     bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')}))
   const url=pathToFileURL(path).href
+  let otherUrl
+  if(paired){
+    assert.ok(history && file && stack==='isolated' && engine==='chrome')
+    const other=process.env.BAO_HQ_PREVIEW_HTML
+    assert.ok(other?.endsWith('.html'))
+    const source=await realpath(other)
+    assert.notEqual(source,path)
+    assert.ok((await readFile(source)).equals(Buffer.from(await preview.previewHtml('handoff'))),
+      'The other file must exactly match the main mock')
+    otherUrl=pathToFileURL(source).href
+  }
   const browser=engine!=='chrome'?await engine.launch({headless:true}):await chromium.launch({channel:'chrome',headless:true,args:[
     '--disable-background-networking','--disable-component-update','--host-resolver-rules=MAP * ~NOTFOUND',
   ]})
@@ -42,7 +53,7 @@ export async function offlineReview(t,{allowGenerated=false,history=false,engine
     })
     const faults=[]
     await context.route('**/*',route=>{
-      if(route.request().url()===url)return route.continue()
+      if(route.request().url()===url || (paired && route.request().url()===otherUrl))return route.continue()
       faults.push('off-page request: '+route.request().resourceType())
       return route.abort()
     })
@@ -79,6 +90,6 @@ export async function offlineReview(t,{allowGenerated=false,history=false,engine
       return page
     }
     const close=async()=>{await context.close();assert.deepEqual(faults,[])}
-    return {page,phone,url,faults,close,reopen,another,loadFile}
+    return {page,phone,url,faults,close,reopen,another,loadFile,otherUrl}
   }
 }

@@ -295,3 +295,65 @@ test('an unavailable local cart requires a fresh read and cannot reuse an old pr
   assert.deepEqual((await evidence(page)).writes,[])
   await close()
 })
+
+// One profile, both distributed files, two different designs. No storage reset
+// between turns. Count the normal path without the variant edits or the safety probes.
+for(const width of [390,1280])test('history keeps the previous file separate and counts both direct paths at '+width+'px',async t=>{
+  const open=await offlineReview(t,{history:true,paired:true})
+  const {page:old,phone,another,url,close,otherUrl}=await open(width)
+  const original=act(old,phone)
+  await old.goto(otherUrl)
+  await original.press('別の審査済み見本で数量を選ぶ')
+  await old.getByRole('combobox',{name:'商品・デザイン'}).selectOption('1')
+  await original.press(/^100個/)
+  await original.press('カートに入れる')
+  await old.getByText('この端末にカートを保存しました。',{exact:true}).waitFor()
+  const page=await another()
+  const {press,button,change,see}=act(page,phone)
+  await button(add).waitFor()
+  await observe(page)
+  const report=async path=>{
+    const writes=await evidence(page)
+    const counts=await page.evaluate(()=>window.buttons.slice())
+    const current=path==='valid'
+    assert.deepEqual(counts,current?[add,'注文内容を確認','確認を完了']:[quote,'見積条件を確認'])
+    assert.deepEqual(writes.writes,current?[[1,false,0,1],[2,true,0,1],[3,false,1,0]]:[])
+    t.diagnostic(JSON.stringify({path,width,from:'open-history',clicks:counts.length,
+      writes:writes.writes.length,quantityEdits:0,humanSeconds:null,returnRate:null}))
+  }
+  await page.evaluate(()=>{
+    window.buttons=[]
+    document.addEventListener('click',event=>{
+      const node=event.target.closest('button')
+      if(node)window.buttons.push(node.innerText.trim())
+    },true)
+    document.addEventListener('input',event=>{
+      if(event.target.tagName==='INPUT')window.buttons.push('input')
+    },true)
+  })
+  await change('expired') // scenario setup, outside the customer's choices
+  await press(quote)
+  assert.equal(await page.getByRole('textbox',{name:/希望数量/}).inputValue(),'100')
+  await press('見積条件を確認')
+  await see('見積依頼の下書き')
+  await report('expired')
+  await press(back)
+  await change('ready')
+  await button(add).waitFor()
+  await page.evaluate(()=>{window.buttons=[]})
+  await press(add)
+  await see('カート')
+  assert.match(await page.locator('.co-item').innerText(),/デザイン D1/)
+  assert.equal(await page.locator('.co-total strong').innerText(),'¥2,787')
+  await press('注文内容を確認')
+  await press('確認を完了')
+  await see('注文内容を確認しました')
+  await report('valid')
+  assert.equal(page.url(),url)
+  await old.reload()
+  await original.press('別の審査済み見本で数量を選ぶ')
+  await old.getByText('カートを復元しました。まだ注文していません。',{exact:true}).waitFor()
+  assert.equal(await old.locator('.co-item:visible').count(),1)
+  assert.match(await old.locator('.co-item:visible').innerText(),/デザイン D2/)
+  await close()
+})
