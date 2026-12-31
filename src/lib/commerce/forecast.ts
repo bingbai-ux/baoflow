@@ -63,6 +63,17 @@ export type Rates = Readonly<{
   direct: Jpy; inbound: Jpy; cartonMonth: Jpy; perDispatch: Jpy; perCarton: Jpy; perDelivery: Jpy; taxPercent: Jpy
 }>
 
+// The signed, untaxed selling unit times quantity is the complete line net.
+// Compare the stored decimal exactly (0.07 x 100 is 7). Never assume a
+// discount, a rounding rule for fractions of a yen, or a missing charge.
+export function matchesSubtotal(quantity:number, unit:number, net:number) {
+  if (!validQuantity(quantity) || !validQuantity(net) || !Number.isFinite(unit) || unit <= 0 || unit > net) return false
+  const [digits,exponent='0'] = String(unit).split('e')
+  const [whole,fraction=''] = digits.split('.')
+  const scale = fraction.length - Number(exponent)
+  return BigInt(whole + fraction) * BigInt(quantity) === BigInt(net) * BigInt(10) ** BigInt(scale)
+}
+
 export function amount(n: Jpy): n is number {
   return n != null && Number.isSafeInteger(n) && n >= 0
 }

@@ -82,6 +82,23 @@ function priced(netJpy: number, grossJpy: number, rate: number | null): Shop {
   return { ...sampleShop, invoiceTaxPercent:rate, offer:{ ...sampleShop.offer, price:{ ...priceBook, tiers:[tier] } } }
 }
 
+test('reconcile the signed decimal before offering a price or accepting a draft', async () => {
+  const shop = priced(7,8,10)
+  assert.equal(selectLine(shop,100,null).state,'line')
+  const summary = reviewCart(shop,[select(shop)],'transfer')
+  assert.ok(summary.state==='summary' && summary.total===8)
+  const submitted = confirmCheckout(shop,[select(shop)],'transfer',summary.stamp,randomUUID())
+  assert.ok(submitted.state==='review')
+  const witness = {payment:'transfer' as const,fingerprint:await reviewFingerprint(summary)}
+  for (const [net,unit] of [[2533,100],[7,0.07000000000000002],[7,0.0699],[Number.MAX_SAFE_INTEGER,Number.MAX_SAFE_INTEGER/100]]) {
+    const base = priced(net,net,0)
+    const changed = {...base,offer:{...base.offer,price:{...base.offer.price!,
+      tiers:[{...base.offer.price!.tiers[0],unitJpy:unit}]}}}
+    assert.equal(selectLine(changed,100,null).state,'quote')
+    assert.equal((await checkDraft({...context,choices:[changed]},submitted.intent,witness)).state,'quote')
+  }
+})
+
 test('compare exact combined goods tax through the recipient without a spurious one-yen difference', async () => {
   for (const [net, rate, tax] of [[100000000,10,10000000],[100000010,10,10000001],[400,8.25,33],
     [1,1e-7,1],[8000000000000000,10,800000000000000],[1,100,1],[100,0,0]]) {
@@ -101,7 +118,8 @@ test('compare exact combined goods tax through the recipient without a spurious 
 
 test('unknown tax and overflow cannot produce a total, financing or a draft even for one line', async () => {
   const sources: Shop[] = [null,-1,101,NaN,Infinity].map(invoiceTaxPercent => ({...sampleShop,invoiceTaxPercent}))
-  sources.push(priced(Number.MAX_SAFE_INTEGER,Number.MAX_SAFE_INTEGER,10))
+  // A consistent pre-tax line whose tax still exceeds the safe-integer limit.
+  sources.push(priced(Number.MAX_SAFE_INTEGER-1,Number.MAX_SAFE_INTEGER-1,10))
   for (const shop of sources) {
     const item = select(shop)
     for (const payment of ['transfer','card','split'] as const) {
