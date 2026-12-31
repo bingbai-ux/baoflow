@@ -2,6 +2,11 @@
 // separate lot exercise deliberately use different periods and evidence.
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
+import {randomUUID} from 'node:crypto'
+import {PGlite} from '@electric-sql/pglite'
+import cases from './fixtures/commerce-db.ts'
+import shops from './fixtures/commerce.ts'
+import drafts from '../src/lib/commerce/draft.ts'
 import supply from '../src/lib/product/catalog.ts'
 import checkout from '../src/lib/commerce/checkout.ts'
 import warehouse from '../src/lib/finance/warehouse.ts'
@@ -45,6 +50,7 @@ test('same 50 cartons, distinct capacity tariffs, neither is a warehouse invoice
       [[50,17,33,3,2.97],[33,17,16,2,1.98],[16,16,0,1,.99]])
     assert.deepEqual(estimate.months.map(v=>v.storage),storageFees)
     assert.equal(line.fees.storage,storageFees.reduce((a,b)=>a+b))
+    assert.equal(line.fees.monthly,storageFees.reduce((a,b)=>a+b)/3)
     const summary=checkout.reviewCart(shop,[line],'transfer')
     assert.equal(summary.state,'summary')
     assert.equal(summary.total,payable)
@@ -76,4 +82,65 @@ test('item total cannot replace a missing lot record or be counted as consumptio
   assert.deepEqual([past.onHand,past.available,past.consumed],[90,70,null])
   assert.equal(past.onHand,archive.statement.closingUnits)
   assert.deepEqual(read(lotA),a)
+})
+
+test('a direct shipment and both storage plans recheck expiry after the insert and before commit',async t=>{
+  const db=new PGlite()
+  t.after(()=>db.close())
+  await cases.prepareCase(db)
+  const offer=await currentOffer()
+  const expires=Date.parse(offer.price.expiresAt)
+  assert.ok(Number.isSafeInteger(expires))
+  let count=0
+  const rows=async()=>Number((await db.query('select count(*) as n from exercise_review')).rows[0].n)
+  for(const kind of ['direct','m3','pallet']){
+    const direct=kind==='direct'
+    const shop={...(direct?shops.sampleShop:storage.storageShop(kind)),offer}
+    // The two reference tariffs normally illustrate alternatives for the
+    // same delivery plan. Give each a distinct plan in this shared case.
+    if(!direct){
+      shop.storage.planId='monthly-3-'+kind
+      shop.plans[0].planId=shop.storage.planId
+    }
+    const item=checkout.selectLine(shop,direct?100:5000,direct?null:shop.storage.planId)
+    assert.equal(item.state,'line')
+    const summary=checkout.reviewCart(shop,[item],'transfer')
+    assert.equal(summary.state,'summary')
+    const review=checkout.confirmCheckout(shop,[item],'transfer',summary.stamp,randomUUID())
+    assert.equal(review.state,'review')
+    const intent={...review.intent,dealId:cases.caseId}
+    const args=[intent,{payment:'transfer',fingerprint:await drafts.reviewFingerprint(summary)}]
+    let at=expires-1,advance=true,writes=0
+    // Observe a real insert on this connection. Advance only the recipient
+    // clock after the insert, leaving the displayed catalog and request intact.
+    const connection={transaction:run=>db.transaction(tx=>run({
+      query:async (sql,values)=>{
+        const result=await tx.query(sql,values)
+        if(sql.startsWith('insert into exercise_review')){
+          writes++
+          if(advance)at=expires
+        }
+        return result
+      },
+    }))}
+    const receiver=cases.caseReceiver(connection,{catalog:()=>[structuredClone(shop)],factoryNow:()=>at})
+    const invalid=await receiver.accept(...args)
+    assert.deepEqual([invalid.state,writes,await rows(),await receiver.status(intent.requestId)],
+      ['quote',1,count,null],kind)
+    // A separate synthetic replay just before the deadline. Rejected writes
+    // must not consume the receipt ID, or turn draft recovery into an order.
+    advance=false
+    at=expires-1
+    const accepted=await receiver.accept(...args)
+    assert.equal(accepted.state,'review',kind)
+    assert.deepEqual(await receiver.accept(...args),accepted)
+    count++
+    assert.deepEqual([writes,await rows()],[2,count])
+    const duplicate=await receiver.accept({...intent,requestId:randomUUID()},args[1])
+    assert.equal(duplicate.state,'blocked')
+    at=expires
+    assert.equal((await receiver.accept(...args)).state,'quote')
+    assert.deepEqual(await receiver.status(intent.requestId),accepted)
+    assert.deepEqual([writes,await rows()],[2,count])
+  }
 })
