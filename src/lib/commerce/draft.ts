@@ -65,6 +65,7 @@ export function assigned({ scope, assignment, deal }: DraftContext) {
 
 const denied = { state: 'blocked', reason: '担当者と案件の情報を確認してください' } as const
 const factoryQuote = { state:'quote', reason:'工場回答と現在の見積条件を照合できません。再見積が必要です' } as const
+const storageQuote = { state:'quote', reason:'保管枠と契約料金を再確認してください' } as const
 
 // Called within the recipient's transaction. The receiver reads the current session,
 // assignment, catalog, lender terms and time independently of the browser.
@@ -104,7 +105,8 @@ async function prepareDraft(ctx: DraftContext, intent: CheckoutIntent, confirmat
     target: intent.dealId, lines: summary.selections, selectionKey: selectionKey(summary.selections),
     fingerprint, payment: confirmation.payment,
   } as const
-  return {state:'prepared',draft,summary,expected} as const
+  const storage = summary.lines.some(line=>line.fees.estimate)
+  return {state:'prepared',draft,summary,expected,storage} as const
 }
 
 type Prepared = Extract<Awaited<ReturnType<typeof prepareDraft>>, { state:'prepared' }>
@@ -117,12 +119,12 @@ function sameAssignment(ctx:DraftContext, draft:Prepared['draft']) {
 
 // The identifier always comes from the recipient's catalog. Neither the
 // browser nor the stored draft can declare a supplier check successful.
-async function verifyFactory(ctx: DraftContext, {draft,summary,expected}: Prepared, save?: SaveCheck) {
-  if (!expected.size) return draft
+async function verifySources(ctx: DraftContext, {draft,summary,expected,storage}: Prepared, save?: SaveCheck) {
+  if (!expected.size && !storage) return draft
   if (!sameAssignment(ctx,draft)) return denied
-  if (!ctx.readFactoryOffer) return factoryQuote
   try {
     for (const [id,value] of expected) {
+      if (!ctx.readFactoryOffer) return factoryQuote
       const current = await ctx.readFactoryOffer(id,{scope:{...ctx.scope},dealId:draft.dealId})
       if (current?.price?.factoryReviewId !== id || stableStamp([current]) !== value) return factoryQuote
     }
@@ -133,12 +135,13 @@ async function verifyFactory(ctx: DraftContext, {draft,summary,expected}: Prepar
   const latest = save ? await save.tx.current() : ctx
   const root = latest?.choices[0]
   if (!latest || !root || !sameAssignment(latest,draft) || !sameBuyer(latest.scope,root.scope)) return denied
-  if (!latest.readFactoryOffer) return factoryQuote
+  if (expected.size && !latest.readFactoryOffer) return factoryQuote
+  const changed = storage ? storageQuote : factoryQuote
   const final = reviewCart(root,summary.lines,draft.payment,latest.choices)
-  if (final.state !== 'summary' || final.reason || final.stamp !== summary.stamp) return factoryQuote
+  if (final.state !== 'summary' || final.reason || final.stamp !== summary.stamp) return changed
   if (!save) return draft
   save.latest = latest
-  return validAtSave(save,summary) ? draft : factoryQuote
+  return validAtSave(save,summary) ? draft : changed
 }
 
 // A retained catalog can still carry yesterday's time. Keep the final check
@@ -159,7 +162,7 @@ function validAtSave(save:SaveCheck,summary:Prepared['summary']) {
 
 export async function checkDraft(ctx: DraftContext, intent: CheckoutIntent, confirmation: Confirmation) {
   const result = await prepareDraft(ctx,intent,confirmation)
-  return result.state === 'prepared' ? verifyFactory(ctx,result) : result
+  return result.state === 'prepared' ? verifySources(ctx,result) : result
 }
 
 export type CheckedDraft = Extract<Awaited<ReturnType<typeof checkDraft>>, { state: 'checked' }>
@@ -170,7 +173,7 @@ export type ReceiptRef = Pick<CheckedDraft, 'requestId' | 'dealId' | 'clientId' 
 // versions, never a series of independent per-row readers. Roll back on error.
 export interface DraftTransaction {
   current(): Promise<DraftContext | null>
-  factoryNow?: () => number // mandatory when saving linked prices, never supplied by the cart
+  factoryNow?: () => number // recipient clock, mandatory for linked prices and storage tariffs
   factoryVersions?: (factoryReviewIds:readonly string[], assigned:FactoryAssignment) => ReadonlyMap<string,string> | null
   byRequest(requestId: string): Promise<ReceiptRef | null>
   bySelection(dealId: string, key: string): Promise<ReceiptRef | null>
@@ -223,20 +226,20 @@ export function draftReceiver(transact: Transact): DraftClient {
       const originals = factoryVersions(tx,prepared)
       if (originals === null) return factoryQuote
       const save:SaveCheck = {tx,checkedAt:context.choices[0].nowMs}
-      const checked = await verifyFactory(context,prepared,save)
+      const checked = await verifySources(context,prepared,save)
       if (checked.state !== 'checked') return checked
       if (!prior) await tx.save(checked)
-      if (prepared.expected.size) {
+      if (prepared.expected.size || prepared.storage) {
         const current = await tx.current()
-        const final = current ? await verifyFactory(current,prepared,save) : denied
+        const final = current ? await verifySources(current,prepared,save) : denied
         if (final.state !== 'checked') throw new DraftChanged(final)
         // No await or independent line reads between the final clock, the
         // entire source snapshot and checking the locked actor and deal.
         const valid = validAtSave(save,prepared.summary)
         const versions = factoryVersions(tx,prepared)
         if (!save.latest || !sameAssignment(save.latest,next)) throw new DraftChanged(denied)
-        if (!valid || versions !== originals)
-          throw new DraftChanged(factoryQuote)
+        if (versions !== originals) throw new DraftChanged(factoryQuote)
+        if (!valid) throw new DraftChanged(prepared.storage ? storageQuote : factoryQuote)
       }
       return receipt(prior ?? checked)
     }).catch(error => {

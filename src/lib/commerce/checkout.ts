@@ -1,6 +1,7 @@
 import { reviewTier, sameProduct, type CatalogOffer, type DesignRef, type PriceBook } from '../contracts/catalog'
 import { taxOnSubtotal, type CheckoutIntent, type Delivery, type LineSelection } from '../contracts/operations'
 import type { ClientScope } from '../contracts/work'
+import type { StorageTariff } from './storage'
 import { artworkId as referenceId } from '../process/artwork'
 import { validQuantity, validTax } from '../process/offer-format'
 import {
@@ -23,6 +24,7 @@ export type Shop = Readonly<{
   // Bound by the trusted reader to the price book eligible for these delivery rates.
   // A bundled enterprise price must stay on the separate contract review path.
   deliveryPriceRevision: string
+  storage?: StorageTariff | null
   // Separate from delivery tax. Supplied by Operations, not inferred from the quote.
   invoiceTaxPercent?: number | null
 }>
@@ -85,7 +87,11 @@ export function selectLine(shop: Shop, quantity: number, planId: string | null) 
   const matches = plans.filter(plan => plan.planId === planId)
   if (planId !== null && matches.length !== 1) return quote('保管条件を選び直してください', true)
   const plan = planId === null ? null : matches[0]
-  const fees = deliveryEstimate(totals.cartons, plan, rates)
+  const capacity = plan && ('storage' in plan || 'storage' in shop)
+  const fees = deliveryEstimate(totals.cartons, plan, rates, capacity ? {
+    tariff:shop.storage, packing, clientId:scope.clientId, priceRevision:price.priceRevision, nowMs:shop.nowMs,
+  } : undefined)
+  if (!fees && capacity) return quote('保管場所・空き枠と有効な保管料金を確認してください', true)
   if (!fees) return quote(plan?.dispatch === 'monthly' && totals.cartons < plan.months
     ? `${totals.cartons}箱は${plan.months}回に分けられません。一括納品か保管後の一括配送を選んでください。`
     : 'この箱数で利用できる受け取り方を選んでください', true)
@@ -96,10 +102,16 @@ export function selectLine(shop: Shop, quantity: number, planId: string | null) 
   const selection = copyLine({ sku: product.sku, specRevision: product.specRevision, unit: product.unit,
     packingRevision: packing.packingRevision, priceRevision: price.priceRevision, design, quantity, delivery })
   const { quoteId, unitJpy, netJpy, grossJpy } = row.tier
+  // Keep the allocation and capacity behind the confirmation fingerprint.
+  // A new contract may produce an identical amount after monthly rounding.
+  const contract = fees.estimate && shop.storage
   const stamp = stableStamp([lineKey(selection), product.catalogId, product.name, product.material, product.specification,
     product.basis.reference, packing.basis.reference, price.basis.reference,
     packing.outerMm, packing.unitsPerCarton, packing.grossGrams, price.expiresAt,
     quoteId, unitJpy, netJpy, grossJpy, fees, rates.taxPercent,
+    ...(contract ? [contract.revision,contract.locationId,contract.allocationId,contract.dispatch,
+      contract.validFromMs,contract.validUntilMs,contract.maxLayers,contract.lengthMm,contract.widthMm,
+      contract.usableHeightMm,contract.payloadGrams,contract.allocatedPositions] : []),
     ...(price.minimumUnits === undefined ? [] : [price.minimumUnits]),
     ...(price.factoryReviewId === undefined ? [] : [price.factoryReviewId])])
   return { state: 'line', selection, stamp, unitJpy, netJpy, grossJpy, totals, fees, plan } as const
@@ -187,6 +199,7 @@ export function reviewCart(shop: Shop, cart: readonly CartEntry[], payment: Paym
   const lines: CartLine[] = []
   const sources: Shop[] = []
   const seen = new Set<string>()
+  const allocations = new Set<string>()
   for (const saved of cart) {
     const current = reselect(shop, saved.selection, choices)
     if (current.state === 'quote') return current
@@ -195,6 +208,9 @@ export function reviewCart(shop: Shop, cart: readonly CartEntry[], payment: Paym
     const key = lineKey(current.selection)
     if (seen.has(key)) return quote('同じ内容が重複しています')
     seen.add(key)
+    const allocation = current.fees.estimate && current.shop.storage?.allocationId
+    if (allocation && allocations.has(allocation)) return quote('同じ保管枠を複数の明細に使えません')
+    if (allocation) allocations.add(allocation)
     const { shop: source, ...line } = current
     sources.push(source)
     lines.push(line)

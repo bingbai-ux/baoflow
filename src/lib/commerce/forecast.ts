@@ -1,5 +1,6 @@
 import { fitsProduct, type Packing, type Product } from '../contracts/catalog'
 import { validQuantity } from '../process/offer-format'
+import { storageEstimate, type StorageInput, type StorageRef } from './storage'
 
 export type Period = 'day' | 'month'
 export type Usage = Readonly<{ text: string; period: Period }>
@@ -56,6 +57,7 @@ export function cartonTotals(product: Product, packing: Packing | null, quantity
 export type Jpy = number | null
 export type StoragePlan = Readonly<{
   planId: string; planRevision: string; months: number; dispatch: 'monthly' | 'last'
+  storage?: StorageRef
 }>
 export type Rates = Readonly<{
   direct: Jpy; inbound: Jpy; cartonMonth: Jpy; perDispatch: Jpy; perCarton: Jpy; perDelivery: Jpy; taxPercent: Jpy
@@ -76,19 +78,27 @@ function times(rate: Jpy, quantity: number) {
 
 // Exercise terms only. Charge opening cartons, release full cartons at month end;
 // dispatch is not consumption. Any partly filled carton counts as one carton.
-export function deliveryEstimate(cartons: number, plan: StoragePlan | null, rates: Rates) {
+export function deliveryEstimate(cartons: number, plan: StoragePlan | null, rates: Rates, input?: StorageInput) {
   if (!validQuantity(cartons)) return null
   if (plan && (!validQuantity(plan.months) || plan.months > 12 || !['monthly','last'].includes(plan.dispatch) ||
       !plan.planId?.trim() || !plan.planRevision?.trim() || (plan.dispatch === 'monthly' && cartons < plan.months))) return null
   const months = plan?.months ?? 0
   const dispatches = plan?.dispatch === 'monthly' ? months : 1
   let remaining = cartons
-  const schedule = Array.from({ length: months }, (_, i) => {
+  const openings = Array.from({ length: months }, (_, i) => {
     const opening = remaining
     const released = plan?.dispatch === 'monthly' ? Math.ceil(opening / (months - i)) : i + 1 === months ? opening : 0
     remaining -= released
-    return { opening, released, storage: times(rates.cartonMonth, opening) }
+    return { opening, released }
   })
+  const capacity:{estimate?:NonNullable<ReturnType<typeof storageEstimate>>} = {}
+  if (plan && ('storage' in plan || input)) {
+    const estimate = input && storageEstimate(plan,input,openings)
+    if (!estimate) return null
+    capacity.estimate = estimate
+  }
+  const schedule = openings.map((row,index) => ({ ...row,storage: capacity.estimate
+    ? capacity.estimate.months[index].storage : times(rates.cartonMonth,row.opening) }))
   const inbound = plan ? sum(rates.inbound) : 0
   const storage = sum(...schedule.map(m => m.storage))
   const dispatch = plan ? times(rates.perDispatch, dispatches) : 0
@@ -97,6 +107,6 @@ export function deliveryEstimate(cartons: number, plan: StoragePlan | null, rate
   const net = sum(inbound, storage, dispatch, work, shipping)
   const tax = net != null && amount(rates.taxPercent) && rates.taxPercent <= 100 && Number.isSafeInteger(net * rates.taxPercent)
     ? Math.floor(net * rates.taxPercent / 100) : null
-  return { schedule, dispatches, inbound, storage, monthly: months && storage != null ? storage / months : null,
+  return { ...capacity, schedule, dispatches, inbound, storage, monthly: months && storage != null ? storage / months : null,
     dispatch, work, shipping, tax, net, gross: sum(net, tax) }
 }
