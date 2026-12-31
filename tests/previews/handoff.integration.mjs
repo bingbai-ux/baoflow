@@ -368,7 +368,7 @@ for(const width of [320,1280]) test(`mock directory, separate customers and oper
     await visit('最新の記録で再照合')
     await visit('納品後の入金を照合')
     await button('前受金の見本を開く').waitFor()
-    const view=await page.getByRole('main').innerText()
+    const view=await page.getByRole('region',{name:'入金と売上'}).innerText()
     assert.match(view,/2,745円/)
     assert.match(view,/帳簿未確認/)
     await visit('前受金の見本を開く')
