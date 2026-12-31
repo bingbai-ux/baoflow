@@ -142,6 +142,70 @@ test('価格と仕様、納品先、原契約、消費の根拠、入荷の変�
   }finally{await db.close()}
 })
 
+test('倉庫の原本・入数・担当を再照合。受取確認と同じ受付の復旧だけでは下書きを増やさない',async()=>{
+  const db=new PGlite()
+  try{
+    const {review,confirm}=await setup(db)
+    await publish(db,plan.revision,1,true)
+    const submit=()=>storeReorder(db,buyer,itemId,confirm,clock,readUsage)
+    const receipt=(id=requestId)=>readReorder(db,buyer,itemId,id,clock,readUsage)
+    const wrongPack={...source,offer:{...cupOffer,
+      packing:{...balance.master.packing,unitsPerCarton:200}}}
+    const unassigned={...source,permission:{...permission,actorId:''}}
+    const evidence=async()=>{
+      const {rows}=await db.query<{snapshot:ReorderSource;acknowledged_by:string;projection:typeof projection}>(
+        'select snapshot,acknowledged_by,projection from finance_exercise.repeat_source '+
+        'join finance_exercise.suggestion using(client_id,item_id) where client_id=$1 and item_id=$2',
+        [buyer.clientId,itemId])
+      assert.equal(rows.length,1)
+      const {snapshot,acknowledged_by,projection:saved}=rows[0]
+      assert.equal(acknowledged_by,buyer.actorId)
+      assert.deepEqual(snapshot,source)
+      const {stock,reservations,counted,master}=snapshot.balance
+      const reserved=reservations.filter(r=>r.state==='held').reduce((n,r)=>n+r.quantity,0)
+      assert.deepEqual([counted,stock.quantity_on_hand,reserved,stock.reserved_quantity],[100,100,20,20])
+      assert.equal(saved.available,stock.quantity_on_hand-reserved)
+      assert.deepEqual([saved.available,saved.total,saved.quantity],[80,70,100])
+      assert.equal(saved.origin?.evidenceId,observed.evidenceId)
+      assert.equal(snapshot.offer.packing?.unitsPerCarton,master.packing.unitsPerCarton)
+      assert.equal(master.packing.unitsPerCarton,100)
+    }
+    await evidence()
+    assert.deepEqual(await receipt(),{state:'review'})
+    const missingRecord=()=>sampleAuthority(null,observed)
+    await assert.rejects(storeReorder(db,buyer,itemId,confirm,clock),/販売記録と許諾の原本/)
+    await assert.rejects(storeReorder(db,buyer,itemId,confirm,clock,missingRecord),/補充提案、販売記録/)
+    assert.equal(await count(db),0)
+    for(const [invalid,reason] of [[{...source,order:null},/承認済みの注文版/],
+      [wrongPack,/補充提案、販売記録/],[unassigned,/再注文の担当/]] as const){
+      await setSource(db,invalid)
+      await assert.rejects(submit(),reason)
+      assert.equal(await count(db),0)
+      await setSource(db,source)
+      assert.deepEqual(await openReorder(db,buyer,itemId,clock,readUsage),review)
+    }
+    const accepted=await submit()
+    assert.equal(accepted.state,'new')
+    assert.equal(await count(db),1)
+    // After an interrupted reply the persisted draft is still protected.
+    await assert.rejects(readReorder(db,buyer,itemId,requestId,clock),/販売記録と許諾の原本/)
+    await assert.rejects(readReorder(db,buyer,itemId,requestId,clock,missingRecord),/補充提案、販売記録/)
+    await setSource(db,wrongPack)
+    await assert.rejects(receipt(),/補充提案、販売記録/)
+    await setSource(db,unassigned)
+    await assert.rejects(receipt(),/再注文の担当/)
+    await setSource(db,source)
+    assert.deepEqual(await receipt(),{state:'draft',...accepted.draft})
+    assert.deepEqual(await submit(),{state:'existing',draft:accepted.draft})
+    await assert.rejects(storeReorder(db,buyer,itemId,{...confirm,requestId:otherId},clock,readUsage),/受付番号/)
+    assert.deepEqual(await receipt(otherId),{state:'review'})
+    const stored=await db.query('select request_id,approver_id,decision,reviewed,draft from finance_exercise.repeat_draft')
+    assert.deepEqual(stored.rows,[{request_id:requestId,approver_id:buyer.actorId,decision:confirm,
+      reviewed:review,draft:accepted.draft}])
+    await evidence()
+  }finally{await db.close()}
+})
+
 test('顧客の明示承認から同時に1下書き。応答消失後の再起動は読取だけ。別番号でも増えない',async()=>{
   const dir=await mkdtemp(join(tmpdir(),'bao-repeat-'))
   let db=new PGlite(dir)

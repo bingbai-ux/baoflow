@@ -21,19 +21,27 @@ export type Phase = 'pending' | 'mismatch' | 'settled' | 'balance'
 // clock; neither is an offer, merchant tariff or production clock.
 export function exerciseSettlement(order: ApprovedOrder, buyer: ClientScope, phase: Phase,
   openedMs: number, merchantFeeJpy: number) {
+  const {requests,sources}=exerciseRecords(order,buyer,phase,openedMs,merchantFeeJpy)
+  return reconcileCollections(order,requests,sources)
+}
+
+export function exerciseRecords(order: ApprovedOrder, buyer: ClientScope, phase: Phase,
+  openedMs: number, merchantFeeJpy: number) {
   check(order?.source==='synthetic' && order.invoice.payment_conditions.mode==='half_prepaid' &&
     ['pending','mismatch','settled','balance'].includes(phase),'検証用の半額前受案件を指定してください')
   const request={method:'checkout',requestId:'DEMO-ADV',openedMs,expiresMs:openedMs+3600000} as const
   const first=prepareCollection(buyer,order,order,[],mockSources(),request)
   check(amount(merchantFeeJpy) && merchantFeeJpy<=first.expectedJpy,'手数料を確認してください')
   const net=first.expectedJpy-merchantFeeJpy
-  const charge=paidAttempt(first,{merchantFeeJpy,bankNetJpy:phase==='pending' ? null : net})
-  const readback=phase==='mismatch' ? {...charge,bankNetJpy:net-1} : charge
+  // Initial notification, payout report, conflicting lookup, then correction.
+  const version=phase==='pending'?1:phase==='mismatch'?2:4
+  const charge=paidAttempt(first,{version,merchantFeeJpy,bankNetJpy:phase==='pending' ? null : net})
+  const readback=phase==='mismatch' ? {...charge,version:3,bankNetJpy:net-1} : charge
   const stripe=mockSources([reported(charge)],[readback],phase==='pending'?[]:[confirmed(charge)])
-  if(phase!=='balance')return reconcileCollections(order,[first],stripe)
+  if(phase!=='balance')return {requests:[first],sources:stripe}
   const acceptedMs=charge.capturedMs+10 // Logical fixture clock, not a lead-time assumption.
   const second=prepareCollection(buyer,order,order,[first],stripe,{method:'bank',requestId:'DEMO-BAL',
     openedMs:acceptedMs,expiresMs:acceptedMs+3600000},
     {...order,receiptId:'DEMO-DELIVERY',accepted:true,allShipments:true,acceptedMs})
-  return reconcileCollections(order,[first,second],mockSources([reported(charge)],[charge],[confirmed(charge),confirmed(paidAttempt(second))]))
+  return {requests:[first,second],sources:mockSources([reported(charge)],[charge],[confirmed(charge),confirmed(paidAttempt(second))])}
 }

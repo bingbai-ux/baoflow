@@ -124,6 +124,28 @@ test('確定月報の実測箱数で保管・入出庫と税を照合し、会�
   assert.equal(first.state,'draft')
   const receipt={...first.candidate,externalId:'existing-storage'}
   assert.equal(accountingReview(officer,source,map,mockAccounting(map.officeId,[receipt]),[]).state,'matched')
+  // The previous attempt is known, its response is missing. Only a receipt
+  // for that attempt can reconcile it, even if another invoice number is used.
+  const history=[{attempt:first.candidate,result:'unknown' as const}]
+  const retry=(entries:typeof receipt[],sourceId=source.sourceId,checked=review)=>{
+    const amount=checked.fees.total
+    return accountingReview(officer,{...source,sourceId,partyId:checked.clientId,
+      amount:{currency:'JPY',minor:amount},carryingJpy:amount,settledJpy:amount},
+    map,mockAccounting(map.officeId,entries),history)
+  }
+  assert.equal(retry([]).state,'review')
+  assert.equal(retry([receipt],'new-invoice-number').state,'review')
+  assert.equal(retry([receipt,{...receipt,externalId:'duplicate'}]).state,'review')
+  assert.throws(()=>reviewWarehouseBill(officer,cupOffer,terms,{...statement,evidenceId:''},bill),/請求根拠/)
+  assert.throws(()=>reviewWarehouseBill(officer,cupOffer,terms,statement,{...bill,input:{...input,basis:''}}),/請求根拠/)
+  assert.throws(()=>reviewWarehouseBill({...officer,actorId:''},cupOffer,terms,statement,bill),/管理者/)
+  const incorrect={...cupOffer,packing:{...carton,unitsPerCarton:200}}
+  assert.equal(incorrect.packing.packingRevision,terms.master.packing.packingRevision)
+  assert.throws(()=>reviewWarehouseBill(officer,incorrect,terms,statement,bill),/梱包/)
+  const restored=reviewWarehouseBill(officer,cupOffer,terms,statement,bill)
+  const closing=statement.movements.reduce((n,row)=>n+row.quantity_delta,statement.openingUnits)
+  assert.deepEqual([closing,restored.units,restored.cartons,restored.fees.total],[90,90,2,407])
+  assert.deepEqual(retry([receipt],source.sourceId,restored),{state:'matched',externalId:receipt.externalId})
   assert.throws(()=>reviewWarehouseBill(sales,cupOffer,terms,statement,bill),/管理者/)
   for(const patch of [{countedCartons:1},{verified:false},{locationId:'other'},{clientId:'x'},
     {contractRevision:'old'},{closingUnits:95},{packingRevision:'other'},{evidenceId:'x'},

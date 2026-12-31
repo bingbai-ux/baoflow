@@ -1,7 +1,7 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { SettlementReview } from '../../src/components/finance/settlement-review'
-import { buyer,cupOffer,exerciseNow,order100,paperCup } from '../fixtures/standard-cup'
-import { exerciseSettlement, type Phase } from '../../src/lib/finance/exercise'
+import { cupOffer,order100,paperCup } from '../fixtures/standard-cup'
+import { settlementExamples, settlementReader } from '../fixtures/finance-collections'
 import { reviewWarehouseBill } from '../../src/lib/finance/warehouse'
 import { balance, bill, plan, statement, terms } from '../fixtures/finance-warehouse'
 import { declaration, sampleForecast, type Inbound } from '../fixtures/finance-usage'
@@ -17,7 +17,12 @@ type Props={usage?:UsageStatement|null; readUsage?:()=>UsageStatement|null;
   view?:'stock'|'settlement'; onShop?:()=>void}
 const original=structuredClone(declaration)
 export default function View(props:Props={}) {
-  const [phase,setPhase]=useState<Phase>('pending')
+  type Example=keyof typeof settlementExamples
+  const [phase,setPhase]=useState<Example>('normal')
+  // The isolated browser tests may remove access, never grant it.
+  const restricted=typeof location!=='undefined'&&location.href==='about:blank'
+    ?document.documentElement.dataset.restrictSettlement:undefined
+  const reader=useMemo(()=>settlementReader(phase,350,restricted),[phase,restricted])
   const standaloneStock=props.view==='stock'
   const [example,setExample]=useState(standaloneStock?'purchase':'observed')
   const [inbound,changeInbound]=useState<Inbound>('none')
@@ -27,7 +32,6 @@ export default function View(props:Props={}) {
   const outlook=(standaloneStock?example==='purchase':integrated)
     ? sampleForecast(latest,props.readUsage,inbound) : sampleForecast(sample,()=>original,inbound)
   const stock=outlook.state==='forecast'?outlook.projection:null
-  const review=exerciseSettlement(order100,buyer,phase,Date.parse(exerciseNow),42)
   const next=!stock?'使用量が不明です':stock.action==='watch'?'在庫を見守る':
     stock.reorderBy && stock.reorderBy>=stock.asOf?date(stock.reorderBy)+'までに補充を相談':'納期を至急確認'
   const description=outlook.confidence==='observed'?'販売記録で確認':outlook.confidence==='reported'?
@@ -114,8 +118,12 @@ export default function View(props:Props={}) {
     {props.onShop&&example==='purchase'&&<button type="button" className="work-primary"
       onClick={props.onShop}>購入画面で使用量を確認</button>}
   </main>
-  return <SettlementReview order={order100} product={paperCup.name} review={review}
-    onRecheck={()=>setPhase(phase==='pending'?'mismatch':'settled')}>
+  return <SettlementReview key={phase} order={order100} product={paperCup.name} reader={reader}
+    examples={<label className="settlement-sample">入金の確認例
+      <select value={phase} onChange={e=>setPhase(e.target.value as Example)}>
+        {Object.entries(settlementExamples).map(([value,label])=><option key={value} value={value}>{label}</option>)}
+      </select>
+    </label>}>
     {props.view==='settlement'?null:inventory}
   </SettlementReview>
 }
