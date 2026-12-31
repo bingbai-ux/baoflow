@@ -31,6 +31,8 @@ type Ref=ReturnType<typeof warehouseRef>
 export type WarehouseRead={
   assignment:{id:string;actorId:string;ref:Ref}|null; documents:Documents|null
   attempts:readonly Synchronization[]|null; journals:readonly JournalReceipt[]|null
+  // Supplied by the synthetic reader only. No correction is inferred from a changed amount.
+  correctionOf?:{ref:Ref;externalId:string}
 }
 
 const officer={role:'admin',actorId:'70000000-0000-4000-8000-000000000001'} as const
@@ -105,9 +107,10 @@ export function warehouseSetup(engine:'pglite'|'sandbox'){
       '倉庫請求の照合','review',now()+interval '1 day',now(),'${officer.actorId}');
   create table exercise_warehouse_check (
     request_id text primary key, company_id text not null, invoice_id text not null,
-    report_id text not null, task_id text not null, evidence jsonb not null, candidate jsonb, journal_proof jsonb,
+    report_id text not null, task_id text not null, evidence jsonb not null, candidate jsonb, journal_proof jsonb, correction jsonb,
     job_id bigint unique references bao_jobs.work(id), receipt_id uuid unique not null default gen_random_uuid(),
     assignment_id uuid not null references bao_handoffs.tasks(id), hold_id uuid,
+    check (correction is null or journal_proof is not null),
     check ((candidate is null)=(job_id is null)), check (candidate is not null or journal_proof is not null),
     unique(company_id,task_id), unique(company_id,invoice_id), unique(company_id,report_id)
   )`
@@ -125,14 +128,42 @@ export const transferWarehouse=`
     from bao_handoffs.tasks where id='${taskId}' and outcome='transfer';
   commit`
 
+type Proof={receipt:JournalReceipt;results:Synchronization['result'][]}
 type Saved={request_id:string;evidence:{assignment:NonNullable<WarehouseRead['assignment']>;documents:Documents}
-  candidate:Candidate|null;journal_proof:{receipt:JournalReceipt;results:Synchronization['result'][]}|null
+  candidate:Candidate|null;journal_proof:Proof|null
+  correction:{ref:Ref;documents?:Documents;proof?:Proof}|null
   assignment_id:string;hold_id:string|null;job_id:string|null;receipt_id:string}
 type Operation='record'|'read'|{resume:string}
 const same=(a:unknown,b:unknown)=>stableSnapshot(a)===stableSnapshot(b)
 function jobFor(owner_id:string,request_id:string,ref:Ref):JobRequest{
   return {kind:'draft',owner_id,request_id,source_id:ref.taskId,revision:ref.invoiceVersion}
 }
+// A projection for the exercise. Even a valid correction draft is not evidence of posting.
+export function reviewWarehouseDocuments(actor:StaffScope,d:Documents,
+  {attempts,journals}:WarehouseRead,replaces:string|null){
+  const ref=warehouseRef(d)
+  checkDates(d)
+  const review=reviewWarehouseBill(actor,d.offer,d.terms,d.report,d.invoice)
+  const total=review.fees.total
+  const row:Source={companyId:ref.companyId,kind:'storage',sourceId:ref.invoiceId,revision:d.invoice.version,
+    partyId:review.clientId,dealId:ref.dealId,originalId:d.report.evidenceId,bankReference:null,
+    postedOn:d.invoice.input.issue_date,amount:{currency:'JPY',minor:total},carryingJpy:total,settledJpy:total,
+    feeJpy:0,state:'matched',action:replaces===null?'propose':'correct',replaces}
+  // Capture only the receipt selected by the same office and source lookup
+  // accountingReview uses. An unrelated journal can reuse an external number.
+  const observed:{receipt?:JournalReceipt}={}
+  const decision=accountingReview(actor,row,d.mapping,{officeId:d.mapping.officeId,find(candidate){
+    const entries=journals===null?null:mockAccounting(d.mapping.officeId,journals).find(candidate)
+    observed.receipt=entries?.find(e=>e.key===candidate.key)
+    return entries
+  }},attempts)
+  return {review,decision,observed}
+}
+
+function proofFor(receipt:JournalReceipt,attempts:readonly Synchronization[]):Proof{
+  return {receipt,results:attempts.filter(a=>a.attempt.key===receipt.key).map(a=>a.result).sort()}
+}
+
 export async function checkWarehouse(db:PGlite,actor:StaffScope,requestId:string,ref:Ref,
   read:()=>WarehouseRead,mode:Operation){
   actor=structuredClone(actor)
@@ -150,7 +181,7 @@ export async function checkWarehouse(db:PGlite,actor:StaffScope,requestId:string
     [ref.taskId,ref.dealId,ref.clientId,actor.actorId])
     check(tasks.length===1,'倉庫照合の担当割当・訂正を確認してください')
     const key=[requestId,ref.companyId,ref.invoiceId,ref.reportId,ref.taskId]
-    const {rows}=await tx.query<Saved>(`select request_id,evidence,candidate,journal_proof,assignment_id,hold_id,
+    const {rows}=await tx.query<Saved>(`select request_id,evidence,candidate,journal_proof,correction,assignment_id,hold_id,
       job_id::text,receipt_id from exercise_warehouse_check
       where request_id=$1 or (company_id=$2 and (invoice_id=$3 or report_id=$4 or task_id=$5))
       for update`,key)
@@ -180,7 +211,7 @@ export async function checkWarehouse(db:PGlite,actor:StaffScope,requestId:string
     }
     const start=observe()
     if(!start)return discrepancy('倉庫原本と会計履歴を読み直してください')
-    const {assignment,documents:d,attempts,journals}=start
+    const {assignment,documents:d,attempts,journals,correctionOf}=start
     if(!assignment || assignment.id!==tasks[0].id || assignment.actorId!==actor.actorId || !same(assignment.ref,ref))
       return discrepancy('倉庫照合の担当割当を確認してください')
     if(existing){
@@ -192,31 +223,56 @@ export async function checkWarehouse(db:PGlite,actor:StaffScope,requestId:string
         if(!same(work.rows[0]?.job,jobFor(original.assignment.actorId,requestId,original.assignment.ref)))
           return discrepancy('共通ジョブの受付結果を確認してください')
       }
-      if(!same(original.assignment.ref,ref) || !same(original.documents,d))
+      if(correctionOf || existing.correction){
+        const previous=original.assignment.ref
+        // One correction of the same statement and bill in this exercise. The
+        // original job, receipt, source documents and journal are immutable.
+        if(!correctionOf || !existing.journal_proof || !same(correctionOf.ref,previous) ||
+          correctionOf.externalId!==existing.journal_proof.receipt.externalId ||
+          !amount(ref.reportRevision,previous.reportRevision+1) || !amount(ref.invoiceVersion,previous.invoiceVersion+1) ||
+          !same(ref,{...previous,reportRevision:ref.reportRevision,invoiceVersion:ref.invoiceVersion}) ||
+          (existing.correction && !same(existing.correction.ref,ref)))
+          return discrepancy('訂正元の月報・仕訳と訂正版を確認してください')
+        // Remember the new reference even if its invoice is still unconfirmed.
+        // A subsequent loss of the correction must not make the old claim current.
+        if(!existing.correction)await tx.query(`update exercise_warehouse_check set correction=$2::jsonb
+          where request_id=$1 returning request_id`,[requestId,JSON.stringify({ref})])
+        if(!d || !same(d.mapping,original.documents.mapping) || !same(d.terms,original.documents.terms) ||
+          !same(d.offer,original.documents.offer) || (existing.correction?.documents && !same(existing.correction.documents,d)))
+          return discrepancy('訂正後の原本と請求書を確認してください')
+      }else if(!same(original.assignment.ref,ref) || !same(original.documents,d))
         return discrepancy('保存時から原本が変わりました。訂正の確認が必要です')
-    }
-    check(d && id(d.taskId) && id(d.contractId) && id(d.invoiceId) && amount(d.reportRevision,1) &&
-      stableSnapshot(warehouseRef(d))===stableSnapshot(ref),'原本と請求版、対象と照合時点を確認してください')
+    }else if(correctionOf)return discrepancy('訂正元の受付と仕訳を確認してください')
+    if(!d || !id(d.taskId) || !id(d.contractId) || !id(d.invoiceId) || !amount(d.reportRevision,1) ||
+      !same(warehouseRef(d),ref))return discrepancy('原本と請求版、対象と照合時点を確認してください')
 
-    checkDates(d)
-    const review=reviewWarehouseBill(actor,d.offer,d.terms,d.report,d.invoice)
-    const total=review.fees.total
-    const row:Source={companyId:ref.companyId,kind:'storage',sourceId:ref.invoiceId,revision:d.invoice.version,
-      partyId:review.clientId,dealId:ref.dealId,originalId:d.report.evidenceId,bankReference:null,
-      postedOn:d.invoice.input.issue_date,amount:{currency:'JPY',minor:total},carryingJpy:total,settledJpy:total,
-      feeJpy:0,state:'matched',action:'propose',replaces:null}
-    // Capture only the receipt selected by the same office and source lookup
-    // accountingReview uses. An unrelated journal can reuse an external number.
-    const observed:{receipt?:JournalReceipt}={}
-    const decision=accountingReview(actor,row,d.mapping,{officeId:d.mapping.officeId,find(candidate){
-      const entries=journals===null?null:mockAccounting(d.mapping.officeId,journals).find(candidate)
-      observed.receipt=entries?.find(e=>e.key===candidate.key)
-      return entries
-    }},attempts)
+    let assessment:ReturnType<typeof reviewWarehouseDocuments>
+    try{assessment=reviewWarehouseDocuments(actor,d,start,correctionOf?.externalId??null)}
+    catch(error){
+      if(!correctionOf)throw error
+      return discrepancy('訂正後の確定月報と確認済みの請求を照合してください')
+    }
+    const {review,decision,observed}=assessment
     const unchanged=()=>same(start,observe())
     const accountingHold=async()=>{
       await hold()
       return {state:'review' as const,reason:'会計の仕訳・処理番号と初回の受付履歴を再確認してください'}
+    }
+    if(correctionOf && existing){
+      if(decision.state==='review')return accountingHold()
+      const previous=existing.journal_proof
+      if(!previous || !attempts || !journals || !journals.some(j=>same(j,previous.receipt)) ||
+        !same(proofFor(previous.receipt,attempts),previous))return accountingHold()
+      if(!existing.correction?.documents && decision.state==='draft'){
+        // No new journal yet. A transient mixed snapshot is not a stable
+        // edition. Keep the correction reference, never the disputed inputs.
+        if(!unchanged())return accountingHold()
+        await tx.query(`update exercise_warehouse_check set correction=$2::jsonb where request_id=$1`,
+          [requestId,JSON.stringify({ref,documents:d})])
+        if(!unchanged())await tx.query(`update exercise_warehouse_check set correction=$2::jsonb where request_id=$1`,
+          [requestId,JSON.stringify({ref})])
+        return accountingHold()
+      }
     }
     // A confirmed posting is never downgraded to a draft, even on an empty read.
     if(existing?.journal_proof && decision.state!=='matched')return accountingHold()
@@ -225,7 +281,15 @@ export async function checkWarehouse(db:PGlite,actor:StaffScope,requestId:string
       check(receipt && receipt.externalId===decision.externalId && attempts,'仕訳の照合結果を確認してください')
       // The matching attempts have already been checked against this exact receipt.
       // Keep their outcomes with multiplicity, independent of ordering and other bills.
-      const proof={receipt,results:attempts.filter(a=>a.attempt.key===receipt.key).map(a=>a.result).sort()}
+      const proof=proofFor(receipt,attempts)
+      if(correctionOf && existing){
+        if(existing.correction?.proof && !same(existing.correction.proof,proof))return accountingHold()
+        if(!existing.correction?.proof || existing.hold_id || existing.assignment_id!==assignment.id)
+          await tx.query(`update exercise_warehouse_check set correction=$2::jsonb,assignment_id=$3::uuid,hold_id=null
+            where request_id=$1 returning request_id`,[requestId,JSON.stringify({ref,documents:d,proof}),assignment.id])
+        if(!unchanged())return accountingHold()
+        return decision
+      }
       if(existing?.journal_proof && !same(existing.journal_proof,proof))return accountingHold()
       if(existing?.candidate && !same({...existing.candidate,externalId:receipt.externalId},receipt))
         return accountingHold()

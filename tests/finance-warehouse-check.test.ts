@@ -7,7 +7,7 @@ import { PGlite } from '@electric-sql/pglite'
 import type { Candidate } from '../src/lib/finance/accounting'
 import { exerciseNow, sales } from './fixtures/standard-cup'
 import { bill, terms, statement } from './fixtures/finance-warehouse'
-import { checkWarehouse, transferWarehouse, warehouseSetup, warehouseExample, warehouseRef, type Documents,
+import { checkWarehouse, reviewWarehouseDocuments, transferWarehouse, warehouseSetup, warehouseExample, warehouseRef, type Documents,
   type WarehouseRead } from './fixtures/finance-warehouse-check'
 
 const {docs,ref,assignment,packet,request,corrected,officer,successor,transferred}=warehouseExample()
@@ -360,5 +360,147 @@ test('倉庫月報と会計 | 初回から仕訳済みなら照合根拠だけ�
     const records=await db.query('select candidate,job_id,journal_proof from exercise_warehouse_check')
     assert.deepEqual(records.rows,[{candidate:null,job_id:null,journal_proof:{receipt:a,results:[]}}])
     assert.deepEqual((await db.query('select id from bao_jobs.work')).rows,[])
+  }finally{await db.close()}
+})
+
+// The one corrected shipment ID comes from the existing sample. Keep the
+// contract, amounts, count and observation time; identify both new editions.
+function correctionExample(){
+  const first=reviewWarehouseDocuments(officer,docs,packet,null)
+  assert.equal(first.decision.state,'draft')
+  const a={...first.decision.candidate,externalId:'warehouse-A'}
+  const oldAttempt={attempt:first.decision.candidate,result:'unknown' as const}
+  const original={...packet,attempts:[oldAttempt],journals:[a]}
+  const updated={...corrected,reportRevision:2,invoice:{...bill,version:2}}
+  const unconfirmed={...updated,invoice:{...updated.invoice,input:{...updated.invoice.input,confirmed:false}}}
+  const current=warehouseRef(updated)
+  const proposed={...original,documents:updated,assignment:{...transferred.assignment,ref:current},
+    correctionOf:{ref,externalId:a.externalId}}
+  const second=reviewWarehouseDocuments(successor,updated,proposed,a.externalId)
+  assert.equal(second.decision.state,'draft')
+  const b={...second.decision.candidate,externalId:'warehouse-B'}
+  const complete={...proposed,journals:[a,b],
+    attempts:[oldAttempt,{attempt:second.decision.candidate,result:'unknown' as const}]}
+  return {first,second,a,b,original,updated,unconfirmed,current,proposed,complete}
+}
+
+test('訂正月報の単独照合 | 同額でも別版。未確認の請求・仕訳の重複・受付結果不明は照合済みにしない',()=>{
+  const {first,second,a,b,updated,unconfirmed,proposed,complete}=correctionExample()
+  assert.deepEqual([first.review.fees.total,second.review.fees.total],[407,407])
+  assert.deepEqual([a.revision,b.revision],[1,2])
+  assert.notEqual(a.key,b.key)
+  assert.deepEqual(JSON.parse(b.content).slice(9,11),['correct',a.externalId])
+  const inspect=(data:WarehouseRead)=>reviewWarehouseDocuments(successor,updated,data,a.externalId).decision
+  assert.throws(()=>reviewWarehouseDocuments(successor,unconfirmed,complete,a.externalId),/根拠/)
+  assert.equal(inspect(proposed).state,'draft')
+  assert.equal(inspect({...complete,journals:[a]}).state,'review')
+  assert.equal(inspect({...complete,journals:[a,b,b]}).state,'review')
+  assert.deepEqual(inspect(complete),{state:'matched',externalId:b.externalId})
+})
+
+test('訂正月報の共通受付 | 交替後も元の確認・仕訳・ジョブを保持。訂正中の旧版復帰と二重計上を防ぐ',async()=>{
+  const db=new PGlite()
+  try{
+    const {a,b,original,unconfirmed,current,proposed,complete}=correctionExample()
+    const candidate=await recordedCandidate(db)
+    assert.deepEqual({...candidate,externalId:a.externalId},a)
+    assert.deepEqual(await checkWarehouse(db,officer,request,ref,()=>original,'read'),
+      {state:'matched',externalId:a.externalId})
+    // At most one current matching receipt. No monetary aggregate or payment is inferred.
+    const stored=async()=>{
+      const {rows}=await db.query<{original:unknown;correction:unknown;hold_id:string|null;current_id:string|null}>(`
+        select jsonb_build_array(c.request_id,c.receipt_id,c.evidence,c.candidate,c.journal_proof,w) as original,
+          c.correction,c.hold_id,case when c.hold_id is null then
+            (case when c.correction is null then c.journal_proof else c.correction->'proof' end)->'receipt'->>'externalId'
+          end as current_id from exercise_warehouse_check c full join bao_jobs.work w on w.id=c.job_id`)
+      assert.equal(rows.length,1)
+      return rows[0]
+    }
+    const before=await stored()
+    assert.equal(before.current_id,a.externalId)
+    await db.exec(transferWarehouse)
+    const inspect=(data:WarehouseRead,mode:WarehouseMode='read')=>
+      checkWarehouse(db,successor,request,current,()=>data,mode)
+    await assert.rejects(checkWarehouse(db,officer,request,current,()=>complete,'record'),/担当割当/)
+    await assert.rejects(inspect({...complete,documents:unconfirmed}),/訂正後の確定月報/)
+    const pending=await stored()
+    assert.ok(pending.hold_id)
+    assert.equal(pending.current_id,null)
+    assert.deepEqual(pending.original,before.original)
+    // The first snapshot has the new edition but the old shipment ID.
+    // Never bind that mixture as edition 2 if the reread fails or changes.
+    const incomplete={...proposed,documents:{...proposed.documents,report:docs.report}}
+    assert.deepEqual(warehouseRef(incomplete.documents),current)
+    for(const stop of [2,3]){
+      let reads=0
+      await requireAccountingHold(checkWarehouse(db,successor,request,current,()=>{
+        if(++reads<stop)return incomplete
+        if(stop===2)return proposed
+        throw Error('一時的な読取失敗')
+      },'record'))
+      assert.equal(reads,stop)
+      const held=await stored()
+      assert.ok(held.hold_id)
+      assert.deepEqual(held.original,before.original)
+      assert.deepEqual(held.correction,{ref:current})
+      assert.equal(held.current_id,null)
+    }
+    assert.equal((await inspect(proposed,'record')).state,'review')
+    assert.equal((await stored()).current_id,null)
+    await assert.rejects(checkWarehouse(db,successor,'other',current,()=>complete,'record'),/受付番号/)
+    const matched={state:'matched',externalId:b.externalId}
+    // Even on the first sighting of B, retain its proof but leave it on
+    // hold if the reader fails before returning. Never expose A as current.
+    let initial=0
+    await requireAccountingHold(checkWarehouse(db,successor,request,current,()=>{
+      if(++initial===1)return complete
+      throw Error('初回照合後の再読失敗')
+    },'read'))
+    const uncertain=await stored()
+    assert.equal(initial,2)
+    assert.ok(uncertain.hold_id)
+    assert.deepEqual(uncertain.original,before.original)
+    assert.deepEqual(uncertain.correction,{ref:current,documents:complete.documents,
+      proof:{receipt:b,results:['unknown']}})
+    assert.equal(uncertain.current_id,null)
+    await requireAccountingHold(inspect(proposed))
+    assert.deepEqual((await stored()).correction,uncertain.correction)
+    assert.deepEqual(await inspect(complete),matched)
+    assert.deepEqual(await inspect(complete,'record'),matched)
+    const after=await stored()
+    assert.deepEqual(after.original,before.original)
+    assert.equal(after.current_id,b.externalId)
+    const unchanged=async()=>{
+      const held=await stored()
+      assert.ok(held.hold_id)
+      assert.equal(held.current_id,null)
+      assert.deepEqual(held.original,before.original)
+      assert.deepEqual(held.correction,after.correction)
+    }
+    const rollback={...original,assignment:transferred.assignment}
+    await assert.rejects(checkWarehouse(db,successor,request,ref,()=>rollback,'read'),/訂正元/)
+    await unchanged()
+    await assert.rejects(inspect({...complete,documents:null}),/訂正後の原本/)
+    await unchanged()
+    await assert.rejects(inspect({...complete,correctionOf:{ref,externalId:b.externalId}}),/訂正元/)
+    await unchanged()
+    // B alone can match its own key. We still require the previously observed A.
+    for(const journals of [[b],[a,b]]){
+      await requireAccountingHold(inspect({...complete,attempts:complete.attempts.slice(1),journals}))
+      await unchanged()
+    }
+    let reads=0
+    await requireAccountingHold(checkWarehouse(db,successor,request,current,()=>{
+      if(++reads===1)return complete
+      throw Error('照合後の再読失敗')
+    },'read'))
+    assert.equal(reads,2)
+    await unchanged()
+    for(const journals of [[a,a,b],[a,b,b],[a],[b],[],[a,{...b,externalId:'swapped'}]]){
+      assert.equal((await inspect({...complete,journals},{resume:pending.hold_id})).state,'review')
+      await unchanged()
+    }
+    assert.deepEqual(await inspect(complete),matched)
+    assert.deepEqual(await stored(),after)
   }finally{await db.close()}
 })
