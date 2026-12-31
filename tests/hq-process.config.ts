@@ -15,7 +15,7 @@ const base=plans[plan as keyof typeof plans]
 if(!Array.isArray(base.webServer)||base.webServer.length!==2)throw Error('Expected one fixture and one local app')
 const [mock,app]=base.webServer
 const start=process.env.BAO_HQ_SERVER==='--built'?app.command.replace(/^npm run dev /,'npm run start '):app.command
-const matches=plan==='process'?
+const matches=process.env.BAO_HQ_INTAKE==='1'?/\/hq-intake\.spec\.ts$/:plan==='process'?
   [/\/e2e\/process-(?:stage\d+|workspace|guidance)\.spec\.ts$/,/\/hq-issuer\.spec\.ts$/]:
   plan==='ordinary'?
     /\/(?:case-workspace|client-finance-shell|pricing-revision|quote-comparison|reload-recovery|representative-journey|rfq-create|role-access|sample-shell|ui-clarity|wizard|workflow)\.spec\.ts$/:

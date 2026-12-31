@@ -10,7 +10,7 @@ const [mode,group]=process.argv.slice(2)
 const root=realpathSync('.')
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8'}).trim()
 assert.ok(process.argv.length<=4&&['--built','--dev'].includes(mode)&&
-  [undefined,'--issuer','--focused','--support','--auth','--journey'].includes(group)&&process.env.BAO_TEST_STACK==='isolated','Specify isolated test mode')
+  [undefined,'--issuer','--focused','--intake','--support','--auth','--journey'].includes(group)&&process.env.BAO_TEST_STACK==='isolated','Specify isolated test mode')
 assert.ok(/^bao-hq-review-[a-zA-Z0-9]{6}$/.test(basename(root))&&
   root.startsWith(realpathSync(tmpdir())+'/')&&git('branch','--show-current')===''&&
   git('log','-1','--format=%s')==='Ephemeral offline BAO review only','A disposable #15 workspace is required')
@@ -51,11 +51,11 @@ const env={PATH,HOME,TMPDIR,USER,LANG,BAO_TEST_STACK:'isolated',BAO_HQ_SERVER:mo
   SUPABASE_TELEMETRY_DISABLED:'1',NO_PROXY:'localhost,127.0.0.1',HTTP_PROXY:'http://127.0.0.1:9',HTTPS_PROXY:'http://127.0.0.1:9'}
 if(mode==='--built')execFileSync(process.execPath,[resolve('node_modules/next/dist/bin/next'),'build'],
   {env:{...env,...settings[0]},stdio:'inherit',timeout:240000})
-const tests=group==='--issuer'?['hq-issuer.spec.ts']:group==='--focused'?['hq-issuer.spec.ts','process-stage5.spec.ts',
+const tests=group==='--intake'?['hq-intake.spec.ts']:group==='--issuer'?['hq-issuer.spec.ts']:group==='--focused'?['hq-issuer.spec.ts','process-stage5.spec.ts',
   'process-guidance.spec.ts:194','process-workspace.spec.ts:54','process-workspace.spec.ts:162']:[]
 for(const plan of plans){
   console.log('Isolated suite',plan,mode)
   execFileSync(process.execPath,[resolve('node_modules/@playwright/test/cli.js'),'test','--config','tests/hq-process.config.ts',
     '--output',join(tmpdir(),basename(root)+'-'+plan+'-results'),'--workers=1','--trace=off','--reporter=list',...tests],
-    {env:{...env,BAO_HQ_PLAN:plan},stdio:'inherit'})
+    {env:{...env,BAO_HQ_PLAN:plan,BAO_HQ_INTAKE:group==='--intake'?'1':'0'},stdio:'inherit'})
 }
