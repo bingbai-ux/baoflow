@@ -27,6 +27,18 @@ export type ApprovedOrder = OrderRef & OfferRef & Readonly<{
     Required<Pick<InvoiceSnapshot,'payment_conditions'>>>
 }>
 
+// Match #9 create_order_agreement: ceil once on the summed net amount.
+// Keep the decimal rate exact, including when a safe integer subtotal times
+// the rate would exceed the precision of a JavaScript Number.
+export function taxOnSubtotal(net: number, rate: number): number {
+  if (!Number.isSafeInteger(net) || net < 0 || !validTax(rate))
+    throw new Error('税抜合計と税率を確認してください')
+  const [coefficient, exponent='0']=String(rate).split('e')
+  const [whole, fraction='']=coefficient.split('.')
+  const divisor=BigInt('1'+'0'.repeat(2+fraction.length-Number(exponent)))
+  return Number((BigInt(net)*BigInt(whole+fraction)+divisor-BigInt(1))/divisor)
+}
+
 // Reload through Operations for each decision. No fallback to the newest agreement,
 // the cart total, a portal URL, or a payment provider's return page.
 export function requireAgreement(current: ApprovedOrder | null, ref: OrderRef, source: ApprovedOrder['source']) {
@@ -37,7 +49,8 @@ export function requireAgreement(current: ApprovedOrder | null, ref: OrderRef, s
     throw new Error('顧客と承認済みの注文版を照合できません')
   const i = current.invoice
   if (!i || !validQuantity(i.total_jpy) || !validQuantity(i.subtotal_jpy) || !validTax(i.tax_rate) ||
-      !Number.isSafeInteger(i.tax_jpy) || i.tax_jpy < 0 || i.total_jpy - i.subtotal_jpy !== i.tax_jpy)
+      !Number.isSafeInteger(i.tax_jpy) || i.tax_jpy < 0 || i.total_jpy - i.subtotal_jpy !== i.tax_jpy ||
+      taxOnSubtotal(i.subtotal_jpy,i.tax_rate) !== i.tax_jpy)
     throw new Error('請求明細と合計が一致しません')
   const terms = i.payment_conditions
   const choice = (Object.keys(conditions) as ConditionKey[]).find(k =>

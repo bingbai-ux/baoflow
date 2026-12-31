@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { reviewTier, fitsProduct, tierFromOption, type CatalogOffer } from '../src/lib/contracts/catalog'
-import { requireAgreement, type ApprovedOrder } from '../src/lib/contracts/operations'
+import { requireAgreement, taxOnSubtotal, type ApprovedOrder } from '../src/lib/contracts/operations'
 import { buyer, carton, cupOffer, order100, paperCup, priceBook, exerciseNow } from './fixtures/standard-cup'
 
 const now=Date.parse(exerciseNow)
@@ -57,5 +57,23 @@ test('a review intent cannot authorize payment and a later agreement needs a new
     {payment_conditions:{...payment,mode:'new'}},{payment_conditions:{...payment,upfront_jpy:'0'}},
     {payment_conditions:{...payment,shipment_required_jpy:'2787'}}]){
     assert.throws(()=>requireAgreement({...order100,invoice:{...order100.invoice,...update}},order100,'synthetic'))
+  }
+})
+
+test('agreement checks tax once on the entire net amount before any settlement or attribution',()=>{
+  function approval(net:number,rate:number,tax:number):ApprovedOrder {
+    const total=net+tax,half=String(Math.ceil(total/2))
+    return {...order100,invoice:{subtotal_jpy:net,tax_rate:rate,tax_jpy:tax,total_jpy:total,
+      payment_conditions:{...order100.invoice.payment_conditions,upfront_jpy:half,shipment_required_jpy:half}}}
+  }
+  for(const [net,rate] of [[-1,10],[2.1,10],[100,101],[100,NaN],[Number.MAX_SAFE_INTEGER+1,0]])
+    assert.throws(()=>taxOnSubtotal(net,rate))
+  assert.equal(taxOnSubtotal(0,10),0)
+  for(const [net,rate,tax] of [[5066,10,507],[12000,10,1200],[100,0,0],[400,8.25,33],
+    [1,1e-7,1],[100000000,10,10000000],[8000000000000000,10,800000000000000]]){
+    assert.equal(taxOnSubtotal(net,rate),tax)
+    const order=approval(net,rate,tax)
+    assert.equal(requireAgreement(order,order,'synthetic'),order)
+    assert.throws(()=>requireAgreement(approval(net,rate,tax+1),order,'synthetic'),/請求明細/)
   }
 })
