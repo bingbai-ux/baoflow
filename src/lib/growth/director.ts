@@ -39,9 +39,16 @@ export async function adviseCurrentGrowth(scope:StaffScope,flow:SalesFlow,owner:
   scope=structuredClone(scope)
   if(scope.role!=='admin'||!canonicalId(scope.actorId)||!(flow instanceof SalesFlow))
     throw Error('施策を確認できる担当と集客の審査を照合してください')
+  owner=structuredClone(owner)
   const lead=await flow.handoff(owner,requestId,'marketing')
-  const {facts,conditions}=read()
-  return evaluate(scope,lead,facts,conditions,true)
+  try{
+    const {facts,conditions}=read()
+    return evaluate(scope,lead,facts,conditions,true)
+  }finally{
+    // Check the same approval again before releasing the result. Even a failed
+    // read can coincide with a withdrawal. Never fetch a second cost or fee.
+    await flow.handoff(owner,requestId,'marketing')
+  }
 }
 
 function evaluate(scope:StaffScope,lead:LeadRef,facts:Outcome,conditions:Conditions,current:boolean){

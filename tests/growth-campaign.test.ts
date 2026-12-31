@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { adviseCurrentGrowth, adviseGrowth, type Conditions } from '../src/lib/growth/director'
+import { ReferralAuthority } from '../src/lib/growth/outcome'
 import { blindComparison } from '../src/lib/growth/comparison'
 import { requireTool, roles } from '../src/lib/growth/engine'
 import { SalesFlow, type DraftInput } from '../src/lib/growth/sales'
@@ -134,6 +135,46 @@ test('集客の拡大案は毎回再照合。許諾・担当・素材権の撤�
     await assert.rejects(flow.prepare(event,sales),/保留/)
     await assert.rejects(advise(),/保留/)
     assert.deepEqual([reads,engine.units,flow.reviews.length],[1,2,1])
+  }
+})
+
+test('費用・紹介根拠の読取中に許諾が変われば、その回から拡大案を止める。原本は一度だけ読む',async()=>{
+  const good={...conditions,comparison:{evidence:'合成の比較',baselineGrossJpy:100,trialGrossJpy:700}}
+  const original=facts.referralReview
+  assert.ok(original)
+  for(const mode of ['normal','stopped','renewed','campaign','evidence','rights','fee','failed']){
+    const {flow,source,engine}=await approvedCampaign()
+    const record=source.record
+    let reads=0,proofs=0
+    const authority:ReferralAuthority=new ReferralAuthority(original,()=>{
+      proofs++
+      if(mode==='fee')source.decision='stopped'
+      return original
+    })
+    const propose=():ReturnType<typeof adviseCurrentGrowth>=>adviseCurrentGrowth(director,flow,sales,event.eventId,()=>{
+      reads++
+      if(mode==='stopped'||mode==='failed')source.decision='stopped'
+      if(mode==='failed')throw Error('費用を取得できません')
+      if(mode==='renewed'){
+        source.decision='stopped'
+        source.decision='allowed'
+        source.record={...record,authorizationRevision:record.authorizationRevision+2}
+      }
+      if(mode==='campaign')source.record={...record,campaignApproved:false}
+      if(mode==='evidence')source.record={...record,evidenceVersion:record.evidenceVersion+1}
+      if(mode==='rights')source.record={...record,rightsCleared:false}
+      return {facts:{...facts,referralAuthority:authority},conditions:good}
+    })
+    if(mode==='normal'){
+      const result=await propose()
+      assert.deepEqual([result.referralJpy,result.contributionJpy,result.proposalJpy],[80,533,300])
+    }else{
+      await assert.rejects(propose(),mode==='rights'?/利用許可/:/保留|照合|内容/,mode)
+      source.decision='allowed'
+      source.record=record
+      await assert.rejects(propose(),/保留/,mode)
+    }
+    assert.deepEqual([reads,proofs,engine.units,flow.reviews.length],[1,mode==='failed'?0:1,2,1],mode)
   }
 })
 
