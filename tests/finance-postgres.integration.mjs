@@ -147,6 +147,32 @@ async function warehouseContention(first,second,otherPid){
     and w.result_id=c.receipt_id and c.hold_id is null and w.owner_id='${owner.actorId}'
     and c.assignment_id='${transferred.assignment.id}') from bao_jobs.work w
     full join exercise_warehouse_check c on c.job_id=w.id`),'1|1')
+
+  // The first session sees a posted journal while the second still sees
+  // another number or an empty result. Both recheck after the same locks.
+  const candidate=JSON.parse(await first.sql('select candidate from exercise_warehouse_check'))
+  const a={...candidate,externalId:'warehouse-A'}
+  const attempts=[{attempt:candidate,result:'unknown'}]
+  const posting=(db,receipt)=>next(db,'read',()=>({...transferred,attempts,journals:[receipt]}))
+  const posted=db=>posting(db,a)
+  const matched={state:'matched',externalId:a.externalId}
+  const [saved,substitution]=await compete(posted,db=>posting(db,{...a,externalId:'warehouse-B'}))
+  assert.deepEqual(saved,matched)
+  assert.equal(substitution.state,'review')
+  assert.match(substitution.reason,/仕訳/)
+  const [restored,vanished]=await compete(posted,resume)
+  assert.deepEqual(restored,matched)
+  assert.equal(vanished.state,'review')
+  assert.match(vanished.reason,/仕訳/)
+  const snapshot=()=>second.sql(`select count(*),count(*) filter(where w.status='done' and w.attempts=1
+    and w.result_id=c.receipt_id and journal_proof->'receipt'->>'externalId'='warehouse-A'
+    and journal_proof->'results'='["unknown"]'::jsonb),count(hold_id) from bao_jobs.work w
+    full join exercise_warehouse_check c on c.job_id=w.id`)
+  assert.equal(await snapshot(),'1|1|1')
+  assert.equal((await next(first,'record')).state,'review')
+  assert.deepEqual(await posted(second),matched)
+  assert.deepEqual(await posted(first),matched)
+  assert.equal(await snapshot(),'1|1|0')
 }
 
 const budget=`select daily_left,funds_left,(select count(*) from finance_exercise.attempt)
@@ -206,4 +232,4 @@ try{
 }finally{
   sandbox.close()
 }
-console.log('PASS isolated PostgreSQL: 2 backends, 7 verified lock waits, 1 warehouse check, handoff, hold, recovery and replay, 1 acceptance, 1 rejected competing bill, 1 draft, 1 journal match, 1 stock rejection, 1 cancellation, 1 dispatch, 20 left. Sandbox removed.')
+console.log('PASS isolated PostgreSQL: 2 backends, 9 verified lock waits, 1 warehouse check, handoff, hold, recovery, journal retention and replay, 1 acceptance, 1 rejected competing bill, 1 draft, 1 journal match, 1 stock rejection, 1 cancellation, 1 dispatch, 20 left. Sandbox removed.')
