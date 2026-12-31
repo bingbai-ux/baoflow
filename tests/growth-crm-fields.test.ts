@@ -1,10 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { PGlite } from '@electric-sql/pglite'
+import { readCrmFields } from '../src/lib/growth/crm'
+import type { Lead, Observation } from './growth-priority'
 import { account, example, id, reviewer } from './fixtures/growth'
 import { sales } from './fixtures/standard-cup'
 import { prepareGrowthCrm } from './fixtures/growth-crm'
-import { readCrmFields, summarizeCaseOperations } from './fixtures/growth-crm-fields'
+import { summarizeCaseOperations } from './fixtures/growth-crm-fields'
 
 test('GROWTH-003 | 1件の受付から案件の合意まで、読める記録と不足を分ける',async t=>{
   const db=new PGlite()
@@ -28,9 +30,12 @@ test('GROWTH-003 | 1件の受付から案件の合意まで、読める記録と
     await db.exec('commit')
     assert.ok(project.deal_id)
     const lead={leadId:opened.lead_id,clientId:account.clientId,contactId:contact.id,version:project.version}
-    const target={lead,dealId:project.deal_id,requestId}
+    let target={lead,dealId:project.deal_id,requestId,evidenceVersion:0}
     const consent={...example.evidence,contact_id:contact.id,contact_tag:contact.tag,acquired_on:'2020-01-01'}
-    const read=()=>readCrmFields(db,sales,target)
+    const read=(()=>readCrmFields(db,sales,target)) satisfies ()=>Promise<{
+      intake:Pick<Lead,'intakeOn'|'allowed'|'validThrough'>
+      observation:Pick<Observation,'result'|'expenses'|'humanSeconds'>
+    }>
     const session=(actor:string)=>db.query("select set_config('test.actor',$1,false)",[actor])
     const denied=/担当・受付・案件・利用条件を確認できません/
     const agreementId=id(973)
@@ -45,7 +50,7 @@ test('GROWTH-003 | 1件の受付から案件の合意まで、読める記録と
          and d.created_at=c.linked_at and c.linked_at=p.created_at`,[requestId,target.dealId])
 
     // Change only the in-memory timestamps, then discard each variation of this same case.
-    type Changes={opened?:string;created?:string|null;linked?:string;event?:string;agreed?:string|null}
+    type Changes={opened?:string;created?:string|null;linked?:string;event?:string;agreed?:string|null;recorded?:string}
     async function withTimes(change:Changes,check:()=>Promise<void>){
       await db.exec('begin; reset role')
       try {
@@ -59,6 +64,14 @@ test('GROWTH-003 | 1件の受付から案件の合意まで、読める記録と
           await db.query('update sales_lead_events set created_at=$2 where request_id=$1',[id(972),change.event])
         if(change.agreed!==undefined)
           await db.query('update order_agreements set agreed_at=$2 where id=$1',[agreementId,change.agreed])
+        // The real writer sets the clock. Append a disposable revision in this fixture only,
+        // keeping the original evidence and acquisition date intact in every variation.
+        if(change.recorded!==undefined)
+          await db.query(`insert into bao_evidence.entries
+            (lead_id,revision,lead_version,client_id,actor_id,request_id,data,stopped,contact_keys,recorded_at)
+            select lead_id,revision+1,lead_version,client_id,actor_id,$3,data,stopped,contact_keys,$4
+              from bao_evidence.entries where lead_id=$1 and revision=$2`,
+            [lead.leadId,target.evidenceVersion,id(976),change.recorded])
         await db.exec('set role authenticated')
         await check()
       } finally { await db.exec('rollback') }
@@ -87,17 +100,33 @@ test('GROWTH-003 | 1件の受付から案件の合意まで、読める記録と
 
     await t.test('許諾の記録がなければ担当本人にも返さない',async()=>{
       assert.equal(await growth(sales,lead),'unknown')
-      await assert.rejects(read(),denied)
+      let calls=0
+      await assert.rejects(readCrmFields({
+        async query<T>(sql:string,values:(string|number)[]){
+          calls++
+          assert.equal(values[8],0)
+          const result=await db.query<T>(sql,values)
+          assert.equal(result.rows.length,1)
+          assert.deepEqual(result.rows[0],{intakeOn:times.day,intakeOwner:sales.actorId,owner:sales.actorId,
+            permission:'unknown',evidenceVersion:0,recordedAt:null,agreed:false,agreementId:null,seq:null,wonOn:null})
+          return result
+        },
+      },sales,target),denied)
+      assert.equal(calls,1)
       assert.deepEqual(await evidenceTiming(),[])
     })
-    assert.equal(await record(lead,0,consent),1)
+    target={...target,evidenceVersion:await record(lead,0,consent)}
+    assert.equal(target.evidenceVersion,1)
 
     await t.test('現在の許諾で受付時点を埋めず、メモや経過時間で未接触・失注・0秒・費用なしを確定しない',async()=>{
       const row=await read()
       assert.deepEqual(await evidenceTiming(),[
         {count:1,latest:1,oldest:1,first:1,acquiredEarlier:true,recordedLater:true}])
+      const {recordedAt}=row.source
+      assert.ok(Number.isFinite(Date.parse(recordedAt)))
       assert.deepEqual(row.source,{...lead,dealId:target.dealId,requestId,intakeOwner:sales.actorId,
-        owner:sales.actorId,permission:'allowed',agreementId:null,seq:null})
+        owner:sales.actorId,permission:'allowed',evidenceVersion:1,recordedAt,agreementId:null,seq:null})
+      assert.deepEqual(Object.keys(row).sort(),['intake','missing','observation','source','status'])
       assert.deepEqual(row.intake,{intakeOn:times.day,allowed:'unknown',validThrough:null})
       assert.deepEqual(row.observation,{result:'missing',expenses:null,humanSeconds:null})
       assert.deepEqual(row.missing,['evaluationIds','intakePermission','validThrough','ratings',
@@ -107,17 +136,60 @@ test('GROWTH-003 | 1件の受付から案件の合意まで、読める記録と
       assert.deepEqual(await readCrmFields(db,sales,forged),row)
     })
 
+    await t.test('取得日は変えず、根拠の記録時刻が受付前・未来なら現在の許可があっても保留',async()=>{
+      const now=(await read()).source.recordedAt
+      const next={...target,evidenceVersion:target.evidenceVersion+1}
+      for(const recorded of [times.before,'2099-01-01T00:00:00Z',now]){
+        await withTimes({recorded},async()=>{
+          const check=await one<{current:boolean;matches:boolean;acquired:boolean}>(`
+            select (v->>'revision')::integer=$3 and v->>'decision'='allowed' as current,
+                   (v#>>'{history,0,at}')::timestamptz=$4::timestamptz as matches,
+                   v#>>'{history,0,data,acquired_on}'=$5 as acquired
+              from phase1_lead_evidence($1,$2,null,null) as evidence(v)`,
+            [lead.leadId,lead.clientId,next.evidenceVersion,recorded,consent.acquired_on])
+          assert.deepEqual(check,{current:true,matches:true,acquired:true})
+          const result=readCrmFields(db,sales,next)
+          if(recorded===now)assert.equal((await result).source.recordedAt,now)
+          else await assert.rejects(result,denied)
+        })
+      }
+      assert.equal((await read()).source.recordedAt,now)
+    })
+
     await t.test('初版が直近10件から外れても、過去の取得日を受付時点の許可や期限に使わない',async()=>{
+      const first=target
       for(let revision=1;revision<=10;revision++){
         const update={...consent,acquired_on:times.day,basis:'合成の利用目的の再確認 '+(revision+1)}
-        assert.equal(await record(lead,revision,update),revision+1)
+        target={...target,evidenceVersion:await record(lead,revision,update)}
+        assert.equal(target.evidenceVersion,revision+1)
       }
       assert.deepEqual(await evidenceTiming(),[
         {count:10,latest:11,oldest:2,first:1,acquiredEarlier:true,recordedLater:true}])
       const row=await read()
       assert.equal(row.source.permission,'allowed')
+      assert.equal(row.source.evidenceVersion,11)
+      await assert.rejects(readCrmFields(db,sales,first),denied)
+      await assert.rejects(readCrmFields(db,sales,{...target,evidenceVersion:12}),denied)
       assert.deepEqual(row.intake,{intakeOn:times.day,allowed:'unknown',validThrough:null})
       assert.equal(row.status,'hold')
+    })
+
+    await t.test('許可があっても担当移管で旧担当と旧版は失効し、受付担当と現在担当は別に残る',async()=>{
+      await db.exec('begin')
+      try {
+        const change=await save({...follow,action:'follow',lead_id:lead.leadId,version:String(lead.version),
+          owner_id:reviewer.actorId,note:'同一相談を移管して現行版を確認'},id(975))
+        const next={...target,lead:{...lead,version:change.version}}
+        await assert.rejects(read(),denied)
+        await assert.rejects(readCrmFields(db,sales,next),denied)
+        await session(reviewer.actorId)
+        await assert.rejects(readCrmFields(db,reviewer,target),denied)
+        const {source,status}=await readCrmFields(db,reviewer,next)
+        assert.equal(source.intakeOwner,sales.actorId)
+        assert.equal(source.owner,reviewer.actorId)
+        assert.equal(source.evidenceVersion,target.evidenceVersion)
+        assert.equal(status,'hold')
+      } finally { await db.exec('rollback') }
     })
 
     await t.test('役割の自称、別のログイン、担当外の管理者は拒否',async()=>{
@@ -248,8 +320,11 @@ test('GROWTH-003 | 1件の受付から案件の合意まで、読める記録と
     })
 
     await t.test('同一案件のまま停止したら以降の読取は拒否',async()=>{
-      assert.equal(await record(lead,11,{...consent,stopped:true}),12)
+      const prior=target
+      target={...target,evidenceVersion:await record(lead,11,{...consent,stopped:true})}
+      assert.equal(target.evidenceVersion,12)
       assert.equal(await growth(sales,lead),'stopped')
+      await assert.rejects(readCrmFields(db,sales,prior),denied)
       await assert.rejects(read(),denied)
       assert.deepEqual(await evidenceTiming(),[])
     })
