@@ -1,0 +1,51 @@
+import type { DealQuote } from '../types'
+import type { ClientScope } from '../contracts/work'
+import {reviewTier} from '../contracts/catalog'
+import {artworkId} from '../process/artwork'
+import {validQuantity} from '../process/offer-format'
+import {cupReader, type CupSource} from './catalog'
+
+// Read-only projection of the reviewed line, not the incoming factory form.
+// No supplier, sales price, private drawing or case identifiers go to the buyer.
+export type CupReply = Pick<DealQuote,'id'|'deal_id'|'factory_id'|'quantity'|'quantity_unit'|'spec_revision'|
+  'price_revision'|'selling_price_jpy'|'total_billing_jpy'|'total_billing_tax_jpy'> & {
+    variant_id:string|null; moq:number|null; factory_response:{line?:Record<string,unknown>}|null
+  }
+export type SelectedCup = Readonly<{
+  dealId:string; clientId:string; variantId:string; quantity:number; minimumUnits:number
+  quoteId:string; packingRevision:string; factoryId:string
+}>
+
+// Use with independently reloaded scope, selection and supply records. This
+// guards a repeat order against a mismatched past quote or a changed carton.
+// Even a matching reply only releases the one reviewed tier in this exercise.
+export async function linkedCupOffer(source:CupSource,scope:ClientScope,
+  selected:SelectedCup,reply:CupReply|null,nowMs:number) {
+  if(selected.clientId!==scope.clientId)return null
+  const offer=await cupReader(source).offer(scope,source.product)
+  if(!offer)return null
+  const hold=(reason:string)=>({state:'quote' as const,reason,
+    offer:{product:offer.product,price:null,packing:null},manufacture:false})
+  const {product,packing,price}=offer
+  const checked=reviewTier(offer,scope.clientId,selected.quantity,nowMs,'exercise')
+  const r=reply
+  if(!packing||!price||checked.state!=='review'||!r||
+    ![selected.dealId,selected.variantId,selected.quoteId,selected.factoryId,selected.packingRevision]
+      .every(key=>typeof key==='string'&&artworkId.test(key))||
+    r.deal_id!==selected.dealId||r.variant_id!==selected.variantId||r.spec_revision!==product.specRevision||
+    r.factory_id!==selected.factoryId||r.factory_id!==source.supply.factoryId||
+    selected.packingRevision!==packing.packingRevision||r.price_revision!==price.priceRevision||
+    r.id!==selected.quoteId||r.id!==checked.tier.quoteId||r.quantity!==selected.quantity||
+    r.quantity_unit!==product.unit||!validQuantity(selected.minimumUnits)||r.moq!==selected.minimumUnits||
+    selected.quantity<selected.minimumUnits||r.selling_price_jpy!==checked.tier.unitJpy||
+    r.total_billing_jpy!==checked.tier.netJpy||r.total_billing_tax_jpy!==checked.tier.grossJpy)
+    return hold('担当者が規格と見積条件を再確認します。')
+  const line=r.factory_response?.line
+  const {length,width,height}=packing.outerMm
+  // Each dimension is bound to its own axis. Never infer the carton from volume.
+  if(!line||line.pcs_per_carton!==packing.unitsPerCarton||
+    line.carton_w_cm!==width/10||line.carton_d_cm!==length/10||line.carton_h_cm!==height/10||
+    line.gross_weight_kg!==packing.grossGrams/1000)
+    return hold('担当者が箱の入数・外寸・重さを再確認します。')
+  return {state:'review' as const,offer:{product,packing,price:{...price,tiers:[checked.tier]}},manufacture:false}
+}

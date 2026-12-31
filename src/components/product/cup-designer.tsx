@@ -174,7 +174,7 @@ function Studio({item,scope,onContinue}:{item:Item;scope:ClientScope;onContinue?
               {proof?<FileImage size={19} aria-hidden/>:<ImagePlus size={19} aria-hidden/>}
               {busy?'読み込み中…':proof?`画像を選び直す（第${proof.draft.edition}版）`:'画像を選ぶ'}
             </button>
-            <p id={help}>{proof?'白は印刷せず、濃淡を選んだ1色で表示します。':'PNG・JPEG / 4MBまで。端末内でのみ表示します。'}</p>
+            <p id={help}>{proof?'白は印刷せず、濃淡を選んだ1色で表示します。':'PNG・JPEG、4MBまで。端末内のみで表示。'}</p>
             {error&&<p role="alert">{error}</p>}
             {proof&&<details className="cup-adjust">
               <summary>大きさ・位置 <span>{proof.layout.widthMm.toFixed(1)} × {proof.layout.heightMm.toFixed(1)} mm</span></summary>

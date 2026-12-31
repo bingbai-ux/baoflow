@@ -1,0 +1,55 @@
+import assert from 'node:assert/strict'
+import {test} from 'node:test'
+import {buyer,carton,paperCup,priceBook,exerciseNow,factoryPacking} from './fixtures/standard-cup'
+import {sampleD1,type CupSource} from '../src/lib/product/catalog'
+import {linkedCupOffer,type CupReply} from '../src/lib/product/factory-reply'
+import {reviewTier} from '../src/lib/contracts/catalog'
+
+const source:CupSource={buyer,product:paperCup,material:sampleD1.material,price:priceBook,
+  supply:{factoryId:factoryPacking.factoryId,packingRevision:carton.packingRevision},
+  cartons:[{...factoryPacking,materialRevision:sampleD1.material.revision}]}
+const now=Date.parse(exerciseNow)
+const dealId='20000000-0000-4000-8000-000000000543',variantId='20000000-0000-4000-8000-000000000544'
+const selected={...source.supply,dealId,variantId,clientId:buyer.clientId,minimumUnits:100,quantity:100,
+  quoteId:priceBook.tiers[0].quoteId!}
+const line={pcs_per_carton:100,carton_w_cm:23,carton_h_cm:33,carton_d_cm:23,gross_weight_kg:1.38,
+  unit_price_usd:0.1}
+const reply:CupReply={id:selected.quoteId,deal_id:dealId,factory_id:selected.factoryId,
+  variant_id:variantId,spec_revision:paperCup.specRevision,price_revision:priceBook.priceRevision,
+  moq:100,quantity:100,quantity_unit:'個',selling_price_jpy:25.33,total_billing_jpy:2533,total_billing_tax_jpy:2787,
+  factory_response:{line}}
+
+test('only the quantity with matching supply terms reaches the buyer, without factory or input cost',async()=>{
+  const current=await linkedCupOffer(source,buyer,selected,reply,now)
+  assert.equal(current?.state,'review')
+  assert.equal(current.manufacture,false)
+  assert.equal(current.offer.price.tiers.length,1)
+  assert.equal(reviewTier(current.offer,buyer.clientId,100,now,'exercise').state,'review')
+  assert.equal(reviewTier(current.offer,buyer.clientId,5000,now,'exercise').state,'quote')
+  assert.equal(reviewTier(current.offer,buyer.clientId,100,now,'approved').state,'quote')
+  for(const term of [selected.factoryId,'unit_price_usd','factory_response',variantId,dealId])
+    assert.ok(!JSON.stringify(current).includes(term))
+  for(const scope of [{...buyer,actorId:variantId},{...buyer,clientId:dealId}])
+    assert.equal(await linkedCupOffer(source,scope,selected,reply,now),null)
+})
+
+test('the 20-unit supplier carton cannot use an unchanged customer price for a 100-unit carton',async()=>{
+  const rows=[{pcs_per_carton:20},{pcs_per_carton:'100'},{carton_w_cm:33,carton_h_cm:23},
+    {carton_d_cm:22.9},{gross_weight_kg:undefined},{gross_weight_kg:1.3799}]
+  for(const patch of rows){
+    const result=await linkedCupOffer(source,buyer,selected,{...reply,factory_response:{line:{...line,...patch}}},now)
+    assert.equal(result?.state,'quote')
+    assert.equal(result.offer.packing,null)
+    assert.equal(result.offer.price,null)
+    assert.match(result.reason,/入数/)
+  }
+  for(const r of [null,{...reply,factory_response:null},...[
+    {deal_id:variantId},{id:variantId},{factory_id:dealId},{variant_id:dealId},{moq:500},{quantity:200},
+    {quantity_unit:'巻' as const},{spec_revision:dealId},{price_revision:variantId},{total_billing_tax_jpy:2786},
+  ].map(edit=>({...reply,...edit}))]){
+    const result=await linkedCupOffer(source,buyer,selected,r,now)
+    assert.equal(result?.state,'quote')
+    assert.equal(result.offer.price,null)
+  }
+  assert.equal((await linkedCupOffer(source,buyer,selected,reply,Date.parse(priceBook.expiresAt)))?.state,'quote')
+})

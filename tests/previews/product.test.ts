@@ -20,7 +20,7 @@ async function image(page:Page,format:'png'|'jpeg',blank=false) {
   return {name:'local.'+format,mimeType,buffer:Buffer.from(base64,'base64')}
 }
 
-for (const width of [360,1280]) test(`product ${width}px — rotating, choosing, recovery and quotation${width<600?' (stacked)':''}`,
+for (const width of [320,360,1280]) test(`product ${width}px — rotating, choosing, recovery and quotation${width<600?' (stacked)':''}`,
   ()=>withPreview('product',width,async(page,snap)=>{
     const button=(name:string|RegExp)=>page.getByRole('button',{name})
     const cup=page.getByRole('slider',{name:'紙カップの3D回転'})
