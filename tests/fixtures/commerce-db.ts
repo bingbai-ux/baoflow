@@ -21,11 +21,19 @@ export async function prepareCase(db: PGlite) {
   await db.query('insert into exercise_access values ($1,$2,$3)', [buyer.actorId, buyer.clientId, caseId])
 }
 
-export function caseReceiver(db: PGlite, {
-  scope = buyer, catalog = () => sampleChoices, failBeforeCommit = false, readFactoryOffer, factoryNow, factoryVersions,
-}: { scope?: ClientScope; catalog?: () => readonly Shop[]; failBeforeCommit?: boolean
+type CaseOptions = {
+  scope?: ClientScope; catalog?: () => readonly Shop[]; failBeforeCommit?: boolean
   readFactoryOffer?: DraftContext['readFactoryOffer']; factoryNow?: () => number
-  factoryVersions?: DraftTransaction['factoryVersions'] } = {}) {
+  factoryVersions?: DraftTransaction['factoryVersions']
+}
+
+export function caseReceiver(db: PGlite, options?: CaseOptions) {
+  return draftReceiver(caseTransaction(db, options))
+}
+
+export function caseTransaction(db: PGlite, {
+  scope = buyer, catalog = () => sampleChoices, failBeforeCommit = false, readFactoryOffer, factoryNow, factoryVersions,
+}: CaseOptions = {}): Parameters<typeof draftReceiver>[0] {
   // In the standalone synthetic scenarios the test advances time through
   // catalogAt(). Re-read that fixture clock, never the browser's saved time.
   // A factory or dedicated capacity scenario must supply its own clock.
@@ -35,7 +43,7 @@ export function caseReceiver(db: PGlite, {
       throw Error('単独価格用の合成時計を適用できません')
     return shops[0].nowMs
   }
-  return draftReceiver(operation => db.transaction(async tx => {
+  return operation => db.transaction(async tx => {
     const find = async (where: string, values: string[]) =>
       (await tx.query<{draft: ReceiptRef}>('select draft from exercise_review where ' + where, values)).rows[0]?.draft ?? null
     return operation({
@@ -57,5 +65,5 @@ export function caseReceiver(db: PGlite, {
         if (failBeforeCommit) throw Error('synthetic interruption')
       },
     })
-  }))
+  })
 }

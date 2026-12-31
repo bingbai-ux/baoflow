@@ -15,9 +15,11 @@ if (process.argv.length !== 2 || process.env.BAO_TEST_STACK !== 'isolated' ||
   throw Error('Use only the dedicated isolated BAO test VM without project or endpoint arguments')
 
 const require = createRequire(import.meta.url)
-const { caseId, caseReceiver, prepareCase } = require('./fixtures/commerce-db.ts')
+const { caseId, caseReceiver, caseTransaction, prepareCase } = require('./fixtures/commerce-db.ts')
+const { historyFixture } = require('./fixtures/commerce-history.ts')
 const { catalogAt, expiry, proposal, verifyReceiptBoundaries } = require('./fixtures/commerce-receipt.ts')
 const { requestNumber } = require('../src/lib/commerce/draft.ts')
+const { reviewHistory } = require('../src/lib/commerce/history.ts')
 
 // Only UUIDs, digests and a JSONB draft from the exercise can be parameters.
 // Untyped UUID literals let PostgreSQL infer the correct type from each column.
@@ -96,7 +98,8 @@ async function race(first, second, otherPid, original, competing, {dropReply = f
       const result = await first.transaction(async tx => {
         const accepted = await run(tx)
         assert.equal(accepted.state, 'review')
-        contender = caseReceiver(second,{catalog}).accept(...competing).then(value => ({ value }), () => ({ failed: true }))
+        const attempt = typeof competing === 'function' ? competing() : caseReceiver(second,{catalog}).accept(...competing)
+        contender = attempt.then(value => ({ value }), () => ({ failed: true }))
         await first.sql(`do $lock$
           begin
             for i in 1..500 loop
@@ -120,6 +123,44 @@ async function race(first, second, otherPid, original, competing, {dropReply = f
   } finally { other = await contender }
   assert.ok(other && !other.failed)
   return [winner, other.value]
+}
+
+// Open the history before the race. The second backend must wait during the
+// explicit submission, then find the original draft by selection, not by ID.
+async function competeFromHistory(first, second, otherPid, original, expected) {
+  const read = async db => (await db.query('select draft from exercise_review', [])).rows
+  const before = await read(second)
+  assert.equal(before.length, 1)
+  assert.equal(before[0].draft.requestId, expected.requestId)
+  const { sourceId, sources, counts } = historyFixture()
+  const transact = caseTransaction(second)
+  const requests = [], matches = []
+  const view = await reviewHistory(run => transact(tx => run({
+    ...tx, ...sources,
+    byRequest(id) { requests.push(id); return tx.byRequest(id) },
+    async bySelection(deal, key) {
+      const prior = await tx.bySelection(deal, key)
+      matches.push(prior?.requestId)
+      return prior
+    },
+  })), sourceId)
+  assert.equal(view.state, 'ready')
+  assert.deepEqual([view.line.quantity, view.line.design.revision, view.totalJpy], [100, 'D1', 2787])
+  assert.deepEqual(before[0].draft.lines, [view.line])
+  assert.deepEqual(counts, {workspace:1,basis:1,agreement:1,agreedLine:1,supply:1})
+  assert.deepEqual([requests, matches], [[], []])
+  const [intent, confirmation] = await proposal(100, randomUUID())
+  const [prior, repeated] = await race(first, second, otherPid, original, () =>
+    view.accept({...intent,dealId:null},confirmation))
+  assert.deepEqual(prior, expected)
+  assert.equal(repeated.state, 'blocked')
+  assert.deepEqual(counts, {workspace:2,basis:2,agreement:2,agreedLine:2,supply:2})
+  assert.equal(requests.length, 1)
+  assert.ok(requestNumber(requests[0]) && requests[0] !== expected.requestId)
+  assert.deepEqual(matches, [expected.requestId])
+  assert.deepEqual(requests, [intent.requestId])
+  assert.equal(await view.status(intent.requestId), null)
+  for (const db of [first, second]) assert.deepEqual(await read(db), before)
 }
 
 // D1 is already committed. D2 is a different selection for the same 100 cups,
@@ -213,6 +254,8 @@ try {
     assert.deepEqual(prior, expected)
     assert.equal(repeated.state, 'blocked')
     assert.equal(await restored.status(replacement), null)
+    step = 'same committed D1 selection under a new number from synthetic order history'
+    await competeFromHistory(first, second, b, original, expected)
     step = 'expiry while waiting for the case lock'
     let clock = expiry - 1
     const fresh = await proposal(5000, randomUUID())
@@ -239,4 +282,4 @@ try {
 } finally {
   sandbox.close()
 }
-console.log('PASS isolated PostgreSQL: 2 backends, 4 verified lock waits, 2 rollbacks, 1 recovered receipt, conflicts and unauthorized access blocked, expiry rechecked after insert, 0 new drafts visible, 1 unchanged draft. Sandbox removed.')
+console.log('PASS isolated PostgreSQL: 2 backends, 5 verified lock waits including a duplicate from synthetic history, 2 rollbacks, 1 recovered receipt, conflicts and unauthorized access blocked, expiry rechecked after insert, 0 new drafts visible, 1 unchanged draft. Sandbox removed.')
