@@ -1,7 +1,7 @@
 import type { CatalogOffer } from '../contracts/catalog'
 import type { Reservation } from '../contracts/operations'
 import type { ClientScope } from '../contracts/work'
-import { amount, id, isoDay } from './check'
+import { amount, id, isoDay, stableSnapshot } from './check'
 import { stockReview } from './stock'
 import { orderedMovements, packageFor, sameHolding, type Balance, type WarehouseMonth } from './warehouse'
 
@@ -13,22 +13,48 @@ type MovementTrace = Trace & Readonly<{transactionId:string;quantity:number}> & 
   | {kind:'return';dispatchId:string;restocked:boolean}
 )
 
-// A separate warehouse record is required. The item ID, free text and transaction
-// order of #9 contain no evidence that merchandise belongs to any particular lot.
+type Edition = Readonly<{approvalId:string;revision:number}>
+type LotFacts = Edition & Readonly<{
+  replaces:Edition|null
+  stockUpdatedAt:string
+  counts:readonly (Trace & {counted:number;reserved:number})[]
+  reservations:readonly (Trace & Reservation)[]
+  movements:readonly MovementTrace[]
+}>
+
+// The trusted reader supplies the current decision independently of the submitted
+// report. #9 alone has no lot assignments or link from a return to its dispatch.
 export type LotSource = Readonly<{
   scope:ClientScope
   balance:Balance
   movements:WarehouseMonth['movements']
-  report:Readonly<{
-    source:'synthetic';verified:boolean;fromFirstReceipt:boolean;stockUpdatedAt:string
-    counts:readonly (Trace & {counted:number;reserved:number})[]
-    reservations:readonly (Trace & Reservation)[]
-    movements:readonly MovementTrace[]
-  }> | null
+  report:(LotFacts & Readonly<{source:'synthetic';verified:boolean;fromFirstReceipt:boolean}>) | null
+  confirmed:(LotFacts & Readonly<{
+    source:'synthetic-decision';status:'approved'|'pending'|'revoked'
+  }>) | null
 }>
 
 function held(reason:'read'|'scope'|'unmatched'|'conflict'|'shortage'|'return'|'count'){
   return {status:'held',reason,available:null,consumed:null} as const
+}
+
+function checkDecision(report:LotFacts,confirmed:LotSource['confirmed']){
+  if(!confirmed || confirmed.source!=='synthetic-decision' || confirmed.status!=='approved' ||
+    !id(confirmed.approvalId) || !amount(confirmed.revision,1))return held('unmatched')
+  const {approvalId,revision,replaces}=confirmed
+  if(report.approvalId!==approvalId || report.revision!==revision || report.stockUpdatedAt!==confirmed.stockUpdatedAt ||
+    stableSnapshot(report.replaces)!==stableSnapshot(replaces) ||
+    (revision===1 ? replaces!==null : !replaces || !id(replaces.approvalId) ||
+      replaces.approvalId===approvalId || replaces.revision!==revision-1))return held('conflict')
+  // Evidence order may differ. Every receipt, dispatch, return and hold must
+  // still match its own decision, even when both lots retain identical totals.
+  for(const part of ['counts','reservations','movements'] as const){
+    const rows=confirmed[part]
+    if(!Array.isArray(rows) || rows.length!==report[part].length)return held('unmatched')
+    const byEvidence=new Map(rows.map(row=>[row.evidenceId,stableSnapshot(row)]))
+    if(byEvidence.size!==rows.length ||
+      report[part].some(row=>byEvidence.get(row.evidenceId)!==stableSnapshot(row)))return held('conflict')
+  }
 }
 
 // One authorized read per review, including the other lots of the SAME item.
@@ -116,7 +142,7 @@ export function reviewStockLot(buyer:ClientScope,offer:CatalogOffer,target:LotKe
     }
     if(transactions.size || dispatches.size || shipped.size)return held('conflict')
     let counted=0
-    // Compare the independent warehouse hold count as well as the item total.
+    // Compare the reported warehouse hold count as well as the item total.
     // Moving a live reservation between lots can leave the latter unchanged.
     for(const row of report.counts){
       const lot=lots.get(row.lotId)
@@ -128,6 +154,8 @@ export function reviewStockLot(buyer:ClientScope,offer:CatalogOffer,target:LotKe
     }
     const total=stockReview(buyer,balance.stock,balance.reservations,balance.dispatches,balance.counted)
     if(counted!==balance.counted || total.available===null)return held('count')
+    const issue=checkDecision(report,current.confirmed)
+    if(issue)return issue
     return {status:'reviewed',lotId:target.lotId,unit:target.unit,...selected,
       available:selected.onHand-selected.reserved,consumed:null} as const
   } catch {

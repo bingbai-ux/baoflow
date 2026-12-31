@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { buyer, carton, cupOffer } from './fixtures/standard-cup'
 import { bill, plan, statement, terms } from './fixtures/finance-warehouse'
-import { lotA, lotB, lotExample } from './fixtures/finance-lots'
+import { confirmedLots, lotA, lotB, lotExample } from './fixtures/finance-lots'
 import { reviewStockLot, type LotSource } from '../src/lib/finance/lots'
 import { stockReview } from '../src/lib/finance/stock'
 import { forecastReplenishment, reviewWarehouseBill } from '../src/lib/finance/warehouse'
@@ -92,8 +92,91 @@ test('確保中の依頼だけを別ロットへ移しても、全体の確保�
   expectHold(unknown,'unmatched')
 })
 
-test('全体で足りても指定ロットで確保数不足、途中欠品、実棚差異なら保留。利用可能0個と区別',()=>{
+function moveHold(){
   const current=lotExample()
+  current.report.reservations[0].lotId=lotB.lotId
+  current.report.counts[0].reserved=0
+  current.report.counts[1].reserved=20
+  return current
+}
+
+function revise(current:ReturnType<typeof lotExample>,approvalId:string){
+  const replaces={approvalId:current.report.approvalId,revision:current.report.revision}
+  return {...current,report:{...current.report,approvalId,revision:replaces.revision+1,replaces}}
+}
+
+test('同じ証拠番号のまま確保先と実棚の確保数を一緒に移しても保留',()=>{
+  expectHold(moveHold(),'conflict')
+})
+
+test('分納2回目とその返品を別ロットに付け替え、実棚の合計を合わせても保留',()=>{
+  const current=lotExample()
+  const {counts,reservations,movements}=current.report
+  reservations[3].lotId=movements[2].lotId=movements[4].lotId=lotB.lotId
+  counts[0].counted+=20
+  counts[1].counted-=20
+  expectHold(current,'conflict')
+})
+
+test('返品から元出庫と再入庫確認を消して通常入庫に変えても保留',()=>{
+  const current=lotExample()
+  const returned=current.report.movements[4]
+  Object.assign(returned,{kind:'receipt'})
+  Reflect.deleteProperty(returned,'dispatchId')
+  Reflect.deleteProperty(returned,'restocked')
+  expectHold(current,'conflict')
+  const relinked=lotExample()
+  Object.assign(relinked.report.movements[4],{dispatchId:'shipment-1'})
+  expectHold(relinked,'conflict')
+})
+
+test('各ロットとも20個を確保。依頼先を入れ替えただけでも両方保留',()=>{
+  const current=revise(lotExample(),'lots-both')
+  const {report,balance}=current
+  balance.stock.reserved_quantity=40
+  balance.reservations.push({...balance.reservations[0],requestId:'third'})
+  report.counts[1].reserved=20
+  report.reservations.push({...report.reservations[0],lotId:lotB.lotId,evidenceId:'hold-3',requestId:'third'})
+  current.confirmed=confirmedLots('both')
+  assert.deepEqual([review(current).available,review(current,lotB).available],[10,50])
+  report.reservations[0].lotId=lotB.lotId
+  report.reservations[4].lotId=lotA.lotId
+  expectHold(current,'conflict')
+  assert.equal(review(current,lotB).available,null)
+})
+
+test('確定記録の不足・保留・撤回・時点の違いを倉庫報告の数で補わない',()=>{
+  const current=lotExample()
+  const {confirmed}=current
+  expectHold({...current,confirmed:null},'unmatched')
+  for(const part of ['counts','reservations','movements'] as const){
+    expectHold({...current,confirmed:{...confirmed,[part]:confirmed[part].slice(1)}},'unmatched')
+  }
+  expectHold({...current,confirmed:{...confirmed,status:'revoked'}},'unmatched')
+  expectHold({...current,confirmed:{...confirmed,stockUpdatedAt:'2025-12-31T21:00:00Z'}},'conflict')
+  current.report.reservations[1].lotId=lotB.lotId
+  expectHold(current,'conflict')
+})
+
+test('確保先の訂正は承認と反映が揃った時だけ有効。旧版の再提出は保留',()=>{
+  const original=lotExample(),next=revise(moveHold(),'lots-move'),approved=confirmedLots('move')
+  expectHold(next,'conflict')
+  expectHold({...next,confirmed:{...approved,status:'pending'}},'unmatched')
+  expectHold({...next,confirmed:{...approved,replaces:null}},'conflict')
+  expectHold({...next,confirmed:{...approved,replaces:{approvalId:'lots-move',revision:1}}},'conflict')
+  expectHold({...next,confirmed:{...approved,replaces:{approvalId:'lots-one',revision:1}}},'conflict')
+  expectHold({...original,confirmed:approved},'conflict')
+  next.confirmed=approved
+  next.report.reservations.reverse()
+  const a=review(next),b=review(next,lotB)
+  assert.deepEqual([a.available,b.available,a.consumed,b.consumed],[30,50,null,null])
+  expectHold({...next,report:revise(original,'lots-move').report},'conflict')
+  expectHold({...next,report:{...next.report,revision:1}},'conflict')
+})
+
+test('全体で足りても指定ロットで確保数不足、途中欠品、実棚差異なら保留。利用可能0個と区別',()=>{
+  const current=revise(lotExample(),'lots-full')
+  current.confirmed=confirmedLots('full')
   for(const quantity of [30,31]){
     current.balance.stock.reserved_quantity=quantity
     current.balance.reservations[0].quantity=quantity

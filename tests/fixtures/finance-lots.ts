@@ -8,6 +8,36 @@ const {clientId,itemId,unit}=balance.holding
 const request={clientId,itemId,unit}
 const checkedAt='2025-12-31T22:00:00Z'
 
+// Fixed synthetic decisions. They never accept a warehouse report as input.
+export function confirmedLots(scenario:'one'|'two'|'move'|'both'|'full'):NonNullable<LotSource['confirmed']>{
+  const split=scenario!=='one',corrected=scenario!=='one' && scenario!=='two'
+  const moved=scenario==='move',both=scenario==='both',held=scenario==='full'?30:20
+  return {
+    source:'synthetic-decision',status:'approved',stockUpdatedAt:checkedAt,
+    approvalId:'lots-'+scenario,revision:corrected?2:1,
+    replaces:corrected?{approvalId:'lots-two',revision:1}:null,
+    counts:[
+      {...lotA,evidenceId:'count-A',counted:split?30:90,reserved:moved?0:held},
+      ...(split?[{...lotB,evidenceId:'count-B',counted:70,reserved:moved || both?20:0}]:[]),
+    ],
+    reservations:[
+      {...(moved?lotB:lotA),evidenceId:'hold',requestId:'next',state:'held',quantity:held},
+      {...lotA,evidenceId:'release',requestId:'cancel',state:'released',quantity:80},
+      {...lotA,evidenceId:'first-ship',requestId:'first',state:'shipped',quantity:80},
+      {...lotA,evidenceId:'second-ship',requestId:'second',state:'shipped',quantity:30},
+      ...(both?[{...lotB,evidenceId:'hold-3',requestId:'third',state:'held' as const,quantity:20}]:[]),
+    ],
+    movements:[
+      {...lotA,evidenceId:'in',transactionId:'arrival',kind:'receipt',quantity:split?130:200},
+      ...(split?[{...lotB,evidenceId:'in-B',transactionId:'arrival-B',kind:'receipt' as const,quantity:70}]:[]),
+      {...lotA,evidenceId:'out-1',transactionId:'shipment-1',kind:'dispatch',requestId:'first',quantity:80},
+      {...lotA,evidenceId:'out-2',transactionId:'shipment-2',kind:'dispatch',requestId:'second',quantity:30},
+      ...(split?[{...lotA,evidenceId:'back',transactionId:'restocked',kind:'return' as const,quantity:10,
+        dispatchId:'shipment-2',restocked:true}]:[]),
+    ],
+  }
+}
+
 // Separate synthetic reads. No lot ID is fabricated on the #9 transactions.
 export function lotExample(mode:'one'|'two'='two'){
   const split=mode==='two'
@@ -20,7 +50,7 @@ export function lotExample(mode:'one'|'two'='two'){
   ] : [receipt,first,second]
   const counted=split?100:90
   return {
-    scope:buyer,movements,
+    scope:buyer,movements,confirmed:confirmedLots(mode),
     balance:{...balance,counted,stock:{...balance.stock,updated_at:checkedAt,quantity_on_hand:counted,
       cartons_on_hand:split?null:2,cartons_verified:!split},
       reservations:[
@@ -32,6 +62,7 @@ export function lotExample(mode:'one'|'two'='two'){
       dispatches:[{...first,clientId,requestId:'first'},{...second,clientId,requestId:'second'}]},
     report:{
       source:'synthetic',verified:true,fromFirstReceipt:true,stockUpdatedAt:checkedAt,
+      approvalId:'lots-'+mode,revision:1,replaces:null,
       counts:[{...lotA,evidenceId:'count-A',counted:split?30:90,reserved:20},
         ...(split?[{...lotB,evidenceId:'count-B',counted:70,reserved:0}]:[])],
       reservations:[
