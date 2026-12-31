@@ -1,0 +1,281 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { pathToFileURL } from 'node:url'
+import { join } from 'node:path'
+import { PGlite } from '@electric-sql/pglite'
+import { chromium, type BrowserContext, type Page } from '@playwright/test'
+import type { CheckoutIntent } from '../../src/lib/contracts/operations'
+import type { Confirmation } from '../../src/lib/commerce/draft'
+import { caseReceiver, prepareCase } from '../fixtures/commerce-db'
+import { previewHtml } from './preview'
+
+// Route interception provides a stable local storage origin. We never bind a port,
+// load .env or allow a browser request through to the network.
+const here = 'http://127.0.0.1:31906/'
+async function scenario(width: number, run: (context: BrowserContext) => Promise<void>, localFile?: string) {
+  const html = await previewHtml('commerce')
+  const browser = await chromium.launch({channel:'chrome',headless:true,args:[
+    '--disable-background-networking','--disable-component-update','--host-resolver-rules=MAP * ~NOTFOUND',
+  ]})
+  const failures: string[] = []
+  try {
+    const context = await browser.newContext({viewport:{width,height:width<600 ? 844 : 900},serviceWorkers:'block'})
+    context.on('page', p => {
+      p.setDefaultTimeout(7500)
+      p.on('pageerror', error => failures.push(error.message))
+      p.on('console', log => { if (log.type() === 'error') failures.push(log.text().slice(0,120)) })
+    })
+    await context.route('**/*',route => {
+      const r = route.request()
+      if (localFile && r.url() === localFile && r.isNavigationRequest()) return route.continue()
+      if (r.url() === here && r.isNavigationRequest() && r.method() === 'GET')
+        return route.fulfill({contentType:'text/html; charset=utf-8',body:html})
+      failures.push('outbound ' + r.resourceType())
+      return route.abort()
+    })
+    await run(context)
+    assert.deepEqual(failures,[])
+  } finally { await browser.close() }
+}
+
+const button = (page: Page, name:string) => page.getByRole('button',{name,exact:true})
+const key = (page: Page, name:string) => button(page,name).press('Enter')
+const heading = (page: Page, name:string) => page.getByRole('heading',{name,exact:true}).waitFor()
+const goods = (page: Page) => page.getByRole('combobox',{name:'商品・デザイン'})
+const price = (page: Page) => page.getByText('支払い見込み',{exact:true}).locator('..').innerText()
+async function open(context: BrowserContext, title: string) {
+  const page = await context.newPage()
+  await page.goto(here)
+  await heading(page,title)
+  return page
+}
+async function inspect(page: Page, name: string) {
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1))
+  assert.equal(await page.locator('.ux-primary:visible').count(),1)
+  const dir=process.env.BAO_PREVIEW_OUTPUT
+  if (!dir) return
+  await mkdir(dir,{recursive:true})
+  await page.screenshot({path:join(dir,`commerce-${page.viewportSize()!.width}-${name}.png`),fullPage:true})
+}
+async function add(page: Page, index: number) {
+  await goods(page).selectOption(String(index))
+  await page.getByRole('button',{name:/^100個/}).press('Enter')
+  await key(page,'カートに入れる')
+  await heading(page,'カート')
+}
+
+// Only within the browser test, model a stale revision, corruption or a sibling tab.
+async function browserCart(page: Page, action: 'inspect' | 'stale' | 'foreign') {
+  return page.evaluate(async operation => {
+    const db = await new Promise<IDBDatabase>((resolve,reject) => {
+      const open = indexedDB.open('bao-commerce-exercise-v1',1)
+      open.onsuccess = () => resolve(open.result)
+      open.onerror = () => reject(open.error)
+    })
+    const tx = db.transaction('carts', 'readwrite')
+    const store = tx.objectStore('carts')
+    const result = await new Promise<string>((resolve,reject) => {
+      const cursor = store.openCursor()
+      let result: string
+      cursor.onsuccess = () => {
+        const row = cursor.result!
+        const data = row.value
+        result = JSON.stringify(data)
+        if (operation === 'inspect') return
+        if (operation === 'stale') data.lines[0].selection.priceRevision = 'outdated'
+        if (operation === 'foreign') data.lines[0].selection.design.clientId = 'other'
+        row.update(data)
+      }
+      tx.oncomplete = () => resolve(result)
+      tx.onabort = () => reject(tx.error)
+    })
+    db.close()
+    return result
+  }, action)
+}
+
+for (const width of [320,1280]) test(`resume exact basket across a closed page, detect a concurrent change, ${width}px`, async () => {
+  await scenario(width, async context => {
+    const page = await open(context,'紙カップ 350ml')
+    await page.getByRole('textbox',{name:/全拠点/}).fill('1234.5')
+    await inspect(page,'start')
+    await add(page,0)
+    for (const index of [1,2,3]) {
+      await key(page,'商品・数量を追加')
+      await goods(page).focus()
+      await goods(page).selectOption(String(index))
+      assert.equal(await goods(page).evaluate(e => e === document.activeElement), true)
+      const value = await page.getByRole('textbox',{name:/全拠点/}).inputValue()
+      assert.equal(value,index === 3 ? '' : '1234.5')
+      await add(page,index)
+      if (index === 1) {
+        assert.match(await price(page),/¥5,574/)
+        assert.match(await page.locator('.co-tax').innerText(),/1円の差[\s\S]*¥5,574[\s\S]*¥508[\s\S]*¥5,573[\s\S]*¥507[\s\S]*請求前に金額を再確認/)
+        await key(page,'注文内容を確認')
+        await heading(page,'注文内容の確認')
+        await inspect(page,'tax-comparison')
+        assert.match(await page.locator('.co-tax').innerText(),/1円の差/)
+        await key(page,'カートに戻る')
+      }
+    }
+    assert.equal(await page.locator('.co-item').count(),4)
+    assert.match(await price(page),/¥11,074/)
+    await page.getByRole('combobox',{ name:'支払い方法' }).selectOption('card')
+    await page.locator('[aria-busy=false]').first().waitFor()
+    const data = await browserCart(page,'inspect')
+    assert.doesNotMatch(data,/1234\.5|gross|amount|approval|usage|factoryId|file_name|unitJpy|netJpy|capacity/i)
+    assert.equal(JSON.parse(data).lines.length,4)
+    await page.close()
+    const restored = await open(context,'カート')
+    await inspect(restored,'resumed')
+    assert.match(await price(restored),/¥11,074/)
+    assert.equal(await restored.getByRole('combobox',{name:'支払い方法'}).inputValue(),'card')
+    assert.deepEqual(await restored.locator('.co-item h2').allTextContents(),
+      ['紙カップ 350ml','紙カップ 350ml','紙カップ 350ml 両面PE','紙カップ 240ml'])
+    assert.match(await restored.locator('.co-item').nth(1).innerText(),/デザイン D2/)
+    await restored.locator('.co-pack summary').nth(3).press('Enter')
+    assert.match(await restored.locator('.co-item').nth(3).innerText(),/200個入り/)
+    const sibling = await open(context,'カート')
+    await restored.getByRole('button',{name:'数量変更'}).nth(3).press('Enter')
+    assert.equal(await goods(restored).inputValue(),'3')
+    await restored.getByRole('button',{name:/^5,000個/}).press('Enter')
+    await key(restored,'変更を反映')
+    await heading(restored,'カート')
+    assert.match(await price(restored),/¥118,654/)
+    await sibling.getByRole('button',{name:'削除'}).first().press('Enter')
+    await sibling.getByRole('alert').filter({hasText:'別の画面'}).waitFor()
+    await inspect(sibling,'conflict')
+    await key(sibling,'最新のカートを読み直す')
+    await heading(sibling,'カート')
+    assert.match(await price(sibling),/¥118,654/)
+    await key(sibling,'注文内容を確認')
+    await inspect(sibling,'multi-review')
+    assert.equal(await sibling.getByRole('combobox').count(),0)
+    assert.equal(await sibling.locator('.co-item').count(),4)
+    await key(sibling,'カートに戻る')
+    await sibling.getByRole('combobox',{name:'支払い方法'}).selectOption('split')
+    await button(sibling,'見積条件を確認').waitFor()
+    await key(sibling,'見積条件を確認')
+    await heading(sibling,'見積依頼の下書き')
+    assert.match(await sibling.locator('.co-end').innerText(),/240ml · D1 · 5,000個/)
+    assert.equal(await button(sibling,'確認を完了').count(),0)
+  })
+})
+
+test('reselect outdated lines and block corrupt ownership without overwriting the cart', async () => {
+  await scenario(390, async context => {
+    const page = await open(context,'紙カップ 350ml')
+    await add(page,0)
+    await browserCart(page,'stale')
+    await page.reload()
+    await button(page,'選び直す').waitFor()
+    assert.equal(await button(page,'注文内容を確認').count(),0)
+    await key(page,'選び直す')
+    await key(page,'変更を反映')
+    await heading(page,'カート')
+    assert.match(await price(page),/¥2,787/)
+    await browserCart(page,'foreign')
+    await page.reload()
+    await page.getByRole('alert').filter({hasText:'保存したカート'}).waitFor()
+    assert.equal(await page.locator('.co-item').count(),0)
+    assert.match(await browserCart(page,'inspect'),/other/)
+  })
+})
+
+test('after database commit and a lost reply, restore the same receipt without a second submission', async () => {
+  await scenario(390, async context => {
+    const db = new PGlite()
+    try {
+      await prepareCase(db)
+      const server = caseReceiver(db)
+      let submissions = 0, checks = 0
+      await context.exposeFunction('submitExercise', async (intent:CheckoutIntent, confirmation:Confirmation) => {
+        submissions++
+        const r = await server.accept(intent,confirmation)
+        assert.equal(r.state,'review')
+        throw Error('simulated lost response')
+      })
+      await context.exposeFunction('readExercise', async (requestId:string) => {
+        const r = await server.status(requestId)
+        checks++
+        return checks === 1 ? null : r
+      })
+      await context.addInitScript(`window.commerceFixture = { accept:window.submitExercise, status:window.readExercise }`)
+      const page = await open(context,'紙カップ 350ml')
+      await add(page,0)
+      await key(page,'注文内容を確認')
+      await key(page,'確認を完了')
+      await heading(page,'下書きの受付を確認中です')
+      await page.close()
+      const replay = await open(context,'下書きの受付を確認中です')
+      await inspect(replay,'pending')
+      await key(replay,'受付記録を確認')
+      await replay.getByText(/一致する受付記録がありません/).waitFor()
+      assert.equal(await button(replay,'確認を完了').count(),0)
+      await key(replay,'受付記録を確認')
+      await heading(replay,'注文内容を確認しました')
+      await replay.getByText('演習用の案件に下書きを保存しました。').waitFor()
+      assert.equal(submissions,1)
+      assert.equal(checks,2)
+      const {rows} = await db.query<{draft:{lines:{quantity:number}[]}}>('select draft from exercise_review')
+      assert.equal(rows.length,1)
+      assert.equal(rows[0].draft.lines[0].quantity,100)
+      await replay.reload()
+      await heading(replay,'紙カップ 350ml')
+      await add(replay,0)
+      await key(replay,'注文内容を確認')
+      await key(replay,'確認を完了')
+      await replay.getByRole('alert').filter({hasText:'この内容は確認済みです'}).waitFor()
+      assert.equal(submissions,1)
+    } finally { await db.close() }
+  })
+})
+
+test('standalone file restores only sample choices after closing the page and never saves usage or images', async () => {
+  const folder = await mkdtemp(join(tmpdir(),'bao-commerce-local-'))
+  const file = join(folder,'commerce.html')
+  const url = pathToFileURL(file).href
+  try {
+    await writeFile(file, await previewHtml('commerce'))
+    await scenario(390,async context => {
+      const page = await context.newPage()
+      await page.goto(url)
+      await heading(page,'紙カップ 350ml')
+      await page.getByRole('textbox',{name:/全拠点/}).fill('789.125')
+      await add(page,1)
+      await page.getByText('この端末にカートを保存しました。').waitFor()
+      await page.close()
+      const restored = await context.newPage()
+      await restored.goto(url)
+      await heading(restored,'カート')
+      assert.match(await restored.locator('.co-item').innerText(),/デザイン D2/)
+      assert.doesNotMatch(await browserCart(restored,'inspect'), /789\.125|blob:|data:|image|gross|amount|usage|factoryId|file_name|unitJpy|netJpy/i)
+      await key(restored,'数量変更')
+      assert.equal(await restored.getByRole('textbox',{name:/全拠点/}).inputValue(),'')
+    },url)
+  } finally { await rm(folder,{recursive:true,force:true}) }
+})
+
+test('storage denial blocks the cart and an unrecognized response cannot clear the pending request', async () => {
+  await scenario(390, async context => {
+    const failed = await context.newPage()
+    await failed.addInitScript(`Object.defineProperty(window,'indexedDB',{value:undefined})`)
+    await failed.goto(here)
+    await failed.getByRole('alert').filter({hasText:'カートを保存できません'}).waitFor()
+    assert.equal(await button(failed,'カートに入れる').count(),0)
+    await failed.close()
+    const page = await context.newPage()
+    await page.addInitScript(`window.commerceFixture = { accept:async () => ({state:'unknown'}), status:async () => null }`)
+    await page.goto(here)
+    await heading(page,'紙カップ 350ml')
+    await add(page,0)
+    await key(page,'注文内容を確認')
+    await key(page,'確認を完了')
+    await heading(page,'下書きの受付を確認中です')
+    await page.reload()
+    await heading(page,'下書きの受付を確認中です')
+    assert.equal(await button(page,'確認を完了').count(),0)
+  })
+})

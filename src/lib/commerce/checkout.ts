@@ -2,17 +2,20 @@ import { reviewTier, sameProduct, type CatalogOffer, type DesignRef } from '../c
 import type { CheckoutIntent, Delivery, LineSelection } from '../contracts/operations'
 import type { ClientScope } from '../contracts/work'
 import { validQuantity } from '../process/offer-format'
+import { invoiceDraftTotals } from '../process/invoice-format'
 import { amount, cartonTotals, deliveryEstimate, sum, type Jpy, type Rates, type StoragePlan } from './forecast'
 
 export type Payment = 'transfer' | 'card' | 'split'
 export type Comparison = Readonly<{ planId: string | null; payment: Payment }>
 export type Financing = Readonly<{
   clientId: string; reference: string; expiresAt: string; selections: readonly LineSelection[]
-  principal: number; fee: Jpy; instalments: readonly number[]
+  principal: number; fee: Jpy; instalments: readonly number[]; dueDates?: readonly string[]
 }>
 export type Shop = Readonly<{
   scope: ClientScope; nowMs: number; offer: CatalogOffer; design: DesignRef | null
   addressId: string; rates: Rates; plans: readonly StoragePlan[]; financing: Financing | null
+  // Separate from delivery tax. Supplied by Operations, not inferred from the quote.
+  invoiceTaxPercent?: number | null
 }>
 const quote = (reason: string, changeDelivery = false) => ({ state: 'quote', reason, changeDelivery } as const)
 
@@ -70,7 +73,7 @@ export function selectLine(shop: Shop, quantity: number, planId: string | null) 
   const selection = copyLine({ sku: product.sku, specRevision: product.specRevision, unit: product.unit,
     packingRevision: packing.packingRevision, priceRevision: price.priceRevision, design, quantity, delivery })
   const { quoteId, unitJpy, netJpy, grossJpy } = row.tier
-  const stamp = JSON.stringify([lineKey(selection), product.catalogId, product.material, product.specification,
+  const stamp = stableStamp([lineKey(selection), product.catalogId, product.name, product.material, product.specification,
     product.basis.reference, packing.basis.reference, price.basis.reference,
     packing.outerMm, packing.unitsPerCarton, packing.grossGrams, price.expiresAt,
     quoteId, unitJpy, netJpy, grossJpy, fees, rates.taxPercent])
@@ -79,7 +82,39 @@ export function selectLine(shop: Shop, quantity: number, planId: string | null) 
 
 export type CartLine = Extract<ReturnType<typeof selectLine>, { state: 'line' }>
 
-export function putLine(cart: readonly CartLine[], line: CartLine, editing?: number) {
+export type CartEntry = Pick<CartLine, 'selection' | 'stamp'>
+
+// Object key order can change after a round trip through JSONB. Array order is meaningful.
+function stableStamp(fields: unknown[]) {
+  return JSON.stringify(fields, (_, value) => value && typeof value === 'object' && !Array.isArray(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value)
+}
+
+export function sameBuyer(a: ClientScope, b: ClientScope) {
+  return a.role === 'client' && b.role === 'client' && !!a.actorId?.trim() && !!a.clientId?.trim() &&
+    a.actorId === b.actorId && a.clientId === b.clientId
+}
+
+// Only one current projection may resolve this SKU, specification and artwork.
+// Packing, delivery, rights and price revisions are checked again by reselect().
+export function shopFor(root: Shop, selection: LineSelection, choices: readonly Shop[]) {
+  const found = choices.filter(s => sameBuyer(root.scope, s.scope) && root.nowMs === s.nowMs &&
+    sameProduct(s.offer.product, selection) && s.design?.id === selection.design?.id &&
+    s.design?.revision === selection.design?.revision && s.addressId === selection.delivery.addressId)
+  return found.length === 1 ? found[0] : null
+}
+
+export function reselect(root: Shop, selection: LineSelection, choices: readonly Shop[]) {
+  const shop = shopFor(root, selection, choices)
+  if (!shop) return quote('商品・デザイン・納品先を選び直してください')
+  const { delivery, quantity } = selection
+  const current = selectLine(shop, quantity, delivery.kind === 'store' ? delivery.planId : null)
+  if (current.state === 'quote') return current
+  if (lineKey(current.selection) !== lineKey(selection)) return quote('仕様・価格・受け取り条件を確認してください')
+  return { ...current, shop }
+}
+
+export function putLine<T extends CartEntry>(cart: readonly T[], line: CartLine, editing?: number) {
   if (editing !== undefined && !cart[editing]) return quote('カートを開き直してください')
   if (cart.some((other, i) => i !== editing && lineKey(other.selection) === lineKey(line.selection)))
     return quote('同じ内容がすでにカートにあります')
@@ -87,8 +122,18 @@ export function putLine(cart: readonly CartLine[], line: CartLine, editing?: num
     cart.map((other, i) => i === editing ? line : other) } as const
 }
 
-function selectionKey(lines: readonly LineSelection[]) {
+export function selectionKey(lines: readonly LineSelection[]) {
   return JSON.stringify(lines.map(lineKey).sort())
+}
+
+function validSchedule(f: Financing, now: number) {
+  // The exercise uses the last instant of the stated Japanese calendar day.
+  const dates = f.dueDates
+  return !!dates && dates.length === f.instalments.length && dates.every((date, i) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return false
+    const ms = Date.parse(date + 'T23:59:59.999+09:00')
+    return ms > now && new Date(ms).toISOString().slice(0,10) === date && (!i || date > dates[i-1])
+  })
 }
 
 function customerFee(shop: Shop, selections: readonly LineSelection[], principal: Jpy, payment: Payment): Jpy {
@@ -99,23 +144,27 @@ function customerFee(shop: Shop, selections: readonly LineSelection[], principal
       !/(Z|[+-]\d\d:\d\d)$/.test(f.expiresAt) || !(Date.parse(f.expiresAt) > shop.nowMs) ||
       !validQuantity(principal) || f.principal !== principal || !amount(f.fee) ||
       selectionKey(f.selections) !== selectionKey(selections) ||
-      f.instalments.length < 2 || !f.instalments.every(validQuantity) ||
+      f.instalments.length < 2 || !f.instalments.every(validQuantity) || !validSchedule(f, shop.nowMs) ||
       sum(...f.instalments) !== sum(principal, f.fee)) return null
   return f.fee
 }
 
-export function reviewCart(shop: Shop, cart: readonly CartLine[], payment: Payment) {
+export function reviewCart(shop: Shop, cart: readonly CartEntry[], payment: Payment, choices: readonly Shop[] = [shop]) {
   if (!cart.length) return quote('数量を選んでカートに入れてください')
   const lines: CartLine[] = []
+  const sources: Shop[] = []
+  const seen = new Set<string>()
   for (const saved of cart) {
-    const { delivery, quantity } = saved.selection
-    const current = selectLine(shop, quantity, delivery.kind === 'store' ? delivery.planId : null)
+    const current = reselect(shop, saved.selection, choices)
     if (current.state === 'quote') return current
-    if (current.stamp !== saved.stamp || lineKey(current.selection) !== lineKey(saved.selection))
+    if (current.stamp !== saved.stamp)
       return quote('仕様・デザイン・価格・受け取り条件が変わりました。数量と条件を選び直してください')
-    if (lines.some(line => lineKey(line.selection) === lineKey(current.selection)))
-      return quote('同じ内容が重複しています')
-    lines.push(current)
+    const key = lineKey(current.selection)
+    if (seen.has(key)) return quote('同じ内容が重複しています')
+    seen.add(key)
+    const { shop: source, ...line } = current
+    sources.push(source)
+    lines.push(line)
   }
   const selections = lines.map(l => l.selection)
   const goods = sum(...lines.map(l => l.grossJpy))
@@ -123,15 +172,27 @@ export function reviewCart(shop: Shop, cart: readonly CartLine[], payment: Payme
   const services = sum(...lines.map(l => l.fees.gross))
   const serviceTax = sum(...lines.map(l => l.fees.tax))
   const principal = sum(goods, services)
-  const fee = customerFee(shop, selections, principal, payment)
+  // Preserve the quoted gross amounts. Compare the goods-only combined tax
+  // against the existing invoice preview without establishing an invoice.
+  const rate = shop.invoiceTaxPercent
+  const invoice = rate != null && sources.every(s => s.invoiceTaxPercent === rate)
+    ? invoiceDraftTotals(lines.map(({selection, unitJpy, netJpy}, i) => ({
+      name:sources[i].offer.product.name, quantity:selection.quantity, quantityUnit:selection.unit, unitJpy, netJpy,
+    })), rate) : null
+  const comparison = invoice && amount(invoice.total) && goods != null
+    ? { ...invoice, rate, difference: invoice.total - goods } : null
+  const unavailable = lines.length > 1 && !comparison
+  const fee = payment === 'split' && (unavailable || comparison?.difference)
+    ? null : customerFee(shop, selections, principal, payment)
   const total = sum(principal, fee)
   const reason = principal == null ? '納品・保管費を含む合計の確認が必要です' :
+    unavailable ? '請求前に商品に適用する税率を確認してください' :
     fee == null ? '金融会社の分割条件を確認してください' :
     total == null ? '合計金額の確認が必要です' : null
   // The payment choice binds the local review only. It is not part of CheckoutIntent.
-  const stamp = JSON.stringify([shop.scope.clientId, shop.scope.actorId, lines.map(l => l.stamp).sort(),
-    payment, fee, payment === 'split' && [shop.financing?.reference, shop.financing?.expiresAt, shop.financing?.instalments], total])
-  return { state: 'summary', lines, selections, goods, goodsTax, services, serviceTax, principal,
+  const stamp = JSON.stringify([shop.scope.clientId, shop.scope.actorId, lines.map(l => l.stamp).sort(), comparison,
+    payment, fee, payment === 'split' && [shop.financing?.reference, shop.financing?.expiresAt, shop.financing?.instalments, shop.financing?.dueDates], total])
+  return { state: 'summary', lines, sources, selections, goods, goodsTax, comparison, services, serviceTax, principal,
     payment, fee, total, reason, stamp } as const
 }
 
@@ -142,30 +203,40 @@ export function compareTier(shop: Shop, quantity: number, { planId, payment }: C
   const line = selectLine(shop, quantity, planId)
   if (line.state === 'quote') return {
     totals: cartonTotals(shop.offer.product, shop.offer.packing, quantity),
-    storage: null, fee: null, total: null, changeDelivery: line.changeDelivery,
+    storage: null, fee: null, total: null, tax: null, shipping: null, changeDelivery: line.changeDelivery,
   }
   const review = reviewCart(shop, [line], payment)
   return {
-    totals: line.totals, storage: line.fees.storage, changeDelivery: false,
+    totals: line.totals, storage: line.fees.storage, changeDelivery: false, shipping: line.fees.shipping,
+    tax: review.state === 'summary' ? sum(review.goodsTax, review.serviceTax) : null,
     fee: review.state === 'summary' ? review.fee : null, total: review.state === 'summary' ? review.total : null,
   }
 }
 
-// Session-local exercise. No network, persisted cart, order, reservation, or payment.
-// A changed review needs a new request, and an identical confirmed selection cannot be re-submitted.
+// These are proposed lines only. A separate trusted recipient reloads the comparison and case.
+export function confirmCheckout(shop: Shop, cart: readonly CartEntry[], payment: Payment, reviewed: string,
+  requestId: string, choices: readonly Shop[] = [shop]) {
+  const fresh = reviewCart(shop, cart, payment, choices)
+  if (fresh.state === 'quote') return fresh
+  if (fresh.reason) return quote(fresh.reason)
+  if (!reviewed || reviewed !== fresh.stamp) return quote('条件を変更したため、もう一度確認してください')
+  if (!requestId.trim()) return quote('受付番号が必要です')
+  const intent: CheckoutIntent = { clientId: shop.scope.clientId, requestId, dealId: null, lines: fresh.selections }
+  return { state: 'review', intent } as const
+}
+
+// Kept for the in-memory exercise. It is not the recipient's deduplication boundary.
 export function reviewSession() {
   const requests = new Set<string>()
   const accepted = new Set<string>()
-  return (shop: Shop, cart: readonly CartLine[], payment: Payment, reviewed: string, requestId: string) => {
-    const fresh = reviewCart(shop, cart, payment)
-    if (fresh.state === 'quote') return fresh
-    if (fresh.reason) return quote(fresh.reason)
-    if (!reviewed || reviewed !== fresh.stamp) return quote('条件を変更したため、もう一度確認してください')
-    const key = JSON.stringify([shop.scope.clientId, selectionKey(fresh.selections)])
-    if (!requestId.trim() || requests.has(requestId) || accepted.has(key)) return quote('この内容は確認済みです')
+  return (shop: Shop, cart: readonly CartEntry[], payment: Payment, reviewed: string, requestId: string,
+    choices: readonly Shop[] = [shop]) => {
+    const checked = confirmCheckout(shop, cart, payment, reviewed, requestId, choices)
+    if (checked.state === 'quote') return checked
+    const key = JSON.stringify([shop.scope.clientId, selectionKey(checked.intent.lines)])
+    if (requests.has(requestId) || accepted.has(key)) return quote('この内容は確認済みです')
     requests.add(requestId)
     accepted.add(key)
-    const intent: CheckoutIntent = { clientId: shop.scope.clientId, requestId, dealId: null, lines: fresh.selections }
-    return { state: 'review', intent } as const
+    return checked
   }
 }

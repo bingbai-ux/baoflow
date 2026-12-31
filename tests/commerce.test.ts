@@ -12,7 +12,7 @@ const rates = { direct: 0, inbound: 300, cartonMonth: 60, perDispatch: 300, perC
 const split = { planId: 'three', planRevision: 'R1', months: 3, dispatch: 'monthly' } as const
 const last = { ...split, planId: 'late', dispatch: 'last' } as const
 const shop: Shop = { scope: buyer, nowMs: Date.parse(exerciseNow), offer: cupOffer, design,
-  rates, plans: [split,last], financing: null, addressId: 'destination' }
+  rates, plans: [split,last], financing: null, addressId: 'destination', invoiceTaxPercent:order100.invoice.tax_rate }
 
 function line(quantity = 100, plan: string | null = null, from = shop) {
   const value = selectLine(from, quantity, plan)
@@ -146,7 +146,8 @@ test('the identity includes all revisions and receiving terms, duplicate adds an
 test('lender schedule requires a matching selection, customer, amount, date and sum of instalments', () => {
   const item = line()
   const f = { clientId:buyer.clientId,reference:'funding',expiresAt:priceBook.expiresAt,
-    selections:[item.selection],principal:2787,fee:60,instalments:[949,949,949] }
+    selections:[item.selection],principal:2787,fee:60,instalments:[949,949,949],
+    dueDates:['2027-01-25','2027-02-25','2027-03-25'] }
   const via = { ...shop,financing:f }
   assert.equal(summary([item],via,'split').total,2847)
   const extended={...via,financing:{...f,expiresAt:'2027-03-01T00:00:00Z'}}
@@ -155,7 +156,9 @@ test('lender schedule requires a matching selection, customer, amount, date and 
   assert.equal(summary([line(5000)],via,'split').total,null)
   assert.equal(summary([item],shop,'split').fee,null)
   for (const update of [{fee:null},{fee:0},{principal:100},{instalments:[949,949,948]},{clientId:'other'},
-    {selections:[line(100,last.planId).selection]},{expiresAt:exerciseNow},{expiresAt:'unknown'},{reference:''}]) {
+    {selections:[line(100,last.planId).selection]},{expiresAt:exerciseNow},{expiresAt:'unknown'},{reference:''},
+    {dueDates:undefined},{dueDates:[]},{dueDates:['2027-01-25','2027-02-30','2027-03-25']},
+    {dueDates:['2027-01-01','2027-02-25','2027-03-25']},{dueDates:['2027-01-25','2027-01-25','2027-03-25']}]) {
     const bad = { ...via,financing:{ ...f,...update } }
     const s = summary([item],bad,'split')
     assert.equal(s.fee,null)
@@ -203,7 +206,8 @@ test('compare every tier in isolation with the same packing, storage, tax and de
 test('standalone lender schedule never covers a cart with other items', () => {
   const single = line()
   const source = { ...shop,financing:{ clientId:buyer.clientId,reference:'demo',expiresAt:priceBook.expiresAt,
-    selections:[single.selection],principal:2787,fee:60,instalments:[949,949,949] } }
+    selections:[single.selection],principal:2787,fee:60,instalments:[949,949,949],
+    dueDates:['2027-01-25','2027-02-25','2027-03-25'] } }
   const terms = { planId:null,payment:'split' } as const
   const entry = compareTier(source,100,terms)
   assert.equal(entry.total,2847)

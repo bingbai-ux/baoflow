@@ -1,9 +1,12 @@
 'use client'
 
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ArrowLeft, ArrowRight, Check, ChevronRight, Plus, ShoppingCart } from 'lucide-react'
 import type { CheckoutIntent } from '../../lib/contracts/operations'
-import { designIssue, putLine, reviewCart, reviewSession, selectLine, type CartLine, type Comparison, type Payment, type Shop } from '../../lib/commerce/checkout'
+import { confirmCheckout, designIssue, putLine, reviewCart, sameBuyer, selectLine, selectionKey, shopFor,
+  type Comparison, type Payment, type Shop } from '../../lib/commerce/checkout'
+import { emptyBasket, readBasket, saveBasket, storageMessage, type Basket } from '../../lib/commerce/cart-store'
+import { reviewFingerprint, type DraftClient } from '../../lib/commerce/draft'
 import { CartItem, Costs } from './cart'
 import { choices, number, planLabel, Quantity, type ForecastDraft } from './quantity'
 import './checkout.css'
@@ -18,40 +21,82 @@ function requestId() {
   return Array.from(bytes, (n,i) => ([4,6,8,10].includes(i) ? '-' : '') + n.toString(16).padStart(2, '0')).join('')
 }
 
-type Props = { shop: Shop; onReview?: (intent: CheckoutIntent) => void | Promise<void> }
+type Props = {
+  shop: Shop; choices?: readonly Shop[]; resume?: boolean
+  onReview?: (intent: CheckoutIntent) => void | Promise<void>
+  draftClient?: DraftClient
+}
 export function Checkout(props: Props) {
-  const {role,clientId,actorId} = props.shop.scope
-  if (role !== 'client' || !clientId?.trim() || !actorId?.trim())
+  const { shop, choices = [shop], onReview, draftClient, resume } = props
+  if (!sameBuyer(shop.scope, shop.scope) || !choices.includes(shop) || draftClient && (!resume || onReview) ||
+      choices.some(s => !sameBuyer(shop.scope, s.scope) || s.nowMs !== shop.nowMs ||
+        s.offer.price && s.offer.price.clientId !== shop.scope.clientId ||
+        s.design && s.design.clientId !== shop.scope.clientId))
     return <p className="co-warning" role="alert">購入前に取引先と担当者を確認してください。</p>
-  return <Session key={JSON.stringify([clientId,actorId])} {...props} />
+  return <Session key={JSON.stringify([shop.scope.clientId, shop.scope.actorId, !!resume])} {...props} choices={choices} />
 }
 
-function Session({ shop, onReview }: Props) {
+const blankForecast: ForecastDraft = { usage: { text: '', period: 'day' }, period: 'day', months: 3 }
+function Session({ shop: root, choices: catalog, resume, onReview, draftClient }: Props & { choices: readonly Shop[] }) {
   const [step, setStep] = useState<Step>('product')
+  const [selected, setSelected] = useState<Shop>()
+  const shop = selected ?? root
+  const [basket, setBasket] = useState<Basket>(emptyBasket)
+  const { lines: cart, payment } = basket
+  const [restoring, setRestoring] = useState(!!resume)
+  const [failure, setFailure] = useState('')
+  const [saving, setSaving] = useState(false)
+  const writing = useRef(false)
   const [quantity, setQuantity] = useState<number | null>(null)
-  const [draft, setDraft] = useState<ForecastDraft>({
-    usage: { text: '', period: 'day' }, period: 'day', months: 3,
-  })
-  const [cart, setCart] = useState<CartLine[]>([])
+  const [forecasts, setForecasts] = useState(new Map<string, ForecastDraft>())
   const [editing, setEditing] = useState<number>()
-  const [payment, setPayment] = useState<Payment>('transfer')
   const [comparison, setComparison] = useState<Comparison>({ planId: null, payment: 'transfer' })
   const deliveryField = useRef<HTMLSelectElement>(null)
   const [message, setMessage] = useState('')
   const [estimate, setEstimate] = useState<{ from: 'product' | 'cart'; reason: string }>()
   const [reviewed, setReviewed] = useState('')
-  const [confirm] = useState(reviewSession)
+  useEffect(() => {
+    if (!resume) return
+    let active = true
+    readBasket(root, catalog).then(value => {
+      if (!active) return
+      setBasket(value)
+      if (value.lines.length) setStep('cart')
+      setRestoring(false)
+    }).catch(error => { if (active) setFailure(storageMessage(error)) })
+    return () => { active = false }
+  }, [resume, root, catalog])
   const panel = useRef<HTMLElement>(null)
   const last = useRef(step)
-  useEffect(() => {
+  const focusAfterSave = useRef<HTMLElement | null>(null)
+  // Restore keyboard focus before the next key, without stealing a new selection.
+  useLayoutEffect(() => {
+    if (saving || restoring) return
     if (last.current !== step) {
       panel.current?.focus({ preventScroll: true })
       panel.current?.scrollIntoView({ block: 'start' })
       last.current = step
+    } else if (document.activeElement === document.body && focusAfterSave.current && panel.current?.contains(focusAfterSave.current)) {
+      focusAfterSave.current.focus({ preventScroll:true })
     }
-  }, [step])
+    focusAfterSave.current = null
+  }, [step, saving, restoring])
 
-  const [passing,setPassing] = useState(false)
+  if (selected && !catalog.includes(selected)) return <section className="hub-section co-end co-recovery">
+    <p role="alert">取り扱い条件が変わりました。商品を選び直してください。</p>
+    <button type="button" className="ux-primary" onClick={() => {
+      setSelected(undefined)
+      setQuantity(null)
+      setEditing(undefined)
+      setComparison({planId:null, payment})
+      go(cart.length ? 'cart' : 'product')
+    }}>条件を確認する</button>
+  </section>
+  if (failure) return <section className="hub-section co-end co-recovery">
+    <p role="alert">{failure}</p>
+    <button className="ux-primary" type="button" onClick={() => location.reload()}>最新のカートを読み直す</button>
+  </section>
+  if (restoring) return <p role="status">カートを読み込んでいます。</p>
   const selectedPlan = comparison.planId === null ? null : shop.plans.find(p => p.planId === comparison.planId)
   const issue = designIssue(shop)
   const choice = quantity == null || step !== 'product' ? null : selectLine(shop, quantity, comparison.planId)
@@ -61,7 +106,7 @@ function Session({ shop, onReview }: Props) {
     ['数量', 'カート', step === 'estimate' ? '見積確認' : '注文確認']
   const current = step === 'product' ? 0 : step === 'cart' ? 1 : steps.length - 1
   const deliveryIssue = choice?.state === 'quote' && choice.changeDelivery ? choice.reason : ''
-  const summary = reviewCart(shop, cart, payment)
+  const summary = reviewCart(root, cart, payment, catalog)
   const changed = step === 'review' && (summary.state !== 'summary' || summary.stamp !== reviewed)
   const alert = message && <p role="alert" className="co-warning">{message}</p>
 
@@ -69,12 +114,45 @@ function Session({ shop, onReview }: Props) {
     setMessage('')
     setStep(next)
   }
+  async function commit(value: Basket) {
+    const next = { ...value, revision: value.revision + 1 }
+    if (resume) await saveBasket(root, next)
+    setBasket(next)
+    return next
+  }
+  async function write(operation: () => Promise<void>) {
+    if (writing.current) return
+    writing.current = true
+    focusAfterSave.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    setSaving(true)
+    try { await operation() }
+    catch (error) { setFailure(storageMessage(error)) }
+    finally { writing.current = false; setSaving(false) }
+  }
+  function changeCart(lines: Basket['lines'], method = payment) {
+    // No storage is involved in the in-memory preview. Toggling an inert form
+    // even for a microtask can discard the very next keyboard action.
+    if (!resume) {
+      setBasket({ ...basket, lines, payment: method })
+      return go('cart')
+    }
+    return write(async () => {
+      await commit({ ...basket, lines, payment: method })
+      go('cart')
+    })
+  }
   function pick(index?: number) {
     const line = index === undefined ? null : cart[index]
+    const source = line && shopFor(root, line.selection, catalog)
     setEditing(index)
-    setQuantity(line?.selection.quantity ?? null)
-    setComparison({ planId: line?.plan?.planId ?? null, payment: cart.length ? payment : 'transfer' })
+    setSelected(source || (line ? undefined : selected))
+    setQuantity(source && line ? line.selection.quantity : null)
+    setComparison({
+      planId: line?.selection.delivery.kind === 'store' ? line.selection.delivery.planId : null,
+      payment: cart.length ? payment : 'transfer',
+    })
     go('product')
+    if (line && !source) setMessage('以前と同じ条件が見つかりません。商品・デザインと数量を選び直してください。')
   }
   function quote(from: 'product' | 'cart', reason: string) {
     setEstimate({ from, reason })
@@ -84,24 +162,65 @@ function Session({ shop, onReview }: Props) {
     if (line.state === 'quote') return setMessage(line.reason)
     const result = putLine(cart, line, index)
     if (result.state === 'quote') return setMessage(result.reason)
-    if (step === 'product') setPayment(comparison.payment)
-    setCart(result.lines)
-    go('cart')
+    return changeCart(result.lines, step === 'product' ? comparison.payment : payment)
+  }
+  async function complete(saved: Basket) {
+    if (!saved.pending) return
+    await commit({ ...emptyBasket, revision: saved.revision, accepted: [...saved.accepted, saved.pending.selection] })
+    go('done')
   }
   async function finish() {
-    if (passing) return
-    const result = confirm(shop, cart, payment, reviewed, requestId())
+    const result = confirmCheckout(root, cart, payment, reviewed, requestId(), catalog)
     if (result.state === 'quote') return setMessage(result.reason)
-    try {
-      setPassing(true)
-      await onReview?.(result.intent)
-      go('done')
-    } catch {
-      setMessage('引き渡し結果が不明です。重複を防ぐため、同じ内容は再送できません。')
-    } finally { setPassing(false) }
+    const { intent } = result
+    const key = selectionKey(intent.lines)
+    const selection = resume ? await reviewFingerprint({stamp: key}) : key
+    if (basket.accepted.includes(selection)) return setMessage('この内容は確認済みです')
+    if (!draftClient && !onReview) {
+      await commit({ ...emptyBasket, revision:basket.revision, accepted:[...basket.accepted, selection] })
+      return go('done')
+    }
+    const fingerprint = resume ? await reviewFingerprint({stamp: reviewed}) : reviewed
+    const saved = await commit({ ...basket, pending: { requestId: intent.requestId, selection, fingerprint } })
+    // Reserve the request first. If the response is lost leave it pending,
+    // including across navigation. Only the original receipt can clear it.
+    if (draftClient) {
+      let reply
+      try { reply = await draftClient.accept(intent, { payment, fingerprint }) }
+      catch { return } // The pending branch below shows the reason and recovery action.
+      if (reply && (reply.state === 'blocked' || reply.state === 'quote') &&
+        typeof reply.reason === 'string' && reply.reason.trim()) {
+        await commit({ ...saved, pending: null })
+        return setMessage(reply.reason)
+      }
+      if (!reply || reply.state !== 'review' || reply.requestId !== intent.requestId ||
+          reply.fingerprint !== fingerprint || !reply.dealId) return
+    } else if (onReview) {
+      try { await onReview(intent) } catch { return }
+    }
+    await complete(saved)
   }
+  async function resolvePending() {
+    const { pending } = basket
+    if (!pending || !draftClient) return
+    let receipt
+    try { receipt = await draftClient.status(pending.requestId) }
+    catch { return setMessage('受付記録を読み取れません。後ほど確認してください。') }
+    if (!receipt || receipt.state !== 'review' || receipt.requestId !== pending.requestId ||
+        receipt.fingerprint !== pending.fingerprint || !receipt.dealId)
+      return setMessage('一致する受付記録がありません。再送せず担当者へ確認してください。')
+    await complete(basket)
+  }
+  if (basket.pending && (!saving || step !== 'review')) return <section className="hub-section co-end co-recovery">
+    <h1>下書きの受付を確認中です</h1>
+    <p role="alert">結果が不明なため、同じ内容は再送しません。</p>
+    <p className="co-reference">受付番号 {basket.pending.requestId}</p>
+    {alert}
+    {draftClient ? <button type="button" className="ux-primary" disabled={saving} onClick={() => write(resolvePending)}>受付記録を確認</button> :
+      <p>受付番号を担当者に伝えてください。</p>}
+  </section>
 
-  return <main className="client-hub co-shop" tabIndex={-1} ref={panel} aria-label="購入の試作">
+  return <main className="client-hub co-shop" tabIndex={-1} ref={panel} aria-label="購入の試作" aria-busy={saving} inert={saving}>
     <ol className="co-steps" aria-label="購入の流れ">
       {steps.map((label, i) =>
         <li key={label} aria-current={current === i ? 'step' : undefined}>
@@ -111,8 +230,16 @@ function Session({ shop, onReview }: Props) {
     </ol>
     {step === 'product' && issue && <p className="co-warning" role="status">
       見積のみ。標準品の価格を参考に数量をお選びください。</p>}
-    {step === 'product' && <Quantity shop={shop} quantity={quantity} select={n => { setMessage(''); setQuantity(n) }}
-      draft={draft} update={setDraft} comparison={comparison} change={value => { setMessage(''); setComparison(value) }}
+    {step === 'product' && <Quantity shop={shop} catalog={catalog}
+      switchShop={next => {
+        setSelected(next)
+        setQuantity(null)
+        setComparison({ ...comparison, planId:null })
+        setMessage('')
+      }} quantity={quantity} select={n => { setMessage(''); setQuantity(n) }}
+      draft={forecasts.get(shop.offer.product.sku) ?? blankForecast}
+      update={next => setForecasts(current => new Map(current).set(shop.offer.product.sku, next))}
+      comparison={comparison} change={value => { setMessage(''); setComparison(value) }}
       deliveryField={deliveryField} deliveryIssue={deliveryIssue} hasOthers={cart.length > (editing == null ? 0 : 1)}>
       {choice?.state === 'quote' && !deliveryIssue && <p className="co-warning" role="status">{choice.reason}</p>}
       {alert}
@@ -130,11 +257,14 @@ function Session({ shop, onReview }: Props) {
     </Quantity>}
     {step === 'estimate' && estimate && <section className="hub-section co-end">
       <h1>見積依頼の下書き</h1>
-      <p>{shop.offer.product.name} · {estimate.from === 'product' && quantity != null ?
-        number(quantity) + shop.offer.product.unit : cart.map(l => number(l.selection.quantity) + l.selection.unit).join('、')}</p>
-      {estimate.from === 'product' ?
-        <p>{selectedPlan === undefined ? '保管条件の確認が必要です' : planLabel(selectedPlan)} · {choices[comparison.payment]}</p> :
-        <p>{cart.map(l => planLabel(l.plan)).join('、')} · {choices[payment]}</p>}
+      {estimate.from === 'product' ? <>
+        <p>{shop.offer.product.name} · {quantity != null && number(quantity) + shop.offer.product.unit}</p>
+        <p>{selectedPlan === undefined ? '保管条件の確認が必要です' : planLabel(selectedPlan)} · {choices[comparison.payment]}</p>
+      </> : summary.state === 'summary' && <>
+        {summary.lines.map((line,i) => <p key={i}>{summary.sources[i].offer.product.name} · {line.selection.design?.revision}
+          {' · '}{number(line.selection.quantity)}{line.selection.unit} · {planLabel(line.plan)}</p>)}
+        <p>{choices[payment]}</p>
+      </>}
       <p className="co-warning">{estimate.reason}</p>
       <p>この画面から依頼は送信されません。</p>
       <button type="button" className="ux-primary" onClick={() => go(estimate.from)}><ArrowLeft size={16} />条件を見直す</button>
@@ -142,26 +272,30 @@ function Session({ shop, onReview }: Props) {
     {(step === 'cart' || step === 'review') && <>
       <div className="co-heading"><h1>{step === 'cart' ? 'カート' : '注文内容の確認'}</h1>
         {step === 'cart' && !!cart.length && <button type="button" className="co-link" onClick={() => pick()}>
-          <Plus size={16} />別の数量を追加</button>}</div>
+          <Plus size={16} />商品・数量を追加</button>}</div>
       {summary.state === 'quote' ? <section className="hub-section co-end">
         <p role="alert">{summary.reason}</p>
         {cart.map((line,i) => <div className="co-row" key={i}>
-          <span>{number(line.selection.quantity)}{line.selection.unit}</span>
+          <span>{shopFor(root, line.selection, catalog)?.offer.product.name ?? '規格の再確認が必要です'}
+            {' · '}{number(line.selection.quantity)}{line.selection.unit} · {line.selection.design?.revision}</span>
           <button type="button" className="ux-secondary" onClick={() => pick(i)}>選び直す</button>
-          <button type="button" className="co-link" onClick={() => { setCart(cart.filter((_,j) => i !== j)); go('cart') }}>削除</button>
+          <button type="button" className="co-link" onClick={() => changeCart(cart.filter((_,j) => i !== j))}>削除</button>
         </div>)}
         <button type="button" className="ux-primary" onClick={() => pick()}><ArrowLeft size={16} />数量を選ぶ</button>
       </section> : <div className="co-grid co-cart">
         <div>
-          {summary.lines.map((line, i) => <CartItem key={step + i} shop={shop} line={line}
+          {summary.lines.map((line, i) => <CartItem key={step + i} shop={summary.sources[i]} line={line}
+            compact={cart.length > 1}
             controls={step === 'cart' ? {
               edit: () => pick(i),
-              remove: () => { setMessage(''); setCart(cart.filter((_,j) => i !== j)) },
-              change: id => apply(selectLine(shop, line.selection.quantity, id), i),
+              remove: () => changeCart(cart.filter((_,j) => i !== j)),
+              change: id => apply(selectLine(summary.sources[i], line.selection.quantity, id), i),
             } : undefined} />)}
         </div>
         <aside className="hub-section">
-          <Costs shop={shop} summary={summary} select={step === 'cart' ? value => { setMessage(''); setPayment(value) } : undefined} />
+          <Costs shop={root} summary={summary} select={step === 'cart' ? value => changeCart(cart, value) : undefined} />
+          {step === 'cart' && <p className="hub-note" role="status">{saving ? '保存中です…' :
+            resume ? 'この端末にカートを保存しました。' : 'この画面では閉じるとカートが消えます。'}</p>}
           {alert}
           {changed && <p className="co-warning" role="alert">条件が変わりました。カートで再確認してください。</p>}
           {step === 'cart' ? <button type="button" className="ux-primary" onClick={() => {
@@ -171,8 +305,8 @@ function Session({ shop, onReview }: Props) {
           }}>{summary.reason ? '見積条件を確認' : '注文内容を確認'} <ArrowRight size={16} /></button> : <>
             <p className="hub-note">注文・決済は発生しません。</p>
             <div className="co-actions">
-              <button type="button" className="ux-secondary" disabled={passing} onClick={() => go('cart')}>カートに戻る</button>
-              <button type="button" className="ux-primary" disabled={changed || !!message || passing} onClick={finish}>{passing ? '確認中…' : '確認を完了'}</button>
+              <button type="button" className="ux-secondary" disabled={saving} onClick={() => go('cart')}>カートに戻る</button>
+              <button type="button" className="ux-primary" disabled={changed || !!message || saving} onClick={() => write(finish)}>{saving ? '確認中…' : '確認を完了'}</button>
             </div>
           </>}
         </aside>
@@ -180,8 +314,9 @@ function Session({ shop, onReview }: Props) {
     </>}
     {step === 'done' && <section className="hub-section co-end">
       <h1>注文内容を確認しました</h1>
+      {draftClient && <p>演習用の案件に下書きを保存しました。</p>}
       <p>この試作では、注文・在庫の確保・決済は行いません。</p>
-      <button type="button" className="ux-secondary" onClick={() => { setCart([]); setPayment('transfer'); pick() }}>商品に戻る</button>
+      <button type="button" className="ux-secondary" onClick={() => pick()}>商品に戻る</button>
     </section>}
   </main>
 }

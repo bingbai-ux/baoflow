@@ -1,0 +1,49 @@
+import type { PGlite } from '@electric-sql/pglite'
+import type { Shop } from '../../src/lib/commerce/checkout'
+import type { ClientScope } from '../../src/lib/contracts/work'
+import { draftReceiver, reviewFingerprint, type DraftContext, type ReceiptRef } from '../../src/lib/commerce/draft'
+import { buyer } from './standard-cup'
+import { sampleChoices } from './commerce'
+
+// Existing fictitious case, deliberately different from the already agreed order100.
+// Only an isolated PGlite instance can be passed here. No application migrations.
+export const caseId = '10000000-0000-4000-8000-000000000140'
+
+export async function prepareCase(db: PGlite) {
+  await db.exec(`
+    create table deals (id uuid primary key, client_id uuid not null, simple_status text not null, archived_at timestamptz);
+    create table exercise_access (actor_id uuid primary key, client_id uuid not null, deal_id uuid not null references deals);
+    create table exercise_review (
+      request_id uuid primary key, deal_id uuid not null references deals, selection_digest text not null,
+      draft jsonb not null, unique (deal_id, selection_digest)
+    );`)
+  await db.query("insert into deals values ($1,$2,'quoting',null)", [caseId, buyer.clientId])
+  await db.query('insert into exercise_access values ($1,$2,$3)', [buyer.actorId, buyer.clientId, caseId])
+}
+
+export function caseReceiver(db: PGlite, {
+  scope = buyer, catalog = () => sampleChoices, failBeforeCommit = false,
+}: { scope?: ClientScope; catalog?: () => readonly Shop[]; failBeforeCommit?: boolean } = {}) {
+  return draftReceiver(operation => db.transaction(async tx => {
+    const find = async (where: string, values: string[]) =>
+      (await tx.query<{draft: ReceiptRef}>('select draft from exercise_review where ' + where, values)).rows[0]?.draft ?? null
+    return operation({
+      current: async () => {
+        const row = (await tx.query<DraftContext['deal'] & { actor_id:string }>(`
+          select d.id, d.client_id, d.simple_status, d.archived_at, a.actor_id
+          from exercise_access a join deals d on d.id=a.deal_id and d.client_id=a.client_id
+          where a.actor_id=$1 and a.client_id=$2 for update of a,d`, [scope.actorId, scope.clientId])).rows[0]
+        return row && { scope, deal:row, choices:catalog(),
+          assignment:{actorId:row.actor_id, clientId:row.client_id, dealId:row.id} }
+      },
+      byRequest: id => find('request_id=$1', [id]),
+      bySelection: async (dealId, key) => find('deal_id=$1 and selection_digest=$2',
+        [dealId, await reviewFingerprint({stamp:key})]),
+      save: async draft => {
+        await tx.query('insert into exercise_review values ($1, $2, $3, $4)',
+          [draft.requestId, draft.dealId, await reviewFingerprint({stamp:draft.selectionKey}), draft])
+        if (failBeforeCommit) throw Error('synthetic interruption')
+      },
+    })
+  }))
+}

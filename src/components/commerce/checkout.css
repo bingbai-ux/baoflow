@@ -137,3 +137,32 @@
 @media(max-width:600px) {
   .co-shop {padding:16px 12px 28px}
 }
+.co-variant {margin-top:12px;font-size:13px;grid-template-columns:minmax(0,1fr)}
+.co-carton {padding:12px 0 4px;border-top:var(--rule);font-size:13px}
+.co-carton p+p {font-size:12px;color:var(--muted)}
+.co-totals {font-size:13px;color:var(--accent);padding:4px 0;font-weight:550}
+.co-reference {overflow-wrap:anywhere}
+.co-item .hub-heading {flex-wrap:wrap}
+.co-item .hub-heading h2 {font-size:15px}
+.co-item .co-buttons {margin-left:auto}
+.co-pick>.co-row {margin:0}
+.co-pick>.co-row .hub-note {font-size:12px}
+.co-shop .co-product>div {min-width:0}
+@container (max-width:720px) {
+  .co-variant {margin:8px 0 0;gap:4px}
+  .co-carton {padding:8px 0;font-size:12px}
+  .co-shop .co-variant select {font-size:13px;padding:4px}
+  .co-shop .co-variant {font-size:12px}
+  .co-product figure {min-width:0}
+  .co-pick>.co-row .hub-note {font-size:11px}
+}
+.co-carton span {white-space:nowrap}
+.co-shop .co-pack.co-compact {margin:8px 0;padding:0 12px}
+.co-pack.co-compact strong {margin:0;font-size:13px}
+.co-pack.co-compact[open] p:last-child {padding-bottom:12px}
+.co-recovery {width:min(520px,calc(100% - 24px))}
+.co-recovery h1 {font-size:19px}
+@container (min-width:721px) {
+  .co-cart aside {position:sticky;top:16px}
+}
+.co-tax p {margin-top:4px}

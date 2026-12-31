@@ -3,7 +3,7 @@
 import { useEffect, useId, useState, type ReactNode, type RefObject } from 'react'
 import { ArrowLeft, Check, ChevronDown } from 'lucide-react'
 import { compareTier, priceRows, type Comparison, type Payment, type Shop } from '../../lib/commerce/checkout'
-import { coverage, displayRate, quantityFor, usageRate, type Jpy, type Period, type StoragePlan, type Usage } from '../../lib/commerce/forecast'
+import { cartonTotals, coverage, displayRate, quantityFor, usageRate, type Jpy, type Period, type StoragePlan, type Usage } from '../../lib/commerce/forecast'
 import { validQuantity } from '../../lib/process/offer-format'
 
 export const number = (n: number, digits = 2) => n.toLocaleString('ja-JP', { maximumFractionDigits: digits })
@@ -62,27 +62,36 @@ export function planLabel(plan: StoragePlan | null, compact = false) {
 }
 
 function TierCosts({ shop, quantity, comparison }: { shop: Shop; quantity: number; comparison: Comparison }) {
-  const { totals, storage, fee, total, changeDelivery } = compareTier(shop, quantity, comparison)
+  const { totals, storage, fee, total, tax, shipping, changeDelivery } = compareTier(shop, quantity, comparison)
   return <span className="co-costs">
     <span>{totals ? `${number(totals.cartons)}箱 · ${number(totals.kg, 3)} kg · ${number(totals.cubicMetres, 6)} m³` : '梱包未確認'}</span>
     {changeDelivery ? <b>受け取り方を変更</b> : <>
-      <span>保管 {yen(storage)}</span>
+      <span>保管 {yen(storage)} · 送料 {yen(shipping)} · 税 {yen(tax)}</span>
       {comparison.payment === 'split' && <span>分割料 {yen(fee)}</span>}
       <strong>支払見込 {yen(total)}</strong>
+      {total != null && <span>1{shop.offer.product.unit}あたり ¥{number(total / quantity)}</span>}
     </>}
   </span>
 }
 
 export type ForecastDraft = { usage: Usage; period: Period; months: number }
 
-export function Quantity({ shop, quantity, select, draft, update, children, comparison, change,
+export function Quantity({ shop, catalog, switchShop, quantity, select, draft, update, children, comparison, change,
   deliveryField, deliveryIssue, hasOthers }: {
-  shop: Shop; quantity: number | null; select: (value: number | null) => void
+  shop: Shop; catalog: readonly Shop[]; switchShop: (s: Shop) => void
+  quantity: number | null; select: (value: number | null) => void
   draft: ForecastDraft; update: (input: ForecastDraft) => void; children: ReactNode
   comparison: Comparison; change: (input: Comparison) => void; hasOthers: boolean
   deliveryField: RefObject<HTMLSelectElement | null>; deliveryIssue: string
 }) {
-  const { product } = shop.offer
+  const { product, packing, price } = shop.offer
+  const box = cartonTotals(product, packing, 1)
+  const selectedTotals = quantity && cartonTotals(product, packing, quantity)
+  const expiry = price && Date.parse(price.expiresAt)
+  const expires = expiry && Number.isFinite(expiry) && price && /(?:Z|[+-]\d\d:\d\d)$/.test(price.expiresAt)
+    ? new Date(expiry).toLocaleString('ja-JP', {
+      month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Tokyo',
+    }) : null
   const fields = product.specification.fields
   const rows = priceRows(shop)
   const { usage, period, months } = draft
@@ -114,6 +123,19 @@ export function Quantity({ shop, quantity, select, draft, update, children, comp
       <div>
         <h1>{product.name}</h1>
         <p className="hub-note">口径 {fields.rim} mm · 高さ {fields.height} mm</p>
+        {catalog.length > 1 && <label className="co-plan co-variant">商品・デザイン
+          <select value={catalog.indexOf(shop)} onChange={e => {
+            const next = catalog[Number(e.target.value)]
+            if (next === shop) return
+            setCustom(priceRows(next).length ? null : '')
+            setOpen(payment !== 'transfer')
+            switchShop(next)
+          }}>
+            {catalog.map((item,i) => <option key={i} value={i}>
+              {item.offer.product.name} · {item.design?.revision ?? '未確認'}
+            </option>)}
+          </select>
+        </label>}
         <details>
           <summary>商品の仕様 <ChevronDown size={16} /></summary>
           <dl className="hub-values">
@@ -123,10 +145,16 @@ export function Quantity({ shop, quantity, select, draft, update, children, comp
             <div><dt>図面</dt><dd>{product.specification.drawing?.version ?? '未確認'}</dd></div>
           </dl>
         </details>
+        {packing && box ? <div className="co-carton">
+          <p>1箱 {number(packing.unitsPerCarton)}{packing.unit}入り · {number(box.kg, 3)} kg · <span>{number(box.cubicMetres, 6)} m³</span></p>
+          <p>外寸 {packing.outerMm.length} × {packing.outerMm.width} × {packing.outerMm.height} mm</p>
+        </div> : <p className="hub-note">梱包条件は確認中です。</p>}
       </div>
     </section>
     <section className="hub-section co-pick" data-compare={expanded}>
-      <h2>数量を選ぶ</h2>
+      <div className="co-row"><h2>数量を選ぶ</h2>
+        {expires && expiry != null && <span className="hub-note">{expiry <= shop.nowMs ? '価格期限切れ' : '価格期限'} {expires}（日本時間）</span>}
+      </div>
       <div className="co-usage">
         <label htmlFor={quantityId}>全拠点の使用量 <small>任意</small></label>
         <div>
@@ -152,6 +180,9 @@ export function Quantity({ shop, quantity, select, draft, update, children, comp
             {custom === null && !enough && <small>一覧の数量では不足します</small>}</span>
         </div>}
       </div>
+      {selectedTotals && <p role="status" className="co-totals">
+        概算 {number(selectedTotals.cartons)}箱 · {number(selectedTotals.kg,3)} kg · {number(selectedTotals.cubicMetres,6)} m³
+      </p>}
       <div className="co-compare">
         <button className="co-link" type="button" aria-expanded={expanded} aria-controls={compareId}
           disabled={!!deliveryIssue} onClick={() => setOpen(!open)}>納品・保管費も比較 <ChevronDown size={16} /></button>
@@ -170,7 +201,7 @@ export function Quantity({ shop, quantity, select, draft, update, children, comp
             <PaymentPicker payment={payment} select={value => change({ ...comparison, payment: value })} />
           </div>
           {deliveryIssue && <p role="alert" className="co-warning" id={deliveryAlert}>{deliveryIssue}</p>}
-          <p className="hub-note">保管料は税別。支払見込は入出庫・作業・配送・税込。
+          <p className="hub-note">保管料と送料は税別。支払見込は入出庫・作業・配送・税込。
             {payment === 'split' && '分割料は金融会社の提示額です。'}
             {payment === 'transfer' && '振込手数料は別途です。'}</p>
         </div>
@@ -187,7 +218,7 @@ export function Quantity({ shop, quantity, select, draft, update, children, comp
             {row.state === 'review' ? <><span>{yen(row.tier.unitJpy)}</span><strong>{yen(row.tier.grossJpy)}</strong></> :
               <span className="co-unknown">要見積</span>}
             {expanded && <TierCosts shop={shop} quantity={n} comparison={comparison} />}
-            {span && <small>約{periodText(span.days, '日')}分（{periodText(span.months, 'か月')}）
+            {span && <small>{span.days < .1 ? '0.1日分未満' : '約' + periodText(span.days, '日') + '分'}（{periodText(span.months, 'か月')}）
               {enough && enough.quantity === n && <b>希望を満たす最少量</b>}</small>}
           </button>
         })}
