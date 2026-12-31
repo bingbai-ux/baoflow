@@ -177,6 +177,69 @@ function proofFor(receipt:JournalReceipt,attempts:readonly Synchronization[]):Pr
   return {receipt,results:attempts.filter(a=>a.attempt.key===receipt.key).map(a=>a.result).sort()}
 }
 
+// A single, scoped read of one bill and its history. The synthetic reader
+// supplies approval and book status separately from the BAO receipt match.
+export type WarehouseBookRead=Omit<WarehouseRead,'journals'> & {
+  approval:{id:string;status:'approved'|'pending'|'revoked';ref:Ref;correctionOf?:WarehouseRead['correctionOf']}|null
+  book:{companyId:string;officeId:string;entries:readonly {
+    status:'final'|'previous'|'pending';receipt:JournalReceipt;totalJpy:number
+  }[]}|null
+}
+
+// No posting, hold release, accumulation or new table. Read the existing
+// check only for the current assignee. Never fall back to A while B is pending.
+export async function readWarehouseActual(db:PGlite,actor:StaffScope,requestId:string,ref:Ref,
+  read:()=>WarehouseBookRead|null){
+  const unknown=(reason:'scope'|'pending'|'read'|'source'|'approval'|'history'|'book')=>
+    ({state:'review',reason,count:null,totalJpy:null} as const)
+  actor=structuredClone(actor)
+  ref=structuredClone(ref)
+  if(actor.role!=='admin' || !id(actor.actorId))return unknown('scope')
+  const {rows}=await db.query<Pick<Saved,'assignment_id'|'hold_id'|'evidence'|'journal_proof'|'correction'>>(`
+    select c.assignment_id,c.hold_id,c.evidence,c.journal_proof,c.correction from exercise_warehouse_check c
+    join bao_handoffs.tasks t on t.id=c.assignment_id and t.thread_id::text=c.task_id
+    join public.profiles p on p.id=t.owner_id join public.deals d on d.id=t.deal_id
+    where c.request_id=$1 and c.company_id=$2 and c.invoice_id=$3 and c.report_id=$4 and c.task_id=$5
+      and t.owner_id::text=$6 and t.deal_id::text=$7 and t.client_id::text=$8 and p.role::text='admin'
+      and t.closed_at is null and t.party='us' and t.subject='deal' and t.subject_id=d.id and t.depends_on is null
+      and d.archived_at is null and d.client_id=t.client_id`,
+  [requestId,ref.companyId,ref.invoiceId,ref.reportId,ref.taskId,actor.actorId,ref.dealId,ref.clientId])
+  if(rows.length!==1)return unknown('scope')
+  const {assignment_id,hold_id,evidence,journal_proof:original,correction}=rows[0]
+  if(hold_id!==null || !original || (correction && (!correction.documents || !correction.proof)))
+    return unknown('pending')
+  const current=correction ?? {ref:evidence.assignment.ref,documents:evidence.documents,proof:original}
+  if(!same(current.ref,ref))return unknown('source')
+  let data:WarehouseBookRead|null
+  try{data=structuredClone(read())}catch{return unknown('read')}
+  if(!data)return unknown('read')
+  const {assignment,documents,attempts,correctionOf,approval,book}=data
+  if(assignment?.actorId!==actor.actorId || assignment.id!==assignment_id || !same(assignment.ref,ref))
+    return unknown('scope')
+  if(!documents || !same(documents,current.documents))return unknown('source')
+  if(!approval || !id(approval.id) || approval.status!=='approved' || !same(approval.ref,ref) ||
+    !same(approval.correctionOf,correctionOf))return unknown('approval')
+  if(!book || book.companyId!==ref.companyId || book.officeId!==documents.mapping.officeId ||
+    !Array.isArray(book.entries))return unknown('book')
+  if(!Array.isArray(attempts) || book.entries.length!==(correction?2:1) ||
+    Array.from(attempts).some(item=>!item?.attempt) ||
+    Array.from(book.entries).some(row=>!row?.receipt))return unknown('history')
+  if(correction){
+    const previous=book.entries.find(row=>row.status==='previous')
+    if(!previous || previous.totalJpy!==evidence.documents.invoice.total ||
+      !same(proofFor(previous.receipt,attempts),original) || !correctionOf ||
+      !same(correctionOf.ref,evidence.assignment.ref) || correctionOf.externalId!==original.receipt.externalId ||
+      !shipmentMatches(evidence.documents,documents,correctionOf))return unknown('history')
+  }else if(correctionOf)return unknown('history')
+  const final=book.entries.find(row=>row.status==='final')
+  if(!final || !same(proofFor(final.receipt,attempts),current.proof))return unknown('book')
+  const {review,decision}=reviewWarehouseDocuments(actor,documents,
+    {...data,journals:book.entries.map(row=>row.receipt)},correctionOf?.externalId??null)
+  if(decision.state!=='matched' || decision.externalId!==final.receipt.externalId ||
+    review.fees.total!==final.totalJpy)return unknown('book')
+  return {state:'confirmed',externalId:decision.externalId,count:1,totalJpy:final.totalJpy} as const
+}
+
 export async function checkWarehouse(db:PGlite,actor:StaffScope,requestId:string,ref:Ref,
   read:()=>WarehouseRead,mode:Operation){
   actor=structuredClone(actor)

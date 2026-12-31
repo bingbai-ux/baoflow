@@ -4,11 +4,11 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PGlite } from '@electric-sql/pglite'
-import type { Candidate } from '../src/lib/finance/accounting'
+import type { Candidate, JournalReceipt } from '../src/lib/finance/accounting'
 import { exerciseNow, sales } from './fixtures/standard-cup'
 import { bill, terms, statement } from './fixtures/finance-warehouse'
-import { checkWarehouse, reviewWarehouseDocuments, transferWarehouse, warehouseSetup, warehouseExample, warehouseRef, type Documents,
-  type WarehouseRead } from './fixtures/finance-warehouse-check'
+import { checkWarehouse, readWarehouseActual, reviewWarehouseDocuments, transferWarehouse, warehouseSetup, warehouseExample,
+  warehouseRef, type Documents, type WarehouseBookRead, type WarehouseRead } from './fixtures/finance-warehouse-check'
 
 const {docs,ref,assignment,packet,request,corrected,officer,successor,transferred}=warehouseExample()
 const saved=async(db:PGlite)=>(await db.query<{request_id:string;candidate:Candidate;
@@ -396,6 +396,86 @@ test('訂正月報の単独照合 | 同額でも別版。未確認の請求・�
   assert.equal(inspect({...complete,journals:[a]}).state,'review')
   assert.equal(inspect({...complete,journals:[a,b,b]}).state,'review')
   assert.deepEqual(inspect(complete),{state:'matched',externalId:b.externalId})
+})
+
+test('確定帳簿 | 同じ月報の訂正前後とも1件407円。旧仕訳は来歴だけに残し、不明時は件数も返さない',async()=>{
+  const {original,current,proposed,complete}=correctionExample()
+  // Construct the book response from the fixed facts, not the receipt candidates.
+  function posting(revision:number,externalId:string,replaces:string|null):JournalReceipt{
+    const origin=JSON.stringify(['demo-office','demo','storage','invoice-A'])
+    const content=JSON.stringify([ref.clientId,ref.dealId,'warehouse-ledger-12','2026-01-05','JPY',
+      407,407,407,0,replaces?'correct':'propose',replaces,'demo','cup','operations','storage','verified'])
+    return {officeId:'demo-office',origin,key:JSON.stringify([origin,revision]),revision,content,
+      externalId,bankReference:null,differenceJpy:0}
+  }
+  const a={status:'final',receipt:posting(1,'warehouse-A',null),totalJpy:407} as const
+  const b={status:'final',receipt:posting(2,'warehouse-B','warehouse-A'),totalJpy:407} as const
+  const previous={...a,status:'previous'} as const
+  const book={companyId:'demo',officeId:'demo-office',entries:[a]}
+  const first={assignment,documents:docs,attempts:original.attempts,book,
+    approval:{id:'approval-A',status:'approved',ref}} satisfies WarehouseBookRead
+  const latest={assignment:complete.assignment,documents:complete.documents,attempts:complete.attempts,
+    correctionOf:complete.correctionOf,book:{...book,entries:[previous,b]},
+    approval:{id:'approval-B',status:'approved',ref:current,correctionOf:{ref,externalId:'warehouse-A',
+      shipment:{from:'shipment-1',to:'corrected-shipment'}}}} satisfies WarehouseBookRead
+  const db=new PGlite()
+  try{
+    await recordedCandidate(db)
+    const initial=(approval:WarehouseBookRead['approval']=first.approval)=>
+      readWarehouseActual(db,officer,request,ref,()=>({...first,approval}))
+    const before={state:'confirmed',count:1,totalJpy:407,externalId:'warehouse-A'}
+    const after={...before,externalId:'warehouse-B'}
+    const blocked=async(result:ReturnType<typeof readWarehouseActual>,reason:string)=>
+      assert.deepEqual(await result,{state:'review',reason,count:null,totalJpy:null})
+    await blocked(initial(),'pending')
+    await checkWarehouse(db,officer,request,ref,()=>original,'read')
+    await blocked(initial(null),'approval')
+    assert.deepEqual(await initial(),before)
+    await db.exec(transferWarehouse)
+    await blocked(initial(),'scope')
+    const check=(data:WarehouseRead)=>checkWarehouse(db,successor,request,current,()=>data,'read')
+    const actual=(change:Partial<WarehouseBookRead>={})=>
+      readWarehouseActual(db,successor,request,current,()=>({...latest,...change}))
+    await requireAccountingHold(check(proposed))
+    await blocked(actual(),'pending')
+    assert.deepEqual(await check(complete),{state:'matched',externalId:'warehouse-B'})
+    const savedCheck=async()=> (await db.query('select * from exercise_warehouse_check')).rows
+    const snapshot=await savedCheck()
+    let reads=0
+    assert.deepEqual(await readWarehouseActual(db,successor,request,current,()=>{reads++;return latest}),after)
+    assert.equal(reads,1)
+    assert.deepEqual(await actual({book:{...book,entries:[b,previous]}}),after)
+    await blocked(readWarehouseActual(db,successor,request,current,()=>{throw Error('unavailable')}),'read')
+    await blocked(readWarehouseActual(db,successor,request,{...current,companyId:'other'},()=>{reads++;return latest}),'scope')
+    assert.equal(reads,1)
+    await blocked(readWarehouseActual(db,successor,request,ref,()=>first),'source')
+    await blocked(actual({documents:null}),'source')
+    await blocked(actual({documents:{...complete.documents,report:docs.report}}),'source')
+    for(const approval of [null,first.approval,{...latest.approval,status:'pending' as const},
+      {...latest.approval,status:'revoked' as const},{...latest.approval,correctionOf:undefined},
+      {...latest.approval,correctionOf:{ref,externalId:'warehouse-A',shipment:{from:'shipment-2',to:'corrected-shipment'}}}])
+      await blocked(actual({approval}),'approval')
+    const incomplete=structuredClone(previous)
+    Reflect.deleteProperty(incomplete,'receipt')
+    for(const entries of [[],[a],[b],[previous,b,b],[a,b],[previous,previous,b],[incomplete,b],
+      [{...previous,receipt:{...a.receipt,externalId:'different'}},b]])
+      await blocked(actual({book:{...book,entries}}),'history')
+    for(const attempts of [null,complete.attempts.slice(1),[...complete.attempts,complete.attempts[0]]])
+      await blocked(actual({attempts}),'history')
+    await blocked(actual({attempts:complete.attempts.slice(0,1)}),'book')
+    await blocked(actual({book:null}),'book')
+    await blocked(actual({book:{...latest.book,companyId:'other'}}),'book')
+    await blocked(actual({book:{...latest.book,officeId:'other'}}),'book')
+    for(const entry of [{...b,status:'pending' as const},{...b,totalJpy:408},
+      {...b,receipt:{...b.receipt,externalId:'warehouse-A'}},{...b,receipt:posting(2,'warehouse-B',null)}])
+      await blocked(actual({book:{...book,entries:[previous,entry]}}),'book')
+    assert.deepEqual(await actual(),after)
+    assert.deepEqual(await savedCheck(),snapshot)
+    await requireAccountingHold(check({...complete,journals:null}))
+    await blocked(actual(),'pending')
+    await check(complete)
+    assert.deepEqual(await actual(),after)
+  }finally{await db.close()}
 })
 
 test('訂正月報の共通受付 | 交替後も元の確認・仕訳・ジョブを保持。訂正中の旧版復帰と二重計上を防ぐ',async()=>{
