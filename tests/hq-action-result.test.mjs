@@ -3,8 +3,8 @@ import assert from 'node:assert/strict'
 import {summarizeCup} from '../scripts/hq-action-report.mjs'
 
 function run({wait=true,partial=false,interrupted=false,edit=()=>{}}={}){
-  const edge={wait,switches:2,from:3,visit:3,issued:1,requests:2,elapsed:15,
-    outcomes:[1,2].map(no=>({no,visit:3,first:5,finished:10,failed:null,status:200}))}
+  const edge={wait,switches:2,from:3,visit:3,issued:wait?1:2,requests:2,elapsed:wait?15:0,
+    outcomes:[1,2].map(no=>({no,visit:3,first:wait?5:null,finished:wait?10:null,failed:null,status:wait?200:null}))}
   const states=['assertions','deadline','close'].map(phase=>({
     phase,wait,requests:3,switches:2,visits:4,targets:[[2,1,2]],crosses:partial?[3]:[],ok:partial||interrupted?[1,2]:[1,2,3],
     failed:interrupted?[3]:[],unknown:partial?[3]:[],invalid:[],
@@ -34,6 +34,11 @@ test('a closed page and an interrupted request are observations only in the cont
   const partial=run({wait:false,partial:true})
   assert.deepEqual([partial.done,partial.unknown,partial.overlap],[2,[3],[3]])
   assert.equal(run({wait:false,interrupted:true}).failed,1)
+  assert.equal(partial.added,0)
+  reject({wait:false,edit:({edge})=>edge.issued=1})
+  reject({wait:false,edit:({edge})=>edge.outcomes[1].finished=4})
+  reject({wait:false,edit:({edge})=>edge.outcomes[1].failed=2})
+  reject({wait:false,edit:({edge})=>edge.from=2})
   reject({partial:true})
   reject({interrupted:true})
 })

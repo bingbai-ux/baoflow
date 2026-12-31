@@ -56,6 +56,11 @@ export function summarizeCup(log,mode){
     check(ids.filter(id=>id>e.issued).length===e.requests-e.issued)
     if(wait)check(e.elapsed<=2000&&e.outcomes.every(m=>end.ok.includes(m.no)&&m.status===200&&m.failed===null&&
       natural(m.first)&&natural(m.finished)&&m.first<=m.finished))
+    // The control takes a synchronous sample. No new request or completion
+    // can arrive between reading its open set and writing the sample.
+    else check(e.requests===e.issued&&e.from===e.visit&&e.outcomes.every(m=>
+      m.visit===e.visit&&m.finished===null&&m.failed===null&&
+      ((m.first===null&&m.status===null)||(natural(m.first)&&natural(m.status)&&m.status>=100&&m.status<=599))))
     added+=e.requests-e.issued
     previous=e.switches
     visit=e.visit
