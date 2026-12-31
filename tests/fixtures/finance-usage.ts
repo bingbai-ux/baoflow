@@ -33,8 +33,8 @@ function initialPermission(initial:UsageSignal):UsagePermission{
 const registered={'declared-estimate':initialPermission(declaration),pos:initialPermission(observed),
   'dispatch-estimate':initialPermission(dispatch)}
 const pool=registered['declared-estimate']
-const grantKeys=['actorId','clientId','sku','specRevision','packingRevision','unit',
-  'scope','purpose','consentId','evidenceId'] as const
+const statementKeys=['clientId','sku','specRevision','packingRevision','unit','scope','consentId','evidenceId'] as const
+const grantKeys=[...statementKeys,'actorId','purpose'] as const
 export function sampleAuthority(record:UsageSignal|null,reference:UsageSignal=declaration,
   permission:UsagePermission=registered[reference.source]):UsageAuthority{
   return {...permission,itemId,locationId,allSitesPool:reference.scope==='all-sites',record}
@@ -43,8 +43,13 @@ export function sampleAuthority(record:UsageSignal|null,reference:UsageSignal=de
 // This isolated, read-only screen consumes the latest snapshot from the exercise.
 // It grants no order authority. On withdrawal, it does not reuse any prior value.
 export type Inbound='none'|'scheduled'|'late'|'tentative'
+type ReadUsage=()=>UsageStatement|null
+// This exercise has one registered pool. Each independent purchase reader
+// keeps only revision numbers for its own lifetime, never declarations.
+type Revisions={consent:number;stoppedThrough:number;statement:number;invalidThrough:number}
+const revisions=new WeakMap<ReadUsage,Revisions>()
 export function sampleForecast(usage:UsageStatement|null|'pos'|'dispatch',
-  readUsage?:(()=>UsageStatement|null),inbound:Inbound='none',
+  readUsage?:ReadUsage,inbound:Inbound='none',
   readPermission:()=>UsagePermission|null=()=>pool){
   const arrivals=inbound==='none'?[]:inbound==='scheduled'?[arrival]:inbound==='late'?[{...arrival,eta:'2027-01-15'}]:
     inbound==='tentative'?[{...arrival,confidence:'tentative' as const}]:null
@@ -52,16 +57,39 @@ export function sampleForecast(usage:UsageStatement|null|'pos'|'dispatch',
   if(usage==='pos')return estimateUsage(buyer,cupOffer,balance,{...plan,arrivals},observed,sampleAuthority(observed,observed),now)
   if(usage==='dispatch')return estimateUsage(buyer,cupOffer,shipped,{...assumedPlan,arrivals},dispatch,sampleAuthority(dispatch,dispatch),now)
   if(!usage)return estimateUsage(buyer,cupOffer,balance,declaredPlan,usage,null,now)
-  if(!readUsage)return unknownUsage('使用量の原本を読み直せません。')
-  let authority:UsageAuthority
+  if(typeof readUsage!=='function')return unknownUsage('使用量の原本を読み直せません。')
+  const hold=()=>unknownUsage('現行の許諾と新しい使用量の申告を確認してください。')
+  if(usage.source!==declaration.source || !statementKeys.every(key=>usage[key]===pool[key]))return hold()
+  const seen=revisions.get(readUsage)??{consent:0,stoppedThrough:0,statement:0,invalidThrough:0}
+  let grant:UsagePermission|null
+  try{grant=readPermission()}catch{return unknownUsage('許諾の原本の再取得に失敗しました。')}
+  if(!grant || !grantKeys.every(key=>grant[key]===pool[key]) ||
+    !Number.isSafeInteger(grant.consentRevision) || grant.consentRevision<1 ||
+    grant.consentRevision<seen.consent)return hold()
+  const version=grant.consentRevision
+  const dates=Number.isSafeInteger(grant.fromMs) && Number.isSafeInteger(grant.untilMs) &&
+    grant.fromMs>=0 && grant.fromMs<grant.untilMs
+  if(grant.active===false || (dates && now>=grant.untilMs)){
+    // Record a confirmed stop even if the purchase-side reader subsequently
+    // fails. Its ordinary read applies the same stop to the underlying book.
+    seen.consent=seen.stoppedThrough=version
+    seen.invalidThrough=Math.max(seen.statement,declaration.revision)+1
+    revisions.set(readUsage,seen)
+    try{readUsage()}catch{return unknownUsage('許諾の停止を確認しました。使用量の原本の再取得に失敗しました。')}
+    return unknownUsage('許諾が停止または期限切れです。再同意と使用量の再申告が必要です。')
+  }
+  if(!dates || now<grant.fromMs || grant.active!==true || version<=seen.stoppedThrough)return hold()
+  // Commerce adds a separate invalidation event before the new declaration.
+  if(seen.statement && version>seen.consent)seen.invalidThrough=seen.statement+1
+  seen.consent=version
+  revisions.set(readUsage,seen)
+  if(version!==usage.consentRevision || usage.revision<=seen.invalidThrough || usage.revision<seen.statement)return hold()
+  let record:UsageStatement|null
   try{
-    const grant=readPermission()
-    if(!grant || grant.active!==true || !grantKeys.every(key=>grant[key]===pool[key]) ||
-      !Number.isSafeInteger(grant.consentRevision) || grant.consentRevision<1 || grant.consentRevision!==usage.consentRevision ||
-      !Number.isSafeInteger(grant.fromMs) || !Number.isSafeInteger(grant.untilMs) ||
-      !(grant.fromMs<=now && now<grant.untilMs))
-      return unknownUsage('現行の許諾と新しい使用量の申告を確認してください。')
-    authority=sampleAuthority(readUsage(),declaration,grant)
-  }catch{return unknownUsage('許諾と使用量の原本の再取得に失敗しました。')}
-  return estimateUsage(buyer,cupOffer,balance,{...declaredPlan,arrivals},usage,authority,now)
+    record=readUsage()
+  }catch{return unknownUsage('使用量の原本の再取得に失敗しました。')}
+  const result=estimateUsage(buyer,cupOffer,balance,{...declaredPlan,arrivals},usage,
+    sampleAuthority(record,declaration,grant),now)
+  if(result.state==='forecast')seen.statement=result.revision
+  return result
 }

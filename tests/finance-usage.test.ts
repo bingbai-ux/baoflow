@@ -85,6 +85,80 @@ test('同意の原本と一致しても、期間終了前の集計や全拠点�
   unknown(sampleForecast(declaration,reread))
 })
 
+test('在庫側だけで停止・期限到達を確認しても購入側に反映し、同じ許諾版の申告は復活しない',()=>{
+  for(const stopped of [{...permit,active:false},{...permit,untilMs:now}]){
+    let permission:UsagePermission=permit
+    let current:UsageStatement|null=structuredClone(declaration)
+    let reads=0
+    const read=()=>{
+      reads++
+      // The purchase-side reader clears its declaration upon seeing the stop.
+      if(permission.active===false || permission.untilMs<=now)current=null
+      return current
+    }
+    const forecast=(s:UsageStatement)=>sampleForecast(s,read,'none',()=>permission)
+    assert.equal(forecast(declaration).state,'forecast')
+    permission=stopped
+    unknown(forecast(declaration))
+    assert.equal(current,null)
+    assert.equal(reads,2)
+    permission=permit
+    current=structuredClone(declaration) // Simulate a stale replica after withdrawal.
+    unknown(forecast(declaration))
+    permission={...permit,consentRevision:2}
+    unknown(forecast(declaration))
+    for(const revision of [1,2]){
+      current={...declaration,consentRevision:2,revision}
+      unknown(forecast(current))
+    }
+    current={...declaration,consentRevision:2,revision:3}
+    assert.equal(forecast(current).state,'forecast')
+    permission=stopped
+    const before=reads
+    unknown(forecast(declaration))
+    assert.equal(reads,before)
+    permission={...permit,consentRevision:2}
+    assert.equal(forecast(current).state,'forecast')
+  }
+})
+
+test('許諾の読取失敗や別法人・別担当の入力は撤回にせず、停止確定後の原本読取失敗では旧版を拒否する',()=>{
+  let permission:UsagePermission|null=permit
+  let failed=false,reads=0
+  const read=()=>{
+    reads++
+    if(failed)throw Error('使用量の原本を取得できない')
+    return declaration
+  }
+  const forecast=(s:UsageStatement=declaration)=>sampleForecast(s,read,'none',()=>permission)
+  assert.equal(forecast().state,'forecast')
+  for(const change of [{actorId:'別担当'},{clientId:'別法人'},{consentId:'別の許諾'},{evidenceId:'別の申告'},
+    {packingRevision:'別の箱'},{consentRevision:0}]){
+    permission={...permit,...change,active:false}
+    unknown(forecast())
+  }
+  permission={...permit,active:false}
+  unknown(forecast({...declaration,clientId:'別法人'}))
+  permission=null
+  unknown(forecast())
+  unknown(sampleForecast(declaration,read,'none',()=>{throw Error('読取失敗')}))
+  assert.equal(reads,1)
+  permission=permit
+  failed=true
+  unknown(forecast())
+  failed=false
+  assert.equal(forecast().state,'forecast')
+  permission={...permit,active:false}
+  failed=true
+  const result=forecast()
+  assert.equal(result.state,'unknown')
+  assert.match(result.reason,/停止.*失敗/)
+  failed=false
+  permission=permit
+  unknown(forecast())
+  assert.equal(sampleForecast(declaration,()=>declaration).state,'forecast')
+})
+
 test('再同意後は購入側の現行許諾と新申告だけを使い、同じ申告量でも旧予測を復活させない',()=>{
   let current:UsageStatement|null=structuredClone(declaration)
   let permission:UsagePermission|null=permit
@@ -99,7 +173,7 @@ test('再同意後は購入側の現行許諾と新申告だけを使い、同�
     unknown(forecast(declaration))
   }
   unknown(sampleForecast(declaration,read,'none',()=>{throw Error('missing grant')}))
-  assert.equal(reads,1)
+  assert.equal(reads,3) // initial read, explicit stop and expiry at the boundary
   permission={...permit,consentRevision:2}
   const fresh={...declaration,consentRevision:2,revision:3}
   unknown(forecast(declaration))
