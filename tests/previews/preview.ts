@@ -1,0 +1,74 @@
+// Browser harness for isolated review. No application route, server, account or .env file.
+import { build } from 'esbuild'
+import { chromium, type Page } from '@playwright/test'
+import assert from 'node:assert/strict'
+import { readFile, mkdir } from 'node:fs/promises'
+import { join } from 'node:path'
+
+export type Preview = 'product' | 'commerce' | 'finance' | 'growth' | 'handoff'
+const styles = ['design-system/fc-tokens.css', 'src/styles/workspace.css', 'src/styles/task-guidance.css']
+const reset = `*{box-sizing:border-box}body,h1,h2,h3,p,ul,ol,dl,dd,figure{margin:0}
+  button,select,input,textarea{font:inherit;color:inherit}button:enabled,summary{cursor:pointer}
+  button:disabled{opacity:.6;cursor:not-allowed}svg,img{max-width:100%}
+  .preview-bar{display:flex;align-items:center;gap:9px;border-bottom:var(--rule);padding:10px 4%;background:white}
+  .preview-bar strong{font-size:15px}.preview-bar span:last-child{margin-left:auto;color:var(--muted);font-size:12px}
+  @media(max-width:460px){.preview-bar{gap:6px}.preview-bar span:last-child{max-width:48%;text-align:right}}`
+
+export async function previewHtml(name: Preview) {
+  if (!['product','commerce','finance','growth','handoff'].includes(name)) throw Error('Unknown exercise')
+  const start = `import {createRoot} from 'react-dom/client'
+    import View from './tests/previews/${name}'
+    createRoot(document.getElementById('root')).render(<View/>)`
+  const result = await build({
+    stdin:{contents:start,resolveDir:process.cwd(),loader:'tsx'}, bundle:true, write:false, outdir:'out',
+    platform:'browser', format:'iife', target:'es2020', jsx:'automatic', minify:true, legalComments:'inline',
+    define:{'process.env.NODE_ENV':'"production"'}, metafile:true,
+  })
+  for (const file of Object.keys(result.metafile.inputs)) {
+    if (/(?:^|\/)src\/(?:app|lib\/(?:actions|supabase|ai))\/|(?:^|\/)node_modules\/(?:@supabase|resend|@anthropic-ai)\//.test(file))
+      throw Error('Exercise cannot import live application adapters')
+  }
+  const script=result.outputFiles.find(file=>file.path.endsWith('.js'))
+  assert.ok(script)
+  const extra=result.outputFiles.filter(file=>file.path.endsWith('.css')).map(f=>f.text)
+  const sheets=await Promise.all(styles.map(file=>readFile(file,'utf8')))
+  const policy="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'"
+  return `<!doctype html><html lang="ja"><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="${policy}">
+  <meta name="viewport" content="width=device-width,initial-scale=1"><title>BAO Connect · 検証用</title>
+  <style>${[reset,...sheets,...extra].join('\n').replace(/<\/style/gi,'<\\/style')}</style>
+  <body class="preview"><header class="preview-bar"><span aria-hidden="true" class="login-mark">B</span><strong>BAO Connect</strong>
+  <span>模擬データ · 外部送信なし</span></header><div id="root"></div>
+  <script>${script.text.replace(/<\/script/gi,'<\\/script')}</script></body></html>`
+}
+
+type Snapshot = (suffix:string, fullPage?:boolean)=>Promise<void>
+export async function withPreview(name: Preview, width: number, run:(page:Page,snap:Snapshot)=>Promise<void>) {
+  const html = await previewHtml(name)
+  const browser = await chromium.launch({channel:'chrome',headless:true,args:[
+    '--disable-background-networking','--disable-component-update','--host-resolver-rules=MAP * ~NOTFOUND',
+  ]})
+  try {
+    const context=await browser.newContext({viewport:{width,height:width<600?844:900},serviceWorkers:'block'})
+    const failures:string[]=[]
+    await context.route('**/*',r=>{failures.push('outbound '+r.request().resourceType());return r.abort()})
+    const page=await context.newPage()
+    context.on('page',()=>failures.push('unexpected navigation'))
+    page.on('pageerror',e=>failures.push('page '+e.name))
+    page.on('console',e=>{if(e.type()==='error')failures.push('console error')})
+    page.setDefaultTimeout(7500)
+    await page.setContent(html)
+    await page.locator('#root > *').first().waitFor()
+    const fits=()=>page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1)
+    assert.ok(await fits(),'page overflows on entry')
+    await run(page,async(suffix,fullPage=false)=>{
+      assert.match(suffix,/^[a-z0-9-]+$/)
+      assert.ok(await fits(),'page overflows at '+suffix)
+      const dir=process.env.BAO_PREVIEW_OUTPUT
+      if (!dir) return
+      await mkdir(dir,{recursive:true})
+      await page.screenshot({path:join(dir,`${name}-${width}-${suffix}.png`),fullPage,animations:'disabled'})
+    })
+    assert.ok(await fits(),'page overflows after operation')
+    assert.deepEqual(failures,[])
+  } finally { await browser.close() }
+}
