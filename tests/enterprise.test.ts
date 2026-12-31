@@ -25,6 +25,23 @@ test('法人専用の500個の契約を申請し、別の責任者の社内決�
   assert.deepEqual(c,enterpriseSample())
 })
 
+test('配分の行順だけが違う場合は同じ審査・決裁・分納履歴を保ち、数量の入れ替えは拒否する',()=>{
+  const c=enterpriseSample(),review=reviewEnterprise(c)
+  const approved=approveEnterprise(c,review,c.approver)
+  const consent=enterpriseConsent(c,approved)
+  c.allocations.reverse()
+  const supplied=structuredClone(c.allocations)
+  assert.deepEqual(reviewEnterprise(c),review)
+  assert.deepEqual(enterpriseHistory(c,review),enterpriseEvents())
+  assert.equal(approveEnterprise(c,review,c.approver),approved)
+  assert.deepEqual(enterpriseConsent(c,approved),consent)
+  assert.deepEqual(c.allocations,supplied)
+  c.allocations[0].quantity-=100
+  c.allocations[1].quantity+=100
+  assert.throws(()=>enterpriseConsent(c,approved),/元の決裁/)
+  assert.throws(()=>enterpriseHistory(c,reviewEnterprise(c)),/履歴/)
+})
+
 test('別会社・本人決裁・退職・期限切れ・重複委任では審査を進めない',()=>{
   const c=enterpriseSample()
   const review=reviewEnterprise(c)

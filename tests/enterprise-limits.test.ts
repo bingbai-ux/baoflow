@@ -2,7 +2,8 @@ import test, { type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { PGlite } from '@electric-sql/pglite'
-import { approveEnterprise, enterpriseConsent, enterpriseSample, reviewEnterprise } from './fixtures/enterprise'
+import type { ClientScope } from '../src/lib/contracts/work'
+import { approveEnterprise, enterpriseConsent, enterpriseSample, requireReceiptAccess, reviewEnterprise } from './fixtures/enterprise'
 
 const id=(n:number)=>'50000000-0000-4000-8000-'+String(n).padStart(12,'0')
 const client=id(1),approver=id(2),finance=id(3)
@@ -164,6 +165,7 @@ test('登録した8個80円の枠を9個99円に載せ替えず、確保後も�
 async function registered(db:PGlite,c=enterpriseSample()){
   const decision=approveEnterprise(c,reviewEnterprise(c),c.approver)
   const consent=enterpriseConsent(c,decision)
+  const evidence=JSON.stringify(consent)
   const {remainingAnnual,budgetJpy,creditJpy,overdue}=c.contract
   const {clientId,approverId,requestId,revision,quantity,amountJpy,approvedAt,expiresAt,applicantId}=consent
   assert.deepEqual([quantity,amountJpy],[500,13200])
@@ -174,7 +176,7 @@ async function registered(db:PGlite,c=enterpriseSample()){
     (request_id,client_id,applicant,revision,units,amount_jpy,approver,approved_at,expires_at,decision)
     values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
     [requestId,clientId,applicantId,revision,quantity,amountJpy,approverId,new Date(approvedAt).toISOString(),
-      expiresAt,JSON.stringify(consent)])
+      expiresAt,evidence])
   const event='select test_enterprise.apply_event($1,$2,$3,$4,$5,$6,$7,$8,null,$9)'
   // Raw submissions are only for exercising the SQL refusal paths below.
   const submit=(action:string,key:number,at:string,terms:string|null)=>
@@ -186,13 +188,36 @@ async function registered(db:PGlite,c=enterpriseSample()){
       where request_id=$1 and client_id=$2 and applicant=$3 and revision=$4 and units=$5 and amount_jpy=$6
         and approver=$7 and approved_at=$8 and expires_at=$9 and decision=$10 for update`,
       [requestId,clientId,applicantId,revision,quantity,amountJpy,approverId,new Date(approvedAt).toISOString(),
-        expiresAt,JSON.stringify(consent)])
+        expiresAt,evidence])
     if(match.rows.length!==1)throw Error('登録した申請と決裁を照合してください')
     const current=enterpriseConsent(c,decision)
     return tx.query(event,[clientId,approverId,requestId,revision,action,id(key),
       new Date(c.nowMs).toISOString(),amount,JSON.stringify(current)])
   })
-  return {apply,submit,consent,clientId}
+  // Recover only the posted operation. Never dispatch apply_event on a miss,
+  // and never infer a past hold from the application's later stage.
+  const receipt=async(scope:ClientScope,action:'approve'|'confirm',operationId:string)=>{
+    scope=structuredClone(scope)
+    requireReceiptAccess(c,decision,scope)
+    const {rows}=await db.query<{action:string;posted_at:Date;units:number;amount_jpy:number}>(`
+      select j.action,j.posted_at,r.units,j.amount_jpy
+      from test_enterprise.journal j
+      join test_enterprise.application r using(client_id,request_id,revision)
+      join test_enterprise.account a using(client_id)
+      where j.operation_id=$1 and j.action=$2 and j.client_id=$3 and j.actor=$4
+        and j.request_id=$5 and j.revision=$6 and j.decision=$7 and r.decision=j.decision
+        and j.actor=r.approver and j.actor=a.approver and r.applicant=$8
+        and j.amount_jpy=r.amount_jpy and r.amount_jpy=$9 and r.units=$10
+        and r.approved_at=$11 and r.expires_at=$12
+        and j.posted_at>=r.approved_at and j.posted_at<r.expires_at`,
+      [operationId,action,scope.clientId,scope.actorId,requestId,revision,evidence,applicantId,
+        amountJpy,quantity,new Date(approvedAt).toISOString(),expiresAt])
+    requireReceiptAccess(c,decision,scope)
+    const row=rows[0]
+    if(rows.length!==1 || row.posted_at.getTime()>c.nowMs)throw Error('元の受付記録を照合してください')
+    return {action:row.action,postedAt:row.posted_at.toISOString(),quantity:row.units,amountJpy:row.amount_jpy}
+  }
+  return {apply,submit,receipt,consent,clientId}
 }
 
 test('500個の社内決裁と同じ版・税込13,200円を1件だけ確保し、確定で未収へ移す',async t=>{
@@ -208,6 +233,52 @@ test('500個の社内決裁と同じ版・税込13,200円を1件だけ確保し�
   await apply('confirm',32)
   assert.deepEqual(await check(),{...reserved,held_jpy:0,outstanding_jpy:13200})
   assert.deepEqual(await balance(),initial)
+})
+
+test('応答不明なら決裁本人が元の受付を照会し、別時刻や別番号の再送で二重計上しない',async t=>{
+  const {db}=await scenario(t)
+  const c=enterpriseSample(),{apply,receipt,consent,clientId}=await registered(db,c)
+  const state=async()=> (await db.query(`
+    select units::int,budget_jpy::int,credit_jpy::int,held_jpy::int,outstanding_jpy::int,
+      (select count(*)::int from test_enterprise.journal where client_id=$1) as events
+    from test_enterprise.available where client_id=$1`,[clientId])).rows[0]
+  const hold={action:'approve',postedAt:new Date(c.nowMs).toISOString(),quantity:500,amountJpy:13200}
+  const readHold=()=>receipt(c.approver,'approve',id(31))
+  await assert.rejects(readHold(),/受付/)
+  // Lose both responses after commit. A lookup never issues a second command.
+  await apply('approve',31)
+  c.nowMs++
+  await assert.rejects(apply('approve',31),/operation changed/)
+  await assert.rejects(apply('approve',35),/invalid stage/)
+  await assert.rejects(receipt(c.approver,'confirm',id(31)),/受付/)
+  await assert.rejects(receipt(c.approver,'approve',id(999)),/受付/)
+  assert.deepEqual(await readHold(),hold)
+  const reserved={units:500,budget_jpy:36800,credit_jpy:16800,held_jpy:13200,outstanding_jpy:0,events:1}
+  assert.deepEqual(await state(),reserved)
+  const confirm={...hold,action:'confirm',postedAt:new Date(c.nowMs).toISOString()}
+  c.allocations.reverse()
+  await apply('confirm',32)
+  c.nowMs++
+  await assert.rejects(apply('confirm',32),/operation changed/)
+  await assert.rejects(apply('confirm',33),/invalid stage/)
+  const read=()=>receipt(c.approver,'confirm',id(32))
+  assert.deepEqual(await Promise.all([read(),read()]),[confirm,confirm])
+  assert.deepEqual(await readHold(),hold)
+  for(const actor of [c.siteA,c.applicant,{...c.approver,clientId:id(888)},{...c.approver,actorId:id(999)}])
+    await assert.rejects(receipt(actor,'confirm',id(32)),/委任/)
+  c.nowMs=Date.parse(consent.expiresAt)
+  assert.deepEqual(await read(),confirm)
+  const pending=read()
+  c.grants[1].active=false
+  await assert.rejects(pending,/委任/)
+  await assert.rejects(read(),/委任/)
+  c.grants[1].active=true
+  c.revision++
+  await assert.rejects(read(),/申請版/)
+  c.revision--
+  c.nowMs=Date.parse(c.grants[1].until)
+  await assert.rejects(read(),/期限/)
+  assert.deepEqual(await state(),{...reserved,held_jpy:0,outstanding_jpy:13200,events:2})
 })
 
 test('決裁済みの拠点、契約、期限と版が変われば数量・金額が同じでも確定と再送を拒否する',async t=>{

@@ -187,9 +187,13 @@ export function reviewEnterprise(c:EnterpriseCase,intent:CheckoutIntent=c.intent
   })
   if(sites.length!==2||sites.reduce((sum,s)=>sum+s.quantity,0)!==l.quantity)
     throw Error('2拠点への配分が申請数量と一致しません')
+  // Site IDs, not array positions, identify deliveries. Only reorder after
+  // checking every address, quantity, due date and uniqueness above.
+  const bySite=(a:{siteId:string},b:{siteId:string})=>t.siteIds.indexOf(a.siteId)-t.siteIds.indexOf(b.siteId)
+  sites.sort(bySite)
   // Internal equality check against a server-side review snapshot only.
   // This is not a signature, an approval token or an address for a recipient.
-  const stamp=snapshot([intent,c.revision,t,writer,reviewer,offer,design,c.allocations,sites])
+  const stamp=snapshot([intent,c.revision,t,writer,reviewer,offer,design,c.allocations.slice().sort(bySite),sites])
   return {state:'review' as const,stamp,requestId:intent.requestId,clientId:t.clientId,quantity:l.quantity,
     cartons:l.quantity/packing.unitsPerCarton,amountJpy:t.amountJpy,contractVersion:t.version,
     approverId:approver.actorId,sites}
@@ -223,6 +227,18 @@ function requireDecision(c:EnterpriseCase,approved:Approved){
   const record=decisions.get(c)?.get(approved.requestId)
   if(record?.result!==approved||!same(approved,record.copy))
     throw Error('承認記録を照合してください')
+}
+
+// Reading a past receipt is not permission to submit again. Today's delegation
+// still applies, but a later quote expiry must not hide the stored result.
+export function requireReceiptAccess(c:EnterpriseCase,approved:Approved,scope:ClientScope){
+  requireDecision(c,approved)
+  const actor=permission(c,scope,'approve')
+  if(actor.actorId!==approved.approverId || actor.clientId!==approved.clientId ||
+     c.contract.approverId!==actor.actorId || c.intent.clientId!==approved.clientId ||
+     c.intent.requestId!==approved.requestId || c.revision!==approved.revision ||
+     !Number.isSafeInteger(c.nowMs) || c.nowMs<approved.approvedAt)
+    throw Error('決裁本人と元の申請版を照合してください')
 }
 
 // For the isolated limits exercise only. Reopen the original decision and
