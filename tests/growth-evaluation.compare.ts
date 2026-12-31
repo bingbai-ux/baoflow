@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { assess, pilotWeights } from '../src/lib/growth/lead'
-import type { evaluateGrowth, Intake } from './fixtures/growth-evaluation'
+import { evaluateGrowth, type FollowUp, type Intake } from './fixtures/growth-evaluation'
 
 type Result=ReturnType<typeof evaluateGrowth>
 const equal={potential:20,fit:20,timing:20,contact:20,profit:20}
@@ -20,7 +20,7 @@ export function bindIntake(fixed:readonly Intake[]) {
   }
 }
 
-// Post-hoc reference only. Both rankings see the same January intake and
+// The reference was post-hoc for 601–608. Both rankings see the same January intake and
 // exactly the same pairs. Outcomes, costs and work time are never predictors.
 function compareRankings(intake:readonly Intake[],original:Result) {
   const records=new Map(original.rows.map(r=>[r.key,r]))
@@ -62,17 +62,58 @@ function compareRankings(intake:readonly Intake[],original:Result) {
   return {rows,pending,missing,possible,compared,omitted,pilot,reference}
 }
 
-// Keep the first-run program and its output unchanged. Only read the eight
-// literal intake tuples after checking the entire fixed file (including outcomes).
-if(process.argv[1]===fileURLToPath(import.meta.url)){
-  const hash=(s:string)=>createHash('sha256').update(s).digest('hex')
+const hash=(s:string)=>createHash('sha256').update(s).digest('hex')
+// Only read the eight literal intake tuples after checking the entire fixed file.
+function firstIntake(){
   assert.deepEqual(pilotWeights,{potential:30,fit:25,timing:20,contact:10,profit:15})
+  assert.deepEqual(equal,{potential:20,fit:20,timing:20,contact:20,profit:20})
   const method=readFileSync(new URL('./fixtures/growth-evaluation.ts',import.meta.url),'utf8')
   assert.equal(hash(method),'79da71a898601f3f2edc46788fb83fa8518a6c1e68eb2d24900b43cabd75833b','固定した観察期間または評価方法が異なります')
   const source=readFileSync(new URL('./growth-evaluation.synthetic.ts',import.meta.url),'utf8')
   assert.equal(hash(source),'091adbee30030a9dbba9c6f06918095252e094fcbceecb5a163fa0010de9b5e6','固定試料が異なります')
   const intake:Intake[]=source.split('\n').slice(5,13).map(line=>JSON.parse(line.trim().replace(/,$/,'')))
   assert.deepEqual(intake.map(r=>r[0]),[601,602,603,604,605,606,607,608])
+  return intake
+}
+
+export function requireDistinct(previous:readonly Intake[],next:readonly Intake[]){
+  const keys=new Set(previous.map(r=>r[0]))
+  const profiles=new Set(previous.map(r=>JSON.stringify(r.slice(1))))
+  for(const row of next){
+    const [key,...values]=row
+    assert.ok(values.length===5 && values.every(v=>v===null || Number.isSafeInteger(v) && v>=0 && v<=100),
+      '受付5項目は0〜100の整数または明示した欠測に限ります')
+    const profile=JSON.stringify(values)
+    assert.ok(!keys.has(key) && !profiles.has(profile),'相談番号または受付5項目が重複しています')
+    keys.add(key)
+    profiles.add(profile)
+  }
+}
+
+type Bounds={allLower:number|null;allHigher:number|null}
+// A nomination for further checking only. These extremes are not confidence intervals.
+export function nextCheck(pilot:Bounds,reference:Bounds){
+  if(pilot.allLower===null || pilot.allHigher===null ||
+     reference.allLower===null || reference.allHigher===null)return 'hold'
+  if(pilot.allLower>Math.max(0.5,reference.allHigher))return 'pilot'
+  if(reference.allLower>Math.max(0.5,pilot.allHigher))return 'reference'
+  return 'hold'
+}
+
+// One predeclared batch. Never import the new inputs from automated regression tests.
+export function compareAdditional(intake:readonly Intake[],followUp:readonly FollowUp[]){
+  assert.equal(intake.length,8)
+  assert.ok(intake.every(([key])=>key<101||key>106),'既知の回帰例を使用できません')
+  requireDistinct(firstIntake(),intake)
+  const compare=bindIntake(intake)
+  const result=evaluateGrowth(intake,followUp)
+  const paired=compare(intake,result)
+  return {...paired,won:result.conversion.won,lost:result.conversion.lost,
+    next:nextCheck(paired.pilot,paired.reference)}
+}
+
+if(process.argv[1]===fileURLToPath(import.meta.url)){
+  const intake=firstIntake()
   const compareRankings=bindIntake(intake)
   const output=readFileSync(0,'utf8').trim()
   assert.equal(hash(output),'2cb23966f266cce0cb9e79cef75a130b7d80ca248785504d1d997519507e4220','既知8件の回帰出力が異なります')

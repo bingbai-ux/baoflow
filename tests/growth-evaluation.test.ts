@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { evaluateGrowth, type FollowUp, type Intake } from './fixtures/growth-evaluation'
-import { bindIntake } from './growth-evaluation.compare'
+import { bindIntake, nextCheck, requireDistinct } from './growth-evaluation.compare'
 
 // Known checks only. The separately fixed batch is never imported here.
 const sale={wonOn:'2027-01-05',bookedJpy:2533,costJpy:1800}
@@ -59,6 +59,26 @@ test('比較時の受付の抜け、重複、根拠や既知集計の差替え�
   assert.throws(()=>compareRankings([[101,99,80,60,40,20],...known.slice(1)],original))
   assert.throws(()=>compareRankings(known,{...original,conversion:{...original.conversion,compared:6}}))
   assert.deepEqual(compareRankings(known,{...original,rows:[...original.rows].reverse()}),compareRankings(known,original))
+})
+
+test('未使用の条件は番号と5項目の両方で照合し、番号だけの変更・組内重複を拒否',()=>{
+  const [first,second]=known
+  requireDistinct([first],[second])
+  assert.throws(()=>requireDistinct([first],[[101,60,60,60,60,60]]),/重複/)
+  assert.throws(()=>requireDistinct([second],[[101,60,60,60,60,60]]),/重複/)
+  assert.throws(()=>requireDistinct([first],[second,second]),/重複/)
+})
+
+test('欠測の両端が重なるか接する、下限が半分以下、比較不能の場合は両方式とも保留',()=>{
+  const band=(allLower:number|null,allHigher:number|null)=>({allLower,allHigher})
+  const low=band(0.25,0.5),high=band(0.75,1)
+  assert.equal(nextCheck(high,low),'pilot')
+  assert.equal(nextCheck(low,high),'reference')
+  for(const [a,b] of [[low,low],[low,band(0.5,0.75)],[band(0,0.25),band(0.5,1)],
+    [band(0.5,0.75),high],[band(0,1),high],[band(null,null),high]]){
+    assert.equal(nextCheck(a,b),'hold')
+    assert.equal(nextCheck(b,a),'hold')
+  }
 })
 
 test('成約しても売上未確定・原価不明は粗利不明。確認済みの赤字・0円・人の介入なしを区別する',()=>{
