@@ -1,9 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { PGlite } from '@electric-sql/pglite'
-import { readCrmFields } from '../src/lib/growth/crm'
+import { CrmReadError, crmDraftReader, readCrmFields } from '../src/lib/growth/crm'
+import { jobFor, SalesFlow } from '../src/lib/growth/sales'
 import type { Lead, Observation } from './growth-priority'
-import { account, example, id, reviewer } from './fixtures/growth'
+import { accepted, account, event, example, exercise, id, mockPlanner, reviewer } from './fixtures/growth'
 import { sales } from './fixtures/standard-cup'
 import { prepareGrowthCrm } from './fixtures/growth-crm'
 import { summarizeCaseOperations } from './fixtures/growth-crm-fields'
@@ -11,7 +12,7 @@ import { summarizeCaseOperations } from './fixtures/growth-crm-fields'
 test('GROWTH-003 | 1件の受付から案件の合意まで、読める記録と不足を分ける',async t=>{
   const db=new PGlite()
   try {
-    const {save,record,one,growth}=await prepareGrowthCrm(db)
+    const {save,record,one,growth,authorizationStamp}=await prepareGrowthCrm(db)
     const follow={owner_id:sales.actorId,due_on:'2027-01-06',next_action:'営業の資料を照合'}
     const requestId=id(970)
     // #9 supplies now() for all four timestamps in this one transaction.
@@ -49,8 +50,10 @@ test('GROWTH-003 | 1件の受付から案件の合意まで、読める記録と
        where e.request_id=$1 and d.id=$2 and e.created_at=d.created_at
          and d.created_at=c.linked_at and c.linked_at=p.created_at`,[requestId,target.dealId])
 
-    // Change only the in-memory timestamps, then discard each variation of this same case.
-    type Changes={opened?:string;created?:string|null;linked?:string;event?:string;agreed?:string|null;recorded?:string}
+    // Roll back each timing variation, including the unbound order used to test #9 link.
+    const priorDeal=id(978),priorAgreement=id(979)
+    type Changes={opened?:string;created?:string|null;linked?:string;event?:string;agreed?:string|null;recorded?:string;
+      priorOrder?:'earlier'|'same-time'}
     async function withTimes(change:Changes,check:()=>Promise<void>){
       await db.exec('begin; reset role')
       try {
@@ -64,6 +67,14 @@ test('GROWTH-003 | 1件の受付から案件の合意まで、読める記録と
           await db.query('update sales_lead_events set created_at=$2 where request_id=$1',[id(972),change.event])
         if(change.agreed!==undefined)
           await db.query('update order_agreements set agreed_at=$2 where id=$1',[agreementId,change.agreed])
+        if(change.priorOrder){
+          const gap=change.priorOrder==='earlier'?'1 day':'0 seconds'
+          await db.query(`insert into deals(id,deal_code,deal_name,client_id,contact_id,sales_user_id,created_at)
+            values ($1,'PRIOR-CUP','合成の受注済み紙カップ',$2,$3,$4,now()-2*$5::interval)`,
+            [priorDeal,lead.clientId,lead.contactId,sales.actorId,gap])
+          await db.query(`insert into order_agreements(id,deal_id,status,agreed_at,seq)
+            values ($1,$2,'agreed',now()-$3::interval,1)`,[priorAgreement,priorDeal,gap])
+        }
         // The real writer sets the clock. Append a disposable revision in this fixture only,
         // keeping the original evidence and acquisition date intact in every variation.
         if(change.recorded!==undefined)
@@ -111,7 +122,7 @@ test('GROWTH-003 | 1件の受付から案件の合意まで、読める記録と
             permission:'unknown',evidenceVersion:0,recordedAt:null,agreed:false,agreementId:null,seq:null,wonOn:null})
           return result
         },
-      },sales,target),denied)
+      },sales,target),error=>error instanceof CrmReadError && error.reason==='permission')
       assert.equal(calls,1)
       assert.deepEqual(await evidenceTiming(),[])
     })
@@ -135,6 +146,106 @@ test('GROWTH-003 | 1件の受付から案件の合意まで、読める記録と
       const forged={...target,humanSeconds:0,expenses:[],result:'lost'}
       assert.deepEqual(await readCrmFields(db,sales,forged),row)
     })
+
+    await t.test('営業窓口の接続・審査担当・相談版を固定し、別人や別版に確認結果を渡さない',async()=>{
+      const assignment={...example,ref:lead}
+      assert.throws(()=>crmDraftReader({actor:reviewer,db},target,assignment,{growth}),CrmReadError)
+      assert.throws(()=>crmDraftReader({actor:sales,db},target,{...assignment,evidenceVersion:2},{growth}),CrmReadError)
+      const guard=crmDraftReader({actor:sales,db},target,assignment,{growth})
+      await assert.rejects(guard.growth({...reviewer,actorId:id(991)},lead),CrmReadError)
+      await assert.rejects(guard.growth(sales,{...lead,version:lead.version+1}),CrmReadError)
+      assert.equal(await guard.growth(reviewer,lead),'allowed')
+    })
+
+    // Only metadata leaves #9. Check it before rollback so a write during a rejected
+    // review or handoff cannot be masked by restoring the fixture.
+    const sourceMark=()=>one(`
+      select q.version,q.owner_id,q.case_count,q.won,(ev.data->>'revision')::integer as revision,
+             ev.data#>>'{history,0,at}' as recorded,ev.data->>'decision' as permission
+        from sales_lead_queue q cross join lateral phase1_lead_evidence(q.id,q.client_id,null,null) ev(data)
+       where q.id=$1 and q.client_id=$2`,[lead.leadId,lead.clientId])
+    // The queue receipt and planner are synthetic. #9 and the existing review/release code run.
+    const changes=['停止','許諾不明','担当移管','許諾版更新','取得失敗'] as const
+    for(const [stage,change] of [
+      ['対照','変更なし'] as const,
+      ...changes.map(c=>['審査前',c] as const),
+      ...changes.map(c=>['引渡し前',c] as const),
+    ])
+        await t.test(stage==='対照'?'変更なしでは独立審査後に同じ相談の参照だけを返す':
+          stage+'の'+change+'で保留し、復旧しても旧稿の引渡しは0件',async()=>{
+          const before=await read()
+          const request={...event,lead,sourceId:lead.leadId,revision:lead.version}
+          const {source:queue,engine}=exercise()
+          queue.record={...example,ref:lead,ownerId:before.source.owner,
+            evidence:consent,evidenceVersion:before.source.evidenceVersion}
+          queue.lease={...queue.lease!,...jobFor(request,sales)}
+          let offline=false,reads=0,checks=0,delivered=0
+          const connection={
+            async query<T>(sql:string,values:(string|number)[]){
+              reads++
+              if(offline)throw Error('合成の読取中断')
+              return db.query<T>(sql,values)
+            },
+          }
+          const guard=crmDraftReader({actor:sales,db:connection},target,queue.record,{
+            growth:(scope,ref)=>{checks++;return growth(scope,ref)},
+          })
+          const flow=new SalesFlow(engine,{
+            ...guard,current:()=>queue.current(),now:()=>queue.now(),lookup:job=>queue.lookup(job),
+            authorizationStamp,archive:null,
+          },mockPlanner)
+          const draft=await flow.prepare(request,sales)
+          queue.complete()
+          const review=()=>flow.review(reviewer,draft.requestId,accepted)
+          const release=async()=>{await flow.handoff(sales,draft.requestId);delivered++}
+          if(stage==='対照'){
+            const mark=await sourceMark()
+            const atReview=[checks,reads]
+            assert.equal((await review()).decision,'recommend')
+            assert.ok(checks>atReview[0]&&reads>atReview[1])
+            const atRelease=[checks,reads]
+            const ref=await flow.handoff(sales,draft.requestId)
+            assert.deepEqual(ref,lead)
+            assert.ok(checks>atRelease[0]&&reads>atRelease[1])
+            assert.equal(flow.reviews.length,1)
+            assert.deepEqual(await sourceMark(),mark)
+            assert.deepEqual(await read(),before)
+            return
+          }
+          if(stage==='引渡し前')assert.equal((await review()).decision,'recommend')
+          const history=structuredClone(flow.reviews)
+          const plan=structuredClone(draft)
+          const priorChecks=checks,priorReads=reads
+          await db.exec('begin')
+          try {
+            if(change==='担当移管')
+              await save({...follow,action:'follow',lead_id:lead.leadId,version:String(lead.version),
+                owner_id:reviewer.actorId,note:'合成の担当交替'},id(990))
+            else if(change==='取得失敗')offline=true
+            else await record(lead,1,{...consent,stopped:change==='停止',
+              consent:change==='許諾不明'?'unknown':'granted'})
+
+            const permission=change==='停止'||change==='許諾不明'
+            const reason=change==='取得失敗'?'unavailable':'mismatch'
+            const mark=await sourceMark()
+            const attempt=stage==='審査前'?review():release()
+            if(permission)await assert.rejects(attempt,/連絡を保留/)
+            else await assert.rejects(attempt,error=>error instanceof CrmReadError && error.reason===reason)
+            assert.equal(checks,priorChecks+1)
+            assert.equal(reads,priorReads+(permission?0:1))
+            if(stage==='審査前')await assert.rejects(release(),/独立審査/)
+            assert.deepEqual(await sourceMark(),mark)
+          } finally {
+            offline=false
+            await db.exec('rollback')
+          }
+          assert.deepEqual(await read(),before)
+          if(stage==='審査前')await assert.rejects(review(),/保留/)
+          await assert.rejects(release(),/独立審査|保留/)
+          assert.deepEqual(flow.reviews,history)
+          assert.deepEqual(draft,plan)
+          assert.equal(delivered,0)
+        })
 
     await t.test('取得日は変えず、根拠の記録時刻が受付前・未来なら現在の許可があっても保留',async()=>{
       const now=(await read()).source.recordedAt
@@ -245,6 +356,35 @@ test('GROWTH-003 | 1件の受付から案件の合意まで、読める記録と
       assert.deepEqual(row.missing,['evaluationIds','intakePermission','validThrough','ratings',
         'bookedJpy','costJpy','expenses','humanSeconds'])
       assert.equal(row.status,'hold')
+    })
+
+    await t.test('同一法人の受注済み案件を後から紐付けても新規営業の成約に含めない',async()=>{
+      const baseline=await read()
+      assert.equal(baseline.source.agreementId,agreementId)
+      // Equal timestamps isolate the operation type from the chronological guard.
+      for(const priorOrder of ['earlier','same-time'] as const){
+        await withTimes({priorOrder},async()=>{
+          const link=await save({action:'link',lead_id:lead.leadId,version:String(lead.version),
+            client_id:lead.clientId,deal_id:priorDeal,channel:'assisted'},id(980))
+          assert.equal(link.deal_id,priorDeal)
+          const current={...target,lead:{...lead,version:link.version}}
+          const verified=await one<{earlier:boolean}>(`
+            select a.agreed_at<c.linked_at as earlier
+              from sales_lead_cases c join sales_lead_events e on e.deal_id=c.deal_id and e.lead_id=c.lead_id
+              join deals d on d.id=c.deal_id and d.client_id=$3 and d.contact_id=$4
+              join order_agreements a on a.deal_id=d.id and a.status='agreed' and a.id=$5
+             where c.lead_id=$1 and c.deal_id=$2 and c.agreed and not c.missing_evidence
+               and e.action='link' and e.version=$6 and e.created_at=c.linked_at
+               and d.created_at<=a.agreed_at and a.agreed_at<=c.linked_at`,
+            [lead.leadId,priorDeal,lead.clientId,lead.contactId,priorAgreement,link.version])
+          assert.equal(verified.earlier,priorOrder==='earlier')
+          assert.equal(await growth(sales,current.lead),'allowed')
+          const fresh=await readCrmFields(db,sales,current)
+          assert.deepEqual(fresh,{...baseline,source:{...baseline.source,version:link.version}})
+          await assert.rejects(readCrmFields(db,sales,{...current,dealId:priorDeal}),denied)
+        })
+        assert.deepEqual(await read(),baseline)
+      }
     })
 
     await t.test('受付の1マイクロ秒前の合意は拒否',async()=>{

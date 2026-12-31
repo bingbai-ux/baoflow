@@ -1,6 +1,6 @@
-import type { GrowthDecision, JobRequest, LeadRef, StaffScope } from '../contracts/work'
+import type { GrowthDecision, JobRequest, LeadReader, LeadRef, StaffScope } from '../contracts/work'
 import { requireTool } from './engine'
-import { canonicalId } from './lead'
+import { canonicalId, type Opportunity } from './lead'
 
 // The server supplies the authenticated connection, scope and expected versions.
 // This read does not enqueue a job or grant permission to contact anyone.
@@ -10,6 +10,16 @@ type Row = {
   intakeOn:string;intakeOwner:string;owner:string;permission:GrowthDecision
   evidenceVersion:number;recordedAt:string|null
   agreed:boolean;agreementId:string|null;seq:number|null;wonOn:string|null
+}
+
+export class CrmReadError extends Error {
+  constructor(readonly reason:'permission'|'mismatch'|'unavailable'){
+    super(reason==='unavailable'?'顧客台帳を取得できません。再確認まで保留です':'担当・受付・案件・利用条件を確認できません')
+  }
+}
+
+async function obtain<T>(read:()=>Promise<T>){
+  try{return await read()}catch{throw new CrmReadError('unavailable')}
 }
 
 export async function readCrmFields(db:Reader, actor:StaffScope, target:CrmTarget) {
@@ -26,7 +36,7 @@ export async function readCrmFields(db:Reader, actor:StaffScope, target:CrmTarge
   }
   // #9 project records the binding and its event with the same transaction timestamp.
   // A later link to an existing deal has different chronology and is outside this exercise.
-  const {rows}=await db.query<Row>(`
+  const {rows}=await obtain(()=>db.query<Row>(`
     select (e.created_at at time zone 'Asia/Tokyo')::date::text as "intakeOn",
            e.owner_id as "intakeOwner", q.owner_id as owner,
            phase1_lead_growth(q.id,q.client_id,d.contact_id) as permission,
@@ -51,12 +61,13 @@ export async function readCrmFields(db:Reader, actor:StaffScope, target:CrmTarge
        and ((not c.agreed and a.id is null)
          or (c.agreed and isfinite(a.agreed_at)
              and a.agreed_at between c.linked_at and statement_timestamp()))`,
-    [source.owner_id,role,requestId,dealId,contactId,source.source_id,clientId,source.revision,evidenceVersion])
+    [source.owner_id,role,requestId,dealId,contactId,source.source_id,clientId,source.revision,evidenceVersion]))
   const row=rows[0]
-  if(rows.length!==1 || row.owner!==actorId || row.permission!=='allowed' ||
-     row.evidenceVersion!==evidenceVersion || evidenceVersion===0 ||
-     !row.recordedAt || !Number.isFinite(Date.parse(row.recordedAt)))
-    throw Error('担当・受付・案件・利用条件を確認できません')
+  if(rows.length!==1 || row.owner!==actorId || row.evidenceVersion!==evidenceVersion)
+    throw new CrmReadError('mismatch')
+  if(row.permission==='unknown' || row.permission==='stopped')throw new CrmReadError('permission')
+  if(row.permission!=='allowed' || evidenceVersion===0 || !row.recordedAt || !Number.isFinite(Date.parse(row.recordedAt)))
+    throw new CrmReadError('unavailable')
   if(row.agreed && (!row.agreementId || !row.wonOn || !row.seq || !Number.isSafeInteger(row.seq) || row.seq<1))
     throw Error('合意の番号・版・日付を確認できません')
 
@@ -74,4 +85,34 @@ export async function readCrmFields(db:Reader, actor:StaffScope, target:CrmTarge
       ...(row.agreed ? [] : ['contactOutcome']),'bookedJpy','costJpy','expenses','humanSeconds'],
     status:'hold',
   } as const
+}
+
+// Use only on the server. The assigned salesperson's authenticated connection is
+// separate from the acting user's permission check. The reviewer gets no CRM fields.
+export function crmDraftReader(
+  session:Readonly<{actor:StaffScope;db:Reader}>,
+  target:CrmTarget,
+  assignment:Pick<Opportunity,'ownerId'|'reviewerId'|'ref'|'evidenceVersion'>,
+  caller:LeadReader,
+):LeadReader {
+  const {db,actor:{actorId,role}}=session
+  const {ownerId,reviewerId}=assignment
+  const pinned=structuredClone(target)
+  const sameLead=(r:LeadRef)=>r.leadId===pinned.lead.leadId && r.clientId===pinned.lead.clientId &&
+    r.contactId===pinned.lead.contactId && r.version===pinned.lead.version
+  if(role!=='sales' || ownerId!==actorId || !canonicalId(reviewerId) || ownerId===reviewerId ||
+      !sameLead(assignment.ref) || assignment.evidenceVersion!==pinned.evidenceVersion)
+    throw new CrmReadError('mismatch')
+
+  return {
+    async growth(scope,ref){
+      const assigned=scope.role==='sales' && scope.actorId===ownerId
+      const reviewing=scope.role==='admin' && scope.actorId===reviewerId
+      if((!assigned && !reviewing) || !sameLead(ref))throw new CrmReadError('mismatch')
+      const decision=await obtain(()=>caller.growth({...scope},{...ref}))
+      if(decision==='stopped' || decision==='unknown')return decision
+      if(decision!=='allowed')throw new CrmReadError('unavailable')
+      return (await readCrmFields(db,{actorId,role},pinned)).source.permission
+    },
+  }
 }
