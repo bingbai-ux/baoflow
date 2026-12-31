@@ -134,11 +134,16 @@ export const corrected:LeadEvent={...event,eventId:id(902),revision:2,lead:{...l
 // The queue's leases use its own database clock. Anchor the synthetic sale
 // and both independent sets of terms to the actual review year in that test.
 export function correctedFactsOn(wonOn:string):Outcome{
+  return datedOutcome(wonOn,'corrected')
+}
+export function datedOutcome(wonOn:string,which:'original'|'corrected'):Outcome{
+  const source=which==='original'?event:corrected
   const year=wonOn.slice(0,4)
   const withYear=<T extends {term:Term}>(entry:T)=>({...entry,
     term:{...entry.term,starts_on:year+'-01-01',ends_on:year+'-12-31',created_at:year+'-01-01T00:00:00+09:00'}})
-  return {...facts,lead:corrected.lead,wonOn,allocations:facts.allocations.map(withYear),
-    link:{...facts.link,lead_version:corrected.lead.version},
-    ...referralRecord({...referralReview,evidenceId:id(904),wonOn,lead:{...corrected.lead},entries:referralReview.entries.map(withYear)})}
+  return {...facts,lead:source.lead,wonOn,allocations:facts.allocations.map(withYear),
+    link:{...facts.link,lead_version:source.lead.version},
+    ...referralRecord({...referralReview,evidenceId:id(which==='original'?905:904),wonOn,
+      lead:{...source.lead},entries:referralReview.entries.map(withYear)})}
 }
 export const correctedFacts=correctedFactsOn(facts.wonOn)

@@ -48,7 +48,8 @@ function session(project){
 
 const require=createRequire(import.meta.url)
 const {claimDraft,currentEvent,currentRecord,exerciseConnection,isolatedJob,setupArchive}=require('./fixtures/growth-archive.ts')
-const {id,pilot,mockPlanner,accepted,reviewer,alternateIdentity}=require('./fixtures/growth.ts')
+const {id,pilot,mockPlanner,accepted,reviewer,alternateIdentity,director,datedOutcome,conditions,campaignCosts}=require('./fixtures/growth.ts')
+const {adviseCurrentGrowth}=require('../src/lib/growth/director.ts')
 const {sales}=require('./fixtures/standard-cup.ts')
 const {dateInJapan}=require('../src/lib/leads/lead.ts')
 const policy={...pilot,maxUnits:5}
@@ -238,6 +239,34 @@ async function marketing(project){
     assert.deepEqual(worker.flow.reviews,[verdict])
     await checkSaved(db,original,verdict,0)
     assert.equal(calls,1)
+    // Only the draft, review and usage live in the disposable DB. Simulate
+    // the staff budget changing after COMMIT and before its acknowledgement.
+    step='budget changes during acknowledgement after reconnect'
+    const funds={...conditions,paidMediaJpy:620,
+      comparison:{evidence:'合成の対照',baselineGrossJpy:100,trialGrossJpy:700}}
+    const costs=campaignCosts(datedOutcome(nextDay,'original'),funds)
+    const approved=()=>adviseCurrentGrowth(director,worker.flow,sales,started.eventId,costs)
+    const archive=worker.source.archive
+    const decide=archive.decide
+    let decisions=0
+    archive.decide=async(binding,check)=>{
+      const result=await decide(binding,check)
+      if(++decisions===2)costs.replace({...funds,availableBudgetJpy:0})
+      return result
+    }
+    try{await assert.rejects(approved(),/費用.*保留/)}
+    finally{archive.decide=decide}
+    assert.equal(decisions,2)
+    const held=await approved()
+    assert.equal(held.proposalJpy,null)
+    assert.deepEqual(held.reasons,['予算枠と提案額を確認'])
+    costs.replace(funds)
+    const proposal=await approved()
+    assert.deepEqual([proposal.bookedJpy,proposal.referralJpy,proposal.contributionJpy,proposal.proposalJpy],
+      [2533,80,13,300])
+    assert.deepEqual(worker.flow.reviews,[verdict])
+    assert.equal(calls,1)
+    await checkSaved(db,original,verdict,0)
     // The alternate queue lease still uses real database time.
     await assert.rejects(isolatedJob(db,alternate,model,policy).flow.prepare(other,sales),/上限/)
     await checkSaved(db,original,verdict,0)
@@ -334,4 +363,4 @@ async function salesWithdrawal(project){
 
 await isolated(marketing)
 await isolated(salesWithdrawal)
-console.log('PASS isolated growth: marketing 4 verified waits, sales 1 withdrawal wait. Each used 2 backends, 1 reviewed draft, 2/5 units. Marketing resumed once on the next JST day. Licence expiry and sales stop each persisted one withdrawal. Both sandboxes removed.')
+console.log('PASS isolated growth: marketing 4 verified waits, sales 1 withdrawal wait. Each used 2 backends, 1 reviewed draft, 2/5 units. Marketing resumed with one review on the next JST day. Synthetic budget changed during reply: held, 0 no proposal, 600 rechecked 300. Licence expiry and sales stop each persisted one withdrawal. Both sandboxes removed.')

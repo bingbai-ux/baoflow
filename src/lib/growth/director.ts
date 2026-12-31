@@ -56,6 +56,7 @@ export async function adviseCurrentGrowth(scope:StaffScope,flow:SalesFlow,owner:
   if(scope.role!=='admin'||!canonicalId(scope.actorId)||!(flow instanceof SalesFlow))
     throw Error('施策を確認できる担当と集客の審査を照合してください')
   owner=structuredClone(owner)
+  let confirmed:(()=>boolean)|undefined
   // Read the independent cost source once, inside the same synchronous
   // decision as the current referral. No cost snapshot crosses a queue wait.
   return flow.campaign(owner,requestId,(lead,day)=>{
@@ -66,10 +67,17 @@ export async function adviseCurrentGrowth(scope:StaffScope,flow:SalesFlow,owner:
     const authority=input.facts.referralAuthority
     const stamp=stableRecord(input)
     const result=evaluate(scope,lead,input.facts,input.conditions,true)
-    if(version!==costRevision(costs) || authority!==input.facts.referralAuthority || stamp!==stableRecord(input))
-      throw Error('取得した費用・紹介条件が変わりました。再照合まで保留です')
+    const unchanged=()=>version===costRevision(costs) && authority===input.facts.referralAuthority &&
+      stamp===stableRecord(input)
+    if(!unchanged())throw Error('取得した費用・紹介条件が変わりました。再照合まで保留です')
+    // Only archived decisions wait again. Revalidate the evidence for a
+    // known fee (including zero) before checking the enclosing revision.
+    confirmed=()=>{
+      if(result.referralJpy!==null && !authority?.confirms(input.facts.referralReview))return false
+      return unchanged()
+    }
     return result
-  })
+  },()=>confirmed?.()===true)
 }
 
 function evaluate(scope:StaffScope,lead:LeadRef,facts:Outcome,conditions:Conditions,current:boolean){

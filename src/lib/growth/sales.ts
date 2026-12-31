@@ -161,7 +161,8 @@ export class SalesFlow {
     return this.#release(scope,requestId,use,lead=>lead)
   }
 
-  async campaign<T>(scope:StaffScope,requestId:string,decide:(lead:LeadRef,day:string)=>T):Promise<T>{
+  async campaign<T>(scope:StaffScope,requestId:string,decide:(lead:LeadRef,day:string)=>T,
+    currentOnReply?:()=>boolean):Promise<T>{
     scope=structuredClone(scope)
     const hold='独立審査の時刻と判定日を照合できません。集客の実績と提案を保留します'
     const start=this.#decisionTime()
@@ -177,11 +178,11 @@ export class SalesFlow {
       previous=at
     }
     await this.#release(scope,requestId,'marketing',()=>undefined,observe)
-    return this.#release(scope,requestId,'marketing',lead=>decide(lead,day),observe)
+    return this.#release(scope,requestId,'marketing',lead=>decide(lead,day),observe,currentOnReply)
   }
 
   async #release<T>(scope:StaffScope,requestId:string,use:Assignment,decide:(lead:LeadRef)=>T,
-    observe?:(at:number,draft:Draft,review:Assessment)=>void):Promise<T> {
+    observe?:(at:number,draft:Draft,review:Assessment)=>void,currentOnReply?:()=>boolean):Promise<T> {
     scope=structuredClone(scope)
     const current=this.#current
     const last=this.#history.at(-1)
@@ -228,8 +229,16 @@ export class SalesFlow {
     try{
       if(!this.#archive)return release(null)
       const result=await this.#archive.decide(current.binding,release)
-      // The archive may acknowledge a decision after the day or rights changed.
-      if(observe)check()
+      // A different reader can record a withdrawal before the writer's
+      // acknowledgement reaches us. Re-read the receipt once, then check
+      // local permission and terms without computing a second offer.
+      this.#match(current,await this.#archive.read(current.binding))
+      check()
+      if(currentOnReply){
+        try{
+          if(currentOnReply()!==true)throw Error('費用・紹介条件の再照合まで保留です')
+        }finally{check()}
+      }
       return result
     }catch(error){
       // Only write after leaving the archive transaction, never recursively.

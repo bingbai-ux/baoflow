@@ -258,6 +258,107 @@ test('集客 | 保管先が判定を返すまでに翌日になれば実績も�
   assert.equal((await propose()).proposalJpy,300)
 })
 
+for(const assignment of ['sales','marketing'] as const){
+  test(assignment+' | 保存先の判定直後に別担当が停止を確定したら応答を渡さない',async()=>{
+    const {owner,other,flow,observer,archive,state}=sharedReview(assignment)
+    await approve(flow,owner)
+    let decisions=0
+    const decide=archive.decide
+    archive.decide=async(binding,check)=>{
+      const result=await decide(binding,check)
+      if(++decisions===(assignment==='sales'?1:2)){
+        other.decision='stopped'
+        await assert.rejects(observer.prepare(event,sales),/保留/)
+      }
+      return result
+    }
+    const release=async()=>assignment==='sales'?(await flow.handoff(sales,key)).version:
+      (await adviseCurrentGrowth(director,flow,sales,key,campaignCosts(facts,costs))).proposalJpy
+    const during=await release().catch(held)
+    assert.equal(state.withdrawn,true)
+    assert.equal(await release().catch(held),null)
+    assert.equal(during,null)
+  })
+}
+
+for(const mode of ['変更なし','予算600→0','予算を戻す','版不明','版取得失敗'] as const){
+  test('集客 | 保存先の最終判定から応答までに費用が変わるか確認できなくなればその回を保留する '+mode,async()=>{
+    const {owner,flow,archive,state}=sharedReview('marketing')
+    await approve(flow,owner)
+    const ledger=campaignCosts(facts,costs)
+    let decisions=0,reads=0,awaitingResponse=false
+    const decide=archive.decide
+    archive.decide=async(binding,check)=>{
+      const result=await decide(binding,check)
+      if(++decisions===2){
+        awaitingResponse=true
+        if(mode==='予算600→0'||mode==='予算を戻す')ledger.replace({...costs,availableBudgetJpy:0})
+        if(mode==='予算を戻す')ledger.replace(costs)
+      }
+      return result
+    }
+    const propose=()=>adviseCurrentGrowth(director,flow,sales,key,{
+      revision(){
+        if(awaitingResponse && mode==='版不明')return null
+        if(awaitingResponse && mode==='版取得失敗')throw Error('台帳の版を取得できない')
+        return ledger.revision()
+      },
+      read(){reads++;return ledger.read()},
+    })
+    if(mode==='変更なし')assert.equal((await propose()).proposalJpy,300)
+    else await assert.rejects(propose(),/費用.*保留/)
+    assert.deepEqual([decisions,reads,state.withdrawn,flow.reviews.length],[2,1,false,1])
+    awaitingResponse=false
+    const current=await propose()
+    assert.deepEqual([reads,state.withdrawn,flow.reviews.length],[2,false,1])
+    assert.equal(current.proposalJpy,mode==='予算600→0'?null:300)
+    assert.deepEqual(current.reasons,mode==='予算600→0'?['予算枠と提案額を確認']:[])
+  })
+}
+
+test('集客 | 保存先の最終判定から応答までに紹介審査が撤回されたら古い採算を返さない',async()=>{
+  const {owner,flow,archive,state}=sharedReview('marketing')
+  await approve(flow,owner)
+  const original=facts.referralReview
+  assert.ok(original)
+  let withdrawn=false,decisions=0
+  const authority=new ReferralAuthority(original,()=>withdrawn?null:original)
+  const ledger=campaignCosts({...facts,referralAuthority:authority},costs)
+  const decide=archive.decide
+  archive.decide=async(binding,check)=>{
+    const result=await decide(binding,check)
+    if(++decisions===2)withdrawn=true
+    return result
+  }
+  const propose=()=>adviseCurrentGrowth(director,flow,sales,key,ledger)
+  await assert.rejects(propose(),/紹介.*保留/)
+  assert.equal(state.withdrawn,false)
+  withdrawn=false
+  const current=await propose()
+  assert.deepEqual([current.referralJpy,current.contributionJpy,current.proposalJpy],[null,null,null])
+  assert.ok(current.reasons.includes('紹介条件と配分を確認'))
+  assert.equal(flow.reviews.length,1)
+})
+
+test('集客 | 保存先の応答を受けて紹介条件を再確認する間の素材期限も見落とさない',async()=>{
+  const {owner,flow,state}=sharedReview('marketing')
+  await approve(flow,owner)
+  const original=facts.referralReview
+  assert.ok(original)
+  const expiry=Date.parse(owner.record.guide.validUntil)
+  let now=expiry-1,calls=0
+  owner.now=()=>now
+  const authority=new ReferralAuthority(original,()=>{
+    if(++calls===2)now=expiry
+    return original
+  })
+  const ledger=campaignCosts({...facts,referralAuthority:authority},costs)
+  await assert.rejects(adviseCurrentGrowth(director,flow,sales,key,ledger),/保留|停止/)
+  assert.deepEqual([calls,state.withdrawn],[2,true])
+  now=expiry-1
+  await assert.rejects(adviseCurrentGrowth(director,flow,sales,key,ledger),/保留|停止/)
+})
+
 test('素材権の期限が実在しない日なら営業・集客のどちらも原稿を作らない',async()=>{
   for(const assignment of ['sales','marketing'] as const){
     const {source,flow,engine}=exercise(pilot,mockPlanner,assignment)
