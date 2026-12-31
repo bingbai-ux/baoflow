@@ -24,11 +24,11 @@ export type WarehouseMonth = Holding & Readonly<{
 }>
 
 const holdingKeys=['clientId','itemId','locationId','unit','packingRevision','specRevision','sku'] as const
-function sameHolding(expected:Holding,actual:Holding){
+export function sameHolding(expected:Holding,actual:Holding){
   return !!actual && holdingKeys.every(k=>expected[k]===actual[k])
 }
 
-function packageFor(holding:Holding,offer:CatalogOffer,master:StockMaster) {
+export function packageFor(holding:Holding,offer:CatalogOffer,master:StockMaster) {
   const {product,packing}=offer
   check(matchesStockMaster(master,offer) && [holding.itemId,holding.locationId,holding.clientId].every(id) &&
     packing && fitsProduct(product,packing) && product.standard===true &&
@@ -37,6 +37,33 @@ function packageFor(holding:Holding,offer:CatalogOffer,master:StockMaster) {
     holding.packingRevision===packing.packingRevision && holding.specRevision===product.specRevision &&
     holding.sku===product.sku && holding.unit===product.unit,'商品、梱包の版と保管場所を確認してください')
   return packing
+}
+
+// The monthly statement and the lot reconciliation read the same ledger.
+export function orderedMovements(holding:Holding,rows:readonly Movement[],through:string,month?:string){
+  const seen=new Set<string>()
+  for(const movement of rows){
+    check(id(movement.id) && !seen.has(movement.id) && movement.item_id===holding.itemId &&
+      movement.quantity_unit===holding.unit && typeof movement.occurred_on==='string' && isoDay(movement.occurred_on) &&
+      (month===undefined || movement.occurred_on.slice(0,7)===month) &&
+      typeof movement.created_at==='string' && isoDay(movement.created_at.slice(0,10)) &&
+      /T\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(movement.created_at) &&
+      Date.parse(movement.created_at)<=Date.parse(through) &&
+      ((movement.tx_type==='inbound' && amount(movement.quantity_delta,1)) ||
+       (movement.tx_type==='outbound' && Number.isSafeInteger(movement.quantity_delta) && movement.quantity_delta<0)),
+    '月報の入出庫に重複、未照合の調整または対象外の明細があります')
+    seen.add(movement.id)
+  }
+  // Inventory history can arrive newest-first. Replay by operating day and
+  // creation time, never by array order or an arbitrary UUID tie-break.
+  const ordered=[...rows].sort((a,b)=>
+    Date.parse(a.occurred_on)-Date.parse(b.occurred_on) || Date.parse(a.created_at)-Date.parse(b.created_at))
+  for(const [index,movement] of ordered.entries()){
+    const last=ordered[index-1]
+    check(!last || last.occurred_on!==movement.occurred_on ||
+      Date.parse(last.created_at)<Date.parse(movement.created_at),'同日の入出庫順を確認してください')
+  }
+  return ordered
 }
 
 // One certified month-end statement for the entire bill. Never infer a historical
@@ -49,30 +76,10 @@ export function reviewWarehouseBill(actor:StaffScope,offer:CatalogOffer,
     statement.contractRevision===terms.revision && statement.verified===true &&
     id(statement.evidenceId) && bill.input.basis===statement.evidenceId && bill.input.tax_rate===terms.taxRate,
   '倉庫の確定月報と契約版・請求根拠が一致しません')
-  const seen=new Set<string>()
   let units=statement.openingUnits,inbound=0,outbound=0
   check(amount(units) && amount(statement.closingUnits) && amount(statement.countedCartons),
     '月初と月末の実数を確認してください')
-  for(const movement of statement.movements){
-    check(id(movement.id) && !seen.has(movement.id) && movement.item_id===statement.itemId &&
-      movement.quantity_unit===statement.unit && isoDay(movement.occurred_on) &&
-      movement.occurred_on.slice(0,7)===statement.month &&
-      typeof movement.created_at==='string' && isoDay(movement.created_at.slice(0,10)) &&
-      /T\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(movement.created_at) &&
-      Date.parse(movement.created_at)<=Date.parse(bill.created_at) &&
-      ((movement.tx_type==='inbound' && amount(movement.quantity_delta,1)) ||
-       (movement.tx_type==='outbound' && amount(-movement.quantity_delta,1))),
-    '月報の入出庫に重複、未照合の調整または対象外の明細があります')
-    seen.add(movement.id)
-  }
-  // Inventory history can arrive newest-first. Replay by operating day and
-  // creation time, never by array order or an arbitrary UUID tie-break.
-  const ordered=[...statement.movements].sort((a,b)=>
-    Date.parse(a.occurred_on)-Date.parse(b.occurred_on) || Date.parse(a.created_at)-Date.parse(b.created_at))
-  for(const [index,movement] of ordered.entries()){
-    const last=ordered[index-1]
-    check(!last || last.occurred_on!==movement.occurred_on ||
-      Date.parse(last.created_at)<Date.parse(movement.created_at),'同日の入出庫順を確認してください')
+  for(const movement of orderedMovements(statement,statement.movements,bill.created_at,statement.month)){
     units+=movement.quantity_delta
     check(amount(units),'入出庫の順序と残数を確認してください')
     if(movement.tx_type==='inbound')inbound++
