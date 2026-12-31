@@ -1,8 +1,11 @@
-import { reviewTier, sameProduct, type CatalogOffer, type DesignRef } from '../contracts/catalog'
+import { reviewTier, sameProduct, type CatalogOffer, type DesignRef, type PriceBook } from '../contracts/catalog'
 import { taxOnSubtotal, type CheckoutIntent, type Delivery, type LineSelection } from '../contracts/operations'
 import type { ClientScope } from '../contracts/work'
 import { validQuantity, validTax } from '../process/offer-format'
-import { amount, cartonTotals, deliveryEstimate, sum, type Jpy, type Rates, type StoragePlan } from './forecast'
+import {
+  amount, cartonTotals, coverage, deliveryEstimate, quantityFor, sum, usageRate,
+  type Jpy, type Period, type Rates, type StoragePlan, type Usage,
+} from './forecast'
 
 export type Payment = 'transfer' | 'card' | 'split'
 export type Comparison = Readonly<{ planId: string | null; payment: Payment }>
@@ -10,8 +13,11 @@ export type Financing = Readonly<{
   clientId: string; reference: string; expiresAt: string; selections: readonly LineSelection[]
   principal: number; fee: Jpy; instalments: readonly number[]; dueDates?: readonly string[]
 }>
+// Older exercise books quote individual quantities only. An explicit minimum
+// belongs to this price revision and cannot be entered by the customer.
+type ShopPrice = PriceBook & Readonly<{ minimumUnits?: number | null }>
 export type Shop = Readonly<{
-  scope: ClientScope; nowMs: number; offer: CatalogOffer; design: DesignRef | null
+  scope: ClientScope; nowMs: number; offer: CatalogOffer & { readonly price: ShopPrice | null }; design: DesignRef | null
   addressId: string; rates: Rates; plans: readonly StoragePlan[]; financing: Financing | null
   // Bound by the trusted reader to the price book eligible for these delivery rates.
   // A bundled enterprise price must stay on the separate contract review path.
@@ -25,6 +31,9 @@ function standardTier(shop: Shop, quantity: number) {
   const row = reviewTier(shop.offer, shop.scope.clientId, quantity, shop.nowMs, 'exercise')
   if (row.state === 'review' && shop.deliveryPriceRevision !== shop.offer.price?.priceRevision)
     return quote('この商品価格に適用できる納品料金を確認してください')
+  const minimum = shop.offer.price?.minimumUnits
+  if (row.state === 'review' && minimum !== undefined && (!validQuantity(minimum) || quantity < minimum))
+    return quote('この見積の最低数量を確認してください')
   return row
 }
 
@@ -85,7 +94,8 @@ export function selectLine(shop: Shop, quantity: number, planId: string | null) 
   const stamp = stableStamp([lineKey(selection), product.catalogId, product.name, product.material, product.specification,
     product.basis.reference, packing.basis.reference, price.basis.reference,
     packing.outerMm, packing.unitsPerCarton, packing.grossGrams, price.expiresAt,
-    quoteId, unitJpy, netJpy, grossJpy, fees, rates.taxPercent])
+    quoteId, unitJpy, netJpy, grossJpy, fees, rates.taxPercent,
+    ...(price.minimumUnits === undefined ? [] : [price.minimumUnits])])
   return { state: 'line', selection, stamp, unitJpy, netJpy, grossJpy, totals, fees, plan } as const
 }
 
@@ -206,6 +216,43 @@ export function reviewCart(shop: Shop, cart: readonly CartEntry[], payment: Paym
 }
 
 export type Summary = Extract<ReturnType<typeof reviewCart>, { state: 'summary' }>
+
+// An optional comparison of one listed quantity. Never skip a held tier
+// to promote a larger purchase, or treat an expired book as a shortage.
+export function comparePeriod(shop: Shop, usage: Usage, duration: { length: number; period: Period },
+  { planId, payment }: Comparison) {
+  const required = duration?.period === 'day' || duration?.period === 'month'
+    ? quantityFor(usage, duration.length, duration.period) : null
+  if (required == null) {
+    const { state } = usageRate(usage)
+    return { state:state === 'ready' ? 'invalid' : state } as const
+  }
+  const hold = (reason: string) => ({ state:'quote', required, reason } as const)
+  const { product, packing, price } = shop.offer
+  const rows = priceRows(shop)
+  if (!packing || !price || !rows.length || rows.length !== price.tiers.length)
+    return hold('梱包と数量別の見積を確認してください')
+  const minimum = price.minimumUnits === undefined ? rows[0].quantity : price.minimumUnits
+  if (!validQuantity(minimum)) return hold('この見積の最低数量を確認してください')
+  const target = Math.max(required, minimum)
+  const row = rows.find(r => r.quantity >= target) ?? rows[rows.length - 1]
+  if (row.state === 'quote') return hold(row.reason)
+  const boxes = cartonTotals(product, packing, target)
+  if (!boxes || !validQuantity(boxes.cartons * packing.unitsPerCarton))
+    return hold('必要な箱数を確認してください')
+  const cartonQuantity = boxes.cartons * packing.unitsPerCarton
+  const line = selectLine(shop, row.quantity, planId)
+  if (line.state === 'quote') return hold(line.reason)
+  const summary = reviewCart(shop, [line], payment)
+  if (summary.state === 'quote') return hold(summary.reason)
+  if (summary.reason || summary.total == null) return hold(summary.reason ?? '総費用を確認してください')
+  if (row.quantity < required)
+    return { state:'shortage', required, cartonQuantity, missing:required - row.quantity } as const
+  if (row.quantity % packing.unitsPerCarton)
+    return { ...hold('端数箱を含むため、箱単位の見積を確認してください'), cartonQuantity } as const
+  return { state:'candidate', required, cartonQuantity, surplus:row.quantity - required,
+    span:coverage(usage, row.quantity), line, total:summary.total } as const
+}
 
 // Each tier stands alone. The cart must re-price its full set of lines, especially for financing.
 export function compareTier(shop: Shop, quantity: number, { planId, payment }: Comparison) {

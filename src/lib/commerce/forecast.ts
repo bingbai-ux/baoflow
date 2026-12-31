@@ -6,9 +6,11 @@ export type Usage = Readonly<{ text: string; period: Period }>
 
 // Keep the entered decimal as the source. A rounded /30 display must never become a new input.
 export function usageRate(input: Usage) {
+  if (typeof input?.text !== 'string' || !['day','month'].includes(input.period))
+    return { state: 'invalid' } as const
   const text = input.text.trim()
   if (!text) return { state: 'empty' } as const
-  if (!['day','month'].includes(input.period) || !/^\d{1,10}(?:\.\d{1,6})?$/.test(text))
+  if (!/^\d{1,10}(?:\.\d{1,6})?$/.test(text))
     return { state: 'invalid' } as const
   const scale = 10 ** (text.split('.')[1]?.length ?? 0)
   const count = Number(text.replace('.', '')) * (input.period === 'day' ? 30 : 1)
@@ -31,10 +33,13 @@ export function coverage(input: Usage, quantity: number) {
   return { days: months * 30, months }
 }
 
-export function quantityFor(input: Usage, months: number) {
+export function quantityFor(input: Usage, length: number, period: Period = 'month') {
   const rate = usageRate(input)
-  if (rate.state !== 'ready' || !validQuantity(months) || months > 12) return null
-  return Math.ceil(rate.count * months / rate.scale)
+  if (rate.state !== 'ready' || !validQuantity(length) || !['day','month'].includes(period) ||
+      length > (period === 'day' ? 360 : 12)) return null
+  // The 30-day numerator may exceed safe integer precision before division.
+  const denominator = BigInt(rate.scale * (period === 'day' ? 30 : 1))
+  return Number((BigInt(rate.count) * BigInt(length) + denominator - BigInt(1)) / denominator)
 }
 
 export function cartonTotals(product: Product, packing: Packing | null, quantity: number) {
