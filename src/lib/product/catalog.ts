@@ -149,7 +149,7 @@ export function reviewedCup(master:CupRevision):Reference {
     packingRevision:master.carton.packing.packingRevision,factoryId:master.carton.factoryId}
 }
 
-type CupPricing=Readonly<Pick<CupRevision,'detail'|'diagram'|'minimumUnits'> & {original:string}>
+type CupPricing=Readonly<{master:CupRevision;original:string}>
 function priceTerms(price:PriceBook) {
   return [price.clientId,price.sku,price.specRevision,price.packingRevision,price.priceRevision,price.unit,
     price.currency,price.expiresAt,price.basis.kind,price.basis.reference,price.tiers.map(t=>[
@@ -160,17 +160,21 @@ function priceTerms(price:PriceBook) {
 // supply side. Do not regenerate it from a later request or a basket.
 export function captureCupPricing(master:CupRevision,price:PriceBook):CupPricing {
   const original=JSON.stringify([reviewedCup(master).content,priceTerms(price)])
-  return structuredClone({original,detail:master.detail,diagram:master.diagram,minimumUnits:master.minimumUnits})
+  // Only the comparison value is frozen. The check reads the same current
+  // master as the artwork checks, including a replacement of the drawing.
+  return {original,master}
 }
 function currentPrice(pricing:CupPricing|null|undefined,product:Product,carton:CupRevision['carton'],
   material:CupMaterial,price:PriceBook) {
-  if (!pricing||!pricing.detail||!matchingMaterial(product,pricing.detail.material)||
-      pricing.detail.material.revision!==material.revision||
-      pricing.detail.material.basis.reference!==material.basis.reference)return false
-  const {detail,diagram,minimumUnits}=pricing
-  const master={product,carton,minimumUnits,detail,diagram}
+  const master=pricing?.master
+  const detail=master?.detail
+  if (!master||!detail||!matchingMaterial(product,detail.material)||
+      detail.material.revision!==material.revision||detail.material.basis.reference!==material.basis.reference||
+      price.tiers.some(t=>t.quantity<master.minimumUnits))return false
   const content=reviewContent(master,checkMaster(master))
-  return !!content&&pricing.original===JSON.stringify([content,priceTerms(price)])
+  if(!content||pricing.original!==JSON.stringify([content,priceTerms(price)]))return false
+  const presented={...master,product,carton}
+  return content===reviewContent(presented,checkMaster(presented))
 }
 
 // Material, selected factory and revision must agree before the carton can be

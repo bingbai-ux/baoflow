@@ -105,10 +105,14 @@ test('a reviewed factory offer expires at the earlier deadline and cannot outliv
     assert.equal((await linkedCupOffer(source,buyer,next,reply,now))?.state,'quote')
   }
   const pricing=source.pricing!
-  for(const current of [{...source,pricing:null},{...source,pricing:{...pricing,diagram:null}},
-    {...source,pricing:{...pricing,diagram:{...cupReplyExample.master.diagram,sha256:'f'.repeat(64)}}},
+  const combined=structuredClone(cupReplyExample)
+  combined.master.diagram.sha256='c'.repeat(64)
+  assert.equal((await linkedCupOffer(combined.source,buyer,selected,reply,now))?.state,'quote')
+  const replace=(changes:Partial<typeof pricing.master>)=>({...pricing,master:{...pricing.master,...changes}})
+  for(const current of [{...source,pricing:null},{...source,pricing:replace({diagram:null})},
+    {...source,pricing:replace({diagram:{...cupReplyExample.master.diagram,sha256:'f'.repeat(64)}})},
     {...source,material:{...source.material,basis:{...source.material.basis,reference:'別の素材確認書'}}},
-    {...source,pricing:{...pricing,minimumUnits:101}},
+    {...source,pricing:replace({minimumUnits:101})},
     {...source,cartons:[{...source.cartons[0],packing:{...source.cartons[0].packing,grossGrams:1400}}]}]){
     const result=await linkedCupOffer(current,buyer,selected,reply,now)
     assert.equal(result?.state,'quote')

@@ -97,7 +97,7 @@ export async function linkedCupOffer(source:CupSource,scope:ClientScope,
   if(!price||checked.state!=='review'||r.price_revision!==price.priceRevision||
      r.id!==checked.tier.quoteId||r.selling_price_jpy!==checked.tier.unitJpy||
      r.total_billing_jpy!==checked.tier.netJpy||r.total_billing_tax_jpy!==checked.tier.grossJpy||
-     selected.minimumUnits!==source.pricing?.minimumUnits)
+     selected.minimumUnits!==source.pricing?.master.minimumUnits)
     return hold('担当者が図面と素材の原本、採用された価格を再確認します。')
   const record=selected.review
   if(!record||typeof record.content!=='string'||!artworkId.test(record.id)||

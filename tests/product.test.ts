@@ -48,8 +48,8 @@ test('reject stale company, actor, product and material; no substitute packing o
     assert.equal(inspectCup(offer,detail).cubicMetres,null)
   }
   for(const current of [{...master,pricing:null},
-    {...master,pricing:{...pricing,diagram:{...reviewed.diagram,sha256:'a'.repeat(64)}}},
-    {...master,pricing:{...pricing,detail:{...detail,floorInsetMm:4.5}}},
+    {...master,pricing:{...pricing,master:{...reviewed,diagram:{...reviewed.diagram,sha256:'a'.repeat(64)}}}},
+    {...master,pricing:{...pricing,master:{...reviewed,detail:{...detail,floorInsetMm:4.5}}}},
     {...master,material:{...material,basis:{...material.basis,reference:'別の根拠'}}},
     {...master,price:{...priceBook,expiresAt:'2031-01-01T00:00:00.000Z'}}])
     assert.equal((await cupReader(current).offer(buyer,key))?.price,null)
