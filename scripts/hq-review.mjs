@@ -12,9 +12,9 @@ const base='87483f88980ba9a2ce25ae975ea8410ca56094b1'
 const perf='e101c8297b90c0f60157662c3f9fb981ac2296c7'
 const phase1='d3c60a9815b451a95325f0e14e1181233a575f2b'
 const fixed=/^[a-f0-9]{40}$/
-if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--journey-candidate','--journey-ui-candidate','--timing-candidate','--admission-candidate','--html'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
+if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--journey-candidate','--journey-ui-candidate','--talk-probe','--talk-candidate','--timing-candidate','--admission-candidate','--html'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
     process.argv.length!==(mode==='--html'?9:8)||mode==='--html'&&!out?.endsWith('.html')){
-  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--ui-candidate|--intake-candidate|--journey-candidate|--journey-ui-candidate|--timing-candidate|--admission-candidate|--html <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
+  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--ui-candidate|--intake-candidate|--journey-candidate|--journey-ui-candidate|--talk-probe|--talk-candidate|--timing-candidate|--admission-candidate|--html <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
 }
 const env={PATH:process.env.PATH,HOME:process.env.HOME,TMPDIR:process.env.TMPDIR,LANG:process.env.LANG,
   NEXT_TELEMETRY_DISABLED:'1',SUPABASE_TELEMETRY_DISABLED:'1',GIT_TERMINAL_PROMPT:'0'}
@@ -108,16 +108,28 @@ try{
       console.log('Isolated admission comparison. Timing tree',baseline)
     }
     console.log('Isolated timing only. Original tree',unmodified)
-  }else if(mode.endsWith('-candidate')){
+  }else if(mode==='--talk-probe'||mode.endsWith('-candidate')){
     const unmodified=tree
     // Only the two explicit journey modes add a wait to the original or full UI tree.
-    const checks=mode==='--journey-candidate'?[]:mode==='--intake-candidate'?[
+    const talk=mode==='--talk-probe'||mode==='--talk-candidate'
+    const checks=talk||mode==='--journey-candidate'?[]:mode==='--intake-candidate'?[
       ['intake','tests/e2e/process-stage6.spec.ts','d1df640f261188598ccce9637a6a79d18236e899'],
     ]:[
       ['invoice','src/components/process/invoice-panel.tsx','5f112010e78da6ad2f0972b1e6c5f2b7923d7a27'],
       ['chat','src/components/chat/case-chat.tsx','7e47176e197dfe282d3ba2c9b95657d7501a771d'],
       ['tax','src/lib/process/invoice-format.ts','dd2d5cc8bb39bbc788b2fb47c31d53d0d0bd6012'],
     ]
+    if(talk){
+      // The same early key event and original #9 markup are required on both sides.
+      const probe=['talk-probe','tests/local/phase1-talk-mail.spec.ts','448953c251669930e49685b4847dbac488e31823','cd6ceb5b46afcfb22ff26a981cd1e15d0c6f579e']
+      const focus=['talk-focus','src/components/deals/deal-flow.tsx','0f47e94e7d1a8274057f37ef133ac45550b6c0ef','8c8a7abfbb2e32a5af4e37b188a3470c01cbff35']
+      for(const [,path,expected] of [probe,focus,['panel','src/components/process/talk-panel.tsx','998a5db61743a52c32cc9af047c43e707819791a']]){
+        assert.equal(git(['rev-parse',phase1+':'+path]),expected)
+        assert.equal(git(['rev-parse',tree+':'+path]),expected,'Review upstream changes in '+path)
+      }
+      checks.push(probe)
+      if(mode==='--talk-candidate')checks.push(focus)
+    }
     if(mode==='--journey-candidate'||mode==='--journey-ui-candidate'){
       checks.push(['journey','tests/e2e/invite-journey.spec.ts','0433a9cc22d4f942b52d03e6e1e02dab46dc13b2','3232c96d2da54c453f120f28f47faf58e92fce07'])
     }
@@ -135,7 +147,7 @@ try{
       if(after)assert.equal(git(['rev-parse',next+':'+path]),after,'Review the candidate change in '+path)
       tree=next
     }
-    console.log('Test-only correction',mode,'unmodified tree',unmodified)
+    console.log('Isolated comparison',mode,'unmodified tree',unmodified)
   }
   assert.equal(git(['diff','--name-only',phase1,tree,'--','supabase']),'','Migration or policy set changed')
 }finally{rmSync(temp,{recursive:true,force:true})}
@@ -152,7 +164,7 @@ if(mode!=='--tree'){
   let keep=false
   try{
     symlinkSync(deps,join(path,'node_modules'),'dir')
-    if(mode==='--workspace'||mode.endsWith('-candidate')){
+    if(mode==='--workspace'||mode==='--talk-probe'||mode.endsWith('-candidate')){
       console.log('Review snapshot',snapshot,'at',path)
       console.log('After reviewing, remove only this temporary worktree and its dependency link.')
       keep=true

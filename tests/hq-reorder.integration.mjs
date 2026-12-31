@@ -397,21 +397,72 @@ test('manual selection and replenishment use the same originals with only price 
   t.diagnostic('Each path: 2 synthetic starts, 1 checked draft. On expiry, direct selection requires a quote and replenishment stops. Re-entry, correction returns and human seconds were not measured.')
 })
 
-// Test-only bridge into the existing local cart. Neither the proposed receipt
-// number nor the original approval is used to confirm the new selection.
-test('count Checkout events for manual selection and a test-seeded cart, with expiry held separately',async t=>{
+// C04 / O01. This synthetic order and its separately bound line stand in for
+// a history read. The portal's unrelated inspection example is not an order
+// reader. Keep this bridge inside the test, never pass an approval to Checkout.
+function startFromHistory(history,input,current,reuse){
+  const {source,published}=input
+  const {shop,choices}=current
+  const steps=[]
+  steps.push('read-history')
+  const order=operations.requireAgreement(history.order,ref,'synthetic')
+  const previous=structuredClone(history.line)
+  reorder.requireReorderAccess(buyer,itemId,source,now)
+  assert.deepEqual([source.order,source.ref,source.line],[order,ref,previous])
+  assert.deepEqual([shop.scope,shop.design,shop.addressId,shop.rates],
+    [buyer,previous.design,previous.delivery.addressId,history.rates])
+  assert.deepEqual([shop.offer.product,shop.offer.packing,standard.factoryPacking],
+    [history.product,history.factory.packing,history.factory])
+  assert.deepEqual(source.offer,shop.offer)
+  if(!reuse)return {steps,previous}
+
+  // On expiry the replenishment itself must stop. This harness explicitly
+  // opens ordinary quantity selection for a quote, not an automatic redirect.
+  const snapshot={...source,order,line:previous}
+  const propose=()=>reorder.reviewReorder(buyer,itemId,snapshot,published,now)
+  steps.push('check-proposal')
+  if(current.selected.state==='quote'){
+    assert.throws(propose,/価格の期限/)
+    steps.push('reselect-for-quote')
+    const held=cart.reselect(shop,previous,choices)
+    assert.equal(held.state,'quote')
+    assert.equal(held.reason,current.selected.reason)
+    return {steps,previous}
+  }
+  const review=propose()
+  assert.deepEqual(review.sourceOrder,ref)
+  steps.push('approve-draft')
+  const decision={kind:'approve-draft',requestId:randomUUID(),reviewKey:review.reviewKey}
+  const {intent}=reorder.approvedDraft(buyer,itemId,snapshot,published,now,decision).draft
+  assert.deepEqual(intent.lines,[previous])
+  steps.push('reselect')
+  const selected=cart.reselect(shop,intent.lines[0],choices)
+  assert.equal(selected.state,'line')
+  assert.deepEqual(selected.selection,previous)
+  return {steps,previous,requestId:intent.requestId,row:{selection:selected.selection,stamp:selected.stamp}}
+}
+
+test('count Checkout events from the same synthetic order history to confirmation or quote, including cart preparation',async t=>{
   const {valid,expired,before,line,open,stale}=pairedInputs()
+  const history=structuredClone({order:order100,line,factory:standard.factoryPacking,
+    product:standard.paperCup,rates:sampleShop.rates})
+  const original=structuredClone(history)
+  assert.throws(()=>startFromHistory({...history,order:{...order100,seq:2}},valid,open,true),/承認済みの注文版/)
+  assert.throws(()=>startFromHistory({...history,order:{...order100,clientId:'other'}},valid,open,true),/承認済みの注文版/)
   const html=(await preview.previewHtml('commerce')).replace(/<script>[\s\S]*<\/script>/,'')
   assert.ok(!html.includes('<script') && html.includes('id="root"') && html.includes('.co-shop'))
   const code=await build({stdin:{resolveDir:process.cwd(),loader:'tsx',contents:`
     import {createRoot} from 'react-dom/client'
     import {Checkout} from './src/components/commerce/checkout'
-    import {emptyBasket,saveBasket} from './src/lib/commerce/cart-store'
-    window.mount=async()=>{
-      const {viewer,choices,row}=window.inputs
+    import {emptyBasket,readBasket,saveBasket} from './src/lib/commerce/cart-store'
+    const log=window.observed={clicks:[],inputs:0,variants:0,reviews:[],preSaves:0}
+    window.readCart=choices=>readBasket(choices[0],choices)
+    window.prepareCart=async({choices,row})=>{
+      await saveBasket(choices[0],{...emptyBasket,revision:1,lines:[row]})
+      log.preSaves++
+    }
+    window.mount=({viewer,choices})=>{
       const shop=choices[0]
-      if(row) await saveBasket(shop,{...emptyBasket,revision:1,lines:[row]})
-      const log=window.observed={clicks:[],inputs:0,variants:0,reviews:[]}
       document.addEventListener('click',event=>{
         const button=event.target.closest('button')
         if(button)log.clicks.push(button.matches('.co-tier')?'quantity':button.textContent.trim())
@@ -431,16 +482,11 @@ test('count Checkout events for manual selection and a test-seeded cart, with ex
   try{
     for(const width of [390,1280]){
       const phone=width===390
-      // New exercise decision per run. A failed proposal opens no screen,
-      // so its missing event count must never enter the comparison as zero.
-      assert.throws(stale.proposal,/価格の期限/)
-      const decision={kind:'approve-draft',requestId:randomUUID(),reviewKey:open.proposal().reviewKey}
-      const {intent}=approve({...valid,decision}).draft
-      const selected=cart.reselect(open.shop,intent.lines[0],open.choices)
-      assert.equal(selected.state,'line')
-      assert.deepEqual(selected.selection,line)
-      for(const path of ['manual','seeded','expired']){
-        const seeded=path==='seeded', quote=path==='expired'
+      for(const path of ['manual','reuse','expired-manual','expired-reuse','prior-cart']){
+        const probe=path==='prior-cart'
+        const reuse=path.endsWith('reuse')
+        const quote=path.startsWith('expired')
+        const seeded=reuse&&!quote
         const choices=quote?stale.choices:open.choices
         const context=await browser.newContext({viewport:{width,height:phone?844:900},
           hasTouch:phone,isMobile:phone,serviceWorkers:'block',offline:true})
@@ -461,11 +507,45 @@ test('count Checkout events for manual selection and a test-seeded cart, with ex
           })
           await page.goto(here)
           assert.equal(await page.evaluate(()=>navigator.onLine),false)
-          await page.evaluate(inputs=>{Object.assign(window,{inputs})},{viewer:buyer,choices,
-            row:seeded?{selection:selected.selection,stamp:selected.stamp}:null})
           await page.addScriptTag({content:code.outputFiles[0].text})
-          await page.evaluate('window.mount()')
           const read=()=>page.evaluate('window.observed')
+          const inspect=(catalog=choices)=>page.evaluate(c=>window.readCart(c),catalog)
+          const save=row=>page.evaluate(input=>window.prepareCart(input),{choices,row})
+          const mount=catalog=>page.evaluate(input=>window.mount(input),{viewer:buyer,choices:catalog})
+          const {steps,previous,row,requestId}=startFromHistory(history,quote?expired:valid,
+            quote?stale:open,reuse||probe)
+          assert.deepEqual(await inspect(),{revision:0,lines:[],payment:'transfer',pending:null,accepted:[]})
+          if(probe){
+            // Outside the paired counts: a different cart wins the first
+            // write. History must neither replace it nor revive its old price.
+            const other=cart.selectLine(choices[1],previous.quantity,null)
+            assert.equal(other.state,'line')
+            assert.equal(other.selection.design.revision,'D2')
+            await save({selection:other.selection,stamp:other.stamp})
+            await assert.rejects(save(row),/別の画面でカートが変わりました/)
+            const kept=await inspect()
+            assert.equal(kept.revision,1)
+            assert.deepEqual(kept.lines,[{selection:other.selection,stamp:other.stamp}])
+            const old=await inspect(stale.choices)
+            assert.deepEqual(old.lines,[{selection:other.selection,stamp:''}])
+            await mount(stale.choices)
+            await page.getByRole('button',{name:'選び直す',exact:true}).waitFor()
+            assert.match(await page.locator('.co-end').innerText(),/有効な価格[\s\S]*D2/)
+            assert.equal(await page.getByRole('button',{name:/注文内容を確認|確認を完了/}).count(),0)
+            assert.deepEqual(await inspect(),kept)
+            assert.deepEqual([(await read()).reviews.length,failures],[0,[]])
+            t.diagnostic('Separate prior-cart probe at '+width+'px: D2 retained, expired price blocked.')
+            continue
+          }
+          const expected=seeded?['check-proposal','approve-draft','reselect']:
+            reuse?['check-proposal','reselect-for-quote']:[]
+          assert.deepEqual(steps,['read-history',...expected])
+          assert.equal(!!row,seeded)
+          if(row)await save(row)
+          const prepared=await inspect()
+          assert.equal(prepared.revision,seeded?1:0)
+          assert.deepEqual(prepared.lines,row?[row]:[])
+          await mount(choices)
           /** @param {string|RegExp} name */
           const press=async name=>{
             const button=page.getByRole('button',{name,exact:typeof name==='string'})
@@ -475,7 +555,7 @@ test('count Checkout events for manual selection and a test-seeded cart, with ex
           if(!seeded){
             await page.getByRole('heading',{name:'紙カップ 350ml'}).waitFor()
             assert.equal(await page.getByRole('combobox',{name:'商品・デザイン'}).inputValue(),'0')
-            await press(/^100個/)
+            await press(new RegExp('^'+previous.quantity+previous.unit))
             await press(quote?'見積条件を確認':'カートに入れる')
           }
           if(quote){
@@ -489,6 +569,10 @@ test('count Checkout events for manual selection and a test-seeded cart, with ex
             assert.equal((await read()).reviews.length,0)
             assert.equal(await page.getByRole('combobox',{name:'支払い方法'}).inputValue(),'transfer')
             assert.equal(await page.locator('.co-total strong').innerText(),'¥2,787')
+            const ready=await inspect()
+            assert.equal(ready.revision,1)
+            assert.deepEqual(ready.lines,[{selection:previous,stamp:open.selected.stamp}])
+            assert.deepEqual([ready.pending,ready.accepted],[null,[]])
             await press('注文内容を確認')
             await page.getByRole('heading',{name:'注文内容の確認'}).waitFor()
             assert.equal(await page.locator('.co-total strong').innerText(),'¥2,787')
@@ -497,29 +581,38 @@ test('count Checkout events for manual selection and a test-seeded cart, with ex
             await page.getByRole('heading',{name:'注文内容を確認しました'}).waitFor()
           }
           const observed=await read()
-          const {inputs,variants,reviews}=observed
+          const {inputs,variants,reviews,preSaves}=observed
           /** @type {string[]} */
           const clicks=observed.clicks
           const confirm=['注文内容を確認','確認を完了']
           assert.deepEqual(clicks,quote?['quantity','見積条件を確認']:seeded?confirm:['quantity','カートに入れる',...confirm])
           assert.deepEqual([inputs,variants,reviews.length],[0,0,quote?0:1])
+          const final=await inspect()
+          assert.equal(preSaves,seeded?1:0)
+          assert.deepEqual([final.revision,final.lines,final.pending,final.accepted.length],
+            [quote?0:3,[],null,quote?0:1])
           if(!quote){
-            assert.notEqual(reviews[0].requestId,intent.requestId)
-            assert.deepEqual(reviews[0],{...intent,requestId:reviews[0].requestId})
+            assert.ok(drafts.requestNumber(reviews[0].requestId))
+            assert.notEqual(reviews[0].requestId,requestId)
+            assert.notEqual(reviews[0].requestId,valid.decision.requestId)
+            assert.deepEqual(final.accepted,[await drafts.reviewFingerprint({stamp:cart.selectionKey([previous])})])
+            assert.deepEqual(reviews[0],{clientId:buyer.clientId,dealId:null,lines:[previous],requestId:reviews[0].requestId})
           }
           assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1))
           assert.deepEqual(failures,[])
-          t.diagnostic(JSON.stringify({width,path,buttonClicks:clicks.length,inputs,variants,
+          t.diagnostic(JSON.stringify({width,path,steps,preSaves,checkoutSaves:final.revision-preSaves,
+            buttonClicks:clicks.length,inputs,variants,
             quantitySelections:clicks.filter(s=>s==='quantity').length,
             back:clicks.filter(s=>/戻る|見直す|選び直す/.test(s)).length,
             reviewOpens:clicks.filter(s=>s==='注文内容を確認').length,
             quoteOpens:clicks.filter(s=>s==='見積条件を確認').length,
-            checkoutConfirmations:reviews.length}))
+            checkoutConfirmations:reviews.length,businessReturnRate:null,humanSeconds:null}))
         }finally{await context.close()}
       }
     }
     assert.deepEqual({valid,expired,sampleChoices},before)
-    t.diagnostic('Test bridge only. Expired proposal stopped before Checkout. Its screen events, business returns and human seconds are unmeasured.')
+    assert.deepEqual(history,original)
+    t.diagnostic('Test-only history bridge. Count browser actions separately from automated steps and saved cart revisions. Expired proposals stop; the harness opens ordinary quote selection. No measured human effort or return rate.')
   }finally{await browser.close()}
 })
 
