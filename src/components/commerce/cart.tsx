@@ -120,7 +120,7 @@ export function Costs({ summary, shop, select }: {
       <p>商品全体で税の端数を処理するため、請求前に金額を再確認します。納品・保管費は別計算です。</p>
     </div>}
     {payment === 'split' && fee != null && financing && <details>
-      <summary>金融会社の提示額（{financing.instalments.length}回） <ChevronDown size={16} /></summary>
+      <summary>金融会社の提示額の例（{financing.instalments.length}回） <ChevronDown size={16} /></summary>
       <dl className="co-values">{financing.instalments.map((n,i) =>
         <div key={i}><dt>{i+1}回目 · {financing.dueDates?.[i]}</dt><dd>{yen(n)}</dd></div>)}</dl>
     </details>}

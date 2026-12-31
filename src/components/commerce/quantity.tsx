@@ -2,8 +2,8 @@
 
 import { useEffect, useId, useState, type ReactNode, type RefObject } from 'react'
 import { ArrowLeft, Check, ChevronDown } from 'lucide-react'
-import { compareTier, priceRows, type Comparison, type Payment, type Shop } from '../../lib/commerce/checkout'
-import { cartonTotals, coverage, displayRate, quantityFor, usageRate, type Jpy, type Period, type StoragePlan, type Usage } from '../../lib/commerce/forecast'
+import { comparePeriod, compareTier, priceRows, type Comparison, type Payment, type Shop } from '../../lib/commerce/checkout'
+import { cartonTotals, coverage, displayRate, usageRate, type Jpy, type Period, type StoragePlan, type Usage } from '../../lib/commerce/forecast'
 import { validQuantity } from '../../lib/process/offer-format'
 
 export const number = (n: number, digits = 2) => n.toLocaleString('ja-JP', { maximumFractionDigits: digits })
@@ -113,8 +113,9 @@ export function Quantity({ shop, catalog, switchShop, quantity, select, draft, u
     return rows.length ? null : ''
   })
   const rate = usageRate(usage)
-  const required = quantityFor(usage, months)
-  const enough = required != null && rows.find(row => row.state === 'review' && row.quantity >= required)
+  const estimateForPeriod = comparePeriod(shop, usage, {length:months,period:'month'}, comparison)
+  const required = 'required' in estimateForPeriod ? estimateForPeriod.required : null
+  const enough = estimateForPeriod.state === 'candidate' ? estimateForPeriod.line.selection.quantity : null
   const invalid = rate.state === 'invalid' || rate.state === 'unknown'
   const notice = useId()
   const quantityId = useId()
@@ -179,7 +180,10 @@ export function Quantity({ shop, catalog, switchShop, quantity, select, draft, u
             {[1,2,3,6,12].map(m => <option key={m} value={m}>{m}か月分</option>)}
           </select>
           <span>必要量 <b>{number(required)}{product.unit}</b>
-            {custom === null && !enough && <small>一覧の数量では不足します</small>}</span>
+            {custom === null && estimateForPeriod.state === 'shortage' &&
+              <small>一覧の最大数量では{number(estimateForPeriod.missing)}{product.unit}不足します</small>}
+            {custom === null && estimateForPeriod.state === 'quote' &&
+              <small>候補は要見積。{estimateForPeriod.reason}</small>}</span>
         </div>}
         {estimate && (rate.state === 'ready' || estimate.notice) && <>
           {rate.state === 'ready' && <label className="co-consent">
@@ -214,7 +218,7 @@ export function Quantity({ shop, catalog, switchShop, quantity, select, draft, u
           </div>
           {deliveryIssue && <p role="alert" className="co-warning" id={deliveryAlert}>{deliveryIssue}</p>}
           <p className="hub-note">保管料と送料は税別。支払見込は入出庫・作業・配送・税込。
-            {payment === 'split' && '分割料は金融会社の提示額です。'}
+            {payment === 'split' && '分割料は仮の例です。実際の条件は金融会社の確認が必要です。'}
             {payment === 'transfer' && '振込手数料は別途です。'}</p>
         </div>
       </div>
@@ -231,7 +235,7 @@ export function Quantity({ shop, catalog, switchShop, quantity, select, draft, u
               <span className="co-unknown">要見積</span>}
             {expanded && <TierCosts shop={shop} quantity={n} comparison={comparison} />}
             {span && <small>{span.days < .1 ? '0.1日分未満' : '約' + periodText(span.days, '日') + '分'}（{periodText(span.months, 'か月')}）
-              {enough && enough.quantity === n && <b>希望を満たす最少量</b>}</small>}
+              {enough === n && <b>希望を満たす最少量</b>}</small>}
           </button>
         })}
       </> : <label className="co-custom">希望数量（{product.unit}）
