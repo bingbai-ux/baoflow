@@ -21,6 +21,7 @@ const client=String.raw`
   import {PortalShell} from './src/components/external/portal-shell'
   import {ClientPortal} from './src/components/portal/client-portal'
   import {CustomerOrders} from './src/components/commerce/reorder'
+  import {Checkout} from './src/components/commerce/checkout'
   import {blankShape} from './tests/previews/product'
   import {cupOffer} from './tests/fixtures/standard-cup'
   import {selectLine,stableStamp} from './src/lib/commerce/checkout'
@@ -46,10 +47,19 @@ const client=String.raw`
   const recipient={sourceId:'',inspect:window.inspectOrder,verify:window.verifyOrder,accept:window.acceptOrder,status:window.orderStatus}
   const picture=blankShape()
   const shape=product=>stableStamp([product])===stableStamp([cupOffer.product])?picture(cupOffer.product):null
-  window.renderPortal=({workspace,sourceId,mode})=>{
+  let sibling
+  window.renderPortal=({workspace,sourceId,peerId,mode})=>{
+    if(mode==='standard'){
+      const shop=sampleChoices[0]
+      root.render(<Checkout mode="approved" viewer={shop.scope} shop={shop} choices={sampleChoices} resume shape={shape}/>)
+      return
+    }
+    if(peerId && !sibling)sibling={sourceId:peerId,inspect:window.inspectPeer,
+      verify:window.verifyPeer,accept:window.acceptPeer,status:window.statusPeer}
+    if(sibling?.sourceId!==peerId)throw Error('Peer changed')
     if(!recipient.sourceId)recipient.sourceId=sourceId
     if(recipient.sourceId!==sourceId)throw Error('Source changed')
-    const recipients=mode==='empty'?[]:mode==='duplicate'?[recipient,recipient]:[recipient]
+    const recipients=mode==='empty'?[]:mode==='duplicate'?[recipient,recipient]:sibling?[recipient,sibling]:[recipient]
     root.render(<PortalShell wide title="お客様ページ" loginPath="/portal/login" userLabel="動作確認">
       {mode==='original'?<ClientPortal {...workspace}/>:<CustomerOrders workspace={workspace}
         shape={shape} recipients={recipients}/>}
@@ -147,12 +157,15 @@ export async function launchPortal(t){
     '--disable-background-networking','--disable-component-update','--host-resolver-rules=MAP * ~NOTFOUND',
   ]})
   t.after(()=>browser.close())
-  return async(width,expired=false)=>{
-    const data=await portalFixture(t,expired)
+  return async(width,expired=false,paired=false)=>{
+    const data=await portalFixture(t,expired,paired)
     const workspace=await data.workspace()
     const sourceId=data.sourceId
     const bind=()=>source.bindReorder(data.transact,data.buyer,sourceId)
     let handler=bind()
+    const peerId=data.sibling?.sourceId
+    const bindPeer=()=>data.sibling && source.bindReorder(data.sibling.transact,data.buyer,peerId)
+    let sibling=bindPeer()
     assert.equal(handler.sourceId,sourceId)
     const phone=width<600
     const context=await browser.newContext({serviceWorkers:'block',viewport:{width,height:phone?844:900},
@@ -170,6 +183,10 @@ export async function launchPortal(t){
       return route.abort()
     })
     for(const [key,method] of Object.entries({inspectOrder:'inspect',verifyOrder:'verify',acceptOrder:'accept',orderStatus:'status'})){
+      if(sibling)await context.exposeFunction(method+'Peer',async(...args)=>{
+        trace.push('peer.'+method)
+        return sibling[method](...args)
+      })
       await context.exposeFunction(key,async(...args)=>{
         trace.push(method)
         const next=await handler[method](...args)
@@ -182,7 +199,7 @@ export async function launchPortal(t){
     page.on('pageerror',err=>faults.push(err.message.slice(0,160)))
     context.on('page',()=>faults.push('popup'))
     const render=async(mode='normal',props=workspace)=>{
-      await page.evaluate(input=>window.renderPortal(input),{workspace:props,sourceId,mode})
+      await page.evaluate(input=>window.renderPortal(input),{workspace:props,sourceId,peerId,mode})
       await page.evaluate(()=>new Promise(ok=>requestAnimationFrame(()=>requestAnimationFrame(()=>ok()))))
       assert.deepEqual(faults,[])
     }
@@ -197,7 +214,7 @@ export async function launchPortal(t){
       assert.deepEqual(faults,[])
     }
     t.after(async()=>{await context.close();assert.deepEqual(faults,[])})
-    const fresh=async()=>{handler=bind();await boot()}
+    const fresh=async()=>{handler=bind();sibling=bindPeer();await boot()}
     await boot()
     return {data,page,workspace,sourceId,modes,trace,render,button,press,see,idle,fits,fresh}
   }

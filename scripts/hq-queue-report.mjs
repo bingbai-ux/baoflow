@@ -140,13 +140,18 @@ export function queueTrial(raw,workers){
   assert.equal(input.length,position)
   const pages=total(all,r=>r.n),reads=total(all,r=>r.reads),handoffs=total(all,r=>r.handoffs)
   assert.deepEqual([pages,handoffs],[8280,828])
+  // The smaller simultaneous waves describe the shape of the delay only.
+  // Do not count a paced wave or recovery group as an unpaced comparison.
+  const smallerBursts=all.filter(r=>r.kind==='burst'&&r.n<1000)
+    .map(({n,scheduled,beforeFirst})=>({n,scheduled,beforeFirst}))
+  assert.deepEqual(smallerBursts.map(r=>r.n),[10,100,500])
   const pairs=all.slice(-8)
   const bursts=[0,2,4,6].map(i=>({...pairs[i],recovery:pairs[i+1].scheduled}))
   const [a,b,c,d]=bursts
   const improves=b.scheduled<a.scheduled&&c.scheduled<d.scheduled
   const recovers=b.recovery<=a.recovery&&c.recovery<=d.recovery
   return {workers,startup,pages,reads,handoffs,calls:reads+handoffs,writes:200,
-    firstRoutes:all[0].scheduled,warmup:all[1].scheduled,
+    firstRoutes:all[0].scheduled,warmup:all[1].scheduled,smallerBursts,
     paced:all[5].scheduled,sustained:all[6].scheduled,save:all[6].save,bursts,improves,recovers}
 }
 

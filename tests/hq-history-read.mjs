@@ -18,7 +18,11 @@ const {clientId,dealId}=order100
 
 // Reuse the actual portal list query. The account, DB identity, calendar,
 // shipping and paging transport are fixtures, not login or live RLS evidence.
-async function setup(db){
+const peerId='10000000-0000-4000-8000-000000000151'
+const peerKeys={dealId:peerId,agreementId:'10000000-0000-4000-8000-000000000152',
+  offerId:'10000000-0000-4000-8000-000000000153'}
+
+async function setup(db,paired){
   await cases.prepareCase(db)
   const file=new URL('../supabase/migrations/036_portal_extensions.sql',import.meta.url)
   const sql=await readFile(file,'utf8')
@@ -36,6 +40,8 @@ async function setup(db){
     ($1,$2,'CUP','delivered',null),
     (gen_random_uuid(),gen_random_uuid(),'OTHER','delivered',null),
     (gen_random_uuid(),$2,'ARCHIVED','delivered',now())`,[dealId,clientId])
+  if(paired)await db.query(`insert into deals(id,client_id,deal_code,simple_status,archived_at) values
+    ($1,$2,'SECOND','delivered',null)`,[peerId,clientId])
 }
 
 // The list SQL does not include a shipment or a calendar. Only the portal
@@ -54,12 +60,21 @@ function inspectedDelivery(visible,{quantity,unit},today){
   visible.find(d=>d.id===dealId).deal_name=order.item_name
   Object.assign(visible.find(d=>d.id===cases.caseId),{deal_code:'NEXT',deal_name:'紙カップの追加見積'})
   for(const deal of visible)deal.last_activity_at=standard.exerciseNow
-  return {orders:[order],dateMode:'inline',dates}
+  const orders=[order]
+  const peer=visible.find(d=>d.id===peerId)
+  if(peer){
+    assert.equal(peer.deal_code,'SECOND')
+    peer.deal_name=order.item_name
+    dates[peerId]={...dates[dealId]}
+    orders.push({...order,case_id:peerId,id:'10000000-0000-4000-8000-000000000154',
+      plans:[{...plan,id:'10000000-0000-4000-8000-000000000155',shipping_ref:'便B'}]})
+  }
+  return {orders,dateMode:'inline',dates}
 }
 
-async function workspace(tx,delivery){
+async function workspace(tx,delivery,paired){
   const {rows:[{visible}]}=await tx.query('select public.portal_my_deals() as visible')
-  assert.deepEqual(visible.map(d=>d.id).sort(),[dealId,cases.caseId].sort())
+  assert.deepEqual(visible.map(d=>d.id).sort(),[dealId,cases.caseId,...(paired?[peerId]:[])].sort())
   const account={section:'account',id:'account',company_id:clientId,ordinal:0,
     payload:{id:buyer.actorId,profileId:buyer.actorId,role:'client',company:'DEMO',
       ...delivery(visible)}}
@@ -75,16 +90,40 @@ async function workspace(tx,delivery){
   return result
 }
 
-async function historyCase(t,expired,withPortal){
+// A second, independently identified order for the same buyer, price and
+// signed artwork. Both deliveries appear in the same workspace transaction.
+function secondOrder(state){
+  const order=structuredClone({...state.order,...peerKeys})
+  const basis=structuredClone({...state.basis,ref:{...state.basis.ref,...peerKeys}})
+  const signed=structuredClone({...state.signed,ref:{...state.signed.ref,...peerKeys}})
+  const {clientId,dealId,agreementId,seq}=order
+  return {originals:[order,basis,signed],readers:{
+    async basis(scope,id){
+      assert.deepEqual([scope,id],[buyer,peerId])
+      return structuredClone(basis)
+    },
+    async agreement(scope,ref){
+      assert.deepEqual([scope,ref],[buyer,{clientId,dealId,agreementId,seq}])
+      return structuredClone(order)
+    },
+    async agreedLine(scope,ref){
+      assert.deepEqual([scope,ref],[buyer,signed.ref])
+      return structuredClone(signed)
+    },
+  }}
+}
+
+async function historyCase(t,expired,withPortal,paired=false){
   const db=new PGlite()
   t.after(()=>db.close())
-  await setup(db)
+  await setup(db,paired)
   const {sourceId,sources,state,counts}=sample.historyFixture()
   const {line,expiredAt}=prepareHistory()
   assert.deepEqual(state.order,order100)
   assert.deepEqual(state.signed.line,line)
   if(expired)sample.setDeadline(state,expiredAt)
-  const originals=async()=>structuredClone([state.order,state.basis,state.signed,
+  const peer=paired?secondOrder(state):null
+  const originals=async()=>structuredClone([state.order,state.basis,state.signed,peer?.originals,
     (await db.query('select * from deals order by id')).rows,
     (await db.query('select * from exercise_access order by actor_id')).rows])
   const before=await originals()
@@ -118,7 +157,7 @@ async function historyCase(t,expired,withPortal){
     return bound(caseTx=>run({...caseTx,...sources,agreement,async workspace(){
       counts.workspace++
       if(withPortal && (scope.actorId!==buyer.actorId || scope.clientId!==buyer.clientId))return null
-      return workspace(tx,delivery)
+      return workspace(tx,delivery,paired)
     }}))
   })
   const shared={transact,sourceId,saved,verifyOriginal:async()=>assert.deepEqual(await originals(),before),
@@ -133,7 +172,8 @@ async function historyCase(t,expired,withPortal){
     assert.equal(dates.error,null)
     return {actorId,companyId,clientName:company,items,requests,inbound,outbound,deals,dates,today,asOf:state.now}
   })
-  return {...shared,buyer,workspace:props,
+  const sibling=peer?{sourceId:peerId,transact:run=>transact(tx=>run({...tx,...peer.readers}))}:null
+  return {...shared,buyer,workspace:props,sibling,
     restoreViewer:()=>{scope={...scope,actorId:buyer.actorId}},
     changeCompany:()=>{scope={...scope,clientId:'10000000-0000-4000-8000-000000000142'}},
     restoreCompany:()=>{scope={...scope,clientId:buyer.clientId}},
@@ -142,8 +182,8 @@ async function historyCase(t,expired,withPortal){
     withdrawRights:()=>{withdrawn=true},removeFee:()=>{missingFee=true}}
 }
 
-export async function portalFixture(t,expired=false){
-  return historyCase(t,expired,true)
+export async function portalFixture(t,expired=false,paired=false){
+  return historyCase(t,expired,true,paired)
 }
 
 export async function historyFixture(t,expired){

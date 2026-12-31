@@ -70,6 +70,24 @@ test('report the two scheduled starts and all four burst diagnostics without cha
   assert.throws(()=>compareTrials([raw,example(4,2),example(4,3),example(1,1)]))
 })
 
+test('use only simultaneous waves for the size comparison and keep them out of the ABBA decision',()=>{
+  const sizes=[10,100,500]
+  const sample=(workers,i)=>example(workers,i+1,(name,v)=>{
+    if(name==='Timeline'&&v.kind==='burst'&&sizes.includes(v.size)){
+      const step=sizes.indexOf(v.size)
+      v.scheduledToEnd.p95=30+i+step
+      v.beforeFirst.p95=5+i+step
+    }
+  })
+  const workers=[1,4,4,1]
+  const {decision,trials}=compareTrials(workers.map(sample))
+  assert.equal(decision,compareTrials(workers.map((w,i)=>example(w,i+1))).decision)
+  for(const [i,t] of trials.entries()){
+    assert.deepEqual(t.smallerBursts,sizes.map((n,step)=>({n,scheduled:30+i+step,beforeFirst:5+i+step})))
+    assert.deepEqual(t.bursts.map(b=>b.arm),['A','B','B','A'])
+  }
+})
+
 test('reject impossible nested times at either percentile, without adding percentiles or comparing clocks',()=>{
   for(const [label,key,outer] of [
     ['Timeline','beforeFirst',20],['Timeline','localWindow',20],['Timeline','afterLast',20],
