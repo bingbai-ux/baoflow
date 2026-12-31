@@ -26,11 +26,20 @@ export function caseReceiver(db: PGlite, {
 }: { scope?: ClientScope; catalog?: () => readonly Shop[]; failBeforeCommit?: boolean
   readFactoryOffer?: DraftContext['readFactoryOffer']; factoryNow?: () => number
   factoryVersions?: DraftTransaction['factoryVersions'] } = {}) {
+  // In the standalone synthetic scenarios the test advances time through
+  // catalogAt(). Re-read that fixture clock, never the browser's saved time.
+  // A factory or dedicated capacity scenario must supply its own clock.
+  const standaloneClock = () => {
+    const shops = catalog()
+    if (!shops.length || shops.some(s => s.offer.price?.factoryReviewId !== undefined || s.storage || s.plans.some(p=>p.storage)))
+      throw Error('単独価格用の合成時計を適用できません')
+    return shops[0].nowMs
+  }
   return draftReceiver(operation => db.transaction(async tx => {
     const find = async (where: string, values: string[]) =>
       (await tx.query<{draft: ReceiptRef}>('select draft from exercise_review where ' + where, values)).rows[0]?.draft ?? null
     return operation({
-      factoryNow,factoryVersions,
+      factoryNow:factoryNow ?? (readFactoryOffer || factoryVersions ? undefined : standaloneClock),factoryVersions,
       current: async () => {
         const row = (await tx.query<DraftContext['deal'] & { actor_id:string }>(`
           select d.id, d.client_id, d.simple_status, d.archived_at, a.actor_id
