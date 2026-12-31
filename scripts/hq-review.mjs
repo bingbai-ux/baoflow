@@ -12,9 +12,9 @@ const base='87483f88980ba9a2ce25ae975ea8410ca56094b1'
 const perf='e101c8297b90c0f60157662c3f9fb981ac2296c7'
 const phase1='d3c60a9815b451a95325f0e14e1181233a575f2b'
 const fixed=/^[a-f0-9]{40}$/
-if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--timing-candidate','--html'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
+if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--timing-candidate','--admission-candidate','--html'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
     process.argv.length!==(mode==='--html'?9:8)||mode==='--html'&&!out?.endsWith('.html')){
-  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--ui-candidate|--intake-candidate|--timing-candidate|--html <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
+  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--ui-candidate|--intake-candidate|--timing-candidate|--admission-candidate|--html <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
 }
 const env={PATH:process.env.PATH,HOME:process.env.HOME,TMPDIR:process.env.TMPDIR,LANG:process.env.LANG,
   NEXT_TELEMETRY_DISABLED:'1',SUPABASE_TELEMETRY_DISABLED:'1',GIT_TERMINAL_PROMPT:'0'}
@@ -75,7 +75,7 @@ try{
     applyDiff(diff)
   }
   tree=git(['write-tree'],index)
-  if(mode==='--timing-candidate'){
+  if(mode==='--timing-candidate'||mode==='--admission-candidate'){
     // Optional test-only observations. Neither application code nor the
     // existing performance scripts in their owner branches are changed.
     const unmodified=tree
@@ -94,6 +94,18 @@ try{
     for(const [path,,after] of checked){
       assert.equal(git(['rev-parse',tree+':'+path]),after,'Review probe in '+path)
       assert.match(git(['ls-tree',tree,'--',path]),/^100644 blob /)
+    }
+    if(mode==='--admission-candidate'){
+      // Only the request schedule in the local driver changes. The server,
+      // reader limits and published timing experiment must remain intact.
+      const baseline=tree
+      const script='scripts/measure-phase1-mixed.mjs'
+      applyDiff(execFileSync('git',['show',gate+':tests/hq-admission.patch'],{env}))
+      tree=git(['write-tree'],index)
+      assert.deepEqual(files(baseline,tree),[script])
+      assert.match(git(['ls-tree',tree,'--',script]),/^100644 blob /)
+      assert.equal(git(['rev-parse',tree+':'+script]),'f9e106c14c877e0fbafa944d25242e95513a2ddb','Review admission experiment')
+      console.log('Isolated admission comparison. Timing tree',baseline)
     }
     console.log('Isolated timing only. Original tree',unmodified)
   }else if(mode.endsWith('-candidate')){
