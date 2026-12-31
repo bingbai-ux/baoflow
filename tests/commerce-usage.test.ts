@@ -125,3 +125,62 @@ test('designs can share a declared rate only for the same buyer, product, specif
   assert.equal(lookup({...sampleShop,offer:{...sampleShop.offer}}),undefined)
   assert.throws(() => sampleUsageContext({...sampleShop,offer:{...sampleShop.offer}}))
 })
+
+test('known revocation and expiry survive simultaneous catalog failure or inconsistent timestamps', () => {
+  const broken = { ...context.offer,packing:null }
+  for (const invalid of [
+    {...context,permission:{...permission,active:false},offer:broken},
+    {...context,permission:{...permission,untilMs:context.nowMs}},
+    {...context,permission:{...permission,active:false,untilMs:context.nowMs}},
+    {...context,nowMs:permission.untilMs,offer:broken},
+    {...context,nowMs:NaN,permission:{...permission,active:false}},
+  ]) {
+    let current: UsageContext = context
+    const book = createUsageExercise(() => current)
+    const first = book.change(book.read().expected,share)
+    current = invalid
+    assert.throws(() => book.read())
+    current = context
+    const restored = book.read()
+    assert.equal(restored.available,false)
+    assert.equal(restored.current,null)
+    assert.deepEqual(restored.history.map(h => h.kind),['share','invalidated'])
+    assert.equal(restored.history[1].recordedAt,Number.isNaN(invalid.nowMs) ? null : new Date(invalid.nowMs).toISOString())
+    assert.throws(() => book.change(first.expected,share))
+    assert.throws(() => book.change(restored.expected,share))
+    current = {...context,permission:{...permission,consentRevision:2}}
+    assert.equal(book.read().current,null)
+    assert.equal(book.change(book.read().expected,share).current?.consentRevision,2)
+  }
+})
+
+test('same revision cannot silently change product or packing, other readers cannot cancel the original grant', () => {
+  let current = context
+  const book = createUsageExercise(() => current)
+  const first = book.change(book.read().expected,share)
+  const { product, packing } = context.offer
+  const spec = product.specification
+  assert.ok(packing)
+  for (const change of [
+    {product:{...product,specification:{...spec,drawing:null}}},
+    {product:{...product,specification:{...spec,fields:{...spec.fields,capacity:240}}}},
+    {product:{...product,basis:{...product.basis,reference:'revoked'}}},
+    {packing:{...packing,unitsPerCarton:200}},
+    {packing:{...packing,grossGrams:100}},
+    {packing:{...packing,outerMm:{...packing.outerMm,length:250}}},
+    {packing:{...packing,basis:{...packing.basis,reference:'another'}}},
+  ]) {
+    current = {...context,offer:{...context.offer,...change}}
+    assert.throws(() => book.read())
+    assert.throws(() => book.change(first.expected,share))
+  }
+  for (const change of [{actorId:randomUUID()},{clientId:randomUUID()},{consentId:randomUUID()},{consentRevision:0}]) {
+    current = {...context,scope:{...context.scope,...change},permission:{...permission,...change,active:false}}
+    assert.throws(() => book.read())
+  }
+  current = context
+  assert.deepEqual(book.read(),first)
+  const altered = {...sampleShop,nowMs:Date.parse('2027-03-01')}
+  assert.equal(sampleUsageDirectory()(altered),undefined)
+  assert.throws(() => sampleUsageContext(altered))
+})

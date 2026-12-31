@@ -1,6 +1,7 @@
 import { fitsProduct, sameProduct, type CatalogOffer, type PackingKey } from '../contracts/catalog'
 import type { ClientScope } from '../contracts/work'
-import type { QuantityUnit } from '../process/package-spec'
+import { specIssues, type QuantityUnit } from '../process/package-spec'
+import { stableStamp } from './checkout'
 import { isRecord, requestNumber } from './draft'
 import { usageRate, type Period, type Usage } from './forecast'
 
@@ -24,7 +25,7 @@ export type UsageContext = Readonly<{
 
 type UsageCommand = Readonly<{ kind: 'share'; agreed: true; usage: Usage } | { kind: 'withdraw' }>
 type Event = Readonly<{
-  kind: 'share' | 'withdraw' | 'invalidated'; revision: number; consentRevision: number; recordedAt: string
+  kind: 'share' | 'withdraw' | 'invalidated'; revision: number; consentRevision: number; recordedAt: string | null
 }>
 export type UsageView = Readonly<{
   expected: Version; current: UsageStatement | null; available: boolean; history: readonly Event[]
@@ -46,40 +47,63 @@ export function createUsageExercise(load: () => UsageContext | null): UsageExerc
   let owner: string | undefined
   let lastConsent = 0, invalidThrough = 0, lastTime = -1
   let permissionKey: string | undefined
+  let grant: Pick<UsageContext['permission'],'clientId'|'actorId'|'consentId'|'untilMs'> | undefined
+
+  function invalidate(recordedAt: string | null) {
+    if (!current) return
+    history.push({ kind:'invalidated', recordedAt, consentRevision:current.consentRevision, revision:history.length+1 })
+    current = null
+  }
 
   function inspect() {
     const ctx = load()
     if (!ctx) throw Error('補充に使用できる担当者を確認してください。')
     const { scope, offer, permission:p, nowMs } = ctx
-    const { product, packing } = offer
     if (scope.role !== 'client' || scope.actorId !== p.actorId || p.clientId !== scope.clientId ||
-        ![p.clientId,p.actorId,p.consentId,p.evidenceId].every(requestNumber) ||
-        p.purpose !== 'replenishment' || p.scope !== 'all-sites' || p.unit !== product.unit ||
+        ![p.clientId,p.actorId,p.consentId].every(requestNumber))
+      throw Error('法人・担当者と補充への利用権限を確認してください。')
+
+    // A confirmed stop survives another reader failing (e.g. packaging removed
+    // at the same time). A stranger or an older grant cannot cancel this one.
+    const clockValid = validTime(nowMs) && nowMs >= lastTime
+    if (grant && grant.actorId === p.actorId && grant.clientId === p.clientId && grant.consentId === p.consentId &&
+        Number.isSafeInteger(p.consentRevision) && p.consentRevision >= lastConsent) {
+      const stopped = p.active !== true || (clockValid && validTime(p.untilMs) && nowMs >= p.untilMs)
+      if (stopped || (clockValid && nowMs >= grant.untilMs) || p.consentRevision > lastConsent) {
+        invalidThrough = Math.max(invalidThrough,stopped ? p.consentRevision : lastConsent)
+        invalidate(clockValid ? new Date(nowMs).toISOString() : null)
+      }
+    }
+
+    const { product, packing } = offer
+    if (!requestNumber(p.evidenceId) || p.purpose !== 'replenishment' || p.scope !== 'all-sites' || p.unit !== product.unit ||
         !sameProduct(product,p) || !packing || !fitsProduct(product,packing) ||
         p.packingRevision !== packing.packingRevision || product.standard !== true ||
+        !product.catalogId?.trim() || !product.material?.trim() || product.specification?.schema_version !== 1 ||
+        !product.specification.drawing || specIssues(product.specification).length ||
         product.basis.kind !== 'synthetic' || !product.basis.reference.trim() ||
         packing.basis.kind !== 'synthetic' || !packing.basis.reference.trim())
       throw Error('法人・担当者・対象商品と補充への利用範囲を確認してください。')
     const { clientId, sku, specRevision, packingRevision, unit, evidenceId, consentId, consentRevision } = p
     const subject: Subject = { clientId, sku, specRevision, packingRevision, unit }
-    const key = JSON.stringify([subject,p.actorId,evidenceId])
+    // A revision must keep its original contents, including dimensions,
+    // drawing, units per carton, weight and the two source references.
+    const key = stableStamp([subject,p.actorId,evidenceId,product,packing])
     const terms = JSON.stringify([consentId,p.fromMs,p.untilMs])
     if ((owner !== undefined && owner !== key) || !Number.isSafeInteger(consentRevision) ||
         consentRevision < 1 || consentRevision < lastConsent ||
         (consentRevision === lastConsent && terms !== permissionKey) ||
-        ![nowMs,p.fromMs,p.untilMs].every(validTime) || p.fromMs >= p.untilMs || nowMs < lastTime)
+        !clockValid || ![p.fromMs,p.untilMs].every(validTime) || p.fromMs >= p.untilMs)
       throw Error(stale)
     owner = key
+    grant = {actorId:p.actorId,clientId,consentId,untilMs:p.untilMs}
     lastConsent = consentRevision
     permissionKey = terms
     lastTime = nowMs
     const recordedAt = new Date(nowMs).toISOString()
-    if (p.active !== true || nowMs >= p.untilMs) invalidThrough = consentRevision
+    if (p.active !== true || nowMs >= p.untilMs) invalidThrough = Math.max(invalidThrough,consentRevision)
     const available = consentRevision > invalidThrough && nowMs >= p.fromMs
-    if (current && (!available || current.consentRevision !== consentRevision)) {
-      current = null
-      history.push({ kind:'invalidated', recordedAt, consentRevision, revision:history.length+1 })
-    }
+    if (current && (!available || current.consentRevision !== consentRevision)) invalidate(recordedAt)
     const expected = { evidenceId, consentId, consentRevision, revision:history.length }
     return { subject, expected, available, recordedAt }
   }

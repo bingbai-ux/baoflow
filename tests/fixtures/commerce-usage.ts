@@ -7,7 +7,8 @@ import { sampleChoices, sampleShop } from './commerce'
 export function sampleUsageContext(shop: Shop = sampleShop): UsageContext {
   const index = sampleChoices.findIndex(s => s.offer === shop.offer)
   const source = sampleChoices[index]
-  if (!source?.offer.packing || !sameBuyer(source.scope,shop.scope)) throw Error('この見本の使用量を照合できません。')
+  if (!source?.offer.packing || !sameBuyer(source.scope,shop.scope) || source.nowMs !== shop.nowMs)
+    throw Error('この見本の使用量を照合できません。')
   const { scope, offer, nowMs } = source
   const { sku, specRevision, unit } = offer.product
   const ref = (n: number) => '10000000-0000-4000-8000-000000000' + (n + index)
@@ -24,5 +25,6 @@ export function sampleUsageDirectory() {
   for (const shop of sampleChoices) {
     if (!books.has(shop.offer)) books.set(shop.offer,createUsageExercise(() => sampleUsageContext(shop)))
   }
-  return (shop: Shop) => sameBuyer(sampleShop.scope,shop.scope) ? books.get(shop.offer) : undefined
+  return (shop: Shop) => sameBuyer(sampleShop.scope,shop.scope) && shop.nowMs === sampleShop.nowMs
+    ? books.get(shop.offer) : undefined
 }

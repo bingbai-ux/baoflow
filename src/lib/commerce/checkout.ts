@@ -94,7 +94,7 @@ export type CartLine = Extract<ReturnType<typeof selectLine>, { state: 'line' }>
 export type CartEntry = Pick<CartLine, 'selection' | 'stamp'>
 
 // Object key order can change after a round trip through JSONB. Array order is meaningful.
-function stableStamp(fields: unknown[]) {
+export function stableStamp(fields: unknown[]) {
   return JSON.stringify(fields, (_, value) => value && typeof value === 'object' && !Array.isArray(value)
     ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value)
 }
