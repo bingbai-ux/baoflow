@@ -133,6 +133,27 @@ for(const assignment of ['sales','marketing'] as const){
   })
 }
 
+test('集客 | 許諾・素材を含む全照合の途中で一度だけ翌日または1ms前を読んでも保留する',async()=>{
+  const midnight=Date.parse('2027-01-06T00:00:00+09:00')
+  const decide=async(clock:()=>number)=>{
+    const {source,flow}=exercise(pilot,mockPlanner,'marketing')
+    await approve(flow,source)
+    source.now=clock
+    return adviseCurrentGrowth(director,flow,sales,key,campaignCosts(facts,costs))
+  }
+  let samples=0
+  const normal=await decide(()=>midnight-1000+(++samples))
+  assert.deepEqual([normal.bookedJpy,normal.proposalJpy],[2533,300])
+  assert.ok(samples>2)
+  for(let position=2;position<=samples;position++){
+    for(const anomaly of [midnight,midnight-2]){
+      let reads=0
+      await assert.rejects(decide(()=>++reads===position?anomaly:midnight-1),/時刻.*保留/,String(position))
+      assert.equal(reads,position)
+    }
+  }
+})
+
 test('集客 | 最終の受付・費用照合で日付が変わる、時刻が戻る、または不明なら判定を返さない',async()=>{
   for(const mode of ['受付で翌日','費用で翌日','同日に逆行','時刻不明','同日に進行']){
     const {source,flow}=exercise(pilot,mockPlanner,'marketing')

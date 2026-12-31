@@ -70,7 +70,7 @@ export class SalesFlow {
     return company
   }
 
-  async #read(event:LeadEvent,scope:StaffScope,review=false){
+  async #read(event:LeadEvent,scope:StaffScope,review=false,now=()=>this.source.now()){
     if(this.engine.stopped)throw Error('管理者が処理を停止しています')
     requireTool(this.assignment,this.assignment==='sales'?'read-lead':'read-segment')
     const active=this.#current?.draft.requestId===event.eventId?this.#current:undefined
@@ -83,10 +83,10 @@ export class SalesFlow {
     let input:DraftInput
     let company:ReturnType<typeof companyBrief>|null=null
     try{
-      await requireConsent(event,data.record,scope,this.source,this.source.now(),review)
-      input=draftInput(data.product,data.record,this.assignment,this.engine.policy.knowledge,this.source.now())
+      await requireConsent(event,data.record,scope,this.source,now(),review)
+      input=draftInput(data.product,data.record,this.assignment,this.engine.policy.knowledge,now())
       const research=this.assignment==='sales'?this.source.research?.(data.record.ref.clientId):null
-      if(research)company=companyBrief(data.record,data.product,research,this.source.now())
+      if(research)company=companyBrief(data.record,data.product,research,now())
       if(data.record.signal==='new-product'&&!company)
         throw Error('新商品の企業資料と社内営業での利用目的を照合してください')
     }catch(error){
@@ -108,8 +108,8 @@ export class SalesFlow {
     await this.#archive?.observe(job,this.assignment,null)
   }
 
-  async #confirm(event:LeadEvent,scope:StaffScope,stamp:string,review=false){
-    const fresh=await this.#read(event,scope,review)
+  async #confirm(event:LeadEvent,scope:StaffScope,stamp:string,review=false,now?:()=>number){
+    const fresh=await this.#read(event,scope,review,now)
     if(this.engine.stopped || fresh.stamp!==stamp)throw Error('受付後に担当・内容が変わりました')
     return fresh.record.guide.validUntil
   }
@@ -139,14 +139,14 @@ export class SalesFlow {
     return at
   }
 
-  async #verify(current:Current,scope:StaffScope,review:boolean,replay=false) {
+  async #verify(current:Current,scope:StaffScope,review:boolean,replay=false,now?:()=>number) {
     const authorization=this.#authorization()
-    await this.#confirm(current.event,scope,current.binding.stamp,review)
+    await this.#confirm(current.event,scope,current.binding.stamp,review,now)
     const {job}=current.binding
     checkDraft(await this.source.lookup(job),job,current.attempt,replay?this.source.now():undefined)
     if(this.#archive)this.#match(current,await this.#archive.read(current.binding))
     // Queue and archive reads can overlap with a CRM opt-out, including at replay.
-    const validUntil=await this.#confirm(current.event,scope,current.binding.stamp,review)
+    const validUntil=await this.#confirm(current.event,scope,current.binding.stamp,review,now)
     if(this.#authorization()!==authorization){
       await this.#withdraw(job)
       throw new AuthorizationChanged()
@@ -170,7 +170,7 @@ export class SalesFlow {
     // business day. Elapsed milliseconds are normal, a rewind is not.
     const observe=(at:number,draft:Draft,review:Assessment)=>{
       if(!validTime(draft.at) || !validTime(review.at) ||
-          draft.at>review.at || review.at>start || at<previous || dateInJapan(new Date(at))!==day)
+          draft.at>review.at || review.at>start || at<previous || (at!==previous && dateInJapan(new Date(at))!==day))
         throw Error(hold)
       previous=at
     }
@@ -186,7 +186,14 @@ export class SalesFlow {
     if (use!==this.assignment || !current || !last || last.decision!=='recommend' || last.requestId!==requestId ||
         current.draft.requestId!==requestId || this.engine.stopped)
       throw Error('独立審査を通過した下書きを確認してください')
-    const {authorization,validUntil}=await this.#verify(current,scope,false)
+    // Check the same samples used by consent and rights, including either
+    // side of a queue read. A separate poll could miss a single bad sample.
+    const now=observe?()=>{
+      const at=this.#decisionTime()
+      observe(at,current.draft,last)
+      return at
+    }:undefined
+    const {authorization,validUntil}=await this.#verify(current,scope,false,false,now)
     const check=()=>{
       if(this.#authorization()!==authorization)throw new AuthorizationChanged()
       const at=this.#decisionTime()
