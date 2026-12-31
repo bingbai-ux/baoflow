@@ -2,7 +2,9 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { buyer, cupOffer, paperCup } from './fixtures/standard-cup'
 import { balance, plan } from './fixtures/finance-warehouse'
-import { episodes, measure, metrics, reviewBase, starts, windowDays } from './fixtures/finance-r3'
+import { episodes, measure, metrics, reviewBase, starts, windowDays, type Estimate } from './fixtures/finance-r3'
+import { november } from './fixtures/finance-review'
+import { additionalCheck, reviewCounts, type Flag } from './finance-review'
 import { compare, followUp, lead, mornings, reorderPoint, unused, type Known, type Paired } from './finance-forecast'
 import { estimateUsage, type UsageAuthority, type UsageSignal } from '../src/lib/finance/usage'
 import type { Balance, Forecast } from '../src/lib/finance/warehouse'
@@ -69,7 +71,8 @@ function predict({id,at,free,gate,input,past,monthly,inbound}:Known,day:ReturnTy
     shortOffset:result.stockoutOn===null?null:(Date.parse(result.stockoutOn)-now)/ms}
 }
 
-function replay(series:typeof episodes,openings:readonly number[],day:ReturnType<typeof calendar>){
+function replay(series:typeof episodes,openings:readonly number[],day:ReturnType<typeof calendar>,
+  observe?:(known:Known,asOf:string,action:NonNullable<Estimate>['action']|null)=>void){
   const rows:Paired[]=[]
   assert.deepEqual(openings,Array.from({length:openings.length},(_,i)=>i))
   assert.deepEqual([lead,plan.safetyUnits,windowDays],[7,10,7])
@@ -90,6 +93,7 @@ function replay(series:typeof episodes,openings:readonly number[],day:ReturnType
       const estimate=predict(known,day)
       assert.equal(warning===null,estimate===null)
       if(known.gate!=='ok')assert.ok(followUp[known.gate])
+      observe?.(structuredClone(known),day(at),estimate?.action??null)
       rows.push({...measure(episode,at,free,estimate),warning,gate:known.gate})
       // Only after scoring, close today for the next opening count.
       if(inbound?.received===at)free+=inbound.units
@@ -158,4 +162,49 @@ test('別の合成10系列・70時点で同じ朝の情報から2方式を比較
   const rows=replay(unused,mornings,calendar('2027-07-12'))
   assert.equal(rows.length,70)
   t.diagnostic('July '+JSON.stringify(pairedSummary(rows)))
+})
+
+test('確定した同一便の前日との差と直近の販売増だけを扱い、既存の確認依頼と重ねない',()=>{
+  const day=calendar('2027-11-01')
+  const first:Known={id:'local',at:0,gate:'ok',input:'pos',free:70,past:[10,10,10,10,10,10,10],
+    inbound:{quantity:90,confidence:'confirmed',eta:day(3)}}
+  const second={...first,at:1,inbound:{...first.inbound!,eta:day(5)}}
+  const changed={...second,past:[10,10,10,10,10,10,20]}
+  const check=additionalCheck()
+  assert.equal(check(first,day(0),'watch'),null)
+  assert.equal(check(second,day(1),'watch'),'delay')
+  assert.equal(check({...second,at:2},day(2),'watch'),null)
+  assert.equal(check(first,day(0),'watch'),null)
+  assert.equal(check(changed,day(1),'watch'),'both')
+  assert.equal(check(changed,day(1),'review'),null)
+  assert.equal(check({...changed,input:'dispatch'},day(1),'watch'),null)
+  assert.equal(check({...changed,gate:'revoked'},day(1),null),null)
+  assert.equal(check(second,day(1),'watch'),null)
+  for(const prior of [{...first,gate:'missing' as const},{...first,id:'other'},{...first,at:-1},
+    {...first,inbound:{...first.inbound!,quantity:80}},
+    {...first,inbound:{...first.inbound!,confidence:'tentative' as const}}]){
+    const run=additionalCheck()
+    run(prior,day(prior.at),prior.gate==='ok'?'watch':null)
+    assert.equal(run(second,day(1),'watch'),null)
+  }
+  const ample={...changed,inbound:{...second.inbound,eta:day(3)}}
+  assert.equal(additionalCheck()(ample,day(1),'watch'),null)
+  assert.equal(additionalCheck()({...ample,inbound:{...ample.inbound,confidence:'tentative'}},day(1),'watch'),'rise')
+})
+
+test('既知の44・70時点と新規16系列を分け、追加の確認負担・見逃し・誤報を比較する',t=>{
+  const all=[...episodes,...unused,...november]
+  assert.equal(all.length,37)
+  assert.equal(new Set(all.map(r=>r.id)).size,37)
+  assert.equal(new Set(all.map(r=>JSON.stringify(r.requested))).size,37)
+  for(const [date,series,openings] of [
+    ['2027-03-08',episodes,starts],['2027-07-12',unused,mornings],['2027-11-01',november,mornings],
+  ] as const){
+    const check=additionalCheck(),checks:Flag[]=[]
+    const rows=replay(series,openings,calendar(date),
+      (known,asOf,action)=>checks.push(check(known,asOf,action)))
+    const result=reviewCounts(rows,checks)
+    assert.equal(result.n,series.length*openings.length)
+    t.diagnostic(date+' '+JSON.stringify({forecast:metrics(rows),...result}))
+  }
 })
