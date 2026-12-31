@@ -257,7 +257,10 @@ export function Quantity({ shop, catalog, switchShop, quantity, select, draft, u
             {(expanded || quantity === n) && <TierCosts shop={shop} quantity={n} comparison={comparison}
               brief={expanded ? undefined : deliveryLabel} />}
             {span && <small>{quantity === n && '使い切る目安 '}{span.days < .1 ? '0.1日分未満' : '約' + periodText(span.days, '日') + '分'}（{periodText(span.months, 'か月')}）
-              {enough === n && <b>希望を満たす最少量</b>}</small>}
+              {enough === n && <b>一覧で必要量に届く最少量</b>}
+              {quantity === n && required != null && n > required &&
+                <span>{months}か月分の必要量より{number(n - required)}{product.unit}多い</span>}
+            </small>}
             {quantity === n && current?.plan && <small className="co-handover">{handoverNote(current.plan)}</small>}
             {quantity === n && compareEdit}
           </button>

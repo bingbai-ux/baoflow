@@ -173,4 +173,5 @@
 @container (max-width:380px) {
   .co-usage>div:first-of-type {grid-template-columns:minmax(0,1fr) auto}
   .co-usage>div:first-of-type>select {grid-column:1 / -1}
+  .co-tier[aria-pressed=true] small {padding-left:0}
 }

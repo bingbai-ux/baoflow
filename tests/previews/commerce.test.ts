@@ -57,11 +57,11 @@ for (const width of [360,1280]) test(`quantity → receiving → review by keybo
     assert.equal(await input.inputValue(),'1000')
     assert.match(await tier('5,000').innerText(),/150日分[\s\S]*5か月/)
     await page.getByRole('combobox',{name:'必要な期間'}).selectOption('6')
-    assert.match(await tier('10,000').innerText(),/希望を満たす最少量/)
+    assert.match(await tier('10,000').innerText(),/一覧で必要量に届く最少量/)
     await press('納品・保管費も比較')
     await payment.selectOption('split')
     await page.getByText(/候補は要見積/).waitFor()
-    assert.doesNotMatch(await page.locator('body').innerText(),/希望を満たす最少量|不足します/)
+    assert.doesNotMatch(await page.locator('body').innerText(),/最少量|不足します/)
     await payment.selectOption('transfer')
     await page.getByRole('combobox',{name:'必要な期間'}).selectOption('1')
     await input.fill('50000.000001')
@@ -69,7 +69,7 @@ for (const width of [360,1280]) test(`quantity → receiving → review by keybo
     await input.fill('1000')
     await page.getByRole('combobox',{name:'必要な期間'}).selectOption('6')
     await press('納品・保管費も比較')
-    assert.match(await tier('10,000').innerText(),/希望を満たす最少量/)
+    assert.match(await tier('10,000').innerText(),/一覧で必要量に届く最少量/)
     await tier('10,000').press('Enter')
     await top()
     await snap('usage',true)
@@ -194,7 +194,7 @@ for (const width of [360,1280]) test(`compare all costs and carry terms to cart 
   })
 })
 
-for (const width of [390,1280]) test(`selected tier keeps the payment and handover separate from usage, ${width}px`, async () => {
+for (const width of [320,390,1280]) test(`selected tier keeps the payment and handover separate from usage, ${width}px`, async () => {
   await withPreview('commerce',width,async (page,snap) => {
     const click = (name: string) => page.getByRole('button',{name,exact:true}).click()
     const select = (name: string,value: string) => page.getByRole('combobox',{name,exact:true}).selectOption(value)
@@ -203,6 +203,8 @@ for (const width of [390,1280]) test(`selected tier keeps the payment and handov
     const note = /見本では3か月目の末までに全量を納品。[\s\S]*受取後はお客様が保管/
     await select('使用量の期間','month')
     await usage.fill('360')
+    assert.equal(await selected.count(),0)
+    assert.equal(await page.getByText(/必要量より/).count(),0)
     await click('納品・保管費も比較')
     await select('受け取り方','DEMO-3-monthly')
     await select('支払い方法','card')
@@ -212,6 +214,8 @@ for (const width of [390,1280]) test(`selected tier keeps the payment and handov
     assert.equal(await page.locator('.co-costs').count(),1)
     assert.match(await selected.innerText(),/5,000個[\s\S]*¥132,000[\s\S]*3か月・毎月分納[\s\S]*支払見込 ¥143,594（税込）/)
     assert.match(await selected.innerText(),/使い切る目安 約416.7日分（13.9か月）/)
+    assert.match(await selected.innerText(),/一覧で必要量に届く最少量[\s\S]*3か月分の必要量より3,920個多い/)
+    assert.equal(await page.getByText(/必要量より/).count(),1)
     assert.match(await selected.innerText(),note)
     assert.match(await page.locator('.co-compare').innerText(),/納品・保管費込み · カード一括/)
     await page.evaluate(() => window.scrollTo(0,0))
@@ -226,9 +230,25 @@ for (const width of [390,1280]) test(`selected tier keeps the payment and handov
     }
     await click('商品に戻る')
     await page.getByRole('button',{name:/^5,000個/}).click()
+    await select('使用量の期間','month')
+    await usage.fill('360')
+    await select('必要な期間','1')
+    assert.match(await selected.innerText(),/1か月分の必要量より4,640個多い/)
+    await page.getByRole('button',{name:/^10,000個/}).click()
+    assert.match(await selected.innerText(),/1か月分の必要量より9,640個多い/)
+    assert.doesNotMatch(await selected.innerText(),/最少量/)
+    assert.equal(await page.getByText(/必要量より/).count(),1)
+    await page.getByRole('button',{name:/^5,000個/}).click()
+    for (const value of ['4999.1','5000','5001','50001']) {
+      await usage.fill(value)
+      assert.match(await selected.innerText(),/^5,000個/)
+      assert.equal(await page.getByText(/必要量より/).count(),0)
+    }
+    await page.getByText(/一覧の最大数量では1個不足します/).waitFor()
+    assert.equal(await page.getByText(/最少量/).count(),0)
     for (const value of ['0','不明','']) {
       await usage.fill(value)
-      assert.doesNotMatch(await selected.innerText(),/使い切る目安|日分/)
+      assert.doesNotMatch(await selected.innerText(),/使い切る目安|日分|必要量より|最少量/)
       assert.equal(await page.getByRole('button',{name:'カートに入れる'}).isEnabled(),true)
     }
     await click('納品・保管費も比較')
