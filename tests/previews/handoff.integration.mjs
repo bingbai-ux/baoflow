@@ -31,12 +31,15 @@ test('one paper cup, four consumers of the same revisions, no cart-to-agreement 
   const proof=supply.inspectCup(offer,supply.sampleD1)
   const design={sku:paperCup.sku,specRevision:paperCup.specRevision,clientId:buyer.clientId,
     id:pilot.id(625),revision:'D1',rights:'cleared'}
-  const store={offer,scope:buyer,deliveryPriceRevision:offer.price.priceRevision,nowMs:time,design,addressId:pilot.id(626),plans:[],financing:null,
+  const store={offer,scope:buyer,deliveryPriceRevision:offer.price.priceRevision,invoiceTaxPercent:order100.invoice.tax_rate,
+    nowMs:time,design,addressId:pilot.id(626),plans:[],financing:null,
     rates:{direct:0,inbound:null,cartonMonth:null,perDispatch:null,perCarton:null,perDelivery:null,taxPercent:10}}
   const selection=cart.selectLine(store,100,null)
   assert.equal(selection.state,'line')
   assert.equal(selection.totals.cubicMetres,proof.cubicMetres)
   const review=cart.reviewCart(store,[selection],'transfer')
+  const unchecked=cart.reviewCart({...store,invoiceTaxPercent:null},[selection],'transfer')
+  assert.ok(unchecked.reason && unchecked.total===null)
   const check=cart.reviewSession()
   const action=check(store,[selection],'transfer',review.stamp,pilot.id(630))
   assert.equal(action.state,'review')
