@@ -9,7 +9,10 @@ import supply from '../../src/lib/product/catalog.ts'
 import factory from '../fixtures/product-reply.ts'
 import cart from '../../src/lib/commerce/checkout.ts'
 import finance from '../../src/lib/finance/exercise.ts'
+import collections from '../../src/lib/finance/collections.ts'
+import accounting from '../../src/lib/finance/accounting.ts'
 import growth from '../../src/lib/growth/outcome.ts'
+import director from '../../src/lib/growth/director.ts'
 import pilot from '../fixtures/growth.ts'
 import drafts from '../../src/lib/commerce/draft.ts'
 import corporate from '../fixtures/enterprise.ts'
@@ -26,6 +29,55 @@ async function operate(page,name) {
     await drawer.getByRole('button',{name,exact:true}).press('Enter')
     await drawer.waitFor({state:'detached'})
   } else await page.getByRole('button',{name,exact:true}).press('Enter')
+}
+
+// One synthetic invoice, two individually matched receipt entries. This is
+// a test mapping, not a journal writer or a source of recognized revenue.
+function checkReceipts(order,requests,sources,balance){
+  const {accountingReview,mockAccounting}=accounting
+  const {clientId:partyId,dealId,agreementId,seq}=order
+  const map={companyId:'company-1',officeId:'office-1',bankCompanyId:'company-1',partyId,dealId,
+    partner:'party-A',project:'project-A',department:'demo',account:'mock-account',taxCategory:'reviewed',
+    closedThrough:'2026-12-31'}
+  assert.deepEqual([balance.funded,balance.holds,balance.remainingJpy],[true,[],0])
+  const rows=requests.map(request=>{
+    const {fact,statementId,reportId,reviewer}=sources.bank.match(request)
+    assert.deepEqual([fact.clientId,fact.dealId,fact.agreementId,fact.seq,fact.requestId],
+      [partyId,dealId,agreementId,seq,request.requestId])
+    assert.deepEqual([fact.refundJpy,fact.disputedJpy,fact.paidJpy-fact.merchantFeeJpy],[0,0,fact.bankNetJpy])
+    const source={companyId:map.companyId,kind:'customer-receipt',sourceId:reportId,revision:1,partyId,
+      dealId,originalId:agreementId,bankReference:statementId,postedOn:'2027-01-05',
+      amount:{currency:fact.currency,minor:fact.paidJpy},carryingJpy:fact.paidJpy,settledJpy:fact.paidJpy,
+      feeJpy:fact.merchantFeeJpy,state:'reconciled',action:'propose',replaces:null}
+    const read=(entries,prior)=>accountingReview(reviewer,source,map,mockAccounting(map.officeId,entries),prior)
+    const first=read([],[])
+    assert.equal(first.state,'draft')
+    return {read,attempt:first.candidate,paid:fact.paidJpy,fee:fact.merchantFeeJpy,net:fact.bankNetJpy}
+  })
+  assert.deepEqual(rows.map(r=>[r.paid,r.fee,r.net]),[[1394,42,1352],[1393,0,1393]])
+  assert.equal(new Set(rows.map(r=>r.attempt.bankReference)).size,2)
+  const prior=rows.map(r=>({attempt:r.attempt,result:'accepted'}))
+  // Pin the expected entries independently of the generated candidates.
+  // The sample accounting data is neither a live ledger nor evidence of a sale.
+  const receipt=(report,bankReference,amount,fee,externalId)=>{
+    const origin=JSON.stringify(['office-1','company-1','customer-receipt',report])
+    const content=JSON.stringify([buyer.clientId,order100.dealId,order100.agreementId,'2027-01-05','JPY',
+      amount,amount,amount,fee,'propose',null,'party-A','project-A','demo','mock-account','reviewed'])
+    return {origin,officeId:'office-1',revision:1,key:JSON.stringify([origin,1]),content,
+      bankReference,differenceJpy:0,externalId}
+  }
+  const advance=amount=>receipt('report-DEMO-ADV','payout-TEST-DEMO-ADV',amount,42,'receipt-A')
+  const entries=[advance(1394),receipt('report-DEMO-BAL','TEST-DEMO-BAL',1393,0,'receipt-B')]
+  const offByOne=[advance(1395),entries[1]]
+  assert.equal(rows[0].read(offByOne,prior).state,'review')
+  assert.deepEqual(rows[1].read(offByOne,prior),{state:'matched',externalId:'receipt-B'})
+  for(const [i,row] of rows.entries()){
+    assert.deepEqual({...row.attempt,externalId:entries[i].externalId},entries[i])
+    // Accepted with only the OTHER instalment on file is still unresolved.
+    assert.equal(row.read([entries[1-i]],prior).state,'review')
+    assert.equal(row.read([...entries,entries[i]],prior).state,'review')
+    assert.deepEqual(row.read(entries,prior),{state:'matched',externalId:entries[i].externalId})
+  }
 }
 
 test('one paper cup, four consumers of the same revisions, no cart-to-agreement shortcut', async()=>{
@@ -89,13 +141,28 @@ test('one paper cup, four consumers of the same revisions, no cart-to-agreement 
     const hold=finance.exerciseSettlement(order,buyer,state,time,42)
     assert.ok(hold.holds.length && !hold.funded && !hold.ship)
   }
-  const balance=finance.exerciseSettlement(order,buyer,'balance',time,42)
+  const {requests,sources}=finance.exerciseRecords(order,buyer,'balance',time,42)
+  const balance=collections.reconcileCollections(order,requests,sources)
+  checkReceipts(order,requests,sources,balance)
   const {flow,source:crm}=pilot.exercise()
   const draft=await flow.prepare(pilot.event,sales)
   crm.complete()
   await flow.review(pilot.reviewer,draft.requestId,pilot.accepted)
   const lead=await flow.handoff(sales,draft.requestId)
-  const result=growth.projectOutcome(lead,{...pilot.facts,order})
+  // Matched cash is not permission to fill in the separate sales record.
+  // Keep the known cost while sales are open, then withhold just the cost.
+  const open={...pilot.facts,order,state:'open',bookedJpy:null}
+  assert.equal(open.costJpy,1800)
+  for(const value of [balance.creditedJpy,balance.bankNetJpy,order.invoice.subtotal_jpy])
+    assert.throws(()=>growth.projectOutcome(lead,{...open,bookedJpy:value}),/会計上の売上/)
+  const recognized={...pilot.facts,order}
+  for(const [facts,booked,gross] of [[open,null,null],[{...recognized,costJpy:null},2533,null],[recognized,2533,733]]){
+    const view=director.adviseGrowth(pilot.director,lead,facts,pilot.conditions)
+    assert.deepEqual([view.bookedJpy,view.grossProfitJpy],[booked,gross])
+    if(gross===null)assert.equal(view.contributionJpy,null)
+    assert.equal(view.reasons.includes('売上未確定・取消'),booked===null)
+  }
+  const result=growth.projectOutcome(lead,recognized)
   assert.equal(result.orderedGrossJpy,balance.creditedJpy)
   assert.equal(result.orderedGrossJpy,balance.bankNetJpy+balance.merchantFeeJpy)
   assert.deepEqual([result.orderedGrossJpy,balance.merchantFeeJpy,balance.bankNetJpy,balance.remainingJpy,
@@ -399,7 +466,8 @@ for(const width of [320,1280]) test(`mock directory, separate customers and oper
     await button('前受金の見本を開く').waitFor()
     const view=await page.getByRole('region',{name:'入金と売上'}).innerText()
     assert.match(view,/2,745円/)
-    assert.match(view,/帳簿未確認/)
+    const label=page.getByRole('region',{name:'入金と売上'}).getByText('会計上の売上',{exact:true})
+    assert.equal(await label.locator('..').locator('dd').innerText(),'帳簿未確認')
     await visit('前受金の見本を開く')
     await heading('前受金の照合')
     await heading('銀行明細を照合')
