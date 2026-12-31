@@ -26,12 +26,7 @@ for (const width of [320,360,1280]) test(`product ${width}px — rotating, choos
     const cup=page.getByRole('slider',{name:'紙カップの3D回転'})
     const file=page.getByLabel('デザイン画像',{exact:true})
     const rights=page.getByRole('checkbox',{name:/権利/})
-    const readCanvas=()=>cup.evaluate((canvas:HTMLCanvasElement)=>{
-      const pixels=canvas.getContext('2d')!.getImageData(0,0,canvas.width,canvas.height).data
-      let sum=0
-      for (let i=0;i<pixels.length;i+=68) sum=(sum*31+pixels[i])>>>0
-      return sum
-    })
+    const readCanvas=async()=>(await cup.evaluate(frame)).hash
     await cup.waitFor()
     await page.getByText('合成見本・製造不可').waitFor()
     const front=await readCanvas()
@@ -170,12 +165,7 @@ for(const width of [320,1280]) test(`product ${width}px — view-only material c
   ()=>withPreview('product',width,async(page,snap)=>{
     const finish=page.getByRole('combobox',{name:'質感の比較'})
     const canvas=page.getByRole('slider',{name:'紙カップの3D回転'})
-    const colour=()=>canvas.evaluate((el:HTMLCanvasElement)=>{
-      const data=el.getContext('2d')!.getImageData(0,0,el.width,el.height).data
-      let sum=0
-      for(let i=0;i<data.length;i+=84) sum=(sum*31+data[i])>>>0
-      return sum
-    })
+    const colour=async()=>(await canvas.evaluate(frame)).hash
     const start=await colour()
     const studies=new Set([start])
     for(const option of ['gold','silver','gloss']) {
@@ -298,9 +288,17 @@ function frame(c:HTMLCanvasElement) {
   const ctx=c.getContext('2d')!
   const data=ctx.getImageData(0,0,c.width,c.height).data
   let hash=0,opaque=0
-  for(let i=0;i<data.length;i+=92){
-    hash=(Math.imul(hash,31)+data[i])>>>0
-    if(data[i+3]===255)opaque++
+  // Reading straight RGB from a translucent floor can round 42.5 to 42
+  // or 43 on different canvas backends. Compare all composited channels,
+  // including alpha, exactly. Keep the original coverage sampling interval.
+  for(let i=0;i<data.length;i+=4){
+    const a=data[i+3]
+    const r=Math.round(data[i]*a/255)
+    const g=Math.round(data[i+1]*a/255)
+    const b=Math.round(data[i+2]*a/255)
+    const rgba=(r<<24)|(g<<16)|(b<<8)|a
+    hash=(Math.imul(hash,31)+rgba)>>>0
+    if(i%92===0&&a===255)opaque++
   }
   return {hash,opaque}
 }
