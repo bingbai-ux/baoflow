@@ -61,6 +61,12 @@ test('linked books require an opaque review ID and minimum, bound to the review 
   assert.equal((await checkDraft(ctx,claimed,confirmation)).state,'blocked')
   assert.equal((await checkDraft({...ctx,assignment:{...ctx.assignment,actorId:randomUUID()}},intent,confirmation)).state,'blocked')
   assert.equal(reads,0)
+  const assigned = await checkDraft({...context,readFactoryOffer:async(id,binding)=>{
+    assert.equal(id,first)
+    assert.deepEqual(binding,{scope:buyer,dealId:caseId})
+    return source.offer
+  }},intent,confirmation)
+  assert.equal(assigned.state,'checked')
 })
 
 test('older and separate exercise prices do not inherit a factory lookup from an unselected line', async () => {

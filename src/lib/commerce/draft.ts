@@ -10,7 +10,7 @@ export type DraftContext = Readonly<{
   assignment: Readonly<{ actorId: string; clientId: string; dealId: string }>
   deal: Readonly<{ id: string; client_id: string; simple_status: string; archived_at: string | null }>
   choices: readonly Shop[]
-  readFactoryOffer?: (factoryReviewId: string) => Promise<Shop['offer'] | null>
+  readFactoryOffer?: (factoryReviewId: string, assigned: Readonly<{scope:ClientScope;dealId:string}>) => Promise<Shop['offer'] | null>
 }>
 export type Confirmation = Readonly<{ payment: Payment; fingerprint: string }>
 export type DraftReceipt = Readonly<{ state: 'review'; requestId: string; dealId: string; fingerprint: string }>
@@ -116,7 +116,7 @@ async function verifyFactory(ctx: DraftContext, {draft,summary,expected}: Prepar
   if (!ctx.readFactoryOffer) return factoryQuote
   try {
     for (const [id,value] of expected) {
-      const current = await ctx.readFactoryOffer(id)
+      const current = await ctx.readFactoryOffer(id,{scope:{...ctx.scope},dealId:draft.dealId})
       if (current?.price?.factoryReviewId !== id || stableStamp([current]) !== value) return factoryQuote
     }
   } catch {
