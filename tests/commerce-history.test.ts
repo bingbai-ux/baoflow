@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { selectLine, selectionKey } from '../src/lib/commerce/checkout'
-import { requestNumber, type CheckedDraft } from '../src/lib/commerce/draft'
+import { reselect, reviewCart, selectLine, selectionKey } from '../src/lib/commerce/checkout'
+import { requestNumber, reviewFingerprint, type CheckedDraft } from '../src/lib/commerce/draft'
 import { reviewHistory, type HistoryTransact } from '../src/lib/commerce/history'
 import { buyer, order100, priceBook } from './fixtures/standard-cup'
 import { sampleChoices, sampleShop } from './fixtures/commerce'
@@ -16,11 +16,10 @@ async function request(design:'D1'|'D2'='D1') {
 }
 const expiredAt=new Date(sampleShop.nowMs).toISOString()
 
-function exercise(){
+function exercise(rows:CheckedDraft[]=[]){
   const {state:input,counts:reads,sources,sourceId}=historyFixture()
   const state=Object.assign(input,{target:caseId,assignedTo:String(buyer.actorId),loseReply:false,lookupFails:false,afterSave:()=>{}})
   const counts=Object.assign(reads,{staged:0})
-  const rows:CheckedDraft[]=[]
   const transact:HistoryTransact=async run=>{
     const pending:CheckedDraft[]=[]
     const result=await run({
@@ -40,7 +39,7 @@ function exercise(){
     if(pending.length && state.loseReply)throw Error('模擬の受付応答消失')
     return result
   }
-  return {state,counts,rows,open:()=>reviewHistory(transact,sourceId)}
+  return {state,counts,rows,transact,open:()=>reviewHistory(transact,sourceId)}
 }
 
 test('同じ顧客履歴から新しい下書きだけを1件確認。元の合意と明細は不変',async t=>{
@@ -223,6 +222,63 @@ test('保存応答が失われても再送せず、担当者だけが期限後�
   assert.equal(await viewed.status(crypto.randomUUID()),null)
   assert.deepEqual(await viewed.status(intent.requestId),{state:'review',dealId:caseId,requestId,fingerprint})
   assert.deepEqual([counts.staged,rows.length],[1,1])
+})
+
+test('元の確認を失った後、合意版だけが変わり受付番号・明細・確認額が一致しても控えを復元しない',async()=>{
+  const {state,open,counts,rows}=exercise()
+  const original=structuredClone([state.order,state.basis,state.signed])
+  const [intent,confirmation]=await request()
+  {
+    const first=await open()
+    assert.equal(first.state,'ready')
+    assert.deepEqual([first.line.design?.revision,first.line.quantity,first.totalJpy],['D1',100,2787])
+    state.loseReply=true
+    await assert.rejects(first.accept(intent,confirmation),/受付応答消失/)
+  }
+  assert.equal(rows.length,1)
+  const saved=structuredClone(rows)
+  assert.deepEqual([saved[0].requestId,saved[0].fingerprint],[intent.requestId,confirmation.fingerprint])
+
+  // Only committed rows survive. The regular fixture pins its two independent
+  // readers to seq 1, so supply both readers explicitly for the next version.
+  const fresh=exercise(rows)
+  const next=seq+1
+  const ref={clientId,dealId,agreementId,seq:next}
+  const current=fresh.state
+  assert.ok(current.signed)
+  current.order={...current.order,seq:next}
+  current.basis={...current.basis,ref:{...current.basis.ref,seq:next}}
+  current.signed={...current.signed,ref:{...current.signed.ref,seq:next}}
+  const revised=structuredClone([current.order,current.basis,current.signed])
+  const reads:number[]=[]
+  let lookups=0
+  const reopened=await reviewHistory(run=>fresh.transact(tx=>run({...tx,
+    agreement:async(scope,key)=>{
+      assert.deepEqual([scope,key],[buyer,ref])
+      reads.push(key.seq)
+      return structuredClone(current.order)
+    },
+    agreedLine:async(scope,key)=>{
+      assert.deepEqual([scope,key],[buyer,{...ref,offerId,round}])
+      reads.push(key.seq)
+      return structuredClone(current.signed)
+    },
+    byRequest:async id=>{lookups++;return tx.byRequest(id)},
+  })),dealId)
+  assert.equal(reopened.state,'ready')
+  assert.deepEqual([state.order.seq,...reads],[1,2,2])
+  assert.deepEqual([[reopened.line],reopened.totalJpy],[saved[0].lines,2787])
+  const {choices}=current
+  const entry=reselect(choices[0],reopened.line,choices)
+  assert.equal(entry.state,'line')
+  const summary=reviewCart(choices[0],[entry],saved[0].payment,choices)
+  assert.equal(summary.state,'summary')
+  assert.equal(await reviewFingerprint(summary),saved[0].fingerprint)
+  assert.equal(await reopened.status(intent.requestId),null)
+  assert.deepEqual([counts.staged,fresh.counts.staged,lookups],[1,0,0])
+  assert.deepEqual(rows,saved)
+  assert.deepEqual([state.order,state.basis,state.signed],original)
+  assert.deepEqual([current.order,current.basis,current.signed],revised)
 })
 
 test('確認画面の受付番号・合意明細・金額の照合が全て同じときだけ新しい確認を受け付ける',async()=>{
