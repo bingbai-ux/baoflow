@@ -27,12 +27,14 @@ function example(workers=1,seed=1,change=()=>{}){
     emit('Resources',{...tag,admission,wait:sample(n,2),outside:sample(n,5)})
     const calls=n+n/10
     const undici={identity:{count:n,failed:0},profile:{count:n,failed:0},data:{count:calls,failed:0}}
-    if(workers===1)emit('Runtime',{...tag,undici})
+    if(workers===1)emit('Runtime',{...tag,undici,loop:{p95:11,max:30},busy:47})
     else {
       const split=n===1000
       const quarter={identity:{count:250,failed:0},profile:{count:250,failed:0},data:{count:275,failed:0}}
       emit('Replicas',{...tag,calls:split?[250,250,250,250]:[n,0,0,0],
-        workers:(split?Array(4).fill(quarter):[undici,{},{},{}]).map(transport=>({transport}))})
+        workers:(split?Array(4).fill(quarter):[undici,{},{},{}]).map((transport,i)=>({
+          transport,delay:{p95:10+i,max:20+i},utilization:40+i,
+        }))})
     }
     emit('Rest',{...tag,breakdown:{phase1_customer_workspace:sample(n*6/10),
       phase1_handoff_summaries:sample(n/10),other:sample(4*n/10)}})
@@ -84,6 +86,29 @@ test('reject impossible nested times at either percentile, without adding percen
   }
 })
 
+test('keep process timers separate and out of trial identity, reject missing or impossible burst samples',()=>{
+  const first=example(),four=example(4,2)
+  const {trials:[a,b]}=compareTrials([first,four])
+  for(const v of a.bursts)assert.deepEqual(v.timers,[{p95:11,max:30,busy:47}])
+  for(const v of b.bursts)assert.deepEqual(v.timers,[0,1,2,3].map(i=>({p95:10+i,max:20+i,busy:40+i})))
+  const vary=(workers,seed,mutate)=>example(workers,seed,(name,v)=>{
+    if(v.kind!=='burst'||v.round!==2)return
+    if(name==='Runtime'||name==='Replicas')mutate(v)
+  })
+  const blank=[vary(1,1,v=>{v.loop=null}),vary(4,2,v=>{v.workers[2].delay=null}),example(4,3),example(1,4)]
+  const {trials,decision}=compareTrials(blank)
+  assert.equal(decision,'review-only')
+  assert.deepEqual(trials[0].bursts[1].timers,[{p95:null,max:null,busy:47,unmeasured:true}])
+  assert.deepEqual(trials[1].bursts[1].timers[2],{p95:null,max:null,busy:42,unmeasured:true})
+  for(const mutate of [
+    v=>{v.busy=-1},v=>{v.busy='50'},v=>{delete v.loop},v=>{v.loop.p95=-1},v=>{v.loop.max=1},
+  ])assert.throws(()=>compareTrials([vary(1,1,mutate)]))
+  for(const mutate of [
+    v=>{v.workers[2].utilization=101},v=>{delete v.workers[3].delay.max},
+  ])assert.throws(()=>compareTrials([first,vary(4,2,mutate)]))
+  assert.throws(()=>compareTrials([first,four,vary(4,2,v=>{v.workers[0].delay.max=40})]))
+})
+
 test('fixed order: partial, repeated and wrong capacity runs cannot justify review',()=>{
   const logs=[1,4,4,1].map((workers,i)=>example(workers,i+1))
   assert.equal(compareTrials(logs.slice(0,3)).decision,'incomplete')
@@ -93,8 +118,8 @@ test('fixed order: partial, repeated and wrong capacity runs cannot justify revi
   const single=example(4,9,(k,v)=>{
     if(k!=='Replicas'||v.kind!=='burst'||v.size!==1000)return
     v.calls=[1000,0,0,0]
-    v.workers=[{transport:{identity:{count:1000,failed:0},profile:{count:1000,failed:0},
-      data:{count:1100,failed:0}}},{transport:{}},{transport:{}},{transport:{}}]
+    const all={identity:{count:1000,failed:0},profile:{count:1000,failed:0},data:{count:1100,failed:0}}
+    v.workers.forEach((w,i)=>{w.transport=i===0?all:{}})
   })
   for(const bad of [[],[a,c,spaced,d],[a,b,single,d],[a,c,b,a],[a,b,a,d],[a,b,b+'\n',d],[a,b,c,d,b],[a.split('CLEANUP')[0]]])
     assert.throws(()=>compareTrials(bad))

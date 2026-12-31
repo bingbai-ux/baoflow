@@ -25,6 +25,17 @@ function contains(outer,...parts){
   for(const inner of parts)assert.ok(inner.p50<=outer.p50&&inner.p95<=outer.p95)
 }
 
+// One interval per process. These are timer samples across a whole stage,
+// not per-page timings, CPU load or an adjustment to the acceptance rule.
+function eventLoop(delay,busy){
+  assert.ok(Number.isFinite(busy)&&busy>=0&&busy<=100)
+  // The observer emits null when a process did not record a single
+  // timer tick. Keep that explicit absence separate from missing fields.
+  if(delay===null)return {p95:null,max:null,busy,unmeasured:true}
+  assert.ok(Number.isFinite(delay?.p95)&&delay.p95>=0&&Number.isFinite(delay.max)&&delay.max>=delay.p95)
+  return {p95:delay.p95,max:delay.max,busy}
+}
+
 export function queueTrial(raw,workers){
   assert.ok(order.includes(workers))
   const lines=raw.trimEnd().split(/\r?\n/)
@@ -83,6 +94,10 @@ export function queueTrial(raw,workers){
       assert.deepEqual(runtime.calls,parts.map(p=>p.identity?.count??0))
       if(arm&&kind==='burst')assert.ok(runtime.calls.every(num=>num>0))
     }
+    let timers
+    if(kind==='burst'&&arm){
+      timers=workers===4?runtime.workers.map(w=>eventLoop(w.delay,w.utilization)):[eventLoop(runtime.loop,runtime.busy)]
+    }
     const breakdown=rest.breakdown
     assert.equal(breakdown.phase1_customer_workspace.n,n*6/10)
     assert.equal(breakdown.phase1_handoff_summaries.n,n/10)
@@ -98,7 +113,7 @@ export function queueTrial(raw,workers){
       scheduled:end.p95,max:end.max,sendWait:resources.wait.p95,outside:resources.outside.p95,html:stage.html.p95,body:timeline.body.p95,
       beforeFirst:timeline.beforeFirst.p95,localWindow:timeline.localWindow.p95,afterLast:timeline.afterLast.p95,
       htmlKiB:stage.kb.p95,headers:stage.headers.p95,lateStart:timeline.lateStart.p95,
-      server:timeline.server.p95,...timing,save:stage.savePair?.p95}
+      server:timeline.server.p95,...timing,timers,save:stage.savePair?.p95}
   })
   assert.deepEqual(next('Done'),{writes:200,failures:[],admissionComplete:true})
   assert.equal(input.length,position)
@@ -120,7 +135,7 @@ export function compareTrials(logs){
   // Compare the normalized burst measurements, not the surrounding text or
   // startup metadata. Independent fresh stacks and chronology are separate checks.
   // Extra diagnostics must not turn a repeat of the original measurements into a distinct trial.
-  const extra=new Set(['beforeFirst','localWindow','afterLast','htmlKiB','headers','lateStart'])
+  const extra=new Set(['beforeFirst','localWindow','afterLast','htmlKiB','headers','lateStart','timers'])
   assert.equal(new Set(trials.map(t=>JSON.stringify(t.bursts,(key,v)=>extra.has(key)?undefined:v))).size,logs.length)
   const decision=trials.length!==4?'incomplete':trials.every(t=>t.improves&&t.recovers)?'review-only':'hold'
   return {decision,trials}
