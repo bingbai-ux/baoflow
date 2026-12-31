@@ -6,6 +6,6 @@ import { buyer, cupOffer, factoryPacking } from '../fixtures/standard-cup'
 const review=cupReviewForBuyer({product:cupOffer.product,detail:sampleD1,minimumUnits:100,
   carton:{...factoryPacking,materialRevision:sampleD1.material.revision}},buyer.clientId,null,[],null)
 
-export default function View({onContinue}:{onContinue?:Next}) {
-  return <CupDesigner scope={buyer} offer={cupOffer} detail={sampleD1} review={review} onContinue={onContinue}/>
+export default function View({onContinue,onStandard}:{onContinue?:Next;onStandard?:()=>void}) {
+  return <CupDesigner scope={buyer} offer={cupOffer} detail={sampleD1} review={review} onContinue={onContinue} onStandard={onStandard}/>
 }

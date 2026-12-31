@@ -55,7 +55,8 @@ function Details({item,checks,close}:{item:Item;checks:ReturnType<typeof cupChec
   </WorkDialog>
 }
 
-function Studio({item,scope,onContinue,review}:{item:Item;scope:ClientScope;onContinue?:Next;review?:CupReview}) {
+type Actions={onContinue?:Next;onStandard?:()=>void;review?:CupReview}
+function Studio({item,scope,onContinue,review,onStandard}:{item:Item;scope:ClientScope}&Actions) {
   const [ink,setInk]=useState<Colour>('indigo')
   const [proof,setProof]=useState<Proof|null>(null)
   const [busy,setBusy]=useState(false)
@@ -219,6 +220,8 @@ function Studio({item,scope,onContinue,review}:{item:Item;scope:ClientScope;onCo
             </button>
             <p role="status">{busy?'画像を確認しています。':error?'画像を選び直すか、選択を取り消してください。':positionError?'位置を調整してください。':proof?
               (proof.draft.declared?'権利審査前のため、見積のみ可能です。':'画像の使用権を確認してください。'):'サンプル柄は見積に含まれません。'}</p>
+            {onStandard&&<button type="button" className="cup-standard" disabled={busy}
+              onClick={()=>onStandard()}>別の審査済み見本で数量を選ぶ<ChevronRight size={16} aria-hidden/></button>}
           </div>
         </>}
       </div>
@@ -227,9 +230,9 @@ function Studio({item,scope,onContinue,review}:{item:Item;scope:ClientScope;onCo
   </section>
 }
 
-export function CupDesigner({scope,offer,detail,onContinue,review}:{
-  scope:ClientScope;offer:CatalogOffer;detail:CupDetail;onContinue?:Next;review?:CupReview
-}) {
+export function CupDesigner({scope,offer,detail,onContinue,review,onStandard}:{
+  scope:ClientScope;offer:CatalogOffer;detail:CupDetail
+}&Actions) {
   const item=useMemo(()=>{
     try {return inspectCup(offer,detail)} catch {return null}
   },[offer,detail])
@@ -238,5 +241,5 @@ export function CupDesigner({scope,offer,detail,onContinue,review}:{
     return <p role="alert" className="cup-stop">この商品の規格・寸法・閲覧権限を確認できません。商品を選び直してください。</p>
   const identity=[scope.actorId,scope.clientId,item.product.sku,item.product.specRevision,
     item.carton?.packingRevision,item.materialRevision,detail.basis.reference,item.dimensions,item.product.specification.drawing]
-  return <Studio key={JSON.stringify(identity)} item={item} scope={scope} onContinue={onContinue} review={review}/>
+  return <Studio key={JSON.stringify(identity)} item={item} scope={scope} onContinue={onContinue} onStandard={onStandard} review={review}/>
 }
