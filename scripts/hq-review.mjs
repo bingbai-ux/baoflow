@@ -12,9 +12,9 @@ const base='87483f88980ba9a2ce25ae975ea8410ca56094b1'
 const perf='e101c8297b90c0f60157662c3f9fb981ac2296c7'
 const phase1='d3c60a9815b451a95325f0e14e1181233a575f2b'
 const fixed=/^[a-f0-9]{40}$/
-if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--journey-candidate','--journey-ui-candidate','--talk-probe','--talk-candidate','--timing-candidate','--admission-candidate','--html'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
+if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--journey-candidate','--journey-ui-candidate','--talk-probe','--talk-candidate','--timing-candidate','--admission-candidate','--queue-candidate','--html'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
     process.argv.length!==(mode==='--html'?9:8)||mode==='--html'&&!out?.endsWith('.html')){
-  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--ui-candidate|--intake-candidate|--journey-candidate|--journey-ui-candidate|--talk-probe|--talk-candidate|--timing-candidate|--admission-candidate|--html <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
+  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--ui-candidate|--intake-candidate|--journey-candidate|--journey-ui-candidate|--talk-probe|--talk-candidate|--timing-candidate|--admission-candidate|--queue-candidate|--html <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
 }
 const env={PATH:process.env.PATH,HOME:process.env.HOME,TMPDIR:process.env.TMPDIR,LANG:process.env.LANG,
   NEXT_TELEMETRY_DISABLED:'1',SUPABASE_TELEMETRY_DISABLED:'1',GIT_TERMINAL_PROMPT:'0'}
@@ -75,7 +75,7 @@ try{
     applyDiff(diff)
   }
   tree=git(['write-tree'],index)
-  if(mode==='--timing-candidate'||mode==='--admission-candidate'){
+  if(mode==='--timing-candidate'||mode==='--admission-candidate'||mode==='--queue-candidate'){
     // Optional test-only observations. Neither application code nor the
     // existing performance scripts in their owner branches are changed.
     const unmodified=tree
@@ -95,7 +95,7 @@ try{
       assert.equal(git(['rev-parse',tree+':'+path]),after,'Review probe in '+path)
       assert.match(git(['ls-tree',tree,'--',path]),/^100644 blob /)
     }
-    if(mode==='--admission-candidate'){
+    if(mode==='--admission-candidate'||mode==='--queue-candidate'){
       // Only the request schedule in the local driver changes. The server,
       // reader limits and published timing experiment must remain intact.
       const baseline=tree
@@ -106,6 +106,27 @@ try{
       assert.match(git(['ls-tree',tree,'--',script]),/^100644 blob /)
       assert.equal(git(['rev-parse',tree+':'+script]),'aa41f18988b2155ccac178cb59fbb6c54b2caa6e','Review admission experiment')
       console.log('Isolated admission comparison. Timing tree',baseline)
+    }
+    if(mode==='--queue-candidate'){
+      // Add clock observations only to this disposable admission comparison.
+      const prior=tree
+      const probes=[
+        ['src/lib/supabase/read-queue.ts','45f956b637ff549ac36edc4d482a2a8a6e339d76','5ae189bb3243bf6bc8320b828cbabc929a2f338f'],
+        ['src/lib/supabase/read-transport.ts','660a0a8a813abb7ecbd334435c135dfe417c3227','09965bb75bdc4f41c141aafe42c9ef768af30211'],
+        ['src/lib/handoffs/read-limit.ts','b1758ff1806658905f90ea0734df7815cc0485dd','0c6e14459151a4332846917976d85f000d587ec7'],
+        ['scripts/measure-phase1-observe.cjs','8adcf06f857c464a883cccc992ec71e2a885ddaf','c1f30f4781764a6a4cf05e763c71fd7739cfc7d6'],
+        ['scripts/measure-phase1-mixed.mjs','aa41f18988b2155ccac178cb59fbb6c54b2caa6e','3cb8455fa4986d638229301ebf13c793b46ed44b'],
+      ]
+      for(const [file,expected] of probes)
+        assert.equal(git(['rev-parse',prior+':'+file]),expected,'Review the timed source '+file)
+      applyDiff(execFileSync('git',['show',gate+':tests/hq-queue.patch'],{env}))
+      tree=git(['write-tree'],index)
+      assert.deepEqual(files(prior,tree).sort(),probes.map(([file])=>file).sort())
+      for(const [file,,after] of probes){
+        assert.equal(git(['rev-parse',tree+':'+file]),after,'Review the read timing probe '+file)
+        assert.match(git(['ls-tree',tree,'--',file]),/^100644 blob /)
+      }
+      console.log('Isolated queue timings. Admission tree',prior)
     }
     console.log('Isolated timing only. Original tree',unmodified)
   }else if(mode==='--talk-probe'||mode.endsWith('-candidate')){
