@@ -24,6 +24,16 @@ export function isoDay(day: string) {
     new Date(day).toISOString().slice(0,10) === day
 }
 
+// Only compare timestamps with explicit offsets. Date.parse alone normalizes
+// impossible calendar days and drops the sub-millisecond part of a DB timestamp.
+export function instantNs(value:string,reason='原本の日付と時差を確認してください'){
+  const parts=typeof value==='string' && /^(\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?:\.(\d{1,9}))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(value)
+  check(parts && isoDay(value.slice(0,10)),reason)
+  const whole=Date.parse(parts[1]+parts[3])
+  check(Number.isSafeInteger(whole),reason)
+  return BigInt(whole)*BigInt(1_000_000)+BigInt((parts[2]??'').padEnd(9,'0'))
+}
+
 // Ignore JSONB key ordering, while preserving every value and array position.
 export function stableSnapshot(value:unknown){
   return JSON.stringify(value,(_,part:unknown)=>{

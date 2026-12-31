@@ -158,6 +158,34 @@ test('確定月報の実測箱数で保管・入出庫と税を照合し、会�
   assert.throws(()=>reviewWarehouseBill(officer,cupOffer,{...terms,taxRate:0},statement,bill))
 })
 
+for(const created_at of ['2026-02-31T00:00:00Z','2026-01-05T24:00:00Z','2026-01-05','2026-01-05T00:00:00']){
+  test('倉庫月報の直接照合は不正な請求作成時刻を拒否 '+created_at,()=>{
+    assert.throws(()=>reviewWarehouseBill(officer,cupOffer,terms,statement,{...bill,created_at}),/基準日時と時差/)
+  })
+}
+
+test('倉庫月報の直接照合は請求作成と同時の出庫を含め、1マイクロ秒後の記録があれば保留',()=>{
+  const [inbound,first,last]=statement.movements
+  const review=(created_at:string)=>reviewWarehouseBill(officer,cupOffer,terms,
+    {...statement,movements:[inbound,first,{...last,created_at}]},
+    {...bill,created_at:'2026-01-05T00:00:00.123456Z'})
+  const same=review('2026-01-05T09:00:00.123456+09:00')
+  assert.deepEqual([same.units,same.fees.total],[90,407])
+  assert.throws(()=>review('2026-01-05T09:00:00.123457+09:00'),/月報の入出庫/)
+})
+
+test('倉庫月報の直接照合は同日に1マイクロ秒先に入庫したときだけ残90個を認める',()=>{
+  const [inbound,first,last]=statement.movements
+  const review=(created_at:string)=>reviewWarehouseBill(officer,cupOffer,terms,{...statement,movements:[
+    {...first,created_at:'2025-12-05T09:00:00.123456Z'},
+    {...inbound,occurred_on:first.occurred_on,created_at},last,
+  ]},bill)
+  assert.throws(()=>review('2025-12-05T18:00:00.123456+09:00'),/同日の入出庫順/)
+  const earlier=review('2025-12-05T18:00:00.123455+09:00')
+  assert.deepEqual([earlier.units,earlier.fees.total],[90,407])
+  assert.throws(()=>review('2025-12-05T18:00:00.123457+09:00'),/順序と残数/)
+})
+
 test('倉庫月報を入出庫日と記録順に戻す。月中の不足と同日順が不明な実績は保留',()=>{
   const review=(movements:WarehouseMonth['movements'])=>
     reviewWarehouseBill(officer,cupOffer,terms,{...statement,movements},bill)

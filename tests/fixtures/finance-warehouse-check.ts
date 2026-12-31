@@ -4,7 +4,7 @@ import type { PGlite } from '@electric-sql/pglite'
 import type { StaffScope } from '../../src/lib/contracts/work'
 import { accountingReview, mockAccounting, type Candidate, type JournalReceipt,
   type Mapping, type Source, type Synchronization } from '../../src/lib/finance/accounting'
-import { admin, amount, check, id, isoDay, stableSnapshot } from '../../src/lib/finance/check'
+import { admin, amount, check, id, instantNs, isoDay, stableSnapshot } from '../../src/lib/finance/check'
 import { reviewWarehouseBill } from '../../src/lib/finance/warehouse'
 import { officer } from './finance'
 import { bill, terms, statement } from './finance-warehouse'
@@ -53,18 +53,11 @@ export function warehouseExample(){
 
 // The fixture's independent clock and the invoice validator's Japan calendar
 // are used only for these snapshots. The due date may still be in the future.
-function instant(value:string) {
-  check(typeof value==='string' && isoDay(value.slice(0,10)) &&
-    /^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.test(value) &&
-    Number.isFinite(Date.parse(value)),'原本の日付と時差を確認してください')
-  return Date.parse(value)
-}
 const issueCalendar=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Tokyo',year:'numeric',month:'2-digit',day:'2-digit'})
-function checkDates({asOf,invoice,report}:Documents) {
-  const at=instant(asOf),issued=invoice.input.issue_date
-  check(at<=Date.parse(exerciseNow) && instant(invoice.created_at)<=at &&
-    isoDay(issued) && issued<=issueCalendar.format(at),'照合時点と請求の発行日・作成日を確認してください')
-  for(const movement of report.movements)instant(movement.created_at)
+function checkDates({asOf,invoice}:Documents) {
+  const at=instantNs(asOf),issued=invoice.input.issue_date
+  check(at<=instantNs(exerciseNow) && instantNs(invoice.created_at)<=at &&
+    isoDay(issued) && issued<=issueCalendar.format(Date.parse(asOf)),'照合時点と請求の発行日・作成日を確認してください')
 }
 
 export const warehouseCheckTable=`

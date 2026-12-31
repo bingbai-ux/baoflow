@@ -77,6 +77,8 @@ test('倉庫月報と会計 | 存在しない日、時差のない時刻、発�
     await assert.rejects(at('2026-03-04T00:00:00Z',bill.created_at,'2026-02-31'),/発行日/)
     await assert.rejects(at(new Date(Date.parse(exerciseNow)+1).toISOString()),/照合時点/)
     await assert.rejects(at(docs.asOf,'2026-01-06T09:00:00.001+09:00'),/作成日/)
+    await assert.rejects(at('2026-01-06T00:00:00.000001Z','2026-01-06T09:00:00.000002+09:00'),/作成日/)
+    await assert.rejects(at('2026-01-06T00:00:00.000000001Z','2026-01-06T09:00:00.000000002+09:00'),/作成日/)
     await assert.rejects(at(docs.asOf,bill.created_at,'2026-01-07'),/発行日/)
     await assert.rejects(at('2026-01-04T14:59:59.999Z','2026-01-04T14:59:59.999Z'),/発行日/)
     assert.deepEqual(await saved(db),[])

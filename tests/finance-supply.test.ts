@@ -99,6 +99,18 @@ test('既存計算の月平均・行別端数・税・単価0円を保持、保�
   assert.equal(accountingReview(actor,source,map,conflict,[]).state,'review')
 })
 
+for(const created_at of ['2026-02-31T00:00:00Z','2026-01-05T24:00:00Z','2026-01-05','2026-01-05T00:00:00']){
+  test('保管料の直接照合は不正な請求作成時刻を拒否 '+created_at,()=>{
+    assert.throws(()=>storageReview(actor,contract,{...bill,created_at},basis),/作成日時と時差/)
+  })
+}
+
+test('保管料の直接照合は同じ時刻のUTCと日本時間で月平均・端数・税を維持',()=>{
+  for(const created_at of ['2026-01-05T00:00:00.123456Z','2026-01-05T09:00:00.123456+09:00'])
+    assert.deepEqual(storageReview(actor,contract,{...bill,created_at},basis).fees,
+      {storage:62,inbound:0,outbound:35,subtotal:97,tax:9,total:106})
+})
+
 test('料金未確認・月違い・顧客違い・実績不足・金額差・権限不足を請求候補にしない',()=>{
   for(const change of [{monthly_rate:0},{in_rate:null},{out_rate:null},{revision:'v3'},{clientId:'other'}])
     assert.throws(()=>storageReview(actor,{...contract,...change},bill,basis))

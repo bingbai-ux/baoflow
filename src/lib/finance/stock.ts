@@ -1,7 +1,7 @@
 import type { Dispatch, Reservation, Stock } from '../contracts/operations'
 import type { ClientScope, StaffScope } from '../contracts/work'
 import { storageInvoiceAmounts, validateStorageInvoice, type StorageInvoiceInput, type StorageInvoiceSnapshot } from '../utils/storage-invoice'
-import { admin, amount, check, id, isoDay } from './check'
+import { admin, amount, check, id, instantNs, isoDay } from './check'
 
 export type Consumption = Readonly<{
   clientId: string; itemId: string; unit: string; quantity: number
@@ -72,6 +72,7 @@ export type StorageTerms = Readonly<Pick<StorageInvoiceInput,'method'|'month'> &
 export function storageReview(actor: StaffScope, contract: StorageTerms, bill: StorageInvoiceSnapshot,
   basis: Pick<StorageInvoiceInput,'cartons'|'in_count'|'out_count'> & {revision:string;verified:boolean;month:string;clientId:string}) {
   admin(actor)
+  instantNs(bill.created_at,'保管請求の作成日時と時差を確認してください')
   const row=bill.input
   check(id(contract.clientId) && contract.clientId===bill.client.id && bill.currency==='JPY' &&
     id(contract.revision) && basis.revision===contract.revision && amount(bill.version,1) &&
