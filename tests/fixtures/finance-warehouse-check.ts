@@ -186,26 +186,92 @@ export type WarehouseBookRead=Omit<WarehouseRead,'journals'> & {
   }[]}|null
 }
 
-// No posting, hold release, accumulation or new table. Read the existing
-// check only for the current assignee. Never fall back to A while B is pending.
+// The one corrected shipment ID comes from the existing sample. Keep the
+// contract, amounts, count and observation time; identify both new editions.
+export function correctionExample(){
+  const {docs,packet,ref,corrected,transferred}=warehouseExample()
+  const first=reviewWarehouseDocuments(officer,docs,packet,null)
+  check(first.decision.state==='draft','元の月報の試験条件を確認してください')
+  const a={...first.decision.candidate,externalId:'warehouse-A'}
+  const oldAttempt={attempt:first.decision.candidate,result:'unknown' as const}
+  const original={...packet,attempts:[oldAttempt],journals:[a]}
+  const updated={...corrected,reportRevision:2,invoice:{...bill,version:2}}
+  const unconfirmed={...updated,invoice:{...updated.invoice,input:{...updated.invoice.input,confirmed:false}}}
+  const current=warehouseRef(updated)
+  const proposed={...original,documents:updated,assignment:{...transferred.assignment,ref:current},
+    correctionOf:{ref,externalId:a.externalId,shipment:{from:'shipment-1',to:'corrected-shipment'}}}
+  const second=reviewWarehouseDocuments(successor,updated,proposed,a.externalId)
+  check(second.decision.state==='draft','訂正後の月報の試験条件を確認してください')
+  const b={...second.decision.candidate,externalId:'warehouse-B'}
+  const complete={...proposed,journals:[a,b],
+    attempts:[oldAttempt,{attempt:second.decision.candidate,result:'unknown' as const}]}
+  return {first,second,a,b,original,updated,unconfirmed,current,proposed,complete}
+}
+
+export function warehouseBookExample(){
+  const {ref,assignment,docs}=warehouseExample()
+  const {original,current,proposed,complete}=correctionExample()
+  // Construct the book response from the fixed facts, not the receipt candidates.
+  function posting(revision:number,externalId:string,replaces:string|null):JournalReceipt{
+    const origin=JSON.stringify(['demo-office','demo','storage','invoice-A'])
+    const content=JSON.stringify([ref.clientId,ref.dealId,'warehouse-ledger-12','2026-01-05','JPY',
+      407,407,407,0,replaces?'correct':'propose',replaces,'demo','cup','operations','storage','verified'])
+    return {officeId:'demo-office',origin,key:JSON.stringify([origin,revision]),revision,content,
+      externalId,bankReference:null,differenceJpy:0}
+  }
+  const a={status:'final',receipt:posting(1,'warehouse-A',null),totalJpy:407} as const
+  const b={status:'final',receipt:posting(2,'warehouse-B','warehouse-A'),totalJpy:407} as const
+  const previous={...a,status:'previous'} as const
+  const book={companyId:'demo',officeId:'demo-office',entries:[a]}
+  const first={assignment,documents:docs,attempts:original.attempts,book,
+    approval:{id:'approval-A',status:'approved',ref}} satisfies WarehouseBookRead
+  const latest={assignment:complete.assignment,documents:complete.documents,attempts:complete.attempts,
+    correctionOf:complete.correctionOf,book:{...book,entries:[previous,b]},
+    approval:{id:'approval-B',status:'approved',ref:current,correctionOf:{ref,externalId:'warehouse-A',
+      shipment:{from:'shipment-1',to:'corrected-shipment'}}}} satisfies WarehouseBookRead
+  return {original,current,proposed,complete,first,latest,posting,a,b,previous,book}
+}
+
+// Both paths lock the assignment first. Writes still require the exclusive
+// task lock, and both paths keep the role and deal stable through the check.
+async function lockWarehouseTasks(tx:Pick<PGlite,'query'>,actor:StaffScope,ref:Ref,mode:'read'|'write'){
+  const lock=mode==='write'?'for update of t for share of p,d':'for share of t,p,d'
+  const {rows}=await tx.query<{id:string}>(`select t.id from bao_handoffs.tasks t
+    join public.profiles p on p.id=t.owner_id join public.deals d on d.id=t.deal_id
+    where t.thread_id::text=$1 and t.deal_id::text=$2 and t.client_id::text=$3 and t.owner_id::text=$4
+      and t.closed_at is null and t.party='us' and t.subject='deal' and t.subject_id=d.id and t.depends_on is null
+      and d.archived_at is null and d.client_id=t.client_id and p.role::text='admin' ${lock}`,
+  [ref.taskId,ref.dealId,ref.clientId,actor.actorId])
+  return rows
+}
+
+type ActualCheck=Pick<Saved,'assignment_id'|'hold_id'|'evidence'|'journal_proof'|'correction'>
+function unknown(reason:'scope'|'pending'|'read'|'source'|'approval'|'history'|'book'){
+  return {state:'review',reason,count:null,totalJpy:null} as const
+}
+
+// No posting, hold release or accumulation. The callback is a synchronous
+// in-memory snapshot only. Never hold these locks across a remote call.
 export async function readWarehouseActual(db:PGlite,actor:StaffScope,requestId:string,ref:Ref,
   read:()=>WarehouseBookRead|null){
-  const unknown=(reason:'scope'|'pending'|'read'|'source'|'approval'|'history'|'book')=>
-    ({state:'review',reason,count:null,totalJpy:null} as const)
   actor=structuredClone(actor)
   ref=structuredClone(ref)
   if(actor.role!=='admin' || !id(actor.actorId))return unknown('scope')
-  const {rows}=await db.query<Pick<Saved,'assignment_id'|'hold_id'|'evidence'|'journal_proof'|'correction'>>(`
-    select c.assignment_id,c.hold_id,c.evidence,c.journal_proof,c.correction from exercise_warehouse_check c
-    join bao_handoffs.tasks t on t.id=c.assignment_id and t.thread_id::text=c.task_id
-    join public.profiles p on p.id=t.owner_id join public.deals d on d.id=t.deal_id
-    where c.request_id=$1 and c.company_id=$2 and c.invoice_id=$3 and c.report_id=$4 and c.task_id=$5
-      and t.owner_id::text=$6 and t.deal_id::text=$7 and t.client_id::text=$8 and p.role::text='admin'
-      and t.closed_at is null and t.party='us' and t.subject='deal' and t.subject_id=d.id and t.depends_on is null
-      and d.archived_at is null and d.client_id=t.client_id`,
-  [requestId,ref.companyId,ref.invoiceId,ref.reportId,ref.taskId,actor.actorId,ref.dealId,ref.clientId])
-  if(rows.length!==1)return unknown('scope')
-  const {assignment_id,hold_id,evidence,journal_proof:original,correction}=rows[0]
+  return db.transaction(async tx=>{
+    const tasks=await lockWarehouseTasks(tx,actor,ref,'read')
+    if(tasks.length!==1)return unknown('scope')
+    const {rows}=await tx.query<ActualCheck>(`select assignment_id,hold_id,evidence,journal_proof,correction
+      from exercise_warehouse_check
+      where request_id=$1 and company_id=$2 and invoice_id=$3 and report_id=$4 and task_id=$5
+        and assignment_id::text=$6 for share`,
+    [requestId,ref.companyId,ref.invoiceId,ref.reportId,ref.taskId,tasks[0].id])
+    if(rows.length!==1)return unknown('scope')
+    return inspectWarehouseActual(rows[0],actor,ref,read)
+  })
+}
+
+function inspectWarehouseActual(saved:ActualCheck,actor:StaffScope,ref:Ref,read:()=>WarehouseBookRead|null){
+  const {assignment_id,hold_id,evidence,journal_proof:original,correction}=saved
   if(hold_id!==null || !original || (correction && (!correction.documents || !correction.proof)))
     return unknown('pending')
   const current=correction ?? {ref:evidence.assignment.ref,documents:evidence.documents,proof:original}
@@ -249,12 +315,7 @@ export async function checkWarehouse(db:PGlite,actor:StaffScope,requestId:string
     admin(actor)
     check(id(requestId) && (mode==='record'||mode==='read'||id(mode?.resume)),'確認の受付番号と操作を確認してください')
     // Recheck AFTER waiting, including the open assignment and its actor's current role.
-    const {rows:tasks}=await tx.query<{id:string}>(`select t.id from bao_handoffs.tasks t
-      join public.profiles p on p.id=t.owner_id join public.deals d on d.id=t.deal_id
-      where t.thread_id::text=$1 and t.deal_id::text=$2 and t.client_id::text=$3 and t.owner_id::text=$4
-        and t.closed_at is null and t.party='us' and t.subject='deal' and t.subject_id=d.id and t.depends_on is null
-        and d.archived_at is null and d.client_id=t.client_id and p.role::text='admin' for update of t for share of p,d`,
-    [ref.taskId,ref.dealId,ref.clientId,actor.actorId])
+    const tasks=await lockWarehouseTasks(tx,actor,ref,'write')
     check(tasks.length===1,'倉庫照合の担当割当・訂正を確認してください')
     const key=[requestId,ref.companyId,ref.invoiceId,ref.reportId,ref.taskId]
     const {rows}=await tx.query<Saved>(`select request_id,evidence,candidate,journal_proof,correction,assignment_id,hold_id,

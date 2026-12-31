@@ -4,10 +4,11 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PGlite } from '@electric-sql/pglite'
-import type { Candidate, JournalReceipt } from '../src/lib/finance/accounting'
+import type { Candidate } from '../src/lib/finance/accounting'
 import { exerciseNow, sales } from './fixtures/standard-cup'
 import { bill, terms, statement } from './fixtures/finance-warehouse'
-import { checkWarehouse, readWarehouseActual, reviewWarehouseDocuments, transferWarehouse, warehouseSetup, warehouseExample,
+import { checkWarehouse, correctionExample, readWarehouseActual, reviewWarehouseDocuments, transferWarehouse,
+  warehouseBookExample, warehouseSetup, warehouseExample,
   warehouseRef, type Documents, type WarehouseBookRead, type WarehouseRead } from './fixtures/finance-warehouse-check'
 
 const {docs,ref,assignment,packet,request,corrected,officer,successor,transferred}=warehouseExample()
@@ -363,27 +364,6 @@ test('倉庫月報と会計 | 初回から仕訳済みなら照合根拠だけ�
   }finally{await db.close()}
 })
 
-// The one corrected shipment ID comes from the existing sample. Keep the
-// contract, amounts, count and observation time; identify both new editions.
-function correctionExample(){
-  const first=reviewWarehouseDocuments(officer,docs,packet,null)
-  assert.equal(first.decision.state,'draft')
-  const a={...first.decision.candidate,externalId:'warehouse-A'}
-  const oldAttempt={attempt:first.decision.candidate,result:'unknown' as const}
-  const original={...packet,attempts:[oldAttempt],journals:[a]}
-  const updated={...corrected,reportRevision:2,invoice:{...bill,version:2}}
-  const unconfirmed={...updated,invoice:{...updated.invoice,input:{...updated.invoice.input,confirmed:false}}}
-  const current=warehouseRef(updated)
-  const proposed={...original,documents:updated,assignment:{...transferred.assignment,ref:current},
-    correctionOf:{ref,externalId:a.externalId,shipment:{from:'shipment-1',to:'corrected-shipment'}}}
-  const second=reviewWarehouseDocuments(successor,updated,proposed,a.externalId)
-  assert.equal(second.decision.state,'draft')
-  const b={...second.decision.candidate,externalId:'warehouse-B'}
-  const complete={...proposed,journals:[a,b],
-    attempts:[oldAttempt,{attempt:second.decision.candidate,result:'unknown' as const}]}
-  return {first,second,a,b,original,updated,unconfirmed,current,proposed,complete}
-}
-
 test('訂正月報の単独照合 | 同額でも別版。未確認の請求・仕訳の重複・受付結果不明は照合済みにしない',()=>{
   const {first,second,a,b,updated,unconfirmed,proposed,complete}=correctionExample()
   assert.deepEqual([first.review.fees.total,second.review.fees.total],[407,407])
@@ -399,40 +379,26 @@ test('訂正月報の単独照合 | 同額でも別版。未確認の請求・�
 })
 
 test('確定帳簿 | 同じ月報の訂正前後とも1件407円。旧仕訳は来歴だけに残し、不明時は件数も返さない',async()=>{
-  const {original,current,proposed,complete}=correctionExample()
-  // Construct the book response from the fixed facts, not the receipt candidates.
-  function posting(revision:number,externalId:string,replaces:string|null):JournalReceipt{
-    const origin=JSON.stringify(['demo-office','demo','storage','invoice-A'])
-    const content=JSON.stringify([ref.clientId,ref.dealId,'warehouse-ledger-12','2026-01-05','JPY',
-      407,407,407,0,replaces?'correct':'propose',replaces,'demo','cup','operations','storage','verified'])
-    return {officeId:'demo-office',origin,key:JSON.stringify([origin,revision]),revision,content,
-      externalId,bankReference:null,differenceJpy:0}
-  }
-  const a={status:'final',receipt:posting(1,'warehouse-A',null),totalJpy:407} as const
-  const b={status:'final',receipt:posting(2,'warehouse-B','warehouse-A'),totalJpy:407} as const
-  const previous={...a,status:'previous'} as const
-  const book={companyId:'demo',officeId:'demo-office',entries:[a]}
-  const first={assignment,documents:docs,attempts:original.attempts,book,
-    approval:{id:'approval-A',status:'approved',ref}} satisfies WarehouseBookRead
-  const latest={assignment:complete.assignment,documents:complete.documents,attempts:complete.attempts,
-    correctionOf:complete.correctionOf,book:{...book,entries:[previous,b]},
-    approval:{id:'approval-B',status:'approved',ref:current,correctionOf:{ref,externalId:'warehouse-A',
-      shipment:{from:'shipment-1',to:'corrected-shipment'}}}} satisfies WarehouseBookRead
+  const {original,current,proposed,complete,first,latest,posting,a,b,previous,book}=warehouseBookExample()
   const db=new PGlite()
   try{
     await recordedCandidate(db)
+    let initialReads=0
     const initial=(approval:WarehouseBookRead['approval']=first.approval)=>
-      readWarehouseActual(db,officer,request,ref,()=>({...first,approval}))
+      readWarehouseActual(db,officer,request,ref,()=>{initialReads++;return {...first,approval}})
     const before={state:'confirmed',count:1,totalJpy:407,externalId:'warehouse-A'}
     const after={...before,externalId:'warehouse-B'}
     const blocked=async(result:ReturnType<typeof readWarehouseActual>,reason:string)=>
       assert.deepEqual(await result,{state:'review',reason,count:null,totalJpy:null})
     await blocked(initial(),'pending')
+    assert.equal(initialReads,0)
     await checkWarehouse(db,officer,request,ref,()=>original,'read')
     await blocked(initial(null),'approval')
     assert.deepEqual(await initial(),before)
+    assert.equal(initialReads,2)
     await db.exec(transferWarehouse)
     await blocked(initial(),'scope')
+    assert.equal(initialReads,2)
     const check=(data:WarehouseRead)=>checkWarehouse(db,successor,request,current,()=>data,'read')
     const actual=(change:Partial<WarehouseBookRead>={})=>
       readWarehouseActual(db,successor,request,current,()=>({...latest,...change}))
@@ -472,7 +438,8 @@ test('確定帳簿 | 同じ月報の訂正前後とも1件407円。旧仕訳は�
     assert.deepEqual(await actual(),after)
     assert.deepEqual(await savedCheck(),snapshot)
     await requireAccountingHold(check({...complete,journals:null}))
-    await blocked(actual(),'pending')
+    await blocked(readWarehouseActual(db,successor,request,current,()=>{reads++;return latest}),'pending')
+    assert.equal(reads,1)
     await check(complete)
     assert.deepEqual(await actual(),after)
   }finally{await db.close()}

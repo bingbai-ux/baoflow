@@ -15,7 +15,8 @@ if(process.argv.length!==2 || process.env.BAO_TEST_STACK!=='isolated' || testEnv
 const require=createRequire(import.meta.url)
 const {fundingSql,mapping,officer,reconcileExercise,reserveDemoSql,supplierExercise}=require('./fixtures/finance.ts')
 const {warehouseActor,asWarehouseStaff,stockRace}=require('./fixtures/finance-warehouse-race.ts')
-const {warehouseSetup,transferWarehouse,warehouseExample,checkWarehouse}=require('./fixtures/finance-warehouse-check.ts')
+const {warehouseSetup,transferWarehouse,warehouseExample,checkWarehouse,
+  warehouseBookExample,readWarehouseActual}=require('./fixtures/finance-warehouse-check.ts')
 const {mockAccounting}=require('../src/lib/finance/accounting.ts')
 const {mockPayout}=require('../src/lib/finance/treasury.ts')
 
@@ -52,7 +53,9 @@ function session(project){
       assert.equal(typeof s,'string')
       return "convert_from(decode('"+Buffer.from(s).toString('hex')+"','hex'),'UTF8')"
     })
-    if(/^insert/i.test(statement)&&!/returning/i.test(statement)){
+    // Updates that mark a pending correction return no rows. PostgreSQL does
+    // not allow their result to be selected through a WITH clause.
+    if(/^\s*(insert|update)\b/i.test(statement)&&!/\breturning\b/i.test(statement)){
       await sql(statement)
       return {rows:[]}
     }
@@ -81,6 +84,7 @@ function session(project){
 // Release only after PostgreSQL confirms the other backend actually blocked.
 // The short local wait is bounded by statement_timeout even on a test failure.
 let verifiedWaits=0
+let verifiedBookWaits=0
 const lockWait=otherPid=>`do $lock$
     begin
       for i in 1..500 loop
@@ -105,13 +109,14 @@ async function warehouseContention(first,second,otherPid){
   const record=(db,id=request,read=()=>packet)=>checkWarehouse(db,owner,id,ref,read,'record')
   const next=(db,mode,read=()=>transferred)=>checkWarehouse(db,successor,request,ref,read,mode)
   // Release each winner only after the other backend waits on its transaction.
-  async function compete(start,repeat){
+  async function compete(start,repeat,kind='check'){
     const ready=Promise.withResolvers()
     const winner=start({transaction:run=>first.transaction(async tx=>{
       const result=await run(tx)
       ready.resolve()
       await first.sql(lockWait(otherPid))
-      verifiedWaits++
+      if(kind==='book')verifiedBookWaits++
+      else verifiedWaits++
       return result
     })})
     const contender=Promise.race([ready.promise,winner]).then(()=>repeat(second))
@@ -148,6 +153,9 @@ async function warehouseContention(first,second,otherPid){
   assert.equal(oldReads,0)
   assert.deepEqual(await pending(),before)
   await assert.rejects(record(second,request,oldInput),/担当割当/)
+  const {current:edition,complete,latest,first:originalBook}=warehouseBookExample()
+  assert.deepEqual(await readWarehouseActual(second,owner,request,ref,()=>{oldReads++;return originalBook}),
+    {state:'review',reason:'scope',count:null,totalJpy:null})
   assert.equal(oldReads,0)
   const current=await next(first,{resume:prior.holdId})
   assert.ok(current.state==='review' && current.holdId && current.holdId!==prior.holdId)
@@ -196,6 +204,70 @@ async function warehouseContention(first,second,otherPid){
   assert.deepEqual(await posted(second),matched)
   assert.deepEqual(await posted(first),matched)
   assert.equal(await snapshot(),'1|1|0')
+
+  // Same statement, one corrected shipment. A held check must win against
+  // a stale, otherwise complete book response without exposing that data.
+  step='warehouse correction before the book read'
+  const inspect=(db,packet)=>checkWarehouse(db,successor,request,edition,()=>packet,'read')
+  const recover=db=>inspect(db,complete)
+  const hold=db=>inspect(db,{...complete,journals:null})
+  const b={state:'matched',externalId:'warehouse-B'}
+  const confirmed={state:'confirmed',externalId:b.externalId,count:1,totalJpy:407}
+  const unknown={state:'review',reason:'pending',count:null,totalJpy:null}
+  let reads=0
+  const actual=db=>readWarehouseActual(db,successor,request,edition,()=>{reads++;return latest})
+  assert.deepEqual(await recover(first),b)
+  step='book read after a hold'
+  const [held,waiting]=await compete(hold,actual,'book')
+  assert.equal(held.state,'review')
+  assert.deepEqual(waiting,unknown)
+  assert.equal(reads,0)
+  assert.deepEqual(await recover(first),b)
+  assert.deepEqual(await actual(second),confirmed)
+  assert.equal(reads,1)
+
+  // Reverse order: the first read stays protected until its transaction
+  // ends. The next read observes the hold, and never reuses the first total.
+  step='hold after a book read'
+  const [earlier,later]=await compete(actual,hold,'book')
+  assert.deepEqual(earlier,confirmed)
+  assert.equal(later.state,'review')
+  assert.deepEqual(await actual(first),unknown)
+  assert.equal(reads,2)
+  assert.deepEqual(await recover(second),b)
+
+  // Independently observe the check-row lock, without competing for the task.
+  step='record lock during a book read'
+  const [restoredBook,locked]=await compete(actual,db=>db.transaction(tx=>tx.query(
+    'select request_id from exercise_warehouse_check where request_id=$1 for update',[request])),'book')
+  assert.deepEqual(restoredBook,confirmed)
+  assert.deepEqual(locked.rows,[{request_id:request}])
+  assert.equal(reads,3)
+  assert.equal(await snapshot(),'1|1|0')
+
+  // Transfer the same open assignment back on a new task. The former owner
+  // still has the complete B snapshot. The blocked reader must not open it.
+  step='book read waiting for an assignment transfer'
+  const beforeTransfer=await pending()
+  const from=transferred.assignment.id
+  const handoff=db=>db.transaction(async tx=>{
+    const closed=await tx.query(`update bao_handoffs.tasks
+      set closed_at=now(),closed_by=owner_id,outcome='transfer',evidence='模擬交替'
+      where id=$1::uuid and thread_id=$2::uuid and owner_id=$3::uuid and closed_at is null returning id`,
+    [from,ref.taskId,successor.actorId])
+    assert.deepEqual(closed.rows,[{id:from}])
+    const moved=await tx.query(`insert into bao_handoffs.tasks(id,thread_id,previous_id,deal_id,client_id,
+      subject,subject_id,party,owner_id,action,importance,due_at,opened_at,opened_by)
+      select gen_random_uuid(),thread_id,id,deal_id,client_id,subject,subject_id,party,$2::uuid,
+        action,importance,now()+interval '1 day',now(),owner_id
+      from bao_handoffs.tasks where id=$1::uuid and outcome='transfer' returning previous_id,owner_id`,
+    [from,owner.actorId])
+    assert.deepEqual(moved.rows,[{previous_id:from,owner_id:owner.actorId}])
+  })
+  const [,denied]=await compete(handoff,actual,'book')
+  assert.deepEqual(denied,{state:'review',reason:'scope',count:null,totalJpy:null})
+  assert.equal(reads,3)
+  assert.deepEqual(await pending(),beforeTransfer)
 }
 
 const budget=`select daily_left,funds_left,(select count(*) from finance_exercise.attempt)
@@ -248,7 +320,9 @@ try{
       (one,two)=>race(first,second,b,asWarehouseStaff+one,asStaff(two)))
     step='warehouse monthly statement, hold and recovery under contention'
     await warehouseContention(first,second,b)
+    step='counting observed waits'
     assert.equal(verifiedWaits,10)
+    assert.equal(verifiedBookWaits,4)
     step='closing sessions'
   }finally{await Promise.all([first.close(),second.close()])}
 }catch{
@@ -256,4 +330,4 @@ try{
 }finally{
   sandbox.close()
 }
-console.log('PASS isolated PostgreSQL: 2 backends, 10 verified lock waits, 1 warehouse check, handoff, hold, recovery, journal retention and replay, 1 acceptance, 1 rejected competing bill, 1 draft, 1 journal match, 1 stock rejection, 1 cancellation, 1 dispatch, 20 left. Sandbox removed.')
+console.log('PASS isolated PostgreSQL: 2 backends, 10 verified lock waits, 4 additional warehouse book waits, 0 reads on hold or after transfer, 1 corrected total of 407 JPY on recovery, 1 warehouse check, handoff, hold, recovery, journal retention and replay, 1 acceptance, 1 rejected competing bill, 1 draft, 1 journal match, 1 stock rejection, 1 cancellation, 1 dispatch, 20 left. Sandbox removed.')
