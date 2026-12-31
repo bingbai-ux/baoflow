@@ -59,6 +59,12 @@ for (const slowFirst of [false,true]) test('取消後は正しいファイルだ
   expect(removed.file_url).toBe('/api/case-files/'+removed.id)
   expect(retained.file_url).toBe('/api/case-files/'+retained.id)
   expect(before.storage_objects).toHaveLength(2)
+  // A stale or never-retrievable URL must not pass the withdrawal check.
+  for(const row of [retained,removed]){
+    const original=await page.request.get(row.file_url)
+    expect(original.status()).toBe(200)
+    expect((await original.body()).toString()).toBe('%PDF-1.4 '+row.file_name)
+  }
   const positional=before.storage_objects[1].split('/').pop()
   expect(positional).toBe(slowFirst?retained.id:removed.id)
   await panel.getByRole('button',{name:'wrong.ai を削除'}).click()
@@ -72,5 +78,5 @@ for (const slowFirst of [false,true]) test('取消後は正しいファイルだ
   expect((await active.body()).toString()).toBe('%PDF-1.4 template.ai')
   expect((await page.request.get(removed.file_url)).status()).toBe(404)
   console.log('Attachment check',slowFirst?'reversed':'regular','second storage item',slowFirst?'retained':'withdrawn',
-    'active 200, withdrawn 404')
+    'both initially 200, active 200, withdrawn 404')
 })

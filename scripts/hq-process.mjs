@@ -20,7 +20,7 @@ const check=group==='--check-intake'
 assert.equal(git('diff','--name-only','d3c60a9815b451a95325f0e14e1181233a575f2b','HEAD','--',
   'playwright*.config.ts','tests/e2e','tests/fixtures/supabase.mjs',
   'tests/fixtures/auth-invite.mjs','tests/fixtures/invite-journey.mjs'),check?intake:'')
-if(check)assert.equal(git('rev-parse','HEAD:'+intake),'70c274838557b13e040b30cc7698e49c49990c5e')
+if(check)assert.equal(git('rev-parse','HEAD:'+intake),'c7c5061e003c44468b5159bce8e9ef225ebc250e')
 assert.ok(!['.env','.env.local','.env.production','.env.production.local','.env.development','.env.development.local',
   ...(mode==='--built'?['.next']:[])].some(f=>existsSync(f)))
 // The support and preparation suites share a server configuration but reset
