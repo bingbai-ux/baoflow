@@ -9,6 +9,7 @@ import shops from './fixtures/commerce.ts'
 import drafts from '../src/lib/commerce/draft.ts'
 import supply from '../src/lib/product/catalog.ts'
 import checkout from '../src/lib/commerce/checkout.ts'
+import period from '../src/lib/commerce/period.ts'
 import warehouse from '../src/lib/finance/warehouse.ts'
 import lots from '../src/lib/finance/lots.ts'
 import standard from './fixtures/standard-cup.ts'
@@ -25,6 +26,46 @@ async function currentOffer(){
   assert.ok(!JSON.stringify(offer).includes(source.supply.factoryId))
   return offer
 }
+
+test('compare the same 10,000 cups from the published synthetic catalog and stop on any stale price',async()=>{
+  const shop={...shops.sampleShop,offer:await currentOffer()}
+  const select=(count,plan)=>{
+    const line=checkout.selectLine(shop,count,plan)
+    assert.equal(line.state,'line')
+    return {selection:line.selection,stamp:line.stamp}
+  }
+  // Both commitments fall within the January quote. A later receipt does
+  // not imply a promise to keep that price for a future reorder.
+  const small=select(5000,null), first=Date.parse('2027-01-06T00:00:00Z')
+  const plan={firstMonth:'2027-02',months:4,openingUnits:1200,totalUnits:10000,
+    demand:[1300,4000,1200,5000],
+    repeats:[
+      {entry:small,orderAtMs:first,receiveMonth:'2027-02',cardDueOn:'2027-02-21'},
+      {entry:small,orderAtMs:Date.parse('2027-01-25T00:00:00Z'),receiveMonth:'2027-04',cardDueOn:'2027-04-20'},
+    ],
+    stored:{entry:select(10000,'DEMO-3-monthly'),orderAtMs:first,payment:{kind:'card',dueOn:'2027-02-22'}},
+  }
+  const result=period.comparePurchases(shop,plan)
+  assert.equal(result.state,'estimate')
+  const {repeated,stored}=result
+  assert.deepEqual([repeated.totalJpy,stored.totalJpy],[264000,255794])
+  assert.deepEqual([repeated,stored].map(option=>option.rows.map(r=>r.shortage)),[[100,0,200,0],[100,600,0,0]])
+  for(const option of [repeated,stored]){
+    assert.equal(option.rows.reduce((a,r)=>a+r.received,0),10000)
+    assert.equal(option.rows.reduce((a,r)=>a+r.paymentJpy,0),option.totalJpy)
+    assert.equal(option.rows.reduce((a,r)=>a+r.consumed,0)+option.rows.at(-1).closingUnits,11200)
+  }
+  const later=structuredClone(plan)
+  later.repeats[1].orderAtMs=Date.parse(shop.offer.price.expiresAt)
+  const {source}=structuredClone(factory.cupReplyExample)
+  source.price.tiers.find(t=>t.quantity===10000).grossJpy++
+  const offer=await supply.cupReader(source).offer(standard.buyer,source.product)
+  assert.equal(offer.price,null)
+  for(const held of [period.comparePurchases(shop,later),period.comparePurchases({...shop,offer},plan)]){
+    assert.equal(held.state,'quote')
+    assert.ok(!('stored' in held || 'repeated' in held))
+  }
+})
 
 test('same 50 cartons, distinct capacity tariffs, neither is a warehouse invoice',async()=>{
   const offer=await currentOffer()
