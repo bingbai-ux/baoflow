@@ -65,7 +65,7 @@ export default function Handoff<Usage,Directory>({Product, Commerce, ReceiptChec
         <Commerce design={selection.design} onReview={()=>{throw Error('未審査の画像は見積のみ')}}/>
       </>}
       {opened.has('commerce') && <div hidden={page!=='commerce'}>
-        <div className="exercise-title"><b>審査済みの見本 D1</b>　選択した画像は使いません。</div>
+        <div className="exercise-title"><b>審査済みの見本</b>　選択した画像は使いません。</div>
         <Commerce onReview={checkIntent} usageFor={usageFor} onUsage={setUsage}/>
       </div>}
       {opened.has('finance') && <div hidden={page!=='finance'}>

@@ -191,7 +191,7 @@ for (const width of [320,360,1280]) test(`isolated review from product to all wo
     await button('別の審査済み見本で数量を選ぶ').waitFor()
     assert.ok(await page.getByRole('radio',{name:'深緑'}).isChecked())
     if(width===1280)assert.ok(await page.getByRole('checkbox',{name:/権利/}).isChecked())
-    await step('購入','審査済みの見本 D1')
+    await step('購入','審査済みの見本')
     await hundred()
     await key('カートに入れる')
     await page.getByRole('heading',{name:'カート'}).waitFor()
