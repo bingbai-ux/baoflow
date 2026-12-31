@@ -28,3 +28,12 @@ export interface GrowthArchive {
   hold(entry:Reservation):Promise<void>
   assess(binding:Binding,result:Assessment):Promise<void>
 }
+
+// JSONB may reorder keys, so compare the full set of fields in a stable order.
+// Only internal DTOs are accepted here, never raw model, address or uploaded data.
+export function stableRecord(value:unknown){
+  return JSON.stringify(value,(_,field)=>{
+    if(!field || typeof field!=='object'||Array.isArray(field))return field
+    return Object.fromEntries(Object.entries(field).sort(([a],[b])=>a<b?-1:a>b?1:0))
+  })
+}

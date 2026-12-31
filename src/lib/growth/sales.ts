@@ -4,7 +4,7 @@ import { AgentExercise, checkDraft, remainingLease, requireTool, type DraftReade
 import { assess, requireConsent, type LeadEvent, type Opportunity, type Assignment } from './lead'
 import { draftInput, renderPlan, type DraftInput } from './editorial'
 import { requireReview, type Review } from './review'
-import type { Assessment, Binding, Draft, GrowthArchive, Reservation } from './archive'
+import { stableRecord, type Assessment, type Binding, type Draft, type GrowthArchive, type Reservation } from './archive'
 
 export type { DraftInput } from './editorial'
 export type { Review } from './review'
@@ -24,9 +24,9 @@ export function jobFor(event:LeadEvent,scope:StaffScope): JobRequest {
 function fingerprint({record:r,product:p}:Snapshot) {
   // Compare in memory or by digest. Do not persist contact details or raw source text.
   const g=r.guide
-  return JSON.stringify([r.ref.clientId,r.ref.contactId,r.ref.leadId,r.ref.version,r.ownerId,r.reviewerId,
-    r.evidenceVersion,r.evidence.contact_tag,r.brandVersion,g.basis,g.validUntil,g.audience,
-    r.signal,r.segment.purpose,p.sku,p.specRevision,p.basis.reference,p.specification.fields.capacity])
+  return stableRecord([r.ref.clientId,r.ref.contactId,r.ref.leadId,r.ref.version,r.ownerId,r.reviewerId,
+    r.evidenceVersion,r.evidence,r.brandVersion,g.basis,g.validUntil,g.audience,g.uses,
+    r.signal,r.segment,r.ratings,p.sku,p.specRevision,p.basis.reference,p.material,p.specification])
 }
 
 type Current={binding:Binding; event:LeadEvent; draft:Draft; attempt:number}
@@ -53,18 +53,26 @@ export class SalesFlow {
     return {record:data.record,input,stamp:fingerprint(data)}
   }
 
+  async #confirm(event:LeadEvent,scope:StaffScope,stamp:string,review=false){
+    const fresh=await this.#read(event,scope,review)
+    if(this.engine.stopped || fresh.stamp!==stamp)throw Error('受付後に担当・内容が変わりました')
+  }
+
   async #verify(current:Current,scope:StaffScope,review:boolean,replay=false) {
-    const {stamp}=await this.#read(current.event,scope,review)
+    await this.#confirm(current.event,scope,current.binding.stamp,review)
     const {job}=current.binding
     checkDraft(await this.source.lookup(job),job,current.attempt,replay?this.source.now():undefined)
     if(this.#archive){
       const stored=await this.#archive.read(current.binding)
       const latest=this.#history.find(r=>r.requestId===job.request_id)
-      if (!stored || stored.attempt!==current.attempt || stored.draft.text!==current.draft.text ||
-          stored.assessment?.decision!==latest?.decision || stored.assessment?.reviewerId!==latest?.reviewerId)
+      if(stored?.assessment)requireReview(stored.assessment)
+      if (!stored || stored.attempt!==current.attempt || stableRecord(stored.draft)!==stableRecord(current.draft) ||
+          stableRecord(stored.assessment)!==stableRecord(latest??null))
         throw Error('受付と審査の最新の結果を照合してください')
     }
-    if(current.binding.stamp!==stamp || current!==this.#current || this.engine.stopped)
+    // Queue and archive reads can overlap with a CRM opt-out, including at replay.
+    await this.#confirm(current.event,scope,current.binding.stamp,review)
+    if(current!==this.#current || this.engine.stopped)
       throw Error('受付後に担当・内容が変わりました')
   }
 
@@ -102,6 +110,7 @@ export class SalesFlow {
          stored.draft.text!==renderPlan(input,{topic:input.signal??input.purpose},!!stored.prior))
         throw Error('保全済みの原稿と版を照合してください')
       checkDraft(await this.source.lookup(job),job,stored.attempt)
+      await this.#confirm(event,scope,stamp)
       const history=[stored.prior,stored.assessment].filter((row):row is Assessment=>!!row)
       for(const row of history)requireReview(row)
       if ((stored.prior && (stored.prior.decision!=='revise'||stored.assessment?.decision==='revise')) ||
@@ -128,13 +137,13 @@ export class SalesFlow {
     const group=correction?'revision':'proposal'
     if(archive)await archive.reserve(entry)
     try{
-      if(archive && (await this.#read(event,scope)).stamp!==stamp)throw Error('処理前に内容が変わりました')
+      await this.#confirm(event,scope,stamp)
       const text=await this.engine.run(job,lease,this.source.now(),
         [group+':client:'+r.ref.clientId,group+':contact:'+entry.contactTag],this.model,input,raw=>renderPlan(input,raw,correction))
-      const fresh=await this.#read(event,scope)
       const active=await this.source.lookup(job)
       remainingLease(active,job,this.source.now())
-      if (this.engine.stopped || fresh.stamp!==stamp || !active || entry.attempt!==active.attempts || prior!==this.#current)
+      await this.#confirm(event,scope,stamp)
+      if (this.engine.stopped || !active || entry.attempt!==active.attempts || prior!==this.#current)
         throw Error('担当・受付・規格が変わりました。下書きは保留されました')
       const draft=Object.freeze({requestId:event.eventId,writerId:scope.actorId,text,score,at:this.source.now(),
         assignment:this.assignment,revision:job.revision})
@@ -142,6 +151,7 @@ export class SalesFlow {
         const charge=this.engine.history.find(row=>row.job.request_id===job.request_id && row.result==='received')
         if(!charge)throw Error('利用量が不明です')
         await archive.finish(entry,draft,charge.units)
+        await this.#confirm(event,scope,stamp)
       }
       this.#current={binding,event:structuredClone(event),draft,attempt:active.attempts}
       return draft
@@ -162,7 +172,10 @@ export class SalesFlow {
       throw Error('審査済み、または修正上限です。担当者が引き取ってください')
     const result=Object.freeze({requestId,checks:Object.freeze({...review.checks}),reviewerId:scope.actorId,at:this.source.now(),decision:review.decision,
       scores:Object.freeze({...review.scores}),note:review.note.trim()})
-    if(this.#archive)await this.#archive.assess(current.binding,result)
+    if(this.#archive){
+      await this.#archive.assess(current.binding,result)
+      await this.#confirm(current.event,scope,current.binding.stamp,true)
+    }
     this.#history.push(result)
     return result
   }

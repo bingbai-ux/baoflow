@@ -3,6 +3,12 @@ import { dateInJapan, normalizedCompany, uuid, type Channel } from '../leads/lea
 import { isHold, validateInput, type Evidence } from '../leads/evidence'
 import type { LeadRef, BusinessEvent, StaffScope, LeadReader } from '../contracts/work'
 
+// Database UUIDs are canonical lowercase. Reject alternative spellings before
+// comparing identities or constructing suppression keys.
+export function canonicalId(id:string){
+  return typeof id==='string' && uuid.test(id) && id===id.toLowerCase()
+}
+
 export type LeadEvent = Extract<BusinessEvent, {kind:'lead.review'}>
 export type Purpose = 'CREATE' | 'REPLENISH' | 'MANAGE' | 'OPTIMIZE'
 export type Trigger = 'opening' | 'rebrand' | 'repeat'
@@ -19,7 +25,7 @@ export function discover(candidate: Candidate, directory: readonly Candidate[]) 
   const number = candidate.corporationNumber
   const sameNumber = number && /^\d{13}$/.test(number)
     ? directory.filter(row=>row.corporationNumber===number) : []
-  if (name && uuid.test(candidate.clientId) && sameNumber.length===1 && sameName.length===1 &&
+  if (name && canonicalId(candidate.clientId) && sameNumber.length===1 && sameName.length===1 &&
       sameName[0]===sameNumber[0] && sameNumber[0].clientId===candidate.clientId)
     return {state:'matched',clientId:candidate.clientId} as const
   return {state:'review',candidates:new Set([...sameName,...sameNumber].map(x=>x.clientId)).size} as const
@@ -63,7 +69,7 @@ export function requireAssignment(event: LeadEvent, record: Opportunity, scope: 
   if (event.kind!=='lead.review' || event.sourceId!==ref.leadId || event.revision!==ref.version ||
       !Number.isSafeInteger(ref.version) || ref.version < 1 || event.lead.version!==ref.version ||
       event.lead.clientId!==ref.clientId || event.lead.leadId!==ref.leadId || event.lead.contactId!==ref.contactId ||
-      ![ref.clientId,ref.leadId,ref.contactId,event.eventId,ownerId,reviewerId].every(id=>uuid.test(id)) ||
+      ![ref.clientId,ref.leadId,ref.contactId,event.eventId,ownerId,reviewerId].every(canonicalId) ||
       scope.actorId!==(review?reviewerId:ownerId) || (review ? scope.role!=='admin' : scope.role!=='sales') ||
       reviewerId===ownerId || record.identity.state!=='matched' || record.identity.clientId!==ref.clientId)
     throw Error('法人・案件の版・担当を照合できません。重複候補と割当を確認してください')

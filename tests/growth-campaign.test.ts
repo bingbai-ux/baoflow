@@ -134,3 +134,39 @@ test('a hold blocks re-opening the same proposal and a missing archive cannot si
   await assert.rejects(flow.handoff(sales,event.eventId),/独立審査/)
   assert.throws(()=>new SalesFlow(engine,Object.assign(source,{archive:undefined}),mockPlanner),/保存先/)
 })
+
+test('case variants cannot bypass separation of duties in the workflow or the blind comparison',async()=>{
+  const writer='aaaaaaaa-0000-4000-8000-000000000fff'
+  const approver=writer.toUpperCase()
+  const {flow,source,engine}=marketingExercise()
+  source.record={...source.record,ownerId:writer,reviewerId:approver}
+  source.lease={...source.lease!,owner_id:writer}
+  await assert.rejects(flow.prepare(event,{role:'sales',actorId:writer}),/担当/)
+  assert.equal(engine.units,0)
+  assert.throws(()=>blindComparison({...compare,writerId:writer,reviewerId:approver},[calibration,holdout]),/独立/)
+})
+test('consent changes during queue reads and same-version evidence replacements block disclosure',async()=>{
+  for(const issue of ['before','review','handoff','basis']){
+    const {flow,source,engine}=marketingExercise()
+    const lookup=source.lookup.bind(source)
+    const block=()=>{source.lookup=async request=>{source.decision='stopped';return lookup(request)}}
+    if(issue==='before'){
+      block()
+      await assert.rejects(flow.prepare(event,sales),/保留/)
+      assert.equal(engine.units,0)
+      continue
+    }
+    await flow.prepare(event,sales)
+    source.complete()
+    if(issue==='review'){
+      block()
+      await assert.rejects(flow.review(reviewer,event.eventId,accepted),/保留/)
+      assert.equal(flow.reviews.length,0)
+      continue
+    }
+    await flow.review(reviewer,event.eventId,accepted)
+    if(issue==='basis')source.record.evidence.basis='同じ版で別の取得根拠'
+    else block()
+    await assert.rejects(flow.handoff(sales,event.eventId),/保留|内容/)
+  }
+})

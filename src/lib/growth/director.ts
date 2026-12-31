@@ -1,5 +1,5 @@
 import type { LeadRef, StaffScope } from '../contracts/work'
-import { uuid } from '../leads/lead'
+import { canonicalId } from './lead'
 import { requireTool } from './engine'
 import { projectOutcome, type Outcome } from './outcome'
 
@@ -30,7 +30,7 @@ function sum(values:(number|null)[]) {
 export function adviseGrowth(scope:StaffScope,lead:LeadRef,facts:Outcome,conditions:Conditions){
   requireTool('director','read-outcomes')
   const c=conditions
-  if(scope.role!=='admin' || !uuid.test(scope.actorId) || scope.actorId!==c.directorId ||
+  if(scope.role!=='admin' || !canonicalId(scope.actorId) || scope.actorId!==c.directorId ||
       !c.version?.trim() || !c.basis?.trim() || c.agreementId!==facts.ref.agreementId)
     throw Error('施策を確認できる担当・根拠・注文版を照合してください')
 

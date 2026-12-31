@@ -238,3 +238,23 @@ test('durable preauthorization checks remaining units across workers and rejects
     assert.deepEqual((await db.query('select units,state from test_growth.drafts')).rows,[{units:2,state:'received'}])
   }finally{await db.close()}
 })
+
+test('changing the configured model or the persisted decision invalidates both live and reopened handoffs',async()=>{
+  const db=new PGlite()
+  const record=currentRecord(),started=currentEvent()
+  try{
+    await setupArchive(db,pilot)
+    await claimDraft(db,started)
+    const {flow}=isolatedJob(db,record,mockPlanner)
+    await flow.prepare(started,sales)
+    await flow.review(reviewer,started.eventId,accepted)
+    assert.deepEqual(await flow.handoff(sales,started.eventId),started.lead)
+    const replacement={...pilot,model:'mock-replaced',prompt:'changed',evaluation:'other'}
+    await db.query('update test_growth.limits set policy=$1',[replacement])
+    await assert.rejects(isolatedJob(db,record,{...mockPlanner,version:replacement.model},replacement).flow.prepare(started,sales),/異なる受付/)
+    await db.query('update test_growth.limits set policy=$1',[pilot])
+    await db.exec("update test_growth.drafts set assessment=jsonb_set(assessment,'{checks,rights}','false')")
+    await assert.rejects(flow.handoff(sales,started.eventId),/異なる受付/)
+    await assert.rejects(isolatedJob(db,record,mockPlanner).flow.prepare(started,sales),/異なる受付/)
+  }finally{await db.close()}
+})

@@ -1,5 +1,5 @@
 import type { StaffScope } from '../contracts/work'
-import { uuid } from '../leads/lead'
+import { canonicalId } from './lead'
 import { requireTool } from './engine'
 import { renderPlan, type DraftInput } from './editorial'
 import { axes, requireReview, type Review } from './review'
@@ -18,7 +18,7 @@ type Pair = Readonly<{
 // keeps the variant mapping private until the last independent judgement.
 export function blindComparison(spec:Pair,examples:readonly Sample[]) {
   const config=structuredClone(spec)
-  if(!uuid.test(config.writerId)||!uuid.test(config.reviewerId)||config.writerId===config.reviewerId||
+  if(!canonicalId(config.writerId)||!canonicalId(config.reviewerId)||config.writerId===config.reviewerId||
       config.models.length!==2 || config.models[0]===config.models[1] ||
       [...config.models,config.prompt,config.knowledge,config.evaluation].some(v=>!v?.trim()))
     throw Error('独立した担当者と比較条件を確認してください')

@@ -1,4 +1,5 @@
-import { commissionPreview, uuid, type LinkedDeal, type Term } from '../leads/lead'
+import { canonicalId } from './lead'
+import { commissionPreview, type LinkedDeal, type Term } from '../leads/lead'
 import { requireAgreement, type ApprovedOrder, type OrderRef } from '../contracts/operations'
 import type { LeadRef, PartnerScope } from '../contracts/work'
 
@@ -54,7 +55,7 @@ function allocationState(entry:Allocation, cancelled:boolean) {
  * commission on a retry, count GMV as revenue, or treat missing cost as zero. */
 export function projectOutcome(lead:LeadRef, facts:Outcome) {
   const {link,ref,order,state,bookedJpy,costJpy}=facts
-  if (!link || ![lead.clientId,lead.leadId,lead.contactId,ref.dealId,ref.agreementId].every(id=>uuid.test(id)) ||
+  if (!link || ![lead.clientId,lead.leadId,lead.contactId,ref.dealId,ref.agreementId].every(id=>canonicalId(id)) ||
       !Number.isSafeInteger(lead.version) || lead.version<1 || link.lead_id!==lead.leadId ||
       link.client_id!==lead.clientId || link.deal_id!==ref.dealId || link.agreement_id!==ref.agreementId ||
       link.seq!==ref.seq || link.agreed!==true || link.mismatched!==false || link.missing_evidence!==false ||
@@ -74,7 +75,7 @@ export function projectOutcome(lead:LeadRef, facts:Outcome) {
   let unused=eligible
   const shares=facts.allocations.map(row=>{
     const {term}=row
-    if (![row.partnerId,row.actorId,row.contractId].every(v=>uuid.test(v)) || partners.has(row.partnerId) ||
+    if (![row.partnerId,row.actorId,row.contractId].every(v=>canonicalId(v)) || partners.has(row.partnerId) ||
         proofs.has(row.contractId) || row.termRevision!==term.revision || link.term_revision!==row.termRevision ||
         !day(term.starts_on)||!day(term.ends_on) ||
         term.starts_on>facts.wonOn || term.ends_on<facts.wonOn ||
@@ -83,7 +84,7 @@ export function projectOutcome(lead:LeadRef, facts:Outcome) {
     partners.add(row.partnerId)
     for (const id of [row.contractId,row.confirmationId,row.scheduleId,row.receiptId]) {
       if (id===undefined) continue
-      if (!uuid.test(id)||proofs.has(id))throw Error('紹介の証拠を二重に使用できません')
+      if (!canonicalId(id)||proofs.has(id))throw Error('紹介の証拠を二重に使用できません')
       proofs.add(id)
     }
     unused-=yen(row.eligibleJpy)
