@@ -1,0 +1,178 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { PGlite } from '@electric-sql/pglite'
+import { account, example, id, reviewer } from './fixtures/growth'
+import { sales } from './fixtures/standard-cup'
+import { prepareGrowthCrm } from './fixtures/growth-crm'
+import { readCrmFields } from './fixtures/growth-crm-fields'
+
+test('GROWTH-003 | 1件の受付から案件の合意まで、読める記録と不足を分ける',async t=>{
+  const db=new PGlite()
+  try {
+    const {save,record,evidence,one,growth}=await prepareGrowthCrm(db)
+    const follow={owner_id:sales.actorId,due_on:'2027-01-06',next_action:'営業の資料を照合'}
+    const requestId=id(970)
+    // #9 supplies now() for all four timestamps in this one transaction.
+    await db.exec('begin')
+    const opened=await save({action:'open',company_name:account.name,client_id:account.clientId,
+      source:'web',title:'合成の紙カップ相談',potential_yen:'13200',acquisition_yen:'0',...follow},requestId)
+    const contact=(await evidence(opened.lead_id,account.clientId)).contacts[0]
+    const started=await save({action:'start',lead_id:opened.lead_id,version:String(opened.version),
+      ...follow,note:'未接触、人手0秒、追加費用0円（合成のメモ）'},id(971))
+    const project=await save({action:'project',lead_id:opened.lead_id,version:String(started.version),
+      client_id:account.clientId,contact_id:contact.id,deal_name:'合成の紙カップ',channel:'assisted'},id(972))
+    await db.exec('commit')
+    assert.ok(project.deal_id)
+    const lead={leadId:opened.lead_id,clientId:account.clientId,contactId:contact.id,version:project.version}
+    const target={lead,dealId:project.deal_id,requestId}
+    const consent={...example.evidence,contact_id:contact.id,contact_tag:contact.tag,acquired_on:'2020-01-01'}
+    const read=()=>readCrmFields(db,sales,target)
+    const session=(actor:string)=>db.query("select set_config('test.actor',$1,false)",[actor])
+    const denied=/担当・受付・案件・利用条件を確認できません/
+    const agreementId=id(973)
+    const times=await one<{at:string;before:string;after:string;day:string}>(`
+      select e.created_at::text as at, (e.created_at - interval '1 microsecond')::text as before,
+             (e.created_at + interval '1 microsecond')::text as after,
+             (e.created_at at time zone 'Asia/Tokyo')::date::text as day
+        from sales_lead_events e join sales_lead_cases c on c.lead_id=e.lead_id
+        join deals d on d.id=c.deal_id
+        join sales_lead_events p on p.lead_id=e.lead_id and p.deal_id=d.id and p.action='project'
+       where e.request_id=$1 and d.id=$2 and e.created_at=d.created_at
+         and d.created_at=c.linked_at and c.linked_at=p.created_at`,[requestId,target.dealId])
+
+    // Change only the in-memory timestamps, then discard each variation of this same case.
+    type Changes={opened?:string;created?:string|null;linked?:string;event?:string;agreed?:string|null}
+    async function withTimes(change:Changes,check:()=>Promise<void>){
+      await db.exec('begin; reset role')
+      try {
+        if(change.opened!==undefined)
+          await db.query('update sales_lead_events set created_at=$2 where request_id=$1',[requestId,change.opened])
+        if(change.created!==undefined)
+          await db.query('update deals set created_at=$2 where id=$1',[target.dealId,change.created])
+        if(change.linked!==undefined)
+          await db.query('update sales_lead_deals set linked_at=$2 where deal_id=$1',[target.dealId,change.linked])
+        if(change.event!==undefined)
+          await db.query('update sales_lead_events set created_at=$2 where request_id=$1',[id(972),change.event])
+        if(change.agreed!==undefined)
+          await db.query('update order_agreements set agreed_at=$2 where id=$1',[agreementId,change.agreed])
+        await db.exec('set role authenticated')
+        await check()
+      } finally { await db.exec('rollback') }
+    }
+    const refuse=(change:Changes)=>withTimes(change,()=>assert.rejects(read(),denied))
+
+    await t.test('許諾の記録がなければ担当本人にも返さない',async()=>{
+      await assert.rejects(read(),denied)
+    })
+    assert.equal(await record(lead,0,consent),1)
+
+    await t.test('現在の許諾で受付時点を埋めず、メモや経過時間で未接触・失注・0秒・費用なしを確定しない',async()=>{
+      const row=await read()
+      assert.deepEqual(row.source,{...lead,dealId:target.dealId,requestId,intakeOwner:sales.actorId,
+        owner:sales.actorId,permission:'allowed',agreementId:null,seq:null})
+      assert.deepEqual(row.intake,{intakeOn:times.day,allowed:'unknown',validThrough:null})
+      assert.deepEqual(row.observation,{result:'missing',expenses:null,humanSeconds:null})
+      assert.deepEqual(row.missing,['evaluationIds','intakePermission','validThrough','ratings',
+        'contactOutcome','bookedJpy','costJpy','expenses','humanSeconds'])
+      assert.equal(row.status,'hold')
+      const forged={...target,humanSeconds:0,expenses:[],result:'lost'}
+      assert.deepEqual(await readCrmFields(db,sales,forged),row)
+    })
+
+    await t.test('役割の自称、別のログイン、担当外の管理者は拒否',async()=>{
+      await assert.rejects(readCrmFields(db,{...sales,role:'admin'},target),denied)
+      await session(reviewer.actorId)
+      try {
+        await assert.rejects(read(),denied)
+        await assert.rejects(readCrmFields(db,reviewer,target),denied)
+      } finally { await session(sales.actorId) }
+    })
+
+    await t.test('別の案件・受付・法人・相談・連絡先と旧版は照合できない',async()=>{
+      for(const other of [{...target,dealId:id(981)},{...target,requestId:id(982)},
+        ...[{clientId:id(983)},{leadId:id(984)},{contactId:id(985)},{version:started.version}]
+          .map(change=>({...target,lead:{...lead,...change}}))])
+        await assert.rejects(readCrmFields(db,sales,other),denied)
+    })
+
+    const abnormal=['2099-01-01T00:00:00Z','-infinity','infinity']
+    await t.test('合意前でも受付時刻が未来または不定なら保留',async()=>{
+      for(const opened of abnormal)await refuse({opened})
+    })
+    await t.test('新規作成・紐付け・操作の時刻が未来、不定、欠落なら保留',async()=>{
+      await refuse({created:null})
+      for(const time of abnormal){
+        await refuse({created:time})
+        await refuse({linked:time})
+        await refuse({event:time})
+      }
+    })
+    await t.test('受付より前の新規作成や紐付け、操作の記録と異なる紐付けは保留',async()=>{
+      await refuse({opened:times.after})
+      await refuse({created:times.before})
+      await refuse({linked:times.before,event:times.before})
+      await refuse({linked:times.after})
+    })
+
+    await t.test('合意後も見込額と獲得費だけでは売上・原価・追加費用・人手を確定できない',async()=>{
+      // Seed the surrounding agreement fixture only. Read it back as the assigned salesperson.
+      await db.exec('reset role')
+      let day:string
+      try {
+        const inserted=await one<{day:string}>(`insert into order_agreements (id,deal_id,status,agreed_at,seq)
+          values ($1,$2,'agreed',clock_timestamp(),1)
+          returning (agreed_at at time zone 'Asia/Tokyo')::date::text as day`,[agreementId,target.dealId])
+        day=inserted.day
+      } finally { await db.exec('set role authenticated') }
+      const row=await read()
+      assert.equal(row.source.agreementId,agreementId)
+      assert.equal(row.source.seq,1)
+      assert.deepEqual(row.observation,{result:{wonOn:day,bookedJpy:null,costJpy:null},expenses:null,humanSeconds:null})
+      assert.deepEqual(row.missing,['evaluationIds','intakePermission','validThrough','ratings',
+        'bookedJpy','costJpy','expenses','humanSeconds'])
+      assert.equal(row.status,'hold')
+    })
+
+    await t.test('受付の1マイクロ秒前の合意は拒否',async()=>{
+      await refuse({agreed:times.before})
+    })
+    await t.test('受付と合意だけを過去に戻しても新規案件の作成前なら拒否',async()=>{
+      await refuse({opened:times.before,agreed:times.before})
+      await refuse({opened:times.before,created:times.before,agreed:times.before})
+    })
+    await t.test('読取時点より未来の合意は拒否',async()=>{
+      await refuse({agreed:'2099-01-01T00:00:00Z'})
+    })
+    await t.test('合意済みでも合意時刻が欠落または不定なら保留',async()=>{
+      for(const agreed of [null,'infinity','-infinity'])await refuse({agreed})
+    })
+    await t.test('受付・作成・紐付けと同時または1マイクロ秒後の合意は日本日付で返す',async()=>{
+      for(const agreed of [times.at,times.after])
+        await withTimes({agreed},async()=>{
+          const row=await read()
+          assert.equal(row.intake.intakeOn,times.day)
+          assert.deepEqual(row.observation.result,{wonOn:times.day,bookedJpy:null,costJpy:null})
+          assert.equal(row.status,'hold')
+        })
+    })
+
+    await t.test('同一案件のまま停止したら以降の読取は拒否',async()=>{
+      assert.equal(await record(lead,1,{...consent,stopped:true}),2)
+      await assert.rejects(read(),denied)
+    })
+    await t.test('停止後に担当が替わっても新版の利用を旧担当・新担当とも拒否',async()=>{
+      const changed=await save({...follow,action:'follow',owner_id:reviewer.actorId,
+        lead_id:lead.leadId,version:String(lead.version),note:'担当を引き継ぎ、停止を維持する'},id(974))
+      assert.equal(changed.version,lead.version+1)
+      const next={...target,lead:{...lead,version:changed.version}}
+      assert.equal(await growth(reviewer,next.lead),'stopped')
+      await assert.rejects(readCrmFields(db,sales,next),denied)
+      await session(reviewer.actorId)
+      try {
+        await one('select id from sales_lead_queue where id=$1 and version=$2 and owner_id=auth.uid()',
+          [lead.leadId,changed.version])
+        await assert.rejects(readCrmFields(db,reviewer,next),denied)
+      } finally { await session(sales.actorId) }
+    })
+  } finally { await db.close() }
+})
