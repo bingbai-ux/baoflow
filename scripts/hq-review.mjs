@@ -26,7 +26,7 @@ assert.equal(git(['status','--porcelain','--untracked-files=no']),'','Commit or 
 assert.equal(git(['merge-base',gate,base]),base)
 assert.equal(git(['merge-base',base,phase1]),phase1)
 const files=(a,b)=>git(['diff','--no-renames','--name-only',a,b]).split('\n')
-const images=/^docs\/(?:hq\/(?:cup-wide|cup-phone|compare|cart|growth|guide|case|portal|stock|finance|receipt|sites)|hq-history\/(?:order|expiry))\.png$/
+const images=/^docs\/(?:hq\/(?:cup-wide|cup-phone|compare|cart|growth|guide|case|portal|stock|finance|receipt|sites)|hq-history\/(?:order|expiry|portal-wide|repeat-wide|review-mobile|quote-mobile))\.png$/
 const changed=files(base,gate)
 for(const file of changed.filter(f=>images.test(f))){
   assert.match(git(['ls-tree',gate,'--',file]),/^100644 blob /)
