@@ -24,6 +24,9 @@ function snapshot(value:unknown){
 function exact(value:object,fields:string){
   return Object.keys(value).sort().join(' ')===fields.split(' ').sort().join(' ')
 }
+// This fixture represents one authorized master revision. Keep its independent
+// copy outside the mutable application, including size, weight and carton count.
+const registered=snapshot([paperCup,carton])
 const tenant=(n:number):ClientScope=>({...buyer,actorId:id(n)})
 type Role='request'|'approve'|'receive'
 type Grant={actorId:string;clientId:string;role:Role;version:number;active:boolean;sites:string[];from:string;until:string}
@@ -81,6 +84,8 @@ export function reviewEnterprise(c:EnterpriseCase,intent:CheckoutIntent=c.intent
       intent.dealId!==null||intent.lines.length!==1||!positive(t.version)||!positive(c.revision)||
       t.currency!=='JPY'||t.coverage!=='split-included'||!inTerm(t.from,t.until,nowMs)||t.overdue!==false)
     throw Error('新しい申請1行と有効な法人契約・掛け払い条件を確認してください')
+  if(snapshot([offer.product,offer.packing])!==registered)
+    throw Error('申請に使った商品と梱包を登録版と照合してください')
   const l=intent.lines[0],d=l.delivery,a=l.design
   if(!exact(l,'sku specRevision packingRevision priceRevision quantity unit design delivery')||
       !exact(d,'kind addressId planId planRevision')||!a||!exact(a,'id revision sku specRevision clientId rights')||

@@ -189,3 +189,18 @@ test('税抜1億円に10%の税を合計で一度だけ適用し、1円の差を
     else assert.throws(()=>reviewEnterprise(c),/契約価格/)
   }
 })
+
+test('紙カップの工場梱包と商品表示を同じ版で書き換えても、箱数を増減して承認しない',()=>{
+  const c=enterpriseSample(),{product,packing}=c.offer
+  assert.ok(packing)
+  const other={...product,specification:{...product.specification,
+    fields:{...product.specification.fields,packing:'20個箱入り'}}}
+  for(const offer of [
+    {...c.offer,product:other},{...c.offer,product:other,packing:{...packing,unitsPerCarton:20}},
+    ...[{unitsPerCarton:20},{unitsPerCarton:50},{grossGrams:10000},
+      {outerMm:{...packing.outerMm,width:300}}].map(update=>({...c.offer,packing:{...packing,...update}}))
+  ]) assert.throws(()=>reviewEnterprise({...c,offer}),/梱包/)
+  const copy=reviewEnterprise(c)
+  c.offer={...c.offer,packing:{...packing,unitsPerCarton:50}}
+  assert.throws(()=>approveEnterprise(c,copy,c.approver),/梱包/)
+})
