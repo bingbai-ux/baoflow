@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { stableRecord, type Binding, type GrowthArchive, type Reservation, type Saved } from '../../src/lib/growth/archive'
+import { bindingRecord, stableRecord, type Assessment, type Binding, type GrowthArchive, type Reservation, type Saved } from '../../src/lib/growth/archive'
+import { crmDecisions } from '../../src/lib/growth/crm-save'
 import { canonicalId, type Assignment, type LeadEvent } from '../../src/lib/growth/lead'
 import { AgentExercise, type DraftLease, type ExerciseModel, type PilotPolicy } from '../../src/lib/growth/engine'
 import { SalesFlow, type DraftInput, type SalesSource } from '../../src/lib/growth/sales'
@@ -10,7 +11,7 @@ import { sales, paperCup } from './standard-cup'
 import { event, example, pilot } from './growth'
 
 type Transaction={query<T>(sql:string,params?:unknown[]):Promise<{rows:T[]}>}
-type ExerciseDB=Transaction & {
+export type ExerciseDB=Transaction & {
   exec(sql:string):Promise<unknown>
   transaction<T>(run:(tx:Transaction)=>Promise<T>):Promise<T>
 }
@@ -32,7 +33,9 @@ export async function setupArchive(db:ExerciseDB,policy:PilotPolicy) {
       previous uuid unique references test_growth.drafts(request),
       state text not null check(state in ('reserved','received','hold')),
       units integer not null check(units>=0), draft jsonb, assessment jsonb, draft_hash text not null, assessment_hash text,
-      check((draft is not null)=(state='received')), check(assessment is null or draft is not null)
+      handed_at timestamptz,
+      check((draft is not null)=(state='received')), check(assessment is null or draft is not null),
+      check(handed_at is null or (assessment->>'decision') is not distinct from 'recommend')
     );
     create table test_growth.verdicts(
       request uuid primary key references test_growth.drafts(request), original jsonb not null
@@ -45,8 +48,7 @@ export async function setupArchive(db:ExerciseDB,policy:PilotPolicy) {
 }
 
 function key(b:Binding){
-  const j=b.job
-  return digest(stableRecord([b.stamp,b.policy,b.assignment,b.reviewerId,j.kind,j.owner_id,j.request_id,j.source_id,j.revision]))
+  return digest(bindingRecord(b))
 }
 
 // Bind the amount used by the budget calculation to the same reservation
@@ -102,12 +104,36 @@ async function current(tx:Transaction,b:Binding) {
   return {attempt:row.attempt,draft:row.draft,assessment:row.assessment,previous:row.previous,prior:row.prior}
 }
 
+async function storeAssessment(tx:Transaction,b:Binding,result:Assessment){
+  await tx.query('insert into test_growth.verdicts(request,original) values($1,$2)',[b.job.request_id,result])
+  await tx.query('update test_growth.drafts set assessment=$1,assessment_hash=$3 where request=$2',
+    [result,b.job.request_id,digest(stableRecord(result))])
+}
+
+async function withdraw(tx:Transaction,requestId:string){
+  await tx.query('insert into test_growth.withdrawals(request) values($1) on conflict do nothing',[requestId])
+}
+
 export function archiveFor(db:ExerciseDB):GrowthArchive {
-  const decide:GrowthArchive['decide']=(binding,check)=>db.transaction(async tx=>{
+  const readLocked:GrowthArchive['decide']=(binding,check)=>db.transaction(async tx=>{
     await lock(tx,binding)
     return check(await current(tx,binding))
   })
   return {
+    forCrm:(target,actor)=>crmDecisions(db,{
+      async load(tx,b){
+        await lock(tx,b)
+        return current(tx,b)
+      },
+      assess:storeAssessment,
+      withdraw:(tx,b)=>withdraw(tx,b.job.request_id),
+      async handoff(tx,b){
+        const result=await tx.query(`update test_growth.drafts set handed_at=coalesce(handed_at,clock_timestamp())
+          where request=$1 and binding=$2 and assessment->>'decision'='recommend' returning request`,
+          [b.job.request_id,key(b)])
+        if(result.rows.length!==1)throw Error('引渡し対象の照合に失敗しました')
+      },
+    },target,actor),
     async observe(job,assignment,stamp){
       // Commit a withdrawal even when the caller must return an error. A
       // different actor, purpose or request cannot revoke another record.
@@ -123,13 +149,16 @@ export function archiveFor(db:ExerciseDB):GrowthArchive {
         // current() also checks existing withdrawals after the integrity check.
         if(!row||row.withdrawn)return false
         if(stamp!==null && row.source_hash===digest(stamp))return false
-        await tx.query('insert into test_growth.withdrawals(request) values($1) on conflict do nothing',[job.request_id])
+        await withdraw(tx,job.request_id)
         return true
       })
       if(changed && stamp!==null)throw Error('受付後に内容が変わりました。再審査まで保留です')
     },
-    read:b=>decide(b,saved=>saved),
-    decide,
+    read:b=>readLocked(b,saved=>saved),
+    async decide(b,check){
+      if(b.crmTarget)throw Error('営業の許諾照合が必要です')
+      return readLocked(b,check)
+    },
     reserve:e=>db.transaction(async tx=>{
       await lock(tx,e)
       const j=e.job
@@ -186,13 +215,12 @@ export function archiveFor(db:ExerciseDB):GrowthArchive {
       }
     }),
     assess:(b,result)=>db.transaction(async tx=>{
+      if(b.crmTarget)throw Error('営業の許諾照合が必要です')
       await lock(tx,b)
       const row=await current(tx,b)
       if(!row || row.assessment || b.reviewerId!==result.reviewerId || b.job.request_id!==result.requestId ||
          b.job.owner_id===result.reviewerId)throw Error('審査済みまたは審査担当・受付が違います')
-      await tx.query('insert into test_growth.verdicts(request,original) values($1,$2)',[result.requestId,result])
-      await tx.query('update test_growth.drafts set assessment=$1,assessment_hash=$3 where request=$2',
-        [result,result.requestId,digest(stableRecord(result))])
+      await storeAssessment(tx,b,result)
     }),
   }
 }
@@ -231,7 +259,9 @@ export function exerciseConnection(run:(statement:string)=>Promise<string>):Exer
       if(!text||/[\u0000-\u001f\\]/.test(text))throw Error('合成試験の固定値を確認してください')
       return "'"+text.replaceAll("'","''")+"'"
     })
-    if(/^\s*(insert|update)\b/i.test(sql)&&!/\breturning\b/i.test(sql)){
+    if(sql==='savepoint growth_permission'||sql==='rollback to savepoint growth_permission'||
+       sql==='lock table only bao_evidence.entries in share mode'||
+       (/^\s*(insert|update)\b/i.test(sql)&&!/\breturning\b/i.test(sql))){
       await run(statement)
       return {rows:[]}
     }

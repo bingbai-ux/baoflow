@@ -94,10 +94,12 @@ export function crmDraftReader(
   target:CrmTarget,
   assignment:Pick<Opportunity,'ownerId'|'reviewerId'|'ref'|'evidenceVersion'>,
   caller:LeadReader,
-):LeadReader {
+):LeadReader & {readonly crmTarget:CrmTarget} {
   const {db,actor:{actorId,role}}=session
   const {ownerId,reviewerId}=assignment
   const pinned=structuredClone(target)
+  Object.freeze(pinned.lead)
+  Object.freeze(pinned)
   const sameLead=(r:LeadRef)=>r.leadId===pinned.lead.leadId && r.clientId===pinned.lead.clientId &&
     r.contactId===pinned.lead.contactId && r.version===pinned.lead.version
   if(role!=='sales' || ownerId!==actorId || !canonicalId(reviewerId) || ownerId===reviewerId ||
@@ -105,6 +107,7 @@ export function crmDraftReader(
     throw new CrmReadError('mismatch')
 
   return {
+    crmTarget:pinned,
     async growth(scope,ref){
       const assigned=scope.role==='sales' && scope.actorId===ownerId
       const reviewing=scope.role==='admin' && scope.actorId===reviewerId

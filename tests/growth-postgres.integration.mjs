@@ -48,6 +48,9 @@ function session(project){
 
 const require=createRequire(import.meta.url)
 const {claimDraft,currentEvent,currentRecord,exerciseConnection,isolatedJob,setupArchive}=require('./fixtures/growth-archive.ts')
+const {growthCrmCommands}=require('./fixtures/growth-crm.ts')
+const {openCrmDraft,nextFollow}=require('./fixtures/growth-crm-save.ts')
+const {CrmReadError}=require('../src/lib/growth/crm.ts')
 const {id,pilot,mockPlanner,accepted,reviewer,alternateIdentity,director,datedOutcome,campaignCosts}=require('./fixtures/growth.ts')
 const {costStore,installCosts,propose,funds}=require('./fixtures/growth-costs.ts')
 const {jobFor}=require('../src/lib/growth/sales.ts')
@@ -451,6 +454,87 @@ async function stoppedBeforeAcknowledgement(project){
   }finally{await reopened.close()}
 }
 
+// The two real #9 writers know nothing about the in-process authorization
+// counter. No synthetic archive withdrawal is issued by the other backend.
+async function crmWithdrawal(project){
+  const first=session(project),second=session(project)
+  try{
+    step='isolated CRM and job setup'
+    const pid=Number(await first.sql(bootstrap)),writerPid=Number(await second.sql(bootstrap))
+    assert.ok([pid,writerPid].every(n=>Number.isSafeInteger(n)&&n>0)&&pid!==writerPid)
+    const left=exerciseConnection(first.sql),right=exerciseConnection(second.sql)
+    const {account}=require('./fixtures/growth.ts')
+    // Only the empty sandbox: synthetic identities, initial assignments and
+    // client in one fixture transaction. No grants, passwords or real users.
+    await first.sql(`begin;
+      insert into auth.users(id,email,aud,role,raw_user_meta_data) values
+        ('${sales.actorId}','sales@example.invalid','authenticated','authenticated','{}'),
+        ('${reviewer.actorId}','review@example.invalid','authenticated','authenticated','{}');
+      update profiles set role='sales' where id='${sales.actorId}';
+      update profiles set role='admin' where id='${reviewer.actorId}';
+      insert into clients(id,company_name) values('${account.clientId}','${account.name}');
+      insert into client_contacts(client_id,name,email,is_primary)
+        values('${account.clientId}','模擬受付','inquiry@example.invalid',true);
+      commit`)
+    await setupArchive(left,pilot)
+    const actor=`set request.jwt.claim.sub='${sales.actorId}';set role authenticated`
+    await first.sql(actor)
+    await second.sql(actor)
+    const crm=growthCrmCommands(left,'request.jwt.claim.sub')
+    const writer=growthCrmCommands(right,'request.jwt.claim.sub')
+    step='CRM new project and another enquiry for the same company'
+    const sample=await openCrmDraft(crm)
+    const {target:{lead},evidence,receipt}=sample
+    const other=await writer.save({...nextFollow,action:'open',company_name:account.name,
+      client_id:lead.clientId,source:'sales',title:'別の相談から停止'})
+    const another={...lead,leadId:other.lead_id,version:other.version}
+    assert.notEqual(another.leadId,lead.leadId)
+    // Private archive writer only. auth.uid() remains the assigned sales owner.
+    await first.sql('reset role')
+    await sample.claim(left)
+    const worker=sample.worker(left)
+    const draft=await worker.prepare()
+    const original=await receipt(left)
+    assert.deepEqual(original,{draft,assessment:null,original:null,held:false,handed:null,
+      status:'done',result:sample.event.eventId,attempts:1,units:2})
+
+    step='review waits for an uncommitted CRM transfer'
+    await second.sql('begin')
+    const transfer=await writer.save({...nextFollow,owner_id:reviewer.actorId,action:'follow',
+      lead_id:lead.leadId,version:String(lead.version),note:'合成の移管'})
+    assert.equal(transfer.version,lead.version+1)
+    const reviewing=worker.review().catch(()=>null)
+    await waitForLock(second,pid)
+    await second.sql('rollback')
+    const approved=await reviewing
+    assert.equal(approved?.decision,'recommend')
+    const saved={...original,assessment:approved,original:approved}
+    assert.deepEqual(await receipt(left),saved)
+
+    step='handoff waits for an independent stop on another enquiry'
+    await second.sql('begin')
+    assert.equal(await writer.record(another,0,{...evidence,stopped:true}),1)
+    const releasing=worker.handoff().then(()=>null,error=>error)
+    await waitForLock(second,pid)
+    await second.sql('commit')
+    const refused=await releasing
+    assert.ok(refused instanceof CrmReadError && refused.reason==='permission')
+    assert.deepEqual(await receipt(left),{...saved,held:true})
+
+    step='regrant never revives the original approval'
+    assert.equal(await writer.record(another,1,{...evidence,resume_reason:'合成の解除'}),2)
+    assert.equal(await writer.growth(sales,lead),'unknown')
+    assert.equal(await writer.record(lead,1,evidence),2)
+    assert.equal(await writer.growth(sales,lead),'allowed')
+    await assert.rejects(sample.worker(left).prepare(),/担当|停止|照合/)
+    await assert.rejects(worker.handoff())
+    assert.deepEqual(await receipt(left),{...saved,held:true})
+    assert.equal(await first.sql("select count(*) from bao_jobs.work"),'1')
+  }finally{await Promise.all([first.close(),second.close()])}
+}
+
+await isolated(crmWithdrawal)
+console.log('PASS CRM save: #9 transfer rollback and cross-enquiry stop commit, 2 verified waits; #11 1 completed draft, original verdict preserved, 0 handoffs even after regrant. Sandbox removed.')
 await isolated(marketing)
 await isolated(salesWithdrawal)
 await isolated(stoppedBeforeAcknowledgement)

@@ -1,0 +1,178 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { PGlite } from '@electric-sql/pglite'
+import { CrmReadError, readCrmFields } from '../src/lib/growth/crm'
+import type { Binding } from '../src/lib/growth/archive'
+import { accepted, account, pilot, reviewer } from './fixtures/growth'
+import { setupArchive, exerciseConnection, type ExerciseDB } from './fixtures/growth-archive'
+import { growthCrmCommands, prepareGrowthCrm } from './fixtures/growth-crm'
+import { nextFollow, openCrmDraft, type CrmCommands } from './fixtures/growth-crm-save'
+import { sales } from './fixtures/standard-cup'
+
+const changes=['停止','許諾不明','停止直後に再許諾','許諾版更新','担当移管','相談版更新','別相談の停止','取得不能'] as const
+type Change=typeof changes[number]
+
+// Inject a change after the last application read and the archive lock,
+// immediately before the SQL guard. Separate real backends are tested in
+// growth-postgres.integration.mjs. No lock or authorization check is mocked.
+function intercept(db:ExerciseDB,run:(crm:CrmCommands)=>Promise<void>,interrupt:boolean):ExerciseDB{
+  return {...db,exec:sql=>db.exec(sql),query:(sql,args)=>db.query(sql,args),
+    transaction:execute=>db.transaction(tx=>execute({
+      async query<T>(sql:string,args?:unknown[]){
+        if(sql==='savepoint growth_permission')await run(growthCrmCommands(tx,'test.actor'))
+        if(interrupt && sql.includes('as "intakeOn"'))await tx.query('select 1/0')
+        return tx.query<T>(sql,args)
+      },
+    }))}
+}
+
+async function changeAtSave(crm:CrmCommands,sample:Awaited<ReturnType<typeof openCrmDraft>>,change:Change){
+  const {target:{lead},evidence}=sample
+  if(change==='取得不能')return
+  if(change==='担当移管'||change==='相談版更新'){
+    const updated=await crm.save({...nextFollow,action:'follow',lead_id:lead.leadId,version:String(lead.version),
+      owner_id:change==='担当移管'?reviewer.actorId:sales.actorId,note:'合成の更新'})
+    assert.equal(updated.version,lead.version+1)
+  }else if(change==='別相談の停止'){
+    const other=await crm.save({...nextFollow,action:'open',company_name:account.name,client_id:account.clientId,
+      source:'web',title:'別の相談から停止'})
+    assert.notEqual(other.lead_id,lead.leadId)
+    const ref={...lead,leadId:other.lead_id,version:other.version}
+    assert.equal(await crm.record(ref,0,{...evidence,stopped:true}),1)
+    return ref
+  }else{
+    assert.equal(await crm.record(lead,1,{...evidence,stopped:change==='停止'||change==='停止直後に再許諾',
+      consent:change==='許諾不明'?'unknown':'granted'}),2)
+    if(change==='停止直後に再許諾')
+      assert.equal(await crm.record(lead,2,{...evidence,resume_reason:'合成の再許諾'}),3)
+  }
+}
+
+test('営業の保存 | #9 相談・許諾と #11 の完了記録を審査・引渡し時に固定',async t=>{
+  const db=new PGlite()
+  try{
+    const crm=await prepareGrowthCrm(db)
+    const sample=await openCrmDraft(crm)
+    const {target,worker,receipt,evidence}=sample
+    const {lead}=target
+    await db.exec('reset role')
+    await setupArchive(db,pilot)
+    await sample.claim(db)
+    const draft=await worker(db).prepare()
+    const before=await receipt(db)
+    assert.deepEqual(before,{draft,assessment:null,original:null,held:false,handed:null,
+      status:'done',result:sample.event.eventId,attempts:1,units:2})
+
+    // Isolate all variants of the very same draft. Each store call gets a
+    // savepoint under the scenario transaction. The control below commits.
+    const fixture:ExerciseDB={
+      query:(sql,args)=>db.query(sql,args),exec:sql=>db.exec(sql),
+      async transaction(run){
+        await db.exec('savepoint storage_call')
+        try{const result=await run(fixture);await db.exec('release savepoint storage_call');return result}
+        catch(error){await db.exec('rollback to savepoint storage_call;release savepoint storage_call');throw error}
+      },
+    }
+    for(const stage of ['審査','引渡し'])for(const change of changes)
+      await t.test(stage+'の保存直前に'+change+' → 旧稿保留、復帰後の再利用0件',async()=>{
+        await db.exec('begin')
+        try{
+          const fresh=worker(fixture)
+          assert.deepEqual(await fresh.prepare(),draft)
+          const verdict=stage==='引渡し'?await fresh.review():null
+          const saved=await receipt(db)
+          assert.deepEqual(saved,{...before,original:verdict,assessment:verdict})
+          let entered=0
+          let other:typeof lead|undefined
+          const held=worker(intercept(fixture,async writer=>{
+            assert.equal(++entered,1)
+            other=await changeAtSave(writer,sample,change)
+          },change==='取得不能'))
+          assert.deepEqual(await held.prepare(),draft)
+          const expected=change==='取得不能'?'unavailable':change==='別相談の停止'?'permission':'mismatch'
+          await assert.rejects(stage==='引渡し'?held.handoff():held.review(),
+            err=>err instanceof CrmReadError && err.reason===expected)
+          assert.equal(entered,1)
+          assert.deepEqual(held.flow.reviews,verdict?[verdict]:[])
+          assert.deepEqual(await receipt(db),{...saved,held:true})
+          const decision=await crm.growth(sales,lead)
+          assert.equal(decision,change==='停止'||other?'stopped':change==='許諾不明'?'unknown':'allowed')
+
+          // Restore valid conditions through #9 only. Existing revision
+          // numbers cannot be reused, even after an immediate re-grant.
+          let version=lead.version
+          if(other){
+            await crm.record(other,1,{...evidence,resume_reason:'別窓口の再許諾'})
+            assert.equal(await crm.growth(sales,lead),'unknown')
+          }
+          if(change==='担当移管'||change==='相談版更新'){
+            version=lead.version+1
+            if(change==='担当移管')version=(await crm.save({...nextFollow,action:'follow',lead_id:lead.leadId,
+              version:String(version),note:'元の担当へ戻す'})).version
+          }else if(decision!=='allowed'){
+            await crm.record(lead,other?1:2,{...evidence,resume_reason:change==='停止'?'合成の再許諾':null})
+          }
+          const latest=await crm.evidence(lead.leadId,lead.clientId)
+          const valid={...target,lead:{...lead,version},evidenceVersion:latest.revision}
+          assert.equal((await readCrmFields(db,sales,valid)).source.permission,'allowed')
+          await assert.rejects(worker(fixture).prepare(),/照合|停止|担当/)
+          await assert.rejects(held.handoff())
+          assert.deepEqual(await receipt(db),{...saved,held:true})
+        }finally{await db.exec('rollback')}
+      })
+
+    for(const stage of ['審査','引渡し'])await t.test(stage+'の保存契約を直接呼んでも担当・許諾版の差し替えは不可',async()=>{
+      await db.exec('begin')
+      try{
+        const {archive,prepare,review}=worker(fixture)
+        assert.ok(archive?.forCrm)
+        const read=archive.read
+        let binding:Binding|undefined
+        archive.read=b=>{binding=structuredClone(b);return read(b)}
+        await prepare()
+        if(stage==='引渡し')await review()
+        assert.ok(binding)
+        assert.deepEqual(binding.crmTarget,target)
+        const original=await receipt(db)
+        const verdict={...accepted,reviewerId:reviewer.actorId,requestId:sample.event.eventId,at:Date.now()}
+        let deliveries=0
+        const release=()=>++deliveries
+        await assert.rejects(archive.forCrm(target,sales).assess(binding,verdict),/審査担当/)
+        await assert.rejects(archive.forCrm(target,reviewer).decide(binding,release),/営業担当/)
+        await assert.rejects(archive.assess(binding,verdict),/許諾照合/)
+        await assert.rejects(archive.decide(binding,release),/許諾照合/)
+        const updated={...target,evidenceVersion:await crm.record(lead,1,evidence)}
+        assert.equal((await readCrmFields(db,sales,updated)).source.permission,'allowed')
+        const attempt=(b:Binding)=>stage==='審査'?archive.forCrm!(updated,reviewer).assess(b,verdict):
+          archive.forCrm!(updated,sales).decide(b,release)
+        await assert.rejects(attempt({...binding,crmTarget:updated}),/異なる受付/)
+        await assert.rejects(archive.decide({...binding,crmTarget:undefined},release),/異なる受付/)
+        assert.deepEqual(await receipt(db),original)
+        await assert.rejects(attempt(binding),err=>err instanceof CrmReadError && err.reason==='mismatch')
+        assert.deepEqual(await receipt(db),{...original,held:true})
+        assert.equal(deliveries,0)
+      }finally{await db.exec('rollback')}
+    })
+
+    await t.test('変更なし → 審査と初回の引渡しを確定し、処理を作り直しても同じ原稿・原判定・日時',async()=>{
+      const original=await readCrmFields(db,sales,target)
+      const pg=exerciseConnection(async sql=>{
+        const [result]=await db.exec(sql)
+        return (result?.rows[0] as {result?:string})?.result??''
+      })
+      const online=worker(pg)
+      assert.deepEqual(await online.prepare(),draft)
+      const verdict=await online.review()
+      assert.deepEqual(await receipt(db),{...before,assessment:verdict,original:verdict})
+      assert.deepEqual(await online.handoff(),lead)
+      const saved=await receipt(db)
+      assert.ok(saved.handed)
+      assert.deepEqual(saved,{...before,assessment:verdict,original:verdict,handed:saved.handed})
+      const restart=worker(db)
+      assert.deepEqual(await restart.prepare(),draft)
+      assert.deepEqual(await restart.handoff(),lead)
+      assert.deepEqual(await receipt(db),saved)
+      assert.deepEqual(await readCrmFields(db,sales,target),original)
+    })
+  }finally{await db.close()}
+})

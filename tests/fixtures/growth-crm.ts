@@ -35,7 +35,13 @@ export async function prepareGrowthCrm(db:PGlite) {
   for(const name of ['20261122000000_process_redesign_stage1','20261230092000_phase1_leads','20261231090000_phase1_lead_evidence'])
     await db.exec(await readFile(new URL('../../supabase/migrations/'+name+'.sql',import.meta.url),'utf8'))
   await db.exec('set role authenticated')
+  return growthCrmCommands(db,'test.actor')
+}
 
+// Synthetic sessions only. Reuse the #9 commands on the dedicated PostgreSQL
+// backends without recreating the in-memory prerequisite schema there.
+export function growthCrmCommands(db:{query<T>(sql:string,args?:unknown[]):Promise<{rows:T[]}>},
+  setting:'test.actor'|'request.jwt.claim.sub'){
   async function one<T>(sql:string,args:unknown[]=[]){
     const {rows}=await db.query<T>(sql,args)
     assert.equal(rows.length,1)
@@ -49,7 +55,7 @@ export async function prepareGrowthCrm(db:PGlite) {
     return rows.rows.map(row=>({...row,aliases:[row.alias],
       corporationNumber:row.clientId===account.clientId?account.corporationNumber:null}))
   }
-  // One in-memory CRM, with all lead and permission writes passing here.
+  // Each writer has its own local counter. It cannot detect other writers.
   let version=0
   async function save(command:Record<string,string>,request:string=randomUUID()){
     const input=validateLeadCommand(command)
@@ -70,11 +76,11 @@ export async function prepareGrowthCrm(db:PGlite) {
   }
   async function growth(actor:StaffScope,ref:LeadRef){
     assert.ok([sales.actorId,reviewer.actorId].includes(actor.actorId))
-    await db.query("select set_config('test.actor',$1,false)",[actor.actorId])
+    await db.query('select set_config($1,$2,false)',[setting,actor.actorId])
     try{
       return (await one<{value:GrowthDecision}>('select phase1_lead_growth($1,$2,$3) as value',
         [ref.leadId,ref.clientId,ref.contactId])).value
-    } finally { await db.query("select set_config('test.actor',$1,false)",[sales.actorId]) }
+    } finally { await db.query('select set_config($1,$2,false)',[setting,sales.actorId]) }
   }
   return {one,directory,save,evidence,record,growth,authorizationStamp:()=>String(version)}
 }

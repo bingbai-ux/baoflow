@@ -6,6 +6,7 @@ import { assess, canonicalId, requireConsent, type LeadEvent, type Opportunity, 
 import { draftInput, renderPlan, withinRights, type DraftInput } from './editorial'
 import { requireReview, type Review } from './review'
 import { companyBrief, type CompanyResearch } from './account'
+import type { CrmTarget } from './crm'
 import { stableRecord, type Assessment, type Binding, type Draft, type GrowthArchive, type Reservation, type Saved } from './archive'
 
 export type { DraftInput } from './editorial'
@@ -14,6 +15,7 @@ export type { Draft, Assessment } from './archive'
 
 type Snapshot = Readonly<{record:Opportunity; product:Product}>
 export type SalesSource = LeadReader & DraftReader & {
+  readonly crmTarget?:CrmTarget
   current:()=>Promise<Snapshot>
   // Optional for an existing CRM enquiry. Include these records and their
   // permissions in authorizationStamp whenever the source is present.
@@ -56,12 +58,23 @@ export class SalesFlow {
   readonly #withdrawn=new Set<string>()
   readonly #history:Assessment[]=[]
   readonly #archive:GrowthArchive|null
+  readonly #crm?:CrmTarget
   constructor(private readonly engine:AgentExercise, private readonly source:SalesSource,
     private readonly model:ExerciseModel<DraftInput>, private readonly assignment:Assignment='sales') {
     if(source.archive===undefined)throw Error('下書きの保存先が指定されていません')
     this.#archive=source.archive
+    this.#crm=source.crmTarget && structuredClone(source.crmTarget)
+    if(this.#crm && this.#archive && (assignment!=='sales'||!this.#archive.forCrm))
+      throw Error('営業の保存時に許諾を照合できません')
   }
   get reviews(){return this.#history.slice()}
+
+  #decisions(scope:StaffScope){
+    if(!this.#archive)throw Error('下書きの保存先が指定されていません')
+    if(!this.#crm)return this.#archive
+    if(!this.#archive.forCrm)throw Error('営業の保存時に許諾を照合できません')
+    return this.#archive.forCrm(this.#crm,scope)
+  }
 
   async inspectCompany(event:LeadEvent,scope:StaffScope){
     if(this.assignment!=='sales'||scope.role!=='sales')throw Error('営業担当の確認が必要です')
@@ -230,11 +243,12 @@ export class SalesFlow {
     }
     try{
       if(!this.#archive)return release(null)
-      const result=await this.#archive.decide(current.binding,release)
+      const result=await this.#decisions(scope).decide(current.binding,release)
       // A different reader can record a withdrawal before the writer's
       // acknowledgement reaches us. Re-read the receipt once, then check
       // local permission and terms without computing a second offer.
       this.#match(current,await this.#archive.read(current.binding))
+      if(this.#crm)await this.#confirm(current.event,scope,current.binding.stamp)
       check()
       if(currentOnReply){
         try{
@@ -263,7 +277,8 @@ export class SalesFlow {
       await this.#verify(prior,scope,false,{replay:true})
       return prior.draft
     }
-    const binding:Binding={job,policy:this.engine.policy,stamp,assignment:this.assignment,reviewerId:r.reviewerId}
+    const binding:Binding={job,policy:this.engine.policy,stamp,assignment:this.assignment,reviewerId:r.reviewerId,
+      ...(this.#crm?{crmTarget:this.#crm}:{})}
     const archive=this.#archive
     const stored=await archive?.read(binding)
     if(stored){
@@ -350,7 +365,7 @@ export class SalesFlow {
       const result=freezeReview({requestId,reviewerId:scope.actorId,at:check(),note:review.note.trim(),
         decision:review.decision,checks:review.checks,scores:review.scores})
       if(this.#archive){
-        await this.#archive.assess(current.binding,result)
+        await this.#decisions(scope).assess(current.binding,result)
         // Check the same completed attempt and saved decision after the
         // acknowledgement, with CRM permission on both sides of the reads.
         await this.#verify(current,scope,true,{submitted:result})
