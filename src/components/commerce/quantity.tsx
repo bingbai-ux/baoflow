@@ -3,9 +3,9 @@
 import React, { useEffect, useId, useState, type ReactNode, type RefObject } from 'react'
 import type { Product } from '../../lib/contracts/catalog'
 import { ArrowLeft, Check, ChevronDown } from 'lucide-react'
-import { comparePeriod, compareTier, priceRows, type CartLine, type Comparison, type Payment, type Shop } from '../../lib/commerce/checkout'
+import { comparePeriod, priceRows, reviewCart, selectLine, type CartLine, type Comparison, type Payment, type Shop } from '../../lib/commerce/checkout'
 import { validDeadline } from '../../lib/commerce/period'
-import { cartonTotals, coverage, displayRate, usageRate, type Jpy, type Period, type StoragePlan, type Usage } from '../../lib/commerce/forecast'
+import { cartonTotals, coverage, displayRate, sum, usageRate, type Jpy, type Period, type StoragePlan, type Usage } from '../../lib/commerce/forecast'
 import { validQuantity } from '../../lib/process/offer-format'
 
 export const number = (n: number, digits = 2) => n.toLocaleString('ja-JP', { maximumFractionDigits: digits })
@@ -74,12 +74,31 @@ function difference(amount: number) {
 function TierCosts({ shop, quantity, comparison, brief }: {
   shop: Shop; quantity: number; comparison: Comparison; brief?: string
 }) {
-  const { totals, storage, fee, total, tax, shipping, changeDelivery } = compareTier(shop, quantity, comparison)
+  // Read the same single-line review as the cart. A fee must never be
+  // inferred by subtracting the visible costs from the final amount.
+  const line = selectLine(shop, quantity, comparison.planId)
+  const review = line.state === 'line' ? reviewCart(shop, [line], comparison.payment) : null
+  const summary = review?.state === 'summary' ? review : null
+  const totals = line.state === 'line' ? line.totals : cartonTotals(shop.offer.product, shop.offer.packing, quantity)
+  const fees = summary?.lines[0].fees
+  const tax = summary?.comparison ? sum(summary.goodsTax, summary.serviceTax) : null
+  const total = summary?.total ?? null
+  const fee = summary?.fee ?? null
   return <span className="co-costs" data-brief={!!brief}>
     <span>{brief ?? (totals ? `${number(totals.cartons)}箱 · ${number(totals.kg, 3)} kg · ${number(totals.cubicMetres, 6)} m³` : '梱包未確認')}</span>
-    {changeDelivery ? <b>受け取り方を変更</b> : <>
-      {!brief && <span>保管 {yen(storage)} · 送料 {yen(shipping)} · 税 {yen(tax)}</span>}
-      {!brief && comparison.payment === 'split' && <span>分割料 {yen(fee)}</span>}
+    {line.state === 'quote' && line.changeDelivery ? <b>受け取り方を変更</b> : <>
+      {!brief && fees && <>
+        <span className="co-addends">
+          <span>保管 {yen(fees.storage)}</span><span>送料 {yen(fees.shipping)}</span>
+          {comparison.planId !== null && <>
+            <span>入庫 {yen(fees.inbound)}</span><span>出庫 {yen(fees.dispatch)}</span>
+            <span>作業 {yen(fees.work)}</span>
+          </>}
+          <span>消費税 {yen(tax)}</span>
+          {comparison.payment === 'split' && <span>分割料 {yen(fee)}</span>}
+        </span>
+        {summary?.comparison && <span className="co-tax-note">税の内訳　商品 {yen(summary.goodsTax)}・納品保管 {yen(summary.serviceTax)}</span>}
+      </>}
       <strong>支払見込 {yen(total)}{total != null && '（税込）'}
         {brief && comparison.payment === 'split' && tax != null && fee == null && '（分割料未確定）'}</strong>
       {!brief && total != null && <span>1{shop.offer.product.unit}あたり ¥{number(total / quantity)}</span>}
@@ -109,7 +128,7 @@ export function PriceTiming({ shops }: { shops: readonly Shop[] }) {
   if (!Number.isFinite(new Date(now).getTime()) || !Number.isFinite(expiry))
     return <span className="hub-note">価格期限を確認してください。</span>
   const label = expiry <= now ? '価格期限切れ' : limits.some(t => t !== expiry) ? '最短の価格期限' : '価格期限'
-  return <span className="hub-note co-timing">{label} {timestamp(expiry)}（日本時間）<br />
+  return <span className="hub-note co-timing">見本の{label} {timestamp(expiry)}（日本時間）<br />
     見本の判定日時 {timestamp(now)}（固定）</span>
 }
 
@@ -266,7 +285,7 @@ export function Quantity({ shop, catalog, shape, switchShop, quantity, select, d
             <PaymentPicker payment={payment} select={value => change({ ...comparison, payment: value })} />
           </div>
           {deliveryIssue && <p role="alert" className="co-warning" id={deliveryAlert}>{deliveryIssue}</p>}
-          <p className="hub-note">保管料と送料は税別。支払見込は入出庫・作業・配送・税込。
+          <p className="hub-note">税別の商品計に各費用と消費税を加えた支払見込みです。
             {payment === 'split' && '分割料は仮の例です。実際の条件は金融会社の確認が必要です。'}
             {payment === 'transfer' && '振込手数料は別途です。'}</p>
         </div>
@@ -282,13 +301,13 @@ export function Quantity({ shop, catalog, shape, switchShop, quantity, select, d
         {!!custom && quantity == null && <small role="alert">1以上の整数を入力してください。</small>}
       </label>}
       {!!visibleRows.length && <>
-        <div className="co-tier co-columns"><span>数量</span><span>単価（税別）</span><span>商品計（税込）</span></div>
+        <div className="co-tier co-columns"><span>数量</span><span>単価（税別）</span><span>商品計（{expanded ? '税別' : '税込'}）</span></div>
         {visibleRows.map(row => {
           const n = row.quantity
           const span = coverage(usage, n)
           const details = <>
             <b>{custom === null && <i>{quantity === n && <Check size={12} strokeWidth={3} />}</i>}{number(n)}{product.unit}</b>
-            {row.state === 'review' ? <><span>{yen(row.tier.unitJpy)}</span><strong>{yen(row.tier.grossJpy)}</strong></> :
+            {row.state === 'review' ? <><span>{yen(row.tier.unitJpy)}</span><strong>{yen(expanded ? row.tier.netJpy : row.tier.grossJpy)}</strong></> :
               <span className="co-unknown">要見積</span>}
             {(expanded || quantity === n) && <TierCosts shop={shop} quantity={n} comparison={comparison}
               brief={expanded ? undefined : deliveryLabel} />}

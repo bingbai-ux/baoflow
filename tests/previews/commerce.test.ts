@@ -8,14 +8,18 @@ import { sampleShop } from '../fixtures/commerce'
 import { priceBook } from '../fixtures/standard-cup'
 import { withPreview } from './preview'
 
-test('a shape receives only the product and can defer to the existing cup', () => {
-  const unexpected = () => assert.fail('rendering the shape changed checkout state')
-  const props: Parameters<typeof Quantity>[0] = {
-    shop:sampleShop, catalog:[sampleShop], quantity:null, children:null,
+function quantityProps(shop: Shop): Parameters<typeof Quantity>[0] {
+  const unexpected = () => assert.fail('rendering changed checkout state')
+  return {
+    shop, catalog:[shop], quantity:null, children:null,
     switchShop:unexpected, select:unexpected, update:unexpected, change:unexpected,
     draft:{usage:{text:'',period:'day'},period:'day',months:3},
     comparison:{planId:null,payment:'transfer'}, hasOthers:false, deliveryField:{current:null}, deliveryIssue:'',
   }
+}
+
+test('a shape receives only the product and can defer to the existing cup', () => {
+  const props = quantityProps(sampleShop)
   const draw = (shape?: typeof props.shape) => renderToStaticMarkup(createElement(Quantity,{...props,shape}))
   const fallback = draw()
   assert.match(fallback,/カップの形状イメージ/)
@@ -32,6 +36,34 @@ test('a shape receives only the product and can defer to the existing cup', () =
   assert.match(mock,/<figcaption>無地の形状見本<\/figcaption>/)
   assert.doesNotMatch(mock,/カップの形状イメージ/)
   assert.equal(mock.replace(/<figure>.*?<\/figure>/,''),fallback.replace(/<figure>.*?<\/figure>/,''))
+})
+
+test('the tax breakdown distinguishes held amounts from known zeros and an expired book', () => {
+  const display = (shop: Shop) => {
+    const html = renderToStaticMarkup(createElement(Quantity,{
+      ...quantityProps(shop), quantity:5000, comparison:{planId:'DEMO-3-monthly',payment:'card'},
+    }))
+    const selected = html.match(/<button[^>]*aria-pressed="true"[^>]*>(.*?)<\/button>/)?.[1]
+    assert.ok(selected)
+    return selected.replace(/<[^>]*>/g,' ').replace(/\s+/g,' ')
+  }
+  const { rates } = sampleShop
+  for (const [key,label] of Object.entries({cartonMonth:'保管',perDelivery:'送料',inbound:'入庫',
+    perDispatch:'出庫',perCarton:'作業',taxPercent:'消費税'})) {
+    const held = display({...sampleShop,rates:{...rates,[key]:null}})
+    assert.ok(held.includes(label+' 要見積'),key)
+    assert.match(held,/消費税 要見積 .*商品 ¥12,000・納品保管 要見積 .*支払見込 要見積/)
+    assert.doesNotMatch(held,/¥143,594|あたり|¥0\b/)
+  }
+  const noRate = display({...sampleShop,invoiceTaxPercent:null})
+  assert.match(noRate,/消費税 要見積 .*支払見込 要見積/)
+  assert.doesNotMatch(noRate,/税の内訳|¥13,054/)
+  const free = display({...sampleShop,rates:{...rates,cartonMonth:0,inbound:0,perDispatch:0,perCarton:0,perDelivery:0}})
+  assert.match(free,/保管 ¥0 送料 ¥0 入庫 ¥0 出庫 ¥0 作業 ¥0 消費税 ¥12,000/)
+  assert.match(free,/商品 ¥12,000・納品保管 ¥0 支払見込 ¥132,000/)
+  const expired = display({...sampleShop,nowMs:Date.parse(priceBook.expiresAt)})
+  assert.match(expired,/支払見込 要見積/)
+  assert.doesNotMatch(expired,/¥|税の内訳/)
 })
 
 test('price timing shows the same Japan year and exclusive deadline as checkout', () => {
@@ -278,10 +310,33 @@ for (const width of [320,390,1280]) test(`selected tier keeps the payment and ha
     assert.equal(await selected.count(),0)
     assert.equal(await page.getByText(/必要量より/).count(),0)
     await click('納品・保管費も比較')
+    const basis = page.locator('.co-columns>span').last()
+    assert.equal(await basis.innerText(),'商品計（税別）')
+    const direct = page.getByRole('button',{name:/^100個/})
+    assert.deepEqual(await direct.locator('.co-addends>span').allInnerTexts(),['保管 ¥0','送料 ¥0','消費税 ¥254'])
+    assert.match(await direct.innerText(),/税の内訳\s+商品 ¥254・納品保管 ¥0[\s\S]*支払見込 ¥2,787/)
     await select('受け取り方','DEMO-3-monthly')
     await select('支払い方法','card')
     await page.getByRole('button',{name:/^5,000個/}).click()
+    const goods = await selected.locator(':scope > strong').innerText()
+    const charges = await selected.locator('.co-addends>span').allInnerTexts()
+    assert.equal(goods,'¥120,000')
+    assert.deepEqual(charges,['保管 ¥5,940','送料 ¥2,400','入庫 ¥300','出庫 ¥900','作業 ¥1,000','消費税 ¥13,054'])
+    assert.match(await selected.locator('.co-tax-note').innerText(),/^税の内訳\s+商品 ¥12,000・納品保管 ¥1,054$/)
+    assert.doesNotMatch(await selected.innerText(),/¥132,000/)
+    const amount = (s:string) => Number(s.match(/¥([\d,]+)/)?.[1].replaceAll(',',''))
+    assert.equal(charges.slice(2,5).reduce((n,c)=>n+amount(c),0),2200)
+    const total = [goods,...charges].reduce((n,c)=>n+amount(c),0)
+    assert.equal(total,143594)
+    assert.equal(amount(await selected.locator('.co-costs strong').innerText()),total)
+    assert.equal(await page.locator('.ux-primary:visible').count(),1)
+    assert.ok(await page.locator('.co-addends>span,.co-tax-note').evaluateAll(items =>
+      items.every(item=>item.scrollWidth<=item.clientWidth+1 && item.getBoundingClientRect().right<=innerWidth+1)))
+    await page.mouse.move(0,0)
+    await snap('payment-breakdown',true)
     await click('納品・保管費も比較')
+    assert.equal(await basis.innerText(),'商品計（税込）')
+    assert.equal(await page.locator('.co-addends,.co-tax-note').count(),0)
     assert.equal(await page.locator(':required').count(),0)
     assert.equal(await page.locator('.co-costs').count(),1)
     assert.match(await selected.innerText(),/5,000個[\s\S]*¥132,000[\s\S]*3か月・毎月分納[\s\S]*支払見込 ¥143,594（税込）/)

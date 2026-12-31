@@ -59,7 +59,7 @@ async function cartStatus(page: Page, expected: 'saved'|'restored') {
 }
 async function timing(page: Page) {
   const labels = page.locator('.hub-note').filter({hasText:'価格期限'})
-  assert.match(await labels.innerText(),/価格期限 2027\/01\/31 23:59:59（日本時間）\s*見本の判定日時 2027\/01\/05 09:00:00（固定）/)
+  assert.match(await labels.innerText(),/見本の価格期限 2027\/01\/31 23:59:59（日本時間）\s*見本の判定日時 2027\/01\/05 09:00:00（固定）/)
   assert.ok(await labels.evaluate(e => e.getBoundingClientRect().right <= innerWidth + 1 &&
     e.clientHeight <= 2 * parseFloat(getComputedStyle(e).lineHeight) + 1))
 }
@@ -340,8 +340,14 @@ test('standalone file restores only sample choices after closing the page and ne
       await page.getByRole('textbox',{name:/全拠点/}).fill('789.125')
       await page.getByRole('checkbox',{name:/補充の目安/}).press('Space')
       await page.getByText(/補充の目安に使用中/).waitFor()
-      await add(page,1)
+      await goods(page).selectOption('1')
+      await key(page,'納品・保管費も比較')
+      await page.getByRole('combobox',{name:'受け取り方'}).selectOption('DEMO-3-monthly')
+      await page.getByRole('combobox',{name:'支払い方法'}).selectOption('card')
+      await page.getByRole('button',{name:/^5,000個/}).press('Enter')
+      await key(page,'カートに入れる')
       await cartStatus(page,'saved')
+      assert.match(await price(page),/¥143,594/)
       const saved = await browserCart(page,'inspect')
       await page.close()
       const restored = await context.newPage()
@@ -351,6 +357,8 @@ test('standalone file restores only sample choices after closing the page and ne
       await heading(restored,'カート')
       await cartStatus(restored,'restored')
       await timing(restored)
+      assert.match(await price(restored),/¥143,594/)
+      assert.equal(await restored.getByRole('combobox',{name:'支払い方法'}).inputValue(),'card')
       await inspect(restored,'file-restored')
       await key(restored,'注文内容を確認')
       await heading(restored,'注文内容の確認')
@@ -363,6 +371,8 @@ test('standalone file restores only sample choices after closing the page and ne
       assert.doesNotMatch(saved, /789\.125|789125|consent|evidence|blob:|data:|image|gross|amount|usage|factoryId|file_name|unitJpy|netJpy/i)
       await key(restored,'数量変更')
       assert.equal(await restored.getByRole('textbox',{name:/全拠点/}).inputValue(),'')
+      const selected = restored.getByRole('button',{pressed:true})
+      assert.match(await selected.innerText(),/^5,000個[\s\S]*¥120,000[\s\S]*消費税 ¥13,054[\s\S]*支払見込 ¥143,594/)
     },url)
   } finally { await rm(folder,{recursive:true,force:true}) }
 })
