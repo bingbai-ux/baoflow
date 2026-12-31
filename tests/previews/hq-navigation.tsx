@@ -133,7 +133,7 @@ export function DesignGuide({visit,ReceiptCheck}:{visit:Visit;ReceiptCheck:Recei
     <header><div><h1>共通デザイン</h1><p>表示例を選ぶと、案内と操作が変わります。</p></div></header>
     <section>
       <label className="demo-example-label">表示例<select value={state} onChange={e=>{check(false);select(e.target.value as State)}}>
-        {(Object.keys(examples) as State[]).map(k=><option value={k} key={k}>{examples[k][0]}</option>)}
+        {Object.entries(examples).map(([k,[name]])=><option value={k} key={k}>{name}</option>)}
         <option value="unknown">受付結果が不明</option>
       </select></label>
       {example===null ? <>
@@ -143,16 +143,16 @@ export function DesignGuide({visit,ReceiptCheck}:{visit:Visit;ReceiptCheck:Recei
           <p>受付番号 {receipt}。注文・契約・支払いは発生していません。</p>
         </div> : <ReceiptCheck requestId={receipt} saving={false} resolve={()=>check(true)}/>}
       </> : <>
-      <div className="demo-state" data-state={state} role="status">
-        <h2>{state==='failed'?<TriangleAlert size={18} aria-hidden/>:null}{example[1]}</h2>
-        <p>{example[2]}</p>
-      </div>
-      <details open={details} onToggle={e=>expand(e.currentTarget.open)}><summary>表示の決まり</summary>
-        <p>次の操作は一つに絞り、理由や内訳は開いて読めます。色だけに頼らず、状態と次にすることを言葉で伝えます。</p>
-      </details>
-      <button className="work-primary" disabled={state==='waiting'} onClick={()=>state==='failed'?select('ready'):visit('product')}>
-        {example[3]}<ArrowRight size={16} aria-hidden/>
-      </button>
+        <div className="demo-state" data-state={state} role="status">
+          <h2>{state==='failed'?<TriangleAlert size={18} aria-hidden/>:null}{example[1]}</h2>
+          <p>{example[2]}</p>
+        </div>
+        <details open={details} onToggle={e=>expand(e.currentTarget.open)}><summary>表示の決まり</summary>
+          <p>次の操作は一つに絞り、理由や内訳は開いて読めます。色だけに頼らず、状態と次にすることを言葉で伝えます。</p>
+        </details>
+        <button className="work-primary" disabled={state==='waiting'} onClick={()=>state==='failed'?select('ready'):visit('product')}>
+          {example[3]}<ArrowRight size={16} aria-hidden/>
+        </button>
       </>}
     </section>
     <p>別の例を見る時は「表示例」を切り替えてください。</p>
