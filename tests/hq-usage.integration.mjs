@@ -174,8 +174,11 @@ test('新しい同意も改めて申告するまでは不明。許諾と申告�
   assert.equal(forecast(old).state,'forecast')
   context.permission.active=false
   unknown(forecast(old))
-  assert.equal(read(),null)
+  // Inventory alone observed the stop. No intervening customer page or
+  // extra read() may be needed to prevent reuse of the withdrawn grant.
   context.permission.active=true
+  unknown(forecast(old))
+  assert.equal(read(),null)
   assert.equal(book.read().available,false)
   context.permission.consentRevision++
   assert.equal(book.read().available,true)
