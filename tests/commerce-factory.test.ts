@@ -112,7 +112,7 @@ test('a missing, failed or different factory source cannot save, even under the 
     const args = await proposal([source])
     const catalog = () => [source]
     const receiver = (readFactoryOffer?: DraftContext['readFactoryOffer']) =>
-      caseReceiver(db,{catalog,readFactoryOffer})
+      caseReceiver(db,{catalog,readFactoryOffer,factoryNow:()=>source.nowMs})
     assert.equal((await receiver().accept(...args)).state,'quote')
     const failed = await receiver(async()=>{throw Error('private reference')}).accept(...args)
     assert.equal(failed.state,'quote')
@@ -146,7 +146,7 @@ test('recheck the catalog after a delayed factory read, including exact expiry a
     let current:Shop = early
     let resume:Shop = early
     let reads = 0
-    const receiver = caseReceiver(db,{catalog:()=>[current],readFactoryOffer:async id=>{
+    const receiver = caseReceiver(db,{catalog:()=>[current],factoryNow:()=>current.nowMs,readFactoryOffer:async id=>{
       reads++
       await Promise.resolve()
       current = resume
@@ -165,13 +165,59 @@ test('recheck the catalog after a delayed factory read, including exact expiry a
     const saved = await receiver.accept(...args)
     assert.equal(saved.state,'review')
     assert.deepEqual(await receiver.accept(...args),saved)
-    assert.equal(reads,6)
+    assert.equal(reads,8)
     current = {...early,nowMs:expiry}
     assert.equal((await receiver.accept(...args)).state,'quote')
     assert.deepEqual(await receiver.status(args[0].requestId),saved)
-    assert.equal(reads,6)
+    assert.equal(reads,8)
     const drafts = (await db.query('select draft from exercise_review')).rows
     assert.equal(drafts.length,1)
     assert.ok(!JSON.stringify(drafts).includes(first))
+  } finally { await db.close() }
+})
+
+test('a stale catalog cannot save a changed original or cross the factory deadline during a write', async () => {
+  const db = new PGlite()
+  try {
+    await prepareCase(db)
+    const early = {...source,nowMs:expiry-10}
+    const args = await proposal([early])
+    const catalog = () => [early]
+    const count = async () => (await db.query<{n:number}>('select count(*)::int as n from exercise_review')).rows[0].n
+    const unchanged = async () => source.offer
+    for (const clock of [undefined,()=>NaN,()=>{throw Error('unavailable')},()=>expiry,()=>expiry+1]) {
+      const receiver = caseReceiver(db,{catalog,readFactoryOffer:unchanged,factoryNow:clock})
+      assert.equal((await receiver.accept(...args)).state,'quote')
+      assert.equal(await count(),0)
+    }
+    for (const change of ['withdraw','carton','expired','backwards','read failed','clock failed']) {
+      let reads = 0
+      const factoryNow = () => {
+        if (reads < 2) return expiry-1
+        if (change === 'clock failed') throw Error('unavailable')
+        return change === 'expired' ? expiry : change === 'backwards' ? expiry-2 : expiry-1
+      }
+      const receiver = caseReceiver(db,{catalog,factoryNow,readFactoryOffer:async () => {
+        if (++reads === 1) return structuredClone(source.offer)
+        if (change === 'read failed') throw Error('private original')
+        if (change === 'withdraw') return null
+        if (change === 'carton') return {...source.offer,packing:{...packing!,grossGrams:1600}}
+        return source.offer
+      }})
+      assert.equal((await receiver.accept(...args)).state,'quote',change)
+      assert.equal(reads,2,change)
+      assert.equal(await receiver.status(args[0].requestId),null,change)
+      assert.equal(await count(),0,change)
+    }
+    const valid = caseReceiver(db,{catalog,readFactoryOffer:unchanged,factoryNow:()=>expiry-1})
+    const saved = await valid.accept(...args)
+    assert.equal(saved.state,'review')
+    let reads = 0
+    const retry = caseReceiver(db,{catalog,factoryNow:()=>expiry-1,
+      readFactoryOffer:async()=>++reads === 1 ? source.offer : null})
+    assert.equal((await retry.accept(...args)).state,'quote')
+    assert.equal(reads,2)
+    assert.deepEqual(await retry.status(args[0].requestId),saved)
+    assert.equal(await count(),1)
   } finally { await db.close() }
 })

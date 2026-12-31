@@ -107,12 +107,14 @@ async function prepareDraft(ctx: DraftContext, intent: CheckoutIntent, confirmat
 }
 
 type Prepared = Extract<Awaited<ReturnType<typeof prepareDraft>>, { state:'prepared' }>
+type SaveCheck = {tx:DraftTransaction; checkedAt:number}
 
 // The identifier always comes from the recipient's catalog. Neither the
 // browser nor the stored draft can declare a supplier check successful.
-async function verifyFactory(ctx: DraftContext, {draft,summary,expected}: Prepared,
-  refresh?: () => Promise<DraftContext | null>) {
+async function verifyFactory(ctx: DraftContext, {draft,summary,expected}: Prepared, save?: SaveCheck) {
   if (!expected.size) return draft
+  if (!assigned(ctx) || ctx.deal.id !== draft.dealId || ctx.scope.clientId !== draft.clientId ||
+      ctx.scope.actorId !== draft.actorId) return denied
   if (!ctx.readFactoryOffer) return factoryQuote
   try {
     for (const [id,value] of expected) {
@@ -123,14 +125,27 @@ async function verifyFactory(ctx: DraftContext, {draft,summary,expected}: Prepar
     return factoryQuote
   }
   // Time and access may have changed while the independent read was pending.
-  const latest = refresh ? await refresh() : ctx
+  const latest = save ? await save.tx.current() : ctx
   const root = latest?.choices[0]
   if (!latest || !root || !assigned(latest) || latest.deal.id !== draft.dealId ||
       latest.scope.clientId !== draft.clientId || latest.scope.actorId !== draft.actorId ||
       !sameBuyer(latest.scope,root.scope)) return denied
   if (!latest.readFactoryOffer) return factoryQuote
   const final = reviewCart(root,summary.lines,draft.payment,latest.choices)
-  return final.state === 'summary' && !final.reason && final.stamp === summary.stamp ? draft : factoryQuote
+  if (final.state !== 'summary' || final.reason || final.stamp !== summary.stamp) return factoryQuote
+  if (!save) return draft
+
+  // A retained catalog can still carry yesterday's time. Read the recipient's
+  // clock after all awaited work and recheck every selected tier and financing.
+  let nowMs
+  try { nowMs = save.tx.factoryNow?.() } catch { return factoryQuote }
+  if (nowMs === undefined || !Number.isSafeInteger(nowMs) || nowMs < save.checkedAt || nowMs < root.nowMs)
+    return factoryQuote
+  save.checkedAt = nowMs
+  if (nowMs === root.nowMs) return draft
+  const choices = latest.choices.map(shop => ({...shop,nowMs}))
+  const current = reviewCart(choices[0],summary.lines,draft.payment,choices)
+  return current.state === 'summary' && !current.reason && current.stamp === summary.stamp ? draft : factoryQuote
 }
 
 export async function checkDraft(ctx: DraftContext, intent: CheckoutIntent, confirmation: Confirmation) {
@@ -141,22 +156,28 @@ export async function checkDraft(ctx: DraftContext, intent: CheckoutIntent, conf
 export type CheckedDraft = Extract<Awaited<ReturnType<typeof checkDraft>>, { state: 'checked' }>
 export type ReceiptRef = Pick<CheckedDraft, 'requestId' | 'dealId' | 'clientId' | 'actorId' | 'target' | 'selectionKey' | 'fingerprint'>
 
-// The adapter serializes by request and assigned deal. It must hold the reads and save
-// together, enforce uniqueness and roll back on storage failure. No retry on unknown.
+// The adapter serializes by request and assigned deal. It must hold the current
+// supplier rows through commit and roll back on any exception, including a
+// failed check after staging an insert. No retry on unknown.
 export interface DraftTransaction {
   current(): Promise<DraftContext | null>
+  factoryNow?: () => number // mandatory when saving linked prices, never supplied by the cart
   byRequest(requestId: string): Promise<ReceiptRef | null>
   bySelection(dealId: string, key: string): Promise<ReceiptRef | null>
   save(draft: CheckedDraft): Promise<void>
 }
 type Transact = <T>(operation: (transaction: DraftTransaction) => Promise<T>) => Promise<T>
 
+class DraftChanged extends Error {
+  constructor(readonly block: DraftBlock) { super(block.reason) }
+}
+
 function receipt(draft: ReceiptRef): DraftReceipt {
   return { state: 'review', requestId: draft.requestId, dealId: draft.dealId, fingerprint: draft.fingerprint }
 }
 export function draftReceiver(transact: Transact): DraftClient {
   return {
-    accept: (intent, confirmation) => transact(async tx => {
+    accept: (intent, confirmation) => transact<DraftReceipt | DraftBlock>(async tx => {
       const context = await tx.current()
       if (!context) return denied
       const prepared = await prepareDraft(context, intent, confirmation)
@@ -169,11 +190,21 @@ export function draftReceiver(transact: Transact): DraftClient {
           prior.selectionKey !== next.selectionKey) return denied
       } else if (await tx.bySelection(next.dealId, next.selectionKey))
         return { state:'blocked', reason:'この内容は確認済みです。案件の控えを確認してください' }
-      const checked = await verifyFactory(context,prepared,() => tx.current())
+      const save = {tx,checkedAt:context.choices[0].nowMs}
+      const checked = await verifyFactory(context,prepared,save)
       if (checked.state !== 'checked') return checked
-      if (prior) return receipt(prior)
-      await tx.save(checked)
-      return receipt(checked)
+      if (!prior) await tx.save(checked)
+      if (prepared.expected.size) {
+        const current = await tx.current()
+        const final = current ? await verifyFactory(current,prepared,save) : denied
+        if (final.state !== 'checked') throw new DraftChanged(final)
+      }
+      return receipt(prior ?? checked)
+    }).catch(error => {
+      // Return a quote only once the transaction has rolled back. Preserve
+      // storage failures and unknown outcomes for receipt recovery.
+      if (error instanceof DraftChanged) return error.block
+      throw error
     }),
     status: requestId => transact(async tx => {
       const context = await tx.current()
