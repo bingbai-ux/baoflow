@@ -32,7 +32,8 @@ export type CupSource = Readonly<{
 }>
 
 const positive = (v:unknown):v is number => typeof v==='number' && Number.isFinite(v) && v>0 && v<=1e9
-const label = (s:unknown):s is string => typeof s==='string' && !!s.trim() && s.length<=120
+const label = (s:unknown):s is string => typeof s==='string' && !!s && s===s.trim() && s.length<=120
+  && !/^(?:未確認|未定|不明|確認中|仮|pending|unknown|tbd|n\/?a|-+)$/i.test(s.normalize('NFKC'))
   && !/[:@\\]|\p{Cc}|\/\/|\.\./u.test(s)
 function evidence(b?:Basis):Basis {
   if (b?.kind!=='synthetic'||!label(b.reference)) throw Error('この見本には出典を確認できる合成データが必要です。')

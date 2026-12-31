@@ -22,7 +22,7 @@ const second:CupRevision={product,detail,minimumUnits:200,carton:{...factoryPack
 
 test('replacement D2 is a distinct review copy with no price, proof, old revision or implicit authority',async()=>{
   const next=structuredClone(second)
-  const staged=stageCup(admin,master,next,buyer)
+  const staged=stageCup(admin,[master],next,buyer)
   next.product.specification.fields.rim=210
   const reader=cupReader(staged.source)
   const offer=await reader.offer(buyer,product)
@@ -32,14 +32,18 @@ test('replacement D2 is a distinct review copy with no price, proof, old revisio
   assert.equal(await reader.offer(buyer,paperCup),null)
   assert.equal(await reader.offer({...buyer,actorId:sales.actorId},product),null)
   assert.ok(!JSON.stringify(offer).includes(factoryPacking.factoryId))
-  assert.throws(()=>stageCup(sales,master,second,buyer))
-  assert.throws(()=>stageCup(admin,master,master,buyer))
+  assert.throws(()=>stageCup(sales,[master],second,buyer))
+  assert.throws(()=>stageCup(admin,[master],master,buyer))
+  assert.throws(()=>stageCup(admin,[master,second],master,buyer))
+  assert.throws(()=>stageCup(admin,[],second,buyer))
+  for(const reference of ['未確認','unknown',paperCup.basis.reference+' ',paperCup.basis.reference.toLowerCase()])
+    assert.throws(()=>stageCup(admin,[master],{...second,product:{...product,basis:basis(reference)}},buyer))
   for(const edit of [{carton:master.carton},{detail:sampleD1},{minimumUnits:0},{minimumUnits:1.3},
     {product:{...product,basis:paperCup.basis}},
     {detail:{...detail,material:{...detail.material,basis:sampleD1.material.basis}}},
     {product:{...product,basis:{kind:'approved' as const,reference:'未確認'}}},
     {carton:{...second.carton,packing:{...second.carton.packing,packingRevision:carton.packingRevision}}}])
-    assert.throws(()=>stageCup(admin,master,{...second,...edit},buyer))
+    assert.throws(()=>stageCup(admin,[master],{...second,...edit},buyer))
 })
 
 test('rights, product review and latest two-party proof have independent evidence and never permit manufacture',()=>{
@@ -66,6 +70,18 @@ test('rights, product review and latest two-party proof have independent evidenc
   const expired=structuredClone(link)
   expired.proof.history.unshift({...proof,id:id(50),decisions:[]})
   assert.deepEqual(read(records,expired).missing,['clientProof','factoryProof'])
+  for(const corrupt of [
+    (p:LinkedProof)=>{p.proof.history.push({...proof,id:id(55),at:'2027-01-06T00:00:00Z',version:'2',decisions:[]})},
+    (p:LinkedProof)=>{p.proof.history[0].decisions[0].basis=' '},
+    (p:LinkedProof)=>{p.proof.history[0].decisions[0].at='2027-01-04T00:00:00Z'},
+    (p:LinkedProof)=>{p.proof.history[0].decisions[1].at='2027-02-30T00:00:00Z'},
+    (p:LinkedProof)=>{p.proof.history[0].decisions.push(proof.decisions[1])},
+    (p:LinkedProof)=>{p.proof.history[0].version=''},
+  ]) {
+    const bad=structuredClone(link)
+    corrupt(bad)
+    assert.deepEqual(read(records,bad).missing,['clientProof','factoryProof'])
+  }
   proof.decisions.pop()
   assert.deepEqual(read(records,link).missing,['factoryProof'])
   const corrected=structuredClone(link)

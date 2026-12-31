@@ -32,19 +32,25 @@ function checkMaster({product,detail,carton,minimumUnits}:CupRevision) {
 
 // A complete replacement, never a patch to D1. A previously quoted quantity,
 // artwork declaration or offer is intentionally absent from the new revision.
-export function stageCup(scope:StaffScope,previous:CupRevision,next:CupRevision,buyer:CupSource['buyer']) {
+export function stageCup(scope:StaffScope,history:readonly CupRevision[],next:CupRevision,buyer:CupSource['buyer']) {
   if (scope?.role!=='admin'||!artworkId.test(scope.actorId)||buyer?.role!=='client'||
       !artworkId.test(buyer.actorId)||!artworkId.test(buyer.clientId)) throw Error('商品管理の担当と提示先を確認してください。')
-  checkMaster(previous)
   const {product,carton}=checkMaster(next)
-  const old=previous.product
-  if (old.catalogId!==product.catalogId||old.sku!==product.sku||sameProduct(old,product)||
-      product.specification.drawing?.version===old.specification.drawing?.version||
-      product.basis.reference===old.basis.reference||previous.detail.basis.reference===next.detail.basis.reference||
-      previous.detail.material.revision===next.detail.material.revision||
-      previous.detail.material.basis.reference===next.detail.material.basis.reference||
-      !carton||carton.packingRevision===previous.carton.packing.packingRevision||
-      carton.basis.reference===previous.carton.packing.basis.reference) throw Error('図面・規格・素材・梱包は新しい版と根拠を登録してください。')
+  if (!carton||!history.length) throw Error('商品ごとの規格履歴と梱包を確認してください。')
+  // Compare with the full catalog history, including superseded revisions.
+  const seen=new Set<string>()
+  for (const rev of [...history,next]) {
+    checkMaster(rev)
+    const {product:p,detail,carton:{packing}}=rev
+    if(p.catalogId!==product.catalogId||p.sku!==product.sku) throw Error('同じ商品の規格履歴を選んでください。')
+    const fields=[p.specRevision,p.specification.drawing!.version,p.basis.reference,detail.basis.reference,
+      detail.material.revision,detail.material.basis.reference,packing.packingRevision,packing.basis.reference]
+    fields.forEach((value,i)=>{
+      const key=i+'|'+value.normalize('NFKC').toLowerCase().replace(/\s+/g,' ')
+      if (seen.has(key)) throw Error('図面・規格・素材・梱包は新しい版と根拠を登録してください。')
+      seen.add(key)
+    })
+  }
   const detail=next.detail
   const source:CupSource={buyer,product,material:detail.material,
     supply:{factoryId:next.carton.factoryId,packingRevision:carton.packingRevision},
@@ -58,6 +64,39 @@ export type LinkedProof=Reference & Readonly<{
   clientId:string; designId:string; designRevision:string; proofId:string; digest:string
   dealId:string; variantId:string; orderId:string; proof:Proof
 }>
+function stamp(at:string) {
+  if (typeof at!=='string'||!/^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)$/.test(at))
+    return NaN
+  const day=Date.parse(at.slice(0,10))
+  if (!Number.isFinite(day)||new Date(day).toISOString().slice(0,10)!==at.slice(0,10)) return NaN
+  const extra=at.match(/\.(\d+)/)?.[1].padEnd(6,'0').slice(3)
+  const value=Date.parse(at)*1000+Number(extra??0)
+  return Number.isSafeInteger(value)?value:NaN
+}
+
+// phase1_proofs is newest first, with file ID as its tie-breaker. Neither
+// an out-of-order copy nor two answers by one party can count as approval.
+function intact(proof:Proof) {
+  const files=new Set<string>()
+  const versions=new Set<string>()
+  return Array.isArray(proof.history)&&proof.history.every((file,index)=>{
+    const when=stamp(file?.at),before=proof.history[index-1]
+    if (!Number.isFinite(when)||!artworkId.test(file.id)||files.has(file.id)||!artworkDigest.test(file.digest)||
+        typeof file.version!=='string'||!file.version.trim()||versions.has(file.version.trim())||
+        before&&(stamp(before.at)<when||stamp(before.at)===when&&before.id<=file.id)) return false
+    files.add(file.id)
+    versions.add(file.version.trim())
+    const voters=new Set<string>()
+    return Array.isArray(file.decisions)&&file.decisions.every(answer=>{
+      const at=stamp(answer?.at)
+      if (!Number.isFinite(at)||at<when||before&&at>stamp(before.at)||!['client','factory'].includes(answer.party)||
+          voters.has(answer.party)||!['approve','return'].includes(answer.verdict)||
+          typeof answer.basis!=='string'||!answer.basis.trim()) return false
+      voters.add(answer.party)
+      return true
+    })
+  })
+}
 export function checkCupRecords(master:CupRevision,clientId:string,design:DesignRef|null,
   records:readonly RecordOfReview[],link:LinkedProof|null) {
   checkMaster(master)
@@ -75,7 +114,7 @@ export function checkCupRecords(master:CupRevision,clientId:string,design:Design
       records.some(other=>other!==r&&other.recordId===r.recordId)
   })
   const proof=link?.proof
-  const verdict=proof&&proofState(proof)
+  const verdict=proof&&intact(proof)?proofState(proof):null
   const bound=link&&proof&&verdict?.latest&&design&&sameProduct(design,product)&&
     [clientId,link.dealId,link.variantId,link.orderId,link.proofId,design.id,design.revision].every(id=>artworkId.test(id))&&
     link.clientId===clientId&&design.clientId===clientId&&link.designId===design.id&&link.designRevision===design.revision&&

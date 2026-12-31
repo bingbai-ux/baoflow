@@ -136,7 +136,7 @@ function Studio({item,scope,onContinue}:{item:Item;scope:ClientScope;onContinue?
       <span>合成見本・製造不可</span>
     </header>
     <div className="cup-layout">
-      <CupPreview key={proof?.draft.ref.id??'sample'+ink} dimensions={dimensions} ink={ink}
+      <CupPreview dimensions={dimensions} ink={ink}
         print={proof?.print??null} unavailable={unavailable}/>
       <div className="cup-config">
         <div className="cup-stock">
