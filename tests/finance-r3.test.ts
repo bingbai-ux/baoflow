@@ -205,6 +205,31 @@ test('既知の44・70時点と新規16系列を分け、追加の確認負担�
       (known,asOf,action)=>checks.push(check(known,asOf,action)))
     const result=reviewCounts(rows,checks)
     assert.equal(result.n,series.length*openings.length)
+    // Regression checks recorded after the first scoring run on 9bb3aff.
+    const count=(r:typeof result.baseline)=>[r.miss,r.falseAlarm,r.hit,r.clear,r.hold,r.heldShort]
+    assert.deepEqual([count(result.baseline),count(result.revised),result.reviewed,result.firstShortDays],{
+      '2027-03-08':[[6,15,8,4,11,10],[5,15,9,4,11,10],[23,24],[5,6]],
+      '2027-07-12':[[6,16,29,9,10,3],[5,16,30,9,10,3],[45,46],[10,10]],
+      '2027-11-01':[[24,10,19,48,11,5],[19,14,24,44,11,5],[29,38],[7,7]],
+    }[date])
     t.diagnostic(date+' '+JSON.stringify({forecast:metrics(rows),...result}))
   }
+})
+
+test('将来の販売、予定変更、実入荷を差し替えても当朝までの判断は同じ',()=>{
+  const base=november.find(r=>r.id==='delivery-slips')
+  assert.ok(base?.inbound)
+  const run=(item:typeof base)=>{
+    const check=additionalCheck(),flags:Flag[]=[]
+    const rows=replay([item],mornings,calendar('2027-11-01'),
+      (known,asOf,action)=>flags.push(check(known,asOf,action)))
+    return {firstTwo:flags.slice(0,2),actual:rows[1].actual}
+  }
+  const original=run(base)
+  const changed=run({...base,requested:base.requested.map((v,i)=>i===0?v:1),
+    inbound:{...base.inbound,received:6,knownEta:[3,5,6,6,6,6,6]}})
+  assert.deepEqual(original.firstTwo,[null,'delay'])
+  assert.deepEqual(changed.firstTwo,original.firstTwo)
+  assert.notEqual(original.actual,null)
+  assert.equal(changed.actual,null)
 })
