@@ -105,8 +105,14 @@ export async function reviewHistory(transact:HistoryTransact, sourceId:string) {
   if(viewed.state!=='ready') return viewed
   const {summary,binding}=viewed
   const fingerprint=await reviewFingerprint(summary)
-  const receiver=draftReceiver(run=>transact(tx=>run({
+  const recipient=(mode:'accept'|'receipt')=>draftReceiver(run=>transact(tx=>run({
     current:async()=>{
+      if(mode==='receipt'){
+        // Scope stays tied to the original confirmation, even if the current
+        // assignment moved to a different case with identical merchandise.
+        const ctx=await tx.current()
+        return ctx && sameBuyer(viewed.ctx.scope,ctx.scope) && ctx.deal.id===viewed.ctx.deal.id ? ctx : null
+      }
       const latest=await resolveHistory(tx,sourceId)
       if(latest.state!=='ready') throw new HistoryChanged({state:latest.state,reason:latest.reason})
       if(!sameBuyer(viewed.ctx.scope,latest.ctx.scope) || latest.ctx.deal.id!==viewed.ctx.deal.id)
@@ -118,31 +124,36 @@ export async function reviewHistory(transact:HistoryTransact, sourceId:string) {
     byRequest:id=>tx.byRequest(id),bySelection:(id,key)=>tx.bySelection(id,key),save:draft=>tx.save(draft),
   })))
   const {clientId,dealId,agreementId,offerId}=viewed.original
-  let pending:string|undefined
+  let attempted=false
+  let readable:string|undefined
   const client:DraftClient={
     async accept(intent,confirmation) {
-      if(pending || !isRecord(intent,['clientId','dealId','requestId','lines']) ||
+      if(attempted || !isRecord(intent,['clientId','dealId','requestId','lines']) ||
         intent.clientId!==clientId || intent.dealId!==null || !requestNumber(intent.requestId) ||
         [clientId,dealId,agreementId,offerId,viewed.ctx.deal.id].includes(intent.requestId) ||
         !Array.isArray(intent.lines) || intent.lines.length!==1 || !validSelection(intent.lines[0],clientId) ||
         !same(intent.lines[0],summary.selections[0]) ||
         !isRecord(confirmation,['payment','fingerprint']) ||
         confirmation.payment!=='transfer' || confirmation.fingerprint!==fingerprint) return denied
-      pending=intent.requestId
+      attempted=true
+      const {requestId}=intent
       try {
-        return await receiver.accept({clientId,dealId:null,requestId:pending,lines:summary.selections},
+        const reply=await recipient('accept').accept({clientId,dealId:null,requestId,lines:summary.selections},
           {payment:'transfer',fingerprint})
+        if(reply.state==='review') readable=requestId
+        return reply
       } catch(error) {
         if(error instanceof HistoryChanged) return error.result
+        readable=requestId
         throw error
       }
     },
     // Read only the number from this confirmation. A lost response never
     // starts another draft or bypasses the recipient's current assignment.
     async status(requestId){
-      if(!pending || requestId!==pending) return null
-      const receipt=await draftReceiver(transact).status(requestId)
-      return receipt?.fingerprint===fingerprint ? receipt : null
+      if(!readable || requestId!==readable) return null
+      const receipt=await recipient('receipt').status(requestId)
+      return receipt?.fingerprint===fingerprint && receipt.dealId===viewed.ctx.deal.id ? receipt : null
     },
   }
   return {state:'ready' as const,line:structuredClone(summary.selections[0]),totalJpy:summary.total,...client}

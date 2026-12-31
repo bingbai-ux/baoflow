@@ -18,7 +18,7 @@ const expiredAt=new Date(sampleShop.nowMs).toISOString()
 
 function exercise(){
   const {state:input,counts:reads,sources,sourceId}=historyFixture()
-  const state=Object.assign(input,{target:caseId,assignedTo:String(buyer.actorId),loseReply:false,afterSave:()=>{}})
+  const state=Object.assign(input,{target:caseId,assignedTo:String(buyer.actorId),loseReply:false,lookupFails:false,afterSave:()=>{}})
   const counts=Object.assign(reads,{staged:0})
   const rows:CheckedDraft[]=[]
   const transact:HistoryTransact=async run=>{
@@ -29,7 +29,10 @@ function exercise(){
         deal:{client_id:clientId,id:state.target,simple_status:'quoting',archived_at:null}}),
       factoryNow:()=>state.now,
       ...sources,
-      byRequest:async id=>rows.find(row=>row.requestId===id)??null,
+      byRequest:async id=>{
+        if(state.lookupFails)throw Error('一時的な読取失敗')
+        return rows.find(row=>row.requestId===id)??null
+      },
       bySelection:async(id,key)=>rows.find(row=>row.dealId===id && row.selectionKey===key)??null,
       save:async draft=>{counts.staged++;pending.push(draft);state.afterSave()},
     })
@@ -239,4 +242,36 @@ test('確認画面の受付番号・合意明細・金額の照合が全て同�
   const result=await view.accept(intent,terms)
   assert.deepEqual(result,{state:'review',requestId:intent.requestId,dealId:caseId,fingerprint:terms.fingerprint})
   assert.deepEqual([rows.length,counts.staged],[1,1])
+})
+
+test('別案件の申請が拒否・応答不明になっても、担当先を戻して元案件の控えを流用しない',async()=>{
+  const {state,open,rows}=exercise()
+  const first=await open()
+  assert.equal(first.state,'ready')
+  const [intent,terms]=await request()
+  const receipt=await first.accept(intent,terms)
+  assert.equal(receipt.state,'review')
+  const denied=await open()
+  assert.equal(denied.state,'ready')
+  const original=state.signed
+  state.signed=null
+  assert.equal((await denied.accept(intent,terms)).state,'blocked')
+  state.signed=original
+  assert.equal(await denied.status(intent.requestId),null)
+  const other=crypto.randomUUID()
+  for(const failed of [false,true]){
+    state.target=other
+    const next=await open()
+    assert.equal(next.state,'ready')
+    assert.equal(await first.status(intent.requestId),null)
+    if(failed){
+      state.lookupFails=true
+      await assert.rejects(next.accept(intent,terms),/一時的な読取失敗/)
+      state.lookupFails=false
+    }else assert.equal((await next.accept(intent,terms)).state,'blocked')
+    state.target=caseId
+    assert.equal(await next.status(intent.requestId),null)
+    assert.deepEqual(await first.status(intent.requestId),receipt)
+    assert.equal(rows.length,1)
+  }
 })
