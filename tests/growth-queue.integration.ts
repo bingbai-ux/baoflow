@@ -1,18 +1,22 @@
 // Run separately. The queue SQL belongs to reviewed PR #11 and is NOT
 // vendored, deployed or automatically added to the migration history.
 import { test } from 'node:test'
+import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
 import { readFile, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setupArchive, archiveFor, currentEvent, currentRecord, isolatedJob, claimDraft, exerciseConnection } from './fixtures/growth-archive'
 import { PGlite } from '@electric-sql/pglite'
+import { stableRecord, type Assessment } from '../src/lib/growth/archive'
+import { adviseCurrentGrowth } from '../src/lib/growth/director'
 import { SalesFlow, jobFor, type SalesSource, type DraftInput } from '../src/lib/growth/sales'
 import { AgentExercise, type DraftLease, type ExerciseModel } from '../src/lib/growth/engine'
 import type { EvidenceState, Evidence } from '../src/lib/leads/evidence'
 import type { GrowthDecision, StaffScope } from '../src/lib/contracts/work'
 import { sales, lead, paperCup } from './fixtures/standard-cup'
-import { id, reviewer, event, example, accepted, pilot, mockPlanner, alternateIdentity } from './fixtures/growth'
+import { id, reviewer, event, example, accepted, pilot, mockPlanner, alternateIdentity,
+  conditions, correctedFacts, director } from './fixtures/growth'
 
 test('isolated #9 consent and #11 queue → retry before work → one draft → reviewed → suppression',async()=>{
   const db=new PGlite()
@@ -264,14 +268,8 @@ test('再起動後も同意失効、原稿の差し替え、予約済み利用�
     db=new PGlite(join(dir,'isolated'))
     const restart=()=>isolatedJob(db,record,model).flow.prepare(started,sales)
     assert.deepEqual(await restart(),draft)
-    await assert.rejects(isolatedJob(db,{...record,approvedUse:false},model).flow.prepare(started,sales),/保留/)
-    await assert.rejects(isolatedJob(db,{...record,evidence:{...record.evidence,consent:'denied'}},model)
-      .flow.prepare(started,sales),/保留/)
     const active=isolatedJob(db,record,model)
     await active.flow.prepare(started,sales)
-    active.source.growth=async()=> 'stopped'
-    await assert.rejects(active.flow.handoff(sales,started.eventId),/保留/)
-    active.source.growth=async()=> 'allowed'
     await db.exec("update test_growth.drafts set draft=jsonb_set(draft,'{text}',to_jsonb('差し替え'::text))")
     await assert.rejects(active.flow.handoff(sales,started.eventId),/原稿または利用量/)
     await assert.rejects(restart(),/原稿または利用量/)
@@ -285,11 +283,101 @@ test('再起動後も同意失効、原稿の差し替え、予約済み利用�
     const other={...started,eventId:id(1987)}
     await claimDraft(db,other)
     await assert.rejects(isolatedJob(db,record,model).flow.prepare(other,sales),/原稿または利用量/)
+    await db.exec('update test_growth.drafts set units=2')
+    await assert.rejects(isolatedJob(db,{...record,approvedUse:false},model).flow.prepare(started,sales),/保留/)
+    await assert.rejects(isolatedJob(db,{...record,evidence:{...record.evidence,consent:'denied'}},model)
+      .flow.prepare(started,sales),/保留/)
+    active.source.growth=async()=> 'stopped'
+    await assert.rejects(active.flow.handoff(sales,started.eventId),/保留/)
+    active.source.growth=async()=> 'allowed'
+    await assert.rejects(active.flow.handoff(sales,started.eventId),/保留/)
+    await db.close()
+    db=new PGlite(join(dir,'isolated'))
+    await assert.rejects(restart(),/停止中/)
+    assert.equal((await db.query('select request from test_growth.withdrawals')).rows.length,1)
     assert.equal(calls,1)
   }finally{
     if(!db.closed)await db.close()
     await rm(dir,{recursive:true,force:true})
   }
+})
+
+test('前回と今回の審査を原本と照合。担当・判定・番号・審査内容の差し替えで修正と再開を止める',async()=>{
+  const db=new PGlite()
+  const record=currentRecord(),started=currentEvent()
+  const next={...started,eventId:id(1911),lead:{...started.lead,version:2},revision:2}
+  const open=()=>isolatedJob(db,record,mockPlanner)
+  const change=async(request:string,verdict:Assessment|null)=>{
+    // Even a replacement with a matching local checksum is not an original.
+    const hash=verdict && createHash('sha256').update(stableRecord(verdict)).digest('hex')
+    await db.query('update test_growth.drafts set assessment=$1,assessment_hash=$2 where request=$3',[verdict,hash,request])
+  }
+  try{
+    await setupArchive(db,pilot)
+    await claimDraft(db,started)
+    const {flow,source}=open()
+    await flow.prepare(started,sales)
+    const prior=await flow.review(reviewer,started.eventId,{...accepted,decision:'revise'})
+    record.ref=next.lead
+    await claimDraft(db,next)
+    await change(started.eventId,{...prior,note:'別の修正理由'})
+    await assert.rejects(flow.prepare(next,sales),/修正前/)
+    await change(started.eventId,prior)
+    await flow.prepare(next,sales)
+    const latest=await flow.review(reviewer,next.eventId,accepted)
+    const advise=()=>adviseCurrentGrowth(director,flow,sales,next.eventId,()=>({facts:correctedFacts,
+      conditions:{...conditions,comparison:{evidence:'合成の比較',trialGrossJpy:700,baselineGrossJpy:100}}}))
+    const restart=async()=>{
+      const resumed=open()
+      await resumed.flow.prepare(next,sales)
+      return resumed.flow.handoff(sales,next.eventId)
+    }
+    assert.deepEqual(await restart(),next.lead)
+    assert.equal((await advise()).proposalJpy,300)
+    const archive=source.archive!
+    const read=archive.read
+    for(const replacement of [null,{...prior,decision:'hold' as const},{...prior,requestId:id(820)},
+      {...prior,reviewerId:id(821)},{...prior,note:'差し替え'},{...prior,at:prior.at+1}]){
+      archive.read=async b=>{
+        const row=await read(b)
+        return row && {...row,prior:replacement}
+      }
+      await assert.rejects(flow.handoff(sales,next.eventId),/審査の最新/)
+      archive.read=read
+      await change(started.eventId,replacement)
+      await assert.rejects(flow.handoff(sales,next.eventId),/異なる受付/)
+      await assert.rejects(restart(),/異なる受付/)
+      await assert.rejects(advise(),/異なる受付/)
+      await change(started.eventId,prior)
+    }
+    await change(next.eventId,{...latest,note:'承認理由を変更'})
+    await assert.rejects(flow.handoff(sales,next.eventId),/異なる受付/)
+    await assert.rejects(restart(),/異なる受付/)
+    await change(next.eventId,latest)
+    assert.equal((await advise()).proposalJpy,300)
+    await db.query('insert into test_growth.withdrawals(request) values($1)',[started.eventId])
+    await assert.rejects(flow.handoff(sales,next.eventId),/停止中/)
+    await assert.rejects(restart(),/停止中/)
+    await assert.rejects(advise(),/停止中/)
+    assert.deepEqual((await db.query('select count(*)::int as total,sum(units)::int as used from test_growth.drafts')).rows,
+      [{total:2,used:4}])
+  }finally{await db.close()}
+})
+
+test('再起動後に初めて読んだ許可版の更新は記録し、元の版を返す読取先でも再利用しない',async()=>{
+  const db=new PGlite()
+  const record=currentRecord(),started=currentEvent()
+  try{
+    await setupArchive(db,pilot)
+    await claimDraft(db,started)
+    const {flow}=isolatedJob(db,record,mockPlanner)
+    await flow.prepare(started,sales)
+    await flow.review(reviewer,started.eventId,accepted)
+    const updated=isolatedJob(db,{...record,authorizationRevision:3},mockPlanner)
+    await assert.rejects(updated.flow.prepare(started,sales),/再審査/)
+    await assert.rejects(flow.handoff(sales,started.eventId),/停止中/)
+    await assert.rejects(isolatedJob(db,record,mockPlanner).flow.prepare(started,sales),/停止中/)
+  }finally{await db.close()}
 })
 
 test('専用PostgreSQL試験と同じクエリを単一接続でも照合し、再開・審査・未確定の利用枠を検証する',async()=>{

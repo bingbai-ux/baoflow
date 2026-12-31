@@ -3,14 +3,60 @@ import assert from 'node:assert/strict'
 import { PGlite } from '@electric-sql/pglite'
 import { discover } from '../src/lib/growth/lead'
 import { SalesFlow, jobFor, type SalesSource } from '../src/lib/growth/sales'
-import { partnerShare, projectOutcome, type Outcome } from '../src/lib/growth/outcome'
+import { partnerShare, projectOutcome, ReferralAuthority, type Outcome, type ReferralReview } from '../src/lib/growth/outcome'
 import { adviseGrowth } from '../src/lib/growth/director'
 import type { Term } from '../src/lib/leads/lead'
 import { prepareGrowthCrm } from './fixtures/growth-crm'
 import { sales, lead as sampleLead } from './fixtures/standard-cup'
-import { accepted, account, conditions, director, event, example, exercise, facts, id, mockPlanner, reviewer, task } from './fixtures/growth'
+import { accepted, account, conditions, director, event, example, exercise, facts, id, mockPlanner, referralRecord, reviewer, task } from './fixtures/growth'
 
 const store = {name:'つばめ スタンド',corporationNumber:account.corporationNumber}
+
+test('控えと契約を同時に変えても80円を110円に確定できず、撤回した審査を復活させない',()=>{
+  const original=facts.referralReview
+  assert.equal(original?.kind,'allocated')
+  const [a,b]=facts.allocations
+  const changedTerm={...a.term,rate_bps:600}
+  const allocations=[{...a,term:changedTerm},b]
+  const changed={...original,entries:[{...original.entries[0],term:changedTerm},original.entries[1]]}
+  let current:ReferralReview|null=structuredClone(original)
+  const authority=new ReferralAuthority(original,()=>current)
+  const trusted={...facts,referralAuthority:authority}
+  const hold=(input:Outcome)=>{
+    assert.equal(projectOutcome(sampleLead,input).referralStatus,'unresolved')
+    assert.equal(partnerShare(assigned(a),projectOutcome(sampleLead,input)),null)
+    const report=adviseGrowth(director,sampleLead,input,conditions)
+    assert.deepEqual([report.referralJpy,report.contributionJpy,report.proposalJpy],[null,null,null])
+  }
+  assert.equal(adviseGrowth(director,sampleLead,trusted,conditions).referralJpy,80)
+  hold({...trusted,allocations,referralReview:changed})
+  hold({...trusted,referralAuthority:undefined})
+  hold(structuredClone(trusted))
+  for(const active of [false,undefined]){
+    const inactive={...trusted,allocations:[{...a,active},b]} as Outcome
+    assert.equal(adviseGrowth(director,sampleLead,inactive,conditions).referralJpy,null)
+    const projection=projectOutcome(sampleLead,inactive)
+    assert.equal(projection.shares[0].amount,'要確認')
+    assert.equal(partnerShare(assigned(b),projection)?.amount,'20円')
+  }
+  current=changed
+  hold({...trusted,allocations,referralReview:changed})
+  current=original
+  hold(trusted)
+  const approved={...original,evidenceId:id(750)}
+  current=approved
+  const next={...facts,referralReview:approved,referralAuthority:new ReferralAuthority(approved,()=>current)}
+  assert.equal(adviseGrowth(director,sampleLead,next,conditions).referralJpy,80)
+  const cached=projectOutcome(sampleLead,next)
+  assert.equal(partnerShare(assigned(a),cached)?.amount,'60円')
+  assert.equal(partnerShare(assigned(a),structuredClone(cached)),null)
+  current=null
+  assert.equal(partnerShare(assigned(a),cached),null)
+  hold({...next,referralReview:undefined})
+  current=approved
+  hold(next)
+  assert.equal(partnerShare(assigned(a),cached),null)
+})
 const assigned = (row:Outcome['allocations'][number])=>({
   role:'partner' as const,partnerId:row.partnerId,actorId:row.actorId,contractId:row.contractId,
 })
@@ -207,7 +253,7 @@ test(origin+' | 合成1社の発見 → #9の相談と根拠 → 独立審査 �
     const ref={...facts.ref,dealId:deal.deal_id}
     const active={...released,version:linked.version}
     const review={...facts.referralReview,lead:active,ref,entries:[{...facts.referralReview.entries[0],term:await readTerm()}]}
-    const sale:Outcome={...facts,order,ref,link,lead:active,allocations:[{...a,term}],referralReview:review}
+    const sale:Outcome={...facts,order,ref,link,lead:active,allocations:[{...a,term}],...referralRecord({...review,evidenceId:id(717)})}
     assert.throws(()=>projectOutcome(released,{...sale,lead:released}),/関連付け/)
     const result=projectOutcome(active,sale)
     assert.equal(result.referralStatus,'allocated')
@@ -241,7 +287,7 @@ test(origin+' | 合成1社の発見 → #9の相談と根拠 → 独立審査 �
     assert.deepEqual(held.shares,[])
     assert.equal(partnerShare(assigned(a),held),null)
     assert.equal(adviseGrowth(director,renewed,pending,conditions).referralJpy,null)
-    const reviewed={...pending,referralReview:{...review,lead:renewed,evidenceId:id(716)}}
+    const reviewed={...pending,...referralRecord({...review,lead:renewed,evidenceId:id(716)})}
     assert.equal(partnerShare(assigned(a),projectOutcome(renewed,reviewed))?.amount,'60円')
     assert.equal(adviseGrowth(director,renewed,reviewed,conditions).contributionJpy,553)
     const history=await db.query<{action:string}>('select action from sales_lead_events where lead_id=$1 order by version',[released.leadId])

@@ -1,11 +1,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { adviseGrowth } from '../src/lib/growth/director'
+import { adviseCurrentGrowth, adviseGrowth, type Conditions } from '../src/lib/growth/director'
 import { blindComparison } from '../src/lib/growth/comparison'
 import { requireTool, roles } from '../src/lib/growth/engine'
 import { SalesFlow, type DraftInput } from '../src/lib/growth/sales'
 import { accepted, conditions, corrected, correctedFacts, director, event, example, facts, id,
-  marketingExercise, mockPlanner, pilot, reviewer } from './fixtures/growth'
+  exercise, marketingExercise, mockPlanner, pilot, referralRecord, reviewer } from './fixtures/growth'
+import { fixedExamples } from './fixtures/growth-comparison'
 import { lead, sales } from './fixtures/standard-cup'
 
 test('marketing uses a purpose and product only → revision → independent review → CRM result → advice',async()=>{
@@ -73,16 +74,28 @@ test('marketing requires its own grant and a valid brand, audience, SKU and know
   await assert.rejects(flow.review(reviewer,event.eventId,accepted),/用途/)
 })
 
-test('an observed difference does not enable spending: costs, cancellation, capacity, money and deadline must agree',()=>{
+async function approvedCampaign(){
+  const trial=marketingExercise()
+  await trial.flow.prepare(event,sales)
+  trial.source.complete()
+  await trial.flow.review(reviewer,event.eventId,accepted)
+  return trial
+}
+
+test('an observed difference does not enable spending: costs, cancellation, capacity, money and deadline must agree',async()=>{
   const good={...conditions,comparison:{evidence:'合成対照群 第1版',trialGrossJpy:1600,baselineGrossJpy:1000}}
-  assert.equal(adviseGrowth(director,lead,facts,good).proposalJpy,300)
+  const {flow}=await approvedCampaign()
+  const advise=(conditions:Conditions,input=facts)=>
+    adviseCurrentGrowth(director,flow,sales,event.eventId,()=>({facts:input,conditions}))
+  assert.equal((await advise(good)).proposalJpy,300)
+  assert.equal(adviseGrowth(director,lead,facts,good).proposalJpy,null)
   for(const item of [{paidMediaJpy:null},{modelJpy:null},{availableBudgetJpy:299},{cashAvailable:null},
     {onTime:false},{capacity:null},{proposedJpy:null},{comparison:null},{modelJpy:900}]){
-    assert.equal(adviseGrowth(director,lead,facts,{...good,...item}).proposalJpy,null)
+    assert.equal((await advise({...good,...item})).proposalJpy,null)
   }
   for(const item of [{costJpy:null},{bookedJpy:null,state:'cancelled' as const},
     {allocations:[{...facts.allocations[0],confirmationId:undefined}]}]){
-    const report=adviseGrowth(director,lead,{...facts,...item},good)
+    const report=await advise(good,{...facts,...item})
     assert.equal(report.contributionJpy,null)
     assert.equal(report.proposalJpy,null)
   }
@@ -91,6 +104,61 @@ test('an observed difference does not enable spending: costs, cancellation, capa
   for(const change of [{basis:''},{agreementId:id(5678)},{paidMediaJpy:-1},{modelJpy:1.2},
     {modelJpy:Number.MAX_SAFE_INTEGER},{comparison:{...good.comparison,evidence:''}}])
     assert.throws(()=>adviseGrowth(director,lead,facts,{...good,...change}))
+})
+
+test('集客の拡大案は毎回再照合。許諾・担当・素材権の撤回後は同版を戻しても再利用しない',async()=>{
+  const good={...conditions,comparison:{evidence:'対照の合成結果',baselineGrossJpy:100,trialGrossJpy:700}}
+  for(const withdrawal of ['campaign','stopped','owner','reviewer','rights','authorization','evidence']){
+    const {source,flow,engine}=await approvedCampaign()
+    let reads=0
+    const advise=()=>adviseCurrentGrowth(director,flow,sales,event.eventId,()=>{
+      reads++
+      return {facts,conditions:good}
+    })
+    await assert.rejects(flow.handoff({...sales,actorId:id(810)},event.eventId),/担当/)
+    assert.equal((await advise()).proposalJpy,300)
+    const cached=await flow.handoff(sales,event.eventId)
+    const original=source.record
+    if(withdrawal==='campaign')source.record={...original,campaignApproved:false}
+    if(withdrawal==='stopped')source.decision='stopped'
+    if(withdrawal==='owner')source.record={...original,ownerId:id(120)}
+    if(withdrawal==='reviewer')source.record={...original,reviewerId:id(121)}
+    if(withdrawal==='rights')source.record={...original,guide:{...original.guide,rights:'expired'}}
+    if(withdrawal==='authorization')source.record={...original,authorizationRevision:3}
+    if(withdrawal==='evidence')source.record={...original,evidenceVersion:3}
+    assert.equal(adviseGrowth(director,cached,facts,good).proposalJpy,null)
+    await assert.rejects(advise(),/照合|内容|保留/)
+    source.record=original
+    source.decision='allowed'
+    await assert.rejects(flow.handoff(sales,event.eventId),/保留/)
+    await assert.rejects(flow.prepare(event,sales),/保留/)
+    await assert.rejects(advise(),/保留/)
+    assert.deepEqual([reads,engine.units,flow.reviews.length],[1,2,1])
+  }
+})
+
+test('営業の推薦・許諾版の欠落・再作成予算の不足では集客案を進めない',async()=>{
+  const {flow,source}=exercise()
+  await flow.prepare(event,sales)
+  source.complete()
+  await flow.review(reviewer,event.eventId,accepted)
+  await assert.rejects(adviseCurrentGrowth(director,flow,sales,event.eventId,()=>({facts,conditions})),/独立審査/)
+  for(const value of [0,-1,1.5,NaN,Number.MAX_SAFE_INTEGER+1]){
+    const trial=marketingExercise()
+    trial.source.record={...example,authorizationRevision:value}
+    await assert.rejects(trial.flow.prepare(event,sales),/版/)
+    assert.equal(trial.engine.units,0)
+  }
+  for(const maxUnits of [5,6]){
+    const trial=marketingExercise({...pilot,maxUnits})
+    await trial.flow.prepare(event,sales)
+    trial.source.complete()
+    await trial.flow.review(reviewer,event.eventId,{...accepted,decision:'revise'})
+    trial.source.revise()
+    if(maxUnits===5)await assert.rejects(trial.flow.prepare(corrected,sales),/上限/)
+    else await trial.flow.prepare(corrected,sales)
+    assert.equal(trial.engine.units,maxUnits===5?2:4)
+  }
 })
 
 const compare={models:['mock-first','mock-second'] as const,prompt:pilot.prompt,knowledge:pilot.knowledge,
@@ -103,25 +171,29 @@ test('blind review hides model labels, excludes calibration leakage and counts u
   assert.throws(()=>blindComparison({...compare,reviewerId:sales.actorId},[calibration,holdout]))
   assert.throws(()=>blindComparison(compare,[calibration,{...holdout,input:calibration.input}]))
   assert.throws(()=>blindComparison(compare,[calibration]))
-  const trial=blindComparison(compare,[holdout,calibration])
+  const trial=blindComparison(compare,[fixedExamples[6],...fixedExamples.slice(0,6)])
   assert.throws(()=>trial.next(sales),/審査担当/)
   const first=trial.next(reviewer)!
-  assert.equal(first.id,'a')
+  assert.equal(first.id,'A1')
   assert.doesNotMatch(JSON.stringify(first),/mock-|prompt|writerId/)
-  assert.throws(()=>trial.judge(reviewer,'b',1,accepted))
-  trial.judge(reviewer,'a',0,accepted)
-  assert.throws(()=>trial.judge(reviewer,'a',0,accepted))
-  trial.judge(reviewer,'a',1,{...accepted,decision:'hold',checks:{...accepted.checks,rights:false}})
+  assert.throws(()=>trial.judge(reviewer,'B4',0,accepted))
+  trial.judge(reviewer,'A1',0,accepted)
+  assert.throws(()=>trial.judge(reviewer,'A1',0,accepted))
+  trial.judge(reviewer,'A1',1,{...accepted,decision:'hold',checks:{...accepted.checks,rights:false}})
+  for(const id of ['A2','A3'])
+    for(const index of [0,1] as const)trial.judge(reviewer,id,index,accepted)
   const second=trial.next(reviewer)!
-  assert.equal(second.options[0].text,null)
-  assert.equal(second.options[0].blocked,true)
-  assert.throws(()=>trial.judge(reviewer,'b',0,accepted))
+  assert.equal(second.options[1].text,null)
+  assert.equal(second.options[1].blocked,true)
+  assert.throws(()=>trial.judge(reviewer,'B4',1,accepted))
   assert.throws(()=>trial.report(reviewer),/未審査/)
-  trial.judge(reviewer,'b',1,accepted)
+  trial.judge(reviewer,'B4',0,accepted)
+  for(const id of ['B1','B2','B3'])
+    for(const index of [0,1] as const)trial.judge(reviewer,id,index,accepted)
   assert.equal(trial.next(reviewer),null)
   assert.deepEqual(trial.report(reviewer).map(r=>[r.name,r.set,r.violations,r.recommended,r.modelApproved]),[
-    ['mock-first','calibration',1,0,false],['mock-first','holdout',1,0,false],
-    ['mock-second','calibration',0,1,false],['mock-second','holdout',0,1,false],
+    ['mock-first','calibration',1,2,false],['mock-first','holdout',1,3,false],
+    ['mock-second','calibration',0,3,false],['mock-second','holdout',0,4,false],
   ])
 })
 
@@ -171,7 +243,7 @@ test('consent changes during queue reads and same-version evidence replacements 
   }
 })
 
-test('missing or conflicting referrals cannot count as zero even with positive lift and unused budget',()=>{
+test('missing or conflicting referrals cannot count as zero even with positive lift and unused budget',async()=>{
   const good={...conditions,comparison:{evidence:'合成対照群 第1版',trialGrossJpy:1600,baselineGrossJpy:1000}}
   const direct={kind:'none' as const,evidenceId:id(9997),lead:{...lead},ref:{...facts.ref}}
   const unassigned={...facts,allocations:[],link:{...facts.link,term_revision:null,referral_check:null}}
@@ -191,7 +263,9 @@ test('missing or conflicting referrals cannot count as zero even with positive l
   hold({...unassigned,referralReview:{...direct,evidenceId:' '}})
   hold({...unassigned,referralReview:{...direct,lead:{...lead,version:lead.version+1}}})
   hold({...unassigned,referralReview:{...direct,ref:{...facts.ref,agreementId:id(9998)}}})
-  const report=adviseGrowth(director,lead,{...unassigned,referralReview:direct},good)
+  const {flow}=await approvedCampaign()
+  const report=await adviseCurrentGrowth(director,flow,sales,event.eventId,
+    ()=>({facts:{...unassigned,...referralRecord(direct)},conditions:good}))
   assert.deepEqual([report.referralJpy,report.contributionJpy,report.proposalJpy],[0,613,300])
   const [a,b]=facts.allocations
   hold({...facts,referralReview:undefined})

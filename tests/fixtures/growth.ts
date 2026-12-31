@@ -3,7 +3,7 @@ import { AgentExercise, roleVersion, type DraftLease, type PilotPolicy, type Exe
 import { discover, type Opportunity, type LeadEvent } from '../../src/lib/growth/lead'
 import { SalesFlow, jobFor, type SalesSource, type DraftInput, type Review } from '../../src/lib/growth/sales'
 import type { Conditions } from '../../src/lib/growth/director'
-import type { Outcome } from '../../src/lib/growth/outcome'
+import { ReferralAuthority, type Outcome, type ReferralReview } from '../../src/lib/growth/outcome'
 import { exerciseNow, lead, order100, paperCup, sales } from './standard-cup'
 
 export const id = (n:number) => '20000000-0000-4000-8000-'+String(n).padStart(12,'0')
@@ -22,7 +22,8 @@ export const task:NextTask={ownerId:sales.actorId,action:'次の出店に向け�
   reason:'開店準備の相談で紙カップのサイズに関するご質問がありました。',
   dueOn:'2027-01-06',since:event.occurredAt}
 export const example:Opportunity={
-  ref:lead,ownerId:sales.actorId,reviewerId:reviewer.actorId,evidenceVersion:1,identity:discover(account,[account]),
+  ref:lead,ownerId:sales.actorId,reviewerId:reviewer.actorId,evidenceVersion:1,authorizationRevision:1,
+  identity:discover(account,[account]),
   guide:{version:'paper-demo-1',knowledge:pilot.knowledge,basis:'社内原稿の合成利用許諾 第1版',rights:'internal-text',
     tone:'plain',approved:true,uses:['sales','marketing'],audience:'CREATE',validUntil:'2027-02-01T00:00:00Z',
     sku:paperCup.sku,specRevision:paperCup.specRevision},
@@ -88,11 +89,16 @@ const referralReview={kind:'allocated',lead:{...lead},evidenceId:id(903),ref:{cl
   wonOn:'2027-01-07',first:true,returnedNetJpy:0,freightNetJpy:0,
   entries:[{partnerId:id(10),actorId:id(11),contractId:id(12),confirmationId:id(13),term:term(10,400),eligibleJpy:1500},
     {partnerId:id(20),actorId:id(21),contractId:id(22),confirmationId:id(23),term:term(20,200),eligibleJpy:1000}]} as const
+// Simulate the independent approval store. Capture before exposing the working copy.
+export function referralRecord(original:ReferralReview){
+  const current=structuredClone(original)
+  return {referralReview:structuredClone(original),referralAuthority:new ReferralAuthority(original,()=>current)}
+}
 export const facts:Outcome={lead,ref:{clientId,agreementId,dealId,seq},order:order100,wonOn:'2027-01-07',first:true,
   link:{deal_id:dealId,client_id:clientId,lead_id:lead.leadId,lead_version:lead.version,agreement_id:agreementId,seq,
     agreed:true,archived:false,mismatched:false,missing_evidence:false,term_revision:1,referral_check:'verify'},
   state:'recognized',bookedJpy:2533,costJpy:1800,returnedNetJpy:0,freightNetJpy:0,
-  referralReview,allocations:[allocation(10,1500,400),allocation(20,1000,200)]}
+  ...referralRecord(referralReview),allocations:[allocation(10,1500,400),allocation(20,1000,200)]}
 
 export function marketingExercise(policy=pilot,model=mockPlanner){
   return exercise(policy,model,'marketing')
@@ -108,4 +114,4 @@ export const conditions:Conditions={
 export const corrected:LeadEvent={...event,eventId:id(902),revision:2,lead:{...lead,version:2}}
 export const correctedFacts:Outcome={...facts,lead:corrected.lead,
   link:{...facts.link,lead_version:corrected.lead.version},
-  referralReview:{...referralReview,evidenceId:id(904),lead:{...corrected.lead}}}
+  ...referralRecord({...referralReview,evidenceId:id(904),lead:{...corrected.lead}})}

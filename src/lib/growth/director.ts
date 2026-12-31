@@ -2,6 +2,7 @@ import type { LeadRef, StaffScope } from '../contracts/work'
 import { canonicalId } from './lead'
 import { requireTool } from './engine'
 import { projectOutcome, type Outcome } from './outcome'
+import { SalesFlow } from './sales'
 
 // Loaded by the staff-side reader for the exact agreement. None of these
 // fields are client-entered or authority to spend the proposed amount.
@@ -28,6 +29,22 @@ function sum(values:(number|null)[]) {
 }
 
 export function adviseGrowth(scope:StaffScope,lead:LeadRef,facts:Outcome,conditions:Conditions){
+  return evaluate(scope,lead,facts,conditions,false)
+}
+
+// A previously released lead is sufficient for historical accounting only.
+// Re-read the approved campaign and the staff-side cost inputs for each proposal.
+export async function adviseCurrentGrowth(scope:StaffScope,flow:SalesFlow,owner:StaffScope,requestId:string,
+  read:()=>Readonly<{facts:Outcome;conditions:Conditions}>){
+  scope=structuredClone(scope)
+  if(scope.role!=='admin'||!canonicalId(scope.actorId)||!(flow instanceof SalesFlow))
+    throw Error('施策を確認できる担当と集客の審査を照合してください')
+  const lead=await flow.handoff(owner,requestId,'marketing')
+  const {facts,conditions}=read()
+  return evaluate(scope,lead,facts,conditions,true)
+}
+
+function evaluate(scope:StaffScope,lead:LeadRef,facts:Outcome,conditions:Conditions,current:boolean){
   requireTool('director','read-outcomes')
   const c=conditions
   if(scope.role!=='admin' || !canonicalId(scope.actorId) || scope.actorId!==c.directorId ||
@@ -36,7 +53,7 @@ export function adviseGrowth(scope:StaffScope,lead:LeadRef,facts:Outcome,conditi
 
   const result=projectOutcome(lead,facts)
   const fees=result.referralStatus==='none'?0:result.referralStatus==='allocated'
-    ? sum(result.shares.map(row=>row.state==='confirmed'||row.state==='paid'||row.state==='scheduled'
+    ? sum(result.shares.map(row=>row.active===true && (row.state==='confirmed'||row.state==='paid'||row.state==='scheduled')
       ? row.whole : null))
     : null
   const acquisition=sum([fees,money(c.paidMediaJpy),money(c.modelJpy)])
@@ -58,6 +75,7 @@ export function adviseGrowth(scope:StaffScope,lead:LeadRef,facts:Outcome,conditi
   if(budget===null || amount===null || !amount || amount>budget)reasons.push('予算枠と提案額を確認')
   if(lift===null)reasons.push('比較する実績が不足')
   else if(amount!==null && lift<=amount)reasons.push('追加粗利が提案額以下')
+  if(!current && !reasons.length)reasons.push('集客の許可と独立審査を再確認')
   return {
     bookedJpy:result.bookedJpy,grossProfitJpy:result.grossProfitJpy,
     referralJpy:fees,acquisitionJpy:acquisition,contributionJpy:contribution,

@@ -75,6 +75,8 @@ export type EditorialGuide = Readonly<ProductKey & {
 
 export type Opportunity = Readonly<{
   ref: LeadRef; ownerId: string; reviewerId: string; evidenceVersion: number
+  // Monotonic revision maintained on every assignment, grant and rights change.
+  authorizationRevision:number
   evidence: Evidence; identity: ReturnType<typeof discover>; segment: Segment
   signal: Trigger; ratings: Ratings; approvedUse: boolean; doNotContact: boolean
   brandVersion: string; rightsCleared: boolean; active: boolean; guide:EditorialGuide; campaignApproved:boolean
@@ -98,7 +100,8 @@ export async function requireConsent(event: LeadEvent, record: Opportunity, scop
   requireAssignment(event,record,scope,review)
   const {ref,evidence:data,evidenceVersion} = record
   if (!Number.isFinite(now) || !Number.isFinite(Date.parse(event.occurredAt)) || Date.parse(event.occurredAt)>now ||
-      !Number.isSafeInteger(evidenceVersion) || evidenceVersion<1)
+      !Number.isSafeInteger(evidenceVersion) || evidenceVersion<1 ||
+      !Number.isSafeInteger(record.authorizationRevision) || record.authorizationRevision<1)
     throw Error('記録日時と利用条件の版を確認してください')
   validateInput({leadId:ref.leadId,clientId:ref.clientId,actorId:scope.actorId,
     revision:evidenceVersion,leadVersion:ref.version,data},dateInJapan(new Date(now)))

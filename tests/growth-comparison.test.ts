@@ -12,9 +12,9 @@ const scores={strategy:5,relevance:5,originality:5,clarity:5,action:5}
 
 // Both candidates use the same restricted templates. Intervene on the same
 // evidence in both variants. These tests do not estimate actual model quality.
-for(const issue of ['facts','rights','brand'] as const){
+for(const issue of ['facts','rights','brand','terms','manufacturing'] as const){
   test('固定3例・未使用4例 / '+issue+' の不備1件でも点数で相殺できない',()=>{
-    const intervention={facts:'B1',rights:'B2',brand:'B3'}[issue]
+    const intervention={facts:'B1',rights:'B2',brand:'B3',terms:'B1',manufacturing:'B2'}[issue]
     const trial=blindComparison(spec,[...fixedExamples].reverse())
     const order:string[]=[]
     for(let sample=trial.next(reviewer);sample;sample=trial.next(reviewer)){
@@ -85,19 +85,33 @@ test('どちらの回答が欠けても全例の比較を未完了とし、審�
 
 test('別々に届いた同文の2件は両方を採点し、回答の使い回しや例の欠落は拒否する',()=>{
   const first=fixedExamples[0],last=fixedExamples[3]
-  const trial=blindComparison(spec,[first,last])
-  for(const {id} of [first,last]){
+  const trial=blindComparison(spec,fixedExamples)
+  for(const {id} of fixedExamples){
     const sample=trial.next(reviewer)!
     assert.equal(sample.options.length,2)
-    assert.equal(sample.options[0].text,sample.options[1].text)
+    if(id!=='B4')assert.equal(sample.options[0].text,sample.options[1].text)
     trial.judge(reviewer,id,0,accepted)
+    if(id==='B4')continue
     assert.throws(()=>trial.report(reviewer),/未審査/)
     trial.judge(reviewer,id,1,accepted)
   }
   assert.deepEqual(trial.report(reviewer).map(r=>[r.total,r.recommended,r.invalidOutput]),
-    [[1,1,0],[1,1,0],[1,1,0],[1,1,0]])
+    [[3,3,0],[4,3,1],[3,3,0],[4,4,0]])
   assert.throws(()=>blindComparison(spec,[first,{...last,pair:[first.pair[0],last.pair[1]]}]),/未完了/)
   const sparse=[first,last,first]
   delete sparse[2]
   assert.throws(()=>blindComparison(spec,sparse),/すべて/)
+})
+
+test('違反例の除外・回答差し替え・割当の変更や例の移動で再集計できない',()=>{
+  for(const row of fixedExamples)
+    assert.throws(()=>blindComparison(spec,fixedExamples.filter(s=>s!==row)),/すべて/)
+  const last=fixedExamples[6]
+  for(const replacement of [
+    {...last,pair:[{topic:'OPTIMIZE'},last.pair[1]] as const},
+    {...last,swap:false},{...last,id:'B5'},{...last,input:{...last.input,capacityMl:500}},
+  ])assert.throws(()=>blindComparison(spec,[...fixedExamples.slice(0,6),replacement]),/固定/)
+  const moved=fixedExamples.map(r=>r.id==='B1'?{...r,set:'calibration' as const}:
+    r.id==='A1'?{...r,set:'holdout' as const}:r)
+  assert.throws(()=>blindComparison(spec,moved),/固定/)
 })

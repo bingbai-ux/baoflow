@@ -20,18 +20,38 @@ type Attribution = Pick<LinkedDeal,'deal_id'|'term_revision'|'agreed'|'archived'
 // a substituted partner, repeat-order clause or cancellation rule.
 type VerifiedShare = Readonly<Pick<Allocation,'partnerId'|'actorId'|'contractId'|'eligibleJpy'> &
   {term:Readonly<Term>; confirmationId:string}>
-type ReferralReview = Readonly<{evidenceId:string; lead:LeadRef; ref:OrderRef} &
+export type ReferralReview = Readonly<{evidenceId:string; lead:LeadRef; ref:OrderRef} &
   ({kind:'none'}|{kind:'allocated'; wonOn:string; first:boolean; returnedNetJpy:number; freightNetJpy:number
     entries:readonly VerifiedShare[]})>
+
+// A server-side reader attached to the result, never a field accepted from a
+// client. Capture the original once, and read the current approval separately
+// on every projection. Retired evidence IDs cannot be reinstated.
+export class ReferralAuthority {
+  readonly #original:string
+  readonly #current:()=>ReferralReview|null
+  #retired=false
+  constructor(original:ReferralReview,current:()=>ReferralReview|null){
+    this.#original=stableRecord(original)
+    this.#current=current
+    Object.freeze(this)
+  }
+  confirms(review:ReferralReview|undefined){
+    if(this.#retired)return false
+    if(stableRecord(this.#current())!==this.#original)this.#retired=true
+    return !this.#retired && !!review && stableRecord(review)===this.#original
+  }
+}
 export type Outcome = Readonly<{
-  link:Readonly<Attribution>; referralReview?:ReferralReview
+  link:Readonly<Attribution>; referralReview?:ReferralReview; referralAuthority?:ReferralAuthority
   lead:LeadRef; ref:OrderRef; order:ApprovedOrder; wonOn:string; first:boolean
   state:'open'|'recognized'|'cancelled'; bookedJpy:number|null; costJpy:number|null
   returnedNetJpy:number; freightNetJpy:number; allocations:readonly Allocation[]
 }>
 
-function referralStatus({ref,lead,link,allocations,referralReview:review,wonOn,first,state,returnedNetJpy,freightNetJpy}:Outcome){
-  if(!review||!canonicalId(review.evidenceId)||
+function referralStatus({ref,lead,link,allocations,referralReview:review,referralAuthority,wonOn,first,state,returnedNetJpy,freightNetJpy}:Outcome){
+  if(!(referralAuthority instanceof ReferralAuthority)||!referralAuthority.confirms(review)||
+      !review||!canonicalId(review.evidenceId)||
       !(['clientId','dealId','agreementId','seq'] as const).every(k=>review.ref?.[k]===ref[k])||
       !(['clientId','leadId','contactId','version'] as const).every(k=>review.lead?.[k]===lead[k]))return 'unresolved'
   if(review.kind==='none' && !('entries' in review) && !allocations.length && link.term_revision===null && link.referral_check===null)
@@ -74,13 +94,16 @@ function allocationState(entry:Allocation, cancelled:boolean) {
     ? (yen(recordedJpy)!==whole || cancelled ? 'adjust' : 'paid')
     : cancelled ? 'cancelled' : whole===null ? 'review'
     : entry.scheduleId ? 'scheduled' : entry.confirmationId ? 'confirmed':'estimated'
-  return {state,amount,whole,recordedJpy,partnerId:entry.partnerId,actorId:entry.actorId,contractId:entry.contractId,
-    active:entry.active,revision:term.revision} as const
+  const identity={recordedJpy,partnerId:entry.partnerId,actorId:entry.actorId,contractId:entry.contractId,
+    active:entry.active,revision:term.revision}
+  if(entry.active!==true)
+    return {...identity,state:recordedJpy===undefined?'review':'adjust',amount:'要確認',whole:null} as const
+  return {...identity,state,amount,whole} as const
 }
 
 /** A single current projection over authoritative evidence. Never append a new
  * commission on a retry, count GMV as revenue, or treat missing cost as zero. */
-export function projectOutcome(lead:LeadRef, facts:Outcome) {
+function calculateOutcome(lead:LeadRef, facts:Outcome) {
   const {link,ref,order,state,bookedJpy,costJpy}=facts
   if (!link || ![lead.clientId,lead.leadId,lead.contactId,ref.dealId,ref.agreementId].every(id=>canonicalId(id)) ||
       !Number.isSafeInteger(lead.version) || lead.version<1 || link.lead_id!==lead.leadId || link.lead_version!==lead.version ||
@@ -128,11 +151,22 @@ export function projectOutcome(lead:LeadRef, facts:Outcome) {
     activeNetJpy:state==='cancelled'?0:remaining,bookedJpy,grossProfitJpy,shares:status==='allocated'?shares:[]}
 }
 
+// A copied report is not permission to disclose a fee. Retain only a private
+// reader on live staff projections, and recheck the source on each disclosure.
+const partnerReaders=new WeakMap<object,()=>ReturnType<typeof calculateOutcome>>()
+export function projectOutcome(lead:LeadRef,facts:Outcome){
+  const result=calculateOutcome(lead,facts)
+  if(result.referralStatus==='allocated')partnerReaders.set(result,()=>calculateOutcome(lead,facts))
+  return result
+}
+
 // In an eventual adapter the server supplies both current assignment and scope.
 // Only a partner's own approved projection may leave that boundary.
 export function partnerShare(scope:PartnerScope, result:ReturnType<typeof projectOutcome>) {
   if(scope.role!=='partner'||result.referralStatus!=='allocated')return null
-  const match=result.shares.find(row=>row.active===true && row.partnerId===scope.partnerId &&
+  const current=partnerReaders.get(result)?.()
+  if(!current||stableRecord(current)!==stableRecord(result))return null
+  const match=current.shares.find(row=>row.active===true && row.partnerId===scope.partnerId &&
     row.actorId===scope.actorId && row.contractId===scope.contractId)
   if(!match)return null
   return {revision:match.revision,state:match.state,amount:match.amount,recordedJpy:match.recordedJpy}

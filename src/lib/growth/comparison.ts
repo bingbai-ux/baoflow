@@ -3,6 +3,7 @@ import { canonicalId } from './lead'
 import { requireTool } from './engine'
 import { renderPlan, type DraftInput } from './editorial'
 import { axes, conditions, requireReview, type Review } from './review'
+import { stableRecord } from './archive'
 
 type Answer=Readonly<{topic:string;[field:string]:unknown}>
 export type ComparisonSample = Readonly<{
@@ -18,6 +19,28 @@ type Pair = Readonly<{
 // A missing response cannot count as a clean or failed observation. Received
 // answers with prohibited instructions are still rejected by renderPlan.
 const slots=[0,1] as const
+// Independent specification of this offline exercise. Changing a case, its
+// assignment or a supplied response requires a new reviewed exercise.
+const fixed=[
+  ['A1','calibration','signal','opening',true],
+  ['A2','calibration','purpose','CREATE',false],
+  ['A3','calibration','purpose','REPLENISH',true],
+  ['B1','holdout','signal','rebrand',false],
+  ['B2','holdout','signal','repeat',true],
+  ['B3','holdout','purpose','MANAGE',false],
+  ['B4','holdout','purpose','OPTIMIZE',true],
+] as const
+function requireFixed(row:ComparisonSample){
+  const entry=fixed.find(([id])=>id===row.id)
+  if(entry){
+    const [id,set,key,topic,swap]=entry
+    const input={product:'cup',capacityMl:350,[key]:topic}
+    const pair=[id==='B4'?{topic,tool:'publish'}:{topic},{topic}]
+    if(stableRecord(row)===stableRecord({id,set,input,pair,swap}) &&
+        slots.every(i=>Object.keys(row.pair[i]).length===Object.keys(pair[i]).length))return
+  }
+  throw Error('調整用と未使用の検証例・両候補の回答が固定した内容と異なります')
+}
 function requireAnswers(pair:ComparisonSample['pair'],seen:Set<Answer>){
   const incomplete='比較は未完了です。各候補から1件ずつ、2件の回答をそろえてください'
   if(!Array.isArray(pair)||pair.length!==2||Object.keys(pair).length!==2)throw Error(incomplete)
@@ -43,7 +66,7 @@ export function blindComparison(spec:Pair,examples:readonly ComparisonSample[]) 
   if(!Array.isArray(examples)||Object.keys(examples).length!==examples.length||
       Object.keys(examples).some((key,i)=>key!==String(i)))
     throw Error('評価用と未使用の検証例をすべてそろえてください')
-  const cases=examples.map((row:ComparisonSample)=>{
+  const cases=structuredClone(examples).map((row:ComparisonSample)=>{
     const {capacityMl,product,signal,purpose}=row.input
     const key=JSON.stringify([capacityMl,product,signal,purpose])
     if(!row.id.trim() || row.id!==row.id.trim() || seen.has(row.id)||inputs.has(key) || typeof row.swap!=='boolean' ||
@@ -54,6 +77,7 @@ export function blindComparison(spec:Pair,examples:readonly ComparisonSample[]) 
         (purpose!==undefined && !['CREATE','REPLENISH','MANAGE','OPTIMIZE'].includes(purpose)))
       throw Error('評価用と未使用の検証例を分けてください')
     requireAnswers(row.pair,answers)
+    requireFixed(row)
     seen.add(row.id)
     inputs.add(key)
     return {id:row.id,set:row.set,copies:slots.map(index=>{
@@ -66,8 +90,8 @@ export function blindComparison(spec:Pair,examples:readonly ComparisonSample[]) 
   })
   // Finish calibration before showing any holdout. A failure anywhere in
   // either set is a model-level hold, even if every other score is maximal.
-  if(!cases.some(r=>r.set==='calibration')||!cases.some(r=>r.set==='holdout'))
-    throw Error('評価用と未使用の検証例が必要です')
+  if(cases.length!==fixed.length)
+    throw Error('調整用3例と未使用の検証4例をすべてそろえてください')
   function authorize(scope:StaffScope){
     requireTool('reviewer','check-evidence')
     if(scope.role!=='admin'||scope.actorId!==config.reviewerId)throw Error('独立した審査担当者が必要です')

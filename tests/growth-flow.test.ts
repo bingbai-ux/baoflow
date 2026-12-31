@@ -4,7 +4,7 @@ import { assess, discover, pilotWeights, type Opportunity } from '../src/lib/gro
 import { jobFor, type DraftInput } from '../src/lib/growth/sales'
 import { projectOutcome, partnerShare } from '../src/lib/growth/outcome'
 import { lead, sales } from './fixtures/standard-cup'
-import { accepted, account, event, example, exercise, facts, id, mockPlanner, pilot, reviewer } from './fixtures/growth'
+import { accepted, account, event, example, exercise, facts, id, mockPlanner, pilot, referralRecord, reviewer } from './fixtures/growth'
 
 test('one existing CRM account → independent review → opportunity → exact order and two attributions',async()=>{
   const {source,engine,flow}=exercise()
@@ -172,16 +172,16 @@ test('returns change the unique projection, a paid cancellation requires reconci
   const scheduled={...a,scheduleId:id(45)},paid={...scheduled,receiptId:id(46),recordedJpy:60}
   assert.equal(facts.referralReview?.kind,'allocated')
   const original=facts.referralReview
-  const checked=(eligibleJpy:number,returnedNetJpy=0)=>({...original,returnedNetJpy,
+  const checked=(eligibleJpy:number,returnedNetJpy=0)=>referralRecord({...original,evidenceId:id(eligibleJpy),returnedNetJpy,
     entries:[{...original.entries[0],eligibleJpy}]})
-  const single={...facts,referralReview:checked(1500)}
+  const single={...facts,...checked(1500)}
   const share=(row:typeof a)=>projectOutcome(lead,{...single,allocations:[row]}).shares[0]
   assert.equal(share({...a,confirmationId:undefined}),undefined)
   assert.equal(share(scheduled).state,'scheduled')
   assert.equal(share(paid).state,'paid')
-  const rounded=projectOutcome(lead,{...facts,referralReview:checked(1499),allocations:[{...a,eligibleJpy:1499}]})
+  const rounded=projectOutcome(lead,{...facts,...checked(1499),allocations:[{...a,eligibleJpy:1499}]})
   assert.equal(rounded.shares[0].state,'review')
-  const partial=projectOutcome(lead,{...facts,referralReview:checked(1000,500),returnedNetJpy:500,bookedJpy:2033,
+  const partial=projectOutcome(lead,{...facts,...checked(1000,500),returnedNetJpy:500,bookedJpy:2033,
     allocations:[{...paid,eligibleJpy:1000}]})
   assert.equal(partial.shares[0].state,'adjust')
   assert.equal(partial.shares[0].amount,'40円')

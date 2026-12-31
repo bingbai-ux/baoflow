@@ -28,12 +28,16 @@ export async function setupArchive(db:ExerciseDB,policy:PilotPolicy) {
       policy jsonb not null, stopped boolean not null default false);
     create table test_growth.drafts(
       request uuid primary key, job bigint unique not null references bao_jobs.work(id), attempt integer not null,
-      binding text not null, client uuid not null, contact text not null,
+      binding text not null, client uuid not null, contact text not null, source_hash text not null, assignment text not null,
       previous uuid unique references test_growth.drafts(request),
       state text not null check(state in ('reserved','received','hold')),
       units integer not null check(units>=0), draft jsonb, assessment jsonb, draft_hash text not null, assessment_hash text,
       check((draft is not null)=(state='received')), check(assessment is null or draft is not null)
     );
+    create table test_growth.verdicts(
+      request uuid primary key references test_growth.drafts(request), original jsonb not null
+    );
+    create table test_growth.withdrawals(request uuid primary key references test_growth.drafts(request));
     create unique index first_client on test_growth.drafts(client) where previous is null;
     create unique index first_contact on test_growth.drafts(contact) where previous is null;
     revoke all on all tables in schema test_growth from public;`)
@@ -47,14 +51,15 @@ function key(b:Binding){
 
 // Bind the amount used by the budget calculation to the same reservation
 // and result. A changed amount, even for another job, must stop the exercise.
-type Charge={request:string;attempt:number;binding:string;client:string;contact:string;previous:string|null;units:number;draft:unknown}
+type Charge={request:string;attempt:number;binding:string;client:string;contact:string;previous:string|null
+  source_hash:string;assignment:string;units:number;draft:unknown}
 function seal(entry:Charge){
   return digest(stableRecord([entry.request,entry.attempt,entry.binding,entry.client,entry.contact,entry.previous,
-    entry.units,entry.draft]))
+    entry.source_hash,entry.assignment,entry.units,entry.draft]))
 }
 function recorded(e:Reservation,units:number,draft:unknown){
   return seal({request:e.job.request_id,attempt:e.attempt,binding:key(e),client:e.clientId,contact:e.contactTag,
-    previous:e.previous,units,draft})
+    source_hash:digest(e.stamp),assignment:e.assignment,previous:e.prior?.requestId??null,units,draft})
 }
 async function lock(tx:Transaction,b:Binding){
   if(![b.job.owner_id,b.reviewerId,b.job.source_id,b.job.request_id].every(canonicalId) ||
@@ -63,7 +68,7 @@ async function lock(tx:Transaction,b:Binding){
     and current_setting('transaction_isolation')='read committed' for update`,[b.policy])
   if(limits.rows.length!==1 || b.policy.disabled!==false)throw Error('実行停止中または設定版が異なります')
   const charges=await tx.query<Charge&{draft_hash:string}>(`select
-    request,attempt,binding,client,contact,previous,units,draft,draft_hash from test_growth.drafts for update`)
+    request,attempt,binding,client,contact,previous,source_hash,assignment,units,draft,draft_hash from test_growth.drafts for update`)
   if(charges.rows.some(row=>seal(row)!==row.draft_hash))
     throw Error('原稿または利用量が異なる受付です。再実行せず照合してください')
   const expired=await tx.query(`select 1 from test_growth.drafts d join bao_jobs.work w on d.job=w.id
@@ -73,22 +78,52 @@ async function lock(tx:Transaction,b:Binding){
 async function current(tx:Transaction,b:Binding) {
   const {request_id}=b.job
   const result=await tx.query<Saved & {binding:string;state:string;valid:boolean;assessment_hash:string|null;prior_hash:string|null}>(`
-    select d.binding,d.state,d.attempt,d.draft,d.assessment,p.assessment as prior,
+    select d.binding,d.state,d.attempt,d.draft,d.assessment,d.previous,p.assessment as prior,
       d.assessment_hash,p.assessment_hash as prior_hash,
-      (w.attempts=d.attempt and w.result_id=d.request and w.status='done' and w.request_id=d.request) as valid
+      (w.attempts=d.attempt and w.result_id=d.request and w.status='done' and w.request_id=d.request
+       and w.owner_id=$2 and w.source_id=$3 and w.revision=$4 and w.kind='draft'
+       and d.assessment is not distinct from v.original and p.assessment is not distinct from pv.original
+       and not exists(select 1 from test_growth.withdrawals where request in (d.request,d.previous))
+       and (d.previous is null or (p.state='received' and p.previous is null and p.assessment->>'decision'='revise'
+         and p.assessment->>'requestId'=p.request::text and p.assessment->>'reviewerId'=$5
+         and pw.attempts=p.attempt and pw.result_id=p.request and pw.request_id=p.request and pw.status='done'
+         and pw.owner_id=w.owner_id and pw.source_id=w.source_id and pw.revision<w.revision and pw.kind='draft'))) as valid
     from test_growth.drafts d left join test_growth.drafts p on d.previous=p.request
-    join bao_jobs.work w on d.job=w.id where d.request=$1`,[request_id])
+    left join test_growth.verdicts v on d.request=v.request
+    left join test_growth.verdicts pv on p.request=pv.request
+    left join bao_jobs.work pw on p.job=pw.id
+    join bao_jobs.work w on d.job=w.id where d.request=$1`,[request_id,b.job.owner_id,b.job.source_id,b.job.revision,b.reviewerId])
   const row=result.rows[0]
   if(!row)return null
   if(row.binding!==key(b) || row.state!=='received' || !row.valid ||
      row.assessment_hash!==(row.assessment?digest(stableRecord(row.assessment)):null) ||
      row.prior_hash!==(row.prior?digest(stableRecord(row.prior)):null))
     throw Error('結果不明・停止中または異なる受付です。再実行せず照合してください')
-  return {attempt:row.attempt,draft:row.draft,assessment:row.assessment,prior:row.prior}
+  return {attempt:row.attempt,draft:row.draft,assessment:row.assessment,previous:row.previous,prior:row.prior}
 }
 
 export function archiveFor(db:ExerciseDB):GrowthArchive {
   return {
+    async observe(job,assignment,stamp){
+      // Commit a withdrawal even when the caller must return an error. A
+      // different actor, purpose or request cannot revoke another record.
+      const changed=await db.transaction(async tx=>{
+        await tx.query('select singleton from test_growth.limits for update')
+        const found=await tx.query<{source_hash:string;withdrawn:boolean}>(`select d.source_hash,
+          exists(select 1 from test_growth.withdrawals where request=d.request) as withdrawn
+          from test_growth.drafts d join bao_jobs.work w on w.id=d.job
+          where d.request=$1 and w.request_id=d.request and w.owner_id=$2 and w.source_id=$3
+          and w.revision=$4 and w.kind='draft' and d.assignment=$5`,
+          [job.request_id,job.owner_id,job.source_id,job.revision,assignment])
+        const row=found.rows[0]
+        // current() also checks existing withdrawals after the integrity check.
+        if(!row||row.withdrawn)return false
+        if(stamp!==null && row.source_hash===digest(stamp))return false
+        await tx.query('insert into test_growth.withdrawals(request) values($1) on conflict do nothing',[job.request_id])
+        return true
+      })
+      if(changed && stamp!==null)throw Error('受付後に内容が変わりました。再審査まで保留です')
+    },
     read:b=>db.transaction(async tx=>{
       await lock(tx,b)
       return current(tx,b)
@@ -100,13 +135,18 @@ export function archiveFor(db:ExerciseDB):GrowthArchive {
         and request_id=$2 and source_id=$3 and revision=$4 and status='running' and attempts=$5
         and lease_until>clock_timestamp() for update`,[j.owner_id,j.request_id,j.source_id,j.revision,e.attempt])
       if(result.rows.length!==1 || j.kind!=='draft')throw Error('処理期限と担当を確認してください')
-      if(e.previous!==null){
+      const previous=e.prior?.requestId??null
+      if(e.prior){
         const prior=await tx.query(`select d.request from test_growth.drafts d join bao_jobs.work w on d.job=w.id
+          join test_growth.verdicts v on d.request=v.request
           where d.request=$1 and d.client=$2 and d.contact=$3 and d.previous is null and d.state='received'
           and d.assessment->>'decision'='revise' and d.assessment->>'reviewerId'=$4
           and d.draft->>'assignment'=$5 and w.owner_id=$6 and w.source_id=$7 and w.revision<$8
-          and w.status='done' and w.result_id=$1`,
-          [e.previous,e.clientId,e.contactTag,e.reviewerId,e.assignment,j.owner_id,j.source_id,j.revision])
+          and w.status='done' and w.result_id=$1 and w.request_id=$1 and w.kind='draft' and w.attempts=d.attempt
+          and d.assessment=v.original and v.original=$9 and d.assessment_hash=$10
+          and not exists(select 1 from test_growth.withdrawals where request=d.request)`,
+          [previous,e.clientId,e.contactTag,e.reviewerId,e.assignment,j.owner_id,j.source_id,j.revision,
+            e.prior,digest(stableRecord(e.prior))])
         if(prior.rows.length!==1)throw Error('修正前の審査結果が異なります')
       }
       const limit=await tx.query(`select 1 from test_growth.drafts having count(*)<$1
@@ -114,9 +154,10 @@ export function archiveFor(db:ExerciseDB):GrowthArchive {
         [e.policy.maxCalls,e.policy.unitsPerCall,e.policy.maxUnits])
       if(!limit.rows.length)throw Error('保留中の処理、回数または利用枠の上限です')
       const reserved=recorded(e,e.policy.unitsPerCall,null)
-      await tx.query(`insert into test_growth.drafts(request,job,attempt,binding,client,contact,previous,state,units,draft_hash)
-        values($1,$2,$3,$4,$5,$6,$7,'reserved',$8,$9)`,
-        [j.request_id,result.rows[0].id,e.attempt,key(e),e.clientId,e.contactTag,e.previous,e.policy.unitsPerCall,reserved])
+      await tx.query(`insert into test_growth.drafts(request,job,attempt,binding,client,contact,previous,state,units,draft_hash,source_hash,assignment)
+        values($1,$2,$3,$4,$5,$6,$7,'reserved',$8,$9,$10,$11)`,
+        [j.request_id,result.rows[0].id,e.attempt,key(e),e.clientId,e.contactTag,previous,e.policy.unitsPerCall,reserved,
+          digest(e.stamp),e.assignment])
     }),
     finish:(e,draft,used)=>db.transaction(async tx=>{
       await lock(tx,e)
@@ -147,6 +188,7 @@ export function archiveFor(db:ExerciseDB):GrowthArchive {
       const row=await current(tx,b)
       if(!row || row.assessment || b.reviewerId!==result.reviewerId || b.job.request_id!==result.requestId ||
          b.job.owner_id===result.reviewerId)throw Error('審査済みまたは審査担当・受付が違います')
+      await tx.query('insert into test_growth.verdicts(request,original) values($1,$2)',[result.requestId,result])
       await tx.query('update test_growth.drafts set assessment=$1,assessment_hash=$3 where request=$2',
         [result,result.requestId,digest(stableRecord(result))])
     }),
