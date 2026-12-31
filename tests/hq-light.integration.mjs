@@ -59,7 +59,7 @@ function readMark(canvas,points){
 }
 
 test('original D1 mock | front, angled view, bottom, light and shade, unprinted comparison and local mark',async t=>{
-  const open=await offlineReview(t,{allowGenerated:true})
+  const open=await offlineReview(t)
   for(const width of [320,1280]){
     const {page,phone,url,close}=await open(width)
     try{
@@ -93,28 +93,30 @@ test('original D1 mock | front, angled view, bottom, light and shade, unprinted 
         assert.ok(night.mean<day.mean*.97,'lighting should affect the canvas: '+material)
         assert.notEqual(day.hash,night.hash)
         assert.ok(await fit())
-        if(material==='matte'||material==='gold'){
-          await click('右に回す')
-          await click('右に回す')
-          const oblique=await summary()
-          assert.equal(await canvas.getAttribute('aria-valuenow'),'60')
-          assert.notEqual(oblique.hash,night.hash)
-          await light.selectOption('day')
-          const side=await summary()
-          assert.equal(side.count,oblique.count)
-          assert.notEqual(side.hash,oblique.hash)
-          await click('底面')
-          const base=await summary()
-          await light.selectOption('evening')
-          const darkBase=await summary()
-          assert.notEqual(base.hash,darkBase.hash)
-          assert.ok(darkBase.mean<base.mean)
-          await click('寸法')
-          assert.equal(await light.isDisabled(),true)
-          await page.getByText('90 mm',{exact:true}).first().waitFor()
-          await click('正面')
-          assert.deepEqual(await summary(),night)
-        }
+        await click('右に回す')
+        await click('右に回す')
+        const oblique=await summary()
+        assert.equal(await canvas.getAttribute('aria-valuenow'),'60')
+        assert.notEqual(oblique.hash,night.hash)
+        await light.selectOption('day')
+        const side=await summary()
+        assert.equal(await canvas.getAttribute('aria-valuenow'),'60')
+        assert.equal(await finish.inputValue(),material)
+        assert.equal(side.count,oblique.count)
+        assert.notEqual(side.hash,oblique.hash)
+        await click('底面')
+        const base=await summary()
+        await light.selectOption('evening')
+        const darkBase=await summary()
+        assert.equal(darkBase.count,base.count)
+        assert.equal(await finish.inputValue(),material)
+        assert.notEqual(base.hash,darkBase.hash)
+        assert.ok(darkBase.mean<base.mean)
+        await click('寸法')
+        assert.equal(await light.isDisabled(),true)
+        await page.getByText('90 mm',{exact:true}).first().waitFor()
+        await click('正面')
+        assert.deepEqual(await summary(),night)
         await light.selectOption('day')
         assert.deepEqual(await summary(),day)
         readings.push([material,day,night])
@@ -177,13 +179,13 @@ test('original D1 mock | front, angled view, bottom, light and shade, unprinted 
       assert.equal(await blank.count(),0)
       await page.getByText(/形状イメージ.*2D/).waitFor()
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),true)
-      t.diagnostic(JSON.stringify({width,reading:readings.map(([name,d,n])=>[name,Math.round(d.mean),Math.round(n.mean)]),mark:'24/24 per light'}))
+      t.diagnostic(JSON.stringify({width,views:['front','60deg','bottom'],lights:['day','evening'],reading:readings.map(([name,d,n])=>[name,Math.round(d.mean),Math.round(n.mean)]),mark:'24/24 per light'}))
     }finally{await close()}
   }
 })
 
 test('constrained Chrome CPU and lost drawing surface | keep the labelled dimensions and a quote only',async t=>{
-  const open=await offlineReview(t,{allowGenerated:true})
+  const open=await offlineReview(t)
   const {page,phone,url,close}=await open(390)
   try{
     const cdp=await page.context().newCDPSession(page)

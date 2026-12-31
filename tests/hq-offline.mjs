@@ -1,6 +1,7 @@
 // One file, no server. The review suites exercise exactly the same bytes.
 // Any page error, extra window or attempted external request fails the exercise.
 import assert from 'node:assert/strict'
+import {createHash} from 'node:crypto'
 import {mkdtemp,readFile,realpath,rm,writeFile} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
@@ -10,19 +11,22 @@ import preview from './previews/preview.ts'
 
 export async function offlineReview(t,{allowGenerated=false}={}){
   const {BAO_HQ_PREVIEW_HTML:file,BAO_TEST_STACK:stack}=process.env
-  if(!allowGenerated)assert.ok(file&&stack==='isolated','Supply the pinned HTML in an isolated review snapshot')
+  if(file||!allowGenerated)assert.ok(file&&stack==='isolated','Supply the pinned HTML in an isolated review snapshot')
   const html=await preview.previewHtml('handoff')
   let path
   if(file){
     assert.ok(file.endsWith('.html'))
     path=await realpath(file)
-    assert.ok(await readFile(path,'utf8')===html,'Supplied file differs from the pinned mock')
   }else{
     const dir=await mkdtemp(join(tmpdir(),'bao-offline-'))
     t.after(()=>rm(dir,{recursive:true,force:true}))
     path=join(dir,'demo.html')
     await writeFile(path,html,{flag:'wx'})
   }
+  const bytes=await readFile(path)
+  assert.ok(bytes.equals(Buffer.from(html)),'Supplied file differs from the pinned mock')
+  t.diagnostic(JSON.stringify({source:file?'specified':'generated',isolated:stack==='isolated',
+    bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')}))
   const url=pathToFileURL(path).href
   const browser=await chromium.launch({channel:'chrome',headless:true,args:[
     '--disable-background-networking','--disable-component-update','--host-resolver-rules=MAP * ~NOTFOUND',
