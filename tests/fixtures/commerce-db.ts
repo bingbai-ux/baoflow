@@ -22,8 +22,9 @@ export async function prepareCase(db: PGlite) {
 }
 
 export function caseReceiver(db: PGlite, {
-  scope = buyer, catalog = () => sampleChoices, failBeforeCommit = false,
-}: { scope?: ClientScope; catalog?: () => readonly Shop[]; failBeforeCommit?: boolean } = {}) {
+  scope = buyer, catalog = () => sampleChoices, failBeforeCommit = false, readFactoryOffer,
+}: { scope?: ClientScope; catalog?: () => readonly Shop[]; failBeforeCommit?: boolean
+  readFactoryOffer?: DraftContext['readFactoryOffer'] } = {}) {
   return draftReceiver(operation => db.transaction(async tx => {
     const find = async (where: string, values: string[]) =>
       (await tx.query<{draft: ReceiptRef}>('select draft from exercise_review where ' + where, values)).rows[0]?.draft ?? null
@@ -33,7 +34,7 @@ export function caseReceiver(db: PGlite, {
           select d.id, d.client_id, d.simple_status, d.archived_at, a.actor_id
           from exercise_access a join deals d on d.id=a.deal_id and d.client_id=a.client_id
           where a.actor_id=$1 and a.client_id=$2 for update of a,d`, [scope.actorId, scope.clientId])).rows[0]
-        return row && { scope, deal:row, choices:catalog(),
+        return row && { scope, deal:row, choices:catalog(), readFactoryOffer,
           assignment:{actorId:row.actor_id, clientId:row.client_id, dealId:row.id} }
       },
       byRequest: id => find('request_id=$1', [id]),

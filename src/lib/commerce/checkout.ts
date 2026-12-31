@@ -1,6 +1,7 @@
 import { reviewTier, sameProduct, type CatalogOffer, type DesignRef, type PriceBook } from '../contracts/catalog'
 import { taxOnSubtotal, type CheckoutIntent, type Delivery, type LineSelection } from '../contracts/operations'
 import type { ClientScope } from '../contracts/work'
+import { artworkId as referenceId } from '../process/artwork'
 import { validQuantity, validTax } from '../process/offer-format'
 import {
   amount, cartonTotals, coverage, deliveryEstimate, quantityFor, sum, usageRate,
@@ -15,7 +16,7 @@ export type Financing = Readonly<{
 }>
 // Older exercise books quote individual quantities only. An explicit minimum
 // belongs to this price revision and cannot be entered by the customer.
-type ShopPrice = PriceBook & Readonly<{ minimumUnits?: number | null }>
+type ShopPrice = PriceBook & Readonly<{ minimumUnits?: number | null; factoryReviewId?: string }>
 export type Shop = Readonly<{
   scope: ClientScope; nowMs: number; offer: CatalogOffer & { readonly price: ShopPrice | null }; design: DesignRef | null
   addressId: string; rates: Rates; plans: readonly StoragePlan[]; financing: Financing | null
@@ -31,7 +32,11 @@ function standardTier(shop: Shop, quantity: number) {
   const row = reviewTier(shop.offer, shop.scope.clientId, quantity, shop.nowMs, 'exercise')
   if (row.state === 'review' && shop.deliveryPriceRevision !== shop.offer.price?.priceRevision)
     return quote('この商品価格に適用できる納品料金を確認してください')
-  const minimum = shop.offer.price?.minimumUnits
+  const price = shop.offer.price
+  const minimum = price?.minimumUnits
+  if (row.state === 'review' && price && 'factoryReviewId' in price &&
+      (typeof price.factoryReviewId !== 'string' || !referenceId.test(price.factoryReviewId) || !validQuantity(minimum)))
+    return quote('工場回答と最低数量を再確認してください')
   if (row.state === 'review' && minimum !== undefined && (!validQuantity(minimum) || quantity < minimum))
     return quote('この見積の最低数量を確認してください')
   return row
@@ -95,7 +100,8 @@ export function selectLine(shop: Shop, quantity: number, planId: string | null) 
     product.basis.reference, packing.basis.reference, price.basis.reference,
     packing.outerMm, packing.unitsPerCarton, packing.grossGrams, price.expiresAt,
     quoteId, unitJpy, netJpy, grossJpy, fees, rates.taxPercent,
-    ...(price.minimumUnits === undefined ? [] : [price.minimumUnits])])
+    ...(price.minimumUnits === undefined ? [] : [price.minimumUnits]),
+    ...(price.factoryReviewId === undefined ? [] : [price.factoryReviewId])])
   return { state: 'line', selection, stamp, unitJpy, netJpy, grossJpy, totals, fees, plan } as const
 }
 

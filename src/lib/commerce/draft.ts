@@ -2,7 +2,7 @@ import type { CheckoutIntent, LineSelection } from '../contracts/operations'
 import type { ClientScope } from '../contracts/work'
 import { validQuantity } from '../process/offer-format'
 import { isQuantityUnit } from '../process/package-spec'
-import { reselect, reviewCart, sameBuyer, selectionKey, type CartEntry, type Payment, type Shop } from './checkout'
+import { reselect, reviewCart, sameBuyer, selectionKey, stableStamp, type CartEntry, type Payment, type Shop } from './checkout'
 
 // Synthetic handoff only. None of these types confers rights to execute an order.
 export type DraftContext = Readonly<{
@@ -10,6 +10,7 @@ export type DraftContext = Readonly<{
   assignment: Readonly<{ actorId: string; clientId: string; dealId: string }>
   deal: Readonly<{ id: string; client_id: string; simple_status: string; archived_at: string | null }>
   choices: readonly Shop[]
+  readFactoryOffer?: (factoryReviewId: string) => Promise<Shop['offer'] | null>
 }>
 export type Confirmation = Readonly<{ payment: Payment; fingerprint: string }>
 export type DraftReceipt = Readonly<{ state: 'review'; requestId: string; dealId: string; fingerprint: string }>
@@ -62,10 +63,11 @@ export function assigned({ scope, assignment, deal }: DraftContext) {
 }
 
 const denied = { state: 'blocked', reason: '担当者と案件の情報を確認してください' } as const
+const factoryQuote = { state:'quote', reason:'工場回答と現在の見積条件を照合できません。再見積が必要です' } as const
 
 // Called within the recipient's transaction. The receiver reads the current session,
 // assignment, catalog, lender terms and time independently of the browser.
-export async function checkDraft(ctx: DraftContext, intent: CheckoutIntent, confirmation: Confirmation) {
+async function prepareDraft(ctx: DraftContext, intent: CheckoutIntent, confirmation: Confirmation) {
   const { scope, choices, deal } = ctx
   const root = choices[0]
   if (!assigned(ctx) || !root || !sameBuyer(scope, root.scope) ||
@@ -83,14 +85,57 @@ export async function checkDraft(ctx: DraftContext, intent: CheckoutIntent, conf
   const summary = reviewCart(root, entries, confirmation.payment, choices)
   if (summary.state === 'quote') return summary
   if (summary.reason) return { state: 'quote', reason: summary.reason } as const
+  // Freeze only the matched offers before yielding. A book shared by two
+  // selected designs must describe exactly the same goods and terms.
+  const expected = new Map<string,string>()
+  for (const {offer} of summary.sources) {
+    const id = offer.price?.factoryReviewId
+    if (id === undefined) continue
+    const value = stableStamp([offer])
+    if (expected.has(id) && expected.get(id) !== value) return factoryQuote
+    expected.set(id,value)
+  }
   const fingerprint = await reviewFingerprint(summary)
   if (fingerprint !== confirmation.fingerprint)
     return { state: 'quote', reason: '確認時の条件と異なります。再見積が必要です' } as const
-  return {
+  const draft = {
     state: 'checked', requestId: intent.requestId, dealId: deal.id, clientId: scope.clientId, actorId: scope.actorId,
     target: intent.dealId, lines: summary.selections, selectionKey: selectionKey(summary.selections),
     fingerprint, payment: confirmation.payment,
   } as const
+  return {state:'prepared',draft,summary,expected} as const
+}
+
+type Prepared = Extract<Awaited<ReturnType<typeof prepareDraft>>, { state:'prepared' }>
+
+// The identifier always comes from the recipient's catalog. Neither the
+// browser nor the stored draft can declare a supplier check successful.
+async function verifyFactory(ctx: DraftContext, {draft,summary,expected}: Prepared,
+  refresh?: () => Promise<DraftContext | null>) {
+  if (!expected.size) return draft
+  if (!ctx.readFactoryOffer) return factoryQuote
+  try {
+    for (const [id,value] of expected) {
+      const current = await ctx.readFactoryOffer(id)
+      if (current?.price?.factoryReviewId !== id || stableStamp([current]) !== value) return factoryQuote
+    }
+  } catch {
+    return factoryQuote
+  }
+  // Time and access may have changed while the independent read was pending.
+  const latest = refresh ? await refresh() : ctx
+  const root = latest?.choices[0]
+  if (!latest || !root || !assigned(latest) || latest.deal.id !== draft.dealId ||
+      latest.scope.clientId !== draft.clientId || latest.scope.actorId !== draft.actorId ||
+      !sameBuyer(latest.scope,root.scope)) return denied
+  if (!latest.readFactoryOffer) return factoryQuote
+  const final = reviewCart(root,summary.lines,draft.payment,latest.choices)
+  return final.state === 'summary' && !final.reason && final.stamp === summary.stamp ? draft : factoryQuote
+}
+
+export async function checkDraft(ctx: DraftContext, intent: CheckoutIntent, confirmation: Confirmation) {
+  const result = await prepareDraft(ctx,intent,confirmation)
+  return result.state === 'prepared' ? verifyFactory(ctx,result) : result
 }
 
 export type CheckedDraft = Extract<Awaited<ReturnType<typeof checkDraft>>, { state: 'checked' }>
@@ -114,19 +159,21 @@ export function draftReceiver(transact: Transact): DraftClient {
     accept: (intent, confirmation) => transact(async tx => {
       const context = await tx.current()
       if (!context) return denied
-      const next = await checkDraft(context, intent, confirmation)
-      if (next.state !== 'checked') return next
+      const prepared = await prepareDraft(context, intent, confirmation)
+      if (prepared.state !== 'prepared') return prepared
+      const next = prepared.draft
       const prior = await tx.byRequest(next.requestId)
       if (prior) {
         if (prior.requestId !== next.requestId || prior.clientId !== next.clientId || prior.actorId !== next.actorId ||
           prior.dealId !== next.dealId || prior.target !== next.target || prior.fingerprint !== next.fingerprint ||
           prior.selectionKey !== next.selectionKey) return denied
-        return receipt(prior)
-      }
-      if (await tx.bySelection(next.dealId, next.selectionKey))
+      } else if (await tx.bySelection(next.dealId, next.selectionKey))
         return { state:'blocked', reason:'この内容は確認済みです。案件の控えを確認してください' }
-      await tx.save(next)
-      return receipt(next)
+      const checked = await verifyFactory(context,prepared,() => tx.current())
+      if (checked.state !== 'checked') return checked
+      if (prior) return receipt(prior)
+      await tx.save(checked)
+      return receipt(checked)
     }),
     status: requestId => transact(async tx => {
       const context = await tx.current()
