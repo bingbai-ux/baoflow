@@ -133,8 +133,9 @@ function Studio({item,scope,onContinue,review,onStandard}:{item:Item;scope:Clien
       try { onContinue(design,{ink:inks[ink].label,edition:proof?.draft.edition??null,position}) }
       catch {
         setError('見積条件を引き継げませんでした。選択した内容を確認してください。')
-        return
       }
+      // The parent already owns the quote step. Return to this editor in one action.
+      return
     }
     setReady(true)
   }
