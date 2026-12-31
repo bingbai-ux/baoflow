@@ -39,9 +39,9 @@ try{
     assert.equal(git(['merge-base',sha,gate]),base,'A track now shares later commits with the integration branch')
     const scope=['--','.']
     for (const file of files(base,sha)){
-      // Commerce needs the exact exported tax rule on its standalone branch.
-      // HQ owns both copies. Do not let a different path, mode or byte through.
-      if (name==='commerce'&&file==='src/lib/contracts/operations.ts'){
+      // Standalone downstream reviews need the exact shared calculation.
+      // HQ owns this Git blob. Do not let a different path, mode or byte through.
+      if (['commerce','finance','growth','enterprise'].includes(name)&&file==='src/lib/contracts/operations.ts'){
         assert.equal(git(['diff','--name-only',gate,sha,'--',file]),'','Shared invoice check drift')
         scope.push(':(exclude)'+file)
         continue
