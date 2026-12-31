@@ -144,3 +144,59 @@ test('一致する仕訳があっても別に未解決の受付や使い回し�
   const conflict=mockAccounting(map.officeId,[first,{...revised.candidate,externalId:first.externalId}])
   assert.equal(accountingReview(actor,correction,map,conflict).state,'review')
 })
+
+function priorFor(row:Source){
+  const result=accountingReview(actor,row,map,noEntries)
+  assert.equal(result.state,'draft')
+  return {attempt:result.candidate,result:'unknown'} as const
+}
+
+const moved={...map,officeId:'office-2'}
+const blank=mockAccounting(moved.officeId,[])
+test('会計事業者を替えても同じ法人の同期不明・失敗・受付済みを再提案しない',()=>{
+  const {attempt}=priorFor(source)
+  for(const result of ['unknown','failed','accepted'] as const){
+    const prior=[{attempt,result}]
+    for(const row of [source,{...source,revision:2,originalId:'revised-proof'},
+      {...source,sourceId:'renumbered-storage'}]){
+      assert.equal(accountingReview(actor,row,moved,blank,prior).state,'review')
+    }
+    const old=mockAccounting(map.officeId,[{...attempt,externalId:'first'}])
+    assert.deepEqual(accountingReview(actor,source,map,old,prior),{state:'matched',externalId:'first'})
+    const replacement=accountingReview(actor,{...source,action:'correct',revision:2,replaces:'first'},map,old,prior)
+    assert.equal(replacement.state,'draft')
+  }
+})
+
+test('入出金の受付を付け替えても同じ法人の同じ明細は会計事業者を跨いで保留',()=>{
+  const cash:Source={...source,kind:'customer-receipt',bankReference:'statement-1',state:'reconciled'}
+  const prior=[priorFor(cash)]
+  const alias={...cash,sourceId:'alias',originalId:'other-proof'}
+  assert.equal(accountingReview(actor,alias,moved,blank,prior).state,'review')
+  assert.equal(accountingReview(actor,alias,map,noEntries,prior).state,'review')
+  assert.equal(accountingReview(actor,{...cash,bankReference:'changed'},moved,blank,prior).state,'review')
+})
+
+test('別法人の同番号・同一法人の別取引・同じ請求への別の分割入金は混同しない',()=>{
+  const cash:Source={...source,kind:'customer-receipt',bankReference:'statement-1',state:'reconciled'}
+  const prior=[priorFor(source),priorFor(cash)]
+  const other={...moved,companyId:'company-2',bankCompanyId:'company-2'}
+  for(const row of [cash,source]){
+    assert.equal(accountingReview(actor,{...row,companyId:other.companyId},other,blank,prior).state,'draft')
+  }
+  for(const row of [{...source,sourceId:'storage-1',originalId:'invoice-1'},
+    {...cash,sourceId:'balance',bankReference:'statement-2'}]){
+    assert.equal(accountingReview(actor,row,moved,blank,prior).state,'draft')
+    assert.equal(accountingReview(actor,row,map,noEntries,prior).state,'draft')
+  }
+  assert.equal(accountingReview(actor,cash,moved,blank,[priorFor(source)]).state,'draft')
+})
+
+test('事業者の変更と不明な履歴は新しい事業者に照会する前に保留',()=>{
+  const {attempt}=priorFor(source)
+  const never={officeId:moved.officeId,find:()=>assert.fail('変更先への照会を止める')}
+  for(const previous of [attempt,{...attempt,officeId:moved.officeId},{...attempt,origin:'invalid'},
+    {...attempt,key:'unknown'},{...attempt,content:'[]'},{...attempt,bankReference:'unexpected'}]){
+    assert.equal(accountingReview(actor,source,moved,never,[{attempt:previous,result:'unknown'}]).state,'review')
+  }
+})

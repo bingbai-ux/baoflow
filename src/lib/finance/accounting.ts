@@ -67,13 +67,44 @@ type Decision =
   | { state:'review'; reason:string }
   | { state:'matched'; externalId:string }
 
+// Read the trusted BAO attempt, independent of the current office mapping.
+// Preserve the original key format so pending entries remain reconcilable.
+function relatedAttempt(a: Candidate, row: Source): boolean | null {
+  try {
+    const origin:unknown=JSON.parse(a.origin)
+    const content:unknown=JSON.parse(a.content)
+    if(!Array.isArray(origin) || origin.length!==4 || !origin.every(id) || origin[0]!==a.officeId ||
+      !Array.isArray(content) || content.length!==16 || !id(content[2]) || !amount(a.revision,1) ||
+      a.key!==JSON.stringify([a.origin,a.revision])) return null
+    const [,companyId,kind,sourceId]=origin
+    const [,,originalId]=content
+    const cash=kind==='customer-receipt' || kind==='supplier-settlement'
+    if(cash ? !id(a.bankReference) : (kind!=='storage' && kind!=='payable') || a.bankReference!==null) return null
+    if(companyId!==row.companyId) return false
+    // Company-scoped bank statement IDs identify individual instalments.
+    // An invoice alone must not collapse two separate receipts into one.
+    if(cash && a.bankReference===row.bankReference) return true
+    return kind===row.kind && (sourceId===row.sourceId || (!cash && originalId===row.originalId))
+  }catch{
+    return null
+  }
+}
+
 export function accountingReview(actor: StaffScope, row: Source, map: Mapping, mf: MoneyForward,
   prior: readonly Synchronization[] = []): Decision {
   admin(actor)
   const candidate=project(row,map)
   check(mf.officeId===candidate.officeId,'接続先の事業者が異なります')
-  const existing=mf.find(candidate)
   const hold=(reason:string):Decision=>({state:'review',reason})
+  const related:Candidate[]=[]
+  for(const {attempt} of prior){
+    const matches=relatedAttempt(attempt,row)
+    if(matches===null) return hold('過去の受付と元記録の対応を確認してください')
+    if(!matches) continue
+    if(attempt.officeId!==candidate.officeId) return hold('変更前の事業者で受付結果を確認してください')
+    related.push(attempt)
+  }
+  const existing=mf.find(candidate)
   // Existing bank automation may have populated a different source. Never create a
   // second posting just because this source's external ID isn't yet recorded.
   if(existing.some(e=>e.officeId!==candidate.officeId || e.origin!==candidate.origin || !id(e.externalId)))
@@ -87,10 +118,8 @@ export function accountingReview(actor: StaffScope, row: Source, map: Mapping, m
   if(same.length>1 || (receipt && (receipt.content!==candidate.content ||
     receipt.bankReference!==candidate.bankReference || receipt.differenceJpy!==candidate.differenceJpy)))
     return hold('同じ処理番号の金額・証憑または仕訳が一致しません')
-  if(prior.some(({attempt:a})=>a.officeId===map.officeId && (a.origin===candidate.origin ||
-    (candidate.bankReference!==null && a.bankReference===candidate.bankReference)) &&
-    !existing.some(e=>e.key===a.key && e.content===a.content && e.bankReference===a.bankReference &&
-      e.differenceJpy===a.differenceJpy)))
+  if(related.some(a=>!existing.some(e=>e.key===a.key && e.content===a.content &&
+    e.bankReference===a.bankReference && e.differenceJpy===a.differenceJpy)))
     return hold('前の受付結果を確認してください。自動再登録は行いません')
   if(receipt) return {state:'matched',externalId:receipt.externalId}
   const latest=[...existing].sort((a,b)=>b.revision-a.revision)[0]
