@@ -9,7 +9,8 @@ test('queue windows belong to the same reply, stage and expected role',()=>{
   const clients=[{reply:'1-10',ms:14,handoff:true},{reply:'3-12',ms:6,handoff:false}]
   const read=['read',1,1,2,3,'ok']
   const spans=[[5,1,2,2,12,'3-12',[read]],[14,2,10,2,11,'1-10',[read,['handoff',1,3,4,7,'ok']]]]
-  const {pages,paired}=queuePages(10,2,clients,spans)
+  const {pages,paired}=queuePages(10,2,clients,spans,3)
+  for(const calls of [null,0,2,4])assert.equal(queuePages(10,2,clients,spans,calls),null)
   assert.deepEqual(paired,{n:2,p50:0,p95:1,negative:0})
   assert.deepEqual(pages.map(p=>[p.wait,p.work,p.both,p.other,p.readCount,p.handoffCount]),
     [[1,1,0,3,1,0],[2,3,1,8,1,1]])
@@ -21,9 +22,9 @@ test('queue windows belong to the same reply, stage and expected role',()=>{
   ]){
     const copy=structuredClone(spans)
     mutate(copy)
-    assert.equal(queuePages(10,2,clients,copy),null)
+    assert.equal(queuePages(10,2,clients,copy,3),null)
   }
-  assert.equal(queuePages(10,2,[clients[0],{...clients[1],handoff:null}],spans),null)
+  assert.equal(queuePages(10,2,[clients[0],{...clients[1],handoff:null}],spans,3),null)
 })
 
 test('a waking owner cannot claim a queued or interrupted observation',async()=>{

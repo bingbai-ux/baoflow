@@ -112,11 +112,11 @@
 +import {queueIntervals} from './hq-queue.mjs'
  import {randomUUID} from 'node:crypto'
  import {setTimeout as wait} from 'node:timers/promises'
-@@ -108,4 +109,22 @@
+@@ -108,4 +109,24 @@
    return {...distribution(deltas),negative:deltas.filter(n=>n<0).length}
  }
 +// Match the server reply to this exact page before using a single clock.
-+export function queuePages(base,size,clients,spans){
++export function queuePages(base,size,clients,spans,calls){
 +  if(!Number.isSafeInteger(base)||base<0||!Number.isSafeInteger(size)||size<1||
 +    !Array.isArray(clients)||![...clients].every(c=>typeof c?.handoff==='boolean')||
 +    !Array.isArray(spans)||![...spans].every(s=>Array.isArray(s)&&s.length===7))return null
@@ -130,25 +130,27 @@
 +      Math.abs(result.wait+result.work+result.both+result.other-total)>1e-6)return null
 +    pages.push(result)
 +  }
++  // Independent REST events cover both local lanes. Exclude middleware.
++  if(pages.reduce((n,p)=>n+p.readCount+p.handoffCount,0)!==calls)return null
 +  return {pages,paired}
 +}
 +
  function failureCode(response,origin){
    const status=String(response.status)
-@@ -271,5 +290,5 @@
+@@ -271,5 +292,5 @@
          const received=performance.now()
          const elapsed=received-ready
 -        clients[i]={reply:response.headers.get(marker),ms:received-sent}
 +        clients[i]={reply:response.headers.get(marker),ms:received-sent,handoff:u.role==='sales'}
          outside.push(received-sent)
          body.push(received-first)
-@@ -292,6 +311,16 @@
+@@ -292,6 +313,16 @@
      // The two clocks (local driver and Node server) are deliberately separate.
      const {spans}=end
 -    const linked=spans.filter(s=>s.length===6)
 -    const clientMinusServer=pairedIntervals(base,size,clients,spans)
 +    const linked=spans.filter(s=>s.length===7)
-+    const queue=queuePages(base,size,clients,spans)
++    const queue=queuePages(base,size,clients,spans,calls.length)
 +    if(!queue)checks.queueCoverage=1
 +    else{
 +      const {pages}=queue

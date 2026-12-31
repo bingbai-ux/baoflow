@@ -115,7 +115,7 @@ try{
         ['src/lib/supabase/read-transport.ts','660a0a8a813abb7ecbd334435c135dfe417c3227','09965bb75bdc4f41c141aafe42c9ef768af30211'],
         ['src/lib/handoffs/read-limit.ts','b1758ff1806658905f90ea0734df7815cc0485dd','0c6e14459151a4332846917976d85f000d587ec7'],
         ['scripts/measure-phase1-observe.cjs','8adcf06f857c464a883cccc992ec71e2a885ddaf','c1f30f4781764a6a4cf05e763c71fd7739cfc7d6'],
-        ['scripts/measure-phase1-mixed.mjs','aa41f18988b2155ccac178cb59fbb6c54b2caa6e','3cb8455fa4986d638229301ebf13c793b46ed44b'],
+        ['scripts/measure-phase1-mixed.mjs','aa41f18988b2155ccac178cb59fbb6c54b2caa6e','071f35e0d78f8cbbc109d831187a27f5f3753354'],
       ]
       for(const [file,expected] of probes)
         assert.equal(git(['rev-parse',prior+':'+file]),expected,'Review the timed source '+file)
