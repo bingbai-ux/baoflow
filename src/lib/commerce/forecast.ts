@@ -1,0 +1,97 @@
+import { fitsProduct, type Packing, type Product } from '../contracts/catalog'
+import { validQuantity } from '../process/offer-format'
+
+export type Period = 'day' | 'month'
+export type Usage = Readonly<{ text: string; period: Period }>
+
+// Keep the entered decimal as the source. A rounded /30 display must never become a new input.
+export function usageRate(input: Usage) {
+  const text = input.text.trim()
+  if (!text) return { state: 'empty' } as const
+  if (!['day','month'].includes(input.period) || !/^\d{1,10}(?:\.\d{1,6})?$/.test(text))
+    return { state: 'invalid' } as const
+  const scale = 10 ** (text.split('.')[1]?.length ?? 0)
+  const count = Number(text.replace('.', '')) * (input.period === 'day' ? 30 : 1)
+  if (!count) return { state: 'unknown' } as const
+  if (!Number.isSafeInteger(count * 12)) return { state: 'invalid' } as const
+  return { state: 'ready', count, scale } as const
+}
+
+export function displayRate(input: Usage, period: Period) {
+  const rate = usageRate(input)
+  if (input.period === period || rate.state !== 'ready') return input.text
+  // Up to 8 places for display. Very small positive inputs should never appear to be zero.
+  return (rate.count / rate.scale / (period === 'day' ? 30 : 1)).toFixed(8).replace(/\.?0+$/, '')
+}
+
+export function coverage(input: Usage, quantity: number) {
+  const rate = usageRate(input)
+  if (rate.state !== 'ready' || !validQuantity(quantity)) return null
+  const months = quantity / rate.count * rate.scale
+  return { days: months * 30, months }
+}
+
+export function quantityFor(input: Usage, months: number) {
+  const rate = usageRate(input)
+  if (rate.state !== 'ready' || !validQuantity(months) || months > 12) return null
+  return Math.ceil(rate.count * months / rate.scale)
+}
+
+export function cartonTotals(product: Product, packing: Packing | null, quantity: number) {
+  if (!packing || !validQuantity(quantity) || !fitsProduct(product, packing) ||
+      packing.basis?.kind !== 'synthetic' || !packing.basis.reference.trim()) return null
+  const cartons = Math.ceil(quantity / packing.unitsPerCarton)
+  const { length, width, height } = packing.outerMm
+  const grams = packing.grossGrams * cartons
+  const cubicMm = length * width * height * cartons
+  if (![grams, cubicMm].every(n => n > 0 && n <= Number.MAX_SAFE_INTEGER)) return null
+  return { cartons, kg: grams / 1000, cubicMetres: cubicMm / 1e9 }
+}
+
+export type Jpy = number | null
+export type StoragePlan = Readonly<{
+  planId: string; planRevision: string; months: number; dispatch: 'monthly' | 'last'
+}>
+export type Rates = Readonly<{
+  direct: Jpy; inbound: Jpy; cartonMonth: Jpy; perDispatch: Jpy; perCarton: Jpy; perDelivery: Jpy; taxPercent: Jpy
+}>
+
+export function amount(n: Jpy): n is number {
+  return n != null && Number.isSafeInteger(n) && n >= 0
+}
+export function sum(...parts: Jpy[]): Jpy {
+  if (!parts.every(amount)) return null
+  const total = parts.reduce((a, b) => a + b, 0)
+  return amount(total) ? total : null
+}
+function times(rate: Jpy, quantity: number) {
+  if (!amount(rate) || !validQuantity(quantity)) return null
+  return amount(rate * quantity) ? rate * quantity : null
+}
+
+// Exercise terms only. Charge opening cartons, release full cartons at month end;
+// dispatch is not consumption. Any partly filled carton counts as one carton.
+export function deliveryEstimate(cartons: number, plan: StoragePlan | null, rates: Rates) {
+  if (!validQuantity(cartons)) return null
+  if (plan && (!validQuantity(plan.months) || plan.months > 12 || !['monthly','last'].includes(plan.dispatch) ||
+      !plan.planId?.trim() || !plan.planRevision?.trim() || (plan.dispatch === 'monthly' && cartons < plan.months))) return null
+  const months = plan?.months ?? 0
+  const dispatches = plan?.dispatch === 'monthly' ? months : 1
+  let remaining = cartons
+  const schedule = Array.from({ length: months }, (_, i) => {
+    const opening = remaining
+    const released = plan?.dispatch === 'monthly' ? Math.ceil(opening / (months - i)) : i + 1 === months ? opening : 0
+    remaining -= released
+    return { opening, released, storage: times(rates.cartonMonth, opening) }
+  })
+  const inbound = plan ? sum(rates.inbound) : 0
+  const storage = sum(...schedule.map(m => m.storage))
+  const dispatch = plan ? times(rates.perDispatch, dispatches) : 0
+  const work = plan ? times(rates.perCarton, cartons) : 0
+  const shipping = plan ? times(rates.perDelivery, dispatches) : sum(rates.direct)
+  const net = sum(inbound, storage, dispatch, work, shipping)
+  const tax = net != null && amount(rates.taxPercent) && rates.taxPercent <= 100 && Number.isSafeInteger(net * rates.taxPercent)
+    ? Math.floor(net * rates.taxPercent / 100) : null
+  return { schedule, dispatches, inbound, storage, monthly: months && storage != null ? storage / months : null,
+    dispatch, work, shipping, tax, net, gross: sum(net, tax) }
+}

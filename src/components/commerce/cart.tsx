@@ -1,0 +1,119 @@
+'use client'
+
+import { ChevronDown, Package } from 'lucide-react'
+import { type CartLine, type Payment, type Shop, type Summary } from '../../lib/commerce/checkout'
+import { deliveryEstimate, sum } from '../../lib/commerce/forecast'
+import { number, PaymentPicker, planLabel, yen } from './quantity'
+
+function Breakdown({ shop, line, compare }: { shop: Shop; line: CartLine; compare: boolean }) {
+  const { plan, fees, totals } = line
+  const rates = shop.rates
+  return <>
+    {plan && compare && <details>
+      <summary>期間別の保管料を比較 <ChevronDown size={16} /></summary>
+      <table>
+        <thead><tr><th>期間</th><th>月平均</th><th>合計（税別）</th></tr></thead>
+        <tbody>{shop.plans.filter(p => p.dispatch === plan.dispatch).map(p => {
+          const f = deliveryEstimate(totals.cartons, p, rates)
+          return f && <tr key={p.planId} aria-current={p.planId === plan.planId}>
+            <th>{p.months}か月</th><td>{f.monthly == null ? '要見積' : yen(Math.round(f.monthly))}</td><td>{yen(f.storage)}</td>
+          </tr>
+        })}</tbody>
+      </table>
+      <p className="hub-note">月初の箱数 × {yen(rates.cartonMonth)}。月平均は円単位に四捨五入。</p>
+    </details>}
+    {plan && <details>
+      <summary>月ごとの出庫予定 <ChevronDown size={16} /></summary>
+      <table>
+        <thead><tr><th>月</th><th>月初</th><th>月末出庫</th><th>保管料（税別）</th></tr></thead>
+        <tbody>{fees.schedule.map((m,i) => <tr key={i}><th>{i+1}</th>
+          <td>{number(m.opening)}箱</td><td>{number(m.released)}箱</td><td>{yen(m.storage)}</td></tr>)}</tbody>
+      </table>
+      <p className="hub-note">出庫は使用量と別に計画します。</p>
+    </details>}
+    <details>
+      <summary>納品・保管費の内訳 <ChevronDown size={16} /></summary>
+      <dl className="co-values">
+        {plan && <>
+          <div><dt>入庫（1回）</dt><dd>{yen(fees.inbound)}</dd></div>
+          <div><dt>保管（{plan.months}か月）</dt><dd>{yen(fees.storage)}</dd></div>
+          <div><dt>出庫（{yen(rates.perDispatch)} × {fees.dispatches}回）</dt><dd>{yen(fees.dispatch)}</dd></div>
+          <div><dt>作業（{yen(rates.perCarton)} × {number(totals.cartons)}箱）</dt><dd>{yen(fees.work)}</dd></div>
+        </>}
+        <div><dt>配送{plan && `（${yen(rates.perDelivery)} × ${fees.dispatches}回）`}</dt><dd>{yen(fees.shipping)}</dd></div>
+        <div><dt>消費税{rates.taxPercent != null && `（${rates.taxPercent}%）`}</dt><dd>{yen(fees.tax)}</dd></div>
+        <div><dt>合計（税込）</dt><dd>{yen(fees.gross)}</dd></div>
+      </dl>
+      <p className="hub-note">この商品の納品・保管費の合計に課税し、1円未満を切り捨てます。</p>
+    </details>
+  </>
+}
+
+type LineControls = { edit: () => void; remove: () => void; change: (id: string | null) => void }
+export function CartItem({ shop, line, controls }: { shop: Shop; line: CartLine; controls?: LineControls }) {
+  const { plan, fees, totals, selection } = line
+  const { product, packing } = shop.offer
+  const first = shop.plans.find(p => p.dispatch === 'last' && p.months === 3)
+  const outer = packing?.outerMm
+  return <section className="hub-section co-item">
+    <div className="hub-heading">
+      <h2>{product.name}</h2>
+      {controls && <div className="co-buttons">
+        <button type="button" className="co-link" onClick={controls.edit}>数量変更</button>
+        <button type="button" className="co-link" onClick={controls.remove}>削除</button>
+      </div>}
+    </div>
+    <p className="hub-note">図面 {product.specification.drawing?.version ?? '未確認'} · デザイン {selection.design?.revision}</p>
+    <p className="co-row"><b>{number(selection.quantity)}{selection.unit}</b>
+      <span>{yen(line.unitJpy)} / {selection.unit}（税別）</span><b>{yen(line.grossJpy)} 税込</b></p>
+    {controls && packing && outer && <div className="co-pack">
+      <strong><Package size={16} />{number(totals.cartons)}箱 · {number(totals.kg, 3)} kg · {number(totals.cubicMetres, 6)} m³</strong>
+      <p>1箱 {number(packing.unitsPerCarton)}{packing.unit}入り · {number(packing.grossGrams / 1000, 3)} kg</p>
+      <p>外寸 {outer.length} × {outer.width} × {outer.height} mm</p>
+      {selection.quantity % packing.unitsPerCarton !== 0 && <p>端数は1箱として重量・容積を見積もります。</p>}
+    </div>}
+    {controls ? <>
+      <h3>受け取り方</h3>
+      <div className="co-options">
+        <button type="button" aria-pressed={!plan} onClick={() => controls.change(null)}>一括納品</button>
+        {first && <button type="button" aria-pressed={!!plan} onClick={() => controls.change(plan?.planId ?? first.planId)}>倉庫で保管</button>}
+      </div>
+      {plan && <label className="co-plan">保管期間と受け取り
+        <select value={plan.planId} onChange={e => controls.change(e.target.value)}>
+          {shop.plans.map(p => <option key={p.planId} value={p.planId}
+            disabled={!deliveryEstimate(totals.cartons, p, shop.rates)}>{planLabel(p)}</option>)}
+        </select>
+      </label>}
+      {plan && totals.cartons === 1 && <p className="hub-note">1箱のため分納は選べません。</p>}
+    </> : <h3>{planLabel(plan)}</h3>}
+    <p className="hub-note">登録の納品先へ {fees.dispatches}回配送
+      {!controls && ` · ${number(totals.cartons)}箱 · ${number(totals.kg, 3)} kg · ${number(totals.cubicMetres, 6)} m³`}</p>
+    {plan && <p className="co-row"><b>保管料の見込み（税別）</b><span>{yen(fees.storage)}
+      {fees.monthly != null && `（月平均 ${yen(Math.round(fees.monthly))}）`}</span></p>}
+    <Breakdown shop={shop} line={line} compare={!!controls} />
+  </section>
+}
+
+export function Costs({ summary, shop, select }: {
+  summary: Summary; shop: Shop; select?: (payment: Payment) => void
+}) {
+  const { payment, goods, services, goodsTax, serviceTax, fee, total, reason } = summary
+  const financing = shop.financing
+  return <>
+    <PaymentPicker payment={payment} select={select} />
+    <dl className="co-values">
+      <div><dt>商品（税込）</dt><dd>{yen(goods)}</dd></div>
+      <div><dt>納品・保管（税込）</dt><dd>{yen(services)}</dd></div>
+      <div><dt>うち消費税</dt><dd>{yen(sum(goodsTax, serviceTax))}</dd></div>
+      {payment === 'split' && <div><dt>分割手数料</dt><dd>{yen(fee)}</dd></div>}
+    </dl>
+    <div className="co-row co-total"><b>支払い見込み</b><strong>{yen(total)}</strong></div>
+    {payment === 'split' && fee != null && financing && <details>
+      <summary>金融会社の提示額（{financing.instalments.length}回） <ChevronDown size={16} /></summary>
+      <dl className="co-values">{financing.instalments.map((n,i) =>
+        <div key={i}><dt>{i+1}回目</dt><dd>{yen(n)}</dd></div>)}</dl>
+    </details>}
+    {reason && <p className="co-warning" role="status">{reason}</p>}
+    <p className="hub-note">請求前の試算です。{payment === 'transfer' && '振込手数料は含みません。'}</p>
+  </>
+}

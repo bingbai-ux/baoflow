@@ -1,0 +1,210 @@
+'use client'
+
+import { useEffect, useId, useState, type ReactNode, type RefObject } from 'react'
+import { ArrowLeft, Check, ChevronDown } from 'lucide-react'
+import { compareTier, priceRows, type Comparison, type Payment, type Shop } from '../../lib/commerce/checkout'
+import { coverage, displayRate, quantityFor, usageRate, type Jpy, type Period, type StoragePlan, type Usage } from '../../lib/commerce/forecast'
+import { validQuantity } from '../../lib/process/offer-format'
+
+export const number = (n: number, digits = 2) => n.toLocaleString('ja-JP', { maximumFractionDigits: digits })
+export const yen = (n: Jpy) => n == null ? '要見積' : `¥${number(n, 6)}`
+
+function Cup() {
+  const key = useId()
+  const fill = (id: string) => `url(#${key}-${id})`
+  return <svg role="img" aria-label="カップの形状イメージ" viewBox="0 0 300 254">
+    <defs>
+      <linearGradient id={key + '-paper'}>
+        <stop stopColor="var(--line)" />
+        <stop offset=".24" stopColor="white" />
+        <stop offset=".53" stopColor="var(--row)" />
+        <stop offset=".97" stopColor="var(--muted)" stopOpacity=".32" />
+        <stop offset="1" stopColor="var(--line)" />
+      </linearGradient>
+      <linearGradient id={key + '-inside'} x1="0" y1="0" x2=".9" y2=".6">
+        <stop stopColor="var(--muted)" stopOpacity=".52" />
+        <stop offset="1" stopColor="var(--line)" />
+      </linearGradient>
+      <radialGradient id={key + '-shadow'}>
+        <stop stopColor="var(--ink)" stopOpacity=".26" />
+        <stop offset="1" stopColor="var(--accent)" stopOpacity="0" />
+      </radialGradient>
+    </defs>
+    <ellipse cx="171" cy="219" rx="100" ry="18" fill={fill('shadow')} />
+    <ellipse cx="150" cy="219" rx="56" ry="10" fill={fill('shadow')} />
+    <path d="M78 53 Q150 76 222 53 L194 213 C191 229 109 229 106 213 Z" fill="white" />
+    <path d="M78 53 Q150 76 222 53 L194 213 C191 229 109 229 106 213 Z" fill={fill('paper')} />
+    <path d="M106 210 C110 225 190 225 194 210" fill="none" stroke="var(--muted)" opacity=".16" />
+    <ellipse cx="150" cy="55" rx="76" ry="22" fill="var(--ink)" opacity=".12" />
+    <ellipse cx="150" cy="51" rx="76" ry="22" fill="white" />
+    <ellipse cx="150" cy="52" rx="71" ry="17.5" fill={fill('inside')} />
+    <path d="M84 59 Q150 84 216 59" fill="none" stroke="white" strokeWidth="1.6" />
+  </svg>
+}
+
+function periodText(n: number, unit: string) {
+  return n < .1 ? '0.1' + unit + '未満' : number(n, 1) + unit
+}
+
+export const choices = { transfer: '銀行振込', card: 'カード一括', split: 'カード分割' }
+export function PaymentPicker({ payment, select }: { payment: Payment; select?: (p: Payment) => void }) {
+  return select ? <label className="co-plan">支払い方法
+    <select value={payment} onChange={e => select(e.target.value as Payment)}>
+      {Object.entries(choices).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+    </select>
+  </label> : <h2>{choices[payment]}</h2>
+}
+
+export function planLabel(plan: StoragePlan | null, compact = false) {
+  if (!plan) return '一括納品'
+  if (compact) return `${plan.months}か月・${plan.dispatch === 'monthly' ? '毎月分納' : '保管後一括'}`
+  return `${plan.months}か月保管 · ${plan.dispatch === 'monthly' ? '毎月末に分納' : '最終月に一括'}`
+}
+
+function TierCosts({ shop, quantity, comparison }: { shop: Shop; quantity: number; comparison: Comparison }) {
+  const { totals, storage, fee, total, changeDelivery } = compareTier(shop, quantity, comparison)
+  return <span className="co-costs">
+    <span>{totals ? `${number(totals.cartons)}箱 · ${number(totals.kg, 3)} kg · ${number(totals.cubicMetres, 6)} m³` : '梱包未確認'}</span>
+    {changeDelivery ? <b>受け取り方を変更</b> : <>
+      <span>保管 {yen(storage)}</span>
+      {comparison.payment === 'split' && <span>分割料 {yen(fee)}</span>}
+      <strong>支払見込 {yen(total)}</strong>
+    </>}
+  </span>
+}
+
+export type ForecastDraft = { usage: Usage; period: Period; months: number }
+
+export function Quantity({ shop, quantity, select, draft, update, children, comparison, change,
+  deliveryField, deliveryIssue, hasOthers }: {
+  shop: Shop; quantity: number | null; select: (value: number | null) => void
+  draft: ForecastDraft; update: (input: ForecastDraft) => void; children: ReactNode
+  comparison: Comparison; change: (input: Comparison) => void; hasOthers: boolean
+  deliveryField: RefObject<HTMLSelectElement | null>; deliveryIssue: string
+}) {
+  const { product } = shop.offer
+  const fields = product.specification.fields
+  const rows = priceRows(shop)
+  const { usage, period, months } = draft
+  const { planId, payment } = comparison
+  const [open, setOpen] = useState(planId !== null || payment !== 'transfer')
+  const expanded = open || !!deliveryIssue
+  const selectedPlan = shop.plans.find(p => p.planId === planId)
+  const compareId = useId()
+  const deliveryAlert = useId()
+  useEffect(() => {
+    if (deliveryIssue) {
+      setOpen(true)
+      deliveryField.current?.focus()
+    }
+  }, [deliveryField, deliveryIssue])
+  const [custom, setCustom] = useState<string | null>(() => {
+    if (quantity != null && !rows.some(row => row.quantity === quantity)) return String(quantity)
+    return rows.length ? null : ''
+  })
+  const rate = usageRate(usage)
+  const required = quantityFor(usage, months)
+  const enough = required != null && rows.find(row => row.state === 'review' && row.quantity >= required)
+  const invalid = rate.state === 'invalid' || rate.state === 'unknown'
+  const notice = useId()
+  const quantityId = useId()
+  return <div className="co-grid">
+    <section className="hub-section co-product">
+      <figure><Cup /><figcaption>形状イメージ</figcaption></figure>
+      <div>
+        <h1>{product.name}</h1>
+        <p className="hub-note">口径 {fields.rim} mm · 高さ {fields.height} mm</p>
+        <details>
+          <summary>商品の仕様 <ChevronDown size={16} /></summary>
+          <dl className="hub-values">
+            <div><dt>材質</dt><dd>{product.material} · {fields.coating}</dd></div>
+            <div><dt>紙厚</dt><dd>{fields.thickness} mm</dd></div>
+            <div><dt>印刷</dt><dd>{fields.printing}</dd></div>
+            <div><dt>図面</dt><dd>{product.specification.drawing?.version ?? '未確認'}</dd></div>
+          </dl>
+        </details>
+      </div>
+    </section>
+    <section className="hub-section co-pick" data-compare={expanded}>
+      <h2>数量を選ぶ</h2>
+      <div className="co-usage">
+        <label htmlFor={quantityId}>全拠点の使用量 <small>任意</small></label>
+        <div>
+          <select aria-label="使用量の期間" value={period} onChange={e => update({ ...draft, period: e.target.value as Period })}>
+            <option value="day">1日あたり</option><option value="month">月間</option>
+          </select>
+          <input id={quantityId} type="text" inputMode="decimal" autoComplete="off" maxLength={20}
+            aria-invalid={invalid} aria-describedby={notice}
+            placeholder={period === 'day' ? '例 100' : '例 3000'} value={displayRate(usage, period)}
+            onChange={e => update({ ...draft, usage: { text: e.target.value, period } })} />
+          <span>{product.unit}</span>
+        </div>
+        <div id={notice} role="status" className={invalid ? 'co-warning' : 'hub-note'}>
+          {invalid ? '期間を予測できません。正の数を入力するか、空欄にしてください。' :
+            rate.state === 'empty' ? '入力すると使い切るまでの目安がわかります。' :
+            '暦日で換算します（1か月は30日）。'}
+        </div>
+        {required != null && <div className="co-demand">
+          <select aria-label="必要な期間" value={months} onChange={e => update({ ...draft, months: Number(e.target.value) })}>
+            {[1,2,3,6,12].map(m => <option key={m} value={m}>{m}か月分</option>)}
+          </select>
+          <span>必要量 <b>{number(required)}{product.unit}</b>
+            {custom === null && !enough && <small>一覧の数量では不足します</small>}</span>
+        </div>}
+      </div>
+      <div className="co-compare">
+        <button className="co-link" type="button" aria-expanded={expanded} aria-controls={compareId}
+          disabled={!!deliveryIssue} onClick={() => setOpen(!open)}>納品・保管費も比較 <ChevronDown size={16} /></button>
+        {!expanded && (planId || payment !== 'transfer') && <p className="hub-note">
+          {planId && !selectedPlan ? '保管条件を再確認' : planLabel(selectedPlan ?? null, true)} · {choices[payment]}</p>}
+        <div id={compareId} hidden={!expanded}>
+          <div className="co-selectors">
+            <label className="co-plan">受け取り方
+              <select ref={deliveryField} aria-describedby={deliveryIssue ? deliveryAlert : undefined}
+                value={planId ?? ''} onChange={e => change({ ...comparison, planId: e.target.value || null })}>
+                <option value="">一括納品</option>
+                {planId && !selectedPlan && <option value={planId} disabled>選び直してください</option>}
+                {shop.plans.map(p => <option key={p.planId} value={p.planId}>{planLabel(p, true)}</option>)}
+              </select>
+            </label>
+            <PaymentPicker payment={payment} select={value => change({ ...comparison, payment: value })} />
+          </div>
+          {deliveryIssue && <p role="alert" className="co-warning" id={deliveryAlert}>{deliveryIssue}</p>}
+          <p className="hub-note">保管料は税別。支払見込は入出庫・作業・配送・税込。
+            {payment === 'split' && '分割料は金融会社の提示額です。'}
+            {payment === 'transfer' && '振込手数料は別途です。'}</p>
+        </div>
+      </div>
+      {hasOthers && <p className="co-scope">各数量を単独で試算しています。反映後は同じ支払い方法でカート全体を再計算します。</p>}
+      {custom === null ? <>
+        <div className="co-tier co-columns"><span>数量</span><span>単価（税別）</span><span>商品計（税込）</span></div>
+        {rows.map(row => {
+          const n = row.quantity
+          const span = coverage(usage, n)
+          return <button key={n} type="button" className="co-tier" aria-pressed={quantity === n}
+            onClick={() => select(n)}>
+            <b><i>{quantity === n && <Check size={12} strokeWidth={3} />}</i>{number(n)}{product.unit}</b>
+            {row.state === 'review' ? <><span>{yen(row.tier.unitJpy)}</span><strong>{yen(row.tier.grossJpy)}</strong></> :
+              <span className="co-unknown">要見積</span>}
+            {expanded && <TierCosts shop={shop} quantity={n} comparison={comparison} />}
+            {span && <small>約{periodText(span.days, '日')}分（{periodText(span.months, 'か月')}）
+              {enough && enough.quantity === n && <b>希望を満たす最少量</b>}</small>}
+          </button>
+        })}
+      </> : <label className="co-custom">希望数量（{product.unit}）
+        <input inputMode="numeric" type="text" value={custom} maxLength={16}
+          aria-invalid={!!custom && quantity == null} onChange={e => {
+            const text = e.target.value
+            setCustom(text)
+            select(/^\d+$/.test(text) && validQuantity(Number(text)) ? Number(text) : null)
+          }} />
+        {!!custom && quantity == null && <small role="alert">1以上の整数を入力してください。</small>}
+      </label>}
+      {!!rows.length && <button type="button" className="co-link" onClick={() => {
+        setCustom(custom === null ? '' : null)
+        select(null)
+      }}>{custom === null ? '一覧にない数量で見積' : <><ArrowLeft size={14} />数量一覧に戻る</>}</button>}
+      {children}
+    </section>
+  </div>
+}
