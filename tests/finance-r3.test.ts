@@ -2,24 +2,23 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { buyer, cupOffer, paperCup } from './fixtures/standard-cup'
 import { balance, plan } from './fixtures/finance-warehouse'
-import { episodes, measure, metrics, reviewBase, starts, windowDays, type Gate, type Outcome } from './fixtures/finance-r3'
+import { episodes, measure, metrics, reviewBase, starts, windowDays } from './fixtures/finance-r3'
+import { compare, followUp, lead, mornings, reorderPoint, unused, type Known, type Paired } from './finance-forecast'
 import { estimateUsage, type UsageAuthority, type UsageSignal } from '../src/lib/finance/usage'
-import type { Arrival, Balance, Forecast } from '../src/lib/finance/warehouse'
+import type { Balance, Forecast } from '../src/lib/finance/warehouse'
 
 const ms=86400000
-const day=(n:number)=>new Date(Date.parse('2027-03-08')+n*ms).toISOString().slice(0,10)
+const calendar=(start:string)=>(n:number)=>new Date(Date.parse(start)+n*ms).toISOString().slice(0,10)
 const reserved=13
-type Known={id:string;at:number;free:number;gate:Gate;input:'pos'|'dispatch'|'declare';past:number[];
-  monthly?:number;inbound?:Pick<Arrival,'eta'|'confidence'|'quantity'>}
 
 // No demand at or after the cutoff, actual receipt date, future ETA changes,
 // prices, future issue amounts or other cutoffs are arguments to this function.
-function predict({id,at,free,gate,input,past,monthly,inbound}:Known){
+function predict({id,at,free,gate,input,past,monthly,inbound}:Known,day:ReturnType<typeof calendar>){
   const asOf=day(at),revision=at+1,now=Date.parse(asOf)
   const {clientId,sku,specRevision,packingRevision}=plan
   const key={clientId,sku,specRevision,packingRevision,unit:paperCup.unit}
   const holding={...key,itemId:'stock-'+id,locationId:'site-'+id}
-  const consentId='consent-'+id,consentRevision=id==='regrant'&&at===3?2:1
+  const consentId='consent-'+id,consentRevision=(id==='regrant'||id==='july-regrant')&&at>=3?2:1
   const record={...key,recordedAt:new Date(now).toISOString(),revision,consentId,consentRevision,evidenceId:'usage-'+id}
   const daysKnown=past.map((quantity,i)=>{
     const date=day(at-windowDays+i)
@@ -53,7 +52,7 @@ function predict({id,at,free,gate,input,past,monthly,inbound}:Known){
   const authority:UsageAuthority={...holding,actorId:buyer.actorId,purpose:'replenishment',consentId,consentRevision,
     evidenceId:record.evidenceId,scope:input==='declare'?'all-sites':'stock-item',
     allSitesPool:input==='declare'&&gate!=='scope',active:gate!=='revoked',record:current,
-    fromMs:Date.parse(day(consentRevision===2?at:-14)),untilMs:gate==='expired'?now:Date.parse(day(15))}
+    fromMs:Date.parse(day(consentRevision===2?3:-14)),untilMs:gate==='expired'?now:Date.parse(day(15))}
   const result=estimateUsage(buyer,{...cupOffer,price:null},state,forecast,signal,authority,now)
   if(gate!=='ok'){
     assert.equal(result.state,'unknown',id+' '+asOf)
@@ -70,36 +69,93 @@ function predict({id,at,free,gate,input,past,monthly,inbound}:Known){
     shortOffset:result.stockoutOn===null?null:(Date.parse(result.stockoutOn)-now)/ms}
 }
 
-test('固定した合成11系列で毎朝7日先までの欠品・誤差と保留を分離する',t=>{
-  const rows:Outcome[]=[]
-  for(const episode of episodes){
+function replay(series:typeof episodes,openings:readonly number[],day:ReturnType<typeof calendar>){
+  const rows:Paired[]=[]
+  assert.deepEqual(openings,Array.from({length:openings.length},(_,i)=>i))
+  assert.deepEqual([lead,plan.safetyUnits,windowDays],[7,10,7])
+  for(const episode of series){
     const {id,inbound,input,requested}=episode
     const history=input.kind==='declare'?[]:[...input.past]
     let free=episode.free
-    assert.equal(requested.length,starts.length+windowDays-1)
-    if(episode.gates)assert.equal(episode.gates.length,starts.length)
-    if(inbound)assert.equal(inbound.knownEta.length,starts.length)
+    assert.equal(requested.length,openings.length+windowDays-1)
+    if(episode.gates)assert.equal(episode.gates.length,openings.length)
+    if(inbound)assert.equal(inbound.knownEta.length,openings.length)
     if(input.kind!=='declare')assert.equal(input.past.length,windowDays)
-    if(input.kind==='dispatch')assert.equal(input.nextIssues.length,starts.length-1)
-    for(const at of starts){
-      const estimate=predict({id,at,free,input:input.kind,gate:episode.gates?.[at]??'ok',
+    if(input.kind==='dispatch')assert.equal(input.nextIssues.length,openings.length-1)
+    for(const at of openings){
+      const known:Known={id,at,free,input:input.kind,gate:episode.gates?.[at]??'ok',
         monthly:input.kind==='declare'?input.monthly:undefined,past:history.slice(-windowDays),
-        inbound:inbound&&{eta:day(inbound.knownEta[at]),confidence:inbound.confidence,quantity:inbound.units}})
-      rows.push(measure(episode,at,free,estimate))
+        inbound:inbound&&{eta:day(inbound.knownEta[at]),confidence:inbound.confidence,quantity:inbound.units}}
+      const warning=reorderPoint(known,day(at))
+      const estimate=predict(known,day)
+      assert.equal(warning===null,estimate===null)
+      if(known.gate!=='ok')assert.ok(followUp[known.gate])
+      rows.push({...measure(episode,at,free,estimate),warning,gate:known.gate})
       // Only after scoring, close today for the next opening count.
       if(inbound?.received===at)free+=inbound.units
       const fulfilled=Math.min(free,requested[at])
       if(input.kind==='pos')history.push(fulfilled)
-      if(input.kind==='dispatch'&&at<starts.length-1)history.push(input.nextIssues[at])
+      if(input.kind==='dispatch'&&at<openings.length-1)history.push(input.nextIssues[at])
       free-=fulfilled
     }
   }
-  assert.equal(rows.length,44)
+  return rows
+}
+
+function pairedSummary(rows:Paired[]){
   const summary=metrics(rows)
   assert.equal(summary.n,summary.evaluated+summary.hold)
   assert.equal(summary.evaluated,summary.hit+summary.clear+summary.miss+summary.falseAlarm)
+  const base=compare(rows)
+  assert.equal(base.hold,summary.hold)
+  assert.equal(base.heldShort,summary.heldShort)
+  assert.equal(base.hit+base.miss,summary.hit+summary.miss)
+  assert.equal(base.clear+base.falseAlarm,summary.clear+summary.falseAlarm)
+  const held=Object.entries(followUp).map(([gate,check])=>{
+    const group=rows.filter(r=>r.gate===gate)
+    assert.ok(group.every(r=>r.result==='hold' && r.warning===null && r.action==='unknown'))
+    return {gate,hold:group.length,heldShort:group.filter(r=>r.actual!==null).length,check}
+  })
+  assert.equal(held.reduce((n,r)=>n+r.hold,0),summary.hold)
+  const groups=[...new Set(rows.map(r=>r.id))].map(id=>{
+    const group=rows.filter(r=>r.id===id)
+    const current=metrics(group),simple=compare(group)
+    return [id,current.miss,current.falseAlarm,simple.miss,simple.falseAlarm,current.hold,current.heldShort]
+  })
+  return {summary,base,held,groups}
+}
+
+test('固定した合成11系列で毎朝7日先までの欠品・誤差と保留を分離する',t=>{
+  const day=calendar('2027-03-08')
+  const rows=replay(episodes,starts,day)
+  const {summary,base,held,groups}=pairedSummary(rows)
+  assert.deepEqual(summary,{n:44,evaluated:33,miss:6,falseAlarm:13,hit:8,clear:6,hold:11,heldShort:10,
+    review:23,mae:33.543,dayMaeWhenBoth:0})
+  assert.equal(rows.filter(r=>r.id==='surge'&&r.result==='miss').length,4)
   t.diagnostic('base '+reviewBase)
   t.diagnostic('all '+JSON.stringify(summary))
   for(const n of starts)t.diagnostic(day(n)+' '+JSON.stringify(metrics(rows.filter(row=>row.at===n))))
   for(const {id} of episodes)t.diagnostic(id+' '+JSON.stringify(metrics(rows.filter(row=>row.id===id))))
+  t.diagnostic('March '+JSON.stringify({base,held,groups}))
+})
+
+test('補充基準は安全在庫を含む7日分以下。期間外と未確定の入荷を加えず、許諾停止なら保留',()=>{
+  const asOf='2027-07-12'
+  const item:Known={id:'boundary',at:0,gate:'ok',input:'pos',free:80,past:[10,10,10,10,10,10,10]}
+  const inbound={quantity:1,confidence:'confirmed' as const,eta:'2027-07-18'}
+  assert.equal(reorderPoint(item,asOf),true)
+  assert.equal(reorderPoint({...item,free:81},asOf),false)
+  assert.equal(reorderPoint({...item,inbound},asOf),false)
+  assert.equal(reorderPoint({...item,inbound:{...inbound,eta:'2027-07-19'}},asOf),true)
+  assert.equal(reorderPoint({...item,inbound:{...inbound,confidence:'tentative'}},asOf),true)
+  assert.equal(reorderPoint({...item,gate:'revoked'},asOf),null)
+})
+
+test('別の合成10系列・70時点で同じ朝の情報から2方式を比較し、保留中の欠品も全件報告する',t=>{
+  const combined=[...episodes,...unused]
+  assert.equal(new Set(combined.map(s=>s.id)).size,21)
+  assert.equal(new Set(combined.map(s=>JSON.stringify(s.requested))).size,21)
+  const rows=replay(unused,mornings,calendar('2027-07-12'))
+  assert.equal(rows.length,70)
+  t.diagnostic('July '+JSON.stringify(pairedSummary(rows)))
 })
