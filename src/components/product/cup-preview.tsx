@@ -76,6 +76,7 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
   const [ruler,setRuler]=useState(false)
   const hint=useId()
   const light=useRef<Studio|null>(null)
+  const basic=useRef<{image:ImageData;depth:Float32Array}|null>(null)
   const expand=useRef<HTMLButtonElement>(null)
   const closed=useRef(false)
   const anim=useRef(0)
@@ -83,7 +84,8 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
   const [expanded,setExpanded]=useState(false)
   const [magnify,setMagnify]=useState(false)
   const [spinning,setSpinning]=useState(false)
-  const size=dragging||spinning?(expanded?912:640):expanded?1700:1104
+  const moving=dragging||spinning
+  const size=simple?(moving?420:expanded?1104:920):(moving?(expanded?912:640):expanded?1700:1104)
   useLayoutEffect(()=>{
     try {light.current=createStudio(mesh)}
     catch {light.current=null}
@@ -91,6 +93,7 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
       cancelAnimationFrame(anim.current)
       light.current?.dispose()
       light.current=null
+      basic.current=null
     }
   },[mesh])
   useLayoutEffect(()=>{
@@ -107,6 +110,7 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
       if(light.current&&mask){
         try {
           light.current.draw(ctx,pose,mask,inks[ink].rgb,finish,ruler,magnify)
+          if(simple)setSimple(false)
           return
         } catch {
           light.current.dispose()
@@ -115,14 +119,17 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
       }
       setSimple(true)
       setMagnify(false)
-      const image=ctx.createImageData(size,size)
-      renderCup(mesh,pose,size,mask,inks[ink].rgb,image.data,new Float32Array(size*size),finish)
+      if(basic.current?.image.width!==size){
+        basic.current={image:ctx.createImageData(size,size),depth:new Float32Array(size*size)}
+      }
+      const {image,depth}=basic.current
+      renderCup(mesh,pose,size,mask,inks[ink].rgb,image.data,depth,finish)
       ctx.putImageData(image,0,0)
     })
     if (!painted) {unavailable();return}
     target?.addEventListener('contextlost',unavailable)
     return ()=>target?.removeEventListener('contextlost',unavailable)
-  },[mesh,pose,ink,print,size,finish,unavailable,expanded,magnify,ruler])
+  },[mesh,pose,ink,print,size,finish,unavailable,expanded,magnify,ruler,simple])
   function stop(){
     cancelAnimationFrame(anim.current)
     setSpinning(false)
@@ -132,11 +139,15 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
     const start=performance.now(),initial=pose
     setRuler(false)
     setSpinning(true)
+    let last=start
     const step=(time:number)=>{
       const t=Math.min(1,Math.max(0,(time-start)/5400))
       if(t>=1){setPose(initial);setSpinning(false);return}
-      const ease=t-Math.sin(2*Math.PI*t)*.1
-      setPose(rotate(initial,360*ease,6*Math.sin(t*2*Math.PI)))
+      if(time-last>=(light.current?15:40)){
+        last=time
+        const ease=t-Math.sin(2*Math.PI*t)*.1
+        setPose(rotate(initial,360*ease,6*Math.sin(t*2*Math.PI)))
+      }
       anim.current=requestAnimationFrame(step)
     }
     anim.current=requestAnimationFrame(step)
