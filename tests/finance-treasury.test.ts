@@ -8,6 +8,7 @@ import { authorizeTransfer, compareRoutes, mockPayout, reconcileTransfer, review
   type Approval, type CheckedPayable, type PayoutReceipt, type RouteQuote, type TransferDraft,
   type TransferFact, type TransferIntent, type TreasuryPolicy } from '../src/lib/finance/treasury'
 import { accountingReview, mockAccounting, type Mapping, type Source } from '../src/lib/finance/accounting'
+import { amount } from '../src/lib/finance/check'
 
 const nowMs=Date.parse(exerciseNow)
 const companyId='BAO-DEMO',supplierId='vendor-DEMO',accountId='confirmed-A'
@@ -59,6 +60,72 @@ function proof(intent:TransferIntent):PayoutReceipt {
 const map: Mapping={companyId,officeId:'office-A',partyId:supplierId,dealId,partner:'partner-A',
   project:'project-A',department:'department-A',account:'account-A',taxCategory:'verified',
   bankCompanyId:companyId,closedThrough:'2026-12-31'}
+
+// CASH-004 is a closed, synthetic example. The order and outlay totals check
+// coverage only. A contract or scheduled date cannot substitute for cash.
+type CashEvidence=Readonly<{
+  source:'mock-bank'|'contract'|'plan';day:number|null;changeJpy:number|null;sequence?:number
+}>
+const bank=(day:number,changeJpy:number,sequence?:number):CashEvidence=>({source:'mock-bank',day,changeJpy,sequence})
+const cashTerms={orderJpy:1_000_000,outlayJpy:700_000}
+const spend=[bank(0,-400_000,2),bank(30,-300_000)]
+const advance=bank(0,500_000,1),balance=bank(60,500_000)
+
+function cashTiming(movements:readonly CashEvidence[]){
+  const unknown={differenceJpy:null,maximumTiedJpy:null,negativeDays:null,balances:null}
+  const events:{day:number;changeJpy:number;sequence?:number}[]=[]
+  for(const {source,day,changeJpy,sequence} of movements){
+    if(source!=='mock-bank' || !amount(day) || changeJpy===null || !Number.isSafeInteger(changeJpy) || changeJpy===0 ||
+      (sequence!==undefined && !amount(sequence,1)))return unknown
+    if(events.some(e=>e.day===day && (sequence===undefined || e.sequence===undefined || e.sequence===sequence)))
+      return unknown
+    events.push({day,changeJpy,sequence})
+  }
+  events.sort((a,b)=>a.day-b.day || (a.sequence??0)-(b.sequence??0))
+  const balances:number[][]=[]
+  let received=0,spent=0,maximumTiedJpy=0,negativeDays=0,priorDay=0
+  for(const {day,changeJpy} of events){
+    if(received<spent)negativeDays+=day-priorDay
+    if(changeJpy>0)received+=changeJpy
+    else spent-=changeJpy
+    maximumTiedJpy=Math.max(maximumTiedJpy,spent-received)
+    balances.push([day,received-spent])
+    priorDay=day
+  }
+  if(received!==cashTerms.orderJpy || spent!==cashTerms.outlayJpy)return unknown
+  return {differenceJpy:received-spent,maximumTiedJpy,negativeDays,balances}
+}
+
+test('CASH-004 | 同じ注文100万円・支出70万円。前受と60日目の一括着金を比べる',()=>{
+  // Supply the first payment before the advance in the array. Only the
+  // observed sequence establishes that the advance arrived first.
+  assert.deepEqual(cashTiming([...spend,advance,balance]),{
+    differenceJpy:300_000,maximumTiedJpy:200_000,negativeDays:30,
+    balances:[[0,500_000],[0,100_000],[30,-200_000],[60,300_000]],
+  })
+  assert.deepEqual(cashTiming([...spend,bank(60,1_000_000)]),{
+    differenceJpy:300_000,maximumTiedJpy:700_000,negativeDays:60,
+    balances:[[0,-400_000],[30,-700_000],[60,300_000]],
+  })
+})
+
+test('CASH-004 | 日付や追加費用が不明。入金予定、契約、未回収、同日順不明も確定値にしない',()=>{
+  const unknown={differenceJpy:null,maximumTiedJpy:null,negativeDays:null,balances:null}
+  const incomplete:CashEvidence={source:'mock-bank',day:null,changeJpy:null}
+  const paid=[...spend,advance,balance]
+  assert.deepEqual(cashTiming([...paid,incomplete]),unknown)
+  // An expense on a different day has no same-day ordering ambiguity.
+  assert.deepEqual(cashTiming([...paid,{...incomplete,day:31}]),unknown)
+  // Remove only the amount of a known payment from the reconciled example.
+  assert.deepEqual(cashTiming([spend[0],{...spend[1],changeJpy:null},advance,balance]),unknown)
+  assert.deepEqual(cashTiming([...spend,advance,{...balance,day:null}]),unknown)
+  for(const source of ['plan','contract'] as const)
+    assert.deepEqual(cashTiming([...spend,advance,{...balance,source}]),unknown)
+  assert.deepEqual(cashTiming([...spend,advance]),unknown)
+  assert.deepEqual(cashTiming([spend[0],advance,balance]),unknown)
+  for(const sequence of [undefined,2])
+    assert.deepEqual(cashTiming([...spend,{...advance,sequence},balance]),unknown)
+})
 
 test('合成の国内請求PDF → 2発注の検収と前金 → 模擬振込 → 消込 → MFの再照合',async()=>{
   const doc=await PDFDocument.create()

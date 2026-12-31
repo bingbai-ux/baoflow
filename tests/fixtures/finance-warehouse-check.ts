@@ -179,11 +179,16 @@ function proofFor(receipt:JournalReceipt,attempts:readonly Synchronization[]):Pr
 
 // A single, scoped read of one bill and its history. The synthetic reader
 // supplies approval and book status separately from the BAO receipt match.
-export type WarehouseBookRead=Omit<WarehouseRead,'journals'> & {
+type BookStamp=Readonly<{companyId:string;officeId:string;invoiceId:string;version:string;retrievedAt:string}>
+type WarehouseBookData=Omit<WarehouseRead,'journals'> & {
   approval:{id:string;status:'approved'|'pending'|'revoked';ref:Ref;correctionOf?:WarehouseRead['correctionOf']}|null
-  book:{companyId:string;officeId:string;entries:readonly {
+  book:(BookStamp & {entries:readonly {
     status:'final'|'previous'|'pending';receipt:JournalReceipt;totalJpy:number
-  }[]}|null
+  }[]})|null
+}
+export type WarehouseBookRead=WarehouseBookData & {
+  // Local simulation of the provider's scoped version observations only.
+  versionAt:(stage:'before'|'after')=>BookStamp|null
 }
 
 // The one corrected shipment ID comes from the existing sample. Keep the
@@ -222,11 +227,15 @@ export function warehouseBookExample(){
   const a={status:'final',receipt:posting(1,'warehouse-A',null),totalJpy:407} as const
   const b={status:'final',receipt:posting(2,'warehouse-B','warehouse-A'),totalJpy:407} as const
   const previous={...a,status:'previous'} as const
-  const book={companyId:'demo',officeId:'demo-office',entries:[a]}
-  const first={assignment,documents:docs,attempts:original.attempts,book,
+  const scope={companyId:'demo',officeId:'demo-office',invoiceId:'invoice-A'}
+  const versionAt=(version:string)=>(stage:'before'|'after')=>({...scope,version,
+    retrievedAt:stage==='before'?'2026-01-06T00:00:01Z':'2026-01-06T00:00:03Z'})
+  const book={...scope,version:'book-G',retrievedAt:'2026-01-06T00:00:02Z',entries:[previous,b]}
+  const first={assignment,documents:docs,attempts:original.attempts,
+    versionAt:versionAt('book-F'),book:{...book,version:'book-F',entries:[a]},
     approval:{id:'approval-A',status:'approved',ref}} satisfies WarehouseBookRead
   const latest={assignment:complete.assignment,documents:complete.documents,attempts:complete.attempts,
-    correctionOf:complete.correctionOf,book:{...book,entries:[previous,b]},
+    correctionOf:complete.correctionOf,versionAt:versionAt('book-G'),book,
     approval:{id:'approval-B',status:'approved',ref:current,correctionOf:{ref,externalId:'warehouse-A',
       shipment:{from:'shipment-1',to:'corrected-shipment'}}}} satisfies WarehouseBookRead
   return {original,current,proposed,complete,first,latest,posting,a,b,previous,book}
@@ -246,7 +255,7 @@ async function lockWarehouseTasks(tx:Pick<PGlite,'query'>,actor:StaffScope,ref:R
 }
 
 type ActualCheck=Pick<Saved,'assignment_id'|'hold_id'|'evidence'|'journal_proof'|'correction'>
-function unknown(reason:'scope'|'pending'|'read'|'source'|'approval'|'history'|'book'){
+function unknown(reason:'scope'|'pending'|'read'|'source'|'approval'|'history'|'book'|'version'){
   return {state:'review',reason,count:null,totalJpy:null} as const
 }
 
@@ -276,9 +285,17 @@ function inspectWarehouseActual(saved:ActualCheck,actor:StaffScope,ref:Ref,read:
     return unknown('pending')
   const current=correction ?? {ref:evidence.assignment.ref,documents:evidence.documents,proof:original}
   if(!same(current.ref,ref))return unknown('source')
-  let data:WarehouseBookRead|null
-  try{data=structuredClone(read())}catch{return unknown('read')}
-  if(!data)return unknown('read')
+  let data:WarehouseBookData,versionAt:WarehouseBookRead['versionAt'],before:BookStamp|null
+  try{
+    const adapter=read()
+    if(!adapter)return unknown('read')
+    versionAt=adapter.versionAt
+    if(typeof versionAt!=='function')return unknown('version')
+    before=structuredClone(versionAt('before'))
+    if(!before)return unknown('version')
+    const {assignment,documents,attempts,correctionOf,approval,book}=adapter
+    data=structuredClone({assignment,documents,attempts,correctionOf,approval,book})
+  }catch{return unknown('read')}
   const {assignment,documents,attempts,correctionOf,approval,book}=data
   if(assignment?.actorId!==actor.actorId || assignment.id!==assignment_id || !same(assignment.ref,ref))
     return unknown('scope')
@@ -303,6 +320,16 @@ function inspectWarehouseActual(saved:ActualCheck,actor:StaffScope,ref:Ref,read:
     {...data,journals:book.entries.map(row=>row.receipt)},correctionOf?.externalId??null)
   if(decision.state!=='matched' || decision.externalId!==final.receipt.externalId ||
     review.fees.total!==final.totalJpy)return unknown('book')
+  // Only publish a result if the final observation still brackets the
+  // retrieved evidence. A matching invoice revision alone proves no such thing.
+  try{
+    const after=versionAt('after')
+    if(!after || !id(book.version) || book.invoiceId!==ref.invoiceId ||
+      ![before,after].every(mark=>mark.companyId===book.companyId && mark.officeId===book.officeId &&
+        mark.invoiceId===book.invoiceId && mark.version===book.version))return unknown('version')
+    const start=instantNs(before.retrievedAt),at=instantNs(book.retrievedAt),end=instantNs(after.retrievedAt)
+    if(start<instantNs(ref.asOf) || start>at || at>end || end>instantNs(exerciseNow))return unknown('version')
+  }catch{return unknown('version')}
   return {state:'confirmed',externalId:decision.externalId,count:1,totalJpy:final.totalJpy} as const
 }
 

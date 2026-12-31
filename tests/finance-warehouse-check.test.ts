@@ -378,7 +378,7 @@ test('訂正月報の単独照合 | 同額でも別版。未確認の請求・�
   assert.deepEqual(inspect(complete),{state:'matched',externalId:b.externalId})
 })
 
-test('確定帳簿 | 同じ月報の訂正前後とも1件407円。旧仕訳は来歴だけに残し、不明時は件数も返さない',async()=>{
+test('確定帳簿 | 同じ月報の訂正前後とも1件407円。旧仕訳は来歴だけに残し、不明時は件数も返さない',async t=>{
   const {original,current,proposed,complete,first,latest,posting,a,b,previous,book}=warehouseBookExample()
   const db=new PGlite()
   try{
@@ -442,6 +442,52 @@ test('確定帳簿 | 同じ月報の訂正前後とも1件407円。旧仕訳は�
     assert.equal(reads,1)
     await check(complete)
     assert.deepEqual(await actual(),after)
+    await t.test('帳簿の版 | 前後の根拠がない、対象が違う、取得時刻が逆行する場合は不明',async()=>{
+      await blocked(actual({versionAt:undefined}),'version')
+      for(const missing of ['before','after']){
+        await blocked(actual({versionAt:stage=>stage===missing?null:latest.versionAt(stage)}),'version')
+        await blocked(actual({versionAt:stage=>({...latest.versionAt(stage),
+          version:stage===missing?'':book.version})}),'version')
+      }
+      await blocked(actual({versionAt:stage=>{
+        if(stage==='after')throw Error('unavailable')
+        return latest.versionAt(stage)
+      }}),'version')
+      for(const change of [{version:''},{retrievedAt:''},{retrievedAt:'2026-01-06T00:00:00Z'},
+        {retrievedAt:'2026-01-06T00:00:03.000000001Z'}])
+        await blocked(actual({book:{...book,...change}}),'version')
+      await blocked(actual({versionAt:stage=>stage==='before'
+        ? {...latest.versionAt(stage),retrievedAt:'2026-01-05T23:59:59Z'}:latest.versionAt(stage)}),'version')
+      for(const change of [{companyId:'other'},{officeId:'other'},{invoiceId:'other'},
+        {retrievedAt:'2026-01-06T09:00:01.999999999+09:00'},{retrievedAt:'2026-01-06T00:00:04'},
+        {retrievedAt:'2027-01-05T00:00:00.000000001Z'}])
+        await blocked(actual({versionAt:stage=>stage==='after'
+          ? {...latest.versionAt(stage),...change}:latest.versionAt(stage)}),'version')
+      assert.deepEqual(await actual({book:{...book,retrievedAt:'2026-01-06T09:00:02+09:00'}}),after)
+    })
+    await t.test('帳簿の版 | 照合途中で改版。同額の旧明細を再利用せず現行版だけで復旧',async()=>{
+      const phases:string[]=[]
+      const mark=latest.versionAt('before')
+      const versionAt:WarehouseBookRead['versionAt']=stage=>{
+        phases.push(stage)
+        if(stage==='after')Object.assign(mark,latest.versionAt('after'),{version:'book-H'})
+        return mark
+      }
+      await blocked(readWarehouseActual(db,successor,request,current,()=>({
+        ...latest,versionAt,get book(){phases.push('book');return book},
+      })),'version')
+      assert.deepEqual(phases,['before','book','after'])
+      // The version changed again between the opening observation and the
+      // body. The adapter reuses its object, so the first observation must be copied.
+      Object.assign(mark,latest.versionAt('before'))
+      await blocked(actual({versionAt,book:{...book,version:'book-H'}}),'version')
+      const fresh:WarehouseBookRead['versionAt']=stage=>({...mark,
+        retrievedAt:stage==='before'?'2026-01-06T00:00:04Z':'2026-01-06T00:00:06Z'})
+      await blocked(actual({versionAt:fresh,book:{...book,retrievedAt:'2026-01-06T00:00:05Z'}}),'version')
+      const refreshed={...book,version:'book-H',retrievedAt:'2026-01-06T00:00:05Z'}
+      assert.deepEqual(await actual({versionAt:fresh,book:refreshed}),after)
+      assert.deepEqual(await savedCheck(),snapshot)
+    })
   }finally{await db.close()}
 })
 
