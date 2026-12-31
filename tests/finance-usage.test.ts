@@ -5,7 +5,7 @@ import { readFile } from 'node:fs/promises'
 import { buyer, carton, cupOffer, paperCup } from './fixtures/standard-cup'
 import { balance, plan, arrival } from './fixtures/finance-warehouse'
 import { assumedPlan, declaration, declaredPlan, dispatch, now, observed, sampleAuthority, sampleForecast,
-  shipped } from './fixtures/finance-usage'
+  shipped, type UsagePermission } from './fixtures/finance-usage'
 import { estimateUsage, type UsageStatement } from '../src/lib/finance/usage'
 import { forecastReplenishment } from '../src/lib/finance/warehouse'
 import { recordSuggestion, withdrawEstimate } from './fixtures/finance-stock'
@@ -83,6 +83,45 @@ test('同意の原本と一致しても、期間終了前の集計や全拠点�
   assert.equal(sampleForecast(current,reread).state,'forecast')
   current=null
   unknown(sampleForecast(declaration,reread))
+})
+
+test('再同意後は購入側の現行許諾と新申告だけを使い、同じ申告量でも旧予測を復活させない',()=>{
+  let current:UsageStatement|null=structuredClone(declaration)
+  let permission:UsagePermission|null=permit
+  let reads=0
+  const read=()=>{reads++;return current}
+  const forecast=(notice:UsageStatement)=>sampleForecast(notice,read,'none',()=>permission)
+  assert.equal(forecast(declaration).state,'forecast')
+  // Revocation can arrive before the old declaration is removed from a cache.
+  for(const changed of [null,{...permit,active:false},{...permit,actorId:'foreign'},{...permit,untilMs:now},
+    {...permit,scope:'stock-item' as const},{...permit,fromMs:now+1},{...permit,specRevision:'another'}]){
+    permission=changed
+    unknown(forecast(declaration))
+  }
+  unknown(sampleForecast(declaration,read,'none',()=>{throw Error('missing grant')}))
+  assert.equal(reads,1)
+  permission={...permit,consentRevision:2}
+  const fresh={...declaration,consentRevision:2,revision:3}
+  unknown(forecast(declaration))
+  unknown(forecast(fresh))
+  current=null
+  unknown(forecast(fresh))
+  current=fresh
+  unknown(sampleForecast(fresh,read))
+  const resumed=forecast(fresh)
+  assert.equal(resumed.state,'forecast')
+  assert.deepEqual([resumed.projection.origin.consentRevision,resumed.revision,resumed.confidence,
+    resumed.quantity,resumed.action],[2,3,'reported',100,'review'])
+  unknown(forecast(declaration))
+  // Withdrawing just the statement still requires a new record under that grant.
+  current=null
+  unknown(forecast(fresh))
+  current={...fresh,revision:5}
+  unknown(forecast(fresh))
+  assert.equal(forecast(current).state,'forecast')
+  permission={...permission,evidenceId:'unassigned'}
+  current={...current,evidenceId:'unassigned'}
+  unknown(forecast(current))
 })
 
 test('梱包版の文字が同じでも実棚の原本と異なる入数、外寸、重量や出典では予測しない',()=>{

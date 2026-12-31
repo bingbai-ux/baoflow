@@ -22,18 +22,30 @@ export const declaration:UsageStatement={...identity,source:'declared-estimate',
 export const declaredPlan={...plan,history:[],consentId:declaration.consentId}
 export const assumedPlan={...plan,history:[]}
 export const now=Date.parse(exerciseNow)
-export function sampleAuthority(record:UsageSignal|null,reference:UsageSignal=declaration):UsageAuthority{
-  return {...identity,actorId:buyer.actorId,itemId,locationId,scope:reference.scope,purpose:'replenishment',
-    evidenceId:reference.evidenceId,consentId:reference.consentId,consentRevision:1,active:true,
-    fromMs:Date.parse(reference.scope==='all-sites'?'2027-01-01':'2026-12-01'),untilMs:Date.parse('2027-02-01'),
-    allSitesPool:reference.scope==='all-sites',record}
+export type UsagePermission=Omit<UsageAuthority,'itemId'|'locationId'|'allSitesPool'|'record'>
+// The stand-alone examples have one pre-registered grant per source. Never
+// infer a newer permission from a statement that claims to have one.
+function initialPermission(initial:UsageSignal):UsagePermission{
+  return {...identity,actorId:buyer.actorId,scope:initial.scope,purpose:'replenishment',
+    evidenceId:initial.evidenceId,consentId:initial.consentId,consentRevision:initial.consentRevision,active:true,
+    fromMs:Date.parse(initial.scope==='all-sites'?'2027-01-01':'2026-12-01'),untilMs:Date.parse('2027-02-01')}
+}
+const registered={'declared-estimate':initialPermission(declaration),pos:initialPermission(observed),
+  'dispatch-estimate':initialPermission(dispatch)}
+const pool=registered['declared-estimate']
+const grantKeys=['actorId','clientId','sku','specRevision','packingRevision','unit',
+  'scope','purpose','consentId','evidenceId'] as const
+export function sampleAuthority(record:UsageSignal|null,reference:UsageSignal=declaration,
+  permission:UsagePermission=registered[reference.source]):UsageAuthority{
+  return {...permission,itemId,locationId,allSitesPool:reference.scope==='all-sites',record}
 }
 
 // This isolated, read-only screen consumes the latest snapshot from the exercise.
 // It grants no order authority. On withdrawal, it does not reuse any prior value.
 export type Inbound='none'|'scheduled'|'late'|'tentative'
 export function sampleForecast(usage:UsageStatement|null|'pos'|'dispatch',
-  readUsage?:(()=>UsageStatement|null),inbound:Inbound='none'){
+  readUsage?:(()=>UsageStatement|null),inbound:Inbound='none',
+  readPermission:()=>UsagePermission|null=()=>pool){
   const arrivals=inbound==='none'?[]:inbound==='scheduled'?[arrival]:inbound==='late'?[{...arrival,eta:'2027-01-15'}]:
     inbound==='tentative'?[{...arrival,confidence:'tentative' as const}]:null
   if(!arrivals)return unknownUsage('入荷予定の見本を確認してください。')
@@ -41,7 +53,15 @@ export function sampleForecast(usage:UsageStatement|null|'pos'|'dispatch',
   if(usage==='dispatch')return estimateUsage(buyer,cupOffer,shipped,{...assumedPlan,arrivals},dispatch,sampleAuthority(dispatch,dispatch),now)
   if(!usage)return estimateUsage(buyer,cupOffer,balance,declaredPlan,usage,null,now)
   if(!readUsage)return unknownUsage('使用量の原本を読み直せません。')
-  let current:UsageStatement|null
-  try{current=readUsage()}catch{return unknownUsage('使用量の原本の再取得に失敗しました。')}
-  return estimateUsage(buyer,cupOffer,balance,{...declaredPlan,arrivals},usage,sampleAuthority(current),now)
+  let authority:UsageAuthority
+  try{
+    const grant=readPermission()
+    if(!grant || grant.active!==true || !grantKeys.every(key=>grant[key]===pool[key]) ||
+      !Number.isSafeInteger(grant.consentRevision) || grant.consentRevision<1 || grant.consentRevision!==usage.consentRevision ||
+      !Number.isSafeInteger(grant.fromMs) || !Number.isSafeInteger(grant.untilMs) ||
+      !(grant.fromMs<=now && now<grant.untilMs))
+      return unknownUsage('現行の許諾と新しい使用量の申告を確認してください。')
+    authority=sampleAuthority(readUsage(),declaration,grant)
+  }catch{return unknownUsage('許諾と使用量の原本の再取得に失敗しました。')}
+  return estimateUsage(buyer,cupOffer,balance,{...declaredPlan,arrivals},usage,authority,now)
 }
