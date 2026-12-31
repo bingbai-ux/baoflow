@@ -9,12 +9,13 @@ import {pathToFileURL} from 'node:url'
 import {chromium} from 'playwright'
 import preview from './previews/preview.ts'
 
-export async function offlineReview(t,{allowGenerated=false,history=false,paired=false,engine='chrome'}={}){
+export async function offlineReview(t,{allowGenerated=false,history=false,paired=false,engine='chrome',recipient=false}={}){
   assert.ok(typeof history==='boolean' && (engine==='chrome'||engine?.name?.()==='webkit'))
   const stack=process.env.BAO_TEST_STACK
-  const file=history?process.env.BAO_HQ_HISTORY_HTML:process.env.BAO_HQ_PREVIEW_HTML
+  if(recipient)assert.ok(history && allowGenerated && !paired && stack==='isolated' && engine==='chrome')
+  const file=recipient?undefined:history?process.env.BAO_HQ_HISTORY_HTML:process.env.BAO_HQ_PREVIEW_HTML
   if(file||!allowGenerated)assert.ok(file&&stack==='isolated','Supply the pinned HTML in an isolated review snapshot')
-  const html=await preview.previewHtml(history?'hq-history':'handoff')
+  const html=await preview.previewHtml(history?'hq-history':'handoff',recipient)
   let path
   if(file){
     assert.ok(file.endsWith('.html'))
@@ -27,7 +28,7 @@ export async function offlineReview(t,{allowGenerated=false,history=false,paired
   }
   const bytes=await readFile(path)
   assert.ok(bytes.equals(Buffer.from(html)),'Supplied file differs from the pinned mock')
-  t.diagnostic(JSON.stringify({source:file?'specified':'generated',isolated:stack==='isolated',
+  t.diagnostic(JSON.stringify({source:recipient?'test-recipient':file?'specified':'generated',isolated:stack==='isolated',
     bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')}))
   const url=pathToFileURL(path).href
   let otherUrl

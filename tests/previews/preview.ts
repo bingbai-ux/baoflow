@@ -30,20 +30,39 @@ function separateCart(): Plugin {
   }}
 }
 
-async function historyScreen(){
+// Only the in-process test opts in to the existing DraftClient seam.
+// The normal builder emits the original script with no browser callbacks.
+async function historyScreen(withRecipient=false){
   // Only the isolated combined worktree contains the stock and commerce fixtures.
   const file='./hq-history-data.mjs'
   const {prepareHistory}=await import(file)
   const encoded=JSON.stringify(prepareHistory())
-  return `import {makeHistory} from './tests/previews/hq-history-shop.mjs'
+  const original=`import {makeHistory} from './tests/previews/hq-history-shop.mjs'
     const screens=makeHistory(${encoded})`
+  if(!withRecipient)return original
+  assert.equal(process.env.BAO_TEST_STACK,'isolated')
+  return original+`
+    import {cloneElement} from 'react'
+    const inspect=screens.inspect
+    screens.inspect=async expired=>{
+      const choice=await inspect(expired)
+      if(expired || !choice.open)return choice
+      return {...choice,open:async()=>{
+        const cart=await choice.open()
+        const {acceptHistory:accept,readHistory:status}=window
+        if(!cart.props.resume || typeof cart.props.onReview!=='function' || cart.props.draftClient ||
+          typeof accept!=='function' || typeof status!=='function')throw Error('Expected the isolated history recipient')
+        return cloneElement(cart,{onReview:undefined,draftClient:{accept,status}})
+      }}
+    }`
 }
 
-export async function previewHtml(name: Preview) {
+export async function previewHtml(name: Preview, recipient=false) {
+  if(recipient)assert.equal(name,'hq-history')
   if (!['product','commerce','finance','growth','handoff','hq-history'].includes(name)) throw Error('Unknown exercise')
   // Only the explicit integration run needs the five independent review branches.
   const history=name==='hq-history'
-  const screens = history ? await historyScreen() : name === 'handoff' ? `import Product,{blankShape} from './tests/previews/product'
+  const screens = history ? await historyScreen(recipient) : name === 'handoff' ? `import Product,{blankShape} from './tests/previews/product'
     import {MaterialStudy} from './tests/previews/product.materials'
     import CheckoutDemo,{ReceiptCheck} from './tests/previews/commerce'
     const shape=blankShape()
@@ -79,6 +98,7 @@ export async function previewHtml(name: Preview) {
   const script=result.outputFiles.find(file=>file.path.endsWith('.js'))
   assert.ok(script)
   if(history){
+    for(const binding of ['acceptHistory','readHistory'])assert.equal(script.text.includes(binding),recipient)
     assert.ok(script.text.includes('bao-history-exercise-v1') && !script.text.includes('bao-commerce-exercise-v1'))
     assert.ok(!Object.keys(result.metafile.inputs).some(p=>p.includes('finance/')||p.includes('hq-history-data.')))
   }

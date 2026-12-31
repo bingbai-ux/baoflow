@@ -55,7 +55,7 @@ async function workspace(tx){
   return result
 }
 
-export async function openCase(t,expired){
+export async function historyFixture(t,expired){
   const db=new PGlite()
   t.after(()=>db.close())
   await setup(db)
@@ -85,6 +85,24 @@ export async function openCase(t,expired){
     assert.deepEqual(view.line,line)
     assert.equal(view.totalJpy,2787)
   }
+  const verifyDraft=async receipt=>{
+    assert.equal(receipt.dealId,cases.caseId)
+    const {fingerprint}=receipt
+    const entries=await saved()
+    assert.equal(entries.length,1)
+    const {draft}=entries[0]
+    assert.deepEqual([draft.state,draft.dealId,draft.requestId,draft.lines,draft.fingerprint],
+      ['checked',cases.caseId,receipt.requestId,[line],fingerprint])
+    assert.doesNotMatch(JSON.stringify(draft),/agreementId|offerId|invoice|reservation|payment_conditions|grossJpy/)
+    return entries
+  }
+  return {view,saved,counts,verifyDraft,expire:()=>sample.setDeadline(state,expiredAt),
+    freshView:()=>history.reviewHistory(transact,sourceId),
+    verifyOriginal:async()=>assert.deepEqual(await originals(),before)}
+}
+
+export async function openCase(t,expired){
+  const {view,saved,counts,verifyDraft,verifyOriginal}=await historyFixture(t,expired)
   return async(page,trace)=>{
     if(expired){
       assert.equal(trace.reserved,undefined)
@@ -104,16 +122,11 @@ export async function openCase(t,expired){
       assert.deepEqual(trace.accepted,[pending.selection])
       const receipt=await view.accept(intent,{payment,fingerprint})
       assert.deepEqual(receipt,{state:'review',dealId:cases.caseId,requestId:pending.requestId,fingerprint})
-      const entries=await saved()
-      assert.equal(entries.length,1)
-      const {draft}=entries[0]
-      assert.deepEqual([draft.state,draft.dealId,draft.requestId,draft.lines,draft.fingerprint],
-        ['checked',cases.caseId,receipt.requestId,[line],fingerprint])
-      assert.doesNotMatch(JSON.stringify(draft),/agreementId|offerId|invoice|reservation|payment_conditions|grossJpy/)
+      const entries=await verifyDraft(receipt)
       assert.deepEqual(await view.status(pending.requestId),receipt)
       assert.deepEqual(await saved(),entries)
     }
-    assert.deepEqual(await originals(),before)
+    await verifyOriginal()
     for(const key of ['workspace','basis','agreement','agreedLine','supply'])assert.equal(counts[key],expired?1:5)
     return {reads:{...counts},confirmedDrafts:(await saved()).length,lookups:expired?0:1,
       orderApprovals:0,originalUnchanged:true}

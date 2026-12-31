@@ -5,7 +5,7 @@ import {test} from 'node:test'
 import {mkdir} from 'node:fs/promises'
 import {join} from 'node:path'
 import {offlineReview} from './hq-offline.mjs'
-import {openCase} from './hq-history-read.mjs'
+import {historyFixture,openCase} from './hq-history-read.mjs'
 
 const add='同じ仕様でカートに入れる'
 const back='注文履歴に戻る'
@@ -366,3 +366,176 @@ for(const width of [390,1280])test('history keeps the previous file separate and
   assert.match(await old.locator('.co-item:visible').innerText(),/デザイン D2/)
   await close()
 })
+
+// A generated test-only harness connects the existing checkout to the
+// local recipient while the screen is active. No callback enters either
+// downloadable example. We never mark a button click as a saved draft.
+for(const [kind,width] of [['delayed',1280],['lost',390],['expired',390],['closed',320]]){
+  test('history recipient | '+kind+' acknowledgement '+width+'px',{timeout:28000},async t=>{
+    const open=await offlineReview(t,{history:true,recipient:true,allowGenerated:true})
+    const {page,phone,url,close,another,reopen}=await open(width)
+    const {press,see,button,change}=act(page,phone)
+    const {view,expire,saved,verifyDraft,verifyOriginal,freshView}=await historyFixture(t,false)
+    const submissions=[],lookups=[]
+    const entered=Promise.withResolvers(),allow=Promise.withResolvers()
+    const arrived=Promise.withResolvers(),release=Promise.withResolvers()
+    t.after(()=>{allow.resolve();release.resolve()})
+    await page.exposeFunction('acceptHistory',async(intent,confirmation)=>{
+      submissions.push({intent,confirmation})
+      entered.resolve()
+      await allow.promise
+      let reply
+      try{reply=await view.accept(intent,confirmation)}
+      catch(error){
+        arrived.resolve({error})
+        throw error
+      }
+      arrived.resolve({reply})
+      if(kind==='lost' || kind==='closed')throw Error('Dropped the synthetic reply after commit')
+      await release.promise
+      return reply
+    })
+    await page.exposeFunction('readHistory',async requestId=>{
+      const found=await view.status(requestId)
+      lookups.push({requestId,found})
+      // The first response belongs to different terms. It cannot release a pending confirmation.
+      return lookups.length===1 && found ? {...found,fingerprint:'other'} : found
+    })
+    await ready(page,url)
+    await observe(page)
+    await press(add)
+    await see('カート')
+    await press('注文内容を確認')
+    await see('注文内容の確認')
+    if(kind==='expired')expire()
+    await press('確認を完了')
+    await entered.promise
+    assert.equal(submissions.length,1)
+    const {intent,confirmation}=submissions[0]
+    const trace=await evidence(page)
+    const pending=trace.reserved.pending
+    const done=page.getByRole('heading',{name:'注文内容を確認しました',exact:true})
+    assert.deepEqual([intent.requestId,intent.dealId,intent.lines,confirmation],
+      [pending.requestId,null,[view.line],{payment:'transfer',fingerprint:pending.fingerprint}])
+    assert.equal(trace.accepted,undefined)
+    assert.equal(await done.count(),0)
+    assert.deepEqual(trace.writes,[[1,false,0,1],[2,true,0,1]])
+    assert.deepEqual(await saved(),[])
+    assert.ok(await button(back).isDisabled())
+    assert.ok(await page.locator('main[aria-busy="true"]').isVisible())
+    allow.resolve()
+    const {reply,error}=await arrived.promise
+    assert.ifError(error)
+    if(kind==='expired'){
+      assert.equal(reply.state,'quote')
+      assert.equal(reply.reason,'有効な価格を再確認してください')
+      assert.deepEqual(await saved(),[])
+      release.resolve()
+      await page.getByRole('alert').filter({hasText:reply.reason}).waitFor()
+      const finish=button('確認を完了')
+      assert.ok(await finish.isDisabled())
+      await finish.evaluate(b=>b.click())
+      assert.equal(submissions.length,1)
+      assert.equal(await done.count(),0)
+      // The offline scenario switch represents a fresh price read. There
+      // is no automatic price feed or automatic redirect in the mock.
+      await press(back)
+      await change('expired')
+      await press(quote)
+      await press('見積条件を確認')
+      await see('見積依頼の下書き')
+      const details=await page.locator('main').innerText()
+      assert.match(details,/デザイン D1/)
+      assert.match(details,/希望数量\s*100個/)
+      assert.doesNotMatch(details,/2,787|¥|確認を完了/)
+      assert.deepEqual((await evidence(page)).writes,[[1,false,0,1],[2,true,0,1],[3,false,0,1]])
+      assert.equal(await view.status(pending.requestId),null)
+      assert.deepEqual(await saved(),[])
+    }else{
+      assert.equal(reply.state,'review')
+      assert.equal(reply.requestId,pending.requestId)
+      assert.equal(reply.fingerprint,pending.fingerprint)
+      const first=await verifyDraft(reply)
+      if(kind==='closed'){
+        await see('下書きの受付を確認中です')
+        const next=await reopen()
+        assert.ok(page.isClosed())
+        const fresh=await freshView()
+        assert.equal(fresh.state,'ready')
+        const {button:nextButton,press:again}=act(next,phone)
+        // Observe both callbacks without sharing the former tab's access.
+        // A displayed number alone must not release or resend the draft.
+        const called=[]
+        for(const name of ['acceptHistory','readHistory']){
+          await next.exposeFunction(name,()=>{called.push(name);throw Error('Unexpected request')})
+        }
+        await next.reload()
+        await nextButton('読み直す').waitFor()
+        await observe(next)
+        await again('読み直す')
+        await nextButton('読み直す').waitFor()
+        const shown=await next.locator('.hx-number bdi').innerText()
+        assert.equal(shown,pending.requestId)
+        assert.match(await next.locator('.hx-budget').innerText(),/再送せず、担当者/)
+        assert.equal(await nextButton(/同じ仕様|確認を完了|注文内容を確認|カート|受付記録を確認/).count(),0)
+        assert.equal(await fresh.status(shown),null)
+        // A separate test-side lookup with the retained original view
+        // verifies the saved record. It is not recovery by the new tab.
+        assert.deepEqual(await view.status(shown),reply)
+        assert.deepEqual(await saved(),first)
+        assert.deepEqual((await evidence(next)).writes,[])
+        assert.equal(submissions.length,1)
+        assert.deepEqual([called,lookups],[[],[]])
+        await verifyOriginal()
+        assert.equal(next.url(),url)
+        assert.ok(await next.evaluate(()=>!navigator.onLine))
+        return close()
+      }
+      if(kind==='delayed'){
+        // The database write is committed but no reply has reached the browser.
+        assert.equal(await done.count(),0)
+        assert.deepEqual((await evidence(page)).writes,trace.writes)
+        assert.ok(await button(back).isDisabled())
+        assert.ok(await page.locator('main[aria-busy="true"]').isVisible())
+        release.resolve()
+      }else{
+        await see('下書きの受付を確認中です')
+        assert.equal(await button('確認を完了').count(),0)
+        await press('受付記録を確認')
+        await page.getByText(/一致する受付記録がありません/).waitFor()
+        assert.deepEqual((await evidence(page)).writes,trace.writes)
+        assert.equal(await done.count(),0)
+        assert.deepEqual(await saved(),first)
+        // A second tab must preserve the unresolved number across reload
+        // without replacing the first tab's status-only recovery path.
+        const other=await another()
+        const {button:otherButton}=act(other,phone)
+        for(let visit=0;visit<2;visit++){
+          if(visit)await other.reload()
+          await otherButton('読み直す').waitFor()
+          assert.equal(await other.locator('.hx-number bdi').innerText(),pending.requestId)
+          assert.equal(await otherButton(/同じ仕様|確認を完了|注文内容を確認|カート/).count(),0)
+        }
+        assert.equal(submissions.length,1)
+        assert.deepEqual(await saved(),first)
+        await press('受付記録を確認')
+      }
+      await see('注文内容を確認しました')
+      await page.getByText('演習用の案件に下書きを保存しました。').waitFor()
+      const after=await evidence(page)
+      assert.deepEqual(after.accepted,[pending.selection])
+      assert.deepEqual(after.writes,[[1,false,0,1],[2,true,0,1],[3,false,1,0]])
+      assert.deepEqual(await saved(),first)
+      await page.reload()
+      await page.getByText('この内容は確認済みです',{exact:true}).waitFor()
+      assert.equal(await button(add).count(),0)
+      assert.deepEqual(await saved(),first)
+    }
+    assert.deepEqual(lookups,Array.from({length:kind==='lost'?2:0},()=>({requestId:pending.requestId,found:reply})))
+    assert.equal(submissions.length,1)
+    await verifyOriginal()
+    assert.equal(page.url(),url)
+    assert.ok(await page.evaluate(()=>!navigator.onLine))
+    await close()
+  })
+}
