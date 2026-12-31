@@ -50,8 +50,13 @@ const require=createRequire(import.meta.url)
 const {claimDraft,currentEvent,currentRecord,exerciseConnection,isolatedJob,setupArchive}=require('./fixtures/growth-archive.ts')
 const {id,pilot,mockPlanner,accepted,reviewer,alternateIdentity}=require('./fixtures/growth.ts')
 const {sales}=require('./fixtures/standard-cup.ts')
+const {dateInJapan}=require('../src/lib/leads/lead.ts')
 const policy={...pilot,maxUnits:5}
-const started=currentEvent(),record=currentRecord()
+const started=currentEvent(),sample=currentRecord()
+// Keep the sample licence valid across the next business-day boundary,
+// including a trial started just before midnight in Japan.
+const day=86400000
+const record={...sample,guide:{...sample.guide,validUntil:new Date(Date.now()+2*day).toISOString()}}
 const other={...started,eventId:id(4320),sourceId:id(4321),
   lead:{...started.lead,leadId:id(4321),clientId:id(4322),contactId:id(4323)}}
 const alternate={...record,ref:other.lead,evidence:{...record.evidence,contact_id:other.lead.contactId,
@@ -123,7 +128,8 @@ async function isolated(run){
 
 async function marketing(project){
   const first=session(project),second=session(project)
-  let original,firstPid,secondPid
+  let original,verdict,midnight,firstPid,secondPid
+  const campaign=flow=>flow.campaign(sales,started.eventId,(lead,date)=>({lead,date}))
   try{
     step='independent connections and pinned queue'
     firstPid=Number(await first.sql(bootstrap))
@@ -156,7 +162,8 @@ async function marketing(project){
       await waitForLock(first,secondPid)
     })
     step='independent workers and durable budget'
-    const worker=isolatedJob(gate,record,model,policy).flow
+    const sessionJob=isolatedJob(gate,record,model,policy)
+    const {flow:worker}=sessionJob
     original=await worker.prepare(started,sales)
     assert.match(await admission,/上限/)
     assert.equal(await second.sql(total),'1|2|0')
@@ -169,6 +176,18 @@ async function marketing(project){
     assert.match(await assessment,/審査の最新|審査済み/)
     assert.equal(await second.sql(total),'1|2|1')
     assert.deepEqual(await worker.handoff(sales,started.eventId),started.lead)
+    step='hold a decision at midnight without withdrawing or reserving again'
+    assert.equal(worker.reviews.length,1)
+    verdict=worker.reviews[0]
+    midnight=Date.parse(dateInJapan(new Date(verdict.at))+'T00:00:00+09:00')+day
+    assert.ok(midnight>verdict.at && midnight<Date.parse(record.guide.validUntil))
+    let samples=0
+    sessionJob.source.now=()=>++samples===1?midnight-1:midnight
+    await assert.rejects(campaign(worker),/時刻.*保留/)
+    assert.equal(samples,2)
+    assert.equal(await second.sql(total),'1|2|1')
+    assert.equal(await second.sql('select count(*) from test_growth.withdrawals'),'0')
+    assert.equal(calls,1)
     step='shut down original clients'
   }finally{await Promise.all([first.close(),second.close()])}
 
@@ -182,8 +201,15 @@ async function marketing(project){
     const db=exerciseConnection(resumed.sql)
     const revive=()=>isolatedJob(db,record,model,policy)
     const worker=revive()
+    worker.source.now=()=>midnight
     assert.deepEqual(await worker.flow.prepare(started,sales),original)
     assert.deepEqual(await worker.flow.handoff(sales,started.eventId),started.lead)
+    step='resume the same reviewed draft on the new day'
+    assert.deepEqual(await campaign(worker.flow),{lead:started.lead,date:dateInJapan(new Date(midnight))})
+    assert.deepEqual(worker.flow.reviews,[verdict])
+    assert.equal(await resumed.sql(total),'1|2|1')
+    assert.equal(await resumed.sql('select count(*) from test_growth.withdrawals'),'0')
+    assert.equal(calls,1)
     await assert.rejects(isolatedJob(db,alternate,model,policy).flow.prepare(other,sales),/上限/)
     assert.equal(await resumed.sql(total),'1|2|1')
     assert.equal(await resumed.sql("select count(*) from bao_jobs.work where kind<>'draft'"),'0')
@@ -271,4 +297,4 @@ async function salesWithdrawal(project){
 
 await isolated(marketing)
 await isolated(salesWithdrawal)
-console.log('PASS isolated growth: marketing 4 verified waits, sales 1 withdrawal wait. Each used 2 backends, 1 draft, 1 review, 2/5 units. Fresh backends recovered marketing and held sales. Both sandboxes removed.')
+console.log('PASS isolated growth: marketing 4 verified waits, sales 1 withdrawal wait. Each used 2 backends, 1 draft, 1 review, 2/5 units. Fresh backends recovered marketing across midnight and held sales. Both sandboxes removed.')
