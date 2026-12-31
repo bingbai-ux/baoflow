@@ -1,0 +1,297 @@
+// Exercise a single new offline file. Test inputs are synthetic and the only
+// permitted navigation is the exact file whose bytes were checked on entry.
+import assert from 'node:assert/strict'
+import {test} from 'node:test'
+import {mkdir} from 'node:fs/promises'
+import {join} from 'node:path'
+import {offlineReview} from './hq-offline.mjs'
+
+const add='同じ仕様でカートに入れる'
+const back='注文履歴に戻る'
+const quote='同じ仕様で見積へ'
+const waitCart='カートの確認を続ける'
+const keepCart='今のカートを確認'
+function act(page,phone){
+  const button=name=>page.getByRole('button',{name,exact:typeof name==='string'})
+  const press=async name=>phone?button(name).tap():button(name).click()
+  const see=async name=>page.getByRole('heading',{name,exact:true}).waitFor()
+  const change=async value=>page.getByRole('combobox',{name:'表示例'}).selectOption(value)
+  const idle=async()=>page.locator('main[aria-busy="false"]').waitFor()
+  return {button,press,see,change,idle}
+}
+async function ready(page,url){
+  await page.goto(url)
+  await page.getByRole('button',{name:add}).waitFor()
+  assert.ok(await page.evaluate(()=>!navigator.onLine))
+}
+async function snap(page,width,url,key,engine='chrome'){
+  assert.equal(page.url(),url)
+  assert.equal(await page.locator('form,a[href]').count(),0)
+  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'overflow '+key)
+  if(!process.env.BAO_PREVIEW_OUTPUT)return
+  const dir=process.env.BAO_PREVIEW_OUTPUT
+  await mkdir(dir,{recursive:true})
+  await page.evaluate(async()=>{await document.fonts.ready;scrollTo(0,0)})
+  await page.screenshot({path:join(dir,'history-'+engine+'-'+width+'-'+key+'.png'),fullPage:true,animations:'disabled'})
+}
+
+// Inspect only the in-browser exercise writes. Hold the UI completion while a
+// write has committed, or roll back its final acknowledgement for the recovery case.
+async function observe(page,scenario='ordinary'){
+  await page.evaluate(mode=>{
+    const open=IDBFactory.prototype.open
+    const put=IDBObjectStore.prototype.put
+    const seen=window.historyReview={stores:[],writes:[],blocked:false,pending:null}
+    IDBFactory.prototype.open=function(...args){
+      seen.stores.push(args[0])
+      return open.apply(this,args)
+    }
+    IDBObjectStore.prototype.put=function(value,key){
+      const tx=this.transaction
+      const trace=[value.revision,!!value.pending,value.accepted.length,value.lines.length]
+      if(value.pending)seen.pending=value.pending.requestId
+      if(mode==='lost' && value.accepted.length && !seen.blocked){
+        seen.blocked=true
+        tx.abort()
+        return
+      }
+      tx.addEventListener('complete',()=>seen.writes.push(trace))
+      if(mode==='hold' && value.revision===2){
+        const finish=tx.oncomplete
+        tx.oncomplete=event=>{window.finishHistoryWrite=()=>finish.call(tx,event)}
+      }
+      return put.call(this,value,key)
+    }
+  },scenario)
+}
+async function evidence(page){
+  const state=await page.evaluate(()=>window.historyReview)
+  assert.ok(state.stores.every(s=>s==='bao-history-exercise-v1'))
+  return state
+}
+
+test('history cannot be reopened while the revised cart is saving',async t=>{
+  const open=await offlineReview(t,{history:true})
+  const {page,phone,url,close}=await open(390)
+  const {press,button,see,idle}=act(page,phone)
+  await ready(page,url)
+  await observe(page,'hold')
+  await press(add)
+  await see('カート')
+  await press('数量変更')
+  await press(/^5,000個/)
+  await press('変更を反映')
+  await page.waitForFunction(()=>typeof window.finishHistoryWrite==='function')
+  await page.locator('main[aria-busy="true"]').waitFor()
+  assert.ok(await button(back).isDisabled(),'a delayed save still allows leaving the checkout')
+  await button(back).evaluate(b=>b.click())
+  assert.equal(await page.locator('.hx-wrap').count(),0)
+  await page.evaluate(()=>window.finishHistoryWrite())
+  await idle()
+  await see('カート')
+  await press(back)
+  await button(keepCart).waitFor()
+  await press(keepCart)
+  await see('カート')
+  assert.match(await page.locator('.co-item').innerText(),/5,000個/)
+  assert.deepEqual((await evidence(page)).writes,[[1,false,0,1],[2,false,0,1]])
+  await close()
+})
+
+test('history identifies an unresolved receipt after a failed acknowledgement and never resends',async t=>{
+  const open=await offlineReview(t,{history:true})
+  const {page,phone,url,close,reopen}=await open(320)
+  const {press,see}=act(page,phone)
+  await ready(page,url)
+  await observe(page,'lost')
+  await press(add)
+  await press('注文内容を確認')
+  await see('注文内容の確認')
+  await press('確認を完了')
+  await page.getByRole('button',{name:'最新のカートを読み直す'}).waitFor()
+  const {pending,writes,blocked}=await evidence(page)
+  assert.ok(blocked && pending)
+  assert.deepEqual(writes,[[1,false,0,1],[2,true,0,1]])
+  const next=await reopen()
+  await next.getByRole('button',{name:'読み直す'}).waitFor()
+  await observe(next)
+  const {button,press:again}=act(next,phone)
+  for(let i=0;i<2;i++){
+    await button('読み直す').waitFor()
+    const text=await next.locator('.hx-budget').innerText()
+    assert.ok(text.includes(pending) && text.includes('再送') && text.includes('担当'),'no reference or recovery guidance')
+    assert.equal(await button(/同じ仕様|確認を完了|注文内容を確認|カート/).count(),0)
+    if(!i)await again('読み直す')
+  }
+  await snap(next,320,url,'pending')
+  assert.deepEqual((await evidence(next)).writes,[])
+  await close()
+})
+
+for(const width of [320,390,1280])historyBrowser('chrome',width)
+
+export function historyBrowser(browser,width){
+  const engine=browser==='chrome'?browser:browser.name()
+  test(engine+' '+width+'px: history to current quote or one fresh confirmation',async t=>{
+    const open=await offlineReview(t,{history:true,engine:browser})
+    const {page,phone,url,close,reopen,loadFile}=await open(width)
+    const {press,see,button,change}=act(page,phone)
+    await loadFile(page)
+    await button(add).waitFor()
+    assert.ok(await page.evaluate(()=>!navigator.onLine))
+    await observe(page)
+    const sample=key=>snap(page,width,url,key,engine)
+    assert.match(await page.locator('article').innerText(),/紙カップ 350ml[\s\S]*D1[\s\S]*100個（1箱）[\s\S]*一括[\s\S]*2,787円/)
+    assert.equal(await page.locator('article button').count(),1)
+    assert.ok(await button(add).evaluate(el=>el.getBoundingClientRect().bottom<=innerHeight))
+    await sample('order')
+    assert.ok(await page.getByRole('combobox',{name:'表示例'}).evaluate(el=>el.getBoundingClientRect().height>=44))
+    await change('expired')
+    await button(quote).waitFor()
+    assert.equal(await button(add).count(),0)
+    assert.doesNotMatch(await page.locator('article').innerText(),/2,787/)
+    assert.ok(await button(quote).evaluate(el=>el.getBoundingClientRect().bottom<=innerHeight))
+    await sample('expired')
+    await press(quote)
+    await see('見積の条件')
+    const quantity=page.getByRole('textbox',{name:/希望数量/})
+    assert.equal(await quantity.inputValue(),'100')
+    assert.match(await page.locator('main').innerText(),/デザイン D1/)
+    for(const value of ['','0','2.8','-1','9007199254740992']){
+      await quantity.fill(value)
+      assert.ok(await button('見積条件を確認').isDisabled())
+      assert.equal(await quantity.getAttribute('aria-invalid'),'true')
+    }
+    await quantity.fill('100')
+    await button('見積条件を確認').waitFor()
+    assert.equal(await button(/カートに入れる|注文内容を確認|確認を完了/).count(),0)
+    assert.doesNotMatch(await page.locator('main').innerText(),/2,787/)
+    await sample('quantity')
+    await press('見積条件を確認')
+    await see('見積依頼の下書き')
+    assert.match(await page.locator('.co-end').innerText(),/デザイン D1[\s\S]*100個[\s\S]*価格は期限切れ/)
+    await sample('quote')
+    await press('条件を見直す')
+    await quantity.fill('250')
+    await press('見積条件を確認')
+    await see('見積依頼の下書き')
+    assert.match(await page.locator('main').innerText(),/デザイン D1[\s\S]*250個/)
+    assert.doesNotMatch(await page.locator('main').innerText(),/2,787/)
+    assert.deepEqual((await evidence(page)).stores,[])
+    await press(back)
+    await button(quote).waitFor()
+    assert.equal(await page.getByRole('combobox',{name:'表示例'}).inputValue(),'expired')
+    await change('ready')
+    await button(add).waitFor()
+    const spec=page.getByText('仕様と価格の詳細',{exact:true})
+    await spec.focus()
+    await spec.press('Enter')
+    assert.match(await page.locator('details').innerText(),/90 mm[\s\S]*110 mm[\s\S]*2027\/01\/31/)
+    await sample('details')
+    await spec.press('Enter')
+    if(!phone){
+      await button(add).focus()
+      await button(add).press('Enter')
+    }else await press(add)
+    await see('カート')
+    assert.equal(await page.locator('.co-item').count(),1)
+    assert.match(await page.locator('.co-item').innerText(),/デザイン D1[\s\S]*100個/)
+    assert.equal(await page.getByRole('combobox',{name:'支払い方法'}).inputValue(),'transfer')
+    assert.equal(await page.locator('.co-total strong').innerText(),'¥2,787')
+    await sample('cart')
+    await press('注文内容を確認')
+    await see('注文内容の確認')
+    await sample('confirm')
+    assert.equal((await evidence(page)).pending,null)
+    await press('カートに戻る')
+    await see('カート')
+    await press(back)
+    await button(waitCart).waitFor()
+    await sample('saved')
+    assert.equal(await button(add).count(),0)
+    await press(waitCart)
+    await see('カート')
+    await press('注文内容を確認')
+    assert.deepEqual((await evidence(page)).writes,[[1,false,0,1]])
+    await press('確認を完了')
+    await see('注文内容を確認しました')
+    const {writes,pending}=await evidence(page)
+    assert.deepEqual(writes,[[1,false,0,1],[2,true,0,1],[3,false,1,0]])
+    assert.ok(pending && !pending.endsWith('000000000011') && !pending.endsWith('000000000013'))
+    assert.match(await page.locator('.co-end').innerText(),/注文・在庫の確保・決済は行いません/)
+    await sample('complete')
+    const reopened=await reopen()
+    assert.ok(await reopened.evaluate(()=>!navigator.onLine))
+    await reopened.getByText('この内容は確認済みです',{exact:true}).waitFor()
+    assert.equal(await reopened.getByRole('button',{name:add}).count(),0)
+    await snap(reopened,width,url,'checked',engine)
+    await close()
+  })
+}
+
+test('a second tab cannot overwrite a different cart, including a trip through quote-only mode',async t=>{
+  const open=await offlineReview(t,{history:true})
+  const {page,url,close,another}=await open(1280)
+  await ready(page,url)
+  await observe(page)
+  const second=await another()
+  const a=act(page,false),b=act(second,false)
+  await b.button(add).waitFor()
+  await observe(second)
+  await a.press(add)
+  await a.see('カート')
+  await a.press('数量変更')
+  await page.getByRole('combobox',{name:'商品・デザイン'}).selectOption('1')
+  await a.press(/^100個/)
+  await a.press('変更を反映')
+  await a.see('カート')
+  assert.match(await page.locator('.co-item').innerText(),/デザイン D2/)
+  await b.press(add)
+  await b.button('読み直す').waitFor()
+  assert.equal(await b.button(add).count(),0)
+  await b.press('読み直す')
+  await b.button(keepCart).waitFor()
+  await snap(second,1280,url,'occupied')
+  await b.change('expired')
+  await b.press(quote)
+  await b.see('見積の条件')
+  assert.equal(await second.getByRole('textbox',{name:/希望数量/}).inputValue(),'100')
+  await b.press('見積条件を確認')
+  await b.see('見積依頼の下書き')
+  await b.press(back)
+  await b.change('ready')
+  await b.press(keepCart)
+  await b.see('カート')
+  assert.equal(await second.locator('.co-item').count(),1)
+  assert.match(await second.locator('.co-item').innerText(),/デザイン D2/)
+  assert.deepEqual((await evidence(page)).writes,[[1,false,0,1],[2,false,0,1]])
+  assert.deepEqual((await evidence(second)).writes,[])
+  await close()
+})
+
+test('an unavailable local cart requires a fresh read and cannot reuse an old price',async t=>{
+  const open=await offlineReview(t,{history:true})
+  const {page,phone,url,close}=await open(390)
+  const {press,button,change}=act(page,phone)
+  await ready(page,url)
+  await observe(page)
+  await page.evaluate(()=>{
+    const open=IDBFactory.prototype.open
+    window.restoreBasketAccess=()=>{IDBFactory.prototype.open=open}
+    IDBFactory.prototype.open=()=>{throw Error('offline example')}
+  })
+  await press(add)
+  await button('読み直す').waitFor()
+  assert.equal(await button(add).count(),0)
+  assert.doesNotMatch(await page.locator('article').innerText(),/2,787/)
+  await snap(page,390,url,'failed')
+  await change('expired')
+  await button(quote).waitFor()
+  await change('ready')
+  await button('読み直す').waitFor()
+  await page.evaluate(()=>window.restoreBasketAccess())
+  await press('読み直す')
+  await button(add).waitFor()
+  assert.deepEqual((await evidence(page)).writes,[])
+  await close()
+})

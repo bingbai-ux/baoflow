@@ -9,10 +9,12 @@ import {pathToFileURL} from 'node:url'
 import {chromium} from 'playwright'
 import preview from './previews/preview.ts'
 
-export async function offlineReview(t,{allowGenerated=false}={}){
-  const {BAO_HQ_PREVIEW_HTML:file,BAO_TEST_STACK:stack}=process.env
+export async function offlineReview(t,{allowGenerated=false,history=false,engine='chrome'}={}){
+  assert.ok(typeof history==='boolean' && (engine==='chrome'||engine?.name?.()==='webkit'))
+  const stack=process.env.BAO_TEST_STACK
+  const file=history?process.env.BAO_HQ_HISTORY_HTML:process.env.BAO_HQ_PREVIEW_HTML
   if(file||!allowGenerated)assert.ok(file&&stack==='isolated','Supply the pinned HTML in an isolated review snapshot')
-  const html=await preview.previewHtml('handoff')
+  const html=await preview.previewHtml(history?'hq-history':'handoff')
   let path
   if(file){
     assert.ok(file.endsWith('.html'))
@@ -28,7 +30,7 @@ export async function offlineReview(t,{allowGenerated=false}={}){
   t.diagnostic(JSON.stringify({source:file?'specified':'generated',isolated:stack==='isolated',
     bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')}))
   const url=pathToFileURL(path).href
-  const browser=await chromium.launch({channel:'chrome',headless:true,args:[
+  const browser=engine!=='chrome'?await engine.launch({headless:true}):await chromium.launch({channel:'chrome',headless:true,args:[
     '--disable-background-networking','--disable-component-update','--host-resolver-rules=MAP * ~NOTFOUND',
   ]})
   t.after(()=>browser.close())
@@ -44,6 +46,15 @@ export async function offlineReview(t,{allowGenerated=false}={}){
       faults.push('off-page request: '+route.request().resourceType())
       return route.abort()
     })
+    // WebKit 26.4 rejects even file: when starting a navigation with the
+    // offline flag. Keep the exact-file request gate in force throughout, and
+    // turn offline emulation back on before every interaction.
+    const loadFile=async screen=>{
+      if(engine==='chrome')return screen.goto(url)
+      await context.setOffline(false)
+      try{await screen.goto(url)}
+      finally{await context.setOffline(true)}
+    }
     const unexpected=()=>faults.push('new page')
     async function createPage(){
       const page=await context.newPage()
@@ -54,15 +65,20 @@ export async function offlineReview(t,{allowGenerated=false}={}){
     }
     let page=await createPage()
     context.on('page',unexpected)
+    const another=async()=>{
+      context.off('page',unexpected)
+      let screen
+      try{screen=await createPage()}
+      finally{context.on('page',unexpected)}
+      await loadFile(screen)
+      return screen
+    }
     const reopen=async()=>{
       await page.close()
-      context.off('page',unexpected)
-      try{ page=await createPage() }
-      finally{ context.on('page',unexpected) }
-      await page.goto(url)
+      page=await another()
       return page
     }
     const close=async()=>{await context.close();assert.deepEqual(faults,[])}
-    return {page,phone,url,faults,close,reopen}
+    return {page,phone,url,faults,close,reopen,another,loadFile}
   }
 }

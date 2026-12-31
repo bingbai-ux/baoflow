@@ -1,12 +1,12 @@
 // Browser harness for isolated review. No application route, server, account or .env file.
-import { build } from 'esbuild'
+import { build, type Plugin } from 'esbuild'
 import { chromium, type Page } from '@playwright/test'
 import assert from 'node:assert/strict'
 import { readFile, mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-export type Preview = 'product' | 'commerce' | 'finance' | 'growth' | 'handoff'
+export type Preview = 'product' | 'commerce' | 'finance' | 'growth' | 'handoff' | 'hq-history'
 const styles = ['design-system/fc-tokens.css', 'src/styles/workspace.css', 'src/styles/task-guidance.css']
 const reset = `*{box-sizing:border-box}body,h1,h2,h3,p,ul,ol,dl,dd,figure{margin:0}
   button,select,input,textarea{font:inherit;color:inherit}button:enabled,summary{cursor:pointer}
@@ -15,10 +15,35 @@ const reset = `*{box-sizing:border-box}body,h1,h2,h3,p,ul,ol,dl,dd,figure{margin
   .preview-bar strong{font-size:15px}.preview-bar span:last-child{margin-left:auto;color:var(--muted);font-size:12px}
   @media(max-width:460px){.preview-bar{gap:6px}.preview-bar span:last-child{max-width:54%;text-align:right;font-size:11px;white-space:nowrap}}`
 
+// The separately reviewed history example can never join the regular file's cart.
+// Scope this change to its browser build and stop if the upstream storage contract moves.
+function separateCart(): Plugin {
+  const file=join(process.cwd(),'src/lib/commerce/cart-store.ts')
+  const opening="indexedDB.open('bao-commerce-exercise-v1', 1)"
+  return {name:'separate-history-cart',setup(build){
+    build.onLoad({filter:/[\\/]commerce[\\/]cart-store\.ts$/},async ({path})=>{
+      assert.equal(path,file)
+      const src=await readFile(path,'utf8')
+      assert.equal(src.split(opening).length,2,'Check the offline cart version')
+      return {contents:src.replace(opening,"indexedDB.open('bao-history-exercise-v1', 1)"),loader:'ts'}
+    })
+  }}
+}
+
+async function historyScreen(){
+  // Only the isolated combined worktree contains the stock and commerce fixtures.
+  const file='./hq-history-data.mjs'
+  const {prepareHistory}=await import(file)
+  const encoded=JSON.stringify(prepareHistory())
+  return `import {makeHistory} from './tests/previews/hq-history-shop.mjs'
+    const screens=makeHistory(${encoded})`
+}
+
 export async function previewHtml(name: Preview) {
-  if (!['product','commerce','finance','growth','handoff'].includes(name)) throw Error('Unknown exercise')
+  if (!['product','commerce','finance','growth','handoff','hq-history'].includes(name)) throw Error('Unknown exercise')
   // Only the explicit integration run needs the five independent review branches.
-  const screens = name === 'handoff' ? `import Product,{blankShape} from './tests/previews/product'
+  const history=name==='hq-history'
+  const screens = history ? await historyScreen() : name === 'handoff' ? `import Product,{blankShape} from './tests/previews/product'
     import {MaterialStudy} from './tests/previews/product.materials'
     import CheckoutDemo,{ReceiptCheck} from './tests/previews/commerce'
     const shape=blankShape()
@@ -43,6 +68,7 @@ export async function previewHtml(name: Preview) {
     createRoot(document.getElementById('root')).render(<View {...screens}/>)`
   const result = await build({
     stdin:{contents:start,resolveDir:process.cwd(),loader:'tsx'}, bundle:true, write:false, outdir:'out',
+    plugins:history ? [separateCart()] : [],
     platform:'browser', format:'iife', target:'es2020', jsx:'automatic', minify:true, legalComments:'inline',
     define:{'process.env.NODE_ENV':'"production"'}, metafile:true,
   })
@@ -52,13 +78,17 @@ export async function previewHtml(name: Preview) {
   }
   const script=result.outputFiles.find(file=>file.path.endsWith('.js'))
   assert.ok(script)
+  if(history){
+    assert.ok(script.text.includes('bao-history-exercise-v1') && !script.text.includes('bao-commerce-exercise-v1'))
+    assert.ok(!Object.keys(result.metafile.inputs).some(p=>p.includes('finance/')||p.includes('hq-history-data.')))
+  }
   const extra=result.outputFiles.filter(file=>file.path.endsWith('.css')).map(f=>f.text)
   const sheets=await Promise.all(styles.map(file=>readFile(file,'utf8')))
   const policy="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'"
-  const mark=name==='handoff'?'':`<header class="preview-bar"><span aria-hidden="true" class="login-mark">B</span><strong>BAO Connect</strong>
+  const mark=name==='handoff'||history?'':`<header class="preview-bar"><span aria-hidden="true" class="login-mark">B</span><strong>BAO Connect</strong>
   <span>模擬データ · 外部送信なし</span></header>`
   return `<!doctype html><html lang="ja"><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="${policy}">
-  <meta name="viewport" content="width=device-width,initial-scale=1"><title>BAO Connect · 検証用</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1"><title>BAO Connect · ${history?'再注文の見本':'検証用'}</title>
   <style>${[reset,...sheets,...extra].join('\n').replace(/<\/style/gi,'<\\/style')}</style>
   <body class="preview">${mark}<div id="root"></div>
   <script>${script.text.replace(/<\/script/gi,'<\\/script')}</script></body></html>`

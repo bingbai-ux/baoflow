@@ -12,9 +12,10 @@ const base='87483f88980ba9a2ce25ae975ea8410ca56094b1'
 const perf='e101c8297b90c0f60157662c3f9fb981ac2296c7'
 const phase1='d3c60a9815b451a95325f0e14e1181233a575f2b'
 const fixed=/^[a-f0-9]{40}$/
-if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--journey-candidate','--journey-ui-candidate','--talk-probe','--talk-candidate','--timing-candidate','--admission-candidate','--queue-candidate','--html'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
-    process.argv.length!==(mode==='--html'?9:8)||mode==='--html'&&!out?.endsWith('.html')){
-  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--ui-candidate|--intake-candidate|--journey-candidate|--journey-ui-candidate|--talk-probe|--talk-candidate|--timing-candidate|--admission-candidate|--queue-candidate|--html <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
+const isSample=mode==='--html'||mode==='--history'
+if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--journey-candidate','--journey-ui-candidate','--talk-probe','--talk-candidate','--timing-candidate','--admission-candidate','--queue-candidate','--html','--history'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
+    process.argv.length!==(isSample?9:8)||isSample&&!out?.endsWith('.html')){
+  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--ui-candidate|--intake-candidate|--journey-candidate|--journey-ui-candidate|--talk-probe|--talk-candidate|--timing-candidate|--admission-candidate|--queue-candidate|--html|--history <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
 }
 const env={PATH:process.env.PATH,HOME:process.env.HOME,TMPDIR:process.env.TMPDIR,LANG:process.env.LANG,
   NEXT_TELEMETRY_DISABLED:'1',SUPABASE_TELEMETRY_DISABLED:'1',GIT_TERMINAL_PROMPT:'0'}
@@ -192,7 +193,8 @@ if(mode!=='--tree'){
     }else{
       execFileSync(process.execPath,['--import','tsx','--input-type=module','-e',
         "import {writeFile} from 'node:fs/promises'; import {previewHtml} from './tests/previews/preview.ts'; "+
-        "await writeFile(process.argv[1],await previewHtml('handoff'),{flag:'wx'})",destination],
+        "await writeFile(process.argv[1],await previewHtml(process.argv[2]),{flag:'wx'})",destination,
+        mode==='--history'?'hq-history':'handoff'],
         {env,cwd:path,stdio:'inherit'})
       console.log('Offline file',destination)
     }
