@@ -9,7 +9,7 @@ const artwork: DesignRef = {
 }
 const sample: Shop = {
   scope: buyer, nowMs: Date.parse(exerciseNow), offer: cupOffer, design: artwork, addressId: ref(102),
-  invoiceTaxPercent: order100.invoice.tax_rate,
+  deliveryPriceRevision: priceBook.priceRevision, invoiceTaxPercent: order100.invoice.tax_rate,
   rates: { direct: 0, inbound: 300, cartonMonth: 60, perDispatch: 300, perCarton: 20, perDelivery: 800, taxPercent: 10 },
   plans: [1,3,6,12].flatMap(months => (['last','monthly'] as const)
     .filter(dispatch => months > 1 || dispatch === 'last')
@@ -51,7 +51,7 @@ function variant(code: number, small: boolean): Shop {
       ...priceBook.tiers[i], quoteId:ref(code + 5 + i), specRevision:key.specRevision,
       priceRevision, quantity, unitJpy, netJpy, grossJpy,
     })) }
-  return { ...sample, offer: {product, packing, price}, design:{ ...artwork, ...key, id:ref(code + 4) } }
+  return { ...sample, deliveryPriceRevision: priceRevision, offer: {product, packing, price}, design:{ ...artwork, ...key, id:ref(code + 4) } }
 }
 export const sampleChoices: readonly Shop[] = [
   sampleShop,

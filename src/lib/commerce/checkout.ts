@@ -1,8 +1,7 @@
 import { reviewTier, sameProduct, type CatalogOffer, type DesignRef } from '../contracts/catalog'
-import type { CheckoutIntent, Delivery, LineSelection } from '../contracts/operations'
+import { taxOnSubtotal, type CheckoutIntent, type Delivery, type LineSelection } from '../contracts/operations'
 import type { ClientScope } from '../contracts/work'
-import { validQuantity } from '../process/offer-format'
-import { invoiceDraftTotals } from '../process/invoice-format'
+import { validQuantity, validTax } from '../process/offer-format'
 import { amount, cartonTotals, deliveryEstimate, sum, type Jpy, type Rates, type StoragePlan } from './forecast'
 
 export type Payment = 'transfer' | 'card' | 'split'
@@ -14,18 +13,28 @@ export type Financing = Readonly<{
 export type Shop = Readonly<{
   scope: ClientScope; nowMs: number; offer: CatalogOffer; design: DesignRef | null
   addressId: string; rates: Rates; plans: readonly StoragePlan[]; financing: Financing | null
+  // Bound by the trusted reader to the price book eligible for these delivery rates.
+  // A bundled enterprise price must stay on the separate contract review path.
+  deliveryPriceRevision: string
   // Separate from delivery tax. Supplied by Operations, not inferred from the quote.
   invoiceTaxPercent?: number | null
 }>
 const quote = (reason: string, changeDelivery = false) => ({ state: 'quote', reason, changeDelivery } as const)
 
+function standardTier(shop: Shop, quantity: number) {
+  const row = reviewTier(shop.offer, shop.scope.clientId, quantity, shop.nowMs, 'exercise')
+  if (row.state === 'review' && shop.deliveryPriceRevision !== shop.offer.price?.priceRevision)
+    return quote('この商品価格に適用できる納品料金を確認してください')
+  return row
+}
+
 export function priceRows(shop: Shop) {
-  const { scope, offer, nowMs } = shop
+  const { scope, offer } = shop
   if (scope.role !== 'client' || !scope.actorId?.trim() || !scope.clientId?.trim() ||
       !offer.price || scope.clientId !== offer.price.clientId) return []
   const quantities = new Set(offer.price.tiers.map(t => t.quantity).filter(validQuantity))
   return Array.from(quantities).sort((a, b) => a - b).map(quantity => ({
-    quantity, ...reviewTier(offer, scope.clientId, quantity, nowMs, 'exercise'),
+    quantity, ...standardTier(shop, quantity),
   }))
 }
 
@@ -50,10 +59,10 @@ export function designIssue({offer:{product},scope,design}:Shop) {
 }
 
 export function selectLine(shop: Shop, quantity: number, planId: string | null) {
-  const { scope, nowMs, offer, design, plans, addressId, rates } = shop
+  const { scope, offer, design, plans, addressId, rates } = shop
   const { product, packing, price } = offer
   if (scope.role !== 'client' || !scope.actorId?.trim()) return quote('お客様情報の確認が必要です')
-  const row = reviewTier(offer, scope.clientId, quantity, nowMs, 'exercise')
+  const row = standardTier(shop, quantity)
   if (row.state === 'quote') return quote(row.reason)
   if (!packing || !price || row.tier.grossJpy == null) return quote('見積を確認してください')
   if (!addressId?.trim()) return quote('納品先の確認が必要です')
@@ -172,21 +181,21 @@ export function reviewCart(shop: Shop, cart: readonly CartEntry[], payment: Paym
   const services = sum(...lines.map(l => l.fees.gross))
   const serviceTax = sum(...lines.map(l => l.fees.tax))
   const principal = sum(goods, services)
-  // Preserve the quoted gross amounts. Compare the goods-only combined tax
-  // against the existing invoice preview without establishing an invoice.
-  const rate = shop.invoiceTaxPercent
-  const invoice = rate != null && sources.every(s => s.invoiceTaxPercent === rate)
-    ? invoiceDraftTotals(lines.map(({selection, unitJpy, netJpy}, i) => ({
-      name:sources[i].offer.product.name, quantity:selection.quantity, quantityUnit:selection.unit, unitJpy, netJpy,
-    })), rate) : null
-  const comparison = invoice && amount(invoice.total) && goods != null
-    ? { ...invoice, rate, difference: invoice.total - goods } : null
-  const unavailable = lines.length > 1 && !comparison
-  const fee = payment === 'split' && (unavailable || comparison?.difference)
+  // Keep each quoted gross amount. The invoice comparison uses the same
+  // exact, single rounding of the combined goods tax as agreement review.
+  const rate = shop.invoiceTaxPercent ?? null
+  const subtotal = sum(...lines.map(l => l.netJpy))
+  const tax = subtotal != null && validTax(rate) && sources.every(s => s.invoiceTaxPercent === rate)
+    ? taxOnSubtotal(subtotal, rate) : null
+  const invoiceTotal = sum(subtotal, tax)
+  const comparison = subtotal != null && tax != null && rate != null && invoiceTotal != null && goods != null
+    ? { subtotal, total: invoiceTotal, tax, rate, difference: invoiceTotal - goods } : null
+  const unavailable = !comparison
+  const fee = unavailable || (payment === 'split' && comparison.difference !== 0)
     ? null : customerFee(shop, selections, principal, payment)
   const total = sum(principal, fee)
   const reason = principal == null ? '納品・保管費を含む合計の確認が必要です' :
-    unavailable ? '請求前に商品に適用する税率を確認してください' :
+    unavailable ? '請求前に商品に適用する税率と合計金額を確認してください' :
     fee == null ? '金融会社の分割条件を確認してください' :
     total == null ? '合計金額の確認が必要です' : null
   // The payment choice binds the local review only. It is not part of CheckoutIntent.
@@ -208,7 +217,7 @@ export function compareTier(shop: Shop, quantity: number, { planId, payment }: C
   const review = reviewCart(shop, [line], payment)
   return {
     totals: line.totals, storage: line.fees.storage, changeDelivery: false, shipping: line.fees.shipping,
-    tax: review.state === 'summary' ? sum(review.goodsTax, review.serviceTax) : null,
+    tax: review.state === 'summary' && review.comparison ? sum(review.goodsTax, review.serviceTax) : null,
     fee: review.state === 'summary' ? review.fee : null, total: review.state === 'summary' ? review.total : null,
   }
 }

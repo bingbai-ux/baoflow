@@ -12,7 +12,7 @@ const rates = { direct: 0, inbound: 300, cartonMonth: 60, perDispatch: 300, perC
 const split = { planId: 'three', planRevision: 'R1', months: 3, dispatch: 'monthly' } as const
 const last = { ...split, planId: 'late', dispatch: 'last' } as const
 const shop: Shop = { scope: buyer, nowMs: Date.parse(exerciseNow), offer: cupOffer, design,
-  rates, plans: [split,last], financing: null, addressId: 'destination', invoiceTaxPercent:order100.invoice.tax_rate }
+  deliveryPriceRevision: priceBook.priceRevision, rates, plans: [split,last], financing: null, addressId: 'destination', invoiceTaxPercent:order100.invoice.tax_rate }
 
 function line(quantity = 100, plan: string | null = null, from = shop) {
   const value = selectLine(from, quantity, plan)
