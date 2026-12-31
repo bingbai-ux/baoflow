@@ -48,6 +48,14 @@ for(const file of screenshots){
   assert([320,360,390,1280].includes(data.readUInt32BE(16)),file)
 }
 assert.equal(doc.split('\n').filter(l=>/^\| \[.+?\]\(hq\/.+?\.png\) \| #/.test(l)).length,10)
+// Check the actual review menu against the ledger, including the interactive-only study.
+const navigation=readFileSync('tests/previews/hq-navigation.tsx','utf8').split('const entries={')[1]?.split('} as const')[0]
+const menu=Array.from(navigation?.matchAll(/^  \w+:\['([^']+)'/gm)??[],m=>m[1])
+const overview=doc.split('### 操作見本の一覧')[1]?.split('### 採用')[0]
+const documented=Array.from(overview?.matchAll(/^\| \[([^\]]+)\]\([^)]+\) \| #/gm)??[],m=>m[1])
+assert.equal(menu.length,11)
+assert.equal(new Set(menu).size,menu.length)
+assert.deepEqual(documented,menu,'Missing, reordered or stale mock entry')
 const phase1='d3c60a9815b451a95325f0e14e1181233a575f2b'
 const perf='e101c8297b90c0f60157662c3f9fb981ac2296c7'
 assert.equal(git('diff','--name-only',phase1,'HEAD','--','supabase','tests/local','tests/e2e'),'')
@@ -119,5 +127,5 @@ function visit(file){
   done.add(file)
 }
 for(const file of input)visit(file)
-console.log('Verified',ids.length,'IDs, 10 mock entries,',screenshots.length,'images,',
+console.log('Verified',ids.length,'IDs,',menu.length,'mock entries,',screenshots.length,'images,',
   input.length,'source files,',Array.from(graph.values()).flat().length,'runtime links,',erased,'type links, no new routes or migrations')
