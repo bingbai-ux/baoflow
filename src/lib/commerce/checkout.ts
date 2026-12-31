@@ -132,6 +132,19 @@ export function sameBuyer(a: ClientScope, b: ClientScope) {
     a.actorId === b.actorId && a.clientId === b.clientId
 }
 
+// Designs and destinations can differ. A single SKU and specification revision
+// must always resolve to the same product, including after a fresh catalog read.
+export function consistentProducts(shops: readonly Shop[]) {
+  const originals = new Map<string,Shop['offer']['product']>()
+  for (const {offer:{product}} of shops) {
+    const key = JSON.stringify([product.sku,product.specRevision])
+    const original = originals.get(key)
+    if (!original) originals.set(key,product)
+    else if (original !== product && stableStamp([original]) !== stableStamp([product])) return false
+  }
+  return true
+}
+
 // Only one current projection may resolve this SKU, specification and artwork.
 // Packing, delivery, rights and price revisions are checked again by reselect().
 export function shopFor(root: Shop, selection: LineSelection, choices: readonly Shop[]) {
@@ -142,6 +155,7 @@ export function shopFor(root: Shop, selection: LineSelection, choices: readonly 
 }
 
 export function reselect(root: Shop, selection: LineSelection, choices: readonly Shop[]) {
+  if (!consistentProducts([root,...choices])) return quote('同じ商品の仕様が一致しません。規格を確認してください')
   const shop = shopFor(root, selection, choices)
   if (!shop) return quote('商品・デザイン・納品先を選び直してください')
   const { delivery, quantity } = selection

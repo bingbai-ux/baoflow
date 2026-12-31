@@ -6,10 +6,13 @@ import { pathToFileURL } from 'node:url'
 import { join } from 'node:path'
 import { PGlite } from '@electric-sql/pglite'
 import { chromium, type BrowserContext, type Page } from '@playwright/test'
+import { build } from 'esbuild'
 import type { CheckoutIntent } from '../../src/lib/contracts/operations'
 import type { UsageStatement } from '../../src/lib/commerce/usage'
 import type { Confirmation } from '../../src/lib/commerce/draft'
 import { caseReceiver, prepareCase } from '../fixtures/commerce-db'
+import { buyer, paperCup, priceBook } from '../fixtures/standard-cup'
+import { sampleChoices, sampleShop } from '../fixtures/commerce'
 import { previewHtml } from './preview'
 
 // Route interception provides a stable local storage origin. We never bind a port,
@@ -84,6 +87,227 @@ async function add(page: Page, index: number) {
   await key(page,'カートに入れる')
   await heading(page,'カート')
 }
+
+// Mount a parent that can replace its inputs without reloading the page.
+// The test binding is never bundled into the standalone preview.
+async function entryParent(page: Page, useReceiver=false) {
+  const code = await build({stdin:{resolveDir:process.cwd(),loader:'tsx',contents:`
+    import {createRoot} from 'react-dom/client'
+    import {flushSync} from 'react-dom'
+    import {Checkout} from './src/components/commerce/checkout'
+    import View from './tests/previews/commerce'
+    const parent = document.createElement('div')
+    document.getElementById('root').replaceWith(parent)
+    const root = createRoot(parent)
+    window.reviews = []
+    const recipient = ${useReceiver} ? {draftClient:{
+      accept:async (intent,confirmation)=>{
+        window.reviews.push(intent)
+        if (window.loseReply) throw Error('lost reply')
+        return {state:'review',dealId:'exercise',requestId:intent.requestId,fingerprint:confirmation.fingerprint}
+      },
+      status:async()=>null,
+    }} : {onReview:intent=>window.reviews.push(intent)}
+    window.present = (props,preview) => {
+      const Screen = preview ? View : Checkout
+      const forbidden = () => { throw Error('quote reached purchase tools') }
+      const tools = props.mode === 'quote'
+        ? {resume:true,onReview:forbidden,onUsage:forbidden,usageFor:forbidden,draftClient:{accept:forbidden,status:forbidden}}
+        : recipient
+      flushSync(()=>root.render(<div hidden={props.visible===false}><Screen {...props} {...tools}/></div>))
+    }`},bundle:true,write:false,jsx:'automatic',loader:{'.css':'empty'},
+    define:{'process.env.NODE_ENV':'"production"'}})
+  await page.addScriptTag({content:code.outputFiles[0].text})
+  return (props:object,preview=false) => page.evaluate(({props,preview}) => {
+    (window as Window & {present?:(props:object,preview:boolean)=>void}).present!(props,preview)
+  },{props,preview})
+}
+
+// Pause the notification after the browser has persisted the reservation.
+// Use both recipient interfaces, with no service or database behind them.
+for (const change of ['quote','rights','expiry','hidden','return','equivalent'] as const)
+test(`a delayed reservation respects the current purchase screen: ${change}`,async()=>{
+  await scenario(390,async context=>{
+    const page = await open(context,'紙カップ 350ml')
+    const present = await entryParent(page,change==='rights')
+    const approved = {mode:'approved',viewer:buyer,shop:sampleShop,choices:sampleChoices,resume:true,visible:true}
+    const retained = change==='hidden' || change==='return' || change==='equivalent'
+    await present(approved,retained)
+    await add(page,1)
+    await key(page,'注文内容を確認')
+    await page.evaluate(()=>{
+      const put = IDBObjectStore.prototype.put
+      IDBObjectStore.prototype.put = function(value,key) {
+        const tx = this.transaction
+        if (value.pending) {
+          const finish = tx.oncomplete!
+          tx.oncomplete = event=>{Object.assign(window,{resumeSave:finish.bind(tx,event)})}
+        } else {
+          IDBObjectStore.prototype.put = put
+          tx.addEventListener('complete',()=>Object.assign(window,{settled:true}))
+        }
+        return put.call(this,value,key)
+      }
+    })
+    await key(page,'確認を完了')
+    await page.waitForFunction(()=> 'resumeSave' in window)
+    if (change==='quote') await present({mode:'quote',viewer:buyer,shop:sampleShop,product:paperCup,design:null})
+    else if (change==='rights') await present({...approved,choices:sampleChoices.map((s,i)=>
+      i===1 ? {...s,design:{...s.design,rights:'pending'}} : s)})
+    else if (change==='expiry') {
+      const nowMs = Date.parse(priceBook.expiresAt)
+      await present({...approved,shop:{...sampleShop,nowMs},choices:sampleChoices.map(s=>({...s,nowMs}))})
+    } else {
+      if (change!=='equivalent') {
+        await present({...approved,visible:false},true)
+        assert.equal(await page.locator('[hidden] .co-shop').count(),1)
+      }
+      if (change!=='hidden') await present(approved,true)
+    }
+    await page.evaluate(()=>(window as Window & {resumeSave?:()=>void}).resumeSave!())
+    await page.waitForFunction(()=> 'settled' in window)
+    const sent = await page.evaluate(()=>(window as Window & {reviews?:CheckoutIntent[]}).reviews!.length)
+    assert.equal(sent,change==='equivalent'?1:0)
+    if (change==='equivalent') {
+      await heading(page,'注文内容を確認しました')
+      const accepted = await browserCart(page,'inspect')
+      await present({...approved,visible:false},true)
+      await present(approved,true)
+      await heading(page,'注文内容を確認しました')
+      assert.equal(await browserCart(page,'inspect'),accepted)
+      return
+    }
+    const stored = JSON.parse(await browserCart(page,'inspect'))
+    assert.equal(stored.pending,null)
+    assert.equal(stored.accepted.length,0)
+    if (retained) {
+      await present(approved,true)
+      await heading(page,'注文内容の確認')
+      assert.match(await page.locator('.co-item').innerText(),/デザイン D2/)
+      await key(page,'確認を完了')
+      await heading(page,'注文内容を確認しました')
+      assert.equal(await page.evaluate(()=>(window as Window & {reviews?:CheckoutIntent[]}).reviews!.length),1)
+      return
+    }
+    await present({mode:'quote',viewer:buyer,shop:sampleShop,product:paperCup,design:null})
+    await present(approved)
+    await cartStatus(page,'restored')
+    assert.match(await page.locator('.co-item').innerText(),/デザイン D2/)
+  })
+})
+
+test('hiding the purchase screen after a lost reply preserves its receipt without resending',async()=>{
+  await scenario(390,async context=>{
+    const page = await open(context,'紙カップ 350ml')
+    const present = await entryParent(page,true)
+    const approved = {mode:'approved',viewer:buyer,shop:sampleShop,choices:sampleChoices,resume:true,visible:true}
+    await page.evaluate(()=>{Object.assign(window,{loseReply:true})})
+    await present(approved)
+    await add(page,0)
+    await key(page,'注文内容を確認')
+    await key(page,'確認を完了')
+    await heading(page,'下書きの受付を確認中です')
+    const pending = await browserCart(page,'inspect')
+    await present({...approved,visible:false})
+    await present(approved)
+    await heading(page,'下書きの受付を確認中です')
+    await key(page,'受付記録を確認')
+    await page.getByText(/一致する受付記録がありません/).waitFor()
+    assert.equal(await browserCart(page,'inspect'),pending)
+    assert.equal(await page.evaluate(()=>(window as Window & {reviews?:CheckoutIntent[]}).reviews!.length),1)
+  })
+})
+
+test('a new quote cannot resume, overwrite or approve another design in the buyer cart', async () => {
+  await scenario(390, async context => {
+    const page = await open(context,'紙カップ 350ml')
+    const present = await entryParent(page)
+    const viewer = buyer
+    const approved = {mode:'approved',viewer,shop:sampleShop,choices:structuredClone(sampleChoices),resume:true}
+    const quote = {mode:'quote',viewer,shop:sampleShop,product:paperCup,design:null}
+    const candidate = {...sampleShop.design!,id:'customer-art',revision:'V1'}
+    const tier = (n:string) => page.getByRole('button',{name:new RegExp('^'+n+'個')})
+    const reviews = () => page.evaluate(() => (window as Window & {reviews?:CheckoutIntent[]}).reviews!)
+    for (const invalid of [{viewer,design:null},{mode:'invalid',viewer},{mode:'quote',viewer,product:paperCup},
+      {mode:'approved',viewer,design:candidate},{mode:'approved',viewer:{...buyer,actorId:'other'}},
+      {...quote,viewer:{...buyer,clientId:'other'}},{...quote,product:{...paperCup,sku:'other'}}]) {
+      await present(invalid,true)
+      await page.getByRole('alert').waitFor()
+      assert.equal(await page.getByRole('button').count(),0)
+    }
+    await present({mode:'quote',viewer,product:paperCup,design:candidate},true)
+    await tier('100').click()
+    await key(page,'見積条件を確認')
+    await heading(page,'見積依頼の下書き')
+    await present({mode:'approved',viewer},true)
+    await heading(page,'紙カップ 350ml')
+    assert.equal(await button(page,'カートに入れる').isDisabled(),true)
+    await present(approved)
+    await heading(page,'紙カップ 350ml')
+    await goods(page).selectOption('1')
+    await tier('100').click()
+    await present(approved)
+    assert.equal(await goods(page).inputValue(),'1')
+    assert.equal(await tier('100').getAttribute('aria-pressed'),'true')
+    await key(page,'カートに入れる')
+    await cartStatus(page,'saved')
+    const saved = await browserCart(page,'inspect')
+    await present(approved)
+    await cartStatus(page,'saved')
+    await present(quote)
+    await heading(page,'紙カップ 350ml')
+    const usage = page.getByRole('textbox',{name:/全拠点/})
+    for (const design of [null,candidate,{...candidate,revision:'V2'}]) {
+      await present({...quote,design})
+      assert.equal(await usage.inputValue(),'')
+      assert.equal(await button(page,'見積条件を確認').isDisabled(),true)
+      assert.equal(await goods(page).count(),0)
+      await usage.fill('100')
+      assert.equal(await page.getByRole('checkbox').count(),0)
+      await tier('5,000').click()
+      await present({...quote,design})
+      assert.equal(await usage.inputValue(),'100')
+      assert.equal(await button(page,'カートに入れる').count(),0)
+      await key(page,'見積条件を確認')
+      await heading(page,'見積依頼の下書き')
+      assert.equal(await page.locator('.co-end p').first().innerText(),'紙カップ 350ml · 5,000個')
+      assert.match(await page.locator('.co-end').innerText(),/デザインの版・利用権の確認が必要です/)
+      assert.equal(await button(page,'注文内容を確認').count(),0)
+      await key(page,'条件を見直す')
+      assert.equal(await tier('5,000').getAttribute('aria-pressed'),'true')
+      assert.equal(await browserCart(page,'inspect'),saved)
+    }
+    assert.deepEqual(await reviews(),[])
+    await present(approved)
+    await cartStatus(page,'restored')
+    assert.match(await page.locator('.co-item').innerText(),/デザイン D2[\s\S]*100個/)
+    const changed = {...paperCup,specification:{...paperCup.specification,
+      fields:{...paperCup.specification.fields,capacity:240}}}
+    await present({...approved,choices:sampleChoices.map((s,i)=>i===1 ? {...s,offer:{...s.offer,product:changed}} : s)})
+    await page.getByRole('alert').waitFor()
+    assert.equal(await page.getByRole('button').count(),0)
+    assert.equal(await browserCart(page,'inspect'),saved)
+    await present({...approved,choices:sampleChoices.map((s,i)=>i===1 ? {...s,design:{...s.design,rights:'pending'}} : s)})
+    await page.getByRole('alert').waitFor()
+    assert.equal(await page.getByRole('button').count(),0)
+    assert.equal(await browserCart(page,'inspect'),saved)
+    await present(approved)
+    await cartStatus(page,'restored')
+    const nowMs = Date.parse(priceBook.expiresAt)
+    await present({...approved,shop:{...sampleShop,nowMs},choices:sampleChoices.map(s=>({...s,nowMs}))})
+    assert.equal(await button(page,'注文内容を確認').count(),0)
+    await page.getByRole('alert').waitFor()
+    assert.equal(await browserCart(page,'inspect'),saved)
+    await present(approved)
+    await key(page,'注文内容を確認')
+    await key(page,'確認を完了')
+    await heading(page,'注文内容を確認しました')
+    const intents = await reviews()
+    assert.equal(intents.length,1)
+    assert.deepEqual(intents[0].lines.map(item=>item.design),[sampleChoices[1].design])
+    assert.doesNotMatch(JSON.stringify(intents),/customer-art|usage/)
+  })
+})
 
 // Only within the browser test, model a stale revision, corruption or a sibling tab.
 async function browserCart(page: Page, action: 'inspect' | 'stale' | 'foreign') {
@@ -386,15 +610,22 @@ test('storage denial blocks the cart and an unrecognized response cannot clear t
     assert.equal(await button(failed,'カートに入れる').count(),0)
     await failed.close()
     const page = await context.newPage()
-    await page.addInitScript(`window.commerceFixture = { accept:async () => ({state:'unknown'}), status:async () => null }`)
+    let received = 0
+    await page.exposeFunction('unrecognized',()=>{received++;return {state:'unknown'}})
+    await page.addInitScript(`window.commerceFixture = { accept:window.unrecognized, status:async () => null }`)
     await page.goto(here)
     await heading(page,'紙カップ 350ml')
     await add(page,0)
     await key(page,'注文内容を確認')
     await key(page,'確認を完了')
     await heading(page,'下書きの受付を確認中です')
+    const pending = await browserCart(page,'inspect')
     await page.reload()
     await heading(page,'下書きの受付を確認中です')
+    await key(page,'受付記録を確認')
+    await page.getByText(/一致する受付記録がありません/).waitFor()
+    assert.equal(received,1)
+    assert.equal(await browserCart(page,'inspect'),pending)
     assert.equal(await page.getByText(restoredText,{exact:true}).count(),0)
     assert.equal(await page.getByText(savedText,{exact:true}).count(),0)
     assert.equal(await button(page,'確認を完了').count(),0)

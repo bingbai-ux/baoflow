@@ -85,6 +85,21 @@ test('単独の直送で時計が欠ける、逆行する、または既に期�
   assert.deepEqual([state.staged,rows.length],[1,0])
 })
 
+test('審査済みの同一規格を別デザインで重ねた原本が食い違えば、未選択側の変更でも確定しない',async()=>{
+  const args = await prepare([sampleShop])
+  const other = sampleChoices[1]
+  const {product} = other.offer
+  const specification = {...product.specification,fields:{...product.specification.fields,capacity:240}}
+  for (const phase of ['beforeCheck','afterSave'] as const) {
+    const {receiver,state,rows} = exercise([sampleShop,other])
+    state[phase] = () => {
+      state.choices[1] = {...other,offer:{...other.offer,product:{...product,specification}}}
+    }
+    const reply = await receiver.accept(...args)
+    assert.deepEqual([reply.state,state.staged,rows.length],['quote',Number(phase==='afterSave'),0])
+  }
+})
+
 test('同じSKUの別仕様を含む2明細で、受付前・仮保存後に片方だけ変わっても全件を保留',async () => {
   const other=sampleChoices[2]
   assert.equal(other.offer.product.sku,sampleShop.offer.product.sku)

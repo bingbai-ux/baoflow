@@ -4,8 +4,9 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 're
 import { ArrowLeft, ArrowRight, Check, ChevronRight, Plus, ShoppingCart } from 'lucide-react'
 import type { CheckoutIntent } from '../../lib/contracts/operations'
 import type { Product } from '../../lib/contracts/catalog'
-import { confirmCheckout, designIssue, putLine, reviewCart, sameBuyer, selectLine, selectionKey, shopFor,
+import { confirmCheckout, designIssue, putLine, reviewCart, selectLine, selectionKey, shopFor,
   type Comparison, type Payment, type Shop } from '../../lib/commerce/checkout'
+import { checkoutEntry, sameShop, type ApprovedEntry, type QuoteEntry } from '../../lib/commerce/entry'
 import { emptyBasket, readBasket, saveBasket, storageMessage, type Basket } from '../../lib/commerce/cart-store'
 import { reviewFingerprint, type DraftClient } from '../../lib/commerce/draft'
 import type { UsageExercise, UsageStatement, UsageView } from '../../lib/commerce/usage'
@@ -23,22 +24,29 @@ function requestId() {
   return Array.from(bytes, (n,i) => ([4,6,8,10].includes(i) ? '-' : '') + n.toString(16).padStart(2, '0')).join('')
 }
 
-type Props = {
-  shop: Shop; choices?: readonly Shop[]; resume?: boolean
-  shape?: (product: Product) => ReactNode
+type PurchaseTools = {
+  visible?: boolean
+  resume?: boolean
   onReview?: (intent: CheckoutIntent) => void | Promise<void>
   draftClient?: DraftClient
   usageFor?: (shop: Shop) => UsageExercise | undefined
   onUsage?: (value: UsageStatement | null) => void
 }
-export function Checkout(props: Props) {
-  const { shop, choices = [shop], onReview, draftClient, resume } = props
-  if (!sameBuyer(shop.scope, shop.scope) || !choices.includes(shop) || draftClient && (!resume || onReview) ||
-      choices.some(s => !sameBuyer(shop.scope, s.scope) || s.nowMs !== shop.nowMs ||
-        s.offer.price && s.offer.price.clientId !== shop.scope.clientId ||
-        s.design && s.design.clientId !== shop.scope.clientId))
+type Shape = { shape?: (product: Product) => ReactNode }
+
+export function Checkout(props: Shape & (QuoteEntry | (ApprovedEntry & PurchaseTools))) {
+  const entry = checkoutEntry(props)
+  if (!entry || (props.mode === 'approved' && props.draftClient && (!props.resume || props.onReview)))
     return <p className="co-warning" role="alert">購入前に取引先と担当者を確認してください。</p>
-  return <Session key={JSON.stringify([shop.scope.clientId, shop.scope.actorId, !!resume])} {...props} choices={choices} />
+  const {scope,offer,design} = entry.shop
+  const key = JSON.stringify([props.mode,scope.clientId,scope.actorId,offer.product.sku,offer.product.specRevision,
+    design?.id,design?.revision,props.mode === 'approved' && !!props.resume])
+  // A quote never mounts the recipient, usage directory or storage, even
+  // when a caller passes purchase-only props at runtime.
+  if (props.mode === 'quote') return <Session key={key} {...entry} shape={props.shape} />
+  const {shape,visible,resume,onReview,draftClient,usageFor,onUsage} = props
+  return <Session key={key} {...entry} shape={shape} visible={visible} resume={resume} onReview={onReview}
+    draftClient={draftClient} usageFor={usageFor} onUsage={onUsage} />
 }
 
 export function ReceiptCheck({ requestId, saving, resolve, notice }: {
@@ -55,9 +63,11 @@ export function ReceiptCheck({ requestId, saving, resolve, notice }: {
 }
 
 const blankForecast: ForecastDraft = { usage: { text: '', period: 'day' }, period: 'day', months: 3 }
-function Session({ shop: root, choices: catalog, resume, onReview, draftClient, usageFor, onUsage, shape }: Props & { choices: readonly Shop[] }) {
+function Session({ shop: root, choices: catalog, visible = true, resume, onReview, draftClient, usageFor, onUsage, shape }:
+  Shape & PurchaseTools & { shop: Shop; choices: readonly Shop[] }) {
   const [step, setStep] = useState<Step>('product')
-  const [selected, setSelected] = useState<Shop>()
+  const [selection, setSelected] = useState<Shop>()
+  const selected = selection && catalog.find(s => sameShop(s,selection))
   const shop = selected ?? root
   const [basket, setBasket] = useState<Basket>(emptyBasket)
   const { lines: cart, payment } = basket
@@ -66,6 +76,20 @@ function Session({ shop: root, choices: catalog, resume, onReview, draftClient, 
   const [failure, setFailure] = useState('')
   const [saving, setSaving] = useState(false)
   const writing = useRef(false)
+  // Hiding the purchase screen ends the visit, even if the parent keeps the
+  // cart mounted and the buyer returns before the reservation finishes.
+  const visit = useRef(0)
+  const active = useRef<Pick<PurchaseTools,'draftClient'|'onReview'> & {
+    root: Shop; catalog: readonly Shop[]
+  } | null>(null)
+  useLayoutEffect(() => {
+    if (visible !== true) {
+      visit.current++
+      return
+    }
+    active.current = {root,catalog,draftClient,onReview}
+    return () => { active.current = null }
+  }, [visible,root,catalog,draftClient,onReview])
   const [quantity, setQuantity] = useState<number | null>(null)
   const [forecasts, setForecasts] = useState(new Map<string, ForecastDraft>())
   const forecast = forecasts.get(shop.offer.product.sku) ?? blankForecast
@@ -78,10 +102,13 @@ function Session({ shop: root, choices: catalog, resume, onReview, draftClient, 
   const [message, setMessage] = useState('')
   const [estimate, setEstimate] = useState<{ from: 'product' | 'cart'; reason: string }>()
   const [reviewed, setReviewed] = useState('')
+  // Read once per keyed session. Re-rendering a still-open cart is not a
+  // restore. reviewCart and confirmCheckout always use the current catalog.
+  const [initial] = useState(() => ({root,catalog}))
   useEffect(() => {
     if (!resume) return
     let active = true
-    readBasket(root, catalog).then(value => {
+    readBasket(initial.root, initial.catalog).then(value => {
       if (!active) return
       setBasket(value)
       setRestoredRevision(value.revision)
@@ -89,7 +116,7 @@ function Session({ shop: root, choices: catalog, resume, onReview, draftClient, 
       setRestoring(false)
     }).catch(error => { if (active) setFailure(storageMessage(error)) })
     return () => { active = false }
-  }, [resume, root, catalog])
+  }, [resume, initial])
   const panel = useRef<HTMLElement>(null)
   const last = useRef(step)
   const focusAfterSave = useRef<HTMLElement | null>(null)
@@ -106,7 +133,7 @@ function Session({ shop: root, choices: catalog, resume, onReview, draftClient, 
     focusAfterSave.current = null
   }, [step, saving, restoring])
 
-  if (selected && !catalog.includes(selected)) return <section className="hub-section co-end co-recovery">
+  if (selection && !selected && !basket.pending) return <section className="hub-section co-end co-recovery">
     <p role="alert">取り扱い条件が変わりました。商品を選び直してください。</p>
     <button type="button" className="ux-primary" onClick={() => {
       chooseShop(undefined)
@@ -228,23 +255,41 @@ function Session({ shop: root, choices: catalog, resume, onReview, draftClient, 
     go('done')
   }
   async function finish() {
+    if (!active.current) return
+    const started = visit.current
     const result = confirmCheckout(root, cart, payment, reviewed, requestId(), catalog)
     if (result.state === 'quote') return setMessage(result.reason)
     const { intent } = result
+    const recipient = () => {
+      const screen = active.current
+      if (!screen || visit.current !== started ||
+          !!screen.draftClient !== !!draftClient || !!screen.onReview !== !!onReview) return null
+      const current = confirmCheckout(screen.root,cart,payment,reviewed,intent.requestId,screen.catalog)
+      return current.state === 'review' ? screen : null
+    }
     const key = selectionKey(intent.lines)
     const selection = resume ? await reviewFingerprint({stamp: key}) : key
     if (basket.accepted.includes(selection)) return setMessage('この内容は確認済みです')
     if (!draftClient && !onReview) {
+      if (!recipient()) return
       await commit({ ...emptyBasket, revision:basket.revision, accepted:[...basket.accepted, selection] })
       return go('done')
     }
     const fingerprint = resume ? await reviewFingerprint({stamp: reviewed}) : reviewed
+    if (!recipient()) return
     const saved = await commit({ ...basket, pending: { requestId: intent.requestId, selection, fingerprint } })
+    const screen = recipient()
+    if (!screen) {
+      // No handoff took place. Release only this unsent reservation using
+      // the saved revision. A conflicting write must never be overwritten.
+      await commit({ ...saved, pending: null })
+      return
+    }
     // Reserve the request first. If the response is lost leave it pending,
     // including across navigation. Only the original receipt can clear it.
-    if (draftClient) {
+    if (screen.draftClient) {
       let reply
-      try { reply = await draftClient.accept(intent, { payment, fingerprint }) }
+      try { reply = await screen.draftClient.accept(intent, { payment, fingerprint }) }
       catch { return } // The pending branch below shows the reason and recovery action.
       if (reply && (reply.state === 'blocked' || reply.state === 'quote') &&
         typeof reply.reason === 'string' && reply.reason.trim()) {
@@ -253,8 +298,8 @@ function Session({ shop: root, choices: catalog, resume, onReview, draftClient, 
       }
       if (!reply || reply.state !== 'review' || reply.requestId !== intent.requestId ||
           reply.fingerprint !== fingerprint || !reply.dealId) return
-    } else if (onReview) {
-      try { await onReview(intent) } catch { return }
+    } else if (screen.onReview) {
+      try { await screen.onReview(intent) } catch { return }
     }
     await complete(saved)
   }
