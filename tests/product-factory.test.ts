@@ -1,25 +1,12 @@
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
-import {buyer,carton,paperCup,priceBook,exerciseNow,factoryPacking} from './fixtures/standard-cup'
-import {sampleD1,type CupSource} from '../src/lib/product/catalog'
-import {linkedCupOffer,type CupReply} from '../src/lib/product/factory-reply'
+import {buyer,priceBook} from './fixtures/standard-cup'
+import {captureFactoryTerms,linkedCupOffer} from '../src/lib/product/factory-reply'
 import {reviewTier} from '../src/lib/contracts/catalog'
 
-const source:CupSource={buyer,product:paperCup,material:sampleD1.material,price:priceBook,
-  supply:{factoryId:factoryPacking.factoryId,packingRevision:carton.packingRevision},
-  cartons:[{...factoryPacking,materialRevision:sampleD1.material.revision}]}
-const now=Date.parse(exerciseNow)
-const dealId='20000000-0000-4000-8000-000000000543',variantId='20000000-0000-4000-8000-000000000544'
-const productId='20000000-0000-4000-8000-000000000546'
-const selected={...source.supply,dealId,productId,variantId,clientId:buyer.clientId,minimumUnits:100,quantity:100,
-  quoteId:priceBook.tiers[0].quoteId!}
-const line={product_id:productId,variant_id:variantId,quantity_unit:'個',quantity:100,spec_revision:paperCup.specRevision,
-  moq:100,pcs_per_carton:100,carton_w_cm:23,carton_h_cm:33,carton_d_cm:23,gross_weight_kg:1.38,
-  unit_price_usd:0.1,supply_terms:{incoterm:'FCA',named_place:'合成出荷口',valid_until:'2027-01-05'}}
-const reply:CupReply={status:'approved',id:selected.quoteId,deal_id:dealId,factory_id:selected.factoryId,
-  variant_id:variantId,spec_revision:paperCup.specRevision,price_revision:priceBook.priceRevision,
-  moq:100,quantity:100,quantity_unit:'個',selling_price_jpy:25.33,total_billing_jpy:2533,total_billing_tax_jpy:2787,
-  factory_response:{line}}
+import {cupReplyExample} from './fixtures/product-reply'
+
+const {source,now,dealId,variantId,productId,selected,line,reply}=cupReplyExample
 
 test('only the quantity with matching supply terms reaches the buyer, without factory or input cost',async()=>{
   const current=await linkedCupOffer(source,buyer,selected,reply,now)
@@ -87,14 +74,47 @@ test('unresolved handover locations always need a new quote, including full-widt
   const prepare=(named_place:string)=>linkedCupOffer(source,buyer,selected,
     {...reply,factory_response:{line:{...line,supply_terms:{...line.supply_terms,named_place}}}},now)
   for(const place of ['未確認',' 未定 ','要確認','未確定','確認中','未 確 認','後日連絡','未定（仮）','未記入',
-    'ＴＢＤ','（Ｎ／Ａ）','---','？','未\u200b定','Unknown','To be confirmed','Pending','FCA','ＥＸＷ　Ｎ／Ａ','引渡し場所：未定','未確認です','TBA']){
+    'ＴＢＤ','（Ｎ／Ａ）','---','？','未\u200b定','Unknown','To be confirmed','Pending','FCA','ＥＸＷ　Ｎ／Ａ','引渡し場所：未定','未確認です','TBA',
+    '未定（要確認）','引渡場所は未定','Location: EXW TBD','予定場所は確認中','待确认','横浜港（調整中）']){
     const result=await prepare(place)
     assert.equal(result?.state,'quote',place)
     assert.deepEqual([result.offer.price,result.offer.packing,result.manufacture],[null,null,false])
     assert.match(result.reason,/引渡条件/)
   }
-  const named=await prepare('青葉倉庫 第2出荷口')
+  assert.equal((await prepare('青葉倉庫 第2出荷口'))?.state,'quote')
+  const reviewed={...reply,factory_response:{line:{...line,supply_terms:{...line.supply_terms,named_place:'青葉倉庫 第2出荷口'}}}}
+  const next={...selected,review:captureFactoryTerms('20000000-0000-4000-8000-000000000539',source,selected,reviewed)}
+  const named=await linkedCupOffer(source,buyer,next,reviewed,now)
   assert.equal(named?.state,'review')
   assert.equal(named.manufacture,false)
   assert.ok(!JSON.stringify(named).includes('青葉倉庫'))
+})
+
+test('a reviewed factory offer expires at the earlier deadline and cannot outlive its private basis',async()=>{
+  const first=await linkedCupOffer(source,buyer,selected,reply,now)
+  assert.equal(first?.state,'review')
+  assert.equal(first.offer.price.factoryReviewId,selected.review.id)
+  assert.equal(first.offer.price.minimumUnits,100)
+  const cut=Date.parse('2027-01-05T15:00:00.000Z')
+  assert.equal(Date.parse(first.offer.price.expiresAt),cut)
+  assert.equal(reviewTier(first.offer,buyer.clientId,100,cut-1,'exercise').state,'review')
+  assert.equal(reviewTier(first.offer,buyer.clientId,100,cut,'exercise').state,'quote')
+  assert.ok(!JSON.stringify(first).includes(cupReplyExample.master.diagram.sha256))
+  for(const next of [{...selected,review:null},{...selected,review:{...selected.review,id:selected.factoryId}},
+    {...selected,review:{...selected.review,content:''}}]){
+    assert.equal((await linkedCupOffer(source,buyer,next,reply,now))?.state,'quote')
+  }
+  const pricing=source.pricing!
+  for(const current of [{...source,pricing:null},{...source,pricing:{...pricing,diagram:null}},
+    {...source,pricing:{...pricing,diagram:{...cupReplyExample.master.diagram,sha256:'f'.repeat(64)}}},
+    {...source,material:{...source.material,basis:{...source.material.basis,reference:'別の素材確認書'}}},
+    {...source,pricing:{...pricing,minimumUnits:101}},
+    {...source,cartons:[{...source.cartons[0],packing:{...source.cartons[0].packing,grossGrams:1400}}]}]){
+    const result=await linkedCupOffer(current,buyer,selected,reply,now)
+    assert.equal(result?.state,'quote')
+    assert.equal(result.offer.price,null)
+  }
+  for(const patch of [{unit_price_usd:.15},{supply_terms:{...line.supply_terms,valid_until:'2027-02-01'}},
+    {supply_terms:{...line.supply_terms,incoterm:'EXW'}}])
+    assert.equal((await linkedCupOffer(source,buyer,selected,{...reply,factory_response:{line:{...line,...patch}}},now))?.state,'quote')
 })

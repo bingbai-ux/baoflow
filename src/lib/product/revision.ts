@@ -1,60 +1,17 @@
-import type { DesignRef, FactoryPacking, Product } from '../contracts/catalog'
+import type { DesignRef, Product } from '../contracts/catalog'
 import { sameProduct } from '../contracts/catalog'
 import type { StaffScope } from '../contracts/work'
-import { artworkId, artworkDigest, proofState, type Drawing, type Proof } from '../process/artwork'
-import { inspectCup, type CupDetail, type CupSource } from './catalog'
+import { artworkId, artworkDigest, proofState, type Proof } from '../process/artwork'
+import { inspectCup, checkMaster, publicContent, reviewContent, reviewedCup, type CupRevision, type CupSource } from './catalog'
 
-// Review happens on the supply side. Nothing here grants clearance or routes a
-// document to a client. References resolve to immutable records in the exercise.
-export type CupRevision=Readonly<{
-  product:Product
-  detail:CupDetail
-  carton:FactoryPacking & {materialRevision:string}
-  minimumUnits:number
-  diagram?:Drawing|null
-}>
+export { reviewedCup, type CupRevision } from './catalog'
 export type ReviewItem='drawing'|'material'|'packing'|'food'|'rights'
 type Check=ReviewItem|'clientProof'|'factoryProof'
-type Reference=Readonly<{
-  specRevision:string; materialRevision:string; packingRevision:string; factoryId:string; content:string
-}>
+type Reference=ReturnType<typeof reviewedCup>
 export type RecordOfReview=Reference & Readonly<{
   item:ReviewItem; recordId:string; reviewerId:string; state:'verified'|'waiting'|'declined'
   designRevision?:string; designId?:string; clientId?:string
 }>
-
-function checkMaster({product,detail,carton,minimumUnits}:CupRevision) {
-  const {packing}=carton
-  const inspected=inspectCup({product,packing,price:null},detail)
-  if (!inspected.carton||!artworkId.test(carton.factoryId)||carton.materialRevision!==detail.material.revision||
-      !Number.isSafeInteger(minimumUnits)||minimumUnits<=0) throw Error('工場ごとの梱包版・素材・最低数量を確認してください。')
-  return inspected
-}
-
-// inspectCup builds these public fields explicitly in a fixed order. No raw
-// supplier object, proof, quotation or file identity is sent to the preview.
-function publicContent(item:ReturnType<typeof inspectCup>) {
-  return JSON.stringify([item.product,item.dimensions,item.carton,item.materialRevision,
-    item.materialReference,item.detailReference])
-}
-
-// This comparison value is taken when the existing evidence is reviewed.
-// It is not a signature or a user-supplied proof of approval.
-function reviewContent(master:CupRevision,item:ReturnType<typeof inspectCup>) {
-  const file=master.diagram
-  if (!file||!artworkId.test(file.id)||!artworkDigest.test(file.sha256)||
-      file.version!==item.product.specification.drawing?.version) return null
-  return JSON.stringify([publicContent(item),master.carton.factoryId,master.minimumUnits,
-    file.id,file.version,file.sha256])
-}
-
-export function reviewedCup(master:CupRevision):Reference {
-  const item=checkMaster(master)
-  const content=reviewContent(master,item)
-  if (!content) throw Error('図面の原本と規格の版を確認してください。')
-  return {content,specRevision:master.product.specRevision,materialRevision:item.materialRevision,
-    packingRevision:master.carton.packing.packingRevision,factoryId:master.carton.factoryId}
-}
 
 function ownDesign(product:Product,clientId:string,design:DesignRef|null):design is DesignRef {
   return !!design&&design.clientId===clientId&&sameProduct(product,design)&&
@@ -176,7 +133,11 @@ export function cupReviewForBuyer(...args:Parameters<typeof checkCupRecords>) {
     materialRevision:detail.material.revision,publicContent:publicContent(checkMaster(master)),...artwork,verified}
 }
 export type CupReview=ReturnType<typeof cupReviewForBuyer>
-export function cupChecklist(item:ReturnType<typeof inspectCup>,clientId:string,design:DesignRef|null,review?:CupReview) {
+// Re-read the projection on opening. A cached result alone cannot confirm
+// a private drawing that may have changed under the same public revision.
+export type ReadCupReview=()=>CupReview|null
+export function cupChecklist(item:ReturnType<typeof inspectCup>,clientId:string,design:DesignRef|null,read?:ReadCupReview) {
+  const review=typeof read==='function'?read():null
   const matches=review&&review.clientId===clientId&&sameProduct(item.product,review)&&!!item.carton&&
     item.carton.packingRevision===review.packingRevision&&item.materialRevision===review.materialRevision&&
     review.publicContent===publicContent(item)

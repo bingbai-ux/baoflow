@@ -8,7 +8,7 @@ import type { ClientScope } from '@/lib/contracts/work'
 import { artworkId } from '@/lib/process/artwork'
 import { inspectCup, type CupDetail } from '@/lib/product/catalog'
 import { designForQuote, inks, localProof, revise, type Colour, type Draft } from '@/lib/product/artwork'
-import { cupChecklist, type CupReview } from '@/lib/product/revision'
+import { cupChecklist, type ReadCupReview } from '@/lib/product/revision'
 import type { PrintMask } from '@/lib/product/geometry'
 import { artworkLayout, centred, wrapArtwork, type Artwork, type Placement } from '@/lib/product/placement'
 import { CupPreview } from './cup-preview'
@@ -55,7 +55,7 @@ function Details({item,checks,close}:{item:Item;checks:ReturnType<typeof cupChec
   </WorkDialog>
 }
 
-type Actions={onContinue?:Next;onStandard?:()=>void;review?:CupReview}
+type Actions={onContinue?:Next;onStandard?:()=>void;review?:ReadCupReview}
 function Studio({item,scope,onContinue,review,onStandard}:{item:Item;scope:ClientScope}&Actions) {
   const [ink,setInk]=useState<Colour>('indigo')
   const [proof,setProof]=useState<Proof|null>(null)

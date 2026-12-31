@@ -14,7 +14,7 @@ export type CupReply = Pick<DealQuote,'id'|'deal_id'|'factory_id'|'quantity'|'qu
   }
 export type SelectedCup = Readonly<{
   dealId:string; clientId:string; productId:string; variantId:string; quantity:number; minimumUnits:number
-  quoteId:string; packingRevision:string; factoryId:string
+  quoteId:string; packingRevision:string; factoryId:string; review?:FactoryRecord|null
 }>
 
 // An Incoterm alone, punctuation or a placeholder does not identify a
@@ -26,8 +26,31 @@ const unresolvedPlaces=new Set([
 ])
 function namedPlace(value:string) {
   const key=value.normalize('NFKC').replace(/[\s\p{P}\p{S}\p{Cf}]/gu,'').toLowerCase()
-    .replace(/^(?:fca|exw)/,'').replace(/^(?:引渡し?場所|受渡し?場所|場所|納品先|location)/,'').replace(/(?:仮|です)$/,'')
-  return !unresolvedPlaces.has(key)
+    .replace(/^(?:(?:引渡し?場所|受渡し?場所|場所|納品先|location)(?:は)?|fca|exw)+/,'')
+    .replace(/(?:仮|です)$/,'')
+  if (unresolvedPlaces.has(key))return false
+  // A real name is not proved by free text. Mixed placeholders and tentative
+  // labels block release even if the prior snapshot included that same string.
+  return !/(未確認|未定|要確認|未確定|未設定|未記入|未入力|不明|確認中|後日|別途|未指定|指定なし|応相談|調整中|待確認|待确认|待定|tbd|tbc|tba|unknown|pending|tobeconfirmed|tobedetermined|tobeannounced|notapplicable)/.test(key)
+}
+
+type FactoryRecord=Readonly<{id:string;content:string}>
+function replyTerms(source:CupSource,selected:SelectedCup,r:CupReply) {
+  const line=r.factory_response?.line
+  const terms=readSupply(line?.supply_terms)
+  if(!source.pricing?.original||!terms||!line||!namedPlace(terms.named_place)||
+     typeof line.unit_price_usd!=='number'||!Number.isFinite(line.unit_price_usd)||line.unit_price_usd<=0)return null
+  return JSON.stringify([source.pricing.original,selected.dealId,selected.productId,selected.clientId,
+    selected.variantId,selected.quoteId,selected.factoryId,selected.packingRevision,selected.minimumUnits,
+    selected.quantity,r.spec_revision,r.price_revision,r.quantity_unit,line.unit_price_usd,
+    terms.incoterm,terms.named_place,terms.valid_until])
+}
+// Captured in the private fixture at initial review, never on a buyer's request.
+// This ID refers to one decision. A new decision has to use a fresh ID.
+export function captureFactoryTerms(id:string,source:CupSource,selected:SelectedCup,reply:CupReply):FactoryRecord {
+  const content=replyTerms(source,selected,reply)
+  if(!artworkId.test(id)||!content)throw Error('採用時の工場回答と確認番号が必要です。')
+  return {id,content}
 }
 
 // Use with independently reloaded scope, selection and supply records. This
@@ -43,16 +66,14 @@ export async function linkedCupOffer(source:CupSource,scope:ClientScope,
   const {product,packing,price}=offer
   const checked=reviewTier(offer,scope.clientId,selected.quantity,nowMs,'exercise')
   const r=reply
-  if(!packing||!price||checked.state!=='review'||!r||
+  if(!packing||!r||
     ![selected.dealId,selected.productId,selected.variantId,selected.quoteId,selected.factoryId,selected.packingRevision]
       .every(key=>typeof key==='string'&&artworkId.test(key))||
     r.status!=='approved'||r.deal_id!==selected.dealId||r.variant_id!==selected.variantId||r.spec_revision!==product.specRevision||
     r.factory_id!==selected.factoryId||r.factory_id!==source.supply.factoryId||
-    selected.packingRevision!==packing.packingRevision||r.price_revision!==price.priceRevision||
-    r.id!==selected.quoteId||r.id!==checked.tier.quoteId||r.quantity!==selected.quantity||
+    selected.packingRevision!==packing.packingRevision||r.id!==selected.quoteId||r.quantity!==selected.quantity||
     r.quantity_unit!==product.unit||!validQuantity(selected.minimumUnits)||r.moq!==selected.minimumUnits||
-    selected.quantity<selected.minimumUnits||r.selling_price_jpy!==checked.tier.unitJpy||
-    r.total_billing_jpy!==checked.tier.netJpy||r.total_billing_tax_jpy!==checked.tier.grossJpy)
+    selected.quantity<selected.minimumUnits)
     return hold('担当者が規格と見積条件を再確認します。')
   const line=r.factory_response?.line
   // Match the original answer itself, not just the normalized row. A legacy
@@ -73,5 +94,20 @@ export async function linkedCupOffer(source:CupSource,scope:ClientScope,
     line.carton_w_cm!==width/10||line.carton_d_cm!==length/10||line.carton_h_cm!==height/10||
     line.gross_weight_kg!==packing.grossGrams/1000)
     return hold('担当者が箱の入数・外寸・重さを再確認します。')
-  return {state:'review' as const,offer:{product,packing,price:{...price,tiers:[checked.tier]}},manufacture:false}
+  if(!price||checked.state!=='review'||r.price_revision!==price.priceRevision||
+     r.id!==checked.tier.quoteId||r.selling_price_jpy!==checked.tier.unitJpy||
+     r.total_billing_jpy!==checked.tier.netJpy||r.total_billing_tax_jpy!==checked.tier.grossJpy||
+     selected.minimumUnits!==source.pricing?.minimumUnits)
+    return hold('担当者が図面と素材の原本、採用された価格を再確認します。')
+  const record=selected.review
+  if(!record||typeof record.content!=='string'||!artworkId.test(record.id)||
+      [r.id,r.factory_id,r.deal_id,r.variant_id,selected.productId].includes(record.id)||
+      record.content!==replyTerms(source,selected,r))
+    return hold('担当者が採用時の工場回答と現在の条件を再確認します。')
+  // Do not retain a longer customer expiry across a reload or an old draft.
+  const limit=Date.parse(terms.valid_until+'T00:00:00.000+09:00')+86400000
+  if(!Number.isFinite(limit)||nowMs>=limit)return hold('工場の見積期限を再確認します。')
+  const expiresAt=limit<Date.parse(price.expiresAt)?new Date(limit).toISOString():price.expiresAt
+  const tier={...price,tiers:[checked.tier],expiresAt,minimumUnits:selected.minimumUnits,factoryReviewId:record.id}
+  return {state:'review' as const,offer:{product,packing,price:tier},manufacture:false}
 }

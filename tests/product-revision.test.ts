@@ -66,8 +66,16 @@ test('rights, product review and latest two-party proof have independent evidenc
   assert.deepEqual(read(records,link),{missing:[],mode:'quote',manufacture:false})
   const buyerView=cupReviewForBuyer(master,buyer.clientId,ref,records,link)
   const item=inspectCup({product:paperCup,packing:carton,price:null},sampleD1)
-  const checked=(info=buyerView,design=ref)=>cupChecklist(item,buyer.clientId,design,info).filter(row=>row.verified).length
+  const checked=(info=buyerView,design=ref)=>cupChecklist(item,buyer.clientId,design,()=>info).filter(row=>row.verified).length
   assert.equal(checked(),7)
+  assert.ok(cupChecklist(item,buyer.clientId,ref,buyerView as never).every(row=>!row.verified))
+  let active=master
+  const readLatest=()=>cupReviewForBuyer(active,buyer.clientId,ref,records,link)
+  const visible=()=>cupChecklist(item,buyer.clientId,ref,readLatest).filter(row=>row.verified).length
+  assert.equal(visible(),7)
+  active={...master,diagram:{...diagram,sha256:'e'.repeat(64)}}
+  assert.equal(visible(),0)
+  assert.equal(cupChecklist(item,buyer.clientId,ref,()=>null).filter(row=>row.verified).length,0)
   assert.equal(checked(buyerView,{...ref,revision:id(256)}),4)
   for (const field of ['packingRevision','materialRevision','clientId','sku','specRevision'])
     assert.equal(checked({...buyerView,[field]:id(602)}),0)
@@ -128,7 +136,7 @@ test('a version label cannot retain the seven reviews after a drawing, material,
   for(const changed of edits){
     compare(changed)
     const item=inspectCup({product:changed.product,packing:changed.carton.packing,price:null},changed.detail)
-    assert.ok(cupChecklist(item,buyer.clientId,ref,approved).every(row=>!row.verified))
+    assert.ok(cupChecklist(item,buyer.clientId,ref,()=>approved).every(row=>!row.verified))
   }
   compare({...master,minimumUnits:200})
   compare({...master,diagram:null})

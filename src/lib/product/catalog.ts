@@ -3,7 +3,7 @@ import { fitsProduct, sameProduct, type Basis, type CatalogOffer, type FactoryPa
 import type { ClientScope, SupplyReader } from '../contracts/work'
 import { specIssues } from '../process/package-spec'
 import { validQuantity } from '../process/offer-format'
-import { artworkId } from '../process/artwork'
+import { artworkId, artworkDigest, type Drawing } from '../process/artwork'
 
 // Local exercise only. The drawing gives outside dimensions but not the
 // rolled bead or the recessed base. Both require separate explicit values.
@@ -29,6 +29,7 @@ export type CupSource = Readonly<{
   supply:Readonly<{factoryId:string; packingRevision:string}>
   cartons:readonly (FactoryPacking & {materialRevision:string})[]
   price:PriceBook|null
+  pricing?:CupPricing|null
 }>
 
 const positive = (v:unknown):v is number => typeof v==='number' && Number.isFinite(v) && v>0 && v<=1e9
@@ -103,6 +104,75 @@ export function inspectCup(offer:CatalogOffer,detail:CupDetail) {
     materialReference:detail.material.basis.reference,detailReference:detail.basis.reference}
 }
 
+// Review happens on the supply side. Nothing here grants clearance or routes a
+// document to a client. References resolve to immutable records in the exercise.
+export type CupRevision=Readonly<{
+  product:Product
+  detail:CupDetail
+  carton:FactoryPacking & {materialRevision:string}
+  minimumUnits:number
+  diagram?:Drawing|null
+}>
+type Reference=Readonly<{
+  specRevision:string; materialRevision:string; packingRevision:string; factoryId:string; content:string
+}>
+export function checkMaster({product,detail,carton,minimumUnits}:CupRevision) {
+  const {packing}=carton
+  const inspected=inspectCup({product,packing,price:null},detail)
+  if (!inspected.carton||!artworkId.test(carton.factoryId)||carton.materialRevision!==detail.material.revision||
+      !Number.isSafeInteger(minimumUnits)||minimumUnits<=0) throw Error('工場ごとの梱包版・素材・最低数量を確認してください。')
+  return inspected
+}
+
+// inspectCup builds these public fields explicitly in a fixed order. No raw
+// supplier object, proof, quotation or file identity is sent to the preview.
+export function publicContent(item:ReturnType<typeof inspectCup>) {
+  return JSON.stringify([item.product,item.dimensions,item.carton,item.materialRevision,
+    item.materialReference,item.detailReference])
+}
+
+// This comparison value is taken when the existing evidence is reviewed.
+// It is not a signature or a user-supplied proof of approval.
+export function reviewContent(master:CupRevision,item:ReturnType<typeof inspectCup>) {
+  const file=master.diagram
+  if (!file||!artworkId.test(file.id)||!artworkDigest.test(file.sha256)||
+      file.version!==item.product.specification.drawing?.version) return null
+  return JSON.stringify([publicContent(item),master.carton.factoryId,master.minimumUnits,
+    file.id,file.version,file.sha256])
+}
+
+export function reviewedCup(master:CupRevision):Reference {
+  const item=checkMaster(master)
+  const content=reviewContent(master,item)
+  if (!content) throw Error('図面の原本と規格の版を確認してください。')
+  return {content,specRevision:master.product.specRevision,materialRevision:item.materialRevision,
+    packingRevision:master.carton.packing.packingRevision,factoryId:master.carton.factoryId}
+}
+
+type CupPricing=Readonly<Pick<CupRevision,'detail'|'diagram'|'minimumUnits'> & {original:string}>
+function priceTerms(price:PriceBook) {
+  return [price.clientId,price.sku,price.specRevision,price.packingRevision,price.priceRevision,price.unit,
+    price.currency,price.expiresAt,price.basis.kind,price.basis.reference,price.tiers.map(t=>[
+      t.specRevision,t.priceRevision,t.quoteId,t.unit,t.quantity,t.unitJpy,t.netJpy,t.grossJpy])]
+}
+
+// Record once with the initial pricing decision. The original stays on the
+// supply side. Do not regenerate it from a later request or a basket.
+export function captureCupPricing(master:CupRevision,price:PriceBook):CupPricing {
+  const original=JSON.stringify([reviewedCup(master).content,priceTerms(price)])
+  return structuredClone({original,detail:master.detail,diagram:master.diagram,minimumUnits:master.minimumUnits})
+}
+function currentPrice(pricing:CupPricing|null|undefined,product:Product,carton:CupRevision['carton'],
+  material:CupMaterial,price:PriceBook) {
+  if (!pricing||!pricing.detail||!matchingMaterial(product,pricing.detail.material)||
+      pricing.detail.material.revision!==material.revision||
+      pricing.detail.material.basis.reference!==material.basis.reference)return false
+  const {detail,diagram,minimumUnits}=pricing
+  const master={product,carton,minimumUnits,detail,diagram}
+  const content=reviewContent(master,checkMaster(master))
+  return !!content&&pricing.original===JSON.stringify([content,priceTerms(price)])
+}
+
 // Material, selected factory and revision must agree before the carton can be
 // published. An unavailable carton must not carry a stale personal price book.
 export function cupReader(source:CupSource):SupplyReader {
@@ -123,7 +193,8 @@ export function cupReader(source:CupSource):SupplyReader {
         !label(p.basis.reference)||!Array.isArray(p.tiers)||
         p.tiers.some(t=>!artworkId.test(t.quoteId)||t.unit!==p.unit||t.specRevision!==p.specRevision||
           t.priceRevision!==p.priceRevision||!positive(t.unitJpy)||!validQuantity(t.netJpy)||
-          !validQuantity(t.quantity)||!validQuantity(t.grossJpy))) return {product,packing,price:null}
+          !validQuantity(t.quantity)||!validQuantity(t.grossJpy))||
+        !currentPrice(source.pricing,product,row,m,p)) return {product,packing,price:null}
     // The consumer still runs reviewTier for quantity, expiry, tax and ambiguity.
     return {product,packing,price:{
       sku:p.sku,specRevision:p.specRevision,packingRevision:p.packingRevision,

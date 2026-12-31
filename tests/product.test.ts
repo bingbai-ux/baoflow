@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { buyer, carton, cupOffer, exerciseNow, factoryPacking, paperCup, priceBook } from './fixtures/standard-cup'
-import { cupDimensions, cupReader, inspectCup, sampleD1 as detail } from '../src/lib/product/catalog'
+import { captureCupPricing, cupDimensions, cupReader, inspectCup, sampleD1 as detail } from '../src/lib/product/catalog'
 import { cupMesh, front, project, renderCup, rotate, type Pose } from '../src/lib/product/geometry'
 import { designForQuote, imageHeader, inks, revise } from '../src/lib/product/artwork'
 import { reviewTier, type Product } from '../src/lib/contracts/catalog'
@@ -11,7 +11,10 @@ const key={sku:paperCup.sku,specRevision:paperCup.specRevision}
 const {material}=detail
 const supply={factoryId:factoryPacking.factoryId,packingRevision:carton.packingRevision}
 const row={...factoryPacking,materialRevision:material.revision}
-const master={buyer,product:paperCup,material,supply,cartons:[row],price:priceBook}
+const reviewed={product:paperCup,detail,minimumUnits:100,carton:row,
+  diagram:{id:'20000000-0000-4000-8000-000000000221',version:'D1',sha256:'e'.repeat(64)}}
+const pricing=captureCupPricing(reviewed,priceBook)
+const master={buyer,product:paperCup,material,supply,cartons:[row],price:priceBook,pricing}
 function fields(changes:Record<string,string|number>):Product {
   const spec=paperCup.specification
   return {...paperCup,specification:{...spec,fields:{...spec.fields,...changes}}}
@@ -44,6 +47,12 @@ test('reject stale company, actor, product and material; no substitute packing o
     assert.ok(offer)
     assert.equal(inspectCup(offer,detail).cubicMetres,null)
   }
+  for(const current of [{...master,pricing:null},
+    {...master,pricing:{...pricing,diagram:{...reviewed.diagram,sha256:'a'.repeat(64)}}},
+    {...master,pricing:{...pricing,detail:{...detail,floorInsetMm:4.5}}},
+    {...master,material:{...material,basis:{...material.basis,reference:'別の根拠'}}},
+    {...master,price:{...priceBook,expiresAt:'2031-01-01T00:00:00.000Z'}}])
+    assert.equal((await cupReader(current).offer(buyer,key))?.price,null)
   for(const price of [null,{...priceBook,clientId:buyer.actorId},{...priceBook,packingRevision:buyer.actorId}])
     assert.deepEqual(await cupReader({...master,price}).offer(buyer,key),{...cupOffer,price:null})
 })
