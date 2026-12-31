@@ -47,15 +47,20 @@ test('isolated #9 consent and #11 queue → retry before work → one draft → 
     }
     const evidence=()=>staff(sales,()=>one<EvidenceState>(
       'select phase1_lead_evidence($1,$2,null,null) as value',[lead.leadId,lead.clientId]))
-    const save=(revision:number,data:Evidence)=>staff(sales,()=>one<number>(
-      'select phase1_save_lead_evidence($1,$2,$3,$4,$5,$6,$7) as value',
-      [lead.leadId,lead.clientId,sales.actorId,id(901+revision),1,revision,data]))
+    let evidenceRevision=0
+    const save=async(revision:number,data:Evidence)=>{
+      evidenceRevision=await staff(sales,()=>one<number>(
+        'select phase1_save_lead_evidence($1,$2,$3,$4,$5,$6,$7) as value',
+        [lead.leadId,lead.clientId,sales.actorId,id(901+revision),1,revision,data]))
+      return evidenceRevision
+    }
     const record={...example.evidence,acquired_on:'2020-01-01',contact_tag:(await evidence()).contacts[0].tag}
     const started={...event,occurredAt:new Date(Date.now()-5000).toISOString()}
     const request=jobFor(started,sales)
     const guide={...example.guide,validUntil:new Date(Date.now()+86400000).toISOString()}
     const source:SalesSource={
       now:Date.now, archive:archiveFor(db),
+      authorizationStamp:()=>String(evidenceRevision),
       async current(){
         const state=await evidence()
         return {record:{...example,guide,evidence:state.history[0].data,evidenceVersion:state.revision},product:paperCup}
@@ -377,6 +382,39 @@ test('再起動後に初めて読んだ許可版の更新は記録し、元の�
     await assert.rejects(updated.flow.prepare(started,sales),/再審査/)
     await assert.rejects(flow.handoff(sales,started.eventId),/停止中/)
     await assert.rejects(isolatedJob(db,record,mockPlanner).flow.prepare(started,sales),/停止中/)
+  }finally{await db.close()}
+})
+
+test('審査読取後に同じ保存先で別担当が撤回したら集客の引渡しをその場で止め、再開も拒む',async()=>{
+  const db=new PGlite()
+  const record=currentRecord(),started=currentEvent()
+  try{
+    await setupArchive(db,pilot)
+    await claimDraft(db,started)
+    const {flow,source}=isolatedJob(db,record,mockPlanner)
+    await flow.prepare(started,sales)
+    await flow.review(reviewer,started.eventId,accepted)
+    assert.deepEqual(await flow.handoff(sales,started.eventId),started.lead)
+    const other=isolatedJob(db,record,mockPlanner)
+    const archive=source.archive!
+    const read=archive.read,current=source.current
+    let pending=false
+    archive.read=async binding=>{
+      const row=await read(binding)
+      pending=true
+      return row
+    }
+    source.current=async()=>{
+      if(pending){
+        pending=false
+        other.source.growth=async()=> 'stopped'
+        await assert.rejects(other.flow.prepare(started,sales),/保留/)
+      }
+      return current()
+    }
+    await assert.rejects(flow.handoff(sales,started.eventId),/停止中/)
+    await assert.rejects(isolatedJob(db,record,mockPlanner).flow.prepare(started,sales),/停止中/)
+    assert.deepEqual((await db.query('select request from test_growth.withdrawals')).rows,[{request:started.eventId}])
   }finally{await db.close()}
 })
 

@@ -4,7 +4,7 @@ import { AgentExercise, checkDraft, remainingLease, requireTool, type DraftReade
 import { assess, canonicalId, requireConsent, type LeadEvent, type Opportunity, type Assignment } from './lead'
 import { draftInput, renderPlan, type DraftInput } from './editorial'
 import { requireReview, type Review } from './review'
-import { stableRecord, type Assessment, type Binding, type Draft, type GrowthArchive, type Reservation } from './archive'
+import { stableRecord, type Assessment, type Binding, type Draft, type GrowthArchive, type Reservation, type Saved } from './archive'
 
 export type { DraftInput } from './editorial'
 export type { Review } from './review'
@@ -13,6 +13,9 @@ export type { Draft, Assessment } from './archive'
 type Snapshot = Readonly<{record:Opportunity; product:Product}>
 export type SalesSource = LeadReader & DraftReader & {
   current:()=>Promise<Snapshot>
+  // Synchronous, staff-side observation of the live source. Every revocation
+  // and regrant must change it, even if all visible fields return to normal.
+  authorizationStamp:()=>string
   now:()=>number
   archive:GrowthArchive|null // null is explicit for a single browser exercise
 }
@@ -27,6 +30,9 @@ function fingerprint({record:r,product:p}:Snapshot) {
 }
 
 type Current={binding:Binding; event:LeadEvent; draft:Draft; attempt:number}
+class AuthorizationChanged extends Error {
+  constructor(){super('利用許可または内容が変わりました。再審査まで保留です')}
+}
 
 function freezeReview(row:Assessment){
   return Object.freeze({...row,checks:Object.freeze({...row.checks}),scores:Object.freeze({...row.scores})})
@@ -84,35 +90,80 @@ export class SalesFlow {
     if(this.engine.stopped || fresh.stamp!==stamp)throw Error('受付後に担当・内容が変わりました')
   }
 
+  #match(current:Current,stored:Saved|null){
+    const {job}=current.binding
+    const latest=this.#history.find(r=>r.requestId===job.request_id)
+    const prior=this.#history.find(r=>r.requestId!==job.request_id)
+    if(stored?.assessment)requireReview(stored.assessment)
+    if (!stored || stored.attempt!==current.attempt || stableRecord(stored.draft)!==stableRecord(current.draft) ||
+        stored.previous!==(prior?.requestId??null) || stableRecord(stored.prior)!==stableRecord(prior??null) ||
+        stableRecord(stored.assessment)!==stableRecord(latest??null))
+      throw Error('受付と審査の最新の結果を照合してください')
+  }
+
+  #authorization(){
+    const stamp=this.source.authorizationStamp?.()
+    if(typeof stamp!=='string'||!stamp.trim())throw Error('利用許可の現行版を照合してください')
+    return stamp
+  }
+
   async #verify(current:Current,scope:StaffScope,review:boolean,replay=false) {
+    const authorization=this.#authorization()
     await this.#confirm(current.event,scope,current.binding.stamp,review)
     const {job}=current.binding
     checkDraft(await this.source.lookup(job),job,current.attempt,replay?this.source.now():undefined)
-    if(this.#archive){
-      const stored=await this.#archive.read(current.binding)
-      const latest=this.#history.find(r=>r.requestId===job.request_id)
-      const prior=this.#history.find(r=>r.requestId!==job.request_id)
-      if(stored?.assessment)requireReview(stored.assessment)
-      if (!stored || stored.attempt!==current.attempt || stableRecord(stored.draft)!==stableRecord(current.draft) ||
-          stored.previous!==(prior?.requestId??null) || stableRecord(stored.prior)!==stableRecord(prior??null) ||
-          stableRecord(stored.assessment)!==stableRecord(latest??null))
-        throw Error('受付と審査の最新の結果を照合してください')
-    }
+    if(this.#archive)this.#match(current,await this.#archive.read(current.binding))
     // Queue and archive reads can overlap with a CRM opt-out, including at replay.
     await this.#confirm(current.event,scope,current.binding.stamp,review)
+    if(this.#authorization()!==authorization){
+      await this.#withdraw(job)
+      throw new AuthorizationChanged()
+    }
     if(current!==this.#current || this.engine.stopped)
       throw Error('受付後に担当・内容が変わりました')
+    return authorization
   }
 
-  async handoff(scope:StaffScope,requestId:string,use:Assignment=this.assignment):Promise<LeadRef> {
+  handoff(scope:StaffScope,requestId:string,use:Assignment=this.assignment):Promise<LeadRef> {
+    return this.#release(scope,requestId,use,lead=>lead)
+  }
+
+  campaign<T>(scope:StaffScope,requestId:string,decide:(lead:LeadRef)=>T):Promise<T>{
+    return this.#release(scope,requestId,'marketing',decide)
+  }
+
+  async #release<T>(scope:StaffScope,requestId:string,use:Assignment,decide:(lead:LeadRef)=>T):Promise<T> {
     scope=structuredClone(scope)
     const current=this.#current
     const last=this.#history.at(-1)
     if (use!==this.assignment || !current || !last || last.decision!=='recommend' || last.requestId!==requestId ||
         current.draft.requestId!==requestId || this.engine.stopped)
       throw Error('独立審査を通過した下書きを確認してください')
-    await this.#verify(current,scope,false)
-    return {...current.event.lead}
+    const authorization=await this.#verify(current,scope,false)
+    const check=()=>{
+      if(this.#authorization()!==authorization)throw new AuthorizationChanged()
+      if(current!==this.#current || this.engine.stopped || this.#withdrawn.has(requestId))
+        throw Error('受付の最新状態を照合してください。引渡しは保留です')
+    }
+    // No await between checking the saved verdict, reading the live fee and
+    // checking authorization. The archive serializes this with withdrawals.
+    const release=(stored:Saved|null)=>{
+      if(this.#archive)this.#match(current,stored)
+      check()
+      try{
+        const result=decide({...current.event.lead})
+        if(result && typeof (result as {then?:unknown}).then==='function')
+          throw Error('同じ時点で集客の根拠を照合してください')
+        return result
+      }finally{check()}
+    }
+    try{
+      return this.#archive?await this.#archive.decide(current.binding,release):release(null)
+    }catch(error){
+      // Only write after leaving the archive transaction, never recursively.
+      if(error instanceof AuthorizationChanged)await this.#withdraw(current.binding.job)
+      throw error
+    }
   }
 
   async prepare(event:LeadEvent,scope:StaffScope) {

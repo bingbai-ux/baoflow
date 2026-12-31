@@ -178,6 +178,40 @@ test('費用・紹介根拠の読取中に許諾が変われば、その回か�
   }
 })
 
+test('費用と原本の同時差替え・読取失敗・許可版不明では旧結果を使わず再取得もしない',async()=>{
+  const original=facts.referralReview
+  assert.ok(original)
+  for(const mode of ['cost','authority','failed','unknown']){
+    const {source,flow}=await approvedCampaign()
+    const good={...conditions,comparison:{evidence:'合成の比較',baselineGrossJpy:100,trialGrossJpy:700}}
+    let reads=0,proofs=0
+    const input={conditions:good,facts:{...facts,referralAuthority:new ReferralAuthority(original,()=>{
+      proofs++
+      if(mode==='failed'){
+        source.decision='stopped'
+        throw Error('紹介料を取得できません')
+      }
+      return original
+    })}}
+    const lookup=source.lookup.bind(source)
+    source.lookup=async request=>{
+      if(reads && mode==='cost')good.paidMediaJpy=999
+      if(reads && mode==='authority')input.facts.referralAuthority=new ReferralAuthority(original,()=>original)
+      if(reads && mode==='unknown')source.authorizationStamp=()=>''
+      return lookup(request)
+    }
+    await assert.rejects(adviseCurrentGrowth(director,flow,sales,event.eventId,()=>{
+      reads++
+      return input
+    }),/照合|保留/,mode)
+    assert.deepEqual([reads,proofs],[1,1],mode)
+    if(mode==='failed'){
+      source.decision='allowed'
+      await assert.rejects(flow.handoff(sales,event.eventId),/保留/)
+    }
+  }
+})
+
 test('営業の推薦・許諾版の欠落・再作成予算の不足では集客案を進めない',async()=>{
   const {flow,source}=exercise()
   await flow.prepare(event,sales)

@@ -103,6 +103,10 @@ async function current(tx:Transaction,b:Binding) {
 }
 
 export function archiveFor(db:ExerciseDB):GrowthArchive {
+  const decide:GrowthArchive['decide']=(binding,check)=>db.transaction(async tx=>{
+    await lock(tx,binding)
+    return check(await current(tx,binding))
+  })
   return {
     async observe(job,assignment,stamp){
       // Commit a withdrawal even when the caller must return an error. A
@@ -124,10 +128,8 @@ export function archiveFor(db:ExerciseDB):GrowthArchive {
       })
       if(changed && stamp!==null)throw Error('受付後に内容が変わりました。再審査まで保留です')
     },
-    read:b=>db.transaction(async tx=>{
-      await lock(tx,b)
-      return current(tx,b)
-    }),
+    read:b=>decide(b,saved=>saved),
+    decide,
     reserve:e=>db.transaction(async tx=>{
       await lock(tx,e)
       const j=e.job
@@ -198,6 +200,7 @@ export function archiveFor(db:ExerciseDB):GrowthArchive {
 export function isolatedJob(db:ExerciseDB,record:typeof example,model:ExerciseModel<DraftInput>,policy=pilot) {
   const source:SalesSource={
     now:Date.now,archive:archiveFor(db),growth:async()=> 'allowed',
+    authorizationStamp:()=>stableRecord([record,paperCup]),
     current:async()=>({record:structuredClone(record),product:structuredClone(paperCup)}),
     lookup:async r=>(await db.query<{value:DraftLease}>(`select to_jsonb(w) as value from bao_jobs.work w
       where owner_id=$1 and request_id=$2 and kind=$3`,[r.owner_id,r.request_id,r.kind])).rows[0]?.value??null,

@@ -49,18 +49,24 @@ export async function prepareGrowthCrm(db:PGlite) {
     return rows.rows.map(row=>({...row,aliases:[row.alias],
       corporationNumber:row.clientId===account.clientId?account.corporationNumber:null}))
   }
+  // One in-memory CRM, with all lead and permission writes passing here.
+  let version=0
   async function save(command:Record<string,string>,request:string=randomUUID()){
     const input=validateLeadCommand(command)
-    return (await one<{result:{lead_id:string;version:number;deal_id:string|null}}>(
+    const result=(await one<{result:{lead_id:string;version:number;deal_id:string|null}}>(
       'select save_sales_lead_v1($1,$2::jsonb) result',[request,input])).result
+    version++
+    return result
   }
   async function evidence(leadId:string,clientId:string){
     return (await one<{value:EvidenceState}>('select phase1_lead_evidence($1,$2,null,null) as value',[leadId,clientId])).value
   }
   async function record(ref:LeadRef,revision:number,data:Evidence){
     validateInput({leadId:ref.leadId,clientId:ref.clientId,actorId:sales.actorId,leadVersion:ref.version,revision,data})
-    return (await one<{value:number}>('select phase1_save_lead_evidence($1,$2,$3,$4,$5,$6,$7) as value',
+    const result=(await one<{value:number}>('select phase1_save_lead_evidence($1,$2,$3,$4,$5,$6,$7) as value',
       [ref.leadId,ref.clientId,sales.actorId,randomUUID(),ref.version,revision,data])).value
+    version++
+    return result
   }
   async function growth(actor:StaffScope,ref:LeadRef){
     assert.ok([sales.actorId,reviewer.actorId].includes(actor.actorId))
@@ -70,5 +76,5 @@ export async function prepareGrowthCrm(db:PGlite) {
         [ref.leadId,ref.clientId,ref.contactId])).value
     } finally { await db.query("select set_config('test.actor',$1,false)",[sales.actorId]) }
   }
-  return {one,directory,save,evidence,record,growth}
+  return {one,directory,save,evidence,record,growth,authorizationStamp:()=>String(version)}
 }

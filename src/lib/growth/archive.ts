@@ -26,6 +26,8 @@ export interface GrowthArchive {
   // an observed withdrawal. Never clear a previous withdrawal on a retry.
   observe(job:JobRequest,assignment:Assignment,stamp:string|null):Promise<void>
   read(binding:Binding):Promise<Saved|null>
+  // Decide synchronously under the same lock that serializes withdrawals.
+  decide<T>(binding:Binding,check:(saved:Saved|null)=>T):Promise<T>
   reserve(entry:Reservation):Promise<void>
   finish(entry:Reservation,draft:Draft,used:number):Promise<void>
   hold(entry:Reservation):Promise<void>

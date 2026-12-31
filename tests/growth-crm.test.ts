@@ -145,7 +145,7 @@ test('審査中に外から保留を書き換えても採用されず、審査�
 })
 
 async function reviewDiscoveredCompany(db:PGlite,origin:'referral'|'agency'='referral') {
-  const {one,directory,save,evidence,record,growth}=await prepareGrowthCrm(db)
+  const {one,directory,save,evidence,record,growth,authorizationStamp}=await prepareGrowthCrm(db)
   const found=discover(store,await directory())
   assert.equal(found.state,'review')
   assert.ok(found.candidateId)
@@ -172,7 +172,7 @@ async function reviewDiscoveredCompany(db:PGlite,origin:'referral'|'agency'='ref
   const {source:queue,engine}=exercise()
   queue.lease={...queue.lease!,...jobFor(request,sales)}
   const source:SalesSource={
-    now:()=>queue.now(),archive:null,lookup:r=>queue.lookup(r),growth,
+    now:()=>queue.now(),archive:null,lookup:r=>queue.lookup(r),growth,authorizationStamp,
     async current(){
       const state=await target()
       const crm=await one<{owner_id:string;client_id:string}>('select owner_id,client_id from sales_leads where id=$1',[lead.leadId])

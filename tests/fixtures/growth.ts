@@ -3,6 +3,7 @@ import { AgentExercise, roleVersion, type DraftLease, type PilotPolicy, type Exe
 import { discover, type Opportunity, type LeadEvent } from '../../src/lib/growth/lead'
 import { SalesFlow, jobFor, type SalesSource, type DraftInput, type Review } from '../../src/lib/growth/sales'
 import type { Conditions } from '../../src/lib/growth/director'
+import { stableRecord } from '../../src/lib/growth/archive'
 import { ReferralAuthority, type Outcome, type ReferralReview } from '../../src/lib/growth/outcome'
 import { exerciseNow, lead, order100, paperCup, sales } from './standard-cup'
 
@@ -53,6 +54,7 @@ export class MockSales implements SalesSource {
   lease:DraftLease|null={...jobFor(event,sales),status:'running',attempts:1,result_id:null,lease_until:'2027-01-05T00:05:00Z'}
   now(){return Date.parse(exerciseNow)}
   async growth(){return this.decision}
+  authorizationStamp(){return stableRecord([this.record,this.product,this.decision])}
   async current(){return {record:structuredClone(this.record),product:structuredClone(this.product)}}
   async lookup(request:JobRequest){
     return this.lease?.request_id===request.request_id?{...this.lease}:null
