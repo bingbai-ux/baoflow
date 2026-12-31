@@ -83,6 +83,46 @@ async function approvedCampaign(){
   return trial
 }
 
+test('判定は日本時間の成約日から。未来の売上は実績も提案も返さず、履歴は提案に使わない',async()=>{
+  const {flow,source}=await approvedCampaign()
+  const review=facts.referralReview
+  assert.ok(review?.kind==='allocated')
+  const wonOn='2027-01-07'
+  const sale={...facts,wonOn,...referralRecord({...review,wonOn})}
+  const good={...conditions,comparison:{evidence:'合成対照群',trialGrossJpy:1600,baselineGrossJpy:1000}}
+  const decide=(input:typeof facts=sale,policy:Conditions=good)=>
+    adviseCurrentGrowth(director,flow,sales,event.eventId,campaignCosts(input,policy))
+  assert.equal(source.now(),Date.parse('2027-01-05T09:00:00+09:00'))
+  await assert.rejects(decide(),/成約日.*保留/)
+  await assert.rejects(decide(sale,conditions),/成約日.*保留/)
+  const history=adviseGrowth(director,lead,sale,good)
+  assert.deepEqual([history.bookedJpy,history.proposalJpy],[2533,null])
+  const midnight=Date.parse('2027-01-07T00:00:00+09:00')
+  source.now=()=>midnight-1
+  await assert.rejects(decide(),/成約日.*保留/)
+  for(const instant of [midnight,midnight+1]){
+    source.now=()=>instant
+    const result=await decide()
+    assert.deepEqual([result.bookedJpy,result.contributionJpy,result.proposalJpy],[2533,533,300])
+  }
+  for(const value of ['','0000-01-01','2026-02-30','2027-1-5','2027-01-05T00:00:00Z']){
+    await assert.rejects(decide({...facts,wonOn:value}),/成約日.*保留/)
+  }
+})
+
+test('集客 | 判定時刻が不明、または独立審査より前なら費用を読まない',async()=>{
+  const {flow,source}=await approvedCampaign()
+  let reads=0
+  const costs=campaignCosts(facts,conditions)
+  for(const at of [NaN,Infinity,Number.MAX_SAFE_INTEGER,source.now()+0.5,source.now()-1,null]){
+    source.now=()=>{if(at===null)throw Error('時計停止');return at}
+    await assert.rejects(adviseCurrentGrowth(director,flow,sales,event.eventId,{
+      revision:costs.revision,read(){reads++;return costs.read()},
+    }),/時刻.*保留/)
+  }
+  assert.equal(reads,0)
+})
+
 test('an observed difference does not enable spending: costs, cancellation, capacity, money and deadline must agree',async()=>{
   const good={...conditions,comparison:{evidence:'合成対照群 第1版',trialGrossJpy:1600,baselineGrossJpy:1000}}
   const {flow}=await approvedCampaign()

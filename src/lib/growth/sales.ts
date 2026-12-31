@@ -1,5 +1,6 @@
 import type { Product } from '../contracts/catalog'
 import type { JobRequest, LeadReader, StaffScope, LeadRef } from '../contracts/work'
+import { dateInJapan } from '../leads/lead'
 import { AgentExercise, checkDraft, remainingLease, requireTool, type DraftReader, type ExerciseModel } from './engine'
 import { assess, canonicalId, requireConsent, type LeadEvent, type Opportunity, type Assignment } from './lead'
 import { draftInput, renderPlan, withinRights, type DraftInput } from './editorial'
@@ -35,7 +36,11 @@ function fingerprint({record:r,product:p}:Snapshot,company:ReturnType<typeof com
 
 type Current={binding:Binding; event:LeadEvent; draft:Draft; attempt:number}
 class AuthorizationChanged extends Error {
-  constructor(){super('利用許可または内容が変わりました。再審査まで保留です')}
+  constructor(reason='利用許可または内容が変わりました。再審査まで保留です'){super(reason)}
+}
+
+function validTime(at:number){
+  return Number.isSafeInteger(at) && Number.isFinite(new Date(at).getTime())
 }
 
 function freezeReview(row:Assessment){
@@ -126,6 +131,14 @@ export class SalesFlow {
     return stamp
   }
 
+  #decisionTime(){
+    const hold='独立審査の時刻を照合できません。判定を保留します'
+    let at
+    try{at=this.source.now()}catch{throw new AuthorizationChanged(hold)}
+    if(!validTime(at))throw new AuthorizationChanged(hold)
+    return at
+  }
+
   async #verify(current:Current,scope:StaffScope,review:boolean,replay=false) {
     const authorization=this.#authorization()
     await this.#confirm(current.event,scope,current.binding.stamp,review)
@@ -147,11 +160,26 @@ export class SalesFlow {
     return this.#release(scope,requestId,use,lead=>lead)
   }
 
-  campaign<T>(scope:StaffScope,requestId:string,decide:(lead:LeadRef)=>T):Promise<T>{
-    return this.#release(scope,requestId,'marketing',decide)
+  async campaign<T>(scope:StaffScope,requestId:string,decide:(lead:LeadRef,day:string)=>T):Promise<T>{
+    scope=structuredClone(scope)
+    const hold='独立審査の時刻と判定日を照合できません。集客の実績と提案を保留します'
+    const start=this.#decisionTime()
+    const day=dateInJapan(new Date(start))
+    let previous=start
+    // Both approval reads and the synchronous cost decision belong to one
+    // business day. Elapsed milliseconds are normal, a rewind is not.
+    const observe=(at:number,draft:Draft,review:Assessment)=>{
+      if(!validTime(draft.at) || !validTime(review.at) ||
+          draft.at>review.at || review.at>start || at<previous || dateInJapan(new Date(at))!==day)
+        throw Error(hold)
+      previous=at
+    }
+    await this.#release(scope,requestId,'marketing',()=>undefined,observe)
+    return this.#release(scope,requestId,'marketing',lead=>decide(lead,day),observe)
   }
 
-  async #release<T>(scope:StaffScope,requestId:string,use:Assignment,decide:(lead:LeadRef)=>T):Promise<T> {
+  async #release<T>(scope:StaffScope,requestId:string,use:Assignment,decide:(lead:LeadRef)=>T,
+    observe?:(at:number,draft:Draft,review:Assessment)=>void):Promise<T> {
     scope=structuredClone(scope)
     const current=this.#current
     const last=this.#history.at(-1)
@@ -160,10 +188,12 @@ export class SalesFlow {
       throw Error('独立審査を通過した下書きを確認してください')
     const {authorization,validUntil}=await this.#verify(current,scope,false)
     const check=()=>{
-      if(!withinRights(validUntil,this.source.now()) || this.#authorization()!==authorization)
-        throw new AuthorizationChanged()
+      if(this.#authorization()!==authorization)throw new AuthorizationChanged()
+      const at=this.#decisionTime()
+      if(!withinRights(validUntil,at))throw new AuthorizationChanged()
       if(current!==this.#current || this.engine.stopped || this.#withdrawn.has(requestId))
         throw Error('受付の最新状態を照合してください。引渡しは保留です')
+      observe?.(at,current.draft,last)
     }
     // No await between checking the saved verdict, reading the live fee and
     // checking authorization. The archive serializes this with withdrawals.
@@ -178,7 +208,11 @@ export class SalesFlow {
       }finally{check()}
     }
     try{
-      return this.#archive?await this.#archive.decide(current.binding,release):release(null)
+      if(!this.#archive)return release(null)
+      const result=await this.#archive.decide(current.binding,release)
+      // The archive may acknowledge a decision after the day or rights changed.
+      if(observe)check()
+      return result
     }catch(error){
       // Only write after leaving the archive transaction, never recursively.
       if(error instanceof AuthorizationChanged)await this.#withdraw(current.binding.job)
@@ -275,7 +309,7 @@ export class SalesFlow {
     if (this.#history.some(row=>row.requestId===requestId) || this.#history.length>=2 || (this.#history.length===1 &&
         (this.#history[0].decision!=='revise'||review.decision==='revise')))
       throw Error('審査済み、または修正上限です。担当者が引き取ってください')
-    const result=Object.freeze({requestId,checks:Object.freeze({...review.checks}),reviewerId:scope.actorId,at:this.source.now(),decision:review.decision,
+    const result=Object.freeze({requestId,checks:Object.freeze({...review.checks}),reviewerId:scope.actorId,at:this.#decisionTime(),decision:review.decision,
       scores:Object.freeze({...review.scores}),note:review.note.trim()})
     if(this.#archive){
       await this.#archive.assess(current.binding,result)

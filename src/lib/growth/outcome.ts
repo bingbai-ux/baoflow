@@ -71,8 +71,16 @@ function yen(n:number) {
   return n
 }
 function day(key:string) {
+  if(typeof key!=='string' || key.startsWith('0000'))return false
   const at=new Date(key+'T00:00:00Z')
   return Number.isFinite(at.getTime()) && at.toISOString().slice(0,10)===key
+}
+
+// Historical projections have no implicit clock. Current advice must use
+// the reviewer's business day before returning any amount, even a held one.
+export function requireRecordedSale(facts:Outcome,asOf:string) {
+  if(!day(asOf) || !day(facts.wonOn) || facts.wonOn>asOf)
+    throw Error('成約日と判定日を照合できません。集客の実績と提案を保留します')
 }
 
 function allocationState(entry:Allocation, cancelled:boolean) {

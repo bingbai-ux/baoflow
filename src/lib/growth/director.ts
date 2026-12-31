@@ -2,7 +2,7 @@ import type { LeadRef, StaffScope } from '../contracts/work'
 import { canonicalId } from './lead'
 import { requireTool } from './engine'
 import { stableRecord } from './archive'
-import { projectOutcome, type Outcome } from './outcome'
+import { projectOutcome, requireRecordedSale, type Outcome } from './outcome'
 import { SalesFlow } from './sales'
 
 // Loaded by the staff-side reader for the exact agreement. None of these
@@ -56,13 +56,13 @@ export async function adviseCurrentGrowth(scope:StaffScope,flow:SalesFlow,owner:
   if(scope.role!=='admin'||!canonicalId(scope.actorId)||!(flow instanceof SalesFlow))
     throw Error('施策を確認できる担当と集客の審査を照合してください')
   owner=structuredClone(owner)
-  await flow.handoff(owner,requestId,'marketing')
   // Read the independent cost source once, inside the same synchronous
   // decision as the current referral. No cost snapshot crosses a queue wait.
-  return flow.campaign(owner,requestId,lead=>{
+  return flow.campaign(owner,requestId,(lead,day)=>{
     const version=costRevision(costs)
     const input=costs.read()
     if(input?.revision!==version)throw Error('費用原本と取得した版を再照合するまで保留です')
+    requireRecordedSale(input.facts,day)
     const authority=input.facts.referralAuthority
     const stamp=stableRecord(input)
     const result=evaluate(scope,lead,input.facts,input.conditions,true)

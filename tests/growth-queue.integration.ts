@@ -10,13 +10,14 @@ import { setupArchive, archiveFor, currentEvent, currentRecord, isolatedJob, cla
 import { PGlite } from '@electric-sql/pglite'
 import { stableRecord, type Assessment } from '../src/lib/growth/archive'
 import { adviseCurrentGrowth } from '../src/lib/growth/director'
+import { dateInJapan } from '../src/lib/leads/lead'
 import { SalesFlow, jobFor, type SalesSource, type DraftInput } from '../src/lib/growth/sales'
 import { AgentExercise, type DraftLease, type ExerciseModel } from '../src/lib/growth/engine'
 import type { EvidenceState, Evidence } from '../src/lib/leads/evidence'
 import type { GrowthDecision, StaffScope } from '../src/lib/contracts/work'
 import { sales, lead, paperCup } from './fixtures/standard-cup'
 import { id, reviewer, event, example, accepted, pilot, mockPlanner, alternateIdentity,
-  campaignCosts, conditions, correctedFacts, director } from './fixtures/growth'
+  campaignCosts, conditions, correctedFactsOn, director } from './fixtures/growth'
 
 test('isolated #9 consent and #11 queue → retry before work → one draft → reviewed → suppression',async()=>{
   const db=new PGlite()
@@ -330,7 +331,8 @@ test('前回と今回の審査を原本と照合。担当・判定・番号・�
     await change(started.eventId,prior)
     await flow.prepare(next,sales)
     const latest=await flow.review(reviewer,next.eventId,accepted)
-    const costs=campaignCosts(correctedFacts,
+    source.now=()=>latest.at
+    const costs=campaignCosts(correctedFactsOn(dateInJapan(new Date(latest.at))),
       {...conditions,comparison:{evidence:'合成の比較',trialGrossJpy:700,baselineGrossJpy:100}})
     const advise=()=>adviseCurrentGrowth(director,flow,sales,next.eventId,costs)
     const restart=async()=>{

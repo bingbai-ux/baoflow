@@ -1,4 +1,5 @@
 import type { StaffScope, GrowthDecision, JobRequest, NextTask } from '../../src/lib/contracts/work'
+import type { Term } from '../../src/lib/leads/lead'
 import { AgentExercise, roleVersion, type DraftLease, type PilotPolicy, type ExerciseModel } from '../../src/lib/growth/engine'
 import { discover, type Opportunity, type LeadEvent } from '../../src/lib/growth/lead'
 import { SalesFlow, jobFor, type SalesSource, type DraftInput, type Review } from '../../src/lib/growth/sales'
@@ -91,7 +92,7 @@ const allocation=(n:number,eligibleJpy:number,rate_bps:number)=>({
 const {clientId,agreementId,dealId,seq}=order100
 // Separate synthetic staff evidence, not derived from the live allocation list.
 const referralReview={kind:'allocated',lead:{...lead},evidenceId:id(903),ref:{clientId,agreementId,dealId,seq},
-  wonOn:'2027-01-07',first:true,returnedNetJpy:0,freightNetJpy:0,
+  wonOn:'2027-01-05',first:true,returnedNetJpy:0,freightNetJpy:0,
   entries:[{partnerId:id(10),actorId:id(11),contractId:id(12),confirmationId:id(13),term:term(10,400),eligibleJpy:1500},
     {partnerId:id(20),actorId:id(21),contractId:id(22),confirmationId:id(23),term:term(20,200),eligibleJpy:1000}]} as const
 // Simulate the independent approval store. Capture before exposing the working copy.
@@ -99,7 +100,7 @@ export function referralRecord(original:ReferralReview){
   const current=structuredClone(original)
   return {referralReview:structuredClone(original),referralAuthority:new ReferralAuthority(original,()=>current)}
 }
-export const facts:Outcome={lead,ref:{clientId,agreementId,dealId,seq},order:order100,wonOn:'2027-01-07',first:true,
+export const facts:Outcome={lead,ref:{clientId,agreementId,dealId,seq},order:order100,wonOn:'2027-01-05',first:true,
   link:{deal_id:dealId,client_id:clientId,lead_id:lead.leadId,lead_version:lead.version,agreement_id:agreementId,seq,
     agreed:true,archived:false,mismatched:false,missing_evidence:false,term_revision:1,referral_check:'verify'},
   state:'recognized',bookedJpy:2533,costJpy:1800,returnedNetJpy:0,freightNetJpy:0,
@@ -130,6 +131,14 @@ export function campaignCosts(facts:Outcome,initial:Conditions){
 }
 
 export const corrected:LeadEvent={...event,eventId:id(902),revision:2,lead:{...lead,version:2}}
-export const correctedFacts:Outcome={...facts,lead:corrected.lead,
-  link:{...facts.link,lead_version:corrected.lead.version},
-  ...referralRecord({...referralReview,evidenceId:id(904),lead:{...corrected.lead}})}
+// The queue's leases use its own database clock. Anchor the synthetic sale
+// and both independent sets of terms to the actual review year in that test.
+export function correctedFactsOn(wonOn:string):Outcome{
+  const year=wonOn.slice(0,4)
+  const withYear=<T extends {term:Term}>(entry:T)=>({...entry,
+    term:{...entry.term,starts_on:year+'-01-01',ends_on:year+'-12-31',created_at:year+'-01-01T00:00:00+09:00'}})
+  return {...facts,lead:corrected.lead,wonOn,allocations:facts.allocations.map(withYear),
+    link:{...facts.link,lead_version:corrected.lead.version},
+    ...referralRecord({...referralReview,evidenceId:id(904),wonOn,lead:{...corrected.lead},entries:referralReview.entries.map(withYear)})}
+}
+export const correctedFacts=correctedFactsOn(facts.wonOn)

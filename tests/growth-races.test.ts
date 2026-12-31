@@ -133,6 +133,57 @@ for(const assignment of ['sales','marketing'] as const){
   })
 }
 
+test('集客 | 最終の受付・費用照合で日付が変わる、時刻が戻る、または不明なら判定を返さない',async()=>{
+  for(const mode of ['受付で翌日','費用で翌日','同日に逆行','時刻不明','同日に進行']){
+    const {source,flow}=exercise(pilot,mockPlanner,'marketing')
+    await approve(flow,source)
+    const midnight=Date.parse('2027-01-06T00:00:00+09:00')
+    let now=midnight-2,jobs=0,reads=0
+    source.now=()=>now
+    const lookup=source.lookup.bind(source)
+    source.lookup=async request=>{
+      if(++jobs===2 && mode==='受付で翌日')now=midnight
+      return lookup(request)
+    }
+    const ledger=campaignCosts(facts,costs)
+    const result=adviseCurrentGrowth(director,flow,sales,key,{
+      revision:ledger.revision,
+      read(){
+        reads++
+        if(mode==='費用で翌日')now=midnight
+        if(mode==='時刻不明')now=NaN
+        if(mode==='同日に逆行')now--
+        if(mode==='同日に進行')now++
+        return ledger.read()
+      },
+    })
+    if(mode==='同日に進行')assert.equal((await result).proposalJpy,300)
+    else await assert.rejects(result,/時刻.*保留/,mode)
+    assert.deepEqual([jobs,reads],[2,mode==='受付で翌日'?0:1],mode)
+    if(mode==='時刻不明'){
+      now=midnight
+      await assert.rejects(flow.handoff(sales,key),/保留/)
+    }
+  }
+})
+
+test('集客 | 保管先が判定を返すまでに翌日になれば実績も提案も保留する',async()=>{
+  const {owner,flow,archive}=sharedReview('marketing')
+  await approve(flow,owner)
+  const midnight=Date.parse('2027-01-06T00:00:00+09:00')
+  let now=midnight-1,decisions=0
+  owner.now=()=>now
+  const decide=archive.decide
+  archive.decide=async(binding,check)=>{
+    const result=await decide(binding,check)
+    if(++decisions===2)now=midnight
+    return result
+  }
+  const propose=()=>adviseCurrentGrowth(director,flow,sales,key,campaignCosts(facts,costs))
+  await assert.rejects(propose(),/時刻.*保留/)
+  assert.equal((await propose()).proposalJpy,300)
+})
+
 test('素材権の期限が実在しない日なら営業・集客のどちらも原稿を作らない',async()=>{
   for(const assignment of ['sales','marketing'] as const){
     const {source,flow,engine}=exercise(pilot,mockPlanner,assignment)
