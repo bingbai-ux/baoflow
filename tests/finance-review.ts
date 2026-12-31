@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { compare, lead, type Known, type Paired } from './finance-forecast'
 import { plan } from './fixtures/finance-warehouse'
 import { windowDays, type Estimate } from './fixtures/finance-r3'
+import type { Notice } from './fixtures/finance-notices'
 
 // A review request is not a new forecast. Neither prices nor order quantities
 // nor delivery instructions leave this test. One series models one stock item
@@ -72,4 +73,69 @@ export function reviewCounts(rows:Paired[],checks:Flag[]){
   return {n:rows.length,baseline,revised,added,grouped,reviewed:[need(baseline),need(revised)],
     firstShortDays:[dates(existing),dates(candidate)],
     changes:rows.flatMap((row,i)=>checks[i]===null?[]:[[row.id,row.at,checks[i],row.actual]])}
+}
+
+// A separate experiment. Never call additionalCheck or replace stock records.
+// The replay supplies only envelopes already delivered at this opening.
+export function declaredReview(known:Known,asOf:string,action:Action,short:boolean,mail:readonly Notice[]){
+  const baseline={warning:action===null || known.gate!=='ok'?null:action==='review',used:false}
+  if(baseline.warning===null || known.input!=='pos' ||
+     known.inbound?.confidence==='tentative')return baseline
+  const cutoff=known.at*24
+  const plans=mail.filter(m=>m.kind==='plan')
+  const grants=mail.filter(m=>m.kind==='allow')
+  if(plans.length!==1 || grants.length!==1 || mail.some(m=>m.kind==='withdraw'))return baseline
+  const [record]=plans,[grant]=grants
+  if(record.item!==known.id || grant.item!==known.id || !record.permission ||
+     record.permission!==grant.permission || grant.purpose!=='replenishment' ||
+     !(grant.hour<record.hour && record.hour<cutoff && cutoff<grant.until) ||
+     ![grant.hour,grant.until,record.hour,record.from,record.through,record.daily].every(Number.isSafeInteger) ||
+     record.daily<=0 ||
+     record.from>record.through || record.from>=known.at+lead || record.through<known.at)return baseline
+
+  // Never downgrade a projected outright stockout. Only the counterfactual
+  // staff review is scored. A declaration is never treated as observed use.
+  if(short)return {warning:true,used:true}
+  const rate=known.past.reduce((total,n)=>total+n,0)
+  const eta=known.inbound && (Date.parse(known.inbound.eta)-Date.parse(asOf))/86400000
+  let supply=known.free,demand=0
+  for(let offset=0;offset<lead;offset++){
+    if(known.inbound && eta===offset)supply+=known.inbound.quantity
+    const day=known.at+offset
+    demand+=record.from<=day && day<=record.through?record.daily*windowDays:rate
+    if(supply-Math.ceil(demand/windowDays)<plan.safetyUnits)return {warning:true,used:true}
+  }
+  return {warning:false,used:true}
+}
+
+export function noticeCounts(rows:Paired[],decisions:ReturnType<typeof declaredReview>[],rapid:boolean[]){
+  assert.equal(rows.length,decisions.length)
+  assert.equal(rows.length,rapid.length)
+  const original=rows.map(row=>({...row,warning:row.action==='unknown'?null:row.action==='review'}))
+  const trial=original.map((row,i)=>{
+    const {warning,used}=decisions[i]
+    assert.equal(warning===null,row.warning===null)
+    if(!used || row.gate!=='ok')assert.equal(warning,row.warning)
+    if(row.result==='hit'||row.result==='false')assert.equal(warning,true)
+    return {...row,warning}
+  })
+  const dates=(set:Paired[])=>new Set(set.filter(r=>r.actual!==null).map(r=>r.id+'/'+(r.at+Number(r.actual))))
+  const count=(set:Paired[])=>{
+    const summary=compare(set),surges=set.filter((_,i)=>rapid[i])
+    const covered=dates(set.filter(r=>r.warning))
+    return {...summary,checks:summary.hit+summary.falseAlarm,rapidMiss:compare(surges).miss,
+      days:covered.size,rapidDays:dates(surges.filter(r=>r.warning)).size,repeatHits:summary.hit-covered.size}
+  }
+  const baseline=count(original),candidate=count(trial)
+  const added=trial.filter((r,i)=>r.warning&&!original[i].warning)
+  const removed=trial.filter((r,i)=>!r.warning&&original[i].warning)
+  const missesAdded=removed.filter(r=>r.actual!==null).length
+  const passes=candidate.miss<baseline.miss && candidate.rapidMiss<baseline.rapidMiss &&
+    candidate.falseAlarm<baseline.falseAlarm && candidate.checks<baseline.checks &&
+    candidate.rapidDays>baseline.rapidDays && missesAdded===0
+  assert.equal(candidate.checks-baseline.checks,added.length-removed.length)
+  return {n:rows.length,used:decisions.filter(d=>d.used).length,
+    rapidShort:original.filter((r,i)=>rapid[i] && r.warning!==null && r.actual!==null).length,
+    allDays:dates(original).size,heldOnlyDays:dates(original).size-dates(original.filter(r=>r.warning!==null)).size,
+    baseline,candidate,added:added.length,removed:removed.length,missesAdded,passes}
 }

@@ -4,7 +4,8 @@ import { buyer, cupOffer, paperCup } from './fixtures/standard-cup'
 import { balance, plan } from './fixtures/finance-warehouse'
 import { episodes, measure, metrics, reviewBase, starts, windowDays, type Estimate } from './fixtures/finance-r3'
 import { november } from './fixtures/finance-review'
-import { additionalCheck, reviewCounts, type Flag } from './finance-review'
+import { february, firstOpening, inbox, type Notice } from './fixtures/finance-notices'
+import { additionalCheck, declaredReview, noticeCounts, reviewCounts, type Flag } from './finance-review'
 import { compare, followUp, lead, mornings, reorderPoint, unused, type Known, type Paired } from './finance-forecast'
 import { estimateUsage, type UsageAuthority, type UsageSignal } from '../src/lib/finance/usage'
 import type { Balance, Forecast } from '../src/lib/finance/warehouse'
@@ -72,7 +73,7 @@ function predict({id,at,free,gate,input,past,monthly,inbound}:Known,day:ReturnTy
 }
 
 function replay(series:typeof episodes,openings:readonly number[],day:ReturnType<typeof calendar>,
-  observe?:(known:Known,asOf:string,action:NonNullable<Estimate>['action']|null)=>void){
+  observe?:(known:Known,asOf:string,action:NonNullable<Estimate>['action']|null,short:boolean)=>void){
   const rows:Paired[]=[]
   assert.deepEqual(openings,Array.from({length:openings.length},(_,i)=>i))
   assert.deepEqual([lead,plan.safetyUnits,windowDays],[7,10,7])
@@ -93,7 +94,8 @@ function replay(series:typeof episodes,openings:readonly number[],day:ReturnType
       const estimate=predict(known,day)
       assert.equal(warning===null,estimate===null)
       if(known.gate!=='ok')assert.ok(followUp[known.gate])
-      observe?.(structuredClone(known),day(at),estimate?.action??null)
+      const short=estimate?.shortOffset
+      observe?.(structuredClone(known),day(at),estimate?.action??null,short!=null && short>=0 && short<windowDays)
       rows.push({...measure(episode,at,free,estimate),warning,gate:known.gate})
       // Only after scoring, close today for the next opening count.
       if(inbound?.received===at)free+=inbound.units
@@ -232,4 +234,70 @@ test('将来の販売、予定変更、実入荷を差し替えても当朝ま�
   assert.deepEqual(changed.firstTwo,original.firstTwo)
   assert.notEqual(original.actual,null)
   assert.equal(changed.actual,null)
+})
+
+function withNotices(series:typeof episodes,mail:readonly Notice[]){
+  const decisions:ReturnType<typeof declaredReview>[]=[]
+  const rows=replay(series,mornings,calendar(firstOpening),(known,asOf,action,short)=>{
+    const cutoff=known.at*24
+    const delivered=known.gate==='ok'?mail.filter(m=>m.hour<=cutoff && m.item===known.id &&
+      (m.kind!=='plan'||m.hour<cutoff)):[]
+    decisions.push(declaredReview(known,asOf,action,short,delivered))
+  })
+  return {rows,decisions}
+}
+
+test('事前申告の比較 | 未使用の16系列を全件採点し、初回欠品日の重複と保留を分ける',t=>{
+  const combined=[...episodes,...unused,...november,...february]
+  assert.equal(combined.length,53)
+  assert.equal(new Set(combined.map(s=>s.id)).size,combined.length)
+  assert.equal(new Set(combined.map(s=>JSON.stringify(s.requested))).size,combined.length)
+  assert.ok(inbox.every(e=>february.some(s=>s.id===e.item)))
+  const {rows,decisions}=withNotices(february,inbox)
+  assert.equal(rows.length,112)
+  // Scoring labels only, computed after all decisions. A surge window
+  // contains two consecutive days at twice the pre-series mean or higher.
+  const rapid=rows.map(({id,at})=>{
+    const episode=february.find(s=>s.id===id)
+    assert.ok(episode?.input.kind==='pos')
+    const total=episode.input.past.reduce((s,n)=>s+n,0)
+    return episode.requested.slice(at,at+windowDays).some((n,i,demand)=>
+      i>0 && Math.min(n,demand[i-1])*windowDays>=2*total)
+  })
+  const result=noticeCounts(rows,decisions,rapid)
+  t.diagnostic('notices '+JSON.stringify(result))
+  // One synthetic token per opening for an independent arithmetic check.
+  // Existing and trial reviews, use of a declaration, surge label, first shortage offset.
+  const mark=(b:boolean|null)=>b===null?'?':b?'1':'0'
+  const trace=rows.map(({action,actual},i)=>mark(action==='unknown'?null:action==='review')+
+    mark(decisions[i].warning)+mark(decisions[i].used)+mark(rapid[i])+(actual??'-'))
+  t.diagnostic('noticeTrace '+trace.join(' '))
+})
+
+test('申告の受信、許諾、撤回と有効範囲を照合。重複、別の対象、利用停止は追加判断に使わない',()=>{
+  const known:Known={id:'test',at:1,free:100,gate:'ok',input:'pos',past:[10,10,10,10,10,10,10]}
+  const envelope={item:'test',permission:'permit'}
+  const permit:Notice={...envelope,hour:-12,kind:'allow',purpose:'replenishment',until:72}
+  const record:Notice={...envelope,hour:23,kind:'plan',from:1,through:7,daily:20}
+  const check=(mail:Notice[])=>declaredReview(known,calendar(firstOpening)(1),'watch',false,mail)
+  assert.deepEqual(check([permit,record]),{warning:true,used:true})
+  for(const mail of [[permit],[record],[permit,record,record],[permit,{...record,hour:24}],
+      [permit,{...record,permission:'old'}],[{...permit,item:'other'},record],
+      [{...permit,until:24},record],[{...permit,hour:23},record],[permit,{...record,from:8,through:9}],
+      [permit,record,{...envelope,hour:24,kind:'withdraw' as const}]]){
+    assert.deepEqual(check(mail),{warning:false,used:false})
+  }
+})
+
+test('当日の需要・実入荷、翌朝以後の予定変更と利用撤回は判断済みの朝に混ざらない',()=>{
+  const original=february.find(s=>s.id==='c1')
+  assert.ok(original?.inbound)
+  const before=withNotices([original],inbox)
+  const after=withNotices([{...original,requested:original.requested.map((n,i)=>i===0?n:1),
+    inbound:{...original.inbound,knownEta:[4,4,6,6,6,6,6],received:6}}],
+    [...inbox,{kind:'withdraw',item:original.id,permission:'permit-c1',hour:48}])
+  assert.deepEqual(before.decisions.slice(0,2),after.decisions.slice(0,2))
+  assert.deepEqual(before.decisions.slice(0,3).map(d=>d.used),[false,true,true])
+  assert.equal(after.decisions[2].used,false)
+  assert.notEqual(before.rows[1].actual,after.rows[1].actual)
 })
