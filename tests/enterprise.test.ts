@@ -73,7 +73,7 @@ test('価格の推定・二重候補・未確定デザイン・数量・分納�
     assert.throws(()=>reviewEnterprise({...c,offer:{...c.offer,price:quote}}),/価格/)
   for(const term of [{overdue:true},{minimumUnits:501},{remainingAnnual:499},{creditJpy:13199},{budgetJpy:13199},
     {taxRate:8},{taxRate:NaN},{creditJpy:NaN},{budgetJpy:Infinity},{until:'2027-01-20T00:00:00+09:00'},{currency:'USD'},{coverage:'pending'}])
-    assert.throws(()=>reviewEnterprise({...c,contract:{...c.contract,...term}}),/契約|拠点/)
+    assert.throws(()=>reviewEnterprise({...c,contract:{...c.contract,...term}}),/契約|拠点|税率/)
   const [a,b]=c.allocations
   for(const allocations of [[a,a],[a,{...b,addressVersion:2}],[{...a,addressId:b.addressId},b],
     [a,{...b,dueOn:'2027-02-30'}],[a,{...b,dueOn:'2027-01-01'}],[a,{...b,quantity:200}],
@@ -176,5 +176,16 @@ test('通常カートの料金や確認属性の混入、図面の欠落、別�
     const offer={product:{...product,unit},packing:{...packing,unit},
       price:{...price,unit,tiers:price.tiers.map(t=>({...t,unit}))}}
     assert.throws(()=>reviewEnterprise({...c,offer}),/申請/)
+  }
+})
+
+test('税抜1億円に10%の税を合計で一度だけ適用し、1円の差を決裁しない',()=>{
+  const c=enterpriseSample(),price=c.offer.price!
+  c.contract.budgetJpy=c.contract.creditJpy=120000000
+  for(const amount of [110000000,110000001]){
+    c.contract.amountJpy=amount
+    c.offer={...c.offer,price:{...price,tiers:[{...price.tiers[0],netJpy:100000000,unitJpy:200000,grossJpy:amount}]}}
+    if(amount===110000000)assert.equal(approveEnterprise(c,reviewEnterprise(c),c.approver).amountJpy,amount)
+    else assert.throws(()=>reviewEnterprise(c),/契約価格/)
   }
 })

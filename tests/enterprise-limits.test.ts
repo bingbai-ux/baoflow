@@ -2,6 +2,7 @@ import test, { type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { PGlite } from '@electric-sql/pglite'
+import { approveEnterprise, enterpriseSample, reviewEnterprise } from './fixtures/enterprise'
 
 const id=(n:number)=>'50000000-0000-4000-8000-'+String(n).padStart(12,'0')
 const client=id(1),approver=id(2),finance=id(3)
@@ -140,4 +141,29 @@ test('月末の未収を固定し翌月返品で調整する。証憑の使い�
   await post({...close,operation:19,on:'2027-02-28'})
   assert.deepEqual(await periods(),[jan,{period:'2027-02-01',opening_jpy:50,billed_jpy:0,
     paid_jpy:30,returned_jpy:20,outstanding_jpy:0}])
+})
+
+test('500個の社内決裁と同じ版・税込13,200円を1件だけ確保し、確定で未収へ移す',async t=>{
+  const {db,balance}=await scenario(t)
+  const c=enterpriseSample(),decision=approveEnterprise(c,reviewEnterprise(c),c.approver)
+  const {remainingAnnual,budgetJpy,creditJpy,overdue}=c.contract
+  const {clientId,approverId,requestId,revision,quantity,amountJpy}=decision
+  assert.deepEqual([quantity,amountJpy],[500,13200])
+  assert.notEqual(clientId,client)
+  await db.query('insert into test_enterprise.account values ($1,$2,$3,$4,$5,$6,$7,$8)',
+    [clientId,approverId,id(30),remainingAnnual,budgetJpy,creditJpy,overdue,'2027-01-01'])
+  await db.query('insert into test_enterprise.application (request_id,client_id,applicant,revision,units,amount_jpy,valid_through) values ($1,$2,$3,$4,$5,$6,$7)',
+    [requestId,clientId,c.applicant.actorId,revision,quantity,amountJpy,c.offer.price!.expiresAt.slice(0,10)])
+  const apply=(action:string,key:number,amount=amountJpy)=>db.query('select test_enterprise.apply_event($1,$2,$3,$4,$5,$6,$7,$8)',
+    [clientId,approverId,requestId,revision,action,id(key),'2027-01-05',amount])
+  const check=async()=> (await db.query('select units::int,budget_jpy::int,credit_jpy::int,held_jpy::int,outstanding_jpy::int from test_enterprise.available where client_id=$1',[clientId])).rows[0]
+  await assert.rejects(apply('approve',31,80),/amount/)
+  await assert.rejects(apply('approve',31,13200+1980),/amount/)
+  await apply('approve',31)
+  await apply('approve',31)
+  const reserved={units:500,budget_jpy:36800,credit_jpy:16800,held_jpy:13200,outstanding_jpy:0}
+  assert.deepEqual(await check(),reserved)
+  await apply('confirm',32)
+  assert.deepEqual(await check(),{...reserved,held_jpy:0,outstanding_jpy:13200})
+  assert.deepEqual(await balance(),initial)
 })

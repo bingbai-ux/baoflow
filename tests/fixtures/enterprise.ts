@@ -1,10 +1,9 @@
 // Executable acceptance examples, not a checkout handler, grant or order.
 // Only synthetic projections from the isolated contracts are accepted.
 import { reviewTier, sameProduct, tierFromOption, type CatalogOffer, type DesignRef } from '../../src/lib/contracts/catalog'
-import type { CheckoutIntent, LineSelection } from '../../src/lib/contracts/operations'
+import { taxOnSubtotal, type CheckoutIntent, type LineSelection } from '../../src/lib/contracts/operations'
 import type { ClientScope } from '../../src/lib/contracts/work'
 import { validQuantity } from '../../src/lib/process/offer-format'
-import { invoiceDraftTotals } from '../../src/lib/process/invoice-format'
 import { artworkId } from '../../src/lib/process/artwork'
 import { buyer, carton, exerciseNow, paperCup, priceBook } from './standard-cup'
 
@@ -97,9 +96,8 @@ export function reviewEnterprise(c:EnterpriseCase,intent:CheckoutIntent=c.intent
     throw Error('申請の商品・梱包・デザイン・価格・分納条件を再確認してください')
   const price=reviewTier(offer,t.clientId,l.quantity,nowMs,'exercise')
   const packing=offer.packing
-  const totals=price.state==='review'?invoiceDraftTotals([{name:offer.product.name,quantity:l.quantity,quantityUnit:l.unit,
-    unitJpy:price.tier.unitJpy,netJpy:price.tier.netJpy}],t.taxRate):null
-  if(price.state!=='review'||price.tier.quoteId!==t.quoteId||price.tier.grossJpy!==t.amountJpy||totals?.total!==t.amountJpy||
+  if(price.state!=='review'||price.tier.quoteId!==t.quoteId||price.tier.grossJpy!==t.amountJpy||
+      taxOnSubtotal(price.tier.netJpy,t.taxRate)!==t.amountJpy-price.tier.netJpy||
       ![t.amountJpy,t.budgetJpy,t.creditJpy,t.remainingAnnual,t.minimumUnits,packing.unitsPerCarton].every(positive)||
       l.quantity<t.minimumUnits||l.quantity>t.remainingAnnual||t.amountJpy>Math.min(t.budgetJpy,t.creditJpy))
     throw Error('契約価格・年間数量・部門予算・与信枠のいずれかを再確認してください')
