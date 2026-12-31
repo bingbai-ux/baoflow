@@ -1,0 +1,54 @@
+--- a/src/components/chat/case-chat.tsx
++++ b/src/components/chat/case-chat.tsx
+@@ -7,8 +7,10 @@
+  const [rooms,setRooms]=useState<ChatRoom[]>([]),[targets,setTargets]=useState<ChatTarget[]>([]),[selected,setSelected]=useState(''),[target,setTarget]=useState(''),[error,setError]=useState<string|null>(null),[loading,setLoading]=useState(true),[creating,setCreating]=useState(false),[draftActive,setDraftActive]=useState(false)
+- const active=useRef(false)
++ const active=useRef<object|null>(null)
+  const [targetError,setTargetError]=useState<string|null>(null)
+  const refresh=useCallback(async()=>{
++  const view=active.current
++  if(!view)return
+   try {
+    const r=await listCaseChats(dealId)
+-   if(!active.current)return
++   if(active.current!==view)return
+    if(!r.error)setRooms(r.rooms)
+@@ -16,4 +18,4 @@
+   } catch {
+-   if(active.current)setError('会話一覧を読み込めません。更新してください')
+-  } finally {if(active.current)setLoading(false)}
++   if(active.current===view)setError('会話一覧を読み込めません。更新してください')
++  } finally {if(active.current===view)setLoading(false)}
+  },[dealId])
+@@ -21,5 +23,7 @@
+   if(!dealId)return
++  const view=active.current
++  if(!view)return
+   try {
+    const r=await caseChatTargets(dealId)
+-   if(!active.current)return
++   if(active.current!==view)return
+    setTargets(r.targets)
+@@ -27,3 +31,3 @@
+   } catch {
+-   if(active.current){setTargets([]);setTargetError('会話相手を確認できません。更新してください。')}
++   if(active.current===view){setTargets([]);setTargetError('会話相手を確認できません。更新してください。')}
+   }
+@@ -32,7 +36,13 @@
+   if(!visible)return
+-  active.current=true
+-  void refresh()
+-  void loadTargets()
++  const view={}
++  active.current=view
++  // Only the still-visible view starts the initial reads. A remounted panel
++  // must not consume a second response and silently dismiss the first error.
++  queueMicrotask(()=>{
++   if(active.current!==view)return
++   void refresh()
++   void loadTargets()
++  })
+   const timer=setInterval(()=>{if(document.visibilityState==='visible')void refresh()},15000)
+-  return()=>{active.current=false;clearInterval(timer)}
++  return()=>{active.current=null;clearInterval(timer)}
+  },[visible,refresh,loadTargets])

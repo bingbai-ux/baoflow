@@ -1,0 +1,21 @@
+--- a/src/lib/process/invoice-format.ts
++++ b/src/lib/process/invoice-format.ts
+@@ -1,3 +1,4 @@
+ // 再設計 工程5: 請求書の内容の型と表示用の書式（画面・PDFの両方から使う）。
++import { taxOnSubtotal } from '../contracts/operations'
+-
++
+ import { positiveAmount, priceUnit, quantityLabel, unitPrice, validQuantity, validTax, yen, type PriceDimensions, type QuoteContext } from './offer-format'
+@@ -41,7 +42,9 @@
+     if (line.current === false || line.quantityUnit === null || !validQuantity(line.quantity) ||
+-      !positiveAmount(line.unitJpy) || !positiveAmount(line.netJpy)) return null
++      !positiveAmount(line.unitJpy) || !positiveAmount(line.netJpy) || !Number.isSafeInteger(line.netJpy)) return null
+     subtotal += line.netJpy
+   }
+-  const total = Math.ceil(subtotal * (1 + taxRate / 100) - 1e-9)
+-  return { subtotal, total, tax: total - subtotal }
++  if (!Number.isSafeInteger(subtotal)) return null
++  const tax = taxOnSubtotal(subtotal,taxRate)
++  const total = subtotal + tax
++  return Number.isSafeInteger(total) ? { subtotal, total, tax } : null
+ }
