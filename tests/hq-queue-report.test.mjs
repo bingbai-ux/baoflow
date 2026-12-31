@@ -21,8 +21,8 @@ function example(workers=1,seed=1,change=()=>{}){
     const scheduled=arm==='B'&&kind==='burst'?10+seed:20+seed
     emit('Queue',{...tag,pages:n,reads:n,handoffs:n/10,waited:n/10,
       perPage:Object.fromEntries(['wait','work','both','other','queued','resume'].map(key=>[key,sample()]))})
-    emit('Timeline',{...tag,linked:n,body:sample(),server:sample(),localWindow:sample(),beforeFirst:sample(),
-      earlyStart:sample(),lateStart:sample(),afterLast:sample(),clientMinusServer:{...sample(),negative:0},
+    emit('Timeline',{...tag,linked:n,body:sample(n,2),server:sample(),localWindow:sample(n,9),beforeFirst:sample(n,4),
+      earlyStart:sample(),lateStart:sample(n,3),afterLast:sample(n,7),clientMinusServer:{...sample(),negative:0},
       scheduledToEnd:{...sample(n,scheduled),over20s:0,max:50}})
     emit('Resources',{...tag,admission,wait:sample(n,2),outside:sample(n,5)})
     const calls=n+n/10
@@ -37,8 +37,8 @@ function example(workers=1,seed=1,change=()=>{}){
     emit('Rest',{...tag,breakdown:{phase1_customer_workspace:sample(n*6/10),
       phase1_handoff_summaries:sample(n/10),other:sample(4*n/10)}})
     emit('Stage',{...tag,pace,actors:Math.min(n,1000),admission,peak:admission,
-      ...(kind==='recovery'?{after:'burst',afterSize:1000}:{}),checks:{},errors:{},headers:sample(),html:sample(),
-      kb:sample(),completedWrites:kind==='sustained'?200:0,savePair:kind==='sustained'?sample(200):null})
+      ...(kind==='recovery'?{after:'burst',afterSize:1000}:{}),checks:{},errors:{},headers:sample(n,4),html:sample(n,8),
+      kb:sample(n,40),completedWrites:kind==='sustained'?200:0,savePair:kind==='sustained'?sample(200):null})
     emit('Role',{...tag,sales:sample(n/10),client:sample(6*n/10),factory:sample(n/10),carrier:sample(n/10),warehouse:sample(n/10)})
     emit('Db',{...tag,calls,failed:{},deadlocks:0})
   }
@@ -54,6 +54,35 @@ function example(workers=1,seed=1,change=()=>{}){
   emit('Done',{writes:200,failures:[],admissionComplete:true})
   return [...result,'CLEANUP closed the disposable local stack'].join('\n')
 }
+
+test('report the two scheduled starts and all four burst diagnostics without changing the trial identity',()=>{
+  const raw=example(1,1,(label,v)=>{
+    if(label==='Timeline'&&v.kind==='firstRoutes')v.scheduledToEnd.p95=31
+    if(label==='Timeline'&&v.kind==='warmup')v.scheduledToEnd.p95=7 // paced, can start early
+    if(label==='Stage'&&v.kind==='burst'&&v.round)v.kb.p95+=v.round
+  })
+  const {trials:[trial]}=compareTrials([raw])
+  assert.deepEqual([trial.firstRoutes,trial.warmup],[31,7])
+  assert.deepEqual(trial.bursts.map(b=>[b.beforeFirst,b.localWindow,b.afterLast,b.htmlKiB,b.headers,b.lateStart]),
+    [1,2,3,4].map(i=>[4,9,7,40+i,4,3]))
+  assert.throws(()=>compareTrials([raw,example(4,2),example(4,3),example(1,1)]))
+})
+
+test('reject impossible nested times at either percentile, without adding percentiles or comparing clocks',()=>{
+  for(const [label,key,outer] of [
+    ['Timeline','beforeFirst',20],['Timeline','localWindow',20],['Timeline','afterLast',20],
+    ['Timeline','lateStart',11],['Stage','html',11],['Resources','wait',8],['Resources','outside',8],
+    ['Stage','headers',5],['Timeline','body',5],
+    ...['wait','work','both','other','queued','resume'].map(key=>['Queue',key,20]),
+  ])for(const p of ['p50','p95']){
+    const raw=example(1,1,(name,v)=>{
+      if(name!==label||v.kind!=='burst'||v.round!==2)return
+      const field=label==='Queue'?v.perPage[key]:v[key]
+      field[p]=p==='p50'?2:outer+1
+    })
+    assert.throws(()=>compareTrials([raw]),label+'.'+key+'.'+p)
+  }
+})
 
 test('fixed order: partial, repeated and wrong capacity runs cannot justify review',()=>{
   const logs=[1,4,4,1].map((workers,i)=>example(workers,i+1))

@@ -20,6 +20,11 @@ function sample(row,n){
   return row.p95
 }
 
+// Only compare nested intervals on the same clock and the same pages.
+function contains(outer,...parts){
+  for(const inner of parts)assert.ok(inner.p50<=outer.p50&&inner.p95<=outer.p95)
+}
+
 export function queueTrial(raw,workers){
   assert.ok(order.includes(workers))
   const lines=raw.trimEnd().split(/\r?\n/)
@@ -64,7 +69,11 @@ export function queueTrial(raw,workers){
       count(delta.negative)&&delta.negative<=n)
     const end=timeline.scheduledToEnd
     assert.ok(Number.isFinite(end.max)&&end.max>=end.p95&&end.max<=20000&&end.over20s===0)
-    if(pace===0)assert.ok(end.p95>=resources.outside.p95&&end.p95>=resources.wait.p95)
+    contains(end,timeline.lateStart)
+    if(pace===0)contains(end,stage.html) // A paced request can be ready before its planned start.
+    contains(stage.html,resources.wait,resources.outside)
+    contains(resources.outside,stage.headers,timeline.body)
+    contains(timeline.server,timeline.beforeFirst,timeline.localWindow,timeline.afterLast)
     const parts=workers===4?runtime.workers.map(w=>w.transport):[runtime.undici]
     assert.equal(parts.length,workers)
     for(const part of parts)for(const v of Object.values(part))assert.ok(count(v.count)&&v.failed===0)
@@ -81,9 +90,14 @@ export function queueTrial(raw,workers){
     assert.ok(q.pages===n&&q.handoffs===n/10&&count(q.reads)&&q.reads>=n&&q.reads+q.handoffs===db.calls)
     assert.ok(count(q.waited)&&q.waited<=n)
     const timing={}
-    for(const key of ['wait','work','both','other','queued','resume'])timing[key]=sample(q.perPage[key],n)
+    for(const key of ['wait','work','both','other','queued','resume']){
+      timing[key]=sample(q.perPage[key],n)
+      contains(timeline.server,q.perPage[key])
+    }
     return {n,kind,arm,round,reads:q.reads,handoffs:q.handoffs,waited:q.waited,
       scheduled:end.p95,max:end.max,sendWait:resources.wait.p95,outside:resources.outside.p95,html:stage.html.p95,body:timeline.body.p95,
+      beforeFirst:timeline.beforeFirst.p95,localWindow:timeline.localWindow.p95,afterLast:timeline.afterLast.p95,
+      htmlKiB:stage.kb.p95,headers:stage.headers.p95,lateStart:timeline.lateStart.p95,
       server:timeline.server.p95,...timing,save:stage.savePair?.p95}
   })
   assert.deepEqual(next('Done'),{writes:200,failures:[],admissionComplete:true})
@@ -96,6 +110,7 @@ export function queueTrial(raw,workers){
   const improves=b.scheduled<a.scheduled&&c.scheduled<d.scheduled
   const recovers=b.recovery<=a.recovery&&c.recovery<=d.recovery
   return {workers,startup,pages,reads,handoffs,calls:reads+handoffs,writes:200,
+    firstRoutes:all[0].scheduled,warmup:all[1].scheduled,
     paced:all[5].scheduled,sustained:all[6].scheduled,save:all[6].save,bursts,improves,recovers}
 }
 
@@ -104,7 +119,9 @@ export function compareTrials(logs){
   const trials=logs.map((text,i)=>queueTrial(text,order[i]))
   // Compare the normalized burst measurements, not the surrounding text or
   // startup metadata. Independent fresh stacks and chronology are separate checks.
-  assert.equal(new Set(trials.map(t=>JSON.stringify(t.bursts))).size,logs.length)
+  // Extra diagnostics must not turn a repeat of the original measurements into a distinct trial.
+  const extra=new Set(['beforeFirst','localWindow','afterLast','htmlKiB','headers','lateStart'])
+  assert.equal(new Set(trials.map(t=>JSON.stringify(t.bursts,(key,v)=>extra.has(key)?undefined:v))).size,logs.length)
   const decision=trials.length!==4?'incomplete':trials.every(t=>t.improves&&t.recovers)?'review-only':'hold'
   return {decision,trials}
 }
