@@ -21,7 +21,11 @@ type Candidate = Readonly<{ clientId?: string; name: string; corporationNumber: 
 type Account = Candidate & Readonly<{ clientId:string; aliases?:readonly string[] }>
 type Identity =
   | Readonly<{state:'review'; candidates:number; candidateId?:string}>
-  | Readonly<{state:'matched'; clientId:string; registered?:{name:string;corporationNumber:string}}>
+  | Readonly<{state:'matched'; clientId:string; registered:Readonly<{name:string;corporationNumber:string}>}>
+
+function corporationNumber(value:unknown):value is string {
+  return typeof value==='string' && /^\d{13}$/.test(value) && value!=='0000000000000'
+}
 
 /** Staff-only suggestions. A shop name can locate a company but cannot silently
  * select it. Require the registered name, number and explicit CRM selection. */
@@ -30,7 +34,7 @@ export function discover(candidate: Candidate, directory: readonly Account[]):Id
   const sameName = directory.filter(row=>name && (normalizedCompany(row.name)===name ||
     row.aliases?.some(alias=>normalizedCompany(alias)===name)))
   const number = candidate.corporationNumber
-  const sameNumber = typeof number==='string' && /^\d{13}$/.test(number)
+  const sameNumber = corporationNumber(number)
     ? directory.filter(row=>row.corporationNumber===number) : []
   const row = sameName[0]
   if (row && number && sameName.length===1 && sameNumber.length===1 && row===sameNumber[0] &&
@@ -77,13 +81,15 @@ export type Opportunity = Readonly<{
 }>
 
 export function requireAssignment(event: LeadEvent, record: Opportunity, scope: StaffScope, review: boolean) {
-  const {ref,ownerId,reviewerId} = record
+  const {ref,ownerId,reviewerId,identity} = record
   if (event.kind!=='lead.review' || event.sourceId!==ref.leadId || event.revision!==ref.version ||
       !Number.isSafeInteger(ref.version) || ref.version < 1 || event.lead.version!==ref.version ||
       event.lead.clientId!==ref.clientId || event.lead.leadId!==ref.leadId || event.lead.contactId!==ref.contactId ||
       ![ref.clientId,ref.leadId,ref.contactId,event.eventId,ownerId,reviewerId].every(canonicalId) ||
       scope.actorId!==(review?reviewerId:ownerId) || (review ? scope.role!=='admin' : scope.role!=='sales') ||
-      reviewerId===ownerId || record.identity.state!=='matched' || record.identity.clientId!==ref.clientId)
+      reviewerId===ownerId || identity?.state!=='matched' || identity.clientId!==ref.clientId ||
+      typeof identity.registered?.name!=='string' || !normalizedCompany(identity.registered.name) ||
+      !corporationNumber(identity.registered.corporationNumber))
     throw Error('法人・案件の版・担当を照合できません。重複候補と割当を確認してください')
 }
 

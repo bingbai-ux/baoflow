@@ -40,6 +40,28 @@ test('別名だけで統合しない。同名・別名の競合、別法人番�
   assert.equal(engine.history.length,0)
 })
 
+test('法人確認済みの印だけでは営業・集客を開始しない。審査後の正式名・番号の欠落も止める',async()=>{
+  const {clientId,name,corporationNumber}=account
+  const incomplete=[undefined,{}, {name}, {corporationNumber}, {name:'　 ',corporationNumber},
+    {name,corporationNumber:'0000000000000'},{name,corporationNumber:'0000000000001a'}]
+  for(const assignment of ['sales','marketing'] as const){
+    const {source,engine,flow}=exercise(undefined,undefined,assignment)
+    const invalid=incomplete.map(registered=>({...example,
+      identity:{state:'matched',clientId,registered}} as typeof example))
+    for(const record of invalid){
+      source.record=record
+      await assert.rejects(flow.prepare(event,sales),/法人/)
+    }
+    assert.equal(engine.units,0)
+    source.record=example
+    const draft=await flow.prepare(event,sales)
+    source.complete()
+    await flow.review(reviewer,draft.requestId,accepted)
+    source.record=invalid[0]
+    await assert.rejects(flow.handoff(sales,draft.requestId),/法人/)
+  }
+})
+
 test('審査後に同一IDの名義・法人番号・商品名・カタログを差し替えても旧版を渡さない',async()=>{
   const {source,flow,engine}=exercise()
   const original=source.product
@@ -76,7 +98,7 @@ test('審査中に外から保留を書き換えても採用されず、審査�
   await assert.rejects(flow.handoff(sales,draft.requestId),/独立審査/)
 })
 
-async function reviewDiscoveredCompany(db:PGlite) {
+async function reviewDiscoveredCompany(db:PGlite,origin:'referral'|'agency'='referral') {
   const {one,directory,save,evidence,record,growth}=await prepareGrowthCrm(db)
   const found=discover(store,await directory())
   assert.equal(found.state,'review')
@@ -89,7 +111,7 @@ async function reviewDiscoveredCompany(db:PGlite) {
   const [a]=facts.allocations
   const follow={owner_id:sales.actorId,due_on:'2027-01-06',next_action:task.action}
   const open={action:'open',company_name:client.company_name,client_id:client.id,title:'開店用の紙カップ',
-    source:'referral',partner:a.term.partner,introduced_on:'2020-01-01',...follow}
+    source:origin,partner:a.term.partner,introduced_on:'2020-01-01',...follow}
   const created=await save(open,id(710))
   assert.deepEqual(await save(open,id(710)),created)
   await assert.rejects(save({...open,title:'開店用の 紙カップ'}),/duplicate key|照合/)
@@ -139,10 +161,11 @@ test('審査後の停止を営業と集客で共有。本人の再許諾でも�
   } finally { await db.close() }
 })
 
-test('合成1社の発見 → #9の相談と根拠 → 独立審査 → 商談と案件 → 紹介の照合・取消',async()=>{
+for(const origin of ['referral','agency'] as const)
+test(origin+' | 合成1社の発見 → #9の相談と根拠 → 独立審査 → 商談と案件 → 帰属の取消・再登録と再審査',async()=>{
   const db=new PGlite()
   try {
-    const {one,save,lead,flow,draft,follow}=await reviewDiscoveredCompany(db)
+    const {one,save,lead,flow,draft,follow}=await reviewDiscoveredCompany(db,origin)
     const [a,b]=facts.allocations
     const released=await flow.handoff(sales,draft.requestId)
     assert.deepEqual(released,lead)
@@ -163,7 +186,9 @@ test('合成1社の発見 → #9の相談と根拠 → 独立審査 → 商談�
     const {coverage,starts_on,ends_on,tax_basis,freight_basis,exclusions,earned_when,cancelled_when,payment_terms}=a.term
     const terms=await save({action:'terms',...version(deal.version),coverage,starts_on,ends_on,rate:String(a.term.rate_bps/100),
       tax_basis,freight_basis,exclusions,earned_when,cancelled_when,payment_terms,evidence:a.term.evidence})
-    const {entry:term}=await one<{entry:Term}>('select to_jsonb(t) as entry from sales_referral_terms t where lead_id=$1',[released.leadId])
+    const readTerm=async()=>(await one<{entry:Term}>(
+      'select to_jsonb(t) as entry from sales_referral_terms t where lead_id=$1',[released.leadId])).entry
+    const term=await readTerm()
     const order={...facts.order,dealId:deal.deal_id}
     await db.exec('reset role')
     await db.query('insert into order_agreements values ($1,$2,$3,$4,$5)',
@@ -171,23 +196,26 @@ test('合成1社の発見 → #9の相談と根拠 → 独立審査 → 商談�
     await db.exec('set role authenticated')
     const candidate={deal_id:deal.deal_id,revision:String(term.revision),note:'合成の初回受注'}
     const linked=await save({action:'candidate',...candidate,...version(terms.version)})
-    const readLink=()=>one<Outcome['link']>(`select c.*,d.client_id,a.id as agreement_id,a.seq
-      from sales_lead_cases c join deals d on d.id=c.deal_id join order_agreements a on a.deal_id=d.id
+    const readLink=()=>one<Outcome['link']>(`select c.*,l.version as lead_version,d.client_id,a.id as agreement_id,a.seq
+      from sales_lead_cases c join sales_leads l on l.id=c.lead_id
+      join deals d on d.id=c.deal_id join order_agreements a on a.deal_id=d.id
       where c.lead_id=$1 and d.contact_id=$2`,[released.leadId,released.contactId])
     const link=await readLink()
     assert.equal(link.referral_check,'verify')
     assert.equal(await phase(),'contract')
     assert.equal(facts.referralReview?.kind,'allocated')
     const ref={...facts.ref,dealId:deal.deal_id}
-    const sale:Outcome={...facts,order,ref,link,lead:released,allocations:[{...a,term}],
-      referralReview:{...facts.referralReview,lead:released,ref,entries:[facts.referralReview.entries[0]]}}
-    const result=projectOutcome(released,sale)
+    const active={...released,version:linked.version}
+    const review={...facts.referralReview,lead:active,ref,entries:[{...facts.referralReview.entries[0],term:await readTerm()}]}
+    const sale:Outcome={...facts,order,ref,link,lead:active,allocations:[{...a,term}],referralReview:review}
+    assert.throws(()=>projectOutcome(released,{...sale,lead:released}),/関連付け/)
+    const result=projectOutcome(active,sale)
     assert.equal(result.referralStatus,'allocated')
     assert.deepEqual(partnerShare(assigned(a),result),{revision:1,state:'confirmed',amount:'60円',recordedJpy:undefined})
     assert.equal(partnerShare(assigned(b),result),null)
-    const report=adviseGrowth(director,released,sale,conditions)
+    const report=adviseGrowth(director,active,sale,conditions)
     assert.deepEqual([report.grossProfitJpy,report.referralJpy,report.contributionJpy],[733,60,553])
-    const cancelled=projectOutcome(released,{...sale,state:'cancelled',bookedJpy:null})
+    const cancelled=projectOutcome(active,{...sale,state:'cancelled',bookedJpy:null})
     assert.equal(partnerShare(assigned(a),cancelled)?.state,'cancelled')
     const cancel={action:'cancel_candidate',...candidate,...version(linked.version)}
     const removed=await save(cancel,id(714))
@@ -195,13 +223,62 @@ test('合成1社の発見 → #9の相談と根拠 → 独立審査 → 商談�
     const latest=await readLink()
     assert.equal(await phase(),'contract')
     assert.deepEqual([latest.term_revision,latest.referral_check],[null,null])
-    assert.throws(()=>projectOutcome(released,{...sale,link:latest}),/関連付け/)
-    const after={...sale,link:latest,allocations:[]}
-    assert.equal(partnerShare(assigned(a),projectOutcome(released,after)),null)
-    assert.equal(adviseGrowth(director,released,after,conditions).referralJpy,null)
+    const removedLead={...released,version:removed.version}
+    assert.throws(()=>projectOutcome(removedLead,{...sale,lead:removedLead,link:latest}),/関連付け/)
+    const after={...sale,lead:removedLead,link:latest,allocations:[]}
+    assert.equal(partnerShare(assigned(a),projectOutcome(removedLead,after)),null)
+    assert.equal(adviseGrowth(director,removedLead,after,conditions).referralJpy,null)
+    const again=await save({action:'candidate',...candidate,...version(removed.version)},id(715))
+    const renewedLink=await readLink()
+    assert.equal(renewedLink.term_revision,link.term_revision)
+    assert.equal(renewedLink.referral_check,'verify')
+    assert.equal(renewedLink.lead_version,again.version)
+    assert.throws(()=>projectOutcome(active,{...sale,link:renewedLink}),/関連付け/)
+    const renewed={...released,version:again.version}
+    const pending={...sale,link:renewedLink,lead:renewed}
+    const held=projectOutcome(renewed,pending)
+    assert.equal(held.referralStatus,'unresolved')
+    assert.deepEqual(held.shares,[])
+    assert.equal(partnerShare(assigned(a),held),null)
+    assert.equal(adviseGrowth(director,renewed,pending,conditions).referralJpy,null)
+    const reviewed={...pending,referralReview:{...review,lead:renewed,evidenceId:id(716)}}
+    assert.equal(partnerShare(assigned(a),projectOutcome(renewed,reviewed))?.amount,'60円')
+    assert.equal(adviseGrowth(director,renewed,reviewed,conditions).contributionJpy,553)
     const history=await db.query<{action:string}>('select action from sales_lead_events where lead_id=$1 order by version',[released.leadId])
-    assert.deepEqual(history.rows.map(row=>row.action),['open','start','project','terms','candidate','cancel_candidate'])
+    assert.deepEqual(history.rows.map(row=>row.action),['open','start','project','terms','candidate','cancel_candidate','candidate'])
   } finally { await db.close() }
+})
+
+test('同版の契約差替え、再受注への流用、審査後の送料や返品の変更で報酬の開示と拡大を保留する',()=>{
+  const [a,b]=facts.allocations
+  const good={...conditions,comparison:{baselineGrossJpy:100,trialGrossJpy:700,evidence:'合成対照'}}
+  const hold=(input:Outcome)=>{
+    const result=projectOutcome(sampleLead,input)
+    assert.equal(result.referralStatus,'unresolved')
+    assert.deepEqual(result.shares,[])
+    assert.equal(partnerShare(assigned(input.allocations[0]),result),null)
+    const report=adviseGrowth(director,sampleLead,input,good)
+    assert.deepEqual([report.grossProfitJpy,report.referralJpy,report.contributionJpy,report.proposalJpy],[733,null,null,null])
+  }
+  for(const patch of [{partner:b.term.partner},{evidence:b.term.evidence},{earned_when:'申込時'},
+      {cancelled_when:'取消不要'},{payment_terms:'翌月'},{starts_on:'2027-01-02'},{ends_on:'2027-01-30'},
+      {exclusions:'税のみ'},{created_at:'2027-01-01T01:00:00Z'}])
+    hold({...facts,allocations:[{...a,term:{...a.term,...patch}},b]})
+  hold({...facts,first:false,allocations:facts.allocations.map(row=>({...row,term:{...row.term,coverage:'including_repeats'}}))})
+  hold({...facts,allocations:[{...a,actorId:b.actorId},b]})
+  hold({...facts,wonOn:'2027-01-08'})
+  hold({...facts,freightNetJpy:10})
+  hold({...facts,returnedNetJpy:10,bookedJpy:2523,costJpy:1790})
+})
+
+test('紹介審査そのものを契約、確定、予定、支払済みの証拠に流用できない',()=>{
+  const [a,b]=facts.allocations
+  assert.equal(facts.referralReview?.kind,'allocated')
+  const paid={...a,scheduleId:id(790),receiptId:id(791),recordedJpy:60}
+  for(const evidenceId of [a.contractId,a.confirmationId!,paid.scheduleId,paid.receiptId]){
+    const referralReview={...facts.referralReview,evidenceId}
+    assert.throws(()=>projectOutcome(sampleLead,{...facts,referralReview,allocations:[paid,b]}),/重複|二重/)
+  }
 })
 
 test('異なる紹介元に自社の配分だけを返し、担当者・契約を相互に入れ替えると開示しない',()=>{

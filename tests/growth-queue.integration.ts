@@ -12,7 +12,7 @@ import { AgentExercise, type DraftLease, type ExerciseModel } from '../src/lib/g
 import type { EvidenceState, Evidence } from '../src/lib/leads/evidence'
 import type { GrowthDecision, StaffScope } from '../src/lib/contracts/work'
 import { sales, lead, paperCup } from './fixtures/standard-cup'
-import { id, reviewer, event, example, accepted, pilot, mockPlanner } from './fixtures/growth'
+import { id, reviewer, event, example, accepted, pilot, mockPlanner, alternateIdentity } from './fixtures/growth'
 
 test('isolated #9 consent and #11 queue → retry before work → one draft → reviewed → suppression',async()=>{
   const db=new PGlite()
@@ -148,7 +148,7 @@ test('marketing | two contenders, durable budget and review, restart, lost ackno
     const other={...started,eventId:id(1902),sourceId:id(1903),
       lead:{...lead,leadId:id(1903),clientId:id(1904),contactId:id(1905)}}
     const otherRecord={...record,ref:other.lead,evidence:{...record.evidence,contact_id:other.lead.contactId,
-      contact_tag:'e'.repeat(64)},identity:{state:'matched' as const,clientId:other.lead.clientId}}
+      contact_tag:'e'.repeat(64)},identity:alternateIdentity(other.lead.clientId)}
     await claimDraft(db,other)
     await assert.rejects(isolatedJob(db,otherRecord,model).flow.prepare(other,sales),/上限/)
     assert.equal(calls,2)
@@ -209,7 +209,7 @@ test('durable preauthorization checks remaining units across workers and rejects
   const limits={...pilot,maxUnits:5}
   const other={...started,eventId:id(1950),sourceId:id(1951),lead:{...lead,leadId:id(1951),clientId:id(1952),contactId:id(1953)}}
   const otherRecord={...record,ref:other.lead,evidence:{...record.evidence,contact_id:other.lead.contactId,
-    contact_tag:'f'.repeat(64)},identity:{state:'matched' as const,clientId:other.lead.clientId}}
+    contact_tag:'f'.repeat(64)},identity:alternateIdentity(other.lead.clientId)}
   try{
     await setupArchive(db,limits)
     await claimDraft(db,started)

@@ -12,6 +12,10 @@ export const pilot:PilotPolicy={version:'trial-2',roleVersion,model:'offline-1',
   evaluation:'review-1',maxCalls:2,maxUnits:8,unitsPerCall:4,timeoutMs:1000,disabled:false}
 
 export const account={clientId:lead.clientId,name:'つばめ珈琲（検証用）',corporationNumber:'0000000000001'}
+export function alternateIdentity(clientId:string){
+  const other={clientId,name:'ことり茶房（検証用）',corporationNumber:'0000000000002'}
+  return discover(other,[account,other])
+}
 export const event:LeadEvent={kind:'lead.review',eventId:id(2),sourceId:lead.leadId,revision:lead.version,
   occurredAt:'2027-01-04T03:00:00Z',lead}
 export const task:NextTask={ownerId:sales.actorId,action:'次の出店に向けて提案を準備',
@@ -69,19 +73,23 @@ export function exercise(policy=pilot,model=mockPlanner,assignment:'sales'|'mark
   return {source,engine,flow}
 }
 
+const term=(n:number,rate_bps:number)=>({
+    partner:'検証用の紹介元 '+n,revision:1,coverage:'first',starts_on:'2027-01-01',ends_on:'2027-12-31',
+    rate_bps,tax_basis:'excluding',freight_basis:'excluding',exclusions:'送料と返品',earned_when:'検収の記録',
+    cancelled_when:'取消の照合',payment_terms:'要承認',evidence:'合成契約 '+n,created_at:'2027-01-01T00:00:00Z',
+} as const)
 const allocation=(n:number,eligibleJpy:number,rate_bps:number)=>({
   partnerId:id(n),actorId:id(n+1),contractId:id(n+2),active:true,eligibleJpy,termRevision:1,confirmationId:id(n+3),
-  term:{partner:'検証用の紹介元 '+n,revision:1,coverage:'first',starts_on:'2027-01-01',ends_on:'2027-12-31',
-    rate_bps,tax_basis:'excluding',freight_basis:'excluding',exclusions:'送料と返品',earned_when:'検収の記録',
-    cancelled_when:'取消の照合',payment_terms:'要承認',evidence:'合成契約 '+n,created_at:'2027-01-01T00:00:00Z'},
+  term:term(n,rate_bps),
 } as const)
 const {clientId,agreementId,dealId,seq}=order100
 // Separate synthetic staff evidence, not derived from the live allocation list.
 const referralReview={kind:'allocated',lead:{...lead},evidenceId:id(903),ref:{clientId,agreementId,dealId,seq},
-  entries:[{partnerId:id(10),contractId:id(12),confirmationId:id(13),termRevision:1,eligibleJpy:1500,rateBps:400},
-    {partnerId:id(20),contractId:id(22),confirmationId:id(23),termRevision:1,eligibleJpy:1000,rateBps:200}]} as const
+  wonOn:'2027-01-07',first:true,returnedNetJpy:0,freightNetJpy:0,
+  entries:[{partnerId:id(10),actorId:id(11),contractId:id(12),confirmationId:id(13),term:term(10,400),eligibleJpy:1500},
+    {partnerId:id(20),actorId:id(21),contractId:id(22),confirmationId:id(23),term:term(20,200),eligibleJpy:1000}]} as const
 export const facts:Outcome={lead,ref:{clientId,agreementId,dealId,seq},order:order100,wonOn:'2027-01-07',first:true,
-  link:{deal_id:dealId,client_id:clientId,lead_id:lead.leadId,agreement_id:agreementId,seq,
+  link:{deal_id:dealId,client_id:clientId,lead_id:lead.leadId,lead_version:lead.version,agreement_id:agreementId,seq,
     agreed:true,archived:false,mismatched:false,missing_evidence:false,term_revision:1,referral_check:'verify'},
   state:'recognized',bookedJpy:2533,costJpy:1800,returnedNetJpy:0,freightNetJpy:0,
   referralReview,allocations:[allocation(10,1500,400),allocation(20,1000,200)]}
@@ -99,4 +107,5 @@ export const conditions:Conditions={
 
 export const corrected:LeadEvent={...event,eventId:id(902),revision:2,lead:{...lead,version:2}}
 export const correctedFacts:Outcome={...facts,lead:corrected.lead,
+  link:{...facts.link,lead_version:corrected.lead.version},
   referralReview:{...referralReview,evidenceId:id(904),lead:{...corrected.lead}}}

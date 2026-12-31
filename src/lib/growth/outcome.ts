@@ -1,4 +1,5 @@
 import { canonicalId } from './lead'
+import { stableRecord } from './archive'
 import { commissionPreview, type LinkedDeal, type Term } from '../leads/lead'
 import { requireAgreement, type ApprovedOrder, type OrderRef } from '../contracts/operations'
 import type { LeadRef, PartnerScope } from '../contracts/work'
@@ -12,13 +13,16 @@ type Allocation = Readonly<{
 // Immutable projection of sales_lead_cases, its lead and the agreed order.
 // A cancellation is a later event. Keep the original attribution for reconciliation.
 type Attribution = Pick<LinkedDeal,'deal_id'|'term_revision'|'agreed'|'archived'|'mismatched'|'missing_evidence'|'referral_check'> &
-  {lead_id:string; client_id:string; agreement_id:string; seq:number}
+  {lead_id:string; lead_version:number; client_id:string; agreement_id:string; seq:number}
 // Cancelling a candidate also clears both columns of sales_lead_cases.
 // A staff-side reconciliation is needed even when the final fee is zero.
-type VerifiedShare = Readonly<Pick<Allocation,'partnerId'|'contractId'|'termRevision'|'eligibleJpy'> &
-  {rateBps:number; confirmationId:string}>
+// Keep the full reviewed terms. A rate and revision alone would also accept
+// a substituted partner, repeat-order clause or cancellation rule.
+type VerifiedShare = Readonly<Pick<Allocation,'partnerId'|'actorId'|'contractId'|'eligibleJpy'> &
+  {term:Readonly<Term>; confirmationId:string}>
 type ReferralReview = Readonly<{evidenceId:string; lead:LeadRef; ref:OrderRef} &
-  ({kind:'none'}|{kind:'allocated'; entries:readonly VerifiedShare[]})>
+  ({kind:'none'}|{kind:'allocated'; wonOn:string; first:boolean; returnedNetJpy:number; freightNetJpy:number
+    entries:readonly VerifiedShare[]})>
 export type Outcome = Readonly<{
   link:Readonly<Attribution>; referralReview?:ReferralReview
   lead:LeadRef; ref:OrderRef; order:ApprovedOrder; wonOn:string; first:boolean
@@ -26,17 +30,19 @@ export type Outcome = Readonly<{
   returnedNetJpy:number; freightNetJpy:number; allocations:readonly Allocation[]
 }>
 
-function referralStatus({ref,lead,link,allocations,referralReview:review}:Outcome){
+function referralStatus({ref,lead,link,allocations,referralReview:review,wonOn,first,state,returnedNetJpy,freightNetJpy}:Outcome){
   if(!review||!canonicalId(review.evidenceId)||
       !(['clientId','dealId','agreementId','seq'] as const).every(k=>review.ref?.[k]===ref[k])||
       !(['clientId','leadId','contactId','version'] as const).every(k=>review.lead?.[k]===lead[k]))return 'unresolved'
   if(review.kind==='none' && !('entries' in review) && !allocations.length && link.term_revision===null && link.referral_check===null)
     return 'none'
   if(review.kind!=='allocated'||!allocations.length||link.referral_check!=='verify'||
+      review.wonOn!==wonOn||review.first!==first||review.freightNetJpy!==freightNetJpy||
+      (state!=='cancelled' && review.returnedNetJpy!==returnedNetJpy)||
       !Array.isArray(review.entries)||review.entries.length!==allocations.length)return 'unresolved'
   const complete=allocations.every(a=>review.entries.some(row=>row?.partnerId===a.partnerId&&
-    row.contractId===a.contractId&&row.confirmationId===a.confirmationId&&canonicalId(row.confirmationId)&&
-    row.eligibleJpy===a.eligibleJpy&&row.termRevision===a.termRevision&&row.rateBps===a.term.rate_bps))
+    row.actorId===a.actorId&&row.contractId===a.contractId&&row.confirmationId===a.confirmationId&&
+    canonicalId(row.confirmationId)&&row.eligibleJpy===a.eligibleJpy&&stableRecord(row.term)===stableRecord(a.term)))
   return complete?'allocated':'unresolved'
 }
 
@@ -53,7 +59,8 @@ function allocationState(entry:Allocation, cancelled:boolean) {
   const {eligibleJpy,term,recordedJpy}=entry
   const base=cancelled?0:yen(eligibleJpy)
   const amount=commissionPreview(String(base),term.rate_bps)
-  if (amount===null || !term.evidence?.trim() || !term.earned_when?.trim() || !term.cancelled_when?.trim() ||
+  if (amount===null || !term.partner?.trim() || !term.exclusions?.trim() || !Number.isFinite(Date.parse(term.created_at)) ||
+      !term.evidence?.trim() || !term.earned_when?.trim() || !term.cancelled_when?.trim() ||
       !term.payment_terms?.trim() || !Number.isSafeInteger(term.revision) || term.revision<1 ||
       term.tax_basis!=='excluding' || term.freight_basis!=='excluding')
     throw Error('紹介条件と対象額を担当者が確認してください')
@@ -76,13 +83,13 @@ function allocationState(entry:Allocation, cancelled:boolean) {
 export function projectOutcome(lead:LeadRef, facts:Outcome) {
   const {link,ref,order,state,bookedJpy,costJpy}=facts
   if (!link || ![lead.clientId,lead.leadId,lead.contactId,ref.dealId,ref.agreementId].every(id=>canonicalId(id)) ||
-      !Number.isSafeInteger(lead.version) || lead.version<1 || link.lead_id!==lead.leadId ||
+      !Number.isSafeInteger(lead.version) || lead.version<1 || link.lead_id!==lead.leadId || link.lead_version!==lead.version ||
       link.client_id!==lead.clientId || link.deal_id!==ref.dealId || link.agreement_id!==ref.agreementId ||
       link.seq!==ref.seq || link.agreed!==true || link.mismatched!==false || link.missing_evidence!==false ||
       link.archived!==false || (facts.allocations.length && link.referral_check!=='verify') ||
       ref.clientId!==lead.clientId || !(['leadId','clientId','contactId','version'] as const).every(k=>
       lead[k]===facts.lead[k]) ||
-      !day(facts.wonOn) || !['open','recognized','cancelled'].includes(state))
+      !day(facts.wonOn) || typeof facts.first!=='boolean' || !['open','recognized','cancelled'].includes(state))
     throw Error('商談と受注の関連付けを確認してください')
   const {invoice}=requireAgreement(order,ref,'synthetic')
   const remaining=invoice.subtotal_jpy-yen(facts.returnedNetJpy)
@@ -92,6 +99,7 @@ export function projectOutcome(lead:LeadRef, facts:Outcome) {
       (state!=='recognized' && bookedJpy!==null))
     throw Error('会計上の売上・返品・対象額を照合してください')
   const partners=new Set<string>(), proofs=new Set<string>()
+  if(facts.referralReview)proofs.add(facts.referralReview.evidenceId)
   let unused=eligible
   // Visit every expected row. A missing allocation cannot count as a fully
   // verified split or reach the partner's restricted view.
@@ -115,8 +123,9 @@ export function projectOutcome(lead:LeadRef, facts:Outcome) {
     return allocationState(row,state==='cancelled')
   })
   const grossProfitJpy=bookedJpy===null||costJpy===null ? null : bookedJpy-costJpy
-  return {agreementId:ref.agreementId,orderedGrossJpy:invoice.total_jpy,referralStatus:referralStatus(facts),
-    activeNetJpy:state==='cancelled'?0:remaining,bookedJpy,grossProfitJpy,shares}
+  const status=referralStatus(facts)
+  return {agreementId:ref.agreementId,orderedGrossJpy:invoice.total_jpy,referralStatus:status,
+    activeNetJpy:state==='cancelled'?0:remaining,bookedJpy,grossProfitJpy,shares:status==='allocated'?shares:[]}
 }
 
 // In an eventual adapter the server supplies both current assignment and scope.

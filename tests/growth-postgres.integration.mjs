@@ -48,14 +48,14 @@ function session(project){
 
 const require=createRequire(import.meta.url)
 const {claimDraft,currentEvent,currentRecord,exerciseConnection,isolatedJob,setupArchive}=require('./fixtures/growth-archive.ts')
-const {id,pilot,mockPlanner,accepted,reviewer}=require('./fixtures/growth.ts')
+const {id,pilot,mockPlanner,accepted,reviewer,alternateIdentity}=require('./fixtures/growth.ts')
 const {sales}=require('./fixtures/standard-cup.ts')
 const policy={...pilot,maxUnits:5}
 const started=currentEvent(),record=currentRecord()
 const other={...started,eventId:id(4320),sourceId:id(4321),
   lead:{...started.lead,leadId:id(4321),clientId:id(4322),contactId:id(4323)}}
 const alternate={...record,ref:other.lead,evidence:{...record.evidence,contact_id:other.lead.contactId,
-  contact_tag:'d'.repeat(64)},identity:{state:'matched',clientId:other.lead.clientId}}
+  contact_tag:'d'.repeat(64)},identity:alternateIdentity(other.lead.clientId)}
 const total="select count(*),sum(units),count(assessment) from test_growth.drafts"
 const bootstrap="set statement_timeout='10s';set idle_in_transaction_session_timeout='30s';select pg_backend_pid()"
 let calls=0
