@@ -1,0 +1,31 @@
+.settlement-review{max-width:660px;margin:clamp(16px,5vh,60px) auto;padding:0 14px;overflow-wrap:anywhere}
+.settlement-review .hub-title>div:last-child{margin-left:0;display:block}
+.settlement-review>section{margin-top:18px;background:#fff;border:var(--rule);border-radius:12px;padding:clamp(16px,4vw,28px)}
+.settlement-line,.settlement-review dl>div,.settlement-due{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.settlement-line h2{font-size:17px;font-weight:600}
+.settlement-line>div:last-child{text-align:right;flex:none}
+.settlement-line strong{display:block;font-size:21px}
+.settlement-review small{color:var(--muted);font-size:12px}
+.settlement-next{border-radius:9px;padding:14px;margin-top:20px;background:var(--tint);--status:var(--accent)}
+.settlement-next[data-tone=hold]{background:var(--row);--status:var(--red)}
+.settlement-next[data-tone=ready]{background:var(--row);--status:var(--ink)}
+.settlement-next[data-tone=ready] b{box-shadow:inset 3px 0 var(--green);padding-left:9px}
+.settlement-next:focus-visible,.settlement-review summary:focus-visible{outline:2px solid var(--active);outline-offset:2px}
+.settlement-next>div{display:flex;align-items:center;gap:8px;color:var(--status)}
+.settlement-next h3{font-size:15px}
+.settlement-next b{background:white;border-radius:4px;padding:2px 6px;font-size:12px}
+.settlement-next p,.settlement-review details p{margin-top:8px;font-size:13px;line-height:1.65}
+.settlement-review dl{margin:15px 0 8px}
+.settlement-review dl>div{padding:9px 0}
+.settlement-review dd{font-weight:600}
+.settlement-review summary{display:flex;align-items:center;min-height:44px;color:var(--accent);font-size:13px;font-weight:600}
+.settlement-review summary::after{content:'＋';margin-left:auto}
+.settlement-review details[open] summary::after{content:'－'}
+.settlement-review details{border-top:var(--rule)}
+.settlement-due{background:var(--row);padding:12px;margin-bottom:14px}
+@media(max-width:480px){
+  .settlement-review .ux-primary{width:100%;min-height:46px}
+  .settlement-line h2{font-size:15px}
+  .settlement-line strong{font-size:18px}
+  .settlement-review .hub-title h1{font-size:20px}
+}

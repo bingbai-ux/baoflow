@@ -1,0 +1,25 @@
+import type { Money } from '../contracts/operations'
+import type { StaffScope } from '../contracts/work'
+
+export function check(valid: unknown, reason: string): asserts valid {
+  if (!valid) throw new Error(reason)
+}
+export function id(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0 && value === value.trim()
+}
+export function amount(n: unknown, min = 0): n is number {
+  return typeof n === 'number' && Number.isSafeInteger(n) && n >= min
+}
+export function money(m: Money) {
+  return ['JPY','USD','CNY'].includes(m?.currency) && amount(m.minor, 1)
+}
+export function matches(a: Money, b: Money) {
+  return money(a) && money(b) && a.currency === b.currency && a.minor === b.minor
+}
+export function admin(actor: StaffScope) {
+  check(actor?.role === 'admin' && id(actor.actorId),'照合を担当する管理者を確認してください')
+}
+export function isoDay(day: string) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(day) && Number.isFinite(Date.parse(day)) &&
+    new Date(day).toISOString().slice(0,10) === day
+}

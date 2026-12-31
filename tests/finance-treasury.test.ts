@@ -1,0 +1,244 @@
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { test } from 'node:test'
+import { PDFDocument } from 'pdf-lib'
+import { exerciseNow, order100, sales } from './fixtures/standard-cup'
+import type { Money } from '../src/lib/contracts/operations'
+import { authorizeTransfer, compareRoutes, mockPayout, reconcileTransfer, reviewTransfer, transferCost,
+  type Approval, type CheckedPayable, type PayoutReceipt, type RouteQuote, type TransferDraft,
+  type TransferFact, type TransferIntent, type TreasuryPolicy } from '../src/lib/finance/treasury'
+import { accountingReview, mockAccounting, type Mapping, type Source } from '../src/lib/finance/accounting'
+
+const nowMs=Date.parse(exerciseNow)
+const companyId='BAO-DEMO',supplierId='vendor-DEMO',accountId='confirmed-A'
+const {dealId}=order100
+const admin=(actorId:string)=>({actorId,role:'admin' as const})
+const creator=admin('creator'), approver=admin('reviewer'), supervisor=admin('supervisor')
+const policy:TreasuryPolicy={revision:3,companyId,supplierId,accountId,routeId:'domestic',fundingId:'BAO-bank',
+  stopped:false,accountChanged:false,independentlyVerified:true,remainingDailyJpy:900000,fundsJpy:500000,
+  maxOutlayJpy:400000,dualFromJpy:350000,allowedApprovers:[approver.actorId,supervisor.actorId],nowMs}
+
+function quote(currency:Money['currency'],midpointJpy=300000):RouteQuote {
+  const domestic=currency==='JPY'
+  const kind=domestic?'domestic':'overseas'
+  return {kind,routeId:kind,quoteId:'quote-A',destination:{currency,minor:domestic?midpointJpy:100000},
+    arrivalOn:'2027-01-07',quotedMs:nowMs-900,expiresMs:nowMs+60000,midpointJpy,
+    principalJpy:midpointJpy+(domestic?0:180),feeJpy:200,intermediaryJpy:domestic?0:24,
+    recipientJpy:0,fixedAllocationJpy:0}
+}
+
+function prepare(q=quote('JPY'),digest='a'.repeat(64)):TransferDraft {
+  const invoiceId='invoice-A'
+  const {minor,currency}=q.destination
+  const lines=[{payableId:'due-A',revision:1,orderId:'PO-1',dealId,minor:minor/2,units:100,unit:'個'},
+    {payableId:'due-B',revision:2,orderId:'PO-2',dealId,minor:minor/2,units:100,unit:'個'}]
+  const payables:CheckedPayable[]=lines.map((l,i)=>({
+    companyId,termsId:'agreement-'+l.orderId,units:l.units,unit:l.unit,
+    payable:{payableId:l.payableId,invoiceId,dealId,orderId:l.orderId,supplierId,revision:l.revision,
+      dueOn:'2027-01-08',amount:{currency,minor:l.minor},state:'approved'},
+    match:i===0 ? {kind:'goods',inspected:true,receiptId:'goods-A',qualityId:'qc-A',qualityApproved:true}:{kind:'deposit',termsApproved:true},
+  }))
+  return {requestId:'request-A',bill:{invoiceId,companyId,supplierId,creatorId:creator.actorId,
+    originalId:'pdf-A',version:1,digest,accountId,total:q.destination,receivedOn:'2027-01-04',lines},payables,quote:q}
+}
+
+const approvals=(draft:TransferDraft,p: TreasuryPolicy=policy):Approval[]=>{
+  const {reviewKey}=reviewTransfer(creator,draft,p)
+  return [approver,supervisor].map(actor=>({actor,mfa:true,reviewKey,approvedMs:p.nowMs,approvalId:'approval-'+actor.actorId}))
+}
+function transfer(intent:TransferIntent):TransferFact {
+  return {companyId,accountId,verified:true,revision:3,requestId:intent.requestId,amount:intent.destination,
+    state:'settled',routeId:intent.routeId,reference:'provider-A',returnedMinor:0}
+}
+function proof(intent:TransferIntent):PayoutReceipt {
+  return {companyId,accountId,reference:'provider-A',statementId:'debit-A',recipientReceiptId:'receipt-A',
+    reviewer:approver,received:intent.destination,receivedOn:'2027-01-06',fundingId:intent.fundingId,
+    bankDebitJpy:intent.debitJpy}
+}
+
+const map: Mapping={companyId,officeId:'office-A',partyId:supplierId,dealId,partner:'partner-A',
+  project:'project-A',department:'department-A',account:'account-A',taxCategory:'verified',
+  bankCompanyId:companyId,closedThrough:'2026-12-31'}
+
+test('合成の国内請求PDF → 2発注の検収と前金 → 模擬振込 → 消込 → MFの再照合',async()=>{
+  const doc=await PDFDocument.create()
+  doc.addPage().drawText('DEMO invoice-A / PO-1 JPY 150000 / PO-2 JPY 150000 / total JPY 300000')
+  doc.setTitle('DEMO invoice-A')
+  const bytes=await doc.save()
+  const original=await PDFDocument.load(bytes)
+  assert.equal(original.getTitle(),'DEMO invoice-A')
+  assert.equal(original.getPageCount(),1)
+  // The fixture supplies the human-reviewed fields. The PDF is never uploaded or OCRed.
+  const draft=prepare(quote('JPY'),createHash('sha256').update(bytes).digest('hex'))
+  const source:Source={companyId,kind:'payable',sourceId:draft.bill.invoiceId,revision:draft.bill.version,
+    partyId:supplierId,dealId,originalId:draft.bill.originalId,bankReference:null,postedOn:draft.bill.receivedOn,
+    amount:draft.bill.total,carryingJpy:300000,settledJpy:300000,feeJpy:0,state:'matched',action:'propose',replaces:null}
+  const blank=mockAccounting(map.officeId,[])
+  const review=reviewTransfer(creator,draft,policy)
+  assert.equal(review.outlayJpy,300200)
+  assert.equal(review.required,1)
+  const payable=accountingReview(approver,source,map,blank)
+  assert.equal(payable.state,'draft')
+  const intent=authorizeTransfer(creator,draft,policy,approvals(draft).slice(0,1),[])
+  assert.deepEqual(intent.payableIds,['due-A','due-B'])
+  const provider=transfer(intent)
+  const receipt=proof(intent)
+  assert.equal(reconcileTransfer(intent,mockPayout('domestic',provider),[provider],null),'awaiting-receipt')
+  assert.equal(reconcileTransfer(intent,mockPayout('domestic',provider),[provider],receipt),'reconciled')
+  const paid={...source,kind:'supplier-settlement' as const,sourceId:intent.requestId,postedOn:receipt.receivedOn,
+    bankReference:receipt.statementId,state:'reconciled' as const,feeJpy:draft.quote.feeJpy}
+  const proposal=accountingReview(approver,paid,map,blank)
+  assert.equal(proposal.state,'draft')
+  assert.notEqual(proposal.candidate.key,payable.candidate.key)
+  const existing={...proposal.candidate,externalId:'mf-payment-A'}
+  const interrupted=[{attempt:proposal.candidate,result:'failed' as const}]
+  assert.equal(accountingReview(approver,paid,map,blank,interrupted).state,'review')
+  const realigned=mockAccounting(map.officeId,[existing])
+  assert.deepEqual(accountingReview(approver,paid,map,realigned,interrupted),
+    {state:'matched',externalId:existing.externalId})
+  const automatic=mockAccounting(map.officeId,[{...existing,origin:'bank-automation'}])
+  assert.equal(accountingReview(approver,paid,map,automatic).state,'review')
+})
+
+test('検収・前金の条件、割当数量、明細の重複、物流費の実績差を照合',()=>{
+  const d=prepare()
+  const [a,b]=d.payables
+  const [line1]=d.bill.lines
+  const review=(payables:CheckedPayable[])=>reviewTransfer(creator,{...d,payables},policy)
+  assert.throws(()=>review([a,a]))
+  assert.throws(()=>review([a]))
+  assert.throws(()=>review([a,{...b,match:{kind:'deposit',termsApproved:false}}]))
+  assert.throws(()=>review([{...a,match:{kind:'goods',inspected:false,receiptId:'delivery',qualityId:'qc',qualityApproved:true}},b]))
+  for(const change of [{state:'cancelled' as const},{state:'settled' as const},{revision:2},
+    {supplierId:'other'},{dueOn:'2027-01-06'},{dealId:'other'}])
+    assert.throws(()=>review([{...a,payable:{...a.payable,...change}},b]))
+  assert.throws(()=>review([{...a,unit:'箱'},b]))
+  assert.throws(()=>review([{...a,units:50},b]))
+  assert.throws(()=>reviewTransfer(creator,{...d,bill:{...d.bill,lines:[line1,line1]}},policy))
+  const freight=(measured:boolean,chargeMinor:number):CheckedPayable=>({...a,
+    match:{kind:'freight',measured,chargeMinor}})
+  assert.throws(()=>review([freight(false,line1.minor),b]))
+  assert.throws(()=>review([freight(true,line1.minor+100),b]))
+  assert.equal(review([freight(true,line1.minor),b]).required,1)
+})
+
+test('申請者と承認者を分離。口座変更、上限、停止、見積期限と再承認を強制',()=>{
+  const d=prepare()
+  const [one,two]=approvals(d)
+  assert.throws(()=>reviewTransfer(sales,d,policy))
+  assert.throws(()=>authorizeTransfer(creator,d,policy,[],[]))
+  for(const change of [{mfa:false},{actor:creator},{actor:sales},{actor:admin('other')}])
+    assert.throws(()=>authorizeTransfer(creator,d,{...policy,allowedApprovers:[creator.actorId,approver.actorId]},
+      [{...one,...change}],[]))
+  for(const change of [{independentlyVerified:false},{fundsJpy:0},{stopped:true},{remainingDailyJpy:300199},
+    {maxOutlayJpy:300199},{nowMs:d.quote.expiresMs},{accountId:'other'},{companyId:'other'}])
+    assert.throws(()=>authorizeTransfer(creator,d,{...policy,...change},[one,two],[]))
+  for(const changed of [{...policy,dualFromJpy:300200},{...policy,accountChanged:true}]) {
+    const [a,b]=approvals(d,changed)
+    assert.throws(()=>authorizeTransfer(creator,d,changed,[a,a],[]))
+    assert.throws(()=>authorizeTransfer(creator,d,changed,[one,two],[]))
+    assert.equal(authorizeTransfer(creator,d,changed,[a,b],[]).accountId,accountId)
+  }
+  const changedAccount={...d,bill:{...d.bill,accountId:'new-account'}}
+  assert.throws(()=>authorizeTransfer(creator,changedAccount,{...policy,accountId:'new-account'},[one,two],[]))
+  for(const changed of [{...d,bill:{...d.bill,digest:'b'.repeat(64)}},{...d,bill:{...d.bill,version:2}},
+    {...d,quote:{...d.quote,feeJpy:1}},{...d,quote:{...d.quote,quoteId:'different'}}])
+    assert.throws(()=>authorizeTransfer(creator,changed,policy,[one,two],[]),/再承認/)
+})
+
+test('中国工場向けCNY・USDの見積と実支払、円換算差額と手数料を分離',()=>{
+  for(const currency of ['CNY','USD'] as const){
+    const d=prepare(quote(currency))
+    const p={...policy,routeId:d.quote.routeId}
+    const intent=authorizeTransfer(creator,d,p,approvals(d,p),[])
+    const fact=transfer(intent)
+    assert.equal(reconcileTransfer(intent,mockPayout('overseas',fact),[fact],proof(intent)),'reconciled')
+    assert.equal(intent.outlayJpy,300404)
+    const source:Source={companyId,partyId:supplierId,dealId,sourceId:intent.requestId,
+      originalId:d.bill.originalId,revision:1,action:'propose',replaces:null,amount:d.bill.total,
+      kind:'supplier-settlement',state:'reconciled',carryingJpy:299990,settledJpy:d.quote.principalJpy,
+      feeJpy:224,bankReference:proof(intent).statementId,postedOn:proof(intent).receivedOn}
+    const candidate=accountingReview(approver,source,map,mockAccounting(map.officeId,[]))
+    assert.equal(candidate.state,'draft')
+    assert.equal(candidate.candidate.differenceJpy,190)
+    assert.equal(source.settledJpy+source.feeJpy,intent.outlayJpy)
+  }
+})
+
+test('同一受取額と着金日の4金額帯で総コストを比較。不明費用や異なる比較条件は拒否',()=>{
+  for(const jpy of [300000,1000000,3000000,10000000]){
+    const sample=quote('CNY',jpy)
+    const a={...sample,destination:{...sample.destination,minor:jpy*2}}
+    const b={...a,routeId:'alternate',principalJpy:jpy+315,feeJpy:0,fixedAllocationJpy:250}
+    assert.deepEqual(compareRoutes([b,a],nowMs).map(i=>i.costJpy),[404,589])
+    assert.equal(transferCost(b).debitJpy,jpy+339)
+    for (const change of [{quotedMs:b.quotedMs-1},{arrivalOn:'2027-01-08'},{expiresMs:nowMs},
+      {destination:quote('USD').destination},{midpointJpy:jpy+1},{feeJpy:Number.NaN}]){
+      assert.throws(()=>compareRoutes([a,{...b,...change}],nowMs))
+    }
+    assert.throws(()=>transferCost({...a,feeJpy:-1}))
+  }
+})
+
+test('再起動後も不明・失敗・処理済みの二重依頼、別経路への切替、同一原本の再請求を拒否',()=>{
+  const d=prepare()
+  const intent=authorizeTransfer(creator,d,policy,approvals(d),[])
+  const prior=JSON.parse(JSON.stringify(intent)) as TransferIntent
+  const retry={...d,requestId:'different',quote:{...d.quote,routeId:'alternate'}}
+  const alternative={...policy,routeId:'alternate'}
+  const changedInvoice={...retry,bill:{...retry.bill,invoiceId:'B',lines:retry.bill.lines.map(line=>({
+    ...line,payableId:'other-'+line.payableId}))},payables:retry.payables.map(row=>({...row,payable:{
+      ...row.payable,payableId:'other-'+row.payable.payableId,invoiceId:'B'}}))}
+  for(const state of ['unknown','failed','pending','accepted','settled'] as const){
+    const history=[{instruction:prior,evidence:{...transfer(intent),state}}]
+    assert.throws(()=>authorizeTransfer(creator,d,policy,approvals(d),history),/処理履歴/)
+    for(const attempt of [retry,changedInvoice])
+      assert.throws(()=>authorizeTransfer(creator,attempt,alternative,approvals(attempt,alternative),history),/処理履歴/)
+  }
+})
+
+test('受付、処理中、受取証跡待ち、重複・逆順からの復旧。一部返金や受取額の差異は保留',()=>{
+  const d=prepare()
+  const intent=authorizeTransfer(creator,d,policy,approvals(d),[])
+  const fact=transfer(intent)
+  const accepted={...fact,revision:1,state:'accepted' as const}
+  const pending={...fact,revision:2,state:'pending' as const}
+  const receipt=proof(intent)
+  const read=(current:TransferFact|null,notices:TransferFact[],evidence:PayoutReceipt|null=null)=>
+    reconcileTransfer(intent,mockPayout('domestic',current),notices,evidence)
+  assert.equal(read(null,[accepted]),'review')
+  assert.equal(read(accepted,[accepted]),'accepted')
+  assert.equal(read(pending,[pending,accepted]),'pending')
+  assert.equal(read(fact,[fact,accepted,fact,pending]),'awaiting-receipt')
+  assert.equal(read(fact,[fact,pending,accepted,fact],receipt),'reconciled')
+  assert.equal(read(pending,[fact,pending]),'review')
+  assert.equal(read(fact,[fact,{...fact,state:'pending'}],receipt),'review')
+  assert.equal(read(fact,[fact,{...pending,verified:false}],receipt),'review')
+  assert.equal(read(fact,[],receipt),'review')
+  assert.equal(reconcileTransfer(intent,mockPayout('overseas',fact),[fact],receipt),'review')
+  for(const change of [{returnedMinor:1},{verified:false},{accountId:'other'},
+    {amount:{...fact.amount,minor:1}},{state:'unknown' as const},{state:'failed' as const}]) {
+    const invalid={...fact,...change}
+    assert.equal(read(invalid,[invalid],receipt),'review')
+  }
+  for(const change of [{reviewer:sales},{statementId:''},{recipientReceiptId:''},{receivedOn:'2027-01-10'},
+    {receivedOn:'2027-01-01'},{accountId:'other'},{bankDebitJpy:1},{received:{...receipt.received,minor:1}}])
+    assert.equal(read(fact,[fact],{...receipt,...change}),'review')
+})
+
+test('検収だけなら保留。品質承認番号・規則の版・重複する決裁・見積前の承認を拒否',()=>{
+  const draft=prepare()
+  const dual={...policy,accountChanged:true}
+  const [a,b]=approvals(draft,dual)
+  const [goods,deposit]=draft.payables
+  assert.equal(goods.match.kind,'goods')
+  for (const change of [{qualityId:''},{qualityApproved:false},{qualityId:'replaced'}]) {
+    const payables=[{...goods,match:{...goods.match,...change}},deposit]
+    assert.throws(()=>authorizeTransfer(creator,{...draft,payables},dual,[a,b],[]))
+  }
+  assert.throws(()=>authorizeTransfer(creator,draft,{...dual,revision:4},[a,b],[]),/再承認/)
+  for (const change of [{approvalId:''},{approvalId:a.approvalId},{approvedMs:draft.quote.quotedMs-1},
+                        {approvedMs:nowMs+1},{approvedMs:NaN}]) {
+    assert.throws(()=>authorizeTransfer(creator,draft,dual,[a,{...b,...change}],[]),/再承認/)
+  }
+})
