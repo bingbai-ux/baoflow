@@ -18,8 +18,10 @@ const reset = `*{box-sizing:border-box}body,h1,h2,h3,p,ul,ol,dl,dd,figure{margin
 export async function previewHtml(name: Preview) {
   if (!['product','commerce','finance','growth','handoff'].includes(name)) throw Error('Unknown exercise')
   // Only the explicit integration run needs the five independent review branches.
-  const screens = name === 'handoff' ? `import Product from './tests/previews/product'
-    import Commerce,{ReceiptCheck} from './tests/previews/commerce'
+  const screens = name === 'handoff' ? `import Product,{blankShape} from './tests/previews/product'
+    import CheckoutDemo,{ReceiptCheck} from './tests/previews/commerce'
+    const shape=blankShape()
+    const Commerce=props=><CheckoutDemo {...props} shape={shape}/>
     import Finance from './tests/previews/finance'
     import Overview from './tests/previews/finance-overview'
     import Growth from './tests/previews/growth'

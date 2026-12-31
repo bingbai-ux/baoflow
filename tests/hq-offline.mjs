@@ -1,4 +1,4 @@
-// One file, no server. The three review suites exercise exactly the same bytes.
+// One file, no server. The review suites exercise exactly the same bytes.
 // Any page error, extra window or attempted external request fails the exercise.
 import assert from 'node:assert/strict'
 import {mkdtemp,readFile,realpath,rm,writeFile} from 'node:fs/promises'
@@ -40,12 +40,25 @@ export async function offlineReview(t,{allowGenerated=false}={}){
       faults.push('off-page request: '+route.request().resourceType())
       return route.abort()
     })
-    const page=await context.newPage()
-    context.on('page',()=>faults.push('new page'))
-    page.on('pageerror',e=>faults.push(e.name))
-    page.on('console',e=>{if(e.type()==='error')faults.push('console error')})
-    page.setDefaultTimeout(8000)
+    const unexpected=()=>faults.push('new page')
+    async function createPage(){
+      const page=await context.newPage()
+      page.on('pageerror',e=>faults.push(e.name))
+      page.on('console',e=>{if(e.type()==='error')faults.push('console error')})
+      page.setDefaultTimeout(8000)
+      return page
+    }
+    let page=await createPage()
+    context.on('page',unexpected)
+    const reopen=async()=>{
+      await page.close()
+      context.off('page',unexpected)
+      try{ page=await createPage() }
+      finally{ context.on('page',unexpected) }
+      await page.goto(url)
+      return page
+    }
     const close=async()=>{await context.close();assert.deepEqual(faults,[])}
-    return {page,phone,url,faults,close}
+    return {page,phone,url,faults,close,reopen}
   }
 }
