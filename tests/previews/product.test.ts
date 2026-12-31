@@ -219,3 +219,67 @@ for(const width of [320,1280]) test(`product ${width}px — view-only material c
     await action.click()
     await page.getByText('藍色・画像 第4版・権利審査前').waitFor()
   }))
+
+for(const [width,failure] of [[320,'null'],[1280,'throw']] as const)
+  test(`product ${width}px — 2D reference after context ${failure} keeps the same quotation`,()=>
+    withPreview('product',width,async(page,snap)=>{
+      const button=(name:string|RegExp)=>page.getByRole('button',{name})
+      const ink=page.getByRole('radio',{name:'深緑'})
+      await ink.check()
+      const rights=page.getByRole('checkbox',{name:/権利/})
+      if(failure==='throw'){
+        await page.getByLabel('デザイン画像',{exact:true}).setInputFiles(await image(page,'png'))
+        await rights.check()
+      }
+      await page.evaluate(mode=>{
+        HTMLCanvasElement.prototype.getContext=()=>{
+          if(mode==='throw')throw Error('Canvas unavailable')
+          return null
+        }
+      },failure)
+      await button('右に回す').click()
+      await page.getByRole('img',{name:'紙カップの2D参考図。口径 90 mm、底径 55 mm、高さ 110 mm'}).waitFor()
+      await page.getByText('3Dを表示できません。2D参考図です。').waitFor()
+      await page.getByText(/画像処理を利用できません/).waitFor()
+      assert.ok(await ink.isChecked())
+      assert.ok(await button(/画像を選/).isDisabled())
+      assert.equal(await page.getByRole('slider',{name:'紙カップの3D回転'}).count(),0)
+      await snap('reference',true)
+      if(failure==='throw'){
+        assert.ok(await rights.isChecked())
+        await rights.uncheck()
+        assert.ok(await button('このデザインで見積へ').isDisabled())
+        await rights.check()
+      }
+      await button(/見積へ/).click()
+      await page.getByText(failure==='throw'?'深緑・画像 第1版・権利審査前':'深緑・画像なし・単色印刷').waitFor()
+      await button('デザインに戻る').click()
+      assert.ok(await ink.isChecked())
+      if(failure==='throw')assert.ok(await rights.isChecked())
+    }))
+
+test('product 360px — 2D reference keeps local uploads when only the view fails and holds a failed replacement',
+  ()=>withPreview('product',360,async(page,snap)=>{
+    const button=(name:string|RegExp)=>page.getByRole('button',{name})
+    const png=await image(page,'png')
+    const input=page.getByLabel('デザイン画像',{exact:true})
+    const rights=page.getByRole('checkbox',{name:/権利/})
+    await page.getByRole('slider',{name:'紙カップの3D回転'}).dispatchEvent('contextlost')
+    await page.getByRole('img',{name:/紙カップの2D参考図/}).waitFor()
+    assert.ok(await button('画像を選ぶ').isEnabled())
+    await input.setInputFiles(png)
+    await rights.check()
+    await page.getByText(/参考図に印刷内容は表示されません/).waitFor()
+    await page.evaluate(()=>{HTMLCanvasElement.prototype.getContext=()=>null})
+    await input.setInputFiles(png)
+    await page.getByRole('alert').waitFor()
+    assert.ok(await button(/見積へ/).isDisabled())
+    assert.ok(await button('画像を選ぶ').isDisabled())
+    await button('直前の画像に戻す').click()
+    await button(/第2版/).waitFor()
+    assert.ok(!await rights.isChecked()&&await button(/見積へ/).isDisabled())
+    await rights.check()
+    await snap('reference',true)
+    await button('このデザインで見積へ').click()
+    await page.getByText('藍色・画像 第2版・権利審査前').waitFor()
+  }))

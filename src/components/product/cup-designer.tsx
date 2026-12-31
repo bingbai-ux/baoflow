@@ -11,7 +11,7 @@ import { designForQuote, inks, localProof, revise, type Colour, type Draft } fro
 import { cupChecklist, type ReadCupReview } from '@/lib/product/revision'
 import type { PrintMask } from '@/lib/product/geometry'
 import { artworkLayout, centred, wrapArtwork, type Artwork, type Placement } from '@/lib/product/placement'
-import { CupPreview } from './cup-preview'
+import { CupPreview, CupReference } from './cup-preview'
 import './cup-designer.css'
 
 type Item=ReturnType<typeof inspectCup>
@@ -55,6 +55,14 @@ function Details({item,checks,close}:{item:Item;checks:ReturnType<typeof cupChec
   </WorkDialog>
 }
 
+// Images are decoded on a separate, small surface. A failed 3D render does
+// not by itself mean that a customer can no longer select an image.
+function imageSurfaceAvailable() {
+  try {
+    return typeof createImageBitmap==='function'&&!!document.createElement('canvas').getContext('2d',{willReadFrequently:true})
+  } catch { return false }
+}
+
 type Actions={onContinue?:Next;onStandard?:()=>void;review?:ReadCupReview}
 function Studio({item,scope,onContinue,review,onStandard}:{item:Item;scope:ClientScope}&Actions) {
   const [ink,setInk]=useState<Colour>('indigo')
@@ -62,7 +70,8 @@ function Studio({item,scope,onContinue,review,onStandard}:{item:Item;scope:Clien
   const [busy,setBusy]=useState(false)
   const [error,setError]=useState('')
   const [positionError,setPositionError]=useState('')
-  const [broken,setBroken]=useState(false)
+  const [referenceOnly,setReferenceOnly]=useState(false)
+  const [noImages,setNoImages]=useState(false)
   const [details,setDetails]=useState(false)
   const [ready,setReady]=useState(false)
   const [restore,setRestore]=useState<Proof|null>(null)
@@ -71,7 +80,10 @@ function Studio({item,scope,onContinue,review,onStandard}:{item:Item;scope:Clien
   const serial=useRef(0),latest=useRef('')
   const radioGroup=useId(),help=useId()
   const {product,dimensions,carton}=item
-  const unavailable=useCallback(()=>setBroken(true),[])
+  const unavailable=useCallback(()=>{
+    setReferenceOnly(true)
+    if (!imageSurfaceAvailable()) setNoImages(true)
+  },[])
   useLayoutEffect(()=>{if(ready) summary.current?.focus()},[ready])
 
   function replace(next:Proof|null) {
@@ -102,6 +114,7 @@ function Studio({item,scope,onContinue,review,onStandard}:{item:Item;scope:Clien
     }
   }
   async function select(file:File) {
+    if (noImages) return
     const ticket=++serial.current
     const previous=proof??restore
     setRestore(previous)
@@ -116,13 +129,17 @@ function Studio({item,scope,onContinue,review,onStandard}:{item:Item;scope:Clien
       replace({art,print,layout,placement,draft:revise(scope,product,ink,previous?.draft)})
       setRestore(null)
     } catch (e) {
-      if (ticket===serial.current) setError(e instanceof Error?e.message:'画像を読み込めません。選び直してください。')
+      if (ticket!==serial.current) return
+      if (!imageSurfaceAvailable()) {
+        setNoImages(true)
+        setError(previous?'画像を読み込めません。直前の画像に戻すか、選択を取り消してください。':'画像を読み込めません。選択を取り消してください。')
+      } else setError(e instanceof Error&&e.name==='Error'?e.message:'画像を読み込めません。選び直してください。')
     } finally {
       if (ticket===serial.current) setBusy(false)
     }
   }
   function next() {
-    if (broken||busy||error||positionError||ready) return
+    if (busy||error||positionError||ready) return
     let design:DesignRef|null=null
     if (proof) {
       try {design=designForQuote(scope,product,ink,proof.draft,latest.current)}
@@ -139,15 +156,17 @@ function Studio({item,scope,onContinue,review,onStandard}:{item:Item;scope:Clien
     }
     setReady(true)
   }
-  if (broken) return <p className="cup-stop" role="alert">立体見本を描画できません。画像の選択を中止しました。画面を開き直してください。</p>
+  let fileHint=referenceOnly?'PNG・JPEG、4MBまで。端末内でのみ処理します。':'PNG・JPEG、4MBまで。端末内のみで表示。'
+  if (proof) fileHint=referenceOnly?'画像は選択済みです。参考図に印刷内容は表示されません。':'白は印刷せず、濃淡を選んだ1色で表示します。'
+  if (noImages) fileHint=proof?'画像処理を利用できません。選択中の画像は保持しています。':'画像処理を利用できません。'
   return <section className="cup-page" aria-label="紙カップのカスタマイズ">
     <header className="cup-title">
       <h1>{product.name}</h1>
       <span>合成見本・製造不可</span>
     </header>
     <div className="cup-layout">
-      <CupPreview dimensions={dimensions} ink={ink}
-        print={proof?.print??null} unavailable={unavailable}/>
+      {referenceOnly?<CupReference dimensions={dimensions}/>:
+        <CupPreview dimensions={dimensions} ink={ink} print={proof?.print??null} unavailable={unavailable}/>}
       <div className="cup-config">
         <div className="cup-stock">
           <h2>標準仕様 <span>{product.specification.drawing?.version}</span></h2>
@@ -174,17 +193,17 @@ function Studio({item,scope,onContinue,review,onStandard}:{item:Item;scope:Clien
           </fieldset>
           <div className="cup-file" aria-busy={busy}>
             <h2>デザイン画像 <span>任意</span></h2>
-            <input type="file" ref={input} hidden accept="image/png,image/jpeg" aria-label="デザイン画像"
+            <input type="file" ref={input} hidden disabled={noImages} accept="image/png,image/jpeg" aria-label="デザイン画像"
               onChange={e=>{
                 const file=e.currentTarget.files?.[0]
                 e.currentTarget.value=''
                 if (file) void select(file)
               }}/>
-            <button type="button" className="cup-choose" aria-describedby={help} disabled={busy} onClick={()=>input.current?.click()}>
+            <button type="button" className="cup-choose" aria-describedby={help} disabled={busy||noImages} onClick={()=>input.current?.click()}>
               {proof?<FileImage size={19} aria-hidden/>:<ImagePlus size={19} aria-hidden/>}
               {busy?'読み込み中…':proof?`画像を選び直す（第${proof.draft.edition}版）`:'画像を選ぶ'}
             </button>
-            <p id={help}>{proof?'白は印刷せず、濃淡を選んだ1色で表示します。':'PNG・JPEG、4MBまで。端末内のみで表示。'}</p>
+            <p id={help}>{fileHint}</p>
             {error&&<p role="alert">{error}</p>}
             {proof&&<details className="cup-adjust">
               <summary>大きさ・位置 <span>{proof.layout.widthMm.toFixed(1)} × {proof.layout.heightMm.toFixed(1)} mm</span></summary>
@@ -219,8 +238,8 @@ function Studio({item,scope,onContinue,review,onStandard}:{item:Item;scope:Clien
             <button className="work-primary" type="button" disabled={busy||!!error||!!positionError||!!proof&&!proof.draft.declared} onClick={next}>
               {proof?'このデザインで見積へ':'画像なしで見積へ'}<ArrowRight size={17} aria-hidden/>
             </button>
-            <p role="status">{busy?'画像を確認しています。':error?'画像を選び直すか、選択を取り消してください。':positionError?'位置を調整してください。':proof?
-              (proof.draft.declared?'権利審査前のため、見積のみ可能です。':'画像の使用権を確認してください。'):'サンプル柄は見積に含まれません。'}</p>
+            <p role="status">{busy?'画像を確認しています。':error?(noImages?'画像の選択を取り消すと見積へ進めます。':'画像を選び直すか、選択を取り消してください。'):positionError?'位置を調整してください。':proof?
+              (proof.draft.declared?'権利審査前のため、見積のみ可能です。':'画像の使用権を確認してください。'):referenceOnly?'参考図の寸法で見積を確認します。':'サンプル柄は見積に含まれません。'}</p>
             {onStandard&&<button type="button" className="cup-standard" disabled={busy}
               onClick={()=>onStandard()}>別の審査済み見本で数量を選ぶ<ChevronRight size={16} aria-hidden/></button>}
           </div>

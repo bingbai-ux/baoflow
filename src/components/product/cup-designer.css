@@ -149,8 +149,13 @@
 }
 .cup-surface canvas:active {cursor:grabbing}
 .cup-ruler {pointer-events:none;color:var(--accent)}
+.cup-outline {color:var(--ink)}
+.cup-reference {gap:8px}
+.cup-reference figcaption {color:var(--ink);font-weight:600;justify-content:center}
+.cup-reference p {font-size:12px;color:var(--muted);text-align:center}
 /* Leave room below the bottom diameter for the rotation hint on a phone. */
 .cup-stage:has(.cup-ruler) .cup-surface {width:94%;margin:0 auto 6%}
+.cup-reference .cup-stage .cup-surface {width:100%;margin:0}
 .cup-next button.cup-standard {font-weight:500;color:var(--accent);font-size:13px;min-height:44px;margin-top:6px}
 .cup-next button.cup-standard:hover {text-decoration:underline}
 .cup-tools {
