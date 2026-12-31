@@ -17,7 +17,8 @@ import {selectLine} from '../src/lib/commerce/checkout.ts'
 import {mockSources,reconcileCollections} from '../src/lib/finance/collections.ts'
 import {projectOutcome} from '../src/lib/growth/outcome.ts'
 import {canonicalId} from '../src/lib/growth/lead.ts'
-import {readCrmFields,summarizeCaseOperations} from './fixtures/growth-crm-fields.ts'
+import {readCrmFields} from '../src/lib/growth/crm.ts'
+import {summarizeCaseOperations} from './fixtures/growth-crm-fields.ts'
 import {order100,carton,paperCup,priceBook} from './fixtures/standard-cup.ts'
 
 function requireFact(condition,step) {
@@ -123,17 +124,18 @@ function read(crm) {
   return JSON.parse(rows[0])
 }
 
-// Reread this same case as the assigned salesperson using #16's query. The
+// Use #16's shared reader under the assigned salesperson's database identity. The
 // browser journey includes an agreement and payments, but no marketing consent.
 // Distinguish a refusal for missing consent from a broken join or a failed read.
 async function checkGrowthHold(row,lead) {
   requireFact(row.contactPresent&&row.activeLead&&row.evidenceRevision===0,
     'existing contact and no recorded growth permission')
   const actor={actorId:row.staff,role:'sales'}
-  const target={lead,requestId:row.opening,dealId:row.dealId}
+  const target={lead,requestId:row.opening,dealId:row.dealId,evidenceVersion:row.evidenceRevision}
   let checked=false
   const source={query(sql,values){
-    const expected=[row.staff,'sales',row.opening,row.dealId,row.contactId,row.leadId,row.clientId,row.version]
+    const expected=[row.staff,'sales',row.opening,row.dealId,row.contactId,row.leadId,row.clientId,row.version,
+      row.evidenceRevision]
     requireFact(!checked&&expected.length===values.length&&expected.every((v,i)=>v===values[i])&&
       [0,2,3,4,5,6].every(i=>canonicalId(values[i]))&&Number.isSafeInteger(row.version)&&row.version>0,
       'one scoped CRM request')
@@ -141,6 +143,7 @@ async function checkGrowthHold(row,lead) {
     const rows=read({sql,values})
     const entry=rows[0]
     requireFact(rows.length===1&&entry.permission==='unknown'&&entry.intakeOwner===row.staff&&entry.owner===row.staff&&
+      entry.evidenceVersion===row.evidenceRevision&&entry.recordedAt===null&&
       entry.intakeOn===row.intakeOn&&entry.agreed===true&&entry.wonOn===row.wonOn&&
       entry.agreementId===row.agreementId&&entry.seq===row.seq,'one agreed case without permission')
     checked=true
