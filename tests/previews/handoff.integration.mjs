@@ -125,6 +125,27 @@ test('corporate price covers all deliveries, approvals are separate from the che
   assert.throws(()=>operations.requireAgreement(result,order100,'synthetic'))
 })
 
+test('another application cannot adopt the historical receipts or leave a hidden approval after a hold',()=>{
+  const other=corporate.enterpriseSample()
+  other.intent.requestId=pilot.id(687)
+  const revised=corporate.enterpriseSample()
+  revised.revision++
+  const reallocated=corporate.enterpriseSample()
+  reallocated.allocations[0].quantity+=100
+  reallocated.allocations[1].quantity-=100
+  for(const c of [other,revised,reallocated,corporate.enterpriseTaxSample()]){
+    const view=prepareSites(c)
+    assert.throws(()=>view.approve(),/履歴/)
+    // A failure must have left no old approval. A separate design exercise
+    // may decide this request later, without inheriting any historical receipt.
+    c.nowMs+=1
+    const decision=corporate.approveEnterprise(c,corporate.reviewEnterprise(c),c.approver)
+    assert.equal(decision.approvedAt,c.nowMs)
+    const opened=corporate.enterpriseProgress(c,decision,[])
+    assert.deepEqual([opened.accepted,opened.returned,opened.shipped],[0,0,0])
+  }
+})
+
 for (const width of [320,360,1280]) test(`isolated review from product to all workspaces at ${width}px`,
   ()=>preview.withPreview('handoff',width,async(page,snap)=>{
     const button=name=>page.getByRole('button',{name,exact:true})

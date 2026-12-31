@@ -163,3 +163,37 @@ test('既発注の遅延中に購入側が更新・撤回。通知の重複や�
     await db.close()
   }
 })
+
+test('新しい同意も改めて申告するまでは不明。許諾と申告の両方を別に読み直す',()=>{
+  const context=structuredClone(sampleUsageContext(sampleShop))
+  const book=commerce.createUsageExercise(()=>context)
+  const read=()=>book.read().current
+  const grant=()=>context.permission
+  const forecast=notice=>sampleForecast(notice,read,'none',grant)
+  const old=share(book,'month','360')
+  assert.equal(forecast(old).state,'forecast')
+  context.permission.active=false
+  unknown(forecast(old))
+  assert.equal(read(),null)
+  context.permission.active=true
+  assert.equal(book.read().available,false)
+  context.permission.consentRevision++
+  assert.equal(book.read().available,true)
+  assert.equal(read(),null)
+  unknown(forecast(old))
+  const reported=share(book,'month','420')
+  assert.deepEqual([reported.consentRevision,reported.revision,reported.quantity],[2,3,420])
+  unknown(forecast(old))
+  unknown(sampleForecast(reported,read))
+  unknown(sampleForecast(reported,read,'none',()=>null))
+  unknown(sampleForecast(reported,read,'none',()=>{throw Error('許諾を読めません')}))
+  unknown(sampleForecast(reported,()=>old,'none',grant))
+  const result=forecast(reported)
+  assert.deepEqual([result.state,result.confidence],['forecast','reported'])
+  assert.equal(result.projection.origin.consentRevision,2)
+  const other=sampleUsageContext(sampleChoices[2])
+  unknown(sampleForecast(reported,read,'none',()=>({...other.permission,consentRevision:2})))
+  context.permission.active=false
+  unknown(forecast(reported))
+  assert.equal(read(),null)
+})

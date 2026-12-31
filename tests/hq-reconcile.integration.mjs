@@ -140,7 +140,8 @@ async function reconcile() {
   const selected={dealId,clientId,productId:row.productId,variantId:row.variantId,quantity:100,minimumUnits:100,
     quoteId:q.id,packingRevision:packing.packingRevision,factoryId:row.factoryId}
   const time=Date.parse(row.created)
-  const linked=await linkedCupOffer(source,buyer,selected,q,time)
+  // This real local reply has no approved master. Do not fabricate one to pass the price check.
+  const linked=await linkedCupOffer(source,null,buyer,selected,q,time)
   requireFact(row.units===20&&q.factory_response.line.pcs_per_carton===20&&packing.unitsPerCarton===100&&
     linked?.state==='quote'&&linked.reason.includes('入数')&&!linked.offer.price&&!linked.offer.packing,
     '20-unit supplier carton cannot use a 100-unit customer carton')

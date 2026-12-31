@@ -2,7 +2,7 @@
 // The customer price already covers splitting the shipment and storage. A generic
 // monthly cost preview cannot set the actual schedule for two corporate sites.
 import {selectLine,reviewCart,confirmCheckout} from '../../src/lib/commerce/checkout.ts'
-import {enterpriseSample,reviewEnterprise,approveEnterprise,enterpriseEvents,enterpriseProgress} from '../fixtures/enterprise.ts'
+import {enterpriseSample,reviewEnterprise,approveEnterprise,enterpriseHistory,enterpriseProgress} from '../fixtures/enterprise.ts'
 
 export function prepareSites(c=enterpriseSample()) {
   const {offer,contract,applicant,design,nowMs}=c
@@ -30,8 +30,10 @@ export function prepareSites(c=enterpriseSample()) {
     approve() {
       // The sample explicitly switches from applicant to the specified reviewer.
       // Subsequent records are historical readings, never dispatch instructions.
+      // Never relabel an old delivery as belonging to a new request. Resolve
+      // its complete basis before recording even a simulated decision.
+      const events=enterpriseHistory(c,review)
       const approved=approveEnterprise(c,review,c.approver)
-      const events=enterpriseEvents().map(e=>({...e, requestId:approved.requestId}))
       return [0,4,5,6].map(index=>enterpriseProgress(c,approved,events.slice(0,index)))
     },
   }

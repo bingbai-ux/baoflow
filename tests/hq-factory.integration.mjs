@@ -22,14 +22,15 @@ const target={scope:buyer,dealId:caseId}
 // not a production workflow or a binding passed in by the buyer.
 function initial(dealId=caseId){
   const {now,selected,reply,source,master}=structuredClone(original.cupReplyExample)
-  assert.equal(master,source.pricing.master)
+  assert.notEqual(master,source.pricing.master)
+  assert.deepEqual(master,source.pricing.master)
   const current={master,nowMs:now,reply:{...reply,deal_id:dealId},selected:{...selected,dealId},source}
-  current.selected.review=factory.captureFactoryTerms(randomUUID(),source,current.selected,current.reply)
+  current.selected.review=factory.captureFactoryTerms(randomUUID(),source,master,current.selected,current.reply)
   return current
 }
 async function displayed(current){
   const {selected,reply,source,nowMs}=current
-  const result=await factory.linkedCupOffer(source,buyer,selected,reply,nowMs)
+  const result=await factory.linkedCupOffer(source,current.master,buyer,selected,reply,nowMs)
   assert.equal(result?.state,'review')
   assert.equal(result.manufacture,false)
   const shop={...sampleShop,offer:result.offer,nowMs}
@@ -45,6 +46,22 @@ async function displayed(current){
     assert.ok(!JSON.stringify([result,prepared.intent,confirmation]).includes(term))
   return {shop,intent:prepared.intent,confirmation}
 }
+function recipient(db,shop,readLive,afterRead=()=>{}) {
+  return caseReceiver(db,{catalog:()=>[shop],factoryNow:()=>readLive().nowMs,
+    // Synchronous stand-in for a version read under the same lock. The
+    // comparison stays here. A buyer never receives private factory terms.
+    factoryVersion(id,assigned) {
+      const {master,source,selected,reply}=readLive()
+      if(!master||!selected.review||selected.review.id!==id||assigned.dealId!==selected.dealId||
+        assigned.scope.actorId!==source.buyer.actorId||assigned.scope.clientId!==selected.clientId)return null
+      return JSON.stringify([master,source,reply,selected])
+    },
+    async readFactoryOffer(id,assigned){
+      const result=await factory.readAssignedCup(id,assigned,readLive())
+      afterRead()
+      return result
+    }})
+}
 const count=async db=>(await db.query('select count(*)::integer as total from exercise_review')).rows[0].total
 
 test('one selected factory quote → an independent case read → one recoverable draft before expiry',async t=>{
@@ -53,8 +70,7 @@ test('one selected factory quote → an independent case read → one recoverabl
   await prepareCase(db)
   const live=initial()
   const {shop,intent,confirmation}=await displayed(live)
-  const receiver=caseReceiver(db,{catalog:()=>[{...shop,nowMs:live.nowMs}],
-    readFactoryOffer:(id,assigned)=>factory.readAssignedCup(id,assigned,live)})
+  const receiver=recipient(db,shop,()=>live)
   assert.equal(await factory.readAssignedCup(live.selected.review.id,
     {...target,scope:{...buyer,actorId:randomUUID()}},live),null)
   assert.equal(await factory.readAssignedCup(randomUUID(),target,live),null)
@@ -77,11 +93,14 @@ test('retained display cannot rescue an expired or altered factory decision, inc
   const {shop,intent,confirmation}=await displayed(saved)
   // Even a stale catalog snapshot cannot authorize a fresh save.
   let current
-  const receiver=caseReceiver(db,{catalog:()=>[shop],readFactoryOffer:(id,assigned)=>
-    factory.readAssignedCup(id,assigned,current)})
+  const receiver=recipient(db,shop,()=>current)
   for(const change of [
     v=>{v.nowMs=expires},
     v=>{v.master.diagram.sha256='c'.repeat(64)},
+    v=>{v.master=structuredClone(v.master);v.master.diagram.sha256='d'.repeat(64)},
+    v=>{v.master=null},
+    v=>{delete v.master},
+    v=>{v.source.pricing.master.diagram.sha256='f'.repeat(64)},
     v=>{v.source.material.basis.reference='別の確認書'},
     v=>{v.master.detail.basis.reference='改訂後の立体寸法'},
     v=>{v.master.minimumUnits=200},
@@ -100,18 +119,53 @@ test('retained display cannot rescue an expired or altered factory decision, inc
   }
   const other=initial(randomUUID())
   const foreign=await displayed(other)
-  const wrongCase=caseReceiver(db,{catalog:()=>[foreign.shop],readFactoryOffer:(id,assigned)=>
-    factory.readAssignedCup(id,assigned,other)})
+  const wrongCase=recipient(db,foreign.shop,()=>other)
   assert.equal((await wrongCase.accept(foreign.intent,foreign.confirmation)).state,'quote')
   assert.equal(await count(db),0)
   // A separate decision may be independently reviewed. Its new reference
   // cannot validate the old fingerprint, even with identical prices.
   const fresh=initial()
-  fresh.source.pricing=product.captureCupPricing(fresh.master,fresh.source.price)
+  fresh.source.pricing=product.captureCupPricing(structuredClone(fresh.master),fresh.source.price)
   const next=await displayed(fresh)
-  const after=caseReceiver(db,{catalog:()=>[next.shop],readFactoryOffer:(id,assigned)=>
-    factory.readAssignedCup(id,assigned,fresh)})
+  const after=recipient(db,next.shop,()=>fresh)
   assert.equal((await after.accept(intent,confirmation)).state,'quote')
   assert.equal((await after.accept(next.intent,next.confirmation)).state,'review')
+  assert.equal(await count(db),1)
+})
+
+test('factory evidence is reread before the transaction commits, even when the retained shop looks current',async t=>{
+  const db=new PGlite()
+  t.after(()=>db.close())
+  await prepareCase(db)
+  const original=initial()
+  const {shop,intent,confirmation}=await displayed(original)
+  for(const [change,after] of [
+    [v=>{v.master.diagram.sha256='e'.repeat(64)},1],
+    [v=>{v.nowMs=expires},1],
+    [v=>{v.nowMs=expires},2],
+    [v=>{v.master=null},1],
+    [v=>{v.master.diagram.sha256='e'.repeat(64)},2],
+    [v=>{v.source.pricing.master.diagram.sha256='e'.repeat(64)},2],
+    [v=>{v.selected.review=null},2],
+    [v=>{v.reply.factory_response.line.pcs_per_carton=20},2],
+    [v=>{v.reply.factory_response.line.pcs_per_carton=20},1],
+  ]){
+    const live=structuredClone(original)
+    let reads=0
+    const receiver=recipient(db,shop,()=>live,()=>{if(++reads===after)change(live)})
+    const result=await receiver.accept(intent,confirmation)
+    assert.equal(result.state,'quote',String(change))
+    assert.ok(reads>=after)
+    assert.equal(await count(db),0)
+    assert.equal(await receiver.status(intent.requestId),null)
+  }
+  const fresh=recipient(db,shop,()=>original)
+  const receipt=await fresh.accept(intent,confirmation)
+  assert.equal(receipt.state,'review')
+  const prior=structuredClone(original)
+  let reads=0
+  const again=recipient(db,shop,()=>prior,()=>{if(++reads===1)prior.master=null})
+  assert.equal((await again.accept(intent,confirmation)).state,'quote')
+  assert.deepEqual(await again.status(intent.requestId),receipt)
   assert.equal(await count(db),1)
 })
