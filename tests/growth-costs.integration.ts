@@ -25,7 +25,7 @@ test('費用原本 | 保存処理の終了後も同一受付と判定日を照�
   const anchor=Date.now(),trial=sample(anchor)
   try{
     execFileSync(process.execPath,['--import','tsx',fileURLToPath(new URL('./fixtures/growth-costs.ts',import.meta.url)),dir,String(anchor)],
-      {env:{TMPDIR:tmpdir(),TSX_DISABLE_CACHE:'1'},timeout:30000})
+      {env:{NODE_ENV:'test',TMPDIR:tmpdir(),TSX_DISABLE_CACHE:'1'},timeout:30000})
     let db=new PGlite(join(dir,'isolated'))
     try{
       await saved(db,anchor,0)
