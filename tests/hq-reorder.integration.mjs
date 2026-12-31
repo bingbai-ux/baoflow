@@ -120,6 +120,51 @@ test('neither a stale original order nor a changed authority can initiate the ch
   assert.equal((await drafts.checkDraft(foreign,approved.draft.intent,confirmation)).state,'blocked')
 })
 
+// C04 / O01. Compare a single order and permission on both sides of the
+// price deadline. The normal sample's permission expires before its price,
+// so it cannot isolate this transition with a change to the clock alone.
+test('same approved reorder stays intact across the last valid millisecond and the first requiring a new price',async()=>{
+  const before=structuredClone({order100,balance,plan,sampleShop})
+  const prior=offerToCustomer()
+  const input=structuredClone(prior)
+  const until=now+30000
+  const priceRevision=randomUUID()
+  const price={...priceBook,priceRevision,expiresAt:new Date(until).toISOString(),
+    tiers:priceBook.tiers.map(t=>({...t,priceRevision,quoteId:randomUUID()}))}
+  input.source.offer={...sampleShop.offer,price}
+  const shop={...sampleShop,offer:input.source.offer,deliveryPriceRevision:priceRevision}
+  input.published=warehouse.forecastReplenishment(buyer,input.source.offer,input.source.balance,input.source.plan)
+  input.review=reorder.reviewReorder(buyer,itemId,input.source,input.published,now)
+  assert.equal(input.review.expiresAt,until)
+  assert.ok(Date.parse(input.source.permission.until)>until)
+  assert.notEqual(prior.review.reviewKey,input.review.reviewKey)
+  assert.throws(()=>approve(input),/承認/)
+  input.decision={kind:'approve-draft',requestId:randomUUID(),reviewKey:input.review.reviewKey}
+  const original=structuredClone(input)
+  const approved=approve(input,until-1)
+  const {intent}=approved.draft
+  const choicesAt=nowMs=>[{...shop,nowMs}]
+  const review=await customerReview(approved,choicesAt(until-1))
+  const submitted=structuredClone({intent,review})
+  const inspect=at=>drafts.checkDraft({...assigned,choices:choicesAt(at)},intent,review)
+  const open=await inspect(until-1)
+  assert.equal(open.state,'checked')
+  assert.equal(open.dealId,caseId)
+  assert.notEqual(open.dealId,order100.dealId)
+  assert.deepEqual(open.lines,[{...prior.source.line,priceRevision}])
+  assert.equal(open.target,null)
+  // At the boundary the old approval cannot create a second draft. Even
+  // a draft prepared in time has to return to pricing at the recipient.
+  assert.throws(()=>approve(input,until),/価格の期限/)
+  const expired=await inspect(until)
+  assert.equal(expired.state,'quote')
+  assert.match(expired.reason,/有効な価格/)
+  assert.doesNotMatch(JSON.stringify(expired),/lines|grossJpy|agreementId|receipt|invoice|stamp/)
+  assert.deepEqual({intent,review},submitted)
+  assert.deepEqual(input,original)
+  assert.deepEqual({order100,balance,plan,sampleShop},before)
+})
+
 test('the recipient requires a new quote when current goods, delivery, design rights or prices differ from the reviewed draft',async()=>{
   const result=approve(offerToCustomer())
   const confirmation=await customerReview(result)
