@@ -314,10 +314,11 @@ function Session({ shop: root, choices: catalog, resume, onReview, draftClient, 
     {step === 'estimate' && estimate && <section className="hub-section co-end">
       <h1>見積依頼の下書き</h1>
       {estimate.from === 'product' ? <>
-        <p>{shop.offer.product.name} · {quantity != null && number(quantity) + shop.offer.product.unit}</p>
+        <p>{shop.offer.product.name}{!issue && shop.design && ' · デザイン ' + shop.design.revision}
+          {' · '}{quantity != null && number(quantity) + shop.offer.product.unit}</p>
         <p>{selectedPlan === undefined ? '保管条件の確認が必要です' : planLabel(selectedPlan)} · {choices[comparison.payment]}</p>
       </> : summary.state === 'summary' && <>
-        {summary.lines.map((line,i) => <p key={i}>{summary.sources[i].offer.product.name} · {line.selection.design?.revision}
+        {summary.lines.map((line,i) => <p key={i}>{summary.sources[i].offer.product.name} · デザイン {line.selection.design?.revision}
           {' · '}{number(line.selection.quantity)}{line.selection.unit} · {planLabel(line.plan)}</p>)}
         <p>{choices[payment]}</p>
       </>}

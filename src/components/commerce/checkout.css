@@ -52,7 +52,8 @@
 .co-tier small {grid-column:1/-1;padding-left:24px;text-align:left;display:flex;flex-wrap:wrap;gap:4px 12px}
 .co-tier small b {color:var(--accent)}
 .co-shop button.co-tier:is(:hover,[aria-pressed=true]),.co-options button:is(:hover,[aria-pressed=true]) {border-color:var(--active)}
-.co-shop button[aria-pressed=true] {background:var(--tint);border-color:var(--active);color:var(--accent)}
+.co-shop button[aria-pressed=true],.co-tier.co-match {background:var(--tint);border-color:var(--active);color:var(--accent)}
+.co-match small {padding-left:0}
 .co-tier[aria-pressed=true] i {background:var(--active);border-color:var(--active);color:white}
 .co-columns {font-size:12px;color:var(--muted);padding-block:6px}
 .co-pick>.co-link {margin-left:auto}
@@ -74,7 +75,7 @@
 .co-costs>span:first-child {margin-right:auto}
 .co-costs>strong {font-size:13px;color:var(--ink)}
 .co-costs>b {color:var(--amber)}
-[aria-pressed=true] .co-costs>strong {color:var(--accent)}
+[aria-pressed=true] .co-costs>strong,.co-match .co-costs>strong {color:var(--accent)}
 .co-custom,.co-plan {display:grid;gap:6px}
 .co-plan select {width:100%;font-size:14px;font-weight:400}
 .co-heading {margin:0 0 12px;min-height:44px}

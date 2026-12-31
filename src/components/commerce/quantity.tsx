@@ -125,7 +125,10 @@ export function Quantity({ shop, catalog, switchShop, quantity, select, draft, u
     if (quantity != null && !rows.some(row => row.quantity === quantity)) return String(quantity)
     return rows.length ? null : ''
   })
-  const selectedRow = custom === null && quantity !== null
+  // Typed quantities may match a listed tier. Keep the input editable and
+  // display the same comparison, without rounding to a different lot.
+  const visibleRows = custom === null ? rows : rows.filter(row => row.quantity === quantity)
+  const selectedRow = quantity !== null && visibleRows.length > 0
   const compareEdit = current && previous && previous.selection.quantity !== quantity &&
     previous.plan?.planId === current.plan?.planId && previous.fees.gross != null && current.fees.gross != null
     ? <small>変更前の{number(previous.selection.quantity)}{product.unit}との差（税込）
@@ -244,14 +247,22 @@ export function Quantity({ shop, catalog, switchShop, quantity, select, draft, u
         </div>
       </div>
       {hasOthers && <p className="co-scope">各数量を単独で試算しています。反映後は同じ支払い方法でカート全体を再計算します。</p>}
-      {custom === null ? <>
+      {custom !== null && <label className="co-custom">希望数量（{product.unit}）
+        <input inputMode="numeric" type="text" value={custom} maxLength={16}
+          aria-invalid={!!custom && quantity == null} onChange={e => {
+            const text = e.target.value
+            setCustom(text)
+            select(/^\d+$/.test(text) && validQuantity(Number(text)) ? Number(text) : null)
+          }} />
+        {!!custom && quantity == null && <small role="alert">1以上の整数を入力してください。</small>}
+      </label>}
+      {!!visibleRows.length && <>
         <div className="co-tier co-columns"><span>数量</span><span>単価（税別）</span><span>商品計（税込）</span></div>
-        {rows.map(row => {
+        {visibleRows.map(row => {
           const n = row.quantity
           const span = coverage(usage, n)
-          return <button key={n} type="button" className="co-tier" aria-pressed={quantity === n}
-            onClick={() => select(n)}>
-            <b><i>{quantity === n && <Check size={12} strokeWidth={3} />}</i>{number(n)}{product.unit}</b>
+          const details = <>
+            <b>{custom === null && <i>{quantity === n && <Check size={12} strokeWidth={3} />}</i>}{number(n)}{product.unit}</b>
             {row.state === 'review' ? <><span>{yen(row.tier.unitJpy)}</span><strong>{yen(row.tier.grossJpy)}</strong></> :
               <span className="co-unknown">要見積</span>}
             {(expanded || quantity === n) && <TierCosts shop={shop} quantity={n} comparison={comparison}
@@ -263,17 +274,12 @@ export function Quantity({ shop, catalog, switchShop, quantity, select, draft, u
             </small>}
             {quantity === n && current?.plan && <small className="co-handover">{handoverNote(current.plan)}</small>}
             {quantity === n && compareEdit}
-          </button>
+          </>
+          return custom !== null ? <div key={n} className="co-tier co-match" role="status">{details}</div> :
+            <button key={n} type="button" className="co-tier" aria-pressed={quantity === n}
+              onClick={() => select(n)}>{details}</button>
         })}
-      </> : <label className="co-custom">希望数量（{product.unit}）
-        <input inputMode="numeric" type="text" value={custom} maxLength={16}
-          aria-invalid={!!custom && quantity == null} onChange={e => {
-            const text = e.target.value
-            setCustom(text)
-            select(/^\d+$/.test(text) && validQuantity(Number(text)) ? Number(text) : null)
-          }} />
-        {!!custom && quantity == null && <small role="alert">1以上の整数を入力してください。</small>}
-      </label>}
+      </>}
       {!!rows.length && <button type="button" className="co-link" onClick={() => {
         setCustom(custom === null ? '' : null)
         select(null)
