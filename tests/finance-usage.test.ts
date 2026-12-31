@@ -113,7 +113,7 @@ test('全拠点の使用量で入荷予定を更新し、遅延が続いても�
   try{
     await db.exec(await readFile('tests/fixtures/finance-exercise.sql','utf8'))
     let current:typeof plan=declaredPlan
-    const record=(projection:ReturnType<typeof forecastReplenishment>,acknowledge=false)=>
+    const record=(projection:Parameters<typeof recordSuggestion>[2],acknowledge=false)=>
       recordSuggestion(db,buyer,projection,acknowledge,()=>({offer:cupOffer,balance,plan:current,authority:permit,nowMs:now}))
     const forecast=(revision:number,eta:string)=>{
       current={...declaredPlan,revision,arrivals:[{...arrival,eta}]}
@@ -179,7 +179,7 @@ test('利用停止は既に計算した次の版、原本の差替え、古い�
     const renewed={...permit,consentRevision:2,record:{...declaration,consentRevision:2,revision:3}}
     assert.equal((await save(prepare(8,renewed))).opened,true)
     await assert.rejects(withdrawEstimate(db,buyer,{...declaredPlan,revision:9},stopped),/利用停止/)
-    await withdrawEstimate(db,buyer,{...declaredPlan,revision:8},{...renewed,record:null})
+    await withdrawEstimate(db,buyer,{...declaredPlan,revision:8},{...renewed,record:null,evidenceRevision:4})
     await assert.rejects(save(prepare(9,renewed)),/利用停止/)
     const sharedAgain={...renewed,record:{...renewed.record,revision:5}}
     assert.equal((await save(prepare(10,sharedAgain))).opened,true)
@@ -189,5 +189,61 @@ test('利用停止は既に計算した次の版、原本の差替え、古い�
     await withdrawEstimate(db,buyer,{...declaredPlan,revision:9},{...renewed,active:false,record:null})
     assert.deepEqual((await db.query('select projection,blocked_through from finance_exercise.suggestion')).rows,
       [{projection:null,blocked_through:10}])
+  }finally{await db.close()}
+})
+
+test('販売実績でも許諾を読み直し、担当外の確認と取消後の旧提案へのアクセスを拒否する',async()=>{
+  const db=new PGlite()
+  try{
+    await db.exec(await readFile('tests/fixtures/finance-exercise.sql','utf8'))
+    const grant=sampleAuthority(observed,observed)
+    const proposal=estimateUsage(buyer,cupOffer,balance,plan,observed,grant,now)
+    assert.equal(proposal.state,'forecast')
+    const read=()=>({offer:cupOffer,balance,plan,authority:grant,nowMs:now})
+    const value=proposal.projection
+    await assert.rejects(recordSuggestion(db,buyer,value),/原本/)
+    await recordSuggestion(db,buyer,value,false,read)
+    await assert.rejects(recordSuggestion(db,{...buyer,actorId:'another'},value,true,read),/原本/)
+    await assert.rejects(recordSuggestion(db,buyer,value,true,()=>({...read(),nowMs:grant.untilMs})),/原本/)
+    assert.equal((await recordSuggestion(db,buyer,value,true,read)).acknowledged,true)
+    const stop={...grant,active:false,record:null}
+    await assert.rejects(withdrawEstimate(db,{...buyer,actorId:'another'},plan,stop),/利用停止/)
+    await withdrawEstimate(db,buyer,plan,stop)
+    await assert.rejects(recordSuggestion(db,buyer,value,true,read),/利用停止/)
+    await assert.rejects(recordSuggestion(db,buyer,{...value,revision:2},false,read),/利用停止/)
+    const row=(await db.query<{projection:unknown;acknowledged_by:unknown;withdrawn_origin:unknown}>(
+      'select projection,acknowledged_by,withdrawn_origin from finance_exercise.suggestion')).rows[0]
+    assert.deepEqual(row,{projection:null,acknowledged_by:null,withdrawn_origin:{
+      evidenceId:observed.evidenceId,revision:observed.revision,consentId:grant.consentId,
+      consentRevision:grant.consentRevision,source:'pos',grantStopped:true}})
+  }finally{await db.close()}
+})
+
+test('取消イベントの版で未保存の旧申告を遮断し、新たな共有後は古い取消を受け付けない',async()=>{
+  const db=new PGlite()
+  try{
+    await db.exec(await readFile('tests/fixtures/finance-exercise.sql','utf8'))
+    const prepare=(revision:number,planVersion:number)=>{
+      const record={...declaration,quantity:300+revision,revision}
+      const current={...declaredPlan,revision:planVersion}
+      const authority=sampleAuthority(record)
+      const result=estimateUsage(buyer,cupOffer,balance,current,record,authority,now)
+      assert.equal(result.state,'forecast')
+      return ()=>recordSuggestion(db,buyer,result.projection,false,
+        ()=>({offer:cupOffer,balance,plan:current,authority,nowMs:now}))
+    }
+    const first=prepare(1,5),queued=prepare(2,6),fresh=prepare(4,7)
+    await first()
+    const stop={...permit,record:null,evidenceRevision:3}
+    await withdrawEstimate(db,buyer,declaredPlan,stop)
+    await withdrawEstimate(db,buyer,declaredPlan,stop)
+    await assert.rejects(queued(),/利用停止/)
+    assert.deepEqual((await db.query('select projection,blocked_through from finance_exercise.suggestion')).rows,
+      [{projection:null,blocked_through:5}])
+    assert.equal((await fresh()).opened,true)
+    await assert.rejects(withdrawEstimate(db,buyer,{...declaredPlan,revision:9},stop),/履歴/)
+    assert.equal((await fresh()).opened,false)
+    await withdrawEstimate(db,buyer,{...declaredPlan,revision:7},{...permit,record:null})
+    await assert.rejects(prepare(5,8)(),/利用停止/)
   }finally{await db.close()}
 })

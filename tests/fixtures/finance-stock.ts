@@ -8,10 +8,11 @@ import { estimateUsage, type UsageAuthority } from '../../src/lib/finance/usage'
 import type { Balance, Forecast, forecastReplenishment } from '../../src/lib/finance/warehouse'
 import { buyer, order100, sales } from './standard-cup'
 
-type Proposal = ReturnType<typeof forecastReplenishment>
+type UsageProjection=Extract<ReturnType<typeof estimateUsage>,{state:'forecast'}>['projection']
+type Proposal=ReturnType<typeof forecastReplenishment>|UsageProjection
 
 type ReadEstimate=()=>{offer:CatalogOffer;balance:Balance;plan:Forecast;authority:UsageAuthority|null;nowMs:number}
-type Stopped={consentId:string;consentRevision:number;evidenceId:string;revision:number;grantStopped:boolean}
+type Stopped={source?:UsageProjection['origin']['source'];consentId:string;consentRevision:number;evidenceId:string;revision:number;grantStopped:boolean}
 type Entry={location_id:string;projection:Proposal|null;acknowledged_by:string|null;blocked_through:number;withdrawn_origin:Stopped|null}
 
 async function lockSuggestion(tx:Transaction,plan:Forecast|Proposal){
@@ -42,7 +43,8 @@ export async function recordSuggestion(db:PGlite,actor:ClientScope,projection:Pr
       '補充提案の最新版を照合してください')
     check(!acknowledge || (same && projection.action==='propose'),'最新の提案を読み直してください')
     const origin=projection.origin,stop=entry.withdrawn_origin
-    if(stop)check(origin && origin.consentId===stop.consentId && origin.evidenceId===stop.evidenceId &&
+    if(stop)check(origin && (!stop.source||origin.source===stop.source) &&
+      origin.consentId===stop.consentId && origin.evidenceId===stop.evidenceId &&
       origin.revision>stop.revision && origin.consentRevision>=stop.consentRevision+(stop.grantStopped?1:0),
     '利用停止後の申告と許諾を確認してください')
     if(old?.origin)check(origin && origin.consentId===old.origin.consentId &&
@@ -68,7 +70,10 @@ export async function recordSuggestion(db:PGlite,actor:ClientScope,projection:Pr
 
 // A withdrawal removes the cached estimate, preserving the version boundary
 // so that a delayed calculation cannot bring back the withdrawn numbers.
-export async function withdrawEstimate(db:PGlite,actor:ClientScope,plan:Forecast,current:UsageAuthority) {
+// evidenceRevision is the event number read from the declaration history
+// (Commerce expected.revision), not the last cached suggestion number.
+export async function withdrawEstimate(db:PGlite,actor:ClientScope,plan:Forecast,
+  current:UsageAuthority & {evidenceRevision?:number}) {
   check(actor.role==='client' && id(actor.actorId) && actor.actorId===current.actorId &&
     actor.clientId===current.clientId && actor.clientId===plan.clientId && current.purpose==='replenishment' &&
     current.itemId===plan.itemId && current.locationId===plan.locationId && current.consentId===plan.consentId &&
@@ -77,27 +82,53 @@ export async function withdrawEstimate(db:PGlite,actor:ClientScope,plan:Forecast
     (current.active===false || current.record===null),'現在の利用停止を照合してください')
   check(id(current.consentId) && id(current.evidenceId) && amount(current.consentRevision,1),
     '現在の利用停止を照合してください')
-  const {consentId,evidenceId,consentRevision}=current
-  const active=current.active
+  const {consentId,evidenceId,consentRevision,evidenceRevision,active,scope,actorId}=current
+  check(evidenceRevision===undefined || amount(evidenceRevision,1),'利用停止の申告履歴を確認してください')
   plan=structuredClone(plan)
   await db.transaction(async tx=>{
     const {key,entry}=await lockSuggestion(tx,plan)
     const previous=entry.projection?.origin??entry.withdrawn_origin
-    // A hard grant stop supersedes even a newer ETA computed with that grant.
-    const through=active?plan.revision:Math.max(plan.revision,entry.blocked_through,entry.projection?.revision??0)
+    const legacy=entry.projection?.origin===null
+    if(legacy){
+      // Older direct POS proposals have no source reference. A matching locked
+      // planning copy is required before this withdrawal can be attributed.
+      const owner=await tx.query(`select 1 from finance_exercise.repeat_source
+        where client_id=$1 and item_id=$2 and snapshot#>>'{plan,locationId}'=$3
+          and snapshot#>>'{plan,consentId}'=$4 and snapshot#>>'{permission,actorId}'=$5 for update`,
+      [...key,consentId,actorId])
+      check(scope==='stock-item' && owner.rows.length===1,'旧提案の利用停止と担当を照合してください')
+    }
+    if(previous?.source)check(scope===(previous.source==='declared-estimate'?'all-sites':'stock-item'),
+      '利用停止の対象範囲を確認してください')
+    // A revocation or a newer withdrawal event supersedes even a later ETA
+    // calculated before the stop. Reject stale events after a fresh share.
+    if(active && evidenceRevision!==undefined && previous)
+      check(entry.projection?evidenceRevision>previous.revision:evidenceRevision>=previous.revision,
+        '利用停止の申告履歴を確認してください')
+    const through=active && evidenceRevision===undefined?plan.revision:
+      Math.max(plan.revision,entry.blocked_through,entry.projection?.revision??0)
     check(entry.location_id===plan.locationId && entry.blocked_through<=through &&
-      (!entry.projection || (entry.projection.origin && entry.projection.revision<=through)),
+      (!entry.projection || entry.projection.revision<=through),
     '利用停止と最新の提案を照合してください')
     check(!previous || (previous.consentId===consentId && previous.evidenceId===evidenceId &&
       previous.consentRevision<=consentRevision),'現在の利用停止を照合してください')
     // A revoked permission requires a fresh permission too. A withdrawn
     // declaration alone can be replaced by a new, independently read statement.
-    const stop:Stopped={consentId,evidenceId,consentRevision,revision:previous?.revision??0,
-      grantStopped:!active || !previous || (entry.withdrawn_origin?.grantStopped===true &&
+    // Without a withdrawal event number, require a fresh permission. A
+    // delayed declaration may predate the withdrawal but postdate the cache.
+    const stop:Stopped={consentId,evidenceId,consentRevision,source:legacy?'pos':previous?.source,
+      revision:Math.max(previous?.revision??0,evidenceRevision??0),
+      grantStopped:!active || evidenceRevision===undefined || (entry.withdrawn_origin?.grantStopped===true &&
         entry.withdrawn_origin.consentRevision===consentRevision)}
     await tx.query('update finance_exercise.suggestion set projection=null,acknowledged_by=null,'+
       'blocked_through=$4,withdrawn_origin=$5::jsonb where client_id=$1 and item_id=$2 and location_id=$3',
     [...key,through,JSON.stringify(stop)])
+    // Invalidate only this grant's derived planning copy. Leave the order,
+    // warehouse movements, approved decision and draft untouched.
+    await tx.query(`update finance_exercise.repeat_source
+      set snapshot=jsonb_set(jsonb_set(snapshot,'{plan,history}','[]'),'{plan,consentActive}','false')
+      where client_id=$1 and item_id=$2 and snapshot#>>'{plan,locationId}'=$3
+        and snapshot#>>'{plan,consentId}'=$4`,[...key,consentId])
   })
 }
 

@@ -9,7 +9,9 @@ import { forecastReplenishment } from '../src/lib/finance/warehouse'
 import { type DraftDecision, type ReorderSource } from '../src/lib/finance/reorder'
 import { arrival, balance, plan } from './fixtures/finance-warehouse'
 import { buyer, cupOffer, exerciseNow, order100, paperCup, priceBook, sales } from './fixtures/standard-cup'
-import { recordSuggestion } from './fixtures/finance-stock'
+import { recordSuggestion, withdrawEstimate } from './fixtures/finance-stock'
+import { observed, sampleAuthority } from './fixtures/finance-usage'
+import { estimateUsage } from '../src/lib/finance/usage'
 import { openReorder, readReorder, storeReorder } from './fixtures/finance-reorder'
 
 const {itemId}=plan
@@ -156,4 +158,77 @@ test('顧客の明示承認から同時に1下書き。応答消失後の再起�
     await assert.rejects(storeReorder(db,buyer,itemId,{...confirm,requestId:otherId,reviewKey:fresh.reviewKey},clock),/下書き/)
     assert.equal(await count(db),1)
   }finally{await db.close();await rm(dir,{recursive:true,force:true})}
+})
+
+test('同意撤回時に補充用の消費履歴だけを消し、再同意しても旧下書きへのアクセスは戻らない',async()=>{
+  const db=new PGlite()
+  try{
+    const {confirm}=await setup(db)
+    const retrieve=()=>readReorder(db,buyer,itemId,requestId,clock)
+    const drafts=async()=>(await db.query('select * from finance_exercise.repeat_draft')).rows
+    await storeReorder(db,buyer,itemId,confirm,clock)
+    const original=await drafts()
+    assert.equal(original.length,1)
+    assert.equal((await retrieve()).state,'draft')
+    const publish=async(revision:number,consentRevision:number)=>{
+      const record={...observed,revision,consentRevision}
+      const authority={...sampleAuthority(record,record),consentRevision}
+      const current={...plan,revision}
+      const result=estimateUsage(buyer,cupOffer,balance,current,record,authority,clock())
+      assert.equal(result.state,'forecast')
+      await recordSuggestion(db,buyer,result.projection,false,
+        ()=>({offer:cupOffer,balance,plan:current,authority,nowMs:clock()}))
+      return authority
+    }
+    const authority=await publish(2,1)
+    await withdrawEstimate(db,buyer,{...plan,revision:2},{...authority,active:false,record:null,evidenceRevision:3})
+    await assert.rejects(retrieve(),/提案の正本/)
+    const copy=(await db.query<{snapshot:ReorderSource}>('select snapshot from finance_exercise.repeat_source')).rows[0]
+    assert.deepEqual(copy.snapshot,{...source,plan:{...plan,history:[],consentActive:false}})
+    await publish(4,2)
+    await assert.rejects(retrieve(),/許諾/)
+    await setSource(db,{...source,plan:{...plan,revision:4}})
+    await assert.rejects(retrieve(),/利用停止前/)
+    await assert.rejects(readReorder(db,{...buyer,actorId:'another'},itemId,requestId,clock),/担当/)
+    assert.deepEqual(await drafts(),original)
+  }finally{await db.close()}
+})
+
+test('現行の販売記録からは明示承認で下書き1件。許諾を再読できない場合は表示・保存・履歴参照を拒否',async()=>{
+  const db=new PGlite()
+  try{
+    await db.exec(await readFile('tests/fixtures/finance-exercise.sql','utf8'))
+    const grant=sampleAuthority(observed,observed)
+    const projected=estimateUsage(buyer,cupOffer,balance,plan,observed,grant,clock())
+    assert.equal(projected.state,'forecast')
+    await recordSuggestion(db,buyer,projected.projection,false,
+      ()=>({offer:cupOffer,balance,plan,authority:grant,nowMs:clock()}))
+    await setSource(db,source)
+    const allowed=()=>grant
+    const stopped=()=>({...grant,active:false,record:null})
+    await assert.rejects(openReorder(db,buyer,itemId,clock),/許諾/)
+    const review=await openReorder(db,buyer,itemId,clock,allowed)
+    const confirm:DraftDecision={kind:'approve-draft',requestId,reviewKey:review.reviewKey}
+    await assert.rejects(storeReorder(db,buyer,itemId,confirm,clock,stopped),/許諾/)
+    assert.equal(await count(db),0)
+    assert.equal((await storeReorder(db,buyer,itemId,confirm,clock,allowed)).state,'new')
+    assert.equal((await readReorder(db,buyer,itemId,requestId,clock,allowed)).state,'draft')
+    await assert.rejects(readReorder(db,buyer,itemId,requestId,clock,stopped),/許諾/)
+    await assert.rejects(readReorder(db,buyer,itemId,requestId,clock,()=>null),/許諾/)
+    assert.equal(await count(db),1)
+  }finally{await db.close()}
+})
+
+test('旧提案は元の担当と許諾の一致を確認し、撤回で承認待ちの下書きを止める',async()=>{
+  const db=new PGlite()
+  try{
+    const {confirm}=await setup(db)
+    const stopped={...sampleAuthority(null,observed),active:false}
+    await assert.rejects(withdrawEstimate(db,{...buyer,actorId:'foreign'},plan,
+      {...stopped,actorId:'foreign'}),/旧提案/)
+    await withdrawEstimate(db,buyer,plan,stopped)
+    await assert.rejects(storeReorder(db,buyer,itemId,confirm,clock),/正本/)
+    await assert.rejects(recordSuggestion(db,buyer,{...projection,revision:4}),/利用停止/)
+    assert.equal(await count(db),0)
+  }finally{await db.close()}
 })

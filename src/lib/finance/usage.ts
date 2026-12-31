@@ -61,13 +61,16 @@ export function estimateUsage(buyer:ClientScope,offer:CatalogOffer,balance:Balan
   if(!id(signal.evidenceId) || a.evidenceId!==signal.evidenceId || !amount(signal.revision,1) ||
     !a.record || !exactFields(a.record) || stableSnapshot(a.record)!==stableSnapshot(signal))
     return unknownUsage('使用量の根拠と最新版が一致しません。')
-  const ready=(projection:ReturnType<typeof forecastReplenishment>,confidence:'observed'|'reported'|'proxy')=>{
-    const {stockoutOn,reorderBy,quantity,action}=projection
-    return {state:'forecast',source:signal.source,confidence,evidenceId:signal.evidenceId,revision:signal.revision,
-      projection,stockoutOn,reorderBy,quantity,action} as const
-  }
   const {consentId,consentRevision,evidenceId,revision}=signal
   const version={consentId,consentRevision,evidenceId,revision}
+  const ready=(projection:ReturnType<typeof forecastReplenishment>,confidence:'observed'|'reported'|'proxy')=>{
+    const {stockoutOn,reorderBy,quantity,action}=projection
+    // POS and estimated signals share the same withdrawal boundary. The
+    // reference permits revalidation without copying the records or actor ID.
+    const origin=projection.origin??{...version,source:signal.source}
+    return {state:'forecast',source:signal.source,confidence,evidenceId:signal.evidenceId,revision:signal.revision,
+      projection:{...projection,origin},stockoutOn,reorderBy,quantity,action} as const
+  }
   if(signal.source==='declared-estimate'){
     const {quantity,scale,period}=signal
     if(signal.scope!=='all-sites' || a.allSitesPool!==true || plan.history.length ||
