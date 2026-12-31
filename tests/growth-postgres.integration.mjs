@@ -361,6 +361,60 @@ async function salesWithdrawal(project){
   }finally{await reopened.close()}
 }
 
+// The verdict can be committed while the UI still awaits the response.
+// Stop the same contact on an independent backend in that interval. Retain
+// the verdict as evidence but never return it as the current permission.
+async function stoppedBeforeAcknowledgement(project){
+  step='sales review in flight'
+  const first=session(project),second=session(project)
+  const job=db=>isolatedJob(db,record,model,policy,'sales')
+  const stopped=/結果不明・停止中または異なる受付/
+  const before=calls
+  let draft,verdict,firstPid,secondPid
+  try{
+    firstPid=Number(await first.sql(bootstrap))
+    secondPid=Number(await second.sql(bootstrap))
+    assert.ok([firstPid,secondPid].every(n=>Number.isSafeInteger(n)&&n>0)&&firstPid!==secondPid)
+    const left=exerciseConnection(first.sql),right=exerciseConnection(second.sql)
+    await setupArchive(left,policy)
+    await claimDraft(left,started)
+    const {flow,source}=job(left)
+    draft=await flow.prepare(started,sales)
+    const observer=job(right)
+    const {archive}=source
+    const assess=archive.assess
+    let responses=0
+    archive.assess=async(binding,value)=>{
+      assert.equal(++responses,1)
+      await assess(binding,value)
+      step='committed verdict before acknowledgement'
+      verdict=value
+      await checkSaved(right,draft,verdict,0)
+      observer.source.growth=async()=> 'stopped'
+      await assert.rejects(observer.flow.prepare(started,sales),/連絡を保留/)
+      await checkSaved(right,draft,verdict,1)
+      step='acknowledgement after committed withdrawal'
+    }
+    await assert.rejects(flow.review(reviewer,started.eventId,accepted),stopped)
+    assert.equal(responses,1)
+    assert.deepEqual(flow.reviews,[])
+    await assert.rejects(flow.handoff(sales,started.eventId))
+    await checkSaved(left,draft,verdict,1)
+  }finally{await Promise.all([first.close(),second.close()])}
+  step='review still withheld after reconnect'
+  const reopened=session(project)
+  try{
+    const pid=Number(await reopened.sql(bootstrap))
+    assert.ok(Number.isSafeInteger(pid)&&pid>0&&pid!==firstPid&&pid!==secondPid)
+    const db=exerciseConnection(reopened.sql)
+    await assert.rejects(job(db).flow.prepare(started,sales),stopped)
+    await checkSaved(db,draft,verdict,1)
+    assert.equal(await reopened.sql("select count(*) from bao_jobs.work where kind<>'draft'"),'0')
+    assert.equal(calls,before+1)
+  }finally{await reopened.close()}
+}
+
 await isolated(marketing)
 await isolated(salesWithdrawal)
-console.log('PASS isolated growth: marketing 4 verified waits, sales 1 withdrawal wait. Each used 2 backends, 1 reviewed draft, 2/5 units. Marketing resumed with one review on the next JST day. Synthetic budget changed during reply: held, 0 no proposal, 600 rechecked 300. Licence expiry and sales stop each persisted one withdrawal. Both sandboxes removed.')
+await isolated(stoppedBeforeAcknowledgement)
+console.log('PASS isolated growth: marketing 4 verified waits, sales 1 withdrawal wait. Each used 2 backends, 1 reviewed draft, 2/5 units. Marketing resumed with one review on the next JST day. Synthetic budget changed during reply: held, 0 no proposal, 600 rechecked 300. Licence expiry and sales stop each persisted one withdrawal. Sales stop after committed review and before acknowledgement preserved the verdict, blocked current use and replay. All three sandboxes removed.')

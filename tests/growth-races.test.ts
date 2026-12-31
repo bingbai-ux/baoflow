@@ -86,6 +86,100 @@ function sharedReview(use:'sales'|'marketing'){
   return {owner,other,flow:session(owner),observer:session(other),archive,state}
 }
 
+const incomplete={...accepted,decision:'hold' as const,note:'価格の原本を営業担当に確認します。',
+  checks:{...accepted.checks,terms:false},scores:{...accepted.scores,clarity:null}}
+
+test('営業 | 未確認のまま理由を残す保留も、同じ受付の独立した審査担当だけが一度行える',async()=>{
+  const {owner,flow,archive}=sharedReview('sales')
+  await flow.prepare(event,sales)
+  for(const actor of [sales,{...reviewer,actorId:id(711)}])
+    await assert.rejects(flow.review(actor,key,incomplete),/担当/)
+  await assert.rejects(flow.review(reviewer,id(812),incomplete),/審査できる版/)
+  await assert.rejects(flow.review(reviewer,key,{...incomplete,note:'  '}),/判断理由/)
+  assert.equal(flow.reviews.length,0)
+  const entered=Promise.withResolvers<void>(),resume=Promise.withResolvers<void>()
+  const assess=archive.assess
+  archive.assess=async(binding,review)=>{
+    entered.resolve()
+    await resume.promise
+    await assess(binding,review)
+  }
+  const pending=flow.review(reviewer,key,incomplete)
+  await entered.promise
+  try{await assert.rejects(flow.review(reviewer,key,accepted),/審査済み/)}
+  finally{resume.resolve()}
+  const held=await pending
+  assert.deepEqual([held.decision,held.note,held.scores.clarity,held.checks.terms],['hold',incomplete.note,null,false])
+  assert.deepEqual(flow.reviews,[held])
+  assert.equal(owner.decision,'allowed')
+  await assert.rejects(flow.handoff(sales,key),/独立審査/)
+})
+
+test('営業 | 停止・別の審査記録・権限変更を含む遅い保留の応答を確定扱いしない',async()=>{
+  for(const mode of ['連絡停止','審査担当交替','記録違い','保存先停止','許諾再取得']){
+    const {flow,owner,archive,state}=sharedReview('sales')
+    await flow.prepare(event,sales)
+    const assess=archive.assess
+    archive.assess=async(binding,result)=>{
+      await assess(binding,mode==='記録違い'?{...result,requestId:id(713)}:result)
+      if(mode==='連絡停止')owner.decision='stopped'
+      if(mode==='審査担当交替')owner.record={...owner.record,reviewerId:id(714)}
+      if(mode==='保存先停止')state.withdrawn=true
+    }
+    if(mode==='許諾再取得'){
+      const read=archive.read
+      archive.read=async binding=>{
+        const saved=await read(binding)
+        if(saved?.assessment)owner.record={...owner.record,authorizationRevision:3}
+        return saved
+      }
+    }
+    await assert.rejects(flow.review(reviewer,key,incomplete),/担当|保留|停止|照合/,mode)
+    assert.equal(flow.reviews.length,0,mode)
+    await assert.rejects(flow.handoff(sales,key),/独立審査/)
+  }
+})
+
+for(const mode of ['受付なし','試行交替','確認中に連絡停止']){
+  test('営業 | 審査保存後の受付再照合で履歴への反映を止める '+mode,async()=>{
+    const {flow,owner,archive}=sharedReview('sales')
+    await flow.prepare(event,sales)
+    let saved=false,lookups=0
+    const assess=archive.assess,lookup=owner.lookup.bind(owner)
+    archive.assess=async(binding,review)=>{
+      await assess(binding,review)
+      saved=true
+    }
+    owner.lookup=async job=>{
+      const active=await lookup(job)
+      if(!saved)return active
+      lookups++
+      assert.ok(active)
+      if(mode==='受付なし')return null
+      if(mode==='試行交替')return {...active,attempts:active.attempts+1}
+      owner.decision='stopped'
+      return active
+    }
+    await assert.rejects(flow.review(reviewer,key,accepted),/受付|保留|停止/)
+    assert.equal(lookups,1)
+    assert.equal(flow.reviews.length,0)
+    await assert.rejects(flow.handoff(sales,key),/独立審査/)
+  })
+}
+
+test('営業 | 記録時の時計で許諾が失効すれば、保留でもその受付へ審査を書き込まない',async()=>{
+  const {flow,source}=exercise()
+  await flow.prepare(event,sales)
+  source.complete()
+  const expiry=Date.parse(source.record.guide.validUntil)
+  let reads=0
+  source.now=()=>++reads===5?expiry:expiry-1
+  await assert.rejects(flow.review(reviewer,key,incomplete),/保留/)
+  assert.equal(reads,5)
+  await assert.rejects(flow.review(reviewer,key,incomplete),/保留/)
+  assert.equal(flow.reviews.length,0)
+})
+
 test('営業 | 受付を読み終えた後の顧客照合中に別担当が取消を記録したら引き渡さない',async()=>{
   const {owner,other,flow,observer,state}=sharedReview('sales')
   await approve(flow,owner)

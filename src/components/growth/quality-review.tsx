@@ -22,7 +22,8 @@ export function QualityReview({onReview,busy,canRevise,marketing,notice,permitte
   const [scored,setScored]=useState(0)
   const [reason,setReason]=useState(false)
   const ready=count===conditions.length
-  const complete=permitted&&ready&&scored===axes.length&&reason
+  const locked=busy||permitted!==true
+  const complete=!locked&&ready&&scored===axes.length&&reason
   function countScores(form:HTMLFormElement){
     setScored(Array.from(form.querySelectorAll('select')).filter(item=>item.value).length)
   }
@@ -37,7 +38,7 @@ export function QualityReview({onReview,busy,canRevise,marketing,notice,permitte
   },[count])
   function keyDown(e:KeyboardEvent<HTMLFormElement>){
     const field=e.target
-    if(e.nativeEvent.isComposing||e.altKey||e.ctrlKey||e.metaKey||e.shiftKey||busy)return
+    if(e.nativeEvent.isComposing||e.altKey||e.ctrlKey||e.metaKey||e.shiftKey||locked)return
     if(field instanceof HTMLInputElement&&field.type==='checkbox'&&e.key===' '){
       if(e.repeat)e.preventDefault()
       else advance.current=field.checked?null:field
@@ -59,7 +60,8 @@ export function QualityReview({onReview,busy,canRevise,marketing,notice,permitte
   function submit(e:FormEvent<HTMLFormElement>) {
     e.preventDefault()
     const action=(e.nativeEvent as SubmitEvent).submitter?.getAttribute('value')
-    if(busy)return
+    // Holding an incomplete review still records a decision on the receipt.
+    if(locked || (action==='revise'&&!canRevise))return
     if(action!=='hold'&&action!=='revise'&&action!=='recommend'){
       setProblem('審査結果を選んでください。')
       return
@@ -74,7 +76,7 @@ export function QualityReview({onReview,busy,canRevise,marketing,notice,permitte
       e.currentTarget.querySelector('textarea')?.focus()
       return
     }
-    if (!hold && (!permitted || !Object.values(checks).every(Boolean) || !Object.values(scores).every(n=>n!==null && n>=1 && n<=5))){
+    if (!hold && (!Object.values(checks).every(Boolean) || !Object.values(scores).every(n=>n!==null && n>=1 && n<=5))){
       setProblem('未確認の項目があります。すべての項目を確認するか、保留してください。')
       return
     }
@@ -83,7 +85,7 @@ export function QualityReview({onReview,busy,canRevise,marketing,notice,permitte
   }
   return <form ref={form} className="proposal-review" onSubmit={submit} onKeyDown={keyDown} onKeyUp={keyUp}
     onBlur={()=>{advance.current=null}}>
-    <fieldset onChange={e=>{
+    <fieldset disabled={locked} onChange={e=>{
       setCount(e.currentTarget.querySelectorAll('input:checked').length)
       setScored(0)
     }}>
@@ -97,7 +99,7 @@ export function QualityReview({onReview,busy,canRevise,marketing,notice,permitte
         <input name={name} type="checkbox" required />{label}
       </label>)}
     </fieldset>
-    <fieldset key={ready?1:0} className="proposal-axes" hidden={!ready} disabled={!ready}><legend>品質の評価 <small>1 低い 〜 5 高い</small></legend>
+    <fieldset key={ready?1:0} className="proposal-axes" hidden={!ready} disabled={locked||!ready}><legend>品質の評価 <small>1 低い 〜 5 高い</small></legend>
       {axes.map(([key,name])=><label key={key}>{name}
         <select name={key} required defaultValue="" onChange={e=>countScores(e.currentTarget.form!)}>
           <option value="" disabled>未評価</option>
@@ -107,7 +109,7 @@ export function QualityReview({onReview,busy,canRevise,marketing,notice,permitte
     </fieldset>
     {!ready && <p className="proposal-help">5項目がそろうと品質の評価に進めます。</p>}
     <label>{team}への申し送り
-      <textarea required rows={2} maxLength={300} name="note" onChange={e=>{
+      <textarea disabled={locked} required rows={2} maxLength={300} name="note" onChange={e=>{
         setReason(!!e.currentTarget.value.trim())
         if(problem)setProblem('')
       }} placeholder="提案に残したい点や、次に確認すること"/>
@@ -116,9 +118,9 @@ export function QualityReview({onReview,busy,canRevise,marketing,notice,permitte
     {notice}
     {problem && <p role="alert">{problem}</p>}
     <div className="proposal-actions">
-      <button className="ux-primary" type="submit" value="recommend" disabled={busy||!complete}><Check size={17} aria-hidden/>確認結果を{team}に戻す</button>
-      {canRevise&&<button className="ux-secondary" type="submit" value="revise" disabled={busy||!complete}>修正を依頼</button>}
-      <button className="ux-secondary" type="submit" formNoValidate value="hold" disabled={busy}>保留する</button>
+      <button className="ux-primary" type="submit" value="recommend" disabled={!complete}><Check size={17} aria-hidden/>確認結果を{team}に戻す</button>
+      {canRevise&&<button className="ux-secondary" type="submit" value="revise" disabled={!complete}>修正を依頼</button>}
+      <button className="ux-secondary" type="submit" formNoValidate value="hold" disabled={locked}>保留する</button>
     </div>
   </form>
 }

@@ -52,6 +52,7 @@ function freezeReview(row:Assessment){
  * Both variants use the same engine and have no send, publish or pricing capability. */
 export class SalesFlow {
   #current?: Current
+  #reviewing?: Current
   readonly #withdrawn=new Set<string>()
   readonly #history:Assessment[]=[]
   readonly #archive:GrowthArchive|null
@@ -115,9 +116,9 @@ export class SalesFlow {
     return fresh.record.guide.validUntil
   }
 
-  #match(current:Current,stored:Saved|null){
+  #match(current:Current,stored:Saved|null,submitted?:Assessment){
     const {job}=current.binding
-    const latest=this.#history.find(r=>r.requestId===job.request_id)
+    const latest=submitted??this.#history.find(r=>r.requestId===job.request_id)
     const prior=this.#history.find(r=>r.requestId!==job.request_id)
     if(stored?.assessment)requireReview(stored.assessment)
     if (!stored || stored.attempt!==current.attempt || stableRecord(stored.draft)!==stableRecord(current.draft) ||
@@ -140,12 +141,13 @@ export class SalesFlow {
     return at
   }
 
-  async #verify(current:Current,scope:StaffScope,review:boolean,replay=false,now?:()=>number) {
+  async #verify(current:Current,scope:StaffScope,review:boolean,
+    {replay,now,submitted}:{replay?:boolean;now?:()=>number;submitted?:Assessment}={}) {
     const authorization=this.#authorization()
     await this.#confirm(current.event,scope,current.binding.stamp,review,now)
     const {job}=current.binding
     checkDraft(await this.source.lookup(job),job,current.attempt,replay?this.source.now():undefined)
-    if(this.#archive)this.#match(current,await this.#archive.read(current.binding))
+    if(this.#archive)this.#match(current,await this.#archive.read(current.binding),submitted)
     // Queue and archive reads can overlap with a CRM opt-out, including at replay.
     const validUntil=await this.#confirm(current.event,scope,current.binding.stamp,review,now)
     if(this.#authorization()!==authorization){
@@ -205,7 +207,7 @@ export class SalesFlow {
       }
       return at
     }:undefined
-    const {authorization,validUntil}=await this.#verify(current,scope,false,false,now)
+    const {authorization,validUntil}=await this.#verify(current,scope,false,{now})
     if(boundary)throw boundary.reason
     const check=()=>{
       const at=this.#decisionTime()
@@ -258,7 +260,7 @@ export class SalesFlow {
       if (prior.binding.stamp!==stamp || prior.event.sourceId!==event.sourceId || prior.event.revision!==event.revision)
         throw Error('再照合する受付と内容が異なります')
       if(this.#history.at(-1)?.decision==='hold')throw Error('保留中の原稿は利用できません')
-      await this.#verify(prior,scope,false,true)
+      await this.#verify(prior,scope,false,{replay:true})
       return prior.draft
     }
     const binding:Binding={job,policy:this.engine.policy,stamp,assignment:this.assignment,reviewerId:r.reviewerId}
@@ -331,18 +333,34 @@ export class SalesFlow {
     const current=this.#current
     if (!current || current.draft.requestId!==requestId || this.engine.stopped)
       throw Error('審査できる版がありません')
-    await this.#verify(current,scope,true)
+    const {authorization,validUntil}=await this.#verify(current,scope,true)
     requireReview(review)
-    if (this.#history.some(row=>row.requestId===requestId) || this.#history.length>=2 || (this.#history.length===1 &&
+    if (this.#reviewing || this.#history.some(row=>row.requestId===requestId) || this.#history.length>=2 || (this.#history.length===1 &&
         (this.#history[0].decision!=='revise'||review.decision==='revise')))
       throw Error('審査済み、または修正上限です。担当者が引き取ってください')
-    const result=Object.freeze({requestId,checks:Object.freeze({...review.checks}),reviewerId:scope.actorId,at:this.#decisionTime(),decision:review.decision,
-      scores:Object.freeze({...review.scores}),note:review.note.trim()})
-    if(this.#archive){
-      await this.#archive.assess(current.binding,result)
-      await this.#confirm(current.event,scope,current.binding.stamp,true)
+    const check=()=>{
+      const at=this.#decisionTime()
+      if(this.#authorization()!==authorization || !withinRights(validUntil,at))throw new AuthorizationChanged()
+      if(this.engine.stopped || this.#current!==current || this.#withdrawn.has(requestId))
+        throw Error('審査を停止しました。担当と受付の現行版を確認してください')
+      return at
     }
-    this.#history.push(result)
-    return result
+    this.#reviewing=current
+    try{
+      const result=freezeReview({requestId,reviewerId:scope.actorId,at:check(),note:review.note.trim(),
+        decision:review.decision,checks:review.checks,scores:review.scores})
+      if(this.#archive){
+        await this.#archive.assess(current.binding,result)
+        // Check the same completed attempt and saved decision after the
+        // acknowledgement, with CRM permission on both sides of the reads.
+        await this.#verify(current,scope,true,{submitted:result})
+        check()
+      }
+      this.#history.push(result)
+      return result
+    }catch(error){
+      if(error instanceof AuthorizationChanged)await this.#withdraw(current.binding.job)
+      throw error
+    }finally{this.#reviewing=undefined}
   }
 }
