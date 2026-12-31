@@ -13,7 +13,7 @@ const scores={strategy:5,relevance:5,originality:5,clarity:5,action:5}
 // Both candidates use the same restricted templates. Intervene on the same
 // evidence in both variants. These tests do not estimate actual model quality.
 for(const issue of ['facts','rights','brand','terms','manufacturing'] as const){
-  test('固定3例・未使用4例 / '+issue+' の不備1件でも点数で相殺できない',()=>{
+  test('調整3例・既採点の検証4例 / '+issue+' の不備1件でも点数で相殺できない',()=>{
     const intervention={facts:'B1',rights:'B2',brand:'B3',terms:'B1',manufacturing:'B2'}[issue]
     const trial=blindComparison(spec,[...fixedExamples].reverse())
     const order:string[]=[]
