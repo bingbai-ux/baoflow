@@ -5,12 +5,13 @@ import { isQuantityUnit } from '../process/package-spec'
 import { reselect, reviewCart, sameBuyer, selectionKey, stableStamp, type CartEntry, type Payment, type Shop } from './checkout'
 
 // Synthetic handoff only. None of these types confers rights to execute an order.
+type FactoryAssignment = Readonly<{scope:ClientScope;dealId:string}>
 export type DraftContext = Readonly<{
   scope: ClientScope
   assignment: Readonly<{ actorId: string; clientId: string; dealId: string }>
   deal: Readonly<{ id: string; client_id: string; simple_status: string; archived_at: string | null }>
   choices: readonly Shop[]
-  readFactoryOffer?: (factoryReviewId: string, assigned: Readonly<{scope:ClientScope;dealId:string}>) => Promise<Shop['offer'] | null>
+  readFactoryOffer?: (factoryReviewId: string, assigned: FactoryAssignment) => Promise<Shop['offer'] | null>
 }>
 export type Confirmation = Readonly<{ payment: Payment; fingerprint: string }>
 export type DraftReceipt = Readonly<{ state: 'review'; requestId: string; dealId: string; fingerprint: string }>
@@ -107,7 +108,7 @@ async function prepareDraft(ctx: DraftContext, intent: CheckoutIntent, confirmat
 }
 
 type Prepared = Extract<Awaited<ReturnType<typeof prepareDraft>>, { state:'prepared' }>
-type SaveCheck = {tx:DraftTransaction; checkedAt:number}
+type SaveCheck = {tx:DraftTransaction; checkedAt:number; latest?:DraftContext}
 
 // The identifier always comes from the recipient's catalog. Neither the
 // browser nor the stored draft can declare a supplier check successful.
@@ -134,18 +135,24 @@ async function verifyFactory(ctx: DraftContext, {draft,summary,expected}: Prepar
   const final = reviewCart(root,summary.lines,draft.payment,latest.choices)
   if (final.state !== 'summary' || final.reason || final.stamp !== summary.stamp) return factoryQuote
   if (!save) return draft
+  save.latest = latest
+  return validAtSave(save,summary) ? draft : factoryQuote
+}
 
-  // A retained catalog can still carry yesterday's time. Read the recipient's
-  // clock after all awaited work and recheck every selected tier and financing.
+// A retained catalog can still carry yesterday's time. Keep the final check
+// synchronous, including the interval while the last promise was resolving.
+function validAtSave(save:SaveCheck,summary:Prepared['summary']) {
+  const latest = save.latest
+  if (!latest) return false
+  const root = latest.choices[0]
   let nowMs
-  try { nowMs = save.tx.factoryNow?.() } catch { return factoryQuote }
-  if (nowMs === undefined || !Number.isSafeInteger(nowMs) || nowMs < save.checkedAt || nowMs < root.nowMs)
-    return factoryQuote
+  try { nowMs = save.tx.factoryNow?.() } catch { return false }
+  if (!root || nowMs === undefined || !Number.isSafeInteger(nowMs) || nowMs < save.checkedAt || nowMs < root.nowMs)
+    return false
   save.checkedAt = nowMs
-  if (nowMs === root.nowMs) return draft
   const choices = latest.choices.map(shop => ({...shop,nowMs}))
-  const current = reviewCart(choices[0],summary.lines,draft.payment,choices)
-  return current.state === 'summary' && !current.reason && current.stamp === summary.stamp ? draft : factoryQuote
+  const current = reviewCart(choices[0],summary.lines,summary.payment,choices)
+  return current.state === 'summary' && !current.reason && current.stamp === summary.stamp
 }
 
 export async function checkDraft(ctx: DraftContext, intent: CheckoutIntent, confirmation: Confirmation) {
@@ -162,6 +169,7 @@ export type ReceiptRef = Pick<CheckedDraft, 'requestId' | 'dealId' | 'clientId' 
 export interface DraftTransaction {
   current(): Promise<DraftContext | null>
   factoryNow?: () => number // mandatory when saving linked prices, never supplied by the cart
+  factoryVersion?: (factoryReviewId:string, assigned:FactoryAssignment) => string | null
   byRequest(requestId: string): Promise<ReceiptRef | null>
   bySelection(dealId: string, key: string): Promise<ReceiptRef | null>
   save(draft: CheckedDraft): Promise<void>
@@ -170,6 +178,22 @@ type Transact = <T>(operation: (transaction: DraftTransaction) => Promise<T>) =>
 
 class DraftChanged extends Error {
   constructor(readonly block: DraftBlock) { super(block.reason) }
+}
+
+// Pin every selected original before the first asynchronous supplier lookup.
+// The adapter provides a synchronous generation for all private inputs, not
+// just the public quote ID. Compare again after the last await, including
+// changes to an earlier line while another one was being read.
+function factoryVersions(tx:DraftTransaction,{draft,expected}:Prepared) {
+  const versions:string[] = []
+  try {
+    for (const id of expected.keys()) {
+      const value = tx.factoryVersion?.(id,{scope:{role:'client',actorId:draft.actorId,clientId:draft.clientId},dealId:draft.dealId})
+      if (typeof value !== 'string' || !value.trim()) return null
+      versions.push(value)
+    }
+  } catch { return null }
+  return JSON.stringify(versions)
 }
 
 function receipt(draft: ReceiptRef): DraftReceipt {
@@ -190,6 +214,8 @@ export function draftReceiver(transact: Transact): DraftClient {
           prior.selectionKey !== next.selectionKey) return denied
       } else if (await tx.bySelection(next.dealId, next.selectionKey))
         return { state:'blocked', reason:'この内容は確認済みです。案件の控えを確認してください' }
+      const originals = factoryVersions(tx,prepared)
+      if (originals === null) return factoryQuote
       const save = {tx,checkedAt:context.choices[0].nowMs}
       const checked = await verifyFactory(context,prepared,save)
       if (checked.state !== 'checked') return checked
@@ -198,6 +224,8 @@ export function draftReceiver(transact: Transact): DraftClient {
         const current = await tx.current()
         const final = current ? await verifyFactory(current,prepared,save) : denied
         if (final.state !== 'checked') throw new DraftChanged(final)
+        if (factoryVersions(tx,prepared) !== originals || !validAtSave(save,prepared.summary))
+          throw new DraftChanged(factoryQuote)
       }
       return receipt(prior ?? checked)
     }).catch(error => {
