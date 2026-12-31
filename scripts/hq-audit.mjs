@@ -1,5 +1,6 @@
 // Run in a full HQ snapshot. Verify traceability and import boundaries, not production readiness.
 import assert from 'node:assert/strict'
+import {createHash} from 'node:crypto'
 import {execFileSync} from 'node:child_process'
 import {readFileSync} from 'node:fs'
 import {posix as path} from 'node:path'
@@ -9,20 +10,38 @@ const git=(...a)=>execFileSync('git',a,{encoding:'utf8'}).trim()
 const list=(...a)=>git(...a).split('\n').filter(Boolean)
 const files=new Set(list('ls-files'))
 const doc=readFileSync('docs/BAO_HQ_ACCEPTANCE.md','utf8')
-const ids=Object.entries({C:8,G:7,O:11,S:5,K:10}).flatMap(([prefix,count])=>
+const ids=Object.entries({B:7,C:8,G:7,O:11,S:5,K:10,D:9}).flatMap(([prefix,count])=>
   Array.from({length:count},(_,n)=>prefix+String(n+1).padStart(2,'0')))
-const index=doc.split('\n').filter(l=>/^\| [CGOSK]\d+ /.test(l)).map(s=>s.split('|').slice(1,-1).map(c=>c.trim()))
+const index=doc.split('\n').filter(l=>/^\| [A-Z]\d+ /.test(l)).map(s=>s.split('|').slice(1,-1).map(c=>c.trim()))
 assert.deepEqual(index.map(row=>row[0]),ids,'Missing or repeated requirement')
 for(const row of index){
-  assert.equal(row.length,6)
-  const [id,name,state,owners,link,condition]=row
-  assert(name&&state&&/^#\d+( #\d+)*$/.test(owners)&&condition.length>=10,id)
+  assert.equal(row.length,8)
+  const [id,name,state,owners,link,observed,next,condition]=row
+  assert(name&&state&&/^#\d+( #\d+)*$/.test(owners)&&observed.length>=10&&next.length>=5&&condition.length>=10,id)
   assert.match(link,/^`[\w./-]+`$/)
   assert(files.has(link.slice(1,-1)),'Missing evidence '+id+' '+link)
 }
+// The source pack stays with its owner. Optionally compare the original
+// register on stdin without printing, copying or uploading its contents.
+if(process.argv.length>2){
+  assert.deepEqual(process.argv.slice(2),['--ledger-stdin'])
+  const original=readFileSync(0)
+  const hash=createHash('sha256').update(original).digest('hex')
+  assert.equal(hash,'16a85b6f617e5b4915cd743362754caaf27a8be8fe82f532bc7c7e32f9abbfcf','Unexpected source ledger')
+  assert(doc.includes(hash))
+  const keys=Array.from(original.toString('utf8').matchAll(/^\| ([A-Z]\d{2}) \|/gm),m=>m[1])
+  assert.deepEqual(keys,ids,'Different source register')
+  console.log('Verified original ledger digest and order')
+}
+const stages=['既存','隔離実装','試作','設計','未着手','外部確認待ち']
+const features=index.filter(([id])=>!['B','D'].includes(id[0]))
+assert.equal(features.length,41)
+assert(features.every(row=>stages.includes(row[2])))
+const totals=stages.map(stage=>stage+' '+features.filter(row=>row[2]===stage).length)
+assert(doc.includes(totals.join('、')),'Counts by stage out of date')
 const screenshots=[...new Set(Array.from(doc.matchAll(/\]\((hq\/[\w-]+\.png)\)/g),m=>'docs/'+m[1]))]
 assert.deepEqual(screenshots.sort(),[...files].filter(f=>f.startsWith('docs/hq/')).sort())
-assert(screenshots.length>=10)
+assert.equal(screenshots.length,12)
 for(const file of screenshots){
   const data=readFileSync(file)
   assert(data.length>1000&&data.length<500000&&data.toString('hex',0,8)==='89504e470d0a1a0a',file)
