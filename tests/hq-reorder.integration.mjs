@@ -3,11 +3,19 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import test from 'node:test'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { PGlite } from '@electric-sql/pglite'
 import { chromium } from '@playwright/test'
 import { build } from 'esbuild'
 import preview from './previews/preview.ts'
 import standard from './fixtures/standard-cup.ts'
 import inventory from './fixtures/finance-warehouse.ts'
+import stock from './fixtures/finance-stock.ts'
+import usage from './fixtures/finance-usage.ts'
+import repeat from './fixtures/finance-reorder.ts'
+import finance from '../src/lib/finance/usage.ts'
 import commerce from './fixtures/commerce.ts'
 import cases from './fixtures/commerce-db.ts'
 import operations from '../src/lib/contracts/operations.ts'
@@ -123,6 +131,130 @@ test('neither a stale original order nor a changed authority can initiate the ch
   assert.equal((await drafts.checkDraft({...assigned,choices},approved.draft.intent,confirmation)).state,'checked')
   const foreign={...assigned,choices,assignment:{...assigned.assignment,actorId:randomUUID()}}
   assert.equal((await drafts.checkDraft(foreign,approved.draft.intent,confirmation)).state,'blocked')
+})
+
+// O11 → C01 → O01. Two disposable stores and two distinct decisions. This
+// sequential rehearsal is not a live adapter or an atomic cross-store write.
+test('reopen the stock draft and the new case separately without repeating either decision',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'bao-reorder-review-'))
+  const withStore=async(name,operation)=>{
+    const db=new PGlite(join(dir,name))
+    try{return await operation(db)}finally{await db.close()}
+  }
+  try{
+    const {source}=offerToCustomer()
+    const {observed,sampleAuthority}=usage
+    const grant=()=>sampleAuthority(observed,observed)
+    let at=now
+    const clock=()=>at
+    const requestId=randomUUID()
+    const receipt=(db,read=grant)=>repeat.readReorder(db,buyer,itemId,requestId,clock,read)
+    const original=structuredClone(source)
+    const {review,decision}=await withStore('stock',async db=>{
+      await db.exec(await readFile('tests/fixtures/finance-exercise.sql','utf8'))
+      const estimate=finance.estimateUsage(buyer,source.offer,balance,plan,observed,grant(),now)
+      assert.equal(estimate.state,'forecast')
+      assert.equal(estimate.confidence,'observed')
+      const current=()=>({offer:source.offer,balance,plan,authority:grant(),nowMs:now})
+      await stock.recordSuggestion(db,buyer,estimate.projection,false,current)
+      await db.query('insert into finance_exercise.repeat_source values ($1,$2,$3)',
+        [buyer.clientId,itemId,JSON.stringify(source)])
+      const review=await repeat.openReorder(db,buyer,itemId,clock,grant)
+      assert.deepEqual([review.quantity,review.grossJpy,review.line.design.revision],[100,2787,'D1'])
+      assert.deepEqual(review.sourceOrder,ref)
+      const decision={kind:'approve-draft',requestId,reviewKey:review.reviewKey}
+      await stock.recordSuggestion(db,buyer,estimate.projection,true,current)
+      assert.deepEqual(await receipt(db),{state:'review'})
+      // Discard the returned draft to simulate an interrupted reply.
+      assert.equal((await repeat.storeReorder(db,buyer,itemId,decision,clock,grant)).state,'new')
+      return {review,decision}
+    })
+    const draft=await withStore('stock',async db=>{
+      await assert.rejects(receipt(db,()=>null),/許諾/)
+      await assert.rejects(receipt(db,()=>({...grant(),active:false})),/許諾/)
+      const {state,...saved}=await receipt(db)
+      assert.equal(state,'draft')
+      // A historical receipt is not evidence of current approval terms.
+      assert.deepEqual(await repeat.openReorder(db,buyer,itemId,clock,grant),review)
+      assert.deepEqual(saved.intent,{clientId:buyer.clientId,dealId:null,requestId,lines:[review.line]})
+      return saved
+    })
+    assert.equal(draft.next,'sales-review')
+    const intent={...draft.intent,requestId:randomUUID()}
+    assert.notEqual(intent.requestId,requestId)
+    const confirmation=await customerReview({review,draft:{...draft,intent}})
+    const count=async db=>(await db.query('select count(*)::int n from exercise_review')).rows[0].n
+    await withStore('checkout',async db=>{
+      await cases.prepareCase(db)
+      const receiver=cases.caseReceiver(db)
+      assert.equal(await receiver.status(requestId),null)
+      assert.equal((await receiver.accept(intent,{...confirmation,fingerprint:review.reviewKey})).state,'quote')
+      const expired={...sampleShop,nowMs:Date.parse(priceBook.expiresAt)}
+      const wrongPack={...sampleShop,offer:{...sampleShop.offer,
+        packing:{...sampleShop.offer.packing,unitsPerCarton:200}}}
+      for(const shop of [expired,wrongPack,{...sampleShop,design:{...sampleShop.design,rights:'pending'}}]){
+        const changed=cases.caseReceiver(db,{catalog:()=>[shop]})
+        assert.equal((await changed.accept(intent,confirmation)).state,'quote')
+      }
+      const unassigned=cases.caseReceiver(db,{scope:{...buyer,actorId:randomUUID()}})
+      assert.equal((await unassigned.accept(intent,confirmation)).state,'blocked')
+      assert.equal(await count(db),0)
+      await assert.rejects(cases.caseReceiver(db,{failBeforeCommit:true}).accept(intent,confirmation),
+        /synthetic interruption/)
+      assert.equal(await receiver.status(intent.requestId),null)
+      assert.equal(await count(db),0)
+      // After a known rollback, reopen the stock record, resolve today's
+      // terms again and simulate a new choice. A lost reply alone is never
+      // permission to resubmit. Neither step measures a person's response.
+      const later=now+1000
+      const latest=await withStore('stock',async stockDb=>{
+        const fromStock=await repeat.readReorder(stockDb,buyer,itemId,requestId,()=>later,grant)
+        assert.deepEqual(fromStock,{state:'draft',...draft})
+        const reread=await repeat.openReorder(stockDb,buyer,itemId,()=>later,grant)
+        assert.deepEqual(reread,review)
+        return {draft:{next:fromStock.next,intent:{...fromStock.intent,requestId:intent.requestId}},review:reread}
+      })
+      const choices=sampleChoices.map(s=>({...s,nowMs:later}))
+      const reconfirmed=await customerReview(latest,choices)
+      assert.notEqual(reconfirmed,confirmation)
+      assert.deepEqual(reconfirmed,confirmation)
+      await cases.caseReceiver(db,{catalog:()=>choices}).accept(latest.draft.intent,reconfirmed)
+    })
+    await withStore('checkout',async db=>{
+      const receiver=cases.caseReceiver(db,{catalog:()=>sampleChoices.map(s=>({...s,nowMs:now+2000}))})
+      const expected={state:'review',requestId:intent.requestId,dealId:caseId,fingerprint:confirmation.fingerprint}
+      assert.deepEqual(await receiver.status(intent.requestId),expected)
+      assert.equal(await receiver.status(requestId),null)
+      const alternate=cases.caseReceiver(db,{scope:{...buyer,actorId:randomUUID()}})
+      assert.equal(await alternate.status(intent.requestId),null)
+      assert.deepEqual(await receiver.accept(intent,confirmation),expected)
+      assert.equal((await receiver.accept({...intent,requestId:randomUUID()},confirmation)).state,'blocked')
+      assert.equal(await count(db),1)
+      const {rows:[row]}=await db.query('select draft from exercise_review')
+      assert.deepEqual(row.draft.lines,draft.intent.lines)
+      assert.equal(row.draft.dealId,caseId)
+      assert.notEqual(row.draft.dealId,original.order.dealId)
+      assert.equal(row.draft.target,null)
+      assert.doesNotMatch(JSON.stringify(row.draft),/agreementId|reviewKey|approved_at|invoice|reservation/)
+    })
+    at=now+3000
+    await withStore('stock',async db=>{
+      const saved=await db.query('select snapshot,draft,decision,reviewed from finance_exercise.repeat_source '+
+        'join finance_exercise.repeat_draft using(client_id,item_id)')
+      assert.deepEqual(saved.rows,[{snapshot:original,draft,decision,reviewed:review}])
+      assert.deepEqual(await receipt(db),{state:'draft',...draft})
+      assert.deepEqual(await repeat.readReorder(db,buyer,itemId,intent.requestId,clock,grant),{state:'review'})
+      await stock.withdrawEstimate(db,buyer,plan,{...grant(),active:false})
+    })
+    // Even an old reader returning a formerly valid grant cannot revive it.
+    await withStore('stock',async db=>{
+      await assert.rejects(receipt(db),/補充提案の正本|利用停止/)
+      await assert.rejects(repeat.storeReorder(db,buyer,itemId,decision,clock,grant),/補充提案の正本|利用停止/)
+      assert.deepEqual((await db.query('select request_id from finance_exercise.repeat_draft')).rows,
+        [{request_id:requestId}])
+    })
+    assert.deepEqual(source,original)
+  }finally{await rm(dir,{recursive:true,force:true})}
 })
 
 // C04 / O01. Compare a single order and permission on both sides of the
