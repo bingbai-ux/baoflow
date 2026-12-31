@@ -1,41 +1,17 @@
 // Local reviewer exercise only. Count the default route and an intentional
 // back-and-correct route separately. No claims about human speed or error rates.
 import assert from 'node:assert/strict'
-import {readFile,realpath} from 'node:fs/promises'
 import {test} from 'node:test'
-import {pathToFileURL} from 'node:url'
-import {chromium} from 'playwright'
-import preview from './previews/preview.ts'
+import {offlineReview} from './hq-offline.mjs'
 
 const percentile=(a,p)=>[...a].sort((x,y)=>x-y)[Math.ceil(a.length*p)-1]
 test('repeat the local review and quantity correction without optional disclosure',async t=>{
-  const {BAO_HQ_PREVIEW_HTML:file,BAO_TEST_STACK:stack}=process.env
-  assert.ok(file&&file.endsWith('.html')&&stack==='isolated','Use the matching offline sample in a review snapshot')
-  const path=await realpath(file)
-  assert.ok((await readFile(path,'utf8'))===await preview.previewHtml('handoff'),'Unexpected file')
-  const url=pathToFileURL(path).href
-  const browser=await chromium.launch({channel:'chrome',headless:true,args:[
-    '--disable-background-networking','--disable-component-update','--host-resolver-rules=MAP * ~NOTFOUND',
-  ]})
-  t.after(()=>browser.close())
-  const errors=[]
+  const open=await offlineReview(t)
   for(const width of [390,1280]){
-    const phone=width===390
     const batches={direct:[],corrected:[]}
     let denied=0
     for(let i=0;i<20;i++){
-      const context=await browser.newContext({offline:true,serviceWorkers:'block',viewport:{width,height:phone?844:900},
-        hasTouch:phone,isMobile:phone,reducedMotion:phone?'reduce':'no-preference'})
-      await context.route('**/*',route=>{
-        if(route.request().url()===url)return route.continue()
-        errors.push('external request')
-        return route.abort()
-      })
-      const page=await context.newPage()
-      page.on('pageerror',e=>errors.push(e.name))
-      page.on('console',e=>{if(e.type()==='error')errors.push('console error')})
-      context.on('page',()=>errors.push('unexpected page'))
-      page.setDefaultTimeout(8000)
+      const {page,phone,url,faults:errors,close}=await open(width)
       await page.addInitScript(()=>{
         window.reviewActions=[]
         for(const kind of ['click','input'])document.addEventListener(kind,()=>{
@@ -101,7 +77,7 @@ test('repeat the local review and quantity correction without optional disclosur
       assert.ok(await page.getByRole('button',{name:'確認を完了',exact:true}).isDisabled())
       assert.deepEqual(errors,[])
       denied++
-      await context.close()
+      await close()
     }
     assert.equal(denied,20)
     console.log('Blocked duplicate reviews',width,denied)

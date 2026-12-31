@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState, type ComponentType } from 'react'
 import type { DesignRef } from '../../src/lib/contracts/catalog'
 import type { CheckoutIntent } from '../../src/lib/contracts/operations'
-import { DesignGuide,Navigation,type Route } from './hq-navigation'
+import { DesignGuide,Navigation,type Route,type ReceiptExample } from './hq-navigation'
 import Cases from './hq-cases'
 import Portal from './hq-portal'
 import { buyer } from '../fixtures/standard-cup'
@@ -15,6 +15,7 @@ type Screens<Usage,Directory> = {
   Product: ComponentType<{onStandard:()=>void;onContinue: (design: DesignRef|null, info: Omit<Selection,'design'>) => void}>
   Commerce: ComponentType<{design?:DesignRef|null; onReview?:(intent:CheckoutIntent)=>void
     usageFor?:Directory;onUsage?:(value:Usage|null)=>void}>
+  ReceiptCheck: ReceiptExample
   Finance: ComponentType<{usage?:Usage|null;readUsage?:()=>Usage|null;view?:'stock'|'settlement';onShop?:()=>void}>
   Overview: ComponentType<{onSettlement?:()=>void}>
   Growth: ComponentType
@@ -24,7 +25,7 @@ type Page=Route|'quote'
 
 // Local rehearsal only. Changing scenarios is never a promotion of artwork,
 // confirmation of an agreement, or evidence of payment.
-export default function Handoff<Usage,Directory>({Product, Commerce, Finance, Overview, Growth, Sites,makeUsage}:Screens<Usage,Directory>) {
+export default function Handoff<Usage,Directory>({Product, Commerce, ReceiptCheck, Finance, Overview, Growth, Sites,makeUsage}:Screens<Usage,Directory>) {
   const [{usageFor,readUsage}]=useState(makeUsage)
   const [usage,setUsage]=useState<Usage|null>(null)
   const [page,setPage]=useState<Page>('product')
@@ -51,7 +52,7 @@ export default function Handoff<Usage,Directory>({Product, Commerce, Finance, Ov
   return <>
     <Navigation active={page==='quote'?'product':page} visit={move}/>
     <div className="exercise-panel" ref={panel} tabIndex={-1}>
-      {page==='design'&&<DesignGuide visit={move}/>}
+      {page==='design'&&<DesignGuide visit={move} ReceiptCheck={ReceiptCheck}/>}
       <div hidden={page!=='product'}>
         <Product onStandard={()=>move('commerce')} onContinue={(design,info)=>{setSelection({design,...info});move('quote')}}/>
       </div>

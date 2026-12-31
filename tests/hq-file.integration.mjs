@@ -1,44 +1,14 @@
 // Exercise the same standalone file a reviewer opens, including the file:// storage path.
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {mkdtemp, readFile, rm, writeFile, mkdir} from 'node:fs/promises'
+import {mkdir} from 'node:fs/promises'
 import {join} from 'node:path'
-import {tmpdir} from 'node:os'
-import {pathToFileURL} from 'node:url'
-import {chromium} from 'playwright'
-import preview from './previews/preview.ts'
+import {offlineReview} from './hq-offline.mjs'
 
 test('offline handoff file retains only the cart and requires a fresh decision',async t=>{
-  const path=await mkdtemp(join(tmpdir(),'bao-offline-'))
-  t.after(()=>rm(path,{recursive:true,force:true}))
-  const output=process.env.BAO_HQ_PREVIEW_HTML
-  const file=output||join(path,'demo.html')
-  const generated=await preview.previewHtml('handoff')
-  if(output){
-    assert.equal((await readFile(file,'utf8'))===generated,true,'Supplied file differs from the pinned mock')
-  }else await writeFile(file,generated,{flag:'wx'})
-  const url=pathToFileURL(file).href
-  const browser=await chromium.launch({channel:'chrome',headless:true,args:[
-    '--disable-background-networking','--disable-component-update','--host-resolver-rules=MAP * ~NOTFOUND',
-  ]})
-  t.after(()=>browser.close())
+  const open=await offlineReview(t,{allowGenerated:true})
   for(const width of [390,1280]){
-    const phone=width===390
-    const context=await browser.newContext({
-      offline:true,serviceWorkers:'block',viewport:{width,height:phone?844:900},hasTouch:phone,isMobile:phone,
-      reducedMotion:phone?'reduce':'no-preference',
-    })
-    const faults=[]
-    await context.route('**/*',route=>{
-      if(route.request().url()===url)return route.continue()
-      faults.push('off-page request: '+route.request().resourceType())
-      return route.abort()
-    })
-    const page=await context.newPage()
-    context.on('page',()=>faults.push('new page'))
-    page.on('pageerror',e=>faults.push(e.name))
-    page.on('console',e=>{if(e.type()==='error')faults.push('console error')})
-    page.setDefaultTimeout(8000)
+    const {page,phone,url,faults,close}=await open(width)
     let actions=0
     const button=name=>page.getByRole('button',{name,exact:true})
     const activate=async el=>{actions++;if(phone)await el.tap();else await el.click()}
@@ -146,6 +116,6 @@ test('offline handoff file retains only the cart and requires a fresh decision',
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),true)
     assert.deepEqual(faults,[])
     console.log('Direct review',width,'pointer activations',actions-start,'manual fields',0,'outbound attempts',faults.length)
-    await context.close()
+    await close()
   }
 })

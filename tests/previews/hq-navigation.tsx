@@ -1,4 +1,4 @@
-import {useState} from 'react'
+import {useState,type ComponentType} from 'react'
 import {ArrowRight, Boxes, BriefcaseBusiness, ChartNoAxesCombined, ChevronRight,
   CircleCheck, ClipboardList, GalleryVerticalEnd, LayoutGrid, PackageOpen, Palette, ReceiptText,
   ShoppingBag, Store, TriangleAlert} from 'lucide-react'
@@ -121,28 +121,40 @@ const examples={
   waiting:['読み込み中','最新の内容を確認中','確認が終わるまで操作を止めます。','確認中'],
   failed:['読み込み失敗','内容を確認できません','新しい情報を確認できるまで、前の見積は使いません。','読み直す'],
 }
-type State=keyof typeof examples
-export function DesignGuide({visit}:{visit:Visit}) {
+type State=keyof typeof examples|'unknown'
+export type ReceiptExample=ComponentType<{requestId:string;saving:boolean;resolve:()=>void}>
+export function DesignGuide({visit,ReceiptCheck}:{visit:Visit;ReceiptCheck:ReceiptExample}) {
   const [state,select]=useState<State>('ready')
   const [details,expand]=useState(false)
-  const [,title,description,cta]=examples[state]
+  const [checked,check]=useState(false)
+  const example=state==='unknown'?null:examples[state]
+  const receipt='DEMO-001'
   return <main className="demo-guide">
     <header><div><h1>共通デザイン</h1><p>表示例を選ぶと、案内と操作が変わります。</p></div></header>
     <section>
-      <label className="demo-example-label">表示例<select value={state} onChange={e=>select(e.target.value as State)}>
+      <label className="demo-example-label">表示例<select value={state} onChange={e=>{check(false);select(e.target.value as State)}}>
         {(Object.keys(examples) as State[]).map(k=><option value={k} key={k}>{examples[k][0]}</option>)}
+        <option value="unknown">受付結果が不明</option>
       </select></label>
+      {example===null ? <>
+        <p>通信が途切れた時の例です。見本の受付記録だけを使い、カートには影響しません。</p>
+        {checked ? <div className="demo-state" role="status">
+          <h2>下書きの受付記録が1件あります</h2>
+          <p>受付番号 {receipt}。注文・契約・支払いは発生していません。</p>
+        </div> : <ReceiptCheck requestId={receipt} saving={false} resolve={()=>check(true)}/>}
+      </> : <>
       <div className="demo-state" data-state={state} role="status">
-        <h2>{state==='failed'?<TriangleAlert size={18} aria-hidden/>:null}{title}</h2>
-        <p>{description}</p>
+        <h2>{state==='failed'?<TriangleAlert size={18} aria-hidden/>:null}{example[1]}</h2>
+        <p>{example[2]}</p>
       </div>
       <details open={details} onToggle={e=>expand(e.currentTarget.open)}><summary>表示の決まり</summary>
         <p>次の操作は一つに絞り、理由や内訳は開いて読めます。色だけに頼らず、状態と次にすることを言葉で伝えます。</p>
       </details>
       <button className="work-primary" disabled={state==='waiting'} onClick={()=>state==='failed'?select('ready'):visit('product')}>
-        {cta}<ArrowRight size={16} aria-hidden/>
+        {example[3]}<ArrowRight size={16} aria-hidden/>
       </button>
+      </>}
     </section>
-    <p>この見本では、表示例を切り替えて待機中の画面から戻れます。</p>
+    <p>別の例を見る時は「表示例」を切り替えてください。</p>
   </main>
 }
