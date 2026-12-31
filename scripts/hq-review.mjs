@@ -2,7 +2,7 @@
 // Run from the detached #15 checkout or its clean branch. Paths are allowlisted per owner.
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
-import {existsSync, mkdtempSync, realpathSync, rmSync, symlinkSync} from 'node:fs'
+import {existsSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join,resolve} from 'node:path'
 
@@ -40,6 +40,16 @@ const result=git(['merge-tree','--write-tree',gate,perf])
 assert.match(result,fixed)
 const temp=realpathSync(mkdtempSync(join(tmpdir(),'bao-hq-index-')))
 const index={env:{...env,GIT_INDEX_FILE:join(temp,'index')}}
+// Pass large binary diffs as files. The synchronous pipe occasionally blocked
+// waiting for EOF while composing snapshots on macOS. Keep one patch at most
+// inside this disposable index, never in an owner's checkout.
+function applyDiff(contents){
+  const file=join(temp,'review.patch')
+  writeFileSync(file,contents,{flag:'wx',mode:0o600})
+  try{
+    git(['apply','--cached','--whitespace=error','--',file],{...index,timeout:30000})
+  }finally{rmSync(file)}
+}
 let tree
 try{
   git(['read-tree',result],index)
@@ -62,7 +72,7 @@ try{
       occupied.add(file)
     }
     const diff=execFileSync('git',['diff','--binary','--no-ext-diff',base,sha,...scope],{env,maxBuffer:8*1024*1024})
-    git(['apply','--cached','--whitespace=error','-'],{...index,input:diff})
+    applyDiff(diff)
   }
   tree=git(['write-tree'],index)
   if(mode.endsWith('-candidate')){
@@ -79,7 +89,7 @@ try{
     for(const [sample,path,expected] of checks.slice(0,mode==='--invoice-candidate'?1:checks.length)){
       assert.equal(git(['rev-parse',tree+':'+path]),expected,'Review upstream changes in '+path)
       const patch=execFileSync('git',['show',gate+':tests/hq-'+sample+'.patch'],{env})
-      git(['apply','--cached','--whitespace=error','-'],{...index,input:patch})
+      applyDiff(patch)
       const next=git(['write-tree'],index)
       assert.equal(git(['diff','--name-only',tree,next]),path)
       assert.match(git(['ls-tree',next,'--',path]),/^100644 blob /)
