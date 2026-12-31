@@ -9,13 +9,14 @@ import { artworkId } from '@/lib/process/artwork'
 import { inspectCup, type CupDetail } from '@/lib/product/catalog'
 import { designForQuote, inks, localProof, revise, type Colour, type Draft } from '@/lib/product/artwork'
 import type { PrintMask } from '@/lib/product/geometry'
+import { artworkLayout, centred, wrapArtwork, type Artwork, type Placement } from '@/lib/product/placement'
 import { CupPreview } from './cup-preview'
 import './cup-designer.css'
 
 type Item=ReturnType<typeof inspectCup>
-type Proof={draft:Draft;print:PrintMask}
+type Proof={draft:Draft;print:PrintMask;art:Artwork;placement:Placement;layout:ReturnType<typeof artworkLayout>}
 // Display only. A selected ink is never evidence of a reviewed design.
-export type QuotePreview=Readonly<{ink:string; edition:number|null}>
+export type QuotePreview=Readonly<{ink:string; edition:number|null; position?:Readonly<{widthMm:number;heightMm:number;downMm:number}>}>
 export type Next=(design:DesignRef|null,preview:QuotePreview)=>void
 
 function Details({item,close}:{item:Item;close:()=>void}) {
@@ -51,6 +52,7 @@ function Studio({item,scope,onContinue}:{item:Item;scope:ClientScope;onContinue?
   const [proof,setProof]=useState<Proof|null>(null)
   const [busy,setBusy]=useState(false)
   const [error,setError]=useState('')
+  const [positionError,setPositionError]=useState('')
   const [broken,setBroken]=useState(false)
   const [details,setDetails]=useState(false)
   const [ready,setReady]=useState(false)
@@ -67,6 +69,7 @@ function Studio({item,scope,onContinue}:{item:Item;scope:ClientScope;onContinue?
     latest.current=next?.draft.ref.revision??''
     setProof(next)
     setError('')
+    setPositionError('')
   }
   function clear() {
     serial.current++
@@ -79,6 +82,16 @@ function Studio({item,scope,onContinue}:{item:Item;scope:ClientScope;onContinue?
     if (proof) replace({...proof,draft:revise(scope,product,colour,proof.draft)})
     setInk(colour)
   }
+  function place(placement:Placement) {
+    if (busy||!proof) return
+    try {
+      const layout=artworkLayout(dimensions,proof.art,placement)
+      const print=wrapArtwork(dimensions,proof.art,placement)
+      replace({...proof,print,layout,placement,draft:revise(scope,product,ink,proof.draft)})
+    } catch (e) {
+      setPositionError(e instanceof Error?e.message:'画像の配置を確認してください。')
+    }
+  }
   async function select(file:File) {
     const ticket=++serial.current
     const previous=proof??restore
@@ -86,9 +99,12 @@ function Studio({item,scope,onContinue}:{item:Item;scope:ClientScope;onContinue?
     replace(null)
     setBusy(true)
     try {
-      const print=await localProof(file)
+      const art=await localProof(file)
       if (ticket!==serial.current) return
-      replace({print,draft:revise(scope,product,ink,previous?.draft)})
+      const placement=centred
+      const layout=artworkLayout(dimensions,art,placement)
+      const print=wrapArtwork(dimensions,art,placement)
+      replace({art,print,layout,placement,draft:revise(scope,product,ink,previous?.draft)})
       setRestore(null)
     } catch (e) {
       if (ticket===serial.current) setError(e instanceof Error?e.message:'画像を読み込めません。選び直してください。')
@@ -97,14 +113,15 @@ function Studio({item,scope,onContinue}:{item:Item;scope:ClientScope;onContinue?
     }
   }
   function next() {
-    if (broken||busy||error||ready) return
+    if (broken||busy||error||positionError||ready) return
     let design:DesignRef|null=null
     if (proof) {
       try {design=designForQuote(scope,product,ink,proof.draft,latest.current)}
       catch {setError('画像の版と使用権を確認し、選び直してください。');return}
     }
     if (onContinue) {
-      try { onContinue(design,{ink:inks[ink].label,edition:proof?.draft.edition??null}) }
+      const position=proof?{widthMm:proof.layout.widthMm,heightMm:proof.layout.heightMm,downMm:proof.placement.downMm}:undefined
+      try { onContinue(design,{ink:inks[ink].label,edition:proof?.draft.edition??null,position}) }
       catch {
         setError('見積条件を引き継げませんでした。選択した内容を確認してください。')
         return
@@ -119,7 +136,7 @@ function Studio({item,scope,onContinue}:{item:Item;scope:ClientScope;onContinue?
       <span>合成見本・製造不可</span>
     </header>
     <div className="cup-layout">
-      <CupPreview key={proof?.draft.ref.revision??'sample'} dimensions={dimensions} ink={ink}
+      <CupPreview key={proof?.draft.ref.id??'sample'+ink} dimensions={dimensions} ink={ink}
         print={proof?.print??null} unavailable={unavailable}/>
       <div className="cup-config">
         <div className="cup-stock">
@@ -159,6 +176,22 @@ function Studio({item,scope,onContinue}:{item:Item;scope:ClientScope;onContinue?
             </button>
             <p id={help}>{proof?'白は印刷せず、濃淡を選んだ1色で表示します。':'PNG・JPEG / 4MBまで。端末内でのみ表示します。'}</p>
             {error&&<p role="alert">{error}</p>}
+            {proof&&<details className="cup-adjust">
+              <summary>大きさ・位置 <span>{proof.layout.widthMm.toFixed(1)} × {proof.layout.heightMm.toFixed(1)} mm</span></summary>
+              <label>大きさ
+                <input type="range" min="60" max="120" step="5" value={proof.placement.scale}
+                  onChange={e=>place({...proof.placement,scale:e.currentTarget.valueAsNumber})}/>
+                <span>{proof.placement.scale}%</span>
+              </label>
+              <label>上下
+                <input type="range" min="-12" max="12" step="1" value={proof.placement.downMm}
+                  onChange={e=>place({...proof.placement,downMm:e.currentTarget.valueAsNumber})}/>
+                <span>{proof.placement.downMm===0?'中央':(proof.placement.downMm>0?'下':'上')+Math.abs(proof.placement.downMm)+' mm'}</span>
+              </label>
+              <p>元画像で約{proof.layout.ppi} ppi。仮寸法のため、印刷範囲と画質は見積時に確認します。</p>
+              <button type="button" onClick={()=>place(centred)}>初期位置に戻す</button>
+            </details>}
+            {positionError&&<p role="alert">{positionError}</p>}
             {proof&&<label className="cup-rights">
               <input type="checkbox" checked={proof.draft.declared} onChange={e=>{
                 setProof({...proof,draft:{...proof.draft,declared:e.target.checked}})
@@ -173,10 +206,10 @@ function Studio({item,scope,onContinue}:{item:Item;scope:ClientScope;onContinue?
             </div>}
           </div>
           <div className="cup-next">
-            <button className="work-primary" type="button" disabled={busy||!!error||!!proof&&!proof.draft.declared} onClick={next}>
+            <button className="work-primary" type="button" disabled={busy||!!error||!!positionError||!!proof&&!proof.draft.declared} onClick={next}>
               {proof?'このデザインで見積へ':'画像なしで見積へ'}<ArrowRight size={17} aria-hidden/>
             </button>
-            <p role="status">{busy?'画像を確認しています。':error?'画像を選び直すか、選択を取り消してください。':proof?
+            <p role="status">{busy?'画像を確認しています。':error?'画像を選び直すか、選択を取り消してください。':positionError?'位置を調整してください。':proof?
               (proof.draft.declared?'権利審査前のため、見積のみ可能です。':'画像の使用権を確認してください。'):'サンプル柄は見積に含まれません。'}</p>
           </div>
         </>}
@@ -196,6 +229,6 @@ export function CupDesigner({scope,offer,detail,onContinue}:{
       !artworkId.test(item.product.specRevision)||offer.price&&offer.price.clientId!==scope.clientId)
     return <p role="alert" className="cup-stop">この商品の規格・寸法・閲覧権限を確認できません。商品を選び直してください。</p>
   const identity=[scope.actorId,scope.clientId,item.product.sku,item.product.specRevision,
-    item.carton?.packingRevision,item.materialRevision,detail.basis.reference]
+    item.carton?.packingRevision,item.materialRevision,detail.basis.reference,item.dimensions,item.product.specification.drawing]
   return <Studio key={JSON.stringify(identity)} item={item} scope={scope} onContinue={onContinue}/>
 }

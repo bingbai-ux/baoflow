@@ -68,10 +68,55 @@
   color:var(--muted);
   font-size:13px;
 }
-.cup-studio figcaption span {
+.cup-finish {
   margin-left:auto;
+  display:inline-flex;
+  align-items:center;
+  gap:8px;
   font-size:12px;
 }
+.cup-finish select {
+  min-height:36px;
+  border:var(--rule);
+  background:var(--fc-surface-card);
+  border-radius:8px;
+  padding:0 8px;
+  color:var(--ink);
+}
+.cup-note {
+  pointer-events:none;
+  position:absolute;
+  left:50%;
+  bottom:0;
+  transform:translateX(-50%);
+  font-size:12px;
+  color:var(--muted);
+  width:max-content;
+  max-width:100%;
+  white-space:nowrap;
+}
+.cup-adjust {
+  font-size:13px;
+  margin:8px 0;
+  border-block:var(--rule);
+}
+.cup-adjust summary {
+  line-height:44px;
+  color:var(--accent);
+  font-weight:600;
+}
+.cup-adjust summary span {float:right;font-weight:400;color:var(--muted);font-size:12px}
+.cup-adjust label {
+  display:grid;
+  grid-template-columns:54px minmax(0,1fr) 64px;
+  min-height:44px;
+  align-items:center;
+}
+.cup-adjust input {width:100%;min-width:0;height:36px;accent-color:var(--active)}
+.cup-adjust label span {text-align:right}
+.cup-page .cup-adjust button {color:var(--accent);min-height:44px}
+.cup-config:has(.cup-adjust[open]) {align-self:start}
+.cup-layout:has(.cup-adjust[open]) .cup-studio {justify-content:center;gap:16px}
 .cup-stage {
   width:min(100%,490px);
   position:relative;
@@ -272,13 +317,18 @@
 @media(max-width:780px){
   .cup-page {width:min(540px,94%);margin:15px auto}
   .cup-layout {grid-template-columns:minmax(0,1fr)}
-  .cup-studio {padding:12px 11px 13px}
+  .cup-studio {padding:6px 10px 10px}
+  .cup-finish select {min-height:44px}
+  .cup-note {bottom:0;font-size:11px}
+  .cup-stage {margin-bottom:4px}
+  .cup-layout:has(.cup-adjust[open]) .cup-studio {gap:0}
+  .cup-studio figcaption {gap:4px}
   .cup-studio figcaption {font-size:12px}
   .cup-title {margin-bottom:12px;gap:4px}
   .cup-title span {font-size:11px;padding:3px 6px}
-  .cup-stage {width:min(90%,28svh,335px)}
+  .cup-stage {width:min(90%,26svh,335px)}
   .cup-tools {padding:2px;gap:0}
-  .cup-tools button {min-width:40px;font-size:12px;padding:0 8px}
+  .cup-tools button {min-width:44px;min-height:44px;font-size:12px;padding:0 7px}
   .cup-config {padding:16px}
   .cup-config h2,.cup-config legend {font-size:15px}
   .cup-stock {padding-bottom:10px}

@@ -149,3 +149,49 @@ for (const width of [360,1280]) test(`product ${width}px — rotating, choosing,
     await page.getByText('赤紫・画像なし・単色印刷').waitFor()
     assert.ok(!await page.getByText(/画像 第5版/).count())
   }))
+
+for(const width of [320,1280]) test(`product ${width}px — view-only material comparison and revised placement`,
+  ()=>withPreview('product',width,async(page,snap)=>{
+    const finish=page.getByRole('combobox',{name:'質感の比較'})
+    const canvas=page.getByRole('slider',{name:'紙カップの3D回転'})
+    const colour=()=>canvas.evaluate((el:HTMLCanvasElement)=>{
+      const data=el.getContext('2d')!.getImageData(0,0,el.width,el.height).data
+      let sum=0
+      for(let i=0;i<data.length;i+=84) sum=(sum*31+data[i])>>>0
+      return sum
+    })
+    const start=await colour()
+    const studies=new Set([start])
+    for(const option of ['gold','silver','gloss']) {
+      await finish.selectOption(option)
+      studies.add(await colour())
+      await page.getByText(/は表示のみ。見積は単色/).waitFor()
+      if (option==='gold') await snap('foil',true)
+    }
+    assert.equal(studies.size,4)
+    await finish.selectOption('matte')
+    assert.equal(await colour(),start)
+    const file=page.getByLabel('デザイン画像',{exact:true})
+    await file.setInputFiles(await image(page,'png'))
+    const rights=page.getByRole('checkbox',{name:/権利/})
+    const action=page.getByRole('button',{name:'このデザインで見積へ'})
+    await rights.check()
+    await page.locator('summary').press('Enter')
+    const size=page.getByRole('slider',{name:'大きさ'}),down=page.getByRole('slider',{name:'上下'})
+    const initial=await colour()
+    await size.press('ArrowLeft')
+    await page.getByRole('button',{name:/第2版/}).waitFor()
+    assert.ok(await action.isDisabled()&&!(await rights.isChecked()))
+    assert.notEqual(await colour(),initial)
+    await rights.check()
+    await down.press('End')
+    assert.ok(await action.isDisabled()&&!(await rights.isChecked()))
+    await page.getByText('下12 mm').waitFor()
+    await page.getByText(/ppi/).waitFor()
+    await snap('placement',true)
+    await page.getByRole('button',{name:'初期位置に戻す'}).click()
+    assert.equal(await colour(),initial)
+    await rights.check()
+    await action.click()
+    await page.getByText('藍色・画像 第4版・権利審査前').waitFor()
+  }))

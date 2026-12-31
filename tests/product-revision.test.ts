@@ -1,0 +1,104 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { buyer, carton, factoryPacking, paperCup, sales, exerciseNow } from './fixtures/standard-cup'
+import { cupDimensions, cupReader, sampleD1 } from '../src/lib/product/catalog'
+import { checkCupRecords, stageCup, type CupRevision, type RecordOfReview, type LinkedProof } from '../src/lib/product/revision'
+import { artworkLayout, centred, wallProfile, wrapArtwork } from '../src/lib/product/placement'
+import { revise } from '../src/lib/product/artwork'
+import type { Product } from '../src/lib/contracts/catalog'
+
+const id=(i:number)=>'20000000-0000-4000-8000-'+String(i).padStart(12,'0')
+const basis=(reference:string)=>({kind:'synthetic' as const,reference})
+const admin={role:'admin' as const,actorId:id(1)}
+const master:CupRevision={product:paperCup,detail:sampleD1,minimumUnits:100,
+  carton:{...factoryPacking,materialRevision:sampleD1.material.revision}}
+const product:Product={...paperCup,specRevision:id(2),basis:basis('DEMO-CUP / D2'),
+  specification:{...paperCup.specification,fields:{...paperCup.specification.fields,rim:92,base:57,height:116},
+    drawing:{number:'DEMO-CUP',version:'D2',position:'本体正面'}}}
+const detail={...sampleD1,specRevision:product.specRevision,rollRadiusMm:1.75,basis:basis('表示用 D2'),
+  material:{...sampleD1.material,specRevision:product.specRevision,revision:'M2',basis:basis('紙 M2')}}
+const second:CupRevision={product,detail,minimumUnits:200,carton:{...factoryPacking,materialRevision:'M2',
+  packing:{...carton,specRevision:product.specRevision,packingRevision:id(3),basis:basis('箱 B2'),grossGrams:1520}}}
+
+test('replacement D2 is a distinct review copy with no price, proof, old revision or implicit authority',async()=>{
+  const next=structuredClone(second)
+  const staged=stageCup(admin,master,next,buyer)
+  next.product.specification.fields.rim=210
+  const reader=cupReader(staged.source)
+  const offer=await reader.offer(buyer,product)
+  assert.ok(offer)
+  assert.deepEqual([offer.price,offer.packing?.grossGrams,staged.minimumUnits],[null,1520,200])
+  assert.equal(cupDimensions(offer.product,staged.detail).rim,92)
+  assert.equal(await reader.offer(buyer,paperCup),null)
+  assert.equal(await reader.offer({...buyer,actorId:sales.actorId},product),null)
+  assert.ok(!JSON.stringify(offer).includes(factoryPacking.factoryId))
+  assert.throws(()=>stageCup(sales,master,second,buyer))
+  assert.throws(()=>stageCup(admin,master,master,buyer))
+  for(const edit of [{carton:master.carton},{detail:sampleD1},{minimumUnits:0},{minimumUnits:1.3},
+    {product:{...product,basis:paperCup.basis}},
+    {detail:{...detail,material:{...detail.material,basis:sampleD1.material.basis}}},
+    {product:{...product,basis:{kind:'approved' as const,reference:'未確認'}}},
+    {carton:{...second.carton,packing:{...second.carton.packing,packingRevision:carton.packingRevision}}}])
+    assert.throws(()=>stageCup(admin,master,{...second,...edit},buyer))
+})
+
+test('rights, product review and latest two-party proof have independent evidence and never permit manufacture',()=>{
+  const {ref}=revise(buyer,paperCup,'green')
+  const pin={specRevision:paperCup.specRevision,packingRevision:carton.packingRevision,materialRevision:'M1',
+    factoryId:factoryPacking.factoryId,designId:ref.id,designRevision:ref.revision,clientId:buyer.clientId}
+  const records:RecordOfReview[]=(['drawing','material','packing','food','rights'] as const).map((item,i)=>({
+    ...pin,item,state:'verified',recordId:id(i+20),reviewerId:id(i+30)}))
+  const binding={dealId:id(40),variantId:id(41),orderId:id(42)}
+  const proof={id:id(44),version:'1',digest:'1'.repeat(64),at:exerciseNow,
+    decisions:(['client','factory'] as const).map(party=>({party,verdict:'approve' as const,basis:'演習',at:exerciseNow}))}
+  const link:LinkedProof={...pin,...binding,digest:proof.digest,proofId:proof.id,proof:{
+    ...binding,revision:pin.specRevision,label:'見本',role:'staff',started:false,diagram:null,history:[proof]}}
+  const read=(items:RecordOfReview[],p:LinkedProof|null)=>checkCupRecords(master,buyer.clientId,ref,items,p)
+  assert.deepEqual(read(records,link),{missing:[],mode:'quote',manufacture:false})
+  assert.deepEqual(read(records,null).missing,['clientProof','factoryProof'])
+  assert.deepEqual(read(records.slice(1),link).missing,['drawing'])
+  assert.deepEqual(read([...records,records[1]],link).missing,['material'])
+  assert.deepEqual(read(records.map(r=>r.item==='rights'?{...r,clientId:id(33)}:r),link).missing,['rights'])
+  for(const change of [{proofId:id(53)},{digest:'2'.repeat(64)},{dealId:id(33)},{factoryId:id(35)},
+    {specRevision:id(3)},{designRevision:id(51)},{clientId:id(56)}])
+    assert.deepEqual(read(records,{...link,...change}).missing,['clientProof','factoryProof'])
+  assert.deepEqual(checkCupRecords(master,buyer.clientId,null,records,link).missing,['rights','clientProof','factoryProof'])
+  const expired=structuredClone(link)
+  expired.proof.history.unshift({...proof,id:id(50),decisions:[]})
+  assert.deepEqual(read(records,expired).missing,['clientProof','factoryProof'])
+  proof.decisions.pop()
+  assert.deepEqual(read(records,link).missing,['factoryProof'])
+  const corrected=structuredClone(link)
+  corrected.proof.history[0].decisions[0].verdict='return'
+  assert.deepEqual(read(records,corrected).missing,['clientProof','factoryProof'])
+})
+
+test('the flat artwork stays the same width near the rim and base of a tapered cup',()=>{
+  const d=cupDimensions(paperCup,sampleD1)
+  const art={width:30,height:40,alpha:new Uint8ClampedArray(1200).fill(255),originalWidth:300,originalHeight:400}
+  const {slant,sine,shoulder}=wallProfile(d)
+  const layout=artworkLayout(d,art,centred)
+  assert.ok(Math.abs(layout.widthMm/layout.heightMm-.75)<1e-10)
+  assert.equal(layout.ppi,Math.floor(25.4*300/layout.widthMm))
+  const samples=[]
+  for (const downMm of [-12,0,12]) {
+    const pos={scale:100,downMm}
+    const mask=wrapArtwork(d,art,pos)
+    const offsets=[]
+    for(const coef of [.35,.5,.65]){
+      const row=Math.round(mask.height*(layout.top+downMm+layout.heightMm*coef)/slant)
+      const line=mask.alpha.slice(row*mask.width,(row+1)*mask.width)
+      assert.equal(line[0]+line[line.length-1],0)
+      const count=line.filter(a=>a>127).length
+      const radius=shoulder-slant*sine*(row+.5)/mask.height
+      const width=2*radius/sine*Math.sin(Math.PI*sine*count/mask.width)
+      assert.ok(Math.abs(width-layout.widthMm)<.35)
+      offsets.push(count)
+    }
+    samples.push(offsets[1])
+  }
+  assert.ok(samples[2]>samples[1]&&samples[1]>samples[0])
+  for(const invalid of [{scale:121,downMm:0},{scale:50,downMm:0},{scale:100,downMm:13},{scale:100,downMm:NaN}])
+    assert.throws(()=>artworkLayout(d,art,invalid))
+  assert.throws(()=>wrapArtwork(d,{...art,alpha:new Uint8ClampedArray(1200)},centred),/印刷部分/)
+})

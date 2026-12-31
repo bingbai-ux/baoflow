@@ -1,4 +1,5 @@
 import type { CupDimensions } from './catalog'
+import { wallProfile } from './placement'
 
 export type Pose = Readonly<{yaw:number; tilt:number}>
 export const front:Pose={yaw:0,tilt:17}
@@ -19,8 +20,9 @@ export function cupMesh(d:CupDimensions) {
   if (![height,rim,base,t,bead,floorInset].every(n=>Number.isFinite(n)&&n>0)||
       rim-4*bead<=base||base<=4*t||height<=floorInset+3*bead||bead<=t||floorInset<=t)
     throw Error('立体見本の寸法が揃っていません。')
-  const top=height/2, bottom=-top, foot=base/2, shoulder=rim/2-2*bead+t
-  const slope=(shoulder-foot)/(height-bead)
+  const top=height/2, bottom=-top
+  const {foot,shoulder,rise}=wallProfile(d)
+  const slope=(shoulder-foot)/rise
   const vertices:Vertex[]=[], triangles:number[]=[]
   function surface(profile:Ring[]) {
     for (let n=0;n<profile.length;n++) {
@@ -67,7 +69,25 @@ export type CupMesh=ReturnType<typeof cupMesh>
 export type PrintMask={width:number;height:number;alpha:Uint8ClampedArray}
 export type Ink=readonly [number,number,number]
 
-type Screen={x:number;y:number;z:number;u:number;v:number;light:number;facing:number}
+// Appearance studies only. These are illustrative parameters, not paper or ink measurements.
+export const finishes={matte:'単色',gold:'金箔',silver:'銀箔',gloss:'透明UV'} as const
+export type Finish=keyof typeof finishes
+type Screen={x:number;y:number;z:number;u:number;v:number;light:number;facing:number;reflection:number}
+
+// Normalised GGX highlight with Smith masking and Schlick Fresnel. The
+// view vector is +Z. Integrate two broad, fixed studio lights at vertices
+// so dragging stays responsive without a GPU or loading an environment map.
+function reflected(nx:number,ny:number,nv:number,lx:number,ly:number,lz:number,roughness:number) {
+  const nl=nx*lx+ny*ly+nv*lz
+  if(nl<=0||nv<=0) return 0
+  const inv=1/Math.sqrt(2+2*lz)
+  const nh=Math.min(1,(nl+nv)*inv)
+  const a2=roughness**4
+  const distribution=a2/(Math.PI*(1+nh*nh*(a2-1))**2)
+  const visibility=.5/(nl*Math.sqrt(nv*nv*(1-a2)+a2)+nv*Math.sqrt(nl*nl*(1-a2)+a2))
+  const fresnel=.82+.18*(1-(1+lz)*inv)**5
+  return nl*distribution*visibility*fresnel
+}
 export function project(mesh:CupMesh,pose:Pose,size:number):Screen[] {
   const ca=Math.cos(pose.yaw*rad),sa=Math.sin(pose.yaw*rad)
   const ct=Math.cos(pose.tilt*rad),st=Math.sin(pose.tilt*rad)
@@ -78,17 +98,23 @@ export function project(mesh:CupMesh,pose:Pose,size:number):Screen[] {
     const ny=p.ny*ct-nz*st, facing=nz*ct+p.ny*st
     const diffuse=Math.max(0,(-.59*nx+.49*ny+.63*facing)*.8+.2)
     const bounce=Math.max(0,nx*.92-facing*.25)
-    const light=p.tone*(.735+.305*diffuse+.092*bounce)
-    return {x:size/2+scale*x,y:size/2-scale*(p.y*ct-z*st),z:p.y*st+z*ct,u:p.u,v:p.v,light,facing}
+    const edge=(1-Math.max(0,facing))**3
+    const light=p.tone*(.68+.35*diffuse+.12*bounce+.032*edge)
+    const reflection=p.tone*(reflected(nx,ny,facing,-.6,-.48,.64,.34)
+      +.7*reflected(nx,ny,facing,.8,-.36,.48,.44))
+    return {x:size/2+scale*x,y:size/2-scale*(p.y*ct-z*st),z:p.y*st+z*ct,u:p.u,v:p.v,light,facing,reflection}
   })
 }
 
 // Orthographic triangle rasterizer with a depth buffer and interpolated
 // normals/UVs. It needs no GPU, asset server, dependency or WebGL extension.
 export function renderCup(mesh:CupMesh,pose:Pose,size:number,mask:PrintMask|null,ink:Ink,
-  rgba:Uint8ClampedArray,depth:Float32Array) {
+  rgba:Uint8ClampedArray,depth:Float32Array,finish:Finish='matte') {
   if (rgba.length!==size*size*4 || depth.length!==size*size) throw Error('見本の描画範囲を確認してください。')
   const points=project(mesh,pose,size),indices=mesh.triangles
+  if (!Object.hasOwn(finishes,finish)) throw Error('表示する仕上がりを選び直してください。')
+  const pigment:Ink=finish==='gold'?[211,156,65]:finish==='silver'?[202,207,219]:ink
+  const foil=finish==='gold'||finish==='silver'
   rgba.fill(0)
   depth.fill(-Infinity)
   for (let k=0;k<indices.length;k+=3) {
@@ -125,11 +151,16 @@ export function renderCup(mesh:CupMesh,pose:Pose,size:number,mask:PrintMask|null
           const bottom=alpha[left+next]*(1-sx)+alpha[right+next]*sx
           coverage=(top*(1-sy)+bottom*sy)/255
         }
-        const paper=1-coverage,grain=((Math.imul(n^(n>>>6),1597334677)>>>27)-16)*.13
+        const grain=((Math.imul(n^(n>>>6),1597334677)>>>27)-16)*.13
+        const spec=a.reflection*s+b.reflection*w+c.reflection*t
+        const reflection=spec/(.55+spec)
+        const paper=(1-coverage)*light
+        const pigmentLight=coverage*(foil?.46*light+.94*reflection:light)
+        const shine=grain+reflection*(4+coverage*(finish==='gloss'?112:foil?66:1))
         const p=n*4
-        rgba[p]=(255*paper+ink[0]*coverage)*light+grain
-        rgba[p+1]=(254*paper+ink[1]*coverage)*light+grain
-        rgba[p+2]=(249*paper+ink[2]*coverage)*light+grain
+        rgba[p]=255*paper+pigment[0]*pigmentLight+shine
+        rgba[p+1]=254*paper+pigment[1]*pigmentLight+shine
+        rgba[p+2]=249*paper+pigment[2]*pigmentLight+shine
         rgba[p+3]=255
       }
     }

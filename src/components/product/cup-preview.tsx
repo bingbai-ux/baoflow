@@ -2,7 +2,7 @@
 
 import { useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { Rotate3D, RotateCcw, RotateCw } from 'lucide-react'
-import { cupMesh, front, rotate, renderCup, type Pose, type PrintMask } from '@/lib/product/geometry'
+import { cupMesh, finishes, front, rotate, renderCup, type Finish, type Pose, type PrintMask } from '@/lib/product/geometry'
 import { inks, samplePrint, type Colour } from '@/lib/product/artwork'
 import type { CupDimensions } from '@/lib/product/catalog'
 
@@ -39,6 +39,7 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
   const sample=useRef<PrintMask|null>(null)
   const drag=useRef<{id:number;x:number;y:number;start:Pose}|null>(null)
   const [pose,setPose]=useState(front)
+  const [finish,setFinish]=useState<Finish>('matte')
   const [dragging,setDragging]=useState(false)
   const [ruler,setRuler]=useState(false)
   const hint=useId()
@@ -49,10 +50,10 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
     try {
       if (!print&&!sample.current) sample.current=samplePrint()
       const image=ctx.createImageData(size,size)
-      renderCup(mesh,pose,size,print??sample.current,inks[ink].rgb,image.data,new Float32Array(size*size))
+      renderCup(mesh,pose,size,print??sample.current,inks[ink].rgb,image.data,new Float32Array(size*size),finish)
       ctx.putImageData(image,0,0)
     } catch { unavailable() }
-  },[mesh,pose,ink,print,size,unavailable])
+  },[mesh,pose,ink,print,size,finish,unavailable])
   function turn(dx:number,dy:number) {
     setRuler(false)
     setPose(current=>rotate(current,dx,dy))
@@ -71,7 +72,14 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
   }
   const yaw=Math.round(pose.yaw)%360
   return <figure className="cup-studio">
-    <figcaption><Rotate3D size={17} aria-hidden/>{print?'選択中の画像':'サンプル柄'}<span>ドラッグで回転</span></figcaption>
+    <figcaption>
+      <Rotate3D size={17} aria-hidden/>{print?'選択中の画像':'サンプル柄'}
+      <label className="cup-finish">質感の比較
+        <select value={finish} onChange={e=>setFinish(e.currentTarget.value as Finish)}>
+          {(Object.keys(finishes) as Finish[]).map(f=><option key={f} value={f}>{finishes[f]}</option>)}
+        </select>
+      </label>
+    </figcaption>
     <div className="cup-stage">
       <div className="cup-surface" data-ground={Math.abs(pose.tilt)<42&&!ruler}>
         <canvas ref={canvas} width={size} height={size} tabIndex={0} role="slider" aria-label="紙カップの3D回転"
@@ -96,6 +104,7 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
         {ruler&&<Ruler dimensions={dimensions} span={mesh.span}/>}
       </div>
       <span className="cup-sr" id={hint}>左右キーで回転、上下キーで傾けます。Homeキーで正面に戻ります。</span>
+      <span aria-live="polite" className="cup-note">{finish==='matte'?'ドラッグで回転':finishes[finish]+'は表示のみ。見積は単色です。'}</span>
     </div>
     <div className="cup-tools" role="group" aria-label="見る角度">
       <button type="button" aria-label="左に回す" onClick={()=>turn(-30,0)}><RotateCcw size={17}/></button>

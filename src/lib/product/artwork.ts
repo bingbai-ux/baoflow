@@ -2,6 +2,7 @@ import { artworkFormat, artworkId, MAX_ARTWORK_BYTES } from '../process/artwork'
 import { sameProduct, type DesignRef, type Product } from '../contracts/catalog'
 import type { ClientScope } from '../contracts/work'
 import type { Ink, PrintMask } from './geometry'
+import type { Artwork } from './placement'
 
 export const inks = {
   indigo:{label:'藍色',rgb:[41,62,159]},
@@ -81,15 +82,16 @@ export function imageHeader(bytes:Uint8Array,type:string,name:string) {
 }
 
 const width=1536,height=720
-function imageSurface() {
+function imageSurface(w=width,h=height) {
   const canvas=document.createElement('canvas')
-  canvas.width=width
-  canvas.height=height
+  canvas.width=w
+  canvas.height=h
   const ctx=canvas.getContext('2d',{willReadFrequently:true})
   if (!ctx) throw Error('この端末では画像を読み込めません。')
   return ctx
 }
 function inkCoverage(ctx:CanvasRenderingContext2D):PrintMask {
+  const {width,height}=ctx.canvas
   const rgba=ctx.getImageData(0,0,width,height).data,alpha=new Uint8ClampedArray(width*height)
   let visible=false
   for(let i=0;i<alpha.length;i++) {
@@ -101,18 +103,20 @@ function inkCoverage(ctx:CanvasRenderingContext2D):PrintMask {
   return {width,height,alpha}
 }
 
-export async function localProof(file:File):Promise<PrintMask> {
+export async function localProof(file:File):Promise<Artwork> {
   if (file.size>MAX_ARTWORK_BYTES) throw Error('4MB以下の画像を選んでください。')
   if (!['image/jpeg','image/png'].includes(file.type)) throw Error(formatError)
   const size=imageHeader(new Uint8Array(await file.arrayBuffer()),file.type,file.name)
   const bitmap=await createImageBitmap(file).catch(()=>{throw Error('画像を開けませんでした。別のPNGまたはJPEGを選んでください。')})
   try {
-    if (bitmap.width*bitmap.height!==size.width*size.height) throw Error(dimensionsError)
-    const ctx=imageSurface(),scale=Math.min(width*.24/bitmap.width,height*.47/bitmap.height)
-    const w=bitmap.width*scale,h=bitmap.height*scale
+    const {width:w,height:h}=bitmap
+    // JPEG orientation may swap width and height, never alter the pixel count or aspect.
+    if (!(w===size.width&&h===size.height||w===size.height&&h===size.width)) throw Error(dimensionsError)
+    const scale=Math.min(1,1024/Math.max(w,h))
+    const ctx=imageSurface(Math.max(1,Math.round(w*scale)),Math.max(1,Math.round(h*scale)))
     ctx.imageSmoothingQuality='high'
-    ctx.drawImage(bitmap,(width-w)/2,(height-h)/2,w,h)
-    return inkCoverage(ctx)
+    ctx.drawImage(bitmap,0,0,ctx.canvas.width,ctx.canvas.height)
+    return {...inkCoverage(ctx),originalWidth:w,originalHeight:h}
   } finally { bitmap.close() }
 }
 

@@ -24,7 +24,7 @@ export const sampleD1:CupDetail={
   material:{...drawingD1,revision:'M1',name:'紙',coating:'片面PE',thickness:.35,gramsPerSqM:320,
     basis:{kind:'synthetic',reference:'DEMO-PAPER / M1'}},
 }
-type Source = Readonly<{
+export type CupSource = Readonly<{
   buyer:ClientScope; product:Product; material:CupMaterial
   supply:Readonly<{factoryId:string; packingRevision:string}>
   cartons:readonly (FactoryPacking & {materialRevision:string})[]
@@ -103,14 +103,14 @@ export function inspectCup(offer:CatalogOffer,detail:CupDetail) {
 
 // Material, selected factory and revision must agree before the carton can be
 // published. An unavailable carton must not carry a stale personal price book.
-export function cupReader(source:Source):SupplyReader {
+export function cupReader(source:CupSource):SupplyReader {
   return { async offer(scope,key):Promise<CatalogOffer|null> {
     if (scope?.role!=='client'||!artworkId.test(scope.actorId)||!artworkId.test(scope.clientId)||
         source.buyer.role!=='client'||source.buyer.actorId!==scope.actorId||
-        source.buyer.clientId!==scope.clientId||!sameProduct(source.product,key)) return null
+        source.buyer.clientId!==scope.clientId||!key||!sameProduct(source.product,key)) return null
     const product=publicProduct(source.product),m=source.material
     if (!matchingMaterial(product,m)) return null
-    const selected=source.cartons.filter(c=>c.packing.packingRevision===source.supply.packingRevision)
+    const selected=source.cartons.filter(c=>c.packing?.packingRevision===source.supply.packingRevision)
     const row=selected[0]
     const packing=selected.length===1&&artworkId.test(row.factoryId)&&row.factoryId===source.supply.factoryId&&
       row.materialRevision===m.revision?publicPacking(product,row.packing):null
