@@ -5,6 +5,7 @@ import {test} from 'node:test'
 import {mkdir} from 'node:fs/promises'
 import {join} from 'node:path'
 import {offlineReview} from './hq-offline.mjs'
+import {openCase} from './hq-history-read.mjs'
 
 const add='同じ仕様でカートに入れる'
 const back='注文履歴に戻る'
@@ -55,7 +56,12 @@ async function observe(page,scenario='ordinary'){
         tx.abort()
         return
       }
-      tx.addEventListener('complete',()=>seen.writes.push(trace))
+      const copy=structuredClone(value)
+      tx.addEventListener('complete',()=>{
+        seen.writes.push(trace)
+        if(copy.pending)seen.reserved=copy
+        if(copy.accepted.length)seen.accepted=copy.accepted
+      })
       if(mode==='hold' && value.revision===2){
         const finish=tx.oncomplete
         tx.oncomplete=event=>{window.finishHistoryWrite=()=>finish.call(tx,event)}
@@ -312,13 +318,14 @@ for(const width of [390,1280])test('history keeps the previous file separate and
   const {press,button,change,see}=act(page,phone)
   await button(add).waitFor()
   await observe(page)
-  const report=async path=>{
+  const report=async(path,finish)=>{
     const writes=await evidence(page)
     const counts=await page.evaluate(()=>window.buttons.slice())
     const current=path==='valid'
     assert.deepEqual(counts,current?[add,'注文内容を確認','確認を完了']:[quote,'見積条件を確認'])
     assert.deepEqual(writes.writes,current?[[1,false,0,1],[2,true,0,1],[3,false,1,0]]:[])
-    t.diagnostic(JSON.stringify({path,width,from:'open-history',clicks:counts.length,
+    const offscreen=await finish(page,writes)
+    t.diagnostic(JSON.stringify({path,width,from:'open-history',clicks:counts.length,offscreen,
       writes:writes.writes.length,quantityEdits:0,humanSeconds:null,returnRate:null}))
   }
   await page.evaluate(()=>{
@@ -332,14 +339,16 @@ for(const width of [390,1280])test('history keeps the previous file separate and
     },true)
   })
   await change('expired') // scenario setup, outside the customer's choices
+  const checkQuote=await openCase(t,true)
   await press(quote)
   assert.equal(await page.getByRole('textbox',{name:/希望数量/}).inputValue(),'100')
   await press('見積条件を確認')
   await see('見積依頼の下書き')
-  await report('expired')
+  await report('expired',checkQuote)
   await press(back)
   await change('ready')
   await button(add).waitFor()
+  const checkDraft=await openCase(t,false)
   await page.evaluate(()=>{window.buttons=[]})
   await press(add)
   await see('カート')
@@ -348,7 +357,7 @@ for(const width of [390,1280])test('history keeps the previous file separate and
   await press('注文内容を確認')
   await press('確認を完了')
   await see('注文内容を確認しました')
-  await report('valid')
+  await report('valid',checkDraft)
   assert.equal(page.url(),url)
   await old.reload()
   await original.press('別の審査済み見本で数量を選ぶ')
