@@ -10,10 +10,12 @@ import { caseId, caseReceiver } from './commerce-db'
 
 // Reuse exactly the same selections, fingerprints and access checks across the
 // single-connection rehearsal and the separately guarded PostgreSQL run.
-export async function proposal(quantity: number, requestId: string, scope: ClientScope = buyer) {
+export async function proposal(quantity: number, requestId: string, scope: ClientScope = buyer, design:'D1'|'D2'='D1') {
   const choices = sampleChoices.map(shop => ({...shop,scope}))
   const root = choices[0]
-  const line = selectLine(root, quantity, null)
+  const selected = choices.filter(shop => shop.offer===root.offer && shop.design?.revision===design)
+  assert.equal(selected.length,1)
+  const line = selectLine(selected[0], quantity, null)
   assert.equal(line.state, 'line')
   const cart = [line]
   const summary = reviewCart(root, cart, 'transfer', choices)

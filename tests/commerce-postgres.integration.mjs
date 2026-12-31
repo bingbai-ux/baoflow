@@ -122,6 +122,55 @@ async function race(first, second, otherPid, original, competing, {dropReply = f
   return [winner, other.value]
 }
 
+// D1 is already committed. D2 is a different selection for the same 100 cups,
+// so this must reach the insert rather than the duplicate-selection guard.
+async function expireAfterInsert(first, second, prior) {
+  const id = randomUUID()
+  const args = await proposal(100, id, undefined, 'D2')
+  const [line] = args[0].lines
+  assert.deepEqual([line.quantity, line.delivery.kind, line.design.revision], [100, 'bulk', 'D2'])
+  const read = async (db, request) =>
+    (await db.query('select draft from exercise_review where request_id=$1', [request])).rows
+  const original = await read(second, prior.requestId)
+  assert.equal(original.length, 1)
+  assert.equal(original[0].draft.lines[0].design.revision, 'D1')
+  const times = []
+  let inserted = 0, clock = expiry - 1
+  const receiver = caseReceiver({
+    transaction: run => first.transaction(tx => run({
+      async query(statement, values) {
+        const result = await tx.query(statement, values)
+        if (/^insert into exercise_review\b/i.test(statement)) {
+          clock = expiry
+          inserted++
+          const own = await read(tx, id)
+          assert.equal(own.length, 1)
+          assert.deepEqual(own[0].draft.lines, [line])
+          // Plain reads only. status() would wait for the still-open case lock.
+          assert.deepEqual(await read(second, id), [])
+          assert.deepEqual(await read(second, prior.requestId), original)
+        }
+        return result
+      },
+    })),
+  }, {
+    // Keep the catalog fixed so only a fresh recipient clock can detect expiry.
+    catalog: () => catalogAt(expiry - 1),
+    factoryNow: () => { times.push(clock); return clock },
+  })
+  const result = await receiver.accept(...args)
+  assert.equal(inserted, 1)
+  assert.equal(times[0], expiry - 1)
+  assert.equal(times.at(-1), expiry)
+  assert.equal(result.state, 'quote')
+  for (const db of [first, second]) {
+    assert.deepEqual(await read(db, id), [])
+    assert.equal(await caseReceiver(db).status(id), null)
+    assert.deepEqual(await read(db, prior.requestId), original)
+    assert.deepEqual(await caseReceiver(db).status(prior.requestId), prior)
+  }
+}
+
 const sandbox = startSandbox()
 let step = 'verify isolated project'
 try {
@@ -174,6 +223,9 @@ try {
     assert.deepEqual(held, expected)
     assert.equal(expired.state, 'quote')
     assert.equal(await restored.status(fresh[0].requestId), null)
+    step = 'expiry after direct shipment insert, observer visibility and rollback'
+    await expireAfterInsert(first, second, expected)
+    assert.equal(await count(), '1')
     step = 'receipt recovery across expiry and changes to the requesting actor or company'
     await verifyReceiptBoundaries(second, expected)
     assert.deepEqual(await restored.status(requestId), expected)
@@ -187,4 +239,4 @@ try {
 } finally {
   sandbox.close()
 }
-console.log('PASS isolated PostgreSQL: 2 backends, 4 verified lock waits, 1 rollback, 1 recovered receipt, conflicts and unauthorized access blocked, expiry rechecked, 1 unchanged draft. Sandbox removed.')
+console.log('PASS isolated PostgreSQL: 2 backends, 4 verified lock waits, 2 rollbacks, 1 recovered receipt, conflicts and unauthorized access blocked, expiry rechecked after insert, 0 new drafts visible, 1 unchanged draft. Sandbox removed.')
