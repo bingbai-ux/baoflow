@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import {test} from 'node:test'
 import {buyer,priceBook} from './fixtures/standard-cup'
 import {captureFactoryTerms,linkedCupOffer,readAssignedCup} from '../src/lib/product/factory-reply'
+import {captureCupPricing} from '../src/lib/product/catalog'
 import {reviewTier} from '../src/lib/contracts/catalog'
 
 import {cupReplyExample} from './fixtures/product-reply'
@@ -83,7 +84,7 @@ test('unresolved handover locations always need a new quote, including full-widt
   }
   assert.equal((await prepare('青葉倉庫 第2出荷口'))?.state,'quote')
   const reviewed={...reply,factory_response:{line:{...line,supply_terms:{...line.supply_terms,named_place:'青葉倉庫 第2出荷口'}}}}
-  const next={...selected,review:captureFactoryTerms('20000000-0000-4000-8000-000000000539',source,master,selected,reviewed)}
+  const next={...selected,review:captureFactoryTerms(source,master,selected,reviewed,now)}
   const named=await linkedCupOffer(source,master,buyer,next,reviewed,now)
   assert.equal(named?.state,'review')
   assert.equal(named.manufacture,false)
@@ -130,14 +131,13 @@ test('the assigned master is independent from the price copy on capture, display
   assert.notEqual(master,source.pricing!.master)
   assert.notEqual(current.master,master)
   assert.equal((await read())?.price?.tiers[0].grossJpy,2787)
-  const nextId='20000000-0000-4000-8000-000000000540'
   for(const changed of [null,{...master,diagram:null},
     {...master,diagram:{...master.diagram,sha256:'c'.repeat(64)}},
     {...master,minimumUnits:99},
     {...master,detail:{...master.detail,basis:{...master.detail.basis,reference:'再測定した寸法'}}},
     {...master,detail:{...master.detail,rollRadiusMm:0}},
     {...master,carton:{...master.carton,packing:{...master.carton.packing,grossGrams:1400}}}]){
-    assert.throws(()=>captureFactoryTerms(nextId,source,changed,selected,reply),/原本/)
+    assert.throws(()=>captureFactoryTerms(source,changed,selected,reply,now),/原本/)
     const result=await linkedCupOffer(source,changed,buyer,selected,reply,now)
     assert.equal(result?.state,'quote')
     assert.deepEqual([result.offer.price,result.offer.packing,result.manufacture],[null,null,false])
@@ -147,4 +147,66 @@ test('the assigned master is independent from the price copy on capture, display
   assert.equal(await read(),null)
   assert.equal(source.pricing!.master.diagram?.sha256,'b'.repeat(64))
   assert.equal((await readAssignedCup(selected.review.id,target,{...current,master:structuredClone(master)}))?.price?.tiers[0].grossJpy,2787)
+})
+
+test('review cannot be minted from a discrepant answer and resurrected by editing the factory line',async()=>{
+  const invalid=[
+    {...reply,status:'rejected' as const},{...reply,moq:200},{...reply,total_billing_tax_jpy:2786},
+    {...reply,deal_id:productId},{...reply,price_revision:productId},
+    ...[{pcs_per_carton:20},{gross_weight_kg:1.4},{carton_h_cm:23},{moq:500},{quantity:5000},
+      {variant_id:dealId},{product_id:variantId}].map(change=>({...reply,factory_response:{line:{...line,...change}}})),
+  ]
+  for(const answer of invalid){
+    assert.equal((await linkedCupOffer(source,master,buyer,selected,answer,now))?.state,'quote')
+    assert.throws(()=>captureFactoryTerms(source,master,selected,answer,now),/工場|見積/)
+  }
+  assert.throws(()=>captureFactoryTerms(source,master,selected,reply,Date.parse('2027-01-05T15:00:00Z')))
+  assert.notEqual(captureFactoryTerms(source,master,selected,reply,now).id,selected.review.id)
+  const unreviewed={...selected,review:null}
+  assert.equal((await linkedCupOffer(source,master,buyer,unreviewed,reply,now))?.state,'quote')
+  const review=captureFactoryTerms(source,master,unreviewed,reply,now)
+  const result=await linkedCupOffer(source,master,buyer,{...unreviewed,review},reply,now)
+  assert.equal(result?.state,'review')
+  assert.equal(result.offer.price.factoryReviewId,review.id)
+  assert.equal(result.offer.price.tiers[0].grossJpy,2787)
+})
+
+test('a damaged pricing drawing holds the price while the independent good drawing remains readable',async()=>{
+  const pricing=source.pricing!
+  const broken={...pricing,master:{...pricing.master,detail:{...pricing.master.detail,rollRadiusMm:0}}}
+  const result=await linkedCupOffer({...source,pricing:broken},master,buyer,selected,reply,now)
+  assert.equal(result?.state,'quote')
+  assert.equal(result.offer.price,null)
+  assert.equal((await linkedCupOffer(source,master,buyer,selected,reply,now))?.state,'review')
+})
+
+test('the pricing record rejects an impossible local day before any factory approval',()=>{
+  for(const expiresAt of ['2027-02-30T00:00:00Z','2027-02-29T09:00:00+09:00','2027-01-31T24:00:00Z','2027-01-31']){
+    assert.throws(()=>captureCupPricing(master,{...priceBook,expiresAt}),/有効期限/)
+  }
+  assert.doesNotThrow(()=>captureCupPricing(master,{...priceBook,expiresAt:'2028-02-29T02:00:00+09:00'}))
+})
+
+test('editing the review identifier or moving the evaluation before approval cannot authorize the old terms',async()=>{
+  const id='20000000-0000-4000-8000-000000000903'
+  const forged={...selected,review:{...selected.review,id}}
+  assert.equal((await linkedCupOffer(source,master,buyer,forged,reply,now))?.state,'quote')
+  assert.equal(await readAssignedCup(id,{scope:buyer,dealId},{source,master,selected:forged,reply,nowMs:now}),null)
+  const fresh={...selected,review:captureFactoryTerms(source,master,selected,reply,now+1)}
+  assert.equal((await linkedCupOffer(source,master,buyer,fresh,reply,now))?.state,'quote')
+  assert.equal((await linkedCupOffer(source,master,buyer,fresh,reply,now+1))?.state,'review')
+})
+
+test('only a separate confirmation number is public, never the drawing, customer or staff reference',async()=>{
+  const privateIds=[master.diagram.id,buyer.actorId,buyer.clientId,selected.factoryId,selected.dealId]
+  const minted=captureFactoryTerms(source,master,selected,reply,now)
+  assert.equal(privateIds.includes(minted.id),false)
+  for(const id of privateIds){
+    // Simulate a mistaken import. Even a self-consistent old record must be withheld.
+    const fields=JSON.parse(minted.content)
+    fields[0]=id
+    const replaced={...selected,review:{...minted,id,content:JSON.stringify(fields)}}
+    assert.equal((await linkedCupOffer(source,master,buyer,replaced,reply,now))?.state,'quote')
+    assert.equal(await readAssignedCup(id,{scope:buyer,dealId},{source,master,selected:replaced,reply,nowMs:now}),null)
+  }
 })

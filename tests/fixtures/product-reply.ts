@@ -23,6 +23,5 @@ const reply:CupReply={status:'approved',id:choice.quoteId,deal_id:dealId,factory
   moq:100,quantity:100,quantity_unit:'個',selling_price_jpy:25.33,total_billing_jpy:2533,total_billing_tax_jpy:2787,
   factory_response:{line}}
 
-const reviewId='20000000-0000-4000-8000-000000000538'
-const selected={...choice,review:captureFactoryTerms(reviewId,source,master,choice,reply)}
+const selected={...choice,review:captureFactoryTerms(source,master,choice,reply,now)}
 export const cupReplyExample={source,master,now,dealId,variantId,productId,selected,line,reply}

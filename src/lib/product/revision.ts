@@ -2,7 +2,7 @@ import type { DesignRef, Product } from '../contracts/catalog'
 import { sameProduct } from '../contracts/catalog'
 import type { StaffScope } from '../contracts/work'
 import { artworkId, artworkDigest, proofState, type Proof } from '../process/artwork'
-import { inspectCup, checkMaster, publicContent, reviewContent, reviewedCup, type CupRevision, type CupSource } from './catalog'
+import { productTimestamp as stamp, inspectCup, checkMaster, publicContent, reviewContent, reviewedCup, type CupRevision, type CupSource } from './catalog'
 
 export { reviewedCup, type CupRevision } from './catalog'
 export type ReviewItem='drawing'|'material'|'packing'|'food'|'rights'
@@ -52,16 +52,6 @@ export type LinkedProof=Reference & Readonly<{
   clientId:string; designId:string; designRevision:string; proofId:string; digest:string
   dealId:string; variantId:string; orderId:string; proof:Proof
 }>
-function stamp(at:string) {
-  if (typeof at!=='string'||!/^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)$/.test(at))
-    return NaN
-  const day=Date.parse(at.slice(0,10))
-  if (!Number.isFinite(day)||new Date(day).toISOString().slice(0,10)!==at.slice(0,10)) return NaN
-  const extra=at.match(/\.(\d+)/)?.[1].padEnd(6,'0').slice(3)
-  const value=Date.parse(at)*1000+Number(extra??0)
-  return Number.isSafeInteger(value)?value:NaN
-}
-
 // phase1_proofs is newest first, with file ID as its tie-breaker. Neither
 // an out-of-order copy nor two answers by one party can count as approval.
 function intact(proof:Proof) {

@@ -149,6 +149,16 @@ export function reviewedCup(master:CupRevision):Reference {
     packingRevision:master.carton.packing.packingRevision,factoryId:master.carton.factoryId}
 }
 
+export function productTimestamp(at:string) {
+  if (typeof at!=='string'||!/^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)$/.test(at))
+    return NaN
+  const day=Date.parse(at.slice(0,10))
+  if (!Number.isFinite(day)||new Date(day).toISOString().slice(0,10)!==at.slice(0,10)) return NaN
+  const extra=at.match(/\.(\d+)/)?.[1].padEnd(6,'0').slice(3)
+  const value=Date.parse(at)*1000+Number(extra??0)
+  return Number.isSafeInteger(value)?value:NaN
+}
+
 type CupPricing=Readonly<{master:CupRevision;original:string}>
 function priceTerms(price:PriceBook) {
   return [price.clientId,price.sku,price.specRevision,price.packingRevision,price.priceRevision,price.unit,
@@ -159,6 +169,7 @@ function priceTerms(price:PriceBook) {
 // Record once with the initial pricing decision. The original stays on the
 // supply side. Do not regenerate it from a later request or a basket.
 export function captureCupPricing(master:CupRevision,price:PriceBook):CupPricing {
+  if(!Number.isFinite(productTimestamp(price.expiresAt)))throw Error('価格の有効期限の日時と時差を確認してください。')
   const original=JSON.stringify([reviewedCup(master).content,priceTerms(price)])
   // The price record may be stored separately from the artwork master.
   return {original,master}
@@ -185,42 +196,49 @@ function currentPrice(pricing:CupPricing|null|undefined,product:Product,carton:C
   if (!master||!detail||!matchingMaterial(product,detail.material)||
       detail.material.revision!==material.revision||detail.material.basis.reference!==material.basis.reference||
       price.tiers.some(t=>t.quantity<master.minimumUnits))return false
-  const content=reviewContent(master,checkMaster(master))
-  if(!content||pricing.original!==JSON.stringify([content,priceTerms(price)]))return false
-  const presented={...master,product,carton}
-  return content===reviewContent(presented,checkMaster(presented))
+  try {
+    const content=reviewContent(master,checkMaster(master))
+    if(!content||pricing.original!==JSON.stringify([content,priceTerms(price)]))return false
+    const presented={...master,product,carton}
+    return content===reviewContent(presented,checkMaster(presented))
+  } catch {
+    // An invalid private copy must withhold the price, even when the public carton is valid.
+    return false
+  }
 }
 
 // Material, selected factory and revision must agree before the carton can be
 // published. An unavailable carton must not carry a stale personal price book.
-export function cupReader(source:CupSource):SupplyReader {
-  return { async offer(scope,key):Promise<CatalogOffer|null> {
-    if (scope?.role!=='client'||!artworkId.test(scope.actorId)||!artworkId.test(scope.clientId)||
-        source.buyer.role!=='client'||source.buyer.actorId!==scope.actorId||
-        source.buyer.clientId!==scope.clientId||!key||!sameProduct(source.product,key)) return null
-    const product=publicProduct(source.product),m=source.material
-    if (!matchingMaterial(product,m)) return null
-    const selected=source.cartons.filter(c=>c.packing?.packingRevision===source.supply.packingRevision)
-    const row=selected[0]
-    const packing=selected.length===1&&artworkId.test(row.factoryId)&&row.factoryId===source.supply.factoryId&&
-      row.materialRevision===m.revision?publicPacking(product,row.packing):null
-    const p=source.price
-    if (!packing||!p||!sameProduct(product,p)||p.clientId!==scope.clientId||
-        p.packingRevision!==packing.packingRevision||p.unit!==product.unit||p.currency!=='JPY'||
-        !artworkId.test(p.priceRevision)||!Number.isFinite(Date.parse(p.expiresAt))||p.basis?.kind!=='synthetic'||
-        !label(p.basis.reference)||!Array.isArray(p.tiers)||
-        p.tiers.some(t=>!artworkId.test(t.quoteId)||t.unit!==p.unit||t.specRevision!==p.specRevision||
-          t.priceRevision!==p.priceRevision||!positive(t.unitJpy)||!validQuantity(t.netJpy)||
-          !validQuantity(t.quantity)||!validQuantity(t.grossJpy))||
-        !currentPrice(source.pricing,product,row,m,p)) return {product,packing,price:null}
-    // The consumer still runs reviewTier for quantity, expiry, tax and ambiguity.
-    return {product,packing,price:{
-      sku:p.sku,specRevision:p.specRevision,packingRevision:p.packingRevision,
-      clientId:p.clientId,unit:p.unit,priceRevision:p.priceRevision,expiresAt:p.expiresAt,currency:p.currency,
-      basis:evidence(p.basis),tiers:p.tiers.map(t=>({
-        specRevision:t.specRevision,priceRevision:t.priceRevision,unit:t.unit,quoteId:t.quoteId,
-        quantity:t.quantity,unitJpy:t.unitJpy,netJpy:t.netJpy,grossJpy:t.grossJpy,
-      })),
-    }}
+export function cupOfferFor(source:CupSource,scope:ClientScope,key:ProductKey):CatalogOffer|null {
+  if (scope?.role!=='client'||!artworkId.test(scope.actorId)||!artworkId.test(scope.clientId)||
+      source.buyer.role!=='client'||source.buyer.actorId!==scope.actorId||
+      source.buyer.clientId!==scope.clientId||!key||!sameProduct(source.product,key)) return null
+  const product=publicProduct(source.product),m=source.material
+  if (!matchingMaterial(product,m)) return null
+  const selected=source.cartons.filter(c=>c.packing?.packingRevision===source.supply.packingRevision)
+  const row=selected[0]
+  const packing=selected.length===1&&artworkId.test(row.factoryId)&&row.factoryId===source.supply.factoryId&&
+    row.materialRevision===m.revision?publicPacking(product,row.packing):null
+  const p=source.price
+  if (!packing||!p||!sameProduct(product,p)||p.clientId!==scope.clientId||
+      p.packingRevision!==packing.packingRevision||p.unit!==product.unit||p.currency!=='JPY'||
+      !artworkId.test(p.priceRevision)||!Number.isFinite(productTimestamp(p.expiresAt))||p.basis?.kind!=='synthetic'||
+      !label(p.basis.reference)||!Array.isArray(p.tiers)||
+      p.tiers.some(t=>!artworkId.test(t.quoteId)||t.unit!==p.unit||t.specRevision!==p.specRevision||
+        t.priceRevision!==p.priceRevision||!positive(t.unitJpy)||!validQuantity(t.netJpy)||
+        !validQuantity(t.quantity)||!validQuantity(t.grossJpy))||
+      !currentPrice(source.pricing,product,row,m,p)) return {product,packing,price:null}
+  // The consumer still runs reviewTier for quantity, expiry, tax and ambiguity.
+  return {product,packing,price:{
+    sku:p.sku,specRevision:p.specRevision,packingRevision:p.packingRevision,
+    clientId:p.clientId,unit:p.unit,priceRevision:p.priceRevision,expiresAt:p.expiresAt,currency:p.currency,
+    basis:evidence(p.basis),tiers:p.tiers.map(t=>({
+      specRevision:t.specRevision,priceRevision:t.priceRevision,unit:t.unit,quoteId:t.quoteId,
+      quantity:t.quantity,unitJpy:t.unitJpy,netJpy:t.netJpy,grossJpy:t.grossJpy,
+    })),
   }}
+}
+
+export function cupReader(source:CupSource):SupplyReader {
+  return {async offer(scope,key){return cupOfferFor(source,scope,key)}}
 }
