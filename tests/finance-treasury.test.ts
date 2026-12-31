@@ -2,13 +2,19 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import { PDFDocument } from 'pdf-lib'
-import { exerciseNow, order100, sales } from './fixtures/standard-cup'
+import { buyer, exerciseNow, order100, sales } from './fixtures/standard-cup'
+import { officer, supplierExercise } from './fixtures/finance'
+import { warehouseExample } from './fixtures/finance-warehouse-check'
 import type { Money } from '../src/lib/contracts/operations'
 import { authorizeTransfer, compareRoutes, mockPayout, reconcileTransfer, reviewTransfer, transferCost,
   type Approval, type CheckedPayable, type PayoutReceipt, type RouteQuote, type TransferDraft,
   type TransferFact, type TransferIntent, type TreasuryPolicy } from '../src/lib/finance/treasury'
 import { accountingReview, mockAccounting, type Mapping, type Source } from '../src/lib/finance/accounting'
-import { amount } from '../src/lib/finance/check'
+import { amount, isoDay } from '../src/lib/finance/check'
+import { reconcileCollections } from '../src/lib/finance/collections'
+import { exerciseRecords } from '../src/lib/finance/exercise'
+import { reserveSettlement } from '../src/lib/finance/settlement'
+import { reviewWarehouseBill } from '../src/lib/finance/warehouse'
 
 const nowMs=Date.parse(exerciseNow)
 const companyId='BAO-DEMO',supplierId='vendor-DEMO',accountId='confirmed-A'
@@ -125,6 +131,75 @@ test('CASH-004 | 日付や追加費用が不明。入金予定、契約、未回
   assert.deepEqual(cashTiming([spend[0],advance,balance]),unknown)
   for(const sequence of [undefined,2])
     assert.deepEqual(cashTiming([...spend,{...advance,sequence},balance]),unknown)
+})
+
+test('CASH-004 | 紙カップの決済・仕入先受取・自社着金は別日。未回収と追加費用不明を残す',async()=>{
+  const {requests,sources}=exerciseRecords(order100,buyer,'settled',nowMs,42)
+  const [request]=requests
+  const supplier=await supplierExercise('CASH')
+  const {draft,fact,receipt,policy}=supplier
+  const {docs,ref,officer:warehouseOfficer}=warehouseExample()
+  // BankMatch has no posting date. Only this test supplies a separate dated
+  // credit, independently of the checkout capture and supplier receipt.
+  const credit={companyId:'DEMO-company',fundingId:'DEMO-bank',dealId,agreementId:order100.agreementId,seq:1,
+    requestId:'DEMO-ADV',state:'confirmed',
+    providerId:'TEST-DEMO-ADV',version:4,reportId:'report-DEMO-ADV',statementId:'payout-TEST-DEMO-ADV',
+    currency:'JPY',netJpy:1352,creditedOn:'2027-01-08'}
+  const originals=()=>({order100,requests,credit,match:sources.bank.match(request),
+    charge:sources.checkout.lookup(request),notices:sources.checkout.notifications(request),
+    draft,fact,receipt,policy,approvals:supplier.approvals,bytes:supplier.bytes,docs,ref})
+  const before=structuredClone(originals())
+  const incoming=reconcileCollections(order100,requests,sources)
+  assert.deepEqual(incoming.holds,[])
+  assert.deepEqual([order100.invoice.total_jpy,incoming.creditedJpy,incoming.merchantFeeJpy,
+    incoming.bankNetJpy,incoming.remainingJpy],[2787,1394,42,1352,1393])
+  const match=sources.bank.match(request)
+  assert.ok(match)
+  const capturedOn=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Tokyo',
+    year:'numeric',month:'2-digit',day:'2-digit'}).format(match.fact.capturedMs)
+  const asOf='2027-01-08'
+  const creditedOn=(row:typeof credit|null)=>{
+    if(!row || row.state!=='confirmed' || !isoDay(row.creditedOn) || !isoDay(capturedOn) ||
+      row.creditedOn<capturedOn || row.creditedOn>asOf || incoming.holds.length ||
+      row.companyId!==policy.companyId || row.fundingId!==policy.fundingId ||
+      row.dealId!==match.fact.dealId || row.agreementId!==match.fact.agreementId || row.seq!==match.fact.seq ||
+      row.statementId!==match.statementId || row.reportId!==match.reportId ||
+      row.requestId!==request.requestId || row.providerId!==match.fact.providerId ||
+      row.version!==match.fact.version || row.currency!==match.fact.currency ||
+      row.netJpy!==incoming.bankNetJpy)return null
+    return row.creditedOn
+  }
+  assert.equal(capturedOn,'2027-01-05')
+  assert.equal(creditedOn(credit),'2027-01-08')
+  assert.equal(creditedOn(null),null)
+  for(const change of [{state:'plan'},{creditedOn:'2027-01-04'},{creditedOn:'2027-01-09'},
+    {dealId:'other'},{agreementId:'other'},{seq:2},{version:3},{companyId:'other'},{fundingId:'other'},
+    {currency:'USD'},{statementId:'other'},
+    {reportId:'other'},{requestId:'other'},{providerId:'other'},{netJpy:1394},{creditedOn:''}])
+    assert.equal(creditedOn({...credit,...change}),null)
+
+  // Inspect the approved bundle in memory. No transfer, journal or store.
+  let inspected=0
+  await reserveSettlement(officer,supplier.requestId,supplier.reader,{reserve:async(record,bytes)=>{
+    inspected++
+    assert.deepEqual(record.order,order100)
+    assert.deepEqual(bytes,before.bytes)
+    assert.equal(reconcileTransfer(record.intent,mockPayout('domestic',fact),[fact],receipt),'reconciled')
+    assert.deepEqual([record.bill.receivedOn,record.intent.arrivalOn,receipt.receivedOn,receipt.bankDebitJpy],
+      ['2027-01-04','2027-01-07','2027-01-06',1850])
+    return 'new'
+  }})
+  assert.equal(inspected,1)
+  const freight=draft.payables.find(row=>row.match.kind==='freight')?.payable.amount ?? null
+  assert.equal(freight,null)
+  const storage=reviewWarehouseBill(warehouseOfficer,docs.offer,docs.terms,docs.report,docs.invoice)
+  assert.deepEqual([ref.clientId,ref.dealId,storage.clientId],[order100.clientId,order100.dealId,order100.clientId])
+  assert.deepEqual([ref.contractRevision,ref.reportRevision,ref.invoiceVersion,storage.month,storage.fees.total],
+    ['storage-v3',1,1,'2025-12',407])
+  assert.notEqual(ref.companyId,policy.companyId)
+  // A customer storage invoice cannot fill the missing expense. The partially
+  // collected order has no dated debit either. Do not run the fixed 1M example.
+  assert.deepEqual(originals(),before)
 })
 
 test('合成の国内請求PDF → 2発注の検収と前金 → 模擬振込 → 消込 → MFの再照合',async()=>{
