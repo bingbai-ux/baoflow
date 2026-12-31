@@ -37,11 +37,46 @@ assert.match(baseline,/^[a-f0-9]{40}$/)
 assert.equal(git('diff','--name-only',baseline,'HEAD','--','src/app','src/lib/actions','src/lib/supabase','.github'),'')
 const area=/^src\/(?:lib|components)\/(contracts|product|commerce|finance|growth)\//
 const input=[...files].filter(f=>area.test(f)&&/\.tsx?$/.test(f))
+// Check owner boundaries even for erased imports. Only executable edges can loop at runtime.
+function imports(file,source){
+  const tree=ts.createSourceFile(file,source,ts.ScriptTarget.Latest,true)
+  const entries=[]
+  const onlyTypes=bindings=>bindings?.elements?.length>0&&bindings.elements.every(e=>e.isTypeOnly)
+  function walk(node){
+    if(ts.isImportDeclaration(node)){
+      const c=node.importClause
+      entries.push([node.moduleSpecifier.text,!!c?.isTypeOnly||(!c?.name&&onlyTypes(c?.namedBindings))])
+    }else if(ts.isExportDeclaration(node)&&node.moduleSpecifier){
+      entries.push([node.moduleSpecifier.text,node.isTypeOnly||onlyTypes(node.exportClause)])
+    }else if(ts.isImportTypeNode(node)&&ts.isLiteralTypeNode(node.argument)){
+      entries.push([node.argument.literal.text,true])
+    }else if(ts.isCallExpression(node)&&(node.expression.kind===ts.SyntaxKind.ImportKeyword||
+      (ts.isIdentifier(node.expression)&&node.expression.text==='require'))){
+      assert.ok(node.arguments.length&&ts.isStringLiteralLike(node.arguments[0]),'Check non-static module in '+file)
+      entries.push([node.arguments[0].text,false])
+    }else if(ts.isImportEqualsDeclaration(node)&&ts.isExternalModuleReference(node.moduleReference)){
+      entries.push([node.moduleReference.expression.text,node.isTypeOnly])
+    }
+    ts.forEachChild(node,walk)
+  }
+  walk(tree)
+  return entries
+}
+assert.deepEqual(imports('test.ts',`import type { A } from './a'
+import {type B} from './b'
+import {type C, d} from './c'
+export type {E} from './e'
+export * from './f'
+import './g'
+const h=import('./h')`),[
+  ['./a',true],['./b',true],['./c',false],['./e',true],['./f',false],['./g',false],['./h',false]
+])
 const graph=new Map()
+let erased=0
 for(const file of input){
-  const refs=ts.preProcessFile(readFileSync(file,'utf8'),true,true).importedFiles
+  const refs=imports(file,readFileSync(file,'utf8'))
   const edges=[]
-  for(const {fileName:name} of refs){
+  for(const [name,typeOnly] of refs){
     if(!/^(?:@\/|\.)/.test(name))continue
     const p=name.startsWith('@/')?'src/'+name.slice(2):path.join(path.dirname(file),name)
     if(!area.test(p)||p.endsWith('.css'))continue
@@ -50,7 +85,8 @@ for(const file of input){
     const [,owner]=file.match(area)
     const [,next]=target.match(area)
     assert.ok(owner===next||next==='contracts','Use a shared interface: '+file+' -> '+target)
-    edges.push(target)
+    if(typeOnly)erased++
+    else edges.push(target)
   }
   graph.set(file,edges)
 }
@@ -65,4 +101,4 @@ function visit(file){
 }
 for(const file of input)visit(file)
 console.log('Verified',ids.length,'IDs, 10 mock entries,',screenshots.length,'images,',
-  input.length,'source files,',Array.from(graph.values()).flat().length,'local imports, no new routes or migrations')
+  input.length,'source files,',Array.from(graph.values()).flat().length,'runtime links,',erased,'type links, no new routes or migrations')
