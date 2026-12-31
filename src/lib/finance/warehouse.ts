@@ -9,11 +9,16 @@ import { stockReview, storageReview, type Consumption, type StorageTerms } from 
 type Holding = PackingKey & Readonly<{
   clientId: string; itemId: string; locationId: string; unit: string
 }>
-type Movement = Pick<InventoryTxRow,'id'|'item_id'|'quantity_unit'|'tx_type'|'quantity_delta'|'occurred_on'>
+type Movement = Pick<InventoryTxRow,'id'|'item_id'|'quantity_unit'|'tx_type'|'quantity_delta'|'occurred_on'|'created_at'>
 export type WarehouseMonth = Holding & Readonly<{
   month: string; contractRevision: string; evidenceId: string; verified: boolean
   openingUnits: number; closingUnits: number; countedCartons: number; movements: readonly Movement[]
 }>
+
+const holdingKeys=['clientId','itemId','locationId','unit','packingRevision','specRevision','sku'] as const
+function sameHolding(expected:Holding,actual:Holding){
+  return !!actual && holdingKeys.every(k=>expected[k]===actual[k])
+}
 
 function packageFor(holding:Holding,offer:CatalogOffer) {
   const {product,packing}=offer
@@ -31,8 +36,7 @@ function packageFor(holding:Holding,offer:CatalogOffer) {
 export function reviewWarehouseBill(actor:StaffScope,offer:CatalogOffer,
   terms:StorageTerms & {taxRate:number; holding:Holding},statement:WarehouseMonth,bill:StorageInvoiceSnapshot) {
   const packing=packageFor(terms.holding,offer)
-  const keys=['clientId','itemId','locationId','unit','packingRevision','specRevision','sku'] as const
-  check(keys.every(k=>terms.holding[k]===statement[k]) && terms.clientId===statement.clientId &&
+  check(sameHolding(terms.holding,statement) && terms.clientId===statement.clientId &&
     terms.month===statement.month && terms.method==='end_of_month' &&
     statement.contractRevision===terms.revision && statement.verified===true &&
     id(statement.evidenceId) && bill.input.basis===statement.evidenceId && bill.input.tax_rate===terms.taxRate,
@@ -45,10 +49,22 @@ export function reviewWarehouseBill(actor:StaffScope,offer:CatalogOffer,
     check(id(movement.id) && !seen.has(movement.id) && movement.item_id===statement.itemId &&
       movement.quantity_unit===statement.unit && isoDay(movement.occurred_on) &&
       movement.occurred_on.slice(0,7)===statement.month &&
+      typeof movement.created_at==='string' && isoDay(movement.created_at.slice(0,10)) &&
+      /T\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(movement.created_at) &&
+      Date.parse(movement.created_at)<=Date.parse(bill.created_at) &&
       ((movement.tx_type==='inbound' && amount(movement.quantity_delta,1)) ||
        (movement.tx_type==='outbound' && amount(-movement.quantity_delta,1))),
     '月報の入出庫に重複、未照合の調整または対象外の明細があります')
     seen.add(movement.id)
+  }
+  // Inventory history can arrive newest-first. Replay by operating day and
+  // creation time, never by array order or an arbitrary UUID tie-break.
+  const ordered=[...statement.movements].sort((a,b)=>
+    Date.parse(a.occurred_on)-Date.parse(b.occurred_on) || Date.parse(a.created_at)-Date.parse(b.created_at))
+  for(const [index,movement] of ordered.entries()){
+    const last=ordered[index-1]
+    check(!last || last.occurred_on!==movement.occurred_on ||
+      Date.parse(last.created_at)<Date.parse(movement.created_at),'同日の入出庫順を確認してください')
     units+=movement.quantity_delta
     check(amount(units),'入出庫の順序と残数を確認してください')
     if(movement.tx_type==='inbound')inbound++
@@ -65,18 +81,18 @@ export function reviewWarehouseBill(actor:StaffScope,offer:CatalogOffer,
   return {...review,units,cartons:statement.countedCartons,volumeM3}
 }
 
-export type Arrival = Readonly<{
-  orderId: string; itemId: string; clientId: string; locationId: string; unit: string
+export type Arrival = Holding & Readonly<{
+  orderId: string
   eta: string; quantity: number; confidence: 'confirmed' | 'tentative'
 }>
 export type Forecast = Holding & Readonly<{
   asOf: string; revision: number; consentId: string; consentActive: boolean
-  history: readonly Consumption[]; arrivals: readonly Arrival[]
+  history: readonly (Consumption & Holding)[]; arrivals: readonly Arrival[]
   leadDays: Readonly<Record<'approval'|'artwork'|'production'|'inspection'|'freight'|'customs'|'local'|'buffer',number>>
   safetyUnits: number; warningDays: number; coverDays: number; minimumUnits: number; multiple: number
 }>
 export type Balance = Readonly<{
-  stock: Stock; reservations: readonly Reservation[]; dispatches: readonly Dispatch[]; counted: number
+  holding: Holding; stock: Stock; reservations: readonly Reservation[]; dispatches: readonly Dispatch[]; counted: number
 }>
 const dayMs=86400000
 const day=(date:string)=>Date.parse(date)/dayMs
@@ -88,9 +104,9 @@ export function forecastReplenishment(buyer:ClientScope,offer:CatalogOffer,balan
   packageFor(plan,offer)
   const {stock,reservations,dispatches,counted}=balance
   const {available}=stockReview(buyer,stock,reservations,dispatches,counted)
-  check(available!==null && amount(counted) && stock.id===plan.itemId && stock.client_id===plan.clientId &&
+  check(sameHolding(plan,balance.holding) && available!==null && amount(counted) && stock.id===plan.itemId && stock.client_id===plan.clientId &&
     stock.unit===plan.unit && plan.consentActive===true && id(plan.consentId),
-  '棚卸、顧客と利用許諾を確認してください')
+  '棚卸の保管場所、商品・梱包版、顧客と利用許諾を確認してください')
   const stages=['approval','artwork','production','inspection','freight','customs','local','buffer'] as const
   const lead=stages.reduce((n,k)=>n+plan.leadDays[k],0)
   check(isoDay(plan.asOf) && amount(plan.revision,1) && stages.every(k=>amount(plan.leadDays[k])) &&
@@ -103,7 +119,7 @@ export function forecastReplenishment(buyer:ClientScope,offer:CatalogOffer,balan
   const evidence=new Set<string>()
   let last:number|undefined,total=0,days=0
   for (const use of plan.history) {
-    check(use.itemId===stock.id && use.clientId===buyer.clientId && use.unit===stock.unit &&
+    check(sameHolding(plan,use) &&
       use.consentId===plan.consentId && id(use.evidenceId) && !evidence.has(use.evidenceId) &&
       (use.source==='pos'||use.source==='declared') && amount(use.quantity) && isoDay(use.from) &&
       isoDay(use.through) && use.from<=use.through && use.through<plan.asOf &&
@@ -117,8 +133,7 @@ export function forecastReplenishment(buyer:ClientScope,offer:CatalogOffer,balan
   const orders=new Set<string>(), arriving=new Map<number,number>()
   let tentative=0
   for(const entry of plan.arrivals){
-    check(entry.clientId===plan.clientId && entry.itemId===plan.itemId && entry.locationId===plan.locationId &&
-      entry.unit===plan.unit && id(entry.orderId) && !orders.has(entry.orderId) && amount(entry.quantity,1) &&
+    check(sameHolding(plan,entry) && id(entry.orderId) && !orders.has(entry.orderId) && amount(entry.quantity,1) &&
       isoDay(entry.eta) && entry.eta>=plan.asOf &&
       (entry.confidence==='confirmed'||entry.confidence==='tentative'),'入荷予定の対象、重複、確度と到着日を確認してください')
     orders.add(entry.orderId)

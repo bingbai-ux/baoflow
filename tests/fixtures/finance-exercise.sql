@@ -73,9 +73,10 @@ create unique index one_receipt_per_attempt on finance_exercise.claim(request_id
   where kind in ('statement','receipt','provider','journal');
 
 -- A projection to suppress duplicate proposals, not an inventory ledger, job
--- queue or purchase instruction. Serialise a customer/item/location together.
+-- queue or purchase instruction. The stock ledger has one location per item.
+-- A location change requires confirmation, never a second open proposal.
 create table finance_exercise.suggestion (
   client_id text not null, item_id text not null, location_id text not null,
   projection jsonb, acknowledged_by text,
-  primary key (client_id,item_id,location_id)
+  primary key (client_id,item_id)
 );

@@ -7,7 +7,7 @@ import type { StaffScope } from '../../src/lib/contracts/work'
 import type { Mapping, MoneyForward, Synchronization } from '../../src/lib/finance/accounting'
 import { admin, check, id } from '../../src/lib/finance/check'
 import { reviewSettlement, reviewSettlementResult, reserveSettlement, type ExerciseStore,
-  type SettlementReader, type SettlementRecord } from '../../src/lib/finance/settlement'
+  type SettlementReader, type SettlementRecord, type VerifiedPayout } from '../../src/lib/finance/settlement'
 import type { Approval, CheckedPayable, PayoutReceipt, TransferDraft, TransferFact,
   TreasuryPolicy } from '../../src/lib/finance/treasury'
 
@@ -83,12 +83,17 @@ export async function reconcileExercise(db:PGlite,actor:StaffScope,requestId:str
     const history=await tx.query<{result:ReturnType<typeof reviewSettlementResult>}>(
       'select result from finance_exercise.observation where request_id=$1 order by seq',[requestId])
     const prior:Synchronization[]=[]
+    let previous:VerifiedPayout|undefined
     for(const {result} of history.rows){
+      if(result.state!=='review'){
+        check(result.fact,'過去の銀行照合の版を確認してください')
+        previous={fact:result.fact,receipt:result.receipt}
+      }
       if(result.journal?.state==='draft') prior.push({attempt:result.journal.candidate,result:'unknown'})
     }
     // This fixture has only same-currency domestic invoices.
     check(record.bill.total.currency==='JPY','外貨の既存帳簿価額を確認してください')
-    const result=reviewSettlementResult(actor,record,evidence,{mapping:map,carryingJpy:record.bill.total.minor,mf,prior})
+    const result=reviewSettlementResult(actor,record,evidence,{mapping:map,carryingJpy:record.bill.total.minor,mf,prior},previous)
     const matched=history.rows.some(({result})=>result.journal?.state==='matched')
     check(!(matched && result.journal?.state==='draft'),'照合済みの会計記録が見つかりません')
     if(result.state==='reconciled'){

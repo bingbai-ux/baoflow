@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, type ReactNode } from 'react'
 import type { ApprovedOrder } from '../../lib/contracts/operations'
 import { contractNotes } from '../../lib/process/contract-terms'
 import type { reconcileCollections } from '../../lib/finance/collections'
@@ -9,11 +9,12 @@ type Props = {
   review: ReturnType<typeof reconcileCollections>
   product: string
   onRecheck: () => void
+  children?: ReactNode
 }
 const yen = (n:number) => n.toLocaleString('ja-JP')+'円'
 
 // The presentation cannot issue a charge, start production, or sync a posting.
-export function SettlementReview({order,review:r,product,onRecheck}:Props) {
+export function SettlementReview({order,review:r,product,onRecheck,children}:Props) {
   const uncertain=r.holds.includes('unverified')
   const pending=r.holds.includes('payout')
   const waiting=r.holds.length>0 || !r.funded
@@ -62,5 +63,6 @@ export function SettlementReview({order,review:r,product,onRecheck}:Props) {
         <button type="button" className="ux-primary" onClick={()=>{initiated.current=true;onRecheck()}}>{uncertain ? '最新の記録で再照合' : '銀行明細と照合する'}</button>
       </div>}
     </section>
+    {children}
   </main>
 }

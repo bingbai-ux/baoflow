@@ -13,11 +13,15 @@ export async function recordSuggestion(db:PGlite,actor:ClientScope,projection:Pr
   check(actor.role==='client' && id(actor.actorId) && actor.clientId===projection.clientId,'この顧客の補充提案を確認できません')
   return db.transaction(async tx=>{
     const key=[projection.clientId,projection.itemId,projection.locationId]
-    await tx.query('insert into finance_exercise.suggestion(client_id,item_id,location_id) values($1,$2,$3) on conflict do nothing',key)
-    const {rows:[entry]}=await tx.query<{projection:Proposal|null;acknowledged_by:string|null;same:boolean}>(
-      'select *,projection=$4::jsonb as same from finance_exercise.suggestion where client_id=$1 and item_id=$2 and location_id=$3 for update',
-      [...key,JSON.stringify(projection)])
+    await tx.query('insert into finance_exercise.suggestion(client_id,item_id,location_id) values($1,$2,$3) on conflict(client_id,item_id) do nothing',key)
+    const {rows:[entry]}=await tx.query<{location_id:string;projection:Proposal|null;acknowledged_by:string|null;same:boolean}>(
+      'select *,projection=$3::jsonb as same from finance_exercise.suggestion where client_id=$1 and item_id=$2 for update',
+      [projection.clientId,projection.itemId,JSON.stringify(projection)])
     const old=entry.projection
+    check(entry.location_id===projection.locationId && (!old ||
+      (old.sku===projection.sku && old.specRevision===projection.specRevision &&
+       old.packingRevision===projection.packingRevision && old.unit===projection.unit)),
+      '補充提案の保管場所と商品・梱包版を確認してください')
     check(!old || (old.revision<projection.revision && old.asOf<=projection.asOf) || entry.same,
       '補充提案の最新版を照合してください')
     check(!acknowledge || (entry.same && projection.action==='propose'),'最新の提案を読み直してください')

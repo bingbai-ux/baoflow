@@ -22,6 +22,7 @@
 .settlement-review summary::after{content:'＋';margin-left:auto}
 .settlement-review details[open] summary::after{content:'－'}
 .settlement-review details{border-top:var(--rule)}
+.settlement-review .settlement-next+details,.settlement-review details[open]+details{margin-top:12px}
 .settlement-due{background:var(--row);padding:12px;margin-bottom:14px}
 @media(max-width:480px){
   .settlement-review .ux-primary{width:100%;min-height:46px}

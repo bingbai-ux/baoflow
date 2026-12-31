@@ -178,7 +178,7 @@ export function mockPayout(kind: RouteQuote['kind'], fact: TransferFact | null):
 }
 
 export function reconcileTransfer(intent: TransferIntent, adapter: PayoutAdapter,
-  notices: readonly TransferFact[], proof: PayoutReceipt | null):
+  notices: readonly TransferFact[], proof: PayoutReceipt | null, previous?: TransferFact):
   'review'|'accepted'|'pending'|'awaiting-receipt'|'reconciled' {
   const current=adapter.current(intent.requestId)
   const aligned=(f: TransferFact)=>f.verified===true && amount(f.revision,1) &&
@@ -194,7 +194,20 @@ export function reconcileTransfer(intent: TransferIntent, adapter: PayoutAdapter
       (seen.has(fact.revision) && seen.get(fact.revision)!==fact.state)) return 'review'
     seen.set(fact.revision,fact.state)
   }
+  // Require a fresh matching notice before considering any durable observation.
   if(seen.get(current.revision)!==current.state) return 'review'
+  if(previous){
+    if(!aligned(previous) || previous.reference!==current.reference || previous.revision>current.revision ||
+      (seen.has(previous.revision) && seen.get(previous.revision)!==previous.state)) return 'review'
+    seen.set(previous.revision,previous.state)
+  }
+  const stages=['accepted','pending','settled']
+  let highest=0
+  for(const [,state] of [...seen].sort(([a],[b])=>a-b)){
+    const rank=stages.indexOf(state)
+    if(rank<highest)return 'review'
+    highest=rank
+  }
   if(current.state!=='settled') return proof ? 'review' : current.state
   if(!proof) return 'awaiting-receipt'
   return proof.reference===current.reference && id(proof.statementId) && id(proof.recipientReceiptId) &&

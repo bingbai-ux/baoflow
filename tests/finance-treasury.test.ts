@@ -212,6 +212,10 @@ test('受付、処理中、受取証跡待ち、重複・逆順からの復旧�
   assert.equal(read(fact,[fact,accepted,fact,pending]),'awaiting-receipt')
   assert.equal(read(fact,[fact,pending,accepted,fact],receipt),'reconciled')
   assert.equal(read(pending,[fact,pending]),'review')
+  const backwards={...accepted,revision:pending.revision+1}
+  assert.equal(read(backwards,[pending,backwards]),'review')
+  assert.equal(reconcileTransfer(intent,mockPayout('domestic',backwards),[backwards],null,pending),'review')
+  assert.equal(reconcileTransfer(intent,mockPayout('domestic',pending),[],null,pending),'review')
   assert.equal(read(fact,[fact,{...fact,state:'pending'}],receipt),'review')
   assert.equal(read(fact,[fact,{...pending,verified:false}],receipt),'review')
   assert.equal(read(fact,[],receipt),'review')

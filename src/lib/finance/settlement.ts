@@ -80,6 +80,8 @@ export async function reserveSettlement(actor: StaffScope, requestId: string, re
   return {state,requestId,next:'reconcile' as const}
 }
 
+export type VerifiedPayout = Readonly<{fact:TransferFact; receipt:PayoutReceipt|null}>
+
 type Evidence = Readonly<{
   route: PayoutAdapter; notices: readonly TransferFact[]; receipt: PayoutReceipt | null
 }>
@@ -87,13 +89,23 @@ type Evidence = Readonly<{
 // Read the archived decision, never a newer supplier invoice. No monthly
 // allocation is added to actual bank fees, no made-up carrying value for FX.
 export function reviewSettlementResult(actor: StaffScope, record: SettlementRecord, evidence: Evidence,
-  accounting: {mapping: Mapping; carryingJpy: number; mf: MoneyForward; prior: readonly Synchronization[]}) {
+  accounting: {mapping: Mapping; carryingJpy: number; mf: MoneyForward; prior: readonly Synchronization[]},
+  previous?:VerifiedPayout) {
   admin(actor)
   const {intent,order,bill,quote}=record
   requireAgreement(order,order,'synthetic')
-  const {route,notices,receipt}=evidence
-  const state=reconcileTransfer(intent,route,notices,receipt)
-  if(state!=='reconciled') return {state} as const
+  // Read the provider once. Keep the last verified result across inconclusive
+  // observations. A prior receipt cannot be silently replaced or withdrawn.
+  const fact=structuredClone(evidence.route.current(intent.requestId))
+  const {notices,receipt}=structuredClone({notices:evidence.notices,receipt:evidence.receipt})
+  const route={kind:evidence.route.kind,current:()=>fact}
+  const state=reconcileTransfer(intent,route,notices,receipt,previous?.fact)
+  const saved=previous?.receipt
+  if(!fact || state==='review' || (saved && (!receipt || state!=='reconciled' ||
+    saved.receivedOn!==receipt.receivedOn || saved.statementId!==receipt.statementId ||
+    saved.recipientReceiptId!==receipt.recipientReceiptId || saved.reviewer.actorId!==receipt.reviewer.actorId)))
+    return {state:'review'} as const
+  if(state!=='reconciled') return {state,fact,receipt:null} as const
   check(receipt,'出金明細と受取証跡を確認してください')
   const {mapping,carryingJpy,mf,prior}=accounting
   check(amount(carryingJpy,1),'請求時の円換算額を確認してください')
@@ -103,5 +115,5 @@ export function reviewSettlementResult(actor: StaffScope, record: SettlementReco
     bankReference:receipt.statementId,amount:intent.destination,carryingJpy,settledJpy:quote.principalJpy,
     feeJpy:intent.debitJpy-quote.principalJpy,state:'reconciled',action:'propose',replaces:null,
   }
-  return {state,receipt,journal:accountingReview(actor,row,mapping,mf,prior)} as const
+  return {state,fact,receipt,journal:accountingReview(actor,row,mapping,mf,prior)} as const
 }

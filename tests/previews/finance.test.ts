@@ -2,8 +2,8 @@ import { test } from 'node:test'
 import { expect } from '@playwright/test'
 import { withPreview } from './preview'
 
-for(const width of [360,1280]){
-  test(`前受金の照合で未着・不一致・再確認と次の担当が分かる（${width}px）`,async()=>{
+for(const width of [320,360,1280]){
+  test(`前受金の照合で未着・不一致・再確認、補充と保管料の根拠が分かる（${width}px）`,async()=>{
     await withPreview('finance',width,async(page,snap)=>{
       const status=page.getByRole('status')
       await expect(status).toContainText('経理')
@@ -16,7 +16,7 @@ for(const width of [360,1280]){
       await expect(start).toBeInViewport()
       await snap('pending')
       await page.keyboard.press('Tab')
-      await expect(page.locator('summary')).toBeFocused()
+      await expect(page.getByText('照合の根拠')).toBeFocused()
       await page.keyboard.press('Enter')
       await expect(page.getByText('決済手数料は顧客の前受金から差し引きません。')).toBeVisible()
       await page.keyboard.press('Enter')
@@ -39,6 +39,32 @@ for(const width of [360,1280]){
       await expect(page.getByText('納品後の残額')).toContainText('1,393円')
       await expect(page.getByRole('button')).toHaveCount(0)
       await snap('recovered')
+      const warehouse=page.getByRole('region',{name:'在庫と保管料'})
+      await expect(warehouse).toContainText('80個')
+      await expect(warehouse).toContainText('1月5日までに補充を相談')
+      await expect(warehouse).toContainText('1月13日から不足する見込み')
+      await expect(warehouse).toContainText('100個追加するか、お客様に確認')
+      const usage=warehouse.getByText('直近7日間の実消費は70個')
+      const bill=warehouse.getByText('倉庫月報とお客様への請求額が一致')
+      await expect(usage).toBeHidden()
+      await expect(bill).toBeHidden()
+      await page.keyboard.press('Tab')
+      await page.keyboard.press('Tab')
+      await expect(warehouse.getByText('補充案の根拠')).toBeFocused()
+      await page.keyboard.press('Enter')
+      await expect(usage).toBeVisible()
+      await expect(usage).toContainText('出庫数は消費に含めません')
+      await expect(warehouse.getByText('自動発注はしません')).toBeVisible()
+      await page.keyboard.press('Tab')
+      await expect(warehouse.getByText('保管料の照合　407円')).toBeFocused()
+      await page.keyboard.press('Enter')
+      await expect(bill).toBeVisible()
+      await expect(bill).toContainText('月末の90個は実測の2箱')
+      await expect(warehouse.getByText('保管250円、入庫50円、出庫70円、税37円。')).toBeVisible()
+      await expect(page.getByRole('button')).toHaveCount(0)
+      await snap('warehouse',true)
+      await page.keyboard.press('Enter')
+      await expect(bill).toBeHidden()
     })
   })
 }

@@ -88,10 +88,34 @@ test('合成PDFから二人承認、同時受付、応答消失、DB再起動、
     const synced=mockAccounting(mapping.officeId,[{...candidate,externalId:'journal-A'}])
     const complete=await reconcileExercise(db,officer,requestId,proof,synced)
     assert.deepEqual(complete.journal,{state:'matched',externalId:'journal-A'})
+    const old={...fact,state:'pending' as const,revision:1}
+    const newer={...old,revision:3}
+    const olderSettled={...fact,revision:1}
+    const changed={...receipt,receivedOn:'2027-01-07'}
+    const wrongReference={...fact,reference:'another-id',revision:3}
+    const conflicts=[
+      {route:mockPayout('domestic',old),notices:[old],receipt:null},
+      {route:mockPayout('domestic',newer),notices:[newer],receipt:null},
+      {route:mockPayout('domestic',olderSettled),notices:[olderSettled],receipt},
+      {route:mockPayout('domestic',wrongReference),notices:[wrongReference],
+        receipt:{...receipt,reference:wrongReference.reference}},
+      {...proof,receipt:null},
+      {...proof,receipt:changed},
+      {...proof,receipt:{...receipt,statementId:'other-statement'}},
+    ]
+    for(const conflict of conflicts){
+      const held=await reconcileExercise(db,officer,requestId,conflict,synced)
+      assert.equal(held.state,'review')
+      assert.equal(held.journal,undefined)
+    }
+    const restored=await reconcileExercise(db,officer,requestId,proof,synced)
+    assert.deepEqual(restored.journal,complete.journal)
+    assert.equal((await db.query<{n:number}>("select count(*)::int n from finance_exercise.observation where result#>>'{journal,state}'='draft'")).rows[0].n,1)
     const reused=mockAccounting(mapping.officeId,[{...candidate,externalId:'second-journal'}])
     await assert.rejects(reconcileExercise(db,officer,requestId,proof,reused),/unique/)
     assert.deepEqual((await db.query('select result->>\'state\' s from finance_exercise.observation order by seq')).rows,
-      ['review','awaiting-receipt','review','reconciled','reconciled','reconciled'].map(s=>({s})))
+      ['review','awaiting-receipt','review','reconciled','reconciled','reconciled',
+        ...conflicts.map(()=>'review'),'reconciled'].map(s=>({s})))
     assert.deepEqual(await limits(db),{daily_left:1643,funds_left:4150,attempts:1})
   } finally {
     await db.close()

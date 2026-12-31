@@ -5,28 +5,18 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PGlite } from '@electric-sql/pglite'
-import { buyer, carton, cupOffer, exerciseNow, order100, paperCup, sales } from './fixtures/standard-cup'
+import { buyer, cupOffer, order100, paperCup, sales } from './fixtures/standard-cup'
 import { loadStock, recordSuggestion } from './fixtures/finance-stock'
 import { officer } from './fixtures/finance'
 import type { Dispatch, Reservation, Stock } from '../src/lib/contracts/operations'
-import { storageInvoiceAmounts, type StorageInvoiceInput } from '../src/lib/utils/storage-invoice'
-import { forecastReplenishment, reviewWarehouseBill, type Arrival, type Balance,
-  type Forecast, type WarehouseMonth } from '../src/lib/finance/warehouse'
+import { arrival, balance, bill, plan, statement, terms } from './fixtures/finance-warehouse'
+import { forecastReplenishment, reviewWarehouseBill, type Forecast, type WarehouseMonth } from '../src/lib/finance/warehouse'
 import { accountingReview, mockAccounting } from '../src/lib/finance/accounting'
-import { type Consumption, stockReview } from '../src/lib/finance/stock'
+import { stockReview } from '../src/lib/finance/stock'
 
-const {clientId}=buyer,{dealId}=order100,{sku,specRevision,unit}=paperCup,{packingRevision}=carton
-const itemId='case-item-A',locationId='store-A',holding={clientId,itemId,locationId,sku,specRevision,packingRevision,unit}
-const stock:Stock={id:itemId,deal_id:dealId,client_id:clientId,quantity_on_hand:100,reserved_quantity:20,
-  updated_at:exerciseNow,unit,cartons_on_hand:1,cartons_verified:true}
-const hold:Reservation={clientId,itemId,unit,state:'held',requestId:'packing',quantity:20}
-const balance:Balance={stock,reservations:[hold],counted:100,dispatches:[]}
-const use:Consumption={clientId,itemId,unit,consentId:'customer-consent',source:'pos',evidenceId:'usage-week',
-  quantity:70,from:'2026-12-29',through:'2027-01-04'}
-const arrival:Arrival={itemId,clientId,unit,locationId,orderId:'incoming',quantity:100,eta:'2027-01-10',confidence:'confirmed'}
-const plan:Forecast={...holding,asOf:'2027-01-05',revision:1,consentId:use.consentId,consentActive:true,
-  history:[use],arrivals:[],leadDays:{approval:1,artwork:0,production:2,inspection:0,freight:1,customs:1,local:1,buffer:1},
-  safetyUnits:10,coverDays:10,warningDays:1,minimumUnits:50,multiple:25}
+const {holding,stock}=balance
+const {clientId,locationId,unit}=holding,{dealId}=order100,{input}=bill
+const [use]=plan.history
 
 test('既存DBの入庫、同時引当、取消、分納。二度の出荷処理で実数を再減算しない',async()=>{
   const db=new PGlite()
@@ -84,29 +74,12 @@ test('既存DBの入庫、同時引当、取消、分納。二度の出荷処理
     assert.equal(dispatches.length,2)
     assert.equal(reservations.length,3)
     const nextDay=new Date(Date.parse(current.updated_at)+86400000).toISOString().slice(0,10)
-    assert.throws(()=>forecastReplenishment(buyer,cupOffer,{stock:current,reservations,dispatches,counted:10},
+    assert.throws(()=>forecastReplenishment(buyer,cupOffer,{holding:{...holding,itemId:item},stock:current,reservations,dispatches,counted:10},
       {...plan,itemId:item,asOf:nextDay,history:[]}),/実消費/)
   } finally { await db.close() }
 })
 
 test('確定月報の実測箱数で保管・入出庫と税を照合し、会計上の同じ取引を検出する',()=>{
-  const month='2025-12'
-  const terms={clientId,month,method:'end_of_month' as const,revision:'storage-v3',taxRate:10,
-    monthly_rate:125,in_rate:50,out_rate:35,holding}
-  const movement={item_id:itemId,quantity_unit:unit}
-  const statement:WarehouseMonth={...holding,month,verified:true,contractRevision:terms.revision,
-    evidenceId:'warehouse-ledger-12',openingUnits:0,closingUnits:90,countedCartons:2,
-    movements:[
-      {...movement,id:'arrival',tx_type:'inbound',quantity_delta:200,occurred_on:'2025-12-03'},
-      {...movement,id:'shipment-1',tx_type:'outbound',quantity_delta:-80,occurred_on:'2025-12-05'},
-      {...movement,id:'shipment-2',tx_type:'outbound',quantity_delta:-30,occurred_on:'2025-12-19'},
-    ]}
-  // Two open cartons verified by the warehouse, even though ceil(90/100) is one.
-  const input:StorageInvoiceInput={month,method:terms.method,issue_date:'2026-01-05',due_date:'2026-01-31',
-    cartons:2,in_count:1,out_count:2,monthly_rate:125,in_rate:50,out_rate:35,tax_rate:10,confirmed:true,
-    recipient:'storage@example.invalid',payment_details:'DEMO',basis:statement.evidenceId}
-  const bill={version:1,input,client:{id:clientId,name:'demo'},issuer:{name:'BAO demo'},
-    currency:'JPY',created_at:'2026-01-05T00:00:00Z',...storageInvoiceAmounts(input)}
   const review=reviewWarehouseBill(officer,cupOffer,terms,statement,bill)
   assert.equal(review.units,90)
   assert.equal(review.volumeM3,0.034914)
@@ -129,6 +102,19 @@ test('確定月報の実測箱数で保管・入出庫と税を照合し、会�
   }
   assert.throws(()=>reviewWarehouseBill(officer,{...cupOffer,packing:null},terms,statement,bill))
   assert.throws(()=>reviewWarehouseBill(officer,cupOffer,{...terms,taxRate:0},statement,bill))
+})
+
+test('倉庫月報を入出庫日と記録順に戻す。月中の不足と同日順が不明な実績は保留',()=>{
+  const review=(movements:WarehouseMonth['movements'])=>
+    reviewWarehouseBill(officer,cupOffer,terms,{...statement,movements},bill)
+  const [inbound,first,last]=statement.movements
+  assert.equal(review([last,first,inbound]).fees.total,407)
+  assert.throws(()=>review([{...inbound,occurred_on:'2025-12-25'},first,last]),/順序と残数/)
+  const sameDay={...inbound,occurred_on:first.occurred_on}
+  assert.throws(()=>review([{...sameDay,created_at:'2025-12-05T09:00:01Z'},first,last]),/順序と残数/)
+  assert.throws(()=>review([{...sameDay,created_at:first.created_at},first,last]),/同日の入出庫順/)
+  assert.throws(()=>review([{...sameDay,created_at:'not-a-time'},first,last]),/月報/)
+  assert.equal(review([first,{...sameDay,created_at:'2025-12-05T08:59:59Z'},last]).fees.total,407)
 })
 
 const forecast=(patch:Partial<Forecast>={})=>forecastReplenishment(buyer,cupOffer,balance,{...plan,...patch})
@@ -170,6 +156,15 @@ test('棚卸差異、別顧客、期間の重複、将来の消費混入、許�
     stock:{...stock,updated_at:'2027-01-05T00:00:01Z'}},plan),/基準日/)
 })
 
+test('実棚・実消費・入荷の各拠点と商品・梱包版が一致しなければ補充を提案しない',()=>{
+  assert.throws(()=>forecast({locationId:'store-B',arrivals:[]}),/棚卸の保管場所/)
+  for(const changed of [{locationId:'store-B'},{sku:'other'},{specRevision:'old'},{packingRevision:'old'}]){
+    assert.throws(()=>forecastReplenishment(buyer,cupOffer,{...balance,holding:{...holding,...changed}},plan),/棚卸/)
+    assert.throws(()=>forecast({history:[{...use,...changed}]}),/消費実績/)
+    assert.throws(()=>forecast({arrivals:[{...arrival,...changed}]}),/入荷予定/)
+  }
+})
+
 test('合成の時系列検証で前週だけから翌週を予測し、欠品の見逃し・過大提案も残す',()=>{
   // The initial balance is the same for each independent 7-day evaluation.
   const weeks=[70,84,56,70]
@@ -203,6 +198,9 @@ test('補充の同時提案、受取確認、再起動、再計算と解消。�
     assert.equal((await recordSuggestion(db,buyer,base)).opened,false)
     await assert.rejects(recordSuggestion(db,{...buyer,clientId:'other'},base),/顧客/)
     await assert.rejects(recordSuggestion(db,buyer,{...base,quantity:1}),/最新版/)
+    await assert.rejects(recordSuggestion(db,buyer,{...base,revision:2,locationId:'store-B'}),/保管場所/)
+    await assert.rejects(recordSuggestion(db,buyer,{...base,revision:2,packingRevision:'old'}),/梱包版/)
+    assert.equal((await db.query<{n:number}>('select count(*)::int n from finance_exercise.suggestion')).rows[0].n,1)
     const next=forecast({revision:2,minimumUnits:125})
     assert.deepEqual(await recordSuggestion(db,buyer,next),{opened:false,acknowledged:true,action:'propose'})
     await assert.rejects(recordSuggestion(db,buyer,base,true),/最新版/)
