@@ -113,6 +113,19 @@ export const conditions:Conditions={
   capacity:true,onTime:true,cashAvailable:true,comparison:null,
 }
 
+// Only the store writes this counter. Reading the version never fetches
+// costs or accesses the separate referral approval.
+export function campaignCosts(facts:Outcome,initial:Conditions){
+  let current={revision:1,conditions:structuredClone(initial)}
+  return {
+    revision:()=>current.revision,
+    read:()=>({facts,...structuredClone(current)}),
+    replace(conditions:Conditions){
+      current={revision:current.revision+1,conditions:structuredClone(conditions)}
+    },
+  }
+}
+
 export const corrected:LeadEvent={...event,eventId:id(902),revision:2,lead:{...lead,version:2}}
 export const correctedFacts:Outcome={...facts,lead:corrected.lead,
   link:{...facts.link,lead_version:corrected.lead.version},

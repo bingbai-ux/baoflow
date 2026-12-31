@@ -15,6 +15,21 @@ export type Conditions = Readonly<{
   comparison:Readonly<{evidence:string; baselineGrossJpy:number; trialGrossJpy:number}>|null
 }>
 
+// A staff-side revision of the underlying source, independent of the
+// displayed terms. Replacing or restoring any input advances this number.
+export type CampaignCosts = Readonly<{
+  revision:()=>number|null
+  read:()=>Readonly<{revision:number;facts:Outcome;conditions:Conditions}>
+}>
+
+function costRevision(source:CampaignCosts){
+  const hold='費用原本の現行版を照合できません。施策の拡大を保留します'
+  let version
+  try{version=source.revision()}catch{throw Error(hold)}
+  if(version===null || !Number.isSafeInteger(version) || version<1 || typeof source.read!=='function')throw Error(hold)
+  return version
+}
+
 function money(n:number|null){
   if(n!==null && (!Number.isSafeInteger(n)||n<0))throw Error('費用・予算の金額を確認してください')
   return n
@@ -36,7 +51,7 @@ export function adviseGrowth(scope:StaffScope,lead:LeadRef,facts:Outcome,conditi
 // A previously released lead is sufficient for historical accounting only.
 // Re-read the approved campaign and the staff-side cost inputs for each proposal.
 export async function adviseCurrentGrowth(scope:StaffScope,flow:SalesFlow,owner:StaffScope,requestId:string,
-  read:()=>Readonly<{facts:Outcome;conditions:Conditions}>){
+  costs:CampaignCosts){
   scope=structuredClone(scope)
   if(scope.role!=='admin'||!canonicalId(scope.actorId)||!(flow instanceof SalesFlow))
     throw Error('施策を確認できる担当と集客の審査を照合してください')
@@ -45,11 +60,13 @@ export async function adviseCurrentGrowth(scope:StaffScope,flow:SalesFlow,owner:
   // Read the independent cost source once, inside the same synchronous
   // decision as the current referral. No cost snapshot crosses a queue wait.
   return flow.campaign(owner,requestId,lead=>{
-    const input=read()
+    const version=costRevision(costs)
+    const input=costs.read()
+    if(input?.revision!==version)throw Error('費用原本と取得した版を再照合するまで保留です')
     const authority=input.facts.referralAuthority
     const stamp=stableRecord(input)
     const result=evaluate(scope,lead,input.facts,input.conditions,true)
-    if(authority!==input.facts.referralAuthority || stamp!==stableRecord(input))
+    if(version!==costRevision(costs) || authority!==input.facts.referralAuthority || stamp!==stableRecord(input))
       throw Error('取得した費用・紹介条件が変わりました。再照合まで保留です')
     return result
   })

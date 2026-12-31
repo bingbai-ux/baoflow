@@ -6,7 +6,7 @@ import { adviseCurrentGrowth, adviseGrowth } from '../src/lib/growth/director'
 import { AgentExercise } from '../src/lib/growth/engine'
 import { ReferralAuthority, type ReferralReview } from '../src/lib/growth/outcome'
 import { SalesFlow } from '../src/lib/growth/sales'
-import { accepted, conditions, director, event, exercise, facts, id, mockPlanner, MockSales, pilot, reviewer } from './fixtures/growth'
+import { accepted, campaignCosts, conditions, director, event, exercise, facts, id, mockPlanner, MockSales, pilot, reviewer } from './fixtures/growth'
 import { fixedExamples } from './fixtures/growth-comparison'
 import { sales } from './fixtures/standard-cup'
 
@@ -31,7 +31,7 @@ for(const assignment of ['sales','marketing'] as const){
     const {flow,source}=exercise(pilot,mockPlanner,assignment)
     await approve(flow,source)
     const run=async()=>assignment==='sales'?(await flow.handoff(sales,key)).version:
-      (await adviseCurrentGrowth(director,flow,sales,key,()=>({facts,conditions:costs}))).proposalJpy
+      (await adviseCurrentGrowth(director,flow,sales,key,campaignCosts(facts,costs))).proposalJpy
     assert.equal(await run(),assignment==='sales'?1:300)
     const lookup=source.lookup.bind(source)
     let jobs=0
@@ -113,8 +113,11 @@ for(const assignment of ['sales','marketing'] as const){
     const expiry=Date.parse(owner.record.guide.validUntil)
     let now=expiry-1,decisions=0,reads=0
     owner.now=()=>now
+    const ledger=campaignCosts(facts,costs)
     const run=async()=>assignment==='sales'?(await flow.handoff(sales,key)).version:
-      (await adviseCurrentGrowth(director,flow,sales,key,()=>{reads++;return {facts,conditions:costs}})).proposalJpy
+      (await adviseCurrentGrowth(director,flow,sales,key,{
+        revision:ledger.revision,read(){reads++;return ledger.read()},
+      })).proposalJpy
     assert.equal(await run(),assignment==='sales'?1:300)
     const decide=archive.decide
     archive.decide=(binding,check)=>{
@@ -146,9 +149,13 @@ test('集客 | うるう日の時差付き期限を1ms前まで認め、費用�
   const expiry=Date.parse('2028-02-29T00:00:00.012Z')
   let now=expiry-1,reads=0
   source.now=()=>now
-  const run=()=>adviseCurrentGrowth(director,flow,sales,key,()=>{
-    if(++reads===2)now=expiry
-    return {facts,conditions:costs}
+  const ledger=campaignCosts(facts,costs)
+  const run=()=>adviseCurrentGrowth(director,flow,sales,key,{
+    revision:ledger.revision,
+    read(){
+      if(++reads===2)now=expiry
+      return ledger.read()
+    },
   })
   assert.equal((await run()).proposalJpy,300)
   await assert.rejects(run(),/保留/)
@@ -161,22 +168,77 @@ for(const mode of ['広告費増加','予算取消'] as const){
   test('集客 | 受付照合中に独立した費用原本が新版になれば旧費用の提案を出さない '+mode,async()=>{
     const {source,flow}=exercise(pilot,mockPlanner,'marketing')
     await approve(flow,source)
-    let live=structuredClone(costs),jobs=0,reads=0
+    const ledger=campaignCosts(facts,costs)
+    let jobs=0,reads=0
     const lookup=source.lookup.bind(source)
     source.lookup=async request=>{
-      if(++jobs===2)live={...costs,version:'trial-2',...(mode==='広告費増加'?{paidMediaJpy:650}:{availableBudgetJpy:0})}
+      if(++jobs===2)ledger.replace({...costs,version:'trial-2',...(mode==='広告費増加'?{paidMediaJpy:650}:{availableBudgetJpy:0})})
       return lookup(request)
     }
-    const result=await adviseCurrentGrowth(director,flow,sales,key,()=>{
-      reads++
-      return {facts,conditions:structuredClone(live)}
+    const result=await adviseCurrentGrowth(director,flow,sales,key,{
+      revision:ledger.revision,read(){reads++;return ledger.read()},
     })
-    assert.deepEqual([live.version,reads],['trial-2',1])
+    assert.deepEqual([ledger.revision(),reads],[2,1])
     assert.deepEqual([result.contributionJpy,result.proposalJpy],[mode==='広告費増加'?-17:13,null])
     const history=adviseGrowth(director,event.lead,facts,costs)
     assert.deepEqual([history.contributionJpy,history.proposalJpy],[13,null])
   })
 }
+
+for(const mode of ['変更なし','広告費620→650','予算600→0','広告費を変更後に戻す'] as const){
+  test('集客 | 紹介原本を読む間の独立した費用原本の更新を検出する '+mode,async()=>{
+    const {source,flow}=exercise(pilot,mockPlanner,'marketing')
+    await approve(flow,source)
+    const original=facts.referralReview
+    assert.ok(original)
+    const calls:string[]=[]
+    const authority=new ReferralAuthority(original,()=>{
+      calls.push('紹介料')
+      if(mode==='予算600→0')ledger.replace({...costs,availableBudgetJpy:0})
+      else if(mode!=='変更なし')ledger.replace({...costs,paidMediaJpy:650})
+      if(mode==='広告費を変更後に戻す')ledger.replace(costs)
+      return original
+    })
+    const ledger=campaignCosts({...facts,referralAuthority:authority},costs)
+    const run=adviseCurrentGrowth(director,flow,sales,key,{
+      revision(){calls.push('版');return ledger.revision()},
+      read(){calls.push('費用');return ledger.read()},
+    })
+    if(mode==='変更なし'){
+      const result=await run
+      assert.deepEqual([result.referralJpy,result.contributionJpy,result.proposalJpy],[80,13,300])
+    }else await assert.rejects(run,/費用.*保留/)
+    assert.deepEqual(calls,['版','費用','紹介料','版'])
+    assert.equal(ledger.revision(),mode==='変更なし'?1:mode==='広告費を変更後に戻す'?3:2)
+  })
+}
+
+test('集客 | 費用版の欠落・更新前の控え・再照合不能は再試行せず保留する',async()=>{
+  const {source,flow}=exercise(pilot,mockPlanner,'marketing')
+  await approve(flow,source)
+  const original=facts.referralReview
+  assert.ok(original)
+  for(const mode of ['版なし','控えが旧版','再照合で欠落','再照合で失敗']){
+    let versions=0,reads=0,proofs=0
+    const authority=new ReferralAuthority(original,()=>{proofs++;return original})
+    const ledger=campaignCosts({...facts,referralAuthority:authority},costs)
+    if(mode==='控えが旧版')ledger.replace(costs)
+    await assert.rejects(adviseCurrentGrowth(director,flow,sales,key,{
+      revision(){
+        versions++
+        if(mode==='版なし'||(versions===2 && mode==='再照合で欠落'))return null
+        if(versions===2 && mode==='再照合で失敗')throw Error('読取できません')
+        return ledger.revision()
+      },
+      read(){
+        reads++
+        const input=ledger.read()
+        return mode==='控えが旧版'?{...input,revision:input.revision-1}:input
+      },
+    }),/費用.*保留/,mode)
+    assert.deepEqual([versions,reads,proofs],mode==='版なし'?[1,0,0]:mode==='控えが旧版'?[1,1,0]:[2,1,1],mode)
+  }
+})
 
 for(const mode of ['変更なし','料率改版','審査撤回'] as const){
   test('集客 | 最終の受付照合中に'+mode+'。旧料率で赤字の施策を提案しない',async()=>{
@@ -199,9 +261,7 @@ for(const mode of ['変更なし','料率改版','審査撤回'] as const){
       return lookup(request)
     }
     const run=async(input=book)=>{
-      const result=await adviseCurrentGrowth(director,flow,sales,key,()=>{
-        return {facts:input,conditions:costs}
-      }).catch(held)
+      const result=await adviseCurrentGrowth(director,flow,sales,key,campaignCosts(input,costs)).catch(held)
       return result?[result.referralJpy,result.contributionJpy,result.proposalJpy]:[null,null,null]
     }
     const during=await run()

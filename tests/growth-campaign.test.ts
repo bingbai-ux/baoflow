@@ -5,7 +5,7 @@ import { ReferralAuthority } from '../src/lib/growth/outcome'
 import { blindComparison } from '../src/lib/growth/comparison'
 import { requireTool, roles } from '../src/lib/growth/engine'
 import { SalesFlow, type DraftInput } from '../src/lib/growth/sales'
-import { accepted, conditions, corrected, correctedFacts, director, event, example, facts, id,
+import { accepted, campaignCosts, conditions, corrected, correctedFacts, director, event, example, facts, id,
   exercise, marketingExercise, mockPlanner, pilot, referralRecord, reviewer } from './fixtures/growth'
 import { fixedExamples } from './fixtures/growth-comparison'
 import { lead, sales } from './fixtures/standard-cup'
@@ -87,7 +87,7 @@ test('an observed difference does not enable spending: costs, cancellation, capa
   const good={...conditions,comparison:{evidence:'合成対照群 第1版',trialGrossJpy:1600,baselineGrossJpy:1000}}
   const {flow}=await approvedCampaign()
   const advise=(conditions:Conditions,input=facts)=>
-    adviseCurrentGrowth(director,flow,sales,event.eventId,()=>({facts:input,conditions}))
+    adviseCurrentGrowth(director,flow,sales,event.eventId,campaignCosts(input,conditions))
   assert.equal((await advise(good)).proposalJpy,300)
   assert.equal(adviseGrowth(director,lead,facts,good).proposalJpy,null)
   for(const item of [{paidMediaJpy:null},{modelJpy:null},{availableBudgetJpy:299},{cashAvailable:null},
@@ -112,9 +112,9 @@ test('集客の拡大案は毎回再照合。許諾・担当・素材権の撤�
   for(const withdrawal of ['campaign','stopped','owner','reviewer','rights','authorization','evidence']){
     const {source,flow,engine}=await approvedCampaign()
     let reads=0
-    const advise=()=>adviseCurrentGrowth(director,flow,sales,event.eventId,()=>{
-      reads++
-      return {facts,conditions:good}
+    const costs=campaignCosts(facts,good)
+    const advise=()=>adviseCurrentGrowth(director,flow,sales,event.eventId,{
+      revision:costs.revision,read(){reads++;return costs.read()},
     })
     await assert.rejects(flow.handoff({...sales,actorId:id(810)},event.eventId),/担当/)
     assert.equal((await advise()).proposalJpy,300)
@@ -151,7 +151,8 @@ test('費用・紹介根拠の読取中に許諾が変われば、その回か�
       if(mode==='fee')source.decision='stopped'
       return original
     })
-    const propose=():ReturnType<typeof adviseCurrentGrowth>=>adviseCurrentGrowth(director,flow,sales,event.eventId,()=>{
+    const costs=campaignCosts({...facts,referralAuthority:authority},good)
+    const read=()=>{
       reads++
       if(mode==='stopped'||mode==='failed')source.decision='stopped'
       if(mode==='failed')throw Error('費用を取得できません')
@@ -163,8 +164,9 @@ test('費用・紹介根拠の読取中に許諾が変われば、その回か�
       if(mode==='campaign')source.record={...record,campaignApproved:false}
       if(mode==='evidence')source.record={...record,evidenceVersion:record.evidenceVersion+1}
       if(mode==='rights')source.record={...record,rightsCleared:false}
-      return {facts:{...facts,referralAuthority:authority},conditions:good}
-    })
+      return costs.read()
+    }
+    const propose=()=>adviseCurrentGrowth(director,flow,sales,event.eventId,{revision:costs.revision,read})
     if(mode==='normal'){
       const result=await propose()
       assert.deepEqual([result.referralJpy,result.contributionJpy,result.proposalJpy],[80,533,300])
@@ -185,20 +187,27 @@ test('費用と原本の同時差替え・読取失敗・許可版不明では�
     const {source,flow}=await approvedCampaign()
     const good={...conditions,comparison:{evidence:'合成の比較',baselineGrossJpy:100,trialGrossJpy:700}}
     let reads=0,proofs=0
-    const input={conditions:good,facts:{...facts,referralAuthority:new ReferralAuthority(original,()=>{
+    let issued:Conditions
+    const record={...facts,referralAuthority:new ReferralAuthority(original,()=>{
       proofs++
-      if(mode==='cost')good.paidMediaJpy=999
-      if(mode==='authority')input.facts.referralAuthority=new ReferralAuthority(original,()=>original)
+      if(mode==='cost')Object.assign(issued,{paidMediaJpy:999})
+      if(mode==='authority')record.referralAuthority=new ReferralAuthority(original,()=>original)
       if(mode==='unknown')source.authorizationStamp=()=>''
       if(mode==='failed'){
         source.decision='stopped'
         throw Error('紹介料を取得できません')
       }
       return original
-    })}}
-    await assert.rejects(adviseCurrentGrowth(director,flow,sales,event.eventId,()=>{
-      reads++
-      return input
+    })}
+    const costs=campaignCosts(record,good)
+    await assert.rejects(adviseCurrentGrowth(director,flow,sales,event.eventId,{
+      revision:costs.revision,
+      read(){
+        reads++
+        const input=costs.read()
+        issued=input.conditions
+        return input
+      },
     }),/照合|保留/,mode)
     assert.deepEqual([reads,proofs],[1,1],mode)
     if(mode==='failed'){
@@ -213,7 +222,7 @@ test('営業の推薦・許諾版の欠落・再作成予算の不足では集�
   await flow.prepare(event,sales)
   source.complete()
   await flow.review(reviewer,event.eventId,accepted)
-  await assert.rejects(adviseCurrentGrowth(director,flow,sales,event.eventId,()=>({facts,conditions})),/独立審査/)
+  await assert.rejects(adviseCurrentGrowth(director,flow,sales,event.eventId,campaignCosts(facts,conditions)),/独立審査/)
   for(const value of [0,-1,1.5,NaN,Number.MAX_SAFE_INTEGER+1]){
     const trial=marketingExercise()
     trial.source.record={...example,authorizationRevision:value}
@@ -336,7 +345,7 @@ test('missing or conflicting referrals cannot count as zero even with positive l
   hold({...unassigned,referralReview:{...direct,ref:{...facts.ref,agreementId:id(9998)}}})
   const {flow}=await approvedCampaign()
   const report=await adviseCurrentGrowth(director,flow,sales,event.eventId,
-    ()=>({facts:{...unassigned,...referralRecord(direct)},conditions:good}))
+    campaignCosts({...unassigned,...referralRecord(direct)},good))
   assert.deepEqual([report.referralJpy,report.contributionJpy,report.proposalJpy],[0,613,300])
   const [a,b]=facts.allocations
   hold({...facts,referralReview:undefined})
