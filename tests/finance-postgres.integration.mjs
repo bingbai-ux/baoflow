@@ -14,6 +14,7 @@ if(process.argv.length!==2 || process.env.BAO_TEST_STACK!=='isolated' || testEnv
   throw Error('Use the dedicated, isolated BAO test VM without project or endpoint arguments')
 const require=createRequire(import.meta.url)
 const {fundingSql,mapping,officer,reconcileExercise,reserveDemoSql,supplierExercise}=require('./fixtures/finance.ts')
+const {warehouseActor,asWarehouseStaff,stockRace}=require('./fixtures/finance-warehouse-race.ts')
 const {mockAccounting}=require('../src/lib/finance/accounting.ts')
 const {mockPayout}=require('../src/lib/finance/treasury.ts')
 
@@ -136,6 +137,12 @@ try{
     assert.equal(match.journal?.state,'matched')
     assert.equal(await second.sql("select count(*) from finance_exercise.claim where kind in ('statement','receipt','provider','journal')"),'4')
     assert.equal(await second.sql(budget),'1643|4150|1')
+    step='synthetic warehouse setup'
+    await first.sql(warehouseActor)
+    step='warehouse reservation, cancellation and duplicate shipment'
+    const asStaff=command=>'begin;'+asWarehouseStaff+command+';commit'
+    await stockRace(command=>first.sql(asStaff(command)),command=>second.sql(command),
+      (one,two)=>race(first,second,b,asWarehouseStaff+one,asStaff(two)))
     step='closing sessions'
   }finally{await Promise.all([first.close(),second.close()])}
 }catch{
@@ -143,4 +150,4 @@ try{
 }finally{
   sandbox.close()
 }
-console.log('PASS isolated PostgreSQL: 2 backends, 2 verified lock waits, 1 acceptance, 1 rejected competing bill, 1 draft, 1 journal match. Sandbox removed.')
+console.log('PASS isolated PostgreSQL: 2 backends, 4 verified lock waits, 1 acceptance, 1 rejected competing bill, 1 draft, 1 journal match, 1 stock rejection, 1 cancellation, 1 dispatch, 20 left. Sandbox removed.')

@@ -1,8 +1,9 @@
 import { readFile } from 'node:fs/promises'
 import type { PGlite } from '@electric-sql/pglite'
 import type { ClientScope } from '../../src/lib/contracts/work'
-import { check, id } from '../../src/lib/finance/check'
-import type { forecastReplenishment } from '../../src/lib/finance/warehouse'
+import { amount, check, id } from '../../src/lib/finance/check'
+import type { UsageAuthority } from '../../src/lib/finance/usage'
+import type { Forecast, forecastReplenishment } from '../../src/lib/finance/warehouse'
 import { buyer, order100, sales } from './standard-cup'
 
 type Proposal = ReturnType<typeof forecastReplenishment>
@@ -14,9 +15,11 @@ export async function recordSuggestion(db:PGlite,actor:ClientScope,projection:Pr
   return db.transaction(async tx=>{
     const key=[projection.clientId,projection.itemId,projection.locationId]
     await tx.query('insert into finance_exercise.suggestion(client_id,item_id,location_id) values($1,$2,$3) on conflict(client_id,item_id) do nothing',key)
-    const {rows:[entry]}=await tx.query<{location_id:string;projection:Proposal|null;acknowledged_by:string|null;same:boolean}>(
+    const {rows:[entry]}=await tx.query<{location_id:string;projection:Proposal|null;acknowledged_by:string|null;same:boolean;blocked_through:number}>(
       'select *,projection=$3::jsonb as same from finance_exercise.suggestion where client_id=$1 and item_id=$2 for update',
       [projection.clientId,projection.itemId,JSON.stringify(projection)])
+    check(amount(projection.revision,1) && projection.revision>entry.blocked_through,
+      '利用停止後の古い提案です。許諾を確認して再計算してください')
     const old=entry.projection
     check(entry.location_id===projection.locationId && (!old ||
       (old.sku===projection.sku && old.specRevision===projection.specRevision &&
@@ -31,6 +34,24 @@ export async function recordSuggestion(db:PGlite,actor:ClientScope,projection:Pr
       'where client_id=$1 and item_id=$2 and location_id=$3',[...key,JSON.stringify(projection),acknowledged])
     return {opened:active && (!old || old.action==='watch'),acknowledged:acknowledged!==null,action:projection.action}
   })
+}
+
+// A withdrawal removes the cached estimate, preserving the version boundary
+// so that a delayed calculation cannot bring back the withdrawn numbers.
+export async function withdrawEstimate(db:PGlite,actor:ClientScope,plan:Forecast,current:UsageAuthority) {
+  check(actor.role==='client' && id(actor.actorId) && actor.actorId===current.actorId &&
+    actor.clientId===current.clientId && actor.clientId===plan.clientId && current.purpose==='replenishment' &&
+    current.itemId===plan.itemId && current.locationId===plan.locationId && current.consentId===plan.consentId &&
+    current.sku===plan.sku && current.specRevision===plan.specRevision &&
+    current.packingRevision===plan.packingRevision && current.unit===plan.unit && amount(plan.revision,1) &&
+    (current.active===false || current.record===null),'現在の利用停止を照合してください')
+  const saved=await db.query(`insert into finance_exercise.suggestion as s(client_id,item_id,location_id,blocked_through)
+    values($1,$2,$3,$4) on conflict(client_id,item_id) do update set
+      projection=null,acknowledged_by=null,blocked_through=excluded.blocked_through
+    where s.location_id=excluded.location_id and s.blocked_through<=excluded.blocked_through
+      and (s.projection is null or (s.projection->>'revision')::int<=excluded.blocked_through)
+    returning blocked_through`,[plan.clientId,plan.itemId,plan.locationId,plan.revision])
+  check(saved.rows.length===1,'利用停止と最新の提案を照合してください')
 }
 
 // Priors required by the existing stock migrations. No production SQL is

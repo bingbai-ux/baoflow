@@ -98,9 +98,22 @@ const dayMs=86400000
 const day=(date:string)=>Date.parse(date)/dayMs
 const date=(days:number)=>new Date(days*dayMs).toISOString().slice(0,10)
 
-// Transparent baseline, not an AI model. No extrapolation from shipments.
-// The cut-off is the start of asOf. Confirmed receipts arrive before daily use.
+type Rate = Readonly<{quantity:number; scale:number; days:number}>
+
+// Only verified actual usage can enter the reviewed reorder flow.
 export function forecastReplenishment(buyer:ClientScope,offer:CatalogOffer,balance:Balance,plan:Forecast) {
+  return outlook(buyer,offer,balance,plan,null)
+}
+
+// Estimates are always marked for human review, never a draft proposal.
+export function estimateFromRate(buyer:ClientScope,offer:CatalogOffer,balance:Balance,plan:Forecast,rate:Rate) {
+  check(rate && !plan.history.length && amount(rate.quantity,1) && amount(rate.scale,1) && amount(rate.days,1),
+    '申告や出庫の推定値と実消費を混ぜずに確認してください')
+  return outlook(buyer,offer,balance,plan,rate)
+}
+
+// The cut-off is the start of asOf. Confirmed receipts arrive before daily use.
+function outlook(buyer:ClientScope,offer:CatalogOffer,balance:Balance,plan:Forecast,rate:Rate|null) {
   packageFor(plan,offer)
   const {stock,reservations,dispatches,counted}=balance
   const {available}=stockReview(buyer,stock,reservations,dispatches,counted)
@@ -121,7 +134,7 @@ export function forecastReplenishment(buyer:ClientScope,offer:CatalogOffer,balan
   for (const use of plan.history) {
     check(sameHolding(plan,use) &&
       use.consentId===plan.consentId && id(use.evidenceId) && !evidence.has(use.evidenceId) &&
-      (use.source==='pos'||use.source==='declared') && amount(use.quantity) && isoDay(use.from) &&
+      use.source==='pos' && amount(use.quantity) && isoDay(use.from) &&
       isoDay(use.through) && use.from<=use.through && use.through<plan.asOf &&
       (last===undefined || last+1===day(use.from)),'消費実績の対象、期間、許諾と重複を確認してください')
     last=day(use.through)
@@ -129,7 +142,13 @@ export function forecastReplenishment(buyer:ClientScope,offer:CatalogOffer,balan
     total+=use.quantity
     evidence.add(use.evidenceId)
   }
-  check(last===start-1 && amount(total) && amount(total*730),'前日までの実消費の確認が必要です')
+  if(rate){
+    days=rate.days
+    total=rate.quantity/rate.scale
+  }else check(last===start-1 && amount(total) && amount(total*730),'前日までの実消費の確認が必要です')
+  // Ceil only cumulative consumption. A rounded daily figure would compound
+  // errors for a fractional monthly declaration shared by all sites.
+  const units=BigInt(rate?.quantity??total),divisor=BigInt(days)*BigInt(rate?.scale??1)
   const orders=new Set<string>(), arriving=new Map<number,number>()
   let tentative=0
   for(const entry of plan.arrivals){
@@ -145,7 +164,9 @@ export function forecastReplenishment(buyer:ClientScope,offer:CatalogOffer,balan
   let supply=available,risk:number|null=null,stockout:number|null=null,shortfall=0
   for(let n=0;n<horizon;n++){
     supply+=arriving.get(n)??0
-    const remaining=supply-Math.ceil((n+1)*total/days)
+    const demand=Number((BigInt(n+1)*units+divisor-BigInt(1))/divisor)
+    check(amount(demand),'使用量の計算範囲を確認してください')
+    const remaining=supply-demand
     check(amount(supply) && Number.isSafeInteger(remaining-plan.safetyUnits),'補充数量の範囲を確認してください')
     if(remaining<0 && stockout===null)stockout=n
     if(remaining<plan.safetyUnits && risk===null)risk=n
@@ -158,7 +179,7 @@ export function forecastReplenishment(buyer:ClientScope,offer:CatalogOffer,balan
   check(amount(quantity) && amount(tentative),'入荷予定と発注単位を確認してください')
   // A missed safety deadline or unresolved inbound shipment requires review,
   // even if the first outright shortage is just within today's delivery window.
-  const urgent=(stockout!==null && stockout<lead) || (due!==null && due<0) || (quantity>0 && tentative>0)
+  const urgent=(stockout!==null && stockout<lead) || (due!==null && due<0) || (quantity>0 && (tentative>0 || rate!==null))
   return {clientId:plan.clientId,itemId:plan.itemId,locationId:plan.locationId,revision:plan.revision,
     sku:plan.sku,specRevision:plan.specRevision,packingRevision:plan.packingRevision,unit:plan.unit,
     asOf:plan.asOf,available,days,total,lead,horizon,tentative,

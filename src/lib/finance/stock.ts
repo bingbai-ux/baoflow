@@ -56,7 +56,9 @@ export function stockReview(buyer: ClientScope, stock: Stock, reservations: read
     amount(usage.quantity) && isoDay(usage.from) && isoDay(usage.through) && usage.from<=usage.through,
     '利用許諾と実消費の対象・単位・期間を照合してください')
   const discrepancy=counted==null ? null : counted-stock.quantity_on_hand
-  return {unit:stock.unit,onHand:stock.quantity_on_hand,reserved,dispatched,discrepancy,consumed:usage?.quantity??null,
+  return {unit:stock.unit,onHand:stock.quantity_on_hand,reserved,dispatched,discrepancy,
+    consumed:usage?.source==='pos'?usage.quantity:null,
+    ...(usage?.source==='declared'?{reported:usage.quantity}:{}),
     cartons:stock.cartons_verified===true ? stock.cartons_on_hand : null,
     available:discrepancy ? null : stock.quantity_on_hand-reserved}
 }

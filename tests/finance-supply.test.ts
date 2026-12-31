@@ -20,7 +20,7 @@ const movement:Dispatch={clientId,requestId:hold.requestId,id:'movement-1',item_
   quantity_delta:-40,quantity_unit:unit,occurred_on:'2027-01-05'}
 const remainder:Stock={...received,quantity_on_hand:60,reserved_quantity:20,cartons_verified:false}
 const usage:Consumption={clientId,itemId,unit,quantity:12,from:'2027-01-05',through:'2027-01-05',
-  source:'declared',consentId:'permission-A',evidenceId:'usage-A'}
+  source:'pos',consentId:'permission-A',evidenceId:'usage-A'}
 
 const month='2025-12'
 const contract:StorageTerms={clientId,month,method:'mid_month_avg',revision:'v2',monthly_rate:125.99,in_rate:0,out_rate:35}
@@ -72,6 +72,9 @@ test('他顧客、単位違い、欠品、差替え、引当と実績の未照�
 test('出庫40個、実消費12個、消費不明、確認済み0個を区別し無許諾データを使わない',()=>{
   const review=(u?:Consumption)=>stockReview(buyer,remainder,[shipped,next],[movement],60,u)
   assert.equal(review().consumed,null)
+  const declared=review({...usage,source:'declared'})
+  assert.equal(declared.consumed,null)
+  assert.equal(declared.reported,12)
   const actual=review(usage)
   assert.equal(actual.consumed,12)
   assert.equal(actual.dispatched,40)

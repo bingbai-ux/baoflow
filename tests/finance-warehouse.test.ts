@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { PGlite } from '@electric-sql/pglite'
 import { buyer, cupOffer, order100, paperCup, sales } from './fixtures/standard-cup'
 import { loadStock, recordSuggestion } from './fixtures/finance-stock'
+import { stockRace } from './fixtures/finance-warehouse-race'
 import { officer } from './fixtures/finance'
 import type { Dispatch, Reservation, Stock } from '../src/lib/contracts/operations'
 import { arrival, balance, bill, plan, statement, terms } from './fixtures/finance-warehouse'
@@ -212,4 +213,15 @@ test('補充の同時提案、受取確認、再起動、再計算と解消。�
     await db.close()
     await rm(folder,{recursive:true,force:true})
   }
+})
+
+
+test('別接続用の引当・取消・重複出荷シナリオをPGliteで順次再現する',async()=>{
+  const db=new PGlite()
+  try{
+    await loadStock(db)
+    const run=async(sql:string)=>(await db.exec(sql)).flatMap(r=>r.rows)
+      .map(row=>Object.values(row as Record<string,unknown>).join('|')).join('\n')
+    await stockRace(run,run,async(a,b)=>[await run(a),await run(b)])
+  }finally{await db.close()}
 })
