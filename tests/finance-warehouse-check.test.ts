@@ -422,6 +422,19 @@ test('訂正月報の共通受付 | 交替後も元の確認・仕訳・ジョ�
     const inspect=(data:WarehouseRead,mode:WarehouseMode='read')=>
       checkWarehouse(db,successor,request,current,()=>data,mode)
     await assert.rejects(checkWarehouse(db,officer,request,current,()=>complete,'record'),/担当割当/)
+    // One directly succeeding edition only. A skipped statement or invoice
+    // is not evidence of the intervening edition, even with the same amount.
+    for(const [reportRevision,version] of [[3,2],[2,3],[3,3]]){
+      const documents={...proposed.documents,reportRevision,invoice:{...proposed.documents.invoice,version}}
+      const next=warehouseRef(documents)
+      const jump={...proposed,documents,assignment:{...proposed.assignment,ref:next}}
+      await assert.rejects(checkWarehouse(db,successor,request,next,()=>jump,'read'),/訂正元の月報/)
+      const gap=await stored()
+      assert.ok(gap.hold_id)
+      assert.equal(gap.current_id,null)
+      assert.equal(gap.correction,null)
+      assert.deepEqual(gap.original,before.original)
+    }
     await assert.rejects(inspect({...complete,documents:unconfirmed}),/訂正後の確定月報/)
     const pending=await stored()
     assert.ok(pending.hold_id)

@@ -229,7 +229,8 @@ export async function checkWarehouse(db:PGlite,actor:StaffScope,requestId:string
         // original job, receipt, source documents and journal are immutable.
         if(!correctionOf || !existing.journal_proof || !same(correctionOf.ref,previous) ||
           correctionOf.externalId!==existing.journal_proof.receipt.externalId ||
-          !amount(ref.reportRevision,previous.reportRevision+1) || !amount(ref.invoiceVersion,previous.invoiceVersion+1) ||
+          !amount(ref.reportRevision,1) || ref.reportRevision!==previous.reportRevision+1 ||
+          !amount(ref.invoiceVersion,1) || ref.invoiceVersion!==previous.invoiceVersion+1 ||
           !same(ref,{...previous,reportRevision:ref.reportRevision,invoiceVersion:ref.invoiceVersion}) ||
           (existing.correction && !same(existing.correction.ref,ref)))
           return discrepancy('訂正元の月報・仕訳と訂正版を確認してください')
