@@ -12,9 +12,9 @@ const base='87483f88980ba9a2ce25ae975ea8410ca56094b1'
 const perf='e101c8297b90c0f60157662c3f9fb981ac2296c7'
 const phase1='d3c60a9815b451a95325f0e14e1181233a575f2b'
 const fixed=/^[a-f0-9]{40}$/
-if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--html'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
+if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--timing-candidate','--html'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
     process.argv.length!==(mode==='--html'?9:8)||mode==='--html'&&!out?.endsWith('.html')){
-  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--ui-candidate|--intake-candidate|--html <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
+  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--ui-candidate|--intake-candidate|--timing-candidate|--html <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
 }
 const env={PATH:process.env.PATH,HOME:process.env.HOME,TMPDIR:process.env.TMPDIR,LANG:process.env.LANG,
   NEXT_TELEMETRY_DISABLED:'1',SUPABASE_TELEMETRY_DISABLED:'1',GIT_TERMINAL_PROMPT:'0'}
@@ -75,7 +75,28 @@ try{
     applyDiff(diff)
   }
   tree=git(['write-tree'],index)
-  if(mode.endsWith('-candidate')){
+  if(mode==='--timing-candidate'){
+    // Optional test-only observations. Neither application code nor the
+    // existing performance scripts in their owner branches are changed.
+    const unmodified=tree
+    const checked=[
+      ['scripts/measure-phase1-browser.mjs','725e339ab6b4c1e1f732abbcd9edccda5c0baab4','4182aa096f616a32dc437343a954518beb39b71a'],
+      ['scripts/measure-phase1-observe.cjs','4326fa8d0fb7b4a349844cd47640d76d426d8d41','79b15d91be962b4b7f44dbfd7f342003304448a3'],
+      ['scripts/measure-phase1-replicas.cjs','7c8140e0b97beb0be043262cc3b7083c00e7c231','15b18ba54a7c11157e70d3c102c461436b4ca6d0'],
+      ['scripts/measure-phase1-mixed.mjs','225315e8121c03209369961bbb81e7b4c6a694c4','d7c4f054ab2c6a834eff4754211d571d816b50b9'],
+    ]
+    for(const [path,before] of checked){
+      assert.equal(git(['rev-parse',tree+':'+path]),before,'Review upstream changes in '+path)
+    }
+    applyDiff(execFileSync('git',['show',gate+':tests/hq-timing.patch'],{env}))
+    tree=git(['write-tree'],index)
+    assert.deepEqual(files(unmodified,tree).sort(),checked.map(([path])=>path).sort())
+    for(const [path,,after] of checked){
+      assert.equal(git(['rev-parse',tree+':'+path]),after,'Review probe in '+path)
+      assert.match(git(['ls-tree',tree,'--',path]),/^100644 blob /)
+    }
+    console.log('Isolated timing only. Original tree',unmodified)
+  }else if(mode.endsWith('-candidate')){
     const unmodified=tree
     // The intake proposal changes one test only. The normal UI comparison
     // always runs the original 94 upstream tests verbatim.

@@ -1,0 +1,153 @@
+--- a/scripts/measure-phase1-browser.mjs
++++ b/scripts/measure-phase1-browser.mjs
+@@ -179,4 +179,5 @@
+   const replicated=!!mixed?.replicas
+   const startup=replicated?[resolve('scripts/measure-phase1-replicas.cjs')]:[cli,'start','--hostname','127.0.0.1','--port','3200']
++  const beforeSpawn=performance.now()
+   const server=spawn(process.execPath,startup,{
+     stdio:['ignore','ignore','ignore','ipc'],env:replicated?{...pidEnv,NODE_OPTIONS:''}:pidEnv})
+@@ -197,4 +198,6 @@
+     assert.ok(ready)
+     if(mixed){
++      // Includes local polling for /login. It excludes the build and is not a browser paint.
++      report('mixedStartup',{spawnToLoginMs:Math.round(performance.now()-beforeSpawn)})
+       const {measureMixed}=await import('./measure-phase1-mixed.mjs')
+       await measureMixed({...mixed,server,env,actor,origin,cookie,events,report,percentiles,smoke:rounds===2})
+--- a/scripts/measure-phase1-observe.cjs
++++ b/scripts/measure-phase1-observe.cjs
+@@ -27,4 +27,10 @@
+ const {subscribe}=require('node:diagnostics_channel')
+ const starts=new WeakMap()
++// Elapsed intervals only. No incoming URL, headers, payloads or identifiers.
++// A response owns its async context. Concurrent outbound calls may overlap.
++const {AsyncLocalStorage}=require('node:async_hooks')
++const serving=new AsyncLocalStorage()
++const requests=new WeakMap()
++let spans=[]
+ const lag=monitorEventLoopDelay({resolution:10})
+ const knownCodes=new Set(['ECONNRESET','EPIPE','UND_ERR_SOCKET','UND_ERR_CONNECT_TIMEOUT','UND_ERR_HEADERS_TIMEOUT',
+@@ -33,9 +39,33 @@
+ if(process.send&&process.env.BAO_TEST_MIXED==='1'){
+   lag.enable()
++  subscribe('http.server.request.start',({response})=>{
++    const row={start:performance.now(),open:0}
++    requests.set(response,row)
++    serving.enterWith(row)
++  })
++  subscribe('http.server.response.finish',({response})=>{
++    const row=requests.get(response)
++    if(!row)return
++    requests.delete(response)
++    const end=performance.now()
++    row.done=true
++    const total=end-row.start
++    // Keep incomplete associations visible, never treat them as a zero.
++    if(row.first===undefined||row.last===undefined||row.open!==0){
++      spans.push([total])
++    }else{
++      spans.push([total,row.first-row.start,row.last-row.first,end-row.last])
++    }
++  })
+   subscribe('undici:request:create',({request})=>{
+     if(String(request.origin)!==url||typeof request.path!=='string')return
+     const path=request.path.split('?',1)[0]
+     const group=path==='/auth/v1/user'?'identity':path==='/rest/v1/profiles'?'profile':'data'
+-    starts.set(request,{group,at:performance.now()})
++    const row=serving.getStore(),at=performance.now()
++    if(row&&!row.done){
++      row.first??=at
++      row.open++
++    }
++    starts.set(request,{group,at,row})
+   })
+   const finish=(request,failed)=>{
+@@ -43,6 +73,10 @@
+     if(!mark)return
+     starts.delete(request)
+-    const {group,at}=mark
+-    ;(times[group]??=[]).push(performance.now()-at)
++    const {group,at,row}=mark,end=performance.now()
++    if(row&&!row.done){
++      row.last=end
++      row.open--
++    }
++    ;(times[group]??=[]).push(end-at)
+     if(failed){
+       const reasons=(failures[group]??={})
+@@ -70,7 +104,8 @@
+       p95:Math.round(durations[Math.ceil(durations.length*0.95)-1]*10)/10}
+   }
+-  times={};failures={}
++  const completed=spans
++  times={};failures={};spans=[]
+   process.send({kind:'phase1-local-resources',cpuMicroseconds:cpu.user+cpu.system,
+-    delay,transport,utilization:Math.round(elapsed.utilization*1000)/10,
++    delay,transport,spans:completed,utilization:Math.round(elapsed.utilization*1000)/10,
+     rss:process.memoryUsage().rss,peakKiB:process.resourceUsage().maxRSS})
+ })
+--- a/scripts/measure-phase1-replicas.cjs
++++ b/scripts/measure-phase1-replicas.cjs
+@@ -30,5 +30,5 @@
+   const utilization=all.reduce((n,r)=>n+r.utilization,0)/limit
+   const message={kind:metric,cpuMicroseconds:sum('cpuMicroseconds'),rss:sum('rss'),peakKiB:sum('peakKiB'),
+-    utilization,replicas:all.map(r=>({delay:r.delay,transport:r.transport,utilization:r.utilization}))}
++    spans:all.flatMap(r=>r.spans),utilization,replicas:all.map(r=>({delay:r.delay,transport:r.transport,utilization:r.utilization}))}
+   results.clear()
+   requested=false
+--- a/scripts/measure-phase1-mixed.mjs
++++ b/scripts/measure-phase1-mixed.mjs
+@@ -125,5 +125,5 @@
+   async function stage(kind,size,pace,cap=size){
+     const before=counters(),offset=events.length,begin=await resources(server)
+-    const waits=[],outside=[],pool=[]
++    const waits=[],outside=[],pool=[],scheduler=[],early=[],body=[],fromSchedule=[]
+     const times=[],headers=[],sizes=[],saves=[],errors={},checks={},byRole={}
+     let active=0,peak=0,confirmed=0
+@@ -151,4 +151,7 @@
+       await delay(start+pace*i-performance.now())
+       const ready=performance.now()
++      const planned=start+pace*i
++      scheduler.push(Math.max(0,ready-planned))
++      early.push(Math.max(0,planned-ready))
+       // Optional admission experiment outside the app. Record time spent in
+       // this queue in the end-to-end figure, never as a faster user response.
+@@ -163,8 +166,12 @@
+         const response=await fetch(origin+u.path,{redirect:'manual',signal:AbortSignal.timeout(20000),
+           headers:{cookie:'sb-127-auth-token='+cookie(u.account.session).value}})
+-        headers.push(performance.now()-sent)
++        const first=performance.now()
++        headers.push(first-sent)
+         const html=await response.text()
+-        const elapsed=performance.now()-ready
+-        outside.push(performance.now()-sent)
++        const received=performance.now()
++        const elapsed=received-ready
++        outside.push(received-sent)
++        body.push(received-first)
++        fromSchedule.push(Math.max(0,received-planned))
+         times.push(elapsed)
+         ;(byRole[u.role]??=[]).push(elapsed)
+@@ -188,4 +195,15 @@
+     const rest={}
+     for(const e of calls)(rest[e.category]??=[]).push(e.ms)
++    // Compute deltas on each individual request before deriving percentiles.
++    // The two clocks (local driver and Node server) are deliberately separate.
++    const {spans}=end
++    const linked=spans.filter(s=>s.length===4)
++    if(spans.length!==size||linked.length!==size||scheduler.length!==size||body.length!==size||
++        fromSchedule.length!==size||linked.some(([all,a,b,c])=>Math.abs(all-a-b-c)>0.01))
++      checks.timingCoverage=1
++    report('mixedTimeline',{kind,size,earlyStart:sample(early,percentiles),lateStart:sample(scheduler,percentiles),body:sample(body,percentiles),
++      scheduledToEnd:sample(fromSchedule,percentiles),server:sample(spans.map(s=>s[0]),percentiles),
++      linked:linked.length,beforeFirst:sample(linked.map(s=>s[1]),percentiles),
++      localWindow:sample(linked.map(s=>s[2]),percentiles),afterLast:sample(linked.map(s=>s[3]),percentiles)})
+     report('mixedResources',{kind,size,cpuMs:Math.round((end.cpuMicroseconds-begin.cpuMicroseconds)/1000),
+       elapsedMs:Math.round(duration),rssMiB:Math.round(end.rss/1048576),peakMiB:Math.round(end.peakKiB/1024),
+@@ -257,5 +275,6 @@
+   // Stop growth on an error; assess recovery with the same signed-in cohort.
+   const sizes=smoke?[10,100]:[10,100,500,1000]
+-  if(await stage('warmup',10,200)){
++  // Same ten roles twice, after the independent /login readiness probe.
++  if(await stage('firstRoutes',10,200)&&await stage('warmup',10,200)){
+     for(const size of sizes)if(!await stage('paced',size,40))break
+     if(!failures.length)await stage('sustained',count*2,40)
