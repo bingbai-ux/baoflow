@@ -1,0 +1,335 @@
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { test } from 'node:test'
+import { buyer, cupOffer, exerciseNow, order100, sales } from './fixtures/standard-cup'
+import { mapping, officer, supplierExercise } from './fixtures/finance'
+import { balance, bill, plan, statement, terms } from './fixtures/finance-warehouse'
+import { accountingReview, mockAccounting, type JournalReceipt, type Source } from '../src/lib/finance/accounting'
+import { CashPositionReader, type CashCase, type CashPosting, type CashIndex, type CashReader } from '../src/lib/finance/cash-position'
+import { stableSnapshot } from '../src/lib/finance/check'
+import { reconcileCollections } from '../src/lib/finance/collections'
+import { exerciseRecords } from '../src/lib/finance/exercise'
+import { reserveSettlement, reviewSettlement, type SettlementReader, type SettlementRecord } from '../src/lib/finance/settlement'
+import type { CheckedPayable, TransferDraft } from '../src/lib/finance/treasury'
+
+const {clientId,dealId,agreementId,seq}=order100
+const {companyId,officeId}=mapping
+const identity={clientId,dealId,agreementId,seq,companyId,fundingId:'DEMO-bank'}
+const assignment={...identity,actorId:officer.actorId,officeId,revision:1}
+const base={companyId,dealId,action:'propose',revision:1,replaces:null,state:'reconciled'} as const
+const yen=(minor:number)=>({minor,currency:'JPY' as const})
+
+// Capture a separate synthetic inventory and a retained head at fixture setup.
+// Faults below change the responding reader, not these original projections.
+function source(baseline:CashCase,revision=1):CashReader{
+  const {collections,warehouse:w}=baseline
+  const {order,suppliers,postings}=structuredClone({
+    order:baseline.order,suppliers:baseline.suppliers,postings:baseline.postings,
+  })
+  assert.ok(collections && suppliers && postings)
+  const accountingId=(book:CashPosting['book'])=>book?.entries?.find(row=>row.revision===book.source.revision)?.externalId??null
+  const head={clientId,dealId,agreementId,seq,companyId,asOf:baseline.asOf,revision,evidenceId:'case-'+revision}
+  const index:CashIndex=structuredClone({head,assignment:baseline.assignment,collectionRevision:collections.revision,
+    collectionIds:collections.requests.map(r=>r.requestId),
+    invoices:suppliers.map(({record:{intent,bill,quote},fact})=>({
+      invoiceId:intent.invoiceId,supplierId:intent.supplierId,version:bill.version,digest:intent.originalDigest,
+      requestId:intent.requestId,payableIds:bill.lines.map(line=>line.payableId),
+      transferRevision:fact?.revision??null,quoteId:quote.quoteId,
+    })),
+    statements:postings.map(p=>({requestId:p.requestId,providerId:p.providerId,version:p.version,
+      statementId:p.statementId,day:p.day,changeJpy:p.changeJpy,currency:p.currency,state:p.state,sequence:p.sequence,
+      journalRevision:p.book?.source.revision??null,externalId:accountingId(p.book)})),
+    warehouse:w && {invoiceId:w.invoiceId,version:w.bill.version,reportRevision:w.reportRevision,evidenceId:w.statement.evidenceId,
+      contractRevision:w.terms.revision,planRevision:w.plan?.revision??null,
+      stockUpdatedAt:w.balance.stock.updated_at,externalId:accountingId(w.book)}})
+  const stock=structuredClone(w?.balance.stock)
+  const payables=suppliers.flatMap(s=>s.payables.map(p=>p.payable))
+  const witness={head,indexDigest:createHash('sha256').update(stableSnapshot(index)).digest('hex')}
+  return {latest:async()=>structuredClone(witness),index:async()=>structuredClone(index),read:async()=>baseline,
+    agreement:async()=>order,stock:async(_,id)=>stock?.id===id?stock:null,
+    payable:async(_,id,version)=>payables.find(p=>p.payableId===id && p.revision===version)??null,
+    transfer:async(_,id)=>suppliers.find(s=>s.record.intent.requestId===id)?.fact??null}
+}
+const read=(data:CashCase)=>new CashPositionReader(identity,source(data)).read(officer)
+
+function booked(source:Source,previous:readonly JournalReceipt[]=[]){
+  const map={...mapping,dealId:source.dealId,partyId:source.partyId,closedThrough:'2025-11-30'}
+  const decision=accountingReview(officer,source,map,mockAccounting(officeId,previous),[])
+  assert.equal(decision.state,'draft')
+  const entry={...decision.candidate,externalId:source.sourceId+'-'+source.revision}
+  return {source,mapping:map,entries:[...previous,entry],prior:[]}
+}
+
+// A distinct synthetic invoice covers goods AND measured freight. Its amounts
+// are unrelated to real supplier prices. The original example has no freight.
+async function supplierCase(kind:'JPY'|'CNY'|'missing',suffix='CASH',goodsJpy=1800){
+  const original=await supplierExercise(suffix)
+  const {policy,requestId}=original
+  let {draft,bytes}=original
+  const principalJpy=kind==='missing'?1800:goodsJpy+100
+  if(kind!=='missing'){
+    const currency=kind
+    const originalLine=draft.payables[0]
+    const lines=draft.bill.lines
+    const goods=kind==='JPY'?goodsJpy:9000,freight=kind==='JPY'?100:500
+    const total={currency,minor:goods+freight}
+    const payables:CheckedPayable[]=[{...originalLine,payable:{...originalLine.payable,amount:{currency,minor:goods}}},
+      {...originalLine,units:1,unit:'便',match:{kind:'freight',measured:true,chargeMinor:freight},
+        payable:{...originalLine.payable,payableId:'freight-'+suffix,amount:{currency,minor:freight}}}]
+    const invoiceLines=[{...lines[0],minor:goods},{...lines[0],payableId:'freight-'+suffix,units:1,unit:'便',minor:freight}]
+    bytes=new TextEncoder().encode(JSON.stringify({requestId,total,invoiceLines}))
+    draft={requestId,payables,bill:{...draft.bill,total,lines:invoiceLines,originalId:'cup-'+currency+'-'+suffix,
+      digest:createHash('sha256').update(bytes).digest('hex')},quote:{...draft.quote,destination:total,
+      principalJpy,midpointJpy:kind==='JPY'?principalJpy:1875,kind:kind==='JPY'?'domestic':'overseas'}} satisfies TransferDraft
+  }
+  const reader:SettlementReader={...original.reader,documents:async()=>({draft,bytes,ref:order100,prior:[]}),
+    payable:async(_,id)=>draft.payables.find(p=>p.payable.payableId===id)?.payable??null}
+  const {reviewKey}=await reviewSettlement(officer,requestId,reader)
+  const records:SettlementRecord[]=[]
+  await reserveSettlement(officer,requestId,{...reader,
+    approvals:async()=>original.approvals.map(a=>({...a,reviewKey}))},
+  {reserve:async row=>{records.push(row);return 'new'}})
+  const record=records[0]
+  const fact={...original.fact,amount:draft.bill.total}
+  const receipt={...original.receipt,receivedOn:'2027-01-07',received:draft.bill.total,bankDebitJpy:principalJpy+50}
+  const book=booked({...base,kind:'supplier-settlement',partyId:policy.supplierId,sourceId:requestId,
+    originalId:draft.bill.originalId,bankReference:receipt.statementId,postedOn:receipt.receivedOn,
+    amount:draft.bill.total,carryingJpy:kind==='CNY'?1870:principalJpy,settledJpy:principalJpy,feeJpy:50})
+  const debit={...identity,requestId,statementId:receipt.statementId,providerId:receipt.reference,version:fact.revision,
+    currency:'JPY',state:'confirmed',day:'2027-01-06',changeJpy:-receipt.bankDebitJpy,book} satisfies CashPosting
+  return {supplier:{record,payables:draft.payables,policy,fact,notices:[fact],receipt},debit}
+}
+
+async function example(kind:'JPY'|'CNY'|'missing'='JPY'){
+  const {supplier,debit}=await supplierCase(kind)
+  const collections={revision:1,...exerciseRecords(order100,buyer,'balance',Date.parse(exerciseNow),42)}
+  const credits=collections.requests.map((r,n)=>{
+    const match=collections.sources.bank.match(r)!
+    const {statementId,reportId,fact:f}=match
+    const day=n===0?'2027-01-05':'2027-01-09'
+    const book=booked({...base,kind:'customer-receipt',sourceId:f.requestId,originalId:reportId,partyId:clientId,
+      bankReference:statementId,postedOn:day,amount:yen(f.paidJpy),carryingJpy:f.paidJpy,
+      settledJpy:f.paidJpy,feeJpy:f.merchantFeeJpy})
+    return {...identity,requestId:r.requestId,providerId:f.providerId,version:f.version,statementId,
+      currency:'JPY',state:'confirmed',day,changeJpy:f.bankNetJpy,book} satisfies CashPosting
+  })
+  const book=booked({...base,kind:'storage',sourceId:'warehouse',originalId:statement.evidenceId,partyId:clientId,
+    bankReference:null,postedOn:bill.input.issue_date,state:'matched',amount:yen(407),carryingJpy:407,settledJpy:407,feeJpy:0})
+  const warehouse={companyId,invoiceId:'warehouse',reportRevision:1,terms,statement,bill,offer:cupOffer,balance,buyer,plan,book}
+  return {asOf:'2027-01-10',assignment,order:order100,collections,suppliers:[supplier],postings:[debit,...credits],warehouse} satisfies CashCase
+}
+
+test('紙カップ1件。自社明細・仕訳・運賃を照合。倉庫407円、分納、補充予測を口座に足さず原本不変',async()=>{
+  const data=await example()
+  const snapshot=()=>structuredClone({...data,collections:data.collections.requests.map(r=>({
+    request:r,bank:data.collections.sources.bank.match(r),notice:data.collections.sources.checkout.notifications(r),
+    charge:data.collections.sources.checkout.lookup(r)}))})
+  const before=snapshot(),result=await read(data)
+  assert.equal(result.state,'confirmed')
+  assert.deepEqual(result.missing,[])
+  assert.deepEqual(result.position,{differenceJpy:795,maximumTiedJpy:598,negativeDays:3})
+  assert.deepEqual(result.actual.map(x=>x.changeJpy),[1352,1393,-1950])
+  assert.deepEqual(result.suppliers[0]?.freight,yen(100))
+  assert.equal(result.suppliers[0]?.receivedOn,'2027-01-07')
+  assert.deepEqual(result.storage?.shipments.map(m=>m.units),[80,30])
+  assert.deepEqual([result.storage?.invoiceJpy,result.storage?.closingUnits,result.storage?.forecast?.available,
+    result.storage?.forecast?.quantity,result.storage?.versions?.length],[407,90,80,100,1])
+  assert.deepEqual(await read(data),result)
+  assert.deepEqual(snapshot(),before)
+})
+
+test('出金日だけ、金額だけ、運賃だけが欠けても確定しない。予定・未来・未回収・未記帳を区別',async()=>{
+  const data=await example(),[out,first,last]=data.postings
+  for(const change of [{day:null},{changeJpy:null},{day:'2027-01-11'},{day:'2027-01-04'},
+    {version:1},{providerId:'other'},{changeJpy:-1957},{book:null},{book:{...out.book,prior:null}},
+    {book:{...out.book,entries:[]}}]){
+    assert.equal((await read({...data,postings:[{...out,...change},first,last]})).position,null)
+  }
+  const planned=await read({...data,postings:[out,first,{...last,state:'planned'}]})
+  assert.equal(planned.position,null)
+  assert.deepEqual(planned.plans,[{requestId:last.requestId,day:last.day,changeJpy:1393}])
+  assert.equal(planned.actual.length,2)
+  const partial=await read({...data,postings:[out,first],collections:{...data.collections,requests:[data.collections.requests[0]]}})
+  assert.equal(partial.remainingJpy,1393)
+  assert.equal(partial.position,null)
+  const unmeasured=await read(await example('missing'))
+  assert.equal(unmeasured.state,'incomplete')
+  assert.equal(unmeasured.position,null)
+  assert.deepEqual(unmeasured.missing,['追加運賃の実測'])
+  assert.equal(unmeasured.suppliers[0]?.freight,null)
+  assert.equal(unmeasured.actual.at(-1)?.changeJpy,-1850)
+})
+
+test('同日順が不明・重複なら保留。日数0と欠測は別',async()=>{
+  const data=await example(),[out,first,last]=data.postings
+  const same=(sequence?:number)=>read({...data,postings:[{...out,sequence},first,{...last,day:out.day,sequence:2}]})
+  assert.equal((await same()).position,null)
+  assert.equal((await same(2)).position,null)
+  assert.deepEqual((await same(1)).position,{differenceJpy:795,maximumTiedJpy:598,negativeDays:0})
+  assert.deepEqual((await same(3)).position,{differenceJpy:795,maximumTiedJpy:0,negativeDays:0})
+})
+
+test('担当・法人・別案件・旧合意・別口座・重複・同額の仕入版違いを拒否',async()=>{
+  const data=await example(),[out,...rest]=data.postings
+  await assert.rejects(new CashPositionReader(identity,source(data)).read(sales),/管理者/)
+  assert.match((await read({...data,assignment:{...assignment,actorId:'other'}})).missing[0],/担当/)
+  for(const change of [{companyId:'other'},{dealId:'other'},{seq:2},{fundingId:'other'},{statementId:rest[0].statementId}])
+    await assert.rejects(read({...data,postings:[{...out,...change},...rest]}),/法人|注文版|重複/)
+  const {record}=data.suppliers[0]
+  await assert.rejects(read({...data,suppliers:[{...data.suppliers[0],record:{...record,bill:{...record.bill,version:3}}}]}),/送金条件/)
+  await assert.rejects(read({...data,warehouse:{...data.warehouse,companyId:'other'}}),/倉庫/)
+  await assert.rejects(read({...data,warehouse:{...data.warehouse,balance:{...balance,stock:{...balance.stock,deal_id:'other'}}}}),/保管先/)
+})
+
+test('異通貨は照合した元金・手数料・換算根拠を保持。円明細の通貨と換算根拠を取り違えない',async()=>{
+  const data=await example('CNY'),[out,...rest]=data.postings
+  const result=await read(data)
+  assert.deepEqual(result.suppliers[0]?.original,{currency:'CNY',minor:9500})
+  assert.deepEqual(result.suppliers[0]?.freight,{currency:'CNY',minor:500})
+  assert.equal(result.suppliers[0]?.quoteId,'quote-CASH')
+  assert.deepEqual(result.position,{differenceJpy:795,maximumTiedJpy:598,negativeDays:3})
+  const cash=result.actual.at(-1)!
+  assert.deepEqual([cash.carryingJpy,cash.settledJpy,cash.feeJpy],[1870,1900,50])
+  await assert.rejects(read({...data,postings:[{...out,currency:'CNY' as 'JPY'},...rest]}),/通貨/)
+  const wrong=booked({...out.book.source,amount:{currency:'USD',minor:9500}})
+  assert.equal((await read({...data,postings:[{...out,book:wrong},...rest]})).position,null)
+})
+
+test('訂正前後の処理番号を保持し現在版だけを集計。履歴欠落・旧版と取消は保留',async()=>{
+  const data=await example('CNY'),[out,...rest]=data.postings
+  const before=await read(data)
+  const corrected=booked({...out.book.source,revision:2,action:'correct',replaces:out.book.entries[0].externalId,
+    carryingJpy:1880},out.book.entries)
+  const after=await read({...data,postings:[{...out,book:corrected},...rest]})
+  assert.deepEqual(after.position,before.position)
+  assert.deepEqual(after.actual.at(-1)?.versions,[{revision:1,externalId:'request-CASH-1'},
+    {revision:2,externalId:'request-CASH-2'}])
+  assert.deepEqual([before.actual.at(-1)?.carryingJpy,after.actual.at(-1)?.carryingJpy],[1870,1880])
+  const cancelled=booked({...corrected.source,action:'cancel'},out.book.entries)
+  const swapped=booked({...out.book.source,dealId:'different'})
+  for(const book of [cancelled,{...corrected,entries:corrected.entries.slice(1)},{...corrected,source:out.book.source},
+    {...corrected,entries:[swapped.entries[0],corrected.entries[1]]}])
+    assert.equal((await read({...data,postings:[{...out,book},...rest]})).position,null)
+  assert.deepEqual(await read(data),before)
+})
+
+test('保管の同額訂正。月報・請求・前仕訳を照合し未確認なら実績にしない。補充の欠測から消費を推定しない',async()=>{
+  const data=await example()
+  const {warehouse:w}=data
+  const report={...w.statement,evidenceId:'corrected-report'}
+  const invoice={...w.bill,version:2,input:{...w.bill.input,basis:report.evidenceId}}
+  const book=booked({...w.book.source,revision:2,originalId:report.evidenceId,action:'correct',
+    replaces:w.book.entries[0].externalId},w.book.entries)
+  const warehouse={...w,reportRevision:2,statement:report,bill:invoice,book,plan:null}
+  const corrected=await read({...data,warehouse})
+  assert.deepEqual(corrected.storage?.versions,[{revision:1,externalId:'warehouse-1'},{revision:2,externalId:'warehouse-2'}])
+  assert.deepEqual([corrected.storage?.matchedInvoiceJpy,corrected.storage?.forecast],[407,null])
+  for(const stale of [null,w.book,{...book,entries:book.entries.slice(1)}]){
+    const result=await read({...data,warehouse:{...warehouse,book:stale}})
+    assert.equal(result.storage?.matchedInvoiceJpy,null)
+    assert.deepEqual(result.position,corrected.position)
+  }
+  await assert.rejects(read({...data,warehouse:{...w,plan:{...plan,consentActive:false}}}),/許諾/)
+})
+
+test('通常読取の型でも照合可能。既存の演習専用経路は記録を受けない',async()=>{
+  const data=await example()
+  const order={...order100,source:'record' as const}
+  const collections={...data.collections,requests:data.collections.requests.map(r=>({...r,order}))}
+  const supplier={...data.suppliers[0],record:{...data.suppliers[0].record,order}}
+  const approve=<T extends {basis:{reference:string}}>(item:T)=>({...item,basis:{kind:'approved' as const,reference:item.basis.reference}})
+  const master={product:approve(balance.master.product),packing:approve(balance.master.packing)}
+  const warehouse={...data.warehouse,terms:{...terms,master},balance:{...balance,master},offer:{...master,price:null}}
+  const result=await read({...data,collections,suppliers:[supplier],warehouse,order})
+  assert.equal(result.position?.maximumTiedJpy,598)
+  assert.equal(result.storage?.invoiceJpy,407)
+  assert.throws(()=>reconcileCollections(order,collections.requests,collections.sources),/注文版/)
+})
+
+async function several(){
+  const first=await example()
+  const second=await supplierCase('JPY','OTHER',200)
+  return {...first,suppliers:[...first.suppliers,second.supplier],
+    postings:[...first.postings,{...second.debit,day:'2027-01-07'}]}
+}
+
+test('2請求・2出金を1注文に帰属。各運賃は元金の内数。資料の件数・順番と原本不変',async()=>{
+  const data=await several()
+  const authority=source(data)
+  const before=structuredClone({suppliers:data.suppliers,postings:data.postings,warehouse:data.warehouse})
+  const reader=new CashPositionReader(identity,{...authority,read:async()=>({...data,
+    suppliers:[...data.suppliers].reverse(),postings:[...data.postings].reverse()})})
+  const result=await reader.read(officer)
+  assert.equal(result.state,'confirmed')
+  assert.deepEqual(result.position,{differenceJpy:445,maximumTiedJpy:948,negativeDays:3})
+  assert.equal(result.suppliers.length,2)
+  assert.deepEqual(result.suppliers.map(r=>r.freight?.minor),[100,100])
+  assert.deepEqual(result.actual.map(r=>r.changeJpy),[1352,1393,-350,-1950])
+  assert.deepEqual([result.storage?.matchedInvoiceJpy,result.storage?.forecast?.available,
+    result.storage?.shipments.length],[407,80,2])
+  assert.deepEqual({suppliers:data.suppliers,postings:data.postings,warehouse:data.warehouse},before)
+})
+
+test('請求と出金が対で抜ける場合、倉庫・運賃・着金の欠落、一覧なし、版の裏付けなしで保留',async()=>{
+  const data=await several()
+  const authority=source(data)
+  const verify=(change:Partial<CashReader>)=>new CashPositionReader(identity,{...authority,...change}).read(officer)
+  for(const change of [
+    {suppliers:data.suppliers.slice(0,1),postings:data.postings.slice(0,3)},
+    {suppliers:data.suppliers.slice(0,1)}, {warehouse:null},
+    {postings:data.postings.slice(0,3)}, {postings:data.postings.filter(p=>p.requestId!=='DEMO-BAL')},
+    {postings:data.postings.map((p,n)=>n===3?{...p,day:null}:p)},
+    {postings:data.postings.map((p,n)=>n===3?{...p,changeJpy:null}:p)},
+    {warehouse:{...data.warehouse,reportRevision:2}},
+  ]){
+    const result=await verify({read:async()=>({...data,...change})})
+    assert.deepEqual([result.state,result.position,result.remainingJpy,result.storage],['incomplete',null,null,null])
+    assert.match(result.missing[0],/全件一覧/)
+  }
+  for(const change of [{index:async()=>null},{latest:async()=>null},{index:async()=>{throw Error('offline')}},
+    {stock:async()=>null},{agreement:async()=>null},{transfer:async()=>null},{payable:async()=>null}]){
+    assert.equal((await verify(change)).position,null)
+  }
+  await assert.rejects(verify({read:async()=>({...data,suppliers:[...data.suppliers,data.suppliers[1]]})}),/重複/)
+  const second=data.suppliers[1]
+  const repeated={...second,receipt:{...second.receipt,recipientReceiptId:data.suppliers[0].receipt.recipientReceiptId}}
+  await assert.rejects(verify({read:async()=>({...data,suppliers:[data.suppliers[0],repeated]})}),/受取記録が重複/)
+  // Even if the invoice page and the bank page drop the same pair and keep
+  // the original revision number, a fresh reader must reject both partial pages.
+  const partialPage=source({...data,suppliers:data.suppliers.slice(0,1),postings:data.postings.slice(0,3)})
+  assert.equal((await verify({read:partialPage.read,index:partialPage.index})).position,null)
+  const unmeasured=await supplierCase('missing','NO-FREIGHT')
+  const partial=await read({...data,suppliers:[data.suppliers[0],unmeasured.supplier],
+    postings:[...data.postings.slice(0,3),{...unmeasured.debit,day:'2027-01-07'}]})
+  assert.equal(partial.position,null)
+  assert.deepEqual(partial.missing,['追加運賃の実測'])
+})
+
+test('訂正済みの帳簿だけを使う。明細と全件一覧の巻き戻り、同じ版の差し替えと応答待ちの変更を保留',async()=>{
+  const old=await several()
+  const debit=old.postings[3]
+  const book=booked({...debit.book.source,revision:2,action:'correct',replaces:debit.book.entries[0].externalId,
+    postedOn:'2027-01-08'},debit.book.entries)
+  const latest={...old,postings:[...old.postings.slice(0,3),{...debit,book}]}
+  const v1=source(old,1),v2=source(latest,2)
+  const adapters={...v1}
+  const reader=new CashPositionReader(identity,adapters)
+  assert.equal((await reader.read(officer)).revision,1)
+  Object.assign(adapters,v2)
+  const corrected=await reader.read(officer)
+  assert.deepEqual(corrected.actual.at(-1)?.versions.map(v=>v.revision),[1,2])
+  assert.equal(corrected.position?.maximumTiedJpy,948)
+  // Whole primary read rewinds. The independent version is still 2, even on restart.
+  Object.assign(adapters,v1,{latest:v2.latest})
+  assert.equal((await new CashPositionReader(identity,adapters).read(officer)).position,null)
+  Object.assign(adapters,v1)
+  assert.equal((await reader.read(officer)).position,null)
+  Object.assign(adapters,source(old,2))
+  assert.equal((await reader.read(officer)).position,null)
+  Object.assign(adapters,v2,{read:v1.read})
+  assert.equal((await reader.read(officer)).position,null)
+  Object.assign(adapters,v2,{read:async()=>{Object.assign(adapters,v1);return latest}})
+  assert.match((await reader.read(officer)).missing[0],/照合中/)
+  Object.assign(adapters,v2)
+  assert.deepEqual(await reader.read(officer),corrected)
+})

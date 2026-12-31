@@ -156,3 +156,23 @@ export function accountingReview(actor: StaffScope, row: Source, map: Mapping, m
     return hold('既存仕訳と訂正元の版を確認してください')
   return {state:'draft',candidate}
 }
+
+// For case reporting a matched head alone is insufficient. Follow the full
+// correction chain, including the original party and deal, without posting it.
+export function matchedVersions(actor:StaffScope,row:Source,map:Mapping,
+  entries:readonly JournalReceipt[]|null,prior:readonly Synchronization[]|null,asOf:string){
+  admin(actor)
+  if(!entries || !isoDay(asOf) || row.action==='cancel')return null
+  const result=accountingReview(actor,row,map,{officeId:map.officeId,find:()=>entries},prior)
+  if(result.state!=='matched' || entries.length!==row.revision)return null
+  const sorted=[...entries].sort((a,b)=>a.revision-b.revision)
+  const versions=[]
+  for(const [index,entry] of sorted.entries()){
+    // accountingReview validated the format and all values with relatedAttempt.
+    const [party,deal,,day,,,,,,action,replaces]=JSON.parse(entry.content) as unknown[]
+    if(party!==row.partyId || deal!==row.dealId || typeof day!=='string' || day>asOf ||
+      (index===0 ? action!=='propose' : action!=='correct' || replaces!==sorted[index-1].externalId))return null
+    versions.push({revision:entry.revision,externalId:entry.externalId})
+  }
+  return versions
+}

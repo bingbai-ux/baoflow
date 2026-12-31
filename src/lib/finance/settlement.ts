@@ -44,12 +44,16 @@ async function inspect(actor: StaffScope, requestId: string, reader: SettlementR
   check(policy,'この法人と仕入先の承認規則を確認してください')
   const current={...draft,payables}
   const review=reviewTransfer(actor,current,policy)
+  const binding=settlementBinding(review.reviewKey,order)
+  return {current,order,policy,review,binding,bytes,prior}
+}
+
+// Compare archived decisions and current reads against the same order terms.
+export function settlementBinding(reviewKey:string,order:ApprovedOrder){
   const i=order.invoice,t=i.payment_conditions
-  // Never sign off on a customer's new contract with a prior approval.
-  const binding=JSON.stringify([review.reviewKey,order.clientId,order.dealId,order.agreementId,order.seq,
+  return JSON.stringify([reviewKey,order.clientId,order.dealId,order.agreementId,order.seq,
     order.offerId,order.round,i.subtotal_jpy,i.tax_rate,i.tax_jpy,i.total_jpy,
     t.mode,t.balance_due,t.upfront_jpy,t.shipment_required_jpy])
-  return {current,order,policy,review,binding,bytes,prior}
 }
 
 export async function reviewSettlement(actor: StaffScope, requestId: string, reader: SettlementReader) {

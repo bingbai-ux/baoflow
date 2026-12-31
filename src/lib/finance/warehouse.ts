@@ -1,6 +1,6 @@
 import type { InventoryTxRow } from '../actions/inventory'
 import { fitsProduct, type CatalogOffer, type Packing, type PackingKey, type Product } from '../contracts/catalog'
-import type { Dispatch, Reservation, Stock } from '../contracts/operations'
+import type { ApprovedOrder, Dispatch, Reservation, Stock } from '../contracts/operations'
 import type { ClientScope, StaffScope } from '../contracts/work'
 import type { StorageInvoiceSnapshot } from '../utils/storage-invoice'
 import { amount, check, id, instantNs, isoDay, stableSnapshot } from './check'
@@ -29,10 +29,13 @@ export function sameHolding(expected:Holding,actual:Holding){
 }
 
 export function packageFor(holding:Holding,offer:CatalogOffer,master:StockMaster) {
+  return checkedPackage(holding,offer,master,'synthetic')
+}
+function checkedPackage(holding:Holding,offer:CatalogOffer,master:StockMaster,basis:'synthetic'|'approved') {
   const {product,packing}=offer
   check(matchesStockMaster(master,offer) && [holding.itemId,holding.locationId,holding.clientId].every(id) &&
     packing && fitsProduct(product,packing) && product.standard===true &&
-    product.basis.kind==='synthetic' && packing.basis.kind==='synthetic' &&
+    product.basis.kind===basis && packing.basis.kind===basis &&
     id(product.basis.reference) && id(packing.basis.reference) &&
     holding.packingRevision===packing.packingRevision && holding.specRevision===product.specRevision &&
     holding.sku===product.sku && holding.unit===product.unit,'商品、梱包の版と保管場所を確認してください')
@@ -67,9 +70,14 @@ export function orderedMovements(holding:Holding,rows:readonly Movement[],throug
 
 // One certified month-end statement for the entire bill. Never infer a historical
 // carton count from live stock, proposed shipping dates or the order quantity.
+type MonthlyTerms=StorageTerms & {taxRate:number; holding:Holding; master:StockMaster}
 export function reviewWarehouseBill(actor:StaffScope,offer:CatalogOffer,
-  terms:StorageTerms & {taxRate:number; holding:Holding; master:StockMaster},statement:WarehouseMonth,bill:StorageInvoiceSnapshot) {
-  const packing=packageFor(terms.holding,offer,terms.master)
+  terms:MonthlyTerms,statement:WarehouseMonth,bill:StorageInvoiceSnapshot) {
+  return checkedMonth(actor,offer,terms,statement,bill,'synthetic')
+}
+function checkedMonth(actor:StaffScope,offer:CatalogOffer,terms:MonthlyTerms,
+  statement:WarehouseMonth,bill:StorageInvoiceSnapshot,basis:'synthetic'|'approved') {
+  const packing=checkedPackage(terms.holding,offer,terms.master,basis)
   check(sameHolding(terms.holding,statement) && terms.clientId===statement.clientId &&
     terms.month===statement.month && terms.method==='end_of_month' &&
     statement.contractRevision===terms.revision && statement.verified===true &&
@@ -123,6 +131,32 @@ export function forecastReplenishment(buyer:ClientScope,offer:CatalogOffer,balan
   return outlook(buyer,offer,balance,plan,null)
 }
 
+export type WarehouseContext=Readonly<{
+  terms:MonthlyTerms;statement:WarehouseMonth;bill:StorageInvoiceSnapshot;offer:CatalogOffer
+  balance:Balance;buyer:ClientScope;plan:Forecast|null
+}>
+
+// A customer invoice, inventory movements and a forecast have different clocks.
+// Do not treat the monthly closing count as today's stock or dispatches as use.
+export function warehouseContext(actor:StaffScope,order:ApprovedOrder,asOf:string,input:WarehouseContext){
+  const {terms,statement,bill,offer,balance,buyer,plan}=input
+  check((order.source==='synthetic'||order.source==='record') && statement.clientId===order.clientId &&
+    balance.stock.deal_id===order.dealId && balance.stock.client_id===order.clientId &&
+    balance.stock.id===statement.itemId && sameHolding(statement,balance.holding) &&
+    buyer.clientId===order.clientId && isoDay(asOf) && bill.input.issue_date<=asOf &&
+    instantNs(bill.created_at)<instantNs(asOf+'T00:00:00+09:00')+BigInt('86400000000000') &&
+    (!plan || plan.asOf<=asOf),'保管先の顧客・案件・照合日を確認してください')
+  const basis=order.source==='record'?'approved':'synthetic'
+  const month=checkedMonth(actor,offer,terms,statement,bill,basis)
+  const shipments=statement.movements.filter(m=>m.tx_type==='outbound')
+    .map(m=>({id:m.id,on:m.occurred_on,units:-m.quantity_delta}))
+  const forecast=plan && outlook(buyer,offer,balance,plan,null,basis)
+  return {month:statement.month,contractRevision:statement.contractRevision,evidenceId:statement.evidenceId,
+    invoiceRevision:bill.version,invoiceJpy:month.fees.total,closingUnits:month.units,shipments,
+    forecast:forecast && {asOf:forecast.asOf,revision:forecast.revision,available:forecast.available,
+      stockoutOn:forecast.stockoutOn,reorderBy:forecast.reorderBy,quantity:forecast.quantity}}
+}
+
 // Estimates are always marked for human review, never a draft proposal.
 export function estimateFromRate(buyer:ClientScope,offer:CatalogOffer,balance:Balance,plan:Forecast,rate:Rate) {
   check(rate?.origin && !plan.history.length && amount(rate.quantity,1) && amount(rate.scale,1) && amount(rate.days,1),
@@ -131,8 +165,9 @@ export function estimateFromRate(buyer:ClientScope,offer:CatalogOffer,balance:Ba
 }
 
 // The cut-off is the start of asOf. Confirmed receipts arrive before daily use.
-function outlook(buyer:ClientScope,offer:CatalogOffer,balance:Balance,plan:Forecast,rate:Rate|null) {
-  packageFor(plan,offer,balance.master)
+function outlook(buyer:ClientScope,offer:CatalogOffer,balance:Balance,plan:Forecast,rate:Rate|null,
+  basis:'synthetic'|'approved'='synthetic') {
+  checkedPackage(plan,offer,balance.master,basis)
   const {stock,reservations,dispatches,counted}=balance
   const {available}=stockReview(buyer,stock,reservations,dispatches,counted)
   check(sameHolding(plan,balance.holding) && available!==null && amount(counted) && stock.id===plan.itemId && stock.client_id===plan.clientId &&

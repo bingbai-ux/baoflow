@@ -1,6 +1,6 @@
 import { requireAgreement, type ApprovedOrder, type OrderRef } from '../contracts/operations'
 import type { ClientScope, StaffScope, OperationsPort } from '../contracts/work'
-import { amount, check, id, stableSnapshot } from './check'
+import { admin, amount, check, id, stableSnapshot } from './check'
 
 export type Method = 'checkout' | 'bank'
 export type Collection = Readonly<{
@@ -109,23 +109,34 @@ export function reconcileCollections(current: ApprovedOrder, requests: readonly 
   return reconcile(current,requests,sources,checks)
 }
 
-function validateRequest(current:ApprovedOrder,r:Collection){
-  requireAgreement(current,r.order,'synthetic')
-  requireAgreement(r.order,current,'synthetic')
+// A read-only projection. Never expose manufacturing or shipment decisions
+// from a record read. Existing exercise entry points remain synthetic only.
+export function cashReceipts(actor:StaffScope,current:ApprovedOrder,row:CollectionRevision){
+  admin(actor)
+  const statements:BankMatch[]=[]
+  const {remainingJpy,holds}=reconcile(current,row.requests,row.sources,undefined,undefined,
+    {source:current.source,statements})
+  return {remainingJpy,holds,statements}
+}
+
+function validateRequest(current:ApprovedOrder,r:Collection,source:ApprovedOrder['source']='synthetic'){
+  requireAgreement(current,r.order,source)
+  requireAgreement(r.order,current,source)
   check(termsKey(current)===termsKey(r.order),'承認条件が変更されました')
   check(id(r.requestId) && ['checkout','bank'].includes(r.method) && amount(r.expectedJpy,1) &&
     r.expectedJpy<=current.invoice.total_jpy && amount(r.openedMs) && amount(r.expiresMs,r.openedMs+1),'入金依頼を確認してください')
 }
 type Original={requestId:string;latest:Payment;facts:Payment[];statementId?:string}
 function reconcile(current: ApprovedOrder, requests: readonly Collection[], sources: Sources,
-  checks?: ProductionChecks, originals?:Original[]) {
-  requireAgreement(current,current,'synthetic')
+  checks?: ProductionChecks, originals?:Original[],cash?:{source:ApprovedOrder['source'];statements:BankMatch[]}) {
+  const source=cash?.source??'synthetic'
+  requireAgreement(current,current,source)
   const receipts=new Set<string>(), requestsSeen=new Map<string,string>()
   const events=new Map<string,string>(), reports=new Set<string>(), statements=new Set<string>(), holds=new Set<Hold>()
   const adjustments:{expectedJpy:number;paidJpy:number;refundJpy:number;disputedJpy:number}[]=[]
   let collectedJpy=0, merchantFeeJpy=0, bankNetJpy=0, creditedJpy=0
   for (const r of requests) {
-    validateRequest(current,r)
+    validateRequest(current,r,source)
     const fingerprint=JSON.stringify([r.method,r.expectedJpy,r.openedMs,r.expiresMs])
     if(requestsSeen.has(r.requestId)) {
       check(requestsSeen.get(r.requestId)===fingerprint,'同一依頼の内容が違います')
@@ -158,6 +169,7 @@ function reconcile(current: ApprovedOrder, requests: readonly Collection[], sour
     if(!statement || paymentKey(statement)!==paymentKey(f) || f.bankNetJpy===null ||
       f.bankNetJpy!==net-f.merchantFeeJpy) holds.add('payout')
     else {
+      if(match)cash?.statements.push(structuredClone(match))
       bankNetJpy+=f.bankNetJpy
       creditedJpy+=net
     }
