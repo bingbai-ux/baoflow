@@ -12,9 +12,9 @@ const base='87483f88980ba9a2ce25ae975ea8410ca56094b1'
 const perf='e101c8297b90c0f60157662c3f9fb981ac2296c7'
 const phase1='d3c60a9815b451a95325f0e14e1181233a575f2b'
 const fixed=/^[a-f0-9]{40}$/
-if(!['--tree','--workspace','--html'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
+if(!['--tree','--workspace','--invoice-candidate','--html'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
     process.argv.length!==(mode==='--html'?9:8)||mode==='--html'&&!out?.endsWith('.html')){
-  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--html <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
+  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--html <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
 }
 const env={PATH:process.env.PATH,HOME:process.env.HOME,TMPDIR:process.env.TMPDIR,LANG:process.env.LANG,
   NEXT_TELEMETRY_DISABLED:'1',SUPABASE_TELEMETRY_DISABLED:'1',GIT_TERMINAL_PROMPT:'0'}
@@ -56,6 +56,17 @@ try{
     git(['apply','--cached','--whitespace=error','-'],{...index,input:diff})
   }
   tree=git(['write-tree'],index)
+  if(mode==='--invoice-candidate'){
+    const path='src/components/process/invoice-panel.tsx'
+    assert.equal(git(['rev-parse',tree+':'+path]),'5f112010e78da6ad2f0972b1e6c5f2b7923d7a27','Review the new invoice screen first')
+    const before=tree
+    const patch=execFileSync('git',['show',gate+':tests/hq-invoice.patch'],{env})
+    git(['apply','--cached','--whitespace=error','-'],{...index,input:patch})
+    tree=git(['write-tree'],index)
+    assert.equal(git(['diff','--name-only',before,tree]),path)
+    assert.match(git(['ls-tree',tree,'--',path]),/^100644 blob /)
+    console.log('Test-only invoice correction. Unmodified tree',before)
+  }
   assert.equal(git(['diff','--name-only',phase1,tree,'--','supabase']),'','Migration or policy set changed')
 }finally{rmSync(temp,{recursive:true,force:true})}
 
@@ -71,7 +82,7 @@ if(mode!=='--tree'){
   let keep=false
   try{
     symlinkSync(deps,join(path,'node_modules'),'dir')
-    if(mode==='--workspace'){
+    if(mode==='--workspace'||mode==='--invoice-candidate'){
       console.log('Review snapshot',snapshot,'at',path)
       console.log('After reviewing, remove only this temporary worktree and its dependency link.')
       keep=true
