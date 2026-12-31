@@ -7,7 +7,7 @@ const diagram={id:'20000000-0000-4000-8000-000000000536',version:'D1',sha256:'b'
 const master={product:paperCup,detail:sampleD1,minimumUnits:100,diagram,
   carton:{...factoryPacking,materialRevision:sampleD1.material.revision}}
 const source:CupSource={buyer,product:paperCup,material:sampleD1.material,price:priceBook,
-  pricing:captureCupPricing(master,priceBook),
+  pricing:captureCupPricing(structuredClone(master),priceBook),
   supply:{factoryId:factoryPacking.factoryId,packingRevision:carton.packingRevision},
   cartons:[{...factoryPacking,materialRevision:sampleD1.material.revision}]}
 const now=Date.parse(exerciseNow)
@@ -24,5 +24,5 @@ const reply:CupReply={status:'approved',id:choice.quoteId,deal_id:dealId,factory
   factory_response:{line}}
 
 const reviewId='20000000-0000-4000-8000-000000000538'
-const selected={...choice,review:captureFactoryTerms(reviewId,source,choice,reply)}
+const selected={...choice,review:captureFactoryTerms(reviewId,source,master,choice,reply)}
 export const cupReplyExample={source,master,now,dealId,variantId,productId,selected,line,reply}

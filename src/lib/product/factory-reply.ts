@@ -4,7 +4,7 @@ import {reviewTier} from '../contracts/catalog'
 import {artworkId} from '../process/artwork'
 import {readSupply,supplyState,supplyToday} from '../process/supply-terms'
 import {quoteContext,validQuantity} from '../process/offer-format'
-import {cupReader, type CupSource} from './catalog'
+import {cupReader,matchesCupPricing,type CupSource,type CupRevision} from './catalog'
 
 // Read-only projection of the reviewed line, not the incoming factory form.
 // No supplier, sales price, private drawing or case identifiers go to the buyer.
@@ -47,7 +47,8 @@ function replyTerms(source:CupSource,selected:SelectedCup,r:CupReply) {
 }
 // Captured in the private fixture at initial review, never on a buyer's request.
 // This ID refers to one decision. A new decision has to use a fresh ID.
-export function captureFactoryTerms(id:string,source:CupSource,selected:SelectedCup,reply:CupReply):FactoryRecord {
+export function captureFactoryTerms(id:string,source:CupSource,master:CupRevision|null,selected:SelectedCup,reply:CupReply):FactoryRecord {
+  if(!matchesCupPricing(source,master))throw Error('現行の図面原本と価格決定時の規格を再確認してください。')
   const content=replyTerms(source,selected,reply)
   if(!artworkId.test(id)||!content)throw Error('採用時の工場回答と確認番号が必要です。')
   return {id,content}
@@ -56,7 +57,7 @@ export function captureFactoryTerms(id:string,source:CupSource,selected:Selected
 // Use with independently reloaded scope, selection and supply records. This
 // guards a repeat order against a mismatched past quote or a changed carton.
 // Even a matching reply only releases the one reviewed tier in this exercise.
-export async function linkedCupOffer(source:CupSource,scope:ClientScope,
+export async function linkedCupOffer(source:CupSource,master:CupRevision|null,scope:ClientScope,
   selected:SelectedCup,reply:CupReply|null,nowMs:number) {
   if(selected.clientId!==scope.clientId)return null
   const offer=await cupReader(source).offer(scope,source.product)
@@ -94,10 +95,10 @@ export async function linkedCupOffer(source:CupSource,scope:ClientScope,
     line.carton_w_cm!==width/10||line.carton_d_cm!==length/10||line.carton_h_cm!==height/10||
     line.gross_weight_kg!==packing.grossGrams/1000)
     return hold('担当者が箱の入数・外寸・重さを再確認します。')
-  if(!price||checked.state!=='review'||r.price_revision!==price.priceRevision||
+  if(!price||!matchesCupPricing(source,master)||checked.state!=='review'||r.price_revision!==price.priceRevision||
      r.id!==checked.tier.quoteId||r.selling_price_jpy!==checked.tier.unitJpy||
      r.total_billing_jpy!==checked.tier.netJpy||r.total_billing_tax_jpy!==checked.tier.grossJpy||
-     selected.minimumUnits!==source.pricing?.master.minimumUnits)
+     selected.minimumUnits!==master?.minimumUnits)
     return hold('担当者が図面と素材の原本、採用された価格を再確認します。')
   const record=selected.review
   if(!record||typeof record.content!=='string'||!artworkId.test(record.id)||
@@ -115,10 +116,10 @@ export async function linkedCupOffer(source:CupSource,scope:ClientScope,
 // This projection belongs inside the recipient's locked, independent read.
 // Never derive the assigned case or client from the shopping cart.
 export async function readAssignedCup(id:string,assigned:Readonly<{scope:ClientScope;dealId:string}>,
-  current:Readonly<{source:CupSource;selected:SelectedCup;reply:CupReply|null;nowMs:number}>) {
+  current:Readonly<{source:CupSource;master:CupRevision|null;selected:SelectedCup;reply:CupReply|null;nowMs:number}>) {
   const {selected,source,reply,nowMs}=current
   if(!artworkId.test(id)||id!==selected.review?.id||assigned.dealId!==selected.dealId||
     assigned.scope.clientId!==selected.clientId)return null
-  const result=await linkedCupOffer(source,assigned.scope,selected,reply,nowMs)
+  const result=await linkedCupOffer(source,current.master,assigned.scope,selected,reply,nowMs)
   return result?.state==='review'?result.offer:null
 }

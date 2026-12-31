@@ -160,9 +160,23 @@ function priceTerms(price:PriceBook) {
 // supply side. Do not regenerate it from a later request or a basket.
 export function captureCupPricing(master:CupRevision,price:PriceBook):CupPricing {
   const original=JSON.stringify([reviewedCup(master).content,priceTerms(price)])
-  // Only the comparison value is frozen. The check reads the same current
-  // master as the artwork checks, including a replacement of the drawing.
+  // The price record may be stored separately from the artwork master.
   return {original,master}
+}
+
+// A catalog read is not evidence that the drawing repository still has the
+// same original. The recipient supplies its own independently reloaded record.
+export function matchesCupPricing(source:CupSource,master:CupRevision|null) {
+  const {pricing,price}=source
+  if(!master||!price||!pricing?.master||!pricing.original)return false
+  try{
+    const current=reviewedCup(master).content
+    return current===reviewedCup(pricing.master).content&&
+      pricing.original===JSON.stringify([current,priceTerms(price)])
+  }catch{
+    // An incomplete or inconsistent drawing is a quote hold, never a sale.
+    return false
+  }
 }
 function currentPrice(pricing:CupPricing|null|undefined,product:Product,carton:CupRevision['carton'],
   material:CupMaterial,price:PriceBook) {
