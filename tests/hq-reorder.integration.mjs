@@ -10,6 +10,7 @@ import operations from '../src/lib/contracts/operations.ts'
 import warehouse from '../src/lib/finance/warehouse.ts'
 import reorder from '../src/lib/finance/reorder.ts'
 import cart from '../src/lib/commerce/checkout.ts'
+import entry from '../src/lib/commerce/entry.ts'
 import drafts from '../src/lib/commerce/draft.ts'
 
 const {buyer,order100,priceBook}=standard
@@ -163,6 +164,95 @@ test('same approved reorder stays intact across the last valid millisecond and t
   assert.deepEqual({intent,review},submitted)
   assert.deepEqual(input,original)
   assert.deepEqual({order100,balance,plan,sampleShop},before)
+})
+
+// C04 / O01. Compare the callers at the same instant. A projected field is
+// not an input operation. These are domain calls, not measured clicks or time.
+test('manual selection and replenishment use the same originals with only price expiry changed',async t=>{
+  const valid=offerToCustomer()
+  const {line,offer}=valid.source
+  assert.ok(offer.price && line.design)
+  const expired=structuredClone({...valid,source:{...valid.source,offer:{
+    ...offer,price:{...offer.price,expiresAt:new Date(now).toISOString()},
+  }}})
+  const before=structuredClone({valid,expired,sampleChoices})
+  assert.ok(Date.parse(offer.price.expiresAt)>now)
+  assert.notEqual(order100.dealId,caseId)
+  assert.deepEqual(offer.packing,standard.factoryPacking.packing)
+  assert.deepEqual(valid.source.balance.master,{product:offer.product,packing:offer.packing})
+  assert.deepEqual(line.delivery,{kind:'bulk',addressId:sampleShop.addressId})
+  assert.deepEqual([line.quantity,line.design.revision,line.design.rights],[100,'D1','cleared'])
+  assert.deepEqual({...expired.source.offer.price,expiresAt:offer.price.expiresAt},offer.price)
+  assert.deepEqual({...expired.source,offer:{...expired.source.offer,price:offer.price}},valid.source)
+
+  // The fixture supplies D1 and bulk delivery. Both callers explicitly use
+  // transfer. One selects 100, the other identifies a stock item and
+  // supplies an explicit decision only after the current offer is readable.
+  const manual={quantity:100}, lookup={itemId}
+  const payment='transfer', planId=null
+  const [open,stale]=[valid,expired].map(input=>{
+    const {source,published}=input
+    const choices=sampleChoices.map(s=>s.offer.price?.priceRevision===priceBook.priceRevision
+      ? {...s,offer:source.offer} : s)
+    const current=entry.checkoutEntry({mode:'approved',viewer:buyer,shop:choices[0],choices})
+    assert.ok(current)
+    const {shop}=current
+    assert.equal(shop.nowMs,now)
+    assert.deepEqual(shop.design,line.design)
+    assert.deepEqual(warehouse.forecastReplenishment(buyer,source.offer,source.balance,source.plan),published)
+    const selected=cart.selectLine(shop,manual.quantity,planId)
+    const context={...assigned,choices}
+    const proposal=()=>reorder.reviewReorder(buyer,lookup.itemId,source,published,now)
+    return {shop,choices,selected,context,proposal}
+  })
+
+  assert.equal(open.selected.state,'line')
+  const added=cart.putLine([],open.selected)
+  assert.equal(added.state,'cart')
+  const summary=cart.reviewCart(open.shop,added.lines,payment,open.choices)
+  assert.equal(summary.state,'summary')
+  assert.equal(summary.reason,null)
+  const checkout=cart.confirmCheckout(open.shop,added.lines,payment,summary.stamp,randomUUID(),open.choices)
+  assert.equal(checkout.state,'review')
+  const manualConfirmation={payment:summary.payment,fingerprint:await drafts.reviewFingerprint(summary)}
+  assert.deepEqual(open.proposal(),valid.review)
+  assert.deepEqual(Object.keys(valid.decision).sort(),['kind','requestId','reviewKey'])
+  const approved=approve(valid)
+  const {intent}=approved.draft
+  assert.deepEqual(Object.keys(intent.lines[0]).sort(),['delivery','design','packingRevision','priceRevision',
+    'quantity','sku','specRevision','unit'])
+  const confirmation=await customerReview(approved,open.choices)
+  assert.deepEqual(confirmation,manualConfirmation)
+  assert.deepEqual(intent,{...checkout.intent,requestId:valid.decision.requestId})
+  for(const checked of [
+    await drafts.checkDraft(open.context,checkout.intent,manualConfirmation),
+    await drafts.checkDraft(open.context,intent,confirmation),
+  ]){
+    assert.equal(checked.state,'checked')
+    assert.equal(checked.dealId,caseId)
+    assert.equal(checked.target,null)
+    assert.deepEqual(checked.lines,[line])
+  }
+
+  assert.equal(stale.selected.state,'quote')
+  assert.match(stale.selected.reason,/有効な価格/)
+  assert.throws(stale.proposal,/価格の期限/)
+  assert.throws(()=>approve(expired),/価格の期限/)
+  // A previous selection or confirmation cannot bypass expiry. The Finance
+  // exception and the Commerce quote below are separate checks, not a redirect.
+  for(const held of [cart.reselect(stale.shop,intent.lines[0],stale.choices),
+    await drafts.checkDraft(stale.context,checkout.intent,manualConfirmation),
+    await drafts.checkDraft(stale.context,intent,confirmation)]){
+    assert.equal(held.state,'quote')
+    assert.equal(held.reason,stale.selected.reason)
+    assert.equal('lines' in held,false)
+  }
+  assert.deepEqual({valid,expired,sampleChoices},before)
+  t.diagnostic('Selection input: '+Object.keys(manual).join(', ')+'. D1 and bulk delivery from fixture, transfer explicitly supplied for both valid confirmations.')
+  t.diagnostic('Proposal lookup: '+Object.keys(lookup).join(', ')+'. Valid price only: '+valid.decision.kind+
+    ' (requestId and reviewKey supplied by the exercise), then fresh checkout confirmation. Line fields carried: '+
+    Object.keys(intent.lines[0]).join(', ')+'.')
+  t.diagnostic('Each path: 2 synthetic starts, 1 checked draft. On expiry, direct selection requires a quote and replenishment stops. Re-entry, correction returns and human seconds were not measured.')
 })
 
 test('the recipient requires a new quote when current goods, delivery, design rights or prices differ from the reviewed draft',async()=>{

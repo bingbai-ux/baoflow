@@ -159,3 +159,51 @@ test('offline handoff file retains only the cart and requires a fresh decision',
     await close()
   }
 })
+
+test('offline handoff keeps unresolved payment evidence when switching views',async t=>{
+  const open=await offlineReview(t,{allowGenerated:true})
+  for(const width of [320,1280]){
+    const {page,phone,url,close}=await open(width)
+    const press=async target=>phone?target.tap():target.click()
+    const button=name=>page.getByRole('button',{name,exact:true})
+    const visit=async name=>{await press(button('画面一覧'));await press(button(name))}
+    const panel=page.locator('.settlement-review:visible')
+    const status=panel.getByRole('status')
+    const confirm=button('最新の記録で再照合')
+    const hold=async()=>{
+      const message=await status.innerText()
+      for(const reason of ['経理','異議申し立て','返金あり','過入金'])assert.ok(message.includes(reason),reason)
+      assert.doesNotMatch(message,/確認済み|^運営/)
+      assert.equal(await panel.getByRole('button').count(),1)
+      assert.equal(await confirm.isEnabled(),true)
+      assert.equal(await panel.locator('.settlement-due').count(),0)
+      assert.ok(await page.evaluate(()=>!navigator.onLine&&document.documentElement.scrollWidth<=innerWidth+1))
+      return message
+    }
+    await page.clock.install({time:new Date('2027-01-05T00:00:00Z')})
+    await page.goto(url)
+    await page.clock.pauseAt(new Date('2027-01-05T00:01:00Z'))
+    await visit('入金')
+    await press(panel.getByText('照合の根拠',{exact:true}))
+    await panel.getByRole('combobox',{name:'入金の確認例'}).selectOption('multiple')
+    await confirm.waitFor()
+    const first=await hold()
+    assert.match(first,/1,500円.*1,394円.*106円/)
+    assert.match(first,/400円.*200円/)
+    assert.match(first,/銀行明細を照合/)
+    await press(confirm)
+    await page.clock.runFor(400)
+    assert.doesNotMatch(await hold(),/銀行明細を照合/)
+    assert.match(await panel.locator('dl').innerText(),/900円/)
+    await press(confirm)
+    await visit('案件進行')
+    await page.clock.runFor(400)
+    assert.equal(await panel.count(),0)
+    assert.doesNotMatch(await page.locator('body').innerText(),/返金あり|1,500円|異議申し立て/)
+    await visit('入金')
+    assert.match(await hold(),/解消の記録を確認できません/)
+    assert.doesNotMatch(await panel.locator('dl').innerText(),/円/)
+    assert.doesNotMatch(await status.innerText(),/1,500円|900円|400円|200円/)
+    await close()
+  }
+})

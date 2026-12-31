@@ -100,3 +100,22 @@ test('changed staff and incorrect or failed reads cannot expose the prior task',
     assert.equal(read({summary:stale}).kind,'reload')
   assert.equal(read({asOf:current.asOf-1}).kind,'reload')
 })
+
+test('invalid calendar dates cannot outrank finance or change an invitation into a reply',()=>{
+  const asOf=Date.parse('2027-03-04T01:00:00Z')
+  for(const impossible of ['2027-02-31T00:00:00Z','2027-02-29T01:00:00+09:00',
+    '2027-02-28T24:00:00.000+09:00','2027-02-28','2027-02-28T10:00:00']){
+    const missed=read({asOf,summary:task({dueAt:impossible}),financialHold:true})
+    assert.equal(missed.kind,'reload')
+    assert.doesNotMatch(missed.title,/回答期限/)
+    assert.equal(read({asOf,invitation:{...answered,responded_at:impossible}}).kind,'reload')
+    assert.equal(read({asOf,invitation:{...answered,invitation_sent_at:impossible}}).kind,'reload')
+    assert.equal(read({asOf,summary:{...summary,updatedAt:impossible}}).kind,'reload')
+  }
+  assert.equal(read({asOf:Date.parse('2028-03-01T00:00:00Z'),
+    invitation:{...answered,responded_at:'2028-02-29T22:00:00.123456+09:00'}}).kind,'mismatch')
+})
+
+test('a reissued invitation without a traceable earlier reply is never a first request',()=>{
+  assert.equal(read({...followup,reply:null,invitation:{...followup.invitation,responded_at:null}}).kind,'reload')
+})

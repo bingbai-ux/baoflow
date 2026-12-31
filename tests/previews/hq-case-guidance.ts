@@ -31,6 +31,15 @@ function comparable(request:Line,reply:Line) {
     request.quantity%reply.unitsPerCarton===0
 }
 
+// #9 passes absolute instants. Verify the calendar part independently:
+// Date.parse alone also accepts a normalized February 31 or 24:00.
+function instant(value:string) {
+  if (typeof value!=='string' || !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?(?:Z|[+-](?:(?:0\d|1[0-3]):[0-5]\d|14:00))$/.test(value))
+    return NaN
+  const day=value.slice(0,10), ms=Date.parse(day)
+  return Number.isFinite(ms) && new Date(ms).toISOString().slice(0,10)===day ? Date.parse(value) : NaN
+}
+
 // A single check to put in front of a staff member. The action only reads
 // the source or shows an example. Authority is never inferred from a label.
 export function caseGuidance(viewer:StaffScope,dealId:string,reading:CaseReading|null) {
@@ -43,7 +52,8 @@ export function caseGuidance(viewer:StaffScope,dealId:string,reading:CaseReading
   if (!Number.isSafeInteger(asOf) || !summary || typeof financialHold!=='boolean' ||
       !Number.isSafeInteger(summary.openCount) || summary.openCount<0 ||
       !!summary.openCount!==!!summary.next || !!summary.signalCount!==!!summary.signals?.length ||
-      summary.updatedAt && !(Date.parse(summary.updatedAt)<=asOf)) return unavailable
+      (summary.next && !Number.isFinite(instant(summary.next.dueAt))) ||
+      (summary.updatedAt!==null && !(instant(summary.updatedAt)<=asOf))) return unavailable
 
   // Keep #9's order of urgent cases, overdue work and mandatory finance
   // checks. Surface the reason even when a separate carton issue also exists.
@@ -51,7 +61,7 @@ export function caseGuidance(viewer:StaffScope,dealId:string,reading:CaseReading
   if (focus) return {kind:'handoff',owner:focus.shipping?.owner || PARTY[focus.party],
     title:focus.reason,help:focus.action,action:'引き継ぎを確認'} as const
   if (primary) {
-    if (!present(primary.action) || !Number.isFinite(Date.parse(primary.dueAt))) return unavailable
+    if (!present(primary.action)) return unavailable
     if (primary.party!=='us' && (primary.noticeStatus==='unknown'||primary.noticeStatus==='rejected'))
       return {kind:'verify',owner:'営業担当',title:'相手への連絡を確認できません',
         help:'再送せず、送信記録と連絡先を確認してください。',action:'送信記録を確認'} as const
@@ -75,15 +85,16 @@ export function caseGuidance(viewer:StaffScope,dealId:string,reading:CaseReading
       reply && (!comparable(request,reply) || !validQuantity(reply.edition) ||
         typeof reply.fixedPacking!=='boolean')) return unavailable
   const {invitation_sent_at:sent,responded_at:answered}=invitation
-  if ((sent!==null && !(Date.parse(sent)<=asOf)) ||
-      (answered!==null && (!(Date.parse(answered)<=asOf) || sent && Date.parse(answered)<Date.parse(sent))))
+  if ((sent!==null && !(instant(sent)<=asOf)) ||
+      (answered!==null && (!(instant(answered)<=asOf) || sent!==null && instant(answered)<instant(sent))))
     return unavailable
   // Limit #9's existing progress calculation to the selected invitation.
   // A response for another factory or a previous edition is not evidence.
   const progress=rfqProgress([{id:request.rfqId,status:'open',rfq_factory_invitations:[invitation]}])
   if (progress==='verify') return {kind:'verify',owner:'営業担当',title:'工場への連絡を確認できません',
     help:'再送せず、送信記録と共有先を確認してください。',action:'送信記録を確認'} as const
-  if (progress==='waiting' && reply && reply.edition!==request.edition-1) return unavailable
+  if (progress==='waiting' && (reply ? reply.edition!==request.edition-1 : request.edition!==1))
+    return unavailable
   if (progress==='waiting') return reply
     ? {kind:'waiting',owner:'工場',title:'工場の再回答待ちです',
       help:'工場が1箱に入る個数と到着日を確認中です。前回の回答を表示しています。',action:'再回答の例を見る'} as const
