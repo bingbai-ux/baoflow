@@ -1,7 +1,11 @@
-// Joint synthetic exercise only. No connected inventory, cart persistence or order adapter.
+// Joint synthetic exercise only. The browser uses a disposable local cart.
+// No connected inventory, account, order adapter or real payment.
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import test from 'node:test'
+import { chromium } from '@playwright/test'
+import { build } from 'esbuild'
+import preview from './previews/preview.ts'
 import standard from './fixtures/standard-cup.ts'
 import inventory from './fixtures/finance-warehouse.ts'
 import commerce from './fixtures/commerce.ts'
@@ -168,7 +172,7 @@ test('same approved reorder stays intact across the last valid millisecond and t
 
 // C04 / O01. Compare the callers at the same instant. A projected field is
 // not an input operation. These are domain calls, not measured clicks or time.
-test('manual selection and replenishment use the same originals with only price expiry changed',async t=>{
+function pairedInputs(){
   const valid=offerToCustomer()
   const {line,offer}=valid.source
   assert.ok(offer.price && line.design)
@@ -189,7 +193,7 @@ test('manual selection and replenishment use the same originals with only price 
   // transfer. One selects 100, the other identifies a stock item and
   // supplies an explicit decision only after the current offer is readable.
   const manual={quantity:100}, lookup={itemId}
-  const payment='transfer', planId=null
+  const planId=null
   const [open,stale]=[valid,expired].map(input=>{
     const {source,published}=input
     const choices=sampleChoices.map(s=>s.offer.price?.priceRevision===priceBook.priceRevision
@@ -206,6 +210,12 @@ test('manual selection and replenishment use the same originals with only price 
     return {shop,choices,selected,context,proposal}
   })
 
+  return {valid,expired,before,line,manual,lookup,open,stale}
+}
+
+test('manual selection and replenishment use the same originals with only price expiry changed',async t=>{
+  const {valid,expired,before,line,manual,lookup,open,stale}=pairedInputs()
+  const payment='transfer'
   assert.equal(open.selected.state,'line')
   const added=cart.putLine([],open.selected)
   assert.equal(added.state,'cart')
@@ -253,6 +263,132 @@ test('manual selection and replenishment use the same originals with only price 
     ' (requestId and reviewKey supplied by the exercise), then fresh checkout confirmation. Line fields carried: '+
     Object.keys(intent.lines[0]).join(', ')+'.')
   t.diagnostic('Each path: 2 synthetic starts, 1 checked draft. On expiry, direct selection requires a quote and replenishment stops. Re-entry, correction returns and human seconds were not measured.')
+})
+
+// Test-only bridge into the existing local cart. Neither the proposed receipt
+// number nor the original approval is used to confirm the new selection.
+test('count Checkout events for manual selection and a test-seeded cart, with expiry held separately',async t=>{
+  const {valid,expired,before,line,open,stale}=pairedInputs()
+  const html=(await preview.previewHtml('commerce')).replace(/<script>[\s\S]*<\/script>/,'')
+  assert.ok(!html.includes('<script') && html.includes('id="root"') && html.includes('.co-shop'))
+  const code=await build({stdin:{resolveDir:process.cwd(),loader:'tsx',contents:`
+    import {createRoot} from 'react-dom/client'
+    import {Checkout} from './src/components/commerce/checkout'
+    import {emptyBasket,saveBasket} from './src/lib/commerce/cart-store'
+    window.mount=async()=>{
+      const {viewer,choices,row}=window.inputs
+      const shop=choices[0]
+      if(row) await saveBasket(shop,{...emptyBasket,revision:1,lines:[row]})
+      const log=window.observed={clicks:[],inputs:0,variants:0,reviews:[]}
+      document.addEventListener('click',event=>{
+        const button=event.target.closest('button')
+        if(button)log.clicks.push(button.matches('.co-tier')?'quantity':button.textContent.trim())
+      },true)
+      document.addEventListener('input',()=>{log.inputs++},true)
+      document.addEventListener('change',event=>{
+        if(event.target.matches('.co-variant select'))log.variants++
+      },true)
+      createRoot(document.getElementById('root')).render(<Checkout mode="approved" viewer={viewer}
+        shop={shop} choices={choices} resume onReview={intent=>log.reviews.push(intent)}/>)
+    }`},bundle:true,write:false,jsx:'automatic',loader:{'.css':'empty'},
+    define:{'process.env.NODE_ENV':'"production"'}})
+  const browser=await chromium.launch({channel:'chrome',headless:true,args:[
+    '--disable-background-networking','--disable-component-update','--host-resolver-rules=MAP * ~NOTFOUND',
+  ]})
+  const here='http://127.0.0.1:31906/'
+  try{
+    for(const width of [390,1280]){
+      const phone=width===390
+      // New exercise decision per run. A failed proposal opens no screen,
+      // so its missing event count must never enter the comparison as zero.
+      assert.throws(stale.proposal,/価格の期限/)
+      const decision={kind:'approve-draft',requestId:randomUUID(),reviewKey:open.proposal().reviewKey}
+      const {intent}=approve({...valid,decision}).draft
+      const selected=cart.reselect(open.shop,intent.lines[0],open.choices)
+      assert.equal(selected.state,'line')
+      assert.deepEqual(selected.selection,line)
+      for(const path of ['manual','seeded','expired']){
+        const seeded=path==='seeded', quote=path==='expired'
+        const choices=quote?stale.choices:open.choices
+        const context=await browser.newContext({viewport:{width,height:phone?844:900},
+          hasTouch:phone,isMobile:phone,serviceWorkers:'block',offline:true})
+        try{
+          /** @type {string[]} */
+          const failures=[]
+          const page=await context.newPage()
+          page.setDefaultTimeout(7500)
+          page.on('pageerror',error=>failures.push(error.message))
+          page.on('console',msg=>{if(msg.type()==='error')failures.push('console error')})
+          context.on('page',()=>failures.push('additional page'))
+          await context.route('**/*',route=>{
+            const r=route.request()
+            if(r.url()===here && r.isNavigationRequest() && r.method()==='GET')
+              return route.fulfill({contentType:'text/html; charset=utf-8',body:html})
+            failures.push('unexpected '+r.resourceType())
+            return route.abort()
+          })
+          await page.goto(here)
+          assert.equal(await page.evaluate(()=>navigator.onLine),false)
+          await page.evaluate(inputs=>{Object.assign(window,{inputs})},{viewer:buyer,choices,
+            row:seeded?{selection:selected.selection,stamp:selected.stamp}:null})
+          await page.addScriptTag({content:code.outputFiles[0].text})
+          await page.evaluate('window.mount()')
+          const read=()=>page.evaluate('window.observed')
+          /** @param {string|RegExp} name */
+          const press=async name=>{
+            const button=page.getByRole('button',{name,exact:typeof name==='string'})
+            if(phone)await button.tap()
+            else await button.click()
+          }
+          if(!seeded){
+            await page.getByRole('heading',{name:'紙カップ 350ml'}).waitFor()
+            assert.equal(await page.getByRole('combobox',{name:'商品・デザイン'}).inputValue(),'0')
+            await press(/^100個/)
+            await press(quote?'見積条件を確認':'カートに入れる')
+          }
+          if(quote){
+            await page.getByRole('heading',{name:'見積依頼の下書き'}).waitFor()
+            assert.match(await page.locator('.co-end').innerText(),/デザイン D1[\s\S]*100個[\s\S]*有効な価格/)
+            assert.equal(await page.getByRole('button',{name:/注文内容を確認|確認を完了/}).count(),0)
+          }else{
+            const note=seeded?'カートを復元しました。まだ注文していません。':'この端末にカートを保存しました。'
+            await page.getByText(note,{exact:true}).waitFor()
+            assert.match(await page.locator('.co-item').innerText(),/デザイン D1[\s\S]*100個/)
+            assert.equal((await read()).reviews.length,0)
+            assert.equal(await page.getByRole('combobox',{name:'支払い方法'}).inputValue(),'transfer')
+            assert.equal(await page.locator('.co-total strong').innerText(),'¥2,787')
+            await press('注文内容を確認')
+            await page.getByRole('heading',{name:'注文内容の確認'}).waitFor()
+            assert.equal(await page.locator('.co-total strong').innerText(),'¥2,787')
+            assert.equal((await read()).reviews.length,0)
+            await press('確認を完了')
+            await page.getByRole('heading',{name:'注文内容を確認しました'}).waitFor()
+          }
+          const observed=await read()
+          const {inputs,variants,reviews}=observed
+          /** @type {string[]} */
+          const clicks=observed.clicks
+          const confirm=['注文内容を確認','確認を完了']
+          assert.deepEqual(clicks,quote?['quantity','見積条件を確認']:seeded?confirm:['quantity','カートに入れる',...confirm])
+          assert.deepEqual([inputs,variants,reviews.length],[0,0,quote?0:1])
+          if(!quote){
+            assert.notEqual(reviews[0].requestId,intent.requestId)
+            assert.deepEqual(reviews[0],{...intent,requestId:reviews[0].requestId})
+          }
+          assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1))
+          assert.deepEqual(failures,[])
+          t.diagnostic(JSON.stringify({width,path,buttonClicks:clicks.length,inputs,variants,
+            quantitySelections:clicks.filter(s=>s==='quantity').length,
+            back:clicks.filter(s=>/戻る|見直す|選び直す/.test(s)).length,
+            reviewOpens:clicks.filter(s=>s==='注文内容を確認').length,
+            quoteOpens:clicks.filter(s=>s==='見積条件を確認').length,
+            checkoutConfirmations:reviews.length}))
+        }finally{await context.close()}
+      }
+    }
+    assert.deepEqual({valid,expired,sampleChoices},before)
+    t.diagnostic('Test bridge only. Expired proposal stopped before Checkout. Its screen events, business returns and human seconds are unmeasured.')
+  }finally{await browser.close()}
 })
 
 test('the recipient requires a new quote when current goods, delivery, design rights or prices differ from the reviewed draft',async()=>{
