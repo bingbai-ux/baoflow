@@ -65,6 +65,7 @@
 .co-compare>.co-link[aria-expanded=true] svg {transform:rotate(180deg)}
 .co-compare>.co-link:disabled {opacity:1;cursor:default}
 .co-compare p {margin:8px 0}
+.co-compare>.hub-note,.co-handover {word-break:keep-all;overflow-wrap:anywhere}
 .co-selectors {display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);gap:8px}
 .co-selectors .co-plan {font-size:13px}
 .co-scope {font-size:12px;margin-bottom:8px;background:var(--tint);padding:8px 12px;border-radius:8px}
@@ -121,7 +122,7 @@
   .co-shop input {font-size:16px}
   .co-tier {font-size:13px;padding-inline:8px}
   .co-selectors .co-plan select {font-size:13px;padding:4px}
-  .co-costs>span:first-child {flex-basis:100%}
+  .co-costs[data-brief=false]>span:first-child {flex-basis:100%}
   .co-costs>strong {margin-left:auto}
   .co-tier>b {gap:6px}
   .co-columns {font-size:11px}

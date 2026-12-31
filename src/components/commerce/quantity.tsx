@@ -2,7 +2,7 @@
 
 import { useEffect, useId, useState, type ReactNode, type RefObject } from 'react'
 import { ArrowLeft, Check, ChevronDown } from 'lucide-react'
-import { comparePeriod, compareTier, priceRows, type Comparison, type Payment, type Shop } from '../../lib/commerce/checkout'
+import { comparePeriod, compareTier, priceRows, type CartLine, type Comparison, type Payment, type Shop } from '../../lib/commerce/checkout'
 import { cartonTotals, coverage, displayRate, usageRate, type Jpy, type Period, type StoragePlan, type Usage } from '../../lib/commerce/forecast'
 import { validQuantity } from '../../lib/process/offer-format'
 
@@ -61,15 +61,26 @@ export function planLabel(plan: StoragePlan | null, compact = false) {
   return `${plan.months}か月保管 · ${plan.dispatch === 'monthly' ? '毎月末に分納' : '最終月に一括'}`
 }
 
-function TierCosts({ shop, quantity, comparison }: { shop: Shop; quantity: number; comparison: Comparison }) {
+export function handoverNote(plan: StoragePlan) {
+  return `見本では${plan.months}か月目の末までに全量を納品。 受取後はお客様が保管します。`
+}
+
+function difference(amount: number) {
+  return amount ? (amount > 0 ? '+' : '−') + yen(Math.abs(amount)) : '変更なし'
+}
+
+function TierCosts({ shop, quantity, comparison, brief }: {
+  shop: Shop; quantity: number; comparison: Comparison; brief?: string
+}) {
   const { totals, storage, fee, total, tax, shipping, changeDelivery } = compareTier(shop, quantity, comparison)
-  return <span className="co-costs">
-    <span>{totals ? `${number(totals.cartons)}箱 · ${number(totals.kg, 3)} kg · ${number(totals.cubicMetres, 6)} m³` : '梱包未確認'}</span>
+  return <span className="co-costs" data-brief={!!brief}>
+    <span>{brief ?? (totals ? `${number(totals.cartons)}箱 · ${number(totals.kg, 3)} kg · ${number(totals.cubicMetres, 6)} m³` : '梱包未確認')}</span>
     {changeDelivery ? <b>受け取り方を変更</b> : <>
-      <span>保管 {yen(storage)} · 送料 {yen(shipping)} · 税 {yen(tax)}</span>
-      {comparison.payment === 'split' && <span>分割料 {yen(fee)}</span>}
-      <strong>支払見込 {yen(total)}</strong>
-      {total != null && <span>1{shop.offer.product.unit}あたり ¥{number(total / quantity)}</span>}
+      {!brief && <span>保管 {yen(storage)} · 送料 {yen(shipping)} · 税 {yen(tax)}</span>}
+      {!brief && comparison.payment === 'split' && <span>分割料 {yen(fee)}</span>}
+      <strong>支払見込 {yen(total)}{total != null && '（税込）'}
+        {brief && comparison.payment === 'split' && tax != null && fee == null && '（分割料未確定）'}</strong>
+      {!brief && total != null && <span>1{shop.offer.product.unit}あたり ¥{number(total / quantity)}</span>}
     </>}
   </span>
 }
@@ -77,12 +88,13 @@ function TierCosts({ shop, quantity, comparison }: { shop: Shop; quantity: numbe
 export type ForecastDraft = { usage: Usage; period: Period; months: number }
 
 export function Quantity({ shop, catalog, switchShop, quantity, select, draft, update, estimate, children, comparison, change,
-  deliveryField, deliveryIssue, hasOthers }: {
+  deliveryField, deliveryIssue, hasOthers, current, previous }: {
   shop: Shop; catalog: readonly Shop[]; switchShop: (s: Shop) => void
   quantity: number | null; select: (value: number | null) => void
   estimate?: { agreed: boolean; change: (agreed: boolean) => void; notice: string }
   draft: ForecastDraft; update: (input: ForecastDraft) => void; children: ReactNode
   comparison: Comparison; change: (input: Comparison) => void; hasOthers: boolean
+  current?: CartLine; previous?: CartLine
   deliveryField: RefObject<HTMLSelectElement | null>; deliveryIssue: string
 }) {
   const { product, packing, price } = shop.offer
@@ -100,6 +112,7 @@ export function Quantity({ shop, catalog, switchShop, quantity, select, draft, u
   const [open, setOpen] = useState(planId !== null || payment !== 'transfer')
   const expanded = open || !!deliveryIssue
   const selectedPlan = shop.plans.find(p => p.planId === planId)
+  const deliveryLabel = planId && !selectedPlan ? '保管条件を再確認' : planLabel(selectedPlan ?? null, true)
   const compareId = useId()
   const deliveryAlert = useId()
   useEffect(() => {
@@ -112,6 +125,12 @@ export function Quantity({ shop, catalog, switchShop, quantity, select, draft, u
     if (quantity != null && !rows.some(row => row.quantity === quantity)) return String(quantity)
     return rows.length ? null : ''
   })
+  const selectedRow = custom === null && quantity !== null
+  const compareEdit = current && previous && previous.selection.quantity !== quantity &&
+    previous.plan?.planId === current.plan?.planId && previous.fees.gross != null && current.fees.gross != null
+    ? <small>変更前の{number(previous.selection.quantity)}{product.unit}との差（税込）
+      <span>商品 {difference(current.grossJpy - previous.grossJpy)} · 納品・保管 {difference(current.fees.gross - previous.fees.gross)}</span>
+    </small> : null
   const rate = usageRate(usage)
   const estimateForPeriod = comparePeriod(shop, usage, {length:months,period:'month'}, comparison)
   const required = 'required' in estimateForPeriod ? estimateForPeriod.required : null
@@ -202,8 +221,10 @@ export function Quantity({ shop, catalog, switchShop, quantity, select, draft, u
       <div className="co-compare">
         <button className="co-link" type="button" aria-expanded={expanded} aria-controls={compareId}
           disabled={!!deliveryIssue} onClick={() => setOpen(!open)}>納品・保管費も比較 <ChevronDown size={16} /></button>
-        {!expanded && (planId || payment !== 'transfer') && <p className="hub-note">
-          {planId && !selectedPlan ? '保管条件を再確認' : planLabel(selectedPlan ?? null, true)} · {choices[payment]}</p>}
+        {!expanded && (selectedRow || planId || payment !== 'transfer') && <p className="hub-note">
+          {selectedRow ? '支払見込は納品・保管費込み' : deliveryLabel} · {choices[payment]}
+          {selectedRow && payment === 'transfer' && '（手数料別）'}
+          {payment === 'split' && '（条件は要確認）'}</p>}
         <div id={compareId} hidden={!expanded}>
           <div className="co-selectors">
             <label className="co-plan">受け取り方
@@ -233,9 +254,12 @@ export function Quantity({ shop, catalog, switchShop, quantity, select, draft, u
             <b><i>{quantity === n && <Check size={12} strokeWidth={3} />}</i>{number(n)}{product.unit}</b>
             {row.state === 'review' ? <><span>{yen(row.tier.unitJpy)}</span><strong>{yen(row.tier.grossJpy)}</strong></> :
               <span className="co-unknown">要見積</span>}
-            {expanded && <TierCosts shop={shop} quantity={n} comparison={comparison} />}
-            {span && <small>{span.days < .1 ? '0.1日分未満' : '約' + periodText(span.days, '日') + '分'}（{periodText(span.months, 'か月')}）
+            {(expanded || quantity === n) && <TierCosts shop={shop} quantity={n} comparison={comparison}
+              brief={expanded ? undefined : deliveryLabel} />}
+            {span && <small>{quantity === n && '使い切る目安 '}{span.days < .1 ? '0.1日分未満' : '約' + periodText(span.days, '日') + '分'}（{periodText(span.months, 'か月')}）
               {enough === n && <b>希望を満たす最少量</b>}</small>}
+            {quantity === n && current?.plan && <small className="co-handover">{handoverNote(current.plan)}</small>}
+            {quantity === n && compareEdit}
           </button>
         })}
       </> : <label className="co-custom">希望数量（{product.unit}）

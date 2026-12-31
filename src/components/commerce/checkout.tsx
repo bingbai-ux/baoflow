@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { ArrowLeft, ArrowRight, Check, ChevronRight, Plus, ShoppingCart } from 'lucide-react'
 import type { CheckoutIntent } from '../../lib/contracts/operations'
 import { confirmCheckout, designIssue, putLine, reviewCart, sameBuyer, selectLine, selectionKey, shopFor,
@@ -37,6 +37,19 @@ export function Checkout(props: Props) {
         s.design && s.design.clientId !== shop.scope.clientId))
     return <p className="co-warning" role="alert">購入前に取引先と担当者を確認してください。</p>
   return <Session key={JSON.stringify([shop.scope.clientId, shop.scope.actorId, !!resume])} {...props} choices={choices} />
+}
+
+export function ReceiptCheck({ requestId, saving, resolve, notice }: {
+  requestId: string; saving: boolean; resolve?: () => void; notice?: ReactNode
+}) {
+  return <section className="hub-section co-end co-recovery">
+    <h1>下書きの受付を確認中です</h1>
+    <p role="alert">結果が不明なため、同じ内容は再送しません。</p>
+    <p className="co-reference">受付番号 {requestId}</p>
+    {notice}
+    {resolve ? <button type="button" className="ux-primary" disabled={saving} onClick={() => resolve()}>受付記録を確認</button> :
+      <p>受付番号を担当者に伝えてください。</p>}
+  </section>
 }
 
 const blankForecast: ForecastDraft = { usage: { text: '', period: 'day' }, period: 'day', months: 3 }
@@ -251,14 +264,8 @@ function Session({ shop: root, choices: catalog, resume, onReview, draftClient, 
       return setMessage('一致する受付記録がありません。再送せず担当者へ確認してください。')
     await complete(basket)
   }
-  if (basket.pending && (!saving || step !== 'review')) return <section className="hub-section co-end co-recovery">
-    <h1>下書きの受付を確認中です</h1>
-    <p role="alert">結果が不明なため、同じ内容は再送しません。</p>
-    <p className="co-reference">受付番号 {basket.pending.requestId}</p>
-    {alert}
-    {draftClient ? <button type="button" className="ux-primary" disabled={saving} onClick={() => write(resolvePending)}>受付記録を確認</button> :
-      <p>受付番号を担当者に伝えてください。</p>}
-  </section>
+  if (basket.pending && (!saving || step !== 'review')) return <ReceiptCheck requestId={basket.pending.requestId}
+    saving={saving} resolve={draftClient ? () => write(resolvePending) : undefined} notice={alert} />
 
   return <main className="client-hub co-shop" tabIndex={-1} ref={panel} aria-label="購入の試作" aria-busy={saving} inert={saving}>
     <ol className="co-steps" aria-label="購入の流れ">
@@ -286,6 +293,9 @@ function Session({ shop: root, choices: catalog, resume, onReview, draftClient, 
         setForecasts(current => new Map(current).set(shop.offer.product.sku, next))
       }}
       comparison={comparison} change={value => { setMessage(''); setComparison(value) }}
+      current={choice?.state === 'line' ? choice : undefined}
+      previous={editing != null && summary.state === 'summary' && summary.sources[editing] === shop &&
+        comparison.payment === payment ? summary.lines[editing] : undefined}
       deliveryField={deliveryField} deliveryIssue={deliveryIssue} hasOthers={cart.length > (editing == null ? 0 : 1)}>
       {choice?.state === 'quote' && !deliveryIssue && <p className="co-warning" role="status">{choice.reason}</p>}
       {alert}

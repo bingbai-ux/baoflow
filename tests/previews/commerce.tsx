@@ -7,6 +7,8 @@ import type { DraftClient } from '../../src/lib/commerce/draft'
 import { Checkout } from '../../src/components/commerce/checkout'
 import { sampleChoices, sampleShop } from '../fixtures/commerce'
 
+export { ReceiptCheck } from '../../src/components/commerce/checkout'
+
 // The private test binding is installed only by the offline browser test. No HTTP
 // service, account or database credentials are available to this page.
 export default function View({ design, onReview, onUsage, usageFor }: {

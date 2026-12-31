@@ -3,7 +3,7 @@
 import { ChevronDown, Package } from 'lucide-react'
 import { type CartLine, type Payment, type Shop, type Summary } from '../../lib/commerce/checkout'
 import { deliveryEstimate, sum } from '../../lib/commerce/forecast'
-import { number, PaymentPicker, planLabel, yen } from './quantity'
+import { handoverNote, number, PaymentPicker, planLabel, yen } from './quantity'
 
 function Breakdown({ shop, line, compare }: { shop: Shop; line: CartLine; compare: boolean }) {
   const { plan, fees, totals } = line
@@ -93,6 +93,7 @@ export function CartItem({ shop, line, controls, compact = false }: {
     </> : <h3>{planLabel(plan)}</h3>}
     <p className="hub-note">登録の納品先へ {fees.dispatches}回配送
       {!controls && ` · ${number(totals.cartons)}箱 · ${number(totals.kg, 3)} kg · ${number(totals.cubicMetres, 6)} m³`}</p>
+    {plan && <p className="hub-note co-handover">{handoverNote(plan)}</p>}
     {plan && <p className="co-row"><b>保管料の見込み（税別）</b><span>{yen(fees.storage)}
       {fees.monthly != null && `（月平均 ${yen(Math.round(fees.monthly))}）`}</span></p>}
     <Breakdown shop={shop} line={line} compare={!!controls} />
