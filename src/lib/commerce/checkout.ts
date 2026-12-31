@@ -161,12 +161,20 @@ function validSchedule(f: Financing, now: number) {
   })
 }
 
+function activeFinancing(expiresAt:string, now:number) {
+  // Date.parse can roll a nonexistent February date into March. Validate
+  // the stated local day before applying the lender's time zone offset.
+  const match = /^(\d{4}-\d\d-\d\d)T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)$/.exec(expiresAt)
+  if (!match || !(Date.parse(expiresAt) > now)) return false
+  return new Date(match[1]+'T00:00:00Z').toISOString().slice(0,10) === match[1]
+}
+
 function customerFee(shop: Shop, selections: readonly LineSelection[], principal: Jpy, payment: Payment): Jpy {
   // No merchant processing fee is passed through. Only a lender's matching schedule is shown.
   if (payment === 'transfer' || payment === 'card') return 0
   const f = shop.financing
   if (payment !== 'split' || !f || !f.reference?.trim() || f.clientId !== shop.scope.clientId ||
-      !/(Z|[+-]\d\d:\d\d)$/.test(f.expiresAt) || !(Date.parse(f.expiresAt) > shop.nowMs) ||
+      !activeFinancing(f.expiresAt,shop.nowMs) ||
       !validQuantity(principal) || f.principal !== principal || !amount(f.fee) ||
       selectionKey(f.selections) !== selectionKey(selections) ||
       f.instalments.length < 2 || !f.instalments.every(validQuantity) || !validSchedule(f, shop.nowMs) ||

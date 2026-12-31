@@ -110,12 +110,16 @@ async function prepareDraft(ctx: DraftContext, intent: CheckoutIntent, confirmat
 type Prepared = Extract<Awaited<ReturnType<typeof prepareDraft>>, { state:'prepared' }>
 type SaveCheck = {tx:DraftTransaction; checkedAt:number; latest?:DraftContext}
 
+function sameAssignment(ctx:DraftContext, draft:Prepared['draft']) {
+  return assigned(ctx) && ctx.deal.id === draft.dealId && ctx.scope.clientId === draft.clientId &&
+    ctx.scope.actorId === draft.actorId
+}
+
 // The identifier always comes from the recipient's catalog. Neither the
 // browser nor the stored draft can declare a supplier check successful.
 async function verifyFactory(ctx: DraftContext, {draft,summary,expected}: Prepared, save?: SaveCheck) {
   if (!expected.size) return draft
-  if (!assigned(ctx) || ctx.deal.id !== draft.dealId || ctx.scope.clientId !== draft.clientId ||
-      ctx.scope.actorId !== draft.actorId) return denied
+  if (!sameAssignment(ctx,draft)) return denied
   if (!ctx.readFactoryOffer) return factoryQuote
   try {
     for (const [id,value] of expected) {
@@ -128,9 +132,7 @@ async function verifyFactory(ctx: DraftContext, {draft,summary,expected}: Prepar
   // Time and access may have changed while the independent read was pending.
   const latest = save ? await save.tx.current() : ctx
   const root = latest?.choices[0]
-  if (!latest || !root || !assigned(latest) || latest.deal.id !== draft.dealId ||
-      latest.scope.clientId !== draft.clientId || latest.scope.actorId !== draft.actorId ||
-      !sameBuyer(latest.scope,root.scope)) return denied
+  if (!latest || !root || !sameAssignment(latest,draft) || !sameBuyer(latest.scope,root.scope)) return denied
   if (!latest.readFactoryOffer) return factoryQuote
   const final = reviewCart(root,summary.lines,draft.payment,latest.choices)
   if (final.state !== 'summary' || final.reason || final.stamp !== summary.stamp) return factoryQuote
@@ -163,13 +165,13 @@ export async function checkDraft(ctx: DraftContext, intent: CheckoutIntent, conf
 export type CheckedDraft = Extract<Awaited<ReturnType<typeof checkDraft>>, { state: 'checked' }>
 export type ReceiptRef = Pick<CheckedDraft, 'requestId' | 'dealId' | 'clientId' | 'actorId' | 'target' | 'selectionKey' | 'fingerprint'>
 
-// The adapter serializes by request and assigned deal. It must hold the current
-// supplier rows through commit and roll back on any exception, including a
-// failed check after staging an insert. No retry on unknown.
+// The adapter holds the assigned deal, catalog, and selected originals through
+// commit. Return one consistent, side-effect-free snapshot of all authorized
+// versions, never a series of independent per-row readers. Roll back on error.
 export interface DraftTransaction {
   current(): Promise<DraftContext | null>
   factoryNow?: () => number // mandatory when saving linked prices, never supplied by the cart
-  factoryVersion?: (factoryReviewId:string, assigned:FactoryAssignment) => string | null
+  factoryVersions?: (factoryReviewIds:readonly string[], assigned:FactoryAssignment) => ReadonlyMap<string,string> | null
   byRequest(requestId: string): Promise<ReceiptRef | null>
   bySelection(dealId: string, key: string): Promise<ReceiptRef | null>
   save(draft: CheckedDraft): Promise<void>
@@ -180,20 +182,24 @@ class DraftChanged extends Error {
   constructor(readonly block: DraftBlock) { super(block.reason) }
 }
 
-// Pin every selected original before the first asynchronous supplier lookup.
-// The adapter provides a synchronous generation for all private inputs, not
-// just the public quote ID. Compare again after the last await, including
-// changes to an earlier line while another one was being read.
+// A generation covers the private inputs too. Check the exact ID set and
+// compare by ID, independently of the order used by the trusted reader.
 function factoryVersions(tx:DraftTransaction,{draft,expected}:Prepared) {
-  const versions:string[] = []
+  const ids = Object.freeze([...expected.keys()])
+  if (!ids.length) return '[]'
   try {
-    for (const id of expected.keys()) {
-      const value = tx.factoryVersion?.(id,{scope:{role:'client',actorId:draft.actorId,clientId:draft.clientId},dealId:draft.dealId})
+    const snapshot = tx.factoryVersions?.(ids,{
+      scope:{role:'client',actorId:draft.actorId,clientId:draft.clientId},dealId:draft.dealId,
+    })
+    if (!(snapshot instanceof Map) || snapshot.size !== ids.length) return null
+    const versions:string[] = []
+    for (const id of ids) {
+      const value = snapshot.get(id)
       if (typeof value !== 'string' || !value.trim()) return null
       versions.push(value)
     }
+    return JSON.stringify(versions)
   } catch { return null }
-  return JSON.stringify(versions)
 }
 
 function receipt(draft: ReceiptRef): DraftReceipt {
@@ -216,7 +222,7 @@ export function draftReceiver(transact: Transact): DraftClient {
         return { state:'blocked', reason:'この内容は確認済みです。案件の控えを確認してください' }
       const originals = factoryVersions(tx,prepared)
       if (originals === null) return factoryQuote
-      const save = {tx,checkedAt:context.choices[0].nowMs}
+      const save:SaveCheck = {tx,checkedAt:context.choices[0].nowMs}
       const checked = await verifyFactory(context,prepared,save)
       if (checked.state !== 'checked') return checked
       if (!prior) await tx.save(checked)
@@ -224,7 +230,12 @@ export function draftReceiver(transact: Transact): DraftClient {
         const current = await tx.current()
         const final = current ? await verifyFactory(current,prepared,save) : denied
         if (final.state !== 'checked') throw new DraftChanged(final)
-        if (factoryVersions(tx,prepared) !== originals || !validAtSave(save,prepared.summary))
+        // No await or independent line reads between the final clock, the
+        // entire source snapshot and checking the locked actor and deal.
+        const valid = validAtSave(save,prepared.summary)
+        const versions = factoryVersions(tx,prepared)
+        if (!save.latest || !sameAssignment(save.latest,next)) throw new DraftChanged(denied)
+        if (!valid || versions !== originals)
           throw new DraftChanged(factoryQuote)
       }
       return receipt(prior ?? checked)

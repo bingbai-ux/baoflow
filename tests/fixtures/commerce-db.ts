@@ -22,15 +22,15 @@ export async function prepareCase(db: PGlite) {
 }
 
 export function caseReceiver(db: PGlite, {
-  scope = buyer, catalog = () => sampleChoices, failBeforeCommit = false, readFactoryOffer, factoryNow, factoryVersion,
+  scope = buyer, catalog = () => sampleChoices, failBeforeCommit = false, readFactoryOffer, factoryNow, factoryVersions,
 }: { scope?: ClientScope; catalog?: () => readonly Shop[]; failBeforeCommit?: boolean
   readFactoryOffer?: DraftContext['readFactoryOffer']; factoryNow?: () => number
-  factoryVersion?: DraftTransaction['factoryVersion'] } = {}) {
+  factoryVersions?: DraftTransaction['factoryVersions'] } = {}) {
   return draftReceiver(operation => db.transaction(async tx => {
     const find = async (where: string, values: string[]) =>
       (await tx.query<{draft: ReceiptRef}>('select draft from exercise_review where ' + where, values)).rows[0]?.draft ?? null
     return operation({
-      factoryNow,factoryVersion,
+      factoryNow,factoryVersions,
       current: async () => {
         const row = (await tx.query<DraftContext['deal'] & { actor_id:string }>(`
           select d.id, d.client_id, d.simple_status, d.archived_at, a.actor_id

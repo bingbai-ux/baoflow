@@ -150,6 +150,15 @@ test('lender schedule requires a matching selection, customer, amount, date and 
     dueDates:['2027-01-25','2027-02-25','2027-03-25'] }
   const via = { ...shop,financing:f }
   assert.equal(summary([item],via,'split').total,2847)
+  for(const expiresAt of ['2027-02-30T00:00:00Z','2027-02-29T00:00:00+09:00','2027-01-20T24:00:00Z']){
+    const invalid={...via,financing:{...f,expiresAt}}
+    const review=summary([item],invalid,'split')
+    assert.equal(review.total,null,expiresAt)
+    assert.equal(reviewSession()(invalid,[item],'split',review.stamp,'invalid').state,'quote')
+  }
+  for(const expiresAt of ['2028-02-29T00:00:00+09:00','2027-01-05T09:00:00.001+09:00']){
+    assert.equal(summary([item],{...via,financing:{...f,expiresAt}},'split').total,2847)
+  }
   const extended={...via,financing:{...f,expiresAt:'2027-03-01T00:00:00Z'}}
   assert.equal(reviewSession()(extended,[item],'split',summary([item],via,'split').stamp,'old').state,'quote')
   assert.equal(summary([item],via,'card').total,2787)

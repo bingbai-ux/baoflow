@@ -18,7 +18,8 @@ function linked(shop:Shop, factoryReviewId = first) {
     expiresAt:until,minimumUnits:100,factoryReviewId}}}
 }
 const source = linked(sampleShop)
-const fixedVersion = (id:string) => id === first ? 'synthetic-supply-1' : null
+const factoryVersions = (ids:readonly string[]) => ids.length===1 && ids[0]===first
+  ? new Map([[first,'synthetic-supply-1']]) : null
 const {price,packing,product} = source.offer
 const legacy:Shop = {...source,offer:{...source.offer,price:{...sampleShop.offer.price!,
   tiers:price.tiers,expiresAt:until,minimumUnits:100}}}
@@ -113,7 +114,7 @@ test('a missing, failed or different factory source cannot save, even under the 
     const args = await proposal([source])
     const catalog = () => [source]
     const receiver = (readFactoryOffer?: DraftContext['readFactoryOffer']) =>
-      caseReceiver(db,{catalog,readFactoryOffer,factoryNow:()=>source.nowMs,factoryVersion:fixedVersion})
+      caseReceiver(db,{catalog,readFactoryOffer,factoryNow:()=>source.nowMs,factoryVersions})
     assert.equal((await receiver().accept(...args)).state,'quote')
     const failed = await receiver(async()=>{throw Error('private reference')}).accept(...args)
     assert.equal(failed.state,'quote')
@@ -147,7 +148,7 @@ test('recheck the catalog after a delayed factory read, including exact expiry a
     let current:Shop = early
     let resume:Shop = early
     let reads = 0
-    const receiver = caseReceiver(db,{catalog:()=>[current],factoryNow:()=>current.nowMs,factoryVersion:fixedVersion,readFactoryOffer:async id=>{
+    const receiver = caseReceiver(db,{catalog:()=>[current],factoryNow:()=>current.nowMs,factoryVersions,readFactoryOffer:async id=>{
       reads++
       await Promise.resolve()
       current = resume
@@ -187,7 +188,7 @@ test('a stale catalog cannot save a changed original or cross the factory deadli
     const count = async () => (await db.query<{n:number}>('select count(*)::int as n from exercise_review')).rows[0].n
     const unchanged = async () => source.offer
     for (const clock of [undefined,()=>NaN,()=>{throw Error('unavailable')},()=>expiry,()=>expiry+1]) {
-      const receiver = caseReceiver(db,{catalog,readFactoryOffer:unchanged,factoryNow:clock,factoryVersion:fixedVersion})
+      const receiver = caseReceiver(db,{catalog,readFactoryOffer:unchanged,factoryNow:clock,factoryVersions})
       assert.equal((await receiver.accept(...args)).state,'quote')
       assert.equal(await count(),0)
     }
@@ -198,7 +199,7 @@ test('a stale catalog cannot save a changed original or cross the factory deadli
         if (change === 'clock failed') throw Error('unavailable')
         return change === 'expired' ? expiry : change === 'backwards' ? expiry-2 : expiry-1
       }
-      const receiver = caseReceiver(db,{catalog,factoryNow,factoryVersion:fixedVersion,readFactoryOffer:async () => {
+      const receiver = caseReceiver(db,{catalog,factoryNow,factoryVersions,readFactoryOffer:async () => {
         if (++reads === 1) return structuredClone(source.offer)
         if (change === 'read failed') throw Error('private original')
         if (change === 'withdraw') return null
@@ -210,17 +211,64 @@ test('a stale catalog cannot save a changed original or cross the factory deadli
       assert.equal(await receiver.status(args[0].requestId),null,change)
       assert.equal(await count(),0,change)
     }
-    const valid = caseReceiver(db,{catalog,readFactoryOffer:unchanged,factoryNow:()=>expiry-1,factoryVersion:fixedVersion})
+    const valid = caseReceiver(db,{catalog,readFactoryOffer:unchanged,factoryNow:()=>expiry-1,factoryVersions})
     const saved = await valid.accept(...args)
     assert.equal(saved.state,'review')
     let reads = 0
-    const retry = caseReceiver(db,{catalog,factoryNow:()=>expiry-1,factoryVersion:fixedVersion,
+    const retry = caseReceiver(db,{catalog,factoryNow:()=>expiry-1,factoryVersions,
       readFactoryOffer:async()=>++reads === 1 ? source.offer : null})
     assert.equal((await retry.accept(...args)).state,'quote')
     assert.equal(reads,2)
     assert.deepEqual(await retry.status(args[0].requestId),saved)
     assert.equal(await count(),1)
   } finally { await db.close() }
+})
+
+test('保存直前に2行目・時計・担当の照合中に原本が変われば全件取消し、正常な再送は1件だけ',async()=>{
+  const second=linked(sampleChoices[3],other)
+  const choices=[source,second]
+  const args=await proposal(choices)
+  const results=[]
+  for(const change of ['second','clock','actor','unchanged']){
+    const db=new PGlite()
+    try{
+      await prepareCase(db)
+      const scope={...buyer,actorId:String(buyer.actorId)}
+      const originals=new Map([[first,'original A'],[other,'original B']])
+      let reads=0,clocks=0,hit=false
+      const receiver=caseReceiver(db,{
+        scope,catalog:()=>choices,
+        readFactoryOffer:async id=>{
+          reads++
+          return id===first ? source.offer : second.offer
+        },
+        factoryVersions:(ids,assigned)=>{
+          if(ids.length!==2 || !ids.includes(first) || !ids.includes(other) ||
+              assigned.scope.actorId!==buyer.actorId || assigned.scope.clientId!==buyer.clientId ||
+              assigned.dealId!==caseId)return null
+          // A change while authorizing the second ID must be visible in the
+          // snapshot of the whole selection. Never cache the first ID early.
+          if(reads===4 && ids[1]===other && change==='second'){
+            hit=true
+            originals.set(first,'replaced A')
+          }
+          return new Map(originals)
+        },
+        factoryNow:()=>{
+          if(reads===4 && ++clocks===2){
+            if(change==='clock'){hit=true;originals.set(first,'replaced A')}
+            if(change==='actor'){hit=true;scope.actorId=randomUUID()}
+          }
+          return source.nowMs
+        },
+      })
+      const saved=await receiver.accept(...args)
+      if(change==='unchanged')assert.deepEqual(await receiver.accept(...args),saved)
+      else assert.ok(hit,change)
+      results.push([change,saved.state,(await db.query('select 1 from exercise_review')).rows.length])
+    }finally{await db.close()}
+  }
+  assert.deepEqual(results,[['second','quote',0],['clock','quote',0],['actor','blocked',0],['unchanged','review',1]])
 })
 
 test('a change during the last asynchronous read invalidates every linked line in the staged draft', async () => {
@@ -232,24 +280,27 @@ test('a change during the last asynchronous read invalidates every linked line i
     const args = await proposal(choices)
     const factory = async (id:string) => id === first ? source.offer : second.offer
     const options = {catalog:()=>choices,readFactoryOffer:factory,factoryNow:()=>source.nowMs}
-    for (const factoryVersion of [undefined,()=>null,()=>'  ',()=>{throw Error('private version')}]) {
-      const receiver = caseReceiver(db,{...options,factoryVersion})
+    for (const factoryVersions of [
+      undefined,()=>null,()=>{throw Error('private version')},
+      ()=>new Map([[first,'A']]),()=>new Map([[first,'A'],[other,'  ']]),
+      ()=>new Map([[first,'A'],[randomUUID(),'B']]),()=>new Map([[first,'A'],[other,'B'],[randomUUID(),'C']]),
+    ]) {
+      const receiver = caseReceiver(db,{...options,factoryVersions})
       assert.equal((await receiver.accept(...args)).state,'quote')
     }
     for (const phase of ['last read','catalog','resolve','expired on resolve','missing','failed']) {
       let original = 'first private generation'
       let reads = 0
       let now = source.nowMs
-      const versions:string[] = []
+      const versions:string[][] = []
       const receiver = caseReceiver(db,{
-        factoryVersion:(id,assigned)=>{
-          versions.push(id)
+        factoryVersions:(ids,assigned)=>{
+          versions.push([...ids])
           if (assigned.scope.actorId !== buyer.actorId || assigned.scope.clientId !== buyer.clientId ||
             assigned.dealId !== caseId) return null
-          if (id === other) return 'second private generation'
           if (reads === 4 && phase === 'missing') return null
           if (reads === 4 && phase === 'failed') throw Error('private version')
-          return original
+          return new Map([[first,original],[other,'second private generation']])
         },
         readFactoryOffer:async id=>{
           const copy = structuredClone(await factory(id))
@@ -269,12 +320,17 @@ test('a change during the last asynchronous read invalidates every linked line i
       const result = await receiver.accept(...args)
       assert.equal(result.state,'quote',phase)
       assert.equal(reads,4,phase)
-      assert.deepEqual(versions.slice(0,3),[first,other,first])
+      assert.deepEqual(versions,[[first,other],[first,other]])
       assert.doesNotMatch(JSON.stringify(result),/private|replaced/)
       assert.equal(await receiver.status(args[0].requestId),null)
       assert.equal((await db.query('select 1 from exercise_review')).rows.length,0)
     }
-    const valid = caseReceiver(db,{...options,factoryVersion:id=>id===first?'private A':'private B'})
+    let reversed=false
+    const valid = caseReceiver(db,{...options,factoryVersions:()=>{
+      reversed=!reversed
+      const rows:[string,string][]=[[first,'private A'],[other,'private B']]
+      return new Map(reversed?rows.reverse():rows)
+    }})
     const receipt = await valid.accept(...args)
     assert.equal(receipt.state,'review')
     const rows = (await db.query('select draft from exercise_review')).rows
