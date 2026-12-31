@@ -21,8 +21,9 @@ const target={scope:buyer,dealId:caseId}
 // Create the independently reviewed fictitious source for the chosen case,
 // not a production workflow or a binding passed in by the buyer.
 function initial(dealId=caseId){
-  const {now,selected,reply,source}=structuredClone(original.cupReplyExample)
-  const current={nowMs:now,reply:{...reply,deal_id:dealId},selected:{...selected,dealId},source}
+  const {now,selected,reply,source,master}=structuredClone(original.cupReplyExample)
+  assert.equal(master,source.pricing.master)
+  const current={master,nowMs:now,reply:{...reply,deal_id:dealId},selected:{...selected,dealId},source}
   current.selected.review=factory.captureFactoryTerms(randomUUID(),source,current.selected,current.reply)
   return current
 }
@@ -40,7 +41,7 @@ async function displayed(current){
   const prepared=cart.confirmCheckout(shop,[item],'transfer',summary.stamp,randomUUID())
   assert.equal(prepared.state,'review')
   const confirmation={payment:'transfer',fingerprint:await drafts.reviewFingerprint(summary)}
-  for(const term of [selected.factoryId,source.pricing.diagram.sha256,selected.review.content,'合成出荷口','unit_price_usd'])
+  for(const term of [selected.factoryId,source.pricing.master.diagram.sha256,selected.review.content,'合成出荷口','unit_price_usd'])
     assert.ok(!JSON.stringify([result,prepared.intent,confirmation]).includes(term))
   return {shop,intent:prepared.intent,confirmation}
 }
@@ -80,10 +81,10 @@ test('retained display cannot rescue an expired or altered factory decision, inc
     factory.readAssignedCup(id,assigned,current)})
   for(const change of [
     v=>{v.nowMs=expires},
-    v=>{v.source.pricing.diagram.sha256='c'.repeat(64)},
+    v=>{v.master.diagram.sha256='c'.repeat(64)},
     v=>{v.source.material.basis.reference='別の確認書'},
-    v=>{v.source.pricing.detail.basis.reference='改訂後の立体寸法'},
-    v=>{v.source.pricing.minimumUnits=200},
+    v=>{v.master.detail.basis.reference='改訂後の立体寸法'},
+    v=>{v.master.minimumUnits=200},
     v=>{v.source.cartons[0].packing.grossGrams++},
     v=>{v.reply.factory_response.line.pcs_per_carton=20},
     v=>{v.reply.factory_response.line.unit_price_usd=.11},
@@ -106,7 +107,7 @@ test('retained display cannot rescue an expired or altered factory decision, inc
   // A separate decision may be independently reviewed. Its new reference
   // cannot validate the old fingerprint, even with identical prices.
   const fresh=initial()
-  fresh.source.pricing=product.captureCupPricing(original.cupReplyExample.master,fresh.source.price)
+  fresh.source.pricing=product.captureCupPricing(fresh.master,fresh.source.price)
   const next=await displayed(fresh)
   const after=caseReceiver(db,{catalog:()=>[next.shop],readFactoryOffer:(id,assigned)=>
     factory.readAssignedCup(id,assigned,fresh)})
