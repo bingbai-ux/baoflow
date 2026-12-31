@@ -1,0 +1,85 @@
+// Review immutable snapshots without updating a branch, PR, remote, live DB or deployment.
+// Run from the detached #15 checkout or its clean branch. Paths are allowlisted per owner.
+import assert from 'node:assert/strict'
+import {execFileSync} from 'node:child_process'
+import {existsSync, mkdtempSync, realpathSync, rmSync, symlinkSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join,resolve} from 'node:path'
+
+const [mode,product,commerce,finance,growth,enterprise,out]=process.argv.slice(2)
+const tracks={product,commerce,finance,growth,enterprise}
+const base='87483f88980ba9a2ce25ae975ea8410ca56094b1'
+const perf='e101c8297b90c0f60157662c3f9fb981ac2296c7'
+const phase1='d3c60a9815b451a95325f0e14e1181233a575f2b'
+const fixed=/^[a-f0-9]{40}$/
+if(!['--tree','--workspace','--html'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
+    process.argv.length!==(mode==='--html'?9:8)||mode==='--html'&&!out?.endsWith('.html')){
+  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--html <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
+}
+const env={PATH:process.env.PATH,HOME:process.env.HOME,TMPDIR:process.env.TMPDIR,LANG:process.env.LANG,
+  NEXT_TELEMETRY_DISABLED:'1',SUPABASE_TELEMETRY_DISABLED:'1',GIT_TERMINAL_PROMPT:'0'}
+const git=(args,options={})=>execFileSync('git',args,{env,encoding:'utf8',maxBuffer:8*1024*1024,...options}).trim()
+const gate=git(['rev-parse','HEAD'])
+assert.equal(realpathSync(process.cwd()),realpathSync(git(['rev-parse','--show-toplevel'])))
+assert.equal(git(['status','--porcelain','--untracked-files=no']),'','Commit or preserve tracked edits separately first')
+assert.equal(git(['merge-base',gate,base]),base)
+assert.equal(git(['merge-base',base,phase1]),phase1)
+const files=(a,b)=>git(['diff','--no-renames','--name-only',a,b]).split('\n')
+assert(files(base,gate).every(f=>/^(?:docs\/ADR-001-gate0\.md|scripts\/hq-[\w-]+\.mjs|tests\/(?:previews\/(?:handoff|preview|hq-)|hq-)[\w.-]+)$/.test(f)), 'Inspect a new shared change')
+const occupied=new Set(git(['ls-tree','-r','--name-only',gate]).split('\n'))
+const result=git(['merge-tree','--write-tree',gate,perf])
+assert.match(result,fixed)
+const temp=realpathSync(mkdtempSync(join(tmpdir(),'bao-hq-index-')))
+const index={env:{...env,GIT_INDEX_FILE:join(temp,'index')}}
+let tree
+try{
+  git(['read-tree',result],index)
+  for (const [name,sha] of Object.entries(tracks)){
+    assert.equal(git(['merge-base',sha,base]),base)
+    assert.equal(git(['merge-base',sha,gate]),base,'A track now shares later commits with the integration branch')
+    for (const file of files(base,sha)){
+      const owned=file==='docs/'+name+'.md'||file.startsWith('src/lib/'+name+'/')||
+        file.startsWith('src/components/'+name+'/')||
+        new RegExp('^tests/(?:previews/|fixtures/)?'+name+'(?:[.-][a-z0-9]+)*\\.(?:ts|tsx|mjs|sql)$').test(file)
+      assert(owned&&!occupied.has(file)&&/^100644 blob /.test(git(['ls-tree',sha,'--',file])), 'Unexpected or overlapping file '+file)
+      occupied.add(file)
+    }
+    const diff=execFileSync('git',['diff','--binary','--no-ext-diff',base,sha],{env,maxBuffer:8*1024*1024})
+    git(['apply','--cached','--whitespace=error','-'],{...index,input:diff})
+  }
+  tree=git(['write-tree'],index)
+  assert.equal(git(['diff','--name-only',phase1,tree,'--','supabase']),'','Migration or policy set changed')
+}finally{rmSync(temp,{recursive:true,force:true})}
+
+console.log('Gate',gate,'tree',tree)
+if(mode!=='--tree'){
+  const deps=realpathSync('node_modules')
+  assert(existsSync(join(deps,'tsx'))&&existsSync(join(deps,'esbuild')),'Install review dependencies first')
+  const destination=out&&resolve(out)
+  if(destination)assert(!existsSync(destination),'Choose a new file for the offline sample')
+  const snapshot=git(['commit-tree',tree,'-p',gate,'-m','Ephemeral offline BAO review only'])
+  const path=realpathSync(mkdtempSync(join(tmpdir(),'bao-hq-review-')))
+  git(['worktree','add','--detach','--quiet',path,snapshot])
+  let keep=false
+  try{
+    symlinkSync(deps,join(path,'node_modules'),'dir')
+    if(mode==='--workspace'){
+      console.log('Review snapshot',snapshot,'at',path)
+      console.log('After reviewing, remove only this temporary worktree and its dependency link.')
+      keep=true
+    }else{
+      execFileSync(process.execPath,['--import','tsx','--input-type=module','-e',
+        "import {writeFile} from 'node:fs/promises'; import {previewHtml} from './tests/previews/preview.ts'; "+
+        "await writeFile(process.argv[1],await previewHtml('handoff'),{flag:'wx'})",destination],
+        {env,cwd:path,stdio:'inherit'})
+      console.log('Offline file',destination)
+    }
+  }finally{
+    if(!keep){
+      assert.equal(git(['-C',path,'rev-parse','HEAD']),snapshot)
+      assert.equal(git(['-C',path,'status','--porcelain','--untracked-files=no']),'')
+      rmSync(join(path,'node_modules'),{force:true})
+      git(['worktree','remove',path])
+    }
+  }
+}
