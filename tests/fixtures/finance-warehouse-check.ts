@@ -32,7 +32,9 @@ export type WarehouseRead={
   assignment:{id:string;actorId:string;ref:Ref}|null; documents:Documents|null
   attempts:readonly Synchronization[]|null; journals:readonly JournalReceipt[]|null
   // Supplied by the synthetic reader only. No correction is inferred from a changed amount.
-  correctionOf?:{ref:Ref;externalId:string}
+  // In this one example the warehouse also names both shipment IDs
+  // independently of the monthly report. A journal total cannot identify them.
+  correctionOf?:{ref:Ref;externalId:string;shipment?:{from:string;to:string}}
 }
 
 const officer={role:'admin',actorId:'70000000-0000-4000-8000-000000000001'} as const
@@ -131,7 +133,7 @@ export const transferWarehouse=`
 type Proof={receipt:JournalReceipt;results:Synchronization['result'][]}
 type Saved={request_id:string;evidence:{assignment:NonNullable<WarehouseRead['assignment']>;documents:Documents}
   candidate:Candidate|null;journal_proof:Proof|null
-  correction:{ref:Ref;documents?:Documents;proof?:Proof}|null
+  correction:{ref:Ref|null;documents?:Documents;proof?:Proof}|null
   assignment_id:string;hold_id:string|null;job_id:string|null;receipt_id:string}
 type Operation='record'|'read'|{resume:string}
 const same=(a:unknown,b:unknown)=>stableSnapshot(a)===stableSnapshot(b)
@@ -158,6 +160,17 @@ export function reviewWarehouseDocuments(actor:StaffScope,d:Documents,
     return entries
   }},attempts)
   return {review,decision,observed}
+}
+
+function shipmentMatches(original:Documents,updated:Documents,source:NonNullable<WarehouseRead['correctionOf']>){
+  const change=source.shipment
+  if(!change || !id(change.from) || !id(change.to) || change.from===change.to)return false
+  const {movements}=original.report
+  if(movements.filter(m=>m.id===change.from && m.tx_type==='outbound').length!==1 ||
+    movements.some(m=>m.id===change.to))return false
+  const amended=movements.map(m=>m.id===change.from?{...m,id:change.to}:m)
+  return same(updated.report,{...original.report,movements:amended}) &&
+    same(updated.invoice,{...original.invoice,version:updated.invoice.version})
 }
 
 function proofFor(receipt:JournalReceipt,attempts:readonly Synchronization[]):Proof{
@@ -216,6 +229,16 @@ export async function checkWarehouse(db:PGlite,actor:StaffScope,requestId:string
       return discrepancy('倉庫照合の担当割当を確認してください')
     if(existing){
       const original=existing.evidence
+      const previous=original.assignment.ref
+      const sameRecord=same(ref,{...previous,reportRevision:ref.reportRevision,invoiceVersion:ref.invoiceVersion})
+      const newer=existing.journal_proof && sameRecord &&
+        ((amount(ref.reportRevision,1) && ref.reportRevision>previous.reportRevision) ||
+          (amount(ref.invoiceVersion,1) && ref.invoiceVersion>previous.invoiceVersion))
+      // A later edition was seen for this assigned original. Even a missing
+      // intermediate edition must prevent a stale read of A from clearing the
+      // hold. A null reference is only a barrier, never a nominated edition.
+      if(newer && !existing.correction)await tx.query(`update exercise_warehouse_check
+        set correction='{"ref":null}'::jsonb where request_id=$1`,[requestId])
       if(existing.job_id){
         const work=await tx.query<{job:JobRequest}>(`select jsonb_build_object('owner_id',owner_id,'kind',kind,
           'request_id',request_id,'source_id',source_id,'revision',revision) as job from bao_jobs.work
@@ -223,20 +246,18 @@ export async function checkWarehouse(db:PGlite,actor:StaffScope,requestId:string
         if(!same(work.rows[0]?.job,jobFor(original.assignment.actorId,requestId,original.assignment.ref)))
           return discrepancy('共通ジョブの受付結果を確認してください')
       }
-      if(correctionOf || existing.correction){
-        const previous=original.assignment.ref
+      if(correctionOf || existing.correction || newer){
         // One correction of the same statement and bill in this exercise. The
         // original job, receipt, source documents and journal are immutable.
         if(!correctionOf || !existing.journal_proof || !same(correctionOf.ref,previous) ||
           correctionOf.externalId!==existing.journal_proof.receipt.externalId ||
           !amount(ref.reportRevision,1) || ref.reportRevision!==previous.reportRevision+1 ||
           !amount(ref.invoiceVersion,1) || ref.invoiceVersion!==previous.invoiceVersion+1 ||
-          !same(ref,{...previous,reportRevision:ref.reportRevision,invoiceVersion:ref.invoiceVersion}) ||
-          (existing.correction && !same(existing.correction.ref,ref)))
+          !sameRecord || (existing.correction?.ref && !same(existing.correction.ref,ref)))
           return discrepancy('訂正元の月報・仕訳と訂正版を確認してください')
         // Remember the new reference even if its invoice is still unconfirmed.
         // A subsequent loss of the correction must not make the old claim current.
-        if(!existing.correction)await tx.query(`update exercise_warehouse_check set correction=$2::jsonb
+        if(!existing.correction?.ref)await tx.query(`update exercise_warehouse_check set correction=$2::jsonb
           where request_id=$1 returning request_id`,[requestId,JSON.stringify({ref})])
         if(!d || !same(d.mapping,original.documents.mapping) || !same(d.terms,original.documents.terms) ||
           !same(d.offer,original.documents.offer) || (existing.correction?.documents && !same(existing.correction.documents,d)))
@@ -260,7 +281,7 @@ export async function checkWarehouse(db:PGlite,actor:StaffScope,requestId:string
       return {state:'review' as const,reason:'会計の仕訳・処理番号と初回の受付履歴を再確認してください'}
     }
     if(correctionOf && existing){
-      if(decision.state==='review')return accountingHold()
+      if(decision.state==='review' || !shipmentMatches(existing.evidence.documents,d,correctionOf))return accountingHold()
       const previous=existing.journal_proof
       if(!previous || !attempts || !journals || !journals.some(j=>same(j,previous.receipt)) ||
         !same(proofFor(previous.receipt,attempts),previous))return accountingHold()

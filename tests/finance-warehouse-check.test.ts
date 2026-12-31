@@ -375,7 +375,7 @@ function correctionExample(){
   const unconfirmed={...updated,invoice:{...updated.invoice,input:{...updated.invoice.input,confirmed:false}}}
   const current=warehouseRef(updated)
   const proposed={...original,documents:updated,assignment:{...transferred.assignment,ref:current},
-    correctionOf:{ref,externalId:a.externalId}}
+    correctionOf:{ref,externalId:a.externalId,shipment:{from:'shipment-1',to:'corrected-shipment'}}}
   const second=reviewWarehouseDocuments(successor,updated,proposed,a.externalId)
   assert.equal(second.decision.state,'draft')
   const b={...second.decision.candidate,externalId:'warehouse-B'}
@@ -432,7 +432,7 @@ test('訂正月報の共通受付 | 交替後も元の確認・仕訳・ジョ�
       const gap=await stored()
       assert.ok(gap.hold_id)
       assert.equal(gap.current_id,null)
-      assert.equal(gap.correction,null)
+      assert.deepEqual(gap.correction,{ref:null})
       assert.deepEqual(gap.original,before.original)
     }
     await assert.rejects(inspect({...complete,documents:unconfirmed}),/訂正後の確定月報/)
@@ -440,15 +440,17 @@ test('訂正月報の共通受付 | 交替後も元の確認・仕訳・ジョ�
     assert.ok(pending.hold_id)
     assert.equal(pending.current_id,null)
     assert.deepEqual(pending.original,before.original)
-    // The first snapshot has the new edition but the old shipment ID.
-    // Never bind that mixture as edition 2 if the reread fails or changes.
+    // A fresh monthly report can still change back to the previous
+    // shipment ID or fail while the candidate is being recorded.
     const incomplete={...proposed,documents:{...proposed.documents,report:docs.report}}
     assert.deepEqual(warehouseRef(incomplete.documents),current)
+    await requireAccountingHold(inspect(incomplete))
+    assert.deepEqual((await stored()).correction,{ref:current})
     for(const stop of [2,3]){
       let reads=0
       await requireAccountingHold(checkWarehouse(db,successor,request,current,()=>{
-        if(++reads<stop)return incomplete
-        if(stop===2)return proposed
+        if(++reads<stop)return proposed
+        if(stop===2)return incomplete
         throw Error('一時的な読取失敗')
       },'record'))
       assert.equal(reads,stop)
@@ -517,3 +519,46 @@ test('訂正月報の共通受付 | 交替後も元の確認・仕訳・ジョ�
     assert.deepEqual(await stored(),after)
   }finally{await db.close()}
 })
+
+for(const mismatch of ['中間版の欠落後に旧版を再読','訂正仕訳と旧出庫の混在'] as const){
+  test('訂正月報の切替 | '+mismatch,async()=>{
+    const db=new PGlite()
+    try{
+      const {a,b,original,current,complete}=correctionExample()
+      await recordedCandidate(db)
+      assert.deepEqual(await checkWarehouse(db,officer,request,ref,()=>original,'read'),
+        {state:'matched',externalId:a.externalId})
+      await db.exec(transferWarehouse)
+      const rollback={...original,assignment:transferred.assignment}
+      const prior=()=>checkWarehouse(db,successor,request,ref,()=>rollback,'read')
+      const check=(data:WarehouseRead)=>checkWarehouse(db,successor,request,current,()=>data,'read')
+      const before=await saved(db)
+      if(mismatch==='中間版の欠落後に旧版を再読'){
+        const documents={...complete.documents,reportRevision:3}
+        const gap=warehouseRef(documents)
+        const mixed={...complete,documents,assignment:{...complete.assignment,ref:gap}}
+        await assert.rejects(checkWarehouse(db,successor,request,gap,()=>mixed,'record'),/訂正元/)
+      }else{
+        // Both postings and invoice editions look right. The warehouse source
+        // itself still lists the superseded shipment, at the same total.
+        const mixed={...complete,documents:{...complete.documents,report:docs.report}}
+        assert.deepEqual(warehouseRef(mixed.documents),current)
+        await requireAccountingHold(check(mixed))
+        await requireAccountingHold(check({...complete,correctionOf:{ref,externalId:a.externalId}}))
+        for(const shipment of [{from:'arrival',to:'corrected-shipment'},{from:'shipment-1',to:'another-id'},
+          {from:'shipment-1',to:'shipment-2'},{from:'shipment-1',to:'shipment-1'}])
+          await requireAccountingHold(check({...complete,correctionOf:{...complete.correctionOf,shipment}}))
+      }
+      await assert.rejects(prior(),/訂正元/)
+      const held=await db.query<{hold_id:string|null;correction:{proof?:unknown;documents?:unknown}}>(
+        'select hold_id,correction from exercise_warehouse_check')
+      assert.equal(held.rows.length,1)
+      assert.ok(held.rows[0].hold_id)
+      assert.equal(held.rows[0].correction.proof,undefined)
+      assert.equal(held.rows[0].correction.documents,undefined)
+      assert.deepEqual(await saved(db),before)
+      assert.deepEqual(await check(complete),{state:'matched',externalId:b.externalId})
+      assert.deepEqual(await saved(db),before)
+    }finally{await db.close()}
+  })
+}
