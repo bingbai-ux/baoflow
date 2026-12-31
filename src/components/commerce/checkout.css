@@ -166,3 +166,10 @@
   .co-cart aside {position:sticky;top:16px}
 }
 .co-tax p {margin-top:4px}
+.co-consent {display:flex;align-items:center;gap:8px;min-height:44px;cursor:pointer}
+.co-shop .co-consent input {accent-color:var(--accent);width:18px;height:18px;min-height:18px;flex:none;padding:0}
+.co-usage p.hub-note {font-size:12px;line-height:1.6}
+@container (max-width:380px) {
+  .co-usage>div:first-of-type {grid-template-columns:minmax(0,1fr) auto}
+  .co-usage>div:first-of-type>select {grid-column:1 / -1}
+}

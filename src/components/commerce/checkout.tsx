@@ -7,6 +7,7 @@ import { confirmCheckout, designIssue, putLine, reviewCart, sameBuyer, selectLin
   type Comparison, type Payment, type Shop } from '../../lib/commerce/checkout'
 import { emptyBasket, readBasket, saveBasket, storageMessage, type Basket } from '../../lib/commerce/cart-store'
 import { reviewFingerprint, type DraftClient } from '../../lib/commerce/draft'
+import type { UsageExercise, UsageStatement, UsageView } from '../../lib/commerce/usage'
 import { CartItem, Costs } from './cart'
 import { choices, number, planLabel, Quantity, type ForecastDraft } from './quantity'
 import './checkout.css'
@@ -25,6 +26,8 @@ type Props = {
   shop: Shop; choices?: readonly Shop[]; resume?: boolean
   onReview?: (intent: CheckoutIntent) => void | Promise<void>
   draftClient?: DraftClient
+  usageFor?: (shop: Shop) => UsageExercise | undefined
+  onUsage?: (value: UsageStatement | null) => void
 }
 export function Checkout(props: Props) {
   const { shop, choices = [shop], onReview, draftClient, resume } = props
@@ -37,7 +40,7 @@ export function Checkout(props: Props) {
 }
 
 const blankForecast: ForecastDraft = { usage: { text: '', period: 'day' }, period: 'day', months: 3 }
-function Session({ shop: root, choices: catalog, resume, onReview, draftClient }: Props & { choices: readonly Shop[] }) {
+function Session({ shop: root, choices: catalog, resume, onReview, draftClient, usageFor, onUsage }: Props & { choices: readonly Shop[] }) {
   const [step, setStep] = useState<Step>('product')
   const [selected, setSelected] = useState<Shop>()
   const shop = selected ?? root
@@ -49,6 +52,10 @@ function Session({ shop: root, choices: catalog, resume, onReview, draftClient }
   const writing = useRef(false)
   const [quantity, setQuantity] = useState<number | null>(null)
   const [forecasts, setForecasts] = useState(new Map<string, ForecastDraft>())
+  const forecast = forecasts.get(shop.offer.product.sku) ?? blankForecast
+  const book = usageFor?.(shop)
+  const [shared, setShared] = useState<{book: UsageExercise; expected: UsageView['expected']}>()
+  const [usageNotice, setUsageNotice] = useState('')
   const [editing, setEditing] = useState<number>()
   const [comparison, setComparison] = useState<Comparison>({ planId: null, payment: 'transfer' })
   const deliveryField = useRef<HTMLSelectElement>(null)
@@ -85,7 +92,7 @@ function Session({ shop: root, choices: catalog, resume, onReview, draftClient }
   if (selected && !catalog.includes(selected)) return <section className="hub-section co-end co-recovery">
     <p role="alert">取り扱い条件が変わりました。商品を選び直してください。</p>
     <button type="button" className="ux-primary" onClick={() => {
-      setSelected(undefined)
+      chooseShop(undefined)
       setQuantity(null)
       setEditing(undefined)
       setComparison({planId:null, payment})
@@ -110,6 +117,39 @@ function Session({ shop: root, choices: catalog, resume, onReview, draftClient }
   const changed = step === 'review' && (summary.state !== 'summary' || summary.stamp !== reviewed)
   const alert = message && <p role="alert" className="co-warning">{message}</p>
 
+  // The estimate is deliberately separate from the cart and its receipt.
+  // Changing the displayed period never edits the user's original rate.
+  function withdraw(note: string) {
+    if (!shared) return
+    try {
+      shared.book.change(shared.expected,{kind:'withdraw'})
+      setUsageNotice(note)
+    } catch {
+      setUsageNotice('利用条件を確認できないため、補充への利用を停止しました。')
+    }
+    setShared(undefined)
+    onUsage?.(null)
+  }
+  function share(agreed: boolean) {
+    if (!agreed) return withdraw('補充への利用を取り消しました。')
+    if (!book || shared) return
+    let next: UsageView
+    try {
+      next = book.change(book.read().expected,{kind:'share',agreed:true,usage:forecast.usage})
+      if (!next.current) throw Error('missing usage')
+    } catch {
+      return setUsageNotice('利用条件を確認できません。使用量は補充に使いません。')
+    }
+    setShared({book,expected:next.expected})
+    setUsageNotice('補充の目安に使用中です。チェックを外すと取り消せます。')
+    onUsage?.(next.current)
+  }
+  function chooseShop(next?: Shop) {
+    if (shared && shared.book !== usageFor?.(next ?? root))
+      withdraw('商品や仕様が変わったため、補充への利用を取り消しました。')
+    else if (!shared) setUsageNotice('')
+    setSelected(next)
+  }
   function go(next: Step) {
     setMessage('')
     setStep(next)
@@ -145,7 +185,7 @@ function Session({ shop: root, choices: catalog, resume, onReview, draftClient }
     const line = index === undefined ? null : cart[index]
     const source = line && shopFor(root, line.selection, catalog)
     setEditing(index)
-    setSelected(source || (line ? undefined : selected))
+    chooseShop(source || (line ? undefined : selected))
     setQuantity(source && line ? line.selection.quantity : null)
     setComparison({
       planId: line?.selection.delivery.kind === 'store' ? line.selection.delivery.planId : null,
@@ -232,13 +272,19 @@ function Session({ shop: root, choices: catalog, resume, onReview, draftClient }
       見積のみ。標準品の価格を参考に数量をお選びください。</p>}
     {step === 'product' && <Quantity shop={shop} catalog={catalog}
       switchShop={next => {
-        setSelected(next)
+        chooseShop(next)
         setQuantity(null)
         setComparison({ ...comparison, planId:null })
         setMessage('')
       }} quantity={quantity} select={n => { setMessage(''); setQuantity(n) }}
-      draft={forecasts.get(shop.offer.product.sku) ?? blankForecast}
-      update={next => setForecasts(current => new Map(current).set(shop.offer.product.sku, next))}
+      draft={forecast} estimate={book ? {agreed:shared?.book === book, change:share, notice:usageNotice} : undefined}
+      update={next => {
+        if (next.usage !== forecast.usage) {
+          if (shared) withdraw('使用量を変えたため、補充への利用を取り消しました。')
+          else setUsageNotice('')
+        }
+        setForecasts(current => new Map(current).set(shop.offer.product.sku, next))
+      }}
       comparison={comparison} change={value => { setMessage(''); setComparison(value) }}
       deliveryField={deliveryField} deliveryIssue={deliveryIssue} hasOthers={cart.length > (editing == null ? 0 : 1)}>
       {choice?.state === 'quote' && !deliveryIssue && <p className="co-warning" role="status">{choice.reason}</p>}

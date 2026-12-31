@@ -16,9 +16,8 @@ if (process.argv.length !== 2 || process.env.BAO_TEST_STACK !== 'isolated' ||
 
 const require = createRequire(import.meta.url)
 const { caseId, caseReceiver, prepareCase } = require('./fixtures/commerce-db.ts')
-const { sampleShop, sampleChoices } = require('./fixtures/commerce.ts')
-const { confirmCheckout, reviewCart, selectLine } = require('../src/lib/commerce/checkout.ts')
-const { reviewFingerprint, requestNumber } = require('../src/lib/commerce/draft.ts')
+const { catalogAt, expiry, proposal, verifyReceiptBoundaries } = require('./fixtures/commerce-receipt.ts')
+const { requestNumber } = require('../src/lib/commerce/draft.ts')
 
 // Only UUIDs, digests and a JSONB draft from the exercise can be parameters.
 // Untyped UUID literals let PostgreSQL infer the correct type from each column.
@@ -87,19 +86,9 @@ function session(project) {
   }
 }
 
-async function proposal(quantity, requestId) {
-  const cart = [selectLine(sampleShop, quantity, null)]
-  assert.equal(cart[0].state, 'line')
-  const summary = reviewCart(sampleShop, cart, 'transfer', sampleChoices)
-  assert.equal(summary.state, 'summary')
-  const proposal = confirmCheckout(sampleShop, cart, 'transfer', summary.stamp, requestId, sampleChoices)
-  assert.equal(proposal.state, 'review')
-  return [{ ...proposal.intent, dealId: caseId }, { payment: summary.payment, fingerprint: await reviewFingerprint(summary) }]
-}
-
 // The first receiver has run its normal logic but has not committed. The
 // second must block on that connection, not merely run a moment later.
-async function race(first, second, otherPid, original, competing, dropReply = false) {
+async function race(first, second, otherPid, original, competing, {dropReply = false, catalog, afterWait} = {}) {
   const lost = Error('Synthetic reply lost after commit')
   let contender
   const receiver = caseReceiver({
@@ -107,7 +96,7 @@ async function race(first, second, otherPid, original, competing, dropReply = fa
       const result = await first.transaction(async tx => {
         const accepted = await run(tx)
         assert.equal(accepted.state, 'review')
-        contender = caseReceiver(second).accept(...competing).then(value => ({ value }), () => ({ failed: true }))
+        contender = caseReceiver(second,{catalog}).accept(...competing).then(value => ({ value }), () => ({ failed: true }))
         await first.sql(`do $lock$
           begin
             for i in 1..500 loop
@@ -116,6 +105,7 @@ async function race(first, second, otherPid, original, competing, dropReply = fa
             end loop;
             raise exception 'did not observe a competing transaction';
           end $lock$`)
+        afterWait?.()
         return accepted
       })
       if (dropReply) throw lost
@@ -157,7 +147,7 @@ try {
     await assert.rejects(caseReceiver(first, { failBeforeCommit: true }).accept(...original), /synthetic interruption/)
     assert.equal(await count(), '0')
     step = 'simultaneous identical requests with a lost first response'
-    const [, duplicate] = await race(first, second, b, original, original, true)
+    const [, duplicate] = await race(first, second, b, original, original, {dropReply:true})
     assert.deepEqual(duplicate, expected)
     assert.equal(await count(), '1')
     step = 'recover by the same request and retry'
@@ -174,6 +164,18 @@ try {
     assert.deepEqual(prior, expected)
     assert.equal(repeated.state, 'blocked')
     assert.equal(await restored.status(replacement), null)
+    step = 'expiry while waiting for the case lock'
+    let clock = expiry - 1
+    const fresh = await proposal(5000, randomUUID())
+    const [held, expired] = await race(first, second, b, original, fresh, {
+      catalog: () => catalogAt(clock),
+      afterWait: () => { clock = expiry + 1 },
+    })
+    assert.deepEqual(held, expected)
+    assert.equal(expired.state, 'quote')
+    assert.equal(await restored.status(fresh[0].requestId), null)
+    step = 'receipt recovery across expiry and changes to the requesting actor or company'
+    await verifyReceiptBoundaries(second, expected)
     assert.deepEqual(await restored.status(requestId), expected)
     assert.equal(await count(), '1')
     assert.equal(await first.sql("select draft#>>'{lines,0,quantity}' from exercise_review"), '100')
@@ -185,4 +187,4 @@ try {
 } finally {
   sandbox.close()
 }
-console.log('PASS isolated PostgreSQL: 2 backends, 3 verified lock waits, 1 rollback, 1 recovered receipt, 2 blocked conflicts, 1 unchanged draft. Sandbox removed.')
+console.log('PASS isolated PostgreSQL: 2 backends, 4 verified lock waits, 1 rollback, 1 recovered receipt, conflicts and unauthorized access blocked, expiry rechecked, 1 unchanged draft. Sandbox removed.')

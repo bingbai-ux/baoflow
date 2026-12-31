@@ -12,6 +12,7 @@ import { compareTier, confirmCheckout, priceRows, reviewCart, selectLine, type S
 import { buyer, order100, priceBook } from './fixtures/standard-cup'
 import { sampleChoices, sampleShop } from './fixtures/commerce'
 import { caseId, caseReceiver, prepareCase } from './fixtures/commerce-db'
+import { verifyReceiptBoundaries } from './fixtures/commerce-receipt'
 
 const context: DraftContext = {
   scope:buyer, assignment:{actorId:buyer.actorId, clientId:buyer.clientId, dealId:caseId},
@@ -58,6 +59,13 @@ test('retain gross quotes and isolate the invoice rounding difference before any
   assert.equal(summary.total,5574)
   assert.equal(summary.goodsTax,508)
   assert.deepEqual(summary.comparison,{subtotal:5066, total:5573, tax:507, rate:10, difference:-1})
+  const financed = { ...sampleShop, financing:{...sampleShop.financing!, principal:5574,
+    selections:summary.selections, fee:0, instalments:[1858,1858,1858]} }
+  const split = reviewCart(financed,cart,'split',sampleChoices)
+  assert.ok(split.state === 'summary' && split.reason)
+  assert.equal(split.fee,null)
+  assert.equal(split.total,null)
+  assert.equal(confirmCheckout(financed,cart,'split',split.stamp,randomUUID(),sampleChoices).state,'quote')
   const stored = await prepared([select(sampleShop,100,'DEMO-3-last'), select(sampleChoices[1])])
   assert.deepEqual(stored.summary.comparison,summary.comparison)
   assert.equal(stored.summary.serviceTax,160)
@@ -206,14 +214,7 @@ test('PGlite stores a single draft for an assigned case across retry, competing 
     assert.deepEqual(await restored.accept(candidate, confirmation),first)
     assert.equal((await restored.accept(intent,confirmation)).state,'blocked')
     assert.equal(await count(),1)
-    const expired = caseReceiver(db,{catalog:()=>[{...sampleShop,nowMs:Date.parse(priceBook.expiresAt)}]})
-    assert.equal((await expired.accept(next.intent,next.confirmation)).state,'quote')
-    assert.deepEqual(await expired.status(intent.requestId),first)
-    for (const scope of [{...buyer,actorId:randomUUID()},{...buyer,clientId:randomUUID()}]) {
-      const foreign = caseReceiver(db,{scope})
-      assert.equal(await foreign.status(intent.requestId),null)
-      assert.equal((await foreign.accept(candidate,confirmation)).state,'blocked')
-    }
+    await verifyReceiptBoundaries(db,first)
     await db.query("update deals set simple_status='paid' where id=$1", [caseId])
     assert.equal((await restored.accept(next.intent,next.confirmation)).state,'blocked')
     assert.equal(await restored.status(intent.requestId),null)

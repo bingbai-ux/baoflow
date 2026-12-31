@@ -76,10 +76,11 @@ function TierCosts({ shop, quantity, comparison }: { shop: Shop; quantity: numbe
 
 export type ForecastDraft = { usage: Usage; period: Period; months: number }
 
-export function Quantity({ shop, catalog, switchShop, quantity, select, draft, update, children, comparison, change,
+export function Quantity({ shop, catalog, switchShop, quantity, select, draft, update, estimate, children, comparison, change,
   deliveryField, deliveryIssue, hasOthers }: {
   shop: Shop; catalog: readonly Shop[]; switchShop: (s: Shop) => void
   quantity: number | null; select: (value: number | null) => void
+  estimate?: { agreed: boolean; change: (agreed: boolean) => void; notice: string }
   draft: ForecastDraft; update: (input: ForecastDraft) => void; children: ReactNode
   comparison: Comparison; change: (input: Comparison) => void; hasOthers: boolean
   deliveryField: RefObject<HTMLSelectElement | null>; deliveryIssue: string
@@ -117,6 +118,7 @@ export function Quantity({ shop, catalog, switchShop, quantity, select, draft, u
   const invalid = rate.state === 'invalid' || rate.state === 'unknown'
   const notice = useId()
   const quantityId = useId()
+  const useNotice = useId()
   return <div className="co-grid">
     <section className="hub-section co-product">
       <figure><Cup /><figcaption>形状イメージ</figcaption></figure>
@@ -179,6 +181,16 @@ export function Quantity({ shop, catalog, switchShop, quantity, select, draft, u
           <span>必要量 <b>{number(required)}{product.unit}</b>
             {custom === null && !enough && <small>一覧の数量では不足します</small>}</span>
         </div>}
+        {estimate && (rate.state === 'ready' || estimate.notice) && <>
+          {rate.state === 'ready' && <label className="co-consent">
+            <input type="checkbox" checked={estimate.agreed} aria-describedby={useNotice}
+              onChange={e => estimate.change(e.target.checked)} />
+            この使用量を補充の目安にも使う
+          </label>}
+          <p id={useNotice} role="status" className="hub-note">
+            {estimate.notice || '見本で試せます。使用量は端末に保存しません。'}
+          </p>
+        </>}
       </div>
       {selectedTotals && <p role="status" className="co-totals">
         概算 {number(selectedTotals.cartons)}箱 · {number(selectedTotals.kg,3)} kg · {number(selectedTotals.cubicMetres,6)} m³

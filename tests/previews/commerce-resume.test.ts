@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { PGlite } from '@electric-sql/pglite'
 import { chromium, type BrowserContext, type Page } from '@playwright/test'
 import type { CheckoutIntent } from '../../src/lib/contracts/operations'
+import type { UsageStatement } from '../../src/lib/commerce/usage'
 import type { Confirmation } from '../../src/lib/commerce/draft'
 import { caseReceiver, prepareCase } from '../fixtures/commerce-db'
 import { previewHtml } from './preview'
@@ -95,6 +96,73 @@ async function browserCart(page: Page, action: 'inspect' | 'stale' | 'foreign') 
     return result
   }, action)
 }
+
+for (const width of [320,1280]) test(`optional all-site estimate is revocable and never stored, ${width}px`, async () => {
+  await scenario(width,async context => {
+    const changes: (UsageStatement | null)[] = []
+    await context.exposeFunction('onUsageExercise',(value:UsageStatement | null) => { changes.push(value) })
+    const page = await open(context,'紙カップ 350ml')
+    const amount = page.getByRole('textbox',{name:/全拠点/})
+    const period = page.getByRole('combobox',{name:'使用量の期間'})
+    const consent = page.getByRole('checkbox',{name:/補充の目安/})
+    for (const value of ['','0','-1']) {
+      await amount.fill(value)
+      assert.equal(await consent.count(),0)
+    }
+    await period.selectOption('month')
+    await amount.fill('100.010002')
+    await page.getByText(/使用量は端末に保存しません/).waitFor()
+    assert.equal(await consent.isChecked(),false)
+    assert.equal(changes.at(0),undefined)
+    await consent.press('Space')
+    await page.getByText(/補充の目安に使用中/).waitFor()
+    const fitsInput = () => amount.evaluate(e => e.scrollWidth <= e.clientWidth+1)
+    assert.equal(await fitsInput(),true)
+    await inspect(page,'usage-consent')
+    await period.selectOption('day')
+    assert.equal(await amount.inputValue(),'3.33366673')
+    assert.equal(await fitsInput(),true)
+    assert.equal(await consent.isChecked(),true)
+    await period.selectOption('month')
+    assert.equal(await amount.inputValue(),'100.010002')
+    assert.equal(changes.length,1)
+    assert.equal(changes[0]?.scope,'all-sites')
+    assert.equal(changes[0]?.quantity,100010002)
+    assert.equal(changes[0]?.scale,1000000)
+    assert.equal(changes[0]?.period,'month')
+    await consent.press('Space')
+    await page.getByText(/補充への利用を取り消しました/).waitFor()
+    assert.equal(await consent.isChecked(),false)
+    await consent.click()
+    await amount.fill('950')
+    await page.getByText(/使用量を変えたため/).waitFor()
+    assert.equal(await consent.isChecked(),false)
+    await consent.click()
+    await goods(page).selectOption('1')
+    assert.equal(await consent.isChecked(),true)
+    await goods(page).selectOption('2')
+    await page.getByText(/商品や仕様が変わったため/).waitFor()
+    assert.equal(await consent.isChecked(),false)
+    await goods(page).selectOption('3')
+    assert.equal(await amount.inputValue(),'')
+    assert.equal(await consent.count(),0)
+    await goods(page).selectOption('0')
+    await period.selectOption('day')
+    await amount.fill('1234.567891')
+    await consent.press('Space')
+    await add(page,0)
+    assert.deepEqual(changes.map(v => v?.revision ?? null),[1,null,3,null,5,null,7])
+    assert.equal(changes[6]?.period,'day')
+    assert.equal(changes[6]?.quantity,1234567891)
+    assert.doesNotMatch(await browserCart(page,'inspect'),/1234\.567891|1234567891|usage|consent|evidence|period|estimate/i)
+    assert.deepEqual(await page.evaluate(() => [localStorage.length,sessionStorage.length]),[0,0])
+    await page.reload()
+    await heading(page,'カート')
+    await key(page,'数量変更')
+    assert.equal(await amount.inputValue(),'')
+    assert.equal(await consent.count(),0)
+  })
+})
 
 for (const width of [320,1280]) test(`resume exact basket across a closed page, detect a concurrent change, ${width}px`, async () => {
   await scenario(width, async context => {
@@ -244,6 +312,8 @@ test('standalone file restores only sample choices after closing the page and ne
       await page.goto(url)
       await heading(page,'紙カップ 350ml')
       await page.getByRole('textbox',{name:/全拠点/}).fill('789.125')
+      await page.getByRole('checkbox',{name:/補充の目安/}).press('Space')
+      await page.getByText(/補充の目安に使用中/).waitFor()
       await add(page,1)
       await page.getByText('この端末にカートを保存しました。').waitFor()
       await page.close()
@@ -251,7 +321,7 @@ test('standalone file restores only sample choices after closing the page and ne
       await restored.goto(url)
       await heading(restored,'カート')
       assert.match(await restored.locator('.co-item').innerText(),/デザイン D2/)
-      assert.doesNotMatch(await browserCart(restored,'inspect'), /789\.125|blob:|data:|image|gross|amount|usage|factoryId|file_name|unitJpy|netJpy/i)
+      assert.doesNotMatch(await browserCart(restored,'inspect'), /789\.125|789125|consent|evidence|blob:|data:|image|gross|amount|usage|factoryId|file_name|unitJpy|netJpy/i)
       await key(restored,'数量変更')
       assert.equal(await restored.getByRole('textbox',{name:/全拠点/}).inputValue(),'')
     },url)

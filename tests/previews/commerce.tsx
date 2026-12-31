@@ -1,3 +1,6 @@
+import { useState } from 'react'
+import type { UsageStatement } from '../../src/lib/commerce/usage'
+import { sampleUsageDirectory } from '../fixtures/commerce-usage'
 import type { DesignRef } from '../../src/lib/contracts/catalog'
 import type { CheckoutIntent } from '../../src/lib/contracts/operations'
 import type { DraftClient } from '../../src/lib/commerce/draft'
@@ -6,16 +9,22 @@ import { sampleChoices, sampleShop } from '../fixtures/commerce'
 
 // The private test binding is installed only by the offline browser test. No HTTP
 // service, account or database credentials are available to this page.
-export default function View({ design, onReview }: {
+export default function View({ design, onReview, onUsage }: {
   design?: DesignRef | null
   onReview?: (intent: CheckoutIntent) => void
+  onUsage?: (value: UsageStatement | null) => void
 } = {}) {
+  const [usageFor] = useState(sampleUsageDirectory)
   if (design !== undefined) {
     // An image from the studio cannot promote itself to an approved design.
     return <Checkout shop={{ ...sampleShop, design: design && { ...design, rights:'pending' } }} />
   }
   const loopback = location.protocol === 'http:' && ['127.0.0.1','localhost'].includes(location.hostname)
   const resume = loopback || location.protocol === 'file:' && location.hostname === ''
-  const draftClient = loopback && !onReview ? (window as Window & { commerceFixture?: DraftClient }).commerceFixture : undefined
-  return <Checkout shop={sampleShop} choices={sampleChoices} onReview={onReview} resume={resume} draftClient={draftClient} />
+  const test = loopback && !onReview ? window as Window & {
+    commerceFixture?: DraftClient
+    onUsageExercise?: (value:UsageStatement | null) => void
+  } : undefined
+  return <Checkout shop={sampleShop} choices={sampleChoices} onReview={onReview} onUsage={onUsage ?? test?.onUsageExercise}
+    usageFor={usageFor} resume={resume} draftClient={test?.commerceFixture} />
 }
