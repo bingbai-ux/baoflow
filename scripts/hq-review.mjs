@@ -104,7 +104,7 @@ try{
       tree=git(['write-tree'],index)
       assert.deepEqual(files(baseline,tree),[script])
       assert.match(git(['ls-tree',tree,'--',script]),/^100644 blob /)
-      assert.equal(git(['rev-parse',tree+':'+script]),'f9e106c14c877e0fbafa944d25242e95513a2ddb','Review admission experiment')
+      assert.equal(git(['rev-parse',tree+':'+script]),'aa41f18988b2155ccac178cb59fbb6c54b2caa6e','Review admission experiment')
       console.log('Isolated admission comparison. Timing tree',baseline)
     }
     console.log('Isolated timing only. Original tree',unmodified)
