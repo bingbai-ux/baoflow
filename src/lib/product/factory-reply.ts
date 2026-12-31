@@ -2,6 +2,7 @@ import type { DealQuote } from '../types'
 import type { ClientScope } from '../contracts/work'
 import {reviewTier} from '../contracts/catalog'
 import {artworkId} from '../process/artwork'
+import {supplyState,supplyToday} from '../process/supply-terms'
 import {quoteContext,validQuantity} from '../process/offer-format'
 import {cupReader, type CupSource} from './catalog'
 
@@ -48,6 +49,10 @@ export async function linkedCupOffer(source:CupSource,scope:ClientScope,
     line.product_id!==selected.productId||line.variant_id!==r.variant_id||line.spec_revision!==r.spec_revision||
     line.quantity_unit!==r.quantity_unit||line.quantity!==r.quantity||line.moq!==r.moq)
     return hold('担当者が回答の原本と採用された見積を再確認します。')
+  // Customer prices and factory terms have independent deadlines.
+  if (!Number.isSafeInteger(nowMs)||Math.abs(nowMs)>8_640_000_000_000_000-9*3600_000||
+      supplyState(line.supply_terms,supplyToday(new Date(nowMs)))!=='valid')
+    return hold('担当者が工場の引渡条件と見積期限を再確認します。')
   const {length,width,height}=packing.outerMm
   // Each dimension is bound to its own axis. Never infer the carton from volume.
   if(line.pcs_per_carton!==packing.unitsPerCarton||

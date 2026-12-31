@@ -127,3 +127,27 @@ export function checkCupRecords(master:CupRevision,clientId:string,design:Design
   if (!bound||!verdict||verdict.returned||verdict.waiting.includes('factory')) missing.push('factoryProof')
   return {missing,mode:'quote' as const,manufacture:false as const}
 }
+
+// Only public versions and results, never supply identifiers, proof text or
+// the approval itself. Selecting a new local image invalidates all artwork checks.
+export const cupChecks={drawing:'図面',material:'素材',packing:'梱包',food:'食品適合',
+  rights:'画像の権利',clientProof:'顧客の校正',factoryProof:'工場の校正'} as const satisfies Record<Check,string>
+export function cupReviewForBuyer(...args:Parameters<typeof checkCupRecords>) {
+  const [master,clientId,design]=args
+  const {missing}=checkCupRecords(...args)
+  const {product,carton,detail}=master
+  return {clientId,sku:product.sku,specRevision:product.specRevision,packingRevision:carton.packing.packingRevision,
+    materialRevision:detail.material.revision,designId:design?.id,designRevision:design?.revision,
+    verified:(Object.keys(cupChecks) as Check[]).filter(item=>!missing.includes(item))}
+}
+export type CupReview=ReturnType<typeof cupReviewForBuyer>
+export function cupChecklist(item:ReturnType<typeof inspectCup>,clientId:string,design:DesignRef|null,review?:CupReview) {
+  const matches=review&&review.clientId===clientId&&sameProduct(item.product,review)&&!!item.carton&&
+    item.carton.packingRevision===review.packingRevision&&item.materialRevision===review.materialRevision
+  const sameDesign=matches&&!!design&&sameProduct(item.product,design)&&design.clientId===clientId&&
+    review.designId===design.id&&review.designRevision===design.revision
+  return (Object.keys(cupChecks) as Check[]).map(key=>({
+    label:cupChecks[key],verified:!!(matches&&review.verified.includes(key)&&
+      (!['rights','clientProof','factoryProof'].includes(key)||sameDesign)),
+  }))
+}

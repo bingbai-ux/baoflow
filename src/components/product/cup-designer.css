@@ -310,6 +310,10 @@
 .cup-facts dt {color:var(--muted)}
 .cup-facts dd {text-align:right;overflow-wrap:anywhere}
 .cup-facts small {display:block}
+.cup-records {margin-top:14px;border-top:var(--rule)}
+.cup-records summary {cursor:pointer;min-height:44px;line-height:24px;padding:10px 0;font-weight:600;font-size:14px}
+.cup-records summary span {float:right;font-size:13px;color:var(--muted);font-weight:500}
+.cup-records dl {margin-top:0}
 .cup-page .work-dialog>div>header button {background:var(--row)}
 @media(max-width:950px){
   .cup-tools button {padding-inline:7px}

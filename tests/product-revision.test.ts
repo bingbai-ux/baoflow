@@ -1,8 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { buyer, carton, factoryPacking, paperCup, sales, exerciseNow } from './fixtures/standard-cup'
-import { cupDimensions, cupReader, sampleD1 } from '../src/lib/product/catalog'
-import { checkCupRecords, stageCup, type CupRevision, type RecordOfReview, type LinkedProof } from '../src/lib/product/revision'
+import { inspectCup, cupDimensions, cupReader, sampleD1 } from '../src/lib/product/catalog'
+import { cupChecklist, cupReviewForBuyer, checkCupRecords, stageCup, type CupRevision, type RecordOfReview, type LinkedProof } from '../src/lib/product/revision'
 import { artworkLayout, centred, wallProfile, wrapArtwork } from '../src/lib/product/placement'
 import { revise } from '../src/lib/product/artwork'
 import type { Product } from '../src/lib/contracts/catalog'
@@ -59,6 +59,15 @@ test('rights, product review and latest two-party proof have independent evidenc
     ...binding,revision:pin.specRevision,label:'見本',role:'staff',started:false,diagram:null,history:[proof]}}
   const read=(items:RecordOfReview[],p:LinkedProof|null)=>checkCupRecords(master,buyer.clientId,ref,items,p)
   assert.deepEqual(read(records,link),{missing:[],mode:'quote',manufacture:false})
+  const buyerView=cupReviewForBuyer(master,buyer.clientId,ref,records,link)
+  const item=inspectCup({product:paperCup,packing:carton,price:null},sampleD1)
+  const checked=(info=buyerView,design=ref)=>cupChecklist(item,buyer.clientId,design,info).filter(row=>row.verified).length
+  assert.equal(checked(),7)
+  assert.equal(checked(buyerView,{...ref,revision:id(256)}),4)
+  for (const field of ['packingRevision','materialRevision','clientId','sku','specRevision'])
+    assert.equal(checked({...buyerView,[field]:id(602)}),0)
+  for (const internal of [pin.factoryId,records[0].recordId,link.digest,link.proofId,link.orderId])
+    assert.ok(!JSON.stringify(buyerView).includes(internal))
   assert.deepEqual(read(records,null).missing,['clientProof','factoryProof'])
   assert.deepEqual(read(records.slice(1),link).missing,['drawing'])
   assert.deepEqual(read([...records,records[1]],link).missing,['material'])

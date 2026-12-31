@@ -82,6 +82,17 @@ for (const width of [320,360,1280]) test(`product ${width}px — rotating, choos
       assert.ok(facts.includes(value),value)
     }
     await snap('packing')
+    const list=dialog.locator('summary').filter({hasText:'製造前の確認'})
+    assert.match(await list.innerText(),/未確認 7 \/ 7/)
+    await list.press('Enter')
+    const checks=dialog.getByLabel('製造前の確認項目')
+    await checks.waitFor()
+    assert.deepEqual(await checks.locator('dt').allTextContents(),
+      ['図面','素材','梱包','食品適合','画像の権利','顧客の校正','工場の校正'])
+    assert.deepEqual(await checks.locator('dd').allTextContents(),Array(7).fill('未確認'))
+    await checks.scrollIntoViewIfNeeded()
+    assert.ok(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth+1))
+    await snap('checks')
     await page.keyboard.press('Escape')
     await dialog.waitFor({state:'hidden'})
     assert.ok(await detail.evaluate(el=>el===document.activeElement))

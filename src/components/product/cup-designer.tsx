@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowRight, Check, ChevronRight, FileImage, ImagePlus, PackageOpen } from 'lucide-react'
 import { WorkDialog } from '@/components/ui/work-dialog'
 import type { CatalogOffer, DesignRef } from '@/lib/contracts/catalog'
@@ -8,6 +8,7 @@ import type { ClientScope } from '@/lib/contracts/work'
 import { artworkId } from '@/lib/process/artwork'
 import { inspectCup, type CupDetail } from '@/lib/product/catalog'
 import { designForQuote, inks, localProof, revise, type Colour, type Draft } from '@/lib/product/artwork'
+import { cupChecklist, type CupReview } from '@/lib/product/revision'
 import type { PrintMask } from '@/lib/product/geometry'
 import { artworkLayout, centred, wrapArtwork, type Artwork, type Placement } from '@/lib/product/placement'
 import { CupPreview } from './cup-preview'
@@ -19,7 +20,7 @@ type Proof={draft:Draft;print:PrintMask;art:Artwork;placement:Placement;layout:R
 export type QuotePreview=Readonly<{ink:string; edition:number|null; position?:Readonly<{widthMm:number;heightMm:number;downMm:number}>}>
 export type Next=(design:DesignRef|null,preview:QuotePreview)=>void
 
-function Details({item,close}:{item:Item;close:()=>void}) {
+function Details({item,checks,close}:{item:Item;checks:ReturnType<typeof cupChecklist>;close:()=>void}) {
   const {product,dimensions,carton,cubicMetres}=item
   const {fields,drawing}=product.specification
   return <WorkDialog title="素材・梱包の詳細" close={close}>
@@ -43,11 +44,18 @@ function Details({item,close}:{item:Item;close:()=>void}) {
         <dt>容積</dt><dd>{cubicMetres} m³</dd>
       </dl>:<p>梱包の版が未確認です。見積での確認が必要です。</p>}
       <small>本体と梱包は未実測です。口縁の巻き半径 {dimensions.rollRadius} mm と底上げ {dimensions.floorInset} mm は立体表示のための仮寸法です。</small>
+      <details className="cup-records">
+        <summary>製造前の確認<span>未確認 {checks.filter(c=>!c.verified).length} / {checks.length}</span></summary>
+        <dl aria-label="製造前の確認項目">{checks.map(c=><Fragment key={c.label}>
+          <dt>{c.label}</dt><dd>{c.verified?'確認済み':'未確認'}</dd>
+        </Fragment>)}</dl>
+        <small>見積はこのまま進めます。正式な図面と素材、梱包を担当者が確認し、印刷前に顧客と工場で校正します。</small>
+      </details>
     </div>
   </WorkDialog>
 }
 
-function Studio({item,scope,onContinue}:{item:Item;scope:ClientScope;onContinue?:Next}) {
+function Studio({item,scope,onContinue,review}:{item:Item;scope:ClientScope;onContinue?:Next;review?:CupReview}) {
   const [ink,setInk]=useState<Colour>('indigo')
   const [proof,setProof]=useState<Proof|null>(null)
   const [busy,setBusy]=useState(false)
@@ -215,12 +223,12 @@ function Studio({item,scope,onContinue}:{item:Item;scope:ClientScope;onContinue?
         </>}
       </div>
     </div>
-    {details&&<Details item={item} close={()=>setDetails(false)}/>}
+    {details&&<Details item={item} checks={cupChecklist(item,scope.clientId,proof?.draft.ref??null,review)} close={()=>setDetails(false)}/>}
   </section>
 }
 
-export function CupDesigner({scope,offer,detail,onContinue}:{
-  scope:ClientScope;offer:CatalogOffer;detail:CupDetail;onContinue?:Next
+export function CupDesigner({scope,offer,detail,onContinue,review}:{
+  scope:ClientScope;offer:CatalogOffer;detail:CupDetail;onContinue?:Next;review?:CupReview
 }) {
   const item=useMemo(()=>{
     try {return inspectCup(offer,detail)} catch {return null}
@@ -230,5 +238,5 @@ export function CupDesigner({scope,offer,detail,onContinue}:{
     return <p role="alert" className="cup-stop">この商品の規格・寸法・閲覧権限を確認できません。商品を選び直してください。</p>
   const identity=[scope.actorId,scope.clientId,item.product.sku,item.product.specRevision,
     item.carton?.packingRevision,item.materialRevision,detail.basis.reference,item.dimensions,item.product.specification.drawing]
-  return <Studio key={JSON.stringify(identity)} item={item} scope={scope} onContinue={onContinue}/>
+  return <Studio key={JSON.stringify(identity)} item={item} scope={scope} onContinue={onContinue} review={review}/>
 }

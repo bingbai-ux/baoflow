@@ -15,7 +15,7 @@ const selected={...source.supply,dealId,productId,variantId,clientId:buyer.clien
   quoteId:priceBook.tiers[0].quoteId!}
 const line={product_id:productId,variant_id:variantId,quantity_unit:'個',quantity:100,spec_revision:paperCup.specRevision,
   moq:100,pcs_per_carton:100,carton_w_cm:23,carton_h_cm:33,carton_d_cm:23,gross_weight_kg:1.38,
-  unit_price_usd:0.1}
+  unit_price_usd:0.1,supply_terms:{incoterm:'FCA',named_place:'合成出荷口',valid_until:'2027-01-05'}}
 const reply:CupReply={status:'approved',id:selected.quoteId,deal_id:dealId,factory_id:selected.factoryId,
   variant_id:variantId,spec_revision:paperCup.specRevision,price_revision:priceBook.priceRevision,
   moq:100,quantity:100,quantity_unit:'個',selling_price_jpy:25.33,total_billing_jpy:2533,total_billing_tax_jpy:2787,
@@ -29,7 +29,7 @@ test('only the quantity with matching supply terms reaches the buyer, without fa
   assert.equal(reviewTier(current.offer,buyer.clientId,100,now,'exercise').state,'review')
   assert.equal(reviewTier(current.offer,buyer.clientId,5000,now,'exercise').state,'quote')
   assert.equal(reviewTier(current.offer,buyer.clientId,100,now,'approved').state,'quote')
-  for(const term of [selected.factoryId,'unit_price_usd','factory_response',variantId,dealId])
+  for(const term of [selected.factoryId,'unit_price_usd','factory_response','合成出荷口',variantId,dealId])
     assert.ok(!JSON.stringify(current).includes(term))
   for(const scope of [{...buyer,actorId:variantId},{...buyer,clientId:dealId}])
     assert.equal(await linkedCupOffer(source,scope,selected,reply,now),null)
@@ -65,5 +65,20 @@ test('a matching row cannot hide a different quantity, SKU, revision or unit in 
     assert.equal(result.offer.price,null)
     assert.equal(result.offer.packing,null)
     assert.match(result.reason,/回答の原本/)
+  }
+})
+
+test('factory offer expires at midnight in Japan even if the buyer price still applies',async()=>{
+  const end=Date.parse('2027-01-05T14:59:59.999Z')
+  assert.equal((await linkedCupOffer(source,buyer,selected,reply,end))?.state,'review')
+  for(const [value,at] of [[line.supply_terms,end+1],[null,now],[undefined,now],
+    [{...line.supply_terms,valid_until:'2027-02-30'},now],[{...line.supply_terms,named_place:''},now],
+    [line.supply_terms,-1e20]] as const) {
+    const locked=await linkedCupOffer(source,buyer,selected,
+      {...reply,factory_response:{line:{...line,supply_terms:value}}},at)
+    assert.equal(locked?.state,'quote')
+    assert.match(locked.reason,/引渡条件/)
+    assert.deepEqual([locked.offer.price,locked.offer.packing,locked.manufacture],[null,null,false])
+    assert.ok(!JSON.stringify(locked).includes('合成出荷口'))
   }
 })
