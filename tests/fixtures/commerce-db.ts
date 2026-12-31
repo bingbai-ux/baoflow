@@ -6,7 +6,7 @@ import { buyer } from './standard-cup'
 import { sampleChoices } from './commerce'
 
 // Existing fictitious case, deliberately different from the already agreed order100.
-// Only an isolated PGlite instance can be passed here. No application migrations.
+// Use isolated PGlite or the disposable, schema-scoped PostgreSQL test session only.
 export const caseId = '10000000-0000-4000-8000-000000000140'
 
 export async function prepareCase(db: PGlite) {
