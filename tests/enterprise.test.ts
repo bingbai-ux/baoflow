@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { approveEnterprise, enterpriseEvents, enterpriseProgress, enterpriseSample, reviewEnterprise,
+import { approveEnterprise, enterpriseEvents, enterpriseProgress, enterpriseSample, enterpriseTaxSample, reviewEnterprise,
   type EnterpriseCase } from './fixtures/enterprise'
 import { cupOffer, priceBook } from './fixtures/standard-cup'
 
@@ -85,15 +85,9 @@ test('決裁直前に内容・版・根拠・期限・委任を再照合し、�
   const changes:((d:EnterpriseCase)=>void)[]=[
     d=>{d.revision++},
     d=>{d.intent={...d.intent,requestId:other}},
-    d=>{d.contract.version++},
     d=>{d.contract.remainingAnnual--},
-    d=>{d.grants[1].version++},
     d=>{d.allocations[0].dueOn='2027-01-19'},
     d=>{d.allocations[0].quantity=300; d.allocations[1].quantity=200},
-    d=>{d.allocations[0].addressVersion=d.sites[0].addressVersion=2},
-    d=>{const p=d.offer.price!;d.offer={...d.offer,price:{...p,basis:{kind:'synthetic',reference:'別の価格表'}}}},
-    d=>{const p=d.offer.price!; d.contract.amountJpy=14300
-      d.offer={...d.offer,price:{...p,tiers:[{...p.tiers[0],unitJpy:26,netJpy:13000,grossJpy:14300}]}}},
   ]
   for(const change of changes){
     const c=enterpriseSample(),review=reviewEnterprise(c)
@@ -105,6 +99,98 @@ test('決裁直前に内容・版・根拠・期限・委任を再照合し、�
   assert.throws(()=>approveEnterprise(c,{...review,amountJpy:1},c.approver),/新しい版/)
   c.nowMs=Date.parse(c.offer.price!.expiresAt)
   assert.throws(()=>approveEnterprise(c,review,c.approver),/価格|希望日/)
+})
+
+test('見積と申請を同時に変更しても、登録済みの数量・税別金額・税込金額・版を書き換えない',()=>{
+  const changes:((c:EnterpriseCase)=>void)[]=[
+    c=>{Object.assign(c.intent.lines[0],{quantity:400})
+      Object.assign(c.offer.price!.tiers[0],{quantity:400,unitJpy:30})
+      c.allocations[1].quantity=200},
+    c=>{Object.assign(c.offer.price!.tiers[0],{unitJpy:1,netJpy:500,grossJpy:550})
+      c.contract.amountJpy=550},
+    c=>{Object.assign(c.offer.price!.tiers[0],{unitJpy:26,netJpy:13000,grossJpy:14300})
+      c.contract.amountJpy=14300},
+    c=>{Object.assign(c.offer.price!.tiers[0],{unitJpy:1})},
+    c=>{Object.assign(c.offer,{claimedTotal:550})},
+    c=>{Object.assign(c.offer.price!.tiers[0],{quantity:'500'})},
+    c=>{Object.assign(c.offer.price!.tiers[0],{quoteId:other});c.contract.quoteId=other},
+    c=>{Object.assign(c.offer.price!.basis,{reference:'別の価格表'})},
+    c=>{Object.assign(c.offer.price!,{expiresAt:'2027-03-15T00:00:00Z'})},
+    c=>{c.contract.version++},
+    c=>{c.contract.minimumUnits=1},
+    c=>{c.contract.budgetJpy++},
+    c=>{c.contract.creditJpy++},
+    c=>{c.contract.remainingAnnual++},
+    c=>{Object.assign(c.contract,{taxRate:'10'})},
+    c=>{Object.assign(c.intent.lines[0],{quantity:'500'})},
+    c=>{Object.assign(c.intent.lines[0],{quantity:500.1})},
+  ]
+  for(const change of changes){
+    const c=enterpriseSample(),review=reviewEnterprise(c)
+    change(c)
+    assert.throws(()=>reviewEnterprise(c),/法人|申請/,change.toString())
+    assert.throws(()=>approveEnterprise(c,review,c.approver),/法人|申請/,change.toString())
+  }
+  assert.equal(reviewEnterprise(enterpriseSample()).amountJpy,13200)
+})
+
+test('配送先と委任を同じ版のまま差し替えず、決裁後の拠点照会でも登録内容を読み直す',()=>{
+  const changes:((c:EnterpriseCase)=>void)[]=[
+    c=>{c.allocations[0].addressId=c.sites[0].addressId=other},
+    c=>{c.allocations[0].addressVersion=c.sites[0].addressVersion=2},
+    c=>{c.sites[0].label='他の拠点'},
+    c=>{c.grants[1].version++},
+    c=>{c.approver={...c.approver,actorId:other}; c.contract.approverId=c.grants[1].actorId=other},
+    c=>{c.siteA={...c.siteA,actorId:other}; c.grants[2].actorId=other},
+    c=>{c.siteA=c.siteB},
+    c=>{c.grants[2].sites=[c.sites[1].siteId]},
+    c=>{c.grants[0].until='2031-12-31T12:00:00Z'},
+  ]
+  for(const change of changes){
+    const c=enterpriseSample(),review=reviewEnterprise(c),approved=approveEnterprise(c,review,c.approver)
+    change(c)
+    assert.throws(()=>reviewEnterprise(c),/法人|委任/,change.toString())
+    assert.throws(()=>approveEnterprise(c,review,c.approver),/法人|委任/,change.toString())
+    assert.throws(()=>enterpriseProgress(c,approved,enterpriseEvents(),c.siteA),/委任/,change.toString())
+  }
+  for(const patch of [{addressId:other},{planId:other},{planRevision:other}]){
+    const c=enterpriseSample()
+    Object.assign(c.contract.delivery,patch)
+    Object.assign(c.intent.lines[0].delivery,patch)
+    assert.throws(()=>reviewEnterprise(c),/契約/)
+  }
+  const c=enterpriseSample()
+  c.sites.reverse()
+  c.grants.reverse()
+  assert.equal(approveEnterprise(c,reviewEnterprise(c),c.approver).quantity,500)
+})
+
+test('申請明細と配送・委任は欠落や重複のない配列だけを受け付ける',()=>{
+  const changes:((c:EnterpriseCase)=>void)[]=[
+    c=>{Object.assign(c.intent,{lines:{0:c.intent.lines[0],length:1}})},
+    c=>{Object.assign(c.intent,{lines:[null]})},
+    c=>{Object.assign(c.intent,{lines:Array(1)})},
+    c=>{Object.assign(c.intent.lines,{amount:550})},
+    c=>{Object.assign(c.contract,{siteIds:c.contract.siteIds.join(',')})},
+    c=>{c.contract.siteIds.push(c.contract.siteIds[0])},
+    c=>{c.sites.push(c.sites[0])},
+    c=>{Object.assign(c,{sites:{...c.sites,length:2}})},
+    c=>{Object.assign(c,{allocations:{...c.allocations,length:2}})},
+    c=>{Object.assign(c,{allocations:[c.allocations[0],null]})},
+    c=>{c.allocations.length=1;c.allocations.length=2;c.allocations[0].quantity=500
+      Object.defineProperty(c.allocations,'extra',{value:true})},
+    c=>{Object.assign(c.allocations[0],{quantity:'200'})},
+    c=>{Object.assign(c.allocations[0],{additionalAddress:other})},
+    c=>{Object.assign(c.grants[1],{sites:c.grants[1].sites.join(',')})},
+    c=>{c.grants[1].sites.push(c.grants[1].sites[0])},
+    c=>{Object.assign(c,{grants:[...c.grants,c.grants[2]]})},
+    c=>{Object.assign(c.offer.price!,{tiers:{0:c.offer.price!.tiers[0],length:1}})},
+  ]
+  for(const change of changes){
+    const c=enterpriseSample()
+    change(c)
+    assert.throws(()=>reviewEnterprise(c),/申請|法人|拠点|委任/,change.toString())
+  }
 })
 
 test('拠点別に分納の未着100個を残し、受領後の返品を同じ検収に結びつける',()=>{
@@ -179,15 +265,19 @@ test('通常カートの料金や確認属性の混入、図面の欠落、別�
   }
 })
 
-test('税抜1億円に10%の税を合計で一度だけ適用し、1円の差を決裁しない',()=>{
-  const c=enterpriseSample(),price=c.offer.price!
-  c.contract.budgetJpy=c.contract.creditJpy=120000000
-  for(const amount of [110000000,110000001]){
-    c.contract.amountJpy=amount
-    c.offer={...c.offer,price:{...price,tiers:[{...price.tiers[0],netJpy:100000000,unitJpy:200000,grossJpy:amount}]}}
-    if(amount===110000000)assert.equal(approveEnterprise(c,reviewEnterprise(c),c.approver).amountJpy,amount)
-    else assert.throws(()=>reviewEnterprise(c),/契約価格/)
-  }
+test('税抜1億円の別契約と別価格版に10%の税を一度だけ適用し、1円の差を決裁しない',()=>{
+  const regular=enterpriseSample(),large=enterpriseTaxSample()
+  assert.notEqual(large.contract.id,regular.contract.id)
+  assert.notEqual(large.contract.quoteId,regular.contract.quoteId)
+  assert.notEqual(large.contract.priceRevision,regular.contract.priceRevision)
+  assert.equal(approveEnterprise(large,reviewEnterprise(large),large.approver).amountJpy,110000000)
+  const changed=enterpriseTaxSample()
+  changed.contract.amountJpy++
+  Object.assign(changed.offer.price!.tiers[0],{grossJpy:changed.contract.amountJpy})
+  assert.throws(()=>reviewEnterprise(changed),/契約価格/)
+  assert.throws(()=>reviewEnterprise(regular,large.intent),/申請/)
+  assert.throws(()=>reviewEnterprise(large,regular.intent),/申請/)
+  assert.equal(reviewEnterprise(regular).amountJpy,13200)
 })
 
 test('紙カップの工場梱包と商品表示を同じ版で書き換えても、箱数を増減して承認しない',()=>{
