@@ -31,9 +31,11 @@ for (const width of [360,1280]) {
         await expect(item).toBeChecked()
       }
       await expect(page.getByRole('combobox')).toHaveCount(5)
-      await expect(ready).toBeEnabled()
+      await expect(ready).toBeDisabled()
       for (const score of await page.getByRole('combobox').all())await score.selectOption('4')
+      await expect(ready).toBeDisabled()
       await page.getByLabel('営業への申し送り').fill('価格・日程を確約せず、ご希望を先に伺います。')
+      await expect(ready).toBeEnabled()
       await snap('review',true)
       await ready.press('Enter')
       await expect(page.getByText('審査結果を確認する')).toBeVisible()
@@ -102,3 +104,78 @@ for(const width of [320,1280]){
     })
   })
 }
+
+for(const width of [320,1280]){
+  test('独立審査のキーボード操作。5条件・5評価・理由を個別に入力 '+width,async t=>{
+    await withPreview('growth',width,async(page,snap)=>{
+      const press=(name:string)=>page.getByRole('button',{name,exact:true}).press('Enter')
+      await press('下書きを作成')
+      await press('審査担当の画面へ')
+      await page.locator('.proposal-review').waitFor()
+      const focused=()=>page.evaluate(()=>document.activeElement?.tagName)
+      expect(await focused()).toBe('H2')
+      let keys=0
+      const key=async (value:string)=>{keys++;await page.keyboard.press(value)}
+      const start=performance.now()
+      await key('Tab')
+      await key('Tab')
+      for(let i=0;i<5;i++){
+        expect(await page.evaluate(()=>document.activeElement?.getAttribute('type'))).toBe('checkbox')
+        await key('Space')
+      }
+      for(const digit of ['4','4','3','5','5']){
+        expect(await focused()).toBe('SELECT')
+        await key(digit)
+      }
+      expect(await page.locator('select').evaluateAll(els=>els.map(el=>(el as HTMLSelectElement).value))).toEqual(['4','4','3','5','5'])
+      expect(await focused()).toBe('TEXTAREA')
+      await page.keyboard.insertText('価格・日程は確約せず、ご希望を先に伺います。')
+      await key('Tab')
+      expect(await page.evaluate(()=>document.activeElement?.textContent)).toContain('確認結果を営業に戻す')
+      const submit=performance.now()
+      await key('Enter')
+      await page.getByRole('heading',{name:'審査結果を確認する'}).waitFor()
+      const end=performance.now()
+      expect(keys).toBe(14)
+      t.diagnostic('Chrome自動操作 '+width+'px / '+keys+'キーと定型文1回 / '+Math.round(end-start)+
+        'ms（確定キーから結果見出しまで '+Math.round(end-submit)+'ms）/ 人の判断時間は未測定')
+      await snap('keyboard')
+    })
+  })
+}
+
+test('手動の保留、採点の空欄、確認の取り消しと修正で誤って承認されない',async()=>{
+  await withPreview('growth',390,async(page,snap)=>{
+    const click=(name:string)=>page.getByRole('button',{name,exact:true}).click()
+    const confirm='確認結果を営業に戻す'
+    await click('下書きを作成')
+    await click('審査担当の画面へ')
+    const checks=page.getByRole('checkbox'),scores=page.getByRole('combobox')
+    const note=page.getByLabel('営業への申し送り')
+    await checks.first().click()
+    await expect(checks.first()).toBeFocused()
+    for(const box of (await checks.all()).slice(1))await box.click()
+    await expect(scores).toHaveCount(5)
+    await scores.first().press('9')
+    await expect(scores.first()).toHaveValue('')
+    await scores.first().press('2')
+    await expect(scores.nth(1)).toBeFocused()
+    await page.keyboard.press('Shift+Tab')
+    await page.keyboard.press('3')
+    await expect(scores.first()).toHaveValue('3')
+    await expect(scores.first()).toBeFocused()
+    await note.fill('素材の扱いを再確認します。')
+    await expect(page.getByRole('button',{name:confirm})).toBeDisabled()
+    await expect(page.getByRole('button',{name:'修正を依頼'})).toBeDisabled()
+    for(const item of await scores.all())await item.selectOption('5')
+    await checks.nth(2).uncheck()
+    await expect(scores).toHaveCount(0)
+    await expect(page.getByRole('button',{name:confirm})).toBeDisabled()
+    await checks.nth(2).check()
+    for(const item of await scores.all())await expect(item).toHaveValue('')
+    await snap('reset-scores',true)
+    await checks.nth(2).uncheck()
+    await click('保留する')
+    await expect(page.getByText('提案を保留中')).toBeVisible()
+  })
+})

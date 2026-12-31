@@ -5,11 +5,10 @@ import assert from 'node:assert/strict'
 import { readFile, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { setupArchive, archiveFor } from './fixtures/growth-archive'
+import { setupArchive, archiveFor, currentEvent, currentRecord, isolatedJob, claimDraft, exerciseConnection } from './fixtures/growth-archive'
 import { PGlite } from '@electric-sql/pglite'
 import { SalesFlow, jobFor, type SalesSource, type DraftInput } from '../src/lib/growth/sales'
 import { AgentExercise, type DraftLease, type ExerciseModel } from '../src/lib/growth/engine'
-import type { LeadEvent } from '../src/lib/growth/lead'
 import type { EvidenceState, Evidence } from '../src/lib/leads/evidence'
 import type { GrowthDecision, StaffScope } from '../src/lib/contracts/work'
 import { sales, lead, paperCup } from './fixtures/standard-cup'
@@ -101,26 +100,6 @@ test('isolated #9 consent and #11 queue → retry before work → one draft → 
   } finally { await db.close() }
 })
 
-function isolatedJob(db:PGlite,record:typeof example,model:ExerciseModel<DraftInput>,policy=pilot) {
-  const source:SalesSource={
-    now:Date.now,archive:archiveFor(db),growth:async()=> 'allowed',
-    current:async()=>({record:structuredClone(record),product:structuredClone(paperCup)}),
-    lookup:async r=>(await db.query<{value:DraftLease}>(`select to_jsonb(w) as value from bao_jobs.work w
-      where owner_id=$1 and request_id=$2 and kind=$3`,[r.owner_id,r.request_id,r.kind])).rows[0]?.value??null,
-  }
-  return {flow:new SalesFlow(new AgentExercise(policy),source,model,'marketing'),source}
-}
-
-async function claimDraft(db:PGlite,input:LeadEvent){
-  await db.query("select bao_jobs.enqueue($1,'draft',$2,$3,$4)",[sales.actorId,input.eventId,input.sourceId,input.revision])
-  const result=await db.query<{request_id:string}>('select request_id from bao_jobs.claim()')
-  assert.equal(result.rows[0].request_id,input.eventId)
-}
-
-const currentEvent=()=>({...event,occurredAt:new Date(Date.now()-5000).toISOString()})
-const currentRecord=()=>({...example,evidence:{...example.evidence,acquired_on:'2020-01-01'},
-  guide:{...example.guide,validUntil:new Date(Date.now()+86400000).toISOString()}})
-
 test('marketing | two contenders, durable budget and review, restart, lost acknowledgement, no duplicate calls',async()=>{
   const dir=await mkdtemp(join(tmpdir(),'bao-growth-'))
   let db=new PGlite(join(dir,'isolated'))
@@ -184,12 +163,14 @@ test('marketing | two contenders, durable budget and review, restart, lost ackno
 })
 
 test('a lost reservation response or model result never frees spend or authorizes a queue retry',async()=>{
-  for(const interruption of ['reserved','unknown']){
-    const db=new PGlite()
+  for(const interruption of ['reserved','unknown','overcharge']){
+    const dir=await mkdtemp(join(tmpdir(),'bao-growth-'))
+    let db=new PGlite(join(dir,'isolated'))
     const record=currentRecord(),started=currentEvent()
     let calls=0
     const model:ExerciseModel<DraftInput>={...mockPlanner,async generate(){
       calls++
+      if(interruption==='overcharge')return {units:pilot.unitsPerCall+1,output:{topic:'CREATE'}}
       throw Error('応答不明')
     }}
     try{
@@ -209,11 +190,16 @@ test('a lost reservation response or model result never frees spend or authorize
       }else{
         assert.equal((await db.query<{status:string}>('select status from bao_jobs.work')).rows[0].status,'review')
       }
+      await db.close()
+      db=new PGlite(join(dir,'isolated'))
       await assert.rejects(isolatedJob(db,record,model).flow.prepare(started,sales),/不明|停止/)
       assert.equal(calls,interruption==='reserved'?0:1)
       assert.deepEqual((await db.query('select units,state from test_growth.drafts')).rows,
         [{units:4,state:interruption==='reserved'?'reserved':'hold'}])
-    }finally{await db.close()}
+    }finally{
+      if(!db.closed)await db.close()
+      await rm(dir,{recursive:true,force:true})
+    }
   }
 })
 
@@ -256,5 +242,80 @@ test('changing the configured model or the persisted decision invalidates both l
     await db.exec("update test_growth.drafts set assessment=jsonb_set(assessment,'{checks,rights}','false')")
     await assert.rejects(flow.handoff(sales,started.eventId),/異なる受付/)
     await assert.rejects(isolatedJob(db,record,mockPlanner).flow.prepare(started,sales),/異なる受付/)
+  }finally{await db.close()}
+})
+
+test('再起動後も同意失効、原稿の差し替え、予約済み利用量の減額で配布・追加実行を停止する',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'bao-growth-'))
+  let db=new PGlite(join(dir,'isolated'))
+  const started=currentEvent(),record=currentRecord()
+  let calls=0
+  const model:ExerciseModel<DraftInput>={...mockPlanner,async generate(input,signal){
+    calls++
+    return mockPlanner.generate(input,signal)
+  }}
+  try{
+    await setupArchive(db,pilot)
+    await claimDraft(db,started)
+    const original=isolatedJob(db,record,model)
+    const draft=await original.flow.prepare(started,sales)
+    await original.flow.review(reviewer,started.eventId,accepted)
+    await db.close()
+    db=new PGlite(join(dir,'isolated'))
+    const restart=()=>isolatedJob(db,record,model).flow.prepare(started,sales)
+    assert.deepEqual(await restart(),draft)
+    await assert.rejects(isolatedJob(db,{...record,approvedUse:false},model).flow.prepare(started,sales),/保留/)
+    await assert.rejects(isolatedJob(db,{...record,evidence:{...record.evidence,consent:'denied'}},model)
+      .flow.prepare(started,sales),/保留/)
+    const active=isolatedJob(db,record,model)
+    await active.flow.prepare(started,sales)
+    active.source.growth=async()=> 'stopped'
+    await assert.rejects(active.flow.handoff(sales,started.eventId),/保留/)
+    active.source.growth=async()=> 'allowed'
+    await db.exec("update test_growth.drafts set draft=jsonb_set(draft,'{text}',to_jsonb('差し替え'::text))")
+    await assert.rejects(active.flow.handoff(sales,started.eventId),/原稿または利用量/)
+    await assert.rejects(restart(),/原稿または利用量/)
+    await db.query('update test_growth.drafts set draft=$1',[draft])
+    assert.deepEqual(await restart(),draft)
+    await db.query('update test_growth.drafts set client=$1',[id(2949)])
+    await assert.rejects(restart(),/原稿または利用量/)
+    await db.query('update test_growth.drafts set client=$1',[record.ref.clientId])
+    await db.exec('update test_growth.drafts set units=0')
+    await assert.rejects(restart(),/原稿または利用量/)
+    const other={...started,eventId:id(1987)}
+    await claimDraft(db,other)
+    await assert.rejects(isolatedJob(db,record,model).flow.prepare(other,sales),/原稿または利用量/)
+    assert.equal(calls,1)
+  }finally{
+    if(!db.closed)await db.close()
+    await rm(dir,{recursive:true,force:true})
+  }
+})
+
+test('専用PostgreSQL試験と同じクエリを単一接続でも照合し、再開・審査・未確定の利用枠を検証する',async()=>{
+  const db=new PGlite()
+  const run=async(sql:string)=>{
+    const results=await db.exec(sql)
+    const row=results[0]?.rows[0] as {result?:string}|undefined
+    return row?.result??''
+  }
+  const tx=exerciseConnection(run)
+  const record=currentRecord(),started=currentEvent(),limits={...pilot,maxUnits:5}
+  try{
+    await setupArchive(tx,limits)
+    await claimDraft(tx,started)
+    const worker=isolatedJob(tx,record,mockPlanner,limits)
+    const draft=await worker.flow.prepare(started,sales)
+    const result={...accepted,note:"合成の担当者 'A' が確認"}
+    await worker.flow.review(reviewer,started.eventId,result)
+    const other=isolatedJob(exerciseConnection(run),record,mockPlanner,limits)
+    assert.deepEqual(await other.flow.prepare(started,sales),draft)
+    assert.equal(other.flow.reviews[0].note,result.note)
+    assert.deepEqual(await other.flow.handoff(sales,started.eventId),started.lead)
+    const another={...started,eventId:id(2999)}
+    await claimDraft(tx,another)
+    await assert.rejects(isolatedJob(tx,record,mockPlanner,limits).flow.prepare(another,sales),/上限/)
+    assert.deepEqual((await tx.query('select state,units from test_growth.drafts')).rows,[{state:'received',units:2}])
+    await assert.rejects(tx.query('select $1 as test',['invalid\nvalue']),/固定値/)
   }finally{await db.close()}
 })

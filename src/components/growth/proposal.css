@@ -58,7 +58,11 @@
 .proposal-review fieldset details {border-top:none;color:var(--muted)}
 .proposal-review fieldset summary {color:var(--accent)}
 .proposal-help {font-size:13px;color:var(--muted);margin-bottom:17px}
-.proposal-review textarea {margin-top:5px;display:block;resize:vertical}
+.proposal-keys {font-size:12px;color:var(--muted);line-height:1.6;margin:0 0 6px}
+.proposal-review :is(input,select,textarea) {scroll-margin-block:24px}
+.proposal-review fieldset label:has(input:focus-visible) {background:var(--tint);border-radius:6px}
+@media (hover:none) and (pointer:coarse) {.proposal-keys {display:none}}
+.proposal-review textarea {margin:5px 0 8px;display:block;resize:vertical}
 .proposal-result {margin-top:24px}
 .proposal-result dd {font-weight:600}
 @media (max-width:750px) {

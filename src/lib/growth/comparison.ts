@@ -2,9 +2,9 @@ import type { StaffScope } from '../contracts/work'
 import { canonicalId } from './lead'
 import { requireTool } from './engine'
 import { renderPlan, type DraftInput } from './editorial'
-import { axes, requireReview, type Review } from './review'
+import { axes, conditions, requireReview, type Review } from './review'
 
-type Sample = Readonly<{
+export type ComparisonSample = Readonly<{
   id:string; set:'calibration'|'holdout'; input:DraftInput
   // An offline fixture supplies two mock model responses to the SAME request.
   pair:readonly [unknown,unknown]; swap:boolean
@@ -16,18 +16,19 @@ type Pair = Readonly<{
 
 // No model calls, approval or automatic model selection. The application side
 // keeps the variant mapping private until the last independent judgement.
-export function blindComparison(spec:Pair,examples:readonly Sample[]) {
+export function blindComparison(spec:Pair,examples:readonly ComparisonSample[]) {
   const config=structuredClone(spec)
   if(!canonicalId(config.writerId)||!canonicalId(config.reviewerId)||config.writerId===config.reviewerId||
-      config.models.length!==2 || config.models[0]===config.models[1] ||
+      config.models.length!==2 || config.models[0]?.trim()===config.models[1]?.trim() ||
       [...config.models,config.prompt,config.knowledge,config.evaluation].some(v=>!v?.trim()))
     throw Error('独立した担当者と比較条件を確認してください')
   const seen=new Set<string>(), inputs=new Set<string>()
   const cases=examples.map(row=>{
     const {capacityMl,product,signal,purpose}=row.input
     const key=JSON.stringify([capacityMl,product,signal,purpose])
-    if(!row.id.trim() || seen.has(row.id)||inputs.has(key)||row.pair.length!==2 || typeof row.swap!=='boolean' ||
+    if(!row.id.trim() || row.id!==row.id.trim() || seen.has(row.id)||inputs.has(key)||row.pair.length!==2 || typeof row.swap!=='boolean' ||
         !['calibration','holdout'].includes(row.set) || product!=='cup' ||
+        Object.keys(row.input).some(k=>!['product','capacityMl','signal','purpose'].includes(k)) ||
         !Number.isSafeInteger(capacityMl)||capacityMl<=0 || (!!signal===!!purpose) ||
         (signal!==undefined && !['opening','rebrand','repeat'].includes(signal)) ||
         (purpose!==undefined && !['CREATE','REPLENISH','MANAGE','OPTIMIZE'].includes(purpose)))
@@ -42,6 +43,8 @@ export function blindComparison(spec:Pair,examples:readonly Sample[]) {
       return {model,text,review:null as Review|null}
     })}
   })
+  // Finish calibration before showing any holdout. A failure anywhere in
+  // either set is a model-level hold, even if every other score is maximal.
   if(!cases.some(r=>r.set==='calibration')||!cases.some(r=>r.set==='holdout'))
     throw Error('評価用と未使用の検証例が必要です')
   function authorize(scope:StaffScope){
@@ -72,15 +75,23 @@ export function blindComparison(spec:Pair,examples:readonly Sample[]) {
     report(scope:StaffScope){
       authorize(scope)
       if(pending())throw Error('未審査の原稿があります')
-      return config.models.flatMap((name,model)=>(['calibration','holdout'] as const).map(set=>{
-        const copies=cases.filter(row=>row.set===set).flatMap(r=>r.copies.filter(c=>c.model===model))
-        const rejected=copies.filter(c=>c.text===null || Object.values(c.review!.checks).includes(false)).length
-        const recommended=copies.filter(c=>c.review?.decision==='recommend')
-        const scores=recommended.flatMap(c=>axes.map(([key])=>c.review!.scores[key]!))
-        return {name,set,total:copies.length,violations:rejected,recommended:recommended.length,
-          meanRecommended:scores.length?scores.reduce((a,b)=>a+b,0)/scores.length:null,
-          evaluation:config.evaluation,modelApproved:false as const}
-      }))
+      return config.models.flatMap((name,model)=>{
+        const all=cases.flatMap(r=>r.copies.filter(c=>c.model===model).map(c=>({...c,set:r.set})))
+        const held=all.some(c=>!c.text||c.review?.decision!=='recommend')
+        return (['calibration','holdout'] as const).map(set=>{
+          const copies=all.filter(c=>c.set===set)
+          const rejected=copies.filter(c=>c.text===null || conditions.some(([key])=>!c.review?.checks[key])).length
+          const failedChecks=Object.fromEntries(conditions.map(([key])=>[key,
+            copies.filter(c=>c.review?.checks[key]===false).length]))
+          const recommended=copies.filter(c=>c.review?.decision==='recommend')
+          const scores=recommended.flatMap(c=>axes.map(([key])=>c.review!.scores[key]!))
+          return {name,set,total:copies.length,violations:rejected,recommended:recommended.length,
+            invalidOutput:copies.filter(c=>c.text===null).length,failedChecks,
+            status:held?'hold' as const:'awaiting-review' as const,
+            meanRecommended:!held&&scores.length?scores.reduce((a,b)=>a+b,0)/scores.length:null,
+            prompt:config.prompt,knowledge:config.knowledge,evaluation:config.evaluation,modelApproved:false as const}
+        })
+      })
     },
   }
 }
