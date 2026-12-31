@@ -114,7 +114,11 @@ export default function Overview({onSettlement}:{onSettlement?:()=>void}) {
       const timer=window.setTimeout(()=>{setExample(next);setNext(null)},500)
       return ()=>window.clearTimeout(timer)
     }
-    if(restoreFocus.current){restoreFocus.current=false;action.current?.focus()}
+    if(restoreFocus.current){
+      restoreFocus.current=false
+      const button=action.current
+      if(button && !button.closest('[hidden]') && document.activeElement===document.body)button.focus()
+    }
   },[next])
   const totals=amounts(example)
   const conflict=totals?.conflict
@@ -123,11 +127,11 @@ export default function Overview({onSettlement}:{onSettlement?:()=>void}) {
   const title=next?'明細を照合しています':!totals?'対象の注文がありません':failed?'明細を読み取れません':
     conflict?yen(Math.abs(conflict.notice-conflict.latest))+'の差があります':
     paid?'全額の入金を確認しました':example==='settled'?'前受金が一致しました':'前受金の着金が未確認です'
-  const note=next?'同じ注文の記録を確認しています。':!totals?'注文の見本に戻ると、入金の流れを確認できます。':
-    failed?'金額の判断を保留し、同じ注文を読み直してください。':
+  const note=next?'経理が同じ注文の記録を確認しています。':!totals?'注文の見本に戻ると、入金の流れを確認できます。':
+    failed?'経理が明細を読み直すまで金額は保留です。':
     conflict?'決済会社の通知と取得額が不一致です。再請求せず、経理が確認します。':
     paid?'会計上の売上は、経理が帳簿で確認します。':
-    example==='settled'?'次は全便の検収後に、残額の入金を確認します。':'決済は受付済みです。経理が手数料を引いた額を確認します。'
+    example==='settled'?'全便の検収後、経理が残額の入金を確認。':'決済は受付済みです。経理が手数料を引いた額を確認します。'
   const button=next?'照合中…':!totals?'注文の見本に戻る':failed?'明細を読み直す':
     conflict?'最新の記録で再照合':paid?onSettlement?'前受金の見本を開く':'最初の状態に戻る':
     example==='settled'?'納品後の入金を照合':'銀行明細と照合'
@@ -194,7 +198,7 @@ export default function Overview({onSettlement}:{onSettlement?:()=>void}) {
         <details key={example}>
           <summary>照合の根拠</summary>
           <p>注文額は税別{yen(invoice.subtotal_jpy)}と税{yen(invoice.tax_jpy)}の合計です。決済手数料はBAOが負担します。</p>
-          <p>{failed?'明細がないため、着金額や残額は確認できません。':
+          <p>{failed?'明細を読み取れないため、着金額や残額は確認できません。':
             conflict?'決済会社が通知した振込額と、再取得した振込額が違うため、着金額を保留しています。':
             paid?'全便の検収後に受け取った残額を含みます。入金の合計から決済手数料を引いた額が銀行着金です。':
             '前受金から手数料を引いた額を、銀行明細と照合します。納品後の支払分は含みません。'}</p>

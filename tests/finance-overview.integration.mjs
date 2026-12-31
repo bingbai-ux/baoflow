@@ -59,12 +59,22 @@ for(const width of [320,1280])test('経営の入金確認 '+width+'px',async()=>
     const select=page.getByRole('combobox',{name:'表示例'})
     const action=page.getByRole('button')
     const status=page.getByRole('heading',{level:2})
+    const guidance=page.locator('.fo-decision p')
     const summary=page.locator('summary')
     const values=()=>page.locator('dl dd').allTextContents()
     const snapshot=async name=>{
       assert.equal(await action.count(),1)
       assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1))
       assert.ok(await action.evaluate(btn=>btn.getBoundingClientRect().bottom<=innerHeight))
+      const text=page.locator('.fo-decision :is(h2,p,button),.fo-ledger dd,.fo-compare dd')
+      assert.deepEqual(await text.evaluateAll(nodes=>nodes.filter(el=>
+        el.scrollWidth>el.clientWidth+1 || el.scrollHeight>el.clientHeight+1).map(el=>el.innerText)),[])
+      assert.match(await page.locator('.fo-note').innerText(),/操作見本.*保存や取引、帳簿への登録は行いません/)
+      if(name!=='empty'){
+        const sales=page.getByText('会計上の売上',{exact:true}).locator('..').locator('dd')
+        assert.equal(await sales.innerText(),'帳簿未確認')
+        assert.doesNotMatch(await guidance.innerText(),/権限確認済み|承認済み|帳簿登録済み/)
+      }
       const dir=process.env.BAO_PREVIEW_OUTPUT
       if(dir){
         await mkdir(dir,{recursive:true})
@@ -78,6 +88,8 @@ for(const width of [320,1280])test('経営の入金確認 '+width+'px',async()=>
       assert.ok(await action.isDisabled())
       assert.ok(await select.isDisabled())
       assert.equal(await status.innerText(),'明細を照合しています')
+      assert.equal(await guidance.innerText(),'経理が同じ注文の記録を確認しています。')
+      if(label==='銀行明細と照合')await snapshot('waiting')
       await page.keyboard.press('Enter')
       await page.clock.fastForward(550)
       await page.getByRole('button',{disabled:false}).waitFor()
@@ -97,6 +109,7 @@ for(const width of [320,1280])test('経営の入金確認 '+width+'px',async()=>
     assert.equal(await summary.evaluate(el=>el.parentElement.open),false)
     await snapshot('hold')
     await advance('最新の記録で再照合')
+    assert.equal(await guidance.innerText(),'全便の検収後、経理が残額の入金を確認。')
     assert.deepEqual(await values(),['1,352円','1,352円','0円',...contract,'42円','1,393円','帳簿未確認'])
     await snapshot('advance')
     await advance('納品後の入金を照合')
@@ -111,10 +124,39 @@ for(const width of [320,1280])test('経営の入金確認 '+width+'px',async()=>
     assert.equal(await select.inputValue(),'pending')
     await select.selectOption('error')
     assert.match(await page.getByRole('alert').innerText(),/読み取れません/)
+    assert.equal(await guidance.innerText(),'経理が明細を読み直すまで金額は保留です。')
     assert.deepEqual(await values(),['未確認','未確認','未照合',...contract,...unknown])
     await snapshot('error')
+    await summary.press('Enter')
+    assert.match(await page.locator('details').innerText(),/明細を読み取れないため/)
     await advance('明細を読み直す')
     assert.equal(await select.inputValue(),'pending')
+    assert.deepEqual(await values(),['1,352円','未確認','未照合',...contract,'42円','未照合','帳簿未確認'])
+
+    // The shared preview keeps inactive screens mounted under a hidden parent.
+    await action.press('Enter')
+    assert.ok(await action.isDisabled())
+    await action.evaluate(button=>{
+      document.getElementById('root').hidden=true
+      const other=document.createElement('div')
+      other.id='other-screen'
+      other.tabIndex=-1
+      document.body.append(other)
+      other.focus()
+      // Hidden elements normally ignore focus(). Detect the attempted call too.
+      button.focus=()=>{button.dataset.focusRequested='true'}
+    })
+    await page.clock.fastForward(550)
+    await page.locator('#root button:enabled').waitFor({state:'attached'})
+    assert.equal(await page.evaluate(()=>document.activeElement.id),'other-screen')
+    assert.equal(await page.locator('#root button').getAttribute('data-focus-requested'),null)
+    await page.evaluate(()=>{
+      delete document.querySelector('#root button').focus
+      document.getElementById('root').hidden=false
+      document.getElementById('other-screen').remove()
+    })
+    assert.equal(await select.inputValue(),'mismatch')
+    assert.equal(await action.innerText(),'最新の記録で再照合')
     await select.selectOption('balance')
     assert.deepEqual(await values(),final)
     await page.getByRole('button',{name:'前受金の見本を開く'}).click()
