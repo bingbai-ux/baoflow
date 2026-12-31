@@ -25,7 +25,7 @@ function initial(dealId=caseId){
   assert.notEqual(master,source.pricing.master)
   assert.deepEqual(master,source.pricing.master)
   const current={master,nowMs:now,reply:{...reply,deal_id:dealId},selected:{...selected,dealId},source}
-  current.selected.review=factory.captureFactoryTerms(randomUUID(),source,master,current.selected,current.reply)
+  current.selected.review=factory.captureFactoryTerms(source,master,current.selected,current.reply,now)
   return current
 }
 async function displayed(current){
@@ -50,11 +50,13 @@ function recipient(db,shop,readLive,afterRead=()=>{}) {
   return caseReceiver(db,{catalog:()=>[shop],factoryNow:()=>readLive().nowMs,
     // Synchronous stand-in for a version read under the same lock. The
     // comparison stays here. A buyer never receives private factory terms.
-    factoryVersion(id,assigned) {
+    factoryVersions(ids,assigned) {
+      if(ids.length!==1)return null
+      const [id]=ids
       const {master,source,selected,reply}=readLive()
       if(!master||!selected.review||selected.review.id!==id||assigned.dealId!==selected.dealId||
         assigned.scope.actorId!==source.buyer.actorId||assigned.scope.clientId!==selected.clientId)return null
-      return JSON.stringify([master,source,reply,selected])
+      return new Map([[id,JSON.stringify([master,source,reply,selected])]])
     },
     async readFactoryOffer(id,assigned){
       const result=await factory.readAssignedCup(id,assigned,readLive())
@@ -167,5 +169,38 @@ test('factory evidence is reread before the transaction commits, even when the r
   const again=recipient(db,shop,()=>prior,()=>{if(++reads===1)prior.master=null})
   assert.equal((await again.accept(intent,confirmation)).state,'quote')
   assert.deepEqual(await again.status(intent.requestId),receipt)
+  assert.equal(await count(db),1)
+})
+
+test('correcting a 20-piece answer requires a fresh decision and renders the old confirmed selection unusable',async t=>{
+  const db=new PGlite()
+  t.after(()=>db.close())
+  await prepareCase(db)
+  const live=initial()
+  const original=await displayed(live)
+  const {source,selected,reply,master,nowMs}=live
+  const receiver=recipient(db,original.shop,()=>live)
+  const stale=selected.review
+  const correction=randomUUID()
+  reply.factory_response.line.pcs_per_carton=20
+  selected.review=null
+  assert.throws(()=>factory.captureFactoryTerms(source,master,selected,reply,nowMs),/工場/)
+  // Fixing a field is not approval. Copying the old terms under a different
+  // number cannot produce an approved offer either.
+  reply.factory_response.line.pcs_per_carton=100
+  for(const unapproved of [null,{...stale,id:correction}]){
+    selected.review=unapproved
+    assert.equal((await factory.linkedCupOffer(source,master,buyer,selected,reply,nowMs)).state,'quote')
+    assert.equal((await receiver.accept(original.intent,original.confirmation)).state,'quote')
+    assert.equal(await count(db),0)
+  }
+  selected.review=factory.captureFactoryTerms(source,master,selected,reply,nowMs)
+  const current=await displayed(live)
+  assert.notEqual(current.confirmation.fingerprint,original.confirmation.fingerprint)
+  assert.equal((await receiver.accept(original.intent,original.confirmation)).state,'quote')
+  const updated=recipient(db,current.shop,()=>live)
+  const receipt=await updated.accept(current.intent,current.confirmation)
+  assert.equal(receipt.state,'review')
+  assert.deepEqual(await updated.accept(current.intent,current.confirmation),receipt)
   assert.equal(await count(db),1)
 })

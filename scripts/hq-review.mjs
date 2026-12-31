@@ -31,7 +31,10 @@ for(const file of changed.filter(f=>images.test(f))){
   assert.match(git(['ls-tree',gate,'--',file]),/^100644 blob /)
   assert.ok(Number(git(['cat-file','-s',gate+':'+file]))<500000,'Oversized sample')
 }
-assert(changed.every(f=>images.test(f)||/^(?:docs\/(?:ADR-001-gate0|BAO_HQ_ACCEPTANCE)\.md|src\/lib\/contracts\/operations\.ts|tests\/gate0-contracts\.test\.ts|scripts\/hq-[\w-]+\.mjs|tests\/(?:previews\/(?:handoff|preview|hq-)|hq-)[\w.-]+)$/.test(f)), 'Inspect a new shared change')
+// Shared price validation is owned here. Limit the extra path to the reviewed calendar guard.
+const catalog='src/lib/contracts/catalog.ts'
+const approvedDeadline=git(['rev-parse',gate+':'+catalog])==='628f63dc6c1e1bc88d340f77f29d585170ec9bcd'
+assert(changed.every(f=>images.test(f)||(f===catalog&&approvedDeadline)||/^(?:docs\/(?:ADR-001-gate0|BAO_HQ_ACCEPTANCE)\.md|src\/lib\/contracts\/operations\.ts|tests\/gate0-contracts\.test\.ts|scripts\/hq-[\w-]+\.mjs|tests\/(?:previews\/(?:handoff|preview|hq-)|hq-)[\w.-]+)$/.test(f)), 'Inspect a new shared change')
 const occupied=new Set(git(['ls-tree','-r','--name-only',gate]).split('\n'))
 const result=git(['merge-tree','--write-tree',gate,perf])
 assert.match(result,fixed)

@@ -26,11 +26,14 @@ test('a missing, expired, mismatched or ambiguous price is a quotation only',()=
   for(const update of [
     {clientId:'other'},{priceRevision:''},{priceRevision:'new'},{specRevision:'prior'},{packingRevision:'prior'},
     {sku:'other'},{expiresAt:exerciseNow},{expiresAt:'invalid'},{expiresAt:'2027-01-31'},
+    {expiresAt:'2027-02-30T14:00:00Z'},{expiresAt:'2027-02-29T09:00:00+09:00'},
+    {expiresAt:'2027-01-30T24:00:00Z'},{expiresAt:'2027-01-30 09:00:00Z'},
     {tiers:[first,first]}, {tiers:[first,{...first,quantity:40}]},
     {tiers:[{...first,grossJpy:null}]},{tiers:[{...first,grossJpy:254}]},
     {tiers:[{...first,unit:null}]},{tiers:[{...first,specRevision:'previous'}]},
     {tiers:[{...first,unitJpy:Infinity}]},{tiers:[{...first,netJpy:NaN}]},
   ])assert.equal(inspect({...cupOffer,price:{...priceBook,...update}}).state,'quote')
+  assert.equal(inspect({...cupOffer,price:{...priceBook,expiresAt:'2028-02-29T00:30:00+09:00'}}).state,'review')
   assert.equal(reviewTier(cupOffer,buyer.clientId,100,now,'approved').state,'quote')
   assert.equal(inspect({...cupOffer,price:null}).state,'quote')
 })

@@ -59,6 +59,16 @@ export function fitsProduct(product: Product, packing: Packing) {
     [packing.outerMm?.length, packing.outerMm?.width, packing.outerMm?.height, packing.grossGrams].every(positiveAmount)
 }
 
+// Date.parse normalizes February 30 and 24:00. A buyer must not be
+// offered a later deadline than the supplier or sales record actually set.
+function priceDeadline(value:string) {
+  if (typeof value!=='string' || !/^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)$/.test(value))
+    return NaN
+  const day=value.slice(0,10)
+  const ms=Date.parse(day)
+  return Number.isFinite(ms) && new Date(ms).toISOString().slice(0,10)===day ? Date.parse(value) : NaN
+}
+
 // This gate is for comparison / review only. A client must never submit a basis or a price
 // as authority to purchase. A real order requires a fresh read and an agreed snapshot.
 export function reviewTier(offer: CatalogOffer, clientId: string, quantity: number, nowMs: number,
@@ -75,9 +85,9 @@ export function reviewTier(offer: CatalogOffer, clientId: string, quantity: numb
   const expected = mode === 'exercise' ? 'synthetic' : 'approved'
   if (!['exercise','approved'].includes(mode) || [product,packing,price].some(v =>
     v.basis?.kind !== expected || !v.basis.reference?.trim())) return quote('仕様・梱包・価格の根拠を確認してください')
-  const until = Date.parse(price.expiresAt)
-  if (!Number.isFinite(nowMs) || !Number.isFinite(until) || until <= nowMs ||
-      !/(?:Z|[+-]\d\d:\d\d)$/.test(price.expiresAt)) return quote('有効な価格を再確認してください')
+  const until = priceDeadline(price.expiresAt)
+  if (!Number.isFinite(nowMs) || !Number.isFinite(until) || until <= nowMs)
+    return quote('有効な価格を再確認してください')
   const rows = price.tiers.filter(t => t.quantity === quantity)
   const row = rows[0]
   if (rows.length !== 1 || row.unit !== product.unit || row.specRevision !== product.specRevision ||
