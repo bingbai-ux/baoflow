@@ -1,10 +1,11 @@
 import { useLayoutEffect, useRef, useState, type ComponentType } from 'react'
-import type { DesignRef } from '../../src/lib/contracts/catalog'
+import type { DesignRef, ProductKey } from '../../src/lib/contracts/catalog'
+import type { ClientScope } from '../../src/lib/contracts/work'
 import type { CheckoutIntent } from '../../src/lib/contracts/operations'
 import { DesignGuide,Navigation,type Route,type ReceiptExample } from './hq-navigation'
 import Cases from './hq-cases'
 import Portal from './hq-portal'
-import { buyer } from '../fixtures/standard-cup'
+import { buyer, cupOffer } from '../fixtures/standard-cup'
 
 type Selection = { design: DesignRef | null; ink: string; edition: number | null
   position?: Readonly<{widthMm:number;heightMm:number;downMm:number}> }
@@ -14,8 +15,10 @@ type Screens<Usage,Directory> = {
   makeUsage:()=>{usageFor:Directory;readUsage:()=>Usage|null}
   Materials: ComponentType<{back:()=>void}>
   Product: ComponentType<{onStandard:()=>void;onContinue: (design: DesignRef|null, info: Omit<Selection,'design'>) => void}>
-  Commerce: ComponentType<{design?:DesignRef|null; onReview?:(intent:CheckoutIntent)=>void
-    usageFor?:Directory;onUsage?:(value:Usage|null)=>void}>
+  Commerce: ComponentType<
+    | {mode:'quote'; viewer:ClientScope; product:ProductKey; design:DesignRef|null}
+    | {mode:'approved'; viewer:ClientScope; design?:never; product?:never; visible:boolean; onReview:(intent:CheckoutIntent)=>void
+      usageFor:Directory; onUsage:(value:Usage|null)=>void}>
   ReceiptCheck: ReceiptExample
   Finance: ComponentType<{usage?:Usage|null;readUsage?:()=>Usage|null;view?:'stock'|'settlement';onShop?:()=>void}>
   Overview: ComponentType<{onSettlement?:()=>void}>
@@ -64,11 +67,11 @@ export default function Handoff<Usage,Directory>({Product, Materials, Commerce, 
             ・{selection.position.downMm===0?'中央':
               '中央から'+(selection.position.downMm<0?'上':'下')+Math.abs(selection.position.downMm).toFixed(1)+' mm'}（仮）</span>}
           <button type="button" onClick={()=>move('product')}>デザインに戻る</button></div>
-        <Commerce design={selection.design} onReview={()=>{throw Error('未審査の画像は見積のみ')}}/>
+        <Commerce mode="quote" viewer={buyer} product={cupOffer.product} design={selection.design}/>
       </>}
       {opened.has('commerce') && <div hidden={page!=='commerce'}>
         <div className="exercise-title"><b>審査済みの見本</b>　選択した画像は使いません。</div>
-        <Commerce onReview={checkIntent} usageFor={usageFor} onUsage={setUsage}/>
+        <Commerce mode="approved" viewer={buyer} visible={page==='commerce'} onReview={checkIntent} usageFor={usageFor} onUsage={setUsage}/>
       </div>}
       {opened.has('finance') && <div hidden={page!=='finance'}>
         <div className="exercise-title"><b>承認済みの別注文 · 100個</b>　カートとは連動しません。</div>

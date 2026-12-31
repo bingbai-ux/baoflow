@@ -276,3 +276,59 @@ for(const width of [320,1280])test('select D2, type a priced or unpriced quantit
   await cart('注文内容の確認')
   await close()
 })
+
+// The combined page keeps an invisible cart mounted. Pause only the local
+// IndexedDB completion callback, not navigation or React updates.
+test('leaving the saved cart for a quote invalidates the original confirmation', async t=>{
+  const open=await offlineReview(t)
+  for(const width of [390,1280]){
+    const {page,url,phone,close}=await open(width)
+    const button=name=>page.getByRole('button',{name,exact:typeof name==='string'})
+    const click=name=>phone?button(name).tap():button(name).click()
+    const visit=async name=>{await click('画面一覧');await click(name)}
+    const heading=name=>page.getByRole('heading',{name,exact:true}).waitFor()
+    await page.goto(url)
+    await click(approved)
+    await page.getByRole('combobox',{name:'商品・デザイン'}).selectOption('1')
+    await click(/^100個/)
+    await click('カートに入れる')
+    await click('注文内容を確認')
+    await heading('注文内容の確認')
+    await page.evaluate(()=>{
+      const put=IDBObjectStore.prototype.put
+      const results=window.reservations=[]
+      IDBObjectStore.prototype.put=function(value,key){
+        const tx=this.transaction
+        const save=[!!value.pending,value.accepted.length,value.lines.length]
+        if(value.pending && !results.length){
+          const finish=tx.oncomplete
+          tx.oncomplete=event=>{
+            results.push(save)
+            window.resumeReview=()=>finish.call(tx,event)
+          }
+        }else tx.addEventListener('complete',()=>results.push(save))
+        return put.call(this,value,key)
+      }
+    })
+    await click('確認を完了')
+    await page.waitForFunction(()=>typeof window.resumeReview==='function')
+    await visit('商品・入稿')
+    await click('画像なしで見積へ')
+    await click(/^100個/)
+    await click('見積条件を確認')
+    await heading('見積依頼の下書き')
+    assert.equal(await button('確認を完了').count(),0)
+    // Complete the write both while hidden and after returning.
+    if(!phone)await visit('購入')
+    await page.evaluate(()=>window.resumeReview())
+    await page.waitForFunction(()=>window.reservations.length>=2)
+    assert.deepEqual(await page.evaluate(()=>window.reservations),[[true,0,1],[false,0,1]])
+    if(phone)await visit('購入')
+    await heading('注文内容の確認')
+    assert.match(await page.locator('.co-item:visible').innerText(),/デザイン D2/)
+    await click('確認を完了')
+    await heading('注文内容を確認しました')
+    assert.deepEqual(await page.evaluate(()=>window.reservations.slice(2)),[[true,0,1],[false,1,0]])
+    await close()
+  }
+})

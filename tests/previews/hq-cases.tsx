@@ -3,7 +3,8 @@ import { ArrowRight, ChevronDown, Clock3, Coffee, Package, TriangleAlert } from 
 import { ProcessBar } from '../../src/components/process/process-bar'
 import { WorkDialog } from '../../src/components/ui/work-dialog'
 import { PROCESS_STAGES, stageLabel } from '../../src/lib/process/stages'
-import { carton, paperCup } from '../fixtures/standard-cup'
+import { carton, exerciseNow, factoryPacking, order100, paperCup, priceBook, sales } from '../fixtures/standard-cup'
+import { caseGuidance, type CaseReading } from './hq-case-guidance'
 
 // Display exercise only. The factory's reply is deliberately different from
 // the catalogue carton. Never change that fixture or turn this into an order.
@@ -15,19 +16,34 @@ const drawing = paperCup.specification.drawing?.version
 if (drawing !== 'D1' || paperCup.basis.kind !== 'synthetic' || requested !== 100)
   throw Error('紙カップの図面と希望の入数を確認してください')
 
-const examples = {
-  mismatch: { label:'入数の違い', owner:'営業担当', title:'箱の入数が違います',
-    help:'工場に1箱で納品できるか確認します。', action:'再確認の内容を見る' },
-  waiting: { label:'再回答待ち', owner:'工場', title:'工場の再回答待ちです',
-    help:'工場が1箱に入る個数と到着日を確認中です。前回の回答を表示しています。', action:'再回答の例を見る' },
-  revised: { label:'再回答あり', owner:'営業担当', title:'第2版でも入数が違います',
-    help:'工場は20個入のみ対応可能です。5箱で受け取れるか、顧客への確認が必要です。', action:'回答の変更点を見る' },
-  empty: { label:'回答なし', owner:'工場', title:'工場の回答はまだありません',
-    help:'工場が入数と納期を回答すると、顧客の希望と比較できます。', action:'最初の回答例を見る' },
-  failed: { label:'読込失敗', owner:'営業担当', title:'工場の回答を読み込めません',
-    help:'最新の入数と納期は未確認です。図面 D1 の回答をもう一度読み込んでください。', action:'もう一度読み込む' },
-} as const
+const examples = {mismatch:'入数の違い',waiting:'再回答待ち',revised:'再回答あり',empty:'回答なし',failed:'読込失敗'} as const
 type Example = keyof typeof examples
+
+// Only the five reviewed views are fixtures. Other work from an actual case
+// must never turn into one of the sample dialogs.
+function exampleCheck(example:Example) {
+  const waiting=example==='waiting'||example==='empty'
+  const edition=example==='empty'?null:example==='revised'?2:1
+  const request={
+    rfqId:'example',invitationId:'cup-factory',edition:example==='waiting'||example==='revised'?2:1,
+    dealId:order100.dealId,factoryId:factoryPacking.factoryId,variantId:'sample-cup-d1',
+    specRevision:paperCup.specRevision,quoteId:priceBook.tiers[0].quoteId,quantity,unitsPerCarton:requested,
+  }
+  const reading:CaseReading|null=example==='failed'?null:{
+    dealId:request.dealId,actorId:sales.actorId,asOf:Date.parse(exerciseNow),financialHold:false,
+    summary:{desiredOn:'2027-02-19',firstForecastOn:null,originalOn:null,agreedOn:null,
+      etaOn:edition?'2027-02-22':null,etaFrom:null,actualOn:null,proposedOn:null,
+      updatedAt:exerciseNow,nextUpdateAt:null,risk:false,openCount:0,next:null,
+      planCount:0,receivedCount:0,partial:false},
+    request,reply:edition?{...request,unitsPerCarton:supplied,edition,fixedPacking:edition===2}:null,
+    invitation:{id:request.invitationId,rfq_id:request.rfqId,factory_id:request.factoryId,edition:request.edition,
+      invitation_sent_at:exerciseNow,responded_at:waiting?null:exerciseNow,rfq_email_receipts:{status:'accepted'}},
+  }
+  const item=caseGuidance(sales,request.dealId,reading)
+  if (item.kind!==(example==='failed'?'reload':example))
+    throw Error('表示例と案件の確認結果が異なります。担当と回答を確認してください。')
+  return item
+}
 
 // Selecting a stage changes only what is being read. Never move the case.
 const notes:Record<number,string> = {
@@ -69,9 +85,9 @@ export default function Cases() {
     }
   })
   const viewing = stage !== current
-  const reply = example !== 'empty' && example !== 'failed'
-  const revised = example === 'revised'
-  const item = examples[example]
+  const item = exampleCheck(example)
+  const reply = item.kind==='mismatch' || item.kind==='revised' || item.kind==='waiting'
+  const revised = item.kind==='revised'
 
   function show(next:Example, selected = current, focus = true) {
     openDialog(false)
@@ -84,10 +100,10 @@ export default function Cases() {
 
   function proceed() {
     if (viewing) show(example)
-    else if (example === 'waiting') show('revised')
-    else if (example === 'failed') show(retry.current)
-    else if (example === 'empty') show('mismatch')
-    else openDialog(true)
+    else if (item.kind==='waiting') show('revised')
+    else if (item.kind==='reload') show(retry.current)
+    else if (item.kind==='empty') show('mismatch')
+    else if (item.kind==='mismatch'||item.kind==='revised') openDialog(true)
   }
 
   return <section className="hq-case" aria-label="案件の進行">
@@ -144,7 +160,7 @@ export default function Cases() {
     <footer className="hq-case-demo">
       <span>デモ用 · 送信・保存なし</span>
       <label>表示例 <select value={example} onChange={e=>show(e.target.value as Example,current,false)}>
-        {Object.entries(examples).map(([id,{label}])=><option key={id} value={id}>{label}</option>)}
+        {Object.entries(examples).map(([id,label])=><option key={id} value={id}>{label}</option>)}
       </select></label>
     </footer>
     {dialog && <WorkDialog title={revised?'工場回答の変更点':'工場への再確認'} close={()=>openDialog(false)}>

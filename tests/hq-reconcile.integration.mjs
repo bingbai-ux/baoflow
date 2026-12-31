@@ -8,6 +8,9 @@ import {checkDocker,docker,testEnv} from '../scripts/local-supabase-stack.mjs'
 import {requireAgreement} from '../src/lib/contracts/operations.ts'
 import {tierFromOption} from '../src/lib/contracts/catalog.ts'
 import {linkedCupOffer} from '../src/lib/product/factory-reply.ts'
+import {loadHandoffSummaries} from '../src/lib/handoffs/load.ts'
+import {workspaceAgenda} from '../src/lib/handoffs/workspace.ts'
+import {caseGuidance} from './previews/hq-case-guidance.ts'
 import {sampleD1} from '../src/lib/product/catalog.ts'
 import {proofState} from '../src/lib/process/artwork.ts'
 import {selectLine} from '../src/lib/commerce/checkout.ts'
@@ -49,6 +52,8 @@ function read() {
       set local role authenticated;
       select jsonb_build_object(
         'clientId',d.client_id,'dealId',d.id,'contactId',d.contact_id,'leadId',l.id,'version',l.version,
+        'staff',auth.uid(),'assigned',l.owner_id,'asOf',transaction_timestamp(),
+        'summaries',public.phase1_handoff_summaries(array[d.id]),
         'agreementId',a.id,'seq',a.seq,'status',a.status,'wonOn',(a.agreed_at at time zone 'Asia/Tokyo')::date,
         'offerId',o.id,'round',o.round,'created',a.created_at,'expires',a.expires_at,
         'link',jsonb_build_object('lead_id',c.lead_id,'lead_version',l.version,'client_id',l.client_id,'deal_id',c.deal_id,
@@ -147,6 +152,25 @@ async function reconcile() {
     '20-unit supplier carton cannot use a 100-unit customer carton')
   const choice=selectLine({scope:buyer,offer:linked.offer,nowMs:time},100,null)
   requireFact(choice.state==='quote','do not create a repeat order')
+  // Same read-only transaction and session. Use the existing staff projection,
+  // never an inferred task from the checkout screen or from the agreed status.
+  requireFact(row.staff && row.staff===row.assigned,'logged-in lead owner')
+  const {rows,error}=await loadHandoffSummaries({rpc(name,args) {
+    requireFact(name==='phase1_handoff_summaries' && args.p_deal_ids.join(',')===dealId,'assigned case only')
+    return {data:row.summaries,error:null}
+  }},[dealId])
+  const summary=rows[dealId],asOf=Date.parse(row.asOf)
+  requireFact(!error && !!summary && Number.isFinite(asOf),'verified staff handoff')
+  const check=caseGuidance({actorId:row.staff,role:'sales'},dealId,{
+    actorId:row.assigned,dealId,asOf,summary,financialHold:review.holds.length>0,
+    // The adopted carton was checked separately above. There is no verified
+    // invitation history here. Do not fabricate an edition for the guidance.
+    request:null,reply:null,invitation:null,
+  })
+  const agenda=workspaceAgenda(summary,asOf,true,false)
+  requireFact(check.kind===(agenda.focus||agenda.primary?'handoff':'finance') &&
+    check.owner && check.help && check.action && !('approve' in check),'one staff check without approval')
+  console.log('PASS HQ case guidance / one read-only check from staff records:',check.kind)
   console.log('PASS HQ authenticated fixture / 1 order, invoice 2533 + 254, 1394 + 1393 confirmed by sales, 2 proofs.')
   console.log('HOLD supplier packing 20 vs 100, finance reviewer, accounting and referral evidence. No manufactured approvals.')
 }
