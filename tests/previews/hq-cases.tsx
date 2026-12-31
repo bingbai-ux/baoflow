@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import { ArrowRight, ChevronDown, Clock3, Coffee, Package, TriangleAlert } from 'lucide-react'
 import { ProcessBar } from '../../src/components/process/process-bar'
 import { WorkDialog } from '../../src/components/ui/work-dialog'
@@ -61,6 +61,13 @@ export default function Cases() {
   const [expanded, expand] = useState(false)
   const [dialog, openDialog] = useState(false)
   const heading = useRef<HTMLHeadingElement>(null)
+  const focusTitle = useRef(false)
+  useLayoutEffect(() => {
+    if (focusTitle.current) {
+      focusTitle.current = false
+      heading.current?.focus()
+    }
+  })
   const viewing = stage !== current
   const reply = example !== 'empty' && example !== 'failed'
   const revised = example === 'revised'
@@ -72,7 +79,7 @@ export default function Cases() {
     setStage(selected)
     if (next === 'failed' && example !== 'failed') retry.current = example
     setExample(next)
-    if (focus) requestAnimationFrame(()=>heading.current?.focus())
+    focusTitle.current = focus
   }
 
   function proceed() {

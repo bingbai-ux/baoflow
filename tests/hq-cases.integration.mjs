@@ -99,7 +99,19 @@ for (const width of [1280,320]) test(`案件進行 ${width}px　数量・版・�
     await expect(action).toBeFocused()
     await expect(examples).toHaveValue('mismatch')
     await action.click()
-    await dialog.getByRole('button',{name:'回答待ちを試す'}).click()
+    // Pressing the next control immediately must not lose focus to a
+    // callback left over from the previous dialog on the next paint.
+    const nextControl=await dialog.getByRole('button',{name:'回答待ちを試す'}).evaluate(async button=>{
+      button.click()
+      await Promise.resolve()
+      const title=document.querySelector('.hq-case-body h2')
+      const titleFocused=document.activeElement===title
+      const action=document.querySelector('.hq-case-body .work-primary')
+      action.focus()
+      await new Promise(requestAnimationFrame)
+      return [title.textContent,titleFocused,document.activeElement===action]
+    })
+    assert.deepEqual(nextControl,['工場の再回答待ちです',true,true])
     await expect(title).toHaveText('工場の再回答待ちです')
     await expect(comparison).toContainText('工場回答 第1版')
     await check('waiting')
