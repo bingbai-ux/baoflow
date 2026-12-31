@@ -16,12 +16,14 @@ import {proofState} from '../src/lib/process/artwork.ts'
 import {selectLine} from '../src/lib/commerce/checkout.ts'
 import {mockSources,reconcileCollections} from '../src/lib/finance/collections.ts'
 import {projectOutcome} from '../src/lib/growth/outcome.ts'
+import {canonicalId} from '../src/lib/growth/lead.ts'
+import {readCrmFields} from './fixtures/growth-crm-fields.ts'
 import {order100,carton,paperCup,priceBook} from './fixtures/standard-cup.ts'
 
 function requireFact(condition,step) {
   if(!condition)throw Error('HQ reconcile: '+step)
 }
-function read() {
+function read(crm) {
   const env=process.env, project=env.BAO_TEST_PROJECT
   requireFact(process.argv.length===2&&env.BAO_TEST_STACK==='isolated'&&testEnv.DOCKER_CONTEXT==='colima-bao-phase1'&&
     /^bao-check-[a-f0-9]{12}$/.test(project)&&env.BAO_TEST_BUILT==='1'&&env.BAO_TEST_REVIEW==='fixture'&&
@@ -50,7 +52,16 @@ function read() {
         perform set_config('request.jwt.claims',jsonb_build_object('sub',employee,'role','authenticated')::text,true);
       end $$;
       set local role authenticated;
+      ${crm ? `
+        prepare crm as select coalesce(json_agg(r),'[]') from (${crm.sql}) r;
+        ${crm.values.map((v,i)=>'\\set arg'+i+' '+v).join('\n')}
+        execute crm(${crm.values.map((_,i)=>":'arg"+i+"'").join(',')});` : `
       select jsonb_build_object(
+        'opening',e.request_id,'intakeOn',(e.created_at at time zone 'Asia/Tokyo')::date,
+        'evidenceRevision',public.phase1_lead_evidence(l.id,l.client_id,null,null)->'revision',
+        'contactPresent',exists(select 1 from public.client_contacts cc
+          where cc.id=d.contact_id and cc.client_id=l.client_id and nullif(btrim(cc.email),'') is not null),
+        'activeLead',l.lost_reason is null,
         'clientId',d.client_id,'dealId',d.id,'contactId',d.contact_id,'leadId',l.id,'version',l.version,
         'staff',auth.uid(),'assigned',l.owner_id,'asOf',transaction_timestamp(),
         'summaries',public.phase1_handoff_summaries(array[d.id]),
@@ -80,6 +91,7 @@ function read() {
           'factory_response',jsonb_build_object('line',q.factory_response->'line')))
       from public.sales_lead_cases c
       join public.sales_leads l on l.id=c.lead_id
+      join public.sales_lead_events e on e.lead_id=l.id and e.action='open' and e.version=1
       join public.deals d on d.id=c.deal_id and d.client_id=l.client_id
       join public.order_agreements a on a.deal_id=d.id and a.status='agreed'
       join public.price_offers o on o.deal_id=d.id and o.status='approved'
@@ -91,14 +103,46 @@ function read() {
       join public.deal_quotes q on q.id=f.source_quote_id and q.deal_id=d.id
         and q.id::text=a.snapshot#>>'{lines,0,quote_id}' and o.choices?q.id::text
       join public.deal_product_variants v on v.id=q.variant_id and v.spec_revision=q.spec_revision
-      where d.deal_name='コーヒースタンド 紙カップ';
+      where d.deal_name='コーヒースタンド 紙カップ';`}
       rollback;`,
   })
   const failure=child.stderr?.match(/(?:ERROR|FATAL):\s*(?:column|relation|function|permission denied for|query returned|role)[^\n]{0,85}/)?.[0]
   requireFact(child.status===0,'read-only case lookup'+(failure?' / '+failure:''))
   const rows=child.stdout.trim().split('\n').filter(Boolean)
-  requireFact(rows.length===1,'exactly one linked lead / order / receipt packet / purchase')
+  requireFact(rows.length===1,crm?'one CRM result set':'exactly one linked lead / order / receipt packet / purchase')
   return JSON.parse(rows[0])
+}
+
+// Reread this same case as the assigned salesperson using #16's query. The
+// browser journey includes an agreement and payments, but no marketing consent.
+// Distinguish a refusal for missing consent from a broken join or a failed read.
+async function checkGrowthHold(row,lead) {
+  requireFact(row.contactPresent&&row.activeLead&&row.evidenceRevision===0,
+    'existing contact and no recorded growth permission')
+  const actor={actorId:row.staff,role:'sales'}
+  const target={lead,requestId:row.opening,dealId:row.dealId}
+  let checked=false
+  const source={query(sql,values){
+    const expected=[row.staff,'sales',row.opening,row.dealId,row.contactId,row.leadId,row.clientId,row.version]
+    requireFact(!checked&&expected.length===values.length&&expected.every((v,i)=>v===values[i])&&
+      [0,2,3,4,5,6].every(i=>canonicalId(values[i]))&&Number.isSafeInteger(row.version)&&row.version>0,
+      'one scoped CRM request')
+    // Only fixed, typed fixture arguments above. Keep identifiers on stdin.
+    const rows=read({sql,values})
+    const entry=rows[0]
+    requireFact(rows.length===1&&entry.permission==='unknown'&&entry.intakeOwner===row.staff&&entry.owner===row.staff&&
+      entry.intakeOn===row.intakeOn&&entry.agreed===true&&entry.wonOn===row.wonOn&&
+      entry.agreementId===row.agreementId&&entry.seq===row.seq,'one agreed case without permission')
+    checked=true
+    return {rows}
+  }}
+  try {await readCrmFields(source,actor,target)}
+  catch(error){
+    if(!checked||error.message!=='担当・受付・案件・利用条件を確認できません')throw error
+    console.log('PASS HQ CRM / assigned salesperson, same agreement, unknown consent blocked growth use.')
+    return
+  }
+  throw Error('HQ reconcile: agreement cannot authorize marketing')
 }
 
 async function reconcile() {
@@ -109,7 +153,8 @@ async function reconcile() {
   requireFact(['subtotal_jpy','tax_jpy','tax_rate','total_jpy'].every(k=>invoice[k]===order100.invoice[k])&&
     row.packet.map(Number).join(',')==='2533,254,2787'&&invoice.payment_conditions.upfront_jpy==='1394','agreed and portal invoice')
   requireFact(receipts?.length===2&&receipts[0].amount===1394&&receipts[1].amount===1393&&
-    receipts.every(r=>r.reported===r.amount&&r.role==='sales'),'two sales-confirmed payments')
+    receipts.every(r=>r.reported===r.amount&&r.role==='sales'&&r.reviewer===row.staff),
+    'two payments confirmed by the assigned salesperson')
   const requests=receipts.map(r=>({order,requestId:r.report,method:'bank',expectedJpy:r.reported,
     openedMs:Date.parse(r.opened),expiresMs:Date.parse(row.expires)}))
   const evidence=receipts.map(r=>({statementId:r.receipt,reportId:r.report,reviewer:{actorId:r.reviewer,role:r.role},
@@ -119,6 +164,7 @@ async function reconcile() {
   requireFact(!review.funded&&!review.ship&&!review.manufacture&&review.holds.includes('unverified')&&review.creditedJpy===0,
     'the new finance exercise cannot substitute a sales check for its own review')
   const lead={clientId,leadId,contactId,version}
+  await checkGrowthHold(row,lead)
   const outcome=projectOutcome(lead,{lead,order,ref,link:row.link,wonOn:row.wonOn,first:false,
     state:'open',bookedJpy:null,costJpy:null,returnedNetJpy:0,freightNetJpy:0,allocations:[]})
   requireFact(outcome.orderedGrossJpy===2787&&outcome.referralStatus==='unresolved'&&
