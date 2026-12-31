@@ -10,14 +10,17 @@ const [mode,group]=process.argv.slice(2)
 const root=realpathSync('.')
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8'}).trim()
 assert.ok(process.argv.length<=4&&['--built','--dev'].includes(mode)&&
-  [undefined,'--issuer','--focused','--intake','--support','--auth','--journey'].includes(group)&&process.env.BAO_TEST_STACK==='isolated','Specify isolated test mode')
+  [undefined,'--issuer','--focused','--intake','--check-intake','--support','--auth','--journey'].includes(group)&&process.env.BAO_TEST_STACK==='isolated','Specify isolated test mode')
 assert.ok(/^bao-hq-review-[a-zA-Z0-9]{6}$/.test(basename(root))&&
   root.startsWith(realpathSync(tmpdir())+'/')&&git('branch','--show-current')===''&&
   git('log','-1','--format=%s')==='Ephemeral offline BAO review only','A disposable #15 workspace is required')
 assert.equal(git('status','--porcelain','--untracked-files=no'),'')
+const intake='tests/e2e/process-stage6.spec.ts'
+const check=group==='--check-intake'
 assert.equal(git('diff','--name-only','d3c60a9815b451a95325f0e14e1181233a575f2b','HEAD','--',
   'playwright*.config.ts','tests/e2e','tests/fixtures/supabase.mjs',
-  'tests/fixtures/auth-invite.mjs','tests/fixtures/invite-journey.mjs'),'')
+  'tests/fixtures/auth-invite.mjs','tests/fixtures/invite-journey.mjs'),check?intake:'')
+if(check)assert.equal(git('rev-parse','HEAD:'+intake),'70c274838557b13e040b30cc7698e49c49990c5e')
 assert.ok(!['.env','.env.local','.env.production','.env.production.local','.env.development','.env.development.local',
   ...(mode==='--built'?['.next']:[])].some(f=>existsSync(f)))
 // The support and preparation suites share a server configuration but reset
@@ -51,7 +54,7 @@ const env={PATH,HOME,TMPDIR,USER,LANG,BAO_TEST_STACK:'isolated',BAO_HQ_SERVER:mo
   SUPABASE_TELEMETRY_DISABLED:'1',NO_PROXY:'localhost,127.0.0.1',HTTP_PROXY:'http://127.0.0.1:9',HTTPS_PROXY:'http://127.0.0.1:9'}
 if(mode==='--built')execFileSync(process.execPath,[resolve('node_modules/next/dist/bin/next'),'build'],
   {env:{...env,...settings[0]},stdio:'inherit',timeout:240000})
-const tests=group==='--intake'?['hq-intake.spec.ts']:group==='--issuer'?['hq-issuer.spec.ts']:group==='--focused'?['hq-issuer.spec.ts','process-stage5.spec.ts',
+const tests=check?['process-stage6.spec.ts:103']:group==='--intake'?['hq-intake.spec.ts']:group==='--issuer'?['hq-issuer.spec.ts']:group==='--focused'?['hq-issuer.spec.ts','process-stage5.spec.ts',
   'process-guidance.spec.ts:194','process-workspace.spec.ts:54','process-workspace.spec.ts:162']:[]
 for(const plan of plans){
   console.log('Isolated suite',plan,mode)
