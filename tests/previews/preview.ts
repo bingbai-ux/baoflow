@@ -20,6 +20,7 @@ export async function previewHtml(name: Preview) {
   const screens = name === 'handoff' ? `import Product from './tests/previews/product'
     import Commerce from './tests/previews/commerce'
     import Finance from './tests/previews/finance'
+    import Overview from './tests/previews/finance-overview'
     import Growth from './tests/previews/growth'
     import {prepareSites} from './tests/previews/hq-orders.mjs'
     import {Enterprise} from './tests/previews/hq-enterprise'
@@ -31,7 +32,7 @@ export async function previewHtml(name: Preview) {
       if(!book)throw Error('対象の使用量を照合できません')
       return {usageFor,readUsage:()=>book.read().current}
     }
-    const screens={Product,Commerce,Finance,Growth,makeUsage,Sites:()=> <Enterprise prepare={prepareSites}/>}` : 'const screens={}'
+    const screens={Product,Commerce,Finance,Overview,Growth,makeUsage,Sites:()=> <Enterprise prepare={prepareSites}/>}` : 'const screens={}'
   const start = `import {createRoot} from 'react-dom/client'
     import View from './tests/previews/${name}'
     ${screens}
