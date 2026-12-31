@@ -77,7 +77,7 @@ test('合成の国内請求PDF → 2発注の検収と前金 → 模擬振込 �
   const review=reviewTransfer(creator,draft,policy)
   assert.equal(review.outlayJpy,300200)
   assert.equal(review.required,1)
-  const payable=accountingReview(approver,source,map,blank)
+  const payable=accountingReview(approver,source,map,blank,[])
   assert.equal(payable.state,'draft')
   const intent=authorizeTransfer(creator,draft,policy,approvals(draft).slice(0,1),[])
   assert.deepEqual(intent.payableIds,['due-A','due-B'])
@@ -87,7 +87,7 @@ test('合成の国内請求PDF → 2発注の検収と前金 → 模擬振込 �
   assert.equal(reconcileTransfer(intent,mockPayout('domestic',provider),[provider],receipt),'reconciled')
   const paid={...source,kind:'supplier-settlement' as const,sourceId:intent.requestId,postedOn:receipt.receivedOn,
     bankReference:receipt.statementId,state:'reconciled' as const,feeJpy:draft.quote.feeJpy}
-  const proposal=accountingReview(approver,paid,map,blank)
+  const proposal=accountingReview(approver,paid,map,blank,[])
   assert.equal(proposal.state,'draft')
   assert.notEqual(proposal.candidate.key,payable.candidate.key)
   const existing={...proposal.candidate,externalId:'mf-payment-A'}
@@ -97,7 +97,7 @@ test('合成の国内請求PDF → 2発注の検収と前金 → 模擬振込 �
   assert.deepEqual(accountingReview(approver,paid,map,realigned,interrupted),
     {state:'matched',externalId:existing.externalId})
   const automatic=mockAccounting(map.officeId,[{...existing,origin:'bank-automation'}])
-  assert.equal(accountingReview(approver,paid,map,automatic).state,'review')
+  assert.equal(accountingReview(approver,paid,map,automatic,[]).state,'review')
 })
 
 test('検収・前金の条件、割当数量、明細の重複、物流費の実績差を照合',()=>{
@@ -158,7 +158,7 @@ test('中国工場向けCNY・USDの見積と実支払、円換算差額と手�
       originalId:d.bill.originalId,revision:1,action:'propose',replaces:null,amount:d.bill.total,
       kind:'supplier-settlement',state:'reconciled',carryingJpy:299990,settledJpy:d.quote.principalJpy,
       feeJpy:224,bankReference:proof(intent).statementId,postedOn:proof(intent).receivedOn}
-    const candidate=accountingReview(approver,source,map,mockAccounting(map.officeId,[]))
+    const candidate=accountingReview(approver,source,map,mockAccounting(map.officeId,[]),[])
     assert.equal(candidate.state,'draft')
     assert.equal(candidate.candidate.differenceJpy,190)
     assert.equal(source.settledJpy+source.feeJpy,intent.outlayJpy)

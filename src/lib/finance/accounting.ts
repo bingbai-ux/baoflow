@@ -26,11 +26,20 @@ export type JournalReceipt = Candidate & Readonly<{ externalId: string }>
 export interface MoneyForward {
   officeId: string
   // Matches the source, corrected versions AND automated bank entries.
-  find(candidate: Candidate): readonly JournalReceipt[]
+  find(candidate: Candidate): readonly JournalReceipt[] | null
 }
 export function mockAccounting(officeId: string, entries: readonly JournalReceipt[]): MoneyForward {
   return {officeId,find:c=>entries.filter(e=>e.officeId===officeId && (e.origin===c.origin ||
     (c.bankReference!==null && e.bankReference===c.bankReference)))}
+}
+
+function validAmounts(cash:boolean, value:Money, carrying:number, settled:number, fee:number){
+  return money(value) && amount(carrying,1) && amount(settled,1) && amount(fee) &&
+    (cash || (fee===0 && carrying===settled)) &&
+    (value.currency!=='JPY' || (carrying===value.minor && settled===value.minor))
+}
+function validCorrection(action:Source['action'],replaces:string|null){
+  return action==='propose' ? replaces===null : (action==='correct'||action==='cancel') && id(replaces)
 }
 
 function project(row: Source, map: Mapping): Candidate {
@@ -43,12 +52,9 @@ function project(row: Source, map: Mapping): Candidate {
   const cash=row.kind==='supplier-settlement' || row.kind==='customer-receipt'
   check((cash ? row.state==='reconciled' && id(row.bankReference) :
       (row.kind==='payable' || row.kind==='storage') && row.state==='matched' && row.bankReference===null) &&
-    amount(row.revision,1) && money(row.amount) && amount(row.carryingJpy,1) && amount(row.settledJpy,1) &&
-    amount(row.feeJpy) && (cash || (row.feeJpy===0 && row.carryingJpy===row.settledJpy)) &&
-    (row.amount.currency!=='JPY' || (row.carryingJpy===row.amount.minor && row.settledJpy===row.amount.minor)),
+    amount(row.revision,1) && validAmounts(cash,row.amount,row.carryingJpy,row.settledJpy,row.feeJpy),
   '照合済みの証憑と金額を確認してください')
-  check(row.action==='propose' ? row.replaces===null :
-    (row.action==='correct' || row.action==='cancel') && id(row.replaces),'訂正・取消元を確認してください')
+  check(validCorrection(row.action,row.replaces),'訂正・取消元を確認してください')
   const origin=JSON.stringify([map.officeId,row.companyId,row.kind,row.sourceId])
   const key=JSON.stringify([origin,row.revision])
   const content=JSON.stringify([row.partyId,row.dealId,row.originalId,row.postedOn,row.amount.currency,
@@ -71,15 +77,19 @@ type Decision =
 // Preserve the original key format so pending entries remain reconcilable.
 function relatedAttempt(a: Candidate, row: Source): boolean | null {
   try {
+    if(!a || !id(a.origin) || !id(a.content))return null
     const origin:unknown=JSON.parse(a.origin)
     const content:unknown=JSON.parse(a.content)
     if(!Array.isArray(origin) || origin.length!==4 || !origin.every(id) || origin[0]!==a.officeId ||
-      !Array.isArray(content) || content.length!==16 || !id(content[2]) || !amount(a.revision,1) ||
+      !Array.isArray(content) || content.length!==16 || !amount(a.revision,1) ||
       a.key!==JSON.stringify([a.origin,a.revision])) return null
     const [,companyId,kind,sourceId]=origin
-    const [,,originalId]=content
+    const [party,deal,originalId,day,currency,minor,carrying,settled,fee,action,replaces,...accounts]=content
     const cash=kind==='customer-receipt' || kind==='supplier-settlement'
     if(cash ? !id(a.bankReference) : (kind!=='storage' && kind!=='payable') || a.bankReference!==null) return null
+    if(![party,deal,originalId,...accounts].every(id) || !isoDay(day) ||
+      !validAmounts(cash,{currency,minor},carrying,settled,fee) || !validCorrection(action,replaces) ||
+      a.differenceJpy!==settled-carrying) return null
     if(companyId!==row.companyId) return false
     // Company-scoped bank statement IDs identify individual instalments.
     // An invoice alone must not collapse two separate receipts into one.
@@ -91,20 +101,39 @@ function relatedAttempt(a: Candidate, row: Source): boolean | null {
 }
 
 export function accountingReview(actor: StaffScope, row: Source, map: Mapping, mf: MoneyForward,
-  prior: readonly Synchronization[] = []): Decision {
+  prior: readonly Synchronization[] | null): Decision {
   admin(actor)
   const candidate=project(row,map)
   check(mf.officeId===candidate.officeId,'接続先の事業者が異なります')
   const hold=(reason:string):Decision=>({state:'review',reason})
+  // Only a successful read can establish an empty history. Copy the two
+  // inputs so a partial read cannot change the values after validation.
   const related:Candidate[]=[]
-  for(const {attempt} of prior){
-    const matches=relatedAttempt(attempt,row)
-    if(matches===null) return hold('過去の受付と元記録の対応を確認してください')
-    if(!matches) continue
-    if(attempt.officeId!==candidate.officeId) return hold('変更前の事業者で受付結果を確認してください')
-    related.push(attempt)
+  let existing:readonly JournalReceipt[] | null
+  try{
+    if(!Array.isArray(prior)) return hold('過去の受付履歴を取得してください')
+    for(const record of structuredClone(prior)){
+      if(!record || !['unknown','accepted','failed'].includes(record.result))
+        return hold('過去の受付結果を確認してください')
+      const {attempt}=record
+      const matches=relatedAttempt(attempt,row)
+      if(matches===null) return hold('過去の受付と元記録の対応を確認してください')
+      if(!matches) continue
+      if(attempt.officeId!==candidate.officeId) return hold('変更前の事業者で受付結果を確認してください')
+      related.push(attempt)
+    }
+  }catch{
+    return hold('過去の受付履歴を読み直してください')
   }
-  const existing=mf.find(candidate)
+  try{
+    existing=structuredClone(mf.find(candidate))
+    if(!Array.isArray(existing))return hold('会計側の仕訳履歴を取得してください')
+    for(const entry of existing){
+      if(relatedAttempt(entry,row)!==true)return hold('会計側の明細と元記録の対応を確認してください')
+    }
+  }catch{
+    return hold('会計側の仕訳履歴を読み直してください')
+  }
   // Existing bank automation may have populated a different source. Never create a
   // second posting just because this source's external ID isn't yet recorded.
   if(existing.some(e=>e.officeId!==candidate.officeId || e.origin!==candidate.origin || !id(e.externalId)))

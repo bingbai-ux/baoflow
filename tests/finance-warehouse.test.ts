@@ -91,10 +91,10 @@ test('確定月報の実測箱数で保管・入出庫と税を照合し、会�
     dealId,originalId:statement.evidenceId,bankReference:null,postedOn:input.issue_date,
     amount:{currency:'JPY' as const,minor:review.fees.total},carryingJpy:407,settledJpy:407,feeJpy:0,
     state:'matched' as const,action:'propose' as const,replaces:null}
-  const first=accountingReview(officer,source,map,mockAccounting(map.officeId,[]))
+  const first=accountingReview(officer,source,map,mockAccounting(map.officeId,[]),[])
   assert.equal(first.state,'draft')
   const receipt={...first.candidate,externalId:'existing-storage'}
-  assert.equal(accountingReview(officer,source,map,mockAccounting(map.officeId,[receipt])).state,'matched')
+  assert.equal(accountingReview(officer,source,map,mockAccounting(map.officeId,[receipt]),[]).state,'matched')
   assert.throws(()=>reviewWarehouseBill(sales,cupOffer,terms,statement,bill),/管理者/)
   for(const patch of [{countedCartons:1},{verified:false},{locationId:'other'},{clientId:'x'},
     {contractRevision:'old'},{closingUnits:95},{packingRevision:'other'},{evidenceId:'x'},
