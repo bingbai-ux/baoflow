@@ -43,4 +43,6 @@
 
 `node --import tsx --test tests/finance*.test.ts` と `node --import tsx --test tests/previews/finance.test.ts`。前者は合成PDFと人が確認した想定の明細を使い、試験専用の保存先を終了時に削除する。OCR・保存義務を検証するものではない。後者は360pxと1280pxで未確認、差異保留、再照合をキーボード操作し、画面外へのはみ出しと外部通信を検出する。`BAO_PREVIEW_OUTPUT` 指定時だけ画像を出力。
 
+専用の検証用VMで空の一時ディレクトリを `TMPDIR` に指定し、`BAO_TEST_STACK=isolated node --import tsx tests/finance-postgres.integration.mjs`。既存環境の接続先を渡さず、毎回新しい試験用DBを作り、終了時に破棄する。経理のPostgreSQL試験では別々の2接続の待機を2回観測。同一請求は受付1件、別請求の上限超過は拒否。残枠1,643円、残高4,150円を保ち、結果不明を保留後、同時に再照合しても下書きは1件、模擬会計番号との一致は1件。倉庫の別接続での同時実行は対象外。
+
 [不明] 実サービスの権限・料金・最安経路、実処理時間や要手動確認率。DBと各社テスト環境の結合、負荷検証、本番反映は今回実施していない。模擬試験だけで本番利用可とは判定しない。

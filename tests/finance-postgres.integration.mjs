@@ -1,0 +1,146 @@
+// Separate run only. Fixed local Docker context, empty sandbox, synthetic documents.
+// No connection string, existing project, real payment, mail or migration allowed.
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { readFileSync, realpathSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { dirname } from 'node:path'
+import { createInterface } from 'node:readline'
+import { startSandbox, testEnv } from '../scripts/local-supabase-stack.mjs'
+import { inspectStack } from '../scripts/run-local-supabase-e2e.mjs'
+
+if(process.argv.length!==2 || process.env.BAO_TEST_STACK!=='isolated' || testEnv.DOCKER_CONTEXT!=='colima-bao-phase1')
+  throw Error('Use the dedicated, isolated BAO test VM without project or endpoint arguments')
+const require=createRequire(import.meta.url)
+const {fundingSql,mapping,officer,reconcileExercise,reserveDemoSql,supplierExercise}=require('./fixtures/finance.ts')
+const {mockAccounting}=require('../src/lib/finance/accounting.ts')
+const {mockPayout}=require('../src/lib/finance/treasury.ts')
+
+// One process per actual SQL connection. Neither the statements, CLI output,
+// errors nor returned records appear in the test report. The session accepts
+// only this fixture's hardcoded commands and encoded synthetic string values.
+function session(project){
+  const child=spawn('docker',['--context',testEnv.DOCKER_CONTEXT,'exec','-i','supabase_db_'+project,
+    'psql','-X','-qAt','-v','ON_ERROR_STOP=1','-v','VERBOSITY=sqlstate','-U','postgres','-d','postgres'],
+  {env:testEnv,stdio:['pipe','pipe','ignore']})
+  const closed=new Promise(resolve=>{
+    child.once('close',resolve)
+    child.once('error',()=>resolve(-1))
+  })
+  child.stdin.on('error',()=>{})
+  const lines=createInterface({input:child.stdout})[Symbol.asyncIterator]()
+  async function sql(input){
+    const timer=setTimeout(()=>child.kill(),20000)
+    try{
+      child.stdin.write(input+';\n\\echo END_OF_EXERCISE\n')
+      const output=[]
+      while(true){
+        const {value,done}=await lines.next()
+        if(done)throw Error('Isolated PostgreSQL command failed')
+        if(value==='END_OF_EXERCISE')return output.join('\n')
+        output.push(value)
+      }
+    }finally{clearTimeout(timer)}
+  }
+  // Keep the same read-back and evidence checks as in the PGlite exercise.
+  const query=async(text,values)=>{
+    const statement=text.replace(/\$(\d+)/g,(_,index)=>{
+      const s=values[Number(index)-1]
+      assert.equal(typeof s,'string')
+      return "convert_from(decode('"+Buffer.from(s).toString('hex')+"','hex'),'UTF8')"
+    })
+    if(/^insert/i.test(statement)&&!/returning/i.test(statement)){
+      await sql(statement)
+      return {rows:[]}
+    }
+    const data=await sql("with r as ("+statement+") select coalesce(jsonb_agg(r),'[]') from r")
+    return {rows:JSON.parse(data)}
+  }
+  return {
+    sql,
+    async transaction(run){
+      await sql('begin')
+      try{
+        const result=await run({query})
+        await sql('commit')
+        return result
+      }catch(error){await sql('rollback');throw error}
+    },
+    async close(){
+      child.stdin.end()
+      const timer=setTimeout(()=>child.kill(),5000)
+      try{assert.equal(await closed,0,'PostgreSQL test connection closed unexpectedly')}
+      finally{clearTimeout(timer)}
+    },
+  }
+}
+
+// Release only after PostgreSQL confirms the other backend actually blocked.
+// The short local wait is bounded by statement_timeout even on a test failure.
+async function race(first,second,otherPid,initial,repeat){
+  await first.sql('begin')
+  const winner=await first.sql(initial)
+  const waiting=second.sql(repeat).then(value=>({value}),()=>({failed:true}))
+  await first.sql(`do $lock$
+    begin
+      for i in 1..500 loop
+        if pg_backend_pid()=any(pg_blocking_pids(${otherPid})) then return; end if;
+        perform pg_sleep(0.01);
+      end loop;
+      raise exception 'no competing transaction observed';
+    end $lock$; commit`)
+  const loser=await waiting
+  assert.ok(!loser.failed,'Second connection did not finish safely')
+  return [winner,loser.value]
+}
+const budget=`select daily_left,funds_left,(select count(*) from finance_exercise.attempt)
+  from finance_exercise.funding`
+const sandbox=startSandbox()
+let step='verify isolated project'
+try{
+  assert.equal(dirname(realpathSync(sandbox.workdir)),realpathSync(tmpdir()))
+  const {project}=inspectStack(sandbox.workdir)
+  assert.match(project,/^bao-check-[a-f0-9]{12}$/)
+  const first=session(project),second=session(project)
+  try{
+    step='bootstrap two independent transactions'
+    const setup="set statement_timeout='10s';set idle_in_transaction_session_timeout='30s';select pg_backend_pid()"
+    const a=Number(await first.sql(setup)),b=Number(await second.sql(setup))
+    assert.ok(Number.isSafeInteger(a)&&a>0&&Number.isSafeInteger(b)&&b>0&&a!==b)
+    await first.sql(readFileSync('tests/fixtures/finance-exercise.sql','utf8')+'\n'+fundingSql)
+    const [request,other]=await Promise.all([reserveDemoSql('A'),reserveDemoSql('B')])
+    step='duplicate admission'
+    assert.deepEqual(await race(first,second,b,request,request),['new','existing'])
+    assert.equal(await second.sql(budget),'1643|4150|1')
+    step='daily cap under contention'
+    const refuse=`do $cap$ begin
+      ${other.replace(/^select /,'perform ')};
+      raise exception 'admitted';
+      exception when raise_exception then if sqlerrm<>'funding limit' then raise; end if;
+      end $cap$; select 'limit'`
+    assert.deepEqual(await race(first,second,b,request,refuse),['existing','limit'])
+    assert.equal(await second.sql(budget),'1643|4150|1')
+    step='lost reply and read-back'
+    const {requestId,fact,receipt}=await supplierExercise()
+    const mf=mockAccounting(mapping.officeId,[])
+    const proof={route:mockPayout('domestic',fact),notices:[fact],receipt}
+    const unknown=await reconcileExercise(second,officer,requestId,
+      {route:mockPayout('domestic',null),notices:[],receipt:null},mf)
+    assert.equal(unknown.state,'review')
+    const [one,two]=await Promise.all([first,second].map(db=>reconcileExercise(db,officer,requestId,proof,mf)))
+    const reports=[one,two].map(r=>r.journal)
+    assert.deepEqual(reports.map(r=>r?.state).sort(),['draft','review'])
+    const found=mockAccounting(mapping.officeId,[{...reports.find(r=>r.state==='draft').candidate,externalId:'demo-matched'}])
+    const match=await reconcileExercise(first,officer,requestId,proof,found)
+    assert.equal(match.journal?.state,'matched')
+    assert.equal(await second.sql("select count(*) from finance_exercise.claim where kind in ('statement','receipt','provider','journal')"),'4')
+    assert.equal(await second.sql(budget),'1643|4150|1')
+    step='closing sessions'
+  }finally{await Promise.all([first.close(),second.close()])}
+}catch{
+  throw Error('Finance PostgreSQL check stopped at '+step+'. Raw database output withheld.')
+}finally{
+  sandbox.close()
+}
+console.log('PASS isolated PostgreSQL: 2 backends, 2 verified lock waits, 1 acceptance, 1 rejected competing bill, 1 draft, 1 journal match. Sandbox removed.')
