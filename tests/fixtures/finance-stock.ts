@@ -1,33 +1,63 @@
 import { readFile } from 'node:fs/promises'
-import type { PGlite } from '@electric-sql/pglite'
+import type { PGlite, Transaction } from '@electric-sql/pglite'
+import { isDeepStrictEqual } from 'node:util'
+import type { CatalogOffer } from '../../src/lib/contracts/catalog'
 import type { ClientScope } from '../../src/lib/contracts/work'
 import { amount, check, id } from '../../src/lib/finance/check'
-import type { UsageAuthority } from '../../src/lib/finance/usage'
-import type { Forecast, forecastReplenishment } from '../../src/lib/finance/warehouse'
+import { estimateUsage, type UsageAuthority } from '../../src/lib/finance/usage'
+import type { Balance, Forecast, forecastReplenishment } from '../../src/lib/finance/warehouse'
 import { buyer, order100, sales } from './standard-cup'
 
 type Proposal = ReturnType<typeof forecastReplenishment>
 
+type ReadEstimate=()=>{offer:CatalogOffer;balance:Balance;plan:Forecast;authority:UsageAuthority|null;nowMs:number}
+type Stopped={consentId:string;consentRevision:number;evidenceId:string;revision:number;grantStopped:boolean}
+type Entry={location_id:string;projection:Proposal|null;acknowledged_by:string|null;blocked_through:number;withdrawn_origin:Stopped|null}
+
+async function lockSuggestion(tx:Transaction,plan:Forecast|Proposal){
+  const key=[plan.clientId,plan.itemId,plan.locationId]
+  await tx.query('insert into finance_exercise.suggestion(client_id,item_id,location_id) values($1,$2,$3) '+
+    'on conflict(client_id,item_id) do nothing',key)
+  const {rows:[entry]}=await tx.query<Entry>('select * from finance_exercise.suggestion '+
+    'where client_id=$1 and item_id=$2 for update',key.slice(0,2))
+  return {key,entry}
+}
+
 // Same issue remains open through changes in usage and ETA. Acknowledgement
 // suppresses the prompt only. It cannot approve a modified order or send it.
-export async function recordSuggestion(db:PGlite,actor:ClientScope,projection:Proposal,acknowledge=false) {
+export async function recordSuggestion(db:PGlite,actor:ClientScope,projection:Proposal,acknowledge=false,readEstimate?:ReadEstimate) {
+  actor=structuredClone(actor)
+  projection=structuredClone(projection)
   check(actor.role==='client' && id(actor.actorId) && actor.clientId===projection.clientId,'この顧客の補充提案を確認できません')
   return db.transaction(async tx=>{
-    const key=[projection.clientId,projection.itemId,projection.locationId]
-    await tx.query('insert into finance_exercise.suggestion(client_id,item_id,location_id) values($1,$2,$3) on conflict(client_id,item_id) do nothing',key)
-    const {rows:[entry]}=await tx.query<{location_id:string;projection:Proposal|null;acknowledged_by:string|null;same:boolean;blocked_through:number}>(
-      'select *,projection=$3::jsonb as same from finance_exercise.suggestion where client_id=$1 and item_id=$2 for update',
-      [projection.clientId,projection.itemId,JSON.stringify(projection)])
+    const {key,entry}=await lockSuggestion(tx,projection)
     check(amount(projection.revision,1) && projection.revision>entry.blocked_through,
       '利用停止後の古い提案です。許諾を確認して再計算してください')
-    const old=entry.projection
+    const old=entry.projection,same=isDeepStrictEqual(old,projection)
     check(entry.location_id===projection.locationId && (!old ||
       (old.sku===projection.sku && old.specRevision===projection.specRevision &&
        old.packingRevision===projection.packingRevision && old.unit===projection.unit)),
       '補充提案の保管場所と商品・梱包版を確認してください')
-    check(!old || (old.revision<projection.revision && old.asOf<=projection.asOf) || entry.same,
+    check(!old || (old.revision<projection.revision && old.asOf<=projection.asOf) || same,
       '補充提案の最新版を照合してください')
-    check(!acknowledge || (entry.same && projection.action==='propose'),'最新の提案を読み直してください')
+    check(!acknowledge || (same && projection.action==='propose'),'最新の提案を読み直してください')
+    const origin=projection.origin,stop=entry.withdrawn_origin
+    if(stop)check(origin && origin.consentId===stop.consentId && origin.evidenceId===stop.evidenceId &&
+      origin.revision>stop.revision && origin.consentRevision>=stop.consentRevision+(stop.grantStopped?1:0),
+    '利用停止後の申告と許諾を確認してください')
+    if(old?.origin)check(origin && origin.consentId===old.origin.consentId &&
+      origin.evidenceId===old.origin.evidenceId && origin.source===old.origin.source &&
+      origin.revision>=old.origin.revision && origin.consentRevision>=old.origin.consentRevision,
+    '使用量の最新版を確認してください')
+    if(origin!==null){
+      // Recompute with the authoritative reader after locking, not the copy used
+      // to calculate the queued estimate. No browser-supplied order is accepted.
+      check(readEstimate,'使用量の原本を再取得してください')
+      const {offer,balance,plan,authority,nowMs}=readEstimate()
+      const latest=estimateUsage(actor,offer,balance,plan,authority?.record??null,authority,nowMs)
+      check(latest.state==='forecast' && isDeepStrictEqual(latest.projection,projection),
+        '使用量の原本と許諾を照合してください')
+    }
     const active=projection.action!=='watch'
     const acknowledged=active ? entry.acknowledged_by ?? (acknowledge?actor.actorId:null) : null
     await tx.query('update finance_exercise.suggestion set projection=$4::jsonb,acknowledged_by=$5 '+
@@ -45,13 +75,30 @@ export async function withdrawEstimate(db:PGlite,actor:ClientScope,plan:Forecast
     current.sku===plan.sku && current.specRevision===plan.specRevision &&
     current.packingRevision===plan.packingRevision && current.unit===plan.unit && amount(plan.revision,1) &&
     (current.active===false || current.record===null),'現在の利用停止を照合してください')
-  const saved=await db.query(`insert into finance_exercise.suggestion as s(client_id,item_id,location_id,blocked_through)
-    values($1,$2,$3,$4) on conflict(client_id,item_id) do update set
-      projection=null,acknowledged_by=null,blocked_through=excluded.blocked_through
-    where s.location_id=excluded.location_id and s.blocked_through<=excluded.blocked_through
-      and (s.projection is null or (s.projection->>'revision')::int<=excluded.blocked_through)
-    returning blocked_through`,[plan.clientId,plan.itemId,plan.locationId,plan.revision])
-  check(saved.rows.length===1,'利用停止と最新の提案を照合してください')
+  check(id(current.consentId) && id(current.evidenceId) && amount(current.consentRevision,1),
+    '現在の利用停止を照合してください')
+  const {consentId,evidenceId,consentRevision}=current
+  const active=current.active
+  plan=structuredClone(plan)
+  await db.transaction(async tx=>{
+    const {key,entry}=await lockSuggestion(tx,plan)
+    const previous=entry.projection?.origin??entry.withdrawn_origin
+    // A hard grant stop supersedes even a newer ETA computed with that grant.
+    const through=active?plan.revision:Math.max(plan.revision,entry.blocked_through,entry.projection?.revision??0)
+    check(entry.location_id===plan.locationId && entry.blocked_through<=through &&
+      (!entry.projection || (entry.projection.origin && entry.projection.revision<=through)),
+    '利用停止と最新の提案を照合してください')
+    check(!previous || (previous.consentId===consentId && previous.evidenceId===evidenceId &&
+      previous.consentRevision<=consentRevision),'現在の利用停止を照合してください')
+    // A revoked permission requires a fresh permission too. A withdrawn
+    // declaration alone can be replaced by a new, independently read statement.
+    const stop:Stopped={consentId,evidenceId,consentRevision,revision:previous?.revision??0,
+      grantStopped:!active || !previous || (entry.withdrawn_origin?.grantStopped===true &&
+        entry.withdrawn_origin.consentRevision===consentRevision)}
+    await tx.query('update finance_exercise.suggestion set projection=null,acknowledged_by=null,'+
+      'blocked_through=$4,withdrawn_origin=$5::jsonb where client_id=$1 and item_id=$2 and location_id=$3',
+    [...key,through,JSON.stringify(stop)])
+  })
 }
 
 // Priors required by the existing stock migrations. No production SQL is

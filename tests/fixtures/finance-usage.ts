@@ -1,4 +1,4 @@
-import { estimateUsage, type UsageAuthority, type UsageSignal, type UsageStatement } from '../../src/lib/finance/usage'
+import { estimateUsage, unknownUsage, type UsageAuthority, type UsageSignal, type UsageStatement } from '../../src/lib/finance/usage'
 import type { Balance } from '../../src/lib/finance/warehouse'
 import { buyer, cupOffer, exerciseNow, paperCup } from './standard-cup'
 import { balance, plan } from './finance-warehouse'
@@ -31,8 +31,13 @@ export function sampleAuthority(record:UsageSignal|null,reference:UsageSignal=de
 
 // This isolated, read-only screen consumes the latest snapshot from the exercise.
 // It grants no order authority. On withdrawal, it does not reuse any prior value.
-export function sampleForecast(usage:UsageStatement|null|'pos'|'dispatch'){
+export function sampleForecast(usage:UsageStatement|null|'pos'|'dispatch',
+  readUsage?:()=>UsageStatement|null){
   if(usage==='pos')return estimateUsage(buyer,cupOffer,balance,plan,observed,sampleAuthority(observed,observed),now)
   if(usage==='dispatch')return estimateUsage(buyer,cupOffer,shipped,assumedPlan,dispatch,sampleAuthority(dispatch,dispatch),now)
-  return estimateUsage(buyer,cupOffer,balance,declaredPlan,usage,sampleAuthority(usage),now)
+  if(!usage)return estimateUsage(buyer,cupOffer,balance,declaredPlan,usage,null,now)
+  if(!readUsage)return unknownUsage('使用量の原本を読み直せません。')
+  let current:UsageStatement|null
+  try{current=readUsage()}catch{return unknownUsage('使用量の原本の再取得に失敗しました。')}
+  return estimateUsage(buyer,cupOffer,balance,declaredPlan,usage,sampleAuthority(current),now)
 }

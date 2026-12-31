@@ -13,13 +13,15 @@ const warehouse=reviewWarehouseBill({role:'admin',actorId:'demo-reviewer'},cupOf
 const {fees}=warehouse
 const date=(iso:string)=>new Date(iso).toLocaleDateString('ja-JP',{month:'long',day:'numeric',timeZone:'UTC'})
 
-export default function View(props:{usage?:UsageStatement|null}={}) {
+type Props={usage?:UsageStatement|null; readUsage?:()=>UsageStatement|null}
+const original=structuredClone(declaration)
+export default function View(props:Props={}) {
   const [phase,setPhase]=useState<Phase>('pending')
   const [example,setExample]=useState('observed')
-  const integrated=Object.hasOwn(props,'usage')
+  const integrated=Object.hasOwn(props,'usage') || Object.hasOwn(props,'readUsage')
   const sample=example==='observed'?'pos':example==='reported'?declaration:example==='proxy'?'dispatch':null
   const latest=props.usage?.source==='declared-estimate' ? props.usage : null
-  const outlook=sampleForecast(integrated ? latest : sample)
+  const outlook=integrated ? sampleForecast(latest,props.readUsage) : sampleForecast(sample,()=>original)
   const stock=outlook.state==='forecast'?outlook.projection:null
   const review=exerciseSettlement(order100,buyer,phase,Date.parse(exerciseNow),42)
   const next=!stock?'使用量が不明です':stock.action==='watch'?'在庫を見守る':

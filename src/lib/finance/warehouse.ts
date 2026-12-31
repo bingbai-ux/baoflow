@@ -1,10 +1,18 @@
 import type { InventoryTxRow } from '../actions/inventory'
-import { fitsProduct, type CatalogOffer, type PackingKey } from '../contracts/catalog'
+import { fitsProduct, type CatalogOffer, type Packing, type PackingKey, type Product } from '../contracts/catalog'
 import type { Dispatch, Reservation, Stock } from '../contracts/operations'
 import type { ClientScope, StaffScope } from '../contracts/work'
 import type { StorageInvoiceSnapshot } from '../utils/storage-invoice'
-import { amount, check, id, isoDay } from './check'
+import { amount, check, id, isoDay, stableSnapshot } from './check'
 import { stockReview, storageReview, type Consumption, type StorageTerms } from './stock'
+
+// Independently loaded frozen product and packing for this inventory item.
+type StockMaster=Readonly<{product:Product;packing:Packing}>
+export function matchesStockMaster(master:StockMaster,offer:CatalogOffer){
+  return !!master?.product && !!master.packing && !!offer.packing &&
+    stableSnapshot(master.product)===stableSnapshot(offer.product) &&
+    stableSnapshot(master.packing)===stableSnapshot(offer.packing)
+}
 
 type Holding = PackingKey & Readonly<{
   clientId: string; itemId: string; locationId: string; unit: string
@@ -20,9 +28,9 @@ function sameHolding(expected:Holding,actual:Holding){
   return !!actual && holdingKeys.every(k=>expected[k]===actual[k])
 }
 
-function packageFor(holding:Holding,offer:CatalogOffer) {
+function packageFor(holding:Holding,offer:CatalogOffer,master:StockMaster) {
   const {product,packing}=offer
-  check([holding.itemId,holding.locationId,holding.clientId].every(id) &&
+  check(matchesStockMaster(master,offer) && [holding.itemId,holding.locationId,holding.clientId].every(id) &&
     packing && fitsProduct(product,packing) && product.standard===true &&
     product.basis.kind==='synthetic' && packing.basis.kind==='synthetic' &&
     id(product.basis.reference) && id(packing.basis.reference) &&
@@ -34,8 +42,8 @@ function packageFor(holding:Holding,offer:CatalogOffer) {
 // One certified month-end statement for the entire bill. Never infer a historical
 // carton count from live stock, proposed shipping dates or the order quantity.
 export function reviewWarehouseBill(actor:StaffScope,offer:CatalogOffer,
-  terms:StorageTerms & {taxRate:number; holding:Holding},statement:WarehouseMonth,bill:StorageInvoiceSnapshot) {
-  const packing=packageFor(terms.holding,offer)
+  terms:StorageTerms & {taxRate:number; holding:Holding; master:StockMaster},statement:WarehouseMonth,bill:StorageInvoiceSnapshot) {
+  const packing=packageFor(terms.holding,offer,terms.master)
   check(sameHolding(terms.holding,statement) && terms.clientId===statement.clientId &&
     terms.month===statement.month && terms.method==='end_of_month' &&
     statement.contractRevision===terms.revision && statement.verified===true &&
@@ -92,13 +100,17 @@ export type Forecast = Holding & Readonly<{
   safetyUnits: number; warningDays: number; coverDays: number; minimumUnits: number; multiple: number
 }>
 export type Balance = Readonly<{
-  holding: Holding; stock: Stock; reservations: readonly Reservation[]; dispatches: readonly Dispatch[]; counted: number
+  master:StockMaster; holding: Holding; stock: Stock; reservations: readonly Reservation[]; dispatches: readonly Dispatch[]; counted: number
 }>
 const dayMs=86400000
 const day=(date:string)=>Date.parse(date)/dayMs
 const date=(days:number)=>new Date(days*dayMs).toISOString().slice(0,10)
 
-type Rate = Readonly<{quantity:number; scale:number; days:number}>
+type Rate = Readonly<{
+  quantity:number; scale:number; days:number
+  origin:Readonly<{source:'declared-estimate'|'dispatch-estimate';evidenceId:string;revision:number
+    consentId:string;consentRevision:number}>
+}>
 
 // Only verified actual usage can enter the reviewed reorder flow.
 export function forecastReplenishment(buyer:ClientScope,offer:CatalogOffer,balance:Balance,plan:Forecast) {
@@ -107,14 +119,14 @@ export function forecastReplenishment(buyer:ClientScope,offer:CatalogOffer,balan
 
 // Estimates are always marked for human review, never a draft proposal.
 export function estimateFromRate(buyer:ClientScope,offer:CatalogOffer,balance:Balance,plan:Forecast,rate:Rate) {
-  check(rate && !plan.history.length && amount(rate.quantity,1) && amount(rate.scale,1) && amount(rate.days,1),
+  check(rate?.origin && !plan.history.length && amount(rate.quantity,1) && amount(rate.scale,1) && amount(rate.days,1),
     '申告や出庫の推定値と実消費を混ぜずに確認してください')
   return outlook(buyer,offer,balance,plan,rate)
 }
 
 // The cut-off is the start of asOf. Confirmed receipts arrive before daily use.
 function outlook(buyer:ClientScope,offer:CatalogOffer,balance:Balance,plan:Forecast,rate:Rate|null) {
-  packageFor(plan,offer)
+  packageFor(plan,offer,balance.master)
   const {stock,reservations,dispatches,counted}=balance
   const {available}=stockReview(buyer,stock,reservations,dispatches,counted)
   check(sameHolding(plan,balance.holding) && available!==null && amount(counted) && stock.id===plan.itemId && stock.client_id===plan.clientId &&
@@ -182,7 +194,7 @@ function outlook(buyer:ClientScope,offer:CatalogOffer,balance:Balance,plan:Forec
   const urgent=(stockout!==null && stockout<lead) || (due!==null && due<0) || (quantity>0 && (tentative>0 || rate!==null))
   return {clientId:plan.clientId,itemId:plan.itemId,locationId:plan.locationId,revision:plan.revision,
     sku:plan.sku,specRevision:plan.specRevision,packingRevision:plan.packingRevision,unit:plan.unit,
-    asOf:plan.asOf,available,days,total,lead,horizon,tentative,
+    asOf:plan.asOf,available,days,total,lead,horizon,tentative,origin:rate?.origin??null,
     stockoutOn:stockout===null?null:date(start+stockout),reorderBy:due===null?null:date(start+due),quantity,
     action:urgent?'review':quantity>0?'propose':'watch'} as const
 }

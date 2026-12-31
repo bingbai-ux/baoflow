@@ -9,7 +9,8 @@ const itemId='case-item-A',locationId='store-A',holding={clientId,itemId,locatio
 const stock:Stock={id:itemId,deal_id:dealId,client_id:clientId,quantity_on_hand:100,reserved_quantity:20,
   updated_at:exerciseNow,unit,cartons_on_hand:1,cartons_verified:true}
 const hold:Reservation={clientId,itemId,unit,state:'held',requestId:'packing',quantity:20}
-const balance:Balance={holding,stock,reservations:[hold],counted:100,dispatches:[]}
+const master=structuredClone({product:paperCup,packing:carton})
+const balance:Balance={master,holding,stock,reservations:[hold],counted:100,dispatches:[]}
 const use:Forecast['history'][number]={...holding,consentId:'customer-consent',source:'pos',evidenceId:'usage-week',
   quantity:70,from:'2026-12-29',through:'2027-01-04'}
 const arrival:Arrival={...holding,orderId:'incoming',quantity:100,eta:'2027-01-10',confidence:'confirmed'}
@@ -19,7 +20,7 @@ const plan:Forecast={...holding,asOf:'2027-01-05',revision:1,consentId:use.conse
 
 const month='2025-12'
 const terms={clientId,month,method:'end_of_month' as const,revision:'storage-v3',taxRate:10,
-  monthly_rate:125,in_rate:50,out_rate:35,holding}
+  monthly_rate:125,in_rate:50,out_rate:35,holding,master:structuredClone(master)}
 const movement={item_id:itemId,quantity_unit:unit}
 const statement:WarehouseMonth={...holding,month,verified:true,contractRevision:terms.revision,
   evidenceId:'warehouse-ledger-12',openingUnits:0,closingUnits:90,countedCartons:2,

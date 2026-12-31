@@ -23,3 +23,11 @@ export function isoDay(day: string) {
   return /^\d{4}-\d{2}-\d{2}$/.test(day) && Number.isFinite(Date.parse(day)) &&
     new Date(day).toISOString().slice(0,10) === day
 }
+
+// Ignore JSONB key ordering, while preserving every value and array position.
+export function stableSnapshot(value:unknown){
+  return JSON.stringify(value,(_,part:unknown)=>{
+    if(!part || typeof part!=='object' || Array.isArray(part))return part
+    return Object.fromEntries(Object.entries(part).sort(([a],[b])=>a<b?-1:a>b?1:0))
+  })
+}

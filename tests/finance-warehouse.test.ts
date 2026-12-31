@@ -5,7 +5,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PGlite } from '@electric-sql/pglite'
-import { buyer, cupOffer, order100, paperCup, sales } from './fixtures/standard-cup'
+import { buyer, carton, cupOffer, order100, paperCup, sales } from './fixtures/standard-cup'
 import { loadStock, recordSuggestion } from './fixtures/finance-stock'
 import { stockRace } from './fixtures/finance-warehouse-race'
 import { officer } from './fixtures/finance'
@@ -75,7 +75,7 @@ test('既存DBの入庫、同時引当、取消、分納。二度の出荷処理
     assert.equal(dispatches.length,2)
     assert.equal(reservations.length,3)
     const nextDay=new Date(Date.parse(current.updated_at)+86400000).toISOString().slice(0,10)
-    assert.throws(()=>forecastReplenishment(buyer,cupOffer,{holding:{...holding,itemId:item},stock:current,reservations,dispatches,counted:10},
+    assert.throws(()=>forecastReplenishment(buyer,cupOffer,{master:balance.master,holding:{...holding,itemId:item},stock:current,reservations,dispatches,counted:10},
       {...plan,itemId:item,asOf:nextDay,history:[]}),/実消費/)
   } finally { await db.close() }
 })
@@ -102,6 +102,8 @@ test('確定月報の実測箱数で保管・入出庫と税を照合し、会�
     assert.throws(()=>reviewWarehouseBill(officer,cupOffer,terms,{...statement,...patch},bill))
   }
   assert.throws(()=>reviewWarehouseBill(officer,{...cupOffer,packing:null},terms,statement,bill))
+  for(const packing of [{...carton,unitsPerCarton:200},{...carton,basis:{...carton.basis,reference:'changed'}}])
+    assert.throws(()=>reviewWarehouseBill(officer,{...cupOffer,packing},terms,statement,bill),/梱包/)
   assert.throws(()=>reviewWarehouseBill(officer,cupOffer,{...terms,taxRate:0},statement,bill))
 })
 

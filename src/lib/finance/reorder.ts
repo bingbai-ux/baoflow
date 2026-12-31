@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { reviewTier, sameProduct, type CatalogOffer } from '../contracts/catalog'
 import { requireAgreement, type ApprovedOrder, type CheckoutIntent, type LineSelection, type OrderRef } from '../contracts/operations'
 import type { ClientScope } from '../contracts/work'
-import { amount, check, id } from './check'
+import { amount, check, id, stableSnapshot } from './check'
 import { forecastReplenishment, type Balance, type Forecast } from './warehouse'
 
 // A synthetic server-side snapshot. The client selects an item and returns a
@@ -31,11 +31,7 @@ export function requireReorderAccess(actor:ClientScope,itemId:string,source:Reor
 // The key binds the reviewed terms, including ETA revisions or evidence changes
 // even when projected quantities and dates do not change. It is not a credential.
 function version(source:ReorderSource){
-  const stable=JSON.stringify(source,(_,v)=>{
-    if(!v || typeof v!=='object' || Array.isArray(v))return v
-    return Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]]))
-  })
-  return createHash('sha256').update(stable).digest('hex')
+  return createHash('sha256').update(stableSnapshot(source)).digest('hex')
 }
 
 export function reviewReorder(actor:ClientScope,itemId:string,source:ReorderSource,

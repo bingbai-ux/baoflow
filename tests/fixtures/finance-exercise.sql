@@ -78,6 +78,7 @@ create unique index one_receipt_per_attempt on finance_exercise.claim(request_id
 create table finance_exercise.suggestion (
   client_id text not null, item_id text not null, location_id text not null,
   projection jsonb, acknowledged_by text, blocked_through integer not null default 0,
+  withdrawn_origin jsonb,
   primary key (client_id,item_id)
 );
 
