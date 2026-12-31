@@ -1,0 +1,106 @@
+import { commissionPreview, uuid, type LinkedDeal, type Term } from '../leads/lead'
+import { requireAgreement, type ApprovedOrder, type OrderRef } from '../contracts/operations'
+import type { LeadRef, PartnerScope } from '../contracts/work'
+
+type Allocation = Readonly<{
+  partnerId:string; actorId:string; contractId:string; active:boolean
+  term:Term; termRevision:number; eligibleJpy:number
+  // Existing receipt and payable evidence, never a request to pay.
+  confirmationId?:string; scheduleId?:string; receiptId?:string; recordedJpy?:number
+}>
+// Immutable projection of sales_lead_cases, its lead and the agreed order.
+// A cancellation is a later event. Keep the original attribution for reconciliation.
+type Attribution = Pick<LinkedDeal,'deal_id'|'term_revision'|'agreed'|'archived'|'mismatched'|'missing_evidence'|'referral_check'> &
+  {lead_id:string; client_id:string; agreement_id:string; seq:number}
+export type Outcome = Readonly<{
+  link:Readonly<Attribution>
+  lead:LeadRef; ref:OrderRef; order:ApprovedOrder; wonOn:string; first:boolean
+  state:'open'|'recognized'|'cancelled'; bookedJpy:number|null; costJpy:number|null
+  returnedNetJpy:number; freightNetJpy:number; allocations:readonly Allocation[]
+}>
+
+function yen(n:number) {
+  if (!Number.isSafeInteger(n) || n<0)throw Error('金額を確認してください')
+  return n
+}
+function day(key:string) {
+  const at=new Date(key+'T00:00:00Z')
+  return Number.isFinite(at.getTime()) && at.toISOString().slice(0,10)===key
+}
+
+function allocationState(entry:Allocation, cancelled:boolean) {
+  const {eligibleJpy,term,recordedJpy}=entry
+  const base=cancelled?0:yen(eligibleJpy)
+  const amount=commissionPreview(String(base),term.rate_bps)
+  if (amount===null || !term.evidence?.trim() || !term.earned_when?.trim() || !term.cancelled_when?.trim() ||
+      !term.payment_terms?.trim() || !Number.isSafeInteger(term.revision) || term.revision<1 ||
+      term.tax_basis!=='excluding' || term.freight_basis!=='excluding')
+    throw Error('紹介条件と対象額を担当者が確認してください')
+  const exact=BigInt(base)*BigInt(term.rate_bps)
+  const whole=exact%BigInt(10000)===BigInt(0) ? Number(exact/BigInt(10000)) : null
+  // No guessing the contractual rounding rule. Cancellation after payment
+  // calls for a reconciliation, never a second transfer or silent deletion.
+  if ((entry.scheduleId&&!entry.confirmationId) || (entry.receiptId&&!entry.scheduleId) ||
+      (entry.receiptId!==undefined)!==(recordedJpy!==undefined))throw Error('報酬の証拠が不足しています')
+  const state = recordedJpy!==undefined
+    ? (yen(recordedJpy)!==whole || cancelled ? 'adjust' : 'paid')
+    : cancelled ? 'cancelled' : whole===null ? 'review'
+    : entry.scheduleId ? 'scheduled' : entry.confirmationId ? 'confirmed':'estimated'
+  return {state,amount,whole,recordedJpy,partnerId:entry.partnerId,actorId:entry.actorId,contractId:entry.contractId,
+    active:entry.active,revision:term.revision} as const
+}
+
+/** A single current projection over authoritative evidence. Never append a new
+ * commission on a retry, count GMV as revenue, or treat missing cost as zero. */
+export function projectOutcome(lead:LeadRef, facts:Outcome) {
+  const {link,ref,order,state,bookedJpy,costJpy}=facts
+  if (!link || ![lead.clientId,lead.leadId,lead.contactId,ref.dealId,ref.agreementId].every(id=>uuid.test(id)) ||
+      !Number.isSafeInteger(lead.version) || lead.version<1 || link.lead_id!==lead.leadId ||
+      link.client_id!==lead.clientId || link.deal_id!==ref.dealId || link.agreement_id!==ref.agreementId ||
+      link.seq!==ref.seq || link.agreed!==true || link.mismatched!==false || link.missing_evidence!==false ||
+      link.archived!==false || (facts.allocations.length && link.referral_check!=='verify') ||
+      ref.clientId!==lead.clientId || !(['leadId','clientId','contactId','version'] as const).every(k=>
+      lead[k]===facts.lead[k]) ||
+      !day(facts.wonOn) || !['open','recognized','cancelled'].includes(state))
+    throw Error('商談と受注の関連付けを確認してください')
+  const {invoice}=requireAgreement(order,ref,'synthetic')
+  const remaining=invoice.subtotal_jpy-yen(facts.returnedNetJpy)
+  const eligible=(state==='cancelled'?invoice.subtotal_jpy:remaining)-yen(facts.freightNetJpy)
+  if (costJpy!==null) yen(costJpy)
+  if (remaining<0 || eligible<0 || (state==='recognized' && (bookedJpy===null || yen(bookedJpy)>remaining)) ||
+      (state!=='recognized' && bookedJpy!==null))
+    throw Error('会計上の売上・返品・対象額を照合してください')
+  const partners=new Set<string>(), proofs=new Set<string>()
+  let unused=eligible
+  const shares=facts.allocations.map(row=>{
+    const {term}=row
+    if (![row.partnerId,row.actorId,row.contractId].every(v=>uuid.test(v)) || partners.has(row.partnerId) ||
+        proofs.has(row.contractId) || row.termRevision!==term.revision || link.term_revision!==row.termRevision ||
+        !day(term.starts_on)||!day(term.ends_on) ||
+        term.starts_on>facts.wonOn || term.ends_on<facts.wonOn ||
+        !(term.coverage==='including_repeats' || (term.coverage==='first' && facts.first===true)))
+      throw Error('紹介の重複・対象期間・条件版を照合してください')
+    partners.add(row.partnerId)
+    for (const id of [row.contractId,row.confirmationId,row.scheduleId,row.receiptId]) {
+      if (id===undefined) continue
+      if (!uuid.test(id)||proofs.has(id))throw Error('紹介の証拠を二重に使用できません')
+      proofs.add(id)
+    }
+    unused-=yen(row.eligibleJpy)
+    if (unused<0)throw Error('帰属額が注文の対象額を超えています')
+    return allocationState(row,state==='cancelled')
+  })
+  const grossProfitJpy=bookedJpy===null||costJpy===null ? null : bookedJpy-costJpy
+  return {agreementId:ref.agreementId,orderedGrossJpy:invoice.total_jpy,
+    activeNetJpy:state==='cancelled'?0:remaining,bookedJpy,grossProfitJpy,shares}
+}
+
+// In an eventual adapter the server supplies both current assignment and scope.
+// Only a partner's own approved projection may leave that boundary.
+export function partnerShare(scope:PartnerScope, result:ReturnType<typeof projectOutcome>) {
+  if(scope.role!=='partner')return null
+  const match=result.shares.find(row=>row.active===true && row.partnerId===scope.partnerId &&
+    row.actorId===scope.actorId && row.contractId===scope.contractId)
+  if(!match)return null
+  return {revision:match.revision,state:match.state,amount:match.amount,recordedJpy:match.recordedJpy}
+}

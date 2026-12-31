@@ -1,0 +1,80 @@
+import { dateInJapan, normalizedCompany, uuid, type Channel } from '../leads/lead'
+import { isHold, validateInput, type Evidence } from '../leads/evidence'
+import type { LeadRef, BusinessEvent, StaffScope, LeadReader } from '../contracts/work'
+
+export type LeadEvent = Extract<BusinessEvent, {kind:'lead.review'}>
+export type Purpose = 'CREATE' | 'REPLENISH' | 'MANAGE' | 'OPTIMIZE'
+export type Trigger = 'opening' | 'rebrand' | 'repeat'
+export type Segment = Readonly<{
+  annualSpendJpy: number | null; potentialJpy: number | null; industry: string
+  purpose: Purpose; acquired: 'own' | 'ai' | 'partner' | 'organic' | 'unknown'; ordered: Channel
+}>
+
+type Candidate = Readonly<{ clientId: string; name: string; corporationNumber: string | null }>
+/** Find the existing account. A name alone may suggest a match, never merge it. */
+export function discover(candidate: Candidate, directory: readonly Candidate[]) {
+  const name = normalizedCompany(candidate.name)
+  const sameName = directory.filter(row=>normalizedCompany(row.name)===name)
+  const number = candidate.corporationNumber
+  const sameNumber = number && /^\d{13}$/.test(number)
+    ? directory.filter(row=>row.corporationNumber===number) : []
+  if (name && uuid.test(candidate.clientId) && sameNumber.length===1 && sameName.length===1 &&
+      sameName[0]===sameNumber[0] && sameNumber[0].clientId===candidate.clientId)
+    return {state:'matched',clientId:candidate.clientId} as const
+  return {state:'review',candidates:new Set([...sameName,...sameNumber].map(x=>x.clientId)).size} as const
+}
+
+// Proposed weights, not calibrated boundaries. Missing evidence never means zero.
+export const pilotWeights = {potential:30,fit:25,timing:20,contact:10,profit:15}
+export type Factor = keyof typeof pilotWeights
+export type Ratings = Record<Factor, {points:number; reason:string} | null>
+export function assess(ratings: Ratings, weights: typeof pilotWeights = pilotWeights) {
+  const factors = Object.keys(pilotWeights) as Factor[]
+  if (factors.some(k=>!Number.isSafeInteger(weights[k])||weights[k]<0) ||
+      factors.reduce((sum,k)=>sum+weights[k],0)!==100) throw Error('評価の配点を確認してください')
+  const rows = factors.map(factor=>{
+    const input = ratings[factor]
+    if (input && (!Number.isSafeInteger(input.points) || input.points<0 || input.points>100 || !input.reason.trim()))
+      throw Error('評価の根拠を確認してください')
+    return {factor,weight:weights[factor],points:input?.points??null,reason:input?.reason??'未確認'}
+  })
+  const points = rows.some(row=>row.points===null) ? null
+    : rows.reduce((total,row)=>total+row.weight*Number(row.points),0)/100
+  return {points,rows}
+}
+
+export type Opportunity = Readonly<{
+  ref: LeadRef; ownerId: string; reviewerId: string; evidenceVersion: number
+  evidence: Evidence; identity: ReturnType<typeof discover>; segment: Segment
+  signal: Trigger; ratings: Ratings; approvedUse: boolean; doNotContact: boolean
+  brandVersion: string; rightsCleared: boolean; active: boolean
+}>
+
+export function requireAssignment(event: LeadEvent, record: Opportunity, scope: StaffScope, review: boolean) {
+  const {ref,ownerId,reviewerId} = record
+  if (event.kind!=='lead.review' || event.sourceId!==ref.leadId || event.revision!==ref.version ||
+      !Number.isSafeInteger(ref.version) || ref.version < 1 || event.lead.version!==ref.version ||
+      event.lead.clientId!==ref.clientId || event.lead.leadId!==ref.leadId || event.lead.contactId!==ref.contactId ||
+      ![ref.clientId,ref.leadId,ref.contactId,event.eventId,ownerId,reviewerId].every(id=>uuid.test(id)) ||
+      scope.actorId!==(review?reviewerId:ownerId) || (review ? scope.role!=='admin' : scope.role!=='sales') ||
+      reviewerId===ownerId || record.identity.state!=='matched' || record.identity.clientId!==ref.clientId)
+    throw Error('法人・案件の版・担当を照合できません。重複候補と割当を確認してください')
+}
+
+export async function requireConsent(event: LeadEvent, record: Opportunity, scope: StaffScope,
+  reader: LeadReader, now: number, review=false) {
+  requireAssignment(event,record,scope,review)
+  const {ref,evidence:data,evidenceVersion} = record
+  if (!Number.isFinite(now) || !Number.isFinite(Date.parse(event.occurredAt)) || Date.parse(event.occurredAt)>now ||
+      !Number.isSafeInteger(evidenceVersion) || evidenceVersion<1)
+    throw Error('記録日時と利用条件の版を確認してください')
+  validateInput({leadId:ref.leadId,clientId:ref.clientId,actorId:scope.actorId,
+    revision:evidenceVersion,leadVersion:ref.version,data},dateInJapan(new Date(now)))
+  if (record.active!==true || record.approvedUse!==true || record.doNotContact!==false ||
+      data.contact_id!==ref.contactId || !data.contact_tag || isHold(data) || data.restriction!==null ||
+      data.confidence!=='verified' || data.consent!=='granted' || data.purpose!=='growth' ||
+      await reader.growth(scope,ref)!=='allowed')
+    throw Error('連絡を保留しました。顧客台帳で利用範囲と連絡停止を確認してください')
+  if (!record.brandVersion?.trim() || record.rightsCleared!==true)
+    throw Error('ブランドの版と利用許可を確認してください')
+}

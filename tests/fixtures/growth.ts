@@ -1,0 +1,73 @@
+import type { StaffScope, GrowthDecision, JobRequest, NextTask } from '../../src/lib/contracts/work'
+import { AgentExercise, type DraftLease, type PilotPolicy, type ExerciseModel } from '../../src/lib/growth/engine'
+import { discover, type Opportunity, type LeadEvent } from '../../src/lib/growth/lead'
+import { SalesFlow, jobFor, type SalesSource, type DraftInput, type Review } from '../../src/lib/growth/sales'
+import type { Outcome } from '../../src/lib/growth/outcome'
+import { exerciseNow, lead, order100, paperCup, sales } from './standard-cup'
+
+export const id = (n:number) => '20000000-0000-4000-8000-'+String(n).padStart(12,'0')
+export const reviewer:StaffScope={actorId:id(1),role:'admin'}
+export const pilot:PilotPolicy={version:'trial-1',model:'offline-1',prompt:'plan-1',knowledge:'cup-D1',
+  evaluation:'review-1',maxCalls:2,maxUnits:8,unitsPerCall:4,timeoutMs:1000,disabled:false}
+
+export const account={clientId:lead.clientId,name:'つばめ珈琲（検証用）',corporationNumber:'0000000000001'}
+export const event:LeadEvent={kind:'lead.review',eventId:id(2),sourceId:lead.leadId,revision:lead.version,
+  occurredAt:'2027-01-04T03:00:00Z',lead}
+export const task:NextTask={ownerId:sales.actorId,action:'次の出店に向けて提案を準備',
+  reason:'開店準備の相談で紙カップのサイズに関するご質問がありました。',
+  dueOn:'2027-01-06',since:event.occurredAt}
+export const example:Opportunity={
+  ref:lead,ownerId:sales.actorId,reviewerId:reviewer.actorId,evidenceVersion:1,identity:discover(account,[account]),
+  signal:'opening',brandVersion:'paper-demo-1',rightsCleared:true,active:true,approvedUse:true,doNotContact:false,
+  evidence:{contact_id:lead.contactId,contact_tag:'c'.repeat(64),brand_id:null,address_id:null,acquired_on:'2027-01-04',
+    provider:'相談フォーム（模擬）',basis:'出店準備についての相談と営業案内への同意',confidence:'verified',
+    consent:'granted',purpose:'growth',restriction:null,stopped:false,resume_reason:null},
+  segment:{annualSpendJpy:null,potentialJpy:null,industry:'カフェ',purpose:'CREATE',acquired:'partner',ordered:'assisted'},
+  ratings:{potential:null,profit:null,fit:{points:90,reason:'紙カップの相談あり'},
+    contact:{points:100,reason:'連絡許諾あり'},timing:{points:70,reason:'出店を準備中'}},
+}
+export const accepted:Review={decision:'recommend',note:'金額や日付を確約せず、数量と時期を確認する下書きです。',
+  checks:{facts:true,terms:true,rights:true,brand:true,manufacturing:true},
+  scores:{strategy:4,relevance:4,originality:3,clarity:5,action:5}}
+export const mockPlanner:ExerciseModel<DraftInput>={
+  kind:'synthetic',version:pilot.model,
+  async generate(input){return {units:2,output:{topic:input.signal}}},
+}
+
+// A test double for reads, not a job system. The separate integration test uses #11 SQL.
+export class MockSales implements SalesSource {
+  record=structuredClone(example)
+  product=structuredClone(paperCup)
+  decision:GrowthDecision='allowed'
+  lease:DraftLease|null={...jobFor(event,sales),status:'running',attempts:1,result_id:null,lease_until:'2027-01-05T00:05:00Z'}
+  now(){return Date.parse(exerciseNow)}
+  async growth(){return this.decision}
+  async current(){return {record:structuredClone(this.record),product:structuredClone(this.product)}}
+  async lookup(request:JobRequest){
+    return this.lease?.request_id===request.request_id?{...this.lease}:null
+  }
+  complete(){
+    if(!this.lease||this.lease.status!=='running')throw Error('処理対象なし')
+    this.lease={...this.lease,status:'done',lease_until:null,result_id:this.lease.request_id}
+  }
+}
+
+export function exercise(policy=pilot,model=mockPlanner){
+  const source=new MockSales()
+  const engine=new AgentExercise(policy)
+  const flow=new SalesFlow(engine,source,model)
+  return {source,engine,flow}
+}
+
+const allocation=(n:number,eligibleJpy:number,rate_bps:number)=>({
+  partnerId:id(n),actorId:id(n+1),contractId:id(n+2),active:true,eligibleJpy,termRevision:1,confirmationId:id(n+3),
+  term:{partner:'検証用の紹介元 '+n,revision:1,coverage:'first',starts_on:'2027-01-01',ends_on:'2027-12-31',
+    rate_bps,tax_basis:'excluding',freight_basis:'excluding',exclusions:'送料と返品',earned_when:'検収の記録',
+    cancelled_when:'取消の照合',payment_terms:'要承認',evidence:'合成契約 '+n,created_at:'2027-01-01T00:00:00Z'},
+} as const)
+const {clientId,agreementId,dealId,seq}=order100
+export const facts:Outcome={lead,ref:{clientId,agreementId,dealId,seq},order:order100,wonOn:'2027-01-07',first:true,
+  link:{deal_id:dealId,client_id:clientId,lead_id:lead.leadId,agreement_id:agreementId,seq,
+    agreed:true,archived:false,mismatched:false,missing_evidence:false,term_revision:1,referral_check:'verify'},
+  state:'recognized',bookedJpy:2533,costJpy:1800,returnedNetJpy:0,freightNetJpy:0,
+  allocations:[allocation(10,1500,400),allocation(20,1000,200)]}
