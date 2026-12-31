@@ -25,7 +25,7 @@ assert.equal(git(['status','--porcelain','--untracked-files=no']),'','Commit or 
 assert.equal(git(['merge-base',gate,base]),base)
 assert.equal(git(['merge-base',base,phase1]),phase1)
 const files=(a,b)=>git(['diff','--no-renames','--name-only',a,b]).split('\n')
-assert(files(base,gate).every(f=>/^(?:docs\/ADR-001-gate0\.md|scripts\/hq-[\w-]+\.mjs|tests\/(?:previews\/(?:handoff|preview|hq-)|hq-)[\w.-]+)$/.test(f)), 'Inspect a new shared change')
+assert(files(base,gate).every(f=>/^(?:docs\/ADR-001-gate0\.md|src\/lib\/contracts\/operations\.ts|tests\/gate0-contracts\.test\.ts|scripts\/hq-[\w-]+\.mjs|tests\/(?:previews\/(?:handoff|preview|hq-)|hq-)[\w.-]+)$/.test(f)), 'Inspect a new shared change')
 const occupied=new Set(git(['ls-tree','-r','--name-only',gate]).split('\n'))
 const result=git(['merge-tree','--write-tree',gate,perf])
 assert.match(result,fixed)
@@ -37,14 +37,22 @@ try{
   for (const [name,sha] of Object.entries(tracks)){
     assert.equal(git(['merge-base',sha,base]),base)
     assert.equal(git(['merge-base',sha,gate]),base,'A track now shares later commits with the integration branch')
+    const scope=['--','.']
     for (const file of files(base,sha)){
+      // Commerce needs the exact exported tax rule on its standalone branch.
+      // HQ owns both copies. Do not let a different path, mode or byte through.
+      if (name==='commerce'&&file==='src/lib/contracts/operations.ts'){
+        assert.equal(git(['diff','--name-only',gate,sha,'--',file]),'','Shared invoice check drift')
+        scope.push(':(exclude)'+file)
+        continue
+      }
       const owned=file==='docs/'+name+'.md'||file.startsWith('src/lib/'+name+'/')||
         file.startsWith('src/components/'+name+'/')||
         new RegExp('^tests/(?:previews/|fixtures/)?'+name+'(?:[.-][a-z0-9]+)*\\.(?:ts|tsx|mjs|sql)$').test(file)
       assert(owned&&!occupied.has(file)&&/^100644 blob /.test(git(['ls-tree',sha,'--',file])), 'Unexpected or overlapping file '+file)
       occupied.add(file)
     }
-    const diff=execFileSync('git',['diff','--binary','--no-ext-diff',base,sha],{env,maxBuffer:8*1024*1024})
+    const diff=execFileSync('git',['diff','--binary','--no-ext-diff',base,sha,...scope],{env,maxBuffer:8*1024*1024})
     git(['apply','--cached','--whitespace=error','-'],{...index,input:diff})
   }
   tree=git(['write-tree'],index)

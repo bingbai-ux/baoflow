@@ -3,14 +3,16 @@ import type { DesignRef } from '../../src/lib/contracts/catalog'
 import type { CheckoutIntent } from '../../src/lib/contracts/operations'
 import { buyer } from '../fixtures/standard-cup'
 
-type Selection = { design: DesignRef | null; ink: string; edition: number | null }
+type Selection = { design: DesignRef | null; ink: string; edition: number | null
+  position?: Readonly<{widthMm:number;heightMm:number;downMm:number}> }
 type Screens = {
   Product: ComponentType<{onContinue: (design: DesignRef|null, info: Omit<Selection,'design'>) => void}>
   Commerce: ComponentType<{design?:DesignRef|null; onReview?:(intent:CheckoutIntent)=>void}>
   Finance: ComponentType
   Growth: ComponentType
+  Sites: ComponentType
 }
-const links = { product:'商品・入稿', commerce:'購入', finance:'入金', growth:'営業' }
+const links = { product:'商品・入稿', commerce:'購入', finance:'入金', growth:'営業', sites:'法人' }
 type Page = keyof typeof links | 'quote'
 
 const style = `
@@ -30,13 +32,17 @@ const style = `
     .exercise-nav p{font-size:12px}.exercise-nav nav{gap:6px}.exercise-nav button{padding:0 4px;font-size:13px}}
   @media(max-width:590px){.exercise-brand strong{position:absolute;clip-path:inset(50%);width:1px;height:1px}
     .exercise-nav>div{gap:6px}.exercise-nav nav{flex:auto;justify-content:space-evenly}
-    .exercise-nav p{font-size:11px;max-width:70px;text-align:center}
+    .exercise-nav p{font-size:11px;white-space:nowrap;text-align:center}
     .exercise-nav p span{display:block}.exercise-nav button{padding:0 3px}}
+  @media(max-width:410px){.exercise-nav>div{gap:4px;padding-inline:6px}.exercise-nav nav{gap:1px}
+    .exercise-nav button{font-size:12px;min-width:38px;padding:0 2px}.exercise-nav .login-mark{width:18px;height:18px}
+    .exercise-nav p{font-size:10px}.exercise-title{font-size:12px;text-wrap:pretty}}
+  @media(max-width:340px){.exercise-brand{display:none}.exercise-nav button{min-width:39px}}
 `
 
 // Local rehearsal only. Changing scenarios is never a promotion of artwork,
 // confirmation of an agreement, or evidence of payment.
-export default function Handoff({Product, Commerce, Finance, Growth}:Screens) {
+export default function Handoff({Product, Commerce, Finance, Growth, Sites}:Screens) {
   const [page,setPage]=useState<Page>('product')
   const [selection,setSelection]=useState<Selection>()
   const [opened,setOpened]=useState<Set<Page>>(()=>new Set(['product']))
@@ -76,6 +82,8 @@ export default function Handoff({Product, Commerce, Finance, Growth}:Screens) {
       </div>
       {page==='quote' && selection && <>
         <div className="exercise-title"><b>{selection.ink} · {selection.design?`画像 第${selection.edition}版・審査前`:'画像なし'}</b>
+          {selection.position && <span>　{selection.position.widthMm.toFixed(1)} × {selection.position.heightMm.toFixed(1)} mm
+            ・上から{selection.position.downMm.toFixed(1)} mm（仮）</span>}
           {'　'}「商品・入稿」で選び直せます。</div>
         <Commerce design={selection.design} onReview={()=>{throw Error('未審査の画像は見積のみ')}}/>
       </>}
@@ -88,6 +96,7 @@ export default function Handoff({Product, Commerce, Finance, Growth}:Screens) {
         <Finance/>
       </div>}
       {opened.has('growth') && <div hidden={page!=='growth'}><Growth/></div>}
+      {opened.has('sites') && <div hidden={page!=='sites'}><Sites/></div>}
     </div>
   </>
 }

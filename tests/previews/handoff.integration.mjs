@@ -1,4 +1,4 @@
-// Explicit joint review only. Run in an isolated snapshot with all four tracks.
+// Explicit joint review only. Run in an isolated snapshot with all five tracks.
 // Missing tracks fail this run. The default unit suite remains independent.
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
@@ -10,6 +10,9 @@ import cart from '../../src/lib/commerce/checkout.ts'
 import finance from '../../src/lib/finance/exercise.ts'
 import growth from '../../src/lib/growth/outcome.ts'
 import pilot from '../fixtures/growth.ts'
+import drafts from '../../src/lib/commerce/draft.ts'
+import corporate from '../fixtures/enterprise.ts'
+import {prepareSites} from './hq-orders.mjs'
 
 const {buyer,paperCup,priceBook,carton,factoryPacking,order100,exerciseNow,sales}=fixture
 const time=Date.parse(exerciseNow)
@@ -28,7 +31,7 @@ test('one paper cup, four consumers of the same revisions, no cart-to-agreement 
   const proof=supply.inspectCup(offer,supply.sampleD1)
   const design={sku:paperCup.sku,specRevision:paperCup.specRevision,clientId:buyer.clientId,
     id:pilot.id(625),revision:'D1',rights:'cleared'}
-  const store={offer,scope:buyer,nowMs:time,design,addressId:pilot.id(626),plans:[],financing:null,
+  const store={offer,scope:buyer,deliveryPriceRevision:offer.price.priceRevision,nowMs:time,design,addressId:pilot.id(626),plans:[],financing:null,
     rates:{direct:0,inbound:null,cartonMonth:null,perDispatch:null,perCarton:null,perDelivery:null,taxPercent:10}}
   const selection=cart.selectLine(store,100,null)
   assert.equal(selection.state,'line')
@@ -40,6 +43,23 @@ test('one paper cup, four consumers of the same revisions, no cart-to-agreement 
   assert.equal(action.intent.dealId,null)
   assert.equal(check(store,[selection],'transfer',review.stamp,pilot.id(630)).state,'quote')
   assert.throws(()=>operations.requireAgreement(action.intent,pilot.facts.ref,'synthetic'))
+  const dealId=pilot.facts.ref.dealId
+  const ctx={scope:buyer,assignment:{actorId:buyer.actorId,clientId:buyer.clientId,dealId},
+    deal:{id:dealId,client_id:buyer.clientId,simple_status:'quoting',archived_at:null},choices:[store]}
+  const confirmation={payment:'transfer',fingerprint:await drafts.reviewFingerprint(review)}
+  const checked=await drafts.checkDraft(ctx,action.intent,confirmation)
+  assert.equal(checked.state,'checked')
+  assert.equal(checked.dealId,dealId)
+  assert.deepEqual(checked.lines,[selection.selection])
+  assert.throws(()=>operations.requireAgreement(checked,pilot.facts.ref,'synthetic'))
+  for(const context of [
+    {...ctx,assignment:{...ctx.assignment,actorId:pilot.id(621)}},
+    {...ctx,deal:{...ctx.deal,client_id:pilot.id(622)}},
+    {...ctx,deal:{...ctx.deal,simple_status:'agreed'}},
+  ])assert.equal((await drafts.checkDraft(context,action.intent,confirmation)).state,'blocked')
+  for(const other of [{...store,nowMs:Date.parse(priceBook.expiresAt)+1},
+    {...store,design:{...design,revision:'D2'}},{...store,offer:{...offer,packing:null}}])
+    assert.equal((await drafts.checkDraft({...ctx,choices:[other]},action.intent,confirmation)).state,'quote')
   for (const design of [null,{...store.design,rights:'pending'}])
     assert.equal(cart.selectLine({...store,design},100,null).state,'quote')
 
@@ -68,9 +88,30 @@ test('one paper cup, four consumers of the same revisions, no cart-to-agreement 
     result.bookedJpy,result.grossProfitJpy],[2787,42,2745,0,2533,733])
   assert.ok(!balance.manufacture && !balance.ship)
   assert.equal(result.shares.reduce((sum,row)=>sum+row.whole,0),80)
+  const mismatch={...order,invoice:{...order.invoice,subtotal_jpy:5066,tax_jpy:508,total_jpy:5574,
+    payment_conditions:{...order.invoice.payment_conditions,upfront_jpy:'2787',shipment_required_jpy:'2787'}}}
+  assert.throws(()=>growth.projectOutcome(lead,{...pilot.facts,order:mismatch}),/請求明細/)
+  assert.throws(()=>finance.exerciseSettlement(mismatch,buyer,'balance',time,42),/請求明細/)
 })
 
-for (const width of [360,1280]) test(`isolated review from product to all workspaces at ${width}px`,
+test('corporate price covers all deliveries, approvals are separate from the checkout and historical movements',()=>{
+  const c=corporate.enterpriseSample()
+  const result=prepareSites(c)
+  assert.deepEqual([result.amountJpy,result.quantity,result.cartons],[13200,500,5])
+  const stages=result.approve()
+  assert.deepEqual(stages.map(p=>[p.shipped,p.accepted,p.returned,p.pending,p.retained]),
+    [[0,0,0,500,0],[500,400,0,100,400],[500,500,0,0,500],[500,500,100,0,400]])
+  for(const patch of [{amountJpy:15180},{coverage:'freight-extra'},{taxRate:8},{creditJpy:13199},
+    {priceRevision:priceBook.priceRevision},{clientId:pilot.id(623)}])
+    assert.throws(()=>prepareSites({...c,contract:{...c.contract,...patch}}))
+  const changed=corporate.enterpriseSample(),fresh=prepareSites(changed)
+  changed.allocations[0].quantity+=100
+  changed.allocations[1].quantity-=100
+  assert.throws(()=>fresh.approve())
+  assert.throws(()=>operations.requireAgreement(result,order100,'synthetic'))
+})
+
+for (const width of [320,360,1280]) test(`isolated review from product to all workspaces at ${width}px`,
   ()=>preview.withPreview('handoff',width,async(page,snap)=>{
     const button=name=>page.getByRole('button',{name,exact:true})
     const key=name=>button(name).press('Enter')
@@ -100,6 +141,7 @@ for (const width of [360,1280]) test(`isolated review from product to all worksp
         name:'unreviewed.png',mimeType:'image/png',buffer:Buffer.from(bytes,'base64')})
       await page.getByRole('checkbox',{name:/権利/}).check()
       await step('このデザインで見積へ','深緑 · 画像 第1版・審査前')
+      await page.getByText(/mm.*上から.+mm（仮）/).waitFor()
     } else await step('画像なしで見積へ','深緑 · 画像なし')
     await hundred()
     assert.equal(await button('カートに入れる').count(),0)
@@ -134,6 +176,20 @@ for (const width of [360,1280]) test(`isolated review from product to all worksp
     await text('2,787円')
     await text('2,533円')
     await snap('outcome')
+    await step('法人','13,200円')
+    const sites=page.getByRole('table',{name:'拠点ごとの数量'})
+    assert.equal(await sites.getByRole('row').count(),3)
+    assert.equal(await page.locator('button.work-primary:visible').count(),1)
+    await snap('application',true)
+    await step('承認担当の画面へ','承認担当が判断')
+    await step('社内承認を試す','社内承認済み')
+    await step('分納の記録を見る','拠点Bで100個が未検収')
+    await snap('split',true)
+    await step('残りの検収を見る','全拠点で検収済み')
+    await step('返品の記録を見る','拠点Bから100個を返品')
+    await text('受取数（返品後） 400個')
+    await snap('returned',true)
+    await step('最初から見る','本部で申請内容を確認')
     await key('購入')
     await text('注文内容を確認しました')
     assert.equal(await button('確認を完了').count(),0)

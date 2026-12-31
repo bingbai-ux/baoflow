@@ -12,16 +12,18 @@ const reset = `*{box-sizing:border-box}body,h1,h2,h3,p,ul,ol,dl,dd,figure{margin
   button:disabled{opacity:.6;cursor:not-allowed}svg,img{max-width:100%}
   .preview-bar{display:flex;align-items:center;gap:9px;border-bottom:var(--rule);padding:10px 4%;background:white}
   .preview-bar strong{font-size:15px}.preview-bar span:last-child{margin-left:auto;color:var(--muted);font-size:12px}
-  @media(max-width:460px){.preview-bar{gap:6px}.preview-bar span:last-child{max-width:48%;text-align:right}}`
+  @media(max-width:460px){.preview-bar{gap:6px}.preview-bar span:last-child{max-width:54%;text-align:right;font-size:11px;white-space:nowrap}}`
 
 export async function previewHtml(name: Preview) {
   if (!['product','commerce','finance','growth','handoff'].includes(name)) throw Error('Unknown exercise')
-  // Only the explicit integration run needs the four independent review branches.
+  // Only the explicit integration run needs the five independent review branches.
   const screens = name === 'handoff' ? `import Product from './tests/previews/product'
     import Commerce from './tests/previews/commerce'
     import Finance from './tests/previews/finance'
     import Growth from './tests/previews/growth'
-    const screens={Product,Commerce,Finance,Growth}` : 'const screens={}'
+    import {prepareSites} from './tests/previews/hq-orders.mjs'
+    import {Enterprise} from './tests/previews/hq-enterprise'
+    const screens={Product,Commerce,Finance,Growth,Sites:()=> <Enterprise prepare={prepareSites}/>}` : 'const screens={}'
   const start = `import {createRoot} from 'react-dom/client'
     import View from './tests/previews/${name}'
     ${screens}
