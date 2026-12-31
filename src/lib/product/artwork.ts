@@ -2,7 +2,8 @@ import { artworkFormat, artworkId, MAX_ARTWORK_BYTES } from '../process/artwork'
 import { sameProduct, type DesignRef, type Product } from '../contracts/catalog'
 import type { ClientScope } from '../contracts/work'
 import type { Ink, PrintMask } from './geometry'
-import type { Artwork } from './placement'
+import type { CupDimensions } from './catalog'
+import { wallProfile, type Artwork } from './placement'
 
 export const inks = {
   indigo:{label:'藍色',rgb:[41,62,159]},
@@ -120,57 +121,65 @@ export async function localProof(file:File):Promise<Artwork> {
   } finally { bitmap.close() }
 }
 
-// Original one-ink wrap. The light areas are unprinted paper. This illustration
-// never becomes a customer DesignRef and is removed when an image is selected.
-export function samplePrint():PrintMask {
-  const ctx=imageSurface(width*2,height*2)
-  ctx.scale(2,2)
-  // Leave an unprinted collar under the rolled edge and a narrow bare foot.
-  ctx.fillRect(0,19,width,height-49)
-  ctx.globalCompositeOperation='destination-out'
-  ctx.save()
-  ctx.translate(width/2,height*.398)
-  ctx.lineWidth=32
-  ctx.lineCap='round'
-  for(const x of [-1.46,0,1.46]){
-    ctx.beginPath()
-    for(let i=0;i<=144;i++){
-      const angle=i*Math.PI/72
-      ctx.lineTo(x*92+42*Math.cos(angle),42*Math.sin(angle))
-    }
-    ctx.stroke()
-  }
-  ctx.beginPath()
-  ctx.moveTo(-1.46*92-42,0);ctx.lineTo(-1.46*92-42,-97)
-  ctx.moveTo(42,-39);ctx.lineTo(42,41);ctx.stroke()
-  ctx.restore()
+// Printed test sheet only. The flat design uses the existing BAO mark at
+// its native aspect ratio. Project both faces onto the unfolded cone. With
+// customer art the entire sheet, including the reverse, is discarded.
+export function samplePrint(mark:HTMLImageElement|null|undefined,d:CupDimensions):PrintMask {
+  if(!mark?.naturalWidth||!mark.naturalHeight)throw Error('サンプル柄を読み取れません。')
+  const {shoulder,slant,sine}=wallProfile(d)
+  const density=13
+  const w=width*2,h=height*2
+  const panel=Math.ceil(shoulder*2.6*density)
+  const ctx=imageSurface(panel*2,Math.ceil(slant*density))
+  const scale=shoulder*1.99/mark.naturalWidth
+  ctx.translate(panel/2,0)
+  ctx.scale(density,density)
+  ctx.imageSmoothingQuality='high'
+  ctx.drawImage(mark,-mark.naturalWidth*scale/2,slant*.34-mark.naturalHeight*scale/2,
+    mark.naturalWidth*scale,mark.naturalHeight*scale)
   ctx.textAlign='center'
-  ctx.font='bold 16px Arial, sans-serif'
-  ctx.fillText('P A P E R   G O O D S',width/2,height*.549)
-  // A rising line of waves extends past the front and meets itself at the lap.
-  for(let i=0;i<12;i++) {
-    ctx.lineWidth=2.2+i*.92
+  ctx.textBaseline='middle'
+  ctx.fillStyle='#000'
+  ctx.font='500 2.45px Arial, sans-serif'
+  ctx.fillText('P A P E R    S E R I E S',0,slant*.739)
+  ctx.font='3.15px Arial, sans-serif'
+  ctx.fillText('350 mL',0,slant*.794)
+
+  // A fine-line folded paper rosette on the reverse makes small highlights
+  // and loss of ink legible during rotation. No production or quality seal.
+  ctx.translate(panel/density,0)
+  ctx.save()
+  ctx.translate(0,slant*.41)
+  ctx.lineWidth=.36
+  for(let i=0;i<30;i++){
+    ctx.rotate(Math.PI/15)
     ctx.beginPath()
-    for(let x=-2;x<=width+2;x++) {
-      const a=x/width*Math.PI*2
-      const y=height*.662+i*14+Math.sin(a*3+i*.045)*26+Math.sin(a*5-.4)*12
-      if(x===-2)ctx.moveTo(x,y)
-      else ctx.lineTo(x,y)
-    }
+    ctx.ellipse(0,-13.4,4.6,11.6,.33,0,Math.PI*2)
     ctx.stroke()
   }
-  for(const centre of [0,width]) {
-    ctx.save()
-    ctx.translate(centre,height*.33)
-    for(let i=0;i<24;i++) {
-      ctx.rotate(Math.PI/12)
-      ctx.fillRect(-4,34,8,i%2===0?61:45)
+  ctx.restore()
+  ctx.drawImage(mark,-mark.naturalWidth*scale*.16,slant*.73,mark.naturalWidth*scale*.32,mark.naturalHeight*scale*.32)
+  const source=ctx.getImageData(0,0,ctx.canvas.width,ctx.canvas.height)
+  const alpha=new Uint8ClampedArray(w*h)
+  let visible=false
+  for(let x=0;x<w;x++){
+    const turn=(x+.5)/w-.5,back=Math.abs(turn)>.25
+    const angle=(turn-(back?Math.sign(turn)*.5:0))*2*Math.PI*sine
+    const sx=Math.sin(angle)/sine,sy=2*Math.sin(angle/2)**2/sine
+    for(let y=0;y<h;y++){
+      const drop=slant*(y+.5)/h, r=shoulder-drop*sine
+      // Sample between pixel centres. A nearest-neighbour read here would
+      // bake jagged diagonals into the mask before the GPU sees the paper.
+      const fx=panel*.5+density*r*sx-.5,fy=density*(drop+r*sy)-.5
+      const a=Math.floor(fx),b=Math.floor(fy)
+      if(a<0||a+1>=panel||b<0||b+1>=source.height)continue
+      const i=4*(b*source.width+a+(back?panel:0))+3,j=i+4*source.width
+      const dx=fx-a,dy=fy-b,p=source.data
+      const v=(p[i]*(1-dx)+p[i+4]*dx)*(1-dy)+(p[j]*(1-dx)+p[j+4]*dx)*dy
+      alpha[y*w+x]=v
+      if(alpha[y*w+x])visible=true
     }
-    ctx.restore()
-    ctx.font='bold 19px Arial, sans-serif'
-    ctx.fillText('350 mL',centre,height*.532)
-    ctx.font='bold 11px Arial, sans-serif'
-    ctx.fillText('P A P E R   G O O D S',centre,height*.571)
   }
-  return inkCoverage(ctx)
+  if(!visible)throw Error('サンプル柄を表示できません。')
+  return {width:w,height:h,alpha,knockout:true}
 }

@@ -23,50 +23,85 @@ export function cupMesh(d:CupDimensions) {
   const top=height/2, bottom=-top
   const {foot,shoulder,rise}=wallProfile(d)
   const slope=(shoulder-foot)/rise
+  const floor=bottom+floorInset, underside=floor-t
+  const fold=Math.min(t,(floorInset-t)*.4,foot*.24)
+  // Reject a section if the drawing buffer would collapse its two faces.
+  if (Math.fround(shoulder-t)>=Math.fround(shoulder)||Math.fround(underside)>=Math.fround(floor)||
+      Math.fround(bottom+fold)<=Math.fround(bottom)||Math.fround(top-bead)>=Math.fround(top))
+    throw Error('巻き口と底の厚みを確認してください。')
   const vertices:Vertex[]=[], triangles:number[]=[]
   function surface(region:number,profile:Ring[]) {
     for (let n=0;n<profile.length;n++) {
       const ring=profile[n]
       const length=Math.hypot(ring.nr,ring.ny)
+      if (!(length>0&&Number.isFinite(length)&&ring.r>=0&&Number.isFinite(Math.fround(ring.r))&&Number.isFinite(Math.fround(ring.y))))
+        throw Error('立体見本の断面を確認してください。')
       for (let i=0;i<=turns;i++) {
-        const angle=tau*(i/turns-.5), sx=Math.sin(angle),cz=Math.cos(angle)
+        const angle=tau*(i/turns-.5), sx=i===0||i===turns?0:Math.sin(angle),cz=Math.cos(angle)
         const k=vertices.length, a=k-turns-1
         vertices.push({x:sx*ring.r,y:ring.y,z:cz*ring.r,nx:sx*ring.nr/length,ny:ring.ny/length,nz:cz*ring.nr/length,
           region,u:i/turns,v:ring.v??-1,tone:ring.tone})
-        if (n && i) triangles.push(a-1,a,k,k,a-1,k-1)
+        // Consistent outward winding, with one triangle per sector at the axis.
+        if (n && i) {
+          if(profile[n-1].r>0)triangles.push(a-1,a,k)
+          if(ring.r>0)triangles.push(a-1,k,k-1)
+        }
       }
     }
   }
-  function roll(region:number,radius:number,y:number,halfWidth:number,halfHeight:number,shade:number) {
-    surface(region,Array.from({length:33},(_,i)=>{
-      const a=tau*i/32
-      return {r:radius+Math.cos(a)*halfWidth,y:y+Math.sin(a)*halfHeight,nr:Math.cos(a)/halfWidth,
-        ny:Math.sin(a)/halfHeight,tone:shade}
-    }))
+  const outside=(h:number)=>h===rise?shoulder:foot+slope*h
+  const level=(h:number)=>h===rise?top-bead:bottom+h
+  const inside=(h:number,tone:number)=>({r:outside(h)-t,y:level(h),nr:-1,ny:slope,tone})
+  // Only the straight outer paper carries the original print coordinates.
+  surface(0,[[0,.9],[Math.min(2*t,(height-3*bead)/2),.98],[height-3*bead,1],[height-2*bead,.89],[rise,.64]]
+    .map(([h,tone])=>({r:outside(h),y:level(h),nr:1,ny:-slope,tone,v:1-h/rise})))
+
+  // Follow the same sheet over the lip. Its two faces meet at a cut edge
+  // tucked underneath, leaving clearance from the sloping wall. The first
+  // quadrant eases from the wall tangent to the horizontal crown.
+  const centre=rim/2-bead, under=Math.asin(.84*(bead-t)/bead)
+  // Six segments per quadrant, then three around the short return.
+  const angles=Array.from({length:19},(_,i)=>(12-i)*Math.PI/12)
+  for (const fraction of [1/3,2/3,1]) angles.push(-Math.PI/2-under*fraction)
+  function curl(face:1|-1) {
+    const radius=face===1?bead:bead-t
+    return angles.map((a,i)=>{
+      const c=Math.cos(a), s=i===0?0:Math.sin(a)
+      const tangent=a>Math.PI/2?slope:0, ease=1+tangent*s
+      const tone=face===1 ? (i===0 ? .8 : 1+.16*Math.min(0,s)) : .64+.26*Math.min(0,s)
+      return {r:i===0?shoulder-(face===1?t:0):centre+radius*c/ease,y:top-bead+radius*s,
+        nr:face*c,ny:face*(s+tangent)/(ease*ease),tone}
+    })
   }
-  // Outside wall, with occlusion under the bead and near the foot.
-  surface(0,[[0,.9],[t*2,.98],[height-bead*3,1],[height-2*bead,.89],[height-bead,.64]]
-    .sort((a,b)=>a[0]-b[0]).map(([h,tone])=>({
-      r:foot+slope*h,y:bottom+h,nr:1,ny:-slope,tone,v:1-h/(height-bead),
-    })))
-  roll(1,rim/2-bead,top-bead,bead,bead,1)
-  const innerAt=(y:number)=>foot+slope*y-t
-  const inside=(h:number,tone:number)=>({r:innerAt(h),y:bottom+h,nr:-1,ny:slope,tone})
-  // A hollow cup with a recessed floor. The inner wall, underside, base
-  // annulus and the lower folded edge are separate from the printed shell.
-  surface(2,[inside(floorInset,.48),inside(floorInset+(height-2*bead-floorInset)*.65,.78),
-    inside(height-bead*2,.88),inside(height-bead,.8)])
-  surface(4,[inside(0,.83),inside(floorInset-t,.54)])
-  for (const ny of [1,-1]) {
-    const h=floorInset-(ny<0?t:0)
-    surface(3,[0,.84,1].map(f=>({r:innerAt(h)*f,y:bottom+h,nr:0,ny,tone:ny===1?.87-.19*f:.94-.23*f})))
+  const hollow=curl(-1), lip=curl(1)
+  surface(1,hollow)
+  surface(1,[hollow.at(-1)!,lip.at(-1)!].map(p=>({...p,nr:-Math.cos(under),ny:Math.sin(under),tone:.55})))
+  surface(1,lip.reverse())
+
+  // Quadratic bends are tangent to both neighbouring runs. Their radius
+  // is illustrative and constrained by the inset and paper thickness.
+  function bend(r:number,y:number,[ax,ay]:[number,number],[bx,by]:[number,number],start:number,end:number) {
+    return [0,1/3,2/3,1].map(u=>{
+      const v=1-u
+      return {r:r+fold*(ax*v*v+bx*u*u),y:y+fold*(ay*v*v+by*u*u),
+        nr:by*u-ay*v,ny:ax*v-bx*u,tone:start*v+end*u}
+    })
   }
-  surface(4,[foot-t,foot].map(r=>({r,y:bottom,nr:0,ny:-1,tone:.96})))
-  roll(4,foot-t/2,bottom+t/2,t/2,t/2,.96)
+  const seat=outside(floorInset)-t, recess=outside(floorInset-t)-t-fold
+  const corner=floorInset+fold
+  surface(2,[inside(rise,.8),inside(height-2*bead,.88),inside(corner+(height-2*bead-corner)*.65,.78),
+    ...bend(seat,floor,[slope,1],[-1,0],.48,.68)])
+  surface(3,[1,.84,0].map(f=>({r:(seat-fold)*f,y:floor,nr:0,ny:1,tone:.87-.19*f})))
+  surface(3,[0,.84,1].map(f=>({r:(recess-fold)*f,y:underside,nr:0,ny:-1,tone:.94-.23*f})))
+  surface(4,[...bend(recess,underside,[-1,0],[-slope,-1],.71,.54),
+    ...bend(foot-t-fold,bottom,[slope,1],[1,0],.83,.96),
+    {r:foot,y:bottom,nr:0,ny:-1,tone:.96}])
   return { vertices,triangles,span:Math.hypot(height,rim)*1.025,dimensions:d }
 }
 export type CupMesh=ReturnType<typeof cupMesh>
-export type PrintMask={width:number;height:number;alpha:Uint8ClampedArray}
+// Only the test sheet has an ink field with reserved letters. Ordinary
+// uploads have no backing, so white/transparent pixels still mean bare paper.
+export type PrintMask={width:number;height:number;alpha:Uint8ClampedArray;knockout?:true}
 export type Ink=readonly [number,number,number]
 
 // Appearance studies only. These are illustrative parameters, not paper or ink measurements.
@@ -154,13 +189,15 @@ export function renderCup(mesh:CupMesh,pose:Pose,size:number,mask:PrintMask|null
         const grain=((Math.imul(n^(n>>>6),1597334677)>>>27)-16)*.13
         const spec=a.reflection*s+b.reflection*w+c.reflection*t
         const reflection=spec/(.55+spec)
-        const paper=(1-coverage)*light
-        const pigmentLight=coverage*(foil?.46*light+.94*reflection:light)
+        const reserved=texture?.knockout===true
+        const under=reserved?(1-coverage)*light:0
+        const paper=reserved?(finish==='matte'?coverage*light:0):(1-coverage)*light
+        const pigmentLight=reserved&&finish==='matte'?0:coverage*(foil?.46*light+.94*reflection:light)
         const shine=grain+reflection*(4+coverage*(finish==='gloss'?112:foil?66:1))
         const p=n*4
-        rgba[p]=255*paper+pigment[0]*pigmentLight+shine
-        rgba[p+1]=254*paper+pigment[1]*pigmentLight+shine
-        rgba[p+2]=249*paper+pigment[2]*pigmentLight+shine
+        rgba[p]=255*paper+ink[0]*under+pigment[0]*pigmentLight+shine
+        rgba[p+1]=254*paper+ink[1]*under+pigment[1]*pigmentLight+shine
+        rgba[p+2]=249*paper+ink[2]*under+pigment[2]*pigmentLight+shine
         rgba[p+3]=255
       }
     }

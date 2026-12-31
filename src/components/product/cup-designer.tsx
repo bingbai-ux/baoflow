@@ -63,8 +63,8 @@ function imageSurfaceAvailable() {
   } catch { return false }
 }
 
-type Actions={onContinue?:Next;onStandard?:()=>void;review?:ReadCupReview}
-function Studio({item,scope,onContinue,review,onStandard}:{item:Item;scope:ClientScope}&Actions) {
+type Actions={mark:HTMLImageElement|null;onContinue?:Next;onStandard?:()=>void;review?:ReadCupReview}
+function Studio({item,scope,mark,onContinue,review,onStandard}:{item:Item;scope:ClientScope}&Actions) {
   const [ink,setInk]=useState<Colour>('indigo')
   const [proof,setProof]=useState<Proof|null>(null)
   const [busy,setBusy]=useState(false)
@@ -166,7 +166,7 @@ function Studio({item,scope,onContinue,review,onStandard}:{item:Item;scope:Clien
     </header>
     <div className="cup-layout">
       {referenceOnly?<CupReference dimensions={dimensions}/>:
-        <CupPreview dimensions={dimensions} ink={ink} print={proof?.print??null} unavailable={unavailable}/>}
+        <CupPreview mark={mark} dimensions={dimensions} ink={ink} print={proof?.print??null} unavailable={unavailable}/>}
       <div className="cup-config">
         <div className="cup-stock">
           <h2>標準仕様 <span>{product.specification.drawing?.version}</span></h2>
@@ -250,7 +250,7 @@ function Studio({item,scope,onContinue,review,onStandard}:{item:Item;scope:Clien
   </section>
 }
 
-export function CupDesigner({scope,offer,detail,onContinue,review,onStandard}:{
+export function CupDesigner({scope,offer,detail,mark,onContinue,review,onStandard}:{
   scope:ClientScope;offer:CatalogOffer;detail:CupDetail
 }&Actions) {
   const item=useMemo(()=>{
@@ -261,5 +261,5 @@ export function CupDesigner({scope,offer,detail,onContinue,review,onStandard}:{
     return <p role="alert" className="cup-stop">この商品の規格・寸法・閲覧権限を確認できません。商品を選び直してください。</p>
   const identity=[scope.actorId,scope.clientId,item.product.sku,item.product.specRevision,
     item.carton?.packingRevision,item.materialRevision,detail.basis.reference,item.dimensions,item.product.specification.drawing]
-  return <Studio key={JSON.stringify(identity)} item={item} scope={scope} onContinue={onContinue} onStandard={onStandard} review={review}/>
+  return <Studio key={JSON.stringify(identity)} item={item} scope={scope} mark={mark} onContinue={onContinue} onStandard={onStandard} review={review}/>
 }

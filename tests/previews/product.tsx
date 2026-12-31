@@ -1,3 +1,5 @@
+import { Suspense, use } from 'react'
+import { sampleLogo } from './product.logo.mjs'
 import { CupDesigner, type Next } from '../../src/components/product/cup-designer'
 import type { Product } from '../../src/lib/contracts/catalog'
 import { cupDimensions, sampleD1 } from '../../src/lib/product/catalog'
@@ -18,15 +20,6 @@ function unprintedD1(){
     if(!ctx)return null
     studio=createStudio(mesh)
     studio.draw(ctx,front,{width:1,height:1,alpha:new Uint8ClampedArray(1)},[0,0,0],'matte',false,false)
-    ctx.globalCompositeOperation='destination-over'
-    ctx.translate(.48*size,.923*size)
-    ctx.rotate(-.05)
-    ctx.scale(1,.17)
-    const occlusion=ctx.createRadialGradient(0,0,0,0,0,.29*size)
-    occlusion.addColorStop(0,'#20263d5c')
-    occlusion.addColorStop(1,'#39405e00')
-    ctx.fillStyle=occlusion
-    ctx.fillRect(-size,-size,size*2,size*2)
     const src=surface.toDataURL()
     if(ctx.isContextLost?.()||!src.startsWith('data:image/png;base64,'))return null
     // eslint-disable-next-line @next/next/no-img-element -- no optimizer or server in a self-contained local file
@@ -50,6 +43,14 @@ export function blankShape(){
 const review=()=>cupReviewForBuyer({product:cupOffer.product,detail:sampleD1,minimumUnits:100,
   carton:{...factoryPacking,materialRevision:sampleD1.material.revision}},buyer.clientId,null,[],null)
 
-export default function View({onContinue,onStandard}:{onContinue?:Next;onStandard?:()=>void}) {
-  return <CupDesigner scope={buyer} offer={cupOffer} detail={sampleD1} review={review} onContinue={onContinue} onStandard={onStandard}/>
+type PreviewActions={onContinue?:Next;onStandard?:()=>void}
+function BrandedCup({onContinue,onStandard}:PreviewActions) {
+  const mark=use(sampleLogo)
+  return <CupDesigner mark={mark} scope={buyer} offer={cupOffer} detail={sampleD1} review={review} onContinue={onContinue} onStandard={onStandard}/>
+}
+
+export default function View(actions:PreviewActions) {
+  return <Suspense fallback={<p role="status">サンプル柄を準備中です。</p>}>
+    <BrandedCup {...actions}/>
+  </Suspense>
 }

@@ -63,12 +63,13 @@ export function paintSurface(canvas:{getContext(type:'2d'):CanvasRenderingContex
   } catch { return false }
 }
 
-function openStudio(mesh:ReturnType<typeof cupMesh>) {
-  try {return createStudio(mesh)}
+function openStudio(mesh:ReturnType<typeof cupMesh>,onLost:()=>void) {
+  try {return createStudio(mesh,onLost)}
   catch {return null}
 }
 
-export function CupPreview({dimensions,ink,print,unavailable}:{
+export function CupPreview({dimensions,ink,print,mark,unavailable}:{
+  mark?:HTMLImageElement|null
   dimensions:CupDimensions;ink:Colour;print:PrintMask|null;unavailable:()=>void
 }) {
   const mesh=useMemo(()=>cupMesh(dimensions),[dimensions])
@@ -94,8 +95,9 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
   // Hold the last frame at its current size until the still view is visible.
   const moving=dragging||spin!=='idle'
   const size=simple?(moving?420:expanded?1104:920):(moving?(expanded?912:640):expanded?1700:1104)
+  useLayoutEffect(()=>{sample.current=null},[mesh,mark])
   useLayoutEffect(()=>{
-    light.current=openStudio(mesh)
+    light.current=openStudio(mesh,()=>setSimple(true))
     return ()=>{
       cancelAnimationFrame(anim.current)
       light.current?.dispose()
@@ -137,7 +139,7 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
     const target=canvas.current
     if(spin==='hidden'||spin==='playing'&&(document.hidden||target?.closest('[hidden]')))return
     const painted=paintSurface(target,ctx=>{
-      if (!print&&!sample.current) sample.current=samplePrint()
+      if (!print&&!sample.current) sample.current=samplePrint(mark,mesh.dimensions)
       const mask=print??sample.current
       if(light.current&&mask){
         try {
@@ -162,7 +164,7 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
     if (!painted) {unavailable();return}
     target?.addEventListener('contextlost',unavailable)
     return ()=>target?.removeEventListener('contextlost',unavailable)
-  },[mesh,pose,ink,print,size,finish,unavailable,expanded,magnify,ruler,simple,dim,spin])
+  },[mesh,pose,ink,print,mark,size,finish,unavailable,expanded,magnify,ruler,simple,dim,spin])
   function stop(){
     cancelAnimationFrame(anim.current)
     setSpin('idle')
@@ -170,7 +172,7 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
   function enlarge(){
     stop()
     // Retry only on explicit enlargement. Rotation and redraws stay in basic mode.
-    if(simple&&!light.current)light.current=openStudio(mesh)
+    if(simple&&!light.current)light.current=openStudio(mesh,()=>setSimple(true))
     setExpanded(true)
   }
   function rotateOnce(){
@@ -239,7 +241,7 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
     </figcaption>
     {simple&&<p className="cup-basic" role="status">高精細表示を利用できないため、簡易3Dで表示中です。</p>}
     <div className="cup-stage">
-      <div className="cup-surface" data-ground={Math.abs(pose.tilt)<42&&!ruler&&!magnify}>
+      <div className="cup-surface">
         <canvas ref={canvas} width={size} height={size} tabIndex={0} role="slider" aria-label="紙カップの3D回転"
           aria-describedby={hint} aria-valuemin={0} aria-valuemax={359} aria-valuenow={yaw}
           aria-valuetext={`横 ${yaw} 度、傾き ${Math.round(pose.tilt)} 度`}

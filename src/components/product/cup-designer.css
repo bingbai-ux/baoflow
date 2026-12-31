@@ -126,16 +126,6 @@
   width:100%;
   aspect-ratio:1;
 }
-.cup-surface[data-ground=true]:before {
-  content:"";
-  position:absolute;
-  bottom:4%;
-  left:28%;
-  width:55%;
-  height:14%;
-  background:radial-gradient(ellipse at 42% center,rgb(45 40 74 / 27%),transparent 68%);
-  filter:blur(3px);
-}
 .cup-surface canvas,.cup-surface svg {
   position:absolute;
   inset:0;
@@ -366,24 +356,14 @@
   position:relative;
   isolation:isolate;
   background:
-    radial-gradient(ellipse at 20% 17%,#fff9,transparent 59%),
-    radial-gradient(ellipse at 61% 117%,#fff8,transparent 50%),
-    linear-gradient(137deg,#e8edf9,#b9c7e7 79%,#a5b9df);
+    radial-gradient(ellipse at 56% 89%,#fbf7f0ad,transparent 53%),
+    radial-gradient(ellipse at 49% 32%,#f8f6f1,#ded9d4 54%,#bcb5ad 100%);
 }
 .cup-studio[data-studio] figcaption {position:relative;z-index:2;color:var(--ink)}
 .cup-sample,.cup-views,.cup-play {display:flex;align-items:center;gap:7px}
 .cup-page .cup-studio .cup-open,.cup-play button {padding:0 11px;border-radius:999px;font-size:13px;background:#ffffffcf}
 .cup-page .cup-studio .cup-open:hover,.cup-page .cup-play button:hover {color:var(--accent);background:white}
 .cup-studio[data-studio] .cup-stage {width:min(100%,59svh,564px)}
-.cup-studio[data-studio] .cup-surface[data-ground=true]:before {
-  left:21%;
-  width:63%;
-  height:10%;
-  bottom:3%;
-  transform:rotate(-3deg);
-  background:radial-gradient(ellipse closest-side at 42% 48%,#20263d65,#39405e33 47%,transparent 100%);
-  filter:blur(6px);
-}
 .cup-studio[data-studio] .cup-note {color:var(--ink)}
 .cup-studio .cup-basic {font-size:12px}
 .cup-studio .cup-views {margin-top:9px;flex-wrap:wrap;justify-content:center}
@@ -397,7 +377,15 @@
 .cup-page .work-dialog:has(.cup-studio)>div>header {z-index:3}
 .work-dialog .cup-studio[data-studio] {min-height:calc(94dvh - 53px);justify-content:center;padding:12px}
 .work-dialog .cup-studio[data-studio] .cup-stage {width:min(100%,max(200px,calc(94dvh - 188px)),1050px)}
-.cup-studio[data-detail=true] .cup-note {background:white;padding:3px 10px;border-radius:12px}
+.cup-studio[data-detail=true] .cup-note {
+  top:calc(100% + 4px);
+  bottom:auto;
+  padding:3px 10px;
+  border-radius:12px;
+  background:white;
+}
+.work-dialog .cup-studio[data-detail=true] .cup-views {margin-top:34px}
+.work-dialog .cup-studio[data-detail=true] .cup-stage {width:min(100%,max(200px,calc(94dvh - 219px)),1050px)}
 .cup-studio canvas:focus-visible {outline:2px solid var(--accent);outline-offset:2px}
 @media(max-width:950px) {
   .cup-page .cup-studio .cup-open,.cup-play button {min-height:44px;padding-inline:8px}
@@ -420,7 +408,6 @@
     flex:none;
   }
   .work-dialog .cup-studio[data-studio] .cup-note {max-width:85vw}
-  .cup-studio[data-studio] .cup-surface[data-ground=true]:before {filter:blur(3px)}
   .cup-page .cup-config fieldset {margin-block:8px}
   .cup-page .cup-config {padding:9px 16px}
   .cup-page .cup-next {margin-top:8px}
@@ -431,17 +418,11 @@
 .cup-light+.cup-finish {margin-left:8px}
 .cup-studio[data-dim=true] {
   background:
-    radial-gradient(ellipse at 84% 18%,#4c4858a8,transparent 54%),
-    radial-gradient(ellipse at 40% 100%,#53638db8,transparent 58%),
-    linear-gradient(143deg,#1b263b,#121727 67%,#27334b);
+    radial-gradient(ellipse at 73% 28%,#796a5f9e,transparent 58%),
+    radial-gradient(ellipse at 54% 82%,#5c606b,#292b30 62%,#16171b);
 }
 .cup-studio[data-dim=true] figcaption,
 .cup-studio[data-dim=true]:not([data-detail=true]) .cup-note {color:white}
-.cup-studio[data-dim=true] .cup-surface[data-ground=true]:before {
-  left:12%;
-  transform:rotate(3deg);
-  background:radial-gradient(ellipse closest-side at 58% 49%,#070b19e6,#0f162c78 52%,transparent 100%);
-}
 .cup-studio[data-dim=true] canvas:focus-visible {outline-color:white}
 .cup-studio[data-dim=true] .cup-play button {background:var(--fc-surface-card)}
 @media(max-width:420px){

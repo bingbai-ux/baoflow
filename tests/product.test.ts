@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { buyer, carton, cupOffer, exerciseNow, factoryPacking, paperCup, priceBook } from './fixtures/standard-cup'
 import { captureCupPricing, cupDimensions, cupReader, inspectCup, sampleD1 as detail } from '../src/lib/product/catalog'
 import { cupMesh, front, project, renderCup, rotate, type Pose } from '../src/lib/product/geometry'
+import { wallProfile } from '../src/lib/product/placement'
 import { designForQuote, imageHeader, inks, revise } from '../src/lib/product/artwork'
 import { reviewTier, type Product } from '../src/lib/contracts/catalog'
 import { MAX_ARTWORK_BYTES } from '../src/lib/process/artwork'
@@ -66,7 +67,9 @@ test('no inferred geometry for absent, stale, invalid or unverified dimensions',
   assert.throws(()=>cupDimensions(fields({coating:'両面PE'}),detail))
   assert.throws(()=>cupDimensions({...paperCup,specRevision:buyer.actorId},detail))
   assert.throws(()=>cupDimensions({...paperCup,basis:{kind:'approved',reference:'unknown'}},detail))
-  assert.throws(()=>cupMesh({...cupDimensions(paperCup,detail),thickness:0}))
+  const d=cupDimensions(paperCup,detail)
+  for(const patch of [{thickness:0},{thickness:1e-10},{floorInset:d.thickness+1e-10},{height:Infinity}])
+    assert.throws(()=>cupMesh({...d,...patch}))
 })
 test('true millimetre ratios, bead, foot and recessed interior at two different profiles',()=>{
   for(const product of [paperCup,fields({rim:94,base:61,height:130})]) {
@@ -85,6 +88,54 @@ test('true millimetre ratios, bead, foot and recessed interior at two different 
     const projected=project(mesh,{yaw:0,tilt:0},720)
     assert.ok(Math.abs(diameter(projected.map(p=>p.x))/diameter(projected.map(p=>p.y))-rim/height)<1e-9)
     assert.ok(mesh.triangles.every(i=>!!points[i]))
+  }
+})
+test('the rolled paper and recessed foot form a sealed skin without crossing the print surface',()=>{
+  for(const product of [paperCup,fields({rim:94,base:61,height:130})]){
+    const d=cupDimensions(product,detail), {vertices,triangles}=cupMesh(d)
+    const {foot,shoulder,rise}=wallProfile(d), bottom=-d.height/2
+    assert.ok(vertices.length<=10965&&triangles.length<=19712*3) // original software drawing budget
+    // Weld coincident positions at the UV seam, creases and axis in GPU precision.
+    const positions=new Map<string,number>()
+    const ids=vertices.map(p=>{
+      assert.ok(Math.abs(Math.hypot(p.nx,p.ny,p.nz)-1)<1e-9)
+      if(p.region===0){
+        const radius=shoulder-(shoulder-foot)*p.v, a=(p.u-.5)*Math.PI*2
+        assert.ok(p.v>=0&&p.v<=1&&Math.abs(p.y-bottom-rise*(1-p.v))<1e-9)
+        assert.ok(Math.hypot(p.x-radius*Math.sin(a),p.z-radius*Math.cos(a))<1e-9)
+      }else assert.equal(p.v,-1)
+      const key=[p.x,p.y,p.z].map(Math.fround).join(',')
+      if(!positions.has(key))positions.set(key,positions.size)
+      return positions.get(key)!
+    })
+    const edges=new Set<number>(), stride=positions.size
+    for(let i=0;i<triangles.length;i+=3){
+      for(let j=0;j<3;j++){
+        const a=ids[triangles[i+j]], b=ids[triangles[i+(j+1)%3]]
+        assert.notEqual(a,b)
+        assert.ok(!edges.has(a*stride+b))
+        edges.add(a*stride+b)
+      }
+    }
+    for(const edge of edges)assert.ok(edges.has((edge%stride)*stride+Math.floor(edge/stride)))
+
+    // A closed mesh can still self-intersect. Check the generating section,
+    // including the cut end of the roll and the rounded return below the base.
+    const profile=vertices.filter(p=>p.u===.5)
+    const band=(region:number)=>profile.filter(p=>p.region===region)
+    const lip=band(1), cut=lip.filter((p,i)=>i&&p.y===lip[i-1].y&&p.z===lip[i-1].z)
+    assert.equal(cut.length,2)
+    assert.ok(Math.abs(Math.hypot(cut[0].z-cut[1].z,cut[0].y-cut[1].y)-d.thickness)<1e-9)
+    for(const p of cut)assert.ok(p.y<bottom+rise&&p.z>shoulder)
+    for(const [a,b] of [[band(0).at(-1)!,lip[0]],[lip.at(-1)!,band(2)[0]]])
+      assert.ok(Math.hypot(a.z-b.z,a.y-b.y,a.nz-b.nz,a.ny-b.ny)<1e-9)
+    assert.ok(band(4).some(p=>p.y>bottom&&p.z<foot-d.thickness&&p.nz<0&&p.ny<0))
+    type Point=typeof profile[number]
+    const side=(a:Point,b:Point,p:Point)=>(b.z-a.z)*(p.y-a.y)-(b.y-a.y)*(p.z-a.z)
+    for(let i=1;i<profile.length;i++)for(let j=i+2;j<profile.length;j++){
+      const a=profile[i-1], b=profile[i], c=profile[j-1], e=profile[j]
+      assert.ok(side(a,b,c)*side(a,b,e)>=-1e-12||side(c,e,a)*side(c,e,b)>=-1e-12)
+    }
   }
 })
 test('true rotation moves the ink, exposes the inner floor and underside and clips no edges',()=>{
