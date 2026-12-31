@@ -40,7 +40,7 @@
 -      return await request()
 +      trace?.dispatch()
 +      const result=await request()
-+      trace?.finish('ok')
++      trace?.finish(signal?.aborted?'failed':'ok')
 +      return result
 +    } catch(error) {
 +      trace?.finish('failed')
@@ -70,7 +70,20 @@
 
 --- a/scripts/measure-phase1-observe.cjs
 +++ b/scripts/measure-phase1-observe.cjs
-@@ -43,4 +43,19 @@
+@@ -11,4 +11,12 @@
+   const match=target.pathname.match(/^\/rest\/v1\/(?:rpc\/)?([a-z_0-9]+)$/)
+   const category=match?.[1]??(target.pathname.startsWith('/auth/v1/')?'auth':'other')
++  // Independently count actual service calls at dispatch. Never join two
++  // pages only by a matching stage total.
++  if(process.env.BAO_TEST_MIXED==='1'){
++    const context=serving.getStore()
++    if(!context||context.done)spans.push([0])
++    else if(category==='phase1_handoff_summaries'||category==='phase1_customer_dates')context.counts.handoff++
++    else context.counts.read++
++  }
+   const start=performance.now()
+   let status=0
+@@ -43,4 +51,19 @@
  if(process.send&&process.env.BAO_TEST_MIXED==='1'){
    lag.enable()
 +  // This hook is installed only by the isolated mixed-load preload. Capture
@@ -90,18 +103,18 @@
 +  }})
    subscribe('http.server.request.start',({request,response})=>{
      // Only read the driver's synthetic step. Return an independent ordinal
-@@ -48,5 +63,5 @@
+@@ -48,5 +71,5 @@
      const tag=request.headers[marker]
      const step=/^[1-9][0-9]{0,7}$/.test(tag)?Number(tag):0
 -    const row={start:performance.now(),open:0,step,reply:slot+'-'+(++serial)}
-+    const row={start:performance.now(),open:0,step,reads:[],reply:slot+'-'+(++serial)}
++    const row={start:performance.now(),open:0,step,counts:{read:0,handoff:0},reads:[],reply:slot+'-'+(++serial)}
      if(step)response.setHeader(marker,row.reply)
      requests.set(response,row)
-@@ -64,5 +79,5 @@
+@@ -64,5 +87,5 @@
        spans.push([total])
      }else{
 -      spans.push([total,row.first-row.start,row.last-row.first,end-row.last,row.step,row.reply])
-+      spans.push([total,row.first-row.start,row.last-row.first,end-row.last,row.step,row.reply,row.reads])
++      spans.push([total,row.first-row.start,row.last-row.first,end-row.last,row.step,row.reply,row.reads,row.counts])
      }
    })
 --- a/scripts/measure-phase1-mixed.mjs
@@ -112,21 +125,22 @@
 +import {queueIntervals} from './hq-queue.mjs'
  import {randomUUID} from 'node:crypto'
  import {setTimeout as wait} from 'node:timers/promises'
-@@ -108,4 +109,24 @@
+@@ -108,4 +109,25 @@
    return {...distribution(deltas),negative:deltas.filter(n=>n<0).length}
  }
 +// Match the server reply to this exact page before using a single clock.
 +export function queuePages(base,size,clients,spans,calls){
 +  if(!Number.isSafeInteger(base)||base<0||!Number.isSafeInteger(size)||size<1||
 +    !Array.isArray(clients)||![...clients].every(c=>typeof c?.handoff==='boolean')||
-+    !Array.isArray(spans)||![...spans].every(s=>Array.isArray(s)&&s.length===7))return null
++    !Array.isArray(spans)||![...spans].every(s=>Array.isArray(s)&&s.length===8))return null
 +  const paired=pairedIntervals(base,size,clients,spans.map(s=>s.slice(0,6)))
 +  if(!paired)return null
 +  const pages=[]
 +  for(const span of spans){
-+    const [total,,,,step,,reads]=span
++    const [total,,,,step,,reads,counts]=span
 +    const result=queueIntervals(total,reads)
 +    if(!result||!result.readCount||result.handoffCount!==Number(clients[step-base-1].handoff)||
++      result.readCount!==counts?.read||result.handoffCount!==counts.handoff||
 +      Math.abs(result.wait+result.work+result.both+result.other-total)>1e-6)return null
 +    pages.push(result)
 +  }
@@ -137,19 +151,19 @@
 +
  function failureCode(response,origin){
    const status=String(response.status)
-@@ -271,5 +292,5 @@
+@@ -271,5 +293,5 @@
          const received=performance.now()
          const elapsed=received-ready
 -        clients[i]={reply:response.headers.get(marker),ms:received-sent}
 +        clients[i]={reply:response.headers.get(marker),ms:received-sent,handoff:u.role==='sales'}
          outside.push(received-sent)
          body.push(received-first)
-@@ -292,6 +313,16 @@
+@@ -292,6 +314,16 @@
      // The two clocks (local driver and Node server) are deliberately separate.
      const {spans}=end
 -    const linked=spans.filter(s=>s.length===6)
 -    const clientMinusServer=pairedIntervals(base,size,clients,spans)
-+    const linked=spans.filter(s=>s.length===7)
++    const linked=spans.filter(s=>s.length===8)
 +    const queue=queuePages(base,size,clients,spans,calls.length)
 +    if(!queue)checks.queueCoverage=1
 +    else{

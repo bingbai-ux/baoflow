@@ -111,11 +111,11 @@ try{
       // Add clock observations only to this disposable admission comparison.
       const prior=tree
       const probes=[
-        ['src/lib/supabase/read-queue.ts','45f956b637ff549ac36edc4d482a2a8a6e339d76','5ae189bb3243bf6bc8320b828cbabc929a2f338f'],
+        ['src/lib/supabase/read-queue.ts','45f956b637ff549ac36edc4d482a2a8a6e339d76','25a922a4719e0713e94c7db842d069cbfe94f560'],
         ['src/lib/supabase/read-transport.ts','660a0a8a813abb7ecbd334435c135dfe417c3227','09965bb75bdc4f41c141aafe42c9ef768af30211'],
         ['src/lib/handoffs/read-limit.ts','b1758ff1806658905f90ea0734df7815cc0485dd','0c6e14459151a4332846917976d85f000d587ec7'],
-        ['scripts/measure-phase1-observe.cjs','8adcf06f857c464a883cccc992ec71e2a885ddaf','c1f30f4781764a6a4cf05e763c71fd7739cfc7d6'],
-        ['scripts/measure-phase1-mixed.mjs','aa41f18988b2155ccac178cb59fbb6c54b2caa6e','071f35e0d78f8cbbc109d831187a27f5f3753354'],
+        ['scripts/measure-phase1-observe.cjs','8adcf06f857c464a883cccc992ec71e2a885ddaf','3488725f01d576d957cdd6efb78761be8f717469'],
+        ['scripts/measure-phase1-mixed.mjs','aa41f18988b2155ccac178cb59fbb6c54b2caa6e','e732125f760f7bab4ffec42b2fe62c5092c1bdb4'],
       ]
       for(const [file,expected] of probes)
         assert.equal(git(['rev-parse',prior+':'+file]),expected,'Review the timed source '+file)
