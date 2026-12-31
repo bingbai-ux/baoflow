@@ -10,11 +10,13 @@ const source:CupSource={buyer,product:paperCup,material:sampleD1.material,price:
   cartons:[{...factoryPacking,materialRevision:sampleD1.material.revision}]}
 const now=Date.parse(exerciseNow)
 const dealId='20000000-0000-4000-8000-000000000543',variantId='20000000-0000-4000-8000-000000000544'
-const selected={...source.supply,dealId,variantId,clientId:buyer.clientId,minimumUnits:100,quantity:100,
+const productId='20000000-0000-4000-8000-000000000546'
+const selected={...source.supply,dealId,productId,variantId,clientId:buyer.clientId,minimumUnits:100,quantity:100,
   quoteId:priceBook.tiers[0].quoteId!}
-const line={pcs_per_carton:100,carton_w_cm:23,carton_h_cm:33,carton_d_cm:23,gross_weight_kg:1.38,
+const line={product_id:productId,variant_id:variantId,quantity_unit:'個',quantity:100,spec_revision:paperCup.specRevision,
+  moq:100,pcs_per_carton:100,carton_w_cm:23,carton_h_cm:33,carton_d_cm:23,gross_weight_kg:1.38,
   unit_price_usd:0.1}
-const reply:CupReply={id:selected.quoteId,deal_id:dealId,factory_id:selected.factoryId,
+const reply:CupReply={status:'approved',id:selected.quoteId,deal_id:dealId,factory_id:selected.factoryId,
   variant_id:variantId,spec_revision:paperCup.specRevision,price_revision:priceBook.priceRevision,
   moq:100,quantity:100,quantity_unit:'個',selling_price_jpy:25.33,total_billing_jpy:2533,total_billing_tax_jpy:2787,
   factory_response:{line}}
@@ -44,7 +46,7 @@ test('the 20-unit supplier carton cannot use an unchanged customer price for a 1
     assert.match(result.reason,/入数/)
   }
   for(const r of [null,{...reply,factory_response:null},...[
-    {deal_id:variantId},{id:variantId},{factory_id:dealId},{variant_id:dealId},{moq:500},{quantity:200},
+    {status:'rejected' as const},{deal_id:variantId},{id:variantId},{factory_id:dealId},{variant_id:dealId},{moq:500},{quantity:200},
     {quantity_unit:'巻' as const},{spec_revision:dealId},{price_revision:variantId},{total_billing_tax_jpy:2786},
   ].map(edit=>({...reply,...edit}))]){
     const result=await linkedCupOffer(source,buyer,selected,r,now)
@@ -52,4 +54,16 @@ test('the 20-unit supplier carton cannot use an unchanged customer price for a 1
     assert.equal(result.offer.price,null)
   }
   assert.equal((await linkedCupOffer(source,buyer,selected,reply,Date.parse(priceBook.expiresAt)))?.state,'quote')
+})
+
+test('a matching row cannot hide a different quantity, SKU, revision or unit in the original supplier answer',async()=>{
+  for(const change of [{product_id:variantId},{variant_id:productId},{quantity_unit:'枚'},
+    {quantity:5000},{spec_revision:dealId},{moq:5000},{quantity_unit:null},{quantity:undefined}]){
+    const response={...reply,factory_response:{line:{...line,...change}}}
+    const result=await linkedCupOffer(source,buyer,selected,response,now)
+    assert.equal(result?.state,'quote')
+    assert.equal(result.offer.price,null)
+    assert.equal(result.offer.packing,null)
+    assert.match(result.reason,/回答の原本/)
+  }
 })

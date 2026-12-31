@@ -2,17 +2,17 @@ import type { DealQuote } from '../types'
 import type { ClientScope } from '../contracts/work'
 import {reviewTier} from '../contracts/catalog'
 import {artworkId} from '../process/artwork'
-import {validQuantity} from '../process/offer-format'
+import {quoteContext,validQuantity} from '../process/offer-format'
 import {cupReader, type CupSource} from './catalog'
 
 // Read-only projection of the reviewed line, not the incoming factory form.
 // No supplier, sales price, private drawing or case identifiers go to the buyer.
 export type CupReply = Pick<DealQuote,'id'|'deal_id'|'factory_id'|'quantity'|'quantity_unit'|'spec_revision'|
-  'price_revision'|'selling_price_jpy'|'total_billing_jpy'|'total_billing_tax_jpy'> & {
+  'price_revision'|'status'|'selling_price_jpy'|'total_billing_jpy'|'total_billing_tax_jpy'> & {
     variant_id:string|null; moq:number|null; factory_response:{line?:Record<string,unknown>}|null
   }
 export type SelectedCup = Readonly<{
-  dealId:string; clientId:string; variantId:string; quantity:number; minimumUnits:number
+  dealId:string; clientId:string; productId:string; variantId:string; quantity:number; minimumUnits:number
   quoteId:string; packingRevision:string; factoryId:string
 }>
 
@@ -30,9 +30,9 @@ export async function linkedCupOffer(source:CupSource,scope:ClientScope,
   const checked=reviewTier(offer,scope.clientId,selected.quantity,nowMs,'exercise')
   const r=reply
   if(!packing||!price||checked.state!=='review'||!r||
-    ![selected.dealId,selected.variantId,selected.quoteId,selected.factoryId,selected.packingRevision]
+    ![selected.dealId,selected.productId,selected.variantId,selected.quoteId,selected.factoryId,selected.packingRevision]
       .every(key=>typeof key==='string'&&artworkId.test(key))||
-    r.deal_id!==selected.dealId||r.variant_id!==selected.variantId||r.spec_revision!==product.specRevision||
+    r.status!=='approved'||r.deal_id!==selected.dealId||r.variant_id!==selected.variantId||r.spec_revision!==product.specRevision||
     r.factory_id!==selected.factoryId||r.factory_id!==source.supply.factoryId||
     selected.packingRevision!==packing.packingRevision||r.price_revision!==price.priceRevision||
     r.id!==selected.quoteId||r.id!==checked.tier.quoteId||r.quantity!==selected.quantity||
@@ -41,9 +41,16 @@ export async function linkedCupOffer(source:CupSource,scope:ClientScope,
     r.total_billing_jpy!==checked.tier.netJpy||r.total_billing_tax_jpy!==checked.tier.grossJpy)
     return hold('担当者が規格と見積条件を再確認します。')
   const line=r.factory_response?.line
+  // Match the original answer itself, not just the normalized row. A legacy
+  // answer without these identifiers is insufficient to prefill a repeat order.
+  if(!line||!quoteContext(r,{id:selected.variantId,quantity_unit:product.unit,
+      spec_revision:product.specRevision,requested_quantities:[selected.quantity]}).current||
+    line.product_id!==selected.productId||line.variant_id!==r.variant_id||line.spec_revision!==r.spec_revision||
+    line.quantity_unit!==r.quantity_unit||line.quantity!==r.quantity||line.moq!==r.moq)
+    return hold('担当者が回答の原本と採用された見積を再確認します。')
   const {length,width,height}=packing.outerMm
   // Each dimension is bound to its own axis. Never infer the carton from volume.
-  if(!line||line.pcs_per_carton!==packing.unitsPerCarton||
+  if(line.pcs_per_carton!==packing.unitsPerCarton||
     line.carton_w_cm!==width/10||line.carton_d_cm!==length/10||line.carton_h_cm!==height/10||
     line.gross_weight_kg!==packing.grossGrams/1000)
     return hold('担当者が箱の入数・外寸・重さを再確認します。')
