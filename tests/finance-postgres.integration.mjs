@@ -80,6 +80,7 @@ function session(project){
 
 // Release only after PostgreSQL confirms the other backend actually blocked.
 // The short local wait is bounded by statement_timeout even on a test failure.
+let verifiedWaits=0
 const lockWait=otherPid=>`do $lock$
     begin
       for i in 1..500 loop
@@ -95,6 +96,7 @@ async function race(first,second,otherPid,initial,repeat){
   await first.sql(lockWait(otherPid)+'; commit')
   const loser=await waiting
   assert.ok(!loser.failed,'Second connection did not finish safely')
+  verifiedWaits++
   return [winner,loser.value]
 }
 async function warehouseContention(first,second,otherPid){
@@ -109,6 +111,7 @@ async function warehouseContention(first,second,otherPid){
       const result=await run(tx)
       ready.resolve()
       await first.sql(lockWait(otherPid))
+      verifiedWaits++
       return result
     })})
     const contender=Promise.race([ready.promise,winner]).then(()=>repeat(second))
@@ -124,11 +127,31 @@ async function warehouseContention(first,second,otherPid){
   await assert.rejects(record(second,'other'),/受付番号/)
   await assert.rejects(record(second,request,()=>({...packet,documents:corrected})),/訂正/)
   const prior=await record(first)
-  assert.equal(prior.state,'review')
-  await first.sql(transferWarehouse)
-  await assert.rejects(record(second),/担当割当/)
+  assert.ok(prior.state==='review' && prior.holdId)
+  const pending=async()=>JSON.parse(await second.sql(`select jsonb_agg(jsonb_build_object('receipt',c,'job',w))
+    from exercise_warehouse_check c full join bao_jobs.work w on c.job_id=w.id`))
+  const before=await pending()
+  assert.equal(before.length,1)
+  assert.equal(before[0].receipt.request_id,request)
+  assert.equal(before[0].receipt.assignment_id,packet.assignment.id)
+  assert.equal(before[0].receipt.hold_id,prior.holdId)
+  assert.equal(before[0].job.result_id,before[0].receipt.receipt_id)
+
+  // Use the fixture's transfer statements inside compete's transaction. It
+  // commits only after observing the old owner's request waiting on the lock.
+  const transfer=transferWarehouse.trim().match(/^begin;\s*([\s\S]+);\s*commit$/i)
+  assert.ok(transfer,'Expected a single transfer transaction')
+  let oldReads=0
+  const oldInput=()=>{oldReads++;return packet}
+  await compete(db=>db.transaction(()=>first.sql(transfer[1])),
+    db=>assert.rejects(checkWarehouse(db,owner,request,ref,oldInput,{resume:prior.holdId}),/担当割当/))
+  assert.equal(oldReads,0)
+  assert.deepEqual(await pending(),before)
+  await assert.rejects(record(second,request,oldInput),/担当割当/)
+  assert.equal(oldReads,0)
   const current=await next(first,{resume:prior.holdId})
   assert.ok(current.state==='review' && current.holdId && current.holdId!==prior.holdId)
+  assert.deepEqual(await next(second,'read'),current)
 
   // The still-open second session has a valid-looking, but now stale, release.
   const stale={resume:current.holdId}
@@ -225,6 +248,7 @@ try{
       (one,two)=>race(first,second,b,asWarehouseStaff+one,asStaff(two)))
     step='warehouse monthly statement, hold and recovery under contention'
     await warehouseContention(first,second,b)
+    assert.equal(verifiedWaits,10)
     step='closing sessions'
   }finally{await Promise.all([first.close(),second.close()])}
 }catch{
@@ -232,4 +256,4 @@ try{
 }finally{
   sandbox.close()
 }
-console.log('PASS isolated PostgreSQL: 2 backends, 9 verified lock waits, 1 warehouse check, handoff, hold, recovery, journal retention and replay, 1 acceptance, 1 rejected competing bill, 1 draft, 1 journal match, 1 stock rejection, 1 cancellation, 1 dispatch, 20 left. Sandbox removed.')
+console.log('PASS isolated PostgreSQL: 2 backends, 10 verified lock waits, 1 warehouse check, handoff, hold, recovery, journal retention and replay, 1 acceptance, 1 rejected competing bill, 1 draft, 1 journal match, 1 stock rejection, 1 cancellation, 1 dispatch, 20 left. Sandbox removed.')
