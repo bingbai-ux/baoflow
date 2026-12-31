@@ -2,7 +2,7 @@ import type { DealQuote } from '../types'
 import type { ClientScope } from '../contracts/work'
 import {reviewTier} from '../contracts/catalog'
 import {artworkId} from '../process/artwork'
-import {supplyState,supplyToday} from '../process/supply-terms'
+import {readSupply,supplyState,supplyToday} from '../process/supply-terms'
 import {quoteContext,validQuantity} from '../process/offer-format'
 import {cupReader, type CupSource} from './catalog'
 
@@ -16,6 +16,19 @@ export type SelectedCup = Readonly<{
   dealId:string; clientId:string; productId:string; variantId:string; quantity:number; minimumUnits:number
   quoteId:string; packingRevision:string; factoryId:string
 }>
+
+// An Incoterm alone, punctuation or a placeholder does not identify a
+// handover location. Keep the supplied text private and unchanged.
+const unresolvedPlaces=new Set([
+  '', '未確認','未定','要確認','未確定','未設定','未記入','未入力','不明','確認中','後日','後日連絡','別途',
+  '別途連絡','なし','未指定','指定なし','応相談','調整中','na','tbd','tbc','tba','unknown','pending',
+  'tobeconfirmed','tobedetermined','tobeannounced','notapplicable',
+])
+function namedPlace(value:string) {
+  const key=value.normalize('NFKC').replace(/[\s\p{P}\p{S}\p{Cf}]/gu,'').toLowerCase()
+    .replace(/^(?:fca|exw)/,'').replace(/^(?:引渡し?場所|受渡し?場所|場所|納品先|location)/,'').replace(/(?:仮|です)$/,'')
+  return !unresolvedPlaces.has(key)
+}
 
 // Use with independently reloaded scope, selection and supply records. This
 // guards a repeat order against a mismatched past quote or a changed carton.
@@ -50,8 +63,9 @@ export async function linkedCupOffer(source:CupSource,scope:ClientScope,
     line.quantity_unit!==r.quantity_unit||line.quantity!==r.quantity||line.moq!==r.moq)
     return hold('担当者が回答の原本と採用された見積を再確認します。')
   // Customer prices and factory terms have independent deadlines.
-  if (!Number.isSafeInteger(nowMs)||Math.abs(nowMs)>8_640_000_000_000_000-9*3600_000||
-      supplyState(line.supply_terms,supplyToday(new Date(nowMs)))!=='valid')
+  const terms=readSupply(line.supply_terms)
+  if (!terms||!namedPlace(terms.named_place)||!Number.isSafeInteger(nowMs)||Math.abs(nowMs)>8_640_000_000_000_000-9*3600_000||
+      supplyState(terms,supplyToday(new Date(nowMs)))!=='valid')
     return hold('担当者が工場の引渡条件と見積期限を再確認します。')
   const {length,width,height}=packing.outerMm
   // Each dimension is bound to its own axis. Never infer the carton from volume.

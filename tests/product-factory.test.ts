@@ -82,3 +82,19 @@ test('factory offer expires at midnight in Japan even if the buyer price still a
     assert.ok(!JSON.stringify(locked).includes('合成出荷口'))
   }
 })
+
+test('unresolved handover locations always need a new quote, including full-width and punctuated placeholders',async()=>{
+  const prepare=(named_place:string)=>linkedCupOffer(source,buyer,selected,
+    {...reply,factory_response:{line:{...line,supply_terms:{...line.supply_terms,named_place}}}},now)
+  for(const place of ['未確認',' 未定 ','要確認','未確定','確認中','未 確 認','後日連絡','未定（仮）','未記入',
+    'ＴＢＤ','（Ｎ／Ａ）','---','？','未\u200b定','Unknown','To be confirmed','Pending','FCA','ＥＸＷ　Ｎ／Ａ','引渡し場所：未定','未確認です','TBA']){
+    const result=await prepare(place)
+    assert.equal(result?.state,'quote',place)
+    assert.deepEqual([result.offer.price,result.offer.packing,result.manufacture],[null,null,false])
+    assert.match(result.reason,/引渡条件/)
+  }
+  const named=await prepare('青葉倉庫 第2出荷口')
+  assert.equal(named?.state,'review')
+  assert.equal(named.manufacture,false)
+  assert.ok(!JSON.stringify(named).includes('青葉倉庫'))
+})

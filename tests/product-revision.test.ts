@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { buyer, carton, factoryPacking, paperCup, sales, exerciseNow } from './fixtures/standard-cup'
 import { inspectCup, cupDimensions, cupReader, sampleD1 } from '../src/lib/product/catalog'
-import { cupChecklist, cupReviewForBuyer, checkCupRecords, stageCup, type CupRevision, type RecordOfReview, type LinkedProof } from '../src/lib/product/revision'
+import { reviewedCup, cupChecklist, cupReviewForBuyer, checkCupRecords, stageCup, type CupRevision, type RecordOfReview, type LinkedProof } from '../src/lib/product/revision'
 import { artworkLayout, centred, wallProfile, wrapArtwork } from '../src/lib/product/placement'
 import { revise } from '../src/lib/product/artwork'
 import type { Product } from '../src/lib/contracts/catalog'
@@ -10,7 +10,8 @@ import type { Product } from '../src/lib/contracts/catalog'
 const id=(i:number)=>'20000000-0000-4000-8000-'+String(i).padStart(12,'0')
 const basis=(reference:string)=>({kind:'synthetic' as const,reference})
 const admin={role:'admin' as const,actorId:id(1)}
-const master:CupRevision={product:paperCup,detail:sampleD1,minimumUnits:100,
+const diagram={id:id(18),version:'D1',sha256:'a'.repeat(64)}
+const master:CupRevision={product:paperCup,detail:sampleD1,minimumUnits:100,diagram,
   carton:{...factoryPacking,materialRevision:sampleD1.material.revision}}
 const product:Product={...paperCup,specRevision:id(2),basis:basis('DEMO-CUP / D2'),
   specification:{...paperCup.specification,fields:{...paperCup.specification.fields,rim:92,base:57,height:116},
@@ -46,17 +47,21 @@ test('replacement D2 is a distinct review copy with no price, proof, old revisio
     assert.throws(()=>stageCup(admin,[master],{...second,...edit},buyer))
 })
 
-test('rights, product review and latest two-party proof have independent evidence and never permit manufacture',()=>{
+function approvalSample(){
   const {ref}=revise(buyer,paperCup,'green')
-  const pin={specRevision:paperCup.specRevision,packingRevision:carton.packingRevision,materialRevision:'M1',
-    factoryId:factoryPacking.factoryId,designId:ref.id,designRevision:ref.revision,clientId:buyer.clientId}
+  const pin={...reviewedCup(master),designId:ref.id,designRevision:ref.revision,clientId:buyer.clientId}
   const records:RecordOfReview[]=(['drawing','material','packing','food','rights'] as const).map((item,i)=>({
     ...pin,item,state:'verified',recordId:id(i+20),reviewerId:id(i+30)}))
   const binding={dealId:id(40),variantId:id(41),orderId:id(42)}
   const proof={id:id(44),version:'1',digest:'1'.repeat(64),at:exerciseNow,
     decisions:(['client','factory'] as const).map(party=>({party,verdict:'approve' as const,basis:'演習',at:exerciseNow}))}
   const link:LinkedProof={...pin,...binding,digest:proof.digest,proofId:proof.id,proof:{
-    ...binding,revision:pin.specRevision,label:'見本',role:'staff',started:false,diagram:null,history:[proof]}}
+    ...binding,revision:pin.specRevision,label:'見本',role:'staff',started:false,diagram:structuredClone(diagram),history:[proof]}}
+  return {ref,pin,records,proof,link}
+}
+
+test('rights, product review and latest two-party proof have independent evidence and never permit manufacture',()=>{
+  const {ref,pin,records,proof,link}=approvalSample()
   const read=(items:RecordOfReview[],p:LinkedProof|null)=>checkCupRecords(master,buyer.clientId,ref,items,p)
   assert.deepEqual(read(records,link),{missing:[],mode:'quote',manufacture:false})
   const buyerView=cupReviewForBuyer(master,buyer.clientId,ref,records,link)
@@ -66,7 +71,7 @@ test('rights, product review and latest two-party proof have independent evidenc
   assert.equal(checked(buyerView,{...ref,revision:id(256)}),4)
   for (const field of ['packingRevision','materialRevision','clientId','sku','specRevision'])
     assert.equal(checked({...buyerView,[field]:id(602)}),0)
-  for (const internal of [pin.factoryId,records[0].recordId,link.digest,link.proofId,link.orderId])
+  for (const internal of [pin.factoryId,records[0].recordId,link.digest,link.proofId,link.orderId,diagram.id,diagram.sha256])
     assert.ok(!JSON.stringify(buyerView).includes(internal))
   assert.deepEqual(read(records,null).missing,['clientProof','factoryProof'])
   assert.deepEqual(read(records.slice(1),link).missing,['drawing'])
@@ -96,6 +101,71 @@ test('rights, product review and latest two-party proof have independent evidenc
   const corrected=structuredClone(link)
   corrected.proof.history[0].decisions[0].verdict='return'
   assert.deepEqual(read(records,corrected).missing,['clientProof','factoryProof'])
+})
+
+test('a version label cannot retain the seven reviews after a drawing, material, geometry or carton change',()=>{
+  const {ref,records,link}=approvalSample()
+  const approved=cupReviewForBuyer(master,buyer.clientId,ref,records,link)
+  const compare=(next:CupRevision)=>{
+    const status=checkCupRecords(next,buyer.clientId,ref,records,link)
+    assert.equal(status.missing.length,7)
+    assert.equal(status.manufacture,false)
+    const review=cupReviewForBuyer(next,buyer.clientId,ref,records,link)
+    assert.deepEqual(review.verified,[])
+  }
+  const {specification}=paperCup
+  const edits:CupRevision[]=[
+    ...[{number:'REPLACED'},{version:'D2'},{position:'背面'}].map(edit=>({...master,product:{...paperCup,
+      specification:{...specification,drawing:{...specification.drawing!,...edit}}}})),
+    {...master,product:{...paperCup,specification:{...specification,fields:{...specification.fields,rim:92}}}},
+    {...master,product:{...paperCup,basis:basis('改訂版')}},
+    {...master,detail:{...sampleD1,rollRadiusMm:1.8}},
+    {...master,detail:{...sampleD1,basis:basis('表示差替え')}},
+    {...master,detail:{...sampleD1,material:{...sampleD1.material,basis:basis('素材差替え')}}},
+    ...[{grossGrams:1600},{outerMm:{...carton.outerMm,length:225}},{basis:basis('箱差替え')}].map(edit=>
+      ({...master,carton:{...master.carton,packing:{...carton,...edit}}})),
+  ]
+  for(const changed of edits){
+    compare(changed)
+    const item=inspectCup({product:changed.product,packing:changed.carton.packing,price:null},changed.detail)
+    assert.ok(cupChecklist(item,buyer.clientId,ref,approved).every(row=>!row.verified))
+  }
+  compare({...master,minimumUnits:200})
+  compare({...master,diagram:null})
+  for(const patch of [{version:'D2'},{id:id(303)},{sha256:'c'.repeat(64)}]){
+    const changed={...diagram,...patch}
+    compare({...master,diagram:changed})
+    const wrong={...link,proof:{...link.proof,diagram:changed}}
+    assert.deepEqual(checkCupRecords(master,buyer.clientId,ref,records,wrong).missing,['clientProof','factoryProof'])
+  }
+  assert.throws(()=>reviewedCup({...master,diagram:null}),/図面/)
+  const noDrawing={...link,proof:{...link.proof,diagram:null}}
+  assert.deepEqual(checkCupRecords(master,buyer.clientId,ref,records,noDrawing).missing,['clientProof','factoryProof'])
+  const old=records.map(r=>r.item==='rights'?{...r,content:'different'}:r)
+  assert.deepEqual(checkCupRecords(master,buyer.clientId,ref,old,link).missing,['rights'])
+  assert.deepEqual(checkCupRecords(master,buyer.clientId,ref,records,{...link,content:'different'}).missing,
+    ['clientProof','factoryProof'])
+})
+
+test('foreign artwork IDs and rights declarations cannot become buyer evidence',()=>{
+  const {ref,records,link}=approvalSample()
+  for(const edit of [{clientId:id(81)},{specRevision:id(82)},{sku:'OTHER'},{id:'invalid'}]){
+    const other={...ref,id:id(83),revision:id(84),...edit}
+    const view=cupReviewForBuyer(master,buyer.clientId,other,records,link)
+    assert.equal(Object.hasOwn(view,'designId'),false)
+    assert.equal(Object.hasOwn(view,'designRevision'),false)
+    assert.ok(!JSON.stringify(view).includes(other.revision))
+    assert.deepEqual(view.verified,['drawing','material','packing','food'])
+  }
+  const claimed={...ref,rights:'cleared' as const}
+  const noRights=records.filter(row=>row.item!=='rights')
+  assert.deepEqual(checkCupRecords(master,buyer.clientId,claimed,noRights,link).missing,['rights'])
+  assert.equal(checkCupRecords(master,buyer.clientId,claimed,noRights,link).manufacture,false)
+  const foreign=records.map(row=>({...row,clientId:id(89)}))
+  const withheld=cupReviewForBuyer(master,buyer.clientId,ref,foreign,{...link,clientId:id(89)})
+  assert.deepEqual(withheld.verified,[])
+  assert.ok(!JSON.stringify(withheld).includes(ref.id))
+  assert.ok(!JSON.stringify(withheld).includes(ref.revision))
 })
 
 test('the flat artwork stays the same width near the rim and base of a tapered cup',()=>{

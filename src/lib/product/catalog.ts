@@ -99,7 +99,8 @@ export function inspectCup(offer:CatalogOffer,detail:CupDetail) {
   const dimensions=cupDimensions(product,detail)
   const carton=publicPacking(product,offer.packing)
   const cubicMetres=carton && carton.outerMm.length*carton.outerMm.width*carton.outerMm.height/1e9
-  return {product,dimensions,carton,cubicMetres,materialRevision:detail.material.revision}
+  return {product,dimensions,carton,cubicMetres,materialRevision:detail.material.revision,
+    materialReference:detail.material.basis.reference,detailReference:detail.basis.reference}
 }
 
 // Material, selected factory and revision must agree before the carton can be

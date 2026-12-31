@@ -1,7 +1,7 @@
 import type { DesignRef, FactoryPacking, Product } from '../contracts/catalog'
 import { sameProduct } from '../contracts/catalog'
 import type { StaffScope } from '../contracts/work'
-import { artworkId, artworkDigest, proofState, type Proof } from '../process/artwork'
+import { artworkId, artworkDigest, proofState, type Drawing, type Proof } from '../process/artwork'
 import { inspectCup, type CupDetail, type CupSource } from './catalog'
 
 // Review happens on the supply side. Nothing here grants clearance or routes a
@@ -11,11 +11,12 @@ export type CupRevision=Readonly<{
   detail:CupDetail
   carton:FactoryPacking & {materialRevision:string}
   minimumUnits:number
+  diagram?:Drawing|null
 }>
 export type ReviewItem='drawing'|'material'|'packing'|'food'|'rights'
 type Check=ReviewItem|'clientProof'|'factoryProof'
 type Reference=Readonly<{
-  specRevision:string; materialRevision:string; packingRevision:string; factoryId:string
+  specRevision:string; materialRevision:string; packingRevision:string; factoryId:string; content:string
 }>
 export type RecordOfReview=Reference & Readonly<{
   item:ReviewItem; recordId:string; reviewerId:string; state:'verified'|'waiting'|'declined'
@@ -28,6 +29,36 @@ function checkMaster({product,detail,carton,minimumUnits}:CupRevision) {
   if (!inspected.carton||!artworkId.test(carton.factoryId)||carton.materialRevision!==detail.material.revision||
       !Number.isSafeInteger(minimumUnits)||minimumUnits<=0) throw Error('工場ごとの梱包版・素材・最低数量を確認してください。')
   return inspected
+}
+
+// inspectCup builds these public fields explicitly in a fixed order. No raw
+// supplier object, proof, quotation or file identity is sent to the preview.
+function publicContent(item:ReturnType<typeof inspectCup>) {
+  return JSON.stringify([item.product,item.dimensions,item.carton,item.materialRevision,
+    item.materialReference,item.detailReference])
+}
+
+// This comparison value is taken when the existing evidence is reviewed.
+// It is not a signature or a user-supplied proof of approval.
+function reviewContent(master:CupRevision,item:ReturnType<typeof inspectCup>) {
+  const file=master.diagram
+  if (!file||!artworkId.test(file.id)||!artworkDigest.test(file.sha256)||
+      file.version!==item.product.specification.drawing?.version) return null
+  return JSON.stringify([publicContent(item),master.carton.factoryId,master.minimumUnits,
+    file.id,file.version,file.sha256])
+}
+
+export function reviewedCup(master:CupRevision):Reference {
+  const item=checkMaster(master)
+  const content=reviewContent(master,item)
+  if (!content) throw Error('図面の原本と規格の版を確認してください。')
+  return {content,specRevision:master.product.specRevision,materialRevision:item.materialRevision,
+    packingRevision:master.carton.packing.packingRevision,factoryId:master.carton.factoryId}
+}
+
+function ownDesign(product:Product,clientId:string,design:DesignRef|null):design is DesignRef {
+  return !!design&&design.clientId===clientId&&sameProduct(product,design)&&
+    [clientId,design.id,design.revision].every(value=>typeof value==='string'&&artworkId.test(value))
 }
 
 // A complete replacement, never a patch to D1. A previously quoted quantity,
@@ -99,25 +130,26 @@ function intact(proof:Proof) {
 }
 export function checkCupRecords(master:CupRevision,clientId:string,design:DesignRef|null,
   records:readonly RecordOfReview[],link:LinkedProof|null) {
-  checkMaster(master)
-  const {product,detail,carton}=master
+  const content=reviewContent(master,checkMaster(master))
+  const {product,detail,carton,diagram}=master
+  const owned=ownDesign(product,clientId,design)
   const checks:ReviewItem[]=['drawing','material','packing','food','rights']
   const missing:Check[]=checks.filter(item=>{
     const artwork=item==='rights'
     const found=records.filter(r=>r.item===item&&r.specRevision===product.specRevision&&
       r.factoryId===carton.factoryId&&r.packingRevision===carton.packing.packingRevision&&
-      r.materialRevision===detail.material.revision&&(!artwork||!!design&&sameProduct(design,product)&&
-        artworkId.test(clientId)&&design.clientId===clientId&&r.clientId===clientId&&
-        artworkId.test(design.id)&&r.designId===design.id&&artworkId.test(design.revision)&&r.designRevision===design.revision))
+      r.materialRevision===detail.material.revision&&(r.clientId===undefined||r.clientId===clientId)&&
+      (!artwork||owned&&r.clientId===clientId&&r.designId===design.id&&r.designRevision===design.revision))
     const [r]=found
-    return found.length!==1||r.state!=='verified'||!artworkId.test(r.recordId)||!artworkId.test(r.reviewerId)||
+    return !content||found.length!==1||r.content!==content||r.state!=='verified'||!artworkId.test(r.recordId)||!artworkId.test(r.reviewerId)||
       records.some(other=>other!==r&&other.recordId===r.recordId)
   })
   const proof=link?.proof
   const verdict=proof&&intact(proof)?proofState(proof):null
-  const bound=link&&proof&&verdict?.latest&&design&&sameProduct(design,product)&&
-    [clientId,link.dealId,link.variantId,link.orderId,link.proofId,design.id,design.revision].every(id=>artworkId.test(id))&&
-    link.clientId===clientId&&design.clientId===clientId&&link.designId===design.id&&link.designRevision===design.revision&&
+  const bound=link&&proof&&verdict?.latest&&owned&&content&&link.content===content&&
+    diagram&&proof.diagram?.id===diagram.id&&proof.diagram.version===diagram.version&&proof.diagram.sha256===diagram.sha256&&
+    [link.dealId,link.variantId,link.orderId,link.proofId].every(id=>artworkId.test(id))&&
+    link.clientId===clientId&&link.designId===design.id&&link.designRevision===design.revision&&
     link.specRevision===product.specRevision&&link.materialRevision===detail.material.revision&&
     link.factoryId===carton.factoryId&&link.packingRevision===carton.packing.packingRevision&&
     proof.dealId===link.dealId&&proof.variantId===link.variantId&&proof.orderId===link.orderId&&
@@ -132,22 +164,26 @@ export function checkCupRecords(master:CupRevision,clientId:string,design:Design
 // the approval itself. Selecting a new local image invalidates all artwork checks.
 export const cupChecks={drawing:'図面',material:'素材',packing:'梱包',food:'食品適合',
   rights:'画像の権利',clientProof:'顧客の校正',factoryProof:'工場の校正'} as const satisfies Record<Check,string>
+const needsDesign=(key:Check)=>key==='rights'||key==='clientProof'||key==='factoryProof'
 export function cupReviewForBuyer(...args:Parameters<typeof checkCupRecords>) {
   const [master,clientId,design]=args
   const {missing}=checkCupRecords(...args)
   const {product,carton,detail}=master
+  const verified=(Object.keys(cupChecks) as Check[]).filter(item=>!missing.includes(item))
+  const artwork=ownDesign(product,clientId,design)&&verified.some(needsDesign)
+    ?{designId:design.id,designRevision:design.revision}:{}
   return {clientId,sku:product.sku,specRevision:product.specRevision,packingRevision:carton.packing.packingRevision,
-    materialRevision:detail.material.revision,designId:design?.id,designRevision:design?.revision,
-    verified:(Object.keys(cupChecks) as Check[]).filter(item=>!missing.includes(item))}
+    materialRevision:detail.material.revision,publicContent:publicContent(checkMaster(master)),...artwork,verified}
 }
 export type CupReview=ReturnType<typeof cupReviewForBuyer>
 export function cupChecklist(item:ReturnType<typeof inspectCup>,clientId:string,design:DesignRef|null,review?:CupReview) {
   const matches=review&&review.clientId===clientId&&sameProduct(item.product,review)&&!!item.carton&&
-    item.carton.packingRevision===review.packingRevision&&item.materialRevision===review.materialRevision
-  const sameDesign=matches&&!!design&&sameProduct(item.product,design)&&design.clientId===clientId&&
+    item.carton.packingRevision===review.packingRevision&&item.materialRevision===review.materialRevision&&
+    review.publicContent===publicContent(item)
+  const sameDesign=matches&&ownDesign(item.product,clientId,design)&&
     review.designId===design.id&&review.designRevision===design.revision
   return (Object.keys(cupChecks) as Check[]).map(key=>({
     label:cupChecks[key],verified:!!(matches&&review.verified.includes(key)&&
-      (!['rights','clientProof','factoryProof'].includes(key)||sameDesign)),
+      (!needsDesign(key)||sameDesign)),
   }))
 }
