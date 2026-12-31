@@ -12,9 +12,9 @@ const base='87483f88980ba9a2ce25ae975ea8410ca56094b1'
 const perf='e101c8297b90c0f60157662c3f9fb981ac2296c7'
 const phase1='d3c60a9815b451a95325f0e14e1181233a575f2b'
 const fixed=/^[a-f0-9]{40}$/
-if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--timing-candidate','--admission-candidate','--html'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
+if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--journey-candidate','--journey-ui-candidate','--timing-candidate','--admission-candidate','--html'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
     process.argv.length!==(mode==='--html'?9:8)||mode==='--html'&&!out?.endsWith('.html')){
-  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--ui-candidate|--intake-candidate|--timing-candidate|--admission-candidate|--html <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
+  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--ui-candidate|--intake-candidate|--journey-candidate|--journey-ui-candidate|--timing-candidate|--admission-candidate|--html <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
 }
 const env={PATH:process.env.PATH,HOME:process.env.HOME,TMPDIR:process.env.TMPDIR,LANG:process.env.LANG,
   NEXT_TELEMETRY_DISABLED:'1',SUPABASE_TELEMETRY_DISABLED:'1',GIT_TERMINAL_PROMPT:'0'}
@@ -110,22 +110,29 @@ try{
     console.log('Isolated timing only. Original tree',unmodified)
   }else if(mode.endsWith('-candidate')){
     const unmodified=tree
-    // The intake proposal changes one test only. The normal UI comparison
-    // always runs the original 94 upstream tests verbatim.
-    const checks=mode==='--intake-candidate'?[
+    // Only the two explicit journey modes add a wait to the original or full UI tree.
+    const checks=mode==='--journey-candidate'?[]:mode==='--intake-candidate'?[
       ['intake','tests/e2e/process-stage6.spec.ts','d1df640f261188598ccce9637a6a79d18236e899'],
     ]:[
       ['invoice','src/components/process/invoice-panel.tsx','5f112010e78da6ad2f0972b1e6c5f2b7923d7a27'],
       ['chat','src/components/chat/case-chat.tsx','7e47176e197dfe282d3ba2c9b95657d7501a771d'],
       ['tax','src/lib/process/invoice-format.ts','dd2d5cc8bb39bbc788b2fb47c31d53d0d0bd6012'],
     ]
-    for(const [sample,path,expected] of checks.slice(0,mode==='--invoice-candidate'?1:checks.length)){
+    if(mode==='--journey-candidate'||mode==='--journey-ui-candidate'){
+      checks.push(['journey','tests/e2e/invite-journey.spec.ts','0433a9cc22d4f942b52d03e6e1e02dab46dc13b2','3232c96d2da54c453f120f28f47faf58e92fce07'])
+    }
+    for(const [sample,path,expected,after] of checks.slice(0,mode==='--invoice-candidate'?1:checks.length)){
       assert.equal(git(['rev-parse',tree+':'+path]),expected,'Review upstream changes in '+path)
+      if(sample==='journey'){
+        assert.equal(git(['rev-parse',phase1+':'+path]),expected)
+        console.log('Journey comparison base',tree)
+      }
       const patch=execFileSync('git',['show',gate+':tests/hq-'+sample+'.patch'],{env})
       applyDiff(patch)
       const next=git(['write-tree'],index)
       assert.equal(git(['diff','--name-only',tree,next]),path)
       assert.match(git(['ls-tree',next,'--',path]),/^100644 blob /)
+      if(after)assert.equal(git(['rev-parse',next+':'+path]),after,'Review the candidate change in '+path)
       tree=next
     }
     console.log('Test-only correction',mode,'unmodified tree',unmodified)

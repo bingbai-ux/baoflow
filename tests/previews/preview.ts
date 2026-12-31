@@ -19,6 +19,7 @@ export async function previewHtml(name: Preview) {
   if (!['product','commerce','finance','growth','handoff'].includes(name)) throw Error('Unknown exercise')
   // Only the explicit integration run needs the five independent review branches.
   const screens = name === 'handoff' ? `import Product,{blankShape} from './tests/previews/product'
+    import {MaterialStudy} from './tests/previews/product.materials'
     import CheckoutDemo,{ReceiptCheck} from './tests/previews/commerce'
     const shape=blankShape()
     const Commerce=props=><CheckoutDemo {...props} shape={shape}/>
@@ -35,7 +36,7 @@ export async function previewHtml(name: Preview) {
       if(!book)throw Error('対象の使用量を照合できません')
       return {usageFor,readUsage:()=>book.read().current}
     }
-    const screens={Product,Commerce,ReceiptCheck,Finance,Overview,Growth,makeUsage,Sites:()=> <Enterprise prepare={prepareSites}/>}` : 'const screens={}'
+    const screens={Product,Materials:MaterialStudy,Commerce,ReceiptCheck,Finance,Overview,Growth,makeUsage,Sites:()=> <Enterprise prepare={prepareSites}/>}` : 'const screens={}'
   const start = `import {createRoot} from 'react-dom/client'
     import View from './tests/previews/${name}'
     ${screens}

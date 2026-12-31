@@ -10,24 +10,31 @@ const [mode,group]=process.argv.slice(2)
 const root=realpathSync('.')
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8'}).trim()
 assert.ok(process.argv.length<=4&&['--built','--dev'].includes(mode)&&
-  [undefined,'--issuer','--focused','--intake','--check-intake','--support','--auth','--journey'].includes(group)&&process.env.BAO_TEST_STACK==='isolated','Specify isolated test mode')
+  [undefined,'--issuer','--focused','--intake','--check-intake','--support','--auth','--journey','--check-journey'].includes(group)&&process.env.BAO_TEST_STACK==='isolated','Specify isolated test mode')
 assert.ok(/^bao-hq-review-[a-zA-Z0-9]{6}$/.test(basename(root))&&
   root.startsWith(realpathSync(tmpdir())+'/')&&git('branch','--show-current')===''&&
   git('log','-1','--format=%s')==='Ephemeral offline BAO review only','A disposable #15 workspace is required')
 assert.equal(git('status','--porcelain','--untracked-files=no'),'')
 const intake='tests/e2e/process-stage6.spec.ts'
 const check=group==='--check-intake'
-assert.equal(git('diff','--name-only','d3c60a9815b451a95325f0e14e1181233a575f2b','HEAD','--',
+const phase1='d3c60a9815b451a95325f0e14e1181233a575f2b'
+const journey='tests/e2e/invite-journey.spec.ts'
+const checkJourney=group==='--check-journey'
+assert.equal(git('diff','--name-only',phase1,'HEAD','--',
   'playwright*.config.ts','tests/e2e','tests/fixtures/supabase.mjs',
-  'tests/fixtures/auth-invite.mjs','tests/fixtures/invite-journey.mjs'),check?intake:'')
+  'tests/fixtures/auth-invite.mjs','tests/fixtures/invite-journey.mjs'),check?intake:checkJourney?journey:'')
 if(check)assert.equal(git('rev-parse','HEAD:'+intake),'c7c5061e003c44468b5159bce8e9ef225ebc250e')
+if(checkJourney){
+  assert.equal(git('rev-parse',phase1+':'+journey),'0433a9cc22d4f942b52d03e6e1e02dab46dc13b2')
+  assert.equal(git('ls-tree','HEAD','--',journey),'100644 blob 3232c96d2da54c453f120f28f47faf58e92fce07\t'+journey)
+}
 assert.ok(!['.env','.env.local','.env.production','.env.production.local','.env.development','.env.development.local',
   ...(mode==='--built'?['.next']:[])].some(f=>existsSync(f)))
 // The support and preparation suites share a server configuration but reset
 // their fixtures in separate processes. Invites have distinct browser origins,
 // so they must be compiled with their own local URLs, even for a built run.
 const plans=group==='--support'?['ordinary','preparation']:group==='--auth'?['auth']:
-  group==='--journey'?['journey']:['process']
+  group==='--journey'||checkJourney?['journey']:['process']
 async function validate(plan){
   const suffix=plan==='ordinary'?'':plan+'.'
   const cfg=(await import('../playwright.'+suffix+'config.ts')).default

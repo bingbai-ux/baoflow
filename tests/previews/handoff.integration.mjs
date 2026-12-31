@@ -18,7 +18,7 @@ import {prepareSites} from './hq-orders.mjs'
 const {buyer,paperCup,priceBook,carton,factoryPacking,order100,exerciseNow,sales}=fixture
 const time=Date.parse(exerciseNow)
 
-const routes=new Set(['共通デザイン','商品・入稿','購入','入金','在庫','営業','法人','マイページ','経営','案件進行'])
+const routes=new Set(['共通デザイン','商品・入稿','素材比較','購入','入金','在庫','営業','法人','マイページ','経営','案件進行'])
 async function operate(page,name) {
   if (routes.has(name)) {
     await page.getByRole('button',{name:'画面一覧',exact:true}).press('Enter')

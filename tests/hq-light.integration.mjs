@@ -25,16 +25,15 @@ async function mark(page) {
 function positions() {
   const rise=110-1.65, top=45-2*1.65+.35, foot=27.5
   const slant=Math.hypot(rise,top-foot),slope=(top-foot)/slant
-  const scale=Math.hypot(110,90)*1.025, roll=-.146
+  const scale=Math.hypot(110,90)*1.025
   const cell=foot*1.7/6
   return pattern.map((row,j)=>[...row].map((_,i)=>{
     const across=(i-2.5)*cell
     const out=top/slope-slant/2-(j-1.5)*cell
     const radial=Math.hypot(across,out)*slope, yaw=Math.atan2(across,out)/slope
     const x=radial*Math.sin(yaw), y=rise*(radial-foot)/(top-foot)-55
-    const depth=1-radial*Math.cos(yaw)/(scale*3.05)
-    return [.5+(x*Math.cos(roll)-y*Math.sin(roll))/scale/depth,
-      .5+(.002-(x*Math.sin(roll)+y*Math.cos(roll))/scale)/depth]
+    const depth=1-radial*Math.cos(yaw)/(scale*6.1)
+    return [.5+x/scale/depth,.5+(.002-y/scale)/depth]
   }))
 }
 function stats(canvas) {
@@ -219,5 +218,133 @@ test('constrained Chrome CPU and lost drawing surface | keep the labelled dimens
     await page.getByRole('heading',{name:'見積依頼の下書き'}).waitFor()
     assert.equal(await page.getByRole('button',{name:'確認を完了'}).count(),0)
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),true)
+  }finally{await close()}
+})
+
+test('one pair | move both films together, isolate light from colour and preserve the cup',async t=>{
+  const open=await offlineReview(t)
+  for(const width of [320,390,1280]){
+    const {page,phone,url,close}=await open(width)
+    try{
+      await page.emulateMedia({reducedMotion:'reduce'})
+      await page.goto(url)
+      const button=name=>page.getByRole('button',{name,exact:true})
+      const click=name=>phone?button(name).tap():button(name).click()
+      const cup=page.getByRole('slider',{name:'紙カップの3D回転'})
+      const green=page.getByRole('radio',{name:'深緑'})
+      await green.check()
+      const saved=await cup.evaluate(stats)
+      await click('画面一覧')
+      await click('素材比較')
+      const film=kind=>page.getByRole('slider',{name:kind+'のパウチを回す'})
+      const a=film('アルミ蒸着'),b=film('マットフィルム')
+      const light=page.getByRole('slider',{name:'光の向き'})
+      const neutral=page.getByRole('checkbox',{name:'同系色で比較'})
+      const samples=async()=>[await a.evaluate(stats),await b.evaluate(stats)]
+      const angle=async()=>{
+        const yaw=await a.getAttribute('aria-valuenow')
+        assert.equal(await b.getAttribute('aria-valuenow'),yaw)
+        assert.equal(await a.getAttribute('aria-valuetext'),await b.getAttribute('aria-valuetext'))
+        return Number(yaw)
+      }
+      assert.equal(await angle(),341)
+      const original=await samples()
+      assert.ok(original[0].count>6000)
+      assert.equal(original[0].count,original[1].count)
+      assert.notEqual(original[0].hash,original[1].hash)
+      assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),true)
+      await b.press('ArrowLeft')
+      assert.equal(await angle(),326)
+      const moved=await samples()
+      for(const i of [0,1])assert.notEqual(moved[i].hash,original[i].hash)
+      await light.press('Home')
+      assert.equal(await light.inputValue(),'-80')
+      assert.equal(await angle(),326)
+      const left=await samples()
+      for(const i of [0,1]){
+        assert.equal(left[i].count,moved[i].count)
+        assert.notEqual(left[i].hash,moved[i].hash)
+      }
+      await neutral.check()
+      const same=await samples()
+      assert.deepEqual(same[0],left[0])
+      assert.notEqual(same[1].hash,left[1].hash)
+      assert.notEqual(same[1].hash,same[0].hash)
+      const box=await a.boundingBox()
+      const x=box.x+box.width*.3,y=box.y+box.height*.43
+      if(phone){
+        const cdp=await page.context().newCDPSession(page)
+        const finger=(type,xx)=>cdp.send('Input.dispatchTouchEvent',{
+          type,touchPoints:xx?[{x:xx,y}]:[]})
+        await finger('touchStart',x)
+        await finger('touchMove',x+box.width*.3)
+        await finger('touchEnd')
+      }else{
+        await page.mouse.move(x,y)
+        await page.mouse.down()
+        await page.mouse.move(x+box.width*.3,y)
+        await page.mouse.up()
+      }
+      await page.waitForFunction(()=>document.querySelector('.material-pair canvas')?.width===1120)
+      assert.ok(Math.abs(await angle()-65)<=2)
+      await click('質感を拡大')
+      assert.equal(await b.getAttribute('width'),'1376')
+      assert.ok((await samples())[0].count>same[0].count)
+      await click('全体を見る')
+      await click('2つを一周回す')
+      await page.waitForFunction(()=>Number(document.querySelector('.material-pair canvas')?.getAttribute('aria-valuenow'))>72)
+      await click('回転を止める')
+      await button('2つを一周回す').waitFor()
+      await click('最初の状態に戻す')
+      assert.equal(await angle(),341)
+      assert.equal(await light.inputValue(),'0')
+      assert.equal(await neutral.isChecked(),false)
+      assert.deepEqual(await samples(),original)
+      await click('紙カップに戻る')
+      assert.equal(await green.isChecked(),true)
+      assert.deepEqual(await cup.evaluate(stats),saved)
+      assert.equal(await page.locator('.material-pair canvas').count(),0)
+    }finally{await close()}
+  }
+})
+
+test('idle 3D surface lost | report immediately, allow a fresh visit and keep quote settings',async t=>{
+  const open=await offlineReview(t)
+  const {page,url,close}=await open(390)
+  try{
+    await page.addInitScript(()=>{
+      const p=HTMLCanvasElement.prototype
+      const contexts=[]
+      p.getContext=new Proxy(p.getContext,{apply(fn,canvas,args){
+        const gl=Reflect.apply(fn,canvas,args)
+        if(args[0]==='webgl2'&&gl&&!contexts.includes(gl))contexts.push(gl)
+        return gl
+      }})
+      window.interruptDrawing=()=>{
+        const gl=contexts.findLast(ctx=>!ctx.isContextLost())
+        if(!gl)throw Error('No active drawing surface')
+        gl.getExtension('WEBGL_lose_context').loseContext()
+      }
+    })
+    await page.goto(url)
+    const click=name=>page.getByRole('button',{name,exact:true}).tap()
+    const green=page.getByRole('radio',{name:'深緑'})
+    await green.check()
+    for(const signal of ['webgl','canvas']){
+      await click('画面一覧')
+      await click('素材比較')
+      const a=page.getByRole('slider',{name:'アルミ蒸着のパウチを回す'})
+      await a.waitFor()
+      if(signal==='webgl')await page.evaluate(()=>window.interruptDrawing())
+      else await a.dispatchEvent('contextlost')
+      await page.getByText(/この環境では2つの素材を立体表示できません/).waitFor()
+      assert.equal(await a.count(),0)
+      await click('紙カップに戻る')
+      assert.equal(await green.isChecked(),true)
+    }
+    await page.evaluate(()=>window.interruptDrawing())
+    await page.getByText(/簡易3Dで表示中/).waitFor()
+    await click('画像なしで見積へ')
+    await page.getByText('深緑 · 画像なし',{exact:true}).waitFor()
   }finally{await close()}
 })

@@ -1,5 +1,5 @@
 import {useState,type ComponentType} from 'react'
-import {ArrowRight, Boxes, BriefcaseBusiness, ChartNoAxesCombined, ChevronRight,
+import {ArrowRight, Blend, Boxes, BriefcaseBusiness, ChartNoAxesCombined, ChevronRight,
   CircleCheck, ClipboardList, GalleryVerticalEnd, LayoutGrid, PackageOpen, Palette, ReceiptText,
   ShoppingBag, Store, TriangleAlert} from 'lucide-react'
 import {WorkDialog} from '../../src/components/ui/work-dialog'
@@ -8,6 +8,7 @@ import {WorkDialog} from '../../src/components/ui/work-dialog'
 const entries={
   design:['共通デザイン','主操作と状態の見分け方',Palette],
   product:['商品・入稿','紙カップの寸法、質感、デザイン',PackageOpen],
+  materials:['素材比較','パウチの光沢と折り目を見比べる',Blend],
   commerce:['購入','数量別の価格、保管と分納、カート',ShoppingBag],
   cases:['案件進行','工場の回答と希望の違いを確認',ClipboardList],
   portal:['マイページ','お届け状況をお客様の立場で確認',Store],
@@ -21,7 +22,7 @@ export type Route=keyof typeof entries
 type Visit=(next:Route)=>void
 const groups=[
   ['基本',['design']],
-  ['商品とお届け',['product','commerce','cases','portal']],
+  ['商品とお届け',['product','materials','commerce','cases','portal']],
   ['運営と経営',['growth','stock','overview','finance','sites']],
 ] as const
 
