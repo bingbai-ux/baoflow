@@ -4,6 +4,7 @@ import { chromium, type Page } from '@playwright/test'
 import assert from 'node:assert/strict'
 import { readFile, mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 export type Preview = 'product' | 'commerce' | 'finance' | 'growth' | 'handoff'
 const styles = ['design-system/fc-tokens.css', 'src/styles/workspace.css', 'src/styles/task-guidance.css']
@@ -63,19 +64,28 @@ export async function previewHtml(name: Preview) {
 type Snapshot = (suffix:string, fullPage?:boolean)=>Promise<void>
 export async function withPreview(name: Preview, width: number, run:(page:Page,snap:Snapshot)=>Promise<void>) {
   const html = await previewHtml(name)
+  // Capture the distributed file itself when producing the joint sign-off images.
+  const file=name==='handoff'?process.env.BAO_HQ_PREVIEW_HTML:undefined
+  if(file)assert.ok(file.endsWith('.html')&&await readFile(file,'utf8')===html,'Unexpected handoff file')
+  const local=file?pathToFileURL(file).href:null
   const browser = await chromium.launch({channel:'chrome',headless:true,args:[
     '--disable-background-networking','--disable-component-update','--host-resolver-rules=MAP * ~NOTFOUND',
   ]})
   try {
-    const context=await browser.newContext({viewport:{width,height:width<600?844:900},serviceWorkers:'block'})
+    const context=await browser.newContext({offline:true,viewport:{width,height:width<600?844:900},serviceWorkers:'block'})
     const failures:string[]=[]
-    await context.route('**/*',r=>{failures.push('outbound '+r.request().resourceType());return r.abort()})
+    await context.route('**/*',r=>{
+      if(local!==null&&r.request().url()===local)return r.continue()
+      failures.push('outbound '+r.request().resourceType())
+      return r.abort()
+    })
     const page=await context.newPage()
     context.on('page',()=>failures.push('unexpected navigation'))
     page.on('pageerror',e=>failures.push('page '+e.name))
     page.on('console',e=>{if(e.type()==='error')failures.push('console error')})
     page.setDefaultTimeout(7500)
-    await page.setContent(html)
+    if(local)await page.goto(local)
+    else await page.setContent(html)
     await page.locator('#root > *:visible').first().waitFor()
     const fits=()=>page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1)
     assert.ok(await fits(),'page overflows on entry')
