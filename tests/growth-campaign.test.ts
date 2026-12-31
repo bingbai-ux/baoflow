@@ -187,19 +187,15 @@ test('費用と原本の同時差替え・読取失敗・許可版不明では�
     let reads=0,proofs=0
     const input={conditions:good,facts:{...facts,referralAuthority:new ReferralAuthority(original,()=>{
       proofs++
+      if(mode==='cost')good.paidMediaJpy=999
+      if(mode==='authority')input.facts.referralAuthority=new ReferralAuthority(original,()=>original)
+      if(mode==='unknown')source.authorizationStamp=()=>''
       if(mode==='failed'){
         source.decision='stopped'
         throw Error('紹介料を取得できません')
       }
       return original
     })}}
-    const lookup=source.lookup.bind(source)
-    source.lookup=async request=>{
-      if(reads && mode==='cost')good.paidMediaJpy=999
-      if(reads && mode==='authority')input.facts.referralAuthority=new ReferralAuthority(original,()=>original)
-      if(reads && mode==='unknown')source.authorizationStamp=()=>''
-      return lookup(request)
-    }
     await assert.rejects(adviseCurrentGrowth(director,flow,sales,event.eventId,()=>{
       reads++
       return input

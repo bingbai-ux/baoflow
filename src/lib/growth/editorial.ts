@@ -22,6 +22,16 @@ const campaigns = {
   OPTIMIZE:['注文数を見直すとき','使い切るまでの期間と保管費を合わせて比べましょう。','まず、一か月の使用数を確認しましょう。'],
 }
 
+// Date.parse alone silently moves e.g. February 30 into March. Validate
+// the written calendar day before converting a zoned timestamp to an instant.
+export function withinRights(validUntil:string,at:number){
+  if(typeof validUntil!=='string'||!Number.isSafeInteger(at)||validUntil.startsWith('0000')||
+     !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.test(validUntil))return false
+  const day=validUntil.slice(0,10)
+  const date=new Date(day+'T00:00:00Z')
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0,10)===day && Date.parse(validUntil)>at
+}
+
 export function draftInput(product:Product, record:Opportunity, assignment:Assignment, knowledge:string, at:number):DraftInput {
   const spec=product.specification
   const capacityMl=spec?.fields?.capacity
@@ -35,7 +45,7 @@ export function draftInput(product:Product, record:Opportunity, assignment:Assig
   if (!guide || guide.approved!==true || guide.tone!=='plain' || guide.version!==record.brandVersion ||
       guide.knowledge!==knowledge || !guide.basis?.trim() || guide.rights!=='internal-text' ||
       !sameProduct(product,guide) || !Array.isArray(guide.uses) || !guide.uses.includes(assignment) ||
-      !Number.isFinite(at) || !(Date.parse(guide.validUntil)>at) ||
+      !withinRights(guide.validUntil,at) ||
       (assignment==='marketing' && (guide.audience!==record.segment.purpose || record.campaignApproved!==true)))
     throw Error('案内の用途・ブランドの版・権利・有効期限を照合してください')
 

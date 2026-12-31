@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { GrowthArchive, Saved } from '../src/lib/growth/archive'
 import { blindComparison } from '../src/lib/growth/comparison'
-import { adviseCurrentGrowth } from '../src/lib/growth/director'
+import { adviseCurrentGrowth, adviseGrowth } from '../src/lib/growth/director'
 import { AgentExercise } from '../src/lib/growth/engine'
 import { ReferralAuthority, type ReferralReview } from '../src/lib/growth/outcome'
 import { SalesFlow } from '../src/lib/growth/sales'
@@ -52,10 +52,11 @@ for(const assignment of ['sales','marketing'] as const){
   })
 }
 
-test('営業 | 受付を読み終えた後の顧客照合中に別担当が取消を記録したら引き渡さない',async()=>{
+function sharedReview(use:'sales'|'marketing'){
   // Two independent readers of one in-memory approval and its withdrawal.
   const owner=new MockSales(),other=new MockSales()
-  let saved:Saved|null=null,withdrawn=false,watch=false,read=false
+  let saved:Saved|null=null
+  const state={withdrawn:false,watch:false,read:false}
   const archive:GrowthArchive={
     async reserve(){},
     async finish({attempt},draft){
@@ -65,15 +66,15 @@ test('営業 | 受付を読み終えた後の顧客照合中に別担当が取�
     async assess(_,assessment){assert.ok(saved);saved={...saved,assessment}},
     async hold(){assert.fail('想定外の生成失敗')},
     async decide(_,check){
-      if(withdrawn)throw Error('受付停止中')
+      if(state.withdrawn)throw Error('受付停止中')
       return check(structuredClone(saved))
     },
     async observe(job,assignment,stamp){
-      if(job.request_id===key && assignment==='sales' && stamp===null)withdrawn=true
+      if(job.request_id===key && assignment===use && stamp===null)state.withdrawn=true
     },
     async read(){
-      if(withdrawn)throw Error('受付停止中')
-      if(watch)read=true
+      if(state.withdrawn)throw Error('受付停止中')
+      if(state.watch)state.read=true
       return structuredClone(saved)
     },
   }
@@ -81,28 +82,104 @@ test('営業 | 受付を読み終えた後の顧客照合中に別担当が取�
     archive,now:()=>source.now(),current:()=>source.current(),
     authorizationStamp:()=>source.authorizationStamp(),
     lookup:request=>source.lookup(request),growth:()=>source.growth(),
-  },mockPlanner)
-  const flow=session(owner),observer=session(other)
+  },mockPlanner,use)
+  return {owner,other,flow:session(owner),observer:session(other),archive,state}
+}
+
+test('営業 | 受付を読み終えた後の顧客照合中に別担当が取消を記録したら引き渡さない',async()=>{
+  const {owner,other,flow,observer,state}=sharedReview('sales')
   await approve(flow,owner)
   const release=async()=>(await flow.handoff(sales,key)).version
   assert.equal(await release(),1)
   const current=owner.current.bind(owner)
-  watch=true
+  state.watch=true
   owner.current=async()=>{
-    if(read && !withdrawn){
+    if(state.read && !state.withdrawn){
       other.decision='stopped'
       await assert.rejects(observer.prepare(event,sales),/保留/)
     }
     return current()
   }
   const during=await release().catch(held)
-  assert.equal(withdrawn,true)
+  assert.equal(state.withdrawn,true)
   assert.equal(await release().catch(held),null)
   assert.equal(during,null)
 })
 
+for(const assignment of ['sales','marketing'] as const){
+  test(assignment+' | 保管先で判定を待つ間に素材権が期限に到達したらその回から保留する',async()=>{
+    const {owner,flow,archive,state}=sharedReview(assignment)
+    await approve(flow,owner)
+    const expiry=Date.parse(owner.record.guide.validUntil)
+    let now=expiry-1,decisions=0,reads=0
+    owner.now=()=>now
+    const run=async()=>assignment==='sales'?(await flow.handoff(sales,key)).version:
+      (await adviseCurrentGrowth(director,flow,sales,key,()=>{reads++;return {facts,conditions:costs}})).proposalJpy
+    assert.equal(await run(),assignment==='sales'?1:300)
+    const decide=archive.decide
+    archive.decide=(binding,check)=>{
+      if(++decisions===(assignment==='sales'?1:2))now=expiry
+      return decide(binding,check)
+    }
+    assert.equal(await run().catch(held),null)
+    assert.equal(now,expiry)
+    assert.equal(state.withdrawn,true)
+    assert.equal(reads,assignment==='sales'?0:1)
+    now=expiry-1
+    await assert.rejects(run(),/保留|停止/)
+  })
+}
+
+test('素材権の期限が実在しない日なら営業・集客のどちらも原稿を作らない',async()=>{
+  for(const assignment of ['sales','marketing'] as const){
+    const {source,flow,engine}=exercise(pilot,mockPlanner,assignment)
+    source.record={...source.record,guide:{...source.record.guide,validUntil:'2027-02-30T12:00:00+09:00'}}
+    await assert.rejects(flow.prepare(event,sales),/期限/)
+    assert.equal(engine.units,0)
+  }
+})
+
+test('集客 | うるう日の時差付き期限を1ms前まで認め、費用を読む間に期限が来ても提案しない',async()=>{
+  const {flow,source}=exercise(pilot,mockPlanner,'marketing')
+  source.record={...source.record,guide:{...source.record.guide,validUntil:'2028-02-29T09:00:00.012+09:00'}}
+  await approve(flow,source)
+  const expiry=Date.parse('2028-02-29T00:00:00.012Z')
+  let now=expiry-1,reads=0
+  source.now=()=>now
+  const run=()=>adviseCurrentGrowth(director,flow,sales,key,()=>{
+    if(++reads===2)now=expiry
+    return {facts,conditions:costs}
+  })
+  assert.equal((await run()).proposalJpy,300)
+  await assert.rejects(run(),/保留/)
+  now=expiry-1
+  await assert.rejects(run(),/保留/)
+  assert.equal(reads,2)
+})
+
+for(const mode of ['広告費増加','予算取消'] as const){
+  test('集客 | 受付照合中に独立した費用原本が新版になれば旧費用の提案を出さない '+mode,async()=>{
+    const {source,flow}=exercise(pilot,mockPlanner,'marketing')
+    await approve(flow,source)
+    let live=structuredClone(costs),jobs=0,reads=0
+    const lookup=source.lookup.bind(source)
+    source.lookup=async request=>{
+      if(++jobs===2)live={...costs,version:'trial-2',...(mode==='広告費増加'?{paidMediaJpy:650}:{availableBudgetJpy:0})}
+      return lookup(request)
+    }
+    const result=await adviseCurrentGrowth(director,flow,sales,key,()=>{
+      reads++
+      return {facts,conditions:structuredClone(live)}
+    })
+    assert.deepEqual([live.version,reads],['trial-2',1])
+    assert.deepEqual([result.contributionJpy,result.proposalJpy],[mode==='広告費増加'?-17:13,null])
+    const history=adviseGrowth(director,event.lead,facts,costs)
+    assert.deepEqual([history.contributionJpy,history.proposalJpy],[13,null])
+  })
+}
+
 for(const mode of ['変更なし','料率改版','審査撤回'] as const){
-  test('集客 | 費用計算後の受付照合中に'+mode+'。旧料率で赤字の施策を提案しない',async()=>{
+  test('集客 | 最終の受付照合中に'+mode+'。旧料率で赤字の施策を提案しない',async()=>{
     const {source,flow}=exercise(pilot,mockPlanner,'marketing')
     await approve(flow,source)
     const original=facts.referralReview
@@ -113,9 +190,9 @@ for(const mode of ['変更なし','料率改版','審査撤回'] as const){
     let current:ReferralReview|null=original
     const book={...facts,referralAuthority:new ReferralAuthority(original,()=>current)}
     const lookup=source.lookup.bind(source)
-    let calculated=false,changed=false
+    let jobs=0,changed=false
     source.lookup=async request=>{
-      if(calculated && !changed){
+      if(++jobs===2){
         changed=true
         current=mode==='審査撤回'?null:mode==='料率改版'?next:original
       }
@@ -123,7 +200,6 @@ for(const mode of ['変更なし','料率改版','審査撤回'] as const){
     }
     const run=async(input=book)=>{
       const result=await adviseCurrentGrowth(director,flow,sales,key,()=>{
-        calculated=true
         return {facts:input,conditions:costs}
       }).catch(held)
       return result?[result.referralJpy,result.contributionJpy,result.proposalJpy]:[null,null,null]

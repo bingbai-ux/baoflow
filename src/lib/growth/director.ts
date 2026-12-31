@@ -2,7 +2,7 @@ import type { LeadRef, StaffScope } from '../contracts/work'
 import { canonicalId } from './lead'
 import { requireTool } from './engine'
 import { stableRecord } from './archive'
-import { projectOutcome, ReferralAuthority, type Outcome } from './outcome'
+import { projectOutcome, type Outcome } from './outcome'
 import { SalesFlow } from './sales'
 
 // Loaded by the staff-side reader for the exact agreement. None of these
@@ -42,36 +42,17 @@ export async function adviseCurrentGrowth(scope:StaffScope,flow:SalesFlow,owner:
     throw Error('施策を確認できる担当と集客の審査を照合してください')
   owner=structuredClone(owner)
   await flow.handoff(owner,requestId,'marketing')
-  let input:ReturnType<typeof read>
-  let authority:Outcome['referralAuthority']
-  let stamp:string
-  try{
-    input=read()
-    authority=input.facts.referralAuthority
-    stamp=stableRecord(input)
-  }catch(error){
-    // An unsuccessful cost read can still have coincided with a withdrawal.
-    await flow.handoff(owner,requestId,'marketing')
-    throw error
-  }
-  const check=()=>{
+  // Read the independent cost source once, inside the same synchronous
+  // decision as the current referral. No cost snapshot crosses a queue wait.
+  return flow.campaign(owner,requestId,lead=>{
+    const input=read()
+    const authority=input.facts.referralAuthority
+    const stamp=stableRecord(input)
+    const result=evaluate(scope,lead,input.facts,input.conditions,true)
     if(authority!==input.facts.referralAuthority || stamp!==stableRecord(input))
       throw Error('取得した費用・紹介条件が変わりました。再照合まで保留です')
-  }
-  let consulted=false
-  try{
-    return await flow.campaign(owner,requestId,lead=>{
-      check()
-      consulted=true
-      const result=evaluate(scope,lead,input.facts,input.conditions,true)
-      check()
-      return result
-    })
-  }finally{
-    // Retire a revoked proof even if the campaign itself was just stopped.
-    // This finishes the same staff read without computing or releasing a report.
-    if(!consulted && authority instanceof ReferralAuthority)authority.confirms(input.facts.referralReview)
-  }
+    return result
+  })
 }
 
 function evaluate(scope:StaffScope,lead:LeadRef,facts:Outcome,conditions:Conditions,current:boolean){

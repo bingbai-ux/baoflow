@@ -2,7 +2,7 @@ import type { Product } from '../contracts/catalog'
 import type { JobRequest, LeadReader, StaffScope, LeadRef } from '../contracts/work'
 import { AgentExercise, checkDraft, remainingLease, requireTool, type DraftReader, type ExerciseModel } from './engine'
 import { assess, canonicalId, requireConsent, type LeadEvent, type Opportunity, type Assignment } from './lead'
-import { draftInput, renderPlan, type DraftInput } from './editorial'
+import { draftInput, renderPlan, withinRights, type DraftInput } from './editorial'
 import { requireReview, type Review } from './review'
 import { stableRecord, type Assessment, type Binding, type Draft, type GrowthArchive, type Reservation, type Saved } from './archive'
 
@@ -88,6 +88,7 @@ export class SalesFlow {
   async #confirm(event:LeadEvent,scope:StaffScope,stamp:string,review=false){
     const fresh=await this.#read(event,scope,review)
     if(this.engine.stopped || fresh.stamp!==stamp)throw Error('受付後に担当・内容が変わりました')
+    return fresh.record.guide.validUntil
   }
 
   #match(current:Current,stored:Saved|null){
@@ -114,14 +115,14 @@ export class SalesFlow {
     checkDraft(await this.source.lookup(job),job,current.attempt,replay?this.source.now():undefined)
     if(this.#archive)this.#match(current,await this.#archive.read(current.binding))
     // Queue and archive reads can overlap with a CRM opt-out, including at replay.
-    await this.#confirm(current.event,scope,current.binding.stamp,review)
+    const validUntil=await this.#confirm(current.event,scope,current.binding.stamp,review)
     if(this.#authorization()!==authorization){
       await this.#withdraw(job)
       throw new AuthorizationChanged()
     }
     if(current!==this.#current || this.engine.stopped)
       throw Error('受付後に担当・内容が変わりました')
-    return authorization
+    return {authorization,validUntil}
   }
 
   handoff(scope:StaffScope,requestId:string,use:Assignment=this.assignment):Promise<LeadRef> {
@@ -139,9 +140,10 @@ export class SalesFlow {
     if (use!==this.assignment || !current || !last || last.decision!=='recommend' || last.requestId!==requestId ||
         current.draft.requestId!==requestId || this.engine.stopped)
       throw Error('独立審査を通過した下書きを確認してください')
-    const authorization=await this.#verify(current,scope,false)
+    const {authorization,validUntil}=await this.#verify(current,scope,false)
     const check=()=>{
-      if(this.#authorization()!==authorization)throw new AuthorizationChanged()
+      if(!withinRights(validUntil,this.source.now()) || this.#authorization()!==authorization)
+        throw new AuthorizationChanged()
       if(current!==this.#current || this.engine.stopped || this.#withdrawn.has(requestId))
         throw Error('受付の最新状態を照合してください。引渡しは保留です')
     }
