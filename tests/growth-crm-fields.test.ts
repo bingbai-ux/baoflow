@@ -4,7 +4,7 @@ import { PGlite } from '@electric-sql/pglite'
 import { account, example, id, reviewer } from './fixtures/growth'
 import { sales } from './fixtures/standard-cup'
 import { prepareGrowthCrm } from './fixtures/growth-crm'
-import { readCrmFields } from './fixtures/growth-crm-fields'
+import { readCrmFields, summarizeCaseOperations } from './fixtures/growth-crm-fields'
 
 test('GROWTH-003 | 1件の受付から案件の合意まで、読める記録と不足を分ける',async t=>{
   const db=new PGlite()
@@ -154,6 +154,55 @@ test('GROWTH-003 | 1件の受付から案件の合意まで、読める記録と
           assert.deepEqual(row.observation.result,{wonOn:times.day,bookedJpy:null,costJpy:null})
           assert.equal(row.status,'hold')
         })
+    })
+
+    // Synthetic projections of #9's current totals for the same case, not another ledger.
+    const {dealId}=target
+    const costs={complete:'yes',actual:'2330',additional:'300',storage:'90'} as const
+    const totals={revision:6,minutes:30,complete:true,legacy:false,readOnly:false,costs}
+    const expected={dealId,revision:totals.revision}
+    const unknown={status:'hold',minutes:null,actualJpy:null,includedAdditionalJpy:null,
+      includedStorageJpy:null,humanSeconds:null,expenses:null,costJpy:null}
+
+    await t.test('業務側の訂正後の分数だけを使い、0分への訂正や欠測を介入なしとしない',()=>{
+      // A correction to zero removes the work from SUM, leaving null if no other work remains.
+      for(const [revision,minutes] of [[1,22],[2,18],[3,null]] as const){
+        const ledger={...totals,revision,minutes,complete:false,costs:null}
+        assert.deepEqual(summarizeCaseOperations({dealId,revision},{dealId,ledger}),{...unknown,minutes})
+      }
+      assert.deepEqual(summarizeCaseOperations(expected,{dealId,ledger:{...totals,minutes:0}}),unknown)
+    })
+
+    await t.test('保管料は追加費用の内数、追加費用は実費の内数。営業の原価・費用・秒数は不明',async()=>{
+      for(const [additional,storage] of [[300,90],[0,0]]){
+        const ledger={...totals,costs:{...costs,additional:String(additional),storage:String(storage)}}
+        assert.deepEqual(summarizeCaseOperations(expected,{dealId,ledger}),
+          {...unknown,minutes:30,actualJpy:2330,includedAdditionalJpy:additional,includedStorageJpy:storage})
+      }
+      const crm=await read()
+      assert.equal(crm.status,'hold')
+      assert.ok(typeof crm.observation.result==='object')
+      assert.equal(crm.observation.result.costJpy,null)
+      assert.equal(crm.observation.expenses,null)
+      assert.equal(crm.observation.humanSeconds,null)
+    })
+
+    await t.test('別案件・旧版・記録なしでは業務集計を返さない',()=>{
+      assert.deepEqual(summarizeCaseOperations(expected,null),unknown)
+      assert.deepEqual(summarizeCaseOperations(expected,{dealId:id(981),ledger:totals}),unknown)
+      for(const change of [{revision:5},{revision:7},{readOnly:true},{minutes:null}])
+        assert.deepEqual(summarizeCaseOperations(expected,{dealId,ledger:{...totals,...change}}),unknown)
+    })
+
+    await t.test('訂正後の再確認待ち、旧方式、費用の欠測・内数矛盾なら分数だけ',()=>{
+      const work={...unknown,minutes:30}
+      for(const change of [{complete:false},{legacy:true},{costs:null}])
+        assert.deepEqual(summarizeCaseOperations(expected,{dealId,ledger:{...totals,...change}}),work)
+      for(const missing of [{complete:'no' as const},{actual:null},{additional:null},{storage:null},
+        {actual:'-1'},{additional:'0.5'},{storage:'301'},{additional:'2331'}]){
+        const ledger={...totals,costs:{...costs,...missing}}
+        assert.deepEqual(summarizeCaseOperations(expected,{dealId,ledger}),work)
+      }
     })
 
     await t.test('同一案件のまま停止したら以降の読取は拒否',async()=>{
