@@ -156,7 +156,9 @@ export function forecastReplenishment(buyer:ClientScope,offer:CatalogOffer,balan
   const quantity=shortfall===0 || due===null || due>plan.warningDays?0:
     Math.ceil(Math.max(plan.minimumUnits,shortfall)/plan.multiple)*plan.multiple
   check(amount(quantity) && amount(tentative),'入荷予定と発注単位を確認してください')
-  const urgent=stockout!==null && stockout<lead
+  // A missed safety deadline or unresolved inbound shipment requires review,
+  // even if the first outright shortage is just within today's delivery window.
+  const urgent=(stockout!==null && stockout<lead) || (due!==null && due<0) || (quantity>0 && tentative>0)
   return {clientId:plan.clientId,itemId:plan.itemId,locationId:plan.locationId,revision:plan.revision,
     sku:plan.sku,specRevision:plan.specRevision,packingRevision:plan.packingRevision,unit:plan.unit,
     asOf:plan.asOf,available,days,total,lead,horizon,tentative,

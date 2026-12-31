@@ -131,6 +131,7 @@ test('確保後の残数、納期の余裕、発注単位、確定入荷と遅�
   const tentative=forecast({arrivals:[{...arrival,confidence:'tentative'}]})
   assert.equal(tentative.quantity,100)
   assert.equal(tentative.tentative,100)
+  assert.equal(tentative.action,'review')
   const late=forecast({arrivals:[{...arrival,eta:'2027-01-15'}]})
   assert.equal(late.stockoutOn,'2027-01-13')
   assert.equal(late.quantity,25*2)

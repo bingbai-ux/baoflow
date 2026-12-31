@@ -80,3 +80,23 @@ create table finance_exercise.suggestion (
   projection jsonb, acknowledged_by text,
   primary key (client_id,item_id)
 );
+
+-- No real deal, order, outbox or payment. The fixture owns a fresh source and
+-- keeps the decision and the associated sales-review draft in one row.
+create table finance_exercise.repeat_source (
+  client_id text not null, item_id text not null, snapshot jsonb not null,
+  primary key (client_id,item_id),
+  foreign key (client_id,item_id) references finance_exercise.suggestion
+);
+create table finance_exercise.repeat_draft (
+  client_id text not null, item_id text not null, request_id text not null unique,
+  approver_id text not null, approved_at timestamptz not null,
+  decision jsonb not null, reviewed jsonb not null, draft jsonb not null,
+  primary key (client_id,item_id),
+  foreign key (client_id,item_id) references finance_exercise.repeat_source,
+  check ((decision->>'kind'='approve-draft' and decision->>'requestId'=request_id
+    and decision->>'reviewKey'=reviewed->>'reviewKey' and reviewed->>'itemId'=item_id
+    and draft->>'next'='sales-review' and draft#>>'{intent,clientId}'=client_id
+    and draft#>>'{intent,requestId}'=request_id and draft#>'{intent,dealId}'='null'::jsonb
+    and draft#>'{intent,lines}'=jsonb_build_array(reviewed->'line')) is true)
+);

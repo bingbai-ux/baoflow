@@ -1,0 +1,159 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { PGlite } from '@electric-sql/pglite'
+import type { ClientScope } from '../src/lib/contracts/work'
+import { forecastReplenishment } from '../src/lib/finance/warehouse'
+import { type DraftDecision, type ReorderSource } from '../src/lib/finance/reorder'
+import { arrival, balance, plan } from './fixtures/finance-warehouse'
+import { buyer, cupOffer, exerciseNow, order100, paperCup, priceBook, sales } from './fixtures/standard-cup'
+import { recordSuggestion } from './fixtures/finance-stock'
+import { openReorder, readReorder, storeReorder } from './fixtures/finance-reorder'
+
+const {itemId}=plan
+const dayMs=86400000, start=Date.parse(exerciseNow)
+const day=(n:number)=>new Date(start+n*dayMs).toISOString().slice(0,10)
+const permission={actorId:buyer.actorId,clientId:buyer.clientId,itemId,revision:1,
+  active:true,until:'2027-01-12T00:00:00Z'}
+const source:ReorderSource={
+  order:order100,ref:{agreementId:order100.agreementId,dealId:order100.dealId,clientId:buyer.clientId,seq:order100.seq},
+  line:{sku:plan.sku,specRevision:plan.specRevision,packingRevision:plan.packingRevision,unit:paperCup.unit,
+    quantity:100,priceRevision:'original-price',design:null,delivery:{kind:'bulk',addressId:'customer-address'}},
+  offer:cupOffer,balance,plan,permission,stopped:false,ordersVerified:true,
+}
+const requestId='10000000-0000-4000-8000-000000000091'
+const otherId='10000000-0000-4000-8000-000000000092'
+const projection=forecastReplenishment(buyer,cupOffer,balance,plan)
+const clock=()=>start+1000
+const setSource=(db:PGlite,row:ReorderSource)=>db.query(
+  'insert into finance_exercise.repeat_source values ($1,$2,$3) on conflict(client_id,item_id) do update set snapshot=excluded.snapshot',
+  [buyer.clientId,itemId,JSON.stringify(row)])
+const count=async(db:PGlite)=>(await db.query<{n:number}>('select count(*)::int n from finance_exercise.repeat_draft')).rows[0].n
+async function setup(db:PGlite) {
+  await db.exec(await readFile('tests/fixtures/finance-exercise.sql','utf8'))
+  await recordSuggestion(db,buyer,projection)
+  await setSource(db,source)
+  const review=await openReorder(db,buyer,itemId,clock)
+  const confirm:DraftDecision={kind:'approve-draft',requestId,reviewKey:review.reviewKey}
+  return {review,confirm}
+}
+
+test('注文済みの入荷遅延と消費増を判明日から反映し、7日以内の欠品を毎朝予測する',()=>{
+  // A single episode. Each day closes AFTER that day's prediction. Unmet demand
+  // is recorded separately and can never be fed back as actual consumption.
+  const history=Array<number>(7).fill(10)
+  const demand=[10,20,20,20,20]
+  const rows=[]
+  let free=80,short=0
+  for(const [n,requested] of demand.entries()){
+    const asOf=day(n)
+    const known={...arrival,eta:n===0?day(5):day(11)}
+    const counted=free+balance.stock.reserved_quantity
+    const forecast=forecastReplenishment(buyer,cupOffer,{...balance,counted,
+      stock:{...balance.stock,quantity_on_hand:counted,cartons_verified:false,updated_at:asOf+'T00:00:00Z'}},
+    {...plan,asOf,revision:n+1,arrivals:[known],history:history.slice(-7).map((quantity,i)=>({
+      ...plan.history[0],from:day(n-7+i),through:day(n-7+i),quantity,evidenceId:'day-'+(n-7+i),
+    }))})
+    const consumed=Math.min(free,requested)
+    rows.push([asOf,forecast.total,forecast.stockoutOn,forecast.action])
+    if(consumed<requested)short=requested-consumed
+    free-=consumed
+    history.push(consumed)
+  }
+  assert.deepEqual(rows,[
+    [day(0),70,null,'watch'],[day(1),70,day(8),'review'],[day(2),80,day(6),'review'],
+    [day(3),90,day(5),'review'],[day(4),100,day(4),'review'],
+  ])
+  assert.equal(short,10)
+  assert.equal(rows.filter(([asOf,,on])=>!on || Date.parse(String(on))-Date.parse(String(asOf))>=7*dayMs).length,2)
+})
+
+test('受取確認のみ、別法人、担当外、営業、失効権限、停止と未確認の注文では下書きを作らない',async()=>{
+  const db=new PGlite()
+  try{
+    const {review,confirm}=await setup(db)
+    assert.equal(review.quantity,100)
+    assert.equal(review.grossJpy,2787)
+    assert.equal(review.expiresAt,start+dayMs)
+    await recordSuggestion(db,buyer,projection,true)
+    assert.equal(await count(db),0)
+    for(const kind of ['acknowledge','decline'] as const)
+      await assert.rejects(storeReorder(db,buyer,itemId,{...confirm,kind},clock),/承認/)
+    for(const stranger of [{...buyer,clientId:'other'},{...buyer,actorId:otherId},sales as unknown as ClientScope]){
+      await assert.rejects(openReorder(db,stranger,itemId,clock))
+      await assert.rejects(storeReorder(db,stranger,itemId,confirm,clock))
+      await assert.rejects(readReorder(db,stranger,itemId,requestId,clock))
+    }
+    await assert.rejects(storeReorder(db,buyer,itemId,confirm,()=>start-1),/期限/)
+    await assert.rejects(storeReorder(db,buyer,itemId,confirm,()=>start+dayMs),/期限/)
+    for(const change of [{permission:{...permission,active:false}},{permission:{...permission,until:exerciseNow}},
+      {permission:{...permission,actorId:otherId}},{permission:{...permission,itemId:'other'}},
+      {ordersVerified:false},{stopped:true},{plan:{...plan,consentActive:false}}]){
+      await setSource(db,{...source,...change})
+      await assert.rejects(storeReorder(db,buyer,itemId,confirm,clock))
+    }
+    assert.equal(await count(db),0)
+  }finally{await db.close()}
+})
+
+test('価格と仕様、納品先、原契約、消費の根拠、入荷の変化や提案の更新で旧承認を無効にする',async()=>{
+  const db=new PGlite()
+  try{
+    const {confirm}=await setup(db)
+    const changedPrice={...priceBook,tiers:priceBook.tiers.map(t=>({...t,grossJpy:t.grossJpy!+1}))}
+    for(const change of [
+      {offer:{...cupOffer,price:changedPrice}},
+      {offer:{...cupOffer,price:{...priceBook,expiresAt:exerciseNow}}},
+      {offer:{...cupOffer,price:null}},
+      {permission:{...permission,revision:2}},
+      {line:{...source.line,delivery:{kind:'bulk' as const,addressId:'another-address'}}},
+      {line:{...source.line,specRevision:'another-spec'}},
+      {line:{...source.line,packingRevision:'another-package'}},
+      {order:{...order100,seq:2}},
+      {order:null},
+      {plan:{...plan,history:[{...plan.history[0],evidenceId:'changed'}]}},
+      {plan:{...plan,arrivals:[arrival]}},
+      {plan:{...plan,arrivals:[{...arrival,confidence:'tentative' as const}]}},
+      {plan:{...plan,history:[{...plan.history[0],quantity:140}]}},
+    ]){
+      await setSource(db,{...source,...change})
+      await assert.rejects(storeReorder(db,buyer,itemId,confirm,clock))
+    }
+    await setSource(db,source)
+    await recordSuggestion(db,buyer,{...projection,revision:2})
+    await assert.rejects(storeReorder(db,buyer,itemId,confirm,clock),/提案/)
+    assert.equal(await count(db),0)
+  }finally{await db.close()}
+})
+
+test('顧客の明示承認から同時に1下書き。応答消失後の再起動は読取だけ。別番号でも増えない',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'bao-repeat-'))
+  let db=new PGlite(dir)
+  try{
+    const {confirm}=await setup(db)
+    assert.deepEqual(await readReorder(db,buyer,itemId,requestId,clock),{state:'review'})
+    assert.equal(await count(db),0)
+    const submit=()=>storeReorder(db,buyer,itemId,confirm,clock)
+    const results=await Promise.all([submit(),submit()])
+    assert.deepEqual(results.map(r=>r.state).sort(),['existing','new'])
+    assert.equal(await count(db),1)
+    await db.close()
+    db=new PGlite(dir)
+    const recovered=await readReorder(db,buyer,itemId,requestId,()=>start+dayMs)
+    assert.equal(recovered.state,'draft')
+    assert.deepEqual(recovered.intent,{clientId:buyer.clientId,requestId,dealId:null,
+      lines:[{...source.line,priceRevision:priceBook.priceRevision,quantity:100}]})
+    assert.equal(recovered.next,'sales-review')
+    await assert.rejects(storeReorder(db,buyer,itemId,{...confirm,requestId:otherId},clock),/下書き/)
+    await assert.rejects(storeReorder(db,buyer,itemId,{...confirm,reviewKey:'changed'},clock),/承認/)
+    await setSource(db,{...source,permission:{...permission,active:false}})
+    await assert.rejects(readReorder(db,buyer,itemId,requestId,clock))
+    await setSource(db,{...source,plan:{...plan,revision:2}})
+    await recordSuggestion(db,buyer,{...projection,revision:2})
+    const fresh=await openReorder(db,buyer,itemId,clock)
+    await assert.rejects(storeReorder(db,buyer,itemId,{...confirm,requestId:otherId,reviewKey:fresh.reviewKey},clock),/下書き/)
+    assert.equal(await count(db),1)
+  }finally{await db.close();await rm(dir,{recursive:true,force:true})}
+})
