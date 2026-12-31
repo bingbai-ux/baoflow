@@ -1,0 +1,151 @@
+// Joint synthetic exercise only. No connected inventory, cart persistence or order adapter.
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import test from 'node:test'
+import standard from './fixtures/standard-cup.ts'
+import inventory from './fixtures/finance-warehouse.ts'
+import commerce from './fixtures/commerce.ts'
+import cases from './fixtures/commerce-db.ts'
+import operations from '../src/lib/contracts/operations.ts'
+import warehouse from '../src/lib/finance/warehouse.ts'
+import reorder from '../src/lib/finance/reorder.ts'
+import cart from '../src/lib/commerce/checkout.ts'
+import drafts from '../src/lib/commerce/draft.ts'
+
+const {buyer,order100,priceBook}=standard
+const {sampleShop,sampleChoices}=commerce
+const {caseId}=cases
+const {balance,plan}=inventory
+const {itemId}=plan
+const now=sampleShop.nowMs
+const ref={clientId:buyer.clientId,dealId:order100.dealId,agreementId:order100.agreementId,seq:order100.seq}
+const assigned={
+  scope:buyer,assignment:{actorId:buyer.actorId,clientId:buyer.clientId,dealId:caseId},
+  deal:{id:caseId,client_id:buyer.clientId,simple_status:'quoting',archived_at:null},choices:sampleChoices,
+}
+
+function offerToCustomer(forecastPlan=plan){
+  const original=cart.selectLine(sampleShop,100,null)
+  assert.equal(original.state,'line')
+  assert.equal(original.grossJpy,order100.invoice.total_jpy)
+  const source=structuredClone({
+    ref,order:order100,line:original.selection,offer:sampleShop.offer,balance,plan:forecastPlan,
+    permission:{actorId:buyer.actorId,clientId:buyer.clientId,itemId,revision:1,
+      active:true,until:new Date(now+60000).toISOString()},
+    ordersVerified:true,stopped:false,
+  })
+  const published=warehouse.forecastReplenishment(buyer,source.offer,source.balance,source.plan)
+  const review=reorder.reviewReorder(buyer,itemId,source,published,now)
+  const decision={kind:'approve-draft',requestId:randomUUID(),reviewKey:review.reviewKey}
+  return {source,published,review,decision}
+}
+
+function approve({source,published,decision},at=now){
+  return reorder.approvedDraft(buyer,itemId,source,published,at,decision)
+}
+
+// Checkout independently resolves the approved selection. The buyer reviews
+// the new terms and chooses transfer in this example. A finance review key
+// cannot serve as that second confirmation or as a payment instruction.
+async function customerReview({draft,review},choices=sampleChoices){
+  assert.equal(draft.next,'sales-review')
+  const {intent}=draft
+  const shop=choices[0]
+  const selected=cart.reselect(shop,intent.lines[0],choices)
+  assert.equal(selected.state,'line')
+  const summary=cart.reviewCart(shop,[selected],'transfer',choices)
+  assert.equal(summary.state,'summary')
+  assert.equal(summary.reason,null)
+  assert.equal(summary.goods,review.grossJpy)
+  assert.equal(summary.total,review.grossJpy)
+  const confirmation={payment:summary.payment,fingerprint:await drafts.reviewFingerprint(summary)}
+  const checkout=cart.confirmCheckout(shop,[selected],summary.payment,summary.stamp,intent.requestId,choices)
+  assert.equal(checkout.state,'review')
+  assert.deepEqual(checkout.intent,intent)
+  return confirmation
+}
+
+test('the approved replenishment selection reaches the assigned draft only, at its own quantity and current quoted amount',async()=>{
+  const before=structuredClone({order100,balance,plan,sampleShop})
+  assert.notEqual(caseId,order100.dealId)
+  const normal=offerToCustomer()
+  const larger=offerToCustomer({...plan,minimumUnits:5000,revision:plan.revision+1})
+  assert.throws(()=>approve({...larger,decision:normal.decision}),/承認/)
+  let oldConfirmation
+  for(const [input,quantity,gross] of [[normal,100,2787],[larger,5000,132000]]){
+    const prior=structuredClone(input.source)
+    const result=approve(input)
+    const {review,draft}=result
+    const {intent}=draft
+    const expected={...input.source.line,quantity,priceRevision:priceBook.priceRevision}
+    assert.deepEqual(review.sourceOrder,ref)
+    assert.equal(review.quantity,input.published.quantity)
+    assert.equal(review.quantity,quantity)
+    assert.equal(review.grossJpy,gross)
+    assert.equal(review.quoteId,priceBook.tiers.find(t=>t.quantity===quantity).quoteId)
+    assert.deepEqual(draft,{next:'sales-review',intent:{requestId:input.decision.requestId,
+      clientId:buyer.clientId,dealId:null,lines:[expected]}})
+    const confirmation=await customerReview(result)
+    assert.equal((await drafts.checkDraft(assigned,intent,{...confirmation,fingerprint:review.reviewKey})).state,'quote')
+    if(input===normal)oldConfirmation=confirmation
+    else assert.equal((await drafts.checkDraft(assigned,intent,oldConfirmation)).state,'quote')
+    const checked=await drafts.checkDraft(assigned,structuredClone(intent),confirmation)
+    assert.equal(checked.state,'checked')
+    assert.equal(checked.target,null)
+    assert.equal(checked.dealId,caseId)
+    assert.equal(checked.requestId,input.decision.requestId)
+    assert.deepEqual(checked.lines,[expected])
+    assert.deepEqual(input.source,prior)
+    assert.throws(()=>operations.requireAgreement(checked,ref,'synthetic'),/注文版/)
+    assert.doesNotMatch(JSON.stringify(checked),/agreementId|offerId|invoice|reservation|payment_conditions|grossJpy/)
+  }
+  assert.deepEqual({order100,balance,plan,sampleShop},before)
+})
+
+test('neither a stale original order nor a changed authority can initiate the checkout review',async()=>{
+  const input=offerToCustomer()
+  const {source,decision,review}=input
+  assert.equal(review.expiresAt,Date.parse(source.permission.until))
+  assert.throws(()=>approve(input,review.expiresAt),/期限/)
+  assert.throws(()=>approve({...input,source:{...source,ref:{...ref,seq:ref.seq+1}}}),/注文版/)
+  assert.throws(()=>approve({...input,source:{...source,permission:{...source.permission,active:false}}}),/権限/)
+  assert.throws(()=>approve({...input,source:{...source,line:{...source.line,design:sampleChoices[1].design}}}),/承認/)
+  assert.throws(()=>approve({...input,decision:{...decision,kind:'acknowledge'}}),/承認/)
+  const at=review.expiresAt-1
+  const approved=approve(input,at)
+  const choices=sampleChoices.map(shop=>({...shop,nowMs:at}))
+  const confirmation=await customerReview(approved,choices)
+  assert.equal((await drafts.checkDraft({...assigned,choices},approved.draft.intent,confirmation)).state,'checked')
+  const foreign={...assigned,choices,assignment:{...assigned.assignment,actorId:randomUUID()}}
+  assert.equal((await drafts.checkDraft(foreign,approved.draft.intent,confirmation)).state,'blocked')
+})
+
+test('the recipient requires a new quote when current goods, delivery, design rights or prices differ from the reviewed draft',async()=>{
+  const result=approve(offerToCustomer())
+  const confirmation=await customerReview(result)
+  const {intent}=result.draft
+  const {offer,design}=sampleShop
+  const priceRevision=randomUUID()
+  const revisedPrice={...priceBook,priceRevision,tiers:priceBook.tiers.map(t=>({...t,priceRevision}))}
+  const changedTerms=[
+    ['different design',sampleChoices[1]],['different specification',sampleChoices[2]],['different SKU',sampleChoices[3]],
+    ['unknown artwork',{...sampleShop,design:null}],
+    ['pending rights',{...sampleShop,design:{...design,rights:'pending'}}],
+    ['unresolved packaging',{...sampleShop,offer:{...offer,packing:null}}],
+    ['revised carton',{...sampleShop,offer:{...offer,packing:{...offer.packing,unitsPerCarton:200}}}],
+    ['missing price',{...sampleShop,offer:{...offer,price:null}}],
+    ['expired price',{...sampleShop,nowMs:Date.parse(priceBook.expiresAt)}],
+    ['new price revision at the same amount',{...sampleShop,deliveryPriceRevision:priceRevision,
+      offer:{...offer,price:revisedPrice}}],
+    ['other delivery price',{...sampleShop,deliveryPriceRevision:randomUUID()}],
+    ['changed destination',{...sampleShop,addressId:randomUUID()}],
+    ['changed gross',{...sampleShop,offer:{...offer,price:{...priceBook,
+      tiers:[{...priceBook.tiers[0],grossJpy:2788}]}}}],
+  ]
+  for(const [name,current] of changedTerms){
+    const checked=await drafts.checkDraft({...assigned,choices:[current]},intent,confirmation)
+    assert.equal(checked.state,'quote',name)
+    assert.ok(checked.reason,name)
+    assert.equal('lines' in checked,false,name)
+  }
+})
