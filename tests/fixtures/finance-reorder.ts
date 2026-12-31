@@ -7,7 +7,7 @@ import type { recordSuggestion } from './finance-stock'
 import { approvedDraft, requireReorderAccess, reviewReorder,
   type DraftDecision, type ReorderSource } from '../../src/lib/finance/reorder'
 
-type Stored=ReturnType<typeof approvedDraft> & {decision:DraftDecision; approver_id:string}
+type Stored=ReturnType<typeof approvedDraft> & {decision:DraftDecision; approver_id:string; approved_at:Date}
 type Inputs={blocked_through:number;snapshot:ReorderSource;projection:Parameters<typeof recordSuggestion>[2]}
 
 // The only reader here is a local synthetic table, locked with its published
@@ -24,26 +24,30 @@ async function load(tx:Transaction,actor:ClientScope,itemId:string) {
 
 async function existing(tx:Transaction,actor:ClientScope,itemId:string) {
   const {rows}=await tx.query<Stored>(
-    'select approver_id,decision,reviewed as review,draft from finance_exercise.repeat_draft '+
+    'select approver_id,approved_at,decision,reviewed as review,draft from finance_exercise.repeat_draft '+
     'where client_id=$1 and item_id=$2',[actor.clientId,itemId])
   return rows[0]
 }
 
 type ReadUsage=()=>UsageAuthority|null
 
-// A POS projection from the consent-aware reader needs fresh evidence at
-// each access. Only a matching observation can enter the ordinary order check.
-function verified(actor:ClientScope,{projection,snapshot}:Inputs,now:number,readUsage?:ReadUsage) {
-  if(projection.origin!==null){
-    check(projection.origin?.source==='pos' && readUsage,'販売記録と許諾の原本を確認してください')
-    const grant=readUsage()
-    const latest=estimateUsage(actor,snapshot.offer,snapshot.balance,snapshot.plan,grant?.record??null,grant,now)
-    check(latest.state==='forecast' && latest.confidence==='observed' &&
-      isDeepStrictEqual(latest.projection,projection),'販売記録と現在の許諾を照合してください')
-  }
-  // reviewReorder independently recomputes the numeric forecast from the
-  // locked order source. Its original shape excludes the access metadata.
-  return {...projection,origin:null}
+// A legacy total cannot identify the grant or its evidence. Recompute it as a
+// new version before reviewing it, even if the quantities would be identical.
+function verified(actor:ClientScope,{projection,snapshot}:Inputs,now:number,readUsage?:ReadUsage,at=now) {
+  check(projection.origin?.source==='pos','販売記録の根拠と許諾の版を付けて補充提案を再計算してください')
+  check(readUsage,'販売記録と許諾の原本を確認してください')
+  const grant=readUsage()
+  // A receipt lookup can reproduce the decision at approval time only while
+  // today's grant still permits access. Never extend a quote or issue a draft.
+  check(grant?.active===true && at<=now && now>=grant.fromMs && now<grant.untilMs,
+    '販売記録の許諾と期限を確認してください')
+  const latest=estimateUsage(actor,snapshot.offer,snapshot.balance,snapshot.plan,grant.record,grant,at)
+  check(latest.state==='forecast' && latest.confidence==='observed' &&
+    isDeepStrictEqual(latest.projection,projection),'補充提案、販売記録と現在の許諾・期限を照合してください')
+  // Bind the consent and evidence revisions to the existing review key. The
+  // numeric check in reviewReorder consumes the ordinary stock projection.
+  const source={...snapshot,usageOrigin:projection.origin}
+  return {source,published:{...projection,origin:null}}
 }
 
 export function openReorder(db:PGlite,actor:ClientScope,itemId:string,clock:()=>number,readUsage?:ReadUsage){
@@ -51,7 +55,8 @@ export function openReorder(db:PGlite,actor:ClientScope,itemId:string,clock:()=>
   return db.transaction(async tx=>{
     const input=await load(tx,actor,itemId)
     const now=clock()
-    return reviewReorder(actor,itemId,input.snapshot,verified(actor,input,now,readUsage),now)
+    const {source,published}=verified(actor,input,now,readUsage)
+    return reviewReorder(actor,itemId,source,published,now)
   })
 }
 
@@ -62,7 +67,8 @@ export function storeReorder(db:PGlite,actor:ClientScope,itemId:string,decision:
     const input=await load(tx,actor,itemId)
     const found=await existing(tx,actor,itemId)
     const now=clock()
-    const {review,draft}=approvedDraft(actor,itemId,input.snapshot,verified(actor,input,now,readUsage),now,decision)
+    const {source,published}=verified(actor,input,now,readUsage)
+    const {review,draft}=approvedDraft(actor,itemId,source,published,now,decision)
     if(found){
       check(found.approver_id===actor.actorId && isDeepStrictEqual(found.decision,decision) &&
         isDeepStrictEqual(found.review,review) && isDeepStrictEqual(found.draft,draft),
@@ -86,10 +92,16 @@ export function readReorder(db:PGlite,actor:ClientScope,itemId:string,requestId:
     const found=await existing(tx,actor,itemId)
     const now=clock()
     requireReorderAccess(actor,itemId,input.snapshot,now)
-    if(!found || found.decision.requestId!==requestId)return {state:'review'} as const
+    if(!found || found.decision.requestId!==requestId){
+      verified(actor,input,now,readUsage)
+      return {state:'review'} as const
+    }
     check(found.approver_id===actor.actorId,'承認した担当者を確認してください')
     check(found.review.revision>input.blocked_through,'利用停止前の補充下書きは参照できません')
-    verified(actor,input,now,readUsage)
+    const at=found.approved_at.getTime()
+    const {source,published}=verified(actor,input,now,readUsage,at)
+    check(isDeepStrictEqual(reviewReorder(actor,itemId,source,published,at),found.review),
+      '承認時の提案と販売記録が一致しません。再計算してください')
     return {state:'draft',...found.draft} as const
   })
 }

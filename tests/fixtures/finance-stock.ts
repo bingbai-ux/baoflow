@@ -51,7 +51,12 @@ export async function recordSuggestion(db:PGlite,actor:ClientScope,projection:Pr
       origin.evidenceId===old.origin.evidenceId && origin.source===old.origin.source &&
       origin.revision>=old.origin.revision && origin.consentRevision>=old.origin.consentRevision,
     '使用量の最新版を確認してください')
-    if(origin!==null){
+    if(origin===null){
+      // A stand-alone warehouse alert has no order authority. Once linked
+      // to a reorder source it must not bypass the consent-aware reader.
+      const linked=await tx.query('select 1 from finance_exercise.repeat_source where client_id=$1 and item_id=$2',key.slice(0,2))
+      check(!readEstimate && !linked.rows.length,'販売記録と許諾の版を付けて補充提案を再計算してください')
+    }else{
       // Recompute with the authoritative reader after locking, not the copy used
       // to calculate the queued estimate. No browser-supplied order is accepted.
       check(readEstimate,'使用量の原本を再取得してください')

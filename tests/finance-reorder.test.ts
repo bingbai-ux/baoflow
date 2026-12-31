@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { PGlite } from '@electric-sql/pglite'
 import type { ClientScope } from '../src/lib/contracts/work'
 import { forecastReplenishment } from '../src/lib/finance/warehouse'
-import { type DraftDecision, type ReorderSource } from '../src/lib/finance/reorder'
+import { approvedDraft, reviewReorder, type DraftDecision, type ReorderSource } from '../src/lib/finance/reorder'
 import { arrival, balance, plan } from './fixtures/finance-warehouse'
 import { buyer, cupOffer, exerciseNow, order100, paperCup, priceBook, sales } from './fixtures/standard-cup'
 import { recordSuggestion, withdrawEstimate } from './fixtures/finance-stock'
@@ -33,11 +33,23 @@ const setSource=(db:PGlite,row:ReorderSource)=>db.query(
   'insert into finance_exercise.repeat_source values ($1,$2,$3) on conflict(client_id,item_id) do update set snapshot=excluded.snapshot',
   [buyer.clientId,itemId,JSON.stringify(row)])
 const count=async(db:PGlite)=>(await db.query<{n:number}>('select count(*)::int n from finance_exercise.repeat_draft')).rows[0].n
+const readUsage=()=>sampleAuthority(observed,observed)
+async function publish(db:PGlite,revision:number,consentRevision=1,acknowledge=false){
+  const record={...observed,revision,consentRevision}
+  const authority={...sampleAuthority(record,record),consentRevision}
+  const current={...plan,revision}
+  const result=estimateUsage(buyer,cupOffer,balance,current,record,authority,clock())
+  assert.equal(result.state,'forecast')
+  const saved=await recordSuggestion(db,buyer,result.projection,acknowledge,
+    ()=>({offer:cupOffer,balance,plan:current,authority,nowMs:clock()}))
+  if(acknowledge)assert.equal(saved.acknowledged,true)
+  return authority
+}
 async function setup(db:PGlite) {
   await db.exec(await readFile('tests/fixtures/finance-exercise.sql','utf8'))
-  await recordSuggestion(db,buyer,projection)
+  await publish(db,plan.revision)
   await setSource(db,source)
-  const review=await openReorder(db,buyer,itemId,clock)
+  const review=await openReorder(db,buyer,itemId,clock,readUsage)
   const confirm:DraftDecision={kind:'approve-draft',requestId,reviewKey:review.reviewKey}
   return {review,confirm}
 }
@@ -79,22 +91,22 @@ test('受取確認のみ、別法人、担当外、営業、失効権限、停�
     assert.equal(review.quantity,100)
     assert.equal(review.grossJpy,2787)
     assert.equal(review.expiresAt,start+dayMs)
-    await recordSuggestion(db,buyer,projection,true)
+    await publish(db,plan.revision,1,true)
     assert.equal(await count(db),0)
     for(const kind of ['acknowledge','decline'] as const)
-      await assert.rejects(storeReorder(db,buyer,itemId,{...confirm,kind},clock),/承認/)
+      await assert.rejects(storeReorder(db,buyer,itemId,{...confirm,kind},clock,readUsage),/承認/)
     for(const stranger of [{...buyer,clientId:'other'},{...buyer,actorId:otherId},sales as unknown as ClientScope]){
-      await assert.rejects(openReorder(db,stranger,itemId,clock))
-      await assert.rejects(storeReorder(db,stranger,itemId,confirm,clock))
-      await assert.rejects(readReorder(db,stranger,itemId,requestId,clock))
+      await assert.rejects(openReorder(db,stranger,itemId,clock,readUsage))
+      await assert.rejects(storeReorder(db,stranger,itemId,confirm,clock,readUsage))
+      await assert.rejects(readReorder(db,stranger,itemId,requestId,clock,readUsage))
     }
-    await assert.rejects(storeReorder(db,buyer,itemId,confirm,()=>start-1),/期限/)
-    await assert.rejects(storeReorder(db,buyer,itemId,confirm,()=>start+dayMs),/期限/)
+    await assert.rejects(storeReorder(db,buyer,itemId,confirm,()=>start-1,readUsage),/期限/)
+    await assert.rejects(storeReorder(db,buyer,itemId,confirm,()=>start+dayMs,readUsage),/期限/)
     for(const change of [{permission:{...permission,active:false}},{permission:{...permission,until:exerciseNow}},
       {permission:{...permission,actorId:otherId}},{permission:{...permission,itemId:'other'}},
       {ordersVerified:false},{stopped:true},{plan:{...plan,consentActive:false}}]){
       await setSource(db,{...source,...change})
-      await assert.rejects(storeReorder(db,buyer,itemId,confirm,clock))
+      await assert.rejects(storeReorder(db,buyer,itemId,confirm,clock,readUsage))
     }
     assert.equal(await count(db),0)
   }finally{await db.close()}
@@ -121,11 +133,11 @@ test('価格と仕様、納品先、原契約、消費の根拠、入荷の変�
       {plan:{...plan,history:[{...plan.history[0],quantity:140}]}},
     ]){
       await setSource(db,{...source,...change})
-      await assert.rejects(storeReorder(db,buyer,itemId,confirm,clock))
+      await assert.rejects(storeReorder(db,buyer,itemId,confirm,clock,readUsage))
     }
     await setSource(db,source)
-    await recordSuggestion(db,buyer,{...projection,revision:2})
-    await assert.rejects(storeReorder(db,buyer,itemId,confirm,clock),/提案/)
+    await publish(db,2)
+    await assert.rejects(storeReorder(db,buyer,itemId,confirm,clock,readUsage),/提案/)
     assert.equal(await count(db),0)
   }finally{await db.close()}
 })
@@ -135,27 +147,28 @@ test('顧客の明示承認から同時に1下書き。応答消失後の再起�
   let db=new PGlite(dir)
   try{
     const {confirm}=await setup(db)
-    assert.deepEqual(await readReorder(db,buyer,itemId,requestId,clock),{state:'review'})
+    assert.deepEqual(await readReorder(db,buyer,itemId,requestId,clock,readUsage),{state:'review'})
     assert.equal(await count(db),0)
-    const submit=()=>storeReorder(db,buyer,itemId,confirm,clock)
+    const submit=()=>storeReorder(db,buyer,itemId,confirm,clock,readUsage)
     const results=await Promise.all([submit(),submit()])
     assert.deepEqual(results.map(r=>r.state).sort(),['existing','new'])
     assert.equal(await count(db),1)
     await db.close()
     db=new PGlite(dir)
-    const recovered=await readReorder(db,buyer,itemId,requestId,()=>start+dayMs)
+    const recovered=await readReorder(db,buyer,itemId,requestId,()=>start+dayMs,readUsage)
     assert.equal(recovered.state,'draft')
     assert.deepEqual(recovered.intent,{clientId:buyer.clientId,requestId,dealId:null,
       lines:[{...source.line,priceRevision:priceBook.priceRevision,quantity:100}]})
     assert.equal(recovered.next,'sales-review')
-    await assert.rejects(storeReorder(db,buyer,itemId,{...confirm,requestId:otherId},clock),/下書き/)
-    await assert.rejects(storeReorder(db,buyer,itemId,{...confirm,reviewKey:'changed'},clock),/承認/)
+    await assert.rejects(storeReorder(db,buyer,itemId,{...confirm,requestId:otherId},clock,readUsage),/下書き/)
+    await assert.rejects(storeReorder(db,buyer,itemId,{...confirm,reviewKey:'changed'},clock,readUsage),/承認/)
     await setSource(db,{...source,permission:{...permission,active:false}})
-    await assert.rejects(readReorder(db,buyer,itemId,requestId,clock))
+    await assert.rejects(readReorder(db,buyer,itemId,requestId,clock,readUsage))
     await setSource(db,{...source,plan:{...plan,revision:2}})
-    await recordSuggestion(db,buyer,{...projection,revision:2})
-    const fresh=await openReorder(db,buyer,itemId,clock)
-    await assert.rejects(storeReorder(db,buyer,itemId,{...confirm,requestId:otherId,reviewKey:fresh.reviewKey},clock),/下書き/)
+    const current=await publish(db,2)
+    await assert.rejects(readReorder(db,buyer,itemId,requestId,clock,()=>current),/再計算/)
+    const fresh=await openReorder(db,buyer,itemId,clock,()=>current)
+    await assert.rejects(storeReorder(db,buyer,itemId,{...confirm,requestId:otherId,reviewKey:fresh.reviewKey},clock,()=>current),/下書き/)
     assert.equal(await count(db),1)
   }finally{await db.close();await rm(dir,{recursive:true,force:true})}
 })
@@ -164,32 +177,22 @@ test('同意撤回時に補充用の消費履歴だけを消し、再同意し�
   const db=new PGlite()
   try{
     const {confirm}=await setup(db)
-    const retrieve=()=>readReorder(db,buyer,itemId,requestId,clock)
+    const retrieve=()=>readReorder(db,buyer,itemId,requestId,clock,readUsage)
     const drafts=async()=>(await db.query('select * from finance_exercise.repeat_draft')).rows
-    await storeReorder(db,buyer,itemId,confirm,clock)
+    await storeReorder(db,buyer,itemId,confirm,clock,readUsage)
     const original=await drafts()
     assert.equal(original.length,1)
     assert.equal((await retrieve()).state,'draft')
-    const publish=async(revision:number,consentRevision:number)=>{
-      const record={...observed,revision,consentRevision}
-      const authority={...sampleAuthority(record,record),consentRevision}
-      const current={...plan,revision}
-      const result=estimateUsage(buyer,cupOffer,balance,current,record,authority,clock())
-      assert.equal(result.state,'forecast')
-      await recordSuggestion(db,buyer,result.projection,false,
-        ()=>({offer:cupOffer,balance,plan:current,authority,nowMs:clock()}))
-      return authority
-    }
-    const authority=await publish(2,1)
+    const authority=await publish(db,2)
     await withdrawEstimate(db,buyer,{...plan,revision:2},{...authority,active:false,record:null,evidenceRevision:3})
     await assert.rejects(retrieve(),/提案の正本/)
     const copy=(await db.query<{snapshot:ReorderSource}>('select snapshot from finance_exercise.repeat_source')).rows[0]
     assert.deepEqual(copy.snapshot,{...source,plan:{...plan,history:[],consentActive:false}})
-    await publish(4,2)
+    await publish(db,4,2)
     await assert.rejects(retrieve(),/許諾/)
     await setSource(db,{...source,plan:{...plan,revision:4}})
     await assert.rejects(retrieve(),/利用停止前/)
-    await assert.rejects(readReorder(db,{...buyer,actorId:'another'},itemId,requestId,clock),/担当/)
+    await assert.rejects(readReorder(db,{...buyer,actorId:'another'},itemId,requestId,clock,readUsage),/担当/)
     assert.deepEqual(await drafts(),original)
   }finally{await db.close()}
 })
@@ -213,22 +216,71 @@ test('現行の販売記録からは明示承認で下書き1件。許諾を再�
     assert.equal(await count(db),0)
     assert.equal((await storeReorder(db,buyer,itemId,confirm,clock,allowed)).state,'new')
     assert.equal((await readReorder(db,buyer,itemId,requestId,clock,allowed)).state,'draft')
-    await assert.rejects(readReorder(db,buyer,itemId,requestId,clock,stopped),/許諾/)
-    await assert.rejects(readReorder(db,buyer,itemId,requestId,clock,()=>null),/許諾/)
+    for(const read of [undefined,()=>null,stopped,()=>({...grant,actorId:'foreign'}),
+      ()=>({...grant,record:null}),()=>({...grant,record:{...observed,revision:2}}),
+      ()=>({...grant,record:{...observed,evidenceId:'different'},evidenceId:'different'}),
+      ()=>({...grant,consentRevision:2,record:{...observed,consentRevision:2}}),
+      ()=>({...grant,untilMs:clock()})]){
+      await assert.rejects(openReorder(db,buyer,itemId,clock,read),/許諾/)
+      await assert.rejects(storeReorder(db,buyer,itemId,confirm,clock,read),/許諾/)
+      await assert.rejects(readReorder(db,buyer,itemId,requestId,clock,read),/許諾/)
+    }
+    await assert.rejects(readReorder(db,buyer,itemId,requestId,()=>start+dayMs,
+      ()=>({...grant,untilMs:start+dayMs})),/許諾/)
     assert.equal(await count(db),1)
   }finally{await db.close()}
 })
 
-test('旧提案は元の担当と許諾の一致を確認し、撤回で承認待ちの下書きを止める',async()=>{
+async function legacy(db:PGlite){
+  await db.exec(await readFile('tests/fixtures/finance-exercise.sql','utf8'))
+  await recordSuggestion(db,buyer,projection)
+  await setSource(db,source)
+  // Reconstruct an approval issued before the origin was retained.
+  const {reviewKey}=reviewReorder(buyer,itemId,source,projection,clock())
+  return {kind:'approve-draft',requestId,reviewKey} as const
+}
+
+test('旧提案は出所のない数量を現行の許諾に結び直さない。撤回の受付は残す',async()=>{
   const db=new PGlite()
   try{
-    const {confirm}=await setup(db)
+    const confirm=await legacy(db)
     const stopped={...sampleAuthority(null,observed),active:false}
+    for(const read of [undefined,()=>null,()=>stopped,readUsage]){
+      await assert.rejects(openReorder(db,buyer,itemId,clock,read),/再計算/)
+      await assert.rejects(storeReorder(db,buyer,itemId,confirm,clock,read),/再計算/)
+      await assert.rejects(readReorder(db,buyer,itemId,requestId,clock,read),/再計算/)
+    }
+    await assert.rejects(recordSuggestion(db,buyer,projection,true),/再計算/)
+    await assert.rejects(recordSuggestion(db,buyer,{...projection,revision:2}),/再計算/)
     await assert.rejects(withdrawEstimate(db,{...buyer,actorId:'foreign'},plan,
       {...stopped,actorId:'foreign'}),/旧提案/)
     await withdrawEstimate(db,buyer,plan,stopped)
     await assert.rejects(storeReorder(db,buyer,itemId,confirm,clock),/正本/)
     await assert.rejects(recordSuggestion(db,buyer,{...projection,revision:4}),/利用停止/)
     assert.equal(await count(db),0)
+  }finally{await db.close()}
+})
+
+test('旧形式の承認済み下書きは再計算後も再表示・再利用せず、元記録を残す',async()=>{
+  const db=new PGlite()
+  try{
+    const decision=await legacy(db)
+    const {review,draft}=approvedDraft(buyer,itemId,source,projection,clock(),decision)
+    await db.query('insert into finance_exercise.repeat_draft values ($1,$2,$3,$4,$5,$6,$7,$8)',
+      [buyer.clientId,itemId,requestId,buyer.actorId,new Date(clock()).toISOString(),
+        JSON.stringify(decision),JSON.stringify(review),JSON.stringify(draft)])
+    const old=async()=>(await db.query('select * from finance_exercise.repeat_draft')).rows
+    const before=await old()
+    assert.equal(before.length,1)
+    for(const read of [undefined,()=>null,()=>({...readUsage(),active:false}),readUsage])
+      await assert.rejects(readReorder(db,buyer,itemId,requestId,clock,read),/再計算/)
+    const authority=await publish(db,2)
+    await setSource(db,{...source,plan:{...plan,revision:2}})
+    const fresh=await openReorder(db,buyer,itemId,clock,()=>authority)
+    assert.equal(fresh.quantity,review.quantity)
+    assert.notEqual(fresh.reviewKey,review.reviewKey)
+    await assert.rejects(storeReorder(db,buyer,itemId,decision,clock,()=>authority),/承認/)
+    await assert.rejects(readReorder(db,buyer,itemId,requestId,clock,()=>authority),/再計算/)
+    assert.deepEqual(await old(),before)
   }finally{await db.close()}
 })
