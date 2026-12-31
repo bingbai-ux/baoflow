@@ -51,7 +51,7 @@ function read() {
         'clientId',d.client_id,'dealId',d.id,'contactId',d.contact_id,'leadId',l.id,'version',l.version,
         'agreementId',a.id,'seq',a.seq,'status',a.status,'wonOn',(a.agreed_at at time zone 'Asia/Tokyo')::date,
         'offerId',o.id,'round',o.round,'created',a.created_at,'expires',a.expires_at,
-        'link',jsonb_build_object('lead_id',c.lead_id,'client_id',l.client_id,'deal_id',c.deal_id,
+        'link',jsonb_build_object('lead_id',c.lead_id,'lead_version',l.version,'client_id',l.client_id,'deal_id',c.deal_id,
           'agreement_id',a.id,'seq',a.seq,'agreed',c.agreed,'archived',c.archived,'mismatched',c.mismatched,
           'missing_evidence',c.missing_evidence,'term_revision',c.term_revision,'referral_check',c.referral_check),
         'invoice',jsonb_build_object('subtotal_jpy',a.snapshot->'subtotal_jpy','tax_rate',a.snapshot->'tax_rate',
