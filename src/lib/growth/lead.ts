@@ -11,7 +11,7 @@ export function canonicalId(id:string){
 
 export type LeadEvent = Extract<BusinessEvent, {kind:'lead.review'}>
 export type Purpose = 'CREATE' | 'REPLENISH' | 'MANAGE' | 'OPTIMIZE'
-export type Trigger = 'opening' | 'rebrand' | 'repeat'
+export type Trigger = 'opening' | 'rebrand' | 'new-product' | 'repeat'
 export type Segment = Readonly<{
   annualSpendJpy: number | null; potentialJpy: number | null; industry: string
   purpose: Purpose; acquired: 'own' | 'ai' | 'partner' | 'organic' | 'unknown'; ordered: Channel

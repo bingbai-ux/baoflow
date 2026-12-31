@@ -4,6 +4,7 @@ import { AgentExercise, checkDraft, remainingLease, requireTool, type DraftReade
 import { assess, canonicalId, requireConsent, type LeadEvent, type Opportunity, type Assignment } from './lead'
 import { draftInput, renderPlan, withinRights, type DraftInput } from './editorial'
 import { requireReview, type Review } from './review'
+import { companyBrief, type CompanyResearch } from './account'
 import { stableRecord, type Assessment, type Binding, type Draft, type GrowthArchive, type Reservation, type Saved } from './archive'
 
 export type { DraftInput } from './editorial'
@@ -13,6 +14,9 @@ export type { Draft, Assessment } from './archive'
 type Snapshot = Readonly<{record:Opportunity; product:Product}>
 export type SalesSource = LeadReader & DraftReader & {
   current:()=>Promise<Snapshot>
+  // Optional for an existing CRM enquiry. Include these records and their
+  // permissions in authorizationStamp whenever the source is present.
+  research?:(clientId:string)=>CompanyResearch|null
   // Synchronous, staff-side observation of the live source. Every revocation
   // and regrant must change it, even if all visible fields return to normal.
   authorizationStamp:()=>string
@@ -24,9 +28,9 @@ export function jobFor(event:LeadEvent,scope:StaffScope): JobRequest {
   return {kind:'draft',owner_id:scope.actorId,request_id:event.eventId,source_id:event.sourceId,revision:event.revision}
 }
 
-function fingerprint({record:r,product:p}:Snapshot) {
+function fingerprint({record:r,product:p}:Snapshot,company:ReturnType<typeof companyBrief>|null) {
   // Compare in memory or by digest. Do not persist contact details or raw source text.
-  return stableRecord([r,p])
+  return stableRecord(company?[r,p,company]:[r,p])
 }
 
 type Current={binding:Binding; event:LeadEvent; draft:Draft; attempt:number}
@@ -52,6 +56,15 @@ export class SalesFlow {
   }
   get reviews(){return this.#history.slice()}
 
+  async inspectCompany(event:LeadEvent,scope:StaffScope){
+    if(this.assignment!=='sales'||scope.role!=='sales')throw Error('営業担当の確認が必要です')
+    const version=this.#authorization()
+    const {company}=await this.#read(structuredClone(event),structuredClone(scope))
+    if(!company||this.engine.stopped||this.#authorization()!==version)
+      throw Error('現行の企業資料と利用許諾を照合してください')
+    return company
+  }
+
   async #read(event:LeadEvent,scope:StaffScope,review=false){
     if(this.engine.stopped)throw Error('管理者が処理を停止しています')
     requireTool(this.assignment,this.assignment==='sales'?'read-lead':'read-segment')
@@ -63,21 +76,26 @@ export class SalesFlow {
       throw Error('受付と担当を照合してください')
     const data=structuredClone(await this.source.current())
     let input:DraftInput
+    let company:ReturnType<typeof companyBrief>|null=null
     try{
       await requireConsent(event,data.record,scope,this.source,this.source.now(),review)
       input=draftInput(data.product,data.record,this.assignment,this.engine.policy.knowledge,this.source.now())
+      const research=this.assignment==='sales'?this.source.research?.(data.record.ref.clientId):null
+      if(research)company=companyBrief(data.record,data.product,research,this.source.now())
+      if(data.record.signal==='new-product'&&!company)
+        throw Error('新商品の企業資料と社内営業での利用目的を照合してください')
     }catch(error){
       if(active || (event.kind==='lead.review' && event.sourceId===data.record.ref.leadId &&
           event.revision===data.record.ref.version && stableRecord(event.lead)===stableRecord(data.record.ref) &&
           canonicalId(job.request_id) && canonicalId(scope.actorId)))await this.#withdraw(job)
       throw error
     }
-    const stamp=fingerprint(data)
+    const stamp=fingerprint(data,company)
     if(active && active.binding.stamp!==stamp)await this.#withdraw(job)
     if(!active)await this.#archive?.observe(job,this.assignment,stamp)
     if(this.#withdrawn.has(job.request_id))
       throw Error('受付後に担当・内容が変わりました。審査時と内容が異なり、再審査まで保留です')
-    return {record:data.record,input,stamp}
+    return {record:data.record,input,stamp,company}
   }
 
   async #withdraw(job:JobRequest){
