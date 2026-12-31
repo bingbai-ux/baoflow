@@ -1,7 +1,7 @@
 import { estimateUsage, unknownUsage, type UsageAuthority, type UsageSignal, type UsageStatement } from '../../src/lib/finance/usage'
 import type { Balance } from '../../src/lib/finance/warehouse'
 import { buyer, cupOffer, exerciseNow, paperCup } from './standard-cup'
-import { balance, plan } from './finance-warehouse'
+import { balance, plan, arrival } from './finance-warehouse'
 
 const {sku,specRevision,packingRevision,itemId,locationId,clientId}=plan
 const {unit}=paperCup
@@ -31,13 +31,17 @@ export function sampleAuthority(record:UsageSignal|null,reference:UsageSignal=de
 
 // This isolated, read-only screen consumes the latest snapshot from the exercise.
 // It grants no order authority. On withdrawal, it does not reuse any prior value.
+export type Inbound='none'|'scheduled'|'late'|'tentative'
 export function sampleForecast(usage:UsageStatement|null|'pos'|'dispatch',
-  readUsage?:()=>UsageStatement|null){
-  if(usage==='pos')return estimateUsage(buyer,cupOffer,balance,plan,observed,sampleAuthority(observed,observed),now)
-  if(usage==='dispatch')return estimateUsage(buyer,cupOffer,shipped,assumedPlan,dispatch,sampleAuthority(dispatch,dispatch),now)
+  readUsage?:(()=>UsageStatement|null),inbound:Inbound='none'){
+  const arrivals=inbound==='none'?[]:inbound==='scheduled'?[arrival]:inbound==='late'?[{...arrival,eta:'2027-01-15'}]:
+    inbound==='tentative'?[{...arrival,confidence:'tentative' as const}]:null
+  if(!arrivals)return unknownUsage('入荷予定の見本を確認してください。')
+  if(usage==='pos')return estimateUsage(buyer,cupOffer,balance,{...plan,arrivals},observed,sampleAuthority(observed,observed),now)
+  if(usage==='dispatch')return estimateUsage(buyer,cupOffer,shipped,{...assumedPlan,arrivals},dispatch,sampleAuthority(dispatch,dispatch),now)
   if(!usage)return estimateUsage(buyer,cupOffer,balance,declaredPlan,usage,null,now)
   if(!readUsage)return unknownUsage('使用量の原本を読み直せません。')
   let current:UsageStatement|null
   try{current=readUsage()}catch{return unknownUsage('使用量の原本の再取得に失敗しました。')}
-  return estimateUsage(buyer,cupOffer,balance,declaredPlan,usage,sampleAuthority(current),now)
+  return estimateUsage(buyer,cupOffer,balance,{...declaredPlan,arrivals},usage,sampleAuthority(current),now)
 }
