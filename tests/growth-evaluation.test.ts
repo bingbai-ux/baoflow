@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { evaluateGrowth, type FollowUp, type Intake } from './fixtures/growth-evaluation'
+import { bindIntake } from './growth-evaluation.compare'
 
 // Known checks only. The separately fixed batch is never imported here.
 const sale={wonOn:'2027-01-05',bookedJpy:2533,costJpy:1800}
@@ -8,6 +9,7 @@ const known:readonly Intake[]=[
   [101,100,80,60,40,20], [102,60,60,60,60,60], [103,69,69,69,69,69],
   [104,90,90,90,90,90], [105,100,100,100,100,null], [106,0,0,0,0,0],
 ]
+const compareRankings=bindIntake(known)
 const observed:readonly FollowUp[]=[
   [106,'pending',null], [105,sale,0], [104,'lost',9], [103,'lost',11], [102,'lost',15], [101,sale,25],
 ]
@@ -24,6 +26,39 @@ test('成約見込みは受付時の配点。成約と失注の全組で上位�
   assert.equal(flipped.conversion.concordance,null)
   assert.equal(flipped.grossJpy.total,null)
   assert.equal(flipped.humanSeconds.total,0)
+})
+
+test('既知の成約と失注の同じ組にだけ両方式を適用し、欠測組の両極端を残す',()=>{
+  const original=evaluateGrowth(known,observed)
+  const result=compareRankings(known,original)
+  assert.deepEqual(result.rows.map(r=>r.reference),[60,60,69,90,null,0])
+  assert.deepEqual(result.pending,[106])
+  assert.deepEqual(result.missing,[{key:105,decision:'won'}])
+  assert.deepEqual([result.possible,result.compared,result.omitted],[6,3,3])
+  assert.deepEqual(result.pilot,{higher:1,tied:1,lower:1,concordance:0.5,allLower:0.25,allHigher:0.75})
+  assert.deepEqual(result.reference,{higher:0,tied:1,lower:2,concordance:1/6,allLower:1/12,allHigher:7/12})
+  const pending=evaluateGrowth(known,observed.map(([key]):FollowUp=>[key,'pending',null]))
+  const blank=compareRankings(known,pending)
+  assert.deepEqual(blank.rows.map(r=>[r.pilot,r.reference]),result.rows.map(r=>[r.pilot,r.reference]))
+  for(const tally of [blank.pilot,blank.reference])
+    assert.deepEqual([tally.concordance,tally.allLower,tally.allHigher],[null,null,null])
+})
+
+test('仮配点が同じ69点でも受付5項目の差替えを拒否する',()=>{
+  const original=evaluateGrowth(known,observed)
+  const changed:readonly Intake[]=[[101,90,80,60,70,20],...known.slice(1)]
+  assert.equal(evaluateGrowth(changed,observed).rows[0].points,original.rows[0].points)
+  assert.equal(compareRankings(structuredClone(known),original).rows[0].reference,60)
+  assert.throws(()=>compareRankings(changed,original),/受付5項目/)
+})
+
+test('比較時の受付の抜け、重複、根拠や既知集計の差替えは停止',()=>{
+  const original=evaluateGrowth(known,observed)
+  assert.throws(()=>compareRankings(known.slice(1),original))
+  assert.throws(()=>compareRankings([known[1],...known.slice(1)],original))
+  assert.throws(()=>compareRankings([[101,99,80,60,40,20],...known.slice(1)],original))
+  assert.throws(()=>compareRankings(known,{...original,conversion:{...original.conversion,compared:6}}))
+  assert.deepEqual(compareRankings(known,{...original,rows:[...original.rows].reverse()}),compareRankings(known,original))
 })
 
 test('成約しても売上未確定・原価不明は粗利不明。確認済みの赤字・0円・人の介入なしを区別する',()=>{
