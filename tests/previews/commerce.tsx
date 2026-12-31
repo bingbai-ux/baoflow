@@ -9,12 +9,15 @@ import { sampleChoices, sampleShop } from '../fixtures/commerce'
 
 // The private test binding is installed only by the offline browser test. No HTTP
 // service, account or database credentials are available to this page.
-export default function View({ design, onReview, onUsage }: {
+export default function View({ design, onReview, onUsage, usageFor }: {
   design?: DesignRef | null
   onReview?: (intent: CheckoutIntent) => void
   onUsage?: (value: UsageStatement | null) => void
+  usageFor?: ReturnType<typeof sampleUsageDirectory>
 } = {}) {
-  const [usageFor] = useState(sampleUsageDirectory)
+  // The integrated exercise can keep the same directory so inventory can
+  // read the latest record without trusting the callback payload.
+  const [localDirectory] = useState(sampleUsageDirectory)
   if (design !== undefined) {
     // An image from the studio cannot promote itself to an approved design.
     return <Checkout shop={{ ...sampleShop, design: design && { ...design, rights:'pending' } }} />
@@ -26,5 +29,5 @@ export default function View({ design, onReview, onUsage }: {
     onUsageExercise?: (value:UsageStatement | null) => void
   } : undefined
   return <Checkout shop={sampleShop} choices={sampleChoices} onReview={onReview} onUsage={onUsage ?? test?.onUsageExercise}
-    usageFor={usageFor} resume={resume} draftClient={test?.commerceFixture} />
+    usageFor={usageFor ?? localDirectory} resume={resume} draftClient={test?.commerceFixture} />
 }
