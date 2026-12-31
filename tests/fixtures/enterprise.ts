@@ -219,12 +219,31 @@ export function approveEnterprise(c:EnterpriseCase,review:Review,scope:ClientSco
   return approved
 }
 
+function requireDecision(c:EnterpriseCase,approved:Approved){
+  const record=decisions.get(c)?.get(approved.requestId)
+  if(record?.result!==approved||!same(approved,record.copy))
+    throw Error('承認記録を照合してください')
+}
+
+// For the isolated limits exercise only. Reopen the original decision and
+// independently recheck today's application before holding or confirming.
+export function enterpriseConsent(c:EnterpriseCase,approved:Approved){
+  requireDecision(c,approved)
+  const current=reviewEnterprise(c)
+  const {approvedAt}=approved,expiresAt=c.offer.price?.expiresAt
+  if(!expiresAt||approvedAt>c.nowMs||
+     !same(approved,{...current,state:'approved',approvedAt,revision:c.revision}))
+    throw Error('元の決裁と現行の契約・申請を照合してください')
+  // The review stamp already binds the exact lines, contract, quote,
+  // approver, applicant, grants and site allocations. This is not a token.
+  return structuredClone({...approved,applicantId:c.applicant.actorId,expiresAt})
+}
+
 type Movement=Readonly<{
   id:string;kind:'dispatch'|'receive'|'return';clientId:string;requestId:string;revision:number
   siteId:string;quantity:number;unit:'個';source:string|null;on:string
 }>
-export function enterpriseEvents():Movement[]{
-  const c=enterpriseSample()
+function recordedEvents(c:EnterpriseCase):Movement[]{
   function entry(n:number,kind:Movement['kind'],site:number,quantity:number,source:number|null,on:string):Movement {
     return {id:id(n),kind,clientId:c.intent.clientId,requestId:c.intent.requestId,revision:c.revision,siteId:c.sites[site].siteId,
       quantity,unit:'個',source:source===null?null:id(source),on}
@@ -236,18 +255,37 @@ export function enterpriseEvents():Movement[]{
   ]
 }
 
+// These records belong to one pre-existing synthetic application only.
+const historyReview=reviewEnterprise(standard)
+const historyEvents=recordedEvents(standard)
+export function enterpriseEvents(){return structuredClone(historyEvents)}
+
+// Check the whole historical example before the preview records a decision.
+// It must not approve first and then find out that the supplied history fails.
+export function enterpriseHistory(c:EnterpriseCase,review:Review){
+  if(!same(review,historyReview)||!same(review,reviewEnterprise(c)))
+    throw Error('元の申請と分納履歴の版・契約・配分を照合してください')
+  const events=enterpriseEvents()
+  readProgress(c,{...review,revision:c.revision,approvedAt:c.nowMs},events,c.approver)
+  return events
+}
+
 // Read already recorded movements only. Approval cannot create shipments.
 // Use original split amounts after contracting; price changes never rewrite history.
 export function enterpriseProgress(c:EnterpriseCase,approved:Approved,events:readonly Movement[],scope:ClientScope=c.approver){
-  const record=decisions.get(c)?.get(approved.requestId)
-  if(record?.result!==approved||!same(approved,record.copy)||approved.clientId!==scope.clientId)
-    throw Error('承認記録を照合してください')
+  requireDecision(c,approved)
+  if(approved.clientId!==scope.clientId)throw Error('承認記録を照合してください')
+  return readProgress(c,approved,events,scope)
+}
+
+function readProgress(c:EnterpriseCase,approved:Omit<Approved,'state'>,events:readonly Movement[],scope:ClientScope){
   const at=Math.max(c.recordedAt,c.nowMs)
   const authority=permission(c,scope,scope.actorId===approved.approverId?'approve':'receive',at)
   const through=new Date(at+9*3600000).toISOString().slice(0,10)
   const rows=approved.sites.map(site=>({...site,shipped:0,accepted:0,returned:0}))
   const seen=new Map<string,Movement>(),used=new Map<string,number>()
-  if(!list(events))throw Error('出庫と検収の明細を照合してください')
+  if(!list(events)|| (events.length>0&&approved.stamp!==historyReview.stamp))
+    throw Error('出庫と検収の明細・元の申請を照合してください')
   for(const event of events){
     if(!exact(event,'id kind clientId requestId revision siteId quantity unit source on'))
       throw Error('出庫と検収の明細を照合してください')
@@ -273,6 +311,7 @@ export function enterpriseProgress(c:EnterpriseCase,approved:Approved,events:rea
       if(event.kind==='receive')row.accepted+=event.quantity
       else row.returned+=event.quantity
     }
+    if(!historyEvents.some(original=>same(event,original)))throw Error('元の出庫・検収・返品記録を照合してください')
     seen.set(event.id,event)
   }
   const sites=rows.filter(r=>authority.sites.includes(r.siteId)).map(r=>({...r,pending:r.quantity-r.accepted}))

@@ -51,7 +51,8 @@ const id=n=>"'50000000-0000-4000-8000-"+String(n).padStart(12,'0')+"'"
 function event(action,request,operation,{client=1,revision=1,amount=80,on='2027-01-05',proof=null}={}){
   const actor=['payment','return','close'].includes(action)?3:2
   const params=[id(client),id(actor),request===null?'null':id(request),request===null?'null':revision,
-    "'"+action+"'",id(operation),"'"+on+"'",amount,proof===null?'null':"'"+proof+"'"]
+    "'"+action+"'",id(operation),"'"+on+"T00:00:00+09:00'",amount,proof===null?'null':"'"+proof+"'",
+    ['approve','confirm'].includes(action)?"'limits-"+request+"-v"+revision+"'":'null']
   return 'select test_enterprise.apply_event('+params.join(',')+')'
 }
 // Catch only the required business rejection. A different error or any
@@ -105,8 +106,8 @@ try{
     await first.sql(readFileSync(new URL('./fixtures/enterprise.sql',import.meta.url),'utf8')+`
       insert into test_enterprise.account select ${id(8)},approver,finance,annual_units,budget_jpy,credit_jpy,overdue,period
         from test_enterprise.account where client_id=${id(1)};
-      insert into test_enterprise.application (request_id,client_id,applicant,revision,units,amount_jpy,valid_through)
-        values (${id(9)},${id(8)},${id(10)},1,8,80,'2027-01-27')`)
+      insert into test_enterprise.application (request_id,client_id,applicant,revision,units,amount_jpy,approver,approved_at,expires_at,decision)
+        values (${id(9)},${id(8)},${id(10)},1,8,80,${id(2)},'2027-01-05T00:00:00+09:00','2027-01-28T00:00:00+09:00','limits-9-v1')`)
     const approve=event('approve',4,11),competing=event('approve',5,12),cancel=event('cancel',4,13)
     step='wrong company and stale request'
     for(const invalid of [{client:8},{revision:2}])

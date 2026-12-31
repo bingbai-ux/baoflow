@@ -2,7 +2,7 @@ import test, { type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { PGlite } from '@electric-sql/pglite'
-import { approveEnterprise, enterpriseSample, reviewEnterprise } from './fixtures/enterprise'
+import { approveEnterprise, enterpriseConsent, enterpriseSample, reviewEnterprise } from './fixtures/enterprise'
 
 const id=(n:number)=>'50000000-0000-4000-8000-'+String(n).padStart(12,'0')
 const client=id(1),approver=id(2),finance=id(3)
@@ -19,9 +19,10 @@ async function scenario(t:TestContext){
   await db.exec(await readFile(new URL('./fixtures/enterprise.sql',import.meta.url),'utf8'))
   async function post(c:Command){
     const actor=['close','payment','return'].includes(c.action)?finance:approver
-    const result=await db.query<{outcome:string}>('select test_enterprise.apply_event($1,$2,$3,$4,$5,$6,$7,$8,$9) as outcome',
+    const decision=['approve','confirm'].includes(c.action)?'limits-'+c.request+'-v'+(c.revision??1):null
+    const result=await db.query<{outcome:string}>('select test_enterprise.apply_event($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) as outcome',
       [c.client??client,c.actor??actor,c.request===null?null:id(c.request),c.request===null?null:c.revision??1,
-        c.action,id(c.operation),c.on??'2027-01-05',c.amount??80,c.proof??null])
+        c.action,id(c.operation),(c.on??'2027-01-05')+'T00:00:00+09:00',c.amount??80,c.proof??null,decision])
     return result.rows[0].outcome
   }
   async function balance(){
@@ -74,9 +75,11 @@ test('承認直前の年数量・予算・与信・滞納、本人承認、他�
   await assert.rejects(post({...first,revision:2}),/revision/)
   await assert.rejects(post({...first,amount:79}),/amount/)
   await assert.rejects(post({...first,on:'2027-01-28'}),/expired/)
-  await db.query('update test_enterprise.application set applicant=$1 where request_id=$2',[approver,id(4)])
-  await assert.rejects(post(first),/actor mismatch/)
-  await db.query('update test_enterprise.application set applicant=$1 where request_id=$2',[id(6),id(4)])
+  await db.query(`insert into test_enterprise.application
+    (request_id,client_id,applicant,revision,units,amount_jpy,approver,approved_at,expires_at,decision)
+    select $1,client_id,approver,revision,units,amount_jpy,approver,approved_at,expires_at,'limits-10-v1'
+      from test_enterprise.application where request_id=$2`,[id(10),id(4)])
+  await assert.rejects(post({...first,request:10}),/actor mismatch/)
   await db.query('insert into test_enterprise.account select $1,approver,finance,annual_units,budget_jpy,credit_jpy,overdue,period from test_enterprise.account',[id(8)])
   await assert.rejects(post({...first,client:id(8)}),/request/)
   for(const limits of [[7,100,100,false],[10,79,100,false],[10,100,79,false],[10,100,100,true]]){
@@ -143,19 +146,58 @@ test('月末の未収を固定し翌月返品で調整する。証憑の使い�
     paid_jpy:30,returned_jpy:20,outstanding_jpy:0}])
 })
 
-test('500個の社内決裁と同じ版・税込13,200円を1件だけ確保し、確定で未収へ移す',async t=>{
-  const {db,balance}=await scenario(t)
-  const c=enterpriseSample(),decision=approveEnterprise(c,reviewEnterprise(c),c.approver)
+test('登録した8個80円の枠を9個99円に載せ替えず、確保後も確定後も元の履歴を維持する',async t=>{
+  const {db,post,balance}=await scenario(t)
+  const replace=()=>db.query('update test_enterprise.application set units=9,amount_jpy=99 where request_id=$1',[id(4)])
+  await assert.rejects(replace(),/registered application changed/)
+  await post(first)
+  await assert.rejects(replace(),/registered application changed/)
+  await assert.rejects(db.query('delete from test_enterprise.application where request_id=$1',[id(4)]),/registered application changed/)
+  await assert.rejects(db.query("update test_enterprise.application set stage='confirmed' where request_id=$1",[id(4)]),/missing decision event/)
+  await assert.rejects(post({...first,action:'confirm',operation:13,amount:99}),/amount/)
+  assert.deepEqual(await balance(),held)
+  assert.equal(await post({...first,action:'confirm',operation:13}),'confirm')
+  await assert.rejects(replace(),/registered application changed/)
+  assert.deepEqual(await balance(),booked)
+})
+
+async function registered(db:PGlite,c=enterpriseSample()){
+  const decision=approveEnterprise(c,reviewEnterprise(c),c.approver)
+  const consent=enterpriseConsent(c,decision)
   const {remainingAnnual,budgetJpy,creditJpy,overdue}=c.contract
-  const {clientId,approverId,requestId,revision,quantity,amountJpy}=decision
+  const {clientId,approverId,requestId,revision,quantity,amountJpy,approvedAt,expiresAt,applicantId}=consent
   assert.deepEqual([quantity,amountJpy],[500,13200])
   assert.notEqual(clientId,client)
   await db.query('insert into test_enterprise.account values ($1,$2,$3,$4,$5,$6,$7,$8)',
     [clientId,approverId,id(30),remainingAnnual,budgetJpy,creditJpy,overdue,'2027-01-01'])
-  await db.query('insert into test_enterprise.application (request_id,client_id,applicant,revision,units,amount_jpy,valid_through) values ($1,$2,$3,$4,$5,$6,$7)',
-    [requestId,clientId,c.applicant.actorId,revision,quantity,amountJpy,c.offer.price!.expiresAt.slice(0,10)])
-  const apply=(action:string,key:number,amount=amountJpy)=>db.query('select test_enterprise.apply_event($1,$2,$3,$4,$5,$6,$7,$8)',
-    [clientId,approverId,requestId,revision,action,id(key),'2027-01-05',amount])
+  await db.query(`insert into test_enterprise.application
+    (request_id,client_id,applicant,revision,units,amount_jpy,approver,approved_at,expires_at,decision)
+    values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+    [requestId,clientId,applicantId,revision,quantity,amountJpy,approverId,new Date(approvedAt).toISOString(),
+      expiresAt,JSON.stringify(consent)])
+  const event='select test_enterprise.apply_event($1,$2,$3,$4,$5,$6,$7,$8,null,$9)'
+  // Raw submissions are only for exercising the SQL refusal paths below.
+  const submit=(action:string,key:number,at:string,terms:string|null)=>
+    db.query(event,[clientId,approverId,requestId,revision,action,id(key),at,amountJpy,terms])
+  const apply=(action:'approve'|'confirm',key:number,amount=amountJpy)=>db.transaction(async tx=>{
+    // Recheck the current decision after waiting for the account and request.
+    await tx.query('select 1 from test_enterprise.account where client_id=$1 for update',[clientId])
+    const match=await tx.query(`select 1 from test_enterprise.application
+      where request_id=$1 and client_id=$2 and applicant=$3 and revision=$4 and units=$5 and amount_jpy=$6
+        and approver=$7 and approved_at=$8 and expires_at=$9 and decision=$10 for update`,
+      [requestId,clientId,applicantId,revision,quantity,amountJpy,approverId,new Date(approvedAt).toISOString(),
+        expiresAt,JSON.stringify(consent)])
+    if(match.rows.length!==1)throw Error('登録した申請と決裁を照合してください')
+    const current=enterpriseConsent(c,decision)
+    return tx.query(event,[clientId,approverId,requestId,revision,action,id(key),
+      new Date(c.nowMs).toISOString(),amount,JSON.stringify(current)])
+  })
+  return {apply,submit,consent,clientId}
+}
+
+test('500個の社内決裁と同じ版・税込13,200円を1件だけ確保し、確定で未収へ移す',async t=>{
+  const {db,balance}=await scenario(t)
+  const {apply,clientId}=await registered(db)
   const check=async()=> (await db.query('select units::int,budget_jpy::int,credit_jpy::int,held_jpy::int,outstanding_jpy::int from test_enterprise.available where client_id=$1',[clientId])).rows[0]
   await assert.rejects(apply('approve',31,80),/amount/)
   await assert.rejects(apply('approve',31,13200+1980),/amount/)
@@ -166,4 +208,51 @@ test('500個の社内決裁と同じ版・税込13,200円を1件だけ確保し�
   await apply('confirm',32)
   assert.deepEqual(await check(),{...reserved,held_jpy:0,outstanding_jpy:13200})
   assert.deepEqual(await balance(),initial)
+})
+
+test('決裁済みの拠点、契約、期限と版が変われば数量・金額が同じでも確定と再送を拒否する',async t=>{
+  const {db}=await scenario(t)
+  const c=enterpriseSample(),{apply,submit,consent,clientId}=await registered(db,c)
+  const at=new Date(c.nowMs).toISOString()
+  await assert.rejects(submit('approve',31,at,null),/approval evidence/)
+  await assert.rejects(submit('approve',31,new Date(c.nowMs-1).toISOString(),JSON.stringify(consent)),/approval evidence/)
+  await apply('approve',31)
+  for(const diff of [{revision:2},{contractVersion:2},{stamp:'different'}, {applicantId:id(22)},
+    {expiresAt:'2027-03-01T00:00:00Z'},{sites:consent.sites.toReversed()}]){
+    const replaced=JSON.stringify({...consent,...diff})
+    await assert.rejects(submit('confirm',32,at,replaced),/approval evidence/)
+    await assert.rejects(submit('approve',31,at,replaced),/operation changed/)
+  }
+  for(const assignment of ["decision='other'","expires_at=expires_at+interval '1 day'","units=400",
+    "amount_jpy=1","revision=2","approver=applicant","applicant=approver"]){
+    await assert.rejects(db.query('update test_enterprise.application set '+assignment+' where client_id=$1',[clientId]),
+      /registered application changed/)
+  }
+  const pending=apply('confirm',32)
+  c.allocations[0].quantity=300
+  c.allocations[1].quantity=200
+  await assert.rejects(pending,/元の決裁/)
+  await assert.rejects(apply('confirm',32),/元の決裁/)
+  c.revision++
+  const replacement=approveEnterprise(c,reviewEnterprise(c),c.approver)
+  await assert.rejects(apply('confirm',32),/承認記録/)
+  await assert.rejects(submit('confirm',32,at,JSON.stringify(enterpriseConsent(c,replacement))),/approval evidence/)
+  assert.deepEqual((await db.query('select stage,units,amount_jpy from test_enterprise.application where client_id=$1',[clientId])).rows,
+    [{stage:'held',units:500,amount_jpy:13200}])
+})
+
+test('見積の有効期限を日付に丸めず、直前は有効、期限ちょうどからは確定できない',async t=>{
+  const {db}=await scenario(t)
+  const c=enterpriseSample()
+  for(const row of c.allocations)row.dueOn='2027-01-31'
+  const {apply,submit,consent}=await registered(db,c)
+  const until=Date.parse(consent.expiresAt)
+  c.nowMs=until-1
+  await apply('approve',31)
+  c.nowMs=until
+  await assert.rejects(apply('confirm',32),/価格/)
+  await assert.rejects(submit('confirm',32,consent.expiresAt,JSON.stringify(consent)),/expired/)
+  await assert.rejects(submit('approve',31,consent.expiresAt,JSON.stringify(consent)),/operation changed/)
+  await submit('expire',33,consent.expiresAt,null)
+  assert.equal((await db.query<{stage:string}>('select stage from test_enterprise.application where request_id=$1',[consent.requestId])).rows[0].stage,'expired')
 })

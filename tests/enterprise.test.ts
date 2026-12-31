@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { approveEnterprise, enterpriseEvents, enterpriseProgress, enterpriseSample, enterpriseTaxSample, reviewEnterprise,
+import { approveEnterprise, enterpriseConsent, enterpriseEvents, enterpriseHistory, enterpriseProgress, enterpriseSample, enterpriseTaxSample, reviewEnterprise,
   type EnterpriseCase } from './fixtures/enterprise'
 import { cupOffer, priceBook } from './fixtures/standard-cup'
 
@@ -293,4 +293,68 @@ test('紙カップの工場梱包と商品表示を同じ版で書き換えて�
   const copy=reviewEnterprise(c)
   c.offer={...c.offer,packing:{...packing,unitsPerCarton:50}}
   assert.throws(()=>approveEnterprise(c,copy,c.approver),/梱包/)
+})
+
+test('決裁前に元の申請と履歴を照合する。別番号・別契約・訂正・配分違いに検収と返品を移さない',()=>{
+  const c=enterpriseSample(),review=reviewEnterprise(c)
+  const events=enterpriseHistory(c,review)
+  assert.deepEqual(events,enterpriseEvents())
+  const approved=approveEnterprise(c,review,c.approver)
+  assert.deepEqual([0,4,5,6].map(n=>{
+    const {accepted,pending,returned,retained}=enterpriseProgress(c,approved,events.slice(0,n))
+    return [accepted,pending,returned,retained]
+  }),[[0,500,0,0],[400,100,0,400],[500,0,0,500],[500,0,100,400]])
+  const wrong=enterpriseSample()
+  wrong.intent={...wrong.intent,requestId:other}
+  const v2=enterpriseSample()
+  v2.revision++
+  const moved=enterpriseSample()
+  moved.allocations[0].quantity=300
+  moved.allocations[1].quantity=200
+  const rescheduled=enterpriseSample()
+  rescheduled.allocations[0].dueOn='2027-01-19'
+  for(const example of [wrong,enterpriseTaxSample(),v2,moved,rescheduled]){
+    const own=reviewEnterprise(example)
+    assert.throws(()=>enterpriseHistory(example,own),/履歴/)
+    assert.throws(()=>enterpriseHistory(example,review),/履歴/)
+    // The failed lookup cannot have decided the request. A separate later
+    // approval records that later time and cannot adopt relabelled events.
+    example.nowMs+=1000
+    const decision=approveEnterprise(example,own,example.approver)
+    assert.equal(decision.approvedAt,example.nowMs)
+    const copied=events.map(e=>({...e,requestId:own.requestId,revision:decision.revision}))
+    assert.throws(()=>enterpriseProgress(example,decision,copied),/照合/)
+  }
+  const early=enterpriseSample()
+  early.recordedAt=Date.parse('2027-01-25T00:00:00Z')
+  assert.throws(()=>enterpriseHistory(early,reviewEnterprise(early)),/照合/)
+  events[1]={...events[1],quantity:100}
+  assert.throws(()=>enterpriseProgress(c,approved,events.slice(0,2)),/照合/)
+  assert.equal(enterpriseEvents()[1].quantity,200)
+})
+
+test('決裁の控えは同額の再作成で代えず、期限・契約・希望日・委任・改版後の旧決裁を再利用しない',()=>{
+  const c=enterpriseSample()
+  const approved=approveEnterprise(c,reviewEnterprise(c),c.approver)
+  const terms=enterpriseConsent(c,approved)
+  assert.equal(terms.expiresAt,c.offer.price!.expiresAt)
+  assert.throws(()=>enterpriseConsent(c,structuredClone(approved)),/承認記録/)
+  assert.throws(()=>enterpriseConsent(enterpriseSample(),approved),/承認記録/)
+  const changes:((x:EnterpriseCase)=>void)[]=[
+    x=>{x.allocations[0].dueOn='2027-01-19'},
+    x=>{x.allocations[0].quantity=300;x.allocations[1].quantity=200},
+    x=>{x.contract.version++},x=>{x.contract.creditJpy--},
+    x=>{x.grants[1].active=false},x=>{x.revision++},x=>{x.nowMs--},
+    x=>{x.offer={...x.offer,price:{...x.offer.price!,expiresAt:'2027-02-03T00:00:00Z'}}},
+  ]
+  for(const change of changes){
+    const row=enterpriseSample()
+    const old=approveEnterprise(row,reviewEnterprise(row),row.approver)
+    change(row)
+    assert.throws(()=>enterpriseConsent(row,old),/決裁|登録版|契約|委任/,change.toString())
+  }
+  c.revision++
+  const next=approveEnterprise(c,reviewEnterprise(c),c.approver)
+  assert.throws(()=>enterpriseConsent(c,approved),/承認記録/)
+  assert.notEqual(terms.stamp,enterpriseConsent(c,next).stamp)
 })
