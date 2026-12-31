@@ -1,0 +1,299 @@
+.cup-page,.cup-stop {
+  margin:clamp(20px,4vh,46px) auto;
+  width:min(1120px,92%);
+  color:var(--ink);
+  font:14px/1.5 var(--work-font);
+  font-variant-numeric:tabular-nums;
+}
+.cup-sr {
+  position:absolute;
+  clip-path:inset(50%);
+  overflow:hidden;
+  white-space:nowrap;
+  width:1px;
+  height:1px;
+}
+.cup-page button {
+  border:none;
+  padding:0;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:7px;
+  min-height:40px;
+  border-radius:7px;
+}
+.cup-page button:where(:not(.work-primary)) {background:transparent}
+.cup-title,.cup-studio figcaption,.cup-facts h3 {
+  display:flex;
+  align-items:center;
+  gap:8px;
+}
+.cup-title {
+  justify-content:space-between;
+  margin-bottom:20px;
+}
+.cup-title h1 {
+  font-weight:600;
+  font-size:clamp(20px,2.3vw,27px);
+  letter-spacing:-.035em;
+}
+.cup-title span,.cup-facts>p {
+  color:var(--amber);
+  background:var(--alert);
+  border-radius:5px;
+  font-size:12px;
+  padding:4px 9px;
+  font-weight:500;
+}
+.cup-layout {
+  display:grid;
+  grid-template-columns:minmax(0,1.42fr) minmax(360px,1fr);
+  border-radius:12px;
+  border:var(--rule);
+  background:white;
+  overflow:hidden;
+}
+.cup-studio {
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  justify-content:space-between;
+  padding:20px 20px 25px;
+  background:radial-gradient(ellipse at 50% 12%,#f7f7fb,transparent 87%),#e6e6ec;
+  min-width:0;
+}
+.cup-studio figcaption {
+  width:100%;
+  color:var(--muted);
+  font-size:13px;
+}
+.cup-studio figcaption span {
+  margin-left:auto;
+  font-size:12px;
+}
+.cup-stage {
+  width:min(100%,490px);
+  position:relative;
+}
+.cup-surface {
+  position:relative;
+  width:100%;
+  aspect-ratio:1;
+}
+.cup-surface[data-ground=true]:before {
+  content:"";
+  position:absolute;
+  bottom:4%;
+  left:28%;
+  width:55%;
+  height:14%;
+  background:radial-gradient(ellipse at 42% center,rgb(45 40 74 / 27%),transparent 68%);
+  filter:blur(3px);
+}
+.cup-surface canvas,.cup-surface svg {
+  position:absolute;
+  inset:0;
+  width:100%;
+  height:100%;
+}
+.cup-surface canvas {
+  cursor:grab;
+  touch-action:none;
+  border-radius:10px;
+}
+.cup-surface canvas:active {cursor:grabbing}
+.cup-ruler {pointer-events:none;color:var(--accent)}
+.cup-tools {
+  display:inline-flex;
+  align-items:center;
+  padding:4px;
+  border-radius:10px;
+  gap:2px;
+  background:white;
+}
+.cup-tools button {
+  padding-inline:12px;
+  font-size:13px;
+  min-width:40px;
+}
+.cup-page .cup-tools button:hover,.cup-page .cup-stock button:hover,.cup-inks label:hover,.cup-page .cup-actions button:hover {
+  background:var(--row);
+  color:var(--accent);
+}
+.cup-page .cup-tools button[aria-pressed=true] {background:var(--tint);color:var(--accent);font-weight:600}
+.cup-config {
+  padding:clamp(24px,3.4vw,40px);
+  min-width:0;
+}
+.cup-config h2,.cup-config legend,.cup-facts h3 {
+  font-size:16px;
+  font-weight:600;
+  display:flex;
+  align-items:center;
+  gap:10px;
+  padding:0;
+}
+.cup-config h2 span,.cup-config legend span,.cup-facts h3 span {
+  font-weight:400;
+  font-size:12px;
+  color:var(--muted);
+}
+.cup-stock {padding-bottom:17px;border-bottom:var(--rule)}
+.cup-stock p {
+  margin-top:6px;
+  color:var(--muted);
+  font-size:14px;
+}
+.cup-page .cup-stock button {
+  margin-top:8px;
+  width:100%;
+  font-size:13px;
+  background:var(--row);
+  padding:0 10px;
+}
+.cup-stock button span {
+  margin-left:auto;
+  color:var(--accent);
+}
+.cup-config fieldset {
+  padding:0;
+  margin:24px 0;
+  border:none;
+  min-inline-size:0;
+}
+.cup-inks {
+  display:grid;
+  grid-template-columns:repeat(4,minmax(0,1fr));
+  margin-top:12px;
+  gap:8px;
+}
+.cup-inks label {
+  position:relative;
+  display:flex;
+  flex-direction:column;
+  justify-content:center;
+  align-items:center;
+  gap:4px;
+  padding:9px 2px;
+  font-size:12px;
+  color:var(--muted);
+  border:var(--rule);
+  border-radius:9px;
+  cursor:pointer;
+}
+.cup-inks span {
+  display:grid;
+  place-items:center;
+  border-radius:50%;
+  width:29px;
+  height:29px;
+  color:white;
+}
+.cup-inks input {
+  position:absolute;
+  inset:0;
+  margin:0;
+  width:100%;
+  height:100%;
+  opacity:0;
+  cursor:pointer;
+}
+.cup-inks label:has(:checked) {
+  outline:1px solid var(--active);
+  border-color:var(--active);
+  color:var(--accent);
+  font-weight:600;
+}
+.cup-inks label:has(:focus-visible) {
+  outline:2px solid var(--active);
+  outline-offset:3px;
+}
+.cup-page .cup-file button.cup-choose {
+  width:100%;
+  margin:11px 0 0;
+  border:1px dashed #b5b5bd;
+  background:var(--row);
+  min-height:54px;
+  font-size:14px;
+}
+.cup-file button.cup-choose:hover {
+  border-color:var(--active);
+  color:var(--accent);
+}
+.cup-file p,.cup-next p,.cup-result p,.cup-facts small {
+  font-size:12px;
+  line-height:1.65;
+  color:var(--muted);
+  margin-top:8px;
+  overflow-wrap:anywhere;
+}
+.cup-file p[role=alert] {color:#872f0c;font-size:13px}
+.cup-rights {
+  display:flex;
+  align-items:center;
+  gap:8px;
+  margin-top:4px;
+  font-size:13px;
+  cursor:pointer;
+  min-height:40px;
+}
+.cup-rights input {margin:0;accent-color:var(--active);width:17px;height:17px}
+.cup-actions {display:flex;gap:8px}
+.cup-actions button {padding-inline:6px;font-size:13px;color:var(--accent)}
+.cup-next {margin-top:24px;text-align:center}
+.cup-config button.work-primary {
+  min-height:46px;
+  width:100%;
+  gap:9px;
+  font-size:15px;
+}
+.cup-result {padding:28px 0}
+.cup-result p {font-size:14px}
+.cup-result button {margin-top:24px}
+.cup-facts {padding:18px 22px 24px}
+.cup-facts h3 {margin-top:17px;justify-content:space-between;font-size:15px}
+.cup-facts dl {
+  display:grid;
+  grid-template-columns:auto minmax(0,1fr);
+  gap:6px 12px;
+  margin-top:10px;
+  font-size:13px;
+  padding-bottom:16px;
+  border-bottom:var(--rule);
+}
+.cup-facts dt {color:var(--muted)}
+.cup-facts dd {text-align:right;overflow-wrap:anywhere}
+.cup-facts small {display:block}
+.cup-page .work-dialog>div>header button {background:var(--row)}
+@media(max-width:950px){
+  .cup-tools button {padding-inline:7px}
+}
+@media(max-width:780px){
+  .cup-page {width:min(540px,94%);margin:15px auto}
+  .cup-layout {grid-template-columns:minmax(0,1fr)}
+  .cup-studio {padding:12px 11px 13px}
+  .cup-studio figcaption {font-size:12px}
+  .cup-title {margin-bottom:12px;gap:4px}
+  .cup-title span {font-size:11px;padding:3px 6px}
+  .cup-stage {width:min(90%,28svh,335px)}
+  .cup-tools {padding:2px;gap:0}
+  .cup-tools button {min-width:40px;font-size:12px;padding:0 8px}
+  .cup-config {padding:16px}
+  .cup-config h2,.cup-config legend {font-size:15px}
+  .cup-stock {padding-bottom:10px}
+  .cup-stock p {margin-top:3px;font-size:13px}
+  .cup-stock button {margin-top:6px}
+  .cup-config fieldset {margin:14px 0}
+  .cup-inks {margin-top:8px}
+  .cup-inks label {padding:5px 0;gap:2px}
+  .cup-inks span {width:24px;height:24px}
+  .cup-page .cup-file button.cup-choose {min-height:44px;margin-top:8px}
+  .cup-file p,.cup-next p {font-size:12px;margin-top:6px}
+  .cup-next {margin-top:14px}
+}
+@media(max-width:360px) {
+  .cup-tools button {padding-inline:6px}
+  .cup-facts {padding-inline:14px}
+  .cup-facts dl {column-gap:6px}
+}

@@ -1,0 +1,151 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import type { Page } from '@playwright/test'
+import { withPreview } from './preview'
+
+async function image(page:Page,format:'png'|'jpeg',blank=false) {
+  const mimeType='image/'+format
+  const base64=await page.evaluate(({mimeType,blank})=>{
+    const canvas=document.createElement('canvas')
+    canvas.width=256;canvas.height=160
+    const ctx=canvas.getContext('2d')!
+    ctx.fillStyle='white';ctx.fillRect(0,0,256,160)
+    if (!blank) {
+      ctx.fillStyle='#183e30'
+      ctx.fillRect(40,32,80,80)
+      ctx.beginPath();ctx.arc(158,100,45,0,Math.PI*2);ctx.fill()
+    }
+    return canvas.toDataURL(mimeType).split(',')[1]
+  },{mimeType,blank})
+  return {name:'local.'+format,mimeType,buffer:Buffer.from(base64,'base64')}
+}
+
+for (const width of [360,1280]) test(`product ${width}px — rotating, choosing, recovery and quotation${width<600?' (stacked)':''}`,
+  ()=>withPreview('product',width,async(page,snap)=>{
+    const button=(name:string|RegExp)=>page.getByRole('button',{name})
+    const cup=page.getByRole('slider',{name:'紙カップの3D回転'})
+    const file=page.getByLabel('デザイン画像',{exact:true})
+    const rights=page.getByRole('checkbox',{name:/権利/})
+    const readCanvas=()=>cup.evaluate((canvas:HTMLCanvasElement)=>{
+      const pixels=canvas.getContext('2d')!.getImageData(0,0,canvas.width,canvas.height).data
+      let sum=0
+      for (let i=0;i<pixels.length;i+=68) sum=(sum*31+pixels[i])>>>0
+      return sum
+    })
+    await cup.waitFor()
+    await page.getByText('合成見本・製造不可').waitFor()
+    const front=await readCanvas()
+    assert.notEqual(front,0)
+    const action=button('画像なしで見積へ')
+    const css=await action.evaluate(el=>{
+      const style=getComputedStyle(el)
+      return {color:style.color,fill:style.backgroundColor,bottom:el.getBoundingClientRect().bottom,viewport:innerHeight}
+    })
+    assert.notEqual(css.fill,'rgba(0, 0, 0, 0)')
+    assert.notEqual(css.color,css.fill)
+    assert.ok(css.bottom<=css.viewport,'primary action must fit on entry')
+    await snap('initial')
+    await cup.press('ArrowRight')
+    assert.equal(await cup.getAttribute('aria-valuenow'),'15')
+    assert.notEqual(await readCanvas(),front)
+    await cup.press('ArrowUp')
+    assert.match(await cup.getAttribute('aria-valuetext')??'',/32 度/)
+    await cup.press('Home')
+    assert.equal(await readCanvas(),front)
+    const rect=await cup.boundingBox()
+    assert.ok(rect)
+    const x=rect.x+rect.width/2,y=rect.y+rect.height/2
+    await page.mouse.move(x,y)
+    await page.mouse.down()
+    await page.mouse.move(x+66,y-6,{steps:3})
+    await page.mouse.up()
+    assert.notEqual(await cup.getAttribute('aria-valuenow'),'0')
+    await button('上から').click()
+    const top=await readCanvas()
+    if(width===1280) await snap('top')
+    await button('底面').click()
+    assert.notEqual(await readCanvas(),top)
+    if(width===1280) await snap('base')
+    await button('寸法').click()
+    await page.getByText('55 mm',{exact:true}).waitFor()
+    await snap('scale')
+    await button('正面').click()
+    assert.equal(await readCanvas(),front)
+
+    const detail=button(/素材・梱包の詳細/)
+    await detail.focus()
+    await page.keyboard.press('Enter')
+    const dialog=page.getByRole('dialog')
+    await dialog.waitFor()
+    const facts=await dialog.innerText()
+    for(const value of ['100 個','230 × 230 × 330 mm','1,380 g','0.017457 m³','片面PE','0.35 mm','320 g/m²','仮寸法']) {
+      assert.ok(facts.includes(value),value)
+    }
+    await snap('packing')
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({state:'hidden'})
+    assert.ok(await detail.evaluate(el=>el===document.activeElement))
+    await page.getByRole('radio',{name:'藍色'}).press('ArrowRight')
+    assert.ok(await page.getByRole('radio',{name:'深緑'}).isChecked())
+    assert.notEqual(await readCanvas(),front)
+    const png=await image(page,'png'), jpg=await image(page,'jpeg')
+    const choosing=page.waitForEvent('filechooser')
+    await button('画像を選ぶ').press('Enter')
+    await (await choosing).setFiles(png)
+    await rights.waitFor()
+    const quote=button('このデザインで見積へ')
+    assert.ok(await quote.isDisabled())
+    await rights.press('Space')
+    assert.ok(await quote.isEnabled())
+    await file.setInputFiles(png)
+    await button(/第2版/).waitFor()
+    assert.ok(!await rights.isChecked()&&await quote.isDisabled())
+    await rights.check()
+    await page.getByRole('radio',{name:'赤紫'}).click()
+    await button(/第3版/).waitFor()
+    assert.ok(!await rights.isChecked()&&await quote.isDisabled())
+    await rights.check()
+    await file.setInputFiles({...jpg,name:'wrong.png'})
+    await page.getByRole('alert').waitFor()
+    assert.ok(await button(/見積へ/).isDisabled()&&!await rights.count())
+    await button('直前の画像に戻す').click()
+    await button(/第4版/).waitFor()
+    assert.ok(!await rights.isChecked()&&await quote.isDisabled())
+    await file.setInputFiles(await image(page,'png',true))
+    await page.getByText(/印刷する部分が見えません/).waitFor()
+    await file.setInputFiles(jpg)
+    await button(/第5版/).waitFor()
+    assert.ok(!await rights.isChecked())
+    await rights.check()
+    await page.evaluate(()=>window.scrollTo(0,0))
+    await snap('upload',true)
+    await quote.press('Enter')
+    await page.getByRole('heading',{name:'見積の準備ができました'}).waitFor()
+    await page.getByText('赤紫・画像 第5版・権利審査前').waitFor()
+    await button('デザインに戻る').click()
+    assert.ok(await rights.isChecked())
+    await button('選択を取り消す').click()
+    // A decode which resolves after cancellation must never reinstate
+    // the previous image, even when it succeeded.
+    await page.evaluate(()=>{
+      const decode=window.createImageBitmap.bind(window)
+      window.createImageBitmap=(async(source:ImageBitmapSource)=>{
+        window.createImageBitmap=decode
+        const bitmap=await decode(source)
+        document.body.dataset.decoded='yes'
+        await new Promise<void>(resume=>window.addEventListener('finish-proof',()=>resume(),{once:true}))
+        document.body.dataset.released='yes'
+        return bitmap
+      }) as typeof window.createImageBitmap
+    })
+    await file.setInputFiles(png)
+    await button('読み込み中…').waitFor()
+    await page.locator('body[data-decoded=yes]').waitFor()
+    assert.ok(await button(/見積へ/).isDisabled())
+    await button('選択を取り消す').click()
+    await page.evaluate(()=>window.dispatchEvent(new Event('finish-proof')))
+    await page.locator('body[data-released=yes]').waitFor()
+    await button('画像なしで見積へ').press('Enter')
+    await page.getByText('赤紫・画像なし・単色印刷').waitFor()
+    assert.ok(!await page.getByText(/画像 第5版/).count())
+  }))

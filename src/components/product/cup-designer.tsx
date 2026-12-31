@@ -1,0 +1,201 @@
+'use client'
+
+import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { ArrowRight, Check, ChevronRight, FileImage, ImagePlus, PackageOpen } from 'lucide-react'
+import { WorkDialog } from '@/components/ui/work-dialog'
+import type { CatalogOffer, DesignRef } from '@/lib/contracts/catalog'
+import type { ClientScope } from '@/lib/contracts/work'
+import { artworkId } from '@/lib/process/artwork'
+import { inspectCup, type CupDetail } from '@/lib/product/catalog'
+import { designForQuote, inks, localProof, revise, type Colour, type Draft } from '@/lib/product/artwork'
+import type { PrintMask } from '@/lib/product/geometry'
+import { CupPreview } from './cup-preview'
+import './cup-designer.css'
+
+type Item=ReturnType<typeof inspectCup>
+type Proof={draft:Draft;print:PrintMask}
+// Display only. A selected ink is never evidence of a reviewed design.
+export type QuotePreview=Readonly<{ink:string; edition:number|null}>
+export type Next=(design:DesignRef|null,preview:QuotePreview)=>void
+
+function Details({item,close}:{item:Item;close:()=>void}) {
+  const {product,dimensions,carton,cubicMetres}=item
+  const {fields,drawing}=product.specification
+  return <WorkDialog title="素材・梱包の詳細" close={close}>
+    <div className="cup-facts">
+      <p>合成見本・製造不可</p>
+      <h3>本体<span>{product.basis.reference}</span></h3>
+      <dl>
+        <dt>品番</dt><dd>{product.sku}</dd>
+        <dt>口径 / 底径 / 高さ</dt><dd>{dimensions.rim} / {dimensions.base} / {dimensions.height} mm</dd>
+        <dt>素材</dt><dd>{product.material}・{fields.coating}（{item.materialRevision}）</dd>
+        <dt>紙厚 / 坪量</dt><dd>{dimensions.thickness} mm / {fields.basisWeight} g/m²</dd>
+        <dt>対応ふた</dt><dd>{fields.lid}</dd>
+        <dt>食品接触</dt><dd>{fields.foodContact}（適合性は未確認）</dd>
+        <dt>印刷</dt><dd>{drawing?.position}・{fields.printing}</dd>
+      </dl>
+      <h3>1箱の梱包<span>{carton?.basis.reference}</span></h3>
+      {carton?<dl>
+        <dt>入数</dt><dd>{carton.unitsPerCarton} {carton.unit}</dd>
+        <dt>外寸</dt><dd>{carton.outerMm.length} × {carton.outerMm.width} × {carton.outerMm.height} mm</dd>
+        <dt>総重量</dt><dd>{carton.grossGrams.toLocaleString('ja-JP')} g</dd>
+        <dt>容積</dt><dd>{cubicMetres} m³</dd>
+      </dl>:<p>梱包の版が未確認です。見積での確認が必要です。</p>}
+      <small>本体と梱包は未実測です。口縁の巻き半径 {dimensions.rollRadius} mm と底上げ {dimensions.floorInset} mm は立体表示のための仮寸法です。</small>
+    </div>
+  </WorkDialog>
+}
+
+function Studio({item,scope,onContinue}:{item:Item;scope:ClientScope;onContinue?:Next}) {
+  const [ink,setInk]=useState<Colour>('indigo')
+  const [proof,setProof]=useState<Proof|null>(null)
+  const [busy,setBusy]=useState(false)
+  const [error,setError]=useState('')
+  const [broken,setBroken]=useState(false)
+  const [details,setDetails]=useState(false)
+  const [ready,setReady]=useState(false)
+  const [restore,setRestore]=useState<Proof|null>(null)
+  const input=useRef<HTMLInputElement>(null)
+  const summary=useRef<HTMLHeadingElement>(null)
+  const serial=useRef(0),latest=useRef('')
+  const radioGroup=useId(),help=useId()
+  const {product,dimensions,carton}=item
+  const unavailable=useCallback(()=>setBroken(true),[])
+  useLayoutEffect(()=>{if(ready) summary.current?.focus()},[ready])
+
+  function replace(next:Proof|null) {
+    latest.current=next?.draft.ref.revision??''
+    setProof(next)
+    setError('')
+  }
+  function clear() {
+    serial.current++
+    setBusy(false)
+    setRestore(null)
+    replace(null)
+  }
+  function changeInk(colour:Colour) {
+    if (busy||colour===ink) return
+    if (proof) replace({...proof,draft:revise(scope,product,colour,proof.draft)})
+    setInk(colour)
+  }
+  async function select(file:File) {
+    const ticket=++serial.current
+    const previous=proof??restore
+    setRestore(previous)
+    replace(null)
+    setBusy(true)
+    try {
+      const print=await localProof(file)
+      if (ticket!==serial.current) return
+      replace({print,draft:revise(scope,product,ink,previous?.draft)})
+      setRestore(null)
+    } catch (e) {
+      if (ticket===serial.current) setError(e instanceof Error?e.message:'画像を読み込めません。選び直してください。')
+    } finally {
+      if (ticket===serial.current) setBusy(false)
+    }
+  }
+  function next() {
+    if (broken||busy||error||ready) return
+    let design:DesignRef|null=null
+    if (proof) {
+      try {design=designForQuote(scope,product,ink,proof.draft,latest.current)}
+      catch {setError('画像の版と使用権を確認し、選び直してください。');return}
+    }
+    if (onContinue) {
+      try { onContinue(design,{ink:inks[ink].label,edition:proof?.draft.edition??null}) }
+      catch {
+        setError('見積条件を引き継げませんでした。選択した内容を確認してください。')
+        return
+      }
+    }
+    setReady(true)
+  }
+  if (broken) return <p className="cup-stop" role="alert">立体見本を描画できません。画像の選択を中止しました。画面を開き直してください。</p>
+  return <section className="cup-page" aria-label="紙カップのカスタマイズ">
+    <header className="cup-title">
+      <h1>{product.name}</h1>
+      <span>合成見本・製造不可</span>
+    </header>
+    <div className="cup-layout">
+      <CupPreview key={proof?.draft.ref.revision??'sample'} dimensions={dimensions} ink={ink}
+        print={proof?.print??null} unavailable={unavailable}/>
+      <div className="cup-config">
+        <div className="cup-stock">
+          <h2>標準仕様 <span>{product.specification.drawing?.version}</span></h2>
+          <p>口径 {dimensions.rim} · 底径 {dimensions.base} · 高さ {dimensions.height} mm</p>
+          <button type="button" onClick={()=>setDetails(true)}>
+            <PackageOpen size={17} aria-hidden/>{carton?`1箱 ${carton.unitsPerCarton}${carton.unit}`:'梱包未確認'}<span>素材・梱包の詳細</span><ChevronRight size={16} aria-hidden/>
+          </button>
+        </div>
+        {ready?<div className="cup-result">
+          <h2 ref={summary} tabIndex={-1}>見積の準備ができました</h2>
+          <p>{proof?`${inks[ink].label}・画像 第${proof.draft.edition}版・権利審査前`:`${inks[ink].label}・画像なし・単色印刷`}</p>
+          <p>見積のみ。画像の送信や発注は行っていません。</p>
+          <button className="work-primary" type="button" onClick={()=>setReady(false)}>デザインに戻る</button>
+        </div>:<>
+          <fieldset disabled={busy}>
+            <legend>印刷色を選ぶ <span>単色</span></legend>
+            <div className="cup-inks">
+              {(Object.keys(inks) as Colour[]).map(colour=><label key={colour}>
+                <input type="radio" name={radioGroup} checked={ink===colour} value={colour} onChange={()=>changeInk(colour)}/>
+                <span style={{background:`rgb(${inks[colour].rgb.join(',')})`}}>{colour===ink&&<Check size={17} aria-hidden/>}</span>
+                {inks[colour].label}
+              </label>)}
+            </div>
+          </fieldset>
+          <div className="cup-file" aria-busy={busy}>
+            <h2>デザイン画像 <span>任意</span></h2>
+            <input type="file" ref={input} hidden accept="image/png,image/jpeg" aria-label="デザイン画像"
+              onChange={e=>{
+                const file=e.currentTarget.files?.[0]
+                e.currentTarget.value=''
+                if (file) void select(file)
+              }}/>
+            <button type="button" className="cup-choose" aria-describedby={help} disabled={busy} onClick={()=>input.current?.click()}>
+              {proof?<FileImage size={19} aria-hidden/>:<ImagePlus size={19} aria-hidden/>}
+              {busy?'読み込み中…':proof?`画像を選び直す（第${proof.draft.edition}版）`:'画像を選ぶ'}
+            </button>
+            <p id={help}>{proof?'白は印刷せず、濃淡を選んだ1色で表示します。':'PNG・JPEG / 4MBまで。端末内でのみ表示します。'}</p>
+            {error&&<p role="alert">{error}</p>}
+            {proof&&<label className="cup-rights">
+              <input type="checkbox" checked={proof.draft.declared} onChange={e=>{
+                setProof({...proof,draft:{...proof.draft,declared:e.target.checked}})
+              }}/>この画像を使用する権利があります
+            </label>}
+            {(proof||busy||error)&&<div className="cup-actions">
+              {restore&&error&&<button type="button" onClick={()=>{
+                replace({...restore,draft:revise(scope,product,ink,restore.draft)})
+                setRestore(null)
+              }}>直前の画像に戻す</button>}
+              <button type="button" onClick={clear}>選択を取り消す</button>
+            </div>}
+          </div>
+          <div className="cup-next">
+            <button className="work-primary" type="button" disabled={busy||!!error||!!proof&&!proof.draft.declared} onClick={next}>
+              {proof?'このデザインで見積へ':'画像なしで見積へ'}<ArrowRight size={17} aria-hidden/>
+            </button>
+            <p role="status">{busy?'画像を確認しています。':error?'画像を選び直すか、選択を取り消してください。':proof?
+              (proof.draft.declared?'権利審査前のため、見積のみ可能です。':'画像の使用権を確認してください。'):'サンプル柄は見積に含まれません。'}</p>
+          </div>
+        </>}
+      </div>
+    </div>
+    {details&&<Details item={item} close={()=>setDetails(false)}/>}
+  </section>
+}
+
+export function CupDesigner({scope,offer,detail,onContinue}:{
+  scope:ClientScope;offer:CatalogOffer;detail:CupDetail;onContinue?:Next
+}) {
+  const item=useMemo(()=>{
+    try {return inspectCup(offer,detail)} catch {return null}
+  },[offer,detail])
+  if (!item||scope.role!=='client'||!artworkId.test(scope.actorId)||!artworkId.test(scope.clientId)||
+      !artworkId.test(item.product.specRevision)||offer.price&&offer.price.clientId!==scope.clientId)
+    return <p role="alert" className="cup-stop">この商品の規格・寸法・閲覧権限を確認できません。商品を選び直してください。</p>
+  const identity=[scope.actorId,scope.clientId,item.product.sku,item.product.specRevision,
+    item.carton?.packingRevision,item.materialRevision,detail.basis.reference]
+  return <Studio key={JSON.stringify(identity)} item={item} scope={scope} onContinue={onContinue}/>
+}
