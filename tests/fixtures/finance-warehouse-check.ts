@@ -105,9 +105,10 @@ export function warehouseSetup(engine:'pglite'|'sandbox'){
       '倉庫請求の照合','review',now()+interval '1 day',now(),'${officer.actorId}');
   create table exercise_warehouse_check (
     request_id text primary key, company_id text not null, invoice_id text not null,
-    report_id text not null, task_id text not null, evidence jsonb not null, candidate jsonb not null,
-    job_id bigint unique not null references bao_jobs.work(id), receipt_id uuid unique not null default gen_random_uuid(),
+    report_id text not null, task_id text not null, evidence jsonb not null, candidate jsonb, journal_proof jsonb,
+    job_id bigint unique references bao_jobs.work(id), receipt_id uuid unique not null default gen_random_uuid(),
     assignment_id uuid not null references bao_handoffs.tasks(id), hold_id uuid,
+    check ((candidate is null)=(job_id is null)), check (candidate is not null or journal_proof is not null),
     unique(company_id,task_id), unique(company_id,invoice_id), unique(company_id,report_id)
   )`
 }
@@ -125,7 +126,8 @@ export const transferWarehouse=`
   commit`
 
 type Saved={request_id:string;evidence:{assignment:NonNullable<WarehouseRead['assignment']>;documents:Documents}
-  candidate:Candidate;assignment_id:string;hold_id:string|null;job:JobRequest;completed:boolean}
+  candidate:Candidate|null;journal_proof:{receipt:JournalReceipt;results:Synchronization['result'][]}|null
+  assignment_id:string;hold_id:string|null;job_id:string|null;receipt_id:string}
 type Operation='record'|'read'|{resume:string}
 const same=(a:unknown,b:unknown)=>stableSnapshot(a)===stableSnapshot(b)
 function jobFor(owner_id:string,request_id:string,ref:Ref):JobRequest{
@@ -148,15 +150,14 @@ export async function checkWarehouse(db:PGlite,actor:StaffScope,requestId:string
     [ref.taskId,ref.dealId,ref.clientId,actor.actorId])
     check(tasks.length===1,'倉庫照合の担当割当・訂正を確認してください')
     const key=[requestId,ref.companyId,ref.invoiceId,ref.reportId,ref.taskId]
-    const {rows}=await tx.query<Saved>(`select c.request_id,c.evidence,c.candidate,c.assignment_id,c.hold_id,
-      jsonb_build_object('owner_id',w.owner_id,'kind',w.kind,'request_id',w.request_id,
-        'source_id',w.source_id,'revision',w.revision) as job,
-      w.status='done' and w.result_id=c.receipt_id as completed
-      from exercise_warehouse_check c join bao_jobs.work w on w.id=c.job_id
-      where c.request_id=$1 or (c.company_id=$2 and (c.invoice_id=$3 or c.report_id=$4 or c.task_id=$5))
-      for update of c,w`,key)
+    const {rows}=await tx.query<Saved>(`select request_id,evidence,candidate,journal_proof,assignment_id,hold_id,
+      job_id::text,receipt_id from exercise_warehouse_check
+      where request_id=$1 or (company_id=$2 and (invoice_id=$3 or report_id=$4 or task_id=$5))
+      for update`,key)
     const existing=rows[0]
     check(rows.length<=1 && (!existing || existing.request_id===requestId),'同じ原本の受付番号を確認してください')
+    // A lookup for a missing request does not inspect accounting or begin registration.
+    if(!existing && mode!=='record')return {state:'missing' as const}
     // A valid owner of a different task must never place this request on hold.
     const authorized=existing?.evidence.assignment.ref
     check(!authorized || (authorized.taskId===ref.taskId && authorized.companyId===ref.companyId &&
@@ -173,14 +174,24 @@ export async function checkWarehouse(db:PGlite,actor:StaffScope,requestId:string
       if(existing)await hold()
       return {error:new Error(reason)}
     }
-    const start=structuredClone(read())
+    // An unavailable second read must commit a hold, not discard an observed posting.
+    const observe=()=>{
+      try{return structuredClone(read())}catch{return null}
+    }
+    const start=observe()
+    if(!start)return discrepancy('倉庫原本と会計履歴を読み直してください')
     const {assignment,documents:d,attempts,journals}=start
     if(!assignment || assignment.id!==tasks[0].id || assignment.actorId!==actor.actorId || !same(assignment.ref,ref))
       return discrepancy('倉庫照合の担当割当を確認してください')
     if(existing){
       const original=existing.evidence
-      if(!existing.completed || !same(existing.job,jobFor(original.assignment.actorId,requestId,original.assignment.ref)))
-        return discrepancy('共通ジョブの受付結果を確認してください')
+      if(existing.job_id){
+        const work=await tx.query<{job:JobRequest}>(`select jsonb_build_object('owner_id',owner_id,'kind',kind,
+          'request_id',request_id,'source_id',source_id,'revision',revision) as job from bao_jobs.work
+          where id=$1::bigint and status='done' and result_id=$2::uuid for update`,[existing.job_id,existing.receipt_id])
+        if(!same(work.rows[0]?.job,jobFor(original.assignment.actorId,requestId,original.assignment.ref)))
+          return discrepancy('共通ジョブの受付結果を確認してください')
+      }
       if(!same(original.assignment.ref,ref) || !same(original.documents,d))
         return discrepancy('保存時から原本が変わりました。訂正の確認が必要です')
     }
@@ -194,12 +205,48 @@ export async function checkWarehouse(db:PGlite,actor:StaffScope,requestId:string
       partyId:review.clientId,dealId:ref.dealId,originalId:d.report.evidenceId,bankReference:null,
       postedOn:d.invoice.input.issue_date,amount:{currency:'JPY',minor:total},carryingJpy:total,settledJpy:total,
       feeJpy:0,state:'matched',action:'propose',replaces:null}
-    const mf=journals===null?{officeId:d.mapping.officeId,find:()=>null}:mockAccounting(d.mapping.officeId,journals)
-    const decision=accountingReview(actor,row,d.mapping,mf,attempts)
-    const unchanged=()=>same(start,read())
-    if(!unchanged())return discrepancy('照合中に記録または担当が変わりました')
-    if(decision.state!=='draft'){
-      if(existing && decision.state==='review')await hold()
+    // Capture only the receipt selected by the same office and source lookup
+    // accountingReview uses. An unrelated journal can reuse an external number.
+    const observed:{receipt?:JournalReceipt}={}
+    const decision=accountingReview(actor,row,d.mapping,{officeId:d.mapping.officeId,find(candidate){
+      const entries=journals===null?null:mockAccounting(d.mapping.officeId,journals).find(candidate)
+      observed.receipt=entries?.find(e=>e.key===candidate.key)
+      return entries
+    }},attempts)
+    const unchanged=()=>same(start,observe())
+    const accountingHold=async()=>{
+      await hold()
+      return {state:'review' as const,reason:'会計の仕訳・処理番号と初回の受付履歴を再確認してください'}
+    }
+    // A confirmed posting is never downgraded to a draft, even on an empty read.
+    if(existing?.journal_proof && decision.state!=='matched')return accountingHold()
+    if(decision.state==='matched'){
+      const receipt=observed.receipt
+      check(receipt && receipt.externalId===decision.externalId && attempts,'仕訳の照合結果を確認してください')
+      // The matching attempts have already been checked against this exact receipt.
+      // Keep their outcomes with multiplicity, independent of ordering and other bills.
+      const proof={receipt,results:attempts.filter(a=>a.attempt.key===receipt.key).map(a=>a.result).sort()}
+      if(existing?.journal_proof && !same(existing.journal_proof,proof))return accountingHold()
+      if(existing?.candidate && !same({...existing.candidate,externalId:receipt.externalId},receipt))
+        return accountingHold()
+      if(existing){
+        if(!existing.journal_proof || existing.hold_id || existing.assignment_id!==assignment.id)
+          await tx.query(`update exercise_warehouse_check set journal_proof=coalesce(journal_proof,$2::jsonb),
+            assignment_id=$3::uuid,hold_id=null where request_id=$1 returning request_id`,
+          [requestId,JSON.stringify(proof),assignment.id])
+      }else{
+        // Already posted at first registration. Store the proof without a draft or a job.
+        await tx.query(`insert into exercise_warehouse_check
+          (request_id,company_id,invoice_id,report_id,task_id,evidence,journal_proof,assignment_id)
+          values ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,$8::uuid) returning request_id`,
+        [...key,JSON.stringify({assignment,documents:d}),JSON.stringify(proof),assignment.id])
+      }
+      if(!unchanged())return accountingHold()
+      return decision
+    }
+    if(!unchanged())return discrepancy('照合中に記録または担当が変わったか、再読できませんでした')
+    if(decision.state==='review'){
+      if(existing)await hold()
       return decision
     }
     if(existing){
@@ -214,10 +261,9 @@ export async function checkWarehouse(db:PGlite,actor:StaffScope,requestId:string
         [requestId,token,assignment.id])
         check(cleared.rows.length===1,'保留と担当を再確認してください')
       }
-      if(!unchanged())return discrepancy('照合中に記録または担当が変わりました')
+      if(!unchanged())return discrepancy('照合中に記録または担当が変わったか、再読できませんでした')
       return {state:token?'resumed' as const:'existing' as const,requestId,review}
     }
-    if(mode!=='record')return {state:'missing' as const}
 
     const job=jobFor(actor.actorId,requestId,ref)
     const queued=await tx.query<{id:string}>(
@@ -234,7 +280,7 @@ export async function checkWarehouse(db:PGlite,actor:StaffScope,requestId:string
       "select bao_jobs.finish($1::bigint,$2::int,'done',$3::uuid) as status",
       [jobId,String(claimed.rows[0].attempts),receipt.rows[0].receipt_id])
     check(finished.rows[0]?.status==='done','共通ジョブの完了を確認してください')
-    check(unchanged(),'照合中に記録または担当が変わりました')
+    check(unchanged(),'照合中に記録または担当が変わったか、再読できませんでした')
     return {state:'recorded' as const,requestId,review}
   })
   // Preserve the hold even if the caller loses the rejection after commit.

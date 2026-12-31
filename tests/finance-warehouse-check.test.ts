@@ -147,7 +147,8 @@ test('倉庫月報と会計 | 保存応答を失って再起動。別番号・�
     const duplicate=await read({attempts,journals:[journal,{...journal,externalId:'duplicate'}]})
     assert.equal(duplicate.state,'review')
     assert.match(duplicate.reason,/最新版と処理番号/)
-    assert.deepEqual(await read({attempts,journals:[journal]}),{state:'matched',externalId:journal.externalId})
+    // No unique matching entry has been observed in this recovery scenario.
+    // Once one is observed, the cases below forbid falling back to a draft.
     assert.deepEqual(await saved(db),rows)
     const held=await read()
     assert.ok(held.state==='review' && 'holdId' in held)
@@ -155,6 +156,72 @@ test('倉庫月報と会計 | 保存応答を失って再起動。別番号・�
     assert.deepEqual(await read(),restored)
   }finally{await db.close();await rm(dir,{recursive:true,force:true})}
 })
+
+type WarehouseMode=Parameters<typeof checkWarehouse>[5]
+async function requireAccountingHold(result:ReturnType<typeof checkWarehouse>){
+  const reason=/仕訳|履歴|会計|処理番号/
+  await result.then(value=>{
+    assert.equal(value.state,'review')
+    assert.match(value.reason,reason)
+  },error=>{
+    assert.ok(error instanceof Error)
+    assert.match(error.message,reason)
+  })
+}
+
+for(const scenario of ['同じAを再読','保留中にAからBへ差替え','保留中に受付履歴と仕訳が消失',
+  '受付履歴だけ消失','保留なしで受付履歴と仕訳が消失','原本復旧後に仕訳が消失'] as const){
+  test('倉庫月報と会計 | 仕訳照合後の再開 | '+scenario,async()=>{
+    const db=new PGlite()
+    try{
+      await db.exec(warehouseSetup('pglite'))
+      const check=(mode:WarehouseMode,patch:Partial<WarehouseRead>={})=>
+        checkWarehouse(db,officer,request,ref,()=>({...packet,...patch}),mode)
+      assert.equal((await check('record')).state,'recorded')
+      const original=await saved(db)
+      const [{candidate}]=original
+      const attempts=[{attempt:candidate,result:'unknown' as const}]
+      const a={...candidate,externalId:'warehouse-A'}
+      const complete={attempts,journals:[a]}
+      let operation:WarehouseMode='read'
+      if(scenario.startsWith('保留中')){
+        await assert.rejects(check('read',{documents:corrected}),/訂正/)
+        const held=await check('read')
+        assert.ok(held.state==='review' && 'holdId' in held)
+        operation={resume:held.holdId}
+      }
+      const matched={state:'matched',externalId:a.externalId}
+      assert.deepEqual(await check('read',complete),matched)
+      if(scenario==='同じAを再読'){
+        assert.deepEqual(await check('read',structuredClone(complete)),matched)
+        assert.deepEqual(await check('record',complete),matched)
+      }else{
+        if(scenario==='原本復旧後に仕訳が消失'){
+          await assert.rejects(check('read',{...complete,documents:null}),/原本/)
+          // Even a fresh hold from the restored bill must not release a
+          // missing journal. An explicit accounting error is also a stop.
+          const restored=check('read')
+          const token=await restored.then(r=>'holdId' in r?r.holdId:null,()=>null)
+          if(token)operation={resume:token}
+          else await requireAccountingHold(restored)
+        }
+        const changed=scenario==='保留中にAからBへ差替え'
+          ? {attempts,journals:[{...a,externalId:'warehouse-B'}]}
+          : scenario==='受付履歴だけ消失'?{journals:[a]}:{}
+        await requireAccountingHold(check(operation,changed))
+        // The original bill is intact, but an empty read no longer proves
+        // there has never been a posting. No mode may recreate the draft.
+        await requireAccountingHold(check('read'))
+        await requireAccountingHold(check('record'))
+        if(typeof operation!=='string')await requireAccountingHold(check(operation))
+      }
+      assert.deepEqual(await saved(db),original)
+      const jobs=await db.query(`select w.request_id,w.status,w.attempts,w.result_id=c.receipt_id as linked
+        from bao_jobs.work w full join exercise_warehouse_check c on c.job_id=w.id`)
+      assert.deepEqual(jobs.rows,[{request_id:request,status:'done',attempts:1,linked:true}])
+    }finally{await db.close()}
+  })
+}
 
 test('倉庫月報と会計 | 担当交替、再起動、古い再開指示を経ても共通ジョブと確認記録は1件',async()=>{
   const dir=await mkdtemp(join(tmpdir(),'bao-warehouse-transfer-'))
@@ -219,4 +286,79 @@ test('倉庫月報と会計 | 担当交替、再起動、古い再開指示を�
     await db.exec("update bao_jobs.work set revision=revision-1")
     assert.equal((await next('read')).state,'review')
   }finally{await db.close();await rm(dir,{recursive:true,force:true})}
+})
+
+async function recordedCandidate(db:PGlite){
+  await db.exec(warehouseSetup('pglite'))
+  assert.equal((await checkWarehouse(db,officer,request,ref,()=>packet,'record')).state,'recorded')
+  const [{candidate}]=await saved(db)
+  return candidate
+}
+
+test('倉庫月報と会計 | 保存した仕訳の復旧は担当交替・再起動後も最初の番号と受付根拠に限定',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'bao-warehouse-journal-'))
+  let db=new PGlite(dir)
+  try{
+    const candidate=await recordedCandidate(db)
+    const a={...candidate,externalId:'warehouse-A'}
+    const complete={attempts:[{attempt:candidate,result:'unknown' as const}],journals:[a]}
+    const matched={state:'matched',externalId:a.externalId}
+    const current=(data:Partial<WarehouseRead>)=>checkWarehouse(db,successor,request,ref,
+      ()=>({...transferred,...data}),'read')
+    // A failure of the final read must not roll back the already observed journal.
+    let reads=0
+    await requireAccountingHold(checkWarehouse(db,officer,request,ref,()=>{
+      if(++reads===2)throw Error('模擬の再読失敗')
+      return {...packet,...complete}
+    },'read'))
+    assert.equal(reads,2)
+    await requireAccountingHold(checkWarehouse(db,officer,request,ref,()=>packet,'record'))
+    assert.deepEqual(await checkWarehouse(db,officer,request,ref,()=>({...packet,...complete}),'read'),matched)
+    await db.exec(transferWarehouse)
+    await db.close()
+    db=new PGlite(dir)
+    await assert.rejects(checkWarehouse(db,officer,request,ref,()=>({...packet,...complete}),'read'),/担当割当/)
+    await requireAccountingHold(current({...complete,journals:[{...a,externalId:'warehouse-B'}]}))
+    await requireAccountingHold(current({...complete,journals:null}))
+    await requireAccountingHold(current({...complete,attempts:null}))
+    await requireAccountingHold(current({...complete,journals:[{...a,differenceJpy:1}]}))
+    await requireAccountingHold(current({}))
+    assert.deepEqual(await current(complete),matched)
+    await requireAccountingHold(current({}))
+    assert.deepEqual(await current(complete),matched)
+    const ledger=await db.query(`select journal_proof,hold_id,w.attempts from exercise_warehouse_check c
+      full join bao_jobs.work w on c.job_id=w.id and c.receipt_id=w.result_id`)
+    assert.deepEqual(ledger.rows,[{journal_proof:{receipt:a,results:['unknown']},hold_id:null,attempts:1}])
+  }finally{await db.close();await rm(dir,{recursive:true,force:true})}
+})
+
+test('倉庫月報と会計 | 初回から仕訳済みなら照合根拠だけを残し、消失後も下書き・ジョブを作らない',async()=>{
+  // Derive the external sample from the real projection in a separate, disposable fixture.
+  const source=new PGlite()
+  let candidate:Candidate
+  try{candidate=await recordedCandidate(source)}finally{await source.close()}
+  const db=new PGlite()
+  try{
+    await db.exec(warehouseSetup('pglite'))
+    const a={...candidate,externalId:'existing-at-registration'}
+    const matched={state:'matched',externalId:a.externalId}
+    for(const mode of ['read',{resume:'stale'}] as const)
+      assert.deepEqual(await checkWarehouse(db,officer,request,ref,()=>assert.fail('未受付で仕訳照合'),mode),{state:'missing'})
+    assert.deepEqual(await saved(db),[])
+    const check=(mode:WarehouseMode,patch:Partial<WarehouseRead>={})=>
+      checkWarehouse(db,officer,request,ref,()=>({...packet,...patch}),mode)
+    const complete={journals:[a]}
+    await assert.rejects(check('record',complete).then(result=>{
+      assert.deepEqual(result,matched)
+      throw Error('模擬の照合応答消失')
+    }),/模擬の照合応答消失/)
+    await requireAccountingHold(check('record'))
+    await requireAccountingHold(check({resume:'stale'},{journals:[{...a,externalId:'replacement'}]}))
+    await assert.rejects(checkWarehouse(db,officer,'other',ref,()=>packet,'record'),/受付番号/)
+    assert.deepEqual(await check('read',complete),matched)
+    assert.deepEqual(await check('record',complete),matched)
+    const records=await db.query('select candidate,job_id,journal_proof from exercise_warehouse_check')
+    assert.deepEqual(records.rows,[{candidate:null,job_id:null,journal_proof:{receipt:a,results:[]}}])
+    assert.deepEqual((await db.query('select id from bao_jobs.work')).rows,[])
+  }finally{await db.close()}
 })
