@@ -157,7 +157,7 @@ function Studio({item,scope,onContinue,review,onStandard}:{item:Item;scope:Clien
     setReady(true)
   }
   let fileHint=referenceOnly?'PNG・JPEG、4MBまで。端末内でのみ処理します。':'PNG・JPEG、4MBまで。端末内のみで表示。'
-  if (proof) fileHint=referenceOnly?'画像は選択済みです。参考図に印刷内容は表示されません。':'白は印刷せず、濃淡を選んだ1色で表示します。'
+  if (proof) fileHint=referenceOnly?'画像は選択済みです。参考図に印刷内容は表示されません。':`白は印刷しません。見積は${inks[ink].label}の単色です。`
   if (noImages) fileHint=proof?'画像処理を利用できません。選択中の画像は保持しています。':'画像処理を利用できません。'
   return <section className="cup-page" aria-label="紙カップのカスタマイズ">
     <header className="cup-title">

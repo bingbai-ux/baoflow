@@ -107,6 +107,7 @@ for (const width of [320,360,1280]) test(`product ${width}px — rotating, choos
     await button('画像を選ぶ').press('Enter')
     await (await choosing).setFiles(png)
     await rights.waitFor()
+    await page.getByText('白は印刷しません。見積は深緑の単色です。',{exact:true}).waitFor()
     const quote=button('このデザインで見積へ')
     assert.ok(await quote.isDisabled())
     await rights.press('Space')
@@ -117,6 +118,7 @@ for (const width of [320,360,1280]) test(`product ${width}px — rotating, choos
     await rights.check()
     await page.getByRole('radio',{name:'赤紫'}).click()
     await button(/第3版/).waitFor()
+    await page.getByText('白は印刷しません。見積は赤紫の単色です。',{exact:true}).waitFor()
     assert.ok(!await rights.isChecked()&&await quote.isDisabled())
     await rights.check()
     await file.setInputFiles({...jpg,name:'wrong.png'})
@@ -198,6 +200,14 @@ for(const width of [320,1280]) test(`product ${width}px — view-only material c
     await rights.check()
     assert.equal(await finish.inputValue(),'gold')
     assert.equal(await canvas.getAttribute('aria-valuenow'),'15')
+    for(const [option,label] of [['gold','金箔'],['silver','銀箔'],['gloss','透明UV']]) {
+      await finish.selectOption(option)
+      assert.equal(await page.locator('.cup-note').innerText(),label+'は表示のみ。見積は単色です。')
+      const hint=page.getByText('白は印刷しません。見積は藍色の単色です。',{exact:true})
+      assert.ok(await hint.evaluate(e=>e.clientHeight<=2*parseFloat(getComputedStyle(e).fontSize)))
+      assert.ok(await rights.isChecked()&&await action.isEnabled())
+      if(option==='gold')await snap('foil-quote',true)
+    }
     await finish.selectOption('matte')
     await canvas.press('Home')
     await page.locator('summary').press('Enter')
@@ -334,6 +344,62 @@ for(const width of [320,1280])test(`product ${width}px — enlarge the same wrap
     assert.equal(await yaw(),'0')
     assert.deepEqual(await pixels(),start)
     assert.equal(await button('画像なしで見積へ').isEnabled(),true)
+  }))
+
+test('product 390px — leaving the editor or hiding the tab ends a turn until explicitly restarted',
+  ()=>withPreview('product',390,async(page,snap)=>{
+    const button=(name:string)=>page.getByRole('button',{name,exact:true})
+    const cup=page.getByRole('slider',{name:'紙カップの3D回転'})
+    await page.getByLabel('デザイン画像',{exact:true}).setInputFiles(await image(page,'png'))
+    const rights=page.getByRole('checkbox',{name:/権利/})
+    await rights.check()
+    const stillWidth=await cup.evaluate((c:HTMLCanvasElement)=>c.width)
+    async function play(){
+      const initial=await cup.getAttribute('aria-valuenow')
+      await button('一周回す').click()
+      await page.waitForFunction(start=>document.querySelector('canvas')?.getAttribute('aria-valuenow')!==start,initial)
+    }
+    for(const kind of ['parent','tab'] as const) {
+      await play()
+      const result=await cup.evaluate(async(c:HTMLCanvasElement,kind)=>{
+        const ctx=c.getContext('2d')!
+        const parent=document.getElementById('root')!
+        const draw=ctx.drawImage,copy=ctx.putImageData
+        let paints=0
+        ctx.drawImage=new Proxy(draw,{apply(fn,target,args){paints++;return Reflect.apply(fn,target,args)}})
+        ctx.putImageData=new Proxy(copy,{apply(fn,target,args){paints++;return Reflect.apply(fn,target,args)}})
+        const start=c.getAttribute('aria-valuetext')
+        if(kind==='parent')parent.hidden=true
+        else {
+          // Simulate the tab notification while Chrome continues to issue frames.
+          Object.defineProperty(document,'hidden',{configurable:true,value:true})
+          document.dispatchEvent(new Event('visibilitychange'))
+        }
+        for(let i=0;i<7;i++)await new Promise(requestAnimationFrame)
+        const hidden=c.getAttribute('aria-valuetext'),hiddenPaints=paints
+        if(kind==='parent')parent.hidden=false
+        else {
+          Reflect.deleteProperty(document,'hidden')
+          document.dispatchEvent(new Event('visibilitychange'))
+        }
+        for(let i=0;i<7;i++)await new Promise(requestAnimationFrame)
+        ctx.drawImage=draw
+        ctx.putImageData=copy
+        return {start,hidden,hiddenPaints,end:c.getAttribute('aria-valuetext'),width:c.width}
+      },kind)
+      assert.equal(result.hiddenPaints,0,kind)
+      assert.equal(result.hidden,result.start,kind)
+      assert.equal(result.end,result.start,kind)
+      assert.equal(result.width,stillWidth,kind)
+      assert.ok((await cup.evaluate(frame)).opaque>10000)
+      await button('一周回す').waitFor()
+      assert.ok(await rights.isChecked())
+    }
+    await play()
+    await button('回転を止める').click()
+    await snap('returned',true)
+    await button('このデザインで見積へ').click()
+    await page.getByText('藍色・画像 第1版・権利審査前').waitFor()
   }))
 
 test('product 390px — lost WebGL 2 falls back during rotation and recovers on enlargement without revising the quote',

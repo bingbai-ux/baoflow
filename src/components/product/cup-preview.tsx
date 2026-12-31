@@ -89,8 +89,10 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
   const [expanded,setExpanded]=useState(false)
   const [magnify,setMagnify]=useState(false)
   const [dim,setDim]=useState(false)
-  const [spinning,setSpinning]=useState(false)
-  const moving=dragging||spinning
+  const [spin,setSpin]=useState<'idle'|'playing'|'hidden'>('idle')
+  const spinning=spin==='playing'
+  // Hold the last frame at its current size until the still view is visible.
+  const moving=dragging||spin!=='idle'
   const size=simple?(moving?420:expanded?1104:920):(moving?(expanded?912:640):expanded?1700:1104)
   useLayoutEffect(()=>{
     light.current=openStudio(mesh)
@@ -108,7 +110,32 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
     }
   },[expanded])
   useLayoutEffect(()=>{
+    if(spin==='idle')return
+    let observer:MutationObserver|undefined
+    const visibility=()=>{
+      observer?.disconnect()
+      const parent=canvas.current?.closest('[hidden]')
+      if(spin==='playing'){
+        if(document.hidden||parent){
+          cancelAnimationFrame(anim.current)
+          setSpin('hidden')
+        }
+      }else if(parent){
+        // Only the ancestor hiding this interrupted turn needs a wake-up.
+        observer??=new MutationObserver(visibility)
+        observer.observe(parent,{attributes:true,attributeFilter:['hidden']})
+      }else if(!document.hidden)setSpin('idle')
+    }
+    visibility()
+    document.addEventListener('visibilitychange',visibility)
+    return ()=>{
+      observer?.disconnect()
+      document.removeEventListener('visibilitychange',visibility)
+    }
+  },[spin])
+  useLayoutEffect(()=>{
     const target=canvas.current
+    if(spin==='hidden'||spin==='playing'&&(document.hidden||target?.closest('[hidden]')))return
     const painted=paintSurface(target,ctx=>{
       if (!print&&!sample.current) sample.current=samplePrint()
       const mask=print??sample.current
@@ -135,10 +162,10 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
     if (!painted) {unavailable();return}
     target?.addEventListener('contextlost',unavailable)
     return ()=>target?.removeEventListener('contextlost',unavailable)
-  },[mesh,pose,ink,print,size,finish,unavailable,expanded,magnify,ruler,simple,dim])
+  },[mesh,pose,ink,print,size,finish,unavailable,expanded,magnify,ruler,simple,dim,spin])
   function stop(){
     cancelAnimationFrame(anim.current)
-    setSpinning(false)
+    setSpin('idle')
   }
   function enlarge(){
     stop()
@@ -150,11 +177,12 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
     if(spinning){stop();return}
     const start=performance.now(),initial=pose
     setRuler(false)
-    setSpinning(true)
+    setSpin('playing')
     let last=start
     const step=(time:number)=>{
+      if(document.hidden||canvas.current?.closest('[hidden]')){setSpin('hidden');return}
       const t=Math.min(1,Math.max(0,(time-start)/5400))
-      if(t>=1){setPose(initial);setSpinning(false);return}
+      if(t>=1){setPose(initial);setSpin('idle');return}
       if(time-last>=(light.current?15:40)){
         last=time
         const ease=t-Math.sin(2*Math.PI*t)*.1
