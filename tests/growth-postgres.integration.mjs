@@ -48,7 +48,9 @@ function session(project){
 
 const require=createRequire(import.meta.url)
 const {claimDraft,currentEvent,currentRecord,exerciseConnection,isolatedJob,setupArchive}=require('./fixtures/growth-archive.ts')
-const {id,pilot,mockPlanner,accepted,reviewer,alternateIdentity,director,datedOutcome,conditions,campaignCosts}=require('./fixtures/growth.ts')
+const {id,pilot,mockPlanner,accepted,reviewer,alternateIdentity,director,datedOutcome,campaignCosts}=require('./fixtures/growth.ts')
+const {costStore,installCosts,propose,funds}=require('./fixtures/growth-costs.ts')
+const {jobFor}=require('../src/lib/growth/sales.ts')
 const {adviseCurrentGrowth}=require('../src/lib/growth/director.ts')
 const {sales}=require('./fixtures/standard-cup.ts')
 const {dateInJapan}=require('../src/lib/leads/lead.ts')
@@ -152,9 +154,32 @@ async function isolated(run){
   }
 }
 
+// Both writers hold the same original. The losing update must wait and
+// re-evaluate its version condition after the winner commits.
+async function reviseCosts(first,secondPid,left,right,trial){
+  const other=costStore(right,trial)
+  const original=await costStore(left,trial).read(),stale=await other.read()
+  assert.deepEqual(original,{revision:1,terms:funds})
+  assert.deepEqual(stale,original)
+  let rejected
+  await left.transaction(async tx=>{
+    const zero=await costStore(tx,trial).replace(original,0)
+    assert.deepEqual(zero,{revision:2,terms:{...funds,availableBudgetJpy:0}})
+    rejected=other.replace(stale,600).then(()=>null,error=>error.message)
+    await waitForLock(first,secondPid)
+  })
+  assert.equal(await rejected,'費用原本の改訂が必要です')
+  const second=await other.read()
+  assert.deepEqual(second,{revision:2,terms:{...funds,availableBudgetJpy:0}})
+  const held=await propose(right,trial,2)
+  assert.equal(held.proposalJpy,null)
+  assert.deepEqual(held.reasons,['予算枠と提案額を確認'])
+  assert.deepEqual(await other.replace(second,600),{revision:3,terms:funds})
+}
+
 async function marketing(project){
   const first=session(project),second=session(project)
-  let original,verdict,midnight,firstPid,secondPid
+  let original,verdict,midnight,firstPid,secondPid,trial
   const dates=[]
   const campaign=flow=>flow.campaign(sales,started.eventId,(lead,date)=>{dates.push(date);return {lead,date}})
   try{
@@ -215,6 +240,13 @@ async function marketing(project){
     assert.equal(samples,2)
     assert.deepEqual(dates,[])
     await checkSaved(right,original,verdict,0)
+    step='competing changes to one stored campaign cost revision'
+    trial={record,started,job:jobFor(started,sales),at:midnight,day:dateInJapan(new Date(midnight)),
+      expires:Date.parse(record.guide.validUntil)}
+    await installCosts(left,trial)
+    await assert.rejects(propose(left,trial,1,()=>reviseCosts(first,secondPid,left,right,trial)),/費用・紹介条件の再照合まで保留/)
+    assert.deepEqual(await costStore(left,trial).read(),{revision:3,terms:funds})
+    await checkSaved(right,original,verdict,0)
     assert.equal(calls,1)
     step='shut down original clients'
   }finally{await Promise.all([first.close(),second.close()])}
@@ -239,11 +271,15 @@ async function marketing(project){
     assert.deepEqual(worker.flow.reviews,[verdict])
     await checkSaved(db,original,verdict,0)
     assert.equal(calls,1)
-    // Only the draft, review and usage live in the disposable DB. Simulate
-    // the staff budget changing after COMMIT and before its acknowledgement.
+    step='recover the current cost revision only after reconnect'
+    assert.equal(trial.day,nextDay)
+    assert.deepEqual(await costStore(db,trial).read(),{revision:3,terms:funds})
+    for(const revision of [1,2])await assert.rejects(propose(db,trial,revision),/改訂番号/)
+    const current=await propose(db,trial,3)
+    assert.deepEqual([current.referralJpy,current.contributionJpy,current.proposalJpy],[80,13,300])
+    await checkSaved(db,original,verdict,0)
+    // Keep the independent in-memory invalidation case as well.
     step='budget changes during acknowledgement after reconnect'
-    const funds={...conditions,paidMediaJpy:620,
-      comparison:{evidence:'合成の対照',baselineGrossJpy:100,trialGrossJpy:700}}
     const costs=campaignCosts(datedOutcome(nextDay,'original'),funds)
     const approved=()=>adviseCurrentGrowth(director,worker.flow,sales,started.eventId,costs)
     const archive=worker.source.archive
@@ -280,6 +316,7 @@ async function marketing(project){
     const stale=revive()
     stale.source.now=()=>midnight
     await assert.rejects(stale.flow.prepare(started,sales),/結果不明・停止中または異なる受付/)
+    await assert.rejects(propose(db,trial,3),/結果不明・停止中または異なる受付/)
     assert.deepEqual(dates,[nextDay])
     step='withdrawn permission and edited text'
     worker.source.growth=async()=> 'stopped'
@@ -417,4 +454,4 @@ async function stoppedBeforeAcknowledgement(project){
 await isolated(marketing)
 await isolated(salesWithdrawal)
 await isolated(stoppedBeforeAcknowledgement)
-console.log('PASS isolated growth: marketing 4 verified waits, sales 1 withdrawal wait. Each used 2 backends, 1 reviewed draft, 2/5 units. Marketing resumed with one review on the next JST day. Synthetic budget changed during reply: held, 0 no proposal, 600 rechecked 300. Licence expiry and sales stop each persisted one withdrawal. Sales stop after committed review and before acknowledgement preserved the verdict, blocked current use and replay. All three sandboxes removed.')
+console.log('PASS isolated growth: marketing 5 verified waits including a rejected stale cost write, sales 1 withdrawal wait. Each used 2 backends, 1 reviewed draft, 2/5 units. Marketing resumed with one review on the next JST day. Synthetic budget 600 to 0 to 600 held the pending decision, 0 gave no proposal, only revision 3 allowed 300 after reconnect. Licence expiry and sales stop each persisted one withdrawal. Sales stop after committed review and before acknowledgement preserved the verdict, blocked current use and replay. All three sandboxes removed.')
