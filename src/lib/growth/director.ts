@@ -17,9 +17,11 @@ export type Conditions = Readonly<{
 
 // A staff-side revision of the underlying source, independent of the
 // displayed terms. Replacing or restoring any input advances this number.
+// Each revision owns a local signal that must be invalidated by the writer
+// when it changes. A remote source needs an atomic revision check at commit.
 export type CampaignCosts = Readonly<{
   revision:()=>number|null
-  read:()=>Readonly<{revision:number;facts:Outcome;conditions:Conditions}>
+  read:()=>Readonly<{revision:number;invalidated:AbortSignal;facts:Outcome;conditions:Conditions}>
 }>
 
 function costRevision(source:CampaignCosts){
@@ -57,18 +59,22 @@ export async function adviseCurrentGrowth(scope:StaffScope,flow:SalesFlow,owner:
     throw Error('施策を確認できる担当と集客の審査を照合してください')
   owner=structuredClone(owner)
   let confirmed:(()=>boolean)|undefined
+  let invalidated:AbortSignal|undefined
+  const hold='費用原本の有効な版を再照合するまで保留です'
   // Read the independent cost source once, inside the same synchronous
   // decision as the current referral. No cost snapshot crosses a queue wait.
-  return flow.campaign(owner,requestId,(lead,day)=>{
+  const advice=await flow.campaign(owner,requestId,(lead,day)=>{
     const version=costRevision(costs)
     const input=costs.read()
     if(input?.revision!==version)throw Error('費用原本と取得した版を再照合するまで保留です')
+    invalidated=input.invalidated
+    if(!(invalidated instanceof AbortSignal) || invalidated.aborted)throw Error(hold)
     requireRecordedSale(input.facts,day)
     const authority=input.facts.referralAuthority
     const stamp=stableRecord(input)
     const result=evaluate(scope,lead,input.facts,input.conditions,true)
     const unchanged=()=>version===costRevision(costs) && authority===input.facts.referralAuthority &&
-      stamp===stableRecord(input)
+      invalidated===input.invalidated && stamp===stableRecord(input)
     if(!unchanged())throw Error('取得した費用・紹介条件が変わりました。再照合まで保留です')
     // Only archived decisions wait again. Revalidate the evidence for a
     // known fee (including zero) before checking the enclosing revision.
@@ -78,6 +84,11 @@ export async function adviseCurrentGrowth(scope:StaffScope,flow:SalesFlow,owner:
     }
     return result
   },()=>confirmed?.()===true)
+  // The last clock or permission read can itself trigger a correction.
+  // Observe revocation locally after both saved and unsaved decisions.
+  // Do not call another reader here or recompute the proposal.
+  if(!invalidated || invalidated.aborted)throw Error(hold)
+  return advice
 }
 
 function evaluate(scope:StaffScope,lead:LeadRef,facts:Outcome,conditions:Conditions,current:boolean){

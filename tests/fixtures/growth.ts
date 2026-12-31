@@ -120,12 +120,18 @@ export const conditions:Conditions={
 // Only the store writes this counter. Reading the version never fetches
 // costs or accesses the separate referral approval.
 export function campaignCosts(facts:Outcome,initial:Conditions){
-  let current={revision:1,conditions:structuredClone(initial)}
+  const revision=(n:number,c:Conditions)=>({
+    revision:n,conditions:structuredClone(c),controller:new AbortController(),
+  })
+  let current=revision(1,initial)
   return {
     revision:()=>current.revision,
-    read:()=>({facts,...structuredClone(current)}),
+    read:()=>({facts,revision:current.revision,conditions:structuredClone(current.conditions),
+      invalidated:current.controller.signal}),
     replace(conditions:Conditions){
-      current={revision:current.revision+1,conditions:structuredClone(conditions)}
+      const old=current
+      current=revision(old.revision+1,conditions)
+      old.controller.abort()
     },
   }
 }

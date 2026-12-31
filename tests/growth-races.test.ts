@@ -316,6 +316,57 @@ for(const mode of ['変更なし','予算600→0','予算を戻す','版不明',
   })
 }
 
+for(const saved of [false,true])for(const restore of [false,true]){
+  test('集客 | 最終の時計取得中に予算600→0'+(restore?'→600':'')+'ならその回から保留する '+(saved?'保存あり':'保存なし'),async()=>{
+    const setup=saved?sharedReview('marketing'):exercise(pilot,mockPlanner,'marketing')
+    const {flow}=setup,source='owner' in setup?setup.owner:setup.source
+    await approve(flow,source)
+    const original=facts.referralReview
+    assert.ok(original)
+    let proofs=0,changes=0
+    const authority=new ReferralAuthority(original,()=>{proofs++;return original})
+    const ledger=campaignCosts({...facts,referralAuthority:authority},costs)
+    const propose=()=>adviseCurrentGrowth(director,flow,sales,key,ledger)
+    assert.equal(costs.availableBudgetJpy,600)
+    assert.equal((await propose()).proposalJpy,300)
+    // The saved path checks referral evidence again after acknowledgement.
+    // Only the next clock read observes the correction. Time itself is unchanged.
+    proofs=0
+    const at=source.now()
+    source.now=()=>{
+      if(proofs===(saved?2:1) && changes===0){
+        ledger.replace({...costs,availableBudgetJpy:0})
+        if(restore)ledger.replace(costs)
+        changes++
+      }
+      return at
+    }
+    const during=await propose().then(r=>r.proposalJpy,(error:Error)=>{
+      assert.match(error.message,/費用.*保留/)
+      return '保留'
+    })
+    assert.deepEqual([changes,ledger.revision()],[1,restore?3:2])
+    const after=await propose()
+    assert.deepEqual([after.proposalJpy,after.reasons,flow.reviews.length],restore?[300,[],1]:[null,['予算枠と提案額を確認'],1])
+    assert.equal(during,'保留')
+  })
+}
+
+test('集客 | 更新で無効化された控えや更新通知の欠落は受け付けない',async()=>{
+  const {source,flow}=exercise(pilot,mockPlanner,'marketing')
+  await approve(flow,source)
+  const ledger=campaignCosts(facts,costs)
+  const prior=ledger.read()
+  ledger.replace(costs)
+  assert.equal(prior.invalidated.aborted,true)
+  for(const invalidated of [prior.invalidated,undefined]){
+    await assert.rejects(adviseCurrentGrowth(director,flow,sales,key,{
+      revision:ledger.revision,read:()=>({...ledger.read(),invalidated:invalidated!}),
+    }),/費用.*保留/)
+  }
+  assert.equal((await adviseCurrentGrowth(director,flow,sales,key,ledger)).proposalJpy,300)
+})
+
 test('集客 | 保存先の最終判定から応答までに紹介審査が撤回されたら古い採算を返さない',async()=>{
   const {owner,flow,archive,state}=sharedReview('marketing')
   await approve(flow,owner)
