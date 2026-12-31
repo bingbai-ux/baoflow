@@ -227,7 +227,7 @@ for (const width of [320,1280]) test(`resume exact basket across a closed page, 
     await button(sibling,'見積条件を確認').waitFor()
     await key(sibling,'見積条件を確認')
     await heading(sibling,'見積依頼の下書き')
-    assert.match(await sibling.locator('.co-end').innerText(),/240ml · D1 · 5,000個/)
+    assert.match(await sibling.locator('.co-end').innerText(),/240ml · デザイン D1 · 5,000個/)
     assert.equal(await button(sibling,'確認を完了').count(),0)
   })
 })
