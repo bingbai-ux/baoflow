@@ -1,3 +1,4 @@
+import type { ProductKey } from '../contracts/catalog'
 import { dateInJapan, normalizedCompany, uuid, type Channel } from '../leads/lead'
 import { isHold, validateInput, type Evidence } from '../leads/evidence'
 import type { LeadRef, BusinessEvent, StaffScope, LeadReader } from '../contracts/work'
@@ -43,11 +44,18 @@ export function assess(ratings: Ratings, weights: typeof pilotWeights = pilotWei
   return {points,rows}
 }
 
+export type Assignment = 'sales' | 'marketing'
+export type EditorialGuide = Readonly<ProductKey & {
+  version:string; knowledge:string; basis:string; rights:'internal-text'|'expired'
+  tone:'plain'; approved:boolean; uses:readonly Assignment[]
+  audience:Purpose; validUntil:string
+}>
+
 export type Opportunity = Readonly<{
   ref: LeadRef; ownerId: string; reviewerId: string; evidenceVersion: number
   evidence: Evidence; identity: ReturnType<typeof discover>; segment: Segment
   signal: Trigger; ratings: Ratings; approvedUse: boolean; doNotContact: boolean
-  brandVersion: string; rightsCleared: boolean; active: boolean
+  brandVersion: string; rightsCleared: boolean; active: boolean; guide:EditorialGuide; campaignApproved:boolean
 }>
 
 export function requireAssignment(event: LeadEvent, record: Opportunity, scope: StaffScope, review: boolean) {

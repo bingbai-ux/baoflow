@@ -1,16 +1,31 @@
 import type { Job, JobReader, JobRequest } from '../contracts/work'
 
-// A fixed, acyclic delegation plan. The exercise has a single model operation.
+// A fixed, acyclic delegation plan. Both managers use the same draft operation.
 // The other roles read results or set limits; none can send or change a price.
+export const roleVersion='growth-roles-2'
 export const roles = {
   director: {delegates:['sales','marketing'],tools:['read-outcomes']},
   sales: {delegates:['writer'],tools:['read-lead','assign-draft']},
-  marketing: {delegates:[],tools:['read-segment']},
+  marketing: {delegates:['writer'],tools:['read-segment','assign-draft']},
   writer: {delegates:[],tools:['draft']},
   reviewer: {delegates:[],tools:['check-evidence','hold','recommend']},
 } as const
+type Role = keyof typeof roles
+type Tool = typeof roles[Role]['tools'][number]
+for(const role of Object.values(roles)){
+  Object.freeze(role.delegates)
+  Object.freeze(role.tools)
+  Object.freeze(role)
+}
+Object.freeze(roles)
+
+export function requireTool(role:Role,tool:Tool){
+  if(!Object.hasOwn(roles,role) || !(roles[role].tools as readonly string[]).includes(tool))
+    throw Error('この担当には許可されていない操作です')
+}
+
 export type PilotPolicy = Readonly<{
-  version:string; model:string; prompt:string; knowledge:string; evaluation:string
+  version:string; roleVersion:typeof roleVersion; model:string; prompt:string; knowledge:string; evaluation:string
   maxCalls:number; maxUnits:number; unitsPerCall:number; timeoutMs:number; disabled:boolean
 }>
 export type DraftLease = Job & { attempts:number; lease_until:string|null; result_id:string|null }
@@ -64,11 +79,12 @@ export class AgentExercise {
   #held=false
   #spent=0
   constructor(policy:PilotPolicy) {
-    if (![policy.maxCalls,policy.maxUnits,policy.unitsPerCall,policy.timeoutMs].every(n=>Number.isSafeInteger(n)&&n>0) ||
+    if (policy.roleVersion!==roleVersion || ![policy.maxCalls,policy.maxUnits,policy.unitsPerCall,policy.timeoutMs].every(n=>Number.isSafeInteger(n)&&n>0) ||
         policy.timeoutMs>30_000 || [policy.version,policy.model,policy.prompt,policy.knowledge,policy.evaluation].some(s=>!s?.trim()))
       throw Error('予算・時間・設定版を確認してください')
     this.#policy=Object.freeze({...policy})
   }
+  get policy(){return this.#policy}
   get stopped(){return this.#held || this.#policy.disabled!==false}
   get units(){return this.#spent}
   get history(){return this.#history.slice()}
@@ -78,6 +94,7 @@ export class AgentExercise {
   // unused capacity. A lost result consumes the reservation and stops the run.
   async run<I,O>(request:JobRequest, lease:DraftLease|null, now:number, suppressionKeys:readonly string[],
     model:ExerciseModel<I>, input:I, validate:(output:unknown)=>O) {
+    requireTool('writer','draft')
     const policy=this.#policy
     const timeout=Math.min(policy.timeoutMs,remainingLease(lease,request,now))
     if (this.stopped || model.kind!=='synthetic' || model.version!==policy.model)

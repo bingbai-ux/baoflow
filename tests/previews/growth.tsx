@@ -1,10 +1,11 @@
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowRight, BookOpen, CalendarDays, Check, CirclePause, ClipboardCheck, Coffee, ShieldCheck, UserRound } from 'lucide-react'
 import { QualityReview } from '../../src/components/growth/quality-review'
 import { assess } from '../../src/lib/growth/lead'
 import type { Draft, Review } from '../../src/lib/growth/sales'
 import { projectOutcome } from '../../src/lib/growth/outcome'
-import { account, event, exercise, example, facts, reviewer, task } from '../fixtures/growth'
+import { adviseGrowth } from '../../src/lib/growth/director'
+import { account, event, exercise, example, facts, reviewer, task, corrected, correctedFacts, director, conditions } from '../fixtures/growth'
 import { exerciseNow, sales, paperCup } from '../fixtures/standard-cup'
 import '../../src/components/growth/proposal.css'
 
@@ -14,6 +15,8 @@ const labels = {
   review:['審査担当','この提案を営業に戻せますか','確認できない項目があれば、理由を記入して保留してください。'],
   reviewed:['営業担当','審査結果を確認する','実際の連絡は行いません。この相談が成約した場合の記録を確認できます。'],
   result:['営業担当','成約後の記録','同じ法人の商談と紙カップ案件を照合しました。金額はすべて模擬データです。'],
+  revise:['営業担当','下書きを修正する','申し送りに沿って、最初の質問をひとつに絞ります。修正は1回までです。'],
+  advice:['施策責任者','次の施策を検討','同じ受注から、案内にかかった費用と追加施策の条件を確認します。'],
   hold:['営業担当','提案を保留中','顧客情報と審査記録を確認してください。保留中は提案を進められません。'],
   stop:['営業担当','連絡を停止しました','同じ法人・連絡先への案内は行いません。作成済みの下書きも利用できません。'],
 }
@@ -22,7 +25,12 @@ const yen=(value:number|null)=>value===null?'未確認':value.toLocaleString('ja
 const hours=(Date.parse(exerciseNow)-Date.parse(task.since))/3600000
 
 function Case({reset}:{reset:()=>void}) {
-  const [session]=useState(()=>exercise())
+  const [marketing,setMarketing]=useState(false)
+  const session=useMemo(()=>exercise(undefined,undefined,marketing?'marketing':'sales'),[marketing])
+  const [revision,setRevision]=useState(false)
+  const active=revision?corrected:event
+  const resultFacts=revision?correctedFacts:facts
+  const [advice,setAdvice]=useState<ReturnType<typeof adviseGrowth>>()
   const {flow,engine,source}=session
   const [draft,setDraft]=useState<Draft>()
   const [outcome,setOutcome]=useState<ReturnType<typeof projectOutcome>>()
@@ -31,11 +39,12 @@ function Case({reset}:{reset:()=>void}) {
   const [problem,setProblem]=useState('')
   const title=useRef<HTMLHeadingElement>(null)
   const working=useRef(false)
-  const [owner,heading,description]=labels[step]
+  const [owner,heading,description]=labels[step].map(text=>marketing
+    ? text.replaceAll('営業','集客').replaceAll('提案','原稿'):text)
   const review=flow.reviews.at(-1)
   const stopped=step==='stop'
-  const final=['stop','hold','result'].includes(step)
-  const taskHeading=step==='start'?task.action:heading
+  const final=['stop','hold','result','advice'].includes(step)
+  const taskHeading=step==='start'?(marketing?'新店向けの集客原稿を準備':task.action):heading
   // Move focus with the committed step, never in a later frame that can
   // steal the first keystroke from the reviewer.
   useLayoutEffect(()=>{
@@ -59,7 +68,9 @@ function Case({reset}:{reset:()=>void}) {
   }
   function prepare(){
     void change(async()=>{
-      const result=await flow.prepare(event,sales)
+      if(step==='revise')source.revise()
+      const result=await flow.prepare(step==='revise'?corrected:active,sales)
+      if(step==='revise')setRevision(true)
       source.complete()
       setDraft(result)
       return 'draft'
@@ -67,16 +78,24 @@ function Case({reset}:{reset:()=>void}) {
   }
   function judge(input:Review){
     void change(async()=>{
-      const result=await flow.review(reviewer,event.eventId,input)
-      return result.decision==='recommend'?'reviewed':'hold'
+      const result=await flow.review(reviewer,active.eventId,input)
+      return result.decision==='recommend'?'reviewed':result.decision==='revise'?'revise':'hold'
     })
   }
   function result(){
     void change(async()=>{
-      const ref=await flow.handoff(sales,event.eventId)
-      setOutcome(projectOutcome(ref,facts))
+      const ref=await flow.handoff(sales,active.eventId)
+      setOutcome(projectOutcome(ref,resultFacts))
       return 'result'
     })
+  }
+  function advise(){
+    try{
+      setAdvice(adviseGrowth(director,active.lead,resultFacts,conditions))
+      move('advice')
+    }catch{
+      setProblem('担当と費用の記録を照合できません。施策の判断を保留します。')
+    }
   }
   function stop(){
     source.decision='stopped'
@@ -96,14 +115,19 @@ function Case({reset}:{reset:()=>void}) {
           <span><UserRound size={15} aria-hidden/>{owner}</span>
           {!final&&<span><CalendarDays size={15} aria-hidden/>対応期限 <time dateTime={task.dueOn!}>1月6日</time></span>}
         </div>
+        {step==='start'&&<fieldset className="partner-choice proposal-kind" disabled={busy} aria-label="下書きの用途">
+          <label><input type="radio" name="purpose" checked={!marketing} onChange={()=>setMarketing(false)}/>営業提案</label>
+          <label><input type="radio" name="purpose" checked={marketing} onChange={()=>setMarketing(true)}/>集客原稿</label>
+        </fieldset>}
         <h2 ref={title} tabIndex={-1}>{taskHeading}</h2>
-        <p className="proposal-muted" role="status">{description}</p>
+        <p className="proposal-muted" role="status">{marketing&&step==='start'
+          ?'購入目的と容量から原稿を作ります。会社名や相談の原文は使いません。':description}</p>
         {problem && <p role="alert">{problem}</p>}
         {step==='start'&&<div className="proposal-product">
           <Coffee size={25} aria-hidden/><div><b>{paperCup.name}</b><p>{task.reason}</p></div>
         </div>}
-        {draft&&!final&&<article><h3>提案文 <span>下書き・未送信</span></h3><p>{draft.text}</p></article>}
-        {review&&!stopped&&step!=='result'&&<p className="proposal-note"><ClipboardCheck size={17} aria-hidden/><span><b>審査担当から</b>{review.note}</span></p>}
+        {draft&&!final&&<article><h3>{marketing?'集客原稿':'提案文'} <span>第{draft.revision}版・未送信</span></h3><p>{draft.text}</p></article>}
+        {review&&!stopped&&step!=='result'&&step!=='advice'&&<p className="proposal-note"><ClipboardCheck size={17} aria-hidden/><span><b>審査担当から</b>{review.note}</span></p>}
         {step==='result'&&outcome&&<section className="proposal-result">
           <h3>1月7日　紙カップ 100個</h3>
           <dl><dt>注文額（税込）</dt><dd>{yen(outcome.orderedGrossJpy)}</dd>
@@ -114,9 +138,23 @@ function Case({reset}:{reset:()=>void}) {
             <p>同じ注文を2件の売上に分けず、対象額の範囲内で配分しています。</p>
           </details>
         </section>}
-        {step==='review'&&<QualityReview busy={busy} onReview={judge}/>}
+        {step==='advice'&&advice&&<section className="proposal-result">
+          <h3>{advice.next}</h3>
+          <dl><dt>粗利</dt><dd>{yen(advice.grossProfitJpy)}</dd>
+            <dt>紹介料</dt><dd>{yen(advice.referralJpy)}</dd>
+            <dt>広告費</dt><dd>{yen(conditions.paidMediaJpy)}</dd>
+            <dt>AI利用料</dt><dd>{yen(conditions.modelJpy)}</dd>
+            <dt>費用を引いた残り</dt><dd>{yen(advice.contributionJpy)}</dd></dl>
+          {advice.reasons.map(reason=><p key={reason}>{reason}</p>)}
+          <details><summary>判断の根拠</summary>
+            <p>この1件だけでは施策による上積みを判断できません。案内をしなかった場合と比較し、供給余力・納期・運転資金を確認します。予算は変更しません。</p>
+          </details>
+        </section>}
+        {step==='review'&&<QualityReview busy={busy} onReview={judge} marketing={marketing} canRevise={!revision}/>}
         <div className="proposal-actions">
           {step==='start'&&<button disabled={busy} className="ux-primary" onClick={prepare}>下書きを作成<ArrowRight size={16} aria-hidden/></button>}
+          {step==='revise'&&<button disabled={busy} className="ux-primary" onClick={prepare}>修正版を作成</button>}
+          {step==='result'&&<button disabled={busy} className="ux-primary" onClick={advise}>次の施策を検討</button>}
           {step==='draft'&&<button disabled={busy} className="ux-primary" onClick={()=>move('review')}>審査担当の画面へ<ArrowRight size={16} aria-hidden/></button>}
           {step==='reviewed'&&<button disabled={busy} className="ux-primary" onClick={result}>成約後の記録を見る<ArrowRight size={16} aria-hidden/></button>}
           {final&&<button className="ux-secondary" onClick={reset}>演習を最初からやり直す</button>}
@@ -135,16 +173,20 @@ function Case({reset}:{reset:()=>void}) {
           <p>{example.evidence.basis}。金額の根拠が不足しているため、評価点は未確定です。</p>
           <ul>{assess(example.ratings).rows.filter(r=>r.points!==null).map(r=><li key={r.factor}>{r.reason}</li>)}</ul>
         </details>
+        <details><summary>原稿の利用範囲</summary>
+          <p>社内確認用の文章のみ。写真・ロゴの使用と公開は許可されていません。</p>
+          <p>{example.guide.basis} / {example.guide.version}</p>
+        </details>
         <details><summary>対応履歴と利用量</summary>
           <ul>
             <li><Check size={14} aria-hidden/>既存の法人・担当を照合</li>
             {engine.history.map((row,i)=><li key={row.job.request_id}>
               下書き {i+1}　{row.result==='received'?'結果確認':'照合待ち'} / {row.units}単位
             </li>)}
-            {review&&<li>独立審査　{review.decision==='hold'?'保留':'確認済み'}</li>}
+            {flow.reviews.map((item,i)=><li key={item.requestId}>独立審査 第{i+1}版　{item.decision==='hold'?'保留':item.decision==='revise'?'修正依頼':'確認済み'}</li>)}
             {stopped&&<li>連絡停止</li>}
           </ul>
-          <p>演習内の利用量 {engine.units} / 8 単位<br/>実課金・実送信なし</p>
+          <p>演習内の利用量 {engine.units} / {engine.policy.maxUnits} 単位<br/>実課金・実送信なし</p>
         </details>
       </aside>
     </div>

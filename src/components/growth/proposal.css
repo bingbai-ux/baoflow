@@ -31,7 +31,7 @@
 .proposal-actions:empty {display:none}
 .proposal-work aside h2 {font-size:15px}
 .proposal-ok,.proposal-stopped {font-size:13px;font-weight:600;margin:18px 0}
-.proposal-ok {color:#086d51}
+.proposal-ok {color:var(--green)}
 .proposal-stopped,.proposal-work [role=alert] {color:var(--red)}
 .proposal-work dl {display:grid;grid-template-columns:auto minmax(0,1fr);gap:13px 8px;margin:16px 0 20px}
 .proposal-work dd {color:var(--ink);text-align:right}
@@ -52,7 +52,7 @@
 .proposal-review input {accent-color:var(--active);width:17px;height:17px;flex-shrink:0;margin:0}
 .proposal-review .proposal-axes {display:grid;grid-template-columns:repeat(auto-fit,minmax(84px,1fr));gap:10px}
 .proposal-review .proposal-axes label {display:grid;font-size:12px;gap:4px}
-.proposal-review :is(select,textarea) {width:100%;border:1px solid #a1a1a1;border-radius:7px;padding:8px;
+.proposal-review :is(select,textarea) {width:100%;border:1px solid var(--muted);border-radius:7px;padding:8px;
   min-height:44px;font-weight:400;background:white}
 .proposal-review fieldset[hidden] {display:none}
 .proposal-review fieldset details {border-top:none;color:var(--muted)}
@@ -73,3 +73,7 @@
   .proposal-actions button {width:100%}
   .proposal-work footer {font-size:12px}
 }
+.proposal-kind {padding:0;border:0;margin:0 0 16px;min-inline-size:0}
+.proposal-kind label {min-height:44px;font-size:13px}
+.proposal-kind input {margin:0}
+.proposal-review .proposal-actions button {min-height:44px}

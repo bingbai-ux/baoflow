@@ -2,20 +2,20 @@
 // vendored, deployed or automatically added to the migration history.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
-import { execFileSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { readFile, mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { setupArchive, archiveFor } from './fixtures/growth-archive'
 import { PGlite } from '@electric-sql/pglite'
-import { SalesFlow, jobFor, type SalesSource } from '../src/lib/growth/sales'
-import { AgentExercise, type DraftLease } from '../src/lib/growth/engine'
+import { SalesFlow, jobFor, type SalesSource, type DraftInput } from '../src/lib/growth/sales'
+import { AgentExercise, type DraftLease, type ExerciseModel } from '../src/lib/growth/engine'
+import type { LeadEvent } from '../src/lib/growth/lead'
 import type { EvidenceState, Evidence } from '../src/lib/leads/evidence'
 import type { GrowthDecision, StaffScope } from '../src/lib/contracts/work'
 import { sales, lead, paperCup } from './fixtures/standard-cup'
 import { id, reviewer, event, example, accepted, pilot, mockPlanner } from './fixtures/growth'
 
 test('isolated #9 consent and #11 queue → retry before work → one draft → reviewed → suppression',async()=>{
-  const sql=execFileSync('git',['show','e101c8297b90c0f60157662c3f9fb981ac2296c7:scripts/perf/jobs/candidate.sql'])
-  assert.equal(createHash('sha256').update(sql).digest('hex'),'39d6c8f22642e242a60c552f8d80a93da77378dc3d91963924af9f165db7e475')
   const db=new PGlite()
   try {
     await db.exec(`create role anon; create role authenticated; create schema auth;
@@ -31,7 +31,7 @@ test('isolated #9 consent and #11 queue → retry before work → one draft → 
       create table brands(id uuid primary key,client_id uuid,name text);
       create table client_addresses(id uuid primary key,client_id uuid,label text);`)
     await db.exec(await readFile(new URL('../supabase/migrations/20261231090000_phase1_lead_evidence.sql',import.meta.url),'utf8'))
-    await db.exec(sql.toString('utf8'))
+    await setupArchive(db,pilot)
     async function one<T>(sql:string,params:unknown[]=[]) {
       const reply=await db.query<{value:T}>(sql,params)
       assert.equal(reply.rows.length,1)
@@ -50,11 +50,12 @@ test('isolated #9 consent and #11 queue → retry before work → one draft → 
     const record={...example.evidence,acquired_on:'2020-01-01',contact_tag:(await evidence()).contacts[0].tag}
     const started={...event,occurredAt:new Date(Date.now()-5000).toISOString()}
     const request=jobFor(started,sales)
+    const guide={...example.guide,validUntil:new Date(Date.now()+86400000).toISOString()}
     const source:SalesSource={
-      now:Date.now,
+      now:Date.now, archive:archiveFor(db),
       async current(){
         const state=await evidence()
-        return {record:{...example,evidence:state.history[0].data,evidenceVersion:state.revision},product:paperCup}
+        return {record:{...example,guide,evidence:state.history[0].data,evidenceVersion:state.revision},product:paperCup}
       },
       growth:(actor,ref)=>staff(actor,()=>one<GrowthDecision>('select phase1_lead_growth($1,$2,$3) as value',
         [ref.leadId,ref.clientId,ref.contactId])),
@@ -65,6 +66,7 @@ test('isolated #9 consent and #11 queue → retry before work → one draft → 
     await save(0,record)
     assert.equal(await source.growth(sales,lead),'allowed')
     await assert.rejects(staff(sales,()=>db.query('select * from bao_jobs.work')),/permission denied/)
+    await assert.rejects(staff(sales,()=>db.query('select * from test_growth.drafts')),/permission denied/)
     const enqueue=(rev=1)=>one<string>('select bao_jobs.enqueue($1,$2,$3,$4,$5) as value',
       [request.owner_id,request.kind,request.request_id,request.source_id,rev])
     const key=await enqueue()
@@ -83,14 +85,156 @@ test('isolated #9 consent and #11 queue → retry before work → one draft → 
     const flow=new SalesFlow(engine,source,mockPlanner)
     const draft=await flow.prepare(started,sales)
     assert.equal(engine.history[0].attempt,2)
-    assert.equal(await finish(2,'done',draft.requestId),'done')
+    assert.equal((await source.lookup(request))?.status,'done')
     assert.equal((await flow.prepare(started,sales)).text,draft.text)
     assert.equal(engine.history.length,1)
     await flow.review(reviewer,draft.requestId,accepted)
     assert.deepEqual(await flow.handoff(sales,draft.requestId),lead)
+    const reload=new SalesFlow(new AgentExercise(pilot),source,mockPlanner)
+    assert.deepEqual(await reload.prepare(started,sales),draft)
+    assert.deepEqual(await reload.handoff(sales,draft.requestId),lead)
     await save(1,{...record,stopped:true})
     assert.equal(await source.growth(sales,lead),'stopped')
     await assert.rejects(flow.handoff(sales,draft.requestId),/保留/)
+    await assert.rejects(reload.prepare(started,sales),/保留/)
     assert.equal(await one<number>("select count(*)::int as value from bao_jobs.work where kind<>'draft'"),0)
   } finally { await db.close() }
+})
+
+function isolatedJob(db:PGlite,record:typeof example,model:ExerciseModel<DraftInput>,policy=pilot) {
+  const source:SalesSource={
+    now:Date.now,archive:archiveFor(db),growth:async()=> 'allowed',
+    current:async()=>({record:structuredClone(record),product:structuredClone(paperCup)}),
+    lookup:async r=>(await db.query<{value:DraftLease}>(`select to_jsonb(w) as value from bao_jobs.work w
+      where owner_id=$1 and request_id=$2 and kind=$3`,[r.owner_id,r.request_id,r.kind])).rows[0]?.value??null,
+  }
+  return {flow:new SalesFlow(new AgentExercise(policy),source,model,'marketing'),source}
+}
+
+async function claimDraft(db:PGlite,input:LeadEvent){
+  await db.query("select bao_jobs.enqueue($1,'draft',$2,$3,$4)",[sales.actorId,input.eventId,input.sourceId,input.revision])
+  const result=await db.query<{request_id:string}>('select request_id from bao_jobs.claim()')
+  assert.equal(result.rows[0].request_id,input.eventId)
+}
+
+const currentEvent=()=>({...event,occurredAt:new Date(Date.now()-5000).toISOString()})
+const currentRecord=()=>({...example,evidence:{...example.evidence,acquired_on:'2020-01-01'},
+  guide:{...example.guide,validUntil:new Date(Date.now()+86400000).toISOString()}})
+
+test('marketing | two contenders, durable budget and review, restart, lost acknowledgement, no duplicate calls',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'bao-growth-'))
+  let db=new PGlite(join(dir,'isolated'))
+  const record=currentRecord(),started=currentEvent()
+  let calls=0
+  const model:ExerciseModel<DraftInput>={...mockPlanner,async generate(input,signal){
+    calls++
+    return mockPlanner.generate(input,signal)
+  }}
+  try{
+    await setupArchive(db,pilot)
+    await claimDraft(db,started)
+    const attempts=await Promise.allSettled([1,2].map(()=>isolatedJob(db,record,model).flow.prepare(started,sales)))
+    assert.ok(attempts.some(r=>r.status==='fulfilled'))
+    assert.equal(calls,1)
+    const resumed=isolatedJob(db,record,model).flow
+    await resumed.prepare(started,sales)
+    const verdicts=await Promise.allSettled([1,2].map(()=>resumed.review(reviewer,started.eventId,{...accepted,decision:'revise'})))
+    assert.equal(verdicts.filter(r=>r.status==='fulfilled').length,1)
+
+    await db.close()
+    db=new PGlite(join(dir,'isolated'))
+    const revived=isolatedJob(db,record,model)
+    assert.equal((await revived.flow.prepare(started,sales)).revision,1)
+    assert.equal(revived.flow.reviews[0].decision,'revise')
+    assert.equal(calls,1)
+    const duplicate={...started,eventId:id(1900)}
+    await claimDraft(db,duplicate)
+    await assert.rejects(isolatedJob(db,record,model).flow.prepare(duplicate,sales),/unique constraint/)
+    assert.equal(calls,1)
+    const next={...started,eventId:id(1901),revision:2,lead:{...started.lead,version:2}}
+    record.ref=next.lead
+    await claimDraft(db,next)
+    const complete=revived.source.archive!.finish
+    revived.source.archive!.finish=async(...args)=>{await complete(...args);throw Error('完了応答の喪失')}
+    await assert.rejects(revived.flow.prepare(next,sales),/応答/)
+    assert.equal(calls,2)
+    await db.close()
+    db=new PGlite(join(dir,'isolated'))
+    const recovered=isolatedJob(db,record,model)
+    const saved=await recovered.flow.prepare(next,sales)
+    assert.equal(saved.revision,2)
+    await assert.rejects(recovered.flow.review(reviewer,next.eventId,{...accepted,decision:'revise'}),/修正上限/)
+    await recovered.flow.review(reviewer,next.eventId,accepted)
+    assert.deepEqual(await recovered.flow.handoff(sales,next.eventId),next.lead)
+    const other={...started,eventId:id(1902),sourceId:id(1903),
+      lead:{...lead,leadId:id(1903),clientId:id(1904),contactId:id(1905)}}
+    const otherRecord={...record,ref:other.lead,evidence:{...record.evidence,contact_id:other.lead.contactId,
+      contact_tag:'e'.repeat(64)},identity:{state:'matched' as const,clientId:other.lead.clientId}}
+    await claimDraft(db,other)
+    await assert.rejects(isolatedJob(db,otherRecord,model).flow.prepare(other,sales),/上限/)
+    assert.equal(calls,2)
+    assert.deepEqual((await db.query('select count(*)::int as total,sum(units)::int as used from test_growth.drafts')).rows,
+      [{total:2,used:4}])
+    await db.exec('update test_growth.limits set stopped=true')
+    await assert.rejects(recovered.flow.handoff(sales,next.eventId),/停止/)
+  }finally{
+    if(!db.closed)await db.close()
+    await rm(dir,{recursive:true,force:true})
+  }
+})
+
+test('a lost reservation response or model result never frees spend or authorizes a queue retry',async()=>{
+  for(const interruption of ['reserved','unknown']){
+    const db=new PGlite()
+    const record=currentRecord(),started=currentEvent()
+    let calls=0
+    const model:ExerciseModel<DraftInput>={...mockPlanner,async generate(){
+      calls++
+      throw Error('応答不明')
+    }}
+    try{
+      await setupArchive(db,pilot)
+      await claimDraft(db,started)
+      const worker=isolatedJob(db,record,model)
+      if(interruption==='reserved'){
+        const reserve=worker.source.archive!.reserve
+        worker.source.archive!.reserve=async entry=>{await reserve(entry);throw Error('予約応答の喪失')}
+      }
+      await assert.rejects(worker.flow.prepare(started,sales),/応答|不明/)
+      if(interruption==='reserved'){
+        await db.exec("update bao_jobs.work set lease_until=clock_timestamp()-interval '1 second'")
+        await db.exec('select * from bao_jobs.claim()')
+        await db.exec("update bao_jobs.work set available_at=clock_timestamp() where status='queued'")
+        assert.equal((await db.query<{attempts:number}>('select attempts from bao_jobs.claim()')).rows[0].attempts,2)
+      }else{
+        assert.equal((await db.query<{status:string}>('select status from bao_jobs.work')).rows[0].status,'review')
+      }
+      await assert.rejects(isolatedJob(db,record,model).flow.prepare(started,sales),/不明|停止/)
+      assert.equal(calls,interruption==='reserved'?0:1)
+      assert.deepEqual((await db.query('select units,state from test_growth.drafts')).rows,
+        [{units:4,state:interruption==='reserved'?'reserved':'hold'}])
+    }finally{await db.close()}
+  }
+})
+
+test('durable preauthorization checks remaining units across workers and rejects a changed policy',async()=>{
+  const db=new PGlite()
+  const record=currentRecord(),started=currentEvent()
+  const limits={...pilot,maxUnits:5}
+  const other={...started,eventId:id(1950),sourceId:id(1951),lead:{...lead,leadId:id(1951),clientId:id(1952),contactId:id(1953)}}
+  const otherRecord={...record,ref:other.lead,evidence:{...record.evidence,contact_id:other.lead.contactId,
+    contact_tag:'f'.repeat(64)},identity:{state:'matched' as const,clientId:other.lead.clientId}}
+  try{
+    await setupArchive(db,limits)
+    await claimDraft(db,started)
+    await claimDraft(db,other)
+    const attempts=await Promise.allSettled([
+      isolatedJob(db,record,mockPlanner,limits).flow.prepare(started,sales),
+      isolatedJob(db,otherRecord,mockPlanner,limits).flow.prepare(other,sales),
+    ])
+    assert.equal(attempts.filter(row=>row.status==='fulfilled').length,1)
+    assert.match(attempts.find(row=>row.status==='rejected')!.reason.message,/上限/)
+    await assert.rejects(isolatedJob(db,record,mockPlanner,pilot).flow.prepare(started,sales),/設定版/)
+    assert.deepEqual((await db.query('select units,state from test_growth.drafts')).rows,[{units:2,state:'received'}])
+  }finally{await db.close()}
 })

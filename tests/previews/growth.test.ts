@@ -67,3 +67,38 @@ test('保留理由、やり直し、連絡停止後の下書き非表示',async(
     await snap('stop')
   })
 })
+
+for(const width of [320,1280]){
+  test('集客原稿を1回修正し、費用と施策保留の理由を確認 '+width,async()=>{
+    await withPreview('growth',width,async(page,snap)=>{
+      const button=(name:string)=>page.getByRole('button',{name,exact:true})
+      const press=(name:string)=>button(name).press('Enter')
+      await page.getByRole('radio',{name:'集客原稿'}).press('Space')
+      await expect(page.getByText('新店向けの集客原稿を準備')).toBeVisible()
+      await snap('campaign',true)
+      await press('下書きを作成')
+      await expect(page.getByRole('article')).toContainText('使う飲み物')
+      const review=async()=>{
+        await press('審査担当の画面へ')
+        for(const item of await page.getByRole('checkbox').all())await item.press('Space')
+        for(const score of await page.getByRole('combobox').all())await score.selectOption('4')
+        await page.getByLabel('集客への申し送り').fill('最初の質問をひとつに絞ります。')
+      }
+      await review()
+      await press('修正を依頼')
+      await expect(page.getByText('下書きを修正する')).toBeVisible()
+      await press('修正版を作成')
+      await expect(page.getByRole('article')).toContainText('第2版')
+      await expect(page.getByRole('article')).toContainText('注ぐ飲み物')
+      await review()
+      await expect(button('修正を依頼')).toHaveCount(0)
+      await press('確認結果を集客に戻す')
+      await press('成約後の記録を見る')
+      await press('次の施策を検討')
+      await expect(page.getByText('533円',{exact:true})).toBeVisible()
+      await expect(page.getByText('比較する実績が不足')).toBeVisible()
+      await expect(page.getByText('施策の拡大を保留')).toBeVisible()
+      await snap('advice',true)
+    })
+  })
+}
