@@ -4,38 +4,59 @@ import { requireTool } from './engine'
 import { renderPlan, type DraftInput } from './editorial'
 import { axes, conditions, requireReview, type Review } from './review'
 
+type Answer=Readonly<{topic:string;[field:string]:unknown}>
 export type ComparisonSample = Readonly<{
   id:string; set:'calibration'|'holdout'; input:DraftInput
   // An offline fixture supplies two mock model responses to the SAME request.
-  pair:readonly [unknown,unknown]; swap:boolean
+  pair:readonly [Answer,Answer]; swap:boolean
 }>
 type Pair = Readonly<{
   models:readonly [string,string]; prompt:string; knowledge:string; evaluation:string
   writerId:string; reviewerId:string
 }>
 
+// A missing response cannot count as a clean or failed observation. Received
+// answers with prohibited instructions are still rejected by renderPlan.
+const slots=[0,1] as const
+function requireAnswers(pair:ComparisonSample['pair'],seen:Set<Answer>){
+  const incomplete='比較は未完了です。各候補から1件ずつ、2件の回答をそろえてください'
+  if(!Array.isArray(pair)||pair.length!==2||Object.keys(pair).length!==2)throw Error(incomplete)
+  for(const index of slots){
+    const answer=pair[index]
+    if(!Object.hasOwn(pair,index)||!answer||typeof answer!=='object'||Array.isArray(answer)||
+        !Object.hasOwn(answer,'topic')||typeof answer.topic!=='string'||!answer.topic.trim()||seen.has(answer))
+      throw Error(incomplete)
+    seen.add(answer)
+  }
+}
+
 // No model calls, approval or automatic model selection. The application side
 // keeps the variant mapping private until the last independent judgement.
 export function blindComparison(spec:Pair,examples:readonly ComparisonSample[]) {
   const config=structuredClone(spec)
   if(!canonicalId(config.writerId)||!canonicalId(config.reviewerId)||config.writerId===config.reviewerId||
-      config.models.length!==2 || config.models[0]?.trim()===config.models[1]?.trim() ||
-      [...config.models,config.prompt,config.knowledge,config.evaluation].some(v=>!v?.trim()))
+      !Array.isArray(config.models)||config.models.length!==2 ||
+      [...config.models,config.prompt,config.knowledge,config.evaluation].some(v=>typeof v!=='string'||!v.trim()) ||
+      config.models[0].trim()===config.models[1].trim())
     throw Error('独立した担当者と比較条件を確認してください')
-  const seen=new Set<string>(), inputs=new Set<string>()
-  const cases=examples.map(row=>{
+  const seen=new Set<string>(), inputs=new Set<string>(),answers=new Set<Answer>()
+  if(!Array.isArray(examples)||Object.keys(examples).length!==examples.length||
+      Object.keys(examples).some((key,i)=>key!==String(i)))
+    throw Error('評価用と未使用の検証例をすべてそろえてください')
+  const cases=examples.map((row:ComparisonSample)=>{
     const {capacityMl,product,signal,purpose}=row.input
     const key=JSON.stringify([capacityMl,product,signal,purpose])
-    if(!row.id.trim() || row.id!==row.id.trim() || seen.has(row.id)||inputs.has(key)||row.pair.length!==2 || typeof row.swap!=='boolean' ||
+    if(!row.id.trim() || row.id!==row.id.trim() || seen.has(row.id)||inputs.has(key) || typeof row.swap!=='boolean' ||
         !['calibration','holdout'].includes(row.set) || product!=='cup' ||
         Object.keys(row.input).some(k=>!['product','capacityMl','signal','purpose'].includes(k)) ||
         !Number.isSafeInteger(capacityMl)||capacityMl<=0 || (!!signal===!!purpose) ||
         (signal!==undefined && !['opening','rebrand','repeat'].includes(signal)) ||
         (purpose!==undefined && !['CREATE','REPLENISH','MANAGE','OPTIMIZE'].includes(purpose)))
       throw Error('評価用と未使用の検証例を分けてください')
+    requireAnswers(row.pair,answers)
     seen.add(row.id)
     inputs.add(key)
-    return {id:row.id,set:row.set,copies:row.pair.map((_,index)=>{
+    return {id:row.id,set:row.set,copies:slots.map(index=>{
       const model=row.swap?1-index:index
       let text:string|null
       try{text=renderPlan(row.input,row.pair[model],false)}
