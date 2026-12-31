@@ -319,6 +319,62 @@ test('GROWTH-003 | 1件の受付から案件の合意まで、読める記録と
       }
     })
 
+    await t.test('同じ法人の別連絡先で停止し、そちらで解除しても元の案件の旧許諾は復活しない',async()=>{
+      // Observe the real SQL result to distinguish a change of permission from a missing case.
+      const observed:object[]=[]
+      const reader={
+        async query<T>(sql:string,values:(string|number)[]){
+          const result=await db.query<T>(sql,values)
+          assert.equal(result.rows.length,1)
+          const row=result.rows[0]
+          assert.ok(row && typeof row==='object')
+          observed.push(row)
+          return result
+        },
+      }
+      const original=()=>readCrmFields(reader,sales,target)
+      // #9 saves all company contact keys on stop. Omit the recipient on this separate
+      // suppression check so that only the company can match the other lead.
+      const companyOnly=async()=>(await one<{decision:string}>(
+        'select phase1_lead_growth($1,$2,null) as decision',[lead.leadId,lead.clientId])).decision
+      const control=await original()
+      assert.equal(control.source.permission,'allowed')
+      assert.equal(control.source.agreementId,agreementId)
+      await db.exec('begin')
+      try {
+        const openedElsewhere=await save({action:'open',client_id:account.clientId,company_name:account.name,
+          source:'sales',title:'別の窓口で受けた営業案内の停止相談',...follow},id(977))
+        assert.notEqual(openedElsewhere.lead_id,lead.leadId)
+        assert.equal(openedElsewhere.deal_id,null)
+        const recipient=await one<{id:string}>(`
+          insert into client_contacts(client_id,name,email,is_primary)
+          values($1,'合成の別窓口','other-desk@example.invalid',false) returning id`,[account.clientId])
+        const {tag}=await one<{tag:string}>(`
+          select c->>'tag' as tag
+            from jsonb_array_elements(phase1_lead_evidence($1,$2,null,null)->'contacts') c
+            join client_contacts b on b.id=(c->>'id')::uuid and b.client_id=$2
+            join client_contacts a on a.id=$3 and a.client_id=b.client_id
+           where b.id=$4 and b.id<>a.id and a.phone is null and b.phone is null
+             and nullif(lower(btrim(a.email)),'')<>nullif(lower(btrim(b.email)),'')`,
+          [openedElsewhere.lead_id,account.clientId,lead.contactId,recipient.id])
+        assert.notEqual(tag,consent.contact_tag)
+        const other={...lead,leadId:openedElsewhere.lead_id,version:openedElsewhere.version,contactId:recipient.id}
+        const otherConsent={...consent,contact_id:recipient.id,contact_tag:tag}
+        assert.equal(await companyOnly(),'unknown')
+        assert.deepEqual(await read(),control)
+        assert.equal(await record(other,0,{...otherConsent,stopped:true}),1)
+        assert.equal(await companyOnly(),'stopped')
+        await assert.rejects(original(),denied)
+        assert.equal(await record(other,1,{...otherConsent,resume_reason:'別の相談に対する再許諾を確認（合成）'}),2)
+        assert.equal(await companyOnly(),'unknown')
+        assert.equal(await growth(sales,other),'allowed')
+        await assert.rejects(original(),denied)
+      } finally { await db.exec('rollback') }
+      assert.deepEqual(await original(),control)
+      const [first]=observed
+      assert.deepEqual(observed,[first,{...first,permission:'stopped'},{...first,permission:'unknown'},first])
+    })
+
     await t.test('同一案件のまま停止したら以降の読取は拒否',async()=>{
       const prior=target
       target={...target,evidenceVersion:await record(lead,11,{...consent,stopped:true})}
