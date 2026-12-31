@@ -43,6 +43,7 @@ function held(input: PurchasePeriod, source = shop) {
   assert.equal(result.state,'quote')
   assert.ok(result.reason)
   assert.ok(!('stored' in result || 'repeated' in result))
+  return result.reason
 }
 
 test('10,000 units over four months: arrivals cannot erase a shortage, storage is not a second payment',()=>{
@@ -86,6 +87,8 @@ test('scheduled card day and two instalments are independent of three warehouse 
   assert.equal(result.stored.totalJpy,256795)
   assert.equal(result.stored.financingJpy,1001)
   held(split)
+  for (const expiresAt of ['2027-01-10T00:00:00+23:59','2027-01-10T24:00:00Z','2027-02-30T00:00:00Z'])
+    assert.match(held(split,{...shop,financing:{...financing,expiresAt}}),/分割見積の有効期限/)
   for (const patch of [{fee:null},{fee:1000},{dueDates:undefined},{dueDates:['2027-02-10','2027-06-10']},
     {dueDates:['2027-02-10','2027-02-10']},{clientId:'other'},{selections:[plan.repeats[0].entry.selection]},
     {expiresAt:new Date(first).toISOString()}])
@@ -121,17 +124,37 @@ test('explicit monthly capacity contracts retain tax rounding and reject other p
   }
 })
 
-test('unavailable prices, invoice tax, old artwork, expired second order or a changed company stop both alternatives',()=>{
+test('a corrupt deadline on the reloaded price book holds a previously valid comparison',()=>{
+  // Never require the catalog to issue new lines for an invalid price.
+  const saved = schedule(shop)
+  assert.equal(comparePurchases(shop,saved).state,'estimate')
+  for (const expiresAt of ['','2027-02-31T00:00:00Z','2027-04-01T24:00:00Z','2027-04-01T12:60:00Z',
+    '2027-04-01T12:00:60Z','2027-04-01','2027-04-01T00:00:00','2027-04-01T00:00:00+23:59',
+    '2027-04-01T00:00:00-14:01','2027-04-01T00:00:00+14:01','2027-04-01T00:00:00+09:60']) {
+    const changed = {...shop,offer:{...shop.offer,price:{...shop.offer.price!,expiresAt}}}
+    assert.match(held(saved,changed),/価格の有効期限/)
+  }
+})
+
+test('a second order at a real deadline expires, one millisecond earlier remains valid across offsets',()=>{
+  for (const expiresAt of ['2027-03-26T12:00:00+09:00','2027-03-26T03:00:00.000Z',
+    '2027-03-26T03:00:00+00:00','2027-03-26T17:00:00+14:00','2027-03-25T13:00:00-14:00']) {
+    assert.equal(Date.parse(expiresAt),later)
+    const source = {...shop,offer:{...shop.offer,price:{...shop.offer.price!,expiresAt}}}
+    const saved = schedule(source)
+    const [a,b] = saved.repeats
+    const before = {...saved,repeats:[a,{...b,orderAtMs:later-1}]}
+    assert.equal(comparePurchases(source,before).state,'estimate')
+    held(saved,source)
+  }
+})
+
+test('unavailable prices, invoice tax, old artwork or a changed company stop both alternatives',()=>{
   held(schedule(sampleShop),sampleShop)
-  const price = shop.offer.price!
   for (const source of [{...shop,invoiceTaxPercent:null},{...shop,invoiceTaxPercent:8},
     {...shop,scope:{...shop.scope,clientId:'other'}},{...shop,design:sampleChoices[1].design},
     {...shop,deliveryPriceRevision:'changed'},{...shop,rates:{...shop.rates,direct:null}},
     {...shop,rates:{...shop.rates,perDelivery:null}},{...shop,nowMs:first+1}]) held(plan,source)
-  for (const expiresAt of [new Date(later).toISOString(),'2027-02-31T00:00:00Z']) {
-    const source = {...shop,offer:{...shop.offer,price:{...price,expiresAt}}}
-    held(schedule(source),source)
-  }
   for (const replacement of [plan.stored.entry,entryForOtherClient(),entry(sampleChoices[3],5000,null)]) {
     held({...plan,repeats:[{...plan.repeats[0],entry:replacement},plan.repeats[1]]})
   }

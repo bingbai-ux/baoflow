@@ -23,6 +23,14 @@ function day(date: string) {
   return instant(ms) && new Date(ms).toISOString().slice(0,10) === date
 }
 
+// Date.parse accepts 24:00, impossible calendar dates and offsets above 14h.
+// Compare only explicit instants. reviewCart still checks expiry at each order.
+function validDeadline(value: unknown) {
+  if (typeof value !== 'string' || !day(value.slice(0,10))) return false
+  const time = /^T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?(?:Z|[+-](?:(?:0\d|1[0-3]):[0-5]\d|14:00))$/
+  return time.test(value.slice(10)) && instant(Date.parse(value))
+}
+
 function endOfMonth(month: string) {
   const [year,m] = month.split('-').map(Number)
   return Date.UTC(year,m,1,-9) - 1
@@ -47,6 +55,8 @@ function simulate(shop: Shop, period: PurchasePeriod, calendar: string[], stored
     const payment = 'payment' in order ? order.payment : {kind:'card' as const,dueOn:order.cardDueOn}
     if (!payment || !(payment.kind === 'card' && isRecord(payment,['kind','dueOn']) ||
         payment.kind === 'split' && isRecord(payment,['kind']))) return hold('支払方法と期日を確認してください')
+    if (payment.kind === 'split' && !validDeadline(shop.financing?.expiresAt))
+      return hold('分割見積の有効期限と時差を確認してください')
 
     // Re-price each independent purchase, including its own tax rounding, at
     // the proposed order instant. reviewCart reselects and checks the saved stamp.
@@ -116,8 +126,8 @@ function simulate(shop: Shop, period: PurchasePeriod, calendar: string[], stored
 }
 
 export function comparePurchases(shop: Shop, period: PurchasePeriod) {
-  const expires = shop.offer.price?.expiresAt
-  if (!instant(shop.nowMs) || typeof expires !== 'string' || !day(expires.slice(0,10)) ||
+  if (!validDeadline(shop.offer.price?.expiresAt)) return hold('価格の有効期限と時差を確認してください')
+  if (!instant(shop.nowMs) ||
       typeof period?.firstMonth !== 'string' || (shop.storage && shop.storage.validFromMs > shop.nowMs) ||
       !/^[1-9]\d{3}-(0[1-9]|1[0-2])$/.test(period?.firstMonth) ||
       !validQuantity(period.months) || period.months > 12 || !amount(period.openingUnits) ||
