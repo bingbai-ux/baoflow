@@ -2,11 +2,13 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
+import type { Page } from '@playwright/test'
 import { PriceTiming, Quantity } from '../../src/components/commerce/quantity'
 import { selectLine, type Shop } from '../../src/lib/commerce/checkout'
 import { sampleShop } from '../fixtures/commerce'
+import { storageShop } from '../fixtures/commerce-storage'
 import { priceBook } from '../fixtures/standard-cup'
-import { withPreview } from './preview'
+import { previewHtml, withPreview } from './preview'
 
 function quantityProps(shop: Shop): Parameters<typeof Quantity>[0] {
   const unexpected = () => assert.fail('rendering changed checkout state')
@@ -64,6 +66,127 @@ test('the tax breakdown distinguishes held amounts from known zeros and an expir
   const expired = display({...sampleShop,nowMs:Date.parse(priceBook.expiresAt)})
   assert.match(expired,/支払見込 要見積/)
   assert.doesNotMatch(expired,/¥|税の内訳/)
+})
+
+async function sampleCheckout(page: Page, shop: Shop) {
+  // Use the regular preview bundle and network block, without a server or storage.
+  assert.equal(page.url(),'about:blank')
+  const fixture = '<script type="application/json" id="commerce-test-shop">'+JSON.stringify(shop).replaceAll('<','\\u003c')+'</script>'
+  await page.setContent((await previewHtml('commerce')).replace('<body class="preview">',tag=>tag+fixture))
+  const button = (name:string)=>page.getByRole('button',{name,exact:true})
+  const click = (name:string)=>button(name).click()
+  const delivery = page.getByRole('combobox',{name:'受け取り方',exact:true})
+  const payment = page.getByRole('combobox',{name:'支払い方法'})
+  const total = page.locator('.co-total strong')
+  const tax = page.getByText('うち消費税',{exact:true}).locator('..').locator('dd')
+  const selected = page.getByRole('button',{pressed:true})
+  await click('納品・保管費も比較')
+  const monthly = shop.plans.find(p=>p.dispatch==='monthly' && p.months===3)
+  assert.ok(monthly)
+  await delivery.selectOption(monthly.planId)
+  await payment.selectOption('card')
+  await page.getByRole('button',{name:/^5,000個/}).click()
+  return {button,click,delivery,payment,total,tax,selected}
+}
+
+test('費用照合 | 商品税率が不明なとき、数量・カートとも税と支払いを保留し見積へ戻す',async()=>{
+  await withPreview('commerce',320,async(page,snap)=>{
+    const {button,click,payment,selected,total,tax}=await sampleCheckout(page,{...sampleShop,invoiceTaxPercent:null})
+    assert.match(await selected.innerText(),/消費税 要見積[\s\S]*支払見込 要見積/)
+    await click('カートに入れる')
+    assert.equal(await total.innerText(),'要見積')
+    assert.equal(await tax.innerText(),'要見積')
+    assert.equal(await button('注文内容を確認').count(),0)
+    await snap('held-invoice-tax',true)
+    await click('見積条件を確認')
+    await page.getByRole('heading',{name:'見積依頼の下書き'}).waitFor()
+    assert.match(await page.locator('.co-end').innerText(),/5,000個[\s\S]*カード一括[\s\S]*税率/)
+    await click('条件を見直す')
+    assert.equal(await payment.inputValue(),'card')
+    await click('数量変更')
+    assert.match(await selected.innerText(),/^5,000個[\s\S]*消費税 要見積[\s\S]*支払見込 要見積/)
+  })
+})
+
+test('費用照合 | 見積も納品も税率0なら0円のままカートと注文確認へ進む',async()=>{
+  await withPreview('commerce',390,async page=>{
+    const price={...priceBook,tiers:priceBook.tiers.map(row=>({...row,grossJpy:row.netJpy}))}
+    const {click,selected,total,tax}=await sampleCheckout(page,{
+      ...sampleShop,invoiceTaxPercent:0,offer:{...sampleShop.offer,price},rates:{...sampleShop.rates,taxPercent:0},
+    })
+    assert.match(await selected.innerText(),/消費税 ¥0[\s\S]*支払見込 ¥130,540/)
+    for(const action of ['カートに入れる','注文内容を確認']){
+      await click(action)
+      assert.equal(await tax.innerText(),'¥0')
+      assert.equal(await total.innerText(),'¥130,540')
+    }
+  })
+})
+
+test('費用照合 | パレットの月初枠で期間比較し、受け取りの往復・数量超過でも既存の明細を保つ',async()=>{
+  await withPreview('commerce',320,async(page,snap)=>{
+    const shop=storageShop('pallet')
+    const {button,click,delivery,payment,total,tax,selected}=await sampleCheckout(page,shop)
+    const period=page.getByRole('combobox',{name:'保管期間と受け取り'})
+    const current=page.locator('.co-item tr[aria-current=true]')
+    assert.match(await selected.innerText(),/保管 ¥5,400[\s\S]*消費税 ¥13,000[\s\S]*支払見込 ¥143,000/)
+    await click('カートに入れる')
+    assert.equal(await total.innerText(),'¥143,000')
+    assert.equal(await period.inputValue(),'monthly-3')
+    assert.equal(await period.locator('option:checked').evaluate(e=>e.hasAttribute('disabled')),false)
+    await page.getByText('期間別の保管料を比較').click()
+    assert.deepEqual(await current.locator('th,td').allInnerTexts(),['3か月','¥1,800','¥5,400'])
+    assert.match(await page.locator('.co-item details[open]').innerText(),/パレット/)
+    assert.doesNotMatch(await page.locator('.co-item details[open]').innerText(),/月初の箱数|要見積/)
+    await snap('pallet-comparison',true)
+    await click('一括納品')
+    assert.equal(await total.innerText(),'¥132,000')
+    await click('倉庫で保管')
+    assert.equal(await period.inputValue(),'monthly-3')
+    assert.equal(await total.innerText(),'¥143,000')
+    await click('数量変更')
+    await page.getByRole('button',{name:/^10,000個/}).click()
+    assert.equal(await delivery.inputValue(),'monthly-3')
+    assert.equal(await button('変更を反映').count(),0)
+    assert.match(await selected.innerText(),/受け取り方を変更/)
+    await click('カートへ（1）')
+    assert.equal(await period.inputValue(),'monthly-3')
+    assert.equal(await payment.inputValue(),'card')
+    assert.equal(await total.innerText(),'¥143,000')
+    await click('注文内容を確認')
+    assert.equal(await tax.innerText(),'¥13,000')
+    assert.equal(await total.innerText(),'¥143,000')
+    assert.match(await page.locator('.co-item').innerText(),/5,000個[\s\S]*3か月保管/)
+  })
+})
+
+test('費用照合 | 3か月の無料枠と条件のない別期間を区別し、箱単価や0円で補わない',async()=>{
+  await withPreview('commerce',390,async(page,snap)=>{
+    const shop=storageShop('pallet')
+    const alternate=sampleShop.plans.find(p=>p.planId==='DEMO-6-monthly')
+    assert.ok(alternate)
+    const {button,click,delivery,selected,total}=await sampleCheckout(page,{
+      ...shop,storage:{...shop.storage,freeMonths:3},plans:[...shop.plans,alternate],rates:sampleShop.rates,
+    })
+    assert.match(await selected.innerText(),/保管 ¥0[\s\S]*支払見込 ¥137,060/)
+    await click('カートに入れる')
+    const period=page.getByRole('combobox',{name:'保管期間と受け取り'})
+    assert.equal(await period.locator('option[value=DEMO-6-monthly]').evaluate(e=>e.hasAttribute('disabled')),true)
+    await page.getByText('期間別の保管料を比較').click()
+    assert.deepEqual(await page.locator('.co-item details[open] tbody tr>*').allInnerTexts(),['3か月','¥0','¥0'])
+    assert.doesNotMatch(await page.locator('.co-item details[open]').innerText(),/月初の箱数|¥60/)
+    await snap('pallet-waiver',true)
+    await click('数量変更')
+    await delivery.selectOption(alternate.planId)
+    assert.match(await selected.innerText(),/受け取り方を変更/)
+    assert.doesNotMatch(await selected.innerText(),/保管 ¥|支払見込/)
+    assert.equal(await button('変更を反映').count(),0)
+    await click('カートへ（1）')
+    assert.equal(await period.inputValue(),'monthly-3')
+    assert.equal(await total.innerText(),'¥137,060')
+    await click('注文内容を確認')
+    assert.equal(await total.innerText(),'¥137,060')
+  })
 })
 
 test('price timing shows the same Japan year and exclusive deadline as checkout', () => {

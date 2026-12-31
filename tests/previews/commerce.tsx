@@ -25,6 +25,9 @@ export default function View({ design, onReview, onUsage, usageFor, shape }: {
     // An image from the studio cannot promote itself to an approved design.
     return <Checkout shape={shape} shop={{ ...sampleShop, design: design && { ...design, rights:'pending' } }} />
   }
+  // Synthetic variations supplied only by the isolated, in-memory browser test.
+  const fixture = location.href === 'about:blank' && document.getElementById('commerce-test-shop')
+  if (fixture) return <Checkout shop={JSON.parse(fixture.textContent!)} />
   const loopback = location.protocol === 'http:' && ['127.0.0.1','localhost'].includes(location.hostname)
   const resume = loopback || location.protocol === 'file:' && location.hostname === ''
   const test = loopback && !onReview ? window as Window & {

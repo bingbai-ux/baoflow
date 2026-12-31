@@ -1,26 +1,35 @@
 'use client'
 
 import { ChevronDown, Package } from 'lucide-react'
-import { type CartLine, type Payment, type Shop, type Summary } from '../../lib/commerce/checkout'
-import { deliveryEstimate, sum } from '../../lib/commerce/forecast'
+import { selectLine, type CartLine, type Payment, type Shop, type Summary } from '../../lib/commerce/checkout'
+import { sum } from '../../lib/commerce/forecast'
 import { handoverNote, number, PaymentPicker, planLabel, yen } from './quantity'
 
-function Breakdown({ shop, line, compare }: { shop: Shop; line: CartLine; compare: boolean }) {
+// Match each candidate against this quantity, packing, tariff and allocation,
+// just as the quantity picker does. A box rate cannot replace a missing tariff.
+function storageChoices(shop: Shop, line: CartLine) {
+  return shop.plans.map(plan => {
+    const candidate = selectLine(shop, line.selection.quantity, plan.planId)
+    return { plan, fees: candidate.state === 'line' ? candidate.fees : null }
+  })
+}
+
+function Breakdown({ shop, line, options }: { shop: Shop; line: CartLine; options?: ReturnType<typeof storageChoices> }) {
   const { plan, fees, totals } = line
   const rates = shop.rates
   return <>
-    {plan && compare && <details>
+    {plan && options && <details>
       <summary>期間別の保管料を比較 <ChevronDown size={16} /></summary>
       <table>
         <thead><tr><th>期間</th><th>月平均</th><th>合計（税別）</th></tr></thead>
-        <tbody>{shop.plans.filter(p => p.dispatch === plan.dispatch).map(p => {
-          const f = deliveryEstimate(totals.cartons, p, rates)
-          return f && <tr key={p.planId} aria-current={p.planId === plan.planId}>
+        <tbody>{options.map(({plan:p, fees:f}) =>
+          p.dispatch === plan.dispatch && f && <tr key={p.planId} aria-current={p.planId === plan.planId}>
             <th>{p.months}か月</th><td>{f.monthly == null ? '要見積' : yen(Math.round(f.monthly))}</td><td>{yen(f.storage)}</td>
-          </tr>
-        })}</tbody>
+          </tr>)}</tbody>
       </table>
-      <p className="hub-note">月初の箱数 × {yen(rates.cartonMonth)}。月平均は円単位に四捨五入。</p>
+      <p className="hub-note">{fees.estimate
+        ? `月初の${fees.estimate.basis === 'pallet' ? 'パレット数' : '箱の総容積（m³）'}に応じて、最低料金と無料期間を反映。`
+        : `月初の箱数 × ${yen(rates.cartonMonth)}。`}月平均は円単位に四捨五入。</p>
     </details>}
     {plan && <details>
       <summary>月ごとの出庫予定 <ChevronDown size={16} /></summary>
@@ -55,7 +64,9 @@ export function CartItem({ shop, line, controls, compact = false }: {
 }) {
   const { plan, fees, totals, selection } = line
   const { product, packing } = shop.offer
-  const first = shop.plans.find(p => p.dispatch === 'last' && p.months === 3)
+  const options = controls && storageChoices(shop, line)
+  const first = plan ?? options?.find(({plan:p, fees}) => fees && (shop.storage
+    ? p.planId === shop.storage.planId : p.dispatch === 'last' && p.months === 3))?.plan
   const outer = packing?.outerMm
   const dimensions = packing && outer && <>
     <p>1箱 {number(packing.unitsPerCarton)}{packing.unit}入り · {number(packing.grossGrams / 1000, 3)} kg</p>
@@ -81,12 +92,12 @@ export function CartItem({ shop, line, controls, compact = false }: {
       {!compact && <h3>受け取り方</h3>}
       <div className="co-options" role="group" aria-label="受け取り方">
         <button type="button" aria-pressed={!plan} onClick={() => controls.change(null)}>一括納品</button>
-        {first && <button type="button" aria-pressed={!!plan} onClick={() => controls.change(plan?.planId ?? first.planId)}>倉庫で保管</button>}
+        {first && <button type="button" aria-pressed={!!plan} onClick={() => controls.change(first.planId)}>倉庫で保管</button>}
       </div>
       {plan && <label className="co-plan">保管期間と受け取り
         <select value={plan.planId} onChange={e => controls.change(e.target.value)}>
-          {shop.plans.map(p => <option key={p.planId} value={p.planId}
-            disabled={!deliveryEstimate(totals.cartons, p, shop.rates)}>{planLabel(p)}</option>)}
+          {options?.map(({plan:p,fees}) => <option key={p.planId} value={p.planId}
+            disabled={!fees}>{planLabel(p)}</option>)}
         </select>
       </label>}
       {plan && totals.cartons === 1 && <p className="hub-note">1箱のため分納は選べません。</p>}
@@ -96,7 +107,7 @@ export function CartItem({ shop, line, controls, compact = false }: {
     {plan && <p className="hub-note co-handover">{handoverNote(plan)}</p>}
     {plan && <p className="co-row"><b>保管料の見込み（税別）</b><span>{yen(fees.storage)}
       {fees.monthly != null && `（月平均 ${yen(Math.round(fees.monthly))}）`}</span></p>}
-    <Breakdown shop={shop} line={line} compare={!!controls} />
+    <Breakdown shop={shop} line={line} options={options} />
   </section>
 }
 
@@ -110,7 +121,7 @@ export function Costs({ summary, shop, select }: {
     <dl className="co-values">
       <div><dt>商品（税込）</dt><dd>{yen(goods)}</dd></div>
       <div><dt>納品・保管（税込）</dt><dd>{yen(services)}</dd></div>
-      <div><dt>うち消費税</dt><dd>{yen(sum(goodsTax, serviceTax))}</dd></div>
+      <div><dt>うち消費税</dt><dd>{yen(comparison ? sum(goodsTax, serviceTax) : null)}</dd></div>
       {payment === 'split' && <div><dt>分割手数料</dt><dd>{yen(fee)}</dd></div>}
     </dl>
     <div className="co-row co-total"><b>支払い見込み</b><strong>{yen(total)}</strong></div>
