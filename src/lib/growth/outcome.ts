@@ -93,7 +93,10 @@ export function projectOutcome(lead:LeadRef, facts:Outcome) {
     throw Error('会計上の売上・返品・対象額を照合してください')
   const partners=new Set<string>(), proofs=new Set<string>()
   let unused=eligible
-  const shares=facts.allocations.map(row=>{
+  // Visit every expected row. A missing allocation cannot count as a fully
+  // verified split or reach the partner's restricted view.
+  const shares=Array.from(facts.allocations,row=>{
+    if (!row?.term) throw Error('紹介の配分と条件に欠落があります')
     const {term}=row
     if (![row.partnerId,row.actorId,row.contractId].every(v=>canonicalId(v)) || partners.has(row.partnerId) ||
         proofs.has(row.contractId) || row.termRevision!==term.revision || link.term_revision!==row.termRevision ||

@@ -23,10 +23,7 @@ export function jobFor(event:LeadEvent,scope:StaffScope): JobRequest {
 
 function fingerprint({record:r,product:p}:Snapshot) {
   // Compare in memory or by digest. Do not persist contact details or raw source text.
-  const g=r.guide
-  return stableRecord([r.ref.clientId,r.ref.contactId,r.ref.leadId,r.ref.version,r.ownerId,r.reviewerId,
-    r.evidenceVersion,r.evidence,r.brandVersion,g.basis,g.validUntil,g.audience,g.uses,
-    r.signal,r.segment,r.ratings,p.sku,p.specRevision,p.basis.reference,p.material,p.specification])
+  return stableRecord([r,p])
 }
 
 type Current={binding:Binding; event:LeadEvent; draft:Draft; attempt:number}
@@ -77,6 +74,7 @@ export class SalesFlow {
   }
 
   async handoff(scope:StaffScope,requestId:string):Promise<LeadRef> {
+    scope=structuredClone(scope)
     const current=this.#current
     const last=this.#history.at(-1)
     if (!current || !last || last.decision!=='recommend' || last.requestId!==requestId ||
@@ -162,6 +160,8 @@ export class SalesFlow {
   }
 
   async review(scope:StaffScope,requestId:string,review:Review) {
+    scope=structuredClone(scope)
+    review=structuredClone(review)
     const current=this.#current
     if (!current || current.draft.requestId!==requestId || this.engine.stopped)
       throw Error('審査できる版がありません')

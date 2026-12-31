@@ -17,18 +17,30 @@ export type Segment = Readonly<{
   purpose: Purpose; acquired: 'own' | 'ai' | 'partner' | 'organic' | 'unknown'; ordered: Channel
 }>
 
-type Candidate = Readonly<{ clientId: string; name: string; corporationNumber: string | null }>
-/** Find the existing account. A name alone may suggest a match, never merge it. */
-export function discover(candidate: Candidate, directory: readonly Candidate[]) {
+type Candidate = Readonly<{ clientId?: string; name: string; corporationNumber: string | null }>
+type Account = Candidate & Readonly<{ clientId:string; aliases?:readonly string[] }>
+type Identity =
+  | Readonly<{state:'review'; candidates:number; candidateId?:string}>
+  | Readonly<{state:'matched'; clientId:string; registered?:{name:string;corporationNumber:string}}>
+
+/** Staff-only suggestions. A shop name can locate a company but cannot silently
+ * select it. Require the registered name, number and explicit CRM selection. */
+export function discover(candidate: Candidate, directory: readonly Account[]):Identity {
   const name = normalizedCompany(candidate.name)
-  const sameName = directory.filter(row=>normalizedCompany(row.name)===name)
+  const sameName = directory.filter(row=>name && (normalizedCompany(row.name)===name ||
+    row.aliases?.some(alias=>normalizedCompany(alias)===name)))
   const number = candidate.corporationNumber
-  const sameNumber = number && /^\d{13}$/.test(number)
+  const sameNumber = typeof number==='string' && /^\d{13}$/.test(number)
     ? directory.filter(row=>row.corporationNumber===number) : []
-  if (name && canonicalId(candidate.clientId) && sameNumber.length===1 && sameName.length===1 &&
-      sameName[0]===sameNumber[0] && sameNumber[0].clientId===candidate.clientId)
-    return {state:'matched',clientId:candidate.clientId} as const
-  return {state:'review',candidates:new Set([...sameName,...sameNumber].map(x=>x.clientId)).size} as const
+  const row = sameName[0]
+  if (row && number && sameName.length===1 && sameNumber.length===1 && row===sameNumber[0] &&
+      canonicalId(row.clientId) && directory.filter(other=>other.clientId.toLowerCase()===row.clientId).length===1) {
+    if (candidate.clientId===row.clientId && normalizedCompany(row.name)===name)
+      return {state:'matched',clientId:row.clientId,registered:{name,corporationNumber:number}}
+    if (candidate.clientId===undefined)
+      return {state:'review',candidates:1,candidateId:row.clientId}
+  }
+  return {state:'review',candidates:new Set([...sameName,...sameNumber].map(x=>x.clientId)).size}
 }
 
 // Proposed weights, not calibrated boundaries. Missing evidence never means zero.
