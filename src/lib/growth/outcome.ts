@@ -13,12 +13,32 @@ type Allocation = Readonly<{
 // A cancellation is a later event. Keep the original attribution for reconciliation.
 type Attribution = Pick<LinkedDeal,'deal_id'|'term_revision'|'agreed'|'archived'|'mismatched'|'missing_evidence'|'referral_check'> &
   {lead_id:string; client_id:string; agreement_id:string; seq:number}
+// Cancelling a candidate also clears both columns of sales_lead_cases.
+// A staff-side reconciliation is needed even when the final fee is zero.
+type VerifiedShare = Readonly<Pick<Allocation,'partnerId'|'contractId'|'termRevision'|'eligibleJpy'> &
+  {rateBps:number; confirmationId:string}>
+type ReferralReview = Readonly<{evidenceId:string; lead:LeadRef; ref:OrderRef} &
+  ({kind:'none'}|{kind:'allocated'; entries:readonly VerifiedShare[]})>
 export type Outcome = Readonly<{
-  link:Readonly<Attribution>
+  link:Readonly<Attribution>; referralReview?:ReferralReview
   lead:LeadRef; ref:OrderRef; order:ApprovedOrder; wonOn:string; first:boolean
   state:'open'|'recognized'|'cancelled'; bookedJpy:number|null; costJpy:number|null
   returnedNetJpy:number; freightNetJpy:number; allocations:readonly Allocation[]
 }>
+
+function referralStatus({ref,lead,link,allocations,referralReview:review}:Outcome){
+  if(!review||!canonicalId(review.evidenceId)||
+      !(['clientId','dealId','agreementId','seq'] as const).every(k=>review.ref?.[k]===ref[k])||
+      !(['clientId','leadId','contactId','version'] as const).every(k=>review.lead?.[k]===lead[k]))return 'unresolved'
+  if(review.kind==='none' && !('entries' in review) && !allocations.length && link.term_revision===null && link.referral_check===null)
+    return 'none'
+  if(review.kind!=='allocated'||!allocations.length||link.referral_check!=='verify'||
+      !Array.isArray(review.entries)||review.entries.length!==allocations.length)return 'unresolved'
+  const complete=allocations.every(a=>review.entries.some(row=>row?.partnerId===a.partnerId&&
+    row.contractId===a.contractId&&row.confirmationId===a.confirmationId&&canonicalId(row.confirmationId)&&
+    row.eligibleJpy===a.eligibleJpy&&row.termRevision===a.termRevision&&row.rateBps===a.term.rate_bps))
+  return complete?'allocated':'unresolved'
+}
 
 function yen(n:number) {
   if (!Number.isSafeInteger(n) || n<0)throw Error('金額を確認してください')
@@ -92,14 +112,14 @@ export function projectOutcome(lead:LeadRef, facts:Outcome) {
     return allocationState(row,state==='cancelled')
   })
   const grossProfitJpy=bookedJpy===null||costJpy===null ? null : bookedJpy-costJpy
-  return {agreementId:ref.agreementId,orderedGrossJpy:invoice.total_jpy,
+  return {agreementId:ref.agreementId,orderedGrossJpy:invoice.total_jpy,referralStatus:referralStatus(facts),
     activeNetJpy:state==='cancelled'?0:remaining,bookedJpy,grossProfitJpy,shares}
 }
 
 // In an eventual adapter the server supplies both current assignment and scope.
 // Only a partner's own approved projection may leave that boundary.
 export function partnerShare(scope:PartnerScope, result:ReturnType<typeof projectOutcome>) {
-  if(scope.role!=='partner')return null
+  if(scope.role!=='partner'||result.referralStatus!=='allocated')return null
   const match=result.shares.find(row=>row.active===true && row.partnerId===scope.partnerId &&
     row.actorId===scope.actorId && row.contractId===scope.contractId)
   if(!match)return null

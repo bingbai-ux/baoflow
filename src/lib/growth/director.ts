@@ -35,8 +35,10 @@ export function adviseGrowth(scope:StaffScope,lead:LeadRef,facts:Outcome,conditi
     throw Error('施策を確認できる担当・根拠・注文版を照合してください')
 
   const result=projectOutcome(lead,facts)
-  const fees=sum(result.shares.map(row=>row.state==='confirmed'||row.state==='paid'||row.state==='scheduled'
-    ? row.whole : null))
+  const fees=result.referralStatus==='none'?0:result.referralStatus==='allocated'
+    ? sum(result.shares.map(row=>row.state==='confirmed'||row.state==='paid'||row.state==='scheduled'
+      ? row.whole : null))
+    : null
   const acquisition=sum([fees,money(c.paidMediaJpy),money(c.modelJpy)])
   const contribution=result.grossProfitJpy===null||acquisition===null ? null
     : sum([result.grossProfitJpy,-acquisition])
@@ -47,6 +49,7 @@ export function adviseGrowth(scope:StaffScope,lead:LeadRef,facts:Outcome,conditi
   const lift=trial ? sum([trial.trialGrossJpy,-trial.baselineGrossJpy]) : null
   const reasons:string[]=[]
   if(facts.state!=='recognized')reasons.push('売上未確定・取消')
+  if(fees===null)reasons.push('紹介条件と配分を確認')
   if(contribution===null)reasons.push('粗利または費用が未確定')
   else if(contribution<=0)reasons.push('費用を回収できていない')
   if(c.capacity!==true)reasons.push('供給余力を確認')

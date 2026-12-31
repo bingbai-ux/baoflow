@@ -170,3 +170,35 @@ test('consent changes during queue reads and same-version evidence replacements 
     await assert.rejects(flow.handoff(sales,event.eventId),/保留|内容/)
   }
 })
+
+test('missing or conflicting referrals cannot count as zero even with positive lift and unused budget',()=>{
+  const good={...conditions,comparison:{evidence:'合成対照群 第1版',trialGrossJpy:1600,baselineGrossJpy:1000}}
+  const direct={kind:'none' as const,evidenceId:id(9997),lead:{...lead},ref:{...facts.ref}}
+  const unassigned={...facts,allocations:[],link:{...facts.link,term_revision:null,referral_check:null}}
+  const hold=(input:typeof facts)=>{
+    const report=adviseGrowth(director,lead,input,good)
+    assert.deepEqual([report.referralJpy,report.acquisitionJpy,report.contributionJpy,report.proposalJpy],[null,null,null,null])
+    assert.ok(report.reasons.includes('紹介条件と配分を確認'))
+  }
+  for(const referral_check of ['waiting','verify','conflict','first','outside',null] as const){
+    const empty={...facts,allocations:[],link:{...facts.link,referral_check}}
+    hold(empty)
+    hold({...empty,referralReview:direct})
+  }
+  hold(unassigned)
+  hold({...unassigned,referralReview:undefined})
+  hold({...unassigned,referralReview:{...facts.referralReview,...direct}})
+  hold({...unassigned,referralReview:{...direct,evidenceId:' '}})
+  hold({...unassigned,referralReview:{...direct,lead:{...lead,version:lead.version+1}}})
+  hold({...unassigned,referralReview:{...direct,ref:{...facts.ref,agreementId:id(9998)}}})
+  const report=adviseGrowth(director,lead,{...unassigned,referralReview:direct},good)
+  assert.deepEqual([report.referralJpy,report.contributionJpy,report.proposalJpy],[0,613,300])
+  const [a,b]=facts.allocations
+  hold({...facts,referralReview:undefined})
+  hold({...facts,referralReview:direct})
+  hold({...facts,allocations:[a]})
+  hold({...facts,allocations:[a,{...b,confirmationId:id(9999)}]})
+  hold({...facts,allocations:[a,{...b,eligibleJpy:500}]})
+  hold({...facts,allocations:[a,{...b,term:{...b.term,rate_bps:100}}]})
+  assert.equal(adviseGrowth(director,lead,{...facts,allocations:[b,a]},good).referralJpy,80)
+})

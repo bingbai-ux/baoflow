@@ -165,6 +165,7 @@ test('partner sees only their share and an active assignment, never contact, mar
   for(const key of ['actorId','partnerId','contractId']) assert.equal(partnerShare({...scope,[key]:id(55)},result),null)
   const inactive=projectOutcome(lead,{...facts,allocations:[{...facts.allocations[0],active:false}]})
   assert.equal(partnerShare(scope,inactive),null)
+  assert.equal(partnerShare(scope,projectOutcome(lead,{...facts,referralReview:undefined})),null)
 })
 test('returns change the unique projection, a paid cancellation requires reconciliation',()=>{
   const a=facts.allocations[0]

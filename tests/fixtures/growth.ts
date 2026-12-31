@@ -76,11 +76,15 @@ const allocation=(n:number,eligibleJpy:number,rate_bps:number)=>({
     cancelled_when:'取消の照合',payment_terms:'要承認',evidence:'合成契約 '+n,created_at:'2027-01-01T00:00:00Z'},
 } as const)
 const {clientId,agreementId,dealId,seq}=order100
+// Separate synthetic staff evidence, not derived from the live allocation list.
+const referralReview={kind:'allocated',lead:{...lead},evidenceId:id(903),ref:{clientId,agreementId,dealId,seq},
+  entries:[{partnerId:id(10),contractId:id(12),confirmationId:id(13),termRevision:1,eligibleJpy:1500,rateBps:400},
+    {partnerId:id(20),contractId:id(22),confirmationId:id(23),termRevision:1,eligibleJpy:1000,rateBps:200}]} as const
 export const facts:Outcome={lead,ref:{clientId,agreementId,dealId,seq},order:order100,wonOn:'2027-01-07',first:true,
   link:{deal_id:dealId,client_id:clientId,lead_id:lead.leadId,agreement_id:agreementId,seq,
     agreed:true,archived:false,mismatched:false,missing_evidence:false,term_revision:1,referral_check:'verify'},
   state:'recognized',bookedJpy:2533,costJpy:1800,returnedNetJpy:0,freightNetJpy:0,
-  allocations:[allocation(10,1500,400),allocation(20,1000,200)]}
+  referralReview,allocations:[allocation(10,1500,400),allocation(20,1000,200)]}
 
 export function marketingExercise(policy=pilot,model=mockPlanner){
   return exercise(policy,model,'marketing')
@@ -94,4 +98,5 @@ export const conditions:Conditions={
 }
 
 export const corrected:LeadEvent={...event,eventId:id(902),revision:2,lead:{...lead,version:2}}
-export const correctedFacts:Outcome={...facts,lead:corrected.lead}
+export const correctedFacts:Outcome={...facts,lead:corrected.lead,
+  referralReview:{...referralReview,evidenceId:id(904),lead:{...corrected.lead}}}
