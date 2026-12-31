@@ -98,6 +98,8 @@ test('offline handoff file retains only the cart and requires a fresh decision',
     assert.match(await page.getByText('支払い見込み',{exact:true}).locator('..').innerText(),/¥143,594/)
     await click('商品・数量を追加')
     assert.equal(await usage.inputValue(),'')
+    assert.equal(await consent.count(),0)
+    await usage.fill('12')
     assert.equal(await consent.isChecked(),false)
     await click('カートへ（1）')
     await click('注文内容を確認')
