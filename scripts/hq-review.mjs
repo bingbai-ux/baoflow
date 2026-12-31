@@ -13,9 +13,9 @@ const perf='e101c8297b90c0f60157662c3f9fb981ac2296c7'
 const phase1='d3c60a9815b451a95325f0e14e1181233a575f2b'
 const fixed=/^[a-f0-9]{40}$/
 const isSample=mode==='--html'||mode==='--history'
-if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--journey-candidate','--journey-ui-candidate','--talk-probe','--talk-candidate','--timing-candidate','--admission-candidate','--queue-candidate','--html','--history'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
+if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--journey-candidate','--journey-ui-candidate','--talk-probe','--talk-candidate','--action-probe','--action-candidate','--timing-candidate','--admission-candidate','--queue-candidate','--html','--history'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
     process.argv.length!==(isSample?9:8)||isSample&&!out?.endsWith('.html')){
-  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--ui-candidate|--intake-candidate|--journey-candidate|--journey-ui-candidate|--talk-probe|--talk-candidate|--timing-candidate|--admission-candidate|--queue-candidate|--html|--history <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
+  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--ui-candidate|--intake-candidate|--journey-candidate|--journey-ui-candidate|--talk-probe|--talk-candidate|--action-probe|--action-candidate|--timing-candidate|--admission-candidate|--queue-candidate|--html|--history <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
 }
 const env={PATH:process.env.PATH,HOME:process.env.HOME,TMPDIR:process.env.TMPDIR,LANG:process.env.LANG,
   NEXT_TELEMETRY_DISABLED:'1',SUPABASE_TELEMETRY_DISABLED:'1',GIT_TERMINAL_PROMPT:'0'}
@@ -130,17 +130,27 @@ try{
       console.log('Isolated queue timings. Admission tree',prior)
     }
     console.log('Isolated timing only. Original tree',unmodified)
-  }else if(mode==='--talk-probe'||mode.endsWith('-candidate')){
+  }else if(mode==='--talk-probe'||mode==='--action-probe'||mode.endsWith('-candidate')){
     const unmodified=tree
-    // Only the two explicit journey modes add a wait to the original or full UI tree.
+    // Never stack an observation on top of an unrelated UI comparison.
+    const actions=mode==='--action-probe'||mode==='--action-candidate'
     const talk=mode==='--talk-probe'||mode==='--talk-candidate'
-    const checks=talk||mode==='--journey-candidate'?[]:mode==='--intake-candidate'?[
+    const checks=actions||talk||mode==='--journey-candidate'?[]:mode==='--intake-candidate'?[
       ['intake','tests/e2e/process-stage6.spec.ts','d1df640f261188598ccce9637a6a79d18236e899'],
     ]:[
       ['invoice','src/components/process/invoice-panel.tsx','5f112010e78da6ad2f0972b1e6c5f2b7923d7a27'],
       ['chat','src/components/chat/case-chat.tsx','7e47176e197dfe282d3ba2c9b95657d7501a771d'],
       ['tax','src/lib/process/invoice-format.ts','dd2d5cc8bb39bbc788b2fb47c31d53d0d0bd6012'],
     ]
+    if(actions){
+      const spec='tests/local/phase1-paper-cup.spec.ts'
+      const original='ddffc34debbd5aac314987a2c67bbdb4d92dfd2b'
+      const observed='7a6390f6cc5b33d25e10c4485136b3ff9907d8b9'
+      assert.equal(git(['rev-parse',phase1+':'+spec]),original)
+      assert.equal(git(['rev-parse',tree+':tests/local/local-session.ts']),'bbd99e991406fccb8ec54b1ec63353b96d1ee048')
+      checks.push(['cup-actions',spec,original,observed])
+      if(mode==='--action-candidate')checks.push(['cup-wait',spec,observed,'7faf62f4bec12fc195ef7be476a0045176b83919'])
+    }
     if(talk){
       // The same early key event and original #9 markup are required on both sides.
       const probe=['talk-probe','tests/local/phase1-talk-mail.spec.ts','448953c251669930e49685b4847dbac488e31823','cd6ceb5b46afcfb22ff26a981cd1e15d0c6f579e']
@@ -186,7 +196,7 @@ if(mode!=='--tree'){
   let keep=false
   try{
     symlinkSync(deps,join(path,'node_modules'),'dir')
-    if(mode==='--workspace'||mode==='--talk-probe'||mode.endsWith('-candidate')){
+    if(mode==='--workspace'||mode==='--talk-probe'||mode==='--action-probe'||mode.endsWith('-candidate')){
       console.log('Review snapshot',snapshot,'at',path)
       console.log('After reviewing, remove only this temporary worktree and its dependency link.')
       keep=true
