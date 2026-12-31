@@ -266,6 +266,13 @@ test('事前申告の比較 | 未使用の16系列を全件採点し、初回欠
   })
   const result=noticeCounts(rows,decisions,rapid)
   t.diagnostic('notices '+JSON.stringify(result))
+  // Regression only. The first score on af2b9f0 was recorded before these assertions.
+  assert.deepEqual(result,{n:112,used:67,rapidShort:49,allDays:12,heldOnlyDays:0,
+    baseline:{miss:31,falseAlarm:22,hit:26,clear:27,hold:6,heldShort:6,checks:48,
+      rapidMiss:31,days:10,rapidDays:8,repeatHits:16},
+    candidate:{miss:19,falseAlarm:31,hit:38,clear:18,hold:6,heldShort:6,checks:69,
+      rapidMiss:18,days:12,rapidDays:10,repeatHits:26},
+    added:28,removed:7,missesAdded:1,passes:false})
   // One synthetic token per opening for an independent arithmetic check.
   // Existing and trial reviews, use of a declaration, surge label, first shortage offset.
   const mark=(b:boolean|null)=>b===null?'?':b?'1':'0'
@@ -300,4 +307,19 @@ test('当日の需要・実入荷、翌朝以後の予定変更と利用撤回�
   assert.deepEqual(before.decisions.slice(0,3).map(d=>d.used),[false,true,true])
   assert.equal(after.decisions[2].used,false)
   assert.notEqual(before.rows[1].actual,after.rows[1].actual)
+})
+
+test('事前申告の全112時点で未来の情報を入れ替えても当朝の判断は同じ',()=>{
+  for(const episode of february){
+    const base=withNotices([episode],inbox)
+    for(const at of mornings){
+      const {id,inbound}=episode
+      const changed={...episode,requested:episode.requested.map((n,i)=>i<at?n:n+100),
+        inbound:inbound&&{...inbound,received:11,knownEta:inbound.knownEta.map((day,i)=>i<=at?day:11)}}
+      const prior=inbox.filter(m=>m.hour<24*at || (m.hour===24*at&&m.kind!=='plan'))
+      const trial=withNotices([changed],[...prior,{item:id,hour:24*at+1,kind:'withdraw',permission:'permit-'+id}])
+      assert.equal(trial.rows[at].action,base.rows[at].action)
+      assert.deepEqual(trial.decisions[at],base.decisions[at])
+    }
+  }
 })
