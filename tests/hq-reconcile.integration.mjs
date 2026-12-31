@@ -17,7 +17,7 @@ import {selectLine} from '../src/lib/commerce/checkout.ts'
 import {mockSources,reconcileCollections} from '../src/lib/finance/collections.ts'
 import {projectOutcome} from '../src/lib/growth/outcome.ts'
 import {canonicalId} from '../src/lib/growth/lead.ts'
-import {readCrmFields} from './fixtures/growth-crm-fields.ts'
+import {readCrmFields,summarizeCaseOperations} from './fixtures/growth-crm-fields.ts'
 import {order100,carton,paperCup,priceBook} from './fixtures/standard-cup.ts'
 
 function requireFact(condition,step) {
@@ -62,6 +62,15 @@ function read(crm) {
         'contactPresent',exists(select 1 from public.client_contacts cc
           where cc.id=d.contact_id and cc.client_id=l.client_id and nullif(btrim(cc.email),'') is not null),
         'activeLead',l.lost_reason is null,
+        'operations',jsonb_build_object('dealId',d.id,'ledger',jsonb_build_object(
+          'revision',op.summary->'revision','complete',op.summary->'complete','minutes',op.summary->'minutes',
+          'legacy',op.summary->'legacy','readOnly',op.summary->'readOnly',
+          'costs',jsonb_build_object('complete',op.summary#>'{costs,complete}','actual',op.summary#>'{costs,actual}',
+            'additional',op.summary#>'{costs,additional}','storage',op.summary#>'{costs,storage}'))),
+        'workChecks',(select jsonb_agg(jsonb_build_array(w.revision,w.minutes,w.prior,w.replaced,w.own) order by w.revision)
+          from jsonb_to_recordset(op.summary->'history') as w(
+            revision integer,kind text,minutes integer,prior integer,replaced integer,own boolean)
+          where w.kind='work'),
         'clientId',d.client_id,'dealId',d.id,'contactId',d.contact_id,'leadId',l.id,'version',l.version,
         'staff',auth.uid(),'assigned',l.owner_id,'asOf',transaction_timestamp(),
         'summaries',public.phase1_handoff_summaries(array[d.id]),
@@ -93,6 +102,7 @@ function read(crm) {
       join public.sales_leads l on l.id=c.lead_id
       join public.sales_lead_events e on e.lead_id=l.id and e.action='open' and e.version=1
       join public.deals d on d.id=c.deal_id and d.client_id=l.client_id
+      cross join lateral public.phase1_operation_case(d.id,null) as op(summary)
       join public.order_agreements a on a.deal_id=d.id and a.status='agreed'
       join public.price_offers o on o.deal_id=d.id and o.status='approved'
       join public.client_document_packets i on i.deal_id=d.id and i.client_id=d.client_id and i.status='active'
@@ -145,6 +155,23 @@ async function checkGrowthHold(row,lead) {
   throw Error('HQ reconcile: agreement cannot authorize marketing')
 }
 
+// #9 entered 22 minutes, corrected to 18, then 8 from a colleague and
+// 4 from the salesperson. Check the correction independently of the total.
+// No work notes, operator names or communication contents leave the DB.
+function checkOperations(row,order) {
+  const expected=[[1,22,null,2,true],[2,18,1,null,true],[4,8,null,null,false],[5,4,null,null,true]]
+  requireFact(JSON.stringify(row.workChecks)===JSON.stringify(expected),'work correction and two contributors')
+  const recorded=row.operations?.ledger?.costs
+  requireFact(recorded?.actual==='2330'&&recorded.additional==='0'&&recorded.storage==='0',
+    'explicit operations amounts, including recorded zeros')
+  const totals=summarizeCaseOperations({dealId:order.dealId,revision:7},row.operations)
+  requireFact(totals.status==='hold'&&totals.minutes===30&&totals.actualJpy===2330&&
+    totals.includedAdditionalJpy===0&&totals.includedStorageJpy===0,'current work and inclusive operations costs')
+  requireFact(totals.humanSeconds===null&&totals.expenses===null&&totals.costJpy===null,
+    'operations totals cannot fill marketing expenses, costs or intervention time')
+  console.log('PASS HQ operations / corrected 22 to 18, plus 8 and 4, 30 minutes, actual 2330 includes 0 and 0. Growth fields remain unknown.')
+}
+
 async function reconcile() {
   const row=read()
   const {clientId,dealId,agreementId,seq,offerId,round,status,invoice,quote:q,receipts,leadId,contactId,version}=row
@@ -164,6 +191,7 @@ async function reconcile() {
   requireFact(!review.funded&&!review.ship&&!review.manufacture&&review.holds.includes('unverified')&&review.creditedJpy===0,
     'the new finance exercise cannot substitute a sales check for its own review')
   const lead={clientId,leadId,contactId,version}
+  checkOperations(row,order)
   await checkGrowthHold(row,lead)
   const outcome=projectOutcome(lead,{lead,order,ref,link:row.link,wonOn:row.wonOn,first:false,
     state:'open',bookedJpy:null,costJpy:null,returnedNetJpy:0,freightNetJpy:0,allocations:[]})
