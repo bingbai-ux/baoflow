@@ -81,9 +81,9 @@ try{
     const unmodified=tree
     const checked=[
       ['scripts/measure-phase1-browser.mjs','725e339ab6b4c1e1f732abbcd9edccda5c0baab4','4182aa096f616a32dc437343a954518beb39b71a'],
-      ['scripts/measure-phase1-observe.cjs','4326fa8d0fb7b4a349844cd47640d76d426d8d41','79b15d91be962b4b7f44dbfd7f342003304448a3'],
-      ['scripts/measure-phase1-replicas.cjs','7c8140e0b97beb0be043262cc3b7083c00e7c231','15b18ba54a7c11157e70d3c102c461436b4ca6d0'],
-      ['scripts/measure-phase1-mixed.mjs','225315e8121c03209369961bbb81e7b4c6a694c4','d7c4f054ab2c6a834eff4754211d571d816b50b9'],
+      ['scripts/measure-phase1-observe.cjs','4326fa8d0fb7b4a349844cd47640d76d426d8d41','8adcf06f857c464a883cccc992ec71e2a885ddaf'],
+      ['scripts/measure-phase1-replicas.cjs','7c8140e0b97beb0be043262cc3b7083c00e7c231','e23ca11591b0d697820d93969f7d89212d45ec83'],
+      ['scripts/measure-phase1-mixed.mjs','225315e8121c03209369961bbb81e7b4c6a694c4','ad526c6d8926db8c3827fe3f65fa6023921936c6'],
     ]
     for(const [path,before] of checked){
       assert.equal(git(['rev-parse',tree+':'+path]),before,'Review upstream changes in '+path)

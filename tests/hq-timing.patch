@@ -15,10 +15,14 @@
        await measureMixed({...mixed,server,env,actor,origin,cookie,events,report,percentiles,smoke:rounds===2})
 --- a/scripts/measure-phase1-observe.cjs
 +++ b/scripts/measure-phase1-observe.cjs
-@@ -27,4 +27,10 @@
+@@ -27,4 +27,14 @@
  const {subscribe}=require('node:diagnostics_channel')
  const starts=new WeakMap()
-+// Elapsed intervals only. No incoming URL, headers, payloads or identifiers.
++// Durations plus two temporary counters only. No business or user data.
++const marker='x-bao-local-sample'
++const slot=process.env.BAO_TIMING_SLOT??'0'
++if(!/^[0-4]$/.test(slot))throw Error('Invalid local measurement slot')
++let serial=0
 +// A response owns its async context. Concurrent outbound calls may overlap.
 +const {AsyncLocalStorage}=require('node:async_hooks')
 +const serving=new AsyncLocalStorage()
@@ -26,11 +30,16 @@
 +let spans=[]
  const lag=monitorEventLoopDelay({resolution:10})
  const knownCodes=new Set(['ECONNRESET','EPIPE','UND_ERR_SOCKET','UND_ERR_CONNECT_TIMEOUT','UND_ERR_HEADERS_TIMEOUT',
-@@ -33,9 +39,33 @@
+@@ -33,9 +43,38 @@
  if(process.send&&process.env.BAO_TEST_MIXED==='1'){
    lag.enable()
-+  subscribe('http.server.request.start',({response})=>{
-+    const row={start:performance.now(),open:0}
++  subscribe('http.server.request.start',({request,response})=>{
++    // Only read the driver's synthetic step. Return an independent ordinal
++    // for this response so swapping two steps cannot pass a count check.
++    const tag=request.headers[marker]
++    const step=/^[1-9][0-9]{0,7}$/.test(tag)?Number(tag):0
++    const row={start:performance.now(),open:0,step,reply:slot+'-'+(++serial)}
++    if(step)response.setHeader(marker,row.reply)
 +    requests.set(response,row)
 +    serving.enterWith(row)
 +  })
@@ -42,10 +51,10 @@
 +    row.done=true
 +    const total=end-row.start
 +    // Keep incomplete associations visible, never treat them as a zero.
-+    if(row.first===undefined||row.last===undefined||row.open!==0){
++    if(!row.step||row.first===undefined||row.last===undefined||row.open!==0){
 +      spans.push([total])
 +    }else{
-+      spans.push([total,row.first-row.start,row.last-row.first,end-row.last])
++      spans.push([total,row.first-row.start,row.last-row.first,end-row.last,row.step,row.reply])
 +    }
 +  })
    subscribe('undici:request:create',({request})=>{
@@ -61,7 +70,7 @@
 +    starts.set(request,{group,at,row})
    })
    const finish=(request,failed)=>{
-@@ -43,6 +73,10 @@
+@@ -43,6 +82,10 @@
      if(!mark)return
      starts.delete(request)
 -    const {group,at}=mark
@@ -74,7 +83,7 @@
 +    ;(times[group]??=[]).push(end-at)
      if(failed){
        const reasons=(failures[group]??={})
-@@ -70,7 +104,8 @@
+@@ -70,7 +113,8 @@
        p95:Math.round(durations[Math.ceil(durations.length*0.95)-1]*10)/10}
    }
 -  times={};failures={}
@@ -94,16 +103,56 @@
 +    spans:all.flatMap(r=>r.spans),utilization,replicas:all.map(r=>({delay:r.delay,transport:r.transport,utilization:r.utilization}))}
    results.clear()
    requested=false
+@@ -57,5 +57,5 @@
+ })
+ for(let i=0;i<limit;i++){
+-  const worker=cluster.fork()
++  const worker=cluster.fork({BAO_TIMING_SLOT:String(i+1)})
+   workers.add(worker)
+   worker.on('listening',s=>{
 --- a/scripts/measure-phase1-mixed.mjs
 +++ b/scripts/measure-phase1-mixed.mjs
-@@ -125,5 +125,5 @@
+@@ -12,4 +12,26 @@
+ const paths={client:'/portal?tab=deals',factory:'/factory',carrier:'/logistics/shipments',warehouse:'/logistics'}
+ const sample=(xs,percentiles)=>xs.length?percentiles(xs):null
++const marker='x-bao-local-sample'
++// Complete each join before computing percentiles. Out-of-order responses
++// are expected. Neither counter leaves this local test in a report.
++export function pairedIntervals(base,size,clients,spans){
++  if(clients.length!==size||spans.length!==size||!size)return null
++  const seen=new Set(),deltas=[]
++  for(const row of spans){
++    if(row.length!==6)return null
++    const [all,a,b,c,step,reply]=row
++    const i=step-base-1
++    if(!Number.isSafeInteger(step)||i<0||i>=size||clients[i]?.reply!==reply||
++      !/^[0-4]-[1-9][0-9]{0,7}$/.test(reply)||seen.has(reply)||
++      ![all,a,b,c,clients[i].ms].every(n=>Number.isFinite(n)&&n>=0)||Math.abs(all-a-b-c)>0.01)return null
++    seen.add(reply)
++    deltas.push(clients[i].ms-all)
++  }
++  // Server 'finish' may run after the local driver receives the body.
++  // Retain signed differences, which are not a network or queue estimate.
++  deltas.sort((a,b)=>a-b)
++  const at=p=>Number(deltas[Math.ceil(size*p)-1].toFixed(1))
++  return {n:size,p50:at(.5),p95:at(.95),negative:deltas.filter(n=>n<0).length}
++}
+ function failureCode(response,origin){
+   const status=String(response.status)
+@@ -122,8 +144,10 @@
+     'deadlocks',deadlocks,'tmp',temp_bytes,'connections',numbackends) from pg_stat_database where datname=current_database()`))
+   const failures=[]
+-  let writes=0
++  let writes=0,sequence=0
    async function stage(kind,size,pace,cap=size){
      const before=counters(),offset=events.length,begin=await resources(server)
 -    const waits=[],outside=[],pool=[]
++    const base=sequence,clients=[]
++    sequence+=size
 +    const waits=[],outside=[],pool=[],scheduler=[],early=[],body=[],fromSchedule=[]
      const times=[],headers=[],sizes=[],saves=[],errors={},checks={},byRole={}
      let active=0,peak=0,confirmed=0
-@@ -151,4 +151,7 @@
+@@ -151,4 +175,7 @@
        await delay(start+pace*i-performance.now())
        const ready=performance.now()
 +      const planned=start+pace*i
@@ -111,10 +160,12 @@
 +      early.push(Math.max(0,planned-ready))
        // Optional admission experiment outside the app. Record time spent in
        // this queue in the end-to-end figure, never as a faster user response.
-@@ -163,8 +166,12 @@
+@@ -162,9 +189,14 @@
+       const fetchHTML=async()=>{
          const response=await fetch(origin+u.path,{redirect:'manual',signal:AbortSignal.timeout(20000),
-           headers:{cookie:'sb-127-auth-token='+cookie(u.account.session).value}})
+-          headers:{cookie:'sb-127-auth-token='+cookie(u.account.session).value}})
 -        headers.push(performance.now()-sent)
++          headers:{[marker]:String(base+i+1),cookie:'sb-127-auth-token='+cookie(u.account.session).value}})
 +        const first=performance.now()
 +        headers.push(first-sent)
          const html=await response.text()
@@ -122,28 +173,29 @@
 -        outside.push(performance.now()-sent)
 +        const received=performance.now()
 +        const elapsed=received-ready
++        clients[i]={reply:response.headers.get(marker),ms:received-sent}
 +        outside.push(received-sent)
 +        body.push(received-first)
 +        fromSchedule.push(Math.max(0,received-planned))
          times.push(elapsed)
          ;(byRole[u.role]??=[]).push(elapsed)
-@@ -188,4 +195,15 @@
+@@ -188,4 +220,15 @@
      const rest={}
      for(const e of calls)(rest[e.category]??=[]).push(e.ms)
 +    // Compute deltas on each individual request before deriving percentiles.
 +    // The two clocks (local driver and Node server) are deliberately separate.
 +    const {spans}=end
-+    const linked=spans.filter(s=>s.length===4)
-+    if(spans.length!==size||linked.length!==size||scheduler.length!==size||body.length!==size||
-+        fromSchedule.length!==size||linked.some(([all,a,b,c])=>Math.abs(all-a-b-c)>0.01))
++    const linked=spans.filter(s=>s.length===6)
++    const clientMinusServer=pairedIntervals(base,size,clients,spans)
++    if(!clientMinusServer||scheduler.length!==size||body.length!==size||fromSchedule.length!==size)
 +      checks.timingCoverage=1
 +    report('mixedTimeline',{kind,size,earlyStart:sample(early,percentiles),lateStart:sample(scheduler,percentiles),body:sample(body,percentiles),
 +      scheduledToEnd:sample(fromSchedule,percentiles),server:sample(spans.map(s=>s[0]),percentiles),
-+      linked:linked.length,beforeFirst:sample(linked.map(s=>s[1]),percentiles),
++      linked:linked.length,clientMinusServer,beforeFirst:sample(linked.map(s=>s[1]),percentiles),
 +      localWindow:sample(linked.map(s=>s[2]),percentiles),afterLast:sample(linked.map(s=>s[3]),percentiles)})
      report('mixedResources',{kind,size,cpuMs:Math.round((end.cpuMicroseconds-begin.cpuMicroseconds)/1000),
        elapsedMs:Math.round(duration),rssMiB:Math.round(end.rss/1048576),peakMiB:Math.round(end.peakKiB/1024),
-@@ -257,5 +275,6 @@
+@@ -257,5 +300,6 @@
    // Stop growth on an error; assess recovery with the same signed-in cohort.
    const sizes=smoke?[10,100]:[10,100,500,1000]
 -  if(await stage('warmup',10,200)){
