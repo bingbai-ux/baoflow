@@ -111,3 +111,14 @@ export async function linkedCupOffer(source:CupSource,scope:ClientScope,
   const tier={...price,tiers:[checked.tier],expiresAt,minimumUnits:selected.minimumUnits,factoryReviewId:record.id}
   return {state:'review' as const,offer:{product,packing,price:tier},manufacture:false}
 }
+
+// This projection belongs inside the recipient's locked, independent read.
+// Never derive the assigned case or client from the shopping cart.
+export async function readAssignedCup(id:string,assigned:Readonly<{scope:ClientScope;dealId:string}>,
+  current:Readonly<{source:CupSource;selected:SelectedCup;reply:CupReply|null;nowMs:number}>) {
+  const {selected,source,reply,nowMs}=current
+  if(!artworkId.test(id)||id!==selected.review?.id||assigned.dealId!==selected.dealId||
+    assigned.scope.clientId!==selected.clientId)return null
+  const result=await linkedCupOffer(source,assigned.scope,selected,reply,nowMs)
+  return result?.state==='review'?result.offer:null
+}
