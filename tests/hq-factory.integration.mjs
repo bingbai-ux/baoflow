@@ -204,3 +204,59 @@ test('correcting a 20-piece answer requires a fresh decision and renders the old
   assert.deepEqual(await updated.accept(current.intent,current.confirmation),receipt)
   assert.equal(await count(db),1)
 })
+
+// One shopping decision, the actual catalog contract and an independent
+// receiver. No change of client or of both private copies may carry consent.
+test('a different company, revision or coordinated drawing replacement cannot reuse a factory decision',async t=>{
+  const db=new PGlite()
+  t.after(()=>db.close())
+  await prepareCase(db)
+  const live=initial()
+  const old=await displayed(live)
+  const id=live.selected.review.id
+  const foreign={...target,scope:{...buyer,clientId:randomUUID()}}
+  assert.equal(await factory.readAssignedCup(id,foreign,live),null)
+  assert.equal(await factory.linkedCupOffer(live.source,live.master,foreign.scope,live.selected,live.reply,live.nowMs),null)
+  const archive=recipient(db,old.shop,()=>live)
+  const refused=async receiver=>{
+    assert.equal((await receiver.accept(old.intent,old.confirmation)).state,'quote')
+    assert.equal(await receiver.status(old.intent.requestId),null)
+    assert.equal(await count(db),0)
+  }
+  for(const change of [
+    v=>{v.master.diagram.version='D2'},
+    v=>{v.source.pricing.master.diagram.version='D2'},
+    v=>{v.source.buyer.clientId=foreign.scope.clientId;v.selected.clientId=foreign.scope.clientId},
+    v=>{v.reply.price_revision=randomUUID()},
+    v=>{v.master.diagram.sha256=v.source.pricing.master.diagram.sha256='e'.repeat(64)},
+  ]){
+    const replacement=structuredClone(live)
+    let reads=0
+    const receiver=recipient(db,old.shop,()=>replacement,()=>{
+      if(++reads===2)change(replacement)
+    })
+    await refused(receiver)
+    assert.ok(reads>=2)
+  }
+  // Both copies now agree, but neither is the authorized original.
+  live.master.diagram.sha256=live.source.pricing.master.diagram.sha256='f'.repeat(64)
+  assert.equal(product.matchesCupPricing(live.source,live.master),false)
+  await refused(archive)
+  live.source.pricing=product.captureCupPricing(structuredClone(live.master),live.source.price)
+  assert.equal(product.matchesCupPricing(live.source,live.master),true)
+  assert.equal(await factory.readAssignedCup(id,target,live),null)
+  await refused(archive)
+  live.selected.review=factory.captureFactoryTerms(live.source,live.master,live.selected,live.reply,live.nowMs)
+  assert.notEqual(id,live.selected.review.id)
+  assert.equal(await factory.readAssignedCup(id,target,live),null)
+  const next=await displayed(live)
+  assert.notEqual(next.confirmation.fingerprint,old.confirmation.fingerprint)
+  const resumed=recipient(db,next.shop,()=>live)
+  await refused(resumed)
+  const receipt=await resumed.accept(next.intent,next.confirmation)
+  assert.equal(receipt.state,'review')
+  assert.deepEqual(await resumed.status(next.intent.requestId),receipt)
+  assert.deepEqual(await resumed.accept(next.intent,next.confirmation),receipt)
+  assert.equal(await resumed.status(old.intent.requestId),null)
+  assert.equal(await count(db),1)
+})
