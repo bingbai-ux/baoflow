@@ -42,6 +42,7 @@ uniform vec3 camera;
 uniform vec4 shape;
 uniform vec3 ink;
 uniform int finish;
+uniform bool lowLight;
 uniform sampler2D printMap;
 uniform sampler2D fibreMap;
 
@@ -55,6 +56,16 @@ float lobe(vec3 r,vec3 l,float h,float v) {
   return exp(-dot(d.xz,d.xz)/(h*h)-d.y*d.y/(v*v));
 }
 vec3 room(vec3 ray, float blur) {
+  if(lowLight) {
+    // A smaller warm light on the right, a cool strip behind the paper.
+    // Gloss and foil reflect this same room. Ink and coverage stay fixed.
+    float right=lobe(ray,vec3(.83,.12,.61),.28+blur,.94);
+    float left=lobe(ray,vec3(-.68,.16,-.77),.14+blur,1.16);
+    float overhead=lobe(ray,vec3(.41,.94,-.35),.61,.28);
+    return vec3(.039,.047,.083)*(.49+sat(ray.y+.34))+
+      vec3(1.,.86,.70)*(2.25*right+.84*overhead)+
+      vec3(.54,.73,1.)*(1.58*left+.28*band(ray.x,-.48,.22+blur));
+  }
   // Broad left softbox, overhead strip, thin edge card and dark flags.
   float wall=.058+.21*smoothstep(-.7,.75,ray.y)+.09*(1.-sat(ray.z));
   float keyLight=lobe(ray,vec3(-.83,.03,.62),.45+blur,1.33);
@@ -104,7 +115,7 @@ void main(){
   }
   vec3 right=basis*(base?vec3(1.,0.,0.):normalize(vec3(local.z,0.,-local.x)));
   N=normalize(N+right*bump.x+cross(N,right)*bump.y);
-  vec3 L=normalize(vec3(-.75,.92,.83));
+  vec3 L=normalize(lowLight?vec3(.83,.79,.61):vec3(-.75,.92,.83));
   vec3 R=reflect(-V,N);
   float facing=sat(dot(N,V));
   float key=sat(.18+.84*dot(N,L));
@@ -112,6 +123,11 @@ void main(){
   float rim=pow(1.-facing,3.);
   vec3 illum=vec3(.21,.238,.282)+vec3(1.15,1.13,1.06)*key+
     vec3(.34,.36,.385)*fill+vec3(.12)*rim;
+  if(lowLight){
+    float back=sat(dot(N,normalize(vec3(-.68,.47,-.77))));
+    illum=vec3(.066,.08,.13)+vec3(.82,.71,.58)*key+
+      vec3(.25,.37,.54)*back+vec3(.08,.12,.18)*rim;
+  }
   float ao=1.;
   if(wall){
     ao*=1.-.63*exp(-max(0.,top-roll*1.18)*.45)-.14*exp(-max(0.,top)*.135);
@@ -132,6 +148,7 @@ void main(){
     float open=exp(-depth/(foot*1.62));
     float shaft=smoothstep(-.65,.85,dot(L,N)-depth/(foot*1.7));
     illum=vec3(.118,.101,.09)+open*(vec3(.187,.19,.193)+.72*shaft);
+    if(lowLight)illum=vec3(.046,.04,.051)+open*(vec3(.082,.088,.117)+vec3(.47,.4,.32)*shaft);
     ao=(1.-.31*exp(-depth*.31))*(1.-.38*exp(-gap*.45));
     ao*=1.-.12*fold+.055*shadow;
   }
@@ -142,6 +159,7 @@ void main(){
     float gap=max(0.,foot-radius);
     if(local.y+height*.5>floorInset-.1) {
       illum=vec3(.272,.248,.218)+.031*local.x/foot;
+      if(lowLight)illum=vec3(.095,.083,.078)-.013*local.x/foot;
       ao=1.-.46*exp(-gap*.34)-.09*band(gap,1.2,.6);
     } else {
       ao=1.-.49*exp(-gap*.27)-.08*band(gap,1.7,.41);
@@ -162,8 +180,9 @@ void main(){
     specular+=room(R,.024)*gloss*fresnel*2.6;
   }
   if(wall) {
-    float softbox=lobe(R,vec3(-.9,-.1,.35),.38,1.22);
-    float glint=lobe(R,vec3(-.9,-.1,.1),.155,1.4);
+    float side=lowLight?1.:-1.;
+    float softbox=lobe(R,vec3(side*.9,-.1,.35),.38,1.22);
+    float glint=lobe(R,vec3(side*.9,-.1,.1),.155,1.4);
     specular+=vec3(.93,.98,1.)*(.02*softbox+.014*glint)*(.38+.62*alpha);
     specular*=smoothstep(0.,4.,top);
     float clouding=texture(fibreMap,sheet/625.).r-.5;
@@ -274,6 +293,7 @@ export function createStudio(mesh:CupMesh){
   gl.disable(gl.DITHER)
   const uniform=(name:string)=>gl.getUniformLocation(program,name)
   const pose=uniform('basis'),view=uniform('camera'),colour=uniform('ink'),finish=uniform('finish')
+  const light=uniform('lowLight')
   const d=mesh.dimensions
   gl.uniform4f(uniform('shape'),d.height,d.rollRadius,d.floorInset,d.base/2)
   const texture=(name:string,slot:number,repeat:boolean)=>{
@@ -304,7 +324,7 @@ export function createStudio(mesh:CupMesh){
       gl.getExtension('WEBGL_lose_context')?.loseContext()
       loaded=null
     },
-    draw(ctx:CanvasRenderingContext2D,p:Pose,mask:PrintMask,rgb:Ink,kind:Finish,ruler:boolean,magnify:boolean) {
+    draw(ctx:CanvasRenderingContext2D,p:Pose,mask:PrintMask,rgb:Ink,kind:Finish,ruler:boolean,magnify:boolean,lowLight=false) {
       if(gl.isContextLost())throw Error('立体表示が中断しました')
       const size=ctx.canvas.width
       if(surface.width!==size)surface.width=surface.height=size
@@ -319,6 +339,7 @@ export function createStudio(mesh:CupMesh){
       gl.uniformMatrix3fv(pose,false,orientation(p,roll))
       gl.uniform3f(view,mesh.span/(magnify?1.84:1),ruler?0:1/(mesh.span*3.05),ruler?0:-.004)
       gl.uniform3f(colour,...rgb.map(v=>(v/255)**2.2) as [number,number,number])
+      gl.uniform1i(light,lowLight?1:0)
       gl.uniform1i(finish,({matte:0,gold:1,silver:2,gloss:3})[kind])
       gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT)
       gl.drawElements(gl.TRIANGLES,mesh.triangles.length,gl.UNSIGNED_SHORT,0)

@@ -88,6 +88,7 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
   const [simple,setSimple]=useState(false)
   const [expanded,setExpanded]=useState(false)
   const [magnify,setMagnify]=useState(false)
+  const [dim,setDim]=useState(false)
   const [spinning,setSpinning]=useState(false)
   const moving=dragging||spinning
   const size=simple?(moving?420:expanded?1104:920):(moving?(expanded?912:640):expanded?1700:1104)
@@ -113,7 +114,7 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
       const mask=print??sample.current
       if(light.current&&mask){
         try {
-          light.current.draw(ctx,pose,mask,inks[ink].rgb,finish,ruler,magnify)
+          light.current.draw(ctx,pose,mask,inks[ink].rgb,finish,ruler,magnify,dim&&expanded&&!ruler)
           if(simple){basic.current=null;setSimple(false)}
           return
         } catch {
@@ -123,6 +124,7 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
       }
       setSimple(true)
       setMagnify(false)
+      setDim(false)
       if(basic.current?.image.width!==size){
         basic.current={image:ctx.createImageData(size,size),depth:new Float32Array(size*size)}
       }
@@ -133,7 +135,7 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
     if (!painted) {unavailable();return}
     target?.addEventListener('contextlost',unavailable)
     return ()=>target?.removeEventListener('contextlost',unavailable)
-  },[mesh,pose,ink,print,size,finish,unavailable,expanded,magnify,ruler,simple])
+  },[mesh,pose,ink,print,size,finish,unavailable,expanded,magnify,ruler,simple,dim])
   function stop(){
     cancelAnimationFrame(anim.current)
     setSpinning(false)
@@ -167,6 +169,7 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
     drag.current=null
     setDragging(false)
     setMagnify(false)
+    setDim(false)
     closed.current=true
     setExpanded(false)
   }
@@ -188,10 +191,16 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
     event.preventDefault()
   }
   const yaw=Math.round(pose.yaw)%360
-  const viewer=<figure className="cup-studio" data-studio={simple?'basic':'paper'} data-detail={magnify}>
+  const viewer=<figure className="cup-studio" data-studio={simple?'basic':'paper'} data-detail={magnify} data-dim={dim&&expanded&&!ruler&&!simple}>
 
     <figcaption>
       <span className="cup-sample"><Rotate3D size={17} aria-hidden/>{print?'選択中の画像':'サンプル柄'}</span>
+      {expanded&&!simple&&<label className="cup-finish cup-light">照明
+        <select value={dim&&!ruler?'evening':'day'} disabled={ruler}
+          onChange={e=>setDim(e.currentTarget.value==='evening')}>
+          <option value="day">明るい場所</option><option value="evening">暗い場所</option>
+        </select>
+      </label>}
       <label className="cup-finish">質感の比較
         <select value={finish} onChange={e=>setFinish(e.currentTarget.value as Finish)}>
           {(Object.keys(finishes) as Finish[]).map(f=><option key={f} value={f}>{finishes[f]}</option>)}

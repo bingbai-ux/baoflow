@@ -427,3 +427,28 @@
   .cup-page .cup-title {margin-bottom:9px}
   .cup-page .cup-stock {padding-bottom:6px}
 }
+
+.cup-light+.cup-finish {margin-left:8px}
+.cup-studio[data-dim=true] {
+  background:
+    radial-gradient(ellipse at 84% 18%,#4c4858a8,transparent 54%),
+    radial-gradient(ellipse at 40% 100%,#53638db8,transparent 58%),
+    linear-gradient(143deg,#1b263b,#121727 67%,#27334b);
+}
+.cup-studio[data-dim=true] figcaption,
+.cup-studio[data-dim=true]:not([data-detail=true]) .cup-note {color:white}
+.cup-studio[data-dim=true] .cup-surface[data-ground=true]:before {
+  left:12%;
+  transform:rotate(3deg);
+  background:radial-gradient(ellipse closest-side at 58% 49%,#070b19e6,#0f162c78 52%,transparent 100%);
+}
+.cup-studio[data-dim=true] canvas:focus-visible {outline-color:white}
+.cup-studio[data-dim=true] .cup-play button {background:var(--fc-surface-card)}
+@media(max-width:420px){
+  .cup-light+.cup-finish {margin-left:0}
+  .cup-light select {max-width:99px}
+}
+@media(max-width:370px){
+  .cup-studio:has(.cup-light) .cup-sample svg {display:none}
+  .cup-studio:has(.cup-light) .cup-finish select {padding-inline:3px}
+}
