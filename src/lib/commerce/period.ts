@@ -25,7 +25,7 @@ function day(date: string) {
 
 // Date.parse accepts 24:00, impossible calendar dates and offsets above 14h.
 // Compare only explicit instants. reviewCart still checks expiry at each order.
-function validDeadline(value: unknown) {
+export function validDeadline(value: unknown) {
   if (typeof value !== 'string' || !day(value.slice(0,10))) return false
   const time = /^T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?(?:Z|[+-](?:(?:0\d|1[0-3]):[0-5]\d|14:00))$/
   return time.test(value.slice(10)) && instant(Date.parse(value))

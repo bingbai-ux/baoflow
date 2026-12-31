@@ -1,7 +1,7 @@
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import type { UsageStatement } from '../../src/lib/commerce/usage'
 import { sampleUsageDirectory } from '../fixtures/commerce-usage'
-import type { DesignRef } from '../../src/lib/contracts/catalog'
+import type { DesignRef, Product } from '../../src/lib/contracts/catalog'
 import type { CheckoutIntent } from '../../src/lib/contracts/operations'
 import type { DraftClient } from '../../src/lib/commerce/draft'
 import { Checkout } from '../../src/components/commerce/checkout'
@@ -11,8 +11,9 @@ export { ReceiptCheck } from '../../src/components/commerce/checkout'
 
 // The private test binding is installed only by the offline browser test. No HTTP
 // service, account or database credentials are available to this page.
-export default function View({ design, onReview, onUsage, usageFor }: {
+export default function View({ design, onReview, onUsage, usageFor, shape }: {
   design?: DesignRef | null
+  shape?: (product: Product) => ReactNode
   onReview?: (intent: CheckoutIntent) => void
   onUsage?: (value: UsageStatement | null) => void
   usageFor?: ReturnType<typeof sampleUsageDirectory>
@@ -22,7 +23,7 @@ export default function View({ design, onReview, onUsage, usageFor }: {
   const [localDirectory] = useState(sampleUsageDirectory)
   if (design !== undefined) {
     // An image from the studio cannot promote itself to an approved design.
-    return <Checkout shop={{ ...sampleShop, design: design && { ...design, rights:'pending' } }} />
+    return <Checkout shape={shape} shop={{ ...sampleShop, design: design && { ...design, rights:'pending' } }} />
   }
   const loopback = location.protocol === 'http:' && ['127.0.0.1','localhost'].includes(location.hostname)
   const resume = loopback || location.protocol === 'file:' && location.hostname === ''
@@ -30,6 +31,6 @@ export default function View({ design, onReview, onUsage, usageFor }: {
     commerceFixture?: DraftClient
     onUsageExercise?: (value:UsageStatement | null) => void
   } : undefined
-  return <Checkout shop={sampleShop} choices={sampleChoices} onReview={onReview} onUsage={onUsage ?? test?.onUsageExercise}
+  return <Checkout shape={shape} shop={sampleShop} choices={sampleChoices} onReview={onReview} onUsage={onUsage ?? test?.onUsageExercise}
     usageFor={usageFor ?? localDirectory} resume={resume} draftClient={test?.commerceFixture} />
 }

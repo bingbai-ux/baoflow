@@ -31,7 +31,7 @@
 .co-shop .co-product {padding:0}
 .co-product>div {padding:20px 24px 12px}
 .co-product figure {border-radius:13px 13px 0 0;position:relative;background:linear-gradient(135deg,var(--tint),var(--row) 60%,var(--tint))}
-.co-product svg[role=img] {display:block;width:100%;height:clamp(200px,34cqi,340px)}
+.co-product :is(svg,img)[role=img] {display:block;width:100%;height:clamp(200px,34cqi,340px);object-fit:contain}
 .co-product figcaption {position:absolute;bottom:12px;left:16px;color:var(--muted);font-size:11px}
 .co-product summary {justify-content:flex-start}
 .co-usage {background:var(--row);border-radius:10px;padding:12px 16px;margin:12px 0 8px}
@@ -79,6 +79,7 @@
 .co-custom,.co-plan {display:grid;gap:6px}
 .co-plan select {width:100%;font-size:14px;font-weight:400}
 .co-heading {margin:0 0 12px;min-height:44px}
+.co-shop .co-restored {margin:0 0 12px}
 .co-cart {grid-template-columns:minmax(0, 1.5fr) minmax(310px, 1fr)}
 .co-cart>div>.co-item+.co-item {margin-top:16px}
 .co-cart .co-item {padding:12px 20px}
@@ -109,10 +110,10 @@
 @container (max-width:720px) {
   .co-grid {grid-template-columns:minmax(0,1fr);gap:12px}
   .co-grid .hub-section,.co-cart .co-item {padding:16px}
-  .co-grid .co-product {display:grid;grid-template-columns:30% minmax(0,1fr);padding:0;align-items:start}
+  .co-grid .co-product {display:grid;grid-template-columns:max(30%,96px) minmax(0,1fr);padding:0;align-items:start}
   .co-product>div {padding:12px 10px 0 14px}
   .co-product figure {border-radius:13px 0 0 13px;min-height:100%;display:grid;align-items:center}
-  .co-product svg[role=img] {height:108px;width:100%}
+  .co-product :is(svg,img)[role=img] {height:108px;width:100%}
   .co-product figcaption {font-size:10px;bottom:4px;left:0;width:100%;text-align:center}
   .co-shop h1 {font-size:19px}
   .co-product .hub-note {font-size:12px;margin-top:2px}
@@ -148,7 +149,7 @@
 .co-item .hub-heading h2 {font-size:15px}
 .co-item .co-buttons {margin-left:auto}
 .co-pick>.co-row {margin:0}
-.co-pick>.co-row .hub-note {font-size:12px}
+.co-shop .co-timing {display:block;font-size:12px}
 .co-shop .co-product>div {min-width:0}
 @container (max-width:720px) {
   .co-variant {margin:8px 0 0;gap:4px}
@@ -156,7 +157,7 @@
   .co-shop .co-variant select {font-size:13px;padding:4px}
   .co-shop .co-variant {font-size:12px}
   .co-product figure {min-width:0}
-  .co-pick>.co-row .hub-note {font-size:11px}
+  .co-shop .co-timing {font-size:11px}
 }
 .co-carton span {white-space:nowrap}
 .co-shop .co-pack.co-compact {margin:8px 0;padding:0 12px}

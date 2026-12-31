@@ -3,13 +3,14 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { ArrowLeft, ArrowRight, Check, ChevronRight, Plus, ShoppingCart } from 'lucide-react'
 import type { CheckoutIntent } from '../../lib/contracts/operations'
+import type { Product } from '../../lib/contracts/catalog'
 import { confirmCheckout, designIssue, putLine, reviewCart, sameBuyer, selectLine, selectionKey, shopFor,
   type Comparison, type Payment, type Shop } from '../../lib/commerce/checkout'
 import { emptyBasket, readBasket, saveBasket, storageMessage, type Basket } from '../../lib/commerce/cart-store'
 import { reviewFingerprint, type DraftClient } from '../../lib/commerce/draft'
 import type { UsageExercise, UsageStatement, UsageView } from '../../lib/commerce/usage'
 import { CartItem, Costs } from './cart'
-import { choices, number, planLabel, Quantity, type ForecastDraft } from './quantity'
+import { choices, number, planLabel, PriceTiming, Quantity, type ForecastDraft } from './quantity'
 import './checkout.css'
 
 type Step = 'product' | 'cart' | 'review' | 'done' | 'estimate'
@@ -24,6 +25,7 @@ function requestId() {
 
 type Props = {
   shop: Shop; choices?: readonly Shop[]; resume?: boolean
+  shape?: (product: Product) => ReactNode
   onReview?: (intent: CheckoutIntent) => void | Promise<void>
   draftClient?: DraftClient
   usageFor?: (shop: Shop) => UsageExercise | undefined
@@ -53,13 +55,14 @@ export function ReceiptCheck({ requestId, saving, resolve, notice }: {
 }
 
 const blankForecast: ForecastDraft = { usage: { text: '', period: 'day' }, period: 'day', months: 3 }
-function Session({ shop: root, choices: catalog, resume, onReview, draftClient, usageFor, onUsage }: Props & { choices: readonly Shop[] }) {
+function Session({ shop: root, choices: catalog, resume, onReview, draftClient, usageFor, onUsage, shape }: Props & { choices: readonly Shop[] }) {
   const [step, setStep] = useState<Step>('product')
   const [selected, setSelected] = useState<Shop>()
   const shop = selected ?? root
   const [basket, setBasket] = useState<Basket>(emptyBasket)
   const { lines: cart, payment } = basket
   const [restoring, setRestoring] = useState(!!resume)
+  const [restoredRevision, setRestoredRevision] = useState<number>()
   const [failure, setFailure] = useState('')
   const [saving, setSaving] = useState(false)
   const writing = useRef(false)
@@ -81,6 +84,7 @@ function Session({ shop: root, choices: catalog, resume, onReview, draftClient, 
     readBasket(root, catalog).then(value => {
       if (!active) return
       setBasket(value)
+      setRestoredRevision(value.revision)
       if (value.lines.length) setStep('cart')
       setRestoring(false)
     }).catch(error => { if (active) setFailure(storageMessage(error)) })
@@ -127,6 +131,7 @@ function Session({ shop: root, choices: catalog, resume, onReview, draftClient, 
   const current = step === 'product' ? 0 : step === 'cart' ? 1 : steps.length - 1
   const deliveryIssue = choice?.state === 'quote' && choice.changeDelivery ? choice.reason : ''
   const summary = reviewCart(root, cart, payment, catalog)
+  const restored = step === 'cart' && !saving && cart.length > 0 && basket.revision === restoredRevision
   const changed = step === 'review' && (summary.state !== 'summary' || summary.stamp !== reviewed)
   const alert = message && <p role="alert" className="co-warning">{message}</p>
 
@@ -277,7 +282,7 @@ function Session({ shop: root, choices: catalog, resume, onReview, draftClient, 
     </ol>
     {step === 'product' && issue && <p className="co-warning" role="status">
       見積のみ。標準品の価格を参考に数量をお選びください。</p>}
-    {step === 'product' && <Quantity shop={shop} catalog={catalog}
+    {step === 'product' && <Quantity shop={shop} catalog={catalog} shape={shape}
       switchShop={next => {
         chooseShop(next)
         setQuantity(null)
@@ -330,6 +335,7 @@ function Session({ shop: root, choices: catalog, resume, onReview, draftClient, 
       <div className="co-heading"><h1>{step === 'cart' ? 'カート' : '注文内容の確認'}</h1>
         {step === 'cart' && !!cart.length && <button type="button" className="co-link" onClick={() => pick()}>
           <Plus size={16} />商品・数量を追加</button>}</div>
+      {restored && <p className="hub-note co-restored" role="status">カートを復元しました。まだ注文していません。</p>}
       {summary.state === 'quote' ? <section className="hub-section co-end">
         <p role="alert">{summary.reason}</p>
         {cart.map((line,i) => <div className="co-row" key={i}>
@@ -351,7 +357,8 @@ function Session({ shop: root, choices: catalog, resume, onReview, draftClient, 
         </div>
         <aside className="hub-section">
           <Costs shop={root} summary={summary} select={step === 'cart' ? value => changeCart(cart, value) : undefined} />
-          {step === 'cart' && <p className="hub-note" role="status">{saving ? '保存中です…' :
+          <PriceTiming shops={summary.sources} />
+          {step === 'cart' && !restored && <p className="hub-note" role="status">{saving ? '保存中です…' :
             resume ? 'この端末にカートを保存しました。' : 'この画面では閉じるとカートが消えます。'}</p>}
           {alert}
           {changed && <p className="co-warning" role="alert">条件が変わりました。カートで再確認してください。</p>}

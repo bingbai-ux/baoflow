@@ -1,6 +1,74 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { PriceTiming, Quantity } from '../../src/components/commerce/quantity'
+import { selectLine, type Shop } from '../../src/lib/commerce/checkout'
+import { sampleShop } from '../fixtures/commerce'
+import { priceBook } from '../fixtures/standard-cup'
 import { withPreview } from './preview'
+
+test('a shape receives only the product and can defer to the existing cup', () => {
+  const unexpected = () => assert.fail('rendering the shape changed checkout state')
+  const props: Parameters<typeof Quantity>[0] = {
+    shop:sampleShop, catalog:[sampleShop], quantity:null, children:null,
+    switchShop:unexpected, select:unexpected, update:unexpected, change:unexpected,
+    draft:{usage:{text:'',period:'day'},period:'day',months:3},
+    comparison:{planId:null,payment:'transfer'}, hasOthers:false, deliveryField:{current:null}, deliveryIssue:'',
+  }
+  const draw = (shape?: typeof props.shape) => renderToStaticMarkup(createElement(Quantity,{...props,shape}))
+  const fallback = draw()
+  assert.match(fallback,/カップの形状イメージ/)
+  assert.match(fallback,/<figcaption>形状イメージ（2D）<\/figcaption>/)
+  assert.equal(draw(()=>null),fallback)
+  let calls = 0
+  const mock = draw((...args) => {
+    calls++
+    assert.deepEqual(args,[sampleShop.offer.product])
+    return createElement('svg',{role:'img','aria-label':'形状の見本'})
+  })
+  assert.equal(calls,1)
+  assert.match(mock,/形状の見本/)
+  assert.match(mock,/<figcaption>無地の形状見本<\/figcaption>/)
+  assert.doesNotMatch(mock,/カップの形状イメージ/)
+  assert.equal(mock.replace(/<figure>.*?<\/figure>/,''),fallback.replace(/<figure>.*?<\/figure>/,''))
+})
+
+test('price timing shows the same Japan year and exclusive deadline as checkout', () => {
+  const display = (...shops: Shop[]) => renderToStaticMarkup(createElement(PriceTiming,{ shops }))
+  const source = (expiresAt: string, nowMs: number): Shop => ({
+    ...sampleShop, nowMs, offer:{ ...sampleShop.offer, price:{ ...priceBook, expiresAt } },
+  })
+  const expires = '2027-12-31T15:00:00Z'
+  const boundary = Date.parse(expires)
+  const before = source(expires,boundary - 1)
+  assert.equal(selectLine(before,100,null).state,'line')
+  assert.match(display(before),/価格期限 2028\/01\/01 00:00:00（日本時間）/)
+  assert.match(display(before),/見本の判定日時 2027\/12\/31 23:59:59\.999（固定）/)
+  for (const equivalent of ['2028-01-01T00:00:00+09:00','2027-12-31T09:30:00-05:30',
+    '2028-01-01T05:00:00+14:00','2027-12-31T01:00:00-14:00']) {
+    const other = source(equivalent,before.nowMs)
+    assert.equal(display(other,before),display(before),equivalent)
+    assert.equal(selectLine(other,100,null).state,'line')
+  }
+  for (const offset of [0,1]) {
+    const expired = source(expires,boundary + offset)
+    assert.equal(selectLine(expired,100,null).state,'quote')
+    assert.match(display(expired),/価格期限切れ 2028\/01\/01 00:00:00/)
+  }
+  const later = source('2028-01-15T09:00:00+09:00',before.nowMs)
+  assert.match(display(later,before),/最短の価格期限 2028\/01\/01 00:00:00/)
+  const ambiguous = source('2028-01-01T00:00:00',before.nowMs)
+  assert.equal(selectLine(ambiguous,100,null).state,'quote')
+  for (const invalid of ['2028-01-01T00:00:00','2027-02-31T00:00:00Z','2027-12-31T24:00:00Z',
+    '2028-01-01T00:00:00-14:01','2028-01-01T00:00:00+23:59','2028-01-01T00:00:00+09:60']) {
+    const corrupt = source(invalid,sampleShop.nowMs)
+    for (const result of [display(corrupt),display(sampleShop,corrupt)]) {
+      assert.match(result,/価格期限を確認してください/,invalid)
+      assert.doesNotMatch(result,/\d{4}\/|期限切れ|判定日時/,invalid)
+    }
+  }
+})
 
 for (const width of [360,1280]) test(`quantity → receiving → review by keyboard, ${width}px`, async () => {
   await withPreview('commerce',width,async (page,snap) => {
@@ -196,6 +264,10 @@ for (const width of [360,1280]) test(`compare all costs and carry terms to cart 
 
 for (const width of [320,390,1280]) test(`selected tier keeps the payment and handover separate from usage, ${width}px`, async () => {
   await withPreview('commerce',width,async (page,snap) => {
+    const caption = page.locator('.co-product figcaption')
+    assert.equal(await caption.innerText(),'形状イメージ（2D）')
+    assert.ok(await caption.evaluate(e => e.scrollWidth <= e.clientWidth + 1 &&
+      e.clientHeight <= 2 * parseFloat(getComputedStyle(e).fontSize)))
     const click = (name: string) => page.getByRole('button',{name,exact:true}).click()
     const select = (name: string,value: string) => page.getByRole('combobox',{name,exact:true}).selectOption(value)
     const usage = page.getByRole('textbox',{name:/全拠点の使用量/})

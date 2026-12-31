@@ -1,8 +1,10 @@
 'use client'
 
-import { useEffect, useId, useState, type ReactNode, type RefObject } from 'react'
+import React, { useEffect, useId, useState, type ReactNode, type RefObject } from 'react'
+import type { Product } from '../../lib/contracts/catalog'
 import { ArrowLeft, Check, ChevronDown } from 'lucide-react'
 import { comparePeriod, compareTier, priceRows, type CartLine, type Comparison, type Payment, type Shop } from '../../lib/commerce/checkout'
+import { validDeadline } from '../../lib/commerce/period'
 import { cartonTotals, coverage, displayRate, usageRate, type Jpy, type Period, type StoragePlan, type Usage } from '../../lib/commerce/forecast'
 import { validQuantity } from '../../lib/process/offer-format'
 
@@ -87,9 +89,34 @@ function TierCosts({ shop, quantity, comparison, brief }: {
 
 export type ForecastDraft = { usage: Usage; period: Period; months: number }
 
-export function Quantity({ shop, catalog, switchShop, quantity, select, draft, update, estimate, children, comparison, change,
+const japan = new Intl.DateTimeFormat('ja-JP', {
+  timeZone: 'Asia/Tokyo', year: 'numeric', month: '2-digit', day: '2-digit',
+  hourCycle: 'h23', hour: '2-digit', minute: '2-digit', second: '2-digit',
+})
+function timestamp(ms: number) {
+  const fraction = new Date(ms).getUTCMilliseconds()
+  return japan.format(ms) + (fraction ? '.' + String(fraction).padStart(3,'0') : '')
+}
+
+// The cart must be reviewed before the first of its product prices expires.
+export function PriceTiming({ shops }: { shops: readonly Shop[] }) {
+  const now = shops[0]?.nowMs
+  const limits = shops.map(({ offer }) => {
+    const value = offer.price?.expiresAt
+    return value && validDeadline(value) ? Date.parse(value) : NaN
+  })
+  const expiry = Math.min(...limits)
+  if (!Number.isFinite(new Date(now).getTime()) || !Number.isFinite(expiry))
+    return <span className="hub-note">価格期限を確認してください。</span>
+  const label = expiry <= now ? '価格期限切れ' : limits.some(t => t !== expiry) ? '最短の価格期限' : '価格期限'
+  return <span className="hub-note co-timing">{label} {timestamp(expiry)}（日本時間）<br />
+    見本の判定日時 {timestamp(now)}（固定）</span>
+}
+
+export function Quantity({ shop, catalog, shape, switchShop, quantity, select, draft, update, estimate, children, comparison, change,
   deliveryField, deliveryIssue, hasOthers, current, previous }: {
   shop: Shop; catalog: readonly Shop[]; switchShop: (s: Shop) => void
+  shape?: (product: Product) => ReactNode
   quantity: number | null; select: (value: number | null) => void
   estimate?: { agreed: boolean; change: (agreed: boolean) => void; notice: string }
   draft: ForecastDraft; update: (input: ForecastDraft) => void; children: ReactNode
@@ -97,14 +124,10 @@ export function Quantity({ shop, catalog, switchShop, quantity, select, draft, u
   current?: CartLine; previous?: CartLine
   deliveryField: RefObject<HTMLSelectElement | null>; deliveryIssue: string
 }) {
-  const { product, packing, price } = shop.offer
+  const { product, packing } = shop.offer
+  const model = shape?.(product)
   const box = cartonTotals(product, packing, 1)
   const selectedTotals = quantity && cartonTotals(product, packing, quantity)
-  const expiry = price && Date.parse(price.expiresAt)
-  const expires = expiry && Number.isFinite(expiry) && price && /(?:Z|[+-]\d\d:\d\d)$/.test(price.expiresAt)
-    ? new Date(expiry).toLocaleString('ja-JP', {
-      month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Tokyo',
-    }) : null
   const fields = product.specification.fields
   const rows = priceRows(shop)
   const { usage, period, months } = draft
@@ -144,7 +167,9 @@ export function Quantity({ shop, catalog, switchShop, quantity, select, draft, u
   const useNotice = useId()
   return <div className="co-grid">
     <section className="hub-section co-product">
-      <figure><Cup /><figcaption>形状イメージ</figcaption></figure>
+      <figure>{model ?? <Cup />}
+        <figcaption>{model == null ? '形状イメージ（2D）' : '無地の形状見本'}</figcaption>
+      </figure>
       <div>
         <h1>{product.name}</h1>
         <p className="hub-note">口径 {fields.rim} mm · 高さ {fields.height} mm</p>
@@ -178,7 +203,7 @@ export function Quantity({ shop, catalog, switchShop, quantity, select, draft, u
     </section>
     <section className="hub-section co-pick" data-compare={expanded}>
       <div className="co-row"><h2>数量を選ぶ</h2>
-        {expires && expiry != null && <span className="hub-note">{expiry <= shop.nowMs ? '価格期限切れ' : '価格期限'} {expires}（日本時間）</span>}
+        <PriceTiming shops={[shop]} />
       </div>
       <div className="co-usage">
         <label htmlFor={quantityId}>全拠点の使用量 <small>任意</small></label>
