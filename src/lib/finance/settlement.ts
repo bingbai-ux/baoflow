@@ -1,0 +1,107 @@
+import { createHash } from 'node:crypto'
+import { requireAgreement, type ApprovedOrder, type OrderRef } from '../contracts/operations'
+import type { OperationsPort, StaffScope } from '../contracts/work'
+import { admin, amount, check, id } from './check'
+import { accountingReview, type Mapping, type MoneyForward, type Source, type Synchronization } from './accounting'
+import { authorizeTransfer, reconcileTransfer, reviewTransfer, type Approval, type PayoutAdapter,
+  type PayoutReceipt, type PriorAttempt, type TransferDraft, type TransferFact, type TransferIntent,
+  type TreasuryPolicy } from './treasury'
+
+// The caller supplies an opaque request ID, never a price, a bank account, an
+// approval or a role. These reads belong to the trusted, synthetic adapter.
+// One supplier invoice for one BAO deal, possibly with several purchase orders.
+export interface SettlementReader extends Pick<OperationsPort, 'agreement' | 'payable' | 'transfer'> {
+  documents(actor: StaffScope, requestId: string): Promise<{
+    draft: TransferDraft; ref: OrderRef; bytes: Uint8Array; prior: readonly PriorAttempt[]
+  } | null>
+  policy(actor: StaffScope, companyId: string, supplierId: string): Promise<TreasuryPolicy | null>
+}
+
+export type SettlementRecord = Readonly<{
+  intent: TransferIntent; order: ApprovedOrder; bill: TransferDraft['bill']; quote: TransferDraft['quote']
+  policyRevision: number; approvals: readonly Approval[]; operatorId: string
+}>
+
+async function inspect(actor: StaffScope, requestId: string, reader: SettlementReader) {
+  admin(actor)
+  check(id(requestId),'模擬受付番号を確認してください')
+  const file=await reader.documents(actor,requestId)
+  check(file && file.draft.requestId===requestId,'請求原本と対象の案件を読み直してください')
+  const {draft,ref,bytes,prior}=structuredClone(file)
+  const {bill}=draft
+  check(bytes instanceof Uint8Array && bytes.length>0 &&
+    createHash('sha256').update(bytes).digest('hex')===bill.digest,'請求原本が一致しません')
+  const order=requireAgreement(await reader.agreement(actor,ref),ref,'synthetic')
+  check(!await reader.transfer(actor,requestId),'既存の支払受付を照合してください')
+  const payables=await Promise.all(draft.payables.map(async row=>{
+    const {payableId,revision}=row.payable
+    const live=await reader.payable(actor,payableId,revision)
+    check(live && live.payableId===payableId && live.revision===revision && live.dealId===order.dealId,
+      '案件、発注、債務の最新版を確認してください')
+    return {...row,payable:live}
+  }))
+  const policy=await reader.policy(actor,bill.companyId,bill.supplierId)
+  check(policy,'この法人と仕入先の承認規則を確認してください')
+  const current={...draft,payables}
+  const review=reviewTransfer(actor,current,policy)
+  const i=order.invoice,t=i.payment_conditions
+  // Never sign off on a customer's new contract with a prior approval.
+  const binding=JSON.stringify([review.reviewKey,order.clientId,order.dealId,order.agreementId,order.seq,
+    order.offerId,order.round,i.subtotal_jpy,i.tax_rate,i.tax_jpy,i.total_jpy,
+    t.mode,t.balance_due,t.upfront_jpy,t.shipment_required_jpy])
+  return {current,order,policy,review,binding,bytes,prior}
+}
+
+export async function reviewSettlement(actor: StaffScope, requestId: string, reader: SettlementReader) {
+  const {review,binding}=await inspect(actor,requestId,reader)
+  return {...review,reviewKey:binding}
+}
+
+// No payout API. Reserve the entire immutable bundle in a single transaction
+// before observing the result. A lost reply permits read-back only.
+export interface ExerciseStore {
+  reserve(record: SettlementRecord, original: Uint8Array): Promise<'new' | 'existing'>
+}
+export async function reserveSettlement(actor: StaffScope, requestId: string, reader: SettlementReader & {
+  approvals(actor: StaffScope, requestId: string): Promise<readonly Approval[]>
+}, store: ExerciseStore) {
+  admin(actor)
+  check(id(requestId),'受付番号を確認してください')
+  const approvals=[...structuredClone(await reader.approvals(actor,requestId))]
+    .sort((a,b)=>a.approvalId<b.approvalId?-1:a.approvalId>b.approvalId?1:0)
+  const {current,order,policy,review,binding,bytes,prior}=await inspect(actor,requestId,reader)
+  const checked=approvals.map(a=>{
+    check(a.reviewKey===binding,'承認対象の契約または支払条件が変わりました。再承認してください')
+    return {...a,reviewKey:review.reviewKey}
+  })
+  const intent=authorizeTransfer(actor,current,policy,checked,prior)
+  const state=await store.reserve({intent,order,bill:current.bill,quote:current.quote,
+    policyRevision:policy.revision,approvals,operatorId:actor.actorId},bytes)
+  return {state,requestId,next:'reconcile' as const}
+}
+
+type Evidence = Readonly<{
+  route: PayoutAdapter; notices: readonly TransferFact[]; receipt: PayoutReceipt | null
+}>
+
+// Read the archived decision, never a newer supplier invoice. No monthly
+// allocation is added to actual bank fees, no made-up carrying value for FX.
+export function reviewSettlementResult(actor: StaffScope, record: SettlementRecord, evidence: Evidence,
+  accounting: {mapping: Mapping; carryingJpy: number; mf: MoneyForward; prior: readonly Synchronization[]}) {
+  admin(actor)
+  const {intent,order,bill,quote}=record
+  requireAgreement(order,order,'synthetic')
+  const {route,notices,receipt}=evidence
+  const state=reconcileTransfer(intent,route,notices,receipt)
+  if(state!=='reconciled') return {state} as const
+  check(receipt,'出金明細と受取証跡を確認してください')
+  const {mapping,carryingJpy,mf,prior}=accounting
+  check(amount(carryingJpy,1),'請求時の円換算額を確認してください')
+  const row:Source={
+    companyId:intent.companyId,kind:'supplier-settlement',sourceId:intent.requestId,revision:1,
+    partyId:intent.supplierId,dealId:order.dealId,originalId:bill.originalId,postedOn:receipt.receivedOn,
+    bankReference:receipt.statementId,amount:intent.destination,carryingJpy,settledJpy:quote.principalJpy,
+    feeJpy:intent.debitJpy-quote.principalJpy,state:'reconciled',action:'propose',replaces:null,
+  }
+  return {state,receipt,journal:accountingReview(actor,row,mapping,mf,prior)} as const
+}

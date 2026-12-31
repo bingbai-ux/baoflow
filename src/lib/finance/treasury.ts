@@ -178,13 +178,14 @@ export function mockPayout(kind: RouteQuote['kind'], fact: TransferFact | null):
 }
 
 export function reconcileTransfer(intent: TransferIntent, adapter: PayoutAdapter,
-  notices: readonly TransferFact[], proof: PayoutReceipt | null) {
+  notices: readonly TransferFact[], proof: PayoutReceipt | null):
+  'review'|'accepted'|'pending'|'awaiting-receipt'|'reconciled' {
   const current=adapter.current(intent.requestId)
   const aligned=(f: TransferFact)=>f.verified===true && amount(f.revision,1) &&
     f.companyId===intent.companyId && f.routeId===intent.routeId && f.requestId===intent.requestId &&
     f.accountId===intent.accountId && f.returnedMinor===0 && matches(f.amount,intent.destination) && id(f.reference)
   if(!current || !aligned(current) || adapter.kind!==intent.kind ||
-    !['accepted','pending','settled'].includes(current.state)) return 'review'
+    (current.state!=='accepted' && current.state!=='pending' && current.state!=='settled')) return 'review'
   const seen=new Map<number,string>()
   for(const fact of notices) {
     if(!aligned(fact) || fact.reference!==current.reference || fact.revision>current.revision ||
