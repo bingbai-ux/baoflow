@@ -23,7 +23,15 @@ export async function previewHtml(name: Preview) {
     import Growth from './tests/previews/growth'
     import {prepareSites} from './tests/previews/hq-orders.mjs'
     import {Enterprise} from './tests/previews/hq-enterprise'
-    const screens={Product,Commerce,Finance,Growth,Sites:()=> <Enterprise prepare={prepareSites}/>}` : 'const screens={}'
+    import {sampleUsageDirectory} from './tests/fixtures/commerce-usage'
+    import {sampleShop} from './tests/fixtures/commerce'
+    function makeUsage(){
+      const usageFor=sampleUsageDirectory()
+      const book=usageFor(sampleShop)
+      if(!book)throw Error('対象の使用量を照合できません')
+      return {usageFor,readUsage:()=>book.read().current}
+    }
+    const screens={Product,Commerce,Finance,Growth,makeUsage,Sites:()=> <Enterprise prepare={prepareSites}/>}` : 'const screens={}'
   const start = `import {createRoot} from 'react-dom/client'
     import View from './tests/previews/${name}'
     ${screens}

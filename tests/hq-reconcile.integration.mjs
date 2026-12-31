@@ -1,0 +1,158 @@
+// Read only the synthetic case written by the authenticated browser journey.
+// All values are held in memory. Do not log SQL, identifiers, notes or credentials.
+import {realpathSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {spawnSync} from 'node:child_process'
+import {checkedTarget} from '../scripts/local-supabase-target.cjs'
+import {checkDocker,docker,testEnv} from '../scripts/local-supabase-stack.mjs'
+import {requireAgreement} from '../src/lib/contracts/operations.ts'
+import {tierFromOption} from '../src/lib/contracts/catalog.ts'
+import {linkedCupOffer} from '../src/lib/product/factory-reply.ts'
+import {sampleD1} from '../src/lib/product/catalog.ts'
+import {proofState} from '../src/lib/process/artwork.ts'
+import {selectLine} from '../src/lib/commerce/checkout.ts'
+import {mockSources,reconcileCollections} from '../src/lib/finance/collections.ts'
+import {projectOutcome} from '../src/lib/growth/outcome.ts'
+import {order100,carton,paperCup,priceBook} from './fixtures/standard-cup.ts'
+
+function requireFact(condition,step) {
+  if(!condition)throw Error('HQ reconcile: '+step)
+}
+function read() {
+  const env=process.env, project=env.BAO_TEST_PROJECT
+  requireFact(process.argv.length===2&&env.BAO_TEST_STACK==='isolated'&&testEnv.DOCKER_CONTEXT==='colima-bao-phase1'&&
+    /^bao-check-[a-f0-9]{12}$/.test(project)&&env.BAO_TEST_BUILT==='1'&&env.BAO_TEST_REVIEW==='fixture'&&
+    checkedTarget(env).url==='http://127.0.0.1:56081'&&env.NEXT_PUBLIC_APP_URL==='http://127.0.0.1:3200',
+    'dedicated isolated browser fixture required')
+  checkDocker()
+  const container='supabase_db_'+project
+  const owner=realpathSync(docker('inspect','--format','{{index .Config.Labels "com.supabase.cli.workdir"}}',container))
+  requireFact(owner.startsWith(realpathSync(tmpdir())+'/bao-sandbox-')&&
+    docker('network','inspect',project,'--format','{{ index .Labels "bao.synthetic" }}')===project,
+    'disposable resource ownership')
+  const child=spawnSync('docker',['--context',testEnv.DOCKER_CONTEXT,'exec','-i',container,
+    'psql','-XqAt','-v','ON_ERROR_STOP=1','-U','postgres','-d','postgres'],{
+    env:testEnv,encoding:'utf8',timeout:15000,stdio:['pipe','pipe','pipe'],
+    input:`
+      begin transaction isolation level repeatable read read only;
+      set local statement_timeout='5s';
+      do $$
+      declare employee uuid;
+      begin
+        select l.owner_id into strict employee from public.sales_leads l
+          join public.sales_lead_deals x on x.lead_id=l.id
+          join public.deals d on d.id=x.deal_id and d.client_id=l.client_id
+          join public.profiles p on p.id=l.owner_id and p.role::text='sales'
+          where d.deal_name='コーヒースタンド 紙カップ';
+        perform set_config('request.jwt.claims',jsonb_build_object('sub',employee,'role','authenticated')::text,true);
+      end $$;
+      set local role authenticated;
+      select jsonb_build_object(
+        'clientId',d.client_id,'dealId',d.id,'contactId',d.contact_id,'leadId',l.id,'version',l.version,
+        'agreementId',a.id,'seq',a.seq,'status',a.status,'wonOn',(a.agreed_at at time zone 'Asia/Tokyo')::date,
+        'offerId',o.id,'round',o.round,'created',a.created_at,'expires',a.expires_at,
+        'link',jsonb_build_object('lead_id',c.lead_id,'client_id',l.client_id,'deal_id',c.deal_id,
+          'agreement_id',a.id,'seq',a.seq,'agreed',c.agreed,'archived',c.archived,'mismatched',c.mismatched,
+          'missing_evidence',c.missing_evidence,'term_revision',c.term_revision,'referral_check',c.referral_check),
+        'invoice',jsonb_build_object('subtotal_jpy',a.snapshot->'subtotal_jpy','tax_rate',a.snapshot->'tax_rate',
+          'tax_jpy',a.snapshot->'tax_jpy','total_jpy',a.snapshot->'total_jpy',
+          'payment_conditions',a.snapshot->'payment_conditions'),
+        'packet',jsonb_build_array(i.snapshot->>'subtotal',i.snapshot->>'tax',i.snapshot->>'total'),
+        'buyer', (select u.id from public.profiles u where u.client_id=d.client_id and u.role::text='client'),
+        'receipts',(select jsonb_agg(jsonb_build_object('report',r.id,'receipt',b.id,
+          'reported',r.amount_jpy,'amount',b.amount_jpy,'role',s.role,'reviewer',s.id,
+          'opened',r.created_at,'captured',b.created_at) order by b.created_at,b.id)
+          from public.client_payment_reports r join public.client_payment_receipts b
+            on b.report_id=r.id and b.packet_id=i.id and r.packet_id=b.packet_id
+          join public.profiles s on s.id=b.confirmed_by where r.status='confirmed'),
+        'factoryId',f.factory_id,'orderId',f.id,'units',f.snapshot->'pcs_per_carton',
+        'productId',v.product_id,'variantId',v.id,'specification',v.specification,
+        'proofs',public.phase1_proofs(d.id,f.id),
+        'quote',jsonb_build_object('id',q.id,'deal_id',q.deal_id,'variant_id',q.variant_id,'factory_id',q.factory_id,
+          'status',q.status,'quantity',q.quantity,'quantity_unit',q.quantity_unit,'moq',q.moq,
+          'spec_revision',q.spec_revision,'price_revision',q.price_revision,'selling_price_jpy',q.selling_price_jpy,
+          'total_billing_jpy',q.total_billing_jpy,'total_billing_tax_jpy',q.total_billing_tax_jpy,
+          'factory_response',jsonb_build_object('line',q.factory_response->'line')))
+      from public.sales_lead_cases c
+      join public.sales_leads l on l.id=c.lead_id
+      join public.deals d on d.id=c.deal_id and d.client_id=l.client_id
+      join public.order_agreements a on a.deal_id=d.id and a.status='agreed'
+      join public.price_offers o on o.deal_id=d.id and o.status='approved'
+      join public.client_document_packets i on i.deal_id=d.id and i.client_id=d.client_id and i.status='active'
+        and i.document_type='invoice' and i.snapshot->>'agreement_id'=a.id::text
+        and i.snapshot->>'revision'=a.snapshot->>'revision'
+      join public.factory_purchase_orders f on f.deal_id=d.id and f.status='ordered'
+        and f.snapshot->>'agreement_revision'=a.snapshot->>'revision'
+      join public.deal_quotes q on q.id=f.source_quote_id and q.deal_id=d.id
+        and q.id::text=a.snapshot#>>'{lines,0,quote_id}' and o.choices?q.id::text
+      join public.deal_product_variants v on v.id=q.variant_id and v.spec_revision=q.spec_revision
+      where d.deal_name='コーヒースタンド 紙カップ';
+      rollback;`,
+  })
+  const failure=child.stderr?.match(/(?:ERROR|FATAL):\s*(?:column|relation|function|permission denied for|query returned|role)[^\n]{0,85}/)?.[0]
+  requireFact(child.status===0,'read-only case lookup'+(failure?' / '+failure:''))
+  const rows=child.stdout.trim().split('\n').filter(Boolean)
+  requireFact(rows.length===1,'exactly one linked lead / order / receipt packet / purchase')
+  return JSON.parse(rows[0])
+}
+
+async function reconcile() {
+  const row=read()
+  const {clientId,dealId,agreementId,seq,offerId,round,status,invoice,quote:q,receipts,leadId,contactId,version}=row
+  const ref={clientId,dealId,agreementId,seq}
+  const order=requireAgreement({...ref,offerId,round,status,invoice,currency:'JPY',source:'synthetic'},ref,'synthetic')
+  requireFact(['subtotal_jpy','tax_jpy','tax_rate','total_jpy'].every(k=>invoice[k]===order100.invoice[k])&&
+    row.packet.map(Number).join(',')==='2533,254,2787'&&invoice.payment_conditions.upfront_jpy==='1394','agreed and portal invoice')
+  requireFact(receipts?.length===2&&receipts[0].amount===1394&&receipts[1].amount===1393&&
+    receipts.every(r=>r.reported===r.amount&&r.role==='sales'),'two sales-confirmed payments')
+  const requests=receipts.map(r=>({order,requestId:r.report,method:'bank',expectedJpy:r.reported,
+    openedMs:Date.parse(r.opened),expiresMs:Date.parse(row.expires)}))
+  const evidence=receipts.map(r=>({statementId:r.receipt,reportId:r.report,reviewer:{actorId:r.reviewer,role:r.role},
+    fact:{...ref,method:'bank',requestId:r.report,providerId:r.receipt,version:1,capturedMs:Date.parse(r.captured),
+      currency:'JPY',paidJpy:r.amount,refundJpy:0,disputedJpy:0,merchantFeeJpy:0,bankNetJpy:r.amount}}))
+  const review=reconcileCollections(order,requests,mockSources([],[],evidence))
+  requireFact(!review.funded&&!review.ship&&!review.manufacture&&review.holds.includes('unverified')&&review.creditedJpy===0,
+    'the new finance exercise cannot substitute a sales check for its own review')
+  const lead={clientId,leadId,contactId,version}
+  const outcome=projectOutcome(lead,{lead,order,ref,link:row.link,wonOn:row.wonOn,first:false,
+    state:'open',bookedJpy:null,costJpy:null,returnedNetJpy:0,freightNetJpy:0,allocations:[]})
+  requireFact(outcome.orderedGrossJpy===2787&&outcome.referralStatus==='unresolved'&&
+    outcome.bookedJpy===null&&outcome.grossProfitJpy===null,'CRM agreement and unresolved attribution')
+  const [proof]=row.proofs
+  requireFact(row.proofs.length===1&&proof.role==='staff'&&proof.dealId===dealId&&proof.orderId===row.orderId&&
+    proof.variantId===row.variantId&&proof.revision===q.spec_revision&&proof.history.length===2&&
+    proofState(proof).complete&&proof.diagram?.id,'latest proof and both decisions')
+  const buyer={role:'client',actorId:row.buyer,clientId}
+  // Link only the independently verified product attributes to the synthetic
+  // reference carton. The factory answer does not define the customer carton.
+  requireFact(Object.keys(paperCup.specification.fields).every(k=>
+    row.specification.fields[k]===paperCup.specification.fields[k])&&row.specification.drawing.version==='D1','cup reference')
+  const specRevision=q.spec_revision, priceRevision=q.price_revision
+  const product={...paperCup,specRevision,specification:row.specification,catalogId:row.productId}
+  const material={...sampleD1.material,specRevision}
+  const packing={...carton,specRevision}
+  const tier=tierFromOption({spec_revision:specRevision,price_revision:priceRevision,quote_id:q.id,
+    quantity:q.quantity,quantity_unit:q.quantity_unit,unit_jpy:q.selling_price_jpy,net_jpy:q.total_billing_jpy,tax_jpy:q.total_billing_tax_jpy})
+  requireFact(tier.netJpy===invoice.subtotal_jpy&&tier.grossJpy===invoice.total_jpy&&tier.quantity===100,'approved offer tier')
+  const source={buyer,product,material,supply:{factoryId:row.factoryId,packingRevision:packing.packingRevision},
+    cartons:[{factoryId:row.factoryId,materialRevision:material.revision,packing}],
+    price:{...priceBook,clientId,specRevision,priceRevision,tiers:[tier],expiresAt:row.expires}}
+  const selected={dealId,clientId,productId:row.productId,variantId:row.variantId,quantity:100,minimumUnits:100,
+    quoteId:q.id,packingRevision:packing.packingRevision,factoryId:row.factoryId}
+  const time=Date.parse(row.created)
+  const linked=await linkedCupOffer(source,buyer,selected,q,time)
+  requireFact(row.units===20&&q.factory_response.line.pcs_per_carton===20&&packing.unitsPerCarton===100&&
+    linked?.state==='quote'&&linked.reason.includes('入数')&&!linked.offer.price&&!linked.offer.packing,
+    '20-unit supplier carton cannot use a 100-unit customer carton')
+  const choice=selectLine({scope:buyer,offer:linked.offer,nowMs:time},100,null)
+  requireFact(choice.state==='quote','do not create a repeat order')
+  console.log('PASS HQ authenticated fixture / 1 order, invoice 2533 + 254, 1394 + 1393 confirmed by sales, 2 proofs.')
+  console.log('HOLD supplier packing 20 vs 100, finance reviewer, accounting and referral evidence. No manufactured approvals.')
+}
+
+try { await reconcile() }
+catch(e) {
+  const safe=e?.message?.startsWith('HQ reconcile:')? e.message:'HQ reconcile failed at '+(e.stack?.match(/hq-reconcile.integration.mjs:(\d+)/)?.[1]??'adapter')
+  console.error(safe)
+  process.exitCode=1
+}

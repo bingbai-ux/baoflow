@@ -5,10 +5,14 @@ import { buyer } from '../fixtures/standard-cup'
 
 type Selection = { design: DesignRef | null; ink: string; edition: number | null
   position?: Readonly<{widthMm:number;heightMm:number;downMm:number}> }
-type Screens = {
+// The owner of the declaration supplies both the notification and an
+// independent read. The aggregate screen neither mints nor saves either.
+type Screens<Usage,Directory> = {
+  makeUsage:()=>{usageFor:Directory;readUsage:()=>Usage|null}
   Product: ComponentType<{onContinue: (design: DesignRef|null, info: Omit<Selection,'design'>) => void}>
-  Commerce: ComponentType<{design?:DesignRef|null; onReview?:(intent:CheckoutIntent)=>void}>
-  Finance: ComponentType
+  Commerce: ComponentType<{design?:DesignRef|null; onReview?:(intent:CheckoutIntent)=>void
+    usageFor?:Directory;onUsage?:(value:Usage|null)=>void}>
+  Finance: ComponentType<{usage?:Usage|null;readUsage?:()=>Usage|null}>
   Growth: ComponentType
   Sites: ComponentType
 }
@@ -42,7 +46,9 @@ const style = `
 
 // Local rehearsal only. Changing scenarios is never a promotion of artwork,
 // confirmation of an agreement, or evidence of payment.
-export default function Handoff({Product, Commerce, Finance, Growth, Sites}:Screens) {
+export default function Handoff<Usage,Directory>({Product, Commerce, Finance, Growth, Sites,makeUsage}:Screens<Usage,Directory>) {
+  const [{usageFor,readUsage}]=useState(makeUsage)
+  const [usage,setUsage]=useState<Usage|null>(null)
   const [page,setPage]=useState<Page>('product')
   const [selection,setSelection]=useState<Selection>()
   const [opened,setOpened]=useState<Set<Page>>(()=>new Set(['product']))
@@ -89,11 +95,11 @@ export default function Handoff({Product, Commerce, Finance, Growth, Sites}:Scre
       </>}
       {opened.has('commerce') && <div hidden={page!=='commerce'}>
         <div className="exercise-title"><b>審査済みの見本 D1</b>　選択した画像は使いません。</div>
-        <Commerce onReview={checkIntent}/>
+        <Commerce onReview={checkIntent} usageFor={usageFor} onUsage={setUsage}/>
       </div>}
       {opened.has('finance') && <div hidden={page!=='finance'}>
         <div className="exercise-title"><b>承認済みの別注文 · 100個</b>　カートとは連動しません。</div>
-        <Finance/>
+        <Finance usage={usage} readUsage={readUsage}/>
       </div>}
       {opened.has('growth') && <div hidden={page!=='growth'}><Growth/></div>}
       {opened.has('sites') && <div hidden={page!=='sites'}><Sites/></div>}
