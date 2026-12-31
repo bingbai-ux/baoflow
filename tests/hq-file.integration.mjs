@@ -207,3 +207,93 @@ test('offline handoff keeps unresolved payment evidence when switching views',as
     await close()
   }
 })
+
+// The operational examples share a tab, not an approval or a payment.
+// Navigation must not rewind a reply, clear a hold or restart a stopped lead.
+test('case, sales and finance retain the current decision when the reviewer switches screens',async t=>{
+  const open=await offlineReview(t,{allowGenerated:true})
+  for(const width of [320,1280]){
+    const {page,url,phone,loadFile,close}=await open(width)
+    const button=name=>page.getByRole('button',{name,exact:true})
+    const press=async name=>phone?button(name).tap():button(name).press('Enter')
+    const visit=async name=>{await press('画面一覧');await press(name)}
+    const cases=page.locator('.hq-case-body:visible')
+    const growth=page.locator('.proposal-focus:visible')
+    const decision=page.locator('.fo-decision:visible')
+    const check=async(panel,owner,action,reason,enabled=true)=>{
+      await button(action).waitFor()
+      assert.equal(await page.locator('.hq-case-body:visible,.proposal-focus:visible,.fo-decision:visible').count(),1)
+      assert.equal(await panel.locator('button:is(.ux-primary,.work-primary):visible').count(),1)
+      assert.equal(await panel.getByRole('button',{name:action,exact:true}).isEnabled(),enabled)
+      const text=await panel.innerText()
+      assert.match(text,owner)
+      assert.match(text,reason)
+      assert.ok(await page.evaluate(()=>!navigator.onLine && document.documentElement.scrollWidth<=innerWidth+1))
+      assert.equal(page.url(),url)
+    }
+    const revised=async()=>{
+      await check(cases,/営業担当/,'回答の変更点を見る',/第2版でも入数が違います[\s\S]*顧客への確認/)
+      assert.equal(await page.getByRole('combobox',{name:'表示例'}).inputValue(),'revised')
+    }
+    const held=()=>check(decision,/経理/,'最新の記録で再照合',/1円の差[\s\S]*再請求せず/)
+    await loadFile(page)
+    await visit('案件進行')
+    await check(cases,/営業担当/,'再確認の内容を見る',/箱の入数が違います/)
+    await press('再確認の内容を見る')
+    await press('回答待ちを試す')
+    await check(cases,/工場/,'再回答の例を見る',/工場の再回答待ち/)
+    await press('再回答の例を見る')
+    await revised()
+
+    await visit('営業')
+    await page.getByText('営業案内の同意あり',{exact:true}).first().waitFor()
+    await check(growth,/営業担当/,'下書きを作成',/送信しません/)
+    await press('下書きを作成')
+    await check(growth,/営業担当/,'審査担当の画面へ',/未送信/)
+    await press('審査担当の画面へ')
+    await check(growth,/審査担当/,'確認結果を営業に戻す',/理由を記入して保留/,false)
+    await press('連絡を停止')
+
+    await page.clock.install({time:new Date('2027-01-05T00:00:00Z')})
+    await page.clock.pauseAt(new Date('2027-01-05T00:01:00Z'))
+    await visit('経営')
+    await check(decision,/経理/,'銀行明細と照合',/着金が未確認/)
+    await press('銀行明細と照合')
+    await check(decision,/経理/,'照合中…',/照合しています/,false)
+    await visit('営業')
+    const onPanel=()=>page.locator('.exercise-panel').evaluate(el=>el===document.activeElement)
+    assert.ok(await onPanel())
+    await page.clock.runFor(600)
+    assert.ok(await onPanel())
+    assert.equal(await page.getByRole('alert').count(),0)
+    await growth.getByRole('heading',{name:'連絡を停止しました'}).waitFor()
+    assert.match(await growth.innerText(),/下書きも利用できません/)
+    assert.equal(await growth.locator('.ux-primary,article').count(),0)
+
+    await visit('案件進行')
+    await revised()
+    await visit('経営')
+    await held()
+    const example=page.getByRole('combobox',{name:'表示例'})
+    assert.equal(await example.inputValue(),'mismatch')
+    assert.deepEqual(await page.getByRole('region',{name:'入金と売上'}).locator('.fo-compare dd').allTextContents(),
+      ['1,352円','1,351円','照合保留'])
+    await press('最新の記録で再照合')
+    // Moving the keyboard to another visible control is an intentional choice.
+    await button('画面一覧').focus()
+    await page.clock.runFor(600)
+    assert.ok(await button('画面一覧').evaluate(el=>el===document.activeElement))
+    await check(decision,/経理/,'納品後の入金を照合',/前受金が一致しました/)
+    await example.selectOption('error')
+    await check(decision,/経理/,'明細を読み直す',/明細を読み取れません/)
+    await visit('案件進行')
+    await revised()
+    await visit('経営')
+    await check(decision,/経理/,'明細を読み直す',/明細を読み取れません/)
+    assert.equal(await example.inputValue(),'error')
+    await press('明細を読み直す')
+    await page.clock.runFor(600)
+    await check(decision,/経理/,'銀行明細と照合',/着金が未確認/)
+    await close()
+  }
+})

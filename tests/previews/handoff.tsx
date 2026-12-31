@@ -78,8 +78,9 @@ export default function Handoff<Usage,Directory>({Product, Materials, Commerce, 
         <Finance view="settlement"/>
       </div>}
       {page==='stock'&&<Finance view="stock" usage={usage} readUsage={readUsage} onShop={()=>move('commerce')}/>}
-      {page==='overview'&&<Overview onSettlement={()=>move('finance')}/>}
-      {page==='cases'&&<Cases/>}
+      {/* Keep the current reply and any unresolved discrepancies in this tab only. */}
+      {opened.has('overview') && <div hidden={page!=='overview'}><Overview onSettlement={()=>move('finance')}/></div>}
+      {opened.has('cases') && <div hidden={page!=='cases'}><Cases/></div>}
       {page==='portal'&&<Portal onShop={()=>move('commerce')}/>}
       {opened.has('growth') && <div hidden={page!=='growth'}><Growth/></div>}
       {opened.has('sites') && <div hidden={page!=='sites'}><Sites/></div>}
