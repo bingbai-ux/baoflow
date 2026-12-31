@@ -68,9 +68,12 @@ export async function historyFixture(t,expired){
     (await db.query('select * from deals order by id')).rows])
   const before=await originals()
   const saved=async()=>(await db.query('select draft from exercise_review')).rows
+  // Switch only the synthetic viewer. Neither the assignment nor its
+  // database permissions are edited when testing a denied handoff.
+  let scope=buyer
   // All recipient reads share the same local SQL transaction as the case.
   const transact=run=>db.transaction(tx=>{
-    const bound=cases.caseTransaction({transaction:op=>op(tx)},{catalog:()=>state.choices,factoryNow:()=>state.now})
+    const bound=cases.caseTransaction({transaction:op=>op(tx)},{scope,catalog:()=>state.choices,factoryNow:()=>state.now})
     return bound(caseTx=>run({...caseTx,...sources,workspace(){
       counts.workspace++
       return workspace(tx)
@@ -98,6 +101,7 @@ export async function historyFixture(t,expired){
   }
   return {view,saved,counts,verifyDraft,expire:()=>sample.setDeadline(state,expiredAt),
     freshView:()=>history.reviewHistory(transact,sourceId),
+    unassignedViewer:()=>{scope={...buyer,actorId:'10000000-0000-4000-8000-000000000141'}},
     verifyOriginal:async()=>assert.deepEqual(await originals(),before)}
 }
 

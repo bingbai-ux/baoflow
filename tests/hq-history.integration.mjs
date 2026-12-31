@@ -370,12 +370,12 @@ for(const width of [390,1280])test('history keeps the previous file separate and
 // A generated test-only harness connects the existing checkout to the
 // local recipient while the screen is active. No callback enters either
 // downloadable example. We never mark a button click as a saved draft.
-for(const [kind,width] of [['delayed',1280],['lost',390],['expired',390],['closed',320]]){
+for(const [kind,width] of [['delayed',1280],['lost',390],['expired',390],['closed',320],['denied',390]]){
   test('history recipient | '+kind+' acknowledgement '+width+'px',{timeout:28000},async t=>{
     const open=await offlineReview(t,{history:true,recipient:true,allowGenerated:true})
     const {page,phone,url,close,another,reopen}=await open(width)
     const {press,see,button,change}=act(page,phone)
-    const {view,expire,saved,verifyDraft,verifyOriginal,freshView}=await historyFixture(t,false)
+    const {view,expire,saved,verifyDraft,verifyOriginal,freshView,unassignedViewer}=await historyFixture(t,false)
     const submissions=[],lookups=[]
     const entered=Promise.withResolvers(),allow=Promise.withResolvers()
     const arrived=Promise.withResolvers(),release=Promise.withResolvers()
@@ -423,12 +423,15 @@ for(const [kind,width] of [['delayed',1280],['lost',390],['expired',390],['close
     assert.deepEqual(await saved(),[])
     assert.ok(await button(back).isDisabled())
     assert.ok(await page.locator('main[aria-busy="true"]').isVisible())
+    if(kind==='denied')unassignedViewer()
     allow.resolve()
     const {reply,error}=await arrived.promise
     assert.ifError(error)
-    if(kind==='expired'){
-      assert.equal(reply.state,'quote')
-      assert.equal(reply.reason,'有効な価格を再確認してください')
+    if(kind==='expired'||kind==='denied'){
+      const rejection=kind==='denied'
+        ? {state:'blocked',reason:'元の注文と担当者を確認してください'}
+        : {state:'quote',reason:'有効な価格を再確認してください'}
+      assert.deepEqual(reply,rejection)
       assert.deepEqual(await saved(),[])
       release.resolve()
       await page.getByRole('alert').filter({hasText:reply.reason}).waitFor()
@@ -437,17 +440,25 @@ for(const [kind,width] of [['delayed',1280],['lost',390],['expired',390],['close
       await finish.evaluate(b=>b.click())
       assert.equal(submissions.length,1)
       assert.equal(await done.count(),0)
-      // The offline scenario switch represents a fresh price read. There
-      // is no automatic price feed or automatic redirect in the mock.
-      await press(back)
-      await change('expired')
-      await press(quote)
-      await press('見積条件を確認')
-      await see('見積依頼の下書き')
-      const details=await page.locator('main').innerText()
-      assert.match(details,/デザイン D1/)
-      assert.match(details,/希望数量\s*100個/)
-      assert.doesNotMatch(details,/2,787|¥|確認を完了/)
+      assert.equal(await button('受付記録を確認').count(),0)
+      if(kind==='denied'){
+        // Definite rejection releases the reservation, unlike a lost reply.
+        assert.deepEqual(await freshView(),rejection)
+        assert.equal(await button(quote).count(),0)
+        assert.equal(await page.getByRole('heading',{name:'下書きの受付を確認中です'}).count(),0)
+      }else{
+        // The offline scenario switch represents a fresh price read. There
+        // is no automatic price feed or automatic redirect in the mock.
+        await press(back)
+        await change('expired')
+        await press(quote)
+        await press('見積条件を確認')
+        await see('見積依頼の下書き')
+        const details=await page.locator('main').innerText()
+        assert.match(details,/デザイン D1/)
+        assert.match(details,/希望数量\s*100個/)
+        assert.doesNotMatch(details,/2,787|¥|確認を完了/)
+      }
       assert.deepEqual((await evidence(page)).writes,[[1,false,0,1],[2,true,0,1],[3,false,0,1]])
       assert.equal(await view.status(pending.requestId),null)
       assert.deepEqual(await saved(),[])
