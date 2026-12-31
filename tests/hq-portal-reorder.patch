@@ -1,0 +1,32 @@
+diff --git a/src/components/portal/client-portal.tsx b/src/components/portal/client-portal.tsx
+index a59593781ace199103e81bb82f8c62c70d2517be..0e8d89b4774d8d8a2e3b01987e05e5119709bd78 100644
+--- a/src/components/portal/client-portal.tsx
++++ b/src/components/portal/client-portal.tsx
+@@ -6,3 +6,3 @@ import Link from 'next/link'
+
+-import { useEffect, useMemo, useRef, useState, useTransition } from 'react'
++import { useEffect, useMemo, useRef, useState, useTransition, type ReactNode } from 'react'
+ import { useRouter } from 'next/navigation'
+@@ -34,2 +34,3 @@ interface Props {
+   deals: PortalDeal[]
++  reorder?: (dealId:string)=>ReactNode
+   dates: { rows: Record<string,HandoffSummary>; error: string | null }
+@@ -44,3 +45,3 @@ const inputCls =
+
+-export function ClientPortal({ actorId, companyId, clientName, items, requests, inbound, outbound, deals, dates, today, asOf }: Props) {
++export function ClientPortal({ actorId, companyId, clientName, items, requests, inbound, outbound, deals, dates, today, asOf, reorder }: Props) {
+   const {toast}=useUi()
+@@ -127,3 +128,3 @@ export function ClientPortal({ actorId, companyId, clientName, items, requests,
+       {tab === 'shipping' && <ShippingHistory txs={outbound} />}
+-      {tab === 'deals' && <DealsTab asOf={asOf} deals={deals} dates={dates} inbound={inbound} today={today} />}
++      {tab === 'deals' && <DealsTab reorder={reorder} asOf={asOf} deals={deals} dates={dates} inbound={inbound} today={today} />}
+       <details className="partner-extras"><summary>保管料・サンプルの請求書</summary>
+@@ -173,3 +174,3 @@ function ShipmentAction({job,primary=false}:{job:CustomerShipment;primary?:boole
+
+-function DealsTab({ deals, dates, inbound, today, asOf }: Pick<Props,'deals'|'dates'|'inbound'|'today'|'asOf'>) {
++function DealsTab({ deals, dates, inbound, today, asOf, reorder }: Pick<Props,'deals'|'dates'|'inbound'|'today'|'asOf'|'reorder'>) {
+   const router = useRouter()
+@@ -254,2 +255,3 @@ function DealsTab({ deals, dates, inbound, today, asOf }: Pick<Props,'deals'|'da
+         </Link>}
++        {reorder && visible.has(d.id) && reorder(d.id)}
+       </li>

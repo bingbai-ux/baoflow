@@ -36,6 +36,26 @@ function eventLoop(delay,busy){
   return {p95:delay.p95,max:delay.max,busy}
 }
 
+// These measurements cover a complete 1,000-page burst. CPU is cumulative
+// process time (sum across child workers), not the latency of any one page.
+// No per-worker percentile can be averaged into a combined percentile.
+function burstResources(parts,resources,stage,end){
+  const {cpuMs,elapsedMs}=resources
+  assert.ok(count(cpuMs)&&count(elapsedMs)&&elapsedMs>0&&elapsedMs===stage.wallMs)
+  const transport=parts.map(part=>{
+    assert.deepEqual(Object.keys(part).sort(),['data','identity','profile'])
+    assert.equal(part.identity.count,part.profile.count)
+    const row={}
+    for(const name of ['identity','profile','data']){
+      const {count:n,p95}=part[name]
+      assert.ok(n>0&&Number.isFinite(p95)&&p95>=0)
+      row[name]={count:n,p95}
+    }
+    return row
+  })
+  return {medianMs:end.p50,cpuMs,elapsedMs,transport}
+}
+
 export function queueTrial(raw,workers){
   assert.ok(order.includes(workers))
   const lines=raw.trimEnd().split(/\r?\n/)
@@ -94,8 +114,9 @@ export function queueTrial(raw,workers){
       assert.deepEqual(runtime.calls,parts.map(p=>p.identity?.count??0))
       if(arm&&kind==='burst')assert.ok(runtime.calls.every(num=>num>0))
     }
-    let timers
+    let timers,resourcesByProcess
     if(kind==='burst'&&arm){
+      resourcesByProcess=burstResources(parts,resources,stage,end)
       timers=workers===4?runtime.workers.map(w=>eventLoop(w.delay,w.utilization)):[eventLoop(runtime.loop,runtime.busy)]
     }
     const breakdown=rest.breakdown
@@ -113,7 +134,7 @@ export function queueTrial(raw,workers){
       scheduled:end.p95,max:end.max,sendWait:resources.wait.p95,outside:resources.outside.p95,html:stage.html.p95,body:timeline.body.p95,
       beforeFirst:timeline.beforeFirst.p95,localWindow:timeline.localWindow.p95,afterLast:timeline.afterLast.p95,
       htmlKiB:stage.kb.p95,headers:stage.headers.p95,lateStart:timeline.lateStart.p95,
-      server:timeline.server.p95,...timing,timers,save:stage.savePair?.p95}
+      server:timeline.server.p95,...timing,timers,resourcesByProcess,save:stage.savePair?.p95}
   })
   assert.deepEqual(next('Done'),{writes:200,failures:[],admissionComplete:true})
   assert.equal(input.length,position)
@@ -135,7 +156,7 @@ export function compareTrials(logs){
   // Compare the normalized burst measurements, not the surrounding text or
   // startup metadata. Independent fresh stacks and chronology are separate checks.
   // Extra diagnostics must not turn a repeat of the original measurements into a distinct trial.
-  const extra=new Set(['beforeFirst','localWindow','afterLast','htmlKiB','headers','lateStart','timers'])
+  const extra=new Set(['beforeFirst','localWindow','afterLast','htmlKiB','headers','lateStart','timers','resourcesByProcess'])
   assert.equal(new Set(trials.map(t=>JSON.stringify(t.bursts,(key,v)=>extra.has(key)?undefined:v))).size,logs.length)
   const decision=trials.length!==4?'incomplete':trials.every(t=>t.improves&&t.recovers)?'review-only':'hold'
   return {decision,trials}

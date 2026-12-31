@@ -13,9 +13,9 @@ const perf='e101c8297b90c0f60157662c3f9fb981ac2296c7'
 const phase1='d3c60a9815b451a95325f0e14e1181233a575f2b'
 const fixed=/^[a-f0-9]{40}$/
 const isSample=mode==='--html'||mode==='--history'
-if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--journey-candidate','--journey-ui-candidate','--talk-probe','--talk-candidate','--action-probe','--action-candidate','--timing-candidate','--admission-candidate','--queue-candidate','--html','--history'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
+if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--journey-candidate','--journey-ui-candidate','--talk-probe','--talk-candidate','--action-probe','--action-candidate','--reorder-candidate','--timing-candidate','--admission-candidate','--queue-candidate','--html','--history'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
     process.argv.length!==(isSample?9:8)||isSample&&!out?.endsWith('.html')){
-  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--ui-candidate|--intake-candidate|--journey-candidate|--journey-ui-candidate|--talk-probe|--talk-candidate|--action-probe|--action-candidate|--timing-candidate|--admission-candidate|--queue-candidate|--html|--history <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
+  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--ui-candidate|--intake-candidate|--journey-candidate|--journey-ui-candidate|--talk-probe|--talk-candidate|--action-probe|--action-candidate|--reorder-candidate|--timing-candidate|--admission-candidate|--queue-candidate|--html|--history <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
 }
 const env={PATH:process.env.PATH,HOME:process.env.HOME,TMPDIR:process.env.TMPDIR,LANG:process.env.LANG,
   NEXT_TELEMETRY_DISABLED:'1',SUPABASE_TELEMETRY_DISABLED:'1',GIT_TERMINAL_PROMPT:'0'}
@@ -135,13 +135,21 @@ try{
     // Never stack an observation on top of an unrelated UI comparison.
     const actions=mode==='--action-probe'||mode==='--action-candidate'
     const talk=mode==='--talk-probe'||mode==='--talk-candidate'
-    const checks=actions||talk||mode==='--journey-candidate'?[]:mode==='--intake-candidate'?[
+    const reorder=mode==='--reorder-candidate'
+    const checks=actions||talk||reorder||mode==='--journey-candidate'?[]:mode==='--intake-candidate'?[
       ['intake','tests/e2e/process-stage6.spec.ts','d1df640f261188598ccce9637a6a79d18236e899'],
     ]:[
       ['invoice','src/components/process/invoice-panel.tsx','5f112010e78da6ad2f0972b1e6c5f2b7923d7a27'],
       ['chat','src/components/chat/case-chat.tsx','7e47176e197dfe282d3ba2c9b95657d7501a771d'],
       ['tax','src/lib/process/invoice-format.ts','dd2d5cc8bb39bbc788b2fb47c31d53d0d0bd6012'],
     ]
+    if(reorder){
+      const portal='src/components/portal/client-portal.tsx'
+      const original='a59593781ace199103e81bb82f8c62c70d2517be'
+      assert.equal(git(['rev-parse',phase1+':'+portal]),original)
+      assert.match(git(['ls-tree',tree,'--',portal]),/^100644 blob /)
+      checks.push(['portal-reorder',portal,original,'0e8d89b4774d8d8a2e3b01987e05e5119709bd78'])
+    }
     if(actions){
       const spec='tests/local/phase1-paper-cup.spec.ts'
       const original='ddffc34debbd5aac314987a2c67bbdb4d92dfd2b'

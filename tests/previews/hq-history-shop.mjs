@@ -10,7 +10,7 @@ import {requestNumber,reviewFingerprint,validSelection} from '../../src/lib/comm
 import {sampleShop,sampleChoices} from '../fixtures/commerce'
 import {buyer,order100} from '../fixtures/standard-cup'
 import {blankShape} from './product'
-import {HistoryQuote} from './hq-history'
+import HistoryReview,{HistoryQuote} from '../../src/components/commerce/order-history'
 
 const checked=ok=>{if(!ok)throw Error('注文履歴と現在の条件が一致しません')}
 
@@ -93,6 +93,6 @@ export function makeHistory({line,expiredAt}){
       design:line.design.revision,cartons:line.quantity/packing.unitsPerCarton,
       rim:product.specification.fields.rim,height:product.specification.fields.height,
       print:product.specification.fields.printing,coating:product.specification.fields.coating},
-    picture:()=>shape(product),inspect,
+    picture:()=>shape(product),inspect,HistoryReview,
   }
 }

@@ -24,21 +24,21 @@ function example(workers=1,seed=1,change=()=>{}){
     emit('Timeline',{...tag,linked:n,body:sample(n,2),server:sample(),localWindow:sample(n,9),beforeFirst:sample(n,4),
       earlyStart:sample(),lateStart:sample(n,3),afterLast:sample(n,7),clientMinusServer:{...sample(),negative:0},
       scheduledToEnd:{...sample(n,scheduled),over20s:0,max:50}})
-    emit('Resources',{...tag,admission,wait:sample(n,2),outside:sample(n,5)})
+    emit('Resources',{...tag,admission,cpuMs:90,elapsedMs:60,wait:sample(n,2),outside:sample(n,5)})
     const calls=n+n/10
-    const undici={identity:{count:n,failed:0},profile:{count:n,failed:0},data:{count:calls,failed:0}}
+    const undici={identity:{count:n,failed:0,p95:8},profile:{count:n,failed:0,p95:5},data:{count:calls,failed:0,p95:4}}
     if(workers===1)emit('Runtime',{...tag,undici,loop:{p95:11,max:30},busy:47})
     else {
       const split=n===1000
-      const quarter={identity:{count:250,failed:0},profile:{count:250,failed:0},data:{count:275,failed:0}}
+      const quarter={identity:{count:250,failed:0,p95:8},profile:{count:250,failed:0,p95:5},data:{count:275,failed:0,p95:4}}
       emit('Replicas',{...tag,calls:split?[250,250,250,250]:[n,0,0,0],
         workers:(split?Array(4).fill(quarter):[undici,{},{},{}]).map((transport,i)=>({
-          transport,delay:{p95:10+i,max:20+i},utilization:40+i,
+          transport:structuredClone(transport),delay:{p95:10+i,max:20+i},utilization:40+i,
         }))})
     }
     emit('Rest',{...tag,breakdown:{phase1_customer_workspace:sample(n*6/10),
       phase1_handoff_summaries:sample(n/10),other:sample(4*n/10)}})
-    emit('Stage',{...tag,pace,actors:Math.min(n,1000),admission,peak:admission,
+    emit('Stage',{...tag,pace,wallMs:60,actors:Math.min(n,1000),admission,peak:admission,
       ...(kind==='recovery'?{after:'burst',afterSize:1000}:{}),checks:{},errors:{},headers:sample(n,4),html:sample(n,8),
       kb:sample(n,40),completedWrites:kind==='sustained'?200:0,savePair:kind==='sustained'?sample(200):null})
     emit('Role',{...tag,sales:sample(n/10),client:sample(6*n/10),factory:sample(n/10),carrier:sample(n/10),warehouse:sample(n/10)})
@@ -107,6 +107,33 @@ test('keep process timers separate and out of trial identity, reject missing or 
     v=>{v.workers[2].utilization=101},v=>{delete v.workers[3].delay.max},
   ])assert.throws(()=>compareTrials([first,vary(4,2,mutate)]))
   assert.throws(()=>compareTrials([first,four,vary(4,2,v=>{v.workers[0].delay.max=40})]))
+})
+
+test('report CPU time and first checks separately per worker, reject incomplete and inconsistent samples',()=>{
+  const first=example()
+  const pair=example(4,2)
+  const {trials:[one,four]}=compareTrials([first,pair])
+  for(const trial of [one,four])for(const burst of trial.bursts){
+    const {transport,cpuMs,elapsedMs,medianMs}=burst.resourcesByProcess
+    assert.deepEqual([medianMs,cpuMs,elapsedMs,transport.length],[1,90,60,trial.workers])
+    assert.equal(transport.reduce((n,w)=>n+w.identity.count+w.profile.count+w.data.count,0),3100)
+    for(const row of transport)assert.deepEqual([row.identity.p95,row.profile.p95,row.data.p95],[8,5,4])
+  }
+  const modify=(label,change)=>example(4,2,(key,v)=>{
+    if(key===label&&v.kind==='burst'&&v.round===1)change(v)
+  })
+  for(const [key,invalid] of [
+    ['Resources',v=>{delete v.cpuMs}],['Resources',v=>{v.cpuMs=-1}],
+    ['Stage',v=>{v.wallMs++}],['Resources',v=>{delete v.elapsedMs}],
+    ['Replicas',v=>{delete v.workers[0].transport.data.p95}],
+    ['Replicas',v=>{v.workers[1].transport.profile.p95=-1}],
+    ['Replicas',v=>{v.workers[0].transport.profile.count++;v.workers[1].transport.profile.count--}],
+    ['Replicas',v=>{v.workers[0].transport.unknown={count:1,failed:0,p95:1}}],
+  ])assert.throws(()=>compareTrials([first,modify(key,invalid)]))
+  for(const [key,change] of [
+    ['Resources',v=>{v.cpuMs++}],['Timeline',v=>{v.scheduledToEnd.p50=2}],
+    ['Replicas',v=>{v.workers[0].transport.identity.p95++}],
+  ])assert.throws(()=>compareTrials([first,pair,modify(key,change)]))
 })
 
 test('fixed order: partial, repeated and wrong capacity runs cannot justify review',()=>{
