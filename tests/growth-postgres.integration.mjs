@@ -97,6 +97,7 @@ function observeWrites(db,observe){
       const response=await tx.query(sql,params)
       if(sql.startsWith('insert into test_growth.drafts'))written='reserve'
       if(sql.startsWith('update test_growth.drafts set assessment='))written='assess'
+      if(sql.startsWith('insert into test_growth.withdrawals'))written='withdraw'
       return response
     }})
     if(written)await observe(written)
@@ -104,12 +105,23 @@ function observeWrites(db,observe){
   })}
 }
 
-const sandbox=startSandbox()
-let step='isolated stack'
-try{
-  assert.equal(dirname(realpathSync(sandbox.workdir)),realpathSync(tmpdir()))
-  const {project}=inspectStack(sandbox.workdir)
-  assert.match(project,/^bao-check-[a-f0-9]{12}$/)
+let step
+async function isolated(run){
+  step='isolated stack'
+  const sandbox=startSandbox()
+  try{
+    assert.equal(dirname(realpathSync(sandbox.workdir)),realpathSync(tmpdir()))
+    const {project}=inspectStack(sandbox.workdir)
+    assert.match(project,/^bao-check-[a-f0-9]{12}$/)
+    await run(project)
+  }catch{
+    throw Error('Growth PostgreSQL check stopped at '+step+'. Raw database output withheld.')
+  }finally{
+    sandbox.close()
+  }
+}
+
+async function marketing(project){
   const first=session(project),second=session(project)
   let original,firstPid,secondPid
   try{
@@ -184,9 +196,79 @@ try{
     assert.equal(calls,1)
     step='close recovery client'
   }finally{await resumed.close()}
-}catch{
-  throw Error('Growth PostgreSQL check stopped at '+step+'. Raw database output withheld.')
-}finally{
-  sandbox.close()
 }
-console.log('PASS isolated growth: 2 backends, 4 verified waits, 1 draft, 1 review, 2/5 units, reopened on a fresh backend. Sandbox removed.')
+
+// A fresh exercise keeps the marketing trial's one-draft budget intact.
+// The CRM stop is synthetic. Only the withdrawal, verdict and draft persist.
+async function salesWithdrawal(project){
+  step='sales approval'
+  const first=session(project),second=session(project)
+  const job=db=>isolatedJob(db,record,model,policy,'sales')
+  const before=calls
+  const cancelled=`select count(*) from test_growth.withdrawals w join test_growth.verdicts v
+    on w.request=v.request where v.original->>'decision'='recommend'`
+  const stopped=/結果不明・停止中または異なる受付/
+  let firstPid,secondPid
+  try{
+    firstPid=Number(await first.sql(bootstrap))
+    secondPid=Number(await second.sql(bootstrap))
+    assert.ok([firstPid,secondPid].every(id=>Number.isSafeInteger(id)&&id>0)&&firstPid!==secondPid)
+    const left=exerciseConnection(first.sql),right=exerciseConnection(second.sql)
+    await setupArchive(left,policy)
+    await claimDraft(left,started)
+    const {flow,source}=job(left)
+    const draft=await flow.prepare(started,sales)
+    assert.equal(draft.assignment,'sales')
+    await flow.review(reviewer,started.eventId,accepted)
+    const release=()=>flow.handoff(sales,started.eventId,'sales')
+    assert.deepEqual(await release(),started.lead)
+    assert.equal(await second.sql(total),'1|2|1')
+    assert.equal(await second.sql(cancelled),'0')
+
+    step='sales withdrawal during final handoff'
+    // Pause after the first read has genuinely returned the approved draft.
+    // The other worker starts a withdrawal and holds it uncommitted until
+    // PostgreSQL confirms that the unmodified final decision is waiting.
+    let inserted,withdrawal,waited=false
+    const writing=new Promise(resolve=>{inserted=resolve})
+    const observer=job(observeWrites(right,async action=>{
+      assert.equal(action,'withdraw')
+      inserted()
+      await waitForLock(second,firstPid)
+      waited=true
+    }))
+    observer.source.growth=async()=> 'stopped'
+    const {archive}=source
+    const read=archive.read
+    archive.read=async binding=>{
+      archive.read=read
+      const saved=await read(binding)
+      assert.equal(saved.assessment.decision,'recommend')
+      withdrawal=assert.rejects(observer.flow.prepare(started,sales),/連絡を保留/)
+      // A failed observer must also wake the reader instead of hanging.
+      await Promise.race([writing,withdrawal])
+      return saved
+    }
+    await assert.rejects(release(),stopped)
+    await withdrawal
+    assert.ok(waited)
+    assert.equal(await first.sql(cancelled),'1')
+    await assert.rejects(release(),stopped)
+  }finally{await Promise.all([first.close(),second.close()])}
+
+  step='recheck previously approved sales draft after reconnect'
+  const reopened=session(project)
+  try{
+    const pid=Number(await reopened.sql(bootstrap))
+    assert.ok(Number.isSafeInteger(pid)&&pid>0&&pid!==firstPid&&pid!==secondPid)
+    await assert.rejects(job(exerciseConnection(reopened.sql)).flow.prepare(started,sales),stopped)
+    assert.equal(await reopened.sql(total),'1|2|1')
+    assert.equal(await reopened.sql(cancelled),'1')
+    assert.equal(await reopened.sql("select count(*) from bao_jobs.work where kind<>'draft'"),'0')
+    assert.equal(calls,before+1)
+  }finally{await reopened.close()}
+}
+
+await isolated(marketing)
+await isolated(salesWithdrawal)
+console.log('PASS isolated growth: marketing 4 verified waits, sales 1 withdrawal wait. Each used 2 backends, 1 draft, 1 review, 2/5 units. Fresh backends recovered marketing and held sales. Both sandboxes removed.')

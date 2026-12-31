@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { stableRecord, type Binding, type GrowthArchive, type Reservation, type Saved } from '../../src/lib/growth/archive'
-import { canonicalId, type LeadEvent } from '../../src/lib/growth/lead'
+import { canonicalId, type Assignment, type LeadEvent } from '../../src/lib/growth/lead'
 import { AgentExercise, type DraftLease, type ExerciseModel, type PilotPolicy } from '../../src/lib/growth/engine'
 import { SalesFlow, type DraftInput, type SalesSource } from '../../src/lib/growth/sales'
 import { sales, paperCup } from './standard-cup'
@@ -197,7 +197,8 @@ export function archiveFor(db:ExerciseDB):GrowthArchive {
   }
 }
 
-export function isolatedJob(db:ExerciseDB,record:typeof example,model:ExerciseModel<DraftInput>,policy=pilot) {
+export function isolatedJob(db:ExerciseDB,record:typeof example,model:ExerciseModel<DraftInput>,policy=pilot,
+  assignment:Assignment='marketing') {
   const source:SalesSource={
     now:Date.now,archive:archiveFor(db),growth:async()=> 'allowed',
     authorizationStamp:()=>stableRecord([record,paperCup]),
@@ -205,7 +206,7 @@ export function isolatedJob(db:ExerciseDB,record:typeof example,model:ExerciseMo
     lookup:async r=>(await db.query<{value:DraftLease}>(`select to_jsonb(w) as value from bao_jobs.work w
       where owner_id=$1 and request_id=$2 and kind=$3`,[r.owner_id,r.request_id,r.kind])).rows[0]?.value??null,
   }
-  return {flow:new SalesFlow(new AgentExercise(policy),source,model,'marketing'),source}
+  return {flow:new SalesFlow(new AgentExercise(policy),source,model,assignment),source}
 }
 
 export async function claimDraft(db:ExerciseDB,input:LeadEvent){
