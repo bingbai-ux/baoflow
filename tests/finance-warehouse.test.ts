@@ -19,7 +19,13 @@ const {holding,stock}=balance
 const {clientId,locationId,unit}=holding,{dealId}=order100,{input}=bill
 const [use]=plan.history
 
-test('既存DBの入庫、同時引当、取消、分納。二度の出荷処理で実数を再減算しない',async()=>{
+// Shipments use the database's CURRENT_DATE. The forecast also checks the
+// stock instant against midnight UTC. Advance past both dates of the same
+// snapshot, never past an arbitrary dispatch that might be future-dated.
+const afterSnapshot=(updatedAt:string,dbDay:string)=>
+  new Date(Math.max(Date.parse(updatedAt),Date.parse(dbDay))+86400000).toISOString().slice(0,10)
+
+test('既存DBの入庫、同時引当、取消、分納。二度の出荷処理で実数を再減算しない',async t=>{
   const db=new PGlite()
   try{
     await loadStock(db)
@@ -66,18 +72,41 @@ test('既存DBの入庫、同時引当、取消、分納。二度の出荷処理
       `select t.id,t.item_id,t.quantity_delta,t.quantity_unit,t.occurred_on::text,r.client_id "clientId",r.id "requestId"
        from inventory_transactions t join shipment_requests r on t.note='出荷依頼 '||r.request_no
        where t.item_id=$1 and t.tx_type='outbound'`,[item])).rows
-    const current=(await db.query<Stock>(
+    const {dbDay,...current}=(await db.query<Stock & {dbDay:string}>(
       `select id,deal_id,client_id,unit,quantity_on_hand,cartons_on_hand,cartons_verified,
        to_char(updated_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as updated_at,
+       to_char(updated_at,'YYYY-MM-DD') as "dbDay",
        bao_warehouse.reserved(id)::int as reserved_quantity from inventory_items where id=$1`,[item])).rows[0]
     const summary=stockReview(buyer,current,reservations,dispatches,10)
     assert.deepEqual(summary,{unit,reserved:0,available:10,onHand:10,consumed:null,dispatched:90,discrepancy:0,cartons:null})
     assert.equal(dispatches.length,2)
     assert.equal(reservations.length,3)
-    const nextDay=new Date(Date.parse(current.updated_at)+86400000).toISOString().slice(0,10)
+    const nextDay=afterSnapshot(current.updated_at,dbDay)
+    if(dbDay!==current.updated_at.slice(0,10))
+      t.diagnostic(`更新日 UTC ${current.updated_at.slice(0,10)}、DB ${dbDay}、出庫日 ${dispatches.map(d=>d.occurred_on).join('・')}、基準日 ${nextDay}`)
     assert.throws(()=>forecastReplenishment(buyer,cupOffer,{master:balance.master,holding:{...holding,itemId:item},stock:current,reservations,dispatches,counted:10},
       {...plan,itemId:item,asOf:nextDay,history:[]}),/実消費/)
   } finally { await db.close() }
+})
+
+test('年末の在庫更新日がUTCとDBで異なっても、基準日以降の出庫を拒否し、前日までの出庫から実消費を作らない',()=>{
+  const shipment:Reservation={...balance.reservations[0],requestId:'year-end',state:'shipped',quantity:10}
+  for(const [updated_at,dbDay,expected] of [
+    ['2026-12-31T14:59:59.999Z','2026-12-31','2027-01-01'],
+    ['2026-12-31T15:00:00.000Z','2027-01-01','2027-01-02'],
+    ['2027-01-01T00:01:00.000Z','2026-12-31','2027-01-02'],
+  ]){
+    const asOf=afterSnapshot(updated_at,dbDay)
+    assert.equal(asOf,expected)
+    const run=(occurred_on:string)=>forecastReplenishment(buyer,cupOffer,{
+      ...balance,stock:{...stock,updated_at},reservations:[...balance.reservations,shipment],
+      dispatches:[{id:'out',item_id:stock.id,clientId,requestId:shipment.requestId,
+        quantity_delta:-shipment.quantity,quantity_unit:unit,occurred_on}],
+    },{...plan,asOf,history:[]})
+    assert.throws(()=>run(dbDay),/実消費/)
+    assert.throws(()=>run(asOf),/基準日より新しい在庫や出庫/)
+    assert.throws(()=>run('2027-01-03'),/基準日より新しい在庫や出庫/)
+  }
 })
 
 test('確定月報の実測箱数で保管・入出庫と税を照合し、会計上の同じ取引を検出する',()=>{
