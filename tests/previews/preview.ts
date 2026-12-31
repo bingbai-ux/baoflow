@@ -16,9 +16,16 @@ const reset = `*{box-sizing:border-box}body,h1,h2,h3,p,ul,ol,dl,dd,figure{margin
 
 export async function previewHtml(name: Preview) {
   if (!['product','commerce','finance','growth','handoff'].includes(name)) throw Error('Unknown exercise')
+  // Only the explicit integration run needs the four independent review branches.
+  const screens = name === 'handoff' ? `import Product from './tests/previews/product'
+    import Commerce from './tests/previews/commerce'
+    import Finance from './tests/previews/finance'
+    import Growth from './tests/previews/growth'
+    const screens={Product,Commerce,Finance,Growth}` : 'const screens={}'
   const start = `import {createRoot} from 'react-dom/client'
     import View from './tests/previews/${name}'
-    createRoot(document.getElementById('root')).render(<View/>)`
+    ${screens}
+    createRoot(document.getElementById('root')).render(<View {...screens}/>)`
   const result = await build({
     stdin:{contents:start,resolveDir:process.cwd(),loader:'tsx'}, bundle:true, write:false, outdir:'out',
     platform:'browser', format:'iife', target:'es2020', jsx:'automatic', minify:true, legalComments:'inline',
@@ -33,11 +40,12 @@ export async function previewHtml(name: Preview) {
   const extra=result.outputFiles.filter(file=>file.path.endsWith('.css')).map(f=>f.text)
   const sheets=await Promise.all(styles.map(file=>readFile(file,'utf8')))
   const policy="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'"
+  const mark=name==='handoff'?'':`<header class="preview-bar"><span aria-hidden="true" class="login-mark">B</span><strong>BAO Connect</strong>
+  <span>模擬データ · 外部送信なし</span></header>`
   return `<!doctype html><html lang="ja"><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="${policy}">
   <meta name="viewport" content="width=device-width,initial-scale=1"><title>BAO Connect · 検証用</title>
   <style>${[reset,...sheets,...extra].join('\n').replace(/<\/style/gi,'<\\/style')}</style>
-  <body class="preview"><header class="preview-bar"><span aria-hidden="true" class="login-mark">B</span><strong>BAO Connect</strong>
-  <span>模擬データ · 外部送信なし</span></header><div id="root"></div>
+  <body class="preview">${mark}<div id="root"></div>
   <script>${script.text.replace(/<\/script/gi,'<\\/script')}</script></body></html>`
 }
 
@@ -57,7 +65,7 @@ export async function withPreview(name: Preview, width: number, run:(page:Page,s
     page.on('console',e=>{if(e.type()==='error')failures.push('console error')})
     page.setDefaultTimeout(7500)
     await page.setContent(html)
-    await page.locator('#root > *').first().waitFor()
+    await page.locator('#root > *:visible').first().waitFor()
     const fits=()=>page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1)
     assert.ok(await fits(),'page overflows on entry')
     await run(page,async(suffix,fullPage=false)=>{

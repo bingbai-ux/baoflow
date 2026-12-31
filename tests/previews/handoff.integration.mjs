@@ -1,0 +1,142 @@
+// Explicit joint review only. Run in an isolated snapshot with all four tracks.
+// Missing tracks fail this run. The default unit suite remains independent.
+import {test} from 'node:test'
+import assert from 'node:assert/strict'
+import preview from './preview.ts'
+import fixture from '../fixtures/standard-cup.ts'
+import operations from '../../src/lib/contracts/operations.ts'
+import supply from '../../src/lib/product/catalog.ts'
+import cart from '../../src/lib/commerce/checkout.ts'
+import finance from '../../src/lib/finance/exercise.ts'
+import growth from '../../src/lib/growth/outcome.ts'
+import pilot from '../fixtures/growth.ts'
+
+const {buyer,paperCup,priceBook,carton,factoryPacking,order100,exerciseNow,sales}=fixture
+const time=Date.parse(exerciseNow)
+
+test('one paper cup, four consumers of the same revisions, no cart-to-agreement shortcut', async()=>{
+  const material=supply.sampleD1.material
+  const source=supply.cupReader({
+    buyer,product:paperCup,price:priceBook,material,
+    supply:{factoryId:factoryPacking.factoryId,packingRevision:carton.packingRevision},
+    cartons:[{...factoryPacking,materialRevision:material.revision}],
+  })
+  const offer=await source.offer(buyer,paperCup)
+  assert.deepEqual(offer,fixture.cupOffer)
+  assert.equal(await source.offer({...buyer,actorId:pilot.id(620)},paperCup),null)
+  assert.ok(!JSON.stringify(offer).includes(factoryPacking.factoryId))
+  const proof=supply.inspectCup(offer,supply.sampleD1)
+  const design={sku:paperCup.sku,specRevision:paperCup.specRevision,clientId:buyer.clientId,
+    id:pilot.id(625),revision:'D1',rights:'cleared'}
+  const store={offer,scope:buyer,nowMs:time,design,addressId:pilot.id(626),plans:[],financing:null,
+    rates:{direct:0,inbound:null,cartonMonth:null,perDispatch:null,perCarton:null,perDelivery:null,taxPercent:10}}
+  const selection=cart.selectLine(store,100,null)
+  assert.equal(selection.state,'line')
+  assert.equal(selection.totals.cubicMetres,proof.cubicMetres)
+  const review=cart.reviewCart(store,[selection],'transfer')
+  const check=cart.reviewSession()
+  const action=check(store,[selection],'transfer',review.stamp,pilot.id(630))
+  assert.equal(action.state,'review')
+  assert.equal(action.intent.dealId,null)
+  assert.equal(check(store,[selection],'transfer',review.stamp,pilot.id(630)).state,'quote')
+  assert.throws(()=>operations.requireAgreement(action.intent,pilot.facts.ref,'synthetic'))
+  for (const design of [null,{...store.design,rights:'pending'}])
+    assert.equal(cart.selectLine({...store,design},100,null).state,'quote')
+
+  // Independently supplied, immutable Operations / CRM link. No new deal or
+  // payment can be created using the browser's request or the price it displayed.
+  const order=operations.requireAgreement(order100,pilot.facts.ref,'synthetic')
+  assert.equal(order.clientId,action.intent.clientId)
+  assert.equal(pilot.facts.link.deal_id,order.dealId)
+  assert.equal(pilot.facts.link.agreement_id,order.agreementId)
+  assert.equal(pilot.facts.link.seq,order.seq)
+  assert.deepEqual([review.total,review.goodsTax,review.services],[order.invoice.total_jpy,order.invoice.tax_jpy,0])
+  for(const state of ['pending','mismatch']){
+    const hold=finance.exerciseSettlement(order,buyer,state,time,42)
+    assert.ok(hold.holds.length && !hold.funded && !hold.ship)
+  }
+  const balance=finance.exerciseSettlement(order,buyer,'balance',time,42)
+  const {flow,source:crm}=pilot.exercise()
+  const draft=await flow.prepare(pilot.event,sales)
+  crm.complete()
+  await flow.review(pilot.reviewer,draft.requestId,pilot.accepted)
+  const lead=await flow.handoff(sales,draft.requestId)
+  const result=growth.projectOutcome(lead,{...pilot.facts,order})
+  assert.equal(result.orderedGrossJpy,balance.creditedJpy)
+  assert.equal(result.orderedGrossJpy,balance.bankNetJpy+balance.merchantFeeJpy)
+  assert.deepEqual([result.orderedGrossJpy,balance.merchantFeeJpy,balance.bankNetJpy,balance.remainingJpy,
+    result.bookedJpy,result.grossProfitJpy],[2787,42,2745,0,2533,733])
+  assert.ok(!balance.manufacture && !balance.ship)
+  assert.equal(result.shares.reduce((sum,row)=>sum+row.whole,0),80)
+})
+
+for (const width of [360,1280]) test(`isolated review from product to all workspaces at ${width}px`,
+  ()=>preview.withPreview('handoff',width,async(page,snap)=>{
+    const button=name=>page.getByRole('button',{name,exact:true})
+    const key=name=>button(name).press('Enter')
+    const text=value=>page.getByText(value,{exact:true}).filter({visible:true}).first().waitFor()
+    const hundred=()=>page.getByRole('button',{name:/^100個/}).press('Enter')
+    const elapsed=[]
+    async function step(action,done){
+      const start=performance.now()
+      await key(action)
+      await text(done)
+      elapsed.push([action,Math.round(performance.now()-start)])
+    }
+    const bottom=await button('画像なしで見積へ').evaluate(el=>el.getBoundingClientRect().bottom)
+    assert.ok(bottom<=page.viewportSize().height,'Entry action should be visible')
+    await page.getByRole('slider',{name:'紙カップの3D回転'}).press('ArrowRight')
+    await key('寸法')
+    await snap('cup',true)
+    await page.getByRole('radio',{name:'深緑'}).check()
+    if (width===1280) {
+      const bytes=await page.evaluate(()=>{
+        const c=document.createElement('canvas')
+        c.width=120;c.height=120
+        c.getContext('2d').fillRect(24,24,72,72)
+        return c.toDataURL('image/png').split(',')[1]
+      })
+      await page.getByLabel('デザイン画像',{exact:true}).setInputFiles({
+        name:'unreviewed.png',mimeType:'image/png',buffer:Buffer.from(bytes,'base64')})
+      await page.getByRole('checkbox',{name:/権利/}).check()
+      await step('このデザインで見積へ','深緑 · 画像 第1版・審査前')
+    } else await step('画像なしで見積へ','深緑 · 画像なし')
+    await hundred()
+    assert.equal(await button('カートに入れる').count(),0)
+    await step('見積条件を確認','見積依頼の下書き')
+    assert.equal(await button('確認を完了').count(),0)
+    assert.ok(!(await page.locator('body').innerText()).includes('unreviewed.png'))
+    await snap('quote')
+    await step('購入','審査済みの見本 D1')
+    await hundred()
+    await key('カートに入れる')
+    await page.getByRole('heading',{name:'カート'}).waitFor()
+    await key('注文内容を確認')
+    await text('注文内容の確認')
+    await snap('review',true)
+    await step('確認を完了','注文内容を確認しました')
+    await step('入金','銀行明細を照合')
+    await step('銀行明細と照合する','不一致のため保留')
+    await step('最新の記録で再照合','前受金を確認済み')
+    await text('1,352円')
+    await text('1,393円')
+    await snap('receipt')
+    await step('営業','営業案内の同意あり')
+    await step('下書きを作成','下書きを確認する')
+    await key('審査担当の画面へ')
+    for(const item of await page.getByRole('checkbox').all())await item.press('Space')
+    const scores=await page.getByRole('combobox').all()
+    assert.equal(scores.length,5)
+    for (const item of scores)await item.selectOption('4')
+    await page.getByLabel('営業への申し送り').fill('確認済みの見本です。見積と納期は別に確認します。')
+    await key('確認結果を営業に戻す')
+    await step('成約後の記録を見る','733円')
+    await text('2,787円')
+    await text('2,533円')
+    await snap('outcome')
+    await key('購入')
+    await text('注文内容を確認しました')
+    assert.equal(await button('確認を完了').count(),0)
+    assert.ok(await page.evaluate(()=>document.querySelectorAll('a[href],form').length===0))
+    console.log('Observed keyboard to visible (ms)',width,JSON.stringify(elapsed))
+  }))
