@@ -120,43 +120,57 @@ export async function localProof(file:File):Promise<Artwork> {
   } finally { bitmap.close() }
 }
 
-// Original one-colour sample. This mask is never a customer DesignRef.
+// Original one-ink wrap. The light areas are unprinted paper. This illustration
+// never becomes a customer DesignRef and is removed when an image is selected.
 export function samplePrint():PrintMask {
-  const ctx=imageSurface()
+  const ctx=imageSurface(width*2,height*2)
+  ctx.scale(2,2)
+  // Leave an unprinted collar under the rolled edge and a narrow bare foot.
+  ctx.fillRect(0,19,width,height-49)
+  ctx.globalCompositeOperation='destination-out'
   ctx.save()
-  ctx.translate(width/2,height*.42)
-  ctx.scale(88,86)
-  ctx.lineWidth=.34
+  ctx.translate(width/2,height*.398)
+  ctx.lineWidth=32
   ctx.lineCap='round'
-  for (const x of [-1.4,0,1.4]) {
-    ctx.beginPath();ctx.arc(x,0,.47,0,Math.PI*2);ctx.stroke()
+  for(const x of [-1.46,0,1.46]){
+    ctx.beginPath()
+    for(let i=0;i<=144;i++){
+      const angle=i*Math.PI/72
+      ctx.lineTo(x*92+42*Math.cos(angle),42*Math.sin(angle))
+    }
+    ctx.stroke()
   }
   ctx.beginPath()
-  ctx.moveTo(-1.87,0);ctx.lineTo(-1.87,-.98)
-  ctx.moveTo(.47,-.43);ctx.lineTo(.47,.45);ctx.stroke()
+  ctx.moveTo(-1.46*92-42,0);ctx.lineTo(-1.46*92-42,-97)
+  ctx.moveTo(42,-39);ctx.lineTo(42,41);ctx.stroke()
   ctx.restore()
   ctx.textAlign='center'
-  ctx.font='bold 20px Arial, sans-serif'
-  ctx.fillText('P A P E R   G O O D S',width/2,height*.57)
-  // One seamless contour around the actual tapered wall.
-  for (let i=0;i<9;i++) {
-    ctx.lineWidth=6+i
+  ctx.font='bold 16px Arial, sans-serif'
+  ctx.fillText('P A P E R   G O O D S',width/2,height*.549)
+  // A rising line of waves extends past the front and meets itself at the lap.
+  for(let i=0;i<12;i++) {
+    ctx.lineWidth=2.2+i*.92
     ctx.beginPath()
-    for(let x=0;x<=width;x++) {
+    for(let x=-2;x<=width+2;x++) {
       const a=x/width*Math.PI*2
-      const y=height*.70+i*18+Math.sin(a*3+i*.075)*38+Math.sin(a*5-.4)*14
-      if (x===0) ctx.moveTo(x,y)
+      const y=height*.662+i*14+Math.sin(a*3+i*.045)*26+Math.sin(a*5-.4)*12
+      if(x===-2)ctx.moveTo(x,y)
       else ctx.lineTo(x,y)
     }
     ctx.stroke()
   }
-  for (const centre of [0,width]) {
-    ctx.save();ctx.translate(centre,height*.4)
-    for(let i=0;i<12;i++) {
-      ctx.rotate(Math.PI/6)
-      ctx.fillRect(-8,21,16,48)
+  for(const centre of [0,width]) {
+    ctx.save()
+    ctx.translate(centre,height*.33)
+    for(let i=0;i<24;i++) {
+      ctx.rotate(Math.PI/12)
+      ctx.fillRect(-4,34,8,i%2===0?61:45)
     }
     ctx.restore()
+    ctx.font='bold 19px Arial, sans-serif'
+    ctx.fillText('350 mL',centre,height*.532)
+    ctx.font='bold 11px Arial, sans-serif'
+    ctx.fillText('P A P E R   G O O D S',centre,height*.571)
   }
   return inkCoverage(ctx)
 }

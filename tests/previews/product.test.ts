@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import type { Page } from '@playwright/test'
-import { withPreview } from './preview'
+import { previewHtml, withPreview } from './preview'
 
 async function image(page:Page,format:'png'|'jpeg',blank=false) {
   const mimeType='image/'+format
@@ -282,4 +282,75 @@ test('product 360px — 2D reference keeps local uploads when only the view fail
     await snap('reference',true)
     await button('このデザインで見積へ').click()
     await page.getByText('藍色・画像 第2版・権利審査前').waitFor()
+  }))
+
+for(const width of [320,1280])test(`product ${width}px — enlarge the same wrap, pause a turn and return to the quote`,
+  ()=>withPreview('product',width,async(page,snap)=>{
+    const button=(name:string)=>page.getByRole('button',{name,exact:true})
+    const cup=page.getByRole('slider',{name:'紙カップの3D回転'})
+    const yaw=()=>cup.getAttribute('aria-valuenow')
+    const pixels=()=>cup.evaluate((c:HTMLCanvasElement)=>{
+      const ctx=c.getContext('2d')!
+      const data=ctx.getImageData(0,0,c.width,c.height).data
+      let hash=0,opaque=0
+      for(let i=0;i<data.length;i+=92){
+        hash=(Math.imul(hash,31)+data[i])>>>0
+        if(data[i+3]===255)opaque++
+      }
+      return {hash,opaque}
+    })
+    await cup.waitFor()
+    assert.equal(await page.locator('.cup-studio').getAttribute('data-studio'),'paper')
+    const start=await pixels()
+    assert.ok(start.opaque>10000)
+    await button('大きく見る').click()
+    const dialog=page.getByRole('dialog',{name:'立体見本'})
+    await dialog.waitFor()
+    const full=await pixels()
+    assert.ok(full.opaque>start.opaque)
+    await button('質感を見る').click()
+    assert.ok((await pixels()).opaque>full.opaque*1.4)
+    await snap('paper',true)
+    await button('全体を見る').click()
+    assert.deepEqual(await pixels(),full)
+    await button('一周回す').click()
+    await page.waitForFunction(()=>Number(document.querySelector('canvas')?.getAttribute('aria-valuenow'))>6)
+    await button('回転を止める').click()
+    const stopped=await yaw()
+    assert.notEqual(stopped,'0')
+    assert.notDeepEqual(await pixels(),full)
+    await snap('turn',true)
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({state:'hidden'})
+    assert.equal(await yaw(),stopped)
+    assert.ok(await button('大きく見る').evaluate(e=>e===document.activeElement))
+    await cup.press('Home')
+    assert.deepEqual(await pixels(),start)
+    await button('一周回す').click()
+    await button('回転を止める').waitFor()
+    await button('一周回す').waitFor({timeout:15000})
+    assert.equal(await yaw(),'0')
+    assert.deepEqual(await pixels(),start)
+    assert.equal(await button('画像なしで見積へ').isEnabled(),true)
+  }))
+
+test('product 390px — unsupported studio announces the basic mesh and keeps local image choice',
+  ()=>withPreview('product',390,async(page,snap)=>{
+    await page.evaluate(()=>{
+      const target=HTMLCanvasElement.prototype
+      target.getContext=new Proxy(target.getContext,{
+        apply(original,canvas,args){
+          return args[0]==='webgl2'?null:Reflect.apply(original,canvas,args)
+        },
+      })
+    })
+    await page.setContent(await previewHtml('product'))
+    await page.getByText(/簡易3Dで表示中/).waitFor()
+    const view=page.getByRole('slider',{name:'紙カップの3D回転'})
+    const picture=()=>view.evaluate((c:HTMLCanvasElement)=>c.toDataURL())
+    const initial=await picture()
+    await view.press('ArrowLeft')
+    assert.notEqual(await picture(),initial)
+    assert.ok(await page.getByRole('button',{name:'画像を選ぶ'}).isEnabled())
+    await snap('basic',true)
   }))

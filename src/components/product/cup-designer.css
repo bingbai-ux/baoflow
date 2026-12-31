@@ -360,3 +360,70 @@
   .cup-facts {padding-inline:14px}
   .cup-facts dl {column-gap:6px}
 }
+
+/* Isolated product mock. A continuous sweep, with controls clear of the print. */
+.cup-studio[data-studio] {
+  position:relative;
+  isolation:isolate;
+  background:
+    radial-gradient(ellipse at 20% 17%,#fff9,transparent 59%),
+    radial-gradient(ellipse at 61% 117%,#fff8,transparent 50%),
+    linear-gradient(137deg,#e8edf9,#b9c7e7 79%,#a5b9df);
+}
+.cup-studio[data-studio] figcaption {position:relative;z-index:2;color:var(--ink)}
+.cup-sample,.cup-views,.cup-play {display:flex;align-items:center;gap:7px}
+.cup-page .cup-studio .cup-open,.cup-play button {padding:0 11px;border-radius:999px;font-size:13px;background:#ffffffcf}
+.cup-page .cup-studio .cup-open:hover,.cup-page .cup-play button:hover {color:var(--accent);background:white}
+.cup-studio[data-studio] .cup-stage {width:min(100%,59svh,564px)}
+.cup-studio[data-studio] .cup-surface[data-ground=true]:before {
+  left:21%;
+  width:63%;
+  height:10%;
+  bottom:3%;
+  transform:rotate(-3deg);
+  background:radial-gradient(ellipse closest-side at 42% 48%,#20263d65,#39405e33 47%,transparent 100%);
+  filter:blur(6px);
+}
+.cup-studio[data-studio] .cup-note {color:var(--ink)}
+.cup-studio .cup-basic {font-size:12px}
+.cup-studio .cup-views {margin-top:9px;flex-wrap:wrap;justify-content:center}
+.cup-play button {min-width:64px;min-height:44px;gap:5px}
+.cup-page .work-dialog:has(.cup-studio) {
+  width:min(94vw,1260px);
+  max-height:96dvh;
+  border:none;
+}
+.cup-page .work-dialog:has(.cup-studio)::backdrop {background:rgb(17 21 31 / 58%)}
+.cup-page .work-dialog:has(.cup-studio)>div>header {z-index:3}
+.work-dialog .cup-studio[data-studio] {min-height:calc(94dvh - 53px);justify-content:center;padding:12px}
+.work-dialog .cup-studio[data-studio] .cup-stage {width:min(100%,max(200px,calc(94dvh - 188px)),1050px)}
+.cup-studio[data-detail=true] .cup-note {background:white;padding:3px 10px;border-radius:12px}
+.cup-studio canvas:focus-visible {outline:2px solid var(--accent);outline-offset:2px}
+@media(max-width:950px) {
+  .cup-page .cup-studio .cup-open,.cup-play button {min-height:44px;padding-inline:8px}
+  .cup-sample {font-size:12px;gap:3px}
+}
+@media(max-width:780px) {
+  .cup-studio[data-studio] .cup-stage {width:min(100%,30svh,335px);margin-top:-18px}
+  .cup-studio[data-studio=basic] .cup-stage {margin-top:0;width:min(100%,27svh,335px)}
+  .cup-studio[data-studio] .cup-finish {font-size:0;gap:0}
+  .cup-studio[data-studio] .cup-finish select {font-size:12px;min-width:74px}
+  .cup-studio[data-studio] .cup-views {margin-top:1px}
+  .cup-layout>.cup-studio[data-studio] .cup-play {position:absolute;left:9px;bottom:69px}
+  .cup-layout>.cup-studio[data-studio] .cup-play button {padding:0 6px;font-size:11px;gap:3px;min-width:50px}
+  .cup-studio[data-studio] .cup-tools {max-width:100%}
+  .cup-studio[data-studio] .cup-stage:has(.cup-ruler) {margin-top:0;width:min(90%,26svh,335px)}
+  .work-dialog .cup-studio[data-studio] .cup-stage {width:min(100%,max(180px,calc(94dvh - 250px)));margin:8px 0}
+  .work-dialog .cup-studio[data-studio] {padding:12px 6px;overflow:hidden}
+  .work-dialog .cup-studio[data-studio] .cup-stage:not(:has(.cup-ruler)) {
+    width:min(130%,max(180px,calc(94dvh - 250px)));
+    flex:none;
+  }
+  .work-dialog .cup-studio[data-studio] .cup-note {max-width:85vw}
+  .cup-studio[data-studio] .cup-surface[data-ground=true]:before {filter:blur(3px)}
+  .cup-page .cup-config fieldset {margin-block:8px}
+  .cup-page .cup-config {padding:9px 16px}
+  .cup-page .cup-next {margin-top:8px}
+  .cup-page .cup-title {margin-bottom:9px}
+  .cup-page .cup-stock {padding-bottom:6px}
+}

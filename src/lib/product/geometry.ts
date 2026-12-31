@@ -11,7 +11,7 @@ export function rotate(pose:Pose, dx:number, dy:number):Pose {
 // centred on the outside height. Texture coordinates belong to the paper,
 // rather than to the camera. Closing the seam duplicates the last UV only.
 type Ring={r:number;y:number;nr:number;ny:number;tone:number;v?:number}
-type Vertex={x:number;y:number;z:number;nx:number;ny:number;nz:number;u:number;v:number;tone:number}
+type Vertex={x:number;y:number;z:number;nx:number;ny:number;nz:number;u:number;v:number;tone:number;region:number}
 const turns=128
 const tau=Math.PI*2
 const rad=Math.PI/180
@@ -24,7 +24,7 @@ export function cupMesh(d:CupDimensions) {
   const {foot,shoulder,rise}=wallProfile(d)
   const slope=(shoulder-foot)/rise
   const vertices:Vertex[]=[], triangles:number[]=[]
-  function surface(profile:Ring[]) {
+  function surface(region:number,profile:Ring[]) {
     for (let n=0;n<profile.length;n++) {
       const ring=profile[n]
       const length=Math.hypot(ring.nr,ring.ny)
@@ -32,37 +32,37 @@ export function cupMesh(d:CupDimensions) {
         const angle=tau*(i/turns-.5), sx=Math.sin(angle),cz=Math.cos(angle)
         const k=vertices.length, a=k-turns-1
         vertices.push({x:sx*ring.r,y:ring.y,z:cz*ring.r,nx:sx*ring.nr/length,ny:ring.ny/length,nz:cz*ring.nr/length,
-          u:i/turns,v:ring.v??-1,tone:ring.tone})
+          region,u:i/turns,v:ring.v??-1,tone:ring.tone})
         if (n && i) triangles.push(a-1,a,k,k,a-1,k-1)
       }
     }
   }
-  function roll(radius:number,y:number,halfWidth:number,halfHeight:number,shade:number) {
-    surface(Array.from({length:33},(_,i)=>{
+  function roll(region:number,radius:number,y:number,halfWidth:number,halfHeight:number,shade:number) {
+    surface(region,Array.from({length:33},(_,i)=>{
       const a=tau*i/32
       return {r:radius+Math.cos(a)*halfWidth,y:y+Math.sin(a)*halfHeight,nr:Math.cos(a)/halfWidth,
         ny:Math.sin(a)/halfHeight,tone:shade}
     }))
   }
   // Outside wall, with occlusion under the bead and near the foot.
-  surface([[0,.9],[t*2,.98],[height-bead*3,1],[height-2*bead,.89],[height-bead,.64]]
+  surface(0,[[0,.9],[t*2,.98],[height-bead*3,1],[height-2*bead,.89],[height-bead,.64]]
     .sort((a,b)=>a[0]-b[0]).map(([h,tone])=>({
       r:foot+slope*h,y:bottom+h,nr:1,ny:-slope,tone,v:1-h/(height-bead),
     })))
-  roll(rim/2-bead,top-bead,bead,bead,1)
+  roll(1,rim/2-bead,top-bead,bead,bead,1)
   const innerAt=(y:number)=>foot+slope*y-t
   const inside=(h:number,tone:number)=>({r:innerAt(h),y:bottom+h,nr:-1,ny:slope,tone})
   // A hollow cup with a recessed floor. The inner wall, underside, base
   // annulus and the lower folded edge are separate from the printed shell.
-  surface([inside(floorInset,.48),inside(floorInset+(height-2*bead-floorInset)*.65,.78),
+  surface(2,[inside(floorInset,.48),inside(floorInset+(height-2*bead-floorInset)*.65,.78),
     inside(height-bead*2,.88),inside(height-bead,.8)])
-  surface([inside(0,.83),inside(floorInset-t,.54)])
+  surface(4,[inside(0,.83),inside(floorInset-t,.54)])
   for (const ny of [1,-1]) {
     const h=floorInset-(ny<0?t:0)
-    surface([0,.84,1].map(f=>({r:innerAt(h)*f,y:bottom+h,nr:0,ny,tone:ny===1?.87-.19*f:.94-.23*f})))
+    surface(3,[0,.84,1].map(f=>({r:innerAt(h)*f,y:bottom+h,nr:0,ny,tone:ny===1?.87-.19*f:.94-.23*f})))
   }
-  surface([foot-t,foot].map(r=>({r,y:bottom,nr:0,ny:-1,tone:.96})))
-  roll(foot-t/2,bottom+t/2,t/2,t/2,.96)
+  surface(4,[foot-t,foot].map(r=>({r,y:bottom,nr:0,ny:-1,tone:.96})))
+  roll(4,foot-t/2,bottom+t/2,t/2,t/2,.96)
   return { vertices,triangles,span:Math.hypot(height,rim)*1.025,dimensions:d }
 }
 export type CupMesh=ReturnType<typeof cupMesh>

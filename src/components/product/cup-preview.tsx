@@ -1,7 +1,9 @@
 'use client'
 
 import React, { useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
-import { Rotate3D, RotateCcw, RotateCw } from 'lucide-react'
+import { Expand, Orbit, Pause, Rotate3D, RotateCcw, RotateCw, ZoomIn, ZoomOut } from 'lucide-react'
+import { WorkDialog } from '@/components/ui/work-dialog'
+import { createStudio, type Studio } from '@/lib/product/studio'
 import { cupMesh, finishes, front, rotate, renderCup, type Finish, type Pose, type PrintMask } from '@/lib/product/geometry'
 import { inks, samplePrint, type Colour } from '@/lib/product/artwork'
 import type { CupDimensions } from '@/lib/product/catalog'
@@ -73,20 +75,82 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
   const [dragging,setDragging]=useState(false)
   const [ruler,setRuler]=useState(false)
   const hint=useId()
-  const size=dragging?428:920
+  const light=useRef<Studio|null>(null)
+  const expand=useRef<HTMLButtonElement>(null)
+  const closed=useRef(false)
+  const anim=useRef(0)
+  const [simple,setSimple]=useState(false)
+  const [expanded,setExpanded]=useState(false)
+  const [magnify,setMagnify]=useState(false)
+  const [spinning,setSpinning]=useState(false)
+  const size=dragging||spinning?(expanded?912:640):expanded?1700:1104
+  useLayoutEffect(()=>{
+    try {light.current=createStudio(mesh)}
+    catch {light.current=null}
+    return ()=>{
+      cancelAnimationFrame(anim.current)
+      light.current?.dispose()
+      light.current=null
+    }
+  },[mesh])
+  useLayoutEffect(()=>{
+    if(!expanded&&closed.current){
+      closed.current=false
+      expand.current?.focus({preventScroll:true})
+    }
+  },[expanded])
   useLayoutEffect(()=>{
     const target=canvas.current
     const painted=paintSurface(target,ctx=>{
       if (!print&&!sample.current) sample.current=samplePrint()
+      const mask=print??sample.current
+      if(light.current&&mask){
+        try {
+          light.current.draw(ctx,pose,mask,inks[ink].rgb,finish,ruler,magnify)
+          return
+        } catch {
+          light.current.dispose()
+          light.current=null
+        }
+      }
+      setSimple(true)
+      setMagnify(false)
       const image=ctx.createImageData(size,size)
-      renderCup(mesh,pose,size,print??sample.current,inks[ink].rgb,image.data,new Float32Array(size*size),finish)
+      renderCup(mesh,pose,size,mask,inks[ink].rgb,image.data,new Float32Array(size*size),finish)
       ctx.putImageData(image,0,0)
     })
     if (!painted) {unavailable();return}
     target?.addEventListener('contextlost',unavailable)
     return ()=>target?.removeEventListener('contextlost',unavailable)
-  },[mesh,pose,ink,print,size,finish,unavailable])
+  },[mesh,pose,ink,print,size,finish,unavailable,expanded,magnify,ruler])
+  function stop(){
+    cancelAnimationFrame(anim.current)
+    setSpinning(false)
+  }
+  function rotateOnce(){
+    if(spinning){stop();return}
+    const start=performance.now(),initial=pose
+    setRuler(false)
+    setSpinning(true)
+    const step=(time:number)=>{
+      const t=Math.min(1,Math.max(0,(time-start)/5400))
+      if(t>=1){setPose(initial);setSpinning(false);return}
+      const ease=t-Math.sin(2*Math.PI*t)*.1
+      setPose(rotate(initial,360*ease,6*Math.sin(t*2*Math.PI)))
+      anim.current=requestAnimationFrame(step)
+    }
+    anim.current=requestAnimationFrame(step)
+  }
+  function close(){
+    stop()
+    drag.current=null
+    setDragging(false)
+    setMagnify(false)
+    closed.current=true
+    setExpanded(false)
+  }
   function turn(dx:number,dy:number) {
+    stop()
     setRuler(false)
     setPose(current=>rotate(current,dx,dy))
   }
@@ -96,29 +160,34 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
       case 'ArrowLeft': turn(-15,0); break
       case 'ArrowUp': turn(0,15); break
       case 'ArrowDown': turn(0,-15); break
-      case 'Home':setPose(front);setRuler(false);break
-      case 'End':setPose({yaw:359,tilt:pose.tilt});setRuler(false);break
+      case 'Home':stop();setMagnify(false);setPose(front);setRuler(false);break
+      case 'End':stop();setPose({yaw:359,tilt:pose.tilt});setRuler(false);break
       default:return
     }
     event.preventDefault()
   }
   const yaw=Math.round(pose.yaw)%360
-  return <figure className="cup-studio">
+  const viewer=<figure className="cup-studio" data-studio={simple?'basic':'paper'} data-detail={magnify}>
+
     <figcaption>
-      <Rotate3D size={17} aria-hidden/>{print?'選択中の画像':'サンプル柄'}
+      <span className="cup-sample"><Rotate3D size={17} aria-hidden/>{print?'選択中の画像':'サンプル柄'}</span>
       <label className="cup-finish">質感の比較
         <select value={finish} onChange={e=>setFinish(e.currentTarget.value as Finish)}>
           {(Object.keys(finishes) as Finish[]).map(f=><option key={f} value={f}>{finishes[f]}</option>)}
         </select>
       </label>
+      {!expanded&&<button type="button" className="cup-open" aria-label="大きく見る" ref={expand}
+        onClick={()=>{stop();setExpanded(true)}}><Expand size={17} aria-hidden/>拡大</button>}
     </figcaption>
+    {simple&&<p className="cup-basic" role="status">高精細表示を利用できないため、簡易3Dで表示中です。</p>}
     <div className="cup-stage">
-      <div className="cup-surface" data-ground={Math.abs(pose.tilt)<42&&!ruler}>
+      <div className="cup-surface" data-ground={Math.abs(pose.tilt)<42&&!ruler&&!magnify}>
         <canvas ref={canvas} width={size} height={size} tabIndex={0} role="slider" aria-label="紙カップの3D回転"
           aria-describedby={hint} aria-valuemin={0} aria-valuemax={359} aria-valuenow={yaw}
           aria-valuetext={`横 ${yaw} 度、傾き ${Math.round(pose.tilt)} 度`}
           onKeyDown={byKey} onPointerDown={e=>{
             if (e.button!==0||drag.current) return
+            stop()
             e.currentTarget.setPointerCapture(e.pointerId)
             drag.current={id:e.pointerId,x:e.clientX,y:e.clientY,start:pose}
           }} onPointerMove={e=>{
@@ -138,12 +207,23 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
       <span className="cup-sr" id={hint}>左右キーで回転、上下キーで傾けます。Homeキーで正面に戻ります。</span>
       <span aria-live="polite" className="cup-note">{finish==='matte'?'ドラッグで回転':finishes[finish]+'は表示のみ。見積は単色です。'}</span>
     </div>
-    <div className="cup-tools" role="group" aria-label="見る角度">
+    <div className="cup-views">
+      <div className="cup-play">
+        <button type="button" onClick={rotateOnce} aria-label={spinning?'回転を止める':'一周回す'}>
+          {spinning?<Pause size={17} aria-hidden/>:<Orbit size={17} aria-hidden/>}{spinning?'停止':'360°'}
+        </button>
+        {expanded&&!simple&&<button type="button" onClick={()=>{stop();setRuler(false);setMagnify(!magnify)}} aria-pressed={magnify}>
+          {magnify?<ZoomOut size={17} aria-hidden/>:<ZoomIn size={17} aria-hidden/>}{magnify?'全体を見る':'質感を見る'}
+        </button>}
+      </div>
+      <div className="cup-tools" role="group" aria-label="見る角度">
       <button type="button" aria-label="左に回す" onClick={()=>turn(-30,0)}><RotateCcw size={17}/></button>
       {angles.map(({label,pose:angle})=><button type="button" key={label}
         aria-pressed={label==='寸法'?ruler:!ruler&&pose.yaw===angle.yaw&&pose.tilt===angle.tilt}
-        onClick={()=>{setRuler(label==='寸法');setPose(angle)}}>{label}</button>)}
+        onClick={()=>{stop();setMagnify(false);setRuler(label==='寸法');setPose(angle)}}>{label}</button>)}
       <button type="button" aria-label="右に回す" onClick={()=>turn(30,0)}><RotateCw size={17}/></button>
     </div>
+    </div>
   </figure>
+  return expanded?<WorkDialog title="立体見本" close={close}>{viewer}</WorkDialog>:viewer
 }
