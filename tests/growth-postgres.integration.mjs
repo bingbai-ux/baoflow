@@ -69,6 +69,31 @@ const model={...mockPlanner,async generate(input,signal){
   return mockPlanner.generate(input,signal)
 }}
 
+// Compare the committed evidence even after a withdrawal. The 5-unit cap
+// is shared by the exercise and has no daily reset.
+async function checkSaved(db,draft,verdict,withdrawals){
+  const request=started.eventId
+  assert.equal(draft.requestId,request)
+  assert.equal(draft.writerId,sales.actorId)
+  assert.notEqual(draft.writerId,reviewer.actorId)
+  assert.ok(Number.isSafeInteger(draft.at)&&Number.isSafeInteger(verdict.at)&&draft.at<=verdict.at)
+  assert.deepEqual(verdict,{...accepted,requestId:request,reviewerId:reviewer.actorId,at:verdict.at})
+  const {rows}=await db.query(`select d.draft,d.assignment,d.state,d.units,d.assessment,v.original,
+      w.status,w.kind,w.request_id,w.result_id,w.attempts,w.owner_id,w.source_id,w.revision,
+      l.policy->'maxUnits' as budget,
+      (select count(*) from bao_jobs.work where request_id=$1) as requests,
+      (select count(*) from test_growth.drafts) as drafts,
+      (select count(*) from test_growth.verdicts) as verdicts,
+      (select count(*) from test_growth.withdrawals where request=$1) as withdrawals
+    from test_growth.drafts d join bao_jobs.work w on d.job=w.id
+    join test_growth.verdicts v on d.request=v.request
+    cross join test_growth.limits l where d.request=$1`,[request])
+  assert.deepEqual(rows,[{draft,assignment:draft.assignment,state:'received',units:2,assessment:verdict,original:verdict,
+    status:'done',kind:'draft',request_id:request,result_id:request,attempts:1,
+    owner_id:sales.actorId,source_id:started.sourceId,revision:started.revision,budget:5,
+    requests:1,drafts:1,verdicts:1,withdrawals}])
+}
+
 // Release only after PostgreSQL observes the other process actually waiting
 // for this backend. Missing contention and timeouts both fail the test.
 async function waitForLock(first,pid){
@@ -129,7 +154,8 @@ async function isolated(run){
 async function marketing(project){
   const first=session(project),second=session(project)
   let original,verdict,midnight,firstPid,secondPid
-  const campaign=flow=>flow.campaign(sales,started.eventId,(lead,date)=>({lead,date}))
+  const dates=[]
+  const campaign=flow=>flow.campaign(sales,started.eventId,(lead,date)=>{dates.push(date);return {lead,date}})
   try{
     step='independent connections and pinned queue'
     firstPid=Number(await first.sql(bootstrap))
@@ -165,6 +191,7 @@ async function marketing(project){
     const sessionJob=isolatedJob(gate,record,model,policy)
     const {flow:worker}=sessionJob
     original=await worker.prepare(started,sales)
+    assert.equal(original.assignment,'marketing')
     assert.match(await admission,/上限/)
     assert.equal(await second.sql(total),'1|2|0')
     assert.equal(calls,1)
@@ -174,19 +201,19 @@ async function marketing(project){
     assert.deepEqual(await observer.prepare(started,sales),original)
     await worker.review(reviewer,started.eventId,accepted)
     assert.match(await assessment,/審査の最新|審査済み/)
-    assert.equal(await second.sql(total),'1|2|1')
-    assert.deepEqual(await worker.handoff(sales,started.eventId),started.lead)
-    step='hold a decision at midnight without withdrawing or reserving again'
     assert.equal(worker.reviews.length,1)
     verdict=worker.reviews[0]
+    await checkSaved(right,original,verdict,0)
+    assert.deepEqual(await worker.handoff(sales,started.eventId),started.lead)
+    step='hold a decision at midnight without withdrawing or reserving again'
     midnight=Date.parse(dateInJapan(new Date(verdict.at))+'T00:00:00+09:00')+day
     assert.ok(midnight>verdict.at && midnight<Date.parse(record.guide.validUntil))
     let samples=0
     sessionJob.source.now=()=>++samples===1?midnight-1:midnight
     await assert.rejects(campaign(worker),/時刻.*保留/)
     assert.equal(samples,2)
-    assert.equal(await second.sql(total),'1|2|1')
-    assert.equal(await second.sql('select count(*) from test_growth.withdrawals'),'0')
+    assert.deepEqual(dates,[])
+    await checkSaved(right,original,verdict,0)
     assert.equal(calls,1)
     step='shut down original clients'
   }finally{await Promise.all([first.close(),second.close()])}
@@ -205,18 +232,31 @@ async function marketing(project){
     assert.deepEqual(await worker.flow.prepare(started,sales),original)
     assert.deepEqual(await worker.flow.handoff(sales,started.eventId),started.lead)
     step='resume the same reviewed draft on the new day'
-    assert.deepEqual(await campaign(worker.flow),{lead:started.lead,date:dateInJapan(new Date(midnight))})
+    const reviewDay=dateInJapan(new Date(verdict.at))
+    const nextDay=new Date(Date.parse(reviewDay)+day).toISOString().slice(0,10)
+    assert.deepEqual(await campaign(worker.flow),{lead:started.lead,date:nextDay})
     assert.deepEqual(worker.flow.reviews,[verdict])
-    assert.equal(await resumed.sql(total),'1|2|1')
-    assert.equal(await resumed.sql('select count(*) from test_growth.withdrawals'),'0')
+    await checkSaved(db,original,verdict,0)
     assert.equal(calls,1)
+    // The alternate queue lease still uses real database time.
     await assert.rejects(isolatedJob(db,alternate,model,policy).flow.prepare(other,sales),/上限/)
-    assert.equal(await resumed.sql(total),'1|2|1')
+    await checkSaved(db,original,verdict,0)
     assert.equal(await resumed.sql("select count(*) from bao_jobs.work where kind<>'draft'"),'0')
+    step='licence expiry retires the original marketing review'
+    worker.source.now=()=>Date.parse(record.guide.validUntil)
+    await assert.rejects(campaign(worker.flow),/有効期限/)
+    await checkSaved(db,original,verdict,1)
+    // Even a fresh reader presented with the original, in-date evidence
+    // must see the withdrawal and refuse the old verdict.
+    const stale=revive()
+    stale.source.now=()=>midnight
+    await assert.rejects(stale.flow.prepare(started,sales),/結果不明・停止中または異なる受付/)
+    assert.deepEqual(dates,[nextDay])
     step='withdrawn permission and edited text'
     worker.source.growth=async()=> 'stopped'
-    await assert.rejects(worker.flow.handoff(sales,started.eventId),/保留/)
-    await assert.rejects(isolatedJob(db,{...record,approvedUse:false},model,policy).flow.prepare(started,sales),/保留/)
+    await assert.rejects(worker.flow.handoff(sales,started.eventId),/連絡を保留/)
+    await assert.rejects(isolatedJob(db,{...record,approvedUse:false},model,policy).flow.prepare(started,sales),/連絡を保留/)
+    await checkSaved(db,original,verdict,1)
     await resumed.sql("update test_growth.drafts set draft=jsonb_set(draft,'{text}',to_jsonb('差し替え'::text))")
     await assert.rejects(revive().flow.prepare(started,sales),/原稿または利用量/)
     assert.equal(calls,1)
@@ -231,10 +271,8 @@ async function salesWithdrawal(project){
   const first=session(project),second=session(project)
   const job=db=>isolatedJob(db,record,model,policy,'sales')
   const before=calls
-  const cancelled=`select count(*) from test_growth.withdrawals w join test_growth.verdicts v
-    on w.request=v.request where v.original->>'decision'='recommend'`
   const stopped=/結果不明・停止中または異なる受付/
-  let firstPid,secondPid
+  let firstPid,secondPid,draft,verdict
   try{
     firstPid=Number(await first.sql(bootstrap))
     secondPid=Number(await second.sql(bootstrap))
@@ -243,13 +281,12 @@ async function salesWithdrawal(project){
     await setupArchive(left,policy)
     await claimDraft(left,started)
     const {flow,source}=job(left)
-    const draft=await flow.prepare(started,sales)
+    draft=await flow.prepare(started,sales)
     assert.equal(draft.assignment,'sales')
-    await flow.review(reviewer,started.eventId,accepted)
+    verdict=await flow.review(reviewer,started.eventId,accepted)
     const release=()=>flow.handoff(sales,started.eventId,'sales')
     assert.deepEqual(await release(),started.lead)
-    assert.equal(await second.sql(total),'1|2|1')
-    assert.equal(await second.sql(cancelled),'0')
+    await checkSaved(right,draft,verdict,0)
 
     step='sales withdrawal during final handoff'
     // Pause after the first read has genuinely returned the approved draft.
@@ -269,7 +306,7 @@ async function salesWithdrawal(project){
     archive.read=async binding=>{
       archive.read=read
       const saved=await read(binding)
-      assert.equal(saved.assessment.decision,'recommend')
+      assert.deepEqual(saved.assessment,verdict)
       withdrawal=assert.rejects(observer.flow.prepare(started,sales),/連絡を保留/)
       // A failed observer must also wake the reader instead of hanging.
       await Promise.race([writing,withdrawal])
@@ -278,7 +315,7 @@ async function salesWithdrawal(project){
     await assert.rejects(release(),stopped)
     await withdrawal
     assert.ok(waited)
-    assert.equal(await first.sql(cancelled),'1')
+    await checkSaved(left,draft,verdict,1)
     await assert.rejects(release(),stopped)
   }finally{await Promise.all([first.close(),second.close()])}
 
@@ -287,9 +324,9 @@ async function salesWithdrawal(project){
   try{
     const pid=Number(await reopened.sql(bootstrap))
     assert.ok(Number.isSafeInteger(pid)&&pid>0&&pid!==firstPid&&pid!==secondPid)
-    await assert.rejects(job(exerciseConnection(reopened.sql)).flow.prepare(started,sales),stopped)
-    assert.equal(await reopened.sql(total),'1|2|1')
-    assert.equal(await reopened.sql(cancelled),'1')
+    const db=exerciseConnection(reopened.sql)
+    await assert.rejects(job(db).flow.prepare(started,sales),stopped)
+    await checkSaved(db,draft,verdict,1)
     assert.equal(await reopened.sql("select count(*) from bao_jobs.work where kind<>'draft'"),'0')
     assert.equal(calls,before+1)
   }finally{await reopened.close()}
@@ -297,4 +334,4 @@ async function salesWithdrawal(project){
 
 await isolated(marketing)
 await isolated(salesWithdrawal)
-console.log('PASS isolated growth: marketing 4 verified waits, sales 1 withdrawal wait. Each used 2 backends, 1 draft, 1 review, 2/5 units. Fresh backends recovered marketing across midnight and held sales. Both sandboxes removed.')
+console.log('PASS isolated growth: marketing 4 verified waits, sales 1 withdrawal wait. Each used 2 backends, 1 reviewed draft, 2/5 units. Marketing resumed once on the next JST day. Licence expiry and sales stop each persisted one withdrawal. Both sandboxes removed.')
