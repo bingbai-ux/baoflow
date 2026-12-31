@@ -1,0 +1,105 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { buyer, cupOffer, paperCup } from './fixtures/standard-cup'
+import { balance, plan } from './fixtures/finance-warehouse'
+import { episodes, measure, metrics, reviewBase, starts, windowDays, type Gate, type Outcome } from './fixtures/finance-r3'
+import { estimateUsage, type UsageAuthority, type UsageSignal } from '../src/lib/finance/usage'
+import type { Arrival, Balance, Forecast } from '../src/lib/finance/warehouse'
+
+const ms=86400000
+const day=(n:number)=>new Date(Date.parse('2027-03-08')+n*ms).toISOString().slice(0,10)
+const reserved=13
+type Known={id:string;at:number;free:number;gate:Gate;input:'pos'|'dispatch'|'declare';past:number[];
+  monthly?:number;inbound?:Pick<Arrival,'eta'|'confidence'|'quantity'>}
+
+// No demand at or after the cutoff, actual receipt date, future ETA changes,
+// prices, future issue amounts or other cutoffs are arguments to this function.
+function predict({id,at,free,gate,input,past,monthly,inbound}:Known){
+  const asOf=day(at),revision=at+1,now=Date.parse(asOf)
+  const {clientId,sku,specRevision,packingRevision}=plan
+  const key={clientId,sku,specRevision,packingRevision,unit:paperCup.unit}
+  const holding={...key,itemId:'stock-'+id,locationId:'site-'+id}
+  const consentId='consent-'+id,consentRevision=id==='regrant'&&at===3?2:1
+  const record={...key,recordedAt:new Date(now).toISOString(),revision,consentId,consentRevision,evidenceId:'usage-'+id}
+  const daysKnown=past.map((quantity,i)=>{
+    const date=day(at-windowDays+i)
+    return {evidenceId:id+'-'+date,from:date,through:date,quantity}
+  })
+  const issues=input==='dispatch'?daysKnown.map(row=>({
+    id:row.evidenceId,requestId:'issue-'+row.evidenceId,clientId,item_id:holding.itemId,
+    quantity_unit:holding.unit,occurred_on:row.from,quantity_delta:-row.quantity,
+  })):[]
+  const counted=free+reserved
+  const state:Balance={...balance,holding,counted,stock:{...balance.stock,id:holding.itemId,
+    quantity_on_hand:counted,reserved_quantity:reserved,updated_at:record.recordedAt,cartons_verified:false},
+    reservations:[{...holding,state:'held',requestId:'reserved',quantity:reserved},
+      ...issues.map(row=>({...holding,state:'shipped' as const,requestId:row.requestId,quantity:-row.quantity_delta}))],
+    dispatches:issues}
+  const forecast:Forecast={...plan,...holding,revision,asOf,consentId,
+    arrivals:inbound?[{...holding,...inbound,orderId:'eta-'+id}]:[],
+    history:input==='pos'&&gate!=='missing'?daysKnown.map(row=>({...holding,...row,consentId,source:'pos'})):[]}
+  const item={...holding,...record,from:day(at-windowDays),through:day(at-1),scope:'stock-item' as const,
+    ids:daysKnown.map(row=>row.evidenceId),quantity:past.reduce((a,b)=>a+b,0)}
+  let signal:UsageSignal|null
+  if(gate==='missing')signal=null
+  else if(input==='declare'){
+    assert.ok(monthly)
+    signal={...record,scope:'all-sites',source:'declared-estimate',period:'month',quantity:monthly,scale:1}
+  }else if(input==='dispatch'){
+    signal={...item,source:'dispatch-estimate',complete:gate!=='incomplete',transfersExcluded:gate!=='transfer',
+      returnsExcluded:gate!=='return',assumption:'same-pace'}
+  }else signal={...item,source:'pos'}
+  const current=gate==='revoked'?null:gate==='old'&&signal?{...signal,revision:revision+1}:structuredClone(signal)
+  const authority:UsageAuthority={...holding,actorId:buyer.actorId,purpose:'replenishment',consentId,consentRevision,
+    evidenceId:record.evidenceId,scope:input==='declare'?'all-sites':'stock-item',
+    allSitesPool:input==='declare'&&gate!=='scope',active:gate!=='revoked',record:current,
+    fromMs:Date.parse(day(consentRevision===2?at:-14)),untilMs:gate==='expired'?now:Date.parse(day(15))}
+  const result=estimateUsage(buyer,{...cupOffer,price:null},state,forecast,signal,authority,now)
+  if(gate!=='ok'){
+    assert.equal(result.state,'unknown',id+' '+asOf)
+    assert.deepEqual([result.stockoutOn,result.reorderBy,result.quantity],[null,null,null])
+    assert.equal('projection' in result,false)
+    return null
+  }
+  assert.equal(result.state,'forecast',id+' '+asOf)
+  assert.equal(result.projection.available,free)
+  assert.equal(result.confidence,input==='declare'?'reported':input==='dispatch'?'proxy':'observed')
+  if(input!=='pos')assert.notEqual(result.action,'propose')
+  const {total,days}=result.projection
+  return {action:result.action,quantity7:total*windowDays/days,
+    shortOffset:result.stockoutOn===null?null:(Date.parse(result.stockoutOn)-now)/ms}
+}
+
+test('固定した合成11系列で毎朝7日先までの欠品・誤差と保留を分離する',t=>{
+  const rows:Outcome[]=[]
+  for(const episode of episodes){
+    const {id,inbound,input,requested}=episode
+    const history=input.kind==='declare'?[]:[...input.past]
+    let free=episode.free
+    assert.equal(requested.length,starts.length+windowDays-1)
+    if(episode.gates)assert.equal(episode.gates.length,starts.length)
+    if(inbound)assert.equal(inbound.knownEta.length,starts.length)
+    if(input.kind!=='declare')assert.equal(input.past.length,windowDays)
+    if(input.kind==='dispatch')assert.equal(input.nextIssues.length,starts.length-1)
+    for(const at of starts){
+      const estimate=predict({id,at,free,input:input.kind,gate:episode.gates?.[at]??'ok',
+        monthly:input.kind==='declare'?input.monthly:undefined,past:history.slice(-windowDays),
+        inbound:inbound&&{eta:day(inbound.knownEta[at]),confidence:inbound.confidence,quantity:inbound.units}})
+      rows.push(measure(episode,at,free,estimate))
+      // Only after scoring, close today for the next opening count.
+      if(inbound?.received===at)free+=inbound.units
+      const fulfilled=Math.min(free,requested[at])
+      if(input.kind==='pos')history.push(fulfilled)
+      if(input.kind==='dispatch'&&at<starts.length-1)history.push(input.nextIssues[at])
+      free-=fulfilled
+    }
+  }
+  assert.equal(rows.length,44)
+  const summary=metrics(rows)
+  assert.equal(summary.n,summary.evaluated+summary.hold)
+  assert.equal(summary.evaluated,summary.hit+summary.clear+summary.miss+summary.falseAlarm)
+  t.diagnostic('base '+reviewBase)
+  t.diagnostic('all '+JSON.stringify(summary))
+  for(const n of starts)t.diagnostic(day(n)+' '+JSON.stringify(metrics(rows.filter(row=>row.at===n))))
+  for(const {id} of episodes)t.diagnostic(id+' '+JSON.stringify(metrics(rows.filter(row=>row.id===id))))
+})
