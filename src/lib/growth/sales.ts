@@ -35,6 +35,7 @@ function fingerprint({record:r,product:p}:Snapshot,company:ReturnType<typeof com
 }
 
 type Current={binding:Binding; event:LeadEvent; draft:Draft; attempt:number}
+class DayBoundary extends Error {}
 class AuthorizationChanged extends Error {
   constructor(reason='利用許可または内容が変わりました。再審査まで保留です'){super(reason)}
 }
@@ -170,8 +171,9 @@ export class SalesFlow {
     // business day. Elapsed milliseconds are normal, a rewind is not.
     const observe=(at:number,draft:Draft,review:Assessment)=>{
       if(!validTime(draft.at) || !validTime(review.at) ||
-          draft.at>review.at || review.at>start || at<previous || (at!==previous && dateInJapan(new Date(at))!==day))
+          draft.at>review.at || review.at>start || at<previous)
         throw Error(hold)
+      if(at!==previous && dateInJapan(new Date(at))!==day)throw new DayBoundary(hold)
       previous=at
     }
     await this.#release(scope,requestId,'marketing',()=>undefined,observe)
@@ -188,16 +190,25 @@ export class SalesFlow {
       throw Error('独立審査を通過した下書きを確認してください')
     // Check the same samples used by consent and rights, including either
     // side of a queue read. A separate poll could miss a single bad sample.
+    // A date change cancels this decision, not the customer's permission.
+    // Finish only the permission and withdrawal checks at the observed boundary.
+    // Never pass that timestamp to a cost decision or a later attempt.
+    let boundary:{at:number; reason:DayBoundary}|undefined
     const now=observe?()=>{
+      if(boundary)return boundary.at
       const at=this.#decisionTime()
-      observe(at,current.draft,last)
+      try{observe(at,current.draft,last)}
+      catch(error){
+        if(!(error instanceof DayBoundary))throw error
+        boundary={at,reason:error}
+      }
       return at
     }:undefined
     const {authorization,validUntil}=await this.#verify(current,scope,false,false,now)
+    if(boundary)throw boundary.reason
     const check=()=>{
-      if(this.#authorization()!==authorization)throw new AuthorizationChanged()
       const at=this.#decisionTime()
-      if(!withinRights(validUntil,at))throw new AuthorizationChanged()
+      if(this.#authorization()!==authorization || !withinRights(validUntil,at))throw new AuthorizationChanged()
       if(current!==this.#current || this.engine.stopped || this.#withdrawn.has(requestId))
         throw Error('受付の最新状態を照合してください。引渡しは保留です')
       observe?.(at,current.draft,last)

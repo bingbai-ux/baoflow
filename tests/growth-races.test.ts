@@ -154,6 +154,59 @@ test('集客 | 許諾・素材を含む全照合の途中で一度だけ翌日�
   }
 })
 
+test('集客 | 照合が日本時間の翌日にまたがっても許可を撤回せず、同じ受付で翌日に再照合する',async()=>{
+  const midnight=Date.parse('2027-01-06T00:00:00+09:00')
+  const scenario=async(position:number)=>{
+    const {owner,flow,state}=sharedReview('marketing')
+    await approve(flow,owner)
+    let samples=0
+    owner.now=()=>++samples>=position?midnight:midnight-1
+    const propose=()=>adviseCurrentGrowth(director,flow,sales,key,campaignCosts(facts,costs))
+    if(position!==Infinity){
+      await assert.rejects(propose(),/時刻.*保留/,String(position))
+      assert.equal(samples,position)
+      assert.equal(state.withdrawn,false,'日付だけで撤回した読取位置 '+position)
+    }
+    const current=await propose()
+    assert.deepEqual([current.bookedJpy,current.proposalJpy,flow.reviews.length],[2533,300,1])
+    return samples
+  }
+  const samples=await scenario(Infinity)
+  assert.ok(samples>2)
+  for(let position=2;position<=samples;position++)await scenario(position)
+})
+
+test('集客 | 日付とともに変わった許諾と素材期限は旧審査で再開しない',async()=>{
+  const midnight=Date.parse('2027-01-06T00:00:00+09:00')
+  const normal=sharedReview('marketing')
+  await approve(normal.flow,normal.owner)
+  let total=0
+  normal.owner.now=()=>{total++;return midnight-1}
+  await adviseCurrentGrowth(director,normal.flow,sales,key,campaignCosts(facts,costs))
+  for(const cause of ['本人の停止','素材期限','利用条件の改訂'])for(let position=2;position<=total;position++){
+    const where=cause+' '+position
+    const {owner,flow,state}=sharedReview('marketing')
+    if(cause==='素材期限')owner.record={...owner.record,guide:{...owner.record.guide,validUntil:'2027-01-06T00:00:00+09:00'}}
+    await approve(flow,owner)
+    const original=owner.record
+    let samples=0
+    owner.now=()=>{
+      if(++samples===position){
+        if(cause==='本人の停止')owner.decision='stopped'
+        if(cause==='利用条件の改訂')owner.record={...original,authorizationRevision:2}
+      }
+      return samples<position?midnight-1:midnight
+    }
+    const propose=()=>adviseCurrentGrowth(director,flow,sales,key,campaignCosts(facts,costs))
+    await assert.rejects(propose(),/保留|停止|期限|許可|照合|素材|担当/,where)
+    assert.equal(state.withdrawn,true,where)
+    owner.decision='allowed'
+    owner.record=original
+    owner.now=()=>midnight-1
+    await assert.rejects(propose(),/撤回|停止|保留/,where)
+  }
+})
+
 test('集客 | 最終の受付・費用照合で日付が変わる、時刻が戻る、または不明なら判定を返さない',async()=>{
   for(const mode of ['受付で翌日','費用で翌日','同日に逆行','時刻不明','同日に進行']){
     const {source,flow}=exercise(pilot,mockPlanner,'marketing')
