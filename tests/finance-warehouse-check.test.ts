@@ -6,12 +6,11 @@ import { join } from 'node:path'
 import { PGlite } from '@electric-sql/pglite'
 import type { Candidate } from '../src/lib/finance/accounting'
 import { exerciseNow, sales } from './fixtures/standard-cup'
-import { officer } from './fixtures/finance'
 import { bill, terms, statement } from './fixtures/finance-warehouse'
-import { checkWarehouse, warehouseCheckTable, warehouseExample, warehouseRef, type Documents,
+import { checkWarehouse, transferWarehouse, warehouseSetup, warehouseExample, warehouseRef, type Documents,
   type WarehouseRead } from './fixtures/finance-warehouse-check'
 
-const {docs,ref,assignment,packet,request,corrected}=warehouseExample()
+const {docs,ref,assignment,packet,request,corrected,officer,successor,transferred}=warehouseExample()
 const saved=async(db:PGlite)=>(await db.query<{request_id:string;candidate:Candidate;
   evidence:Pick<WarehouseRead,'assignment'|'documents'>}>(
   'select request_id,candidate,evidence from exercise_warehouse_check')).rows
@@ -19,7 +18,7 @@ const saved=async(db:PGlite)=>(await db.query<{request_id:string;candidate:Candi
 test('倉庫月報と会計 | 原本、入数、実棚、担当、照合時点を独立に確認し、不足時は確認記録なし',async()=>{
   const db=new PGlite()
   try{
-    await db.exec(warehouseCheckTable)
+    await db.exec(warehouseSetup('pglite'))
     const record=(patch:Partial<WarehouseRead>)=>checkWarehouse(db,officer,request,ref,()=>({...packet,...patch}),'record')
     const altered=(patch:Partial<Documents>)=>record({documents:{...docs,...patch}})
     assert.deepEqual(await checkWarehouse(db,officer,request,ref,()=>packet,'read'),{state:'missing'})
@@ -48,6 +47,7 @@ test('倉庫月報と会計 | 原本、入数、実棚、担当、照合時点�
     await assert.rejects(checkWarehouse(db,officer,request,ref,
       ()=>++reads===3?{...packet,assignment:null}:packet,'record'),/照合中/)
     assert.equal(reads,3)
+    assert.deepEqual((await db.query('select id from bao_jobs.work')).rows,[])
     assert.deepEqual(await saved(db),[])
     // Both requests run on one PGlite connection. This is not a lock-contention test.
     const pair=await Promise.all([record({}),record({})])
@@ -62,7 +62,7 @@ test('倉庫月報と会計 | 原本、入数、実棚、担当、照合時点�
 test('倉庫月報と会計 | 存在しない日、時差のない時刻、発行前と未来の原本は確認に使えない',async()=>{
   const db=new PGlite()
   try{
-    await db.exec(warehouseCheckTable)
+    await db.exec(warehouseSetup('pglite'))
     const at=(asOf:string,created_at=bill.created_at,issue_date=bill.input.issue_date)=>{
       const documents={...docs,asOf,invoice:{...bill,created_at,input:{...bill.input,issue_date}}}
       const current=warehouseRef(documents)
@@ -92,7 +92,7 @@ test('倉庫月報と会計 | 保存応答を失って再起動。別番号・�
   const dir=await mkdtemp(join(tmpdir(),'bao-warehouse-check-'))
   let db=new PGlite(dir)
   try{
-    await db.exec(warehouseCheckTable)
+    await db.exec(warehouseSetup('pglite'))
     const record=()=>checkWarehouse(db,officer,request,ref,()=>packet,'record')
     const read=(patch:Partial<WarehouseRead>={})=>checkWarehouse(db,officer,request,ref,()=>({...packet,...patch}),'read')
     // Drop the committed answer at the caller boundary. The next operation
@@ -149,6 +149,74 @@ test('倉庫月報と会計 | 保存応答を失って再起動。別番号・�
     assert.match(duplicate.reason,/最新版と処理番号/)
     assert.deepEqual(await read({attempts,journals:[journal]}),{state:'matched',externalId:journal.externalId})
     assert.deepEqual(await saved(db),rows)
+    const held=await read()
+    assert.ok(held.state==='review' && 'holdId' in held)
+    assert.equal((await checkWarehouse(db,officer,request,ref,()=>packet,{resume:held.holdId})).state,'resumed')
     assert.deepEqual(await read(),restored)
+  }finally{await db.close();await rm(dir,{recursive:true,force:true})}
+})
+
+test('倉庫月報と会計 | 担当交替、再起動、古い再開指示を経ても共通ジョブと確認記録は1件',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'bao-warehouse-transfer-'))
+  let db=new PGlite(dir)
+  try{
+    await db.exec(warehouseSetup('pglite'))
+    const first=()=>checkWarehouse(db,officer,request,ref,()=>packet,'record')
+    const next=(mode:Parameters<typeof checkWarehouse>[5],read:()=>WarehouseRead=()=>transferred)=>
+      checkWarehouse(db,successor,request,ref,read,mode)
+    const original=await first()
+    assert.equal(original.state,'recorded')
+    const rows=await saved(db)
+    await assert.rejects(next('read'),/担当割当/)
+    // A real assignment in this deal gives no authority over a different task.
+    const other='70000000-0000-4000-8000-000000000006'
+    await db.exec(`insert into bao_handoffs.tasks(id,thread_id,deal_id,client_id,subject,subject_id,party,owner_id,
+      action,importance,due_at,opened_at,opened_by)
+      select '${other}','${other}',deal_id,client_id,subject,subject_id,party,'${successor.actorId}',
+        '別の確認',importance,due_at,opened_at,opened_by from bao_handoffs.tasks where id='${ref.taskId}'`)
+    const unrelated={...ref,taskId:other}
+    await assert.rejects(checkWarehouse(db,successor,request,unrelated,()=>({...transferred,
+      assignment:{id:other,actorId:successor.actorId,ref:unrelated}}),'record'),/受付番号と担当割当/)
+    assert.deepEqual(await first(),{...original,state:'existing'})
+    await assert.rejects(checkWarehouse(db,officer,request,ref,()=>({...packet,documents:corrected}),'read'),/訂正/)
+    const earlier=await first()
+    assert.ok(earlier.state==='review' && 'holdId' in earlier)
+    await db.exec(transferWarehouse)
+    await db.close()
+    db=new PGlite(dir)
+    await assert.rejects(first(),/担当割当/)
+    const transferredHold=await next({resume:earlier.holdId})
+    assert.ok(transferredHold.state==='review' && 'holdId' in transferredHold)
+    assert.notEqual(transferredHold.holdId,earlier.holdId)
+    assert.deepEqual(await next('record'),transferredHold)
+    await assert.rejects(checkWarehouse(db,successor,'other',ref,()=>transferred,'record'),/受付番号/)
+    await assert.rejects(next({resume:transferredHold.holdId},()=>({...transferred,documents:corrected})),/訂正/)
+    const held=await next({resume:transferredHold.holdId})
+    assert.ok(held.state==='review' && 'holdId' in held)
+    assert.notEqual(held.holdId,transferredHold.holdId)
+    // Change the original after the conditional release, before the transaction returns.
+    let reads=0
+    await assert.rejects(next({resume:held.holdId},()=>++reads===3?{...transferred,documents:null}:transferred),/照合中/)
+    assert.equal(reads,3)
+    const renewed=await next('read')
+    assert.ok(renewed.state==='review' && 'holdId' in renewed)
+    assert.notEqual(renewed.holdId,held.holdId)
+    const resume=()=>next({resume:renewed.holdId})
+    await assert.rejects(resume().then(value=>{
+      assert.deepEqual(value,{...original,state:'resumed'})
+      throw Error('模擬の再開応答消失')
+    }),/模擬の再開応答消失/)
+    assert.deepEqual(await resume(),{...original,state:'existing'})
+    assert.deepEqual(await next('read'),{...original,state:'existing'})
+    assert.deepEqual(await saved(db),rows)
+    const jobs=await db.query(`select owner_id,kind,w.request_id,source_id,revision::int,status,attempts,
+      result_id=receipt_id as linked,assignment_id,hold_id from bao_jobs.work w
+      left join exercise_warehouse_check c on c.job_id=w.id`)
+    assert.deepEqual(jobs.rows,[{owner_id:officer.actorId,kind:'draft',request_id:request,source_id:ref.taskId,
+      revision:bill.version,status:'done',attempts:1,linked:true,assignment_id:transferred.assignment.id,hold_id:null}])
+    await db.exec("update bao_jobs.work set revision=revision+1")
+    await assert.rejects(next('read'),/共通ジョブ/)
+    await db.exec("update bao_jobs.work set revision=revision-1")
+    assert.equal((await next('read')).state,'review')
   }finally{await db.close();await rm(dir,{recursive:true,force:true})}
 })

@@ -15,7 +15,7 @@ if(process.argv.length!==2 || process.env.BAO_TEST_STACK!=='isolated' || testEnv
 const require=createRequire(import.meta.url)
 const {fundingSql,mapping,officer,reconcileExercise,reserveDemoSql,supplierExercise}=require('./fixtures/finance.ts')
 const {warehouseActor,asWarehouseStaff,stockRace}=require('./fixtures/finance-warehouse-race.ts')
-const {warehouseCheckTable,warehouseExample,checkWarehouse}=require('./fixtures/finance-warehouse-check.ts')
+const {warehouseSetup,transferWarehouse,warehouseExample,checkWarehouse}=require('./fixtures/finance-warehouse-check.ts')
 const {mockAccounting}=require('../src/lib/finance/accounting.ts')
 const {mockPayout}=require('../src/lib/finance/treasury.ts')
 
@@ -98,29 +98,55 @@ async function race(first,second,otherPid,initial,repeat){
   return [winner,loser.value]
 }
 async function warehouseContention(first,second,otherPid){
-  await first.sql(warehouseCheckTable)
-  const {request,ref,packet,corrected}=warehouseExample()
-  const record=(db,id=request,read=()=>packet)=>checkWarehouse(db,officer,id,ref,read,'record')
-  // The winner has inserted but cannot commit until the other backend waits.
-  const ready=Promise.withResolvers()
-  const winner=record({transaction:run=>first.transaction(async tx=>{
-    const result=await run(tx)
-    ready.resolve()
-    await first.sql(lockWait(otherPid))
-    return result
-  })})
-  const contender=Promise.race([ready.promise,winner]).then(()=>record(second))
-  const results=await Promise.allSettled([winner,contender])
-  for(const r of results)if(r.status==='rejected')throw r.reason
-  const [created,replayed]=results.map(r=>r.value)
+  await first.sql(warehouseSetup('sandbox'))
+  const {request,ref,packet,corrected,officer:owner,successor,transferred}=warehouseExample()
+  const record=(db,id=request,read=()=>packet)=>checkWarehouse(db,owner,id,ref,read,'record')
+  const next=(db,mode,read=()=>transferred)=>checkWarehouse(db,successor,request,ref,read,mode)
+  // Release each winner only after the other backend waits on its transaction.
+  async function compete(start,repeat){
+    const ready=Promise.withResolvers()
+    const winner=start({transaction:run=>first.transaction(async tx=>{
+      const result=await run(tx)
+      ready.resolve()
+      await first.sql(lockWait(otherPid))
+      return result
+    })})
+    const contender=Promise.race([ready.promise,winner]).then(()=>repeat(second))
+    const results=await Promise.allSettled([winner,contender])
+    for(const r of results)if(r.status==='rejected')throw r.reason
+    return results.map(r=>r.value)
+  }
+  const [created,replayed]=await compete(record,record)
   assert.equal(created.state,'recorded')
   assert.equal(created.requestId,request)
   assert.deepEqual([created.review.units,created.review.cartons,created.review.fees.total],[90,2,407])
   assert.deepEqual(replayed,{...created,state:'existing'})
   await assert.rejects(record(second,'other'),/受付番号/)
   await assert.rejects(record(second,request,()=>({...packet,documents:corrected})),/訂正/)
-  assert.deepEqual(await checkWarehouse(first,officer,request,ref,()=>packet,'read'),replayed)
-  assert.equal(await second.sql('select count(*) from exercise_warehouse_check'),'1')
+  const prior=await record(first)
+  assert.equal(prior.state,'review')
+  await first.sql(transferWarehouse)
+  await assert.rejects(record(second),/担当割当/)
+  const current=await next(first,{resume:prior.holdId})
+  assert.ok(current.state==='review' && current.holdId && current.holdId!==prior.holdId)
+
+  // The still-open second session has a valid-looking, but now stale, release.
+  const stale={resume:current.holdId}
+  const [,blocked]=await compete(db=>assert.rejects(next(db,stale,()=>({...transferred,documents:corrected})),/訂正/),
+    db=>next(db,stale))
+  assert.ok(blocked.state==='review' && blocked.holdId && blocked.holdId!==current.holdId)
+  assert.deepEqual(await next(first,'read'),blocked)
+  await assert.rejects(checkWarehouse(second,successor,'other',ref,()=>transferred,'record'),/受付番号/)
+
+  const resume=db=>next(db,{resume:blocked.holdId})
+  const [recovered,repeated]=await compete(resume,resume)
+  assert.deepEqual(recovered,{...created,state:'resumed'})
+  assert.deepEqual(repeated,replayed)
+  assert.deepEqual(await next(second,'read'),replayed)
+  assert.equal(await first.sql(`select count(*),count(*) filter(where w.status='done' and w.attempts=1
+    and w.result_id=c.receipt_id and c.hold_id is null and w.owner_id='${owner.actorId}'
+    and c.assignment_id='${transferred.assignment.id}') from bao_jobs.work w
+    full join exercise_warehouse_check c on c.job_id=w.id`),'1|1')
 }
 
 const budget=`select daily_left,funds_left,(select count(*) from finance_exercise.attempt)
@@ -165,14 +191,14 @@ try{
     assert.equal(match.journal?.state,'matched')
     assert.equal(await second.sql("select count(*) from finance_exercise.claim where kind in ('statement','receipt','provider','journal')"),'4')
     assert.equal(await second.sql(budget),'1643|4150|1')
-    step='warehouse monthly statement and accounting check under contention'
-    await warehouseContention(first,second,b)
     step='synthetic warehouse setup'
     await first.sql(warehouseActor)
     step='warehouse reservation, cancellation and duplicate shipment'
     const asStaff=command=>'begin;'+asWarehouseStaff+command+';commit'
     await stockRace(command=>first.sql(asStaff(command)),command=>second.sql(command),
       (one,two)=>race(first,second,b,asWarehouseStaff+one,asStaff(two)))
+    step='warehouse monthly statement, hold and recovery under contention'
+    await warehouseContention(first,second,b)
     step='closing sessions'
   }finally{await Promise.all([first.close(),second.close()])}
 }catch{
@@ -180,4 +206,4 @@ try{
 }finally{
   sandbox.close()
 }
-console.log('PASS isolated PostgreSQL: 2 backends, 5 verified lock waits, 1 warehouse check and replay, 1 acceptance, 1 rejected competing bill, 1 draft, 1 journal match, 1 stock rejection, 1 cancellation, 1 dispatch, 20 left. Sandbox removed.')
+console.log('PASS isolated PostgreSQL: 2 backends, 7 verified lock waits, 1 warehouse check, handoff, hold, recovery and replay, 1 acceptance, 1 rejected competing bill, 1 draft, 1 journal match, 1 stock rejection, 1 cancellation, 1 dispatch, 20 left. Sandbox removed.')
