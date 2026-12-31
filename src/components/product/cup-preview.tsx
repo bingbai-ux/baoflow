@@ -63,6 +63,11 @@ export function paintSurface(canvas:{getContext(type:'2d'):CanvasRenderingContex
   } catch { return false }
 }
 
+function openStudio(mesh:ReturnType<typeof cupMesh>) {
+  try {return createStudio(mesh)}
+  catch {return null}
+}
+
 export function CupPreview({dimensions,ink,print,unavailable}:{
   dimensions:CupDimensions;ink:Colour;print:PrintMask|null;unavailable:()=>void
 }) {
@@ -87,8 +92,7 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
   const moving=dragging||spinning
   const size=simple?(moving?420:expanded?1104:920):(moving?(expanded?912:640):expanded?1700:1104)
   useLayoutEffect(()=>{
-    try {light.current=createStudio(mesh)}
-    catch {light.current=null}
+    light.current=openStudio(mesh)
     return ()=>{
       cancelAnimationFrame(anim.current)
       light.current?.dispose()
@@ -110,7 +114,7 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
       if(light.current&&mask){
         try {
           light.current.draw(ctx,pose,mask,inks[ink].rgb,finish,ruler,magnify)
-          if(simple)setSimple(false)
+          if(simple){basic.current=null;setSimple(false)}
           return
         } catch {
           light.current.dispose()
@@ -133,6 +137,12 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
   function stop(){
     cancelAnimationFrame(anim.current)
     setSpinning(false)
+  }
+  function enlarge(){
+    stop()
+    // Retry only on explicit enlargement. Rotation and redraws stay in basic mode.
+    if(simple&&!light.current)light.current=openStudio(mesh)
+    setExpanded(true)
   }
   function rotateOnce(){
     if(spinning){stop();return}
@@ -188,7 +198,7 @@ export function CupPreview({dimensions,ink,print,unavailable}:{
         </select>
       </label>
       {!expanded&&<button type="button" className="cup-open" aria-label="大きく見る" ref={expand}
-        onClick={()=>{stop();setExpanded(true)}}><Expand size={17} aria-hidden/>拡大</button>}
+        onClick={enlarge}><Expand size={17} aria-hidden/>拡大</button>}
     </figcaption>
     {simple&&<p className="cup-basic" role="status">高精細表示を利用できないため、簡易3Dで表示中です。</p>}
     <div className="cup-stage">

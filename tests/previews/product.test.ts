@@ -284,21 +284,23 @@ test('product 360px — 2D reference keeps local uploads when only the view fail
     await page.getByText('藍色・画像 第2版・権利審査前').waitFor()
   }))
 
+function frame(c:HTMLCanvasElement) {
+  const ctx=c.getContext('2d')!
+  const data=ctx.getImageData(0,0,c.width,c.height).data
+  let hash=0,opaque=0
+  for(let i=0;i<data.length;i+=92){
+    hash=(Math.imul(hash,31)+data[i])>>>0
+    if(data[i+3]===255)opaque++
+  }
+  return {hash,opaque}
+}
+
 for(const width of [320,1280])test(`product ${width}px — enlarge the same wrap, pause a turn and return to the quote`,
   ()=>withPreview('product',width,async(page,snap)=>{
     const button=(name:string)=>page.getByRole('button',{name,exact:true})
     const cup=page.getByRole('slider',{name:'紙カップの3D回転'})
     const yaw=()=>cup.getAttribute('aria-valuenow')
-    const pixels=()=>cup.evaluate((c:HTMLCanvasElement)=>{
-      const ctx=c.getContext('2d')!
-      const data=ctx.getImageData(0,0,c.width,c.height).data
-      let hash=0,opaque=0
-      for(let i=0;i<data.length;i+=92){
-        hash=(Math.imul(hash,31)+data[i])>>>0
-        if(data[i+3]===255)opaque++
-      }
-      return {hash,opaque}
-    })
+    const pixels=()=>cup.evaluate(frame)
     await cup.waitFor()
     assert.equal(await page.locator('.cup-studio').getAttribute('data-studio'),'paper')
     const start=await pixels()
@@ -332,6 +334,73 @@ for(const width of [320,1280])test(`product ${width}px — enlarge the same wrap
     assert.equal(await yaw(),'0')
     assert.deepEqual(await pixels(),start)
     assert.equal(await button('画像なしで見積へ').isEnabled(),true)
+  }))
+
+test('product 390px — lost WebGL 2 falls back during rotation and recovers on enlargement without revising the quote',
+  ()=>withPreview('product',390,async page=>{
+    const button=(name:string)=>page.getByRole('button',{name,exact:true})
+    const cup=page.getByRole('slider',{name:'紙カップの3D回転'})
+    const studio=page.locator('.cup-studio')
+    const dialog=page.getByRole('dialog',{name:'立体見本'})
+    const status=page.getByText(/簡易3Dで表示中/)
+    const rights=page.getByRole('checkbox',{name:/権利/})
+    const quote=button('このデザインで見積へ')
+    await page.getByLabel('デザイン画像',{exact:true}).setInputFiles(await image(page,'png'))
+    await rights.check()
+    await cup.press('ArrowRight')
+    assert.equal(await studio.getAttribute('data-studio'),'paper')
+    const printed=await cup.evaluate(frame)
+    assert.ok(printed.opaque>10000)
+
+    // Lose the existing context only. Count any attempt to allocate a replacement.
+    await page.evaluate(()=>{
+      const gl=WebGL2RenderingContext.prototype
+      const check=gl.isContextLost
+      let lost:WebGL2RenderingContext|undefined
+      gl.isContextLost=function(){
+        lost??=this
+        return this===lost||check.call(this)
+      }
+      const target=HTMLCanvasElement.prototype
+      let attempts=0
+      document.body.dataset.restarts='0'
+      target.getContext=new Proxy(target.getContext,{
+        apply(original,canvas,args){
+          if(args[0]==='webgl2')document.body.dataset.restarts=String(++attempts)
+          return Reflect.apply(original,canvas,args)
+        },
+      })
+    })
+    const attempts=()=>page.evaluate(()=>document.body.dataset.restarts)
+    await cup.press('ArrowRight')
+    await status.waitFor()
+    assert.equal(await studio.getAttribute('data-studio'),'basic')
+    assert.equal(await cup.getAttribute('aria-valuenow'),'30')
+    const basic=await cup.evaluate(frame)
+    assert.ok(basic.opaque>0)
+    await cup.press('ArrowLeft')
+    assert.notDeepEqual(await cup.evaluate(frame),basic)
+    await studio.getByText('選択中の画像').waitFor()
+    assert.ok(await rights.isChecked()&&await quote.isEnabled())
+    assert.equal(await attempts(),'0')
+
+    await button('大きく見る').click()
+    await dialog.getByRole('button',{name:'質感を見る'}).waitFor()
+    assert.equal(await studio.getAttribute('data-studio'),'paper')
+    assert.equal(await status.count(),0)
+    assert.equal(await cup.getAttribute('aria-valuenow'),'15')
+    assert.equal(await attempts(),'1')
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({state:'hidden'})
+    assert.deepEqual(await cup.evaluate(frame),printed)
+    await button('大きく見る').click()
+    await dialog.waitFor()
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({state:'hidden'})
+    assert.equal(await attempts(),'1')
+    assert.ok(await rights.isChecked()&&await quote.isEnabled())
+    await quote.click()
+    await page.getByText('藍色・画像 第1版・権利審査前').waitFor()
   }))
 
 test('product 390px — unsupported studio announces the basic mesh and keeps local image choice',
