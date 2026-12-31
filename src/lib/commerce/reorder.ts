@@ -2,18 +2,22 @@ import type { LineSelection } from '../contracts/operations'
 import type { ClientScope } from '../contracts/work'
 import { cleanSpec } from '../process/package-spec'
 import { stableStamp, type Shop } from './checkout'
-import type { DraftBlock, DraftClient } from './draft'
+import type { DraftBlock, DraftClient, DraftReceipt } from './draft'
 import { deliveryEstimate } from './forecast'
-import { reviewHistory, type HistoryTransact } from './history'
+import { recoverHistory, reviewHistory, type HistoryTransact, type ReorderRecovery } from './history'
+export type { ReorderRecovery } from './history'
 
 export type ReorderSnapshot = DraftBlock | {state:'checked'} | {state:'ready'|'expired'; shop:Shop; line:LineSelection}
 export interface ReorderPort extends DraftClient {
   readonly sourceId:string
   inspect(): Promise<ReorderSnapshot>
   verify(quantity:number): Promise<{state:'ready';line:LineSelection;totalJpy:number}|DraftBlock>
+  prepareRecovery(requestId:string,fingerprint:string): Promise<string|null>
+  recover(pending:ReorderRecovery): Promise<DraftReceipt|null>
 }
 
 type Review = Extract<Awaited<ReturnType<typeof reviewHistory>>,{state:'ready'}>
+type Verified = Extract<Awaited<ReturnType<Review['revise']>>,{state:'ready'}>
 const denied = () => ({state:'blocked',reason:'納品済みの注文と現在の確認内容を読み直してください'} as const)
 const sent = () => ({state:'blocked',reason:'再送せず、この受付の控えを確認してください'} as const)
 
@@ -64,15 +68,20 @@ export function bindReorder(transact:HistoryTransact, owner:ClientScope, sourceI
   let origin:string|undefined
   let loading=false
   let review:Review|undefined
-  let verified:DraftClient|undefined
+  let verified:Verified|undefined
   let submitted:DraftClient|undefined
   let checked:string|undefined
+  let recovery:ReorderRecovery|null|undefined
   let generation=0
   return {
     get sourceId(){return sourceId},
     async inspect(){
       if(submitted){
         if(checked && await submitted.status(checked)) return {state:'checked'}
+        return sent()
+      }
+      if(recovery!==undefined){
+        if(recovery && await recoverHistory(transact,scope,sourceId,recovery))return {state:'checked'}
         return sent()
       }
       if(loading) return denied()
@@ -108,7 +117,7 @@ export function bindReorder(transact:HistoryTransact, owner:ClientScope, sourceI
       }
     },
     async verify(quantity){
-      if(submitted) return sent()
+      if(submitted || recovery!==undefined) return sent()
       if(!review) return denied()
       const viewed=review
       const version=++generation
@@ -119,8 +128,30 @@ export function bindReorder(transact:HistoryTransact, owner:ClientScope, sourceI
       verified=next
       return {state:'ready',line:structuredClone(next.line),totalJpy:next.totalJpy}
     },
+    async prepareRecovery(requestId,fingerprint){
+      const current=verified
+      if(!current)return null
+      const proof=await current.prepareRecovery(requestId,fingerprint)
+      return current===verified ? proof : null
+    },
+    async recover(pending){
+      if(loading || submitted)return null
+      // Recovery is a read-only visit. Never convert a missing receipt into
+      // permission to submit the cart again, even after another inspection.
+      loading=true
+      recovery=null
+      review=verified=undefined
+      try {
+        const held=structuredClone(pending)
+        const receipt=await recoverHistory(transact,scope,sourceId,held)
+        if(receipt)recovery=held
+        return receipt
+      } finally {
+        loading=false
+      }
+    },
     async accept(intent,confirmation){
-      if(submitted) return sent()
+      if(submitted || recovery!==undefined) return sent()
       if(!verified) return denied()
       // Invalidate before awaiting. If the response is lost, only the issuer
       // of this exact review can check the existing recipient's receipt.

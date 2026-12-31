@@ -31,6 +31,7 @@ export type RepeatReview = {
   resuming: boolean
   line: LineSelection
   check: (line: LineSelection, total: number) => Promise<boolean>
+  prepareRecovery: (requestId:string, fingerprint:string) => Promise<string|null>
   reload: () => void
 }
 type PurchaseTools = {
@@ -275,6 +276,7 @@ function Session({ shop: root, choices: catalog, visible = true, resume, onRevie
     const recipient = () => {
       const screen = active.current
       if (!screen || visit.current !== started ||
+          (repeat && screen.draftClient!==draftClient) ||
           !!screen.draftClient !== !!draftClient || !!screen.onReview !== !!onReview) return null
       const current = confirmCheckout(screen.root,cart,payment,reviewed,intent.requestId,screen.catalog)
       return current.state === 'review' ? screen : null
@@ -290,7 +292,17 @@ function Session({ shop: root, choices: catalog, visible = true, resume, onRevie
     }
     const fingerprint = resume ? await reviewFingerprint({stamp: reviewed}) : reviewed
     if (!recipient()) return
-    const saved = await commit({ ...basket, pending: { requestId: intent.requestId, selection, fingerprint } })
+    const pending:NonNullable<Basket['pending']>={requestId:intent.requestId,selection,fingerprint}
+    if(repeat){
+      const message='受付の照合情報を準備できません。送信せずに、履歴から条件を確認してください。'
+      let proof
+      try { proof=await repeat.prepareRecovery(intent.requestId,fingerprint) }
+      catch { return setMessage(message) }
+      if(typeof proof!=='string' || !/^[a-f0-9]{64}$/.test(proof))return setMessage(message)
+      if(!recipient())return
+      pending.proof=proof
+    }
+    const saved = await commit({ ...basket, pending })
     const screen = recipient()
     if (!screen) {
       // No handoff took place. Release only this unsent reservation using

@@ -8,7 +8,7 @@ export type Basket = Readonly<{
   revision: number
   lines: readonly CartEntry[]
   payment: Payment
-  pending: { requestId: string; fingerprint: string; selection: string } | null
+  pending: { requestId: string; fingerprint: string; selection: string; proof?: string } | null
   accepted: readonly string[]
 }>
 export const emptyBasket: Basket = { revision: 0, lines: [], payment: 'transfer', pending: null, accepted: [] }
@@ -30,7 +30,7 @@ const ownerOf = (scope: Shop['scope']) => {
 
 // One read-write transaction covers both the version check and the replacement.
 // IndexedDB serializes these across tabs, including two simultaneous first saves.
-function exchange(owner: string, next?: Stored, active?: () => boolean): Promise<Stored | undefined> {
+function exchange(owner: string, next?: Stored, active?: () => boolean, expected?:string): Promise<Stored | undefined> {
   return new Promise((resolve, reject) => {
     const start = indexedDB.open('bao-commerce-exercise-v1', 1)
     const failed = () => reject(Error(storageError))
@@ -47,7 +47,8 @@ function exchange(owner: string, next?: Stored, active?: () => boolean): Promise
         get.onsuccess = () => {
           if (!next) return
           const old = get.result
-          if (active && !active() || (old === undefined ? next.revision !== 1 :
+          if (active && !active() || expected!==undefined && !unchanged(old,expected) ||
+            (old === undefined ? next.revision !== 1 :
             old?.owner !== owner || old?.revision !== next.revision - 1)) {
             reject(Error(conflict))
             tx.abort()
@@ -59,6 +60,16 @@ function exchange(owner: string, next?: Stored, active?: () => boolean): Promise
   })
 }
 
+function unchanged(current:unknown,expected:string){
+  try { return stableStamp([current])===expected } catch { return false }
+}
+
+function validPending(value:unknown){
+  const keys=['requestId','fingerprint','selection']
+  return (isRecord(value,keys) || isRecord(value,[...keys,'proof']) && digest(value.proof)) &&
+    requestNumber(value.requestId) && digest(value.fingerprint) && digest(value.selection)
+}
+
 async function saved(scope:Shop['scope']) {
   const owner = ownerOf(scope)
   const data = await exchange(owner)
@@ -66,9 +77,7 @@ async function saved(scope:Shop['scope']) {
   if (!isRecord(data, ['owner','revision','lines','payment','pending','accepted']) || data.owner !== owner ||
       !Number.isSafeInteger(data.revision) || data.revision < 1 || !validPayment(data.payment) ||
       !Array.isArray(data.lines) || !Array.isArray(data.accepted) || !data.accepted.every(digest) ||
-      data.pending !== null && (!data.lines.length ||
-        !isRecord(data.pending, ['requestId','fingerprint','selection']) || !requestNumber(data.pending.requestId) ||
-        !digest(data.pending.fingerprint) || !digest(data.pending.selection))) throw Error(corrupt)
+      data.pending !== null && (!data.lines.length || !validPending(data.pending))) throw Error(corrupt)
   for (const row of data.lines) {
     if (!isRecord(row, ['selection','digest']) || !validSelection(row.selection, scope.clientId) ||
         !digest(row.digest)) throw Error(corrupt)
@@ -90,14 +99,15 @@ export async function heldReview(scope:Shop['scope']) {
   if(!data?.pending)return null
   const {pending,revision,accepted}=data
   const lines=data.lines.map(row=>row.selection)
-  const matches=async(sourceId:string)=>pending.selection===await repeatSelection(sourceId,lines)
-  return {pending,revision,accepted,matches}
+  const matches=async(sourceId:string)=>data.payment==='transfer' && lines.length===1 &&
+    pending.selection===await repeatSelection(sourceId,lines)
+  return {pending,revision,accepted,matches,expected:stableStamp([data])}
 }
 export async function finishHeldReview(scope:Shop['scope'],held:NonNullable<Awaited<ReturnType<typeof heldReview>>>,
   active:()=>boolean){
   const owner=ownerOf(scope)
   await exchange(owner,{owner,lines:[],payment:'transfer',pending:null,revision:held.revision+1,
-    accepted:[...held.accepted,held.pending.selection]},active)
+    accepted:[...held.accepted,held.pending.selection]},active,held.expected)
 }
 
 // Bind unsent lines too. D1 × 5,000 from another order can be shown as an

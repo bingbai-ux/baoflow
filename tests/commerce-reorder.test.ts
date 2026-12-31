@@ -1,21 +1,24 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { confirmCheckout, reviewCart, selectLine, type Shop } from '../src/lib/commerce/checkout'
+import { PGlite } from '@electric-sql/pglite'
+import { confirmCheckout, reviewCart, selectLine, selectionKey, type Shop } from '../src/lib/commerce/checkout'
+import { repeatSelection } from '../src/lib/commerce/cart-store'
 import { reviewFingerprint, type CheckedDraft } from '../src/lib/commerce/draft'
 import type { HistoryTransact } from '../src/lib/commerce/history'
-import { bindReorder, type ReorderPort } from '../src/lib/commerce/reorder'
+import { bindReorder, type ReorderPort, type ReorderRecovery } from '../src/lib/commerce/reorder'
 import { canReorder } from '../src/lib/commerce/reorder-eligibility'
 import type { ClientScope } from '../src/lib/contracts/work'
 import type { HandoffSummary } from '../src/lib/handoffs/types'
 import { customerWorkspace } from '../src/lib/portal/customer-workspace'
 import type { ShippingOrder } from '../src/lib/shipping/queue'
-import { caseId } from './fixtures/commerce-db'
+import { caseId, caseReceiver, caseTransaction, prepareCase } from './fixtures/commerce-db'
 import { historyFixture, setDeadline } from './fixtures/commerce-history'
+import { sampleChoices } from './fixtures/commerce'
 import { buyer, exerciseNow, order100, paperCup, priceBook } from './fixtures/standard-cup'
 
 // No database or separate receipt path. Exercise the real customer projection
 // with synthetic account/deal pages and the existing assigned draft contract.
-function exercise(){
+function exercise(rows:CheckedDraft[]=[]){
   const {state:input,sources,counts,sourceId}=historyFixture()
   const {quantity,unit}=input.basis.line
   const shipment:ShippingOrder={case_id:sourceId,id:'10000000-0000-4000-8000-000000000143',actor:'client',
@@ -27,7 +30,6 @@ function exercise(){
     risk:false,openCount:0,next:null,partial:false,planCount:1,receivedCount:1}
   const state=Object.assign(input,{scope:{...buyer} as ClientScope,target:caseId,delivered:'delivered',
     shipment,calendar,duplicate:false,loseReply:false,unavailable:false,afterSave:()=>{}})
-  const rows:CheckedDraft[]=[]
   const reads=Object.assign(counts,{transactions:0,lookups:0,saves:0})
   const workspace=async()=>{
     reads.workspace++
@@ -78,7 +80,7 @@ function exercise(){
     return result
   }
   const open=(owner:ClientScope=buyer,id:string=sourceId)=>bindReorder(transact,owner,id)
-  return {state,reads,rows,open,port:open(),workspace}
+  return {state,reads,rows,open,port:open(),workspace,transact}
 }
 
 test('検収済みの全便と日程が揃う案件だけ再注文。配達報告・部分受領・不良・未出荷を除く',async()=>{
@@ -381,4 +383,238 @@ test('応答不明は発行した確認だけから照会。再表示、二重�
   const receipt=await port.status(requestId)
   assert.deepEqual(receipt,{state:'review',requestId,dealId:caseId,fingerprint:input[1].fingerprint})
   assert.deepEqual([reads.lookups,reads.saves,rows.length],[2,1,1])
+})
+
+async function prepare(port:ReorderPort,quantity=5000,requestId=String(crypto.randomUUID())){
+  const {shop}=await view(port)
+  const [intent,confirmation]=await request(shop,quantity)
+  const {fingerprint}=confirmation
+  const selection=await repeatSelection(port.sourceId,intent.lines)
+  assert.equal((await port.verify(quantity)).state,'ready')
+  const proof=await port.prepareRecovery(requestId,fingerprint)
+  assert.ok(proof && /^[0-9a-f]{64}$/.test(proof))
+  const pending:ReorderRecovery={requestId,fingerprint,selection,proof}
+  return {pending,input:[{...intent,requestId},confirmation] as const}
+}
+
+test('照合値を作るのは最後に確認した数量・番号だけ。準備失敗は受付ゼロ',async()=>{
+  const {port,reads,open,rows}=exercise()
+  const id=crypto.randomUUID()
+  const {shop}=await view(port)
+  const hundred=await request(shop)
+  const {fingerprint}=hundred[1]
+  assert.equal(await port.prepareRecovery(id,fingerprint),null)
+  assert.equal((await port.verify(100)).state,'ready')
+  assert.equal(await port.prepareRecovery(caseId,fingerprint),null)
+  assert.equal(await port.prepareRecovery(id,'0'.repeat(64)),null)
+  const first=await port.prepareRecovery(id,fingerprint)
+  assert.ok(first)
+  assert.equal(await port.prepareRecovery(crypto.randomUUID(),fingerprint),null)
+  assert.deepEqual([reads.saves,rows.length],[0,0])
+  assert.equal((await port.verify(100)).state,'ready')
+  const proof=await port.prepareRecovery(id,fingerprint)
+  assert.ok(proof && proof!==first)
+  const result=await port.accept({...hundred[0],requestId:id},hundred[1])
+  assert.equal(result.state,'review')
+  const pending={requestId:id,selection:await repeatSelection(port.sourceId,hundred[0].lines),fingerprint,proof}
+  assert.equal(await open().recover({...pending,proof:first}),null)
+  assert.deepEqual(await open().recover(pending),result)
+  assert.deepEqual([reads.saves,rows.length],[1,1])
+})
+
+test('番号だけ、旧形式、別の確認内容、偽の発行元は拒否し再送しない',async()=>{
+  const {state,port,rows,reads}=exercise()
+  const {pending,input}=await prepare(port)
+  state.loseReply=true
+  await assert.rejects(port.accept(...input),/応答不明/)
+  const {requestId,fingerprint,selection}=pending
+  const actual={state:'review',requestId,dealId:caseId,fingerprint}
+  const original=structuredClone(rows)
+  const next=exercise(structuredClone(rows))
+  assert.equal(await next.port.status(requestId),null)
+  const malformed=[requestId,{requestId},{requestId,fingerprint,selection},
+    {...pending,requestId:crypto.randomUUID()},{...pending,selection:'0'.repeat(64)},
+    {...pending,fingerprint:'1'.repeat(64)},{...pending,proof:'2'.repeat(64)},
+    {...pending,actorId:buyer.actorId},{...pending,historyReview:crypto.randomUUID()}]
+  for(const value of malformed){
+    const reader=next.open()
+    assert.equal(await reader.recover(value as ReorderRecovery),null)
+    assert.equal((await reader.accept(...input)).state,'blocked')
+  }
+  const [saved]=original
+  const other=selectLine(sampleChoices[1],5000,null)
+  assert.equal(other.state,'line')
+  assert.equal(other.grossJpy,132000)
+  const lines=[other.selection]
+  for(const change of [{lines,selectionKey:selectionKey(lines)},{lines},{payment:'card'},
+    {actorId:caseId},{clientId:caseId},{dealId:order100.dealId},{target:caseId},
+    {fingerprint:'0'.repeat(64)},{selectionKey:'changed'},{state:'cancelled'},
+    {historyReview:crypto.randomUUID()},{historyReview:undefined},{historyReview:requestId}]){
+    next.rows[0]=Object.assign({...saved},change) as CheckedDraft
+    assert.equal(await next.open().recover(pending),null)
+    rows[0]=structuredClone(next.rows[0])
+    assert.equal(await port.status(requestId),null)
+  }
+  rows[0]=structuredClone(saved)
+  assert.deepEqual(await port.status(requestId),actual)
+  next.rows[0]=structuredClone(saved)
+  assert.deepEqual(await next.port.recover(pending),actual)
+  assert.equal(await next.port.status(requestId),null)
+  assert.deepEqual(await next.port.inspect(),{state:'checked'})
+  assert.equal((await next.port.verify(5000)).state,'blocked')
+  assert.equal((await next.port.accept(...input)).state,'blocked')
+  assert.deepEqual([reads.saves,next.reads.saves,next.rows],[1,0,original])
+})
+
+test('照会ごとに本人・法人・割当・元注文・同額の合意版・期限・利用権・費用を再確認',async()=>{
+  const {state,port,rows}=exercise()
+  const original=structuredClone([state.order,state.basis,state.signed])
+  const {input,pending}=await prepare(port)
+  const receipt=await port.accept(...input)
+  assert.equal(receipt.state,'review')
+  type Current=ReturnType<typeof exercise>['state']
+  const changes:((s:Current)=>void)[]=[
+    s=>{s.scope={...buyer,actorId:caseId}},s=>{s.scope={...buyer,clientId:caseId}},
+    s=>{Object.assign(s.scope,{role:'sales'})},s=>{s.actorId=caseId},s=>{s.companyId=caseId},
+    s=>{s.target=crypto.randomUUID()},s=>{s.visible=false},
+    s=>{s.delivered='cancelled'},s=>{s.calendar.partial=true},s=>{s.calendar.openCount=1},
+    s=>{s.now=Date.parse(priceBook.expiresAt)},s=>{setDeadline(s,'2027-02-30T12:00:00Z')},
+    s=>{s.supply=null},s=>{Object.assign(s.order,{status:'cancelled'})},
+    s=>{s.choices=s.choices.map(c=>({...c,design:{...c.design!,rights:'pending'}}))},
+    s=>{s.choices=s.choices.map(c=>({...c,invoiceTaxPercent:null}))},
+    s=>{
+      const rates={...s.basis.rates,direct:null}
+      s.basis={...s.basis,rates}
+      s.signed={...s.signed!,rates}
+      s.choices=s.choices.map(c=>({...c,rates}))
+    },
+    s=>{
+      const ref={...s.basis.ref,seq:2}
+      s.order={...s.order,seq:2}
+      s.basis={...s.basis,ref}
+      s.signed={...s.signed!,ref:structuredClone(ref)}
+    },
+  ]
+  for(const change of changes){
+    const current=exercise(structuredClone(rows))
+    assert.deepEqual(await current.port.recover(pending),receipt)
+    change(current.state)
+    assert.equal(await current.port.recover(pending),null)
+    assert.equal((await current.port.inspect()).state,'blocked')
+    assert.equal((await current.port.accept(...input)).state,'blocked')
+    assert.deepEqual([current.reads.saves,current.rows],[0,rows])
+  }
+  const fresh=exercise(structuredClone(rows))
+  assert.equal(await fresh.open({...buyer,actorId:caseId}).recover(pending),null)
+  assert.equal(await fresh.open({...buyer,clientId:caseId}).recover(pending),null)
+  assert.equal(await fresh.open(buyer,crypto.randomUUID()).recover(pending),null)
+  // The customer projection rejects a duplicated page before it returns a workspace.
+  fresh.state.duplicate=true
+  await assert.rejects(fresh.port.recover(pending),/会社と入出庫の記録を照合できません/)
+  fresh.state.duplicate=false
+  fresh.state.unavailable=true
+  await assert.rejects(fresh.port.recover(pending),/読取失敗/)
+  assert.equal((await fresh.port.accept(...input)).state,'blocked')
+  fresh.state.unavailable=false
+  assert.deepEqual(await fresh.port.recover(pending),receipt)
+  assert.deepEqual([state.order,state.basis,state.signed],original)
+})
+
+test('読取中の期限到達・割当変更・保存行差替えでは控えを返さない',async()=>{
+  const {port,rows}=exercise()
+  const {input,pending}=await prepare(port)
+  assert.equal((await port.accept(...input)).state,'review')
+  for(const change of ['expires','authority','issuer','last tick','clock reversal']){
+    const fresh=exercise(structuredClone(rows))
+    let ticks=0
+    const reader=bindReorder(run=>fresh.transact(tx=>run({...tx,
+      factoryNow:()=>{
+        if(++ticks===3){
+          if(change==='last tick')return Date.parse(priceBook.expiresAt)
+          if(change==='clock reversal')return fresh.state.now-1
+        }
+        return fresh.state.now
+      },
+      byRequest:async id=>{
+        const row=structuredClone(await tx.byRequest(id))
+        if(change==='expires')fresh.state.now=Date.parse(priceBook.expiresAt)
+        if(change==='authority')fresh.state.target=crypto.randomUUID()
+        if(change==='issuer')Object.assign(fresh.rows[0],{historyReview:crypto.randomUUID()})
+        return row
+      }})),buyer,port.sourceId)
+    assert.equal(await reader.recover(pending),null)
+    assert.deepEqual([fresh.reads.saves,fresh.rows.length],[0,1])
+  }
+})
+
+// Rebuild every reader and the PGlite instance. The only durable business
+// data is the existing draft JSON. The device carries no raw issuer or price.
+function session(db:PGlite,mode:'read'|'rollback'|'lost'){
+  const {workspace}=exercise()
+  const {sources,sourceId}=historyFixture()
+  const runCase=caseTransaction(db,{failBeforeCommit:mode==='rollback'})
+  const transact:HistoryTransact=async run=>{
+    let submitted=false
+    const result=await runCase(tx=>run({...tx,...sources,workspace,
+      save:async draft=>{
+        if(mode==='read')throw Error('照会中の再送')
+        submitted=true
+        await tx.save(draft)
+      },
+    }))
+    if(submitted && mode==='lost')throw Error('確定後の応答消失')
+    return result
+  }
+  return bindReorder(transact,{...buyer},sourceId)
+}
+
+test('PGliteを再生成。保存直前取消と確定後の応答消失を区別し元の確認処理なしで1件だけ照会',async()=>{
+  let db=new PGlite()
+  try{
+    await prepareCase(db)
+    const all=async()=>(await db.query<{draft:CheckedDraft & {historyReview:string}}>(
+      'select draft from exercise_review')).rows
+    const cancelled=await (async()=>{
+      const port=session(db,'rollback')
+      const {pending,input}=await prepare(port)
+      await assert.rejects(port.accept(...input),/synthetic interruption/)
+      return pending
+    })()
+    assert.deepEqual(await all(),[])
+    assert.equal(await session(db,'read').recover(cancelled),null)
+    const device=await (async()=>{
+      const port=session(db,'lost')
+      const {pending,input}=await prepare(port,5000,cancelled.requestId)
+      await assert.rejects(port.accept(...input),/確定後の応答消失/)
+      return JSON.stringify(pending)
+    })()
+    const saved=await all()
+    assert.equal(saved.length,1)
+    assert.equal(saved[0].draft.lines[0].quantity,5000)
+    assert.equal(device.includes(saved[0].draft.historyReview),false)
+    assert.doesNotMatch(device,/historyReview|clientId|actorId|price|totalJpy|addressId/)
+    const image=await db.dumpDataDir('none')
+    await db.close()
+    db=new PGlite({loadDataDir:image})
+    const pending=JSON.parse(device) as ReorderRecovery
+    const {requestId,fingerprint}=pending
+    const reauthenticated=session(db,'read')
+    assert.equal(await reauthenticated.status(requestId),null)
+    assert.equal(await reauthenticated.recover(cancelled),null)
+    assert.deepEqual(await reauthenticated.recover(pending),{state:'review',requestId,dealId:caseId,fingerprint})
+    assert.equal(await caseReceiver(db).status(requestId),null)
+    assert.deepEqual(await all(),saved)
+  }finally{await db.close()}
+})
+
+test('合成の指定本人と法人にだけ既存の見積案件を割当',async()=>{
+  const db=new PGlite()
+  const viewer={role:'client',actorId:crypto.randomUUID(),clientId:crypto.randomUUID()} as const
+  try{
+    await prepareCase(db,viewer)
+    const own=await caseTransaction(db,{scope:viewer})(tx=>tx.current())
+    assert.deepEqual(own?.assignment,{actorId:viewer.actorId,clientId:viewer.clientId,dealId:caseId})
+    // The existing SQL adapter returns rows[0] when an assignment is absent.
+    assert.equal(await caseTransaction(db)(tx=>tx.current()),undefined)
+  }finally{await db.close()}
 })

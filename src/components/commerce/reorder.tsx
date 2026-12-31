@@ -67,7 +67,10 @@ function Recovery({recipient,viewer,held,navigation,inline}:{recipient?:ReorderP
         setNote('元の案件の受付番号をご確認ください。再送せず、担当者へご相談ください。')
         return
       }
-      const receipt=await recipient.status(pending.requestId)
+      let receipt=await recipient.status(pending.requestId)
+      if(!receipt && pending.proof && navigation.active()){
+        receipt=await recipient.recover({...pending,proof:pending.proof})
+      }
       if(receipt?.state!=='review'||receipt.requestId!==pending.requestId||
         receipt.fingerprint!==pending.fingerprint||!receipt.dealId){
         setNote('一致する受付記録がありません。再送せず、番号を担当者にお伝えください。')
@@ -174,7 +177,8 @@ function orderScreen(view:Screen,code:string,recipient:ReorderPort,viewer:Client
           await saveBasket(shop,{...latest,revision:latest.revision+1,
             lines:[{selection:row.selection,stamp:row.stamp}],payment:'transfer'},navigation.active,recipient.sourceId)
         }
-        const repeat:RepeatReview={line,check,reload:navigation.refresh,resuming:!!saved,sourceId:recipient.sourceId}
+        const repeat:RepeatReview={line,check,reload:navigation.refresh,resuming:!!saved,sourceId:recipient.sourceId,
+          prepareRecovery:(id,fingerprint)=>recipient.prepareRecovery(id,fingerprint)}
         return <Checkout mode="approved" viewer={viewer} shop={shop} choices={choices}
           resume repeat={repeat} draftClient={recipient} shape={shape}/>
       }}

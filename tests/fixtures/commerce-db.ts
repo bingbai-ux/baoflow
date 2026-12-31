@@ -9,7 +9,7 @@ import { sampleChoices } from './commerce'
 // Use isolated PGlite or the disposable, schema-scoped PostgreSQL test session only.
 export const caseId = '10000000-0000-4000-8000-000000000140'
 
-export async function prepareCase(db: PGlite) {
+export async function prepareCase(db: PGlite, viewer: ClientScope = buyer) {
   await db.exec(`
     create table deals (id uuid primary key, client_id uuid not null, simple_status text not null, archived_at timestamptz);
     create table exercise_access (actor_id uuid primary key, client_id uuid not null, deal_id uuid not null references deals);
@@ -17,8 +17,8 @@ export async function prepareCase(db: PGlite) {
       request_id uuid primary key, deal_id uuid not null references deals, selection_digest text not null,
       draft jsonb not null, unique (deal_id, selection_digest)
     );`)
-  await db.query("insert into deals values ($1,$2,'quoting',null)", [caseId, buyer.clientId])
-  await db.query('insert into exercise_access values ($1,$2,$3)', [buyer.actorId, buyer.clientId, caseId])
+  await db.query("insert into deals values ($1,$2,'quoting',null)", [caseId, viewer.clientId])
+  await db.query('insert into exercise_access values ($1,$2,$3)', [viewer.actorId, viewer.clientId, caseId])
 }
 
 type CaseOptions = {

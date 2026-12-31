@@ -2,9 +2,10 @@ import type { FactoryPacking, Product } from '../contracts/catalog'
 import { requireAgreement, type LineSelection, type OfferRef, type OrderRef } from '../contracts/operations'
 import type { ClientScope, OperationsPort, SupplyReader } from '../contracts/work'
 import type { customerWorkspace } from '../portal/customer-workspace'
-import { reselect, reviewCart, sameBuyer, shopFor, stableStamp, type Shop, type Summary } from './checkout'
+import { reselect, reviewCart, sameBuyer, selectionKey, shopFor, stableStamp, type Shop, type Summary } from './checkout'
+import { repeatSelection } from './cart-store'
 import { assigned, draftReceiver, isRecord, requestNumber, reviewFingerprint, validSelection,
-  type CheckedDraft, type DraftBlock, type DraftClient, type DraftTransaction, type ReceiptRef } from './draft'
+  type CheckedDraft, type DraftBlock, type DraftClient, type DraftReceipt, type DraftTransaction, type ReceiptRef } from './draft'
 import { checkoutEntry } from './entry'
 import { validDeadline } from './period'
 import { canReorder } from './reorder-eligibility'
@@ -123,6 +124,67 @@ class HistoryChanged extends Error {
   constructor(readonly result: DraftBlock) { super(result.reason) }
 }
 
+type Ready = Extract<Awaited<ReturnType<typeof resolveHistory>>,{state:'ready'}>
+function priceQuantity(latest:Ready,quantity:number){
+  const {choices}=latest.ctx
+  const selection={...latest.summary.selections[0],quantity}
+  const entry=reselect(choices[0],selection,choices)
+  if(entry.state==='quote') return {state:entry.state,reason:entry.reason} as const
+  return reviewCart(choices[0],[entry],'transfer',choices)
+}
+
+export type ReorderRecovery = Readonly<{requestId:string;fingerprint:string;selection:string;proof:string}>
+const digest=(value:unknown)=>typeof value==='string' && /^[a-f0-9]{64}$/.test(value)
+
+// Keep the random issuer in the existing private draft. This comparison
+// alone cannot authorize a read or be substituted for a new login.
+function comparison(historyReview:string,binding:string,requestId:string,fingerprint:string){
+  return reviewFingerprint({stamp:stableStamp(['reorder-recovery-v1',historyReview,binding,requestId,fingerprint])})
+}
+
+function storedReview(row:unknown,scope:ClientScope,dealId:string,pending:ReorderRecovery):row is CheckedDraft & Issue {
+  return isRecord(row,['state','requestId','dealId','clientId','actorId','target','lines','payment',
+    'selectionKey','fingerprint','historyReview']) && row.state==='checked' && row.payment==='transfer' &&
+    row.requestId===pending.requestId && row.fingerprint===pending.fingerprint && row.target===null &&
+    row.dealId===dealId && row.actorId===scope.actorId && row.clientId===scope.clientId &&
+    requestNumber(row.historyReview) && row.historyReview!==row.requestId &&
+    Array.isArray(row.lines) && row.lines.length===1 && validSelection(row.lines[0],scope.clientId) &&
+    row.selectionKey===selectionKey(row.lines)
+}
+
+// Read only, from the newly authenticated transaction. A missing original,
+// legacy receipt projection, withdrawn right or expired offer cannot recover.
+export async function recoverHistory(transact:HistoryTransact,owner:ClientScope,sourceId:string,
+  input:ReorderRecovery):Promise<DraftReceipt|null>{
+  if(!owner || owner.role!=='client' || !isRecord(input,['requestId','fingerprint','selection','proof']) ||
+    !requestNumber(input.requestId) || ![input.fingerprint,input.selection,input.proof].every(digest)) return null
+  const pending={...input}
+  const {requestId,fingerprint}=pending
+  return transact(async tx=>{
+    const viewed=await resolveHistory(tx,sourceId,owner)
+    if(viewed.state!=='ready') return null
+    const dealId=viewed.ctx.deal.id
+    const row=structuredClone(await tx.byRequest(requestId))
+    if(!storedReview(row,owner,dealId,pending))return null
+    const summary=priceQuantity(viewed,row.lines[0].quantity)
+    if(summary.state!=='summary' || summary.reason || summary.total===null || summary.comparison?.difference!==0 ||
+      !same(row.lines,summary.selections) || summary.sources[0].offer.price?.factoryReviewId!==undefined ||
+      await reviewFingerprint(summary)!==fingerprint ||
+      await repeatSelection(sourceId,row.lines)!==pending.selection ||
+      await comparison(row.historyReview,viewed.binding,requestId,fingerprint)!==pending.proof)return null
+    // The assignment, receipt and clock must also hold at the end of the read.
+    if(!same(row,await tx.byRequest(requestId)))return null
+    const latest=await resolveHistory(tx,sourceId,owner)
+    if(latest.state!=='ready' || latest.binding!==viewed.binding ||
+      latest.ctx.choices[0].nowMs<viewed.ctx.choices[0].nowMs)return null
+    const until=latest.summary.sources[0].offer.price?.expiresAt
+    const now=tx.factoryNow?.()
+    if(!until || now===undefined || !Number.isSafeInteger(now) ||
+      now<latest.ctx.choices[0].nowMs || now>=Date.parse(until))return null
+    return {state:'review',requestId,dealId,fingerprint}
+  })
+}
+
 // Isolated server-side review. A ready selection is not a saved draft.
 // The existing checkout reserves a new number before handing over its exact
 // intent. Do not issue a second number or reuse an old order as a receipt.
@@ -142,9 +204,8 @@ export async function reviewHistory(transact:HistoryTransact, sourceId:string, p
   }
   // A prior receipt for the same number and selection has no agreement
   // version. Only a new save that passed every post-save check can qualify.
-  const historyReview=crypto.randomUUID()
   let preparedId:string|undefined
-  const recipient=(mode:'accept'|'receipt')=>draftReceiver(run=>transact(async tx=>{
+  const recipient=(mode:'accept'|'receipt',historyReview:string,lines:readonly LineSelection[])=>draftReceiver(run=>transact(async tx=>{
     if(mode==='accept') preparedId=undefined
     let stagedId:string|undefined
     const result=await run({
@@ -165,9 +226,11 @@ export async function reviewHistory(transact:HistoryTransact, sourceId:string, p
       byRequest:async id=>{
         const row=await tx.byRequest(id)
         if(mode!=='receipt' || !row)return row
-        if(row.historyReview!==historyReview)return null
-        const {requestId,dealId,clientId,actorId,target,selectionKey,fingerprint}=row
-        return {requestId,dealId,clientId,actorId,target,selectionKey,fingerprint}
+        if(row.historyReview!==historyReview || row.target!==null || row.selectionKey!==selectionKey(lines) ||
+          ('lines' in row && !same(row.lines,lines)) || ('state' in row && row.state!=='checked') ||
+          ('payment' in row && row.payment!=='transfer'))return null
+        const {requestId,dealId,clientId,actorId,target,fingerprint}=row
+        return {requestId,dealId,clientId,actorId,target,selectionKey:row.selectionKey,fingerprint}
       },
       bySelection:(id,key)=>tx.bySelection(id,key),
       save:async draft=>{await tx.save({...draft,historyReview});stagedId=draft.requestId},
@@ -185,12 +248,22 @@ export async function reviewHistory(transact:HistoryTransact, sourceId:string, p
     if(summary.reason || summary.total===null || summary.comparison?.difference!==0) return changed
     const fingerprint=await reviewFingerprint(summary)
     if(attempted || version!==generation) return denied
+    const historyReview=crypto.randomUUID()
+    const allowed=(id:string)=>requestNumber(id) && ![historyReview,clientId,dealId,agreementId,offerId,target].includes(id)
+    let reserved:string|undefined
+    async function prepareRecovery(requestId:string,expected:string){
+      if(!portal || attempted || version!==generation || !allowed(requestId) || expected!==fingerprint ||
+        reserved && reserved!==requestId)return null
+      reserved=requestId
+      const proof=await comparison(historyReview,binding,requestId,fingerprint)
+      return attempted || version!==generation ? null : proof
+    }
     let readable:string|undefined
     const client:DraftClient={
       async accept(intent,confirmation) {
         if(attempted || version!==generation || !isRecord(intent,['clientId','dealId','requestId','lines']) ||
-          intent.clientId!==clientId || intent.dealId!==null || !requestNumber(intent.requestId) ||
-          [clientId,dealId,agreementId,offerId,target].includes(intent.requestId) ||
+          intent.clientId!==clientId || intent.dealId!==null || !allowed(intent.requestId) ||
+          (reserved!==undefined && intent.requestId!==reserved) ||
           !Array.isArray(intent.lines) || intent.lines.length!==1 || !validSelection(intent.lines[0],clientId) ||
           !same(intent.lines[0],summary.selections[0]) ||
           !isRecord(confirmation,['payment','fingerprint']) ||
@@ -198,7 +271,7 @@ export async function reviewHistory(transact:HistoryTransact, sourceId:string, p
         attempted=true
         const {requestId}=intent
         try {
-          const reply=await recipient('accept').accept({clientId,dealId:null,requestId,lines:summary.selections},
+          const reply=await recipient('accept',historyReview,summary.selections).accept({clientId,dealId:null,requestId,lines:summary.selections},
             {payment:'transfer',fingerprint})
           if(reply.state==='review'){
             if(preparedId!==requestId) return denied
@@ -213,11 +286,11 @@ export async function reviewHistory(transact:HistoryTransact, sourceId:string, p
       },
       async status(requestId){
         if(!readable || requestId!==readable) return null
-        const receipt=await recipient('receipt').status(requestId)
+        const receipt=await recipient('receipt',historyReview,summary.selections).status(requestId)
         return receipt?.fingerprint===fingerprint && receipt.dealId===target ? receipt : null
       },
     }
-    return {state:'ready' as const,line:structuredClone(summary.selections[0]),totalJpy:summary.total,...client}
+    return {state:'ready' as const,line:structuredClone(summary.selections[0]),totalJpy:summary.total,prepareRecovery,...client}
   }
 
   async function revise(quantity:number){
@@ -230,11 +303,7 @@ export async function reviewHistory(transact:HistoryTransact, sourceId:string, p
       const result=await transact(async tx=>{
         const latest=await reread(tx)
         if(latest.state!=='ready') return latest
-        const {choices}=latest.ctx
-        const selection={...latest.summary.selections[0],quantity}
-        const entry=reselect(choices[0],selection,choices)
-        if(entry.state==='quote') return {state:entry.state,reason:entry.reason} as const
-        return reviewCart(choices[0],[entry],'transfer',choices)
+        return priceQuantity(latest,quantity)
       })
       if(version!==generation) return denied
       if(result.state!=='summary') return {state:result.state,reason:result.reason} as const
