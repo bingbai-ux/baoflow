@@ -57,6 +57,14 @@ function one<T>(rows:readonly T[],matches:(v:T)=>boolean){
   return selected[0]
 }
 
+// Compare the delivery selected at review, including the destination even
+// when the destination change leaves the shipping charge unchanged.
+export function matchesCheckoutDelivery(row:ProductKey & {terms:Delivery},line:Review['lines'][number]){
+  const {design,addressId,rates,plans,storage,deliveryPriceRevision,invoiceTaxPercent}=line
+  return sameProduct(row,design)&&same(row.terms,{addressId,rates,plans,storage,deliveryPriceRevision,invoiceTaxPercent})&&
+    amount(rates.direct)&&amount(rates.taxPercent)&&rates.taxPercent<=100
+}
+
 async function assignmentDate(sql:Sql,owner:CheckoutCase['scope'],id:string){
   const {rows}=await sql.query<Assignment & {dealUpdatedAt:string}>(checkoutBuyerSql,[id,owner.clientId,owner.actorId])
   check(rows.length===1&&rows[0].actorId===owner.actorId&&rows[0].clientId===owner.clientId&&
@@ -132,12 +140,11 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
           const rights=await read('rights')
           const deliveries=await read('delivery')
           for(const line of review.lines){
-            const {design,addressId,rates,plans,storage,deliveryPriceRevision,invoiceTaxPercent}=line
+            const {design,addressId}=line
             const grant=one(rights,row=>row.design.id===design.id)
             const delivery=one(deliveries,row=>sameProduct(row,design)&&row.terms.addressId===addressId)
             check(subject(grant)&&design.rights==='cleared'&&same(grant.design,design)&&subject(delivery)&&
-              same(delivery.terms,{addressId,rates,plans,storage,deliveryPriceRevision,invoiceTaxPercent})&&
-              amount(rates.direct)&&amount(rates.taxPercent)&&rates.taxPercent<=100)
+              matchesCheckoutDelivery(delivery,line))
           }
           const catalog=await read('catalog'),prices=await read('pricing')
           const factoryOffer=async(ref:string)=>{

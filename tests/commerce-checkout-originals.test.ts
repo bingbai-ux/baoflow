@@ -662,6 +662,22 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
     assert.equal((await open().inspect()).state,'quote')
     Object.assign(record,before)
   }
+  // The current buyer may ask for another quote. No other assignment may
+  // observe the reviewed product, shipment or price from this checkout.
+  const destination=pages.delivery.rows[0].terms
+  for(const [row,patch] of [[destination,{addressId:'other-destination'}],
+    [destination,{deliveryPriceRevision:crypto.randomUUID()}],[pages.adoption,{revision:'A2'}],
+    [pages.adoption,{status:'pending'}],[pages.adoption.rows[0].factory,{factoryId:crypto.randomUUID()}]] as const){
+    const port=open()
+    assert.equal((await port.inspect()).state,'approved')
+    const original={...row}
+    Object.assign(row,patch)
+    const retry=await port.prepare(picks,'transfer')
+    assert.equal(retry.state,'quote')
+    assert.doesNotMatch(JSON.stringify(retry),/addressId|factoryId|totalJpy|fingerprint/)
+    assert.equal((await open().inspect()).state,'quote')
+    Object.assign(row,original)
+  }
   const issuer=publishers.delivery
   publishers.delivery=shipping.issuerId='synthetic-publisher-other'
   assert.equal((await open().inspect()).state,'quote')
@@ -702,6 +718,12 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   assert.deepEqual([rollbacks,saved],[5,null])
   quotations=[listed]
   afterStage=()=>{}
+  for(const page of [pages.delivery,pages.adoption]){
+    const owner=page.subject.assignment
+    page.subject.assignment={...owner,clientId:dealId}
+    assert.equal((await open().inspect()).state,'blocked')
+    page.subject.assignment=owner
+  }
   const replaced=await prepared({...ctx,open})
   companyVersion='3'
   assert.notEqual((await replaced.accept()).state,'review')
