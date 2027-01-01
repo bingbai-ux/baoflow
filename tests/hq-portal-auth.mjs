@@ -119,7 +119,8 @@ async function checkPayments({staff,foreign,asOf,factoryDate,orderId},ref){
   verify(same(combined,{
     state:'read',customer:{currency:'JPY',invoiceJpy:2787,receivedJpy:2787,refundedJpy:0,netJpy:2787,
       differenceJpy:0,pendingReports:0},
-    supplier:{currency:'USD',orders:1,unreportedOrders:0,reportedUsd:'10.0000',receivedUsd:'10.0000',unconfirmedReports:0},
+    supplier:{currency:'USD',orders:1,unreportedOrders:0,agreedUsd:'10.0000',reportedUsd:'10.0000',
+      unreportedUsd:'0.0000',receivedUsd:'10.0000',unconfirmedUsd:'0.0000',unconfirmedReports:0},
     bankDebitJpy:null,peakAdvanceJpy:null,canPay:false,
   }),'same case in two currencies')
   const unrelated=await readCaseReceipts(foreign,ref.dealId,asOf)
