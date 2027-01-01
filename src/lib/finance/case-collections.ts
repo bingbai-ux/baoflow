@@ -14,6 +14,8 @@ type Selection=Invoice['key']
 export type CollectionEvidence=Readonly<{
   key:Selection;revision:number;requestIds:readonly string[];collections:CashCollections
   observations:CollectionObservations;invalidated:AbortSignal
+  // An approved provider may expire during the final invoice re-read.
+  current?:()=>boolean
   account:{fundingId:string;officeId:string;credits:readonly CashPosting[]}|null
 }>
 export interface CaseCollectionSource{
@@ -135,7 +137,7 @@ export async function readCaseCollections(db:SupabaseClient,dealId:string,asOf:s
       if(evidence)payment=inspect(current,evidence,asOf)
     }catch{payment=null}
     if(!same(current,await collectionInvoice(db,dealId,asOf)))return blocked
-    if(evidence?.invalidated?.aborted)payment=null
+    if(evidence?.invalidated?.aborted||(evidence?.current&&evidence.current()!==true))payment=null
     const next=invoice.pendingReports?'顧客の申告と着金記録を照合してください':
       payment?.holds.includes('dispute')?'異議の対象と最新の決済記録を確認してください':
       invoice.refundedJpy||payment?.holds.includes('reversed')?'返金と請求への反映を確認してください':

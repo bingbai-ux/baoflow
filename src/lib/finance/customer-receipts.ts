@@ -4,7 +4,7 @@ import { readPages } from '../supabase/read-pages'
 import { amount, check, id, isoDay, stableSnapshot } from './check'
 import { formatUsdUnits, usdUnits } from '../factory-workflow/types'
 import { readReceiptScope, readInvoicePackets, beginReceiptCheck, assignedAgreement, invoiceOffer } from './factory-receipts'
-import { CashPositionReader } from './cash-position'
+import { CashPositionReader, type CashFreshness } from './cash-position'
 
 // Assigned staff, read only. The existing staff summary sees refunds across
 // authors. A staff member's own request history cannot certify the refund total.
@@ -201,6 +201,15 @@ export async function readCaseFinance(db:SupabaseClient,dealId:string,today:stri
   return {...review,canPay:false,canPost:false} as const
 }
 
+// The current position needs a separate, live source even on a first read
+// after restart. Never downgrade to the historical reconciliation when absent.
+export async function readCurrentCaseFinance(db:SupabaseClient,dealId:string,today:string,
+  reader:CashPositionReader|null,freshness:CashFreshness|null){
+  const result=await inspectCase(db,typeof dealId==='string'?dealId:'',today,
+    freshness?reader:null,true,freshness??undefined)
+  return {...result,statement:'statement' in result?result.statement??null:null,canPay:false,canPost:false} as const
+}
+
 // Only CashPositionReader's matched bank movements have full settlement and
 // journal chains. Count a corrected entry once. Neither storage invoices nor
 // scheduled movements are bank events, even for this same agreement.
@@ -237,7 +246,7 @@ function financeReview(terms:NonNullable<ReceiptCheck['paymentConditions']>,
 }
 
 async function inspectCase(db:SupabaseClient,target:string|FundingSelection,today:string,
-  reader:CashPositionReader|null,finance:boolean){
+  reader:CashPositionReader|null,finance:boolean,freshness?:CashFreshness){
   const unknown={state:'unverified',position:null} as const
   try{
     const selected=typeof target==='string'?{id:target,order:null}:{...target}
@@ -260,6 +269,7 @@ async function inspectCase(db:SupabaseClient,target:string|FundingSelection,toda
     }
     let final:ReturnType<typeof finish>|undefined
     let bank:ReturnType<typeof bankReview>|null=null
+    let closing
     let funding:typeof unknown|{state:'matched';revision:number;asOf:string;
       position:{differenceJpy:number;maximumTiedJpy:number;negativeDays:number}}=unknown
     const binding=reader instanceof CashPositionReader ? joined.binding(first.entries.receipts) : null
@@ -267,18 +277,25 @@ async function inspectCase(db:SupabaseClient,target:string|FundingSelection,toda
       !customer.reports.some(r=>r.status==='pending') && binding.fullyReceived){
       const reports=first.entries.reports.filter(r=>r.status==='confirmed')
         .map(r=>({reportId:r.id,amountJpy:r.amount_jpy}))
-      const result=await reader.read({actorId:binding.actorId,role:binding.role},{...binding,reports,
+      const result=await reader.read({actorId:binding.actorId,role:binding.role},{...binding,reports,freshness,
         async recheck(offerSnapshot){await (final??=finish(offerSnapshot))},
       }).catch(()=>null)
       // A #9 recheck failure must hold the entire response, including the
       // receipt side. Never retry the failed read to hide a changed snapshot.
-      if(final && result?.state==='confirmed' && result.position && result.position.negativeDays!==null){
+      if(final && result?.state==='confirmed' && result.position && result.position.negativeDays!==null &&
+        (!freshness || result.current)){
+        closing=result.current
         const {differenceJpy,maximumTiedJpy,negativeDays}=result.position
         if(finance)bank=bankReview(result)
         funding={state:'matched',revision:result.revision,asOf:today,position:{differenceJpy,maximumTiedJpy,negativeDays}}
       }
     }
     const orders=await (final??finish())
+    if(closing && !closing.active()){
+      bank=null
+      funding=unknown
+      closing=null
+    }
     // The final independent bank read can finish after the case recheck.
     if(typeof target!=='string')check(same(target,selected),reason)
     const receipts={
@@ -294,7 +311,7 @@ async function inspectCase(db:SupabaseClient,target:string|FundingSelection,toda
       bankDebitJpy:null,peakAdvanceJpy:null,canPay:false,
     } as const
     const review=joined.paymentConditions?financeReview(joined.paymentConditions,customer,orders,bank):null
-    return {receipts,funding,review}
+    return {receipts,funding,review,...(closing?{statement:closing.statement}:{})}
   }catch{
     const receipts={state:'held',reason:'担当・合意版と顧客および工場の入出金記録を確認してください',canPay:false} as const
     return {receipts,funding:unknown,review:null}

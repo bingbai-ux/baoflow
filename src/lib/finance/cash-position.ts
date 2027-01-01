@@ -4,7 +4,7 @@ import type { OperationsPort, StaffScope } from '../contracts/work'
 import { formatUsdUnits } from '../factory-workflow/types'
 import type { beginReceiptCheck } from './factory-receipts'
 import { matchedVersions, type JournalReceipt, type Mapping, type Source, type Synchronization } from './accounting'
-import { admin, amount, check, id, isoDay, matches, stableSnapshot } from './check'
+import { admin, amount, check, id, instantNs, isoDay, matches, stableSnapshot } from './check'
 import { cashReceipts, CollectionObservations, receiptInventory, type CashCollections } from './collections'
 import { checkedSettlementIntent, type SettlementRecord } from './settlement'
 import { reconcileTransfer, type CheckedPayable, type PayoutReceipt,
@@ -73,6 +73,18 @@ export function cashDetailDigest(data:CashCase,inventory:ReturnType<typeof recei
 export type CashOriginals=Readonly<{
   head:CashHead; assignment:Assignment; indexDigest:string; postingDigest:string; receiptStamp:string
 }>
+type Sides=Readonly<{debitJpy:number;creditJpy:number}>
+// Independently published, complete case-to-date trial balance after
+// corrections. Never generate it from CashReader's responses, a receipt or
+// a cached page. A revision covers both the bank proofs and these totals.
+export type CashClose=Readonly<{
+  originals:CashOriginals;through:string;validUntil:string;invalidated:AbortSignal
+  totals:Readonly<{complete:true;currency:'JPY';bank:Sides;receivables:Sides;payables:Sides;revenue:Sides;expenses:Sides}>
+}>
+export interface CashFreshness {
+  nowMs():number
+  current(actor:StaffScope,ref:OrderRef,asOf:string):Promise<CashClose|null>
+}
 export interface CashReader extends Pick<OperationsPort,'agreement'|'stock'|'payable'|'transfer'> {
   // Optional only for isolated synthetic orders. A new reader must be able
   // to verify a record without inheriting another instance's observations.
@@ -88,8 +100,11 @@ type Movement=Pick<CashPosting,'requestId'|'statementId'|'providerId'|'version'|
   day:string;changeJpy:number;originalId:string;carryingJpy:number;settledJpy:number;feeJpy:number
   versions:{revision:number;externalId:string}[]
 }
+function dated(movements:readonly Movement[]){
+  return [...movements].sort((a,b)=>a.day.localeCompare(b.day)||(a.sequence??0)-(b.sequence??0))
+}
 function timing(movements:readonly Movement[]){
-  const events=[...movements].sort((a,b)=>a.day.localeCompare(b.day)||(a.sequence??0)-(b.sequence??0))
+  const events=dated(movements)
   let balance=0,maximumTiedJpy=0,negativeDays=0
   for(const [n,event] of events.entries()){
     const prev=events[n-1]
@@ -264,6 +279,49 @@ function sameRows(expected:readonly unknown[],rows:readonly unknown[]){
 type CaseCheck=ReturnType<Awaited<ReturnType<typeof beginReceiptCheck>>['binding']> & {
   reports:{reportId:string;amountJpy:number}[]
   recheck(offerSnapshot:string):Promise<void>
+  freshness?:CashFreshness
+}
+
+// The independent publisher owns the confirmation time, validity interval
+// and revocation signal. Neither the client nor the bank adapter sets them.
+async function currentClose(actor:StaffScope,c:CaseCheck,source:CashFreshness){
+  const close=await source.current({...actor},{...c.ref},c.asOf)
+  if(!close || !(close.invalidated instanceof AbortSignal))return null
+  const {invalidated,...values}=close
+  const snapshot=structuredClone(values)
+  const {originals:{head,assignment,receiptStamp},through,validUntil,totals}=snapshot
+  const now=source.nowMs()
+  const active=()=>{
+    const ms=source.nowMs()
+    return !invalidated.aborted && amount(ms) && ms>=now && tokyo.format(ms)===c.asOf &&
+      BigInt(ms)*BigInt(1_000_000)<instantNs(validUntil)
+  }
+  if(!amount(now) || !active() || instantNs(through)>BigInt(now)*BigInt(1_000_000) ||
+    tokyo.format(Date.parse(through))!==c.asOf || head.asOf!==c.asOf || head.companyId!==c.companyId ||
+    assignment.actorId!==actor.actorId || assignment.companyId!==c.companyId || receiptStamp!==c.receiptStamp ||
+    totals.complete!==true || totals.currency!=='JPY' ||
+    ![head,assignment].every(r=>r.dealId===c.ref.dealId && r.clientId===c.ref.clientId &&
+      r.seq===c.ref.seq && r.agreementId===c.ref.agreementId))return null
+  return {snapshot,now,active}
+}
+
+// Keep invoice balances, accounting profit and cash movements distinct.
+// The external ledger supplies the account classification and any taxes.
+function caseAmounts({totals,through}:Omit<CashClose,'invalidated'>,actual:readonly Movement[]){
+  const net=({debitJpy,creditJpy}:Sides,credit=false)=>{
+    check(amount(debitJpy) && amount(creditJpy),'帳簿の借方と貸方を確認してください')
+    return credit?creditJpy-debitJpy:debitJpy-creditJpy
+  }
+  const receivableJpy=net(totals.receivables),payableJpy=net(totals.payables,true)
+  const revenueJpy=net(totals.revenue,true),expenseJpy=net(totals.expenses)
+  const profitJpy=revenueJpy-expenseJpy
+  const movements=dated(actual).map(({day,changeJpy})=>({day,changeJpy}))
+  const incoming=movements.reduce((sum,m)=>sum+Math.max(0,m.changeJpy),0)
+  const outgoing=movements.reduce((sum,m)=>sum+Math.max(0,-m.changeJpy),0)
+  check(amount(incoming) && amount(outgoing) && incoming===totals.bank.debitJpy && outgoing===totals.bank.creditJpy &&
+    amount(receivableJpy) && amount(payableJpy) && Number.isSafeInteger(profitJpy),
+    '同じ案件の残高と自社口座の入出金を確認してください')
+  return {through,movements,receivableJpy,payableJpy,revenueJpy,expenseJpy,profitJpy}
 }
 
 // Restrict the joined view to direct common identifiers. No guessed report,
@@ -383,6 +441,7 @@ export function cashPostingDigest(data:Pick<CashCase,'postings'|'suppliers'|'war
 export class CashPositionReader {
   #revision=0
   #digest=''
+  #closed=''
   #collections?:CollectionObservations
   #transfers=new Map<string,TransferObservation>()
   #confirmed=new Map<string,ConfirmedPosting>()
@@ -394,7 +453,7 @@ export class CashPositionReader {
       head.dealId===this.ref.dealId && head.clientId===this.ref.clientId &&
       head.agreementId===this.ref.agreementId && head.seq===this.ref.seq
   }
-  async #proof(actor:StaffScope){
+  async #proof(actor:StaffScope,expected?:CashOriginals){
     const witness=await original(async()=>structuredClone(await this.reader.latest(actor,this.ref)))
     const index=await original(async()=>structuredClone(await this.reader.index(actor,this.ref)))
     // Do not query independent bank or journal sources for a different
@@ -405,15 +464,16 @@ export class CashPositionReader {
       stableSnapshot(index.head)===stableSnapshot(witness.head) && digest(index)===witness.indexDigest
     const originals=required && authorized?
       await original(async()=>structuredClone(await this.reader.originals!(actor,this.ref))):null
-    for(const head of [witness?.head,index?.head,originals?.head]){
+    for(const head of [witness?.head,index?.head,originals?.head,expected?.head]){
       if(head && this.#sameOrder(head) && head.revision>this.#revision){
         this.#revision=head.revision
         this.#digest=''
+        this.#closed=''
       }
     }
     if(!witness || !this.#sameOrder(witness.head) || witness.head.revision!==this.#revision ||
       !/^[a-f0-9]{64}$/.test(witness.indexDigest) || (this.#digest && witness.indexDigest!==this.#digest))return null
-    if(!authorized)return null
+    if(!authorized || (expected && stableSnapshot(originals)!==stableSnapshot(expected)))return null
     if(required && (!originals || stableSnapshot(originals.head)!==stableSnapshot(index.head) ||
       stableSnapshot(originals.assignment)!==stableSnapshot(index.assignment) ||
       originals.indexDigest!==witness.indexDigest ||
@@ -429,7 +489,10 @@ export class CashPositionReader {
       c.ref.agreementId!==this.ref.agreementId || c.ref.seq!==this.ref.seq ||
       c.ref.clientId!==this.ref.clientId || c.ref.dealId!==this.ref.dealId))
       return held('担当と合意版を確認してください')
-    const first=await this.#proof(actor)
+    const fresh=c?.freshness
+    const close=c && fresh?await original(()=>currentClose(actor,c,fresh)):null
+    if(fresh && !close)return held('独立した照合日時と担当・最新の帳簿を確認してください')
+    const first=await this.#proof(actor,close?.snapshot.originals)
     if(!first)return held('担当・全件一覧・独立した最新版を確認してください')
     const {index:start,originals}=first
     if(c && (!originals || originals.receiptStamp!==c.receiptStamp))
@@ -477,9 +540,21 @@ export class CashPositionReader {
       // Bracket the last assigned case read with both independent index reads.
       await c.recheck(offer.snapshot)
     }
-    const last=await this.#proof(actor)
+    const last=await this.#proof(actor,close?.snapshot.originals)
     if(!last || stableSnapshot(first)!==stableSnapshot(last))return held('照合中に担当・原本の版が変わりました')
     const end=last.index
+    let current=null
+    if(close && fresh && c){
+      const final=await original(()=>currentClose(actor,c,fresh))
+      const stamp=digest([close.snapshot.originals,close.snapshot.totals])
+      if(!final || final.now<close.now || !close.active() || !final.active() ||
+        stableSnapshot(final.snapshot)!==stableSnapshot(close.snapshot) ||
+        this.#revision!==end.head.revision || this.#digest!==last.indexDigest ||
+        (this.#closed && this.#closed!==stamp) || result.state!=='confirmed' ||
+        (result.storage && result.storage.matchedInvoiceJpy===null))
+        return held('照合中に資金原本・帳簿または確認期限が変わりました')
+      current={stamp,statement:caseAmounts(final.snapshot,result.actual),active:()=>close.active() && final.active()}
+    }
     // Another read may have observed a return while the current one awaited
     // individual records, before the source could publish the next index.
     try{
@@ -490,12 +565,13 @@ export class CashPositionReader {
       if(!seen?.stamp || seen.returned || seen.revision!==fact?.revision)return held('照合中に支払の版・返金が変わりました')
     }
     if(result.state==='confirmed'){
-      const current=continuedPostings(this.#confirmed,data)
-      if(!current || (c && this.#receiptStamp && this.#receiptStamp!==c.receiptStamp))
+      const continued=continuedPostings(this.#confirmed,data)
+      if(!continued || (c && this.#receiptStamp && this.#receiptStamp!==c.receiptStamp))
         return held('確認済みの着金・受取・銀行明細と仕訳の訂正元を確認してください')
-      this.#confirmed=current
+      this.#confirmed=continued
       if(c)this.#receiptStamp=c.receiptStamp
     }
-    return {...result,revision:end.head.revision}
+    if(current)this.#closed=current.stamp
+    return {...result,revision:end.head.revision,...(current?{current}:{})}
   }
 }
