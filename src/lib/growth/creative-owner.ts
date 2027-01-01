@@ -11,7 +11,8 @@ import { salesClock } from './clock'
 import type { CreativeApprovalReader } from './creative-approval'
 import type { CreativeAssetReader } from './creative-assets'
 import { createCaseCreativeHandoff } from './creative-handoff'
-import type { CreativeRecoveryAuthority } from './creative-recovery'
+import { connectRecoveryRoster, type CreativeRecoveryAuthority, type RecoveryRoster } from './creative-recovery'
+import { creativeWriter, type CreativeSession } from './creative-transaction'
 import { connectCreativeCase, type CreativeHost } from './creative-storage'
 import { assignedProjectFrom, CrmReadError, readCrmFields } from './crm'
 import type { Transaction } from './crm-save'
@@ -91,6 +92,7 @@ export function connectAssignedCreative(service:AssignedCreative,dealId:string,i
   check(typeof window==='undefined'&&canonicalId(dealId))
   const host:CreativeHost={
     db:service.db,planning:service.planning,
+    get quota(){return service.quota},
     async resolveRecovery(tx,action){
       const provider=service.recovery
       check(provider&&typeof provider.pin==='function')
@@ -164,4 +166,15 @@ export function connectAssignedCreative(service:AssignedCreative,dealId:string,i
   }
   const worker=connectCreativeCase(host)
   return {...worker,desk:createCaseCreativeHandoff(worker.store,identify,service.records,service.assets,service.approval)}
+}
+
+// Server entry. Only a case ID may come from the route. The session,
+// assignments, spending records and optional recovery directory belong
+// to the authenticated host. Each API call uses its writer for every SQL
+// operation, including validation and the final commit decision.
+export function connectCreativeService(session:CreativeSession,
+  service:Omit<AssignedCreative,'db'|'recovery'>,dealId:string,identify:Session=staffForLeads,
+  roster?:RecoveryRoster){
+  const owner=connectRecoveryRoster(creativeWriter(session),roster)
+  return connectAssignedCreative({...service,...owner,get quota(){return service.quota}},dealId,identify)
 }

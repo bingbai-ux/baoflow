@@ -7,8 +7,10 @@ import { bindingRecord, receiptInOrder, stableRecord, type Binding, type GrowthA
 import type { Campaign } from './campaign'
 import { checkCreativeCase, type CaseCreativeStore } from './case-creative'
 import { databaseTime } from './clock'
+import { checkCreativeCommit } from './creative-transaction'
 import { createCaseCreativeStore, creativeSelection, type CreativePersistence } from './creative-handoff'
 import type { CreativePlanReader } from './creative-plan'
+import { verifyCreativeQuota, type CreativeQuotaReader } from './creative-quota'
 import { creativeTicket } from './creative-receipt'
 import { connectCreativeRecovery, type ResolveCreativeRecovery } from './creative-recovery'
 import type { Database, Transaction } from './crm-save'
@@ -28,6 +30,7 @@ type Current=Readonly<{
 export interface CreativeHost extends Pick<CaseCreativeStore,'accounting'|'report'|'measurement'> {
   db:Database & Transaction
   planning:CreativePlanReader
+  quota?:CreativeQuotaReader|null
   // Resolve the current duty from the authenticated session and the
   // original registration. Holds stay possible after a campaign stop.
   resolveRecovery:ResolveCreativeRecovery
@@ -80,6 +83,7 @@ async function principal(host:CreativeHost,db:Transaction,lock:boolean){
   const c=await host.resolve(db,lock)
   need(c)
   live(c)
+  checkCreativeCommit(db,()=>live(c))
   const {actor,writerId,reviewerId,campaign:{directorId}}=c
   need(actor.role==='sales'?actor.actorId===writerId:actor.role==='admin'&&
     [reviewerId,directorId].includes(actor.actorId))
@@ -282,6 +286,7 @@ async function authority(host:CreativeHost,tx:Transaction,c:Current,rootId:strin
     const latest=await source.current()
     need(stableRecord([latest.record,latest.product])===binding.stamp)
     projectCheck.current(await databaseTime(tx))
+    checkCreativeCommit(tx,at=>projectCheck.current(at))
     live(c)
   }
   return {selection,job,binding,input,confirm,score:assess(record.ratings).points}
@@ -334,33 +339,49 @@ async function intent(host:CreativeHost,tx:Transaction,f:Frame){
     root.data.version,root.data.link,prior,same(row,root)])}
 }
 
+function quotaTarget({row,job,key}:Frame){
+  const {rootId,campaignRevision,authority}=key
+  return {job,jobId:row.id,attempt:row.attempts,rootId,campaignRevision,authority,binding:row.data.binding}
+}
+
 // Synthetic planner only. Acquisition is committed before model work.
 // A lost acknowledgement leaves the same receipt for lookup, never a retry.
-async function produce(host:CreativeHost,engine:AgentExercise,model:ExerciseModel<DraftInput>){
+async function produce(host:CreativeHost,read:CreativeHost['quota'],engine:AgentExercise,model:ExerciseModel<DraftInput>){
   const claim=await host.db.transaction(async tx=>{
     const c=await principal(host,tx,true)
     need(c.actor.role==='sales'&&same(c.policy,engine.policy)&&!engine.stopped&&
       model.kind==='synthetic'&&model.version===c.policy.model)
     const first=await frame(tx,c,true)
     if(first.row.status!=='queued')return null
+    // Only the isolated synthetic rehearsal can omit the entire provider.
+    // Explicitly unavailable, withdrawn or missing records never qualify.
+    need(first.row.attempts===0&&host.quota===read&&
+      (typeof read==='function'||(read===undefined&&process.env.BAO_TEST_STACK==='isolated')))
     const result=await tx.query<{id:string}>(
       'select id::text from bao_jobs.claim_draft($1,$2,$3,$4)',params(first.job))
     if(result.rows.length===0)return null
     need(result.rows.length===1&&result.rows[0].id===first.row.id)
     const active=await frame(tx,c,true)
     const target=await intent(host,tx,active)
+    const permit=read&&await verifyCreativeQuota(read,tx,quotaTarget(active),c.policy,null)
     await target.confirm()
     const now=await databaseTime(tx)
+    permit?.current(now)
+    need(host.quota===read&&!engine.stopped)
+    checkCreativeCommit(tx,()=>need(host.quota===read&&!engine.stopped))
     const {id,attempts,lease_until,status,result_id}=active.row
     const lease={...active.job,attempts,lease_until,status,result_id}
     remainingLease(lease,active.job,now)
-    return {lease,id,job:active.job,now,seal:target.seal,input:target.input,
+    return {lease,id,job:active.job,now,seal:target.seal,input:target.input,permit,
       prior:!!target.prior,scope:[c.scope.invalidated,c.campaign.invalidated]}
   })
   if(!claim)return 'lookup' as const
   const {job,lease,id,scope,prior}=claim
+  const started=claim.permit?await databaseTime(host.db):claim.now
+  claim.permit?.current(started)
+  need(host.quota===read&&started>=claim.now)
   requireActive(...scope)
-  const text=await engine.run(job,lease,claim.now,['creative:'+job.source_id+':'+(prior?'revision':'initial')],
+  const text=await engine.run(job,lease,started,['creative:'+job.source_id+':'+(prior?'revision':'initial')],
     model,claim.input,answer=>renderPlan(claim.input,answer,prior))
   const used=engine.history.filter(r=>same(r.job,job)&&r.result==='received'&&r.attempt===1)
   need(used.length===1&&!engine.stopped)
@@ -372,9 +393,14 @@ async function produce(host:CreativeHost,engine:AgentExercise,model:ExerciseMode
     need(!engine.stopped&&same(c.policy,engine.policy)&&row.id===id&&target.seal===claim.seal&&
       row.lease_until===lease.lease_until&&row.started!==null&&row.attempts===1&&row.data.copy===null)
     requireActive(...scope)
+    need(host.quota===read)
+    const actual=read&&await verifyCreativeQuota(read,tx,quotaTarget(f),c.policy,used[0].units)
+    need(actual?.reservation===claim.permit?.reservation)
     const now=await databaseTime(tx)
+    claim.permit?.current(now)
+    actual?.current(now)
     remainingLease(row,job,now)
-    need(now>=Date.parse(c.scope.event.occurredAt))
+    need(now>=started&&now>=Date.parse(c.scope.event.occurredAt))
     const saved:Saved={
       attempt:1,prior:target.prior,previous:target.prior?.requestId??null,assessment:null,
       draft:{requestId:job.request_id,revision:job.revision,writerId:job.owner_id,assignment:'marketing',
@@ -390,31 +416,55 @@ async function produce(host:CreativeHost,engine:AgentExercise,model:ExerciseMode
       [id,row.attempts,job.request_id])
     need(done.rows.length===1&&done.rows[0].status==='done')
     const current=await frame(tx,c,true)
-    need(current.row.status==='done'&&same(current.row.data.copy,saved)&&current.row.data.binding===binding)
+    need(current.row.status==='done'&&same(current.row.data.copy,saved)&&current.row.data.binding===binding&&
+      current.row.data.units===input.units)
+    const verified=read&&await verifyCreativeQuota(read,tx,quotaTarget(current),c.policy,input.units)
+    need(verified?.receipt===actual?.receipt)
     await target.confirm()
+    if(verified){
+      const at=await databaseTime(tx)
+      need(at>=now)
+      claim.permit?.current(at)
+      actual?.current(at)
+      verified.current(at)
+    }
+    need(host.quota===read&&!engine.stopped)
     requireActive(...scope)
+    checkCreativeCommit(tx,at=>{
+      requireActive(...scope)
+      need(host.quota===read&&!engine.stopped)
+      claim.permit?.current(at)
+    })
   })
   return 'recorded' as const
 }
 
 export function connectCreativeCase(host:CreativeHost){
   need(typeof window==='undefined'&&typeof host.resolveRecovery==='function')
+  const read=host.quota
   const recovery=connectCreativeRecovery(host.db,host.resolveRecovery.bind(host))
   return {
     store:connectStorage(host),
     register:()=>host.db.transaction(tx=>register(host,tx)),
-    produce:(engine:AgentExercise,model:ExerciseModel<DraftInput>)=>produce(host,engine,model),
+    produce:(engine:AgentExercise,model:ExerciseModel<DraftInput>)=>produce(host,read,engine,model),
     // These are private worker projections. The case UI uses handoff.open().
-    async lookup(){
-      const c=await principal(host,host.db,false)
-      const f=await frame(host.db,c,false)
-      const grant=await authority(host,host.db,c,f.root.request_id)
+    lookup:()=>host.db.transaction(async tx=>{
+      const c=await principal(host,tx,false)
+      const f=await frame(tx,c,false)
+      const grant=await authority(host,tx,c,f.root.request_id)
       need(f.row.data.binding===digest(bindingRecord(grant.binding))&&
         (!f.root.data.link||grant.selection===f.root.data.link.selection))
+      const actual=read&&f.row.status==='done'
+        ?await verifyCreativeQuota(read,tx,quotaTarget(f),c.policy,f.row.data.units):null
+      if(actual)need(same((await frame(tx,c,false)).row,f.row))
       await grant.confirm()
+      if(actual)actual.current(await databaseTime(tx))
+      need(host.quota===read)
+      live(c)
       return {requestId:f.row.request_id,stage:f.root.data.link?.stage??'selected',
+        amountJpy:actual?.amountJpy??null,
         status:f.row.status,attempt:f.row.attempts,version:f.root.data.version,units:f.row.data.units}
-    },
+    }),
     lookupRecovery:recovery.lookup,
     recover:recovery.recover,
   }

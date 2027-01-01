@@ -6,8 +6,9 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { StaffScope } from '../../src/lib/contracts/work'
 import { databaseTime } from '../../src/lib/growth/clock'
 import { createCaseCreativeHandoff } from '../../src/lib/growth/creative-handoff'
-import { connectAssignedCreative, type AssignedCreative } from '../../src/lib/growth/creative-owner'
-import { connectRecoveryRoster } from '../../src/lib/growth/creative-recovery'
+import { connectCreativeService, type AssignedCreative } from '../../src/lib/growth/creative-owner'
+import type { RecoveryRoster } from '../../src/lib/growth/creative-recovery'
+import { checkCreativeCommit, type CreativeSession } from '../../src/lib/growth/creative-transaction'
 import { assignedCrmTarget } from '../../src/lib/growth/crm-account'
 import { AgentExercise } from '../../src/lib/growth/engine'
 import type { DraftAssignment } from '../../src/lib/growth/job-store'
@@ -15,6 +16,7 @@ import type { openCrmDraft } from './growth-crm-save'
 import type { ExerciseDB } from './growth-archive'
 import { verifyStaffLibrary } from './growth-library-pg'
 import { verifyAdoptedOutcome } from './growth-outcome-pg'
+import { prepareCreativeQuota } from './growth-quota-pg'
 import { accepted, director, mockPlanner, pilot, reviewer } from './growth'
 import { pair } from './growth-creative'
 import { paperCup, sales } from './standard-cup'
@@ -48,12 +50,15 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
 
   let records:AssignedCreative['records']
   let approval:AssignedCreative['approval']
+  let quota:Awaited<ReturnType<typeof prepareCreativeQuota>>|undefined
   const initial={assignment,event,writerLogin}
+  let loseFinish=false,discarded=0
+  let transfer:AbortController|undefined
   function connection(identify:Identify,expected:StaffScope,edition=initial,assets?:AssignedCreative['assets']){
     const {assignment,event,writerLogin}=edition
     // The synthetic independent appointment names only the first draft.
     // No inherited right to recover, read the revision or inspect its copy.
-    const owner=connectRecoveryRoster(db,{
+    const roster:RecoveryRoster={
       async pin(_,id,selected){
         if(id!==reviewer.actorId||selected!==dealId)return null
         return {id:appointmentId,revision:appointmentRevision,action:'lookup',
@@ -63,8 +68,28 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
             reviewerId:reviewer.actorId,directorId:director.actorId,attempt:1}}
       },
       async stopped(_,id,version){return id===campaignId&&version===1?invalidated.aborted:null},
-    })
-    const host:AssignedCreative={...owner,writer:writerLogin,records,assets,approval,planning:{
+    }
+    let finished=false,closed=false
+    const session:CreativeSession={
+      async query<T>(sql:string,args?:unknown[]){
+        assert.ok(!closed)
+        const result=await db.query<T>(sql,args)
+        if(sql.includes('bao_jobs.finish('))finished=true
+        return result
+      },
+      async exec(command){
+        assert.ok(!closed)
+        await db.exec(command)
+        if(command==='commit'&&finished&&loseFinish){
+          loseFinish=false
+          throw Error('模擬応答喪失')
+        }
+        finished=false
+      },
+      discard(){closed=true;discarded++},
+    }
+    const host:Omit<AssignedCreative,'db'|'recovery'>={writer:writerLogin,records,assets,approval,
+      quota:revise?quota?.read??null:undefined,planning:{
       async plan(_,actor,deal,id){
         assert.deepEqual(actor,expected)
         return deal===dealId&&id===campaignId?plan:null
@@ -73,7 +98,7 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
         assert.deepEqual(actor,expected)
         return id===permitId?permit:null
       },
-    },async current(_,actor,selected){
+    },async current(tx,actor,selected){
       // The campaign, catalog and marketing grant remain synthetic. Actor,
       // assignment, contact evidence and its revision come from the service.
       assert.deepEqual(actor,expected)
@@ -83,14 +108,24 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       const {evidence,...sampleRecord}=left.live.record
       assert.ok(evidence)
       const record={...sampleRecord,ownerId:sales.actorId,reviewerId:reviewer.actorId,ref:event.lead,evidenceVersion}
-      return {campaign,event,assignment,record,product,policy:pilot,invalidated}
+      // Simulate withdrawal at the end of the application callback,
+      // after writing the first ticket but before dispatching COMMIT.
+      const pin=transfer
+      if(pin)checkCreativeCommit(tx,()=>pin.abort())
+      return {campaign,event,assignment,record,product,policy:pilot,invalidated:pin?.signal??invalidated}
     }}
-    return connectAssignedCreative(host,dealId,identify)
+    return connectCreativeService(session,host,dealId,identify,roster)
   }
 
   const writer=()=>connection(writerLogin,sales)
   const manager=()=>connection(directorLogin,director).desk
   const author=()=>writer().desk
+  if(revise){
+    transfer=new AbortController()
+    await assert.rejects(writer().register())
+    assert.ok(transfer.signal.aborted)
+    transfer=undefined
+  }
   assert.equal(await writer().register(),'registered')
   assert.equal(await writer().register(),'existing')
   const brief=await manager().open(dealId)
@@ -98,7 +133,12 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
   assert.equal((await manager().save(dealId,brief.version,{action:'brief'})).state,'saved')
 
   const engine=new AgentExercise(pilot),retry=new AgentExercise(pilot)
-  assert.equal(await writer().produce(engine,mockPlanner),'recorded')
+  let planner=mockPlanner
+  if(revise){
+    quota=await prepareCreativeQuota(db,start,campaignId,requestId,event)
+    planner=quota.planner
+  }
+  assert.equal(await writer().produce(engine,planner),'recorded')
   assert.equal(await writer().produce(retry,mockPlanner),'lookup')
   assert.deepEqual([engine.history.length,engine.units,retry.history.length,retry.units],[1,2,0,0])
   const submission=await author().open(dealId)
@@ -108,6 +148,8 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
   assert.ok(submitted.state==='submitted'&&submitted.action===null&&!('text' in submitted))
 
   if(revise){
+    assert.ok(quota)
+    const initialExpense=await quota.verify(writer)
     const independent=connection(reviewLogin,reviewer).desk
     const first=await independent.open(dealId)
     assert.ok(first.state==='submitted'&&first.action==='review'&&first.version&&first.text)
@@ -130,9 +172,15 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       const review=()=>connection(admin,reviewer,updated).desk
       assert.equal(await write().register(),'registered')
       assert.equal(await write().register(),'existing')
-      assert.equal(await write().produce(engine,mockPlanner),'recorded')
-      assert.equal(await write().produce(retry,mockPlanner),'lookup')
+      quota=await prepareCreativeQuota(db,start,campaignId,requestId,updated.event,initialExpense)
+      loseFinish=true
+      await assert.rejects(write().produce(engine,quota.planner),{next:'lookup'})
+      assert.deepEqual([loseFinish,discarded],[false,1])
+      // New connection, same receipt. No repeat invocation after a lost reply.
       assert.deepEqual([engine.history.length,engine.units,retry.history.length,retry.units],[2,4,0,0])
+      const revisedExpense=await quota.verify(write)
+      assert.deepEqual([initialExpense.amountJpy,revisedExpense.amountJpy],[63,42])
+      assert.notEqual(initialExpense.evidenceId,revisedExpense.evidenceId)
       const edited=await write().desk.open(dealId)
       assert.ok(edited.state==='returned'&&edited.version&&edited.action==='resubmit'&&
         edited.submittedRevision===lead.version&&edited.draftRevision===current.lead.version)

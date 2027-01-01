@@ -11,6 +11,7 @@ import { checkCreativeApproval, type CreativeApprovalReader } from './creative-a
 import { checkCreativeAssets, type CreativeAssetReader } from './creative-assets'
 import type { CreativePlanReader } from './creative-plan'
 import { databaseTime } from './clock'
+import { checkCreativeCommit } from './creative-transaction'
 import type { Database, Transaction } from './crm-save'
 import { readCreativeTask } from './marketing'
 import { withinRights } from './editorial'
@@ -272,6 +273,7 @@ export function createCaseCreativeStore(reader:Omit<CaseCreativeStore,'commit'>,
           digest(saved.copy?.assessment??null)===digest(review?.assessment??null))
         const final=await saved.confirm()
         final.validate(await databaseTime(tx))
+        checkCreativeCommit(tx,at=>final.validate(at))
         return saved.link
       })
     },

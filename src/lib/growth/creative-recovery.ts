@@ -5,6 +5,7 @@
 import type { Job, StaffScope } from '../contracts/work'
 import { stableRecord } from './archive'
 import { databaseTime } from './clock'
+import { checkCreativeCommit } from './creative-transaction'
 import { withinRights } from './editorial'
 import { CrmReadError } from './crm'
 import type { Database, Transaction } from './crm-save'
@@ -94,6 +95,10 @@ export function bindCreativeRecovery(db:Database & Transaction,read?:ReadAppoint
         return current.duty
       }
       await check(grant)
+      checkCreativeCommit(tx,at=>{
+        requireActive(revoked)
+        verify(validUntil===null||withinRights(validUntil,at))
+      })
       return {duty,
         async current(connection){
           verify(connection===tx&&active.get(tx)===state)
