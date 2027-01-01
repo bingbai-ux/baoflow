@@ -560,26 +560,54 @@ test('管理者採用と包装印刷の利用記録を選択発注に限定。�
   const {actorId,proofId:proofKey,agreementRevision,agreementId,orderId:order,...line}=key
   assert.deepEqual([actorId,proofKey,agreementRevision,agreementId,order],[actor,proofId,revision,agreement_id,orderId])
   const link={key:line,originalId:original.id,decisionId:decision.id,packingRevision}
-  await t.test('在庫には担当発注と一致する採用品と梱包のみ。担当外・梱包不一致・採用差替は保留',async()=>{
+  await t.test('見積期限を過ぎた発注の採用品と梱包は在庫だけで参照。取消・不一致・差替は保留',async t=>{
+    t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-31T14:59:59.999Z')})
     const assigned=structuredClone(s)
     Object.assign(assigned.item,{diagram:drawing})
-    assigned.line.supply_terms.valid_until=assigned.po.supply_terms.valid_until='2099-12-31'
+    const {unit_price_usd}=cupReplyExample.line
+    Object.assign(assigned.line,{unit_price_usd})
+    const quote=Object.assign(assigned.records.deal_quotes,{factory_unit_price_usd:unit_price_usd})
     const {db}=source(assigned)
     const catalog=bindCupCatalog(db,{read:store.read,forQuote:async()=>[link]})
-    assert.deepEqual(await catalog.readForStock(page),{salesId:actor,key:line,orderId,agreementRevision:revision,
-      originalId:original.id,decisionId:decision.id,product,packing:carton.packing})
+    const expected={salesId:actor,key:line,orderId,agreementRevision:revision,
+      originalId:original.id,decisionId:decision.id,product,packing:carton.packing}
+    assert.deepEqual(await catalog.readForStock(page),expected)
     const display=await catalog.read(page)
     assert.ok(display.state==='adopted'&& !('key' in display)&& !('salesId' in display)&& !('originalId' in display))
+    // The same unchanged signed PO crosses the inclusive Japanese deadline.
+    t.mock.timers.tick(1)
+    assert.deepEqual(await catalog.readForStock(page),expected)
+    assert.equal((await catalog.read(page)).state,'held')
+    const initial=await catalog.readForInitial({id:deal_id,quote:quote_id})
+    assert.ok(initial.state==='held'&&initial.reason==='selection')
+    for(const status of ['draft','cancelled']){
+      assigned.records.factory_purchase_orders.status=status
+      assert.equal(await catalog.readForStock(page),null)
+    }
+    assigned.records.factory_purchase_orders.status='ordered'
+    quote.factory_unit_price_usd=unit_price_usd+1
+    assert.equal(await catalog.readForStock(page),null)
+    quote.factory_unit_price_usd=unit_price_usd
+    assigned.signed.price_revision=id(47)
+    assert.equal(await catalog.readForStock(page),null)
+    assigned.signed.price_revision=price_revision
+    Object.assign(assigned.item,{diagram:{...drawing,version:'D2'}})
+    assert.equal(await catalog.readForStock(page),null)
+    Object.assign(assigned.item,{diagram:drawing})
     assigned.records.deals.sales_user_id=id(45)
     assert.equal(await catalog.readForStock(page),null)
     assigned.records.deals.sales_user_id=actor
     assigned.po.carton_width_cm=24
     assert.equal(await catalog.readForStock(page),null)
     assigned.po.carton_width_cm=23
+    const revoked=bindCupCatalog(db,{read:async()=>({original:{...original,rights:null},decision}),forQuote:async()=>[link]})
+    assert.equal(await revoked.readForStock(page),null)
     let calls=0
     const revised=bindCupCatalog(db,{read:store.read,forQuote:async()=>[++calls===1?link:{...link,decisionId:id(46)}]})
     assert.equal(await revised.readForStock(page),null)
     assert.equal(calls,2)
+    t.mock.timers.setTime(Date.parse(original.expiresAt))
+    assert.equal(await catalog.readForStock(page),null)
   })
   let calls=0
   const records:CupMaterialSource={catalog:{read:store.read,forQuote:async()=>[link]},read:async selected=>{

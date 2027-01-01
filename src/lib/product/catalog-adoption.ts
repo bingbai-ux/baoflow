@@ -12,7 +12,7 @@ import { namedPlace } from './factory-reply'
 import { readProductionCheck } from './packing-check'
 import { inspectQuoteCup, matchesCatalogMaterial, productTimestamp, type CupDetail, type CupMaterial, type CupRevision } from './catalog'
 import { draftFactoryCup, draftFactoryFilm, draftFilmCandidate, type CupCatalogCell, type CupCatalogRow, type FilmCatalogRow } from './catalog-evidence'
-import { selectedCupLine, selectedCupReply, type CupLineKey, type CupLineSelection } from './catalog-selection'
+import { orderedCupLine, selectedCupLine, selectedCupReply, type CupLineKey, type CupLineSelection } from './catalog-selection'
 import { selectedFilmLine, type FilmLineKey, type FilmSelection } from './film-selection'
 
 type Located = CupCatalogRow<'approved'>
@@ -530,11 +530,14 @@ function cupCandidate(db:SupabaseClient,store:CupCatalogStore|null|undefined,inp
 /** Server composition only. A missing store cannot enable writes or reuse. */
 export function bindCupCatalog(db:SupabaseClient, store?:CupCatalogStore|null) {
   const {review,load}=catalogDecisions(db,store,inspect,matchesRegistration)
-  async function resolve(selection:CupLineSelection) {
+  async function resolve(selection:CupLineSelection,stock=false) {
     try {
       if(typeof window!=='undefined' || !store)return held('source')
       const key={...selection}
-      const selected=()=> 'quote' in key ? selectedCupReply(db,key) : selectedCupLine(db,key)
+      // Only the warehouse may follow an already placed order beyond the
+      // quote deadline. Keep both reads of the same PO on that path.
+      const selected=()=> 'quote' in key ? selectedCupReply(db,key) :
+        stock ? orderedCupLine(db,key) : selectedCupLine(db,key)
       const line=await selected()
       if(!line)return held('selection')
       const links=structuredClone(await store.forQuote({...line.key}))
@@ -585,7 +588,7 @@ export function bindCupCatalog(db:SupabaseClient, store?:CupCatalogStore|null) {
   async function readForStock(selection:Readonly<{id:string;order:string}>){
     if(!store||!selection||!id(selection.order)||'quote' in selection)return null
     const {order:orderId}=selection,{read,forQuote}=store
-    const result=await resolve(selection)
+    const result=await resolve(selection,true)
     if(!('view' in result)||selection.order!==orderId||store.read!==read||store.forQuote!==forQuote)return null
     const {line,link,original,view:{spec}}=result
     const {sku,specRevision,catalogId,unit,material,fields,drawing}=spec

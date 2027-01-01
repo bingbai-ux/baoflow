@@ -87,13 +87,19 @@ export async function selectedCupLine(db:SupabaseClient, selection:CupLineSelect
 
 // The price may have expired since ordering. Only a placed PO can use
 // this historical reference. It exposes neither a price nor a new offer.
-export async function orderedCupReview(db:SupabaseClient,selection:ProductionSelection){
+export async function orderedCupLine(db:SupabaseClient,selection:ProductionSelection){
   if(!('order' in selection))return null
   const row=await cupAnswer(db,selection,true)
   if(!row||row.selected.status!=='approved'||row.selected.specification?.template!=='cup'||
     !positiveAmount(row.unitPrice)||row.answer.unit_price_usd!==row.unitPrice)return null
-  const {actor,key,confirmationId,revision}=row.selected
-  return {actor,key,confirmationId,revision,invitationId:row.invitationId}
+  return {...row.selected,invitationId:row.invitationId}
+}
+
+export async function orderedCupReview(db:SupabaseClient,selection:ProductionSelection){
+  const line=await orderedCupLine(db,selection)
+  if(!line)return null
+  const {actor,key,confirmationId,revision,invitationId}=line
+  return {actor,key,confirmationId,revision,invitationId}
 }
 
 // The private price is checked against the original answer, never returned to
