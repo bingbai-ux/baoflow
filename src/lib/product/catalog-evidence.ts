@@ -5,28 +5,29 @@ import { artworkDigest, artworkId } from '../process/artwork'
 import { CATALOG_MAX_BYTES, CATALOG_MAX_PAGES, CATALOG_PAGES_PER_READ } from '../process/catalog-import'
 import { cleanSpec, emptySpec, specIssues, TEMPLATE_FIELDS } from '../process/package-spec'
 
-// Internal synthetic exercise. The existing category import deliberately omits sizes.
+// The existing category import deliberately omits sizes.
 // Accept located numeric readings separately, before any name-based merging.
-export type CupCatalogRow = ProductKey & Readonly<{
-  kind:'synthetic'; factoryId:string; version:string; sha256:string
+type Origin = 'synthetic'|'approved'
+export type CupCatalogRow<K extends Origin='synthetic'> = ProductKey & Readonly<{
+  kind:K; factoryId:string; version:string; sha256:string
   page:number; row:number
 }>
-export type CupCatalogCell = CupCatalogRow & Readonly<{
+export type CupCatalogCell<K extends Origin='synthetic'> = CupCatalogRow<K> & Readonly<{
   column:number; field:string; value:string; unit:string; quantityUnit:string; legible:boolean
 }>
-type Reading = Readonly<{from:number; to:number; cells:readonly CupCatalogCell[]}>
+type Reading<K extends Origin> = Readonly<{from:number; to:number; cells:readonly CupCatalogCell<K>[]}>
 const numeric = TEMPLATE_FIELDS.cup.filter(f=>f.type==='decimal' && f.unit)
 const position = (v:number)=>Number.isSafeInteger(v) && v>0
 const named = (v:string)=>typeof v==='string' && v===v.trim() && v.length>0 && v.length<=120 &&
   !/[:@\\]|\p{Cc}|\/\/|\.\./u.test(v) && !/^(?:未確認|未定|不明|確認中|仮|pending|unknown|tbd|n\/?a|-+)$/i.test(v.normalize('NFKC'))
 const hold = (reason:'source'|'range'|'row'|'unit'|'duplicate'|'unreadable'|'value')=>({state:'hold',reason} as const)
 
-function readRow(selected:CupCatalogRow, reading:Reading) {
+function readRow<K extends Origin>(selected:CupCatalogRow<K>, reading:Reading<K>) {
   const {factoryId,version,sha256,page,row,sku,specRevision}=selected
   const specification=emptySpec('cup')
   const evidence:Array<{field:string;column:number;value:string;unit:string}>=[]
   for (const cell of reading.cells) {
-    if (!cell || cell.kind!=='synthetic' || cell.factoryId!==factoryId || cell.version!==version ||
+    if (!cell || cell.kind!==selected.kind || cell.factoryId!==factoryId || cell.version!==version ||
         cell.sha256!==sha256) return hold('source')
     if (!position(cell.page) || cell.page<reading.from || cell.page>reading.to ||
         !position(cell.row) || !position(cell.column) || !named(cell.sku) ||
@@ -47,7 +48,7 @@ function readRow(selected:CupCatalogRow, reading:Reading) {
   if (numeric.some(f=>f.required && !Object.hasOwn(specification.fields,f.id))) return hold('unreadable')
   try {
     const draft=cleanSpec(specification)
-    return {state:'draft',source:{kind:'synthetic',factoryId,version,sha256,page,row,sku,specRevision},
+    return {state:'draft',source:{kind:selected.kind,factoryId,version,sha256,page,row,sku,specRevision},
       evidence,fields:{quantity_unit:'個',spec_revision:specRevision,specification:draft,pending_fields:specIssues(draft)}} as const
   } catch {
     return hold('value')
@@ -56,8 +57,8 @@ function readRow(selected:CupCatalogRow, reading:Reading) {
 
 // The independently selected row and original PDF must come from the supply side.
 // Page count and digest anchor the reading. No OCR, public projection or approval.
-export async function draftCupCatalog(selected:CupCatalogRow, pdf:Uint8Array|null, reading:Reading|null) {
-  if (selected?.kind!=='synthetic' || typeof selected.factoryId!=='string' || !artworkId.test(selected.factoryId) ||
+async function draft<K extends Origin>(kind:K, selected:CupCatalogRow<K>, pdf:Uint8Array|null, reading:Reading<K>|null) {
+  if (selected?.kind!==kind || typeof selected.factoryId!=='string' || !artworkId.test(selected.factoryId) ||
       !named(selected.version) || typeof selected.sha256!=='string' || !artworkDigest.test(selected.sha256) ||
       !(pdf instanceof Uint8Array) || !pdf.length || pdf.length>CATALOG_MAX_BYTES) return hold('source')
   if (!named(selected.sku) || typeof selected.specRevision!=='string' || !artworkId.test(selected.specRevision) ||
@@ -80,4 +81,13 @@ export async function draftCupCatalog(selected:CupCatalogRow, pdf:Uint8Array|nul
     return hold('source')
   }
   return result
+}
+
+export function draftCupCatalog(selected:CupCatalogRow, pdf:Uint8Array|null, reading:Reading<'synthetic'>|null) {
+  return draft('synthetic',selected,pdf,reading)
+}
+
+// 'approved' is the provenance of the input document, not an adoption decision.
+export function draftFactoryCup(selected:CupCatalogRow<'approved'>, pdf:Uint8Array|null, reading:Reading<'approved'>|null) {
+  return draft('approved',selected,pdf,reading)
 }

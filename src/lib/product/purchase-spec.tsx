@@ -1,5 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { PackageSpec } from '../process/package-spec'
+import { PARTY } from '../process/work'
+import { readCaseShipment } from './shipment'
 import { readPurchaseQuality } from './quality'
 import { readFilmOrderCheck } from './film-order'
 import { readProductionCheck, type ProductionSelection } from './packing-check'
@@ -18,10 +20,36 @@ export async function PurchaseSpec(props: CheckProps){
       <p>ロット登録 {units(q.lots.allocated)}{q.lots.recheck>0&&'（うち再確認 '+units(q.lots.recheck)+'）'}</p>
       <p className="hub-note">営業担当　{q.next}してください。</p>
     </details>
+    {q.inspection.productionRecorded&&q.lots.count>0&&<DeliveryRecord {...props}/>}
   </>
 }
 
 type CheckProps={db:SupabaseClient;selection:ProductionSelection;template:PackageSpec['template']|undefined}
+async function DeliveryRecord({db,selection}:CheckProps){
+  const result=await readCaseShipment(db,{id:selection.id})
+  if(result.state==='held')return <p className="hub-note">配送と検収の記録を照合できません。案件の配送状況を確認してください。</p>
+  const order=result.orders.find(row=>row.orderId===selection.order)
+  if(!order)return <p className="hub-note">この発注の配送記録を確認してください。</p>
+  const {schedule}=result
+  const status=schedule.acceptedOn?'全便の検収日　'+schedule.acceptedOn:
+    schedule.partial?'一部検収済み・最終検収日は未確定':'最終検収日は未確定'
+  const units=(value:number)=>value.toLocaleString('ja-JP')+order.unit
+  return <details className="factory-history">
+    <summary>配送と検収を確認</summary>
+    {order.plans.map((p,i)=><p key={p.id}>
+      この発注の便 {i+1}　検収済み {units(p.accepted)} ／ {units(p.quantity)}
+      {p.held>0&&'　保留 '+units(p.held)}
+      {p.uninspected>0&&'　未検収 '+units(p.uninspected)}
+    </p>)}
+    {order.warehouse.map(w=><p key={w.id}>
+      倉庫への入庫　予定 {units(w.expected)}　実績 {w.received==null?'未確認':units(w.received)}
+    </p>)}
+    <p>案件全体　{status}</p>
+    {!schedule.acceptedOn&&<p>合意日　{schedule.agreedOn??'未合意'}　到着見込み　{schedule.etaOn??'未確認'}</p>}
+    <p className="hub-note">{PARTY[result.party]}　{result.next}</p>
+  </details>
+}
+
 async function Specification({db,selection,template}:CheckProps){
   if(template!=='film'&&template!=='cup')return null
   const held=<p className="hub-note">発注の規格と担当を確認してください。</p>
