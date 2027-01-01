@@ -316,7 +316,7 @@ async function checkQuality(ctx,{a,q,f,v}){
     'three synthetic factory records match only the defective consignment and grant no approval')
   if(Object.hasOwn(ctx,'retainedFactory')){
     verify(typeof ctx.retainedFactory==='function','retained pre-order assessment')
-    const {actorId,selected,current}=await ctx.retainedFactory()
+    const {actorId,selected,current,releaseSite}=await ctx.retainedFactory()
     const scope={actorId,dealId,orderId}
     verify(same(selected.target.key,{dealId,companyId:ctx.company,factoryId:f.factory_id,productId:v.product_id,
       variantId:v.id,specRevision:q.spec_revision,quoteId:q.id,priceRevision:q.price_revision,quantity:q.quantity})&&
@@ -353,9 +353,28 @@ async function checkQuality(ctx,{a,q,f,v}){
       same(trace.shipments,order.plans.map(p=>({planId:p.id,lotId:p.lot_id,state:'reapproval_required'})))&&
       same(stopped.shipments,full.shipments)&&same(stopped.received,actual.received)&&
       !stopped.ship&&!stopped.manufacture&&!stopped.purchase,'site suspension blocks reuse across all three consignments')
-    console.log('PASS HQ factory trace / Private allocation unknown. Synthetic allocation and equipment only. Site hold after quote requires reapproval on all 3 plans, accepted quantities unchanged.')
-  }
-  verify(same(await readPurchaseQuality(staff,key),actual),'no synthetic evidence retained in the ordinary lookup')
+    verify(same(await readPurchaseQuality(staff,key),actual),'no pre-release private evidence retained')
+    const updated=await releaseSite()
+    const revised={...simulated,current:async request=>
+      same(request,{actorId,target:updated.target})?[structuredClone(updated)]:null}
+    const pending=await readPurchaseQuality(staff,key,supplied,revised)
+    verify(pending.factoryTrace?.state==='reapproval_required'&&same(pending.received,actual.received),
+      'site release does not approve existing orders')
+    const record={original:allocation,current:updated,lots:[target.lot],decision:'approved',
+      id:randomUUID(),revision:1,status:'verified',issuedOn:ctx.asOf,validThrough:updated.audit.validThrough}
+    const renewal={...record,sha256:digest(record)}
+    const reviewed={...revised,reapproval:async request=>same(request,scope)?[structuredClone(renewal)]:null}
+    const matched=await readPurchaseQuality(staff,key,supplied,reviewed)
+    verify(matched.factoryTrace?.selection==='linked'&&matched.factoryTrace.state==='linked'&&
+      same(matched.factoryTrace.shipments,order.plans.map(p=>({planId:p.id,lotId:p.lot_id,state:'linked'})))&&
+      same(matched.shipments,full.shipments)&&same(matched.followUp,full.followUp)&&
+      same(matched.inspection,actual.inspection)&&same(matched.received,actual.received)&&
+      !matched.ship&&!matched.manufacture&&!matched.purchase,'order reapproval covers all inspected lots without altering acceptance')
+    const reread=await readPurchaseQuality(staff,key)
+    verify(reread.state==='read'&&!reread.factoryTrace&&reread.factory.equipmentOriginal==='unknown'&&
+      same(reread.shipments,actual.shipments)&&same(reread.received,actual.received),'no private evidence retained after release')
+    console.log('PASS HQ factory trace / Site release alone held. Independent synthetic order reapproval linked all 3 consignments. Accepted quantities unchanged.')
+  }else verify(same(await readPurchaseQuality(staff,key),actual),'no synthetic evidence retained in the ordinary lookup')
   console.log('PASS HQ quality / assigned PO, 20+20+60 accepted. One customer recheck leaves factory evidence unknown. Synthetic correction, retest and prevention linked to that incident only. Other sales and company held.')
 }
 

@@ -87,7 +87,27 @@ export async function checkFactorySuspension(input){
       check(!marks.error&&marks.count===1&&row?.id===factoryId&&row.marks?.cup?.revision===target.factoryReview&&
         row.marks.all?.decision==='hold'&&row.marks.all.revision===6&&target.siteReview===4,
         'existing site suspension after placement')
-      return {actorId,selected:structuredClone(fixture),current:read}
+      // Only the isolated, fully received case can move beyond the hold.
+      // A site decision supersedes the site hold, never the order approval.
+      const releaseSite=async()=>{
+        const auth=await staff.auth.getUser()
+        check(!auth.error&&auth.data.user?.id===actorId,'same sales owner for site release')
+        const clear=await staff.rpc('phase1_record_factory_review',{p_factory:factoryId,p_id:randomUUID(),
+          p_revision:7,p_review:{kind:'all',decision:'cleared',reviewed_on:new Date().toISOString().slice(0,10),
+            evidence:'SYNTH-SITE-ONLY',action:'SYNTH-RELEASE'}})
+        check(!clear.error&&clear.data===8,'record a separate synthetic site clearance')
+        const latest=await staff.rpc('phase1_factory_choices',{}, {count:'exact'})
+          .select('id,marks').eq('id',factoryId)
+        const current=latest.data?.[0]?.marks
+        check(!latest.error&&latest.count===1&&current?.all?.revision===8&&current.all.decision==='cleared'&&
+          current.cup?.revision===target.factoryReview,'read back the site and retained cup reviews')
+        const updated={...target,siteReview:current.all.revision}
+        const audit=evidence('second audit')
+        return {target:updated,audit:{...fixture.audit,...audit},
+          equipment:{...fixture.equipment,...evidence('current equipment'),audit},
+          correction:{...fixture.correction,...evidence('closed technical review'),audit}}
+      }
+      return {actorId,selected:structuredClone(fixture),current:read,releaseSite}
     }
   }
 }
