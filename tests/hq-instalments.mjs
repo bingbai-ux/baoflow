@@ -2,8 +2,9 @@
 // quantity, revision and unpaid balance drive the read. No provider calls.
 // Cart assignment, granted design, contract and lender terms are fixtures.
 import {checkedTarget} from '../scripts/local-supabase-target.cjs'
+import {isDeepStrictEqual as same} from 'node:util'
 import {readOpenInstalmentBase} from '../src/lib/finance/customer-receipts.ts'
-import {readCustomerInstalments} from '../src/lib/commerce/instalments.ts'
+import {readPortalInstalments} from '../src/lib/commerce/portal-instalments.ts'
 import {selectLine} from '../src/lib/commerce/checkout.ts'
 import {carton,paperCup,priceBook} from './fixtures/standard-cup.ts'
 import {sampleShop} from './fixtures/commerce.ts'
@@ -19,8 +20,8 @@ export async function verifyInstalments({staff,client,foreign,dealId,company,dat
   const current=()=>readOpenInstalmentBase(staff,dealId,date())
   const base=await current()
   check(base.state==='read','assigned original invoice')
-  const {order:booked,issuerId,revision,priceRevision}=base
-  check(base.openJpy===2787&&base.invoiceId===invoiceId&&base.approvalId===approvalId&&
+  const {order:booked,assignedId,issuerId,revision,priceRevision}=base
+  check(typeof assignedId==='string'&&assignedId.trim()&&base.openJpy===2787&&base.invoiceId===invoiceId&&base.approvalId===approvalId&&
     base.quoteId===quoteId&&base.variantId===variantId&&base.specRevision===specRevision&&
     booked.dealId===dealId&&booked.agreementId===agreementId&&booked.offerId===offerId&&
     booked.clientId===company&&!base.canPay,'same order and edition')
@@ -47,38 +48,43 @@ export async function verifyInstalments({staff,client,foreign,dealId,company,dat
   const financing={clientId:company,reference:'DEMO-3',expiresAt,selections:[line.selection],
     principal:2787,fee:60,instalments:[949,949,949],dueDates:[date(30),date(60),date(90)]}
   const terms={...order,actorId,contractId:'synthetic-schedule',reference:financing.reference,revision:1}
-  const record={actorId,order,invoiceId,approvalId,issuerId,variantId,quoteId,selection:line.selection,
+  // The assigned finance reader is real within this isolated case. The two
+  // publisher references are fixed independently of the synthetic replies.
+  const issuers={source:'synthetic',assignedId,lenderId:'demo-finance',contract:'demo-contract',buyerTerms:'demo-schedule'}
+  const record={actorId,order,invoiceId,approvalId,issuerId,variantId,quoteId,selection:line.selection,issuers,
     openJpy:2787,balanceRevision:1,terms,conditionsVersion:'synthetic-1'}
   // Contract, invoice assignment and the schedule are independent views.
   // Only the existing finance login can report the outstanding balance.
   const match=input=>input.actorId===actorId&&input.clientId===company&&input.dealId===dealId&&input.invoiceId===invoiceId
   const binding={invoiceId,approvalId,issuerId,variantId,quoteId,balanceRevision:1,terms:structuredClone(terms),
     conditionsVersion:record.conditionsVersion}
-  const lender={source:'synthetic',lenderId:'demo-finance',key:binding,status:'approved',
+  const lender={source:'synthetic',lenderId:'demo-finance',publisherId:'demo-contract',key:binding,status:'approved',
     validFrom:new Date(nowMs-60000).toISOString(),validUntil:expiresAt}
-  const schedule={source:'synthetic',lenderId:lender.lenderId,key:structuredClone(binding),payer:'customer',
+  const schedule={source:'synthetic',lenderId:'demo-finance',publisherId:'demo-schedule',key:structuredClone(binding),payer:'customer',
     offer:{status:'confirmed',selections:structuredClone(financing.selections),currency:'JPY',expiresAt,
       principalJpy:2787,customerFeeJpy:60,count:3,totalJpy:2847,
       payments:financing.dueDates.map(dueOn=>({dueOn,amountJpy:949}))}}
   let appointment=new AbortController(),agreement=new AbortController(),release=new AbortController()
   let lookups=0,requests=0
+  const page=(row,invalidated)=>({complete:true,rows:[structuredClone(row)],invalidated})
   const records={
-    link:async(owner,id)=>owner.actorId===actorId&&owner.clientId===company&&id===dealId?
-      {record,invalidated:appointment.signal}:null,
+    assignment:async(owner,id)=>owner.role==='client'&&owner.actorId===actorId&&owner.clientId===company&&id===dealId?
+      page(record,appointment.signal):null,
     current:async()=>({scope,assignment,active:true,terms,agreementUntil:expiresAt,cart,choices:[{...shop,financing}]}),
     balance:async()=>{lookups++;return current()},
     contract:async lookup=>{
       requests++
-      return match(lookup)?{record:lender,invalidated:agreement.signal}:null
+      return match(lookup)?page(lender,agreement.signal):null
     },
     buyerTerms:async lookup=>{
       requests++
-      return match(lookup)?{record:schedule,invalidated:release.signal}:null
+      return match(lookup)?page(schedule,release.signal):null
     },
     nowMs:()=>Date.now(),
   }
-  check((await readCustomerInstalments(foreign,dealId,records)).state==='held'&&!lookups&&!requests,'other company')
-  const inspect=tag=>readCustomerInstalments(client,dealId,records,tag)
+  const held={state:'held',canPay:false},changed={state:'changed',canPay:false}
+  check(same(await readPortalInstalments(foreign,dealId,records),held)&&!lookups&&!requests,'other company')
+  const inspect=(tag,source=records)=>readPortalInstalments(client,dealId,source,tag)
   const view=await inspect()
   check(view.state==='read'&&view.source==='synthetic'&&view.orderUpfrontJpy===1394&&view.principalJpy===2787&&
     view.totalJpy===2847&&view.customerFeeJpy===60&&view.payments.length===3&&!view.canPay,'separate terms')
@@ -100,9 +106,27 @@ export async function verifyInstalments({staff,client,foreign,dealId,company,dat
   check(currentView.state==='read'&&currentView.tag!==view.tag&&currentView.conditionsVersion==='synthetic-2'&&
     currentView.payments[2].dueOn===date(91)&&currentView.totalJpy===view.totalJpy&&!currentView.canPay&&
     (await inspect(currentView.tag)).state==='read','fresh assigned edition')
+  for(const kind of ['contract','buyerTerms']){
+    const missing={...records,[kind]:async()=>null}
+    check(same(await inspect(undefined,missing),held),'missing '+kind+' publisher')
+  }
+  check(same(await inspect(currentView.tag,{...records,nowMs:()=>Date.parse(expiresAt)}),changed),'expired terms')
+  // A schedule from a different issuer is insufficient until independently
+  // assigned. Even then the old tag cannot confirm the unchanged amounts.
+  release.abort()
+  release=new AbortController()
+  schedule.publisherId='demo-schedule-replacement'
+  check(same(await inspect(currentView.tag),changed)&&same(await inspect(),held),'unassigned schedule publisher')
+  appointment.abort()
+  appointment=new AbortController()
+  issuers.buyerTerms='demo-schedule-replacement'
+  check(same(await inspect(currentView.tag),changed),'previous issuer retired')
+  const replaced=await inspect()
+  check(replaced.state==='read'&&replaced.tag!==currentView.tag&&same({...replaced,tag:currentView.tag},currentView)&&
+    same(await inspect(replaced.tag),replaced),'same schedule under newly assigned issuer')
   return async stage=>{
     const before=requests
-    check((await current()).state==='held'&&(await inspect()).state==='held'&&before===requests,stage)
-    if(stage==='partial')console.log('PASS HQ instalments / separate synthetic contract and buyer schedule. Same total, revised last due date. Foreign login, stale payer, pending and partial payment held.')
+    check((await current()).state==='held'&&same(await inspect(),held)&&before===requests,stage)
+    if(stage==='partial')console.log('PASS HQ instalments / separate synthetic contract and buyer schedule. Same total, revised last due date and changed publisher. Missing issuer, foreign login, stale payer, expiry, pending and partial payment withheld.')
   }
 }
