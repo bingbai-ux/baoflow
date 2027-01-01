@@ -104,6 +104,12 @@ function supplierCheck(asOf:string,reader:CaseAccountingReader){
     },
     destination:key=>source.destination(key),
     decision:(key,request,day)=>source.decision?.(key,request,day)??Promise.resolve(null),
+    async authority(key,request,day){
+      const read=source.authority
+      if(!read)return null
+      const row=await read.call(source,key,request,day)
+      return source.authority===read?row:null
+    },
     async lookup(key,request){
       const observation=await source.lookup(key,request)
       received=!!observation?.receipt
@@ -136,14 +142,14 @@ function supplierCheck(asOf:string,reader:CaseAccountingReader){
 type SupplierCheck=ReturnType<typeof supplierCheck>
 function reviewedSupplier(result:Awaited<ReturnType<typeof readPurchaseSettlement>>,asOf:string,
   {debit,office,approval,key}:SupplierCheck['captured']){
-  const review=result.review
-  if(!review)return {...held,next:result.next??reason}
+  const {review,authority}=result
+  if(!review)return {...held,authority,next:result.next??reason}
   // Only the independently approved ledger below may disclose corrections.
   const settlement={...review,bank:review.bank&&{debitedOn:review.bank.debitedOn,debitedJpy:review.bank.debitedJpy}}
-  const pending={...held,next:result.next??reason,settlement}
+  const pending={...held,next:result.next??reason,settlement,authority}
   if(review.state!=='reconciled'||!review.bank||!key||!approval||!office||!debit||
     debit.changeJpy===null||review.bank.debitedJpy!==-debit.changeJpy)return pending
-  try{return {...reconcile(key,asOf,office,[debit],approval),settlement}}
+  try{return {...reconcile(key,asOf,office,[debit],approval),settlement,authority}}
   catch{return pending}
 }
 

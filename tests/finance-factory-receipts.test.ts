@@ -853,6 +853,70 @@ test('案件仕入 | 別担当や営業からは原本を読まず、読取途�
   assert.equal(changed.orders,null)
 })
 
+test('K05/O07 | 当時の本人任命と照会時の撤回を別に検証。過去の出金・工場受取と訂正は維持',async()=>{
+  const a=supplierSources('a'),b=supplierSources('b')
+  const {db}=local(a.x)
+  const {approval,selected,policy}=a
+  const appointmentLinks=['first','second'].map(name=>({approvalId:'sign-'+name,
+    appointmentId:'appointment-'+name,appointmentRevision:3}))
+  const edition={decisionId:'decision-a',decisionRevision:6,appointments:appointmentLinks}
+  const at=policy.nowMs,checkedMs=Date.parse(today+'T12:00:00+09:00')
+  const appointments=['first','second'].map(name=>({approvalId:'sign-'+name,actor:{actorId:name,role:'admin' as const},
+    appointmentId:'appointment-'+name,appointmentRevision:3,kind:'supplier-settlement' as const,direct:true as const,
+    fromMs:at-1000,untilMs:checkedMs+1,withdrawnMs:null as number|null}))
+  const stop=new AbortController()
+  const source={decisionId:'decision-a',decisionRevision:6,operator:{actorId:'operator',role:'admin' as const},
+    requestId:'transfer',policyRevision:4,termsVersion:2,accountRevision:5,asOf:today,checkedMs,
+    complete:true as const,invalidated:stop.signal,appointments}
+  let reads=0
+  const settlement:PurchaseSettlementReader={...a.settlement,
+    decision:async key=>({key,...approval,edition,invalidated:a.invalidated}),
+    async authority(key,id,day){
+      assert.deepEqual([key.actorId,key.orderId,id,day],['staff','po-a','transfer',today])
+      reads++
+      return {key,...source}
+    }}
+  const direct=(changes:Partial<PurchaseSettlementReader>={})=>
+    readPurchaseSettlement(db,selected,today,{...settlement,...changes})
+  const unknown={atDecision:'held',asOf:'held'}
+  const missing=await direct({authority:undefined})
+  assert.deepEqual(missing.authority,unknown)
+  assert.equal(missing.review?.bank?.debitedJpy,1550)
+  assert.deepEqual((await direct({decision:a.settlement.decision})).authority,unknown)
+  assert.equal(reads,0)
+  const verified=await readCaseAccounting(db,selected,today,{...a.reader,settlement})
+  assert.ok('authority' in verified)
+  assert.deepEqual(verified.authority,{atDecision:'matched',asOf:'matched'})
+  assert.equal(verified.canPay||verified.canPost||verified.canRetry,false)
+  assert.doesNotMatch(JSON.stringify(verified.authority),/decision-a|sign-|actorId|operator|appointment/)
+  for(const change of [{decisionRevision:5},{operator:{...a.actor}},{policyRevision:3},
+    {appointments:[appointments[0],appointments[0]]},
+    ...[{appointmentRevision:4},{actor:a.actor},{direct:false},{withdrawnMs:at},{fromMs:at}].map(values=>
+      ({appointments:[{...appointments[0],...values},appointments[1]]}))]){
+    const result=await direct({authority:async key=>({key,...source,...change})})
+    assert.deepEqual(result.authority,unknown)
+    assert.deepEqual(result.review,missing.review)
+  }
+  appointments[1].untilMs=checkedMs
+  assert.deepEqual((await direct()).authority,{atDecision:'matched',asOf:'expired'})
+  appointments[1].untilMs++
+  appointments[0].withdrawnMs=at+1
+  const withdrawn=await readCaseAccounting(db,selected,today,{...a.reader,settlement})
+  assert.ok('authority' in withdrawn)
+  assert.deepEqual(withdrawn.authority,{atDecision:'matched',asOf:'withdrawn'})
+  assert.deepEqual(withdrawn.settlement,verified.settlement)
+  assert.deepEqual(withdrawn.journals,verified.journals)
+  const joined=await readSupplierAccounting(db,'deal',today,id=>id==='po-a'?{...a,settlement}:
+    {...b,settlement:{...b.settlement,file:async key=>{stop.abort();return b.settlement.file(key)}}})
+  assert.deepEqual(joined.orders?.[0].authority,unknown)
+  assert.deepEqual(joined.orders?.[0].settlement,verified.settlement)
+  assert.equal(joined.activeCount,2)
+  const previous=reads
+  a.x.profiles[0].role='sales'
+  assert.equal((await direct()).purchase,null)
+  assert.equal(reads,previous)
+})
+
 test('仕入照会 | 同工場同額2発注、承認原本・受付・出金・着金と締め後の訂正を同じ管理者が照合',async()=>{
   const {x,selected,settlement,closing,reader,actor,officeId,invalidated,entries,versions,
     correction,periods,debit,mapping,fact,proof,approval,policy,approvals}=supplierSources('a')

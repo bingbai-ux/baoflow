@@ -1,5 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { requireAgreement, type OrderRef } from '../contracts/operations'
+import type { StaffScope } from '../contracts/work'
 import { usdUnits } from '../factory-workflow/types'
 import { matchedVersions } from './accounting'
 import type { CashPosting } from './cash-position'
@@ -19,12 +20,27 @@ type File=Versioned & Readonly<{
   prior:readonly PriorAttempt[];invoiceDigest:string;accountRevision:number;reportId:string|null
 }>
 type Destination=Versioned & Readonly<{accountId:string;revision:number;factoryUpdatedAt:string;independentlyVerified:boolean}>
+type AppointmentRef=Readonly<{approvalId:string;appointmentId:string;appointmentRevision:number}>
+type Edition=Readonly<{decisionId:string;decisionRevision:number}>
 // Read the retained authorizations independently of the invoice file. The
 // review keys cover the invoice and quote, not the account revision or
 // the daily allowance. Those must be the values captured at the decision.
 type Decision=Versioned & Pick<SettlementRecord,'approvals'|'operatorId'> & Readonly<{
   requestId:string;asOf:string;status:'approved'|'pending'|'withdrawn';termsVersion:number
   accountRevision:number;factoryUpdatedAt:string;policy:TreasuryPolicy
+  // Legacy payment records carry no appointment links.
+  edition?:Edition & Readonly<{appointments:readonly AppointmentRef[]}>
+}>
+// Independently retained direct appointments and withdrawals for this
+// decision, complete through checkedMs. Replace the signal on ANY correction,
+// including withdrawal followed by reinstatement. No delegate resolution.
+type Authority=Versioned & Edition & Readonly<{
+  requestId:string;asOf:string;checkedMs:number;complete:true;operator:StaffScope
+  termsVersion:number;accountRevision:number;policyRevision:number
+  appointments:readonly (AppointmentRef & Readonly<{
+    actor:StaffScope;kind:'supplier-settlement';direct:boolean
+    fromMs:number;untilMs:number;withdrawnMs:number|null
+  }>)[]
 }>
 type Observation=Versioned & Readonly<{
   current:TransferFact|null;notices:readonly TransferFact[];previous:VerifiedPayout|null;receipt:PayoutReceipt|null
@@ -35,6 +51,7 @@ export interface PurchaseSettlementReader{
   file(key:Key):Promise<File|null>
   destination(key:Key):Promise<Destination|null>
   decision?(key:Key,requestId:string,asOf:string):Promise<Decision|null>
+  authority?(key:Key,requestId:string,asOf:string):Promise<Authority|null>
   lookup(key:Key,requestId:string):Promise<Observation|null>
   bank(key:Key,requestId:string):Promise<Bank|null>
 }
@@ -109,6 +126,53 @@ function historical(file:File,account:Destination,order:Purchase,source:Awaited<
   return {invoiceVersion:bill.version,accountRevision:account.revision,policyRevision:record.policyRevision,
     approvals:new Set(record.approvals.map(a=>a.actor.actorId)).size,requiredApprovals:verified.required,
     approvedOn:intent.approvedOn,outlayJpy:intent.outlayJpy,maxOutlayJpy:policy.maxOutlayJpy}
+}
+
+// Compare rights separately from the historical bank and recipient facts.
+// Even a match describes only these original signers at the source's cutoff.
+// It says nothing about authorization to initiate another payment.
+const unknownAuthority=Object.freeze({atDecision:'held',asOf:'held'} as const)
+async function inspectAuthority(reader:PurchaseSettlementReader,decision:Decision){
+  const {key,requestId,asOf,edition,policy,approvals}=decision
+  try{
+    const read=reader.authority
+    if(!edition||!read)return null
+    const row=await read.call(reader,{...key},requestId,asOf)
+    check(row&&same(row.key,key)&&row.requestId===requestId&&row.asOf===asOf&&row.complete===true&&
+      id(edition.decisionId)&&amount(edition.decisionRevision,1)&&row.decisionId===edition.decisionId&&
+      row.decisionRevision===edition.decisionRevision&&row.policyRevision===policy.revision&&
+      row.accountRevision===decision.accountRevision&&row.termsVersion===decision.termsVersion&&
+      row.operator.role==='admin'&&row.operator.actorId===decision.operatorId&&
+      amount(row.checkedMs,policy.nowMs)&&new Date(row.checkedMs).toLocaleDateString('sv-SE',{timeZone:'Asia/Tokyo'})===asOf,
+      reason)
+    const {invalidated,checkedMs,appointments}=row
+    const stamp=stableSnapshot(row)
+    const expected=new Map(edition.appointments.map(a=>[a.approvalId,a]))
+    check(invalidated instanceof AbortSignal&&!invalidated.aborted&&Array.isArray(appointments)&&
+      expected.size===approvals.length&&edition.appointments.length===approvals.length&&
+      appointments.length===approvals.length,reason)
+    const ids=new Set<string>()
+    let withdrawn=false,expired=false
+    for(const a of appointments){
+      const link=expected.get(a.approvalId)
+      const signer=approvals.find(s=>s.approvalId===a.approvalId)
+      check(link&&signer&&expected.delete(a.approvalId)&&id(a.appointmentId)&&!ids.has(a.appointmentId)&&
+        a.appointmentId===link.appointmentId&&amount(a.appointmentRevision,1)&&a.appointmentRevision===link.appointmentRevision&&
+        a.kind==='supplier-settlement'&&a.direct===true&&same(a.actor,signer.actor)&&
+        amount(a.fromMs)&&a.fromMs<=signer.approvedMs&&amount(a.untilMs,policy.nowMs+1)&&
+        (a.withdrawnMs===null||amount(a.withdrawnMs,policy.nowMs+1)&&a.withdrawnMs<=checkedMs),reason)
+      ids.add(a.appointmentId)
+      withdrawn ||= a.withdrawnMs!==null
+      expired ||= a.untilMs<=checkedMs
+    }
+    const matched={atDecision:'matched',asOf:withdrawn?'withdrawn':expired?'expired':'matched'} as const
+    return ()=>{
+      try{
+        return reader.authority===read&&row.invalidated===invalidated&&!invalidated.aborted&&stableSnapshot(row)===stamp?
+          matched:unknownAuthority
+      }catch{return unknownAuthority}
+    }
+  }catch{return null}
 }
 
 function books(file:File,bank:Bank,proof:PayoutReceipt|null,fact:TransferFact,asOf:string){
@@ -186,6 +250,7 @@ async function purchases(db:SupabaseClient,dealId:string,asOf:string,byOrder:ByO
       check(reader.decision,reason)
       const decision=active(await reader.decision(key,intent.requestId,asOf))
       const audit=historical(file,account,purchase,source,decision,asOf)
+      const authority=await inspectAuthority(reader,decision)
       next='再送せず、同じ受付番号で送金結果を照会してください'
       const outcome=active(await reader.lookup(key,intent.requestId))
       const {current,notices,previous,receipt}=outcome
@@ -210,7 +275,7 @@ async function purchases(db:SupabaseClient,dealId:string,asOf:string,byOrder:ByO
         if(!receipt)next='工場の受取記録を確認してください'
         else if(bank)next='会計の締めと訂正履歴を照合してください'
       }
-      return {source,review:{...audit,termsVersion:source.version,state,bank,receivedOn}}
+      return {source,authority,review:{...audit,termsVersion:source.version,state,bank,receivedOn}}
     }
     try{review=await inspect()}catch{review=null}
     checks.push({key,guards,review,next})
@@ -230,8 +295,9 @@ async function purchases(db:SupabaseClient,dealId:string,asOf:string,byOrder:ByO
     if(guards.some(s=>s.aborted)){review=null;next=reason}
     const purchase={termsVersion:order.schedule.version,agreedUsd:order.agreedUsd,
       reportedUsd:order.reportedUsd,receivedUsd:order.receivedUsd}
+    const authority=review&&checked?.authority?checked.authority():unknownAuthority
     const matched=review?.bank?.corrections!=null
-    return {orderId:key.orderId,result:{state:matched?'read':'held',purchase,review,next:matched?null:next,...blocked}} as const
+    return {orderId:key.orderId,result:{state:matched?'read':'held',purchase,review,authority,next:matched?null:next,...blocked}} as const
   })
   // Keep the links and live sources private, outside the payment view.
   const observed=checks.flatMap(row=>row.guards)
@@ -252,7 +318,7 @@ export async function readPurchaseCase(db:SupabaseClient,dealId:string,asOf:stri
 
 export async function readPurchaseSettlement(db:SupabaseClient,target:FundingSelection,asOf:string,
   reader:PurchaseSettlementReader|null){
-  const unavailable={state:'held',purchase:null,review:null,next:reason,...blocked} as const
+  const unavailable={state:'held',purchase:null,review:null,authority:unknownAuthority,next:reason,...blocked} as const
   try{
     const selected={...target}
     check(id(selected.order)&&Object.keys(selected).length===2,reason)
