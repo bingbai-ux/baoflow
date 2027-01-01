@@ -3,12 +3,13 @@ import { isDeepStrictEqual as same } from 'node:util'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { fitsProduct, sameProduct, type FactoryPacking, type Product } from '../contracts/catalog'
 import { artworkId, artworkDigest, type Drawing } from '../process/artwork'
-import { cleanSpec, specIssues } from '../process/package-spec'
+import { cleanSpec, specIssues, type PackageSpec } from '../process/package-spec'
 import { validQuantity } from '../process/offer-format'
 import { readProductionCheck } from './packing-check'
 import { productTimestamp } from './catalog'
-import { draftFactoryCup, type CupCatalogCell, type CupCatalogRow } from './catalog-evidence'
+import { draftFactoryCup, draftFactoryFilm, type CupCatalogCell, type CupCatalogRow, type FilmCatalogRow } from './catalog-evidence'
 import { selectedCupLine, type CupLineKey, type CupLineSelection } from './catalog-selection'
+import { selectedFilmLine, type FilmLineKey, type FilmSelection } from './film-order'
 
 type Located = CupCatalogRow<'approved'>
 type Reading = NonNullable<Parameters<typeof draftFactoryCup>[2]>
@@ -17,9 +18,12 @@ type Authority = Pick<Located, 'factoryId'|'specRevision'|'sha256'> & Readonly<{
 }>
 // The adapter attests to the current *originals*, including drawing custody
 // and the intersection of their validity periods. This is not a form payload.
-export type CupCatalogOriginal = Readonly<{
+type CatalogBasis = Readonly<{
   id:string; current:boolean; published:boolean; validFrom:string; expiresAt:string
-  row:Located; pdf:Uint8Array|null; reading:Reading; cartonCells:readonly CupCatalogCell<'approved'>[]
+  row:Pick<Located,'factoryId'|'version'|'page'|'row'>; pdf:Uint8Array|null
+}>
+export type CupCatalogOriginal = CatalogBasis & Readonly<{
+  row:Located; reading:Reading; cartonCells:readonly CupCatalogCell<'approved'>[]
   product:Product; carton:FactoryPacking; minimumUnits:number
   drawing:Drawing|null; rights:Authority|null
 }>
@@ -27,23 +31,25 @@ type Decision = Readonly<{
   id:string; originalId:string; actorId:string; content:string
   action:'adopt'|'return'; reason:string|null
 }>
-type Entry = Readonly<{ original:CupCatalogOriginal; decision:Decision|null }>
+type Entry<T> = Readonly<{ original:T; decision:Decision|null }>
 type Link = Readonly<{ key:CupLineKey; originalId:string; decisionId:string; packingRevision:string }>
-export interface CupCatalogStore {
+interface CatalogDecisions<T extends CatalogBasis> {
   // Unique current decision and complete originals, never a cached last approval.
-  read(id:string):Promise<Entry|null>
-  // The existing quote-side record must pin a decision, never locate it by dimensions.
-  forQuote(key:CupLineKey):Promise<readonly Link[]|null>
+  read(id:string):Promise<Entry<T>|null>
   // In one transaction recheck the authenticated admin, original, expiry,
   // prior decision and content. Append once or reject; do not overwrite history.
-  decide?(expected:Entry, decision:Decision):Promise<'saved'|'conflict'>
+  decide?(expected:Entry<T>, decision:Decision):Promise<'saved'|'conflict'>
+}
+export interface CupCatalogStore extends CatalogDecisions<CupCatalogOriginal> {
+  // The existing quote-side record must pin a decision, never locate it by dimensions.
+  forQuote(key:CupLineKey):Promise<readonly Link[]|null>
 }
 
 const id = (x:unknown):x is string => typeof x==='string' && artworkId.test(x)
 const restricted = { purchase:false, manufacture:false, publish:false } as const
 type Issue = 'source'|'drawing'|'rights'|'specification'|'packing'|'expired'|'selection'|'decision'|'changed'
 const held = (reason:Issue)=>({state:'held',reason,...restricted} as const)
-function effective(original:CupCatalogOriginal) {
+function currentCatalog(original:CatalogBasis) {
   const now = Date.now()*1000
   return original.current===true && original.published===true &&
     productTimestamp(original.validFrom)<=now && now<productTimestamp(original.expiresAt)
@@ -84,7 +90,7 @@ function packed(original:CupCatalogOriginal, occupied:number[]) {
 
 async function inspect(o:CupCatalogOriginal) {
   if(!o.published || !o.current)return held('source')
-  if(!effective(o))return held('expired')
+  if(!currentCatalog(o))return held('expired')
   const {row,reading,product,carton:{packing},drawing,rights}=o
   const draft=await draftFactoryCup(row,o.pdf,reading)
   if(draft.state!=='draft')return held('source')
@@ -120,7 +126,7 @@ async function admin(db:SupabaseClient) {
     profile.data[0].id===actor && profile.data[0].role==='admin' ? actor : null
 }
 
-async function load(store:CupCatalogStore, originalId:string) {
+async function load<T extends CatalogBasis,C>(store:CatalogDecisions<T>, originalId:string, inspect:(o:T)=>Promise<C>) {
   const entry=structuredClone(await store.read(originalId))
   if(!entry || entry.original.id!==originalId || (entry.decision!==null &&
     (entry.decision.originalId!==originalId || !id(entry.decision.id) || !id(entry.decision.actorId))))return null
@@ -134,8 +140,9 @@ type Intent = Readonly<{id:string} & (
   { action:'inspect' } | { action:'adopt'; reviewKey:string } | { action:'return'; reviewKey:string; reason:string }
 )>
 
-/** Server composition only. A missing store cannot enable writes or reuse. */
-export function bindCupCatalog(db:SupabaseClient, store?:CupCatalogStore|null) {
+/** Common administrator decision and post-write verification. */
+function catalogDecisions<T extends CatalogBasis,C extends {state:'checked'|'held'}>(
+  db:SupabaseClient,store:CatalogDecisions<T>|null|undefined,inspect:(o:T)=>Promise<C>) {
   async function review(request:Intent) {
     let pending:string|null=null
     const unknown=()=>({state:'unknown',decisionId:pending,...restricted} as const)
@@ -144,9 +151,11 @@ export function bindCupCatalog(db:SupabaseClient, store?:CupCatalogStore|null) {
       const intent={...request}
       const actorId=await admin(db)
       if(!actorId)return held('selection')
-      const before=await load(store,intent.id)
+      const before=await load(store,intent.id,inspect)
       if(!before || !same(intent,request) || actorId!==await admin(db))return held('changed')
-      const {entry,checked,reviewKey,content}=before
+      const {entry,checked,content}=before
+      const reviewKey='purpose' in entry.original && entry.original.purpose==='film-comparison'
+        ? fingerprint([before.reviewKey,actorId]) : before.reviewKey
       if(intent.action==='inspect'){
         const {factoryId,version,page,row}=entry.original.row
         return {state:'review',reviewKey,factoryId,version,page,row,checked,
@@ -156,20 +165,25 @@ export function bindCupCatalog(db:SupabaseClient, store?:CupCatalogStore|null) {
          (intent.action!=='adopt' && intent.action!=='return') || entry.decision?.action==='return')return held('decision')
       if(intent.action==='adopt'){
         if(checked.state==='held')return checked
-        if(entry.decision || !effective(entry.original))return held('decision')
+        if(entry.decision || !currentCatalog(entry.original))return held('decision')
       }else if(typeof intent.reason!=='string' || !intent.reason.trim() || intent.reason.length>1000)return held('decision')
       const decision:Decision={id:randomUUID(),actorId,originalId:intent.id,action:intent.action,
         content,reason:intent.action==='return'?intent.reason.trim():null}
       pending=decision.id
       const saved=await store.decide(entry,structuredClone(decision))
       if(saved==='conflict')return held('changed')
-      const after=await load(store,intent.id)
+      const after=await load(store,intent.id,inspect)
       if(saved!=='saved' || !after || !same(decision,after.entry.decision) || after.content!==content ||
          actorId!==await admin(db) || (decision.action==='adopt' && after.checked.state!=='checked'))return unknown()
       return {state:decision.action==='adopt'?'adopted':'returned',decisionId:decision.id,...restricted} as const
     }catch{return pending?unknown():held('source')}
   }
+  return {review,load:async(id:string)=>store?load(store,id,inspect):null}
+}
 
+/** Server composition only. A missing store cannot enable writes or reuse. */
+export function bindCupCatalog(db:SupabaseClient, store?:CupCatalogStore|null) {
+  const {review,load}=catalogDecisions(db,store,inspect)
   async function read(selection:CupLineSelection) {
     try {
       if(typeof window!=='undefined' || !store)return held('source')
@@ -180,7 +194,7 @@ export function bindCupCatalog(db:SupabaseClient, store?:CupCatalogStore|null) {
       const link=links?.[0]
       if(!Array.isArray(links) || links.length!==1 || !link || !same(link.key,line.key) ||
         !id(link.originalId) || !id(link.decisionId))return held('decision')
-      const current=await load(store,link.originalId)
+      const current=await load(link.originalId)
       if(!current)return held('source')
       const {checked,entry,content}=current
       if(checked.state==='held')return checked
@@ -195,9 +209,65 @@ export function bindCupCatalog(db:SupabaseClient, store?:CupCatalogStore|null) {
         return held('packing')
       if('order' in key && (await readProductionCheck(db,key)).packing.state!=='match')return held('packing')
       if(!same(links,await store.forQuote({...line.key})) || !same(entry,structuredClone(await store.read(link.originalId))) ||
-         !same(line,await selectedCupLine(db,key)) || !same(selection,key) || !effective(original))return held('changed')
+         !same(line,await selectedCupLine(db,key)) || !same(selection,key) || !currentCatalog(original))return held('changed')
       return {state:'adopted',decisionId:decision.id,spec:checked.spec,...restricted} as const
     }catch{return held('source')}
+  }
+  return {review,read}
+}
+
+// A film comparison is a private reference to a supplier specification.
+// It is never a drawing clearance, material inspection or grant of rights.
+export type FilmCatalogOriginal=CatalogBasis & Readonly<{
+  purpose:'film-comparison';row:FilmCatalogRow;reading:Parameters<typeof draftFactoryFilm>[2]
+  specification:PackageSpec;diagram:Drawing|null;minimumUnits:number
+}>
+type FilmLink=Readonly<{key:FilmLineKey;decision:Decision}>
+export interface FilmCatalogStore extends CatalogDecisions<FilmCatalogOriginal>{
+  // The exact decision retained when the quote was prepared, not a newly
+  // constructed link to whichever document happens to be current now.
+  forQuote(key:FilmLineKey):Promise<readonly FilmLink[]|null>
+}
+const filmOnly={...restricted,drawingVerified:false,physicalVerified:false,rightsVerified:false} as const
+async function inspectFilm(o:FilmCatalogOriginal){
+  if(o.purpose!=='film-comparison' || !currentCatalog(o))return held('source')
+  const {row,diagram,specification,minimumUnits}=o
+  const draft=await draftFactoryFilm(row,o.pdf,o.reading,specification,minimumUnits)
+  if(draft.state!=='draft')return held('specification')
+  if(!diagram || !id(diagram.id) || typeof diagram.sha256!=='string' ||
+    !artworkDigest.test(diagram.sha256) || diagram.version!==specification.drawing?.version)return held('drawing')
+  return {state:'checked',unit:row.quantityUnit,minimumUnits,sku:row.sku,
+    fields:{...specification.fields},...filmOnly} as const
+}
+
+export function bindFilmCatalog(db:SupabaseClient,store?:FilmCatalogStore|null){
+  const decisions=catalogDecisions(db,store,inspectFilm)
+  async function review(intent:Intent){
+    return {...await decisions.review(intent),...filmOnly}
+  }
+  async function read(selection:FilmSelection){
+    const blocked={state:'held',...filmOnly} as const
+    try{
+      if(typeof window!=='undefined' || !store)return blocked
+      const selected={...selection}
+      const line=await selectedFilmLine(db,selected)
+      if(!line)return blocked
+      const links=structuredClone(await store.forQuote({...line.key}))
+      if(!Array.isArray(links) || links.length!==1 || !same(links[0].key,line.key))return blocked
+      const decision=links[0].decision
+      if(!id(decision.originalId) || !id(decision.id) || !id(decision.actorId) ||
+        decision.action!=='adopt' || decision.reason!==null)return blocked
+      const current=await decisions.load(decision.originalId)
+      if(!current || current.checked.state!=='checked' || !same(current.entry.decision,decision) ||
+        decision.content!==current.content)return blocked
+      const {original}=current.entry
+      if(original.row.factoryId!==line.key.factoryId || original.row.specRevision!==line.key.specRevision ||
+        original.row.quantityUnit!==line.key.quantityUnit || original.minimumUnits!==line.minimumUnits ||
+        !same(original.specification,line.specification) || !same(original.diagram,line.diagram))return blocked
+      if(!same(links,await store.forQuote({...line.key})) || !same(current.entry,await store.read(decision.originalId)) ||
+        !same(line,await selectedFilmLine(db,selected)) || !same(selection,selected) || !currentCatalog(original))return blocked
+      return {state:'adopted',decisionId:decision.id,questions:line.questions,...filmOnly} as const
+    }catch{return blocked}
   }
   return {review,read}
 }

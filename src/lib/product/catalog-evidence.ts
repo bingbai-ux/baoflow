@@ -3,7 +3,8 @@ import { PDFArray, PDFDocument } from 'pdf-lib'
 import { sameProduct, type ProductKey } from '../contracts/catalog'
 import { artworkDigest, artworkId } from '../process/artwork'
 import { CATALOG_MAX_BYTES, CATALOG_MAX_PAGES, CATALOG_PAGES_PER_READ } from '../process/catalog-import'
-import { cleanSpec, emptySpec, specIssues, TEMPLATE_FIELDS } from '../process/package-spec'
+import { cleanSpec, emptySpec, isQuantityUnit, specIssues, TEMPLATE_FIELDS, type PackageSpec, type QuantityUnit } from '../process/package-spec'
+import { isDeepStrictEqual as same } from 'node:util'
 
 // The existing category import deliberately omits sizes.
 // Accept located numeric readings separately, before any name-based merging.
@@ -57,7 +58,8 @@ function readRow<K extends Origin>(selected:CupCatalogRow<K>, reading:Reading<K>
 
 // The independently selected row and original PDF must come from the supply side.
 // Page count and digest anchor the reading. No OCR, public projection or approval.
-async function draft<K extends Origin>(kind:K, selected:CupCatalogRow<K>, pdf:Uint8Array|null, reading:Reading<K>|null) {
+async function draft<K extends Origin,T extends {state:'hold'|'draft'}>(kind:K, selected:CupCatalogRow<K>,
+  pdf:Uint8Array|null, reading:Reading<K>|null, parse:(row:CupCatalogRow<K>,reading:Reading<K>)=>T) {
   if (selected?.kind!==kind || typeof selected.factoryId!=='string' || !artworkId.test(selected.factoryId) ||
       !named(selected.version) || typeof selected.sha256!=='string' || !artworkDigest.test(selected.sha256) ||
       !(pdf instanceof Uint8Array) || !pdf.length || pdf.length>CATALOG_MAX_BYTES) return hold('source')
@@ -67,7 +69,7 @@ async function draft<K extends Origin>(kind:K, selected:CupCatalogRow<K>, pdf:Ui
   const {from,to}=reading
   if (!position(from) || !position(to) || from>selected.page || to<selected.page ||
       to-from+1>CATALOG_PAGES_PER_READ) return hold('range')
-  const result=readRow(selected,reading)
+  const result=parse(selected,reading)
   if (result.state==='hold') return result
   const bytes=new Uint8Array(pdf)
   if (createHash('sha256').update(bytes).digest('hex')!==selected.sha256) return hold('source')
@@ -75,7 +77,7 @@ async function draft<K extends Origin>(kind:K, selected:CupCatalogRow<K>, pdf:Ui
     const doc=await PDFDocument.load(bytes,{updateMetadata:false,throwOnInvalidObject:true})
     const pages=doc.getPageCount()
     if (pages>CATALOG_MAX_PAGES || to>pages) return hold('range')
-    const contents=doc.getPage(result.source.page-1).node.Contents()
+    const contents=doc.getPage(selected.page-1).node.Contents()
     if (!contents || !(contents instanceof PDFArray ? contents.size() : contents.getContentsSize())) return hold('unreadable')
   } catch {
     return hold('source')
@@ -84,10 +86,43 @@ async function draft<K extends Origin>(kind:K, selected:CupCatalogRow<K>, pdf:Ui
 }
 
 export function draftCupCatalog(selected:CupCatalogRow, pdf:Uint8Array|null, reading:Reading<'synthetic'>|null) {
-  return draft('synthetic',selected,pdf,reading)
+  return draft('synthetic',selected,pdf,reading,readRow)
 }
 
 // 'approved' is the provenance of the input document, not an adoption decision.
 export function draftFactoryCup(selected:CupCatalogRow<'approved'>, pdf:Uint8Array|null, reading:Reading<'approved'>|null) {
-  return draft('approved',selected,pdf,reading)
+  return draft('approved',selected,pdf,reading,readRow)
+}
+
+// Film dimensions describe a roll. The quotation unit is a separate,
+// explicit field on every reading, including the factory minimum.
+export type FilmCatalogRow=CupCatalogRow<Origin> & Readonly<{quantityUnit:QuantityUnit}>
+export async function draftFactoryFilm(row:FilmCatalogRow,pdf:Uint8Array|null,reading:Reading<Origin>,
+  specification:PackageSpec,minimumUnits:number){
+  if((row.kind!=='synthetic' && row.kind!=='approved') || !position(minimumUnits) || !isQuantityUnit(row.quantityUnit) ||
+    specification.schema_version!==1 || specification.template!=='film' || specification.extra.length ||
+    specIssues(specification).length || !same(cleanSpec(specification),specification))return hold('value')
+  return draft(row.kind,row,pdf,reading,(_,source)=>{
+    const fields=new Set([...Object.keys(specification.fields),'minimumUnits'])
+    const columns=new Set<number>()
+    for(const cell of source.cells){
+      if(!cell || cell.kind!==row.kind || cell.factoryId!==row.factoryId || cell.version!==row.version ||
+        cell.sha256!==row.sha256 || cell.page!==row.page || cell.row!==row.row || !sameProduct(cell,row))return hold('row')
+      if(!position(cell.column) || columns.has(cell.column) || !fields.delete(cell.field))return hold('duplicate')
+      columns.add(cell.column)
+      if(cell.legible!==true || typeof cell.value!=='string' || !cell.value.trim())return hold('unreadable')
+      const minimum=cell.field==='minimumUnits'
+      const field=TEMPLATE_FIELDS.film.find(f=>f.id===cell.field)
+      if((!minimum && !field) || cell.quantityUnit!==row.quantityUnit ||
+        cell.unit!==(minimum?row.quantityUnit:field?.unit??''))return hold('unit')
+      const value=minimum?minimumUnits:specification.fields[cell.field]
+      if(typeof value==='number'){
+        if(!/^\d+(?:\.\d+)?$/.test(cell.value))return hold('value')
+        const [whole,fraction='']=cell.value.split('.')
+        const decimals=fraction.replace(/0+$/,'')
+        if(whole.replace(/^0+(?=\d)/,'')+(decimals?'.'+decimals:'')!==String(value))return hold('value')
+      }else if(cell.value!==value)return hold('value')
+    }
+    return fields.size ? hold('unreadable') : {state:'draft'} as const
+  })
 }
