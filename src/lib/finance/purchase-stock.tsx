@@ -4,14 +4,35 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { todayInJapan } from '../process/stages'
 import type { ReplenishmentReader } from './replenishment'
 import { readCurrentOrderSupply } from './delivery-balance'
-import { readPurchaseSupply, type PurchaseSupplyRecords } from './supply-records'
+import { readCaseSupply, readPurchaseSupply, type PurchaseSupplyRecords } from './supply-records'
 import { readCurrentStorageEstimateByPurchase, readStorageBillByPurchase } from './storage-bill'
+
+type StockSupply=Readonly<{from:string;records:PurchaseSupplyRecords} |
+  {from:string;forOrder:Parameters<typeof readCaseSupply>[3]}>
+const held={state:'held'} as const
+
+async function suppliedStock(db:SupabaseClient,dealId:string,orderId:string,supply:StockSupply){
+  const {from}=supply
+  if('records' in supply && supply.records.declaration===undefined){
+    // Keep item-specific POS and dispatch observations independent. Older
+    // usage readers may also return an all-sites rate. Never display that
+    // projection without a fresh check of the entire case.
+    const one=await readPurchaseSupply(db,dealId,orderId,from,supply.records)
+    if(one.state!=='read'||one.replenishment?.usage.source!=='declared-estimate')return one
+  }
+  const forOrder='records' in supply?(id:string)=>id===orderId?supply.records:null:supply.forOrder
+  const result=await readCaseSupply(db,dealId,from,forOrder)
+  if(result.state!=='read')return held
+  const selected=result.orders.filter(row=>row.orderId===orderId)
+  if(selected.length!==1||('records' in supply&&selected[0].replenishment?.usage.source!=='declared-estimate'))return held
+  return selected[0]
+}
 
 // The previous calendar month is an issued company bill. This month's
 // carton-based reference is neither an invoice nor the cost of this PO.
 export async function PurchaseStock({db,dealId,orderId,open,reader,supply}:{
   db:SupabaseClient;dealId:string;orderId:string;open:boolean;reader?:ReplenishmentReader
-  supply?:Readonly<{from:string;records:PurchaseSupplyRecords}>
+  supply?:StockSupply
 }){
   if(!open)return <Link className="ux-text-action inline-flex min-h-11 items-center" prefetch={false}
     href={'/deals/'+dealId+'/production?order='+orderId+'&check=stock#company-stock'}>在庫・保管料を確認</Link>
@@ -21,17 +42,17 @@ export async function PurchaseStock({db,dealId,orderId,open,reader,supply}:{
   const previous=dayBefore(month+'-01').slice(0,7)
   // Only the server chooses a source and period. An ambiguous request
   // must never read the synthetic plan or fall back to a different PO.
-  const held={state:'held'} as const
   const blocked=typeof window!=='undefined' || (reader!==undefined && supply!==undefined) ||
     (reader!==undefined && (!reader || (reader.source!==undefined && reader.source!=='synthetic'))) ||
-    (supply!==undefined && (!supply?.from || !supply.records))
+    (supply!==undefined && (!supply?.from || ('records' in supply?
+      !supply.records || 'forOrder' in supply:typeof supply.forOrder!=='function')))
   const [preview,bill,estimate]=blocked?[held,held,held] as const:await Promise.all([
     supply?held:readCurrentOrderSupply(db,dealId,orderId,reader),
     readStorageBillByPurchase(db,dealId,orderId,previous),
     readCurrentStorageEstimateByPurchase(db,dealId,orderId,month),
   ])
   // Finish the consent and stock recheck last, after both billing reads.
-  const view=!blocked && supply?await readPurchaseSupply(db,dealId,orderId,supply.from,supply.records):preview
+  const view=!blocked && supply?await suppliedStock(db,dealId,orderId,supply):preview
   const yen=(n:number)=>n.toLocaleString('ja-JP')+'円'
   if(asOf!==todayInJapan())return <p role="alert">日付が変わりました。再度確認してください。</p>
   const stock=view.state==='read'?view.stock:null

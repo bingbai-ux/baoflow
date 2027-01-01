@@ -405,6 +405,9 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
     const projected=await forecast()
     assert.ok(projected.state==='read'&&projected.replenishment)
     const proposal=projected.replenishment
+    const standalone=await PurchaseStock({db:local(indexed(),undefined,actor).db,dealId:ref.dealId,
+      orderId:purchase.orderId,open:true,supply:issued})
+    assert.match(renderToStaticMarkup(standalone),/実棚 20個　推計消費 120個/)
     assert.deepEqual(proposal.usage,{source:'declared-estimate',confidence:'reported',days:30,
       estimated:120,consumed:null,recent:[]})
     assert.deepEqual([proposal.available,proposal.stockoutOn,proposal.quantity,proposal.canOrder,proposal.canSend],
@@ -540,6 +543,21 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
       const distinct=await inspect(twoOrders(),undefined,actor,resolve)
       assert.equal(distinct.state,'read')
       assert.deepEqual(distinct.orders.map(row=>row.replenishment?.usage.estimated),[120,120])
+      const all={from:received,forOrder:resolve}
+      const display=async (supply:Parameters<typeof PurchaseStock>[0]['supply'],selected=orderId,
+        data=twoOrders(),viewer=actor)=>renderToStaticMarkup(await PurchaseStock({db:local(data,undefined,viewer).db,
+          dealId:ref.dealId,orderId:selected,open:true,supply}))
+      const hidden=/この発注に対応する在庫を確認できません/
+      const page=await display(all)
+      assert.match(page,/実棚 100個　推計消費 120個/)
+      assert.doesNotMatch(page,/実棚 20個|00000000-|consentId|evidenceId/)
+      assert.match(await display(all,uuid(4)),/実棚 20個　推計消費 120個/)
+      assert.match(await display(all,uuid(90)),hidden)
+      assert.match(await display(all,orderId,twoOrders(),uuid(92)),hidden)
+      assert.match(await display({...all,records:first},uuid(4)),hidden)
+      assert.match(await display({from:received,records:first},uuid(4)),hidden)
+      assert.match(await display({from:received,forOrder:id=>id===uuid(4)?first:null},uuid(4)),hidden)
+      assert.match(await display({from:received,records:second}),/実棚 100個　実消費 5個/)
       const same=twoOrders()
       function select(sku:string,specRevision:string){
         for(const item of [b,master.product,master.packing,count])Object.assign(item,{sku,specRevision})
@@ -554,6 +572,7 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
         const single=await readPurchaseSupply(local(same,undefined,actor).db,ref.dealId,orderId,received,resolve(orderId))
         assert.ok(single.state==='read'&&single.replenishment?.usage.estimated===120)
         assert.deepEqual(await inspect(same,undefined,actor,resolve),held)
+        assert.match(await display(all,orderId,same),hidden)
       }finally{select('CUP-2','spec2')}
       assert.deepEqual(await inspect(twoOrders(),(name,n)=>{
         if(name==='inventory_transactions'&&n===4)stopped.abort()
