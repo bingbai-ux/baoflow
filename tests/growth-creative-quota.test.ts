@@ -16,6 +16,19 @@ import { sales } from './fixtures/standard-cup'
 
 type RecordView=NonNullable<Awaited<ReturnType<CreativeQuotaReader>>>[number]
 
+// Only this synthetic host uses the legacy in-memory claim. Restore the
+// switch before returning so the ordinary path can be exercised as well.
+async function withStack<T>(isolated:boolean,work:()=>Promise<T>){
+  const previous=process.env.BAO_TEST_STACK
+  if(isolated)process.env.BAO_TEST_STACK='isolated'
+  else delete process.env.BAO_TEST_STACK
+  try{return await work()}
+  finally{
+    if(previous===undefined)delete process.env.BAO_TEST_STACK
+    else process.env.BAO_TEST_STACK=previous
+  }
+}
+
 // In-memory images of #11, CRM and an independent pre-existing reservation.
 // Neither generating a receipt nor counting units creates cost evidence.
 async function exercise(){
@@ -40,7 +53,7 @@ async function exercise(){
   const job=creativeTicket(first,writerId,campaignId),jobId='7'
   let row:{id:string;data:{authority:string;binding:string;version:number;attempt:number;link:unknown}
     status:string;attempts:number;started:number|null;lease_until:string|null;result_id:string|null}|null=null
-  let commits=0
+  let commits=0,claims=0
   const db:CreativeHost['db']={
     async transaction(run){
       const original=structuredClone(row)
@@ -66,6 +79,7 @@ async function exercise(){
       }
       assert.ok(row)
       if(sql.includes('bao_jobs.claim_draft')){
+        claims++
         assert.equal(row.status,'queued')
         row={...row,attempts:1,status:'running',started:at,lease_until:new Date(at+300000).toISOString(),
           data:{...row.data,attempt:1}}
@@ -107,12 +121,12 @@ async function exercise(){
     reservation:{...reserved.reservation,expense}}
   allocation=reserved
   function run(after:RecordView|null=settled,withdraw=false){
-    return open().produce(new AgentExercise(pilot),{...mockPlanner,async generate(input,signal){
+    return withStack(true,()=>open().produce(new AgentExercise(pilot),{...mockPlanner,async generate(input,signal){
       runs++
       if(withdraw)stop.abort()
       allocation=after
       return mockPlanner.generate(input,signal)
-    }})
+    }}))
   }
   // Same CRM and existing creative receipt through the dedicated owner.
   // Only the role, grant and COMMIT acknowledgement are simulated here.
@@ -161,8 +175,21 @@ async function exercise(){
   }
   const other=()=>connectCreativeCase({...host,
     resolve:async()=>({actor:reviewer,writerId,reviewerId,policy:pilot,scope,campaign})})
-  return {open,run,connected,other,reserved,settled,expense,supply:(value:RecordView|null)=>{allocation=value},counts:()=>[runs,commits]}
+  return {open,run,connected,other,claims:()=>claims,reserved,settled,expense,supply:(value:RecordView|null)=>{allocation=value},counts:()=>[runs,commits]}
 }
+
+test('通常の制作は費用枠だけでは取得せず、任命のない接続からは実行しない',async()=>{
+  const x=await exercise()
+  const engine=new AgentExercise(pilot)
+  await withStack(false,async()=>{
+    await assert.rejects(x.open().produce(engine,mockPlanner),/制作/)
+    const {service,controls}=x.connected('normal')
+    await assert.rejects(service.produce(engine,mockPlanner),/制作/)
+    assert.ok(!controls.held&&!controls.committed&&!controls.rollback)
+    assert.equal((await x.open().lookup()).status,'queued')
+  })
+  assert.deepEqual([x.claims(),engine.history.length,...x.counts()],[0,0,0,0])
+})
 
 test('制作費の照会は営業本人が登録した着手前の受付と版だけ。予約も原稿も作らない',async()=>{
   const x=await exercise()

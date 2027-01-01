@@ -138,17 +138,19 @@ export async function verifyAssignedDraft(candidate:string,draft:string,
       brandVersion:choice.brandVersion,validUntil:choice.validUntil,dealId,intakeId:target.requestId,
       clientId:lead.clientId,contactId:lead.contactId,leadId:lead.leadId,evidenceVersion:1,
       authorizationRevision:record.authorizationRevision,invalidated} as const
-    const lookup={dealId,campaignId,campaignRevision:1,rootId:requestId,writerId:ownerId,reviewerId,
-      directorId:director.actorId,operator:reviewer,requestId,revision:2,attempt:1} as const
-    const roster:RecoveryRoster={
-      original:async()=>({ticket:lookup,action:'lookup',invalidated}),
-      pin:async()=>({id:id(820),revision:1,validUntil:null,action:'lookup',ticket:lookup,withdrawn:false,revoked:invalidated}),
-      stopped:async()=>true,
-    }
-    type Mode='normal'|'old'|'withdraw'|'unknown'|'wrong'|'replace'
+    type Mode='normal'|'old'|'withdraw'|'unknown'|'wrong'|'replace'|'unverified'
     let quota:Awaited<ReturnType<typeof prepareCreativeQuota>>|undefined
-    let discarded=0,claims=0
+    let discarded=0,claims=0,unverifiedCosts=0
     function open(actor:StaffScope=sales,mode:Mode='normal'){
+      const lookup={dealId,campaignId,campaignRevision:1,rootId:requestId,writerId:ownerId,reviewerId,
+        directorId:director.actorId,operator:reviewer,requestId,revision:2,attempt:mode==='unverified'?0:1} as const
+      const roster:RecoveryRoster={
+        original:async()=>({ticket:lookup,action:'lookup',invalidated}),
+        pin:async()=>({id:id(mode==='unverified'?821:820),revision:1,validUntil:null,action:'lookup',
+          ticket:lookup,withdrawn:false,revoked:invalidated}),
+        // This is the campaign state. It cannot attest to worker retirement.
+        stopped:async()=>mode!=='unverified',
+      }
       const worker=new AbortController()
       let committed=false,connection:object|undefined
       const session:CreativeSession={
@@ -179,7 +181,7 @@ export async function verifyAssignedDraft(candidate:string,draft:string,
           assert.equal(tx,connection)
           return {...original,invalidated,jobId:mode==='wrong'?'99':original.jobId}
         },
-        pin:bindAssignedDraftPin({
+        pin:bindAssignedDraftPin(mode==='unverified'?null:{
           async retirement(tx){
             assert.equal(tx,connection)
             return {jobId:'1',ownerId,requestId,sourceId:campaignId,revision:2,attempt:0,transaction:tx,
@@ -202,7 +204,7 @@ export async function verifyAssignedDraft(candidate:string,draft:string,
           assert.equal(tx,connection)
           return {campaign,event:ticket,assignment,record:{...record,ref:lead},product:left.live.product,invalidated,policy:pilot}
         },
-        quota:quota?.read??(async()=>null),
+        quota:mode==='unverified'?async()=>{unverifiedCosts++;return null}:quota?.read??(async()=>null),
         async retain(tx,keys){
           assert.equal(tx,connection)
           if(keys.some(k=>k.kind==='quota')){
@@ -228,6 +230,13 @@ export async function verifyAssignedDraft(candidate:string,draft:string,
     }
     await restart(queued)
     const first=new AgentExercise(pilot)
+    // A restarted process cannot infer a durable stop from a queued
+    // ticket. A separate appointment may read only that original status.
+    await assert.rejects(open(sales,'unverified').produce(first,quota.planner),/cutover unverified/)
+    const observer=open(reviewer,'unverified')
+    assert.deepEqual(await observer.lookupRecovery(),{requestId,revision:2,status:'queued',attempt:0})
+    await assert.rejects(observer.recover())
+    assert.deepEqual([claims,unverifiedCosts,first.history.length],[0,0,0])
     await assert.rejects(open(sales,'old').produce(first,quota.planner),/cutover unverified/)
     await assert.rejects(open(sales,'replace').produce(first,quota.planner),/発行元/)
     assert.equal(claims,0)

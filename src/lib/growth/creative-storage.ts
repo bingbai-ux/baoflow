@@ -7,7 +7,7 @@ import { bindingRecord, receiptInOrder, stableRecord, type Binding, type GrowthA
 import type { Campaign } from './campaign'
 import { checkCreativeCase, type CaseCreativeStore } from './case-creative'
 import { databaseTime } from './clock'
-import type { AssignedClaim } from './creative-assigned'
+import { isAssignedClaim, type AssignedClaim } from './creative-assigned'
 import { checkCreativeCommit } from './creative-transaction'
 import { createCaseCreativeStore, creativeSelection, type CreativePersistence } from './creative-handoff'
 import type { CreativePlanReader } from './creative-plan'
@@ -377,21 +377,25 @@ function quotaTarget({row,job,key}:Frame){
 
 // Synthetic planner only. Acquisition is committed before model work.
 // A lost acknowledgement leaves the same receipt for lookup, never a retry.
-async function produce(host:CreativeHost,read:CreativeHost['quota'],engine:AgentExercise,model:ExerciseModel<DraftInput>){
+async function produce(host:CreativeHost,read:CreativeHost['quota'],assigned:AssignedClaim|undefined,
+  engine:AgentExercise,model:ExerciseModel<DraftInput>){
+  // A quota reader alone does not appoint a worker. The only unassigned
+  // path is the isolated synthetic rehearsal. Never downgrade a binding.
+  const bound=()=>host.assignedClaim===assigned&&host.quota===read&&
+    (assigned===undefined?process.env.BAO_TEST_STACK==='isolated'&&(read===undefined||typeof read==='function'):
+      isAssignedClaim(assigned)&&typeof read==='function')
+  need(bound())
   const claim=await host.db.transaction(async tx=>{
     const c=await principal(host,tx,true)
     need(c.actor.role==='sales'&&same(c.policy,engine.policy)&&!engine.stopped&&
       model.kind==='synthetic'&&model.version===c.policy.model)
     const first=await frame(tx,c,true)
     if(first.row.status!=='queued')return null
-    // Only the isolated synthetic rehearsal can omit the entire provider.
-    // Explicitly unavailable, withdrawn or missing records never qualify.
-    need(first.row.attempts===0&&host.quota===read&&
-      (typeof read==='function'||(read===undefined&&process.env.BAO_TEST_STACK==='isolated')))
+    need(first.row.attempts===0&&bound())
     const signals=[c.scope.invalidated,c.campaign.invalidated]
-    if(host.assignedClaim!==undefined){
+    if(assigned!==undefined){
       const {dealId,campaignRevision,rootId,writerId,campaignId,requestId,revision}=first.key
-      const acquired=await host.assignedClaim(tx,{dealId,campaignRevision,rootId,ownerId:writerId,
+      const acquired=await assigned(tx,{dealId,campaignRevision,rootId,ownerId:writerId,
         sourceId:campaignId,requestId,revision,jobId:first.row.id})
       if(!acquired)return null
       need(acquired.id===first.row.id)
@@ -408,8 +412,8 @@ async function produce(host:CreativeHost,read:CreativeHost['quota'],engine:Agent
     await target.confirm()
     const now=await databaseTime(tx)
     permit?.current(now)
-    need(host.quota===read&&!engine.stopped)
-    checkCreativeCommit(tx,()=>need(host.quota===read&&!engine.stopped))
+    need(bound()&&!engine.stopped)
+    checkCreativeCommit(tx,()=>need(bound()&&!engine.stopped))
     const {id,attempts,lease_until,status,result_id}=active.row
     const lease={...active.job,attempts,lease_until,status,result_id}
     remainingLease(lease,active.job,now)
@@ -420,7 +424,7 @@ async function produce(host:CreativeHost,read:CreativeHost['quota'],engine:Agent
   const {job,lease,id,scope,prior}=claim
   const started=claim.permit?await databaseTime(host.db):claim.now
   claim.permit?.current(started)
-  need(host.quota===read&&started>=claim.now)
+  need(bound()&&started>=claim.now)
   requireActive(...scope)
   const text=await engine.run(job,lease,started,['creative:'+job.source_id+':'+(prior?'revision':'initial')],
     model,claim.input,answer=>renderPlan(claim.input,answer,prior))
@@ -434,7 +438,7 @@ async function produce(host:CreativeHost,read:CreativeHost['quota'],engine:Agent
     need(!engine.stopped&&same(c.policy,engine.policy)&&row.id===id&&target.seal===claim.seal&&
       row.lease_until===lease.lease_until&&row.started!==null&&row.attempts===1&&row.data.copy===null)
     requireActive(...scope)
-    need(host.quota===read)
+    need(bound())
     const actual=read&&await verifyCreativeQuota(read,tx,quotaTarget(f),c.policy,used[0].units)
     need(actual?.reservation===claim.permit?.reservation)
     const now=await databaseTime(tx)
@@ -469,11 +473,11 @@ async function produce(host:CreativeHost,read:CreativeHost['quota'],engine:Agent
       actual?.current(at)
       verified.current(at)
     }
-    need(host.quota===read&&!engine.stopped)
+    need(bound()&&!engine.stopped)
     requireActive(...scope)
     checkCreativeCommit(tx,at=>{
       requireActive(...scope)
-      need(host.quota===read&&!engine.stopped)
+      need(bound()&&!engine.stopped)
       claim.permit?.current(at)
     })
   })
@@ -482,7 +486,7 @@ async function produce(host:CreativeHost,read:CreativeHost['quota'],engine:Agent
 
 export function connectCreativeCase(host:CreativeHost){
   need(typeof window==='undefined'&&typeof host.resolveRecovery==='function')
-  const read=host.quota
+  const {quota:read,assignedClaim}=host
   const recovery=connectCreativeRecovery(host.db,host.resolveRecovery.bind(host))
   return {
     store:connectStorage(host),
@@ -514,7 +518,7 @@ export function connectCreativeCase(host:CreativeHost){
       })
     },
     register:()=>host.db.transaction(tx=>register(host,tx)),
-    produce:(engine:AgentExercise,model:ExerciseModel<DraftInput>)=>produce(host,read,engine,model),
+    produce:(engine:AgentExercise,model:ExerciseModel<DraftInput>)=>produce(host,read,assignedClaim,engine,model),
     // These are private worker projections. The case UI uses handoff.open().
     lookup:()=>host.db.transaction(async tx=>{
       const c=await principal(host,tx,false)

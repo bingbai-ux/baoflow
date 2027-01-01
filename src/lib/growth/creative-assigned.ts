@@ -135,6 +135,13 @@ export function readAssignedDraftOriginal(read:CreativeDispatch['original']):Cre
 
 export type AssignedClaim=(tx:Transaction,key:Receipt)=>Promise<{id:string;invalidated:AbortSignal}|null>
 
+// This identifies the adapter, not persistent authority. The writer must
+// still retain the actual original, stop and assignment on each claim.
+const assignedClaims=new WeakSet<AssignedClaim>()
+export function isAssignedClaim(claim:AssignedClaim){
+  return assignedClaims.has(claim)
+}
+
 export function bindCreativeDispatch(dealId:string,read:()=>CreativeDispatch|null|undefined){
   const source=read()
   check(source&&canonicalId(dealId)&&typeof source.original==='function'&&
@@ -189,5 +196,6 @@ export function bindCreativeDispatch(dealId:string,read:()=>CreativeDispatch|nul
     original.current()
     return job?{id:job.id,invalidated:signal}:null
   }
+  assignedClaims.add(claim)
   return {claim,match}
 }
