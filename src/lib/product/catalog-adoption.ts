@@ -28,6 +28,9 @@ export type CupCatalogOriginal = CatalogBasis & Readonly<{
   row:Located; reading:Reading; cartonCells:readonly CupCatalogCell<'approved'>[]
   product:Product; carton:FactoryPacking & {materialRevision?:string}; minimumUnits:number
   material?:CupMaterial
+  // A later supplier edition can add the drawing to one registered item.
+  // The owner supplies this reference, never the request or the buyer.
+  registration?:Pick<CatalogBasis,'id'|'validFrom'|'expiresAt'>
   drawing:Drawing|null; rights:Authority|null
   // Optional for ordinary catalog records. If present, these dimensions
   // and the exact material are included in the administrator's fingerprint.
@@ -43,7 +46,8 @@ interface CatalogDecisions<T extends CatalogBasis> {
   // Unique current decision and complete originals, never a cached last approval.
   read(id:string):Promise<Entry<T>|null>
   // In one transaction recheck the authenticated admin, original, expiry,
-  // prior decision and content. Append once or reject; do not overwrite history.
+  // prior decision and content, including the linked registration if present.
+  // Append once or reject; do not overwrite history.
   decide?(expected:Entry<T>, decision:Decision):Promise<'saved'|'conflict'>
 }
 export type CupCatalogCandidate=CupCatalogOriginal & Readonly<{material:CupMaterial;carton:CupRevision['carton']}>
@@ -51,7 +55,8 @@ export interface CupCatalogStore extends CatalogDecisions<CupCatalogOriginal> {
   // The same unique, current supplier proposal before and after registration.
   // Resolve the catalog item, material and carton by their keys, never by name.
   proposal?(id:string):Promise<CupCatalogCandidate|null>
-  // Under the same lock recheck admin, live proposal and absence of any entry.
+  // Under the same lock recheck admin, live proposal, any linked registration
+  // and absence of an entry at the new ID.
   // Insert once into read() with decision:null. Never replace a row or decide.
   register?(expected:CupCatalogCandidate,actorId:string):Promise<'saved'|'conflict'>
   // The existing quote-side record must pin a decision, never locate it by dimensions.
@@ -133,7 +138,7 @@ export async function readCustomerCupStudio(db:SupabaseClient,selection:ProductK
        current.content!==grant.decision.content)return unavailable
     const original=current.entry.original
     const props=studioProps(scope,original,grant)
-    if(!props||!same(current.entry,await source.read(originalId))||
+    if(!props||!await unchangedCup(current.entry,source)||
        !same(grants,await source.forBuyer({...scope},{...key}))||!same(scope,await customer(db))||
        !same(key,selection)||!currentCatalog(original)||!currentCatalog(grant))return unavailable
     return {state:'quote',props,...restricted} as const
@@ -218,7 +223,30 @@ async function inspectSpecification(o:CupCatalogOriginal) {
   return null
 }
 
-async function inspect(o:CupCatalogOriginal) {
+// Only add previously missing evidence. Compare the complete registered row,
+// including the actual PDF, material and carton, not just the SKU or labels.
+async function matchesRegistration(o:CupCatalogOriginal,store:Pick<PrintCatalog,'read'>){
+  const {registration,...edition}=o
+  if(registration===undefined)return true
+  if(!registration||!id(registration.id)||registration.id===o.id||!o.material||
+    !(productTimestamp(registration.validFrom)<=productTimestamp(o.validFrom)&&
+      productTimestamp(o.expiresAt)<=productTimestamp(registration.expiresAt)))return false
+  const prior=structuredClone(await store.read(registration.id))
+  if(!prior||prior.decision!==null||!currentCatalog(prior.original))return false
+  const base=prior.original
+  if(base.registration!==undefined||base.drawing!==null||base.rights!==null||
+    base.product.specification.drawing!==null||(base.studio&&!same(base.studio,o.studio)))return false
+  const expected={...base,id:o.id,validFrom:o.validFrom,expiresAt:o.expiresAt,drawing:o.drawing,rights:o.rights,
+    product:{...base.product,specification:{...base.product.specification,drawing:o.product.specification.drawing}},
+    ...(o.studio?{studio:o.studio}:{})}
+  return same(registration,{id:base.id,validFrom:base.validFrom,expiresAt:base.expiresAt})&&same(edition,expected)
+}
+
+async function unchangedCup(entry:Entry<CupCatalogOriginal>,store:Pick<PrintCatalog,'read'>){
+  return same(entry,structuredClone(await store.read(entry.original.id)))&&await matchesRegistration(entry.original,store)
+}
+
+async function inspect(o:CupCatalogOriginal,store:Pick<PrintCatalog,'read'>) {
   const issue=await inspectSpecification(o)
   if(issue)return issue
   const {row,product,drawing,rights}=o
@@ -228,6 +256,7 @@ async function inspect(o:CupCatalogOriginal) {
   if(!rights || !id(rights.id) || rights.status!=='cleared' || rights.factoryId!==row.factoryId ||
      rights.specRevision!==row.specRevision || rights.sha256!==row.sha256 ||
      rights.drawingId!==drawing.id || rights.drawingDigest!==drawing.sha256)return held('rights')
+  if(!await matchesRegistration(o,store))return held('changed')
   return {state:'checked',spec:{...specificationSummary(o),material:product.material,drawing:{...s.drawing}}} as const
 }
 
@@ -250,13 +279,14 @@ async function admin(db:SupabaseClient) {
     profile.data[0].id===actor && profile.data[0].role==='admin' ? actor : null
 }
 
-async function load<T extends CatalogBasis,C>(store:CatalogDecisions<T>, originalId:string, inspect:(o:T)=>Promise<C>) {
+async function load<T extends CatalogBasis,C>(store:CatalogDecisions<T>, originalId:string,
+  inspect:(o:T,store:CatalogDecisions<T>)=>Promise<C>) {
   const entry=structuredClone(await store.read(originalId))
   if(!entry || entry.original.id!==originalId || (entry.decision!==null &&
     (entry.decision.originalId!==originalId || !id(entry.decision.id) || !id(entry.decision.actorId))))return null
   const {pdf,...metadata}=entry.original
   const content=fingerprint(metadata)
-  const checked=await inspect(entry.original)
+  const checked=await inspect(entry.original,store)
   return {entry,content,checked,reviewKey:fingerprint([content,entry.decision])}
 }
 
@@ -275,7 +305,7 @@ export async function readAdoptedCup(store:Pick<PrintCatalog,'read'>,pin:PrintAd
   const master:CupRevision={product:o.product,detail,diagram:o.drawing,minimumUnits:o.minimumUnits,
     carton:{...o.carton,materialRevision:detail.material.revision}}
   return {master,current:()=>currentCatalog(o),validFrom:productTimestamp(o.validFrom),expiresAt:o.expiresAt,async recheck(){
-    return same(current.entry,await store.read(originalId))&&currentCatalog(o)
+    return await unchangedCup(current.entry,store)&&currentCatalog(o)
   }}
 }
 
@@ -303,7 +333,7 @@ type Intent = Readonly<{id:string} & (
 
 /** Common administrator decision and post-write verification. */
 function catalogDecisions<T extends CatalogBasis,C extends {state:'checked'|'held'}>(
-  db:SupabaseClient,store:CatalogDecisions<T>|null|undefined,inspect:(o:T)=>Promise<C>) {
+  db:SupabaseClient,store:CatalogDecisions<T>|null|undefined,inspect:(o:T,store:CatalogDecisions<T>)=>Promise<C>) {
   async function review(request:Intent) {
     let pending:string|null=null
     const unknown=()=>({state:'unknown',decisionId:pending,...restricted} as const)
@@ -368,8 +398,8 @@ async function cupCandidate(db:SupabaseClient,store:CupCatalogStore|null|undefin
     if(!actorId)return held('selection')
     const original=structuredClone(await store.proposal(originalId))
     if(!original||original.id!==originalId||!original.material||'decision' in original)return held('source')
-    const issue=await inspectSpecification(original)
-    if(issue)return issue
+    const issue=original.registration===undefined?await inspectSpecification(original):await inspect(original,store)
+    if(issue?.state==='held')return issue
     const {pdf,...metadata}=original
     // inspectSpecification has already compared the bytes to row.sha256.
     const candidateKey=fingerprint(['cup-candidate',actorId,metadata])
@@ -378,7 +408,8 @@ async function cupCandidate(db:SupabaseClient,store:CupCatalogStore|null|undefin
     const pending={original,decision:null}
     if(entry!==null&&!same(entry,pending))return held('changed')
     const current=async(expected:typeof entry)=>same(original,structuredClone(await store.proposal!(originalId)))&&
-      same(expected,structuredClone(await store.read(originalId)))&&actorId===await admin(db)&&
+      same(expected,structuredClone(await store.read(originalId)))&&await matchesRegistration(original,store)&&
+      actorId===await admin(db)&&
       same(request,input)&&currentCatalog(original)
     if(!pdf||!await current(entry))return held('changed')
     if(!entry&&action==='register'){
@@ -419,7 +450,7 @@ export function bindCupCatalog(db:SupabaseClient, store?:CupCatalogStore|null) {
       if(!same(line.specification,original.product.specification) || !same(line.diagram,original.drawing))return held('specification')
       if(!matchesCupCarton(line,original.carton.packing,original.minimumUnits))return held('packing')
       if('order' in key && (await readProductionCheck(db,key)).packing.state!=='match')return held('packing')
-      if(!same(links,await store.forQuote({...line.key})) || !same(entry,structuredClone(await store.read(link.originalId))) ||
+      if(!same(links,await store.forQuote({...line.key})) || !await unchangedCup(entry,store) ||
          !same(line,await selectedCupLine(db,key)) || !same(selection,key) || !currentCatalog(original))return held('changed')
       return {state:'adopted',decisionId:decision.id,spec:checked.spec,...restricted} as const
     }catch{return held('source')}

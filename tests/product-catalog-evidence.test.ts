@@ -5,7 +5,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import type { CupDesigner } from '../src/components/product/cup-designer'
 import { buyer, factoryPacking, paperCup, priceBook } from './fixtures/standard-cup'
 import { draftCupCatalog, type CupCatalogCell } from '../src/lib/product/catalog-evidence'
-import { bindCupCatalog, readCustomerCupQuote, readCustomerCupStudio, type CupCatalogCandidate,
+import { bindCupCatalog, readCustomerCupQuote, readCustomerCupStudio, readPrintAdoption, type CupCatalogCandidate,
   type CupCatalogStore, type CustomerCupStudioSource } from '../src/lib/product/catalog-adoption'
 import { inspectCup, inspectQuoteCup, sampleD1 } from '../src/lib/product/catalog'
 import { cupMesh } from '../src/lib/product/geometry'
@@ -151,6 +151,86 @@ test('管理者が図面前の規格・素材・箱を同じカタログに一�
   source=null
   assert.equal((await candidate(save)).state,'held')
   assert.equal(writes,1)
+})
+
+test('登録済み紙カップの図面と許可は別版に追加し、採用後も見積の指定と元の登録を照合する',async()=>{
+  const {id,original:{studio,...original}}=await adoptedCup()
+  assert.ok(studio)
+  const material=studio.detail.material
+  const base:CupCatalogCandidate={...original,id:id(21),drawing:null,rights:null,material,
+    product:{...original.product,specification:{...original.product.specification,drawing:null}},
+    carton:{...original.carton,materialRevision:material.revision}}
+  const next:CupCatalogCandidate={...original,id:id(22),material,carton:base.carton,studio,
+    validFrom:'2026-10-01T00:00:00Z',expiresAt:'2099-01-01T00:00:00Z',
+    registration:{id:base.id,validFrom:base.validFrom,expiresAt:base.expiresAt}}
+  const actor=id(23)
+  let role='admin',proposal=base,linked=false
+  const db={auth:{getUser:async()=>({data:{user:{id:actor}}})},
+    from:()=>({select:()=>({eq:()=>({count:1,data:[{id:actor,role}]})})})} as unknown as SupabaseClient
+  type Entry=NonNullable<Awaited<ReturnType<CupCatalogStore['read']>>>
+  const records=new Map<string,Entry>()
+  const line={dealId:id(24),companyId:buyer.clientId,factoryId:base.row.factoryId,productId:id(25),
+    variantId:id(26),specRevision:base.row.specRevision,quoteId:id(27),priceRevision:id(28),quantity:100}
+  const store:CupCatalogStore={
+    proposal:async key=>key===proposal.id?proposal:null,
+    read:async key=>records.get(key)??null,
+    async register(expected,by){
+      if(by!==actor||records.has(expected.id))return 'conflict'
+      records.set(expected.id,{original:structuredClone(expected),decision:null})
+      return 'saved'
+    },
+    async decide(expected,decision){
+      assert.deepEqual(records.get(next.id),expected)
+      assert.equal(decision.actorId,actor)
+      records.set(next.id,{...expected,decision})
+      return 'saved'
+    },
+    async forQuote(){
+      const decision=records.get(next.id)?.decision
+      return linked&&decision?[{key:line,originalId:next.id,decisionId:decision.id,
+        packingRevision:next.carton.packing.packingRevision}]:null
+    },
+  }
+  const {candidate,review}=bindCupCatalog(db,store)
+  for(const item of [base,next]){
+    const inspect={id:item.id,action:'inspect'} as const
+    if(item===next){
+      proposal={...next,material:{...material,revision:'other'},studio:undefined,
+        carton:{...next.carton,materialRevision:'other'}}
+      assert.equal((await candidate(inspect)).state,'held')
+      proposal={...next,rights:null}
+      assert.equal((await candidate(inspect)).state,'held')
+    }
+    proposal=item
+    const preview=await candidate(inspect)
+    assert.equal(preview.state,'candidate')
+    assert.equal((await candidate({id:item.id,action:'register',candidateKey:preview.candidateKey})).state,'registered')
+    assert.equal(records.get(item.id)?.decision,null)
+  }
+  const check=await review({id:next.id,action:'inspect'})
+  assert.equal(check.state,'review')
+  assert.equal(check.checked.state,'checked')
+  const adopt={id:next.id,action:'adopt',reviewKey:check.reviewKey} as const
+  role='sales'
+  assert.equal((await review(adopt)).state,'held')
+  assert.equal(records.get(next.id)?.decision,null)
+  role='admin'
+  assert.equal((await review(adopt)).state,'adopted')
+  assert.deepEqual(records.get(base.id),{original:base,decision:null})
+  const decision=records.get(next.id)?.decision
+  assert.ok(decision)
+  const pin={decision,shapeRevision:studio.shapeRevision}
+  assert.equal(await readPrintAdoption(store,line,pin),null)
+  linked=true
+  const proof=await readPrintAdoption(store,line,pin)
+  assert.ok(proof)
+  assert.deepEqual(proof.master.carton,base.carton)
+  assert.deepEqual(proof.master.detail.material,material)
+  assert.equal(await proof.recheck(),true)
+  records.set(base.id,{original:{...base,pdf:null},decision:null})
+  assert.equal(await proof.recheck(),false)
+  records.set(base.id,{original:{...base,current:false},decision:null})
+  assert.equal(await readPrintAdoption(store,line,pin),null)
 })
 
 test('本人の紙カップ | 管理者採用版と有効な表示許可から3Dと見積のみ。版差し替え・失効・会社変更は保留',async()=>{
