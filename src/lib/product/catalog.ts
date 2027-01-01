@@ -71,6 +71,12 @@ function matchingMaterial(product:Product,m:CupMaterial,expected:Origin='synthet
     m.basis?.kind===expected&&label(m.basis.reference)
 }
 
+// The specification can be recorded before the drawing dimensions are known.
+export function matchesCatalogMaterial(product:Product,material:CupMaterial) {
+  return matchingMaterial(product,material,'approved') && label(material.name) &&
+    label(material.coating) && positive(material.gramsPerSqM) && positive(material.thickness)
+}
+
 export function cupDimensions(product:Product,detail:CupDetail):CupDimensions {
   return dimensionsFor(publicProduct(product),detail,'synthetic')
 }

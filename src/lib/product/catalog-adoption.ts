@@ -8,7 +8,7 @@ import { artworkId, artworkDigest, type Drawing } from '../process/artwork'
 import { cleanSpec, specIssues, type PackageSpec } from '../process/package-spec'
 import { validQuantity } from '../process/offer-format'
 import { readProductionCheck } from './packing-check'
-import { inspectQuoteCup, productTimestamp, type CupDetail, type CupRevision } from './catalog'
+import { inspectQuoteCup, matchesCatalogMaterial, productTimestamp, type CupDetail, type CupMaterial, type CupRevision } from './catalog'
 import { draftFactoryCup, draftFactoryFilm, type CupCatalogCell, type CupCatalogRow, type FilmCatalogRow } from './catalog-evidence'
 import { selectedCupLine, type CupLineKey, type CupLineSelection } from './catalog-selection'
 import { selectedFilmLine, type FilmLineKey, type FilmSelection } from './film-order'
@@ -26,7 +26,8 @@ type CatalogBasis = Readonly<{
 }>
 export type CupCatalogOriginal = CatalogBasis & Readonly<{
   row:Located; reading:Reading; cartonCells:readonly CupCatalogCell<'approved'>[]
-  product:Product; carton:FactoryPacking; minimumUnits:number
+  product:Product; carton:FactoryPacking & {materialRevision?:string}; minimumUnits:number
+  material?:CupMaterial
   drawing:Drawing|null; rights:Authority|null
   // Optional for ordinary catalog records. If present, these dimensions
   // and the exact material are included in the administrator's fingerprint.
@@ -45,7 +46,14 @@ interface CatalogDecisions<T extends CatalogBasis> {
   // prior decision and content. Append once or reject; do not overwrite history.
   decide?(expected:Entry<T>, decision:Decision):Promise<'saved'|'conflict'>
 }
+export type CupCatalogCandidate=CupCatalogOriginal & Readonly<{material:CupMaterial;carton:CupRevision['carton']}>
 export interface CupCatalogStore extends CatalogDecisions<CupCatalogOriginal> {
+  // The same unique, current supplier proposal before and after registration.
+  // Resolve the catalog item, material and carton by their keys, never by name.
+  proposal?(id:string):Promise<CupCatalogCandidate|null>
+  // Under the same lock recheck admin, live proposal and absence of any entry.
+  // Insert once into read() with decision:null. Never replace a row or decide.
+  register?(expected:CupCatalogCandidate,actorId:string):Promise<'saved'|'conflict'>
   // The existing quote-side record must pin a decision, never locate it by dimensions.
   forQuote(key:CupLineKey):Promise<readonly Link[]|null>
 }
@@ -189,10 +197,10 @@ function packed(original:CupCatalogOriginal, occupied:number[]) {
   return expected.size===0
 }
 
-async function inspect(o:CupCatalogOriginal) {
+async function inspectSpecification(o:CupCatalogOriginal) {
   if(!o.published || !o.current)return held('source')
   if(!currentCatalog(o))return held('expired')
-  const {row,reading,product,carton:{packing},drawing,rights}=o
+  const {row,reading,product}=o
   const draft=await draftFactoryCup(row,o.pdf,reading)
   if(draft.state!=='draft')return held('source')
   const s=product.specification
@@ -202,20 +210,35 @@ async function inspect(o:CupCatalogOriginal) {
     !same(cleanSpec(s),s) || Object.entries(draft.fields.specification.fields).some(([k,v])=>s.fields[k]!==v) ||
     Object.entries(s.fields).some(([k,v])=>typeof v==='number' && !draft.evidence.some(e=>e.field===k)))return held('specification')
   if(!packed(o,draft.evidence.map(item=>item.column)))return held('packing')
+  if(o.material!==undefined || o.carton.materialRevision!==undefined){
+    if(!o.material || !matchesCatalogMaterial(product,o.material) ||
+       (o.studio && !same(o.studio.detail.material,o.material)))return held('specification')
+    if(o.carton.materialRevision!==o.material.revision)return held('packing')
+  }
+  return null
+}
+
+async function inspect(o:CupCatalogOriginal) {
+  const issue=await inspectSpecification(o)
+  if(issue)return issue
+  const {row,product,drawing,rights}=o
+  const s=product.specification
   if(!drawing || !id(drawing.id) || !artworkDigest.test(drawing.sha256) || !s.drawing ||
      drawing.version!==s.drawing.version)return held('drawing')
   if(!rights || !id(rights.id) || rights.status!=='cleared' || rights.factoryId!==row.factoryId ||
      rights.specRevision!==row.specRevision || rights.sha256!==row.sha256 ||
      rights.drawingId!==drawing.id || rights.drawingDigest!==drawing.sha256)return held('rights')
+  return {state:'checked',spec:{...specificationSummary(o),material:product.material,drawing:{...s.drawing}}} as const
+}
+
+// Never return PDF bytes, permission evidence, prices, a path to a supplier
+// document or a drawing digest to either screen.
+function specificationSummary({row,product,carton:{packing},minimumUnits}:CupCatalogOriginal){
   const {length,width,height}=packing.outerMm
-  // Project explicitly. Never return PDF bytes, permission evidence, prices,
-  // a path to a supplier document, or a drawing digest to either screen.
-  return {state:'checked',spec:{
-    sku:row.sku,specRevision:row.specRevision,catalogId:product.catalogId,unit:'個',
-    material:product.material,fields:{...s.fields},drawing:{...s.drawing},minimumUnits:o.minimumUnits,
+  return {sku:row.sku,specRevision:row.specRevision,catalogId:product.catalogId,unit:'個',
+    fields:{...product.specification.fields},minimumUnits,
     packing:{packingRevision:packing.packingRevision,unitsPerCarton:packing.unitsPerCarton,
-      outerMm:{length,width,height},grossGrams:packing.grossGrams},
-  }} as const
+      outerMm:{length,width,height},grossGrams:packing.grossGrams}} as const
 }
 
 async function admin(db:SupabaseClient) {
@@ -327,6 +350,51 @@ export function matchesCupCarton(line:NonNullable<Awaited<ReturnType<typeof sele
     widthCm:outerMm.width/10,depthCm:outerMm.length/10,heightCm:outerMm.height/10,grossKg:grossGrams/1000})
 }
 
+type CandidateIntent=Readonly<{id:string} & (
+  {action:'inspect'} | {action:'register'; candidateKey:string}
+)>
+
+// Record the supplier specification in the ordinary catalog. No studio
+// measurements, drawing or rights decision are required to register it.
+async function cupCandidate(db:SupabaseClient,store:CupCatalogStore|null|undefined,input:CandidateIntent) {
+  const unknown={state:'unknown',...restricted} as const
+  let writing=false
+  try {
+    if(typeof window!=='undefined'||!store?.proposal||!id(input?.id))return held('source')
+    const {id:originalId,action}=input
+    const request=action==='inspect'?{id:originalId,action}:{id:originalId,action,candidateKey:input.candidateKey}
+    if(!same(input,request)||(action!=='inspect'&&action!=='register'))return held('selection')
+    const actorId=await admin(db)
+    if(!actorId)return held('selection')
+    const original=structuredClone(await store.proposal(originalId))
+    if(!original||original.id!==originalId||!original.material||'decision' in original)return held('source')
+    const issue=await inspectSpecification(original)
+    if(issue)return issue
+    const {pdf,...metadata}=original
+    // inspectSpecification has already compared the bytes to row.sha256.
+    const candidateKey=fingerprint(['cup-candidate',actorId,metadata])
+    if(request.action==='register'&&request.candidateKey!==candidateKey)return held('changed')
+    const entry=structuredClone(await store.read(originalId))
+    const pending={original,decision:null}
+    if(entry!==null&&!same(entry,pending))return held('changed')
+    const current=async(expected:typeof entry)=>same(original,structuredClone(await store.proposal!(originalId)))&&
+      same(expected,structuredClone(await store.read(originalId)))&&actorId===await admin(db)&&
+      same(request,input)&&currentCatalog(original)
+    if(!pdf||!await current(entry))return held('changed')
+    if(!entry&&action==='register'){
+      if(!store.register)return held('source')
+      writing=true
+      const result=await store.register(structuredClone(original),actorId)
+      if(result==='conflict')return held('changed')
+      if(result!=='saved'||!await current(pending))return unknown
+    }
+    const {material}=original
+    return {state:entry||writing?'registered':'candidate',candidateKey,...restricted,
+      spec:{...specificationSummary(original),material:{revision:material.revision,name:material.name,
+        coating:material.coating,thickness:material.thickness,gramsPerSqM:material.gramsPerSqM}}} as const
+  }catch{return writing?unknown:held('source')}
+}
+
 /** Server composition only. A missing store cannot enable writes or reuse. */
 export function bindCupCatalog(db:SupabaseClient, store?:CupCatalogStore|null) {
   const {review,load}=catalogDecisions(db,store,inspect)
@@ -356,7 +424,7 @@ export function bindCupCatalog(db:SupabaseClient, store?:CupCatalogStore|null) {
       return {state:'adopted',decisionId:decision.id,spec:checked.spec,...restricted} as const
     }catch{return held('source')}
   }
-  return {review,read}
+  return {review,read,candidate:(input:CandidateIntent)=>cupCandidate(db,store,input)}
 }
 
 // A film comparison is a private reference to a supplier specification.

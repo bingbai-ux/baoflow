@@ -5,7 +5,8 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import type { CupDesigner } from '../src/components/product/cup-designer'
 import { buyer, factoryPacking, paperCup, priceBook } from './fixtures/standard-cup'
 import { draftCupCatalog, type CupCatalogCell } from '../src/lib/product/catalog-evidence'
-import { readCustomerCupQuote, readCustomerCupStudio, type CustomerCupStudioSource } from '../src/lib/product/catalog-adoption'
+import { bindCupCatalog, readCustomerCupQuote, readCustomerCupStudio, type CupCatalogCandidate,
+  type CupCatalogStore, type CustomerCupStudioSource } from '../src/lib/product/catalog-adoption'
 import { inspectCup, inspectQuoteCup, sampleD1 } from '../src/lib/product/catalog'
 import { cupMesh } from '../src/lib/product/geometry'
 import { designForQuote, quoteArtwork, revise } from '../src/lib/product/artwork'
@@ -81,6 +82,75 @@ test('カタログの工場、版、原本の差替え・欠測、対象ペー�
   assert.deepEqual(await draftCupCatalog({...a,sha256},broken,{...reading,cells:first.map(c=>({...c,sha256}))}),source)
   assert.deepEqual(await draftCupCatalog({...a,page:1},bytes,{from:1,to:2,cells:first.map(c=>({...c,page:1}))}),
     {state:'hold',reason:'unreadable'})
+})
+
+test('管理者が図面前の規格・素材・箱を同じカタログに一度だけ登録し、採用とは分けて再照会する',async()=>{
+  const {original:{studio,...original},id}=await adoptedCup()
+  assert.ok(studio)
+  const material=studio.detail.material
+  const proposal:CupCatalogCandidate={...original,id:id(8),drawing:null,rights:null,material,
+    product:{...original.product,specification:{...original.product.specification,drawing:null}},
+    carton:{...original.carton,materialRevision:material.revision}}
+  let actor=id(9),role='sales',reads=0,writes=0,decisions=0
+  let source:CupCatalogCandidate|null=proposal
+  let entry:Awaited<ReturnType<CupCatalogStore['read']>>=null
+  const db={auth:{getUser:async()=>({data:{user:{id:actor}}})},
+    from:()=>({select:()=>({eq:()=>({count:1,data:[{id:actor,role}]})})})} as unknown as SupabaseClient
+  const store:CupCatalogStore={
+    proposal:async key=>{reads++;return key===proposal.id?source:null},
+    read:async key=>{reads++;return key===proposal.id?entry:null},forQuote:async()=>null,
+    register:async(expected,by)=>{
+      assert.equal(by,id(9))
+      assert.deepEqual(expected,proposal)
+      assert.equal(entry,null)
+      writes++
+      entry={original:structuredClone(expected),decision:null}
+      return 'saved'
+    },
+    decide:async()=>{decisions++;return 'conflict'},
+  }
+  const {candidate,review}=bindCupCatalog(db,store)
+  const preview={id:proposal.id,action:'inspect'} as const
+  assert.equal((await candidate(preview)).state,'held')
+  role='client'
+  assert.equal((await candidate(preview)).state,'held')
+  assert.equal(reads,0)
+  role='admin'
+  const first=await candidate(preview)
+  assert.equal(first.state,'candidate')
+  assert.equal(first.spec.material.revision,material.revision)
+  assert.equal(first.spec.packing.unitsPerCarton,100)
+  assert.equal(first.spec.fields.capacity,350)
+  assert.equal(first.spec.catalogId,original.product.catalogId)
+  assert.doesNotMatch(JSON.stringify(first),/Private supplier|factoryId|sha256|pdf|rights/)
+  const save={id:proposal.id,action:'register',candidateKey:first.candidateKey} as const
+  actor=id(10)
+  assert.equal((await candidate(save)).state,'held')
+  actor=id(9)
+  source={...proposal,material:{...material,revision:'M2'}}
+  assert.equal((await candidate(preview)).state,'held')
+  source={...source,carton:{...source.carton,materialRevision:'M2'}}
+  assert.equal((await candidate(save)).state,'held')
+  assert.equal(writes,0)
+  source=proposal
+  const registered=await candidate(save)
+  assert.equal(registered.state,'registered')
+  assert.deepEqual(registered,{...first,state:'registered'})
+  assert.deepEqual([registered.purchase,registered.manufacture,registered.publish],[false,false,false])
+  assert.deepEqual(await bindCupCatalog(db,store).candidate(preview),registered)
+  assert.deepEqual(await candidate(save),registered)
+  assert.equal(writes,1)
+  const checked=await review(preview)
+  assert.equal(checked.state,'review')
+  assert.equal(checked.decision,null)
+  assert.deepEqual(await review({id:proposal.id,action:'adopt',reviewKey:checked.reviewKey}),
+    {state:'held',reason:'drawing',purchase:false,manufacture:false,publish:false})
+  assert.equal(decisions,0)
+  source={...proposal,current:false}
+  assert.equal((await candidate(preview)).state,'held')
+  source=null
+  assert.equal((await candidate(save)).state,'held')
+  assert.equal(writes,1)
 })
 
 test('本人の紙カップ | 管理者採用版と有効な表示許可から3Dと見積のみ。版差し替え・失効・会社変更は保留',async()=>{
