@@ -5,7 +5,24 @@ import {withUsagePublication} from './hq-usage-publication.mjs'
 
 export async function showUsage({context,page,expect,folder}){
   const {checkSaved,checkWithdrawn}=context
-  return withUsagePublication(context,()=>inspectUsageBrowser({page,expect,folder,checkSaved,checkWithdrawn}))
+  await withUsagePublication(context,()=>inspectUsageBrowser({page,expect,folder,checkSaved,checkWithdrawn}))
+  const old=await context.earlier()
+  await withUsagePublication(old,async()=>{
+    const dialog=page.locator('dialog.stock-usage[open]')
+    const button=name=>dialog.getByRole('button',{name,exact:true})
+    await page.getByRole('button',{name:'使用量を設定・確認'}).click()
+    await expect(dialog).toContainText('補充の目安にだけ使っています')
+    await expect(button('使用量を変更')).toHaveCount(0)
+    await button('利用をやめる').click()
+    await expect(dialog).toContainText('補充の計算から外します')
+    await button('利用をやめる').click()
+    await button('設定を確認').click()
+    await expect(dialog).toContainText('今は試算のみ')
+    await expect(button('保存内容を確認')).toHaveCount(0)
+    await button('閉じる').click()
+  })
+  assert.ok(old.removed(),'以前の補充用の申告だけを1回撤回')
+  console.log('PASS HQ earlier consent / receipt read and withdrawal only. No purchase use.')
 }
 
 // The caller supplies a signed-in stock page and the two independent

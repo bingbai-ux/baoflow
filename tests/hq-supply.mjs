@@ -70,7 +70,7 @@ function exerciseSources({ref,orderId,order,salesId,buyerId,from,through,cutoff,
 }
 
 // Shared isolated issuer for the first comparison and the later stock read.
-export async function trialUsage(scope,master,fromMs,untilMs,live=false){
+export async function trialUsage(scope,master,fromMs,untilMs,live=false,comparison=true){
   const {randomUUID}=await import('node:crypto')
   const {clientId}=scope,{sku,specRevision,unit}=master.product,{packingRevision}=master.packing
   const subject={clientId,sku,specRevision,unit,packingRevision}
@@ -80,7 +80,9 @@ export async function trialUsage(scope,master,fromMs,untilMs,live=false){
   const version={consentId,evidenceId,consentRevision}
   const consent={...key,...version,active:true,purpose:'replenishment',scope:'all-sites',
     fromMs,untilMs}
-  const permission=structuredClone(consent)
+  // Stock receives its own replenishment grant. Only the usage owner
+  // also records the buyer's separate permission for the quoted comparison.
+  const permission={...structuredClone(consent),...(comparison?{purchaseComparison:'quantity-and-storage'}:{})}
   const retained=structuredClone({scope,master})
   let state={available:true,expected:{...version,revision:0},current:null}
   let edition=new AbortController()
@@ -455,6 +457,16 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
       const writes=trial.writes
       let current,checked
       await inspectUsage({scope,itemId,resolve,declarations,
+        // Reopen the same stock item with an independent, older consent
+        // fixture. Never add a purchase use to the legacy permission.
+        async earlier(){
+          const {bindBuyerUsage}=await import('../src/lib/commerce/usage-owner.ts')
+          const old=await trialUsage(scope,master,consent.fromMs,consent.untilMs,false,false)
+          const owner=bindBuyerUsage(client,master,old.declarations)
+          const prior=await owner.change(old.state.expected,share('day','4'))
+          check(prior.state==='read'&&old.writes===1,'earlier replenishment grant')
+          return {scope,itemId,resolve,declarations:old.declarations,removed:()=>old.writes===2&&!old.state.current}
+        },
         async checkSaved(){
           check(trial.writes===writes+1,'one new save despite a lost reply')
           const saved=await buyer({kind:'read'})
