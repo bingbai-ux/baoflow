@@ -175,7 +175,7 @@ export function bindCustomerCheckout(client:()=>CheckoutSession,dealId:string,re
     const {sku,specRevision,packingRevision}=shop.offer.packing
     return createBuyerUsageAction(async()=>client(),{sku,specRevision,packingRevision},{
       async offer(scope){return sameBuyer(scope,shop.scope)&&sameIssuer()?shop.offer:null},
-    },records,retain)
+    },records,retain,sameIssuer)
   }
   async function selected(item:number){
     requireCase(Number.isSafeInteger(item)&&item>=0)

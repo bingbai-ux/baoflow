@@ -10,7 +10,7 @@ import { createCheckoutCustody, type InitialConfirmation, type InitialIssuer, ty
 import type { InitialReceiptRecovery, InitialReceiptTicket } from '../src/lib/commerce/checkout-recovery'
 import type { CheckoutSession } from '../src/lib/commerce/customer-checkout'
 import { changeUsageDeclaration } from '../src/lib/commerce/usage'
-import type { UsageIssuer } from '../src/lib/commerce/usage-owner'
+import { bindUsagePublication, type UsageIssuer } from '../src/lib/commerce/usage-owner'
 import { sampleShop } from './fixtures/commerce'
 import { storageShop } from './fixtures/commerce-storage'
 import { sampleUsageContext } from './fixtures/commerce-usage'
@@ -167,18 +167,30 @@ test('本人が選んだ保存版だけで保管を比較し、旧版・撤回�
   const usage={text:'1.000000',period:'month'} as const
   const saved=changeUsageDeclaration(context,empty,expected,{kind:'share',agreed:true,usage})
   let row={...empty,...saved}
-  let active=new AbortController(),after=()=>{},reads=0
+  let active=new AbortController(),after=()=>{},reads=0,stages=0
+  let beforeCommit:(()=>void)|null=null
   const issuer:UsageIssuer={async transact(key,run,validate){
     assert.equal(key.actorId,buyer.actorId)
     reads++
+    let staged=row
+    const next=new AbortController()
     await run({owner:buyer,master,invalidated:active.signal,nowMs:()=>state.now,
       permission:async()=>({record:permission,invalidated:active.signal}),
-      declaration:async()=>({record:row,invalidated:active.signal}),
-      async save(){throw Error('比較は読取専用')}})
+      declaration:async()=>({record:staged,invalidated:staged===row?active.signal:next.signal}),
+      async save(version,change){
+        assert.ok(beforeCommit,'比較は読取専用')
+        assert.deepEqual(version,row.expected)
+        staged={...row,...change}
+        stages++
+        return true
+      }})
+    beforeCommit?.()
     validate()
+    if(row!==staged){row=staged;active.abort();active=next}
     after()
   }}
-  const demand={declarations:issuer}
+  const originalIssuer=bindUsagePublication(issuer)!,other=bindUsagePublication({...issuer})!
+  const demand={declarations:originalIssuer.declarations}
   const open=()=>bindOwnerCheckout(db,dealId,host,demand)
   const port=open()
   const input={item:0,planId:'monthly-3',payment:'card',months:3} as const
@@ -210,9 +222,18 @@ test('本人が選んだ保存版だけで保管を比較し、旧版・撤回�
   Object.assign(master,{product:{...original,sku:'OTHER'}})
   await held()
   Object.assign(master,{product:original})
-  after=()=>{demand.declarations={...issuer}}
+  beforeCommit=()=>{demand.declarations=other.declarations}
+  assert.deepEqual(await again.statement!(0,{kind:'withdraw',version:prior.version}),{state:'recheck'})
+  assert.equal(stages,1)
+  beforeCommit=null
+  demand.declarations=originalIssuer.declarations
+  assert.deepEqual((await originalIssuer.declaration(buyer,master))?.statement,saved.current)
+  assert.deepEqual(await again.statement!(0,{kind:'read'}),prior)
+  after=()=>{demand.declarations=other.declarations}
+  assert.deepEqual(await again.statement!(0,{kind:'read'}),{state:'held'})
+  demand.declarations=originalIssuer.declarations
   await held()
-  demand.declarations=issuer
+  demand.declarations=originalIssuer.declarations
   function update(kind:'share'|'withdraw'){
     row={...row,...changeUsageDeclaration(context,row,row.expected,
       kind==='share'?{kind,agreed:true,usage}:{kind})}
@@ -220,6 +241,8 @@ test('本人が選んだ保存版だけで保管を比較し、旧版・撤回�
     active=new AbortController()
   }
   after=()=>update('share')
+  assert.deepEqual(await again.statement!(0,{kind:'read'}),{state:'held'})
+  assert.equal(stages,1)
   await held()
   after=()=>{}
   await held()
