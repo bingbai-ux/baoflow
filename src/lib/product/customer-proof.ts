@@ -4,6 +4,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { customerWorkspace } from '../portal/customer-workspace'
 import { artworkFormat, artworkId, MAX_ARTWORK_BYTES, proofState, type Proof } from '../process/artwork'
 import { shippingOrders, validPlanLink } from '../shipping/queue'
+import { imageHeader } from './artwork'
 import { checkHistory, versionLabel } from './proof-history'
 import type { CupSubmissionKey } from './submission'
 
@@ -122,17 +123,47 @@ function finding(state:Finding){
   return {state,rights:'unknown' as const,upload:false as const,manufacture:false as const}
 }
 
-async function compareFile(proof:Proof,{version,file}:Selection):Promise<Finding>{
+type Format=NonNullable<ReturnType<typeof artworkFormat>>
+type Size={width:number;height:number}
+type Details=({kind:'imageHeader';format:'png'|'jpg';unit:'px'} & Size) |
+  {kind:'pdf';pageCount:number;unit:'pt';mediaBoxes:(Size|null)[]} | {kind:'unverified'}
+
+// Metadata only. Do not render, extract text, save the document or infer
+// artwork rights, physical print size or fitness for a particular drawing.
+async function measure(bytes:Uint8Array,format:Format,file:File):Promise<Details>{
+  try{
+    if(format!=='pdf')return {kind:'imageHeader',format,unit:'px',...imageHeader(bytes,file.type,file.name)}
+    const {PDFDocument,PDFName}=await import('pdf-lib')
+    const doc=await PDFDocument.load(bytes,{updateMetadata:false,throwOnInvalidObject:true})
+    const pages=doc.getPages()
+    if(doc.catalog.Pages().Count().asNumber()!==pages.length)return {kind:'unverified'}
+    const mediaBoxes=pages.map(page=>{
+      // Do not assume a point per PDF unit for a custom scale.
+      if(page.node.has(PDFName.of('UserUnit')))return null
+      try{
+        const {width,height}=page.getMediaBox()
+        return Number.isFinite(width)&&width>0&&Number.isFinite(height)&&height>0?{width,height}:null
+      }catch{return null}
+    })
+    return {kind:'pdf',pageCount:pages.length,unit:'pt',mediaBoxes}
+  }catch{return {kind:'unverified'}}
+}
+
+async function compareFile(proof:Proof,{version,file}:Selection,
+  inspectNew?:(bytes:Uint8Array,format:Format)=>Promise<void>):Promise<Finding>{
   const label=versionLabel(version)
   if(!label)return 'invalidVersion'
   if(proof.history.some(row=>row.version===label))return 'duplicateVersion'
   if(!(file instanceof File) || file.size>MAX_ARTWORK_BYTES)return 'invalidFile'
   const bytes=new Uint8Array(await file.arrayBuffer())
-  if(bytes.length!==file.size || !artworkFormat(bytes,file.type))return 'invalidFile'
+  if(bytes.length!==file.size)return 'invalidFile'
+  const format=artworkFormat(bytes,file.type)
+  if(!format)return 'invalidFile'
   const digest=createHash('sha256').update(bytes).digest('hex')
   // Matching bytes are a warning about the selected file, not an additional
   // database constraint. A different digest does not establish usage rights.
   if(proof.history.some(row=>row.digest===digest))return 'sameContent'
+  if(inspectNew)await inspectNew(bytes,format)
   return proof.history.length?'replacement':'initial'
 }
 
@@ -145,18 +176,31 @@ export async function openCustomerProofSelection(db:SupabaseClient,requested:Tar
   const view=same(key,requested)?result:guidance('changed')
   if(view.state!=='initial' && view.state!=='returned')opened=undefined
   let latest=0
-  async function check(current:SupabaseClient,target:Target,selection:Selection){
+  async function examine(current:SupabaseClient,target:Target,selection:Selection,withDetails:boolean)
+    :Promise<{result:ReturnType<typeof finding>;details:Details|null}>{
     const turn=++latest
+    const held={result:finding('held'),details:null}
     if(!same(key,target))opened=undefined
-    if(!opened || !selection)return finding('held')
+    if(!opened || !selection || (withDetails && typeof window!=='undefined'))return held
     const {version,file}=selection
     let match:Finding='held'
+    let details:Details|null=null
     const after=await inspect(current,key,async seen=>{
       if(!same(opened,seen))return
-      match=await compareFile(seen.record.proof,{version,file})
+      match=await compareFile(seen.record.proof,{version,file},withDetails?async(bytes,format)=>{
+        details=await measure(bytes,format,file)
+      }:undefined)
     })
     if(after.state!==view.state || !same(key,target) || match==='held')opened=undefined
-    return finding(opened && turn===latest && selection.version===version && selection.file===file?match:'held')
+    if(!opened || turn!==latest || selection.version!==version || selection.file!==file)return held
+    return {result:finding(match),details}
   }
-  return {guidance:{...view,rights:'unknown' as const},check}
+  async function check(current:SupabaseClient,target:Target,selection:Selection){
+    return (await examine(current,target,selection,false)).result
+  }
+  async function preflight(current:SupabaseClient,target:Target,selection:Selection){
+    const {result,details}=await examine(current,target,selection,true)
+    return {...result,details,printFit:'unknown' as const}
+  }
+  return {guidance:{...view,rights:'unknown' as const},check,preflight}
 }

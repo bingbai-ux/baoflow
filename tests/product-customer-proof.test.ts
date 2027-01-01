@@ -407,3 +407,108 @@ test('事前検査。既存ファイルの版名や内容識別子が記録形�
     assert.deepEqual(await check(db,target,choose('V3','one')),selection('held'))
   }
 })
+
+const preflightResult=(state:string,details:unknown=null)=>({...selection(state),details,printFit:'unknown'})
+function onePixel(){
+  const bytes=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64')
+  return new File([bytes],'private.png',{type:'image/png'})
+}
+async function pdfFile(sizes:[number,number][],custom=false){
+  const {PDFDocument,PDFName,PDFNumber}=await import('pdf-lib')
+  const doc=await PDFDocument.create()
+  for(const size of sizes)doc.addPage(size)
+  if(custom)doc.getPage(0).node.set(PDFName.of('UserUnit'),PDFNumber.of(2))
+  const bytes=await doc.save({addDefaultPage:false})
+  return new File([Uint8Array.from(bytes)],'private.pdf',{type:'application/pdf'})
+}
+
+test('入稿前の初回確認は本人の発注番号から一度だけ読み、画像の寸法だけを示す',async()=>{
+  const s=returned(),target={id:orderId}
+  s.proof.history=[]
+  s.order.proof='upload'
+  const before=structuredClone(s),{db,calls}=source(s)
+  const {preflight}=await openCustomerProofSelection(db,target)
+  const file=onePixel(),read=file.arrayBuffer.bind(file)
+  let reads=0
+  file.arrayBuffer=async()=>{reads++;return read()}
+  assert.deepEqual(await preflight(db,target,{version:'V1',file}),preflightResult('initial',
+    {kind:'imageHeader',format:'png',width:1,height:1,unit:'px'}))
+  assert.equal(reads,1)
+  assert.equal(calls.filter(name=>name==='phase1_proofs').length,4)
+  const jpg=new File([new Uint8Array([255,216,255,192,0,11,8,0,23,0,31,1,1,17,0,255,217])],
+    'synthetic.jpeg',{type:'image/jpeg'})
+  assert.deepEqual(await preflight(db,target,{version:'V1',file:jpg}),preflightResult('initial',
+    {kind:'imageHeader',format:'jpg',width:31,height:23,unit:'px'}))
+  assert.deepEqual(s,before)
+})
+
+test('入稿前の差替え確認はPDFの異なる用紙枠・寸法不明・0ページ・構造未確認を区別する',async()=>{
+  const s=returned(),before=structuredClone(s),{db}=source(s)
+  const {preflight,check}=await openCustomerProofSelection(db,key)
+  const sizes:[number,number][]=[[600,300],[240,720]]
+  for(const custom of [true,false]){
+    const file=await pdfFile(sizes,custom)
+    const output=await preflight(db,key,{version:'V3',file})
+    assert.deepEqual(output,preflightResult('replacement',{kind:'pdf',pageCount:2,unit:'pt',
+      mediaBoxes:[custom?null:{width:600,height:300},{width:240,height:720}]}))
+  }
+  assert.deepEqual(await preflight(db,key,{version:'V3',file:await pdfFile([])}),
+    preflightResult('replacement',{kind:'pdf',pageCount:0,unit:'pt',mediaBoxes:[]}))
+  const image=new File([onePixel()],'mismatch.jpg',{type:'image/png'})
+  for(const input of [choose(),{version:'V3',file:image}]){
+    assert.deepEqual(await check(db,key,input),selection('replacement'))
+    assert.deepEqual(await preflight(db,key,input),preflightResult('replacement',{kind:'unverified'}))
+  }
+  assert.deepEqual(await preflight(db,key,choose('V3','/Encrypt')),preflightResult('invalidFile'))
+  assert.deepEqual(s,before)
+})
+
+test('入稿前の重複版は開かず、同じ内容や読取不能でも寸法・原本・識別子は返さない',async()=>{
+  const s=returned(),file=onePixel(),{db}=source(s)
+  s.prior.digest=createHash('sha256').update(new Uint8Array(await file.arrayBuffer())).digest('hex')
+  const before=structuredClone(s)
+  const {preflight}=await openCustomerProofSelection(db,key)
+  const read=file.arrayBuffer.bind(file)
+  let reads=0
+  file.arrayBuffer=async()=>{reads++;return read()}
+  assert.deepEqual(await preflight(db,key,{version:' V1 ',file}),preflightResult('duplicateVersion'))
+  assert.equal(reads,0)
+  assert.deepEqual(await preflight(db,key,{version:'V3',file}),preflightResult('sameContent'))
+  assert.equal(reads,1)
+  file.arrayBuffer=async()=>{throw Error('synthetic read failure')}
+  assert.deepEqual(await preflight(db,key,{version:'V3',file}),preflightResult('held'))
+  assert.deepEqual(s,before)
+})
+
+test('入稿前の本人・会社・権限・規格・校正変更は選択前なら読まず、途中でも非開示',async()=>{
+  const cases:((s:Sample)=>unknown)[]=[s=>s.actorId=s.profileId=id(34),s=>s.companyId=id(35),
+    s=>s.scope=false,s=>s.proof.revision=id(36),s=>s.latest.id=id(37),s=>s.latest.decisions[1].basis='訂正']
+  for(const change of cases)for(const during of [false,true]){
+    const s=returned(),{db}=source(s),file=onePixel(),target={id:orderId}
+    const {preflight}=await openCustomerProofSelection(db,target)
+    const read=file.arrayBuffer.bind(file)
+    let reads=0
+    file.arrayBuffer=async()=>{reads++;if(during)change(s);return read()}
+    if(!during)change(s)
+    assert.deepEqual(await preflight(db,target,{version:'V3',file}),preflightResult('held'))
+    assert.equal(reads,during?1:0)
+    assert.deepEqual(await preflight(source(returned()).db,target,choose()),preflightResult('held'))
+  }
+})
+
+test('入稿前確認中に選び直した版・原稿や新しい通常確認に古い寸法を混ぜない',async()=>{
+  for(const action of ['file','version','check']){
+    const {db}=source(returned()),input={version:'V3',file:onePixel()}
+    const {preflight,check}=await openCustomerProofSelection(db,key)
+    const read=input.file.arrayBuffer.bind(input.file)
+    let latest:Awaited<ReturnType<typeof check>>|undefined
+    input.file.arrayBuffer=async()=>{
+      if(action==='version')input.version='V4'
+      if(action==='file')input.file=onePixel()
+      if(action==='check')latest=await check(db,key,choose('V3','two'))
+      return read()
+    }
+    assert.deepEqual(await preflight(db,key,input),preflightResult('held'))
+    if(action==='check')assert.deepEqual(latest,selection('sameContent'))
+  }
+})
