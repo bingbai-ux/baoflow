@@ -85,7 +85,7 @@ export function createSupplyReader(from:string,records:SupplyRecords):PurchaseRe
       check(records.declaration===declaration && !invalidated.aborted && signal && Array.isArray(history) && Date.now()<a.untilMs &&
         stableSnapshot(purchase)===stamp,reason)
       return {source:'record',purchase:key,invalidated,stopped,buyer,authority:a,adopted,master,offer,
-        count,links,ordersVerified,itemLines,signal,plan:{...plan,history,arrivals}}
+        ...(declaration?{declaration:true as const}:{}),count,links,ordersVerified,itemLines,signal,plan:{...plan,history,arrivals}}
     }catch{return null}
   }}
 }

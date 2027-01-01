@@ -41,7 +41,7 @@ export interface PurchaseReplenishmentReader {
   source:'record'
   from:string
   current(purchase:Purchase):Promise<(Omit<Evidence,'source'> & Readonly<{
-    source:'record';invalidated:AbortSignal;itemLines?:readonly InboundItem[]
+    source:'record';invalidated:AbortSignal;itemLines?:readonly InboundItem[];declaration?:true
     adopted:Balance['holding'] & Readonly<{
       orderId:string;variantId:string;productReference:string;packingReference:string
     }>
@@ -168,24 +168,27 @@ export async function prepareReplenishment(reader:SupplyReader,ref:Purchase,regi
   const verified=first.source==='record' && first.itemLines!==undefined
   const {scheduled,inbound,held}=checkArrivals(register,ref,plan,verified)
   const todayReceipt=verified?register.todayReceipt:undefined
+  const todayDispatch=verified && first.declaration && signal.source==='declared-estimate'?register.todayDispatch:undefined
   const balance=balanceOf(register,first)
   const through=new Date(Date.parse(ref.asOf)-86400000).toISOString().slice(0,10)
   const recheck=async()=>check(stableSnapshot(first)===stableSnapshot(await load()),reason)
   function project(pending:{requested:number;bookShortfall:number}|null,outbound:number|null){
-    // The historical report remains unknown after a posting. Only the
-    // separately checked live count may be combined with prior-day usage.
+    // The live count already includes today's shipments. Only receipts
+    // leave prior-day dispatches intact, even if the DB date is yesterday.
     if(!pending || outbound===null){
-      if(!todayReceipt)return null
-      const {requested}=todayReceipt
+      const live=todayReceipt??todayDispatch
+      if(!live)return null
+      const {requested}=live
       pending={requested,bookShortfall:Math.max(0,requested-(register.item.quantity-register.reserved))}
-      outbound=dispatchPeriod(balance.dispatches,ref.from,through).quantity
+      outbound=todayReceipt?dispatchPeriod(balance.dispatches,ref.from,through).quantity:null
     }
     const now=nowMs()
     check(amount(now) && now>=start && (!record || guards.length===2 &&
       !guards.some(s=>s.aborted) && reader.source==='record' && reader.from===ref.from && ref.asOf===todayInJapan()),reason)
     // Still verify consent, history and count when dates are missing. No
     // projected shortage, quantity or deadline is released in that case.
-    const basis=observedAt?{kind:'approved' as const,observedAt,receivedAt:todayReceipt?.receivedAt}:
+    const basis=observedAt?{kind:'approved' as const,observedAt,receivedAt:todayReceipt?.receivedAt,
+      posted:todayDispatch?.posted}:
       record?'approved':'synthetic'
     const result=estimateUsage(buyer,offer,balance,{...plan,arrivals:scheduled},signal,authority,now,basis)
     check(result.state==='forecast',reason)

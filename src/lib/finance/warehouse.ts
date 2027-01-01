@@ -117,9 +117,11 @@ export type Forecast = Holding & Readonly<{
 export type Balance = Readonly<{
   master:StockMaster; holding: Holding; stock: Stock; reservations: readonly Reservation[]; dispatches: readonly Dispatch[]; counted: number
 }>
-// Only the assigned PO reader supplies a live receipt. A balance supplied
-// for a monthly report or a draft never overrides its own cut-off.
-export type ForecastBasis='synthetic'|'approved'|Readonly<{kind:'approved';receivedAt?:string;observedAt:string}>
+// Only the assigned PO reader supplies live postings. A monthly report
+// or a draft never overrides its own cut-off.
+export type ForecastBasis='synthetic'|'approved'|Readonly<{
+  kind:'approved';receivedAt?:string;observedAt:string;posted?:readonly Pick<Movement,'id'|'created_at'>[]
+}>
 const dayMs=86400000
 const day=(date:string)=>Date.parse(date)/dayMs
 const date=(days:number)=>new Date(days*dayMs).toISOString().slice(0,10)
@@ -170,8 +172,8 @@ export function estimateFromRate(buyer:ClientScope,offer:CatalogOffer,balance:Ba
   return outlook(buyer,offer,balance,plan,rate,basis)
 }
 
-// Use the opening balance, or a live PO count after a verified receipt.
-// Both cover the full day's demand. Never count a posted receipt as an ETA.
+// The live PO count already includes receipts and dispatches. Never
+// count a posted receipt as an ETA or a dispatch as actual consumption.
 function outlook(buyer:ClientScope,offer:CatalogOffer,balance:Balance,plan:Forecast,rate:Rate|null,
   source:ForecastBasis='synthetic') {
   const basis=typeof source==='string'?source:source.kind
@@ -189,11 +191,28 @@ function outlook(buyer:ClientScope,offer:CatalogOffer,balance:Balance,plan:Forec
     amount(plan.minimumUnits,1) && amount(plan.multiple,1),'補充条件と確認期間を確認してください')
   const cutoff=instantNs(plan.asOf+(typeof source==='string'?'T00:00:00Z':'T00:00:00+09:00'))
   const updated=instantNs(stock.updated_at)
-  check((typeof source==='string'? updated<=cutoff :
-    basis==='approved' && instantNs(source.observedAt)>=cutoff &&
-    (source.receivedAt===undefined?updated<cutoff:instantNs(source.receivedAt)===updated && updated>=cutoff) &&
-    updated<=instantNs(source.observedAt) && instantNs(source.observedAt)<cutoff+BigInt('86400000000000')) &&
-    dispatches.every(row=>row.occurred_on<plan.asOf),'基準日より新しい在庫や出庫実績は使用できません')
+  const reason='基準日より新しい在庫や出庫実績は使用できません'
+  if(typeof source==='string')check(updated<=cutoff,reason)
+  else{
+    const observed=instantNs(source.observedAt)
+    check(basis==='approved' && observed>=cutoff && updated<=observed && observed<cutoff+BigInt('86400000000000'),reason)
+    if(source.posted!==undefined){
+      const posted=new Map(source.posted.map(m=>[m.id,m.created_at]))
+      check(source.receivedAt===undefined && rate?.origin.source==='declared-estimate' &&
+        posted.size===source.posted.length && source.posted.some(m=>instantNs(m.created_at)===updated),reason)
+      for(const row of dispatches){
+        const stamp=posted.get(row.id)
+        if(stamp===undefined)check(row.occurred_on<plan.asOf,reason)
+        else{
+          check(instantNs(stamp)>=cutoff && instantNs(stamp)<=updated &&
+            (row.occurred_on===plan.asOf || row.occurred_on===new Date(stamp).toISOString().slice(0,10)),reason)
+          posted.delete(row.id)
+        }
+      }
+      check(!posted.size,reason)
+    }else check(source.receivedAt===undefined?updated<cutoff:instantNs(source.receivedAt)===updated && updated>=cutoff,reason)
+  }
+  if(typeof source==='string' || source.posted===undefined)check(dispatches.every(row=>row.occurred_on<plan.asOf),reason)
   const start=day(plan.asOf)
   const evidence=new Set<string>()
   let last:number|undefined,total=0,days=0

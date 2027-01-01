@@ -401,6 +401,32 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
       estimated:120,consumed:null,recent:[]})
     assert.deepEqual([proposal.available,proposal.stockoutOn,proposal.quantity,proposal.canOrder,proposal.canSend],
       [16,p.stockoutOn,p.quantity,false,false])
+    // The latest count is after the ten shipped units. The same posting
+    // can have yesterday's DB date, but it cannot establish yesterday's close.
+    const live=indexed(),stamp='2027-01-06T15:30:00Z',previous=purchase.updatedAt
+    live.inventory_items[0].updated_at=stamp
+    live.inventory_transactions[1].created_at=stamp
+    Object.assign(live.shipment_request_items[1].request,{shipped_at:stamp,updated_at:stamp})
+    const afterShipment=(hook?:Hook)=>readPurchaseSupply(local(live,hook,actor).db,
+      ref.dealId,purchase.orderId,issued.from,issued.records)
+    assert.deepEqual(await afterShipment(),held)
+    purchase.updatedAt=selected.updatedAt=stamp
+    for(const day of ['2027-01-06',today]){
+      live.inventory_transactions[1].occurred_on=day
+      const view=await afterShipment()
+      assert.ok(view.state==='read' && view.replenishment)
+      const livePlan=view.replenishment
+      assert.deepEqual([view.stock.outbound,view.stock.dispatchReview?.outbound,livePlan.dispatch.outbound,
+        livePlan.counted,livePlan.available,livePlan.requested,livePlan.quantity,livePlan.stockoutOn,livePlan.usage,
+        livePlan.canOrder,livePlan.canSend],[10,null,null,20,16,31,p.quantity,p.stockoutOn,proposal.usage,false,false])
+    }
+    const pos=await readPurchaseSupply(local(live,undefined,actor).db,ref.dealId,purchase.orderId,issued.from,
+      {...owners,usage:async()=>({purchase,invalidated,record:entries()})})
+    assert.ok(pos.state==='read' && !pos.replenishment)
+    assert.deepEqual(await afterShipment((name,n)=>{
+      if(name==='shipment_request_items' && n===2)live.shipment_request_items[2].quantity++
+    }),held)
+    purchase.updatedAt=selected.updatedAt=previous
     current={...current,statement:{...declared,packingRevision:'other'}}
     assert.deepEqual(await forecast(),held)
     current={...current,statement:declared}
