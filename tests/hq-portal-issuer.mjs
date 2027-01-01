@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os'
 import {basename,dirname,join} from 'node:path'
 import {createConnection} from 'node:net'
 import {createInterface} from 'node:readline'
-import {createPricedPortalIssuer} from '../src/lib/commerce/portal-pricing.ts'
+import {portalOrderSql} from '../src/lib/commerce/portal-originals.ts'
 import {stableStamp} from '../src/lib/commerce/checkout.ts'
 import {caseTransaction,caseId} from './fixtures/commerce-db.ts'
 
@@ -83,7 +83,17 @@ export function exerciseIssuer(store){
 // browser server may send fixed operations to its test process over a private
 // local socket. It never accepts a database address, query or credentials.
 const statement='select bao_spec.purchase_confirmation($1,$2,$3,$4,$5,$6) as confirmation'
-const checkoutSource={
+// These are independent fixture reads, never values from a customer action.
+function term(kind){
+  return async (sql,owner,subject)=>{
+    requireCase(same(sql.owner,owner)&&same(sql.assignment,subject.assignment))
+    const result=await sql.pinned(kind)
+    requireCase(same(result.record.subject,subject))
+    return result
+  }
+}
+/** @type {import('../src/lib/commerce/portal-originals.ts').PortalOwnerSource} */
+export const checkoutSource={
   async ownerDb(owner,run){
     const channel=createConnection(issuerPath())
     const stop=new AbortController()
@@ -104,14 +114,17 @@ const checkoutSource={
     try{
       const assignment=await call('begin',owner)
       const result=await run({
-        assignment,
+        owner,assignment,
         async query(sql,values){
+          if(sql===portalOrderSql){
+            requireCase(same(values,[assignment.sourceId,assignment.clientId,assignment.actorId]))
+            return {rows:[await call('order',null)]}
+          }
           requireCase(sql===statement)
           return {rows:[{confirmation:await call('pair',values)}]}
         },
-        async facts(){
-          const facts=await call('facts',null)
-          return {...facts,invalidated:stop.signal}
+        async pinned(kind){
+          return {record:await call(kind,null),invalidated:stop.signal}
         },
       })
       await call('commit',null)
@@ -122,19 +135,15 @@ const checkoutSource={
       channel.destroy()
     }
   },
-  async target(sql,owner,source){
+  async assignment(sql,owner,source){
     const a=sql.assignment
-    requireCase(a.actorId===owner.actorId&&a.clientId===owner.clientId&&a.sourceId===source)
-    return a.dealId
+    requireCase(same(sql.owner,owner)&&a.actorId===owner.actorId&&a.clientId===owner.clientId&&a.sourceId===source)
+    const result=await sql.pinned('assignment')
+    requireCase(same(result.record,a))
+    return result
   },
-  async originals(sql,owner,key){
-    const facts=await sql.facts()
-    requireCase(same(sql.assignment,facts.assignment) && facts.assignment.actorId===owner.actorId &&
-      facts.assignment.clientId===owner.clientId && facts.assignment.sourceId===key.sourceId &&
-      facts.assignment.dealId===key.dealId && facts.records.purchase.id===key.orderId &&
-      facts.records.agreement.id===key.agreementId && facts.inspectionEdition===key.edition)
-    return facts
-  },
+  adoption:term('adoption'),
+  pricing:term('pricing'),
+  reuse:term('reuse'),
   now:()=>Date.now(),
 }
-export const checkoutFixture=createPricedPortalIssuer(checkoutSource)

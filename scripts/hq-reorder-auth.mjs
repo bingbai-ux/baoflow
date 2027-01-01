@@ -20,7 +20,9 @@ const screens=[
   ['src/app/(main)/deals/[id]/settlement/page.tsx','057c5bef236fa6dd9b0dcc9ecc0e3a108e274988'],
 ]
 const business=approved||process.argv.length===3 && process.argv[2]==='--business'
-if(approved)screens.push(['src/lib/commerce/portal-purchase.ts','50c0868c07373e9c6c5ad4993b5aeea62286508c'])
+if(approved)screens.push(
+  ['src/lib/commerce/portal-originals.ts','f9b010212aa9d154e896cbba10de3ac48a64a5c2'],
+  ['src/lib/commerce/portal-purchase.ts','5f233aabe1219c506666b461b33024c5bf98c8b7'])
 screens.push(['src/app/external/packaging-file/route.ts',printing?'223ada400875eddb273cf6a1f8130b47de5f11cb':'4c45de19130207baf66bbce3add623f25f19c0f5'])
 const original=process.argv.length===3 && process.argv[2]==='--original-packing'
 const portal=original?'a59593781ace199103e81bb82f8c62c70d2517be':'0e8d89b4774d8d8a2e3b01987e05e5119709bd78'

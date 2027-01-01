@@ -12,8 +12,9 @@ import {checkDocker,testEnv} from '../scripts/local-supabase-stack.mjs'
 import {bindPortalReorder} from '../src/lib/commerce/portal-reorder.ts'
 import {stableStamp} from '../src/lib/commerce/checkout.ts'
 import {beginDelivery} from '../src/lib/commerce/delivered-source.ts'
-import {checkoutFixture,issuerPath} from './hq-portal-issuer.mjs'
-import {fixedPurchaseTerms,purchaseFields,purchaseRecords} from './hq-pricing.mjs'
+import {createOwnerPortalAction,createOwnerPortalIssuer,portalOrderSql} from '../src/lib/commerce/portal-originals.ts'
+import {checkoutSource,issuerPath} from './hq-portal-issuer.mjs'
+import {fixedPurchaseTerms,purchaseRecords} from './hq-pricing.mjs'
 
 function requireFact(ok,step){
   if(!ok)throw Error('HQ authenticated reorder: '+step)
@@ -167,8 +168,9 @@ async function withdrawIssued(a,before,receipt){
   })
 }
 
-async function serve(path,assignment,owner,observe,orderId,recovery){
+async function serve(path,assignment,owner,first,terms,prior,recovery){
   const {sourceId,dealId}=assignment
+  const {orderId}=prior
   const errors=[]
   const sockets=new Set()
   let accepted=0,aborted=0,lost=0
@@ -181,6 +183,8 @@ async function serve(path,assignment,owner,observe,orderId,recovery){
     const send=value=>socket.write(JSON.stringify({ok:true,value})+'\n')
     const task=inSession(async db=>{
       let opened=false,read=false,wrote=false
+      const reads={assignment:0,order:0,adoption:0,pricing:0,reuse:0}
+      const checked=count=>Object.values(reads).every(n=>n===count)
       for await(const input of lines){
         requireFact(input.length<220000,'operation size')
         const [method,body]=JSON.parse(input)
@@ -192,7 +196,8 @@ async function serve(path,assignment,owner,observe,orderId,recovery){
           continue
         }
         if(method==='commit'){
-          requireFact(read&&await db.query('commit;select true','receipt commit')===true,'committed')
+          requireFact(read&&checked(2)&&body===null,'all sources rechecked')
+          requireFact(await db.query('commit;select true','receipt commit')===true,'committed')
           if(wrote)accepted++
           // Simulate a lost acknowledgement only after the private transaction
           // has committed. A fresh browser must never submit the same line.
@@ -200,22 +205,25 @@ async function serve(path,assignment,owner,observe,orderId,recovery){
           send(true)
           return
         }
-        if(method==='facts'&&read){
-          send(await observe(db))
+        if(typeof method==='string'&&Object.hasOwn(reads,method)){
+          requireFact(body===null&&(read||method==='assignment')&&++reads[method]<=2,'fixed owner read')
+          if(method==='assignment')send(assignment)
+          else if(method==='order')send(await lockedOrder(db,assignment,first))
+          else send(terms[method]())
           continue
         }
         requireFact(method==='pair','no arbitrary operation')
         const [source,target,action]=body
-        requireFact(source===sourceId&&target===dealId&&(read||action==='read'),'inspection before save')
+        requireFact(source===sourceId&&target===dealId&&reads.assignment>0&&
+          (action==='read'||read&&checked(1)&&!wrote),'inspection and evidence before transition')
         if(recovery&&action==='save'){
           requireFact(accepted===0&&!wrote,'no replay after a lost receipt')
           await checkFirst(db,assignment,orderId,body)
         }
         const pair=await db.query(pairSql(assignment,body),'pair '+action)
-        if(action!=='read'){
-          requireFact(!wrote,'one transition')
-          wrote=true
-        }
+        requireFact(pair.edition===prior.edition&&pair.orderId===orderId&&pair.agreementId===first.a.id,
+          'same locked inspection and order')
+        if(action!=='read')wrote=true
         read=true
         send(pair)
       }
@@ -243,32 +251,35 @@ async function serve(path,assignment,owner,observe,orderId,recovery){
   }
 }
 
-// Lock the current rows and read only the columns independently selected
-// by sales. Compare arrays exactly, not by jsonb containment. The one-row
-// response guard also rejects duplicate current approvals.
-const selected=Object.entries(purchaseFields).map(([alias,fields])=>
-  `'${alias}',jsonb_build_object(${fields.split(',').map(column=>`'${column}',${alias}.${column}`).join(',')})`).join(',')
+// Verify exactly the columns selected by #18 against an independent
+// staff read. Never pass the staff snapshot or its proof to the buyer.
+function expectedOrder(first){
+  const {a,o,q,f}=first
+  const pick=(row,keys)=>Object.fromEntries(keys.split(' ').map(k=>[k,row[k]]))
+  const agreement={...a,snapshot:{issuer:{id:a.snapshot.issuer.id},
+    ...pick(a.snapshot,'revision lines settlement subtotal_jpy tax_jpy tax_rate total_jpy payment_conditions')}}
+  const offer={...o,snapshot:pick(o.snapshot,'revision round tax_rate items')}
+  const quote={...q,factory_response:{line:pick(q.factory_response.line,
+    'product_id variant_id spec_revision quantity quantity_unit pcs_per_carton carton_w_cm carton_d_cm carton_h_cm gross_weight_kg')}}
+  const purchase={...f,snapshot:pick(f.snapshot,'agreement_revision spec_revision variant_id quantity quantity_unit '+
+    'specification pcs_per_carton carton_width_cm carton_depth_cm carton_height_cm gross_weight_kg diagram material')}
+  return {...purchaseRecords(first),agreement,offer,quote,purchase}
+}
 
-async function lockedFacts(db,assignment,first){
+async function lockedOrder(db,assignment,first){
   const {sourceId,actorId,clientId}=assignment
-  const current=await db.query(`select jsonb_build_object(${selected}) from public.deals d
-    join public.price_offers o on o.deal_id=d.id and o.status='approved'
-    join public.deal_quotes q on q.deal_id=d.id and q.status='approved'
-    join public.deal_product_variants v on v.id=q.variant_id
-    join public.factory_purchase_orders f on f.deal_id=d.id and f.source_quote_id=q.id and f.status='ordered'
-    join public.order_agreements a on a.deal_id=d.id and a.status='agreed'
-   where d.id=${uuid(sourceId)} and d.client_id=${uuid(clientId)}
-     and auth.uid()=${uuid(actorId)} and public.my_client_id()=d.client_id
-     and d.archived_at is null and d.simple_status='delivered'
-   for share of d,o,q,v,f,a nowait`,'case and offer versions')
-  const records=purchaseRecords(current)
-  requireFact(same(records,purchaseRecords(first)),'source records')
-  const rows=await db.query(`select public.phase1_proofs(${uuid(sourceId)},${uuid(current.f.id)})`,'buyer proof')
+  // Execute the actual fixed #18 statement inside the same transaction as
+  // #9. psql carries one JSON value per row and rejects zero or two rows.
+  const ids=[sourceId,clientId,actorId]
+  const statement=portalOrderSql.replace(/\$([123])\b/g,(_,n)=>uuid(ids[Number(n)-1]))
+  requireFact(!statement.includes('$'),'bound order parameters')
+  const row=await db.query(`select to_jsonb(r) from (${statement}) r`,'owner order and proof')
+  requireFact(same(row.records,expectedOrder(first)),'source records')
+  const rows=row.proofs
   requireFact(Array.isArray(rows)&&rows.length===1&&rows[0]?.role==='client'&&first.proof.role==='staff','buyer proof scope')
   const {role:buyerRole,...buyerProof}=rows[0],{role:staffRole,...staffProof}=first.proof
   requireFact(buyerRole!==staffRole&&same(buyerProof,staffProof),'latest print approval')
-  const locked=await db.query(readPair(assignment),'locked inspection edition')
-  return {records,proof:rows[0],locked}
+  return row
 }
 
 export async function verifyCustomerIssuer(ctx,buyer,session,first,after,originals){
@@ -288,24 +299,22 @@ export async function verifyCustomerIssuer(ctx,buyer,session,first,after,origina
   })
   const prior=await recorded()
   requireFact(prior.draft===null&&prior.issued===null&&prior.orderId===orderId,'empty original receipt')
-  let client=session
-  const supply=async db=>{
-    const {records,proof,locked}=await lockedFacts(db,assignment,first)
-    const seen=await beginDelivery(client,dealId)
-    await seen.confirm(()=>client)
-    requireFact(same(seen.owner,buyer)&&seen.orderId===orderId&&seen.receivedCount===3&&
-      locked.edition===prior.edition&&locked.orderId===orderId&&locked.agreementId===records.agreement.id,
-      'assigned three inspections')
-    return {assignment,records,proof,stamp:seen.stamp,inspectionEdition:locked.edition,...terms.read()}
-  }
+  const seen=await beginDelivery(session,dealId)
+  await seen.confirm(()=>session)
+  requireFact(same(seen.owner,buyer)&&seen.orderId===orderId&&seen.receivedCount===3&&
+    prior.agreementId===first.a.id,'assigned three inspections')
   const recovery=ctx.purchaseRecovery===true
-  const service=await serve(path,assignment,buyer,supply,orderId,recovery)
+  const service=await serve(path,assignment,buyer,first,terms,prior,recovery)
   after(()=>service.close())
-  const open=db=>bindPortalReorder(db,dealId,buyer.actorId,checkoutFixture)
-  const prepared=await open(session).prepare()
+  const open=db=>bindPortalReorder(db,dealId,buyer.actorId,createOwnerPortalIssuer(async()=>db,checkoutSource))
+  const action=createOwnerPortalAction(async()=>session,checkoutSource)
+  const review=input=>action(dealId,buyer.actorId,input,company)
+  const prepared=await review({action:'inspect'})
   requireFact(prepared.state==='ready'&&prepared.quantity===100&&prepared.totalJpy===2787,'assigned checkout')
-  requireFact((await open(session).prepare(5000)).state==='held'&&same(prior,await recorded()),
-    'no second approved quantity or receipt')
+  const select={action:'prepare',version:prepared.version,quantity:100}
+  requireFact((await review({...select,totalJpy:1})).state==='held'&&
+    (await review({...select,quantity:5000})).state==='held'&&same(prior,await recorded()),
+    'no browser price, second approved quantity or receipt')
   const receipt=await ctx.showPortal(session,'save')
   const confirmed=await recorded()
   requireFact(confirmed.issued?.requestId===receipt&&confirmed.issued.status==='accepted'&&
@@ -313,7 +322,7 @@ export async function verifyCustomerIssuer(ctx,buyer,session,first,after,origina
     confirmed.draft.dealId===assignment.dealId&&confirmed.edition===prior.edition,'paired confirmation')
   requireFact(!(await session.auth.signOut({scope:'local'})).error,'initial sign out')
   requireFact((await open(foreign).receipt()).state==='held','different login')
-  client=await loginAgain()
+  const client=await loginAgain()
   const second=await ctx.showPortal(client,'lookup')
   requireFact(receipt===second&&same(confirmed,await recorded()),'same result from another browser')
   if(recovery)await withdrawIssued(assignment,confirmed,receipt)

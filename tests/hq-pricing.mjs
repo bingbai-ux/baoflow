@@ -69,7 +69,11 @@ export function fixedPurchaseTerms(ctx,buyer,assignment,first){
     design,diagram:proof.diagram,proofVersion:'V2',proofDigest:latest.digest}
   // Freeze once before any checkout request. Reload separate copies so an
   // in-flight replacement cannot re-authorise itself on the next read.
-  const frozen=JSON.stringify({adoption,pricing,reuse})
-  return {read:()=>JSON.parse(frozen),expected:{...key,priceRevision,packingRevision:orderId,
+  const fixed=record=>{
+    const frozen=JSON.stringify(record)
+    return ()=>JSON.parse(frozen)
+  }
+  return {adoption:fixed(adoption),pricing:fixed(pricing),reuse:fixed(reuse),
+    expected:{...key,priceRevision,packingRevision:orderId,
     unit:'個',quantity:100,design,delivery:{kind:'bulk',addressId}}}
 }

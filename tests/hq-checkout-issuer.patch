@@ -1,14 +1,14 @@
 diff --git a/src/lib/commerce/portal-purchase.ts b/src/lib/commerce/portal-purchase.ts
 --- a/src/lib/commerce/portal-purchase.ts
 +++ b/src/lib/commerce/portal-purchase.ts
-@@ -11,7 +11,7 @@
+@@ -12,7 +12,7 @@
  }
 
 -// No approved issuer is configured on the normal portal. Its existing
 -// document read remains available, with no fallback to a synthetic issuer.
--const reorder=createPortalReorderAction(createClient)
-+// Disposable build only. The authenticated action remains unchanged.
-+import {checkoutFixture} from '../../../tests/hq-portal-issuer.mjs'
-+const reorder=createPortalReorderAction(createClient,checkoutFixture)
+-const reorder=createOwnerPortalAction(createClient,null)
++// Only the disposable candidate connects the isolated owner transaction.
++import {checkoutSource} from '../../../tests/hq-portal-issuer.mjs'
++const reorder=createOwnerPortalAction(createClient,checkoutSource)
  export async function reviewPortalPurchase(dealId:string,displayedActor:string,command:PortalReorderCommand,displayedCompany:string){
    if(typeof displayedCompany!=='string'||!displayedCompany.trim())return {state:'held'} as const
