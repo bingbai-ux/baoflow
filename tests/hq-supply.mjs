@@ -71,12 +71,13 @@ function exerciseSources({ref,orderId,order,salesId,buyerId,from,through,cutoff,
 // One stock item, its independently issued all-sites permission and the
 // customer's own declaration. Simulated issuers only. The staff reader
 // receives a publication, never the customer's session or UI input.
-async function checkDeclaration({scope,purchase,records,supply,staff,colleague,live=false}){
+async function checkDeclaration({scope,purchase,records,supply,staff,colleague,client,live=false}){
   const {randomUUID}=await import('node:crypto')
-  const {readUsageStatement,changeUsageDeclaration}=await import('../src/lib/commerce/usage.ts')
+  const {readUsageStatement}=await import('../src/lib/commerce/usage.ts')
+  const {bindBuyerUsage}=await import('../src/lib/commerce/usage-owner.ts')
   const {issuedPurchaseSupply}=await import('../src/lib/finance/supply-records.ts')
   const {clientId,orderId,salesId,dealId,asOf,from,itemId}=purchase
-  const {record:{master,offer}}=await records.catalog(purchase)
+  const {record:{master}}=await records.catalog(purchase)
   const {record:plan}=await records.planning(purchase)
   const {product,packing}=master
   check(product.specification.drawing?.version==='D1'&&product.specRevision===purchase.specRevision&&
@@ -93,13 +94,6 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,l
   const retained=structuredClone({scope,master})
   let state={available:true,expected:{...version,revision:0},current:null}
   let edition=new AbortController()
-  function update(command){
-    const next=changeUsageDeclaration({scope,offer,permission,nowMs:Date.now()},{...retained,...state},state.expected,command)
-    check(next?.expected.revision===state.expected.revision+1,'only the current declaration can be changed')
-    edition.abort()
-    edition=new AbortController()
-    state=next
-  }
   let consulted=0
   const customer={
     nowMs:Date.now,
@@ -113,6 +107,33 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,l
       return {record:{...retained,...state},invalidated:edition.signal}
     },
   }
+  // The login and workspace are real within this isolated run. Only the
+  // declaration issuer below stages an in-memory write, never a DB update.
+  let loseReply=live,writes=0
+  const issuer={async transact(requested,run,validate){
+    check(same(requested,key),'issued buyer and product')
+    const prior=edition,next=new AbortController()
+    let staged
+    await run({...customer,owner:retained.scope,master,invalidated:grant.signal,
+      async declaration(k){
+        check(same(k,key),'locked declaration owner')
+        return staged?{record:{...retained,...staged},invalidated:next.signal}:customer.declaration(k)
+      },
+      async save(expected,change){
+        if(staged||prior!==edition||!same(expected,state.expected)||change.expected.revision!==expected.revision+1)return false
+        staged=structuredClone(change)
+        return true
+      }})
+    check(prior===edition&&!prior.signal.aborted,'current declaration through commit')
+    validate()
+    if(!staged)return
+    state=staged
+    edition=next
+    prior.abort()
+    writes++
+    if(loseReply){loseReply=false;throw Error('Synthetic lost declaration acknowledgement')}
+  }}
+  const buyer=bindBuyerUsage(client,master,issuer)
   const authority={...consent,salesId,itemId,locationId:plan.locationId,allSitesPool:true}
   // The receiver retains the edition it authorised independently. It does
   // not re-authorise an updated declaration based on the new read.
@@ -129,9 +150,26 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,l
   }
   const read=(approved,db=staff)=>supply(db,dealId,orderId,from,approved)
   const held=answer=>check(same(answer,{state:'held'}),'revoked or stale declaration withheld')
-  const share=(period,text)=>update({kind:'share',agreed:true,usage:{period,text}})
-  if(live)check(await readUsageStatement(scope,master,customer)===null,'optional use starts without a quantity')
-  share('day','10')
+  const share=(period,text)=>({kind:'share',agreed:true,usage:{period,text}})
+  const initial=await buyer.read()
+  check(initial.state==='read'&&initial.expected.revision===0&&initial.current===null&&
+    await readUsageStatement(scope,master,customer)===null,'optional use starts without a quantity')
+  const command=share('day','10')
+  if(live){
+    held(await buyer.change(initial.expected,{...command,agreed:false}))
+    const {readOrderStockByPurchase}=await import('../src/lib/finance/delivery-balance.ts')
+    const order=await readOrderStockByPurchase(staff,dealId,orderId,asOf)
+    check(writes===0&&state.current===null&&order.state==='read'&&order.ordered===100&&
+      order.direct.accepted===60&&order.stock.onHand===30,'existing purchase independent of optional declaration')
+  }
+  let saved=await buyer.change(initial.expected,command)
+  if(live){
+    check(saved.state==='recheck'&&writes===1,'lost acknowledgement after one save')
+    check((await buyer.change(initial.expected,command)).state==='recheck'&&writes===1,'no blind retry')
+    saved=await buyer.read()
+  }
+  check(saved.state==='read'&&saved.expected.revision===1&&saved.current?.period==='day'&&
+    same(saved.current,state.current)&&writes===1,'same saved edition on buyer lookup')
   const daily=approval(state.current)
   const before=consulted
   held(await read(daily,colleague))
@@ -153,13 +191,17 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,l
     return [p.stockoutOn,p.reorderBy,p.quantity]
   }
   const first=await confirmed(daily,1,10)
-  share('month','300')
+  const revised=await buyer.change(saved.expected,share('month','300'))
+  check(revised.state==='read'&&revised.expected.revision===2&&revised.current?.period==='month'&&
+    same(revised.current,state.current)&&writes===2,'revised declaration independently stored')
   held(await read(daily))
   const monthly=approval(state.current)
   check(first[0]&&same(first,await confirmed(monthly,30,300)),'one rate across two independently approved editions')
-  update({kind:'withdraw'})
+  const withdrawn=await buyer.change(revised.expected,{kind:'withdraw'})
   held(await read(monthly))
-  check(state.current===null,'no retained customer quantity after withdrawal')
+  check(withdrawn.state==='read'&&withdrawn.current===null&&withdrawn.expected.revision===3&&
+    state.current===null&&writes===3,'no retained customer quantity after withdrawal')
+  if(live)console.log('PASS HQ buyer usage / optional, existing PO unchanged. In-memory save, lost reply, one edition on lookup, revised then withdrawn.')
   console.log(live?'PASS HQ same-day declaration / 40 received, 10 posted, 30 available. 10/day = 300/month, prior close unknown. Review only.':
     'PASS HQ declared supply / signed-in buyer, shared 30 units, 10/day = 300/month, dispatch 10 kept separate. Withdrawn or stale held.')
 }
@@ -202,9 +244,9 @@ export function verifyPurchaseSupply({staff,colleague,client,foreign,ref,orderId
       const current=exerciseSources({ref,orderId,order,salesId,buyerId,from:yesterday,through:yesterday,
         cutoff:through,capacity:350,live:true})(version,link,counted,used)
       await checkDeclaration({scope,purchase:current.purchase,records:current.records,supply:readPurchaseSupply,
-        staff,colleague,live:true})
+        staff,colleague,client,live:true})
       check(current.reads()===0,'same-day declarations never read POS')
-      await checkDeclaration({scope,purchase,records,supply,staff,colleague})
+      await checkDeclaration({scope,purchase,records,supply,staff,colleague,client})
       held(await supply(colleague,dealId,orderId,from,records))
       held(await supply(foreign,dealId,orderId,from,records))
       held(await supply(staff,dealId,dealId,from,records))
