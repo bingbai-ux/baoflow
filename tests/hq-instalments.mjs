@@ -49,26 +49,60 @@ export async function verifyInstalments({staff,client,foreign,dealId,company,dat
   const terms={...order,actorId,contractId:'synthetic-schedule',reference:financing.reference,revision:1}
   const record={actorId,order,invoiceId,approvalId,issuerId,variantId,quoteId,selection:line.selection,
     openJpy:2787,balanceRevision:1,terms,conditionsVersion:'synthetic-1'}
-  const invalidated=new AbortController().signal
-  let lookups=0
+  // Contract, invoice assignment and the schedule are independent views.
+  // Only the existing finance login can report the outstanding balance.
+  const match=input=>input.actorId===actorId&&input.clientId===company&&input.dealId===dealId&&input.invoiceId===invoiceId
+  const binding={invoiceId,approvalId,issuerId,variantId,quoteId,balanceRevision:1,terms:structuredClone(terms),
+    conditionsVersion:record.conditionsVersion}
+  const lender={source:'synthetic',lenderId:'demo-finance',key:binding,status:'approved',
+    validFrom:new Date(nowMs-60000).toISOString(),validUntil:expiresAt}
+  const schedule={source:'synthetic',lenderId:lender.lenderId,key:structuredClone(binding),payer:'customer',
+    offer:{status:'confirmed',selections:structuredClone(financing.selections),currency:'JPY',expiresAt,
+      principalJpy:2787,customerFeeJpy:60,count:3,totalJpy:2847,
+      payments:financing.dueDates.map(dueOn=>({dueOn,amountJpy:949}))}}
+  let appointment=new AbortController(),agreement=new AbortController(),release=new AbortController()
+  let lookups=0,requests=0
   const records={
-    link:async(owner,id)=>owner.actorId===actorId&&owner.clientId===company&&id===dealId?{record,invalidated}:null,
+    link:async(owner,id)=>owner.actorId===actorId&&owner.clientId===company&&id===dealId?
+      {record,invalidated:appointment.signal}:null,
     current:async()=>({scope,assignment,active:true,terms,agreementUntil:expiresAt,cart,choices:[{...shop,financing}]}),
     balance:async()=>{lookups++;return current()},
-    offer:async()=>({source:'synthetic',terms,status:'confirmed',selections:financing.selections,
-      currency:'JPY',expiresAt,principalJpy:2787,customerFeeJpy:60,count:3,totalJpy:2847,
-      payments:financing.dueDates.map(dueOn=>({dueOn,amountJpy:949}))}),
+    contract:async lookup=>{
+      requests++
+      return match(lookup)?{record:lender,invalidated:agreement.signal}:null
+    },
+    buyerTerms:async lookup=>{
+      requests++
+      return match(lookup)?{record:schedule,invalidated:release.signal}:null
+    },
     nowMs:()=>Date.now(),
   }
-  check((await readCustomerInstalments(foreign,dealId,records)).state==='held'&&!lookups,'other company')
-  const view=await readCustomerInstalments(client,dealId,records)
-  check(view.state==='read'&&view.orderUpfrontJpy===1394&&view.principalJpy===2787&&
+  check((await readCustomerInstalments(foreign,dealId,records)).state==='held'&&!lookups&&!requests,'other company')
+  const inspect=tag=>readCustomerInstalments(client,dealId,records,tag)
+  const view=await inspect()
+  check(view.state==='read'&&view.source==='synthetic'&&view.orderUpfrontJpy===1394&&view.principalJpy===2787&&
     view.totalJpy===2847&&view.customerFeeJpy===60&&view.payments.length===3&&!view.canPay,'separate terms')
-  financing.dueDates[2]=date(91)
-  check((await readCustomerInstalments(client,dealId,records,view.tag)).state==='changed','same total new date')
+
+  agreement.abort()
+  appointment.abort()
+  appointment=new AbortController()
+  agreement=new AbortController()
+  binding.terms.revision=2
+  terms.revision=2
+  record.conditionsVersion=binding.conditionsVersion='synthetic-2'
+  check((await inspect(view.tag)).state==='changed'&&(await inspect()).state==='held','payer still on old contract')
+  release.abort()
+  release=new AbortController()
+  schedule.key=structuredClone(binding)
+  schedule.offer.payments[2].dueOn=financing.dueDates[2]=date(91)
+  check((await inspect(view.tag)).state==='changed','same total new date')
+  const currentView=await inspect()
+  check(currentView.state==='read'&&currentView.tag!==view.tag&&currentView.conditionsVersion==='synthetic-2'&&
+    currentView.payments[2].dueOn===date(91)&&currentView.totalJpy===view.totalJpy&&!currentView.canPay&&
+    (await inspect(currentView.tag)).state==='read','fresh assigned edition')
   return async stage=>{
-    check((await current()).state==='held'&&
-      (await readCustomerInstalments(client,dealId,records)).state==='held',stage)
-    if(stage==='partial')console.log('PASS HQ instalments / independent assigned balance tied to original invoice; synthetic terms only. Changed dates, other company, pending and partial payment held.')
+    const before=requests
+    check((await current()).state==='held'&&(await inspect()).state==='held'&&before===requests,stage)
+    if(stage==='partial')console.log('PASS HQ instalments / separate synthetic contract and buyer schedule. Same total, revised last due date. Foreign login, stale payer, pending and partial payment held.')
   }
 }
