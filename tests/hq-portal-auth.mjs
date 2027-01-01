@@ -12,7 +12,8 @@ import {bindIssuedCustomerReorder,readCustomerReorderReceipt} from '../src/lib/c
 import {confirmedReorderLine} from '../src/lib/commerce/confirmed-line.ts'
 import {readCustomerReceipts,readCaseFunding} from '../src/lib/finance/customer-receipts.ts'
 import {readFactoryReceipts} from '../src/lib/finance/factory-receipts.ts'
-import {readDeliveredSource} from '../src/lib/commerce/delivered-source.ts'
+import {bindPortalReorder} from '../src/lib/commerce/portal-reorder.ts'
+import {beginDelivery,readDeliveredSource} from '../src/lib/commerce/delivered-source.ts'
 import {readCustomerProof,openCustomerProofSelection} from '../src/lib/product/customer-proof.ts'
 import {createCaseInbox} from '../src/lib/growth/case-inbox.ts'
 import {readSalesIntake} from '../src/lib/growth/intake.ts'
@@ -65,22 +66,29 @@ async function originals({staff,company,dealId,agreementId,offerId,orderId,quote
 
 // Keep the accepted line independent of the line reselected by the store.
 // No time, price, artwork approval or scope comes from the browser.
-function projection({d,a,o,q,f,v,proof},buyer){
+function projection({d,a,o,q,f,v,proof},buyer,authority){
   const nowMs=Date.now(),clientId=d.client_id
+  if(authority){
+    verify(same(authority,{dealId:d.id,company:clientId,variant:v.id,revision:v.spec_revision,
+      proofId:proofState(proof).latest.id,quoteId:q.id,pack:f.id,product:v.product_id,terms:o.id}) &&
+      proofState(proof).complete && o.status==='approved' && q.status==='approved' &&
+      v.specification.fields.packing===f.snapshot.pcs_per_carton+'個箱入り','assigned fixture evidence')
+  }
   const ref={clientId,dealId:d.id,agreementId:a.id,seq:a.seq,offerId:o.id,round:o.round}
-  const {order,tier,offeredUntil,agreementUntil}=confirmedReorderLine(buyer,ref,'synthetic',
+  const {order,tier,offeredUntil,agreementUntil}=confirmedReorderLine(buyer,ref,authority?'record':'synthetic',
     {deal:d,agreement:a,offer:o,quote:q,variant:v,purchase:f})
   const {total_jpy,tax_rate}=order.invoice
   verify(tier.quantity===100 && total_jpy===2787 && Date.parse(offeredUntil)>nowMs &&
     Date.parse(agreementUntil)>nowMs,'signed total and dates')
   const key={sku:'DEMO-CUP-350-20',specRevision:v.spec_revision}
   const product={...paperCup,...key,catalogId:v.product_id,specification:v.specification,
-    basis:{kind:'synthetic',reference:'HQ / 20 per carton'}}
+    basis:authority?{kind:'approved',reference:a.id}:{kind:'synthetic',reference:'HQ / 20 per carton'}}
   const packing={...carton,...key,packingRevision:f.id,unitsPerCarton:f.snapshot.pcs_per_carton,
-    outerMm:{length:300,width:300,height:300},grossGrams:10000,basis:{kind:'synthetic',reference:'HQ / carton 20'}}
+    outerMm:{length:300,width:300,height:300},grossGrams:10000,
+    basis:authority?{kind:'approved',reference:f.id}:{kind:'synthetic',reference:'HQ / carton 20'}}
   const factory={factoryId:f.factory_id,packing}
   const price={...priceBook,...key,clientId,packingRevision:packing.packingRevision,priceRevision:q.price_revision,
-    tiers:[tier],expiresAt:offeredUntil,basis:{kind:'synthetic',reference:'HQ / approved offer'}}
+    tiers:[tier],expiresAt:offeredUntil,basis:authority?{kind:'approved',reference:o.id}:{kind:'synthetic',reference:'HQ / approved offer'}}
   const design={...sampleShop.design,...key,clientId,id:proofState(proof).latest.id,revision:v.specification.drawing.version}
   const shop={...sampleShop,scope:buyer,offer:{product,packing,price},design,nowMs,financing:null,plans:[],
     deliveryPriceRevision:q.price_revision,invoiceTaxPercent:tax_rate}
@@ -245,6 +253,113 @@ async function checkDeliveries({staff,foreign,asOf},ref){
   console.log('PASS HQ deliveries / 100 units inspected, 3 plans, 1 defect resolved. Warehouse unknown. Other firm and superseded revision held.')
 }
 
+// One locked exercise record represents the inspection owner's side of the
+// contract. It is created from a separate authenticated reading, never from
+// a displayed amount. The #9 records are reread, not locked by this PGlite.
+async function verifyPortalRecord(ctx,buyer,session,first,after){
+  const {company,dealId,orderId,loginAgain,foreign}=ctx
+  verify(!ctx.original && ctx.business && buyer.clientId===company,'record example only')
+  const delivery=await beginDelivery(session,dealId)
+  await delivery.confirm(()=>session)
+  verify(delivery.orderId===orderId && same(delivery.owner,buyer) && delivery.receivedCount===3,
+    'three actual fixture inspections')
+  const view={owner:buyer,sourceId:dealId,orderId,stamp:delivery.stamp}
+  const authority={dealId,company,variant:first.v.id,revision:first.v.spec_revision,proofId:ctx.proofId,
+    quoteId:first.q.id,pack:orderId,product:first.v.product_id,terms:first.o.id}
+  const issue=projection(first,buyer,authority)
+  let db=new PGlite()
+  after(()=>db.close())
+  await prepareCase(db,buyer)
+  await db.exec('create table exercise_inspection(id uuid primary key, observed jsonb not null, authority jsonb not null, active boolean not null)')
+  await db.query('insert into exercise_inspection values ($1,$2,$3,true)',[dealId,view,authority])
+  const saved=async()=>(await db.query('select draft,issued from exercise_review')).rows
+  const original=async()=>verify(same(await originals(ctx),first),'original order and approvals unchanged')
+  let rollBack=true,attempts=0
+  const adapter={async transact(owner,id,run){
+    verify(same(owner,buyer)&&id===dealId,'owner of single delivery')
+    const rows=await originals(ctx)
+    const {d,a,o,q,v,f}=rows
+    const outcome=await db.transaction(async sql=>{
+      const current=async()=>{
+        const {rows}=await sql.query('select observed,authority from exercise_inspection where id=$1 and active for update',[id])
+        return rows.length===1?rows[0]:null
+      }
+      const claim=await current()
+      if(!claim||!same(claim.authority,authority))throw Error('Unavailable inspection')
+      const {signed,shop,basis}=projection(rows,owner,claim.authority)
+      // The inspection, target, draft and issuer all run on this connection.
+      const join=caseTransaction({transaction:operation=>operation(sql)},
+        {scope:owner,catalog:()=>[shop],factoryNow:()=>Date.now(),issueWithDraft:true})
+      return join(async tx=>{
+        const result=await run({...tx,source:'record',records:{deal:d,agreement:a,offer:o,quote:q,variant:v,purchase:f},
+          lockDelivery:async()=>(await current())?.observed??null,
+          basis:async(scope,key)=>same(scope,buyer)&&key===dealId?basis:null,
+          agreedLine:async(scope,ref)=>same(scope,buyer)&&same(ref,signed.ref)?signed:null,
+          offer:async(scope,key)=>same(scope,buyer)&&key.sku===shop.offer.product.sku&&
+            key.specRevision===shop.offer.product.specRevision?shop.offer:null,
+          async readIssued(scope,key){
+            if(!same(scope,owner)||key!==id)return null
+            const {rows}=await sql.query('select request_id,issued from exercise_review for update')
+            if(rows.some(r=>!r.issued||r.request_id!==r.issued.requestId||r.issued.actorId!==owner.actorId||
+              r.issued.clientId!==owner.clientId||r.issued.sourceId!==id))return null
+            return {count:rows.length,rows:rows.map(r=>r.issued)}
+          },
+          async save(draft,issued){
+            verify(draft.dealId===caseId&&draft.actorId===owner.actorId&&issued.requestId===draft.requestId&&
+              issued.sourceId===dealId&&issued.status==='accepted','draft and issue bound')
+            attempts++
+            await tx.save(draft,issued)
+            if(rollBack)await sql.query('update exercise_inspection set active=false where id=$1',[id])
+          },
+          async cancelIssued(expected){
+            const {rows}=await sql.query('update exercise_review set issued=$1 where request_id=$2 and issued=$3 returning request_id',
+              [{...expected,status:'cancelled'},expected.requestId,expected])
+            return rows.length===1
+          },
+        })
+        await original()
+        return result
+      })
+    })
+    return outcome
+  }}
+  const open=(db,actor=buyer.actorId)=>bindPortalReorder(db,dealId,actor,adapter)
+  const history=await open(session).history()
+  verify(history.state==='read' && history.quantity===100 && history.previousTotalJpy===2787 && !history.canReorder,
+    'single order history and prior price')
+  verify((await bindPortalReorder(session,dealId,buyer.actorId).prepare()).state==='held',
+    'unconfigured normal page remains read only')
+  const checked=await open(session).prepare()
+  verify(checked.state==='ready' && checked.quantity===100 && checked.totalJpy===2787,'fresh price and signed line')
+  const input={quantity:checked.quantity,version:checked.version}
+  const refused=await open(session).accept(input)
+  verify(attempts===1 && refused.state!=='review' && !(await saved()).length,
+    'revoked inspection inside save rolls back both records')
+  rollBack=false
+  const latest=await open(session).prepare()
+  verify(latest.state==='ready' && latest.version===checked.version,'unchanged after rollback')
+  const accepted=await open(session).accept(input)
+  const rows=await saved()
+  verify(accepted.state==='review' && attempts===2 && rows.length===1 && rows[0].issued.requestId===accepted.requestId &&
+    same(rows[0].draft.lines,[issue.signed.line]),'single accepted check and one draft')
+  verify(!(await session.auth.signOut({scope:'local'})).error,'first sign out')
+  const image=await db.dumpDataDir('none')
+  await db.close()
+  db=new PGlite({loadDataDir:image})
+  verify((await open(foreign).receipt()).state==='held','different login')
+  const mine=await loginAgain()
+  verify(same(await open(mine).receipt(),accepted) && (await open(mine).accept(input)).state==='held' &&
+    attempts===2 && same(rows,await saved()),'fresh login by case only and no resend')
+  const cancelled=await open(mine).cancel(accepted.requestId)
+  const kept=await saved()
+  verify(cancelled.state==='cancelled' && (await open(mine).receipt()).state==='held' &&
+    (await open(mine).prepare()).state==='held' && attempts===2 &&
+    same(kept,[{draft:rows[0].draft,issued:{...rows[0].issued,status:'cancelled'}}]),'cancelled receipt kept with unchanged draft')
+  await original()
+  verify(!(await mine.auth.signOut({scope:'local'})).error,'second sign out')
+  console.log('PASS HQ portal record / authenticated history, interrupted pair rolled back, 100 units 2787 JPY, stored once, reopened by case, cancelled once. Isolated inspection projection only.')
+}
+
 async function runJourney(ctx,after){
   const {company,dealId,foreign,loginAgain,showPortal}=ctx
   let active=await loginAgain()
@@ -261,6 +376,7 @@ async function runJourney(ctx,after){
   const initial=projection(first,buyer)
   await checkPayments(ctx,initial.signed.ref)
   await checkDeliveries(ctx,initial.signed.ref)
+  if(ctx.business)return verifyPortalRecord(ctx,buyer,active,first,after)
   let db=new PGlite()
   after(()=>db.close())
   await prepareCase(db,buyer)
@@ -561,7 +677,7 @@ async function runJourney(ctx,after){
 }
 
 export async function verifyReorder(ctx){
-  verify(typeof ctx.original==='boolean' && process.env.BAO_TEST_STACK==='isolated' && process.env.BAO_TEST_BUILT==='1' &&
+  verify(typeof ctx.original==='boolean' && (!ctx.business||ctx.business===true&&!ctx.original) && process.env.BAO_TEST_STACK==='isolated' && process.env.BAO_TEST_BUILT==='1' &&
     process.env.BAO_TEST_REVIEW==='fixture' && /^bao-check-[a-f0-9]{12}$/.test(process.env.BAO_TEST_PROJECT) &&
     checkedTarget(process.env).url==='http://127.0.0.1:56081' &&
     process.env.NEXT_PUBLIC_APP_URL==='http://127.0.0.1:3200','dedicated local environment')

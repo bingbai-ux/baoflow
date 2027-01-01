@@ -10,15 +10,23 @@ import {join} from 'node:path'
 const root=realpathSync(process.cwd())
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8'}).trim()
 const base='tests/local/phase1-paper-cup.spec.ts',file='tests/local/hq-reorder-auth.spec.ts'
+const screens=[
+  ['src/components/portal/client-portal.tsx','32b0be1ab26a49c6c8f6e8fc23dc894484afe1f8'],
+  ['src/app/(main)/deals/[id]/page.tsx','239211d86c88036ef43351a4efc5034706a2d895'],
+  ['src/app/(main)/deals/[id]/production/page.tsx','38672732de30e48d1db9ebdbed85a3189eb60a93'],
+  ['src/app/(main)/deals/[id]/settlement/page.tsx','057c5bef236fa6dd9b0dcc9ecc0e3a108e274988'],
+]
+const business=process.argv.length===3 && process.argv[2]==='--business'
 const original=process.argv.length===3 && process.argv[2]==='--original-packing'
 const portal=original?'a59593781ace199103e81bb82f8c62c70d2517be':'0e8d89b4774d8d8a2e3b01987e05e5119709bd78'
-if((!original && process.argv.length!==2) || process.env.BAO_TEST_STACK!=='isolated' ||
+if((!original && !business && process.argv.length!==2) || process.env.BAO_TEST_STACK!=='isolated' ||
   !root.startsWith(join(realpathSync(tmpdir()),'bao-hq-review-')) ||
   realpathSync('tests/local')!==join(root,'tests/local') || git('rev-parse','--show-toplevel')!==root ||
   git('hash-object',base)!=='ddffc34debbd5aac314987a2c67bbdb4d92dfd2b' ||
-  git('hash-object','src/components/portal/client-portal.tsx')!==portal ||
+  (business?screens.some(([path,hash])=>git('hash-object',path)!==hash):
+    git('hash-object','src/components/portal/client-portal.tsx')!==portal) ||
   git('log','-1','--format=%s')!=='Ephemeral offline BAO review only' || git('diff','--name-only','HEAD') ||
-  [file,'.next','.env','.env.local','.env.production','.env.test'].some(f=>existsSync(f)))
+  [file,'.next',...(business?['history-line.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
   throw Error('Use the pinned isolated workspace for the original carton, or the reorder candidate for matching cartons')
 
 let contents=readFileSync(base,'utf8')
@@ -166,6 +174,14 @@ replaceOnce("  await image('cup-received')",`  await image('cup-received')
       if(response?.status()!==200||new URL(review.url()).pathname!=='/portal')throw Error('Customer route unavailable')
       await expect(review.getByRole('list',{name:'案件の進捗'})).toContainText('コーヒースタンド 紙カップ')
       await expect(review.getByRole('button',{name:'もう一度注文する'})).toHaveCount(0)
+      if(${business}){
+        await review.setViewportSize({width:390,height:820})
+        const one=review.locator('details').filter({has:review.getByText('前回の注文内容を確認',{exact:true})})
+        await one.locator('summary').click()
+        await expect(one).toContainText('100個　商品計（税込） 2,787円')
+        await expect(one).toContainText('前回の金額です')
+        await one.screenshot({path:${JSON.stringify(join(root,'history-line.png'))}})
+      }
     }finally{await authContext.close()}
   }
   const {tsImport}=await import('tsx/esm/api')
@@ -173,7 +189,7 @@ replaceOnce("  await image('cup-received')",`  await image('cup-received')
   const workdir=process.cwd()
   try{
     process.chdir(resolve(testInfo.file,'../../..'))
-    await verifyReorder({staff,company,dealId,leadId,contactId,foreign,loginAgain,showPortal,proofId:finalProof.id,original:${original},
+    await verifyReorder({staff,company,dealId,leadId,contactId,foreign,loginAgain,showPortal,proofId:finalProof.id,original:${original},business:${business},
       asOf:date(),factoryDate:days.start,
       agreementId:contract.id,offerId:offer.id,orderId,quoteId:quote.id})
   }finally{process.chdir(workdir)}`)
