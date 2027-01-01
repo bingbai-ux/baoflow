@@ -5,6 +5,7 @@ import { stableStamp, type Shop } from './checkout'
 import { bindCustomerCheckout, type CheckoutCase, type CheckoutSession, type CustomerCheckoutReader } from './customer-checkout'
 import { assigned } from './draft'
 import { validDeadline } from './period'
+import type { BuyerDemandSources } from './purchase-comparison'
 
 // The portal does not publish a buyer assignment, a purchase-purpose design
 // review, an assigned destination or delivery rates. Read them from the
@@ -93,8 +94,11 @@ export function portalReader(source:PortalCheckoutSources,now:()=>number=Date.no
   }
 }
 
-/** Bind to a server session only. Never expose an issuer, acceptance or payment operation. */
-export function bindPortalCheckout(db:CheckoutSession,dealId:string,source?:PortalCheckoutSources|null){
-  const {inspect,prepare}=bindCustomerCheckout(()=>db,dealId,source?portalReader(source):null)
-  return {inspect,prepare}
+// This quote can read a declaration only. The stock action owns changes.
+// Keep the live issuer reference without forwarding other demand sources.
+export function bindPortalCheckout(db:CheckoutSession,dealId:string,source?:PortalCheckoutSources|null,
+  demand?:Pick<BuyerDemandSources,'declarations'>){
+  const {inspect,prepare,compare,statement}=bindCustomerCheckout(()=>db,dealId,source?portalReader(source):null,
+    null,{get declarations(){return demand?.declarations}})
+  return {inspect,prepare,compare,...(statement?{readStatement:(item:number)=>statement(item,{kind:'read'})}:{})}
 }

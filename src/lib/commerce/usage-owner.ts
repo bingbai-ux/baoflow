@@ -174,7 +174,9 @@ function usageAccess(access:Access,master:Master|null,issuer:UsageIssuer|null){
           const row=inspectUsageDeclaration({...context,nowMs:now},current.record)
           check(stableStamp([row])===stableStamp([next]))
           retained=AbortSignal.any([signal,consent,edition])
-          if(!change&&row.current)access.retain?.(retained,now,permission.untilMs)
+          // An empty or withdrawn edition can change during the final
+          // purchase review too. Retain its grant and edition while reading.
+          if(!change)access.retain?.(retained,now,permission.untilMs)
           return row
         }
       },()=>{

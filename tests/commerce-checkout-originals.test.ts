@@ -9,6 +9,7 @@ import { createCheckoutPublications, type InitialCheckoutSources, type InitialCu
 import { createCheckoutCustody, type InitialConfirmation, type InitialIssuer, type InitialIssuerRecord } from '../src/lib/commerce/checkout-custody'
 import type { InitialReceiptRecovery, InitialReceiptTicket } from '../src/lib/commerce/checkout-recovery'
 import type { CheckoutSession } from '../src/lib/commerce/customer-checkout'
+import { bindPortalCheckout } from '../src/lib/commerce/portal-checkout'
 import { changeUsageDeclaration } from '../src/lib/commerce/usage'
 import { bindUsagePublication, type UsageIssuer } from '../src/lib/commerce/usage-owner'
 import { sampleShop } from './fixtures/commerce'
@@ -156,7 +157,7 @@ test('購入審査された数量だけを全拠点の原入力で比較し、�
   assert.notEqual((await port.compare({...input,usage:null})).state,'comparison')
 })
 
-test('本人が選んだ保存版だけで保管を比較し、旧版・撤回・担当や原本の変更時は金額を返さない',async()=>{
+test('本人が選んだ保存版だけで保管を比較し、旧版・撤回・担当や原本の変更時は金額を返さない',async t=>{
   const {rows,db,host,state}=storageExample()
   const master=structuredClone(rows.catalog[0])
   const permission={...sampleUsageContext().permission,untilMs:state.now+1000}
@@ -208,6 +209,39 @@ test('本人が選んだ保存版だけで保管を比較し、旧版・撤回�
   assert.deepEqual(result,manual)
   assert.equal(reads,2)
   assert.doesNotMatch(JSON.stringify(result),/savedVersion|version|1\.000000|consentId|evidenceId|actorId/)
+  await t.test('本人の見積で申告を読み、選択した版だけ比較。申告変更と購入受付は公開しない',async t=>{
+    t.mock.timers.enable({apis:['Date'],now:state.now})
+    const purchase=rows.purchase[0],offer=purchase.review?.offers[0]
+    assert.ok(offer)
+    let available=true
+    const source={purchase:async()=>available?purchase:{...purchase,review:null},offer:async()=>offer}
+    const portal=bindPortalCheckout(db,dealId,source,demand)
+    assert.deepEqual(Object.keys(portal).sort(),['compare','inspect','prepare','readStatement'])
+    assert.ok(portal.readStatement)
+    assert.deepEqual(await portal.readStatement(0),{state:'held'})
+    const approval=await portal.inspect()
+    assert.ok(approval.state==='approved'&&!approval.canAccept)
+    const noUsage=await portal.compare({...input,usage:null})
+    assert.ok(noUsage.state==='comparison'&&noUsage.demand.required===null)
+    assert.equal(reads,2)
+    assert.deepEqual(await portal.readStatement(0),prior)
+    assert.deepEqual(await portal.compare(choice),manual)
+    after=()=>{available=false}
+    assert.deepEqual(await portal.readStatement(0),{state:'held'})
+    available=true
+    assert.equal((await portal.compare(choice)).state,'blocked')
+    available=true
+    after=()=>{demand.declarations=other.declarations}
+    assert.equal((await portal.compare(choice)).state,'blocked')
+    assert.deepEqual(await portal.compare({...input,usage:null}),noUsage)
+    assert.equal(stages,0)
+    after=()=>{}
+    demand.declarations=originalIssuer.declarations
+    const plain=bindPortalCheckout(db,dealId,source)
+    assert.equal(plain.readStatement,undefined)
+    assert.equal((await plain.inspect()).state,'approved')
+    assert.deepEqual(await plain.compare({...input,usage:null}),noUsage)
+  })
   const held=async(request=choice)=>{
     const blocked=await again.compare(request)
     assert.ok(blocked.state==='blocked'||blocked.state==='quote')
