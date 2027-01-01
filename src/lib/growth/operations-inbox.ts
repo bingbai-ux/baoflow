@@ -35,8 +35,16 @@ async function read(session:Session,dealId:string){
   const details=!result.error&&readHandoffDetails(result.data,'staff')
   if(!details||details.readonly||details.summary.criteriaClient!==current.client_id||
     !details.unresolvedParties||details.summary.signals?.length!==details.summary.signalCount||
-    !details.summary.signals||details.summary.openCount!==details.tasks.length+Number(!!details.summary.proposedOn))
+    details.summary.openCount!==details.tasks.length+Number(!!details.summary.proposedOn))
     throw Error('担当範囲・便・作業件数を照合してください')
+  // shipping_work deliberately omits both fields before an order with an
+  // issued specification exists. Confirm that fact under this same login.
+  if(!details.summary.signals){
+    const orders=await db.from('factory_purchase_orders').select('id',{count:'exact',head:true})
+      .eq('deal_id',dealId).eq('status','ordered').not('snapshot->>spec_revision','is',null)
+    if(orders.error||orders.count!==0||'signalCount' in details.summary||'shippingUpdatedAt' in details.summary)
+      throw Error('発注と配送記録を照合してください')
+  }
   // This projection checks all active notices and chat, including older
   // unresolved results outside the last 20 notices in handoff_details.
   const page=await readPages<{id:string;item:unknown}>((from,to)=>db.rpc('phase1_followup_review',{}, {count:'exact'})
