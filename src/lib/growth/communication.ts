@@ -42,7 +42,7 @@ type Evidence=Readonly<{
   key:Key;version:number;invalidated:AbortSignal;permission:'allowed'|'stopped'|'unknown'
   approved:Audience;recorded:Audience
   linkId:string|null;attempt:Attempt|null;manual:Message|null
-  arrival:Delivery|null;reply:Reply|null
+  arrival:Delivery|null;reply:Reply|null;replyRevision?:number
 }>
 
 // Bind salesResult to the existing workflow.inbox under this same login.
@@ -69,31 +69,72 @@ function instant(value:string){
 // Server-side sources only. Supply the result as AssignedSales.communication.
 // Omit the issuer while unavailable: the independently attributed receipt
 // can still be read, without producing a delivery assertion or a retry.
+type Outbound=Omit<Evidence,'arrival'|'reply'|'replyRevision'>
+// A separately maintained match, not a search for the latest inbound post.
+// The match owner retains both editions and invalidates on withdrawal or
+// reassignment. The inbound communication and mail are reread in history().
+type Incoming=Readonly<{
+  key:Key;attributionVersion:number;revision:number;invalidated:AbortSignal;reply:Reply
+}>
 export type CommunicationSources=Readonly<{
-  attribution(key:Key):Promise<Omit<Evidence,'arrival'>|null>
+  attribution(key:Key):Promise<(Outbound & {reply?:Reply|null})|null>
   delivery?(key:Key,attempt:Attempt):Promise<(Delivery & {invalidated:AbortSignal})|null>
+  incoming?(key:Key):Promise<Incoming|null>
 }>
 export function bindCommunicationRecords(source:CommunicationSources):CommunicationReader['original']{
-  const {attribution,delivery}=source
+  const {attribution,delivery,incoming}=source
+  const separate='incoming' in source
+  const bound=()=>check(typeof window==='undefined'&&source.attribution===attribution&&
+    source.delivery===delivery&&source.incoming===incoming&&('incoming' in source)===separate&&
+    (!separate||typeof incoming==='function'))
   return async key=>{
-    check(typeof window==='undefined'&&source.attribution===attribution)
+    bound()
     const record=await attribution.call(source,structuredClone(key))
     if(!record||!same(record.key,key)||record.permission!=='allowed')return null
-    const {invalidated,attempt,approved,recorded}=record
-    requireActive(invalidated)
-    check(same(approved,recorded)&&source.attribution===attribution&&source.delivery===delivery)
-    if(!delivery||!attempt?.communication_id)return {...record,arrival:null}
-    check(canonicalId(attempt.id)&&canonicalId(attempt.communication_id)&&
-      Number.isSafeInteger(attempt.revision)&&attempt.revision>0)
+    const {invalidated,attempt,approved,recorded,linkId}=record
     const stamp=stableRecord(record)
-    const fact=await delivery.call(source,structuredClone(key),structuredClone(attempt))
-    requireActive(invalidated)
-    check(source.attribution===attribution&&source.delivery===delivery&&record.invalidated===invalidated&&
-      stamp===stableRecord(record))
-    if(!fact)return {...record,arrival:null}
-    requireActive(fact.invalidated)
-    return {...record,arrival:{request:fact.request,result:fact.result},
-      invalidated:AbortSignal.any([invalidated,fact.invalidated])}
+    const pins=[invalidated]
+    const active=()=>{
+      bound()
+      requireActive(...pins)
+      check(record.invalidated===invalidated&&stamp===stableRecord(record))
+    }
+    active()
+    // A separate reader must never fall back to an inline reply. Existing
+    // single-owner sources still supply an explicit reply or null.
+    check((separate?record.reply==null:record.reply!==undefined)&&same(approved,recorded)&&
+      Number.isSafeInteger(record.version)&&record.version>0&&canonicalId(approved.recipientId)&&
+      (approved.party==='client'?approved.recipientId===key.target.lead.contactId:
+        approved.party==='factory'&&canonicalId(approved.orderId)))
+    if(attempt?.communication_id)check(canonicalId(attempt.id)&&canonicalId(attempt.communication_id)&&
+      Number.isSafeInteger(attempt.revision)&&attempt.revision>0)
+    if(linkId!==null)check(approved.party==='factory'&&canonicalId(linkId))
+    let arrival:Delivery|null=null
+    if(delivery&&attempt?.communication_id){
+      const fact=await delivery.call(source,structuredClone(key),structuredClone(attempt))
+      if(fact){
+        pins.push(fact.invalidated)
+        arrival={request:fact.request,result:fact.result}
+      }
+      active()
+    }
+    let reply=record.reply??null,replyRevision:number|undefined
+    if(incoming&&(attempt?.communication_id||linkId!==null)){
+      // Do not supply the expected receipt, link or inbound ID to the reader.
+      const match=await incoming.call(source,structuredClone(key))
+      if(match){
+        pins.push(match.invalidated)
+        check(same(match.key,key)&&match.attributionVersion===record.version&&
+          Number.isSafeInteger(match.revision)&&match.revision>0&&match.reply?.matchedBy===key.actorId)
+        reply=match.reply
+        check(reply.channel==='email'?attempt?.communication_id&&reply.receipt_id===attempt.id:
+          reply.channel==='link'&&linkId!==null&&reply.linkId===linkId)
+        replyRevision=match.revision
+      }
+      active()
+    }
+    return {...record,arrival,reply,...(replyRevision===undefined?{}:{replyRevision}),
+      invalidated:pins.length===1?invalidated:AbortSignal.any(pins)}
   }
 }
 function reference(value:string){
@@ -249,10 +290,8 @@ export function createCommunicationInbox(reader:CommunicationReader|null=null,id
           check(active())
           // A retained read can run after a change of owner or consent.
           // Reopen the exact assignment before accessing the private source.
-          if(pins.length>1){
-            await login()
-            check(same(start,await scope(source,actor,dealId))&&active())
-          }
+          await login()
+          check(same(start,await scope(source,actor,dealId))&&active())
           const latest=await source.original(structuredClone(start.key))
           check(latest&&stableRecord(latest)===version)
           const signal=latest.invalidated

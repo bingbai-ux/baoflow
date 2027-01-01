@@ -95,14 +95,22 @@ async function adoptedCase(){
   const fromMs=at,untilMs=at+1000
   const permission={subject:structuredClone(subject),id:id(916),revision:2,use:'advertising',
     decision:'allowed',revoked:false,fromMs,untilMs,invalidated:new AbortController().signal} as const
+  const appointment={subject:structuredClone(subject),id:id(926),revision:4,use:'advertising',action:'approve',
+    actorId:director.actorId,decision:'allowed',revoked:false,fromMs,untilMs,invalidated:new AbortController().signal} as const
+  const approvedBy={actorId:director.actorId,appointmentId:id(926),appointmentRevision:4}
   const approval={subject,id:id(917),revision:3,use:'advertising',decision:'approved',approvedAt:at,revoked:false,
-    permissionId:permission.id,permissionRevision:permission.revision,fromMs,untilMs,invalidated:new AbortController().signal} as const
+    approvedBy,permissionId:permission.id,permissionRevision:permission.revision,fromMs,untilMs,invalidated:new AbortController().signal} as const
   let reads=0
   const reader:CreativeApprovalReader={
     async approval(user,deal,campaign){
       assert.deepEqual([user,deal,campaign],[director,dealId,campaignId])
       reads++
       return approval
+    },
+    async appointment(user,deal,campaign){
+      assert.deepEqual([user,deal,campaign],[director,dealId,campaignId])
+      reads++
+      return appointment
     },
     async permission(user,deal,campaign){
       assert.deepEqual([user,deal,campaign],[director,dealId,campaignId])
@@ -111,7 +119,7 @@ async function adoptedCase(){
     },
   }
   actor=director
-  return {dealId,desk,approval,permission,reader,at,untilMs,live,stats:()=>({reads,reportReads}),
+  return {dealId,desk,approval,permission,appointment,reader,at,untilMs,live,stats:()=>({reads,reportReads}),
     identify:(user:StaffScope)=>{actor=user},clock:(time:number)=>{now=time},
     read:(source=reader)=>desk(source).publication(dealId),snapshot:()=>structuredClone({link,version,row:saved.row})}
 }
@@ -130,8 +138,40 @@ test('G05/K05 社内採用と広告掲載の照会を分離。本人の一致だ
   assert.deepEqual(x.stats(),{reads:0,reportReads:1})
   assert.deepEqual(await x.read(),{...limits,state:'matched',medium:'web',purpose:'CREATE',adoptedRevision:2,
     fromMs:x.at,untilMs:x.untilMs})
-  assert.deepEqual(x.stats(),{reads:2,reportReads:1})
+  assert.deepEqual(x.stats(),{reads:4,reportReads:1})
   assert.deepEqual(x.snapshot(),before)
+})
+
+test('掲載承認の決定者と任命を発行元で再読。署名時の対象外、停止、再任、読取中の失効も保留',async()=>{
+  const {reader,approval,appointment,permission,read,at,clock}=await adoptedCase()
+  const {approvedBy}=approval
+  assert.deepEqual(await read({...reader,approval:async()=>({...approval,approvedBy:undefined})}),missing)
+  assert.deepEqual(await read({...reader,appointment:undefined}),missing)
+  assert.deepEqual(await read({...reader,appointment:async()=>null}),missing)
+  for(const change of [{decision:'unknown' as const},{revoked:null}])
+    assert.deepEqual(await read({...reader,appointment:async()=>({...appointment,...change})}),missing)
+  for(const change of [{actorId:reviewer.actorId},{appointmentId:id(927)},{appointmentRevision:3}]){
+    const signed={...approval,approvedBy:{...approvedBy,...change}}
+    assert.deepEqual(await read({...reader,approval:async()=>signed}),hold)
+  }
+  clock(at+4)
+  for(const change of [{id:id(928)},{revision:5},{actorId:sales.actorId},{fromMs:at+1},{untilMs:at+4},
+    {revoked:true},{decision:'stopped' as const},...[
+      {dealId:id(929)},{clientId:id(930)},{medium:'other'},{adoptedSeal:'previous'},{specRevision:id(931)},
+    ].map(fields=>({subject:{...appointment.subject,...fields}}))])
+    assert.deepEqual(await read({...reader,appointment:async()=>({...appointment,...change})}),hold)
+  const stop=new AbortController()
+  assert.deepEqual(await read({...reader,appointment:async()=>({...appointment,invalidated:stop.signal}),
+    permission:async()=>{stop.abort();return permission}}),hold)
+  let first=true
+  assert.deepEqual(await read({...reader,appointment:async()=>{
+    if(!first)return {...appointment,revision:5}
+    first=false
+    return appointment
+  }}),hold)
+  assert.deepEqual(await read({...reader,appointment:async()=>({...appointment,untilMs:at+5}),
+    permission:async()=>{clock(at+5);return permission}}),hold)
+  assert.equal((await read()).state,'matched')
 })
 
 test('広告原本の不足は未確認、別案件・旧版・媒体・目的・期間・撤回の不一致は保留',async()=>{
@@ -163,10 +203,10 @@ test('掲載照会の終了時に期限到達、担当交替、許可撤回、�
   assert.deepEqual(await read({...reader,permission:async()=>{x.identify(reviewer);return permission}}),hold)
   x.identify(director)
   const revoked=new AbortController()
-  assert.deepEqual(await read({approval:async()=>({...approval,invalidated:revoked.signal}),
+  assert.deepEqual(await read({...reader,approval:async()=>({...approval,invalidated:revoked.signal}),
     permission:async()=>{revoked.abort();return permission}}),hold)
   const changed={...approval}
-  assert.deepEqual(await read({approval:async()=>changed,permission:async()=>{
+  assert.deepEqual(await read({...reader,approval:async()=>changed,permission:async()=>{
     changed.subject={...changed.subject,medium:'banner'}
     return permission
   }}),hold)
@@ -185,6 +225,7 @@ test('担当照会で写真・動画・3Dの原本と広告許諾、掲載承認
   let edition=1,readCount=0
   const withdraw=new AbortController()
   const source:CreativeApprovalReader={
+    appointment:x.reader.appointment,
     async approval(){return {...x.approval,revision:edition,permissionRevision:edition,
       materials:approved,invalidated:withdraw.signal}},
     async permission(){return {...x.permission,revision:edition,materials:permitted}},

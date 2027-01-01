@@ -36,6 +36,14 @@ export type PlacementCheck=(execution:{placement?:Placement;executedAt:number;ob
 export interface CreativeApprovalReader {
   approval(actor:StaffScope,dealId:string,campaignId:string):Promise<Evidence&Readonly<{
     decision:'approved'|'rejected'|'unknown';approvedAt:number;permissionId:string;permissionRevision:number
+    // Captured with the decision. Legacy rows without the signer and the
+    // exact appointment remain unconfirmed, even for the current director.
+    approvedBy?:Readonly<{actorId:string;appointmentId:string;appointmentRevision:number}>
+  }>|null>
+  // Independent, current appointment for approval of this medium and
+  // adopted subject. Never derive it from login, the decision or a placement.
+  appointment?(actor:StaffScope,dealId:string,campaignId:string):Promise<Omit<Evidence,'materials'>&Readonly<{
+    actorId:string;action:'approve';decision:'allowed'|'stopped'|'unknown'
   }>|null>
   permission(actor:StaffScope,dealId:string,campaignId:string):Promise<Evidence&Readonly<{
     decision:'allowed'|'stopped'|'unknown'
@@ -66,10 +74,10 @@ export async function checkCreativeApproval(reader:CreativeApprovalReader,actor:
   const subject:Subject={dealId,clientId,brandId,campaignId,revision:campaignRevision,medium,
     sku,specRevision,purpose,brandVersion,directorId,writerId,reviewerId,requestId,draftRevision,adoptedVersion,adoptedSeal}
   const brand=()=>checkAssignedBrand(scope.ownerDb,writerId,scope.target,brandId)
-  const {approval,permission}=reader
+  const {approval,permission,appointment}=reader
   const guards:Array<(at:number)=>void>=[]
   function verify(at:number){
-    check(at>=start&&reader.approval===approval&&reader.permission===permission)
+    check(at>=start&&reader.approval===approval&&reader.permission===permission&&reader.appointment===appointment)
     for(const guard of guards)guard(at)
   }
   function pin(row:Evidence){
@@ -93,6 +101,19 @@ export async function checkCreativeApproval(reader:CreativeApprovalReader,actor:
     approvalRow.approvedAt>=adoption.at&&approvalRow.approvedAt<=start&&
     reference(approvalRow.permissionId)&&revision(approvalRow.permissionRevision)&&
     approvalRow.permissionId!==approvalRow.id)
+  const signer=approvalRow.approvedBy
+  if(!signer)return missing
+  check(signer.actorId===directorId&&reference(signer.appointmentId)&&revision(signer.appointmentRevision)&&
+    signer.appointmentId!==approvalRow.id&&signer.appointmentId!==approvalRow.permissionId)
+  if(!appointment)return missing
+  const duty=await appointment.call(reader,actor,dealId,campaignId)
+  if(!duty)return missing
+  pin(duty)
+  check(duty.actorId===signer.actorId&&duty.id===signer.appointmentId&&duty.revision===signer.appointmentRevision&&
+    duty.action==='approve'&&duty.fromMs<=approvalRow.approvedAt&&approvalRow.approvedAt<duty.untilMs)
+  if(duty.decision==='unknown')return missing
+  check(duty.decision==='allowed')
+  if(duty.revoked===null)return missing
   const permit=await permission.call(reader,actor,dealId,campaignId)
   if(!permit)return missing
   pin(permit)
@@ -110,6 +131,11 @@ export async function checkCreativeApproval(reader:CreativeApprovalReader,actor:
       {medium,validUntil:assets.validUntil},{approved:approvalRow.materials,permitted:permit.materials,verify})
   }
   await brand()
+  // File and brand reads may span a change of authority. Retain the first
+  // withdrawal signal through the final observation and check today's source again.
+  const latest=await appointment.call(reader,actor,dealId,campaignId)
+  check(latest&&stableRecord(latest)===stableRecord(duty))
+  pin(latest)
   return (at:number,execution?:Parameters<PlacementCheck>[0])=>{
     verify(at)
     if(execution){

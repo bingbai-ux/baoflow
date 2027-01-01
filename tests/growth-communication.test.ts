@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { bindCommunicationRecords,createCommunicationInbox, type CommunicationGuard, type CommunicationReader } from '../src/lib/growth/communication'
+import { bindCommunicationRecords,createCommunicationInbox, type CommunicationGuard, type CommunicationReader, type CommunicationSources } from '../src/lib/growth/communication'
 import { createSalesCase } from '../src/lib/growth/sales-case'
 import { connectAssignedSales, createAssignedSalesCase } from '../src/lib/growth/sales-owner'
 import type { staffForLeads } from '../src/lib/leads/repository'
@@ -68,8 +68,9 @@ function exercise(){
           communication_id:s.submission==='accepted'?id(908):null},
         inbound_mails:{...reply.inbound,email_id:s.inbound,deal_id:dealId,party:'client',
           communication_id:reply.id,received_at:date(40)},
-        deal_communications:s.evidence.reply?{id:id(910),deal_id:dealId,author_user_id:null,author_role:'client',
-          channel:'email',occurred_at:date(40),updated_at:date(41),delivery:null}:
+        deal_communications:s.evidence.reply?{id:id(910),deal_id:dealId,author_user_id:null,
+          author_role:s.evidence.reply.channel==='link'?'factory':'client',
+          channel:s.evidence.reply.channel,occurred_at:date(40),updated_at:date(41),delivery:null}:
           {id:id(909),deal_id:dealId,author_user_id:actorId,author_role:s.authorRole,
           channel:'email',occurred_at:date(1),updated_at:date(2),delivery:s.related?{id:attempt.id}:null},
       }
@@ -306,5 +307,86 @@ test('連絡原本 | 発行元不明は受付まで。原受付・配信番号�
   assert.equal(reads,before)
   s.permission='allowed'
   revoked.abort()
+  assert.deepEqual(await check(),denied)
+})
+
+test('受信原本 | 受付と別の発行元から本人の返信だけを照合。対応なしなら配信結果まで、訂正・移管・撤回後は再確認',async()=>{
+  const {reader,s,identify}=exercise()
+  const receipt=reader.original,stop=new AbortController(),delivery=new AbortController()
+  s.submission='accepted'
+  s.evidence={...s.evidence,attempt,reply}
+  const match={key,attributionVersion:1,revision:1,invalidated:stop.signal,reply}
+  let incoming:Awaited<ReturnType<NonNullable<CommunicationSources['incoming']>>>=null
+  let reads=0,inline=false
+  const sent={...empty,submission:'accepted',arrival:'delivered'}
+  const sources:CommunicationSources={
+    async attribution(k){
+      const record=await receipt(k)
+      assert.ok(record)
+      return {...record,reply:inline?reply:null}
+    },
+    async delivery(k,r){
+      assert.deepEqual([k,r],[key,attempt])
+      return {...arrival('delivered'),invalidated:delivery.signal}
+    },
+    async incoming(k){
+      assert.deepEqual(k,key)
+      reads++
+      return incoming
+    },
+  }
+  reader.original=bindCommunicationRecords(sources)
+  const inbox=createCommunicationInbox(reader,identify)
+  const read=()=>inbox.review(dealId)
+  assert.deepEqual((await read()).history,sent)
+  inline=true
+  assert.deepEqual(await read(),denied)
+  inline=false
+  for(const change of [{key:{...key,target:{...target,dealId:id(950)}}},{attributionVersion:2},
+    {reply:{...reply,receipt_id:id(951)}},{reply:{...reply,matchedBy:reviewer.actorId}}]){
+    incoming={...match,...change}
+    assert.deepEqual(await read(),denied)
+  }
+  incoming=match
+  s.inbound='別の受信番号'
+  assert.deepEqual(await read(),denied)
+  s.inbound=reply.inbound.email_id
+  const view=await read()
+  assert.deepEqual(view.history,{...sent,reply:'matched'})
+  assert.doesNotMatch(JSON.stringify(view),/synthetic|receipt_id|provider_id|email_id|replyRevision|matchedBy/)
+  const handoff=await reader.salesResult(dealId)
+  assert.ok(handoff.state==='recorded')
+  const guards:CommunicationGuard[]=[]
+  const observe=()=>inbox.guidance(dealId,handoff,g=>guards.push(g))
+  assert.ok(await observe())
+  incoming={...match,revision:2}
+  assert.equal(await guards[0].reread(),false)
+  assert.ok(await observe())
+  const before=reads
+  s.owner=reviewer.actorId
+  assert.equal(await guards[1].reread(),false)
+  assert.deepEqual(await read(),denied)
+  assert.equal(reads,before)
+  s.owner=actorId
+  assert.ok(await observe())
+  stop.abort()
+  assert.equal(guards[2].current(),false)
+  assert.deepEqual(await read(),denied)
+})
+
+test('受信原本 | 工場の返信リンクは同じ案件・発注先の対応記録が必要。メールの到達は推定しない',async()=>{
+  const {s,reader,check}=exercise()
+  const linkId=id(907)
+  const post={id:reply.id,updatedAt:reply.updatedAt,matchedBy:actorId,channel:'link',linkId} as const
+  s.evidence={...s.evidence,approved:factory,recorded:factory,linkId,reply:post}
+  const signal=new AbortController().signal
+  let linked=linkId
+  reader.original=bindCommunicationRecords({
+    async attribution(){return {...s.evidence,reply:null}},
+    async delivery(){return assert.fail('リンクから配信番号を照会しない')},
+    async incoming(){return {key,attributionVersion:1,revision:1,invalidated:signal,reply:{...post,linkId:linked}}},
+  })
+  assert.deepEqual((await check()).history,{...empty,link:'created',reply:'matched'})
+  linked=id(952)
   assert.deepEqual(await check(),denied)
 })

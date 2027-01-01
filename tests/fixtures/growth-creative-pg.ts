@@ -355,20 +355,30 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
         directorId:director.actorId,ownerId:sales.actorId,dealId,adoptedSeal:active.link.edition.seal,
         adoptedVersion:active.version,medium:'web'}
       const execution={...adoption,mediaRevision:1,evidenceId:randomUUID(),executedAt:at,observedAt:at}
-      // Both advertising records are synthetic. Neither adoption, the
-      // internal grant nor the execution below supplies either decision.
+      // Synthetic appointment, advertising decision and use permission.
+      // Neither the internal grant nor the execution supplies these records.
       const publication=()=>connection(manager,director,updated).desk.publication(dealId)
       const limits={canApprove:false,canPublish:false,canContact:false,canOrder:false,canSpend:false}
       assert.deepEqual(await publication(),{...limits,state:'unconfirmed'})
       const stopAd=new AbortController(),permissionId=randomUUID()
       const fromMs=at,untilMs=at+3600000
+      const endDuty=new AbortController(),appointmentId=randomUUID()
+      const appointmentFor=(id:string,signal:AbortSignal)=>({id,revision:1,actorId:director.actorId,action:'approve',
+        decision:'allowed',subject:structuredClone(subject),use:'advertising',fromMs,untilMs,revoked:false,invalidated:signal} as const)
+      const duty=appointmentFor(appointmentId,endDuty.signal)
       const placement={subject:structuredClone(subject),id:randomUUID(),revision:1,use:'advertising',
+        approvedBy:{actorId:director.actorId,appointmentId,appointmentRevision:1},
         fromMs,untilMs,approvedAt:at,decision:'approved',permissionId,permissionRevision:2,
         revoked:false,invalidated:stopAd.signal} as const
       const adUse={subject:structuredClone(subject),id:permissionId,revision:2,use:'advertising',
         fromMs,untilMs,decision:'allowed',revoked:false,invalidated:new AbortController().signal} as const
-      const access={approval:0,permission:0}
+      const access={approval:0,appointment:0,permission:0}
       approval={
+        async appointment(actor,deal,id){
+          access.appointment++
+          assert.deepEqual([actor,deal,id],[director,dealId,campaignId])
+          return endDuty.signal.aborted?{...duty,decision:'stopped',invalidated:new AbortController().signal}:duty
+        },
         async approval(actor,deal,id){
           access.approval++
           assert.deepEqual([actor,deal,id],[director,dealId,campaignId])
@@ -381,12 +391,14 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
         },
       }
       for(const desk of [write().desk,review()])assert.deepEqual(await desk.publication(dealId),{...limits,state:'hold'})
-      assert.deepEqual(access,{approval:0,permission:0})
+      assert.deepEqual(access,{approval:0,appointment:0,permission:0})
       assert.deepEqual(await publication(),{...limits,state:'matched',adoptedRevision:current.lead.version,
         medium:plan.medium,purpose:choice.purpose,fromMs,untilMs})
+      endDuty.abort()
+      assert.deepEqual(await publication(),{...limits,state:'hold'})
       stopAd.abort()
       assert.deepEqual(await publication(),{...limits,state:'hold'})
-      assert.deepEqual(access,{approval:2,permission:1})
+      assert.deepEqual(access,{approval:3,appointment:3,permission:1})
 
       // The director gets a separate synthetic review grant. The library
       // must open the registered generation again using the director login.
@@ -419,9 +431,16 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       const captured={approvalId:randomUUID(),approvalRevision:1,permissionId:randomUUID(),permissionRevision:1}
       const adPermit={...adUse,id:captured.permissionId,revision:1,untilMs:Date.parse(validUntil),
         materials:[{...material}],invalidated:endUse.signal}
+      const photoDutyId=randomUUID()
+      const photoDuty=appointmentFor(photoDutyId,new AbortController().signal)
       const adPlacement={...placement,id:captured.approvalId,permissionId:adPermit.id,permissionRevision:adPermit.revision,
+        approvedBy:{actorId:director.actorId,appointmentId:photoDutyId,appointmentRevision:1},
         untilMs:adPermit.untilMs,materials:[{...material}],invalidated:new AbortController().signal}
       approval={
+        async appointment(actor,deal,id){
+          verifyDirector(actor,deal,id)
+          return photoDuty
+        },
         async approval(actor,deal,id){
           checks.placement++
           verifyDirector(actor,deal,id)

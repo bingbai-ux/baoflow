@@ -1287,13 +1287,20 @@ async function caseWorkflow(left,right,crm,writer,sample,another,signIn,signInRe
     // No mail receipt, delivery issuer or matched reply exists in this case.
     const expectedKey=structuredClone({actorId:assignment.ownerId,target,draftId:assignment.requestId,
       receivedAt:follow.receivedAt,brandVersion:follow.brandVersion})
-    let replace=false
-    const communication=bindCommunicationRecords({async attribution(key){
-      attributions++
-      assert.deepEqual(key,expectedKey)
-      return {key,invalidated:live.signal,version:replace&&attributions===3?2:1,permission:'allowed',
-        approved:audience,recorded:audience,linkId:null,attempt:null,manual:null,reply:null}
-    }})
+    let replace=false,withdrawOn=null,arrivals=0,replies=0
+    // No outbound receipt or factory link belongs to this handoff. Count
+    // forbidden reads even if the ordinary inbox withholds the failed lookup.
+    const communication=bindCommunicationRecords({
+      async attribution(key){
+        attributions++
+        assert.deepEqual(key,expectedKey)
+        if(attributions===withdrawOn)live.abort()
+        return {key,invalidated:live.signal,version:replace&&attributions===3?2:1,permission:'allowed',
+          approved:audience,recorded:audience,linkId:null,attempt:null,manual:null}
+      },
+      async delivery(){arrivals++;assert.fail('no accepted receipt for delivery')},
+      async incoming(){replies++;assert.fail('no original receipt or link for a reply')},
+    })
     const resolveContact=async(staff,selected)=>{
       const owner=await resolveSales(staff,selected)
       return owner&&{...owner,communication}
@@ -1348,6 +1355,12 @@ async function caseWorkflow(left,right,crm,writer,sample,another,signIn,signInRe
     }),error=>error===rollback)
     assert.deepEqual(await assignedCrmTarget(right,assignment.ownerId,dealId),target)
     assert.deepEqual(await readContact(reentry),contact)
+    step='case / withdrawal during the next read hides the original, no arrival or inbound lookup'
+    withdrawOn=attributions+2
+    const withheld=await readContact(reentry)
+    assert.deepEqual([attributions,live.signal.aborted,arrivals,replies],[withdrawOn,true,0,0])
+    assert.deepEqual([withheld.state,withheld.history,withheld.canSend,withheld.canRetry,
+      withheld.canContact,withheld.canOrder],['hold',null,false,false,false,false])
   }
   assert.deepEqual(await submit(reentry,take),denied)
   assert.equal((await reopened.request(dealId)).state,'handed')

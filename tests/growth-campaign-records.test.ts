@@ -184,7 +184,7 @@ async function scenario(revised=false){
     const subject={dealId,clientId:lead.clientId,brandId:null,campaignId,revision:1,medium:'web',
       sku,specRevision,purpose,brandVersion,directorId,writerId:ownerId,reviewerId,requestId:job.request_id,
       draftRevision:job.revision,adoptedVersion:assigned.version,adoptedSeal}
-    const livePermission=new AbortController()
+    const livePermission=new AbortController(),liveAppointment=new AbortController()
     const bytes=Buffer.from('sample-material')
     const material={kind:'photo' as const,reference:id(953),revision:2,permissionRevision:3,
       sha256:createHash('sha256').update(bytes).digest('hex')}
@@ -200,10 +200,17 @@ async function scenario(revised=false){
     const permit={id:id(951),revision:5,use:'advertising',decision:'allowed',subject:structuredClone(subject),
       fromMs:at,untilMs:at+10000,revoked:false,materials:[{...material}],invalidated:livePermission.signal} as const
     const approval={id:id(952),revision:6,use:'advertising' as const,decision:'approved' as const,subject,
+      approvedBy:{actorId:directorId,appointmentId:id(954),appointmentRevision:1},
       permissionId:permit.id,permissionRevision:permit.revision,fromMs:at,untilMs:at+10000,materials:[{...material}],
       approvedAt:at,revoked:false,invalidated}
+    const appointment={id:id(954),revision:1,subject:structuredClone(subject),actorId:directorId,action:'approve',
+      use:'advertising',decision:'allowed',fromMs:at,untilMs:at+10000,revoked:false,invalidated:liveAppointment.signal} as const
     let lookups=0
     const reader:CreativeApprovalReader={
+      async appointment(actor,d,c){
+        assert.deepEqual([actor,d,c],[director,dealId,campaignId])
+        return appointment
+      },
       async approval(actor,d,c){
         assert.deepEqual([actor,d,c],[director,dealId,campaignId])
         lookups++
@@ -221,7 +228,7 @@ async function scenario(revised=false){
       Object.assign(signed.conversion.media,{placement:signedStamp})
     }
     return {read:(actor:StaffScope=director)=>desk(actor,records,reader,assets).reconcile(dealId),
-      count:()=>lookups,issue,approval,signedStamp,livePermission}
+      count:()=>lookups,issue,approval,signedStamp,livePermission,liveAppointment}
   }
   return {placement,usage:(actor:StaffScope=director)=>desk(actor,records).usage(dealId),
     open:(actor=director)=>desk(actor,records).open(dealId),records,reads,channel,conversion,signed,
@@ -352,5 +359,20 @@ test('G05/G07/K08 掲載時の独立許可から同一媒体版の受注と費�
   assert.deepEqual(corrected.costs,{productionJpy:8,additionalProductionJpy:0,mediaJpy:150,additionalMediaJpy:150})
   s.records.accounting.signedConversion=async()=>{livePermission.abort();return s.signed}
   assert.deepEqual(await read(),held)
+  s.unchanged()
+})
+
+test('掲載承認の任命停止後は掲載許可の突合を保留し、観測済みの広告費を消さない',async()=>{
+  const s=await scenario(true)
+  const {read,issue,liveAppointment}=s.placement()
+  issue()
+  const observed=await s.open()
+  assert.ok(observed.state==='adopted'&&observed.observation?.values)
+  const report=await read()
+  assert.ok(report.state==='matched'&&report.costs.mediaJpy===100)
+  liveAppointment.abort()
+  const held=await read()
+  assert.deepEqual([held.state,held.observation,held.costs,held.canSpend,held.canPublish],['hold',null,null,false,false])
+  assert.deepEqual(await s.open(),observed)
   s.unchanged()
 })
