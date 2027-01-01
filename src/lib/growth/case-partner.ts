@@ -24,7 +24,7 @@ type Statement=Current & Pick<PartnerEvidence,'ref'|'evidenceId'> &
 // active contracts and original purchase links. Neither the signed review nor
 // the payment statement may be reconstructed from those claims. Each source
 // invalidates its read on a correction or withdrawal, even if later restored.
-export type CasePartnerSource=Pick<PartnerReader,'ownerDb'|'agreement'|'history'> & {
+export type CasePartnerSource=Pick<PartnerReader,'ownerDb'|'agreement'|'history'|'confirmedReorder'> & {
   review(actor:StaffScope,target:CrmTarget):Promise<Review|null>
   payments(actor:StaffScope,target:CrmTarget):Promise<Statement|null>
 }
@@ -114,17 +114,20 @@ export function bindIssuedPartnerRecords(source:Pick<CasePartnerSource,'review'|
 
 // Bind on the server. Only the selected deal ID is supplied by the caller.
 export function createCasePartner(source:CasePartnerSource,identify=staffForLeads){
+  const confirmedReorder=source.confirmedReorder
+  const hold={status:'hold',canPay:false,canContact:false,canOrder:false,next:'報酬と支払記録の変更を確認'} as const
   return async function read(dealId:string){
+    if(source.confirmedReorder!==confirmedReorder)return hold
     const records=bindIssuedPartnerRecords(source)
     const result=await createPartnerDesk({
+      get confirmedReorder(){return source.confirmedReorder},
       ownerDb:id=>source.ownerDb(id),
       agreement:(scope,ref)=>source.agreement(scope,ref),
       history:(actor,target)=>source.history(actor,target),
       compensation:records.compensation,
     },identify)(dealId)
     // An earlier order may have changed while later contracts were read.
-    if(!records.current())
-      return {status:'hold',canPay:false,canContact:false,canOrder:false,next:'報酬と支払記録の変更を確認'} as const
+    if(!records.current()||source.confirmedReorder!==confirmedReorder)return hold
     return result
   }
 }

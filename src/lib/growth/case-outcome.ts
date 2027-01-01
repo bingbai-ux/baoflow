@@ -8,7 +8,7 @@ import { validDue } from '../portal/document-review'
 import type { InvoiceLine } from '../process/invoice-format'
 import { isQuantityUnit } from '../process/package-spec'
 import { stableRecord } from './archive'
-import { openChannelHistory, readChannelSeries } from './channel'
+import { connectConfirmedReorder, openChannelHistory, readChannelSeries } from './channel'
 import { readCrmFields, type CrmTarget } from './crm'
 import { assignedCrmTarget } from './crm-account'
 import { requireTool } from './engine'
@@ -58,7 +58,8 @@ type SalesRecords=Pick<PartnerReader,'ownerDb'|'agreement'|'history'>&{
   recheck?():Promise<()=>void>
   partner?:PartnerRecords
 }
-export type CaseOutcomeReader=(SalesRecords|{bindSales(actor:StaffScope,report:Statement):SalesRecords})&{
+export type CaseOutcomeReader=(SalesRecords&Pick<PartnerReader,'confirmedReorder'>|
+  {bindSales(actor:StaffScope,report:Statement):SalesRecords})&{
   // The enclosing campaign may recheck this posting through its final login.
   // No amounts, order identities or additional reads are passed to the caller.
   keepPosting?(confirm:()=>void):void
@@ -202,6 +203,10 @@ async function operations(db:Session['db'],statement:Statement,wonOn:string){
 // One selected case, with the original acquisition used only for channel
 // checks. Never include an earlier order in the period's revenue or work.
 function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conversion?:Conversion){
+  // bindSales already joins and rechecks buyer originals on its own login.
+  const direct=reader&&!('bindSales' in reader)?reader:null
+  const reorder=direct&&connectConfirmedReorder(direct)
+  const recheckPair=direct?.confirmedReorder!==undefined
   async function admin(){
     const staff=await identify()
     check(staff&&canonicalId(staff.actor))
@@ -257,9 +262,13 @@ function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conv
       const target=await assignedCrmTarget(db,owner.actorId,dealId)
       check(target.lead.clientId===report.ref.clientId&&(!conversion||same(target,conversion.target)))
       await readCrmFields(db,owner,target)
-      const rawHistory=await sales.history(owner,structuredClone(target))
-      check(rawHistory)
-      const {history,confirm:confirmHistory}=openChannelHistory(rawHistory,target)
+      const load=async()=>{
+        const rows=await sales.history(owner,structuredClone(target))
+        const raw=reorder?await reorder.attach(rows,director,owner,target):rows
+        check(raw)
+        return openChannelHistory(raw,target)
+      }
+      const {history,confirm:confirmHistory}=await load()
       const {acquisition,invalidated:withdrawn}=history
       requireActive(invalidated,withdrawn)
       const cases=history.cases.filter(row=>row.target.dealId===dealId||row.target.dealId===acquisition?.dealId)
@@ -322,6 +331,8 @@ function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conv
           bill.lines.map(({quote_id,price_revision},i)=>({quote_id,price_revision,costJpy:report.lines[i].costJpy})))
       }
       const verifyOwner=await sales.recheck?.()
+      const latest=recheckPair?await load():null
+      if(latest)check(same(latest.history,history))
       const current=await admin()
       check(current.actor===director.actorId&&same(bill,await invoice(current.db,dealId,conversion?.media,costIssue?.companyId))&&
         header(await page(current.db,dealId,null))===work.version&&
@@ -331,6 +342,8 @@ function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conv
         verifyExclusion?.()
         verifyIssue?.()
         verifyOwner?.()
+        if(reorder)check(reorder.current())
+        latest?.confirm()
         confirmHistory()
         verify?.()
         partner?.confirm()

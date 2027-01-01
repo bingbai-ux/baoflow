@@ -411,7 +411,7 @@ test('G03→G07 | 営業と管理者が同じ成立原本を再照会し、帰�
   const d=settlement(),{target}=d.repeat.claim
   const {history}=d.issued
   const queries:Parameters<ConfirmedReorder>[0][]=[]
-  let mode:'issued'|'missing'|'double'|'replaced'='issued'
+  let mode:'issued'|'missing'|'double'|'replaced'|'corrected'='issued'
   const second=new AbortController()
   d.issued.history=async(...args)=>{
     const value=await history(...args)
@@ -422,6 +422,8 @@ test('G03→G07 | 営業と管理者が同じ成立原本を再照会し、帰�
   const confirmed:ConfirmedReorder=async query=>{
     queries.push(query)
     if(mode==='missing')return null
+    if(mode==='corrected'&&queries.length%2===0)
+      return {initial:d.initial.issued,repeat:{...d.repeat.issued,invoiceRevision:id(966)}}
     if(mode==='replaced'){
       const source=query.viewer.role==='sales'?d.issued:d.records
       source.confirmedReorder=next=>confirmed(next)
@@ -431,8 +433,13 @@ test('G03→G07 | 営業と管理者が同じ成立原本を再照会し、帰�
   }
   d.issued.confirmedReorder=d.records.confirmedReorder=confirmed
   const assigned=createSalesPartner(d.issued,d.identify)
-  const totals=createPartnerDesk({ownerDb:d.source.ownerDb,agreement:d.source.agreement,
-    history:d.issued.history,get confirmedReorder(){return d.issued.confirmedReorder}},d.identify)
+  const orders={ownerDb:d.source.ownerDb,agreement:d.source.agreement,history:d.issued.history,
+    get confirmedReorder(){return d.issued.confirmedReorder}}
+  const totals=createPartnerDesk(orders,d.identify)
+  const referral=createCasePartner({...d.source,...orders,get confirmedReorder(){return d.issued.confirmedReorder}},d.identify)
+  const selected=createCaseOutcome({...d.records.accounting,...orders,
+    get confirmedReorder(){return d.records.confirmedReorder}},d.manager)
+  const direct=()=>selected(target.dealId,d.statement.period)
   const outcome=createCaseOutcome(connectOutcomeRecords(d.records),d.manager)
   const read=()=>outcome(target.dealId,d.statement.period)
   const salesView=await assigned(target.dealId)
@@ -444,6 +451,11 @@ test('G03→G07 | 営業と管理者が同じ成立原本を再照会し、帰�
   assert.ok(total.status==='observed')
   assert.deepEqual([total.bookedJpy,total.selfJpy,total.additionalJpy],[4966,2433,null])
   assert.deepEqual(queries.slice(4),[sales,sales].map(viewer=>({viewer,owner:sales,...target})))
+  const byCase=await referral(target.dealId)
+  assert.ok(byCase.status==='observed'&&byCase.selfJpy===2433&&byCase.orders[1].reward==='observed')
+  const amount=await direct()
+  assert.ok(amount.status==='read'&&amount.channel==='self'&&amount.bookedJpy===2433)
+  assert.deepEqual(queries.slice(6),[sales,sales,director,director].map(viewer=>({viewer,owner:sales,...target})))
   const posting=await d.read()
   second.abort()
   assert.throws(posting.confirm)
@@ -454,20 +466,37 @@ test('G03→G07 | 営業と管理者が同じ成立原本を再照会し、帰�
   const summary=await read()
   assert.ok(summary.status==='partial')
   assert.deepEqual([summary.acquired,summary.channel,summary.bookedJpy,summary.returnedNetJpy],['referral','unknown',2433,100])
+  assert.deepEqual(await direct(),summary)
+  const absent=await referral(target.dealId)
+  assert.ok(absent.status==='observed'&&absent.bookedJpy===4966&&absent.selfJpy===null&&absent.orders[1].reward==='unknown')
   assert.equal((await assigned(target.dealId)).status,'hold')
   await assert.rejects(d.read)
   queries.length=0
+  mode='corrected'
+  assert.equal((await referral(target.dealId)).status,'hold')
+  assert.equal((await direct()).status,'hold')
+  assert.equal(queries.length,4)
+  queries.length=0
+  d.control.permission='stopped'
+  assert.equal((await referral(target.dealId)).status,'hold')
+  assert.equal((await direct()).status,'hold')
+  d.control.permission='allowed'
   d.control.role='admin'
   assert.equal((await assigned(target.dealId)).status,'hold')
   assert.equal((await read()).status,'hold')
   d.control.role='sales'
   mode='double'
+  assert.equal((await referral(target.dealId)).status,'hold')
+  assert.equal((await direct()).status,'hold')
   assert.equal((await assigned(target.dealId)).status,'hold')
   assert.equal((await read()).status,'hold')
   assert.equal(queries.length,0)
   mode='replaced'
   assert.equal((await assigned(target.dealId)).status,'hold')
   assert.equal((await read()).status,'hold')
+  assert.equal(queries.length,2)
+  assert.equal((await referral(target.dealId)).status,'hold')
+  assert.equal((await direct()).status,'hold')
   assert.equal(queries.length,2)
 })
 

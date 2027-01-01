@@ -10,7 +10,7 @@ import { createPartnerDesk } from './partner'
 import { assignedProjectFrom } from './crm'
 import { canonicalId } from './lead'
 
-type Source<K extends keyof CasePartnerSource>=NonNullable<Awaited<ReturnType<CasePartnerSource[K]>>>
+type Source<K extends keyof CasePartnerSource>=NonNullable<Awaited<ReturnType<NonNullable<CasePartnerSource[K]>>>>
 type Line=Required<Pick<InvoiceLine,'quote_id'|'price_revision'|'quantity'|'quantity_unit'|'unit_jpy'|'net_jpy'>>
 type Edition=Readonly<{invoiceRevision:string;saleRevision:number}>
 type Case=Source<'history'>['cases'][number] & {edition:Edition|null}
