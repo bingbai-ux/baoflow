@@ -49,10 +49,12 @@ function creditFor(scope,trial,order,report){
 
 // Seal a complete, immutable inventory before exposing the detail readers.
 // The bank totals and company charge below are independent fixed examples.
-function publish(page,scope,trial){
+/** @param {string|null} [until] */
+function publish(page,scope,trial,until=null){
   const {asOf,assignment,collections,suppliers,postings,warehouse:w}=page
   const {ref,companyId,receiptStamp}=scope
-  const head={...ref,companyId,asOf,revision:2,evidenceId:'trial-index-2'}
+  const revision=until?3:2
+  const head={...ref,companyId,asOf,revision,evidenceId:'trial-index-'+revision}
   const index=structuredClone({head,assignment,collectionRevision:collections.revision,
     detailDigest:cashDetailDigest(page),collectionIds:collections.requests.map(r=>r.requestId),
     invoices:suppliers.map(({record:{bill,intent,quote},fact})=>({
@@ -60,7 +62,7 @@ function publish(page,scope,trial){
       requestId:intent.requestId,payableIds:intent.payableIds,transferRevision:fact.revision,quoteId:quote.quoteId})),
     statements:postings.map(({book,requestId,providerId,statementId,version,day,changeJpy,sequence,currency,state})=>({
       requestId,providerId,statementId,version,day,changeJpy,sequence,currency,state,
-      journalRevision:book.source.revision,externalId:book.entries.at(-1).externalId})),
+      journalRevision:book?.source.revision??null,externalId:book?.entries.at(-1)?.externalId??null})),
     warehouse:{invoiceId:w.invoiceId,version:w.bill.version,reportRevision:w.reportRevision,
       evidenceId:w.statement.evidenceId,contractRevision:w.terms.revision,planRevision:null,
       stockUpdatedAt:w.balance.stock.updated_at,externalId:w.book.entries.at(-1).externalId}})
@@ -68,23 +70,22 @@ function publish(page,scope,trial){
   const postingDigest=cashPostingDigest(page)
   check(postingDigest,'sealed bank and ledger')
   const originals=structuredClone({head,assignment,indexDigest,postingDigest,receiptStamp})
-  const payables=suppliers.flatMap(s=>s.payables.map(p=>p.payable))
-  const reader=new CashPositionReader(ref,{
-    originals:async()=>originals,index:async()=>index,latest:async()=>({head,indexDigest}),read:async()=>page,
-    agreement:async()=>page.order,stock:async(_,id)=>w.balance.stock.id===id?w.balance.stock:null,
-    payable:async(_,id,rev)=>payables.find(p=>p.payableId===id&&p.revision===rev)??null,
-    transfer:async(_,id)=>suppliers.find(s=>s.fact.requestId===id)?.fact??null,
-  })
   const now=Date.now()
-  const warehouseClose={...trial,scope:/** @type {const} */('case'),companyId,from:asOf.slice(0,7)+'-01',through:asOf,
-    indexDigest,postingDigest,companyInvoiceJpy:407}
+  const period={...trial,scope:/** @type {const} */('case'),companyId,from:asOf.slice(0,7)+'-01',through:asOf,
+    indexDigest,postingDigest}
+  const warehouseClose={...period,companyInvoiceJpy:407}
+  // The independent trial in the second scenario has two open balances.
+  // Neither is a remainder of the paid invoice or a share of storage.
+  const balances=until?{receivables:{debitJpy:6173,creditJpy:5573},payables:{debitJpy:3280,creditJpy:4530},
+    outlook:{...period,complete:/** @type {const} */(true),count:2,until}}:
+    {receivables:{debitJpy:5573,creditJpy:5573},payables:{debitJpy:3280,creditJpy:3280}}
   /** @type {import('../src/lib/finance/cash-position.ts').CashClose} */
   const close={originals,closedThrough:trial.closedThrough,through:new Date(now).toISOString(),
     validUntil:new Date(now+300000).toISOString(),invalidated:new AbortController().signal,
     totals:{complete:true,currency:'JPY',warehouseClose,bank:{debitJpy:5573,creditJpy:3400},
-      receivables:{debitJpy:5573,creditJpy:5573},payables:{debitJpy:3280,creditJpy:3280},
+      ...balances,
       revenue:{debitJpy:0,creditJpy:5066},expenses:{debitJpy:3400,creditJpy:0}}}
-  return {reader,close}
+  return {page,index,latest:{head,indexDigest},originals,close}
 }
 
 export async function verifyCashClose({staff,client,scope,offer,start,syntheticRecords}){
@@ -140,7 +141,16 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
     buyer:{role:'client',clientId:ref.clientId,actorId:'trial-client'},
     balance:{stock,holding,master,counted:40,dispatches:[],reservations:[]}}
   const assignment={...ref,actorId,companyId,revision:1,officeId:trial.officeId,fundingId:trial.fundingId}
-  const {reader,close}=publish({order,asOf,assignment,collections,suppliers,postings,warehouse},bound,trial)
+  const page={order,asOf,assignment,collections,suppliers,postings,warehouse}
+  const paid=publish(page,bound,trial)
+  let issued=paid
+  const payables=suppliers.flatMap(s=>s.payables.map(p=>p.payable))
+  const reader=new CashPositionReader(ref,{
+    originals:async()=>issued.originals,index:async()=>issued.index,latest:async()=>issued.latest,read:async()=>issued.page,
+    agreement:async()=>order,stock:async(_,id)=>stock.id===id?stock:null,
+    payable:async(_,id,rev)=>payables.find(p=>p.payableId===id&&p.revision===rev)??null,
+    transfer:async(_,id)=>suppliers.find(s=>s.fact.requestId===id)?.fact??null,
+  })
   const {orderId,supplierId,units,unit}=selected
   const storageKey={...binding,...bound.storageLine(orderId),orderId,supplierId,units,unit}
   const guard=new AbortController()
@@ -155,7 +165,7 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
     selectedBooks++
     check(same(request,current),'same assigned administrator, agreement, company and accounting period')
     return {key:current,reader,invalidated:guard.signal,freshness:{
-      closing,storage,current:async()=>{lookups++;return close},nowMs:Date.now,...changes}}
+      closing,storage,current:async()=>{lookups++;return issued.close},nowMs:Date.now,...changes}}
   })
   const held=result=>result.statement===null&&result.review?.bank===null&&result.funding.position===null&&
     result.receipts.state==='read'&&result.receipts.customer.netJpy===5573
@@ -172,8 +182,40 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
       reportRevision:2,journalRevision:2,matchedInvoiceJpy:407,orderShareJpy:null}),
     'one corrected company charge, unchanged bank totals and no unallocated profit')
   check(same(result,await inspect(staff)),'a second look cannot duplicate storage or bank records')
+  check(result.statement.receivableJpy===0&&result.statement.payableJpy===0&&!('outlook' in result.statement),
+    'fully settled case has no inferred schedule')
+
+  // Same three actual bank entries, two corrected purchases and company
+  // invoice. Use the separate #19 synthetic schedule, in reverse input order.
+  const after=days=>new Date(Date.parse(asOf)+days*86400000).toISOString().slice(0,10)
+  const day=after(1),until=after(5)
+  const plans=[600,-1250].map((changeJpy,i)=>({...ref,companyId,fundingId:trial.fundingId,
+    requestId:'trial-plan-'+i,statementId:'trial-future-'+i,providerId:'trial-forecast-'+i,
+    day,changeJpy,sequence:2-i,version:1,currency:'JPY',state:'planned',book:null}))
+  issued=publish({...page,postings:[...postings,...plans]},bound,trial,until)
+  const before=[lookups,selectedBooks]
+  const withheld=await inspect(client)
+  check(withheld.statement===null&&withheld.receipts.state==='held'&&same(before,[lookups,selectedBooks]),
+    'the buyer cannot select a forecast or ledger')
+  const {close}=issued
+  const control=close.totals.outlook
+  check(control&&control.indexDigest!==paid.originals.indexDigest&&control.postingDigest!==paid.originals.postingDigest,
+    'both originals cover the new inventory')
+  const stale={...close,totals:{...close.totals,outlook:{...control,postingDigest:paid.originals.postingDigest}}}
+  check(held(await inspect(staff,{current:async()=>stale})),'prior bank seal cannot support the revised schedule')
+  const projected=await inspect(staff)
+  const statement=projected.statement
+  check(statement?.scope==='case'&&statement.receivableJpy===600&&statement.payableJpy===1250&&
+    same(statement.outlook,{through:until,openingDifferenceJpy:2173,receiptsJpy:600,paymentsJpy:1250,
+      differenceJpy:1523,maximumTiedJpy:0,movements:[{day,changeJpy:-1250},{day,changeJpy:600}]}),
+    'complete dated plan matches independently supplied open balances')
+  check(same(projected.review?.bank,result.review?.bank)&&same(projected.receipts,result.receipts)&&
+    same(statement.movements,result.statement.movements)&&same(statement.storage,result.statement.storage)&&
+    projected.funding.position?.differenceJpy===2173&&statement.profitJpy===null&&
+    statement.revenueJpy===5066&&statement.expenseJpy===3400&&!projected.canPost&&!projected.canPay,
+    'future movements are neither bank entries, profit nor purchase allocations')
   guard.abort()
   check(held(await inspect(staff)),'withdrawn approval holds the trial, signed receipts preserved')
   console.log('PASS HQ synthetic close / separate inspection and freight example. Bank +5573 -3400 JPY. '+
-    'One corrected company invoice 407 JPY, no PO share or confirmed profit.')
+    'One corrected company invoice 407 JPY, no PO share or confirmed profit. Separate forecast 1523 JPY.')
 }

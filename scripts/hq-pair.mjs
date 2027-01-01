@@ -51,7 +51,7 @@ for(const path of [...(film?[multi,'src/lib/product/film-order.ts']:[]),
   ...(business?['tests/hq-journal.mjs','src/lib/finance/case-accounting.ts','src/lib/finance/closing-records.ts',
     'src/lib/finance/purchase-settlement.ts','src/lib/finance/delivery-balance.ts']:[]),
   ...(supplierScreen?['tests/hq-supplier-screen.mjs']:[]),
-  ...(collectionsScreen?['tests/hq-collection-screen.mjs','src/lib/finance/provider-collections.ts']:[]),
+  ...(collectionsScreen?['tests/hq-collection-screen.mjs','src/lib/finance/provider-collections.ts','src/lib/finance/issued-collections.ts']:[]),
   ...(accounts?['src/lib/finance/case-collections.ts','src/lib/finance/collections.ts','src/lib/finance/exercise.ts']:[]),
   'src/lib/commerce/delivered-source.ts','src/lib/product/packing-check.ts',
   'src/lib/product/customer-proof.ts','src/lib/finance/customer-receipts.ts','tests/hq-pair-agreement.mjs','tests/hq-pair-shipment.mjs']){
@@ -459,9 +459,18 @@ function adminCase(){
     const cwd=process.cwd()
     try{
       process.chdir(${JSON.stringify(root)})
-      await withCollectionScreen({key,report,request:{...request,method:'checkout'}},async()=>{
+      await withCollectionScreen({key,report,request:{...request,method:'checkout'}},async(status:string)=>{
         await view(detail+'/settlement')
-        await expect(page.getByText('前払・残額と入出金を照合',{exact:true})).toBeVisible()
+        const item=page.locator('details').filter({has:page.getByText('前払・残額と入出金を照合',{exact:true})})
+        await expect(item.locator('summary')).toBeVisible()
+        if(status==='current')return
+        await item.locator('summary').click()
+        await expect(item).toContainText('オンライン決済の受付は未確認です。')
+        await expect(item).toContainText('差引入金記録 5,573円')
+        await expect(item).toContainText('銀行明細と仕訳は未確認です。')
+        await expect(item).not.toContainText('決済元の返金')
+        await expect(item).not.toContainText('異議 75円')
+        await expect(item.getByRole('button')).toHaveCount(0)
       })
     }finally{process.chdir(cwd)}`:''}
   }else expect((await readCaseCollections(client,dealId,date(),null)).invoice).toBeNull()
@@ -477,7 +486,7 @@ function adminCase(){
   await expect(panel).toContainText('請求と決済元の返金額の違いを確認してください')
   await expect(panel).not.toContainText('5,248円')
   await expect(panel.getByRole('button')).toHaveCount(0)
-  console.log('PASS HQ collection / duplicate delivery, latest correction and dispute in the signed-in invoice panel. No bank credit inferred.')`:''}
+  console.log('PASS HQ collection / missing provider and withdrawn bank held. Duplicate delivery, latest correction and dispute in the signed-in invoice panel. No bank credit inferred.')`:''}
   await panel.screenshot({path:${JSON.stringify(join(root,'finance.png'))}})
   console.log('PASS HQ admin / invoice and recorded receipts 5573. No bank posting inferred.')
   const journalIds:{orderId:string;termsId:string;reportId:string;receiptId:string}[]=[]

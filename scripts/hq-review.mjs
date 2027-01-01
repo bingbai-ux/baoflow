@@ -182,8 +182,8 @@ try{
     const business=purchase||stock||collections||recheck||supplier||operations||mode==='--business-candidate'
     const reorder=mode==='--reorder-candidate'||business
     const checks=mode==='--assigned-candidate'?[
-      ['worker-login','tests/growth-postgres.integration.mjs','3989411d3f5f1bb5f4468524b3e611df0fee302f','c375277743b801c6283f556016b276306f9f911d'],
-      ['worker-binding','tests/fixtures/growth-creative-pg.ts','d048622f8d05c67a79d4a43ec9bad2d2043d111f','6ab4bb6157a477cef5e21148d9a20da764834583'],
+      ['worker-login','tests/growth-postgres.integration.mjs','748d85c5a9bc104a4df4cee7f1146935655598b7','0984bd5b360af5d4a4615d0043d772f4ecd5cfa9'],
+      ['worker-binding','tests/fixtures/growth-creative-pg.ts','16c3f48f74994d69502430896994295526d16bc9','a056f4dec94c3c083ab7e198179932b620925375'],
     ]:actions||talk||reorder||mode==='--journey-candidate'?[]:mode==='--intake-candidate'?[
       ['intake','tests/e2e/process-stage6.spec.ts','d1df640f261188598ccce9637a6a79d18236e899'],
     ]:[
@@ -219,9 +219,9 @@ try{
       checks.push(['creative-entry','src/app/(main)/deals/[id]/page.tsx',
         '239211d86c88036ef43351a4efc5034706a2d895','8788aff789fd7300415cb7e946ffa8b405d452d6'])
       checks.push(['creative-material','tests/fixtures/growth-creative-pg.ts',
-        'd048622f8d05c67a79d4a43ec9bad2d2043d111f','15260d0eaf93349eff88496373df81d57ad727e0'])
+        '16c3f48f74994d69502430896994295526d16bc9','8cf4ccc0657630f1e4cc92814675d11b34f9a8c6'])
       checks.push(['creative-auth','tests/growth-postgres.integration.mjs',
-        '3989411d3f5f1bb5f4468524b3e611df0fee302f','0d9c56753471689a3c5b1bdaaddff8cf7dd8f654'])
+        '748d85c5a9bc104a4df4cee7f1146935655598b7','550380bcdb59deb065c628e781eb24402a93a2be'])
     }
     if(collections){
       // Only this isolated review supplies a synthetic payment reader.

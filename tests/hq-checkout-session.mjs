@@ -12,6 +12,7 @@ import {checkDocker,testEnv} from '../scripts/local-supabase-stack.mjs'
 import {bindPortalReorder} from '../src/lib/commerce/portal-reorder.ts'
 import {checkoutBuyerSql} from '../src/lib/commerce/checkout-originals.ts'
 import {bindBuyerSession,buyerSessionSql,initialBuyerLockSql} from '../src/lib/commerce/buyer-session.ts'
+import {initialDecisionDigest} from '../src/lib/commerce/checkout-binding.ts'
 import {initialConfirmationSql} from '../src/lib/commerce/checkout-issuer.ts'
 import {portalConfirmationSql} from '../src/lib/commerce/portal-issuer.ts'
 import {stableStamp} from '../src/lib/commerce/checkout.ts'
@@ -333,6 +334,7 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
   const {customerWorkspace}=await import('../src/lib/portal/customer-workspace.ts')
   const {initialCupFixture}=await import('./fixtures/product-initial.ts')
   const {readInitialCupProof}=await import('../src/lib/product/initial-proof.ts')
+  const {readAdoptedCup}=await import('../src/lib/product/catalog-adoption.ts')
   const {clientId,actorId}=buyer
   const workspace=await customerWorkspace(session)
   const selected=workspace.deals.filter(d=>d.id===dealId)
@@ -340,7 +342,17 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     selected[0].simple_status==='quoting'&&selected[0].last_activity_at,'initial visible quote')
   // The customer activity date selects the proof. The owner query below
   // independently binds the purchase review to the actual deal update.
-  const cup=await initialCupFixture({buyer,dealId,lastActivityAt:selected[0].last_activity_at})
+  const selection={buyer,dealId,lastActivityAt:selected[0].last_activity_at}
+  const cup=await initialCupFixture(selection)
+  const originals=await cup.source.selected(selection)
+  assertInitial(originals?.length===1&&originals[0].issuerId===cup.issuerId&&
+    originals[0].inspectionEdition===cup.inspectionEdition&&originals[0].use.adoption?.decision.id===cup.decisionId,
+    'one adopted initial cup')
+  const catalog=await readAdoptedCup(cup.source.catalog,originals[0].use.adoption)
+  assertInitial(catalog&&same(catalog.master.product,cup.product)&&
+    same(catalog.master.carton,{...cup.factory,materialRevision:cup.materialRevision})&&
+    await catalog.recheck()&&catalog.current(),'original packing and minimum for the synthetic factory answer')
+  const {minimumUnits}=catalog.master
   const assignment={dealId,clientId,actorId}
   const statement=boundStatement(checkoutBuyerSql,{sourceId:dealId,clientId,actorId})
   const lock=initialBuyerLockSql.replace(/\$([12])\b/g,(_,n)=>uuid(n==='1'?actorId:clientId))
@@ -365,23 +377,28 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     const {factoryId}=factory
     requireFact(sku===paperCup.sku&&packing.unitsPerCarton===carton.unitsPerCarton&&
       same(packing,factory.packing)&&packing.packingRevision===packingRevision,'initial adoption and carton')
-    const priceRevision=randomUUID(),quoteId=randomUUID()
-    const basis=reference=>({kind:'approved',reference:'exercise-initial-'+reference})
+    const priceRevision=randomUUID(),quoteId=randomUUID(),factoryReviewId=randomUUID()
+    const basis=reference=>/** @type {const} */({kind:'approved',reference:'exercise-initial-'+reference})
     const tier=priceBook.tiers.find(entry=>entry.quantity===100)
-    requireFact(tier?.grossJpy===2787&&tier.unit===product.unit,'synthetic initial tier')
-    const price={sku,specRevision,packingRevision,priceRevision,clientId,unit:product.unit,currency:'JPY',
-      basis:basis('price-1'),expiresAt:until(1),tiers:[{...tier,specRevision,priceRevision,quoteId}]}
+    assertInitial(tier?.grossJpy===2787&&tier.unit===product.unit&&tier.quantity>=minimumUnits,'synthetic initial tier')
+    const price=/** @type {const} */({sku,specRevision,packingRevision,priceRevision,clientId,
+      factoryReviewId,minimumUnits,unit:product.unit,currency:'JPY',basis:basis('price-1'),
+      expiresAt:until(1),tiers:[{...tier,specRevision,priceRevision,quoteId}]})
     // Separate synthetic purchase grant. The print decision confers no right to buy.
-    const design={...cup.design,rights:'cleared'}
+    const design=/** @type {const} */({...cup.design,rights:'cleared'})
     const subject=/** @type {const} */({assignment,dealUpdatedAt,purpose:'purchase',reviewRevision:'exercise-initial-review-1'})
+    const publishers={factory:randomUUID(),delivery:randomUUID()}
     const editions={adoption:'exercise-catalog-A1',pricing:'exercise-price-P1',
-      rights:'exercise-licence-G1',delivery:'exercise-shipping-D1'}
+      rights:'exercise-licence-G1',delivery:'exercise-shipping-D1',factory:'exercise-answer-F1'}
     const delivery={addressId:'exercise-initial-bulk',plans:[],invoiceTaxPercent:10,
       deliveryPriceRevision:price.priceRevision,rates:{direct:0,taxPercent:10,inbound:null,perCarton:null,
         perDispatch:null,cartonMonth:null,perDelivery:null}}
-    const approved=structuredClone({assignment,purpose:'purchase',revision:subject.reviewRevision,status:'approved',
-      designs:[design],approval:{adopted:[{product,factory,price}],editions,inspection},
-      lines:[{...delivery,catalogId,design,packingRevision,priceRevision,quoteIds:[quoteId]}]})
+    const approved=structuredClone(/** @type {const} */({assignment,purpose:'purchase',revision:subject.reviewRevision,status:'approved',
+      designs:[design],approval:{adopted:[{product,factory,price}],editions,publishers,inspection},
+      lines:[{...delivery,catalogId,design,packingRevision,priceRevision,quoteIds:[quoteId]}]}))
+    const approvalRevision='exercise-assignment-3'
+    const approvedRecord=/** @type {const} */({source:'record',assignment,dealUpdatedAt,review:approved})
+    const decisionDigest=await initialDecisionDigest(approvalRevision,approvedRecord)
     // The terminal issuing this approval is synthetic. The actual pair and
     // cancellation belong only to #9, on the same connection as the buyer.
     const key=Object.freeze({...assignment,issuerId,inspectionEdition})
@@ -493,8 +510,8 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     }
     // Each publication has its own server-side reader, frozen edition,
     // deadline and cancellation. Never fill a missing record from a request.
-    function publication(revision,validUntil,record){
-      const snapshot=structuredClone({subject,revision,validFrom:until(0),validUntil,rows:[record]})
+    function publication(revision,validUntil,record,origin=undefined){
+      const snapshot=structuredClone({subject,revision,validFrom:until(0),validUntil,rows:[record],...(origin?{origin}:{})})
       const stop=new AbortController()
       let count=0
       return {
@@ -510,14 +527,18 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     const decision=(revision,review)=>publication(revision,until(2),{source:'record',assignment,dealUpdatedAt,review})
     const upload=decision('exercise-assignment-1',null)
     const pending=decision('exercise-assignment-2',{...approved,status:'pending'})
-    const approval=decision('exercise-assignment-3',approved)
+    const approval=publication(approvalRevision,until(2),approvedRecord)
     const adoption=publication('exercise-catalog-A1',until(4),{product,factory})
     const pricing=publication('exercise-price-P1',until(1),{factoryId,price})
     const rights=publication('exercise-licence-G1',until(3),{design})
-    const shipping=publication('exercise-shipping-D1',until(2),{sku,specRevision,terms:delivery})
+    const answerOrigin={factoryId,factoryReviewId,issuerId:publishers.factory}
+    const deliveryOrigin={factoryId,factoryReviewId,issuerId:publishers.delivery}
+    const answer={factoryId,offer:{product,packing,price}}
+    const factoryAnswer=publication('exercise-answer-F1',until(1),answer,answerOrigin)
+    const shipping=publication('exercise-shipping-D1',until(2),{sku,specRevision,terms:delivery},deliveryOrigin)
     let current=upload
     const ownerSession=privateBuyer(session)
-    const bind=(login,issued=false)=>{
+    const bind=(login,issued=false,supply={factoryAnswer,shipping})=>{
       const shared=login===session?ownerSession:privateBuyer(login)
       function assign(sql,owner,id){
         requireFact(shared.owns(sql)&&same(owner,buyer)&&id===dealId,'current buyer on same private connection')
@@ -528,7 +549,9 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
           assign(sql,owner,id)
           return current.read(sql,owner,id)
         },
-        adoption:adoption.read,pricing:pricing.read,rights:rights.read,delivery:shipping.read,
+        adoption:adoption.read,pricing:pricing.read,rights:rights.read,
+        factory:(sql,owner,id)=>supply.factoryAnswer.read(sql,owner,id),
+        delivery:(sql,owner,id)=>supply.shipping.read(sql,owner,id),
       }
       /** @type {import('../src/lib/commerce/checkout-issuer.ts').InitialPublicationAuthority | null} */
       const authority=issued?{
@@ -538,7 +561,7 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
         },
         async issuance(sql,owner,id){
           bound(sql,owner,id)
-          return {key,purpose:'initial-confirmation',validUntil:until(2),invalidated:closeIssuer.signal}
+          return {key,purpose:'initial-confirmation',decisionDigest,validUntil:until(2),invalidated:closeIssuer.signal}
         },
         async original(sql,owner,id){
           assign(sql,owner,id)
@@ -567,7 +590,7 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     requireFact((await port.inspect()).state==='quote','upload without decision')
     upload.withdraw()
     current=pending
-    const publications=[adoption,pricing,rights,shipping]
+    const publications=[adoption,pricing,rights,shipping,factoryAnswer]
     requireFact((await port.inspect()).state==='quote'&&publications.every(p=>p.count()===0),'purchase review still pending')
     pending.withdraw()
     current=approval
@@ -580,6 +603,21 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
       [approval,...publications].every(p=>p.count()===2),'fresh initial checkout and grant')
     requireFact((await port.prepare([{item:0,quantity:101,planId:null}],'transfer')).state==='quote',
       'unapproved initial quantity is quote-only')
+    // Isolated replacements after inspection. Keep the issuer's decision
+    // unchanged even when a new answer quotes exactly the same amount.
+    const newAnswer=publication('exercise-answer-F2',until(1),answer,answerOrigin)
+    const newShipping=publication('exercise-shipping-D2',until(2),{sku,specRevision,
+      terms:{...delivery,rates:{...delivery.rates,direct:300}}},deliveryOrigin)
+    for(const change of [{factoryAnswer:newAnswer},{shipping:newShipping}]){
+      const supply={factoryAnswer,shipping}
+      const preview=bind(session,true,supply)
+      const original=await preview.inspect()
+      requireFact(original.state==='approved'&&original.canAccept,'current issuer before revised supply')
+      Object.assign(supply,change)
+      requireFact((await preview.prepare(picks,'transfer')).state==='quote'&&!confirmed.length,
+        'a new factory or shipping edition requires another review')
+    }
+    requireFact(newAnswer.count()===1&&newShipping.count()===1,'each replacement was independently read')
     const initial=withIssuer(session)
     const reviewed=await initial.inspect()
     requireFact(reviewed.state==='approved'&&reviewed.canAccept,'verified print and purchase targets')
@@ -596,6 +634,9 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
       requireFact((await reopened.receipt()).state==='lookup','different issuer edition cannot answer the first request')
       otherEdition=false
       requireFact(same(await reopened.receipt(),saved),'initial receipt from fresh owner login')
+      const changed=bind(fresh,true,{factoryAnswer,shipping:newShipping})
+      requireFact((await changed.cancel(saved.requestId)).state==='lookup'&&same(await changed.receipt(),saved)&&
+        same(confirmed,['save']),'revised shipping cannot cancel the original receipt')
       const cancelled=await reopened.cancel(saved.requestId)
       requireFact(same(confirmed,['save','cancel'])&&same(cancelled,{state:'cancelled',requestId:saved.requestId})&&
         same(await withIssuer(fresh).receipt(),cancelled)&&
