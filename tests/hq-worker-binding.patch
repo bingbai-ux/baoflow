@@ -8,7 +8,7 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
 +import { connectIssuedCreativeService, type CreativeIssuer } from '../../src/lib/growth/creative-issuer'
  import type { RecoveryRoster } from '../../src/lib/growth/creative-recovery'
  import { checkCreativeCommit, type CreativeSession } from '../../src/lib/growth/creative-transaction'
-@@ -28,5 +28,9 @@
+@@ -29,5 +29,9 @@
 
  export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
 -  writerLogin:Identify,reviewLogin:Identify,directorLogin:Identify,revise=false){
@@ -19,7 +19,7 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
 +  assert.ok(!revise&&worker)
    const start=await databaseTime(db)
    const {left,right,choice}=await pair(start)
-@@ -95,8 +99,9 @@
+@@ -97,8 +101,9 @@
      }
      let finished=false,closed=false
 +    const backend=quota?worker.backend():db
@@ -30,19 +30,20 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
 +        const result=await backend.query<T>(sql,args)
          if(sql.includes('bao_jobs.finish('))finished=true
          return result
-@@ -104,5 +109,5 @@
+@@ -106,5 +111,5 @@
        async exec(command){
          assert.ok(!closed)
 -        await db.exec(command)
 +        await backend.exec(command)
          active=command==='begin isolation level read committed'
          committed=command==='commit'
-@@ -171,15 +176,9 @@
+@@ -173,16 +178,9 @@
        return {campaign,event,assignment,record,product,policy:pilot,invalidated:pin?.signal??invalidated}
      }}
 -    const worker=connectCreativeService(session,host,dealId,identify,roster)
 -    if(!revise||edition===initial||expected.actorId!==reviewer.actorId)return worker
--    const issuer=host.quota?{dealId,invalidated,service:{...host,quota:host.quota}}:null
+-    const issuer=host.quota&&appointment?
+-      appointment.bind({dealId,invalidated,service:{...host,quota:host.quota}}):null
 -    const source=createIssuedReviewSource(async(login,selected)=>
 -      login.actor===reviewer.actorId&&selected===dealId?{session,read:()=>issuer}:null,identify)
 -    const route=caseRecheck(dealId,reviewer.actorId,source,identify)
@@ -58,7 +59,7 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
 +    return connectIssuedCreativeService(session,dealId,()=>issued,identify)
    }
 
-@@ -200,6 +199,9 @@
+@@ -203,6 +201,9 @@
 
    const engine=new AgentExercise(pilot),retry=new AgentExercise(pilot)
 +  await worker.prepare({dealId,campaignRevision:1,rootId:requestId,ownerId:sales.actorId,

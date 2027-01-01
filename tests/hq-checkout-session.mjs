@@ -334,7 +334,7 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
   const {customerWorkspace}=await import('../src/lib/portal/customer-workspace.ts')
   const {initialCupQuotationFixture}=await import('./fixtures/product-initial.ts')
   const {readInitialCupProof}=await import('../src/lib/product/initial-proof.ts')
-  const {readAdoptedCup}=await import('../src/lib/product/catalog-adoption.ts')
+  const {bindCupCatalog,readAdoptedCup}=await import('../src/lib/product/catalog-adoption.ts')
   const {clientId,actorId}=buyer
   const workspace=await customerWorkspace(session)
   const selected=workspace.deals.filter(d=>d.id===dealId)
@@ -347,6 +347,15 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
   // retain their own copy before the first checkout read.
   const quoteId=randomUUID(),priceRevision=randomUUID()
   const cup=await initialCupQuotationFixture(selection,{quoteId,priceRevision})
+  // Separate synthetic staff login. Only the retained selection is shared
+  // with the customer-side proof. The buyer cannot select a staff reader.
+  const assigned=cup.source.quotation
+  assertInitial(assigned,'assigned quotation source')
+  const salesView=await bindCupCatalog(assigned.sales,{
+    ...cup.source.catalog,forQuote:assigned.forQuote,
+  }).read({id:dealId,quote:quoteId})
+  assertInitial(salesView.state==='adopted'&&salesView.decisionId===cup.decisionId&&
+    !salesView.manufacture&&!salesView.purchase&&!salesView.publish,'same sales reply and catalog edition before initial checkout')
   const originals=await cup.source.selected(selection)
   assertInitial(originals?.length===1&&originals[0].issuerId===cup.issuerId&&
     originals[0].inspectionEdition===cup.inspectionEdition&&originals[0].use.adoption?.decision.id===cup.decisionId,
@@ -663,7 +672,7 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
         same(confirmed,['save']),'revised shipping cannot cancel the original receipt')
       const cancelled=await reopened.cancel(saved.requestId)
       requireFact(same(confirmed,['save','cancel'])&&same(cancelled,{state:'cancelled',requestId:saved.requestId})&&
-        same(await withIssuer(fresh).receipt(),cancelled)&&
+        same(await reopened.receipt(),cancelled)&&same(await withIssuer(fresh).receipt(),cancelled)&&
         (await withIssuer(fresh).inspect()).state==='blocked','initial cancellation retained without reissue')
     }finally{requireFact(!(await fresh.auth.signOut({scope:'local'})).error,'close initial receipt session')}
     requireFact((await port.inspect()).state==='approved','new inspection before withdrawal')

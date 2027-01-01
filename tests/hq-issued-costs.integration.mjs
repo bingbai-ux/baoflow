@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {exerciseInspection} from './hq-cost-review.mjs'
 import {publishedOrderCosts} from '../src/lib/finance/case-cost.ts'
-import {readCampaignOutcome} from '../src/lib/growth/campaign-outcome.ts'
+import {readCampaignDisplay,readCampaignOutcome} from '../src/lib/growth/campaign-outcome.ts'
 import {scenario} from './fixtures/growth-campaign-records.ts'
 import {director,id,reviewer} from './fixtures/growth.ts'
 import {sales} from './fixtures/standard-cup.ts'
@@ -86,13 +86,16 @@ async function verifyCase(basis){
       async statement(...args){return {...await accounting.statement(...args),costIssue,saleRevision}}},
     attribution:accounting.signedConversion,
   }
-  const read=(actor=director)=>readCampaignOutcome(dealId,{
-    scope,store:p.store,records,outcome:inputs,approval:p.approvalReader,assets:p.assets,
-  },p.identify(actor))
+  const source={scope,store:p.store,records,outcome:inputs,approval:p.approvalReader,assets:p.assets}
+  const read=(actor=director)=>readCampaignOutcome(dealId,source,p.identify(actor))
+  const display=(actor=director)=>readCampaignDisplay(dealId,source,p.identify(actor))
   const denied=async actor=>{
     const result=await read(actor)
     assert.equal(result.state,'hold')
     assert.deepEqual([result.observation,result.costs],[null,null])
+    const summary=await display(actor)
+    assert.equal(summary.state,'hold')
+    assert.doesNotMatch(JSON.stringify(summary),/Jpy|companyId|attribution|period/)
   }
   await denied(sales)
   await denied(reviewer)
@@ -104,6 +107,10 @@ async function verifyCase(basis){
     assert.equal(result.observation.accounting.bookedJpy,2533)
     assert.equal(result.costs.productionJpy,20)
     assert.equal(result.costs.additionalProductionJpy,12)
+    assert.deepEqual(await display(),{state:'matched',companyId,period,attribution:{basis:'signed',medium:'web',wonOn},
+      actual:{bookedJpy:2533,returnedNetJpy:0,grossProfitJpy:733,acquisitionJpy:112+fee,contributionJpy:621-fee},
+      estimate:null,costs:{media:{additionalJpy:100,inGrossJpy:0},production:{additionalJpy:12,inGrossJpy:8},
+        referral:{additionalJpy:fee,inGrossJpy:60-fee}}})
     assert.ok(!result.canPublish&&!result.canSpend&&!result.canOrder&&!result.canContact)
     assert.doesNotMatch(JSON.stringify(result),/orderId|journalId|invoiceDigest|publisherId|officeId|settlementId|receiptId|scheduleId|contractId|partnerId|approvalId|checkedMs/)
   }
