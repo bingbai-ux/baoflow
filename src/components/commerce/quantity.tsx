@@ -167,6 +167,12 @@ export function Quantity({ shop, catalog, shape, switchShop, quantity, select, d
     if (quantity != null && !rows.some(row => row.quantity === quantity)) return String(quantity)
     return rows.length ? null : ''
   })
+  // A customer's edit, even an empty field, takes priority over a later estimate.
+  const [typed, setTyped] = useState<string | null>(custom)
+  function editQuantity(text: string) {
+    setCustom(text)
+    select(/^\d+$/.test(text) && validQuantity(Number(text)) ? Number(text) : null)
+  }
   // Typed quantities may match a listed tier. Keep the input editable and
   // display the same comparison, without rounding to a different lot.
   const visibleRows = custom === null ? rows : rows.filter(row => row.quantity === quantity)
@@ -179,6 +185,11 @@ export function Quantity({ shop, catalog, shape, switchShop, quantity, select, d
   const rate = usageRate(usage)
   const estimateForPeriod = comparePeriod(shop, usage, {length:months,period:'month'}, comparison)
   const required = 'required' in estimateForPeriod ? estimateForPeriod.required : null
+  // The period comparison rounds demand up. Only offer an exact, unlisted
+  // quantity and copy it once, when the customer opens the quote editor.
+  const suggested = typed === null && validQuantity(required) && rate.state === 'ready' &&
+    rate.count * months % rate.scale === 0 && !rows.some(row => row.quantity === required) ? required : null
+  const demandId = useId()
   const enough = estimateForPeriod.state === 'candidate' ? estimateForPeriod.line.selection.quantity : null
   const invalid = rate.state === 'invalid' || rate.state === 'unknown'
   const notice = useId()
@@ -197,6 +208,7 @@ export function Quantity({ shop, catalog, shape, switchShop, quantity, select, d
             const next = catalog[Number(e.target.value)]
             if (next === shop) return
             setCustom(priceRows(next).length ? null : '')
+            setTyped(null)
             setOpen(payment !== 'transfer')
             switchShop(next)
           }}>
@@ -245,7 +257,7 @@ export function Quantity({ shop, catalog, shape, switchShop, quantity, select, d
           <select aria-label="必要な期間" value={months} onChange={e => update({ ...draft, months: Number(e.target.value) })}>
             {[1,2,3,6,12].map(m => <option key={m} value={m}>{m}か月分</option>)}
           </select>
-          <span>必要量 <b>{number(required)}{product.unit}</b>
+          <span id={demandId}>必要量 <b>{number(required)}{product.unit}</b>
             {custom === null && estimateForPeriod.state === 'shortage' &&
               <small>一覧の最大数量では{number(estimateForPeriod.missing)}{product.unit}不足します</small>}
             {custom === null && estimateForPeriod.state === 'quote' &&
@@ -295,8 +307,8 @@ export function Quantity({ shop, catalog, shape, switchShop, quantity, select, d
         <input inputMode="numeric" type="text" value={custom} maxLength={16}
           aria-invalid={!!custom && quantity == null} onChange={e => {
             const text = e.target.value
-            setCustom(text)
-            select(/^\d+$/.test(text) && validQuantity(Number(text)) ? Number(text) : null)
+            setTyped(text)
+            editQuantity(text)
           }} />
         {!!custom && quantity == null && <small role="alert">1以上の整数を入力してください。</small>}
       </label>}
@@ -324,10 +336,15 @@ export function Quantity({ shop, catalog, shape, switchShop, quantity, select, d
               onClick={() => select(n)}>{details}</button>
         })}
       </>}
-      {!!rows.length && <button type="button" className="co-link" onClick={() => {
-        setCustom(custom === null ? '' : null)
-        select(null)
-      }}>{custom === null ? '一覧にない数量で見積' : <><ArrowLeft size={14} />数量一覧に戻る</>}</button>}
+      {!!rows.length && <button type="button" className="co-link"
+        aria-describedby={custom === null && suggested !== null ? demandId : undefined}
+        onClick={() => {
+          if (custom === null) return editQuantity(typed ?? String(suggested ?? ''))
+          setCustom(null)
+          select(null)
+        }}>{custom === null ? <>一覧にない数量で見積
+          {suggested !== null && <span aria-hidden="true">（{number(suggested)}{product.unit}）</span>}
+        </> : <><ArrowLeft size={14} />数量一覧に戻る</>}</button>}
       {children}
     </section>
   </div>

@@ -141,20 +141,20 @@ function Terms({value}:{value:Decision}){
     case 'ready':return <><div className="hx-pair"><span>商品計（税込）</span>
       <strong className="hx-money">{value.gross.toLocaleString('ja-JP')}<small>円</small></strong></div>
       <p className="hx-until">価格の有効期限　{value.through}</p></>
-    case 'expired':return <State warning icon={warning} title="価格の期限が切れました">前回の仕様と数量を見積に引き継ぎます。数量は変更できます。</State>
+    case 'expired':return <State warning icon={warning} title="価格の期限が切れました">前回の仕様と数量を未送信の見積案に引き継ぎます。数量は変更できます。</State>
     case 'pending':return <>
       <State warning icon={warning} title="前の受付結果が不明です">再送せず、担当者が下の番号と受付記録を照合します。見本では連絡は不要です。</State>
       <div className="hx-number">受付番号 <bdi>{value.requestId}</bdi></div>
     </>
     case 'occupied':return <State warning icon={warning} title="カートに別の内容があります">中身は変えていません。先にカートの内容をご確認ください。</State>
     case 'saved':return <State icon={<ShoppingBag aria-hidden size={18}/>} title="同じ仕様がカートに入っています">もう一度追加せず、続きから確認できます。</State>
-    case 'checked':return <State icon={<CircleCheck aria-hidden size={18}/>} title="この内容は確認済みです">この端末では確認が終わっています。実際の注文や決済はありません。</State>
+    case 'checked':return <State icon={<CircleCheck aria-hidden size={18}/>} title="この内容は確認済みです">この端末にあるのは購入確認の控えです。実際の注文や決済はありません。</State>
   }
 }
 
 const next={
-  ready:['同じ仕様でカートに入れる','次の画面で数量と支払方法を確認できます。'],
-  expired:['同じ仕様で見積へ','カートの中身は変わりません。'],
+  ready:['同じ仕様でカートに入れる','次の画面で数量と支払方法を確認できます。残るのは購入確認の控えだけです。'],
+  expired:['同じ仕様で見積へ','見積依頼の受付は0件です。カートの中身は変わりません。'],
   saved:['カートの確認を続ける','まだ注文していません。'],
   occupied:['今のカートを確認','履歴の商品は追加しません。'],
 } as const
@@ -186,7 +186,7 @@ export function HistoryQuote({name,design,quantity,unit,verify}:Pick<Detail,'nam
   },[reviewed])
   return <main className="client-hub co-shop hx-estimate">
     <section className="hub-section co-end" aria-busy={checking}>
-      <p className="hx-meta">再注文 · 価格の再確認</p>
+      <p className="hx-meta">再注文 · 未送信の見積案（受付0件）</p>
       <h1 className="hx-focus" ref={heading} tabIndex={-1}>{reviewed?'見積依頼の下書き':'見積の条件'}</h1>
       <div className="hx-line">
         <h2>{name}</h2>
@@ -201,7 +201,7 @@ export function HistoryQuote({name,design,quantity,unit,verify}:Pick<Detail,'nam
           <small id="hx-hint" role={valid?undefined:'alert'}>{valid?'前回は'+quantity+unit+'です。':'1以上の整数を入力してください。'}</small>
         </label>}
       <State warning icon={<CircleAlert size={18} aria-hidden/>} title="前回の価格は期限切れです">
-        営業担当が新しい価格と納期を確認します。
+        次はお客様による条件の確認です。見積依頼が届いた後に、営業担当が新しい価格と納期を確認します。
       </State>
       {failed&&<p role="alert">注文の条件を確認できません。注文履歴に戻って読み直してください。</p>}
       <button type="button" className="work-primary hx-go" disabled={!valid||checking} onClick={confirm}>
@@ -321,7 +321,7 @@ export default function HistoryReview({item,picture,inspect,portal}:HistoryProps
             {action && <>
               <button type="button" className="work-primary hx-go" onClick={go} disabled={busy}>
                 {busy?'確認中…':action[0]}<ArrowRight aria-hidden size={17}/></button>
-              <p className="hx-help">{portal&&value?.kind==='ready'?'数量と支払見込みを確認できます。まだ注文は確定しません。':action[1]}</p>
+              <p className="hx-help">{portal&&value?.kind==='ready'?'数量と支払見込みを確認できます。購入確認の控えだけが残り、注文は確定しません。':action[1]}</p>
             </>}
             {retryAllowed && <button type="button" className="work-primary hx-go" onClick={reload}>
               <RefreshCw aria-hidden size={16}/>読み直す</button>}
