@@ -33,12 +33,17 @@ if(process.argv.length>2){
   assert.deepEqual(keys,ids,'Different source register')
   console.log('Verified original ledger digest and order')
 }
-const stages=['既存','隔離実装','試作','設計','未着手','外部確認待ち']
+// One current implementation stage per bounded task. Pending external
+// evidence is an independent flag, never a second completed capability.
+const stages=['コード未実装','実装済み','通常接続候補','通常接続済み（隔離）','包括検証済み']
 const features=index.filter(([id])=>!['B','D'].includes(id[0]))
 assert.equal(features.length,41)
 assert(features.every(row=>stages.includes(row[2])))
 const totals=stages.map(stage=>stage+' '+features.filter(row=>row[2]===stage).length)
 assert(doc.includes(totals.join('、')),'Counts by stage out of date')
+const external=features.filter(row=>row[7].startsWith('外部待ち　'))
+assert(external.every(row=>row[7].slice(5).trim().length>0))
+assert(doc.includes('外部待ちを併記した領域は '+external.length+' 件'),'External dependencies out of date')
 const screenshots=[...new Set(Array.from(doc.matchAll(/\]\((hq\/[\w-]+\.png)\)/g),m=>'docs/'+m[1]))]
 assert.deepEqual(screenshots.sort(),[...files].filter(f=>f.startsWith('docs/hq/')).sort())
 assert.equal(screenshots.length,12)
