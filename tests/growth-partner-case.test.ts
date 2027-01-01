@@ -140,8 +140,9 @@ function sample(){
   const read=createCasePartner(source,identify)
   // The sales binding receives no order or price loader from the fixture.
   const {ownerDb,history,review,payments:paid}=source
-  const assigned=createSalesPartner({ownerDb,history,review,payments:paid},identify)
-  return {control,initial,repeat,scope,approval,payments,source,run:()=>read(repeat.original.dealId),
+  const issued:SalesPartnerSource={ownerDb,history,review,payments:paid}
+  const assigned=createSalesPartner(issued,identify)
+  return {control,initial,repeat,scope,approval,payments,source,issued,run:()=>read(repeat.original.dealId),
     assigned:()=>assigned(repeat.original.dealId),
     referrals:()=>createCaseInbox({ownerDb},identify).referralCases(lead.leadId)}
 }
@@ -356,7 +357,7 @@ function settlement(){
     }})) as unknown as OutcomeRecords['writer']
   }
   const records:OutcomeRecords={writer:login(false),ownerDb:d.source.ownerDb,
-    partner:{review:d.source.review,payments:d.source.payments},
+    partner:d.issued,
     async history(manager,owner,key){
       assert.deepEqual([manager,owner,key],[director,sales,target])
       return {acquisition:d.initial.claim.outcome.ref,
@@ -418,6 +419,32 @@ test('G03→G07 | 原価内の紹介・媒体・制作は追加せず、同額�
   Reflect.deleteProperty(unbound.statement,'creative')
   Reflect.deleteProperty(unbound.signature,'creative')
   await assert.rejects(unbound.withoutUsage)
+})
+
+test('G03→G07 | 営業と経営が同じ原本を照会。審査の撤回・欠落と同額の受領元交代を保留',async()=>{
+  const d=settlement()
+  const salesResult=await d.assigned()
+  assert.ok(salesResult.status==='observed'&&salesResult.shares?.[0].stage==='paid')
+  const first=await d.read()
+  assert.ok(first.partner)
+  const {payments}=d.issued
+  d.control.afterRead=()=>{d.issued.payments=(actor,key)=>payments(actor,key)}
+  assert.equal((await d.assigned()).status,'hold')
+  assert.throws(first.confirm)
+  await assert.rejects(d.read)
+
+  for(const missing of [true,false]){
+    const c=settlement()
+    if(missing)c.issued.review=async()=>null
+    else c.repeat.review.assignment.active=false
+    assert.equal((await c.assigned()).status,'hold')
+    const prior=c.control.calls
+    await assert.rejects(c.read)
+    // A prior order keeps its independent evidence. The cancelled or
+    // missing review of the repeat cannot authorize a receipt lookup.
+    assert.equal(c.control.calls,missing?0:2)
+    assert.equal(c.control.calls,prior)
+  }
 })
 
 test('G03→G07 | 署名後の同額再計上は再審査・支払照合・再署名まで保留',async()=>{

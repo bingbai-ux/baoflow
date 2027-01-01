@@ -4,7 +4,7 @@ import { stableRecord } from './archive'
 import type { CrmTarget } from './crm'
 import { requireActive } from './job-store'
 import { canonicalId } from './lead'
-import { createPartnerDesk, type PartnerEvidence, type PartnerReader } from './partner'
+import { assignedPartnerReview, createPartnerDesk, type PartnerEvidence, type PartnerReader } from './partner'
 
 type Entry=PartnerEvidence['entries'][number]
 type Allocation=Omit<Entry['allocation'],'scheduleId'|'receiptId'|'recordedJpy'>
@@ -51,7 +51,7 @@ export function joinCompensation(review:Review,statement:Statement):PartnerEvide
       row.scheduledJpy!==amountJpy)return null
     const {scheduleId,result}=row
     if(result===null)entries.push({service,amountJpy,stage:'scheduled',allocation:{...allocation,scheduleId}})
-    else if(result?.state==='settled'&&canonicalId(result.receiptId))
+    else if(result?.state==='settled'&&canonicalId(result.receiptId)&&result.recordedJpy===amountJpy)
       entries.push({service,amountJpy,stage:'paid',allocation:{...allocation,scheduleId,
         receiptId:result.receiptId,recordedJpy:result.recordedJpy}})
     else return null
@@ -63,38 +63,67 @@ export function joinCompensation(review:Review,statement:Statement):PartnerEvide
     evidenceId,candidateId,primaryContractId,reviewerId,assignment,entries}
 }
 
+type Expected=Readonly<{
+  ref:Review['ref'];edition:{invoiceRevision:string;saleRevision:number}
+  posting?:{evidenceId:string;reviewRevision:number;paymentRevision:number}
+}>
+
+// One private read per request. Both the sales desk and campaign calculation
+// must use the same two issuers throughout the CRM recheck. No fee or receipt
+// is reconstructed from a candidate, a matching amount or an expense line.
+export function bindIssuedPartnerRecords(source:Pick<CasePartnerSource,'review'|'payments'>,
+  expected?:(target:CrmTarget)=>Expected|null){
+  const {review:approval,payments:ledger}=source
+  const pins:(()=>boolean)[]=[]
+  const versions=new Map<string,string>()
+  function current(){
+    return source.review===approval&&source.payments===ledger&&pins.every(pin=>pin())
+  }
+  function pin(row:Current,owner:string,key:string){
+    if(row.ownerId!==owner||!Number.isSafeInteger(row.revision)||row.revision<1)return false
+    const signal=row.invalidated,stamp=stableRecord(row)
+    requireActive(signal)
+    if(versions.has(key)&&versions.get(key)!==stamp)return false
+    versions.set(key,stamp)
+    // The historic desk retains unrelated booked sales when one reward is
+    // unknown. An issued sale or campaign requires every pinned original.
+    pins.push(()=>!signal.aborted&&row.invalidated===signal&&(!expected||stableRecord(row)===stamp))
+    return true
+  }
+  async function compensation(actor:StaffScope,target:CrmTarget){
+    const {actorId}=actor
+    if(typeof window!=='undefined'||actor.role!=='sales'||!canonicalId(actorId)||!current())return null
+    const order=expected?.(target)
+    if(expected&&!order)return null
+    const posted=order?.posting
+    const review=await approval.call(source,{...actor},structuredClone(target))
+    if(!review||!pin(review,actorId,'review:'+target.dealId)||!current()||
+      stableRecord(review.target)!==stableRecord(target)||review.ref.dealId!==target.dealId||
+      review.ref.clientId!==target.lead.clientId||!assignedPartnerReview(actor,review)||
+      order&&(stableRecord(review.ref)!==stableRecord(order.ref)||!('edition' in review)||
+        stableRecord(review.edition)!==stableRecord(order.edition))||
+      posted&&(review.revision!==posted.reviewRevision||review.evidenceId!==posted.evidenceId))return null
+    const statement=await ledger.call(source,{...actor},structuredClone(target))
+    if(!statement||!pin(statement,actorId,'payments:'+target.dealId)||!current()||
+      order&&(!('reviewRevision' in statement)||statement.reviewRevision!==review.revision)||
+      posted&&statement.revision!==posted.paymentRevision)return null
+    return joinCompensation(review,statement)
+  }
+  return {compensation,current}
+}
+
 // Bind on the server. Only the selected deal ID is supplied by the caller.
 export function createCasePartner(source:CasePartnerSource,identify=staffForLeads){
   return async function read(dealId:string){
-    const changes:AbortSignal[]=[]
-    const versions=new Map<string,string>()
-    function current(row:Current|null,owner:string,key:string){
-      if(!row||row.ownerId!==owner||!Number.isSafeInteger(row.revision)||row.revision<1)return false
-      requireActive(row.invalidated)
-      changes.push(row.invalidated)
-      const stamp=stableRecord(row)
-      if(versions.has(key)&&versions.get(key)!==stamp)return false
-      versions.set(key,stamp)
-      return true
-    }
-    const desk=createPartnerDesk({
+    const records=bindIssuedPartnerRecords(source)
+    const result=await createPartnerDesk({
       ownerDb:id=>source.ownerDb(id),
       agreement:(scope,ref)=>source.agreement(scope,ref),
       history:(actor,target)=>source.history(actor,target),
-      async compensation(actor,target){
-        const {actorId}=actor
-        const review=await source.review({...actor},structuredClone(target))
-        if(!review||!current(review,actorId,'review:'+target.dealId)||
-          stableRecord(review.target)!==stableRecord(target)||review.ref.dealId!==target.dealId||
-          review.ref.clientId!==target.lead.clientId)return null
-        const statement=await source.payments({...actor},structuredClone(target))
-        if(!statement||!current(statement,actorId,'payments:'+target.dealId))return null
-        return joinCompensation(review,statement)
-      },
-    },identify)
-    const result=await desk(dealId)
+      compensation:records.compensation,
+    },identify)(dealId)
     // An earlier order may have changed while later contracts were read.
-    if(changes.some(signal=>signal.aborted))
+    if(!records.current())
       return {status:'hold',canPay:false,canContact:false,canOrder:false,next:'報酬と支払記録の変更を確認'} as const
     return result
   }

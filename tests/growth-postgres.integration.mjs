@@ -213,7 +213,7 @@ async function isolated(run,withLogin=false){
     assert.match(project,/^bao-check-[a-f0-9]{12}$/)
     if(withLogin)await run(project,await fixtureStaff(status,sales),
       withLogin==='both'?await fixtureStaff(status,reviewer):null,
-      withLogin==='both'&&assignedOnly&&!recoveryOnly?await fixtureStaff(status,director):null)
+      withLogin==='both'&&(evidenceOnly||assignedOnly&&!recoveryOnly)?await fixtureStaff(status,director):null)
     else await run(project)
   }catch(error){
     // Retain only test locations and small assertion counters. No values
@@ -1532,7 +1532,9 @@ async function caseWorkflow(left,right,crm,writer,sample,another,signIn,signInRe
 
 async function crmWithdrawal(project,scenario='handoff',signIn=null,signInReviewer=null,signInDirector=null){
   assert.equal(typeof signIn==='function',['unassigned','desk','referral','workflow','project'].includes(scenario))
-  assert.equal(typeof signInReviewer==='function',['desk','workflow'].includes(scenario))
+  const partnerLogin=evidenceOnly&&scenario==='referral'
+  assert.equal(typeof signInReviewer==='function',partnerLogin||['desk','workflow'].includes(scenario))
+  if(partnerLogin)assert.equal(typeof signInDirector,'function')
   const reopen=scenario==='reopen'
   const first=session(project),second=session(project)
   try{
@@ -1653,7 +1655,16 @@ async function crmWithdrawal(project,scenario='handoff',signIn=null,signInReview
         const edition=await seedPartnerDocuments(left,c.dealId)
         await first.sql('set local role authenticated')
         step='sales login / signed lines, independent return, review and payment editions'
-        await verifyPartnerHistory(left,crm,actor.identify,c.dealId,sibling,edition)
+        const verify=logins=>verifyPartnerHistory(left,crm,actor.identify,c.dealId,sibling,edition,logins)
+        if(partnerLogin){
+          step='sales, independent reviewer and director / one corrected synthetic fee and receipt'
+          const independent=await signInReviewer()
+          try{
+            const manager=await signInDirector()
+            try{await verify({reviewer:independent.identify,director:manager.identify})}
+            finally{await manager.signOut()}
+          }finally{await independent.signOut()}
+        }else await verify()
       }finally{await first.sql('rollback')}
       assert.deepEqual(await inbox.referralTask(c.dealId),snapshot(selected))
       step='cancellation committed on one project during the other connection read'
@@ -1972,11 +1983,12 @@ async function crmWithdrawal(project,scenario='handoff',signIn=null,signInReview
 }
 
 const companyEvidence=()=>isolated((project,login)=>crmWithdrawal(project,'project',login),true)
-const partnerEvidence=()=>isolated((project,login)=>crmWithdrawal(project,'referral',login),true)
+const partnerEvidence=()=>isolated((project,login,admin,manager)=>
+  crmWithdrawal(project,'referral',login,admin,manager),evidenceOnly?'both':true)
 if(evidenceOnly){
   await companyEvidence()
   await partnerEvidence()
-  console.log('PASS sales evidence / 2 local sales logins. Declared and projected annual amounts stay distinct. Synthetic historical order, corrected return and payment history rolled back. No payment or contact.')
+  console.log('PASS sales evidence / 2 local sales logins, independent review and director logins. Declared and projected annual amounts stay distinct. One synthetic fee through return, settlement and withdrawal. Documents rolled back. No payment or contact.')
 }else if(!workflowOnly){
 await isolated(crmWithdrawal)
 console.log('PASS CRM save: transfer rollback, cross-company shared contact timeout and cross-enquiry stop commit, 3 verified waits. One completed draft, original verdict preserved, 0 handoffs even after regrant. Sandbox removed.')

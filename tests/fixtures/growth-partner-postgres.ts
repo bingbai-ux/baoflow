@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { assignedCrmTarget } from '../../src/lib/growth/crm-account'
-import { createSalesPartner, type SalesPartnerSource } from '../../src/lib/growth/partner-orders'
+import { CrmReadError } from '../../src/lib/growth/crm'
+import { createSalesPartner, readSalesOrder, type SalesPartnerSource } from '../../src/lib/growth/partner-orders'
+import { readPartnerPosting, type PartnerPosting } from '../../src/lib/growth/partner-outcome'
 import type { Term } from '../../src/lib/leads/lead'
-import { director, facts, id, reviewer } from './growth'
+import { conditions, director, facts, id, reviewer } from './growth'
 import type { ExerciseDB } from './growth-archive'
 import type { CrmCommands } from './growth-crm-save'
 import { order100, paperCup, sales } from './standard-cup'
@@ -90,7 +92,7 @@ async function insertDocuments(db:ExerciseDB,dealId:string,offerId:string,agreem
 // Back under the salesperson's role, compare that one order with *separate*
 // synthetic accounting, independent review and payment-history sources.
 export async function verifyPartnerHistory(db:ExerciseDB,crm:CrmCommands,identify:Login,dealId:string,
-  sibling:string,invoiceRevision:string){
+  sibling:string,invoiceRevision:string,logins?:Readonly<{reviewer:Login;director:Login}>){
   const ownerId=sales.actorId
   const target=await assignedCrmTarget(db,ownerId,dealId)
   const {lead}=target
@@ -119,9 +121,10 @@ export async function verifyPartnerHistory(db:ExerciseDB,crm:CrmCommands,identif
     costJpy:null,returnedNetJpy:0,bookedJpy:2533,freightNetJpy:0,
     allocations:[{...allocation,scheduleId:id(711)}]}
   const claim={target,outcome,edition,purchase:null,recipient:null,contracts:[contract],expenses:null}
+  const approval=new AbortController()
   const review={ownerId,ref,target,candidateId,reviewerId,evidenceId,acquisition:ref,wonOn,first:true,
     revision:1,edition:{...edition},primaryContractId:id(12),returnedNetJpy:0,bookedJpy:2533,freightNetJpy:0,
-    assignment:{ref,evidenceId,reviewerId,active:true},invalidated:new AbortController().signal,
+    assignment:{ref,evidenceId,reviewerId,active:true},invalidated:approval.signal,
     entries:[{service,amountJpy:60,allocation:structuredClone(allocation)}]}
   const statement={ownerId,ref,evidenceId,complete:true,revision:1,reviewRevision:1,
     invalidated:new AbortController().signal,schedules:[{...schedule,result:null as typeof paid|null}]}
@@ -130,7 +133,11 @@ export async function verifyPartnerHistory(db:ExerciseDB,crm:CrmCommands,identif
   const source:SalesPartnerSource={
     ownerDb:async id=>id===ownerId?db:null,
     history:async(actor,key)=>actor.actorId===ownerId&&key.dealId===dealId?history:null,
-    review:async(actor,key)=>actor.actorId===ownerId&&key.dealId===dealId?review:null,
+    async review(actor,key){
+      if(actor.actorId!==ownerId||key.dealId!==dealId)return null
+      if(logins&&(await logins.reviewer())?.actor!==reviewerId)return null
+      return review
+    },
     payments:async(actor,key)=>{
       assert.equal(actor.actorId,ownerId)
       assert.equal(key.dealId,dealId)
@@ -146,9 +153,40 @@ export async function verifyPartnerHistory(db:ExerciseDB,crm:CrmCommands,identif
     assert.ok(!result.canContact&&!result.canOrder&&!result.canPay)
     assert.doesNotMatch(JSON.stringify(result),/0000-4000|Jpy|contractId|receiptId|actorId/)
   }
+  // A separate, synthetic expense on this order only. Keep the sales
+  // history cost-free. No live ledger, attribution or payment is implied.
+  const initial:PartnerPosting={saleRevision:1,reviewRevision:1,paymentRevision:1,evidenceId:id(710),
+    entries:[{contractId:id(12),confirmationId:id(13),scheduleId:id(711),expenseId:701,basis:'additional'}]}
+  const adjusted:PartnerPosting={...initial,saleRevision:2,reviewRevision:2,paymentRevision:2}
+  async function management(posted:PartnerPosting){
+    assert.ok(logins)
+    assert.equal((await identify())?.actor,ownerId)
+    assert.equal((await logins.director())?.actor,conditions.directorId)
+    const current=await readSalesOrder(db,ownerId,claim,ref)
+    assert.ok(current)
+    assert.deepEqual(current.order,order)
+    const selected={...claim,outcome:{...outcome,costJpy:facts.costJpy},
+      expenses:[{id:701,basis:'additional' as const,jpy:60}]}
+    const issued=await readPartnerPosting(source,db,sales,[selected],selected,current.order,ref,posted,invoiceRevision)
+    assert.equal((await logins.director())?.actor,director.actorId)
+    assert.equal((await identify())?.actor,ownerId)
+    return issued
+  }
   assert.equal((await open(sibling)).status,'hold')
+  if(logins){
+    assert.equal(process.env.BAO_TEST_STACK,'isolated')
+    assert.deepEqual(process.argv.slice(2),['--sales-evidence'])
+    assert.equal((await logins.reviewer())?.actor,reviewerId)
+    assert.equal((await logins.director())?.actor,director.actorId)
+    assert.equal(new Set([ownerId,reviewerId,director.actorId]).size,3)
+    const denied=await createSalesPartner(source,logins.director)(dealId)
+    assert.ok(denied.status==='hold'&&!('shares' in denied)&&!denied.canPay)
+  }
   assert.equal(payments,0)
   await observed('scheduled',false)
+  const before=logins?await management(initial):null
+  if(before)assert.deepEqual(before.measured(director,lead,conditions),
+    {grossProfitJpy:733,acquisitionJpy:180,contributionJpy:553})
   // Same fee after the return. A refreshed sale needs a matching independent
   // review and payment edition. No new transfer or second payable is created.
   edition.saleRevision++
@@ -157,12 +195,36 @@ export async function verifyPartnerHistory(db:ExerciseDB,crm:CrmCommands,identif
   assert.ok(stale.status==='hold'&&!('shares' in stale))
   Object.assign(review,{revision:2,returnedNetJpy:100,bookedJpy:2433,edition:{...edition}})
   assert.equal((await open(dealId)).status,'hold')
+  if(before){
+    assert.throws(before.confirm)
+    await assert.rejects(management(adjusted),/紹介・営業支援の審査版と計上内訳/)
+  }
   Object.assign(statement,{revision:2,reviewRevision:2})
   await observed('scheduled',true)
+  const after=logins?await management(adjusted):null
+  const corrected={grossProfitJpy:633,acquisitionJpy:180,contributionJpy:453}
+  if(after)assert.deepEqual(after.measured(director,lead,conditions),corrected)
   statement.schedules[0].result=paid
   statement.revision++
   Object.assign(outcome.allocations[0],{receiptId:id(712),recordedJpy:60})
   await observed('paid',true)
+  if(after){
+    assert.throws(after.confirm)
+    // A matching amount and revision without this receipt are insufficient.
+    const incomplete={...adjusted,paymentRevision:3}
+    await assert.rejects(management(incomplete),/紹介・営業支援の審査版と計上内訳/)
+    const settled={...incomplete,entries:[{...incomplete.entries[0],receiptId:id(712)}]}
+    const verified=await management(settled)
+    assert.deepEqual(verified.measured(director,lead,conditions),corrected)
+    assert.throws(()=>verified.measured(sales,lead,conditions))
+    assert.throws(()=>verified.measured(reviewer,lead,conditions))
+    const reads=payments
+    approval.abort()
+    assert.throws(verified.confirm)
+    assert.equal((await open(dealId)).status,'hold')
+    await assert.rejects(management(settled),e=>e instanceof CrmReadError&&e.reason==='unavailable')
+    assert.equal(payments,reads)
+  }
   edition.saleRevision++
   Object.assign(outcome,{state:'cancelled',bookedJpy:null})
   const cancelled=await open(dealId)

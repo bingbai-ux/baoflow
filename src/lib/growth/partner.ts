@@ -67,6 +67,15 @@ function contractState({outcome,contracts}:PartnerCase,original?:ApprovedOrder){
 
 const same=(a:unknown,b:unknown)=>stableRecord(a)===stableRecord(b)
 
+// Reject a withdrawn or mismatched review before reading its payment details.
+// The later CRM read also verifies the reviewer's current role and independence.
+export function assignedPartnerReview(actor:StaffScope,review:Omit<PartnerEvidence,'entries'>){
+  const {assignment,reviewerId,evidenceId,candidateId,primaryContractId,ref}=review
+  return [reviewerId,evidenceId,candidateId,primaryContractId].every(canonicalId)&&reviewerId!==actor.actorId&&
+    assignment?.active===true&&assignment.reviewerId===reviewerId&&
+    assignment.evidenceId===evidenceId&&same(assignment.ref,ref)
+}
+
 // Compare all participants together. No partial disclosure when one contract,
 // assignment, cancellation or payment is missing or belongs to another case.
 export async function compareRewards(reader:Pick<PartnerReader,'compensation'>,db:Parameters<typeof readCrmFields>[0],actor:StaffScope,
@@ -81,10 +90,8 @@ export async function compareRewards(reader:Pick<PartnerReader,'compensation'>,d
     proof.wonOn!==facts.wonOn||proof.first!==facts.first||proof.returnedNetJpy!==facts.returnedNetJpy||
     proof.bookedJpy!==facts.bookedJpy||proof.freightNetJpy!==facts.freightNetJpy||
     !Array.isArray(proof.entries)||proof.entries.length!==contracts.length)return null
-  const {assignment,reviewerId,evidenceId,candidateId,primaryContractId}=proof
-  if(![reviewerId,evidenceId,candidateId,primaryContractId].every(canonicalId)||reviewerId===actor.actorId||
-    assignment?.active!==true||assignment.reviewerId!==reviewerId||
-    assignment.evidenceId!==evidenceId||!same(assignment.ref,facts.ref))return null
+  if(!assignedPartnerReview(actor,proof))return null
+  const {reviewerId,evidenceId,candidateId,primaryContractId}=proof
   const primary=contracts.find(c=>c.contractId===primaryContractId)
   if(!primary?.authorId)return null
   // An older single-beneficiary review must not be repurposed as proof of

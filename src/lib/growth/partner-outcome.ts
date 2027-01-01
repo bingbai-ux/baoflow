@@ -3,9 +3,8 @@
 import type { ApprovedOrder,OrderRef } from '../contracts/operations'
 import type { LeadRef,StaffScope } from '../contracts/work'
 import { stableRecord } from './archive'
-import { joinCompensation } from './case-partner'
+import { bindIssuedPartnerRecords } from './case-partner'
 import type { Conditions } from './director'
-import { requireActive } from './job-store'
 import { canonicalId } from './lead'
 import { compareRewards,consistentContracts,type PartnerEvidence,type PartnerReader } from './partner'
 import type { SalesPartnerSource } from './partner-orders'
@@ -36,7 +35,8 @@ export async function readPartnerPosting(records:PartnerRecords,db:Db,owner:Staf
   check(sale&&expenses&&owner.role==='sales'&&sale.costJpy!==null&&sale.bookedJpy!==null&&
     consistentContracts(cases)(selected)&&canonicalId(posted.evidenceId)&&
     [posted.saleRevision,posted.reviewRevision,posted.paymentRevision].every(n=>amount(n)&&n>0))
-  const pins:(()=>void)[]=[]
+  const issued=bindIssuedPartnerRecords(records,()=>({ref:sale.ref,
+    edition:{invoiceRevision,saleRevision:posted.saleRevision},posting:posted}))
   const used=new Set<string>()
   const lines=new Map(expenses.map(e=>[e.id,e]))
   check(lines.size===expenses.length)
@@ -51,27 +51,13 @@ export async function readPartnerPosting(records:PartnerRecords,db:Db,owner:Staf
   // compareRewards reads twice, separated by the current #9 term and
   // reviewer lookup. Keep both reads live through the final observation.
   const confirm=()=>{
-    for(const pin of pins)pin()
+    check(issued.current())
     if(sale.referralReview)check(sale.referralAuthority?.confirms(sale.referralReview))
   }
   let verified:PartnerEvidence|undefined
   const matched=await compareRewards({async compensation(actor,key){
     check(same(actor,owner)&&same(key,target))
-    const review=await records.review(actor,key)
-    check(review&&review.ownerId===owner.actorId&&review.revision===posted.reviewRevision&&
-      review.evidenceId===posted.evidenceId&&same(review.target,target)&&
-      same(review.edition,{invoiceRevision,saleRevision:posted.saleRevision}))
-    const pin=(row:typeof review|NonNullable<Awaited<ReturnType<PartnerRecords['payments']>>>)=>{
-      const signal=row.invalidated,stamp=stableRecord(row)
-      requireActive(signal)
-      pins.push(()=>{requireActive(signal);check(row.invalidated===signal&&stableRecord(row)===stamp)})
-    }
-    pin(review)
-    const payments=await records.payments({...owner},structuredClone(target))
-    check(payments&&payments.ownerId===owner.actorId&&payments.reviewRevision===posted.reviewRevision&&
-      payments.revision===posted.paymentRevision)
-    pin(payments)
-    const data=joinCompensation(review,payments)
+    const data=await issued.compensation(actor,key)
     check(data)
     verified=data
     return data

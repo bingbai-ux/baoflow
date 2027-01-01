@@ -4,7 +4,8 @@ import type { InvoiceLine } from '../process/invoice-format'
 import { validQuantity } from '../process/offer-format'
 import { isQuantityUnit } from '../process/package-spec'
 import { stableRecord } from './archive'
-import { createCasePartner, type CasePartnerSource } from './case-partner'
+import { bindIssuedPartnerRecords, type CasePartnerSource } from './case-partner'
+import { createPartnerDesk } from './partner'
 import { assignedProjectFrom } from './crm'
 import { canonicalId } from './lead'
 
@@ -102,9 +103,12 @@ export function createSalesPartner(source:SalesPartnerSource,identify=staffForLe
   return async function read(dealId:string){
     const cases=new Map<string,Case>()
     const stamps=new Map<string,string>()
-    const revisions=new Map<string,number>()
+    const records=bindIssuedPartnerRecords(source,target=>{
+      const row=cases.get(target.dealId)
+      return row?.outcome&&row.edition?{ref:row.outcome.ref,edition:row.edition}:null
+    })
     let db:Source<'ownerDb'>|null=null,owner=''
-    const result=await createCasePartner({
+    const result=await createPartnerDesk({
       async ownerDb(id){
         owner=id
         db=await source.ownerDb(id)
@@ -130,20 +134,11 @@ export function createSalesPartner(source:SalesPartnerSource,identify=staffForLe
         stamps.set(ref.dealId,stamp)
         return current.order
       },
-      async review(actor,target){
-        const row=await source.review(actor,target)
-        if(!row||stableRecord(row.edition)!==stableRecord(cases.get(target.dealId)?.edition))return null
-        revisions.set(target.dealId,row.revision)
-        return row
-      },
-      async payments(actor,target){
-        const row=await source.payments(actor,target)
-        return row&&row.reviewRevision===revisions.get(target.dealId)?row:null
-      },
+      compensation:records.compensation,
     },identify)(dealId)
     const limits={canContact:false,canOrder:false,canPay:false} as const
     const item=result.status==='observed'&&result.orders.find(order=>order.selected)
-    if(!item||!['observed','cancelled'].includes(item.reward))
+    if(!item||!records.current()||!['observed','cancelled'].includes(item.reward))
       return {...limits,status:'hold',next:'担当と受注訂正・契約・配分の現行版を確認'} as const
     if(item.reward==='cancelled')
       return {...limits,status:'cancelled',next:'取消前の支払記録と調整の要否を確認'} as const
