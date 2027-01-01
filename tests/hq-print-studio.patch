@@ -1,0 +1,39 @@
+diff --git a/src/app/portal/shipments/[id]/page.tsx b/src/app/portal/shipments/[id]/page.tsx
+--- a/src/app/portal/shipments/[id]/page.tsx
++++ b/src/app/portal/shipments/[id]/page.tsx
+@@ -1,3 +1,9 @@
+ import Link from 'next/link'
++import { notFound } from 'next/navigation'
++import { createClient } from '@/lib/supabase/server'
++import { CupDesigner } from '@/components/product/cup-designer'
++import type { CupQuoteCheck } from '@/lib/product/catalog-adoption'
++import { bindPrintStudio } from '@/lib/product/print-studio'
++import { resolvePrintStudio } from '../../../../../tests/product-print-source'
+ import { shippingDetail } from '@/lib/shipping/detail'
+ import { ShipmentPanel } from '@/components/shipping/shipment-panel'
+@@ -8,9 +14,23 @@
+ export default async function Page({params,searchParams}:{
+   params:Promise<{id:string}>
+-  searchParams:Promise<{plan?:string|string[]}>
++  searchParams:Promise<{plan?:string|string[];quote?:string|string[]}>
+ }){
+-  const [{id},{plan}]=await Promise.all([params,searchParams])
++  const [{id},{plan,quote}]=await Promise.all([params,searchParams])
+   const detail=await shippingDetail('client',id,plan)
+   const prepared=detail?.kind==='typed' && detail.order.plans.length>0
++  if(quote!==undefined){
++    if(typeof quote!=='string'||plan!==undefined||detail?.kind!=='typed'||prepared||!detail.order.proof)notFound()
++    const proofId=quote
++    const current=await bindPrintStudio(await createClient(),id,proofId,resolvePrintStudio).studio()
++    if(current.state!=='quote')notFound()
++    async function readQuote(input:CupQuoteCheck){
++      'use server'
++      return bindPrintStudio(await createClient(),id,proofId,resolvePrintStudio).readQuote(input)
++    }
++    return <PortalShell wide title="入稿・校正" loginPath="/portal/login" userLabel={null}>
++      <div className="transport-title"><Link href={`/portal/shipments/${id}`} className="min-h-11 inline-flex items-center underline">入稿・校正に戻る</Link></div>
++      <CupDesigner {...current.props} readQuote={readQuote}/>
++    </PortalShell>
++  }
+   return <PortalShell title="配送・受領確認" loginPath="/portal/login" userLabel={null}>
+     <div className="transport-title"><Link href="/portal/shipments" className="min-h-11 inline-flex items-center underline">一覧へ戻る</Link>

@@ -27,9 +27,9 @@ const owners=[
 ]
 const fixed=/^[a-f0-9]{40}$/
 const isSample=['--html','--history','--sales','--creative'].includes(mode)
-if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--journey-candidate','--journey-ui-candidate','--talk-probe','--talk-candidate','--action-probe','--action-candidate','--reorder-candidate','--business-candidate','--creative-candidate','--factory-candidate','--operations-candidate','--assigned-candidate','--supplier-candidate','--collections-candidate','--supply-candidate','--purchase-candidate','--print-candidate','--timing-candidate','--admission-candidate','--queue-candidate','--html','--history','--sales','--creative'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
+if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--journey-candidate','--journey-ui-candidate','--talk-probe','--talk-candidate','--action-probe','--action-candidate','--reorder-candidate','--business-candidate','--creative-candidate','--factory-candidate','--studio-candidate','--operations-candidate','--assigned-candidate','--supplier-candidate','--collections-candidate','--supply-candidate','--purchase-candidate','--print-candidate','--timing-candidate','--admission-candidate','--queue-candidate','--html','--history','--sales','--creative'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
     process.argv.length!==(isSample?9:8)||isSample&&!out?.endsWith('.html')){
-  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--ui-candidate|--intake-candidate|--journey-candidate|--journey-ui-candidate|--talk-probe|--talk-candidate|--action-probe|--action-candidate|--reorder-candidate|--business-candidate|--creative-candidate|--factory-candidate|--operations-candidate|--assigned-candidate|--supplier-candidate|--collections-candidate|--supply-candidate|--purchase-candidate|--print-candidate|--timing-candidate|--admission-candidate|--queue-candidate|--html|--history|--sales|--creative <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
+  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--ui-candidate|--intake-candidate|--journey-candidate|--journey-ui-candidate|--talk-probe|--talk-candidate|--action-probe|--action-candidate|--reorder-candidate|--business-candidate|--creative-candidate|--factory-candidate|--studio-candidate|--operations-candidate|--assigned-candidate|--supplier-candidate|--collections-candidate|--supply-candidate|--purchase-candidate|--print-candidate|--timing-candidate|--admission-candidate|--queue-candidate|--html|--history|--sales|--creative <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
 }
 const env={PATH:process.env.PATH,HOME:process.env.HOME,TMPDIR:process.env.TMPDIR,LANG:process.env.LANG,
   NEXT_TELEMETRY_DISABLED:'1',SUPABASE_TELEMETRY_DISABLED:'1',GIT_TERMINAL_PROMPT:'0'}
@@ -173,7 +173,8 @@ try{
     const talk=mode==='--talk-probe'||mode==='--talk-candidate'
     const factory=mode==='--factory-candidate'
     const supplier=mode==='--supplier-candidate'
-    const printing=factory||mode==='--print-candidate'
+    const studio=mode==='--studio-candidate'
+    const printing=studio||factory||mode==='--print-candidate'
     const purchase=printing||mode==='--purchase-candidate'
     const stock=mode==='--supply-candidate'
     const collections=mode==='--collections-candidate'
@@ -239,6 +240,7 @@ try{
       checks.push(['purchase-supply','src/app/(main)/deals/[id]/production/page.tsx',
         '38672732de30e48d1db9ebdbed85a3189eb60a93','9c1afa957f3161852c854c08a624e0b8a3648fc4'])
     }
+    if(studio)checks.push(['print-studio','src/app/portal/shipments/[id]/page.tsx','8fd3349076c8f07335dd43ae678c2325462ecdb5','261f19948e0f310b1a2ba7d33f3cfc8df86c9a97'])
     if(printing){
       assert.equal(git(['rev-parse',phase1+':src/app/external/packaging-file/route.ts']),'4c45de19130207baf66bbce3add623f25f19c0f5')
       checks.push(['print-route','src/app/external/packaging-file/route.ts','4c45de19130207baf66bbce3add623f25f19c0f5','223ada400875eddb273cf6a1f8130b47de5f11cb'])

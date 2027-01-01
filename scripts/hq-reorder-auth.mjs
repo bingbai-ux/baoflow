@@ -12,7 +12,8 @@ const git=(...args)=>execFileSync('git',args,{encoding:'utf8'}).trim()
 const base='tests/local/phase1-paper-cup.spec.ts',file='tests/local/hq-reorder-auth.spec.ts'
 const purchaseRecovery=process.argv.length===3 && process.argv[2]==='--purchase-recovery'
 const factoryScreen=process.argv.length===3 && process.argv[2]==='--factory-screen'
-const printing=factoryScreen||process.argv.length===3 && process.argv[2]==='--print-purchase'
+const cupStudio=process.argv.length===3 && process.argv[2]==='--print-studio'
+const printing=cupStudio||factoryScreen||process.argv.length===3 && process.argv[2]==='--print-purchase'
 const approved=printing||purchaseRecovery||process.argv.length===3 && process.argv[2]==='--purchase'
 const screens=[
   ['src/components/portal/client-portal.tsx',approved?'5911a5bde1e940578e477516a8c27e4de420c944':'32b0be1ab26a49c6c8f6e8fc23dc894484afe1f8'],
@@ -25,6 +26,7 @@ if(approved)screens.push(
   ['src/lib/commerce/portal-originals.ts','0ed2a8c6694cc70c720568154d6fec25c2534a92'],
   ['src/lib/commerce/portal-purchase.ts','5f233aabe1219c506666b461b33024c5bf98c8b7'])
 screens.push(['src/app/external/packaging-file/route.ts',printing?'223ada400875eddb273cf6a1f8130b47de5f11cb':'4c45de19130207baf66bbce3add623f25f19c0f5'])
+if(cupStudio)screens.push(['src/app/portal/shipments/[id]/page.tsx','261f19948e0f310b1a2ba7d33f3cfc8df86c9a97'])
 const original=process.argv.length===3 && process.argv[2]==='--original-packing'
 const portal=original?'a59593781ace199103e81bb82f8c62c70d2517be':'0e8d89b4774d8d8a2e3b01987e05e5119709bd78'
 if((!original && !business && process.argv.length!==2) || process.env.BAO_TEST_STACK!=='isolated' ||
@@ -34,7 +36,7 @@ if((!original && !business && process.argv.length!==2) || process.env.BAO_TEST_S
   (business?screens.some(([path,hash])=>git('hash-object',path)!==hash):
     git('hash-object','src/components/portal/client-portal.tsx')!==portal) ||
   git('log','-1','--format=%s')!=='Ephemeral offline BAO review only' || git('diff','--name-only','HEAD') ||
-  [file,'.next',...(factoryScreen?['factory.png']:[]),...(business?['history-line.png']:[]),...(approved?['history-cart.png','history-confirm.png','history-saved.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
+  [file,'.next',...(cupStudio?['cup-quote-wide.png','cup-quote-mobile.png']:[]),...(factoryScreen?['factory.png']:[]),...(business?['history-line.png']:[]),...(approved?['history-cart.png','history-confirm.png','history-saved.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
   throw Error('Use the pinned isolated workspace for the original carton, or the reorder candidate for matching cartons')
 
 let contents=readFileSync(base,'utf8')
@@ -369,6 +371,39 @@ ${second}
     materialsChecked=true
   })
   expect(materialsChecked).toBe(true)
+${cupStudio?`
+  const priorSize=page.viewportSize()!
+  const openStudio=(id:string)=>view('/portal/shipments/'+orderId+'?quote='+encodeURIComponent(id))
+  const scene=page.getByRole('region',{name:'紙カップのカスタマイズ'})
+  await openStudio(firstProof.id)
+  await expect(scene).toHaveCount(0)
+  await openStudio(finalProof.id)
+  await expect(scene).toBeVisible({timeout:12000})
+  await expect(scene).toContainText('見積専用・製造不可')
+  await scene.getByRole('button',{name:/素材・梱包の詳細/}).click()
+  const details=page.getByRole('dialog',{name:'素材・梱包の詳細'})
+  await expect(details).toContainText('20 個')
+  await expect(details).toContainText('実物の色・質感は未確認')
+  await details.getByRole('button',{name:'素材・梱包の詳細を閉じる'}).click()
+  await expect(scene.getByRole('button',{name:/購入|注文を確定/})).toHaveCount(0)
+  await scene.screenshot({path:resolve(testInfo.file,'../../../cup-quote-wide.png')})
+  await page.setViewportSize({width:390,height:844})
+  await scene.getByRole('button',{name:'画像なしで見積へ'}).click()
+  await scene.getByLabel(/希望数量/).fill('101')
+  await scene.getByRole('button',{name:'見積条件を確認'}).click()
+  await expect(scene).toContainText('見積依頼の下書き')
+  await expect(scene).toContainText('101個')
+  await expect(scene).toContainText('6箱分')
+  await expect(scene).toContainText('端数の梱包は要確認です。希望数量はそのままです。')
+  await expect(scene).toContainText('画像も依頼も送信していません')
+  await expect(scene.getByRole('button',{name:/購入|注文を確定/})).toHaveCount(0)
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true)
+  await scene.screenshot({path:resolve(testInfo.file,'../../../cup-quote-mobile.png')})
+  await page.getByRole('link',{name:'入稿・校正に戻る',exact:true}).click()
+  await expect(page).toHaveURL(new RegExp('/portal/shipments/'+orderId+'$'))
+  expect((await getProofs(client,orderId))[0].history.map((r:{id:string})=>r.id)).toEqual([finalProof.id,firstProof.id])
+  await page.setViewportSize(priorSize)
+  console.log('PASS HQ print studio / current V2, material and carton terms, unsent 101 units in 6 cartons. V1 withheld, both original versions retained. No purchase.')`:''}
   console.log('PASS HQ print / client V1 return and V2. Lost V2 response recovered by receipt only. Same customer history, three unchanged originals including the diagram. Synthetic rights and material only.')`)
   const finish='  verifyRender()\n})'
   replaceOnce(finish,'  verifyRender()\n  }finally{await printer.close()}\n})')
