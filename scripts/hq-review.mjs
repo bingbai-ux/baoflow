@@ -14,15 +14,15 @@ const phase1='d3c60a9815b451a95325f0e14e1181233a575f2b'
 // New, explicitly assigned slices of #9 and #11. Keep the inherited base
 // and performance snapshots intact and admit only these reviewed additions.
 const owners=[
-  [phase1,'15923bf83bdb673b92ecf5d50daad55acc2915ce',{
-    'scripts/phase1/purchase-confirmation.sql':'4a8f8b5df37dd0795c550add69d0bc85b15067e5',
+  [phase1,'9d8286f785f0e4cae0bb58938da84f7b5b62a05b',{
+    'scripts/phase1/purchase-confirmation.sql':'0ecf3aa18fd7bb02964a2a1d1bb0e6c273259dfd',
     'scripts/phase1/sales-scope.sql':'ac7360d5390c036f7fd1fab292faaed56585a69c',
-    'tests/phase1-purchase-confirmation.test.mjs':'7df04c29971c4d4469297a99650a5dac023fc9ed',
+    'tests/phase1-purchase-confirmation.test.mjs':'02fca130c42c5f246ca9a675a4928a5ad3a81dba',
   }],
-  [perf,'06e39210d505574eeb1cd836b775ababa06ddb54',{
+  [perf,'72d832ce0242e23abe0d5f33f4f051bfc7ac9cb9',{
     'scripts/perf/jobs/draft.sql':'58da0f054246babe4cc0af71082b561b41c5549b',
-    'scripts/perf/jobs/dispatch.mjs':'904e0bc7db01750d64e666ded496f176f48c2544',
-    'tests/performance-draft.test.mjs':'fa968b0724a589f81f8211b5ac8d85eb9755ae25',
+    'scripts/perf/jobs/dispatch.mjs':'2d331c35283e9bb8907245b463aba063c025cc20',
+    'tests/performance-draft.test.mjs':'3d4ea98b8d8f1a8702845989bbc2bf66ea4194fb',
   }],
 ]
 const fixed=/^[a-f0-9]{40}$/

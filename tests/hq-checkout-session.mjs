@@ -10,8 +10,10 @@ import {createInterface} from 'node:readline'
 import {join} from 'node:path'
 import {checkDocker,testEnv} from '../scripts/local-supabase-stack.mjs'
 import {bindPortalReorder} from '../src/lib/commerce/portal-reorder.ts'
-import {bindOwnerCheckout,checkoutBuyerSql} from '../src/lib/commerce/checkout-originals.ts'
-import {createCheckoutPublications} from '../src/lib/commerce/checkout-publications.ts'
+import {checkoutBuyerSql} from '../src/lib/commerce/checkout-originals.ts'
+import {bindBuyerSession,buyerSessionSql} from '../src/lib/commerce/buyer-session.ts'
+import {initialReceiptStore,initialConfirmationSql} from '../src/lib/commerce/checkout-issuer.ts'
+import {portalConfirmationSql} from '../src/lib/commerce/portal-issuer.ts'
 import {stableStamp} from '../src/lib/commerce/checkout.ts'
 import {beginDelivery} from '../src/lib/commerce/delivered-source.ts'
 import {createOwnerPortalAction,createOwnerPortalIssuer,createPortalOwnerSource,portalBuyerSql,portalOrderSql} from '../src/lib/commerce/portal-originals.ts'
@@ -96,7 +98,7 @@ async function install(){
   const file=join(process.cwd(),'scripts/phase1/purchase-confirmation.sql')
   requireFact(file===realpathSync(file),'isolated extension')
   const sql=readFileSync(file,'utf8')
-  requireFact(createHash('sha256').update(sql).digest('hex')==='fd40ff3aeeab6b08946a0b497a445845e18594ea66979532f17c8c2277e4e189','reviewed #9 procedure')
+  requireFact(createHash('sha256').update(sql).digest('hex')==='a646ab54512e7305a49ef6e77807aa225b7c1d0e13f3d9b0d0810fac610c218e','reviewed #9 procedure')
   requireFact(await inSession(db=>db.query("begin;\n"+sql+"\ncommit; select true",'private candidate'))===true,'installation')
 }
 
@@ -325,11 +327,10 @@ async function lockedOrder(db,assignment,first){
 
 // First checkout uses only the assigned quoting case and its authenticated
 // buyer. None of the delivered order, its proof or its grants are inputs.
-async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain){
+async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repeat){
   const {customerWorkspace}=await import('../src/lib/portal/customer-workspace.ts')
   const {initialCupFixture}=await import('./fixtures/product-initial.ts')
   const {readInitialCupProof}=await import('../src/lib/product/initial-proof.ts')
-  const {createCheckoutCustody}=await import('../src/lib/commerce/checkout-custody.ts')
   const {clientId,actorId}=buyer
   const workspace=await customerWorkspace(session)
   const selected=workspace.deals.filter(d=>d.id===dealId)
@@ -377,14 +378,90 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain){
     const approved=structuredClone({assignment,purpose:'purchase',revision:subject.reviewRevision,status:'approved',
       designs:[design],approval:{adopted:[{product,factory,price}],editions,inspection},
       lines:[{...delivery,catalogId,design,packingRevision,priceRevision,quoteIds:[quoteId]}]})
-    // Synthetic issuer only. Stage an exact transition on the existing
-    // inspection and publish it only after the read-only owner transaction.
-    // The independent test issuer remembers the original ticket. The
-    // permission to view its status is separate from the right to print.
-    const revokeRead=new AbortController(),lookupUntil=until(4)
-    let original,permission,otherEdition=false
-    let stored={...assignment,issuerId,inspectionEdition,confirmation:null}
-    let staged,active,transactions=0
+    // The terminal issuing this approval is synthetic. The actual pair and
+    // cancellation belong only to #9, on the same connection as the buyer.
+    const key=Object.freeze({...assignment,issuerId,inspectionEdition})
+    const revokeRead=new AbortController(),closeIssuer=new AbortController(),lookupUntil=until(4)
+    let original,permission,otherEdition=false,transactions=0
+    const authorizations=new WeakMap()
+    function bound(sql,owner,id){
+      requireFact(authorizations.get(sql)?.()===true&&id===dealId&&same(owner,buyer),'assigned initial publication')
+    }
+
+    // One backend per transaction, including every read after signing in
+    // again. These fixed operations are never sent to a browser.
+    function privateBuyer(login){
+      const offline=new AbortController()
+      let handle,created
+      function close(){
+        const active=handle
+        handle=undefined
+        return active?.end()
+      }
+      const session=bindBuyerSession(login,{
+        invalidated:offline.signal,now:()=>Date.now(),
+        async begin(){
+          requireFact(!handle&&!offline.signal.aborted,'new buyer transaction')
+          handle=backend()
+          transactions++
+          requireFact(await handle.query(start(assignment),'initial owner')===true,'bound initial client')
+        },
+        async query(sql,values){
+          requireFact(handle&&!offline.signal.aborted,'open private connection')
+          if(sql===buyerSessionSql){
+            requireFact(values===undefined,'no buyer chosen by the browser')
+            return {rows:[await handle.query('select to_jsonb(s) from ('+buyerSessionSql+') s','authenticated transaction')]}
+          }
+          if(sql===checkoutBuyerSql){
+            requireFact(same(values,[dealId,clientId,actorId]),'only initial buyer lookup')
+            return {rows:[await handle.query(statement,'read current initial buyer')]}
+          }
+          if(sql===initialConfirmationSql){
+            requireFact(Array.isArray(values)&&values.length===4&&same(values[0],key),'approved issuer and edition')
+            const [,action,expected,next]=values
+            requireFact(['read','save','cancel','receipt'].includes(action),'fixed confirmation action')
+            const arg=value=>value===null?'null':json(value)
+            const statement='select bao_spec.initial_purchase_confirmation('+json(key)+",'"+action+"',"+
+              arg(expected)+','+arg(next)+')'
+            const record=await handle.query(statement,'initial '+action)
+            if(action==='save'){
+              requireFact(!original&&!created&&same(record.confirmation,next),'single paired initial purchase')
+              created=structuredClone({...key,requestId:next.issued.requestId,approval:next.approval,proof:next.issued.proof})
+            }
+            if(action==='receipt'&&otherEdition)record.inspectionEdition='another-inspection'
+            return {rows:[{record}]}
+          }
+          // Reorders use their existing private operation, with a delivered
+          // source that is distinct from this first purchase.
+          const prior=repeat.assignment
+          if(sql===portalBuyerSql||sql===portalOrderSql){
+            requireFact(same(values,[prior.sourceId,clientId,actorId]),'repeat buyer on same connection')
+            return {rows:[await handle.query(boundStatement(sql,prior),'repeat original')]}
+          }
+          requireFact(sql===portalConfirmationSql&&values?.[2]==='read','inspect the repeat, never save from here')
+          return {rows:[{confirmation:await handle.query(pairSql(prior,values),'repeat confirmation')}]}
+        },
+        async commit(){
+          try{
+            requireFact(await handle.query('commit;select true','private acknowledgement')===true,'buyer commit')
+            if(created){
+              // The exercise retains the immutable original pointer and the
+              // independent lookup grant, not a copy of the #9 receipt.
+              original=structuredClone(created)
+              permission=structuredClone(created)
+              created=undefined
+            }
+          }finally{await close()}
+        },
+        async rollback(){
+          created=undefined
+          try{requireFact(await handle.query('rollback;select true','closed without confirmation')===true,'rollback')}
+          finally{await close()}
+        },
+        discard(){offline.abort();void close()},
+      })
+      return session
+    }
     // Each publication has its own server-side reader, frozen edition,
     // deadline and cancellation. Never fill a missing record from a request.
     function publication(revision,validUntil,record){
@@ -394,7 +471,7 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain){
       return {
         count:()=>count,withdraw:()=>stop.abort(),
         async read(sql,owner,id){
-          requireFact(active&&sql===active&&id===dealId&&same(owner,buyer),'bound initial publication')
+          bound(sql,owner,id)
           count++
           return {...structuredClone(snapshot),complete:true,status:stop.signal.aborted?'withdrawn':'approved',
             invalidated:stop.signal}
@@ -410,42 +487,52 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain){
     const rights=publication('exercise-licence-G1',until(3),{design})
     const shipping=publication('exercise-shipping-D1',until(2),{sku,specRevision,terms:delivery})
     let current=upload
-    /** @type {import('../src/lib/commerce/checkout-publications.ts').InitialCheckoutSources} */
-    const source={
-      now:()=>Date.now(),
-      purchase:(sql,owner,id)=>current.read(sql,owner,id),
-      adoption:adoption.read,pricing:pricing.read,rights:rights.read,delivery:shipping.read,
-      async ownerDb(owner,run,validate){
-        requireFact(!active&&same(owner,buyer),'assigned initial buyer')
-        await begin()
-        transactions++
-        staged=structuredClone(stored)
-        active={async query(sql,values){
-          requireFact(sql===checkoutBuyerSql&&same(values,[dealId,clientId,actorId]),'only initial buyer lookup')
-          return {rows:[await db.query(statement,'read current initial buyer')]}
-        }}
-        try{
-          const value=await run(active)
-          validate()
-          const newlyIssued=!stored.confirmation&&staged.confirmation
-          if(newlyIssued)requireFact(!original&&!permission&&newlyIssued.issued.status==='accepted',
-            'single synthetic initial origin')
-          await db.query('commit;select true','initial read only')
-          if(newlyIssued){
-            original=structuredClone({...assignment,issuerId,inspectionEdition,requestId:newlyIssued.issued.requestId,
-              approval:newlyIssued.approval,proof:newlyIssued.issued.proof})
-            permission=structuredClone(original)
-          }
-          stored=staged
-          return value
-        }catch(error){
-          await db.query('rollback;select true','close held read')
-          throw error
-        }finally{active=undefined;staged=undefined}
-      },
+    const ownerSession=privateBuyer(session)
+    const bind=(login,issued=false)=>{
+      const shared=login===session?ownerSession:privateBuyer(login)
+      function assign(sql,owner,id){
+        requireFact(shared.owns(sql)&&same(owner,buyer)&&id===dealId,'current buyer on same private connection')
+        authorizations.set(sql,()=>shared.owns(sql))
+      }
+      const source={
+        purchase(sql,owner,id){
+          assign(sql,owner,id)
+          return current.read(sql,owner,id)
+        },
+        adoption:adoption.read,pricing:pricing.read,rights:rights.read,delivery:shipping.read,
+      }
+      if(!issued)return shared.checkout(dealId,source)
+      const store=initialReceiptStore({
+        async proof(sql,owner,id){
+          bound(sql,owner,id)
+          return readInitialCupProof(login,id,cup.source)
+        },
+        async issuance(sql,owner,id){
+          bound(sql,owner,id)
+          return {key,purpose:'initial-confirmation',validUntil:until(2),invalidated:closeIssuer.signal}
+        },
+        async original(sql,owner,id){
+          assign(sql,owner,id)
+          return original?{ticket:structuredClone(original),invalidated:revokeRead.signal}:null
+        },
+        async permit(sql,owner,id){
+          bound(sql,owner,id)
+          return permission?{ticket:structuredClone(permission),purpose:'lookup',allowed:true,
+            validUntil:lookupUntil,invalidated:revokeRead.signal}:null
+        },
+      },()=>Date.now())
+      return shared.checkout(dealId,{...source,...store})
     }
-    const host=createCheckoutPublications(source)
-    const open=login=>bindOwnerCheckout(login,dealId,host)
+    const open=login=>bind(login)
+    const withIssuer=login=>bind(login,true)
+    const countStored=async()=>{
+      requireFact(await db.query(start(assignment,true),'original client')===true,'separate initial connection')
+      const receipt=await db.query("select jsonb_build_object('count',count(*),'quantity',min((payload#>>'{draft,lines,0,quantity}')::int),"+
+        "'request',min(id::text),'status',min(result#>>'{issued,status}')) from bao_spec.commands "+
+        "where action='initial_purchase_confirmation' and deal_id="+uuid(dealId)+" and actor=auth.uid()",'persisted initial purchase')
+      await db.query('commit;select true','close separate initial read')
+      return receipt
+    }
     const port=open(session)
     requireFact((await open(foreign).inspect()).state==='blocked'&&transactions===0,'no foreign original')
     requireFact((await port.inspect()).state==='quote','upload without decision')
@@ -464,57 +551,14 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain){
       [approval,...publications].every(p=>p.count()===2),'fresh initial checkout and grant')
     requireFact((await port.prepare([{item:0,quantity:101,planId:null}],'transfer')).state==='quote',
       'unapproved initial quantity is quote-only')
-    const withIssuer=login=>{
-      const bound=(sql,owner,id)=>requireFact(active&&sql===active&&same(owner,buyer)&&id===dealId,
-        'initial issuer on assigned transaction')
-      const custody=createCheckoutCustody({
-        async proof(sql,owner,id){
-          bound(sql,owner,id)
-          return readInitialCupProof(login,id,cup.source)
-        },
-        async lock(sql,owner,id){
-          bound(sql,owner,id)
-          return {rows:[structuredClone(staged)]}
-        },
-        async replace(sql,before,next){
-          bound(sql,buyer,before.dealId)
-          const prior=staged.confirmation
-          requireFact(same(before,staged)&&(prior===null?next.issued.status==='accepted':
-            prior.issued.status==='accepted'&&same(next,{...prior,issued:{...prior.issued,status:'cancelled'}})),
-          'single synthetic initial confirmation or its exact cancellation')
-          staged={...staged,confirmation:structuredClone(next)}
-          return {rows:[structuredClone(staged)]}
-        },
-      })
-      const recovery={
-        async original(sql,owner,id){
-          bound(sql,owner,id)
-          return original?{ticket:structuredClone(original),invalidated:revokeRead.signal}:null
-        },
-        async permit(sql,owner,id){
-          bound(sql,owner,id)
-          return permission?{ticket:structuredClone(permission),purpose:'lookup',allowed:true,
-            validUntil:lookupUntil,invalidated:revokeRead.signal}:null
-        },
-        async record(sql,ticket){
-          bound(sql,buyer,ticket.dealId)
-          requireFact(same(ticket,original),'only the original confirmation')
-          const row=structuredClone(staged)
-          if(otherEdition)row.inspectionEdition='another-inspection'
-          return {count:1,rows:[row]}
-        },
-      }
-      return bindOwnerCheckout(login,dealId,createCheckoutPublications({...source,custody,recovery}))
-    }
     const initial=withIssuer(session)
     const reviewed=await initial.inspect()
     requireFact(reviewed.state==='approved'&&reviewed.canAccept,'verified print and purchase targets')
     const terms=await initial.prepare(picks,'transfer')
     requireFact(terms.state==='prepared'&&terms.canAccept&&terms.totalJpy===2787,'one initial quantity')
     const saved=await initial.accept(terms.fingerprint)
-    requireFact(saved.state==='review'&&stored.confirmation?.issued.requestId===saved.requestId&&
-      stored.confirmation.draft.requestId===saved.requestId&&stored.confirmation.draft.lines[0].quantity===100,
-      'paired synthetic initial confirmation')
+    requireFact(saved.state==='review'&&same(await countStored(),
+      {count:1,quantity:100,request:saved.requestId,status:'accepted'}),'unique committed initial pair')
     requireFact((await withIssuer(foreign).receipt()).state==='lookup','foreign initial receipt withheld')
     const fresh=await loginAgain()
     try{
@@ -529,13 +573,28 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain){
         (await withIssuer(fresh).inspect()).state==='blocked','initial cancellation retained without reissue')
     }finally{requireFact(!(await fresh.auth.signOut({scope:'local'})).error,'close initial receipt session')}
     requireFact((await port.inspect()).state==='approved','new inspection before withdrawal')
-    const retained=structuredClone(stored)
+    const retained=await countStored()
+    requireFact(same(retained,{count:1,quantity:100,request:saved.requestId,status:'cancelled'}),
+      'a new connection found the same cancelled initial receipt')
+    closeIssuer.abort()
     cup.withdraw()
     requireFact(same(await withIssuer(session).receipt(),{state:'cancelled',requestId:saved.requestId})&&
-      same(stored,retained),'original status readable after proof withdrawal, no reissue')
+      same(await countStored(),retained),'original status readable after proof withdrawal, no reissue')
     revokeRead.abort()
-    requireFact((await withIssuer(session).receipt()).state==='lookup'&&same(stored,retained),
+    requireFact((await withIssuer(session).receipt()).state==='lookup'&&same(await countStored(),retained),
       'withdrawn receipt permission withholds original status')
+    const repeatPermission=new AbortController()
+    const next=ownerSession.reorder({
+      async current(sql,kind,id){
+        requireFact(ownerSession.owns(sql)&&grants.includes(kind)&&id===repeat.assignment.sourceId,'assigned repeat on shared buyer')
+        const page=repeat.terms[kind]()
+        return {rows:page.rows,complete:page.complete,invalidated:repeatPermission.signal}
+      },
+    })
+    const offered=await next(repeat.assignment.sourceId,actorId,{action:'inspect'},clientId)
+    requireFact(offered.state==='ready'&&offered.quantity===100&&offered.totalJpy===2787,
+      'same buyer and issuer, separate delivered source')
+    repeatPermission.abort()
     const reads=rights.count()
     rights.withdraw()
     requireFact((await port.prepare(picks,'transfer')).state==='quote'&&
@@ -564,9 +623,9 @@ export async function verifyCustomerIssuer(ctx,buyer,session,first,after,origina
   await seen.confirm(()=>session)
   requireFact(same(seen.owner,buyer)&&seen.orderId===orderId&&seen.receivedCount===3&&
     prior.agreementId===first.a.id,'assigned three inspections')
-  await checkInitialPurchase(session,foreign,buyer,assignment.dealId,loginAgain)
+  await checkInitialPurchase(session,foreign,buyer,assignment.dealId,loginAgain,{assignment,terms})
   requireFact(same(prior,await recorded())&&same(first,await originals(ctx)),'synthetic initial confirmation left reorder and original intact')
-  console.log('PASS HQ first checkout / signed-in quote. Synthetic proof and purchase grant, 100 units 2787 JPY. One simulated confirmation, fresh login and cancellation. Original status after proof withdrawal. Other buyer, changed edition and withdrawn permission held. Upload, pending and 101 quote only. No reorder receipt.')
+  console.log('PASS HQ first checkout / signed-in quote. Synthetic proof and purchase grant, 100 units 2787 JPY. One isolated #9 confirmation, fresh login and cancellation. Original status after proof withdrawal. Other buyer, changed edition and withdrawn permission held. Upload, pending and 101 quote only. No reorder receipt.')
   const recovery=ctx.purchaseRecovery===true
   const service=await serve(path,assignment,buyer,first,terms,prior,recovery)
   after(()=>service.close())
