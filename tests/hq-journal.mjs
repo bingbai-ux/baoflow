@@ -8,6 +8,7 @@ import {usdUnits} from '../src/lib/factory-workflow/types.ts'
 import {accountingReview,mockAccounting} from '../src/lib/finance/accounting.ts'
 import {readCaseAccounting,readSupplierAccounting} from '../src/lib/finance/case-accounting.ts'
 import {createCostCheckedAccounting} from '../src/lib/finance/case-cost.ts'
+import {readAssignedCosts} from '../src/lib/growth/order-cost.ts'
 import {CashPositionReader} from '../src/lib/finance/cash-position.ts'
 import {id,instantNs,isoDay} from '../src/lib/finance/check.ts'
 import {createJournalApprovals} from '../src/lib/finance/closing-records.ts'
@@ -265,6 +266,26 @@ async function verifyAssignedCosts(staff,client,scope,owners,supplier){
   const result=await checked.statement(...args)
   check(result&&!result.invalidated.aborted&&same(result.lines,sale.lines)&&
     !('journals' in result)&&!('supplier' in result),'net costs matched privately by order, not bank outlay')
+  // This is the admin's own PO-level projection. No impersonation, CRM
+  // login or inference that the salesperson has the same access.
+  const target={ref,invoiceRevision:sale.invoiceRevision,statementRevision:sale.revision,period}
+  const source={db:staff,orderCosts:checked.orderCosts}
+  const aggregate=await readAssignedCosts(source,args[0],target)
+  const front=[a,b].map(row=>aggregate?.lines.find(l=>l.orderId===row.orderId&&l.quoteId===row.quoteId))
+  check(aggregate?.lines.length===2&&same(front.map(l=>[l?.state,l?.costJpy]),
+    [['confirmed',1620],['confirmed',1680]])&&
+    aggregate.lines.every(l=>same(Object.keys(l).sort(),['costJpy','orderId','priceRevision','quoteId','state'])),
+    'only the administrator can reconcile both costs through the separate accounting projection')
+  const incomplete=createCostCheckedAccounting(staff,{...records,sales:{...records.sales,
+    statement:async()=>({...sale,lines:sale.lines.map(l=>l.quote_id===a.quoteId?{...l,costJpy:null}:l)})}})
+  const partial=await readAssignedCosts({db:staff,orderCosts:incomplete.orderCosts},args[0],target)
+  check(partial?.lines.find(l=>l.orderId===a.orderId)?.state==='missing'&&
+    partial.lines.find(l=>l.orderId===a.orderId)?.costJpy===null&&
+    partial.lines.find(l=>l.orderId===b.orderId)?.costJpy===1680,'unknown cost is not a zero or a missing case')
+  let exposed=false
+  const hidden={db:client,orderCosts:async()=>{exposed=true;return null}}
+  check(await readAssignedCosts(hidden,args[0],target)===null&&!exposed,'no cost query on behalf of a buyer')
+  console.log('PASS HQ cost projection / two assigned PO totals, 1620 and 1680 synthetic JPY. Missing first line held independently. No CRM or ledger disclosure.')
   /** @param {Partial<CostRecords>} changes @param {string} need */
   const held=async(changes,need)=>{
     const view=await createCostCheckedAccounting(staff,{...records,...changes}).inspect(...args)

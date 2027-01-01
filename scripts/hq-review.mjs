@@ -46,10 +46,17 @@ for(const file of changed.filter(f=>images.test(f))){
   assert.match(git(['ls-tree',gate,'--',file]),/^100644 blob /)
   assert.ok(Number(git(['cat-file','-s',gate+':'+file]))<500000,'Oversized sample')
 }
+// The administrator-cost projection is a type-only contract owned by #15.
+// #16 and #19 need the identical blob for standalone typechecking.
+const orderCost='src/lib/contracts/order-cost.ts'
+for(const ref of [gate,growth,finance]){
+  assert.equal(git(['rev-parse',ref+':'+orderCost]),'ea842dbf6feca8bc4d9a02852f103ca9c149c65b','Order cost contract drift')
+  assert.match(git(['ls-tree',ref,'--',orderCost]),/^100644 blob /)
+}
 // Shared price validation is owned here. Limit the extra path to the reviewed calendar guard.
 const catalog='src/lib/contracts/catalog.ts'
 const approvedDeadline=git(['rev-parse',gate+':'+catalog])==='628f63dc6c1e1bc88d340f77f29d585170ec9bcd'
-assert(changed.every(f=>images.test(f)||(f===catalog&&approvedDeadline)||/^(?:docs\/(?:ADR-001-gate0|BAO_HQ_ACCEPTANCE)\.md|src\/lib\/contracts\/operations\.ts|tests\/gate0-contracts\.test\.ts|scripts\/hq-[\w-]+\.mjs|tests\/(?:previews\/(?:handoff|preview|hq-)|hq-)[\w.-]+)$/.test(f)), 'Inspect a new shared change')
+assert(changed.every(f=>images.test(f)||f===orderCost||(f===catalog&&approvedDeadline)||/^(?:docs\/(?:ADR-001-gate0|BAO_HQ_ACCEPTANCE)\.md|src\/lib\/contracts\/operations\.ts|tests\/gate0-contracts\.test\.ts|scripts\/hq-[\w-]+\.mjs|tests\/(?:previews\/(?:handoff|preview|hq-)|hq-)[\w.-]+)$/.test(f)), 'Inspect a new shared change')
 const occupied=new Set(git(['ls-tree','-r','--name-only',gate]).split('\n'))
 const result=git(['merge-tree','--write-tree',gate,perf])
 assert.match(result,fixed)
@@ -84,6 +91,10 @@ try{
     assert.equal(git(['merge-base',sha,gate]),base,'A track now shares later commits with the integration branch')
     const scope=['--','.']
     for (const file of files(base,sha)){
+      if(file===orderCost&&['finance','growth'].includes(name)){
+        scope.push(':(exclude)'+file)
+        continue
+      }
       // Standalone downstream reviews need the exact shared calculation.
       // HQ owns this Git blob. Do not let a different path, mode or byte through.
       if (['commerce','finance','growth','enterprise'].includes(name)&&file==='src/lib/contracts/operations.ts'){
