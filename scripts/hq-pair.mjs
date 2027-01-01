@@ -224,7 +224,7 @@ ${factory}
     const expected={state:'initial',...rights,printFit:'unknown',
       details:{kind:'imageHeader',format:'png',unit:'px',width:size,height:16}}
     if(!index)expect(await current.preflight(client,key(index),pick)).toEqual(expected)
-    const lookedUp=[]
+    const lookedUp:{dealId:string,orderId:string,variantId:string}[]=[]
     const reviewed=await current.preflightWithReview(client,key(index),pick,async selected=>{
       lookedUp.push(selected)
       return []
@@ -244,7 +244,7 @@ ${factory}
       panel=page.getByRole('region',{name:'入稿・校正',exact:true})
       const signed=await client.auth.getUser()
       const actorId=signed.data.user?.id
-      expect(!signed.error&&!!actorId).toBe(true)
+      if(signed.error||!actorId)throw Error('Expected signed-in buyer for the selected proof')
       const displayed={dealId,actorId,companyId:company,orderId,variantId:orders[index].variantId,
         specRevision:orders[index].specRevision,proofId:null}
       const url=new URL('/external/packaging-file',page.url())

@@ -4,10 +4,10 @@
 // Do not transplant a handoff from the separate --sales-assigned case.
 import {isDeepStrictEqual as same} from 'node:util'
 import {isolated} from './hq-pair-shipment.mjs'
-import {createCaseInbox} from '../src/lib/growth/case-inbox.ts'
-import {readSalesIntake} from '../src/lib/growth/intake.ts'
-import {createAssignedSalesCase} from '../src/lib/growth/sales-owner.ts'
-import {talkStatus} from '../src/lib/process/talk-receipts.ts'
+import {createCaseInbox} from '../src/lib/growth/case-inbox'
+import {readSalesIntake} from '../src/lib/growth/intake'
+import {createAssignedSalesCase} from '../src/lib/growth/sales-owner'
+import {talkStatus} from '../src/lib/process/talk-receipts'
 
 /** @param {unknown} ok @param {string} step @returns {asserts ok} */
 function check(ok,step){
@@ -18,7 +18,7 @@ function check(ok,step){
  * @typedef {typeof import('../src/lib/leads/repository.ts').staffForLeads} Login
  * @typedef {NonNullable<Awaited<ReturnType<Login>>>['db']} Db
  * @param {{staff:Db,dealId:string,company:string,leadId:string,contactId:string,supplier:string,
- *   orders:readonly {orderId?:string,quoteId?:string}[]}} input
+ *   orders:readonly {orderId:string,quoteId:string}[]}} input
  */
 export async function verifyPairContact({staff,dealId,company,leadId,contactId,supplier,orders}){
   const {url}=isolated()

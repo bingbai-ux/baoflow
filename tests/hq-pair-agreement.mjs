@@ -216,5 +216,10 @@ export async function preparePair({staff,client,external,supplier,company,dealId
       s.specification.fields.packing==='20個箱入り' && s.pcs_per_carton===20 && s.gross_weight_kg===10 &&
       s.carton_width_cm===30 && s.carton_height_cm===30 && s.carton_depth_cm===30,'order matches approved cup')
   }
-  return {agreementId,subtotalJpy,taxJpy,totalJpy,orders}
+  const confirmed=orders.map(({productId,variantId,specRevision,quoteId,orderId})=>{
+    check([productId,variantId,specRevision,quoteId,orderId].every(v=>typeof v==='string'&&v.length>0),
+      'complete purchase order identity')
+    return {productId,variantId,specRevision,quoteId,orderId}
+  })
+  return {agreementId,subtotalJpy,taxJpy,totalJpy,orders:confirmed}
 }
