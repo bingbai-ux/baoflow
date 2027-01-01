@@ -5,7 +5,7 @@ import {checkedTarget} from '../scripts/local-supabase-target.cjs'
 import {isDeepStrictEqual as same} from 'node:util'
 import {todayInJapan} from '../src/lib/process/stages.ts'
 import {bindOpenInstalmentBalance,readOpenInstalmentBase} from '../src/lib/finance/customer-receipts.ts'
-import {readIssuedInstalments} from '../src/lib/commerce/portal-instalments.ts'
+import {readInvoiceInstalments,readIssuedInstalments} from '../src/lib/commerce/portal-instalments.ts'
 import {selectLine} from '../src/lib/commerce/checkout.ts'
 import {carton,paperCup,priceBook} from './fixtures/standard-cup.ts'
 import {sampleShop} from './fixtures/commerce.ts'
@@ -95,6 +95,20 @@ export async function verifyInstalments({staff,client,foreign,dealId,company,dat
   }
   const held={state:'held',canPay:false},changed={state:'changed',canPay:false}
   check(same(await readIssuedInstalments(foreign,dealId,records),held)&&!lookups&&!requests,'other company')
+  // The document route must stop before a synthetic lender can supply
+  // any amount. Use the same client-side identity and #9 packet as the page.
+  const {data:context,error}=await client.rpc('client_finance_context',{p_packet_id:invoiceId,p_token:null})
+  check(!error&&context?.packet_id===invoiceId&&context.current_price===true,'current buyer document')
+  let assigned=0
+  const ordinary={...records,async assignment(...args){
+    assigned++
+    return records.assignment(...args)
+  }}
+  check(same(await readInvoiceInstalments(foreign,invoiceId,context,ordinary),held)&&!assigned,
+    'a document does not grant another buyer access')
+  check(same(await readInvoiceInstalments(client,invoiceId,context,ordinary),held)&&assigned===1&&!lookups&&!requests,
+    'synthetic contract cannot be displayed with the invoice')
+  console.log('PASS HQ document / current invoice only. No instalment amount without issued terms.')
   const inspect=(tag,source=records)=>readIssuedInstalments(client,dealId,source,tag)
   const view=await inspect()
   check(view.state==='read'&&view.source==='synthetic'&&view.orderUpfrontJpy===1394&&view.principalJpy===2787&&
