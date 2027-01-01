@@ -2,7 +2,7 @@
 +++ b/src/app/external/packaging-file/route.ts
 @@ -1 +1,3 @@
 +import {openPrintUpload} from '@/lib/product/print-upload'
-+import {resolvePrintUpload} from '../../../../tests/hq-print-source'
++import {resolvePrintUpload} from '../../../../tests/product-print-source'
  import {createHash} from 'node:crypto'
 @@ -67,2 +69,14 @@
      const path=`${deal}/${variant}/${id}.${ext}`

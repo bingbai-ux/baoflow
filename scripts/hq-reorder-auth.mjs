@@ -21,7 +21,7 @@ const screens=[
 ]
 const business=approved||process.argv.length===3 && process.argv[2]==='--business'
 if(approved)screens.push(['src/lib/commerce/portal-purchase.ts','50c0868c07373e9c6c5ad4993b5aeea62286508c'])
-screens.push(['src/app/external/packaging-file/route.ts',printing?'fa3dfd89ede4b118058a865cc534ead082d7aad3':'4c45de19130207baf66bbce3add623f25f19c0f5'])
+screens.push(['src/app/external/packaging-file/route.ts',printing?'223ada400875eddb273cf6a1f8130b47de5f11cb':'4c45de19130207baf66bbce3add623f25f19c0f5'])
 const original=process.argv.length===3 && process.argv[2]==='--original-packing'
 const portal=original?'a59593781ace199103e81bb82f8c62c70d2517be':'0e8d89b4774d8d8a2e3b01987e05e5119709bd78'
 if((!original && !business && process.argv.length!==2) || process.env.BAO_TEST_STACK!=='isolated' ||
@@ -257,7 +257,7 @@ if(printing){
   const first="  const firstProof=await submitVersion('V1')"
   const second="  const finalProof=await submitVersion('V2')"
   replaceOnce(first,`  const {tsImport:loadPrint}=await import('tsx/esm/api')
-  const {servePrintCase}=await loadPrint(resolve(testInfo.file,'../../hq-print-source.ts'),testInfo.file)
+  const {servePrintCase}=await loadPrint(resolve(testInfo.file,'../../product-print-source.ts'),testInfo.file)
   const printer=await (async()=>{
     const priorRoot=process.cwd()
     try{

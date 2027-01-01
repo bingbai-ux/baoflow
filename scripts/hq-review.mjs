@@ -188,7 +188,7 @@ try{
     }
     if(printing){
       assert.equal(git(['rev-parse',phase1+':src/app/external/packaging-file/route.ts']),'4c45de19130207baf66bbce3add623f25f19c0f5')
-      checks.push(['print-route','src/app/external/packaging-file/route.ts','4c45de19130207baf66bbce3add623f25f19c0f5','fa3dfd89ede4b118058a865cc534ead082d7aad3'])
+      checks.push(['print-route','src/app/external/packaging-file/route.ts','4c45de19130207baf66bbce3add623f25f19c0f5','223ada400875eddb273cf6a1f8130b47de5f11cb'])
     }
     if(purchase){
       // The customer UI and the synthetic issuer are independent patches.
