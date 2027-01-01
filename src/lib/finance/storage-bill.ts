@@ -2,9 +2,13 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { readPages } from '../supabase/read-pages'
 import { storageInvoiceAmounts, validateStorageInvoice, type StorageInvoiceInput, type StorageInvoiceSnapshot } from '../utils/storage-invoice'
 import { stockId } from '../warehouse/stock-ledger'
-import { amount, check, id, instantNs, stableSnapshot } from './check'
-import { readInvoicePackets, readReceiptScope } from './factory-receipts'
+import type { OrderRef } from '../contracts/operations'
+import { traceApprovedJournal, type JournalApproval } from './accounting'
+import type { JournalCorrection } from './case-accounting'
+import { amount, check, id, instantNs, isoDay, stableSnapshot } from './check'
+import { assignedAgreement, readInvoicePackets } from './factory-receipts'
 import { readStockDeal } from './stock-source'
+import { orderedMovements, reviewWarehouseBill, type WarehouseMonth, type WarehouseContext } from './warehouse'
 
 // 022 adds the issue columns. 051 copies the approved figures into metadata.
 // Read only the fields needed for reconciliation, never the full metadata.
@@ -70,23 +74,26 @@ async function issued(db:SupabaseClient,client:string,month:string){
 // 044 gives the PO a deal and an adopted quote but no customer ID. The signed
 // customer documents anchor the company even if the case is later reassigned.
 type Purchase={id:string;deal_id:string;status:string;source_quote_id:string;factory_id:string;quantity:number;
-  revision:string;spec:string;variant:string;unit:string;frozen:number}
-async function purchase(db:SupabaseClient,dealId:string,orderId:string,scope:Awaited<ReturnType<typeof readStockDeal>>){
+  revision:string;spec:string;variant:string;unit:string;frozen:number;
+  pieces?:number;width?:number;height?:number;depth?:number;kg?:number}
+type Quote=Omit<Purchase,'source_quote_id'|'revision'|'spec'|'variant'|'unit'|'frozen'> & {
+  variant_id:string;spec_revision:string;price_revision:string|null;quantity_unit:string}
+async function purchase(db:SupabaseClient,dealId:string,orderId:string,sales:Scope|'admin'){
+  const {ref,scope:agreement}=await assignedAgreement(db,dealId,null)
+  check(uuid(ref.agreementId) && uuid(ref.clientId) && uuid(agreement.actorId) &&
+    (sales==='admin'?agreement.role==='admin':
+      agreement.role==='sales' && agreement.actorId===sales.actor && ref.clientId===sales.client),reason)
   const {data:o,error}=await db.from('factory_purchase_orders').select(
     'id,deal_id,status,source_quote_id,factory_id,quantity,revision:snapshot->>agreement_revision,'+
-    'spec:snapshot->>spec_revision,variant:snapshot->>variant_id,unit:snapshot->>quantity_unit,frozen:snapshot->quantity'
+    'spec:snapshot->>spec_revision,variant:snapshot->>variant_id,unit:snapshot->>quantity_unit,frozen:snapshot->quantity'+
+    (sales==='admin'?',pieces:snapshot->pcs_per_carton,width:snapshot->carton_width_cm,height:snapshot->carton_height_cm,'+
+      'depth:snapshot->carton_depth_cm,kg:snapshot->gross_weight_kg':'')
   ).eq('deal_id',dealId).eq('id',orderId).single<Purchase>()
   check(!error && o?.id===orderId && o.deal_id===dealId && o.status==='ordered' && uuid(o.source_quote_id) &&
     uuid(o.factory_id) && uuid(o.revision) && uuid(o.spec) && uuid(o.variant) && amount(o.quantity,1) &&
     o.quantity===o.frozen,reason)
-  const selected=await db.from('order_agreements').select('id,deal_id,status,seq')
-    .eq('deal_id',dealId).eq('status','agreed').single()
-  const a=selected.data
-  check(!selected.error && a?.deal_id===dealId && a.status==='agreed' && uuid(a.id) && amount(a.seq,1),reason)
-  const ref={dealId,clientId:scope.client,agreementId:a.id,seq:a.seq}
-  const agreement=await readReceiptScope(db,ref)
   const line=agreement.lines.find(l=>l.quote_id===o.source_quote_id)
-  check(agreement.role==='sales' && agreement.actorId===scope.actor && agreement.revision===o.revision &&
+  check(agreement.revision===o.revision &&
     line && line.quantity===o.quantity && line.quantity_unit===o.unit &&
     (line.spec_revision===undefined || line.spec_revision===o.spec),reason)
   const invoice=await readInvoicePackets(db,ref,agreement)
@@ -94,13 +101,18 @@ async function purchase(db:SupabaseClient,dealId:string,orderId:string,scope:Awa
   const decision=await db.from('client_document_responses').select('packet_id,decision')
     .eq('packet_id',invoice.approvalId).single()
   check(!decision.error && decision.data?.packet_id===invoice.approvalId && decision.data.decision==='approved',reason)
-  const quote=await db.from('deal_quotes').select('id,deal_id,status,factory_id,variant_id,spec_revision,price_revision,quantity,quantity_unit')
-    .eq('deal_id',dealId).eq('id',o.source_quote_id).single()
+  const quote=await db.from('deal_quotes').select(
+    'id,deal_id,status,factory_id,variant_id,spec_revision,price_revision,quantity,quantity_unit'+
+    (sales==='admin'?',pieces:factory_response->line->pcs_per_carton,width:factory_response->line->carton_w_cm,'+
+      'height:factory_response->line->carton_h_cm,depth:factory_response->line->carton_d_cm,kg:factory_response->line->gross_weight_kg':''))
+    .eq('deal_id',dealId).eq('id',o.source_quote_id).single<Quote>()
   const q=quote.data
   check(!quote.error && q?.id===o.source_quote_id && q.deal_id===dealId && q.status==='approved' &&
     q.factory_id===o.factory_id && q.variant_id===o.variant && q.spec_revision===o.spec && q.quantity===o.quantity &&
     q.quantity_unit===o.unit && (q.price_revision===null?q.id:q.price_revision)===line.price_revision,reason)
-  return stableSnapshot({ref,agreement,invoice,o,q})
+  if(sales==='admin')for(const k of ['pieces','width','height','depth','kg'] as const)
+    check(typeof o[k]==='number' && o[k]===q[k],reason)
+  return {ref,agreement,invoice,o,q}
 }
 
 // A selected purchase must be current on both sides of the company read,
@@ -111,11 +123,11 @@ async function checkedCompany<T>(db:SupabaseClient,dealId:string,month:string,
   check(typeof window==='undefined' && id(month) && /^(?!0000)\d{4}-(0[1-9]|1[0-2])$/.test(month) &&
     (!selected || uuid(selected.orderId)),reason)
   const scope=await readStockDeal(db,dealId)
-  const before=selected && await purchase(db,dealId,selected.orderId,scope)
+  const before=selected && stableSnapshot(await purchase(db,dealId,selected.orderId,scope))
   const stamp=stableSnapshot(await observe(scope))
   const latest=await observe(scope)
   check(stamp===stableSnapshot(latest),reason)
-  if(selected)check(before===await purchase(db,dealId,selected.orderId,scope),reason)
+  if(selected)check(before===stableSnapshot(await purchase(db,dealId,selected.orderId,scope)),reason)
   check((await readStockDeal(db,dealId,scope.client)).actor===scope.actor,reason)
   return latest
 }
@@ -185,4 +197,168 @@ export async function readCurrentStorageEstimateByPurchase(db:SupabaseClient,dea
     check(month===currentMonth(),reason)
     return {state:'reference',scope:'company',month,basis:'current-cartons',storageJpy} as const
   }catch{return held}
+}
+
+// A 051 invoice covers a company month. The PO is a cross-check only. Neither
+// the issuer name nor a journal's project code is authority to allocate it.
+// All owners return their own retained binding. No email, raw snapshot,
+// recipient, account, grant, forecast or customer usage goes to a reader.
+type Lookup=Readonly<{dealId:string;orderId:string;month:string;asOf:string}>
+type StorageKey=Lookup & OrderRef & Readonly<{
+  actorId:string;companyId:string;agreementRevision:string;variantId:string;specRevision:string
+  quoteId:string;supplierId:string;units:number;unit:string;priceRevision:string
+  billingId:string;invoiceId:string;invoiceVersion:number;number:string;issuedAt:string;requestId:string;confirmedBy:string
+  issuer:string;registration:string;reportId:string;issueDate:string;dueDate:string;totalJpy:number
+}>
+type Part<T>=(lookup:Lookup)=>Promise<Readonly<{key:StorageKey;record:T;invalidated:AbortSignal}>|null>
+type MonthlyEvidence=Readonly<{scope:'company';complete:true;reportRevision:number;statement:WarehouseMonth
+  receipts:readonly {shipmentId:string;lineId:string;movementId:string}[]}>
+type Amendment=Pick<JournalCorrection,'evidenceId'|'status'|'coverage'|'before'|'after'>
+export interface StorageAccountingRecords {
+  contract:Part<Pick<WarehouseContext,'terms'|'offer'>>
+  warehouse:Part<MonthlyEvidence>
+  approvals:Part<Readonly<{officeId:string;closedThrough:string;complete:true;monthly:MonthlyEvidence;terms:WarehouseContext['terms']
+    versions:readonly JournalApproval[];corrections:readonly Amendment[]}>>
+  book:Part<Parameters<typeof traceApprovedJournal>[1]>
+}
+
+const same=(left:unknown,right:unknown)=>stableSnapshot(left)===stableSnapshot(right)
+type Movement=WarehouseMonth['movements'][number] & {deal_id:string|null;created_by:string}
+type ReceiptLine={id:string;shipment_id:string;item_id:string;quantity_unit:string;expected_quantity:number
+  received_quantity:number;inbound_shipments:{id:string;client_id:string;deal_id:string;purchase_order_id:string
+    status:string;received_at:string;received_by:string}}
+
+// Conservative first path: one dedicated item, no opening balance, the entire
+// PO received in the certified month. Do not infer a historical count from
+// current inventory or divide a shared company invoice between orders.
+async function monthlyReceipts(db:SupabaseClient,key:StorageKey,monthly:MonthlyEvidence){
+  const report=monthly.statement
+  check(uuid(report.itemId) && report.openingUnits===0 && report.clientId===key.clientId &&
+    report.specRevision===key.specRevision && report.unit===key.unit && report.month===key.month,reason)
+  const next=new Date(key.month+'-01T00:00:00Z')
+  next.setUTCMonth(next.getUTCMonth()+1)
+  const [receipts,movements,forward,direct,owner]=await Promise.all([
+    readPages<ReceiptLine>((start,end)=>db.from('inbound_shipment_items').select(
+      'id,shipment_id,item_id,quantity_unit,expected_quantity,received_quantity,'+
+      'inbound_shipments(id,client_id,deal_id,purchase_order_id,status,received_at,received_by)',{count:'exact'})
+      .eq('item_id',report.itemId).order('id').range(start,end).returns<ReceiptLine[]>()),
+    readPages<Movement>((start,end)=>db.from('inventory_transactions').select(
+      'id,item_id,deal_id,quantity_unit,tx_type,quantity_delta,occurred_on,created_at,created_by',{count:'exact'})
+      .eq('item_id',report.itemId).lt('occurred_on',next.toISOString().slice(0,10))
+      .order('id').range(start,end).returns<Movement[]>()),
+    db.from('inbound_shipments').select('id',{head:true,count:'exact'}).eq('purchase_order_id',key.orderId),
+    db.from('shipment_plans').select('id',{head:true,count:'exact'}).eq('order_id',key.orderId),
+    db.from('inventory_items').select('id,client_id,deal_id,unit').eq('id',report.itemId)
+      .eq('client_id',key.clientId).eq('deal_id',key.dealId).single(),
+  ])
+  check(!receipts.error && !movements.error && receipts.rows.length>0 && !forward.error &&
+    forward.count===receipts.rows.length && monthly.receipts.length===forward.count &&
+    !direct.error && direct.count===0 && !owner.error && owner.data?.id===report.itemId &&
+    owner.data.client_id===key.clientId && owner.data.deal_id===key.dealId && owner.data.unit===key.unit,reason)
+  const inbound=new Map<string,string>(),ids=new Set<string>()
+  const stamp=(actor:string,t:string,n:number)=>JSON.stringify([actor,String(instantNs(t)),n])
+  let received=0
+  for(const r of receipts.rows){
+    const s=r.inbound_shipments
+    check(uuid(r.id) && uuid(s?.id) && !ids.has(s.id) && s.id===r.shipment_id && s.client_id===key.clientId &&
+      s.deal_id===key.dealId && s.purchase_order_id===key.orderId && s.status==='received' && uuid(s.received_by) &&
+      r.item_id===report.itemId && r.quantity_unit===key.unit && amount(r.received_quantity,1) &&
+      r.received_quantity===r.expected_quantity,reason)
+    const proof=monthly.receipts.find(l=>l.shipmentId===s.id && l.lineId===r.id)
+    check(proof && uuid(proof.movementId),reason)
+    inbound.set(stamp(s.received_by,s.received_at,r.received_quantity),proof.movementId)
+    ids.add(s.id)
+    received+=r.received_quantity
+  }
+  check(received===key.units && inbound.size===ids.size,reason)
+  const posted=movements.rows.map(({created_by,deal_id,...m})=>{
+    check(uuid(m.id) && uuid(created_by) && (deal_id===null || deal_id===key.dealId),reason)
+    if(m.tx_type==='inbound'){
+      const keyOfReceipt=stamp(created_by,m.created_at,m.quantity_delta)
+      check(deal_id===key.dealId && inbound.get(keyOfReceipt)===m.id && inbound.delete(keyOfReceipt),reason)
+    }
+    return m
+  })
+  const ordered=(rows:WarehouseMonth['movements'])=>orderedMovements(report,rows,key.issuedAt,key.month)
+    .map(m=>({...m,created_at:String(instantNs(m.created_at))}))
+  check(!inbound.size && same(ordered(posted),ordered(report.movements)),reason)
+  return {receipts:receipts.rows,movements:movements.rows}
+}
+
+// The approved journal and each whole correction must be independently
+// available. Journal revisions never create a new invoice or bank receipt.
+function matchStorageJournal(key:StorageKey,monthly:MonthlyEvidence,
+  approval:NonNullable<Awaited<ReturnType<StorageAccountingRecords['approvals']>>>['record'],
+  book:Parameters<typeof traceApprovedJournal>[1]){
+  const {versions,corrections}=approval
+  check(approval.complete===true && same(approval.monthly,monthly) && approval.officeId===book.mapping.officeId &&
+    approval.closedThrough===book.mapping.closedThrough && corrections.length===versions.length-1,reason)
+  const trace=traceApprovedJournal({role:'admin',actorId:key.actorId},book,versions,key.asOf)
+  const seen=new Set<string>()
+  for(const version of versions){
+    const s=version.source
+    check(s.kind==='storage' && s.state==='matched' && s.companyId===key.companyId && s.dealId===key.dealId &&
+      s.sourceId===key.invoiceId && s.originalId===key.reportId && s.partyId===key.clientId &&
+      s.amount.currency==='JPY' && s.amount.minor===key.totalJpy && s.bankReference===null,reason)
+    if(s.revision===1){check(s.postedOn===key.issueDate,reason);continue}
+    const change=corrections.find(c=>c.after.externalId===version.externalId)
+    check(change && id(change.evidenceId) && !seen.has(change.evidenceId) && change.status==='approved' &&
+      change.coverage==='whole' && same(change.after,version) &&
+      same(change.before,versions.find(v=>v.externalId===s.replaces)),reason)
+    seen.add(change.evidenceId)
+  }
+  return trace
+}
+
+export async function readStorageAccounting(db:SupabaseClient,dealId:string,orderId:string,month:string,asOf:string,
+  sources:StorageAccountingRecords|null){
+  const blocked={canPost:false,canIssue:false,canPay:false,canRetry:false,orderShareJpy:null,bankReceivedJpy:null} as const
+  try{
+    check(typeof window==='undefined' && sources && uuid(dealId) && uuid(orderId) && isoDay(asOf) &&
+      id(month) && /^(?!0000)\d{4}-(0[1-9]|1[0-2])$/.test(month) && month<asOf.slice(0,7),reason)
+    const original=await purchase(db,dealId,orderId,'admin')
+    const {ref,agreement,o,q}=original
+    const row=await issued(db,ref.clientId,month),bill=row.snapshot
+    const registration=bill.issuer.registration_number
+    check(id(registration) && bill.input.issue_date<=asOf && bill.input.issue_date.slice(0,7)>month &&
+      new Date(bill.created_at).toLocaleDateString('sv-SE',{timeZone:'Asia/Tokyo'})<=asOf,reason)
+    const lookup={dealId,orderId,month,asOf}
+    const key:StorageKey={...lookup,...ref,actorId:agreement.actorId,companyId:agreement.issuerId,
+      agreementRevision:agreement.revision,variantId:o.variant,specRevision:o.spec,quoteId:o.source_quote_id,
+      supplierId:o.factory_id,units:o.quantity,unit:o.unit,priceRevision:q.price_revision??q.id,
+      billingId:row.id,invoiceId:row.invoice_document_id,invoiceVersion:bill.version,number:bill.document_number,
+      issuedAt:bill.created_at,requestId:row.request_id,confirmedBy:bill.confirmed_by,
+      issuer:bill.issuer.name,registration,reportId:bill.input.basis,
+      issueDate:bill.input.issue_date,dueDate:bill.input.due_date,totalJpy:row.total_amount}
+    const guards:AbortSignal[]=[]
+    async function read<T>(owner:Part<T>){
+      const part=await owner.call(sources,{...lookup})
+      check(part && same(part.key,key) && part.invalidated instanceof AbortSignal &&
+        !part.invalidated.aborted && part.record!=null,reason)
+      guards.push(part.invalidated)
+      return structuredClone(part.record)
+    }
+    const warehouse=async()=>{
+      const {terms,offer}=await read(sources.contract)
+      const pack=terms.master.packing
+      check(pack.unitsPerCarton===o.pieces && pack.outerMm.width/10===o.width && pack.outerMm.height/10===o.height &&
+        pack.outerMm.length/10===o.depth && pack.grossGrams/1000===o.kg,reason)
+      const monthly=await read(sources.warehouse)
+      check(offer.price===null && monthly.scope==='company' && monthly.complete===true && amount(monthly.reportRevision,1),reason)
+      reviewWarehouseBill({role:'admin',actorId:key.actorId},offer,terms,monthly.statement,bill,'approved')
+      const posted=await monthlyReceipts(db,key,monthly)
+      return {terms,offer,monthly,posted}
+    }
+    const first=await warehouse()
+    const approvals=await read(sources.approvals),book=await read(sources.book)
+    check(same(first.terms,approvals.terms),reason)
+    const journal=matchStorageJournal(key,first.monthly,approvals,book)
+    check(same(first,await warehouse()) && same(approvals,await read(sources.approvals)) &&
+      same(book,await read(sources.book)) && same(row,await issued(db,ref.clientId,month)) &&
+      same(original,await purchase(db,dealId,orderId,'admin')) &&
+      same(agreement,(await assignedAgreement(db,dealId,ref)).scope) && !guards.some(g=>g.aborted),reason)
+    return {state:'read',scope:'company',month,invoiceVersion:bill.version,invoiceJpy:bill.total,
+      reportRevision:first.monthly.reportRevision,journal,activeCount:journal.state==='active'?1:0,
+      matchedInvoiceJpy:journal.state==='active'?bill.total:null,...blocked} as const
+  }catch{return {state:'held',invoiceJpy:null,matchedInvoiceJpy:null,journal:null,activeCount:null,...blocked} as const}
 }

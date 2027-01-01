@@ -73,8 +73,8 @@ export function orderedMovements(holding:Holding,rows:readonly Movement[],throug
 // carton count from live stock, proposed shipping dates or the order quantity.
 type MonthlyTerms=StorageTerms & {taxRate:number; holding:Holding; master:StockMaster}
 export function reviewWarehouseBill(actor:StaffScope,offer:CatalogOffer,
-  terms:MonthlyTerms,statement:WarehouseMonth,bill:StorageInvoiceSnapshot) {
-  return checkedMonth(actor,offer,terms,statement,bill,'synthetic')
+  terms:MonthlyTerms,statement:WarehouseMonth,bill:StorageInvoiceSnapshot,basis:'synthetic'|'approved'='synthetic') {
+  return checkedMonth(actor,offer,terms,statement,bill,basis)
 }
 function checkedMonth(actor:StaffScope,offer:CatalogOffer,terms:MonthlyTerms,
   statement:WarehouseMonth,bill:StorageInvoiceSnapshot,basis:'synthetic'|'approved') {

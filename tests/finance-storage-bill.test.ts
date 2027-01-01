@@ -1,9 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
-import { readCompanyStorageBill, readCurrentStorageEstimateByPurchase, readStorageBillByPurchase } from '../src/lib/finance/storage-bill'
+import { readCompanyStorageBill, readCurrentStorageEstimateByPurchase, readStorageBillByPurchase,
+  readStorageAccounting, type StorageAccountingRecords } from '../src/lib/finance/storage-bill'
+import { accountingReview, mockAccounting, type JournalApproval, type JournalReceipt } from '../src/lib/finance/accounting'
 import { storageInvoiceAmounts } from '../src/lib/utils/storage-invoice'
-import { bill } from './fixtures/finance-warehouse'
+import { bill, terms, statement } from './fixtures/finance-warehouse'
 
 const id=(n:number)=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0')
 const [sales,client,deal,other,issuer]=[1,2,3,4,5].map(id)
@@ -66,7 +68,7 @@ function project(record:unknown,projection:string){
 
 // The real query builder uses only this local read transport. Deliberately
 // allow an out-of-scope row to test independent checks on the returned data.
-function local(x:Data,visit?:(table:string,n:number)=>void){
+function local(x:Data,visit?:(table:string,n:number)=>void,actual?:ReturnType<typeof posted>){
   const calls:string[]=[]
   const touch=(table:string)=>{
     calls.push(table)
@@ -74,6 +76,28 @@ function local(x:Data,visit?:(table:string,n:number)=>void){
   }
   const fake:typeof fetch=async(raw,init)=>{
     const url=new URL(String(raw)),table=url.pathname.split('/').at(-1)!,q=url.searchParams
+    if(actual && ['inventory_items','inbound_shipment_items','inventory_transactions',
+      'shipment_plans','inbound_shipments'].includes(table)){
+      touch(table)
+      const fields=q.get('select')!
+      assert.doesNotMatch(fields,/quantity_on_hand|cartons_on_hand|contact|price|bank|address|note/)
+      if(table==='inventory_items'){
+        assert.equal(init?.method,'GET')
+        assert.equal(q.get('id'),'eq.'+item)
+        return Response.json(actual.item)
+      }
+      assert.match(new Headers(init?.headers).get('prefer')!,/count=exact/)
+      if(table==='shipment_plans'||table==='inbound_shipments'){
+        assert.equal(init?.method,'HEAD')
+        assert.equal(q.get(table==='shipment_plans'?'order_id':'purchase_order_id'),'eq.'+orderId)
+        return new Response(null,{headers:{'content-range':'*/'+(table==='shipment_plans'?actual.direct:actual.forward)}})
+      }
+      assert.equal(init?.method,'GET')
+      assert.equal(q.get('item_id'),'eq.'+item)
+      if(table==='inventory_transactions')assert.equal(q.get('occurred_on'),'lt.2026-01-01')
+      const rows=table==='inventory_transactions'?actual.movement:actual.lines
+      return Response.json(rows,{headers:{'content-range':'*/'+rows.length}})
+    }
     if(table==='inventory_items'){
       assert.equal(q.get('client_id'),'eq.'+client)
       assert.match(new Headers(init?.headers).get('prefer')!,/count=exact/)
@@ -148,7 +172,7 @@ function local(x:Data,visit?:(table:string,n:number)=>void){
     touch('user')
     return {data:{user:x.actor?{id:x.actor}:null},error:null}
   }}} as unknown as SupabaseClient
-  return {calls,read:(key=deal,period=month)=>readCompanyStorageBill(db,key,period),
+  return {db,calls,read:(key=deal,period=month)=>readCompanyStorageBill(db,key,period),
     estimate:(period=month)=>readCurrentStorageEstimateByPurchase(db,deal,orderId,period),
     byOrder:(key=orderId,period=month)=>readStorageBillByPurchase(db,deal,key,period)}
 }
@@ -404,5 +428,163 @@ test('保管料参考額 | 201件を再読。合計不変の訂正・料金変�
     const y=example()
     const session=local(y,(name,n)=>{if(name==='company-count' && n===2)change(y)})
     assert.deepEqual(await session.estimate(),held,String(i))
+  }
+})
+
+const item=id(31),officer=id(22),asOf='2026-01-08',officeId='office'
+function posted(){
+  const movement=[100,-8,-2].map((quantity_delta,i)=>({id:id(40+i),item_id:item,quantity_unit:'個',
+    quantity_delta,tx_type:i?'outbound':'inbound',occurred_on:statement.movements[i].occurred_on,
+    created_at:statement.movements[i].created_at,created_by:id(45),deal_id:i?null:deal}))
+  return {item:{id:item,client_id:client,deal_id:deal,unit:'個'},movement,forward:1,direct:0,
+    lines:[{id:id(33),shipment_id:id(32),item_id:item,quantity_unit:'個',expected_quantity:100,received_quantity:100,
+      inbound_shipments:{id:id(32),client_id:client,deal_id:deal,purchase_order_id:orderId,status:'received',
+        received_at:'2025-12-03T18:00:00+09:00',received_by:id(45)}}]}
+}
+
+function storageCase(last:'correct'|'cancel'='correct'){
+  const data=example(),actual=posted()
+  Object.assign(data.order.snapshot,{pcs_per_carton:100,carton_width_cm:23,carton_height_cm:33,carton_depth_cm:23,
+    gross_weight_kg:1.38})
+  Object.assign(data.quote,{factory_response:{line:{pcs_per_carton:100,carton_w_cm:23,carton_h_cm:33,
+    carton_d_cm:23,gross_weight_kg:1.38}}})
+  data.actor=data.deal.sales_user_id=officer
+  data.profile={id:officer,role:'admin'}
+  // The warehouse and the accounts office retain their own signed reference.
+  // No value is reconstructed by echoing the application's lookup request.
+  const key={actorId:officer,companyId:issuer,dealId:deal,clientId:client,orderId,agreementId:id(16),seq:1,
+    agreementRevision:id(15),variantId:id(13),specRevision:id(14),quoteId:id(12),supplierId:id(11),
+    priceRevision:id(17),units:100,unit:'個',billingId:id(7),invoiceId:id(6),invoiceVersion:1,requestId:id(8),confirmedBy:issuer,
+    number:'STI-202601-001',issuedAt:'2026-01-05T00:00:00Z',issuer:'BAO demo',registration:'demo-id',
+    issueDate:'2026-01-05',dueDate:'2026-01-31',reportId:'warehouse-ledger-12',totalJpy:407,month,asOf}
+  const holding={...terms.holding,clientId:client,itemId:item,specRevision:id(14)}
+  const product={...terms.master.product,specRevision:id(14),basis:{kind:'approved' as const,reference:'test-product'}}
+  const packing={...terms.master.packing,specRevision:id(14),basis:{kind:'approved' as const,reference:'test-pack'}}
+  const contract={terms:{...terms,clientId:client,holding,master:structuredClone({product,packing})},
+    offer:{product,packing,price:null}}
+  const report={...statement,...holding,movements:statement.movements.map((m,i)=>({
+    ...m,id:id(40+i),item_id:item,quantity_delta:[100,-8,-2][i]}))}
+  const monthly={scope:'company',complete:true,statement:report,reportRevision:3,
+    receipts:[{shipmentId:id(32),lineId:id(33),movementId:id(40)}]} as const
+  const actor={role:'admin' as const,actorId:officer}
+  const mapping={companyId:issuer,officeId,partyId:client,dealId:deal,bankCompanyId:issuer,
+    partner:'test',project:'test',department:'test',account:'storage',taxCategory:'test',closedThrough:'2026-01-05'}
+  const versions:JournalApproval[]=[],entries:JournalReceipt[]=[]
+  for(const revision of [1,2]){
+    const map={...mapping,closedThrough:revision===1?'2025-12-31':mapping.closedThrough}
+    const source={companyId:issuer,kind:'storage',sourceId:id(6),revision,partyId:client,dealId:deal,
+      originalId:'warehouse-ledger-12',bankReference:null,postedOn:revision===1?'2026-01-05':'2026-01-07',
+      amount:{currency:'JPY',minor:407},carryingJpy:407,settledJpy:407,feeJpy:0,state:'matched',
+      action:revision===1?'propose':last,replaces:entries.at(-1)?.externalId??null} as const
+    const draft=accountingReview(actor,source,map,mockAccounting(officeId,entries),[])
+    assert.equal(draft.state,'draft')
+    const externalId='storage-test-'+revision
+    entries.push({...draft.candidate,externalId})
+    versions.push({approvalId:'test-'+revision,status:'approved',source,mapping:map,externalId})
+  }
+  const book=structuredClone({mapping,source:versions[1].source,entries,prior:entries.map(attempt=>({attempt,result:'accepted' as const}))})
+  const changes=structuredClone([{evidenceId:'correction',status:'approved' as const,coverage:'whole' as const,
+    before:versions[0],after:versions[1]}])
+  const approvals={complete:true as const,officeId,closedThrough:mapping.closedThrough,
+    monthly:structuredClone(monthly),terms:structuredClone(contract.terms),versions,corrections:changes}
+  const grant=new AbortController()
+  const calls:string[]=[]
+  function owner<T>(name:string,record:T,binding=structuredClone(key)){
+    return async (lookup:Parameters<StorageAccountingRecords['book']>[0])=>{
+      calls.push(name)
+      assert.deepEqual(lookup,{dealId:deal,orderId,month,asOf})
+      return {key:binding,invalidated:grant.signal,record}
+    }
+  }
+  const sources:StorageAccountingRecords={contract:owner('contract',contract),warehouse:owner('warehouse',monthly),
+    approvals:owner('approvals',approvals),book:owner('book',book,key)}
+  const open=(visit?:(table:string,n:number)=>void)=>{
+    const {db,calls}=local(data,visit,actual)
+    return {calls,read:(input:StorageAccountingRecords|null=sources)=>readStorageAccounting(db,deal,orderId,month,asOf,input)}
+  }
+  return {data,actual,contract,monthly,book,approvals,grant,calls,sources,open,key}
+}
+
+test('担当管理者 | 発注100個の実入庫・月末90個2箱と法人請求407円。会計訂正後も1件で仕入・着金に加えない',async()=>{
+  const {open,actual,data,monthly,approvals,book,calls}=storageCase()
+  const before=structuredClone({actual,data,monthly,approvals,book})
+  const session=open(),result=await session.read()
+  assert.equal(result.state,'read')
+  assert.deepEqual([result.scope,result.invoiceJpy,result.matchedInvoiceJpy,result.invoiceVersion,result.reportRevision,
+    result.activeCount,result.bankReceivedJpy,result.orderShareJpy,result.canPost,result.canIssue,result.canPay,result.canRetry],
+  ['company',407,407,1,3,1,null,null,false,false,false,false])
+  assert.deepEqual(result.journal.versions.map(v=>[v.action,v.afterClose]),[['propose',false],['correct',true]])
+  assert.doesNotMatch(JSON.stringify(result),/email|payment_details|evidenceId|buyer|usage|00000000-|consent/i)
+  for(const name of ['contract','warehouse','approvals','book'])assert.equal(calls.filter(v=>v===name).length,2)
+  for(const name of ['inventory_transactions','inbound_shipment_items','factory_purchase_orders','storage_billing'])
+    assert.equal(session.calls.filter(v=>v===name).length,2)
+  assert.deepEqual(await session.read(),result)
+  assert.deepEqual({actual,data,monthly,approvals,book},before)
+  const cancel=await storageCase('cancel').open().read()
+  assert.equal(cancel.state,'read')
+  assert.deepEqual([cancel.journal.state,cancel.invoiceJpy,cancel.matchedInvoiceJpy,cancel.activeCount],['cancelled',407,null,0])
+})
+
+test('担当管理者 | 権限外の会計開示なし。営業の同意・実棚照会を代行せず、原本なしは保留',async()=>{
+  for(const role of ['sales','client','factory','other-admin']){
+    const x=storageCase()
+    if(role==='other-admin')x.data.deal.sales_user_id=other
+    else x.data.profile.role=role
+    const s=x.open()
+    assert.equal((await s.read()).state,'held')
+    assert.ok(!s.calls.includes('storage_billing'))
+    assert.deepEqual(x.calls,[])
+  }
+  const x=storageCase()
+  assert.deepEqual(await local(x.data).byOrder(),held)
+  assert.equal((await x.open().read(null)).state,'held')
+  for(const owner of ['contract','warehouse','book','approvals'] as const){
+    const result=await x.open().read({...x.sources,[owner]:async()=>null})
+    assert.deepEqual([result.state,result.matchedInvoiceJpy,result.activeCount,result.journal],['held',null,null,null])
+  }
+})
+
+test('担当管理者 | 同額の別原本・入庫付替え・合意版・訂正根拠・未着や混載を拒否し途中変更も返さない',async()=>{
+  type Example=ReturnType<typeof storageCase>
+  const edits:((x:Example)=>void)[]=[
+    x=>x.key.orderId=other,x=>x.key.agreementRevision=other,x=>x.key.invoiceId=other,x=>x.key.registration='other',
+    x=>x.data.row.request_id=other,x=>Object.assign(x.data.order.snapshot,{pcs_per_carton:200}),
+    x=>Object.assign(x.data.order.snapshot,{gross_weight_kg:1.3}),
+    x=>{
+      Object.assign(x.data.order.snapshot,{carton_width_cm:30})
+      Object.assign(x.data.quote,{factory_response:{line:{pcs_per_carton:100,carton_w_cm:30,carton_h_cm:33,
+        carton_d_cm:23,gross_weight_kg:1.38}}})
+    },
+    x=>x.data.order.snapshot.agreement_revision=other,x=>x.actual.forward++,x=>x.actual.direct++,
+    x=>x.actual.item.client_id=other,x=>x.actual.lines[0].inbound_shipments.status='in_transit',
+    x=>x.actual.lines[0].inbound_shipments.purchase_order_id=other,
+    x=>x.actual.lines[0].shipment_id=x.actual.lines[0].inbound_shipments.id=other,
+    x=>x.actual.lines[0].inbound_shipments.received_by=other,x=>x.actual.movement[2].id=other,
+    x=>{x.actual.movement[1].quantity_delta++;x.actual.movement[2].quantity_delta--},
+    x=>x.monthly.statement.movements[0].id=other,x=>x.monthly.statement.countedCartons++,
+    x=>x.contract.terms.revision='other',x=>x.contract.terms.monthly_rate=126,
+    x=>x.approvals.corrections.pop(),x=>x.approvals.versions.reverse().pop(),
+    x=>x.approvals.closedThrough='2026-01-06',x=>x.book.entries.push(x.book.entries[0]),
+    x=>x.book.entries.pop(),x=>x.book.mapping.officeId='other',x=>x.grant.abort(),
+  ]
+  for(const [i,edit] of edits.entries()){
+    const x=storageCase()
+    edit(x)
+    const result=await x.open().read()
+    assert.deepEqual([result.state,result.invoiceJpy,result.matchedInvoiceJpy,result.activeCount],['held',null,null,null],String(i))
+  }
+  for(const table of ['storage_billing','inventory_transactions','factory_purchase_orders','profiles','deal_quotes']){
+    const x=storageCase()
+    const s=x.open((name,n)=>{
+      if(name!==table || n!==2)return
+      if(name==='storage_billing')x.data.row.request_id=other
+      if(name==='inventory_transactions')x.actual.movement[0].created_by=other
+      if(name==='factory_purchase_orders')x.grant.abort()
+      if(name==='deal_quotes')x.data.deal.sales_user_id=other
+      if(name==='profiles')x.data.profile.role='sales'
+    })
+    const result=await s.read()
+    assert.equal(result.state,'held',table)
+    assert.equal(s.calls.filter(n=>n===table).length,2)
   }
 })
