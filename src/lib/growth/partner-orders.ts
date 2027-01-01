@@ -121,8 +121,21 @@ export type IssuedSalesSeries=Readonly<{
   invalidated:AbortSignal
 }>
 
+// Contract and allocation claims are a separate current read, never a
+// distribution decision or proof of payment. The issuer withdraws the
+// snapshot on any change, including a correction at the same amount.
+export type IssuedReferralClaim=Pick<IssuedSalesPosting,'ownerId'|'target'|'ref'|'edition'|'period'|'invalidated'> &
+  Pick<Outcome,'allocations'|'first'|'wonOn'|'bookedJpy'|'returnedNetJpy'|'freightNetJpy'> &
+  Readonly<{contracts:NonNullable<Case['contracts']>}>
+
+function claimKey({ownerId,target,ref,edition,period,first,wonOn,bookedJpy,returnedNetJpy,freightNetJpy}:
+  IssuedSalesPosting|IssuedReferralClaim){
+  return stableRecord([ownerId,target,ref,edition,period,first,wonOn,bookedJpy,returnedNetJpy,freightNetJpy])
+}
+
 export function bindSalesPostingHistory(db:Source<'ownerDb'>,ownerId:string,
-  read:(actor:StaffScope,target:CrmTarget)=>Promise<IssuedSalesPosting|IssuedSalesSeries|null>):SalesPartnerSource['history']{
+  read:(actor:StaffScope,target:CrmTarget)=>Promise<IssuedSalesPosting|IssuedSalesSeries|null>,
+  referral?:(actor:StaffScope,target:CrmTarget)=>Promise<IssuedReferralClaim|null>):SalesPartnerSource['history']{
   return async(actor,key)=>{
     if(typeof window!=='undefined'||actor.role!=='sales'||actor.actorId!==ownerId||!canonicalId(ownerId))return null
     const selected=structuredClone(key),scope=stableRecord(selected)
@@ -154,10 +167,13 @@ export function bindSalesPostingHistory(db:Source<'ownerDb'>,ownerId:string,
     }
     const signals=postings.map(p=>p.invalidated),root=issued.invalidated
     const invalidated=group?AbortSignal.any([root,...signals]):root
+    const acquired=first?.state==='recognized'
+    const claims:{record:IssuedReferralClaim;signal:AbortSignal;stamp:string}[]=[]
     const stamp=stableRecord(issued)
     const current=()=>!invalidated.aborted&&actor.role==='sales'&&actor.actorId===ownerId&&stableRecord(key)===scope&&
       (!group||issued.postings===postings&&issued.enquiries===enquiries)&&
-      issued.invalidated===root&&postings.every((p,i)=>p.invalidated===signals[i])&&stableRecord(issued)===stamp
+      issued.invalidated===root&&postings.every((p,i)=>p.invalidated===signals[i])&&stableRecord(issued)===stamp&&
+      claims.every(({record,signal,stamp})=>record.invalidated===signal&&!signal.aborted&&stableRecord(record)===stamp)
     const cases:Case[]=[]
     for(const row of postings){
       if(!current())return null
@@ -185,7 +201,25 @@ export function bindSalesPostingHistory(db:Source<'ownerDb'>,ownerId:string,
           archived:false,mismatched:false,missing_evidence:false,
           term_revision:origin.selectedRevision,referral_check:origin.check}}
       projectOutcome(lead,outcome,order)
-      cases.push({target,edition,outcome,purchase:null,recipient:null,contracts:null,expenses:null})
+      // Only a recognized order with a current #9 candidate may open the
+      // private contract source. compareRewards still verifies the split,
+      // independent reviewer and payment records after route confirmation.
+      let contracts:Case['contracts']=null
+      let sale=outcome
+      if(referral&&acquired&&state==='recognized'&&origin.check==='verify'&&origin.selectedRevision!==null){
+        if(!current())return null
+        const record=await referral({role:'sales',actorId:ownerId},structuredClone(target))
+        if(record){
+          if(claimKey(record)!==claimKey(row)||!(record.invalidated instanceof AbortSignal)||
+            !Array.isArray(record.contracts)||!record.contracts.length||!Array.isArray(record.allocations)||
+            record.allocations.length!==record.contracts.length||
+            !record.allocations.some(a=>a.termRevision===origin.selectedRevision))return null
+          claims.push({record,signal:record.invalidated,stamp:stableRecord(record)})
+          contracts=structuredClone(record.contracts)
+          sale={...outcome,allocations:structuredClone(record.allocations)}
+        }
+      }
+      cases.push({target,edition,outcome:sale,purchase:null,recipient:null,contracts,expenses:null})
     }
     for(const enquiry of enquiries){
       if(!current())return null
@@ -198,7 +232,8 @@ export function bindSalesPostingHistory(db:Source<'ownerDb'>,ownerId:string,
         purchase:null,recipient:null,contracts:null,expenses:null})
     }
     const acquisition=cases.find(c=>c.outcome?.first)?.outcome?.ref??null
-    return current()?{period:{from,through},invalidated,acquisition,cases}:null
+    const live=claims.length?AbortSignal.any([invalidated,...claims.map(c=>c.signal)]):invalidated
+    return current()?{period:{from,through},invalidated:live,acquisition,cases}:null
   }
 }
 

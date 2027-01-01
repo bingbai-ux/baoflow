@@ -16,7 +16,7 @@ import { projectOutcome, requireRecordedSale, type Outcome } from './outcome'
 type Purchase = Readonly<{ref:OrderRef; buyer:ClientScope; product:ProductKey; from:OrderRef|null}>
 export type ChannelCase = Readonly<{
   target:CrmTarget; outcome:Outcome|null; purchase:Purchase|null; recipient:PartnerScope|null
-  enquiryProduct?:ProductKey
+  enquiryProduct?:ProductKey;edition?:Readonly<{invoiceRevision:string}>|null
 }>
 type Reader=Parameters<typeof readCrmFields>[0]
 type Route={source:Source;channel:Channel;confirmed?:boolean}
@@ -55,6 +55,11 @@ export function connectConfirmedReorder(source:{confirmedReorder?:ConfirmedReord
       !(viewer.role==='sales'?viewer.actorId===owner.actorId:viewer.role==='admin'&&viewer.actorId!==owner.actorId)||
       cases.some(row=>row.target.lead.clientId!==clientId||row.purchase&&issued.has(row.purchase))||
       !cases.some(row=>stableRecord(row.target)===stableRecord(target)))return null
+    // A withdrawn booking is still visible on the sales ledger. It can no
+    // longer justify opening the buyer's records for a repeat attribution.
+    const {acquisition}=history
+    if(!acquisition||!cases.some(({outcome:o})=>o?.first&&o.state==='recognized'&&matches(o.ref,acquisition))||
+      !cases.some(({outcome:o})=>o?.first===false&&o.state==='recognized'))return {...history,reorder:null}
     const stamp=stableRecord(history)
     const reorder=await read({
       viewer:{role:viewer.role,actorId:viewer.actorId},owner:{role:owner.role,actorId:owner.actorId},
@@ -89,6 +94,7 @@ export function bindChannelReorder<C extends ChannelCase>(history:ChannelHistory
     const {ref,buyer,product,from,line,invoiceRevision}=order
     const claim=row.purchase
     if(!row.outcome||!matches(row.outcome.ref,ref)||!canonicalId(invoiceRevision)||
+      ('edition' in row&&row.edition?.invoiceRevision!==invoiceRevision)||
       !canonicalId(line.quote_id)||!line.price_revision||!canonicalId(line.price_revision)||
       !line.spec_revision||line.spec_revision!==product.specRevision||!isQuantityUnit(line.quantity_unit)||
       !validQuantity(line.quantity)||!Number.isFinite(line.unit_jpy)||line.unit_jpy<=0||
