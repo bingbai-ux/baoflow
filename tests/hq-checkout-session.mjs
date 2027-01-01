@@ -566,7 +566,7 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     const shipping=publication('exercise-shipping-D1',until(2),{sku,specRevision,terms:delivery},deliveryOrigin)
     let current=upload
     const ownerSession=privateBuyer(session)
-    const bind=(login,issued=false,supply={factoryAnswer,shipping,sale})=>{
+    const bind=(login,issued=false,supply={factoryAnswer,shipping,sale,adoption})=>{
       const shared=login===session?ownerSession:privateBuyer(login)
       function assign(sql,owner,id){
         requireFact(shared.owns(sql)&&same(owner,buyer)&&id===dealId,'current buyer on same private connection')
@@ -577,7 +577,7 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
           assign(sql,owner,id)
           return current.read(sql,owner,id)
         },
-        adoption:adoption.read,pricing:pricing.read,rights:rights.read,
+        adoption:(sql,owner,id)=>supply.adoption.read(sql,owner,id),pricing:pricing.read,rights:rights.read,
         async quotation(sql,owner,id){
           bound(sql,owner,id)
           priceReads++
@@ -646,18 +646,24 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     const newAnswer=publication('exercise-answer-F2',until(1),answer,answerOrigin)
     const newShipping=publication('exercise-shipping-D2',until(2),{sku,specRevision,
       terms:{...delivery,rates:{...delivery.rates,direct:300}}},deliveryOrigin)
+    const rerouted=publication(editions.delivery,until(2),{sku,specRevision,
+      terms:{...delivery,addressId:'exercise-other-destination'}},deliveryOrigin)
+    const readopted=publication('exercise-catalog-A2',until(4),{product,factory})
     const newSale={...sale,revision:'exercise-sale-S2'}
-    for(const change of [{factoryAnswer:newAnswer},{shipping:newShipping},{sale:newSale},{sale:null},
+    for(const change of [{factoryAnswer:newAnswer},{shipping:newShipping},{shipping:rerouted},{adoption:readopted},
+      {sale:newSale},{sale:null},
       {sale:{...sale,issuerId:publishers.factory}},{sale:{...sale,validFrom:until(-1),validUntil:until(0)}}]){
-      const supply={factoryAnswer,shipping,sale}
+      const supply={factoryAnswer,shipping,sale,adoption}
       const preview=bind(session,true,supply)
       const original=await preview.inspect()
       requireFact(original.state==='approved'&&original.canAccept,'current issuer before revised supply')
       Object.assign(supply,change)
-      requireFact((await preview.prepare(picks,'transfer')).state==='quote'&&!confirmed.length,
+      const next=await preview.prepare(picks,'transfer')
+      requireFact(next.state==='quote'&&!('totalJpy' in next)&&!confirmed.length,
         'revised supply or missing, changed or expired selling price requires another review')
     }
-    requireFact(newAnswer.count()===1&&newShipping.count()===1,'each replacement was independently read')
+    requireFact([newAnswer,newShipping,rerouted,readopted].every(p=>p.count()===1),
+      'each changed supply, address and adoption was independently read')
     const reviewedLine={factoryId,quoteId,priceRevision,quantity:tier.quantity}
     requireFact(await readInitialCupProof(session,dealId,cup.source,{...reviewedLine,quoteId:randomUUID()})===null&&
       !confirmed.length,'another quote at the same price cannot reuse the inspection')
@@ -686,10 +692,10 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
         'a replacement lookup grant with the identical request withholds the receipt without reissue')
       requireFact(same(await reopened.receipt(),saved),'initial receipt from fresh owner login')
       console.log('PASS HQ initial lookup / Same ticket, changed lookup grant. One original, no duplicate. New login reread the current grant.')
-      const changed=bind(fresh,true,{factoryAnswer,shipping:newShipping,sale})
+      const changed=bind(fresh,true,{factoryAnswer,shipping:newShipping,sale,adoption})
       requireFact((await changed.cancel(saved.requestId)).state==='lookup'&&same(await changed.receipt(),saved)&&
         same(confirmed,['save']),'revised shipping cannot cancel the original receipt')
-      const repriced=bind(fresh,true,{factoryAnswer,shipping,sale:newSale})
+      const repriced=bind(fresh,true,{factoryAnswer,shipping,sale:newSale,adoption})
       requireFact((await repriced.cancel(saved.requestId)).state==='lookup'&&same(await repriced.receipt(),saved)&&
         same(confirmed,['save']),'same amount from a later sale cannot cancel or replace the first receipt')
       const beforeCancel=priceReads

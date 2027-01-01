@@ -955,3 +955,19 @@ K03 は [比較担当の接続](https://github.com/bingbai-ux/baoflow/blob/dc515
 | 営業案件で企業申告と参考数量・税別額を区別、資料撤回で非表示 | `3d1a56bc76f6eed1efca55cef48a81cdaab36f7f` | `244e3d34c e6a21263d 9982a85f5 cf50e243d 9d8b03655` | `29982a3f4db1d40ce3b79252283c39edd4d96fa0` | `--workspace` → `node --import tsx tests/growth-postgres.integration.mjs --sales-evidence` |
 | 再審査の保留と応答不明後の再照会。画面用の差分なし | `932dcc72e40d224e8ad44fce5e51c551560b9dd4` | `cac3fd10e 399894cee fa6eaf9db eafcfb464 9d8b03655` | `4a3fe545b4c7916e30a6cb3b16f9f986cc1cd31d` | `--workspace` → `node --import tsx tests/growth-postgres.integration.mjs --creative-hold` |
 | 資料の登録・後着図面と見積・発注。社内比較の許可取消を確認 | `f286f6c1344ab7c5b1b0c0e90ac2ccb0466b69c6` | `00907f288 399894cee fa6eaf9db dc515033f 9d8b03655` | `01348011163e54795f9f14dbb3bb03b02a0d9018` | `--workspace` → `node scripts/hq-pair.mjs --film` |
+
+### 集客と採算の案件画面
+
+[承認済み見本](#集客と採算の操作見本)から、既存の「案件情報 → 業務台帳を開く」へ接続。以下は[案件の画面操作](https://github.com/bingbai-ux/baoflow/blob/b9a3d29ab07d15fd7d0bbf19793d5b18f0a3f472/tests/hq-campaign-screen.mjs)で実際に撮影した合成例。表示を選ぶ切替欄は置いていない。
+
+- [担当管理者のPC表示](hq-creative/campaign-wide.png)　`9d50fb22cb61fef34cbd996561ba6eb23c05145f5554bbe71374f99f19f838b2`
+- [スマホの案件とサマリー](hq-creative/campaign-mobile.png)　`64941e1920f94d247dd15ece6f6f42bae0ef46728da363e4bf5f4b95b721eb7f`
+- [スマホの金額内訳](hq-creative/campaign-breakdown.png)　`dd807e89da05a251619b87232ab769daf52e90ee0e9351a6b8d39c9e09f8f3ec`
+
+[案件の照会](https://github.com/bingbai-ux/baoflow/blob/8c02f540b4020d180dea143e756a6c0704627a14/src/lib/growth/campaign-case.ts)は現在のログイン、管理者、案件と担当、売上会社、顧客、同一の成約と期間を照合。[サマリー](https://github.com/bingbai-ux/baoflow/blob/8c02f540b4020d180dea143e756a6c0704627a14/src/components/growth/campaign-summary.tsx)から内訳を開くと原本を読み直し、確認中も確認できない間も過去の金額を隠す。担当外と営業は画面と受信データに集客の原価を含まない。3人の隔離ログインで確認。開発用の通信と合成発行元は隔離した候補だけで使用。通常の案件ページは未切替。
+
+訪問2回、商談1件、売上2,533円、帳簿原価1,800円。独立の対象外審査で紹介料0円、粗利733円から広告120円と制作105円を引き508円。実働18分。原本撤回は保留。内訳は返品・紹介料と原価に含む費用を区別。操作見本の訂正後583円や別期間の例と混ぜない。PCは1280×948の対象部分、スマホは390×844のブラウザ表示。実機、実データ、掲載、広告効果、正式な指標・帰属規則は未確認。
+
+| 対象 | #15 | 引数 | 実行した結合版 | 生成方法と確認 |
+|---|---|---|---|---|
+| 撮影版。独立審査の社内採用から管理者の照会、内訳と保留。掲載なし | `b9a3d29ab07d15fd7d0bbf19793d5b18f0a3f472` | `00907f288 399894cee fa6eaf9db 8c02f540b 9d8b03655` | `0add1c93e2e4e7305437672e41ca716dbfa83683` | `--creative-candidate` → `BAO_HQ_RECHECK=adopted node --import tsx tests/growth-postgres.integration.mjs --creative-revision` |

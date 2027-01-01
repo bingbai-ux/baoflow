@@ -72,7 +72,8 @@ checkExercise('history',{order:[1280,900],expiry:[390,844],'portal-wide':[1280,9
 checkExercise('sales',{'review-wide':[1280,900],'plan-mobile':[390,844],'lookup-mobile':[390,844]})
 checkExercise('creative',{'review-wide':[1280,900],'decision-mobile':[390,844],'breakdown-mobile':[390,1738],
   'active-wide':[940,685],'active-mobile':[390,844],'active-breakdown':[390,844],
-  'outcome-wide':[1280,900],'outcome-detail':[390,844],'outcome-pending':[390,844]})
+  'outcome-wide':[1280,900],'outcome-detail':[390,844],'outcome-pending':[390,844],
+  'campaign-wide':[908,451],'campaign-mobile':[390,844],'campaign-breakdown':[390,844]})
 checkExercise('checkout',{'cart-mobile':[390,820],'confirm-mobile':[390,820],'receipt-wide':[1280,900],
   'cup-quote-mobile':[346,876],'cup-quote-wide':[898,690]})
 // Check the actual review menu against the ledger, including the interactive-only study.
