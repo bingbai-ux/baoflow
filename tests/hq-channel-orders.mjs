@@ -187,6 +187,23 @@ async function reviewReturn(f,salesReader,service,target,instant,partner){
   if(partner)assert.deepEqual(posting.partner.measured(director,target.lead,{...conditions,agreementId}),
     {grossProfitJpy:633,acquisitionJpy:176,contributionJpy:457})
   posting.confirm()
+  // The independent accounting projection is unchanged. A fresh read must
+  // still reject a different PO or a cancellation on the sales connection.
+  const salesDb=service.db
+  await salesDb.exec('begin; reset role')
+  try{
+    const changed=await salesDb.query(partner?
+      "update factory_purchase_orders set id=$2 where id=$1 returning status":
+      "update factory_purchase_orders set status=$2 where id=$1 returning status",
+      [purchase.id,partner?id(787):'cancelled'])
+    assert.equal(changed.rows.length,1)
+    await salesDb.exec('set role authenticated')
+    assert.equal(accountingGrant.signal.aborted,false)
+    await assert.rejects(read)
+  }finally{await salesDb.exec('rollback')}
+  const restored=await read()
+  assert.deepEqual(restored.values,posting.values)
+  restored.confirm()
   return async function pastEdition(){
     // A new edition with the same amounts may not use the old statement,
     // even if the independent accounting owner has not withdrawn it yet.
@@ -203,8 +220,15 @@ async function documents(db,example){
   await db.exec(`reset role;
     alter table price_offers add column id uuid,add column choices jsonb,
       add column snapshot jsonb,add column decided_at timestamptz;
-    alter table order_agreements add column snapshot jsonb,add column created_at timestamptz;`)
-  for(const {offer,agreement} of [example.origin,example.next]){
+    alter table order_agreements add column snapshot jsonb,add column created_at timestamptz;
+    create table factory_purchase_orders(id uuid primary key,deal_id uuid,source_quote_id uuid,
+      status text,quantity integer,snapshot jsonb);
+    grant select on factory_purchase_orders to authenticated;`)
+  // A separate snapshot for the assigned sales connection. The manager
+  // cannot select this table, and no accounting amount is stored here.
+  for(const {offer,agreement,purchase} of [example.origin,example.next]){
+    await db.query(`insert into factory_purchase_orders select *
+      from jsonb_populate_record(null::factory_purchase_orders,$1)`,[JSON.stringify(purchase)])
     await db.query(`insert into price_offers(deal_id,id,status,round,choices,snapshot,decided_at)
       values($1,$2,$3,$4,$5,$6,statement_timestamp())`,[offer.deal_id,offer.id,offer.status,
       offer.round,JSON.stringify(offer.choices),JSON.stringify(offer.snapshot)])
