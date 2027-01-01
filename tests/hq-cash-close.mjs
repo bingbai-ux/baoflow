@@ -4,10 +4,11 @@
 import {createHash} from 'node:crypto'
 import {isDeepStrictEqual as same} from 'node:util'
 import {CashPositionReader,cashDetailDigest,cashPostingDigest} from '../src/lib/finance/cash-position.ts'
+import {accountingReview,mockAccounting} from '../src/lib/finance/accounting.ts'
 import {bindCaseCashReview,collectionInvoice,readCurrentCaseFinance} from '../src/lib/finance/customer-receipts.ts'
 import {depositExample,incomeExample} from './hq-deposit.mjs'
 import {CollectionObservations,mockSources} from '../src/lib/finance/collections.ts'
-import {bindAssignedInvoiceReview,bindCurrentCaseCollections} from '../src/lib/finance/issued-collections.ts'
+import {bindAssignedInvoiceReview,bindCurrentCaseCollections,readIssuedCustomerAccounting} from '../src/lib/finance/issued-collections.ts'
 import {stableSnapshot} from '../src/lib/finance/check.ts'
 import {readStorageAccounting} from '../src/lib/finance/storage-bill.ts'
 import {syntheticMonth,syntheticClosing,withSyntheticMonth} from './hq-order-stock.mjs'
@@ -188,7 +189,7 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
     dayReads++
     return {key,databaseDay:asOf,observedAt:new Date().toISOString(),invalidated:guard.signal}
   }}
-  const ledgers=exported=>({
+  const ledgers=(exported,entry=ledger,closing=income)=>({
     provider:{...provider,async payments(selected,day){
       paymentReads++
       return provider.payments(selected,day)
@@ -199,9 +200,9 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
     }},
     accounting:{async journals(selected,day){
       journalReads++
-      return same(selected,key)&&day===asOf?ledger:null
+      return same(selected,key)&&day===asOf?entry:null
     }},
-    closing:income,funding:resolve(),
+    closing,funding:resolve(),
   })
   const join=(db,exported=deposit)=>bindCurrentCaseCollections(db,{calendar,...ledgers(exported)})
   const joined=join(staff)
@@ -210,6 +211,8 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
   const denied=await inspect(client)
   check(!lookups&&!selectedBooks&&denied.receipts.state==='held'&&denied.statement===null,'buyer excluded before trial access')
   const buyer=await join(client)(ref.dealId)
+  check((await readIssuedCustomerAccounting(client,ref.dealId,asOf,ledgers(deposit))).journals===null,
+    'no customer access to journal history')
   check(!paymentReads&&!bankReads&&!journalReads&&!lookups&&!selectedBooks&&buyer.invoice===null&&buyer.payment===null&&!('finance' in buyer),
     'buyer excluded before payment, bank, accounting and funding reads')
   const old={complete:true,versions:approved.reports.versions.slice(0,1)}
@@ -357,6 +360,50 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
     removed.journal.state==='cancelled'&&removed.matchedInvoiceJpy===null&&removed.invoiceJpy===407&&
     removed.orderShareJpy===null&&removed.bankReceivedJpy===null&&left.reads.size===5&&right.reads.size===5,
     'one whole cancellation for both references without a PO share or bank movement')
+
+  // Branch the synthetic customer ledger only. Keep the posted bank export,
+  // signed receipt and earlier cash close intact. No new cash plan is issued.
+  const account=structuredClone(ledger.account),book=account.credits[0].book
+  const approvals=await income.approvals(),periods=await income.periods()
+  const [{statementId,bankVersion,versions}]=approvals.statements
+  const corrections=[]
+  const noFunding=[lookups,selectedBooks]
+  for(const action of /** @type {const} */ (['correct','cancel'])){
+    const before=versions.at(-1)
+    check(before,'previous customer approval')
+    const source={...book.source,action,revision:before.source.revision+1,replaces:before.externalId}
+    const mapping={...book.mapping,department:'trial-corrected'}
+    const draft=accountingReview({role:'admin',actorId},source,mapping,mockAccounting(trial.officeId,book.entries),[])
+    check(draft.state==='draft','synthetic customer journal revision')
+    const externalId='trial-'+action+'-'+report.id
+    const after={source,mapping,externalId,status:'approved',approvalId:'trial-approval-'+action}
+    versions.push(after)
+    periods.atApproval.push({externalId,closedThrough})
+    corrections.push({statementId,bankVersion,before,after,evidenceId:'trial-'+action,coverage:'whole',status:'approved'})
+    Object.assign(book,{source,mapping})
+    book.entries.push({...draft.candidate,externalId})
+    const revision=new AbortController()
+    const snapshot=row=>{
+      const copy=structuredClone({...row,invalidated:undefined})
+      return async()=>({...copy,invalidated:revision.signal})
+    }
+    const publication=ledgers(deposit,{...ledger,account:structuredClone(account),revision:ledger.revision+source.revision-1,invalidated:revision.signal},{
+      approvals:snapshot(approvals),periods:snapshot(periods),corrections:snapshot({...await income.corrections(),corrections}),
+    })
+    const priorDayReads=dayReads
+    const history=await readIssuedCustomerAccounting(staff,ref.dealId,asOf,publication)
+    const live=action==='correct'
+    check(dayReads===priorDayReads&&history.state==='read'&&history.activeCount===Number(live)&&
+      history.journals?.length===1&&history.journals[0].state===(live?'active':'cancelled')&&
+      history.journals[0].currentExternalId===(live?externalId:null)&&
+      same(history.journals[0].versions.map(v=>v.action),live?['propose','correct']:['propose','correct','cancel']),
+      'historical customer approvals use one deposit without a clock or forecast')
+    const receipt=await bindCurrentCaseCollections(staff,{...publication,calendar,funding:null})(ref.dealId)
+    check(same(receipt.invoice,settled.invoice)&&same(noFunding,[lookups,selectedBooks])&&
+      (live?receipt.state==='read'&&same(receipt.payment?.bank,{netJpy:5573,matchedEntries:1}):
+        receipt.state==='held'&&receipt.payment===null),'one corrected credit or a held cancellation, never a second deposit')
+    revision.abort()
+  }
   guard.abort()
   check(same(await manager(ref.dealId),excluded),'withdrawal holds the case amounts')
   check(held(await inspect(staff)),'withdrawn approval holds the trial, signed receipts preserved')

@@ -148,13 +148,28 @@ export async function verifyInstalments({staff,client,foreign,dealId,company,dat
     check(await clock.sample({...invoiceKey,actorId})===null,'customer is not the assigned employee')
     const readBalance=bindOpenInstalmentBalance(client,staff,financeSource,clock)
     const before=lookups
-    combined=await readBalance(scope,dealId)
+    // Keep the exercise assignment synthetic. The invoice owner supplies
+    // only the dated balance. The separate contract publication is absent.
+    let contracts=0
+    const comparison=await inspect(undefined,{...records,
+      async balance(owner,selected){
+        combined=await readBalance(owner,selected)
+        return combined
+      },
+      async contract(input){
+        contracts++
+        check(match(input),'lender query for the same unpaid invoice')
+        return null
+      },
+    })
     const aligned=observed.databaseDay===localDay
+    check(same(comparison,held)&&contracts===(aligned?1:0),
+      'a mismatched day stops before a contract check, a missing contract withholds the amount')
     check(aligned?combined&&same(combined.record,base)&&!combined.invalidated.aborted&&lookups===before+2:
       combined===null&&lookups===before+1,'database day governs comparison')
     check(!requests&&!samples,'no demo clock or terms consulted on the database path')
     console.log('PASS HQ invoice clock / assigned login, agreement, quotation and active invoice. DB day '+
-      observed.databaseDay+' Japan '+localDay+(aligned?' matched, balance reread.':' differed, balance held.'))
+      observed.databaseDay+' Japan '+localDay+(aligned?' matched, balance reread, contract missing, amount held.':' differed, held before contract.'))
   })
   check(!combined||combined.invalidated.aborted,'balance unavailable when the sales observation ends')
   // Separate synthetic terms scenario, independent of the database decision.
