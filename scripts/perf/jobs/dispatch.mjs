@@ -187,3 +187,67 @@ export async function dispatchNext(db,readCutover){
  if(!owner||owner.api.readCutover!==readCutover)return hold('cutover-unverified')
  return owner.claim()
 }
+
+// The private #16 writer owns this transaction and its original ticket.
+// This is a separate, targeted entry, never a fallback from dispatchNext.
+// pin() resolves the *current* independent worker appointment from that
+// authenticated connection, not from the ticket, PID or isolated supervisor.
+// The owner must fence new legacy workers and lock both the retirement and
+// appointment through the DB decision, even on disconnect. No such owner
+// means no claim. A lookup/recovery duty is not an appointment to start.
+/** @typedef {{jobId:string,ownerId:string,requestId:string,sourceId:string,revision:number,
+ * attempt:0,appointmentId:string,appointmentRevision:number}} DraftStart */
+/** @typedef {{query:<T>(sql:string,args:unknown[])=>Promise<{rows:T[]}>}} DraftTx */
+/** @typedef {DraftStart & {transaction:DraftTx,action:'claim-draft',legacyStopped:boolean,
+ * legacyInUse:number,invalidated:AbortSignal,confirmed:()=>boolean|null}} DraftPin */
+/** @typedef {{pin:(tx:DraftTx)=>Promise<DraftPin|null>,
+ * retain:(tx:DraftTx,guard:{invalidated:AbortSignal,beforeCommit:()=>void,
+ * confirmed:()=>boolean})=>boolean}} DraftOwner */
+
+// Register on the exact writer before claiming: checkCreativeCommit runs
+// beforeCommit, RetainCreativeSources includes invalidated and ANDs confirmed
+// with the normal pins after COMMIT. Unknown ACK requires original lookup.
+// Throw through the transaction owner on any mismatch; never return a
+// success/hold from a transaction that may already have acquired a lease.
+/** @param {DraftTx} tx @param {DraftStart} original @param {DraftOwner} [owner] */
+export async function claimAssignedDraft(tx,original,owner){
+ const unavailable=()=>{throw Error('draft cutover unverified')}
+ if(!authorized()||!original||typeof owner?.pin!=='function'||typeof owner.retain!=='function')return unavailable()
+ const {jobId,ownerId,requestId,sourceId,revision,attempt,appointmentId,appointmentRevision}=original
+ if(![jobId,ownerId,requestId,sourceId,appointmentId].every(id=>typeof id==='string'&&id.trim()&&id.trim()===id)||
+    !Number.isSafeInteger(revision)||revision<=0||attempt!==0||
+    !Number.isSafeInteger(appointmentRevision)||appointmentRevision<=0)return unavailable()
+ const pin=await owner.pin(tx)
+ if(!pin||!(pin.invalidated instanceof AbortSignal)||typeof pin.confirmed!=='function')return unavailable()
+ const {invalidated,confirmed}=pin
+ const live=AbortSignal.any([invalidated,retired.signal])
+ const current=()=>authorized()&&!live.aborted&&pin.transaction===tx&&pin.action==='claim-draft'&&
+  pin.legacyStopped===true&&pin.legacyInUse===0&&pin.invalidated===invalidated&&pin.confirmed===confirmed&&
+  pin.jobId===jobId&&pin.ownerId===ownerId&&pin.requestId===requestId&&pin.sourceId===sourceId&&
+  pin.revision===revision&&pin.attempt===0&&pin.appointmentId===appointmentId&&pin.appointmentRevision===appointmentRevision
+ const beforeCommit=()=>{if(!current())unavailable()}
+ beforeCommit()
+ if(owner.retain(tx,Object.freeze({invalidated:live,beforeCommit,
+  confirmed:()=>current()&&pin.confirmed()===true&&current()}))!==true)return unavailable()
+ beforeCommit()
+ // Never call claim() or pick the next job. Check the original ID as well
+ // as the unique registration key *before* changing this single work row.
+ /** @type {{rows:{id:string}[]}} */
+ const {rows:waiting}=await tx.query(`select id::text from bao_jobs.work
+  where id=$1 and owner_id=$2 and owner_id=auth.uid() and kind='draft'
+   and request_id=$3 and source_id=$4 and revision=$5 and attempts=0
+   and status='queued' and lease_until is null and result_id is null for update nowait`,
+  [jobId,ownerId,requestId,sourceId,revision])
+ beforeCommit()
+ if(waiting.length!==1||waiting[0].id!==jobId)return unavailable()
+ /** @type {{rows:Lease[]}} */
+ const {rows}=await tx.query(`select id::text,owner_id,kind,request_id,source_id,revision::text,
+  status,attempts,lease_until::text from bao_jobs.claim_draft($1,$2,$3,$4)`,[ownerId,requestId,sourceId,revision])
+ beforeCommit()
+ if(!rows.length)return null
+ const [job]=rows
+ if(rows.length!==1||job.id!==jobId||job.kind!=='draft'||job.owner_id!==ownerId||job.request_id!==requestId||
+    job.source_id!==sourceId||job.revision!==String(revision)||job.status!=='running'||job.attempts!==1||!job.lease_until)
+  return unavailable()
+ return job
+}

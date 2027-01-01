@@ -5,7 +5,7 @@ import { once } from 'node:events'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { PGlite } from '@electric-sql/pglite'
-import { dispatchNext, isolatedSupervisor } from '../scripts/perf/jobs/dispatch.mjs'
+import { claimAssignedDraft, dispatchNext, isolatedSupervisor } from '../scripts/perf/jobs/dispatch.mjs'
 
 /** @typedef {(tx:{query:(sql:string)=>Promise<unknown>})=>Promise<unknown>} DispatchStep */
 
@@ -185,6 +185,7 @@ test('集客は新しい本人受付に限定。旧取得停止の確認、専�
  const writer=randomUUID()
  const login=actor=>db.query("select set_config('test.owner',$1,false)",[actor])
  await login(writer)
+ /** @returns {[string,string,string,number]} */
  const ticket=()=>[writer,randomUUID(),randomUUID(),2]
  const base={directorId:randomUUID(),reviewerId:randomUUID(),dealId:randomUUID(),clientId:randomUUID(),
    leadId:randomUUID(),intakeId:randomUUID(),contactId:randomUUID(),authority:'sample',binding:'pin',campaignRevision:1}
@@ -442,3 +443,80 @@ for(const phase of ['before-claim','in-use']){
   assert.deepEqual(await exited,[0,null])
  })
 }
+
+test('旧取得の停止 | 再接続・再起動後は独立した現任だけが元受付を一度取得する',async t=>{
+ let db=new PGlite()
+ t.after(async()=>{await isolatedSupervisor(db).stop();await db.close()})
+ for(const name of ['candidate','draft'])
+  await db.exec(readFileSync(new URL('../scripts/perf/jobs/'+name+'.sql',import.meta.url),'utf8'))
+ await db.exec(`create schema auth;create function auth.uid() returns uuid language sql as
+   $$select current_setting('test.owner',true)::uuid$$`)
+ const ownerId=randomUUID(),requestId=randomUUID(),sourceId=randomUUID(),revision=1
+ const login=id=>db.query("select set_config('test.owner',$1,false)",[id])
+ await login(ownerId)
+ const {rows:[{id:jobId}]}=await db.query('select bao_jobs.enqueue_draft($1,$2,$3,$4)::text id',
+  [ownerId,requestId,sourceId,revision])
+ const original={jobId,ownerId,requestId,sourceId,revision,attempt:/** @type {const} */(0),
+  appointmentId:randomUUID(),appointmentRevision:1}
+ const local=isolatedSupervisor(db)
+ assert.equal(await local.start(),true)
+ assert.equal(await local.stop(),true)
+ assert.equal(local.readCutover().legacyStopped,true)
+ // No durable appointment is implied by an idle child or a local stop.
+ await assert.rejects(db.transaction(tx=>claimAssignedDraft(tx,original)),/cutover unverified/)
+ // Separate in-memory connections, sequentially restored from the same
+ // queue. Neither the WeakMap nor the old auth setting is used as evidence.
+ const reopen=async()=>{
+  const loadDataDir=await db.dumpDataDir('none')
+  await db.close()
+  db=new PGlite({loadDataDir})
+  await login(ownerId)
+ }
+ await reopen()
+ const restarted=await import(new URL('../scripts/perf/jobs/dispatch.mjs?restart',import.meta.url).href)
+ const worker=restarted.isolatedSupervisor(db)
+ assert.equal(await worker.start(),true)
+ assert.equal(await worker.stop(),true)
+ assert.equal(worker.readCutover().revision,local.readCutover().revision)
+ assert.deepEqual(await restarted.dispatchNext(db,worker.readCutover),{state:'empty'})
+ // The independent owner is synthetic. Its assignment survives connection
+ // changes and addresses exactly one ticket, not the local worker revision.
+ const assigned={...original,appointmentRevision:2}
+ const read=async()=>(await db.query(`select status,attempts from bao_jobs.work
+  where owner_id=auth.uid() and id=$1 and request_id=$2`,[jobId,requestId])).rows
+ const run=async(ticket,mode='normal')=>{
+  const stop=new AbortController()
+  const checks=[]
+  const result=await db.transaction(async tx=>{
+   const job=await restarted.claimAssignedDraft(tx,ticket,{
+    pin:async connection=>mode==='absent'?null:{...assigned,transaction:connection,
+     action:mode==='legacy'?'legacy':'claim-draft',legacyStopped:mode!=='active',legacyInUse:0,
+     invalidated:stop.signal,confirmed:()=>mode==='unknown'?null:true},
+    retain:(connection,guard)=>{
+     assert.equal(connection,tx)
+     checks.push(guard)
+     return true
+    },
+   })
+   assert.equal(checks.length,1)
+   assert.equal(job.id,jobId)
+   if(mode==='withdraw')stop.abort()
+   checks[0].beforeCommit()
+   return job
+  })
+  return checks[0].confirmed()?result:{next:'lookup'}
+ }
+ await assert.rejects(run(original),/cutover unverified/)
+ for(const mode of ['absent','legacy','active','withdraw'])
+  await assert.rejects(run(assigned,mode),/cutover unverified/)
+ await login(randomUUID())
+ await assert.rejects(run(assigned),/cutover unverified/)
+ await login(ownerId)
+ assert.deepEqual(await read(),[{status:'queued',attempts:0}])
+ assert.deepEqual(await run(assigned,'unknown'),{next:'lookup'})
+ await reopen()
+ assert.deepEqual(await read(),[{status:'running',attempts:1}])
+ // Even a stale owner repeating an old grant cannot reacquire the row.
+ await assert.rejects(run(assigned),/cutover unverified/)
+ assert.deepEqual(await read(),[{status:'running',attempts:1}])
+})
