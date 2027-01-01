@@ -8,6 +8,8 @@ import { draftJob, draftReceipt, pinDraft, requireActive, type DraftAssignment, 
 import { databaseTime } from './clock'
 import { withinRights } from './editorial'
 import type { PilotPolicy } from './engine'
+import { checkQuotaWrite, checkSalesQuota, reserveSalesQuota, settleSalesQuota,
+  type SalesCharge, type SalesQuota } from './sales-quota'
 
 export type ArchiveReceipt=Readonly<{
   jobId:string;attempt:number;requestId:string;clientId:string;contactTag:string;binding:string;source:string
@@ -16,24 +18,29 @@ export type ArchiveReceipt=Readonly<{
 }>
 export type ArchiveSnapshot=Readonly<{
   policy:PilotPolicy;calls:number;units:number;stopped:boolean;receipt:ArchiveReceipt|null
+  quota:SalesQuota|null
 }>
-export type ArchiveChange={kind:'reserve';receipt:ArchiveReceipt}|{kind:'receive';draft:Draft;used:number}|
+export type ArchiveChange={kind:'reserve';receipt:ArchiveReceipt;charge:SalesCharge}|
+  {kind:'receive';draft:Draft;used:number;charge:SalesCharge}|
   {kind:'assess';assessment:Assessment}|{kind:'hold'|'withdraw'|'handoff'}
 export type CrmArchiveStore={
   registry:DraftRegistry
   // Read the authoritative policy and counters including unresolved charges.
-  // Serialize the request, policy budget and client/contact deduplication for
-  // this assignment. Fail on a broken history or ambiguous record.
+  // Pin this owner's policy, counters, cost evidence, request and client/contact
+  // deduplication through commit. No HTTP or second connection under this lock.
   lock(tx:Transaction,a:DraftAssignment):Promise<ArchiveSnapshot>
   // Apply one transition to that locked record. Reserve against duplicate
-  // client/contact; preserve prior charges and timestamp the verdict/first
-  // handoff with the DB clock. No commits, network calls or automatic retries.
+  // client/contact. Store charge in the same receipt and apply each expense ID
+  // once, replacing the reserved amount. Preserve both on hold or withdrawal.
+  // Timestamp verdict/first handoff with the DB clock. No commits or retries.
   write(tx:Transaction,a:DraftAssignment,change:ArchiveChange):Promise<void>
 }
 
 const digest=(s:string)=>createHash('sha256').update(s).digest('hex')
 const equal=(a:unknown,b:unknown)=>stableRecord(a)===stableRecord(b)
 const count=(n:number)=>Number.isSafeInteger(n)&&n>=0
+// Review, handoff, withdrawal and hold never consume or release a charge.
+const accounting=({calls,units,quota}:ArchiveSnapshot)=>digest(stableRecord([calls,units,quota]))
 function verify(ok:unknown):asserts ok{
   if(!ok)throw new CrmReadError('mismatch')
 }
@@ -57,7 +64,7 @@ export function createCrmArchive(db:Database,storage:CrmArchiveStore,input:Draft
     if(b)match(b)
     const work=await draftReceipt(tx,a)
     verify(work)
-    const snapshot=await storage.lock(tx,a)
+    const snapshot=structuredClone(await storage.lock(tx,a))
     const {receipt:r,policy,calls,units}=snapshot
     if(b)verify(equal(b.policy,policy)&&policy.disabled===false&&count(calls)&&count(units)&&
       calls<=policy.maxCalls&&units<=policy.maxUnits)
@@ -82,6 +89,7 @@ export function createCrmArchive(db:Database,storage:CrmArchiveStore,input:Draft
   async function live(tx:Transaction,b:Binding,row:Locked){
     const {work}=row
     const at=await databaseTime(tx)
+    checkSalesQuota(a,row,at)
     verify(row.stopped===false&&work.lease.attempts===1&&work.lease.status==='running'&&
       work.live===true&&Date.parse(work.lease.lease_until!)>at&&withinRights(JSON.parse(b.stamp)?.[0]?.guide?.validUntil,at))
   }
@@ -96,36 +104,44 @@ export function createCrmArchive(db:Database,storage:CrmArchiveStore,input:Draft
       return value
     })
   }
-  async function load(tx:Transaction,b:Binding):Promise<Saved>{
-    const {work,receipt:r,stopped}=await locked(tx,b)
+  async function load(tx:Transaction,b:Binding){
+    const snapshot=await locked(tx,b)
+    const {work,receipt:r,stopped}=snapshot
     verify(stopped===false&&work.lease.status==='done'&&work.started!==null&&r?.state==='received'&&
       r.draft&&r.draft.requestId===a.requestId&&r.draft.writerId===a.ownerId&&
       r.draft.assignment==='sales'&&r.draft.revision===job.revision&&
       (!r.assessment||(r.assessment.reviewerId===a.reviewerId&&r.assessment.requestId===a.requestId)))
+    const read=await databaseTime(tx)
+    const {terms}=checkSalesQuota(a,snapshot,read)
     const row:Saved={attempt:r.attempt,draft:r.draft,assessment:r.assessment,previous:null,prior:null,
-      times:{started:work.started,finished:work.finished,recorded:r.recorded,handed:r.handed,read:await databaseTime(tx)}}
+      times:{started:work.started,finished:work.finished,recorded:r.recorded,handed:r.handed,read}}
     verify(receiptInOrder(row))
-    return row
+    return {...row,accounting:{until:terms.validUntil,stamp:accounting(snapshot)}}
   }
-  async function withdraw(tx:Transaction){
+  async function withdraw(tx:Transaction,stamp?:string){
+    verify(stamp)
     await storage.write(tx,a,{kind:'withdraw'})
-    verify((await storage.lock(tx,a)).receipt?.withdrawn===true)
+    const after=await storage.lock(tx,a)
+    verify(after.receipt?.withdrawn===true&&accounting(after)===stamp)
   }
   const archive:GrowthArchive={
     forCrm(target,actor){
       verify(equal(target,a.target)&&((actor.role==='sales'&&actor.actorId===a.ownerId)||
         (actor.role==='admin'&&actor.actorId===a.reviewerId)))
       return crmDecisions(db,{
-        mode:'scoped',lockScope:scope,pinReceipt:pin,load,reread:load,withdraw,
+        mode:'scoped',lockScope:scope,pinReceipt:pin,load,reread:load,
+        withdraw:(tx,_,stamp)=>withdraw(tx,stamp),
         async finish(tx,e,draft,used){
           const row=await locked(tx,e)
           await live(tx,e,row)
           verify(equal(row.receipt,reservation(e,row.work.id))&&count(used)&&used<=e.policy.unitsPerCall)
-          await storage.write(tx,a,{kind:'receive',draft,used})
+          const charge=settleSalesQuota(a,row,used)
+          await storage.write(tx,a,{kind:'receive',draft,used,charge:structuredClone(charge)})
           await tx.query("select bao_jobs.finish($1,$2,'done',$3)",[row.work.id,e.attempt,a.requestId])
           const saved=await locked(tx,e)
           verify(saved.receipt?.units===used&&saved.calls===row.calls&&
             saved.units===row.units-e.policy.unitsPerCall+used)
+          checkQuotaWrite(row,saved,charge)
           return row.work.lease.lease_until!
         },
         assess:(tx,b,assessment)=>storage.write(tx,a,{kind:'assess',assessment}),
@@ -135,9 +151,10 @@ export function createCrmArchive(db:Database,storage:CrmArchiveStore,input:Draft
     async observe(request,assignment,stamp){
       verify(equal(request,job)&&assignment==='sales')
       const changed=await transaction(async tx=>{
-        const {receipt:r}=await locked(tx)
+        const previous=await locked(tx)
+        const r=previous.receipt
         if(!r||r.withdrawn||(stamp!==null&&r.source===digest(stamp)))return false
-        await withdraw(tx)
+        await withdraw(tx,accounting(previous))
         return true
       })
       if(changed&&stamp!==null)throw new CrmReadError('mismatch')
@@ -162,10 +179,12 @@ export function createCrmArchive(db:Database,storage:CrmArchiveStore,input:Draft
           p.unitsPerCall<=p.maxUnits-row.units)
         await readCrmFields(tx,owner,a.target)
         const receipt=reservation(e,row.work.id)
-        await storage.write(tx,a,{kind:'reserve',receipt})
+        const charge=reserveSalesQuota(row,receipt)
+        await storage.write(tx,a,{kind:'reserve',receipt,charge:structuredClone(charge)})
         const after=await locked(tx,e)
         verify(equal(after.receipt,receipt)&&after.calls===row.calls+1&&after.units===row.units+p.unitsPerCall)
         await live(tx,e,after)
+        checkQuotaWrite(row,after,charge)
       })
     },
     async reserved(e){
@@ -184,7 +203,8 @@ export function createCrmArchive(db:Database,storage:CrmArchiveStore,input:Draft
       e=structuredClone(e)
       match(e)
       await transaction(async tx=>{
-        const {work,receipt:r}=await locked(tx)
+        const before=await locked(tx)
+        const {work,receipt:r}=before
         // An acknowledgement can be lost after commit. Never replace that
         // result, free the reservation or ask for another generation.
         if(r?.state==='received'||r?.state==='held')return
@@ -193,7 +213,8 @@ export function createCrmArchive(db:Database,storage:CrmArchiveStore,input:Draft
         if(work.lease.status==='running'&&work.live)
           await tx.query("select bao_jobs.finish($1,$2,'review',null)",[work.id,e.attempt])
         const after=await locked(tx)
-        verify(after.stopped&&after.receipt?.state==='held'&&after.receipt.units===r.units)
+        verify(after.stopped&&after.receipt?.state==='held'&&after.receipt.units===r.units&&
+          accounting(before)===accounting(after))
       })
     },
     // Only the assigned CRM paths above can commit business results.

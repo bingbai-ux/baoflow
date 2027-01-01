@@ -10,6 +10,8 @@ import type { StaffScope } from '../contracts/work'
 // host. None of these methods switch roles or establish a session.
 export type Transaction={query<T>(sql:string,params?:unknown[]):Promise<{rows:T[]}>}
 export type Database={transaction<T>(run:(tx:Transaction)=>Promise<T>):Promise<T>}
+// Transaction-only checks. Do not expose an owner's budget to the reviewer.
+type Observation=Saved & {accounting?:Readonly<{until:number;stamp:string}>}
 // The legacy exercise uses an advisory key and a table barrier. The server
 // port must pin the affected records in the order owned by the writers.
 type Storage=({mode?:'exercise';initialReceipt:readonly [number,number]}|{
@@ -21,9 +23,9 @@ type Storage=({mode?:'exercise';initialReceipt:readonly [number,number]}|{
   // together. Commit belongs to guarded(), not to this storage operation.
   finish(tx:Transaction,entry:Reservation,draft:Draft,used:number):Promise<void|string>
   // Lock and verify the original bindingRecord digest, draft, prior verdict and any hold.
-  load(tx:Transaction,b:Binding):Promise<Saved|null>
-  reread(tx:Transaction,b:Binding):Promise<Saved|null>
-  withdraw(tx:Transaction,b:Binding):Promise<void>
+  load(tx:Transaction,b:Binding):Promise<Observation|null>
+  reread(tx:Transaction,b:Binding):Promise<Observation|null>
+  withdraw(tx:Transaction,b:Binding,stamp?:string):Promise<void>
   assess(tx:Transaction,b:Binding,assessment:Assessment):Promise<void>
   handoff(tx:Transaction,b:Binding):Promise<void>
 }
@@ -145,7 +147,7 @@ export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:
   assignment?:ReviewerCheck):CrmDecisions{
   const fixed=structuredClone(target)
   const {actorId,role}=actor
-  async function guarded<T>(b:Binding,use:(tx:Transaction,row:Checked,until:string)=>Promise<T>,
+  async function guarded<T>(b:Binding,use:(tx:Transaction,row:Checked,until:string,stamp?:string)=>Promise<T>,
     submitted?:Assessment,initial?:Initial):Promise<T>{
     const limit=b.policy.timeoutMs
     if(!Number.isSafeInteger(limit)||limit<1||limit>30_000)throw new CrmReadError('unavailable')
@@ -179,8 +181,10 @@ export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:
         }
       }
       const untilLease=initial?await storage.finish(tx,initial.entry,initial.draft,initial.used):undefined
-      const row=initial?await storage.reread(tx,b):await storage.load(tx,b)
-      if(!row)throw Error('保存済みの下書きを確認してください')
+      const saved=initial?await storage.reread(tx,b):await storage.load(tx,b)
+      if(!saved)throw Error('保存済みの下書きを確認してください')
+      const {accounting,...row}=saved
+      if(scoped&&!accounting?.stamp)throw new CrmReadError('unavailable')
       if(initial){
         if(row.attempt!==initial.entry.attempt||row.assessment||row.previous||row.prior||
            stableRecord(row.draft)!==stableRecord(initial.draft))throw new CrmReadError('mismatch')
@@ -195,7 +199,7 @@ export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:
         if(initial)throw error
         // The original receipt lock survives rolling back this operation.
         await tx.query('rollback to savepoint growth_permission')
-        await storage.withdraw(tx,b)
+        await storage.withdraw(tx,b,accounting?.stamp)
         remaining()
         return {ok:false,error:error instanceof CrmReadError?error:new CrmReadError('unavailable')} as const
       }
@@ -206,7 +210,7 @@ export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:
         if(!withinRights(until,checked.times.read))throw new CrmReadError('permission')
       }catch(error){return hold(error)}
       let value:T
-      try{value=await use(tx,checked,until)}
+      try{value=await use(tx,checked,until,accounting?.stamp)}
       catch(error){
         if(error instanceof CrmReadError || interrupted(error))return hold(error)
         throw error
@@ -237,7 +241,8 @@ export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:
           if(rows.length!==1||rows[0]?.request_id!==request_id)throw new CrmReadError('mismatch')
         }
         const at=await databaseTime(tx)
-        if(scoped&&initial&&!(typeof untilLease==='string'&&Date.parse(untilLease)>at))
+        if(scoped&&(!accounting||!(accounting.until>at)||
+            (initial&&!(typeof untilLease==='string'&&Date.parse(untilLease)>at))))
           throw new CrmReadError('unavailable')
         if(at<checked.times.read)throw new CrmReadError('chronology')
         if(!withinRights(until,at))throw new CrmReadError('permission')
@@ -257,7 +262,7 @@ export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:
     return outcome.value
   }
   function save<T>(b:Binding,write:(tx:Transaction,row:Saved)=>Promise<T>,submitted?:Assessment):Promise<T>{
-    return guarded(b,async(tx,checked,until)=>{
+    return guarded(b,async(tx,checked,until,stamp)=>{
       const value=await write(tx,checked)
       // The write can itself wait. Check the timestamp actually recorded,
       // preserving an earlier verdict or first handoff on a late reply.
@@ -269,6 +274,7 @@ export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:
       if(!saved?.times||!receiptInOrder(saved)||saved.times.read<checked.times.read||
          stableRecord(saved.assessment)!==stableRecord(submitted??checked.assessment))
         throw new CrmReadError('chronology')
+      if(storage.mode==='scoped'&&saved.accounting?.stamp!==stamp)throw new CrmReadError('unavailable')
       if(storage.mode==='scoped'&&(saved.attempt!==checked.attempt||
         stableRecord(saved.draft)!==stableRecord(checked.draft)||saved.times.started!==checked.times.started||
         saved.times.finished!==checked.times.finished||(!submitted&&saved.times.recorded!==checked.times.recorded)))

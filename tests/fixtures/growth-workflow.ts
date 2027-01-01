@@ -5,6 +5,8 @@ import { stableRecord } from '../../src/lib/growth/archive'
 import { assignedProjectFrom, CrmReadError } from '../../src/lib/growth/crm'
 import type { ArchiveSnapshot, CrmArchiveStore } from '../../src/lib/growth/crm-archive'
 import type { PilotPolicy } from '../../src/lib/growth/engine'
+import type { SalesCharge } from '../../src/lib/growth/sales-quota'
+import { mockPlanner } from './growth'
 import { draftJob, type DraftAssignment } from '../../src/lib/growth/job-store'
 import type { ExerciseDB } from './growth-archive'
 
@@ -86,7 +88,8 @@ export async function workflowStore(db:ExerciseDB,assignment:DraftAssignment,pol
       match(input)
       // The pinned row is already locked by registry.pin. Include existing
       // exercise charges and held reservations without deducting them twice.
-      const {rows}=await tx.query<ArchiveSnapshot>(`select f.receipt,p.policy,
+      const {rows}=await tx.query<Omit<ArchiveSnapshot,'quota'>&{charge:SalesCharge|null}>(`
+        select f.receipt-'charge' as receipt,f.receipt->'charge' as charge,p.policy,
         p.stopped or exists(select 1 from pg_temp.growth_workflow where receipt->>'state'='held') as stopped,
         (select count(*)::integer from test_growth.drafts)+
           (select count(receipt)::integer from pg_temp.growth_workflow) as calls,
@@ -94,8 +97,16 @@ export async function workflowStore(db:ExerciseDB,assignment:DraftAssignment,pol
           (select coalesce(sum((receipt->>'units')::integer),0)::integer from pg_temp.growth_workflow) as units
         from pg_temp.growth_workflow f join test_growth.limits p on p.singleton and p.policy=f.policy
         where f.request=$1 and f.assignment=$2::jsonb and f.policy=$3::jsonb and f.owner_id=$4 and auth.uid()=$4`,args)
-      check(rows.length===1)
-      return rows[0]
+      check(rows.length===1&&expected.model===mockPlanner.version)
+      // Isolated, local mockPlanner only. Two synthetic units, no paid
+      // provider. The exercise's confirmed zero never enters a business host.
+      const {charge,...row}=rows[0]
+      const r=row.receipt
+      return {...row,quota:{terms:{ownerId,assignment:'sales',revision:1,policyVersion:expected.version,
+        validFrom:0,validUntil:Date.UTC(2099,0,1),maxJpy:0,perCallJpy:0},
+        allocatedJpy:0,charge,appliedTo:r?.state==='received'?requestId:null,
+        expense:r?{evidenceId:'synthetic-'+requestId,revision:1,confirmed:true,jobId:r.jobId,
+          requestId,ownerId,attempt:1,model:mockPlanner.version,units:2,amountJpy:0}:null}}
     },
     async write(tx,input,change){
       match(input)
@@ -113,12 +124,14 @@ export async function workflowStore(db:ExerciseDB,assignment:DraftAssignment,pol
           check(r.requestId===requestId&&r.clientId===lead.clientId&&r.state==='reserved'&&r.units===expected.unitsPerCall)
           return update('receipt=$5::jsonb,client=$6,contact=$7',`receipt is null and
             not exists(select 1 from test_growth.drafts where client=$6 or contact=$7 or request=$1)`,
-          [r,r.clientId,r.contactTag])
+          [{...r,charge:change.charge},r.clientId,r.contactTag])
         }
         case 'receive':
           check(change.draft.writerId===ownerId&&change.draft.requestId===requestId)
-          return update(`receipt=receipt||jsonb_build_object('state','received','draft',$5::jsonb,'units',$6::integer)`,
-            active+" and receipt->>'state'='reserved' and (receipt->>'units')::integer>=$6",[change.draft,change.used])
+          return update(`receipt=receipt||jsonb_build_object('state','received','draft',$5::jsonb,
+              'units',$6::integer,'charge',$7::jsonb)`,
+            active+" and receipt->>'state'='reserved' and (receipt->>'units')::integer>=$6",
+            [change.draft,change.used,change.charge])
         case 'assess':
           check(change.assessment.reviewerId===reviewerId&&change.assessment.requestId===requestId)
           return update(`receipt=receipt||jsonb_build_object('assessment',$5::jsonb,'recorded',${timestamp})`,

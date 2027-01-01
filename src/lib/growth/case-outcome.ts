@@ -1,0 +1,221 @@
+import type { ApprovedOrder, OrderRef } from '../contracts/operations'
+import type { StaffScope } from '../contracts/work'
+import { staffForLeads } from '../leads/repository'
+import type { Ledger } from '../operations/records'
+import { validDue } from '../portal/document-review'
+import type { InvoiceLine } from '../process/invoice-format'
+import { isQuantityUnit } from '../process/package-spec'
+import { stableRecord } from './archive'
+import { readChannelSeries } from './channel'
+import { readCrmFields } from './crm'
+import { assignedCrmTarget } from './crm-account'
+import { requireTool } from './engine'
+import { requireActive } from './job-store'
+import { canonicalId } from './lead'
+import { projectOutcome, readRecordedOrder, type Outcome } from './outcome'
+import type { PartnerReader } from './partner'
+
+type Period=Readonly<{from:string;through:string}>
+type Session=NonNullable<Awaited<ReturnType<typeof staffForLeads>>>
+type Line=Required<Pick<InvoiceLine,'quote_id'|'price_revision'|'quantity'|'quantity_unit'|'unit_jpy'|'net_jpy'>>
+// The accounting service owns the current, corrected amounts per adopted
+// line. bookedJpy is already net of returns. Never infer it from the order.
+type Posting=Readonly<Line & Pick<Outcome,'returnedNetJpy'|'bookedJpy'|'costJpy'>>
+type Statement=Readonly<{
+  directorId:string;ownerId:string;ref:OrderRef;period:Period;invoiceRevision:string
+  revision:number;operationRevision:number;lines:readonly Posting[];invalidated:AbortSignal
+}>
+// Private read-only dependencies. Pin the director's assignment and the
+// current accounting period through the read. Replacements, even reversions,
+// must invalidate the old statement and the sales owner's history.
+export type CaseOutcomeReader=Pick<PartnerReader,'ownerDb'|'agreement'|'history'>&{
+  statement(actor:StaffScope,dealId:string,period:Period):Promise<Statement|null>
+  revision(actor:StaffScope,dealId:string,period:Period):Promise<number|null>
+}
+
+const restricted={canContact:false,canOrder:false,canPay:false,proposalJpy:null} as const
+const hold={...restricted,status:'hold',next:'担当・期間と受注、会計、業務の原本を確認'} as const
+const same=(a:unknown,b:unknown)=>stableRecord(a)===stableRecord(b)
+const day=(d:string)=>validDue(d)&&!d.startsWith('0000')
+const inside=(p:Period,d:string)=>day(d)&&d>=p.from&&d<=p.through
+const amount=(n:number)=>Number.isSafeInteger(n)&&n>=0
+function check(ok:unknown):asserts ok{
+  if(!ok)throw Error('案件と同じ期間の原本を照合してください')
+}
+
+async function invoice(db:Session['db'],dealId:string){
+  // Read only the adopted lines and totals. Do not select the full invoice.
+  const result=await db.from('order_agreements').select('id,deal_id,seq,revision:snapshot->>revision,lines:snapshot->lines,subtotal:snapshot->subtotal_jpy,tax:snapshot->tax_jpy,total:snapshot->total_jpy')
+    .eq('deal_id',dealId).eq('status','agreed').maybeSingle()
+  check(!result.error&&result.data?.deal_id===dealId&&Array.isArray(result.data.lines))
+  const lines=result.data.lines.map(line=>{
+    check(line&&typeof line==='object'&&!Array.isArray(line))
+    const {quote_id,price_revision,quantity,quantity_unit,unit_jpy,net_jpy}=line
+    check(typeof quote_id==='string'&&typeof price_revision==='string'&&typeof quantity==='number'&&
+      typeof quantity_unit==='string'&&typeof unit_jpy==='number'&&typeof net_jpy==='number')
+    return {quote_id,price_revision,quantity,quantity_unit,unit_jpy,net_jpy}
+  })
+  return {...result.data,lines}
+}
+
+function reconcile(bill:Awaited<ReturnType<typeof invoice>>,statement:Statement,order:ApprovedOrder,sale:Outcome){
+  const {lines}=statement
+  check(bill.id===order.agreementId&&bill.seq===order.seq&&canonicalId(bill.revision)&&
+    bill.revision===statement.invoiceRevision&&bill.tax===order.invoice.tax_jpy&&bill.total===order.invoice.total_jpy&&
+    Array.isArray(lines)&&Array.isArray(bill.lines)&&bill.lines.length===lines.length&&lines.length)
+  const keys=new Set<string>()
+  let net=0,returned=0,booked:number|null=0,cost:number|null=0
+  for(const [i,line] of bill.lines.entries()){
+    const row=lines[i]
+    const {quote_id,price_revision,quantity,quantity_unit,unit_jpy,net_jpy}=line
+    check(canonicalId(quote_id)&&!keys.has(quote_id)&&canonicalId(price_revision)&&
+      amount(quantity)&&quantity>0&&isQuantityUnit(quantity_unit)&&Number.isFinite(unit_jpy)&&unit_jpy>0&&
+      amount(net_jpy)&&net_jpy>0&&row.quote_id===quote_id&&row.price_revision===price_revision&&
+      row.quantity===quantity&&row.quantity_unit===quantity_unit&&row.unit_jpy===unit_jpy&&row.net_jpy===net_jpy&&
+      amount(row.returnedNetJpy)&&row.returnedNetJpy<=net_jpy&&
+      (row.bookedJpy===null||amount(row.bookedJpy)&&row.bookedJpy<=net_jpy-row.returnedNetJpy)&&
+      (row.costJpy===null||amount(row.costJpy)))
+    keys.add(quote_id)
+    net+=net_jpy
+    returned+=row.returnedNetJpy
+    booked=booked===null||row.bookedJpy===null?null:booked+row.bookedJpy
+    cost=cost===null||row.costJpy===null?null:cost+row.costJpy
+  }
+  check(net===bill.subtotal&&net===order.invoice.subtotal_jpy&&returned===sale.returnedNetJpy&&
+    booked===sale.bookedJpy&&cost===sale.costJpy)
+}
+
+async function page(db:Session['db'],dealId:string,before:number|null){
+  const {data,error}=await db.rpc('phase1_operation_case',{p_deal:dealId,p_before:before})
+  check(!error&&data?.readOnly===false&&Array.isArray(data.history))
+  return data as Ledger
+}
+const header=({revision,day,firstDay,legacy,complete,costs,minutes}:Ledger)=>
+  stableRecord([revision,day,firstDay,legacy,complete,costs,minutes])
+
+// #9 returns a lifetime total and 20 events per page. A correction can
+// move the original work outside this period, including across a page.
+async function operations(db:Session['db'],statement:Statement,wonOn:string){
+  const {ref:{dealId},period,operationRevision}=statement
+  const head=await page(db,dealId,null)
+  const version=header(head)
+  check(amount(operationRevision)&&head.revision===operationRevision&&day(head.day)&&head.day>=period.through&&
+    day(head.firstDay)&&head.firstDay<=wonOn)
+  const replaced=new Map<number,number>()
+  const ids=new Set<string>()
+  let minutes=0,total=0,expected=operationRevision,latestWork=0
+  let reconciliation:Ledger['history'][number]|undefined
+  let current=head
+  while(expected){
+    check(header(current)===version&&current.history.length===Math.min(20,expected))
+    for(const row of current.history){
+      check(row.revision===expected--&&canonicalId(row.id)&&!ids.has(row.id)&&day(row.day)&&
+        row.day>=head.firstDay&&row.day<=head.day&&row.fields.kind===row.kind&&
+        ['work','reconcile','reply'].includes(row.kind))
+      ids.add(row.id)
+      if(row.kind==='reconcile')reconciliation??=row
+      if(row.kind!=='work')continue
+      latestWork=Math.max(row.revision,latestWork)
+      check(row.replaced===(replaced.get(row.revision)??null)&&row.minutes!==null&&amount(row.minutes)&&
+        row.minutes<=1440&&(row.minutes>0||row.prior!==null))
+      replaced.delete(row.revision)
+      if(row.prior!==null){
+        check(amount(row.prior)&&row.prior>0&&row.prior<row.revision&&!replaced.has(row.prior))
+        replaced.set(row.prior,row.revision)
+      }
+      if(row.replaced!==null)continue
+      total+=row.minutes
+      if(inside(period,row.day))minutes+=row.minutes
+    }
+    if(expected)current=await page(db,dealId,expected+1)
+  }
+  check(!replaced.size&&(total||null)===head.minutes&&(operationRevision||!head.history.length))
+  const measured={minutes:minutes||null,humanSeconds:null}
+  const unknown={...measured,actualJpy:null,includedAdditionalJpy:null,includedStorageJpy:null}
+  const cost=head.costs
+  // Actual landed cost is case-wide, not the accounting cost of sales.
+  // Do not allocate it to a partial window or add its components again.
+  if(head.legacy!==false||head.complete!==true||!minutes||head.firstDay<period.from||
+    reconciliation?.fields.kind!=='reconcile'||reconciliation.revision<=latestWork||
+    !inside(period,reconciliation.day)||cost?.kind!=='reconcile'||cost.complete!=='yes')return {version,values:unknown}
+  const {actual,additional,storage}=cost
+  const valid=(n:unknown)=>typeof n==='string'&&/^(0|[1-9]\d{0,11})$/.test(n)
+  const fields=reconciliation.fields
+  if(fields.complete!=='yes'||actual!==fields.actual||additional!==fields.additional||storage!==fields.storage||
+    ![actual,additional,storage].every(valid)||Number(storage)>Number(additional)||Number(additional)>Number(actual))
+    return {version,values:unknown}
+  return {version,values:{...measured,actualJpy:Number(actual),includedAdditionalJpy:Number(additional),
+    includedStorageJpy:Number(storage)}}
+}
+
+// One selected case, with the original acquisition used only for channel
+// checks. Never include an earlier order in the period's revenue or work.
+export function createCaseOutcome(reader:CaseOutcomeReader|null=null,identify=staffForLeads){
+  async function admin(){
+    const staff=await identify()
+    check(staff&&canonicalId(staff.actor))
+    const profile=await staff.db.from('profiles').select('role').eq('id',staff.actor).single()
+    check(!profile.error&&profile.data?.role==='admin')
+    return staff
+  }
+  return async function read(dealId:string,range:Period){
+    try{
+      if(typeof window!=='undefined'||!reader||!canonicalId(dealId))return hold
+      requireTool('director','read-outcomes')
+      const period=Object.freeze({from:range.from,through:range.through})
+      check(day(period.from)&&day(period.through)&&period.from<=period.through)
+      const staff=await admin(),director=Object.freeze({role:'admin',actorId:staff.actor} as const)
+      const revision=await reader.revision(director,dealId,period)
+      check(revision!==null&&amount(revision)&&revision>0)
+      const report=await reader.statement(director,dealId,period)
+      check(report&&report.directorId===staff.actor&&report.revision===revision&&same(report.period,period)&&
+        report.ref.dealId===dealId&&canonicalId(report.ownerId)&&report.ownerId!==staff.actor)
+      const {invalidated}=report,stamp=stableRecord(report)
+      requireActive(invalidated)
+      const owner=Object.freeze({role:'sales',actorId:report.ownerId} as const)
+      const db=await reader.ownerDb(owner.actorId)
+      check(db)
+      const target=await assignedCrmTarget(db,owner.actorId,dealId)
+      check(target.lead.clientId===report.ref.clientId)
+      await readCrmFields(db,owner,target)
+      const history=await reader.history(owner,structuredClone(target))
+      check(history)
+      const {acquisition,invalidated:withdrawn}=history
+      requireActive(invalidated,withdrawn)
+      const cases=history.cases.filter(row=>row.target.dealId===dealId||row.target.dealId===acquisition?.dealId)
+      const index=cases.findIndex(row=>row.target.dealId===dealId)
+      const selected=cases[index],sale=selected?.outcome
+      check(sale&&same(selected.target,target)&&same(sale.ref,report.ref)&&inside(period,sale.wonOn))
+      const salesStamp=stableRecord(history)
+      const originals=new Map<string,ApprovedOrder>()
+      for(const {target:other,outcome} of cases){
+        check(outcome&&other.dealId===outcome.ref.dealId&&outcome.ref.clientId===report.ref.clientId&&!originals.has(other.dealId))
+        originals.set(other.dealId,await readRecordedOrder(reader,owner,outcome.ref,withdrawn))
+      }
+      const order=originals.get(dealId)!
+      const bill=await invoice(staff.db,dealId)
+      reconcile(bill,report,order,sale)
+      const work=await operations(staff.db,report,sale.wonOn)
+      const route=await readChannelSeries(db,owner,period.through,acquisition,
+        cases.map(row=>({...row,recipient:null})),originals)
+      const result=projectOutcome(target.lead,{...sale,allocations:[],referralAuthority:undefined,referralReview:undefined},order)
+      const current=await admin()
+      check(current.actor===director.actorId&&same(bill,await invoice(current.db,dealId))&&
+        header(await page(current.db,dealId,null))===work.version&&
+        await reader.revision(director,dealId,period)===revision&&
+        report.invalidated===invalidated&&history.invalidated===withdrawn&&
+        stamp===stableRecord(report)&&salesStamp===stableRecord(history))
+      requireActive(invalidated,withdrawn)
+      // One confirmed product cannot establish a self-service repeat for
+      // all lines on a mixed invoice.
+      const registered=route.orders[index].channel
+      const channel=registered==='self'&&bill.lines.length!==1?'unknown':registered
+      const complete=result.grossProfitJpy!==null&&work.values.actualJpy!==null&&
+        channel!=='unknown'&&route.acquired!=='unknown'
+      return {...restricted,status:complete?'read':'partial',period,state:sale.state,
+        acquired:route.acquired,channel,orderedGrossJpy:result.orderedGrossJpy,returnedNetJpy:sale.returnedNetJpy,
+        bookedJpy:result.bookedJpy,grossProfitJpy:result.grossProfitJpy,...work.values,
+        next:complete?null:'未計測の売上・原価・経路と作業記録を確認'} as const
+    }catch{return hold}
+  }
+}
