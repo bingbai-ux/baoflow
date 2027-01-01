@@ -8,8 +8,13 @@ import {scenario} from './fixtures/growth-campaign-records.ts'
 import {director,id,reviewer} from './fixtures/growth.ts'
 import {sales} from './fixtures/standard-cup.ts'
 
-test('集客の原価は発行先と成約、同額訂正後の両方の版が一致した管理者だけに反映',async()=>{
-  const s=await scenario(true)
+test('原価外の紹介費は広告・制作費と一度だけ照合し、各訂正は再確認',()=>verifyCase('additional'))
+test('紹介費を既に原価に含むときは重ねて控除しない',()=>verifyCase('inGross'))
+
+async function verifyCase(basis){
+  const s=await scenario(true,basis)
+  const {referral}=s
+  assert.ok(referral)
   const {read,issue}=s.placement()
   issue()
   const {bill,order,records,conversion:{ref,wonOn},signed}=s
@@ -52,12 +57,12 @@ test('集客の原価は発行先と成約、同額訂正後の両方の版が�
   })
   const costIssue={companyId,evidenceId:id(974),revision:1,saleRevision,
     mediaEvidenceId:signed.conversion.media.evidenceId,costRevision:1,wonOn,
-    expenses:structuredClone([s.accountingEntry,...s.lines])}
+    expenses:structuredClone(s.accountingExpenses)}
   signed.costIssue=structuredClone(costIssue)
   const approvedOrder={...ref,offerId:order.offerId,round:order.round,invoice:order.invoice,invoiceRevision,
     offerRevision:invoiceRevision,choices:[line.quote_id],lines:bill.lines,selected:[bill.lines]}
   const inputs={
-    issuedCosts:costs,
+    issuedCosts:costs,partner:referral.records,
     async writer(){
       return {actor:ownerId,db:{from(table){
         assert.equal(table,'profiles')
@@ -92,18 +97,26 @@ test('集客の原価は発行先と成約、同額訂正後の両方の版が�
   }
   await denied(sales)
   await denied(reviewer)
-  assert.equal(visits,0)
+  assert.deepEqual([visits,referral.reads.payment],[0,0])
   const reconcile=async()=>{
     const result=await read()
-    assert.deepEqual(result.observation?.values,{grossProfitJpy:733,acquisitionJpy:112,contributionJpy:621})
+    const fee=basis==='additional'?60:0
+    assert.deepEqual(result.observation?.values,{grossProfitJpy:733,acquisitionJpy:112+fee,contributionJpy:621-fee})
     assert.equal(result.observation.accounting.bookedJpy,2533)
     assert.equal(result.costs.productionJpy,20)
     assert.equal(result.costs.additionalProductionJpy,12)
     assert.ok(!result.canPublish&&!result.canSpend&&!result.canOrder&&!result.canContact)
-    assert.doesNotMatch(JSON.stringify(result),/orderId|journalId|invoiceDigest|publisherId|officeId|settlementId/)
+    assert.doesNotMatch(JSON.stringify(result),/orderId|journalId|invoiceDigest|publisherId|officeId|settlementId|receiptId|scheduleId|contractId|partnerId/)
   }
   await reconcile()
-  assert.ok(visits>0)
+  assert.ok(visits>0&&referral.reads.payment>0)
+  if(basis==='inGross'){s.unchanged();return}
+  referral.payment.revision++
+  await denied()
+  referral.posting.paymentRevision++
+  await denied()
+  referral.signature.paymentRevision++
+  await reconcile()
   // A second publication for 1,800 yen has new journal and approval IDs.
   retained.abort()
   retained=new AbortController()
@@ -126,4 +139,4 @@ test('集客の原価は発行先と成約、同額訂正後の両方の版が�
   access.abort()
   await denied()
   s.unchanged()
-})
+}

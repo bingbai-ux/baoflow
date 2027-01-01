@@ -3,8 +3,9 @@
 // Cart assignment, granted design, contract and lender terms are fixtures.
 import {checkedTarget} from '../scripts/local-supabase-target.cjs'
 import {isDeepStrictEqual as same} from 'node:util'
-import {readOpenInstalmentBase} from '../src/lib/finance/customer-receipts.ts'
-import {readPortalInstalments} from '../src/lib/commerce/portal-instalments.ts'
+import {todayInJapan} from '../src/lib/process/stages.ts'
+import {bindOpenInstalmentBalance,readOpenInstalmentBase} from '../src/lib/finance/customer-receipts.ts'
+import {readIssuedInstalments} from '../src/lib/commerce/portal-instalments.ts'
 import {selectLine} from '../src/lib/commerce/checkout.ts'
 import {carton,paperCup,priceBook} from './fixtures/standard-cup.ts'
 import {sampleShop} from './fixtures/commerce.ts'
@@ -17,7 +18,7 @@ export async function verifyInstalments({staff,client,foreign,dealId,company,dat
   const {url}=checkedTarget(process.env)
   check(url==='http://127.0.0.1:56081' && process.env.NEXT_PUBLIC_APP_URL==='http://127.0.0.1:3200' &&
     [staff,client,foreign].every(db=>db.supabaseUrl.replace(/\/$/,'')===url),'local actors')
-  const current=()=>readOpenInstalmentBase(staff,dealId,date())
+  const current=()=>readOpenInstalmentBase(staff,dealId,todayInJapan())
   const base=await current()
   check(base.state==='read','assigned original invoice')
   const {order:booked,assignedId,issuerId,revision,priceRevision}=base
@@ -67,11 +68,21 @@ export async function verifyInstalments({staff,client,foreign,dealId,company,dat
   let appointment=new AbortController(),agreement=new AbortController(),release=new AbortController()
   let lookups=0,requests=0
   const page=(row,invalidated)=>({complete:true,rows:[structuredClone(row)],invalidated})
+  // Simulate the independent finance publication from the previously read
+  // unpaid invoice. Never copy a balance revision from the lender or cart.
+  let finance=new AbortController()
+  const issued={record:structuredClone(base),owner:scope,balanceRevision:1,asOf:todayInJapan()}
+  const financeSource={async current(owner,selected){
+    check(same(owner,scope)&&selected===dealId,'assigned balance lookup')
+    lookups++
+    return {...issued,invalidated:finance.signal}
+  }}
+  const balance=bindOpenInstalmentBalance(client,staff,financeSource)
   const records={
     assignment:async(owner,id)=>owner.role==='client'&&owner.actorId===actorId&&owner.clientId===company&&id===dealId?
       page(record,appointment.signal):null,
     current:async()=>({scope,assignment,active:true,terms,agreementUntil:expiresAt,cart,choices:[{...shop,financing}]}),
-    balance:async()=>{lookups++;return current()},
+    balance,
     contract:async lookup=>{
       requests++
       return match(lookup)?page(lender,agreement.signal):null
@@ -83,8 +94,8 @@ export async function verifyInstalments({staff,client,foreign,dealId,company,dat
     nowMs:()=>Date.now(),
   }
   const held={state:'held',canPay:false},changed={state:'changed',canPay:false}
-  check(same(await readPortalInstalments(foreign,dealId,records),held)&&!lookups&&!requests,'other company')
-  const inspect=(tag,source=records)=>readPortalInstalments(client,dealId,source,tag)
+  check(same(await readIssuedInstalments(foreign,dealId,records),held)&&!lookups&&!requests,'other company')
+  const inspect=(tag,source=records)=>readIssuedInstalments(client,dealId,source,tag)
   const view=await inspect()
   check(view.state==='read'&&view.source==='synthetic'&&view.orderUpfrontJpy===1394&&view.principalJpy===2787&&
     view.totalJpy===2847&&view.customerFeeJpy===60&&view.payments.length===3&&!view.canPay,'separate terms')
@@ -124,9 +135,25 @@ export async function verifyInstalments({staff,client,foreign,dealId,company,dat
   const replaced=await inspect()
   check(replaced.state==='read'&&replaced.tag!==currentView.tag&&same({...replaced,tag:currentView.tag},currentView)&&
     same(await inspect(replaced.tag),replaced),'same schedule under newly assigned issuer')
+  finance.abort()
+  finance=new AbortController()
+  issued.balanceRevision++
+  const prior=requests
+  check(same(await inspect(),held)&&requests===prior,'same amount, newer balance held before lender lookup')
+  appointment.abort()
+  appointment=new AbortController()
+  agreement.abort()
+  agreement=new AbortController()
+  release.abort()
+  release=new AbortController()
+  record.balanceRevision=binding.balanceRevision=schedule.key.balanceRevision=2
+  check(same(await inspect(replaced.tag),changed),'prior comparison no longer confirms')
+  const latest=await inspect()
+  check(latest.state==='read'&&latest.tag!==replaced.tag&&same({...latest,tag:replaced.tag},replaced),
+    'the same amount can be reconsidered only with the new balance and both matching publications')
   return async stage=>{
     const before=requests
     check((await current()).state==='held'&&same(await inspect(),held)&&before===requests,stage)
-    if(stage==='partial')console.log('PASS HQ instalments / separate synthetic contract and buyer schedule. Same total, revised last due date and changed publisher. Missing issuer, foreign login, stale payer, expiry, pending and partial payment withheld.')
+    if(stage==='partial')console.log('PASS HQ instalments / separate contract, payer schedule and independently issued open balance. Same amount after balance correction. Same total, revised last due date and changed publisher. Missing issuer, foreign login, stale payer, expiry, pending and partial payment withheld.')
   }
 }
