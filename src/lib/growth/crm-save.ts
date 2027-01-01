@@ -1,6 +1,7 @@
-import { stableRecord, type Assessment, type Binding, type GrowthArchive, type Saved } from './archive'
+import { inOrder, receiptInOrder, stableRecord, type Assessment, type Binding, type GrowthArchive, type Saved } from './archive'
 import { CrmReadError, readCrmFields, type CrmTarget } from './crm'
 import { requireReview } from './review'
+import { databaseTime } from './clock'
 import type { StaffScope } from '../contracts/work'
 
 // Private server connection, bound to the sales owner by the authenticated
@@ -10,25 +11,29 @@ type Database={transaction<T>(run:(tx:Transaction)=>Promise<T>):Promise<T>}
 type Storage={
   // Lock and verify the original bindingRecord digest, draft, prior verdict and any hold.
   load(tx:Transaction,b:Binding):Promise<Saved|null>
+  reread(tx:Transaction,b:Binding):Promise<Saved|null>
   withdraw(tx:Transaction,b:Binding):Promise<void>
   assess(tx:Transaction,b:Binding,assessment:Assessment):Promise<void>
   handoff(tx:Transaction,b:Binding):Promise<void>
 }
 
-async function permitted(tx:Transaction,b:Binding,target:CrmTarget,attempt:number){
+async function permitted(tx:Transaction,b:Binding,target:CrmTarget,row:Saved,submitted?:Assessment){
   const {job,reviewerId}=b
   const {leadId,clientId,contactId,version}=target.lead
   if(!b.crmTarget||stableRecord(b.crmTarget)!==stableRecord(target)||
      job.kind!=='draft'||b.assignment!=='sales'||job.source_id!==leadId||job.revision!==version||
      job.owner_id===reviewerId)throw new CrmReadError('mismatch')
+  if(!row.times||!receiptInOrder(row)||(submitted&&!inOrder(row.draft,submitted,row.times.read)))
+    throw new CrmReadError('chronology')
 
   // READ COMMITTED is important: the SELECT following a wait must see the
   // winner's commit. A single statement with an earlier snapshot is unsafe.
   const receipt=await tx.query(`select id from bao_jobs.work
     where owner_id=$1 and request_id=$2 and source_id=$3 and revision=$4 and kind='draft'
       and status='done' and result_id=request_id and attempts=$5
+      and floor(extract(epoch from started_at)*1000)=$6 and floor(extract(epoch from updated_at)*1000)=$7
       and current_setting('transaction_isolation')='read committed' for share`,
-    [job.owner_id,job.request_id,leadId,version,attempt])
+    [job.owner_id,job.request_id,leadId,version,row.attempt,row.times.started,row.times.finished])
   if(receipt.rows.length!==1)throw new CrmReadError('mismatch')
 
   // #9 locks the lead before appending its evidence. Protect the target
@@ -56,26 +61,40 @@ async function permitted(tx:Transaction,b:Binding,target:CrmTarget,attempt:numbe
   // Keep this barrier last. No model, network, or user work inside it.
   await tx.query('lock table only bao_evidence.entries in share mode')
   await readCrmFields(tx,{actorId:job.owner_id,role:'sales'},target)
+  const at=await databaseTime(tx)
+  if(at<row.times.read)throw new CrmReadError('chronology')
+  return {...row,times:{...row.times,read:at}}
 }
 
 export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:StaffScope):Pick<GrowthArchive,'assess'|'decide'>{
   const fixed=structuredClone(target)
   const {actorId,role}=actor
-  async function save<T>(b:Binding,write:(tx:Transaction,row:Saved)=>Promise<T>):Promise<T>{
+  async function save<T>(b:Binding,write:(tx:Transaction,row:Saved)=>Promise<T>,submitted?:Assessment):Promise<T>{
     const outcome=await db.transaction(async tx=>{
       const row=await storage.load(tx,b)
       if(!row)throw Error('保存済みの下書きを確認してください')
       await tx.query('savepoint growth_permission')
-      try{
-        await permitted(tx,b,fixed,row.attempt)
-      }catch(error){
+      const hold=async(error:unknown)=>{
         // Recover an aborted SQL statement before recording the hold. The
         // verified draft lock was acquired before the savepoint and remains.
         await tx.query('rollback to savepoint growth_permission')
         await storage.withdraw(tx,b)
         return {ok:false,error:error instanceof CrmReadError?error:new CrmReadError('unavailable')} as const
       }
-      return {ok:true,value:await write(tx,row)} as const
+      let checked
+      try{checked=await permitted(tx,b,fixed,row,submitted)}catch(error){return hold(error)}
+      const value=await write(tx,checked)
+      // Verify the actual database timestamps after writing. A clock change
+      // must roll back only the attempted operation, leaving prior evidence.
+      let saved
+      try{saved=await storage.reread(tx,b)}catch(error){return hold(error)}
+      if(!saved?.times||!receiptInOrder(saved)||saved.times.read<checked.times.read||
+         stableRecord(saved.assessment)!==stableRecord(submitted??row.assessment))
+        return hold(new CrmReadError('chronology'))
+      const storedAt=submitted?saved.times.recorded:saved.times.handed
+      if(storedAt===null||(checked.times.handed===null?storedAt<checked.times.read:storedAt!==checked.times.handed))
+        return hold(new CrmReadError('chronology'))
+      return {ok:true,value} as const
     })
     // Throwing inside the transaction would erase the hold on a retry.
     if(!outcome.ok)throw outcome.error
@@ -91,7 +110,7 @@ export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:
       await save(b,async(tx,row)=>{
         if(row.assessment)throw Error('審査済みです')
         await storage.assess(tx,b,result)
-      })
+      },result)
     },
     async decide(b,check){
       b=structuredClone(b)

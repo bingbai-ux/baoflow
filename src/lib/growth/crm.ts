@@ -13,8 +13,10 @@ type Row = {
 }
 
 export class CrmReadError extends Error {
-  constructor(readonly reason:'permission'|'mismatch'|'unavailable'){
-    super(reason==='unavailable'?'顧客台帳を取得できません。再確認まで保留です':'担当・受付・案件・利用条件を確認できません')
+  constructor(readonly reason:'permission'|'mismatch'|'unavailable'|'chronology'){
+    super(reason==='unavailable'?'顧客台帳を取得できません。再確認まで保留です':
+      reason==='chronology'?'原稿・審査・引渡しの時刻が不明または順序が逆です。再審査まで保留です':
+        '担当・受付・案件・利用条件を確認できません')
   }
 }
 

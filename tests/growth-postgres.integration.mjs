@@ -51,6 +51,7 @@ const {claimDraft,currentEvent,currentRecord,exerciseConnection,isolatedJob,setu
 const {growthCrmCommands}=require('./fixtures/growth-crm.ts')
 const {openCrmDraft,nextFollow}=require('./fixtures/growth-crm-save.ts')
 const {CrmReadError}=require('../src/lib/growth/crm.ts')
+const {salesClock}=require('../src/lib/growth/clock.ts')
 const {id,pilot,mockPlanner,accepted,reviewer,alternateIdentity,director,datedOutcome,campaignCosts}=require('./fixtures/growth.ts')
 const {costStore,installCosts,propose,funds}=require('./fixtures/growth-costs.ts')
 const {jobFor}=require('../src/lib/growth/sales.ts')
@@ -333,12 +334,37 @@ async function marketing(project){
   }finally{await resumed.close()}
 }
 
+// Use the same clock as the server desk. The separate next-day marketing
+// simulation retains its explicit trial clock.
+function salesJob(db){
+  const worker=isolatedJob(db,record,model,policy,'sales')
+  Object.assign(worker.source,salesClock(db))
+  return worker
+}
+
+// A failed review must expose only a fixed stage label. Diagnose after
+// failure so normal operations retain their original clock and timing.
+async function diagnoseSalesReview(db,error){
+  const {rows}=await db.query(`select
+      floor(extract(epoch from w.started_at)*1000)>(d.draft->>'at')::bigint as early,
+      floor(extract(epoch from w.updated_at)*1000)<(d.draft->>'at')::bigint as late,
+      floor(extract(epoch from v.recorded_at)*1000)<(d.assessment->>'at')::bigint as future
+    from test_growth.drafts d join bao_jobs.work w on d.job=w.id
+    left join test_growth.verdicts v on v.request=d.request where d.request=$1`,[started.eventId])
+  const timing=rows[0]
+  if(timing?.early)step+=' / draft before job start'
+  else if(timing?.late)step+=' / draft after job finish'
+  else if(timing?.future)step+=' / review after recorded time'
+  else if(error?.message==='審査時刻を照合できません。保留です')step+=' / review ahead of archive clock'
+  else if(error?.message?.includes('時刻'))step+=' / receipt order'
+}
+
 // A fresh exercise keeps the marketing trial's one-draft budget intact.
 // The CRM stop is synthetic. Only the withdrawal, verdict and draft persist.
 async function salesWithdrawal(project){
-  step='sales approval'
+  step='sales connections'
   const first=session(project),second=session(project)
-  const job=db=>isolatedJob(db,record,model,policy,'sales')
+  const job=salesJob
   const before=calls
   const stopped=/結果不明・停止中または異なる受付/
   let firstPid,secondPid,draft,verdict
@@ -347,14 +373,21 @@ async function salesWithdrawal(project){
     secondPid=Number(await second.sql(bootstrap))
     assert.ok([firstPid,secondPid].every(id=>Number.isSafeInteger(id)&&id>0)&&firstPid!==secondPid)
     const left=exerciseConnection(first.sql),right=exerciseConnection(second.sql)
+    step='sales archive setup'
     await setupArchive(left,policy)
+    step='sales claim'
     await claimDraft(left,started)
     const {flow,source}=job(left)
+    step='sales draft creation'
     draft=await flow.prepare(started,sales)
     assert.equal(draft.assignment,'sales')
-    verdict=await flow.review(reviewer,started.eventId,accepted)
+    step='sales independent review'
+    try{verdict=await flow.review(reviewer,started.eventId,accepted)}
+    catch(error){await diagnoseSalesReview(left,error);throw error}
+    step='sales first handoff'
     const release=()=>flow.handoff(sales,started.eventId,'sales')
     assert.deepEqual(await release(),started.lead)
+    step='sales original verdict'
     await checkSaved(right,draft,verdict,0)
 
     step='sales withdrawal during final handoff'
@@ -407,7 +440,7 @@ async function salesWithdrawal(project){
 async function stoppedBeforeAcknowledgement(project){
   step='sales review in flight'
   const first=session(project),second=session(project)
-  const job=db=>isolatedJob(db,record,model,policy,'sales')
+  const job=salesJob
   const stopped=/結果不明・停止中または異なる受付/
   const before=calls
   let draft,verdict,firstPid,secondPid
@@ -426,7 +459,9 @@ async function stoppedBeforeAcknowledgement(project){
     let responses=0
     archive.assess=async(binding,value)=>{
       assert.equal(++responses,1)
-      await assess(binding,value)
+      step='sales second independent review'
+      try{await assess(binding,value)}
+      catch(error){await diagnoseSalesReview(left,error);throw error}
       step='committed verdict before acknowledgement'
       verdict=value
       await checkSaved(right,draft,verdict,0)
@@ -491,9 +526,12 @@ async function crmWithdrawal(project){
     assert.notEqual(another.leadId,lead.leadId)
     // Private archive writer only. auth.uid() remains the assigned sales owner.
     await first.sql('reset role')
+    step='CRM draft claim'
     await sample.claim(left)
     const worker=sample.worker(left)
+    step='CRM draft creation'
     const draft=await worker.prepare()
+    step='CRM original draft receipt'
     const original=await receipt(left)
     assert.deepEqual(original,{draft,assessment:null,original:null,held:false,handed:null,
       status:'done',result:sample.event.eventId,attempts:1,units:2})

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { bindingRecord, stableRecord, type Assessment, type Binding, type GrowthArchive, type Reservation, type Saved } from '../../src/lib/growth/archive'
+import { bindingRecord, inOrder, receiptInOrder, stableRecord, type Assessment, type Binding, type GrowthArchive, type Reservation, type Saved } from '../../src/lib/growth/archive'
 import { crmDecisions } from '../../src/lib/growth/crm-save'
 import { canonicalId, type Assignment, type LeadEvent } from '../../src/lib/growth/lead'
 import { AgentExercise, type DraftLease, type ExerciseModel, type PilotPolicy } from '../../src/lib/growth/engine'
@@ -38,7 +38,8 @@ export async function setupArchive(db:ExerciseDB,policy:PilotPolicy) {
       check(handed_at is null or (assessment->>'decision') is not distinct from 'recommend')
     );
     create table test_growth.verdicts(
-      request uuid primary key references test_growth.drafts(request), original jsonb not null
+      request uuid primary key references test_growth.drafts(request), original jsonb not null,
+      recorded_at timestamptz not null default clock_timestamp()
     );
     create table test_growth.withdrawals(request uuid primary key references test_growth.drafts(request));
     create unique index first_client on test_growth.drafts(client) where previous is null;
@@ -81,6 +82,11 @@ async function current(tx:Transaction,b:Binding) {
   const {request_id}=b.job
   const result=await tx.query<Saved & {binding:string;state:string;valid:boolean;assessment_hash:string|null;prior_hash:string|null}>(`
     select d.binding,d.state,d.attempt,d.draft,d.assessment,d.previous,p.assessment as prior,
+      jsonb_build_object('started',floor(extract(epoch from w.started_at)*1000),
+        'finished',floor(extract(epoch from w.updated_at)*1000),
+        'recorded',floor(extract(epoch from v.recorded_at)*1000),
+        'handed',floor(extract(epoch from d.handed_at)*1000),
+        'read',floor(extract(epoch from clock_timestamp())*1000)) as times,
       d.assessment_hash,p.assessment_hash as prior_hash,
       (w.attempts=d.attempt and w.result_id=d.request and w.status='done' and w.request_id=d.request
        and w.owner_id=$2 and w.source_id=$3 and w.revision=$4 and w.kind='draft'
@@ -101,7 +107,8 @@ async function current(tx:Transaction,b:Binding) {
      row.assessment_hash!==(row.assessment?digest(stableRecord(row.assessment)):null) ||
      row.prior_hash!==(row.prior?digest(stableRecord(row.prior)):null))
     throw Error('結果不明・停止中または異なる受付です。再実行せず照合してください')
-  return {attempt:row.attempt,draft:row.draft,assessment:row.assessment,previous:row.previous,prior:row.prior}
+  return {attempt:row.attempt,draft:row.draft,assessment:row.assessment,previous:row.previous,prior:row.prior,
+    times:row.times}
 }
 
 async function storeAssessment(tx:Transaction,b:Binding,result:Assessment){
@@ -121,6 +128,7 @@ export function archiveFor(db:ExerciseDB):GrowthArchive {
   })
   return {
     forCrm:(target,actor)=>crmDecisions(db,{
+      reread:current,
       async load(tx,b){
         await lock(tx,b)
         return current(tx,b)
@@ -214,14 +222,22 @@ export function archiveFor(db:ExerciseDB):GrowthArchive {
           where id=$1 and attempts=$2 and status='running' and lease_until>clock_timestamp()`,[row.rows[0].job,e.attempt])
       }
     }),
-    assess:(b,result)=>db.transaction(async tx=>{
+    async assess(b,result){
       if(b.crmTarget)throw Error('営業の許諾照合が必要です')
-      await lock(tx,b)
-      const row=await current(tx,b)
-      if(!row || row.assessment || b.reviewerId!==result.reviewerId || b.job.request_id!==result.requestId ||
-         b.job.owner_id===result.reviewerId)throw Error('審査済みまたは審査担当・受付が違います')
-      await storeAssessment(tx,b,result)
-    }),
+      const ok=await db.transaction(async tx=>{
+        await lock(tx,b)
+        const row=await current(tx,b)
+        if(!row || row.assessment || b.reviewerId!==result.reviewerId || b.job.request_id!==result.requestId ||
+           b.job.owner_id===result.reviewerId)throw Error('審査済みまたは審査担当・受付が違います')
+        if(b.assignment==='sales'&&(!receiptInOrder(row)||!inOrder(row.draft,result,row.times!.read))){
+          await withdraw(tx,b.job.request_id)
+          return false
+        }
+        await storeAssessment(tx,b,result)
+        return true
+      })
+      if(!ok)throw Error('審査時刻を照合できません。保留です')
+    },
   }
 }
 

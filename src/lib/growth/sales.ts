@@ -2,12 +2,13 @@ import type { Product } from '../contracts/catalog'
 import type { JobRequest, LeadReader, StaffScope, LeadRef } from '../contracts/work'
 import { dateInJapan } from '../leads/lead'
 import { AgentExercise, checkDraft, remainingLease, requireTool, type DraftReader, type ExerciseModel } from './engine'
-import { assess, canonicalId, requireConsent, type LeadEvent, type Opportunity, type Assignment } from './lead'
+import { assess, canonicalId, requireAssignment, requireConsent, type LeadEvent, type Opportunity, type Assignment } from './lead'
 import { draftInput, renderPlan, withinRights, type DraftInput } from './editorial'
 import { requireReview, type Review } from './review'
 import { companyBrief, type CompanyResearch } from './account'
 import type { CrmTarget } from './crm'
-import { stableRecord, type Assessment, type Binding, type Draft, type GrowthArchive, type Reservation, type Saved } from './archive'
+import type { salesClock } from './clock'
+import { inOrder, receiptInOrder, stableRecord, validTime, type Assessment, type Binding, type Draft, type GrowthArchive, type Reservation, type Saved } from './archive'
 
 export type { DraftInput } from './editorial'
 export type { Review } from './review'
@@ -24,6 +25,7 @@ export type SalesSource = LeadReader & DraftReader & {
   // and regrant must change it, even if all visible fields return to normal.
   authorizationStamp:()=>string
   now:()=>number
+  clock?:ReturnType<typeof salesClock>['clock']
   archive:GrowthArchive|null // null is explicit for a single browser exercise
 }
 
@@ -42,9 +44,7 @@ class AuthorizationChanged extends Error {
   constructor(reason='利用許可または内容が変わりました。再審査まで保留です'){super(reason)}
 }
 
-function validTime(at:number){
-  return Number.isSafeInteger(at) && Number.isFinite(new Date(at).getTime())
-}
+const timeHold='原稿作成・独立審査・利用時刻の順序を確認してください。再審査まで保留です'
 
 function freezeReview(row:Assessment){
   return Object.freeze({...row,checks:Object.freeze({...row.checks}),scores:Object.freeze({...row.scores})})
@@ -89,16 +89,24 @@ export class SalesFlow {
     if(this.engine.stopped)throw Error('管理者が処理を停止しています')
     requireTool(this.assignment,this.assignment==='sales'?'read-lead':'read-segment')
     const active=this.#current?.draft.requestId===event.eventId?this.#current:undefined
-    const job=active?.binding.job??jobFor(event,scope)
+    let job=active?.binding.job??jobFor(event,scope)
     // An unrelated caller or a substituted event cannot cancel the owner's review.
     if(scope.role!==(review?'admin':'sales') || (active && (stableRecord(event)!==stableRecord(active.event) ||
        scope.actorId!==(review?active.binding.reviewerId:job.owner_id))))
       throw Error('受付と担当を照合してください')
     const data=structuredClone(await this.source.current())
+    if(review && !active){
+      // A reviewer reopens the owner's receipt under their own CRM identity.
+      // Reject unrelated users before any withdrawal can affect the owner.
+      requireAssignment(event,data.record,scope,true)
+      job=jobFor(event,{actorId:data.record.ownerId,role:'sales'})
+    }
     let input:DraftInput
     let company:ReturnType<typeof companyBrief>|null=null
     try{
+      if(this.source.clock)await this.source.clock.read()
       await requireConsent(event,data.record,scope,this.source,now(),review)
+      if(this.source.clock)await this.source.clock.read()
       input=draftInput(data.product,data.record,this.assignment,this.engine.policy.knowledge,now())
       const research=this.assignment==='sales'?this.source.research?.(data.record.ref.clientId):null
       if(research)company=companyBrief(data.record,data.product,research,now())
@@ -121,6 +129,20 @@ export class SalesFlow {
   async #withdraw(job:JobRequest){
     if(this.#current?.draft.requestId===job.request_id)this.#withdrawn.add(job.request_id)
     await this.#archive?.observe(job,this.assignment,null)
+  }
+
+  async #saved(binding:Binding){
+    const row=await this.#archive?.read(binding)
+    if(row && this.assignment==='sales' && (this.#crm||row.times||this.source.clock)){
+      try{
+        if(row.times)this.source.clock?.observe(row.times.read)
+        if(!receiptInOrder(row)||!inOrder(row.draft,row.assessment,this.#decisionTime()))throw Error(timeHold)
+      }catch{
+        await this.#withdraw(binding.job)
+        throw Error(timeHold)
+      }
+    }
+    return row??null
   }
 
   async #confirm(event:LeadEvent,scope:StaffScope,stamp:string,review=false,now?:()=>number){
@@ -160,7 +182,7 @@ export class SalesFlow {
     await this.#confirm(current.event,scope,current.binding.stamp,review,now)
     const {job}=current.binding
     checkDraft(await this.source.lookup(job),job,current.attempt,replay?this.source.now():undefined)
-    if(this.#archive)this.#match(current,await this.#archive.read(current.binding),submitted)
+    if(this.#archive)this.#match(current,await this.#saved(current.binding),submitted)
     // Queue and archive reads can overlap with a CRM opt-out, including at replay.
     const validUntil=await this.#confirm(current.event,scope,current.binding.stamp,review,now)
     if(this.#authorization()!==authorization){
@@ -222,8 +244,12 @@ export class SalesFlow {
     }:undefined
     const {authorization,validUntil}=await this.#verify(current,scope,false,{now})
     if(boundary)throw boundary.reason
+    let previous=last.at
     const check=()=>{
       const at=this.#decisionTime()
+      if(this.assignment==='sales'&&(!inOrder(current.draft,last,at)||at<previous))
+        throw new AuthorizationChanged(timeHold)
+      previous=at
       if(this.#authorization()!==authorization || !withinRights(validUntil,at))throw new AuthorizationChanged()
       if(current!==this.#current || this.engine.stopped || this.#withdrawn.has(requestId))
         throw Error('受付の最新状態を照合してください。引渡しは保留です')
@@ -233,6 +259,10 @@ export class SalesFlow {
     // checking authorization. The archive serializes this with withdrawals.
     const release=(stored:Saved|null)=>{
       if(this.#archive)this.#match(current,stored)
+      if(this.source.clock){
+        if(!stored?.times)throw new AuthorizationChanged(timeHold)
+        try{this.source.clock.observe(stored.times.read)}catch{throw new AuthorizationChanged(timeHold)}
+      }
       check()
       try{
         const result=decide({...current.event.lead})
@@ -247,7 +277,7 @@ export class SalesFlow {
       // A different reader can record a withdrawal before the writer's
       // acknowledgement reaches us. Re-read the receipt once, then check
       // local permission and terms without computing a second offer.
-      this.#match(current,await this.#archive.read(current.binding))
+      this.#match(current,await this.#saved(current.binding))
       if(this.#crm)await this.#confirm(current.event,scope,current.binding.stamp)
       check()
       if(currentOnReply){
@@ -261,6 +291,48 @@ export class SalesFlow {
       if(error instanceof AuthorizationChanged)await this.#withdraw(current.binding.job)
       throw error
     }
+  }
+
+  #binding(job:JobRequest,stamp:string,record:Opportunity):Binding{
+    return {job,policy:this.engine.policy,stamp,assignment:this.assignment,reviewerId:record.reviewerId,
+      ...(this.#crm?{crmTarget:this.#crm}:{})}
+  }
+
+  async #restore(event:LeadEvent,scope:StaffScope,input:DraftInput,binding:Binding,stored:Saved){
+    const {job}=binding
+    if(this.#current || stored.draft.requestId!==job.request_id || stored.draft.writerId!==job.owner_id ||
+       stored.draft.revision!==job.revision || stored.draft.assignment!==this.assignment ||
+       stored.draft.text!==renderPlan(input,{topic:input.signal??input.purpose},!!stored.prior))
+      throw Error('保全済みの原稿と版を照合してください')
+    checkDraft(await this.source.lookup(job),job,stored.attempt)
+    await this.#confirm(event,scope,binding.stamp,scope.role==='admin')
+    const history=[stored.prior,stored.assessment].filter((row):row is Assessment=>!!row)
+    for(const row of history)requireReview(row)
+    if (stored.previous!==(stored.prior?.requestId??null) ||
+        (stored.prior && (!canonicalId(stored.prior.requestId)||stored.previous===job.request_id||
+         stored.prior.decision!=='revise'||stored.assessment?.decision==='revise')) ||
+        (stored.assessment && stored.assessment.requestId!==job.request_id) ||
+        history.some(row=>row.reviewerId!==binding.reviewerId) || this.engine.stopped || this.#current)
+      throw Error('保全済みの審査記録を照合してください')
+    const draft=Object.freeze(stored.draft)
+    this.#history.push(...history.map(freezeReview))
+    this.#current={binding,event:structuredClone(event),draft,attempt:stored.attempt}
+    return draft
+  }
+
+  // No generation, lease claim or owner impersonation on the read path.
+  async reopen(event:LeadEvent,scope:StaffScope){
+    if(!this.#archive||!this.#crm||this.#current)throw Error('営業の受付を開き直してください')
+    event=structuredClone(event)
+    scope=structuredClone(scope)
+    const {record,input,stamp}=await this.#read(event,scope,scope.role==='admin')
+    const job=jobFor(event,{actorId:record.ownerId,role:'sales'})
+    const binding=this.#binding(job,stamp,record)
+    const stored=await this.#saved(binding)
+    if(!stored?.times)
+      throw Error('社内引渡しと審査の保存記録を確認してください')
+    const draft=await this.#restore(event,scope,input,binding,stored)
+    return {text:draft.text,revision:draft.revision,handed:stored.times.handed!==null,decision:stored.assessment?.decision??null}
   }
 
   async prepare(event:LeadEvent,scope:StaffScope) {
@@ -277,30 +349,12 @@ export class SalesFlow {
       await this.#verify(prior,scope,false,{replay:true})
       return prior.draft
     }
-    const binding:Binding={job,policy:this.engine.policy,stamp,assignment:this.assignment,reviewerId:r.reviewerId,
-      ...(this.#crm?{crmTarget:this.#crm}:{})}
+    const binding=this.#binding(job,stamp,r)
     const archive=this.#archive
-    const stored=await archive?.read(binding)
+    const stored=await this.#saved(binding)
     if(stored){
       if(stored.assessment?.decision==='hold')throw Error('保留中の原稿は利用できません')
-      if(prior || stored.draft.requestId!==job.request_id || stored.draft.writerId!==scope.actorId ||
-         stored.draft.revision!==job.revision || stored.draft.assignment!==this.assignment ||
-         stored.draft.text!==renderPlan(input,{topic:input.signal??input.purpose},!!stored.prior))
-        throw Error('保全済みの原稿と版を照合してください')
-      checkDraft(await this.source.lookup(job),job,stored.attempt)
-      await this.#confirm(event,scope,stamp)
-      const history=[stored.prior,stored.assessment].filter((row):row is Assessment=>!!row)
-      for(const row of history)requireReview(row)
-      if (stored.previous!==(stored.prior?.requestId??null) ||
-          (stored.prior && (!canonicalId(stored.prior.requestId)||stored.previous===job.request_id||
-           stored.prior.decision!=='revise'||stored.assessment?.decision==='revise')) ||
-          (stored.assessment && stored.assessment.requestId!==job.request_id) ||
-          history.some(row=>row.reviewerId!==r.reviewerId) || this.engine.stopped || this.#current)
-        throw Error('保全済みの審査記録を照合してください')
-      const draft=Object.freeze(stored.draft)
-      this.#history.push(...history.map(freezeReview))
-      this.#current={binding,event:structuredClone(event),draft,attempt:stored.attempt}
-      return draft
+      return this.#restore(event,scope,input,binding,stored)
     }
     const correction=!!prior
     if (prior && (this.#withdrawn.has(prior.draft.requestId) || this.#history.length!==1 ||
@@ -328,10 +382,12 @@ export class SalesFlow {
         throw Error('担当・受付・規格が変わりました。下書きは保留されました')
       const draft=Object.freeze({requestId:event.eventId,writerId:scope.actorId,text,score,at:this.source.now(),
         assignment:this.assignment,revision:job.revision})
+      if(!validTime(draft.at)||draft.at<Date.parse(event.occurredAt))throw Error(timeHold)
       if(archive){
         const charge=this.engine.history.find(row=>row.job.request_id===job.request_id && row.result==='received')
         if(!charge)throw Error('利用量が不明です')
         await archive.finish(entry,draft,charge.units)
+        if(this.#crm)this.#match({binding,event,draft,attempt:entry.attempt},await this.#saved(binding))
         await this.#confirm(event,scope,stamp)
       }
       this.#current={binding,event:structuredClone(event),draft,attempt:active.attempts}
@@ -353,8 +409,11 @@ export class SalesFlow {
     if (this.#reviewing || this.#history.some(row=>row.requestId===requestId) || this.#history.length>=2 || (this.#history.length===1 &&
         (this.#history[0].decision!=='revise'||review.decision==='revise')))
       throw Error('審査済み、または修正上限です。担当者が引き取ってください')
+    let previous=current.draft.at
     const check=()=>{
       const at=this.#decisionTime()
+      if(!validTime(previous)||at<previous)throw new AuthorizationChanged(timeHold)
+      previous=at
       if(this.#authorization()!==authorization || !withinRights(validUntil,at))throw new AuthorizationChanged()
       if(this.engine.stopped || this.#current!==current || this.#withdrawn.has(requestId))
         throw Error('審査を停止しました。担当と受付の現行版を確認してください')

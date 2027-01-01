@@ -3,13 +3,50 @@ import assert from 'node:assert/strict'
 import { PGlite } from '@electric-sql/pglite'
 import { CrmReadError, readCrmFields } from '../src/lib/growth/crm'
 import type { Binding } from '../src/lib/growth/archive'
-import { accepted, account, pilot, reviewer } from './fixtures/growth'
-import { setupArchive, exerciseConnection, type ExerciseDB } from './fixtures/growth-archive'
+import { salesClock } from '../src/lib/growth/clock'
+import { accepted, account, mockPlanner, pilot, reviewer } from './fixtures/growth'
+import { setupArchive, exerciseConnection, type ExerciseDB, isolatedJob, claimDraft, currentEvent, currentRecord } from './fixtures/growth-archive'
 import { growthCrmCommands, prepareGrowthCrm } from './fixtures/growth-crm'
 import { nextFollow, openCrmDraft, type CrmCommands } from './fixtures/growth-crm-save'
 import { sales } from './fixtures/standard-cup'
 
 const changes=['停止','許諾不明','停止直後に再許諾','許諾版更新','担当移管','相談版更新','別相談の停止','取得不能'] as const
+
+test('営業の保存 | 別接続用のSQLと同じ非CRM営業の原稿・審査・初回利用も #11 の時計を使う',async()=>{
+  const db=new PGlite()
+  try{
+    const pg=exerciseConnection(async sql=>{
+      const [result]=await db.exec(sql)
+      return (result?.rows[0] as {result?:string})?.result??''
+    })
+    const started=currentEvent(),policy={...pilot,maxUnits:5}
+    await setupArchive(pg,policy)
+    await claimDraft(pg,started)
+    const {source,flow}=isolatedJob(pg,currentRecord(),mockPlanner,policy,'sales')
+    const time=salesClock(pg)
+    Object.assign(source,time)
+    // The post-commit authorization check takes another sample. Capture
+    // the actual clock at each write, never the later acknowledgement.
+    const archive=source.archive!
+    const {finish,assess}=archive
+    archive.finish=(entry,draft,units)=>{
+      assert.equal(draft.at,time.now())
+      return finish(entry,draft,units)
+    }
+    archive.assess=(binding,review)=>{
+      assert.equal(review.at,time.now())
+      return assess(binding,review)
+    }
+    const draft=await flow.prepare(started,sales)
+    const assessment=await flow.review(reviewer,started.eventId,accepted)
+    assert.deepEqual(await flow.handoff(sales,started.eventId),started.lead)
+    const {rows}=await pg.query(`select
+      $1 between floor(extract(epoch from w.started_at)*1000) and floor(extract(epoch from w.updated_at)*1000) as valid,
+      $2 between $1 and floor(extract(epoch from v.recorded_at)*1000) as reviewed
+      from bao_jobs.work w join test_growth.verdicts v on v.request=w.request_id`,[draft.at,assessment.at])
+    assert.deepEqual(rows,[{valid:true,reviewed:true}])
+  }finally{await db.close()}
+})
 type Change=typeof changes[number]
 
 // Inject a change after the last application read and the archive lock,
@@ -151,6 +188,44 @@ test('営業の保存 | #9 相談・許諾と #11 の完了記録を審査・引
         await assert.rejects(attempt(binding),err=>err instanceof CrmReadError && err.reason==='mismatch')
         assert.deepEqual(await receipt(db),{...original,held:true})
         assert.equal(deliveries,0)
+      }finally{await db.exec('rollback')}
+    })
+
+    for(const offset of [-1,60_000,0])await t.test('原稿時刻から'+offset+'msの独立審査を記録時刻と照合',async()=>{
+      await db.exec('begin')
+      try{
+        let now=Date.now()
+        const session=worker(fixture,()=>now)
+        await session.prepare()
+        now=draft.at+offset
+        if(offset===0){
+          const result=await session.review()
+          assert.equal(result.at,draft.at)
+          now=Date.now()
+          assert.deepEqual(await session.handoff(),lead)
+          assert.ok((await receipt(db)).handed)
+        }else{
+          await assert.rejects(session.review(),/時刻/)
+          now=Date.now()
+          await assert.rejects(session.handoff())
+          await assert.rejects(worker(fixture).prepare(),/停止/)
+          assert.deepEqual(await receipt(db),{...before,held:true})
+        }
+      }finally{await db.exec('rollback')}
+    })
+    for(const stage of ['再開','引渡し'])await t.test(stage+'時の時計が審査前に戻ると原判定を残して保留',async()=>{
+      await db.exec('begin')
+      try{
+        let now=Date.now()
+        const session=worker(fixture,()=>now)
+        await session.prepare()
+        const original=await session.review()
+        now=original.at-1
+        const attempt=stage==='再開'?worker(fixture,()=>now).prepare():session.handoff()
+        await assert.rejects(attempt,/時刻/)
+        now=Date.now()
+        await assert.rejects(worker(fixture).prepare(),/停止/)
+        assert.deepEqual(await receipt(db),{...before,assessment:original,original,held:true})
       }finally{await db.exec('rollback')}
     })
 

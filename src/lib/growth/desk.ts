@@ -1,0 +1,153 @@
+// Internal server composition, not a public route or a callable Server Action.
+// Only execute() accepts a client message. The host owns every dependency.
+import { staffForLeads } from '../leads/repository'
+import type { StaffScope } from '../contracts/work'
+import { stableRecord, type GrowthArchive } from './archive'
+import { crmDraftReader, CrmReadError, type CrmTarget, type readCrmFields } from './crm'
+import { salesClock } from './clock'
+import { AgentExercise, type DraftLease, type ExerciseModel, type PilotPolicy } from './engine'
+import { canonicalId, type LeadEvent } from './lead'
+import { axes, conditions, requireReview, type Review } from './review'
+import { SalesFlow, type DraftInput, type SalesSource } from './sales'
+
+type Principal={actor:string;db:{
+  rpc(name:'phase1_lead_growth',args:{p_lead_id:string;p_client_id:string;p_contact_id:string}):
+    PromiseLike<{data:unknown;error:unknown}>
+}}
+type Assigned=Pick<SalesSource,'current'|'authorizationStamp'|'research'> & {
+  event:LeadEvent; target:CrmTarget; ownerDb:Parameters<typeof readCrmFields>[0]; archive:GrowthArchive
+}
+export type DeskServices={
+  resolve:(requestId:string,actor:string)=>Promise<Assigned|null>
+  policy:PilotPolicy; planner:ExerciseModel<DraftInput>
+}
+
+type Command={requestId:string}&(
+  {action:'open'}|{action:'review';revision:number;review:Review}|{action:'handoff';revision:number}
+)
+
+function exact(value:unknown,keys:readonly string[]):value is Record<string,unknown>{
+  return !!value && typeof value==='object' && Object.getPrototypeOf(value)===Object.prototype &&
+    Reflect.ownKeys(value).length===keys.length && keys.every(key=>Object.hasOwn(value,key))
+}
+
+function parse(message:unknown):Command|null{
+  if(!message||typeof message!=='object')return null
+  const data=structuredClone(message) as Record<string,unknown>
+  const {action,requestId,revision,review}=data
+  if(typeof requestId!=='string'||!canonicalId(requestId))return null
+  const fields=['action','requestId']
+  if(action==='open'&&exact(data,fields))return {action,requestId}
+  if(typeof revision!=='number'||!Number.isSafeInteger(revision)||revision<1)return null
+  if(action==='handoff'&&exact(data,[...fields,'revision']))return {action,requestId,revision}
+  if(action!=='review'||!exact(data,[...fields,'revision','review'])||
+    !exact(review,['decision','note','checks','scores'])||
+    !exact(review.checks,conditions.map(([k])=>k))||!exact(review.scores,axes.map(([k])=>k)))return null
+  requireReview(review as Review)
+  return {action,requestId,revision,review:review as Review}
+}
+
+const restrictions={canContact:false,canOrder:false} as const
+function hold(reason:'input'|'access'|'verification'|'unavailable'|'review'|'revise'){
+  return {...restrictions,state:'hold',reason,next:reason==='revise'||reason==='review'?'sales':null} as const
+}
+function summary(view:Awaited<ReturnType<SalesFlow['reopen']>>){
+  if(view.decision==='hold'||view.decision==='revise')return hold(view.decision==='hold'?'review':'revise')
+  if(view.handed)return {...restrictions,state:'handed',next:null} as const
+  const ready=view.decision==='recommend'
+  return {...restrictions,state:ready?'ready':'review',next:ready?'sales':'reviewer',
+    text:view.text,revision:view.revision} as const
+}
+
+class Unassigned extends Error {}
+
+export function createSalesDesk(services:DeskServices,identify:()=>Promise<Principal|null>=staffForLeads){
+  if(typeof window!=='undefined')throw Error('営業受付はサーバー専用です')
+  async function attach(requestId:string,expected?:string){
+    const staff=await identify()
+    if(!staff||!canonicalId(staff.actor)||(expected&&staff.actor!==expected))throw new Unassigned()
+    const actorId=staff.actor
+    const task=await services.resolve(requestId,actorId)
+    if(!task||task.event.eventId!==requestId)throw new Unassigned()
+    const {target,ownerDb,archive}=task
+    if(!archive?.forCrm)throw new CrmReadError('unavailable')
+    const event=structuredClone(task.event)
+    const {record}=await task.current()
+    const {ownerId,reviewerId}=record
+    const role=actorId===ownerId?'sales':actorId===reviewerId?'admin':null
+    if(!role)throw new Unassigned()
+    const scope:StaffScope={actorId,role}
+    const owner:StaffScope={actorId:ownerId,role:'sales'}
+    const reader=crmDraftReader({db:ownerDb,actor:owner},target,record,{
+      async growth(caller,ref){
+        if(caller.actorId!==actorId||caller.role!==role)throw new CrmReadError('mismatch')
+        const {rows}=await ownerDb.query(`select 1 from public.profiles writer
+          join public.profiles reviewer on reviewer.id=$2 and reviewer.role='admin'
+          where writer.id=auth.uid() and writer.id=$1 and writer.role='sales'`,[ownerId,reviewerId])
+        if(rows.length!==1)throw new CrmReadError('mismatch')
+        const {data,error}=await staff.db.rpc('phase1_lead_growth',{
+          p_lead_id:ref.leadId,p_client_id:ref.clientId,p_contact_id:ref.contactId,
+        })
+        if(error||(data!=='allowed'&&data!=='stopped'&&data!=='unknown'))throw new CrmReadError('unavailable')
+        return data
+      },
+    })
+    const source:SalesSource={...reader,archive,...salesClock(ownerDb),current:()=>task.current(),
+      research:task.research?.bind(task),authorizationStamp:()=>task.authorizationStamp(),
+      async lookup(job){
+        const {rows}=await ownerDb.query<DraftLease>(`select owner_id,request_id,source_id,revision,kind,
+            status,attempts,lease_until::text,result_id from bao_jobs.work
+          where kind='draft' and owner_id=$1 and request_id=$2 and source_id=$3 and revision=$4`,
+          [job.owner_id,job.request_id,job.source_id,job.revision])
+        return rows.length===1?rows[0]:null
+      },
+    }
+    const flow=new SalesFlow(new AgentExercise(services.policy),source,services.planner)
+    return {flow,scope,event,key:stableRecord([event,reader.crmTarget,ownerId,reviewerId])}
+  }
+
+  async function run(command:Command|{action:'prepare';requestId:string}){
+    try{
+      const initial=await attach(command.requestId)
+      const {event,scope}=initial
+      if((command.action==='review'&&scope.role!=='admin')||
+         ((command.action==='handoff'||command.action==='prepare')&&scope.role!=='sales'))return hold('access')
+      if('revision' in command && command.revision!==event.revision)return hold('verification')
+      // Identity refresh may overlap a transfer, opt-out, or withdrawal.
+      // Resolve again *after* it, then read only the still-bound receipt.
+      async function resume(){
+        const current=await attach(command.requestId,scope.actorId)
+        if(current.key!==initial.key)throw new CrmReadError('mismatch')
+        const view=await current.flow.reopen(current.event,current.scope)
+        return {flow:current.flow,view}
+      }
+      if(command.action==='prepare')await initial.flow.prepare(event,scope)
+      const {flow,view}=await resume()
+      if(command.action==='open'||command.action==='prepare')return summary(view)
+      if(command.action==='review'){
+        if(view.decision!==null)return hold('verification')
+        await flow.review(scope,command.requestId,command.review)
+      }else{
+        if(view.decision!=='recommend')return hold('verification')
+        if(!view.handed)await flow.handoff(scope,command.requestId)
+      }
+      return summary((await resume()).view)
+    }catch(error){
+      if(error instanceof Unassigned)return hold('access')
+      // No connection, request contents, CRM identities or internal errors
+      // escape to the client, including when the acknowledgement was lost.
+      return hold(error instanceof CrmReadError && error.reason!=='unavailable'?'verification':'unavailable')
+    }
+  }
+  return {
+    async execute(message:unknown){
+      let command
+      try{command=parse(message)}catch{return hold('input')}
+      return command?run(command):hold('input')
+    },
+    // Host only. The existing #11 lease and archive govern execution and cost.
+    async prepareAssigned(requestId:string){
+      return canonicalId(requestId)?run({action:'prepare',requestId}):hold('input')
+    },
+  }
+}

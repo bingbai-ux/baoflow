@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { crmDraftReader } from '../../src/lib/growth/crm'
+import { salesClock } from '../../src/lib/growth/clock'
 import { AgentExercise } from '../../src/lib/growth/engine'
 import { SalesFlow } from '../../src/lib/growth/sales'
 import { accepted, account, id, mockPlanner, pilot, reviewer } from './growth'
@@ -31,10 +32,10 @@ export async function openCrmDraft(crm:CrmCommands){
   const record={...initial,evidence,evidenceVersion,ref:lead}
   const event={...currentEvent(),lead,sourceId:lead.leadId,revision:lead.version}
 
-  function worker(db:ExerciseDB){
+  function worker(db:ExerciseDB,now?:()=>number){
     const {source}=isolatedJob(db,record,mockPlanner,pilot,'sales')
     const reader=crmDraftReader({db,actor:sales},target,record,crm)
-    const flow=new SalesFlow(new AgentExercise(pilot),{...source,...reader},mockPlanner)
+    const flow=new SalesFlow(new AgentExercise(pilot),{...source,...reader,...(now?{now}:salesClock(db))},mockPlanner)
     const prepare=()=>flow.prepare(event,sales)
     const review=()=>flow.review(reviewer,event.eventId,accepted)
     const handoff=()=>flow.handoff(sales,event.eventId,'sales')

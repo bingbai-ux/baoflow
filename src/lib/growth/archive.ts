@@ -18,7 +18,26 @@ export type Reservation = Binding & Readonly<{
 }>
 export type Saved = Readonly<{
   attempt:number; draft:Draft; assessment:Assessment|null; previous:string|null; prior:Assessment|null
+  // Epoch milliseconds from the job and archive, never from the reviewer.
+  times?:Readonly<{started:number;finished:number;recorded:number|null;handed:number|null;read:number}>
 }>
+
+export function validTime(at:number){
+  return Number.isSafeInteger(at) && Number.isFinite(new Date(at).getTime())
+}
+export function inOrder(draft:Draft,review:Assessment|null,now:number){
+  return validTime(now)&&validTime(draft.at)&&draft.at<=now&&
+    (!review||(validTime(review.at)&&draft.at<=review.at&&review.at<=now))
+}
+export function receiptInOrder(row:Saved){
+  const {draft,assessment,times:t}=row
+  if(!t||!validTime(t.started)||!validTime(t.finished)||!inOrder(draft,assessment,t.read)||
+    t.started>draft.at||draft.at>t.finished||t.finished>t.read)return false
+  if(!assessment)return t.recorded===null&&t.handed===null
+  return t.recorded!==null&&validTime(t.recorded)&&t.finished<=t.recorded&&assessment.at<=t.recorded&&
+    t.recorded<=t.read&&(t.handed===null||(assessment.decision==='recommend'&&validTime(t.handed)&&
+      t.recorded<=t.handed&&t.handed<=t.read))
+}
 
 // One companion to the existing job; never a worker, replacement CRM, or delivery queue.
 // The adapter must recheck a lease inside the same transaction as the reservation,
