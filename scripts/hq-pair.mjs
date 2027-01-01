@@ -103,7 +103,7 @@ ${factory}
     expect(await readCupMaterialCheck(staff,selected)).toMatchObject({
       state:'unlinked',reuseBaseModel:false,physicalSample:'pending',...restriction,
     })
-    expect(await readCupMaterialCheck(foreign,selected)).toEqual({state:'held',reuseBaseModel:false,...restriction})
+    expect(await readCupMaterialCheck(foreign,selected)).toEqual({state:'held',reuseBaseModel:false,upload:false,...restriction})
   }
   console.log('PASS HQ materials / separate purchases, catalogue records missing. Model reuse held for both.')
   await role('staff')
