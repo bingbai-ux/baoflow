@@ -15,7 +15,7 @@ function check(value,step){
   if(!value)throw Error('HQ instalments: '+step)
 }
 export async function verifyInstalments({staff,client,foreign,dealId,company,date,invoiceId,approvalId,
-  agreementId,offerId,quoteId,specRevision,variantId,productId}){
+  agreementId,offerId,quoteId,specRevision,variantId,productId,withInvoiceClock}){
   const {url}=checkedTarget(process.env)
   check(url==='http://127.0.0.1:56081' && process.env.NEXT_PUBLIC_APP_URL==='http://127.0.0.1:3200' &&
     [staff,client,foreign].every(db=>db.supabaseUrl.replace(/\/$/,'')===url),'local actors')
@@ -137,6 +137,27 @@ export async function verifyInstalments({staff,client,foreign,dealId,company,dat
   const noClock=bindOpenInstalmentBalance(client,staff,financeSource,null)
   check(same(await inspect(undefined,{...records,balance:noClock}),held)&&!requests&&!samples,
     'unknown finance date withheld before lender lookup')
+  // On the issued test invoice, compare the server's own CURRENT_DATE with
+  // Japan on the same observation. Never switch to a demo clock on failure.
+  let combined
+  await withInvoiceClock(staff,invoiceKey,async clock=>{
+    const observed=await clock.sample(invoiceKey)
+    check(observed&&same(observed.key,invoiceKey)&&!observed.invalidated.aborted,'assigned sales invoice day')
+    const localDay=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tokyo'}).format(Date.parse(observed.observedAt))
+    check(localDay===issued.asOf&&todayInJapan()===localDay,'current Japan observation')
+    check(await clock.sample({...invoiceKey,actorId})===null,'customer is not the assigned employee')
+    const readBalance=bindOpenInstalmentBalance(client,staff,financeSource,clock)
+    const before=lookups
+    combined=await readBalance(scope,dealId)
+    const aligned=observed.databaseDay===localDay
+    check(aligned?combined&&same(combined.record,base)&&!combined.invalidated.aborted&&lookups===before+2:
+      combined===null&&lookups===before+1,'database day governs comparison')
+    check(!requests&&!samples,'no demo clock or terms consulted on the database path')
+    console.log('PASS HQ invoice clock / assigned login, agreement, quotation and active invoice. DB day '+
+      observed.databaseDay+' Japan '+localDay+(aligned?' matched, balance reread.':' differed, balance held.'))
+  })
+  check(!combined||combined.invalidated.aborted,'balance unavailable when the sales observation ends')
+  // Separate synthetic terms scenario, independent of the database decision.
   const view=await inspect()
   check(samples===4,'same invoice clock before and after each of the two independent balance reads')
   check(view.state==='read'&&view.source==='synthetic'&&view.orderUpfrontJpy===1394&&view.principalJpy===2787&&

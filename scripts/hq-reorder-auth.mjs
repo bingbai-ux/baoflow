@@ -290,9 +290,17 @@ if(printing){
   const issued="  const inv={packet_id:invoice.id}"
   replaceOnce(issued,`${issued}
   const {verifyInstalments}=await import('../hq-instalments.mjs')
-  const holdTerms=await verifyInstalments({staff,client,foreign,dealId,company,date,
+  const {tsImport:loadInvoice}=await import('tsx/esm/api')
+  const {withInvoiceClock}=await loadInvoice(resolve(testInfo.file,'../../hq-checkout-session.mjs'),testInfo.file)
+  const holdTerms=await (async()=>{
+    const priorRoot=process.cwd()
+    try{
+      process.chdir(resolve(testInfo.file,'../../..'))
+      return await verifyInstalments({staff,client,foreign,dealId,company,date,withInvoiceClock,
     invoiceId:invoice.id,approvalId:signed.id,agreementId:contract.id,offerId:offer.id,quoteId:quote.id,
-    specRevision:restored.spec_revision,variantId:save.variantId,productId:save.productId})`)
+    specRevision:restored.spec_revision,variantId:save.variantId,productId:save.productId})
+    }finally{process.chdir(priorRoot)}
+  })()`)
   const pending="  await blocked(finance(staff,'advance_paid',inv),/Confirmed agreed/)"
   replaceOnce(pending,`${pending}
   await holdTerms('pending')`)
