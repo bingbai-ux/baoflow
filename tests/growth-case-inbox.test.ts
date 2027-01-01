@@ -3,9 +3,10 @@ import assert from 'node:assert/strict'
 import { PGlite } from '@electric-sql/pglite'
 import { createClient } from '@supabase/supabase-js'
 import { createCaseInbox, type CaseDrafts, type CaseVersion } from '../src/lib/growth/case-inbox'
-import { createSalesDesk } from '../src/lib/growth/desk'
+import { createSalesDesk, type DeskServices } from '../src/lib/growth/desk'
+import type { DraftLease } from '../src/lib/growth/engine'
 import { accepted, id, mockPlanner, pilot, reviewer } from './fixtures/growth'
-import { archiveFor, claimDraft, currentRecord, setupArchive, type ExerciseDB } from './fixtures/growth-archive'
+import { archiveFor, currentRecord, setupArchive, type ExerciseDB } from './fixtures/growth-archive'
 import { prepareGrowthCrm } from './fixtures/growth-crm'
 import { nextFollow, openCrmDraft } from './fixtures/growth-crm-save'
 import { paperCup, sales } from './fixtures/standard-cup'
@@ -69,10 +70,13 @@ test('営業案件 | 画面から受付番号を渡さず同じ原稿だけを�
     const seller=identify(sales),admin=identify(reviewer)
     const receipt=()=>sample.receipt(pg)
     let generations=0
-    async function seed(db:ExerciseDB,request:string){
-      // The existing exercise worker seeds exactly one job before each trial.
+    async function assignment(db:ExerciseDB,request:string){
+      // Only the isolated worker acquires a lease, before the desk is called.
       const event={...sample.event,eventId:request}
-      await claimDraft(db,event)
+      await db.query("select bao_jobs.enqueue($1,'draft',$2,$3,$4)",[sales.actorId,request,event.sourceId,event.revision])
+      const [lease]=(await db.query<DraftLease>(`select owner_id,request_id,source_id,revision,kind,
+        status,attempts,lease_until::text,result_id from bao_jobs.claim()`)).rows
+      assert.equal(lease.request_id,request)
       const task={event,target,ownerDb:db,archive:archiveFor(db),authorizationStamp:crm.authorizationStamp,
         current:async()=>({record,product:paperCup})}
       const source:CaseDrafts={
@@ -81,8 +85,23 @@ test('営業案件 | 画面から受付番号を渡さず同じ原稿だけを�
         reviewRequest:async actor=>actor===reviewer.actorId?request:null,
         resolve:async key=>key===request?task:null,
       }
-      const worker=createSalesDesk({...source,planner:mockPlanner},seller)
+      let calls=0
+      const claimed={lease,target,reviewerId:reviewer.actorId}
+      const services:DeskServices={...source,claimed,
+        reviewRequest:async(actor,deal)=>actor===reviewer.actorId&&deal===dealId?request:null,
+        planner:{...mockPlanner,async generate(input,signal){
+          calls++
+          return mockPlanner.generate(input,signal)
+        }},
+      }
+      return {source,services,claimed,task,calls:()=>calls}
+    }
+    async function seed(db:ExerciseDB,request:string){
+      const {source,services,calls}=await assignment(db,request)
+      const worker=createSalesDesk(services,seller)
       assert.deepEqual(await worker.prepareAssigned(request),saved)
+      assert.deepEqual(await worker.prepareAssigned(request),blocked('existing'))
+      assert.equal(calls(),1)
       const inbox=createCaseInbox(source,seller)
       const review=createCaseInbox(source,admin)
       const text=(await pg.query<{text:string}>("select draft->>'text' as text from test_growth.drafts")).rows[0].text
@@ -103,6 +122,96 @@ test('営業案件 | 画面から受付番号を渡さず同じ原稿だけを�
       await pg.exec('begin')
       try{return await run()}finally{await pg.exec('rollback')}
     }
+    const request=sample.event.eventId
+    const noReservation=async()=>{
+      assert.deepEqual((await pg.query('select state from test_growth.drafts')).rows,[])
+    }
+    await t.test('取得済みジョブと割当の照合。案件の閲覧・入力・未割当・別案件・別版から作らない',()=>variant(async()=>{
+      const {source,services,claimed,task,calls}=await assignment(trial,request)
+      const {lease}=claimed
+      const inbox=createCaseInbox(source,seller)
+      assert.equal('prepareAssigned' in inbox,false)
+      assert.equal((await inbox.status(dealId)).state,'hold')
+      assert.equal((await inbox.open(dealId)).state,'hold')
+      assert.deepEqual(await createSalesDesk(services,seller).execute({action:'prepare',requestId:request}),blocked('input'))
+      const prepare=(changes:Partial<DeskServices>)=>createSalesDesk({...services,...changes},seller).prepareAssigned(request)
+      assert.deepEqual(await prepare({claimed:undefined}),blocked('unavailable'))
+      assert.deepEqual(await prepare({reviewRequest:undefined}),blocked('unavailable'))
+      for(const assigned of [null,id(989)])
+        assert.deepEqual(await prepare({reviewRequest:async()=>assigned}),blocked('access'))
+      for(const other of [
+        {...claimed,reviewerId:sales.actorId},{...claimed,reviewerId:id(980)},
+        ...[{dealId:sibling},{requestId:request},{lead:{...lead,contactId:id(981)}},
+          {evidenceVersion:target.evidenceVersion+1}].map(changed=>({...claimed,target:{...target,...changed}})),
+        ...[{owner_id:reviewer.actorId},{request_id:target.requestId},{source_id:id(982)},{revision:lead.version+1},
+          {attempts:lease.attempts+1},{lease_until:'2030-01-01T00:00:00Z'}].map(changed=>({...claimed,lease:{...lease,...changed}})),
+      ]){
+        const result=await prepare({claimed:other})
+        assert.equal(result.state,'hold')
+        assert.equal('text' in result,false)
+      }
+      let assigned=true
+      assert.deepEqual(await prepare({resolve:async()=>{
+        if(!assigned)return {...task,target:{...target,dealId:sibling}}
+        assigned=false
+        return task
+      }}),blocked('verification'))
+      let login=0
+      const changed=createSalesDesk(services,async()=>++login===1?seller():admin())
+      assert.deepEqual(await changed.prepareAssigned(request),blocked('access'))
+      assert.deepEqual((await pg.query('select status,attempts from bao_jobs.work')).rows,[{status:'running',attempts:1}])
+      await trial.query("select bao_jobs.finish(id,attempts,'retry',null) from bao_jobs.work")
+      assert.equal((await prepare({})).state,'hold')
+      assert.deepEqual((await pg.query('select status,attempts from bao_jobs.work')).rows,[{status:'queued',attempts:1}])
+      await noReservation()
+      assert.equal(generations+calls(),0)
+    }))
+    for(const change of ['停止','移管','同じ相談と版の複数受付'])await t.test(change+'では取得済みでも作成しない',()=>variant(async()=>{
+      const {services,calls}=await assignment(trial,request)
+      if(change==='停止')await crm.record(lead,1,{...evidence,stopped:true})
+      else if(change==='移管')await crm.save({...nextFollow,action:'follow',lead_id:lead.leadId,
+        version:String(lead.version),owner_id:reviewer.actorId,note:'合成の担当移管'})
+      else await trial.query("select bao_jobs.enqueue($1,'draft',$2,$3,$4)",[sales.actorId,id(983),lead.leadId,lead.version])
+      await pg.exec('reset role')
+      assert.equal((await createSalesDesk(services,seller).prepareAssigned(request)).state,'hold')
+      await noReservation()
+      assert.equal(calls(),0)
+    }))
+    await t.test('利用枠確保後の割当照会中に取得済みのジョブが待機へ戻れば、生成を始めない',()=>variant(async()=>{
+      const {services,calls}=await assignment(trial,request)
+      let released=false
+      const worker=createSalesDesk({...services,reviewRequest:async()=>{
+        if((await trial.query("select 1 from test_growth.drafts where state='reserved'")).rows.length){
+          await trial.query("select bao_jobs.finish(id,attempts,'retry',null) from bao_jobs.work")
+          released=true
+        }
+        return request
+      }},seller)
+      assert.equal((await worker.prepareAssigned(request)).state,'hold')
+      assert.equal(released,true)
+      assert.equal(calls(),0)
+      assert.equal((await receipt()).draft,null)
+    }))
+    await t.test('作成中に審査割当が失効。結果を採用せず、復帰後も再生成しない',()=>variant(async()=>{
+      const {services,calls}=await assignment(trial,request)
+      let assigned=true
+      const worker=createSalesDesk({...services,
+        reviewRequest:async()=>assigned?request:null,
+        planner:{...services.planner,async generate(input,signal){
+          const result=await services.planner.generate(input,signal)
+          assigned=false
+          return result
+        }},
+      },seller)
+      assert.deepEqual(await worker.prepareAssigned(request),blocked('access'))
+      const original=await receipt()
+      assert.equal(original.draft,null)
+      assert.equal(original.status,'review')
+      assigned=true
+      assert.equal((await worker.prepareAssigned(request)).state,'hold')
+      assert.deepEqual(await receipt(),original)
+      assert.equal(calls(),1)
+    }))
     const prior=await variant(async()=>{
       const old=await seed(trial,id(988))
       const mark=shown(await old.review.openReview(dealId),pending,old.text,lead.version)

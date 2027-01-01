@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import { staffForLeads } from '../leads/repository'
 import type { StaffScope } from '../contracts/work'
 import { stableRecord, type GrowthArchive } from './archive'
-import { crmDraftReader, CrmReadError, type CrmTarget, type readCrmFields } from './crm'
+import { assignedProjectFrom, crmDraftReader, CrmReadError, type CrmTarget, type readCrmFields } from './crm'
 import { salesClock } from './clock'
 import { AgentExercise, type DraftLease, type ExerciseModel, type PilotPolicy } from './engine'
 import { canonicalId, type LeadEvent } from './lead'
@@ -21,6 +21,40 @@ type Assigned=Pick<SalesSource,'current'|'authorizationStamp'|'research'> & {
 export type DeskServices={
   resolve:(requestId:string,actor:string)=>Promise<Assigned|null>
   policy:PilotPolicy; planner:ExerciseModel<DraftInput>
+  reviewRequest?:(actor:string,dealId:string)=>Promise<string|null>
+  // The worker pins the existing claim and its server-side assignment.
+  // A #11 lease alone does not designate a project or a reviewer.
+  claimed?:Readonly<{lease:DraftLease;target:CrmTarget;reviewerId:string}>
+}
+
+type Receipt={
+  lead_id:string;client_id:string;contact_id:string;version:number
+  intake_id:string;draft_id:string
+}
+
+// Both creation and reopening must resolve the same single consultation
+// job. Never use the initial consultation receipt as a draft request.
+export async function assignedCaseDraft(db:Assigned['ownerDb'],dealId:string,actor:string,lease?:DraftLease){
+  // Check the claim in the projection. Filtering on it would hide a second
+  // job for the same consultation and revision.
+  const {rows}=await db.query<Receipt & {claimed:boolean}>(`
+    select l.id as lead_id,l.client_id,d.contact_id,l.version,
+           o.request_id as intake_id,j.request_id as draft_id,
+           ${lease?`j.attempts=$3 and ((j.status='done' and j.result_id=j.request_id) or
+             (j.status='running' and j.lease_until=$4::timestamptz and j.lease_until>clock_timestamp()))`:'true'} as claimed
+    ${assignedProjectFrom}
+      join bao_jobs.work j on j.kind='draft' and j.owner_id=p.id and j.source_id=l.id and j.revision=l.version
+    limit 2`,[dealId,actor,...(lease?[lease.attempts,lease.lease_until!]:[])])
+  const row=rows[0]
+  if(rows.length!==1||!row.claimed||![row.lead_id,row.client_id,row.contact_id,row.intake_id,row.draft_id].every(canonicalId)||
+    row.intake_id===row.draft_id||!Number.isSafeInteger(row.version)||row.version<1)return null
+  return row
+}
+
+export function matchesIntake(row:Receipt,target:CrmTarget){
+  const {lead}=target
+  return target.requestId===row.intake_id&&lead.leadId===row.lead_id&&lead.clientId===row.client_id&&
+    lead.contactId===row.contact_id&&lead.version===row.version
 }
 
 type Command={requestId:string}&(
@@ -84,13 +118,15 @@ class Unassigned extends Error {}
 
 export function createSalesDesk(services:DeskServices,identify:()=>Promise<Principal|null>=staffForLeads,caseUse?:CaseUse){
   if(typeof window!=='undefined')throw Error('営業受付はサーバー専用です')
-  async function attach(requestId:string,expected?:string){
+  const claimed=services.claimed && structuredClone(services.claimed)
+  async function attach(requestId:string,expected?:string,preparing=false){
     const staff=await identify()
     if(!staff||!canonicalId(staff.actor)||(expected&&staff.actor!==expected))throw new Unassigned()
     const actorId=staff.actor
     const task=await services.resolve(requestId,actorId)
     if(!task||task.event.eventId!==requestId)throw new Unassigned()
-    const {target,ownerDb,archive}=task
+    const {ownerDb,archive}=task
+    const target=structuredClone(task.target)
     const dealId=target.dealId
     if(!archive?.forCrm)throw new CrmReadError('unavailable')
     const event=structuredClone(task.event)
@@ -98,6 +134,17 @@ export function createSalesDesk(services:DeskServices,identify:()=>Promise<Princ
     const {ownerId,reviewerId}=record
     const role=actorId===ownerId?'sales':actorId===reviewerId?'admin':null
     if(!role)throw new Unassigned()
+    const lease=preparing?claimed?.lease:undefined
+    if(preparing){
+      if(role!=='sales')throw new Unassigned()
+      if(!claimed||!lease||!services.reviewRequest)throw new CrmReadError('unavailable')
+      if(lease.status!=='running'||lease.kind!=='draft'||lease.result_id!==null||
+        !Number.isSafeInteger(lease.attempts)||lease.attempts<1||lease.attempts>3||
+        !lease.lease_until||!Number.isFinite(Date.parse(lease.lease_until))||
+        lease.request_id!==requestId||lease.owner_id!==ownerId||lease.source_id!==target.lead.leadId||
+        lease.revision!==target.lead.version||claimed.reviewerId!==reviewerId||ownerId===reviewerId||
+        stableRecord(claimed.target)!==stableRecord(target))throw new CrmReadError('mismatch')
+    }
     const scope:StaffScope={actorId,role}
     const owner:StaffScope={actorId:ownerId,role:'sales'}
     const reader=crmDraftReader({db:ownerDb,actor:owner},target,record,{
@@ -118,17 +165,35 @@ export function createSalesDesk(services:DeskServices,identify:()=>Promise<Princ
     // A new preparation validates a running lease. A replay reopens a
     // completed job instead. Observe the same lookup without polling again.
     let running=false,attempt:number|undefined
-    const source:SalesSource={...reader,archive,...salesClock(ownerDb),current:()=>task.current(),
+    const source:SalesSource={...reader,archive,...salesClock(ownerDb),
+      async current(){
+        if(!preparing)return task.current()
+        // Resolve again at the flow's existing checks before/after generation.
+        // A resolver can replace an entire assignment without mutating task.
+        const active=await services.resolve(requestId,actorId)
+        if(!active?.archive?.forCrm)throw new CrmReadError('unavailable')
+        const data=await active.current()
+        const request=await services.reviewRequest?.(reviewerId,dealId)
+        const user=await identify()
+        if(!user||user.actor!==ownerId||request!==requestId)throw new Unassigned()
+        if(data.record.ownerId!==ownerId||data.record.reviewerId!==reviewerId||
+          stableRecord(target)!==stableRecord(active.target)||stableRecord(event)!==stableRecord(active.event))
+          throw new CrmReadError('mismatch')
+        const row=await assignedCaseDraft(ownerDb,dealId,ownerId,lease)
+        if(!row||row.draft_id!==requestId||!matchesIntake(row,target))throw new CrmReadError('mismatch')
+        return data
+      },
       research:task.research?.bind(task),authorizationStamp:()=>task.authorizationStamp(),
       async lookup(job){
         const {rows}=await ownerDb.query<DraftLease>(`select owner_id,request_id,source_id,revision,kind,
             status,attempts,lease_until::text,result_id from bao_jobs.work
-          where kind='draft' and owner_id=$1 and request_id=$2 and source_id=$3 and revision=$4`,
-          [job.owner_id,job.request_id,job.source_id,job.revision])
-        const lease=rows.length===1?rows[0]:null
-        if(lease?.status==='running')running=true
-        if(lease?.status==='done')attempt=lease.attempts
-        return lease
+          where kind='draft' and owner_id=$1 and request_id=$2 and source_id=$3 and revision=$4
+          ${lease?"and attempts=$5 and (status='done' or (status='running' and lease_until=$6::timestamptz))":''}`,
+          [job.owner_id,job.request_id,job.source_id,job.revision,...(lease?[lease.attempts,lease.lease_until!]:[])])
+        const row=rows.length===1?rows[0]:null
+        if(row?.status==='running')running=true
+        if(row?.status==='done')attempt=row.attempts
+        return row
       },
     }
     const flow=new SalesFlow(new AgentExercise(services.policy),source,services.planner)
@@ -137,7 +202,7 @@ export function createSalesDesk(services:DeskServices,identify:()=>Promise<Princ
 
   async function run(command:Command|{action:'prepare';requestId:string}){
     try{
-      const initial=await attach(command.requestId)
+      const initial=await attach(command.requestId,undefined,command.action==='prepare')
       const {event,scope}=initial
       if((command.action==='review'&&scope.role!=='admin')||
          ((command.action==='handoff'||command.action==='prepare')&&scope.role!=='sales'))return hold('access')
@@ -145,7 +210,7 @@ export function createSalesDesk(services:DeskServices,identify:()=>Promise<Princ
       // Identity refresh may overlap a transfer, opt-out, or withdrawal.
       // Resolve again *after* it, then read only the still-bound receipt.
       async function resume(){
-        const current=await attach(command.requestId,scope.actorId)
+        const current=await attach(command.requestId,scope.actorId,command.action==='prepare')
         if(current.key!==initial.key)throw new CrmReadError('mismatch')
         const view=await current.flow.reopen(current.event,current.scope)
         const version=()=>{

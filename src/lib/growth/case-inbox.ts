@@ -1,31 +1,17 @@
 import { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
-import { assignedProjectFrom, CrmReadError, type readCrmFields } from './crm'
-import { createSalesDesk, hold, type DeskServices, type DeskReceipt, type DeskStatus, type DeskView } from './desk'
+import { CrmReadError, type readCrmFields } from './crm'
+import { assignedCaseDraft, createSalesDesk, hold, matchesIntake,
+  type DeskServices, type DeskReceipt, type DeskStatus, type DeskView } from './desk'
 import { readSalesBrief, readSalesIntake, readSalesTask } from './intake'
 import { canonicalId } from './lead'
 import type { Review } from './review'
 
 // Supplied only by a server that already has an owner-bound #11 reader.
 // A missing service or inconclusive match is not evidence of an empty inbox.
-export type CaseDrafts=DeskServices & {
+export type CaseDrafts=Omit<DeskServices,'claimed'> & {
   ownerDb:(actor:string)=>Promise<Parameters<typeof readCrmFields>[0]|null>
-  // An existing, explicitly assigned review. No owner lookup as an admin.
-  reviewRequest?:(actor:string,dealId:string)=>Promise<string|null>
 }
-type Receipt={
-  lead_id:string;client_id:string;contact_id:string;version:number
-  intake_id:string;draft_id:string
-}
-
-// #11 indexes the consultation and version, not the individual project.
-// Never guess among jobs or treat the #9 opening receipt as a job ID.
-const lookup=`
-  select l.id as lead_id,l.client_id,d.contact_id,l.version,
-         o.request_id as intake_id,j.request_id as draft_id
-  ${assignedProjectFrom}
-    join bao_jobs.work j on j.kind='draft' and j.owner_id=p.id and j.source_id=l.id and j.revision=l.version
-   limit 2`
 
 export type CaseVersion=Readonly<{revision:number;draftVersion:string}>
 type Action={kind:'open'|'status'|'openReview'}|{kind:'review';version:CaseVersion;review:Review}|
@@ -58,7 +44,7 @@ export function createCaseInbox(drafts:CaseDrafts|null=null,identify:typeof staf
       if(!drafts)return hold('unavailable')
       const actor=staff.actor
       const assignment=drafts.reviewRequest?.bind(drafts)
-      let owned:Receipt|undefined,requestId:string
+      let owned:Awaited<ReturnType<typeof assignedCaseDraft>>=null,requestId:string
       if(reviewing){
         if(!assignment)return hold('unavailable')
         const request=await assignment(actor,dealId)
@@ -67,10 +53,8 @@ export function createCaseInbox(drafts:CaseDrafts|null=null,identify:typeof staf
       }else{
         const db=await drafts.ownerDb(actor)
         if(!db)return hold('unavailable')
-        const {rows}=await db.query<Receipt>(lookup,[dealId,actor])
-        const row=rows[0]
-        if(rows.length!==1||![row.lead_id,row.client_id,row.contact_id,row.intake_id,row.draft_id].every(canonicalId)||
-          row.intake_id===row.draft_id||!Number.isSafeInteger(row.version)||row.version<1)return hold('verification')
+        const row=await assignedCaseDraft(db,dealId,actor)
+        if(!row)return hold('verification')
         owned=row
         requestId=row.draft_id
       }
@@ -87,9 +71,7 @@ export function createCaseInbox(drafts:CaseDrafts|null=null,identify:typeof staf
           // awaits the source. Keep the verified case, not that mutable alias.
           const target=structuredClone(task.target),event=structuredClone(task.event)
           const lead=target.lead
-          if(owned&&(target.requestId!==owned.intake_id||lead.leadId!==owned.lead_id||
-            lead.clientId!==owned.client_id||lead.contactId!==owned.contact_id||lead.version!==owned.version))
-            throw new CrmReadError('mismatch')
+          if(owned&&!matchesIntake(owned,target))throw new CrmReadError('mismatch')
           if(target.dealId!==dealId||!canonicalId(target.requestId)||target.requestId===requestId||
             !Number.isSafeInteger(target.evidenceVersion)||target.evidenceVersion<1||
             event.eventId!==request||event.kind!=='lead.review'||event.sourceId!==lead.leadId||

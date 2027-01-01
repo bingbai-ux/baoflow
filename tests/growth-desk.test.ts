@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { PGlite } from '@electric-sql/pglite'
 import { createSalesDesk, type DeskServices } from '../src/lib/growth/desk'
+import type { DraftLease } from '../src/lib/growth/engine'
 import { salesClock } from '../src/lib/growth/clock'
 import { jobFor } from '../src/lib/growth/sales'
 import { accepted, id, mockPlanner, pilot, reviewer } from './fixtures/growth'
@@ -44,6 +45,8 @@ async function scenario(db:PGlite){
   await db.exec('reset role')
   await setupArchive(db,pilot)
   await sample.claim(db)
+  const [lease]=(await db.query<DraftLease>(`select owner_id,request_id,source_id,revision,kind,
+    status,attempts,lease_until::text,result_id from bao_jobs.work where request_id=$1`,[event.eventId])).rows
   const record={...currentRecord(),ref:target.lead,evidence,evidenceVersion:target.evidenceVersion}
   const source={
     event,target,ownerDb:db,archive:archiveFor(db),authorizationStamp:crm.authorizationStamp,
@@ -53,6 +56,8 @@ async function scenario(db:PGlite){
   const login={actor:sales.actorId as string|null}
   const services:DeskServices={
     policy:pilot,
+    claimed:{lease,target,reviewerId:reviewer.actorId},
+    reviewRequest:async(actor,deal)=>actor===reviewer.actorId&&deal===target.dealId?event.eventId:null,
     planner:{...mockPlanner,async generate(input,signal){
       trace.calls++
       return mockPlanner.generate(input,signal)
