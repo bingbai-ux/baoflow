@@ -121,11 +121,20 @@ export function bindCreativeRecovery(db:Database & Transaction,read?:ReadAppoint
 // appointment. It must lock both the assignment and withdrawal order on tx
 // through its completion. Never infer the appointment, attempt or operator
 // from the job, a client input, the campaign's state or a CRM role.
+type OriginalTicket=Omit<Ticket,'jobId'|'canRefer'|'stopped'>
 export type RecoveryRoster={
-  pin(tx:Transaction,operatorId:string,dealId:string):Promise<Readonly<{
+  // Resolve the original work item independently of the current roster.
+  // Its owner must retain the ticket across connections, including an
+  // unknown reply. Only a separate lookup appointment can resolve it.
+  // A new appointment alone cannot replace an unresolved work item.
+  original(tx:Transaction,operatorId:string,dealId:string):Promise<Readonly<{
+    ticket:OriginalTicket;action:Action;invalidated:AbortSignal
+  }>|null>
+  pin(tx:Transaction,operatorId:string,dealId:string,action:Action,
+    original:Readonly<OriginalTicket>):Promise<Readonly<{
     id:string;revision:number;validUntil:string|null;action:Action;withdrawn:boolean|null
     revoked:AbortSignal
-    ticket:Omit<Ticket,'jobId'|'canRefer'|'stopped'>
+    ticket:OriginalTicket
   }> | null>
   // Stopping a campaign is separate from retiring a recovery authorization.
   stopped(tx:Transaction,campaignId:string,revision:number):Promise<boolean|null>
@@ -137,11 +146,27 @@ export type RecoveryRoster={
 export function connectRecoveryRoster(db:Database & Transaction,roster?:RecoveryRoster){
   if(!roster)return bindCreativeRecovery(db)
   return bindCreativeRecovery(db,async(tx,request)=>{
-    const row=await roster.pin(tx,request.operator.actorId,request.dealId)
-    if(!row)return null
+    const original=await roster.original(tx,request.operator.actorId,request.dealId)
+    verify(original&&original.action===request.action)
+    const {invalidated}=original
+    const fingerprint=stableRecord(original.ticket)
+    const current=()=>{
+      requireActive(invalidated)
+      verify(original.invalidated===invalidated&&original.action===request.action&&
+        original.ticket.dealId===request.dealId&&original.ticket.writerId===request.writer.actorId&&
+        stableRecord(original.ticket.operator)===stableRecord(request.operator)&&
+        stableRecord(original.ticket)===fingerprint)
+    }
+    current()
+    checkCreativeCommit(tx,current)
+    const row=await roster.pin(tx,request.operator.actorId,request.dealId,request.action,
+      structuredClone(original.ticket))
+    current()
+    if(!row||stableRecord(row.ticket)!==fingerprint)return null
     const {revoked,ticket,id,revision,validUntil,action}=row
     const scope=structuredClone(ticket)
     const live=()=>{
+      current()
       requireActive(revoked)
       verify(row.revoked===revoked&&row.withdrawn===false&&row.id===id&&row.revision===revision&&
         row.validUntil===validUntil&&row.action===action&&stableRecord(scope)===stableRecord(row.ticket))

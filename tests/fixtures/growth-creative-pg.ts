@@ -52,20 +52,27 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
   let approval:AssignedCreative['approval']
   let quota:Awaited<ReturnType<typeof prepareCreativeQuota>>|undefined
   const initial={assignment,event,writerLogin}
-  let loseFinish=false,discarded=0
+  const original={dealId,operator:reviewer,campaignId,campaignRevision:1,rootId:requestId,
+    requestId,revision:initial.event.revision,writerId:sales.actorId,
+    reviewerId:reviewer.actorId,directorId:director.actorId,attempt:1} as const
+  const task=new AbortController()
+  let switched=false,loseLookup=false,loseFinish=false,discarded=0
   let transfer:AbortController|undefined
   function connection(identify:Identify,expected:StaffScope,edition=initial,assets?:AssignedCreative['assets']){
     const {assignment,event,writerLogin}=edition
     // The synthetic independent appointment names only the first draft.
     // No inherited right to recover, read the revision or inspect its copy.
     const roster:RecoveryRoster={
-      async pin(_,id,selected){
+      async original(_,id,selected){
         if(id!==reviewer.actorId||selected!==dealId)return null
+        return {ticket:original,action:'lookup',invalidated:task.signal}
+      },
+      async pin(_,id,selected,action,ticket){
+        if(id!==reviewer.actorId||selected!==dealId||action!=='lookup')return null
+        assert.deepEqual(ticket,original)
         return {id:appointmentId,revision:appointmentRevision,action:'lookup',
           validUntil:choice.validUntil,withdrawn:revoked.signal.aborted,revoked:revoked.signal,
-          ticket:{dealId,operator:reviewer,campaignId,campaignRevision:1,rootId:requestId,
-            requestId,revision:initial.event.revision,writerId:sales.actorId,
-            reviewerId:reviewer.actorId,directorId:director.actorId,attempt:1}}
+          ticket:switched?{...original,requestId:event.eventId,revision:event.revision}:original}
       },
       async stopped(_,id,version){return id===campaignId&&version===1?invalidated.aborted:null},
     }
@@ -80,6 +87,10 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       async exec(command){
         assert.ok(!closed)
         await db.exec(command)
+        if(command==='commit'&&loseLookup){
+          loseLookup=false
+          throw Error('照会の応答喪失')
+        }
         if(command==='commit'&&finished&&loseFinish){
           loseFinish=false
           throw Error('模擬応答喪失')
@@ -351,6 +362,14 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
         creative_archive#>>'{copy,assessment,decision}' as decision,
         creative_archive#>>'{copy,assessment,reviewerId}' as reviewer
         from bao_jobs.work where kind='draft' and owner_id=auth.uid() and source_id=$1 order by revision`,[campaignId])
+      // Same authenticated operator and case, a different valid assignment
+      // after disconnect. Only the original work item can answer the lookup.
+      loseLookup=true
+      await assert.rejects(connection(admin,reviewer,updated).lookupRecovery(),{next:'lookup'})
+      assert.equal(discarded,2)
+      switched=true
+      await assert.rejects(connection(admin,reviewer,updated).lookupRecovery())
+      switched=false
       assert.deepEqual(await connection(admin,reviewer,updated).lookupRecovery(),
         {requestId,revision:lead.version,attempt:1,status:'done'})
       await assert.rejects(connection(admin,reviewer,updated).recover())
