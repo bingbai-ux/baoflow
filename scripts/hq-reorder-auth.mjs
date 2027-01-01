@@ -196,16 +196,19 @@ replaceOnce("  await image('cup-received')",`  await image('cup-received')
           await key('同じ仕様でカートに入れる').click({timeout:12000})
           probe='cart'
           const cart=review.getByRole('main',{name:'再注文の確認'})
-          await expect(cart).toContainText('2,787円')
+          await expect(cart.locator('.co-total strong')).toHaveText('¥2,787')
+          probe='cart width'
           const fits=()=>review.evaluate(()=>[document.documentElement,...document.querySelectorAll('dialog[open]')]
             .every(el=>el.scrollWidth<=el.clientWidth+1))
           expect(await fits()).toBe(true)
           await review.screenshot({path:${JSON.stringify(join(root,'history-cart.png'))}})
           probe='review'
           await key('注文内容を確認').click()
+          probe='confirmation values'
           await expect(cart.getByRole('heading',{name:'注文内容の確認'})).toBeVisible()
           await expect(cart).toContainText('注文・決済は発生しません。')
-          await expect(cart).toContainText('2,787円')
+          await expect(cart.locator('.co-total strong')).toHaveText('¥2,787')
+          probe='confirmation width'
           expect(await fits()).toBe(true)
           await review.screenshot({path:${JSON.stringify(join(root,'history-confirm.png'))}})
           probe='save'
