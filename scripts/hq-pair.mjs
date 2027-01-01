@@ -39,14 +39,16 @@ const factory=commands.split('\n').map(line=>'  '+line).join('\n')
 const example=media+'\n'+original+'\n'+`
   const {preparePair}=await import('../hq-pair-agreement.mjs')
   const {deliverPair}=await import('../hq-pair-shipment.mjs')
-  const {readCustomerDocumentTotals,readDeliveredSource}=await import('../../src/lib/commerce/delivered-source')
+  const {readCustomerDocumentHistory,readCustomerDocumentTotals,readDeliveredSource}=await import('../../src/lib/commerce/delivered-source')
   const {readPurchaseReceipts}=await import('../../src/lib/finance/customer-receipts')
-  const {readProductionCheck}=await import('../../src/lib/product/packing-check')
-  const {openCustomerProofSelection}=await import('../../src/lib/product/customer-proof')
+  const {readProductionCheck,readCupMaterialCheck}=await import('../../src/lib/product/packing-check')
+  const {openCustomerProofSelection,preflightCustomerForm}=await import('../../src/lib/product/customer-proof')
   const {orders,subtotalJpy,taxJpy,totalJpy}=await preparePair({staff,client,external,supplier,company,dealId,cup,issuer,date,uuid})
   expect([orders.length,subtotalJpy,taxJpy,totalJpy]).toEqual([2,5066,507,5573])
   console.log('PASS HQ pair agreement / two signed lines, two orders, one settlement, total tax rounded once.')
   const held={state:'held'}
+  const history=()=>readCustomerDocumentHistory(client,dealId)
+  expect(await history()).toEqual(held)
   const totals=()=>readCustomerDocumentTotals(client,dealId)
   expect(await totals()).toEqual(held)
   const starts=[]
@@ -96,6 +98,14 @@ ${factory}
   expect((await openCustomerProofSelection(foreign,key(0))).guidance).toEqual({...rights,state:'blocked',next:null})
   const invalid=await readProductionCheck(staff,{id:dealId,order:orders[1].quoteId})
   expect(invalid.packing.state).toBe('held')
+  for(const {orderId:order} of orders){
+    const selected={id:dealId,order}
+    expect(await readCupMaterialCheck(staff,selected)).toMatchObject({
+      state:'unlinked',reuseBaseModel:false,physicalSample:'pending',...restriction,
+    })
+    expect(await readCupMaterialCheck(foreign,selected)).toEqual({state:'held',reuseBaseModel:false,...restriction})
+  }
+  console.log('PASS HQ materials / separate purchases, catalogue records missing. Model reuse held for both.')
   await role('staff')
   await page.setViewportSize({width:1366,height:900})
   await view(detail+'?step=9')
@@ -106,8 +116,9 @@ ${factory}
     const bytes=await page.screenshot({caret:'initial',clip:{x:0,y:0,width:size,height:16}})
     const pick={version:'V1',file:new File([Uint8Array.from(bytes)],'cup.png',{type:'image/png'})}
     const current=index?secondOpening:first
-    expect(await current.preflight(client,key(index),pick)).toEqual({state:'initial',...rights,printFit:'unknown',
-      details:{kind:'imageHeader',format:'png',unit:'px',width:size,height:16}})
+    const expected={state:'initial',...rights,printFit:'unknown',
+      details:{kind:'imageHeader',format:'png',unit:'px',width:size,height:16}}
+    if(!index)expect(await current.preflight(client,key(index),pick)).toEqual(expected)
     const lookedUp=[]
     const reviewed=await current.preflightWithReview(client,key(index),pick,async selected=>{
       lookedUp.push(selected)
@@ -118,12 +129,47 @@ ${factory}
     const separate=await openCustomerProofSelection(client,key(index))
     expect(await separate.preflight(client,key(1-index),pick)).toEqual(denied)
     const label=page.locator('a[href="/deals/'+dealId+'/production?order='+orderId+'"]')
-    const panel=page.getByRole('region',{name:'発注ごとの確認'}).locator(':scope > div').filter({has:label})
+    let panel=page.getByRole('region',{name:'発注ごとの確認'}).locator(':scope > div').filter({has:label})
+    let checked=false
+    if(index){
+      // Use the real customer panel on the second purchase. Inspect just the
+      // local upload body before it reaches the existing isolated route.
+      await role('client')
+      await view('/portal/shipments/'+orderId)
+      panel=page.getByRole('region',{name:'入稿・校正',exact:true})
+      const signed=await client.auth.getUser()
+      const actorId=signed.data.user?.id
+      expect(!signed.error&&!!actorId).toBe(true)
+      const displayed={dealId,actorId,companyId:company,orderId,variantId:orders[index].variantId,
+        specRevision:orders[index].specRevision,proofId:null}
+      const url=new URL('/external/packaging-file',page.url())
+      await page.route(url.href,async route=>{
+        const request=route.request()
+        try{
+          const body=request.postDataBuffer(),type=await request.headerValue('content-type')
+          if(request.method()!=='POST' || !body || !type?.startsWith('multipart/form-data;'))throw Error('form')
+          const form=await new Response(Uint8Array.from(body),{headers:{'content-type':type}}).formData()
+          expect(await preflightCustomerForm(client,{...displayed,orderId:orders[0].orderId},form)).toEqual(denied)
+          expect(await preflightCustomerForm(client,displayed,form)).toEqual(expected)
+          const originals=await getProofs(client,orderId)
+          expect(originals).toHaveLength(1)
+          expect(originals[0].history).toHaveLength(0)
+          checked=true
+        }finally{
+          if(checked)await route.continue()
+          else await route.abort()
+        }
+      },{times:1})
+    }
     await expect(panel).toHaveCount(1)
     await panel.getByLabel('校正版番号').fill('V1')
     await panel.getByLabel('校正ファイル').setInputFiles({name:'cup.png',mimeType:'image/png',buffer:bytes})
     await panel.getByRole('button',{name:'校正版を登録',exact:true}).click()
     await expect(panel.getByRole('button',{name:'校正をダウンロード · V1'})).toBeVisible()
+    if(index){
+      expect(checked).toBe(true)
+      console.log('PASS HQ preflight / buyer multipart, selected PO only. No write before the normal local submission.')
+    }
     const rows=await getProofs(staff,orderId)
     expect(rows).toHaveLength(1)
     expect(rows[0].history).toHaveLength(1)
@@ -155,6 +201,7 @@ ${lines(604,608)}
   console.log('PASS HQ pair production / two independent proofs, factory and buyer decisions, two starts, one case.')
   let pending=0
   const afterFirst=async()=>{
+    expect(await history()).toEqual(held)
     expect(await totals()).toEqual(held)
     expect(await readDeliveredSource(client,dealId)).toEqual(held)
     pending++
@@ -164,6 +211,12 @@ ${lines(604,608)}
   expect(await totals()).toEqual({state:'read',scope:'documents',subtotalJpy,taxJpy,totalJpy,canReorder:false})
   expect(await readDeliveredSource(client,dealId)).toEqual(held)
   expect(await readCustomerDocumentTotals(foreign,dealId)).toEqual(held)
+  expect(await readCustomerDocumentHistory(foreign,dealId)).toEqual(held)
+  const lines=[350,400].map(capacity=>({
+    name:'紙カップ / '+capacity+'ml / 紙 / 1色',variant:'標準',quantity:100,unit:'個',
+  }))
+  expect(await history()).toEqual({state:'read',scope:'documents',lines,subtotalJpy,taxJpy,totalJpy,canReorder:false})
+  console.log('PASS HQ pair history / 350 ml and 400 ml in issued order. No per-line allocation, no reorder.')
   for(const [index,plan] of planIds.entries()){
     const own=await openCustomerProofSelection(client,{...key(index),plan})
     expect(own.guidance).toEqual({state:'started',next:null,...rights})

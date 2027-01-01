@@ -209,27 +209,45 @@ export async function launchPortal(t,fixture=portalFixture){
         return modes[method]?modes[method](next):next
       })
     }
-    const page=await context.newPage()
-    page.setDefaultTimeout(6000)
-    page.on('console',msg=>{if(msg.type()==='error')faults.push('console '+msg.text().slice(0,160))})
-    page.on('pageerror',err=>faults.push(err.message.slice(0,160)))
-    context.on('page',()=>faults.push('popup'))
-    const render=async(mode='normal',props=workspace)=>{
-      await page.evaluate(input=>window.renderPortal(input),{workspace:props,sourceId,peerId,mode})
-      await page.evaluate(()=>new Promise(ok=>requestAnimationFrame(()=>requestAnimationFrame(()=>ok()))))
+    // Track unrequested pages, including those that close before the next assertion.
+    // Only tabs explicitly opened here may share the offline context and its cart.
+    const extra=new Set()
+    context.on('page',page=>extra.add(page))
+    const clean=()=>{
+      assert.equal(extra.size,0,'unexpected popup')
       assert.deepEqual(faults,[])
     }
-    const boot=async()=>{await page.goto(url);await render()}
-    const button=name=>page.getByRole('button',{name,exact:true})
-    const press=name=>phone?button(name).tap():button(name).click()
-    const see=name=>page.getByRole('heading',{name,exact:true}).waitFor()
-    const idle=()=>page.locator('main[aria-busy="false"]').waitFor()
-    const fits=async()=>{
-      await page.evaluate(()=>document.fonts.ready)
-      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'horizontal overflow')
-      assert.deepEqual(faults,[])
+    const openPage=async()=>{
+      const page=await context.newPage()
+      extra.delete(page)
+      page.setDefaultTimeout(6000)
+      page.on('console',msg=>{if(msg.type()==='error')faults.push('console '+msg.text().slice(0,160))})
+      page.on('pageerror',err=>faults.push(err.message.slice(0,160)))
+      const render=async(mode='normal',props=workspace)=>{
+        await page.evaluate(input=>window.renderPortal(input),{workspace:props,sourceId,peerId,mode})
+        await page.evaluate(()=>new Promise(ok=>requestAnimationFrame(()=>requestAnimationFrame(()=>ok()))))
+        clean()
+      }
+      const button=name=>page.getByRole('button',{name,exact:true})
+      const press=name=>phone?button(name).tap():button(name).click()
+      const see=name=>page.getByRole('heading',{name,exact:true}).waitFor()
+      const idle=()=>page.locator('main[aria-busy="false"]').waitFor()
+      const fits=async()=>{
+        await page.evaluate(()=>document.fonts.ready)
+        assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'horizontal overflow')
+        clean()
+      }
+      return {page,render,button,press,see,idle,fits}
     }
-    t.after(async()=>{await context.close();assert.deepEqual(faults,[])})
+    t.after(async()=>{await context.close();clean()})
+    const main=await openPage()
+    const boot=async()=>{await main.page.goto(url);await main.render()}
+    const standardTab=async()=>{
+      const tab=await openPage()
+      await tab.page.goto(url)
+      await tab.render('standard')
+      return tab
+    }
     const fresh=async()=>{
       workspace=await data.workspace()
       handler=bind()
@@ -237,6 +255,6 @@ export async function launchPortal(t,fixture=portalFixture){
       await boot()
     }
     await boot()
-    return {data,page,get workspace(){return workspace},sourceId,modes,trace,render,button,press,see,idle,fits,fresh}
+    return {data,...main,get workspace(){return workspace},sourceId,modes,trace,standardTab,fresh}
   }
 }

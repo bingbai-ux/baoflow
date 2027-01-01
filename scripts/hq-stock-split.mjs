@@ -41,11 +41,21 @@ function before(input,anchor){
 let example=before(readFileSync(base,'utf8'),'  const shippedDocs=await runFulfillmentFlow(')
 example=change(example,"from './phase1-fulfillment-flow'","from './hq-stock-delivery'")
 example=change(example,'"packing":"100個箱入り"','"packing":"20個箱入り"')
+// Assign only the newly created synthetic company. The example rate is
+// for a current stock reference, never a billing or payment instruction.
+example=change(example,"const staff=await actor('staff','sales'),client=",'const client=')
+example=change(example,"  await ok(admin.from('clients').insert([{id:company,company_name:companyName,email:customerMail}",
+  `  const staff=await actor('staff','sales')
+  const salesId=sessions.get('staff')?.user.id
+  if(!salesId)throw Error('Missing synthetic salesperson')
+  await ok(admin.from('clients').insert([{id:company,company_name:companyName,email:customerMail,
+    assigned_sales_ids:[salesId],uses_storage_service:true,storage_rate_config:{monthly_per_carton:125}}`)
 example=change(example,'合成紙カップをリードから版の固定、半額前受、工場の両者校正、製造、分便の検収まで進める',
   '紙カップ100個の直送と保管を分け、再検収、確保、出庫と残数を照合する')
 example+=`  await runFulfillmentFlow({orderId,admin,staff,client,factory,page})
+  const colleague=await actor('colleague','sales')
   const {verifyOrderStock}=await import('../hq-order-stock.mjs')
-  await verifyOrderStock({staff,client,foreign,orderId,company,dealId,agreementId:contract.id,today:date(),uuid})
+  await verifyOrderStock({staff,colleague,client,foreign,orderId,company,dealId,agreementId:contract.id,today:date(),uuid})
   verifyRender()
 })
 `
