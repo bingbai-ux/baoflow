@@ -5,7 +5,7 @@ import { bindBuyerSession, buyerSessionSql, initialBuyerLockSql, type BuyerConne
 import { initialDecisionDigest } from '../src/lib/commerce/checkout-binding'
 import { initialConfirmationSql, type InitialPublicationAuthority } from '../src/lib/commerce/checkout-issuer'
 import { bindOwnerCheckout, checkoutBuyerSql, type CheckoutPublications, type CheckoutRecords } from '../src/lib/commerce/checkout-originals'
-import { createCheckoutPublications, type InitialCheckoutSources, type InitialDecision } from '../src/lib/commerce/checkout-publications'
+import { createCheckoutPublications, type InitialCheckoutSources, type InitialCustomerQuotation, type InitialDecision } from '../src/lib/commerce/checkout-publications'
 import { createCheckoutCustody, type InitialConfirmation, type InitialIssuer, type InitialIssuerRecord } from '../src/lib/commerce/checkout-custody'
 import type { InitialReceiptRecovery, InitialReceiptTicket } from '../src/lib/commerce/checkout-recovery'
 import type { CheckoutSession } from '../src/lib/commerce/customer-checkout'
@@ -521,6 +521,14 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   Object.assign(pages.delivery,{origin:shipping})
   const answer={...pages.pricing,revision:'F1',origin:{...supply,issuerId:publishers.factory},
     rows:[{factoryId:factory.factoryId,offer}]}
+  // Independent selling-price projection, not calculated from the approval.
+  const listed:InitialCustomerQuotation={
+    deal_id:dealId,id:'10000000-0000-4000-8000-000000000020',factory_id:'10000000-0000-4000-8000-000000000509',
+    spec_revision:'10000000-0000-4000-8000-000000000006',price_revision:'10000000-0000-4000-8000-000000000010',
+    quantity:100,quantity_unit:'個',moq:100,selling_price_jpy:25.33,total_billing_jpy:2533,total_billing_tax_jpy:2787,
+  }
+  const quoteSignal=new AbortController()
+  let quotations:InitialCustomerQuotation[]|null=[listed],quotedCompany:string=clientId
   const sign=()=>initialDecisionDigest(pages.purchase.revision,pages.purchase.rows[0])
   const retained=await sign()
   let decisionDigest=retained
@@ -603,7 +611,11 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
       original(sql,owner,id){assert.ok(shared.owns(sql));return permission.read.original(sql,owner,id)},
       permit(sql,owner,id){assert.ok(shared.owns(sql));return permission.read.permit(sql,owner,id)},
     }
-    const records={...sources,async factory(sql:Parameters<InitialPublicationAuthority['proof']>[0]){
+    const records:InitialCheckoutSources={...sources,async quotation(sql,owner,id){
+      assert.ok(shared.owns(sql))
+      assert.deepEqual([owner,id],[buyer,dealId])
+      return quotations&&{complete:true,clientId:quotedCompany,rows:structuredClone(quotations),invalidated:quoteSignal.signal}
+    },async factory(sql){
       assert.ok(shared.owns(sql))
       return answer
     }}
@@ -616,6 +628,20 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   assert.equal(ctx.loads.length,0)
   const preview=open(actorId,clientId,null)
   assert.deepEqual(Object.keys(preview).sort(),['inspect','prepare'])
+  for(const change of [{price_revision:crypto.randomUUID()},{quantity_unit:'kg'},{moq:50},{selling_price_jpy:25.34},
+    {total_billing_jpy:2532},{total_billing_tax_jpy:2788},{factory_unit_price_usd:0.2}]){
+    quotations=[{...listed,...change}]
+    assert.equal((await open().inspect()).state,'quote')
+  }
+  quotations=null
+  assert.equal((await open().inspect()).state,'quote')
+  assert.equal((await preview.inspect()).state,'approved')
+  quotations=[listed,listed]
+  assert.equal((await open().inspect()).state,'quote')
+  quotations=[listed]
+  quotedCompany=actorId
+  assert.equal((await open().inspect()).state,'quote')
+  quotedCompany=clientId
   // The issuer's retained decision must identify the actual source of both
   // records. Equal money and a reused edition number are insufficient.
   for(const [record,change] of [[shipping,{issuerId:'other'}],[shipping,{factoryReviewId:crypto.randomUUID()}],
@@ -660,6 +686,12 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   assert.deepEqual([rollbacks,saved],[4,null])
   beforeCommit=()=>{}
   issue=new AbortController()
+  afterStage=()=>{quotations=[{...listed,price_revision:crypto.randomUUID()}]}
+  const changedQuote=await prepared({...ctx,open})
+  assert.notEqual((await changedQuote.accept()).state,'review')
+  assert.deepEqual([rollbacks,saved],[5,null])
+  quotations=[listed]
+  afterStage=()=>{}
   const replaced=await prepared({...ctx,open})
   companyVersion='3'
   assert.notEqual((await replaced.accept()).state,'review')
@@ -717,6 +749,10 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   assert.deepEqual(await again().receipt!(),receipt)
   assert.deepEqual(commits,['accepted'])
   assert.deepEqual(ctx.loads,[])
+  quotations=null
+  assert.equal((await again().cancel!(receipt.requestId)).state,'lookup')
+  assert.deepEqual(await connect()().receipt!(),receipt)
+  quotations=[listed]
   // Even a genuine new approval for another delivery issuer cannot cancel
   // the old receipt. Its independent, original read permission still works.
   publishers.delivery=shipping.issuerId='synthetic-publisher-other'
@@ -746,7 +782,7 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   permission.grant.abort()
   assert.equal((await connect()().receipt!()).state,'lookup')
   assert.deepEqual(commits,['accepted','cancelled'])
-  assert.deepEqual(writes,['save','save','save','save','save','cancel','cancel'])
+  assert.deepEqual(writes,['save','save','save','save','save','save','cancel','cancel'])
 })
 
 // Independent provider contract, in-memory SQL only. The provider already

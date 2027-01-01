@@ -37,6 +37,14 @@ type Page<T>=CheckoutPage<T>&{readonly subject:Subject}
 type Origin=Readonly<{issuerId:string;factoryId:string;factoryReviewId:string}>
 type Read<T,Extra=unknown>=(sql:Sql,owner:ClientScope,dealId:string)=>Promise<(Page<T>&Extra)|null>
 
+// Private projection from the assigned quotation reader. No supplier costs,
+// contact details or unselected offers belong in this set.
+export type InitialCustomerQuotation=Readonly<{
+  id:string;deal_id:string;factory_id:string;spec_revision:string;price_revision:string
+  quantity:number;quantity_unit:string;moq:number
+  selling_price_jpy:number;total_billing_jpy:number;total_billing_tax_jpy:number
+}>
+
 // Each provider independently resolves the complete current publication for
 // the case, not a requested historical revision. Return null when unknown.
 // Pin through ownerDb validation and retire the signal on any replacement.
@@ -47,6 +55,11 @@ export interface InitialCheckoutSources extends Pick<CheckoutPublications,'owner
   rights:Read<Originals['rights']>
   delivery:Read<Originals['delivery'],{readonly origin?:Origin}>
   factory?:Read<Originals['factory'],{readonly origin?:Origin}>
+  // Required for issuance and cancellation. A preview or an independent
+  // receipt lookup can run without reading today's customer selling price.
+  quotation?(sql:Sql,owner:ClientScope,dealId:string):Promise<Readonly<{
+    complete:true;clientId:string;rows:readonly InitialCustomerQuotation[];invalidated:AbortSignal
+  }>|null>
 }
 
 type Target={subject:Subject;approval:Approval}

@@ -1,8 +1,9 @@
 import type { ClientScope } from '../contracts/work'
+import { validQuantity } from '../process/offer-format'
 import { stableStamp } from './checkout'
 import { initialReceiptStore, type InitialPublicationAuthority, type ReviewedQuotation } from './checkout-issuer'
 import type { CheckoutPublications } from './checkout-originals'
-import { createCheckoutPublications, type InitialCheckoutSources, type InitialDecision } from './checkout-publications'
+import { createCheckoutPublications, type InitialCheckoutSources, type InitialCustomerQuotation, type InitialDecision } from './checkout-publications'
 import { reviewFingerprint } from './draft'
 import { validDeadline } from './period'
 
@@ -64,6 +65,7 @@ export function pinInitialCheckout(records:Records,authority:InitialPublicationA
   }
   const purchase=watch(records.purchase.bind(records)),issuance=watch(authority.issuance.bind(authority))
   const delivery=watch(records.delivery.bind(records)),factory=records.factory&&watch(records.factory.bind(records))
+  const quotation=records.quotation&&watch(records.quotation.bind(records))
   const supply=new WeakMap<Sql,Supply>()
   const label=(s:unknown)=>typeof s==='string'&&!!s&&s.trim()===s
   async function reviewed(sql:Sql,owner:ClientScope,id:string){
@@ -76,7 +78,7 @@ export function pinInitialCheckout(records:Records,authority:InitialPublicationA
     const {approval}=review
     const item=approval?.adopted[0],publishers=approval?.publishers
     const factoryId=item?.factory.factoryId,factoryReviewId=item?.price.factoryReviewId
-    if(!factory||!item||!factoryId||!approval?.inspection||approval.adopted.length!==1||review.lines.length!==1||
+    if(!factory||!quotation||!item||!factoryId||!approval?.inspection||approval.adopted.length!==1||review.lines.length!==1||
       !publishers||![publishers.factory,publishers.delivery,approval.editions.factory,approval.editions.delivery,
         factoryId,factoryReviewId,page.revision].every(label))return quote
     // Derive each quote from the frozen approval. A different tier with
@@ -84,12 +86,19 @@ export function pinInitialCheckout(records:Records,authority:InitialPublicationA
     const {quoteIds,priceRevision}=review.lines[0]
     if(!Array.isArray(quoteIds)||!quoteIds.length||new Set(quoteIds).size!==quoteIds.length||
       !label(priceRevision)||priceRevision!==item.price.priceRevision)return quote
-    const quotations:ReviewedQuotation[]=[]
+    const {minimumUnits}=item.price
+    if(!validQuantity(minimumUnits))return quote
+    const quotations:ReviewedQuotation[]=[],prices:InitialCustomerQuotation[]=[]
     for(const quoteId of quoteIds){
       const tiers=item.price.tiers.filter(t=>t.quoteId===quoteId)
-      if(!label(quoteId)||tiers.length!==1||tiers[0].priceRevision!==priceRevision||
-        !Number.isSafeInteger(tiers[0].quantity)||tiers[0].quantity<1)return quote
-      quotations.push(Object.freeze({factoryId,quoteId,priceRevision,quantity:tiers[0].quantity}))
+      if(!label(quoteId)||tiers.length!==1)return quote
+      const {quantity,unit,unitJpy,netJpy,grossJpy,specRevision}=tiers[0]
+      if(tiers[0].priceRevision!==priceRevision||!validQuantity(quantity)||quantity<minimumUnits||
+        unit!==item.product.unit||specRevision!==item.product.specRevision||!validQuantity(grossJpy))return quote
+      quotations.push(Object.freeze({factoryId,quoteId,priceRevision,quantity}))
+      prices.push({id:quoteId,deal_id:id,factory_id:factoryId,spec_revision:specRevision,price_revision:priceRevision,
+        quantity,quantity_unit:unit,moq:minimumUnits,selling_price_jpy:unitJpy,
+        total_billing_jpy:netJpy,total_billing_tax_jpy:grossJpy})
     }
     const digest=await initialDecisionDigest(page.revision,decision)
     const grant=await issuance(sql,owner,id)
@@ -106,6 +115,16 @@ export function pinInitialCheckout(records:Records,authority:InitialPublicationA
     if(!answer||!matches(answer,'factory'))return quote
     const terms=await delivery(sql,owner,id)
     if(!terms||!matches(terms,'delivery'))return quote
+    // The proof binds the supplier answer. Independently compare every
+    // customer tier, including the issued inclusive total, without deriving
+    // a price from costs, rounded unit prices or the requested quantity.
+    const sale=await quotation(sql,owner,id)
+    if(!sale||sale.complete!==true||sale.clientId!==owner.clientId||!Array.isArray(sale.rows)||
+      sale.rows.length!==prices.length||!prices.every(price=>{
+        const rows=sale.rows.filter(row=>row?.id===price.id)
+        return rows.length===1&&Object.keys(rows[0]).length===Object.keys(price).length&&
+          stableStamp(rows)===stableStamp([price])
+      }))return quote
     // Return these same watched pages for projection. The existing reader
     // checks the actual offers, rates and tiers. Save and cancel reload all
     // the raw records and revalidate both signals right up to commit.
