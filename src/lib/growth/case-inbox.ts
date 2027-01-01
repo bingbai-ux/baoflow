@@ -2,7 +2,7 @@ import { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
 import { assignedProjectFrom, CrmReadError, type readCrmFields } from './crm'
 import { createSalesDesk, hold, type DeskServices, type DeskReceipt, type DeskStatus, type DeskView } from './desk'
-import { readSalesIntake, readSalesTask } from './intake'
+import { readSalesBrief, readSalesIntake, readSalesTask } from './intake'
 import { canonicalId } from './lead'
 import type { Review } from './review'
 
@@ -124,6 +124,7 @@ export function createCaseInbox(drafts:CaseDrafts|null=null,identify:typeof staf
   }
   return {
     intake,
+    brief:(dealId:string)=>readSalesBrief(dealId,identify),
     next:(dealId:string)=>readSalesTask(dealId,identify),
     status:(dealId:string)=>run(dealId,{kind:'status'}),
     open:(dealId:string)=>run(dealId,{kind:'open'}),

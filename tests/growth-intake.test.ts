@@ -9,6 +9,7 @@ import { pageSize } from '../src/lib/leads/lead'
 import { archiveFor, currentRecord, setupArchive } from './fixtures/growth-archive'
 import { id, mockPlanner, pilot, reviewer } from './fixtures/growth'
 import { prepareGrowthCrm } from './fixtures/growth-crm'
+import { referralCase } from './fixtures/growth-crm-referral'
 import { nextFollow, openCrmDraft } from './fixtures/growth-crm-save'
 import { paperCup, sales } from './fixtures/standard-cup'
 
@@ -137,8 +138,37 @@ test('営業 | 受付は現担当だけが閲覧し、原稿・連絡・受注�
       const intakeCalls=calls.splice(0)
       assert.deepEqual(await inbox.next(target.dealId),{action:'案件で次の工程を確認',reason:null})
       assert.deepEqual(calls.slice().sort(),intakeCalls.sort())
+      calls.length=0
+      assert.deepEqual(await inbox.brief(target.dealId),{
+        intake:checked('allowed',1),projectPhase:'deal',referral:null,
+        next:{action:'案件で次の工程を確認',reason:null},
+      })
+      assert.deepEqual(calls.slice().sort(),intakeCalls.sort())
+      assert.deepEqual(await inbox.brief(target as never),{
+        intake:held('mismatch'),projectPhase:null,referral:null,next:noTask('案件と相談の照合が必要です'),
+      })
       assert.deepEqual(await crm.evidence(leadId,clientId),before)
     })
+    await t.test('許諾の応答待ちに見積が届いたら見積前の案内を返さない',()=>variant(async()=>{
+      controls.afterGrowth=async()=>{
+        await pg.exec('reset role')
+        await pg.query("insert into price_offers(deal_id,status,round) values($1,'sent',1)",[target.dealId])
+        await pg.exec('set role authenticated')
+      }
+      assert.deepEqual(await inbox.next(target.dealId),noTask('照会中に記録が変わりました'))
+      controls.afterGrowth=undefined
+      assert.deepEqual(await inbox.next(target.dealId),{action:'見積への回答を確認',reason:null})
+    }))
+    await t.test('許諾の応答待ちに案件が保管済みになれば受付も次の操作も保留',()=>variant(async()=>{
+      controls.afterGrowth=async()=>{
+        await pg.exec('reset role')
+        await pg.query("update deals set archived_at=now() where id=$1",[target.dealId])
+        await pg.exec('set role authenticated')
+      }
+      assert.deepEqual(await inbox.intake(target.dealId),held('stale'))
+      controls.afterGrowth=undefined
+      assert.deepEqual(await inbox.next(target.dealId),noTask('案件と相談の照合が必要です'))
+    }))
     await t.test('次の操作は対象案件の見積だけで判断。相談全体の見積段階を流用しない',()=>variant(async()=>{
       const other=await crm.save({action:'project',lead_id:leadId,version:String(lead.version),client_id:clientId,
         contact_id:contactId,deal_name:'同じ相談で見積を提示した別案件',channel:'assisted'})
@@ -148,6 +178,8 @@ test('営業 | 受付は現担当だけが閲覧し、原稿・連絡・受注�
       await pg.exec('set role authenticated')
       const summary=await inbox.intake(target.dealId)
       assert.ok(summary.status==='checked'&&summary.phase==='quote')
+      assert.deepEqual(await inbox.brief(target.dealId),{intake:summary,projectPhase:'deal',referral:null,
+        next:{action:'案件で次の工程を確認',reason:null}})
       assert.deepEqual(await inbox.next(target.dealId),{action:'案件で次の工程を確認',reason:null})
       assert.deepEqual(await inbox.next(other.deal_id),{action:'見積への回答を確認',reason:null})
       await pg.exec('reset role')
@@ -299,6 +331,32 @@ test('営業 | 受付は現担当だけが閲覧し、原稿・連絡・受注�
 
 // One consultation, two new projects and one completed job. The job source
 // alone cannot tell which of the two projects the receipt belongs to.
+test('営業 | 紹介の対象候補は該当の案件だけ。取消と停止を確認して個人名や料率は返さない',async()=>{
+  const pg=new PGlite()
+  try{
+    const crm=await prepareGrowthCrm(pg)
+    const {db,errors}=transport(pg)
+    const inbox=createCaseInbox(null,async()=>({actor:sales.actorId,db}))
+    const c=await referralCase(crm,'agency')
+    await c.terms()
+    await c.assign('1')
+    const other=await c.sibling()
+    const view=await inbox.brief(c.dealId)
+    assert.equal(view.intake.permission,'allowed')
+    assert.deepEqual(view.referral,{revision:1,check:'waiting'})
+    assert.equal((await inbox.brief(other)).referral,null)
+    await c.cancel()
+    assert.equal((await inbox.brief(c.dealId)).referral,null)
+    await c.assign('1',other)
+    assert.deepEqual((await inbox.brief(other)).referral,view.referral)
+    await c.stop()
+    const stopped=await inbox.brief(other)
+    assert.equal(stopped.intake.permission,'stopped')
+    assert.deepEqual(stopped,{intake:stopped.intake,projectPhase:null,referral:null,next:noTask('連絡停止中')})
+    assert.deepEqual(errors,[])
+  }finally{await pg.close()}
+})
+
 test('営業 | 案件から原稿を開いても初回受付をジョブに変えず、同じ案件の既存原稿だけを返す',async t=>{
   const pg=new PGlite()
   try{

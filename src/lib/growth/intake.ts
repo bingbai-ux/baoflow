@@ -1,6 +1,6 @@
 import type { GrowthDecision, NextTask } from '../contracts/work'
 import { decisions } from '../leads/evidence'
-import { nextLeadTask, type Phase } from '../leads/lead'
+import { nextLeadTask, referralCheck, type LinkedDeal, type Phase } from '../leads/lead'
 import { staffForLeads } from '../leads/repository'
 import type { CrmTarget } from './crm'
 import { requireTool } from './engine'
@@ -73,8 +73,8 @@ async function project({actor,db}:Staff,leadId:string,dealId:string,version:numb
 
 // Server-only. A checked intake reports current CRM state, never a draft,
 // job receipt or authority to contact. Revalidate atomically at a later save.
-export function readSalesIntake(target:CrmTarget|string,identify:typeof staffForLeads=staffForLeads){
-  return inspect(target,identify,'intake')
+export async function readSalesIntake(target:CrmTarget|string,identify:typeof staffForLeads=staffForLeads){
+  return (await inspect(target,identify)).intake
 }
 
 type Task=Readonly<(Pick<NextTask,'action'>&{reason:null})|(Pick<NextTask,'reason'>&{action:null})>
@@ -83,18 +83,26 @@ const reasons={
   stale:'照会中に記録が変わりました',linked:'後から関連付けた案件です',unavailable:'受付を取得できません',
 } satisfies Record<Reason,string>
 
-// A task is an internal pointer only. The #9 follow-up date and free-text
-// instruction are either both null or both present. Never fetch the latter.
-export async function readSalesTask(dealId:string,identify:typeof staffForLeads=staffForLeads):Promise<Task>{
-  if(!canonicalId(dealId))return {action:null,reason:reasons.mismatch}
-  const view=await inspect(dealId,identify,'task')
-  if(view.status==='hold')return {action:null,reason:reasons[view.reason]}
-  if(view.permission!=='allowed')return {action:null,reason:decisions[view.permission]}
-  const action=view.dueOn===null?nextLeadTask({phase:view.phase,next_action:null}):'相談に記録した次の対応を確認'
-  return {action,reason:null}
+function withheld(reason:Reason){
+  return {
+    intake:{...restricted,status:'hold',reason,permission:null},
+    projectPhase:null,referral:null,next:{action:null,reason:reasons[reason]},
+  } as const
 }
 
-async function inspect(target:CrmTarget|string,identify:typeof staffForLeads,mode:'intake'|'task'){
+// One staff view, one permission check. The case phase and any referral
+// marker belong to this deal, not to the entire enquiry. A marker is only
+// a pointer for review, never proof of a partner, a fee or an entitlement.
+export async function readSalesBrief(dealId:string,identify:typeof staffForLeads=staffForLeads){
+  if(!canonicalId(dealId))return withheld('mismatch')
+  return inspect(dealId,identify)
+}
+
+export async function readSalesTask(dealId:string,identify:typeof staffForLeads=staffForLeads):Promise<Task>{
+  return (await readSalesBrief(dealId,identify)).next
+}
+
+async function inspect(target:CrmTarget|string,identify:typeof staffForLeads){
   try{
     requireTool('sales','read-lead')
     if(typeof window!=='undefined')throw new Hold('unassigned')
@@ -127,14 +135,14 @@ async function inspect(target:CrmTarget|string,identify:typeof staffForLeads,mod
     const current=await identify()
     if(!current||current.actor!==actor)throw new Hold('unassigned')
     const {db}=current
-    const cases=db.from('sales_lead_cases')
-    const fields='archived,mismatched,missing_evidence,linked_at'
-    const selection=mode==='task'?cases.select(`${fields},quoted,agreed`):cases.select(fields)
+    const readCase=()=>db.from('sales_lead_cases')
+      .select('archived,mismatched,missing_evidence,linked_at,quoted,agreed,term_revision,referral_check')
+      .eq('lead_id',leadId).eq('deal_id',dealId).maybeSingle()
     const readDeal=()=>db.from('deals').select('id,sales_user_id').eq('id',dealId)
       .eq('client_id',clientId).eq('contact_id',contactId).gte('created_at',opened).lte('created_at',linked).maybeSingle()
     const [after,deal,record]=await Promise.all([
       assigned(current,leadId,clientId,version),readDeal(),
-      selection.eq('lead_id',leadId).eq('deal_id',dealId).maybeSingle(),
+      readCase(),
     ])
     if(before.phase!==after.phase||before.dueOn!==after.dueOn)throw new Hold('stale')
     if(deal.error||record.error)throw new Hold('unavailable')
@@ -144,13 +152,15 @@ async function inspect(target:CrmTarget|string,identify:typeof staffForLeads,mod
     if(deal.data.sales_user_id!==actor)throw new Hold('unassigned')
     // The queue aggregates the entire enquiry. A sibling's quote or agreement
     // cannot determine the next task for this particular deal.
-    let phase=after.phase
-    if(mode==='task'){
-      if(!('quoted' in c)||!('agreed' in c)||typeof c.quoted!=='boolean'||typeof c.agreed!=='boolean')
-        throw new Hold('unavailable')
-      if((c.quoted&&phase==='deal')||(c.agreed&&phase!=='contract'&&phase!=='repeat'))throw new Hold('stale')
-      phase=c.agreed?'contract':c.quoted?'quote':'deal'
-    }
+    if(typeof c.quoted!=='boolean'||typeof c.agreed!=='boolean')throw new Hold('unavailable')
+    if((c.quoted&&after.phase==='deal')||(c.agreed&&after.phase!=='contract'&&after.phase!=='repeat'))
+      throw new Hold('stale')
+    const projectPhase: 'contract'|'quote'|'deal'=c.agreed?'contract':c.quoted?'quote':'deal'
+    const {term_revision:term,referral_check:check}=c as Pick<LinkedDeal,'term_revision'|'referral_check'>
+    if((term===null)!==(check===null)||
+      (term!==null&&(!Number.isSafeInteger(term)||term<1))||
+      (check!==null&&(!Object.hasOwn(referralCheck,check)||check!==(c.agreed?'verify':'waiting'))))
+      throw new Hold('mismatch')
 
     const scope={p_lead_id:leadId,p_client_id:clientId}
     // Consent can move to a different contact without changing the lead or
@@ -168,16 +178,31 @@ async function inspect(target:CrmTarget|string,identify:typeof staffForLeads,mod
     const result=await db.rpc('phase1_lead_growth',{...scope,p_contact_id:contactId})
     if(result.error)throw new Hold('unavailable')
     const permission=decision(result.data)
-    const [{revision,latest},confirmed]=await Promise.all([consent(),readDeal()])
+    const [{revision,latest},confirmed,entry,final]=await Promise.all([
+      consent(),readDeal(),readCase(),assigned(current,leadId,clientId,version),
+    ])
     if(revision!==evidenceVersion)throw new Hold('stale')
-    if(confirmed.error)throw new Hold('unavailable')
+    if(confirmed.error||entry.error)throw new Hold('unavailable')
     if(confirmed.data?.id!==dealId)throw new Hold('mismatch')
     if(confirmed.data.sales_user_id!==actor)throw new Hold('unassigned')
     if((permission==='allowed'&&(!evidenceVersion||latest!=='allowed'))||
       (latest==='stopped'&&permission!=='stopped'))throw new Hold('stale')
-    return {...restricted,status:'checked',permission,...after,phase,evidenceVersion} as const
+    // Quoting and archiving can change the next task without appending
+    // either a lead event or a new permission record.
+    const last=entry.data
+    if(!last||last.archived!==c.archived||last.mismatched!==c.mismatched||
+      last.missing_evidence!==c.missing_evidence||last.linked_at!==c.linked_at||
+      last.quoted!==c.quoted||last.agreed!==c.agreed||last.term_revision!==term||last.referral_check!==check||
+      final.phase!==after.phase||final.dueOn!==after.dueOn)throw new Hold('stale')
+    const intake={...restricted,status:'checked',permission,...after,evidenceVersion} as const
+    if(permission!=='allowed')
+      return {intake,projectPhase:null,referral:null,next:{action:null,reason:decisions[permission]}} as const
+    // The follow-up date and private instruction are set together. Do not
+    // request the instruction or infer a permission to contact the customer.
+    const action=after.dueOn===null?nextLeadTask({phase:projectPhase,next_action:null}):'相談に記録した次の対応を確認'
+    const referral=term===null?null:{revision:term,check}
+    return {intake,projectPhase,referral,next:{action,reason:null}} as const
   }catch(error){
-    const reason=error instanceof Hold?error.reason:'unavailable'
-    return {...restricted,status:'hold',reason,permission:null} as const
+    return withheld(error instanceof Hold?error.reason:'unavailable')
   }
 }
