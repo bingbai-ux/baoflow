@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createClient } from '@supabase/supabase-js'
 import { createCasePartner, type CasePartnerSource } from '../src/lib/growth/case-partner'
+import { createSalesPartner, type SalesPartnerSource } from '../src/lib/growth/partner-orders'
 import { facts, id, reviewer } from './fixtures/growth'
 import { buyer, lead, paperCup, sales } from './fixtures/standard-cup'
 
@@ -10,7 +11,7 @@ import { buyer, lead, paperCup, sales } from './fixtures/standard-cup'
 function sample(){
   const scope=new AbortController(),approval=new AbortController(),payments=new AbortController()
   const control={owner:sales.actorId as string,role:'sales',permission:'allowed',reviewer:true,
-    cancelled:false,missing:false,calls:0,afterRead:()=>{}}
+    cancelled:false,missing:false,agency:false,calls:0,orders:0,afterRead:()=>{}}
   const product={sku:paperCup.sku,specRevision:paperCup.specRevision}
   const acquisition=facts.ref
   function instance(first:boolean){
@@ -50,7 +51,14 @@ function sample(){
         {contractId:id(12),termRevision:1,partnerId:id(10),actorId:id(11),confirmationId:id(137),
           scheduleId:id(141),scheduledJpy:56,result:{state:'settled' as const,receiptId:id(143),recordedJpy:56}},
       ]}
-    return {claim,original,review,statement}
+    const edition={invoiceRevision:first?id(150):id(151),saleRevision:1}
+    const line={quote_id:first?id(152):id(153),price_revision:first?id(154):id(155),
+      quantity:100,quantity_unit:'個',unit_jpy:25.33,net_jpy:2533}
+    const document={...structuredClone(ref),offerId:original.offerId,round:1,invoice:structuredClone(original.invoice),
+      invoiceRevision:edition.invoiceRevision,offerRevision:edition.invoiceRevision,choices:[line.quote_id],
+      lines:[line],selected:[[structuredClone(line)]]}
+    return {claim:{...claim,edition},original,review:{...review,edition:{...edition}},
+      statement:{...statement,reviewRevision:1},document}
   }
   const initial=instance(true),repeat=instance(false)
   const get=(deal:string|number)=>deal===acquisition.dealId?initial:deal===repeat.original.dealId?repeat:null
@@ -61,14 +69,28 @@ function sample(){
     const {target,outcome,contracts}=order.claim
     const {wonOn,ref}=outcome
     const permission=control.permission
+    if(sql.includes('public.price_offers')){
+      control.orders++
+      assert.match(sql,/p.id=auth.uid\(\)/)
+      assert.match(sql,/a.status='agreed'/)
+      assert.match(sql,/f.status='approved'/)
+      assert.match(sql,/read committed/)
+      assert.doesNotMatch(sql,/token|bank|contact_email|cost_jpy/i)
+      const {lead,requestId,evidenceVersion}=target
+      if(permission!=='allowed'||args[2]!==lead.leadId||args[3]!==lead.version||
+        args[4]!==lead.clientId||args[5]!==lead.contactId||args[6]!==requestId||args[7]!==evidenceVersion)
+        return {rows:[]}
+      return {rows:[structuredClone(order.document) as T]}
+    }
     if(fields)return {rows:[{intakeOn:'2025-01-02',recordedAt:'2025-01-02T00:00:00Z',permission,
       owner:control.owner,intakeOwner:sales.actorId,evidenceVersion:1,agreed:true,
       agreementId:ref.agreementId,seq:ref.seq,wonOn} as T]}
     if(sql.includes('as "requestId"'))return {rows:[target as T]}
-    if(sql.includes('select l.source,ld.channel'))return {rows:[{source:'referral',channel:order===initial?'assisted':'self'} as T]}
+    const source=control.agency?'agency':'referral'
+    if(sql.includes('select l.source,ld.channel'))return {rows:[{source,channel:order===initial||control.agency?'assisted':'self'} as T]}
     assert.ok(sql.includes('sales_referral_terms')&&sql.includes('auth.uid()'))
     const stopped=control.cancelled&&order===repeat
-    return {rows:[{marker:'synthetic',permission,source:'referral',evidenceVersion:1,version:8,
+    return {rows:[{marker:'synthetic',permission,source,evidenceVersion:1,version:8,
       latest:1,retired:false,agreed:true,missing:false,basis:true,selected:stopped?null:1,
       coverage:stopped?null:'including_repeats',check:stopped?null:'verify',
       lastAction:stopped?'cancel_candidate':'candidate',lastRevision:1,candidateId:order===initial?id(132):id(133),
@@ -83,7 +105,7 @@ function sample(){
       assert.equal(url.searchParams.get('id'),'eq.'+sales.actorId)
       return Response.json([{role:control.role}])
     }}})
-  const source:CasePartnerSource={
+  const source:CasePartnerSource & SalesPartnerSource={
     ownerDb:async actor=>actor===sales.actorId?db:null,
     agreement:async(actor,ref)=>actor.actorId===sales.actorId?get(ref.dealId)?.original??null:null,
     history:async()=>({acquisition,cases:[initial.claim,repeat.claim],invalidated:scope.signal}),
@@ -97,8 +119,13 @@ function sample(){
       return get(target.dealId)?.statement??null
     },
   }
-  const read=createCasePartner(source,async()=>({actor:sales.actorId,db:profile}))
-  return {control,initial,repeat,scope,approval,payments,run:()=>read(repeat.original.dealId)}
+  const identify=async()=>({actor:sales.actorId,db:profile})
+  const read=createCasePartner(source,identify)
+  // The sales binding receives no order or price loader from the fixture.
+  const {ownerDb,history,review,payments:paid}=source
+  const assigned=createSalesPartner({ownerDb,history,review,payments:paid},identify)
+  return {control,initial,repeat,scope,approval,payments,run:()=>read(repeat.original.dealId),
+    assigned:()=>assigned(repeat.original.dealId)}
 }
 
 test('本人の一件から紹介獲得と再注文を照合。返品を一度だけ反映し、配分ごとに予定・結果を区別',async()=>{
@@ -111,6 +138,7 @@ test('本人の一件から紹介獲得と再注文を照合。返品を一度�
     [false,false,'observed',[{service:'referral',stage:'candidate'},{service:'closing',stage:'confirmed'}]],
     [true,true,'observed',[{service:'referral',stage:'paid'},{service:'closing',stage:'scheduled'}]],
   ])
+  assert.equal(result.grossProfitJpy,null)
   assert.ok(!result.canPay&&!result.canContact&&!result.canOrder)
   assert.doesNotMatch(JSON.stringify(result),/0000-4000|合成契約|amountJpy|recordedJpy|receiptId|partnerId/)
   assert.deepEqual(await d.run(),result)
@@ -123,6 +151,7 @@ test('契約、再審査、配分、支払証跡の不一致を1社だけで確�
     owner:d=>Object.assign(d.repeat.review,{ownerId:id(900)}),
     different:d=>Object.assign(d.repeat.statement,{ref:d.initial.original}),
     version:d=>d.repeat.statement.schedules[1].termRevision++,
+    author:d=>d.repeat.claim.contracts[0].authorId=id(987),
     rate:d=>d.repeat.claim.contracts[1].term.rate_bps++,
     stale:d=>d.repeat.review.returnedNetJpy=0,
     withdrawn:d=>d.repeat.review.assignment.active=false,
@@ -158,6 +187,81 @@ test('担当外、役割や許諾の停止、他社混入、照合中の撤回�
     const result=await d.run()
     assert.equal(result.status,'hold',flag)
     assert.ok(!('orders' in result)&&!('bookedJpy' in result))
-    if(['owner','company','permission','order'].includes(flag))assert.equal(d.control.calls,0)
+    if(['owner','role','company','permission','order'].includes(flag))assert.equal(d.control.calls,0)
   }
+})
+
+test('担当営業本人の案件から採用明細・複数の支援を照合。訂正、再審査、取消を同じ読取で追う',async()=>{
+  const d=sample()
+  const {claim,review,statement,document}=d.repeat
+  const fixed=JSON.stringify([document,statement.schedules])
+  const result=await d.assigned()
+  assert.equal(result.status,'observed')
+  assert.equal(d.control.orders,4)
+  assert.deepEqual([result.channel,result.partialReturn,result.shares],['self',true,[
+    {service:'referral',stage:'paid'},{service:'closing',stage:'scheduled'}]])
+  assert.ok(!result.canPay&&!result.canContact&&!result.canOrder)
+  assert.doesNotMatch(JSON.stringify(result),/0000-4000|合成契約|Jpy|invoice|partnerId|actorId|contractId|receiptId|orders/)
+  // Same fee after a return. Both the prior review and the old statement
+  // must cease to attest the corrected sale even if all amounts return.
+  claim.edition.saleRevision++
+  Object.assign(claim.outcome,{returnedNetJpy:110,bookedJpy:2423})
+  assert.equal((await d.assigned()).status,'hold')
+  Object.assign(claim.outcome,{returnedNetJpy:100,bookedJpy:2433})
+  claim.edition.saleRevision++
+  assert.equal((await d.assigned()).status,'hold')
+  review.edition.saleRevision=claim.edition.saleRevision
+  review.revision++
+  assert.equal((await d.assigned()).status,'hold')
+  statement.revision++
+  statement.reviewRevision=review.revision
+  assert.deepEqual(await d.assigned(),result)
+  claim.edition.saleRevision++
+  Object.assign(claim.outcome,{state:'cancelled',bookedJpy:null})
+  const cancelled=await d.assigned()
+  assert.equal(cancelled.status,'cancelled')
+  assert.match(cancelled.next,/支払記録と調整/)
+  assert.ok(!('shares' in cancelled)&&!cancelled.canPay)
+  assert.equal(JSON.stringify([document,statement.schedules]),fixed)
+})
+
+test('担当・法人・合意・採用行の相違、契約欠測、紹介取消と読取中の訂正を保留。営業に金額を返さない',async()=>{
+  const faults:Record<string,(d:ReturnType<typeof sample>)=>void>={
+    owner:d=>d.control.owner=id(916),role:d=>d.control.role='admin',
+    stopped:d=>d.control.permission='stopped',company:d=>d.repeat.document.clientId=id(917),
+    old:d=>d.repeat.document.seq++,amount:d=>d.repeat.document.lines[0].net_jpy++,
+    sameAmount:d=>d.repeat.document.selected[0][0].price_revision=id(919),
+    unit:d=>d.repeat.document.selected[0][0].quantity_unit='箱',
+    absent:d=>Object.assign(d.repeat.document.lines[0],{price_revision:null}),
+    edition:d=>d.repeat.document.offerRevision=id(920),contract:d=>Object.assign(d.repeat.claim,{contracts:null}),
+    term:d=>d.control.cancelled=true,
+    correction:d=>d.control.afterRead=()=>{d.initial.document.lines[0].unit_jpy=25.34
+      d.initial.document.selected[0][0].unit_jpy=25.34},
+    withdrawn:d=>d.control.afterRead=()=>d.scope.abort(),
+    transfer:d=>d.control.afterRead=()=>{d.control.owner=id(922)},
+    accounting:d=>d.control.afterRead=()=>{d.initial.claim.edition.saleRevision++},
+  }
+  for(const [name,change] of Object.entries(faults)){
+    const d=sample()
+    change(d)
+    const result=await d.assigned()
+    assert.equal(result.status,'hold',name)
+    assert.ok(!('shares' in result)&&!('orders' in result)&&!result.canPay,name)
+    if(['owner','role','stopped'].includes(name))assert.equal(d.control.orders,0,name)
+  }
+})
+
+test('営業代行は面談と成約支援の記録を分け、同じ条件の再登録だけで旧審査を使わない',async()=>{
+  const d=sample()
+  d.control.agency=true
+  for(const row of [d.initial,d.repeat]){
+    Object.assign(row.claim.contracts[0],{service:'appointment'})
+    Object.assign(row.review.entries[0],{service:'appointment'})
+  }
+  const result=await d.assigned()
+  assert.equal(result.status,'observed')
+  assert.equal(result.channel,'assisted')
+  assert.deepEqual(result.shares,[{service:'appointment',stage:'paid'},{service:'closing',stage:'scheduled'}])
+  d.repeat.review.candidateId=id(941)
+  assert.equal((await d.assigned()).status,'hold')
 })

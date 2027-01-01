@@ -86,7 +86,7 @@ async function compareRewards(reader:PartnerReader,db:Parameters<typeof readCrmF
     assignment?.active!==true||assignment.reviewerId!==reviewerId||
     assignment.evidenceId!==evidenceId||!same(assignment.ref,facts.ref))return null
   const primary=contracts.find(c=>c.contractId===primaryContractId)
-  if(!primary)return null
+  if(!primary?.authorId)return null
   // An older single-beneficiary review must not be repurposed as proof of
   // a split. Honour its withdrawal if the source supplies both projections.
   const {referralReview:prior,referralAuthority:authority}=facts
@@ -118,7 +118,7 @@ async function compareRewards(reader:PartnerReader,db:Parameters<typeof readCrmF
     details.push({service:entry.service,stage:entry.stage})
     for(const identifier of [confirmationId,scheduleId,receiptId])if(identifier!==undefined)ids.push(identifier)
   }
-  if(!await checkCrmPartnerTerm(db,actor,facts,primary.term,candidateId,reviewerId)||
+  if(!await checkCrmPartnerTerm(db,actor,facts,primary.term,candidateId,reviewerId,primary.authorId)||
     reader.compensation!==read||!same(proof,await fetch())||prior&&!authority?.confirms(prior))return null
   for(const id of ids){
     if(used.has(id)||contracts.some(c=>c.contractId===id))throw Error('別の報酬の記録が含まれています')
@@ -127,31 +127,9 @@ async function compareRewards(reader:PartnerReader,db:Parameters<typeof readCrmF
   return details
 }
 
-function costSummary(cases:readonly PartnerCase[]){
-  const ids=new Set<number>()
-  let gross:number|null=null,extra=0,complete=true
-  for(const {outcome,expenses} of cases){
-    if(outcome?.state!=='recognized')continue
-    if(outcome.costJpy===null||outcome.bookedJpy===null)return {grossProfitJpy:null,additionalJpy:null}
-    gross=(gross??0)+outcome.bookedJpy-outcome.costJpy
-    if(!Number.isSafeInteger(gross))return {grossProfitJpy:null,additionalJpy:null}
-    if(!expenses){complete=false;continue}
-    let included=0
-    for(const {id,jpy,basis} of expenses){
-      if(!Number.isSafeInteger(id)||id<1||ids.has(id)||jpy===null||!Number.isSafeInteger(jpy)||jpy<0){
-        complete=false
-        break
-      }
-      ids.add(id)
-      if(basis==='inGross')included+=jpy
-      else if(basis==='additional')extra+=jpy
-      else complete=false
-    }
-    if(included>outcome.costJpy)complete=false
-  }
-  // The gross margin already contains inGross costs. No deduction of
-  // a commission estimate or a second copy of the same expense.
-  return {grossProfitJpy:gross,additionalJpy:gross!==null&&complete&&Number.isSafeInteger(extra)?extra:null}
+async function salesProfile(staff:NonNullable<Awaited<ReturnType<typeof staffForLeads>>>){
+  const role=await staff.db.from('profiles').select('role').eq('id',staff.actor).maybeSingle()
+  return !role.error&&role.data?.role==='sales'
 }
 
 // Even without an order/contract reader the authenticated user can check
@@ -186,6 +164,7 @@ export function createPartnerDesk(reader:PartnerReader|null=null,identify:typeof
       if(!staff||!canonicalId(staff.actor))return hold
       const actor={role:'sales',actorId:staff.actor} as const
       if(!reader)return await registered(dealId,staff,identify)
+      if(!await salesProfile(staff))return hold
       const db=await reader.ownerDb(actor.actorId)
       if(!db)return hold
       const target=await assignedCrmTarget(db,actor.actorId,dealId)
@@ -230,10 +209,19 @@ export function createPartnerDesk(reader:PartnerReader|null=null,identify:typeof
           stages.set(i,await compareRewards(reader,db,actor,row,order,acquisition,used))
         }
       }
+      // The last payment read can overlap a correction to an earlier sale.
+      // Require a fresh history and signed orders in addition to revocation of
+      // the original read. A newly loaded copy need not be the same object.
+      const latest=compensation?await reader.history({...actor},structuredClone(target)):history
+      if(!latest||!(latest.invalidated instanceof AbortSignal)||latest.invalidated.aborted||
+        stableRecord(latest)!==stamp)return hold
+      if(compensation)for(const {outcome} of latest.cases){
+        if(outcome&&!same(originals.get(outcome.ref.dealId),
+          await readRecordedOrder(reader,actor,outcome.ref,latest.invalidated)))return hold
+      }
       const current=await identify()
-      if(current?.actor!==actor.actorId)return hold
-      const role=await current.db.from('profiles').select('role').eq('id',actor.actorId).maybeSingle()
-      if(role.error||role.data?.role!=='sales')return hold
+      if(current?.actor!==actor.actorId||!await salesProfile(current)||latest.invalidated.aborted||
+        stableRecord(latest)!==stamp)return hold
       const orders=report.orders.map((item,index)=>{
         const row=cases[index]
         const shares=stages.get(index)??null
@@ -243,15 +231,16 @@ export function createPartnerDesk(reader:PartnerReader|null=null,identify:typeof
         return {...item,selected:index===selected,contract,reward,split,shares,
           partialReturn:item.state==='recognized'&&!!row.outcome?.returnedNetJpy}
       })
-      const costs=costSummary(cases)
       if(compensation!==reader.compensation||invalidated.aborted||history.invalidated!==invalidated||stamp!==stableRecord(history)||dateInJapan()!==asOf)
         return hold
-      const next=orders.some(o=>o.state==='recognized'&&o.channel==='unknown')?'未確認の受注経路を照合':
+      const next=orders.some(o=>o.state==='cancelled')?'取消前の支払記録と調整の要否を確認':
+        orders.some(o=>o.state==='recognized'&&o.channel==='unknown')?'未確認の受注経路を照合':
         orders.some(o=>o.partialReturn&&o.reward==='unknown')?'返品後の対象額と再審査記録を確認':
         orders.some(o=>o.split&&o.reward==='unknown')?'複数社の配分と独立した審査記録を照合':
         orders.some(o=>o.state==='recognized'&&o.reward==='unknown')?'契約の適用範囲と帰属を確認':
-        costs.additionalJpy===null?'原価と追加費用の内訳を確認':'受注経路と紹介条件の照合結果を確認'
-      return {...restricted,...report,...costs,status:'observed',orders,next} as const
+        '受注経路と紹介条件の照合結果を確認'
+      // Profit and expense details belong to the director's case outcome.
+      return {...restricted,...report,grossProfitJpy:null,additionalJpy:null,status:'observed',orders,next} as const
     }catch{return hold}
   }
 }

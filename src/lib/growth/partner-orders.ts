@@ -1,0 +1,140 @@
+import type { ApprovedOrder } from '../contracts/operations'
+import { staffForLeads } from '../leads/repository'
+import type { InvoiceLine } from '../process/invoice-format'
+import { validQuantity } from '../process/offer-format'
+import { isQuantityUnit } from '../process/package-spec'
+import { stableRecord } from './archive'
+import { createCasePartner, type CasePartnerSource } from './case-partner'
+import { assignedProjectFrom } from './crm'
+import { canonicalId } from './lead'
+
+type Source<K extends keyof CasePartnerSource>=NonNullable<Awaited<ReturnType<CasePartnerSource[K]>>>
+type Line=Required<Pick<InvoiceLine,'quote_id'|'price_revision'|'quantity'|'quantity_unit'|'unit_jpy'|'net_jpy'>>
+type Edition=Readonly<{invoiceRevision:string;saleRevision:number}>
+type Case=Source<'history'>['cases'][number] & {edition:Edition|null}
+type Document=Pick<ApprovedOrder,'offerId'|'round'|'invoice'|'agreementId'|'seq'|'clientId'|'dealId'> & {
+  invoiceRevision:string;offerRevision:string;choices:string[];lines:Line[];selected:Line[][]
+}
+
+// The accounting reader owns the current sale revision, including returns,
+// voids and restorations. The independent review signs that edition. A
+// payment statement must refer to that review, even for an unchanged fee.
+export type SalesPartnerSource=Pick<CasePartnerSource,'ownerDb'> & {
+  history(...args:Parameters<CasePartnerSource['history']>):Promise<
+    Omit<Source<'history'>,'cases'>&{cases:readonly Case[]}|null>
+  review(...args:Parameters<CasePartnerSource['review']>):Promise<Source<'review'>&{edition:Edition}|null>
+  payments(...args:Parameters<CasePartnerSource['payments']>):Promise<
+    Source<'payments'>&{reviewRevision:number}|null>
+}
+
+// Read only the adopted options and signed totals. One choice per product as
+// in Phase 1 invoice_lines_at. Never select the contact, bank or access link.
+const documents=`
+  select d.id as "dealId",d.client_id as "clientId",a.id as "agreementId",a.seq,
+    f.id as "offerId",f.round,f.choices,f.snapshot->>'revision' as "offerRevision",
+    a.snapshot->>'revision' as "invoiceRevision",a.snapshot->'lines' as lines,
+    jsonb_build_object('subtotal_jpy',a.snapshot->'subtotal_jpy','tax_rate',a.snapshot->'tax_rate',
+      'tax_jpy',a.snapshot->'tax_jpy','total_jpy',a.snapshot->'total_jpy',
+      'payment_conditions',a.snapshot->'payment_conditions') as invoice,
+    (select jsonb_agg((select jsonb_agg(opt) from jsonb_array_elements(item->'options') opt
+      where f.choices ? (opt->>'quote_id')) order by pos)
+      from jsonb_array_elements(f.snapshot->'items') with ordinality t(item,pos)) as selected
+    ${assignedProjectFrom}
+    join public.sales_lead_cases c on c.lead_id=l.id and c.deal_id=d.id
+    join public.order_agreements a on a.deal_id=d.id and a.status='agreed'
+    join lateral (select id,round,status,choices,snapshot,decided_at from public.price_offers
+      where deal_id=d.id order by round desc limit 1) f on f.status='approved'
+     and f.decided_at<=a.created_at and a.created_at<=a.agreed_at
+   where l.id=$3 and l.version=$4 and d.client_id=$5 and d.contact_id=$6 and o.request_id=$7
+     and c.agreed and not(c.archived or c.mismatched or c.missing_evidence)
+     and public.phase1_lead_growth(l.id,d.client_id,d.contact_id)='allowed'
+     and (public.phase1_lead_evidence(l.id,l.client_id,null,null)->>'revision')::integer=$8
+     and current_setting('transaction_isolation')='read committed' limit 2`
+
+function adopted(doc:Document){
+  const {lines,selected,choices}=doc
+  if(!Array.isArray(lines)||!lines.length||!Array.isArray(selected)||!Array.isArray(choices)||
+    lines.length!==selected.length||lines.length!==choices.length)return false
+  const remaining=new Set(choices)
+  if(remaining.size!==choices.length)return false
+  let net=0
+  const key=({quote_id,price_revision,quantity,quantity_unit,unit_jpy,net_jpy}:Line)=>
+    stableRecord([quote_id,price_revision,quantity,quantity_unit,unit_jpy,net_jpy])
+  const expected=new Set<string>()
+  for(const group of selected){
+    if(!Array.isArray(group)||group.length!==1)return false
+    expected.add(key(group[0]))
+  }
+  for(const line of lines){
+    if(!canonicalId(line.quote_id)||!line.price_revision||!canonicalId(line.price_revision)||
+      !validQuantity(line.quantity)||!isQuantityUnit(line.quantity_unit)||
+      !Number.isFinite(line.unit_jpy)||line.unit_jpy<=0||
+      !Number.isSafeInteger(line.net_jpy)||line.net_jpy<=0||
+      !remaining.delete(line.quote_id)||!expected.delete(key(line)))return false
+    net+=line.net_jpy
+  }
+  return net===doc.invoice.subtotal_jpy
+}
+
+// Server binding for a single sales case. The request supplies only its ID.
+// Use the owner's existing read-committed connection on both passes.
+export function createSalesPartner(source:SalesPartnerSource,identify=staffForLeads){
+  return async function read(dealId:string){
+    const cases=new Map<string,Case>()
+    const stamps=new Map<string,string>()
+    const revisions=new Map<string,number>()
+    let db:Source<'ownerDb'>|null=null,owner=''
+    const result=await createCasePartner({
+      async ownerDb(id){
+        owner=id
+        db=await source.ownerDb(id)
+        return db
+      },
+      async history(actor,target){
+        const history=await source.history(actor,target)
+        if(!history)return null
+        for(const row of history.cases){
+          if(row.outcome&&(!row.edition||!canonicalId(row.edition.invoiceRevision)||
+            !validQuantity(row.edition.saleRevision)))return null
+          cases.set(row.target.dealId,row)
+        }
+        return history
+      },
+      async agreement(actor,ref){
+        const row=cases.get(ref.dealId)
+        if(!db||actor.role!=='sales'||actor.actorId!==owner||!row?.edition)return null
+        const {lead,requestId,evidenceVersion}=row.target
+        const {rows}=await db.query<Document>(documents,[ref.dealId,owner,lead.leadId,lead.version,
+          lead.clientId,lead.contactId,requestId,evidenceVersion])
+        const doc=rows[0]
+        if(rows.length!==1||doc.dealId!==ref.dealId||doc.clientId!==ref.clientId||
+          doc.agreementId!==ref.agreementId||doc.seq!==ref.seq||!canonicalId(doc.offerId)||
+          doc.invoiceRevision!==row.edition.invoiceRevision||doc.offerRevision!==doc.invoiceRevision||
+          !adopted(doc))return null
+        const stamp=stableRecord(doc)
+        if(stamps.has(ref.dealId)&&stamps.get(ref.dealId)!==stamp)return null
+        stamps.set(ref.dealId,stamp)
+        return {...ref,source:'record',currency:'JPY',status:'agreed',
+          offerId:doc.offerId,round:doc.round,invoice:doc.invoice}
+      },
+      async review(actor,target){
+        const row=await source.review(actor,target)
+        if(!row||stableRecord(row.edition)!==stableRecord(cases.get(target.dealId)?.edition))return null
+        revisions.set(target.dealId,row.revision)
+        return row
+      },
+      async payments(actor,target){
+        const row=await source.payments(actor,target)
+        return row&&row.reviewRevision===revisions.get(target.dealId)?row:null
+      },
+    },identify)(dealId)
+    const limits={canContact:false,canOrder:false,canPay:false} as const
+    const item=result.status==='observed'&&result.orders.find(order=>order.selected)
+    if(!item||!['observed','cancelled'].includes(item.reward))
+      return {...limits,status:'hold',next:'担当と受注訂正・契約・配分の現行版を確認'} as const
+    if(item.reward==='cancelled')
+      return {...limits,status:'cancelled',next:'取消前の支払記録と調整の要否を確認'} as const
+    return {...limits,status:'observed',channel:item.channel,partialReturn:item.partialReturn,
+      shares:item.shares,next:'紹介・営業支援の照合結果を確認'} as const
+  }
+}

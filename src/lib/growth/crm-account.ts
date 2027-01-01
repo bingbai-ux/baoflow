@@ -1,4 +1,6 @@
 import type { StaffScope } from '../contracts/work'
+import { staffForLeads } from '../leads/repository'
+import { companySources, type CompanyEvidenceReader } from './company-sources'
 import { stableRecord } from './archive'
 import { assignedProjectFrom, CrmReadError, readCrmFields, type CrmTarget } from './crm'
 import { requireTool } from './engine'
@@ -62,7 +64,8 @@ const account=`
 // Server-side, for the current sales owner and a pinned #9 project only.
 // This is a missing-evidence check. It neither supplies companyBrief inputs
 // nor converts the declared amount into product demand, a score or actual sales.
-async function inspect(db:Reader,actor:StaffScope,target:CrmTarget|string,refresh?:()=>Promise<Reader>){
+async function inspect(db:Reader,actor:StaffScope,target:CrmTarget|string,refresh?:()=>Promise<Reader>,
+  observe?:(target:CrmTarget,amount:number|null)=>Promise<void>){
   if(typeof window!=='undefined'||actor.role!=='sales')throw new CrmReadError('mismatch')
   requireTool('sales','read-lead')
   const scope={...actor}
@@ -85,6 +88,10 @@ async function inspect(db:Reader,actor:StaffScope,target:CrmTarget|string,refres
     return {source,brand,site,marker,declaredAnnualJpy:sen===null?null:sen/100}
   }
   const first=await read(db)
+  if(observe){
+    if(first.brand==='different')throw new CrmReadError('mismatch')
+    await observe(structuredClone(pinned),first.declaredAnnualJpy)
+  }
   // The case inbox reauthenticates between the existing two checks. The
   // refreshed connection must still own the original enquiry and revision.
   const latest=await read(refresh?await refresh():db)
@@ -124,4 +131,31 @@ export async function readCrmAccountTask(db:Reader,actor:StaffScope,dealId:strin
     next:brand==='evidenceOnly'?'許諾に記録したブランドが今回の案件に当てはまるか確認する':
       declaredAnnualJpy===null?'年間購買見込みの申告があるか確認する':'法人番号を確認する',
   } as const
+}
+
+// Same two authenticated CRM checks as accountTask; only the deal is input.
+// The enquiry amount alone cannot identify a declaration by the customer.
+export function createCompanyAccountTask(reader:CompanyEvidenceReader|null,identify=staffForLeads){
+  const hold={status:'hold',canContact:false,canOrder:false,next:'担当と利用許可を確認する'} as const
+  return async(dealId:string)=>{
+    if(typeof window!=='undefined'||!reader||!canonicalId(dealId))return hold
+    try{
+      const ownerId=(await identify())?.actor
+      if(!ownerId||!canonicalId(ownerId))return hold
+      const db=await reader.ownerDb(ownerId)
+      if(!db)return hold
+      let finish:Awaited<ReturnType<typeof companySources>>|undefined
+      await inspect(db,{actorId:ownerId,role:'sales'},dealId,async()=>{
+        if((await identify())?.actor!==ownerId)throw new CrmReadError('mismatch')
+        const current=await reader.ownerDb(ownerId)
+        if(!current)throw new CrmReadError('unavailable')
+        return current
+      },async(target,amount)=>{finish=await companySources(db,reader,ownerId,target,amount)})
+      if(!finish)return hold
+      const facts=finish()
+      const next=!facts.declaration?'本人の申告記録を確認する':!facts.company?'企業資料の利用根拠を確認する':
+        facts.company.potentialJpy===null?'年間必要数と参考総額を確認する':null
+      return {...facts,status:'checked',next} as const
+    }catch{return hold}
+  }
 }
