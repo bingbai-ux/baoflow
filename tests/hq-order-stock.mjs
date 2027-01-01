@@ -4,6 +4,7 @@
 import {isDeepStrictEqual as same} from 'node:util'
 import {checkedTarget} from '../scripts/local-supabase-target.cjs'
 import {readOrderStock,readOrderStockByPurchase} from '../src/lib/finance/delivery-balance.ts'
+import {readCompanyStorageBill} from '../src/lib/finance/storage-bill.ts'
 import {stockVersion} from '../src/lib/warehouse/stock-ledger.ts'
 
 function check(ok,stage){
@@ -150,6 +151,35 @@ export async function verifyOrderStock({staff,client,foreign,orderId,company,dea
   check(cancelled.status==='cancelled','withdrawn before reservation')
   await demand(19,0,0,0)
   check(same(posted,await snapshot()),'requests alone do not move inventory')
+  // The earlier month is a separate company bill. It is not a cost for
+  // this order, evidence of the present lot size or proof of payment.
+  const month='2025-03'
+  const billFor=(db,key=dealId,when=month)=>readCompanyStorageBill(db,key,when)
+  held(await billFor(staff))
+  const original=await read(staff.rpc('issue_storage_invoice',{p_request_id:uuid(),p_client_id:company,p_input:{
+    confirmed:true,basis:'SYNTHETIC COMPANY MONTH',method:'end_of_month',
+    recipient:'warehouse-review@example.test',payment_details:'SYNTHETIC ONLY',
+    month,issue_date:'2025-04-01',due_date:'2025-04-30',cartons:2,monthly_rate:125,
+    in_count:2,in_rate:25,out_count:1,out_rate:70,tax_rate:10,
+  }}),'one isolated monthly original')
+  check(original.client_id===company && original.status==='invoiced' && original.total_amount===407 &&
+    original.invoice_document_id && original.billing_month===month,'company invoice issued in fixture only')
+  const shown=await billFor(staff)
+  check(same(shown,{state:'read',scope:'company',month,method:'end_of_month',cartons:2,storageJpy:250,
+    inboundJpy:50,outboundJpy:70,taxJpy:37,totalJpy:407}),'month and private document must agree')
+  held(await billFor(client))
+  held(await billFor(foreign))
+  held(await billFor(staff,orderId))
+  held(await billFor(staff,dealId,'2025-04'))
+  const unchanged=await read(staff.from('storage_billing').select('id,updated_at,invoice_document_id,status')
+    .eq('client_id',company).eq('billing_month',month),'same month after inspection')
+  check(unchanged.length===1 && unchanged[0].id===original.id && unchanged[0].status===original.status &&
+    unchanged[0].invoice_document_id===original.invoice_document_id &&
+    unchanged[0].updated_at===original.updated_at && same(posted,await snapshot()),'read only storage bill')
+  const mail=await read(staff.from('document_email_receipts').select('document_id')
+    .eq('document_id',original.invoice_document_id),'no delivery request')
+  check(mail.length===0 && same(await billFor(staff),shown),'no mail attempt or change to the invoice')
+  console.log('PASS HQ company bill / one synthetic monthly invoice, JPY 407. No order allocation, email attempt or payment.')
   console.log('PASS HQ usage / missing count, usage period, lead times and arrivals distinguished from book shortfall.')
   console.log('PASS HQ demand / 30 on hand, 4 held, 31 requested, gap 5. Reserving 15 keeps gap 5. Withdrawing 16 clears gap. Reorder and consumption unknown.')
   held(await view())

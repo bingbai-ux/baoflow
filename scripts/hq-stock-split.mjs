@@ -21,7 +21,7 @@ if(process.argv.length!==2 || process.env.BAO_TEST_STACK!=='isolated' ||
   git('hash-object','src/components/portal/client-portal.tsx')!=='a59593781ace199103e81bb82f8c62c70d2517be' ||
   [file,delivery,'.next','.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
   throw Error('Expected an isolated, unpatched review workspace')
-for(const path of ['src/lib/finance/delivery-balance.ts','src/lib/finance/stock-source.ts','tests/hq-order-stock.mjs']){
+for(const path of ['src/lib/finance/delivery-balance.ts','src/lib/finance/stock-source.ts','src/lib/finance/storage-bill.ts','tests/hq-order-stock.mjs']){
   if(!existsSync(path)||realpathSync(path)!==join(root,path)||!git('ls-files','--',path))
     throw Error('Assemble the assigned finance readers first')
 }
