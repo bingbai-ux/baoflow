@@ -42,7 +42,7 @@ if((!original && !business && process.argv.length!==2) || process.env.BAO_TEST_S
 let contents=readFileSync(base,'utf8')
 function replaceOnce(anchor,next) {
   if(contents.split(anchor).length!==2)throw Error('Review isolated order fixture input before use')
-  contents=contents.replace(anchor,next)
+  contents=contents.replace(anchor,()=>next)
 }
 const received="  await image('cup-received')"
 const packing=original?100:20
