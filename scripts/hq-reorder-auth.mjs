@@ -24,6 +24,13 @@ function replaceOnce(anchor,next) {
 }
 replaceOnce('"packing":"100個箱入り"','"packing":"20個箱入り"')
 replaceOnce('合成紙カップをリードから','再注文用の合成紙カップをリードから')
+// Lose only the opening response in the generated example. The original
+// fixture and its normal browser journey remain unmodified.
+const opening=contents.match(/^  const \{dealId,leadId\}=await (leadToProject\(page,\{.+\}\))$/m)
+if(!opening)throw Error('Review the paper cup lead before use')
+replaceOnce(opening[0],`  const {openWithLostReply}=await import('../hq-sales-receipt.mjs')
+  const {dealId,leadId}=await openWithLostReply({page,staff,company},()=>${opening[1]})
+  console.log('PASS HQ lead receipt / empty before, 1 original intake after the lost browser reply, 1 lookup, 0 resends, 1 linked project.')`)
 replaceOnce('  async function actor(',`  let loginAgain:(()=>Promise<SupabaseClient>)|undefined
   async function actor(`)
 replaceOnce('    sessions.set(name,login.data.session)',`    sessions.set(name,login.data.session)
@@ -55,7 +62,7 @@ replaceOnce("  await image('cup-received')",`  await image('cup-received')
   const workdir=process.cwd()
   try{
     process.chdir(resolve(testInfo.file,'../../..'))
-    await verifyReorder({staff,company,dealId,foreign,loginAgain,showPortal,proofId:finalProof.id,
+    await verifyReorder({staff,company,dealId,leadId,contactId,foreign,loginAgain,showPortal,proofId:finalProof.id,
       asOf:date(),factoryDate:days.start,
       agreementId:contract.id,offerId:offer.id,orderId,quoteId:quote.id})
   }finally{process.chdir(workdir)}`)

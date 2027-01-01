@@ -11,6 +11,10 @@ import {bindReorder} from '../src/lib/commerce/reorder.ts'
 import {confirmedReorderLine} from '../src/lib/commerce/confirmed-line.ts'
 import {readCustomerReceipts} from '../src/lib/finance/customer-receipts.ts'
 import {readFactoryReceipts} from '../src/lib/finance/factory-receipts.ts'
+import {readDeliveredSource} from '../src/lib/commerce/delivered-source.ts'
+import {readCustomerProof} from '../src/lib/product/customer-proof.ts'
+import {readSalesIntake} from '../src/lib/growth/intake.ts'
+import {readDeliveryBalance} from '../src/lib/finance/delivery-balance.ts'
 import {readCupSubmission} from '../src/lib/product/submission.ts'
 import {proofState} from '../src/lib/process/artwork.ts'
 import {caseTransaction,prepareCase,caseId} from './fixtures/commerce-db.ts'
@@ -113,6 +117,64 @@ async function checkPayments({staff,foreign,asOf,factoryDate,orderId},ref){
   console.log('PASS HQ receipts / staff matched JPY 1394 + 1393, separate supplier report and acknowledgement USD 10. No inference of bank debit. Other firm and stale signed revision held.')
 }
 
+// Playwright uses the isolated employee's login and profile. No test admin
+// credentials or caller-supplied actor at this seam.
+function staffSession(db){
+  return async()=>{
+    const {data,error}=await db.auth.getUser()
+    if(error||!data.user)return null
+    const profile=await db.from('profiles').select('role').eq('id',data.user.id).single()
+    if(profile.error||!['sales','admin'].includes(profile.data?.role))return null
+    return {actor:data.user.id,db}
+  }
+}
+
+async function checkIntake({staff,leadId,company,dealId,contactId,foreign}){
+  const {version,phase,due_on}=await load(staff.from('sales_lead_queue').select('version,phase,due_on')
+    .eq('id',leadId).eq('client_id',company).single(),'assigned sales lead')
+  const {request_id}=await load(staff.from('sales_lead_events').select('request_id')
+    .eq('lead_id',leadId).eq('action','open').eq('version',1).single(),'initial sales receipt')
+  const {revision,leadVersion}=await load(staff.rpc('phase1_lead_evidence',
+    {p_lead_id:leadId,p_client_id:company,p_before:1,p_request_id:null}),'current permissions')
+  verify(revision===0 && leadVersion===version,'unsigned sales permission')
+  const target={lead:{leadId,clientId:company,contactId,version},requestId:request_id,dealId,evidenceVersion:revision}
+  const owner=staffSession(staff)
+  const view=await readSalesIntake(target,owner)
+  const stopped={canContact:false,canOrder:false}
+  verify(same(view,{...stopped,status:'checked',permission:'unknown',phase,dueOn:due_on,leadVersion:version,
+    evidenceVersion:0}),'sales receipt for owner')
+  for(const [session,input,reason] of [
+    [owner,{...target,lead:{...target.lead,version:version+1}},'stale'],
+    [owner,{...target,evidenceVersion:1},'stale'],
+    [staffSession(foreign),target,'unassigned'],
+  ]){
+    verify(same(await readSalesIntake(input,session),{...stopped,status:'hold',reason,permission:null}),
+      'stale or foreign sales scope')
+  }
+  console.log('PASS HQ sales intake / owner matched original receipt and current case, version 0 unknown, foreign and stale reads held. No outreach or order.')
+}
+
+async function checkAccount(db,key,owned){
+  const proof=await readCustomerProof(db,key)
+  verify(same(proof,{state:owned?'started':'blocked',next:null,upload:false,manufacture:false}),
+    owned?'customer proof after manufacturing':'cross-company proof')
+  const delivered=await readDeliveredSource(db,key.dealId)
+  const expected={state:'read',quantity:100,unit:'個',previousTotalJpy:2787,receivedCount:3,canReorder:false}
+  verify(same(delivered,owned?expected:{state:'held'}),owned?'customer delivery and accepted price':'cross-company delivery')
+}
+
+async function checkDeliveries({staff,foreign,asOf},ref){
+  const result=await readDeliveryBalance(staff,ref,asOf)
+  const line={unit:'個',ordered:100,planned:100,accepted:100,openDefects:0,resolvedDefects:1,planCount:3,receivedCount:3}
+  verify(same(result,{state:'read',delivery:'delivered',warehouseOnHand:null,lines:[line]}),
+    'assigned delivery plans, reinspection and missing warehouse count')
+  for(const entry of [await readDeliveryBalance(foreign,ref,asOf),
+    await readDeliveryBalance(staff,{...ref,seq:ref.seq+1},asOf)]){
+    verify(same(entry,{state:'held'}),'unrelated delivery or stale agreement')
+  }
+  console.log('PASS HQ deliveries / 100 units inspected, 3 plans, 1 defect resolved. Warehouse unknown. Other firm and superseded revision held.')
+}
+
 async function runJourney(ctx,after){
   const {company,dealId,foreign,loginAgain,showPortal}=ctx
   let active=await loginAgain()
@@ -124,9 +186,11 @@ async function runJourney(ctx,after){
     'customer-visible completed inspection')
   verify(account.deals[0].jobs.length===3 && account.dates.rows[dealId].receivedCount===3,'three delivered plans')
   await showPortal(active)
+  await checkIntake(ctx)
   const first=await originals(ctx)
   const initial=projection(first,buyer)
   await checkPayments(ctx,initial.signed.ref)
+  await checkDeliveries(ctx,initial.signed.ref)
   const db=new PGlite()
   after(()=>db.close())
   await prepareCase(db,buyer)
@@ -150,6 +214,8 @@ async function runJourney(ctx,after){
   const product=await load(ctx.staff.from('deal_products').select('id,deal_id').eq('id',first.v.product_id)
     .eq('deal_id',dealId).single(),'selected product')
   const key={dealId,variantId:first.v.id,orderId:first.f.id}
+  const scope={...key,specRevision:first.v.spec_revision,proofId:ctx.proofId}
+  await checkAccount(active,scope,true)
   let submitted=0,proofReads=0
   const submission=await readCupSubmission(buyer,key,{
     async load(ref){
@@ -239,9 +305,12 @@ async function runJourney(ctx,after){
   verify(!leave.error && !await current(),'logout')
   const other=await customerWorkspace(foreign)
   verify(other.companyId!==buyer.clientId && !other.deals.some(d=>d.id===dealId),'other company scope')
+  await checkAccount(foreign,scope,false)
   active=foreign
   verify(!await bindReorder(transact,buyer,dealId).recover(inquiry),'foreign read')
   active=await loginAgain()
+  await checkAccount(active,scope,true)
+  console.log('PASS HQ signed-in history / two customer sessions, 3 deliveries, 100 units, 2787 JPY and a closed proof. Other firm held. No new rights.')
   await showPortal(active)
   verify(!await bindReorder(transact,buyer,caseId).recover(inquiry),'other case')
   verify(!await bindReorder(transact,buyer,dealId).status(held.requestId),'number alone')
