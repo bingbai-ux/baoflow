@@ -1,23 +1,38 @@
+import React from 'react'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { PackageSpec } from '../process/package-spec'
 import { PARTY } from '../process/work'
 import { readCaseShipment } from './shipment'
-import { readPurchaseQuality } from './quality'
+import { readPurchaseQuality, type CupQualitySource, type ReadQualityOriginals } from './quality'
 import { readFilmOrderCheck } from './film-order'
 import { readProductionCheck, type ProductionSelection } from './packing-check'
 
 // Keep the selected order visible while separating inspection approval
 // from the manufacturing and shipment decisions in the existing workflow.
-export async function PurchaseSpec(props: CheckProps){
+export async function PurchaseSpec({quality,...props}: CheckProps & {
+  quality?:{originals:ReadQualityOriginals;source:CupQualitySource}
+}){
   const {db,selection}=props
-  const [spec,q]=await Promise.all([Specification(props),readPurchaseQuality(db,selection)])
+  const review=props.template==='cup'?quality:undefined
+  const [spec,q]=await Promise.all([
+    Specification(props),readPurchaseQuality(db,selection,review?.originals,review?.source),
+  ])
   if(q.state==='held')return <>{spec}<p className="hub-note">{q.next}してください。</p></>
   const units=(n:number)=>n.toLocaleString('ja-JP')+q.unit
+  const trace=q.factoryTrace
   return <>{spec}
     <details className="factory-history">
       <summary>検品と製造ロットを確認</summary>
       <p>検品承認 {units(q.inspection.approved)} ／ 発注 {units(q.quantity)}</p>
       <p>ロット登録 {units(q.lots.allocated)}{q.lots.recheck>0&&'（うち再確認 '+units(q.lots.recheck)+'）'}</p>
+      {trace&&<>
+        {trace.state==='reapproval_required'&&<p>新規発注の評価　{q.factory.newOrderReview}</p>}
+        <p>この発注の工場技術審査　{trace.state==='linked'
+          ?`全${trace.lots.length}ロット・${trace.shipments.length}便を照合済み`
+          :trace.state==='reapproval_required'?'再審査待ち。工場全体の停止解除後も、発注ごとに再承認が必要です。'
+          :trace.selection==='linked'?'設備・ロット・配送記録の照合待ち':'審査原本の確認待ち'}</p>
+        <p className="hub-note">製造・出荷には別途許可が必要です。</p>
+      </>}
       <p className="hub-note">営業担当　{q.next}してください。</p>
     </details>
     {q.inspection.productionRecorded&&q.lots.count>0&&<DeliveryRecord {...props}/>}

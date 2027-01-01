@@ -12,6 +12,12 @@ type Plan = {
   checks:{id:string; resolves:string|null; received_on:string; accepted:number; defective:number}[]
   receipts:{id:string; received_on:string; quantity:number}[]
 }
+// Retain the actual clearance and its approved QC submission on the server.
+// A clearance revision and a QC version are independent sequences.
+export type QualityRelease=Readonly<{
+  planId:string;lotId:string;quantity:number;clearanceId:string;releaseRevision:number
+  submissionId:string;releaseVersion:number
+}>
 type Correction=Awaited<ReturnType<typeof compareQualityOriginals>>['corrections'][number]
 type DeliveryCorrection=Awaited<ReturnType<typeof compareQualityOriginals>>['deliveries'][number]
 const uuid=(id:unknown):id is string=>typeof id==='string' && artworkId.test(id)
@@ -93,6 +99,7 @@ export async function qualityShipments(db:SupabaseClient,order:StaffOrder,compan
   }
   const trace=[...manifest.values()]
   const planned=new Map<string,number>()
+  const releases:QualityRelease[]=[]
   let open=0,hadDefects=false
   const shipments=order.plans.map(plan=>{
     const row=manifest.get(plan.id)
@@ -114,10 +121,11 @@ export async function qualityShipments(db:SupabaseClient,order:StaffOrder,compan
     // consignment contained those pieces. A newer QC version is not proof.
     const linked=corrections.filter(c=>c.lotId===lot.id&&c.quantity===lot.quantity&&
       c.reinspection==='matched'&&c.approvalVersion===version).map(c=>c.rejectedVersion)
-    return {planId:plan.id,lotId:lot.id,quantity:plan.quantity,lotVersion:lot.version,releaseVersion:version,
-      releaseRevision:release.revision,linkedRejections:linked,...inspected}
+    const line={planId:plan.id,lotId:lot.id,quantity:plan.quantity,releaseVersion:version,releaseRevision:release.revision}
+    releases.push({...line,clearanceId:release.id,submissionId:release.submission_id})
+    return {...line,lotVersion:lot.version,linkedRejections:linked,...inspected}
   })
   requireLink(!documents.size&&!manifest.size&&order.lots.every(l=>Number.isSafeInteger(l.remaining)&&l.remaining>=0&&
     l.remaining+(planned.get(l.id)??0)===l.quantity))
-  return {trace,shipments,received:{open,hadDefects}}
+  return {trace,shipments,releases,received:{open,hadDefects}}
 }

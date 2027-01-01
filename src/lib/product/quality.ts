@@ -185,7 +185,7 @@ async function records(db: SupabaseClient, po: Purchase, owner: Awaited<ReturnTy
   const evidence = readOriginals ? await audit(readOriginals) : null
   const originals = evidence?.result
   const corrections = evidence?.corrections ?? []
-  const { trace, shipments, received } = await qualityShipments(db, order, owner.company, po.factory_id,
+  const { trace, shipments, releases, received } = await qualityShipments(db, order, owner.company, po.factory_id,
     versions, links, rounds, corrections, evidence?.deliveries ?? [])
   const incident = !!rejection || received.hadDefects || received.open > 0
   const linked = (!rejection || originals?.correction === 'matched') &&
@@ -193,7 +193,7 @@ async function records(db: SupabaseClient, po: Purchase, owner: Awaited<ReturnTy
   // A delivery follow-up does not settle a separate rejection in factory QC.
   const prevention = !incident ? 'no_recorded_issue' : !rejection &&
     shipments.every(p => !p.hadDefects || p.prevention === 'linked') ? 'linked' : 'unverified'
-  const review = source && po.kind === 'cup' ? await orderReview(db, source, marks, scope) : null
+  const review = source && po.kind === 'cup' ? await orderReview(db, source, marks, { ...scope, shipments: releases }) : null
   // A matching factory is insufficient. Each actual lot must refer to
   // the same audit, equipment and certificate edition. Keep the physical
   // acceptance and corrective history readable even when reapproval is due.
