@@ -394,8 +394,57 @@ async function prepare(port:ReorderPort,quantity=5000,requestId=String(crypto.ra
   const proof=await port.prepareRecovery(requestId,fingerprint)
   assert.ok(proof && /^[0-9a-f]{64}$/.test(proof))
   const pending:ReorderRecovery={requestId,fingerprint,selection,proof}
-  return {pending,input:[{...intent,requestId},confirmation] as const}
+  return {pending,issued:{requestId,proof},input:[{...intent,requestId},confirmation] as const}
 }
+
+test('発行元も旧演習の指定もない読取では、正しい端末控えと同じ下書きがあっても復旧しない',async()=>{
+  const {transact,port,open,rows,reads}=exercise()
+  const unmarked=()=>bindReorder(run=>transact(tx=>{
+    const ordinary={...tx}
+    assert.equal(ordinary.isolatedDraftRecovery,true)
+    delete ordinary.isolatedDraftRecovery
+    return run(ordinary)
+  }),buyer,port.sourceId)
+  const first=unmarked(),fresh=unmarked()
+  const {pending,input}=await prepare(first)
+  const result=await first.accept(...input)
+  assert.equal(result.state,'review')
+  const before=structuredClone(rows)
+  assert.equal(await first.status(pending.requestId),null)
+  assert.equal(await fresh.recover(pending),null)
+  for(const client of [first,fresh]){
+    assert.equal((await client.inspect()).state,'blocked')
+    assert.equal((await client.accept(...input)).state,'blocked')
+  }
+  assert.deepEqual(await open().recover(pending),result)
+  assert.deepEqual([reads.saves,rows],[1,before])
+})
+
+test('旧演習と同じ読取元でも発行元があれば受付・取消の両方を再照合する',async()=>{
+  const {transact,port,rows,reads}=exercise()
+  const {sourceId}=port
+  let status:'accepted'|'cancelled'='accepted',checks=0
+  const open=()=>bindReorder(run=>transact(tx=>run({...tx,deliveryEdition:'synthetic-edition',
+    readIssued:async()=>{
+      checks++
+      return {count:1,rows:[{actorId:buyer.actorId,clientId:buyer.clientId,dealId:caseId,sourceId,
+        status,...issued}]}
+    },
+  })),buyer,sourceId)
+  const first=open()
+  const {pending,issued,input}=await prepare(first)
+  const result=await first.accept(...input)
+  assert.equal(result.state,'review')
+  const before=structuredClone(rows)
+  assert.deepEqual(await first.status(pending.requestId),result)
+  assert.deepEqual(await open().recover(pending),result)
+  assert.equal(checks,4)
+  status='cancelled'
+  assert.equal(await first.status(pending.requestId),null)
+  assert.equal(await open().recover(pending),null)
+  assert.equal(checks,6)
+  assert.deepEqual([reads.saves,rows],[1,before])
+})
 
 test('端末の確認済み印は同じ案件・D1・100個・2,787円でも合意版を区別し、受付の根拠にはならない',async()=>{
   const {port,open,reads,rows,state}=exercise()

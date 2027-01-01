@@ -43,6 +43,8 @@ export interface HistoryTransaction extends Omit<DraftTransaction,'byRequest'|'s
   // Authenticated sessions also bind the approved customer documents to
   // the receipt. Older isolated readers keep their existing proof format.
   readonly deliveryEdition?:string
+  readonly isolatedDraftRecovery?:true
+  confirmDelivery?():Promise<void>
   readIssued?(scope:ClientScope,sourceId:string,dealId:string):Promise<{
     count:number;rows:readonly IssuedReceipt[]
   }|null>
@@ -211,14 +213,21 @@ function receiptFromSource(transact:HistoryTransact,owner:ClientScope,sourceId:s
   })
 }
 
-// Where the issuer's record is available, it must corroborate every lookup.
-// An old device proof may narrow the match but can never override a cancellation.
+// Only the isolated synthetic exercise predating authenticated delivery can
+// verify a device proof against its own draft alone. A missing reader on a
+// customer session must never downgrade the session to this compatibility path.
+function isolatedDraftOnly(tx:HistoryTransaction){
+  return tx.isolatedDraftRecovery===true && tx.deliveryEdition===undefined &&
+    tx.confirmDelivery===undefined && tx.readIssued===undefined
+}
+
+// A device proof can narrow the match but can never override a cancellation.
 async function matchingDraft(tx:HistoryTransaction,owner:ClientScope,sourceId:string,
   pending:ReorderRecovery|null,original?:{requestId:string;binding:string}){
   const viewed=await resolveHistory(tx,sourceId,owner)
   if(viewed.state!=='ready' || original && viewed.binding!==original.binding)return null
   const dealId=viewed.ctx.deal.id
-  const checkIssuer=!pending || tx.readIssued!==undefined
+  const checkIssuer=!pending || !isolatedDraftOnly(tx)
   const issued=checkIssuer?await issuedProof(tx,owner,sourceId,dealId):pending
   if(!issued)return null
   const {requestId,proof}=issued
@@ -240,7 +249,9 @@ async function matchingDraft(tx:HistoryTransaction,owner:ClientScope,sourceId:st
     if(await repeatSelection(sourceId,row.lines,tag)!==pending.selection &&
       await repeatSelection(sourceId,row.lines)!==pending.selection)return null
   }
-  // The assignment, receipt and clock must also hold at the end of the read.
+  // A cancellation may arrive while the customer's documents and login are
+  // being rechecked. Reread both records after that wait, in the same transaction.
+  if(checkIssuer)await tx.confirmDelivery?.()
   if(!same(row,await tx.byRequest(requestId)))return null
   if(checkIssuer && !same(issued,await issuedProof(tx,owner,sourceId,dealId)))return null
   const latest=await resolveHistory(tx,sourceId,owner)
@@ -292,7 +303,7 @@ export async function reviewHistory(transact:HistoryTransact, sourceId:string, p
       },
       factoryNow:tx.factoryNow?.bind(tx),factoryVersions:tx.factoryVersions?.bind(tx),
       byRequest:async id=>{
-        const row=mode==='receipt' && tx.readIssued!==undefined
+        const row=mode==='receipt' && !isolatedDraftOnly(tx)
           ?await matchingDraft(tx,owner,sourceId,null,{requestId:id,binding})
           :await tx.byRequest(id)
         if(mode!=='receipt' || !row)return row

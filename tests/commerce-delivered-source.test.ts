@@ -247,7 +247,15 @@ function customer(){
   }
   const open=(source=deal)=>bindCustomerReorder(()=>state.connected.db,source,transact)
   const receipt=(source=deal)=>readCustomerReorderReceipt(()=>state.connected.db,source,transact)
-  return {x,rows,open,receipt,state,shop,records,basis,signed,target}
+  // Retain the confirmation's original proof only for a committed synthetic
+  // save. Never reconstruct it from the draft or the recovery request.
+  const linkIssued=(issued:{requestId:string;proof:string})=>{
+    assert.equal(state.issued,1)
+    const link={...issued,actorId:actor,clientId:company,sourceId:deal,dealId:target,status:'accepted' as const}
+    state.readIssued=async()=>({count:1,rows:[link]})
+    return link
+  }
+  return {x,rows,open,receipt,state,shop,records,basis,signed,target,linkIssued}
 }
 
 async function prepare(port:ReorderPort){
@@ -326,10 +334,11 @@ test('本人の再注文で指定の入数・工場回答・発注・現行の�
     for(const packing of [d.basis.factory.packing,d.signed.factory.packing,d.shop.offer.packing])
       Object.assign(packing!,{outerMm:{length:300,width:300,height:300},grossGrams:10000})
     const port=d.open()
-    const {intent,confirmation,pending,snapshot}=await prepare(port)
+    const {intent,confirmation,pending,snapshot,issued}=await prepare(port)
     assert.doesNotMatch(JSON.stringify(snapshot),/factory_response|carton_w_cm|gross_weight_kg|pcs_per_carton/)
     const receipt=await port.accept(intent,confirmation)
     assert.equal(receipt.state,'review')
+    d.linkIssued(issued)
     const before=structuredClone([intent,d.rows,d.records])
     Reflect.deleteProperty(line,'pcs_per_carton')
     assert.equal(await port.status(pending.requestId),null)
@@ -344,10 +353,10 @@ test('本人の再注文で指定の入数・工場回答・発注・現行の�
 })
 
 test('本人・法人を顧客の検収から導出し、承認した100個と工場発注の20個入を再注文。応答消失後は再ログインして照会だけ',async()=>{
-  const {x,open,state,records,basis,signed,shop,rows,target}=customer()
+  const {x,open,state,records,basis,signed,shop,rows,target,linkIssued}=customer()
   const prior=structuredClone([x,records,basis,signed,shop])
   const port=open()
-  const {snapshot,intent,confirmation,pending}=await prepare(port)
+  const {snapshot,intent,confirmation,pending,issued}=await prepare(port)
   assert.equal(snapshot.shop.offer.packing?.unitsPerCarton,20)
   for(const privateValue of [id(21),id(7),'staff only','banks','historyReview','approval_packet_id'])
     assert.ok(!JSON.stringify(snapshot).includes(privateValue))
@@ -355,6 +364,7 @@ test('本人・法人を顧客の検収から導出し、承認した100個と�
   const cart=structuredClone(intent)
   state.loseReply=true
   await assert.rejects(port.accept(intent,confirmation),/再送せず/)
+  linkIssued(issued)
   assert.equal((await port.accept(intent,confirmation)).state,'blocked')
   const receipt={state:'review',requestId:pending.requestId,dealId:target,fingerprint:pending.fingerprint}
   assert.deepEqual(await port.status(pending.requestId),receipt)
@@ -413,11 +423,12 @@ test('未認証、別法人、検収待ち、別案件は担当側を呼ばな�
 })
 
 test('同じ番号・金額で双方の合意版が変わっても、旧画面と旧受付を新しい版に使えない',async()=>{
-  const {open,state,x,records,rows}=customer()
+  const {open,state,x,records,rows,linkIssued}=customer()
   const port=open(),other=open()
-  const {snapshot,intent,confirmation,pending}=await prepare(port)
+  const {snapshot,intent,confirmation,pending,issued}=await prepare(port)
   assert.equal((await other.inspect()).state,'ready')
   assert.equal((await port.accept(intent,confirmation)).state,'review')
+  linkIssued(issued)
   const saved=structuredClone(rows)
   for(const p of x.packets)p.snapshot.revision=id(99)
   records.agreement.snapshot.revision=records.offer.snapshot.revision=records.purchase.snapshot.agreement_revision=id(99)
@@ -432,9 +443,10 @@ test('同じ番号・金額で双方の合意版が変わっても、旧画面�
 })
 
 test('同じ法人・検収・承認書類を閲覧できる別の顧客本人に受付を渡さない',async()=>{
-  const {open,state,rows}=customer()
-  const port=open(),{intent,confirmation,pending}=await prepare(port)
+  const {open,state,rows,linkIssued}=customer()
+  const port=open(),{intent,confirmation,pending,issued}=await prepare(port)
   assert.equal((await port.accept(intent,confirmation)).state,'review')
+  linkIssued(issued)
   const before=structuredClone(rows)
   const other=example()
   other.login=other.account.payload.id=other.account.payload.profileId=id(99)
@@ -504,10 +516,10 @@ test('期限切れの価格と再照会失敗を新規受付に転用しない�
 async function lostSession(){
   const d=customer(),port=d.open()
   const {intent,confirmation,issued,pending}=await prepare(port)
-  const link={...issued,actorId:actor,clientId:company,sourceId:deal,dealId:d.target,status:'accepted' as const}
   const prior=structuredClone([d.x,d.records,d.signed,d.basis,d.shop,intent])
   d.state.loseReply=true
   await assert.rejects(port.accept(intent,confirmation),/再送せず/)
+  const link=d.linkIssued(issued)
   d.state.connected=local(d.x)
   d.state.receiptReads=0
   const queries:unknown[]=[]
@@ -521,6 +533,12 @@ async function lostSession(){
 test('担当側の受付と取消を別端末・再認証・元の番号照会で共通に再確認し、再送しない',async t=>{
   type Data=Awaited<ReturnType<typeof lostSession>>
   const changes:Record<string,(d:Data)=>void>={
+    '発行元の読取なし':d=>d.state.readIssued=undefined,
+    '受付なし':d=>d.state.readIssued=async()=>({count:0,rows:[]}),
+    '同じ受付の重複':d=>d.state.readIssued=async()=>({count:2,rows:[d.link,d.link]}),
+    '取消と再発行':d=>d.state.readIssued=async()=>({count:2,rows:[{...d.link,status:'cancelled'},d.link]}),
+    '書類再発行':d=>Object.assign(d.x.packets[1].snapshot,{reissue_kind:'replacement'}),
+    '保存後に複数明細':d=>d.rows[0]={...d.rows[0],lines:[d.rows[0].lines[0],d.rows[0].lines[0]]},
     '取消':d=>d.state.readIssued=async()=>({count:1,rows:[{...d.link,status:'cancelled'}]}),
     '照会中に取消':d=>{
       let reads=0
@@ -558,6 +576,55 @@ test('担当側の受付と取消を別端末・再認証・元の番号照会�
     assert.deepEqual([d.x,d.records,d.signed,d.basis,d.shop,rows,intent,pending],before)
     assert.deepEqual([state.saves,state.issued,rows.length],[1,1,1])
   })
+})
+
+test('新規受付の返答が届いても発行元を読めない間は再確認を保留。同じ記録が戻れば再送せず復旧',async()=>{
+  const d=customer(),port=d.open(),fresh=d.open()
+  const {intent,confirmation,pending,issued}=await prepare(port)
+  const receipt=await port.accept(intent,confirmation)
+  assert.equal(receipt.state,'review')
+  const before=structuredClone([d.records,d.rows,d.x,pending,intent])
+  d.state.receiptReads=0
+  assert.deepEqual(await d.receipt(),{state:'held'})
+  assert.equal(await port.status(pending.requestId),null)
+  assert.equal(await fresh.recover(pending),null)
+  for(const reader of [port,fresh]){
+    assert.equal((await reader.inspect()).state,'blocked')
+    assert.equal((await reader.verify(100)).state,'blocked')
+    assert.equal((await reader.accept(intent,confirmation)).state,'blocked')
+  }
+  assert.equal(d.state.receiptReads,0)
+  d.linkIssued(issued)
+  assert.deepEqual(await fresh.recover(pending),receipt)
+  assert.deepEqual(await port.status(pending.requestId),receipt)
+  assert.deepEqual(await d.receipt(),receipt)
+  assert.deepEqual(await port.inspect(),{state:'checked'})
+  assert.deepEqual([d.state.saves,d.state.issued,d.rows.length],[1,1,1])
+  assert.deepEqual([d.records,d.rows,d.x,pending,intent],before)
+})
+
+test('照会の本人確認が返るまでに取り消された受付はどの入口でも保留',async t=>{
+  for(const path of ['元案件','同端末','受付番号','復旧後の再確認','受付後の再確認'])
+    await t.test(path,async()=>{
+      const d=await lostSession()
+      const {pending,port,intent,confirmation,link,state}=d
+      const fresh=d.open()
+      if(path==='復旧後の再確認')assert.equal((await fresh.recover(pending))?.state,'review')
+      if(path==='受付後の再確認')assert.equal((await port.status(pending.requestId))?.state,'review')
+      const prior=structuredClone([d.rows,d.records,d.x,intent,pending])
+      let cancelled=false
+      state.connected=local(d.x,(_,name,n)=>{if(name==='user' && n===2)cancelled=true})
+      state.readIssued=async()=>({count:1,rows:[{...link,status:cancelled?'cancelled':'accepted'}]})
+      if(path==='元案件')assert.deepEqual(await d.receipt(),{state:'held'})
+      if(path==='同端末')assert.equal(await fresh.recover(pending),null)
+      if(path==='受付番号')assert.equal(await port.status(pending.requestId),null)
+      if(path==='復旧後の再確認')assert.equal((await fresh.inspect()).state,'blocked')
+      if(path==='受付後の再確認')assert.equal((await port.inspect()).state,'blocked')
+      assert.equal(cancelled,true)
+      assert.equal((await port.accept(intent,confirmation)).state,'blocked')
+      assert.deepEqual([state.saves,state.issued,d.rows.length],[1,1,1])
+      assert.deepEqual([d.rows,d.records,d.x,intent,pending],prior)
+    })
 })
 
 test('別端末。元案件から同じ本人の確定した受付1件を照会。未送信の内容、旧注文、保存済み明細は不変',async()=>{

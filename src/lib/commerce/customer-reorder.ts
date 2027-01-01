@@ -22,7 +22,8 @@ type Originals=ReorderRecords & {
     carton_width_cm:number;carton_depth_cm:number;carton_height_cm:number;gross_weight_kg:number
   }}
 }
-type CustomerTransaction=Omit<HistoryTransaction,'workspace'|'agreement'|'deliveryEdition'> & {
+type CustomerTransaction=Omit<HistoryTransaction,'workspace'|'agreement'|'deliveryEdition'|'confirmDelivery'> & {
+  readonly isolatedDraftRecovery?:never
   source:'synthetic'
   records:Originals
 }
@@ -78,7 +79,7 @@ function match(tx:CustomerTransaction,visible:Delivery,sourceId:string){
   const {offeredUntil,agreementUntil}=signed
   const deliveryEdition=stableStamp([visible.edition,offeredUntil,agreementUntil])
   const txHistory:HistoryTransaction={
-    ...tx,deliveryEdition,workspace:async()=>visible.workspace,
+    ...tx,isolatedDraftRecovery:undefined,deliveryEdition,workspace:async()=>visible.workspace,
     agreement:async(scope,key)=>scope.role==='client' && sameBuyer(scope,owner) && key.clientId===ref.clientId &&
       key.dealId===sourceId && key.agreementId===line.agreement && key.seq===ref.seq?order:null,
     basis:async(scope,id)=>{
@@ -125,11 +126,18 @@ function assignedSession(client:()=>Database,sourceId:string,transact:CustomerRe
       const {txHistory,agreementUntil,offeredUntil}=linked
       const before=tx.factoryNow?.()
       requireMatch(before!==undefined && Number.isSafeInteger(before) && before<agreementUntil)
+      // A receipt must check the issuer again *after* the last customer read.
+      // Keep the normal check at transaction exit for all other operations.
+      let confirmed=false
+      txHistory.confirmDelivery=async()=>{
+        await visible.confirm(client)
+        confirmed=true
+      }
       // Do not map an unknown save outcome to a refusal. The issuer must
       // remain available for receipt lookup if the response is lost.
       const result=await run(txHistory)
       try{
-        await visible.confirm(client)
+        if(!confirmed)await visible.confirm(client)
         requireMatch(match(tx,visible,sourceId).originals===linked.originals)
         const now=tx.factoryNow?.()
         requireMatch(now!==undefined && Number.isSafeInteger(now) && now>=before && now<agreementUntil &&

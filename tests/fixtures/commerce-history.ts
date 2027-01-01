@@ -44,6 +44,7 @@ export function historyFixture(){
   }
   const counts={workspace:0,basis:0,agreement:0,agreedLine:0,supply:0}
   const sources={
+    isolatedDraftRecovery:true,
     workspace:async()=>{
       counts.workspace++
       return workspace(state.actorId,state.companyId,state.visible)
@@ -68,7 +69,7 @@ export function historyFixture(){
       assert.deepEqual([scope,key],[buyer,{sku:paperCup.sku,specRevision:paperCup.specRevision}])
       return structuredClone(state.supply)
     },
-  } satisfies Pick<HistoryTransaction,'workspace'|'basis'|'agreement'|'agreedLine'|'offer'>
+  } satisfies Pick<HistoryTransaction,'isolatedDraftRecovery'|'workspace'|'basis'|'agreement'|'agreedLine'|'offer'>
   return {sourceId:dealId,state,counts,sources}
 }
 
