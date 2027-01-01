@@ -21,7 +21,10 @@ type Assigned=Pick<SalesSource,'current'|'authorizationStamp'|'research'> & {
 export type DeskServices={
   resolve:(requestId:string,actor:string)=>Promise<Assigned|null>
   policy:PilotPolicy; planner:ExerciseModel<DraftInput>
-  reviewRequest?:(actor:string,dealId:string)=>Promise<string|null>
+  // The server resolves an ID on entry. Inside a receipt transaction it
+  // pins that assignment until commit and exposes a local revocation signal.
+  reviewRequest?:(actor:string,dealId:string,tx?:Assigned['ownerDb'])=>
+    Promise<string|null|Readonly<{requestId:string;revoked:AbortSignal}>>
   // The worker pins the existing claim and its server-side assignment.
   // A #11 lease alone does not designate a project or a reviewer.
   claimed?:Readonly<{lease:DraftLease;target:CrmTarget;reviewerId:string}>
@@ -166,6 +169,11 @@ export function createSalesDesk(services:DeskServices,identify:()=>Promise<Princ
     // completed job instead. Observe the same lookup without polling again.
     let running=false,attempt:number|undefined
     const source:SalesSource={...reader,archive,...salesClock(ownerDb),
+      reviewAssignment:caseUse&&role==='admin'?async tx=>{
+        const pin=await services.reviewRequest?.(actorId,dealId,tx)
+        if(!pin||typeof pin==='string'||pin.requestId!==requestId)throw new Unassigned()
+        return pin.revoked
+      }:undefined,
       async current(){
         if(!preparing)return task.current()
         // Resolve again at the flow's existing checks before/after generation.

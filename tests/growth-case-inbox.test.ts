@@ -7,7 +7,7 @@ import { createSalesDesk, type DeskServices } from '../src/lib/growth/desk'
 import type { DraftLease } from '../src/lib/growth/engine'
 import { accepted, id, mockPlanner, pilot, reviewer } from './fixtures/growth'
 import { archiveFor, currentRecord, setupArchive, type ExerciseDB } from './fixtures/growth-archive'
-import { prepareGrowthCrm } from './fixtures/growth-crm'
+import { prepareGrowthCrm, growthCrmCommands } from './fixtures/growth-crm'
 import { nextFollow, openCrmDraft } from './fixtures/growth-crm-save'
 import { paperCup, sales } from './fixtures/standard-cup'
 
@@ -82,7 +82,8 @@ test('営業案件 | 画面から受付番号を渡さず同じ原稿だけを�
       const source:CaseDrafts={
         policy:pilot,planner:{...mockPlanner,async generate(){generations++;throw Error('閲覧から新規発行は不可')}},
         ownerDb:async actor=>actor===sales.actorId?db:null,
-        reviewRequest:async actor=>actor===reviewer.actorId?request:null,
+        reviewRequest:async(actor,_deal,tx)=>actor!==reviewer.actorId?null:
+          tx?{requestId:request,revoked:new AbortController().signal}:request,
         resolve:async key=>key===request?task:null,
       }
       let calls=0
@@ -212,6 +213,73 @@ test('営業案件 | 画面から受付番号を渡さず同じ原稿だけを�
       assert.deepEqual(await receipt(),original)
       assert.equal(calls(),1)
     }))
+    await t.test('審査担当を照会する間に顧客が停止。旧本文を返さない',()=>variant(async()=>{
+      const {source}=await seed(trial,request)
+      const before=await receipt()
+      const writer=growthCrmCommands(trial,'test.actor')
+      let checks=0
+      const guarded=createCaseInbox({...source,async reviewRequest(actor,id,tx){
+        if(++checks===3)await writer.record(lead,1,{...evidence,stopped:true})
+        return source.reviewRequest!(actor,id,tx)
+      }},admin)
+      const result=await guarded.openReview(dealId)
+      assert.equal(checks,3)
+      assert.equal('text' in result,false)
+      assert.equal(result.state,'hold')
+      const final=await receipt()
+      assert.deepEqual(final.draft,before.draft)
+      assert.equal(final.held,true)
+      assert.equal(final.assessment,null)
+    }))
+    for(const point of ['read','write','missing','acknowledge'] as const)
+      await t.test('審査割当の取消 | '+point,()=>variant(async()=>{
+        let armed=false,assigned=true,observed=0,staged=false
+        const revoke=new AbortController()
+        const later=()=>{if(armed&&assigned){assigned=false;observed++;revoke.abort()}}
+        const owner:ExerciseDB={...trial,async transaction(run){
+          const value=await trial.transaction(tx=>run({...tx,async query<T>(sql:string,args?:unknown[]){
+            const result=await tx.query<T>(sql,args)
+            if(armed&&/update test_growth\.drafts set assessment=/.test(sql)){
+              staged=true
+              if(point==='write')later()
+            }
+            if(point==='read'&&sql==='lock table only bao_evidence.entries in share mode')later()
+            return result
+          }}))
+          if(staged&&point==='acknowledge')later()
+          return value
+        }}
+        const {source,review,text}=await seed(owner,request)
+        const mark=shown(await review.openReview(dealId),pending,text,lead.version)
+        const original=await receipt()
+        let locked=false
+        const guarded=createCaseInbox({...source,reviewRequest:async(actor,id,tx)=>{
+          if(tx){
+            const {rows}=await tx.query<{id:string}>(
+              "select request as id from test_growth.drafts where request=$1 for update",[request])
+            locked=rows.length===1&&rows[0].id===request
+            if(staged&&point==='missing'){later();throw Error('合成の割当元を確認できません')}
+            return assigned&&actor===reviewer.actorId&&id===dealId?{requestId:request,revoked:revoke.signal}:null
+          }
+          return assigned&&actor===reviewer.actorId&&id===dealId?request:null
+        }},admin)
+        armed=true
+        const result=point==='read'?await guarded.openReview(dealId):await guarded.review(dealId,mark,accepted)
+        assert.equal(observed,1)
+        assert.equal(locked,true)
+        assert.equal(staged,point!=='read')
+        assert.equal('text' in result,false)
+        assert.equal('draftVersion' in result,false)
+        assert.equal(result.state,'hold')
+        const after=await receipt()
+        if(point==='acknowledge'){
+          assert.ok(after.original&&typeof after.original==='object'&&'decision' in after.original)
+          assert.equal(after.original.decision,'recommend')
+          assert.deepEqual(after,{...original,assessment:after.original,original:after.original})
+        }else assert.deepEqual(after,original)
+        assert.deepEqual(await guarded.openReview(dealId),blocked('access'))
+        assert.deepEqual(await receipt(),after)
+      }))
     const prior=await variant(async()=>{
       const old=await seed(trial,id(988))
       const mark=shown(await old.review.openReview(dealId),pending,old.text,lead.version)

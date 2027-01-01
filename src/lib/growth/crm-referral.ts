@@ -4,19 +4,25 @@ import { stableRecord } from './archive'
 import { assignedProjectFrom, CrmReadError, type readCrmFields } from './crm'
 import { requireTool } from './engine'
 import { canonicalId } from './lead'
+import { ReferralAuthority, type Outcome } from './outcome'
+
+type Proof=Pick<Outcome,'referralReview'|'referralAuthority'>
+type Reader=Parameters<typeof readCrmFields>[0]
 
 type Row={
   marker:string; permission:string; source:Source; version:number; evidenceVersion:number
   latest:number; retired:boolean; selected:number|null; coverage:Term['coverage']|null
   lastAction:'candidate'|'cancel_candidate'|null; lastRevision:number|null
   check:LinkedDeal['referral_check']; agreed:boolean; missing:boolean; basis:boolean|null
+  attribution?:{leadId:string;clientId:string;contactId:string;agreementId:string;seq:number
+    wonOn:string;term:Term|null;latestHash:string|null}
 }
 
 // The enquiry queue can be in review because of a different project. Use
 // #9's decision for this case, including its same-day first-order check.
 // Cancelling a candidate clears term_revision. Only the last event on THIS
 // deal distinguishes cancellation from never having assigned a revision.
-const query=`
+const query=(compare:boolean)=>`
   select l.source,l.version,l.last_term as latest,l.retired,c.term_revision as selected,
          c.referral_check as "check",c.agreed,c.missing_evidence as missing,t.coverage,
          x.action as "lastAction",x.term_revision as "lastRevision",
@@ -25,6 +31,13 @@ const query=`
          (ev.data->>'revision')::integer as "evidenceVersion",
          jsonb_build_array(o.request_id,b.request_id,d.client_id,d.contact_id,x.request_id,
            ev.data#>>'{history,0,at}',a.id,a.seq,a.agreed_at)::text as marker
+         ${compare?`,jsonb_build_object(
+           'leadId',l.id,'clientId',d.client_id,'contactId',d.contact_id,
+           'agreementId',a.id,'seq',a.seq,'wonOn',(a.agreed_at at time zone 'Asia/Tokyo')::date,
+           'term',to_jsonb(t)-'lead_id'-'created_by',
+           'latestHash',(select encode(sha256(convert_to(to_jsonb(r)::text,'UTF8')),'hex')
+             from public.sales_referral_terms r where r.lead_id=l.id and r.revision=l.last_term)
+         ) as attribution`:''}
     ${assignedProjectFrom}
     join public.sales_lead_cases c on c.lead_id=l.id and c.deal_id=d.id
     cross join lateral public.phase1_lead_evidence(l.id,l.client_id,null,null) ev(data)
@@ -64,16 +77,16 @@ function reason(row:Row){
   return '案件の指定版と紹介先・配分の独立した審査記録を照合してください'
 }
 
-// A sales-only pointer. Even #9's verify (or no candidate) does not supply
-// the separate ReferralReview / ReferralAuthority required by outcome.ts.
-export async function readCrmReferral(db:Parameters<typeof readCrmFields>[0],actor:StaffScope,dealId:string){
+async function readSource(db:Reader,actor:StaffScope,dealId:string,proof?:Proof|null){
   requireTool('sales','read-lead')
   const {role,actorId}=actor
   if(typeof window!=='undefined'||role!=='sales'||![actorId,dealId].every(canonicalId))
     throw new CrmReadError('mismatch')
+  const authority=proof?.referralAuthority,review=proof?.referralReview
+  const sql=query(authority instanceof ReferralAuthority&&review?.kind==='allocated')
   async function read(){
     let result
-    try{result=await db.query<Row>(query,[dealId,actorId])}catch{throw new CrmReadError('unavailable')}
+    try{result=await db.query<Row>(sql,[dealId,actorId])}catch{throw new CrmReadError('unavailable')}
     const r=result.rows[0]
     if(result.rows.length!==1||!r?.marker)throw new CrmReadError('mismatch')
     if(r.permission!=='allowed'||!Number.isSafeInteger(r.evidenceVersion)||r.evidenceVersion<1)
@@ -91,12 +104,49 @@ export async function readCrmReferral(db:Parameters<typeof readCrmFields>[0],act
       throw new CrmReadError('mismatch')
     return r
   }
-  const first=await read(),current=await read()
-  if(stableRecord(first)!==stableRecord(current))throw new CrmReadError('mismatch')
+  function confirmed(){
+    if(!(authority instanceof ReferralAuthority)||!review)return false
+    try{return authority.confirms(review)&&authority===proof?.referralAuthority&&review===proof.referralReview}
+    catch{throw new CrmReadError('unavailable')}
+  }
+  const before=stableRecord(await read()),initial=confirmed()
+  const current=await read()
+  if(before!==stableRecord(current)||actor.role!==role||actor.actorId!==actorId)throw new CrmReadError('mismatch')
+  return {current,review:initial&&confirmed()?structuredClone(review):null}
+}
+
+// A sales-only pointer. Even #9's verify (or no candidate) does not supply
+// the separate ReferralReview / ReferralAuthority required by outcome.ts.
+export async function readCrmReferral(db:Reader,actor:StaffScope,dealId:string){
+  const {current}=await readSource(db,actor,dealId)
   return {
     status:'hold',source:current.source,leadVersion:current.version,evidenceVersion:current.evidenceVersion,
     selectedRevision:current.selected,latestRevision:current.latest||null,retiredForNew:current.retired,
     cancelledRevision:current.lastAction==='cancel_candidate'?current.lastRevision:null,
     coverage:current.coverage,check:current.check,reason:reason(current),
   } as const
+}
+
+// A server comparison, never an Outcome, a partner identity or a payment
+// decision. #9 binds a single provisional term, not an allocation split.
+export async function compareCrmReferral(db:Reader,actor:StaffScope,dealId:string,proof:Proof|null){
+  const {current:r,review}=await readSource(db,actor,dealId,proof)
+  const held=(comparison:'cancelled'|'unknown'|'different'|'matched')=>
+    ({status:'hold',terms:comparison,canContact:false,canOrder:false,canPay:false} as const)
+  if(r.lastAction==='cancel_candidate')return held('cancelled')
+  const a=r.attribution
+  if(!isPartner(r.source)||r.selected===null||r.missing||!r.agreed||!a?.term||!a.latestHash||
+     review?.kind!=='allocated'||!Array.isArray(review.entries)||review.entries.length!==1)return held('unknown')
+  const entry=review.entries[0]
+  if(!entry?.term||![review.evidenceId,entry.partnerId,entry.actorId,entry.contractId,entry.confirmationId,
+     a.leadId,a.clientId,a.contactId,a.agreementId].every(canonicalId)||
+     new Set([review.evidenceId,entry.contractId,entry.confirmationId]).size!==3||
+     ![entry.eligibleJpy,review.returnedNetJpy,review.freightNetJpy].every(n=>Number.isSafeInteger(n)&&n>=0)||
+     !Number.isSafeInteger(a.seq)||a.seq<1||typeof review.first!=='boolean')return held('unknown')
+  const {ref,lead}=review
+  const same=r.check==='verify'&&r.basis===true&&r.selected===a.term.revision&&
+    ref?.dealId===dealId&&ref.clientId===a.clientId&&ref.agreementId===a.agreementId&&ref.seq===a.seq&&
+    lead?.leadId===a.leadId&&lead.version===r.version&&lead.clientId===a.clientId&&lead.contactId===a.contactId&&
+    review.wonOn===a.wonOn&&(r.coverage!=='first'||review.first)&&stableRecord(entry.term)===stableRecord(a.term)
+  return held(same?'matched':'different')
 }

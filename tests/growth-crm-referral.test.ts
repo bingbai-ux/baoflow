@@ -2,9 +2,10 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { PGlite } from '@electric-sql/pglite'
 import { CrmReadError } from '../src/lib/growth/crm'
-import { readCrmReferral } from '../src/lib/growth/crm-referral'
+import { compareCrmReferral, readCrmReferral } from '../src/lib/growth/crm-referral'
+import { ReferralAuthority, type ReferralReview } from '../src/lib/growth/outcome'
 import type { Source } from '../src/lib/leads/lead'
-import { id, reviewer } from './fixtures/growth'
+import { facts, id, referralRecord, reviewer } from './fixtures/growth'
 import { prepareGrowthCrm } from './fixtures/growth-crm'
 import { nextFollow } from './fixtures/growth-crm-save'
 import { referralCase } from './fixtures/growth-crm-referral'
@@ -34,6 +35,122 @@ test('G03 | #9の案件だけで参照版と保留根拠を確認。紹介・代
       await db.exec('begin')
       try{await run(await scenario(source))}finally{await db.exec('rollback')}
     })
+    // Independent, synthetic review. Use the transaction's clock and the
+    // recorded identifiers, never copy the current CRM term into its proof.
+    async function reviewFor(c:Case){
+      const review=facts.referralReview
+      assert.ok(review?.kind==='allocated')
+      const entry=review.entries[0]
+      const clock=await crm.one<{created_at:string;wonOn:string}>(`select to_jsonb(now()) as created_at,
+        (now() at time zone 'Asia/Tokyo')::date::text as "wonOn"`)
+      const lead=c.currentLead()
+      const ref={clientId:lead.clientId,dealId:c.dealId,agreementId:id(998),seq:1}
+      const term={...entry.term,starts_on:'2020-01-01',ends_on:'2099-12-31',created_at:clock.created_at}
+      return {...review,lead,ref,wonOn:clock.wonOn,entries:[{...entry,term}]}
+    }
+    async function assigned(c:Case){
+      await c.terms()
+      await c.assign('1')
+      await c.agreement()
+      return reviewFor(c)
+    }
+    const held=(comparison:string)=>({status:'hold',terms:comparison,canContact:false,canOrder:false,canPay:false})
+
+    for(const origin of ['agency','referral'] as const)
+      await check(origin+' | 選択は1版、最新は2版。新規停止後も指定版だけを照合し支払も開示もしない',origin,async c=>{
+        const old=await assigned(c)
+        const compare=(review:ReferralReview)=>compareCrmReferral(db,sales,c.dealId,referralRecord(review))
+        assert.deepEqual(await compare(old),held('matched'))
+        await c.terms('including_repeats')
+        await c.save({action:'retire',note:'合成の新規候補を停止'})
+        assert.deepEqual(await compare(old),held('different'))
+        const review=await reviewFor(c)
+        const entry=review.entries[0]
+        const pointer=await c.read()
+        assert.deepEqual([pointer.selectedRevision,pointer.latestRevision,pointer.retiredForNew],[1,2,true])
+        assert.deepEqual(await compare(review),held('matched'))
+        for(const changed of [{revision:2},{rate_bps:600},{coverage:'including_repeats' as const},{partner:'別の紹介元'},
+          {exclusions:'対象外なし'},{cancelled_when:'取消不可'},{evidence:'別契約'},{created_at:'2020-01-01T00:00:00Z'}])
+          assert.deepEqual(await compare({...review,entries:[{...entry,term:{...entry.term,...changed}}]}),held('different'))
+        assert.deepEqual(await c.read(),pointer)
+      })
+    await check('合意・法人・案件・相談・窓口・日本日付・初回のどれかが違えば不一致','referral',async c=>{
+      const review=await assigned(c)
+      const {lead,ref}=review
+      for(const changed of [
+        ...[{clientId:id(901)},{dealId:id(902)},{agreementId:id(904)},{seq:2}].map(v=>({ref:{...ref,...v}})),
+        ...[{clientId:id(905)},{leadId:id(906)},{contactId:id(907)},{version:lead.version-1}].map(v=>({lead:{...lead,...v}})),
+        {wonOn:'2020-01-01'},{first:false},
+      ])assert.deepEqual(await compareCrmReferral(db,sales,c.dealId,referralRecord({...review,...changed})),held('different'))
+      const other=await c.sibling()
+      const fresh=referralRecord(await reviewFor(c))
+      assert.deepEqual(await compareCrmReferral(db,sales,other,fresh),held('unknown'))
+      await c.agreement(other)
+      assert.deepEqual(await compareCrmReferral(db,sales,c.dealId,fresh),held('different'))
+    })
+    await check('契約時点・独立原本・分配の特定が欠けると照合できない','agency',async c=>{
+      await c.terms()
+      await c.assign('1')
+      const review=await reviewFor(c)
+      const proof=referralRecord(review)
+      assert.deepEqual(await compareCrmReferral(db,sales,c.dealId,proof),held('unknown'))
+      await c.agreement()
+      for(const missing of [null,{referralReview:review},{referralAuthority:proof.referralAuthority},
+        referralRecord({...review,kind:'none'}),referralRecord({...review,entries:[]}),
+        referralRecord({...review,entries:[...review.entries,...review.entries]}),structuredClone(proof)])
+        assert.deepEqual(await compareCrmReferral(db,sales,c.dealId,missing),held('unknown'))
+      assert.deepEqual(await compareCrmReferral(db,sales,c.dealId,proof),held('matched'))
+      await c.cancel()
+      assert.deepEqual(await compareCrmReferral(db,sales,c.dealId,proof),held('cancelled'))
+      await c.assign('1')
+      assert.deepEqual(await compareCrmReferral(db,sales,c.dealId,proof),held('different'))
+    })
+    await check('審査・契約・配分確認に同じ証拠を二重使用できない','agency',async c=>{
+      const review=await assigned(c)
+      const entry=review.entries[0]
+      for(const changed of [{confirmationId:entry.contractId},{contractId:review.evidenceId},{confirmationId:review.evidenceId}]){
+        const proof=referralRecord({...review,entries:[{...entry,...changed}]})
+        assert.deepEqual(await compareCrmReferral(db,sales,c.dealId,proof),held('unknown'))
+      }
+    })
+    for(const permission of ['unknown','stop'] as const)
+      await check('営業担当外と許諾 '+permission+' は審査原本を照会しない','referral',async c=>{
+        const review=await assigned(c)
+        let count=0
+        const proof={referralReview:review,referralAuthority:new ReferralAuthority(review,()=>{count++;return review})}
+        for(const actor of [reviewer,{...sales,actorId:id(992)}])
+          await assert.rejects(compareCrmReferral(db,actor,c.dealId,proof),refused('mismatch'))
+        await c[permission]()
+        await assert.rejects(compareCrmReferral(db,sales,c.dealId,proof),refused('permission'))
+        assert.equal(count,0)
+      })
+    for(const change of ['審査撤回','取消','停止','同版の料率差替え','最新条件追加'] as const)
+      await check('照合中の'+change+'は一致としない','agency',async c=>{
+        const review=await assigned(c)
+        let approved:ReferralReview|null=review,reads=0
+        const proof={referralReview:review,referralAuthority:new ReferralAuthority(review,()=>approved)}
+        const reader:Parameters<typeof compareCrmReferral>[0]={async query<T>(sql:string,args:(string|number)[]){
+          const result=await db.query<T>(sql,args)
+          if(++reads===1){
+            if(change==='取消')await c.cancel()
+            if(change==='停止')await c.stop()
+            if(change==='最新条件追加')await c.terms('including_repeats')
+          }else if(change==='審査撤回')approved=null
+          else if(change==='同版の料率差替え'){
+            // Simulate a corrupted second response without altering the immutable CRM history.
+            const row=result.rows[0] as {attribution:{term:{rate_bps:number}}}
+            row.attribution.term.rate_bps=600
+          }
+          return result
+        }}
+        const comparison=compareCrmReferral(reader,sales,c.dealId,proof)
+        if(change==='審査撤回'){
+          assert.deepEqual(await comparison,held('unknown'))
+          approved=review
+          assert.deepEqual(await compareCrmReferral(db,sales,c.dealId,proof),held('unknown'))
+        }else await assert.rejects(comparison,refused(change==='停止'?'permission':'mismatch'))
+        assert.equal(reads,2)
+      })
 
     for(const source of ['web','unknown','referral','agency'] as const)
       await check('相談の流入元 '+source,source,async({read})=>{

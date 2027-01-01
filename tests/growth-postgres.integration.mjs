@@ -517,7 +517,8 @@ async function assignedDesk(left,crm,writer,sample){
     planner:model,policy:pilot,
     resolve:async(key,actor)=>key===request&&[sales.actorId,reviewer.actorId].includes(actor)?task:null,
     ownerDb:async actor=>actor===sales.actorId?left:null,
-    reviewRequest:async(actor,deal)=>actor===reviewer.actorId&&deal===dealId?request:null,
+    reviewRequest:async(actor,deal,tx)=>actor!==reviewer.actorId||deal!==dealId?null:
+      tx?{requestId:request,revoked:new AbortController().signal}:request,
   }
   const readers=new Set()
   const login=scope=>async()=>({actor:scope.actorId,db:{async rpc(name,args){
@@ -560,6 +561,25 @@ async function assignedDesk(left,crm,writer,sample){
   assert.deepEqual([...readers],[sales.actorId])
   readers.clear()
   const mark=version(await review.openReview(dealId),'review','reviewer')
+  // The assignment is supplied by the exercise. Read the staged decision
+  // on the same transaction, then revoke the assignment before it commits.
+  // This does not assume #11 contains a production reviewer registry.
+  step='CRM desk rejects a reassignment during the verdict write'
+  let staged=false
+  const revoked=createCaseInbox({...services,async reviewRequest(actor,deal,tx){
+    if(!tx)return services.reviewRequest(actor,deal)
+    const {rows}=await tx.query(
+      "select assessment->>'reviewerId' as actor from test_growth.drafts where request=$1 for update",[request])
+    assert.equal(rows.length,1)
+    if(rows[0].actor===null)return services.reviewRequest(actor,deal,tx)
+    staged=rows[0].actor===reviewer.actorId
+    return null
+  }},login(reviewer))
+  const rejected=await revoked.review(dealId,mark,accepted)
+  assert.equal(staged,true)
+  assert.equal(rejected.state,'hold')
+  assert.equal('text' in rejected,false)
+  assert.deepEqual(await receipt(left),initial)
   step='CRM desk saves the independent verdict'
   assert.deepEqual(await review.review(dealId,mark,accepted),saved)
   assert.deepEqual([...readers],[reviewer.actorId])
@@ -861,4 +881,4 @@ await isolated(salesWithdrawal)
 await isolated(stoppedBeforeAcknowledgement)
 console.log('PASS isolated growth: marketing 5 verified waits including a rejected stale cost write, sales 1 withdrawal wait. Each used 2 backends, 1 reviewed draft, 2/5 units. Marketing resumed with one review on the next JST day. Synthetic budget 600 to 0 to 600 held the pending decision, 0 gave no proposal, only revision 3 allowed 300 after reconnect. Licence expiry and sales stop each persisted one withdrawal. Sales stop after committed review and before acknowledgement preserved the verdict, blocked current use and replay. All three sandboxes removed.')
 await isolated(project=>crmWithdrawal(project,'desk'))
-console.log('PASS CRM desk: 2 backends, synthetic assignment and identity, authenticated CRM reads, one claim, one generation, 2 units. Independent review, internal handoff and text-free reopen verified. Sandbox removed.')
+console.log('PASS CRM desk: 2 backends, synthetic assignment and identity, authenticated CRM reads, one claim, one generation, 2 units. Revoked assignment rolled back. Independent review, internal handoff and text-free reopen verified. Sandbox removed.')

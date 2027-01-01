@@ -29,5 +29,5 @@ export async function referralCase(crm:CrmCommands,source:Source){
   }
   const stop=()=>crm.record({...lead,version},1,{...evidence,stopped:true})
   const unknown=()=>crm.record({...lead,version},1,{...evidence,consent:'unknown'})
-  return {dealId,save,terms,assign,cancel,sibling,stop,unknown}
+  return {dealId,save,terms,assign,cancel,sibling,stop,unknown,currentLead:()=>({...lead,version})}
 }

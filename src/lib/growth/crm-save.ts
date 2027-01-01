@@ -1,4 +1,4 @@
-import { inOrder, receiptInOrder, stableRecord, type Assessment, type Binding, type GrowthArchive, type Saved } from './archive'
+import { inOrder, receiptInOrder, stableRecord, type Assessment, type Binding, type CrmDecisions, type ReviewerCheck, type Saved } from './archive'
 import { CrmReadError, readCrmFields, type CrmTarget } from './crm'
 import { requireReview } from './review'
 import { databaseTime } from './clock'
@@ -130,7 +130,8 @@ function boundExpiry(binding:Binding):string{
 }
 
 type Checked=Awaited<ReturnType<typeof permitted>>
-export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:StaffScope):Pick<GrowthArchive,'read'|'assess'|'decide'>{
+export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:StaffScope,
+  assignment?:ReviewerCheck):CrmDecisions{
   const fixed=structuredClone(target)
   const {actorId,role}=actor
   async function guarded<T>(b:Binding,use:(tx:Transaction,row:Checked,until:string)=>Promise<T>,submitted?:Assessment):Promise<T>{
@@ -141,6 +142,11 @@ export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:
       const ms=Math.ceil(expires-performance.now())
       if(!Number.isSafeInteger(ms)||ms<1||ms>limit)throw new CrmReadError('unavailable')
       return ms
+    }
+    let revoked:AbortSignal|undefined
+    const requireAssigned=()=>{
+      if(assignment&&(!(revoked instanceof AbortSignal)||revoked.aborted))
+        throw Error('審査担当の割当を確認できません')
     }
     const outcome=await db.transaction(async connection=>{
       const {tx,aborted}=timedTransaction(connection,remaining)
@@ -169,6 +175,11 @@ export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:
         if(error instanceof CrmReadError || interrupted(error))return hold(error)
         throw error
       }
+      // Pin the assignment on this connection after the receipt read or
+      // staged verdict. Losing the reviewer rolls back this operation without
+      // marking the customer as withdrawn. No host lookup under the barrier.
+      if(assignment)revoked=await assignment(tx)
+      requireAssigned()
       try{
         // #9 can suppress another company through a shared phone/address.
         // No shared writer key exists. Acquire the table barrier last: no
@@ -181,6 +192,7 @@ export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:
         // read() returns this fresh projection, with the post-wait sample.
         checked.times.read=at
       }catch(error){return hold(error)}
+      requireAssigned()
       remaining()
       return {ok:true,value} as const
     })
@@ -189,6 +201,7 @@ export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:
     remaining()
     // Throwing inside the transaction would erase the hold on a retry.
     if(!outcome.ok)throw outcome.error
+    requireAssigned()
     return outcome.value
   }
   function save<T>(b:Binding,write:(tx:Transaction,row:Saved)=>Promise<T>,submitted?:Assessment):Promise<T>{
@@ -212,6 +225,10 @@ export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:
     },submitted)
   }
   return {
+    forReviewer(check){
+      if(role!=='admin'||typeof check!=='function')throw Error('審査担当を照合してください')
+      return crmDecisions(db,storage,fixed,{actorId,role},check)
+    },
     async read(b){
       b=structuredClone(b)
       if(!((role==='sales'&&actorId===b.job.owner_id)||(role==='admin'&&actorId===b.reviewerId)))

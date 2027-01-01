@@ -8,7 +8,7 @@ import { requireReview, type Review } from './review'
 import { companyBrief, type CompanyResearch } from './account'
 import type { CrmTarget } from './crm'
 import type { salesClock } from './clock'
-import { inOrder, receiptInOrder, stableRecord, validTime, type Assessment, type Binding, type Draft, type GrowthArchive, type Reservation, type Saved } from './archive'
+import { inOrder, receiptInOrder, stableRecord, validTime, type Assessment, type Binding, type Draft, type GrowthArchive, type ReviewerCheck, type Reservation, type Saved } from './archive'
 
 export type { DraftInput } from './editorial'
 export type { Review } from './review'
@@ -17,6 +17,7 @@ export type { Draft, Assessment } from './archive'
 type Snapshot = Readonly<{record:Opportunity; product:Product}>
 export type SalesSource = LeadReader & DraftReader & {
   readonly crmTarget?:CrmTarget
+  readonly reviewAssignment?:ReviewerCheck
   current:()=>Promise<Snapshot>
   // Optional for an existing CRM enquiry. Include these records and their
   // permissions in authorizationStamp whenever the source is present.
@@ -78,7 +79,8 @@ export class SalesFlow {
     if(!this.#archive)throw Error('下書きの保存先が指定されていません')
     if(!this.#crm)return this.#archive
     if(!this.#archive.forCrm)throw Error('営業の保存時に許諾を照合できません')
-    return this.#archive.forCrm(this.#crm,scope)
+    const decisions=this.#archive.forCrm(this.#crm,scope)
+    return this.source.reviewAssignment?decisions.forReviewer(this.source.reviewAssignment):decisions
   }
 
   async inspectCompany(event:LeadEvent,scope:StaffScope){

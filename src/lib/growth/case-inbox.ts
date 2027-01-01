@@ -48,7 +48,7 @@ export function createCaseInbox(drafts:CaseDrafts|null=null,identify:typeof staf
       if(reviewing){
         if(!assignment)return hold('unavailable')
         const request=await assignment(actor,dealId)
-        if(!request||!canonicalId(request))return hold('access')
+        if(typeof request!=='string'||!canonicalId(request))return hold('access')
         requestId=request
       }else{
         const db=await drafts.ownerDb(actor)
@@ -62,6 +62,7 @@ export function createCaseInbox(drafts:CaseDrafts|null=null,identify:typeof staf
       // again on every fresh login. The desk checks the owner-bound receipt.
       let first=true
       const desk=createSalesDesk({
+        reviewRequest:assignment,
         planner:drafts.planner,policy:drafts.policy,
         async resolve(request,caller){
           if(request!==requestId||caller!==actor)return null
