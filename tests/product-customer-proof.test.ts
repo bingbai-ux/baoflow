@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import test from 'node:test'
 import { openCustomerProofSelection, openCustomerPrintForm, preflightCustomerForm, readCustomerPrintValidity, readCustomerProof, type CustomerProofKey } from '../src/lib/product/customer-proof'
 import { quoteArtwork, revise } from '../src/lib/product/artwork'
 import { checkAdoptedMaster, reviewContent } from '../src/lib/product/catalog'
+import { bindCupCatalog } from '../src/lib/product/catalog-adoption'
 import { adoptedCup } from './fixtures/product-adoption'
 import { initialCupFixture,initialCupQuotationFixture } from './fixtures/product-initial'
 import { bindCustomerPrintQuote, openPrintUpload, type PrintQuoteGrant, type ResolvePrintUpload } from '../src/lib/product/print-upload'
@@ -1058,8 +1059,13 @@ test('初回見積の本人照会は発注を仮定せず発行元の校正版�
     publication.quoteId=id(410)
     const fixed=f.source.quotation!
     const inspect=(patch:Partial<InitialCupSource>={})=>readInitialCupProof(db,dealId,{...f.source,...patch},purchase)
+    const sales=()=>bindCupCatalog(fixed.sales,{...f.source.catalog,forQuote:fixed.forQuote})
+      .read({id:dealId,quote:purchase.quoteId})
+    const selected=await sales()
+    assert.equal(selected.state,'adopted')
     const current=await inspect()
     assert.ok(current)
+    assert.equal(current.decisionId,selected.decisionId)
     assert.deepEqual([current.decisionId,current.packingRevision,current.inspectionEdition],
       [f.decisionId,f.packingRevision,f.inspectionEdition])
     assert.doesNotMatch(JSON.stringify(current),/authority|factoryId|unitPrice|supply|invitation|sha256|quoteId/)
@@ -1076,8 +1082,26 @@ test('初回見積の本人照会は発注を仮定せず発行元の校正版�
       switching.quoteId=id(413)
       return f.source.selected(key)
     }},switching),null)
-    for(const links of [null,[],[f.link,f.link],[{...f.link,packingRevision:id(401)}]])
+    for(const links of [null,[],[f.link,f.link],[{...f.link,packingRevision:id(401)}],[{...f.link,reply:undefined}]])
       assert.equal(await inspect({quotation:{...fixed,forQuote:async()=>links}}),null)
+    for(const [row,change] of [[f.link.reply,{confirmationRevision:id(414)}],[f.link.reply,{salesId:id(415)}],
+      [f.link.reply,{invitationId:id(416)}],[f.link.reply,{confirmationId:id(417)}],
+      [f.deal,{sales_user_id:id(418)}],[f.deal,{client_id:id(419)}],[f.confirmation,{current:false}]] as const){
+      const saved={...row}
+      Object.assign(row,change)
+      assert.equal((await sales()).state,'held')
+      assert.equal(await inspect(),null)
+      Object.assign(row,saved)
+    }
+    // A fresh sales selection cannot silently replace the buyer's prior edition.
+    const retained=f.confirmation.revision
+    f.link.reply.confirmationRevision=f.confirmation.revision=randomUUID()
+    assert.equal((await sales()).state,'adopted')
+    assert.equal(await inspect(),null)
+    f.link.reply.confirmationRevision=f.confirmation.revision=retained
+    let linksRead=0
+    assert.equal(await inspect({quotation:{...fixed,forQuote:async key=>++linksRead===1?fixed.forQuote(key):null}}),null)
+    assert.equal(linksRead,2)
     for(const change of [{revision:2},{actorId:id(402)},{factoryId:id(403)},{originalId:id(404)},
       {status:'withdrawn' as const},{validUntil:f.validFrom}]){
       const record={...f.authority,...change}

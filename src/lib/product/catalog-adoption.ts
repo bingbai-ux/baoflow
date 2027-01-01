@@ -45,10 +45,18 @@ type Decision = Readonly<{
 type Entry<T> = Readonly<{ original:T; decision:Decision|null }>
 // The quote owner retains these references when the original answer is
 // selected. A PO or print lookup has its own independent confirmation.
+export type CupReplyPin=Readonly<{
+  salesId:string;invitationId:string;confirmationId:string;confirmationRevision:string
+}>
 type Link = Readonly<{
   key:CupLineKey; originalId:string; decisionId:string; packingRevision:string
-  reply?:Readonly<{salesId:string;invitationId:string;confirmationId:string;confirmationRevision:string}>
+  reply?:CupReplyPin
 }>
+export function matchesCupReply(pin:CupReplyPin|undefined,line:NonNullable<Awaited<ReturnType<typeof selectedCupLine>>>){
+  if(!('invitationId' in line)||!id(line.invitationId))return false
+  return same(pin,{salesId:line.actor,invitationId:line.invitationId,confirmationId:line.confirmationId,
+    confirmationRevision:line.revision} satisfies CupReplyPin)
+}
 interface CatalogDecisions<T extends CatalogBasis> {
   // Unique current decision and complete originals, never a cached last approval.
   read(id:string):Promise<Entry<T>|null>
@@ -318,15 +326,16 @@ export async function readAdoptedCup(store:Pick<PrintCatalog,'read'>,pin:PrintAd
   }}
 }
 
-// A customer must not use selectedCupLine's sales credentials. Resolve the
-// same quote key from the already scoped order and its agreed invoice line.
-export async function readPrintAdoption(store:PrintCatalog,key:CupLineKey,pin:PrintAdoption){
+// Existing orders have their own confirmation. Initial purchase instead
+// requires the independently retained reply on this very same quote link.
+export async function readPrintAdoption(store:PrintCatalog,key:CupLineKey,pin:PrintAdoption,reply?:CupReplyPin){
   if(typeof window!=='undefined'||!pin?.shapeRevision?.trim()||pin.decision?.action!=='adopt'||
      pin.decision.reason!==null||!id(pin.decision.originalId))return null
   const links=structuredClone(await store.forQuote({...key}))
   const link=links?.[0]
   if(!Array.isArray(links)||links.length!==1||!link||!same(link.key,key)||
-     link.originalId!==pin.decision.originalId||link.decisionId!==pin.decision.id)return null
+     link.originalId!==pin.decision.originalId||link.decisionId!==pin.decision.id||
+     (reply!==undefined&&!same(link.reply,reply)))return null
   const adopted=await readAdoptedCup(store,pin)
   if(!adopted||adopted.master.carton.factoryId!==key.factoryId||
      adopted.master.product.specRevision!==key.specRevision||
@@ -465,9 +474,7 @@ export function bindCupCatalog(db:SupabaseClient, store?:CupCatalogStore|null) {
       if('quote' in key){
         // The immutable RFQ answer is identified by the invitation and
         // the selected quote/price edition. Never disclose cost or terms.
-        if(!('invitationId' in line)||!('supply' in line)||!same(link.reply,{
-          salesId:line.actor,invitationId:line.invitationId,confirmationId:line.confirmationId,
-          confirmationRevision:line.revision}))return held('decision')
+        if(!('supply' in line)||!matchesCupReply(link.reply,line))return held('decision')
         const terms=readSupply(line.supply)
         if(!terms||!namedPlace(terms.named_place)||line.key.quantity<line.minimumUnits)return held('selection')
       }

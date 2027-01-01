@@ -83,9 +83,11 @@ export async function initialCupQuotationFixture(input:Selection,publication:Rea
     validFrom:'2026-01-01T00:00:00Z',validUntil:'2099-12-31T00:00:00Z'}
   const invitationId=randomUUID(),confirmationId=randomUUID(),confirmationRevision=randomUUID()
   const supply={incoterm:'FCA' as const,named_place:'合成出荷口',valid_until:'2099-12-31'}
-  const pin=structuredClone({key,salesId:sales.actorId,confirmationId,confirmationRevision,invitationId,
-    authority,unitPriceUsd:line.unit_price_usd,supply})
-  const link=structuredClone({key,decisionId:decision.id,originalId:decision.originalId,packingRevision:base.packingRevision})
+  // Separate copies retained at selection, before the live sales answer exists.
+  const chosen={salesId:sales.actorId,confirmationId,confirmationRevision,invitationId}
+  const pin=structuredClone({key,...chosen,authority,unitPriceUsd:line.unit_price_usd,supply})
+  const link=structuredClone({key,reply:chosen,decisionId:decision.id,originalId:decision.originalId,
+    packingRevision:base.packingRevision})
   const appointment=new AbortController()
   const user={id:sales.actorId,role:'sales'},quantities=[line.quantity]
   const deal={id:dealId,sales_user_id:String(user.id),client_id:companyId,archived_at:null}

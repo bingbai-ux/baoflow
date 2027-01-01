@@ -7,7 +7,7 @@ import {positiveAmount,validQuantity} from '../process/offer-format'
 import {readSupply,type SupplyTerms} from '../process/supply-terms'
 import {quoteArtwork} from './artwork'
 import {checkAdoptedMaster,productTimestamp as stamp} from './catalog'
-import {matchesCupCarton,readAdoptedCup,readPrintAdoption,type PrintCatalog} from './catalog-adoption'
+import {matchesCupCarton,matchesCupReply,readAdoptedCup,readPrintAdoption,type CupReplyPin,type PrintCatalog} from './catalog-adoption'
 import {selectedCupReply,type CupLineKey} from './catalog-selection'
 import {namedPlace} from './factory-reply'
 import {specifiedCupPrint} from './material-reuse'
@@ -24,9 +24,8 @@ type Authority=Readonly<{
   status:'approved'|'withdrawn'|'pending';validFrom:string;validUntil:string
 }>
 // Retained at inspection, never filled in from today's supplier quote.
-type Quotation=Readonly<{
-  key:CupLineKey;salesId:string;confirmationId:string;confirmationRevision:string;invitationId:string
-  unitPriceUsd:number;supply:SupplyTerms;authority:Authority
+type Quotation=CupReplyPin & Readonly<{
+  key:CupLineKey;unitPriceUsd:number;supply:SupplyTerms;authority:Authority
 }>
 type Issued=Selection & Readonly<{
   issuerId:string;inspectionEdition:string;scope:'packaging-print';state:'approved'
@@ -70,10 +69,10 @@ async function target(db:SupabaseClient,dealId:string):Promise<Selection|null>{
 async function quotedCup(source:InitialCupSource,selection:Selection,issued:Issued,purchase?:PurchaseSelection){
   const provider=source.quotation,pin=issued.quotation
   if(!provider||!pin||!purchase)return null
-  const {authority,key,unitPriceUsd}=pin,{adoption}=issued.use
+  const {authority,key,unitPriceUsd,supply:terms,...retained}=pin,{adoption}=issued.use
   const {factoryId,quoteId,priceRevision,quantity}=key
   if(!same(purchase,{factoryId,quoteId,priceRevision,quantity}))return null
-  const supply=readSupply(pin.supply)
+  const supply=readSupply(terms)
   if(key.dealId!==selection.dealId||key.companyId!==selection.buyer.clientId||
     !positiveAmount(unitPriceUsd)||!supply||!namedPlace(supply.named_place)||
     !id(authority.id)||!validQuantity(authority.revision)||authority.scope!=='cup-catalog-adoption'||
@@ -82,8 +81,7 @@ async function quotedCup(source:InitialCupSource,selection:Selection,issued:Issu
     !(stamp(authority.validFrom)<=stamp(issued.issuedAt)))return null
   const reply=()=>selectedCupReply(provider.sales,{id:key.dealId,quote:key.quoteId},unitPriceUsd)
   const first=await reply()
-  if(!first||!same(first.key,key)||first.actor!==pin.salesId||first.invitationId!==pin.invitationId||
-    first.confirmationId!==pin.confirmationId||first.revision!==pin.confirmationRevision||
+  if(!first||!same(first.key,key)||!matchesCupReply(retained,first)||
     !same(first.supply,supply)||key.quantity<first.minimumUnits)return null
   const duty=async()=>{
     const rows=await provider.authority(structuredClone(selection))
@@ -92,7 +90,7 @@ async function quotedCup(source:InitialCupSource,selection:Selection,issued:Issu
   }
   const signal=await duty()
   if(!(signal instanceof AbortSignal)||signal.aborted)return null
-  const adopted=await readPrintAdoption({read:id=>source.catalog.read(id),forQuote:k=>provider.forQuote(k)},key,adoption)
+  const adopted=await readPrintAdoption({read:id=>source.catalog.read(id),forQuote:k=>provider.forQuote(k)},key,adoption,retained)
   if(!adopted||!same(first.diagram,adopted.master.diagram)||
     !same(first.specification,adopted.master.product.specification)||
     !matchesCupCarton(first,adopted.master.carton.packing,adopted.master.minimumUnits))return null
