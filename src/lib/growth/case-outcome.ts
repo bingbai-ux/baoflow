@@ -8,7 +8,7 @@ import { validDue } from '../portal/document-review'
 import type { InvoiceLine } from '../process/invoice-format'
 import { isQuantityUnit } from '../process/package-spec'
 import { stableRecord } from './archive'
-import { connectConfirmedReorder, openChannelHistory, readChannelSeries } from './channel'
+import { connectConfirmedReorder, openChannelHistory, readChannelSeries, readRepeatPurchase } from './channel'
 import { readCrmFields, type CrmTarget } from './crm'
 import { assignedCrmTarget } from './crm-account'
 import { requireTool } from './engine'
@@ -328,7 +328,8 @@ function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conv
         requireActive(invalidated,withdrawn)
         verifyIssue=await confirmIssuedCosts(issued,director,{ref:report.ref,period,
           invoiceRevision:report.invoiceRevision,statementRevision:revision},{...costIssue,ownerId:report.ownerId},
-          bill.lines.map(({quote_id,price_revision},i)=>({quote_id,price_revision,costJpy:report.lines[i].costJpy})))
+          bill.lines.map(({quote_id,price_revision},i)=>({quote_id,price_revision,costJpy:report.lines[i].costJpy})),
+          route.orders[index].channel==='self'?()=>readRepeatPurchase(db,owner,selected):undefined)
       }
       const verifyOwner=await sales.recheck?.()
       const latest=recheckPair?await load():null

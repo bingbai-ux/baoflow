@@ -1,5 +1,6 @@
 import { sameProduct, type ProductKey } from '../contracts/catalog'
 import type { ApprovedOrder, OrderRef } from '../contracts/operations'
+import type { CostOrder } from '../contracts/order-cost'
 import type { ClientScope, LeadRef, PartnerScope, StaffScope } from '../contracts/work'
 import { channels, sources, type Channel, type Source } from '../leads/lead'
 import type { InvoiceLine } from '../process/invoice-format'
@@ -143,7 +144,16 @@ const signedLine=`,exists(select 1 from public.order_agreements a
       and a.snapshot->>'revision'=$9 and jsonb_array_length(a.snapshot->'lines')=1
       and (a.snapshot->'lines'->0) @> $10::jsonb) as confirmed`
 
-async function inspect(db:Reader,actor:StaffScope,{target,purchase}:ChannelCase){
+// A buyer-confirmed repeat has a single signed line. Only the server's
+// accounting reconciliation requests the matching PO, never the sales view.
+// Do not filter out a cancelled or second order before checking cardinality.
+type PurchaseLink={orderId:string;quoteId:string;revision:string;status:string;quantity:number
+  units:string;spec:string;frozen:number}
+const purchaseFields=`,po.id as "orderId",po.source_quote_id as "quoteId",po.status,po.quantity,
+  po.snapshot->>'agreement_revision' as revision,po.snapshot->>'spec_revision' as spec,
+  po.snapshot->>'quantity_unit' as units,po.snapshot->'quantity' as frozen`
+
+async function inspect(db:Reader,actor:StaffScope,{target,purchase}:ChannelCase,checkOrder=false){
   const {lead,dealId}=target
   const {source,observation}=await readCrmFields(db,actor,target)
   const proof=purchase&&issued.get(purchase)
@@ -155,12 +165,29 @@ async function inspect(db:Reader,actor:StaffScope,{target,purchase}:ChannelCase)
     args.push(ref.agreementId,ref.seq,invoiceRevision,
       JSON.stringify({quote_id,price_revision,quantity,quantity_unit,unit_jpy,net_jpy}))
   }
-  const {rows}=await db.query<Route>(`select l.source,ld.channel${proof?signedLine:''} ${assignedProjectFrom}
+  if(checkOrder&&!proof)throw mismatch()
+  const {rows}=await db.query<Route & Partial<PurchaseLink>>(`select l.source,ld.channel${proof?signedLine:''}
+    ${checkOrder?purchaseFields:''} ${assignedProjectFrom}
+    ${checkOrder?'join public.factory_purchase_orders po on po.deal_id=d.id':''}
     where l.id=$3 and l.version=$4 and d.client_id=$5 and d.contact_id=$6 limit 2`,args)
   if(proof&&(proof.live.aborted||rows[0]?.confirmed!==true))throw mismatch()
   if(rows.length!==1||!Object.hasOwn(sources,rows[0].source)||!Object.hasOwn(channels,rows[0].channel))
     throw mismatch()
   return {...rows[0],fields:source,result:observation.result}
+}
+
+// Query as the assigned salesperson only. No accounting IDs or amounts
+// are passed to that connection. Return a private identity for comparison.
+export async function readRepeatPurchase(db:Reader,actor:StaffScope,row:ChannelCase):Promise<CostOrder>{
+  const proof=row.purchase&&issued.get(row.purchase)
+  if(typeof window!=='undefined'||actor.role!=='sales'||!proof||!proof.order.from||proof.live.aborted)throw mismatch()
+  const {line,ref,invoiceRevision}=proof.order
+  const po=await inspect(db,actor,row,true)
+  if(!line.price_revision||proof.live.aborted||po.channel!=='self'||po.fields.agreementId!==ref.agreementId||po.fields.seq!==ref.seq||
+    !po.orderId||!canonicalId(po.orderId)||po.status!=='ordered'||po.quoteId!==line.quote_id||
+    po.revision!==invoiceRevision||po.quantity!==line.quantity||po.frozen!==line.quantity||
+    po.spec!==line.spec_revision||po.units!==line.quantity_unit)throw mismatch()
+  return {orderId:po.orderId,quoteId:po.quoteId,priceRevision:line.price_revision}
 }
 
 function confirmedLine({purchase,outcome}:ChannelCase,recorded:boolean){

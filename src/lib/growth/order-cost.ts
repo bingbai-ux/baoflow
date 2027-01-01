@@ -35,7 +35,8 @@ function scoped(result:OrderCostResult,director:StaffScope,target:Selection){
 // Compare them with the independently verified #9 lines, never send guessed
 // order IDs to accounting or expose the returned orders to sales.
 export async function confirmIssuedCosts(read:ReadIssuedOrderCosts,actor:StaffScope,selected:Selection,
-  issue:Issue,lines:readonly {quote_id:string;price_revision:string;costJpy:number|null}[]){
+  issue:Issue,lines:readonly {quote_id:string;price_revision:string;costJpy:number|null}[],
+  readRepeat?: ()=>Promise<CostOrder>){
   check(typeof window==='undefined'&&actor.role==='admin'&&canonicalId(actor.actorId)&&canonicalId(issue.companyId)&&
     typeof issue.evidenceId==='string'&&issue.evidenceId.trim()&&issue.evidenceId.trim()===issue.evidenceId&&
     Number.isSafeInteger(issue.revision)&&issue.revision>0)
@@ -56,6 +57,13 @@ export async function confirmIssuedCosts(read:ReadIssuedOrderCosts,actor:StaffSc
     orders.add(item.orderId)
   }
   check(!quotes.size)
+  // One buyer-confirmed repeat must also match the independently assigned
+  // seller's PO. Never use the issuer's own order number as a lookup key.
+  if(readRepeat){
+    const current=await readRepeat()
+    const {orderId,quoteId,priceRevision}=result.lines[0]
+    check(result.lines.length===1&&same(current,{orderId,quoteId,priceRevision}))
+  }
   return ()=>{
     requireActive(invalidated)
     check(result.invalidated===invalidated&&stamp===stableRecord(result))
