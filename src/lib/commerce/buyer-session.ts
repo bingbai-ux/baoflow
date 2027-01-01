@@ -6,7 +6,8 @@ import { sameBuyer, stableStamp } from './checkout'
 import { bindOwnerCheckout, checkoutBuyerSql } from './checkout-originals'
 import { createCheckoutPublications, type InitialCheckoutSources } from './checkout-publications'
 import type { CheckoutSession } from './customer-checkout'
-import { requestNumber } from './draft'
+import { isRecord, requestNumber } from './draft'
+import { initialConfirmationSql } from './checkout-issuer'
 import { portalConfirmationSql } from './portal-issuer'
 import { createOwnerPortalAction, createPortalOwnerSource, portalBuyerSql, portalOrderSql,
   type PortalPublications } from './portal-originals'
@@ -74,13 +75,30 @@ export function createBuyerTransactions(db:CheckoutSession,connection:BuyerConne
       const first=await identity()
       bound=buyer
       let origin:string|undefined,initial=false,inFlight=false,failed=false
-      let changed:{params:unknown[];snapshot:string}|undefined
+      let slot:string|undefined
+      let changed:{text:string;params:unknown[];snapshot:string}|undefined
       const sql:Sql={async query<T>(text:string,values?:unknown[]){
         try{
           check(owns(sql)&&!failed&&!inFlight&&Array.isArray(values))
           inFlight=true
           const params=structuredClone(values)
           const [id,target,action,edition]=params
+          if(text===initialConfirmationSql){
+            check(initial&&origin&&params.length===4&&isRecord(id,['issuerId','inspectionEdition','actorId','clientId','dealId'])&&
+              id.actorId===buyer.actorId&&id.clientId===buyer.clientId&&id.dealId===origin)
+            const identity=stableStamp([id])
+            const [,,expected,next]=params
+            const read=target==='read',lookup=target==='receipt'
+            check((!slot||slot===identity)&&(
+              read&&expected===null&&next===null||lookup&&!slot&&!!expected&&next===null||
+              !changed&&slot===identity&&!!next&&(target==='save'&&expected===null||target==='cancel'&&!!expected)))
+            const result=await connection.query<T>(text,params)
+            check(owns(sql))
+            if(read)slot=identity
+            else if(!lookup)changed={text,params:[id,'read',null,null],snapshot:stableStamp(result.rows)}
+            inFlight=false
+            return result
+          }
           check(requestNumber(id)&&(!origin||id===origin))
           if(text===portalConfirmationSql){
             check(!initial&&origin===id&&params.length===6&&requestNumber(target)&&target!==id&&
@@ -96,7 +114,7 @@ export function createBuyerTransactions(db:CheckoutSession,connection:BuyerConne
           const reply=await connection.query<T>(text,params)
           check(owns(sql))
           if(text===portalConfirmationSql&&action!=='read'){
-            changed={params:[id,target,'read',edition,null,null],snapshot:stableStamp(reply.rows)}
+            changed={text,params:[id,target,'read',edition,null,null],snapshot:stableStamp(reply.rows)}
           }
           inFlight=false
           return reply
@@ -107,10 +125,10 @@ export function createBuyerTransactions(db:CheckoutSession,connection:BuyerConne
       current=undefined
       check(!failed&&!inFlight&&origin)
       await login()
-      // Read back the same #9 inspection and both halves, including any
-      // cancellation. The first-purchase issuer pins its own exact slot.
+      // Read the stored pair again under the same #9 lock, including a
+      // cancellation. Initial and delivered editions have separate keys.
       if(changed){
-        const {rows}=await connection.query(portalConfirmationSql,changed.params)
+        const {rows}=await connection.query(changed.text,changed.params)
         check(stableStamp(rows)===changed.snapshot)
       }
       check(first===await identity())
