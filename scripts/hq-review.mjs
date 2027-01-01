@@ -14,10 +14,10 @@ const phase1='d3c60a9815b451a95325f0e14e1181233a575f2b'
 // New, explicitly assigned slices of #9 and #11. Keep the inherited base
 // and performance snapshots intact and admit only these reviewed additions.
 const owners=[
-  [phase1,'fa6b6ab30b66615f07a9b4a8aa535b99ff7dcb9c',{
-    'scripts/phase1/purchase-confirmation.sql':'d1fa8fc0f6c69d49d0d4136dcb07cba3932315c0',
+  [phase1,'15923bf83bdb673b92ecf5d50daad55acc2915ce',{
+    'scripts/phase1/purchase-confirmation.sql':'4a8f8b5df37dd0795c550add69d0bc85b15067e5',
     'scripts/phase1/sales-scope.sql':'ac7360d5390c036f7fd1fab292faaed56585a69c',
-    'tests/phase1-purchase-confirmation.test.mjs':'692fc9e674da771977ab523f7dc1ee56105a296d',
+    'tests/phase1-purchase-confirmation.test.mjs':'7df04c29971c4d4469297a99650a5dac023fc9ed',
   }],
   [perf,'9174901cf0ef6c0e7be2694723e61b00de1f850a',{
     'scripts/perf/jobs/draft.sql':'2e125b0a757297ecbc69f8c630b555c0174d65d5',

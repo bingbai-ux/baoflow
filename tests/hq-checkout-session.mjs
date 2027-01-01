@@ -91,15 +91,86 @@ async function install(){
   const file=join(process.cwd(),'scripts/phase1/purchase-confirmation.sql')
   requireFact(file===realpathSync(file),'isolated extension')
   const sql=readFileSync(file,'utf8')
-  requireFact(createHash('sha256').update(sql).digest('hex')==='ec7ba0f9211a9ee35c45d18454c3cd842af0cf3e62fa105cf80fc9cf35338472','reviewed #9 procedure')
+  requireFact(createHash('sha256').update(sql).digest('hex')==='fd40ff3aeeab6b08946a0b497a445845e18594ea66979532f17c8c2277e4e189','reviewed #9 procedure')
   requireFact(await inSession(db=>db.query("begin;\n"+sql+"\ncommit; select true",'private candidate'))===true,'installation')
 }
 
-async function serve(path,assignment,owner,observe){
+// A withdrawal is a private, attributed record against one positive
+// inspection. It never changes the shipment or the inspected quantity.
+async function inspector(db,a,orderId){
+  const selected=await db.query(`select to_jsonb(i.id)
+    from public.fulfillment_inspections i join public.shipment_plans p on p.id=i.plan_id
+    join public.shipment_customer_receipts r on r.plan_id=i.plan_id and r.id=i.id
+    where p.deal_id=${uuid(a.sourceId)} and p.order_id=${uuid(orderId)}
+      and p.client_id=${uuid(a.clientId)} and i.created_by=auth.uid() and r.created_by=i.created_by
+      and i.accepted=r.quantity and i.accepted>0
+    order by i.id limit 1`,'signed inspection')
+  uuid(selected)
+  return selected
+}
+function withdraw(a,edition,inspection,request){
+  requireFact(/^[a-f0-9]{64}$/.test(edition),'bound inspection edition')
+  return `select bao_spec.withdraw_purchase_inspection(${uuid(a.sourceId)},${uuid(a.dealId)},
+    '${edition}',${uuid(inspection)},${uuid(request)})`
+}
+async function checkFirst(db,a,orderId,body){
+  // Exercise the opposite ordering with the exact same checked payload
+  // before committing a purchase. Only this rehearsal is rolled back.
+  const id=await inspector(db,a,orderId)
+  const key=randomUUID()
+  const blocked=pairSql(a,body).replace(/^select /,'perform ')
+  requireFact(blocked.startsWith('perform bao_spec.purchase_confirmation('),'checked save')
+  requireFact(await db.query('savepoint first_withdrawal;'+withdraw(a,body[3],id,key),'withdraw first'),
+    'prior withdrawal accepted')
+  const result=await db.query(`do $test$
+    begin
+      begin
+        ${blocked};
+        raise exception 'UNEXPECTED_SAVE';
+      exception when raise_exception then
+        if sqlerrm<>'PURCHASE_CONFIRMATION_HELD' then raise; end if;
+      end;
+    end $test$;
+    select jsonb_build_array(
+      count(*) filter(where action='withdraw_purchase_inspection' and id=${uuid(key)}
+        and payload->>'inspectionId'=${uuid(id)}::text and result->>'issuedRequestId' is null),
+      count(*) filter(where action='purchase_confirmation'))
+      from bao_spec.commands where deal_id=${uuid(a.sourceId)}`,'withdrawal held save')
+  requireFact(same(result,[1,0]),'no receipt after withdrawal')
+  requireFact(await db.query('rollback to first_withdrawal; release first_withdrawal;select true',
+    'restore opposite order'),'rewind only rehearsal')
+}
+async function withdrawIssued(a,before,receipt){
+  const key=randomUUID()
+  const id=await inSession(async db=>{
+    requireFact(await db.query(start(a),'inspector login')===true,'current inspection actor')
+    const inspection=await inspector(db,a,before.orderId)
+    requireFact(await db.query(withdraw(a,before.edition,inspection,key),'withdraw issued'),
+      'withdraw affected receipt')
+    requireFact(await db.query('commit;select true','record withdrawal'),'committed withdrawal')
+    return inspection
+  })
+  await inSession(async db=>{
+    requireFact(await db.query(start(a),'reopen after withdrawal')===true,'verify inspector')
+    const matches=await db.query(`select jsonb_build_array(
+      count(*) filter(where action='withdraw_purchase_inspection' and id=${uuid(key)}
+        and payload->>'inspectionId'=${uuid(id)}::text and result->>'issuedRequestId'=${uuid(receipt)}::text),
+      count(*) filter(where action='purchase_confirmation' and id=${uuid(receipt)}
+        and result->>'reason'='inspection' and result->>'withdrawalId'=${uuid(key)}::text
+        and result->>'inspectionId'=${uuid(id)}::text and result#>>'{issued,status}'='cancelled'),
+      count(*))
+      from bao_spec.commands where actor=auth.uid() and deal_id=${uuid(a.sourceId)}
+        and action in ('withdraw_purchase_inspection','purchase_confirmation')`,'withdrawal and original')
+    requireFact(same(matches,[1,1,2]),'one receipt and one withdrawal')
+    await db.query('commit;select true','finish ledger read')
+  })
+}
+
+async function serve(path,assignment,owner,observe,orderId,recovery){
   const {sourceId,dealId}=assignment
   const errors=[]
   const sockets=new Set()
-  let accepted=0,aborted=0
+  let accepted=0,aborted=0,lost=0
   const listener=createServer(socket=>{
     socket.on('error',()=>socket.destroy())
     socket.setTimeout(15000,()=>socket.destroy())
@@ -122,6 +193,9 @@ async function serve(path,assignment,owner,observe){
         if(method==='commit'){
           requireFact(read&&await db.query('commit;select true','receipt commit')===true,'committed')
           if(wrote)accepted++
+          // Simulate a lost acknowledgement only after the private transaction
+          // has committed. A fresh browser must never submit the same line.
+          if(wrote&&recovery&&accepted===1){lost++;socket.end();return}
           send(true)
           return
         }
@@ -132,6 +206,10 @@ async function serve(path,assignment,owner,observe){
         requireFact(method==='pair','no arbitrary operation')
         const [source,target,action]=body
         requireFact(source===sourceId&&target===dealId&&(read||action==='read'),'inspection before save')
+        if(recovery&&action==='save'){
+          requireFact(accepted===0&&!wrote,'no replay after a lost receipt')
+          await checkFirst(db,assignment,orderId,body)
+        }
         const pair=await db.query(pairSql(assignment,body),'pair '+action)
         if(action!=='read'){
           requireFact(!wrote,'one transition')
@@ -155,7 +233,7 @@ async function serve(path,assignment,owner,observe){
   await once(listener,'listening')
   chmodSync(path,0o600)
   return {
-    audit:()=>({accepted,aborted,errors:errors.length}),
+    audit:()=>({accepted,aborted,lost,errors:errors.length}),
     async close(){
       for(const s of sockets)s.destroy()
       await new Promise(resolve=>listener.close(resolve))
@@ -217,7 +295,8 @@ export async function verifyCustomerIssuer(ctx,buyer,session,first,after,origina
     return {assignment,records:{deal:d,agreement:a,offer:o,quote:q,variant:v,purchase:f},
       basis,shop,signed,stamp:seen.stamp,inspectionEdition:locked.edition}
   }
-  const service=await serve(path,assignment,buyer,supply)
+  const recovery=ctx.purchaseRecovery===true
+  const service=await serve(path,assignment,buyer,supply,orderId,recovery)
   after(()=>service.close())
   const open=db=>bindPortalReorder(db,dealId,buyer.actorId,checkoutFixture)
   const prepared=await open(session).prepare()
@@ -232,12 +311,14 @@ export async function verifyCustomerIssuer(ctx,buyer,session,first,after,origina
   client=await loginAgain()
   const second=await ctx.showPortal(client,'lookup')
   requireFact(receipt===second&&same(confirmed,await recorded()),'same result from another browser')
-  requireFact((await open(client).cancel(receipt)).state==='cancelled','cancel original')
+  if(recovery)await withdrawIssued(assignment,confirmed,receipt)
+  else requireFact((await open(client).cancel(receipt)).state==='cancelled','cancel original')
   const cancelled=await recorded()
   requireFact(same(cancelled,{...confirmed,issued:{...confirmed.issued,status:'cancelled'}})&&
     (await open(client).receipt()).state==='held'&&(await open(client).prepare()).state==='held'&&
     same(first,await originals(ctx)),'no reissue or order change')
-  requireFact(same(service.audit(),{accepted:2,aborted:0,errors:0}),'one save and one cancellation only')
+  requireFact(same(service.audit(),{accepted:recovery?1:2,aborted:0,lost:recovery?1:0,errors:0}),'no extra issuance')
   requireFact(!(await client.auth.signOut({scope:'local'})).error,'second sign out')
+  if(recovery)console.log('PASS HQ withdrawal / prior cancellation held with zero receipts inside rolled back savepoint. Issued first: lost reply, fresh lookup, exactly one confirmed record then one committed withdrawal. Inspection unchanged.')
   console.log('PASS HQ assigned purchase / same PostgreSQL as inspections, 100 units 2787 JPY, confirmed once, fresh browser receipt, cancellation preserved original. Synthetic offer and entitlement only.')
 }

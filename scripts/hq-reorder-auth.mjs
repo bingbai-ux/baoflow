@@ -10,7 +10,8 @@ import {join} from 'node:path'
 const root=realpathSync(process.cwd())
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8'}).trim()
 const base='tests/local/phase1-paper-cup.spec.ts',file='tests/local/hq-reorder-auth.spec.ts'
-const approved=process.argv.length===3 && process.argv[2]==='--purchase'
+const purchaseRecovery=process.argv.length===3 && process.argv[2]==='--purchase-recovery'
+const approved=purchaseRecovery||process.argv.length===3 && process.argv[2]==='--purchase'
 const screens=[
   ['src/components/portal/client-portal.tsx',approved?'5911a5bde1e940578e477516a8c27e4de420c944':'32b0be1ab26a49c6c8f6e8fc23dc894484afe1f8'],
   ['src/app/(main)/deals/[id]/page.tsx','239211d86c88036ef43351a4efc5034706a2d895'],
@@ -213,6 +214,14 @@ replaceOnce("  await image('cup-received')",`  await image('cup-received')
           await review.screenshot({path:${JSON.stringify(join(root,'history-confirm.png'))}})
           probe='save'
           await key('確認を完了').click()
+          if(${purchaseRecovery}){
+            probe='lost response / read only'
+            await expect(review.getByRole('heading',{name:'下書きの受付を確認中です',exact:true})).toBeVisible({timeout:12000})
+            await expect(review.getByText('結果が不明なため、同じ内容は再送しません。',{exact:true})).toBeVisible()
+            await expect(key('確認を完了')).toHaveCount(0)
+            await expect(key('もう一度注文する')).toHaveCount(0)
+            await key('受付記録を確認').click()
+          }
         }
         probe='read receipt'
         await expect(review.getByRole('heading',{name:'購入確認の控え',exact:true})).toBeVisible({timeout:12000})
@@ -236,7 +245,7 @@ replaceOnce("  await image('cup-received')",`  await image('cup-received')
   const workdir=process.cwd()
   try{
     process.chdir(resolve(testInfo.file,'../../..'))
-    await verifyReorder({staff,company,dealId,leadId,contactId,foreign,loginAgain,showPortal,proofId:finalProof.id,original:${original},business:${business},approved:${approved},
+    await verifyReorder({staff,colleague,company,dealId,leadId,contactId,foreign,loginAgain,showPortal,purchaseRecovery:${purchaseRecovery},proofId:finalProof.id,original:${original},business:${business},approved:${approved},
       asOf:date(),factoryDate:days.start,
       agreementId:contract.id,offerId:offer.id,orderId,quoteId:quote.id})
   }finally{process.chdir(workdir)}`)

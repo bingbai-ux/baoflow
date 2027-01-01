@@ -342,6 +342,7 @@ async function runJourney(ctx,after){
   if(!ctx.original)await checkIntake(ctx)
   const first=await originals(ctx)
   const initial=projection(first,buyer)
+  if(!ctx.original)await (await import('./hq-campaign.mjs')).verifyCampaign(ctx,staffSession,initial.signed.ref)
   await checkPayments(ctx,initial.signed.ref)
   await checkDeliveries(ctx,initial.signed.ref)
   if(ctx.approved)return verifyCustomerIssuer(ctx,buyer,active,first,after,originals,projection)
