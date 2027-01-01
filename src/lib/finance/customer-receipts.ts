@@ -110,6 +110,42 @@ export async function readCustomerReceipts(db:SupabaseClient,reference:OrderRef,
   }catch{return held()}
 }
 
+function invoiceOrder(ref:OrderRef,scope:Scope,offer:Pick<ApprovedOrder,'offerId'|'round'>):ApprovedOrder{
+  return {...ref,offerId:offer.offerId,round:offer.round,source:'record',status:'agreed',
+    currency:'JPY',invoice:{payment_conditions:scope.paymentConditions,total_jpy:scope.totalJpy,
+      tax_rate:scope.taxRate,tax_jpy:scope.taxJpy,subtotal_jpy:scope.subtotalJpy}}
+}
+
+// Existing staff assignment, not a customer-supplied amount. Restrict this
+// first offer to a single approved line without payment history. A refunded
+// or partly paid invoice must not regain its original financing terms.
+export async function readOpenInstalmentBase(db:SupabaseClient,dealId:string,asOf:string){
+  try{
+    check(typeof window==='undefined' && isoDay(asOf),reason)
+    const {ref,scope}=await assignedAgreement(db,dealId,null)
+    check(scope.lines.length===1,reason)
+    const bill=await invoice(db,ref,scope)
+    const offer=await invoiceOffer(db,ref,scope,bill.lines)
+    const data=await records(db,bill.invoiceId)
+    const observed=reconcile(bill,data,asOf)
+    check(observed.reports.length===0 && !observed.receivedJpy && !observed.recordedRefundJpy &&
+      observed.invoiceDifferenceJpy===bill.totalJpy && bill.lines.length===1,reason)
+    const {quoteId,variantId}=bill.lines[0]
+    const signed=scope.lines[0]
+    const selected=await db.from('deal_quotes').select('id,variant_id,spec_revision,price_revision')
+      .eq('id',quoteId).eq('deal_id',dealId).eq('status','approved').single()
+    const q=selected.data
+    check(!selected.error && q && q.id===quoteId && q.variant_id===variantId && id(q.spec_revision) &&
+      signed.quote_id===quoteId && q.price_revision===signed.price_revision &&
+      (signed.spec_revision===undefined || signed.spec_revision===q.spec_revision),reason)
+    check(same(data,await records(db,bill.invoiceId)) && same(bill,await invoice(db,ref,scope)) &&
+      same(offer,await invoiceOffer(db,ref,scope,bill.lines)) && same(scope,await readReceiptScope(db,ref)),reason)
+    return {state:'read',order:invoiceOrder(ref,scope,offer),assignedId:scope.actorId,issuerId:scope.issuerId,
+      revision:scope.revision,invoiceId:bill.invoiceId,approvalId:bill.quoteId,quoteId,variantId,
+      specRevision:String(q.spec_revision),priceRevision:signed.price_revision,openJpy:bill.totalJpy,canPay:false} as const
+  }catch{return {state:'held',canPay:false} as const}
+}
+
 // Private source for the assigned administrator's collection review. The
 // caller must repeat this projection after the payment-side read.
 export async function collectionInvoice(db:SupabaseClient,dealId:string,asOf:string){
@@ -123,9 +159,7 @@ export async function collectionInvoice(db:SupabaseClient,dealId:string,asOf:str
   // The offer and receipt reads can span several pages. Revalidate the
   // assignment before asking an adapter for payment evidence or returning it.
   check(same(scope,await readReceiptScope(db,ref)),reason)
-  const order:ApprovedOrder={...ref,offerId:offer.offerId,round:offer.round,source:'record',status:'agreed',
-    currency:'JPY',invoice:{payment_conditions:scope.paymentConditions,total_jpy:scope.totalJpy,
-      tax_rate:scope.taxRate,tax_jpy:scope.taxJpy,subtotal_jpy:scope.subtotalJpy}}
+  const order=invoiceOrder(ref,scope,offer)
   const key={...ref,actorId:scope.actorId,companyId:scope.issuerId,invoiceId:bill.invoiceId,
     agreementRevision:scope.revision,approvalId:bill.quoteId}
   return {key,order,observed,data,offer:offer.snapshot,lines:bill.lines}
