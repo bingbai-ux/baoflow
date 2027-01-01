@@ -16,6 +16,7 @@ import { createPricedPortalIssuer, type PortalPricingRecords } from '../src/lib/
 import { createOwnerPortalAction, createPortalOwnerSource, portalBuyerSql, portalOrderSql,
   type PortalOwnerSource, type PortalPublications, type PortalPublicationRecords } from '../src/lib/commerce/portal-originals'
 import { readCustomerInstalments, type InvoiceInstalmentRecords, type InvoiceInstalments } from '../src/lib/commerce/instalments'
+import { readPortalInstalments, type PortalInstalmentSources } from '../src/lib/commerce/portal-instalments'
 import type { ReorderPort } from '../src/lib/commerce/reorder'
 import { sampleChoices, sampleShop } from './fixtures/commerce'
 import { caseId, caseTransaction, prepareCase } from './fixtures/commerce-db'
@@ -2016,7 +2017,7 @@ test('invoice connects the original unpaid order to its own schedule without cha
   grant.openJpy=1393
   assert.deepEqual(await read(),hold)
   grant.openJpy=2787
-  await t.test('C07 契約と購入者負担を別々に照合。改版・失効後は旧提示を使わない',async()=>{
+  await t.test('C07 契約と購入者負担を別々に照合。改版・失効後は旧提示を使わない',async t=>{
     const binding=structuredClone({invoiceId:invoice,approvalId:quote,issuerId:id(9),variantId:id(11),quoteId:id(10),
       balanceRevision:1,terms:contract,conditionsVersion:'payer-v1'})
     const lender={source:'synthetic' as const,lenderId:id(62),key:binding,status:'approved' as const,
@@ -2045,6 +2046,78 @@ test('invoice connects the original unpaid order to its own schedule without cha
     assert.deepEqual([original.source,original.customerFeeJpy,original.totalJpy,original.expiresAt,original.canPay],
       ['synthetic',60,2847,lender.validUntil,false])
     assert.doesNotMatch(JSON.stringify(original),/lenderId|contractId|actorId|invoiceId|assignedId/)
+    await t.test('C07 未収請求ごとの割当と両発行元。別会社・同額の差替え・再読中の失効は金額を返さない',async()=>{
+      const issuers={source:'synthetic' as const,assignedId:id(55),lenderId:id(62),contract:id(63),buyerTerms:id(64)}
+      const link={...structuredClone(grant),issuers}
+      const signed={...structuredClone(lender),publisherId:id(63)}
+      const terms={source:'synthetic' as const,lenderId:id(62),publisherId:id(64),key:structuredClone(buyerKey),
+        payer:'customer' as const,offer:structuredClone(offer)}
+      const stop=new AbortController()
+      const page=<T>(rows:T[],signal=stop.signal)=>({complete:true as const,rows,invalidated:signal})
+      let reads=0
+      const publications:PortalInstalmentSources={
+        current:provider.current,balance:provider.balance,nowMs:provider.nowMs,
+        async assignment(owner,caseId){
+          reads++
+          return owner.actorId===actor&&owner.clientId===company&&caseId===deal?page([link]):null
+        },
+        async contract(lookup){
+          assert.deepEqual(lookup,{actorId:actor,clientId:company,dealId:deal,invoiceId:invoice})
+          return page([signed])
+        },
+        async buyerTerms(lookup){
+          assert.deepEqual(lookup,{actorId:actor,clientId:company,dealId:deal,invoiceId:invoice})
+          return page([terms])
+        },
+      }
+      const view=(tag?:string,source=publications)=>readPortalInstalments(db,deal,source,tag)
+      const initial=await view()
+      assert.equal(initial.state,'read')
+      assert.deepEqual(initial,{...original,tag:initial.tag})
+      assert.notEqual(initial.tag,original.tag)
+      assert.equal(reads,2)
+      assert.deepEqual(await view(initial.tag),initial)
+      assert.deepEqual(await view(original.tag),changed)
+      for(const assignment of [async()=>null,async()=>page([]),async()=>page([link,link])])
+        assert.deepEqual(await view(undefined,{...publications,assignment}),hold)
+      assert.deepEqual(await view(undefined,{...publications,contract:async()=>page([signed,signed])}),hold)
+      assert.deepEqual(await view(undefined,{...publications,buyerTerms:async()=>page([])}),hold)
+      const before=reads
+      data.login=null
+      assert.deepEqual(await view(),hold)
+      data.login=actor
+      data.account.company_id=id(70)
+      assert.deepEqual(await view(),hold)
+      data.account.company_id=company
+      assert.equal(reads,before)
+      data.login=data.account.payload.id=data.account.payload.profileId=id(71)
+      assert.deepEqual(await view(),hold)
+      data.login=data.account.payload.id=data.account.payload.profileId=actor
+      issuers.assignedId=id(72)
+      assert.deepEqual(await view(),hold)
+      issuers.assignedId=id(55)
+      signed.lenderId=terms.lenderId=id(73)
+      assert.deepEqual(await view(),hold)
+      signed.lenderId=terms.lenderId=id(62)
+      signed.publisherId=id(74)
+      assert.deepEqual(await view(initial.tag),changed)
+      signed.publisherId=id(63)
+      terms.publisherId=id(75)
+      assert.deepEqual(await view(),hold)
+      issuers.buyerTerms=id(75)
+      assert.deepEqual(await view(initial.tag),changed)
+      const renewed=await view()
+      assert.equal(renewed.state,'read')
+      assert.deepEqual(renewed,{...initial,tag:renewed.tag})
+      assert.notEqual(initial.tag,renewed.tag)
+      assert.deepEqual(await view(renewed.tag),renewed)
+      const switched=local(structuredClone(data),(x,name,n)=>{if(name==='user'&&n===2)x.login=null})
+      assert.deepEqual(await readPortalInstalments(switched.db,deal,publications,renewed.tag),hold)
+      const revoked=local(structuredClone(data),(_,name,n)=>{if(name==='user'&&n===2)stop.abort()})
+      assert.deepEqual(await readPortalInstalments(revoked.db,deal,publications,renewed.tag),changed)
+      assert.equal(stop.signal.aborted,true)
+      assert.deepEqual(await view(),hold)
+    })
     payer='merchant'
     assert.deepEqual(await show(),hold)
     payer='customer'
