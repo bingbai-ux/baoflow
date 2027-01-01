@@ -4,7 +4,7 @@ import type { ShipmentRequestItemRow, ShipmentRequestRow } from '../actions/ship
 import { readPages } from '../supabase/read-pages'
 import { isInventoryInteger } from '../utils/inventory-validation'
 import { stockId, type stockVersion } from '../warehouse/stock-ledger'
-import { check, id, instantNs, isoDay, stableSnapshot } from './check'
+import { amount, check, id, instantNs, isoDay, stableSnapshot } from './check'
 import { dispatchPeriod, reviewReplenishmentInputs, unknownUsage } from './usage'
 
 type Version = ReturnType<typeof stockVersion>
@@ -152,14 +152,15 @@ function reconcile(item:Version,verified:boolean|null,{movements,lines}:Awaited<
 }
 
 type Allocation=Readonly<{actor:string;orderId:string;due:number;unit:string}>
-type Link=Allocation & {reviewOn?:string;observedAt?:string}
+type Link=Allocation & {reviewOn?:string;observedAt?:string;trackRemainder?:boolean}
 type Inbound={id:string;client_id:string;deal_id:string;purchase_order_id:string;status:string;
   received_by:string|null;received_at:string|null;updated_at?:string;eta_date?:string|null;shipped_on?:string|null;
   inbound_shipment_items:Array<{id:string;shipment_id:string;item_id:string|null;quantity_unit:string;
     expected_quantity:number;received_quantity:number|null;received_cartons:number|null}>}
 
 // The PO is a direct link. Do not identify goods by their description, unit or
-// price. Every receipt must be complete and use the same dedicated item.
+// price. Only the separately verified supply read may retain an unresolved
+// remainder. A receipt short of its scheduled units is not a future shipment.
 async function allocation(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,link:Link){
   // A live view may include a delivery registered this morning. Historical
   // dispatch and usage calculations still end at the original day boundary.
@@ -170,18 +171,24 @@ async function allocation(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,l
     'inbound_shipment_items(id,shipment_id,item_id,quantity_unit,expected_quantity,received_quantity,received_cartons)',
     {count:'exact'}).eq('purchase_order_id',link.orderId).order('id').range(from,to).returns<Inbound[]>())
   check(!rows.error,mismatch)
-  const ids=new Set<string>()
+  const ids=new Set<string>(),shipments=new Set<string>()
   const postings=new Map<string,number|null>()
   const inTransit:{quantity:number;eta:string|null}[]=[]
-  let total=0,itemId:string|undefined
+  let total=0,scheduled=0,shortReceived=0,cancelledCount=0,itemId:string|undefined
   for(const plan of rows.rows){
-    check(uuid(plan.id) && plan.client_id===item.client && plan.deal_id===item.deal &&
+    check(uuid(plan.id) && !shipments.has(plan.id) && plan.client_id===item.client && plan.deal_id===item.deal &&
       plan.purchase_order_id===link.orderId && Array.isArray(plan.inbound_shipment_items) &&
       plan.inbound_shipment_items.length===1,mismatch)
+    shipments.add(plan.id)
     const [line]=plan.inbound_shipment_items
     check(uuid(line.id) && !ids.has(line.id) && line.shipment_id===plan.id &&
       line.quantity_unit===link.unit && isInventoryInteger(line.expected_quantity,1),mismatch)
     ids.add(line.id)
+    if(plan.status==='cancelled')cancelledCount++
+    else{
+      scheduled+=line.expected_quantity
+      check(scheduled<=link.due,mismatch)
+    }
     if(cutoff!==null){
       check(id(plan.updated_at) && instantNs(plan.updated_at)<=cutoff &&
         (plan.received_at===null || instantNs(plan.received_at)<=instantNs(plan.updated_at)),mismatch)
@@ -203,9 +210,14 @@ async function allocation(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,l
       continue
     }
     check(plan.status==='received' && uuid(plan.received_by) && id(plan.received_at) &&
-      uuid(line.item_id) && line.received_quantity===line.expected_quantity &&
+      uuid(line.item_id) && amount(line.received_quantity) && line.received_quantity<=line.expected_quantity &&
       (line.received_cartons===null || quantity(line.received_cartons)),mismatch)
     itemId??=line.item_id
+    shortReceived+=line.expected_quantity-line.received_quantity
+    if(line.received_quantity===0){
+      check(!line.received_cartons,mismatch)
+      continue // #9 posts no inventory movement for a zero receipt.
+    }
     total+=line.received_quantity
     // #9 posts the receipt and the movement in the same transaction. Two
     // indistinguishable postings cannot establish a one-to-one match.
@@ -213,12 +225,14 @@ async function allocation(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,l
     check(total<=link.due && !postings.has(key),mismatch)
     postings.set(key,line.received_cartons)
   }
-  check(total>0 && total+inTransit.reduce((n,p)=>n+p.quantity,0)===link.due,mismatch)
+  const unplanned=link.due-scheduled
+  check(total>0 && (link.trackRemainder || (!shortReceived && !unplanned)),mismatch)
   check(uuid(itemId) && rows.rows.every(p=>{
     const key=p.inbound_shipment_items[0].item_id
     return key===null || key===itemId
   }),mismatch)
-  return {postings,plans:rows.rows,itemId,received:total,inTransit:cutoff===null?undefined:inTransit}
+  return {postings,plans:rows.rows,itemId,received:total,inTransit:cutoff===null?undefined:inTransit,
+    remainder:{remaining:link.due-total,unplanned,shortReceived,cancelledCount}}
 }
 
 type Receipt=Awaited<ReturnType<typeof allocation>>
@@ -245,6 +259,7 @@ async function snapshot(db:SupabaseClient,item:Version,link?:Link,initial?:Recei
 export type PurchaseRegister={
   item:Version;cartonsVerified:boolean|null;reserved:number
   requests:ReturnType<typeof requestUnits>['requests'];outbounds:Movement[];plans:Inbound[]
+  observedAt?:string;remainder:Receipt['remainder']
 }
 type Initial={scope:Awaited<ReturnType<typeof current>>;receipt:Receipt
   observe?:(register:PurchaseRegister)=>Promise<()=>Promise<void>>}
@@ -258,7 +273,8 @@ async function prepareVerification(db:SupabaseClient,seen:Version,link?:Link,ini
   const balance=reconcile(seen,scope.cartons_verified,first.data)
   const recheckUsage=await initial?.observe?.({item:seen,cartonsVerified:scope.cartons_verified,
     reserved:balance.result.reserved,requests:balance.requests,
-    outbounds:first.data.movements.filter(m=>m.tx_type==='outbound'),plans:initial.receipt.plans})
+    outbounds:first.data.movements.filter(m=>m.tx_type==='outbound'),plans:initial.receipt.plans,
+    observedAt:link?.observedAt,remainder:initial.receipt.remainder})
   return async()=>{
     if(recheckUsage)await recheckUsage()
     check(stableSnapshot(first)===stableSnapshot(await snapshot(db,seen,link)) &&
@@ -354,7 +370,8 @@ export async function readAllocatedStock(db:SupabaseClient,selected:Version,expe
 // Include this observation in the two-pass check, not a detached preliminary read.
 export async function preparePurchaseStock(db:SupabaseClient,deal:string,client:string,expected:Allocation,
   period?:Period & {arrivals?:boolean},observe?:Initial['observe']){
-  const link={...expected,reviewOn:period?.arrivals?period.asOf:undefined,observedAt:period?.observedAt}
+  const link={...expected,reviewOn:period?.arrivals?period.asOf:undefined,observedAt:period?.observedAt,
+    trackRemainder:!!(period?.arrivals && observe)}
   const scope=await readStockDeal(db,deal,client)
   check(scope.client===client && scope.actor===link.actor && uuid(link.orderId),mismatch)
   const receipt=await allocation(db,{deal,client},link)

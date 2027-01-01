@@ -106,7 +106,7 @@ function purchaseReader(db:SupabaseClient,dealId:string,orderId:string,from:stri
         const c=remaining.get(row.id)
         check(plan.status==='in_transit' && c && c.shipmentId===plan.id && c.orderId===orderId &&
           plan.updated_at && instantNs(c.updatedAt)===instantNs(plan.updated_at) && amount(row.expected_quantity,1) &&
-          plan.eta_date && isoDay(plan.eta_date) && plan.eta_date>=purchase.asOf &&
+          (plan.eta_date===null || id(plan.eta_date) && isoDay(plan.eta_date)) &&
           (c.confidence==='confirmed'||c.confidence==='tentative'),reason)
         remaining.delete(row.id)
         arrivals.push({...c,quantity:row.expected_quantity,eta:plan.eta_date,status:'in_transit'})

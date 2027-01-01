@@ -105,7 +105,7 @@ function checkedMonth(actor:StaffScope,offer:CatalogOffer,terms:MonthlyTerms,
 }
 
 export type Arrival = Holding & Readonly<{
-  orderId: string
+  orderId: string; shipmentId?: string
   eta: string; quantity: number; confidence: 'confirmed' | 'tentative'
 }>
 export type Forecast = Holding & Readonly<{
@@ -205,13 +205,17 @@ function outlook(buyer:ClientScope,offer:CatalogOffer,balance:Balance,plan:Forec
   // Ceil only cumulative consumption. A rounded daily figure would compound
   // errors for a fractional monthly declaration shared by all sites.
   const units=BigInt(rate?.quantity??total),divisor=BigInt(days)*BigInt(rate?.scale??1)
-  const orders=new Set<string>(), arriving=new Map<number,number>()
+  // A private approved supply read can identify each split consignment.
+  // Without that identity retain the existing one-arrival-per-order rule.
+  const split=basis==='approved' && plan.arrivals.every(a=>id(a.shipmentId))
+  const seen=new Set<string>(), arriving=new Map<number,number>()
   let tentative=0
   for(const entry of plan.arrivals){
-    check(sameHolding(plan,entry) && id(entry.orderId) && !orders.has(entry.orderId) && amount(entry.quantity,1) &&
+    const key=split?entry.shipmentId:entry.orderId
+    check(sameHolding(plan,entry) && id(entry.orderId) && id(key) && !seen.has(key) && amount(entry.quantity,1) &&
       isoDay(entry.eta) && entry.eta>=plan.asOf &&
       (entry.confidence==='confirmed'||entry.confidence==='tentative'),'入荷予定の対象、重複、確度と到着日を確認してください')
-    orders.add(entry.orderId)
+    seen.add(key)
     if(entry.confidence==='tentative'){tentative+=entry.quantity;continue}
     const offset=day(entry.eta)-start
     arriving.set(offset,(arriving.get(offset)??0)+entry.quantity)

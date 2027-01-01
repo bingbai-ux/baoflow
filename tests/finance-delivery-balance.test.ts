@@ -372,7 +372,7 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
       })).result,held,table)
     }
   })
-  await t.test('O10/O11 営業本人の案件で複数発注の入庫・予定・実棚・消費訂正を合意行ごとに照合',async()=>{
+  await t.test('O10/O11 営業本人の案件で複数発注の入庫・予定・実棚・消費訂正を合意行ごとに照合',async suite=>{
     const shared=new AbortController()
     const a:PurchaseSupplyRecords={...sources,receiving:async purchase=>({purchase,invalidated:shared.signal,
       record:{ordersVerified:true,confirmations:[{...holding,orderId:uuid(4),shipmentId:transit.id,
@@ -418,6 +418,91 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
     const {orderId,...expected}=view.orders[1]
     assert.deepEqual(await readPurchaseSupply(db,ref.dealId,orderId,received,second),expected)
     const held={state:'held'}
+    await suite.test('O04/O11 2便の遅れ・日付未定・取消・受取不足・代替便を同一発注の残数だけに反映',async()=>{
+      const s=twoOrders(),[posted,early]=s.inbound_shipments
+      const late=structuredClone(early),part=late.inbound_shipment_items[0]
+      early.inbound_shipment_items[0].expected_quantity=4
+      late.id=part.shipment_id=uuid(71)
+      part.id=uuid(72)
+      part.expected_quantity=6
+      s.inbound_shipments.push(late)
+      const confirmation={...holding,orderId:uuid(4),shipmentId:early.id,lineId:line.id,
+        updatedAt:transit.updated_at,confidence:'confirmed' as 'confirmed'|'tentative'}
+      const confirmations=[confirmation,{...confirmation,shipmentId:late.id,lineId:part.id}]
+      const timed:PurchaseSupplyRecords={...a,receiving:async purchase=>({purchase,invalidated:shared.signal,
+        record:{ordersVerified:true,confirmations}})}
+      const readSplit=(hook?:Hook)=>{
+        s.inbound_shipment_items=s.inbound_shipments.flatMap(p=>p.inbound_shipment_items.map(item=>
+          ({...item,inbound_shipments:p})))
+        return inspect(s,hook,actor,id=>id===uuid(4)?timed:owners(id))
+      }
+      const readFirst=async()=>{
+        const result=await readSplit()
+        assert.equal(result.state,'read')
+        assert.deepEqual(result.orders[1],view.orders[1])
+        const r=result.orders[0].replenishment
+        assert.ok(r?.inbound)
+        assert.deepEqual([result.orders[0].stock.received,r.available,r.usage.consumed,r.canOrder,r.canSend],
+          [30,16,8,false,false])
+        assert.doesNotMatch(JSON.stringify(r),/shipmentId|lineId|evidenceId/)
+        return r
+      }
+      const originalPlan=await readFirst()
+      assert.deepEqual([originalPlan.inbound?.remaining,originalPlan.inbound?.confirmed,
+        originalPlan.stockoutOn,originalPlan.reorderBy,originalPlan.quantity],[10,10,'2027-01-13','2027-01-10',8])
+      // A change today can affect the next arrival without rewriting yesterday's POS history.
+      const update=(eta_date:string|null,minute:number)=>{
+        const updated_at=today+'T00:'+minute+':00Z'
+        Object.assign(late,{eta_date,updated_at})
+        return updated_at
+      }
+      const stamp=update('2027-01-14',10)
+      assert.deepEqual(await readSplit(),held)
+      confirmations[1].updatedAt=stamp
+      const delayed=await readFirst()
+      assert.deepEqual([delayed.stockoutOn,delayed.reorderBy,delayed.quantity],['2027-01-12','2027-01-09',8])
+      confirmations[1].updatedAt=update('2027-01-08',11)
+      confirmations[1].confidence='tentative'
+      const tentative=await readFirst()
+      assert.deepEqual([tentative.inbound?.confirmed,tentative.tentativeUnits,tentative.stockoutOn],[4,6,'2027-01-12'])
+      confirmations[1].confidence='confirmed'
+      for(const date of [null,'2027-01-06']){
+        confirmations[1].updatedAt=update(date,date?13:12)
+        const unknown=await readFirst()
+        assert.deepEqual([unknown.inbound?.undated,unknown.inbound?.overdue,unknown.inbound?.confirmed,
+          unknown.inbound?.held,unknown.stockoutOn,unknown.reorderBy,unknown.quantity,unknown.deadlinePassed],
+        [date?0:6,date?6:0,4,true,null,null,null,null])
+        assert.ok(unknown.arrivals.some(r=>r.quantity===6 && r.eta===date && r.confidence===null))
+      }
+      late.status='cancelled'
+      update(null,14)
+      assert.deepEqual(await readSplit(),held) // old confirmation still claims the cancelled shipment
+      confirmations.pop()
+      const cancelled=await readFirst()
+      assert.deepEqual([cancelled.inbound?.remaining,cancelled.inbound?.cancelledCount,cancelled.inbound?.unplanned,
+        cancelled.arrivals.map(x=>x.quantity),cancelled.quantity],[10,1,6,[4],null])
+      const receipt=posted.inbound_shipment_items[0]
+      receipt.expected_quantity=36
+      const partial=await readFirst()
+      assert.deepEqual([partial.inbound?.remaining,partial.inbound?.shortReceived,partial.inbound?.unplanned,
+        partial.inbound?.confirmed,partial.quantity],[10,6,0,4,null])
+      receipt.expected_quantity=37
+      assert.deepEqual(await readSplit(),held)
+      receipt.expected_quantity=30
+      const replacement=structuredClone(late),last=replacement.inbound_shipment_items[0]
+      replacement.id=last.shipment_id=uuid(73)
+      last.id=uuid(74)
+      const updatedAt=today+'T00:15:00Z'
+      Object.assign(replacement,{status:'in_transit',updated_at:updatedAt,eta_date:'2027-01-08'})
+      s.inbound_shipments.push(replacement)
+      confirmations.push({...confirmation,shipmentId:replacement.id,lineId:last.id,updatedAt})
+      const restored=await readFirst()
+      assert.deepEqual([restored.inbound?.remaining,restored.inbound?.confirmed,restored.inbound?.unplanned,
+        restored.inbound?.held,restored.stockoutOn,restored.quantity],[10,10,0,false,'2027-01-13',8])
+      assert.deepEqual(await readSplit((name,n)=>{
+        if(name==='inbound_shipments' && n===3)replacement.status='cancelled'
+      }),held)
+    })
     let opened=0
     const noAccess=()=>{opened++;return null}
     for(const role of ['admin','client']){

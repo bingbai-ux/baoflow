@@ -11,7 +11,7 @@ type Purchase=OrderRef & Readonly<{
   salesId:string;orderId:string;agreementRevision:string;variantId:string;specRevision:string
   itemId:string;updatedAt:string;unit:string;asOf:string;from:string
 }>
-type Incoming=Arrival & Readonly<{shipmentId:string;updatedAt:string;status:'in_transit'}>
+type Incoming=Omit<Arrival,'eta'> & Readonly<{shipmentId:string;updatedAt:string;status:'in_transit';eta:string|null}>
 type Shipment=PurchaseRegister['plans'][number]
 export type InboundItem=Shipment['inbound_shipment_items'][number] & {
   inbound_shipments:Pick<Shipment,'id'|'client_id'|'deal_id'|'purchase_order_id'|'status'|'updated_at'|'eta_date'>|null
@@ -79,24 +79,40 @@ function balanceOf({item,requests,reserved,cartonsVerified,outbounds}:PurchaseRe
       cartons_on_hand:item.cartons,cartons_verified:cartonsVerified}}
 }
 
-function checkArrivals({plans}:PurchaseRegister,ref:Purchase,arrivals:readonly Incoming[]){
+function checkArrivals({plans,observedAt,remainder}:PurchaseRegister,ref:Purchase,plan:Evidence['plan'],verified:boolean){
   const own=new Map(plans.filter(p=>p.status==='in_transit').map(p=>[p.id,p]))
   const known=new Set(plans.map(p=>p.id)),seen=new Set<string>()
-  const cutoff=instantNs(ref.asOf+'T00:00:00Z')
-  for(const a of arrivals){
-    check(a.status==='in_transit' && id(a.shipmentId) && !seen.has(a.shipmentId) &&
-      instantNs(a.updatedAt)<=cutoff && isoDay(a.eta) && a.eta>=ref.asOf,reason)
+  const cutoff=instantNs(verified && observedAt?observedAt:ref.asOf+'T00:00:00Z')
+  const scheduled:Arrival[]=[]
+  let undated=0,overdue=0,confirmed=0,tentative=0
+  for(const a of plan.arrivals){
+    check(sameHolding(plan,a) && id(a.orderId) && a.status==='in_transit' && id(a.shipmentId) &&
+      !seen.has(a.shipmentId) && amount(a.quantity,1) && instantNs(a.updatedAt)<=cutoff &&
+      (a.eta===null || isoDay(a.eta)) && (a.confidence==='confirmed'||a.confidence==='tentative'),reason)
     seen.add(a.shipmentId)
     if(a.orderId!==ref.orderId){
-      check(!known.has(a.shipmentId),reason)
-      continue
+      check(!verified && !known.has(a.shipmentId),reason)
+    }else{
+      const row=own.get(a.shipmentId)
+      check(row?.updated_at && instantNs(row.updated_at)===instantNs(a.updatedAt) &&
+        row.eta_date===a.eta && row.inbound_shipment_items[0].expected_quantity===a.quantity,reason)
+      own.delete(a.shipmentId)
     }
-    const row=own.get(a.shipmentId)
-    check(row?.updated_at && instantNs(row.updated_at)===instantNs(a.updatedAt) &&
-      row.eta_date===a.eta && row.inbound_shipment_items[0].expected_quantity===a.quantity,reason)
-    own.delete(a.shipmentId)
+    if(a.eta===null)undated+=a.quantity
+    else if(a.eta<ref.asOf)overdue+=a.quantity
+    else{
+      if(a.confidence==='confirmed')confirmed+=a.quantity
+      else tentative+=a.quantity
+      // Only the forward and reverse #9 reads identify distinct shipments
+      // within a single order. Other readers retain order-level deduplication.
+      scheduled.push({...a,eta:a.eta,shipmentId:verified?a.shipmentId:undefined})
+    }
   }
   check(!own.size,reason)
+  const unresolved=remainder.unplanned+remainder.shortReceived+undated+overdue
+  check(verified?unresolved+confirmed+tentative===remainder.remaining:unresolved===0,reason)
+  const inbound=verified?{...remainder,confirmed,tentative,undated,overdue}:null
+  return {scheduled,inbound,held:unresolved>0}
 }
 
 // Read before and after the original order recheck. The existing stock
@@ -144,14 +160,16 @@ export async function prepareReplenishment(reader:SupplyReader,ref:Purchase,regi
     plan.unit===ref.unit && plan.consentActive===true && count.verified===true &&
     id(count.evidenceId) && count.asOf===ref.asOf && instantNs(count.updatedAt)===instantNs(ref.updatedAt) &&
     sameHolding(plan,count) && signal && (signal.source==='declared-estimate' || signal.from===ref.from),reason)
-  checkArrivals(register,ref,plan.arrivals)
+  const {scheduled,inbound,held}=checkArrivals(register,ref,plan,first.source==='record' && first.itemLines!==undefined)
   const balance=balanceOf(register,first)
   const recheck=async()=>check(stableSnapshot(first)===stableSnapshot(await load()),reason)
   function project(pending:{requested:number;bookShortfall:number},outbound:number){
     const now=nowMs()
     check(amount(now) && now>=start && (!record || guards.length===2 &&
       !guards.some(s=>s.aborted) && reader.source==='record' && reader.from===ref.from && ref.asOf===todayInJapan()),reason)
-    const result=estimateUsage(buyer,offer,balance,plan,signal,authority,now,record?'approved':'synthetic')
+    // Still verify consent, history and count when dates are missing. No
+    // projected shortage, quantity or deadline is released in that case.
+    const result=estimateUsage(buyer,offer,balance,{...plan,arrivals:scheduled},signal,authority,now,record?'approved':'synthetic')
     check(result.state==='forecast',reason)
     const p=result.projection
     const {approval,artwork,production,inspection,freight,customs,local,buffer}=plan.leadDays
@@ -168,17 +186,18 @@ export async function prepareReplenishment(reader:SupplyReader,ref:Purchase,regi
     return {state:'read',source:first.source,action:'review',asOf:p.asOf,unit:p.unit,
       ...(record?{canSend:false,canOrder:false,revision:plan.revision,
         dailyUseChange:pace===null?null:pace>0?'up':pace<0?'down':'same',
-        tentativeUnits:p.tentative,deadlinePassed:p.reorderBy!==null && p.reorderBy<p.asOf}:{}),
+        tentativeUnits:p.tentative,deadlinePassed:held?null:p.reorderBy!==null && p.reorderBy<p.asOf}:{}),
+      ...(inbound?{inbound:{...inbound,held}}:{}),
       counted:balance.counted,onHand:balance.stock.quantity_on_hand,reserved:balance.stock.reserved_quantity,
       available:p.available,requested:pending.requested,bookShortfall:pending.bookShortfall,
       dispatch:{from:ref.from,through:new Date(Date.parse(ref.asOf)-86400000).toISOString().slice(0,10),outbound},
       usage:{source:result.source,confidence:result.confidence,days:p.days,recent,
         consumed:result.source==='pos'?p.total:null,estimated:result.source==='pos'?null:p.total},
-      arrivals:plan.arrivals.map(({quantity,eta,confidence})=>({quantity,eta,confidence})),
+      arrivals:plan.arrivals.map(({quantity,eta,confidence})=>({quantity,eta,confidence:eta && eta>=ref.asOf?confidence:null})),
       leadDays:{approval,artwork,production,inspection,freight,customs,local,buffer},
       lead:p.lead,safetyUnits:plan.safetyUnits,horizon:p.horizon,
       coverDays:plan.coverDays,warningDays:plan.warningDays,minimumUnits:plan.minimumUnits,multiple:plan.multiple,
-      stockoutOn:p.stockoutOn,reorderBy:p.reorderBy,quantity:p.quantity} as const
+      stockoutOn:held?null:p.stockoutOn,reorderBy:held?null:p.reorderBy,quantity:held?null:p.quantity} as const
   }
   // Internal only. A second PO must not claim this item's stock or the same
   // usage evidence, even if the two sets of quantities happen to agree.
