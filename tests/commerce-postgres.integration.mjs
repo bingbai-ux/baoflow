@@ -18,8 +18,10 @@ const require = createRequire(import.meta.url)
 const { caseId, caseReceiver, caseTransaction, prepareCase } = require('./fixtures/commerce-db.ts')
 const { historyFixture } = require('./fixtures/commerce-history.ts')
 const { catalogAt, expiry, proposal, verifyReceiptBoundaries } = require('./fixtures/commerce-receipt.ts')
+const { buyer, order100 } = require('./fixtures/standard-cup.ts')
 const { requestNumber } = require('../src/lib/commerce/draft.ts')
-const { reviewHistory } = require('../src/lib/commerce/history.ts')
+const { recoverCaseHistory, reviewHistory } = require('../src/lib/commerce/history.ts')
+const { bindReorder } = require('../src/lib/commerce/reorder.ts')
 
 // Only UUIDs, digests and a JSONB draft from the exercise can be parameters.
 // Untyped UUID literals let PostgreSQL infer the correct type from each column.
@@ -57,6 +59,20 @@ function session(project) {
     } finally { clearTimeout(timer) }
   }
   const query = async (text, values) => {
+    // Keep literal() restricted. Only the fixture's exact paired insert can
+    // carry an issue, expanded to the same UUID and digest parameters.
+    if (text === 'insert into exercise_review values ($1, $2, $3, $4, $5)') {
+      const [requestId, dealId, digest, draft, link] = values
+      assert.equal(values.length, 5)
+      assert.equal(dealId, caseId)
+      assert.equal(requestId, draft.requestId)
+      assert.match(link.proof, /^[0-9a-f]{64}$/)
+      assert.deepEqual(link, {requestId, dealId, actorId:buyer.actorId, clientId:buyer.clientId,
+        sourceId:order100.dealId, status:'accepted', proof:link.proof})
+      text = text.replace('$5', `jsonb_build_object('requestId',$1::text,'dealId',$2::text,
+        'actorId',$5::text,'clientId',$6::text,'sourceId',$7::text,'status','accepted','proof',$8::text)`)
+      values = [requestId, dealId, digest, draft, link.actorId, link.clientId, link.sourceId, link.proof]
+    }
     const statement = text.replace(/\$(\d+)/g, (_, index) => literal(values[Number(index) - 1]))
     if (/^insert/i.test(statement)) {
       await sql(statement)
@@ -212,6 +228,79 @@ async function expireAfterInsert(first, second, prior) {
   }
 }
 
+// A fresh synthetic assignment leaves the ordinary D1 draft untouched. Only
+// plain reads on the observer while the writer holds the case and access rows.
+async function pairedReceipt(first, second) {
+  await first.sql('create schema commerce_issuance')
+  for (const db of [first, second])
+    assert.equal(await db.sql('set search_path=commerce_issuance,pg_catalog;select current_schema()'), 'commerce_issuance')
+  await prepareCase(first)
+  const { sourceId, sources, state } = historyFixture()
+  const original = structuredClone(state.order)
+  const read = async db => (await db.query('select draft,issued from exercise_review', [])).rows
+  // A fixed one-shipment inspection projection. This checks the server's
+  // history and receipt path, not login or the customer document reader.
+  const workspace = async () => {
+    const visible = await sources.workspace()
+    const day = {actualOn:'2027-01-05',proposedOn:null,risk:false,partial:false,
+      receivedCount:1,planCount:1,openCount:0,next:null}
+    return {...visible,dates:{rows:{[sourceId]:day},error:null},
+      deals:visible.deals.map(d => ({...d,simple_status:'delivered',jobs:[{stage:9,priority:'information'}]}))}
+  }
+  const assigned = (db, beforeCommit) => run => caseTransaction(db,{issueWithDraft:true})(async tx => {
+    let inserted = false
+    const result = await run({...tx,...sources,workspace,isolatedDraftRecovery:undefined,
+      deliveryEdition:'synthetic-edition',async save(draft, link) {
+        await tx.save(draft, link)
+        inserted = true
+      }})
+    if (inserted) {
+      assert.equal(result.state, 'review')
+      await beforeCommit()
+    }
+    return result
+  })
+  const lookup = () => recoverCaseHistory(assigned(second), buyer, sourceId)
+  const failure = Error('Synthetic failure before paired commit')
+  for (const rollback of [true, false]) {
+    const requestId = randomUUID()
+    const [intent, confirmation] = await proposal(100, requestId)
+    let staged
+    const port = bindReorder(assigned(first, async () => {
+      staged = await read(first)
+      assert.equal(staged.length, 1)
+      assert.equal(staged[0].draft.requestId, requestId)
+      assert.equal(staged[0].issued.requestId, requestId)
+      assert.deepEqual(await read(second), [])
+      if (rollback) throw failure
+    }), buyer, sourceId)
+    assert.equal((await port.inspect()).state, 'ready')
+    assert.equal((await port.verify(100)).state, 'ready')
+    const proof = await port.prepareRecovery(requestId, confirmation.fingerprint)
+    assert.ok(proof)
+    const response = port.accept({...intent,dealId:null}, confirmation)
+    if (rollback) {
+      await assert.rejects(response, error => error === failure)
+      assert.equal(staged[0].issued.proof, proof)
+      assert.deepEqual(await read(second), [])
+      assert.equal(await lookup(), null)
+      continue
+    }
+    const receipt = {state:'review',requestId,dealId:caseId,fingerprint:confirmation.fingerprint}
+    assert.deepEqual(await response, receipt)
+    assert.equal(staged[0].issued.proof, proof)
+    assert.deepEqual(await read(second), staged)
+    assert.deepEqual(await lookup(), receipt)
+    await first.sql(`update exercise_review set issued=jsonb_set(issued,'{status}','"cancelled"')
+      where request_id=${literal(requestId)}`)
+    assert.equal(await lookup(), null)
+    assert.equal(await port.status(requestId), null)
+    const [{ draft, issued }] = staged
+    assert.deepEqual(await read(second), [{draft,issued:{...issued,status:'cancelled'}}])
+  }
+  assert.deepEqual(state.order, original)
+}
+
 const sandbox = startSandbox()
 let step = 'verify isolated project'
 try {
@@ -275,6 +364,8 @@ try {
     assert.equal(await count(), '1')
     assert.equal(await first.sql("select draft#>>'{lines,0,quantity}' from exercise_review"), '100')
     assert.equal(await first.sql("select count(*) from deals where simple_status='quoting'"), '1')
+    step = 'paired history draft and issuer visibility, rollback and cancellation'
+    await pairedReceipt(first, second)
     step = 'close sessions'
   } finally { await Promise.all([first.close(), second.close()]) }
 } catch {
@@ -282,4 +373,4 @@ try {
 } finally {
   sandbox.close()
 }
-console.log('PASS isolated PostgreSQL: 2 backends, 5 verified lock waits including a duplicate from synthetic history, 2 rollbacks, 1 recovered receipt, conflicts and unauthorized access blocked, expiry rechecked after insert, 0 new drafts visible, 1 unchanged draft. Sandbox removed.')
+console.log('PASS isolated PostgreSQL: 2 backends, 5 verified lock waits including a duplicate from synthetic history, 2 ordinary rollbacks, 1 recovered receipt, conflicts and unauthorized access blocked, expiry rechecked after insert, 1 unchanged ordinary draft. Separate history assignment: 0 pairs visible before commit or after rollback, 1 committed pair, cancellation held. Sandbox removed.')
