@@ -222,7 +222,7 @@ try{
       checks.push(['creative-material','tests/fixtures/growth-creative-pg.ts',
         '3fc3e825bf04305256b454187aea8f495daa2635','0d7dd2e3e9d2df878820dbddeabb068684f09175'])
       checks.push(['creative-auth','tests/growth-postgres.integration.mjs',
-        '801af2568c87a66302561505c20cec4871dbe6c2','8432346e31ef6233e80403b517a2cad2502bc3ed'])
+        'b1664ae77f6ff776d195e11c69685e8a19355d9b','a19bd2f4c8d5f587b6a95517b1a83b1cb6d1fd4e'])
       const verifier=git(['show',tree+':tests/hq-creative-screen.mjs'])
       for(const [name,path,,hash] of checks){
         if(name==='creative-auth'||name==='creative-entry')
