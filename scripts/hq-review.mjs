@@ -182,7 +182,7 @@ try{
     const business=purchase||stock||collections||recheck||supplier||operations||mode==='--business-candidate'
     const reorder=mode==='--reorder-candidate'||business
     const checks=mode==='--assigned-candidate'?[
-      ['worker-login','tests/growth-postgres.integration.mjs','748d85c5a9bc104a4df4cee7f1146935655598b7','0984bd5b360af5d4a4615d0043d772f4ecd5cfa9'],
+      ['worker-login','tests/growth-postgres.integration.mjs','f3882e998e37e922ab8fb8d35e8f39d4ee2bf1af','e7ff7fe2d1447b08ae70d8d457dcc91b4de2f332'],
       ['worker-binding','tests/fixtures/growth-creative-pg.ts','16c3f48f74994d69502430896994295526d16bc9','a056f4dec94c3c083ab7e198179932b620925375'],
     ]:actions||talk||reorder||mode==='--journey-candidate'?[]:mode==='--intake-candidate'?[
       ['intake','tests/e2e/process-stage6.spec.ts','d1df640f261188598ccce9637a6a79d18236e899'],
@@ -221,7 +221,7 @@ try{
       checks.push(['creative-material','tests/fixtures/growth-creative-pg.ts',
         '16c3f48f74994d69502430896994295526d16bc9','8cf4ccc0657630f1e4cc92814675d11b34f9a8c6'])
       checks.push(['creative-auth','tests/growth-postgres.integration.mjs',
-        '748d85c5a9bc104a4df4cee7f1146935655598b7','550380bcdb59deb065c628e781eb24402a93a2be'])
+        'f3882e998e37e922ab8fb8d35e8f39d4ee2bf1af','f9b187290a7b41b643e75a813f2114d877681477'])
     }
     if(collections){
       // Only this isolated review supplies a synthetic payment reader.
