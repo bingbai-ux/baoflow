@@ -7,6 +7,7 @@ import {checkedTarget} from '../scripts/local-supabase-target.cjs'
 import {usdUnits} from '../src/lib/factory-workflow/types.ts'
 import {accountingReview,mockAccounting} from '../src/lib/finance/accounting.ts'
 import {readCaseAccounting,readSupplierAccounting} from '../src/lib/finance/case-accounting.ts'
+import {createCostCheckedAccounting} from '../src/lib/finance/case-cost.ts'
 import {CashPositionReader} from '../src/lib/finance/cash-position.ts'
 import {id,instantNs,isoDay} from '../src/lib/finance/check.ts'
 import {createJournalApprovals} from '../src/lib/finance/closing-records.ts'
@@ -154,7 +155,9 @@ function syntheticRecords(scope,offer,purchase,{terms,sent,ack}){
     periods:async()=>({...header,closedThrough,atApproval:entries.map(({externalId})=>({externalId,closedThrough}))}),
     corrections:async()=>({...header,corrections:[correction]}),
   }
-  return {settlement,closing,correction,receivedOn,sentOn}
+  // Preserve references from the fixture inputs before #19 reads anything.
+  const link={orderId,invoiceId,invoiceVersion:1,invoiceDigest:digest,settlementId:refId('entry2')}
+  return {settlement,closing,correction,receivedOn,sentOn,link}
 }
 
 // Do this before constructing any synthetic bank or accounting documents.
@@ -205,6 +208,77 @@ async function verifyCurrentFinance(staff,client,scope,purchases){
   check(same(first,noStatement)&&
     same(lookups,[{actor:{actorId,role:'admin'},order:ref,day:asOf}]),
     'missing current company statement preserves only the case observations')
+}
+
+// Isolated accounting comparison only. No delivery, revenue recognition,
+// CRM assignment or #16 login follows from the synthetic entries below.
+/**
+ * @typedef {import('../src/lib/finance/case-cost.ts').CaseCostRecords} CostRecords
+ * @typedef {NonNullable<Awaited<ReturnType<CostRecords['sales']['statement']>>>} Sale
+ * @param {Parameters<typeof createCostCheckedAccounting>[0]} staff
+ * @param {Parameters<typeof createCostCheckedAccounting>[0]} client
+ * @param {ReturnType<ReceiptCheck['binding']>} scope
+ * @param {Map<string,ReturnType<typeof syntheticRecords>>} owners
+ * @param {CostRecords['supplier']} supplier
+ */
+async function verifyAssignedCosts(staff,client,scope,owners,supplier){
+  const {ref,actorId,companyId,asOf}=scope
+  const agreement=await read(staff.from('order_agreements')
+    .select('id,seq,revision:snapshot->>revision,lines:snapshot->lines')
+    .eq('deal_id',ref.dealId).eq('status','agreed').single())
+  /** @type {{id:string,source_quote_id:string}[]} */
+  const purchases=await read(staff.from('factory_purchase_orders').select('id,source_quote_id')
+    .eq('deal_id',ref.dealId).eq('status','ordered'))
+  check(purchases.length===2&&owners.size===2,'issued pair')
+  const [a,b]=[...owners.values()].map(({link})=>{
+    const purchase=purchases.find(p=>p.id===link.orderId)
+    if(!purchase||!id(purchase.source_quote_id))throw Error('HQ journal: missing adopted quote')
+    return {...link,quoteId:purchase.source_quote_id}
+  })
+  check(agreement.id===ref.agreementId&&agreement.seq===ref.seq&&agreement.revision===scope.invoiceKey.agreementRevision&&
+    agreement.lines.length===2&&a.quoteId!==b.quoteId,'two agreed quote lines for the cost comparison')
+  const period={from:asOf,through:asOf}
+  /** @type {Parameters<CostRecords['costs']>} */
+  const args=[{role:'admin',actorId},ref.dealId,period]
+  // Independent amounts on the sale side. Keep the signed invoice order,
+  // even if the two same-price purchases were issued in a different order.
+  /** @type {Sale} */
+  const sale={ref,period,directorId:actorId,ownerId:'synthetic-sales-reference-only',
+    invoiceRevision:agreement.revision,saleRevision:3,revision:8,operationRevision:1,
+    invalidated:new AbortController().signal,lines:agreement.lines.map(
+      /** @param {Sale['lines'][number]} line */
+      ({quote_id,price_revision,quantity,quantity_unit,unit_jpy,net_jpy})=>{
+        check((quote_id===a.quoteId||quote_id===b.quoteId)&&id(price_revision)&&
+          quantity===100&&quantity_unit==='個'&&unit_jpy===25.33&&net_jpy===2533,'signed price and quantity')
+        return {quote_id,price_revision,quantity,quantity_unit,unit_jpy,net_jpy,
+          returnedNetJpy:0,bookedJpy:2533,costJpy:quote_id===a.quoteId?1620:1680}
+      })}
+  /** @type {import('../src/lib/finance/case-cost.ts').PostedCosts} */
+  const costs={ref,period,directorId:actorId,companyId,officeId:'synthetic-books',
+    invoiceRevision:scope.invoiceKey.agreementRevision,saleRevision:3,statementRevision:8,
+    kind:'cost-of-sales',currency:'JPY',tax:'excluded',complete:true,invalidated:new AbortController().signal,
+    lines:[{...b,journalId:'synthetic-cost-b',status:'posted',revision:2,postedOn:asOf,netJpy:1680},
+      {...a,journalId:'synthetic-cost-a',status:'posted',revision:1,postedOn:asOf,netJpy:1620}]}
+  /** @type {CostRecords} */
+  const records={supplier,sales:{revision:async()=>8,statement:async()=>sale},costs:async()=>costs}
+  const checked=createCostCheckedAccounting(staff,records)
+  const result=await checked.statement(...args)
+  check(result&&!result.invalidated.aborted&&same(result.lines,sale.lines)&&
+    !('journals' in result)&&!('supplier' in result),'net costs matched privately by order, not bank outlay')
+  /** @param {Partial<CostRecords>} changes @param {string} need */
+  const held=async(changes,need)=>{
+    const view=await createCostCheckedAccounting(staff,{...records,...changes}).inspect(...args)
+    check(same(view,{state:'held',need}),'cost comparison held for '+need)
+  }
+  await held({sales:{...records.sales,statement:async()=>null}},'sales')
+  await held({costs:async()=>null},'costs')
+  await held({supplier:id=>id===b.orderId?null:supplier(id)},'journals')
+  await held({costs:async()=>({...costs,lines:costs.lines.map(row=>({...row,
+    settlementId:row.orderId===a.orderId?b.settlementId:a.settlementId}))})},'mismatch')
+  let consulted=false
+  const denied=createCostCheckedAccounting(client,{...records,sales:{...records.sales,
+    revision:async()=>{consulted=true;return 8}}})
+  check((await denied.inspect(...args)).need==='assignment'&&!consulted,'buyer cannot load the cost records')
 }
 
 async function exercise({staff,client,supplier,company,dealId,agreementId,journalIds,asOf},actorId){
@@ -292,6 +366,7 @@ async function exercise({staff,client,supplier,company,dealId,agreementId,journa
     crossed.orders.every(r=>r.invoice===null&&r.settlement===null&&r.journals===null),
     'same supplier and amount cannot swap purchase files')
   check(same(await paired(staff,owner),pair),'fresh case read retains exactly two current postings')
+  await verifyAssignedCosts(staff,client,scope,owners,owner)
 
   // These are the same signed order lines before shipment. A supplier
   // acknowledgment is not a customer inspection, a stock count or POS usage.
@@ -311,6 +386,7 @@ async function exercise({staff,client,supplier,company,dealId,agreementId,journa
 export async function verifyPairJournals(input){
   const actorId=await signedIn(input)
   await exercise(input,actorId)
+  console.log('PASS HQ synthetic net costs / 1620 and 1680 JPY cross-checked with the two corrected journals. Missing sale, cost, journal, crossed settlement and customer held. No CRM login or recognized profit.')
   console.log('PASS HQ current case / JPY 5573 recorded, USD 10 acknowledged per order. Missing bank, close or company statement leaves funding and profit unknown.')
   console.log('PASS HQ assigned admin / #9 JPY 5573 invoice, two USD 10 supplier receipts. Synthetic bills, approvals, bank and MF only. Two current postings after re-read. Customer, cross-order and incomplete evidence held. Stock and usage unknown.')
 }
