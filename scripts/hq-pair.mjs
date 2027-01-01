@@ -71,6 +71,8 @@ const example=media+'\n'+original+'\n'+`
     await facts.getByText('営業の確認事項',{exact:true}).click()
     await expect(facts.getByRole('link',{name:'相談記録を確認'})).toHaveAttribute('href','/leads/'+leadId)
     await expect(facts).toContainText('法人番号を確認する')
+    await expect(facts).not.toContainText('引き継ぎ状況を確認できません')
+    await facts.screenshot({path:testInfo.outputPath('account.png')})
     console.log('PASS HQ sales / signed-in salesperson opened the linked case and the next account check.')
   }
   const {orders,subtotalJpy,taxJpy,totalJpy}=await preparePair({staff,client,external,supplier,company,dealId,cup,issuer,date,uuid})
@@ -258,6 +260,17 @@ ${lines(604,608)}
     await view(detail+'/production?order='+orders[0].orderId+'&check=stock')
     await page.getByText('紙カップの梱包・校正を確認',{exact:true}).click()
     await expect(page.getByText('1箱 20個',{exact:false})).toBeVisible()
+    const inspection=page.locator('details').filter({has:page.getByText('検品と製造ロットを確認',{exact:true})})
+    await inspection.locator('summary').click()
+    await expect(inspection).toContainText('検品承認 100個')
+    await expect(inspection).toContainText('ロット登録 100個')
+    await inspection.screenshot({path:testInfo.outputPath('quality.png')})
+    const {readPurchaseQuality}=await import('../../src/lib/product/quality')
+    const selected={id:dealId,order:orders[0].orderId}
+    expect(await readPurchaseQuality(staff,selected)).toMatchObject({
+      state:'read',inspection:{approved:100},lots:{allocated:100,recheck:0},ship:false})
+    expect(await readPurchaseQuality(client,selected)).toMatchObject({state:'held',ship:false})
+    console.log('PASS HQ quality / approved and allocated 100 for the selected lot. No shipment permission.')
     await expect(page.getByRole('region',{name:'在庫・保管料'})).toContainText('入庫と出荷依頼')
     await view(detail+'/settlement')
     await expect(page.getByText('前払・残額と入出金を照合',{exact:true})).toHaveCount(0)
@@ -271,6 +284,7 @@ ${lines(604,608)}
     await expect(previous).toContainText('400ml入り')
     await expect(previous).toContainText('5,573円')
     expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1)).toBe(true)
+    await previous.screenshot({path:testInfo.outputPath('purchases.png')})
     console.log('PASS HQ portal / two inspected lines and tax-inclusive sum in mobile purchase history.')
   }
   verifyRender()
