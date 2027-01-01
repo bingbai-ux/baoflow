@@ -353,8 +353,8 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
   assertInitial(assigned,'assigned quotation source')
   const salesView=await bindCupCatalog(assigned.sales,{
     ...cup.source.catalog,forQuote:assigned.forQuote,
-  }).read({id:dealId,quote:quoteId})
-  assertInitial(salesView.state==='adopted'&&salesView.decisionId===cup.decisionId&&
+  }).readForInitial({id:dealId,quote:quoteId})
+  assertInitial(salesView.state==='adopted'&&salesView.companyId===clientId&&salesView.decisionId===cup.decisionId&&
     !salesView.manufacture&&!salesView.purchase&&!salesView.publish,'same sales reply and catalog edition before initial checkout')
   const originals=await cup.source.selected(selection)
   assertInitial(originals?.length===1&&originals[0].issuerId===cup.issuerId&&
@@ -407,9 +407,12 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
       rows:[{id:quoteId,deal_id:dealId,factory_id:factoryId,spec_revision:specRevision,price_revision:priceRevision,
         quantity:tier.quantity,quantity_unit:tier.unit,moq:minimumUnits,selling_price_jpy:tier.unitJpy,
         total_billing_jpy:tier.netJpy,total_billing_tax_jpy:tier.grossJpy}]})
-    const price=/** @type {const} */({sku,specRevision,packingRevision,priceRevision,clientId,
-      factoryReviewId,minimumUnits,unit:product.unit,currency:'JPY',basis:basis('price-1'),
-      expiresAt:until(1),tiers:[{...tier,specRevision,priceRevision,quoteId}]})
+    const reviewedLine=salesView.selected
+    requireFact(same(reviewedLine,{factoryId,factoryReviewId,quoteId,priceRevision,quantity:tier.quantity}),
+      'same factory review on the selected sales quotation and independently issued supply')
+    const price=/** @type {const} */({sku,specRevision,packingRevision,priceRevision:reviewedLine.priceRevision,clientId,
+      factoryReviewId:reviewedLine.factoryReviewId,minimumUnits,unit:product.unit,currency:'JPY',basis:basis('price-1'),
+      expiresAt:until(1),tiers:[{...tier,specRevision,priceRevision:reviewedLine.priceRevision,quoteId:reviewedLine.quoteId}]})
     // Separate synthetic purchase grant. The print decision confers no right to buy.
     const design=/** @type {const} */({...cup.design,rights:'cleared'})
     const subject=/** @type {const} */({assignment,dealUpdatedAt,purpose:'purchase',reviewRevision:'exercise-initial-review-1'})
@@ -665,7 +668,6 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     }
     requireFact([newAnswer,newShipping,rerouted,readopted].every(p=>p.count()===1),
       'each changed supply, address and adoption was independently read')
-    const reviewedLine={factoryId,factoryReviewId,quoteId,priceRevision,quantity:tier.quantity}
     const approvedCup=await readInitialCupRelease(session,dealId,cup.source,reviewedLine)
     assertInitial(approvedCup&&same(approvedCup.product,product)&&same(approvedCup.factory,factory)&&
       approvedCup.minimumUnits===minimumUnits&&approvedCup.factoryReviewId===factoryReviewId&&

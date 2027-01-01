@@ -444,11 +444,18 @@ function adminCase(){
     // Keep the dated inputs on that same day across the UTC date boundary.
     .replace('testInfo)=>{',`testInfo)=>{
   const date=(n=0)=>new Date(Date.now()+n*86400000).toLocaleDateString('sv-SE',{timeZone:'Asia/Tokyo'})
+  // Read the isolated service's own current_date once, on a read-only
+  // RPC. Never infer a finance setting from a test request preference.
+  let defaultDay=false
   const businessDate:typeof fetch=async(input,init)=>{
     const to=new URL(input instanceof Request?input.url:String(input))
     if(to.origin!=='http://127.0.0.1:56081')throw Error('Expected the local accounting service')
     if(!to.pathname.startsWith('/rest/v1/'))return fetch(input,init)
     const headers=new Headers(init?.headers??(input instanceof Request?input.headers:undefined))
+    if(defaultDay&&to.pathname==='/rest/v1/rpc/factory_qc_context'){
+      if(/timezone=/i.test(headers.get('Prefer')??''))throw Error('Expected the default date')
+      return fetch(input,init)
+    }
     const zone='timezone=Asia/Tokyo'
     headers.append('Prefer',zone)
     const result=await fetch(input,{...init,headers})
@@ -472,6 +479,19 @@ function adminCase(){
     return {orderId:item.orderId}
   })
   expect(totalJpy).toBe(5573)
+  const dayAtStart=date()
+  const serverDay=async()=>{
+    const {data,error}=await staff.rpc('factory_qc_context',{p_order_id:orders[0].orderId})
+    if(error||typeof data?.today!=='string'||!/^\\d{4}-\\d{2}-\\d{2}$/.test(data.today))throw Error('Missing local database day')
+    return data.today
+  }
+  defaultDay=true
+  let observed:string
+  try{observed=await serverDay()}finally{defaultDay=false}
+  expect(await serverDay()).toBe(dayAtStart)
+  expect(date()).toBe(dayAtStart)
+  console.log('HQ local database day / default '+observed+' Japan '+dayAtStart+
+    (observed===dayAtStart?' same calendar day, timezone unproved':' DIFFERENT, default finance date unresolved'))
   const invoice=await readCaseCollections(staff,dealId,date(),null)
   expect(invoice).toMatchObject({state:'held',invoice:{totalJpy,upfrontJpy:5573,balanceJpy:0,
     netJpy:5573,pendingReports:0},payment:null})

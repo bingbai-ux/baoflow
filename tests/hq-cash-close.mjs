@@ -164,16 +164,10 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
   }
   const first=retain(selected,approved),second=retain(other,approved)
   const {records,part}=first
-  const storage={orderId,records,references:new Map([[other.orderId,second.records]])}
-  const linked=async (main,reference)=>{
-    const source=name=>async lookup=>{
-      const row=lookup.orderId===orderId?main:lookup.orderId===other.orderId?reference:null
-      return row?row.records[name](lookup):null
-    }
-    const sources={contract:source('contract'),warehouse:source('warehouse'),reports:source('reports'),
-      approvals:source('approvals'),book:source('book')}
-    return readStorageAccounting(withSyntheticMonth(staff,tables),ref.dealId,orderId,month,asOf,sources,[other.orderId])
-  }
+  const owners=(main,reference)=>({orderId,records:main.records,references:new Map([[other.orderId,reference.records]])})
+  const storage=owners(first,second)
+  const linked=(main,reference)=>readStorageAccounting(withSyntheticMonth(staff,tables),
+    ref.dealId,orderId,month,asOf,owners(main,reference))
   const current={...key,asOf}
   let selectedBooks=0
   const resolve=(changes={})=>async request=>{
@@ -314,7 +308,7 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
     'a separate 600 JPY receivable cannot change or extend the paid invoice')
   const cancelled=syntheticClosing(sample,true)
   const left=retain(selected,cancelled),right=retain(other,cancelled)
-  const mismatch={...storage,references:new Map([[other.orderId,right.records]])}
+  const mismatch=owners(first,right)
   check(held(await inspect(staff,{storage:mismatch})),
     'a cancellation on one purchase keeps the verified deposit but holds the forecast')
   const mixed=await linked(first,right)
