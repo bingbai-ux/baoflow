@@ -225,21 +225,27 @@ test('フィルムの図面は登録済みの同一規格に別版で追加。�
     from:()=>({select:()=>({eq:()=>({count:1,data:[{id:actor,role}]})})})} as unknown as SupabaseClient
   type Entry=NonNullable<Awaited<ReturnType<FilmCatalogStore['read']>>>
   const records=new Map<string,Entry>()
+  let changed:'actor'|'document'|null=null
   const store:FilmCatalogStore={
     read:async key=>records.get(key)??null,forQuote:async()=>null,
     proposal:async key=>source.id===key?source:null,
-    async register(expected,by){
-      if(by!==actor||records.has(expected.id))return 'conflict'
-      assert.deepEqual(expected,source)
-      if(expected.registration)assert.deepEqual(records.get(base.id),{original:base,decision:null})
-      records.set(expected.id,{original:structuredClone(expected),decision:null})
-      return 'saved'
-    },
-    async decide(expected,decision){
-      assert.deepEqual(records.get(base.id),{original:base,decision:null})
-      assert.deepEqual(expected,records.get(next.id))
-      assert.equal(decision.actorId,actor)
-      records.set(next.id,{...expected,decision})
+    async transaction({id:key,registrationId},select){
+      const entry=records.get(key)??null
+      const proposal=structuredClone(source)
+      if(changed==='document')proposal.pdf![0]^=1
+      const change=await select({actor:{role:'admin',actorId:changed==='actor'?id(25):actor},proposal,entry,
+        registration:registrationId?records.get(registrationId)??null:null})
+      if(!change)return 'conflict'
+      if(change.kind==='register'){
+        assert.equal(change.actorId,actor)
+        assert.equal(entry,null)
+        records.set(key,{original:proposal,decision:null})
+      }else{
+        assert.deepEqual(records.get(base.id),{original:base,decision:null})
+        assert.ok(entry)
+        assert.equal(change.decision.actorId,actor)
+        records.set(key,{...entry,decision:change.decision})
+      }
       return 'saved'
     },
   }
@@ -252,6 +258,14 @@ test('フィルムの図面は登録済みの同一規格に別版で追加。�
     const check=await candidate({id:item.id,action:'inspect'})
     assert.equal(check.state,'candidate')
     const save={id:item.id,action:'register',candidateKey:check.candidateKey} as const
+    if(item===next){
+      for(const conflict of ['actor','document'] as const){
+        changed=conflict
+        assert.equal((await candidate(save)).state,'held')
+        assert.equal(records.has(item.id),false)
+      }
+      changed=null
+    }
     const result=await candidate(save)
     assert.equal(result.state,'registered')
     assert.deepEqual(await candidate(save),result)
@@ -338,19 +352,24 @@ test('登録済み紙カップの図面と許可は別版に追加し、採用�
     from:(table:keyof typeof rows)=>({select(){return this},eq(){return this},count:1,data:[rows[table]]}),
     rpc:(name:string)=>{assert.equal(name,'phase1_confirmation_state');return {data:state}},
   } as unknown as SupabaseClient
-  let retained=false
+  let retained=false,referenceChanged=false
   const store:CupCatalogStore={
     proposal:async key=>key===proposal.id?proposal:null,
     read:async key=>records.get(key)??null,
-    async register(expected,by){
-      if(by!==actor||records.has(expected.id))return 'conflict'
-      records.set(expected.id,{original:structuredClone(expected),decision:null})
-      return 'saved'
-    },
-    async decide(expected,decision){
-      assert.deepEqual(records.get(next.id),expected)
-      assert.equal(decision.actorId,actor)
-      records.set(next.id,{...expected,decision})
+    async transaction({id,registrationId},select){
+      const entry=records.get(id)??null
+      const registration=registrationId?records.get(registrationId)??null:null
+      const change=await select({actor:{role:'admin',actorId:actor},proposal,entry,
+        registration:referenceChanged?{original:{...base,minimumUnits:200},decision:null}:registration})
+      if(!change)return 'conflict'
+      if(change.kind==='register'){
+        assert.equal(entry,null)
+        records.set(id,{original:structuredClone(proposal),decision:null})
+      }else{
+        assert.ok(entry)
+        assert.equal(change.decision.actorId,actor)
+        records.set(id,{...entry,decision:change.decision})
+      }
       return 'saved'
     },
     async forQuote(){
@@ -383,6 +402,10 @@ test('登録済み紙カップの図面と許可は別版に追加し、採用�
   assert.equal((await review(adopt)).state,'held')
   assert.equal(records.get(next.id)?.decision,null)
   role='admin'
+  referenceChanged=true
+  assert.equal((await review(adopt)).state,'held')
+  assert.equal(records.get(next.id)?.decision,null)
+  referenceChanged=false
   assert.equal((await review(adopt)).state,'adopted')
   assert.deepEqual(records.get(base.id),{original:base,decision:null})
   const decision=records.get(next.id)?.decision

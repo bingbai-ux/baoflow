@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual as same } from 'node:util'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { fitsProduct, sameProduct, type FactoryPacking, type Product, type ProductKey } from '../contracts/catalog'
-import type { ClientScope } from '../contracts/work'
+import type { ClientScope, StaffScope } from '../contracts/work'
 import { customerWorkspace } from '../portal/customer-workspace'
 import { artworkId, artworkDigest, type Drawing } from '../process/artwork'
 import { cleanSpec, specIssues, type PackageSpec } from '../process/package-spec'
@@ -58,7 +58,17 @@ export function matchesCupReply(pin:CupReplyPin|undefined,line:NonNullable<Await
   return same(pin,{salesId:line.actor,invitationId:line.invitationId,confirmationId:line.confirmationId,
     confirmationRevision:line.revision} satisfies CupReplyPin)
 }
+// The owner locks the authenticated profile, supplier issue, current
+// entry and linked registration together, including absence. Keep them
+// current through commit. A null selection means conflict, never a write.
+// Append only the selected change once. Throw on an uncertain commit.
+type CatalogChange=Readonly<{kind:'register';actorId:string}|{kind:'decide';decision:Decision}>
+type CatalogTransaction<T>=(key:Readonly<{id:string;registrationId:string|null}>,select:(locked:Readonly<{
+  actor:StaffScope|null;proposal:T|null;entry:Entry<T>|null;registration:Entry<T>|null
+}>)=>Promise<CatalogChange|null>)=>Promise<'saved'|'conflict'>
+
 interface CatalogDecisions<T extends CatalogBasis> {
+  transaction?:CatalogTransaction<T>
   // Unique current decision and complete originals, never a cached last approval.
   read(id:string):Promise<Entry<T>|null>
   // In one transaction recheck the authenticated admin, original, expiry,
@@ -373,28 +383,50 @@ type Intent = Readonly<{id:string} & (
   { action:'inspect' } | { action:'adopt'; reviewKey:string } | { action:'return'; reviewKey:string; reason:string }
 )>
 
+// Compare the full original (including source bytes) checked by the
+// ordinary candidate/review path. The earlier decision is part of the
+// expectation; the supplier, not the form, identifies the registered row.
+async function appendCatalog<O extends CatalogBasis,T extends O>(
+  store:CatalogDecisions<O>,transaction:CatalogTransaction<O>,original:T,prior:Entry<O>|null,
+  change:CatalogChange,linked:(o:T,store:CatalogDecisions<O>)=>Promise<boolean>){
+  const actorId=change.kind==='register'?change.actorId:change.decision.actorId
+  const registrationId=original.registration?.id??null
+  const key=Object.freeze({id:original.id,registrationId})
+  return transaction.call(store,key,async locked=>{
+    const {actor,proposal,entry,registration}=locked
+    if(actor?.role!=='admin'||actor.actorId!==actorId||!same(proposal,original)||!same(entry,prior)||
+      (registrationId===null?registration!==null:!registration))return null
+    const source={read:async (id:string)=>id===registrationId?registration:null}
+    if(!await linked(original,source)||!currentCatalog(original)||transaction!==store.transaction)return null
+    return structuredClone(change)
+  })
+}
+
 /** Common administrator decision and post-write verification. */
 function catalogDecisions<T extends CatalogBasis,C extends {state:'checked'|'held'}>(
-  db:SupabaseClient,store:CatalogDecisions<T>|null|undefined,inspect:(o:T,store:CatalogDecisions<T>)=>Promise<C>) {
+  db:SupabaseClient,store:CatalogDecisions<T>|null|undefined,inspect:(o:T,store:CatalogDecisions<T>)=>Promise<C>,
+  linked:(o:T,store:CatalogDecisions<T>)=>Promise<boolean>) {
   async function review(request:Intent) {
     let pending:string|null=null
     const unknown=()=>({state:'unknown',decisionId:pending,...restricted} as const)
     try {
       if(typeof window!=='undefined' || !store || !id(request?.id))return held('source')
       const intent={...request}
+      const transaction=store.transaction
       const actorId=await admin(db)
       if(!actorId)return held('selection')
       const before=await load(store,intent.id,inspect)
       if(!before || !same(intent,request) || actorId!==await admin(db))return held('changed')
       const {entry,checked,content}=before
-      const reviewKey='purpose' in entry.original && entry.original.purpose==='film-comparison'
+      const reviewKey=transaction || 'purpose' in entry.original && entry.original.purpose==='film-comparison'
         ? fingerprint([before.reviewKey,actorId]) : before.reviewKey
       if(intent.action==='inspect'){
         const {factoryId,version,page,row}=entry.original.row
         return {state:'review',reviewKey,factoryId,version,page,row,checked,
           decision:entry.decision?.action??null,...restricted} as const
       }
-      if(!store.decide || intent.reviewKey!==reviewKey ||
+      if(transaction!==store.transaction || ('transaction' in store ? !transaction || !!store.decide : !store.decide) ||
+         intent.reviewKey!==reviewKey ||
          (intent.action!=='adopt' && intent.action!=='return') || entry.decision?.action==='return')return held('decision')
       if(intent.action==='adopt'){
         if(checked.state==='held')return checked
@@ -403,7 +435,9 @@ function catalogDecisions<T extends CatalogBasis,C extends {state:'checked'|'hel
       const decision:Decision={id:randomUUID(),actorId,originalId:intent.id,action:intent.action,
         content,reason:intent.action==='return'?intent.reason.trim():null}
       pending=decision.id
-      const saved=await store.decide(entry,structuredClone(decision))
+      const saved=transaction
+        ? await appendCatalog(store,transaction,entry.original,entry,{kind:'decide',decision},linked)
+        : await store.decide!(entry,structuredClone(decision))
       if(saved==='conflict')return held('changed')
       const after=await load(store,intent.id,inspect)
       if(saved!=='saved' || !after || !same(decision,after.entry.decision) || after.content!==content ||
@@ -433,11 +467,12 @@ async function catalogCandidate<O extends CatalogBasis,T extends O,S>(
   kind:'cup-candidate'|'film-candidate',
   inspectCandidate:(o:T,source:CatalogDecisions<O>)=>Promise<{state:'checked'}|ReturnType<typeof held>|null>,
   summary:(o:T)=>S,
-  linked?:(o:T,source:CatalogDecisions<O>)=>Promise<boolean>) {
+  linked:(o:T,source:CatalogDecisions<O>)=>Promise<boolean>) {
   const unknown={state:'unknown',...restricted} as const
   let writing=false
   try {
     if(typeof window!=='undefined'||!store?.proposal||!id(input?.id))return held('source')
+    const transaction=store.transaction
     const {id:originalId,action}=input
     const request=action==='inspect'?{id:originalId,action}:{id:originalId,action,candidateKey:input.candidateKey}
     if(!same(input,request)||(action!=='inspect'&&action!=='register'))return held('selection')
@@ -455,14 +490,17 @@ async function catalogCandidate<O extends CatalogBasis,T extends O,S>(
     const pending={original,decision:null}
     if(entry!==null&&!same(entry,pending))return held('changed')
     const current=async(expected:typeof entry)=>same(original,structuredClone(await store.proposal!(originalId)))&&
-      same(expected,structuredClone(await store.read(originalId)))&&(!linked||await linked(original,store))&&
+      same(expected,structuredClone(await store.read(originalId)))&&await linked(original,store)&&
       actorId===await admin(db)&&
       same(request,input)&&currentCatalog(original)
     if(!pdf||!await current(entry))return held('changed')
     if(!entry&&action==='register'){
-      if(!store.register)return held('source')
+      if(transaction!==store.transaction || ('transaction' in store ? !transaction || !!store.register : !store.register))
+        return held('source')
       writing=true
-      const result=await store.register(structuredClone(original),actorId)
+      const result=transaction
+        ? await appendCatalog(store,transaction,original,null,{kind:'register',actorId},linked)
+        : await store.register!(structuredClone(original),actorId)
       if(result==='conflict')return held('changed')
       if(result!=='saved'||!await current(pending))return unknown
     }
@@ -483,7 +521,7 @@ function cupCandidate(db:SupabaseClient,store:CupCatalogStore|null|undefined,inp
 
 /** Server composition only. A missing store cannot enable writes or reuse. */
 export function bindCupCatalog(db:SupabaseClient, store?:CupCatalogStore|null) {
-  const {review,load}=catalogDecisions(db,store,inspect)
+  const {review,load}=catalogDecisions(db,store,inspect,matchesRegistration)
   async function resolve(selection:CupLineSelection) {
     try {
       if(typeof window!=='undefined' || !store)return held('source')
@@ -608,7 +646,7 @@ async function inspectFilm(o:FilmCatalogOriginal,store:Pick<FilmCatalogStore,'re
 }
 
 export function bindFilmCatalog(db:SupabaseClient,store?:FilmCatalogStore|null){
-  const decisions=catalogDecisions(db,store,inspectFilm)
+  const decisions=catalogDecisions(db,store,inspectFilm,matchesFilmRegistration)
   async function candidate(input:CandidateIntent){
     const result=await catalogCandidate(db,store,input,'film-candidate',async(o,source)=>{
       if(o.registration!==undefined)return inspectFilm(o,source)
