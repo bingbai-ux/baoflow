@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { assignedCrmTarget } from '../../src/lib/growth/crm-account'
 import { CrmReadError } from '../../src/lib/growth/crm'
 import { createSalesPartner, readSalesOrder, type SalesPartnerSource } from '../../src/lib/growth/partner-orders'
+import { readRecordedOrder } from '../../src/lib/growth/outcome'
 import { readPartnerPosting, type PartnerPosting } from '../../src/lib/growth/partner-outcome'
 import type { Term } from '../../src/lib/leads/lead'
 import { conditions, director, facts, id, reviewer } from './growth'
@@ -162,12 +163,15 @@ export async function verifyPartnerHistory(db:ExerciseDB,crm:CrmCommands,identif
     assert.ok(logins)
     assert.equal((await identify())?.actor,ownerId)
     assert.equal((await logins.director())?.actor,conditions.directorId)
-    const current=await readSalesOrder(db,ownerId,claim,ref)
-    assert.ok(current)
-    assert.deepEqual(current.order,order)
+    const original=await readRecordedOrder({async agreement(actor,key){
+      assert.deepEqual(actor,sales)
+      assert.deepEqual(key,ref)
+      return (await readSalesOrder(db,actor.actorId,claim,key))?.order??null
+    }},sales,ref,history.invalidated)
+    assert.deepEqual(original,order)
     const selected={...claim,outcome:{...outcome,costJpy:facts.costJpy},
       expenses:[{id:701,basis:'additional' as const,jpy:60}]}
-    const issued=await readPartnerPosting(source,db,sales,[selected],selected,current.order,ref,posted,invoiceRevision)
+    const issued=await readPartnerPosting(source,db,sales,[selected],selected,original,ref,posted,invoiceRevision)
     assert.equal((await logins.director())?.actor,director.actorId)
     assert.equal((await identify())?.actor,ownerId)
     return issued
