@@ -30,6 +30,15 @@ export type Placement=Readonly<{
 }>
 export type PlacementCheck=(execution:{placement?:Placement;executedAt:number;observedAt:number})=>void
 
+// The assignment issuer retains the direct appointment at the decision
+// and its complete withdrawal history through checkedMs. A later grant
+// does not reinstate a withdrawn edition. No proxy resolution is implied.
+type Authority=Placement & Readonly<{
+  subject:Subject;actor:StaffScope;use:'advertising';action:'approve';decision:'allowed';approvedAt:number
+  appointmentId:string;appointmentRevision:number;direct:boolean;fromMs:number;untilMs:number
+  complete:true;checkedMs:number;withdrawnMs:number|null;invalidated:AbortSignal
+}>
+
 // Resolve the unique current record independently at each source, including
 // its own target period [fromMs, untilMs). No matching by a caller's edition,
 // dates or report. Abort the previous signal on every edit, including undo.
@@ -45,6 +54,7 @@ export interface CreativeApprovalReader {
   appointment?(actor:StaffScope,dealId:string,campaignId:string):Promise<Omit<Evidence,'materials'>&Readonly<{
     actorId:string;action:'approve';decision:'allowed'|'stopped'|'unknown'
   }>|null>
+  authority?(actor:StaffScope,dealId:string,campaignId:string):Promise<Authority|null>
   permission(actor:StaffScope,dealId:string,campaignId:string):Promise<Evidence&Readonly<{
     decision:'allowed'|'stopped'|'unknown'
   }>|null>
@@ -74,10 +84,11 @@ export async function checkCreativeApproval(reader:CreativeApprovalReader,actor:
   const subject:Subject={dealId,clientId,brandId,campaignId,revision:campaignRevision,medium,
     sku,specRevision,purpose,brandVersion,directorId,writerId,reviewerId,requestId,draftRevision,adoptedVersion,adoptedSeal}
   const brand=()=>checkAssignedBrand(scope.ownerDb,writerId,scope.target,brandId)
-  const {approval,permission,appointment}=reader
+  const {approval,permission,appointment,authority}=reader
   const guards:Array<(at:number)=>void>=[]
   function verify(at:number){
-    check(at>=start&&reader.approval===approval&&reader.permission===permission&&reader.appointment===appointment)
+    check(at>=start&&reader.approval===approval&&reader.permission===permission&&reader.appointment===appointment&&
+      reader.authority===authority)
     for(const guard of guards)guard(at)
   }
   function pin(row:Evidence){
@@ -123,6 +134,24 @@ export async function checkCreativeApproval(reader:CreativeApprovalReader,actor:
   if(permit.decision==='unknown')return missing
   check(permit.decision==='allowed')
   if(permit.revoked===null||approvalRow.revoked===null)return missing
+  const approved={approvalId:approvalRow.id,approvalRevision:approvalRow.revision,
+    permissionId:permit.id,permissionRevision:permit.revision}
+  if(!authority)return missing
+  verify(start)
+  const history=await authority.call(reader,actor,dealId,campaignId)
+  if(!history)return missing
+  const {invalidated,checkedMs,...retained}=history
+  check(validTime(checkedMs)&&checkedMs>=start&&checkedMs<duty.untilMs&&
+    stableRecord(retained)===stableRecord({...approved,subject,actor:{actorId:signer.actorId,role:'admin'},
+      use:'advertising',action:'approve',decision:'allowed',approvedAt:approvalRow.approvedAt,
+      appointmentId:duty.id,appointmentRevision:duty.revision,direct:true,fromMs:duty.fromMs,untilMs:duty.untilMs,
+      complete:true,withdrawnMs:null}))
+  const stamp=stableRecord(history)
+  guards.push(()=>{
+    requireActive(invalidated)
+    check(history.invalidated===invalidated&&stableRecord(history)===stamp)
+  })
+  verify(start)
   let originals:Awaited<ReturnType<typeof checkCreativeAssets>>|undefined
   if(assets||approvalRow.materials!==undefined||permit.materials!==undefined){
     if(!assets||!approvalRow.materials||!permit.materials)return missing
@@ -138,10 +167,10 @@ export async function checkCreativeApproval(reader:CreativeApprovalReader,actor:
   pin(latest)
   return (at:number,execution?:Parameters<PlacementCheck>[0])=>{
     verify(at)
+    check(checkedMs<=at)
     if(execution){
       const {placement,executedAt,observedAt}=execution
-      check(placement&&stableRecord(placement)===stableRecord({approvalId:approvalRow.id,
-        approvalRevision:approvalRow.revision,permissionId:permit.id,permissionRevision:permit.revision})&&
+      check(placement&&stableRecord(placement)===stableRecord(approved)&&
         validTime(executedAt)&&validTime(observedAt)&&executedAt>=approvalRow.approvedAt&&
         executedAt>=fromMs&&observedAt>=executedAt&&observedAt<=at&&observedAt<untilMs)
     }

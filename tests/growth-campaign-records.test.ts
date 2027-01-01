@@ -138,3 +138,17 @@ test('掲載承認の任命停止後は掲載許可の突合を保留し、観�
   assert.deepEqual(await s.open(),observed)
   s.unchanged()
 })
+
+test('K05 | 当時の任命原本が費用照会中に失効したら掲載照合だけ保留し、当時の観測を維持',async()=>{
+  const s=await scenario(true)
+  const {read,issue,historical}=s.placement()
+  issue()
+  const observed=await s.open()
+  assert.ok(observed.state==='adopted'&&observed.observation?.values)
+  s.records.accounting.signedConversion=async()=>{historical.stop.abort();return s.signed}
+  const held=await read()
+  assert.ok(historical.stop.signal.aborted)
+  assert.deepEqual([held.state,held.observation,held.costs,held.canPublish,held.canSpend],['hold',null,null,false,false])
+  assert.deepEqual(await s.open(),observed)
+  s.unchanged()
+})

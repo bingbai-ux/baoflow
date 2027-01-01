@@ -11,7 +11,7 @@ import { creativeTicket } from '../src/lib/growth/creative-receipt'
 import { AgentExercise } from '../src/lib/growth/engine'
 import { SalesFlow } from '../src/lib/growth/sales'
 import { accepted, director, event, id, mockPlanner, MockSales, pilot, reviewer } from './fixtures/growth'
-import { archiveFor, pair } from './fixtures/growth-creative'
+import { advertisingDuty, archiveFor, pair } from './fixtures/growth-creative'
 import { sales } from './fixtures/standard-cup'
 
 type Assignment=NonNullable<Awaited<ReturnType<CaseCreativeStore['current']>>>
@@ -100,8 +100,13 @@ async function adoptedCase(){
   const approvedBy={actorId:director.actorId,appointmentId:id(926),appointmentRevision:4}
   const approval={subject,id:id(917),revision:3,use:'advertising',decision:'approved',approvedAt:at,revoked:false,
     approvedBy,permissionId:permission.id,permissionRevision:permission.revision,fromMs,untilMs,invalidated:new AbortController().signal} as const
+  const duty=(approvalRevision:number,permissionRevision:number)=>advertisingDuty({
+    subject,approvedAt:at,fromMs,untilMs,appointmentId:id(926),appointmentRevision:4,
+    approvalId:id(917),approvalRevision,permissionId:id(916),permissionRevision},()=>now)
+  const historical=duty(3,2)
   let reads=0
   const reader:CreativeApprovalReader={
+    authority:historical.authority,
     async approval(user,deal,campaign){
       assert.deepEqual([user,deal,campaign],[director,dealId,campaignId])
       reads++
@@ -119,7 +124,7 @@ async function adoptedCase(){
     },
   }
   actor=director
-  return {dealId,desk,approval,permission,appointment,reader,at,untilMs,live,stats:()=>({reads,reportReads}),
+  return {dealId,desk,approval,permission,appointment,duty,historical,reader,at,untilMs,live,stats:()=>({reads,reportReads}),
     identify:(user:StaffScope)=>{actor=user},clock:(time:number)=>{now=time},
     read:(source=reader)=>desk(source).publication(dealId),snapshot:()=>structuredClone({link,version,row:saved.row})}
 }
@@ -174,6 +179,32 @@ test('掲載承認の決定者と任命を発行元で再読。署名時の対�
   assert.equal((await read()).state,'matched')
 })
 
+test('K05 | 現行の任命だけでは照合せず、承認当時の直接任命と取消履歴を最後まで確認する',async()=>{
+  const x=await adoptedCase(),before=x.snapshot()
+  const {reader,read,at,dealId,historical}=x
+  x.clock(at+10)
+  assert.deepEqual(await read({...reader,authority:undefined}),missing)
+  assert.deepEqual(await read({...reader,authority:async()=>null}),missing)
+  const original=await historical.authority(director,dealId,x.approval.subject.campaignId)
+  assert.ok(original)
+  for(const change of [{approvedAt:at-1},{approvalRevision:4},{permissionRevision:3},
+    {actor:sales},{actor:{...director,actorId:reviewer.actorId}},{direct:false},
+    {appointmentId:id(929)},{appointmentRevision:5},{fromMs:at+1},{untilMs:at+9},
+    {subject:{...original.subject,medium:'banner'}},{subject:{...original.subject,adoptedVersion:1}},
+    {checkedMs:at+9},{checkedMs:at+11},{withdrawnMs:at},{withdrawnMs:at+5}]){
+    assert.deepEqual(await read({...reader,authority:async()=>({...original,...change})}),hold)
+  }
+  assert.equal((await read()).state,'matched')
+  let reads=0
+  assert.deepEqual(await read({...reader,appointment:async()=>{
+    if(++reads===2)historical.stop.abort()
+    return x.appointment
+  }}),hold)
+  assert.equal(reads,2)
+  assert.deepEqual(await read(),hold)
+  assert.deepEqual(x.snapshot(),before)
+})
+
 test('広告原本の不足は未確認、別案件・旧版・媒体・目的・期間・撤回の不一致は保留',async()=>{
   const {approval,permission,reader,read,at}=await adoptedCase()
   for(const change of [{approval:async()=>null},{permission:async()=>null},
@@ -223,9 +254,11 @@ test('担当照会で写真・動画・3Dの原本と広告許諾、掲載承認
   }))
   let approved=structuredClone(files),permitted=structuredClone(files).reverse()
   let edition=1,readCount=0
+  let duty=x.duty(1,1)
   const withdraw=new AbortController()
   const source:CreativeApprovalReader={
     appointment:x.reader.appointment,
+    authority:(...args)=>duty.authority(...args),
     async approval(){return {...x.approval,revision:edition,permissionRevision:edition,
       materials:approved,invalidated:withdraw.signal}},
     async permission(){return {...x.permission,revision:edition,materials:permitted}},
@@ -294,6 +327,8 @@ test('担当照会で写真・動画・3Dの原本と広告許諾、掲載承認
   assert.equal(readCount,3)
   edition++
   approved=structuredClone(files)
+  assert.deepEqual(await read(),hold)
+  duty=x.duty(2,2)
   assert.deepEqual(await read(),matched())
   corrupt=true
   assert.deepEqual(await read(),hold)

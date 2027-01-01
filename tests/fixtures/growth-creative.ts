@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { bindingRecord, type GrowthArchive, type Saved } from '../../src/lib/growth/archive'
+import type { CreativeApprovalReader, Placement } from '../../src/lib/growth/creative-approval'
 import { AgentExercise } from '../../src/lib/growth/engine'
 import { readCreativeTask, type CampaignReceipt, type CreativeChoice } from '../../src/lib/growth/marketing'
 import { jobFor, SalesFlow, type SalesSource } from '../../src/lib/growth/sales'
@@ -7,6 +8,20 @@ import { dateInJapan } from '../../src/lib/leads/lead'
 import { accepted, alternateIdentity, campaignCosts, conditions, director, event, facts, id,
   mockPlanner, MockSales, pilot, referralRecord, reviewer } from './growth'
 import { paperCup, sales } from './standard-cup'
+
+type ReadAuthority=NonNullable<CreativeApprovalReader['authority']>
+type Appointment=NonNullable<Awaited<ReturnType<ReadAuthority>>>
+// Synthetic issuer, captured once outside the approval and placement readers.
+export function advertisingDuty(original:Placement & Pick<Appointment,'subject'|'appointmentId'|
+  'appointmentRevision'|'approvedAt'|'fromMs'|'untilMs'>,now:()=>number|Promise<number>){
+  const retained=structuredClone(original),stop=new AbortController()
+  const authority:ReadAuthority=async(actor,deal,campaign)=>{
+    assert.deepEqual([actor,deal,campaign],[director,retained.subject.dealId,retained.subject.campaignId])
+    return {...structuredClone(retained),actor:{...director},use:'advertising',action:'approve',decision:'allowed',
+      direct:true,complete:true,checkedMs:await now(),withdrawnMs:null,invalidated:stop.signal}
+  }
+  return {authority,stop}
+}
 
 // Existing G05 draft, independent review and measured order. The archive is
 // an in-memory stand-in for the same receipt, not an additional choice ledger.

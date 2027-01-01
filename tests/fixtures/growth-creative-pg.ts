@@ -20,7 +20,7 @@ import { verifyStaffLibrary } from './growth-library-pg'
 import { verifyAdoptedOutcome } from './growth-outcome-pg'
 import { prepareCreativeQuota } from './growth-quota-pg'
 import { accepted, director, mockPlanner, pilot, reviewer } from './growth'
-import { pair } from './growth-creative'
+import { advertisingDuty, pair } from './growth-creative'
 import { paperCup, sales } from './standard-cup'
 
 type Identify=NonNullable<Parameters<typeof createCaseCreativeHandoff>[1]>
@@ -374,13 +374,13 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       const publication=()=>connection(manager,director,updated).desk.publication(dealId)
       const limits={canApprove:false,canPublish:false,canContact:false,canOrder:false,canSpend:false}
       assert.deepEqual(await publication(),{...limits,state:'unconfirmed'})
-      const stopAd=new AbortController(),permissionId=randomUUID()
+      const stopAd=new AbortController(),permissionId=randomUUID(),approvalId=randomUUID()
       const fromMs=at,untilMs=at+3600000
       const endDuty=new AbortController(),appointmentId=randomUUID()
       const appointmentFor=(id:string,signal:AbortSignal)=>({id,revision:1,actorId:director.actorId,action:'approve',
         decision:'allowed',subject:structuredClone(subject),use:'advertising',fromMs,untilMs,revoked:false,invalidated:signal} as const)
       const duty=appointmentFor(appointmentId,endDuty.signal)
-      const placement={subject:structuredClone(subject),id:randomUUID(),revision:1,use:'advertising',
+      const placement={subject:structuredClone(subject),id:approvalId,revision:1,use:'advertising',
         approvedBy:{actorId:director.actorId,appointmentId,appointmentRevision:1},
         fromMs,untilMs,approvedAt:at,decision:'approved',permissionId,permissionRevision:2,
         revoked:false,invalidated:stopAd.signal} as const
@@ -388,6 +388,8 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
         fromMs,untilMs,decision:'allowed',revoked:false,invalidated:new AbortController().signal} as const
       const access={approval:0,appointment:0,permission:0}
       approval={
+        authority:advertisingDuty({subject,appointmentId,appointmentRevision:1,approvedAt:at,fromMs,untilMs,
+          approvalId,approvalRevision:1,permissionId,permissionRevision:2},()=>databaseTime(db)).authority,
         async appointment(actor,deal,id){
           access.appointment++
           assert.deepEqual([actor,deal,id],[director,dealId,campaignId])
@@ -451,6 +453,8 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
         approvedBy:{actorId:director.actorId,appointmentId:photoDutyId,appointmentRevision:1},
         untilMs:adPermit.untilMs,materials:[{...material}],invalidated:new AbortController().signal}
       approval={
+        authority:advertisingDuty({...captured,subject,appointmentId:photoDutyId,appointmentRevision:1,
+          approvedAt:at,fromMs,untilMs},()=>databaseTime(db)).authority,
         async appointment(actor,deal,id){
           verifyDirector(actor,deal,id)
           return photoDuty

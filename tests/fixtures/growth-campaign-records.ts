@@ -10,7 +10,7 @@ import { creativeTicket } from '../../src/lib/growth/creative-receipt'
 import { AgentExercise } from '../../src/lib/growth/engine'
 import { SalesFlow } from '../../src/lib/growth/sales'
 import { accepted, campaignCosts, director, event, facts, id, mockPlanner, MockSales, pilot, reviewer } from './growth'
-import { archiveFor, measured, pair } from './growth-creative'
+import { advertisingDuty, archiveFor, measured, pair } from './growth-creative'
 import { priceBook, sales } from './standard-cup'
 
 // All external evidence, CRM and login reads are synthetic. The observations
@@ -204,8 +204,12 @@ export async function scenario(revised=false){
       approvedAt:at,revoked:false,invalidated}
     const appointment={id:id(954),revision:1,subject:structuredClone(subject),actorId:directorId,action:'approve',
       use:'advertising',decision:'allowed',fromMs:at,untilMs:at+10000,revoked:false,invalidated:liveAppointment.signal} as const
+    const stamp={approvalId:id(952),approvalRevision:6,permissionId:id(951),permissionRevision:5}
+    const historical=advertisingDuty({...stamp,subject,appointmentId:id(954),appointmentRevision:1,
+      approvedAt:at,fromMs:at,untilMs:at+10000},()=>clock)
     let lookups=0
     const reader:CreativeApprovalReader={
+      authority:historical.authority,
       async appointment(actor,d,c){
         assert.deepEqual([actor,d,c],[director,dealId,campaignId])
         return appointment
@@ -220,14 +224,13 @@ export async function scenario(revised=false){
         return permit
       },
     }
-    const stamp={approvalId:id(952),approvalRevision:6,permissionId:id(951),permissionRevision:5}
     const signedStamp={...stamp,mediaRevision:1}
     function issue(){
       for(const row of [channel.execution,conversion.execution,execution])Object.assign(row,{placement:{...stamp}})
       Object.assign(signed.conversion.media,{placement:signedStamp})
     }
     return {read:(actor:StaffScope=director)=>desk(actor,records,reader,assets).reconcile(dealId),
-      count:()=>lookups,issue,approval,signedStamp,livePermission,liveAppointment}
+      count:()=>lookups,issue,approval,signedStamp,livePermission,liveAppointment,historical}
   }
   return {bill,order,placement,usage:(actor:StaffScope=director)=>desk(actor,records).usage(dealId),
     open:(actor=director)=>desk(actor,records).open(dealId),records,reads,channel,conversion,signed,
