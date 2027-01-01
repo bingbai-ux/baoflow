@@ -198,13 +198,12 @@ export function createSalesWorkflow(runtime:SalesRuntime|null=null,identify:type
   }
   // This is the sales-side reading of the record. It cannot reserve, run or
   // confirm a draft. Never substitute the account task after a failed lookup.
-  async function caseTask(dealId:string){
+  async function caseGuidance(dealId:string){
     const item=(note:string,action:string,dueOn:string|null=null)=>({...limits,note,action,dueOn})
-    const check=item('受付内容を確認できません','元の相談で担当と利用の許可を確認してください')
-    if(!canonicalId(dealId))return check
+    if(!canonicalId(dealId))return null
     if(!runtime){
       const result=await inbox.accountTask(dealId)
-      return result.next?item('相談記録',result.next):check
+      return result.next?item('相談記録',result.next):null
     }
     const state=await lookup(dealId)
     if(state.state==='queued'||state.state==='reserved')
@@ -222,15 +221,20 @@ export function createSalesWorkflow(runtime:SalesRuntime|null=null,identify:type
         const entry=await continuation.followUp(dealId)
         if(entry.state==='recorded')return item('次の対応を記録済み','元の相談で次の対応を確認してください',entry.dueOn)
       }
-      return state.reason==='result-unknown'?item('結果が未確認です','再作成せず元の受付を確認してください'):check
+      return state.reason==='result-unknown'?'unknown' as const:null
     }
     const saved=await inbox.salesResult(dealId)
-    if(saved.state!=='recorded')return check
+    if(saved.state!=='recorded')return null
     if(saved.decision!=='recommend')
       return item(saved.reason??'独立審査で保留','相談記録と未確認の条件を照合してください',saved.dueOn)
     if(saved.receivedAt===null)
       return item('審査済み・引取前','審査した原稿と申し送りを確認してください',saved.dueOn)
     return item('社内引取済み・未送信','相談に記録した次の対応を確認してください',saved.dueOn)
+  }
+  async function caseTask(dealId:string){
+    const result=await caseGuidance(dealId)
+    if(result==='unknown')return {...limits,note:'結果が未確認です',action:'再作成せず元の受付を確認してください',dueOn:null}
+    return result??{...limits,note:'受付内容を確認できません',action:'元の相談で担当と利用の許可を確認してください',dueOn:null}
   }
   // Owner-only references for an existing ticket. Never issue a job or
   // return a prior draft, a customer's contact, an approval or a free note.
@@ -249,5 +253,5 @@ export function createSalesWorkflow(runtime:SalesRuntime|null=null,identify:type
       return await task.references()
     }catch{return held}
   }
-  return {inbox,request,lookup,claimDraft,recover,processClaim,caseTask,brandTask,...continuation}
+  return {inbox,request,lookup,claimDraft,recover,processClaim,caseTask,caseGuidance,brandTask,...continuation}
 }

@@ -1063,6 +1063,11 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   for(const k of ['ownerId','reviewerId','ref','evidence','evidenceVersion'])delete record[k]
   const {connectAssignedSales,createAssignedSalesCase}=require('../src/lib/growth/sales-owner.ts')
   const source=()=>assignedSource(left,assignment,readEvidence,revoked.signal)
+  const resolveSales=async(staff,selected)=>staff.actor===assignment.ownerId&&selected===dealId?source():null
+  const caseNext=session=>{
+    const {createCaseNext}=require('../src/lib/growth/operations-sales.ts')
+    return createCaseNext(resolveSales,session.identify)(dealId)
+  }
   const assigned=()=>connectAssignedSales({...source(),ownerId:assignment.ownerId,dealId})
   const runtimeForRequest=()=>assignedOnly?assigned().runtime:createSalesRuntime({
     ownerDb:async actor=>actor===assignment.ownerId?left:null,storage,policy:pilot,planner:model,
@@ -1255,6 +1260,22 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   assert.equal((await reopened.inbox.brief(dealId)).intake.permission,'allowed')
   assert.deepEqual(await reopened.caseTask(dealId),{...safe,note:'社内引取済み・未送信',
     action:'相談に記録した次の対応を確認してください',dueOn:follow.dueOn})
+  if(salesAssigned){
+    step='case / handoff shows one private case action, preserving any existing operational priority'
+    const {createOperationsInbox}=require('../src/lib/growth/operations-inbox.ts')
+    const operations=await createOperationsInbox({},reentry.identify).next(dealId)
+    const summary=await caseNext(reentry)
+    if(operations.status==='clear'){
+      // A closed shape keeps draft text, personal details and actual costs out.
+      assert.deepEqual(summary,{...safe,canSend:false,status:'review',reminder:null,next:{
+        party:'us',path:'/leads/'+lead.leadId,reason:'社内引取済み・未送信',
+        action:'相談に記録した次の対応を確認してください',
+        ...(follow.dueOn?{dueOn:follow.dueOn,zone:'Asia/Tokyo'}:{})}})
+    }else{
+      assert.ok(operations.next)
+      assert.deepEqual(summary,operations)
+    }
+  }
   assert.deepEqual(await submit(reentry,take),denied)
   assert.equal((await reopened.request(dealId)).state,'handed')
   if(assignedOnly){
@@ -1316,6 +1337,10 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   }
   await reentry.signOut()
   assert.deepEqual(await submit(reentry,lookup),denied)
+  if(salesAssigned){
+    step='case / signed-out owner cannot see the previous schedule'
+    assert.deepEqual(await caseNext(reentry),{...safe,canSend:false,status:'hold',reason:'access',next:null,reminder:null})
+  }
   step='case / new login recovers the same #9 event, old draft stays closed'
   const fresh=await signIn()
   const resumed=createSalesWorkflow(runtime,fresh.identify,permit)
@@ -1336,15 +1361,17 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   const nextWork=()=>{
     const {createOperationsInbox}=require('../src/lib/growth/operations-inbox.ts')
     const {bindSalesOperation}=require('../src/lib/growth/operations-sales.ts')
-    const sales=bindSalesOperation(async(staff,selected)=>
-      staff.actor===assignment.ownerId&&selected===dealId?source():null)
+    const sales=bindSalesOperation(resolveSales)
     return createOperationsInbox({sales},fresh.identify).next(dealId)
   }
   if(salesAssigned){
     step='case / fresh owner sees the recorded action and date on the original enquiry'
-    assert.deepEqual(await nextWork(),{...safe,canSend:false,status:'review',reminder:null,
+    const personal=await nextWork()
+    assert.deepEqual(personal,{...safe,canSend:false,status:'review',reminder:null,
       next:{party:'us',action:form.nextAction,dueOn:form.dueOn,zone:'Asia/Tokyo',
         path:'/leads/'+lead.leadId,reason:'営業担当が記録した次の対応'}})
+    step='case / same date and lead, one fixed instruction without the free-text entry or cost'
+    assert.deepEqual(await caseNext(fresh),{...personal,next:{...personal.next,action:'相談に記録した次の対応を確認'}})
   }
   if(creativeRevision){
     // An explicit new sales admission is required by the registeredAt check.
@@ -1380,7 +1407,9 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   assert.equal((await createPartnerDesk(null,fresh.identify)(dealId)).status,'hold')
   if(salesAssigned){
     step='case / shared-contact stop also hides the recorded work on a fresh inbox read'
-    assert.deepEqual(await nextWork(),{...safe,canSend:false,status:'hold',reason:'changed',next:null,reminder:null})
+    const stopped={...safe,canSend:false,status:'hold',reason:'changed',next:null,reminder:null}
+    assert.deepEqual(await nextWork(),stopped)
+    assert.deepEqual(await caseNext(fresh),stopped)
   }
   await fresh.signOut()
   if(!assignedOnly)assert.equal(attempts,1)

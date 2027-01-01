@@ -2,6 +2,7 @@ import type { GrowthDecision, NextTask } from '../contracts/work'
 import { decisions, type EvidenceState, type Reference } from '../leads/evidence'
 import { nextLeadTask, referralCheck, type LinkedDeal, type Phase } from '../leads/lead'
 import { staffForLeads } from '../leads/repository'
+import { stableRecord } from './archive'
 import type { CrmTarget } from './crm'
 import { requireTool } from './engine'
 import { canonicalId } from './lead'
@@ -73,7 +74,7 @@ async function project({actor,db}:Staff,leadId:string,dealId:string,version:numb
     throw new Hold('mismatch')
   if(binding.action==='link')throw new Hold('linked')
   if(binding.action!=='project')throw new Hold('mismatch')
-  return {opened:opening.created_at,linked:binding.created_at}
+  return {opened:opening.created_at,linked:binding.created_at,requestId:opening.request_id}
 }
 
 // Server-only. A checked intake reports current CRM state, never a draft,
@@ -115,6 +116,23 @@ export async function readSalesAccountTask(dealId:string,identify:typeof staffFo
   if('account' in view&&view.account)return view.account
   return {...restricted,status:'hold',next:null,
     reason:view.intake.status==='hold'?view.intake.reason:'permission'} as const
+}
+
+// Server-only comparison for the ordinary case page. The account check
+// requires exactly one case. A date without its exact follow receipt is
+// never promoted from the enquiry queue into a case reminder.
+// Keep the opening receipt and contact inside the reader.
+export async function readAccountOperation(dealId:string,clientId:string,identify:typeof staffForLeads){
+  const view=await inspect(dealId,identify,true)
+  if(!('binding' in view)||view.binding?.lead.clientId!==clientId||!view.account)return null
+  const {binding,account}=view
+  const action=account.next
+  if(!action)return null
+  return async()=>{
+    const now=await inspect(dealId,identify,true)
+    if(stableRecord(view)!==stableRecord(now))return null
+    return {leadId:binding.lead.leadId,action,dueOn:null}
+  }
 }
 
 function directory(first:EvidenceState,last:EvidenceState,contactId:string,project:string|null){
@@ -172,7 +190,7 @@ async function inspect(target:CrmTarget|string,identify:typeof staffForLeads,acc
       (pinned&&leadId!==pinned.lead.leadId))throw new Hold('mismatch')
     const before=await assigned(staff,leadId,clientId,pinned?.lead.version,account)
     const {leadVersion:version}=before
-    const {opened,linked}=await project(staff,leadId,dealId,version,link.data,pinned?.requestId)
+    const {opened,linked,requestId}=await project(staff,leadId,dealId,version,link.data,pinned?.requestId)
     const current=account?staff:await identify()
     if(!current||current.actor!==actor)throw new Hold('unassigned')
     type Db=Staff['db']
@@ -269,7 +287,8 @@ async function inspect(target:CrmTarget|string,identify:typeof staffForLeads,acc
       deal.data.brand_id!==confirmed.data.brand_id)throw new Hold('stale')
     const brand=confirmed.data.brand_id
     if(brand!==null&&typeof brand!=='string')throw new Hold('unavailable')
-    return {...brief,account:directory(first.state,state,contactId,brand)}
+    const binding:CrmTarget={dealId,requestId,evidenceVersion,lead:{leadId,clientId,contactId,version}}
+    return {...brief,account:directory(first.state,state,contactId,brand),binding}
   }catch(error){
     return withheld(error instanceof Hold?error.reason:'unavailable')
   }
