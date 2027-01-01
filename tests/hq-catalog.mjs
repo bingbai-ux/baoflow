@@ -4,10 +4,10 @@
 import assert from 'node:assert/strict'
 import {randomUUID} from 'node:crypto'
 import {isDeepStrictEqual as same} from 'node:util'
-import {bindCupCatalog,readAdoptedCup,readCustomerCupStudio} from '../src/lib/product/catalog-adoption.ts'
+import {bindCupCatalog,bindFilmCatalog,readAdoptedCup,readCustomerCupStudio} from '../src/lib/product/catalog-adoption.ts'
 import {customerWorkspace} from '../src/lib/portal/customer-workspace.ts'
 import {sampleD1} from '../src/lib/product/catalog.ts'
-import {book,digest} from './fixtures/product-adoption.ts'
+import {book,digest,filmProposal} from './fixtures/product-adoption.ts'
 import {factoryPacking,paperCup} from './fixtures/standard-cup.ts'
 
 /** @returns {Promise<import('../src/lib/product/catalog-adoption.ts').CupCatalogCandidate>} */
@@ -44,9 +44,53 @@ function supplement(original){
     product:{...product,specification:{...product.specification,drawing:drawingRef}}}
 }
 
+// One independent supplier line, retained in memory for this exercise.
+async function verifyFilm(staff,client,actorId){
+  const {proposal}=await filmProposal()
+  const {id}=proposal
+  /** @typedef {import('../src/lib/product/catalog-adoption.ts').FilmCatalogStore} FilmStore */
+  /** @type {Awaited<ReturnType<FilmStore['read']>>} */
+  let retained=null
+  let reads=0,saves=0,decisions=0
+  /** @type {FilmStore} */
+  const store={
+    async proposal(key){reads++;return id===key?proposal:null},
+    async read(key){return key===id?retained:null},
+    async register(expected,by){
+      if(retained||by!==actorId||!same(expected,proposal))return 'conflict'
+      saves++
+      retained={original:structuredClone(expected),decision:null}
+      return 'saved'
+    },
+    async forQuote(){return null},
+    async decide(){decisions++;return 'conflict'},
+  }
+  const lookup=/** @type {const} */({id,action:'inspect'})
+  assert.equal((await bindFilmCatalog(client,store).candidate(lookup)).state,'held')
+  assert.equal(reads,0)
+  const desk=bindFilmCatalog(staff,store)
+  const preview=await desk.candidate(lookup)
+  assert.equal(preview.state,'candidate')
+  assert.deepEqual(preview.spec.fields,{layers:'PET/PE',width:350,thickness:60})
+  assert.deepEqual([preview.spec.unit,preview.spec.minimumUnits],['kg',100])
+  const save=/** @type {const} */({id,action:'register',candidateKey:preview.candidateKey})
+  const saved=await desk.candidate(save)
+  assert.deepEqual(saved,{...preview,state:'registered'})
+  const next=bindFilmCatalog(staff,store)
+  assert.deepEqual(await next.candidate(lookup),saved)
+  assert.deepEqual(await next.candidate(save),saved)
+  const review=await next.review(lookup)
+  assert.equal(review.state,'review')
+  assert.equal(review.checked.state,'held')
+  assert.equal((await next.review({id,action:'adopt',reviewKey:review.reviewKey})).state,'held')
+  assert.deepEqual([saves,decisions],[1,0])
+  console.log('PASS HQ film / assigned admin retained one synthetic film row and material. Missing drawing blocks adoption. Buyer excluded.')
+}
+
 export async function verifyCatalog({staff,client,actorId}){
   assert.ok(process.env.BAO_TEST_STACK==='isolated'&&staff!==client&&actorId&&
     [staff,client].every(db=>['http://127.0.0.1:56081','http://127.0.0.1:56081/'].includes(db.supabaseUrl)))
+  await verifyFilm(staff,client,actorId)
   const original=await sampleProposal()
   const {id}=original
   /** @typedef {import('../src/lib/product/catalog-adoption.ts').CupCatalogStore} Store */
