@@ -593,7 +593,15 @@ ${factory}
   expect(settlement).toMatchObject({state:'held',review:null,canPay:false,canRetry:false,canPost:false,
     purchase:{agreedUsd:'10.0000',reportedUsd:'10.0000',receivedUsd:'10.0000'}})
   expect((await readPurchaseSettlement(client,picked,date(),null)).purchase).toBeNull()
-  ${supplierScreen?'const showSupplier=':''}await verifyPairJournals({staff,client,supplier,company,dealId,agreementId,journalIds,asOf:date()})${supplierScreen?`
+  const {tsImport:loadClock}=await import('tsx/esm/api')
+  const {withInvoiceClock}=await loadClock(resolve(testInfo.file,'../../hq-checkout-session.mjs'),testInfo.file)
+  ${supplierScreen?'const showSupplier=':''}await (async()=>{
+    const cwd=process.cwd()
+    try{
+      process.chdir(${JSON.stringify(root)})
+      return await verifyPairJournals({staff,client,supplier,company,dealId,agreementId,journalIds,asOf:date(),withInvoiceClock})
+    }finally{process.chdir(cwd)}
+  })()${supplierScreen?`
   const previous=process.cwd()
   try{
     process.chdir(${JSON.stringify(root)})

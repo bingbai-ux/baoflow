@@ -388,7 +388,7 @@ async function verifyAssignedCosts(staff,client,scope,owners,supplier){
   check((await denied.inspect(...args)).need==='assignment'&&!consulted,'buyer cannot load the cost records')
 }
 
-async function exercise({staff,client,supplier,company,dealId,agreementId,journalIds,asOf},actorId){
+async function exercise({staff,client,supplier,company,dealId,agreementId,journalIds,asOf,withInvoiceClock},actorId){
   check(isoDay(asOf)&&journalIds.length===2&&['orderId','termsId','reportId','receiptId'].every(field=>
     journalIds.every(r=>id(r[field]))&&journalIds[0][field]!==journalIds[1][field]),'two independent sets of original IDs')
   const start=await beginReceiptCheck(staff,dealId,asOf,null,true,null,true)
@@ -512,7 +512,7 @@ async function exercise({staff,client,supplier,company,dealId,agreementId,journa
   await verifyCatalog({staff,client,actorId})
   console.log('PASS HQ catalog / pending sample retained. Later synthetic drawing and rights on a separate version. Admin adopted, buyer read only, revoked source held.')
   const {verifyCashClose}=await import('./hq-cash-close.mjs')
-  await verifyCashClose({staff,client,scope,offer,start,syntheticRecords})
+  await verifyCashClose({staff,client,scope,offer,start,syntheticRecords,withInvoiceClock})
 
   // Keep the two retained owners, including each independent correction.
   // The isolated browser exercise opts in only after the ordinary page read.

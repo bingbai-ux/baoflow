@@ -7,7 +7,7 @@ import {CashPositionReader,cashDetailDigest,cashPostingDigest} from '../src/lib/
 import {bindCaseCashReview,collectionInvoice,readCurrentCaseFinance} from '../src/lib/finance/customer-receipts.ts'
 import {depositExample,incomeExample} from './hq-deposit.mjs'
 import {CollectionObservations,mockSources} from '../src/lib/finance/collections.ts'
-import {bindCurrentCaseCollections} from '../src/lib/finance/issued-collections.ts'
+import {bindAssignedInvoiceReview,bindCurrentCaseCollections} from '../src/lib/finance/issued-collections.ts'
 import {stableSnapshot} from '../src/lib/finance/check.ts'
 import {readStorageAccounting} from '../src/lib/finance/storage-bill.ts'
 import {syntheticMonth,syntheticClosing,withSyntheticMonth} from './hq-order-stock.mjs'
@@ -83,7 +83,7 @@ function publish(page,scope,trial,until=null,anotherSale=false){
   return {page,index,latest:{head,indexDigest},originals,close}
 }
 
-export async function verifyCashClose({staff,client,scope,offer,start,syntheticRecords}){
+export async function verifyCashClose({staff,client,scope,offer,start,syntheticRecords,withInvoiceClock}){
   const {ref,actorId,companyId,asOf,invoiceKey,orders}=scope
   const {order,data,key}=await collectionInvoice(staff,ref.dealId,asOf)
   const [report]=data.reports
@@ -188,8 +188,7 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
     dayReads++
     return {key,databaseDay:asOf,observedAt:new Date().toISOString(),invalidated:guard.signal}
   }}
-  const join=(db,exported=deposit)=>bindCurrentCaseCollections(db,{
-    calendar,
+  const ledgers=exported=>({
     provider:{...provider,async payments(selected,day){
       paymentReads++
       return provider.payments(selected,day)
@@ -204,6 +203,7 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
     }},
     closing:income,funding:resolve(),
   })
+  const join=(db,exported=deposit)=>bindCurrentCaseCollections(db,{calendar,...ledgers(exported)})
   const joined=join(staff)
   const held=result=>result.statement===null&&result.review?.bank===null&&result.funding.position===null&&
     result.receipts.state==='read'&&result.receipts.customer.netJpy===5573
@@ -258,6 +258,27 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
     same(settled.payment?.bank,{netJpy:5573,matchedEntries:1})&&'finance' in settled&&
     same(settled.finance,{position:result.funding.position,bank:result.review?.bank,statement:result.statement}),
     'the paid invoice matches the same single bank credit, corrections and month')
+  // The real test DB day is sampled on the assigned administrator's own
+  // invoice. The bank and funding owners are still separate test records.
+  await withInvoiceClock(staff,key,async (clock,session)=>{
+    const row=await clock.sample(key)
+    check(row&&same(row.key,key)&&!row.invalidated.aborted,'current two-order invoice for administrator')
+    const dayInJapan=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tokyo'}).format(Date.parse(row.observedAt))
+    check(dayInJapan===asOf,'current Japan date')
+    const before=[paymentReads,bankReads,journalReads,selectedBooks,lookups,dayReads]
+    const finance=bindAssignedInvoiceReview(staff,ref.dealId,session,ledgers(deposit))
+    const payment=await finance.collections(),position=await finance.cash()
+    if(row.databaseDay===asOf){
+      check(payment.state==='read'&&payment.invoice?.netJpy===5573&&same(payment.finance,settled.finance)&&
+        same(position,closed)&&dayReads===before[5],'one clock for collections and case cash')
+    }else{
+      check(payment.state==='held'&&!payment.payment&&!('finance' in payment)&&same(position,excluded)&&
+        same(before,[paymentReads,bankReads,journalReads,selectedBooks,lookups,dayReads]),
+        'different DB date stops before contacting account and cash owners')
+    }
+    console.log('PASS HQ assigned invoice / two orders, one invoice. DB '+row.databaseDay+' Japan '+dayInJapan+
+      (row.databaseDay===asOf?' matched, both account views reconciled.':' differed, both held before bank and funding.'))
+  })
   const after=days=>new Date(Date.parse(asOf)+days*86400000).toISOString().slice(0,10)
   const [movement]=deposit.credits
   const originalLookups=[lookups,selectedBooks]

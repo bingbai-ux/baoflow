@@ -79,8 +79,8 @@ async function inSession(run){
   try{return await run(db)}finally{await db.end()}
 }
 
-// Read the isolated exercise with the same restricted sales fixture as
-// hq-reconcile. Only this fixed observation is exposed to the test runner.
+// Use the assigned staff fixture (sales or administrator) for this case.
+// Only this fixed observation is exposed to the isolated test runner.
 // No token is forwarded and no invoice, credential or timezone is changed.
 export async function withInvoiceClock(staff,selected,review){
   issuerPath()
@@ -99,7 +99,7 @@ export async function withInvoiceClock(staff,selected,review){
         declare owner_id uuid;
         begin
           select d.sales_user_id into strict owner_id from public.deals d
-          join public.profiles p on p.id=d.sales_user_id and p.role::text='sales'
+          join public.profiles p on p.id=d.sales_user_id and p.role::text in ('sales','admin')
           where d.id=${target} and d.sales_user_id=${employee} and d.deal_name='コーヒースタンド 紙カップ';
           perform set_config('request.jwt.claims',jsonb_build_object('sub',owner_id,'role','authenticated')::text,true);
         end $fixture$;
@@ -111,7 +111,7 @@ export async function withInvoiceClock(staff,selected,review){
         return {rows:await db.query("select coalesce(jsonb_agg(r),'[]'::jsonb) from ("+
           invoiceDaySql.replaceAll('$1::uuid',target)+') r','read assigned invoice day')}
       }}
-      await review(bindInvoiceClock(session))
+      await review(bindInvoiceClock(session),session)
     }finally{
       open.abort()
       await db.query('rollback;select true','finish invoice observation')
