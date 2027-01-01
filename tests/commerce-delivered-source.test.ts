@@ -6,7 +6,7 @@ import { emptyBasket, readBasket, repeatSelection, saveBasket } from '../src/lib
 import { confirmCheckout, reviewCart, selectLine } from '../src/lib/commerce/checkout'
 import { bindCustomerReorder, bindIssuedCustomerReorder, readCustomerReorderReceipt,
   type CustomerReorderTransact } from '../src/lib/commerce/customer-reorder'
-import { readDeliveredSource } from '../src/lib/commerce/delivered-source'
+import { readCustomerDocumentTotals, readDeliveredSource } from '../src/lib/commerce/delivered-source'
 import { reviewFingerprint, type CheckedDraft } from '../src/lib/commerce/draft'
 import type { HistoryTransaction, IssuedReceipt } from '../src/lib/commerce/history'
 import type { ReorderPort } from '../src/lib/commerce/reorder'
@@ -69,10 +69,13 @@ function local(x:Input,visit?:Visit,missingCount?:string){
     assert.equal(init?.method,name===packets?'GET':'POST')
     if(name!==packets){
       const args=JSON.parse(String(init?.body))
-      assert.deepEqual(args,name===account?{p_dates:true}:name===documents?{p_active_only:true}:
-        {p_actor:'client',p_order_id:order})
+      if(name===queue){
+        assert.ok(x.account.payload.orders.some(o=>o.id===args.p_order_id))
+        assert.deepEqual(args,{p_actor:'client',p_order_id:args.p_order_id})
+        return Response.json(x.orders.filter(o=>o.id===args.p_order_id))
+      }
+      assert.deepEqual(args,name===account?{p_dates:true}:{p_active_only:true})
     }
-    if(name===queue)return Response.json(x.orders)
     assert.match(new Headers(init?.headers).get('prefer')??'',/count=exact/)
     let rows:unknown[]=[x.account,x.case]
     if(name!==account){
@@ -102,6 +105,84 @@ function local(x:Input,visit?:Visit,missingCount?:string){
     }}} as unknown as Parameters<typeof readDeliveredSource>[0]
   return {db,calls,read:(sourceId=deal)=>readDeliveredSource(db,sourceId)}
 }
+
+function multiCase(){
+  const x=example()
+  for(const p of x.packets){
+    const s=p.snapshot
+    s.lines.push({name:'合成ふた',variant:'小',quote_id:id(70),variant_id:id(71),quantity:'50',quantity_unit:'個',
+      unit_jpy:'10.02',net:'501',gross:'552'})
+    // 2,787 + 552 = 3,339. The signed invoice rounds once on 3,034.
+    Object.assign(s,{subtotal:'3034',tax:'304',total:'3338'})
+    Object.assign(s.payment_conditions,{upfront_jpy:'1669',shipment_required_jpy:'1669',total_jpy:s.total})
+  }
+  for(const d of x.documents)d.total='3338'
+  const first=x.orders[0]
+  const extra={...first,id:id(72),item_name:'合成ふた 小',quantity:50,
+    plans:[{...first.plans[0],id:id(73),shipping_ref:'便4',quantity:50,accepted:50}]}
+  x.orders.push(extra)
+  x.account.payload.orders.push(structuredClone(extra))
+  Object.assign(x.account.payload.dates[deal],{planCount:4,receivedCount:4})
+  return x
+}
+
+test('2明細4便。行ごとの合算と1円異なる請求書の税・合計だけ読める。1明細の再注文には流さない',async()=>{
+  const x=multiCase(),before=structuredClone(x)
+  const {db,calls}=local(x)
+  assert.deepEqual(await readCustomerDocumentTotals(db,deal),{
+    state:'read',scope:'documents',subtotalJpy:3034,taxJpy:304,totalJpy:3338,canReorder:false})
+  assert.equal(calls.filter(k=>k===queue).length,4)
+  for(const name of ['user',account,documents,packets])assert.equal(calls.filter(k=>k===name).length,2)
+  assert.deepEqual(await readDeliveredSource(db,deal),{state:'held'})
+  assert.deepEqual(await readCustomerDocumentTotals(local(example()).db,deal),{state:'held'})
+  assert.deepEqual(x,before)
+})
+
+test('複数明細の同額差替え・片側欠落・重複・税の誤集計・取消・再発行・検収保留を区別する',async()=>{
+  const changes:Change[]=[
+    x=>x.packets[1].snapshot.lines[1].quote_id=id(74),x=>x.packets[0].snapshot.lines[1].variant_id=id(75),
+    x=>x.packets[0].snapshot.lines[1].name='差替え',x=>x.packets[1].snapshot.lines.pop(),
+    x=>x.packets.forEach(p=>p.snapshot.lines[1].quote_id=id(10)),
+    x=>x.packets.forEach(p=>p.snapshot.lines[1].variant_id=id(11)),
+    x=>x.packets.forEach(p=>p.snapshot.lines[1].unit_jpy='10.01'),
+    x=>x.packets.forEach(p=>p.snapshot.lines[1].gross='553'),
+    x=>x.packets.forEach(p=>p.snapshot.tax='305'),
+    x=>x.packets[1].snapshot.revision=id(76),x=>x.packets[1].status='cancelled',
+    x=>x.packets[0].status='superseded',x=>x.packets[0].approval_packet_id=id(77),
+    x=>Object.assign(x.packets[0].snapshot,{replaces_packet_id:id(78),reissue_kind:'terms_only'}),
+    x=>Object.assign(x.packets[0].snapshot,{payment_origin_packet_ids:[id(78)]}),
+    x=>Object.assign(x.packets[1].snapshot,{reprices_invoice_id:id(78),payment_carry_jpy:'0'}),
+    x=>x.documents[1].stage='revision',x=>x.documents[0].stage='pending',x=>x.packets.pop(),
+    x=>x.login=id(78),x=>x.documents[0].company_id=id(75),x=>x.packets[1].client_id=id(75),
+    x=>x.orders[1].plans[0].accepted=49,x=>x.orders[1].case_id=id(79),x=>x.orders.pop(),
+    x=>x.orders[1].quantity=51,x=>x.orders[1].plans[0].delivered=false,
+    x=>x.account.payload.dates[deal].partial=true,
+    x=>[x.orders[1],x.account.payload.orders[1]].forEach(o=>o.unit='巻'),
+    x=>[x.orders[1],x.account.payload.orders[1]].forEach(o=>o.quantity=o.plans[0].accepted=o.plans[0].quantity=49),
+  ]
+  for(const change of changes){
+    const x=multiCase()
+    change(x)
+    assert.deepEqual(await readCustomerDocumentTotals(local(x).db,deal),{state:'held'},String(change))
+  }
+})
+
+test('複数明細の再読中に本人・同額の両版・2件目の受領が変われば初回の総額も返さない',async()=>{
+  for(const [table,read,change] of [
+    ['user',2,x=>x.login=id(78)],
+    [account,2,x=>x.account.payload.role='sales'],
+    [packets,2,x=>x.packets.forEach(p=>p.snapshot.revision=id(78))],
+    [packets,2,x=>x.packets.forEach(p=>p.snapshot.lines[1].quote_id=id(78))],
+    [queue,4,x=>x.orders[1].plans[0].accepted=0],
+  ] as [string,number,Change][]){
+    let changed=false
+    const {db}=local(multiCase(),(x,name,n)=>{if(name===table && n===read){changed=true;change(x)}})
+    assert.deepEqual(await readCustomerDocumentTotals(db,deal),{state:'held'})
+    assert.equal(changed,true)
+  }
+  for(const table of [account,documents,packets])
+    assert.deepEqual(await readCustomerDocumentTotals(local(multiCase(),undefined,table).db,deal),{state:'held'})
+})
 
 test('本人が全3便を検収。承認済みの1明細の前回金額だけを返し、購入・保存を許可しない',async()=>{
   const x=example(),before=structuredClone(x)

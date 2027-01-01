@@ -36,16 +36,21 @@ function value(raw:unknown){
   return n
 }
 
-function edition(p:Packet){
+function amounts(p:Packet){
   requireFact(uuid(p.agreement) && uuid(p.revision) && uuid(p.issuer) &&
     p.replaces===null && p.reprices===null && p.carry===null && p.reissue===null &&
     (p.origin===null || (Array.isArray(p.origin) && p.origin.length===0)) &&
-    Array.isArray(p.lines) && p.lines.length===1)
-  const line:unknown=p.lines[0]
-  requireFact(record(line) && uuid(line.quote_id) && uuid(line.variant_id) && isQuantityUnit(line.quantity_unit))
-  const quantity=value(line.quantity),unitJpy=value(line.unit_jpy),net=value(line.net),total=value(p.total),tax=value(p.tax)
-  requireFact([quantity,net,tax,total].every(Number.isSafeInteger) && matchesSubtotal(quantity,unitJpy,net) &&
-    net===value(p.subtotal) && net+tax===total && value(line.gross)===total)
+    Array.isArray(p.lines) && p.lines.length>0)
+  const lines=p.lines.map((line:unknown)=>{
+    requireFact(record(line) && uuid(line.quote_id) && uuid(line.variant_id) && isQuantityUnit(line.quantity_unit))
+    const quantity=value(line.quantity),unitJpy=value(line.unit_jpy),net=value(line.net),gross=value(line.gross)
+    requireFact([quantity,net,gross].every(Number.isSafeInteger) && matchesSubtotal(quantity,unitJpy,net) && gross>=net)
+    return {quote:line.quote_id,variant:line.variant_id,quantity,unit:line.quantity_unit,unitJpy,net,gross,
+      name:line.name,label:line.variant}
+  })
+  const subtotal=value(p.subtotal),total=value(p.total),tax=value(p.tax)
+  requireFact([subtotal,tax,total].every(Number.isSafeInteger) && subtotal+tax===total &&
+    lines.reduce((sum,line)=>sum+line.net,0)===subtotal)
   const terms=p.terms
   requireFact(record(terms) && terms.rounding==='half_upfront_ceil_yen' && value(terms.total_jpy)===total)
   const choice=(Object.keys(conditions) as ConditionKey[]).find(key=>
@@ -53,13 +58,32 @@ function edition(p:Packet){
   const expected=choice && previewTerms(total,{choice,freight:'',schedule:''})?.payment_conditions
   requireFact(expected && expected.upfront_jpy===terms.upfront_jpy &&
     expected.shipment_required_jpy===terms.shipment_required_jpy)
-  return {agreement:p.agreement,revision:p.revision,issuer:p.issuer,quote:line.quote_id,variant:line.variant_id,
-    quantity,unit:line.quantity_unit,unitJpy,net,tax,total,choice}
+  return {agreement:p.agreement,revision:p.revision,issuer:p.issuer,lines,subtotal,tax,total,choice}
+}
+
+// Preserve the exact one-line binding used by existing receipts.
+function edition(p:Packet){
+  const {agreement,revision,issuer,lines,tax,total,choice}=amounts(p)
+  requireFact(lines.length===1 && lines[0].gross===total)
+  const {quote,variant,quantity,unit,unitJpy,net}=lines[0]
+  return {agreement,revision,issuer,quote,variant,quantity,unit,unitJpy,net,tax,total,choice}
+}
+
+function multiEdition(p:Packet){
+  const bill=amounts(p),{lines,total}=bill
+  requireFact(lines.length>1 && new Set(lines.map(l=>l.quote.toLowerCase())).size===lines.length &&
+    new Set(lines.map(l=>l.variant.toLowerCase())).size===lines.length &&
+    lines.every(l=>typeof l.name==='string' && l.name.trim() && (l.label===null || typeof l.label==='string')))
+  // The shared packet has the approved invoice tax, not a tax rate. Separate
+  // ceilings can exceed the invoice ceiling by at most one yen per extra row.
+  const gross=lines.reduce((sum,line)=>sum+line.gross,0)
+  requireFact(Number.isSafeInteger(gross) && gross>=total && gross-total<lines.length)
+  return bill
 }
 
 // Only this customer's two current documents. Use the public decision stages,
 // never the finance detail RPC (which also returns bank data and references).
-async function documents(db:Database,company:string,deal:string,invoiceId:string){
+async function documents<T>(db:Database,company:string,deal:string,invoiceId:string,project:(packet:Packet)=>T){
   const [summary,packets]=await Promise.all([
     db.rpc('phase1_customer_documents',{p_active_only:true},{count:'exact'})
       .select('id,company_id,deal_id,document_type,status,stage,total')
@@ -83,7 +107,7 @@ async function documents(db:Database,company:string,deal:string,invoiceId:string
       uuid(p.document_id) && p.original===p.document_id && p.kind===kind &&
       d.deal_id===deal && p.deal_id===deal && p.status==='active' && d.status==='active' &&
       d.stage===(kind==='invoice'?'settled':'approved') && value(d.total)===value(p.total))
-    return {id:p.id,original:p.original,approval:p.approval_packet_id,line:edition(p)}
+    return {id:p.id,original:p.original,approval:p.approval_packet_id,line:project(p)}
   }
   const quote=read('quotation'),invoice=read('invoice')
   requireFact(quote.id!==invoice.id && quote.original!==invoice.original && quote.approval===null && invoice.approval===quote.id &&
@@ -91,34 +115,44 @@ async function documents(db:Database,company:string,deal:string,invoiceId:string
   return {quoteId:quote.id,invoiceId,line:invoice.line,originals:[quote.original,invoice.original]}
 }
 
-async function delivered(db:Database,actor:string,sourceId:string){
+async function visibleCase(db:Database,actor:string,sourceId:string){
   const ws=await customerWorkspace(db)
   const company=ws.companyId
   const matches=ws.deals.filter(d=>d.id===sourceId)
   requireFact(ws.actorId===actor && uuid(company) && matches.length===1)
   const deal=matches[0]
   requireFact(canReorder(deal,ws.dates) && deal.document?.stage==='settled' && deal.jobs?.length)
-  // Only follow a shipment link generated by customerWorkspace. Its display
-  // label is not a quantity source. Recheck the typed plans on the same login.
-  const orderId=deal.jobs[0].href.split('?')[0].split('/').at(-1)
-  requireFact(uuid(orderId))
-  const [bill,shipment]=await Promise.all([
-    documents(db,company,sourceId,deal.document.id),
-    db.rpc('phase1_shipping_queue',{p_actor:'client',p_order_id:orderId}),
-  ])
+  return {ws,company,deal,invoiceId:deal.document.id,jobs:deal.jobs}
+}
+
+async function inspected(db:Database,sourceId:string,orderId:string){
+  const shipment=await db.rpc('phase1_shipping_queue',{p_actor:'client',p_order_id:orderId})
   const orders=shippingOrders('client',shipment.data)
   requireFact(!shipment.error && orders?.length===1)
-  const order=orders[0],{quantity,unit}=bill.line
-  requireFact(order.id===orderId && order.case_id===sourceId && order.proof===null &&
-    order.unit===unit && order.quantity===quantity && order.plans.length===deal.jobs.length &&
+  const order=orders[0]
+  requireFact(order.id===orderId && order.case_id===sourceId && order.proof===null && order.plans.length &&
     order.plans.every(plan=>plan.delivered && plan.held===0 && plan.accepted===plan.quantity) &&
-    order.plans.reduce((sum,p)=>sum+p.quantity,0)===quantity &&
-    stableStamp([customerShipments([sourceId],orders).get(sourceId)])===stableStamp([deal.jobs]))
+    order.plans.reduce((sum,p)=>sum+p.quantity,0)===order.quantity)
+  return order
+}
+
+async function delivered(db:Database,actor:string,sourceId:string){
+  const {ws,company,deal,invoiceId,jobs}=await visibleCase(db,actor,sourceId)
+  // Only follow a shipment link generated by customerWorkspace. Its display
+  // label is not a quantity source. Recheck the typed plans on the same login.
+  const orderId=jobs[0].href.split('?')[0].split('/').at(-1)
+  requireFact(uuid(orderId))
+  const [bill,order]=await Promise.all([
+    documents(db,company,sourceId,invoiceId,edition),inspected(db,sourceId,orderId),
+  ])
+  const {quantity,unit}=bill.line
+  requireFact(order.unit===unit && order.quantity===quantity && order.plans.length===jobs.length &&
+    stableStamp([customerShipments([sourceId],[order]).get(sourceId)])===stableStamp([jobs]))
   return {
     owner:{role:'client' as const,actorId:actor,clientId:company},
     workspace:{actorId:actor,companyId:company,deals:[deal],dates:{error:null,rows:{[sourceId]:ws.dates.rows[sourceId]}}},
     orderId,line:bill.line,edition:stableStamp([orderId,bill]),receivedCount:order.plans.length,
-    stamp:stableStamp([actor,company,sourceId,orderId,deal.jobs,ws.dates.rows[sourceId],bill,order.plans]),
+    stamp:stableStamp([actor,company,sourceId,orderId,jobs,ws.dates.rows[sourceId],bill,order.plans]),
   }
 }
 
@@ -146,4 +180,40 @@ export async function readDeliveredSource(db:Database,sourceId:string):Promise<D
     const {quantity,unit,total}=session.line
     return {state:'read',quantity,unit,previousTotalJpy:total,receivedCount:session.receivedCount,canReorder:false}
   }catch{return {state:'held'}}
+}
+
+// The client shipment queue has no quote_id. Cross-check all quantities and
+// inspections for this case as a set. Never attribute a PO to a line by name,
+// row position or amount, even when that combination happens to be unique.
+async function multiDocuments(db:Database,actor:string,sourceId:string){
+  const {ws,company,invoiceId,jobs}=await visibleCase(db,actor,sourceId)
+  const ids=new Set(jobs.map(job=>job.href.split('?')[0].split('/').at(-1)))
+  const bill=await documents(db,company,sourceId,invoiceId,multiEdition)
+  requireFact(ids.size===bill.line.lines.length)
+  const orders=[]
+  for(const orderId of ids){
+    requireFact(uuid(orderId))
+    orders.push(await inspected(db,sourceId,orderId))
+  }
+  const quantities=(rows:readonly {unit:string;quantity:number|null}[])=>rows.map(r=>[r.unit,r.quantity].join('/')).sort()
+  requireFact(stableStamp(quantities(orders))===stableStamp(quantities(bill.line.lines)) &&
+    stableStamp([customerShipments([sourceId],orders).get(sourceId)])===stableStamp([jobs]))
+  return {stamp:stableStamp([actor,company,sourceId,ws.dates.rows[sourceId],bill,orders]),bill:bill.line}
+}
+
+// Server-only, document totals only. This result is never a reusable line,
+// a per-order receipt, a new price or an instruction to start a purchase.
+export async function readCustomerDocumentTotals(db:Database,sourceId:string){
+  const held={state:'held'} as const
+  if(typeof window!=='undefined' || !uuid(sourceId))return held
+  try{
+    const start=await db.auth.getUser(),actor=start.data.user?.id
+    requireFact(!start.error && uuid(actor))
+    const first=await multiDocuments(db,actor,sourceId)
+    const last=await multiDocuments(db,actor,sourceId)
+    const end=await db.auth.getUser()
+    requireFact(!end.error && end.data.user?.id===actor && first.stamp===last.stamp)
+    return {state:'read',scope:'documents',subtotalJpy:last.bill.subtotal,taxJpy:last.bill.tax,
+      totalJpy:last.bill.total,canReorder:false} as const
+  }catch{return held}
 }
