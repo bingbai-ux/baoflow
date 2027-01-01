@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
-import { readCaseReceipts } from '../src/lib/finance/customer-receipts'
+import { readCaseFunding, readCaseReceipts } from '../src/lib/finance/customer-receipts'
 import { readFactoryReceipts, readInvoicePackets, readReceiptScope, receiptLines } from '../src/lib/finance/factory-receipts'
 
 const ref={clientId:'buyer',dealId:'deal',agreementId:'signed',seq:2}
@@ -452,4 +452,22 @@ test('案件の確認 | 合意の差替え、担当交代、同額の訂正、�
   await blocked(local(records()).db,'deal','2026-12-09')
   await blocked(local(records(),undefined,null).db)
   await blocked(local(records(),row=>{if(row.table==='summary')throw Error('unavailable')}).db)
+})
+
+
+test('製造画面 | 2つの発注のうち片方を選んでも、共通の入金をその発注の金額として返さない',async()=>{
+  const rows=records()
+  const total=await readCaseReceipts(local(rows).db,'deal',today)
+  assert.equal(total.state,'read')
+  assert.equal(total.supplier.orders,2)
+  for(const order of ['po-a','po-b']){
+    const {db,requests}=local(rows)
+    const result=await readCaseFunding(db,{id:'deal',order},today,null)
+    assert.equal(result.receipts.state,'held')
+    assert.equal(result.receipts.canPay,false)
+    assert.equal('customer' in result.receipts,false)
+    assert.deepEqual(result.funding,{state:'unverified',position:null})
+    assert.equal(requests.find(p=>p.table==='factory_purchase_orders')?.count,2)
+    assert.ok(!requests.some(p=>['summary','client_payment_receipts','factory_transfer_reports'].includes(p.table)))
+  }
 })

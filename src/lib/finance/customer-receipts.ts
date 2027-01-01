@@ -128,12 +128,20 @@ export async function readCaseReceipts(db:SupabaseClient,dealId:string,today:str
   return (await readCaseFunding(db,dealId,today,null)).receipts
 }
 
+// Use the displayed order including the page's resolved default. The string
+// form remains the existing case total, never a fallback for a missing order.
+export type FundingSelection=Readonly<{id:string;order:string}>
+
 // Server only. The source owns one reader per agreement across requests.
 // A missing or incomplete bank source must not erase valid #9 observations.
-export async function readCaseFunding(db:SupabaseClient,dealId:string,today:string,reader:CashPositionReader|null){
+export async function readCaseFunding(db:SupabaseClient,target:string|FundingSelection,today:string,reader:CashPositionReader|null){
   const unknown={state:'unverified',position:null} as const
   try{
-    const joined=await beginReceiptCheck(db,dealId,today,null,reader instanceof CashPositionReader)
+    const selected=typeof target==='string'?{id:target,order:null}:{...target}
+    const {id:dealId,order}=selected
+    if(typeof target!=='string')check(Object.keys(selected).length===2 && id(dealId) && id(order),reason)
+    const joined=await beginReceiptCheck(db,dealId,today,null,reader instanceof CashPositionReader,order)
+    if(typeof target!=='string')check(same(target,selected),reason)
     const current=async()=>{
       const [summary,entries]=await Promise.all([
         db.rpc('staff_client_finance_summary',{p_deal_id:dealId}),
@@ -166,6 +174,8 @@ export async function readCaseFunding(db:SupabaseClient,dealId:string,today:stri
       }
     }
     const orders=await (final??finish())
+    // The final independent bank read can finish after the case recheck.
+    if(typeof target!=='string')check(same(target,selected),reason)
     const reports=orders.flatMap(o=>o.reports)
     const unconfirmed=reports.filter(r=>!r.receipts.length ||
       r.receipts.reduce((n,p)=>n+usdUnits(p.amountUsd),BigInt(0))<usdUnits(r.amountUsd))

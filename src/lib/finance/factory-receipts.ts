@@ -149,7 +149,7 @@ export async function readInvoicePackets(db:SupabaseClient,ref:OrderRef,scope:Sc
   check(q.approvalId===null && p.approvalId===q.id && stableSnapshot(q.lines)===stableSnapshot(p.lines),approval)
   return {id:p.id,approvalId:q.id,lines:p.lines}
 }
-async function readEvidence(db:SupabaseClient,ref:OrderRef,scope:Scope,funding:boolean){
+async function readEvidence(db:SupabaseClient,ref:OrderRef,scope:Scope,funding:boolean,selectedOrder:string|null){
   const invoice=await readInvoicePackets(db,ref,scope)
   const response=await db.from('client_document_responses').select('packet_id,decision')
     .eq('packet_id',invoice.approvalId).single()
@@ -170,6 +170,10 @@ async function readEvidence(db:SupabaseClient,ref:OrderRef,scope:Scope,funding:b
   ])
   const lines=new Map(scope.lines.map(line=>[line.quote_id,line]))
   check(!orders.error && !quotes.error && orders.rows.length===lines.size && quotes.rows.length===lines.size,evidence)
+  // The invoice covers the entire agreement. A page selection cannot divide
+  // the customer payment across orders. Inspect the full list on both reads,
+  // before loading the factory's reports. Never filter down to just the ID.
+  if(selectedOrder!==null)check(orders.rows.length===1 && orders.rows[0].id===selectedOrder,evidence)
   const adopted=new Map(quotes.rows.map(q=>[q.id,q]))
   for(const o of orders.rows){
     const q=adopted.get(o.source_quote_id),line=lines.get(o.source_quote_id)
@@ -296,10 +300,10 @@ function project(data:Awaited<ReturnType<typeof readEvidence>>,asOf:string){
 // agreement selected by the caller. Keep order and payment records private
 // until both sides of the observation match. This is not a write lock.
 export async function beginReceiptCheck(db:SupabaseClient,dealId:string,asOf:string,expected:OrderRef|null=null,
-  funding=false){
+  funding=false,selectedOrder:string|null=null){
   check(isoDay(asOf),evidence)
   const {ref,scope}=await assignedAgreement(db,dealId,expected)
-  const current=()=>readEvidence(db,ref,scope,funding && scope.role==='admin')
+  const current=()=>readEvidence(db,ref,scope,funding && scope.role==='admin',selectedOrder)
   const data=await current()
   const orders=project(data,asOf)
   return {

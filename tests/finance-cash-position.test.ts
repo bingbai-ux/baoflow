@@ -1007,3 +1007,117 @@ test('担当交代。新規照合は新しい担当版と原本が揃うとき�
   assert.equal((await open(next,'admin',assigned)).state,'matched')
   assert.equal(opened,2)
 })
+
+const displayed={id:dealId,order:'PO-CASH'}
+function heldSelection(view:Awaited<ReturnType<typeof readCaseFunding>>){
+  assert.equal(view.receipts.state,'held')
+  assert.deepEqual(Object.keys(view.receipts).sort(),['canPay','reason','state'])
+  assert.equal(view.receipts.canPay,false)
+  assert.deepEqual(view.funding,unknown)
+}
+
+test('発注選択 | 担当管理者は同じ2回の照会で原本と照合。営業・原本欠測は入出金の記録だけ',async()=>{
+  const data=await recordExample('USD'),adapter=source(data)
+  let calls=0
+  const reader=new CashPositionReader(identity,{...adapter,latest:async(...args)=>{
+    calls++
+    return adapter.latest(...args)
+  }})
+  const rows=caseRecords(),{db,counts}=caseConnection(rows)
+  const expected=await readCaseReceipts(caseConnection().db,dealId,data.asOf)
+  const admin=await readCaseFunding(db,displayed,data.asOf,reader)
+  assert.deepEqual(admin.receipts,expected)
+  assert.equal(admin.receipts.canPay,false)
+  assert.equal(admin.funding.state,'matched')
+  assert.equal(admin.funding.position.maximumTiedJpy,598)
+  for(const key of Object.keys(rows))assert.equal(counts.get(key),2,key)
+  assert.equal(calls,2)
+  assert.doesNotMatch(JSON.stringify(admin),/PO-CASH|DEMO|statement|fundingId|officeId|supplierId|actorId/)
+  for(const missing of [null,new CashPositionReader(identity,{...adapter,originals:undefined})]){
+    assert.deepEqual(await readCaseFunding(caseConnection().db,displayed,data.asOf,missing),{receipts:expected,funding:unknown})
+  }
+  rows.profiles[0].role='sales'
+  const sales=caseConnection(rows)
+  assert.deepEqual(await readCaseFunding(sales.db,displayed,data.asOf,reader),{receipts:expected,funding:unknown})
+  assert.equal(calls,2)
+  assert.equal(sales.counts.has('price_offers'),false)
+})
+
+test('発注選択 | 担当外、別案件、別発注、取消と不正な選択では入出金を読まない',async()=>{
+  const data=await recordExample('USD')
+  let calls=0
+  const reader=new CashPositionReader(identity,{...source(data),latest:async()=>{calls++;return null}})
+  const attempt=async(rows:ReturnType<typeof caseRecords>,selection:unknown)=>{
+    const {db,counts}=caseConnection(rows)
+    heldSelection(await readCaseFunding(db,selection as typeof displayed,data.asOf,reader))
+    for(const table of ['summary','client_payment_receipts','factory_transfer_reports'])assert.equal(counts.has(table),false)
+  }
+  for(const bad of [{...displayed,id:'another'},{...displayed,order:'another'},{id:dealId},
+    {...displayed,order:null},{...displayed,order:[displayed.order]},{...displayed,actorId:officer.actorId}])
+    await attempt(caseRecords(),bad)
+  for(const change of [
+    (r:ReturnType<typeof caseRecords>)=>{r.deals[0].sales_user_id='other'},
+    (r:ReturnType<typeof caseRecords>)=>{r.profiles[0].role='factory'},
+    (r:ReturnType<typeof caseRecords>)=>{r.factory_purchase_orders[0].status='cancelled'},
+    (r:ReturnType<typeof caseRecords>)=>{r.factory_purchase_orders[0].id='replacement'}
+  ]){
+    const rows=caseRecords()
+    change(rows)
+    await attempt(rows,displayed)
+  }
+  assert.equal(calls,0)
+})
+
+test('発注選択 | 顧客の未入金・返金、工場の未受取では口座と照合せず、未確認を維持',async()=>{
+  const data=await recordExample('USD')
+  let calls=0
+  const reader=new CashPositionReader(identity,{...source(data),latest:async()=>{calls++;return null}})
+  for(const situation of ['empty','pending','refund','unconfirmed'] as const){
+    const rows=caseRecords()
+    const totals=rows.summary[1].payment_totals!
+    if(situation==='empty'){
+      rows.client_payment_reports=[]
+      rows.client_payment_receipts=[]
+      totals.gross_jpy=totals.net_jpy='0'
+    }else if(situation==='pending'){
+      rows.client_payment_reports[1].status='pending'
+      rows.client_payment_receipts.pop()
+      totals.gross_jpy=totals.net_jpy='1394'
+    }else if(situation==='refund'){
+      totals.refund_jpy='50'
+      totals.net_jpy='2737'
+    }else rows.factory_bank_acknowledgments=[]
+    const response=await readCaseFunding(caseConnection(rows).db,displayed,data.asOf,reader)
+    assert.equal(response.receipts.state,'read')
+    assert.equal(response.receipts.canPay,false)
+    assert.deepEqual(response.funding,unknown)
+    const {customer,supplier}=response.receipts
+    if(situation==='empty')assert.deepEqual([customer.receivedJpy,customer.differenceJpy],[0,2787])
+    else if(situation==='pending')assert.deepEqual([customer.differenceJpy,customer.pendingReports],[1393,1])
+    else if(situation==='refund')assert.deepEqual([customer.refundedJpy,customer.differenceJpy],[50,50])
+    else assert.deepEqual([supplier.receivedUsd,supplier.unconfirmedReports],[null,1])
+  }
+  assert.equal(calls,0)
+})
+
+test('発注選択 | 照会中の発注・担当・同額訂正・最終原本の照会中に変わった選択を保留',async()=>{
+  const data=await recordExample('USD'),adapter=source(data)
+  for(const table of ['factory_purchase_orders','deals','factory_bank_acknowledgments','client_payment_receipts'] as const){
+    const rows=caseRecords()
+    const {db,counts}=caseConnection(rows,(name,n)=>{
+      if(n!==2||name!==table)return
+      if(table==='deals')rows.deals[0].sales_user_id='another'
+      else rows[table][0].id='changed'
+    })
+    heldSelection(await readCaseFunding(db,displayed,data.asOf,new CashPositionReader(identity,adapter)))
+    assert.equal(counts.get(table),2)
+  }
+  const selection={...displayed}
+  let lookups=0
+  const reader=new CashPositionReader(identity,{...adapter,originals:async(...args)=>{
+    if(++lookups===2)selection.order='another'
+    return adapter.originals!(...args)
+  }})
+  heldSelection(await readCaseFunding(caseConnection().db,selection,data.asOf,reader))
+  assert.equal(lookups,2)
+})
