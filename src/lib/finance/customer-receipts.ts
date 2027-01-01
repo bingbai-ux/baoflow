@@ -4,6 +4,7 @@ import { readPages } from '../supabase/read-pages'
 import { amount, check, id, isoDay, stableSnapshot } from './check'
 import { formatUsdUnits, usdUnits } from '../factory-workflow/types'
 import { readReceiptScope, readInvoicePackets, beginReceiptCheck } from './factory-receipts'
+import { CashPositionReader } from './cash-position'
 
 // Assigned staff, read only. The existing staff summary sees refunds across
 // authors. A staff member's own request history cannot certify the refund total.
@@ -124,8 +125,15 @@ function difference(total:string|null,observed:string|null){
 // the same accepted revision. Reuse its assignment and packet reads instead
 // of performing a complete lookup independently for each currency.
 export async function readCaseReceipts(db:SupabaseClient,dealId:string,today:string){
+  return (await readCaseFunding(db,dealId,today,null)).receipts
+}
+
+// Server only. The source owns one reader per agreement across requests.
+// A missing or incomplete bank source must not erase valid #9 observations.
+export async function readCaseFunding(db:SupabaseClient,dealId:string,today:string,reader:CashPositionReader|null){
+  const unknown={state:'unverified',position:null} as const
   try{
-    const joined=await beginReceiptCheck(db,dealId,today)
+    const joined=await beginReceiptCheck(db,dealId,today,null,reader instanceof CashPositionReader)
     const current=async()=>{
       const [summary,entries]=await Promise.all([
         db.rpc('staff_client_finance_summary',{p_deal_id:dealId}),
@@ -135,8 +143,29 @@ export async function readCaseReceipts(db:SupabaseClient,dealId:string,today:str
     }
     const first=await current()
     const customer=reconcile(first.bill,first.entries,today)
-    check(same(first,await current()),reason)
-    const orders=await joined.finish()
+    const finish=async(offerSnapshot?:string)=>{
+      check(same(first,await current()),reason)
+      return joined.finish(offerSnapshot)
+    }
+    let final:ReturnType<typeof finish>|undefined
+    let funding:typeof unknown|{state:'matched';revision:number;asOf:string;
+      position:{differenceJpy:number;maximumTiedJpy:number;negativeDays:number}}=unknown
+    const binding=reader instanceof CashPositionReader ? joined.binding() : null
+    if(reader && binding?.role==='admin' && !customer.recordedRefundJpy && !customer.invoiceDifferenceJpy &&
+      !customer.reports.some(r=>r.status==='pending') && binding.fullyReceived){
+      const reports=first.entries.reports.filter(r=>r.status==='confirmed')
+        .map(r=>({reportId:r.id,amountJpy:r.amount_jpy}))
+      const result=await reader.read({actorId:binding.actorId,role:binding.role},{...binding,reports,
+        async recheck(offerSnapshot){await (final??=finish(offerSnapshot))},
+      }).catch(()=>null)
+      // A #9 recheck failure must hold the entire response, including the
+      // receipt side. Never retry the failed read to hide a changed snapshot.
+      if(final && result?.state==='confirmed' && result.position && result.position.negativeDays!==null){
+        const {differenceJpy,maximumTiedJpy,negativeDays}=result.position
+        funding={state:'matched',revision:result.revision,asOf:today,position:{differenceJpy,maximumTiedJpy,negativeDays}}
+      }
+    }
+    const orders=await (final??finish())
     const reports=orders.flatMap(o=>o.reports)
     const unconfirmed=reports.filter(r=>!r.receipts.length ||
       r.receipts.reduce((n,p)=>n+usdUnits(p.amountUsd),BigInt(0))<usdUnits(r.amountUsd))
@@ -145,7 +174,7 @@ export async function readCaseReceipts(db:SupabaseClient,dealId:string,today:str
     // One confirmed report cannot fill a missing receipt on a second report
     // for the same order. Keep the count visible even if the sum is unknown.
     const receivedUsd=reports.some(r=>!r.receipts.length)?null:completeTotal(orders.map(o=>o.receivedUsd))
-    return {
+    const receipts={
       state:'read',
       customer:{
         currency:customer.currency,invoiceJpy:customer.invoiceJpy,receivedJpy:customer.receivedJpy,
@@ -161,7 +190,9 @@ export async function readCaseReceipts(db:SupabaseClient,dealId:string,today:str
       // no bank posting, FX rate, freight invoice or independently closed book.
       bankDebitJpy:null,peakAdvanceJpy:null,canPay:false,
     } as const
+    return {receipts,funding}
   }catch{
-    return {state:'held',reason:'担当・合意版と顧客および工場の入出金記録を確認してください',canPay:false} as const
+    const receipts={state:'held',reason:'担当・合意版と顧客および工場の入出金記録を確認してください',canPay:false} as const
+    return {receipts,funding:unknown}
   }
 }

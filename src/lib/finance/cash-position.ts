@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto'
 import { requireAgreement, type ApprovedOrder, type OrderRef } from '../contracts/operations'
 import type { OperationsPort, StaffScope } from '../contracts/work'
+import { formatUsdUnits } from '../factory-workflow/types'
+import type { beginReceiptCheck } from './factory-receipts'
 import { matchedVersions, type JournalReceipt, type Mapping, type Source, type Synchronization } from './accounting'
 import { admin, amount, check, id, isoDay, matches, stableSnapshot } from './check'
 import { cashReceipts, CollectionObservations, receiptInventory, type CashCollections } from './collections'
@@ -242,6 +244,31 @@ function sameRows(expected:readonly unknown[],rows:readonly unknown[]){
     stableSnapshot(rows.map(stableSnapshot).sort())
 }
 
+type CaseCheck=ReturnType<Awaited<ReturnType<typeof beginReceiptCheck>>['binding']> & {
+  reports:{reportId:string;amountJpy:number}[]
+  recheck(offerSnapshot:string):Promise<void>
+}
+
+// Restrict the joined view to direct common identifiers. No guessed report,
+// supplier or FX mapping. Only one goods line per order is supported here.
+function matchesCase(c:CaseCheck,data:CashCase,incoming:ReturnType<typeof cashReceipts>|null){
+  const i=data.order.invoice,t=i.payment_conditions
+  if(data.order.source!=='record' || data.asOf!==c.asOf || !incoming ||
+    i.total_jpy!==c.totalJpy || i.tax_rate!==c.taxRate || i.tax_jpy!==c.taxJpy ||
+    i.subtotal_jpy!==c.subtotalJpy || t.mode!==c.terms.mode || t.balance_due!==c.terms.balance_due ||
+    t.upfront_jpy!==c.terms.upfront_jpy || t.shipment_required_jpy!==c.terms.shipment_required_jpy ||
+    !sameRows(c.reports,incoming.statements.map(s=>({reportId:s.reportId,amountJpy:s.fact.paidJpy}))))return false
+  const lines=data.suppliers?.flatMap(s=>s.payables)??[]
+  if(lines.some(p=>p.match.kind==='deposit'))return false
+  const goods=lines.filter(p=>p.match.kind==='goods')
+  return goods.every(p=>p.payable.amount.currency==='USD') &&
+    sameRows(c.orders,goods.map(({payable,termsId,units,unit})=>{
+      // Compare cents to #9's four decimal places exactly. Freight is separate.
+      const agreedUsd=formatUsdUnits(BigInt(payable.amount.minor)*BigInt(100))
+      return {orderId:payable.orderId,supplierId:payable.supplierId,termsId,units,unit,agreedUsd}
+    }))
+}
+
 function covered(index:CashIndex,data:CashCase){
   const {warehouse:w,suppliers,postings,collections}=data
   if(!suppliers || !postings || !collections || index.head.asOf!==data.asOf ||
@@ -329,16 +356,25 @@ export class CashPositionReader {
       createHash('sha256').update(stableSnapshot(index)).digest('hex')!==witness.indexDigest)return null
     return structuredClone(index)
   }
-  async read(actor:StaffScope){
+  async read(actor:StaffScope,c?:CaseCheck){
     admin(actor)
+    if(c && (c.role!=='admin' || c.actorId!==actor.actorId ||
+      c.ref.agreementId!==this.ref.agreementId || c.ref.seq!==this.ref.seq ||
+      c.ref.clientId!==this.ref.clientId || c.ref.dealId!==this.ref.dealId))
+      return held('担当と合意版を確認してください')
     const start=await this.#proof(actor)
     if(!start)return held('担当・全件一覧・独立した最新版を確認してください')
+    if(c && (start.head.companyId!==c.companyId || start.head.asOf!==c.asOf))
+      return held('発行元と照合日を確認してください')
+    const offer=c && await c.offer()
     const raw=await original(()=>this.reader.read(actor,this.ref))
     if(!raw)return held('案件原本を取得できません')
     const data={...structuredClone({...raw,collections:null}),collections:raw.collections && {
       ...raw.collections,requests:structuredClone(raw.collections.requests),
       prior:raw.collections.prior?.map(row=>({...row,requests:structuredClone(row.requests)}))}}
     requireAgreement(data.order,this.ref,data.order.source)
+    if(offer && (offer.offerId!==data.order.offerId || offer.round!==data.order.round))
+      return held('承認済み見積の番号と提示回を確認してください')
     if(stableSnapshot(start.assignment)!==stableSnapshot(data.assignment))return held('担当を確認してください')
     const order=await original(()=>this.reader.agreement(actor,data.assignment))
     if(!order || stableSnapshot(order)!==stableSnapshot(data.order))return held('受注の最新版を確認してください')
@@ -358,6 +394,13 @@ export class CashPositionReader {
     this.#collections=pending
     if(!await currentRecords(actor,this.reader,data,this.#transfers))
       return held('受注・債務・支払・在庫の最新版を確認してください')
+    if(c){
+      requireAgreement(data.order,c.ref,'record')
+      if(!matchesCase(c,data,incoming))return held('合意条件・着金・仕入の対応を確認してください')
+      if(!offer)return held('承認済み見積を確認してください')
+      // Bracket the last assigned case read with both independent index reads.
+      await c.recheck(offer.snapshot)
+    }
     const end=await this.#proof(actor)
     if(!end || stableSnapshot(start)!==stableSnapshot(end))return held('照合中に担当・原本の版が変わりました')
     // Another read may have observed a return while the current one awaited

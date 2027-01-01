@@ -2,11 +2,13 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { taxOnSubtotal, type OrderRef } from '../contracts/operations'
 import { formatUsdUnits, usdUnits } from '../factory-workflow/types'
 import { conditions, previewTerms, type AgreedTerms, type ConditionKey } from '../process/contract-terms'
+import type { OfferItem } from '../process/offer-format'
 import { isQuantityUnit } from '../process/package-spec'
 import { readPages } from '../supabase/read-pages'
 import { amount, check, id, isoDay, stableSnapshot } from './check'
 
-type Line = {quote_id:string; quantity:number; quantity_unit:string; price_revision:string; unit_jpy:number; net_jpy:number}
+type Line = {quote_id:string; quantity:number; quantity_unit:string; price_revision:string; spec_revision?:string;
+  unit_jpy:number; net_jpy:number}
 type PaymentConditions=NonNullable<AgreedTerms['payment_conditions']> & {total_jpy:string;rounding:string}
 type Signed={id:string;deal_id:string;seq:number;status:string;revision:string;issuer:string;settlement:string;
   lines:Line[];subtotal:number;tax:number;rate:number;total:number;terms:PaymentConditions}
@@ -42,11 +44,12 @@ async function assignedAgreement(db:SupabaseClient,dealId:string,selected:OrderR
     a.status==='agreed' && a.settlement==='portal' && id(a.revision) && id(a.issuer) &&
     Array.isArray(a.lines) && a.lines.length && amount(a.subtotal,1) && amount(a.total,1) &&
     taxOnSubtotal(a.subtotal,a.rate)===a.tax && a.subtotal+a.tax===a.total,approval)
-  const lines:Line[]=a.lines.map(({quote_id,quantity,quantity_unit,price_revision,unit_jpy,net_jpy}:Line)=>{
+  const lines:Line[]=a.lines.map(({quote_id,quantity,quantity_unit,price_revision,spec_revision,unit_jpy,net_jpy}:Line)=>{
     check(id(quote_id) && amount(quantity,1) && isQuantityUnit(quantity_unit) &&
       id(price_revision) && Number.isFinite(unit_jpy) && unit_jpy>0 && unit_jpy<=Number.MAX_SAFE_INTEGER &&
       amount(net_jpy,1),approval)
-    return {quote_id,quantity,quantity_unit,price_revision,unit_jpy,net_jpy}
+    const line={quote_id,quantity,quantity_unit,price_revision,unit_jpy,net_jpy}
+    return spec_revision===undefined?line:{...line,spec_revision}
   })
   check(new Set(lines.map(l=>l.quote_id)).size===lines.length &&
     lines.reduce((n,l)=>n+l.net_jpy,0)===a.subtotal,approval)
@@ -101,7 +104,7 @@ type Purchase={id:string;deal_id:string;factory_id:string;source_quote_id:string
   unit_price_usd:string;revision:string;variant:string;spec:string;units:string;frozenQuantity:number;frozenPrice:string}
 type Quote={id:string;deal_id:string;factory_id:string;status:string;quantity:number;quantity_unit:string;
   variant_id:string;price_revision:string|null;spec_revision:string;factory_unit_price_usd:string;
-  selling_price_jpy:string;total_billing_jpy:string}
+  selling_price_jpy:string;total_billing_jpy:string;total_billing_tax_jpy?:string}
 type Terms={id:string;order_id:string;version:number;total_usd:string}
 type Agreement={id:string;terms_id:string}
 type Report={id:string;order_id:string;terms_id:string;amount_usd:string;sent_on:string}
@@ -145,7 +148,7 @@ export async function readInvoicePackets(db:SupabaseClient,ref:OrderRef,scope:Sc
   check(q.approvalId===null && p.approvalId===q.id && stableSnapshot(q.lines)===stableSnapshot(p.lines),approval)
   return {id:p.id,approvalId:q.id,lines:p.lines}
 }
-async function readEvidence(db:SupabaseClient,ref:OrderRef,scope:Scope){
+async function readEvidence(db:SupabaseClient,ref:OrderRef,scope:Scope,funding:boolean){
   const invoice=await readInvoicePackets(db,ref,scope)
   const response=await db.from('client_document_responses').select('packet_id,decision')
     .eq('packet_id',invoice.approvalId).single()
@@ -160,7 +163,8 @@ async function readEvidence(db:SupabaseClient,ref:OrderRef,scope:Scope){
       {count:'exact'}).eq('deal_id',ref.dealId).order('id').range(from,to).returns<Purchase[]>()),
     readPages<Quote>((from,to)=>db.from('deal_quotes').select(
       'id,deal_id,status,factory_id,variant_id,price_revision,spec_revision,quantity,quantity_unit,'+
-      'factory_unit_price_usd::text,selling_price_jpy::text,total_billing_jpy::text',
+      'factory_unit_price_usd::text,selling_price_jpy::text,total_billing_jpy::text'+
+      (funding?',total_billing_tax_jpy::text':''),
       {count:'exact'}).eq('deal_id',ref.dealId).eq('status','approved').order('id').range(from,to).returns<Quote[]>())
   ])
   const lines=new Map(scope.lines.map(line=>[line.quote_id,line]))
@@ -195,6 +199,52 @@ async function readEvidence(db:SupabaseClient,ref:OrderRef,scope:Scope){
     receipts.push(...b)
   }
   return {invoice,orders:orders.rows,quotes:quotes.rows,terms,agreements,reports,receipts}
+}
+
+type Offer={id:string;deal_id:string;status:string;round:number;choices:string[];revision:string;offeredRound:number;
+  rate:number;items:Pick<OfferItem,'product_id'|'options'>[]}
+type Variant={id:string;product_id:string;spec_revision:string;quantity_unit:string}
+
+// #9 fixes the adopted quote rows in the agreement but does not store the
+// originating offer ID there. Never guess between two approved rounds.
+async function fundingOffer(db:SupabaseClient,ref:OrderRef,scope:Scope,quotes:Quote[]){
+  const {data:o,error}=await db.from('price_offers').select(
+    'id,deal_id,status,round,choices,revision:snapshot->>revision,offeredRound:snapshot->round,'+
+    'rate:snapshot->tax_rate,items:snapshot->items'
+  ).eq('deal_id',ref.dealId).eq('status','approved').single<Offer>()
+  check(!error && o && o.deal_id===ref.dealId && id(o.id) && o.status==='approved' && amount(o.round,1) &&
+    o.offeredRound===o.round && o.revision===scope.revision && o.rate===scope.taxRate &&
+    Array.isArray(o.items) && o.items.length===quotes.length && Array.isArray(o.choices) &&
+    o.choices.length===quotes.length && new Set(o.choices).size===quotes.length &&
+    new Set(o.items.map(i=>i.product_id)).size===quotes.length,approval)
+  const variants=new Map<string,Variant>()
+  for(let start=0;start<quotes.length;start+=64){
+    const ids=quotes.slice(start,start+64).map(q=>q.variant_id)
+    const page=await readPages<Variant>((from,to)=>db.from('deal_product_variants')
+      .select('id,product_id,spec_revision,quantity_unit',{count:'exact'})
+      .in('id',ids).order('id').range(from,to).returns<Variant[]>())
+    check(!page.error && page.rows.length===ids.length,approval)
+    for(const v of page.rows)variants.set(v.id,v)
+  }
+  const choices=new Set(o.choices)
+  const selected=new Map(quotes.map(q=>[q.id,q]))
+  const lines=new Map(scope.lines.map(l=>[l.quote_id,l]))
+  for(const item of o.items){
+    check(id(item.product_id) && Array.isArray(item.options),approval)
+    const options=item.options.filter(x=>choices.has(x.quote_id))
+    check(options.length===1,approval)
+    const x=options[0],q=selected.get(x.quote_id),l=lines.get(x.quote_id)
+    const v=q && variants.get(q.variant_id)
+    check(q && l && v && v.product_id===item.product_id && v.spec_revision===q.spec_revision &&
+      x.spec_revision===q.spec_revision && (l.spec_revision===undefined || l.spec_revision===v.spec_revision) &&
+      id(q.price_revision) && x.price_revision===q.price_revision && x.quantity===l.quantity &&
+      x.quantity_unit===l.quantity_unit && v.quantity_unit===l.quantity_unit &&
+      x.unit_jpy===l.unit_jpy && x.net_jpy===l.net_jpy && amount(x.tax_jpy,1) &&
+      sameDecimal(q.total_billing_tax_jpy,x.tax_jpy) && (quotes.length!==1 || x.tax_jpy===scope.totalJpy),approval)
+    selected.delete(q.id)
+  }
+  check(!selected.size,approval)
+  return {offerId:o.id,round:o.round,snapshot:stableSnapshot(o)}
 }
 
 function usd(value:string){
@@ -234,7 +284,8 @@ function project(data:Awaited<ReturnType<typeof readEvidence>>,asOf:string){
       return {sentOn:r.sent_on,amountUsd:formatUsdUnits(reported),receipts}
     })
     check(matched===acks.length && sent<=agreed,evidence)
-    return {orderId:order.id,currency:'USD' as const,agreedUsd:formatUsdUnits(agreed),
+    return {orderId:order.id,supplierId:order.factory_id,termsId:selected.id,units:order.quantity,unit:order.units,
+      currency:'USD' as const,agreedUsd:formatUsdUnits(agreed),
       reportedUsd:reports.length?formatUsdUnits(sent):null,
       receivedUsd:matched?formatUsdUnits(received):null,reports}
   })
@@ -243,15 +294,30 @@ function project(data:Awaited<ReturnType<typeof readEvidence>>,asOf:string){
 // Start with the authenticated employee and the deal. Do not accept a buyer or
 // agreement selected by the caller. Keep order and payment records private
 // until both sides of the observation match. This is not a write lock.
-export async function beginReceiptCheck(db:SupabaseClient,dealId:string,asOf:string,expected:OrderRef|null=null){
+export async function beginReceiptCheck(db:SupabaseClient,dealId:string,asOf:string,expected:OrderRef|null=null,
+  funding=false){
   check(isoDay(asOf),evidence)
   const {ref,scope}=await assignedAgreement(db,dealId,expected)
-  const data=await readEvidence(db,ref,scope)
+  const current=()=>readEvidence(db,ref,scope,funding && scope.role==='admin')
+  const data=await current()
+  const orders=project(data,asOf)
   return {
     invoice:structuredClone({...data.invoice,totalJpy:scope.totalJpy}),
-    async finish(){
-      const orders=project(data,asOf)
-      const again=await readEvidence(db,ref,scope)
+    // Server-side binding only. Never use a deal, officer or issuer supplied
+    // alongside a payment amount as evidence of its assignment.
+    binding:()=>({
+      offer:()=>fundingOffer(db,ref,scope,data.quotes),
+      ref:{...ref},asOf,actorId:scope.actorId,role:scope.role,companyId:scope.issuerId,
+      subtotalJpy:scope.subtotalJpy,taxRate:scope.taxRate,taxJpy:scope.taxJpy,totalJpy:scope.totalJpy,
+      terms:{...scope.paymentConditions},
+      fullyReceived:orders.every(o=>o.agreedUsd===o.receivedUsd),
+      orders:orders.map(({orderId,supplierId,termsId,units,unit,agreedUsd})=>
+        ({orderId,supplierId,termsId,units,unit,agreedUsd})),
+    }),
+    async finish(offerSnapshot?:string){
+      const again=await current()
+      if(offerSnapshot!==undefined)
+        check(offerSnapshot===(await fundingOffer(db,ref,scope,again.quotes)).snapshot,approval)
       check(stableSnapshot(data)===stableSnapshot(again) &&
         stableSnapshot(scope)===stableSnapshot(await readReceiptScope(db,ref)),evidence)
       return orders

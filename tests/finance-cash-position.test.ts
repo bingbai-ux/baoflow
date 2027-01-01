@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { test } from 'node:test'
+import type { SupabaseClient } from '@supabase/supabase-js'
+import { readCaseFunding, readCaseReceipts } from '../src/lib/finance/customer-receipts'
 import { buyer, cupOffer, exerciseNow, order100, sales } from './fixtures/standard-cup'
 import { mapping, officer, supplierExercise } from './fixtures/finance'
 import { balance, bill, plan, statement, terms } from './fixtures/finance-warehouse'
@@ -63,7 +65,7 @@ function booked(source:Source,previous:readonly JournalReceipt[]=[]){
 
 // A distinct synthetic invoice covers goods AND measured freight. Its amounts
 // are unrelated to real supplier prices. The original example has no freight.
-async function supplierCase(kind:'JPY'|'CNY'|'missing',suffix='CASH',goodsJpy=1800,originalId?:string){
+async function supplierCase(kind:'JPY'|'CNY'|'USD'|'missing',suffix='CASH',goodsJpy=1800,originalId?:string){
   const original=await supplierExercise(suffix)
   const {policy,requestId}=original
   let {draft,bytes}=original
@@ -101,7 +103,7 @@ async function supplierCase(kind:'JPY'|'CNY'|'missing',suffix='CASH',goodsJpy=18
   return {supplier:{record,payables:draft.payables,policy,fact,notices:[fact],receipt},debit}
 }
 
-async function example(kind:'JPY'|'CNY'|'missing'='JPY'){
+async function example(kind:'JPY'|'CNY'|'USD'|'missing'='JPY'){
   const {supplier,debit}=await supplierCase(kind)
   const collections={revision:1,...exerciseRecords(order100,buyer,'balance',Date.parse(exerciseNow),42)}
   const credits=collections.requests.map((r,n)=>{
@@ -233,18 +235,23 @@ test('保管の同額訂正。月報・請求・前仕訳を照合し未確認�
   await assert.rejects(read({...data,warehouse:{...w,plan:{...plan,consentActive:false}}}),/許諾/)
 })
 
-test('通常読取の型でも照合可能。既存の演習専用経路は記録を受けない',async()=>{
-  const data=await example()
+async function recordExample(kind:'JPY'|'USD'='JPY'){
+  const data=await example(kind)
   const order={...order100,source:'record' as const}
   const collections={...data.collections,requests:data.collections.requests.map(r=>({...r,order}))}
   const supplier={...data.suppliers[0],record:{...data.suppliers[0].record,order}}
   const approve=<T extends {basis:{reference:string}}>(item:T)=>({...item,basis:{kind:'approved' as const,reference:item.basis.reference}})
   const master={product:approve(balance.master.product),packing:approve(balance.master.packing)}
   const warehouse={...data.warehouse,terms:{...terms,master},balance:{...balance,master},offer:{...master,price:null}}
-  const result=await read({...data,collections,suppliers:[supplier],warehouse,order})
+  return {...data,collections,suppliers:[supplier],warehouse,order}
+}
+
+test('通常読取の型でも照合可能。既存の演習専用経路は記録を受けない',async()=>{
+  const data=await recordExample()
+  const result=await read(data)
   assert.equal(result.position?.maximumTiedJpy,598)
   assert.equal(result.storage?.invoiceJpy,407)
-  assert.throws(()=>reconcileCollections(order,collections.requests,collections.sources),/注文版/)
+  assert.throws(()=>reconcileCollections(data.order,data.collections.requests,data.collections.sources),/注文版/)
 })
 
 async function several(){
@@ -536,3 +543,264 @@ for(const origin of ['収納','送金']){
     assert.equal(result.position,null)
   })
 }
+
+// Independent #9 projections for the same cup. Do not derive the invoice,
+// transfer reports or receipts from the bank/ledger fixture under test.
+function caseRecords(){
+  const terms={...order100.invoice.payment_conditions,total_jpy:'2787',rounding:'half_upfront_ceil_yen'}
+  const scope={deal_id:dealId,revision:'D1',issuer:companyId,terms}
+  const packet={...scope,status:'active',client_id:clientId,agreement:agreementId,
+    subtotal:'2533',tax:'254',total:'2787',origin:null,replaces:null,reprices:null,carry:null,reissue:null,
+    lines:[{quote_id:'q1',variant_id:'cup',quantity:'100',quantity_unit:'個',unit_jpy:'25.33',net:'2533'}]}
+  const reports=['ADV','BAL'].map((id,n)=>({id:'report-DEMO-'+id,status:'confirmed',packet_id:'inv',
+    amount_jpy:n?1393:1394,paid_on:n?'2027-01-09':'2027-01-05'}))
+  const purchase={deal_id:dealId,quantity:100,factory_id:'DEMO-paper'}
+  const order_id='PO-CASH',terms_id='terms-CASH',amount_usd='90.0000'
+  return {
+    price_offers:[{id:order100.offerId,deal_id:dealId,status:'approved',round:order100.round,
+      revision:'D1',offeredRound:order100.round,rate:10,choices:['q1'],
+      items:[{product_id:'paper',options:[{quote_id:'q1',quantity:100,quantity_unit:'個',price_revision:'price',
+        spec_revision:'spec',unit_jpy:25.33,net_jpy:2533,tax_jpy:2787}]}]}],
+    deal_product_variants:[{id:'cup',product_id:'paper',spec_revision:'spec',quantity_unit:'個'}],
+    profiles:[{id:officer.actorId,role:'admin'}],
+    deals:[{id:dealId,client_id:clientId,sales_user_id:String(officer.actorId),archived_at:null}],
+    order_agreements:[{...scope,id:agreementId,seq,status:'agreed',settlement:'portal',
+      subtotal:2533,tax:254,rate:10,total:2787,lines:[{quote_id:'q1',quantity:100,quantity_unit:'個',
+        unit_jpy:25.33,net_jpy:2533,price_revision:'price'}]}],
+    client_document_packets:[
+      {...packet,id:'approved',document_type:'quotation',approval_packet_id:null},
+      {...packet,id:'inv',document_type:'invoice',approval_packet_id:'approved'},
+    ],
+    client_document_responses:[{packet_id:'approved',decision:'approved'}],
+    summary:[{packet_id:'approved',status:'active',document_type:'quotation',decision:'approved',current_price:true},
+      {packet_id:'inv',status:'active',document_type:'invoice',current_price:true,
+        payment_totals:{gross_jpy:'2787',refund_jpy:'0',net_jpy:'2787'}}],
+    client_payment_reports:reports,
+    client_payment_receipts:reports.map(r=>({id:'receipt-'+r.id,packet_id:'inv',report_id:r.id,
+      received_on:r.paid_on,amount_jpy:r.amount_jpy})),
+    deal_quotes:[{...purchase,id:'q1',status:'approved',quantity_unit:'個',spec_revision:'spec',price_revision:'price',
+      variant_id:'cup',factory_unit_price_usd:'0.90',selling_price_jpy:'25.33',total_billing_jpy:'2533',
+      total_billing_tax_jpy:'2787'}],
+    factory_purchase_orders:[{...purchase,id:order_id,status:'ordered',source_quote_id:'q1',units:'個',revision:'D1',
+      variant:'cup',spec:'spec',unit_price_usd:'0.90',frozenPrice:'0.90',frozenQuantity:100}],
+    factory_final_terms:[{order_id,id:terms_id,version:1,total_usd:amount_usd}],
+    factory_terms_agreements:[{id:order_id,terms_id}],
+    factory_transfer_reports:[{order_id,id:'sent',terms_id,amount_usd,sent_on:'2027-01-06'}],
+    factory_bank_acknowledgments:[{order_id,id:'credited',report_id:'sent',amount_usd,received_on:'2027-01-07'}],
+  }
+}
+
+function caseConnection(rows=caseRecords(),before?:(table:keyof typeof rows,n:number)=>void){
+  const counts=new Map<string,number>()
+  const read=(table:keyof typeof rows)=>{
+    const n=(counts.get(table)??0)+1
+    counts.set(table,n)
+    before?.(table,n)
+    const data=structuredClone(rows[table])
+    return {data,count:data.length,error:null}
+  }
+  const db={
+    auth:{getUser:async()=>({data:{user:{id:officer.actorId}},error:null})},
+    rpc:()=>read('summary'),
+    from(table:keyof typeof rows){
+      const query={
+        select:()=>query,eq:()=>query,in:()=>query,order:()=>query,range:()=>query,
+        single:()=>{const rows=read(table).data;return {data:rows.length===1?rows[0]:null,error:null}},returns:()=>read(table),
+        then:(resolve:(page:unknown)=>void)=>resolve(read(table)),
+      }
+      return query
+    },
+  } as unknown as SupabaseClient
+  return {db,counts}
+}
+
+const unknown={state:'unverified',position:null}
+test('案件資金。担当管理者の合意と独立索引を一度の往復で確認。仕入90ドル、運賃5ドルを重ねない',async()=>{
+  const data=await recordExample('USD')
+  const records=caseRecords(),before=structuredClone(records)
+  const {db,counts}=caseConnection(records)
+  const result=await readCaseFunding(db,dealId,data.asOf,new CashPositionReader(identity,source(data)))
+  assert.deepEqual(result.receipts,await readCaseReceipts(caseConnection().db,dealId,data.asOf))
+  assert.equal(result.receipts.state,'read')
+  assert.equal(result.receipts.canPay,false)
+  assert.equal(result.receipts.supplier.receivedUsd,'90.0000')
+  assert.equal(result.receipts.bankDebitJpy,null)
+  assert.deepEqual(result.funding,{state:'matched',asOf:data.asOf,revision:1,
+    position:{maximumTiedJpy:598,negativeDays:3,differenceJpy:795}})
+  for(const key of Object.keys(records))assert.equal(counts.get(key),2,key)
+  assert.deepEqual(records,before)
+  assert.doesNotMatch(JSON.stringify(result),/DEMO|statement|fundingId|officeId|supplierId|payable|actorId/)
+})
+
+test('案件資金。権限・担当・合意版の違いでは口座を照会せず、承認欠落は案件ごと保留',async()=>{
+  const data=await recordExample('USD')
+  let accessed=0
+  const adapter={...source(data),latest:async()=>{accessed++;return null}}
+  const reader=new CashPositionReader(identity,adapter)
+  const open=(rows:ReturnType<typeof caseRecords>)=>readCaseFunding(caseConnection(rows).db,dealId,data.asOf,reader)
+  const sales=caseRecords()
+  sales.profiles[0].role='sales'
+  const normal=await open(sales)
+  assert.equal(normal.receipts.state,'read')
+  assert.deepEqual(normal.funding,unknown)
+  for(const patch of [(x:typeof sales)=>{x.deals[0].sales_user_id='another'},
+    (x:typeof sales)=>{x.client_document_responses[0].decision='pending'}]){
+    const rows=caseRecords()
+    patch(rows)
+    const result=await open(rows)
+    assert.equal(result.receipts.state,'held')
+    assert.deepEqual(result.funding,unknown)
+  }
+  for(const change of [{agreementId:'other'},{seq:seq+1},{clientId:'other'},{dealId:'other'}]){
+    const other=new CashPositionReader({...identity,...change},adapter)
+    assert.deepEqual((await readCaseFunding(caseConnection().db,dealId,data.asOf,other)).funding,unknown)
+  }
+  assert.equal(accessed,0)
+})
+
+test('案件資金。口座・独立した最新版・全件・帳簿の欠測、異なる担当、照合日、演習額は未確認',async()=>{
+  const data=await recordExample('USD'),trusted=source(data)
+  const inspect=(r:CashReader|null,day=data.asOf)=>readCaseFunding(caseConnection().db,dealId,day,
+    r && new CashPositionReader(identity,r))
+  // A manually supplied result has no source observations. Even an object
+  // that calls the receipt recheck cannot stand in for the server's reader.
+  let used=false
+  const manual={read:async(_:unknown,c:{recheck():Promise<void>})=>{
+    used=true
+    await c.recheck()
+    return {state:'confirmed',revision:1,position:{maximumTiedJpy:0,negativeDays:0,differenceJpy:0}}
+  }} as unknown as CashPositionReader
+  const forged=await readCaseFunding(caseConnection().db,dealId,data.asOf,manual)
+  assert.deepEqual(forged.funding,unknown)
+  assert.equal(used,false)
+  const missing={...data,postings:data.postings.slice(1)}
+  const noBook={...data,postings:data.postings.map(p=>({...p,book:null}))}
+  for(const r of [null,{...trusted,latest:async()=>null},{...trusted,index:async()=>null},
+    {...trusted,read:async()=>{throw Error('private bank detail')}},
+    source(missing),source(noBook),source({...data,assignment:{...assignment,actorId:'other'}}),
+    source(await example('USD')),source(await recordExample('JPY'))]){
+    const view=await inspect(r)
+    assert.equal(view.receipts.state,'read')
+    assert.deepEqual(view.funding,unknown)
+  }
+  assert.deepEqual((await inspect(trusted,'2027-01-11')).funding,unknown)
+})
+
+test('案件資金。合計が同じでも別報告・別支払条件・別法人・別発注条件と結び付けない',async()=>{
+  const data=await recordExample('USD'),reader=new CashPositionReader(identity,source(data))
+  type Rows=ReturnType<typeof caseRecords>
+  const changes:((rows:Rows)=>void)[]=[
+    r=>{r.client_payment_reports[0].id=r.client_payment_receipts[0].report_id='replacement'},
+    r=>{r.order_agreements[0].terms.balance_due='before_shipment'
+      r.order_agreements[0].terms.shipment_required_jpy='2787'},
+    r=>{r.order_agreements[0].issuer='other';for(const p of r.client_document_packets)p.issuer='other'},
+    r=>{r.factory_final_terms[0].id=r.factory_terms_agreements[0].terms_id=r.factory_transfer_reports[0].terms_id='new'},
+    r=>{r.factory_bank_acknowledgments[0].amount_usd='89.9999'},
+    r=>{r.factory_purchase_orders[0].frozenPrice=r.factory_purchase_orders[0].unit_price_usd=
+        r.deal_quotes[0].factory_unit_price_usd='0.9001'
+      r.factory_final_terms[0].total_usd=r.factory_transfer_reports[0].amount_usd=
+        r.factory_bank_acknowledgments[0].amount_usd='90.0100'},
+  ]
+  for(const change of changes){
+    const rows=caseRecords()
+    change(rows)
+    const view=await readCaseFunding(caseConnection(rows).db,dealId,data.asOf,reader)
+    assert.equal(view.receipts.state,'read',String(change))
+    assert.deepEqual(view.funding,unknown,String(change))
+  }
+})
+
+test('案件資金。原本読取中の移管・同額訂正は案件ごと保留。再読中の帳簿更新と巻戻しを検知',async()=>{
+  const data=await recordExample('USD'),original=source(data)
+  type Rows=ReturnType<typeof caseRecords>
+  const changes:((rows:Rows)=>void)[]=[
+    r=>{r.deals[0].sales_user_id='new'},
+    r=>{r.order_agreements[0].seq++},
+    r=>{r.client_payment_receipts[0].id='new'},
+    r=>{r.factory_bank_acknowledgments[0].id='new'},
+  ]
+  for(const change of changes){
+    const rows=caseRecords()
+    const reader=new CashPositionReader(identity,{...original,read:async()=>{change(rows);return data}})
+    const result=await readCaseFunding(caseConnection(rows).db,dealId,data.asOf,reader)
+    assert.equal(result.receipts.state,'held')
+    assert.deepEqual(result.funding,unknown)
+  }
+  const [out,...rest]=data.postings
+  const book=booked({...out.book.source,revision:2,action:'correct',replaces:out.book.entries[0].externalId,
+    postedOn:'2027-01-08'},out.book.entries)
+  const revised=source({...data,postings:[{...out,book},...rest]},2)
+  const partial=source({...data,postings:[{...out,book:{...book,entries:book.entries.slice(1)}},...rest]},2)
+  const adapter={...original},reader=new CashPositionReader(identity,adapter)
+  const open=(db=caseConnection().db)=>readCaseFunding(db,dealId,data.asOf,reader)
+  const changed=await open(caseConnection(caseRecords(),(table,n)=>{
+    if(table==='order_agreements' && n===2)Object.assign(adapter,revised)
+  }).db)
+  assert.equal(changed.receipts.state,'read')
+  assert.deepEqual(changed.funding,unknown)
+  Object.assign(adapter,original)
+  assert.deepEqual((await open()).funding,unknown)
+  Object.assign(adapter,revised)
+  const confirmed=await open()
+  assert.equal(confirmed.funding.state,'matched')
+  assert.equal(confirmed.funding.revision,2)
+  assert.equal(confirmed.funding.position.maximumTiedJpy,598)
+  const broken=await readCaseFunding(caseConnection().db,dealId,data.asOf,new CashPositionReader(identity,partial))
+  assert.deepEqual(broken.funding,unknown)
+})
+
+test('案件資金の元見積。同額でも承認済み見積の番号・提示回・版・採用行が異なる場合は保留',async()=>{
+  const data=await recordExample('USD')
+  const reader=new CashPositionReader(identity,source(data))
+  type Rows=ReturnType<typeof caseRecords>
+  const changes:Record<string,(r:Rows)=>void>={
+    '見積番号':r=>{r.price_offers[0].id='other'},
+    '提示回':r=>{r.price_offers[0].round=r.price_offers[0].offeredRound=2},
+    '回の不一致':r=>{r.price_offers[0].offeredRound=2},
+    '仕様の版':r=>{r.price_offers[0].revision='D2'},
+    '商品':r=>{r.price_offers[0].items[0].product_id='another'},
+    '規格の版':r=>{r.price_offers[0].items[0].options[0].spec_revision='spec2'},
+    '合意明細の規格':r=>{Object.assign(r.order_agreements[0].lines[0],{spec_revision:'other'})},
+    '現在の規格':r=>{r.deal_product_variants[0].spec_revision='spec2'},
+    '規格なし':r=>{r.deal_product_variants=[]},
+    '採用選択':r=>{r.price_offers[0].choices=['q2']},
+    '採用候補重複':r=>{const opts=r.price_offers[0].items[0].options;opts.push({...opts[0]})},
+    '価格の版':r=>{r.price_offers[0].items[0].options[0].price_revision='other'},
+    '税込額':r=>{r.price_offers[0].items[0].options[0].tax_jpy=2788},
+    '別案件':r=>{r.price_offers[0].deal_id='other'},
+    '不承認':r=>{r.price_offers[0].status='returned'},
+    '番号なし':r=>{r.price_offers=[]},
+    '同じ採用行で二つの承認':r=>{r.price_offers.push({...r.price_offers[0],id:'other',round:2,offeredRound:2})},
+  }
+  const missed=[]
+  for(const [name,change] of Object.entries(changes)){
+    const records=caseRecords()
+    change(records)
+    const view=await readCaseFunding(caseConnection(records).db,dealId,data.asOf,reader)
+    if(view.funding.position!==null)missed.push(name)
+  }
+  assert.deepEqual(missed,[])
+})
+
+test('案件資金の元見積。資金読取中の差替えを検知。入出金のみ・未接続・営業では見積の追加照会なし',async()=>{
+  const data=await recordExample('USD'),original=source(data)
+  const rows=caseRecords()
+  const reader=new CashPositionReader(identity,{...original,read:async()=>{
+    rows.price_offers[0].id='changed'
+    return data
+  }})
+  const {db,counts}=caseConnection(rows)
+  const changed=await readCaseFunding(db,dealId,data.asOf,reader)
+  assert.deepEqual(changed.funding,unknown)
+  assert.equal(changed.receipts.state,'held')
+  assert.equal(counts.get('price_offers'),2)
+  const plain=caseConnection(rows)
+  assert.equal((await readCaseReceipts(plain.db,dealId,data.asOf)).state,'read')
+  assert.deepEqual((await readCaseFunding(plain.db,dealId,data.asOf,null)).funding,unknown)
+  const unlinked=new CashPositionReader(identity,{...original,latest:async()=>null})
+  assert.deepEqual((await readCaseFunding(plain.db,dealId,data.asOf,unlinked)).funding,unknown)
+  rows.profiles[0].role='sales'
+  assert.deepEqual((await readCaseFunding(plain.db,dealId,data.asOf,reader)).funding,unknown)
+  assert.equal(plain.counts.has('price_offers'),false)
+  assert.equal(plain.counts.has('deal_product_variants'),false)
+})
