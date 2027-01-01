@@ -2084,7 +2084,8 @@ test('invoice connects the original unpaid order to its own schedule without cha
       assert.equal(reads,2)
       assert.deepEqual(await view(initial.tag),initial)
       assert.deepEqual(await view(original.tag),changed)
-      await t.test('請求書の閲覧からはその原本だけ。旧版、申告中、見本や期日・負担の欠落は非表示',async()=>{
+      await t.test('請求書の閲覧からはその原本だけ。旧版、申告中、見本や期日・負担の欠落は非表示',async t=>{
+        t.mock.timers.enable({apis:['Date'],now:shop.nowMs})
         const opened=structuredClone(data)
         const setDueDate=(day:string)=>opened.packets.forEach(packet=>Object.assign(packet.snapshot,{due_date:day}))
         setDueDate('2027-02-10')
@@ -2129,6 +2130,17 @@ test('invoice connects the original unpaid order to its own schedule without cha
         assert.equal(result.state,'read')
         assert.deepEqual(result,{...initial,source:'record',tag:result.tag})
         assert.deepEqual(await show(result.tag),result)
+        // A plain balance has no finance edition or revocation signal.
+        // A clock mismatch must stop before the lender is consulted.
+        let requests=0
+        const issuedCase={...issued,contract:async()=>{requests++;return page([agreement])}}
+        assert.deepEqual(await readPortalInstalments(db,deal,{...issuedCase,balance:provider.balance}),hold)
+        assert.deepEqual(await readIssuedInstalments(db,deal,{...issuedCase,nowMs:()=>shop.nowMs+86400000}),hold)
+        assert.equal(requests,0)
+        assert.deepEqual(await readIssuedInstalments(db,deal,{...issuedCase,contract:async()=>{requests++;return null}}),hold)
+        assert.equal(requests,1)
+        assert.deepEqual(await readIssuedInstalments(db,deal,issuedCase),result)
+        assert.equal(requests,3)
         // Keep the lender's schedule intact. A wrapper cannot turn a
         // demonstration or a different contract edition into this invoice.
         const supplied={...schedule.offer,source:schedule.source,terms:structuredClone(contract)}
@@ -2179,6 +2191,9 @@ test('invoice connects the original unpaid order to its own schedule without cha
         const atFinalPacket=(change:()=>void)=>local(structuredClone(opened),(_,name,n)=>{
           if(name===packets&&n===2)change()
         },undefined,()=>payment).db
+        const midnight=atFinalPacket(()=>t.mock.timers.setTime(Date.parse('2027-01-06T00:00:00+09:00')))
+        assert.deepEqual(await fromCase(midnight),changed)
+        t.mock.timers.setTime(shop.nowMs)
         assert.deepEqual(await fromCase(atFinalPacket(()=>{financing.fee=61})),changed)
         financing.fee=60
         const originalDay=financing.dueDates[0]

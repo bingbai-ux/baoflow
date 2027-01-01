@@ -1,4 +1,5 @@
 import {handoffId} from '../handoffs/load'
+import {dateInJapan} from '../leads/lead'
 import {documentPointer} from '../portal/document-list'
 import {documentReview} from '../portal/document-review'
 import {validQuantity} from '../process/offer-format'
@@ -41,7 +42,8 @@ const changed={state:'changed',canPay:false} as const
 const named=(s:string)=>typeof s==='string'&&!!s&&s===s.trim()
 
 // Only the case and an optional previous comparison tag come from the page.
-// Keep the issuer binding inside a single authenticated invoice read.
+// The unversioned balance can support an isolated comparison only. Official
+// publications need the invoice owner's dated, revocable balance below.
 export function readPortalInstalments(db:Database,dealId:string,source:PortalInstalmentSources|null,displayed?:string){
   return readAssigned(db,dealId,{issued:false,source},displayed)
 }
@@ -134,12 +136,14 @@ async function readAssigned(db:Database,target:Parameters<typeof readCustomerIns
     return source===issuers.source&&lenderId===issuers.lenderId&&publisherId===issuers[kind]?entry:null
   }
   try{
+    const day=dateInJapan()
     const reader:Reader={
       async link(owner,id){
         const entry=one(await source.assignment(owner,id))
         if(!entry)return null
         const pins=entry.record.issuers
-        if(!pins||(viewed&&pins.source!=='record')||!['record','synthetic'].includes(pins.source)||
+        if(!pins||(viewed&&pins.source!=='record')||(!issued&&pins.source==='record')||
+           !['record','synthetic'].includes(pins.source)||
            ![pins.assignedId,pins.lenderId,pins.contract,pins.buyerTerms].every(named)||
            (issuers&&stableStamp([issuers])!==stableStamp([pins])))return null
         if(issued){
@@ -172,7 +176,14 @@ async function readAssigned(db:Database,target:Parameters<typeof readCustomerIns
       current:ref=>source.current(ref),
       contract:async lookup=>published('contract',await source.contract(lookup)),
       buyerTerms:async lookup=>published('buyerTerms',await source.buyerTerms(lookup)),
-      nowMs:()=>source.nowMs(),
+      nowMs(){
+        const now=source.nowMs()
+        // Finance checks its database day within each balance read. Keep
+        // both reads and the lender clock on that same Japanese day through
+        // the final buyer check. An invalid clock withholds the comparison.
+        if(issuers?.source==='record'&&(dateInJapan()!==day||dateInJapan(new Date(now))!==day))return NaN
+        return now
+      },
     }
     const result=await readCustomerInstalments(db,target,reader,displayed,viewed)
     if(result.state==='read'&&!checks.every(valid=>valid()))return displayed===undefined?held:changed
