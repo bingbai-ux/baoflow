@@ -17,6 +17,7 @@ export type CollectionEvidence=Readonly<{
   observations:CollectionObservations;invalidated:AbortSignal
   // An approved provider may expire during the final invoice re-read.
   current?:()=>boolean
+  recheckDay?:()=>Promise<boolean>
   account:InvoiceCredits|null
   funding?:Readonly<{resolve:CaseFundingResolver;current():boolean}>
 }>
@@ -217,7 +218,10 @@ export async function readCaseCollections(db:SupabaseClient,target:string|Fundin
     }catch(error){if(evidence&&error instanceof UnresolvedCollection)unresolved=error}
     const finance=evidence?.funding&&payment?.bank?await financeForInvoice(db,selection,current,asOf,evidence,payment):null
     if(!same(current,await readInvoice())||!same(target,selection))return blocked
-    if(evidence?.invalidated?.aborted||(evidence?.current&&evidence.current()!==true)){
+    // A late clock mismatch withholds the reconciliation. Keep the
+    // independently verified invoice, with no payment or funding claim.
+    const changedDay=evidence?.recheckDay&&!(await evidence.recheckDay().catch(()=>false))
+    if(changedDay||evidence?.invalidated?.aborted||(evidence?.current&&evidence.current()!==true)){
       payment=null
       unresolved=null
     }else if(payment&&evidence){

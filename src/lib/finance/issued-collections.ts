@@ -2,6 +2,7 @@ import { bindProviderCollections, type ProviderCollectionReader } from './provid
 import { amount, check, id, isoDay, stableSnapshot } from './check'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { todayInJapan } from '../process/stages'
+import { openBusinessDay, type BusinessClock } from './business-date'
 import { readTodaysCaseCollections, type CaseCollectionSource, type CollectionEvidence } from './case-collections'
 import type { CaseFundingResolver, FundingSelection } from './customer-receipts'
 import type { BankMatch } from './collections'
@@ -107,7 +108,9 @@ export function bindCollectionBank(records:CollectionBankRecords|null):Collectio
   }}
 }
 
-export type CurrentCollectionRecords=CollectionBankRecords & Pick<CollectionOwners,'provider'|'funding'>
+export type CurrentCollectionRecords=CollectionBankRecords & Pick<CollectionOwners,'provider'|'funding'> & Readonly<{
+  calendar:BusinessClock<Key>
+}>
 const japan=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tokyo'})
 
 // Shared by the case and settlement readers after the same assigned
@@ -116,21 +119,25 @@ const japan=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tokyo'})
 export function currentCollectionSource(records:CurrentCollectionRecords|null):CaseCollectionSource{
   return {async read(key,day){
     if(typeof window!=='undefined'||!records||!isoDay(day)||'statements' in records.bank)return null
-    const {provider,bank,accounting,closing,funding}=records
+    const {provider,bank,accounting,closing,funding,calendar}=records
     if(Object.is(provider,bank)||Object.is(provider,accounting)||
       Object.is(provider.payments,bank.credits)||Object.is(provider.payments,accounting.journals))return null
+    if(!calendar)return null
+    const pinned=await openBusinessDay(calendar,key,day).catch(()=>null)
+    if(!pinned)return null
     const current=()=>{
-      if(records.provider!==provider||records.bank!==bank||records.accounting!==accounting||
+      if(records.calendar!==calendar||!pinned.current()||records.provider!==provider||records.bank!==bank||records.accounting!==accounting||
         records.closing!==closing||records.funding!==funding||todayInJapan()!==day)return false
       const now=provider.nowMs()
       return amount(now)&&japan.format(now)===day
     }
-    return issued({provider,bank:bindCollectionBank(records),funding},current).read(key,day)
+    const result=await issued({provider,bank:bindCollectionBank(records),funding},current).read(key,day)
+    return result&&current()?{...result,recheckDay:pinned.recheck}:null
   }}
 }
 
-// Select the deal or its single verified purchase. This does not
-// change or attest to the database session's CURRENT_DATE.
+// Select the deal or its single verified purchase. The calendar belongs
+// to the invoice owner. This lookup never issues a payment command.
 export function bindCurrentCaseCollections(db:SupabaseClient,records:CurrentCollectionRecords|null){
   const source=currentCollectionSource(records)
   return (target:string|FundingSelection)=>readTodaysCaseCollections(db,target,source)

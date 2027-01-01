@@ -1057,8 +1057,9 @@ test('O09/C05 | 同一請求の入金仕訳と残高のみ管理者照会に接�
     if(replaced)statements[0]={...statements[0],versions:statements[0].versions.map(v=>({...v,approvalId:'reissued'}))}
     return {...original,statements}
   }}
+  const calendar={sample:async()=>({key,databaseDay:asOf,observedAt:new Date().toISOString(),invalidated:issued.invalidated})}
   const records={
-    provider:{...receipts.provider,nowMs:()=>providerTime},funding:owners.funding,closing,
+    calendar,provider:{...receipts.provider,nowMs:()=>providerTime},funding:owners.funding,closing,
     bank:{async credits(){
       bankReads++
       return {...record,evidenceId:'bank-export',credits:credits.map(row=>{
@@ -1094,6 +1095,18 @@ test('O09/C05 | 同一請求の入金仕訳と残高のみ管理者照会に接�
   const matched=await today(dealId)
   assert.deepEqual(matched,joined)
   assert.equal(bankReads,1)
+  // The second sample comes from the invoice owner after the final read.
+  // A held bank match is not an allocation and does not erase the invoice.
+  let clockReads=0
+  const different=await bindCurrentCaseCollections(db,{...records,calendar:{
+    async sample(){
+      const sample=await calendar.sample()
+      return ++clockReads===1?sample:{...sample,databaseDay:'2027-01-09'}
+    },
+  }})(dealId)
+  assert.equal(clockReads,2)
+  assert.deepEqual([different.state,different.invoice,different.payment,'finance' in different&&different.finance],
+    ['held',joined.invoice,null,null])
   // A separate supplier registry owns all three parts of the correction.
   // Even though base.closing could also answer, it is no longer a fallback.
   let corrections=0
