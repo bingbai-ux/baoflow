@@ -11,9 +11,11 @@ const base='tests/local/phase1-paper-cup.spec.ts',flow='tests/local/phase1-fulfi
 const file='tests/local/hq-stock-split.spec.ts',delivery='tests/local/hq-stock-delivery.ts'
 const clock='tests/local/hq-stock-close.mjs'
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim()
-const business=process.argv.length===3 && process.argv[2]==='--business'
+const usage=process.argv.length===3 && process.argv[2]==='--usage'
+const business=usage||process.argv.length===3 && process.argv[2]==='--business'
 const screens=[
-  ['src/components/portal/client-portal.tsx','32b0be1ab26a49c6c8f6e8fc23dc894484afe1f8'],
+  ['src/components/portal/client-portal.tsx',usage?'381e439fc67eb5dcf1e34218f9f53a6df6475ab1':'32b0be1ab26a49c6c8f6e8fc23dc894484afe1f8'],
+  ...(usage?[['src/lib/commerce/stock-action.ts','4f17dd445c2518b90f2f9323885c676f51bb2c54']]:[]),
   ['src/app/(main)/deals/[id]/page.tsx','239211d86c88036ef43351a4efc5034706a2d895'],
   ['src/app/(main)/deals/[id]/production/page.tsx','38672732de30e48d1db9ebdbed85a3189eb60a93'],
   ['src/app/(main)/deals/[id]/settlement/page.tsx','057c5bef236fa6dd9b0dcc9ecc0e3a108e274988'],
@@ -83,7 +85,13 @@ example+=`  await runFulfillmentFlow({orderId,admin,staff,client,factory,page})
   const workdir=process.cwd()
   try{
     process.chdir(resolve(testInfo.file,'../../..'))
-    await verifyOrderStock({staff,colleague,client,foreign,orderId,company,dealId,agreementId:contract.id,today:date(),uuid,inspect,
+    const inspectUsage=${usage}?async context=>{
+      await role('client')
+      await view('/portal?tab=stock')
+      const {showUsage}=await import('../hq-usage-browser.mjs')
+      await showUsage({context,page,expect,folder:process.cwd()})
+    }:undefined
+    await verifyOrderStock({staff,colleague,client,foreign,orderId,company,dealId,agreementId:contract.id,today:date(),uuid,inspect,inspectUsage,
       order:orders[0].snapshot,other,readAtClose})
   }finally{process.chdir(workdir)}
   verifyRender()

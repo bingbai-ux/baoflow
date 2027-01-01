@@ -451,7 +451,30 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
     visible(await compare.read(),null)
     check((await compare.compare(chosen.version)).state==='blocked'&&same(await compare.compare(null),compare.base)&&
       trial.writes===3,'withdrawn input held, no declaration needed to view storage')
-    if(inspectUsage)await inspectUsage({scope,itemId,resolve,declarations,approval,read,confirmed,compare,trial,visible,held,master})
+    if(inspectUsage){
+      const writes=trial.writes
+      let current,checked
+      await inspectUsage({scope,itemId,resolve,declarations,
+        async checkSaved(){
+          check(trial.writes===writes+1,'one new save despite a lost reply')
+          const saved=await buyer({kind:'read'})
+          visible(saved,command.usage)
+          current=approval(trial.state.current)
+          await confirmed(current,1,10)
+          checked=await choose(saved)
+        },
+        async checkWithdrawn(){
+          check(checked&&trial.writes===writes+2,'a cancelled edit cannot write a usage entry')
+          held(await read(current))
+          visible(await compare.read(),null)
+          check((await compare.compare(checked.version)).state==='blocked'&&same(await compare.compare(null),compare.base),
+            'stopped for both uses, comparison still works without the estimate')
+          const item=await resolve(scope,itemId)
+          check(item&&!item.invalidated.aborted,'original inventory version after buyer changes')
+        },
+      })
+      console.log('PASS HQ inventory UI / PC and phone, trial only, lost reply, single save, cancel edit, stop both uses. Stock unchanged.')
+    }
     const ownItem=await resolve(scope,itemId)
     check(ownItem&&ownItem.offer.price===null,'own stock remains readable without a price after withdrawal')
     const before=trial.consulted
