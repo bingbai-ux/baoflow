@@ -1,0 +1,170 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createClient, type SupabaseClient } from '@supabase/supabase-js'
+import { readCompanyStorageBill } from '../src/lib/finance/storage-bill'
+import { storageInvoiceAmounts } from '../src/lib/utils/storage-invoice'
+import { bill } from './fixtures/finance-warehouse'
+
+const id=(n:number)=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0')
+const [sales,client,deal,other,issuer]=[1,2,3,4,5].map(id)
+const month=bill.input.month,held={state:'held'}
+const expected={state:'read',scope:'company',month,method:'end_of_month',cartons:2,
+  storageJpy:250,inboundJpy:50,outboundJpy:70,taxJpy:37,totalJpy:407}
+
+function example(){
+  const {storage,inbound,outbound,...snapshot}=structuredClone(bill)
+  const dates={created_at:snapshot.created_at,updated_at:snapshot.created_at}
+  const number='STI-202601-001',doc=id(6)
+  const issued={...snapshot,client:{...snapshot.client,id:client},issuer:{...snapshot.issuer,registration_number:'demo-id'},
+    document_number:number,confirmed_by:issuer}
+  return {actor:sales as string|null,profile:{id:sales,role:'sales'},
+    deal:{id:deal,client_id:client,sales_user_id:sales,archived_at:null as string|null},
+    count:1 as number|null,missing:false,
+    row:{...dates,id:id(7),request_id:id(8),created_by:issuer,client_id:client,
+      billing_month:month,status:'invoiced',invoice_document_id:doc,storage_fee:storage,
+      handling_fee_in:inbound,handling_fee_out:outbound,total_amount:snapshot.total,
+      snapshot:issued,
+      document:{...dates,id:doc,document_type:'storage_invoice',deal_id:null as string|null,version:1,document_number:number,
+        issued_at:dates.created_at,issued_by_user_id:issuer,
+        metadata:{client_id:client,snapshot_version:1,snapshot:structuredClone(issued)}}}}
+}
+type Data=ReturnType<typeof example>
+
+// The real query builder uses only this local GET transport. Deliberately
+// allow an out-of-scope row to test independent checks on the returned data.
+function local(x:Data,visit?:(table:string,n:number)=>void){
+  const calls:string[]=[]
+  const touch=(table:string)=>{
+    calls.push(table)
+    visit?.(table,calls.filter(t=>t===table).length)
+  }
+  const fake:typeof fetch=async(raw,init)=>{
+    const url=new URL(String(raw)),table=url.pathname.split('/').at(-1)!,q=url.searchParams
+    assert.equal(init?.method,'GET')
+    touch(table)
+    if(table==='profiles')return Response.json(x.profile)
+    if(table==='deals')return Response.json(x.deal)
+    assert.equal(table,'storage_billing')
+    assert.equal(q.get('client_id'),'eq.'+client)
+    assert.equal(q.get('billing_month'),'eq.'+month)
+    assert.equal(q.has('status'),false)
+    assert.equal(q.get('limit'),'2')
+    const projection=q.get('select')!.match(/document:documents\(([^)]+)\)$/)![1]
+    assert.doesNotMatch(projection,/\*|recipient|payment_details|address|phone|\bmetadata(?:,|$)|metadata->snapshot(?:,|$)|->input(?:,|$)/)
+    const document=x.row.document && Object.fromEntries(projection.split(',').map(field=>{
+      const [alias,path]=field.split(':')
+      const value=(path??alias).split('->').reduce<unknown>((obj,key)=>
+        (obj as Record<string,unknown>|null)?.[key],x.row.document)
+      return [alias,value??null]
+    }))
+    assert.match(new Headers(init?.headers).get('prefer')!,/count=exact/)
+    return Response.json(x.missing?[]:[{...x.row,document}],{headers:x.count===null?{}:{'content-range':'*/'+x.count}})
+  }
+  const api=createClient('https://example.invalid','synthetic',{global:{fetch:fake},
+    auth:{persistSession:false,autoRefreshToken:false,detectSessionInUrl:false}})
+  const db={from:api.from.bind(api),auth:{getUser:async()=>{
+    touch('user')
+    return {data:{user:x.actor?{id:x.actor}:null},error:null}
+  }}} as unknown as SupabaseClient
+  return {calls,read:(key=deal,period=month)=>readCompanyStorageBill(db,key,period)}
+}
+
+test('営業の担当2案件から同一法人の発行済み月額407円を照合。案件への配賦、宛先、口座、伝票番号は返さない',async()=>{
+  const x=example()
+  for(const key of [deal,other]){
+    x.deal.id=key
+    const before=structuredClone(x),session=local(x)
+    assert.deepEqual(await session.read(key),expected)
+    assert.deepEqual(session.calls,['user','profiles','deals','storage_billing','storage_billing','user','profiles','deals'])
+    assert.deepEqual(x,before)
+  }
+  const s=x.row.snapshot
+  s.input={...s.input,method:'mid_month_avg',cartons:1.5,in_count:0,out_count:0}
+  const {storage,inbound,outbound,subtotal,tax,total}=storageInvoiceAmounts(s.input)
+  Object.assign(s,{subtotal,tax,total})
+  x.row.document.metadata.snapshot=structuredClone(s)
+  Object.assign(x.row,{storage_fee:storage,handling_fee_in:inbound,handling_fee_out:outbound,total_amount:total})
+  assert.deepEqual(await local(x).read(other),{...expected,method:'mid_month_avg',cartons:1.5,
+    storageJpy:187,inboundJpy:0,outboundJpy:0,taxJpy:18,totalJpy:205})
+  Reflect.deleteProperty(x.row,'handling_fee_out')
+  assert.deepEqual(await local(x).read(other),held)
+})
+
+test('月の誤り・未認証・権限外・担当外のときは法人請求を読まない',async()=>{
+  const session=local(example())
+  for(const bad of ['0000-12','2025-13','2025-00','2025-1','2025-12-01',' 2025-12'])
+    assert.deepEqual(await session.read(deal,bad),held)
+  assert.deepEqual(session.calls,[])
+  const changes:((x:Data)=>void)[]=[
+    x=>x.actor=null,x=>x.profile.id=other,x=>x.profile.role='client',x=>x.profile.role='logistics',
+    x=>x.deal.sales_user_id=other,x=>x.deal.archived_at=bill.created_at,x=>x.deal.id=other]
+  for(const edit of changes){
+    const x=example()
+    edit(x)
+    const view=local(x)
+    assert.deepEqual(await view.read(),held)
+    assert.equal(view.calls.includes('storage_billing'),false)
+  }
+})
+
+test('別法人・未発行・取消・件数不明・版や費目の不一致では金額を返さない',async()=>{
+  const changes:((x:Data)=>void)[]=[
+    x=>x.missing=true,x=>x.count=null,x=>x.count=2,x=>x.row.client_id=other,x=>x.row.snapshot.client.id=other,
+    x=>x.row.billing_month='2025-11',x=>x.row.snapshot.input.month='2025-11',x=>x.row.status='calculated',
+    x=>x.row.status='cancelled',x=>Reflect.deleteProperty(x.row,'snapshot'),x=>Reflect.deleteProperty(x.row,'request_id'),
+    x=>x.row.snapshot.input.confirmed=false,x=>x.row.snapshot.version=2,x=>x.row.snapshot.confirmed_by=other,
+    x=>x.row.snapshot.currency='USD',x=>x.row.snapshot.input.cartons=1,x=>x.row.snapshot.tax++,
+    x=>x.row.total_amount++,x=>{x.row.handling_fee_in++;x.row.handling_fee_out--},
+    x=>Reflect.deleteProperty(x.row,'document'),x=>x.row.document.id=other,x=>x.row.document.deal_id=deal,
+    x=>x.row.document.version=2,x=>x.row.document.document_type='invoice',x=>x.row.document.document_number+='1',
+    x=>x.row.document.updated_at='2026-01-05T00:00:00.000001Z']
+  for(const edit of changes){
+    const x=example()
+    edit(x)
+    assert.deepEqual(await local(x).read(),held,String(edit))
+  }
+})
+
+test('保管料が同額でも書類側だけの根拠変更・旧版・発行者相違は保留',async()=>{
+  const changes:((d:Data['row']['document'])=>void)[]=[
+    d=>d.metadata.snapshot.input.basis='changed',d=>d.metadata.snapshot.input.month='2025-11',
+    d=>{d.metadata.snapshot.input.cartons=1;d.metadata.snapshot.input.monthly_rate=250},
+    d=>d.metadata.client_id=other,d=>d.metadata.snapshot.client.id=other,
+    d=>d.metadata.snapshot_version=2,d=>d.metadata.snapshot.version=2,
+    d=>d.issued_by_user_id=other,d=>d.metadata.snapshot.confirmed_by=other,
+    d=>d.metadata.snapshot.issuer.name='other',d=>d.metadata.snapshot.issuer.registration_number='other',
+    d=>d.metadata.snapshot.document_number+='1',d=>d.metadata.snapshot.currency='USD',
+    d=>d.metadata.snapshot.tax++,d=>d.metadata.snapshot.subtotal++,d=>d.metadata.snapshot.total++,
+    d=>d.issued_at='2026-01-05T00:00:00.000001Z',d=>Reflect.deleteProperty(d,'issued_by_user_id'),
+    d=>Reflect.deleteProperty(d,'metadata'),d=>Reflect.deleteProperty(d.metadata,'snapshot')]
+  for(const edit of changes){
+    const x=example()
+    edit(x.row.document)
+    const before=structuredClone(x)
+    assert.deepEqual(await local(x).read(),held,String(edit))
+    assert.deepEqual(x,before)
+  }
+  const x=example()
+  x.row.snapshot.input.basis='changed'
+  assert.deepEqual(await local(x).read(),held)
+})
+
+test('同額の発行元差替え・再読失敗・担当移管・権限喪失で初回請求を返さない',async()=>{
+  for(const key of ['id','request','role','actor','deal','client','error']){
+    const x=example()
+    let changed=false
+    const session=local(x,(table,n)=>{
+      if(table!=='storage_billing' || n!==2)return
+      changed=true
+      if(key==='id')x.row.id=other
+      if(key==='request')x.row.request_id=other
+      if(key==='role')x.profile.role='factory'
+      if(key==='actor')x.deal.sales_user_id=x.profile.id=x.actor=other
+      if(key==='deal')x.deal.sales_user_id=other
+      if(key==='client')x.deal.client_id=other
+      if(key==='error')throw Error('synthetic unavailable')
+    })
+    assert.deepEqual(await session.read(),held,key)
+    assert.equal(changed,true)
+  }
+})
