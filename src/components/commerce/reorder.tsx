@@ -69,7 +69,8 @@ function Recovery({recipient,viewer,held,navigation,inline}:{recipient?:ReorderP
       }
       let receipt=await recipient.status(pending.requestId)
       if(!receipt && pending.proof && navigation.active()){
-        receipt=await recipient.recover({...pending,proof:pending.proof})
+        const {requestId,fingerprint,selection,proof}=pending
+        receipt=await recipient.recover({requestId,fingerprint,selection,proof})
       }
       if(receipt?.state!=='review'||receipt.requestId!==pending.requestId||
         receipt.fingerprint!==pending.fingerprint||!receipt.dealId){
@@ -154,7 +155,7 @@ function orderScreen(view:Screen,code:string,recipient:ReorderPort,viewer:Client
     if(!price||row.state!=='line')throw Error('Unconfirmed price')
     const summary=reviewCart(shop,[row],'transfer',choices)
     if(summary.state!=='summary'||summary.reason||summary.total===null)throw Error('Unconfirmed costs')
-    const done=await repeatSelection(recipient.sourceId,[line])
+    const done=await repeatSelection(recipient.sourceId,[line],view.agreementTag)
     if(!basket.lines.length&&basket.accepted.includes(done))return {kind:'checked',timing}
     const saved=basket.lines[0]
     const same=!!saved && basket.lines.length===1 && basket.payment==='transfer'&&!!saved.stamp&&
@@ -178,6 +179,7 @@ function orderScreen(view:Screen,code:string,recipient:ReorderPort,viewer:Client
             lines:[{selection:row.selection,stamp:row.stamp}],payment:'transfer'},navigation.active,recipient.sourceId)
         }
         const repeat:RepeatReview={line,check,reload:navigation.refresh,resuming:!!saved,sourceId:recipient.sourceId,
+          agreementTag:view.agreementTag,
           prepareRecovery:(id,fingerprint)=>recipient.prepareRecovery(id,fingerprint)}
         return <Checkout mode="approved" viewer={viewer} shop={shop} choices={choices}
           resume repeat={repeat} draftClient={recipient} shape={shape}/>

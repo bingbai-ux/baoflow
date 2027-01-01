@@ -397,6 +397,69 @@ async function prepare(port:ReorderPort,quantity=5000,requestId=String(crypto.ra
   return {pending,input:[{...intent,requestId},confirmation] as const}
 }
 
+test('端末の確認済み印は同じ案件・D1・100個・2,787円でも合意版を区別し、受付の根拠にはならない',async()=>{
+  const {port,open,reads,rows,state}=exercise()
+  const first=await view(port)
+  const mark=async(snapshot:typeof first,quantity=100)=>
+    repeatSelection(port.sourceId,[{...snapshot.line,quantity}],snapshot.agreementTag)
+  const accepted=[await mark(first)]
+  const same=await view(open())
+  assert.equal(accepted.includes(await mark(same)),true)
+  const ref={...state.basis.ref,seq:2}
+  state.order={...state.order,seq:2}
+  state.basis={...state.basis,ref}
+  state.signed={...state.signed!,ref:structuredClone(ref)}
+  const updated=open()
+  const next=await view(updated)
+  assert.deepEqual([next.shop,next.line],[first.shop,first.line])
+  assert.deepEqual(await updated.verify(100),{state:'ready',line:first.line,totalJpy:2787})
+  assert.equal(accepted.includes(await mark(next)),false)
+  assert.equal(accepted.includes(await mark(same,5000)),false)
+  assert.match(first.agreementTag,/^[a-f0-9]{64}$/)
+  assert.notEqual(next.agreementTag,first.agreementTag)
+  const legacy=await repeatSelection(port.sourceId,[first.line])
+  assert.ok(!accepted.includes(legacy))
+  assert.notEqual(await mark(next),legacy)
+  assert.throws(()=>repeatSelection(port.sourceId,[first.line],''))
+  assert.doesNotMatch(JSON.stringify(next),new RegExp([ref.agreementId,ref.offerId,caseId].join('|')))
+  assert.equal(await updated.status(accepted[0]),null)
+  assert.deepEqual([reads.saves,reads.lookups,rows.length],[0,0,0])
+})
+
+test('合意変更後も旧受付を再送しない。新版の印・旧版の照合値を混ぜず本人が同版でのみ再照会',async()=>{
+  const {port,open,state,rows,reads}=exercise()
+  const original=await view(port)
+  const {input,pending:legacy}=await prepare(port,100)
+  const selection=await repeatSelection(port.sourceId,input[0].lines,original.agreementTag)
+  const pending={...legacy,selection}
+  state.loseReply=true
+  await assert.rejects(port.accept(...input),/応答不明/)
+  const unchanged=structuredClone(rows)
+  const actual=await port.status(pending.requestId)
+  assert.equal(actual?.state,'review')
+  assert.deepEqual(await open().recover(pending),actual)
+  assert.deepEqual(await open().recover(legacy),actual)
+  const previous={basis:state.basis,order:state.order,signed:state.signed}
+  const ref={...state.basis.ref,seq:2}
+  state.order={...state.order,seq:2}
+  state.basis={...state.basis,ref}
+  state.signed={...state.signed!,ref:structuredClone(ref)}
+  const next=await view(open())
+  const other=await repeatSelection(port.sourceId,input[0].lines,next.agreementTag)
+  assert.notEqual(other,selection)
+  for(const item of [pending,legacy,{...pending,selection:other}]){
+    const reader=open()
+    assert.equal(await reader.recover(item),null)
+    assert.equal((await reader.inspect()).state,'blocked')
+    assert.equal((await reader.accept(...input)).state,'blocked')
+  }
+  assert.deepEqual(await port.status(pending.requestId),actual)
+  Object.assign(state,previous)
+  assert.equal(await open().recover({...pending,selection:other}),null)
+  assert.deepEqual(await open().recover(pending),actual)
+  assert.deepEqual([reads.saves,rows],[1,unchanged])
+})
+
 test('照合値を作るのは最後に確認した数量・番号だけ。準備失敗は受付ゼロ',async()=>{
   const {port,reads,open,rows}=exercise()
   const id=crypto.randomUUID()

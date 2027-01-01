@@ -7,7 +7,8 @@ import { deliveryEstimate } from './forecast'
 import { recoverHistory, reviewHistory, type HistoryTransact, type ReorderRecovery } from './history'
 export type { ReorderRecovery } from './history'
 
-export type ReorderSnapshot = DraftBlock | {state:'checked'} | {state:'ready'|'expired'; shop:Shop; line:LineSelection}
+export type ReorderSnapshot = DraftBlock | {state:'checked'} |
+  ({shop:Shop;line:LineSelection} & ({state:'ready';agreementTag:string}|{state:'expired'}))
 export interface ReorderPort extends DraftClient {
   readonly sourceId:string
   inspect(): Promise<ReorderSnapshot>
@@ -90,12 +91,13 @@ export function bindReorder(transact:HistoryTransact, owner:ClientScope, sourceI
       const display:{value?:ReorderSnapshot;origin?:string}={}
       try {
         const current=await reviewHistory(transact,sourceId,{owner:scope,
-          inspect(shop,line,key,expired){
+          inspect(shop,line,key,expired,agreementTag){
             if(origin!==undefined && key!==origin) return false
             const visible=publicShop(shop,line,expired)
-            if(!visible) return false
+            if(!visible || (!expired && !agreementTag)) return false
             display.origin=key
-            display.value=structuredClone({state:expired?'expired':'ready',shop:visible,line})
+            display.value=structuredClone(agreementTag && !expired ?
+              {state:'ready',shop:visible,line,agreementTag} : {state:'expired',shop:visible,line})
             return true
           },
         })

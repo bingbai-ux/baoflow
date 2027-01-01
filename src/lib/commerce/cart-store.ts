@@ -8,7 +8,7 @@ export type Basket = Readonly<{
   revision: number
   lines: readonly CartEntry[]
   payment: Payment
-  pending: { requestId: string; fingerprint: string; selection: string; proof?: string } | null
+  pending: { requestId: string; fingerprint: string; selection: string; proof?: string; agreementTag?:string } | null
   accepted: readonly string[]
 }>
 export const emptyBasket: Basket = { revision: 0, lines: [], payment: 'transfer', pending: null, accepted: [] }
@@ -66,7 +66,8 @@ function unchanged(current:unknown,expected:string){
 
 function validPending(value:unknown){
   const keys=['requestId','fingerprint','selection']
-  return (isRecord(value,keys) || isRecord(value,[...keys,'proof']) && digest(value.proof)) &&
+  return (isRecord(value,keys) || (isRecord(value,[...keys,'proof']) ||
+    isRecord(value,[...keys,'proof','agreementTag']) && digest(value.agreementTag)) && digest(value.proof)) &&
     requestNumber(value.requestId) && digest(value.fingerprint) && digest(value.selection)
 }
 
@@ -87,8 +88,14 @@ async function saved(scope:Shop['scope']) {
 
 // Keep an identical line on another original order separate without writing
 // that order's identifier to the device. The recipient still authorizes every read.
-export function repeatSelection(sourceId:string,lines:readonly LineSelection[]){
+// Two arguments are for matching legacy pending records only. New reviews
+// require an explicit version, even when the ordered goods are identical.
+export function repeatSelection(sourceId:string,lines:readonly LineSelection[],...version:[]|[agreementTag:string]){
   if(!sourceId?.trim())throw Error(corrupt)
+  if(version.length){
+    if(!digest(version[0]))throw Error(corrupt)
+    return reviewFingerprint({stamp:stableStamp(['reorder-v2',sourceId,version[0],selectionKey(lines)])})
+  }
   return reviewFingerprint({stamp:stableStamp(['reorder',sourceId,selectionKey(lines)])})
 }
 
@@ -100,7 +107,8 @@ export async function heldReview(scope:Shop['scope']) {
   const {pending,revision,accepted}=data
   const lines=data.lines.map(row=>row.selection)
   const matches=async(sourceId:string)=>data.payment==='transfer' && lines.length===1 &&
-    pending.selection===await repeatSelection(sourceId,lines)
+    pending.selection===await (pending.agreementTag===undefined?repeatSelection(sourceId,lines):
+      repeatSelection(sourceId,lines,pending.agreementTag))
   return {pending,revision,accepted,matches,expected:stableStamp([data])}
 }
 export async function finishHeldReview(scope:Shop['scope'],held:NonNullable<Awaited<ReturnType<typeof heldReview>>>,

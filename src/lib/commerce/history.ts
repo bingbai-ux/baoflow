@@ -51,7 +51,15 @@ const same = (a:unknown,b:unknown) => stableStamp([a])===stableStamp([b])
 // private binding and raw offer never become fields of the review response.
 type Portal = {
   owner:ClientScope
-  inspect:(shop:Shop,line:LineSelection,origin:string,expired:boolean)=>boolean
+  inspect:(shop:Shop,line:LineSelection,origin:string,expired:boolean,agreementTag?:string)=>boolean
+}
+
+// A device-local duplicate hint only. Never expose agreement identifiers,
+// nor rely on this comparison in place of the assigned, signed order.
+function agreementTag(owner:ClientScope,ref:OrderRef & OfferRef){
+  const {clientId,dealId,agreementId,seq,offerId,round}=ref
+  return reviewFingerprint({stamp:stableStamp(['reorder-agreement-v2',owner.actorId,
+    clientId,dealId,agreementId,seq,offerId,round])})
 }
 async function visibleSource(tx:HistoryTransaction,scope:ClientScope,sourceId:string,mode:'review'|'reorder'|'receipt'){
   const visible=await tx.workspace()
@@ -117,7 +125,7 @@ async function resolveHistory(tx:HistoryTransaction, sourceId:string, owner?:Cli
   if(summary.state!=='summary' || summary.reason || !summary.comparison ||
     summary.comparison.subtotal!==order.invoice.subtotal_jpy || summary.goodsTax!==order.invoice.tax_jpy ||
     summary.comparison.rate!==order.invoice.tax_rate || summary.total!==order.invoice.total_jpy) return changed
-  if(inspect && !inspect(shop,line,origin,false)) return changed
+  if(inspect && !inspect(shop,line,origin,false,await agreementTag(scope,ref))) return changed
   return {state:'ready' as const,ctx:{...ctx,choices:fresh},summary,original:ref,
     binding:stableStamp([origin,summary.stamp])}
 }
@@ -172,8 +180,12 @@ export async function recoverHistory(transact:HistoryTransact,owner:ClientScope,
     if(summary.state!=='summary' || summary.reason || summary.total===null || summary.comparison?.difference!==0 ||
       !same(row.lines,summary.selections) || summary.sources[0].offer.price?.factoryReviewId!==undefined ||
       await reviewFingerprint(summary)!==fingerprint ||
-      await repeatSelection(sourceId,row.lines)!==pending.selection ||
       await comparison(row.historyReview,viewed.binding,requestId,fingerprint)!==pending.proof)return null
+    // Recompute the version from the signed source. Old pending confirmations
+    // also require a valid proof binding that exact agreement and issuer.
+    const tag=await agreementTag(owner,viewed.original)
+    if(await repeatSelection(sourceId,row.lines,tag)!==pending.selection &&
+      await repeatSelection(sourceId,row.lines)!==pending.selection)return null
     // The assignment, receipt and clock must also hold at the end of the read.
     if(!same(row,await tx.byRequest(requestId)))return null
     const latest=await resolveHistory(tx,sourceId,owner)

@@ -28,6 +28,7 @@ function requestId() {
 // original agreement is held by the recipient, never taken from IndexedDB.
 export type RepeatReview = {
   sourceId: string
+  agreementTag: string
   resuming: boolean
   line: LineSelection
   check: (line: LineSelection, total: number) => Promise<boolean>
@@ -48,12 +49,14 @@ type Shape = { shape?: (product: Product) => ReactNode }
 export function Checkout(props: Shape & (QuoteEntry | (ApprovedEntry & PurchaseTools))) {
   const entry = checkoutEntry(props)
   if (!entry || (props.mode === 'approved' &&
-      ((props.draftClient && (!props.resume || props.onReview)) || (props.repeat && (!props.draftClient || !props.repeat.sourceId?.trim())))))
+      ((props.draftClient && (!props.resume || props.onReview)) || (props.repeat &&
+        (!props.draftClient || !props.repeat.sourceId?.trim() || typeof props.repeat.agreementTag!=='string' ||
+          !/^[a-f0-9]{64}$/.test(props.repeat.agreementTag))))))
     return <p className="co-warning" role="alert">購入前に取引先と担当者を確認してください。</p>
   const {scope,offer,design} = entry.shop
   const key = JSON.stringify([props.mode,scope.clientId,scope.actorId,offer.product.sku,offer.product.specRevision,
     design?.id,design?.revision,props.mode === 'approved' && !!props.resume,
-    props.mode === 'approved' && props.repeat?.sourceId])
+    props.mode === 'approved' && props.repeat?.sourceId,props.mode === 'approved' && props.repeat?.agreementTag])
   // A quote never mounts the recipient, usage directory or storage, even
   // when a caller passes purchase-only props at runtime.
   if (props.mode === 'quote') return <Session key={key} {...entry} shape={props.shape} />
@@ -282,7 +285,7 @@ function Session({ shop: root, choices: catalog, visible = true, resume, onRevie
       return current.state === 'review' ? screen : null
     }
     const key = selectionKey(intent.lines)
-    const selection = repeat ? await repeatSelection(repeat.sourceId,intent.lines)
+    const selection = repeat ? await repeatSelection(repeat.sourceId,intent.lines,repeat.agreementTag)
       : resume ? await reviewFingerprint({stamp: key}) : key
     if (basket.accepted.includes(selection)) return setMessage('この内容は確認済みです')
     if (!draftClient && !onReview) {
@@ -301,6 +304,7 @@ function Session({ shop: root, choices: catalog, visible = true, resume, onRevie
       if(typeof proof!=='string' || !/^[a-f0-9]{64}$/.test(proof))return setMessage(message)
       if(!recipient())return
       pending.proof=proof
+      pending.agreementTag=repeat.agreementTag
     }
     const saved = await commit({ ...basket, pending })
     const screen = recipient()
