@@ -76,7 +76,8 @@ checkExercise('creative',{'review-wide':[1280,900],'decision-mobile':[390,844],'
   'campaign-wide':[908,451],'campaign-mobile':[390,844],'campaign-breakdown':[390,844]})
 checkExercise('checkout',{'cart-mobile':[390,820],'confirm-mobile':[390,820],'receipt-wide':[1280,900],
   'cup-quote-mobile':[346,876],'cup-quote-wide':[898,690],
-  'usage-wide':[1280,900],'usage-confirm':[390,844],'usage-saved':[390,844]})
+  'usage-wide':[1280,900],'usage-confirm':[390,844],'usage-saved':[390,844],
+  'usage-input':[1280,900],'usage-agree':[390,844],'usage-current':[390,844]})
 // Check the actual review menu against the ledger, including the interactive-only study.
 const navigation=readFileSync('tests/previews/hq-navigation.tsx','utf8').split('const entries={')[1]?.split('} as const')[0]
 const menu=Array.from(navigation?.matchAll(/^  \w+:\['([^']+)'/gm)??[],m=>m[1])
