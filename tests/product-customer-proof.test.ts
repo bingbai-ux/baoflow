@@ -5,6 +5,7 @@ import { openCustomerProofSelection, openCustomerPrintForm, preflightCustomerFor
 import { quoteArtwork, revise } from '../src/lib/product/artwork'
 import { checkAdoptedMaster, reviewContent } from '../src/lib/product/catalog'
 import { adoptedCup } from './fixtures/product-adoption'
+import { openPrintUpload, type ResolvePrintUpload } from '../src/lib/product/print-upload'
 import { centred } from '../src/lib/product/placement'
 import { reviewedCup, type RecordOfReview } from '../src/lib/product/revision'
 import type { CustomerPrintSource, ReadActiveCupPrint, ReadPrintOriginals } from '../src/lib/product/submission'
@@ -845,7 +846,8 @@ test('合成の採用原本と見積から本人の入稿開始・登録直前�
   const quote={dealId,companyId:buyer.clientId,productId:row.product.id,factoryId,variantId,specRevision,
     quoteId:order.source_quote_id,priceRevision:evidence.line.price_revision,quantity:order.quantity}
   const link={key:quote,decisionId:decision.id,originalId:original.id,packingRevision}
-  const source:CustomerPrintSource={invalidated:controller.signal,submitted:async()=>null,
+  let submittedRead:ReadPrintOriginals=async()=>null
+  const source:CustomerPrintSource={invalidated:controller.signal,submitted:key=>submittedRead(key),
     active:async()=>[active],catalog:{read:store.read,forQuote:async k=>{assert.deepEqual(k,quote);return [link]}}}
   const start=()=>openCustomerPrintForm(db,displayed,source)
   const save=async(change:()=>void=()=>{},sha=digest)=>{
@@ -870,8 +872,33 @@ test('合成の採用原本と見積から本人の入稿開始・登録直前�
   const stale=await start()
   assert.deepEqual(await save(),{...held,state:'matched'})
 
-  // Only project a synthetic successful #9 submission, no storage or RPC writes.
+  // #9 supplies its server-computed identity. All storage is in memory.
   const proofId=id(230)
+  const receipt={...key,actorId:buyer.actorId,requestId:id(226),fileId:proofId,version:input.version,digest}
+  const bytes=new Uint8Array(await input.file.arrayBuffer())
+  const other=bytes.slice()
+  other[other.length-1]^=1
+  const reviewUpload={mode:'submission' as const,companyId:buyer.clientId,previousProofId:null,originals:source}
+  const resolve:ResolvePrintUpload=async()=>reviewUpload
+  const submit=(resolver=resolve,file=bytes)=>openPrintUpload(db,receipt,form,file,resolver)
+  assert.equal((await submit(async()=>null)).state,'held')
+  assert.equal((await submit(async()=>'ordinary')).state,'ordinary')
+  assert.equal((await submit(resolve,other)).state,'held')
+  assert.equal((await submit(async()=>({...reviewUpload,companyId:id(232)}))).state,'held')
+  assert.equal((await submit(async()=>({...reviewUpload,previousProofId:id(233)}))).state,'held')
+  const mismatch=await submit()
+  assert.equal(mismatch.state,'checked')
+  assert.equal(await mismatch.beforeRegister(new Blob([other])),false)
+  assert.equal(await mismatch.beforeRegister(input.file),false)
+  const changed=await submit()
+  assert.equal(changed.state,'checked')
+  link.decisionId=id(234)
+  assert.equal(await changed.beforeRegister(input.file),false)
+  link.decisionId=decision.id
+  const verified=await submit()
+  assert.equal(verified.state,'checked')
+  assert.equal(await verified.beforeRegister(input.file),true)
+  // Only project a synthetic successful #9 submission, no storage or RPC writes.
   data.proof.history=[{id:proofId,version:input.version,digest,at:'2026-02-01T00:00:00Z',decisions:[]}]
   data.order.proof='review'
   assert.deepEqual(await stale.beforeSave(db,form,digest),held)
@@ -879,6 +906,12 @@ test('合成の採用原本と見積から本人の入稿開始・登録直前�
   const submitted={...active,evidence:{...evidence,link:{...pin,...key,proofId,digest,proof:structuredClone(data.proof)}}}
   const adopted=structuredClone({order,product:row.product,master,print})
   const originals={...source,submitted:async()=>({adopted,current:{source:submitted,print,sample:null},invalidated:controller.signal})}
+  submittedRead=originals.submitted
+  assert.equal(await verified.afterRegister(proofId),true)
+  assert.equal(await verified.afterRegister(proofId),false)
+  const receiptOnly:ResolvePrintUpload=async()=>({...reviewUpload,mode:'receipt'})
+  assert.equal((await submit(receiptOnly)).state,'registered')
+  assert.equal((await submit()).state,'held')
   const read=()=>readCustomerPrintValidity(db,{...key,proofId},originals)
   assert.equal((await read()).state,'pending')
   const status=await review({id:original.id,action:'inspect'})
@@ -886,4 +919,5 @@ test('合成の採用原本と見積から本人の入稿開始・登録直前�
   const returned=await review({id:original.id,action:'return',reviewKey:status.reviewKey,reason:'合成差戻し'})
   assert.equal(returned.state,'returned')
   assert.equal((await read()).state,'held')
+  assert.equal((await submit(receiptOnly)).state,'held')
 })
