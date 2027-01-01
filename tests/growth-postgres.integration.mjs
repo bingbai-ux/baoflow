@@ -1366,12 +1366,23 @@ async function caseWorkflow(left,right,crm,writer,sample,another,signIn,signInRe
     assert.deepEqual(await readContact(reentry),contact)
     step='case / signed-in sales owner reads the accepted receipt and exact outgoing email, no delivery or reply'
     const {withAcceptedCommunication}=require('./fixtures/growth-communication-pg.ts')
-    await withAcceptedCommunication(left,expectedKey,communication,async(read,withdraw)=>{
+    await withAcceptedCommunication(left,expectedKey,communication,async(read,withdraw,issued)=>{
       const consult=createAssignedSalesCase((staff,selected)=>resolveSales(staff,selected,left,read),reentry.identify)
       const observed=await consult({action:'communication',dealId})
       assert.deepEqual(observed,{state:'hold',next:'再送せず受付・到達と相手の記録を確認',
         history:{link:null,submission:'accepted',arrival:null,reply:null,manual:null},
         canSend:false,canRetry:false,canContact:false,canOrder:false})
+      step='case / independent synthetic delivery and later reply attribution on the same receipt'
+      issued.arrive()
+      const arrived=await consult({action:'communication',dealId})
+      assert.deepEqual(arrived.history,{...observed.history,arrival:'delivered'})
+      issued.link()
+      const linked=await consult({action:'communication',dealId})
+      assert.deepEqual(linked.history,{...arrived.history,reply:'matched'})
+      assert.deepEqual([linked.canSend,linked.canRetry,linked.canContact,linked.canOrder],[false,false,false,false])
+      issued.revokeMatch()
+      const revoked=await consult({action:'communication',dealId})
+      assert.deepEqual([revoked.state,revoked.history],['hold',null])
       withdraw()
       const hidden=await consult({action:'communication',dealId})
       assert.deepEqual([hidden.state,hidden.history,hidden.canSend,hidden.canRetry],['hold',null,false,false])

@@ -1,6 +1,6 @@
 import type { ApprovedOrder, OrderRef } from '../contracts/operations'
 import type { StaffScope } from '../contracts/work'
-import { dateInJapan } from '../leads/lead'
+import { dateInJapan, isPartner } from '../leads/lead'
 import { staffForLeads } from '../leads/repository'
 import type { Placement } from './creative-approval'
 import type { Ledger } from '../operations/records'
@@ -272,7 +272,12 @@ function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conv
         cases.map(row=>({...row,recipient:null})),originals)
       const result=projectOutcome(target.lead,{...sale,allocations:[],referralAuthority:undefined,referralReview:undefined},order)
       let partner:Awaited<ReturnType<typeof readPartnerPosting>>|undefined
-      if(conversion&&(sale.allocations.length||selected.contracts?.length||report.partner)){
+      // If the original sale came from a partner, a missing distribution
+      // cannot be treated as a zero charge. A later order may have a different
+      // contract scope and is still checked against its own selected terms.
+      const referral=costIssue&&(sale.first&&isPartner(route.acquired)||sale.referralReview?.kind==='allocated'||
+        sale.link.term_revision!==null||sale.link.referral_check!==null)
+      if(conversion&&(referral||sale.allocations.length||selected.contracts?.length||report.partner)){
         check(sales.partner&&report.partner&&acquisition&&route.acquired!=='unknown'&&
           route.orders[index].channel!=='unknown'&&'saleRevision' in report&&
           report.saleRevision===report.partner.saleRevision)

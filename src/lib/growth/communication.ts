@@ -141,6 +141,88 @@ function reference(value:string){
   return typeof value==='string'&&value.length>0&&value===value.trim()&&!/[\p{Cc}]/u.test(value)
 }
 
+// Private server readers. Dispatch is the issuer's retained receipt-to-provider
+// reference, not a staff query against bao_talk. The provider knows only its
+// own ID. A separate human match binds the exact inbound mail edition to the
+// original receipt. Each reader revokes its signal on correction or removal.
+type Version=Readonly<{revision:number;invalidated:AbortSignal}>
+type ReceiptMatch=Version & Readonly<{key:Key;attributionVersion:number;attempt:Attempt}>
+export type CommunicationIssuers=Readonly<{
+  attribution:CommunicationSources['attribution']
+  dispatch(key:Key):Promise<ReceiptMatch & {request:Delivery['request']}|null>
+  outcome(providerId:string):Promise<Version & {result:Delivery['result']}|null>
+  match(key:Key):Promise<ReceiptMatch & Readonly<{
+    matchedBy:string;mail:{id:string;email_id:string;communication_id:string};updatedAt:string
+  }>|null>
+}>
+
+export function bindIssuedCommunication(source:CommunicationIssuers):CommunicationReader['original']{
+  const {attribution,dispatch,outcome,match}=source
+  return async key=>{
+    const guards:Array<()=>void>=[],signals:AbortSignal[]=[]
+    const active=()=>{
+      check(typeof window==='undefined'&&source.attribution===attribution&&source.dispatch===dispatch&&
+        source.outcome===outcome&&source.match===match)
+      requireActive(...signals)
+      for(const guard of guards)guard()
+    }
+    const pin=(row:Version)=>{
+      const {invalidated}=row,stamp=stableRecord(row)
+      check(Number.isSafeInteger(row.revision)&&row.revision>0)
+      signals.push(invalidated)
+      guards.push(()=>check(row.invalidated===invalidated&&stableRecord(row)===stamp))
+      active()
+    }
+    active()
+    const approved=await attribution.call(source,structuredClone(key))
+    if(!approved)return null
+    const {attempt,version,invalidated}=approved,stamp=stableRecord(approved)
+    signals.push(invalidated)
+    guards.push(()=>check(approved.invalidated===invalidated&&stableRecord(approved)===stamp))
+    active()
+    const assigned=(row:ReceiptMatch)=>{
+      pin(row)
+      check(same(row.key,key)&&row.attributionVersion===version&&same(row.attempt,attempt))
+    }
+    let dispatchRevision:number|undefined,outcomeRevision:number|undefined
+    const file=await bindCommunicationRecords({
+      attribution:async()=>approved,
+      async delivery(scope,receipt){
+        active()
+        const row=await dispatch.call(source,scope)
+        if(!row)return null
+        assigned(row)
+        const {request}=row
+        check(canonicalId(request.id)&&request.receipt_id===receipt.id&&
+          reference(request.provider_id)&&request.provider_id.length<=200)
+        dispatchRevision=row.revision
+        const event=await outcome.call(source,request.provider_id)
+        if(!event)return null
+        pin(event)
+        check(event.result.provider_id===request.provider_id)
+        outcomeRevision=event.revision
+        return {request,result:event.result,invalidated:event.invalidated}
+      },
+      async incoming(scope){
+        active()
+        if(!attempt?.communication_id)return null
+        const row=await match.call(source,scope)
+        if(!row)return null
+        assigned(row)
+        const {mail,updatedAt,matchedBy}=row
+        return {key:row.key,revision:row.revision,attributionVersion:row.attributionVersion,invalidated:row.invalidated,
+          reply:{channel:'email',receipt_id:row.attempt.id,id:mail.communication_id,updatedAt,matchedBy,
+            inbound:{id:mail.id,email_id:mail.email_id}}}
+      },
+    })(key)
+    if(!file)return null
+    active()
+    // Keep the independent editions through the inbox's final history read,
+    // including a dispatch whose outcome has yet to be reported.
+    return {...file,dispatchRevision,outcomeRevision,invalidated:AbortSignal.any(signals)}
+  }
+}
+
 async function scope(reader:CommunicationReader,actorId:string,dealId:string){
   const db=await reader.ownerDb(actorId)
   check(db)

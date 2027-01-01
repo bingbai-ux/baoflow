@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { id, reviewer } from './fixtures/growth'
+import { director, id, reviewer } from './fixtures/growth'
 import { sales } from './fixtures/standard-cup'
 import { scenario, correctExpenses } from './fixtures/growth-campaign-records'
 
@@ -151,4 +151,82 @@ test('K05 | 当時の任命原本が費用照会中に失効したら掲載照�
   assert.deepEqual([held.state,held.observation,held.costs,held.canPublish,held.canSpend],['hold',null,null,false,false])
   assert.deepEqual(await s.open(),observed)
   s.unchanged()
+})
+
+
+test('G03/G05/G07/K08 | 同じ成約の発行原価・初稿と改稿・媒体費・独立確認済の紹介料を一度だけ控除',async()=>{
+  for(const basis of ['additional','inGross'] as const){
+    const s=await scenario(true,basis)
+    assert.ok(s.referral)
+    const referral=s.referral
+    const {read,issue}=s.placement()
+    issue()
+    const {accounting}=s.records
+    const {ref,wonOn}=s.conversion
+    const companyId=id(971),invoiceRevision=s.bill.revision
+    const period={from:wonOn,through:wonOn},[line]=s.bill.lines
+    const original={...ref}
+    Object.assign(s.bill,{issuer:companyId})
+    const costIssue={companyId,evidenceId:id(974),revision:1,saleRevision:5,
+      mediaEvidenceId:s.signed.conversion.media.evidenceId,costRevision:1,wonOn,
+      expenses:s.accountingExpenses.map(({id,basis,jpy})=>{
+        assert.ok(jpy!==null)
+        return {id,basis,jpy}
+      })}
+    Object.assign(s.signed,{costIssue:structuredClone(costIssue)})
+    const statement=accounting.statement
+    accounting.statement=async(...args)=>{
+      const row=await statement(...args)
+      return row&&{...row,costIssue}
+    }
+    let costs=0
+    accounting.issuedCosts=async(actor,target)=>{
+      assert.deepEqual([actor,target],[director,{ref:original,period,invoiceRevision,statementRevision:1,companyId}])
+      costs++
+      return {directorId:director.actorId,ownerId:sales.actorId,companyId,ref:original,period,invoiceRevision,
+        statementRevision:1,saleRevision:5,evidenceId:id(974),revision:1,currency:'JPY',tax:'excluded',
+        invalidated:new AbortController().signal,lines:[{orderId:id(975),quoteId:line.quote_id,
+          priceRevision:line.price_revision,costJpy:1800,state:'confirmed'}]}
+    }
+    const denied=async(actor?:Parameters<typeof read>[0])=>{
+      const view=await read(actor)
+      assert.deepEqual([view.state,view.observation,view.costs],['hold',null,null])
+    }
+    await denied(sales)
+    await denied(reviewer)
+    assert.deepEqual([costs,referral.reads.review,referral.reads.payment],[0,0,0])
+    const projected=async()=>{
+      const result=await read()
+      assert.equal(result.state,'matched')
+      const fee=basis==='additional'?60:0
+      assert.deepEqual(result.observation.values,{grossProfitJpy:733,acquisitionJpy:112+fee,contributionJpy:621-fee})
+      assert.deepEqual(result.costs,{productionJpy:20,additionalProductionJpy:12,mediaJpy:100,additionalMediaJpy:100})
+      assert.ok(!result.canSpend&&!result.canOrder&&!result.canPublish&&!result.canContact)
+      assert.doesNotMatch(JSON.stringify(result),/receiptId|contractId|evidenceId|orderId|partnerId|scheduleId/)
+    }
+    await projected()
+    assert.deepEqual([costs,referral.reads.review,referral.reads.payment],[1,2,2])
+    const [contract]=referral.contracts
+    contract.active=false
+    await denied()
+    contract.active=true
+    // A correction at the same fee still needs a new accounting edition
+    // and signed receipt. A ledger with no recorded outcome is insufficient.
+    referral.payment.revision++
+    await denied()
+    referral.posting.paymentRevision++
+    await denied()
+    referral.signature.paymentRevision++
+    const schedule=referral.payment.schedules[0]
+    const settled=schedule.result
+    Object.assign(schedule,{result:{state:'unknown'}})
+    await denied()
+    schedule.result={...settled,receiptId:id(988)}
+    await denied()
+    referral.allocation.receiptId=referral.posting.entries[0].receiptId=id(988)
+    await denied()
+    referral.signature.entries[0].receiptId=id(988)
+    await projected()
+    s.unchanged()
+  }
 })

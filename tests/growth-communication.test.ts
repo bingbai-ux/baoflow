@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { bindCommunicationRecords,createCommunicationInbox, type CommunicationGuard, type CommunicationReader, type CommunicationSources } from '../src/lib/growth/communication'
+import { bindCommunicationRecords,bindIssuedCommunication,createCommunicationInbox, type CommunicationGuard, type CommunicationIssuers, type CommunicationReader, type CommunicationSources } from '../src/lib/growth/communication'
 import { createSalesCase } from '../src/lib/growth/sales-case'
 import { connectAssignedSales, createAssignedSalesCase } from '../src/lib/growth/sales-owner'
 import type { staffForLeads } from '../src/lib/leads/repository'
@@ -337,6 +337,73 @@ test('連絡原本 | 発行元不明は受付まで。原受付・配信番号�
   s.permission='allowed'
   revoked.abort()
   assert.deepEqual(await check(),denied)
+})
+
+test('G04/K06 | 受付・配信結果・担当の受信照合は別々に再読。旧版、別人と配信元の失効は保留',async()=>{
+  const {reader,s,identify,check,revoked}=exercise()
+  s.submission='accepted'
+  s.evidence={...s.evidence,attempt,reply}
+  const original=reader.original
+  const sent=new AbortController(),outcome=new AbortController(),linked=new AbortController()
+  const selected={key,attributionVersion:1,attempt,revision:1}
+  const dispatch={...selected,invalidated:sent.signal,request}
+  const event={revision:1,invalidated:outcome.signal,result:arrival('delivered').result}
+  const match={...selected,matchedBy:actorId,invalidated:linked.signal,updatedAt:reply.updatedAt,
+    mail:{...reply.inbound,communication_id:reply.id}}
+  let results=0,matches=0
+  const source:CommunicationIssuers={
+    async attribution(k){
+      const record=await original(k)
+      assert.ok(record)
+      return {...record,reply:null}
+    },
+    async dispatch(k){assert.deepEqual(k,key);return dispatch},
+    async outcome(id){results++;assert.equal(id,request.provider_id);return event},
+    async match(k){matches++;assert.deepEqual(k,key);return match},
+  }
+  const read=(changes:Partial<CommunicationIssuers>={})=>{
+    reader.original=bindIssuedCommunication({...source,...changes})
+    return check()
+  }
+  const accepted={...empty,submission:'accepted'}
+  s.owner=reviewer.actorId
+  assert.deepEqual(await read(),denied)
+  assert.equal(s.reads,0)
+  s.owner=actorId
+  for(const change of [{key:{...key,actorId:reviewer.actorId}},{attempt:{...attempt,revision:2}},
+    {request:{...request,receipt_id:id(961)}},{attributionVersion:2},{revision:0}]){
+    assert.deepEqual(await read({dispatch:async()=>({...dispatch,...change})}),denied)
+  }
+  assert.deepEqual([results,matches],[0,0])
+  assert.deepEqual((await read({dispatch:async()=>null,match:async()=>null})).history,accepted)
+  assert.equal(results,0)
+  assert.deepEqual((await read({outcome:async()=>null})).history,{...accepted,reply:'matched'})
+  assert.deepEqual((await read({match:async()=>null})).history,{...accepted,arrival:'delivered'})
+  assert.deepEqual(await read({outcome:async()=>({...event,result:{...event.result,provider_id:'other'}})}),denied)
+  for(const change of [{matchedBy:reviewer.actorId},{attributionVersion:2},{attempt:{...attempt,communication_id:id(960)}},
+    {updatedAt:date(42)},{mail:{...match.mail,email_id:request.provider_id}},{mail:{...match.mail,communication_id:id(960)}}]){
+    assert.deepEqual(await read({match:async()=>({...match,...change})}),denied)
+  }
+  const result=await read()
+  assert.deepEqual(result.history,{...accepted,arrival:'delivered',reply:'matched'})
+  assert.doesNotMatch(JSON.stringify(result),/synthetic|dispatchRevision|outcomeRevision|replyRevision|20000000/)
+  const review=await reader.salesResult(dealId)
+  assert.ok(review.state==='recorded')
+  const guards:CommunicationGuard[]=[]
+  const observe=()=>createCommunicationInbox(reader,identify).guidance(dealId,review,g=>guards.push(g))
+  assert.ok(await observe())
+  event.revision++
+  assert.equal(await guards[0].reread(),false)
+  assert.ok(await observe())
+  dispatch.revision++
+  assert.equal(await guards[1].reread(),false)
+  assert.ok(await observe())
+  outcome.abort()
+  assert.equal(guards[2].current(),false)
+  assert.deepEqual(await read(),denied)
+  const before=results
+  assert.deepEqual(await read({dispatch:async()=>{revoked.abort();return dispatch}}),denied)
+  assert.equal(results,before)
 })
 
 test('受信原本 | 受付と別の発行元から本人の返信だけを照合。対応なしなら配信結果まで、訂正・移管・撤回後は再確認',async()=>{

@@ -1,20 +1,21 @@
-// Disposable --sales-assigned only. The fixture writer creates no request,
-// recipient address, notification, provider result or inbound message.
+// Disposable --sales-assigned only. No send or receive function is called,
+// and neither an address nor a notification is created.
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { bindCommunicationRecords, type CommunicationReader, type CommunicationSources } from '../../src/lib/growth/communication'
+import { bindIssuedCommunication, type CommunicationReader, type CommunicationSources } from '../../src/lib/growth/communication'
 import type { ExerciseDB } from './growth-archive'
 
 type Original=CommunicationReader['original']
 type Attempt=NonNullable<Awaited<ReturnType<CommunicationSources['attribution']>>>['attempt']
 
 export async function withAcceptedCommunication(db:ExerciseDB,key:Parameters<Original>[0],original:Original,
-  verify:(read:Original,withdraw:()=>void)=>Promise<void>){
+  verify:(read:Original,withdraw:()=>void,issued:{arrive():void;link():void;revokeMatch():void})=>Promise<void>){
   const {actorId,target:{dealId,lead},receivedAt}=key
   const receipt=randomUUID(),message=randomUUID()
-  // The login reads on a separate connection. Commit only the two synthetic
-  // rows and retire this isolated branch before testing the unsent follow-up.
-  const attempt=await db.transaction(async tx=>{
+  const incoming=randomUUID(),mailId=randomUUID(),emailId=randomUUID()
+  // The login reads on a separate connection. Retire only the synthetic
+  // rows belonging to this branch before testing the unsent follow-up.
+  const {attempt,at,mail,updatedAt}=await db.transaction(async tx=>{
     const sent=await tx.query(`insert into public.deal_communications
       (id,deal_id,author_user_id,author_role,channel,body,occurred_at)
       select $1,d.id,d.sales_user_id,'staff','email','隔離確認用の架空の受付',clock_timestamp()
@@ -23,20 +24,40 @@ export async function withAcceptedCommunication(db:ExerciseDB,key:Parameters<Ori
         and not exists(select from public.phase1_talk_receipts r where r.deal_id=d.id)
       returning id`,[message,dealId,actorId,lead.clientId,lead.contactId])
     assert.deepEqual(sent.rows,[{id:message}])
-    const {rows}=await tx.query<NonNullable<Attempt>>(`insert into public.phase1_talk_receipts
+    const {rows}=await tx.query<NonNullable<Attempt> & {at:number}>(`insert into public.phase1_talk_receipts
       (id,deal_id,created_by,created_at,party,status,finished_at,communication_id)
       select $1,m.deal_id,m.author_user_id,m.created_at,'client','accepted',m.occurred_at,m.id
       from public.deal_communications m where m.id=$2 and m.deal_id=$3 and m.author_user_id=$4
         and m.created_at>=to_timestamp($5::double precision/1000)
-      returning id,revision,communication_id`,[receipt,message,dealId,actorId,receivedAt])
+      returning id,revision,communication_id,floor(extract(epoch from clock_timestamp())*1000)::bigint as at`,
+    [receipt,message,dealId,actorId,receivedAt])
     assert.equal(rows.length,1)
-    const [row]=rows
+    const [{at,...row}]=rows
     assert.ok(row.id===receipt&&row.communication_id===message&&Number.isSafeInteger(row.revision)&&row.revision>0)
-    return row
+    const inbound=await tx.query<{id:string;updated_at:string}>(`insert into public.deal_communications
+      (id,deal_id,author_user_id,author_role,channel,body,is_read,occurred_at,updated_at)
+      values($1,$2,null,'client','email','隔離確認用の架空の返信',false,clock_timestamp(),clock_timestamp())
+      returning id,updated_at`,[incoming,dealId])
+    assert.equal(inbound.rows[0].id,incoming)
+    const received=await tx.query<{id:string;email_id:string;communication_id:string}>(`insert into public.inbound_mails
+      (id,email_id,deal_id,party,communication_id,received_at) values($1,$2,$3,'client',$4,clock_timestamp())
+      returning id,email_id,communication_id`,[mailId,emailId,dealId,incoming])
+    assert.deepEqual(received.rows,[{id:mailId,email_id:emailId,communication_id:incoming}])
+    return {attempt:row,at,mail:received.rows[0],updatedAt:inbound.rows[0].updated_at}
   })
-  const stop=new AbortController()
+  const stop=new AbortController(),submission=new AbortController(),event=new AbortController(),reply=new AbortController()
   try{
-    const read=bindCommunicationRecords({
+    // Independent synthetic issuer records. The inbound rows already exist
+    // before the match is published. Their presence alone proves no reply.
+    const providerId=randomUUID()
+    const dispatch={key:structuredClone(key),attempt:structuredClone(attempt),attributionVersion:2,
+      request:{id:randomUUID(),receipt_id:receipt,provider_id:providerId},revision:1,invalidated:submission.signal}
+    const outcome={revision:1,invalidated:event.signal,result:{provider_id:providerId,
+      state:'delivered' as const,resultRef:randomUUID(),at}}
+    const match={key:structuredClone(key),attempt:structuredClone(attempt),attributionVersion:2,mail,updatedAt,
+      matchedBy:actorId,revision:1,invalidated:reply.signal}
+    let delivered=false,linked=false
+    const read=bindIssuedCommunication({
       async attribution(request){
         assert.deepEqual(request,key)
         const before=await original(request)
@@ -44,11 +65,26 @@ export async function withAcceptedCommunication(db:ExerciseDB,key:Parameters<Ori
         return {...before,version:before.version+1,attempt:structuredClone(attempt),
           invalidated:AbortSignal.any([stop.signal,before.invalidated])}
       },
+      async dispatch(selected){assert.deepEqual(selected,key);return dispatch},
+      async outcome(id){assert.equal(id,providerId);return delivered?outcome:null},
+      async match(selected){assert.deepEqual(selected,key);return linked?match:null},
     })
-    await verify(read,()=>stop.abort())
+    await verify(read,()=>stop.abort(),{
+      arrive(){delivered=true},link(){linked=true},revokeMatch(){reply.abort()},
+    })
   }finally{
     stop.abort()
+    submission.abort()
+    event.abort()
+    reply.abort()
     await db.transaction(async tx=>{
+      const mail=await tx.query(`delete from public.inbound_mails where id=$1 and email_id=$2
+        and deal_id=$3 and communication_id=$4 and party='client' returning id`,[mailId,emailId,dealId,incoming])
+      assert.deepEqual(mail.rows,[{id:mailId}])
+      const inbound=await tx.query(`delete from public.deal_communications
+        where id=$1 and deal_id=$2 and author_user_id is null and author_role='client' and channel='email' returning id`,
+      [incoming,dealId])
+      assert.deepEqual(inbound.rows,[{id:incoming}])
       const removed=await tx.query(`delete from public.phase1_talk_receipts where id=$1 and deal_id=$2
         and created_by=$3 and communication_id=$4 and revision=$5 and status='accepted' returning id`,
       [receipt,dealId,actorId,message,attempt.revision])

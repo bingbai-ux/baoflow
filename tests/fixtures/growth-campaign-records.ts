@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
+import type { OrderRef } from '../../src/lib/contracts/operations'
+import type { PartnerRecords } from '../../src/lib/growth/partner-outcome'
+import type { CrmTarget } from '../../src/lib/growth/crm'
 import type { StaffScope } from '../../src/lib/contracts/work'
 import type { CampaignRecords } from '../../src/lib/growth/campaign-records'
 import type { CaseCreativeStore } from '../../src/lib/growth/case-creative'
@@ -13,9 +16,47 @@ import { accepted, campaignCosts, director, event, facts, id, mockPlanner, MockS
 import { advertisingDuty, archiveFor, measured, pair } from './growth-creative'
 import { priceBook, sales } from './standard-cup'
 
+// First-order referral under the existing synthetic contract. The payment
+// statement is a separate issuer, never inferred from the distribution.
+type Basis='additional'|'inGross'
+function referralExample(basis:Basis,target:CrmTarget,ref:OrderRef,invoiceRevision:string){
+  const ownerId=sales.actorId,reviewerId=id(982),evidenceId=id(983),candidateId=id(984)
+  const contract=structuredClone(facts.allocations[0])
+  const {partnerId,actorId,contractId,term}=contract
+  const contracts=[{partnerId,actorId,contractId,active:true,service:'referral' as const,authorId:id(985),
+    term:structuredClone(term)}]
+  const allocation={...contract,scheduleId:id(986),receiptId:id(987),recordedJpy:60}
+  const review={ownerId,revision:2,invalidated:new AbortController().signal,target,ref,acquisition:ref,
+    wonOn:facts.wonOn,first:true,evidenceId,candidateId,reviewerId,primaryContractId:id(12),
+    assignment:{ref,active:true,evidenceId,reviewerId},returnedNetJpy:0,freightNetJpy:0,bookedJpy:2533,
+    edition:{invoiceRevision,saleRevision:5},
+    entries:[{service:'referral' as const,amountJpy:60,allocation:structuredClone(facts.allocations[0])}]}
+  const payment={ownerId,revision:4,reviewRevision:2,invalidated:new AbortController().signal,ref,
+    evidenceId:id(983),complete:true,schedules:[{contractId:id(12),termRevision:1,partnerId:id(10),
+      actorId:id(11),confirmationId:id(13),scheduleId:id(986),scheduledJpy:60,
+      result:{state:'settled' as const,receiptId:id(987),recordedJpy:60}}]}
+  const posting={evidenceId:id(983),saleRevision:5,reviewRevision:2,paymentRevision:4,
+    entries:[{contractId:id(12),confirmationId:id(13),scheduleId:id(986),receiptId:id(987),expenseId:6,basis}]}
+  const reads={review:0,payment:0}
+  const records:PartnerRecords={
+    async review(actor,selected){
+      assert.deepEqual([actor,selected],[sales,target])
+      reads.review++
+      return review
+    },
+    async payments(actor,selected){
+      assert.deepEqual([actor,selected],[sales,target])
+      reads.payment++
+      return payment
+    },
+  }
+  return {records,reads,contracts,allocation,payment,review,posting,signature:structuredClone(posting),
+    expense:{id:6,basis,jpy:60},accountingEntry:{id:6,basis,jpy:60}}
+}
+
 // All external evidence, CRM and login reads are synthetic. The observations
 // go through the actual case handoff, posting, work and cost reconciliation.
-export async function scenario(revised=false){
+export async function scenario(revised=false,referralBasis?:Basis){
   const {left,right,choice}=await pair()
   const live=new MockSales(),at=live.now(),day=facts.wonOn
   const {source:sample,archive,store:original}=archiveFor(live)
@@ -38,6 +79,16 @@ export async function scenario(revised=false){
       assert.deepEqual(args,[dealId,ownerId,lead.leadId,lead.version,lead.clientId,lead.contactId,'unbranded',1])
       return {rows:[{} as T]}
     }
+    if(referralBasis&&sql.includes('sales_referral_terms')){
+      assert.deepEqual(args.slice(0,2),[dealId,ownerId])
+      assert.ok(sql.includes('auth.uid()'))
+      return {rows:[{marker:'trial-referral',permission:live.decision,source:'referral',
+        evidenceVersion:1,version:lead.version,latest:1,retired:false,agreed:true,missing:false,basis:true,
+        selected:1,coverage:'first',check:'verify',lastAction:'candidate',lastRevision:1,candidateId:id(984),
+        termAuthor:id(985),candidateAuthor:ownerId,attribution:{...ref,...lead,wonOn:day,
+          term:facts.allocations[0].term,latestHash:'trial-current'},
+        ...(args.length===3?{reviewerActive:args[2]===id(982)}:{})} as T]}
+    }
     if(sql.includes('as "rootId"')){
       assert.ok(sql.includes('p.id=auth.uid()')&&sql.includes('j.sales_archive is null'))
       assert.deepEqual(args,[dealId,ownerId,campaignId,1,reviewerId,directorId,target.requestId,lead.version,
@@ -46,7 +97,7 @@ export async function scenario(revised=false){
     }
     const row=sql.includes('bao_jobs.work')?{...job,id:jobs.at(-1)!.id,matched:true,status:'done',
       lease_until:null,attempts:1,result_id:job.request_id}:
-      sql.includes('select l.source,ld.channel')?{source:'web',channel:'assisted'}:
+      sql.includes('select l.source,ld.channel')?{source:referralBasis?'referral':'web',channel:'assisted'}:
       sql.includes('as "requestId"')?target:
       {owner:ownerId,intakeOwner:ownerId,intakeOn:'2027-01-04',permission:live.decision,
         evidenceVersion:1,recordedAt:event.occurredAt,agreed:true,agreementId:ref.agreementId,seq:ref.seq,wonOn:day}
@@ -123,7 +174,11 @@ export async function scenario(revised=false){
   const adoptedSeal=assigned.link.edition.seal
   const posted=measured(lead,ref,3).read()
   const order={...posted.facts.order,source:'record' as const}
-  const sale={...posted.facts,order}
+  const referral=referralBasis?referralExample(referralBasis,target,ref,bill.revision):null
+  const sale={...posted.facts,order,...(referral?{
+    link:{...posted.facts.link,term_revision:1,referral_check:'verify' as const},
+    allocations:[referral.allocation],referralReview:undefined,referralAuthority:undefined,
+  }:{})}
   const price=campaignCosts(sale,posted.conditions)
   const expected=structuredClone(original.row)
   const period={executedAt:at,observedAt:at}
@@ -139,11 +194,12 @@ export async function scenario(revised=false){
   const drafts=entries.map(({expense},i)=>({requestId:expense.requestId,evidenceId:expense.evidenceId,
     revision:1,expenseId:i+4,basis:revised&&i===0?'inGross' as const:'additional' as const}))
   const creative={drafts,media:[{expenseId:3,basis:'additional' as const}]}
-  const signed={creative:structuredClone(creative),signature:'verified' as const,statementRevision:1,invoiceRevision:bill.revision,operationRevision:2,
+  const signed={...(referral?{partner:referral.signature}:{}),creative:structuredClone(creative),signature:'verified' as const,statementRevision:1,invoiceRevision:bill.revision,operationRevision:2,
     invalidated,conversion:{directorId,ownerId,target,ref,media:{...media,costRevision:1}}}
   const additional={id:3,basis:'additional' as const,jpy:100}
   const accountingEntry={...additional}
   const lines=drafts.map(({expenseId,basis},i)=>({id:expenseId,basis,jpy:entries[i].expense.amountJpy}))
+  const accountingExpenses=[accountingEntry,...lines,...(referral?[referral.accountingEntry]:[])]
   const reads={media:0,link:0,charges:0,sums:0,posting:0}
   const records:CampaignRecords={
     async media(actor,id,c){assert.deepEqual([actor,id,c],[director,dealId,campaignId]);reads.media++;return channel},
@@ -158,16 +214,18 @@ export async function scenario(revised=false){
       assert.deepEqual([actor,id,e],[director,dealId,evidenceId]);reads.charges++
       return {execution,ref,invalidated,costs:{revision:price.revision,read(){
         reads.sums++
-        return {...price.read(),job,period,day,expenses:[additional,...lines]}
+        return {...price.read(),job,period,day,expenses:[additional,...lines,...(referral?[referral.expense]:[])]}
       }}}
     },
     accounting:{
+      ...(referral?{partner:referral.records}:{}),
       async ownerDb(id){return id===ownerId?ownerDb:null},
       async history(){return {acquisition:ref,cases:[{target,outcome:sale,purchase:null,recipient:null,
-        contracts:null,expenses:[accountingEntry,...structuredClone(lines)]}],invalidated}},
+        contracts:referral?.contracts??null,expenses:structuredClone(accountingExpenses)}],invalidated}},
       async agreement(){return order},
       async statement(){reads.posting++;return {directorId,ownerId,ref,creative,period:{from:day,through:day},
         revision:1,invoiceRevision:bill.revision,operationRevision:2,
+        ...(referral?{partner:referral.posting,saleRevision:5}:{}),
         lines:[{...line,bookedJpy:2533,returnedNetJpy:0,costJpy:1800}],invalidated}},
       async revision(){return 1},
       async signedConversion(){return signed},
@@ -232,7 +290,7 @@ export async function scenario(revised=false){
     return {read:(actor:StaffScope=director)=>desk(actor,records,reader,assets).reconcile(dealId),
       count:()=>lookups,issue,approval,signedStamp,livePermission,liveAppointment,historical}
   }
-  return {bill,order,placement,usage:(actor:StaffScope=director)=>desk(actor,records).usage(dealId),
+  return {bill,order,referral,accountingExpenses,placement,usage:(actor:StaffScope=director)=>desk(actor,records).usage(dealId),
     open:(actor=director)=>desk(actor,records).open(dealId),records,reads,channel,conversion,signed,
     price,conditions:posted.conditions,additional,accountingEntry,unchanged,live,entries,lines,creative}
 }

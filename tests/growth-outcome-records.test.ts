@@ -27,6 +27,7 @@ function scenario(){
   ]}
   const active=new AbortController(),posted=new AbortController(),signed=new AbortController()
   const sale={...facts,order:{...order100,source:'record' as const},returnedNetJpy:100,bookedJpy:2433,
+    link:{...facts.link,term_revision:null as number|null,referral_check:null as 'verify'|null},
     allocations:[],referralAuthority:undefined,referralReview:undefined}
   const expenses=[{id:8,basis:'additional' as const,jpy:120}]
   const edition={invoiceRevision,saleRevision:7}
@@ -213,6 +214,7 @@ test('G05/G07/K08 経理の発行原価・受注・営業の成約と集客費�
   assert.throws(current.confirm)
   const changes:Record<string,(row:typeof s)=>void>={
     missing:r=>{r.records.issuedCosts=null},
+    unlinkedReferral:r=>{r.sale.link.term_revision=1;r.sale.link.referral_check='verify'},
     unknown:r=>{r.records.issuedCosts=async()=>null},
     unattributed:r=>{delete r.records.attribution},
     otherIssuer:r=>Object.assign(r.bill,{issuer:id(108)}),
