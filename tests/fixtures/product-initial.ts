@@ -86,7 +86,17 @@ export async function initialCupQuotationFixture(input:Selection,
   const supply={incoterm:'FCA' as const,named_place:'合成出荷口',valid_until:'2099-12-31'}
   // Separate copies retained at selection, before the live sales answer exists.
   const chosen={salesId:sales.actorId,confirmationId,confirmationRevision,invitationId}
-  const pin=structuredClone({key,...chosen,authority,unitPriceUsd:line.unit_price_usd,supply,factoryReviewId})
+  const marks={cup:{decision:'approved',revision:5,through:'2099-12-31',capacity:1200,unit:'個'},
+    all:{decision:'cleared',revision:4}}
+  const certificate={status:'verified' as const,revision:1,issuedOn:'2026-01-01',validThrough:'2099-12-31'}
+  const audit={id:randomUUID(),revision:1,sha256:'a'.repeat(64)}
+  const quality={target:{key,unit:'個' as const,invitationId,confirmationId,confirmationRevision,
+      factoryReview:5,siteReview:4},
+    audit:{...certificate,...audit,fit:'confirmed' as const},
+    equipment:{...certificate,audit,equipmentId:randomUUID(),id:randomUUID(),sha256:'b'.repeat(64)},
+    correction:'none' as const}
+  const pin=structuredClone({key,...chosen,authority,unitPriceUsd:line.unit_price_usd,supply,factoryReviewId,
+    ...(factoryReviewId?{quality}:{})})
   const link=structuredClone({key,reply:chosen,factoryReviewId,decisionId:decision.id,originalId:decision.originalId,
     packingRevision:base.packingRevision})
   const appointment=new AbortController()
@@ -104,6 +114,7 @@ export async function initialCupQuotationFixture(input:Selection,
   const staff={auth:{getUser:async()=>({data:{user}})},
     from:(table:keyof typeof rows)=>({select(){return this},eq(){return this},count:1,data:[rows[table]]}),
     rpc(name:string){
+      if(name==='phase1_factory_choices')return {select(){return this},eq(){return this},count:1,data:[{id:factoryId,marks}]}
       assert.equal(name,'phase1_confirmation_state')
       return {data:confirmation}
     }} as unknown as NonNullable<InitialCupSource['quotation']>['sales']
@@ -113,7 +124,8 @@ export async function initialCupQuotationFixture(input:Selection,
     current:async(key,id)=>(await base.source.current(key,id))?.map(row=>({...row,
       issued:{...row.issued,quotation:structuredClone(pin)}}))??null,
     quotation:{sales:staff,forQuote:async key=>same(key,link.key)?[structuredClone(link)]:null,
+      quality:async subject=>subject.actorId===user.id&&same(subject.target,quality.target)?[structuredClone(quality)]:null,
       authority:async key=>same(key,selection)?[{record:structuredClone(authority),invalidated:appointment.signal}]:null},
   }
-  return {...base,source,quote,deal,confirmation,link,authority,appointment}
+  return {...base,source,quote,deal,confirmation,link,authority,appointment,quality,marks}
 }

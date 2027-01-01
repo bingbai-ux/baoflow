@@ -15,7 +15,7 @@ type Target=Readonly<{
 }>
 type Certificate=QualityEvidence & Readonly<{validThrough:string|null}>
 type AuditRef=Pick<Certificate,'id'|'revision'|'sha256'>
-type Assessment=Readonly<{
+export type Assessment=Readonly<{
   target:Target
   audit:Certificate & {fit:'confirmed'|'rejected'|'pending'}
   equipment:Certificate & {audit:AuditRef;equipmentId:string}
@@ -114,14 +114,18 @@ async function current(db:SupabaseClient,selection:Parameters<typeof selectedCup
   const row=await selectedCupReply(db,selection)
   const terms=readSupply(row?.supply)
   if(!row||!terms||!namedPlace(terms.named_place))return null
-  const {key}=row
+  const marks=await factoryMarks(db,row.key)
+  return {row,terms,marks}
+}
+
+async function factoryMarks(db:SupabaseClient,key:CupLineKey){
   // Factory + revision identifies the immutable equipment and inspection
   // decision. The internal notes, reviewer and other factory details stay out.
   const choices=await db.rpc('phase1_factory_choices',{}, {count:'exact'}).select('id,marks').eq('id',key.factoryId)
   if(choices.error||choices.count!==1||!Array.isArray(choices.data)||choices.data.length!==1||
     choices.data[0].id!==key.factoryId)throw Error('Factory assessment not available')
   const {all,cup}=choices.data[0].marks as FactoryMarks
-  return structuredClone({row,terms,marks:{all,cup}})
+  return structuredClone({all,cup})
 }
 
 function assess(target:Target,records:readonly Assessment[]|null,today:string){
@@ -165,6 +169,30 @@ function review(marks:FactoryMarks,today:string){
   return {factoryReview:cup.revision,siteReview:all?.revision??null}
 }
 
+type Reply=NonNullable<Awaited<ReturnType<typeof selectedCupReply>>>
+function quoteTarget(row:Reply,revisions:Pick<Target,'factoryReview'|'siteReview'>):Target{
+  return {key:row.key,unit:'個',invitationId:row.invitationId,confirmationId:row.confirmationId,
+    confirmationRevision:row.revision,...revisions}
+}
+
+// Private initial-purchase check. The selected answer was read by the
+// assigned salesperson. Neither a price comparison nor a later assessment
+// can replace the dossier retained when this edition was reviewed.
+export async function initialCupFit(db:SupabaseClient,row:Reply,selected:Assessment,read:ReadCupFactoryEvidence){
+  if(typeof window!=='undefined'||!selected||typeof read!=='function')return null
+  const today=supplyToday(),marks=await factoryMarks(db,row.key)
+  const revisions=review(marks,today)
+  if('state' in revisions)return null
+  const target=quoteTarget(row,revisions)
+  if(assess(target,[selected],today))return null
+  const matches=async()=>same(await read({actorId:row.actor,target:structuredClone(target)}),[selected])
+  const dates=[marks.cup?.through,selected.audit.validThrough,selected.equipment.validThrough]
+  if(!dates.every(qualityDay)||!await matches())return null
+  return {through:dates.sort()[0],async recheck(){
+    return today===supplyToday()&&await matches()&&same(marks,await factoryMarks(db,row.key))&&today===supplyToday()
+  }}
+}
+
 // Private quote-stage comparison only. A positive result does not resolve
 // a supplier, grant procurement, qualify a lot or publish a selling price.
 export async function readCupFactoryFit(db:SupabaseClient,selection:Parameters<typeof selectedCupReply>[1],
@@ -177,8 +205,7 @@ export async function readCupFactoryFit(db:SupabaseClient,selection:Parameters<t
     const revisions=review(marks,today)
     if('state' in revisions)return revisions
     if(!read)return stop('unknown')
-    const target:Target={key:row.key,unit:'個',invitationId:row.invitationId,confirmationId:row.confirmationId,
-      confirmationRevision:row.revision,...revisions}
+    const target=quoteTarget(row,revisions)
     const source=()=>read({actorId:row.actor,target:structuredClone(target)})
     const records=structuredClone(await source())
     const issue=assess(target,records,today)

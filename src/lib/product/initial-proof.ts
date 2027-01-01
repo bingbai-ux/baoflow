@@ -13,6 +13,7 @@ import {namedPlace} from './factory-reply'
 import {specifiedCupPrint} from './material-reuse'
 import {artworkLayout} from './placement'
 import {checkHistory} from './proof-history'
+import {initialCupFit,type Assessment,type ReadCupFactoryEvidence} from './quality-quote'
 import {inspectAdoptedRecords,type RecordOfReview} from './revision'
 import type {CupSubmissionSource,ReadActiveCupPrint} from './submission'
 
@@ -30,6 +31,7 @@ type Quotation=CupReplyPin & Readonly<{
   // Only an issued factory review can identify the initial checkout supply.
   // Legacy print proofs have no such key and cannot supply this projection.
   factoryReviewId?:string
+  quality?:Assessment
 }>
 type Issued=Selection & Readonly<{
   issuerId:string;inspectionEdition:string;scope:'packaging-print';state:'approved'
@@ -41,13 +43,15 @@ type Issued=Selection & Readonly<{
 // The selected edition comes from the case, not the request. The issuer
 // must resolve today's single edition independently, including original
 // artwork and proof custody. Revoke on ANY change to selection, permissions,
-// issuer, proof or adoption, even on subsequent restoration.
+// issuer, proof, adoption or factory assessment (including a stop and
+// subsequent reinstatement). Keep the invalidation live through commit.
 export type InitialCupSource=Readonly<{
   catalog:Pick<PrintCatalog,'read'>
   // A separate assigned staff login reads the quote. Resolve the current
   // adoption duty independently of the old decision and invalidate on change.
   quotation?:Readonly<{
     sales:SupabaseClient;forQuote:PrintCatalog['forQuote']
+    quality?:ReadCupFactoryEvidence
     authority(key:Selection):Promise<readonly {record:Authority;invalidated:AbortSignal}[]|null>
   }>
   selected(key:Selection):Promise<readonly Issued[]|null>
@@ -73,7 +77,7 @@ async function target(db:SupabaseClient,dealId:string):Promise<Selection|null>{
 async function quotedCup(source:InitialCupSource,selection:Selection,issued:Issued,purchase?:PurchaseSelection){
   const provider=source.quotation,pin=issued.quotation
   if(!provider||!pin||!purchase)return null
-  const {authority,key,factoryReviewId,unitPriceUsd,supply:terms,...retained}=pin,{adoption}=issued.use
+  const {authority,key,factoryReviewId,quality,unitPriceUsd,supply:terms,...retained}=pin,{adoption}=issued.use
   const {factoryId,quoteId,priceRevision,quantity}=key
   const {factoryReviewId:expected,...line}=purchase
   if(!same(line,{factoryId,quoteId,priceRevision,quantity})||expected!==factoryReviewId)return null
@@ -103,10 +107,16 @@ async function quotedCup(source:InitialCupSource,selection:Selection,issued:Issu
   if(!adopted||!same(first.diagram,adopted.master.diagram)||
     !same(first.specification,adopted.master.product.specification)||
     !matchesCupCarton(first,adopted.master.carton.packing,adopted.master.minimumUnits))return null
-  const end=new Date(Date.parse(supply.valid_until+'T00:00:00+09:00')+86400000).toISOString()
-  return {...adopted,signal,deadlines:[end,authority.validUntil],async recheck(){
+  const {sales,quality:read}=provider
+  const fit=factoryReviewId&&quality&&read?await initialCupFit(sales,first,quality,read.bind(provider)):null
+  if(factoryReviewId!==undefined&&!fit)return null
+  const end=(day:string)=>new Date(Date.parse(day+'T00:00:00+09:00')+86400000).toISOString()
+  const deadlines=[end(supply.valid_until),authority.validUntil]
+  if(fit)deadlines.push(end(fit.through))
+  return {...adopted,signal,deadlines,async recheck(){
     return !signal.aborted&&await adopted.recheck()&&same(first,await reply())&&
-      await duty()===signal&&!signal.aborted&&source.quotation===provider
+      await duty()===signal&&(!fit||await fit.recheck())&&!signal.aborted&&source.quotation===provider&&
+      provider.sales===sales&&provider.quality===read
   }}
 }
 

@@ -1081,6 +1081,32 @@ test('初回見積の本人照会は発注を仮定せず発行元の校正版�
     assert.doesNotMatch(JSON.stringify(current),/unitPrice|named_place|authority|invitation|selling_price|manufacture/)
     assert.equal(await readInitialCupProof(db,dealId,f.source,purchase),null)
     assert.equal(await readInitialCupRelease(db,dealId,f.source,{...reviewed,factoryReviewId:id(423)}),null)
+    // The retained technical assessment and the present one must both
+    // exist. A stop followed by a new clearance is a different edition.
+    const verify=(quality:typeof assigned.quality)=>readInitialCupRelease(db,dealId,
+      {...f.source,quotation:{...assigned,quality}},sales.selected)
+    assert.equal(await verify(undefined),null)
+    assert.equal(await verify(async()=>null),null)
+    f.marks.all.decision='hold'
+    assert.equal(await read(),null)
+    f.marks.all.decision='cleared'
+    f.marks.all.revision++
+    assert.equal(await read(),null)
+    f.marks.all.revision--
+    f.marks.cup.through='2020-01-01'
+    assert.equal(await read(),null)
+    f.marks.cup.through='2099-12-31'
+    f.quality.equipment.revision++
+    assert.equal(await read(),null)
+    f.quality.equipment.revision--
+    let dossiers=0
+    assert.equal(await verify(async subject=>{
+      if(++dossiers===2)f.marks.cup.decision='checking'
+      return assigned.quality!(subject)
+    }),null)
+    assert.equal(dossiers,2)
+    f.marks.cup.decision='approved'
+    assert.ok(await read())
     f.link.factoryReviewId=undefined
     assert.equal((await catalog.readForInitial(target)).state,'held')
     assert.equal(await read(),null)
