@@ -19,7 +19,7 @@ function decision(value:unknown):GrowthDecision{
 
 // The #9 staff grant includes administrators and other salespeople. Narrow it to
 // the current salesperson before looking up activity or the scope of consent.
-async function assigned({actor,db}:Staff,{lead:{leadId,clientId,version}}:CrmTarget){
+async function assigned({actor,db}:Staff,leadId:string,clientId:string,expected?:number){
   const [profile,queue]=await Promise.all([
     db.from('profiles').select('role').eq('id',actor).maybeSingle(),
     db.from('sales_lead_queue').select('owner_id,client_id,version,phase,due_on')
@@ -28,19 +28,21 @@ async function assigned({actor,db}:Staff,{lead:{leadId,clientId,version}}:CrmTar
   if(profile.error||queue.error)throw new Hold('unavailable')
   const q=queue.data
   if(profile.data?.role!=='sales'||q?.owner_id!==actor)throw new Hold('unassigned')
-  if(q.version!==version)throw new Hold('stale')
+  if(!Number.isSafeInteger(q.version)||q.version<1)throw new Hold('unavailable')
+  if(expected!==undefined&&q.version!==expected)throw new Hold('stale')
   if(q.client_id!==clientId||!['deal','quote','contract','repeat'].includes(q.phase))throw new Hold('mismatch')
   const due=q.due_on
   if(due!==null&&(typeof due!=='string'||!/^\d{4}-\d\d-\d\d$/.test(due)||
     new Date(due+'T00:00:00Z').toISOString().slice(0,10)!==due))throw new Hold('unavailable')
-  return {phase:q.phase as Phase,dueOn:due as string|null}
+  return {phase:q.phase as Phase,dueOn:due as string|null,leadVersion:q.version as number}
 }
 
 // Fetch only the opening, qualification and project markers. The newest row
 // plus the exact count and #9's unique positive versions detect missing activity
 // even when the opening is no longer on the first history page.
-async function project({actor,db}:Staff,{lead:{leadId,version},dealId,requestId}:CrmTarget){
-  const [lead,recent,first,bound,link]=await Promise.all([
+async function project({actor,db}:Staff,leadId:string,dealId:string,version:number,
+  relation:{linked_by:string;linked_at:string},requestId?:string){
+  const [lead,recent,first,bound]=await Promise.all([
     db.from('sales_leads').select('version,created_by,created_at,qualified_at')
       .eq('id',leadId).eq('owner_id',actor).maybeSingle(),
     db.from('sales_lead_events').select('version,owner_id',{count:'exact'})
@@ -49,19 +51,18 @@ async function project({actor,db}:Staff,{lead:{leadId,version},dealId,requestId}
       .eq('lead_id',leadId).in('action',['open','start']).order('version').limit(2),
     db.from('sales_lead_events').select('version,action,actor_id,created_at')
       .eq('lead_id',leadId).eq('deal_id',dealId).in('action',['project','link']).maybeSingle(),
-    db.from('sales_lead_deals').select('linked_by,linked_at')
-      .eq('lead_id',leadId).eq('deal_id',dealId).maybeSingle(),
   ])
-  if([lead,recent,first,bound,link].some(r=>r.error)||recent.count==null||first.count==null)
+  if([lead,recent,first,bound].some(r=>r.error)||recent.count==null||first.count==null)
     throw new Hold('unavailable')
-  const l=lead.data, latest=recent.data?.[0], binding=bound.data, relation=link.data
+  const l=lead.data, latest=recent.data?.[0], binding=bound.data
   const [opening,start]=first.data??[]
   if(!l||l.version!==version||latest?.version!==version)throw new Hold('stale')
   if(recent.count!==version||latest.owner_id!==actor||first.count!==2||
-    opening?.action!=='open'||opening.version!==1||opening.request_id!==requestId||
+    opening?.action!=='open'||opening.version!==1||!canonicalId(opening.request_id)||
+    (requestId!==undefined&&opening.request_id!==requestId)||
     opening.actor_id!==l.created_by||opening.created_at!==l.created_at||opening.deal_id!==null||
     start?.action!=='start'||start.deal_id!==null||!Number.isFinite(Date.parse(l.qualified_at))||
-    !binding||!relation||binding.actor_id!==relation.linked_by||binding.created_at!==relation.linked_at||
+    !binding||binding.actor_id!==relation.linked_by||binding.created_at!==relation.linked_at||
     !(start.version>1&&start.version<binding.version&&binding.version<=version)||
     !(Date.parse(opening.created_at)<=Date.parse(start.created_at)&&Date.parse(start.created_at)<=Date.parse(binding.created_at)))
     throw new Hold('mismatch')
@@ -72,32 +73,49 @@ async function project({actor,db}:Staff,{lead:{leadId,version},dealId,requestId}
 
 // Server-only. A checked intake reports current CRM state, never a draft,
 // job receipt or authority to contact. Revalidate atomically at a later save.
-export async function readSalesIntake(target:CrmTarget,identify:typeof staffForLeads=staffForLeads){
+export async function readSalesIntake(target:CrmTarget|string,identify:typeof staffForLeads=staffForLeads){
   try{
     requireTool('sales','read-lead')
     if(typeof window!=='undefined')throw new Hold('unassigned')
-    const pinned=structuredClone(target)
-    const {lead:{leadId,clientId,contactId,version},requestId,dealId,evidenceVersion}=pinned
-    if(![leadId,clientId,contactId,dealId,requestId].every(canonicalId)||
-      !Number.isSafeInteger(version)||version<1||!Number.isSafeInteger(evidenceVersion)||evidenceVersion<0)
-      throw new Hold('mismatch')
+    // A server with a pinned draft can require its complete original target.
+    // The salesperson's case view needs only the deal ID, never a client-supplied target.
+    const pinned=typeof target==='string'?null:structuredClone(target)
+    const dealId=typeof target==='string'?target:target.dealId
+    if(!canonicalId(dealId)||(pinned&&(
+      ![pinned.lead.leadId,pinned.lead.clientId,pinned.lead.contactId,pinned.requestId].every(canonicalId)||
+      !Number.isSafeInteger(pinned.lead.version)||pinned.lead.version<1||
+      !Number.isSafeInteger(pinned.evidenceVersion)||pinned.evidenceVersion<0)))throw new Hold('mismatch')
     const staff=await identify()
     if(!staff||!canonicalId(staff.actor))throw new Hold('unassigned')
     const actor=staff.actor
-    const before=await assigned(staff,pinned)
-    const {opened,linked}=await project(staff,pinned)
+    const [link,origin]=await Promise.all([
+      staff.db.from('sales_lead_deals').select('lead_id,linked_by,linked_at').eq('deal_id',dealId).maybeSingle(),
+      pinned?null:staff.db.from('deals').select('client_id,contact_id').eq('id',dealId)
+        .eq('sales_user_id',actor).maybeSingle(),
+    ])
+    if(link.error||origin?.error)throw new Hold('unavailable')
+    if(!pinned&&!origin?.data)throw new Hold('unassigned')
+    const leadId=link.data?.lead_id
+    const clientId=pinned?pinned.lead.clientId:origin?.data?.client_id
+    const contactId=pinned?pinned.lead.contactId:origin?.data?.contact_id
+    if(!link.data||![leadId,clientId,contactId].every(canonicalId)||
+      (pinned&&leadId!==pinned.lead.leadId))throw new Hold('mismatch')
+    const before=await assigned(staff,leadId,clientId,pinned?.lead.version)
+    const {leadVersion:version}=before
+    const {opened,linked}=await project(staff,leadId,dealId,version,link.data,pinned?.requestId)
     const current=await identify()
     if(!current||current.actor!==actor)throw new Hold('unassigned')
     const {db}=current
     const [after,deal,record]=await Promise.all([
-      assigned(current,pinned),
-      db.from('deals').select('id').eq('id',dealId).eq('client_id',clientId).eq('contact_id',contactId)
+      assigned(current,leadId,clientId,version),
+      db.from('deals').select('id,sales_user_id').eq('id',dealId).eq('client_id',clientId).eq('contact_id',contactId)
         .gte('created_at',opened).lte('created_at',linked).maybeSingle(),
       db.from('sales_lead_cases').select('archived,mismatched,missing_evidence,linked_at')
         .eq('lead_id',leadId).eq('deal_id',dealId).maybeSingle(),
     ])
     if(before.phase!==after.phase||before.dueOn!==after.dueOn)throw new Hold('stale')
     if(deal.error||record.error)throw new Hold('unavailable')
+    if(!pinned&&deal.data?.sales_user_id!==actor)throw new Hold('unassigned')
     const c=record.data
     if(deal.data?.id!==dealId||c?.archived!==false||c.mismatched!==false||
       c.missing_evidence!==false||c.linked_at!==linked)throw new Hold('mismatch')
@@ -112,12 +130,14 @@ export async function readSalesIntake(target:CrmTarget,identify:typeof staffForL
     const state=evidence.data
     if(evidence.error||!Number.isSafeInteger(state?.revision)||!Number.isSafeInteger(state?.leadVersion)||
       !Array.isArray(state.contacts))throw new Hold('unavailable')
+    if(state.revision<0)throw new Hold('unavailable')
+    const evidenceVersion:number=pinned?pinned.evidenceVersion:state.revision
     if(state.leadVersion!==version||state.revision!==evidenceVersion)throw new Hold('stale')
     if(!state.contacts.some((contact:{id:string})=>contact.id===contactId))throw new Hold('mismatch')
     const latest=decision(state.decision)
     if((permission==='allowed'&&(!evidenceVersion||latest!=='allowed'))||
       (latest==='stopped'&&permission!=='stopped'))throw new Hold('stale')
-    return {...restricted,status:'checked',permission,...after,leadVersion:version,evidenceVersion} as const
+    return {...restricted,status:'checked',permission,...after,evidenceVersion} as const
   }catch(error){
     const reason=error instanceof Hold?error.reason:'unavailable'
     return {...restricted,status:'hold',reason,permission:null} as const

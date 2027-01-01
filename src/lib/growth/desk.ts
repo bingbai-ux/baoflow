@@ -48,7 +48,7 @@ function parse(message:unknown):Command|null{
 }
 
 const restrictions={canContact:false,canOrder:false} as const
-function hold(reason:'input'|'access'|'verification'|'unavailable'|'review'|'revise'|'existing'){
+export function hold(reason:'input'|'access'|'verification'|'unavailable'|'review'|'revise'|'existing'){
   return {...restrictions,state:'hold',reason,next:reason==='revise'||reason==='review'?'sales':null} as const
 }
 // This is a receipt only. A change can commit after our last read and
@@ -75,6 +75,7 @@ export function createSalesDesk(services:DeskServices,identify:()=>Promise<Princ
     const task=await services.resolve(requestId,actorId)
     if(!task||task.event.eventId!==requestId)throw new Unassigned()
     const {target,ownerDb,archive}=task
+    const dealId=target.dealId
     if(!archive?.forCrm)throw new CrmReadError('unavailable')
     const event=structuredClone(task.event)
     const {record}=await task.current()
@@ -88,7 +89,8 @@ export function createSalesDesk(services:DeskServices,identify:()=>Promise<Princ
         if(caller.actorId!==actorId||caller.role!==role)throw new CrmReadError('mismatch')
         const {rows}=await ownerDb.query(`select 1 from public.profiles writer
           join public.profiles reviewer on reviewer.id=$2 and reviewer.role='admin'
-          where writer.id=auth.uid() and writer.id=$1 and writer.role='sales'`,[ownerId,reviewerId])
+          join public.deals d on d.id=$3 and d.sales_user_id=writer.id
+          where writer.id=auth.uid() and writer.id=$1 and writer.role='sales'`,[ownerId,reviewerId,dealId])
         if(rows.length!==1)throw new CrmReadError('mismatch')
         const {data,error}=await staff.db.rpc('phase1_lead_growth',{
           p_lead_id:ref.leadId,p_client_id:ref.clientId,p_contact_id:ref.contactId,

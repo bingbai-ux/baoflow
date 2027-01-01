@@ -3,12 +3,14 @@ import test from 'node:test'
 import { PGlite } from '@electric-sql/pglite'
 import { createClient } from '@supabase/supabase-js'
 import type { CrmTarget } from '../src/lib/growth/crm'
+import { createCaseInbox, type CaseDrafts } from '../src/lib/growth/case-inbox'
 import { readSalesIntake } from '../src/lib/growth/intake'
 import { pageSize } from '../src/lib/leads/lead'
-import { id, reviewer } from './fixtures/growth'
+import { archiveFor, currentRecord, setupArchive } from './fixtures/growth-archive'
+import { id, mockPlanner, pilot, reviewer } from './fixtures/growth'
 import { prepareGrowthCrm } from './fixtures/growth-crm'
 import { nextFollow, openCrmDraft } from './fixtures/growth-crm-save'
-import { sales } from './fixtures/standard-cup'
+import { paperCup, sales } from './fixtures/standard-cup'
 
 // The existing Supabase client builds the requests. Its transport is replaced
 // entirely: only selected #9 reads, using the authenticated in-memory role.
@@ -85,12 +87,14 @@ test('営業 | 受付は現担当だけが閲覧し、原稿・連絡・受注�
     const {db,calls,controls,errors}=transport(pg)
     const signIn=async()=>({actor:sales.actorId,db})
     const read=(target:CrmTarget)=>readSalesIntake(target,signIn)
+    const inbox=createCaseInbox(null,signIn)
     const sample=await openCrmDraft({...crm,async record(lead,revision,data){
       const ids=await crm.one<{dealId:string;requestId:string}>(`select d.deal_id as "dealId",e.request_id as "requestId"
         from sales_lead_deals d join sales_lead_events e using(lead_id)
         where d.lead_id=$1 and e.action='open'`,[lead.leadId])
       await t.test('許諾記録前は0版の未確認。同じ案件に許可を補わない',async()=>{
         assert.deepEqual(await read({...ids,lead,evidenceVersion:0}),checked('unknown',0))
+        assert.deepEqual(await inbox.intake(ids.dealId),checked('unknown',0))
         assert.deepEqual(await read({...ids,lead,evidenceVersion:1}),held('stale'))
       })
       return crm.record(lead,revision,data)
@@ -114,6 +118,17 @@ test('営業 | 受付は現担当だけが閲覧し、原稿・連絡・受注�
       assert.deepEqual(await read(target),checked('allowed',1))
       assert.deepEqual(await crm.evidence(leadId,clientId),before)
     })
+    await t.test('案件のみで受付を参照。#11未提供でも調査でき、原稿なしとは判断しない',async()=>{
+      calls.length=0
+      assert.deepEqual(await inbox.intake(target.dealId),checked('allowed',1))
+      for(const source of ['sales_lead_deals','rpc/phase1_lead_growth','rpc/phase1_lead_evidence'])
+        assert.equal(calls.filter(c=>c===source).length,1)
+      const count=calls.length
+      assert.deepEqual(await inbox.open(target.dealId),{...restricted,state:'hold',next:null,reason:'unavailable'})
+      assert.deepEqual(await inbox.intake(target as never),held('mismatch'))
+      assert.equal(calls.length,count)
+      assert.deepEqual(await crm.evidence(leadId,clientId),before)
+    })
     await t.test('未認証、別担当、照合中の本人変更、担当になった管理者にも原稿・受付を返さない',()=>variant(async()=>{
       const viewer=async()=>({actor:reviewer.actorId,db})
       const prior=calls.length
@@ -124,6 +139,7 @@ test('営業 | 受付は現担当だけが閲覧し、原稿・連絡・受注�
       assert.deepEqual(await readSalesIntake(target,()=>++attempt===1?signIn():viewer()),held('unassigned'))
       const moved=await follow(lead.version,reviewer.actorId)
       assert.deepEqual(await read(target),held('unassigned'))
+      assert.deepEqual(await inbox.intake(target.dealId),held('unassigned'))
       await pg.query("select set_config('test.actor',$1,true)",[reviewer.actorId])
       const current={...target,lead:{...lead,version:moved.version}}
       assert.deepEqual(await readSalesIntake(current,viewer),held('unassigned'))
@@ -145,6 +161,7 @@ test('営業 | 受付は現担当だけが閲覧し、原稿・連絡・受注�
         client_id:clientId,deal_id:prior,channel:'assisted'})
       const current={...target,lead:{...lead,version:linked.version}}
       assert.deepEqual(await read({...current,dealId:prior}),held('linked'))
+      assert.deepEqual(await inbox.intake(prior),held('linked'))
       assert.deepEqual(await read(current),checked('allowed',1,linked.version))
     }))
     await t.test('履歴の1ページちょうどと超過。途中の活動が1件欠ければ保留',()=>variant(async()=>{
@@ -164,6 +181,7 @@ test('営業 | 受付は現担当だけが閲覧し、原稿・連絡・受注�
       assert.deepEqual(await read(target),held('stale'))
       controls.afterGrowth=undefined
       assert.deepEqual(await read({...target,evidenceVersion:2}),checked('stopped',2))
+      assert.deepEqual(await inbox.intake(target.dealId),checked('stopped',2))
       await crm.record(lead,2,{...evidence,resume_reason:'当該相談で再許諾を確認（合成）'})
       assert.deepEqual(await read(target),held('stale'))
       assert.deepEqual(await read({...target,evidenceVersion:3}),checked('allowed',3))
@@ -176,6 +194,7 @@ test('営業 | 受付は現担当だけが閲覧し、原稿・連絡・受注�
       for(const source of ['profiles','sales_leads','sales_lead_cases','rpc/phase1_lead_growth','rpc/phase1_lead_evidence']){
         controls.fail=source
         assert.deepEqual(await read(target),held('unavailable'))
+        assert.deepEqual(await inbox.intake(target.dealId),held('unavailable'))
       }
       controls.fail=''
       controls.noCount=true
@@ -184,5 +203,154 @@ test('営業 | 受付は現担当だけが閲覧し、原稿・連絡・受注�
     assert.deepEqual(errors,[])
     assert.deepEqual(await crm.evidence(leadId,clientId),before)
     assert.deepEqual(await read(target),checked('allowed',1))
+  }finally{await pg.close()}
+})
+
+// One consultation, two new projects and one completed job. The job source
+// alone cannot tell which of the two projects the receipt belongs to.
+test('営業 | 案件から原稿を開いても初回受付をジョブに変えず、同じ案件の既存原稿だけを返す',async t=>{
+  const pg=new PGlite()
+  try{
+    const crm=await prepareGrowthCrm(pg)
+    const {db,calls,errors}=transport(pg)
+    const base=currentRecord(),linked=id(832)
+    let sibling=''
+    const sample=await openCrmDraft({...crm,async save(command,request){
+      if(command.action!=='project')return crm.save(command,request)
+      await pg.exec('reset role')
+      await pg.query(`insert into deals(id,deal_code,deal_name,client_id,contact_id,sales_user_id)
+        values($1,'LINKED-CUP','別の既存案件',$2,$3,$4)`,[linked,command.client_id,command.contact_id,sales.actorId])
+      await pg.exec('set role authenticated')
+      const prior=await crm.save({action:'link',lead_id:command.lead_id,version:command.version,
+        client_id:command.client_id,deal_id:linked,channel:'assisted'})
+      const first=await crm.save({...command,version:String(prior.version),deal_name:'同じ相談の別仕様'})
+      assert.ok(first.deal_id)
+      sibling=first.deal_id
+      return crm.save({...command,version:String(first.version)},request)
+    }},base.guide.validUntil)
+    const {target,event,evidence}=sample
+    const {dealId,lead}=target
+    assert.notEqual(target.requestId,event.eventId)
+    const record={...base,ref:lead,evidence,evidenceVersion:target.evidenceVersion}
+    const task={event,target,ownerDb:pg,archive:archiveFor(pg),authorizationStamp:crm.authorizationStamp,
+      current:async()=>({record,product:paperCup})}
+    let generated=0,reads=0,lookups=0
+    const resolved:string[]=[]
+    const identify=async()=>{reads++;return {actor:sales.actorId,db}}
+    const source:CaseDrafts={
+      policy:pilot,
+      planner:{...mockPlanner,async generate(){generated++;throw Error('原稿の新規作成は禁止')}},
+      ownerDb:async()=>{lookups++;return pg},
+      async resolve(request){resolved.push(request);return task},
+    }
+    const inbox=createCaseInbox(source,identify)
+    const block=(reason:string)=>({...restricted,state:'hold',next:null,reason})
+    const alternate=(change:Partial<CaseDrafts>)=>createCaseInbox({...source,...change},identify)
+    await t.test('本人以外、無効な指定、ジョブ読取の権限不足・未接続は原稿保留',async()=>{
+      assert.deepEqual(await createCaseInbox(source,async()=>null).open(dealId),block('access'))
+      assert.deepEqual(await inbox.open({dealId,requestId:event.eventId} as never),block('input'))
+      assert.equal(lookups,0)
+      assert.deepEqual(await inbox.open(dealId),block('unavailable'))
+      assert.deepEqual(await alternate({ownerDb:async()=>null}).open(dealId),block('unavailable'))
+      assert.deepEqual(resolved,[])
+    })
+
+    await pg.exec('reset role')
+    await setupArchive(pg,pilot)
+    await t.test('ジョブが未照合なら保留。検索でジョブも下書きも生成しない',async()=>{
+      await pg.exec('set role authenticated')
+      try{assert.deepEqual(await inbox.open(dealId),block('unavailable'))}finally{await pg.exec('reset role')}
+      assert.deepEqual(await inbox.open(dealId),block('verification'))
+      assert.deepEqual((await pg.query('select id from bao_jobs.work')).rows,[])
+      assert.deepEqual((await pg.query('select request from test_growth.drafts')).rows,[])
+      assert.deepEqual(resolved,[])
+    })
+    // Seed only through the existing isolated writer. The inbox never owns it.
+    await sample.claim(pg)
+    const owner=sample.worker(pg)
+    const draft=await owner.prepare()
+    const initial=await sample.receipt(pg)
+    await t.test('受付確認と原稿確認を分け、原稿を開く時だけ同じ営業本人とジョブを照合',async()=>{
+      const before=lookups
+      assert.deepEqual(await inbox.intake(dealId),checked('allowed',1,lead.version))
+      assert.equal(lookups,before)
+      calls.length=0
+      reads=0
+      assert.deepEqual(await inbox.open(dealId),
+        {...restricted,state:'review',next:'reviewer',revision:lead.version,text:draft.text})
+      assert.equal(reads,2)
+      assert.equal(lookups,before+1)
+      assert.deepEqual(resolved,[event.eventId,event.eventId])
+      assert.ok(calls.length>0&&calls.every(c=>c==='rpc/phase1_lead_growth'))
+      assert.deepEqual(await sample.receipt(pg),initial)
+    })
+    await t.test('後付けや複数候補のまま原稿を特定しない。照会中に別の案件に変わっても本文を出さない',async()=>{
+      const count=resolved.length
+      assert.deepEqual(await inbox.open(linked),block('verification'))
+      const ambiguous=alternate({ownerDb:async()=>({
+        async query<T>(sql:string,args:(string|number)[]){
+          const {rows}=await pg.query<T>(sql,args)
+          return {rows:[...rows,...rows]}
+        },
+      })})
+      assert.deepEqual(await ambiguous.open(dealId),block('verification'))
+      assert.equal(resolved.length,count)
+      const changed=alternate({async resolve(){
+        const mutable={...target,dealId:sibling}
+        return {...task,target:mutable,async current(){
+          mutable.dealId=dealId
+          return task.current()
+        }}
+      }})
+      const result=await changed.open(sibling)
+      assert.equal('text' in result,false)
+      assert.equal(result.state,'hold')
+      assert.deepEqual(await sample.receipt(pg),initial)
+    })
+    await t.test('同じ相談の別案件、初回受付との混同、版不明、本人変更を拒否',async()=>{
+      assert.deepEqual(await inbox.open(sibling),block('verification'))
+      for(const changed of [{...target,requestId:event.eventId},{...target,evidenceVersion:0},
+        {...target,lead:{...lead,version:lead.version-1}}])
+        assert.deepEqual(await alternate({resolve:async()=>({...task,target:changed})}).open(dealId),block('verification'))
+      assert.deepEqual(await alternate({resolve:async()=>null}).open(dealId),block('unavailable'))
+      let n=0
+      const swapped=createCaseInbox(source,async()=>({actor:++n===1?sales.actorId:reviewer.actorId,db}))
+      assert.deepEqual(await swapped.open(dealId),block('access'))
+      assert.deepEqual(await sample.receipt(pg),initial)
+    })
+    await t.test('別会社や担当外・相談の移管を検出し、ジョブの解決に進まない',async()=>{
+      const prior=resolved.length
+      await pg.query("insert into clients(id,company_name) values($1,'合成の別会社')",[id(920)])
+      for(const change of ['client','owner','transfer']){
+        await pg.exec('begin')
+        try{
+          if(change==='transfer')await crm.save({...nextFollow,owner_id:reviewer.actorId,action:'follow',
+            lead_id:lead.leadId,version:String(lead.version),note:'合成の担当移管'})
+          else if(change==='client')await pg.query('update deals set client_id=$1 where id=$2',[id(920),dealId])
+          else await pg.query('update deals set sales_user_id=$1 where id=$2',[reviewer.actorId,dealId])
+          assert.equal((await inbox.intake(dealId)).status,'hold')
+          assert.deepEqual(await inbox.open(dealId),block('verification'))
+        }finally{await pg.exec('rollback')}
+      }
+      assert.equal(resolved.length,prior)
+      assert.deepEqual(await sample.receipt(pg),initial)
+    })
+    await t.test('審査後も同じ保存済み原稿だけを表示。停止時は原判定を変えずに保留',async()=>{
+      await owner.review()
+      const approved=await sample.receipt(pg)
+      assert.ok(approved.original)
+      assert.deepEqual(await inbox.open(dealId),
+        {...restricted,state:'ready',next:'sales',revision:lead.version,text:draft.text})
+      assert.deepEqual(await sample.receipt(pg),approved)
+      await crm.record(lead,1,{...evidence,stopped:true})
+      const withheld=await inbox.open(dealId)
+      assert.equal(withheld.state,'hold')
+      assert.equal('text' in withheld,false)
+      assert.deepEqual(await sample.receipt(pg),{...approved,held:true})
+      assert.deepEqual((await pg.query('select kind,status,attempts from bao_jobs.work')).rows,
+        [{kind:'draft',status:'done',attempts:1}])
+    })
+    assert.equal(generated,0)
+    assert.deepEqual(errors,[])
   }finally{await pg.close()}
 })
