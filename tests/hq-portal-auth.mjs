@@ -6,8 +6,9 @@ import {PGlite} from '@electric-sql/pglite'
 import {checkedTarget} from '../scripts/local-supabase-target.cjs'
 import {customerWorkspace} from '../src/lib/portal/customer-workspace.ts'
 import {canReorder} from '../src/lib/commerce/reorder-eligibility.ts'
-import {selectLine,stableStamp} from '../src/lib/commerce/checkout.ts'
-import {bindCustomerReorder,readCustomerReorderReceipt} from '../src/lib/commerce/customer-reorder.ts'
+import {reviewFingerprint} from '../src/lib/commerce/draft.ts'
+import {confirmCheckout,reviewCart,selectLine,stableStamp} from '../src/lib/commerce/checkout.ts'
+import {bindIssuedCustomerReorder,readCustomerReorderReceipt} from '../src/lib/commerce/customer-reorder.ts'
 import {confirmedReorderLine} from '../src/lib/commerce/confirmed-line.ts'
 import {readCustomerReceipts,readCaseFunding} from '../src/lib/finance/customer-receipts.ts'
 import {readFactoryReceipts} from '../src/lib/finance/factory-receipts.ts'
@@ -320,6 +321,7 @@ async function runJourney(ctx,after){
   let available=true,lookups=0,saves=0
   let joined=0,clockReads=0
   let connected=true,cancelAt=null,misconfigured=false
+  let paired=true,withdrawBeforeCommit=false,withdrawn=0
   const customer=()=>{
     if(cancelAt!==null && lookups===cancelAt){
       cancelAt=null
@@ -336,14 +338,19 @@ async function runJourney(ctx,after){
     const inCase=caseTransaction(db,{scope:owner,catalog:()=>[shop],factoryNow:()=>Date.now(),issueWithDraft:true})
     return inCase(async tx=>{
       joined++
-      const result=await run({...tx,source:'synthetic',
+      const result=await run({...tx,source:'synthetic',issueWithDraft:paired?tx.issueWithDraft:undefined,
         ...(misconfigured?{isolatedDraftRecovery:true}:{}),
         factoryNow:()=>{clockReads++;return tx.factoryNow()},
         async save(draft,issued){
           verify(saves===0 && draft.dealId===caseId && issued?.requestId===draft.requestId &&
             issued.sourceId===dealId && issued.status==='accepted','one paired server confirmation')
           await tx.save(draft,issued)
-          saves++
+          if(withdrawBeforeCommit){
+            // The first private read still sees an accepted receipt. Change
+            // the issuing side while the authenticated documents reopen.
+            cancelAt=lookups+1
+            withdrawn++
+          }else saves++
         },
         readIssued:connected?async(scope,id,target)=>{
           verify(same(scope,buyer) && id===dealId && target===caseId,'server receipt assignment')
@@ -369,7 +376,7 @@ async function runJourney(ctx,after){
   }
   const session={after}
   const bind=(id=dealId)=>{
-    const port=bindCustomerReorder(customer,id,transact)
+    const port=bindIssuedCustomerReorder(customer,id,transact)
     return {...port,async prepareRecovery(requestId,fingerprint){
       const proof=await port.prepareRecovery(requestId,fingerprint)
       verify(proof && !issuer && id===dealId,'fresh server confirmation')
@@ -388,6 +395,40 @@ async function runJourney(ctx,after){
     console.log('PASS HQ reorder stopped / requested 100 per carton, supplier and order 20. One assigned original, no cart or new receipt.')
     return
   }
+  // A paired request cannot use a draft-only installation. No customer
+  // selection, receipt or cart is offered on either misconfiguration.
+  paired=false
+  verify((await bind().inspect()).state==='blocked','paired save not configured')
+  paired=true
+  connected=false
+  verify((await bind().inspect()).state==='blocked' && !saves && !(await saved()).length,
+    'issuer read not configured')
+  connected=true
+  // Simulate revocation during the last account read for this distinct
+  // synthetic attempt. Do not carry its cart or intent into the UI exercise.
+  async function withdrawDuringCheck(){
+    const probe=bindIssuedCustomerReorder(customer,dealId,transact)
+    const view=await probe.inspect()
+    verify(view.state==='ready' && (await probe.verify(100)).state==='ready','initial verified proposal')
+    const entry=selectLine(view.shop,100,null)
+    verify(entry.state==='line','selected proposal')
+    const summary=reviewCart(view.shop,[entry],'transfer')
+    verify(summary.state==='summary','withdrawal summary')
+    const number=crypto.randomUUID()
+    const checked=confirmCheckout(view.shop,[entry],'transfer',summary.stamp,number)
+    const fingerprint=await reviewFingerprint(summary)
+    verify(checked.state==='review' && await probe.prepareRecovery(number,fingerprint),'withdrawal preparation')
+    withdrawBeforeCommit=true
+    const refused=await probe.accept(checked.intent,{payment:summary.payment,fingerprint})
+    withdrawBeforeCommit=false
+    verify(interrupted && cancelAt===null && withdrawn===1 && !saves && refused.state==='blocked' &&
+      !(await saved()).length && !await probe.status(number),'withdrawal during confirmation rolls back the pair')
+    interrupted=false
+    verify(same(await lookup(),{state:'held'}) && !(await saved()).length,'nothing issued before separate request')
+    await verifyOriginal()
+    console.log('PASS HQ issuer / incomplete service blocked. Mid-confirmation revocation rolled back one staged pair. Zero receipts.')
+  }
+  await withdrawDuringCheck()
   const launch=await launchPortal(session,async()=>({bind,workspace,sourceId:dealId}))
   const basket=page=>page.evaluate(async()=>{
     const db=await new Promise((ok,no)=>{
