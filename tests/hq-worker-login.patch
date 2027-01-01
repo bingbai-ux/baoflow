@@ -12,14 +12,14 @@ diff --git a/tests/growth-postgres.integration.mjs b/tests/growth-postgres.integ
  }
 
 -async function caseWorkflow(left,right,crm,writer,sample,another,signIn,signInReviewer,signInDirector){
-+async function caseWorkflow(open,left,right,crm,writer,sample,another,signIn,signInReviewer,signInDirector){
++async function caseWorkflow(openSession,left,right,crm,writer,sample,another,signIn,signInReviewer,signInDirector){
    const {workflowStore}=require('./fixtures/growth-workflow.ts')
    const {paperCup}=require('./fixtures/standard-cup.ts')
 @@ -1219,5 +1221,6 @@
        step=creativeRevision?'case / original creative returned for revision':
          'case / creative admission, independent adoption and original receipt'
 -      const first=await exerciseCreativeCase(left,sample,operator.identify,independent.identify,manager.identify,creativeRevision)
-+      const first=await withAssignedWorkers(open,exerciseConnection,worker=>
++      const first=await withAssignedWorkers(openSession,exerciseConnection,worker=>
 +        exerciseCreativeCase(left,sample,operator.identify,independent.identify,manager.identify,creativeRevision,worker))
        if(creativeRevision){
          assert.equal(typeof first.resume,'function')

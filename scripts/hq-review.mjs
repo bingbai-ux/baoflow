@@ -182,7 +182,7 @@ try{
     const business=purchase||stock||collections||recheck||supplier||operations||mode==='--business-candidate'
     const reorder=mode==='--reorder-candidate'||business
     const checks=mode==='--assigned-candidate'?[
-      ['worker-login','tests/growth-postgres.integration.mjs','3989411d3f5f1bb5f4468524b3e611df0fee302f','c2e823c48299a5ce1d76e2dcb2ad2f3af57a3e50'],
+      ['worker-login','tests/growth-postgres.integration.mjs','3989411d3f5f1bb5f4468524b3e611df0fee302f','c375277743b801c6283f556016b276306f9f911d'],
       ['worker-binding','tests/fixtures/growth-creative-pg.ts','d048622f8d05c67a79d4a43ec9bad2d2043d111f','6ab4bb6157a477cef5e21148d9a20da764834583'],
     ]:actions||talk||reorder||mode==='--journey-candidate'?[]:mode==='--intake-candidate'?[
       ['intake','tests/e2e/process-stage6.spec.ts','d1df640f261188598ccce9637a6a79d18236e899'],

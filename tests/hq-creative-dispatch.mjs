@@ -120,6 +120,12 @@ export async function withAssignedWorkers(open,connect,run){
     assert.ok(restarted&&newClaims===2&&seen.size===3)
     console.log('PASS HQ assigned draft / three independent local database sessions. Two confirmed exits, one attempt, fresh appointment could not restart the same job.')
     return result
+  }catch(error){
+    // Keep SQL, connection details and assertion values out of reports.
+    const lines=String(error?.stack).split('\n').slice(1).map(line=>
+      line.match(/[\w-]+\.(?:mjs|ts):\d+:\d+\)?$/)?.[0]).filter(Boolean)
+    console.error('Assigned diagnostic',lines.slice(0,5).join(' '))
+    throw error
   }finally{
     withdrawn?.abort()
     await channel?.close()
