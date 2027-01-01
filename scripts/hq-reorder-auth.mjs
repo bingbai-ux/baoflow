@@ -331,7 +331,13 @@ ${first}
   replaceOnce(second,`  await role('client')
   await view('/portal/shipments/'+orderId)
 ${second}
-  await printer.verify('V2',finalProof.id)
+  const {verifyMaterials}=await loadPrint(resolve(testInfo.file,'../../hq-materials.mjs'),testInfo.file)
+  let materialsChecked=false
+  await printer.verify('V2',finalProof.id,async(...args:unknown[])=>{
+    await verifyMaterials(staff,client,...args)
+    materialsChecked=true
+  })
+  expect(materialsChecked).toBe(true)
   console.log('PASS HQ print / client V1 return and V2. Lost V2 response recovered by receipt only. Same customer history, three unchanged originals including the diagram. Synthetic rights and material only.')`)
   const finish='  verifyRender()\n})'
   replaceOnce(finish,'  verifyRender()\n  }finally{await printer.close()}\n})')
