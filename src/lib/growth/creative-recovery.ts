@@ -5,7 +5,7 @@
 import type { Job, StaffScope } from '../contracts/work'
 import { stableRecord } from './archive'
 import { databaseTime } from './clock'
-import { checkCreativeCommit } from './creative-transaction'
+import { checkCreativeCommit, trackCreativeSource } from './creative-transaction'
 import { withinRights } from './editorial'
 import { CrmReadError } from './crm'
 import type { Database, Transaction } from './crm-save'
@@ -190,6 +190,9 @@ export function connectRecoveryRoster(db:Database & Transaction,roster?:Recovery
       [writerId,requestId,campaignId,scope.revision,attempt])
     live()
     verify(rows.length===1)
+    trackCreativeSource(tx,{kind:'recovery',campaignId,campaignRevision,dealId,requestId,rootId:scope.rootId,
+      jobId:rows[0].id,revision:scope.revision,attempt,operatorId:operator.actorId,writerId,
+      appointmentId:id,appointmentRevision:revision,action,validUntil,stopped},invalidated,revoked)
     return {id,revision,action,validUntil,duty:{...scope,revoked,stopped,jobId:rows[0].id,
       ...(action==='recover'?{canRefer:true as const}:{})}}
   })

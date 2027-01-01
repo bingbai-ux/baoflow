@@ -60,21 +60,36 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
   let transfer:AbortController|undefined
   function connection(identify:Identify,expected:StaffScope,edition=initial,assets?:AssignedCreative['assets']){
     const {assignment,event,writerLogin}=edition
+    // These are synthetic source owners. Prove that the same transaction
+    // passed through the existing providers, never that production holds locks.
+    let active=false,committed=false,transaction:object|undefined
+    const observed=new Set<string>()
+    function observe(tx:object,kind:string){
+      if(!active)return
+      transaction??=tx
+      assert.equal(tx,transaction)
+      observed.add(kind)
+    }
     // The synthetic independent appointment names only the first draft.
     // No inherited right to recover, read the revision or inspect its copy.
     const roster:RecoveryRoster={
-      async original(_,id,selected){
+      async original(tx,id,selected){
+        observe(tx,'original')
         if(id!==reviewer.actorId||selected!==dealId)return null
         return {ticket:original,action:'lookup',invalidated:task.signal}
       },
-      async pin(_,id,selected,action,ticket){
+      async pin(tx,id,selected,action,ticket){
+        observe(tx,'appointment')
         if(id!==reviewer.actorId||selected!==dealId||action!=='lookup')return null
         assert.deepEqual(ticket,original)
         return {id:appointmentId,revision:appointmentRevision,action:'lookup',
           validUntil:choice.validUntil,withdrawn:revoked.signal.aborted,revoked:revoked.signal,
           ticket:switched?{...original,requestId:event.eventId,revision:event.revision}:original}
       },
-      async stopped(_,id,version){return id===campaignId&&version===1?invalidated.aborted:null},
+      async stopped(tx,id,version){
+        observe(tx,'stopped')
+        return id===campaignId&&version===1?invalidated.aborted:null
+      },
     }
     let finished=false,closed=false
     const session:CreativeSession={
@@ -87,6 +102,9 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       async exec(command){
         assert.ok(!closed)
         await db.exec(command)
+        active=command==='begin isolation level read committed'
+        committed=command==='commit'
+        if(active){observed.clear();transaction=undefined}
         if(command==='commit'&&loseLookup){
           loseLookup=false
           throw Error('照会の応答喪失')
@@ -99,17 +117,42 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       },
       discard(){closed=true;discarded++},
     }
-    const host:Omit<AssignedCreative,'db'|'recovery'>={writer:writerLogin,records,assets,approval,
-      quota:revise?quota?.read??null:undefined,planning:{
-      async plan(_,actor,deal,id){
+    const budget=quota?.read
+    const host:Parameters<typeof connectCreativeService>[1]={writer:writerLogin,records,assets,approval,
+      async retain(tx,keys){
+        assert.ok(active&&transaction===tx)
+        const required=new Set<string>()
+        for(const key of keys){
+          assert.equal(key.campaignId,campaignId)
+          assert.equal(key.campaignRevision,plan.revision)
+          if(key.kind==='recovery'){
+            for(const name of ['original','appointment','stopped'])required.add(name)
+            assert.deepEqual([key.appointmentId,key.appointmentRevision,key.requestId,key.operatorId,key.action],
+              [appointmentId,appointmentRevision,original.requestId,reviewer.actorId,'lookup'])
+          }else{
+            required.add(key.kind)
+            if(key.kind==='rights')assert.deepEqual([key.permitId,key.permitRevision],[permitId,permit.revision])
+            else assert.equal(key.requestId,event.eventId)
+          }
+        }
+        assert.deepEqual(observed,required)
+        const originalOnly=keys[0].kind==='recovery'
+        return {transaction:tx,records:keys,invalidated:originalOnly?task.signal:invalidated,
+          confirmed:()=>committed&&transaction===tx}
+      },
+      quota:budget?async(tx,key)=>{observe(tx,'quota');return budget(tx,key)}:null,planning:{
+      async plan(tx,actor,deal,id){
+        observe(tx,'rights')
         assert.deepEqual(actor,expected)
         return deal===dealId&&id===campaignId?plan:null
       },
-      async permit(_,actor,id){
+      async permit(tx,actor,id){
+        observe(tx,'rights')
         assert.deepEqual(actor,expected)
         return id===permitId?permit:null
       },
     },async current(tx,actor,selected){
+      observe(tx,'assignment')
       // The campaign, catalog and marketing grant remain synthetic. Actor,
       // assignment, contact evidence and its revision come from the service.
       assert.deepEqual(actor,expected)
@@ -144,12 +187,8 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
   assert.equal((await manager().save(dealId,brief.version,{action:'brief'})).state,'saved')
 
   const engine=new AgentExercise(pilot),retry=new AgentExercise(pilot)
-  let planner=mockPlanner
-  if(revise){
-    quota=await prepareCreativeQuota(db,start,campaignId,requestId,event)
-    planner=quota.planner
-  }
-  assert.equal(await writer().produce(engine,planner),'recorded')
+  quota=await prepareCreativeQuota(db,start,campaignId,requestId,event)
+  assert.equal(await writer().produce(engine,quota.planner),'recorded')
   assert.equal(await writer().produce(retry,mockPlanner),'lookup')
   assert.deepEqual([engine.history.length,engine.units,retry.history.length,retry.units],[1,2,0,0])
   const submission=await author().open(dealId)

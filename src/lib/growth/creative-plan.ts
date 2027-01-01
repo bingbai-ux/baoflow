@@ -2,6 +2,7 @@
 // internal use grant. No contacts, audience list, publication or spend.
 import type { StaffScope } from '../contracts/work'
 import { stableRecord } from './archive'
+import { trackCreativeSource } from './creative-transaction'
 import type { Campaign } from './campaign'
 import type { CrmTarget, readCrmFields } from './crm'
 import { withinRights } from './editorial'
@@ -52,6 +53,8 @@ export async function checkCreativePlan(reader:CreativePlanReader,db:Db,actor:St
     grant.contactId===target.lead.contactId&&grant.leadId===target.lead.leadId&&
     grant.evidenceVersion===target.evidenceVersion&&grant.authorizationRevision===authorizationRevision)
   const approved=grant.invalidated,stamp=stableRecord(grant)
+  trackCreativeSource(db,{kind:'rights',campaignId:plan.campaignId,campaignRevision:plan.revision,
+    permitId:grant.id,permitRevision:grant.revision,validUntil:grant.validUntil},planned,approved)
   function verify(at:number){
     requireActive(planned,approved)
     check(plan!.invalidated===planned&&grant!.invalidated===approved&&

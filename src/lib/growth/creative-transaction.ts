@@ -2,13 +2,70 @@
 // The driver must acknowledge the actual command (including COMMIT vs
 // ROLLBACK), never reconnect within a lease, and destroy it on discard.
 // No connection string, identity switch, or automatic retry belongs here.
+import { stableRecord } from './archive'
 import { databaseTime } from './clock'
+import { requireActive } from './job-store'
 import type { Database, Transaction } from './crm-save'
 
 export type CreativeSession=Transaction & {
   exec(command:'begin isolation level read committed'|'commit'|'rollback'):Promise<void>
   discard():void
 }
+// Only source coordinates leave the readers. No copy, contact, expense
+// amount, or authority to appoint someone travels with a commit request.
+type CampaignKey=Readonly<{campaignId:string;campaignRevision:number}>
+type RecordKey=CampaignKey & Readonly<
+  | {kind:'assignment';dealId:string;requestId:string;salesRequestId:string;revision:number}
+  | {kind:'rights';permitId:string;permitRevision:number;validUntil:string}
+  | {kind:'quota';requestId:string;reservationId:string;revision:number;termsRevision:number;
+    expenseId:string|null;expenseRevision:number|null;validUntil:number}
+  | {kind:'recovery';dealId:string;requestId:string;rootId:string;jobId:string;revision:number;attempt:number;
+    operatorId:string;writerId:string;appointmentId:string;appointmentRevision:number;
+    action:'lookup'|'recover';validUntil:string|null;stopped:boolean}
+>
+// Supplied by the existing record owners. Verify the pins already acquired
+// by their readers on THIS transaction, including withdrawal order and term.
+// They must survive until the database decides, even on connection loss.
+// No external I/O, new authority or process-local substitute for DB locks.
+// confirmed() reads the owner's latched result after the driver ACK. A
+// missing or uncertain result must never be treated as a successful write.
+export type RetainCreativeSources=(tx:Transaction,records:readonly RecordKey[])=>Promise<Readonly<{
+  transaction:Transaction;records:readonly RecordKey[];invalidated:AbortSignal
+  confirmed():boolean|null
+}>|null>
+
+type Pins={records:Map<RecordKey['kind'],RecordKey>;signals:Set<AbortSignal>}
+const pending=new WeakMap<object,Pins>()
+export function trackCreativeSource(tx:object,key:RecordKey,...signals:AbortSignal[]){
+  const pins=pending.get(tx)
+  // Nontransactional preview reads and low-level stores do not own COMMIT.
+  if(!pins)return
+  requireActive(...signals)
+  const prior=pins.records.get(key.kind)
+  if(prior&&stableRecord(prior)!==stableRecord(key))throw Error('制作の原受付が変わりました')
+  pins.records.set(key.kind,structuredClone(key))
+  signals.forEach(signal=>pins.signals.add(signal))
+}
+
+async function retainSources(tx:Transaction,pins:Pins,retain:RetainCreativeSources){
+  const records=[...pins.records.values()]
+  const root=pins.records.get('recovery')??pins.records.get('assignment')
+  if(!root||root.kind==='recovery'&&records.length!==1||records.some(r=>
+    r.campaignId!==root.campaignId||r.campaignRevision!==root.campaignRevision||
+    r.kind==='quota'&&(root.kind!=='assignment'||r.requestId!==root.requestId)))
+    throw Error('制作の原受付と担当を確認してください')
+  const expected=stableRecord(records)
+  const held=await retain(tx,structuredClone(records))
+  if(!held||typeof held.confirmed!=='function')throw Error('制作の確定条件を保持できません')
+  const {invalidated,confirmed}=held
+  return (committed:boolean)=>{
+    requireActive(invalidated,...pins.signals)
+    if(held.transaction!==tx||held.invalidated!==invalidated||held.confirmed!==confirmed||
+      stableRecord(held.records)!==expected||committed&&held.confirmed()!==true)
+      throw Error('制作の原受付と確定条件を再照会してください')
+  }
+}
+
 type Check=(at:number)=>void
 const finalChecks=new WeakMap<Transaction,Set<Check>>()
 const busy=new WeakSet<CreativeSession>()
@@ -25,9 +82,9 @@ export class CreativeCommitUnconfirmed extends Error {
   constructor(){super('原受付の確定結果を照会してください')}
 }
 
-export function creativeWriter(session:CreativeSession):Database & Transaction{
+export function creativeWriter(session:CreativeSession,retain:RetainCreativeSources):Database & Transaction{
   if(typeof window!=='undefined'||typeof session.discard!=='function'||typeof session.exec!=='function'||
-    typeof session.query!=='function')throw Error('制作の専用接続が必要です')
+    typeof session.query!=='function'||typeof retain!=='function')throw Error('制作の専用接続が必要です')
   const db:Transaction={query:session.query.bind(session)}
   function enter(){
     if(busy.has(session)||retired.has(session))throw Error('制作の接続を確認してください')
@@ -46,6 +103,7 @@ export function creativeWriter(session:CreativeSession):Database & Transaction{
     async transaction<T>(run:(tx:Transaction)=>Promise<T>){
       enter()
       const checks=new Set<Check>()
+      const pins:Pins={records:new Map(),signals:new Set()}
       let open=false,submitted=false
       const tx:Transaction={
         async query<R>(sql:string,args?:unknown[]){
@@ -57,18 +115,24 @@ export function creativeWriter(session:CreativeSession):Database & Transaction{
         await session.exec('begin isolation level read committed')
         open=true
         finalChecks.set(tx,checks)
+        pending.set(tx,pins)
         const result=await run(tx)
-        finalChecks.delete(tx)
+        pending.delete(tx)
         if(!checks.size)throw Error('制作の確定条件がありません')
+        const retained=await retainSources(tx,pins,retain)
+        finalChecks.delete(tx)
         // CRM rows and the independent assignment owner must continue
         // holding their locks through the server decision. The signals
         // below cover withdrawal up to dispatch, not after submission.
         const at=await databaseTime(db)
         for(const verify of checks)verify(at)
+        retained(false)
         submitted=true
         await session.exec('commit')
+        retained(true)
         return result
       }catch(error){
+        pending.delete(tx)
         finalChecks.delete(tx)
         if(submitted){
           try{discard()}catch{throw new CreativeCommitUnconfirmed()}

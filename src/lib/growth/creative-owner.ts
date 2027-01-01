@@ -12,7 +12,7 @@ import type { CreativeApprovalReader } from './creative-approval'
 import type { CreativeAssetReader } from './creative-assets'
 import { createCaseCreativeHandoff } from './creative-handoff'
 import { connectRecoveryRoster, type CreativeRecoveryAuthority, type RecoveryRoster } from './creative-recovery'
-import { creativeWriter, type CreativeSession } from './creative-transaction'
+import { creativeWriter, trackCreativeSource, type CreativeSession, type RetainCreativeSources } from './creative-transaction'
 import { connectCreativeCase, type CreativeHost } from './creative-storage'
 import { assignedProjectFrom, CrmReadError, readCrmFields } from './crm'
 import type { Transaction } from './crm-save'
@@ -128,6 +128,9 @@ export function connectAssignedCreative(service:AssignedCreative,dealId:string,i
       const {ownerId:writerId,reviewerId,target}=assignment
       const {id:campaignId}=campaign
       const {lead}=target
+      trackCreativeSource(tx,{kind:'assignment',campaignId,campaignRevision:campaign.revision,dealId,
+        requestId:c.event.eventId,salesRequestId:assignment.requestId,revision:c.event.revision},
+      invalidated,campaign.invalidated)
       function active(){requireActive(invalidated,campaign.invalidated)}
       active()
       const owner=await login(service.writer)
@@ -173,8 +176,9 @@ export function connectAssignedCreative(service:AssignedCreative,dealId:string,i
 // to the authenticated host. Each API call uses its writer for every SQL
 // operation, including validation and the final commit decision.
 export function connectCreativeService(session:CreativeSession,
-  service:Omit<AssignedCreative,'db'|'recovery'>,dealId:string,identify:Session=staffForLeads,
-  roster?:RecoveryRoster){
-  const owner=connectRecoveryRoster(creativeWriter(session),roster)
-  return connectAssignedCreative({...service,...owner,get quota(){return service.quota}},dealId,identify)
+  service:Omit<AssignedCreative,'db'|'recovery'>&{retain:RetainCreativeSources},dealId:string,
+  identify:Session=staffForLeads,roster?:RecoveryRoster){
+  check(typeof service.retain==='function')
+  const owner=connectRecoveryRoster(creativeWriter(session,service.retain.bind(service)),roster)
+  return connectAssignedCreative({...service,...owner,get quota(){return service.quota??null}},dealId,identify)
 }

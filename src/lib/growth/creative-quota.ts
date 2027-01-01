@@ -1,6 +1,6 @@
 import { stableRecord, validTime } from './archive'
 import { databaseTime } from './clock'
-import { checkCreativeCommit } from './creative-transaction'
+import { checkCreativeCommit, trackCreativeSource } from './creative-transaction'
 import type { Transaction } from './crm-save'
 import type { PilotPolicy } from './engine'
 import { requireActive } from './job-store'
@@ -69,6 +69,9 @@ export async function verifyCreativeQuota(read:CreativeQuotaReader,tx:Transactio
   const reservation=stableRecord([t,approved,{...r,expense:null}])
   const receipt=stableRecord([reservation,expense])
   current(await databaseTime(tx))
+  trackCreativeSource(tx,{kind:'quota',campaignId:job.source_id,campaignRevision:target.campaignRevision,
+    requestId:job.request_id,reservationId:r.id,revision:r.revision,termsRevision:t.revision,
+    expenseId:expense?.evidenceId??null,expenseRevision:expense?.revision??null,validUntil:t.validUntil},invalidated)
   checkCreativeCommit(tx,current)
   return {reservation,receipt,current,amountJpy:expense?.amountJpy??null}
 }

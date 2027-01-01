@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { Database, Transaction } from '../src/lib/growth/crm-save'
-import { connectAssignedCreative, type AssignedCreative } from '../src/lib/growth/creative-owner'
+import type { CreativeSession } from '../src/lib/growth/creative-transaction'
+import { connectAssignedCreative, connectCreativeService, type AssignedCreative } from '../src/lib/growth/creative-owner'
 import { connectCreativeRecovery, CreativeRecoveryUnconfirmed, type CreativeRecoveryAuthority,
   type CreativeRecoveryDuty } from '../src/lib/growth/creative-recovery'
 
@@ -194,4 +195,88 @@ test('担当接続 | 確定後の失効・応答喪失では元の受付の再�
     assert.deepEqual(await f.assigned().lookupRecovery(),expected)
     assert.equal(f.writes(),1)
   }
+})
+
+// No campaign grant or fresh assignment can replace this original ticket.
+// The source and recovery appointment are supplied by independent records.
+test('専用接続 | 正式受付と別の復旧任命を照合。取消・移管・応答不明後は同一受付を一度だけ処理',async()=>{
+  const operator={actorId:id(7),role:'admin'} as const
+  const ticket={...registration,attempt:0,operator} as const
+  const login=(role:'sales'|'admin')=>(async()=>({
+    actor:role==='sales'?ticket.writerId:operator.actorId,db:{from:()=>({
+      select(){return this},eq(){return this},single:()=>({data:{role}}),
+    })},
+  })) as unknown as AssignedCreative['writer']
+  const unavailable=async():Promise<never>=>{throw Error('復旧では制作の許諾を使わない')}
+  let committed='queued',writes=0,retired=0
+  function fresh(mode:'cancel'|'transfer'|'lost'|'lookup'|'other'){
+    const original=new AbortController(),duty=new AbortController()
+    const action=mode==='lookup'||mode==='other'?'lookup':'recover'
+    let owner:Transaction|undefined,staged=committed,held=false
+    const session:CreativeSession={
+      async query<T>(sql:string){
+        const rows=(r:unknown)=>({rows:[r] as T[]})
+        if(sql.includes('double precision as at'))return rows({at:1000})
+        if(sql.includes('from public.profiles'))return rows({})
+        if(sql.includes('select id::text from bao_jobs.work'))return rows({id:'21'})
+        if(sql.includes('select status,'))return rows({status:staged,expired:false})
+        assert.match(sql,/update bao_jobs.work/)
+        assert.equal(staged,'queued')
+        writes++
+        staged='review'
+        return rows({id:'21',status:staged})
+      },
+      async exec(command){
+        if(command==='commit'){
+          committed=staged
+          if(mode==='lost')throw Error('合成の確定応答喪失')
+        }
+      },
+      discard(){retired++},
+    }
+    const service=connectCreativeService(session,{
+      writer:login('sales'),current:unavailable,planning:{plan:unavailable,permit:unavailable},
+      async retain(tx,records){
+        assert.equal(tx,owner)
+        assert.equal(records.length,1)
+        const [key]=records
+        assert.ok(key.kind==='recovery'&&key.action===action&&key.appointmentId===id(11)&&
+          key.requestId===ticket.requestId&&key.operatorId===operator.actorId&&key.jobId==='21')
+        held=true
+        if(mode==='cancel')duty.abort()
+        if(mode==='transfer')original.abort()
+        return {transaction:tx,records,invalidated:duty.signal,confirmed:()=>committed===staged}
+      },
+    },ticket.dealId,login('admin'),{
+      async original(tx){
+        owner??=tx
+        assert.equal(owner,tx)
+        return {ticket,action,invalidated:original.signal}
+      },
+      async pin(tx,actor,deal,requested,selected){
+        assert.equal(tx,owner)
+        assert.deepEqual([actor,deal,requested,selected],[operator.actorId,ticket.dealId,action,ticket])
+        return {id:id(11),revision:2,action,withdrawn:false,revoked:duty.signal,validUntil:null,
+          ticket:mode==='other'?{...ticket,requestId:id(15)}:ticket}
+      },
+      async stopped(tx){assert.equal(owner,tx);return true},
+    })
+    return {service,held:()=>held}
+  }
+  for(const mode of ['cancel','transfer'] as const){
+    const attempt=fresh(mode)
+    await assert.rejects(attempt.service.recover())
+    assert.ok(attempt.held())
+    assert.equal(committed,'queued')
+  }
+  const lost=fresh('lost')
+  await assert.rejects(lost.service.recover(),CreativeRecoveryUnconfirmed)
+  assert.ok(lost.held())
+  assert.deepEqual([committed,retired],['review',1])
+  const previous=writes
+  await assert.rejects(lost.service.recover(),CreativeRecoveryUnconfirmed)
+  await assert.rejects(fresh('other').service.lookupRecovery())
+  assert.deepEqual(await fresh('lookup').service.lookupRecovery(),{
+    requestId:ticket.requestId,revision:ticket.revision,attempt:0,status:'review'})
+  assert.equal(writes,previous)
 })

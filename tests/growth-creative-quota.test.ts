@@ -4,6 +4,8 @@ import test from 'node:test'
 import { stableRecord } from '../src/lib/growth/archive'
 import { checkCreativeCase } from '../src/lib/growth/case-creative'
 import { creativeSelection } from '../src/lib/growth/creative-handoff'
+import { connectCreativeService, type AssignedCreative } from '../src/lib/growth/creative-owner'
+import type { CreativeSession } from '../src/lib/growth/creative-transaction'
 import type { CreativeQuotaReader } from '../src/lib/growth/creative-quota'
 import { creativeTicket } from '../src/lib/growth/creative-receipt'
 import { connectCreativeCase, type CreativeHost } from '../src/lib/growth/creative-storage'
@@ -112,7 +114,47 @@ async function exercise(){
       return mockPlanner.generate(input,signal)
     }})
   }
-  return {open,run,reserved,settled,expense,supply:(value:RecordView|null)=>{allocation=value},counts:()=>[runs,commits]}
+  // Same CRM and existing creative receipt through the dedicated owner.
+  // Only the role, grant and COMMIT acknowledgement are simulated here.
+  function connected(mode:'normal'|'missing'|'changed'|'unknown'|'withdraw'){
+    const writer=(async()=>({actor:writerId,db:{from:()=>({
+      select(){return this},eq(){return this},single:()=>({data:{role:'sales'}}),
+    })}})) as unknown as AssignedCreative['writer']
+    const assignment={target,ownerId:writerId,reviewerId,requestId:id(843)}
+    const controls={rollback:false,committed:false,discarded:false,held:false}
+    let owner:object|undefined
+    const session:CreativeSession={
+      async query<T>(sql:string,args:unknown[]=[]){
+        if(sql.includes('as evidence'))return {rows:[{evidence:live.record.evidence}] as T[]}
+        return db.query<T>(sql,args)
+      },
+      async exec(command){
+        controls.rollback=command==='rollback'
+        controls.committed=command==='commit'
+        if(controls.committed&&mode==='withdraw')stop.abort()
+      },
+      discard(){controls.discarded=true},
+    }
+    const service=connectCreativeService(session,{
+      writer,planning,async current(tx){
+        owner=tx
+        return {campaign,event:first,record:live.record,policy:pilot,assignment,invalidated,product:live.product}
+      },
+      async quota(tx,key){assert.equal(tx,owner);return quota(db,key)},
+      async retain(tx,keys){
+        assert.equal(tx,owner)
+        assert.deepEqual(keys.map(k=>k.kind).sort(),['assignment','quota','rights'])
+        const amount=keys.find(k=>k.kind==='quota')
+        assert.ok(amount&&amount.expenseId===expense.evidenceId&&!('amountJpy' in amount))
+        controls.held=true
+        if(mode==='missing')return null
+        return {transaction:tx,records:mode==='changed'?keys.slice(1):keys,invalidated,
+          confirmed:()=>mode==='unknown'?null:controls.committed}
+      },
+    },dealId,writer)
+    return {service,controls}
+  }
+  return {open,run,connected,reserved,settled,expense,supply:(value:RecordView|null)=>{allocation=value},counts:()=>[runs,commits]}
 }
 
 test('制作の原受付で一度だけ生成し、別の照会でも独立した実費と利用量を確認する',async()=>{
@@ -145,4 +187,23 @@ test('生成中の取消・未確定費・別版は確定も再実行もせず�
     const view=await open().lookup()
     assert.deepEqual([view.status,view.amountJpy,view.units,...counts()],['running',null,null,1,0])
   }
+})
+
+test('専用接続 | 権利・原受付・確定費を同じ接続で保持。不明は保留し、応答後の失効は再照会',async()=>{
+  const x=await exercise()
+  assert.equal(await x.run(),'recorded')
+  for(const mode of ['missing','changed','unknown','normal','withdraw'] as const){
+    const {service,controls}=x.connected(mode)
+    if(mode==='normal')assert.equal((await service.lookup()).amountJpy,63)
+    else if(mode==='missing'||mode==='changed'){
+      await assert.rejects(service.lookup())
+      assert.ok(controls.rollback&&!controls.committed&&!controls.discarded)
+    }else{
+      await assert.rejects(service.lookup(),{next:'lookup'})
+      assert.ok(controls.committed&&controls.discarded&&!controls.rollback)
+      await assert.rejects(service.lookup(),/接続/)
+    }
+    assert.ok(controls.held)
+  }
+  assert.deepEqual(x.counts(),[1,1])
 })
