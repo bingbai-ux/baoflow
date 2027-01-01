@@ -1,13 +1,14 @@
 diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creative-pg.ts
 --- a/tests/fixtures/growth-creative-pg.ts
 +++ b/tests/fixtures/growth-creative-pg.ts
-@@ -9,4 +9,5 @@
+@@ -9,5 +9,5 @@
  import { createCreativeLibrary, type CreativeLibraryRecords } from '../../src/lib/growth/creative-library'
  import { connectCreativeService, type AssignedCreative } from '../../src/lib/growth/creative-owner'
+-import { caseRecheck, createIssuedReviewSource } from '../../src/lib/growth/creative-recheck'
 +import { connectIssuedCreativeService, type CreativeIssuer } from '../../src/lib/growth/creative-issuer'
  import type { RecoveryRoster } from '../../src/lib/growth/creative-recovery'
  import { checkCreativeCommit, type CreativeSession } from '../../src/lib/growth/creative-transaction'
-@@ -27,5 +28,9 @@
+@@ -28,5 +28,9 @@
 
  export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
 -  writerLogin:Identify,reviewLogin:Identify,directorLogin:Identify,revise=false){
@@ -18,7 +19,7 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
 +  assert.ok(!revise&&worker)
    const start=await databaseTime(db)
    const {left,right,choice}=await pair(start)
-@@ -94,8 +99,9 @@
+@@ -95,8 +99,9 @@
      }
      let finished=false,closed=false
 +    const backend=quota?worker.backend():db
@@ -29,17 +30,27 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
 +        const result=await backend.query<T>(sql,args)
          if(sql.includes('bao_jobs.finish('))finished=true
          return result
-@@ -103,5 +109,5 @@
+@@ -104,5 +109,5 @@
        async exec(command){
          assert.ok(!closed)
 -        await db.exec(command)
 +        await backend.exec(command)
          active=command==='begin isolation level read committed'
          committed=command==='commit'
-@@ -170,5 +176,9 @@
+@@ -171,15 +176,9 @@
        return {campaign,event,assignment,record,product,policy:pilot,invalidated:pin?.signal??invalidated}
      }}
--    return connectCreativeService(session,host,dealId,identify,roster)
+-    const worker=connectCreativeService(session,host,dealId,identify,roster)
+-    if(!revise||edition===initial||expected.actorId!==reviewer.actorId)return worker
+-    const issuer=host.quota?{dealId,invalidated,service:{...host,quota:host.quota}}:null
+-    const source=createIssuedReviewSource(async(login,selected)=>
+-      login.actor===reviewer.actorId&&selected===dealId?{session,read:()=>issuer}:null,identify)
+-    const route=caseRecheck(dealId,reviewer.actorId,source,identify)
+-    const desk:typeof worker.desk={...worker.desk,
+-      recheck(selected){assert.equal(selected,dealId);return route.lookup()},
+-      decideRevision(selected,...args){assert.equal(selected,dealId);return route.submit(...args)},
+-    }
+-    return {...worker,desk}
 +    if(!budget)return connectCreativeService(session,host,dealId,identify,roster)
 +    assert.ok(host.quota)
 +    const issued:CreativeIssuer={dealId,invalidated:worker.issuerSignal,roster,
@@ -47,7 +58,7 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
 +    return connectIssuedCreativeService(session,dealId,()=>issued,identify)
    }
 
-@@ -189,6 +199,9 @@
+@@ -200,6 +199,9 @@
 
    const engine=new AgentExercise(pilot),retry=new AgentExercise(pilot)
 +  await worker.prepare({dealId,campaignRevision:1,rootId:requestId,ownerId:sales.actorId,

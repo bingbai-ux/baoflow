@@ -47,7 +47,7 @@ export async function exerciseCreativeScreen({project,status,testEnv,outcome},de
   const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim()
   assert.ok(root===git('rev-parse','--show-toplevel')&&git('log','-1','--format=%s')==='Ephemeral offline BAO review only'&&
     !git('diff','--name-only','HEAD')&&git('hash-object','src/app/(main)/deals/[id]/page.tsx')==='8788aff789fd7300415cb7e946ffa8b405d452d6'&&
-    git('hash-object','tests/growth-postgres.integration.mjs')==='3b42a74285511580b392938bece08a936306245f')
+    git('hash-object','tests/growth-postgres.integration.mjs')==='813e559f8f3a9da42bee0800107dfdd82e2f3a13')
   const runtime={
     BAO_TEST_PROJECT:project,BAO_TEST_REVIEW:'fixture',BAO_TEST_BUILT:'1',LOCAL_SUPABASE_URL:gate,
     NEXT_PUBLIC_APP_URL:base,NEXT_PUBLIC_SUPABASE_URL:gate,RESEND_API_KEY:'local-capture-only-no-provider-key',

@@ -1,7 +1,45 @@
 diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creative-pg.ts
 --- a/tests/fixtures/growth-creative-pg.ts
 +++ b/tests/fixtures/growth-creative-pg.ts
-@@ -311,5 +311,7 @@
+@@ -19,4 +19,5 @@
+ import { verifyStaffLibrary } from './growth-library-pg'
+ import { verifyAdoptedOutcome } from './growth-outcome-pg'
++import { reviewAppointment } from '../hq-creative-source.mjs'
+ import { prepareCreativeQuota } from './growth-quota-pg'
+ import { accepted, director, mockPlanner, pilot, reviewer } from './growth'
+@@ -53,4 +54,5 @@
+   let records:AssignedCreative['records']
+   let approval:AssignedCreative['approval']
++  let appointment:ReturnType<typeof reviewAppointment>|undefined
+   let quota:Awaited<ReturnType<typeof prepareCreativeQuota>>|undefined
+   const initial={assignment,event,writerLogin}
+@@ -173,5 +175,5 @@
+     const worker=connectCreativeService(session,host,dealId,identify,roster)
+     if(!revise||edition===initial||expected.actorId!==reviewer.actorId)return worker
+-    const issuer=host.quota?{dealId,invalidated,service:{...host,quota:host.quota}}:null
++    const issuer=host.quota&&appointment?appointment.bind({dealId,invalidated,service:{...host,quota:host.quota}}):null
+     const source=createIssuedReviewSource(async(login,selected)=>
+       login.actor===reviewer.actorId&&selected===dealId?{session,read:()=>issuer}:null,identify)
+@@ -245,4 +247,7 @@
+       assert.deepEqual([initialExpense.amountJpy,revisedExpense.amountJpy],[63,42])
+       assert.notEqual(initialExpense.evidenceId,revisedExpense.evidenceId)
++      appointment=reviewAppointment({dealId,campaignId,ownerId:sales.actorId,reviewerId:reviewer.actorId,
++        directorId:director.actorId,salesRequestId:next.requestId,requestId:revisedId,
++        permitId,permitRevision:permit.revision,initialExpense,revisedExpense})
+       const edited=await write().desk.open(dealId)
+       assert.ok(edited.state==='returned'&&edited.version&&edited.action==='resubmit'&&
+@@ -260,8 +265,10 @@
+       const opened=await review().recheck(dealId)
+       assert.ok(opened.state==='review'&&opened.text===pending.text&&opened.previous===pending.correction.note)
++      await appointment.verify(review,opened)
+       const outcome=exercise?await exercise(dealId,review):'adopted'
+       if(!exercise)assert.deepEqual(await review().decideRevision(dealId,opened.stamp,opened.version,accepted),
+         {state:'adopted',stamp:opened.stamp})
+       assert.ok(outcome==='held'||outcome==='adopted')
++      await appointment.saved(review,opened.stamp,outcome)
+       for(const desk of [write().desk,review(),connection(manager,director,updated).desk]){
+         const view=await desk.open(dealId)
+@@ -325,5 +332,7 @@
          },
        }
 -      const inspect=()=>connection(admin,reviewer,updated,assets).desk.materials(dealId)
@@ -10,7 +48,7 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
 +      const inspect=(reader=assets)=>connection(admin,reviewer,updated,reader).desk.materials(dealId)
        const restrictions={canPrint:false,canReuse:false,canSpend:false,canOrder:false,canPublish:false,canContact:false}
        const denied={...restrictions,state:'hold'}
-@@ -317,7 +319,9 @@
+@@ -331,7 +340,9 @@
        assert.deepEqual(await connection(operator,sales,updated,assets).desk.materials(dealId),denied)
        assert.equal(fileReads,0)
 -      assert.deepEqual(await inspect(),{...restrictions,state:'available',use:'internal-review',
@@ -21,7 +59,7 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
 +      assert.equal(fileReads,1)
        replaced=true // Same metadata, different bytes in private storage.
        assert.deepEqual(await inspect(),denied)
-@@ -326,5 +330,5 @@
+@@ -340,5 +351,5 @@
        assert.deepEqual(await inspect(),denied)
        assert.equal(fileReads,2)
 -      assert.deepEqual(requestedBy,[sales.actorId,reviewer.actorId,reviewer.actorId,reviewer.actorId])
