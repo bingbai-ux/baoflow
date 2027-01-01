@@ -5,7 +5,7 @@ import type { StorageTariff } from './storage'
 import { artworkId as referenceId } from '../process/artwork'
 import { validQuantity, validTax } from '../process/offer-format'
 import {
-  amount, cartonTotals, coverage, deliveryEstimate, matchesSubtotal, quantityFor, sum, usageRate,
+  amount, cartonTotals, coverage, deliveryEstimate, matchesDisplayedUnit, quantityFor, sum, usageRate,
   type Jpy, type Period, type Rates, type StoragePlan, type Usage,
 } from './forecast'
 
@@ -32,7 +32,7 @@ const quote = (reason: string, changeDelivery = false) => ({ state: 'quote', rea
 
 function standardTier(shop: Shop, quantity: number) {
   const row = reviewTier(shop.offer, shop.scope.clientId, quantity, shop.nowMs, 'exercise')
-  if (row.state === 'review' && !matchesSubtotal(quantity,row.tier.unitJpy,row.tier.netJpy))
+  if (row.state === 'review' && !matchesDisplayedUnit(quantity,row.tier.unitJpy,row.tier.netJpy))
     return quote('数量・単価と税抜小計を確認してください')
   if (row.state === 'review' && shop.deliveryPriceRevision !== shop.offer.price?.priceRevision)
     return quote('この商品価格に適用できる納品料金を確認してください')

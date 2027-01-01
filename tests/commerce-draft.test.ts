@@ -82,7 +82,7 @@ function priced(netJpy: number, grossJpy: number, rate: number | null): Shop {
   return { ...sampleShop, invoiceTaxPercent:rate, offer:{ ...sampleShop.offer, price:{ ...priceBook, tiers:[tier] } } }
 }
 
-test('reconcile the signed decimal before offering a price or accepting a draft', async () => {
+test('compare displayed units against the approved net without deriving the total from the display', async () => {
   const shop = priced(7,8,10)
   assert.equal(selectLine(shop,100,null).state,'line')
   const summary = reviewCart(shop,[select(shop)],'transfer')
@@ -90,7 +90,7 @@ test('reconcile the signed decimal before offering a price or accepting a draft'
   const submitted = confirmCheckout(shop,[select(shop)],'transfer',summary.stamp,randomUUID())
   assert.ok(submitted.state==='review')
   const witness = {payment:'transfer' as const,fingerprint:await reviewFingerprint(summary)}
-  for (const [net,unit] of [[2533,100],[7,0.07000000000000002],[7,0.0699],[Number.MAX_SAFE_INTEGER,Number.MAX_SAFE_INTEGER/100]]) {
+  for (const [net,unit] of [[2533,100],[7,0.07000000000000002],[7,0.0699],[Number.MAX_SAFE_INTEGER,Number.MAX_SAFE_INTEGER/1000]]) {
     const base = priced(net,net,0)
     const changed = {...base,offer:{...base.offer,price:{...base.offer.price!,
       tiers:[{...base.offer.price!.tiers[0],unitJpy:unit}]}}}
@@ -118,8 +118,7 @@ test('compare exact combined goods tax through the recipient without a spurious 
 
 test('unknown tax and overflow cannot produce a total, financing or a draft even for one line', async () => {
   const sources: Shop[] = [null,-1,101,NaN,Infinity].map(invoiceTaxPercent => ({...sampleShop,invoiceTaxPercent}))
-  // A consistent pre-tax line whose tax still exceeds the safe-integer limit.
-  sources.push(priced(Number.MAX_SAFE_INTEGER-1,Number.MAX_SAFE_INTEGER-1,10))
+  sources.push(priced(Number.MAX_SAFE_INTEGER,Number.MAX_SAFE_INTEGER,10))
   for (const shop of sources) {
     const item = select(shop)
     for (const payment of ['transfer','card','split'] as const) {

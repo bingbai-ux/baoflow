@@ -7,7 +7,7 @@ import { repeatSelection } from './cart-store'
 import { assigned, draftReceiver, isRecord, requestNumber, reviewFingerprint, validSelection,
   type CheckedDraft, type DraftBlock, type DraftClient, type DraftReceipt, type DraftTransaction, type ReceiptRef } from './draft'
 import { checkoutEntry } from './entry'
-import { matchesSubtotal } from './forecast'
+import { matchesDisplayedUnit } from './forecast'
 import { validDeadline } from './period'
 import { canReorder } from './reorder-eligibility'
 
@@ -108,7 +108,7 @@ async function resolveHistory(tx:HistoryTransaction, sourceId:string, owner?:Cli
     current.price.priceRevision!==line.priceRevision || current.packing?.packingRevision!==line.packingRevision ||
     !same({...current.price,expiresAt:signed.price.expiresAt},signed.price)) return changed
   const tiers=signed.price.tiers.filter(t=>t.quantity===line.quantity)
-  if(tiers.length!==1 || !matchesSubtotal(line.quantity,tiers[0].unitJpy,tiers[0].netJpy) ||
+  if(tiers.length!==1 || !matchesDisplayedUnit(line.quantity,tiers[0].unitJpy,tiers[0].netJpy) ||
     tiers[0].netJpy!==order.invoice.subtotal_jpy ||
     tiers[0].grossJpy!==order.invoice.total_jpy) return changed
   const selected=reselect(active.shop,line,active.choices)

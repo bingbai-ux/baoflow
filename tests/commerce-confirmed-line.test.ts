@@ -82,6 +82,12 @@ test('do not infer a signed line from an equal total, duplicate, changed packing
     r=>r.quote.price_revision=id(218),
     r=>r.quote.selling_price_jpy++,
     r=>{
+      // A rounded display value is not the unrounded Phase 1 quote.
+      r.quote.selling_price_jpy=25.3
+      r.offer.snapshot.items[0].options[1].unit_jpy=25.3
+      r.agreement.snapshot.lines[0].unit_jpy=25.3
+    },
+    r=>{
       r.quote.selling_price_jpy=100
       r.offer.snapshot.items[0].options[1].unit_jpy=100
       r.agreement.snapshot.lines[0].unit_jpy=100

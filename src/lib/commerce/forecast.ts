@@ -63,15 +63,29 @@ export type Rates = Readonly<{
   direct: Jpy; inbound: Jpy; cartonMonth: Jpy; perDispatch: Jpy; perCarton: Jpy; perDelivery: Jpy; taxPercent: Jpy
 }>
 
-// The signed, untaxed selling unit times quantity is the complete line net.
-// Compare the stored decimal exactly (0.07 x 100 is 7). Never assume a
-// discount, a rounding rule for fractions of a yen, or a missing charge.
-export function matchesSubtotal(quantity:number, unit:number, net:number) {
-  if (!validQuantity(quantity) || !validQuantity(net) || !Number.isFinite(unit) || unit <= 0 || unit > net) return false
+// Keep the approved net and gross as issued. No money is calculated from
+// the displayed unit price. Use integer ratios to compare decimals exactly.
+function priceParts(quantity:number, unit:number, net:number) {
+  if (!validQuantity(quantity) || !validQuantity(net) || !Number.isFinite(unit) || unit <= 0 || unit > net) return null
   const [digits,exponent='0'] = String(unit).split('e')
   const [whole,fraction=''] = digits.split('.')
   const scale = fraction.length - Number(exponent)
-  return BigInt(whole + fraction) * BigInt(quantity) === BigInt(net) * BigInt(10) ** BigInt(scale)
+  return {units:BigInt(quantity), stated:BigInt(whole+fraction), scaled:BigInt(net)*BigInt(10)**BigInt(scale)}
+}
+
+// The Phase 1 raw quote and agreement have an exact selling unit.
+export function matchesSubtotal(quantity:number, unit:number, net:number) {
+  const values=priceParts(quantity,unit,net)
+  return !!values && values.stated*values.units===values.scaled
+}
+
+// Tier.unitJpy may be rounded for display. Compare net / quantity at the
+// stated precision, rounding a positive halfway value up, without a float.
+export function matchesDisplayedUnit(quantity:number, unit:number, net:number) {
+  const values=priceParts(quantity,unit,net)
+  if(!values)return false
+  const {stated,units,scaled}=values
+  return stated===(scaled*BigInt(2)+units)/(units*BigInt(2))
 }
 
 export function amount(n: Jpy): n is number {
