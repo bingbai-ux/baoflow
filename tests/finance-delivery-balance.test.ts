@@ -5,8 +5,8 @@ import { PurchaseStock } from '../src/lib/finance/purchase-stock'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { readCurrentOrderSupply, readDeliveryBalance, readOrderStock, readOrderStockByPurchase, readOrderSupplyByPurchase,
   readReplenishmentByPurchase } from '../src/lib/finance/delivery-balance'
-import { createSupplyReader, issuedPurchaseSupply, readCaseSupply, readPurchaseSupply, type PurchaseSupplyRecords,
-  type SupplyRecords } from '../src/lib/finance/supply-records'
+import { createSupplyReader, issuedCaseSupply, issuedPurchaseSupply, readCaseSupply, readPurchaseSupply,
+  type PurchaseSupplyRecords, type SupplyIssuer, type SupplyRecords } from '../src/lib/finance/supply-records'
 import { carton, paperCup } from './fixtures/standard-cup'
 
 const uuid=(n:number)=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0')
@@ -558,6 +558,39 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
       assert.match(await display({from:received,records:first},uuid(4)),hidden)
       assert.match(await display({from:received,forOrder:id=>id===uuid(4)?first:null},uuid(4)),hidden)
       assert.match(await display({from:received,records:second}),/実棚 100個　実消費 5個/)
+      // The same case has one declaration and an independently measured
+      // item. Only each order's permission can select the respective owner.
+      const scope={dealId:ref.dealId,salesId:actor,from:received}
+      const firstKey={...signed,orderId:uuid(4),variantId:'cup',specRevision:holding.specRevision,itemId:holding.itemId}
+      const usageOrders:string[]=[]
+      let initial=first
+      const issue:SupplyIssuer=async(name,selector)=>{
+        const other=selector.orderId===signed.orderId
+        const key=other?signed:firstKey
+        assert.deepEqual(selector,{...scope,orderId:key.orderId})
+        if(name==='usage')usageOrders.push(key.orderId)
+        const part=await (other?second:initial)[name](key)
+        return part&&{rows:[{purchase:part.purchase,records:{[name]:part.record}}],invalidated:part.invalidated}
+      }
+      const declaration=first.declaration
+      assert.ok(typeof declaration==='function')
+      let lookups=0
+      const mixed=issuedCaseSupply(scope,issue,async(owner,selected)=>{
+        lookups++
+        assert.deepEqual([owner,selected],[buyer,{product,packing}])
+        return declaration(owner,selected)
+      })
+      assert.match(await display(mixed,uuid(4)),/実棚 20個　推計消費 120個/)
+      assert.deepEqual([lookups,usageOrders],[2,[orderId,orderId]])
+      usageOrders.length=0
+      assert.match(await display(issuedCaseSupply({...scope,salesId:uuid(98)},issue,declaration)),hidden)
+      assert.match(await display(issuedCaseSupply(scope,issue)),hidden)
+      assert.match(await display(issuedCaseSupply(scope,issue,async()=>null)),hidden)
+      assert.deepEqual(usageOrders,[])
+      initial=a
+      const pos=issuedCaseSupply(scope,issue)
+      assert.match(await display(pos,uuid(4)),/実棚 20個　実消費 8個/)
+      assert.deepEqual(usageOrders.sort(),[uuid(4),uuid(4),orderId,orderId].sort())
       const same=twoOrders()
       function select(sku:string,specRevision:string){
         for(const item of [b,master.product,master.packing,count])Object.assign(item,{sku,specRevision})

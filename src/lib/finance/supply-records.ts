@@ -28,13 +28,18 @@ export interface SupplyRecords {
   warehouse:Read<Pick<Report,'count'|'links'>>
   inbound:Read<Pick<Report,'ordersVerified'|'itemLines'>&Pick<Plan,'arrivals'>>
   usage:Read<Pick<Report,'signal'>&Pick<Plan,'history'>>
-  declaration?:ReadDeclaration|null
+  // A direct declaration reader selects that source only. A case reader
+  // is available to multiple products, each with its own signed scope.
+  declaration?:ReadDeclaration|null|Readonly<{byPermission:ReadDeclaration}>
   planning:Read<Omit<Plan,'history'|'arrivals'>>
 }
 
 const reason='発注・在庫の版・利用許可と補充の記録元を確認してください'
 export function createSupplyReader(from:string,records:SupplyRecords):PurchaseReplenishmentReader{
-  const declaration=records.declaration
+  const configured=records.declaration
+  const byPermission=typeof configured==='object'&&configured!==null
+  const declaration=byPermission?configured.byPermission:configured
+  const bound=()=>records.declaration===configured&&(!byPermission||configured.byPermission===declaration)
   return {source:'record',from,async current(purchase){
     if(typeof window!=='undefined'||!isoDay(from)||purchase.from!==from)return null
     const key=structuredClone(purchase),stamp=stableSnapshot(key)
@@ -66,16 +71,21 @@ export function createSupplyReader(from:string,records:SupplyRecords):PurchaseRe
         plan.consentId===a.consentId && [plan,count,adopted].every(row=>sameHolding(a,row)) &&
         matchesStockMaster(master,offer) && matchesPurchaseMaster(key,adopted,master) &&
         !guards.some(g=>g.aborted) && Date.now()<a.untilMs,reason)
-      check(records.declaration===declaration,reason)
+      check(bound(),reason)
       let signal:Report['signal'],history:Plan['history']
-      if(declaration===undefined){
-        ({signal,history}=await read(records.usage))
+      const expected=a.record
+      if(expected.source!=='declared-estimate'){
+        check((configured===undefined||byPermission)&&a.scope==='stock-item'&&expected.scope===a.scope&&
+          (expected.source==='pos'||expected.source==='dispatch-estimate'),reason)
+        const usage=await read(records.usage)
+        check(usage.signal?.source===expected.source,reason)
+        signal=usage.signal
+        history=usage.history
       }else{
         // Only a single shared holding may use the all-sites rate. Never
         // read POS/dispatch instead of a missing or withdrawn declaration.
-        const expected=a.record
         check(declaration && a.scope==='all-sites' && a.allSitesPool===true && plan.asOf===key.asOf &&
-          expected.source==='declared-estimate' && expected.scope===a.scope &&
+          expected.scope===a.scope &&
           expected.clientId===a.clientId && expected.sku===a.sku && expected.specRevision===a.specRevision &&
           expected.packingRevision===a.packingRevision && expected.unit===a.unit &&
           expected.consentId===a.consentId && expected.consentRevision===a.consentRevision &&
@@ -91,10 +101,10 @@ export function createSupplyReader(from:string,records:SupplyRecords):PurchaseRe
         history=[]
       }
       const invalidated=AbortSignal.any(guards)
-      check(records.declaration===declaration && !invalidated.aborted && signal && Array.isArray(history) && Date.now()<a.untilMs &&
+      check(bound() && !invalidated.aborted && signal && Array.isArray(history) && Date.now()<a.untilMs &&
         stableSnapshot(purchase)===stamp,reason)
       return {source:'record',purchase:key,invalidated,stopped,buyer,authority:a,adopted,master,offer,
-        ...(declaration?{declaration:true as const}:{}),count,links,ordersVerified,itemLines,signal,plan:{...plan,history,arrivals}}
+        ...(signal.source==='declared-estimate'?{declaration:true as const}:{}),count,links,ordersVerified,itemLines,signal,plan:{...plan,history,arrivals}}
     }catch{return null}
   }}
 }
@@ -149,6 +159,18 @@ export function issuedPurchaseSupply({salesId,dealId,orderId,from}:Assignment,is
     ...(declaration!==undefined?{declaration}:{}),
   }
   return {from,records}
+}
+
+// The case service resolves the PO list and authenticates its assignee.
+// Do not infer an order's source from another order or a missing statement.
+export function issuedCaseSupply({salesId,dealId,from}:Omit<Assignment,'orderId'>,issue:SupplyIssuer,
+  declaration?:ReadDeclaration|null){
+  const choice=declaration&&Object.freeze({byPermission:declaration})
+  return {from,forOrder(orderId:string):PurchaseSupplyRecords|null{
+    if(typeof window!=='undefined'||!isoDay(from)||![salesId,dealId,orderId].every(id)||typeof issue!=='function')return null
+    const {records}=issuedPurchaseSupply({salesId,dealId,orderId,from},issue)
+    return choice?{...records,declaration:choice}:records
+  }}
 }
 
 // Start at the assigned PO, not a caller-selected item. The forward read
