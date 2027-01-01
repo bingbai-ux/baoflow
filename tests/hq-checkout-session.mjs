@@ -393,7 +393,14 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     const basis=reference=>/** @type {const} */({kind:'approved',reference:'exercise-initial-'+reference})
     const tier=priceBook.tiers.find(entry=>entry.quantity===100)
     assertInitial(tier?.grossJpy===2787&&tier.unit===product.unit&&tier.quantity>=minimumUnits,'synthetic initial tier')
+    // The selling lines are a separate synthetic publication. No supplier
+    // cost, invitation or contact from the sales view goes to checkout.
     const {quote}=cup
+    const selling=({id,deal_id,factory_id,spec_revision,price_revision,quantity,quantity_unit,moq,
+      selling_price_jpy,total_billing_jpy,total_billing_tax_jpy})=>({id,deal_id,factory_id,spec_revision,
+      price_revision,quantity,quantity_unit,moq,selling_price_jpy,total_billing_jpy,total_billing_tax_jpy})
+    const customerQuote=Object.freeze(selling(quote)),priceStop=new AbortController()
+    let priceReads=0
     requireFact(quote.deal_id===dealId&&quote.id===quoteId&&quote.price_revision===priceRevision&&
       quote.factory_id===factoryId&&quote.spec_revision===specRevision&&quote.moq===minimumUnits&&
       quote.quantity===tier.quantity&&quote.quantity_unit===tier.unit&&quote.selling_price_jpy===tier.unitJpy&&
@@ -569,6 +576,12 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
           return current.read(sql,owner,id)
         },
         adoption:adoption.read,pricing:pricing.read,rights:rights.read,
+        async quotation(sql,owner,id){
+          bound(sql,owner,id)
+          priceReads++
+          return {complete:true,clientId:cup.deal.client_id,rows:[structuredClone(customerQuote)],
+            invalidated:priceStop.signal}
+        },
         factory:(sql,owner,id)=>supply.factoryAnswer.read(sql,owner,id),
         delivery:(sql,owner,id)=>supply.shipping.read(sql,owner,id),
       }
@@ -649,7 +662,9 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     requireFact(reviewed.state==='approved'&&reviewed.canAccept,'verified print and purchase targets')
     const terms=await initial.prepare(picks,'transfer')
     assertInitial(terms.state==='prepared'&&terms.canAccept&&terms.totalJpy===2787,'one initial quantity')
+    const beforeSave=priceReads
     const saved=await initial.accept(terms.fingerprint)
+    requireFact(priceReads>=beforeSave+2,'published selling tier read before and after saving')
     assertInitial(saved.state==='review'&&same(confirmed,['save'])&&same(await countStored(),
       {count:1,quantity:100,request:saved.requestId,status:'accepted'}),'unique committed initial pair')
     requireFact((await withIssuer(foreign).receipt()).state==='lookup','foreign initial receipt withheld')
@@ -670,11 +685,14 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
       const changed=bind(fresh,true,{factoryAnswer,shipping:newShipping})
       requireFact((await changed.cancel(saved.requestId)).state==='lookup'&&same(await changed.receipt(),saved)&&
         same(confirmed,['save']),'revised shipping cannot cancel the original receipt')
+      const beforeCancel=priceReads
       const cancelled=await reopened.cancel(saved.requestId)
+      requireFact(priceReads>=beforeCancel+2,'published selling tier read before and after cancellation')
       requireFact(same(confirmed,['save','cancel'])&&same(cancelled,{state:'cancelled',requestId:saved.requestId})&&
         same(await reopened.receipt(),cancelled)&&same(await withIssuer(fresh).receipt(),cancelled)&&
         (await withIssuer(fresh).inspect()).state==='blocked','initial cancellation retained without reissue')
     }finally{requireFact(!(await fresh.auth.signOut({scope:'local'})).error,'close initial receipt session')}
+    priceStop.abort()
     requireFact((await port.inspect()).state==='approved','new inspection before withdrawal')
     const retained=await countStored()
     requireFact(same(retained,{count:1,quantity:100,request:saved.requestId,status:'cancelled'}),
@@ -734,7 +752,7 @@ export async function verifyCustomerIssuer(ctx,buyer,session,first,after,origina
     prior.agreementId===first.a.id,'assigned three inspections')
   await checkInitialPurchase(session,foreign,buyer,assignment.dealId,loginAgain,{assignment,terms})
   requireFact(same(prior,await recorded())&&same(first,await originals(ctx)),'synthetic initial confirmation left reorder and original intact')
-  console.log('PASS HQ first checkout / signed-in quote. Synthetic proof and purchase grant, 100 units 2787 JPY. One isolated #9 confirmation, fresh login and cancellation. Original status after proof withdrawal. Other buyer, changed edition and withdrawn permission held. Upload, pending and 101 quote only. No reorder receipt.')
+  console.log('PASS HQ first checkout / signed-in quote. Separate selling lines verified for save and cancellation. Synthetic proof and purchase grant, 100 units 2787 JPY. One isolated #9 confirmation, fresh login and cancellation. Original status after proof withdrawal. Other buyer, changed edition and withdrawn permission held. Upload, pending and 101 quote only. No reorder receipt.')
   const recovery=ctx.purchaseRecovery===true
   const service=await serve(path,assignment,buyer,first,terms,prior,recovery)
   after(()=>service.close())
