@@ -1,4 +1,4 @@
-// Called only after verifyOrderStock has checked the isolated project and
+// Called only after hq-order-stock has checked the isolated project and
 // all four logins. The PO, inspections, receipts, movements and reservations
 // are read again by #19 with the caller's ordinary authenticated client.
 import {isDeepStrictEqual as same} from 'node:util'
@@ -9,28 +9,25 @@ function check(ok,stage){
   if(!ok)throw Error('HQ purchase supply: '+stage)
 }
 
-export function verifyPurchaseSupply({staff,colleague,foreign,ref,orderId,order,other,
-  salesId,buyerId,from,through,cutoff,readAtClose}){
+function exerciseSources({ref,orderId,order,salesId,buyerId,from,through,cutoff,capacity}){
   const {dealId,clientId}=ref
-  check(other && other!==clientId && orderId!==dealId && order.quantity===100 && order.quantity_unit==='個' &&
+  check(orderId!==dealId && order.quantity===100 && order.quantity_unit==='個' &&
     order.variant_id && order.spec_revision && order.agreement_revision && order.specification?.template==='cup' &&
-    order.specification.fields.capacity===350 && order.specification.fields.packing==='20個箱入り' &&
+    order.specification.fields.capacity===capacity && order.specification.fields.packing==='20個箱入り' &&
     order.pcs_per_carton===20 && order.gross_weight_kg===10 &&
     [order.carton_width_cm,order.carton_height_cm,order.carton_depth_cm].every(cm=>cm===30),'frozen split cup order')
-  /** @type {typeof import('../src/lib/finance/supply-records.ts').readPurchaseSupply} */
-  const supply=readAtClose(cutoff)
   // Synthetic independent catalog adoption for the 20-unit exercise only.
   // No approval, grant, linkage, count, POS or plan is written to the DB.
   const specRevision=order.spec_revision,packingRevision='exercise-20'
-  const product={...paperCup,specRevision,specification:order.specification,
-    basis:{kind:/** @type {const} */('approved'),reference:'exercise-cup'}}
+  const product={...paperCup,sku:'DEMO-CUP-'+capacity,name:'紙カップ '+capacity+'ml',specRevision,
+    catalogId:'exercise-catalog-'+capacity,specification:order.specification,
+    basis:{kind:/** @type {const} */('approved'),reference:'exercise-cup-'+capacity}}
   const packing={sku:product.sku,specRevision,packingRevision,unit:product.unit,unitsPerCarton:20,
     outerMm:{length:300,width:300,height:300},grossGrams:10000,
-    basis:{kind:/** @type {const} */('approved'),reference:'exercise-carton'}}
+    basis:{kind:/** @type {const} */('approved'),reference:'exercise-carton-'+capacity}}
   const variantId=order.variant_id,agreementRevision=order.agreement_revision
-  return async (version,link)=>{
-    const pending='shipmentId' in link
-    const counted=pending?20:30,used=pending?0:8
+  return (version,link,counted,used,revision=1)=>{
+    const pending=link && 'shipmentId' in link
     check(version.client===clientId && version.deal===dealId && version.unit===product.unit &&
       version.quantity===counted,'expected client and inventory stage')
     // Freeze the independent lookup key before #19 starts its two reads.
@@ -40,9 +37,9 @@ export function verifyPurchaseSupply({staff,colleague,foreign,ref,orderId,order,
       sku:product.sku,specRevision,packingRevision,unit:product.unit}
     const invalidated=new AbortController().signal
     const source=record=>async()=>({purchase,invalidated,record})
-    const consentId='exercise-grant',evidenceId='exercise-use',pos='exercise-pos'
+    const consentId='exercise-grant-'+capacity,evidenceId='exercise-use-'+capacity,pos='exercise-pos-'+capacity
     const signal=/** @type {const} */({...holding,from,through,source:'pos',scope:'stock-item',quantity:used,
-      consentId,consentRevision:1,revision:1,evidenceId,ids:[pos],recordedAt:cutoff+'T00:01:00Z'})
+      consentId,consentRevision:1,revision,evidenceId,ids:[pos],recordedAt:cutoff+'T00:01:00Z'})
     const usage=source({signal,history:[{...holding,from,through,source:'pos',quantity:used,consentId,evidenceId:pos}]})
     let reads=0
     /** @type {import('../src/lib/finance/supply-records.ts').PurchaseSupplyRecords} */
@@ -54,21 +51,36 @@ export function verifyPurchaseSupply({staff,colleague,foreign,ref,orderId,order,
       catalog:source({master:{product,packing},offer:{product,packing,price:null},
         adopted:{...holding,orderId,variantId,productReference:product.basis.reference,
           packingReference:packing.basis.reference}}),
-      warehouse:source({count:{...holding,verified:true,evidenceId:'exercise-count',quantity:counted,
-        asOf:cutoff,updatedAt:version.updatedAt},links:pending?[]:[link]}),
+      warehouse:source({count:{...holding,verified:true,evidenceId:'exercise-count-'+capacity,quantity:counted,
+        asOf:cutoff,updatedAt:version.updatedAt},links:link && !pending?[link]:[]}),
       // Only confidence is supplied here. The arrival date, quantity and
       // posting status must come from the selected PO's own shipment.
       receiving:source({ordersVerified:true,
         confirmations:pending?[{...holding,...link,orderId,confidence:'tentative'}]:[]}),
-      planning:source({...holding,asOf:cutoff,consentActive:true,consentId,revision:1,safetyUnits:4,
+      planning:source({...holding,asOf:cutoff,consentActive:true,consentId,revision,safetyUnits:4,
         minimumUnits:100,multiple:20,warningDays:7,coverDays:2,
         leadDays:{approval:0,artwork:0,production:3,inspection:0,freight:4,customs:1,local:1,buffer:0}}),
       usage:async()=>{reads++;return usage()},
     }
+    return {records,source,purchase,reads:()=>reads}
+  }
+}
+
+export function verifyPurchaseSupply({staff,colleague,foreign,ref,orderId,order,other,
+  salesId,buyerId,from,through,cutoff,readAtClose}){
+  const {dealId,clientId}=ref
+  check(other && other!==clientId,'separate customer')
+  /** @type {typeof import('../src/lib/finance/supply-records.ts').readPurchaseSupply} */
+  const supply=readAtClose(cutoff)
+  const open=exerciseSources({ref,orderId,order,salesId,buyerId,from,through,cutoff,capacity:350})
+  return async (version,link)=>{
+    const pending='shipmentId' in link
+    const counted=pending?20:30,used=pending?0:8
+    const {records,source,purchase,reads}=open(version,link,counted,used)
     const result=await supply(staff,dealId,orderId,from,records)
     check(result.state==='read','assigned salesperson and original purchase')
     const p=result.replenishment
-    check(p && reads===2 && result.ordered===100 && result.direct.accepted===60 && result.direct.resolvedDefects===1 &&
+    check(p && reads()===2 && result.ordered===100 && result.direct.accepted===60 && result.direct.resolvedDefects===1 &&
       result.stock.counted===null && result.stock.consumed===null && result.stock.received===(pending?20:40) &&
       p.asOf===cutoff && p.onHand===counted && p.counted===counted && p.available===counted && p.reserved===0 &&
       p.dispatch.outbound===(pending?0:10) && p.usage.source==='pos' && p.usage.consumed===used && p.usage.estimated===null &&
@@ -88,6 +100,54 @@ export function verifyPurchaseSupply({staff,colleague,foreign,ref,orderId,order,
         return count && {...count,purchase:{...purchase,clientId:other}}
       }}))
     }
-    check(reads===2,'no POS read on mismatched assignment, PO, company or consignment')
+    check(reads()===2,'no POS read on mismatched assignment, PO, company or consignment')
+  }
+}
+
+// Only the grants, catalog adoption, confidence, count and POS are exercise
+// records. #19 must supply the matched agreement, order, receipts and stock.
+export function verifyPairSupply({staff,colleague,client,foreign,ref,salesId,buyerId,from,through,cutoff,
+  orders,readCaseAtClose}){
+  /** @type {typeof import('../src/lib/finance/supply-records.ts').readCaseSupply} */
+  const supply=readCaseAtClose(cutoff)
+  check(typeof supply==='function','expected the case supply reader')
+  const [first,second]=orders
+  const [a,b]=orders.map(({id:orderId,snapshot:order},i)=>
+    exerciseSources({ref,orderId,order,salesId,buyerId,from,through,cutoff,capacity:i?400:350}))
+  const held=result=>check(same(result,{state:'held'}),'missing, stale or crossed evidence must remain unknown')
+  return async (versions,arrival)=>{
+    const counted=arrival?80:100
+    const one=a(versions[0],arrival,counted,8)
+    const two=b(versions[1],null,100,5)
+    const read=(db,other=two.records,primary=one.records)=>supply(db,ref.dealId,from,
+      id=>id===first.id?primary:id===second.id?other:null)
+    for(const db of [colleague,client,foreign])held(await read(db))
+    check(!one.reads()&&!two.reads(),'no POS reads outside assigned sales')
+    const view=await read(staff)
+    check(view.state==='read' && view.orders.length===2 && one.reads()===2 && two.reads()===2,
+      'two observed purchases per common approval')
+    const find=(result,id)=>result.orders.find(o=>o.orderId===id)
+    for(const [order,units,used] of [[first,counted,8],[second,100,5]]){
+      const row=find(view,order.id),p=row?.replenishment
+      check(row?.ordered===100 && row.unit==='個' && row.direct.planned===0 && row.direct.receivedCount===0 &&
+        row.stock.received===units && row.stock.onHand===units && row.stock.counted===null && row.stock.consumed===null &&
+        p?.onHand===units && p.counted===units && !p.reserved && p.available===units && p.dispatch.outbound===0 &&
+        p.usage.source==='pos' && p.usage.consumed===used && p.usage.estimated===null &&
+        p.canOrder===false && p.canSend===false && p.action==='review','separate register, count and usage by PO')
+      const expected=order===first && arrival?[{quantity:20,eta:cutoff,confidence:'tentative'}]:[]
+      check(same(p.arrivals,expected),'posted receipt cannot remain a forecast arrival')
+    }
+    if(arrival)return
+    held(await read(staff,null))
+    held(await read(staff,one.records,two.records))
+    held(await read(staff,{...two.records,warehouse:one.records.warehouse}))
+    const current=b(versions[1],null,100,7,2)
+    held(await read(staff,{...current.records,usage:two.records.usage}))
+    const corrected=await read(staff,current.records)
+    check(corrected.state==='read' && same(find(view,first.id),find(corrected,first.id)) &&
+      same(find(view,second.id).stock,find(corrected,second.id).stock) &&
+      find(corrected,second.id).replenishment?.usage.consumed===7 &&
+      find(corrected,second.id).replenishment.revision===2,'only second POS corrected, same warehouse originals')
+    check(same(await read(staff,current.records),corrected),'re-reading the same correction is stable')
   }
 }

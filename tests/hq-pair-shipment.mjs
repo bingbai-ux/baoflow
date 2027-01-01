@@ -56,7 +56,7 @@ async function carriers(admin,url,uuid,date){
   return {operators,legs}
 }
 
-export async function deliverPair({admin,staff,client,factory,page,company,dealId,orders,media,uuid,date,afterFirst}){
+export async function deliverPair({admin,staff,client,factory,page,company,dealId,orders,media,uuid,date,afterFirst,warehouse=false}){
   const {url,mailpit}=isolated()
   check(page.url()==='about:blank' || new URL(page.url()).origin===app,'local test browser')
   check(id(company) && id(dealId) && orders?.length===2 && typeof afterFirst==='function' &&
@@ -100,7 +100,8 @@ export async function deliverPair({admin,staff,client,factory,page,company,dealI
   }
 
   await role('staff')
-  const {operators,legs}=await carriers(admin,url,uuid,date)
+  check(typeof warehouse==='boolean','explicit allocation route')
+  const {operators,legs}=warehouse?{operators:{},legs:{}}:await carriers(admin,url,uuid,date)
   const plans=[]
   for(const {orderId,specRevision} of orders){
     const command=(db,op,input,key=uuid())=>read(db.rpc('fulfillment_command_v1',{
@@ -128,6 +129,12 @@ export async function deliverPair({admin,staff,client,factory,page,company,dealI
     const {submission_id}=await qc(factory,'submit_qc',{asset_ids:[overall,packing,movie],
       quantity:100,completed_on:info.today,note:'Synthetic cups',completion_confirmed:true})
     await qc(staff,'review_qc',{submission_id,decision:'approved',note:'Synthetic QC approved',evidence_checked:true})
+    if(warehouse){
+      const quality=await read(staff.rpc('factory_qc_context',{p_order_id:orderId}),'warehouse QC')
+      check(quality.approved_quantity===100 && quality.reserved_quantity===0 && quality.ship_ready===true,
+        'whole approved order is available for inbound')
+      continue
+    }
     const label_id=await upload('packing_photo',Buffer.from(proof.images[2],'base64'))
     const lot_id=uuid(),food_id=uuid()
     await command(staff,'lot',{submission_id,lot_code:'SYNTH-'+uuid(),quantity:100,expected_allocated:0},lot_id)
@@ -148,6 +155,7 @@ export async function deliverPair({admin,staff,client,factory,page,company,dealI
     plans.push({orderId,plan,command})
   }
 
+  if(warehouse)return {planIds:[],documents:[]}
   const planIds=plans.map(({plan})=>plan.id)
   const rows=await read(staff.from('shipment_plans').select('id,created_at').eq('deal_id',dealId)
     .order('created_at',{ascending:false}),'shipment times')

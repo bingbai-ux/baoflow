@@ -4,7 +4,7 @@ import {execFileSync,spawnSync} from 'node:child_process'
 import {existsSync,readFileSync,realpathSync,unlinkSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {basename,dirname,join} from 'node:path'
-import {transformSync} from 'esbuild'
+import {buildSync,transformSync} from 'esbuild'
 
 const root=realpathSync(process.cwd())
 const base='tests/local/phase1-paper-cup.spec.ts',flow='tests/local/phase1-fulfillment-flow.ts'
@@ -13,6 +13,9 @@ const multi='tests/local/phase1-multi.spec.ts'
 const film=process.argv.length===3 && process.argv[2]==='--film'
 const accounts=process.argv.length===3 && process.argv[2]==='--accounts'
 const business=accounts||process.argv.length===3 && process.argv[2]==='--business'
+const supply=process.argv.length===3 && process.argv[2]==='--supply'
+const clock='tests/local/hq-pair-close.mjs'
+const integrated=business||supply
 const screens=[
   ['src/components/portal/client-portal.tsx','32b0be1ab26a49c6c8f6e8fc23dc894484afe1f8'],
   ['src/app/(main)/deals/[id]/page.tsx','239211d86c88036ef43351a4efc5034706a2d895'],
@@ -20,20 +23,23 @@ const screens=[
   ['src/app/(main)/deals/[id]/settlement/page.tsx','057c5bef236fa6dd9b0dcc9ecc0e3a108e274988'],
 ]
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim()
-if((process.argv.length!==2 && !film && !business) || process.env.BAO_TEST_STACK!=='isolated' ||
+if((process.argv.length!==2 && !film && !integrated) || process.env.BAO_TEST_STACK!=='isolated' ||
   dirname(root)!==realpathSync(tmpdir()) || !basename(root).startsWith('bao-hq-review-') ||
   realpathSync('tests/local')!==join(root,'tests/local') || git('rev-parse','--show-toplevel')!==root ||
   git('log','-1','--format=%s')!=='Ephemeral offline BAO review only' || git('diff','--name-only','HEAD') ||
   git('diff','--name-only','HEAD^','HEAD','--','tests/local','tests/e2e','scripts/measure-phase1-browser.mjs',
-    'src/components/process/invoice-panel.tsx',...(business?[]:['src/components/portal/client-portal.tsx'])) ||
+    'src/components/process/invoice-panel.tsx',...(integrated?[]:['src/components/portal/client-portal.tsx'])) ||
   (film && git('hash-object',multi)!=='6c0b2a8448c10d36c463fc9409474eea381556cb') ||
   git('hash-object',base)!=='ddffc34debbd5aac314987a2c67bbdb4d92dfd2b' ||
   git('hash-object',flow)!=='5268fb4d5a8a478cba828f70a8860e075037c0b4' ||
-  (business?screens.some(([path,hash])=>git('hash-object',path)!==hash):
+  (integrated?screens.some(([path,hash])=>git('hash-object',path)!==hash):
     git('hash-object','src/components/portal/client-portal.tsx')!=='a59593781ace199103e81bb82f8c62c70d2517be') ||
-  [file,'.next',...(business?['finance.png','quality.png','purchases.png','account.png','shipment.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
+  [file,'.next',...(supply?[clock]:[]),...(business?['finance.png','quality.png','purchases.png','account.png','shipment.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
   throw Error('Expected the pinned isolated integration workspace')
 for(const path of [...(film?[multi,'src/lib/product/film-order.ts']:[]),
+  ...(supply?['tests/hq-order-stock.mjs','tests/hq-supply.mjs','src/lib/finance/supply-records.ts',
+    'src/lib/finance/stock-source.ts','src/lib/finance/delivery-balance.ts','src/lib/finance/replenishment.ts',
+    'src/lib/finance/storage-bill.ts']:[]),
   ...(business?['tests/hq-journal.mjs','src/lib/finance/case-accounting.ts','src/lib/finance/closing-records.ts',
     'src/lib/finance/purchase-settlement.ts','src/lib/finance/delivery-balance.ts']:[]),
   'src/lib/commerce/delivered-source.ts','src/lib/product/packing-check.ts',
@@ -387,9 +393,45 @@ ${factory}
 `
 }
 
-const content=film?filmExample():accounts?original.slice(0,original.indexOf("test('合成紙カップ2規格"))+adminCase():
+// The normal two deliveries consume both orders in full. Branch at QC in
+// a separate case so no approved unit is also allocated to direct delivery.
+function supplyExample(){
+  const parts=example.split("  const {readCaseShipment}=")
+  const pair='const {orders,subtotalJpy,taxJpy,totalJpy}=await preparePair('
+  if(parts.length!==2||parts[0].split(pair).length!==2)throw Error('Expected two unallocated purchases')
+  return parts[0].replace(pair,'const {agreementId,orders,subtotalJpy,taxJpy,totalJpy}=await preparePair(')
+    .replace('合成紙カップ2規格の個別校正と両便検収','合成紙カップ2規格の個別校正と発注別入庫照会')+`
+  const {verifyPairStock}=await import('../hq-order-stock.mjs')
+  const {readCaseAtClose}=await import('./hq-pair-close.mjs')
+  const colleague=await actor('colleague','sales')
+  await deliverPair({admin,staff,client,factory,page,company,dealId,orders,media,uuid,date,warehouse:true,
+    afterFirst:async()=>{throw Error('Unexpected direct delivery')}})
+  await verifyPairStock({staff,colleague,client,foreign,company,dealId,agreementId,orders,today:date(),uuid,readCaseAtClose})
+  verifyRender()
+})
+`
+}
+
+const content=film?filmExample():supply?supplyExample():accounts?original.slice(0,original.indexOf("test('合成紙カップ2規格"))+adminCase():
   business?example+'\n'+adminCase():example
 const generated=[[file,content]]
+if(supply){
+  // As in hq-stock-split, only the isolated calculation advances to the
+  // next close. The auth client, records and browser keep their own clocks.
+  const built=buildSync({entryPoints:['src/lib/finance/supply-records.ts'],platform:'node',bundle:true,
+    write:false,format:'iife',globalName:'financeReader',define:{Date:'ClosingDate'}})
+  generated.push([clock,`
+export function readCaseAtClose(asOf){
+  const fixed=Date.parse(asOf+'T01:00:00Z')
+  class ClosingDate extends Date {
+    constructor(value=fixed){super(value)}
+    static now(){return fixed}
+  }
+  ${built.outputFiles[0].text}
+  return financeReader.readCaseSupply
+}
+`])
+}
 for(const [path,content] of generated)transformSync(content,{sourcefile:path,loader:'ts',logLevel:'silent'})
 const created=[]
 try{
