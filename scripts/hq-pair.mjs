@@ -44,6 +44,7 @@ if((process.argv.length!==2 && !film && !integrated) || process.env.BAO_TEST_STA
 for(const path of [...(film?[multi,'src/lib/product/film-order.ts','src/lib/product/catalog-adoption.ts',
   'tests/hq-catalog.mjs','tests/fixtures/product-adoption.ts']:[]),
   ...(business&&!accounts?['src/lib/product/shipment.ts']:[]),
+  ...(process.argv[2]==='--business'?['tests/hq-pair-contact.mjs','src/lib/growth/communication.ts']:[]),
   ...(operationsScreen?['tests/hq-operations-screen.mjs','tests/hq-operations-source.mjs']:[]),
   ...(referral?['tests/hq-case-referral.mjs']:[]),
   ...(supply?['tests/hq-order-stock.mjs','tests/hq-supply.mjs','src/lib/finance/supply-records.ts',
@@ -144,6 +145,10 @@ const example=media+'\n'+original+'\n'+`
     }
   }
   const {orders,subtotalJpy,taxJpy,totalJpy}=await preparePair({staff,client,external,supplier,company,dealId,cup,issuer,date,uuid})
+  if(${process.argv[2]==='--business'}){
+    const {verifyPairContact}=await import('../hq-pair-contact.mjs')
+    await verifyPairContact({staff,dealId,company,leadId,contactId,supplier,orders})
+  }
   expect([orders.length,subtotalJpy,taxJpy,totalJpy]).toEqual([2,5066,507,5573])
   console.log('PASS HQ pair agreement / two signed lines, two orders, one settlement, total tax rounded once.')
   const held={state:'held'}

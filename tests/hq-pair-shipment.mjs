@@ -20,7 +20,7 @@ async function read(request,stage){
   check(!error && data!=null,stage)
   return data
 }
-function isolated(){
+export function isolated(){
   const env=process.env,{url,mailpit}=checkedTarget(env)
   check(env.BAO_TEST_STACK==='isolated' && env.BAO_TEST_BUILT==='1' && env.BAO_TEST_REVIEW==='fixture' &&
     /^bao-check-[a-f0-9]{12}$/.test(env.BAO_TEST_PROJECT) && env.NEXT_PUBLIC_APP_URL===app &&
