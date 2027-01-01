@@ -80,17 +80,21 @@ type Sides=Readonly<{debitJpy:number;creditJpy:number}>
 // The trial publisher keeps its own reference to the approved inventory
 // (including the warehouse report) and corrected books. A company invoice
 // is a control total, never a bank movement or an allocation to this case.
-type WarehouseClose=Pick<Assignment,'companyId'|'officeId'|'fundingId'> &
+type CasePeriod=Pick<Assignment,'companyId'|'officeId'|'fundingId'> &
   Pick<CashOriginals,'indexDigest'|'postingDigest'> & Readonly<{
-    scope:'case';from:string;through:string;closedThrough:string;companyInvoiceJpy:number
+    scope:'case';from:string;through:string;closedThrough:string
   }>
+type WarehouseClose=CasePeriod & Readonly<{companyInvoiceJpy:number}>
+// Only the trial publisher can attest that the sealed future rows cover
+// all outstanding case balances through the stated horizon.
+type OutlookClose=CasePeriod & Readonly<{complete:true;count:number;until:string}>
 // Independently published, complete case-to-date trial balance after
 // corrections. Never generate it from CashReader's responses, a receipt or
 // a cached page. A revision covers both the bank proofs and these totals.
 export type CashClose=Readonly<{
   originals:CashOriginals;through:string;closedThrough:string;validUntil:string;invalidated:AbortSignal
   totals:Readonly<{complete:true;currency:'JPY';bank:Sides;receivables:Sides;payables:Sides;revenue:Sides;expenses:Sides
-    warehouseClose?:WarehouseClose|null}>
+    warehouseClose?:WarehouseClose|null;outlook?:OutlookClose|null}>
 }>
 export interface CashFreshness {
   // Separate owners retain the approvals and the period in force at each
@@ -115,12 +119,13 @@ type Movement=Pick<CashPosting,'requestId'|'statementId'|'providerId'|'version'|
   day:string;changeJpy:number;originalId:string;carryingJpy:number;settledJpy:number;feeJpy:number
   versions:{revision:number;externalId:string}[]
 }
-function dated(movements:readonly Movement[]){
+type DatedChange=Pick<Movement,'day'|'sequence'|'changeJpy'>
+function dated<T extends DatedChange>(movements:readonly T[]){
   return [...movements].sort((a,b)=>a.day.localeCompare(b.day)||(a.sequence??0)-(b.sequence??0))
 }
-function timing(movements:readonly Movement[]){
+function timing(movements:readonly DatedChange[],opening=0){
   const events=dated(movements)
-  let balance=0,maximumTiedJpy=0,negativeDays=0
+  let balance=opening,maximumTiedJpy=0,negativeDays=0
   for(const [n,event] of events.entries()){
     const prev=events[n-1]
     if(prev?.day===event.day && (!prev.sequence || !event.sequence || event.sequence===prev.sequence))return null
@@ -323,10 +328,50 @@ async function currentClose(actor:StaffScope,c:CaseCheck,source:CashFreshness){
   return {snapshot,now,active}
 }
 
+type Close=Omit<CashClose,'invalidated'>
+function coversPeriod(data:CashCase,close:Close,period:CasePeriod){
+  const {companyId,officeId,fundingId}=data.assignment
+  const inPeriod=(day?:string|null)=>!!day&&isoDay(day)&&day>=period.from&&day<=period.through
+  return period.scope==='case'&&period.companyId===companyId&&period.officeId===officeId&&
+    period.fundingId===fundingId&&period.indexDigest===close.originals.indexDigest&&
+    period.postingDigest===close.originals.postingDigest&&period.closedThrough===close.closedThrough&&
+    period.through===data.asOf&&isoDay(period.from)&&
+    (!data.warehouse||inPeriod(data.warehouse.book?.source.postedOn))&&
+    data.postings?.every(p=>inPeriod(p.day)&&inPeriod(p.book?.source.postedOn))
+}
+
+// Split only after both originals have authenticated the entire inventory.
+// A plan can never replace a required bank line, its journal or a correction.
+function splitSchedule(data:CashCase,close:Close){
+  const control=close.totals.outlook
+  if(!control)return {posted:data,schedule:null}
+  const reason='予定の期間・全件数と同じ帳簿の残高を確認してください'
+  const {postings,assignment,asOf}=data
+  check(postings&&control.complete===true&&amount(control.count,1)&&isoDay(control.until)&&control.until>asOf&&
+    (!close.totals.warehouseClose||close.totals.warehouseClose.from===control.from),reason)
+  const posted={...data,postings:postings.filter(p=>p.state==='confirmed')}
+  const planned=postings.filter(p=>p.state==='planned')
+  check(planned.length===control.count&&posted.postings.length+planned.length===postings.length&&
+    coversPeriod(posted,close,control)&&new Set(postings.map(p=>p.requestId)).size===postings.length&&
+    new Set(postings.map(p=>p.statementId)).size===postings.length,reason)
+  const providers=new Set(posted.postings.map(p=>p.providerId))
+  const schedule=planned.map(p=>{
+    requireAgreement(data.order,p,'record')
+    const {day,changeJpy,sequence}=p
+    check(p.companyId===assignment.companyId&&p.fundingId===assignment.fundingId&&p.currency==='JPY'&&
+      [p.requestId,p.statementId,p.providerId].every(id)&&!providers.has(p.providerId)&&amount(p.version,1)&&
+      p.book===null&&day&&isoDay(day)&&day>asOf&&day<=control.until&&
+      changeJpy&&Number.isSafeInteger(changeJpy)&&(sequence===undefined||amount(sequence,1)),reason)
+    providers.add(p.providerId)
+    return {day,changeJpy,sequence}
+  })
+  return {posted,schedule}
+}
+
 // Only private #9 bindings and the independently sealed originals select
 // the invoice and purchase. Never split one payment among several orders.
 async function currentJournals(c:CaseCheck,data:CashCase,records:ClosingRecords,close:Omit<CashClose,'invalidated'>){
-  const {closedThrough,originals,totals:{warehouseClose:trial}}=close
+  const {closedThrough,totals:{warehouseClose:trial}}=close
   const read=createJournalApprovals(records)
   const reason='案件の入出金・仕訳承認・締め日と訂正原票を確認してください'
   const {postings,suppliers,collections,assignment}=data
@@ -374,13 +419,7 @@ async function currentJournals(c:CaseCheck,data:CashCase,records:ClosingRecords,
     check(c.role==='admin' && data.warehouse && source && purchase && trial,reason)
     // The service month can precede the invoice. Use the effective posting
     // dates of the corrections and the bank's own transaction dates here.
-    const inPeriod=(day?:string|null)=>!!day && isoDay(day) && day>=trial.from && day<=trial.through
-    check(trial.scope==='case' && trial.companyId===assignment.companyId && trial.officeId===assignment.officeId &&
-      trial.fundingId===assignment.fundingId && trial.indexDigest===originals.indexDigest &&
-      trial.postingDigest===originals.postingDigest && trial.closedThrough===closedThrough &&
-      trial.through===c.asOf && isoDay(trial.from) && inPeriod(data.warehouse.book?.source.postedOn) &&
-      postings.every(p=>inPeriod(p.day) && inPeriod(p.book?.source.postedOn)) &&
-      trial.companyInvoiceJpy===data.warehouse.bill.total,reason)
+    check(coversPeriod(data,close,trial)&&trial.companyInvoiceJpy===data.warehouse.bill.total,reason)
     const line=c.storageLine(purchase.orderId)
     check(line.specRevision===data.warehouse.statement.specRevision && purchase.unit===data.warehouse.statement.unit,reason)
     const proof=await readStorageClosing({role:c.role,actorId:c.actorId},
@@ -398,7 +437,8 @@ async function currentJournals(c:CaseCheck,data:CashCase,records:ClosingRecords,
 
 // Keep invoice balances, accounting profit and cash movements distinct.
 // The external ledger supplies the account classification and any taxes.
-function caseAmounts({totals,through,closedThrough}:Omit<CashClose,'invalidated'>,actual:readonly Movement[]){
+function caseAmounts({totals,through,closedThrough}:Close,actual:readonly Movement[],
+  schedule:readonly DatedChange[]|null,orders:number){
   const net=({debitJpy,creditJpy}:Sides,credit=false)=>{
     check(amount(debitJpy) && amount(creditJpy),'帳簿の借方と貸方を確認してください')
     return credit?creditJpy-debitJpy:debitJpy-creditJpy
@@ -412,9 +452,22 @@ function caseAmounts({totals,through,closedThrough}:Omit<CashClose,'invalidated'
   check(amount(incoming) && amount(outgoing) && incoming===totals.bank.debitJpy && outgoing===totals.bank.creditJpy &&
     amount(receivableJpy) && amount(payableJpy) && Number.isSafeInteger(profitJpy),
     '同じ案件の残高と自社口座の入出金を確認してください')
-  // No allocation basis accompanies a company-wide warehouse invoice.
+  let outlook
+  if(schedule){
+    const receipts=schedule.reduce((sum,m)=>sum+Math.max(0,m.changeJpy),0)
+    const payments=schedule.reduce((sum,m)=>sum+Math.max(0,-m.changeJpy),0)
+    const openingDifferenceJpy=incoming-outgoing
+    const projected=timing(schedule,openingDifferenceJpy)
+    check(totals.outlook&&projected&&receipts===receivableJpy&&payments===payableJpy,
+      '売掛・買掛残高と予定の内訳、同日内の順序を照合してください')
+    outlook={through:totals.outlook.until,openingDifferenceJpy,receiptsJpy:receipts,paymentsJpy:payments,
+      differenceJpy:projected.differenceJpy,maximumTiedJpy:projected.maximumTiedJpy,
+      movements:dated(schedule).map(({day,changeJpy})=>({day,changeJpy}))}
+  }
+  // Neither a company-wide invoice nor a multi-order case identifies a
+  // per-purchase allocation. A projection is never revenue or an expense.
   return {scope:'case' as const,through,closedThrough,movements,receivableJpy,payableJpy,revenueJpy,expenseJpy,
-    profitJpy:totals.warehouseClose?null:profitJpy}
+    profitJpy:totals.warehouseClose||orders!==1?null:profitJpy,...(outlook?{outlook}:{})}
 }
 
 // Restrict the joined view to direct common identifiers. No guessed report,
@@ -633,10 +686,13 @@ export class CashPositionReader {
       requireAgreement(data.order,c.ref,'record')
       if(!matchesCase(c,data,incoming))return held('合意条件・着金・仕入の対応を確認してください')
     }
+    const split=close?await original(async()=>splitSchedule(data,close.snapshot)):{posted:data,schedule:null}
+    if(!split)return held('締め時点の資金予定と口座原本を確認してください')
+    const {posted,schedule}=split
     const proof=close && c && closing?
-      await original(()=>currentJournals(c,data,closing,close.snapshot)):null
+      await original(()=>currentJournals(c,posted,closing,close.snapshot)):null
     if(close && !proof?.active())return held('入出金ごとの承認原本・締め日と訂正履歴を確認してください')
-    const result=historical??reviewCashPosition(actor,data,incoming,proof?.verified,proof?.storage)
+    const result=historical??reviewCashPosition(actor,posted,incoming,proof?.verified,proof?.storage)
     if(c){
       if(!offer)return held('承認済み見積を確認してください')
       // Bracket the last assigned case read with both independent index reads.
@@ -659,7 +715,7 @@ export class CashPositionReader {
       const storage=month && {scope:'company' as const,month:month.month,invoiceVersion:month.invoiceRevision,
         reportRevision:month.reportRevision,journalRevision:month.versions!.at(-1)!.revision,
         matchedInvoiceJpy:month.matchedInvoiceJpy,orderShareJpy:null}
-      current={stamp,statement:{...caseAmounts(final.snapshot,result.actual),...(storage?{storage}:{})},
+      current={stamp,statement:{...caseAmounts(final.snapshot,result.actual,schedule,c.orders.length),...(storage?{storage}:{})},
         active:()=>proof.active() && close.active() && final.active() && fresh.closing===closing}
     }
     // Another read may have observed a return while the current one awaited
@@ -672,7 +728,7 @@ export class CashPositionReader {
       if(!seen?.stamp || seen.returned || seen.revision!==fact?.revision)return held('照合中に支払の版・返金が変わりました')
     }
     if(result.state==='confirmed'){
-      const continued=continuedPostings(this.#confirmed,data)
+      const continued=continuedPostings(this.#confirmed,posted)
       if(!continued || (c && this.#receiptStamp && this.#receiptStamp!==c.receiptStamp))
         return held('確認済みの着金・受取・銀行明細と仕訳の訂正元を確認してください')
       this.#confirmed=continued
