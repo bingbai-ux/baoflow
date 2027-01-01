@@ -97,8 +97,8 @@ export async function verifyInstalments({staff,client,foreign,dealId,company,dat
   check(same(await readIssuedInstalments(foreign,dealId,records),held)&&!lookups&&!requests,'other company')
   // The document route must stop before a synthetic lender can supply
   // any amount. Use the same client-side identity and #9 packet as the page.
-  const {data:context,error}=await client.rpc('client_finance_context',{p_packet_id:invoiceId,p_token:null})
-  check(!error&&context?.packet_id===invoiceId&&context.current_price===true,'current buyer document')
+  const {data:context,error:documentError}=await client.rpc('client_finance_context',{p_packet_id:invoiceId,p_token:null})
+  check(!documentError&&context?.packet_id===invoiceId&&context.current_price===true,'current buyer document')
   let assigned=0
   const ordinary={...records,async assignment(...args){
     assigned++
