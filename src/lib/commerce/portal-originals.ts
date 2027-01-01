@@ -4,7 +4,8 @@ import { sameBuyer, stableStamp } from './checkout'
 import type { CustomerReorderAdapter } from './customer-reorder'
 import { beginDelivery } from './delivered-source'
 import { requestNumber } from './draft'
-import { createPricedPortalIssuer, type PortalPricingRecords, type PortalPricingSource } from './portal-pricing'
+import { validDeadline } from './period'
+import { createPricedPortalIssuer, type PortalDestination, type PortalPricingRecords, type PortalPricingSource } from './portal-pricing'
 import { createPortalReorderAction } from './portal-reorder'
 
 type Session=Parameters<typeof createPortalReorderAction>[0]
@@ -21,7 +22,7 @@ type Read<K extends keyof Records>=(sql:Sql,owner:ClientScope,subject:Subject)=>
 // ownerDb commit. Invalidate even a temporary withdrawal or replacement.
 // The key narrows the search. It must not populate a missing record.
 export interface PortalOwnerSource extends Pick<PortalPricingSource,'ownerDb'|'now'> {
-  assignment(sql:Sql,owner:ClientScope,sourceId:string):Promise<Pinned<'assignment'>|null>
+  assignment(sql:Sql,owner:ClientScope,sourceId:string):Promise<(Pinned<'assignment'> & {destination?:PortalDestination})|null>
   adoption:Read<'adoption'>
   pricing:Read<'pricing'>
   reuse:Read<'reuse'>
@@ -29,6 +30,105 @@ export interface PortalOwnerSource extends Pick<PortalPricingSource,'ownerDb'|'n
 
 function check(ok:unknown):asserts ok{
   if(!ok)throw Error('購入確認の原本を取得できません')
+}
+
+// Verify the customer who approved the active quotation before consulting
+// any private directory. #9 purchase_confirmation subsequently locks this
+// approval, the paid invoice, the delivered order and the quoting target.
+// A parent_deal_id or another open quotation is not an assignment.
+export const portalBuyerSql=`select p.id as "actorId",p.client_id as "clientId",d.id as "sourceId",
+  a.id as "agreementId",q.snapshot->>'revision' as "agreementRevision",to_jsonb(a.expires_at) as "agreementUntil"
+  from public.profiles p join public.deals d on d.client_id=p.client_id
+  join public.client_document_packets q on q.deal_id=d.id and q.client_id=p.client_id
+  join public.client_document_responses r on r.packet_id=q.id and r.created_by=p.id
+  join public.order_agreements a on a.deal_id=d.id and a.status='agreed'
+    and a.id::text=q.snapshot->>'agreement_id' and a.snapshot->>'revision'=q.snapshot->>'revision'
+  where p.id=auth.uid() and p.role='client' and p.client_id=public.my_client_id()
+    and d.id=$1 and p.client_id=$2 and p.id=$3 and d.archived_at is null and d.simple_status='delivered'
+    and q.document_type='quotation' and q.status='active' and r.decision='approved'
+    and current_setting('transaction_isolation')='read committed' limit 2`
+
+export type PortalPublicationRecords={ [K in 'destination'|'adoption'|'pricing'|'reuse']:NonNullable<Records[K]> }
+// A private host binds Auth, pins the complete current set (including
+// withdrawals) and invokes validate synchronously immediately before commit.
+// These four publications are not supplied by the #9 checkout command.
+export interface PortalPublications{
+  now():number
+  ownerDb<T>(owner:ClientScope,run:(sql:Sql)=>Promise<T>,validate:()=>void):Promise<T>
+  current<K extends keyof PortalPublicationRecords>(sql:Sql,kind:K,sourceId:string):Promise<Readonly<{
+    complete:true;rows:readonly PortalPublicationRecords[K][];invalidated:AbortSignal
+  }>|null>
+}
+
+export function createPortalOwnerSource(host:PortalPublications):PortalOwnerSource{
+  const transactions=new WeakMap<Sql,{owner:ClientScope;subject?:Subject;watch:(signal:AbortSignal,until:number)=>void}>()
+  const same=(a:unknown,b:unknown)=>stableStamp([a])===stableStamp([b])
+  async function read<K extends keyof PortalPublicationRecords>(sql:Sql,owner:ClientScope,kind:K,sourceId:string,subject?:Subject){
+    const tx=transactions.get(sql)
+    check(tx&&sameBuyer(tx.owner,owner)&&requestNumber(sourceId)&&
+      (kind==='destination'||subject&&tx.subject&&same(subject,tx.subject)))
+    const page=await host.current(sql,kind,sourceId)
+    check(page?.complete===true&&Array.isArray(page.rows)&&page.rows.length===1)
+    const record:PortalPublicationRecords[K]=structuredClone(page.rows[0])
+    const now=host.now()
+    check(record.status==='approved'&&validDeadline(record.validFrom)&&validDeadline(record.validUntil)&&
+      Number.isSafeInteger(now)&&Date.parse(record.validFrom)<=now&&now<Date.parse(record.validUntil)&&
+      (!subject||same(record.subject,subject)))
+    // A price already expired at read time is quote-only. An active price
+    // expiring while a draft is staged must still roll back before commit.
+    const offer='price' in record?Date.parse(record.price.expiresAt):NaN
+    tx.watch(page.invalidated,Math.min(Date.parse(record.validUntil),offer>now?offer:Infinity))
+    return {record,invalidated:page.invalidated}
+  }
+  return {
+    now:()=>host.now(),
+    async ownerDb(owner,run){
+      check(typeof window==='undefined'&&owner.role==='client')
+      const signals:AbortSignal[]=[]
+      let last=host.now(),expires=Infinity,returned=false,validated=false
+      const active=()=>{
+        const now=host.now()
+        check(Number.isSafeInteger(now)&&now>=last&&now<expires&&signals.every(s=>!s.aborted))
+        last=now
+      }
+      const result=await host.ownerDb(owner,async sql=>{
+        check(!transactions.has(sql)&&!returned)
+        transactions.set(sql,{owner,watch(signal,until){
+          check(signal instanceof AbortSignal)
+          signals.push(signal)
+          expires=Math.min(expires,until)
+          active()
+        }})
+        try{
+          const result=await run(sql)
+          active()
+          returned=true
+          return result
+        }finally{transactions.delete(sql)}
+      },()=>{check(returned&&!validated);active();validated=true})
+      check(validated)
+      return result
+    },
+    async assignment(sql,owner,sourceId){
+      const tx=transactions.get(sql)
+      check(tx&&sameBuyer(tx.owner,owner))
+      const {rows}=await sql.query<Omit<Records['assignment'],'dealId'> & Pick<Subject,'agreementId'|'agreementRevision'>
+        & {agreementUntil:string}>(
+        portalBuyerSql,[sourceId,owner.clientId,owner.actorId])
+      check(rows.length===1&&rows[0].actorId===owner.actorId&&rows[0].clientId===owner.clientId&&
+        rows[0].sourceId===sourceId&&validDeadline(rows[0].agreementUntil))
+      const {record:destination,invalidated}=await read(sql,owner,'destination',sourceId)
+      const {assignment,agreementId,agreementRevision}=destination.subject
+      check(destination.purpose==='reorder'&&assignment.sourceId===sourceId&&assignment.actorId===owner.actorId&&
+        assignment.clientId===owner.clientId&&agreementId===rows[0].agreementId&&agreementRevision===rows[0].agreementRevision)
+      tx.watch(invalidated,Date.parse(rows[0].agreementUntil))
+      tx.subject=structuredClone(destination.subject)
+      return {record:assignment,invalidated,destination}
+    },
+    adoption:(sql,owner,key)=>read(sql,owner,'adoption',key.assignment.sourceId,key),
+    pricing:(sql,owner,key)=>read(sql,owner,'pricing',key.assignment.sourceId,key),
+    reuse:(sql,owner,key)=>read(sql,owner,'reuse',key.assignment.sourceId,key),
+  }
 }
 
 // Compile fixed allowlists once. No bank, supplier price, address or token.
@@ -86,12 +186,15 @@ export function createOwnerPortalIssuer(session:Session,source:PortalOwnerSource
     // The initial assignment and all subsequent reads belong to this one
     // transaction, never a process cache or an earlier portal session.
     let fixed:Records['assignment']|undefined
+    let destination:PortalDestination|undefined
     const signals:AbortSignal[]=[]
     return createPricedPortalIssuer({
       now:()=>source.now(),
       ownerDb:(buyer,operate)=>source.ownerDb(buyer,operate),
       async target(sql,buyer,sourceId){
-        const row=current(await source.assignment(sql,buyer,sourceId),signals)
+        const original=await source.assignment(sql,buyer,sourceId)
+        const row=current(original,signals)
+        destination=structuredClone(original?.destination)
         check(row.actorId===buyer.actorId&&row.clientId===buyer.clientId&&row.sourceId===sourceId&&
           requestNumber(row.dealId)&&row.dealId!==sourceId)
         fixed=Object.freeze(row)
@@ -111,18 +214,19 @@ export function createOwnerPortalIssuer(session:Session,source:PortalOwnerSource
           return {records,proof,adoption,pricing,reuse}
         }
         const initial=await read()
-        const snapshot=stableStamp([assignment,initial])
+        const snapshot=stableStamp([assignment,destination,initial])
         // Rebuild the public inspection stamp independently of the locked
         // confirmation. customer-reorder compares it before and after work.
         const visible=await beginDelivery(await session(),key.sourceId)
         check(sameBuyer(visible.owner,buyer)&&visible.orderId===key.orderId&&visible.line.agreement===key.agreementId)
         const inspectionEdition=await inspection()
-        return {...initial,assignment,stamp:visible.stamp,inspectionEdition,invalidated:AbortSignal.any(signals),
+        return {...initial,assignment,destination,stamp:visible.stamp,inspectionEdition,invalidated:AbortSignal.any(signals),
           async recheck(){
-            const latest=current(await source.assignment(sql,buyer,key.sourceId),signals)
+            const fresh=await source.assignment(sql,buyer,key.sourceId)
+            const latest=current(fresh,signals)
             check(stableStamp([latest])===stableStamp([assignment]))
             const final=await read()
-            check(stableStamp([latest,final])===snapshot&&signals.every(signal=>!signal.aborted))
+            check(stableStamp([latest,fresh?.destination,final])===snapshot&&signals.every(signal=>!signal.aborted))
           }}
       },
     }).transact(owner,id,run)

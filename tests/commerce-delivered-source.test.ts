@@ -12,7 +12,8 @@ import type { HistoryTransaction, IssuedReceipt } from '../src/lib/commerce/hist
 import { bindPortalReorder, createPortalReorderAction } from '../src/lib/commerce/portal-reorder'
 import { createPortalIssuer, type PortalIssuerSource } from '../src/lib/commerce/portal-issuer'
 import { createPricedPortalIssuer, type PortalPricingRecords } from '../src/lib/commerce/portal-pricing'
-import { createOwnerPortalAction, portalOrderSql, type PortalOwnerSource } from '../src/lib/commerce/portal-originals'
+import { createOwnerPortalAction, createPortalOwnerSource, portalBuyerSql, portalOrderSql,
+  type PortalOwnerSource, type PortalPublications, type PortalPublicationRecords } from '../src/lib/commerce/portal-originals'
 import { readCustomerInstalments, type InvoiceInstalments } from '../src/lib/commerce/instalments'
 import type { ReorderPort } from '../src/lib/commerce/reorder'
 import { sampleChoices, sampleShop } from './fixtures/commerce'
@@ -1839,6 +1840,122 @@ test('C04 通常購入 | 保存直後の同額改版・顧客校正変更・撤�
     }
     assert.notEqual((await d.send({action:'accept',quantity:100,version:prepared.version})).state,'review')
     assert.deepEqual([d.control.saves,d.control.commits,d.control.current],[1,0,null],event)
+  }
+})
+
+// The host owns the active publications. The SQL stub serves only the
+// signed-in approval; a browser cannot supply a publication or its ID.
+async function publishedPurchase(){
+  const d=await ownerAction()
+  const {facts,owner,session}=d
+  const publications:PortalPublicationRecords={
+    destination:{purpose:'reorder',subject:structuredClone(facts.adoption!.subject),
+      revision:'assigned-1',status:'approved',validFrom:'2027-01-01T00:00:00Z',validUntil:'2027-02-01T00:00:00Z'},
+    adoption:facts.adoption!,pricing:facts.pricing!,reuse:facts.reuse!,
+  }
+  const approval={sourceId:deal,actorId:actor,clientId:company,agreementId:id(7),agreementRevision:id(8),
+    agreementUntil:facts.records.agreement.expires_at}
+  type Sql=Parameters<PortalOwnerSource['assignment']>[0]
+  type Kind=keyof PortalPublicationRecords
+  const state={missing:null as Kind|null,duplicate:null as Kind|null,reads:0,beforeCommit:()=>{}}
+  const revisions=new Map<Kind,AbortController>()
+  const open=new Set<Sql>()
+  const host:PortalPublications={
+    now:owner.now,
+    ownerDb:(who,run,validate)=>owner.ownerDb(who,async tx=>{
+      const sql:Sql={async query<T>(command:string,params?:unknown[]){
+        if(command!==portalBuyerSql)return tx.query<T>(command,params)
+        assert.ok(open.has(sql))
+        assert.deepEqual(params,[deal,company,actor])
+        assert.match(command,/r.created_by=p.id/)
+        assert.match(command,/p.id=auth.uid\(\).*p.client_id=public.my_client_id\(\)/)
+        assert.doesNotMatch(command,/parent_deal_id|sales_user_id|bank|token/)
+        return {rows:[structuredClone(approval) as T]}
+      }}
+      open.add(sql)
+      try{
+        const result=await run(sql)
+        state.beforeCommit()
+        validate()
+        return result
+      }finally{open.delete(sql)}
+    }),
+    async current(sql,kind,origin){
+      assert.ok(open.has(sql))
+      assert.equal(origin,deal)
+      state.reads++
+      if(kind===state.missing)return null
+      const source=publications[kind],control=new AbortController()
+      revisions.set(kind,control)
+      return {complete:true,invalidated:control.signal,rows:kind===state.duplicate?[source,source]:[source]}
+    },
+  }
+  const send=(command:Parameters<typeof d.send>[0])=>
+    createOwnerPortalAction(session,createPortalOwnerSource(host))(deal,actor,command,company)
+  const prepare=async()=>{
+    const first=await send({action:'inspect'})
+    assert.equal(first.state,'ready')
+    const ready=await send({action:'prepare',quantity:100,version:first.version})
+    assert.equal(ready.state,'ready')
+    assert.equal(ready.totalJpy,2787)
+    return {action:'accept',quantity:100,version:ready.version} as const
+  }
+  return {send,prepare,publications,approval,state,revisions,control:d.control,clock:d.state,records:facts.records}
+}
+
+test('C04 発行先 | 単品の本人受付は再照会を含め1件。別の発行版では金額が同じでも旧確認を使わない',async()=>{
+  const d=await publishedPurchase()
+  const old=await d.prepare()
+  Object.assign(d.publications.destination,{revision:'assigned-2'})
+  assert.deepEqual(await d.send(old),{state:'held'})
+  assert.equal(d.control.saves,0)
+  const fresh=await d.prepare()
+  const accepted=await d.send(fresh)
+  assert.equal(accepted.state,'review')
+  assert.deepEqual(await d.send({action:'receipt'}),accepted)
+  assert.deepEqual(await d.send(fresh),{state:'held'})
+  assert.deepEqual([d.control.commits,d.control.saves],[1,1])
+})
+
+test('C04 発行先 | 承認本人違いは原本参照なし。合意の相違、欠測、重複、撤回は保留',async()=>{
+  const d=await publishedPurchase()
+  const inspect=()=>d.send({action:'inspect'})
+  for(const field of ['actorId','clientId','agreementId','agreementRevision'] as const){
+    const saved=d.approval[field]
+    d.approval[field]=id(810)
+    assert.deepEqual(await inspect(),{state:'held'},field)
+    if(field==='actorId'||field==='clientId')assert.equal(d.state.reads,0)
+    d.approval[field]=saved
+  }
+  for(const field of ['missing','duplicate'] as const){
+    for(const kind of ['destination','adoption','pricing','reuse'] as const){
+      d.state[field]=kind
+      assert.deepEqual(await inspect(),{state:'held'},field+' '+kind)
+    }
+    d.state[field]=null
+  }
+  Object.assign(d.publications.destination,{status:'withdrawn'})
+  assert.deepEqual(await inspect(),{state:'held'})
+  assert.equal(d.control.saves,0)
+})
+
+test('C04 発行先 | 最終再読直後の失効と期限到達は下書きと控えの両方を戻す',async()=>{
+  for(const kind of ['destination','pricing','adoption','reuse','until','agreement'] as const){
+    const d=await publishedPurchase()
+    const next=new Date(d.clock.now+1).toISOString()
+    if(kind==='agreement'){
+      d.approval.agreementUntil=next
+      Object.assign(d.records.agreement,{expires_at:next})
+    }
+    if(kind==='until')Object.assign(d.publications.destination,{validUntil:next})
+    const confirmation=await d.prepare()
+    d.state.beforeCommit=()=>{
+      if(!d.control.saves)return
+      if(kind==='until'||kind==='agreement')d.clock.now=Date.parse(next)
+      else d.revisions.get(kind)!.abort()
+    }
+    assert.notEqual((await d.send(confirmation)).state,'review')
+    assert.deepEqual([d.control.saves,d.control.commits,d.control.current],[1,0,null],kind)
   }
 })
 

@@ -23,6 +23,7 @@ type Approval=Readonly<{
   subject:Subject;revision:string;status:'approved'|'pending'|'withdrawn'
   validFrom:string;validUntil:string
 }>
+export type PortalDestination=Approval & Readonly<{purpose:'reorder'}>
 type Book=PriceBook & {minimumUnits?:number}
 type Terms=Readonly<{
   price:Book;addressId:string;deliveryPriceRevision:string;direct:number;deliveryTaxPercent:number
@@ -33,6 +34,7 @@ type Terms=Readonly<{
 // one with another or with the requested key. Invalidate the shared signal
 // on any change, including a withdrawal followed by a restoration.
 export type PortalPricingRecords=Pick<Evidence,'assignment'|'stamp'|'inspectionEdition'|'invalidated'|'recheck'> & Readonly<{
+  destination?:PortalDestination
   records:Evidence['records'] & {purchase:{snapshot:{diagram:Drawing|null;material:string}}}
   proof:Proof|null
   adoption:(Approval & Terms & {
@@ -77,7 +79,7 @@ function checkTiers(price:Book,signed:ReturnType<typeof confirmedReorderLine>){
 
 async function project(owner:Args[1],key:Args[2],input:PortalPricingRecords,nowMs:number):Promise<Evidence>{
   const {invalidated,recheck,...data}=input
-  const {assignment,records,stamp,inspectionEdition,proof,adoption,pricing,reuse}=structuredClone(data)
+  const {assignment,destination,records,stamp,inspectionEdition,proof,adoption,pricing,reuse}=structuredClone(data)
   const {sourceId,dealId,orderId,agreementId}=key
   check(invalidated instanceof AbortSignal && !invalidated.aborted && Number.isSafeInteger(nowMs) &&
     same(assignment,{sourceId,dealId,clientId:owner.clientId,actorId:owner.actorId}) &&
@@ -90,7 +92,8 @@ async function project(owner:Args[1],key:Args[2],input:PortalPricingRecords,nowM
     specRevision:records.variant.spec_revision,quoteId:tier.quoteId}
   check(ref.dealId===sourceId && ref.agreementId===agreementId && original.purchaseId===orderId &&
     nowMs<Date.parse(agreementUntil) && records.agreement.snapshot.settlement==='portal')
-  const approvals=[adoption,pricing,reuse].map(row=>{
+  check(!destination||destination.purpose==='reorder')
+  const approvals=[adoption,pricing,reuse,...(destination?[destination]:[])].map(row=>{
     check(same(row.subject,subject) && row.status==='approved' && text(row.revision) &&
       validDeadline(row.validFrom) && validDeadline(row.validUntil) &&
       Date.parse(row.validFrom)<=nowMs && nowMs<Date.parse(row.validUntil))
