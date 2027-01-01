@@ -221,16 +221,16 @@ export async function trialComparison(scope,master,issued,open,reenter){
 // One stock item, its independently issued all-sites permission and the
 // customer's own declaration. Simulated issuers only. The staff reader
 // receives a publication, never the customer's session or UI input.
-async function checkDeclaration({scope,purchase,records,supply,staff,colleague,client,live=false}){
-  const {createBuyerUsageAction}=await import('../src/lib/commerce/usage-owner.ts')
-  const {issuedCaseSupply}=await import('../src/lib/finance/supply-records.ts')
+async function checkDeclaration({scope,purchase,records,supply,staff,colleague,client,foreign,live=false}){
+  const {bindStockUsageAction}=await import('../src/lib/commerce/usage-owner.ts')
+  const {issuedCaseSupply,readCaseSupply}=await import('../src/lib/finance/supply-records.ts')
   const {clientId,orderId,salesId,dealId,asOf,from,itemId}=purchase
   const {record:{master}}=await records.catalog(purchase)
   const {record:plan}=await records.planning(purchase)
   const {product,packing}=master
   check(product.specification.drawing?.version==='D1'&&product.specRevision===purchase.specRevision&&
     packing.unitsPerCarton===20&&plan.itemId===itemId,'agreed drawing and shared stock article')
-  const {sku,specRevision,unit}=product,{packingRevision}=packing
+  const {unit}=product
   const trial=await trialUsage(scope,master,Date.parse(from+'T00:00:00+09:00'),
     Date.parse(asOf+'T00:00:00+09:00')+86400000,live)
   const {declarations,declaration,grant,consent}=trial,{consentId}=consent
@@ -238,13 +238,22 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
   check(consent.clientId===clientId,'one customer for declaration and stock')
   // Resolve the published item with the customer session on every request.
   // The stock owner still uses the private declaration, never the browser reply.
-  const buyer=createBuyerUsageAction(async()=>client,{sku,specRevision,packingRevision},{
-    async offer(owner,item){
-      if(!same(scope,owner)||!same(item,{sku,specRevision}))return null
-      const entry=await records.catalog(purchase)
-      return entry.invalidated.aborted?null:entry.record.offer
-    },
-  },declarations)
+  let resolved=0
+  const resolve=async(owner,id)=>{
+    resolved++
+    if(!same(scope,owner)||id!==itemId)return null
+    const {record:{offer,adopted},invalidated}=await records.catalog(purchase)
+    if(adopted.itemId!==id||adopted.orderId!==orderId||adopted.clientId!==owner.clientId)return null
+    return {scope,itemId:adopted.itemId,offer,invalidated}
+  }
+  const bind=db=>bindStockUsageAction(async()=>db,scope,itemId,resolve,declarations)
+  const buyer=bind(client)
+  check(buyer,'current stock owner')
+  if(live){
+    const denied=bind(foreign)
+    check(denied&&(await denied({kind:'read'})).state==='held'&&!resolved&&trial.consulted===0,
+      'another buyer cannot resolve the stock item or consult the declared quantity')
+  }
   function visible(view,usage){
     check(view.state==='read'&&/^[a-f0-9]{64}$/.test(view.version)&&
       same(view,{state:'read',unit,version:view.version,usage}),'buyer response contains only original input, unit and version')
@@ -262,11 +271,15 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
       return {rows:[{purchase:field.purchase,records:{[name]:name==='planning'?
         {...field.record,consentId,revision:record.revision}:field.record}}],invalidated:field.invalidated}
     },declaration)
-    const selected=bindings.forOrder(orderId)
-    check(selected,'assigned purchase resolver')
-    return selected
+    return bindings
   }
-  const read=(approved,db=staff)=>supply(db,dealId,orderId,from,approved)
+  const read=async(approved,db=staff)=>{
+    if(!live)return supply(db,dealId,orderId,from,approved.forOrder(orderId))
+    const result=await readCaseSupply(db,dealId,approved.from,approved.forOrder)
+    if(result.state!=='read')return result
+    check(result.orders.length===1&&result.orders[0].orderId===orderId,'assigned all-sites stock pool')
+    return result.orders[0]
+  }
   const held=answer=>check(same(answer,{state:'held'}),'revoked or stale declaration withheld')
   const share=(period,text)=>({kind:'share',agreed:true,usage:{period,text}})
   const initial=await buyer({kind:'read'})
@@ -321,7 +334,7 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
   visible(withdrawn,null)
   held(await read(monthly))
   check(trial.state.expected.revision===3&&trial.state.current===null&&trial.writes===3,'no retained customer quantity after withdrawal')
-  if(live)console.log('PASS HQ buyer usage / public edition only, existing PO unchanged. In-memory save, lost reply, one edition on lookup, revised then withdrawn.')
+  if(live)console.log('PASS HQ buyer usage / signed-in inventory, separate company held, original PO and full case match. In-memory save, lost reply, one edition on lookup, revised then withdrawn.')
   console.log(live?'PASS HQ same-day declaration / 40 received, 10 posted, 30 available. 10/day = 300/month, prior close unknown. Review only.':
     'PASS HQ declared supply / signed-in buyer, shared 30 units, 10/day = 300/month, dispatch 10 kept separate. Withdrawn or stale held.')
 }
@@ -359,12 +372,11 @@ export function verifyPurchaseSupply({staff,colleague,client,foreign,ref,orderId
       const scope={role:'client',actorId:ws.actorId,clientId:ws.companyId}
       // Keep the same PO, actual post-shipment version and request link.
       // Only the separate closing exercise below uses the next day's clock.
-      const {readPurchaseSupply}=await import('../src/lib/finance/supply-records.ts')
       const yesterday=new Date(Date.parse(through)-86400000).toISOString().slice(0,10)
       const current=exerciseSources({ref,orderId,order,salesId,buyerId,from:yesterday,through:yesterday,
         cutoff:through,capacity:350,live:true})(version,link,counted,used)
-      await checkDeclaration({scope,purchase:current.purchase,records:current.records,supply:readPurchaseSupply,
-        staff,colleague,client,live:true})
+      await checkDeclaration({scope,purchase:current.purchase,records:current.records,
+        staff,colleague,client,foreign,live:true})
       check(current.reads()===0,'same-day declarations never read POS')
       await checkDeclaration({scope,purchase,records,supply,staff,colleague,client})
       held(await supply(colleague,dealId,orderId,from,records))
