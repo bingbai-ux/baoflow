@@ -7,7 +7,7 @@ import { artworkFormat, artworkId, MAX_ARTWORK_BYTES, proofState, type Proof } f
 import { shippingOrders, validPlanLink } from '../shipping/queue'
 import { imageHeader } from './artwork'
 import { checkHistory, versionLabel } from './proof-history'
-import type { CupSubmissionKey } from './submission'
+import { openCupPrintReview, type CupSubmissionKey, type ReadActiveCupPrint } from './submission'
 
 // The caller pins the version they opened. Null means no prior proof was shown.
 export type CustomerProofKey=CupSubmissionKey & Readonly<{specRevision:string;proofId:string|null}>
@@ -66,7 +66,7 @@ async function read(db:SupabaseClient,owner:NonNullable<Awaited<ReturnType<typeo
     // version change or production) cannot be inferred from this boolean.
     if(!scope.data)return 'scopeLost'
   }
-  return {proof,stage:order.proof}
+  return {proof,stage:order.proof,quantity:order.quantity,unit:order.unit}
 }
 
 type Observation={
@@ -155,7 +155,7 @@ async function measure(bytes:Uint8Array,format:Format,file:File):Promise<Details
 }
 
 async function compareFile(proof:Proof,{version,file}:Selection,
-  inspectNew?:(bytes:Uint8Array,format:Format)=>Promise<void>):Promise<Finding>{
+  inspectNew?:(bytes:Uint8Array,format:Format,digest:string)=>Promise<void>):Promise<Finding>{
   const label=versionLabel(version)
   if(!label)return 'invalidVersion'
   if(proof.history.some(row=>row.version===label))return 'duplicateVersion'
@@ -168,7 +168,7 @@ async function compareFile(proof:Proof,{version,file}:Selection,
   // Matching bytes are a warning about the selected file, not an additional
   // database constraint. A different digest does not establish usage rights.
   if(proof.history.some(row=>row.digest===digest))return 'sameContent'
-  if(inspectNew)await inspectNew(bytes,format)
+  if(inspectNew)await inspectNew(bytes,format,digest)
   return proof.history.length?'replacement':'initial'
 }
 
@@ -181,7 +181,7 @@ export async function openCustomerProofSelection(db:SupabaseClient,requested:Tar
   const view=same(key,requested)?result:guidance('changed')
   if(view.state!=='initial' && view.state!=='returned')opened=undefined
   let latest=0
-  async function examine(current:SupabaseClient,target:Target,selection:Selection,withDetails:boolean)
+  async function examine(current:SupabaseClient,target:Target,selection:Selection,withDetails:boolean,readActive?:ReadActiveCupPrint)
     :Promise<{result:ReturnType<typeof finding>;details:Details|null}>{
     const turn=++latest
     const held={result:finding('held'),details:null}
@@ -190,14 +190,21 @@ export async function openCustomerProofSelection(db:SupabaseClient,requested:Tar
     const {version,file}=selection
     let match:Finding='held'
     let details:Details|null=null
+    let observed=false,matched=false
     const after=await inspect(current,key,async seen=>{
       if(!same(opened,seen))return
-      match=await compareFile(seen.record.proof,{version,file},withDetails?async(bytes,format)=>{
+      observed=true
+      const {owner,record:{proof}}=seen
+      const review=readActive && await openCupPrintReview(
+        {role:'client',actorId:owner.actorId,clientId:owner.companyId},seen.record,readActive)
+      if((readActive && !review) || turn!==latest || selection.version!==version || selection.file!==file)return
+      match=await compareFile(proof,{version,file},withDetails?async(bytes,format,digest)=>{
         details=await measure(bytes,format,file)
+        if(review && details.kind==='imageHeader')matched=await review(digest,details.width,details.height)
       }:undefined)
     })
-    if(after.state!==view.state || !same(key,target) || match==='held')opened=undefined
-    if(!opened || turn!==latest || selection.version!==version || selection.file!==file)return held
+    if(after.state!==view.state || !same(key,target) || !observed)opened=undefined
+    if(!opened || turn!==latest || selection.version!==version || selection.file!==file || (readActive && !matched))return held
     return {result:finding(match),details}
   }
   async function check(current:SupabaseClient,target:Target,selection:Selection){
@@ -207,5 +214,15 @@ export async function openCustomerProofSelection(db:SupabaseClient,requested:Tar
     const {result,details}=await examine(current,target,selection,true)
     return {...result,details,printFit:'unknown' as const}
   }
-  return {guidance:{...view,rights:'unknown' as const},check,preflight}
+  // The server binds the current independent review. Never accept an approval,
+  // a claim of use or an image digest from the selection or the browser.
+  async function preflightWithReview(current:SupabaseClient,target:Target,selection:Selection,
+    readActive:ReadActiveCupPrint){
+    const held={...finding('held'),details:null,printFit:'unknown' as const,rightsRecord:'held' as const}
+    if(typeof readActive!=='function'){++latest;return held}
+    const {result,details}=await examine(current,target,selection,true,readActive)
+    if(!details || (result.state!=='initial' && result.state!=='replacement'))return held
+    return {...result,details,printFit:'unknown' as const,rightsRecord:'matched' as const}
+  }
+  return {guidance:{...view,rights:'unknown' as const},check,preflight,preflightWithReview}
 }

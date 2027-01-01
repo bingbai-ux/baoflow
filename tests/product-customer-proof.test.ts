@@ -2,6 +2,12 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import test from 'node:test'
 import { openCustomerProofSelection, readCustomerProof, type CustomerProofKey } from '../src/lib/product/customer-proof'
+import { revise } from '../src/lib/product/artwork'
+import { centred } from '../src/lib/product/placement'
+import { reviewedCup, type RecordOfReview } from '../src/lib/product/revision'
+import type { ReadActiveCupPrint } from '../src/lib/product/submission'
+import { cupReplyExample } from './fixtures/product-reply'
+import { buyer, paperCup, priceBook } from './fixtures/standard-cup'
 import type { Proof } from '../src/lib/process/artwork'
 import type { ShippingOrder } from '../src/lib/shipping/queue'
 
@@ -546,5 +552,128 @@ test('入稿前確認中に選び直した版・原稿や新しい通常確認�
     }
     assert.deepEqual(await preflight(db,key,input),preflightResult('held'))
     if(action==='check')assert.deepEqual(latest,selection('sameContent'))
+  }
+})
+
+// The independent print review describes the new original, never a decision on V2.
+async function printReview(initial=false,quantity=100){
+  const data=returned(),target={id:orderId},input={version:'V3',file:onePixel()}
+  const {productId,master,selected}=structuredClone(cupReplyExample)
+  data.actorId=data.profileId=buyer.actorId
+  data.companyId=buyer.clientId
+  data.order.quantity=quantity
+  data.proof.revision=paperCup.specRevision
+  data.proof.diagram=structuredClone(master.diagram)
+  if(initial){data.proof.history=[];data.order.proof='upload'}
+  const {db}=source(data,undefined,[data.order],[data.order],{...key,specRevision:paperCup.specRevision})
+  const opened=await openCustomerProofSelection(db,target)
+  const draft={...revise(buyer,paperCup,'green'),declared:true}
+  const digest=createHash('sha256').update(new Uint8Array(await input.file.arrayBuffer())).digest('hex')
+  const artwork={draft,digest,originalWidth:1,originalHeight:1,placement:{...centred}}
+  const rights:RecordOfReview={...reviewedCup(master),designId:draft.ref.id,designRevision:draft.ref.revision,
+    clientId:buyer.clientId,item:'rights',state:'verified',recordId:id(80),reviewerId:id(81)}
+  const line={quote_id:selected.quoteId,price_revision:priceBook.priceRevision,quantity:100,quantity_unit:'個',
+    name:paperCup.name,variant_label:'350ml',unit_jpy:25.33,net_jpy:2533}
+  const agreement={id:id(82),deal_id:dealId,status:'agreed' as const,seq:1,snapshot:{revision:id(83),lines:[line]}}
+  const variant={id:variantId,product_id:productId,spec_revision:paperCup.specRevision,
+    quantity_unit:paperCup.unit,specification:structuredClone(paperCup.specification)}
+  const order={id:orderId,deal_id:dealId,source_quote_id:selected.quoteId,factory_id:master.carton.factoryId,
+    status:'ordered' as const,quantity:100,snapshot:{variant_id:variantId,spec_revision:variant.spec_revision,
+      quantity_unit:variant.quantity_unit,quantity:100,specification:structuredClone(variant.specification),
+      diagram:structuredClone(data.proof.diagram),item_name:data.proof.label,agreement_revision:agreement.snapshot.revision,
+      pcs_per_carton:100,carton_width_cm:23,carton_depth_cm:23,carton_height_cm:33,gross_weight_kg:1.38}}
+  const evidence={productId,orderId,previousProofId:initial?null:data.latest.id,agreementId:agreement.id,seq:1,
+    agreementRevision:agreement.snapshot.revision,line:structuredClone(line),artwork:structuredClone(artwork),records:[rights]}
+  const viewer={role:'client' as const,actorId:data.actorId,clientId:data.companyId}
+  const sourceRow={viewer,deal:{id:dealId,client_id:buyer.clientId,archived_at:null},
+    product:{id:productId,deal_id:dealId},variant,order,agreement,master,artwork,evidence,activeRightsId:rights.recordId}
+  const read:ReadActiveCupPrint=async()=>[sourceRow]
+  const check=(reader=read)=>opened.preflightWithReview(db,target,input,reader)
+  return {input,check,data,sourceRow,opened,db,target}
+}
+const recordHeld={...preflightResult('held'),rightsRecord:'held'}
+const imageDetails={kind:'imageHeader',format:'png',width:1,height:1,unit:'px'}
+test('利用権記録の照合は初回・差戻し時の同じ印刷対象だけ。本人確認と1回の画像読取を共用し許諾は出さない',async()=>{
+  for(const initial of [true,false]){
+    const {input,check,data,sourceRow,opened,db,target}=await printReview(initial)
+    const before=structuredClone({data,sourceRow})
+    const bytes=input.file.arrayBuffer.bind(input.file)
+    const steps:string[]=[]
+    input.file.arrayBuffer=async()=>{steps.push('file');return bytes()}
+    const result=await check(async key=>{
+      steps.push('review')
+      assert.deepEqual(key,{dealId,orderId,variantId})
+      return [sourceRow]
+    })
+    const ordinary=preflightResult(initial?'initial':'replacement',imageDetails)
+    assert.deepEqual(steps,['review','file','review'])
+    assert.deepEqual(result,{...ordinary,rightsRecord:'matched'})
+    assert.deepEqual(await opened.preflight(db,target,input),ordinary)
+    assert.deepEqual({data,sourceRow},before)
+  }
+})
+
+test('利用権記録の欠落・失効・重複・別人・別の画像版や印刷、別発注・別梱包・旧稿流用では寸法も案内しない',async()=>{
+  const differentQuantity=await printReview(false,200)
+  assert.deepEqual(await differentQuantity.check(),recordHeld)
+  type Row=Awaited<ReturnType<typeof printReview>>['sourceRow']
+  const cases:((s:Row)=>void)[]=[
+    s=>{s.evidence.records=[]},s=>{s.evidence.records.push(s.evidence.records[0])},
+    s=>{s.activeRightsId=id(82)},s=>{s.viewer.actorId=id(83)},s=>{s.viewer.clientId=id(84)},
+    s=>{s.artwork.draft.declared=false},s=>{s.artwork.draft.ink='berry'},s=>{s.artwork.placement.downMm++},
+    s=>{s.evidence.artwork.digest='f'.repeat(64)},s=>{s.evidence.orderId=id(84)},
+    s=>{s.evidence.previousProofId=id(5)},s=>{s.order.snapshot.pcs_per_carton=20},s=>{s.master.diagram.sha256='d'.repeat(64)},
+    s=>{s.artwork.originalWidth=s.evidence.artwork.originalWidth=2},
+    s=>{Object.assign(s.evidence,{link:{proofId:key.proofId}})},
+  ]
+  for(const change of cases){
+    const {sourceRow,check}=await printReview()
+    change(sourceRow)
+    assert.deepEqual(await check(),recordHeld,String(change))
+  }
+  for(const patch of [{state:'declined'},{state:'waiting'},{reviewerId:buyer.actorId},{designRevision:id(91)},
+    {clientId:id(90)},{packingRevision:id(38)}] as const){
+    const {check,sourceRow:{evidence}}=await printReview()
+    evidence.records[0]={...evidence.records[0],...patch}
+    assert.deepEqual(await check(),recordHeld)
+  }
+  const {input,check,sourceRow}=await printReview()
+  let reads=0
+  input.file.arrayBuffer=async()=>{reads++;return new ArrayBuffer(0)}
+  for(const result of [null,[],[{...sourceRow,activeRightsId:null}],[sourceRow,sourceRow]]){
+    assert.deepEqual(await check(async()=>result),recordHeld)
+  }
+  assert.equal(reads,0)
+})
+
+test('利用権は画像の同名・同寸、別形式、自己申告や同じ版名だけで引き継がない',async()=>{
+  const {input,check}=await printReview()
+  const bytes=new Uint8Array(await input.file.arrayBuffer())
+  bytes[45]^=1
+  input.file=new File([bytes],'private.png',{type:'image/png'})
+  assert.deepEqual(await check(),recordHeld)
+  input.file=await pdfFile([[600,400]])
+  assert.deepEqual(await check(),recordHeld)
+  input.file=onePixel()
+  input.version='V2'
+  assert.deepEqual(await check(),recordHeld)
+})
+
+test('選択中の権利失効・審査記録差替え・本人や校正の変更を読み直し、遅れた結果を破棄する',async()=>{
+  for(const change of ['expired','replaced','buyer','proof','selection','newer','scope']){
+    const {input,check,data,sourceRow,opened,db,target}=await printReview()
+    const bytes=input.file.arrayBuffer.bind(input.file)
+    let active=true
+    input.file.arrayBuffer=async()=>{
+      if(change==='expired')active=false
+      if(change==='replaced')sourceRow.evidence.records[0]={...sourceRow.evidence.records[0],reviewerId:id(99)}
+      if(change==='buyer')data.actorId=data.profileId=id(92)
+      if(change==='proof')data.latest.id=id(93)
+      if(change==='scope')data.scope=false
+      if(change==='selection')input.file=onePixel()
+      if(change==='newer')await opened.check(db,target,choose())
+      return bytes()
+    }
+    assert.deepEqual(await check(async()=>active?[sourceRow]:[]),recordHeld,change)
   }
 })
