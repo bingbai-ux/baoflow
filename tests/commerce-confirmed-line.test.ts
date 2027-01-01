@@ -1,34 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {confirmedReorderLine,type ReorderRecords} from '../src/lib/commerce/confirmed-line'
+import {readConfirmedReorderPair} from '../src/lib/commerce/confirmed-reorders'
 import {buyer,order100,paperCup,priceBook} from './fixtures/standard-cup'
+import {confirmedReorderExample,originalLine,saved} from './fixtures/commerce-confirmed-reorders'
 
-const {clientId,dealId,offerId,agreementId,seq,round,invoice}=order100
-const expected={clientId,dealId,offerId,agreementId,seq,round}
-const id=(n:number)=>'10000000-0000-4000-8000-000000000'+n
-const revision=id(212),purchaseId=id(214),factoryId=id(213),variantId=id(211)
-const tier=priceBook.tiers[0]
-const option={quote_id:tier.quoteId,unit_jpy:tier.unitJpy,quantity:tier.quantity,net_jpy:tier.netJpy,
-  tax_jpy:tier.grossJpy,quantity_unit:'個',spec_revision:tier.specRevision,price_revision:tier.priceRevision}
-function saved(){
-  const origin={deal_id:dealId},product_id=paperCup.catalogId
-  const quote={...origin,id:tier.quoteId,status:'approved',variant_id:variantId,factory_id:factoryId,
-    spec_revision:paperCup.specRevision,price_revision:priceBook.priceRevision,quantity:100,quantity_unit:'個',
-    selling_price_jpy:tier.unitJpy,total_billing_jpy:invoice.subtotal_jpy,total_billing_tax_jpy:invoice.total_jpy}
-  const agreement={...origin,id:agreementId,seq,status:'agreed',expires_at:'2027-02-01T00:00:00Z',
-    snapshot:{...invoice,revision,lines:[{quote_id:tier.quoteId,quantity:100,quantity_unit:'個',unit_jpy:tier.unitJpy,
-      net_jpy:tier.netJpy,price_revision:priceBook.priceRevision}],notes:'staff-only'}}
-  const offer={...origin,id:offerId,round,status:'approved',choices:[tier.quoteId],expires_at:priceBook.expiresAt,
-    snapshot:{revision,round,tax_rate:invoice.tax_rate,
-      items:[{product_id,options:[{...option,quote_id:id(215)},option]}]}}
-  return structuredClone({
-    deal:{id:dealId,client_id:clientId,simple_status:'delivered',archived_at:null as string|null},
-    agreement,offer,quote,variant:{id:variantId,product_id,spec_revision:paperCup.specRevision,quantity_unit:'個'},
-    purchase:{...origin,id:purchaseId,status:'ordered',factory_id:factoryId,source_quote_id:tier.quoteId,
-      quantity:100,snapshot:{agreement_revision:revision,variant_id:variantId,spec_revision:paperCup.specRevision,
-        quantity:100,quantity_unit:'個'}},
-  } satisfies ReorderRecords)
-}
+const {expected,id,revision,purchaseId,factoryId,variantId,tier,option}=originalLine
+const {invoice}=order100
 const read=(rows:ReorderRecords)=>confirmedReorderLine(buyer,expected,'synthetic',rows)
 test('confirmed history takes one chosen option, not an equal amount or a sum of choices',()=>{
   const rows=saved(),before=structuredClone(rows)
@@ -104,4 +82,36 @@ test('do not infer a signed line from an equal total, duplicate, changed packing
     change(rows)
     assert.throws(()=>read(rows),/照合/,'mismatch '+i)
   }
+})
+
+test('本人の再注文は別々に確定した2つの単一明細と自力注文の対応が揃うときだけ返す',async()=>{
+  const {first,second,next,recorded,repeat,control,source,read}=confirmedReorderExample()
+  control.assigned=false
+  assert.equal(await read(),null)
+  control.assigned=true
+  const joined=await read()
+  assert.ok(joined)
+  assert.deepEqual([joined.initial.ref,joined.initial.from,joined.repeat.ref,joined.repeat.from],[first,null,second,first])
+  assert.deepEqual(joined.repeat.line,{quote_id:id(236),price_revision:id(243),spec_revision:paperCup.specRevision,
+    quantity:100,quantity_unit:'個',unit_jpy:25.33,net_jpy:2533})
+  assert.doesNotMatch(JSON.stringify(joined),/factory|staff-only|packing|notes|address|purchaseId/)
+  assert.equal(await readConfirmedReorderPair({...buyer,clientId:id(245)},second,source),null)
+  control.approvedBy=id(239)
+  assert.equal(await read(),null)
+  control.approvedBy=buyer.actorId
+  recorded.buyer.actorId=id(240)
+  assert.equal(await read(),null)
+  recorded.buyer.actorId=buyer.actorId
+  Object.assign(recorded.from,second)
+  assert.equal(await read(),null)
+  Object.assign(recorded.from,first)
+  repeat.product.sku=repeat.line.sku='OTHER'
+  assert.equal(await read(),null)
+  repeat.product.sku=repeat.line.sku=paperCup.sku
+  next.agreement.status='sent'
+  assert.equal(await read(),null)
+  next.agreement.status='agreed'
+  control.withdraw=true
+  assert.equal(await read(),null)
+  assert.ok(joined.initial.invalidated.aborted&&joined.repeat.invalidated.aborted)
 })
