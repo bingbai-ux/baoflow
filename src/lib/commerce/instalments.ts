@@ -140,7 +140,15 @@ type Link=Readonly<{
   variantId:string;quoteId:string;selection:LineSelection
   openJpy:number;balanceRevision:number;terms:Terms;conditionsVersion:string
 }>
-export interface InvoiceInstalments extends InstalmentReader {
+type InvoiceBase=Readonly<{
+  state:'read';order:ApprovedOrder;assignedId:string;issuerId:string;revision:string
+  invoiceId:string;approvalId:string;quoteId:string;variantId:string
+  specRevision:string;priceRevision:string;openJpy:number;canPay:false
+}>
+export interface InvoiceInstalments extends Omit<InstalmentReader,'agreement'> {
+  // Independently assigned finance reader. The customer's login cannot
+  // attest to payment reports or refunds made by other staff.
+  balance(owner:ClientScope,dealId:string):Promise<InvoiceBase|{state:'held';canPay:false}>
   // Resolve one assigned order. Invalidate even on an interim payment,
   // change or reversal, including changes in the original lender terms.
   link(owner:ClientScope,dealId:string):Promise<{record:Link;invalidated:AbortSignal}|null>
@@ -179,17 +187,28 @@ export async function readCustomerInstalments(db:Parameters<typeof currentInvoic
        grant.order.clientId!==owner.clientId||grant.order.dealId!==dealId||
        grant.order.agreementId!==visible.pair.line.agreement||!validQuantity(grant.order.seq)||
        !validQuantity(grant.order.round)||!named(grant.order.offerId))return held
+    const base=structuredClone(await source.balance(owner,dealId))
+    if(base.state!=='read'||base.canPay!==false||!named(base.assignedId)||base.order.source!=='record'||
+      !same(orderKey({...base.order,orderRevision:base.revision}),grant.order)||
+      base.issuerId!==grant.issuerId||base.invoiceId!==grant.invoiceId||base.approvalId!==grant.approvalId||
+      base.quoteId!==grant.quoteId||base.variantId!==grant.variantId||base.openJpy!==grant.openJpy||
+      base.specRevision!==grant.selection.specRevision||base.priceRevision!==grant.selection.priceRevision||
+      invalidated.aborted)return held
+    const reader:InstalmentReader={
+      current:key=>source.current(key),offer:key=>source.offer(key),nowMs:()=>source.nowMs(),
+      agreement:async()=>base.order,
+    }
     const start=source.nowMs()
     if(!Number.isSafeInteger(start)||start<0)return held
     const issued={visible,grant}
-    const first=await read(source,owner,grant.order,start,undefined,issued)
+    const first=await read(reader,owner,grant.order,start,undefined,issued)
     if(!first||invalidated.aborted)return held
-    const tag=await reviewFingerprint({stamp:stableStamp([first.stamp,visible,grant])})
-    const last=await read(source,owner,grant.order,first.now,first.terms,issued)
+    const tag=await reviewFingerprint({stamp:stableStamp([first.stamp,visible,grant,base])})
+    const last=await read(reader,owner,grant.order,first.now,first.terms,issued)
     if(!last||first.stamp!==last.stamp||invalidated.aborted)return held
     const current=await source.link(owner,dealId)
     if(!current||!(current.invalidated instanceof AbortSignal)||current.invalidated.aborted||
-      !same(await currentInvoice(db,dealId),visible))return held
+      !same(base,await source.balance(owner,dealId))||!same(await currentInvoice(db,dealId),visible))return held
     const now=source.nowMs()
     if(!Number.isSafeInteger(now)||now<last.now||now>=Date.parse(first.view.expiresAt)||
       invalidated.aborted||entry.invalidated!==invalidated||current.invalidated.aborted||
