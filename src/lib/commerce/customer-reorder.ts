@@ -13,7 +13,14 @@ type Delivery=Awaited<ReturnType<typeof beginDelivery>>
 type Originals=ReorderRecords & {
   agreement:{snapshot:{issuer:{id:string};settlement:string}}
   variant:{specification:PackageSpec}
-  purchase:{snapshot:{pcs_per_carton:number}}
+  quote:{factory_response:{line:{
+    product_id:string;variant_id:string;spec_revision:string;quantity:number;quantity_unit:string
+    pcs_per_carton:number;carton_w_cm:number;carton_d_cm:number;carton_h_cm:number;gross_weight_kg:number
+  }}}
+  purchase:{snapshot:{
+    specification:PackageSpec;pcs_per_carton:number
+    carton_width_cm:number;carton_depth_cm:number;carton_height_cm:number;gross_weight_kg:number
+  }}
 }
 type CustomerTransaction=Omit<HistoryTransaction,'workspace'|'agreement'|'deliveryEdition'> & {
   source:'synthetic'
@@ -31,6 +38,22 @@ function requireMatch(ok:unknown):asserts ok {
   if(!ok)throw new HistoryChanged(blocked)
 }
 
+// #9 can fall back to the variant count when creating a PO. Require the
+// supplier's own answer as well as an unambiguous count in the cup spec.
+function checkedCarton({variant,quote,purchase}:Originals){
+  const spec=variant.specification,reply=quote.factory_response?.line,po=purchase.snapshot
+  requireMatch(spec?.schema_version===1 && spec.template==='cup' && same(spec.extra,[]) &&
+    same(po.specification,spec) && reply && reply.product_id===variant.product_id &&
+    reply.variant_id===variant.id && reply.spec_revision===variant.spec_revision &&
+    reply.quantity===quote.quantity && reply.quantity_unit==='個' && quote.quantity_unit==='個')
+  const {pcs_per_carton:units,carton_w_cm:width,carton_d_cm:depth,carton_h_cm:height,gross_weight_kg:kg}=reply
+  requireMatch(Number.isSafeInteger(units) && units>0 && spec.fields.packing===String(units)+'個箱入り' &&
+    [width,depth,height,kg].every(value=>Number.isFinite(value) && value>0) &&
+    units===po.pcs_per_carton && width===po.carton_width_cm && depth===po.carton_depth_cm &&
+    height===po.carton_height_cm && kg===po.gross_weight_kg)
+  return {units,width,depth,height,kg}
+}
+
 // #9 does not publish manufacturing or reuse permissions in the customer
 // documents. Compare the selected private variant and actual purchase with
 // the public records; the existing history reader still checks rights and price.
@@ -38,10 +61,11 @@ function match(tx:CustomerTransaction,visible:Delivery,sourceId:string){
   const {records,source}=tx
   const {owner,line,orderId}=visible
   requireMatch(source==='synthetic' && records)
-  const {agreement,offer,variant,purchase}=records
+  const {agreement,offer,variant}=records
   const ref={clientId:owner.clientId,dealId:sourceId,agreementId:line.agreement,
     seq:agreement.seq,offerId:offer.id,round:offer.round}
   const signed=confirmedReorderLine(owner,ref,source,records)
+  const carton=checkedCarton(records)
   const {order,tier}=signed
   const {invoice}=order
   const terms=conditions[line.choice]
@@ -60,9 +84,13 @@ function match(tx:CustomerTransaction,visible:Delivery,sourceId:string){
     basis:async(scope,id)=>{
       if(!sameBuyer(scope,owner) || id!==sourceId)return null
       const basis=await tx.basis(scope,id)
-      if(!basis || !same(basis.ref,ref) || basis.factory.factoryId!==signed.factoryId ||
+      const packing=basis?.factory?.packing
+      // Compare each supplier axis in cm and kg, without rounding the catalog.
+      if(!basis || !packing?.outerMm || !same(basis.ref,ref) || basis.factory.factoryId!==signed.factoryId ||
         basis.product.catalogId!==signed.productId || !same(basis.product.specification,variant.specification) ||
-        basis.factory.packing.unitsPerCarton!==purchase.snapshot.pcs_per_carton ||
+        packing.unitsPerCarton!==carton.units || packing.outerMm.width/10!==carton.width ||
+        packing.outerMm.length/10!==carton.depth || packing.outerMm.height/10!==carton.height ||
+        packing.grossGrams/1000!==carton.kg ||
         basis.line.quantity!==tier.quantity || basis.line.unit!==tier.unit ||
         basis.line.priceRevision!==tier.priceRevision || basis.line.specRevision!==tier.specRevision)return null
       return basis
@@ -76,7 +104,7 @@ function match(tx:CustomerTransaction,visible:Delivery,sourceId:string){
     },
   }
   return {txHistory,offeredUntil:Date.parse(offeredUntil),agreementUntil:Date.parse(agreementUntil),
-    originals:stableStamp([signed,variant.specification,purchase.snapshot.pcs_per_carton])}
+    originals:stableStamp([signed,variant.specification,carton])}
 }
 
 function assignedSession(client:()=>Database,sourceId:string,transact:CustomerReorderTransact,first:Delivery){

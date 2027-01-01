@@ -190,7 +190,7 @@ function customer(){
   const ref={clientId:company,dealId:deal,agreementId:id(7),seq,offerId,round}
   const product={...structuredClone(paperCup),catalogId:id(77)}
   product.specification.fields.packing='20個箱入り'
-  const packing={...carton,packingRevision:order,unitsPerCarton:20}
+  const packing={...carton,packingRevision:order,unitsPerCarton:20,outerMm:{length:275,width:230,height:330}}
   const factory={...factoryPacking,packing,factoryId:id(21)}
   const tier={...priceBook.tiers[0],quoteId}
   const price={...priceBook,packingRevision:order,tiers:[tier]}
@@ -209,12 +209,15 @@ function customer(){
       snapshot:{revision,round,tax_rate:10,items:[{product_id:product.catalogId,options:[{...termsLine,tax_jpy:2787}]}]}},
     quote:{id:quoteId,deal_id:deal,status:'approved',factory_id:factory.factoryId,variant_id:variantId,
       spec_revision:product.specRevision,price_revision:price.priceRevision,quantity:100,quantity_unit:'個',
+      factory_response:{line:{product_id:product.catalogId,variant_id:variantId,spec_revision:product.specRevision,
+        quantity:100,quantity_unit:'個',pcs_per_carton:20,carton_w_cm:23,carton_d_cm:27.5,carton_h_cm:33,gross_weight_kg:1.38}},
       selling_price_jpy:25.33,total_billing_jpy:2533,total_billing_tax_jpy:2787,internal:'staff only'},
     variant:{id:variantId,product_id:product.catalogId,spec_revision:product.specRevision,quantity_unit:'個',
       specification:product.specification},
     purchase:{id:order,deal_id:deal,status:'ordered',source_quote_id:quoteId,factory_id:factory.factoryId,
       quantity:100,snapshot:{quantity:100,quantity_unit:'個',spec_revision:product.specRevision,
-        variant_id:variantId,agreement_revision:revision,pcs_per_carton:20}},
+        variant_id:variantId,agreement_revision:revision,specification:structuredClone(product.specification),
+        pcs_per_carton:20,carton_width_cm:23,carton_depth_cm:27.5,carton_height_cm:33,gross_weight_kg:1.38}},
   })
   const rows:(CheckedDraft & {historyReview:string})[]=[]
   const state={connected:local(x),scope:{...buyer},assigned:target,now:shop.nowMs,privateReads:0,
@@ -266,6 +269,79 @@ async function prepare(port:ReorderPort){
   return {snapshot,intent:checkout.intent,confirmation:{payment:summary.payment,fingerprint},issued:{requestId,proof},
     pending:{requestId,selection,fingerprint,proof}}
 }
+
+test('本人の再注文で指定の入数・工場回答・発注・現行の梱包を照合する',async t=>{
+  type Sample=ReturnType<typeof customer>
+  function specify(d:Sample,packing:string){
+    for(const item of [d.records.variant,d.records.purchase.snapshot,d.basis.product,d.signed.product,d.shop.offer.product])
+      item.specification.fields.packing=packing
+  }
+  const changes:Record<string,(d:Sample)=>void>={
+    '100個入指定で工場回答と発注は20個':d=>specify(d,'100個箱入り'),
+    '自由記載を入数としない':d=>specify(d,'20個箱入り予定'),
+    '工場回答だけ入数違い':d=>d.records.quote.factory_response.line.pcs_per_carton=100,
+    '工場回答の欠測':d=>Reflect.deleteProperty(d.records.quote,'factory_response'),
+    '別製品の回答':d=>d.records.quote.factory_response.line.product_id=id(70),
+    '別品目の回答':d=>d.records.quote.factory_response.line.variant_id=id(70),
+    '旧版の回答':d=>d.records.quote.factory_response.line.spec_revision=id(70),
+    '別数量の回答':d=>d.records.quote.factory_response.line.quantity=200,
+    '別単位の回答':d=>d.records.quote.factory_response.line.quantity_unit='巻',
+    '発注で規格を取り違え':d=>d.records.purchase.snapshot.specification.fields.capacity=400,
+    '発注の外寸が不明':d=>Reflect.deleteProperty(d.records.purchase.snapshot,'carton_height_cm'),
+    '外寸の軸が異なる':d=>d.records.purchase.snapshot.carton_depth_cm=23,
+    '総重量の不一致':d=>d.records.quote.factory_response.line.gross_weight_kg=1.381,
+    '回答と発注で同じ体積の別の箱':d=>{
+      const {quote,purchase}=d.records
+      quote.factory_response.line.carton_w_cm=purchase.snapshot.carton_width_cm=27.5
+      quote.factory_response.line.carton_d_cm=purchase.snapshot.carton_depth_cm=23
+    },
+    '回答と発注に対し現行が1g違い':d=>{
+      d.records.quote.factory_response.line.gross_weight_kg=d.records.purchase.snapshot.gross_weight_kg=1.381
+    },
+  }
+  for(const [name,edit] of Object.entries(changes))await t.test(name,async()=>{
+    const d=customer()
+    edit(d)
+    const before=structuredClone(d.records)
+    const port=d.open()
+    assert.equal((await port.inspect()).state,'blocked')
+    assert.equal((await port.verify(100)).state,'blocked')
+    assert.deepEqual([d.state.saves,d.rows.length],[0,0])
+    assert.deepEqual(d.records,before)
+  })
+  await t.test('保存応答の直前に回答と発注が同時に変更されたら仮保存を取り消す',async()=>{
+    const d=customer(),port=d.open()
+    const {intent,confirmation,pending}=await prepare(port)
+    d.state.afterSave=()=>{d.records.quote.factory_response.line.carton_h_cm=d.records.purchase.snapshot.carton_height_cm=34}
+    assert.equal((await port.accept(intent,confirmation)).state,'blocked')
+    assert.deepEqual([d.state.saves,d.state.issued,d.rows.length],[1,0,0])
+    assert.equal(await port.status(pending.requestId),null)
+  })
+  await t.test('30cm角・10kgの一致例。回答欠測中の控えは保留し、復旧時は同番号を再読',async()=>{
+    const d=customer()
+    const {quote,purchase}=d.records
+    const line=quote.factory_response.line
+    Object.assign(line,{carton_w_cm:30,carton_d_cm:30,carton_h_cm:30,gross_weight_kg:10})
+    Object.assign(purchase.snapshot,{carton_width_cm:30,carton_depth_cm:30,carton_height_cm:30,gross_weight_kg:10})
+    for(const packing of [d.basis.factory.packing,d.signed.factory.packing,d.shop.offer.packing])
+      Object.assign(packing!,{outerMm:{length:300,width:300,height:300},grossGrams:10000})
+    const port=d.open()
+    const {intent,confirmation,pending,snapshot}=await prepare(port)
+    assert.doesNotMatch(JSON.stringify(snapshot),/factory_response|carton_w_cm|gross_weight_kg|pcs_per_carton/)
+    const receipt=await port.accept(intent,confirmation)
+    assert.equal(receipt.state,'review')
+    const before=structuredClone([intent,d.rows,d.records])
+    Reflect.deleteProperty(line,'pcs_per_carton')
+    assert.equal(await port.status(pending.requestId),null)
+    assert.equal(await d.open().recover(pending),null)
+    assert.equal((await port.accept(intent,confirmation)).state,'blocked')
+    line.pcs_per_carton=20
+    assert.deepEqual(await port.status(pending.requestId),receipt)
+    assert.deepEqual(await d.open().recover(pending),receipt)
+    assert.deepEqual([intent,d.rows,d.records],before)
+    assert.deepEqual([d.state.saves,d.state.issued,d.rows.length],[1,1,1])
+  })
+})
 
 test('本人・法人を顧客の検収から導出し、承認した100個と工場発注の20個入を再注文。応答消失後は再ログインして照会だけ',async()=>{
   const {x,open,state,records,basis,signed,shop,rows,target}=customer()
