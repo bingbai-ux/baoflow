@@ -1,0 +1,9 @@
+diff --git a/src/app/(main)/deals/[id]/settlement/page.tsx b/src/app/(main)/deals/[id]/settlement/page.tsx
+--- a/src/app/(main)/deals/[id]/settlement/page.tsx
++++ b/src/app/(main)/deals/[id]/settlement/page.tsx
+@@ -1,4 +1,4 @@
+ import Link from 'next/link'
+-import { SettlementCheck } from '@/lib/finance/settlement-check'
++import { SettlementCheck } from '../../../../../../tests/hq-collection-screen.mjs'
+ import {ClientFinanceCorrections,type FinanceState} from '@/components/deals/client-finance-corrections'
+ import {notFound,redirect} from 'next/navigation'

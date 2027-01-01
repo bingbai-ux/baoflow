@@ -11,7 +11,8 @@ const base='tests/local/phase1-paper-cup.spec.ts',flow='tests/local/phase1-fulfi
 const file='tests/local/hq-pair.spec.ts'
 const multi='tests/local/phase1-multi.spec.ts'
 const film=process.argv.length===3 && process.argv[2]==='--film'
-const accounts=process.argv.length===3 && process.argv[2]==='--accounts'
+const collectionsScreen=process.argv.length===3 && process.argv[2]==='--collections-screen'
+const accounts=collectionsScreen||process.argv.length===3 && process.argv[2]==='--accounts'
 const referral=process.argv.length===3 && process.argv[2]==='--referral'
 const business=accounts||referral||process.argv.length===3 && process.argv[2]==='--business'
 const supplyScreen=process.argv.length===3 && process.argv[2]==='--supply-screen'
@@ -22,7 +23,7 @@ const screens=[
   ['src/components/portal/client-portal.tsx','32b0be1ab26a49c6c8f6e8fc23dc894484afe1f8'],
   ['src/app/(main)/deals/[id]/page.tsx','239211d86c88036ef43351a4efc5034706a2d895'],
   ['src/app/(main)/deals/[id]/production/page.tsx',supplyScreen?'9c1afa957f3161852c854c08a624e0b8a3648fc4':'38672732de30e48d1db9ebdbed85a3189eb60a93'],
-  ['src/app/(main)/deals/[id]/settlement/page.tsx','057c5bef236fa6dd9b0dcc9ecc0e3a108e274988'],
+  ['src/app/(main)/deals/[id]/settlement/page.tsx',collectionsScreen?'e84b66af5889e723dc165d348222062a5315e816':'057c5bef236fa6dd9b0dcc9ecc0e3a108e274988'],
 ]
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim()
 if((process.argv.length!==2 && !film && !integrated) || process.env.BAO_TEST_STACK!=='isolated' ||
@@ -46,6 +47,7 @@ for(const path of [...(film?[multi,'src/lib/product/film-order.ts']:[]),
     'src/lib/finance/storage-bill.ts']:[]),
   ...(business?['tests/hq-journal.mjs','src/lib/finance/case-accounting.ts','src/lib/finance/closing-records.ts',
     'src/lib/finance/purchase-settlement.ts','src/lib/finance/delivery-balance.ts']:[]),
+  ...(collectionsScreen?['tests/hq-collection-screen.mjs','src/lib/finance/provider-collections.ts']:[]),
   ...(accounts?['src/lib/finance/case-collections.ts','src/lib/finance/collections.ts','src/lib/finance/exercise.ts']:[]),
   'src/lib/commerce/delivered-source.ts','src/lib/product/packing-check.ts',
   'src/lib/product/customer-proof.ts','src/lib/finance/customer-receipts.ts','tests/hq-pair-agreement.mjs','tests/hq-pair-shipment.mjs']){
@@ -438,14 +440,30 @@ function adminCase(){
       payment:{revision:3,matched:false,differenceJpy:null,bank:null,holds:['dispute','reversed'],
         adjustments:{refundJpy:250,disputedJpy:75,undisputedJpy:5248,refundTotalMatches:false}},
       canPay:false,canConfirm:false,canPost:false,canRelease:false})
-    console.log('PASS HQ assigned admin / recorded 5573 unchanged. Synthetic refund 250 and dispute 75 held.')
+    console.log('PASS HQ assigned admin / recorded 5573 unchanged. Synthetic refund 250 and dispute 75 held.')${collectionsScreen?`
+    const {withCollectionScreen}=await import('../hq-collection-screen.mjs')
+    const cwd=process.cwd()
+    try{
+      process.chdir(${JSON.stringify(root)})
+      await withCollectionScreen({key,report,request:{...request,method:'checkout'}},async()=>{
+        await view(detail+'/settlement')
+        await expect(page.getByText('前払・残額と入出金を照合',{exact:true})).toBeVisible()
+      })
+    }finally{process.chdir(cwd)}`:''}
   }else expect((await readCaseCollections(client,dealId,date(),null)).invoice).toBeNull()
-  await view(detail+'/settlement')
+  ${collectionsScreen?'':"await view(detail+'/settlement')"}
   const panel=page.locator('details').filter({has:page.getByText('前払・残額と入出金を照合',{exact:true})})
   await panel.locator('summary').click()
   await expect(panel).toContainText('合意時の前払額 5,573円')
   await expect(panel).toContainText('差引入金記録 5,573円')
-  await expect(panel).toContainText('銀行明細と仕訳は未確認です')
+  await expect(panel).toContainText('銀行明細と仕訳は未確認です')${collectionsScreen?`
+  await expect(panel).toContainText('オンライン決済の受付額 5,573円')
+  await expect(panel).toContainText('決済元の返金 250円')
+  await expect(panel).toContainText('異議 75円')
+  await expect(panel).toContainText('請求と決済元の返金額の違いを確認してください')
+  await expect(panel).not.toContainText('5,248円')
+  await expect(panel.getByRole('button')).toHaveCount(0)
+  console.log('PASS HQ collection / duplicate delivery, latest correction and dispute in the signed-in invoice panel. No bank credit inferred.')`:''}
   await panel.screenshot({path:${JSON.stringify(join(root,'finance.png'))}})
   console.log('PASS HQ admin / invoice and recorded receipts 5573. No bank posting inferred.')
   const journalIds:{orderId:string;termsId:string;reportId:string;receiptId:string}[]=[]
@@ -510,7 +528,8 @@ function supplyExample(){
 }
 
 const content=film?filmExample():supply?supplyExample():accounts?original.slice(0,original.indexOf("test('合成紙カップ2規格"))+adminCase():
-  business&&!referral?example+'\n'+adminCase():example
+  referral?example.replace('合成紙カップ2規格の個別校正と両便検収','紹介条件の登録と取消を案件から商談履歴まで確認'):
+  business?example+'\n'+adminCase():example
 const generated=[[file,content]]
 if(supply){
   // As in hq-stock-split, only the isolated calculation advances to the
