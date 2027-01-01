@@ -43,7 +43,10 @@ export async function CaseIntake({dealId,actor,runtime=null}:{
     <summary>引き継ぎの確認事項</summary>
     <div className="manual-wait">
       <p>{PARTY[party]}　{reason}{due&&'　期限 '+due}</p>
-      <Link href={path} prefetch={false}>{action}</Link>
+      {/* The existing panel listens for the browser's hashchange event. */}
+      {path==='/deals/'+dealId+'#handoff-'+dealId
+        ? <a href={'#handoff-'+dealId}>{action}</a>
+        : <Link href={path} prefetch={false}>{action}</Link>}
     </div>
   </details>
 }
