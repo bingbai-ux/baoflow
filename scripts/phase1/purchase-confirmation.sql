@@ -260,3 +260,101 @@ exception when no_data_found or too_many_rows or unique_violation then
 end $$;
 revoke all on function bao_spec.withdraw_purchase_inspection(uuid,uuid,text,uuid,uuid)
   from public,anon,authenticated;
+
+-- First purchase only. The existing command ID owns the request. The issuer
+-- and inspection own the slot across buyers, cases, logins and cancellations.
+create unique index initial_purchase_confirmation_edition on bao_spec.commands(
+  (payload->>'issuerId'),(payload->>'inspectionEdition'))
+  where action='initial_purchase_confirmation';
+
+-- Private #18 host only. Hold the issuer's independently verified original
+-- and its current purchase approval through commit. For receipt, require
+-- the retained ticket and separate lookup permission instead. An absent
+-- issuer record is not an empty slot. Never build p_key from a browser.
+create function bao_spec.initial_purchase_confirmation(p_key jsonb,p_action text,p_expected jsonb,p_next jsonb)
+returns jsonb language plpgsql security invoker set search_path='' as $$
+declare
+  buyer uuid:=auth.uid(); company uuid:=public.my_client_id(); target uuid;
+  issuer text:=p_key->>'issuerId'; edition text:=p_key->>'inspectionEdition';
+  stored bao_spec.commands; pair jsonb; d jsonb; i jsonb; line jsonb; selections jsonb;
+  request uuid; approval text; proof text;
+begin
+  target:=(p_key->>'dealId')::uuid;
+  if buyer is null or company is null or target is null or
+    issuer is null or issuer='' or issuer~'^[[:space:]]|[[:space:]]$' or
+    edition is null or edition='' or edition~'^[[:space:]]|[[:space:]]$' or
+    p_key is distinct from jsonb_build_object('issuerId',issuer,'inspectionEdition',edition,
+      'actorId',buyer,'clientId',company,'dealId',target) or
+    p_action is null or p_action not in ('read','save','cancel','receipt') or
+    (p_action in ('read','save') and p_expected is not null) or
+    (p_action in ('read','receipt') and p_next is not null) or
+    current_setting('transaction_isolation')<>'read committed'
+  then raise exception 'PURCHASE_CONFIRMATION_HELD'; end if;
+
+  -- Same deal -> profile lock order as the delivered-source procedure.
+  perform from public.deals d1 where d1.id=target and d1.client_id=company
+    and d1.archived_at is null and d1.simple_status='quoting' for update;
+  if not found then raise exception 'PURCHASE_CONFIRMATION_HELD'; end if;
+  perform from public.profiles p where p.id=buyer and p.role::text='client' and p.client_id=company for share;
+  if not found then raise exception 'PURCHASE_CONFIRMATION_HELD'; end if;
+
+  select * into stored from bao_spec.commands c where c.action='initial_purchase_confirmation'
+    and c.payload->>'issuerId'=issuer and c.payload->>'inspectionEdition'=edition for update;
+  if stored.id is null then
+    if p_action='read' then return p_key||jsonb_build_object('confirmation',null); end if;
+    if p_action<>'save' or p_next#>>'{issued,status}' is distinct from 'accepted'
+    then raise exception 'PURCHASE_CONFIRMATION_HELD'; end if;
+    pair:=p_next;
+  else
+    if p_action='save' or stored.actor<>buyer or stored.deal_id<>target or
+      stored.payload-'draft'-'approval' is distinct from p_key
+    then raise exception 'PURCHASE_CONFIRMATION_HELD'; end if;
+    pair:=jsonb_build_object('issuerId',issuer,'inspectionEdition',edition,'approval',stored.payload->'approval',
+      'draft',stored.payload->'draft','issued',stored.result->'issued');
+  end if;
+
+  -- #18 checks each selection against actual prices, rights and quantities.
+  -- Pin its checked first-purchase draft to the matching issued half. Do not
+  -- accept a delivered-source historyReview or a different quoting case.
+  d:=pair->'draft'; i:=pair->'issued'; approval:=pair->>'approval'; proof:=d->>'fingerprint';
+  request:=(d->>'requestId')::uuid; line:=d#>'{lines,0}'; selections:=(d->>'selectionKey')::jsonb;
+  if (
+    pair=jsonb_build_object('issuerId',issuer,'inspectionEdition',edition,'approval',approval,'draft',d,'issued',i)
+    and approval~'^[a-f0-9]{64}$' and proof~'^[a-f0-9]{64}$' and request not in (buyer,company,target)
+    and (stored.id is null or stored.id=request)
+    and d=jsonb_build_object('state','checked','actorId',buyer,'clientId',company,'dealId',target,'target',target,
+      'requestId',request,'fingerprint',proof,'payment',d->>'payment','lines',jsonb_build_array(line),
+      'selectionKey',d->>'selectionKey')
+    and d->>'payment' in ('transfer','card')
+    and jsonb_array_length(selections)=1 and jsonb_typeof(selections->0)='string' and (selections->>0)::jsonb=line
+    and line#>>'{design,clientId}'=company::text and line#>>'{design,rights}'='cleared'
+    and jsonb_typeof(line->'quantity')='number' and line->>'quantity'~'^[1-9][0-9]*$'
+    and (line->>'quantity')::numeric<=9007199254740991
+    and i=jsonb_build_object('actorId',buyer,'clientId',company,'dealId',target,'sourceId',target,
+      'requestId',request,'proof',proof,'status',i->>'status')
+    and i->>'status' in ('accepted','cancelled')
+  ) is not true then raise exception 'PURCHASE_CONFIRMATION_HELD'; end if;
+
+  if p_action='save' then
+    insert into bao_spec.commands(id,actor,action,deal_id,payload,result)
+      values(request,buyer,'initial_purchase_confirmation',target,
+        p_key||jsonb_build_object('approval',approval,'draft',d),jsonb_build_object('issued',i));
+  elsif p_action='cancel' then
+    if i->>'status'<>'accepted' or p_expected is distinct from pair or
+      p_next is distinct from jsonb_set(pair,'{issued,status}','"cancelled"')
+    then raise exception 'PURCHASE_CONFIRMATION_HELD'; end if;
+    update bao_spec.commands c set result=jsonb_build_object('issued',p_next->'issued',
+      'cancelledAt',clock_timestamp(),'reason','review')
+      where c.id=request and c.action='initial_purchase_confirmation' and c.actor=buyer and c.deal_id=target
+        and c.payload=stored.payload and c.result=stored.result;
+    if not found then raise exception 'PURCHASE_CONFIRMATION_HELD'; end if;
+    pair:=p_next;
+  elsif p_action='receipt' and p_expected is distinct from
+    (p_key||jsonb_build_object('requestId',request,'approval',approval,'proof',proof))
+  then raise exception 'PURCHASE_CONFIRMATION_HELD'; end if;
+  return p_key||jsonb_build_object('confirmation',pair);
+exception when data_exception or unique_violation then
+  raise exception 'PURCHASE_CONFIRMATION_HELD';
+end $$;
+revoke all on function bao_spec.initial_purchase_confirmation(jsonb,text,jsonb,jsonb)
+  from public,anon,authenticated;

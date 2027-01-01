@@ -260,3 +260,80 @@ for(const issueFirst of [false,true]){
     assert.deepEqual(await original(),before)
   })
 }
+
+test('初回の控えを同一発行元・検収版に固定し、再ログインも元票だけで照合する',async t=>{
+  const db=new PGlite()
+  t.after(()=>db.close())
+  await prepare(db)
+  // Synthetic issuer original. The private host independently holds this
+  // record, the current review or lookup permit, and the same connection.
+  const key={issuerId:'test issuer',inspectionEdition:'I-01',actorId:actor,clientId:company,dealId:target}
+  const pair=(k,request=randomUUID())=>{
+    const {issuerId,inspectionEdition,actorId,clientId,dealId}=k
+    const body={...draft,actorId,clientId,dealId,target:dealId,requestId:request}
+    delete body.historyReview
+    return {issuerId,inspectionEdition,approval:'c'.repeat(64),draft:body,
+      issued:{actorId,clientId,dealId,sourceId:dealId,requestId:request,status:'accepted',proof:body.fingerprint}}
+  }
+  const accepted=pair(key),cancelled={...accepted,issued:{...accepted.issued,status:'cancelled'}}
+  const ticket={...key,requestId:accepted.issued.requestId,approval:accepted.approval,proof:accepted.issued.proof}
+  const first=async(conn,k=key,op='read',prior=null,next=null)=>
+    (await conn.query('select bao_spec.initial_purchase_confirmation($1::jsonb,$2::text,$3::jsonb,$4::jsonb) as record',
+      [k,op,prior,next])).rows[0].record
+  const save=(conn,k=key,next=accepted)=>first(conn,k,'save',null,next)
+  const lookup=(origin=ticket)=>first(db,key,'receipt',origin)
+  const empty={...key,confirmation:null}
+  const rights=await db.query(`select p.prosecdef as elevated,
+    has_function_privilege('anon',p.oid,'EXECUTE') as anon,
+    has_function_privilege('authenticated',p.oid,'EXECUTE') as customer
+    from pg_proc p where p.oid='bao_spec.initial_purchase_confirmation(jsonb,text,jsonb,jsonb)'::regprocedure`)
+  assert.deepEqual(rights.rows,[{elevated:false,anon:false,customer:false}])
+  const reorder=await call(db)
+  assert.deepEqual(await first(db),empty)
+  await held(lookup())
+  for(const changed of [{clientId:other},{actorId:other},{dealId:origin},{issuerId:''},{inspectionEdition:' I-01'}]){
+    await held(first(db,{...key,...changed}))
+  }
+  for(const next of [
+    cancelled,{...accepted,draft},{...accepted,approval:''},{...accepted,inspectionEdition:'I-02'},
+    {...accepted,draft:{...accepted.draft,target:null}},{...accepted,issued:{...accepted.issued,sourceId:origin}},
+    {...accepted,issued:{...accepted.issued,proof:'d'.repeat(64)}},
+  ])await held(save(db,key,next))
+
+  await assert.rejects(db.transaction(async tx=>{
+    await save(tx)
+    assert.deepEqual((await first(tx)).confirmation,accepted)
+    throw Error('synthetic withdrawal before commit')
+  }),/synthetic withdrawal/)
+  assert.deepEqual(await first(db),empty)
+  await db.transaction(async tx=>{
+    assert.deepEqual(await first(tx),empty)
+    assert.deepEqual((await save(tx)).confirmation,accepted)
+    assert.deepEqual((await first(tx)).confirmation,accepted)
+  })
+  assert.deepEqual((await lookup()).confirmation,accepted)
+  for(const change of [{approval:'f'.repeat(64)},{requestId:randomUUID()},{proof:'e'.repeat(64)},
+    {issuerId:'other issuer'},{inspectionEdition:'I-02'}])await held(lookup({...ticket,...change}))
+  await held(save(db,key,pair(key)))
+  const otherCase={...key,dealId:second}
+  await held(save(db,otherCase,pair(otherCase)))
+  const coworker={...key,actorId:other}
+  await db.exec(`set test.actor='${other}'`)
+  await held(first(db,coworker))
+  await held(save(db,coworker,pair(coworker)))
+  await held(lookup())
+  await db.exec(`set test.actor='${actor}'`)
+  const different={...key,inspectionEdition:'I-02'}
+  assert.deepEqual(await first(db,different),{...different,confirmation:null})
+  await held(save(db,different,pair(different,ticket.requestId)))
+  await held(first(db,key,'cancel',{...accepted,approval:'e'.repeat(64)},cancelled))
+  await held(first(db,key,'cancel',accepted,{...cancelled,draft}))
+  assert.deepEqual((await lookup()).confirmation,accepted)
+  assert.deepEqual((await first(db,key,'cancel',accepted,cancelled)).confirmation,cancelled)
+  await held(first(db,key,'cancel',accepted,cancelled))
+  await held(save(db,key,pair(key)))
+  assert.deepEqual((await lookup()).confirmation,cancelled)
+  assert.deepEqual((await first(db)).confirmation,cancelled)
+  assert.deepEqual(await call(db),reorder)
+  assert.equal((await db.query("select count(*)::int as n from bao_spec.commands where action='initial_purchase_confirmation'")).rows[0].n,1)
+})
