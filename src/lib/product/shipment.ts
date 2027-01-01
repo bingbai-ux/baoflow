@@ -128,6 +128,10 @@ type Bill=Readonly<{provider_id:string;invoice:string;line:string;currency:strin
 type Original=Readonly<{
   purchase:OrderLink;route:Consignment;id:string;revision:number;sha256:string;status:'approved'|'pending'|'revoked'
   etaOn:string|null
+  // Optional current carrier update, delivered only to the assigned reader.
+  // etaOn above remains the customer delivery estimate, never a port ETA.
+  transit?:Readonly<{actorId:string;planId:string;verifiedOn:string;japanExpectedOn:string|null
+    customsExpectedFrom:string|null;customsExpectedBy:string|null}>|null
   rate:{offerId:string;priceRevision:string;version:number;providerId:string;method:'sea'|'air';chargeableKg:string}|null
   measured:{cartons:number;grossGrams:number;volumeMm3:number}|null
   handover:{incoterm:string;place:string;dispatchedAt:string;receivedAt:string;domesticAt:string|null}|null
@@ -188,6 +192,55 @@ function loadSize(po:Purchase,quantity:number,cartons:number|null|undefined){
   return {cartons,grossGrams,volumeMm3}
 }
 
+// A carrier estimate, a logistics report and a matched import permit have
+// different owners. Missing earlier milestones cannot be reconstructed from
+// a later delivery. Expose dates and the basis only, never permit references.
+function arrivalProgress(owner:Owner,plan:DeliveryPlan,row:Original|undefined,matched:boolean,asOf:string){
+  const reported=(kind:DeliveryPlan['reports'][number]['kind'])=>{
+    const report=plan.reports.find(r=>r.kind===kind)
+    return report?supplyToday(new Date(report.occurred_at)):null
+  }
+  const japanArrivedOn=reported('japan_arrived'),customsReportedOn=reported('import_permit')
+  const delivered=reported('carrier_delivered'),domestic=reported('out_for_delivery')
+  const sent=reported('factory_dispatched')
+  const original=row?.status==='approved'?row:null
+  const notice=original?.transit
+  const scoped=notice&&notice.actorId===owner.actor&&notice.planId===plan.id
+  const verifiedOn=scoped&&day(notice.verifiedOn)&&notice.verifiedOn<=asOf?notice.verifiedOn:null
+  const japan=notice?.japanExpectedOn??null,from=notice?.customsExpectedFrom??null,by=notice?.customsExpectedBy??null
+  const gate=japanArrivedOn??japan
+  const passed=!!(customsReportedOn||domestic||delivered)
+  // An obsolete or conflicting notice cannot move another shipment's dates.
+  // A legacy manifest without a notice still owns its original delivery ETA.
+  function problem(){
+    if(!row)return 'missing'
+    if(!original)return 'unapproved'
+    if(!notice)return null
+    if(!scoped)return 'scope'
+    if(!verifiedOn)return 'invalid'
+    if(verifiedOn!==asOf)return 'stale'
+    if(![japan,from,by].every(v=>v===null||day(v))||from&&(!by||from>by))return 'inconsistent'
+    if(!passed&&gate&&by&&gate>(from??by))return 'inconsistent'
+    if(!passed&&original.etaOn&&(by&&by>original.etaOn||!japanArrivedOn&&japan&&japan>original.etaOn))return 'inconsistent'
+    return null
+  }
+  const issue=problem()
+  const etaOn=!issue&&!delivered&&day(original?.etaOn)&&original.etaOn>=asOf?original.etaOn:null
+  const pending=sent&&!issue&&!passed
+  const japanExpectedOn=pending&&!japanArrivedOn&&japan&&japan>=asOf?japan:null
+  const customsExpectedBy=pending&&by&&by>=asOf?by:null
+  const customsClearedOn=matched?customsReportedOn:null
+  return {etaOn,japanArrivedOn,japanExpectedOn,customsReportedOn,customsClearedOn,
+    customsExpectedFrom:customsExpectedBy?from:null,customsExpectedBy,
+    basis:{source:original&&!issue?'manifest' as const:null,version:original&&!issue?original.revision:null,verifiedOn},
+    unconfirmed:{
+      japan:japanArrivedOn||japanExpectedOn?null:issue??(passed?'not-reported':japan&&japan<asOf?'stale':'missing'),
+      customs:customsClearedOn||customsExpectedBy?null:customsReportedOn?'permit-unverified':
+        issue??(passed?'not-reported':by&&by<asOf?'stale':'missing'),
+      delivery:delivered||etaOn?null:issue??(day(original?.etaOn)&&original.etaOn<asOf?'stale':'missing'),
+    }}
+}
+
 async function reconcileOrder(owner:Owner,po:Purchase,directs:DeliveryPlan[],incoming:Inbound[],costs:FreightLine[],
   view:{unallocated:number;plans:ReturnType<typeof direct>[];warehouse:ReturnType<typeof warehouse>[];
     freightRecord:ReturnType<typeof freightFor>},read?:ReadShipmentOriginals|null){
@@ -246,6 +299,7 @@ async function reconcileOrder(owner:Owner,po:Purchase,directs:DeliveryPlan[],inc
     const received=plan?.reports.find(r=>r.kind==='china_received')
     const domestic=plan?.reports.find(r=>r.kind==='out_for_delivery')
     const permit=plan?.reports.find(r=>r.kind==='import_permit')
+    const arrived=plan?.reports.find(r=>r.kind==='japan_arrived')
     const clearance=original?.customs
     const handed=terms && transfer && transfer.incoterm===terms.incoterm && transfer.place===terms.named_place &&
       instant(transfer.dispatchedAt) && instant(transfer.receivedAt) &&
@@ -256,12 +310,14 @@ async function reconcileOrder(owner:Owner,po:Purchase,directs:DeliveryPlan[],inc
     const importer=id(original?.importerId) && original.importerId===clearance?.importerId
     const customs=importer && clearance && present(clearance.permit) && instant(clearance.permittedAt) &&
       (p ? permit?.reference===clearance.permit && permit.occurred_at===clearance.permittedAt &&
+        (!arrived || Date.parse(arrived.occurred_at)<=Date.parse(permit.occurred_at)) &&
         (!domestic || Date.parse(permit.occurred_at)<=Date.parse(domestic.occurred_at)) :
         w.receivedAt && Date.parse(clearance.permittedAt)<=Date.parse(w.receivedAt))
     const deliveredOn=p?.deliveredAt?supplyToday(new Date(p.deliveredAt)):null
     // Warehouse arrival is never a forecast for the final customer.
-    const etaOn=p && !deliveredOn && day(original?.etaOn) && original.etaOn>=supplyToday()?original.etaOn:null
-    return {id:route.id,kind:route.kind,quantity:route.quantity,approved:!!original,
+    const arrival=plan?arrivalProgress(owner,plan,originals.get(routeKey(route)),!!customs,supplyToday()):null
+    const etaOn=arrival?.etaOn??null
+    return {id:route.id,kind:route.kind,quantity:route.quantity,approved:!!original,arrival,
       rate:status(aligned[i]),packing:size,measurements:status(measured),handover:status(handed),
       importer:status(importer),customs:status(customs),additionalCharges:status(billed),
       etaOn,deliveredOn,acceptedOn:p?.acceptedOn??null}
@@ -426,11 +482,12 @@ async function purchaseDates(db:SupabaseClient,owner:Owner,po:Purchase,order:Sta
     const route=audit.result.routes[index],keyPlan=plans[index]
     const lot=production.find(l=>l.lotId===keyPlan.lotId)!
     const dispatched=plan.reports.some(r=>r.kind==='factory_dispatched')
-    const arrived=plan.reports.find(r=>r.kind==='japan_arrived')
-    const actual=arrived?supplyToday(new Date(arrived.occurred_at)):null
+    const arrival=route.arrival
+    check(arrival&&route.kind==='direct'&&route.id===plan.id)
     const trip=original?.status==='approved'?original.trips.find(r=>r.planId===plan.id):null
     let estimate=null
-    if(trip && !dispatched && !route.deliveredOn && order.qc_current && plan.dispatch_ready){
+    if(trip && !dispatched && !arrival.japanArrivedOn && !arrival.customsReportedOn &&
+      !route.deliveredOn && order.qc_current && plan.dispatch_ready){
       const c=trip.calendar
       check(c.departures.length===1 && c.departures[0].cutoff>=keyPlan.pickupOn &&
         typeof plan.food?.inspection_required==='boolean' && typeof plan.food.filing_required==='boolean' &&
@@ -441,9 +498,20 @@ async function purchaseDates(db:SupabaseClient,owner:Owner,po:Purchase,order:Sta
     }
     // Once dispatched, only the current carrier record or actual delivery
     // can replace the pre-dispatch trial. Never turn delivery into acceptance.
-    return {planId:plan.id,lotId:lot.lotId,quantity:plan.quantity,japanArrivedOn:actual,
-      japanExpectedOn:actual?null:estimate?.arrives??null,deliveryFrom:estimate?.from??null,
-      deliveryBy:dispatched?route.etaOn:estimate?.day??null,deliveredOn:route.deliveredOn,acceptedOn:route.acceptedOn}
+    const reason=!original?'missing':original.status!=='approved'?'unapproved':!trip?'missing':
+      trip.calendar.verifiedOn!==asOf?'stale':!order.qc_current||!plan.dispatch_ready?'not-ready':'inconsistent'
+    const reported=dispatched||arrival.japanArrivedOn||arrival.customsReportedOn||route.deliveredOn
+    return {planId:plan.id,lotId:lot.lotId,quantity:plan.quantity,japanArrivedOn:arrival.japanArrivedOn,
+      japanExpectedOn:estimate?.arrives??arrival.japanExpectedOn,
+      customsExpectedFrom:estimate?.releaseFrom??arrival.customsExpectedFrom,
+      customsExpectedBy:estimate?.release??arrival.customsExpectedBy,
+      customsReportedOn:arrival.customsReportedOn,customsClearedOn:arrival.customsClearedOn,
+      basis:reported?arrival.basis:{source:estimate?'calendar' as const:null,version:estimate&&original?original.version:null,
+        verifiedOn:day(trip?.calendar.verifiedOn)?trip.calendar.verifiedOn:null},
+      unconfirmed:reported?arrival.unconfirmed:estimate?{japan:null,customs:null,delivery:null}:
+        {japan:reason,customs:reason,delivery:reason},
+      deliveryFrom:estimate?.from??null,deliveryBy:dispatched?route.etaOn:estimate?.day??null,
+      deliveredOn:route.deliveredOn,acceptedOn:route.acceptedOn}
   })
   // A lot may leave in several consignments. An unallocated remainder or a
   // warehouse leg cannot inherit the customer's last known direct delivery.

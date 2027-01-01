@@ -3,7 +3,7 @@ import test from 'node:test'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { segments, type DeliveryPlan } from '../src/lib/fulfillment/model'
 import type { DateEvent, HandoffSummary } from '../src/lib/handoffs/types'
-import { readCaseShipment, readPurchaseSchedule, type ReadShipmentDates } from '../src/lib/product/shipment'
+import { readCaseShipment, readPurchaseSchedule, type ReadShipmentDates, type ReadShipmentOriginals } from '../src/lib/product/shipment'
 
 const uid=(n:number)=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0')
 test('担当発注の工場回答・合意版・ロットと直送便で再試算。変更提案、合意、配達、検収を区別',async t=>{
@@ -83,6 +83,8 @@ test('担当発注の工場回答・合意版・ロットと直送便で再試�
   const first=await current()
   assert.deepEqual([first.quotedDays,first.agreedDays,first.expectedCompletionOn,first.lots[0].qualityOn,
     first.plans[0].japanExpectedOn,first.finalBy],[3,4,'2027-01-05','2027-01-06','2027-01-11','2027-01-13'])
+  assert.deepEqual(first.plans[0].basis,{source:'calendar',verifiedOn:today,version})
+  assert.deepEqual([first.plans[0].customsExpectedBy,first.plans[0].customsClearedOn],['2027-01-12',null])
   arrives='2027-01-15';version++
   calendar.proposedOn='2027-01-19'
   const later=await current()
@@ -132,6 +134,47 @@ test('担当発注の工場回答・合意版・ロットと直送便で再試�
   const agreed=await schedule()
   assert.deepEqual([agreed.caseDates?.original?.on,agreed.caseDates?.previous?.on,agreed.caseDates?.current?.on,
     agreed.caseDates?.latestProposal?.decisionId],['2027-01-13','2027-01-13','2027-01-19',uid(51)])
+  // After dispatch, a fresh notice belongs to one plan and may show an
+  // estimate while neither arrival nor clearance has been reported.
+  t.mock.timers.setTime(Date.parse('2027-01-10T01:00:00Z'))
+  flight.reports=[{kind:'factory_dispatched',occurred_at:'2027-01-08T01:00:00Z'}]
+  const transit={actorId:actor,planId:flight.id,verifiedOn:'2027-01-10',japanExpectedOn:'2027-01-15',
+    customsExpectedFrom:'2027-01-18',customsExpectedBy:'2027-01-18'}
+  const approval={importerId:uid(82),permit:'private permit',permittedAt:'2027-01-18T02:00:00Z'}
+  let verified=false
+  const carrier:ReadShipmentOriginals=async({purchase,routes})=>[{
+    purchase,route:routes.at(-1)!,id:uid(81),revision:3,sha256:'a'.repeat(64),status:'approved',
+    etaOn:'2027-01-19',transit,rate:null,measured:null,handover:null,billing:null,
+    importerId:approval.importerId,customs:verified?approval:null,
+  }]
+  async function track(){
+    const result=await readPurchaseSchedule(db,{id,order},carrier,dates)
+    assert.ok(result.state==='read'&&result.dates)
+    assert.doesNotMatch(JSON.stringify(result),/private permit|actorId|private evidence/)
+    return result.dates.plans
+  }
+  const [sailing]=await track()
+  assert.deepEqual(sailing.basis,{source:'manifest',version:3,verifiedOn:'2027-01-10'})
+  assert.deepEqual([sailing.japanExpectedOn,sailing.japanArrivedOn,sailing.customsExpectedBy,
+    sailing.customsReportedOn,sailing.customsClearedOn,sailing.deliveryBy,sailing.deliveredOn],
+    ['2027-01-15',null,'2027-01-18',null,null,'2027-01-19',null])
+  transit.verifiedOn='2027-01-09'
+  const [stale]=await track()
+  assert.deepEqual([stale.japanExpectedOn,stale.deliveryBy,stale.unconfirmed.customs],[null,null,'stale'])
+  t.mock.timers.setTime(Date.parse('2027-01-18T03:00:00Z'))
+  transit.verifiedOn='2027-01-18'
+  flight.reports.push({kind:'japan_arrived',occurred_at:'2027-01-15T04:00:00Z'})
+  const [port]=await track()
+  assert.deepEqual([port.japanExpectedOn,port.japanArrivedOn,port.customsExpectedBy,port.customsClearedOn],
+    [null,'2027-01-15','2027-01-18',null])
+  flight.reports.push({kind:'import_permit',reference:approval.permit,occurred_at:approval.permittedAt})
+  const [reported]=await track()
+  assert.deepEqual([reported.customsReportedOn,reported.customsClearedOn,reported.unconfirmed.customs],
+    ['2027-01-18',null,'permit-unverified'])
+  verified=true
+  const [cleared]=await track()
+  assert.deepEqual([cleared.customsExpectedBy,cleared.customsClearedOn,cleared.deliveredOn],[null,'2027-01-18',null])
+  verified=false
   t.mock.timers.setTime(Date.parse('2027-01-20T02:00:00Z'))
   flight.reports=[{kind:'factory_dispatched',occurred_at:'2027-01-08T01:00:00Z'},
     {kind:'japan_arrived',occurred_at:'2027-01-15T04:00:00Z'},
@@ -150,6 +193,17 @@ test('担当発注の工場回答・合意版・ロットと直送便で再試�
   const partial=await readPurchaseSchedule(db,{id,order})
   assert.ok(partial.state==='read'&&partial.dates?.state==='held'&&partial.dates.acceptedOn===null&&
     partial.dates.deliveredOn===null&&partial.dates.plans[1].japanArrivedOn==='2027-01-15')
+  // A notice addressed to another flight or reader cannot replace an
+  // actual report, or take its sibling's acceptance away.
+  transit.verifiedOn='2027-01-20'
+  const [complete,other]=await track()
+  assert.deepEqual([complete.acceptedOn,other.unconfirmed.delivery,other.japanArrivedOn,other.deliveryBy],
+    ['2027-01-20','scope','2027-01-15',null])
+  transit.planId=second.id
+  transit.actorId=uid(79)
+  assert.equal((await track())[1].unconfirmed.delivery,'scope')
+  assert.equal((await readPurchaseSchedule(db,{id,order},async req=>(await carrier(req))!.map(row=>({
+    ...row,purchase:{...row.purchase,companyId:uid(79)}})))).state,'held')
   second.reports.push({kind:'carrier_delivered',occurred_at:'2027-01-20T00:00:00Z'})
   const arrived=await schedule()
   assert.deepEqual([arrived.expectedDeliveryOn,arrived.deliveredOn,arrived.acceptedOn],[null,'2027-01-20',null])
