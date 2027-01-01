@@ -5,9 +5,10 @@ import { validFreight, type FreightLine } from '../freight/model'
 import { inspectionTotals, isStaffOrder, planAction, segments, type DeliveryPlan, type Queue, type StaffOrder } from '../fulfillment/model'
 import { arrivalMessage } from '../handoffs/domain'
 import { receiptVariance, trialDelivery, type ForecastPlan } from '../handoffs/forecast'
-import { loadHandoffSummaries } from '../handoffs/load'
+import { loadHandoffSummaries, readHandoffDetails } from '../handoffs/load'
+import { readHandoffPage } from '../handoffs/read-limit'
 import { staffFocus } from '../handoffs/signals'
-import type { HandoffSummary } from '../handoffs/types'
+import type { DateEvent, HandoffDetails, HandoffSummary } from '../handoffs/types'
 import { artworkId, artworkDigest } from '../process/artwork'
 import { addDays, diffDays } from '../process/delivery'
 import { validQuantity } from '../process/offer-format'
@@ -281,6 +282,7 @@ async function reconcileOrder(owner:Owner,po:Purchase,directs:DeliveryPlan[],inc
 
 type TimetableKey=Readonly<{
   purchase:OrderLink;agreementId:string;seq:number;priceRevision:string;termsId:string;termsVersion:number
+  revision?:Readonly<{invitationId:string;dateId:string|null}>
   updatedAt:string|null;shippingUpdatedAt:string|null;asOf:string
   plans:readonly {id:string;lotId:string;quantity:number;method:string;pickupOn:string;clearanceId:string;revision:number}[]
 }>
@@ -291,8 +293,64 @@ export type ReadShipmentDates=(request:Readonly<{actorId:string;key:TimetableKey
   trips:readonly {planId:string;calendar:Omit<ForecastPlan,'production'|'quality'|'target'>}[]
 }>|null>
 
+// The #9 promise belongs to the whole case. No PO, shipment or carrier estimate
+// can create one. Read the original proposals too, even across a page boundary.
+async function caseDates(db:SupabaseClient,owner:Owner,s:HandoffSummary){
+  const events:DateEvent[]=[]
+  const seen=new Set<string>()
+  let cursor:string|null=null,head:HandoffDetails|undefined
+  const fields=['firstForecastOn','originalOn','agreedOn','proposedOn','etaFrom','etaOn','actualOn',
+    'updatedAt','nextUpdateAt','dateIssue','planCount','receivedCount','partial'] as const
+  do{
+    const page=await readHandoffPage(()=>db.rpc('phase1_handoff_details',
+      {p_deal_id:owner.dealId,p_audience:'staff',p_before:cursor}))
+    const d=readHandoffDetails(page.data,'staff')
+    check(!page.error && d && !d.readonly && fields.every(k=>d.summary[k]===s[k]))
+    if(!head){
+      check(d.summary.criteriaClient===owner.company && d.dateId===(d.dates[0]?.id??null))
+      head=d
+    }else check(d.dateId===head.dateId && d.dates.length>0)
+    for(const e of d.dates){
+      check(!seen.has(e.id) && (e.kind==='request' || day(e.day)))
+      seen.add(e.id)
+      events.push(e)
+    }
+    check(!d.moreDates || d.dates.length===20)
+    cursor=d.moreDates?d.dates.at(-1)!.id:null
+  }while(cursor)
+
+  const forecasts=events.filter(e=>e.kind==='forecast')
+  const published=forecasts[0]
+  check((forecasts.at(-1)?.day??null)===s.firstForecastOn && (published?.day??null)===s.etaOn &&
+    (published?.from??null)===s.etaFrom && published?.id===head.publication?.id &&
+    (published?.nextAt??null)===s.nextUpdateAt)
+  const promises=events.flatMap((event,index)=>{
+    if(event.kind!=='accept' && event.kind!=='decline')return []
+    const proposal=events[index+1]
+    // #9 accepts or declines only the immediately preceding proposal.
+    check(proposal?.kind==='propose' && proposal.day===event.day && event.basis==='client' &&
+      instant(proposal.nextAt) && Date.parse(event.at)<=Date.parse(proposal.nextAt))
+    return event.kind==='accept'?[{id:event.id,proposalId:proposal.id,on:event.day,at:event.at}]:[]
+  })
+  check((promises.at(-1)?.on??null)===s.originalOn && (promises[0]?.on??null)===s.agreedOn)
+  const latest=events[0]
+  if(s.proposedOn)check(latest?.kind==='propose' && latest.day===s.proposedOn &&
+    instant(latest.nextAt) && Date.parse(latest.nextAt)>Date.now() && !s.actualOn)
+  const index=events.findIndex(e=>e.kind==='propose')
+  const proposal=events[index],answer=events[index-1]
+  const decision=answer?.kind==='accept'||answer?.kind==='decline'?answer:null
+  // Only identifiers and dates leave the private projection. Never return
+  // reasons, staff evidence, contact details or other teams' work.
+  return {dateId:head.dateId,original:promises.at(-1)??null,current:promises[0]??null,
+    previous:promises[1]??null,latestProposal:proposal?{id:proposal.id,on:proposal.day,
+      deadline:proposal.nextAt,decisionId:decision?.id??null,
+      state:decision?.kind??(index!==0?'superseded':s.proposedOn?'pending':s.dateIssue==='expired'?'expired':'closed')}:null,
+    published:published?{id:published.id,from:published.from,on:published.day,previousOn:forecasts[1]?.day??null,
+      nextUpdateAt:published.nextAt,stale:arrivalMessage(s,Date.now()).stale}:null}
+}
+
 async function purchaseDates(db:SupabaseClient,owner:Owner,po:Purchase,order:StaffOrder,
-  audit:Awaited<ReturnType<typeof reconcileOrder>>,s:HandoffSummary,read:ReadShipmentDates|null){
+  audit:Awaited<ReturnType<typeof reconcileOrder>>,s:HandoffSummary,read:ReadShipmentDates|null,history:boolean){
   const asOf=supplyToday()
   const [signed,answers,agreed,starts,stored]=await Promise.all([
     rows(db.from('order_agreements').select('id,deal_id,status,seq,revision:snapshot->>revision,lines:snapshot->lines',exact)
@@ -356,7 +414,9 @@ async function purchaseDates(db:SupabaseClient,owner:Owner,po:Purchase,order:Sta
     return {id:p.id,lotId:p.lot_id,quantity:p.quantity,method:p.method,pickupOn:p.pickup_on,
       clearanceId:p.clearance_id,revision:p.revision}
   })
+  const revisions=history?await caseDates(db,owner,s):null
   const key:TimetableKey={purchase:audit.purchase,agreementId:a.id,seq:a.seq,priceRevision:q.price_revision,
+    ...(revisions?{revision:{invitationId:q.invitation,dateId:revisions.dateId}}:{}),
     termsId:t.id,termsVersion:t.version,updatedAt:s.updatedAt,shippingUpdatedAt:s.shippingUpdatedAt??null,asOf,plans}
   const original=read?structuredClone(await read({actorId:owner.actor,key:structuredClone(key)})):null
   check(original===null || same(original.key,key) && validQuantity(original.version) && Array.isArray(original.trips) &&
@@ -400,11 +460,16 @@ async function purchaseDates(db:SupabaseClient,owner:Owner,po:Purchase,order:Sta
   const result={state:finalBy?'checked' as const:'held' as const,quotedDays:q.days,agreedDays:t.lead_days,
     startedOn:start.started_on,expectedCompletionOn:start.expected_completion_on,lots:byLot,plans:forecasts,
     finalBy,agreedOn:s.agreedOn,proposedOn:s.proposedOn,
+    ...(revisions?{caseDates:revisions,orderVersion:{orderId:po.id,specRevision:po.revision,
+      agreementId:key.agreementId,agreementRevision:po.agreement,quoteId:q.id,invitationId:q.invitation,
+      priceRevision:key.priceRevision,termsId:key.termsId,termsVersion:key.termsVersion},
+      expectedDeliveryOn:audit.result.deliveredOn?null:finalBy,deliveredOn:audit.result.deliveredOn}:{}),
     differenceDays:finalBy && s.agreedOn?diffDays(s.agreedOn,finalBy):null,acceptedOn:audit.result.acceptedOn}
   return {result,key,original}
 }
 
-async function snapshot(db:SupabaseClient,owner:Owner,selected?:string,read?:ReadShipmentOriginals|null,dates?:ReadShipmentDates|null){
+async function snapshot(db:SupabaseClient,owner:Owner,selected?:string,read?:ReadShipmentOriginals|null,
+  dates?:ReadShipmentDates|null,history=false){
   const {dealId,company}=owner
   const [ordered,manifest,inbound,calendar,charges]=await Promise.all([
     rows(db.from('factory_purchase_orders').select(`
@@ -462,7 +527,7 @@ async function snapshot(db:SupabaseClient,owner:Owner,selected?:string,read?:Rea
       unallocated:po.quantity-order.reserved,split:plans.length+storage.length>1,
       handover,plans,warehouse:storage,freightRecord:freightFor(po,plans,costs)}
     const audit=selected===po.id?await reconcileOrder(owner,po,order.plans,incoming,costs,view,read):null
-    const timeline=audit && dates!==undefined?await purchaseDates(db,owner,po,order,audit,calendar.rows[dealId],dates):null
+    const timeline=audit && dates!==undefined?await purchaseDates(db,owner,po,order,audit,calendar.rows[dealId],dates,history):null
     return {view,audit,timeline}
   }
   const result:Awaited<ReturnType<typeof readOrder>>[]=[]
@@ -503,15 +568,26 @@ function reconcile(orders:Orders,s:HandoffSummary){
 }
 
 /** Server-only, one assigned deal. No charges, dispatch or customer promise are changed. */
-export async function readCaseShipment(db:SupabaseClient,selection:Readonly<{id:string;order?:string}>,
+export function readCaseShipment(db:SupabaseClient,selection:Readonly<{id:string;order?:string}>,
   read?:ReadShipmentOriginals|null,dates?:ReadShipmentDates|null){
+  return shipment(db,selection,read,dates,false)
+}
+
+/** Selected PO and the case's dated promises. No calendar is assumed when a source is missing. */
+export function readPurchaseSchedule(db:SupabaseClient,selection:Readonly<{id:string;order:string}>,
+  read:ReadShipmentOriginals|null=null,dates:ReadShipmentDates|null=null){
+  return shipment(db,selection,read,dates,true)
+}
+
+async function shipment(db:SupabaseClient,selection:Readonly<{id:string;order?:string}>,
+  read:ReadShipmentOriginals|null|undefined,dates:ReadShipmentDates|null|undefined,history:boolean){
   if(typeof window!=='undefined' || !id(selection?.id))return held
   const key=selection.order===undefined?{id:selection.id}:{id:selection.id,order:selection.order}
   if(!same(key,selection) || (key.order!==undefined && !id(key.order)) || ((read||dates!==undefined) && !key.order))return held
   try{
     const owner=await assigned(db,key.id)
-    const before=structuredClone(await snapshot(db,owner,key.order,read,dates))
-    if(!same(before,await snapshot(db,owner,key.order,read,dates)) || !same(owner,await assigned(db,key.id)) || !same(selection,key))return held
+    const before=structuredClone(await snapshot(db,owner,key.order,read,dates,history))
+    if(!same(before,await snapshot(db,owner,key.order,read,dates,history)) || !same(owner,await assigned(db,key.id)) || !same(selection,key))return held
     const summary=reconcile(before.orders,before.summary)
     const selected=before.audit?.result
     return {...summary,...(selected?{selected}:{}),...(before.timeline?{dates:before.timeline.result}:{}),

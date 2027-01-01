@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { segments, type DeliveryPlan } from '../src/lib/fulfillment/model'
-import type { HandoffSummary } from '../src/lib/handoffs/types'
-import { readCaseShipment, type ReadShipmentDates } from '../src/lib/product/shipment'
+import type { DateEvent, HandoffSummary } from '../src/lib/handoffs/types'
+import { readCaseShipment, readPurchaseSchedule, type ReadShipmentDates } from '../src/lib/product/shipment'
 
 const uid=(n:number)=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0')
 test('担当発注の工場回答・合意版・ロットと直送便で再試算。変更提案、合意、配達、検収を区別',async t=>{
@@ -37,17 +37,36 @@ test('担当発注の工場回答・合意版・ロットと直送便で再試�
       completion:{id:submission,version:1,order_id:order,completed_on:'2027-01-05',
         review:{submission_id:submission,order_id:order,decision:'approved',created_at:'2027-01-06T01:00:00Z'}}}],
   }
+  const flights=[flight]
+  const deadline='2027-01-10T12:00:00Z'
+  const event=(n:number,kind:DateEvent['kind'],on:string):DateEvent=>({
+    id:uid(n),kind,day:on,from:null,basis:kind==='accept'?'client':'schedule',reason:'private evidence',
+    at:'2027-01-06T'+String(n-30).padStart(2,'0')+':00:00Z',nextAt:kind==='accept'?null:deadline})
+  // The original proposal is on the previous page when the latest one is pending.
+  const history=[...Array.from({length:18},(_,i)=>event(49-i,'forecast','2027-01-13')),
+    event(31,'accept','2027-01-13'),event(30,'propose','2027-01-13')]
   const db={auth:{getUser:async()=>({data:{user:{id:actor}}})},
     from(table:string){
       const data=structuredClone(tables[table])
       return {select(){return this},eq(){return this},order(){return this},data,count:data.length,error:null}
     },
-    async rpc(name:string){
+    async rpc(name:string,args:Record<string,unknown>){
       if(name==='phase1_handoff_summaries')return {data:{[id]:structuredClone(calendar)}}
+      if(name==='phase1_handoff_details'){
+        assert.equal(args.p_deal_id,id)
+        assert.equal(args.p_audience,'staff')
+        const start=args.p_before===null?0:history.findIndex(e=>e.id===args.p_before)+1
+        assert.ok(!args.p_before||start>0)
+        const {id:version,day,from,at,nextAt,basis,reason}=history.find(e=>e.kind==='forecast')!
+        return {data:structuredClone({audience:'staff',summary:start?calendar:{...calendar,criteriaClient:client},
+          dates:history.slice(start,start+20),moreDates:start+20<history.length,dateId:history[0].id,readonly:false,
+          tasks:[],recent:[],staff:[],scopes:[],notices:[],...(start?{}:{publication:{id:version,day,from,at,nextAt,
+            basis,reason,beforeOn:'2027-01-13',beforeFrom:null}})})}
+      }
       if(name==='phase1_freight')return {error:true}
       assert.equal(name,'fulfillment_context_v1')
       return {data:{actor:'staff',order:{id:order,deal_id:id,deal_status:'in_production',spec_revision:spec,unit:'個',
-        quantity:100,reserved:100,qc_current:true,lots:[{id:lot,quantity:100,remaining:0}],plans:[structuredClone(flight)]}}}
+        quantity:100,reserved:100,qc_current:true,lots:[{id:lot,quantity:100,remaining:0}],plans:structuredClone(flights)}}}
     }} as unknown as SupabaseClient
   let arrives='2027-01-11',version=1
   const dates:ReadShipmentDates=async({key})=>({key,version,status:'approved',
@@ -81,15 +100,61 @@ test('担当発注の工場回答・合意版・ロットと直送便で再試�
   }
   const missing=await read(null)
   assert.ok(missing.state==='read'&&missing.dates?.state==='held'&&missing.dates.finalBy===null)
+  calendar.nextUpdateAt=deadline
+  history.unshift(event(50,'propose',calendar.proposedOn))
+  async function schedule(){
+    const result=await readPurchaseSchedule(db,{id,order},null,dates)
+    assert.ok(result.state==='read' && result.dates?.caseDates)
+    assert.equal(result.changeAgreement,false)
+    assert.equal(result.dispatch,false)
+    assert.ok(!JSON.stringify(result).includes('private evidence'))
+    return result.dates
+  }
+  const pending=await schedule()
+  assert.deepEqual([pending.orderVersion?.termsVersion,pending.orderVersion?.specRevision,
+    pending.caseDates?.original?.proposalId,pending.caseDates?.current?.on,pending.caseDates?.latestProposal?.state,
+    pending.caseDates?.published?.on,pending.expectedDeliveryOn,pending.deliveredOn],
+  [2,spec,uid(30),'2027-01-13','pending','2027-01-13','2027-01-19',null])
+  const changed=await readPurchaseSchedule(db,{id,order},null,async request=>{
+    const row=await dates(request)
+    assert.ok(row?.key.revision)
+    return {...row,key:{...row.key,revision:{...row.key.revision,dateId:uid(99)}}}
+  })
+  assert.equal(changed.state,'held')
+  assert.equal((await readPurchaseSchedule(db,{id,order:uid(80)})).state,'held')
+  const assigned=tables.deals
+  tables.deals=[{...assigned[0],sales_user_id:uid(79)}]
+  assert.equal((await readPurchaseSchedule(db,{id,order})).state,'held')
+  tables.deals=assigned
+  history.unshift(event(51,'accept',calendar.proposedOn))
   calendar.agreedOn=calendar.proposedOn;calendar.proposedOn=null
   assert.equal((await current()).differenceDays,0)
+  const agreed=await schedule()
+  assert.deepEqual([agreed.caseDates?.original?.on,agreed.caseDates?.previous?.on,agreed.caseDates?.current?.on,
+    agreed.caseDates?.latestProposal?.decisionId],['2027-01-13','2027-01-13','2027-01-19',uid(51)])
   t.mock.timers.setTime(Date.parse('2027-01-20T02:00:00Z'))
   flight.reports=[{kind:'factory_dispatched',occurred_at:'2027-01-08T01:00:00Z'},
     {kind:'japan_arrived',occurred_at:'2027-01-15T04:00:00Z'},
     {kind:'carrier_delivered',occurred_at:'2027-01-19T07:00:00Z'}]
   const delivered=await current()
   assert.deepEqual([delivered.plans[0].deliveredOn,delivered.acceptedOn],['2027-01-19',null])
-  flight.inspections=[{received_on:'2027-01-20',accepted:100,defective:0,recheck:false,evidence:'test'}]
-  flight.accepted=100;calendar.receivedCount=1;calendar.actualOn='2027-01-20'
+  flight.quantity=40
+  const second={...structuredClone(flight),id:uid(73),clearance_id:uid(74),quantity:60,
+    legs:flight.legs.map((leg,i)=>({...leg,id:uid(60+i)})),reports:flight.reports.slice(0,2)}
+  flights.push(second)
+  const manifest=tables.shipment_plans[0]
+  tables.shipment_plans=flights.map(f=>({...manifest,id:f.id,quantity:f.quantity}))
+  calendar.planCount=2
+  flight.inspections=[{received_on:'2027-01-20',accepted:40,defective:0,recheck:false,evidence:'test'}]
+  flight.accepted=40;calendar.receivedCount=1;calendar.partial=true
+  const partial=await readPurchaseSchedule(db,{id,order})
+  assert.ok(partial.state==='read'&&partial.dates?.state==='held'&&partial.dates.acceptedOn===null&&
+    partial.dates.deliveredOn===null&&partial.dates.plans[1].japanArrivedOn==='2027-01-15')
+  second.reports.push({kind:'carrier_delivered',occurred_at:'2027-01-20T00:00:00Z'})
+  const arrived=await schedule()
+  assert.deepEqual([arrived.expectedDeliveryOn,arrived.deliveredOn,arrived.acceptedOn],[null,'2027-01-20',null])
+  second.inspections=[{received_on:'2027-01-20',accepted:60,defective:0,recheck:false,evidence:'test'}]
+  second.accepted=60;calendar.receivedCount=2;calendar.actualOn='2027-01-20';calendar.partial=false
   assert.equal((await current()).acceptedOn,'2027-01-20')
+  assert.equal((await schedule()).acceptedOn,'2027-01-20')
 })
