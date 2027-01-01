@@ -1,3 +1,4 @@
+import type { ProductKey } from '../contracts/catalog'
 import type { ApprovedOrder, OrderRef } from '../contracts/operations'
 import { staffForLeads } from '../leads/repository'
 import type { InvoiceLine } from '../process/invoice-format'
@@ -111,41 +112,93 @@ export async function readSalesOrder(db:Source<'ownerDb'>,owner:string,row:Pick<
 export type IssuedSalesPosting=Pick<Outcome,'ref'|'wonOn'|'first'|'state'|'bookedJpy'|'returnedNetJpy'|'freightNetJpy'>&
   Readonly<{ownerId:string;target:CrmTarget;edition:Edition;period:Period;invalidated:AbortSignal}>
 
+// The owner of the series names the original order explicitly and revokes
+// the entire read on a change of membership or an enquiry product change.
+// Buyer evidence is still issued separately via confirmedReorder.
+export type IssuedSalesSeries=Readonly<{
+  acquisition:OrderRef;postings:readonly IssuedSalesPosting[]
+  enquiries:readonly Readonly<{target:CrmTarget;enquiryProduct:ProductKey}>[]
+  invalidated:AbortSignal
+}>
+
 export function bindSalesPostingHistory(db:Source<'ownerDb'>,ownerId:string,
-  read:(actor:StaffScope,target:CrmTarget)=>Promise<IssuedSalesPosting|null>):SalesPartnerSource['history']{
+  read:(actor:StaffScope,target:CrmTarget)=>Promise<IssuedSalesPosting|IssuedSalesSeries|null>):SalesPartnerSource['history']{
   return async(actor,key)=>{
     if(typeof window!=='undefined'||actor.role!=='sales'||actor.actorId!==ownerId||!canonicalId(ownerId))return null
-    const target=structuredClone(key),scope=stableRecord(target)
-    const {source,observation}=await readCrmFields(db,actor,target)
-    if(observation.result==='missing'||!source.agreementId||!source.seq)return null
-    const {dealId,lead}=target,{wonOn}=observation.result
-    const ref={dealId,clientId:lead.clientId,agreementId:source.agreementId,seq:source.seq}
-    const row=await read({role:'sales',actorId:ownerId},structuredClone(target))
-    if(!row||row.ownerId!==ownerId||stableRecord(row.target)!==scope||stableRecord(row.ref)!==stableRecord(ref)||
-      row.wonOn!==wonOn||!row.edition||!row.period||!(row.invalidated instanceof AbortSignal)||row.invalidated.aborted)return null
-    const {invalidated,first,state,bookedJpy,returnedNetJpy,freightNetJpy}=row
-    const {from,through}=row.period,{invoiceRevision,saleRevision}=row.edition
-    if(!validDue(from)||!validDue(through)||from.startsWith('0000')||wonOn<from||wonOn>through)return null
-    const edition={invoiceRevision,saleRevision},stamp=stableRecord(row)
-    const order=await readRecordedOrder({
-      async agreement(sales,orderRef){
-        return (await readSalesOrder(db,sales.actorId,{target,edition},orderRef))?.order??null
-      },
-    },actor,ref,invalidated)
-    const origin=await readCrmReferral(db,actor,dealId)
-    if(origin.leadVersion!==lead.version||origin.evidenceVersion!==target.evidenceVersion||
-      actor.role!=='sales'||actor.actorId!==ownerId||stableRecord(key)!==scope||
-      row.invalidated!==invalidated||invalidated.aborted||stableRecord(row)!==stamp)return null
-    // Project only the order and its CRM pointer. A registered term is not
-    // a signed allocation; neither a fee nor a cost is inferred here.
-    const outcome:Outcome={ref,order,lead,wonOn,first,state,bookedJpy,returnedNetJpy,freightNetJpy,
-      costJpy:null,allocations:[],link:{deal_id:dealId,client_id:lead.clientId,lead_id:lead.leadId,
-        lead_version:lead.version,agreement_id:ref.agreementId,seq:ref.seq,agreed:true,
-        archived:false,mismatched:false,missing_evidence:false,
-        term_revision:origin.selectedRevision,referral_check:origin.check}}
-    projectOutcome(lead,outcome,order)
-    return {period:{from,through},invalidated,acquisition:first?ref:null,
-      cases:[{target,edition,outcome,purchase:null,recipient:null,contracts:null,expenses:null}]}
+    const selected=structuredClone(key),scope=stableRecord(selected)
+    const initial=await readCrmFields(db,actor,selected)
+    const issued=await read({role:'sales',actorId:ownerId},structuredClone(selected))
+    if(!issued||!(issued.invalidated instanceof AbortSignal)||issued.invalidated.aborted)return null
+    const group='postings' in issued
+    const postings=group?issued.postings:[issued],enquiries=group?issued.enquiries:[]
+    if(!Array.isArray(postings)||!postings.length||!Array.isArray(enquiries)||
+      !group&&('enquiries' in issued||'acquisition' in issued))return null
+    const first=postings.find(p=>p.first)
+    if(group&&('ref' in issued||!first||stableRecord(first.ref)!==stableRecord(issued.acquisition)||
+      postings.some(p=>p!==first&&(p.first!==false||p.wonOn<first.wonOn))))return null
+    const deals=new Set<string>(),agreements=new Set<string>()
+    for(const {target} of [...postings,...enquiries]){
+      if(!target||!canonicalId(target.dealId)||deals.has(target.dealId)||
+        stableRecord(target)!==stableRecord({...selected,dealId:target.dealId}))return null
+      deals.add(target.dealId)
+    }
+    if(!deals.has(selected.dealId))return null
+    const period=postings[0].period
+    if(!period||!validDue(period.from)||!validDue(period.through)||period.from.startsWith('0000'))return null
+    const {from,through}=period
+    for(const row of postings){
+      if(!row.ref||row.ownerId!==ownerId||!row.edition||!(row.invalidated instanceof AbortSignal)||
+        agreements.has(row.ref.agreementId)||stableRecord(row.period)!==stableRecord(period)||
+        row.wonOn<from||row.wonOn>through)return null
+      agreements.add(row.ref.agreementId)
+    }
+    const signals=postings.map(p=>p.invalidated),root=issued.invalidated
+    const invalidated=group?AbortSignal.any([root,...signals]):root
+    const stamp=stableRecord(issued)
+    const current=()=>!invalidated.aborted&&actor.role==='sales'&&actor.actorId===ownerId&&stableRecord(key)===scope&&
+      (!group||issued.postings===postings&&issued.enquiries===enquiries)&&
+      issued.invalidated===root&&postings.every((p,i)=>p.invalidated===signals[i])&&stableRecord(issued)===stamp
+    const cases:Case[]=[]
+    for(const row of postings){
+      if(!current())return null
+      const target=structuredClone(row.target),{dealId,lead}=target
+      const {source,observation}=dealId===selected.dealId?initial:await readCrmFields(db,actor,target)
+      if(observation.result==='missing'||!source.agreementId||!source.seq)return null
+      const {wonOn}=observation.result
+      const ref={dealId,clientId:lead.clientId,agreementId:source.agreementId,seq:source.seq}
+      if(row.wonOn!==wonOn||stableRecord(row.ref)!==stableRecord(ref))return null
+      const {first,state,bookedJpy,returnedNetJpy,freightNetJpy}=row
+      const {invoiceRevision,saleRevision}=row.edition
+      const edition={invoiceRevision,saleRevision}
+      const order=await readRecordedOrder({
+        async agreement(sales,orderRef){
+          return (await readSalesOrder(db,sales.actorId,{target,edition},orderRef))?.order??null
+        },
+      },actor,ref,invalidated)
+      const origin=await readCrmReferral(db,actor,dealId)
+      if(origin.leadVersion!==lead.version||origin.evidenceVersion!==target.evidenceVersion)return null
+      // A registered term is not a signed allocation. The separate review
+      // and accounting owners still supply any fee and cost evidence.
+      const outcome:Outcome={ref,order,lead,wonOn,first,state,bookedJpy,returnedNetJpy,freightNetJpy,
+        costJpy:null,allocations:[],link:{deal_id:dealId,client_id:lead.clientId,lead_id:lead.leadId,
+          lead_version:lead.version,agreement_id:ref.agreementId,seq:ref.seq,agreed:true,
+          archived:false,mismatched:false,missing_evidence:false,
+          term_revision:origin.selectedRevision,referral_check:origin.check}}
+      projectOutcome(lead,outcome,order)
+      cases.push({target,edition,outcome,purchase:null,recipient:null,contracts:null,expenses:null})
+    }
+    for(const enquiry of enquiries){
+      if(!current())return null
+      const target=structuredClone(enquiry.target)
+      const {source,observation}=target.dealId===selected.dealId?initial:await readCrmFields(db,actor,target)
+      if(observation.result!=='missing'||source.agreementId!==null||source.seq!==null)return null
+      const {sku,specRevision}=enquiry.enquiryProduct
+      if(typeof sku!=='string'||!sku.trim()||typeof specRevision!=='string'||!specRevision.trim())return null
+      cases.push({target,enquiryProduct:{sku,specRevision},edition:null,outcome:null,
+        purchase:null,recipient:null,contracts:null,expenses:null})
+    }
+    const acquisition=cases.find(c=>c.outcome?.first)?.outcome?.ref??null
+    return current()?{period:{from,through},invalidated,acquisition,cases}:null
   }
 }
 

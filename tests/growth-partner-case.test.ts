@@ -9,7 +9,7 @@ import { bindChannelReorder, type ConfirmedReorder } from '../src/lib/growth/cha
 import { readCreativeTask,type CampaignValues } from '../src/lib/growth/marketing'
 import { connectOutcomeRecords,type OutcomeRecords } from '../src/lib/growth/outcome-records'
 import { createPartnerDesk } from '../src/lib/growth/partner'
-import { bindSalesPostingHistory, createSalesPartner, createSalesPartnerHistory, type IssuedSalesPosting, type SalesPartnerSource } from '../src/lib/growth/partner-orders'
+import { bindSalesPostingHistory, createSalesPartner, createSalesPartnerHistory, type IssuedSalesPosting, type IssuedSalesSeries, type SalesPartnerSource } from '../src/lib/growth/partner-orders'
 import { bindIssuedSales, connectAssignedSales, type AssignedSales } from '../src/lib/growth/sales-owner'
 import { createSalesWorkflow } from '../src/lib/growth/workflow'
 import { conditions, director, facts, id, mockPlanner, pilot, reviewer } from './fixtures/growth'
@@ -301,6 +301,71 @@ test('営業の独立した計上版を一件だけ再読。返品・同額訂�
   revise({period})
   stop.abort()
   assert.equal((await read()).status,'hold')
+})
+
+test('同じ受付の初回受注と再注文だけを計上し、別商品の未成約・訂正・失効を分ける',async()=>{
+  const d=sample(),base=await d.issued.ownerDb(sales.actorId)
+  assert.ok(base)
+  const {target}=d.repeat.claim
+  const enquiry={target:{...target,dealId:id(933)},enquiryProduct:{sku:'DEMO-CUP-400',specRevision:id(934)}}
+  let agreed=false
+  const db={async query<T>(sql:string,args:(string|number)[]){
+    const fields=sql.includes('as "intakeOn"')
+    if(args[fields?3:0]!==enquiry.target.dealId)return base.query<T>(sql,args)
+    assert.equal(args[fields?0:1],sales.actorId)
+    if(fields)return {rows:[{intakeOn:'2025-01-02',recordedAt:'2025-01-02T00:00:00Z',permission:'allowed',
+      owner:sales.actorId,intakeOwner:sales.actorId,evidenceVersion:1,agreed,
+      agreementId:agreed?id(935):null,seq:agreed?1:null,wonOn:agreed?'2025-02-02':null} as T]}
+    assert.ok(sql.includes('select l.source,ld.channel'))
+    return {rows:[{source:'referral',channel:'assisted'} as T]}
+  }}
+  const period={from:'2025-01-01',through:'2025-02-28'}
+  const ownerId=sales.actorId
+  const initialStop=new AbortController()
+  const initial:IssuedSalesPosting={target:d.initial.claim.target,ref:d.initial.claim.outcome.ref,wonOn:'2025-01-05',
+    ownerId,first:true,state:'recognized',period,edition:d.initial.claim.edition,
+    bookedJpy:2533,returnedNetJpy:0,freightNetJpy:0,invalidated:initialStop.signal}
+  const revised=new AbortController()
+  const repeat:IssuedSalesPosting={target,ref:d.repeat.claim.outcome.ref,wonOn:'2025-02-01',
+    ownerId,first:false,state:'recognized',period,edition:{...d.repeat.claim.edition,saleRevision:2},
+    bookedJpy:2433,returnedNetJpy:100,freightNetJpy:0,invalidated:revised.signal}
+  const active=new AbortController()
+  const original={acquisition:initial.ref,postings:[initial,repeat],enquiries:[enquiry],invalidated:active.signal}
+  let row:IssuedSalesSeries=original
+  const history=bindSalesPostingHistory(db,ownerId,async()=>row)
+  const desk=createSalesPartnerHistory({...d.issued,ownerDb:async id=>id===ownerId?db:null,history,
+    confirmedReorder:async()=>({initial:d.initial.issued,repeat:d.repeat.issued})},d.identify)
+  const result=await desk(target.dealId)
+  assert.ok(result.status==='observed')
+  assert.deepEqual([result.bookedJpy,result.selfJpy,result.orders[1].partialReturn],[4966,2433,true])
+  const tail=result.orders[2]
+  assert.ok(tail.state==='enquiry'&&tail.product==='different'&&tail.bookedJpy===null)
+  for(const change of [
+    {acquisition:repeat.ref},{postings:[initial,repeat,repeat]},
+    {postings:[initial,{...repeat,period:{...period,through:'2025-02-27'}}]},
+    {postings:[initial,{...repeat,ref:{...repeat.ref,agreementId:initial.ref.agreementId}}]},
+    {enquiries:[{...enquiry,target:{...enquiry.target,lead:{...target.lead,clientId:id(937)}}}]},
+  ]){
+    row={...original,...change}
+    assert.equal(await history(sales,target),null)
+  }
+  row=original
+  agreed=true
+  assert.equal(await history(sales,target),null)
+  agreed=false
+  const prior=await history(sales,target)
+  revised.abort()
+  assert.ok(prior?.invalidated.aborted)
+  assert.equal(await history(sales,target),null)
+  const withdrawn=new AbortController()
+  row={...original,postings:[initial,{...repeat,edition:{...repeat.edition,saleRevision:3},
+    state:'cancelled',bookedJpy:null,invalidated:withdrawn.signal}]}
+  const reversal=await desk(target.dealId)
+  assert.ok(reversal.status==='observed'&&reversal.bookedJpy===2533&&reversal.orders[1].state==='cancelled')
+  const last=await history(sales,target)
+  active.abort()
+  assert.ok(last?.invalidated.aborted&&!withdrawn.signal.aborted)
+  assert.equal((await desk(target.dealId)).status,'hold')
 })
 
 test('担当営業本人の案件から採用明細・複数の支援を照合。訂正、再審査、取消を同じ読取で追う',async()=>{
