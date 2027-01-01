@@ -1,6 +1,7 @@
 // The unpatched workspace checks the original 100-vs-20 mismatch. Only the
 // dedicated reorder candidate uses matching 20-unit cartons from the start.
 // Neither generated example edits the original customer or sales flow.
+import {transformSync} from 'esbuild'
 import {execFileSync,spawnSync} from 'node:child_process'
 import {existsSync,readFileSync,realpathSync,unlinkSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
@@ -50,8 +51,8 @@ replaceOnce("  const firstProof=await submitVersion('V1')",`  const {openCustome
   const initial=await openCustomerProofSelection(client,proofKey)
   expect(initial.guidance).toEqual({...finding('initial'),next:'client'})
   expect(await initial.check(client,proofKey,chosen('V1',bytes))).toEqual(finding('initial'))
-  const other=await openCustomerProofSelection(foreign,proofKey)
-  expect(await other.check(foreign,proofKey,chosen('V1',bytes))).toEqual(finding('held'))
+  const otherProof=await openCustomerProofSelection(foreign,proofKey)
+  expect(await otherProof.check(foreign,proofKey,chosen('V1',bytes))).toEqual(finding('held'))
   const firstProof=await submitVersion('V1')
   expect(await initial.check(client,proofKey,chosen('V2',revisedBytes))).toEqual(finding('held'))`)
 replaceOnce("  const finalProof=await submitVersion('V2')",`  const returnedKey={...proofKey,proofId:firstProof.id}
@@ -115,6 +116,8 @@ replaceOnce("  await image('cup-received')",`  await image('cup-received')
 }
 // No imported credentials, patched application route or owner file. The
 // existing runner performs all stack guards, build, providers and teardown.
+// Check the generated names against the original fixture before building a database.
+transformSync(contents,{sourcefile:file,loader:'ts',logLevel:'silent'})
 writeFileSync(file,contents,{flag:'wx',mode:0o600})
 try{
   const run=spawnSync(process.execPath,['scripts/run-local-supabase-e2e.mjs',
