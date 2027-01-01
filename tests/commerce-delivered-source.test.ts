@@ -15,7 +15,8 @@ import { createPortalIssuer, type PortalIssuerSource } from '../src/lib/commerce
 import { createPricedPortalIssuer, type PortalPricingRecords } from '../src/lib/commerce/portal-pricing'
 import { createOwnerPortalAction, createPortalOwnerSource, portalBuyerSql, portalOrderSql,
   type PortalOwnerSource, type PortalPublications, type PortalPublicationRecords } from '../src/lib/commerce/portal-originals'
-import { readCustomerInstalments, type InvoiceInstalmentRecords, type InvoiceInstalments } from '../src/lib/commerce/instalments'
+import { readCustomerInstalments, type InvoiceInstalmentRecords, type InvoiceInstalments,
+  type PublishedInstalmentOffer } from '../src/lib/commerce/instalments'
 import { readInvoiceInstalments, readPaymentInstalments, readIssuedInstalments, readPortalInstalments, type IssuedInstalmentSources, type PortalInstalmentSources } from '../src/lib/commerce/portal-instalments'
 import type { ReorderPort } from '../src/lib/commerce/reorder'
 import { sampleChoices, sampleShop } from './fixtures/commerce'
@@ -2128,6 +2129,20 @@ test('invoice connects the original unpaid order to its own schedule without cha
         assert.equal(result.state,'read')
         assert.deepEqual(result,{...initial,source:'record',tag:result.tag})
         assert.deepEqual(await show(result.tag),result)
+        // Keep the lender's schedule intact. A wrapper cannot turn a
+        // demonstration or a different contract edition into this invoice.
+        const supplied={...schedule.offer,source:schedule.source,terms:structuredClone(contract)}
+        const withSchedule=(offer:PublishedInstalmentOffer)=>
+          ({...issued,buyerTerms:async()=>page([{...schedule,offer}])})
+        const full=await readInvoiceInstalments(db,invoice,context,withSchedule(supplied))
+        assert.equal(full.state,'read')
+        assert.deepEqual(full,{...result,tag:full.tag})
+        const demo=await records.offer(contract)
+        assert.ok(demo)
+        for(const wrong of [demo,{...supplied,terms:{...contract,revision:2}}]){
+          assert.deepEqual(await readInvoiceInstalments(db,invoice,context,withSchedule(wrong)),hold)
+          assert.deepEqual(await readInvoiceInstalments(db,invoice,context,withSchedule(wrong),full.tag),changed)
+        }
         const packet:Record<string,unknown>={...snapshot}
         delete packet.deal_id
         delete packet.client_id

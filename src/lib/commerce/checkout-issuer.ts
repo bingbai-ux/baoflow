@@ -5,6 +5,7 @@ import { sameBuyer, stableStamp } from './checkout'
 import { createCheckoutCustody, type InitialConfirmation, type InitialIssuer, type InitialIssuerRecord } from './checkout-custody'
 import type { InitialReceiptRecovery, InitialReceiptTicket } from './checkout-recovery'
 import type { CheckoutPublications } from './checkout-originals'
+import type { PortalPricingRecords } from './portal-pricing'
 import { validDeadline } from './period'
 
 type Key=Readonly<Omit<InitialIssuerRecord,'confirmation'>>
@@ -18,14 +19,20 @@ type Permission=Readonly<{
 // Matched against the reviewed supplier reply, never the shopper's entries.
 // Keep the supplier identity and agreement reference on the server.
 export type ReviewedQuotation=Readonly<{
-  factoryId:string;quoteId:string;priceRevision:string;quantity:number
+  factoryId:string;factoryReviewId:string;quoteId:string;priceRevision:string;quantity:number
+}>
+
+// The proof owner supplies its current selection. The approved price and
+// destination are independent and never flow into the product reader.
+type InitialRelease=Pick<NonNullable<PortalPricingRecords['adoption']>,'product'|'factory'> & Readonly<{
+  factoryReviewId:string;minimumUnits:number;proof:NonNullable<Awaited<ReturnType<InitialIssuer['proof']>>>
 }>
 
 // These independent readers are private server dependencies. They must keep
 // the exact editions pinned through commit. Any replacement retires the
 // corresponding signal. The lookup grant never authorizes a write.
 export interface InitialPublicationAuthority extends Pick<InitialReceiptRecovery,'original'|'permit'>{
-  proof(sql:Sql,owner:ClientScope,dealId:string,selected:ReviewedQuotation):ReturnType<InitialIssuer['proof']>
+  release(sql:Sql,owner:ClientScope,dealId:string,selected:ReviewedQuotation):Promise<InitialRelease|null>
   issuance(sql:Sql,owner:ClientScope,dealId:string):Promise<Permission|null>
 }
 
@@ -44,7 +51,7 @@ async function resolve(sql:Sql,key:Key,action:'read'|'save'|'cancel'|'receipt',
   return row
 }
 
-export function initialReceiptStore(source:Omit<InitialPublicationAuthority,'proof'>&Pick<InitialIssuer,'proof'>,now:()=>number)
+export function initialReceiptStore(source:Omit<InitialPublicationAuthority,'release'>&Pick<InitialIssuer,'proof'>,now:()=>number)
   :Required<Pick<CheckoutPublications,'custody'|'recovery'>>{
   const custody:NonNullable<CheckoutPublications['custody']>=async(sql,owner,dealId)=>{
     const grant=await source.issuance(sql,owner,dealId)

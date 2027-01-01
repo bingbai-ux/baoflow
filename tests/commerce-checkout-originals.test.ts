@@ -518,6 +518,7 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   Object.assign(pages.pricing.rows[0].price,{factoryReviewId,minimumUnits:100})
   const offer=structuredClone({product,packing:factory.packing,price:pages.pricing.rows[0].price})
   const supply={factoryId:factory.factoryId,factoryReviewId}
+  const released={factoryReviewId,minimumUnits:100,...structuredClone({product,factory}),proof}
   const shipping={...supply,issuerId:publishers.delivery}
   Object.assign(pages.delivery,{origin:shipping})
   const answer={...pages.pricing,revision:'F1',origin:{...supply,issuerId:publishers.factory},
@@ -603,13 +604,13 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
         assert.deepEqual([owner,id],[buyer,dealId])
         return {key:identity,invalidated:issue.signal,purpose:'initial-confirmation',validUntil,decisionDigest}
       },
-      async proof(sql,owner,id,selected){
+      async release(sql,owner,id,selected){
         assert.ok(shared.owns(sql))
         assert.deepEqual([owner,id],[buyer,dealId])
         const {quoteId,quantity}=price.tiers[0]
-        assert.deepEqual(selected,{factoryId:factory.factoryId,quoteId,priceRevision:price.priceRevision,quantity})
+        assert.deepEqual(selected,{factoryId:factory.factoryId,factoryReviewId,quoteId,priceRevision:price.priceRevision,quantity})
         assert.ok(Object.isFrozen(selected))
-        return proof
+        return released
       },
       original(sql,owner,id){assert.ok(shared.owns(sql));return permission.read.original(sql,owner,id)},
       permit(sql,owner,id){assert.ok(shared.owns(sql));return permission.read.permit(sql,owner,id)},
@@ -654,7 +655,8 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   }
   // The issuer's retained decision must identify the actual source of both
   // records. Equal money and a reused edition number are insufficient.
-  for(const [record,change] of [[shipping,{issuerId:'other'}],[shipping,{factoryReviewId:crypto.randomUUID()}],
+  for(const [record,change] of [[released,{factoryReviewId:crypto.randomUUID()}],[released,{minimumUnits:50}],
+    [shipping,{issuerId:'other'}],[shipping,{factoryReviewId:crypto.randomUUID()}],
     [answer.origin,{factoryId:'other'}],[answer.origin,{issuerId:'other'}],
     [answer,{revision:'F2'}],[pages.delivery,{status:'pending'}],[pages.delivery,{revision:'D2'}]] as const){
     const before={...record}

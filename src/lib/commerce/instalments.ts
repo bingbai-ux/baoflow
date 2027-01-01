@@ -162,12 +162,17 @@ export interface InvoiceInstalments extends Omit<InstalmentReader,'agreement'> {
 // Both owners invalidate their snapshot on any change, even if later undone.
 type Lookup=Pick<Link,'actorId'|'invoiceId'> & Pick<Order,'clientId'|'dealId'>
 type Binding=Pick<Link,'invoiceId'|'approvalId'|'issuerId'|'variantId'|'quoteId'|'balanceRevision'|'terms'|'conditionsVersion'>
+type Origin='record'|'synthetic'
 type Original<T>=(lookup:Lookup)=>Promise<Readonly<{invalidated:AbortSignal;record:Readonly<T & {
-  source:'record'|'synthetic';lenderId:string;key:Binding
+  source:Origin;lenderId:string;key:Binding
 }>}>|null>
+// The publisher can supply the full schedule without stripping its own
+// provenance. The enclosing publication must still identify the same terms.
+export type PublishedInstalmentOffer=Omit<InstalmentOffer,'source'|'terms'> &
+  Readonly<{source?:Origin;terms?:Terms}>
 export interface InvoiceInstalmentRecords extends Omit<InvoiceInstalments,'offer'> {
   contract:Original<{status:'approved'|'pending'|'withdrawn';validFrom:string;validUntil:string}>
-  buyerTerms:Original<{payer:'customer'|'merchant'|null;offer:Omit<InstalmentOffer,'source'|'terms'>}>
+  buyerTerms:Original<{payer:'customer'|'merchant'|null;offer:PublishedInstalmentOffer}>
 }
 
 async function publishedTerms(records:InvoiceInstalmentRecords,grant:Link){
@@ -189,7 +194,10 @@ async function publishedTerms(records:InvoiceInstalmentRecords,grant:Link){
   const buyer=structuredClone(conditions.record)
   if(buyer.source!==source||buyer.lenderId!==lenderId||!same(key,buyer.key)||buyer.payer!=='customer'||
     buyer.offer.status!=='confirmed'||buyer.offer.customerFeeJpy==null)return null
-  const offer={...buyer.offer,source,terms:buyer.key.terms}
+  // Never relabel a synthetic schedule or replace a different contract
+  // revision just because its amounts and dates match the current invoice.
+  const offer={source,terms:buyer.key.terms,...buyer.offer}
+  if(offer.source!==source||!same(offer.terms,terms))return null
   const buyerSignal=conditions.invalidated
   const active=(now:number)=>Number.isSafeInteger(now)&&now>=start&&now<Date.parse(validUntil)&&
     agreement.invalidated===agreementSignal&&!agreementSignal.aborted&&conditions.invalidated===buyerSignal&&!buyerSignal.aborted

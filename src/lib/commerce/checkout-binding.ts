@@ -7,7 +7,7 @@ import { createCheckoutPublications, type InitialCheckoutSources, type InitialCu
 import { reviewFingerprint } from './draft'
 import { validDeadline } from './period'
 
-type Sql=Parameters<InitialPublicationAuthority['proof']>[0]
+type Sql=Parameters<InitialPublicationAuthority['release']>[0]
 type Records=Omit<InitialCheckoutSources,'ownerDb'|'now'|'custody'|'recovery'>
 type Host=Pick<CheckoutPublications,'ownerDb'|'now'> & {
   ownerEdition(sql:Sql,owner:ClientScope):Promise<string>
@@ -17,7 +17,7 @@ type Pin={verify():void;refresh():Promise<void>}
 type Supply={
   grant:NonNullable<Awaited<ReturnType<InitialPublicationAuthority['issuance']>>>
   factory:NonNullable<Awaited<ReturnType<NonNullable<Records['factory']>>>>
-  quotations:readonly ReviewedQuotation[]
+  inspection:NonNullable<Awaited<ReturnType<InitialPublicationAuthority['release']>>>['proof']
   factoryRead:boolean
   adoption:NonNullable<Awaited<ReturnType<Records['adoption']>>>
   delivery:NonNullable<Awaited<ReturnType<Records['delivery']>>>
@@ -80,7 +80,7 @@ export function pinInitialCheckout(records:Records,authority:InitialPublicationA
     const {approval}=review
     const item=approval?.adopted[0],publishers=approval?.publishers
     const factoryId=item?.factory.factoryId,factoryReviewId=item?.price.factoryReviewId
-    if(!factory||!quotation||!item||!factoryId||!approval?.inspection||approval.adopted.length!==1||review.lines.length!==1||
+    if(!factory||!quotation||!item||!factoryId||!factoryReviewId||!approval?.inspection||approval.adopted.length!==1||review.lines.length!==1||
       !publishers||publishers.factory===publishers.quotation||
       ![publishers.factory,publishers.delivery,publishers.quotation,approval.editions.factory,approval.editions.delivery,
         approval.editions.quotation,approval.editions.adoption,factoryId,factoryReviewId,page.revision].every(label))return quote
@@ -98,7 +98,7 @@ export function pinInitialCheckout(records:Records,authority:InitialPublicationA
       const {quantity,unit,unitJpy,netJpy,grossJpy,specRevision}=tiers[0]
       if(tiers[0].priceRevision!==priceRevision||!validQuantity(quantity)||quantity<minimumUnits||
         unit!==item.product.unit||specRevision!==item.product.specRevision||!validQuantity(grossJpy))return quote
-      quotations.push(Object.freeze({factoryId,quoteId,priceRevision,quantity}))
+      quotations.push(Object.freeze({factoryId,factoryReviewId,quoteId,priceRevision,quantity}))
       prices.push({id:quoteId,deal_id:id,factory_id:factoryId,spec_revision:specRevision,price_revision:priceRevision,
         quantity,quantity_unit:unit,moq:minimumUnits,selling_price_jpy:unitJpy,
         total_billing_jpy:netJpy,total_billing_tax_jpy:grossJpy})
@@ -141,10 +141,28 @@ export function pinInitialCheckout(records:Records,authority:InitialPublicationA
         return rows.length===1&&Object.keys(rows[0]).length===Object.keys(price).length&&
           stableStamp(rows)===stableStamp([price])
       }))return quote
-    // Return these same watched pages for projection. The existing reader
-    // checks the actual offers, rates and tiers. Save and cancel reload all
-    // the raw records and revalidate both signals right up to commit.
-    supply.set(sql,{grant,quotations,factory:answer,factoryRead:false,delivery:terms,adoption:catalog})
+    // One proof may cover multiple quantity tiers. Match every selected
+    // tier to the separately issued factory review before presenting money.
+    // Re-open the same originals before committing a save or cancellation.
+    const signals:AbortSignal[]=[]
+    const expected=stableStamp([{product:item.product,factory:item.factory,factoryReviewId,minimumUnits}])
+    let inspection:Supply['inspection']|undefined
+    for(const selected of quotations){
+      const read=watch(async(sql,owner,id)=>{
+        const record=await authority.release(sql,owner,id,selected)
+        if(!record)return null
+        const {proof,...supply}=record
+        if(stableStamp([supply])!==expected)return null
+        return proof
+      })
+      const proof=await read(sql,owner,id)
+      if(!proof||inspection&&stableStamp([proof])!==stableStamp([inspection]))return quote
+      signals.push(proof.invalidated)
+      inspection??=proof
+    }
+    if(!inspection)return quote
+    supply.set(sql,{grant,inspection:{...inspection,invalidated:AbortSignal.any(signals)},
+      factory:answer,factoryRead:false,delivery:terms,adoption:catalog})
     // Include the independently issued window in the reviewed version. Use
     // the existing commit-time expiry check for the shorter of both windows.
     const revision=stableStamp([digest,sale.issuerId,sale.revision,sale.validFrom,sale.validUntil])
@@ -152,22 +170,7 @@ export function pinInitialCheckout(records:Records,authority:InitialPublicationA
   }
   const store=initialReceiptStore({
     issuance:async sql=>supply.get(sql)?.grant??null,
-    async proof(sql,owner,id){
-      const scope=supply.get(sql)
-      check(scope)
-      // Keep an independent pin through commit for every approved quantity.
-      // A single inspection can cover several tiers only if all agree.
-      const signals:AbortSignal[]=[]
-      let original:Awaited<ReturnType<typeof authority.proof>>=null
-      for(const selected of scope.quotations){
-        const read=watch((sql,owner,id)=>authority.proof(sql,owner,id,selected))
-        const proof=await read(sql,owner,id)
-        if(!proof||original&&stableStamp([proof])!==stableStamp([original]))return null
-        signals.push(proof.invalidated)
-        original??=proof
-      }
-      return original&&{...original,invalidated:AbortSignal.any(signals)}
-    },
+    proof:async sql=>supply.get(sql)?.inspection??null,
     original:authority.original.bind(authority),permit:authority.permit.bind(authority),
   },host.now)
   return createCheckoutPublications({
