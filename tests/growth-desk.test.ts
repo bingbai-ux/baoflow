@@ -57,7 +57,8 @@ async function scenario(db:PGlite){
   const services:DeskServices={
     policy:pilot,
     claimed:{lease,target,reviewerId:reviewer.actorId},
-    reviewRequest:async(actor,deal)=>actor===reviewer.actorId&&deal===target.dealId?event.eventId:null,
+    reviewRequest:async(actor,deal,tx)=>actor!==reviewer.actorId||deal!==target.dealId?null:
+      tx?{requestId:event.eventId,revoked:new AbortController().signal}:event.eventId,
     planner:{...mockPlanner,async generate(input,signal){
       trace.calls++
       return mockPlanner.generate(input,signal)

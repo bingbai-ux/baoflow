@@ -17,6 +17,7 @@ export type { Draft, Assessment } from './archive'
 type Snapshot = Readonly<{record:Opportunity; product:Product}>
 export type SalesSource = LeadReader & DraftReader & {
   readonly crmTarget?:CrmTarget
+  readonly initialAssignment?:ReviewerCheck
   readonly reviewAssignment?:ReviewerCheck
   current:()=>Promise<Snapshot>
   // Optional for an existing CRM enquiry. Include these records and their
@@ -388,6 +389,9 @@ export class SalesFlow {
       throw Error('新しい版の修正依頼が必要です。担当者が引き取ってください')
 
     requireTool(this.assignment,'assign-draft')
+    const pin=this.source.initialAssignment
+    const initial=pin&&this.#crm&&archive?.forCrm?.(this.#crm,scope)
+    if(pin&&typeof initial?.finishAssigned!=='function')throw Error('初回原稿の保存時に審査割当を確認できません')
     const lease=await this.source.lookup(job)
     remainingLease(lease,job,this.source.now())
     const entry:Reservation={...binding,attempt:lease!.attempts,clientId:r.ref.clientId,contactTag:r.evidence.contact_tag!,
@@ -409,7 +413,8 @@ export class SalesFlow {
       if(archive){
         const charge=this.engine.history.find(row=>row.job.request_id===job.request_id && row.result==='received')
         if(!charge)throw Error('利用量が不明です')
-        await archive.finish(entry,draft,charge.units)
+        if(initial&&pin)await initial.finishAssigned(entry,draft,charge.units,pin)
+        else await archive.finish(entry,draft,charge.units)
         if(this.#crm)this.#match({binding,event,draft,attempt:entry.attempt},await this.#saved(binding))
         await this.#confirm(event,scope,stamp)
       }

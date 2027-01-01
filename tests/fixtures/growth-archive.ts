@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { bindingRecord, inOrder, receiptInOrder, stableRecord, type Assessment, type Binding, type GrowthArchive, type Reservation, type Saved } from '../../src/lib/growth/archive'
+import { bindingRecord, inOrder, receiptInOrder, stableRecord, type Assessment, type Binding, type Draft, type GrowthArchive, type Reservation, type Saved } from '../../src/lib/growth/archive'
 import { crmDecisions } from '../../src/lib/growth/crm-save'
 import { canonicalId, type Assignment, type LeadEvent } from '../../src/lib/growth/lead'
 import { AgentExercise, type DraftLease, type ExerciseModel, type PilotPolicy } from '../../src/lib/growth/engine'
@@ -121,6 +121,17 @@ async function withdraw(tx:Transaction,requestId:string){
   await tx.query('insert into test_growth.withdrawals(request) values($1) on conflict do nothing',[requestId])
 }
 
+async function finish(tx:Transaction,e:Reservation,draft:Draft,used:number){
+  await lock(tx,e)
+  const saved=await tx.query<{job:string}>(`update test_growth.drafts set units=$1,draft=$2,state='received',draft_hash=$6
+    where request=$3 and binding=$4 and state='reserved' and attempt=$5 and units>=$1 returning job`,
+    [used,draft,e.job.request_id,key(e),e.attempt,recorded(e,used,draft)])
+  if(saved.rows.length!==1||draft.requestId!==e.job.request_id||draft.writerId!==e.job.owner_id ||
+     draft.revision!==e.job.revision||draft.assignment!==e.assignment)
+    throw Error('処理量と受付が照合できません')
+  await tx.query("select bao_jobs.finish($1,$2,'done',$3)",[saved.rows[0].job,e.attempt,draft.requestId])
+}
+
 export function archiveFor(db:ExerciseDB):GrowthArchive {
   const readLocked:GrowthArchive['decide']=(binding,check)=>db.transaction(async tx=>{
     await lock(tx,binding)
@@ -128,7 +139,10 @@ export function archiveFor(db:ExerciseDB):GrowthArchive {
   })
   return {
     forCrm:(target,actor)=>crmDecisions(db,{
-      reread:current,
+      // Only #11's isolated candidate serializes all enqueue calls on this
+      // key. Production needs an agreed, narrower writer contract.
+      initialReceipt:[813732,1],
+      finish,reread:current,
       async load(tx,b){
         await lock(tx,b)
         return current(tx,b)
@@ -198,16 +212,7 @@ export function archiveFor(db:ExerciseDB):GrowthArchive {
         [j.request_id,result.rows[0].id,e.attempt,key(e),e.clientId,e.contactTag,previous,e.policy.unitsPerCall,reserved,
           digest(e.stamp),e.assignment])
     }),
-    finish:(e,draft,used)=>db.transaction(async tx=>{
-      await lock(tx,e)
-      const saved=await tx.query<{job:string}>(`update test_growth.drafts set units=$1,draft=$2,state='received',draft_hash=$6
-        where request=$3 and binding=$4 and state='reserved' and attempt=$5 and units>=$1 returning job`,
-        [used,draft,e.job.request_id,key(e),e.attempt,recorded(e,used,draft)])
-      if(saved.rows.length!==1||draft.requestId!==e.job.request_id||draft.writerId!==e.job.owner_id ||
-         draft.revision!==e.job.revision||draft.assignment!==e.assignment)
-        throw Error('処理量と受付が照合できません')
-      await tx.query("select bao_jobs.finish($1,$2,'done',$3)",[saved.rows[0].job,e.attempt,draft.requestId])
-    }),
+    finish:(e,draft,used)=>db.transaction(tx=>finish(tx,e,draft,used)),
     hold:e=>db.transaction(async tx=>{
       // Use the same lock order even during recovery. A policy stop must
       // never prevent us from preserving an unknown result.

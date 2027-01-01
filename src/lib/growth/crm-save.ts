@@ -1,4 +1,5 @@
-import { inOrder, receiptInOrder, stableRecord, type Assessment, type Binding, type CrmDecisions, type ReviewerCheck, type Saved } from './archive'
+import { inOrder, receiptInOrder, stableRecord, type Assessment, type Binding, type CrmDecisions,
+  type Draft, type Reservation, type ReviewerCheck, type Saved } from './archive'
 import { CrmReadError, readCrmFields, type CrmTarget } from './crm'
 import { requireReview } from './review'
 import { databaseTime } from './clock'
@@ -10,6 +11,11 @@ import type { StaffScope } from '../contracts/work'
 type Transaction={query<T>(sql:string,params?:unknown[]):Promise<{rows:T[]}>}
 type Database={transaction<T>(run:(tx:Transaction)=>Promise<T>):Promise<T>}
 type Storage={
+  // Private writer coordination key. The storage adapter cannot supply SQL.
+  initialReceipt:readonly [number,number]
+  // Lock the reservation and stage the exact charge, draft and #11 result
+  // together. Commit belongs to guarded(), not to this storage operation.
+  finish(tx:Transaction,entry:Reservation,draft:Draft,used:number):Promise<void>
   // Lock and verify the original bindingRecord digest, draft, prior verdict and any hold.
   load(tx:Transaction,b:Binding):Promise<Saved|null>
   reread(tx:Transaction,b:Binding):Promise<Saved|null>
@@ -130,11 +136,13 @@ function boundExpiry(binding:Binding):string{
 }
 
 type Checked=Awaited<ReturnType<typeof permitted>>
+type Initial={entry:Reservation;draft:Draft;used:number;check:ReviewerCheck}
 export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:StaffScope,
   assignment?:ReviewerCheck):CrmDecisions{
   const fixed=structuredClone(target)
   const {actorId,role}=actor
-  async function guarded<T>(b:Binding,use:(tx:Transaction,row:Checked,until:string)=>Promise<T>,submitted?:Assessment):Promise<T>{
+  async function guarded<T>(b:Binding,use:(tx:Transaction,row:Checked,until:string)=>Promise<T>,
+    submitted?:Assessment,initial?:Initial):Promise<T>{
     const limit=b.policy.timeoutMs
     if(!Number.isSafeInteger(limit)||limit<1||limit>30_000)throw new CrmReadError('unavailable')
     const expires=performance.now()+limit
@@ -143,20 +151,31 @@ export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:
       if(!Number.isSafeInteger(ms)||ms<1||ms>limit)throw new CrmReadError('unavailable')
       return ms
     }
+    const pin=initial?.check??assignment
+    const receiptKey=initial?[...storage.initialReceipt]:null
+    if(receiptKey&&(receiptKey.length!==2||receiptKey.some(n=>!Number.isInteger(n)||n< -2147483648||n>2147483647)))
+      throw new CrmReadError('unavailable')
     let revoked:AbortSignal|undefined
     const requireAssigned=()=>{
-      if(assignment&&(!(revoked instanceof AbortSignal)||revoked.aborted))
+      if(pin&&(!(revoked instanceof AbortSignal)||revoked.aborted))
         throw Error('審査担当の割当を確認できません')
     }
     const outcome=await db.transaction(async connection=>{
       const {tx,aborted}=timedTransaction(connection,remaining)
-      const row=await storage.load(tx,b)
+      if(initial)await storage.finish(tx,initial.entry,initial.draft,initial.used)
+      const row=initial?await storage.reread(tx,b):await storage.load(tx,b)
       if(!row)throw Error('保存済みの下書きを確認してください')
-      await tx.query('savepoint growth_permission')
+      if(initial){
+        if(row.attempt!==initial.entry.attempt||row.assessment||row.previous||row.prior||
+           stableRecord(row.draft)!==stableRecord(initial.draft))throw new CrmReadError('mismatch')
+      }else await tx.query('savepoint growth_permission')
       const hold=async(error:unknown)=>{
         // Roll back the entire attempt. A fresh read of the same receipt
         // is required; neither the old decision nor the hold is changed.
         if(aborted() || interrupted(error))throw new CrmReadError('unavailable')
+        // No prior receipt exists on creation. Roll back the draft, charge
+        // and job completion. SalesFlow then holds the original reservation.
+        if(initial)throw error
         // The original receipt lock survives rolling back this operation.
         await tx.query('rollback to savepoint growth_permission')
         await storage.withdraw(tx,b)
@@ -178,14 +197,26 @@ export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:
       // Pin the assignment on this connection after the receipt read or
       // staged verdict. Losing the reviewer rolls back this operation without
       // marking the customer as withdrawn. No host lookup under the barrier.
-      if(assignment)revoked=await assignment(tx)
+      if(pin)revoked=await pin(tx)
       requireAssigned()
       try{
         // #9 can suppress another company through a shared phone/address.
-        // No shared writer key exists. Acquire the table barrier last: no
-        // business callback, draft write or storage reread while holding it.
+        // No shared contact key exists. No business callback, draft write
+        // or storage adapter call while holding the permission barrier.
         await tx.query('lock table only bao_evidence.entries in share mode')
         await readCrmFields(tx,{actorId:b.job.owner_id,role:'sales'},fixed)
+        if(receiptKey){
+          // Take the short, nonblocking registration guard last. A separate
+          // READ COMMITTED statement must see enqueues committed before it.
+          const lock=await tx.query<{pinned:boolean}>(
+            'select pg_try_advisory_xact_lock_shared($1::integer,$2::integer) as pinned',receiptKey)
+          if(lock.rows.length!==1||lock.rows[0]?.pinned!==true)throw new CrmReadError('unavailable')
+          const {owner_id,source_id,revision,request_id}=b.job
+          const {rows}=await tx.query<{request_id:string}>(`select request_id from bao_jobs.work
+            where owner_id=$1 and source_id=$2 and revision=$3 and kind='draft' limit 2`,
+            [owner_id,source_id,revision])
+          if(rows.length!==1||rows[0]?.request_id!==request_id)throw new CrmReadError('mismatch')
+        }
         const at=await databaseTime(tx)
         if(at<checked.times.read)throw new CrmReadError('chronology')
         if(!withinRights(until,at))throw new CrmReadError('permission')
@@ -225,6 +256,12 @@ export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:
     },submitted)
   }
   return {
+    async finishAssigned(entry,draft,used,check){
+      if(role!=='sales'||actorId!==entry.job.owner_id||entry.prior||typeof check!=='function')
+        throw Error('初回原稿の担当・割当を照合してください')
+      entry=structuredClone(entry)
+      await guarded(entry,async()=>undefined,undefined,{entry,draft:structuredClone(draft),used,check})
+    },
     forReviewer(check){
       if(role!=='admin'||typeof check!=='function')throw Error('審査担当を照合してください')
       return crmDecisions(db,storage,fixed,{actorId,role},check)

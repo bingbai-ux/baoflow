@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto'
 import { staffForLeads } from '../leads/repository'
 import type { StaffScope } from '../contracts/work'
-import { stableRecord, type GrowthArchive } from './archive'
+import { stableRecord, type GrowthArchive, type ReviewerCheck } from './archive'
 import { assignedProjectFrom, crmDraftReader, CrmReadError, type CrmTarget, type readCrmFields } from './crm'
 import { salesClock } from './clock'
 import { AgentExercise, type DraftLease, type ExerciseModel, type PilotPolicy } from './engine'
@@ -168,12 +168,14 @@ export function createSalesDesk(services:DeskServices,identify:()=>Promise<Princ
     // A new preparation validates a running lease. A replay reopens a
     // completed job instead. Observe the same lookup without polling again.
     let running=false,attempt:number|undefined
+    const pinReviewer:ReviewerCheck=async tx=>{
+      const pin=await services.reviewRequest?.(reviewerId,dealId,tx)
+      if(!pin||typeof pin==='string'||pin.requestId!==requestId)throw new Unassigned()
+      return pin.revoked
+    }
     const source:SalesSource={...reader,archive,...salesClock(ownerDb),
-      reviewAssignment:caseUse&&role==='admin'?async tx=>{
-        const pin=await services.reviewRequest?.(actorId,dealId,tx)
-        if(!pin||typeof pin==='string'||pin.requestId!==requestId)throw new Unassigned()
-        return pin.revoked
-      }:undefined,
+      initialAssignment:preparing?pinReviewer:undefined,
+      reviewAssignment:caseUse&&role==='admin'?pinReviewer:undefined,
       async current(){
         if(!preparing)return task.current()
         // Resolve again at the flow's existing checks before/after generation.

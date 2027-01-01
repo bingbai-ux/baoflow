@@ -43,7 +43,10 @@ export function receiptInOrder(row:Saved){
 // keep the assignment pinned through commit. Never accept it from the form.
 export type ReviewerCheck=(tx:Parameters<typeof readCrmFields>[0])=>Promise<AbortSignal>
 type Decisions=Pick<GrowthArchive,'read'|'assess'|'decide'>
-export type CrmDecisions=Decisions & {forReviewer(check:ReviewerCheck):Decisions}
+export type CrmDecisions=Decisions & {
+  forReviewer(check:ReviewerCheck):Decisions
+  finishAssigned(entry:Reservation,draft:Draft,used:number,check:ReviewerCheck):Promise<void>
+}
 
 // One companion to the existing job; never a worker, replacement CRM, or delivery queue.
 // The adapter must recheck a lease inside the same transaction as the reservation,

@@ -498,7 +498,7 @@ async function stoppedBeforeAcknowledgement(project){
 // runs #9 as authenticated for each actor. The first keeps the sales uid
 // and the fixture's private archive privileges, never granted to either user.
 // No production assignment source or staff login is exercised here.
-async function assignedDesk(left,crm,writer,sample){
+async function assignedDesk(left,crm,writer,sample,interrupt){
   const before=calls
   const {event,target,evidence,receipt}=sample
   const {lead,dealId}=target
@@ -540,6 +540,32 @@ async function assignedDesk(left,crm,writer,sample){
   const missing=createSalesDesk({...services,claimed,reviewRequest:undefined},seller)
   assert.deepEqual(await missing.prepareAssigned(request),hold('unavailable'))
   assert.equal(calls,before)
+  if(interrupt){
+    step='CRM desk interruption between staging and first commit'
+    let pinned=false
+    const interrupted=createSalesDesk({...services,claimed,async reviewRequest(actor,deal,tx){
+      const pin=await services.reviewRequest(actor,deal,tx)
+      if(!tx||!pin)return pin
+      const {rows}=await tx.query(`select d.request from test_growth.drafts d join bao_jobs.work w on w.id=d.job
+        where d.request=$1 and d.state='received' and d.units=2 and w.status='done' and w.result_id=d.request`,[request])
+      assert.deepEqual(rows,[{request}])
+      const current=await interrupt(pin)
+      pinned=true
+      return current
+    }},seller)
+    const result=await interrupted.prepareAssigned(request)
+    assert.equal(pinned,true)
+    assert.equal(result.state,'hold')
+    assert.equal('text' in result,false)
+    assert.equal(calls,before+1)
+    const held={draft:null,assessment:null,original:null,held:false,handed:null,
+      status:'review',result:null,attempts:1,units:pilot.unitsPerCall}
+    assert.deepEqual(await receipt(left),held)
+    assert.equal((await worker.prepareAssigned(request)).state,'hold')
+    assert.deepEqual(await receipt(left),held)
+    assert.equal(calls,before+1)
+    return
+  }
   step='CRM desk prepares the existing claim once'
   assert.deepEqual(await worker.prepareAssigned(request),saved)
   assert.deepEqual(await worker.prepareAssigned(request),hold('existing'))
@@ -720,6 +746,36 @@ async function crmWithdrawal(project,scenario='handoff'){
     await first.sql('reset role')
     step='CRM draft claim'
     await sample.claim(left)
+    if(scenario==='unassigned'||scenario==='duplicate'){
+      // Separate fixture backend. Return to the authenticated sales role
+      // before another CRM read. Neither staff login gets archive access.
+      const duplicate=scenario==='duplicate'
+      let observed=false
+      await assignedDesk(left,crm,writer,sample,async pin=>{
+        await second.sql('reset role')
+        try{
+          const other=await receipt(right)
+          assert.equal(other.draft,null)
+          assert.equal(other.units,pilot.unitsPerCall)
+          assert.equal(other.status,'running')
+          if(duplicate){
+            const newId=id(983)
+            assert.notEqual(newId,sample.event.eventId)
+            await right.query("select bao_jobs.enqueue($1,'draft',$2,$3,$4)",
+              [sales.actorId,newId,lead.leadId,lead.version])
+            assert.equal(await second.sql("select count(*) from bao_jobs.work where kind='draft'"),'2')
+          }
+          observed=true
+          // The reviewer directory is synthetic. Only the competing job
+          // and its visibility are database-backed evidence in this fixture.
+          return duplicate?pin:null
+        }finally{await second.sql(actor)}
+      })
+      assert.equal(observed,true)
+      assert.equal(await first.sql(total),'1|'+pilot.unitsPerCall+'|0')
+      assert.equal(await first.sql("select count(*) from bao_jobs.work where status='done'"),'0')
+      return
+    }
     if(scenario==='desk'){
       step='CRM desk reads the existing job and case'
       await assignedDesk(left,crm,writer,sample)
@@ -880,5 +936,9 @@ await isolated(marketing)
 await isolated(salesWithdrawal)
 await isolated(stoppedBeforeAcknowledgement)
 console.log('PASS isolated growth: marketing 5 verified waits including a rejected stale cost write, sales 1 withdrawal wait. Each used 2 backends, 1 reviewed draft, 2/5 units. Marketing resumed with one review on the next JST day. Synthetic budget 600 to 0 to 600 held the pending decision, 0 gave no proposal, only revision 3 allowed 300 after reconnect. Licence expiry and sales stop each persisted one withdrawal. Sales stop after committed review and before acknowledgement preserved the verdict, blocked current use and replay. All three sandboxes removed.')
+await isolated(project=>crmWithdrawal(project,'unassigned'))
+console.log('PASS CRM first draft / synthetic assignment withdrawn during staging. Other connection saw no draft. No completed job or regeneration. Reservation held for review.')
+await isolated(project=>crmWithdrawal(project,'duplicate'))
+console.log('PASS CRM first draft / same lead and revision enqueued on a second backend during staging. No completed job or regeneration. Reservation held for review.')
 await isolated(project=>crmWithdrawal(project,'desk'))
 console.log('PASS CRM desk: 2 backends, synthetic assignment and identity, authenticated CRM reads, one claim, one generation, 2 units. Revoked assignment rolled back. Independent review, internal handoff and text-free reopen verified. Sandbox removed.')

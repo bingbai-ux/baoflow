@@ -89,7 +89,7 @@ test('営業案件 | 画面から受付番号を渡さず同じ原稿だけを�
       let calls=0
       const claimed={lease,target,reviewerId:reviewer.actorId}
       const services:DeskServices={...source,claimed,
-        reviewRequest:async(actor,deal)=>actor===reviewer.actorId&&deal===dealId?request:null,
+        reviewRequest:async(actor,deal,tx)=>deal===dealId?source.reviewRequest!(actor,deal,tx):null,
         planner:{...mockPlanner,async generate(input,signal){
           calls++
           return mockPlanner.generate(input,signal)
@@ -213,6 +213,92 @@ test('営業案件 | 画面から受付番号を渡さず同じ原稿だけを�
       assert.deepEqual(await receipt(),original)
       assert.equal(calls(),1)
     }))
+    for(const point of ['staged','missing','legacy','barrier','expiry','stop','duplicate','otherRevision','busy','acknowledge'] as const)
+      await t.test('初回の原稿保存 | '+point,()=>variant(async()=>{
+        let staged=false,barrier=false,pinned=false,generated=false,stopped=false,expired=false
+        let enqueued=false,busy=false
+        const revoked=new AbortController()
+        const owner:ExerciseDB={...trial,async transaction(run){
+          const value=await trial.transaction(tx=>run({...tx,async query<T>(sql:string,args?:unknown[]){
+            // A single connection cannot contend with its own enqueue lock.
+            // Simulate PostgreSQL's negative try-lock result for this branch.
+            if(point==='busy'&&sql.includes('pg_try_advisory_xact_lock_shared')){
+              busy=pinned&&barrier&&args?.length===2&&args.every(Number.isInteger)
+              return {rows:[{pinned:false}] as T[]}
+            }
+            const result=await tx.query<T>(sql,args)
+            if(sql.startsWith("select bao_jobs.finish($1,$2,'done'")){
+              staged=true
+              if(point==='staged')revoked.abort()
+            }
+            if(staged&&sql==='lock table only bao_evidence.entries in share mode'){
+              barrier=true
+              if(point==='barrier')revoked.abort()
+            }
+            if(barrier&&point==='expiry'&&sql.endsWith('::double precision as at')){
+              expired=true
+              return {rows:[{at:Date.parse(base.guide.validUntil)}] as T[]}
+            }
+            return result
+          }}))
+          // The final source observation has returned. Commit the other
+          // #9 writer's stop before the private finish transaction begins.
+          if(point==='stop'&&generated&&!staged&&!stopped){
+            const writer=growthCrmCommands(trial,'test.actor')
+            stopped=await writer.record(lead,1,{...evidence,stopped:true})===2
+          }
+          if(point==='acknowledge'&&staged)revoked.abort()
+          return value
+        }}
+        const {services,calls}=await assignment(owner,request)
+        const worker=createSalesDesk({...services,
+          planner:{...services.planner,async generate(input,signal){
+            const result=await services.planner.generate(input,signal)
+            generated=true
+            return result
+          }},
+          async reviewRequest(actor,deal,tx){
+            if(actor!==reviewer.actorId||deal!==dealId)return null
+            if(!tx)return revoked.signal.aborted?null:request
+            const {rows}=await tx.query(`select d.request from test_growth.drafts d join bao_jobs.work j on j.id=d.job
+              where d.request=$1 and d.state='received' and d.units=2 and j.status='done' and j.result_id=d.request
+              for update`,[request])
+            pinned=staged&&!barrier&&rows.length===1
+            if(point==='duplicate'||point==='otherRevision'){
+              const enqueue="select bao_jobs.enqueue($1,'draft',$2,$3,$4)"
+              if(point==='otherRevision')await tx.query(enqueue,[sales.actorId,request,lead.leadId,lead.version])
+              const revision=point==='duplicate'?lead.version:lead.version-1
+              await tx.query(enqueue,[sales.actorId,id(993),lead.leadId,revision])
+              enqueued=(await tx.query("select 1 from bao_jobs.work where request_id=$1 and status='queued'",[id(993)])).rows.length===1
+            }
+            if(point==='legacy')return request
+            if(point==='missing')throw Error('合成の照会不能')
+            return revoked.signal.aborted?null:{requestId:request,revoked:revoked.signal}
+          },
+        },seller)
+        const result=await worker.prepareAssigned(request)
+        assert.equal(staged,true)
+        assert.equal(enqueued,point==='duplicate'||point==='otherRevision')
+        const after=await receipt()
+        const committed=point==='acknowledge'||point==='otherRevision'
+        assert.equal(after.draft!==null,committed)
+        if(point==='otherRevision')assert.deepEqual(result,saved)
+        else assert.equal(result.state,'hold')
+        assert.equal('text' in result||'draftVersion' in result,false)
+        assert.equal(stopped,point==='stop')
+        assert.equal(pinned,point!=='stop')
+        assert.equal(expired,point==='expiry')
+        assert.equal(barrier,['barrier','expiry','duplicate','otherRevision','busy','acknowledge'].includes(point))
+        assert.equal(busy,point==='busy')
+        assert.deepEqual(after,{draft:committed?after.draft:null,assessment:null,original:null,held:false,handed:null,
+          status:committed?'done':'review',result:committed?request:null,attempts:1,units:committed?2:pilot.unitsPerCall})
+        assert.deepEqual((await pg.query('select stopped from test_growth.limits')).rows,[{stopped:!committed}])
+        const retry=await createSalesDesk(services,seller).prepareAssigned(request)
+        assert.equal(retry.state,'hold')
+        if(committed)assert.deepEqual(retry,blocked('existing'))
+        assert.deepEqual(await receipt(),after)
+        assert.equal(calls(),1)
+      }))
     await t.test('審査担当を照会する間に顧客が停止。旧本文を返さない',()=>variant(async()=>{
       const {source}=await seed(trial,request)
       const before=await receipt()
