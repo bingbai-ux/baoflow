@@ -189,10 +189,10 @@ function UsageSession({product,unit,onHand,art,action}:Omit<Props,'actorId'|'cli
               </div>}
               {page!=='remove'&&<div className="su-math" aria-live="polite" aria-atomic="true">
                 <dl>
-                  <div><dt>倉庫の在庫で</dt><dd>{rate.state==='ready'&&days!==undefined?daysText(days):'—'}</dd></div>
+                  <div><dt>倉庫在庫の目安</dt><dd>{rate.state==='ready'&&days!==undefined?daysText(days):'—'}</dd></div>
                   <div><dt>2か月の必要数</dt><dd>{need!==null?count(need)+unit:'—'}</dd></div>
                 </dl>
-                <p>{rate.state==='ready'?'1か月は30日で試算。各拠点の手元にある在庫は含みません。':'使用量を入れると目安がわかります。'}</p>
+                <p>{rate.state==='ready'?'各拠点の手元在庫は含みません。1か月は30日で試算し、発注数は箱の入数に合わせて別に確認します。':'使用量を入れると目安がわかります。'}</p>
               </div>}
               {page==='input'&&<>
                 <p className="su-note">試算だけでも使えます。自動発注はしません。</p>
