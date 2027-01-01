@@ -66,8 +66,9 @@ export async function initialCupFixture(input:Selection){
 
 // Optional isolated quotation exercise. Staff assignment, supplier reply
 // and appointment are synthetic. Keep the customer workspace read separate.
-export async function initialCupQuotationFixture(input:Selection,publication:Readonly<{quoteId:string;priceRevision:string}>){
-  const {quoteId,priceRevision}=structuredClone(publication)
+export async function initialCupQuotationFixture(input:Selection,
+  publication:Readonly<{quoteId:string;priceRevision:string;factoryReviewId?:string}>){
+  const {quoteId,priceRevision,factoryReviewId}=structuredClone(publication)
   const selection=structuredClone(input)
   const base=await initialCupFixture(selection)
   const [issued]=(await base.source.selected(selection))!
@@ -85,8 +86,8 @@ export async function initialCupQuotationFixture(input:Selection,publication:Rea
   const supply={incoterm:'FCA' as const,named_place:'合成出荷口',valid_until:'2099-12-31'}
   // Separate copies retained at selection, before the live sales answer exists.
   const chosen={salesId:sales.actorId,confirmationId,confirmationRevision,invitationId}
-  const pin=structuredClone({key,...chosen,authority,unitPriceUsd:line.unit_price_usd,supply})
-  const link=structuredClone({key,reply:chosen,decisionId:decision.id,originalId:decision.originalId,
+  const pin=structuredClone({key,...chosen,authority,unitPriceUsd:line.unit_price_usd,supply,factoryReviewId})
+  const link=structuredClone({key,reply:chosen,factoryReviewId,decisionId:decision.id,originalId:decision.originalId,
     packingRevision:base.packingRevision})
   const appointment=new AbortController()
   const user={id:sales.actorId,role:'sales'},quantities=[line.quantity]

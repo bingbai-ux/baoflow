@@ -9,7 +9,7 @@ import { adoptedCup } from './fixtures/product-adoption'
 import { initialCupFixture,initialCupQuotationFixture } from './fixtures/product-initial'
 import { bindCustomerPrintQuote, openPrintUpload, type PrintQuoteGrant, type ResolvePrintUpload } from '../src/lib/product/print-upload'
 import { connectPrintOwner, type PrintOwner, type PrintReview } from '../src/lib/product/print-owner'
-import { readInitialCupProof, type InitialCupSource } from '../src/lib/product/initial-proof'
+import { readInitialCupProof, readInitialCupRelease, type InitialCupSource } from '../src/lib/product/initial-proof'
 import { centred } from '../src/lib/product/placement'
 import { reviewedCup, type RecordOfReview } from '../src/lib/product/revision'
 import type { CustomerPrintSource, ReadActiveCupPrint, ReadPrintOriginals } from '../src/lib/product/submission'
@@ -1052,6 +1052,42 @@ test('初回見積の本人照会は発注を仮定せず発行元の校正版�
   const changed={...entry,original:{...entry.original,studio:{...studio,detail}}}
   assert.equal(await read({catalog:{read:async()=>changed}}),null)
   assert.deepEqual(await read(),view)
+  await t.test('初回控えの工場確認番号を選定回答・採用資料・購入審査の各原本で照合する',async()=>{
+    const line={quoteId:id(420),priceRevision:id(421)}
+    const factoryReviewId=id(422)
+    const purchase={...line,factoryId:cupReplyExample.selected.factoryId,quantity:100}
+    const reviewed={...purchase,factoryReviewId}
+    const legacy=await initialCupQuotationFixture(selection,line)
+    assert.equal(await readInitialCupRelease(db,dealId,legacy.source,reviewed),null)
+    const f=await initialCupQuotationFixture(selection,{...line,factoryReviewId})
+    const read=()=>readInitialCupRelease(db,dealId,f.source,reviewed)
+    const current=await read()
+    assert.ok(current)
+    const {proof,...supply}=current
+    assert.deepEqual(supply,{factoryReviewId,product:f.product,factory:f.factory,minimumUnits:100})
+    assert.deepEqual([proof.decisionId,proof.materialRevision,proof.packingRevision],
+      [f.decisionId,f.materialRevision,f.packingRevision])
+    assert.doesNotMatch(JSON.stringify(proof),/factoryId|factoryReviewId|packing":|unitPrice|named_place|quoteId/)
+    assert.doesNotMatch(JSON.stringify(current),/unitPrice|named_place|authority|invitation|selling_price|manufacture/)
+    assert.equal(await readInitialCupProof(db,dealId,f.source,purchase),null)
+    assert.equal(await readInitialCupRelease(db,dealId,f.source,{...reviewed,factoryReviewId:id(423)}),null)
+    f.link.factoryReviewId=undefined
+    assert.equal(await read(),null)
+    f.link.factoryReviewId=id(423)
+    assert.equal(await read(),null)
+    f.link.factoryReviewId=factoryReviewId
+    const previous=f.confirmation.revision
+    f.link.reply.confirmationRevision=f.confirmation.revision=randomUUID()
+    assert.equal(await read(),null)
+    f.link.reply.confirmationRevision=f.confirmation.revision=previous
+    actor=id(425)
+    assert.equal(await read(),null)
+    actor=buyer.actorId
+    assert.ok(await read())
+    f.appointment.abort()
+    assert.ok(proof.invalidated.aborted)
+    assert.equal(await read(),null)
+  })
   await t.test('初回の採用資料・工場回答・梱包・採用権限が揃う場合だけ同じ校正版を返す',async()=>{
     const publication={quoteId:id(408),priceRevision:id(409)}
     const purchase={...publication,factoryId:cupReplyExample.selected.factoryId,quantity:100}

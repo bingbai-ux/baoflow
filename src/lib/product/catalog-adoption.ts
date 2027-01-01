@@ -51,7 +51,7 @@ export type CupReplyPin=Readonly<{
 }>
 type Link = Readonly<{
   key:CupLineKey; originalId:string; decisionId:string; packingRevision:string
-  reply?:CupReplyPin
+  reply?:CupReplyPin;factoryReviewId?:string
 }>
 export function matchesCupReply(pin:CupReplyPin|undefined,line:NonNullable<Awaited<ReturnType<typeof selectedCupLine>>>){
   if(!('invitationId' in line)||!id(line.invitationId))return false
@@ -337,14 +337,15 @@ export async function readAdoptedCup(store:Pick<PrintCatalog,'read'>,pin:PrintAd
 
 // Existing orders have their own confirmation. Initial purchase instead
 // requires the independently retained reply on this very same quote link.
-export async function readPrintAdoption(store:PrintCatalog,key:CupLineKey,pin:PrintAdoption,reply?:CupReplyPin){
+export async function readPrintAdoption(store:PrintCatalog,key:CupLineKey,pin:PrintAdoption,reply?:CupReplyPin,
+  factoryReviewId?:string){
   if(typeof window!=='undefined'||!pin?.shapeRevision?.trim()||pin.decision?.action!=='adopt'||
      pin.decision.reason!==null||!id(pin.decision.originalId))return null
   const links=structuredClone(await store.forQuote({...key}))
   const link=links?.[0]
   if(!Array.isArray(links)||links.length!==1||!link||!same(link.key,key)||
      link.originalId!==pin.decision.originalId||link.decisionId!==pin.decision.id||
-     (reply!==undefined&&!same(link.reply,reply)))return null
+     (reply!==undefined&&(!same(link.reply,reply)||link.factoryReviewId!==factoryReviewId)))return null
   const adopted=await readAdoptedCup(store,pin)
   if(!adopted||adopted.master.carton.factoryId!==key.factoryId||
      adopted.master.product.specRevision!==key.specRevision||

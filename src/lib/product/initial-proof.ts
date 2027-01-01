@@ -17,7 +17,8 @@ import {inspectAdoptedRecords,type RecordOfReview} from './revision'
 import type {CupSubmissionSource,ReadActiveCupPrint} from './submission'
 
 type Selection=Readonly<{buyer:ClientScope;dealId:string;lastActivityAt:string}>
-type PurchaseSelection=Pick<CupLineKey,'factoryId'|'quoteId'|'priceRevision'|'quantity'>
+type PurchaseSelection=Pick<CupLineKey,'factoryId'|'quoteId'|'priceRevision'|'quantity'> &
+  Readonly<{factoryReviewId?:string}>
 type Active=NonNullable<Awaited<ReturnType<ReadActiveCupPrint>>>[number]
 type Authority=Readonly<{
   scope:'cup-catalog-adoption';id:string;revision:number;actorId:string;factoryId:string;originalId:string
@@ -26,6 +27,9 @@ type Authority=Readonly<{
 // Retained at inspection, never filled in from today's supplier quote.
 type Quotation=CupReplyPin & Readonly<{
   key:CupLineKey;unitPriceUsd:number;supply:SupplyTerms;authority:Authority
+  // Only an issued factory review can identify the initial checkout supply.
+  // Legacy print proofs have no such key and cannot supply this projection.
+  factoryReviewId?:string
 }>
 type Issued=Selection & Readonly<{
   issuerId:string;inspectionEdition:string;scope:'packaging-print';state:'approved'
@@ -69,9 +73,13 @@ async function target(db:SupabaseClient,dealId:string):Promise<Selection|null>{
 async function quotedCup(source:InitialCupSource,selection:Selection,issued:Issued,purchase?:PurchaseSelection){
   const provider=source.quotation,pin=issued.quotation
   if(!provider||!pin||!purchase)return null
-  const {authority,key,unitPriceUsd,supply:terms,...retained}=pin,{adoption}=issued.use
+  const {authority,key,factoryReviewId,unitPriceUsd,supply:terms,...retained}=pin,{adoption}=issued.use
   const {factoryId,quoteId,priceRevision,quantity}=key
-  if(!same(purchase,{factoryId,quoteId,priceRevision,quantity}))return null
+  const {factoryReviewId:expected,...line}=purchase
+  if(!same(line,{factoryId,quoteId,priceRevision,quantity})||expected!==factoryReviewId)return null
+  if(factoryReviewId!==undefined&&(!id(factoryReviewId)||[...Object.values(key),...Object.values(retained),
+    selection.buyer.actorId,adoption.decision.id,adoption.decision.originalId,authority.id,issued.issuerId,
+    issued.inspectionEdition,issued.proof.id].includes(factoryReviewId)))return null
   const supply=readSupply(terms)
   if(key.dealId!==selection.dealId||key.companyId!==selection.buyer.clientId||
     !positiveAmount(unitPriceUsd)||!supply||!namedPlace(supply.named_place)||
@@ -90,7 +98,8 @@ async function quotedCup(source:InitialCupSource,selection:Selection,issued:Issu
   }
   const signal=await duty()
   if(!(signal instanceof AbortSignal)||signal.aborted)return null
-  const adopted=await readPrintAdoption({read:id=>source.catalog.read(id),forQuote:k=>provider.forQuote(k)},key,adoption,retained)
+  const adopted=await readPrintAdoption({read:id=>source.catalog.read(id),forQuote:k=>provider.forQuote(k)},
+    key,adoption,retained,factoryReviewId)
   if(!adopted||!same(first.diagram,adopted.master.diagram)||
     !same(first.specification,adopted.master.product.specification)||
     !matchesCupCarton(first,adopted.master.carton.packing,adopted.master.minimumUnits))return null
@@ -104,7 +113,7 @@ async function quotedCup(source:InitialCupSource,selection:Selection,issued:Issu
 // No purchase order exists on an initial quote. Do not generate a dummy
 // order or transfer approvals from a shipment. The private projection is
 // for matching a separate purchase review, never a grant of purchase rights.
-export async function readInitialCupProof(db:SupabaseClient,dealId:string,source?:InitialCupSource|null,
+async function inspectInitialCup(db:SupabaseClient,dealId:string,source?:InitialCupSource|null,
   purchase?:PurchaseSelection){
   try{
     if(typeof window!=='undefined'||!source||!id(dealId))return null
@@ -147,7 +156,8 @@ export async function readInitialCupProof(db:SupabaseClient,dealId:string,source
     const {master}=accepted
     const {draft}=artwork
     const ref=quoteArtwork.designForQuote(buyer,master.product,draft.ink,draft,draft.ref.revision)
-    artworkLayout(checkAdoptedMaster(master).dimensions,artwork,artwork.placement)
+    const inspected=checkAdoptedMaster(master)
+    artworkLayout(inspected.dimensions,artwork,artwork.placement)
     // The two proof decisions above are anchored to the issuer's actual
     // edition. There is deliberately no #9 order link to manufacture here.
     const {missing}=inspectAdoptedRecords(master,buyer.clientId,ref,records,null)
@@ -162,10 +172,31 @@ export async function readInitialCupProof(db:SupabaseClient,dealId:string,source
       invalidated.aborted||match?.signal.aborted||!accepted.current()||!(stamp(issuedAt)<=now)||
       !until.every(t=>now<stamp(t))||!same(initial[0].issued,record)||!same(initial[0].history,history))return null
     const {id:designId,revision,sku,specRevision,clientId}=ref
-    return {buyer,dealId,lastActivityAt,issuerId,inspectionEdition,proofId:proof.id,proofVersion:proof.version,
+    const evidence={buyer,dealId,lastActivityAt,issuerId,inspectionEdition,proofId:proof.id,proofVersion:proof.version,
       design:{id:designId,revision,sku,specRevision,clientId},decisionId:adoption.decision.id,
       materialRevision:master.detail.material.revision,packingRevision:master.carton.packing.packingRevision,
       validFrom:issuedAt,validUntil:until.reduce((a,b)=>stamp(a)<=stamp(b)?a:b),
       invalidated:match?AbortSignal.any([invalidated,match.signal]):invalidated}
+    const factoryReviewId=record.quotation?.factoryReviewId
+    const supply=match&&factoryReviewId?{factoryReviewId,product:inspected.product,minimumUnits:master.minimumUnits,
+      factory:{factoryId:master.carton.factoryId,packing:inspected.carton}}:null
+    return {proof:evidence,supply}
   }catch{return null}
+}
+
+export async function readInitialCupProof(db:SupabaseClient,dealId:string,source?:InitialCupSource|null,
+  purchase?:PurchaseSelection){
+  const result=await inspectInitialCup(db,dealId,source,purchase)
+  return result&&!result.proof.invalidated.aborted?result.proof:null
+}
+
+// Server-only. Use the reference retained by the purchase reviewer, never
+// an ID assigned on read. The price and the grant to buy are separate issues.
+// Retire both projections on proof.invalidated or expiry, including at commit.
+export async function readInitialCupRelease(db:SupabaseClient,dealId:string,source:InitialCupSource|null,
+  purchase:PurchaseSelection & {readonly factoryReviewId:string}){
+  if(!id(purchase?.factoryReviewId))return null
+  const result=await inspectInitialCup(db,dealId,source,purchase)
+  if(!result?.supply||result.proof.invalidated.aborted)return null
+  return {...result.supply,proof:result.proof}
 }
