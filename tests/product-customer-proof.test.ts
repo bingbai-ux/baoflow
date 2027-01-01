@@ -6,6 +6,7 @@ import { quoteArtwork, revise } from '../src/lib/product/artwork'
 import { checkAdoptedMaster, reviewContent } from '../src/lib/product/catalog'
 import { adoptedCup } from './fixtures/product-adoption'
 import { bindCustomerPrintQuote, openPrintUpload, type PrintQuoteGrant, type ResolvePrintUpload } from '../src/lib/product/print-upload'
+import { connectPrintOwner, type PrintOwner, type PrintReview } from '../src/lib/product/print-owner'
 import { centred } from '../src/lib/product/placement'
 import { reviewedCup, type RecordOfReview } from '../src/lib/product/revision'
 import type { CustomerPrintSource, ReadActiveCupPrint, ReadPrintOriginals } from '../src/lib/product/submission'
@@ -810,7 +811,9 @@ test('別発注同名・用途・面・素材・画像の差替え、失効、�
 })
 
 test('合成の採用原本と見積から本人の入稿開始・登録直前・登録後を同じ版で照合。改版や失効は保留',async()=>{
-  const {decision,original,studio,drawing,store,review,rights,period,key:cupKey}=await adoptedCup()
+  const pdf=await pdfFile([[300,120]])
+  const drawingDigest=createHash('sha256').update(new Uint8Array(await pdf.arrayBuffer())).digest('hex')
+  const {decision,original,studio,drawing,store,review,rights,period,key:cupKey}=await adoptedCup(drawingDigest)
   const {data,db,input,sourceRow:row}=await printReview(true)
   const {product,carton,minimumUnits}=original
   const materialRevision=studio.detail.material.revision
@@ -898,13 +901,55 @@ test('合成の採用原本と見積から本人の入稿開始・登録直前�
   const verified=await submit()
   assert.equal(verified.state,'checked')
   assert.equal(await verified.beforeRegister(input.file),true)
+  // Normal provider with read-only, in-memory #9 files. No socket or writes.
+  const print={...use,artwork,digest,version:input.version,key:{...key,proofId,clientId:buyer.clientId}}
+  const adopted=structuredClone({order,product:row.product,master,print})
+  let stage:PrintReview['registration']='unknown'
+  let stored=input.file
+  const service={
+    async rpc(name:string,{p_actor,p_token,p_id}:{p_actor:string;p_token:null;p_id:string}){
+      if(name!=='phase1_file_path'||p_actor!==buyer.actorId||p_token!==null||
+        !(p_id===drawing.id||p_id===data.proof.history[0]?.id))throw Error('unexpected file lookup')
+      const proof=p_id===proofId
+      return {error:null,data:{path:dealId+'/'+variantId+'/'+p_id+(proof?'.png':'.pdf'),
+        proof,digest:proof?digest:drawingDigest,stamp:{object:id(proof?244:245),generation:'first'}}}
+    },
+    storage:{from(bucket:string){
+      assert.equal(bucket,'bao-spec-proofs')
+      return {download:async(path:string)=>({error:null,data:path.endsWith('.pdf')?pdf:stored})}
+    }}
+  } as unknown as typeof db
+  const retained={...pin,...key,proofId,digest}
+  const owner:PrintOwner={catalog:source.catalog,async read(who,selection){
+    if(who.actorId!==buyer.actorId||selection.proofId!==proofId)return null
+    return [{scope:'packaging-print',active,adopted,receipt,registration:stage,previous:[],sample:null,
+      link:retained,invalidated:controller.signal}]
+  }}
+  const normal=()=>submit(connectPrintOwner(service,owner).resolve)
+  assert.equal((await submit(connectPrintOwner(service).resolve)).state,'held')
+  assert.equal((await normal()).state,'held') // unknown, not in history: never write again
+  stage='reserved'
+  retained.materialRevision='other'
+  assert.equal((await normal()).state,'held')
+  retained.materialRevision=materialRevision
+  data.actorId=data.profileId=id(240)
+  assert.equal((await normal()).state,'held')
+  data.actorId=data.profileId=buyer.actorId
+  const reserved=await normal()
+  assert.equal(reserved.state,'checked')
+  assert.equal(await reserved.beforeRegister(input.file),true)
   // Only project a synthetic successful #9 submission, no storage or RPC writes.
   data.proof.history=[{id:proofId,version:input.version,digest,at:'2026-02-01T00:00:00Z',decisions:[]}]
   data.order.proof='review'
   assert.deepEqual(await stale.beforeSave(db,form,digest),held)
-  const print={...use,artwork,digest,version:input.version,key:{...key,proofId,clientId:buyer.clientId}}
   const submitted={...active,evidence:{...evidence,link:{...pin,...key,proofId,digest,proof:structuredClone(data.proof)}}}
-  const adopted=structuredClone({order,product:row.product,master,print})
+  stage='unknown'
+  assert.equal(await reserved.afterRegister(proofId),true)
+  assert.deepEqual(await normal(),{state:'registered'})
+  stored=pdf
+  assert.deepEqual(await normal(),{state:'held'})
+  stored=input.file
+  stage='registered'
   const originals={...source,submitted:async()=>({adopted,current:{source:submitted,print,sample:null},invalidated:controller.signal})}
   submittedRead=originals.submitted
   assert.equal(await verified.afterRegister(proofId),true)
@@ -928,6 +973,8 @@ test('合成の採用原本と見積から本人の入稿開始・登録直前�
   const ask={...cupKey,edition:preview.props.quoteEdition,quantity:carton.packing.unitsPerCarton+1}
   const unavailable={state:'held',purchase:false,manufacture:false,publish:false}
   const estimate=await bind().readQuote(ask)
+  const withQuote=connectPrintOwner(service,{...owner,forProof:async()=>[permission]})
+  assert.deepEqual(await (await withQuote.quote(db,selected)).readQuote(ask),estimate)
   assert.deepEqual(estimate,{...ask,state:'draft',unit:carton.packing.unit,cartons:2,partial:true,
     purchase:false,manufacture:false,publish:false})
   for(const field of [drawing.id,drawing.sha256,records[0].recordId,proofId,digest,use.purpose,decision.id,rights.id])
@@ -952,6 +999,8 @@ test('合成の採用原本と見積から本人の入稿開始・登録直前�
   assert.equal(status.state,'review')
   const returned=await review({id:original.id,action:'return',reviewKey:status.reviewKey,reason:'合成差戻し'})
   assert.equal(returned.state,'returned')
+  assert.deepEqual(await normal(),{state:'held'})
+  assert.deepEqual(await (await withQuote.quote(db,selected)).readQuote(ask),unavailable)
   assert.equal((await read()).state,'held')
   assert.equal((await submit(receiptOnly)).state,'held')
   assert.deepEqual(await bind().readQuote(ask),unavailable)

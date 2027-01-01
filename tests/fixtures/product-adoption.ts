@@ -28,7 +28,7 @@ export async function book() {
   return {a,b,bytes,first,second,reading:{from:2,to:2,cells:[...second,...first]}}
 }
 
-export async function adoptedCup(){
+export async function adoptedCup(drawingDigest='9'.repeat(64)){
   // All records, including the approval and permission, are simulated in memory.
   const {a,first,bytes}=await book()
   const id=(n:number)=>'30000000-0000-4000-8000-'+String(n).padStart(12,'0')
@@ -37,7 +37,7 @@ export async function adoptedCup(){
   const cartonCells=['unitsPerCarton','minimumUnits','length','width','height','grossGrams'].map((field,n)=>({
     ...row,column:8+n,field,legible:true,quantityUnit:'個',value:['100','100','230','230','330','1380'][n],
     unit:['個','個','mm','mm','mm','g'][n]}))
-  const drawing={id:id(1),sha256:'9'.repeat(64),version:'D1'}
+  const drawing={id:id(1),sha256:drawingDigest,version:'D1'}
   const rights={id:id(2),factoryId:row.factoryId,specRevision:row.specRevision,sha256:row.sha256,
     drawingId:drawing.id,drawingDigest:drawing.sha256,status:'cleared' as const}
   const period={current:true,published:true,validFrom:'2026-01-01T00:00:00Z',expiresAt:'2100-01-01T00:00:00Z'}
