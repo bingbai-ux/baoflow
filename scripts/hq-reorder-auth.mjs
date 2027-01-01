@@ -11,12 +11,13 @@ const root=realpathSync(process.cwd())
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8'}).trim()
 const base='tests/local/phase1-paper-cup.spec.ts',file='tests/local/hq-reorder-auth.spec.ts'
 const purchaseRecovery=process.argv.length===3 && process.argv[2]==='--purchase-recovery'
-const printing=process.argv.length===3 && process.argv[2]==='--print-purchase'
+const factoryScreen=process.argv.length===3 && process.argv[2]==='--factory-screen'
+const printing=factoryScreen||process.argv.length===3 && process.argv[2]==='--print-purchase'
 const approved=printing||purchaseRecovery||process.argv.length===3 && process.argv[2]==='--purchase'
 const screens=[
   ['src/components/portal/client-portal.tsx',approved?'5911a5bde1e940578e477516a8c27e4de420c944':'32b0be1ab26a49c6c8f6e8fc23dc894484afe1f8'],
   ['src/app/(main)/deals/[id]/page.tsx','239211d86c88036ef43351a4efc5034706a2d895'],
-  ['src/app/(main)/deals/[id]/production/page.tsx','38672732de30e48d1db9ebdbed85a3189eb60a93'],
+  ['src/app/(main)/deals/[id]/production/page.tsx',factoryScreen?'538f84a1f49e1121b366cc1bc79786fe09c6d11e':'38672732de30e48d1db9ebdbed85a3189eb60a93'],
   ['src/app/(main)/deals/[id]/settlement/page.tsx','057c5bef236fa6dd9b0dcc9ecc0e3a108e274988'],
 ]
 const business=approved||process.argv.length===3 && process.argv[2]==='--business'
@@ -33,7 +34,7 @@ if((!original && !business && process.argv.length!==2) || process.env.BAO_TEST_S
   (business?screens.some(([path,hash])=>git('hash-object',path)!==hash):
     git('hash-object','src/components/portal/client-portal.tsx')!==portal) ||
   git('log','-1','--format=%s')!=='Ephemeral offline BAO review only' || git('diff','--name-only','HEAD') ||
-  [file,'.next',...(business?['history-line.png']:[]),...(approved?['history-cart.png','history-confirm.png','history-saved.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
+  [file,'.next',...(factoryScreen?['factory.png']:[]),...(business?['history-line.png']:[]),...(approved?['history-cart.png','history-confirm.png','history-saved.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
   throw Error('Use the pinned isolated workspace for the original carton, or the reorder candidate for matching cartons')
 
 let contents=readFileSync(base,'utf8')
@@ -245,11 +246,29 @@ replaceOnce("  await image('cup-received')",`  await image('cup-received')
     }finally{await authContext.close()}
   }
   const {tsImport}=await import('tsx/esm/api')
+  ${factoryScreen?`const showQuality=async (phase:'stopped'|'cleared'|'approved')=>{
+    const authContext=await browser.newContext({baseURL:'http://127.0.0.1:3200',serviceWorkers:'block'})
+    try{
+      await authContext.route('**/*',r=>['http://127.0.0.1:3200','http://127.0.0.1:56081'].includes(new URL(r.request().url()).origin)?r.continue():r.abort())
+      const review=await authContext.newPage()
+      await localRole(review,sessions)('staff')
+      const response=await review.goto('/deals/'+dealId+'/production?order='+orderId+'&check=quality')
+      expect(response?.status()).toBe(200)
+      const panel=review.locator('details').filter({has:review.getByText('検品と製造ロットを確認',{exact:true})})
+      await panel.locator('summary').click()
+      await expect(panel).toContainText('検品承認 100個 ／ 発注 100個')
+      await expect(panel).toContainText('この発注の工場技術審査　'+(phase==='approved'?'全1ロット・3便を照合済み':'再審査待ち'))
+      if(phase==='stopped')await expect(panel).toContainText('工場全体で新規発注を停止中')
+      await expect(panel).toContainText('製造・出荷には別途許可が必要です。')
+      await expect(panel.getByRole('button')).toHaveCount(0)
+      if(phase==='approved')await panel.screenshot({path:${JSON.stringify(join(root,'factory.png'))}})
+    }finally{await authContext.close()}
+  }`:''}
   const {verifyReorder}=await tsImport(resolve(testInfo.file,'../../hq-portal-auth.mjs'),testInfo.file)
   const workdir=process.cwd()
   try{
     process.chdir(resolve(testInfo.file,'../../..'))
-    await verifyReorder({${printing?'retainedFactory,':''}staff,colleague,company,dealId,leadId,contactId,foreign,loginAgain,showPortal,purchaseRecovery:${purchaseRecovery},proofId:finalProof.id,original:${original},business:${business},approved:${approved},
+    await verifyReorder({${factoryScreen?'showQuality,':''}${printing?'retainedFactory,':''}staff,colleague,company,dealId,leadId,contactId,foreign,loginAgain,showPortal,purchaseRecovery:${purchaseRecovery},proofId:finalProof.id,original:${original},business:${business},approved:${approved},
       asOf:date(),factoryDate:days.start,
       agreementId:contract.id,offerId:offer.id,orderId,quoteId:quote.id})
   }finally{process.chdir(workdir)}`)

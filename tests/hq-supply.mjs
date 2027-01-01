@@ -217,7 +217,7 @@ export function verifyPairSupply({staff,colleague,client,foreign,ref,salesId,buy
 // above. The page still has to read the PO, receipts and stock itself.
 export async function withStockScreen(orders,inspect){
   const {readFileSync,writeFileSync,unlinkSync}=await import('node:fs')
-  const {stockPath}=await import('./hq-supply-source.mjs')
+  const {stockPath,stockExercise}=await import('./hq-supply-source.mjs')
   const file=stockPath(),rows=[]
   for(const {purchase,records} of orders){
     const row={purchase,records:{}}
@@ -230,7 +230,13 @@ export async function withStockScreen(orders,inspect){
   }
   const input=JSON.stringify(rows)
   writeFileSync(file,input,{flag:'wx',mode:0o600})
-  try{await inspect()}finally{
+  try{
+    const [{purchase:first},{purchase:second}]=rows
+    const scope=stockExercise(first.salesId,first.dealId,first.orderId)
+    check(first.orderId!==second.orderId && await scope.records.permission(second)===null,
+      'a different purchase cannot use the selected stock grant')
+    await inspect()
+  }finally{
     check(readFileSync(file,'utf8')===input,'screen source changed')
     unlinkSync(file)
   }

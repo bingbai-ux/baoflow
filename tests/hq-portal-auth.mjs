@@ -341,6 +341,12 @@ async function checkQuality(ctx,{a,q,f,v}){
       status:e.status,issuedOn:e.issuedOn,validThrough:e.validThrough}
     const supplied=async()=>[equipment,synthetic,retest,prevention]
     const simulated=source(allocation)
+    async function checkScreen(phase,assessment,renewal=null,authority=null){
+      if(!Object.hasOwn(ctx,'showQuality'))return
+      const {withQualityScreen}=await import('./hq-screen-records.mjs')
+      await withQualityScreen({scope,allocation,current:assessment,originals:await supplied(),renewal,authority},
+        ()=>ctx.showQuality(phase))
+    }
     verify(held(await readPurchaseQuality(staff,{id:randomUUID(),order:orderId},supplied,simulated))&&reads===2,
       'wrong case cannot read the retained assessment')
     // The actual exercise recorded a site hold AFTER this PO. Even complete
@@ -354,22 +360,45 @@ async function checkQuality(ctx,{a,q,f,v}){
       same(stopped.shipments,full.shipments)&&same(stopped.received,actual.received)&&
       !stopped.ship&&!stopped.manufacture&&!stopped.purchase,'site suspension blocks reuse across all three consignments')
     verify(same(await readPurchaseQuality(staff,key),actual),'no pre-release private evidence retained')
+    await checkScreen('stopped',selected)
     const updated=await releaseSite()
     const revised={...simulated,current:async request=>
       same(request,{actorId,target:updated.target})?[structuredClone(updated)]:null}
     const pending=await readPurchaseQuality(staff,key,supplied,revised)
     verify(pending.factoryTrace?.state==='reapproval_required'&&same(pending.received,actual.received),
       'site release does not approve existing orders')
-    const record={original:allocation,current:updated,lots:[target.lot],decision:'approved',
+    await checkScreen('cleared',updated)
+    const plans=await load(staff.from('shipment_plans').select('id,quantity,load:fulfillment_loads(lot_id),releases:fulfillment_clearances(id,revision,submission_id)')
+      .eq('order_id',orderId).eq('deal_id',dealId),'order and release versions')
+    const qc=await load(staff.rpc('factory_qc_context',{p_order_id:orderId}),'order inspection submissions')
+    const versions=new Map(qc.submissions.map(x=>[x.id,x.version]))
+    verify(plans.length===3&&versions.size===qc.submissions.length,'one owner for every inspection version')
+    const shipments=order.plans.map(p=>{
+      const row=plans.find(entry=>entry.id===p.id)
+      const release=row?.releases.find(item=>item.id===p.clearance_id)
+      const releaseVersion=release&&versions.get(release.submission_id)
+      verify(release&&release.revision===p.revision&&row.quantity===p.quantity&&
+        row.load.lot_id===p.lot_id&&releaseVersion===order.qc_version,'same consignment and approved inspection')
+      return {planId:p.id,lotId:row.load.lot_id,quantity:row.quantity,clearanceId:release.id,
+        releaseRevision:release.revision,submissionId:release.submission_id,releaseVersion}
+    })
+    // The authorization and decision are independent synthetic records.
+    const reviewerId=randomUUID()
+    const grant={scope:'cup-order-reapproval',dealId,orderId,factoryId:f.factory_id,reviewerId,id:randomUUID(),
+      revision:1,status:'verified',issuedOn:ctx.asOf,validThrough:updated.audit.validThrough}
+    const authority={...grant,sha256:digest(grant)}
+    const record={original:allocation,current:updated,lots:[target.lot],shipments,reviewerId,authority,decision:'approved',
       id:randomUUID(),revision:1,status:'verified',issuedOn:ctx.asOf,validThrough:updated.audit.validThrough}
     const renewal={...record,sha256:digest(record)}
-    const reviewed={...revised,reapproval:async request=>same(request,scope)?[structuredClone(renewal)]:null}
+    const reviewed={...revised,reapproval:async request=>same(request,scope)?[structuredClone(renewal)]:null,
+      authority:async request=>same(request,scope)?[structuredClone(authority)]:null}
     const matched=await readPurchaseQuality(staff,key,supplied,reviewed)
     verify(matched.factoryTrace?.selection==='linked'&&matched.factoryTrace.state==='linked'&&
       same(matched.factoryTrace.shipments,order.plans.map(p=>({planId:p.id,lotId:p.lot_id,state:'linked'})))&&
       same(matched.shipments,full.shipments)&&same(matched.followUp,full.followUp)&&
       same(matched.inspection,actual.inspection)&&same(matched.received,actual.received)&&
       !matched.ship&&!matched.manufacture&&!matched.purchase,'order reapproval covers all inspected lots without altering acceptance')
+    await checkScreen('approved',updated,renewal,authority)
     const reread=await readPurchaseQuality(staff,key)
     verify(reread.state==='read'&&!reread.factoryTrace&&reread.factory.equipmentOriginal==='unknown'&&
       same(reread.shipments,actual.shipments)&&same(reread.received,actual.received),'no private evidence retained after release')

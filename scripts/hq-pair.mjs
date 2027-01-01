@@ -12,7 +12,8 @@ const file='tests/local/hq-pair.spec.ts'
 const multi='tests/local/phase1-multi.spec.ts'
 const film=process.argv.length===3 && process.argv[2]==='--film'
 const collectionsScreen=process.argv.length===3 && process.argv[2]==='--collections-screen'
-const accounts=collectionsScreen||process.argv.length===3 && process.argv[2]==='--accounts'
+const supplierScreen=process.argv.length===3 && process.argv[2]==='--supplier-screen'
+const accounts=supplierScreen||collectionsScreen||process.argv.length===3 && process.argv[2]==='--accounts'
 const referral=process.argv.length===3 && process.argv[2]==='--referral'
 const business=accounts||referral||process.argv.length===3 && process.argv[2]==='--business'
 const supplyScreen=process.argv.length===3 && process.argv[2]==='--supply-screen'
@@ -23,7 +24,7 @@ const screens=[
   ['src/components/portal/client-portal.tsx','32b0be1ab26a49c6c8f6e8fc23dc894484afe1f8'],
   ['src/app/(main)/deals/[id]/page.tsx','239211d86c88036ef43351a4efc5034706a2d895'],
   ['src/app/(main)/deals/[id]/production/page.tsx',supplyScreen?'9c1afa957f3161852c854c08a624e0b8a3648fc4':'38672732de30e48d1db9ebdbed85a3189eb60a93'],
-  ['src/app/(main)/deals/[id]/settlement/page.tsx',collectionsScreen?'e84b66af5889e723dc165d348222062a5315e816':'057c5bef236fa6dd9b0dcc9ecc0e3a108e274988'],
+  ['src/app/(main)/deals/[id]/settlement/page.tsx',supplierScreen?'378759287f563847d1a7de7798b02dc1f33b4549':collectionsScreen?'e84b66af5889e723dc165d348222062a5315e816':'057c5bef236fa6dd9b0dcc9ecc0e3a108e274988'],
 ]
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim()
 if((process.argv.length!==2 && !film && !integrated) || process.env.BAO_TEST_STACK!=='isolated' ||
@@ -37,7 +38,7 @@ if((process.argv.length!==2 && !film && !integrated) || process.env.BAO_TEST_STA
   git('hash-object',flow)!=='5268fb4d5a8a478cba828f70a8860e075037c0b4' ||
   (integrated?screens.some(([path,hash])=>git('hash-object',path)!==hash):
     git('hash-object','src/components/portal/client-portal.tsx')!=='a59593781ace199103e81bb82f8c62c70d2517be') ||
-  [file,'.next',...(supply?[clock]:[]),...(referral?['referral.png']:[]),...(supplyScreen?['replenishment.png']:[]),...(business?['finance.png','quality.png','purchases.png','account.png','handoff.png','shipment.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
+  [file,'.next',...(supplierScreen?['supplier.png']:[]),...(supply?[clock]:[]),...(referral?['referral.png']:[]),...(supplyScreen?['replenishment.png']:[]),...(business?['finance.png','quality.png','purchases.png','account.png','handoff.png','shipment.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
   throw Error('Expected the pinned isolated integration workspace')
 for(const path of [...(film?[multi,'src/lib/product/film-order.ts']:[]),
   ...(business&&!accounts?['src/lib/product/shipment.ts']:[]),
@@ -47,6 +48,7 @@ for(const path of [...(film?[multi,'src/lib/product/film-order.ts']:[]),
     'src/lib/finance/storage-bill.ts']:[]),
   ...(business?['tests/hq-journal.mjs','src/lib/finance/case-accounting.ts','src/lib/finance/closing-records.ts',
     'src/lib/finance/purchase-settlement.ts','src/lib/finance/delivery-balance.ts']:[]),
+  ...(supplierScreen?['tests/hq-supplier-screen.mjs']:[]),
   ...(collectionsScreen?['tests/hq-collection-screen.mjs','src/lib/finance/provider-collections.ts']:[]),
   ...(accounts?['src/lib/finance/case-collections.ts','src/lib/finance/collections.ts','src/lib/finance/exercise.ts']:[]),
   'src/lib/commerce/delivered-source.ts','src/lib/product/packing-check.ts',
@@ -480,7 +482,19 @@ ${factory}
   expect(settlement).toMatchObject({state:'held',review:null,canPay:false,canRetry:false,canPost:false,
     purchase:{agreedUsd:'10.0000',reportedUsd:'10.0000',receivedUsd:'10.0000'}})
   expect((await readPurchaseSettlement(client,picked,date(),null)).purchase).toBeNull()
-  await verifyPairJournals({staff,client,supplier,company,dealId,agreementId,journalIds,asOf:date()})${accounts?`
+  ${supplierScreen?'const showSupplier=':''}await verifyPairJournals({staff,client,supplier,company,dealId,agreementId,journalIds,asOf:date()})${supplierScreen?`
+  const previous=process.cwd()
+  try{
+    process.chdir(${JSON.stringify(root)})
+    await showSupplier(async (complete:boolean)=>{
+      await view(detail+'/settlement')
+      await panel.locator('summary').click()
+      await expect(panel).toContainText(complete?'工場への支払い・仕訳　2件照合済み（訂正反映 2件）':'工場への支払い・仕訳　1件照合済み（訂正反映 1件）　未確認 1件')
+      await expect(panel.getByRole('button')).toHaveCount(0)
+      if(complete)await panel.screenshot({path:${JSON.stringify(join(root,'supplier.png'))}})
+    })
+    console.log('PASS HQ supplier screen / two corrected payments and postings, missing source held. No new command.')
+  }finally{process.chdir(previous)}`:''}${accounts?`
   const {verifyAssignedStorage}=await import('../hq-order-stock.mjs')
   await verifyAssignedStorage({staff,client,dealId,orders,asOf:date()})`:''}
   verifyRender()

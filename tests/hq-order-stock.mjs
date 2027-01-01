@@ -501,7 +501,7 @@ function withSyntheticMonth(db,tables){
   }}
 }
 
-function syntheticMonth({ref,scope,month,asOf},po){
+export function syntheticMonth({ref,scope,month,asOf},po){
   const {clientId,dealId}=ref,{actorId}=scope
   const itemId=randomUUID(),shipmentId=randomUUID(),lineId=randomUUID()
   const invoiceId=randomUUID(),billingId=randomUUID(),requestId=randomUUID(),reportId=randomUUID()
@@ -552,7 +552,7 @@ function syntheticMonth({ref,scope,month,asOf},po){
 
 // Both purchases are presented with the very same company evidence. A
 // different order cannot acquire a copy of the certified item's journal.
-function syntheticClosing({binding,contract,monthly},cancelled){
+export function syntheticClosing({binding,contract,monthly},cancelled){
   const {actorId,companyId,dealId,clientId,asOf,invoiceId,reportId,totalJpy}=binding
   const officeId='exercise-office',closedThrough=new Date(Date.parse(asOf.slice(0,7)+'-01T00:00:00Z')-86400000)
     .toISOString().slice(0,10)

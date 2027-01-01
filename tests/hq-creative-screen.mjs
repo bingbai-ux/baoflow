@@ -129,7 +129,20 @@ export async function exerciseCreativeScreen({project,status,testEnv,outcome},de
       assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
       const path=resolve(root,'creative-'+name+'.png')
       assert.ok(!existsSync(path))
-      await section.screenshot({path,animations:'disabled'})
+      if(name==='active-wide'){
+        await section.screenshot({path,animations:'disabled'})
+        return
+      }
+      // The case shell has its own scroll area. A viewport capture keeps the
+      // summary and its actual controls on screen without stitching hidden rows.
+      if(name==='active-breakdown')await section.locator('details.review-values').evaluate(node=>
+        node.scrollIntoView({block:'start',behavior:'instant'}))
+      const visible=await section.locator('.review-values summary').evaluate(node=>{
+        const r=node.getBoundingClientRect()
+        return r.top>=0&&r.bottom<=innerHeight&&node.contains(document.elementFromPoint(r.left+8,r.top+8))
+      })
+      assert.ok(visible)
+      await page.screenshot({path,animations:'disabled'})
     }
     for(const who of ['writer','director','independent']){
       stage='read '+who
@@ -174,6 +187,8 @@ export async function exerciseCreativeScreen({project,status,testEnv,outcome},de
     await review()
     await see('審査結果の確認')
     stage='breakdown'
+    const title=await section.locator('#creative-status').boundingBox()
+    assert.ok(title&&title.y>0&&title.y<400)
     const details=section.locator('.review-values')
     const summary=details.locator('summary')
     assert.equal((await summary.textContent()).replace(/\s/g,''),adopt?'必須確認5/5件評価入力5/5件内訳':'必須確認1/5件評価入力0/5件内訳')

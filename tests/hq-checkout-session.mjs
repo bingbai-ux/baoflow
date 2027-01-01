@@ -11,7 +11,7 @@ import {join} from 'node:path'
 import {checkDocker,testEnv} from '../scripts/local-supabase-stack.mjs'
 import {bindPortalReorder} from '../src/lib/commerce/portal-reorder.ts'
 import {checkoutBuyerSql} from '../src/lib/commerce/checkout-originals.ts'
-import {bindBuyerSession,buyerSessionSql} from '../src/lib/commerce/buyer-session.ts'
+import {bindBuyerSession,buyerSessionSql,initialBuyerLockSql} from '../src/lib/commerce/buyer-session.ts'
 import {initialConfirmationSql} from '../src/lib/commerce/checkout-issuer.ts'
 import {portalConfirmationSql} from '../src/lib/commerce/portal-issuer.ts'
 import {stableStamp} from '../src/lib/commerce/checkout.ts'
@@ -328,6 +328,8 @@ async function lockedOrder(db,assignment,first){
 // First checkout uses only the assigned quoting case and its authenticated
 // buyer. None of the delivered order, its proof or its grants are inputs.
 async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repeat){
+  /** @type {(ok:unknown,step:string)=>asserts ok} */
+  const assertInitial=requireFact
   const {customerWorkspace}=await import('../src/lib/portal/customer-workspace.ts')
   const {initialCupFixture}=await import('./fixtures/product-initial.ts')
   const {readInitialCupProof}=await import('../src/lib/product/initial-proof.ts')
@@ -341,6 +343,8 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
   const cup=await initialCupFixture({buyer,dealId,lastActivityAt:selected[0].last_activity_at})
   const assignment={dealId,clientId,actorId}
   const statement=boundStatement(checkoutBuyerSql,{sourceId:dealId,clientId,actorId})
+  const lock=initialBuyerLockSql.replace(/\$([12])\b/g,(_,n)=>uuid(n==='1'?actorId:clientId))
+  requireFact(!lock.includes('$'),'bound initial profile and company')
   const other=await foreign.auth.getUser()
   requireFact(!other.error&&other.data.user?.id&&other.data.user.id!==actorId,'different customer signed in')
   await inSession(async db=>{
@@ -369,7 +373,7 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
       basis:basis('price-1'),expiresAt:until(1),tiers:[{...tier,specRevision,priceRevision,quoteId}]}
     // Separate synthetic purchase grant. The print decision confers no right to buy.
     const design={...cup.design,rights:'cleared'}
-    const subject={assignment,dealUpdatedAt,purpose:'purchase',reviewRevision:'exercise-initial-review-1'}
+    const subject=/** @type {const} */({assignment,dealUpdatedAt,purpose:'purchase',reviewRevision:'exercise-initial-review-1'})
     const editions={adoption:'exercise-catalog-A1',pricing:'exercise-price-P1',
       rights:'exercise-licence-G1',delivery:'exercise-shipping-D1'}
     const delivery={addressId:'exercise-initial-bulk',plans:[],invoiceTaxPercent:10,
@@ -382,6 +386,7 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     // cancellation belong only to #9, on the same connection as the buyer.
     const key=Object.freeze({...assignment,issuerId,inspectionEdition})
     const revokeRead=new AbortController(),closeIssuer=new AbortController(),lookupUntil=until(4)
+    const confirmed=[]
     let original,permission,otherEdition=false,transactions=0
     const authorizations=new WeakMap()
     function bound(sql,owner,id){
@@ -392,7 +397,7 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     // again. These fixed operations are never sent to a browser.
     function privateBuyer(login){
       const offline=new AbortController()
-      let handle,created
+      let handle,created,slot,versions,writing,checked
       function close(){
         const active=handle
         handle=undefined
@@ -402,6 +407,9 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
         invalidated:offline.signal,now:()=>Date.now(),
         async begin(){
           requireFact(!handle&&!offline.signal.aborted,'new buyer transaction')
+          slot=false
+          versions=writing=undefined
+          checked=false
           handle=backend()
           transactions++
           requireFact(await handle.query(start(assignment),'initial owner')===true,'bound initial client')
@@ -416,17 +424,32 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
             requireFact(same(values,[dealId,clientId,actorId]),'only initial buyer lookup')
             return {rows:[await handle.query(statement,'read current initial buyer')]}
           }
+          if(sql===initialBuyerLockSql){
+            requireFact(slot&&same(values,[actorId,clientId]),'issuer locked before company')
+            const row=await handle.query('select to_jsonb(r) from ('+lock+') r','lock initial buyer and company')
+            requireFact(row.actorId===actorId&&row.clientId===clientId&&
+              (!versions||same(versions,row)),'same profile and company editions')
+            versions=row
+            if(writing)checked=true
+            return {rows:[row]}
+          }
           if(sql===initialConfirmationSql){
             requireFact(Array.isArray(values)&&values.length===4&&same(values[0],key),'approved issuer and edition')
             const [,action,expected,next]=values
-            requireFact(['read','save','cancel','receipt'].includes(action),'fixed confirmation action')
+            requireFact(typeof action==='string'&&['read','save','cancel','receipt'].includes(action),'fixed confirmation action')
+            if(action==='save'||action==='cancel'){
+              requireFact(slot&&versions&&!writing,'one initial change under both locks')
+              writing=action
+            }
             const arg=value=>value===null?'null':json(value)
             const statement='select bao_spec.initial_purchase_confirmation('+json(key)+",'"+action+"',"+
               arg(expected)+','+arg(next)+')'
             const record=await handle.query(statement,'initial '+action)
+            if(action==='read')slot=true
             if(action==='save'){
               requireFact(!original&&!created&&same(record.confirmation,next),'single paired initial purchase')
-              created=structuredClone({...key,requestId:next.issued.requestId,approval:next.approval,proof:next.issued.proof})
+              const {issued,approval}=record.confirmation
+              created=structuredClone({...key,requestId:issued.requestId,approval,proof:issued.proof})
             }
             if(action==='receipt'&&otherEdition)record.inspectionEdition='another-inspection'
             return {rows:[{record}]}
@@ -440,6 +463,12 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
           }
           requireFact(sql===portalConfirmationSql&&values?.[2]==='read','inspect the repeat, never save from here')
           return {rows:[{confirmation:await handle.query(pairSql(prior,values),'repeat confirmation')}]}
+        },
+        async commitInitial(verify){
+          requireFact(handle&&writing&&checked&&!offline.signal.aborted,'initial editions reread before commit')
+          verify()
+          await this.commit()
+          confirmed.push(writing)
         },
         async commit(){
           try{
@@ -473,8 +502,8 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
         async read(sql,owner,id){
           bound(sql,owner,id)
           count++
-          return {...structuredClone(snapshot),complete:true,status:stop.signal.aborted?'withdrawn':'approved',
-            invalidated:stop.signal}
+          return /** @type {const} */({...structuredClone(snapshot),complete:true,
+            status:stop.signal.aborted?'withdrawn':'approved',invalidated:stop.signal})
         },
       }
     }
@@ -501,6 +530,7 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
         },
         adoption:adoption.read,pricing:pricing.read,rights:rights.read,delivery:shipping.read,
       }
+      /** @type {import('../src/lib/commerce/checkout-issuer.ts').InitialPublicationAuthority | null} */
       const authority=issued?{
         async proof(sql,owner,id){
           bound(sql,owner,id)
@@ -554,9 +584,9 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     const reviewed=await initial.inspect()
     requireFact(reviewed.state==='approved'&&reviewed.canAccept,'verified print and purchase targets')
     const terms=await initial.prepare(picks,'transfer')
-    requireFact(terms.state==='prepared'&&terms.canAccept&&terms.totalJpy===2787,'one initial quantity')
+    assertInitial(terms.state==='prepared'&&terms.canAccept&&terms.totalJpy===2787,'one initial quantity')
     const saved=await initial.accept(terms.fingerprint)
-    requireFact(saved.state==='review'&&same(await countStored(),
+    assertInitial(saved.state==='review'&&same(confirmed,['save'])&&same(await countStored(),
       {count:1,quantity:100,request:saved.requestId,status:'accepted'}),'unique committed initial pair')
     requireFact((await withIssuer(foreign).receipt()).state==='lookup','foreign initial receipt withheld')
     const fresh=await loginAgain()
@@ -567,7 +597,7 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
       otherEdition=false
       requireFact(same(await reopened.receipt(),saved),'initial receipt from fresh owner login')
       const cancelled=await reopened.cancel(saved.requestId)
-      requireFact(same(cancelled,{state:'cancelled',requestId:saved.requestId})&&
+      requireFact(same(confirmed,['save','cancel'])&&same(cancelled,{state:'cancelled',requestId:saved.requestId})&&
         same(await withIssuer(fresh).receipt(),cancelled)&&
         (await withIssuer(fresh).inspect()).state==='blocked','initial cancellation retained without reissue')
     }finally{requireFact(!(await fresh.auth.signOut({scope:'local'})).error,'close initial receipt session')}

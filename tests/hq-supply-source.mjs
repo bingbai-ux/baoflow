@@ -1,6 +1,7 @@
 // Private data for the opt-in supply screen. The browser chooses an order,
 // never the actor, permissions, stock count, warehouse or consumption.
 import {lstatSync,readFileSync} from 'node:fs'
+import {issuedPurchaseSupply} from '../src/lib/finance/supply-records.ts'
 import {issuerPath} from './hq-portal-issuer.mjs'
 
 export const stockPath=()=>issuerPath()+'-supply'
@@ -18,12 +19,11 @@ export function stockExercise(actorId,dealId,orderId){
     p.salesId===actorId&&p.dealId===dealId&&p.orderId===orderId)
   if(rows.length!==1)throw Error('Expected the signed-in exercise order')
   const [{purchase,records}]=rows,guard=new AbortController()
-  const source=key=>async()=>{
+  // Retain the original issued header. Only the named field crosses the
+  // owner boundary, so the usage read stays behind the consent check.
+  return issuedPurchaseSupply({salesId:actorId,dealId,orderId,from:purchase.from},async name=>{
     if(localSample(file)!==body)guard.abort()
-    return {purchase,record:records[key],invalidated:guard.signal}
-  }
-  return {from:purchase.from,records:{
-    permission:source('permission'),catalog:source('catalog'),warehouse:source('warehouse'),
-    receiving:source('receiving'),planning:source('planning'),usage:source('usage'),
-  }}
+    if(guard.signal.aborted)return null
+    return {rows:[{purchase,records:{[name]:records[name]}}],invalidated:guard.signal}
+  })
 }
