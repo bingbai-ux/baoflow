@@ -408,25 +408,9 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     selectedQuality.target.factoryReview===cup.marks.cup.revision&&
     selectedQuality.target.siteReview===cup.marks.all.revision,'selected and current factory assessments')
   const equipment=cup.quality.equipment
-  const assessmentWindow=()=>{
-    const stop=new AbortController()
-    return {stop,invalidated:AbortSignal.any([cup.invalidated,stop.signal])}
-  }
-  let assessment=assessmentWindow()
-  function replaceEquipment(record){
-    assessment.stop.abort()
-    cup.quality.equipment=record
-    assessment=assessmentWindow()
-  }
-  /** @type {import('../src/lib/product/initial-proof.ts').InitialCupSource} */
-  const productSource={...cup.source,
-    async current(key,issuer){
-      const {invalidated}=assessment
-      const rows=await cup.source.current(key,issuer)
-      return !invalidated.aborted&&rows?.length===1&&rows[0].invalidated===cup.invalidated?
-        [{...rows[0],invalidated}]:null
-    },
-  }
+  // The equipment issuer retires its own assessment independently of
+  // print custody. Do not manufacture a combined grant in the checkout.
+  const {replaceEquipment,source:productSource}=cup
   const catalog=await readAdoptedCup(cup.source.catalog,originals[0].use.adoption)
   assertInitial(catalog&&same(catalog.master.product,cup.product)&&
     same(catalog.master.carton,{...cup.factory,materialRevision:cup.materialRevision})&&
@@ -792,6 +776,7 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     // Restore the isolated fixture only after observing the rollback. Use a
     // new checkout and a fresh window, never replay the previous request.
     replaceEquipment(equipment)
+    requireFact(approvedCup.proof.invalidated.aborted,'restoring equipment never restores an old purchase')
     const {initial,terms}=await prepareInitial()
     const beforeSave=priceReads
     const saved=await initial.accept(terms.fingerprint)
