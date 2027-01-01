@@ -690,7 +690,17 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     requireFact((await port.prepare([{item:0,quantity:101,planId:null}],'transfer')).state==='quote',
       'unapproved initial quantity is quote-only')
     const {trialComparison}=await import('./hq-supply.mjs')
-    await trialComparison(buyer,{product,packing},issued,demand=>bind(session,false,undefined,demand))
+    requireFact(!('statement' in port)&&!('statement' in withIssuer(session)),
+      'no declaration command without the separate publication owner')
+    await trialComparison(buyer,{product,packing},issued,demand=>bind(session,true,undefined,demand),
+      async(demand,exercise)=>{
+        const otherLogin=await loginAgain()
+        try{
+          await exercise(bind(otherLogin,true,undefined,demand))
+        }finally{
+          requireFact(!(await otherLogin.auth.signOut({scope:'local'})).error,'close new comparison session')
+        }
+      })
     requireFact((await countStored()).count===0,'comparisons never generate a purchase receipt')
     // Isolated replacements after inspection. Keep the issuer's decision
     // unchanged even when a new answer quotes exactly the same amount.
