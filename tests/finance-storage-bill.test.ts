@@ -77,6 +77,23 @@ function local(x:Data,visit?:(table:string,n:number)=>void,actual?:ReturnType<ty
   }
   const fake:typeof fetch=async(raw,init)=>{
     const url=new URL(String(raw)),table=url.pathname.split('/').at(-1)!,q=url.searchParams
+    if(actual?.delivery && init?.method==='GET' && q.has('limit') &&
+      (table in actual.delivery || table==='factory_purchase_orders' || table==='deal_quotes')){
+      touch(table)
+      const fields=q.get('select')!
+      assert.doesNotMatch(fields,/quantity_on_hand|cartons_on_hand|contact|bank|address|note|evidence/)
+      assert.match(new Headers(init.headers).get('prefer')!,/count=exact/)
+      const rows=table==='factory_purchase_orders'?[project(x.order,fields)]:
+        table==='deal_quotes'?[project(x.quote,fields)]:actual.delivery[table as keyof typeof actual.delivery]
+      if(table==='inbound_shipments'){
+        assert.equal(q.get('purchase_order_id'),'eq.'+orderId)
+        assert.match(fields,/inbound_shipment_items\(/)
+      }else if(q.has('plan_id')){
+        assert.equal(q.get('plan_id'),'in.('+id(51)+')')
+        assert.match(fields,/created_at/)
+      }else assert.equal(q.get('deal_id'),'eq.'+deal)
+      return Response.json(rows,{headers:{'content-range':'*/'+rows.length}})
+    }
     if(actual && ['inventory_items','inbound_shipment_items','inventory_transactions',
       'shipment_plans','inbound_shipments'].includes(table)){
       touch(table)
@@ -434,18 +451,42 @@ test('保管料参考額 | 201件を再読。合計不変の訂正・料金変�
 })
 
 const item=id(31),officer=id(22),asOf='2026-01-08',officeId='office'
-function posted(){
-  const movement=[100,-8,-2].map((quantity_delta,i)=>({id:id(40+i),item_id:item,quantity_unit:'個',
+function delivery(){
+  const plan_id=id(51),lot_id=id(52),created_by=id(53)
+  const lot={id:lot_id,deal_id:deal,order_id:orderId,quantity:60,unit:'個'}
+  const plan={...lot,id:plan_id,client_id:client,factory_id:id(11),phase1:true,created_at:'2025-12-01T03:00:00Z',
+    fulfillment_loads:{lot_id,shipping_ref:'separate-direct',pickup_on:'2025-12-02'},
+    shipment_delivery_documents:null,shipment_mail_receipts:[]}
+  const events=['factory_dispatched','carrier_delivered'].map((kind,i)=>({
+    id:id(54+i),kind,plan_id,occurred_at:'2025-12-0'+(2+i)+'T03:00:00Z',created_at:'2025-12-0'+(2+i)+'T04:00:00Z'}))
+  const receipt={id:id(56),plan_id,created_by,received_on:'2025-12-04',created_at:'2025-12-04T01:30:00Z'}
+  const shipment={client_id:client,deal_id:deal,purchase_order_id:orderId,eta_date:null,shipped_on:null}
+  const units={quantity_unit:'個',expected_quantity:40,received_cartons:null}
+  const inbound_shipments=[
+    {...shipment,id:id(34),status:'cancelled',received_at:null,received_by:null,updated_at:'2025-12-02T01:00:00Z',
+      inbound_shipment_items:[{...units,id:id(35),shipment_id:id(34),item_id:null,received_quantity:null}]},
+    {...shipment,id:id(32),status:'received',received_at:'2025-12-03T18:00:00+09:00',received_by:id(45),
+      updated_at:'2025-12-03T18:00:00+09:00',
+      inbound_shipment_items:[{...units,id:id(33),shipment_id:id(32),item_id:item,received_quantity:40}]},
+  ]
+  return {inbound_shipments,fulfillment_lots:[lot],shipment_plans:[plan],fulfillment_reports:events,shipment_milestones:structuredClone(events),
+    shipment_customer_receipts:[{...receipt,quantity:60}],fulfillment_inspections:[{...receipt,accepted:60,defective:0,resolves:null}]}
+}
+function posted(mixed=false){
+  const units=mixed?40:100
+  const movement=[units,-8,-2].map((quantity_delta,i)=>({id:id(40+i),item_id:item,quantity_unit:'個',
     quantity_delta,tx_type:i?'outbound':'inbound',occurred_on:statement.movements[i].occurred_on,
     created_at:statement.movements[i].created_at,created_by:id(45),deal_id:i?null:deal}))
-  return {item:{id:item,client_id:client,deal_id:deal,unit:'個'},movement,forward:1,direct:0,
-    lines:[{id:id(33),shipment_id:id(32),item_id:item,quantity_unit:'個',expected_quantity:100,received_quantity:100,
+  return {item:{id:item,client_id:client,deal_id:deal,unit:'個'},movement,forward:mixed?2:1,direct:mixed?1:0,
+    delivery:mixed?delivery():null,
+    lines:[{id:id(33),shipment_id:id(32),item_id:item,quantity_unit:'個',expected_quantity:units,received_quantity:units,
       inbound_shipments:{id:id(32),client_id:client,deal_id:deal,purchase_order_id:orderId,status:'received',
         received_at:'2025-12-03T18:00:00+09:00',received_by:id(45)}}]}
 }
 
-function storageCase(last:'correct'|'cancel'='correct'){
-  const data=example(),actual=posted()
+function storageCase(last:'correct'|'cancel'='correct',mixed=false){
+  const data=example(),actual=posted(mixed)
+  if(mixed)Object.assign(data.deal,{simple_status:'in_production'})
   Object.assign(data.order.snapshot,{pcs_per_carton:100,carton_width_cm:23,carton_height_cm:33,carton_depth_cm:23,
     gross_weight_kg:1.38})
   Object.assign(data.quote,{factory_response:{line:{pcs_per_carton:100,carton_w_cm:23,carton_h_cm:33,
@@ -464,8 +505,8 @@ function storageCase(last:'correct'|'cancel'='correct'){
   const packing={...terms.master.packing,specRevision:id(14),basis:{kind:'approved' as const,reference:'test-pack'}}
   const contract={terms:{...terms,clientId:client,holding,master:structuredClone({product,packing})},
     offer:{product,packing,price:null}}
-  const report={...statement,...holding,movements:statement.movements.map((m,i)=>({
-    ...m,id:id(40+i),item_id:item,quantity_delta:[100,-8,-2][i]}))}
+  const report={...statement,...holding,closingUnits:mixed?30:90,movements:statement.movements.map((m,i)=>({
+    ...m,id:id(40+i),item_id:item,quantity_delta:[mixed?40:100,-8,-2][i]}))}
   const monthly={scope:'company',complete:true,statement:report,reportRevision:3,
     receipts:[{shipmentId:id(32),lineId:id(33),movementId:id(40)}]} as const
   const actor={role:'admin' as const,actorId:officer}
@@ -532,6 +573,37 @@ test('担当管理者 | 発注100個の実入庫・月末90個2箱と法人請�
   const cancel=await storageCase('cancel').open().read()
   assert.equal(cancel.state,'read')
   assert.deepEqual([cancel.journal.state,cancel.invoiceJpy,cancel.matchedInvoiceJpy,cancel.activeCount],['cancelled',407,null,0])
+})
+
+test('O10/O11 | 直送60の確定と実入庫40を別照合し、出庫10の月報だけで法人の保管料を照合',async()=>{
+  const mixed=()=>storageCase('correct',true)
+  const x=mixed(),session=x.open()
+  const result=await session.read()
+  assert.equal(result.state,'read')
+  assert.deepEqual([result.invoiceJpy,result.activeCount,result.orderShareJpy,x.monthly.statement.closingUnits],
+    [407,1,null,30])
+  assert.equal(session.calls.filter(t=>t==='fulfillment_inspections').length,2)
+  assert.doesNotMatch(JSON.stringify(result),/separate-direct|00000000-|created_by/)
+  const edits:((data:ReturnType<typeof delivery>)=>void)[]=[
+    d=>d.shipment_plans[0].client_id=other,
+    d=>d.inbound_shipments[0].received_at='2025-12-02T00:30:00Z',
+    d=>d.inbound_shipments[1].inbound_shipment_items.pop(),
+    d=>d.inbound_shipments[1].updated_at='2025-12-31T15:00:00Z',
+    d=>d.shipment_customer_receipts.pop(),
+    d=>{d.fulfillment_inspections[0].accepted=d.shipment_customer_receipts[0].quantity=59
+      d.fulfillment_inspections[0].defective=1},
+    d=>{d.shipment_customer_receipts[0].created_at=d.fulfillment_inspections[0].created_at='2025-12-31T15:00:00Z'},
+  ]
+  for(const edit of edits){
+    const y=mixed()
+    edit(y.actual.delivery!)
+    assert.equal((await y.open().read()).state,'held')
+  }
+  const replaced=mixed(),direct=replaced.actual.delivery!
+  assert.equal((await replaced.open((table,n)=>{
+    if(table==='inventory_transactions'&&n===2)
+      direct.fulfillment_inspections[0].id=direct.shipment_customer_receipts[0].id=id(57)
+  }).read()).state,'held')
 })
 
 test('O09/K07 | 2発注が同じ訂正済み保管仕訳を参照する場合、法人1件で発注への配賦なし',async()=>{
@@ -656,7 +728,7 @@ test('担当管理者 | 権限外の会計開示なし。営業の同意・実�
   }
 })
 
-test('担当管理者 | 同額の別原本・入庫付替え・合意版・訂正根拠・未着や混載を拒否し途中変更も返さない',async()=>{
+test('担当管理者 | 同額の別原本・入庫付替え・合意版・訂正根拠・未着や全数入庫との直送重複を拒否',async()=>{
   type Example=ReturnType<typeof storageCase>
   const edits:((x:Example)=>void)[]=[
     x=>x.key.orderId=other,x=>x.key.agreementRevision=other,x=>x.key.invoiceId=other,x=>x.key.registration='other',

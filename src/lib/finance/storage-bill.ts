@@ -7,6 +7,7 @@ import type { StaffScope } from '../contracts/work'
 import { traceApprovedJournal, type JournalApproval } from './accounting'
 import type { JournalCorrection } from './case-accounting'
 import { admin, amount, check, id, instantNs, isoDay, stableSnapshot } from './check'
+import { readClosedDirect } from './delivery-balance'
 import { assignedAgreement, readInvoicePackets } from './factory-receipts'
 import { readStockDeal } from './stock-source'
 import { orderedMovements, reviewWarehouseBill, sameHolding, type WarehouseMonth, type WarehouseContext } from './warehouse'
@@ -256,9 +257,9 @@ type ReceiptLine={id:string;shipment_id:string;item_id:string;quantity_unit:stri
   received_quantity:number;inbound_shipments:{id:string;client_id:string;deal_id:string;purchase_order_id:string
     status:string;received_at:string;received_by:string}}
 
-// Conservative first path: one dedicated item, no opening balance, the entire
-// PO received in the certified month. Do not infer a historical count from
-// current inventory or divide a shared company invoice between orders.
+// One dedicated item, no opening balance. The certified month covers only
+// warehouse movements, even when a separate part of the PO went directly
+// to the buyer. Never infer a past stock count from today's inventory.
 async function monthlyReceipts(db:SupabaseClient,key:StorageKey,monthly:MonthlyEvidence){
   const report=monthly.statement
   check(uuid(report.itemId) && report.openingUnits===0 && report.clientId===key.clientId &&
@@ -279,14 +280,15 @@ async function monthlyReceipts(db:SupabaseClient,key:StorageKey,monthly:MonthlyE
     db.from('inventory_items').select('id,client_id,deal_id,unit').eq('id',report.itemId)
       .eq('client_id',key.clientId).eq('deal_id',key.dealId).single(),
   ])
-  check(!receipts.error && !movements.error && receipts.rows.length>0 && !forward.error &&
-    forward.count===receipts.rows.length && monthly.receipts.length===forward.count &&
-    !direct.error && direct.count===0 && !owner.error && owner.data?.id===report.itemId &&
+  check(!receipts.error && !movements.error && receipts.rows.length>0 && !forward.error && amount(forward.count,1) &&
+    !direct.error && amount(direct.count) && !owner.error && owner.data?.id===report.itemId &&
     owner.data.client_id===key.clientId && owner.data.deal_id===key.dealId && owner.data.unit===key.unit,reason)
+  const recorded=direct.count?receipts.rows.filter(r=>r.inbound_shipments.status==='received'):receipts.rows
+  check(recorded.length===monthly.receipts.length && (direct.count>0 || forward.count===recorded.length),reason)
   const inbound=new Map<string,string>(),ids=new Set<string>()
   const stamp=(actor:string,t:string,n:number)=>JSON.stringify([actor,String(instantNs(t)),n])
   let received=0
-  for(const r of receipts.rows){
+  for(const r of recorded){
     const s=r.inbound_shipments
     check(uuid(r.id) && uuid(s?.id) && !ids.has(s.id) && s.id===r.shipment_id && s.client_id===key.clientId &&
       s.deal_id===key.dealId && s.purchase_order_id===key.orderId && s.status==='received' && uuid(s.received_by) &&
@@ -298,7 +300,39 @@ async function monthlyReceipts(db:SupabaseClient,key:StorageKey,monthly:MonthlyE
     ids.add(s.id)
     received+=r.received_quantity
   }
-  check(received===key.units && inbound.size===ids.size,reason)
+  check(amount(received,1) && received<=key.units && inbound.size===ids.size,reason)
+  let split:Awaited<ReturnType<typeof readClosedDirect>>|undefined
+  if(direct.count>0){
+    check(received<key.units,reason)
+    const {dealId,agreementId,seq,clientId}=key
+    const through=new Date(next.getTime()-86400000).toISOString().slice(0,10)
+    split=await readClosedDirect(db,{dealId,agreementId,seq,clientId},key.orderId,through)
+    const {order}=split
+    check(split.actorId===key.actorId && split.companyId===key.companyId && split.count===direct.count &&
+      split.plans.length===forward.count &&
+      split.priceRevision===key.priceRevision && order.source_quote_id===key.quoteId &&
+      order.factory_id===key.supplierId && order.variant===key.variantId && order.spec===key.specRevision &&
+      order.revision===key.agreementRevision && order.unit===key.unit && order.quantity===key.units,reason)
+    // A cancelled reservation without an item is visible only by PO.
+    // Every line naming a shelf must also match the reverse item lookup.
+    const reverse=new Map(receipts.rows.map(r=>[r.id,r]))
+    for(const s of split.plans){
+      const [line]=s.inbound_shipment_items
+      if(line.item_id===null){
+        check(s.status==='cancelled',reason)
+        continue
+      }
+      const {id,shipment_id,item_id,quantity_unit,expected_quantity,received_quantity}=line
+      check(item_id===report.itemId && same(reverse.get(id),{id,shipment_id,item_id,quantity_unit,
+        expected_quantity,received_quantity,inbound_shipments:{id:s.id,client_id:s.client_id,
+          deal_id:s.deal_id,purchase_order_id:s.purchase_order_id,status:s.status,
+          received_at:s.received_at,received_by:s.received_by}}) && reverse.delete(id),reason)
+    }
+    check(!reverse.size,reason)
+    const cutoff=instantNs(next.toISOString().slice(0,10)+'T00:00:00+09:00')
+    check(movements.rows.every(m=>instantNs(m.created_at)<cutoff),reason)
+  }
+  check(received+(split?.accepted??0)===key.units,reason)
   const posted=movements.rows.map(({created_by,deal_id,...m})=>{
     check(uuid(m.id) && uuid(created_by) && (deal_id===null || deal_id===key.dealId),reason)
     if(m.tx_type==='inbound'){
@@ -310,7 +344,7 @@ async function monthlyReceipts(db:SupabaseClient,key:StorageKey,monthly:MonthlyE
   const ordered=(rows:WarehouseMonth['movements'])=>orderedMovements(report,rows,key.issuedAt,key.month)
     .map(m=>({...m,created_at:String(instantNs(m.created_at))}))
   check(!inbound.size && same(ordered(posted),ordered(report.movements)),reason)
-  return {receipts:receipts.rows,movements:movements.rows}
+  return {receipts:receipts.rows,movements:movements.rows,split}
 }
 
 // A corrected report need not have the same revision as the invoice or the

@@ -5,7 +5,7 @@ import { todayInJapan } from '../process/stages'
 import { completedNotes } from '../shipping/completed-notes'
 import { readPages } from '../supabase/read-pages'
 import { amount, check, id, instantNs, isoDay, stableSnapshot } from './check'
-import { readAllocatedStock, preparePurchaseStock, readStockDeal, type PurchaseRegister } from './stock-source'
+import { closedReceiptPlans, readAllocatedStock, preparePurchaseStock, readStockDeal, type PurchaseRegister } from './stock-source'
 import { prepareReplenishment, type PurchaseReplenishmentReader, type SupplyReader } from './replenishment'
 import { stockId } from '../warehouse/stock-ledger'
 import { readInvoicePackets, readReceiptScope } from './factory-receipts'
@@ -36,7 +36,7 @@ function one<T>(value:One<T>){
   return value[0]??null
 }
 
-async function evidence(db:SupabaseClient,ref:OrderRef,scope:Scope,withProduction:boolean){
+async function evidence(db:SupabaseClient,ref:OrderRef,scope:Scope,withProduction:boolean,postedBy?:bigint){
   const invoice=await readInvoicePackets(db,ref,scope)
   const response=await db.from('client_document_responses').select('packet_id,decision')
     .eq('packet_id',invoice.approvalId).single()
@@ -80,11 +80,15 @@ async function evidence(db:SupabaseClient,ref:OrderRef,scope:Scope,withProductio
     const ids=plans.slice(start,start+64).map(p=>p.id)
     async function forPlans<T extends {id:string;plan_id:string}>(table:string,fields:string,onlyEvents=false){
       const result=await readPages<T>((from,to)=>{
-        const query=db.from(table).select(fields,{count:'exact'}).in('plan_id',ids)
+        const query=db.from(table).select(postedBy===undefined?fields:fields+',created_at',{count:'exact'}).in('plan_id',ids)
         if(onlyEvents)query.in('kind',events)
         return query.order('id').range(from,to).returns<T[]>()
       })
       check(!result.error && result.rows.every(row=>id(row.id) && ids.includes(row.plan_id)),reason)
+      // #9 permits an earlier receipt date. It cannot establish that the
+      // inspection was already on file at the close of that earlier month.
+      if(postedBy!==undefined)for(const row of result.rows)
+        check('created_at' in row && id(row.created_at) && instantNs(row.created_at)<=postedBy,reason)
       return result.rows
     }
     const [r,m,c,i]=await Promise.all([
@@ -313,6 +317,30 @@ function stockLine(view:Delivery,first:Evidence,scope:Scope,index:number){
   return {order,quote,line,link}
 }
 type StockLine=ReturnType<typeof stockLine>
+
+// Private half of the storage review. Its caller compares both passes
+// including the plan and inspection identities, not just accepted totals.
+export async function readClosedDirect(db:SupabaseClient,ref:OrderRef,orderId:string,through:string){
+  check(typeof window==='undefined' && isoDay(through),reason)
+  const scope=await readReceiptScope(db,ref)
+  check(scope.role==='admin',reason)
+  const data=await evidence(db,ref,scope,false,instantNs(through+'T23:59:59.999999999+09:00'))
+  const view=project(data,scope,ref,through)
+  const selected=data.orders.find(o=>o.id===orderId)
+  check(selected,reason)
+  const index=scope.lines.findIndex(l=>l.quote_id===selected.source_quote_id)
+  check(index>=0,reason)
+  const {line,order,quote,link}=stockLine(view,data,scope,index)
+  check(order.id===orderId && line.planCount>0 && line.receivedCount===line.planCount &&
+    line.openDefects===0 && line.accepted===line.planned && line.accepted<line.ordered &&
+    data.plans.filter(p=>p.order_id===orderId).every(p=>{
+      const load=one(p.fulfillment_loads)
+      return load && load.pickup_on<=through
+    }),reason)
+  const plans=await closedReceiptPlans(db,{client:ref.clientId,deal:ref.dealId},link,through)
+  return {actorId:scope.actorId,companyId:scope.issuerId,order,priceRevision:quote.price_revision??quote.id,
+    accepted:line.accepted,count:line.planCount,plans,proof:stableSnapshot(data)}
+}
 
 function stockView({order,quote,line}:StockLine,stock:Stock,prepared?:Prepared){
   // The original production quote can inform a recheck. It is neither an

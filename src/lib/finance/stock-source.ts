@@ -236,6 +236,19 @@ async function allocation(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,l
 }
 
 type Receipt=Awaited<ReturnType<typeof allocation>>
+
+// The assigned monthly review has already verified the direct part of
+// this PO. Read every remaining line in the forward direction, including
+// cancelled reservations, without reading the current inventory balance.
+export async function closedReceiptPlans(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,
+  link:Allocation,through:string){
+  check(typeof window==='undefined' && isoDay(through) && isInventoryInteger(link.due,1),mismatch)
+  const receipt=await allocation(db,item,{...link,reviewOn:through,
+    observedAt:through+'T23:59:59.999999999+09:00',trackRemainder:false})
+  check(receipt.received===link.due && !receipt.inTransit?.length,mismatch)
+  return receipt.plans
+}
+
 async function snapshot(db:SupabaseClient,item:Version,link?:Link,initial?:Receipt){
   const [data,allocationView]=await Promise.all([records(db,item.id,link?.reviewOn!==undefined),initial??(link?allocation(db,item,link):null)])
   if(allocationView){
