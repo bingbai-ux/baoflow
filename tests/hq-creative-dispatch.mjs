@@ -1,0 +1,127 @@
+// Exercise only. The original, the claim and the restart each have their own
+// local psql process. Appointment and legacy-worker control are synthetic;
+// the original request, attempts, stop, restarts and final receipt are read
+// from the dedicated #9/#11 stack. This creates no table, queue or grant.
+import assert from 'node:assert/strict'
+import {randomUUID} from 'node:crypto'
+import {claimAssignedDraft} from '../scripts/perf/jobs/dispatch.mjs'
+
+export async function withAssignedWorkers(open,connect,run){
+  assert.ok(process.env.BAO_TEST_STACK==='isolated'&&process.argv.length===3&&
+    process.argv[2]==='--sales-assigned')
+  const seen=new Set()
+  let channel,client,principal,current,original,withdrawn,appointmentId
+  let newClaims=0,stopped=false,restarted=false
+  const next=async()=>{
+    const previous=current
+    if(channel){
+      await channel.close()
+      channel=client=undefined
+      withdrawn.abort()
+    }
+    assert.match(principal,/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/)
+    channel=open()
+    await channel.sql("set request.jwt.claim.sub='"+principal+"'")
+    client=connect(channel.sql)
+    const {rows:[identity]}=await client.query('select pg_backend_pid() as pid,auth.uid() as owner')
+    assert.ok(identity.owner===principal&&Number.isInteger(identity.pid)&&identity.pid>0&&!seen.has(identity.pid))
+    current=identity.pid
+    seen.add(current)
+    if(previous){
+      // Positive process exit plus an independent check on this test server.
+      const {rows}=await client.query('select pid from pg_stat_activity where pid=$1',[previous])
+      assert.equal(rows.length,0)
+      stopped=true
+    }
+    withdrawn=new AbortController()
+    appointmentId=randomUUID()
+  }
+  async function read(tx,campaignId){
+    const {rows}=await tx.query(`select id::text,owner_id,request_id,source_id,revision::integer,
+      attempts,status,result_id,creative_archive->>'rootId' as root,
+      creative_archive->>'dealId' as deal,(creative_archive->>'campaignRevision')::integer as campaign
+      from bao_jobs.work where owner_id=auth.uid() and source_id=$1 and kind='draft'`,[campaignId])
+    assert.equal(rows.length,1)
+    return rows[0]
+  }
+  const worker={
+    async prepare(scope){
+      assert.ok(!principal&&!channel)
+      principal=scope.ownerId
+      await next()
+      const row=await read(client,scope.sourceId)
+      assert.deepEqual([row.attempts,row.status,row.result_id],[0,'queued',null])
+      const ids={ownerId:row.owner_id,requestId:row.request_id,sourceId:row.source_id,
+        revision:row.revision,rootId:row.root,dealId:row.deal,campaignRevision:row.campaign}
+      assert.deepEqual(ids,scope)
+      original=Object.freeze({...ids,jobId:row.id})
+      await next()
+    },
+    backend(){
+      assert.ok(client&&original&&stopped)
+      return client
+    },
+    get issuerSignal(){return withdrawn.signal},
+    dispatch(confirmed){
+      const db=client
+      const duty=Object.freeze({...original,appointmentId,appointmentRevision:seen.size-1})
+      const invalidated=withdrawn.signal
+      return {
+        claimAssignedDraft,
+        async original(tx,id){
+          assert.ok(db===client&&id===original.dealId&&!invalidated.aborted)
+          const row=await read(tx,original.sourceId)
+          assert.ok(row.id===original.jobId&&row.request_id===original.requestId&&row.root===original.rootId&&
+            row.deal===original.dealId&&row.revision===original.revision)
+          return {...duty,invalidated}
+        },
+        async pin(tx){
+          assert.ok(db===client&&stopped&&!invalidated.aborted)
+          const {rows:[check]}=await tx.query('select pg_backend_pid() as pid,auth.uid() as owner')
+          assert.ok(check.pid===current&&check.owner===principal)
+          newClaims++
+          return {...duty,action:'claim-draft',transaction:tx,attempt:0,
+            invalidated,legacyStopped:stopped,legacyInUse:0,confirmed}
+        },
+      }
+    },
+    async restart(){
+      assert.ok(stopped&&!restarted&&newClaims===1)
+      const before=await read(client,original.sourceId)
+      assert.deepEqual([before.id,before.attempts,before.status,before.result_id],
+        [original.jobId,1,'done',original.requestId])
+      const previous=withdrawn.signal
+      await next()
+      restarted=true
+      assert.ok(previous.aborted&&seen.size===3)
+      const appointment=worker.dispatch(()=>true)
+      let retained=false
+      await assert.rejects(client.transaction(async tx=>{
+        // Even with a fresh synthetic appointment the existing claim path
+        // must not lease an already attempted job on the new backend.
+        const ticket=await appointment.original(tx,original.dealId)
+        await claimAssignedDraft(tx,{...ticket,attempt:0},{
+          pin:appointment.pin,
+          retain(connection,guard){
+            assert.ok(connection===tx&&!guard.invalidated.aborted)
+            guard.beforeCommit()
+            retained=true
+            return true
+          },
+        })
+        throw Error('A second start was allowed')
+      }),/draft cutover unverified/)
+      assert.ok(retained&&newClaims===2)
+      assert.deepEqual(await read(client,original.sourceId),before)
+    },
+  }
+  try{
+    const result=await run(worker)
+    assert.ok(restarted&&newClaims===2&&seen.size===3)
+    console.log('PASS HQ assigned draft / three independent local database sessions. Two confirmed exits, one attempt, fresh appointment could not restart the same job.')
+    return result
+  }finally{
+    withdrawn?.abort()
+    await channel?.close()
+  }
+}

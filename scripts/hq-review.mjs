@@ -27,9 +27,9 @@ const owners=[
 ]
 const fixed=/^[a-f0-9]{40}$/
 const isSample=['--html','--history','--sales','--creative'].includes(mode)
-if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--journey-candidate','--journey-ui-candidate','--talk-probe','--talk-candidate','--action-probe','--action-candidate','--reorder-candidate','--business-candidate','--creative-candidate','--factory-candidate','--operations-candidate','--supplier-candidate','--collections-candidate','--supply-candidate','--purchase-candidate','--print-candidate','--timing-candidate','--admission-candidate','--queue-candidate','--html','--history','--sales','--creative'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
+if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--journey-candidate','--journey-ui-candidate','--talk-probe','--talk-candidate','--action-probe','--action-candidate','--reorder-candidate','--business-candidate','--creative-candidate','--factory-candidate','--operations-candidate','--assigned-candidate','--supplier-candidate','--collections-candidate','--supply-candidate','--purchase-candidate','--print-candidate','--timing-candidate','--admission-candidate','--queue-candidate','--html','--history','--sales','--creative'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
     process.argv.length!==(isSample?9:8)||isSample&&!out?.endsWith('.html')){
-  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--ui-candidate|--intake-candidate|--journey-candidate|--journey-ui-candidate|--talk-probe|--talk-candidate|--action-probe|--action-candidate|--reorder-candidate|--business-candidate|--creative-candidate|--factory-candidate|--operations-candidate|--supplier-candidate|--collections-candidate|--supply-candidate|--purchase-candidate|--print-candidate|--timing-candidate|--admission-candidate|--queue-candidate|--html|--history|--sales|--creative <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
+  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--ui-candidate|--intake-candidate|--journey-candidate|--journey-ui-candidate|--talk-probe|--talk-candidate|--action-probe|--action-candidate|--reorder-candidate|--business-candidate|--creative-candidate|--factory-candidate|--operations-candidate|--assigned-candidate|--supplier-candidate|--collections-candidate|--supply-candidate|--purchase-candidate|--print-candidate|--timing-candidate|--admission-candidate|--queue-candidate|--html|--history|--sales|--creative <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
 }
 const env={PATH:process.env.PATH,HOME:process.env.HOME,TMPDIR:process.env.TMPDIR,LANG:process.env.LANG,
   NEXT_TELEMETRY_DISABLED:'1',SUPABASE_TELEMETRY_DISABLED:'1',GIT_TERMINAL_PROMPT:'0'}
@@ -181,7 +181,10 @@ try{
     const operations=mode==='--operations-candidate'
     const business=purchase||stock||collections||recheck||supplier||operations||mode==='--business-candidate'
     const reorder=mode==='--reorder-candidate'||business
-    const checks=actions||talk||reorder||mode==='--journey-candidate'?[]:mode==='--intake-candidate'?[
+    const checks=mode==='--assigned-candidate'?[
+      ['worker-login','tests/growth-postgres.integration.mjs','3989411d3f5f1bb5f4468524b3e611df0fee302f','c2e823c48299a5ce1d76e2dcb2ad2f3af57a3e50'],
+      ['worker-binding','tests/fixtures/growth-creative-pg.ts','d048622f8d05c67a79d4a43ec9bad2d2043d111f','6ab4bb6157a477cef5e21148d9a20da764834583'],
+    ]:actions||talk||reorder||mode==='--journey-candidate'?[]:mode==='--intake-candidate'?[
       ['intake','tests/e2e/process-stage6.spec.ts','d1df640f261188598ccce9637a6a79d18236e899'],
     ]:[
       ['invoice','src/components/process/invoice-panel.tsx','5f112010e78da6ad2f0972b1e6c5f2b7923d7a27'],

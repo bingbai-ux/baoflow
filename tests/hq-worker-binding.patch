@@ -1,0 +1,59 @@
+diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creative-pg.ts
+--- a/tests/fixtures/growth-creative-pg.ts
++++ b/tests/fixtures/growth-creative-pg.ts
+@@ -9,4 +9,5 @@
+ import { createCreativeLibrary, type CreativeLibraryRecords } from '../../src/lib/growth/creative-library'
+ import { connectCreativeService, type AssignedCreative } from '../../src/lib/growth/creative-owner'
++import { connectIssuedCreativeService, type CreativeIssuer } from '../../src/lib/growth/creative-issuer'
+ import type { RecoveryRoster } from '../../src/lib/growth/creative-recovery'
+ import { checkCreativeCommit, type CreativeSession } from '../../src/lib/growth/creative-transaction'
+@@ -27,5 +28,9 @@
+
+ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
+-  writerLogin:Identify,reviewLogin:Identify,directorLogin:Identify,revise=false){
++  writerLogin:Identify,reviewLogin:Identify,directorLogin:Identify,revise:boolean,worker:{
++    prepare(scope:object):Promise<void>;backend():ExerciseDB;restart():Promise<void>;issuerSignal:AbortSignal
++    dispatch(confirmed:()=>boolean):CreativeIssuer['service']['dispatch']
++  }){
++  assert.ok(!revise&&worker)
+   const start=await databaseTime(db)
+   const {left,right,choice}=await pair(start)
+@@ -94,8 +99,9 @@
+     }
+     let finished=false,closed=false
++    const backend=quota?worker.backend():db
+     const session:CreativeSession={
+       async query<T>(sql:string,args?:unknown[]){
+         assert.ok(!closed)
+-        const result=await db.query<T>(sql,args)
++        const result=await backend.query<T>(sql,args)
+         if(sql.includes('bao_jobs.finish('))finished=true
+         return result
+@@ -103,5 +109,5 @@
+       async exec(command){
+         assert.ok(!closed)
+-        await db.exec(command)
++        await backend.exec(command)
+         active=command==='begin isolation level read committed'
+         committed=command==='commit'
+@@ -170,5 +176,9 @@
+       return {campaign,event,assignment,record,product,policy:pilot,invalidated:pin?.signal??invalidated}
+     }}
+-    return connectCreativeService(session,host,dealId,identify,roster)
++    if(!budget)return connectCreativeService(session,host,dealId,identify,roster)
++    assert.ok(host.quota)
++    const issued:CreativeIssuer={dealId,invalidated:worker.issuerSignal,roster,
++      service:{...host,quota:host.quota,dispatch:worker.dispatch(()=>committed)}}
++    return connectIssuedCreativeService(session,dealId,()=>issued,identify)
+   }
+
+@@ -189,6 +199,9 @@
+
+   const engine=new AgentExercise(pilot),retry=new AgentExercise(pilot)
++  await worker.prepare({dealId,campaignRevision:1,rootId:requestId,ownerId:sales.actorId,
++    requestId,sourceId:campaignId,revision:event.revision})
+   quota=await prepareCreativeQuota(db,start,campaignId,requestId,event)
+   assert.equal(await writer().produce(engine,quota.planner),'recorded')
++  await worker.restart()
+   assert.equal(await writer().produce(retry,mockPlanner),'lookup')
+   assert.deepEqual([engine.history.length,engine.units,retry.history.length,retry.units],[1,2,0,0])
