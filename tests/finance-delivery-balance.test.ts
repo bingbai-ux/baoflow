@@ -102,7 +102,7 @@ function splitOrder(){
   const movement={item_id:item,quantity_unit:'個',cartons_delta:null,created_by:actor}
   const request=(n:number,quantity:number,sent=false)=>({item_id:item,id:uuid(n),request_id:uuid(100+n),quantity,
     request:{id:uuid(100+n),client_id:ref.clientId,status:sent?'shipped':'confirmed',updated_at:shipped,
-      confirmed_by:actor,shipped_by:sent?actor:null,shipped_at:sent?shipped:null}})
+      confirmed_by:actor as string|null,shipped_by:sent?actor:null,shipped_at:sent?shipped:null}})
   const inbound=(cancelled:boolean)=>{
     const id=cancelled?uuid(7):shipment
     return {id,...owner,purchase_order_id:po,status:cancelled?'cancelled':'received',
@@ -207,6 +207,90 @@ test('案件・発注からの期間照会でも当日の更新は不明、前�
   }
   assert.deepEqual(await readOrderStockByPurchase(db,deal_id,id,today,today),{state:'held'})
   assert.deepEqual(await readOrderStockByPurchase(db,deal_id,id,'2027-02-29'),{state:'held'})
+})
+
+function withRequests(){
+  const s=splitOrder(),lines=s.data.shipment_request_items
+  // The first open request has two lines for the same item.
+  for(const [n,key,quantity] of [[20,120,14],[21,120,12],[22,122,5]]){
+    lines.push({...s.extra,id:uuid(n),request_id:uuid(key),quantity,
+      request:{...s.extra.request,id:uuid(key),status:'requested',confirmed_by:null}})
+  }
+  return s
+}
+
+test('分納の未確保31個に対し帳簿上26個。確保・出庫・取消を再照会し、不足5個を補充量にしない',async()=>{
+  const {actor,data}=withRequests()
+  const {shipment_request_items:lines,inventory_items:[item],inventory_transactions:moves}=data
+  const read=async(day=today,from=received)=>{
+    const before=structuredClone(data)
+    const {db,requests}=local(data,undefined,actor)
+    const view=await readOrderStockByPurchase(db,ref.dealId,uuid(4),day,from)
+    assert.equal(view.state,'read')
+    assert.equal(requests.filter(r=>r.table==='shipment_request_items').length,2)
+    assert.ok(requests.every(r=>r.method==='GET'))
+    assert.deepEqual(data,before)
+    const {stock}=view,review=stock.dispatchReview
+    assert.ok(review)
+    assert.deepEqual([view.direct.accepted,stock.received,stock.counted,stock.consumed],[60,40,null,null])
+    assert.deepEqual([review.usage.state,review.usage.action,review.usage.quantity],['unknown','review',null])
+    assert.match(review.usage.reason,/同意と期限.*実棚/)
+    assert.doesNotMatch(JSON.stringify(view),/00000000-|request_id|actorId|consentId/)
+    return {amounts:[stock.onHand,stock.reserved,stock.available,review.outbound],...review}
+  }
+  const first=await read()
+  assert.deepEqual(first.amounts,[30,4,26,10])
+  assert.deepEqual(first.pending,{asOf:today,requestCount:2,requested:31,bookShortfall:5})
+  assert.match(first.usage.reason,/不足/)
+  const newer=await read('2027-01-08',today)
+  assert.equal(newer.outbound,0)
+  assert.deepEqual(newer.pending,{...first.pending,asOf:'2027-01-08'})
+  const gap={asOf:today,requestCount:1,requested:5,bookShortfall:5}
+  for(const row of lines.slice(2,4))Object.assign(row.request,{status:'confirmed',confirmed_by:actor})
+  const held=await read()
+  assert.deepEqual(held.amounts,[30,30,0,10])
+  assert.deepEqual(held.pending,gap)
+  const at='2027-01-06T13:00:00Z'
+  for(const row of lines.slice(2,4))Object.assign(row.request,{status:'shipped',shipped_by:actor,shipped_at:at,updated_at:at})
+  moves.push({...moves[1],id:uuid(27),quantity_delta:-26,created_at:at})
+  item.quantity_on_hand=4
+  item.updated_at=at
+  const shipped=await read()
+  assert.deepEqual(shipped.amounts,[4,4,0,36])
+  assert.deepEqual(shipped.pending,gap)
+  lines[4].request.status='cancelled'
+  const cancelled=await read()
+  assert.deepEqual(cancelled.pending,{asOf:today,requestCount:0,requested:0,bookShortfall:0})
+  assert.doesNotMatch(cancelled.usage.reason,/不足/)
+})
+
+test('未確保依頼の版違い・他社・品目違い・未入庫・途中変更・件数欠落で不足をゼロ扱いしない',async()=>{
+  const edits:((s:Split)=>void)[]=[
+    s=>s.data.shipment_request_items[2].request.status='cancelled',
+    s=>s.data.shipment_request_items[4].request.client_id=uuid(66),
+    s=>s.data.inbound_shipments[0].inbound_shipment_items[0].item_id=uuid(67),
+    s=>s.data.inbound_shipments[0].status='in_transit',
+    s=>s.data.inbound_shipments[0].purchase_order_id=uuid(68),
+    s=>s.data.profiles[0].role='client',
+  ]
+  for(const edit of edits){
+    const s=withRequests()
+    edit(s)
+    const {db}=local(s.data,undefined,s.actor)
+    assert.deepEqual(await readOrderStockByPurchase(db,ref.dealId,uuid(4),today,received),{state:'held'})
+  }
+  const s=withRequests(),last=s.data.shipment_request_items[4]
+  const read=(db:SupabaseClient)=>readOrderStockByPurchase(db,ref.dealId,uuid(4),today,received)
+  assert.deepEqual(await read(local(s.data,undefined,s.actor,'shipment_request_items').db),{state:'held'})
+  const changed=local(s.data,(table,n)=>{
+    if(table==='shipment_request_items' && n===2)last.quantity++
+  },s.actor)
+  assert.deepEqual(await read(changed.db),{state:'held'})
+  last.request.updated_at=today+'T00:00:00.000001Z'
+  const late=await read(local(s.data,undefined,s.actor).db)
+  assert.equal(late.state,'read')
+  assert.equal(late.stock.dispatchReview?.pending,null)
+  assert.equal(late.stock.dispatchReview?.outbound,null)
 })
 
 test('画面の発注違い・別担当・取消・欠測・複数の合意や入庫では在庫を探し直さない',async()=>{

@@ -66,7 +66,17 @@ export function cashDetailDigest(data:CashCase,inventory:ReturnType<typeof recei
     suppliers:data.suppliers?.map(stableSnapshot).sort(),postings:data.postings?.map(stableSnapshot).sort()}
   return digest(body)
 }
+// Server-only, current per agreement, independent of the index/page readers.
+// Re-fetch the retained index seal, bank + accounting originals and #9's
+// original confirmation stamp. None is an input from the user or a digest
+// computed from the page under review. Return null for any uncertain history.
+export type CashOriginals=Readonly<{
+  head:CashHead; assignment:Assignment; indexDigest:string; postingDigest:string; receiptStamp:string
+}>
 export interface CashReader extends Pick<OperationsPort,'agreement'|'stock'|'payable'|'transfer'> {
+  // Optional only for isolated synthetic orders. A new reader must be able
+  // to verify a record without inheriting another instance's observations.
+  originals?(actor:StaffScope,ref:OrderRef):Promise<CashOriginals|null>
   index(actor:StaffScope,ref:OrderRef):Promise<CashIndex|null>
   // Digest of the complete index retained independently at the source.
   // Never sign off a partial page by hashing the returned page as its proof.
@@ -355,6 +365,19 @@ function continuedPostings(previous:ReadonlyMap<string,ConfirmedPosting>,data:Ca
   return next
 }
 
+// Reproducible from bank statements, supplier receipts and the complete
+// accounting correction chains, in source revision order. No local ledger.
+export function cashPostingDigest(data:Pick<CashCase,'postings'|'suppliers'|'warehouse'>){
+  const {postings,suppliers,warehouse}=data
+  if(!postings?.length || !suppliers?.length)return null
+  const book=(b:Book|null)=>b?.entries?.length?{...b,entries:[...b.entries].sort((a,b)=>a.revision-b.revision)}:null
+  return digest({
+    postings:postings.map(p=>stableSnapshot({...p,book:book(p.book)})).sort(),
+    suppliers:suppliers.map(s=>stableSnapshot([s.record.intent.requestId,s.receipt,s.fact])).sort(),
+    storage:book(warehouse?.book??null),
+  })
+}
+
 // One instance per order at the reader, independent of the signed-in officer.
 // Keep version checks and unresolved observations, never a second ledger.
 export class CashPositionReader {
@@ -372,9 +395,17 @@ export class CashPositionReader {
       head.agreementId===this.ref.agreementId && head.seq===this.ref.seq
   }
   async #proof(actor:StaffScope){
-    const witness=await original(()=>this.reader.latest(actor,this.ref))
-    const index=await original(()=>this.reader.index(actor,this.ref))
-    for(const head of [witness?.head,index?.head]){
+    const witness=await original(async()=>structuredClone(await this.reader.latest(actor,this.ref)))
+    const index=await original(async()=>structuredClone(await this.reader.index(actor,this.ref)))
+    // Do not query independent bank or journal sources for a different
+    // assignee or a page which does not match its retained index.
+    const required=this.reader.originals!==undefined
+    const authorized=index && witness && index.assignment?.actorId===actor.actorId &&
+      this.#sameOrder(index.head) && index.assignment.companyId===index.head.companyId &&
+      stableSnapshot(index.head)===stableSnapshot(witness.head) && digest(index)===witness.indexDigest
+    const originals=required && authorized?
+      await original(async()=>structuredClone(await this.reader.originals!(actor,this.ref))):null
+    for(const head of [witness?.head,index?.head,originals?.head]){
       if(head && this.#sameOrder(head) && head.revision>this.#revision){
         this.#revision=head.revision
         this.#digest=''
@@ -383,10 +414,12 @@ export class CashPositionReader {
     if(!witness || !this.#sameOrder(witness.head) || witness.head.revision!==this.#revision ||
       !/^[a-f0-9]{64}$/.test(witness.indexDigest) || (this.#digest && witness.indexDigest!==this.#digest))return null
     this.#digest=witness.indexDigest
-    if(!index || stableSnapshot(index.head)!==stableSnapshot(witness.head) ||
-      index.assignment?.actorId!==actor.actorId || index.assignment.companyId!==witness.head.companyId ||
-      digest(index)!==witness.indexDigest)return null
-    return structuredClone(index)
+    if(!authorized)return null
+    if(required && (!originals || stableSnapshot(originals.head)!==stableSnapshot(index.head) ||
+      stableSnapshot(originals.assignment)!==stableSnapshot(index.assignment) ||
+      originals.indexDigest!==witness.indexDigest ||
+      ![originals.postingDigest,originals.receiptStamp].every(s=>typeof s==='string' && /^[a-f0-9]{64}$/.test(s))))return null
+    return {index,originals}
   }
   async read(actor:StaffScope,c?:CaseCheck){
     admin(actor)
@@ -394,13 +427,17 @@ export class CashPositionReader {
       c.ref.agreementId!==this.ref.agreementId || c.ref.seq!==this.ref.seq ||
       c.ref.clientId!==this.ref.clientId || c.ref.dealId!==this.ref.dealId))
       return held('担当と合意版を確認してください')
-    const start=await this.#proof(actor)
-    if(!start)return held('担当・全件一覧・独立した最新版を確認してください')
+    const first=await this.#proof(actor)
+    if(!first)return held('担当・全件一覧・独立した最新版を確認してください')
+    const {index:start,originals}=first
+    if(c && (!originals || originals.receiptStamp!==c.receiptStamp))
+      return held('顧客着金・工場受取の原本を確認してください')
     if(c && (start.head.companyId!==c.companyId || start.head.asOf!==c.asOf))
       return held('発行元と照合日を確認してください')
     const offer=c && await c.offer()
     const raw=await original(()=>this.reader.read(actor,this.ref))
     if(!raw)return held('案件原本を取得できません')
+    if(raw.order.source!=='synthetic' && !originals)return held('独立した資金原本を確認してください')
     const data={...structuredClone({...raw,collections:null}),collections:raw.collections && {
       ...raw.collections,requests:structuredClone(raw.collections.requests),
       prior:raw.collections.prior?.map(row=>({...row,requests:structuredClone(row.requests)}))}}
@@ -423,6 +460,8 @@ export class CashPositionReader {
     const result=reviewCashPosition(actor,data,incoming)
     if(!covered(start,data) || start.detailDigest!==cashDetailDigest(data,incoming?.inventory??null))
       return held('全件一覧と入出金・請求・倉庫の対応を確認してください')
+    if(originals && originals.postingDigest!==cashPostingDigest(data))
+      return held('銀行明細・仕訳の訂正履歴と受取原本を確認してください')
     this.#collections=pending
     if(!await currentRecords(actor,this.reader,data,this.#transfers))
       return held('受注・債務・支払・在庫の最新版を確認してください')
@@ -433,8 +472,9 @@ export class CashPositionReader {
       // Bracket the last assigned case read with both independent index reads.
       await c.recheck(offer.snapshot)
     }
-    const end=await this.#proof(actor)
-    if(!end || stableSnapshot(start)!==stableSnapshot(end))return held('照合中に担当・原本の版が変わりました')
+    const last=await this.#proof(actor)
+    if(!last || stableSnapshot(first)!==stableSnapshot(last))return held('照合中に担当・原本の版が変わりました')
+    const end=last.index
     // Another read may have observed a return while the current one awaited
     // individual records, before the source could publish the next index.
     try{

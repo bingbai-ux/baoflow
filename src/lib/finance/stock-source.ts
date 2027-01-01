@@ -74,7 +74,7 @@ function shipmentKey(actor:string,at:string,units:number){
   return stableSnapshot([actor,String(instantNs(at)),units])
 }
 
-function reservedUnits(item:Version,lines:Line[],outbounds:Map<string,number>){
+function requestUnits(item:Version,lines:Line[],outbounds:Map<string,number>){
   const requests=new Map<string,{header:Request;units:number}>()
   for(const line of lines){
     const r=line.request
@@ -86,7 +86,7 @@ function reservedUnits(item:Version,lines:Line[],outbounds:Map<string,number>){
     check(quantity(units),mismatch)
     requests.set(r.id,{header:r,units})
   }
-  let reserved=0
+  let reserved=0,requested=0,requestCount=0
   for(const {header:r,units} of requests.values()){
     const updated=instantNs(r.updated_at)
     if(r.status==='shipped' || r.status==='delivered'){
@@ -102,12 +102,15 @@ function reservedUnits(item:Version,lines:Line[],outbounds:Map<string,number>){
       check(uuid(r.confirmed_by),mismatch)
       reserved+=units
       check(reserved<=item.quantity,mismatch)
+    }else if(r.status==='requested'){
+      check(r.confirmed_by===null,mismatch)
+      requested+=units
+      requestCount++
     }else{
-      check((r.status==='requested' && r.confirmed_by===null) ||
-        (r.status==='cancelled' && (r.confirmed_by===null || uuid(r.confirmed_by))),mismatch)
+      check(r.status==='cancelled' && (r.confirmed_by===null || uuid(r.confirmed_by)),mismatch)
     }
   }
-  return reserved
+  return {reserved,requested,requestCount}
 }
 
 function reconcile(item:Version,verified:boolean|null,{movements,lines}:Awaited<ReturnType<typeof records>>){
@@ -135,9 +138,10 @@ function reconcile(item:Version,verified:boolean|null,{movements,lines}:Awaited<
     check(quantity(units) && (boxes===null || quantity(boxes)),mismatch)
   }
   check(units===item.quantity && boxes===item.cartons && verified===known,mismatch)
-  const reserved=reservedUnits(item,lines,outbounds)
-  return {state:'read',unit:item.unit,onHand:units,reserved,available:units-reserved,
+  const {reserved,requested,requestCount}=requestUnits(item,lines,outbounds)
+  const result={state:'read',unit:item.unit,onHand:units,reserved,available:units-reserved,
     movementCount:movements.length,consumed:null,counted:null,cartons:known?boxes:null} as const
+  return {result,requested,requestCount}
 }
 
 type Allocation=Readonly<{actor:string;orderId:string;due:number;unit:string}>
@@ -218,11 +222,11 @@ async function verified(db:SupabaseClient,seen:Version,link?:Allocation,recheckO
   if(link)check(link.actor===scope.actor && uuid(link.orderId) &&
     isInventoryInteger(link.due,1) && link.unit===seen.unit,mismatch)
   const first=await snapshot(db,seen,link,initial?.receipt)
-  const result=reconcile(seen,scope.cartons_verified,first.data)
+  const balance=reconcile(seen,scope.cartons_verified,first.data)
   if(recheckOrder)await recheckOrder()
   check(stableSnapshot(first)===stableSnapshot(await snapshot(db,seen,link)) &&
     stableSnapshot(scope)===stableSnapshot(await current(db,seen)),mismatch)
-  return {result,data:first.data}
+  return {...balance,data:first.data}
 }
 
 export async function readStockSource(db:SupabaseClient,selected:Version){
@@ -233,18 +237,26 @@ export async function readStockSource(db:SupabaseClient,selected:Version){
 // The current register cannot reconstruct an earlier stock or reservation.
 // A dated dispatch count is not consent, physical stock or a usage rate.
 type Period=Readonly<{from:string;asOf:string}>
-function reviewDispatches({from,asOf}:Period,item:Version,data:Awaited<ReturnType<typeof records>>,reserved:number){
+function reviewDispatches({from,asOf}:Period,item:Version,verifiedStock:Awaited<ReturnType<typeof verified>>){
+  const {data,requested,requestCount,result:{reserved,available}}=verifiedStock
   check(id(from) && isoDay(from) && isoDay(asOf) && from<asOf,mismatch)
   const cutoff=instantNs(asOf+'T00:00:00Z')
   const through=new Date(Date.parse(asOf)-86400000).toISOString().slice(0,10)
   const current=instantNs(item.updatedAt)<=cutoff && data.movements.every(m=>m.occurred_on<asOf) &&
     data.lines.every(line=>line.request && instantNs(line.request.updated_at)<=cutoff)
   const outbound=current?dispatchPeriod(data.movements.filter(m=>m.tx_type==='outbound'),from,through).quantity:null
+  // Phase 1 confirms a request against on-hand less *confirmed* units. The
+  // open requests for this item are a what-if total at cutoff, independent
+  // of the dispatch window. They do not reduce stock or authorise a split.
+  check(Number.isSafeInteger(requested),mismatch)
+  const pending=current?{asOf,requestCount,requested,bookShortfall:Math.max(0,requested-available)}:null
+  const gap=pending?.bookShortfall?
+    'この品目の未確保の依頼をすべて賄うには帳簿上の残数が不足します。依頼ごとの数量と入庫予定を確認してください。':''
   const reason=outbound===null?'基準日より新しい記録があります。基準日と前日までの在庫を確認してください。':
     outbound>0?'期間内の出庫は実消費と区別し、移動や返品の有無と使用実績を確認してください。':
     reserved>0?'確保中の数量は出庫に含めず、出荷状況と使用実績を確認してください。':
     '期間内に出庫がなくても消費ゼロとは限りません。使用実績を確認してください。'
-  return {from,through,outbound,usage:unknownUsage(reason+
+  return {from,through,outbound,pending,usage:unknownUsage(gap+reason+
     '補充には顧客の利用同意と期限、実棚、商品・梱包版、他の発注と入荷予定の照合が必要です。')}
 }
 
@@ -269,8 +281,8 @@ export async function readPurchaseStock(db:SupabaseClient,deal:string,client:str
 
 async function allocated(db:SupabaseClient,item:Version,link:Allocation,recheckOrder?:()=>Promise<void>,
   period?:Period,initial?:Initial){
-  const {result,data}=await verified(db,item,link,recheckOrder,initial)
-  const {onHand,reserved,available,consumed,counted,cartons,movementCount}=result
+  const verifiedStock=await verified(db,item,link,recheckOrder,initial)
+  const {onHand,reserved,available,consumed,counted,cartons,movementCount}=verifiedStock.result
   return {received:link.due,outbound:link.due-onHand,onHand,reserved,available,consumed,counted,cartons,movementCount,
-    ...(period?{dispatchReview:reviewDispatches(period,item,data,reserved)}:{})}
+    ...(period?{dispatchReview:reviewDispatches(period,item,verifiedStock)}:{})}
 }

@@ -7,7 +7,8 @@ import { buyer, cupOffer, exerciseNow, order100, sales } from './fixtures/standa
 import { mapping, officer, supplierExercise } from './fixtures/finance'
 import { balance, bill, plan, statement, terms } from './fixtures/finance-warehouse'
 import { accountingReview, mockAccounting, type JournalReceipt, type Source } from '../src/lib/finance/accounting'
-import { cashDetailDigest, CashPositionReader, type CashCase, type CashPosting, type CashIndex, type CashReader } from '../src/lib/finance/cash-position'
+import { beginReceiptCheck } from '../src/lib/finance/factory-receipts'
+import { cashDetailDigest, cashPostingDigest, CashPositionReader, type CashCase, type CashPosting, type CashIndex, type CashReader } from '../src/lib/finance/cash-position'
 import { stableSnapshot } from '../src/lib/finance/check'
 import { mockSources, reconcileCollections } from '../src/lib/finance/collections'
 import { confirmed, exerciseRecords, reported } from '../src/lib/finance/exercise'
@@ -48,7 +49,23 @@ function source(baseline:CashCase,revision=1):CashReader{
   const stock=structuredClone(w?.balance.stock)
   const payables=suppliers.flatMap(s=>s.payables.map(p=>p.payable))
   const witness={head,indexDigest:createHash('sha256').update(stableSnapshot(index)).digest('hex')}
-  return {latest:async()=>structuredClone(witness),index:async()=>structuredClone(index),read:async()=>baseline,
+  // For normal candidates keep independently captured bank/books and #9
+  // originals outside the responder. Faults can rewind the entire page
+  // including latest() without rewinding the originals below.
+  const retained=baseline.order.source==='record'?structuredClone({
+    ...witness,assignment:baseline.assignment,postingDigest:cashPostingDigest(baseline),
+  }):null
+  const originals:CashReader['originals']=retained?async(actor,ref)=>{
+    const {postingDigest,assignment:a}=retained
+    if(!postingDigest||actor.role!=='admin'||actor.actorId!==a.actorId||
+      ref.clientId!==clientId||ref.dealId!==dealId||ref.agreementId!==agreementId||ref.seq!==seq)return null
+    const separate=caseRecords()
+    separate.profiles[0].id=a.actorId
+    separate.deals[0].sales_user_id=a.actorId
+    const binding=await beginReceiptCheck(caseConnection(separate,undefined,a.actorId).db,dealId,head.asOf,null,true)
+    return {...structuredClone(retained),postingDigest,receiptStamp:binding.binding(separate.client_payment_receipts).receiptStamp}
+  }:undefined
+  return {originals,latest:async()=>structuredClone(witness),index:async()=>structuredClone(index),read:async()=>baseline,
     agreement:async()=>order,stock:async(_,id)=>stock?.id===id?stock:null,
     payable:async(_,id,version)=>payables.find(p=>p.payableId===id && p.revision===version)??null,
     transfer:async(_,id)=>suppliers.find(s=>s.record.intent.requestId===id)?.fact??null}
@@ -562,7 +579,7 @@ function caseRecords(){
       items:[{product_id:'paper',options:[{quote_id:'q1',quantity:100,quantity_unit:'個',price_revision:'price',
         spec_revision:'spec',unit_jpy:25.33,net_jpy:2533,tax_jpy:2787}]}]}],
     deal_product_variants:[{id:'cup',product_id:'paper',spec_revision:'spec',quantity_unit:'個'}],
-    profiles:[{id:officer.actorId,role:'admin'}],
+    profiles:[{id:String(officer.actorId),role:'admin'}],
     deals:[{id:dealId,client_id:clientId,sales_user_id:String(officer.actorId),archived_at:null}],
     order_agreements:[{...scope,id:agreementId,seq,status:'agreed',settlement:'portal',
       subtotal:2533,tax:254,rate:10,total:2787,lines:[{quote_id:'q1',quantity:100,quantity_unit:'個',
@@ -590,7 +607,7 @@ function caseRecords(){
   }
 }
 
-function caseConnection(rows=caseRecords(),before?:(table:keyof typeof rows,n:number)=>void){
+function caseConnection(rows=caseRecords(),before?:(table:keyof typeof rows,n:number)=>void,actorId:string=officer.actorId){
   const counts=new Map<string,number>()
   const read=(table:keyof typeof rows)=>{
     const n=(counts.get(table)??0)+1
@@ -600,7 +617,7 @@ function caseConnection(rows=caseRecords(),before?:(table:keyof typeof rows,n:nu
     return {data,count:data.length,error:null}
   }
   const db={
-    auth:{getUser:async()=>({data:{user:{id:officer.actorId}},error:null})},
+    auth:{getUser:async()=>({data:{user:{id:actorId}},error:null})},
     rpc:()=>read('summary'),
     from(table:keyof typeof rows){
       const query={
@@ -896,4 +913,97 @@ test('案件資金。同額の顧客着金・工場受取の番号差替えは�
   const supplier=await open()
   assert.deepEqual([customer,supplier].map(v=>v.receipts.state),['read','read'])
   assert.deepEqual([customer,supplier].map(v=>v.funding.state),['unverified','unverified'])
+})
+
+test('新規読取では独立した資金原本なしの通常候補を確定しない。演習用は従来どおり',async()=>{
+  const data=await recordExample('USD')
+  const candidate={...source(data),originals:undefined}
+  const direct=await new CashPositionReader(identity,candidate).read(officer)
+  const joined=await readCaseFunding(caseConnection().db,dealId,data.asOf,new CashPositionReader(identity,candidate))
+  assert.equal(joined.receipts.state,'read')
+  assert.deepEqual([direct.position,joined.funding],[null,unknown])
+  assert.equal((await read(await example())).state,'confirmed')
+})
+
+test('新しい照合ごとに訂正版を取得。旧索引・仕訳の巻戻し・同額の番号差替えを保留',async()=>{
+  const data=await recordExample('USD'),[out,...rest]=data.postings
+  const correction=booked({...out.book.source,revision:2,action:'correct',replaces:out.book.entries[0].externalId,
+    postedOn:'2027-01-08'},out.book.entries)
+  const amended={...data,postings:[{...out,book:correction},...rest]}
+  const current=source(amended,2)
+  const open=async(candidate:CashReader,rows=caseRecords())=>{
+    const reader=new CashPositionReader(identity,{...candidate,originals:current.originals})
+    const result=await readCaseFunding(caseConnection(rows).db,dealId,data.asOf,reader)
+    assert.equal(result.receipts.state,'read')
+    return result.funding.state
+  }
+  const credit=caseRecords(),ack=caseRecords()
+  credit.client_payment_receipts[0].id='different-credit'
+  ack.factory_bank_acknowledgments[0].id='different-ack'
+  assert.deepEqual([await open(current),await open(current),await open(source(data)),
+    await open(source(data,2)),await open(current,credit),await open(current,ack)],
+    ['matched','matched','unverified','unverified','unverified','unverified'])
+})
+
+test('新しい索引を採用しても銀行原本・会計訂正元は独立照合。欠測や途中変更から金額を返さない',async()=>{
+  const data=await recordExample('USD'),[out,...rest]=data.postings
+  const corrected=(previous:typeof out.book)=>booked({...out.book.source,revision:2,action:'correct',
+    replaces:previous.entries[0].externalId,postedOn:'2027-01-08'},previous.entries)
+  const actual=corrected(out.book)
+  const canonical={...data,postings:[{...out,book:actual},...rest]}
+  const retained=structuredClone({postings:canonical.postings,warehouse:canonical.warehouse,suppliers:canonical.suppliers})
+  const postingDigest=cashPostingDigest(retained)
+  assert.ok(postingDigest)
+  const inspect=async(candidate:CashReader)=>{
+    const result=await readCaseFunding(caseConnection().db,dealId,data.asOf,new CashPositionReader(identity,candidate))
+    assert.equal(result.receipts.state,'read')
+    return result.funding
+  }
+  const changed=corrected(booked({...out.book.source,postedOn:'2027-01-06'}))
+  const moved={...data.suppliers[0].receipt,recipientReceiptId:'different-receipt'}
+  for(const candidate of [data,{...canonical,postings:[{...out,book:changed},...rest]},
+    {...canonical,postings:[{...out,book:actual,day:'2027-01-07'},...rest]},
+    {...canonical,suppliers:[{...data.suppliers[0],receipt:moved}]}]){
+    assert.notEqual(cashPostingDigest(candidate),postingDigest)
+    const indexed=source(candidate,3)
+    const seal=await indexed.originals!(officer,identity)
+    assert.ok(seal)
+    assert.deepEqual(await inspect({...indexed,originals:async()=>({...seal,postingDigest})}),unknown)
+  }
+  const now=source(canonical,3),originals=await now.originals!(officer,identity)
+  assert.ok(originals)
+  const initial=await inspect(now)
+  assert.equal(initial.state,'matched')
+  for(const missing of [null,{...originals,postingDigest:''},{...originals,receiptStamp:''},
+    {...originals,assignment:{...assignment,revision:8}},{...originals,head:{...originals.head,seq:seq+1}}])
+    assert.deepEqual(await inspect({...now,originals:async()=>missing}),unknown)
+  assert.deepEqual(await inspect({...now,originals:async()=>{throw Error('unavailable')}}),unknown)
+  let n=0
+  assert.deepEqual(await inspect({...now,originals:async()=>++n===1?originals:{...originals,receiptStamp:'0'.repeat(64)}}),unknown)
+  assert.equal(n,2)
+  assert.deepEqual(await inspect(now),initial)
+})
+
+test('担当交代。新規照合は新しい担当版と原本が揃うときだけ照合。営業や担当外には原本を照会しない',async()=>{
+  const data=await recordExample('USD'),next='new-officer'
+  const moved={...data,assignment:{...data.assignment,actorId:next,revision:2}}
+  const old=source(data),current=source(moved,2)
+  let opened=0
+  const assigned={...current,originals:async(...args:Parameters<NonNullable<CashReader['originals']>>)=>{
+    opened++
+    return current.originals!(...args)
+  }}
+  const open=async(actorId:string,role:string,adapter:CashReader)=>{
+    const rows=caseRecords()
+    rows.profiles[0]={id:actorId,role}
+    rows.deals[0].sales_user_id=actorId
+    const {db}=caseConnection(rows,undefined,actorId)
+    return (await readCaseFunding(db,dealId,data.asOf,new CashPositionReader(identity,adapter))).funding
+  }
+  assert.deepEqual(await open(officer.actorId,'admin',assigned),unknown)
+  assert.deepEqual(await open(next,'sales',assigned),unknown)
+  assert.equal(opened,0)
+  assert.deepEqual(await open(next,'admin',{...current,originals:old.originals}),unknown)
+  assert.equal((await open(next,'admin',assigned)).state,'matched')
+  assert.equal(opened,2)
 })
