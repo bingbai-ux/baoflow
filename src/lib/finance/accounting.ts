@@ -1,6 +1,6 @@
 import type { Money } from '../contracts/operations'
 import type { StaffScope } from '../contracts/work'
-import { admin, amount, check, id, isoDay, money } from './check'
+import { admin, amount, check, id, isoDay, money, stableSnapshot } from './check'
 
 // Read-only decision over existing BAO evidence and the accounting system.
 // No invoice, transfer or definitive journal entry is issued from this module.
@@ -162,7 +162,13 @@ export function accountingReview(actor: StaffScope, row: Source, map: Mapping, m
 export function matchedVersions(actor:StaffScope,row:Source,map:Mapping,
   entries:readonly JournalReceipt[]|null,prior:readonly Synchronization[]|null,asOf:string){
   admin(actor)
-  if(!entries || !isoDay(asOf) || row.action==='cancel')return null
+  if(row.action==='cancel'||(isoDay(row.postedOn)&&isoDay(map.closedThrough)&&row.postedOn<=map.closedThrough))return null
+  return journalChain(actor,row,map,entries,prior,asOf)
+}
+
+function journalChain(actor:StaffScope,row:Source,map:Mapping,
+  entries:readonly JournalReceipt[]|null,prior:readonly Synchronization[]|null,asOf:string){
+  if(!entries || !isoDay(asOf))return null
   const result=accountingReview(actor,row,map,{officeId:map.officeId,find:()=>entries},prior)
   if(result.state!=='matched' || entries.length!==row.revision)return null
   const sorted=[...entries].sort((a,b)=>a.revision-b.revision)
@@ -170,9 +176,49 @@ export function matchedVersions(actor:StaffScope,row:Source,map:Mapping,
   for(const [index,entry] of sorted.entries()){
     // accountingReview validated the format and all values with relatedAttempt.
     const [party,deal,,day,,,,,,action,replaces]=JSON.parse(entry.content) as unknown[]
+    const expected=index===0?'propose':index===sorted.length-1&&row.action==='cancel'?'cancel':'correct'
     if(party!==row.partyId || deal!==row.dealId || typeof day!=='string' || day>asOf ||
-      (index===0 ? action!=='propose' : action!=='correct' || replaces!==sorted[index-1].externalId))return null
+      entry.revision!==index+1 || action!==expected || (index>0 && replaces!==sorted[index-1].externalId))return null
     versions.push({revision:entry.revision,externalId:entry.externalId})
   }
   return versions
+}
+
+// A historical approval includes its then-current closing boundary. Reading
+// a closed original is not permission to propose an entry in that period.
+export type JournalApproval=Readonly<{
+  approvalId:string;status:'approved'|'pending'|'withdrawn';externalId:string
+  source:Source;mapping:Mapping
+}>
+export function traceApprovedJournal(actor:StaffScope,book:Readonly<{source:Source;mapping:Mapping;
+  entries:readonly JournalReceipt[]|null;prior:readonly Synchronization[]|null}>,
+  approvals:readonly JournalApproval[],asOf:string){
+  admin(actor)
+  const {source:head,mapping,entries,prior}=book
+  const invalid='承認済みの証憑と会計の訂正履歴を再確認してください'
+  check(entries?.length && entries.length===approvals.length && isoDay(mapping.closedThrough) &&
+    mapping.closedThrough<=asOf && new Set(approvals.map(a=>a.approvalId)).size===approvals.length,invalid)
+  const records=[...approvals].sort((a,b)=>a.source.revision-b.source.revision)
+  const latest=records.at(-1)!
+  check(stableSnapshot(head)===stableSnapshot(latest.source) &&
+    stableSnapshot(mapping)===stableSnapshot({...latest.mapping,closedThrough:mapping.closedThrough}),invalid)
+  // Match the full MF history and BAO attempts, including unknown replies
+  // and automated bank entries, without projecting a new journal or retry.
+  const chain=journalChain(actor,head,latest.mapping,entries,prior,asOf)
+  check(chain,invalid)
+  const versions=chain.map(({revision,externalId},index)=>{
+    const {approvalId,status,source,mapping:atApproval,externalId:approvedId}=records[index]
+    const previous=records[index-1]
+    const entry=entries.find(e=>e.revision===revision)
+    check(status==='approved' && id(approvalId) && externalId===approvedId && source.revision===revision &&
+      source.bankReference===head.bankReference && source.originalId===head.originalId &&
+      atApproval.closedThrough<=mapping.closedThrough &&
+      (!previous || previous.mapping.closedThrough<=atApproval.closedThrough &&
+        previous.source.postedOn<=source.postedOn) &&
+      stableSnapshot(entry)===stableSnapshot({...project(source,atApproval),externalId}),invalid)
+    return {revision,externalId,postedOn:source.postedOn,action:source.action,replaces:source.replaces,
+      afterClose:!!previous && previous.source.postedOn<=atApproval.closedThrough}
+  })
+  return {state:head.action==='cancel'?'cancelled' as const:'active' as const,
+    originalExternalId:versions[0].externalId,currentExternalId:head.action==='cancel'?null:latest.externalId,versions}
 }
