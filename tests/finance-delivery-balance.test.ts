@@ -5,7 +5,7 @@ import { PurchaseStock } from '../src/lib/finance/purchase-stock'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { readCurrentOrderSupply, readDeliveryBalance, readOrderStock, readOrderStockByPurchase, readOrderSupplyByPurchase,
   readReplenishmentByPurchase } from '../src/lib/finance/delivery-balance'
-import { bindStockUsageCatalog, createSupplyReader, issuedCaseSupply, issuedPurchaseSupply, readCaseSupply, readPurchaseSupply,
+import { bindStockUsageCatalog, createSupplyReader, issuedCaseSupply, issuedPurchaseSupply, readCaseSupply, readCaseUsageCatalog, readPurchaseSupply,
   type PurchaseSupplyRecords, type SupplyIssuer, type SupplyRecords } from '../src/lib/finance/supply-records'
 import { carton, paperCup, priceBook } from './fixtures/standard-cup'
 
@@ -623,6 +623,25 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
         const part=await (other?second:initial)[name](key)
         return part&&{rows:[{purchase:part.purchase,records:{[name]:part.record}}],invalidated:part.invalidated}
       }
+      // The customer selects a stock unit. Only the assignee's reconciled
+      // receipts select its PO, independently of consent or consumption.
+      const selections:string[]=[]
+      const catalog:SupplyIssuer=(name,key)=>{
+        selections.push(name+':'+key.orderId)
+        return issue(name,key)
+      }
+      const lookup=await readCaseUsageCatalog(db,ref.dealId,received,buyer,b.itemId,catalog)
+      assert.ok(lookup)
+      assert.equal(await lookup({...buyer,actorId:'other'},b.itemId),null)
+      assert.deepEqual((await lookup(buyer,b.itemId))?.offer,{...master,price:null})
+      assert.equal(await readCaseUsageCatalog(db,ref.dealId,received,{...buyer,clientId:uuid(98)},b.itemId,catalog),null)
+      const moved=twoOrders()
+      const staff=local(moved,undefined,actor).db
+      assert.equal(await readCaseUsageCatalog(staff,ref.dealId,received,buyer,b.itemId,(name,key)=>{
+        moved.deals[0].sales_user_id=uuid(98)
+        return catalog(name,key)
+      }),null)
+      assert.deepEqual(selections,Array(3).fill('catalog:'+signed.orderId))
       const declaration=first.declaration
       assert.ok(typeof declaration==='function')
       let lookups=0

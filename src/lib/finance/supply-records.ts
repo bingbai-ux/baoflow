@@ -3,7 +3,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { readPages } from '../supabase/read-pages'
 import { amount, check, id, instantNs, isoDay, stableSnapshot } from './check'
-import { readCurrentCaseSupply, readCurrentOrderSupply } from './delivery-balance'
+import { readCaseStockItem, readCurrentCaseSupply, readCurrentOrderSupply } from './delivery-balance'
 import { matchesPurchaseMaster, type InboundItem, type PurchaseReplenishmentReader } from './replenishment'
 import type { UsageStatement } from './usage'
 import { matchesStockMaster, sameHolding } from './warehouse'
@@ -72,6 +72,23 @@ export function bindStockUsageCatalog(scope:Report['buyer'],purchase:Purchase,se
       return invalidated.aborted?null:{scope:{role:'client' as const,actorId,clientId},itemId,offer,invalidated}
     }catch{return null}
   }
+}
+
+// Compose on the assigned server. Only the independent catalog reader
+// survives into the buyer's lookup, never the sales session or stock rows.
+export async function readCaseUsageCatalog(db:SupabaseClient,dealId:string,from:string,
+  scope:Report['buyer'],itemId:string,issue:SupplyIssuer|null){
+  if(typeof window!=='undefined'||scope?.role!=='client'||!id(scope.actorId)||!id(scope.clientId)||
+    typeof issue!=='function')return null
+  const {actorId,clientId}=scope
+  const result=await readCaseStockItem(db,dealId,from,clientId,itemId,async purchase=>{
+    const {records:{catalog}}=issuedPurchaseSupply({salesId:purchase.salesId,dealId,orderId:purchase.orderId,from},issue)
+    const selected=await catalog(purchase)
+    return selected && {purchase,selected,catalog}
+  })
+  if(result.state!=='read'||scope.actorId!==actorId||scope.clientId!==clientId)return null
+  const {purchase,selected,catalog}=result.selection
+  return selected.invalidated.aborted?null:bindStockUsageCatalog(scope,purchase,selected,{catalog})
 }
 
 const reason='発注・在庫の版・利用許可と補充の記録元を確認してください'

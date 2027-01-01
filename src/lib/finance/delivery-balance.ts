@@ -301,6 +301,7 @@ async function byPurchase(db:SupabaseClient,dealId:string,orderId:string,
 type Period=Parameters<typeof preparePurchaseStock>[4]
 type Prepared=Awaited<ReturnType<typeof prepareReplenishment>>
 type Stock=Awaited<ReturnType<typeof readAllocatedStock>>
+type StockPurchase=Parameters<PurchaseReplenishmentReader['current']>[0]
 
 function stockLine(view:Delivery,first:Evidence,scope:Scope,index:number){
   const {quote_id}=scope.lines[index]
@@ -330,19 +331,22 @@ function stockView({order,quote,line}:StockLine,stock:Stock,prepared?:Prepared){
     stock:{...counts,...(review?{dispatchReview:{...review,previousProductionDays}}:{})}} as const
 }
 
-async function prepareLine(db:SupabaseClient,ref:OrderRef,row:StockLine,period:Period,reader?:SupplyReader){
+async function prepareLine(db:SupabaseClient,ref:OrderRef,row:StockLine,period:Period,reader?:SupplyReader|'catalog'){
   const {order,link}=row
   check(amount(link.due,1),reason)
   let prepared:Prepared|undefined
+  let purchase:StockPurchase|undefined
   const observe=reader?async (register:PurchaseRegister)=>{
     check(period?.arrivals,reason)
-    prepared=await prepareReplenishment(reader,{...ref,salesId:link.actor,orderId:order.id,
+    purchase={...ref,salesId:link.actor,orderId:order.id,
       agreementRevision:order.revision,variantId:order.variant,specRevision:order.spec,
-      itemId:register.item.id,updatedAt:register.item.updatedAt,unit:link.unit,asOf:period.asOf,from:period.from},register)
+      itemId:register.item.id,updatedAt:register.item.updatedAt,unit:link.unit,asOf:period.asOf,from:period.from}
+    if(reader==='catalog')return async()=>check(todayInJapan()===period.asOf,reason)
+    prepared=await prepareReplenishment(reader,purchase,register)
     return prepared.recheck
   }:undefined
   const finish=await preparePurchaseStock(db,ref.dealId,ref.clientId,link,period,observe)
-  return {row,finish,prepared}
+  return {row,finish,prepared,purchase}
 }
 
 type StockChoice={selected:Parameters<typeof readAllocatedStock>[1]} |
@@ -372,11 +376,9 @@ function orderStock(db:SupabaseClient,reference:OrderRef,today:string,choice:Sto
   },dispatchFrom!==undefined)
 }
 
-// Server only. All first observations precede the common agreement recheck.
-// Publish nothing until every receipt and usage record has been reread. The
-// final projections run together without awaiting between consent checks.
-export async function readCurrentCaseSupply(db:SupabaseClient,dealId:string,from:string,
-  forOrder:(orderId:string)=>PurchaseReplenishmentReader|null){
+// Both the stock selector and the forecast start at the same signed order.
+async function assignedCase<T>(db:SupabaseClient,dealId:string,from:string,
+  read:(ref:OrderRef,rows:StockLine[],period:NonNullable<Period>,recheck:()=>Promise<void>)=>Promise<T>){
   try{
     const observedAt=new Date().toISOString(),asOf=todayInJapan()
     check(typeof window==='undefined' && isoDay(from) && from<asOf,reason)
@@ -385,28 +387,62 @@ export async function readCurrentCaseSupply(db:SupabaseClient,dealId:string,from
     return await checkDelivery(db,assignment.ref,asOf,async(view,{first,scope,ref,recheck})=>{
       check(scope.role==='sales' && scope.actorId===assignment.actor && scope.revision===assignment.revision,reason)
       const rows=view.lines.map((_,i)=>stockLine(view,first,scope,i))
-      const pending=[]
-      for(const row of rows){
-        const reader=forOrder(row.order.id)
-        check(reader?.source==='record' && reader.from===from,reason)
-        const {finish,prepared}=await prepareLine(db,ref,row,period,reader)
-        check(prepared,reason)
-        pending.push({row,finish,prepared})
-      }
-      for(const key of ['item','count','usage'] as const)
-        check(new Set(pending.map(p=>p.prepared.proof[key])).size===pending.length,reason)
-      const pools=pending.map(p=>p.prepared.proof.pool).filter(pool=>pool!==null)
-      const entries=pending.flatMap(p=>p.prepared.proof.entries)
-      check(new Set(pools).size===pools.length && new Set(entries).size===entries.length,reason)
-      await recheck()
-      const verified=[]
-      for(const {row,finish,prepared} of pending)verified.push({row,stock:await finish(),prepared})
-      const orders=verified.map(({row,stock,prepared})=>{
-        const result=stockView(row,stock,prepared)
-        check(result.replenishment?.source==='record',reason)
-        return {orderId:row.order.id,...result}
-      })
-      return {state:'read',orders} as const
+      return read(ref,rows,period,recheck)
     },true)
   }catch{return {state:'held'} as const}
+}
+
+// Private selector for the catalog owner. A stock unit may be identified
+// before consent. Never resolve it from a SKU, position or latest receipt.
+export function readCaseStockItem<T>(db:SupabaseClient,dealId:string,from:string,clientId:string,itemId:string,
+  lookup:(purchase:StockPurchase)=>Promise<T|null>){
+  return assignedCase(db,dealId,from,async(ref,rows,period,recheck)=>{
+    check(ref.clientId===clientId && stockId.test(itemId),reason)
+    const pending=[]
+    for(const row of rows){
+      if(row.link.due===0)continue // Fully direct, no warehouse allocation.
+      const {finish,purchase}=await prepareLine(db,ref,row,period,'catalog')
+      check(purchase,reason)
+      pending.push({finish,purchase})
+    }
+    const matches=pending.filter(p=>p.purchase.itemId===itemId)
+    check(matches.length===1,reason)
+    const selection=await lookup(matches[0].purchase)
+    check(selection,reason)
+    await recheck()
+    for(const {finish} of pending)await finish()
+    check(todayInJapan()===period.asOf,reason)
+    return {state:'read',selection} as const
+  })
+}
+
+// Server only. All first observations precede the common agreement recheck.
+// Publish nothing until every receipt and usage record has been reread. The
+// final projections run together without awaiting between consent checks.
+export function readCurrentCaseSupply(db:SupabaseClient,dealId:string,from:string,
+  forOrder:(orderId:string)=>PurchaseReplenishmentReader|null){
+  return assignedCase(db,dealId,from,async(ref,rows,period,recheck)=>{
+    const pending=[]
+    for(const row of rows){
+      const reader=forOrder(row.order.id)
+      check(reader?.source==='record' && reader.from===from,reason)
+      const {finish,prepared}=await prepareLine(db,ref,row,period,reader)
+      check(prepared,reason)
+      pending.push({row,finish,prepared})
+    }
+    for(const key of ['item','count','usage'] as const)
+      check(new Set(pending.map(p=>p.prepared.proof[key])).size===pending.length,reason)
+    const pools=pending.map(p=>p.prepared.proof.pool).filter(pool=>pool!==null)
+    const entries=pending.flatMap(p=>p.prepared.proof.entries)
+    check(new Set(pools).size===pools.length && new Set(entries).size===entries.length,reason)
+    await recheck()
+    const verified=[]
+    for(const {row,finish,prepared} of pending)verified.push({row,stock:await finish(),prepared})
+    const orders=verified.map(({row,stock,prepared})=>{
+      const result=stockView(row,stock,prepared)
+      check(result.replenishment?.source==='record',reason)
+      return {orderId:row.order.id,...result}
+    })
+    return {state:'read',orders} as const
+  })
 }
