@@ -36,14 +36,16 @@ const held = Object.freeze({ state:'held', canPay:false } as const)
 const named = (s:string) => typeof s === 'string' && !!s.trim() && s === s.trim()
 const same = (a:unknown,b:unknown) => stableStamp([a]) === stableStamp([b])
 
-async function read(reader:InstalmentReader, owner:ClientScope, order:Order, since:number, prior?:Terms, issued?:Issued) {
+type Reader=Omit<InstalmentReader,'offer'> & Partial<Pick<InstalmentReader,'offer'>>
+async function read(reader:Reader, owner:ClientScope, order:Order, since:number, prior?:Terms, issued?:Issued) {
   const { clientId, dealId, agreementId, seq } = order
   const ref = { clientId, dealId, agreementId, seq }
   // On recheck, finish the provider read before re-reading the agreement
   // and the assignment. Either may have changed while awaiting the offer.
   const loadAgreement = async () => requireAgreement(
     structuredClone(await reader.agreement({...owner},{...ref})),ref,issued?'record':'synthetic')
-  const loadOffer = async (key:Terms) => structuredClone(await reader.offer({...key}))
+  const loadOffer = async (key:Terms) => structuredClone(issued?.publication
+    ? issued.publication.offer : await reader.offer?.({...key}))
   const replay = prior && { offer:await loadOffer(prior), agreed:await loadAgreement() }
   const source = structuredClone(await reader.current({...ref}))
   if (!source || source.active !== true || !sameBuyer(owner,source.scope) || owner.clientId !== clientId) return null
@@ -65,7 +67,7 @@ async function read(reader:InstalmentReader, owner:ClientScope, order:Order, sin
 
   const offer = replay ? replay.offer : await loadOffer(terms)
   const now = reader.nowMs()
-  if (!offer || offer.source !== 'synthetic' || offer.status !== 'confirmed' || offer.currency !== 'JPY' ||
+  if (!offer || offer.source !== (issued?.publication?.offer.source??'synthetic') || offer.status !== 'confirmed' || offer.currency !== 'JPY' ||
       !same(offer.terms,terms) || offer.expiresAt !== booked.expiresAt ||
       !Array.isArray(offer.selections) || !offer.selections.every(line => validSelection(line,clientId)) ||
       selectionKey(offer.selections) !== selectionKey(booked.selections) ||
@@ -104,9 +106,10 @@ async function read(reader:InstalmentReader, owner:ClientScope, order:Order, sin
 
   // Only the lender's explicit buyer charge is compared. Never use a
   // merchant settlement fee, derive a missing fee or spread a rounding gap.
-  const expiresAt = [offer.expiresAt, agreementUntil, ...bill.sources.map(s => s.offer.price!.expiresAt)]
+  const expiresAt = [offer.expiresAt, agreementUntil, ...(issued?.publication?[issued.publication.until]:[]),
+    ...bill.sources.map(s => s.offer.price!.expiresAt)]
     .reduce((a,b) => Date.parse(a) <= Date.parse(b) ? a : b)
-  const view = { state:'read', source:'synthetic', canPay:false, count:offer.count, payments,
+  const view = { state:'read', source:offer.source, canPay:false, count:offer.count, payments,
     principalJpy:bill.principal, customerFeeJpy:bill.fee, totalJpy:bill.total, expiresAt } as const
   return { now, view, terms, upfront:Number(invoice.payment_conditions.upfront_jpy),
     stamp:stableStamp([terms,agreementUntil,agreed,bill.stamp,view]) }
@@ -154,6 +157,46 @@ export interface InvoiceInstalments extends Omit<InstalmentReader,'agreement'> {
   link(owner:ClientScope,dealId:string):Promise<{record:Link;invalidated:AbortSignal}|null>
 }
 
+// The active contract and the payer schedule are independent publications.
+// Look up the current invoice, never ask an owner for the displayed edition.
+// Both owners invalidate their snapshot on any change, even if later undone.
+type Lookup=Pick<Link,'actorId'|'invoiceId'> & Pick<Order,'clientId'|'dealId'>
+type Binding=Pick<Link,'invoiceId'|'approvalId'|'issuerId'|'variantId'|'quoteId'|'balanceRevision'|'terms'|'conditionsVersion'>
+type Original<T>=(lookup:Lookup)=>Promise<Readonly<{invalidated:AbortSignal;record:Readonly<T & {
+  source:'record'|'synthetic';lenderId:string;key:Binding
+}>}>|null>
+export interface InvoiceInstalmentRecords extends Omit<InvoiceInstalments,'offer'> {
+  contract:Original<{status:'approved'|'pending'|'withdrawn';validFrom:string;validUntil:string}>
+  buyerTerms:Original<{payer:'customer'|'merchant'|null;offer:Omit<InstalmentOffer,'source'|'terms'>}>
+}
+
+async function publishedTerms(records:InvoiceInstalmentRecords,grant:Link){
+  const {actorId,order:{clientId,dealId},invoiceId,approvalId,issuerId,variantId,quoteId,
+    balanceRevision,terms,conditionsVersion}=grant
+  const lookup=Object.freeze({actorId,clientId,dealId,invoiceId})
+  const key:Binding={invoiceId,approvalId,issuerId,variantId,quoteId,balanceRevision,terms,conditionsVersion}
+  const agreement=await records.contract(lookup)
+  if(!agreement||!(agreement.invalidated instanceof AbortSignal)||agreement.invalidated.aborted)return null
+  const agreementSignal=agreement.invalidated
+  const contract=structuredClone(agreement.record)
+  const {source,lenderId,validFrom,validUntil}=contract
+  if((source!=='record'&&source!=='synthetic')||!named(lenderId)||contract.status!=='approved'||
+    !same(key,contract.key)||!validDeadline(validFrom)||!validDeadline(validUntil))return null
+  const start=records.nowMs()
+  if(!Number.isSafeInteger(start)||start<Date.parse(validFrom)||start>=Date.parse(validUntil))return null
+  const conditions=await records.buyerTerms(lookup)
+  if(!conditions||!(conditions.invalidated instanceof AbortSignal))return null
+  const buyer=structuredClone(conditions.record)
+  if(buyer.source!==source||buyer.lenderId!==lenderId||!same(key,buyer.key)||buyer.payer!=='customer'||
+    buyer.offer.status!=='confirmed'||buyer.offer.customerFeeJpy==null)return null
+  const offer={...buyer.offer,source,terms:buyer.key.terms}
+  const buyerSignal=conditions.invalidated
+  const active=(now:number)=>Number.isSafeInteger(now)&&now>=start&&now<Date.parse(validUntil)&&
+    agreement.invalidated===agreementSignal&&!agreementSignal.aborted&&conditions.invalidated===buyerSignal&&!buyerSignal.aborted
+  if(!active(records.nowMs()))return null
+  return {offer,until:validUntil,stamp:stableStamp([contract,buyer]),active}
+}
+
 function currentLine(visible:Visible,grant:Link,order:ApprovedOrder){
   const {line,invoiceId,quoteId}=visible.pair
   const i=order.invoice
@@ -168,13 +211,13 @@ function currentLine(visible:Visible,grant:Link,order:ApprovedOrder){
     terms.mode===i.payment_conditions.mode&&terms.balance===i.payment_conditions.balance_due
 }
 
-type Issued={visible:Visible;grant:Link}
+type Issued={visible:Visible;grant:Link;publication?:NonNullable<Awaited<ReturnType<typeof publishedTerms>>>}
 function orderKey({clientId,dealId,agreementId,seq,offerId,round,orderRevision}:Order){
   return {clientId,dealId,agreementId,seq,offerId,round,orderRevision}
 }
 
 export async function readCustomerInstalments(db:Parameters<typeof currentInvoice>[0],dealId:string,
-  source:InvoiceInstalments|null,displayed?:string){
+  source:InvoiceInstalments|InvoiceInstalmentRecords|null,displayed?:string){
   try{
     if(!source)return held
     const visible=await currentInvoice(db,dealId)
@@ -194,25 +237,37 @@ export async function readCustomerInstalments(db:Parameters<typeof currentInvoic
       base.quoteId!==grant.quoteId||base.variantId!==grant.variantId||base.openJpy!==grant.openJpy||
       base.specRevision!==grant.selection.specRevision||base.priceRevision!==grant.selection.priceRevision||
       invalidated.aborted)return held
-    const reader:InstalmentReader={
-      current:key=>source.current(key),offer:key=>source.offer(key),nowMs:()=>source.nowMs(),
-      agreement:async()=>base.order,
+    if(!currentLine(visible,grant,base.order))return held
+    // Never mix the old isolated offer and published lender records.
+    if('offer' in source&&('contract' in source||'buyerTerms' in source))return held
+    const published='offer' in source?null:source
+    if(published&&(grant.terms.actorId!==owner.actorId||!validQuantity(grant.terms.revision)||
+      ![grant.terms.contractId,grant.terms.reference].every(named)))return held
+    const reader:Reader={
+      current:key=>source.current(key),nowMs:()=>source.nowMs(),agreement:async()=>base.order,
+      ...('offer' in source?{offer:(key:Terms)=>source.offer(key)}:{}),
     }
     const start=source.nowMs()
     if(!Number.isSafeInteger(start)||start<0)return held
-    const issued={visible,grant}
-    const first=await read(reader,owner,grant.order,start,undefined,issued)
-    if(!first||invalidated.aborted)return held
-    const tag=await reviewFingerprint({stamp:stableStamp([first.stamp,visible,grant,base])})
-    const last=await read(reader,owner,grant.order,first.now,first.terms,issued)
-    if(!last||first.stamp!==last.stamp||invalidated.aborted)return held
+    const refresh=published&&displayed!==undefined?{state:'changed',canPay:false} as const:held
+    const original=published?await publishedTerms(published,grant):undefined
+    if(original===null)return refresh
+    const first=await read(reader,owner,grant.order,start,undefined,{visible,grant,publication:original})
+    if(!first||invalidated.aborted)return refresh
+    const stamp=[first.stamp,visible,grant,base]
+    const tag=await reviewFingerprint({stamp:stableStamp(original?[...stamp,original.stamp]:stamp)})
+    const replay=published?await publishedTerms(published,grant):undefined
+    if(replay===null||original?.stamp!==replay?.stamp)return refresh
+    const last=await read(reader,owner,grant.order,first.now,first.terms,{visible,grant,publication:replay})
+    if(!last||first.stamp!==last.stamp||invalidated.aborted)return refresh
     const current=await source.link(owner,dealId)
     if(!current||!(current.invalidated instanceof AbortSignal)||current.invalidated.aborted||
       !same(base,await source.balance(owner,dealId))||!same(await currentInvoice(db,dealId),visible))return held
     const now=source.nowMs()
     if(!Number.isSafeInteger(now)||now<last.now||now>=Date.parse(first.view.expiresAt)||
+      (original&&!original.active(now))||(replay&&!replay.active(now))||
       invalidated.aborted||entry.invalidated!==invalidated||current.invalidated.aborted||
-      !same(current.record,grant)||!same(entry.record,grant))return held
+      !same(current.record,grant)||!same(entry.record,grant))return refresh
     if(displayed!==undefined&&displayed!==tag)return {state:'changed',canPay:false} as const
     return {...last.view,tag,conditionsVersion:grant.conditionsVersion,
       orderUpfrontJpy:last.upfront,canPay:false} as const

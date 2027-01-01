@@ -15,7 +15,7 @@ import { createPortalIssuer, type PortalIssuerSource } from '../src/lib/commerce
 import { createPricedPortalIssuer, type PortalPricingRecords } from '../src/lib/commerce/portal-pricing'
 import { createOwnerPortalAction, createPortalOwnerSource, portalBuyerSql, portalOrderSql,
   type PortalOwnerSource, type PortalPublications, type PortalPublicationRecords } from '../src/lib/commerce/portal-originals'
-import { readCustomerInstalments, type InvoiceInstalments } from '../src/lib/commerce/instalments'
+import { readCustomerInstalments, type InvoiceInstalmentRecords, type InvoiceInstalments } from '../src/lib/commerce/instalments'
 import type { ReorderPort } from '../src/lib/commerce/reorder'
 import { sampleChoices, sampleShop } from './fixtures/commerce'
 import { caseId, caseTransaction, prepareCase } from './fixtures/commerce-db'
@@ -1968,7 +1968,7 @@ test('C04 発行先 | 最終再読直後の失効と期限到達は下書きと�
   }
 })
 
-test('invoice connects the original unpaid order to its own schedule without charging',async()=>{
+test('invoice connects the original unpaid order to its own schedule without charging',async t=>{
   const data=example()
   data.account.payload.orders=[]
   data.case.payload.simple_status='quote_confirmed'
@@ -2016,6 +2016,59 @@ test('invoice connects the original unpaid order to its own schedule without cha
   grant.openJpy=1393
   assert.deepEqual(await read(),hold)
   grant.openJpy=2787
+  await t.test('C07 契約と購入者負担を別々に照合。改版・失効後は旧提示を使わない',async()=>{
+    const binding=structuredClone({invoiceId:invoice,approvalId:quote,issuerId:id(9),variantId:id(11),quoteId:id(10),
+      balanceRevision:1,terms:contract,conditionsVersion:'payer-v1'})
+    const lender={source:'synthetic' as const,lenderId:id(62),key:binding,status:'approved' as const,
+      validFrom:'2027-01-01T00:00:00Z',validUntil:'2027-01-10T00:00:00Z'}
+    const offer={status:'confirmed' as const,currency:'JPY' as const,selections:structuredClone(financing.selections),
+      expiresAt:financing.expiresAt,principalJpy:2787,customerFeeJpy:60 as number|null,totalJpy:2847,count:3,
+      payments:financing.dueDates.map(dueOn=>({dueOn,amountJpy:949}))}
+    const buyerKey=structuredClone(binding)
+    let payer:'merchant'|'customer'='customer',revokeAt=0
+    const consent=new AbortController(),release=new AbortController()
+    let balances=0
+    const provider:InvoiceInstalmentRecords={
+      link:records.link,current:records.current,nowMs:records.nowMs,
+      balance:async(...args)=>{
+        if(++balances===revokeAt)release.abort()
+        return records.balance(...args)
+      },
+      contract:async lookup=>lookup.actorId===actor&&lookup.clientId===company&&lookup.dealId===deal&&lookup.invoiceId===invoice?
+        {record:lender,invalidated:consent.signal}:null,
+      buyerTerms:async()=>({record:{source:'synthetic',lenderId:id(62),key:buyerKey,payer,offer},invalidated:release.signal}),
+    }
+    const show=(tag?:string)=>readCustomerInstalments(db,deal,provider,tag)
+    const changed={state:'changed',canPay:false}
+    const original=await show()
+    assert.equal(original.state,'read')
+    assert.deepEqual([original.source,original.customerFeeJpy,original.totalJpy,original.expiresAt,original.canPay],
+      ['synthetic',60,2847,lender.validUntil,false])
+    assert.doesNotMatch(JSON.stringify(original),/lenderId|contractId|actorId|invoiceId|assignedId/)
+    payer='merchant'
+    assert.deepEqual(await show(),hold)
+    payer='customer'
+    offer.customerFeeJpy=null
+    assert.deepEqual(await show(),hold)
+    offer.customerFeeJpy=60
+    binding.terms.revision++
+    assert.deepEqual(await show(original.tag),changed)
+    contract.revision++
+    assert.deepEqual(await show(),hold)
+    buyerKey.terms.revision++
+    grant.conditionsVersion=binding.conditionsVersion=buyerKey.conditionsVersion='payer-v2'
+    assert.deepEqual(await show(original.tag),changed)
+    const renewed=await show()
+    assert.equal(renewed.state,'read')
+    assert.notEqual(original.tag,renewed.tag)
+    assert.deepEqual(await show(renewed.tag),renewed)
+    const expired={...provider,nowMs:()=>Date.parse(lender.validUntil)}
+    assert.deepEqual(await readCustomerInstalments(db,deal,expired,renewed.tag),changed)
+    revokeAt=balances+2
+    assert.deepEqual(await show(renewed.tag),changed)
+    assert.equal(release.signal.aborted,true)
+    assert.deepEqual(await show(),hold)
+  })
   data.documents[0].stage='settled'
   assert.deepEqual(await read(),hold)
   assert.equal(calls.includes(queue),false)
