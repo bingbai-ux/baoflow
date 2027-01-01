@@ -3,6 +3,7 @@ import type { OrderRef } from '../contracts/operations'
 import type { CostPeriod as Period, OrderCostResult, OrderCostTarget, ReadOrderCosts } from '../contracts/order-cost'
 import type { StaffScope } from '../contracts/work'
 import type { InvoiceLine } from '../process/invoice-format'
+import type { JournalApproval } from './accounting'
 import { readCostLinks, type SupplierRecords } from './case-accounting'
 import { admin, amount, check, id, isoDay, stableSnapshot } from './check'
 import { assignedAgreement } from './factory-receipts'
@@ -235,6 +236,67 @@ export interface CostPublications extends Pick<CaseCostRecords,'publisher'|'cost
 }
 type PublishedResult=OrderCostResult & Pick<Release,'companyId'|'evidenceId'|'revision'|'ownerId'|'saleRevision'>
 
+type Inspection=Pick<JournalApproval,'approvalId'> & Readonly<{actor:StaffScope;purpose:'case-contribution'}>
+export interface CostAccessOriginals {
+  // The two owners resolve a unique cost inspection approval and its direct
+  // right. A journal or supplier payment approval is never a substitute.
+  decision:ReadPublication<Inspection & Pick<JournalApproval,'status'> & {approvedMs:number}>
+  current:ReadPublication<Inspection & {direct:boolean;complete:true;checkedMs:number
+    fromMs:number;untilMs:number;withdrawnMs:number|null}>
+}
+
+function publicationTarget(requested:PublicationTarget){
+  const {ref:{clientId,agreementId,dealId,seq},invoiceRevision,period,companyId,statementRevision}=requested
+  check([clientId,agreementId,dealId,invoiceRevision,companyId].every(id)&&amount(seq,1)&&
+    amount(statementRevision,1)&&isoDay(period.from)&&isoDay(period.through)&&period.from<=period.through&&
+    same(requested,{ref:{clientId,agreementId,dealId,seq},invoiceRevision,period:{from:period.from,through:period.through},
+      companyId,statementRevision}),reason)
+}
+
+function matchesRelease(release:Release,director:StaffScope,requested:PublicationTarget){
+  const {directorId,ownerId,publisherId,officeId,saleRevision,evidenceId,revision,...scope}=release
+  return directorId===director.actorId&&id(ownerId)&&directorId!==ownerId&&id(publisherId)&&
+    id(officeId)&&amount(saleRevision,1)&&id(evidenceId)&&!/\s/.test(evidenceId)&&
+    amount(revision,1)&&same(scope,requested)
+}
+
+// Server adapter for an already issued, direct inspection right. The
+// approval ID and exact release revision identify the retained decision.
+// Both readers must revoke on correction, reassignment or expiry, even
+// after reinstatement. No delegation policy, signing or transfer authority.
+export function publishedCostAccess(records:CostAccessOriginals|null):CostPublications['access']{
+  const decision=records?.decision,current=records?.current
+  return async(actor,target)=>{
+    if(typeof window!=='undefined'||!records||!decision||!current)return null
+    try{
+      admin(actor)
+      const director=Object.freeze({...actor}),requested=structuredClone(target)
+      publicationTarget(requested)
+      const bound=()=>records.decision===decision&&records.current===current
+      check(bound()&&!Object.is(decision,current),reason)
+      const saved=await decision.call(records,director,structuredClone(requested))
+      const prior=capture(saved)
+      const {actor:viewer,approvalId,approvedMs,status,release,purpose}=prior.data
+      check(bound()&&same(viewer,director)&&purpose==='case-contribution'&&status==='approved'&&
+        id(approvalId)&&amount(approvedMs)&&matchesRelease(release,director,requested),reason)
+      const live=capture(await current.call(records,director,structuredClone(requested)))
+      const right=live.data
+      const {fromMs,untilMs,checkedMs}=right,now=Date.now()
+      check(right.direct===true&&right.complete===true&&right.withdrawnMs===null&&
+        right.purpose===purpose&&right.approvalId===approvalId&&same(right.actor,viewer)&&same(right.release,release)&&
+        amount(fromMs)&&fromMs<=approvedMs&&amount(checkedMs,approvedMs)&&checkedMs<=now&&
+        amount(untilMs)&&now<untilMs&&bound()&&same(director,actor)&&same(requested,target)&&
+        saved?.invalidated===prior.invalidated&&same(capture(saved).data,prior.data),reason)
+      const invalidated=AbortSignal.any([prior.invalidated,live.invalidated])
+      check(!invalidated.aborted,reason)
+      // The outer reader compares this private proof across its two reads.
+      // Only its explicitly projected cost lines leave the reader.
+      return {release,purpose,atDecision:'matched',asOf:'matched',invalidated,
+        proof:{approvalId,approvedMs,fromMs,untilMs}}
+    }catch{return null}
+  }
+}
+
 export function publishedOrderCosts(db:SupabaseClient,records:CostPublications|null){
   return async function read(actor:StaffScope,target:PublicationTarget):Promise<PublishedResult|null>{
     if(typeof window!=='undefined'||!records)return null
@@ -243,10 +305,7 @@ export function publishedOrderCosts(db:SupabaseClient,records:CostPublications|n
       const director=Object.freeze({...actor}),requested=structuredClone(target)
       const {ref,invoiceRevision,period,companyId,statementRevision}=requested
       const {clientId,agreementId,dealId,seq}=ref
-      check([clientId,agreementId,dealId,invoiceRevision,companyId].every(id)&&amount(seq,1)&&
-        amount(statementRevision,1)&&isoDay(period.from)&&isoDay(period.through)&&period.from<=period.through&&
-        same(requested,{ref:{clientId,agreementId,dealId,seq},invoiceRevision,period:{from:period.from,through:period.through},
-          companyId,statementRevision}),reason)
+      publicationTarget(requested)
       const {access,publication,publisher,costs}=records
       check(publisher&&id(publisher.id)&&!Object.is(access,publication),reason)
       const {originals,id:issuer}=publisher
@@ -259,11 +318,9 @@ export function publishedOrderCosts(db:SupabaseClient,records:CostPublications|n
         check(!profile.error&&profile.data?.id===director.actorId&&profile.data.role==='admin'&&current(),reason)
         const grant=capture(await access.call(records,director,structuredClone(requested)))
         const {release,purpose,atDecision,asOf}=grant.data
-        const {directorId,ownerId,publisherId,officeId,saleRevision,evidenceId,revision,...scope}=release
+        const {ownerId,publisherId}=release
         check(purpose==='case-contribution'&&atDecision==='matched'&&asOf==='matched'&&
-          directorId===director.actorId&&id(ownerId)&&directorId!==ownerId&&publisherId===issuer&&
-          id(officeId)&&amount(saleRevision,1)&&id(evidenceId)&&!/\s/.test(evidenceId)&&
-          amount(revision,1)&&same(scope,requested),reason)
+          publisherId===issuer&&matchesRelease(release,director,requested),reason)
         const deal=await db.from('deals').select('id,client_id,sales_user_id,archived_at').eq('id',dealId).single()
         check(!deal.error&&deal.data?.id===dealId&&deal.data.client_id===clientId&&
           deal.data.sales_user_id===ownerId&&deal.data.archived_at===null,reason)

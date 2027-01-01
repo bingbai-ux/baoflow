@@ -4,7 +4,8 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import type { OrderCostTarget } from '../src/lib/contracts/order-cost'
 import { accountingReview, mockAccounting, type JournalApproval, type JournalReceipt } from '../src/lib/finance/accounting'
 import type { SupplierRecords } from '../src/lib/finance/case-accounting'
-import { createCostCheckedAccounting, publishedOrderCosts, type CostPublications, type CaseCostRecords, type CostOriginals, type PostedCosts } from '../src/lib/finance/case-cost'
+import { createCostCheckedAccounting, publishedOrderCosts, publishedCostAccess, type CostAccessOriginals,
+  type CostPublications, type CaseCostRecords, type CostOriginals, type PostedCosts } from '../src/lib/finance/case-cost'
 import { checkedSettlementIntent, settlementBinding } from '../src/lib/finance/settlement'
 import { reviewTransfer, type TransferDraft, type TreasuryPolicy } from '../src/lib/finance/treasury'
 
@@ -292,12 +293,18 @@ test('G07/K08 営業と異なる管理者に発行した対象期間・成約だ
   const release={...scope,ownerId:'sales',directorId:'director',officeId:'office',publisherId:'cost-office',
     evidenceId:'cost-release',revision:2,saleRevision:1}
   const issue=orders.map((o,i)=>({...o,issueId:o.quoteId+'-2',costJpy:i?0:700}))
-  const approved=structuredClone(release)
+  const approved=structuredClone(release),now=Date.now()
+  const inspection={actor,approvalId:'inspect-A',purpose:'case-contribution' as const}
+  const archive=new AbortController()
+  const decision={...inspection,release:approved,status:'approved' as const,approvedMs:now-1000,invalidated:archive.signal}
+  const live={...inspection,release:structuredClone(release),direct:true,complete:true as const,checkedMs:now,
+    fromMs:now-2000,untilMs:now+60000,withdrawnMs:null,invalidated:permission.signal}
+  type Current=NonNullable<Awaited<ReturnType<CostAccessOriginals['current']>>>
+  let right:Current|null=live,publications=0
   const resources:CostPublications={
     publisher:x.records.publisher,costs:x.records.costs,
-    access:async()=>({release:approved,purpose:'case-contribution',atDecision:'matched',asOf:'matched',
-      invalidated:permission.signal}),
-    publication:async()=>({release,state:'issued',orders:issue,invalidated:x.publication.signal}),
+    access:publishedCostAccess({decision:async()=>decision,current:async()=>right}),
+    publication:async()=>{publications++;return {release,state:'issued',orders:issue,invalidated:x.publication.signal}},
   }
   const read=publishedOrderCosts(x.db,resources)
   const value=await read(actor,scope)
@@ -309,6 +316,16 @@ test('G07/K08 営業と異なる管理者に発行した対象期間・成約だ
   assert.equal(await read({role:'sales',actorId:'sales'},scope),null)
   assert.equal(await read({...actor,actorId:'another'},scope),null)
   assert.equal(await read(actor,{...scope,companyId:'other'}),null)
+  const before=publications
+  for(const mismatch of [null,{...live,approvalId:'inspect-B'},{...live,actor:{...actor,actorId:'other'}},
+    {...live,release:{...release,companyId:'other'}},{...live,release:{...release,period:{...period,from:'2026-11-01'}}},
+    {...live,release:{...release,revision:3}},{...live,direct:false},{...live,fromMs:decision.approvedMs+1},
+    {...live,untilMs:now},{...live,withdrawnMs:now}]){
+    right=mismatch
+    assert.equal(await read(actor,scope),null)
+  }
+  assert.equal(publications,before)
+  right=live
   release.revision++
   assert.equal(await read(actor,scope),null)
   release.revision--
@@ -318,7 +335,20 @@ test('G07/K08 営業と異なる管理者に発行した対象期間・成約だ
   issue[0].issueId='a-3'
   release.revision++
   approved.revision++
-  assert.equal((await read(actor,scope))?.revision,3)
+  assert.equal(await read(actor,scope),null)
+  live.release.revision++
+  const corrected=await read(actor,scope)
+  assert.equal(corrected?.revision,3)
+  assert.doesNotMatch(JSON.stringify(corrected),/approvalId|approvedMs|inspect-A|withdrawnMs/)
+  // Replacing both copies with a different valid right during a read must
+  // not carry an earlier approval forward even for the same release.
+  let seen=0
+  const changed=publishedCostAccess({
+    decision:async()=>({...decision,approvalId:++seen===1?'inspect-A':'inspect-B'}),
+    current:async()=>({...live,approvalId:seen===1?'inspect-A':'inspect-B'}),
+  })
+  assert.equal(await publishedOrderCosts(x.db,{...resources,access:changed})(actor,scope),null)
+  assert.equal(seen,2)
   x.deal.sales_user_id='moved'
   assert.equal(await read(actor,scope),null)
   x.deal.sales_user_id='sales'
