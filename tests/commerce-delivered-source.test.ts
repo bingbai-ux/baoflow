@@ -16,7 +16,7 @@ import { createPricedPortalIssuer, type PortalPricingRecords } from '../src/lib/
 import { createOwnerPortalAction, createPortalOwnerSource, portalBuyerSql, portalOrderSql,
   type PortalOwnerSource, type PortalPublications, type PortalPublicationRecords } from '../src/lib/commerce/portal-originals'
 import { readCustomerInstalments, type InvoiceInstalmentRecords, type InvoiceInstalments } from '../src/lib/commerce/instalments'
-import { readPortalInstalments, type PortalInstalmentSources } from '../src/lib/commerce/portal-instalments'
+import { readIssuedInstalments, readPortalInstalments, type IssuedInstalmentSources, type PortalInstalmentSources } from '../src/lib/commerce/portal-instalments'
 import type { ReorderPort } from '../src/lib/commerce/reorder'
 import { sampleChoices, sampleShop } from './fixtures/commerce'
 import { caseId, caseTransaction, prepareCase } from './fixtures/commerce-db'
@@ -2046,7 +2046,7 @@ test('invoice connects the original unpaid order to its own schedule without cha
     assert.deepEqual([original.source,original.customerFeeJpy,original.totalJpy,original.expiresAt,original.canPay],
       ['synthetic',60,2847,lender.validUntil,false])
     assert.doesNotMatch(JSON.stringify(original),/lenderId|contractId|actorId|invoiceId|assignedId/)
-    await t.test('C07 未収請求ごとの割当と両発行元。別会社・同額の差替え・再読中の失効は金額を返さない',async()=>{
+    await t.test('C07 未収請求ごとの割当と両発行元。別会社・同額の差替え・再読中の失効は金額を返さない',async t=>{
       const issuers={source:'synthetic' as const,assignedId:id(55),lenderId:id(62),contract:id(63),buyerTerms:id(64)}
       const link={...structuredClone(grant),issuers}
       const signed={...structuredClone(lender),publisherId:id(63)}
@@ -2078,6 +2078,53 @@ test('invoice connects the original unpaid order to its own schedule without cha
       assert.equal(reads,2)
       assert.deepEqual(await view(initial.tag),initial)
       assert.deepEqual(await view(original.tag),changed)
+      await t.test('独立した経理残高を本人の割当と照合し、同額改版・照会中の撤回を見逃さない',async()=>{
+        const assigned=structuredClone(link),agreement=structuredClone(signed),conditions=structuredClone(terms)
+        const firstBalance=new AbortController(),secondBalance=new AbortController()
+        let edition=1,financeReads=0
+        const issued:IssuedInstalmentSources={
+          ...publications,
+          assignment:async()=>page([assigned]),
+          contract:async()=>page([agreement]),
+          buyerTerms:async()=>page([conditions]),
+          async balance(owner,caseId){
+            ++financeReads
+            assert.deepEqual([owner.actorId,owner.clientId,caseId],[actor,company,deal])
+            const record=await records.balance(owner,caseId)
+            assert.equal(record.state,'read')
+            return {record,balanceRevision:edition,invalidated:financeReads%2?firstBalance.signal:secondBalance.signal}
+          },
+        }
+        const check=(tag?:string,source=issued)=>readIssuedInstalments(db,deal,source,tag)
+        const current=await check()
+        assert.deepEqual(current,initial)
+        assert.equal(financeReads,2)
+        assert.deepEqual(await check(initial.tag,{...issued,balance:async()=>null}),hold)
+        assigned.actorId=id(76)
+        assert.deepEqual(await check(),hold)
+        assigned.actorId=actor
+        assert.equal(financeReads,2)
+        assigned.issuers.assignedId=id(77)
+        assert.deepEqual(await check(),hold)
+        assigned.issuers.assignedId=id(55)
+        edition=2
+        assert.deepEqual(await check(initial.tag),hold)
+        assigned.balanceRevision=2
+        assert.deepEqual(await check(),hold)
+        agreement.key.balanceRevision=conditions.key.balanceRevision=2
+        assert.deepEqual(await check(initial.tag),changed)
+        const revised=await check()
+        assert.equal(revised.state,'read')
+        assert.notEqual(revised.tag,initial.tag)
+        assert.deepEqual(revised,{...initial,tag:revised.tag})
+        financeReads=0
+        const revoked=local(structuredClone(data),(_,name,n)=>{if(name==='user'&&n===2)firstBalance.abort()})
+        assert.deepEqual(await readIssuedInstalments(revoked.db,deal,issued,revised.tag),changed)
+        assert.equal(financeReads,2)
+        assert.equal(firstBalance.signal.aborted,true)
+        assert.equal(secondBalance.signal.aborted,false)
+        assert.deepEqual(await check(),hold)
+      })
       for(const assignment of [async()=>null,async()=>page([]),async()=>page([link,link])])
         assert.deepEqual(await view(undefined,{...publications,assignment}),hold)
       assert.deepEqual(await view(undefined,{...publications,contract:async()=>page([signed,signed])}),hold)

@@ -1,3 +1,4 @@
+import {validQuantity} from '../process/offer-format'
 import {stableStamp} from './checkout'
 import {readCustomerInstalments,type InvoiceInstalmentRecords} from './instalments'
 
@@ -23,17 +24,35 @@ export interface PortalInstalmentSources extends Pick<Reader,'balance'|'current'
   buyerTerms(...args:Parameters<Reader['buyerTerms']>):Promise<Current<Published<'buyerTerms'>>|null>
 }
 
+type BalanceRecord=Extract<Awaited<ReturnType<Reader['balance']>>,{state:'read'}>
+export interface IssuedInstalmentSources extends Omit<PortalInstalmentSources,'balance'> {
+  balance(...args:Parameters<Reader['balance']>):Promise<Readonly<{
+    record:BalanceRecord;balanceRevision:number;invalidated:AbortSignal
+  }>|null>
+}
+type Database=Parameters<typeof readCustomerInstalments>[0]
+
 const held={state:'held',canPay:false} as const
 const changed={state:'changed',canPay:false} as const
 const named=(s:string)=>typeof s==='string'&&!!s&&s===s.trim()
 
 // Only the case and an optional previous comparison tag come from the page.
 // Keep the issuer binding inside a single authenticated invoice read.
-export async function readPortalInstalments(db:Parameters<typeof readCustomerInstalments>[0],dealId:string,
-  source:PortalInstalmentSources|null,displayed?:string){
+export function readPortalInstalments(db:Database,dealId:string,source:PortalInstalmentSources|null,displayed?:string){
+  return readAssigned(db,dealId,{issued:false,source},displayed)
+}
+
+export function readIssuedInstalments(db:Database,dealId:string,records:IssuedInstalmentSources|null,displayed?:string){
+  return readAssigned(db,dealId,{issued:true,source:records},displayed)
+}
+
+async function readAssigned(db:Database,dealId:string,
+  binding:{issued:false;source:PortalInstalmentSources|null}|{issued:true;source:IssuedInstalmentSources|null},displayed?:string){
+  const {issued,source}=binding
   if(typeof window!=='undefined'||!source||'offer' in source)return held
   const checks:(()=>boolean)[]=[]
   let issuers:Assignment['issuers']|undefined
+  let expectedRevision:number|undefined
   function one<T>(page:Current<T>|null){
     if(!page||page.complete!==true||!Array.isArray(page.rows)||page.rows.length!==1)return null
     const {invalidated}=page
@@ -59,12 +78,32 @@ export async function readPortalInstalments(db:Parameters<typeof readCustomerIns
         if(!pins||!['record','synthetic'].includes(pins.source)||
            ![pins.assignedId,pins.lenderId,pins.contract,pins.buyerTerms].every(named)||
            (issuers&&stableStamp([issuers])!==stableStamp([pins])))return null
+        if(issued){
+          const revision=entry.record.balanceRevision
+          if(!validQuantity(revision)||(expectedRevision!==undefined&&revision!==expectedRevision))return null
+          expectedRevision=revision
+        }
         issuers=pins
         return entry
       },
       async balance(owner,id){
-        const balance=await source.balance(owner,id)
-        return issuers&&balance.state==='read'&&balance.assignedId===issuers.assignedId?balance:held
+        if(!issuers)return held
+        if(!issued){
+          const balance=await source.balance(owner,id)
+          return balance.state==='read'&&balance.assignedId===issuers.assignedId?balance:held
+        }
+        // Finance independently selects the current edition. Keep both reads
+        // live through the final buyer check, even if the amount never changes.
+        const issue=await source.balance(owner,id)
+        if(!issue||expectedRevision===undefined||issue.balanceRevision!==expectedRevision||
+           issue.record.state!=='read'||issue.record.assignedId!==issuers.assignedId)return held
+        const {invalidated,balanceRevision}=issue
+        if(!(invalidated instanceof AbortSignal)||invalidated.aborted)return held
+        const record=structuredClone(issue.record)
+        const stamp=stableStamp([record])
+        checks.push(()=>issue.invalidated===invalidated&&!invalidated.aborted&&
+          issue.balanceRevision===balanceRevision&&stableStamp([issue.record])===stamp)
+        return record
       },
       current:ref=>source.current(ref),
       contract:async lookup=>published('contract',await source.contract(lookup)),
