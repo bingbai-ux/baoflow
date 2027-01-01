@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { caseCampaign,createCampaignCase,type CampaignCaseResolver } from '../src/lib/growth/campaign-case'
+import { caseCampaign,createCampaignCase,type CampaignCaseResolver,type CampaignSummarySource } from '../src/lib/growth/campaign-case'
 import type { CampaignOutcomeSource } from '../src/lib/growth/campaign-outcome'
 import { createIssuedCampaignSource,type CreativeCampaignIssuer } from '../src/lib/growth/creative-issuer'
 import { director,event,example,id,pilot,reviewer } from './fixtures/growth'
@@ -128,7 +128,7 @@ test('G05/G07/K05 | 案件には照会だけを渡す。会計待ちと、任命
 
 test('G05/G07/K08 | 合意と同じ売上会社の集客実績だけを匿名で再照会。欠測・任命撤回で旧金額を返さない',async()=>{
   const s=await scenario(true,'additional')
-  const {store,identify,approvalReader,assets,issue}=s.placement()
+  const {store,identify,approvalReader,assets,issue,approval}=s.placement()
   issue()
   const {ref,wonOn}=s.conversion,{accounting}=s.records
   assert.ok('ownerDb' in accounting)
@@ -141,7 +141,7 @@ test('G05/G07/K08 | 合意と同じ売上会社の集客実績だけを匿名で
     mediaEvidenceId:s.signed.conversion.media.evidenceId,costRevision:1,
     expenses:s.accountingExpenses.map(({id,basis,jpy})=>{assert.ok(jpy!==null);return {id,basis,jpy}})}
   Object.assign(s.signed,{costIssue:structuredClone(costIssue)})
-  let revoke=false
+  let revoke=false,issuedStop=new AbortController()
   const source:CampaignOutcomeSource={scope,store,records:s.records,approval:approvalReader,assets,outcome:{
     writer:identify(sales),ownerDb:accounting.ownerDb,partner:s.referral?.records,attribution:accounting.signedConversion,
     async history(_,owner,target){
@@ -155,7 +155,7 @@ test('G05/G07/K08 | 合意と同じ売上会社の集客実績だけを匿名で
     async issuedCosts(){
       if(revoke)stop.abort()
       return {...scope,directorId:director.actorId,ownerId:sales.actorId,saleRevision:5,evidenceId:id(974),
-        revision:1,currency:'JPY',tax:'excluded',invalidated:new AbortController().signal,
+        revision:1,currency:'JPY',tax:'excluded',invalidated:issuedStop.signal,
         lines:[{orderId:id(975),quoteId:line.quote_id,priceRevision:line.price_revision,costJpy:1800,state:'confirmed'}]}
     },
   }}
@@ -171,6 +171,38 @@ test('G05/G07/K08 | 合意と同じ売上会社の集客実績だけを匿名で
   assert.deepEqual(view.actual,{bookedJpy:2533,returnedNetJpy:0,caseMinutes:30,
     grossProfitJpy:733,acquisitionJpy:172,contributionJpy:561})
   assert.doesNotMatch(JSON.stringify(view),/Id"|[a-f0-9]{8}-|evidence|revision|source|record|actor|receipt/i)
+  assert.deepEqual(view.costs.production,{inGrossJpy:8,additionalJpy:12})
+  // The amount has already been reconciled. A withdrawal during the last
+  // case login must still suppress it, with no second reconciliation.
+  async function withdrawn(change:()=>void){
+    let matched=0,logins=0
+    const desk:CampaignSummarySource=async()=>({async summary(keep){
+      const result=await read(dealId,keep)
+      if(result.state==='matched')matched++
+      return result
+    }})
+    const result=await caseCampaign(dealId,director.actorId,desk,async()=>{
+      if(++logins===2)change()
+      return login()
+    })
+    assert.deepEqual([matched,logins,result],[1,2,hidden])
+  }
+  const project=await store.resolve(director,dealId)
+  assert.ok(project?.planning)
+  const {reader}=project.planning
+  const plan=await reader.plan(project.ownerDb,director,dealId,project.campaignId)
+  assert.ok(plan)
+  const permit=await reader.permit(project.ownerDb,director,plan.permitId)
+  assert.ok(permit)
+  await withdrawn(()=>{Object.assign(permit,{decision:'stopped'})})
+  Object.assign(permit,{decision:'allowed'})
+  await withdrawn(()=>{s.entries[0].expense.revision++})
+  s.entries[0].expense.revision--
+  await withdrawn(()=>{approval.revision++})
+  approval.revision--
+  await withdrawn(()=>issuedStop.abort())
+  issuedStop=new AbortController()
+  assert.deepEqual(await read(dealId),view)
   const issued=source.outcome.issuedCosts
   source.outcome.issuedCosts=null
   assert.deepEqual(await read(dealId),hold)

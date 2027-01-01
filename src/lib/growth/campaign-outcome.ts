@@ -3,7 +3,8 @@
 import { dateInJapan } from '../leads/lead'
 import { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
-import type { CampaignRecords } from './campaign-records'
+import type { KeepCampaignCheck } from './campaign-case'
+import { campaignRecordCheck, type CampaignRecords } from './campaign-records'
 import type { CaseCreativeStore } from './case-creative'
 import type { CreativeApprovalReader } from './creative-approval'
 import type { CreativeAssetReader } from './creative-assets'
@@ -15,7 +16,7 @@ type Selection=Parameters<NonNullable<OutcomeRecords['issuedCosts']>>[1]
 export type CampaignOutcomeSource=Readonly<{
   scope:Selection
   store:CaseCreativeStore
-  records:Omit<CampaignRecords,'accounting'>
+  records:Omit<CampaignRecords,'accounting'|'keepChecks'>
   outcome:OutcomeRecords
   approval:CreativeApprovalReader
   assets?:CreativeAssetReader
@@ -35,37 +36,50 @@ type Evidence={
 // One case read. The ordinary handoff verifies both the current manager
 // and the placement before consulting any media, accounting or fee source.
 async function readSelected<T>(dealId:string,source:CampaignOutcomeSource|null,identify:typeof staffForLeads,
-  present:(result:Matched,scope:Selection,evidence:Evidence)=>T){
+  present:(result:Matched,scope:Selection,evidence:Evidence)=>T,keep?:KeepCampaignCheck){
   try{
     if(typeof window!=='undefined'||!source||!canonicalId(dealId))return hold
     const {store,records,outcome,approval,assets}=source
     const scope=structuredClone(source.scope)
     const {ref,companyId,period,statementRevision}=scope
     const {issuedCosts,attribution,accounting,partner,exclusion}=outcome
-    const {drafts}=records
+    const {drafts,media,expenses,attribution:conversion}=records
     if(ref.dealId!==dealId||!canonicalId(companyId)||!issuedCosts||!attribution||!drafts)return hold
     const current=()=>source.store===store&&source.records===records&&source.outcome===outcome&&
       source.approval===approval&&source.assets===assets&&same(source.scope,scope)&&
+      records.media===media&&records.attribution===conversion&&records.expenses===expenses&&
       outcome.issuedCosts===issuedCosts&&outcome.attribution===attribution&&
       outcome.accounting===accounting&&outcome.partner===partner&&outcome.exclusion===exclusion&&records.drafts===drafts
 
     // No unissued, direct or preassembled accounting fallback. Check the
     // selection before opening the owner's history or partner statements.
     const posted=connectOutcomeRecords(outcome)
-    if(!('bindSales' in posted))return hold
+    if(!('bindSales' in posted)||!posted.signedConversion)return hold
+    const signed=posted.signedConversion
+    // The case owner still has to check the writer and final login after
+    // reconciliation. Retain the original rows, without issuing another read.
+    const checks:Array<()=>void>=[]
+    function retain<T extends {readonly invalidated:AbortSignal}|null>(row:T):T{
+      if(keep&&row)checks.push(campaignRecordCheck(row))
+      return row
+    }
+    const issue:typeof issuedCosts=async(...args)=>retain(await issuedCosts(...args))
     const evidence:Evidence={}
+    let placement:(()=>void)|undefined
     const selected:CampaignRecords={
+      keepChecks(confirm){placement=confirm},
       accounting:{
         ...posted,
         bindSales(...args){
           const sales=posted.bindSales(...args)
           return {...sales,async history(...key){
-            const history=await sales.history(...key)
+            const history=retain(await sales.history(...key))
             evidence.selected=history?.cases.find(row=>same(row.outcome?.ref,ref))
             return history
           }}
         },
-        get issuedCosts(){return current()?issuedCosts:null},
+        get issuedCosts(){return current()?issue:null},
+        async signedConversion(...args){return retain(await signed(...args))},
         get exclusion(){return current()?exclusion:null},
         async revision(actor,id,range){
           if(!current()||id!==dealId||!same(range,period))return null
@@ -77,7 +91,7 @@ async function readSelected<T>(dealId:string,source:CampaignOutcomeSource|null,i
           const row=await posted.statement(actor,id,range)
           if(!row||!same(scope,{ref:row.ref,period:row.period,companyId:row.costIssue?.companyId,
             invoiceRevision:row.invoiceRevision,statementRevision:row.revision}))return null
-          evidence.statement=row
+          evidence.statement=retain(row)
           return row
         },
       },
@@ -97,9 +111,29 @@ async function readSelected<T>(dealId:string,source:CampaignOutcomeSource|null,i
       drafts:(...args)=>drafts.call(records,...args),
       expenses:(...args)=>records.expenses(...args),
     }
-    const desk=createCaseCreativeHandoff(store,identify,selected,assets,approval)
+    const guarded:CaseCreativeStore=keep?{
+      current:(...args)=>store.current(...args),commit:(...args)=>store.commit(...args),
+      async resolve(...args){
+        const scope=await store.resolve(...args)
+        if(!scope?.planning)return scope
+        const {actor,reader}=scope.planning
+        return {...scope,planning:{actor,reader:{
+          plan:async(...key)=>retain(await reader.plan(...key)),
+          permit:async(...key)=>retain(await reader.permit(...key)),
+        }}}
+      },
+    }:store
+    const desk=createCaseCreativeHandoff(guarded,identify,selected,assets,approval)
     const result=await desk.reconcile(dealId)
-    return current()&&result.state==='matched'?present(result,scope,evidence):hold
+    if(!current()||result.state!=='matched'||!placement)return hold
+    const verify=placement
+    keep?.(()=>{
+      if(!current())return false
+      verify()
+      for(const check of checks)check()
+      return true
+    })
+    return present(result,scope,evidence)
   }catch{return hold}
 }
 
@@ -140,6 +174,6 @@ function display({observation,costs}:Matched,{companyId,period}:Selection,{state
       production:split(costs.productionJpy,costs.additionalProductionJpy),referral,...support}} as const
 }
 
-export function readCampaignDisplay(dealId:string,source:CampaignOutcomeSource|null,identify=staffForLeads){
-  return readSelected(dealId,source,identify,display)
+export function readCampaignDisplay(dealId:string,source:CampaignOutcomeSource|null,identify=staffForLeads,keep?:KeepCampaignCheck){
+  return readSelected(dealId,source,identify,display,keep)
 }

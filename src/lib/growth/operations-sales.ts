@@ -4,7 +4,7 @@ import { stableRecord } from './archive'
 import type { CommunicationGuard } from './communication'
 import { readCrmFields } from './crm'
 import type { Transaction } from './crm-save'
-import { readAccountOperation } from './intake'
+import { readAccountOperation, readSalesBrief } from './intake'
 import { draftReceipt, requireActive } from './job-store'
 import { registeredOrigin, registeredPartner } from './partner'
 import { operationsHold, type operationsNext } from './operations'
@@ -56,7 +56,7 @@ export function bindSalesOperation(resolve:SalesOperationSource){
   return (session:Session,deal:Deal,identify:typeof staffForLeads)=>salesTask(resolve,session,deal,identify,false)
 }
 
-type Section={kind:'missing'|'check'}|{kind:'sales';source:Source;channel:Channel}
+type Section={kind:'missing'|'check'|'contact-stopped'}|{kind:'sales';source:Source;channel:Channel}
 // A case page asks for the existing route labels only when operations has
 // no higher priority work. Keep the route check inside the two reads so a
 // stop or transfer while looking up the labels also suppresses the action.
@@ -89,11 +89,23 @@ export function createCaseNext(resolve:CaseSource,identify:typeof staffForLeads=
         mark.cancelled?'相談記録の「商談の履歴」で取消内容を確認':'相談記録の「紹介・営業代行」で条件を確認',
         '紹介条件 第'+mark.revision+'版の候補を'+(mark.cancelled?'取消済み':'登録済み'),null)
         :await salesTask(resolve,session,deal,login,true,first)
-      if(!follow)return null
+      if(!follow&&resolve!==null)return null
       return async()=>{
         const latest=await login()
         if(latest?.actor!==session.actor)return operationsHold('access')
         if(stableRecord(await origin(latest))!==stableRecord(first))return operationsHold('changed')
+        if(!follow){
+          // Only the ordinary case page may distinguish an explicit contact
+          // stop. Missing directory guidance alone is never evidence of one.
+          const {leadId,clientId,version}=first
+          const {intake}=await readSalesBrief(dealId,async()=>{
+            const current=await login()
+            return current?.actor===session.actor?current:null
+          },{leadId,clientId,version,async read(){ /* No referral or other private content. */ }})
+          if(intake.status!=='checked'||intake.permission!=='stopped')return operationsHold('changed')
+          section={kind:'contact-stopped'}
+          return operationsHold('stopped')
+        }
         const result=await follow()
         if(!result.next)return result
         if(result.next.path!=='/leads/'+first.leadId)return operationsHold('changed')

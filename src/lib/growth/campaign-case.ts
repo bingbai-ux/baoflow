@@ -73,11 +73,12 @@ export function createCampaignCase(resolve:CampaignCaseResolver|null,identify=st
         if(!current||current.actor!==initial.actor||!active()){changed=true;return null}
         return current
       }
-      const result=source&&await readCampaignDisplay(dealId,source,sameLogin)
+      let evidence:(()=>boolean)|undefined
+      const result=source&&await readCampaignDisplay(dealId,source,sameLogin,check=>{evidence=check})
       if(!active())return hidden
       await grant.confirm()
       const final=await assigned(await sameLogin(),dealId)
-      const current=()=>active()&&(!source||selected())
+      const current=()=>active()&&(!source||selected())&&(result?.state!=='matched'||evidence?.()===true)
       if(!sameAssignment(initial,final)||!current())return hidden
       keep?.(current)
       if(result?.state!=='matched')return hold

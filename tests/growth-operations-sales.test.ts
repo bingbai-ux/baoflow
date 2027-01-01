@@ -25,7 +25,7 @@ const cancel={...candidate,request_id:id(341),action:'cancel_candidate',version:
 function example(){
   const live=new AbortController()
   const state={role:'sales',terms:null as number|null,selected:null as number|null,events:[] as (typeof candidate)[],
-    eventReads:0,observe:()=>{},owner:owner as string,actor:owner as string,unresolved:false,stop:false,history:true,
+    eventReads:0,observe:()=>{},company:lead.clientId as string,owner:owner as string,actor:owner as string,unresolved:false,stop:false,history:true,
     dealId,current:false,receipt:true,jobId:'41',opening:target.requestId,revision:version,cases:1,available:true,
     handed:true,proof:true,scheduleId:scheduleId as string|null,scheduled:dueOn,evidenceVersion:1,readSchedule:false,afterSchedule:()=>{},
     reads:0,snapshots:0,origins:0,channel:'assisted',source:'web',linked:lead.leadId as string,changed:()=>{},unexpected:[] as string[]}
@@ -72,7 +72,7 @@ function example(){
         sales_lead_events:{version:3,actor_id:owner,action:'project',created_at:exerciseNow},
         sales_lead_queue:{owner_id:state.owner,source:state.source,client_id:lead.clientId,version:state.revision,phase:'deal',
           due_on:dueOn,case_count:state.cases,company_key:'社外秘・合成会社名'},
-        deals:{id:dealId,brand_id:null,client_id:lead.clientId,contact_id:lead.contactId,sales_user_id:owner,
+        deals:{id:dealId,brand_id:null,client_id:state.company,contact_id:lead.contactId,sales_user_id:owner,
           updated_at:exerciseNow,archived_at:null},
         sales_lead_cases:{archived:false,mismatched:false,missing_evidence:false,quoted:false,agreed:false,
           linked_at:exerciseNow,term_revision:state.selected,referral_check:state.selected?'waiting':null},
@@ -145,10 +145,10 @@ function example(){
     },login)({action:'receipts',dealId}),
     lookup:()=>createAssignedSalesCase(resolve,login)({action:'lookup',dealId}),
     ordinary:()=>createOperationsInbox({},login).next(dealId),
-    page:(route:'assigned'|'ordinary'|'bound')=>createCaseNext(
+    page:(route:'assigned'|'ordinary'|'bound',selected:string=dealId)=>createCaseNext(
       route==='ordinary'?null:route==='assigned'?resolve:
         connectAssignedSales({...source,dealId,ownerId:owner,delivery:null}).runtime,
-      login,{includeOrigin:true})(dealId),
+      login,{includeOrigin:true})(selected),
     assigned:()=>createCaseNext(resolve,login)(dealId),directory:()=>createCaseNext(null,login)(dealId)}
 }
 
@@ -298,6 +298,28 @@ test('案件詳細 | 営業と運営の片方だけ。通常の本人確認で�
   assert.deepEqual(await f.page('bound'),{...guidance,section,next:{...link,
     action:'同じ受付の状況を確認してください',reason:'原稿の準備中'}})
   assert.deepEqual(f.state.unexpected,[])
+})
+
+test('通常の案件詳細 | 同じ担当本人にだけ連絡停止を示し、予定・経路・原稿は渡さない',async()=>{
+  const f=example()
+  f.state.stop=true
+  assert.deepEqual(await f.page('ordinary'),{...guidance,status:'hold',reason:'stopped',
+    next:null,section:{kind:'contact-stopped'}})
+  assert.equal(f.state.reads,0)
+  assert.notEqual((await f.page('ordinary',id(351))).section?.kind,'contact-stopped')
+  type State=ReturnType<typeof example>['state']
+  const changes:((s:State)=>void)[]=[s=>s.role='admin',s=>s.owner=id(352),s=>s.company=id(353),
+    s=>{s.changed=()=>s.owner=id(354)},s=>{s.changed=()=>s.revision++},s=>{s.changed=()=>s.stop=false}]
+  for(const change of changes){
+    const other=example()
+    other.state.stop=true
+    change(other.state)
+    const result=await other.page('ordinary')
+    assert.equal(result.status,'hold')
+    assert.equal(result.next,null)
+    assert.notEqual(result.section?.kind,'contact-stopped')
+    assert.deepEqual(other.state.unexpected,[])
+  }
 })
 
 test('案件詳細 | 本人・相談・版・経路の交替と停止後は旧リンク、日付、経路を一緒に伏せる',async()=>{

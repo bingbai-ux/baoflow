@@ -1124,10 +1124,10 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
   const {bindIssuedSales,connectAssignedSales,createAssignedSalesCase}=require('../src/lib/growth/sales-owner.ts')
   const resolveSales=async(staff,selected,db=left,communication)=>
     staff.actor===assignment.ownerId&&selected===dealId?source(db,communication):null
-  const caseNext=session=>{
-    const {createCaseNext}=require('../src/lib/growth/operations-sales.ts')
-    return createCaseNext(resolveSales,session.identify)(dealId)
-  }
+  const {createCaseNext}=require('../src/lib/growth/operations-sales.ts')
+  const caseNext=session=>createCaseNext(resolveSales,session.identify)(dealId)
+  const ordinary=session=>createCaseNext(null,session.identify,{includeOrigin:true})(dealId)
+  const inaccessible={canContact:false,canOrder:false,canSend:false,status:'hold',reason:'access',next:null,reminder:null}
   const runtimeForRequest=()=>createSalesRuntime({
     ownerDb:async actor=>actor===assignment.ownerId?left:null,storage,policy:pilot,planner:model,
     async assignment(key){
@@ -1196,6 +1196,7 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
     await accept(obsolete)
     step='case / stop and renewed consent before registration'
     assert.equal(await writer.record(another,0,{...evidence,stopped:true}),1)
+    if(salesAssigned)assert.deepEqual(await ordinary(independent),inaccessible)
     assert.equal(await writer.record(another,1,{...evidence,resume_reason:'合成の再許諾'}),2)
     assert.equal(await writer.record(lead,1,evidence),2)
     target.evidenceVersion=2
@@ -1424,6 +1425,10 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
           .eq('id',lead.leadId).eq('owner_id',owner.actor).single()
         assert.equal(current.error,null)
         assert.deepEqual(current.data,{owner_id:owner.actor,version:revision+1})
+        // Only the enquiry changed hands. Neither login owns both sides.
+        step='case / ordinary page hides contact status after the second writer transfers the enquiry'
+        assert.deepEqual(await ordinary(recipient),inaccessible)
+        assert.deepEqual(await ordinary(fresh),{...inaccessible,reason:'changed',section:{kind:'missing'}})
       }finally{await recipient.signOut()}
       await assert.rejects(assignedCrmTarget(left,assignment.ownerId,dealId),
         error=>error instanceof CrmReadError&&error.reason==='mismatch')
@@ -1696,6 +1701,9 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
         path:'/leads/'+lead.leadId,reason:'営業担当が記録した次の対応'}})
     step='case / same date and lead, one fixed instruction without the free-text entry or cost'
     assert.deepEqual(await caseNext(fresh),{...personal,next:{...personal.next,action:'相談に記録した次の対応を確認'}})
+    step='case / ordinary owner page before the shared-contact stop, without the private schedule'
+    assert.deepEqual(await ordinary(fresh),{...personal,section:{kind:'sales',source:'web',channel:'assisted'},
+      next:{party:'us',path:'/leads/'+lead.leadId,action:'法人番号を確認する',reason:'相談記録'}})
   }
   if(creativeRevision){
     // An explicit new sales admission is required by the registeredAt check.
@@ -1748,6 +1756,8 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
     const stopped={...safe,canSend:false,status:'hold',reason:'changed',next:null,reminder:null}
     assert.deepEqual(await nextWork(),stopped)
     assert.deepEqual(await caseNext(fresh),stopped)
+    step='case / only the ordinary owner page distinguishes an explicit shared-contact stop'
+    assert.deepEqual(await ordinary(fresh),{...stopped,reason:'stopped',section:{kind:'contact-stopped'}})
   }
   await fresh.signOut()
   if(!assignedOnly)assert.equal(attempts,1)

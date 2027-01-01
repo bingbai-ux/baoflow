@@ -48,9 +48,19 @@ export interface CampaignRecords {
   // A final charge may be confirmed before a sale or allocation exists.
   drafts?(actor:StaffScope,dealId:string,campaignId:string):Promise<Usage|null>
   accounting:CaseOutcomeReader
+  // The enclosing case read can only recheck the same observation.
+  keepChecks?(confirm:()=>void):void
 }
 function check(ok:unknown):asserts ok{
   if(!ok)throw Error('採用版・媒体実績・費用の現行記録を確認してください')
+}
+
+export function campaignRecordCheck(row:{readonly invalidated:AbortSignal}){
+  const {invalidated}=row,version=stableRecord(row)
+  return ()=>{
+    requireActive(invalidated)
+    check(row.invalidated===invalidated&&stableRecord(row)===version)
+  }
 }
 
 // One scope per open. Neither a client-supplied seal nor a previous user's
@@ -67,14 +77,16 @@ export function campaignRecords(source:CampaignRecords,actor:StaffScope,target:C
     requestId,draftRevision,adoptedVersion,adoptedSeal}
   const checks:Array<()=>void>=[]
   function pin(row:Entry|Usage){
-    const {invalidated}=row,version=stableRecord(row)
-    checks.push(()=>{
-      requireActive(invalidated)
-      check(row.invalidated===invalidated&&stableRecord(row)===version)
-    })
-    return invalidated
+    checks.push(campaignRecordCheck(row))
+    return row.invalidated
   }
-  function confirm(){for(const verify of checks)verify()}
+  const {invalidated}=campaign
+  function confirm(){
+    requireActive(invalidated)
+    check(campaign.invalidated===invalidated&&assigned.version===adoptedVersion&&assigned.link===link)
+    for(const verify of checks)verify()
+  }
+  if(checkPlacement)source.keepChecks?.(confirm)
   async function readUsage(){
     confirm()
     const usage=await source.drafts?.(actor,dealId,campaignId)
@@ -126,7 +138,7 @@ export function campaignRecords(source:CampaignRecords,actor:StaffScope,target:C
       check(stableRecord(row.execution)===stableRecord(use.execution)&&stableRecord(ref)===stableRecord(use.ref))
       // Revision and amount checks are already in the case and posting readers.
       // Keep the same costs object through the final CRM and identity reread.
-      checks.push(()=>check(row.costs===costs))
+      checks.push(()=>check(row.costs===costs&&costs.revision()===use.costRevision))
       confirm()
       return {campaignId,revision,evidenceId,adoptedVersion,adoptedSeal,invalidated,
         async draftCosts(){
