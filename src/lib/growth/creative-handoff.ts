@@ -7,7 +7,8 @@ import { bindingRecord, stableRecord, validTime, type Assessment, type Binding }
 import { inspectProduction, readCampaignTask, type Campaign, type CampaignReader } from './campaign'
 import { campaignRecords, type CampaignRecords } from './campaign-records'
 import { checkCreativeCase, type CaseCreativeStore } from './case-creative'
-import { checkCreativeApproval, type CreativeApprovalReader } from './creative-approval'
+import type { CampaignPosting } from './case-outcome'
+import { checkCreativeApproval, type CreativeApprovalReader, type PlacementCheck } from './creative-approval'
 import { checkCreativeAssets, type CreativeAssetReader } from './creative-assets'
 import type { CreativePlanReader } from './creative-plan'
 import { databaseTime } from './clock'
@@ -324,31 +325,45 @@ function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:C
     return {actor,scope,id,assigned,inspected,confirm,store}
   }
 
-  async function openRequest(input:string,reviewerOnly=false){
-    const {actor,scope,id,assigned,inspected,confirm,store}=await inspect(input)
+  type Request=Awaited<ReturnType<typeof inspect>>
+  async function observe({actor,scope,id,assigned,inspected,store}:Request,checkPlacement?:PlacementCheck){
     const {campaign:c}=assigned
-    const {directorId,choice,production:work}=c
-    const {director,project,stage,history,edition,action,token,copy,link}=inspected
-    if(reviewerOnly)check(byCase&&project?.media&&actor.role==='admin'&&actor.actorId===assigned.reviewerId)
+    const {directorId,production:work}=c
+    const {director,project,stage}=inspected
     // Verify the adopted edition and its full review history before reading
     // the director's media and cost records. Neither writer nor reviewer
     // needs either source to inspect the handoff.
     let recordsForCase:ReturnType<typeof campaignRecords>|undefined
     if(director&&stage==='adopted'&&records!==undefined){
       check(project?.media&&scope)
-      recordsForCase=campaignRecords(records,actor,scope.target,project.media.medium,assigned)
+      recordsForCase=campaignRecords(records,actor,scope.target,project.media.medium,assigned,checkPlacement)
     }
     const reports=recordsForCase??store
     const measurements=recordsForCase??byCase
+    let costs:CampaignPosting['usageCosts']
     const report=director?await readCampaignTask(id,{
       assigned:async principal=>principal.actorId===directorId?c:null,
       report:stage==='adopted'&&reports.report?(id,revision)=>reports.report!(id,revision):undefined,
-      receipt:project&&measurements?(principal,row)=>project.receipt(measurements,principal,row,identify):undefined,
+      receipt:project&&measurements?async(principal,row)=>{
+        const conversion=await project.receipt(measurements,principal,row,identify)
+        costs=conversion?.posting.usageCosts
+        return conversion
+      }:undefined,
     },identify):null
     if(report)check(report.state===(work?'production':'brief'))
 
+    return {report,costs,verify:recordsForCase?.confirm}
+  }
+
+  async function openRequest(input:string,reviewerOnly=false){
+    const current=await inspect(input)
+    const {actor,assigned,inspected,confirm}=current
+    const {choice}=assigned.campaign
+    const {director,project,stage,history,edition,action,token,copy,link}=inspected
+    if(reviewerOnly)check(byCase&&project?.media&&actor.role==='admin'&&actor.actorId===assigned.reviewerId)
+    const {report,verify}=await observe(current)
     const {decide}=await confirm()
-    recordsForCase?.confirm()
+    verify?.()
     // A returning reviewer can see their own reason while judging the
     // replacement. No previous copy, scores or note in the shared history.
     const returned=action==='review'&&project&&copy?.prior?history?.find(entry=>entry.stage==='returned'):null
@@ -424,6 +439,41 @@ function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:C
         costs.confirm()
         return {...limits,state:'confirmed',...amounts} as const
       }catch{return {...limits,state:'hold'} as const}
+    },
+    // A single director read. Existing observations and pre-publication
+    // checks remain independent for cases without a signed placement.
+    async reconcile(id:string){
+      const restricted={...limits,canApprove:false} as const
+      const missing={...restricted,state:'hold',observation:null,costs:null} as const
+      try{
+        const current=await inspect(id)
+        const {actor,scope,assigned,inspected,confirm}=current
+        const {director,stage,project,copy}=inspected
+        check(director&&scope&&stage==='adopted'&&project?.media&&copy&&records&&approval)
+        const start=await databaseTime(scope.ownerDb)
+        const permission=await checkCreativeApproval(approval,actor,scope,assigned,
+          copy.binding.stamp,project.media.medium,start,assets&&{reader:assets,validUntil:project.media.validUntil})
+        // Asset access may advance the clock. Validate after the library
+        // read, while retaining the original cutoff for the observation.
+        const ready=await databaseTime(scope.ownerDb)
+        check(permission(ready).state==='matched')
+        const {report,costs,verify}=await observe(current,execution=>{
+          check(execution.observedAt<=start&&permission(ready,execution).state==='matched')
+        })
+        check(verify&&costs&&report?.state==='production'&&report.next===null&&
+          report.observation?.values&&report.observation.accounting)
+        const {validate}=await confirm()
+        const at=await databaseTime(scope.ownerDb)
+        validate(at)
+        verify()
+        check(at>=ready&&permission(at).state==='matched')
+        // Totals include costs already in gross profit. Only the additional
+        // portion is in acquisitionJpy, calculated once by the posting reader.
+        return {...restricted,state:'matched',observation:report.observation,costs:{
+          productionJpy:costs.model.total,additionalProductionJpy:costs.model.additional,
+          mediaJpy:costs.media.total,additionalMediaJpy:costs.media.additional,
+        }} as const
+      }catch{return missing}
     },
     async publication(id:string){
       const restricted={...limits,canApprove:false} as const

@@ -414,9 +414,12 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
           return {subject:registered.subject,invalidated:registered.invalidated,materials:[{...material}]}
         },
       }
-      const adPermit={...adUse,id:randomUUID(),revision:1,untilMs:Date.parse(validUntil),
+      // Separate synthetic media references for the proposed conversion.
+      // No real attribution signature, ledger or charge is issued here.
+      const captured={approvalId:randomUUID(),approvalRevision:1,permissionId:randomUUID(),permissionRevision:1}
+      const adPermit={...adUse,id:captured.permissionId,revision:1,untilMs:Date.parse(validUntil),
         materials:[{...material}],invalidated:endUse.signal}
-      const adPlacement={...placement,id:randomUUID(),permissionId:adPermit.id,permissionRevision:adPermit.revision,
+      const adPlacement={...placement,id:captured.approvalId,permissionId:adPermit.id,permissionRevision:adPermit.revision,
         untilMs:adPermit.untilMs,materials:[{...material}],invalidated:new AbortController().signal}
       approval={
         async approval(actor,deal,id){
@@ -430,8 +433,9 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
           return adPermit
         },
       }
-      const readPlacement=(login:Identify,user:StaffScope)=>
-        connection(login,user,updated,createCreativeLibrary(inventory,login)).desk.publication(dealId)
+      const placementDesk=(login:Identify,user:StaffScope)=>
+        connection(login,user,updated,createCreativeLibrary(inventory,login)).desk
+      const readPlacement=(login:Identify,user:StaffScope)=>placementDesk(login,user).publication(dealId)
       const held={...limits,state:'hold'}
       assert.deepEqual(await readPlacement(operator,sales),held)
       assert.deepEqual(await readPlacement(admin,reviewer),held)
@@ -439,13 +443,6 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       assert.deepEqual(await publication(),{...limits,state:'unconfirmed'})
       assert.deepEqual(await readPlacement(manager,director),{...limits,state:'matched',adoptedRevision:current.lead.version,
         medium:plan.medium,purpose:choice.purpose,fromMs,untilMs:adPermit.untilMs,materials:[{kind:'photo',revision}]})
-      endReview.abort()
-      assert.deepEqual(await readPlacement(manager,director),held)
-      endUse.abort()
-      assert.deepEqual(await readPlacement(manager,director),held)
-      assert.deepEqual(checks,{placement:4,use:4,grants:2,files:1})
-      const unchanged=await connection(manager,director,updated).store.current(director,campaignId)
-      assert.deepEqual({version:unchanged?.version,link:unchanged?.link},before)
       const reads={media:0,link:0,cost:0}
       // The independent production feed has no sale, media allocation or
       // permission to spend. Read both receipts, even the returned edition.
@@ -491,14 +488,41 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
         metrics.observation.impressions===12&&metrics.observation.clicks===0&&
         metrics.observation.visits===null&&metrics.observation.values===null)
       assert.deepEqual(reads,{media:1,link:1,cost:0})
-      await verifyAdoptedOutcome(db,operator,manager,current,execution,async candidate=>{
+      const unconfirmedCosts={...held,observation:null,costs:null}
+      const deniedReads=async()=>{
+        for(const [login,user] of [[operator,sales],[admin,reviewer]] as const){
+          assert.equal((await login())?.actor,user.actorId)
+          assert.deepEqual(await placementDesk(login,user).reconcile(dealId),unconfirmedCosts)
+        }
+      }
+      const proposal={...execution,placement:captured}
+      await verifyAdoptedOutcome(db,operator,manager,current,proposal,async(candidate,expectReads)=>{
         const previous=records
         records=candidate
         try{
           const unverified=await connection(manager,director,updated).desk.open(dealId)
           assert.ok(unverified.state==='hold'&&!('observation' in unverified)&&!unverified.canSpend)
+          await deniedReads()
+          assert.deepEqual(checks,{placement:2,use:2,grants:1,files:1})
+          expectReads(1)
+          // Active approval for the registered photo cannot replace the
+          // absent signature, production allocation or accounting costs.
+          assert.deepEqual(await placementDesk(manager,director).reconcile(dealId),unconfirmedCosts)
+          assert.deepEqual(checks,{placement:3,use:3,grants:2,files:2})
+          expectReads(2)
+          endReview.abort()
+          assert.deepEqual(await readPlacement(manager,director),held)
+          endUse.abort()
+          assert.deepEqual(await readPlacement(manager,director),held)
+          await deniedReads()
+          assert.deepEqual(checks,{placement:5,use:5,grants:3,files:2})
+          assert.deepEqual(await placementDesk(manager,director).reconcile(dealId),unconfirmedCosts)
+          assert.deepEqual(checks,{placement:6,use:6,grants:3,files:2})
+          expectReads(2)
         }finally{records=previous}
       })
+      const unchanged=await connection(manager,director,updated).store.current(director,campaignId)
+      assert.deepEqual({version:unchanged?.version,link:unchanged?.link},before)
       const original=await connection(manager,director,updated).desk.open(dealId)
       assert.deepEqual(original,metrics)
       const {rows}=await db.query(`select request_id,revision::integer,status,attempts,result_id,

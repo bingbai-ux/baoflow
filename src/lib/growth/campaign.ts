@@ -2,6 +2,7 @@ import { sameProduct } from '../contracts/catalog'
 import type { StaffScope } from '../contracts/work'
 import { dateInJapan } from '../leads/lead'
 import { staffForLeads } from '../leads/repository'
+import type { Placement } from './creative-approval'
 import { inOrder, receiptInOrder, stableRecord, validTime, type Saved } from './archive'
 import type { CampaignPosting } from './case-outcome'
 import type { CrmTarget } from './crm'
@@ -31,6 +32,7 @@ type Report=Readonly<{
   // Present on the case-bound path only. Never infer recorded visits from
   // clicks, or count the pre-existing project as an additional opportunity.
   attribution?:Readonly<{target:CrmTarget;adoptedVersion:number;adoptedSeal:string;costRevision:number|null
+    placement?:Placement&Readonly<{mediaRevision:number}>
     visits:number|null;discussions:number|null;wonOn:string|null}>
 }>
 export interface CampaignReader {

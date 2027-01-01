@@ -174,7 +174,9 @@ type Proof=Readonly<{
   approved:boolean;validUntil:string;spec:Pair;example:Example;receipt:Saved
   // Reserved exclusively by this round before exposure, retained across
   // sign-outs. An exercise cannot claim an unused example.
-  firstUse:{comparisonId:string;revision:number}|null
+  firstUse:{comparisonId:string;revision:number;issue?:Readonly<{
+    issuerId:string;issuerRevision:number;reservationId:string;reservationRevision:number;rootId:string
+  }>}|null
   // Optional only for the original offline desk. An owner-backed desk pins
   // the separately permitted archive edition through the final decision.
   archive?:Readonly<{edition:string;current:(at:number)=>void}>
@@ -201,7 +203,7 @@ function check(ok:unknown):asserts ok{
 }
 
 function approvedExamples(plan:Plan,rows:readonly Proof[]){
-  const ids=new Set<string>(),refs=new Set<string>()
+  const ids=new Set<string>(),refs=new Set<string>(),reservations=new Set<string>()
   check(rows.length===fixed.length)
   const stamps=plan.examples.map((item,i)=>{
     const proof=rows[i],{original,sample,reference,responses}=item
@@ -214,9 +216,15 @@ function approvedExamples(plan:Plan,rows:readonly Proof[]){
       check(canonicalId(edition.requestId)&&positive(edition.revision)&&!ids.has(edition.requestId))
       ids.add(edition.requestId)
     }
-    if(sample.set==='holdout'&&plan.mode==='independent')
+    if(sample.set==='holdout'&&plan.mode==='independent'){
       check(proof.firstUse?.comparisonId===plan.id&&proof.firstUse.revision===plan.revision)
-    else check(proof.firstUse===null)
+      const issue=proof.firstUse.issue
+      if(issue){
+        check(canonicalId(issue.reservationId)&&positive(issue.reservationRevision)&&
+          issue.rootId===(proof.receipt.previous??original.requestId)&&!reservations.has(issue.reservationId))
+        reservations.add(issue.reservationId)
+      }
+    }else check(proof.firstUse===null)
     const {draft,assessment,prior,previous,times,attempt}=proof.receipt
     check(receiptInOrder(proof.receipt)&&times&&positive(attempt)&&draft.requestId===original.requestId&&
       draft.revision===original.revision&&draft.writerId===plan.spec.writerId&&
@@ -228,8 +236,10 @@ function approvedExamples(plan:Plan,rows:readonly Proof[]){
     check(previous===(prior?.requestId??null))
     if(prior){
       requireReview(prior)
-      check(prior.decision==='revise'&&canonicalId(prior.requestId)&&prior.requestId!==draft.requestId&&
+      // A correction and the draft it replaced belong to the same example.
+      check(prior.decision==='revise'&&canonicalId(prior.requestId)&&!ids.has(prior.requestId)&&
         prior.reviewerId===assessment.reviewerId&&validTime(prior.at)&&prior.at<=draft.at)
+      ids.add(prior.requestId)
     }
     // Do not bind a new read's wall time, or expose draft text or staff notes.
     return [proof.validUntil,proof.firstUse,attempt,draft,assessment,prior,times.started,times.finished,times.recorded,

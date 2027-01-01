@@ -5,8 +5,8 @@ import type { StaffScope } from '../src/lib/contracts/work'
 import { bindingRecord,stableRecord,type Binding,type GrowthArchive,type Saved } from '../src/lib/growth/archive'
 import type { Database,Transaction } from '../src/lib/growth/crm-save'
 import type { CaseCreativeStore } from '../src/lib/growth/case-creative'
-import { comparisonEdition,connectComparisonRecords,connectComparisonService,type ComparisonJournal,
-  type ComparisonRecords,type ComparisonService } from '../src/lib/growth/comparison-owner'
+import { comparisonEdition,connectComparisonRecords,connectComparisonService,connectIssuedComparisonService,
+  type ComparisonIssuer,type ComparisonJournal,type ComparisonRecords } from '../src/lib/growth/comparison-owner'
 import { creativeSelection } from '../src/lib/growth/creative-handoff'
 import { creativeTicket } from '../src/lib/growth/creative-receipt'
 import { renderPlan,type DraftInput } from '../src/lib/growth/editorial'
@@ -284,14 +284,17 @@ test('比較の保存 | 既存の判断、原本、許可、審査担当、未�
 
 // Two separately authenticated clients, one synthetic owner of the original
 // round. Exclusive acquisition belongs to that owner, never the application.
-function service(){
+function service(issued=false){
   const source=rehearsal()
   const {writer,permissions,reserved,original,now}=source.records
   const reads={writer,permissions,reserved,original,now}
   let stored=source.session(),holder:Transaction|null=null
   const control={commits:0,appends:0,conflicts:0,checks:0,lose:false,confirmed:true as boolean|null,
-    cancel:false,releaseEarly:false,submitted:async()=>{}}
-  function open(actor=director){
+    cancel:false,releaseEarly:false,issuerRevision:1,submitted:async()=>{}}
+  const issuerId=id(3300),authority=new AbortController()
+  const holds=source.reservations.map((r,i)=>Object.assign(r,{issue:{issuerId,issuerRevision:1,
+    reservationId:id(3310+i),reservationRevision:1,rootId:r.original.requestId}}))
+  function open(actor:StaffScope=director){
     const tx:Transaction={query:assert.fail}
     const permission=new AbortController()
     let staged:Session|null=null,received=false
@@ -311,7 +314,14 @@ function service(){
         }finally{if(holder===tx)holder=null}
       },
     }
-    const owner:ComparisonService={...reads,async current(){return stored},
+    const directory={issuerId,issuerRevision:control.issuerRevision,
+      async reserved(staff:StaffScope,reference:string,requestId?:string){
+        assert.deepEqual(staff,director)
+        const original=holds.find(r=>r.original.requestId===requestId)
+        return original&&original===await reserved(staff,reference,requestId)?original:null
+      }}
+    const owner={...reads,...directory,comparisonId,revision:1,invalidated:authority.signal,
+      async current(){return stored},
       async pin(connection,reviewing,id){
         assert.equal(connection,tx)
         assert.equal(id,comparisonId)
@@ -319,7 +329,7 @@ function service(){
         if(holder){control.conflicts++;return null}
         holder=tx
         const prior=stored
-        return {...reads,transaction:tx,comparisonId,reviewerId:actor.actorId,
+        return {...reads,...directory,transaction:tx,comparisonId,reviewerId:actor.actorId,
           invalidated:permission.signal,reviewer:login(actor),async current(){return staged??prior},
           async append(version,entry){
             assert.equal(holder,tx)
@@ -335,10 +345,11 @@ function service(){
             return control.confirmed
           },
         }
-      }}
-    return connectComparisonService(db,owner,login(actor))
+      }} satisfies ComparisonIssuer
+    return issued?connectIssuedComparisonService(db,comparisonId,()=>owner,login(actor)):
+      connectComparisonService(db,owner,login(actor))
   }
-  return {control,open,stored:()=>stored}
+  return {control,open,holds,authority,stored:()=>stored}
 }
 
 test('比較の専用接続 | 同じ版を二接続から保存しても一件だけ。別の管理者は照会も保存も不可',async()=>{
@@ -377,5 +388,43 @@ test('比較の専用接続 | 撤回は未反映、確定応答喪失・保持�
     assert.deepEqual([control.appends,control.commits,stored().version,stored().decisions.length],
       [1,count,count+1,count],mode)
     if(count)assert.equal((await open().save(comparisonId,first.version,0,accepted)).state,'hold')
+  }
+})
+
+test('元受付別の予約 | 独立担当だけが別接続で最後まで審査し、同じ原稿の予約を再発行しても結果を流用しない',async()=>{
+  const {open,control,holds}=service(true)
+  assert.equal((await open(sales).open(comparisonId)).state,'hold')
+  assert.equal((await open(reviewer).open(comparisonId)).state,'hold')
+  for(let n=0;n<13;n++){
+    const page=await open().open(comparisonId)
+    assert.ok(page.state==='review'&&page.completed===n&&page.set===(n<6?'calibration':'holdout'))
+    const index=page.options.findIndex(option=>!option.assessed&&!option.blocked)
+    assert.ok(index===0||index===1)
+    assert.equal((await open().save(comparisonId,page.version,index,accepted)).state,'saved')
+  }
+  const final=await open().open(comparisonId)
+  assert.ok(final.state==='complete'&&final.completed===13&&!final.modelApproved)
+  assert.deepEqual([control.appends,control.commits,control.checks],[13,13,13])
+  holds[0].issue.reservationRevision++
+  assert.equal((await open().open(comparisonId)).state,'hold')
+})
+
+test('元受付別の予約 | 二重割当・別の初稿・発行元の交代・失効は旧版で確定できない',async()=>{
+  for(const mode of ['missing','duplicate','root','issuer','revoked'] as const){
+    const {open,control,holds,authority}=service(true)
+    const current=open(),first=await current.open(comparisonId)
+    assert.ok(first.state==='review')
+    if(mode==='missing')Reflect.deleteProperty(holds[0],'issue')
+    if(mode==='duplicate')holds[1].issue.reservationId=holds[0].issue.reservationId
+    if(mode==='root')holds[1].issue.rootId=holds[0].issue.rootId
+    if(mode==='issuer'){
+      control.issuerRevision++
+      for(const row of holds)row.issue.issuerRevision++
+    }
+    if(mode==='revoked')authority.abort()
+    if(mode==='missing'||mode==='duplicate'||mode==='root')assert.equal((await open().open(comparisonId)).state,'hold',mode)
+    const desk=mode==='revoked'?current:open()
+    assert.equal((await desk.save(comparisonId,first.version,0,accepted)).state,'hold',mode)
+    assert.equal(control.appends,0)
   }
 })

@@ -2,6 +2,7 @@ import type { ApprovedOrder, OrderRef } from '../contracts/operations'
 import type { StaffScope } from '../contracts/work'
 import { dateInJapan } from '../leads/lead'
 import { staffForLeads } from '../leads/repository'
+import type { Placement } from './creative-approval'
 import type { Ledger } from '../operations/records'
 import { validDue } from '../portal/document-review'
 import type { InvoiceLine } from '../process/invoice-format'
@@ -26,6 +27,7 @@ type Line=Required<Pick<InvoiceLine,'quote_id'|'price_revision'|'quantity'|'quan
 type Posting=Readonly<Line & Pick<Outcome,'returnedNetJpy'|'bookedJpy'|'costJpy'>>
 type Media=Readonly<{
   campaignId:string;revision:number;requestId:string;draftRevision:number;adoptedVersion:number
+  placement?:Placement&Readonly<{mediaRevision:number}>
   adoptedSeal:string;evidenceId:string;executedAt:number;observedAt:number;costRevision:number
 }>
 type Conversion=Readonly<{media:Media;ref:OrderRef;directorId:string;ownerId:string;target:CrmTarget}>

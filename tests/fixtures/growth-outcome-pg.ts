@@ -78,7 +78,7 @@ function localStatement(db:ExerciseDB,manager:Login,dealId:string,
 }
 
 export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Login,target:CrmTarget,
-  prior:Execution,checkCampaign:(records:CampaignRecords)=>Promise<void>){
+  prior:Execution,checkCampaign:(records:CampaignRecords,expectReads:(attempts:1|2)=>void)=>Promise<void>){
   const {dealId,lead}=target
   const {actorId:ownerId}=sales,{actorId:directorId}=director
   assert.equal((await writer())?.actor,ownerId)
@@ -199,14 +199,32 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
     // The private archive reader can now reopen the adopted edition. A
     // proposed link to this sale must stop at the missing signature before
     // consulting an amount, even with an exact order number and time window.
+    let media=0,links=0,charges=0
+    function expectReads(attempts:1|2){
+      // Ordinary open, then the director's pre-withdrawal comparison.
+      // Other roles and withdrawn access must stop before the media feed.
+      assert.deepEqual([media,links,charges,historyReads,statements,signatures,costReads,reviews,payments],
+        [attempts,attempts,attempts,4,3+attempts,attempts,0,0,0])
+    }
     await checkCampaign({
       accounting,
-      async media(){return {execution:structuredClone(execution),impressions:18,clicks:2,invalidated}},
-      async attribution(){return {execution:structuredClone(execution),target,visits:2,discussions:1,
-        wonOn,ref,costRevision:1,invalidated}},
-      async expenses(){return {execution:structuredClone(execution),ref,invalidated,
-        costs:{revision:()=>1,read(){costReads++;throw Error('未承認の費用')}}}},
-    })
-    assert.deepEqual([historyReads,statements,signatures,costReads,reviews,payments],[4,4,1,0,0,0])
+      async media(actor,deal,id){
+        assert.deepEqual([actor,deal,id],[director,dealId,campaignId])
+        media++
+        return {execution:structuredClone(execution),impressions:18,clicks:2,invalidated}
+      },
+      async attribution(actor,deal,id){
+        assert.deepEqual([actor,deal,id],[director,dealId,evidenceId])
+        links++
+        return {execution:structuredClone(execution),target,visits:2,discussions:1,wonOn,ref,costRevision:1,invalidated}
+      },
+      async expenses(actor,deal,id){
+        assert.deepEqual([actor,deal,id],[director,dealId,evidenceId])
+        charges++
+        return {execution:structuredClone(execution),ref,invalidated,
+          costs:{revision:()=>1,read(){costReads++;throw Error('未承認の費用')}}}
+      },
+    },expectReads)
+    expectReads(2)
   })
 }

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createClient } from '@supabase/supabase-js'
+import { createCaseInbox } from '../src/lib/growth/case-inbox'
 import { createCasePartner, type CasePartnerSource } from '../src/lib/growth/case-partner'
 import { readCampaignPosting } from '../src/lib/growth/case-outcome'
 import { readCreativeTask,type CampaignValues } from '../src/lib/growth/marketing'
@@ -66,7 +67,19 @@ function sample(){
   }
   const initial=instance(true),repeat=instance(false)
   const get=(deal:string|number)=>deal===acquisition.dealId?initial:deal===repeat.original.dealId?repeat:null
+  let rosters=0
   const db={async query<T>(sql:string,args:(string|number)[]){
+    if(sql.includes('q.case_count::integer')){
+      assert.deepEqual(args,[lead.leadId,sales.actorId])
+      assert.match(sql,/p.id=auth.uid\(\).*p.role='sales'/)
+      if(++rosters%2===0)control.afterRead()
+      if(args[1]!==control.owner)return {rows:[]}
+      return {rows:[initial,repeat].map(order=>{
+        const stopped=order===repeat&&control.cancelled
+        return {dealId:order.original.dealId,count:2,version:8,evidence:1,permission:control.permission,
+          selected:stopped?null:1,check:stopped?null:'verify',marker:'synthetic'} as T
+      })}
+    }
     const fields=sql.includes('as "intakeOn"')
     const order=get(args[fields?3:0])
     if(args[fields?0:1]!==control.owner||!order)return {rows:[]}
@@ -129,8 +142,30 @@ function sample(){
   const {ownerDb,history,review,payments:paid}=source
   const assigned=createSalesPartner({ownerDb,history,review,payments:paid},identify)
   return {control,initial,repeat,scope,approval,payments,source,run:()=>read(repeat.original.dealId),
-    assigned:()=>assigned(repeat.original.dealId)}
+    assigned:()=>assigned(repeat.original.dealId),
+    referrals:()=>createCaseInbox({ownerDb},identify).referralCases(lead.leadId)}
 }
+
+test('相談別の紹介候補 | 一件の取消は別案件に移さず、確認中の変更で旧候補も金額も返さない',async()=>{
+  const {control,referrals,initial,repeat}=sample()
+  control.cancelled=true
+  const view=await referrals()
+  assert.ok(view.status==='checked'&&!view.canPay)
+  assert.deepEqual(view.cases.map(row=>[row.dealId,row.selectedRevision,row.cancelledRevision,row.canPay]),
+    [[initial.original.dealId,1,null,false],[repeat.original.dealId,null,1,false]])
+  assert.doesNotMatch(JSON.stringify(view),/receiptId|partnerId|amountJpy|evidenceId|shares/)
+  for(const change of ['cancel','transfer','stop']){
+    const c=sample()
+    c.control.afterRead=()=>{
+      if(change==='cancel')c.control.cancelled=true
+      if(change==='transfer')c.control.owner=id(922)
+      if(change==='stop')c.control.permission='stopped'
+    }
+    assert.deepEqual(await c.referrals(),{status:'hold',reason:change==='stop'?'permission':'mismatch',
+      next:null,canContact:false,canOrder:false,canPay:false})
+    assert.deepEqual([c.control.orders,c.control.calls],[0,0])
+  }
+})
 
 test('本人の一件から紹介獲得と再注文を照合。返品を一度だけ反映し、配分ごとに予定・結果を区別',async()=>{
   const d=sample()

@@ -2,7 +2,7 @@ import { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
 import { CrmReadError, type readCrmFields } from './crm'
 import { readCrmAccountTask } from './crm-account'
-import { readCrmReferral } from './crm-referral'
+import { readCrmReferral, readCrmReferralCases } from './crm-referral'
 import { assignedCaseDraft, createSalesDesk, hold, matchesIntake,
   type DeskServices, type DeskReceipt, type DeskStatus, type DeskView } from './desk'
 import { readSalesAccountTask, readSalesBrief, readSalesIntake, readSalesTask } from './intake'
@@ -80,14 +80,25 @@ export function createCaseInbox(services:CaseDrafts|Pick<CaseDrafts,'ownerDb'>|n
 
   // The case's own provisional term only. No inferred allocation, payment,
   // partner identity or substitution of a sibling's newer revision.
-  async function referralTask(dealId:string){
-    const checked=await ownerRead(dealId,readCrmReferral)
-    if(!('result' in checked))return {...checked,canPay:false} as const
-    const {source,selectedRevision,cancelledRevision,reason}=checked.result
+  function referralPointer(item:Awaited<ReturnType<typeof readCrmReferral>>){
+    const {source,selectedRevision,cancelledRevision,reason}=item
     const task={status:'hold',source,selectedRevision,cancelledRevision,
       canContact:false,canOrder:false,canPay:false} as const
     if(cancelledRevision!==null)return {...task,reason:'cancelled',next:null} as const
     return {...task,next:reason} as const
+  }
+
+  async function referralTask(dealId:string){
+    const checked=await ownerRead(dealId,readCrmReferral)
+    if(!('result' in checked))return {...checked,canPay:false} as const
+    return referralPointer(checked.result)
+  }
+
+  async function referralCases(leadId:string){
+    const checked=await ownerRead(leadId,readCrmReferralCases)
+    if(!('result' in checked))return {...checked,canPay:false} as const
+    return {status:'checked',canPay:false,canContact:false,canOrder:false,
+      cases:checked.result.map(({dealId,item})=>({dealId,...referralPointer(item)}))} as const
   }
 
   function run(dealId:string,action:{kind:'status'}):Promise<DeskStatus>
@@ -208,7 +219,7 @@ export function createCaseInbox(services:CaseDrafts|Pick<CaseDrafts,'ownerDb'>|n
     return {...status,action} as const
   }
   return {
-    intake,accountTask,referralTask,draftTask,
+    intake,accountTask,referralTask,referralCases,draftTask,
     // The reviewer may have typed private text. Use only the recorded
     // decision and structured checks. The next action grants no permission.
     async salesResult(dealId:string){

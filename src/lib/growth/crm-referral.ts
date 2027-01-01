@@ -47,13 +47,21 @@ const query=(compare:boolean,allocation:boolean,checkReviewer:boolean)=>`
     cross join lateral public.phase1_lead_evidence(l.id,l.client_id,null,null) ev(data)
     left join public.order_agreements a on a.deal_id=d.id and a.status='agreed' and not c.missing_evidence
     left join lateral (
-      select action,term_revision,request_id${allocation?',actor_id':''} from public.sales_lead_events
+      select action,term_revision,request_id,owner_id,version${allocation?',actor_id':''},
+             lead(action) over w as prior_action,lead(term_revision) over w as prior_revision
+        from public.sales_lead_events
        where lead_id=l.id and deal_id=d.id and action in ('candidate','cancel_candidate')
+       window w as (order by version desc)
        order by version desc limit 1
     ) x on true
     left join public.sales_referral_terms t on t.lead_id=l.id and t.revision=c.term_revision
    where current_setting('transaction_isolation')='read committed'
      and not (c.archived or c.mismatched) and l.lost_reason is null
+     and (x.action is null or (x.owner_id=p.id and x.version>b.version
+       and ((x.action='candidate' and (x.prior_action is null or x.prior_action='cancel_candidate'))
+         or (x.action='cancel_candidate' and x.prior_action='candidate' and x.prior_revision=x.term_revision))
+       and not exists(select 1 from public.sales_lead_events moved
+         where moved.lead_id=l.id and moved.version>x.version and moved.owner_id<>p.id)))
      and d.created_at between o.created_at and c.linked_at and c.linked_at<=statement_timestamp()
      and (ev.data->>'leadVersion')::integer=l.version
      and ((ev.data->>'revision')::integer=0 or
@@ -147,6 +155,58 @@ export async function readCrmReferral(db:Reader,actor:StaffScope,dealId:string,r
     cancelledRevision:current.lastAction==='cancel_candidate'?current.lastRevision:null,
     coverage:current.coverage,check:current.check,reason:reason(current),
   } as const
+}
+
+// Snapshot the *entire* consultation on both sides of the existing per-case
+// checks. A later sibling read may overlap a cancellation of an earlier one.
+// No caller-supplied list, fallback to a subset, or inference from the newest
+// lead term. Do not expose any records until the last owner check succeeds.
+type Member={dealId:string;count:number;version:number;evidence:number;permission:string;
+  selected:number|null;check:Row['check'];marker:string}
+const members=`
+  select d.id as "dealId",q.case_count::integer as count,q.version,
+         (ev.data->>'revision')::integer as evidence,
+         public.phase1_lead_growth(q.id,q.client_id,d.contact_id) as permission,
+         c.term_revision as selected,c.referral_check as "check",
+         jsonb_build_array(q.client_id,d.contact_id,c.linked_at,c.agreed,c.missing_evidence)::text as marker
+    from public.sales_lead_queue q
+    join public.profiles p on p.id=q.owner_id and p.id=auth.uid() and p.role='sales'
+    join public.sales_lead_cases c on c.lead_id=q.id and not (c.archived or c.mismatched)
+    join public.deals d on d.id=c.deal_id and d.sales_user_id=p.id and d.client_id=q.client_id
+    cross join lateral public.phase1_lead_evidence(q.id,q.client_id,1,null) ev(data)
+   where q.id=$1 and p.id=$2 and current_setting('transaction_isolation')='read committed'
+     and (ev.data->>'leadVersion')::integer=q.version
+   order by d.id`
+
+export async function readCrmReferralCases(db:Reader,actor:StaffScope,leadId:string,refresh?:()=>Promise<Reader>){
+  requireTool('sales','read-lead')
+  const {actorId}=actor
+  if(typeof window!=='undefined'||actor.role!=='sales'||![actorId,leadId].every(canonicalId))
+    throw new CrmReadError('mismatch')
+  async function roster(connection:Reader){
+    let result
+    try{result=await connection.query<Member>(members,[leadId,actorId])}
+    catch{throw new CrmReadError('unavailable')}
+    const {rows}=result
+    if(actor.role!=='sales'||actor.actorId!==actorId||!rows.length||
+      new Set(rows.map(r=>r.dealId)).size!==rows.length||rows.some(r=>!canonicalId(r.dealId)||!r.marker||
+        r.count!==rows.length||r.version!==rows[0].version||r.evidence!==rows[0].evidence))
+      throw new CrmReadError('mismatch')
+    if(rows.some(r=>r.permission!=='allowed'))throw new CrmReadError('permission')
+    return rows
+  }
+  const cases=await roster(db)
+  const stamp=stableRecord(cases)
+  const tasks=[]
+  for(const member of cases){
+    const item=await readCrmReferral(db,actor,member.dealId)
+    if(member.version!==item.leadVersion||member.evidence!==item.evidenceVersion||
+      member.selected!==item.selectedRevision||member.check!==item.check)throw new CrmReadError('mismatch')
+    tasks.push({dealId:member.dealId,item})
+  }
+  if(stableRecord(await roster(refresh?await refresh():db))!==stamp||stableRecord(cases)!==stamp)
+    throw new CrmReadError('mismatch')
+  return tasks
 }
 
 // A server comparison, never an Outcome, a partner identity or a payment

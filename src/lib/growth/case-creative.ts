@@ -196,7 +196,8 @@ export async function checkCreativeCase(scope:Scope,assigned:Assignment){
       const {adoptedVersion,adoptedSeal,costRevision}=use
       const posting=await readCampaignPosting(store.accounting,identify,{directorId:actor.actorId,
         ownerId:writerId,target,ref,media:{campaignId,revision,evidenceId,requestId,draftRevision,
-          adoptedVersion,adoptedSeal,costRevision,executedAt,observedAt}},
+          adoptedVersion,adoptedSeal,costRevision,executedAt,observedAt,
+          ...(use.placement?{placement:use.placement}:{})}},
         receipt.flow===null?()=>draftCosts(actor,measured.draftCosts):undefined)
       const verify=verifyMeasurement
       verifyMeasurement=()=>{verify();posting.confirm()}

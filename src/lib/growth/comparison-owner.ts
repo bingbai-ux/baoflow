@@ -21,7 +21,7 @@ type Round={comparisonId:string;revision:number}
 type Permission=Omit<Proof,'receipt'|'archive'|'firstUse'> & Readonly<Round & {
   use:'blind-comparison';dealId:string;edition:string;invalidated:AbortSignal
 }>
-type Reservation=Readonly<Round & {
+type Reservation=Readonly<NonNullable<Proof['firstUse']> & {
   reference:string;original:Proof['example']['original'];invalidated:AbortSignal
 }>
 type Sales={kind:'sales';source:SalesSource;event:LeadEvent;policy:PilotPolicy}
@@ -34,7 +34,9 @@ type Creative={kind:'marketing';store:CaseCreativeStore}
 export interface ComparisonRecords extends Pick<ComparisonStore,'current'|'now'|'commit'> {
   writer:typeof staffForLeads
   permissions(actor:StaffScope,id:string,revision:number):Promise<readonly Permission[]|null>
-  reserved(actor:StaffScope,reference:string):Promise<Reservation|null>
+  // The issued service supplies the original as the third argument. Owners
+  // must enforce first use across aliases and return the retained issue.
+  reserved(actor:StaffScope,reference:string,requestId?:string):Promise<Reservation|null>
   original(owner:StaffScope,requestId:string):Promise<Sales|Creative|null>
 }
 
@@ -157,10 +159,11 @@ function readers(records:Inputs){
         let firstUse:Proof['firstUse']=null
         let confirmReservation:(()=>void)|undefined
         if(example.sample.set==='holdout'){
-          const reservation=await records.reserved(actor,example.reference)
+          const reservation=await records.reserved(actor,example.reference,example.original.requestId)
           check(reservation&&reservation.reference===example.reference&&same(reservation.original,example.original)&&
             reservation.comparisonId===id&&reservation.revision===revision)
-          firstUse={comparisonId:reservation.comparisonId,revision:reservation.revision}
+          firstUse={comparisonId:reservation.comparisonId,revision:reservation.revision,
+            ...(reservation.issue?{issue:structuredClone(reservation.issue)}:{})}
           const reserved=stableRecord(reservation)
           confirmReservation=()=>check(reservation.invalidated===signals[1]&&stableRecord(reservation)===reserved)
           signals.push(reservation.invalidated)
@@ -242,6 +245,98 @@ export function connectComparisonService(db:Database,owner:ComparisonService,ide
         }
       })
       acknowledged()
+    },
+  },identify)
+}
+
+// Server-bound first-use directory. Resolve by the real receipt, including
+// its predecessor for a correction, never by a comparison's sample label.
+// Only the owner can attest an exclusive reservation. Reading, reopening
+// and saving a judgement cannot acquire, move or renew one.
+type Held=NonNullable<Awaited<ReturnType<ComparisonService['pin']>>>
+type Directory=Readonly<{issuerId:string;issuerRevision:number}>
+type IssuedPin=Held & Directory
+export type ComparisonIssuer=Omit<ComparisonService,'pin'> & Directory & Readonly<Round & {
+  // Retire even on change then undo. A new connection must resolve the
+  // same issuer and reservation versions or the saved decisions won't replay.
+  invalidated:AbortSignal
+  pin(tx:Transaction,actor:StaffScope,id:string):Promise<IssuedPin|null>
+}>
+
+export function connectIssuedComparisonService(db:Database,comparisonId:string,
+  read:()=>ComparisonIssuer|null,identify=staffForLeads){
+  check(typeof window==='undefined'&&canonicalId(comparisonId))
+  const owner=read()
+  check(owner&&owner.comparisonId===comparisonId)
+  const {issuerId,issuerRevision,revision,pin,invalidated}=owner
+  check(canonicalId(issuerId)&&Number.isSafeInteger(issuerRevision)&&issuerRevision>0&&
+    Number.isSafeInteger(revision)&&revision>0&&typeof pin==='function')
+
+  function bind(source:ComparisonIssuer|IssuedPin,verify:()=>void){
+    const methods=()=>[source.current,source.now,source.writer,source.permissions,source.original,source.reserved]
+    const bound=methods()
+    check(bound.every(fn=>typeof fn==='function'))
+    const active=()=>{
+      verify()
+      check(source.issuerId===issuerId&&source.issuerRevision===issuerRevision&&
+        methods().every((fn,index)=>fn===bound[index]))
+    }
+    function guard<Args extends unknown[],T>(fn:(...args:Args)=>Promise<T>){
+      return async(...args:Args)=>{
+        active()
+        const value=await fn(...args)
+        active()
+        return value
+      }
+    }
+    const inputs:Inputs={
+      writer:guard(source.writer.bind(source)),now:guard(source.now.bind(source)),
+      permissions:guard(source.permissions.bind(source)),original:guard(source.original.bind(source)),
+      current:guard(async(actor,id)=>{
+        check(id===comparisonId&&actor.role==='admin')
+        const session=await source.current(actor,id)
+        check(session&&session.plan.revision===revision&&session.plan.spec.writerId!==actor.actorId)
+        return session
+      }),
+      reserved:guard(async(actor,reference,requestId)=>{
+        check(typeof requestId==='string'&&canonicalId(requestId))
+        const row=await source.reserved(actor,reference,requestId)
+        check(row&&row.reference===reference&&row.issue?.issuerId===issuerId&&row.issue.issuerRevision===issuerRevision)
+        return row
+      }),
+    }
+    return {inputs,active,guard}
+  }
+  const main=bind(owner,()=>{
+    check(read()===owner&&owner.pin===pin&&owner.comparisonId===comparisonId&&owner.revision===revision&&
+      owner.invalidated===invalidated)
+    requireActive(invalidated)
+  })
+  main.active()
+  return connectComparisonService(db,{...main.inputs,
+    async pin(tx,actor,id){
+      main.active()
+      check(id===comparisonId)
+      const held=await pin.call(owner,tx,actor,id)
+      main.active()
+      check(held)
+      const {append,reviewer,confirmed}=held
+      const locked=bind(held,()=>{
+        main.active()
+        check(held.append===append&&held.reviewer===reviewer&&held.confirmed===confirmed)
+      })
+      locked.active()
+      return {...locked.inputs,
+        get transaction(){return held.transaction},get comparisonId(){return held.comparisonId},
+        get reviewerId(){return held.reviewerId},get invalidated(){locked.active();return held.invalidated},
+        reviewer:locked.guard(reviewer.bind(held)),append:locked.guard(append.bind(held)),
+        confirmed(){
+          locked.active()
+          const result=confirmed.call(held)
+          locked.active()
+          return result
+        },
+      }
     },
   },identify)
 }

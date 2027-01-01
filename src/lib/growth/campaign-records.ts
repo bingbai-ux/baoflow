@@ -5,6 +5,7 @@ import type { StaffScope } from '../contracts/work'
 import { stableRecord } from './archive'
 import type { CaseCreativeStore } from './case-creative'
 import type { CaseOutcomeReader } from './case-outcome'
+import type { Placement, PlacementCheck } from './creative-approval'
 import type { CrmTarget } from './crm'
 import { requireActive } from './job-store'
 import type { CampaignReceipt } from './marketing'
@@ -17,6 +18,8 @@ type Adoption=Readonly<{
 }>
 type Execution=Adoption&Readonly<{
   evidenceId:string;mediaRevision:number;executedAt:number;observedAt:number
+  // Legacy observations do not establish which grant governed a placement.
+  placement?:Placement
 }>
 type Usage=Readonly<{
   adoption:Adoption;invalidated:AbortSignal;entries:readonly Pick<SalesQuota,'expense'|'appliedTo'>[]
@@ -53,7 +56,7 @@ function check(ok:unknown):asserts ok{
 // One scope per open. Neither a client-supplied seal nor a previous user's
 // execution can select a report. No fee read before the case checks its CRM.
 export function campaignRecords(source:CampaignRecords,actor:StaffScope,target:CrmTarget,
-  medium:string,assigned:Assignment):Metrics&{confirm():void;draftCosts():Promise<Usage['entries']>}{
+  medium:string,assigned:Assignment,checkPlacement?:PlacementCheck):Metrics&{confirm():void;draftCosts():Promise<Usage['entries']>}{
   const {link,campaign,version:adoptedVersion,writerId:ownerId}=assigned
   const {directorId,id:campaignId,revision}=campaign
   const {dealId}=target
@@ -91,9 +94,10 @@ export function campaignRecords(source:CampaignRecords,actor:StaffScope,target:C
       const media=await source.media(actor,dealId,id)
       if(!media)return null
       const signal=pin(media)
-      const {evidenceId,mediaRevision,executedAt,observedAt,...subject}=media.execution
+      const {evidenceId,mediaRevision,executedAt,observedAt,placement,...subject}=media.execution
       check(stableRecord(subject)===stableRecord(expected)&&evidenceId.trim()&&
         Number.isSafeInteger(mediaRevision)&&mediaRevision>0)
+      if(checkPlacement)checks.push(()=>checkPlacement(media.execution))
       confirm()
       const use=await source.attribution(actor,dealId,evidenceId)
       confirm()
@@ -106,7 +110,8 @@ export function campaignRecords(source:CampaignRecords,actor:StaffScope,target:C
       const {visits,discussions,wonOn,costRevision}=use
       return {campaignId,revision,requestId,draftRevision,evidenceId,executedAt,observedAt,
         impressions:media.impressions,clicks:media.clicks,invalidated,
-        attribution:{target:use.target,adoptedVersion,adoptedSeal,visits,discussions,wonOn,costRevision}}
+        attribution:{target:use.target,adoptedVersion,adoptedSeal,visits,discussions,wonOn,costRevision,
+          ...(placement?{placement:{...placement,mediaRevision}}:{})}}
     },
     async measurement(principal,deal,evidenceId){
       confirm()

@@ -23,6 +23,13 @@ type Evidence=Readonly<{
   materials?:NonNullable<Awaited<ReturnType<CreativeAssetReader['originals']>>>['materials']
 }>
 
+// References copied by the media issuer at execution, independently of
+// today's approval lookup. Never reconstruct these from an adopted draft.
+export type Placement=Readonly<{
+  approvalId:string;approvalRevision:number;permissionId:string;permissionRevision:number
+}>
+export type PlacementCheck=(execution:{placement?:Placement;executedAt:number;observedAt:number})=>void
+
 // Resolve the unique current record independently at each source, including
 // its own target period [fromMs, untilMs). No matching by a caller's edition,
 // dates or report. Abort the previous signal on every edit, including undo.
@@ -103,8 +110,15 @@ export async function checkCreativeApproval(reader:CreativeApprovalReader,actor:
       {medium,validUntil:assets.validUntil},{approved:approvalRow.materials,permitted:permit.materials,verify})
   }
   await brand()
-  return (at:number)=>{
+  return (at:number,execution?:Parameters<PlacementCheck>[0])=>{
     verify(at)
+    if(execution){
+      const {placement,executedAt,observedAt}=execution
+      check(placement&&stableRecord(placement)===stableRecord({approvalId:approvalRow.id,
+        approvalRevision:approvalRow.revision,permissionId:permit.id,permissionRevision:permit.revision})&&
+        validTime(executedAt)&&validTime(observedAt)&&executedAt>=approvalRow.approvedAt&&
+        executedAt>=fromMs&&observedAt>=executedAt&&observedAt<=at&&observedAt<untilMs)
+    }
     const files=originals?.(at)
     return {state:'matched',adoptedRevision:draftRevision,medium,purpose,fromMs,untilMs,
       ...(files?{materials:files.materials}:{})} as const

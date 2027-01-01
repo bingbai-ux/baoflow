@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { createHash } from 'node:crypto'
 import type { StaffScope } from '../src/lib/contracts/work'
 import type { CampaignRecords } from '../src/lib/growth/campaign-records'
 import type { CaseCreativeStore } from '../src/lib/growth/case-creative'
+import type { CreativeApprovalReader } from '../src/lib/growth/creative-approval'
+import type { CreativeAssetReader } from '../src/lib/growth/creative-assets'
 import { createCaseCreativeHandoff } from '../src/lib/growth/creative-handoff'
 import { creativeTicket } from '../src/lib/growth/creative-receipt'
 import { AgentExercise } from '../src/lib/growth/engine'
@@ -29,8 +32,13 @@ async function scenario(revised=false){
   const invalidated=new AbortController().signal
   live.record={...live.record,ref:lead}
   live.lease={...live.lease!,...job}
+  let clock=at
   const ownerDb={async query<T>(sql:string,args:unknown[]=[]){
-    if(sql.includes('clock_timestamp()'))return {rows:[{at} as T]}
+    if(sql.includes('clock_timestamp()'))return {rows:[{at:clock===at?at:clock++} as T]}
+    if(sql.includes('d.brand_id is not distinct')){
+      assert.deepEqual(args,[dealId,ownerId,lead.leadId,lead.version,lead.clientId,lead.contactId,'unbranded',1])
+      return {rows:[{} as T]}
+    }
     if(sql.includes('as "rootId"')){
       assert.ok(sql.includes('p.id=auth.uid()')&&sql.includes('j.sales_archive is null'))
       assert.deepEqual(args,[dealId,ownerId,campaignId,1,reviewerId,directorId,target.requestId,lead.version,
@@ -75,13 +83,13 @@ async function scenario(revised=false){
   const ledger={revision:2,day,firstDay:day,legacy:false,complete:true,readOnly:false,costs,minutes:30,
     history:[{id:id(919),day,revision:2,kind:'reconcile',fields:costs},
       {id:id(920),day,revision:1,kind:'work',fields:{kind:'work'},minutes:30,prior:null,replaced:null}]}
-  const desk=(actor:StaffScope,records?:CampaignRecords)=>{
+  const desk=(actor:StaffScope,records?:CampaignRecords,approval?:CreativeApprovalReader,assets?:CreativeAssetReader)=>{
     const profile={select(){return this},eq(){return this},async single(){return {data:{role:actor.role},error:null}}}
     const invoice={select(){return this},eq(){return this},gte(){return this},lte(){return this},
       async maybeSingle(){return {data:bill,error:null}}}
     const login=async()=>({actor:actor.actorId,db:{from:(table:string)=>table==='profiles'?profile:invoice,
       rpc:async(name:string)=>({error:null,data:name==='phase1_operation_case'?ledger:null})}})
-    return createCaseCreativeHandoff(store,login as unknown as Parameters<typeof createCaseCreativeHandoff>[1],records)
+    return createCaseCreativeHandoff(store,login as unknown as Parameters<typeof createCaseCreativeHandoff>[1],records,assets,approval)
   }
   async function save(actor:StaffScope,command:Parameters<ReturnType<typeof desk>['save']>[2]){
     const current=await desk(actor).open(dealId)
@@ -170,7 +178,52 @@ async function scenario(revised=false){
     assert.deepEqual(original.row,expected)
     assert.deepEqual([assigned.version,engine.history.length,engine.units],revised?[6,2,4]:[4,1,2])
   }
-  return {usage:(actor:StaffScope=director)=>desk(actor,records).usage(dealId),
+  function placement(){
+    clock=at+10
+    const {sku,specRevision,purpose,brandVersion}=choice
+    const subject={dealId,clientId:lead.clientId,brandId:null,campaignId,revision:1,medium:'web',
+      sku,specRevision,purpose,brandVersion,directorId,writerId:ownerId,reviewerId,requestId:job.request_id,
+      draftRevision:job.revision,adoptedVersion:assigned.version,adoptedSeal}
+    const livePermission=new AbortController()
+    const bytes=Buffer.from('sample-material')
+    const material={kind:'photo' as const,reference:id(953),revision:2,permissionRevision:3,
+      sha256:createHash('sha256').update(bytes).digest('hex')}
+    const assets:CreativeAssetReader={
+      async permissions(actor){
+        assert.deepEqual(actor,director)
+        return {actorId:directorId,subject,invalidated,materials:[{...material,use:'internal-review',
+          approved:true,validUntil:choice.validUntil}]}
+      },
+      async originals(){return {subject,invalidated,materials:[{...material}]}},
+      async content(){return (async function*(){yield bytes})()},
+    }
+    const permit={id:id(951),revision:5,use:'advertising',decision:'allowed',subject:structuredClone(subject),
+      fromMs:at,untilMs:at+10000,revoked:false,materials:[{...material}],invalidated:livePermission.signal} as const
+    const approval={id:id(952),revision:6,use:'advertising' as const,decision:'approved' as const,subject,
+      permissionId:permit.id,permissionRevision:permit.revision,fromMs:at,untilMs:at+10000,materials:[{...material}],
+      approvedAt:at,revoked:false,invalidated}
+    let lookups=0
+    const reader:CreativeApprovalReader={
+      async approval(actor,d,c){
+        assert.deepEqual([actor,d,c],[director,dealId,campaignId])
+        lookups++
+        return approval
+      },
+      async permission(actor,d,c){
+        assert.deepEqual([actor,d,c],[director,dealId,campaignId])
+        return permit
+      },
+    }
+    const stamp={approvalId:id(952),approvalRevision:6,permissionId:id(951),permissionRevision:5}
+    const signedStamp={...stamp,mediaRevision:1}
+    function issue(){
+      for(const row of [channel.execution,conversion.execution,execution])Object.assign(row,{placement:{...stamp}})
+      Object.assign(signed.conversion.media,{placement:signedStamp})
+    }
+    return {read:(actor:StaffScope=director)=>desk(actor,records,reader,assets).reconcile(dealId),
+      count:()=>lookups,issue,approval,signedStamp,livePermission}
+  }
+  return {placement,usage:(actor:StaffScope=director)=>desk(actor,records).usage(dealId),
     open:(actor=director)=>desk(actor,records).open(dealId),records,reads,channel,conversion,signed,
     price,conditions:posted.conditions,additional,accountingEntry,unchanged,live,entries,lines,creative}
 }
@@ -256,5 +309,48 @@ test('G05/G07 未観測は未確認。別媒体・旧版・同期間でない記
   s.live.decision='stopped'
   assert.equal((await s.open()).state,'hold')
   assert.equal(s.reads.media,prior)
+  s.unchanged()
+})
+
+test('G05/G07/K08 掲載時の独立許可から同一媒体版の受注と費用訂正までを案件管理者が再読する',async()=>{
+  const s=await scenario(true)
+  const {read,count,issue,approval,signedStamp,livePermission}=s.placement()
+  const held={state:'hold',canApprove:false,canSpend:false,canOrder:false,canPublish:false,canContact:false,
+    observation:null,costs:null}
+  for(const user of [sales,reviewer])assert.deepEqual(await read(user),held)
+  assert.equal(count(),0)
+  // Adoption and current approval cannot supply a missing historic link.
+  assert.deepEqual(await read(),held)
+  issue()
+  approval.approvedAt++
+  assert.deepEqual(await read(),held)
+  approval.approvedAt--
+  approval.revision++
+  assert.deepEqual(await read(),held)
+  approval.revision--
+  assert.equal(s.reads.link,0)
+  signedStamp.mediaRevision++
+  assert.deepEqual(await read(),held)
+  signedStamp.mediaRevision--
+  const measured=await read()
+  assert.ok(measured.state==='matched'&&!measured.canPublish&&!measured.canApprove&&!measured.canSpend)
+  const {visits,discussions,accounting,values}=measured.observation
+  assert.deepEqual([visits,discussions,accounting?.bookedJpy,values?.contributionJpy],[2,1,2533,621])
+  assert.deepEqual(measured.costs,{productionJpy:20,additionalProductionJpy:12,mediaJpy:100,additionalMediaJpy:100})
+  assert.doesNotMatch(JSON.stringify(measured),/approvalId|permissionId|evidenceId|requestId|adoptedSeal|text/)
+  const last=s.entries[1].expense
+  last.amountJpy=null
+  assert.deepEqual(await read(),held)
+  last.amountJpy=s.lines[1].jpy=0
+  s.additional.jpy=150
+  s.price.replace({...s.conditions,modelJpy:8,paidMediaJpy:150})
+  s.conversion.costRevision=s.signed.conversion.media.costRevision=2
+  assert.deepEqual(await read(),held)
+  s.accountingEntry.jpy=150
+  const corrected=await read()
+  assert.ok(corrected.state==='matched'&&corrected.observation.values?.contributionJpy===583)
+  assert.deepEqual(corrected.costs,{productionJpy:8,additionalProductionJpy:0,mediaJpy:150,additionalMediaJpy:150})
+  s.records.accounting.signedConversion=async()=>{livePermission.abort();return s.signed}
+  assert.deepEqual(await read(),held)
   s.unchanged()
 })

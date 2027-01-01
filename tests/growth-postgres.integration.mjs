@@ -1578,6 +1578,11 @@ async function crmWithdrawal(project,scenario='handoff',signIn=null,signInReview
         cancelledRevision:p.cancelledRevision,next:p.reason,canContact:false,canOrder:false,canPay:false})
       assert.deepEqual(await inbox.referralTask(c.dealId),snapshot(selected))
       assert.deepEqual(await inbox.referralTask(sibling),snapshot(next))
+      const referrals=()=>inbox.referralCases(c.currentLead().leadId)
+      const expectedCases=first=>({status:'checked',canContact:false,canOrder:false,canPay:false,
+        cases:[{dealId:c.dealId,...first},{dealId:sibling,...snapshot(next)}]
+          .sort((a,b)=>a.dealId.localeCompare(b.dealId))})
+      assert.deepEqual(await referrals(),expectedCases(snapshot(selected)))
       const {createPartnerDesk}=require('../src/lib/growth/partner.ts')
       const {createCaseNext}=require('../src/lib/growth/operations-sales.ts')
       const {createOperationsInbox}=require('../src/lib/growth/operations-inbox.ts')
@@ -1636,7 +1641,20 @@ async function crmWithdrawal(project,scenario='handoff',signIn=null,signInReview
       step='ordinary owner intake / only the cancelled candidate changes, then consent stops'
       await selectedCase(c.dealId,1,true)
       await selectedCase(sibling,2)
+      const latest=expectedCases({...snapshot(cancelled),reason:'cancelled',next:null})
+      assert.deepEqual(await referrals(),latest)
+      step='one transferred sibling closes the consultation without partial disclosure'
+      const rollback=Error('restore synthetic sibling')
+      await assert.rejects(right.transaction(async tx=>{
+        await moveFixtureCase(tx,sibling,sales.actorId,reviewer.actorId)
+        assert.deepEqual(await referrals(),{status:'hold',reason:'mismatch',next:null,
+          canPay:false,canContact:false,canOrder:false})
+        throw rollback
+      }),error=>error===rollback)
+      assert.deepEqual(await referrals(),latest)
       await c.stop()
+      assert.deepEqual(await referrals(),{status:'hold',reason:'permission',next:null,
+        canPay:false,canContact:false,canOrder:false})
       assert.equal((await registered(c.dealId)).status,'hold')
       assert.notEqual((await ordinary(c.dealId)).section?.kind,'sales')
       for(const id of [sibling,c.dealId]){
