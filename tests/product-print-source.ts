@@ -18,6 +18,7 @@ import type {CupMaterialSource} from '../src/lib/product/material-proof'
 import {centred} from '../src/lib/product/placement'
 import {bindCustomerPrintQuote,type PrintQuoteGrant,type ResolvePrintUpload} from '../src/lib/product/print-upload'
 import {connectPrintOwner,type PrintOwner,type PrintReview} from '../src/lib/product/print-owner'
+import type {ResolvePrintStudio} from '../src/lib/product/print-studio'
 import type {CustomerPrintSource} from '../src/lib/product/submission'
 import {paperCup} from './fixtures/standard-cup'
 
@@ -27,6 +28,7 @@ type Case={
   agreementId:string;variantId:string;specRevision:string;diagram:Drawing;sha:string;revisedSha:string
 }
 type Receipt=Parameters<ResolvePrintUpload>[1]
+type StudioLookup=Parameters<ResolvePrintStudio>[1]
 type Step='open'|'active'|'submitted'
 type Version='V1'|'V2'
 type CheckMaterials=(key:Parameters<CupMaterialSource['read']>[0],source:CupMaterialSource)=>Promise<void>
@@ -158,7 +160,7 @@ function designed(facts:Facts,catalog:Catalog,digest:string,previous?:Draft){
 }
 type Design=ReturnType<typeof designed>
 type Opening={design:Design;catalog:Catalog;mode:'submission'|'receipt';previousProofId:string|null}
-type Reply={opening:Opening}|{active:true}|{proof:Proof}
+type Reply={opening:Opening}|{active:true}|{proof:Proof}|{studio:{opening:Opening;grant:PrintQuoteGrant}}
 
 function printCatalog({original,decision,link}:Catalog):PrintOwner['catalog']{
   return {
@@ -276,8 +278,22 @@ async function prepare(c:Case){
     check(row?.invalidated===seen.originals.invalidated&&!row.invalidated.aborted&&
       same(row.current?.source.evidence?.link.proof,latest),'registered file and same complete history')
     if(seen.lookup==='opened')seen.lookup='verified'
-    seen.observed=structuredClone(first)
+    if(!seen.observed)seen.observed=structuredClone(first)
     return {proof:latest}
+  }
+  // Reading a preview never reserves a request or advances the POST's
+  // receipt state. Only a V2 previously read back by the customer qualifies.
+  async function readStudio(key:StudioLookup):Promise<Reply>{
+    const item=receipts.get('V2')
+    check(verified&&item?.observed&&item.lookup==='verified'&&item.originals&&
+      !item.originals.invalidated.aborted&&item.prior[0]?.id===verified.id&&
+      same(key,{buyer:facts.viewer,dealId:c.dealId,orderId:c.orderId,proofId:item.input.fileId}),
+      'same customer and registered V2')
+    const latest=await current()
+    check(same(latest.history,[item.observed,...item.prior]),'unchanged current V2')
+    const previousProofId=verified.id
+    const grant:PrintQuoteGrant={...permission,receipt:structuredClone(item.input),previousProofId}
+    return {studio:{grant,opening:{catalog,design:designs.V2,previousProofId,mode:'receipt'}}}
   }
   async function verify(version:Version,id:string,materials?:CheckMaterials){
     const currentProof=await current(),item=receipts.get(version)
@@ -289,9 +305,10 @@ async function prepare(c:Case){
       return
     }
     check(verified&&verified.id===item.prior[0]?.id&&item.observed.digest===c.revisedSha,'registered V2 after V1')
-    const previousProofId=verified.id
-    const grant:PrintQuoteGrant={...permission,receipt:structuredClone(item.input),previousProofId}
     const {dealId,variantId,orderId,specRevision}=c
+    const result=await readStudio({buyer:facts.viewer,dealId,orderId,proofId:id})
+    check('studio' in result,'retained preview permission')
+    const {grant}=result.studio
     const selected={dealId,variantId,orderId,specRevision,proofId:id}
     // Reuse only the submitted lookup. Never reopen an upload or retry a write.
     const bind=()=>owner(item,version,'registered',async(buyer,key,proof)=>
@@ -325,7 +342,7 @@ async function prepare(c:Case){
     }
     check(same(await current(),currentProof)&&item.lookup==='verified','unchanged proof and original order after estimate')
   }
-  return {read,verify}
+  return {read,studio:readStudio,verify}
 }
 type Read=Awaited<ReturnType<typeof prepare>>['read']
 
@@ -343,11 +360,11 @@ async function receive(socket:Socket,limit:number){
 }
 export async function servePrintCase(c:Case){
   const path=fixturePath()
-  const {read,verify}=await prepare(c)
+  const {read,studio,verify}=await prepare(c)
   const server=createServer({allowHalfOpen:true},async socket=>{
     try{
       const {step,input}=await receive(socket,2048)
-      const reply=await read(step,input)
+      const reply=step==='studio'?await studio(input):await read(step,input)
       socket.end(JSON.stringify(reply))
     }catch{socket.destroy()}
   })
@@ -359,18 +376,19 @@ export async function servePrintCase(c:Case){
   return {verify,close:()=>new Promise<void>((resolve,reject)=>server.close(err=>err?reject(err):resolve()))}
 }
 
-const request:Read=async(step,input)=>{
+async function ask(message:{step:Step;input:Receipt}|{step:'studio';input:StudioLookup}){
   const path=fixturePath()
   const stat=lstatSync(path)
   check(stat.isSocket()&&(stat.mode&0o077)===0,'private socket')
   const socket=createConnection(path)
   try{
-    socket.end(JSON.stringify({step,input}))
+    socket.end(JSON.stringify(message))
     const result:Reply=await receive(socket,256*1024)
     check(result,'prepared originals')
     return result
   }finally{socket.destroy()}
 }
+const request:Read=(step,input)=>ask({step,input})
 
 function resolveOriginals(read:Read,input:Receipt,opening:Opening){
   const {catalog,design,mode,previousProofId}=opening
@@ -405,3 +423,29 @@ function resolveFrom(read:Read):ResolvePrintUpload{
   }
 }
 export const resolvePrintUpload=resolveFrom(request)
+
+// The socket sees only the IDs selected on the server. Actual storage and
+// the registered file reads stay with #9 in the isolated exercise process.
+export const resolvePrintStudio:ResolvePrintStudio=async(db,key)=>{
+  const {dealId,orderId,proofId,buyer:{actorId,clientId}}=key
+  const input:StudioLookup={dealId,orderId,proofId,buyer:{role:'client',actorId,clientId}}
+  if(typeof window!=='undefined'||!same(input,key)||
+     ![dealId,orderId,proofId,actorId,clientId].every(id=>typeof id==='string'&&artworkId.test(id)))return null
+  const {data,error}=await db.auth.getUser()
+  if(error||!data.user||data.user.id!==actorId)return null
+  const result=await ask({step:'studio',input})
+  if(!('studio' in result))return null
+  const {opening,grant}=result.studio
+  const {receipt,sku,specRevision}=grant
+  if(!same(grant.buyer,key.buyer)||receipt.version!=='V2'||receipt.fileId!==key.proofId||
+     receipt.orderId!==key.orderId||receipt.dealId!==key.dealId||receipt.actorId!==key.buyer.actorId||
+     receipt.specRevision!==specRevision||!grant.previousProofId||grant.previousProofId!==opening.previousProofId||
+     opening.mode!=='receipt')return null
+  const retained=resolveOriginals(request,receipt,opening)
+  if(!retained||retained.companyId!==key.buyer.clientId)return null
+  const {variantId}=receipt,product={sku,specRevision}
+  const selected={dealId,orderId,proofId,variantId,specRevision}
+  return {product,variantId,source:{originals:retained.originals,async forProof(buyer,item,proof){
+    return same(buyer,key.buyer)&&same(item,product)&&same(proof,selected)?[grant]:null
+  }}}
+}
