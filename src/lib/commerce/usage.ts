@@ -181,11 +181,29 @@ function validStatement(row:UsageStatement,permission:UsageContext['permission']
     Number.isSafeInteger(quantity*(period==='day'?30:1)*12)
 }
 
-function activePermission(owner:Pick<ClientScope,'actorId'|'clientId'>,offer:Master,
+export function activeUsagePermission(owner:Pick<ClientScope,'actorId'|'clientId'>,offer:Master,
   p:UsageContext['permission'],now:number,basis:'approved'|'synthetic'){
   return p.active===true&&p.actorId===owner.actorId&&p.clientId===owner.clientId&&
     requestNumber(p.consentId)&&validQuantity(p.consentRevision)&&matchesUsageMaster(offer,p,basis)&&
     validTime(p.fromMs)&&validTime(p.untilMs)&&now>=p.fromMs&&now<p.untilMs
+}
+
+// Validate the issuer's own empty revision or withdrawal as well as a
+// populated declaration. A missing record is not an empty revision.
+export function inspectUsageDeclaration(ctx:Omit<UsageContext,'offer'>&{offer:Master},prior:Declaration):Projection{
+  if(typeof window!=='undefined'||!ctx||prior?.available!==true)throw Error(stale)
+  const {scope,offer,permission:p,nowMs}=ctx
+  if(!sameBuyer(scope,prior.scope)||!requestNumber(scope.actorId)||!requestNumber(scope.clientId)||
+    !validTime(nowMs)||!activeUsagePermission(scope,offer,p,nowMs,'approved')||
+    stableStamp([prior.master.product,prior.master.packing])!==stableStamp([offer.product,offer.packing]))
+    throw Error(stale)
+  const {evidenceId,consentId,consentRevision}=p
+  const last=prior.expected
+  if(!isRecord(last,[...versions])||!Number.isSafeInteger(last.revision)||last.revision<0||
+    last.evidenceId!==evidenceId||last.consentId!==consentId||last.consentRevision!==consentRevision||
+    (prior.current!==null&&(!prior.current||!validStatement(prior.current,p,nowMs)||
+      prior.current.revision!==last.revision)))throw Error(stale)
+  return structuredClone({expected:last,current:prior.current,available:true})
 }
 
 /**
@@ -199,19 +217,9 @@ function activePermission(owner:Pick<ClientScope,'actorId'|'clientId'>,offer:Mas
  */
 export function changeUsageDeclaration(ctx:Omit<UsageContext,'offer'>&{offer:Master},
   prior:Declaration,expected:Version,command:UsageCommand):Projection{
-  if(typeof window!=='undefined'||!ctx||!prior)throw Error(stale)
-  const {scope,offer,permission:p,nowMs}=ctx
-  if(!sameBuyer(scope,prior.scope)||!requestNumber(scope.actorId)||!requestNumber(scope.clientId)||
-    !validTime(nowMs)||!activePermission(scope,offer,p,nowMs,'approved')||
-    stableStamp([prior.master.product,prior.master.packing])!==stableStamp([offer.product,offer.packing]))
-    throw Error(stale)
-  const {clientId,sku,specRevision,packingRevision,unit,evidenceId,consentId,consentRevision}=p
-  const last=prior.expected
-  if(!isRecord(last,[...versions])||!Number.isSafeInteger(last.revision)||last.revision<0||
-    last.evidenceId!==evidenceId||last.consentId!==consentId||last.consentRevision!==consentRevision||
-    (prior.current!==null&&(!prior.current||!validStatement(prior.current,p,nowMs)||
-      prior.current.revision!==last.revision)))throw Error(stale)
-  return revise({clientId,sku,specRevision,packingRevision,unit},new Date(nowMs).toISOString(),prior,expected,command)
+  const checked=inspectUsageDeclaration(ctx,prior)
+  const {clientId,sku,specRevision,packingRevision,unit}=ctx.permission
+  return revise({clientId,sku,specRevision,packingRevision,unit},new Date(ctx.nowMs).toISOString(),checked,expected,command)
 }
 
 // The authenticated replenishment reader supplies the buyer and its own stock
@@ -244,7 +252,7 @@ export async function readUsageStatement(owner:ClientScope,offer:Master,source:U
     for(let pass=0;pass<2;pass++){
       const p=retain(await source.permission(key))
       const now=source.nowMs()
-      if(!p||!validTime(now)||now<time||!activePermission(key,offer,p,now,basis)||
+      if(!p||!validTime(now)||now<time||!activeUsagePermission(key,offer,p,now,basis)||
          !checks.every(active=>active()))return null
       const row=retain(await source.declaration(key))
       time=source.nowMs()
