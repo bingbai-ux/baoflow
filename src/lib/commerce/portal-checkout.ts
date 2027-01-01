@@ -31,9 +31,9 @@ export interface PortalCheckoutSources extends SupplyReader {
 const same=(a:unknown,b:unknown)=>stableStamp([a])===stableStamp([b])
 const text=(v:unknown):v is string=>typeof v==='string' && !!v.trim() && v.trim()===v
 
-function portalReader(source:PortalCheckoutSources):CustomerCheckoutReader {
+export function portalReader(source:PortalCheckoutSources,now:()=>number=Date.now):CustomerCheckoutReader {
   return {
-    now:()=>Date.now(),
+    now,
     async current(owner,dealId,deal){
       if(typeof window!=='undefined' || !deal || deal.id!==dealId)return null
       const record=structuredClone(await source.purchase(owner,dealId))
@@ -47,7 +47,7 @@ function portalReader(source:PortalCheckoutSources):CustomerCheckoutReader {
 
       // Reuse an offer only within this particular read of one assigned case.
       // A design or destination change does not authorise a different tier.
-      const nowMs=Date.now()
+      const nowMs=now()
       const books=new Map<string,Shop['offer']>()
       const choices:Shop[]=[]
       for(const line of review.lines as readonly Line[]){
