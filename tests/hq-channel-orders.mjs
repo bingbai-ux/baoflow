@@ -7,7 +7,8 @@ import {PGlite} from '@electric-sql/pglite'
 import {prepareGrowthCrm} from './fixtures/growth-crm.ts'
 import {referralCase} from './fixtures/growth-crm-referral.ts'
 import {confirmedReorderExample} from './fixtures/commerce-confirmed-reorders.ts'
-import {createConfirmedReorderReader} from '../src/lib/commerce/confirmed-reorders.ts'
+import {bindBuyerSession,buyerSessionSql} from '../src/lib/commerce/buyer-session.ts'
+import {portalBuyerSql,portalOrderSql} from '../src/lib/commerce/portal-originals.ts'
 import {sales} from './fixtures/standard-cup.ts'
 import {director,id,referralRecord,reviewer} from './fixtures/growth.ts'
 import {publishedExample} from './hq-cost-review.mjs'
@@ -130,8 +131,64 @@ async function documents(db,example){
   await db.exec('set role authenticated')
 }
 
+// Independent in-memory buyer store. Execute the same three fixed reads
+// used by a buyer connection. The copied sales ledger is never used as
+// evidence of the buyer identity, self-service choice or consent.
+async function buyerReader(db,f){
+  const {actorId,clientId}=f.buyer
+  await db.exec(`
+    create schema auth;
+    create table profiles(id uuid,client_id uuid,role text);
+    create function auth.uid() returns uuid language sql stable as $$select id from profiles$$;
+    create function public.my_client_id() returns uuid language sql stable as $$select client_id from profiles where id=auth.uid()$$;
+    create table deals(id uuid,client_id uuid,simple_status text,archived_at timestamptz);
+    create table order_agreements(id uuid,deal_id uuid,seq integer,status text,expires_at timestamptz,snapshot jsonb);
+    create table price_offers(id uuid,deal_id uuid,status text,round integer,choices jsonb,expires_at timestamptz,snapshot jsonb);
+    create table client_document_packets(id uuid,deal_id uuid,client_id uuid,document_type text,status text,snapshot jsonb);
+    create table client_document_responses(packet_id uuid,created_by uuid,decision text);
+    create table deal_quotes(id uuid,deal_id uuid,status text,variant_id uuid,factory_id uuid,spec_revision uuid,
+      price_revision uuid,quantity integer,quantity_unit text,selling_price_jpy numeric,total_billing_jpy integer,
+      total_billing_tax_jpy integer,factory_response jsonb);
+    create table deal_product_variants(id uuid,product_id uuid,spec_revision uuid,quantity_unit text,specification jsonb);
+    create table deal_products(id uuid,deal_id uuid);
+    create table factory_purchase_orders(id uuid,deal_id uuid,status text,factory_id uuid,quantity integer,
+      source_quote_id uuid,snapshot jsonb);
+    create function public.phase1_proofs(uuid,uuid) returns jsonb language sql as $$select null::jsonb$$;
+  `)
+  await db.query('insert into profiles values($1,$2,$3)',[actorId,clientId,'client'])
+  for(const [index,record] of [f.origin,f.next].entries()){
+    const {deal,agreement,variant}=record
+    const packet=id(751+index)
+    for(const [table,row] of [['deals',deal],['order_agreements',agreement],['price_offers',record.offer],
+      ['deal_products',{id:variant.product_id,deal_id:deal.id}],['deal_product_variants',variant],
+      ['deal_quotes',record.quote],['factory_purchase_orders',record.purchase]]){
+      await db.query('insert into '+table+' select * from jsonb_populate_record(null::'+table+',$1::jsonb)',[JSON.stringify(row)])
+    }
+    await db.query("insert into client_document_packets values($1,$2,$3,'quotation','active',$4)",
+      [packet,deal.id,clientId,JSON.stringify({agreement_id:agreement.id,revision:agreement.snapshot.revision})])
+    await db.query("insert into client_document_responses values($1,$2,'approved')",[packet,actorId])
+  }
+  const lifetime=new AbortController(),allowed=new Set([buyerSessionSql,portalBuyerSql,portalOrderSql])
+  let orders=0
+  const login={auth:{getUser:async()=>({data:{user:{id:actorId}},error:null})}}
+  const session=bindBuyerSession(login,{
+    invalidated:lifetime.signal,now:Date.now,
+    async begin(){await db.exec('begin isolation level read committed')},
+    async commit(){await db.exec('commit')},
+    async rollback(){await db.exec('rollback')},
+    discard(){lifetime.abort()},
+    async query(sql,values){
+      assert.ok(allowed.has(sql))
+      const result=await db.query(sql,values)
+      if(sql===portalOrderSql)orders++
+      return result
+    },
+  })
+  return {session,orders:()=>orders}
+}
+
 test('紹介で初回を支援、本人が再注文、一部返品と別商品の相談。担当の履歴から再集計',async()=>{
-  const db=new PGlite()
+  const db=new PGlite(),buyerStore=new PGlite()
   try{
     const crm=await prepareGrowthCrm(db)
     const referral=await referralCase(crm,'referral')
@@ -186,12 +243,16 @@ test('紹介で初回を支援、本人が再注文、一部返品と別商品�
       subject:structuredClone({viewer,owner:sales,...project}),stop:new AbortController(),
     }))
     let amendment=false,correction=0,cancelled=false
-    const confirmedReorder=createConfirmedReorderReader(async query=>{
+    const buyer=await buyerReader(buyerStore,f)
+    const consent=new AbortController()
+    const confirmedReorder=buyer.session.confirmedReorder(async query=>{
       const grant=grants.find(g=>g.subject.viewer.actorId===query.viewer.actorId)
       if(!grant)return null
       audits.push(query.viewer.role)
       if(amendment){amendment=false;correction++}
-      return {subject:grant.subject,invalidated:grant.stop.signal,buyer:f.buyer,repeat:f.second,source:f.source}
+      const {selfOrder,agreedLine}=f.source
+      return {subject:grant.subject,invalidated:grant.stop.signal,consent:consent.signal,
+        buyer:f.buyer,repeat:f.second,source:{selfOrder,agreedLine}}
     })
     const reader={
       confirmedReorder,
@@ -225,6 +286,7 @@ test('紹介で初回を支援、本人が再注文、一部返品と別商品�
     f.control.assigned=true
     const before=await desk(repeat)
     assert.ok(audits.length>=2&&audits.every(role=>role==='sales'))
+    assert.ok(buyer.orders()>=4,'both signed orders and their rechecks used the buyer connection')
     assert.deepEqual([before.status,before.acquired,before.bookedJpy,before.selfJpy],
       ['observed','referral',5066,2533])
     returned=100
@@ -255,6 +317,8 @@ test('紹介で初回を支援、本人が再注文、一部返品と別商品�
     const withheld=await desk(repeat)
     assert.deepEqual([withheld.bookedJpy,withheld.selfJpy,withheld.orders[1].channel,withheld.canPay],
       [4966,null,'unknown',false])
+    consent.abort()
+    const reads=buyer.orders()
     // Only the separate sales correction withdraws the sale. The original
     // agreement and the independent first order are still readable.
     cancelled=true
@@ -262,8 +326,9 @@ test('紹介で初回を支援、本人が再注文、一部返品と別商品�
     const reversed=await desk(repeat)
     assert.deepEqual([reversed.recognized,reversed.bookedJpy,reversed.orders[1].state,
       reversed.orders[1].bookedJpy,reversed.canPay],[1,2533,'cancelled',null,false])
+    assert.equal(buyer.orders(),reads,'a revoked consent never opens buyer orders again')
     await referral.stop()
     assert.equal((await desk(repeat)).status,'hold')
     assert.equal(treasury,0,'no payment read without the independent referral decision')
-  }finally{await db.close()}
+  }finally{await Promise.all([db.close(),buyerStore.close()])}
 })
