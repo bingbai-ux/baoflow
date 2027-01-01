@@ -3,13 +3,14 @@ import test, { type TestContext } from 'node:test'
 import { PGlite } from '@electric-sql/pglite'
 import { createClient } from '@supabase/supabase-js'
 import { emptyBasket, finishHeldReview, heldReview, portalCart, readBasket, repeatSelection, saveBasket } from '../src/lib/commerce/cart-store'
-import { confirmCheckout, putLine, reviewCart, selectLine } from '../src/lib/commerce/checkout'
+import { confirmCheckout, putLine, reviewCart, selectionKey, selectLine } from '../src/lib/commerce/checkout'
 import { bindIssuedCustomerReorder, readCustomerReorderReceipt,
   type CustomerReorderAdapter, type CustomerReorderTransact } from '../src/lib/commerce/customer-reorder'
 import { beginDelivery, readCustomerDocumentHistory, readCustomerDocumentTotals, readDeliveredSource } from '../src/lib/commerce/delivered-source'
 import { reviewFingerprint, type CheckedDraft } from '../src/lib/commerce/draft'
 import type { HistoryTransaction, IssuedReceipt } from '../src/lib/commerce/history'
 import { bindPortalReorder, createPortalReorderAction } from '../src/lib/commerce/portal-reorder'
+import { createPortalIssuer, type PortalIssuerSource } from '../src/lib/commerce/portal-issuer'
 import type { ReorderPort } from '../src/lib/commerce/reorder'
 import { sampleChoices, sampleShop } from './fixtures/commerce'
 import { caseId, caseTransaction, prepareCase } from './fixtures/commerce-db'
@@ -629,6 +630,183 @@ test('C04 操作。失効時は再読後も価格なしの未送信見積案だ�
   const reads=state.privateReads
   assert.deepEqual(await action(deal,actor,quote),{state:'held'})
   assert.deepEqual([state.privateReads,state.saves,state.issued,rows.length],[reads,0,0,0])
+})
+
+// A single in-memory SQL boundary, not a second issuer. Each request opens
+// a fresh adapter. The actual private #9 function is tested in its own lane.
+async function portalIssuer(){
+  const d=await actionCase()
+  const {basis,signed,records,shop,x,target,session,state}=d
+  const {stamp}=await beginDelivery(local(structuredClone(x)).db,deal)
+  const grant=new AbortController()
+  type Row={draft:CheckedDraft & {historyReview:string};issued:IssuedReceipt}
+  const control={edition:'a'.repeat(64),inspectionEdition:'a'.repeat(64),stamp,actor,
+    assignment:{actorId:actor,clientId:company,sourceId:deal,dealId:target},saves:0,commits:0,lost:false,unavailable:false,
+    afterSave:()=>{},afterCancel:()=>{},duplicate:false,current:null as Row|null}
+  type Sql=Parameters<PortalIssuerSource['target']>[0]
+  const connections=new Set<Sql>()
+  const source:PortalIssuerSource={
+    async ownerDb(scope,run){
+      assert.deepEqual(scope,buyer)
+      let staged=structuredClone(control.current),write=false
+      const sql:Sql={async query<T>(command:string,params?:unknown[]){
+        assert.equal(command,'select bao_spec.purchase_confirmation($1,$2,$3,$4,$5,$6) as confirmation')
+        assert.ok(connections.has(sql) && params)
+        const [origin,id,action,version,draft,issued]=params
+        assert.deepEqual([origin,id],[deal,target])
+        if(control.unavailable || version!==null && version!==control.edition)throw Error('synthetic hold')
+        if(action==='save'){
+          assert.equal(version,control.edition)
+          assert.ok(!staged && draft && issued)
+          staged=structuredClone({draft,issued}) as Row
+          write=true
+          control.saves++
+          control.afterSave()
+        }else if(action==='cancel'){
+          assert.ok(staged)
+          assert.deepEqual([draft,issued,version],[null,staged.issued,control.edition])
+          staged.issued={...staged.issued,status:'cancelled'}
+          write=true
+          control.afterCancel()
+        }else assert.deepEqual([action,draft,issued],['read',null,null])
+        const confirmation={actorId:control.actor,clientId:company,sourceId:deal,dealId:target,orderId:order,
+          agreementId:records.agreement.id,edition:control.edition,draft:staged?.draft??null,issued:staged?.issued??null}
+        const row=structuredClone({confirmation}) as T
+        return {rows:control.duplicate?[row,row]:[row]}
+      }}
+      connections.add(sql)
+      try{
+        const result=await run(sql)
+        if(write){
+          control.current=staged
+          control.commits++
+          if(control.lost)throw Error('synthetic lost response')
+        }
+        return result
+      }finally{connections.delete(sql)}
+    },
+    async target(sql,owner,origin){
+      assert.ok(connections.has(sql))
+      assert.deepEqual([owner,origin],[buyer,deal])
+      return target
+    },
+    async evidence(sql,owner,key){
+      assert.ok(connections.has(sql))
+      assert.deepEqual([owner,key],[buyer,{sourceId:deal,dealId:target,orderId:order,
+        agreementId:records.agreement.id,edition:control.edition}])
+      return {records,basis,signed,shop:{...shop,plans:[]},assignment:control.assignment,stamp:control.stamp,
+        inspectionEdition:control.inspectionEdition,invalidated:grant.signal}
+    },
+    now:()=>state.now,
+  }
+  const open=async()=>bindPortalReorder(await session(),deal,actor,createPortalIssuer(source))
+  const send=(command:Parameters<typeof d.action>[2])=>createPortalReorderAction(session,
+    createPortalIssuer(source))(deal,actor,command,company)
+  const first=await send({action:'inspect'})
+  assert.equal(first.state,'ready')
+  const ready=await send({action:'prepare',quantity:100,version:first.version})
+  assert.equal(ready.state,'ready')
+  assert.deepEqual([ready.totalJpy,ready.quantity,ready.item.cartons],[2787,100,5])
+  const accept={action:'accept',quantity:100,version:ready.version} as const
+  return {...d,control,grant,open,send,accept,source}
+}
+
+test('C04 SQL受付 | 応答喪失後に新しい本人接続で1件だけ照会。元注文と通常カートは不変、元の発行元で取消',async t=>{
+  const {control,send,accept,open,shop,records,x}=await portalIssuer()
+  const current=structuredClone([records,x])
+  const cart=memoryCart(t),other=selectLine(sampleChoices[1],100,null)
+  assert.equal(other.state,'line')
+  await saveBasket(sampleShop,{...emptyBasket,revision:1,lines:[other]})
+  const before=await readBasket(sampleShop,sampleChoices)
+  control.lost=true
+  assert.deepEqual(await send(accept),{state:'lookup'})
+  assert.equal(control.commits,1)
+  const requestId=control.current!.issued.requestId
+  const lookup={action:'receipt'} as const
+  control.unavailable=true
+  assert.deepEqual(await send(lookup),{state:'lookup'})
+  control.unavailable=control.lost=false
+  assert.deepEqual(await send(lookup),{state:'review',requestId})
+  assert.deepEqual(await send({action:'inspect'}),{state:'review',requestId})
+  assert.deepEqual(await send(accept),{state:'held'})
+  assert.deepEqual(await (await open()).cancel(id(983)),{state:'held'})
+  const draft=structuredClone(control.current!.draft)
+  assert.deepEqual(await (await open()).cancel(requestId),{state:'cancelled',requestId})
+  assert.deepEqual(await send(lookup),{state:'lookup'})
+  assert.deepEqual(await send({action:'inspect'}),{state:'held'})
+  assert.deepEqual([control.saves,control.commits,control.current!.draft],[1,2,draft])
+  assert.deepEqual(await readBasket(sampleShop,sampleChoices),before)
+  assert.deepEqual([records,x],current)
+  assert.equal((await portalCart(shop.scope)).occupied,true)
+  assert.equal(cart.writes,1)
+})
+
+test('C04 SQL受付 | 見える数量と金額が同じでも検収版、担当、権利、読取件数の相違で受付と旧控えを停止',async()=>{
+  const d=await portalIssuer()
+  const {control,send,accept,shop}=d
+  const original=control.edition
+  control.edition='b'.repeat(64)
+  assert.deepEqual(await send({action:'inspect'}),{state:'held'})
+  control.inspectionEdition=control.edition
+  assert.deepEqual(await send(accept),{state:'held'})
+  const replacement=await send({action:'inspect'})
+  assert.equal(replacement.state,'ready')
+  assert.notEqual(replacement.version,accept.version)
+  control.edition=control.inspectionEdition=original
+  control.assignment.dealId=id(993)
+  assert.deepEqual(await send(accept),{state:'held'})
+  control.assignment.dealId=d.target
+  control.actor=id(991)
+  assert.deepEqual(await send(accept),{state:'held'})
+  control.actor=actor
+  control.duplicate=true
+  assert.deepEqual(await send(accept),{state:'held'})
+  control.duplicate=false
+  control.stamp='unrelated'
+  assert.deepEqual(await send(accept),{state:'held'})
+  control.stamp=(await beginDelivery(local(d.x).db,deal)).stamp
+  Object.assign(shop.design!,{rights:'pending'})
+  assert.deepEqual(await send(accept),{state:'held'})
+  assert.equal(control.saves,0)
+  Object.assign(shop.design!,{rights:'cleared'})
+  assert.equal((await send(accept)).state,'review')
+  control.edition=control.inspectionEdition='c'.repeat(64)
+  assert.deepEqual(await send({action:'receipt'}),{state:'lookup'})
+  assert.deepEqual([control.saves,control.commits],[1,1])
+})
+
+test('C04 SQL受付 | 選択内容と明細を同時に変更しても未登録の数量や別の確認額は保存しない',async()=>{
+  const first=await portalIssuer()
+  assert.equal((await first.send(first.accept)).state,'review')
+  const {draft,issued}=structuredClone(first.control.current!)
+  const {source,send,accept,control}=await portalIssuer()
+  assert.deepEqual(await send({...accept,quantity:900}),{state:'held'})
+  const adapter=createPortalIssuer(source)
+  const lines=[{...draft.lines[0],quantity:900}]
+  for(const changed of [{...draft,lines,selectionKey:selectionKey(lines)},{...draft,fingerprint:'0'.repeat(64)}]){
+    await assert.rejects(adapter.transact(buyer,deal,tx=>tx.save(changed,issued)),/再照合/)
+  }
+  assert.deepEqual([control.saves,control.commits,control.current],[0,0,null])
+})
+
+test('C04 SQL受付 | 保存・取消の待機中に検収版や利用権を失えば取引ごと取り消す',async()=>{
+  for(const failure of ['edition','assignment','rights','cancel']){
+    const {control,send,accept,grant,open}=await portalIssuer()
+    if(failure==='cancel'){
+      assert.equal((await send(accept)).state,'review')
+      control.afterCancel=()=>grant.abort()
+      assert.deepEqual(await (await open()).cancel(control.current!.issued.requestId),{state:'held'})
+      assert.deepEqual([control.commits,control.current!.issued.status],[1,'accepted'])
+    }else{
+      control.afterSave=()=>{
+        if(failure==='edition')control.edition='d'.repeat(64)
+        else if(failure==='assignment')control.assignment.dealId=id(994)
+        else grant.abort()
+      }
+      assert.notEqual((await send(accept)).state,'review')
+      assert.deepEqual([control.saves,control.commits,control.current],[1,0,null])
+    }
+  }
 })
 
 async function prepare(port:ReorderPort){

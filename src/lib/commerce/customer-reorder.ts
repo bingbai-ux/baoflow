@@ -43,7 +43,10 @@ export type CustomerReorderTransact=<T>(owner:ClientScope,sourceId:string,
 // Derive the stamp independently using the locked delivery, never from input.
 export type CustomerReorderTransaction=Omit<CustomerTransaction,'source'|'readIssued'> & {
   readonly source:'record'
-  lockDelivery():Promise<(Pick<Delivery,'owner'|'stamp'|'orderId'> & {sourceId:string})|null>
+  // Only the private #9 issuer sees the individual inspection identities.
+  // Preserve the earlier standalone exercise format when none was supplied.
+  readonly inspectionEdition?:string
+  lockDelivery():Promise<(Pick<Delivery,'owner'|'stamp'|'orderId'> & {sourceId:string;inspectionEdition?:string})|null>
   // Count by original case, including cancellations. Changing the draft's
   // target must never make a second issuance look like the first one.
   readIssued(scope:ClientScope,sourceId:string):ReturnType<CustomerTransaction['readIssued']>
@@ -88,10 +91,13 @@ function match(tx:Transaction,visible:Delivery,sourceId:string,official:boolean)
   const {readIssued,save}=tx
   const record=tx.source==='record'?tx:null
   const cancel=record?.cancelIssued,lock=record?.lockDelivery
+  const inspection=record?.inspectionEdition
+  requireMatch(!record || !('inspectionEdition' in record) ||
+    typeof inspection==='string' && /^[a-f0-9]{64}$/.test(inspection))
   const paired=()=>tx.source===source && tx.issueWithDraft===true && tx.isolatedDraftRecovery===undefined &&
     typeof readIssued==='function' && tx.readIssued===readIssued && typeof save==='function' && tx.save===save &&
     (!record || (typeof cancel==='function' && record.cancelIssued===cancel &&
-      typeof lock==='function' && record.lockDelivery===lock))
+      typeof lock==='function' && record.lockDelivery===lock && record.inspectionEdition===inspection))
   requireMatch(source===(official?'record':'synthetic') && records && paired())
   const read:CustomerTransaction['readIssued']=tx.source==='record'
     ?(scope,origin)=>tx.readIssued(scope,origin):tx.readIssued.bind(tx)
@@ -110,7 +116,7 @@ function match(tx:Transaction,visible:Delivery,sourceId:string,official:boolean)
     invoice.tax_jpy===line.tax && invoice.payment_conditions.mode===terms.mode &&
     invoice.payment_conditions.balance_due===terms.balance)
   const {offeredUntil,agreementUntil}=signed
-  const deliveryEdition=stableStamp([visible.edition,offeredUntil,agreementUntil])
+  const deliveryEdition=stableStamp([visible.edition,offeredUntil,agreementUntil,...(inspection?[inspection]:[])])
   const txHistory:HistoryTransaction={
     ...tx,isolatedDraftRecovery:undefined,issueWithDraft:tx.issueWithDraft,deliveryEdition,workspace:async()=>visible.workspace,
     recordDelivery:record && cancel?{owner,sourceId,cancelIssued:async expected=>{
@@ -156,7 +162,7 @@ function match(tx:Transaction,visible:Delivery,sourceId:string,official:boolean)
     if(!record)return
     const current=await record.lockDelivery()
     requireMatch(current && sameBuyer(current.owner,owner) && current.sourceId===sourceId &&
-      current.orderId===orderId && current.stamp===visible.stamp && paired())
+      current.orderId===orderId && current.stamp===visible.stamp && current.inspectionEdition===inspection && paired())
   }
   return {txHistory,paired,confirmLocked,offeredUntil:Date.parse(offeredUntil),agreementUntil:Date.parse(agreementUntil),
     originals:stableStamp([signed,variant.specification,carton])}
