@@ -184,7 +184,7 @@ try{
     const reorder=mode==='--reorder-candidate'||business
     const checks=mode==='--assigned-candidate'?[
       ['worker-login','tests/growth-postgres.integration.mjs','e74d58a1d8619a624dc652ce1416f2a0039126aa','0f4539b15c6460ce0567efa3621afcb06b8cb713'],
-      ['worker-binding','tests/fixtures/growth-creative-pg.ts','023f3c6394a0a2a40f9327a1b6f60db2e5582fb8','2730e3f342cc4a4a3252cfe16dd463c1cb7adc93'],
+      ['worker-binding','tests/fixtures/growth-creative-pg.ts','d65b4732ac0d34a866b63f1371390b77534fb8bc','e58bd9dbb8e9cec2906c2132724f6c3aa4d5f52a'],
     ]:actions||talk||reorder||mode==='--journey-candidate'?[]:mode==='--intake-candidate'?[
       ['intake','tests/e2e/process-stage6.spec.ts','d1df640f261188598ccce9637a6a79d18236e899'],
     ]:[
@@ -220,7 +220,7 @@ try{
       checks.push(['creative-entry','src/app/(main)/deals/[id]/page.tsx',
         '239211d86c88036ef43351a4efc5034706a2d895','8788aff789fd7300415cb7e946ffa8b405d452d6'])
       checks.push(['creative-material','tests/fixtures/growth-creative-pg.ts',
-        '023f3c6394a0a2a40f9327a1b6f60db2e5582fb8','34100959e4982e697ccc2cb97d4e4def1f34ee26'])
+        'd65b4732ac0d34a866b63f1371390b77534fb8bc','05048cc8b0e4ef8f536d34583e2dd1a411832b1b'])
       checks.push(['creative-auth','tests/growth-postgres.integration.mjs',
         'e74d58a1d8619a624dc652ce1416f2a0039126aa','8c91367a16f7e1573c18d3246ff030be364b3093'])
       const verifier=git(['show',tree+':tests/hq-creative-screen.mjs'])

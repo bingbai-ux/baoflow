@@ -13,13 +13,15 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
 +  let appointment:ReturnType<typeof reviewAppointment>|undefined
    let quota:Awaited<ReturnType<typeof prepareCreativeQuota>>|undefined
    const initial={assignment,event,writerLogin}
-@@ -173,5 +175,5 @@
+@@ -173,6 +175,6 @@
      const worker=connectCreativeService(session,host,dealId,identify,roster)
      if(!revise||edition===initial||expected.actorId!==reviewer.actorId)return worker
 -    const issuer=host.quota?{dealId,invalidated,service:{...host,quota:host.quota}}:null
 +    const issuer=host.quota&&appointment?appointment.bind({dealId,invalidated,service:{...host,quota:host.quota}}):null
      const source=createIssuedReviewSource(async(login,selected)=>
-       login.actor===reviewer.actorId&&selected===dealId?{session,read:()=>issuer}:null,identify)
+-      login.actor===reviewer.actorId&&selected===dealId?{session,read:()=>issuer}:null,identify)
++      login.actor===reviewer.actorId&&selected===dealId?{session,read:()=>issuer}:null,identify,{requireAppointment:true})
+     const route=caseRecheck(dealId,reviewer.actorId,source,identify)
 @@ -245,4 +247,7 @@
        assert.deepEqual([initialExpense.amountJpy,revisedExpense.amountJpy],[63,42])
        assert.notEqual(initialExpense.evidenceId,revisedExpense.evidenceId)

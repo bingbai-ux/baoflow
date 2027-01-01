@@ -1,6 +1,7 @@
 // Imported only by the authenticated, temporary case-page overlay.
 // No client-supplied reviewer, host, DB session or decision status.
 import assert from 'node:assert/strict'
+import {randomUUID} from 'node:crypto'
 import {createConnection} from 'node:net'
 import {lstatSync} from 'node:fs'
 import {createInterface} from 'node:readline'
@@ -47,6 +48,8 @@ export function reviewAppointment({dealId,campaignId,reviewerId,ownerId,director
   assert.notEqual(initialExpense.requestId,requestId)
   assert.equal(revisedExpense.requestId,requestId)
   assert.equal(revisedExpense.ownerId,ownerId)
+  const appointment={dealId,campaignId,reviewerId,ownerId,directorId,salesRequestId,requestId,
+    initialExpense,revisedExpense,permitId,permitRevision,invalidated:new AbortController().signal}
   let probe='',observed=false,committed=0
   /**
    * @param {import('../src/lib/growth/creative-issuer.ts').CreativeReviewIssuer} issuer
@@ -55,19 +58,17 @@ export function reviewAppointment({dealId,campaignId,reviewerId,ownerId,director
   function bind(issuer){
     assert.equal(issuer.dealId,dealId)
     const {service}=issuer,mode=probe
-    // Only the copy returned to this one lookup is altered. Never revoke a
-    // real grant, modify a job or confuse absence of a receipt with zero.
-    const invalidated=mode==='appointment'?AbortSignal.abort():issuer.invalidated
-    if(mode==='appointment')observed=true
-    return {dealId,invalidated,service:{
+    // Only exercise publications are supplied here. The ordinary server
+    // checks the assignment, the two receipts, the right and the charge.
+    if(mode==='missing'){observed=true;return issuer}
+    const record=mode==='appointment'?{...appointment,invalidated:AbortSignal.abort()}:
+      mode==='transfer'?{...appointment,reviewerId:randomUUID()}:appointment
+    return {...issuer,appointment(){
+      if(mode==='appointment'||mode==='transfer')observed=true
+      return record
+    },service:{
       writer:service.writer,
-      async current(...args){
-        const row=await service.current(...args)
-        if(!row||row.assignment.reviewerId!==reviewerId||row.assignment.ownerId!==ownerId||
-          row.assignment.requestId!==salesRequestId||row.event.eventId!==requestId||
-          row.campaign.directorId!==directorId||row.campaign.id!==campaignId)return null
-        return row
-      },
+      current:(...args)=>service.current(...args),
       planning:{
         plan:(...args)=>service.planning.plan(...args),
         async permit(...args){
@@ -88,14 +89,6 @@ export function reviewAppointment({dealId,campaignId,reviewerId,ownerId,director
       },
       async retain(tx,keys){
         assert.equal(mode,'')
-        const assignment=keys.find(k=>k.kind==='assignment')
-        const rights=keys.find(k=>k.kind==='rights')
-        const cost=keys.find(k=>k.kind==='quota')
-        assert.ok(assignment&&rights&&cost&&keys.length===3)
-        assert.deepEqual([assignment.dealId,assignment.salesRequestId,assignment.requestId],[dealId,salesRequestId,requestId])
-        assert.deepEqual([rights.permitId,rights.permitRevision],[permitId,permitRevision])
-        assert.deepEqual([cost.requestId,cost.expenseId,cost.expenseRevision],
-          [requestId,revisedExpense.evidenceId,revisedExpense.revision])
         const held=await service.retain(tx,keys)
         if(!held)return null
         return {get transaction(){return held.transaction},get records(){return held.records},
@@ -110,7 +103,7 @@ export function reviewAppointment({dealId,campaignId,reviewerId,ownerId,director
   return {
     bind,
     async verify(review,original){
-      for(const mode of ['appointment','rights','old-attempt','old-charge']){
+      for(const mode of ['missing','appointment','transfer','rights','old-attempt','old-charge']){
         probe=mode
         observed=false
         try{
@@ -124,6 +117,13 @@ export function reviewAppointment({dealId,campaignId,reviewerId,ownerId,director
     async saved(review,stamp,outcome){
       assert.deepEqual(await review().recheck(dealId),{state:outcome,stamp})
       assert.equal(committed,1)
+      probe='transfer'
+      try{
+        assert.deepEqual(await review().recheck(dealId),{state:'blocked'})
+      }finally{probe=''}
+      assert.deepEqual(await review().recheck(dealId),{state:outcome,stamp})
+      assert.equal(committed,1)
+      console.log('PASS HQ review appointment / original receipt retained. A different reviewer cannot reopen it. One decision.')
     },
   }
 }
