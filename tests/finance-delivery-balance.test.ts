@@ -5,7 +5,7 @@ import { PurchaseStock } from '../src/lib/finance/purchase-stock'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { readCurrentOrderSupply, readDeliveryBalance, readOrderStock, readOrderStockByPurchase, readOrderSupplyByPurchase,
   readReplenishmentByPurchase } from '../src/lib/finance/delivery-balance'
-import { createSupplyReader, readCaseSupply, readPurchaseSupply, type PurchaseSupplyRecords,
+import { createSupplyReader, issuedPurchaseSupply, readCaseSupply, readPurchaseSupply, type PurchaseSupplyRecords,
   type SupplyRecords } from '../src/lib/finance/supply-records'
 import { carton, paperCup } from './fixtures/standard-cup'
 
@@ -462,10 +462,21 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
       const confirmations=[confirmation,{...confirmation,shipmentId:late.id,lineId:part.id}]
       const timed:PurchaseSupplyRecords={...a,receiving:async purchase=>({purchase,invalidated:shared.signal,
         record:{ordersVerified:true,confirmations}})}
+      const published={...ref,salesId:actor,orderId:uuid(4),agreementRevision:'rev',variantId:'cup',specRevision:'spec',
+        itemId:selected.id,updatedAt:selected.updatedAt,unit:'個',asOf:today,from:received}
+      let fault:'missing'|'withdrawn'|'mixed'|'duplicate'|null=null
+      const {records}=issuedPurchaseSupply(published,async(name,selector)=>{
+        assert.deepEqual(selector,{salesId:actor,dealId:ref.dealId,orderId:uuid(4),from:received})
+        const part=await timed[name]({...published})
+        if(!part || fault==='missing' && name==='warehouse')return null
+        const row={purchase:fault==='mixed' && name==='receiving'?signed:part.purchase,records:{[name]:part.record}}
+        return {rows:fault==='duplicate' && name==='receiving'?[row,row]:[row],
+          invalidated:fault==='withdrawn' && name==='permission'?AbortSignal.abort():part.invalidated}
+      })
       const readSplit=(hook?:Hook)=>{
         s.inbound_shipment_items=s.inbound_shipments.flatMap(p=>p.inbound_shipment_items.map(item=>
           ({...item,inbound_shipments:p})))
-        return inspect(s,hook,actor,id=>id===uuid(4)?timed:owners(id))
+        return inspect(s,hook,actor,id=>id===uuid(4)?records:owners(id))
       }
       const readFirst=async()=>{
         const result=await readSplit()
@@ -527,6 +538,10 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
       Object.assign(replacement,{status:'in_transit',updated_at:updatedAt,eta_date:'2027-01-08'})
       s.inbound_shipments.push(replacement)
       confirmations.push({...confirmation,shipmentId:replacement.id,lineId:last.id,updatedAt})
+      const beforeUsage=usageReads
+      for(fault of ['missing','withdrawn','mixed','duplicate'] as const)assert.deepEqual(await readSplit(),held,fault)
+      fault=null
+      assert.equal(usageReads,beforeUsage)
       const restored=await readFirst()
       assert.deepEqual([restored.inbound?.remaining,restored.inbound?.confirmed,restored.inbound?.unplanned,
         restored.inbound?.held,restored.stockoutOn,restored.quantity],[10,10,0,false,'2027-01-13',8])
@@ -542,6 +557,7 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
       s.inventory_transactions.push({...s.inventory_transactions[0],id:uuid(75),quantity_delta:6,
         occurred_on:'2027-01-06',created_at:receiptAt})
       Object.assign(s.inventory_items[0],{quantity_on_hand:26,updated_at:receiptAt})
+      published.updatedAt=receiptAt
       timed.warehouse=async purchase=>{
         const row=await a.warehouse(purchase)
         return row && {...row,record:{...row.record,count:{...row.record.count,quantity:26,updatedAt:receiptAt}}}

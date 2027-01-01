@@ -775,6 +775,9 @@ async function currentCase(warehouse:CashCase['warehouse']=null,revision=2){
   const trial=new AbortController(),ledger=new AbortController()
   const close:CashClose={originals,through:'2027-01-10T02:50:00Z',validUntil:'2027-01-10T04:00:00Z',
     closedThrough,invalidated:trial.signal,totals:{complete:true,currency:'JPY',
+      warehouseClose:warehouse?{scope:'case',companyId,officeId,fundingId:'DEMO-bank',
+        from:'2027-01-01',through:'2027-01-10',closedThrough,companyInvoiceJpy:407,
+        indexDigest:originals.indexDigest,postingDigest:originals.postingDigest}:null,
       bank:{debitJpy:2745,creditJpy:1950},receivables:{debitJpy:2787,creditJpy:2787},
       payables:{debitJpy:1900,creditJpy:1900},revenue:{creditJpy:2533,debitJpy:0},expenses:{debitJpy:1992,creditJpy:0}}}
   const approval=(book:typeof out.book):JournalApproval=>structuredClone({
@@ -813,25 +816,30 @@ async function currentCase(warehouse:CashCase['warehouse']=null,revision=2){
   return {open,closing,close,ledger,correction,bank,approval}
 }
 
-test('O08/K08 | 保管請求1件の月報訂正と仕訳再訂正を同じ担当者が再照会。配賦や口座への加算なし',async()=>{
+test('O08/K08 | 同じ帳簿・期間の月報訂正と仕訳再訂正を再照会。配賦・利益確定や口座への加算なし',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse('2027-01-10T03:00:00Z')})
   const {warehouse:w}=await recordExample('USD')
-  const {terms,offer,statement}=w,orderId='PO-CASH',closedThrough='2027-01-07'
-  const invoice={...w.bill,document_number:'STI-202601-001',confirmed_by:'issuer',
+  const {offer}=w,orderId='PO-CASH',closedThrough='2027-01-07',month='2026-12'
+  const terms={...w.terms,month}
+  const statement={...w.statement,month,movements:w.statement.movements.map(row=>({...row,
+    occurred_on:month+row.occurred_on.slice(7),created_at:month+row.created_at.slice(7)}))}
+  const invoice={...w.bill,document_number:'STI-202701-001',confirmed_by:'issuer',created_at:'2027-01-05T00:00:00Z',
+    input:{...w.bill.input,month,issue_date:'2027-01-05',due_date:'2027-01-31'},
     issuer:{...w.bill.issuer,registration_number:'DEMO-registration'}}
-  const old=w.book
+  const old=booked({...w.book.source,postedOn:invoice.input.issue_date})
   const correct=(previous:typeof old,postedOn:string)=>booked({...old.source,action:'correct',
     revision:previous.source.revision+1,replaces:previous.entries.at(-1)!.externalId,postedOn},previous.entries)
   const atClose=(book:typeof old)=>({...book,mapping:{...book.mapping,closedThrough}})
   const mid=atClose(correct(old,'2027-01-08')),latest=atClose(correct(mid,'2027-01-09'))
-  const first=await currentCase({...w,book:atClose(old),bill:invoice})
-  const second=await currentCase({...w,reportRevision:2,book:latest,bill:invoice},3)
+  const first=await currentCase({...w,terms,statement,book:atClose(old),bill:invoice})
+  const second=await currentCase({...w,terms,statement,reportRevision:2,book:latest,bill:invoice},3)
   const key={clientId,dealId,agreementId,seq,companyId,orderId,asOf:'2027-01-10',month:statement.month,
     actorId:officer.actorId,agreementRevision:'D1',variantId:'cup',specRevision:statement.specRevision,
     supplierId:'DEMO-paper',quoteId:'q1',priceRevision:'price',units:100,unit:'個',billingId:'billing',
     invoiceId:'warehouse',invoiceVersion:1,number:invoice.document_number,issuedAt:invoice.created_at,requestId:'issue',
     confirmedBy:invoice.confirmed_by,issuer:invoice.issuer.name,registration:invoice.issuer.registration_number,
     reportId:statement.evidenceId,issueDate:invoice.input.issue_date,dueDate:invoice.input.due_date,totalJpy:407}
-  const original:StorageReportApproval={approvalId:'signed-1',approvedOn:'2026-01-04',action:'approve',replaces:null,
+  const original:StorageReportApproval={approvalId:'signed-1',approvedOn:'2027-01-04',action:'approve',replaces:null,
     status:'approved',coverage:'whole',monthly:{scope:'company',complete:true,reportRevision:1,statement,
       receipts:[{shipmentId:'in',lineId:'goods',movementId:'arrival'}]}}
   const amended:StorageReportApproval={...original,approvalId:'signed-2',action:'correct',
@@ -854,16 +862,28 @@ test('O08/K08 | 保管請求1件の月報訂正と仕訳再訂正を同じ担当
     rows.price_offers[0].items[0].options[0].spec_revision=statement.specRevision
   const read=(fresh:Partial<CashFreshness>)=>first.open(fresh,caseConnection(rows).db)
   const before=current(false),after=current(true)
+  const trial=first.close.totals.warehouseClose!
+  const published=(close:CashClose,warehouseClose:typeof trial|null)=>async()=>
+    ({...close,totals:{...close.totals,warehouseClose}})
+  for(const mismatch of [null,{...trial,officeId:'other'},{...trial,from:'2027-01-06'},{...trial,companyInvoiceJpy:408}]){
+    const held=await read({storage:before.storage,current:published(first.close,mismatch)})
+    assert.equal(held.statement,null)
+    assert.equal(held.receipts.state,'read')
+    assert.deepEqual(held.funding,unknown)
+  }
   const initial=await read({storage:before.storage})
   assert.deepEqual(initial.statement?.storage,{scope:'company',month:statement.month,invoiceVersion:1,reportRevision:1,
     journalRevision:1,matchedInvoiceJpy:407,orderShareJpy:null})
   Object.assign(first.bank,second.bank)
   const changes={current:async()=>second.close,storage:after.storage}
   assert.equal((await read({...changes,storage:before.storage})).statement,null)
+  assert.equal((await read({...changes,current:published(second.close,trial)})).statement,null)
   const updated=await read(changes)
   assert.deepEqual(updated.statement?.storage,{...initial.statement.storage,reportRevision:2,journalRevision:3})
-  assert.equal(updated.statement.profitJpy,541)
+  assert.deepEqual([initial.statement.profitJpy,updated.statement.profitJpy],[null,null])
+  assert.deepEqual(updated.review?.bank,{creditedJpy:2745,debitedJpy:1950,matchedJournals:3,corrections:1})
   assert.deepEqual(updated.review?.bank,initial.review?.bank)
+  assert.equal(updated.funding.position?.differenceJpy,795)
   assert.doesNotMatch(JSON.stringify(updated),/DEMO-registration|externalId|approvalId|evidenceId|companyId/)
   let reads=0
   const revoked=await read({...changes,current:async()=>{if(++reads===2)after.controller.abort();return second.close}})

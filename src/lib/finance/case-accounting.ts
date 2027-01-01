@@ -156,7 +156,8 @@ async function supplier(db:SupabaseClient,target:{id:string;order:string},asOf:s
 // orders or approval IDs, decides which original to request from each owner.
 export type SupplierRecords=Readonly<{settlement:PurchaseSettlementReader;closing:ClosingRecords|null}>
 type Suppliers=((orderId:string)=>SupplierRecords|null)|null
-async function supplierCase(db:SupabaseClient,dealId:string,asOf:string,records:Suppliers){
+type InvoiceCheck=Readonly<{invoice:CollectionEvidence['key'];watch(signal:AbortSignal):void}>
+async function supplierCase(db:SupabaseClient,dealId:string,asOf:string,records:Suppliers,checkInvoice?:InvoiceCheck){
   const unavailable={state:'held',orders:null,activeCount:null,next:reason,...restricted} as const
   try{
     const sources=new Map<string,SupplierCheck>()
@@ -167,7 +168,7 @@ async function supplierCase(db:SupabaseClient,dealId:string,asOf:string,records:
         approvals:owner.closing?createJournalApprovals(owner.closing):async()=>null})
       sources.set(orderId,source)
       return source.settlement
-    })
+    },checkInvoice?.invoice)
     // Individually plausible, equal-amount payments can claim the same
     // invoice, bank statement or correction. Never choose the first winner.
     const used=new Set<string>()
@@ -211,6 +212,16 @@ async function supplierCase(db:SupabaseClient,dealId:string,asOf:string,records:
       }
       return {orderId,purchase:result.purchase,invoice,...view}
     })
+    if(checkInvoice){
+      // Retain the settlement and journal guards until the customer's
+      // invoice and the assigned login have finished their final recheck.
+      const guards=[basis().invalidated]
+      for(const {orderId,journals} of orders){
+        const approval=sources.get(orderId)?.captured.approval
+        if(journals&&approval)guards.push(approval.invalidated)
+      }
+      checkInvoice.watch(AbortSignal.any(guards))
+    }
     const complete=orders.every(row=>row.state==='read')
     const activeCount=complete?orders.flatMap(row=>row.journals).filter(j=>j?.state==='active').length:null
     const view={state:complete?'read':'held',orders,activeCount,
@@ -240,8 +251,9 @@ async function supplierCase(db:SupabaseClient,dealId:string,asOf:string,records:
   }catch{return {view:unavailable,links:null}}
 }
 
-export async function readSupplierAccounting(db:SupabaseClient,dealId:string,asOf:string,records:Suppliers){
-  return (await supplierCase(db,dealId,asOf,records)).view
+export async function readSupplierAccounting(db:SupabaseClient,dealId:string,asOf:string,records:Suppliers,
+  checkInvoice?:InvoiceCheck){
+  return (await supplierCase(db,dealId,asOf,records,checkInvoice)).view
 }
 
 export async function readCostLinks(db:SupabaseClient,dealId:string,asOf:string,records:Suppliers){

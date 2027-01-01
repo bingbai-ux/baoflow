@@ -3,12 +3,25 @@ import type {SupabaseClient} from '@supabase/supabase-js'
 import {todayInJapan} from '../process/stages'
 import {readCaseCollections,type CaseCollectionSource} from './case-collections'
 import {bindProviderCollections,type ProviderCollectionReader} from './provider-collections'
+import {readSupplierAccounting} from './case-accounting'
+
+type Suppliers=Parameters<typeof readSupplierAccounting>[3]
+function supplierStatus({orders}:Awaited<ReturnType<typeof readSupplierAccounting>>){
+  if(!orders?.length)return '未確認'
+  const verified=orders.filter(row=>row.journals?.length===1&&row.journals[0].state==='active')
+  const corrected=verified.filter(row=>row.journals![0].versions.some(v=>v.action==='correct')).length
+  const cancelled=orders.filter(row=>row.journals?.some(j=>j.state==='cancelled')).length
+  const pending=orders.length-verified.length-cancelled
+  return [verified.length&&verified.length+'件照合済み'+(corrected?'（訂正反映 '+corrected+'件）':''),
+    cancelled&&'仕訳取消 '+cancelled+'件',pending&&'未確認 '+pending+'件'].filter(Boolean).join('　')
+}
 
 // The customer invoice can precede the first factory order. Bind the
 // receiving-side evidence on the server only. An absent provider must
 // not turn a customer's payment report into a matching bank credit.
-export async function SettlementCheck({db,dealId,source=null,provider=null}:{
+export async function SettlementCheck({db,dealId,source=null,provider=null,supplierRecords=null}:{
   db:SupabaseClient;dealId:string;source?:CaseCollectionSource|null;provider?:ProviderCollectionReader|null
+  supplierRecords?:Suppliers
 }){
   if(typeof window!=='undefined')return null
   const {data,error}=await db.auth.getUser()
@@ -17,8 +30,23 @@ export async function SettlementCheck({db,dealId,source=null,provider=null}:{
   if(profile.error||profile.data?.role!=='admin')return null
   const asOf=todayInJapan()
   const records=provider?bindProviderCollections(provider):source
-  const {invoice,payment,next}=await readCaseCollections(db,dealId,asOf,provider&&source?null:records)
-  if(!invoice||asOf!==todayInJapan()||(provider&&source))return <p className="hub-note">経理確認には、担当と合意版・入出金記録の照合が必要です。</p>
+  const actorId=data.user.id
+  const supplier:{authorized:boolean;guard?:AbortSignal;status:string}={authorized:false,status:'未確認'}
+  // Read both sides inside the same invoice check. Only a summary of
+  // approved order histories reaches the page, never supplier amounts.
+  const joined:CaseCollectionSource|null=supplierRecords?{async read(key,day){
+    if(key.actorId!==actorId)return null
+    supplier.authorized=true
+    const received=await records?.read({...key},day).catch(()=>null)
+    const result=await readSupplierAccounting(db,dealId,day,supplierRecords,{
+      invoice:key,watch(signal){supplier.guard=signal},
+    })
+    supplier.status=supplierStatus(result)
+    return received??null
+  }}:records
+  const {invoice,payment,next}=await readCaseCollections(db,dealId,asOf,provider&&source?null:joined)
+  if(!invoice||asOf!==todayInJapan()||(provider&&source)||(supplierRecords&&!supplier.authorized))
+    return <p className="hub-note">経理確認には、担当と合意版・入出金記録の照合が必要です。</p>
   const yen=(amount:number)=>amount.toLocaleString('ja-JP')+'円'
   const receipt=payment?.checkoutReceipt
   const adjustment=payment?.adjustments??(receipt&&(receipt.refundJpy||receipt.disputedJpy)?receipt:null)
@@ -30,6 +58,7 @@ export async function SettlementCheck({db,dealId,source=null,provider=null}:{
       {adjustment&&<>　{payment?.adjustments?'決済元':'オンライン受付分'}の返金 {yen(adjustment.refundJpy)}　異議 {yen(adjustment.disputedJpy)}</>}</p>}
     <p>{((payment?.checkout??0)>0||!!provider&&!payment)&&(receipt?'オンライン決済の受付額 '+yen(receipt.paidJpy)+'　':'オンライン決済の受付は未確認です。')}
       {payment?.bank?'銀行明細と仕訳の照合額 '+yen(payment.bank.netJpy):'銀行明細と仕訳は未確認です。'}</p>
+    {supplierRecords&&<p>工場への支払い・仕訳　{supplier.guard&&!supplier.guard.aborted?supplier.status:'未確認'}</p>}
     {next&&<p className="hub-note">経理担当　{next}</p>}
   </details>
 }

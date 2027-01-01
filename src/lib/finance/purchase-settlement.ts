@@ -134,13 +134,18 @@ function books(file:File,bank:Bank,proof:PayoutReceipt|null,fact:TransferFact,as
 }
 
 type ByOrder=(orderId:string)=>PurchaseSettlementReader|null
+type Invoice=OrderRef & Pick<Key,'actorId'|'companyId'> & ReturnType<Check['binding']>['invoiceKey']
 
 // The same assigned agreement and offer cover all orders. Keep the external
 // invalidation signals live until the final #9 read, including later orders.
-async function purchases(db:SupabaseClient,dealId:string,asOf:string,byOrder:ByOrder,only?:string){
+async function purchases(db:SupabaseClient,dealId:string,asOf:string,byOrder:ByOrder,only?:string,invoice?:Invoice){
   check(typeof window==='undefined'&&id(dealId)&&isoDay(asOf),reason)
   const start=await beginReceiptCheck(db,dealId,asOf,null,true,null,true)
   const binding=start.binding([])
+  // A collection-side read must still belong to this administrator and
+  // issued invoice before even resolving a supplier's private records.
+  if(invoice)check(same(invoice,{...binding.ref,...binding.invoiceKey,
+    actorId:binding.actorId,companyId:binding.companyId}),reason)
   const rows=binding.orders.filter(o=>only===undefined||o.orderId===only)
   check(binding.role==='admin'&&rows.length&&new Set(rows.map(o=>o.orderId)).size===rows.length,reason)
   let offer:Awaited<ReturnType<typeof binding.offer>>|undefined
@@ -241,8 +246,8 @@ export async function readPurchaseSettlements(db:SupabaseClient,dealId:string,as
   return (await purchases(db,dealId,asOf,byOrder)).results
 }
 
-export async function readPurchaseCase(db:SupabaseClient,dealId:string,asOf:string,byOrder:ByOrder){
-  return purchases(db,dealId,asOf,byOrder)
+export async function readPurchaseCase(db:SupabaseClient,dealId:string,asOf:string,byOrder:ByOrder,invoice?:Invoice){
+  return purchases(db,dealId,asOf,byOrder,undefined,invoice)
 }
 
 export async function readPurchaseSettlement(db:SupabaseClient,target:FundingSelection,asOf:string,

@@ -53,7 +53,8 @@ export function createSupplyReader(from:string,records:SupplyRecords):PurchaseRe
         read(records.catalog),read(records.warehouse),read(records.inbound),read(records.planning),
       ])
       check(ordersVerified===true && Array.isArray(arrivals) && arrivals.every(row=>sameHolding(a,row)) && Array.isArray(links) &&
-        count?.verified===true && amount(count.quantity) && plan.consentActive===true &&
+        count?.verified===true && amount(count.quantity) && id(count.evidenceId) && count.asOf===key.asOf &&
+        instantNs(count.updatedAt)===instantNs(key.updatedAt) && plan.consentActive===true &&
         plan.consentId===a.consentId && [plan,count,adopted].every(row=>sameHolding(a,row)) &&
         matchesStockMaster(master,offer) && adopted.orderId===key.orderId && adopted.variantId===key.variantId &&
         !guards.some(g=>g.aborted) && Date.now()<a.untilMs,reason)
@@ -73,6 +74,48 @@ export type PurchaseSupplyRecords=Omit<SupplyRecords,'inbound'> & {
   // #9 has the scheduled date and quantity, but neither a confidence
   // assessment nor evidence that no other order is still outstanding.
   receiving:Read<{ordersVerified:boolean;confirmations:readonly Confirmation[]}>
+}
+
+type SourceName=keyof PurchaseSupplyRecords
+type Assignment=Pick<Purchase,'salesId'|'dealId'|'orderId'|'from'>
+// Server owners publish their own order header and just the requested
+// field. A private exercise may retain the six fields in the same row.
+// Never infer an empty list of deliveries from a missing receiving owner.
+export type IssuedSupplyRow=Readonly<{
+  purchase:Purchase
+  records:{readonly [K in SourceName]?:NonNullable<Awaited<ReturnType<PurchaseSupplyRecords[K]>>>['record']|null}
+}>
+export type SupplyIssuer=(name:SourceName,assignment:Assignment)=>Promise<Readonly<{
+  rows:readonly IssuedSupplyRow[];invalidated:AbortSignal
+}>|null>
+
+// The logged-in reader resolves the actual agreement, item and stock
+// version via #9 before requesting any facts. Send the owners only an
+// assigned PO selector, never a stock version to echo as their evidence.
+export function issuedPurchaseSupply({salesId,dealId,orderId,from}:Assignment,issue:SupplyIssuer){
+  function source<K extends SourceName>(name:K){
+    return async (purchase:Purchase)=>{
+      if(typeof window!=='undefined'||!isoDay(from)||![salesId,dealId,orderId].every(id)||
+        purchase.salesId!==salesId || purchase.dealId!==dealId || purchase.orderId!==orderId || purchase.from!==from)
+        return null
+      const page=await issue(name,{salesId,dealId,orderId,from})
+      if(!page || !(page.invalidated instanceof AbortSignal) || page.invalidated.aborted ||
+        !Array.isArray(page.rows) || page.rows.length!==1)return null
+      const row:IssuedSupplyRow=page.rows[0]
+      if(!row || stableSnapshot(row.purchase)!==stableSnapshot(purchase))return null
+      const record=row.records?.[name]
+      if(record==null)return null
+      return {purchase:structuredClone(row.purchase),invalidated:page.invalidated,record:structuredClone(record)}
+    }
+  }
+  // The consent holder, catalog and warehouse are read before POS.
+  // Receiving certifies only completeness and shipment confidence. #9
+  // still owns cancellations, replacement lines, dates and posted units.
+  const records:PurchaseSupplyRecords={
+    permission:source('permission'),catalog:source('catalog'),warehouse:source('warehouse'),
+    receiving:source('receiving'),planning:source('planning'),usage:source('usage'),
+  }
+  return {from,records}
 }
 
 // Start at the assigned PO, not a caller-selected item. The forward read

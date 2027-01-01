@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { SettlementCheck } from '../src/lib/finance/settlement-check'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { readCaseFunding, readCaseReceipts, readPurchaseReceipts } from '../src/lib/finance/customer-receipts'
 import { readFactoryReceipts, readInvoicePackets, readReceiptScope, receiptLines } from '../src/lib/finance/factory-receipts'
@@ -705,6 +707,43 @@ test('案件仕入 | 担当管理者が全発注の請求・受取・出金を�
   assert.equal(empty.activeCount,null)
   assert.deepEqual(empty.orders?.map(o=>[o.purchase.receivedUsd,o.invoice,o.settlement,o.journals]),
     [['10.0000',null,null,null],['10.0000',null,null,null]])
+})
+
+test('O07/O08 | 同じ管理者の照合欄で2発注の訂正・欠測・失効を顧客入金と分けて表示',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse(today+'T12:00:00+09:00')})
+  const a=supplierSources('a'),b=supplierSources('b')
+  const owners=new Map<string,SupplierRecords>([['po-a',a],['po-b',b]])
+  let reads=0
+  const supplierRecords=(orderId:string)=>{reads++;return owners.get(orderId)??null}
+  const render=async(x=a.x,visit?:Parameters<typeof local>[1])=>renderToStaticMarkup(await SettlementCheck({
+    db:local(x,visit).db,dealId:'deal',supplierRecords}))
+  const plain=renderToStaticMarkup(await SettlementCheck({db:local(a.x).db,dealId:'deal'}))
+  assert.doesNotMatch(plain,/工場への支払い/)
+  for(const role of ['sales','client']){
+    const x=structuredClone(a.x)
+    x.profiles[0].role=role
+    assert.equal(await render(x),'')
+  }
+  const other=structuredClone(a.x)
+  other.deals[0].sales_user_id='someone-else'
+  assert.doesNotMatch(await render(other),/工場への支払い|入金記録/)
+  assert.equal(reads,0)
+  const page=await render()
+  assert.equal(reads,2)
+  assert.match(page,/工場への支払い・仕訳　2件照合済み（訂正反映 2件）/)
+  assert.match(page,/顧客の差引入金記録 1,394円/)
+  assert.equal(page.match(/経理担当/g)?.length,1)
+  assert.doesNotMatch(page,/1,550|1550|USD|po-a|journal-|statement|transfer|destination|original|approval|adjustment/)
+  assert.equal(await render(),page)
+  owners.set('po-b',{...b,closing:null})
+  const partial=await render()
+  assert.match(partial,/工場への支払い・仕訳　1件照合済み（訂正反映 1件）　未確認 1件/)
+  assert.match(partial,/顧客の差引入金記録 1,394円/)
+  owners.set('po-b',b)
+  const revoked=await render(a.x,p=>{if(p.table==='summary'&&p.read===2)a.controller.abort()})
+  assert.equal(a.controller.signal.aborted,true)
+  assert.match(revoked,/工場への支払い・仕訳　未確認/)
+  assert.doesNotMatch(revoked,/照合済み|訂正反映/)
 })
 
 test('案件原価 | 売上側の計上と別原本の税抜原価を発注別に照合。支払・旧訂正・別案件は代用不可',async()=>{
