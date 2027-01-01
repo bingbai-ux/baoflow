@@ -51,6 +51,145 @@ export async function acceptSalesAssignment(tx:Transaction,a:DraftAssignment){
   return frozen.requestId
 }
 
+// The private resolver supplies one existing sales assignment, never a
+// creative grant. Keep the same owner readers across lookup, reservation,
+// settlement and recovery. current() must invalidate on any replacement,
+// including change then undo, until the database owner decides the write.
+export function bindIssuedSales(original:DraftAssignment,read:()=>AssignedSales|null):AssignedSales{
+  check(typeof window==='undefined')
+  const assignment=structuredClone(original)
+  draftJob(assignment)
+  const source=read()
+  check(source&&source.ownerId===assignment.ownerId&&source.dealId===assignment.target.dealId)
+  const {db,ownerId,dealId,current,budget,expense,recovery,evidence,policy,planner,
+    brandLibrary,delivery,communication}=source
+  const owners=()=>[source.current,source.budget,source.expense,source.recovery,source.evidence,
+    source.delivery,source.communication,source.brandLibrary,db.query,db.transaction,planner.generate]
+  const bound=owners(),terms=stableRecord([policy,planner.kind,planner.version])
+  const revoked=current.call(source,structuredClone(assignment))
+  const active=()=>{
+    requireActive(revoked)
+    check(read()===source&&source.ownerId===ownerId&&source.dealId===dealId&&source.db===db&&
+      source.policy===policy&&source.planner===planner&&stableRecord([policy,planner.kind,planner.version])===terms&&
+      same(original,assignment)&&owners().every((fn,i)=>fn===bound[i]))
+    requireActive(revoked)
+  }
+  active()
+  // The guards live only during the owner's transaction. Keep its actual
+  // connection and locks. Do not open a second connection or retry on loss.
+  const pending=new WeakMap<Transaction,Set<AbortSignal>>()
+  const pins=(tx:Transaction)=>{
+    active()
+    const signals=pending.get(tx)
+    check(signals)
+    requireActive(...signals)
+    return signals
+  }
+  const connection:Connection={
+    async query<T>(sql:string,args:(string|number)[]){
+      active()
+      const result=await db.query<T>(sql,args)
+      active()
+      return result
+    },
+    async transaction(run){
+      active()
+      const signals=new Set<AbortSignal>()
+      let started=false
+      const result=await db.transaction(async tx=>{
+        check(!started&&!pending.has(tx))
+        started=true
+        pending.set(tx,signals)
+        try{
+          active()
+          const value=await run(tx)
+          pins(tx)
+          return value
+        }finally{pending.delete(tx)}
+      })
+      check(started)
+      active()
+      requireActive(...signals)
+      return result
+    },
+  }
+  const match=(a:DraftAssignment)=>{active();check(same(a,assignment))}
+  let jobId:string|undefined
+  function ticket(tx:Transaction,t:Ticket){
+    pins(tx)
+    check(t.ownerId===ownerId&&t.requestId===assignment.requestId&&t.attempt===1&&/^[1-9]\d*$/.test(t.jobId))
+    jobId??=t.jobId
+    check(t.jobId===jobId)
+  }
+  return {
+    ownerId,dealId,db:connection,policy,
+    current(a){
+      match(a)
+      const signal=current.call(source,a)
+      active()
+      requireActive(signal)
+      return AbortSignal.any([revoked,signal])
+    },
+    async budget(tx,a){
+      match(a)
+      pins(tx)
+      const row=await budget.call(source,tx,a)
+      pins(tx)
+      return row
+    },
+    async expense(tx,t){
+      ticket(tx,t)
+      const row=await expense.call(source,tx,t)
+      pins(tx)
+      check(!row||row.jobId===jobId&&row.requestId===assignment.requestId&&row.ownerId===ownerId&&row.attempt===1)
+      return row
+    },
+    recovery:recovery?async(tx,t)=>{
+      ticket(tx,t)
+      const duty=await recovery.call(source,tx,t)
+      const signals=pins(tx)
+      if(!duty)return null
+      check(duty.jobId===jobId&&canonicalId(duty.operatorId)&&duty.operatorId!==ownerId)
+      requireActive(duty.revoked)
+      signals.add(duty.revoked)
+      return duty
+    }:undefined,
+    delivery:delivery?async(tx,scope,id)=>{
+      match(scope.assignment)
+      ticket(tx,{ownerId,requestId:scope.assignment.requestId,jobId:id,attempt:1})
+      const row=await delivery.call(source,tx,scope,id)
+      const signals=pins(tx)
+      if(row){requireActive(row.invalidated);signals.add(row.invalidated)}
+      return row
+    }:null,
+    async evidence(a){
+      match(a)
+      const item=await evidence.call(source,a)
+      active()
+      return item
+    },
+    planner:{...planner,async generate(input,signal){
+      active()
+      const result=await planner.generate(input,AbortSignal.any([revoked,signal]))
+      active()
+      return result
+    }},
+    brandLibrary:brandLibrary?async(actor,a)=>{
+      match(a)
+      const value=await brandLibrary.call(source,actor,a)
+      active()
+      return value
+    }:undefined,
+    communication:communication?async key=>{
+      active()
+      check(key.actorId===ownerId&&key.draftId===assignment.requestId&&same(key.target,assignment.target))
+      const value=await communication.call(source,key)
+      active()
+      return value
+    }:undefined,
+  }
+}
+
 export function connectAssignedSales(source:AssignedSales){
   const {db,ownerId,dealId,current,delivery}=source
   check(typeof window==='undefined'&&canonicalId(ownerId)&&canonicalId(dealId))
@@ -240,6 +379,7 @@ export function createAssignedSalesCase(
   return createSalesCase(async(staff,dealId)=>{
     const ownerId=staff.actor
     const source=await resolve(staff,dealId)
+    if(source&&('ownerId' in source&&source.ownerId!==ownerId||'dealId' in source&&source.dealId!==dealId))return null
     return source&&connectAssignedSales({...source,ownerId,dealId})
   },identify)
 }

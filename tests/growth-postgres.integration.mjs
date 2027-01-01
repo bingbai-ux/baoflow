@@ -1078,15 +1078,14 @@ async function caseWorkflow(left,right,crm,writer,sample,another,signIn,signInRe
   const revoked=new AbortController()
   const record=currentRecord()
   for(const k of ['ownerId','reviewerId','ref','evidence','evidenceVersion'])delete record[k]
-  const {connectAssignedSales,createAssignedSalesCase}=require('../src/lib/growth/sales-owner.ts')
-  const source=()=>assignedSource(left,assignment,readEvidence,revoked.signal)
-  const resolveSales=async(staff,selected)=>staff.actor===assignment.ownerId&&selected===dealId?source():null
+  const {bindIssuedSales,connectAssignedSales,createAssignedSalesCase}=require('../src/lib/growth/sales-owner.ts')
+  const resolveSales=async(staff,selected,db=left,communication)=>
+    staff.actor===assignment.ownerId&&selected===dealId?source(db,communication):null
   const caseNext=session=>{
     const {createCaseNext}=require('../src/lib/growth/operations-sales.ts')
     return createCaseNext(resolveSales,session.identify)(dealId)
   }
-  const assigned=()=>connectAssignedSales({...source(),ownerId:assignment.ownerId,dealId})
-  const runtimeForRequest=()=>assignedOnly?assigned().runtime:createSalesRuntime({
+  const runtimeForRequest=()=>createSalesRuntime({
     ownerDb:async actor=>actor===assignment.ownerId?left:null,storage,policy:pilot,planner:model,
     async assignment(key){
       const matches='requestId' in key?key.requestId===assignment.requestId:key.dealId===dealId
@@ -1102,7 +1101,7 @@ async function caseWorkflow(left,right,crm,writer,sample,another,signIn,signInRe
   // in-process fence cannot establish production writer order or recovery.
   // #9 writes its own follow event on the existing transaction.
   let used=null,attempts=0,receivedAt=null
-  const permit=assignedOnly?assigned().follow:{
+  const privatePermit=assignedOnly?null:{
     async inspect(scope){
       assert.deepEqual(scope.assignment,assignment)
       assert.ok(receivedAt)
@@ -1126,7 +1125,10 @@ async function caseWorkflow(left,right,crm,writer,sample,another,signIn,signInRe
   // the private storage, CRM and shared ticket survive between requests.
   const submit=(session,command,authority=permit)=>{
     const run=assignedOnly
-      ?createAssignedSalesCase(async()=>authority?source():{...source(),delivery:null},session.identify)
+      ?createAssignedSalesCase(async(staff,selected)=>{
+        const owner=await resolveSales(staff,selected)
+        return owner&&!authority?{...owner,delivery:null}:owner
+      },session.identify)
       :createSalesCase(async(staff,selected)=>{
         if(staff.actor!==assignment.ownerId||selected!==dealId)return null
         return {runtime:runtimeForRequest(),follow:authority}
@@ -1135,10 +1137,10 @@ async function caseWorkflow(left,right,crm,writer,sample,another,signIn,signInRe
   }
   const open={action:'open'},lookup={action:'lookup'}
   const denied={state:'hold',action:null},receipt={state:'saved',action:'lookup'}
-  const runtime=runtimeForRequest()
   const operator=await signIn(),independent=await signInReviewer()
   if(assignedOnly){
     step='case / assignment bound by independent administrator'
+    if(salesAssigned)assert.equal((await operator.identify()).actor,assignment.ownerId)
     const staff=await independent.identify()
     assert.equal(staff.actor,assignment.reviewerId)
     const {acceptSalesAssignment}=require('../src/lib/growth/sales-owner.ts')
@@ -1160,6 +1162,18 @@ async function caseWorkflow(left,right,crm,writer,sample,another,signIn,signInRe
     assert.deepEqual(inactive.rows,[{reason:'superseded-evidence'}])
     assert.equal((await left.query('select auth.uid() as id')).rows[0].id,assignment.ownerId)
   }
+  // Bind only the accepted edition. Select the owner's connection and
+  // contact reader before binding so they keep the same transaction guards.
+  const issuer=assignedOnly?{...assignedSource(left,assignment,readEvidence,revoked.signal),
+    ownerId:assignment.ownerId,dealId}:null
+  function source(db=left,communication){
+    if(!issuer)return null
+    const owner=db===left&&!communication?issuer:{...issuer,db,communication}
+    return salesAssigned?bindIssuedSales(assignment,()=>owner):owner
+  }
+  const connected=assignedOnly?connectAssignedSales(source()):null
+  const permit=assignedOnly?connected.follow:privatePermit
+  const runtime=assignedOnly?connected.runtime:runtimeForRequest()
   const asSeller=createSalesWorkflow(runtime,operator.identify)
   const asReviewer=createSalesWorkflow(runtime,independent.identify)
   const safe={canContact:false,canOrder:false}
@@ -1301,14 +1315,9 @@ async function caseWorkflow(left,right,crm,writer,sample,another,signIn,signInRe
       async delivery(){arrivals++;assert.fail('no accepted receipt for delivery')},
       async incoming(){replies++;assert.fail('no original receipt or link for a reply')},
     })
-    const resolveContact=async(staff,selected)=>{
-      const owner=await resolveSales(staff,selected)
-      return owner&&{...owner,communication}
-    }
-    readContact=(session,db=left)=>createAssignedSalesCase(async(staff,selected)=>{
-      const owner=await resolveContact(staff,selected)
-      return owner&&{...owner,db}
-    },session.identify)({action:'communication',dealId})
+    const resolveContact=(staff,selected,db=left)=>resolveSales(staff,selected,db,communication)
+    readContact=(session,db=left)=>createAssignedSalesCase(
+      (staff,selected)=>resolveContact(staff,selected,db),session.identify)({action:'communication',dealId})
     step='case / handoff shows one private case action, preserving any existing operational priority'
     const {createOperationsInbox}=require('../src/lib/growth/operations-inbox.ts')
     const operations=await createOperationsInbox({},reentry.identify).next(dealId)
@@ -1367,14 +1376,13 @@ async function caseWorkflow(left,right,crm,writer,sample,another,signIn,signInRe
   if(assignedOnly){
     step='case / reentry sees a handoff, never a transmission inferred from it'
     let originals=0
-    const consult=createAssignedSalesCase(async()=>({...source(),
-      async communication(key){
-        originals++
-        assert.equal(key.actorId,assignment.ownerId)
-        assert.equal(key.target.dealId,dealId)
-        assert.equal(key.receivedAt,follow.receivedAt)
-        return null
-      }}),reentry.identify)
+    const consult=createAssignedSalesCase((staff,selected)=>resolveSales(staff,selected,left,async key=>{
+      originals++
+      assert.equal(key.actorId,assignment.ownerId)
+      assert.equal(key.target.dealId,dealId)
+      assert.equal(key.receivedAt,follow.receivedAt)
+      return null
+    }),reentry.identify)
     const denied=await consult({action:'communication',dealId})
     assert.equal(originals,1)
     assert.deepEqual([denied.state,denied.history,denied.canSend,denied.canRetry,denied.canContact],

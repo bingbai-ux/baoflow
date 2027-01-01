@@ -3,7 +3,7 @@ import test from 'node:test'
 import type { ArchiveReceipt } from '../src/lib/growth/crm-archive'
 import type { Transaction } from '../src/lib/growth/crm-save'
 import { reserveSalesQuota, settleSalesQuota, type SalesCharge, type SalesQuota } from '../src/lib/growth/sales-quota'
-import { connectAssignedSales, createAssignedSalesCase } from '../src/lib/growth/sales-owner'
+import { bindIssuedSales, connectAssignedSales, createAssignedSalesCase, type AssignedSales } from '../src/lib/growth/sales-owner'
 import { accepted, id, mockPlanner, pilot, reviewer } from './fixtures/growth'
 import { exerciseNow, lead, sales } from './fixtures/standard-cup'
 
@@ -46,8 +46,8 @@ test('営業保管 | 未解決額は残し、実費0円を一度確定。原稿�
     if(sql.includes('clock_timestamp()'))return one({at})
     assert.fail('想定外の照会')
   }}
-  const active=new AbortController().signal
-  const connect=()=>connectAssignedSales({
+  const stop=new AbortController(),active=stop.signal
+  const source:AssignedSales={
     ownerId,dealId:a.target.dealId,policy:pilot,planner:mockPlanner,evidence:async()=>null,
     current:()=>active,db:{...tx,transaction:run=>run(tx)},
     async budget(connection,assignment){
@@ -67,9 +67,15 @@ test('営業保管 | 未解決額は残し、実費0円を一度確定。原稿�
       assert.equal(id,jobId)
       return proofJob?{scope,jobId:proofJob,state:'unsent',evidenceId:'synthetic',invalidated:active}:null
     },
-  })
-  const store=connect().runtime.storage
-  const read=()=>connect().runtime.storage.lock(tx,a)
+  }
+  const issued=bindIssuedSales(a,()=>source)
+  const connect=()=>connectAssignedSales(issued)
+  const store=connectAssignedSales(source).runtime.storage
+  const read=()=>issued.db.transaction(connection=>connect().runtime.storage.lock(connection,a))
+  await assert.rejects(connect().runtime.storage.lock(tx,a))
+  await assert.rejects(issued.db.transaction(connection=>issued.budget(connection,{...a,requestId:id(927)})))
+  assert.throws(()=>bindIssuedSales({...a,reviewerId:ownerId},()=>source))
+  assert.throws(()=>bindIssuedSales({...a,ownerId:id(927)},()=>source))
   await assert.rejects(store.lock(tx,{...a,ownerId:id(930)}))
   linked=false
   await assert.rejects(read())
@@ -111,6 +117,21 @@ test('営業保管 | 未解決額は残し、実費0円を一度確定。原稿�
   assert.equal(writes,5)
   available=false
   await assert.rejects(read())
+  available=true
+  const prior=costReads
+  await assert.rejects(issued.db.transaction(connection=>issued.expense(connection,
+    {ownerId,requestId,jobId:'72',attempt:1})))
+  assert.equal(costReads,prior)
+  // Replacing the source with a value-identical reader before the owner
+  // decides the transaction must invalidate this binding, even without a write.
+  await assert.rejects(issued.db.transaction(async connection=>{
+    await connect().runtime.storage.lock(connection,a)
+    source.expense=source.expense.bind(source)
+  }))
+  const resumed=bindIssuedSales(a,()=>source)
+  stop.abort()
+  await assert.rejects(resumed.db.transaction(async()=>true))
+  assert.equal(writes,5)
 })
 
 test('営業受付 | 担当、費用、未送信を画面から指定できない',async()=>{

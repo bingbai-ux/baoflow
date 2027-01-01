@@ -4,7 +4,7 @@ import { createClient } from '@supabase/supabase-js'
 import type { Transaction } from '../src/lib/growth/crm-save'
 import type { DraftLease } from '../src/lib/growth/engine'
 import { draftJob } from '../src/lib/growth/job-store'
-import { createSalesCase } from '../src/lib/growth/sales-case'
+import { bindIssuedSales, createAssignedSalesCase, type AssignedSales } from '../src/lib/growth/sales-owner'
 import { createSalesRuntime } from '../src/lib/growth/sales-runtime'
 import { createSalesWorkflow } from '../src/lib/growth/workflow'
 import { id, mockPlanner, pilot, reviewer } from './fixtures/growth'
@@ -35,7 +35,9 @@ test('営業 | 原受付の中断だけを復旧担当へ案内し、照会・�
         }else lease={...lease,status:'review',lease_until:null}
         return {rows:[{...lease,id:'42'}] as T[]}
       }
-      const rows=sql.includes('as draft_id')?[{...lease,lead_id:lead.leadId,client_id:lead.clientId,
+      const rows=sql.includes('k.payload as assignment')?[{assignment:a,registered}]:
+        sql.includes('bao_evidence.pin_sales_scope')?[{id:a.requestId}]:
+        sql.includes('as draft_id')?[{...lease,lead_id:lead.leadId,client_id:lead.clientId,
         contact_id:lead.contactId,version,intake_id:target.requestId,draft_id:a.requestId,claimed:true}]:
         sql.includes('as lead, o.request_id')?[target]:
         sql.includes('from sales_lead_queue q')?[{owner,evidenceVersion:1,recordedAt:exerciseNow,
@@ -93,7 +95,18 @@ test('営業 | 原受付の中断だけを復旧担当へ案内し、照会・�
     })
   }
   const work=createSalesWorkflow(runtime(),identify)
-  const reopen=()=>createSalesCase(async()=>({runtime:runtime(),follow:null}),identify)({dealId,action:'lookup'})
+  let operatorId=id(30)
+  const source:AssignedSales={
+    ownerId:owner,dealId,db:tx,policy:pilot,planner:mockPlanner,current:()=>active,
+    budget:forbidden,expense:forbidden,delivery:null,evidence:forbidden,
+    async recovery(connection,ticket){
+      assert.equal(connection,tx)
+      assert.deepEqual(ticket,{ownerId:owner,requestId:a.requestId,jobId:'42',attempt:1})
+      asked.push(ticket.jobId)
+      return {operatorId,jobId:assignedJob,revoked:duty.signal,canRefer:canRefer?true:undefined}
+    },
+  }
+  const reopen=()=>createAssignedSalesCase(async()=>bindIssuedSales(a,()=>source),identify)({dealId,action:'lookup'})
   assert.equal((await work.request(dealId)).state,'queued')
   const claim=await work.claimDraft(dealId)
   assert.equal(claim.state,'claimed')
@@ -131,9 +144,12 @@ test('営業 | 原受付の中断だけを復旧担当へ案内し、照会・�
   assignedJob='43'
   assert.equal('next' in await reopen(),false)
   assignedJob='42'
+  operatorId=owner
+  assert.equal('next' in await reopen(),false)
+  operatorId=id(30)
   duty.abort()
   assert.equal('next' in await reopen(),false)
-  assert.equal(asked.length,count+2)
+  assert.equal(asked.length,count+3)
   assert.deepEqual(operations,['enqueue','claim','recover'])
   assert.equal(writes,0)
   assert.deepEqual(unexpected,[])
