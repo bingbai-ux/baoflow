@@ -26,6 +26,13 @@ export type Assessment=Readonly<{
 // of corrective actions, or the daily capacity alone, as a technical signoff.
 export type ReadCupFactoryEvidence=(subject:{actorId:string;target:Target})=>Promise<readonly Assessment[]|null>
 
+// An initial confirmation can be committed after the last dossier read.
+// The assigned reader must retire this edition on reassignment, a stop
+// or a dossier change, even if the old values are subsequently restored.
+export type ReadInitialCupEvidence=(subject:Parameters<ReadCupFactoryEvidence>[0])=>Promise<Readonly<{
+  records:readonly Assessment[];invalidated:AbortSignal
+}>|null>
+
 // Private, read-only projection of #9's immutable order allocation joined
 // to its review, plus the technical dossier retained at quote selection.
 // Neither current marks nor the review history's order count can supply it.
@@ -178,7 +185,7 @@ function quoteTarget(row:Reply,revisions:Pick<Target,'factoryReview'|'siteReview
 // Private initial-purchase check. The selected answer was read by the
 // assigned salesperson. Neither a price comparison nor a later assessment
 // can replace the dossier retained when this edition was reviewed.
-export async function initialCupFit(db:SupabaseClient,row:Reply,selected:Assessment,read:ReadCupFactoryEvidence,
+export async function initialCupFit(db:SupabaseClient,row:Reply,selected:Assessment,read:ReadInitialCupEvidence,
   selectedOn:string){
   const today=supplyToday()
   if(typeof window!=='undefined'||!selected||typeof read!=='function'||!qualityDay(selectedOn)||selectedOn>today)return null
@@ -189,13 +196,21 @@ export async function initialCupFit(db:SupabaseClient,row:Reply,selected:Assessm
   // A dossier issued after this selection cannot validate it retroactively.
   // Today's copy must still be identical and its earliest deadline unexpired.
   if(assess(target,[selected],selectedOn))return null
-  const matches=async()=>same(await read({actorId:row.actor,target:structuredClone(target)}),[selected])
+  const issue=()=>read({actorId:row.actor,target:structuredClone(target)})
   const dates=[marks.cup?.through,selected.audit.validThrough,selected.equipment.validThrough]
   if(!dates.every(qualityDay))return null
   const through=dates.sort()[0]
-  if(through<today||!await matches()||today!==supplyToday())return null
-  return {through,checkedOn:today,async recheck(){
-    return today===supplyToday()&&await matches()&&same(marks,await factoryMarks(db,row.key))&&today===supplyToday()
+  if(through<today)return null
+  const first=await issue()
+  if(!first||!(first.invalidated instanceof AbortSignal))return null
+  const {invalidated}=first
+  const matches=(page:typeof first|null)=>page?.invalidated===invalidated&&!invalidated.aborted&&
+    same(page.records,[selected])&&today===supplyToday()
+  if(!matches(first))return null
+  return {through,checkedOn:today,invalidated,async recheck(){
+    if(!matches(first))return false
+    const latest=await issue()
+    return matches(latest)&&same(marks,await factoryMarks(db,row.key))&&matches(first)&&matches(latest)
   }}
 }
 

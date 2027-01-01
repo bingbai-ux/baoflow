@@ -95,6 +95,12 @@ export async function initialCupQuotationFixture(input:Selection,
     audit:{...certificate,...audit,fit:'confirmed' as const},
     equipment:{...certificate,audit,equipmentId:randomUUID(),id:randomUUID(),sha256:'b'.repeat(64)},
     correction:'none' as const}
+  let assessment=new AbortController()
+  function replaceEquipment(record:typeof quality.equipment){
+    assessment.abort()
+    quality.equipment=structuredClone(record)
+    assessment=new AbortController()
+  }
   const pin=structuredClone({key,...chosen,authority,unitPriceUsd:line.unit_price_usd,supply,factoryReviewId,
     ...(factoryReviewId?{quality}:{})})
   const link=structuredClone({key,reply:chosen,factoryReviewId,decisionId:decision.id,originalId:decision.originalId,
@@ -124,8 +130,9 @@ export async function initialCupQuotationFixture(input:Selection,
     current:async(key,id)=>(await base.source.current(key,id))?.map(row=>({...row,
       issued:{...row.issued,quotation:structuredClone(pin)}}))??null,
     quotation:{sales:staff,forQuote:async key=>same(key,link.key)?[structuredClone(link)]:null,
-      quality:async subject=>subject.actorId===user.id&&same(subject.target,quality.target)?[structuredClone(quality)]:null,
+      quality:async subject=>subject.actorId===user.id&&same(subject.target,quality.target)?
+        {records:[structuredClone(quality)],invalidated:assessment.signal}:null,
       authority:async key=>same(key,selection)?[{record:structuredClone(authority),invalidated:appointment.signal}]:null},
   }
-  return {...base,source,quote,deal,confirmation,link,authority,appointment,quality,marks}
+  return {...base,source,quote,deal,confirmation,link,authority,appointment,quality,marks,replaceEquipment}
 }

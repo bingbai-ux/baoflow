@@ -13,7 +13,7 @@ import {namedPlace} from './factory-reply'
 import {specifiedCupPrint} from './material-reuse'
 import {artworkLayout} from './placement'
 import {checkHistory} from './proof-history'
-import {initialCupFit,type Assessment,type ReadCupFactoryEvidence} from './quality-quote'
+import {initialCupFit,type Assessment,type ReadInitialCupEvidence} from './quality-quote'
 import {inspectAdoptedRecords,type RecordOfReview} from './revision'
 import type {CupSubmissionSource,ReadActiveCupPrint} from './submission'
 
@@ -43,15 +43,15 @@ type Issued=Selection & Readonly<{
 // The selected edition comes from the case, not the request. The issuer
 // must resolve today's single edition independently, including original
 // artwork and proof custody. Revoke on ANY change to selection, permissions,
-// issuer, proof, adoption or factory assessment (including a stop and
-// subsequent reinstatement). Keep the invalidation live through commit.
+// issuer, proof or adoption. The factory reader independently retains
+// the current technical assessment through commit.
 export type InitialCupSource=Readonly<{
   catalog:Pick<PrintCatalog,'read'>
   // A separate assigned staff login reads the quote. Resolve the current
   // adoption duty independently of the old decision and invalidate on change.
   quotation?:Readonly<{
     sales:SupabaseClient;forQuote:PrintCatalog['forQuote']
-    quality?:ReadCupFactoryEvidence
+    quality?:ReadInitialCupEvidence
     authority(key:Selection):Promise<readonly {record:Authority;invalidated:AbortSignal}[]|null>
   }>
   selected(key:Selection):Promise<readonly Issued[]|null>
@@ -114,9 +114,10 @@ async function quotedCup(source:InitialCupSource,selection:Selection,issued:Issu
   const end=(day:string)=>new Date(Date.parse(day+'T00:00:00+09:00')+86400000).toISOString()
   const deadlines=[end(supply.valid_until),authority.validUntil]
   if(fit)deadlines.push(end(fit.through))
-  return {...adopted,signal,deadlines,factoryCheckedOn:fit?.checkedOn,async recheck(){
-    return !signal.aborted&&await adopted.recheck()&&same(first,await reply())&&
-      await duty()===signal&&(!fit||await fit.recheck())&&!signal.aborted&&source.quotation===provider&&
+  const invalidated=fit?AbortSignal.any([signal,fit.invalidated]):signal
+  return {...adopted,signal:invalidated,deadlines,factoryCheckedOn:fit?.checkedOn,async recheck(){
+    return !invalidated.aborted&&await adopted.recheck()&&same(first,await reply())&&
+      await duty()===signal&&(!fit||await fit.recheck())&&!invalidated.aborted&&source.quotation===provider&&
       provider.sales===sales&&provider.quality===read
   }}
 }

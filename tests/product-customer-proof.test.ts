@@ -1096,9 +1096,19 @@ test('初回見積の本人照会は発注を仮定せず発行元の校正版�
     f.marks.cup.through='2020-01-01'
     assert.equal(await read(),null)
     f.marks.cup.through='2099-12-31'
-    f.quality.equipment.revision++
+    const equipment=f.quality.equipment
+    f.replaceEquipment({...equipment,revision:equipment.revision+1})
+    assert.ok(proof.invalidated.aborted&&!f.invalidated.aborted&&!f.appointment.signal.aborted)
     assert.equal(await read(),null)
-    f.quality.equipment.revision--
+    f.replaceEquipment(equipment)
+    assert.ok(proof.invalidated.aborted&&await read())
+    // Restoring the original values cannot revive an interrupted review.
+    let reads=0
+    assert.equal(await verify(async subject=>{
+      if(++reads===2)f.replaceEquipment(equipment)
+      return assigned.quality!(subject)
+    }),null)
+    assert.equal(reads,2)
     let dossiers=0
     assert.equal(await verify(async subject=>{
       if(++dossiers===2)f.marks.cup.decision='checking'
@@ -1120,9 +1130,10 @@ test('初回見積の本人照会は発注を仮定せず発行元の校正版�
     actor=id(425)
     assert.equal(await read(),null)
     actor=buyer.actorId
-    assert.ok(await read())
+    const renewed=await read()
+    assert.ok(renewed&&!renewed.proof.invalidated.aborted)
     f.appointment.abort()
-    assert.ok(proof.invalidated.aborted)
+    assert.ok(renewed.proof.invalidated.aborted)
     assert.equal(await read(),null)
   })
   await t.test('初回控えの工場評価は照会中の日付変更だけを保留。承認期間と照会日を分離する',async context=>{
