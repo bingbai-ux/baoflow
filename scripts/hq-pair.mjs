@@ -15,14 +15,15 @@ const collectionsScreen=process.argv.length===3 && process.argv[2]==='--collecti
 const supplierScreen=process.argv.length===3 && process.argv[2]==='--supplier-screen'
 const accounts=supplierScreen||collectionsScreen||process.argv.length===3 && process.argv[2]==='--accounts'
 const referral=process.argv.length===3 && process.argv[2]==='--referral'
-const business=accounts||referral||process.argv.length===3 && process.argv[2]==='--business'
+const operationsScreen=process.argv.length===3 && process.argv[2]==='--operations-screen'
+const business=accounts||referral||operationsScreen||process.argv.length===3 && process.argv[2]==='--business'
 const supplyScreen=process.argv.length===3 && process.argv[2]==='--supply-screen'
 const supply=supplyScreen||process.argv.length===3 && process.argv[2]==='--supply'
 const clock='tests/local/hq-pair-close.mjs'
 const integrated=business||supply
 const screens=[
   ['src/components/portal/client-portal.tsx','32b0be1ab26a49c6c8f6e8fc23dc894484afe1f8'],
-  ['src/app/(main)/deals/[id]/page.tsx','239211d86c88036ef43351a4efc5034706a2d895'],
+  ['src/app/(main)/deals/[id]/page.tsx',operationsScreen?'8d75aafa61b7ff5cf1e6ec9149703eec8a8e9613':'239211d86c88036ef43351a4efc5034706a2d895'],
   ['src/app/(main)/deals/[id]/production/page.tsx',supplyScreen?'9c1afa957f3161852c854c08a624e0b8a3648fc4':'38672732de30e48d1db9ebdbed85a3189eb60a93'],
   ['src/app/(main)/deals/[id]/settlement/page.tsx',supplierScreen?'378759287f563847d1a7de7798b02dc1f33b4549':collectionsScreen?'e84b66af5889e723dc165d348222062a5315e816':'057c5bef236fa6dd9b0dcc9ecc0e3a108e274988'],
 ]
@@ -42,6 +43,7 @@ if((process.argv.length!==2 && !film && !integrated) || process.env.BAO_TEST_STA
   throw Error('Expected the pinned isolated integration workspace')
 for(const path of [...(film?[multi,'src/lib/product/film-order.ts']:[]),
   ...(business&&!accounts?['src/lib/product/shipment.ts']:[]),
+  ...(operationsScreen?['tests/hq-operations-screen.mjs','tests/hq-operations-source.mjs']:[]),
   ...(referral?['tests/hq-case-referral.mjs']:[]),
   ...(supply?['tests/hq-order-stock.mjs','tests/hq-supply.mjs','src/lib/finance/supply-records.ts',
     'src/lib/finance/stock-source.ts','src/lib/finance/delivery-balance.ts','src/lib/finance/replenishment.ts',
@@ -113,6 +115,12 @@ const example=media+'\n'+original+'\n'+`
     await expect(openTask).toHaveAttribute('href','#handoff-'+dealId)
     await expect(facts).toContainText('（日本時間）')
     await facts.screenshot({path:${JSON.stringify(join(root,'handoff.png'))}})
+    ${operationsScreen?`const before=process.cwd()
+    try{
+      process.chdir(${JSON.stringify(root)})
+      const {verifyOperationsScreen}=await import('../hq-operations-screen.mjs')
+      await verifyOperationsScreen({page,staff,dealId,taskId,reopen,facts})
+    }finally{process.chdir(before)}`:''}
     await openTask.click()
     const work=page.locator('#handoff-'+dealId).getByRole('region',{name:'並行して進める作業'})
     await expect(work).toBeVisible()
@@ -123,6 +131,10 @@ const example=media+'\n'+original+'\n'+`
     await intake.click()
     await expect(facts.getByRole('link',{name:'相談記録を確認'})).toHaveAttribute('href','/leads/'+leadId)
     console.log('PASS HQ handoff / assigned work opened in the case. Once complete, the same consultation was next.')
+    if(${operationsScreen}){
+      verifyRender()
+      return
+    }
     if(${referral}){
       const {checkReferral}=await import('../hq-case-referral.mjs')
       await checkReferral({page,expect,leadId,facts,reopen,intake,capture:${JSON.stringify(join(root,'referral.png'))}})

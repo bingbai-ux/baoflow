@@ -149,12 +149,18 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
   const records={contract:part(contract),warehouse:part(monthly),reports:part(approved.reports),
     approvals:part(approved.approvals),book:part(approved.book)}
   const storage={orderId,records}
-  const inspect=(db,changes={})=>readCurrentCaseFinance(db,ref.dealId,asOf,reader,{
-    closing,storage,current:async()=>{lookups++;return close},nowMs:Date.now,...changes})
+  const current={...key,asOf}
+  let selectedBooks=0
+  const inspect=(db,changes={})=>readCurrentCaseFinance(db,ref.dealId,asOf,async request=>{
+    selectedBooks++
+    check(same(request,current),'same assigned administrator, agreement, company and accounting period')
+    return {key:current,reader,invalidated:guard.signal,freshness:{
+      closing,storage,current:async()=>{lookups++;return close},nowMs:Date.now,...changes}}
+  })
   const held=result=>result.statement===null&&result.review?.bank===null&&result.funding.position===null&&
     result.receipts.state==='read'&&result.receipts.customer.netJpy===5573
   const denied=await inspect(client)
-  check(!lookups&&denied.receipts.state==='held'&&denied.statement===null,'buyer excluded before trial access')
+  check(!lookups&&!selectedBooks&&denied.receipts.state==='held'&&denied.statement===null,'buyer excluded before trial access')
   const old={complete:true,versions:approved.reports.versions.slice(0,1)}
   check(held(await inspect(staff,{storage:{orderId,records:{...records,reports:part(old)}}})),
     'old report cannot confirm the corrected invoice')

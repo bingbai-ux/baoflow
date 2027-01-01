@@ -1,0 +1,16 @@
+diff --git a/src/app/(main)/deals/[id]/page.tsx b/src/app/(main)/deals/[id]/page.tsx
+--- a/src/app/(main)/deals/[id]/page.tsx
++++ b/src/app/(main)/deals/[id]/page.tsx
+@@ -23,4 +23,5 @@
+ import { conversationRow } from '@/lib/process/talk-content'
+ import type { DealCommunication } from '@/lib/types'
++import { operationExercise } from '../../../../../tests/hq-operations-source.mjs'
+ import { CaseIntake } from '@/lib/growth/case-intake'
+ import { approvedAmount, waitingLabel } from '@/lib/deals/case-workspace'
+@@ -213,5 +214,5 @@
+           <div className="case-settings">
+             <Link href={`/deals/${id}/edit`}>案件を編集</Link>
+-            {!deal.archived_at&&<CaseIntake dealId={id} actor={user.id}/>}
++            {!deal.archived_at&&<CaseIntake dealId={id} actor={user.id} operations={operationExercise(user.id,id)}/>}
+             <details><summary>連絡待ちの設定</summary>
+               <div className="manual-wait">{deal.archived_at ? waitingLabel(deal.waiting_on) : <WaitingOnBadge dealId={deal.id} value={deal.waiting_on} />}
