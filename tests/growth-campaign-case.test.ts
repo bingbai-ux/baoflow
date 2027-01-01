@@ -200,6 +200,16 @@ test('G05/G07/K08 | 合意と同じ売上会社の集客実績だけを匿名で
   s.entries[0].expense.revision--
   await withdrawn(()=>{approval.revision++})
   approval.revision--
+  // The invoice stays unchanged. A separate referral withdrawal or a
+  // transferred payment record must still suppress the previous amounts.
+  assert.ok(s.referral)
+  const {review,payment}=s.referral
+  const stopped=new AbortController()
+  review.invalidated=stopped.signal
+  await withdrawn(()=>stopped.abort())
+  review.invalidated=new AbortController().signal
+  await withdrawn(()=>{Object.assign(payment,{ownerId:id(988)})})
+  payment.ownerId=sales.actorId
   await withdrawn(()=>issuedStop.abort())
   issuedStop=new AbortController()
   assert.deepEqual(await read(dealId),view)

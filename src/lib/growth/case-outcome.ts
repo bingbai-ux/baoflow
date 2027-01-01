@@ -59,6 +59,9 @@ type SalesRecords=Pick<PartnerReader,'ownerDb'|'agreement'|'history'>&{
   partner?:PartnerRecords
 }
 export type CaseOutcomeReader=(SalesRecords|{bindSales(actor:StaffScope,report:Statement):SalesRecords})&{
+  // The enclosing campaign may recheck this posting through its final login.
+  // No amounts, order identities or additional reads are passed to the caller.
+  keepPosting?(confirm:()=>void):void
   // If selected, only the issued read is permitted. No direct-cost fallback.
   issuedCosts?:ReadIssuedOrderCosts|null
   exclusion?:ExclusionRecords|null
@@ -418,6 +421,7 @@ export async function readCampaignPosting(reader:CaseOutcomeReader,identify:type
     return {model,media,evidence(){confirm();return [...evidence]}}
   }
   const usageCosts=await reconcileUsage()
+  reader.keepPosting?.(confirm)
   const model=usageCosts?.model.additional,media=usageCosts?.media.additional
   const partner=review&&{
     evidence(){confirm();return review.evidenceId},

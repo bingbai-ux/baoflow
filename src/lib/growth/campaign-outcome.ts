@@ -42,12 +42,13 @@ async function readSelected<T>(dealId:string,source:CampaignOutcomeSource|null,i
     const {store,records,outcome,approval,assets}=source
     const scope=structuredClone(source.scope)
     const {ref,companyId,period,statementRevision}=scope
-    const {issuedCosts,attribution,accounting,partner,exclusion}=outcome
+    const {issuedCosts,attribution,accounting,partner,exclusion,writer,ownerDb,history}=outcome
     const {drafts,media,expenses,attribution:conversion}=records
     if(ref.dealId!==dealId||!canonicalId(companyId)||!issuedCosts||!attribution||!drafts)return hold
     const current=()=>source.store===store&&source.records===records&&source.outcome===outcome&&
       source.approval===approval&&source.assets===assets&&same(source.scope,scope)&&
       records.media===media&&records.attribution===conversion&&records.expenses===expenses&&
+      outcome.writer===writer&&outcome.ownerDb===ownerDb&&outcome.history===history&&
       outcome.issuedCosts===issuedCosts&&outcome.attribution===attribution&&
       outcome.accounting===accounting&&outcome.partner===partner&&outcome.exclusion===exclusion&&records.drafts===drafts
 
@@ -56,29 +57,30 @@ async function readSelected<T>(dealId:string,source:CampaignOutcomeSource|null,i
     const posted=connectOutcomeRecords(outcome)
     if(!('bindSales' in posted)||!posted.signedConversion)return hold
     const signed=posted.signedConversion
-    // The case owner still has to check the writer and final login after
-    // reconciliation. Retain the original rows, without issuing another read.
+    // Keep the actual posting check through the final login. Its independent
+    // partner approvals and payments can lapse without a change to the bill.
     const checks:Array<()=>void>=[]
     function retain<T extends {readonly invalidated:AbortSignal}|null>(row:T):T{
       if(keep&&row)checks.push(campaignRecordCheck(row))
       return row
     }
-    const issue:typeof issuedCosts=async(...args)=>retain(await issuedCosts(...args))
     const evidence:Evidence={}
     let placement:(()=>void)|undefined
+    let posting:(()=>void)|undefined
     const selected:CampaignRecords={
       keepChecks(confirm){placement=confirm},
       accounting:{
         ...posted,
+        keepPosting(confirm){posting=confirm},
         bindSales(...args){
           const sales=posted.bindSales(...args)
           return {...sales,async history(...key){
-            const history=retain(await sales.history(...key))
+            const history=await sales.history(...key)
             evidence.selected=history?.cases.find(row=>same(row.outcome?.ref,ref))
             return history
           }}
         },
-        get issuedCosts(){return current()?issue:null},
+        get issuedCosts(){return current()?issuedCosts:null},
         async signedConversion(...args){return retain(await signed(...args))},
         get exclusion(){return current()?exclusion:null},
         async revision(actor,id,range){
@@ -91,7 +93,7 @@ async function readSelected<T>(dealId:string,source:CampaignOutcomeSource|null,i
           const row=await posted.statement(actor,id,range)
           if(!row||!same(scope,{ref:row.ref,period:row.period,companyId:row.costIssue?.companyId,
             invoiceRevision:row.invoiceRevision,statementRevision:row.revision}))return null
-          evidence.statement=retain(row)
+          evidence.statement=row
           return row
         },
       },
@@ -125,11 +127,13 @@ async function readSelected<T>(dealId:string,source:CampaignOutcomeSource|null,i
     }:store
     const desk=createCaseCreativeHandoff(guarded,identify,selected,assets,approval)
     const result=await desk.reconcile(dealId)
-    if(!current()||result.state!=='matched'||!placement)return hold
-    const verify=placement
+    if(!current()||result.state!=='matched'||!placement||!posting)return hold
+    const verify=placement,confirm=posting
+    confirm()
     keep?.(()=>{
       if(!current())return false
       verify()
+      confirm()
       for(const check of checks)check()
       return true
     })
