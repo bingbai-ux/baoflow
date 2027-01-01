@@ -119,7 +119,18 @@ export async function bindBrandLibrary(reader:BrandReader,actorId:string,assignm
     return {product,record:{...record,guide:{...record.guide,validUntil:until},
       brandLibrary:{stamp,originalUntil:record.guide.validUntil}}}
   }
-  return {stamp,invalidated,authorizationStamp,current:inspect,async references(){
+  // Keep the original edition alive after the desk returns its narrow
+  // verdict. The writer must not reopen the library under the CRM lock.
+  const issued=authorizationStamp()
+  function current(){
+    try{return authorizationStamp()===issued}catch{return false}
+  }
+  const guard={stamp,current,async pin(tx:Parameters<typeof checkAssignedBrand>[0]){
+    check(current())
+    await checkAssignedBrand(tx,ownerId,target,kit.brandId)
+    check(current())
+  }}
+  return {stamp,invalidated,guard,authorizationStamp,current:inspect,async references(){
     check(actorId===ownerId)
     const {record}=await inspect()
     return {state:'available',use:'sales',purpose:record.segment.purpose,

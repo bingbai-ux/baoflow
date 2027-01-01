@@ -42,9 +42,15 @@ const same=(left:unknown,right:unknown)=>stableRecord(left)===stableRecord(right
 // Scope the archive to this request and its current server connection. A
 // reused request number must never acquire another person's stored decision.
 function connect(runtime:SalesRuntime){
-  const archives=new Map<string,{db:Database;stamp:string;archive:GrowthArchive}>()
+  const reader=runtime.brandLibrary
+  const archives=new Map<string,{db:Database;stamp:string;archive:GrowthArchive
+    assignment:DraftAssignment;guard?:Awaited<ReturnType<typeof bindBrandLibrary>>['guard']}>()
+  function brandFor(a:DraftAssignment){
+    const row=archives.get(a.requestId)
+    return row&&runtime.brandLibrary===reader&&same(row.assignment,a)?row.guard:null
+  }
   return {
-    policy:runtime.policy,planner:runtime.planner,ownerDb:actor=>runtime.ownerDb(actor),
+    brandFor,policy:runtime.policy,planner:runtime.planner,ownerDb:actor=>runtime.ownerDb(actor),
     ...('companyEvidence' in runtime?{companyEvidence:runtime.companyEvidence}:{}),
     reviewRequest:(...args)=>runtime.reviewRequest(...args),
     async resolve(request,actor){
@@ -64,13 +70,15 @@ function connect(runtime:SalesRuntime){
       const lead=target.lead
       const event={kind:'lead.review',eventId:request,sourceId:lead.leadId,revision:lead.version,
         occurredAt:material.occurredAt,lead} as const
-      const library=runtime.brandLibrary===undefined?null:
-        await bindBrandLibrary(runtime.brandLibrary,actor,saved,db,material,event,runtime.policy.knowledge)
+      if(runtime.brandLibrary!==reader)return null
+      const library=reader===undefined?null:
+        await bindBrandLibrary(reader,actor,saved,db,material,event,runtime.policy.knowledge)
+      if(runtime.brandLibrary!==reader)return null
       const stamp=stableRecord([saved,material.occurredAt,library?.stamp])
       const existing=archives.get(request)
       if(existing&&(existing.db!==db||existing.stamp!==stamp))return null
-      const archive=existing?.archive??createCrmArchive(db,runtime.storage,saved,library?.invalidated)
-      archives.set(request,{db,stamp,archive})
+      const archive=existing?.archive??createCrmArchive(db,runtime.storage,saved,library?.invalidated,library?.guard.pin)
+      archives.set(request,{db,stamp,archive,assignment:saved,guard:library?.guard})
       return {
         target,ownerDb:db,archive,event,references:library?.references,
         current:library?.current??(()=>material.current()),
@@ -78,7 +86,7 @@ function connect(runtime:SalesRuntime){
         research:material.research?.bind(material),
       }
     },
-  } satisfies CaseDrafts
+  } satisfies CaseDrafts & {brandFor:typeof brandFor}
 }
 
 // Without the assigned storage, the existing authenticated consultation and
@@ -111,7 +119,7 @@ export function createSalesWorkflow(runtime:SalesRuntime|null=null,identify:type
     await readCrmFields(db,actor,target)
     return {actor,target,db,jobs:createDraftJobs(db,runtime.storage.registry,actor)}
   }
-  const continuation=bindSalesFollow(runtime,follow,identify,context,inbox.salesResult,communication.review)
+  const continuation=bindSalesFollow(runtime,follow,identify,context,inbox.salesResult,communication.review,services?.brandFor)
 
   async function request(dealId:string){
     let writing=false
@@ -268,7 +276,9 @@ export function createSalesWorkflow(runtime:SalesRuntime|null=null,identify:type
         !['queued','running','done'].includes(ticket.lease.status))return held
       const task=await services.resolve(ticket.assignment.requestId,actor.actorId)
       if(!task?.references||!same(task.target,target)||(await identify())?.actor!==actor.actorId)return held
-      return await task.references()
+      const result=await task.references()
+      if((await identify())?.actor!==actor.actorId||!services.brandFor(ticket.assignment)?.current())return held
+      return result
     }catch{return held}
   }
   return {inbox,communication,request,lookup,claimDraft,recover,processClaim,caseTask,caseGuidance,brandTask,...continuation}

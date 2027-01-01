@@ -47,13 +47,15 @@ function verify(ok:unknown):asserts ok{
 const denied=async():Promise<never>=>{throw new CrmReadError('permission')}
 
 export function createCrmArchive(db:Database,storage:CrmArchiveStore,input:DraftAssignment,
-  references?:AbortSignal):GrowthArchive{
+  references?:AbortSignal,checkBrand?:(tx:Transaction)=>Promise<void>):GrowthArchive{
   const a=structuredClone(input),job=draftJob(a),registry=storage.registry
   const owner={actorId:a.ownerId,role:'sales'} as const
   const scope=(tx:Transaction)=>registry.lockScope(tx,a)
   async function pin(tx:Transaction){
     const active=await pinDraft(tx,registry,a)
     if(!references)return active
+    requireActive(active,references)
+    await checkBrand?.(tx)
     requireActive(active,references)
     return AbortSignal.any([active,references])
   }

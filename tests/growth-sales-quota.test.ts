@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { bindBrandLibrary, type BrandReader } from '../src/lib/growth/brand-library'
+import { bindSalesFollow } from '../src/lib/growth/sales-follow'
+import type { SalesRuntime } from '../src/lib/growth/workflow'
 import { createCrmArchive, type ArchiveSnapshot, type CrmArchiveStore } from '../src/lib/growth/crm-archive'
 import type { Database, Transaction } from '../src/lib/growth/crm-save'
 import { AgentExercise } from '../src/lib/growth/engine'
@@ -16,6 +19,8 @@ function example(change?:'other'|'missing'|'already'|'expired'|'stop'|'absent'|'
   const assigned={ownerId,requestId,reviewerId:reviewer.actorId,target}
   const signal=new AbortController().signal
   let at=now,runs=0
+  let library:Awaited<ReturnType<typeof bindBrandLibrary>>|undefined
+  const records={sameBrand:true,saves:0}
   let row:ArchiveSnapshot={policy:pilot,stopped:change==='stop',units:0,calls:0,receipt:null,
     quota:change==='absent'?null:{terms:{ownerId:change==='other'?id(846):ownerId,assignment:'sales',
       revision:1,policyVersion:pilot.version,validFrom:now-1,validUntil:now+1000,
@@ -25,6 +30,17 @@ function example(change?:'other'|'missing'|'already'|'expired'|'stop'|'absent'|'
     const result=(...rows:unknown[])=>({rows:rows as T[]})
     if(sql.includes('pg_catalog.pg_settings'))return result({locks:args![0],statement:args![0]})
     if(sql.includes('set_config')||sql.startsWith('savepoint'))return result()
+    if(sql.includes('d.brand_id is not distinct')){
+      assert.deepEqual(args,[target.dealId,ownerId,event.lead.leadId,event.revision,event.lead.clientId,
+        event.lead.contactId,'unbranded',target.evidenceVersion])
+      return records.sameBrand?result({}):result()
+    }
+    if(sql.includes('public.save_sales_lead_v1')){
+      records.saves++
+      return result({result:{lead_id:event.lead.leadId,version:event.revision+1,deal_id:null}})
+    }
+    if(sql.includes('select e.next_action,e.due_on::text'))
+      return result({next_action:'数量を社内で確認',due_on:'2027-01-08'})
     if(sql.includes('sales_lead_queue'))return result({owner:ownerId,evidenceVersion:1,permission:live.decision,
       agreed:false,intakeOwner:ownerId,recordedAt:event.occurredAt})
     if(sql.includes('id::text,owner_id'))return result({...live.lease,id:'42',started:now,finished:now,live:true})
@@ -72,10 +88,10 @@ function example(change?:'other'|'missing'|'already'|'expired'|'stop'|'absent'|'
     },
   }
   function flow(reviewing=false){
-    const source:SalesSource={archive:createCrmArchive(db,storage,assigned),crmTarget:target,
+    const source:SalesSource={archive:createCrmArchive(db,storage,assigned,library?.invalidated,library?.guard.pin),crmTarget:target,
       initialAssignment:async()=>signal,reviewAssignment:reviewing?async()=>signal:undefined,
-      now:()=>at,authorizationStamp:()=>live.authorizationStamp(),
-      current:()=>live.current(),growth:()=>live.growth(),lookup:j=>live.lookup(j)}
+      now:()=>at,authorizationStamp:library?.authorizationStamp??(()=>live.authorizationStamp()),
+      current:library?.current??(()=>live.current()),growth:()=>live.growth(),lookup:j=>live.lookup(j)}
     return new SalesFlow(new AgentExercise(pilot),source,{...mockPlanner,async generate(input:DraftInput,abort){
       runs++
       const q=row.quota!
@@ -87,7 +103,11 @@ function example(change?:'other'|'missing'|'already'|'expired'|'stop'|'absent'|'
       return mockPlanner.generate(input,abort)
     }})
   }
-  return {flow,state:()=>({row,runs,status:live.lease!.status}),async first(){
+  async function bind(reader:BrandReader,actor:string){
+    library=await bindBrandLibrary(reader,actor,assigned,tx,live,event,pilot.knowledge)
+    return library
+  }
+  return {flow,bind,assigned,storage,records,db:{...db,...tx},live,state:()=>({row,runs,status:live.lease!.status}),async first(){
     await createDraftJobs(db,storage.registry,sales).claim(assigned,live.lease!)
     return flow().prepare(event,sales)
   }}
@@ -109,6 +129,57 @@ test('営業 | 共通受付から担当枠を確保し実費の原本で一度�
   await owner.reopen(event,sales)
   assert.deepEqual(await owner.handoff(sales,event.eventId),event.lead)
   assert.deepEqual(sample.state().row.quota,row.quota)
+})
+
+test('営業 | 同一の素材版で審査・引取・予定保存。案件のブランド変更と許諾撤回で旧予定を停止',async()=>{
+  const sample=example()
+  const {assigned,records,db,live,storage}=sample
+  const {target,ownerId}=assigned
+  const {dealId}=target
+  const scope={clientId:event.lead.clientId,brandId:null,guide:live.record.guide,use:'sales'} as const
+  const approval=new AbortController()
+  const item={...scope,reference:id(875),revision:2,approved:true,validUntil:'2027-01-08T00:00:00Z'}
+  const edition={...scope,revision:4,approved:true,forbidden:['無料保証'],materials:[item],examples:[],
+    invalidated:approval.signal}
+  const reader:BrandReader=async()=>edition
+  await assert.rejects(sample.bind(async()=>({...edition,materials:[{...item,clientId:id(876)}]}),ownerId))
+  await sample.bind(reader,ownerId)
+  await sample.first()
+  await sample.bind(reader,reviewer.actorId)
+  const review=sample.flow(true)
+  await review.reopen(event,reviewer)
+  await review.review(reviewer,event.eventId,accepted)
+  const kit=await sample.bind(reader,ownerId)
+  const owner=sample.flow()
+  await owner.reopen(event,sales)
+  await owner.handoff(sales,event.eventId)
+  const result=await sample.flow().salesResult(event,sales)
+  assert.ok(result&&result.receivedAt&&result.rightsUntil===item.validUntil)
+  const unused=async():Promise<never>=>assert.fail('照会と予定保存のみ')
+  const runtime:SalesRuntime={storage,policy:pilot,planner:mockPlanner,brandLibrary:reader,
+    ownerDb:unused,proposed:unused,reviewRequest:unused,materials:unused}
+  const login=async()=>({actor:ownerId,db:{} as never})
+  let change=false
+  const commands=bindSalesFollow(runtime,{
+    async inspect(){return 'unsent'},async begin(){
+      records.sameBrand=!change
+      return new AbortController().signal
+    },
+  },login,async()=>({db,actor:sales,target}),async()=>({...result,state:'recorded' as const,reason:null,
+    action:'brief' as const,next:'sales' as const,dueOn:null,canContact:false,canOrder:false,canReuse:false}),
+  unused,()=>kit.guard)
+  const form=await commands.followUp(dealId)
+  assert.equal(form.state,'ready')
+  const save=()=>commands.recordFollowUp(dealId,{version:form.version,nextAction:'数量を社内で確認',dueOn:'2027-01-08'})
+  change=true
+  assert.equal((await save()).state,'hold')
+  assert.equal(records.saves,0)
+  change=false
+  records.sameBrand=true
+  assert.equal((await save()).state,'saved')
+  approval.abort()
+  assert.equal((await commands.followUp(dealId)).state,'hold')
+  assert.equal(records.saves,1)
 })
 
 test('営業 | 予算なし、別担当、上限超過、停止は作成前に拒否。期限・費用欠測・他受付で使用済みなら予約維持',async()=>{

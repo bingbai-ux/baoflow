@@ -1062,6 +1062,28 @@ async function caseRecovery(left,right,writer,sample,signIn,signInReviewer){
   await admin.signOut()
 }
 
+// Synthetic internal-text grant for this accepted assignment only. The
+// reviewer may verify the same edition. No reusable example was issued.
+function salesMaterials(assignment,evidence,record){
+  const grant=new AbortController()
+  const original=structuredClone(assignment)
+  const scope={clientId:original.target.lead.clientId,brandId:evidence.brand_id,
+    guide:structuredClone(record.guide),use:'sales'}
+  const validUntil=new Date(Date.now()+day/2).toISOString()
+  const material={...scope,reference:'synthetic-cup',revision:2,approved:true,validUntil}
+  const kit={...scope,revision:3,approved:true,forbidden:['無料保証'],materials:[material],examples:[]}
+  const expected={state:'available',purpose:record.segment.purpose,use:scope.use,brandVersion:record.brandVersion,
+    revision:kit.revision,validUntil,materials:[{reference:material.reference,revision:material.revision}],
+    forbidden:kit.forbidden,examples:[],canReuse:false,canContact:false,canOrder:false}
+  let reads=0
+  return {expected,grant,reads:()=>reads,async brandLibrary(actor,a){
+    assert.ok(actor===original.ownerId||actor===original.reviewerId)
+    assert.deepEqual(a,original)
+    reads++
+    return {...kit,invalidated:grant.signal}
+  }}
+}
+
 async function caseWorkflow(openSession,left,right,crm,writer,sample,another,signIn,signInReviewer,signInDirector){
   const {workflowStore}=require('./fixtures/growth-workflow.ts')
   const {paperCup}=require('./fixtures/standard-cup.ts')
@@ -1165,8 +1187,9 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
   }
   // Bind only the accepted edition. Select the owner's connection and
   // contact reader before binding so they keep the same transaction guards.
+  const materials=salesAssigned?salesMaterials(assignment,evidence,record):null
   const issuer=assignedOnly?{...assignedSource(left,assignment,readEvidence,revoked.signal),
-    ownerId:assignment.ownerId,dealId}:null
+    ...(materials?{brandLibrary:materials.brandLibrary}:{}),ownerId:assignment.ownerId,dealId}:null
   function source(db=left,communication){
     if(!issuer)return null
     const owner=db===left&&!communication?issuer:{...issuer,db,communication}
@@ -1206,6 +1229,9 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
   assert.deepEqual(request,admission)
   assert.deepEqual(await asSeller.request(dealId),admission)
   if(salesAssigned){
+    step='case / only the assigned seller may consult the approved sales material'
+    assert.equal((await asReviewer.brandTask(dealId)).state,'hold')
+    assert.deepEqual(await asSeller.brandTask(dealId),materials.expected)
     // A recorded request opens only its own registered company sources.
     // The record here has no separate declaration or published documents.
     const reads=[]
@@ -1306,6 +1332,13 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
   assert.equal(result.action,'open')
   assert.equal((await reopened.caseTask(dealId)).note,'審査済み・引取前')
   assert.equal(result.receivedAt,null)
+  if(salesAssigned){
+    step='case / review and handoff retain the shorter material licence on a fresh login'
+    assert.deepEqual(await reopened.brandTask(dealId),materials.expected)
+    assert.deepEqual(await reopened.inbox.brandReview(dealId),{...safe,state:'recorded',decision:'recommend',canReuse:false})
+    assert.deepEqual([result.brandVersion,result.rightsUntil],
+      [materials.expected.brandVersion,materials.expected.validUntil])
+  }
   assert.equal('text' in result,false)
   const ready=await submit(reentry,open)
   phase('open for sales',ready)
@@ -1476,6 +1509,29 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
   const form={action:'record',version:editable.version,nextAction:'納品予定の根拠を社内で照合',dueOn:'2027-01-08'}
   const revision=lead.version+1
   assert.deepEqual(await submit(reentry,form,null),denied)
+  if(salesAssigned){
+    step='case / withdrawal during the unsent check stops recording, keeps the handoff receipt'
+    // Retire one reader's access while its command is in flight. Do not
+    // restore that signal or revoke the current edition for the other reader.
+    const access=new AbortController()
+    const scoped={...issuer,async brandLibrary(actor,a){
+      const kit=await issuer.brandLibrary(actor,a)
+      return {...kit,invalidated:AbortSignal.any([kit.invalidated,access.signal])}
+    },async delivery(...args){
+      const proof=await issuer.delivery(...args)
+      access.abort()
+      return proof
+    }}
+    const consult=createAssignedSalesCase(async(staff,selected)=>
+      staff.actor===assignment.ownerId&&selected===dealId?bindIssuedSales(assignment,()=>scoped):null,reentry.identify)
+    assert.deepEqual(await consult({...form,dealId}),denied)
+    assert.equal(access.signal.aborted,true)
+    const prior=materials.reads()
+    assert.deepEqual(await consult({...receiptState,dealId}),{state:'receipts',handoff:handoffId,
+      schedule:{state:'unknown',requestId:null}})
+    assert.equal(materials.reads(),prior)
+    step='case / current approved material and authenticated owner save the one follow event'
+  }
   const response=await submit(reentry,form)
   phase('follow-up receipt',response)
   assert.deepEqual(response,receipt)
@@ -1522,8 +1578,15 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
   const resumed=createSalesWorkflow(runtime,fresh.identify,permit)
   const entry={state:'recorded',nextAction:form.nextAction,dueOn:form.dueOn}
   assert.deepEqual(await submit(fresh,lookup,null),entry)
-  if(salesAssigned)assert.deepEqual(await submit(fresh,receiptState,null),{
-    state:'receipts',handoff:handoffId,schedule:{state:'saved',requestId:used}})
+  if(salesAssigned){
+    step='case / retired material cannot reopen text, the original receipts need no new licence'
+    materials.grant.abort()
+    const prior=materials.reads()
+    assert.deepEqual(await submit(fresh,receiptState,null),{
+      state:'receipts',handoff:handoffId,schedule:{state:'saved',requestId:used}})
+    assert.equal(materials.reads(),prior)
+    assert.equal((await resumed.brandTask(dealId)).state,'hold')
+  }
   assert.deepEqual(await submit(fresh,form),denied)
   assert.deepEqual(await submit(fresh,open),denied)
   assert.equal((await resumed.caseTask(dealId)).note,'次の対応を記録済み')

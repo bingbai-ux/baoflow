@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import { validateLeadCommand, type LeadCommand } from '../leads/lead'
 import type { staffForLeads } from '../leads/repository'
 import { receiptInOrder, stableRecord } from './archive'
+import type { bindBrandLibrary } from './brand-library'
 import type { createCaseInbox } from './case-inbox'
 import type { CommunicationGuard, createCommunicationInbox } from './communication'
 import { databaseTime } from './clock'
@@ -90,8 +91,9 @@ export async function readSalesReceipts(tx:Transaction,a:DraftAssignment,advance
 export function bindSalesFollow(runtime:SalesRuntime|null,authority:FollowAuthority|undefined,
   identify:typeof staffForLeads,context:(dealId:string)=>Promise<Context|null>,
   salesResult:ReturnType<typeof createCaseInbox>['salesResult'],
-  consultation:ReturnType<typeof createCommunicationInbox>['review']){
-  const registered=runtime?.communication
+  consultation:ReturnType<typeof createCommunicationInbox>['review'],
+  brandFor?:(a:DraftAssignment)=>Awaited<ReturnType<typeof bindBrandLibrary>>['guard']|null|undefined){
+  const registered=runtime?.communication,library=runtime?.brandLibrary
   async function run(dealId:string,input?:Input,retain?:(current:()=>boolean)=>void){
     if(!runtime||!canonicalId(dealId))return hold('unavailable')
     const {storage}=runtime
@@ -117,7 +119,11 @@ export function bindSalesFollow(runtime:SalesRuntime|null,authority:FollowAuthor
       const result=await salesResult(dealId)
       if(result.state!=='recorded'||result.decision!=='recommend'||result.receivedAt===null||
         result.revision!==target.lead.version||result.unconfirmed.length)return hold('changed')
-      if(!authority||runtime.communication!==registered)return hold('unavailable')
+      if(!authority||runtime.communication!==registered||runtime.brandLibrary!==library)return hold('unavailable')
+      // The existing result resolved this exact draft. Do not require a
+      // new material grant to recover an already saved event above.
+      const brand=library&&brandFor?.(a)
+      if(library&&!brand?.current())return hold('access')
       // The #9 note explicitly says "unsent". A registered communication
       // record can veto it, never issue a concession on the owner's behalf.
       let contact:CommunicationGuard|undefined,edition:string|undefined
@@ -128,7 +134,8 @@ export function bindSalesFollow(runtime:SalesRuntime|null,authority:FollowAuthor
         }})
         if(history.state!=='review'||!contact||!contact.current())return hold('access')
       }
-      const current=()=>runtime.communication===registered&&(!contact||contact.current())
+      const current=()=>runtime.communication===registered&&(!contact||contact.current())&&
+        runtime.brandLibrary===library&&(!brand||brand.current())
       const requestId=followId(a)
       const scope={requestId,assignment:a,receivedAt:result.receivedAt}
       const eligible=await authority.inspect(structuredClone(scope))
@@ -138,7 +145,7 @@ export function bindSalesFollow(runtime:SalesRuntime|null,authority:FollowAuthor
       // Reread before entering the owner's transaction. Only synchronous
       // invalidation checks are permitted while holding its locks.
       if((contact&&!await contact.reread())||!current())return hold('access')
-      const version=digest(edition?[scope,result,edition]:[scope,result])
+      const version=digest([scope,result,...(edition?[edition]:[]),...(brand?[{brand:brand.stamp}]:[])])
       if(!input){
         retain?.(current)
         return {...limits,state:'ready',version,dueOn:result.dueOn} as const
@@ -154,6 +161,7 @@ export function bindSalesFollow(runtime:SalesRuntime|null,authority:FollowAuthor
         const locked=await storage.registry.lockScope(tx,a)
         requireActive(gate,locked)
         const pin=await pinDraft(tx,storage.registry,a)
+        if(brand)await brand.pin(tx)
         const work=await draftReceipt(tx,a)
         const snapshot=await storage.lock(tx,a)
         const {receipt:r,stopped,policy}=snapshot
