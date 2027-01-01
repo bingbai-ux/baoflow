@@ -51,7 +51,7 @@ async function issued(db:SupabaseClient,client:string,month:string){
     doc.document_type==='storage_invoice' && doc.version===s.version && doc.document_number===s.document_number &&
     id(s.document_number) && s.document_number.startsWith(prefix) && /^\d{3,}$/.test(s.document_number.slice(prefix.length)) &&
     s.input.issue_date<=new Date(s.created_at).toLocaleDateString('sv-SE',{timeZone:'Asia/Tokyo'}) &&
-    Date.parse(s.created_at)<=Date.now() &&
+    issuedAt<=BigInt(Date.now())*BigInt(1_000_000) &&
     [row.created_at,row.updated_at,doc.created_at,doc.updated_at,doc.issued_at].every(t=>instantNs(t,reason)===issuedAt),reason)
   check(doc.client_id===client && doc.bill_client===client && doc.snapshot_version===s.version &&
     doc.bill_version===s.version && doc.bill_number===s.document_number && doc.bill_created===s.created_at &&

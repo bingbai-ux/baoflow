@@ -107,6 +107,23 @@ test('月の誤り・未認証・権限外・担当外のときは法人請求�
   }
 })
 
+test('DBの発行時刻が先の間だけ保留し、発行済みの原本をそのまま再照合する',async t=>{
+  const x=example(),{row}=x
+  const stamp='2026-01-05T00:00:00.033001Z'
+  row.created_at=row.updated_at=row.snapshot.created_at=stamp
+  row.document.created_at=row.document.updated_at=row.document.issued_at=stamp
+  row.document.metadata.snapshot.created_at=stamp
+  const initial=structuredClone(x),issuedMs=Date.parse(stamp)
+  let current=issuedMs-33
+  t.mock.method(Date,'now',()=>current)
+  assert.deepEqual(await local(x).read(),held)
+  current=issuedMs
+  assert.deepEqual(await local(x).read(),held)
+  current=issuedMs+1
+  assert.deepEqual(await local(x).read(),expected)
+  assert.deepEqual(x,initial)
+})
+
 test('別法人・未発行・取消・件数不明・版や費目の不一致では金額を返さない',async()=>{
   const changes:((x:Data)=>void)[]=[
     x=>x.missing=true,x=>x.count=null,x=>x.count=2,x=>x.row.client_id=other,x=>x.row.snapshot.client.id=other,
