@@ -1,0 +1,215 @@
+import { isDeepStrictEqual as same } from 'node:util'
+import type { SupabaseClient } from '@supabase/supabase-js'
+import type { QcContext, QcReview, QcSubmission } from '../factory-workflow/qc-types'
+import { factoryTask } from '../factory-workflow/work'
+import { inspectionTotals, isStaffOrder, type Queue, type StaffOrder } from '../fulfillment/model'
+import { artworkId } from '../process/artwork'
+import { reviewForOrder, type FactoryMarks } from '../process/factory-review'
+import { isQuantityUnit, SPEC_TEMPLATES, type QuantityUnit, type SpecKind } from '../process/package-spec'
+import type { ProductionSelection } from './packing-check'
+
+const restrictions = { purchase: false, manufacture: false, ship: false } as const
+const held = Object.freeze({ state: 'held', ...restrictions, next: '担当案件と選択中の発注の最新記録を再確認' } as const)
+const uuid = (x: unknown): x is string => typeof x === 'string' && artworkId.test(x)
+const count = (n: number) => Number.isSafeInteger(n) && n >= 0
+const exact = { count: 'exact' } as const
+
+function requireRecord(ok: unknown): asserts ok {
+  if (!ok) throw Error('Purchase quality records unavailable or inconsistent')
+}
+
+async function rows<T>(query: PromiseLike<{ data: T[] | null; count: number | null; error: unknown }>) {
+  const result = await query
+  requireRecord(!result.error && Array.isArray(result.data) && result.data.length === result.count)
+  return result.data
+}
+
+async function one<T>(query: Parameters<typeof rows<T>>[0]) {
+  const records = await rows(query)
+  requireRecord(records.length === 1)
+  return records[0]
+}
+
+// Same assigned salesperson and explicit selection as readProductionCheck.
+// Neither the factory nor the specification may be supplied by a browser.
+async function assigned(db: SupabaseClient, key: ProductionSelection) {
+  const auth = await db.auth.getUser()
+  const user = auth.data?.user?.id
+  requireRecord(!auth.error && uuid(user))
+  const profile = await one(db.from('profiles').select('id,role', exact).eq('id', user))
+  requireRecord(profile.id === user && profile.role === 'sales')
+  const deal = await one(db.from('deals').select('id,sales_user_id,client_id,archived_at', exact).eq('id', key.id))
+  requireRecord(deal.id === key.id && deal.sales_user_id === user && uuid(deal.client_id) && deal.archived_at === null)
+  return { user, company: deal.client_id }
+}
+
+async function purchase(db: SupabaseClient, key: ProductionSelection) {
+  const po = await one(db.from('factory_purchase_orders').select(`
+    id,deal_id,status,factory_id,source_quote_id,quantity,units:snapshot->quantity,unit:snapshot->>quantity_unit,
+    variant:snapshot->>variant_id,revision:snapshot->>spec_revision,kind:snapshot->specification->>template,
+    sample:snapshot->sample_required,inspection:snapshot->food_inspection_required`, exact)
+    .eq('deal_id', key.id).eq('id', key.order))
+  requireRecord(po.id === key.order && po.deal_id === key.id && po.status === 'ordered' && uuid(po.factory_id) &&
+    uuid(po.source_quote_id) && uuid(po.variant) && uuid(po.revision) && isQuantityUnit(po.unit) &&
+    count(po.quantity) && po.quantity > 0 && po.quantity === po.units && Object.hasOwn(SPEC_TEMPLATES, po.kind) &&
+    (po.sample === null || typeof po.sample === 'boolean') && (po.inspection === null || typeof po.inspection === 'boolean'))
+  return { ...po, unit: po.unit as QuantityUnit, kind: po.kind as SpecKind }
+}
+type Purchase = Awaited<ReturnType<typeof purchase>>
+
+// The existing factory_qc_context returns full table rows in descending version
+// order. Keep only the scoped decisions, never asset paths, notes or reviewers.
+type History = Omit<QcContext, 'submissions' | 'reviews'> & {
+  submissions: (QcSubmission & { order_id: string })[]
+  reviews: (QcReview & { order_id: string })[]
+}
+
+function inspection(po: Purchase, qc: History, order: StaffOrder) {
+  requireRecord(Array.isArray(qc.submissions) && Array.isArray(qc.reviews) && count(order.approved) &&
+    order.approved <= po.quantity && qc.approved_quantity === order.approved && typeof order.qc_current === 'boolean')
+  const reviews = new Map(qc.reviews.map(r => [r.submission_id, r]))
+  const versions = new Map<string, number>()
+  requireRecord(reviews.size === qc.reviews.length)
+  let approved = 0, lastApproval: QcSubmission | undefined, lastReset = 0
+  const rounds = [...qc.submissions].reverse().map((s, index) => {
+    requireRecord(s.order_id === po.id && uuid(s.id) && !versions.has(s.id) && s.version === index + 1 &&
+      count(s.quantity) && s.quantity > approved && s.quantity <= po.quantity)
+    const r = reviews.get(s.id)
+    requireRecord(r ? r.order_id === po.id && (r.decision === 'approved' || r.decision === 'rejected') &&
+      (r.rejection_scope === 'all' || r.rejection_scope === 'new_quantity') : index === qc.submissions.length - 1)
+    reviews.delete(s.id)
+    versions.set(s.id, s.version)
+    // Quantities are cumulative. Rejection of only the increment leaves the
+    // previous approval intact; an all-quantity rejection also affects old lots.
+    if (r?.decision === 'approved') {
+      approved = s.quantity
+      lastApproval = s
+    } else if (r?.rejection_scope === 'all') {
+      approved = 0
+      lastReset = s.version
+    }
+    return { version: s.version, quantity: s.quantity, decision: r?.decision ?? 'pending',
+      scope: r?.decision === 'rejected' ? r.rejection_scope : null } as const
+  })
+  requireRecord(!reviews.size && approved === order.approved && (lastApproval?.id ?? null) === order.submission_id &&
+    (lastApproval?.version ?? null) === order.qc_version && (!order.qc_current || approved > 0))
+  return { rounds, versions, lastReset, approved, current: order.qc_current }
+}
+
+function delivery(order: StaffOrder) {
+  let open = 0, hadDefects = false
+  const seen = new Set<string>()
+  for (const plan of order.plans) {
+    requireRecord(uuid(plan.id) && !seen.has(plan.id) && Array.isArray(plan.inspections) && Array.isArray(plan.open) &&
+      plan.open.every(item => count(item.defective) && item.defective > 0))
+    seen.add(plan.id)
+    const totals = inspectionTotals(plan)
+    requireRecord(totals && count(totals.remaining) && count(totals.held))
+    open += totals.held
+    hadDefects ||= plan.inspections.some(item => item.defective > 0)
+  }
+  return { open, hadDefects }
+}
+
+async function records(db: SupabaseClient, po: Purchase) {
+  const [choices, qc, queue, lots, samples] = await Promise.all([
+    db.rpc('phase1_factory_choices', {}, exact).select('id,marks').eq('id', po.factory_id),
+    db.rpc('factory_qc_context', { p_order_id: po.id }),
+    db.rpc('fulfillment_context_v1', { p_deal_id: po.deal_id, p_order_id: po.id }),
+    rows(db.from('fulfillment_lots').select('id,deal_id,order_id,submission_id,quantity,unit', exact)
+      .eq('order_id', po.id).order('id')),
+    po.sample === true ? rows(db.from('production_sample_rounds').select('deal_id,round,result', exact)
+      .eq('deal_id', po.deal_id).order('round', { ascending: false })) : [],
+  ])
+  requireRecord(!choices.error && choices.count === 1 && Array.isArray(choices.data) && choices.data.length === 1)
+  const [factory] = choices.data
+  const marks = factory.marks as FactoryMarks
+  const mark = marks?.[po.kind]
+  requireRecord(factory.id === po.factory_id && marks && typeof marks === 'object' && !Array.isArray(marks) &&
+    (!marks.all || (count(marks.all.revision) && marks.all.revision > 0 && ['hold', 'cleared'].includes(marks.all.decision))) &&
+    (!mark || (count(mark.revision) && mark.revision > 0 && ['approved', 'hold', 'checking', 'expired'].includes(mark.decision))))
+  const assessment = reviewForOrder(marks, po.kind, po.unit)
+  const { actor, order } = queue.data as Queue
+  requireRecord(assessment && !queue.error && !qc.error && actor === 'staff' && order && isStaffOrder(order) &&
+    order.id === po.id && order.deal_id === po.deal_id && order.spec_revision === po.revision &&
+    order.unit === po.unit && order.quantity === po.quantity && order.inspection_required === po.inspection &&
+    typeof order.production === 'boolean' && Array.isArray(order.lots) && Array.isArray(order.plans))
+  const { rounds, versions, lastReset, approved, current } = inspection(po, qc.data, order)
+  const received = delivery(order)
+  const lotById = new Map(order.lots.map(lot => [lot.id, lot]))
+  requireRecord(lotById.size === order.lots.length && lots.length === order.lots.length)
+  let allocated = 0, recheck = 0
+  const links = lots.map(lot => {
+    const saved = lotById.get(lot.id)
+    const version = versions.get(lot.submission_id)
+    requireRecord(uuid(lot.id) && saved && saved.physical_check?.trim() && saved.quantity === lot.quantity &&
+      count(lot.quantity) && lot.quantity > 0 && lot.order_id === po.id && lot.deal_id === po.deal_id &&
+      lot.unit === po.unit && version && rounds[version - 1].decision === 'approved')
+    lotById.delete(lot.id)
+    allocated += lot.quantity
+    if (version < lastReset) recheck += lot.quantity
+    return { id: lot.id, version, quantity: lot.quantity }
+  })
+  requireRecord(allocated <= po.quantity && allocated - recheck <= approved)
+  // production_sample_rounds is deal-scoped. Even an approved round does
+  // not identify a physical sample for this PO or this specification.
+  const sample = samples[0]
+  requireRecord(!sample || (sample.deal_id === po.deal_id && sample.round === samples.length &&
+    (sample.result === null || sample.result === 'approved' || sample.result === 'revise')))
+  const food = order.food as (StaffOrder['food'] & { order_id: string; spec_revision: string }) | null
+  requireRecord(!food?.id || (food.order_id === po.id && food.spec_revision === po.revision &&
+    typeof food.approved === 'boolean' && (!food.approved || food.inspection_required === true ||
+      (food.inspection_required === false && po.inspection === false))))
+  const latest = rounds.at(-1)
+  const rejection = rounds.findLast(row => row.decision === 'rejected')
+  const incident = !!rejection || received.hadDefects || received.open > 0
+  const required = food?.approved ? food.inspection_required : po.inspection
+  function next() {
+    if (received.open) return '顧客検収で保留中の品と対象ロットの是正状況を確認'
+    if (latest?.decision === 'rejected') return latest.scope === 'new_quantity'
+      ? '追加分の指摘箇所の是正と再提出を工場に確認' : '全数の是正と再提出を工場に確認'
+    if (latest?.decision === 'pending') return '最新の完工報告と検品写真・動画を照合'
+    if (recheck) return '全数差し戻し前のロットと再検品記録を照合'
+    if (approved && !current) return '承認時の検品資料が現在も揃っているか確認'
+    if (assessment?.blocked) return '工場の現行評価とこの発注への影響を確認'
+    if (po.sample !== false) return '対象発注のサンプル要否と現物確認の原本を照合'
+    if (!order?.production) return 'この発注の製造開始記録を確認'
+    if (!latest) return '工場の次の作業を確認（' + factoryTask('submit').ja + '）'
+    if (incident) return '是正結果と再発防止策の確認記録を照合'
+    if (allocated < approved) return '検品済み数量と製造ロットの対応を確認'
+    if (approved < po.quantity) return '工場の次の作業を確認（' + factoryTask('remaining').ja + '）'
+    if (!food?.approved) return '食品適合と試験要否の確認記録を照合'
+    if (required) return '対象規格の試験報告書原本と試験機関を確認'
+    return '対象規格に使用した設備の原本を確認'
+  }
+  return {
+    trace: { links, versions, rounds, site: marks.all, mark, sample, foodId: food?.id, plans: order.plans.map(p => p.id) },
+    result: {
+      state: 'read' as const, ...restrictions, next: next(), quantity: po.quantity, unit: po.unit,
+      factory: { newOrderReview: assessment.text, revision: mark?.revision ?? null, equipmentOriginal: 'unknown' },
+      inspection: { latest: latest ?? null, approved, current, productionRecorded: order.production },
+      lots: { count: links.length, allocated, recheck }, received,
+      followUp: { rejection: rejection ?? null, correction: incident ? 'unverified' : 'no_recorded_issue',
+        prevention: incident ? 'unverified' : 'no_recorded_issue' },
+      sample: { required: po.sample, dealRound: sample?.round ?? null, dealDecision: sample?.result ?? null, original: 'unknown' },
+      test: { required, foodRecord: food?.id ? food.approved : null, original: 'unknown', laboratory: 'unknown' },
+    } as const,
+  }
+}
+
+/** Read only. An approval in one ledger is never a shipping or manufacturing decision. */
+export async function readPurchaseQuality(db: SupabaseClient, selection: ProductionSelection) {
+  if (typeof window !== 'undefined' || !uuid(selection?.id) || !uuid(selection.order)) return held
+  const key = { id: selection.id, order: selection.order }
+  if (!same(key, selection)) return held
+  try {
+    const owner = await assigned(db, key)
+    const po = await purchase(db, key)
+    const before = structuredClone(await records(db, po))
+    if (!same(before, await records(db, po)) || !same(po, await purchase(db, key)) ||
+      !same(owner, await assigned(db, key)) || !same(selection, key)) return held
+    return before.result
+  } catch {
+    return held
+  }
+}

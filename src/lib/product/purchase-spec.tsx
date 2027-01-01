@@ -1,13 +1,28 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { PackageSpec } from '../process/package-spec'
+import { readPurchaseQuality } from './quality'
 import { readFilmOrderCheck } from './film-order'
 import { readProductionCheck, type ProductionSelection } from './packing-check'
 
-// For the selected sales-side PO. The template chooses the reader only.
-// Each reader rechecks the actual template, assignment and signed revision.
-export async function PurchaseSpec({db,selection,template}:{
-  db:SupabaseClient;selection:ProductionSelection;template:PackageSpec['template']|undefined
-}){
+// Keep the selected order visible while separating inspection approval
+// from the manufacturing and shipment decisions in the existing workflow.
+export async function PurchaseSpec(props: CheckProps){
+  const {db,selection}=props
+  const [spec,q]=await Promise.all([Specification(props),readPurchaseQuality(db,selection)])
+  if(q.state==='held')return <>{spec}<p className="hub-note">{q.next}してください。</p></>
+  const units=(n:number)=>n.toLocaleString('ja-JP')+q.unit
+  return <>{spec}
+    <details className="factory-history">
+      <summary>検品と製造ロットを確認</summary>
+      <p>検品承認 {units(q.inspection.approved)} ／ 発注 {units(q.quantity)}</p>
+      <p>ロット登録 {units(q.lots.allocated)}{q.lots.recheck>0&&'（うち再確認 '+units(q.lots.recheck)+'）'}</p>
+      <p className="hub-note">営業担当　{q.next}してください。</p>
+    </details>
+  </>
+}
+
+type CheckProps={db:SupabaseClient;selection:ProductionSelection;template:PackageSpec['template']|undefined}
+async function Specification({db,selection,template}:CheckProps){
   if(template!=='film'&&template!=='cup')return null
   const held=<p className="hub-note">発注の規格と担当を確認してください。</p>
   if(template==='film'){
