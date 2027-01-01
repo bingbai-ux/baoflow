@@ -1,0 +1,267 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { createClient, type SupabaseClient } from '@supabase/supabase-js'
+import { readFactoryReceipts, readInvoicePackets, readReceiptScope, receiptLines } from '../src/lib/finance/factory-receipts'
+
+const ref={clientId:'buyer',dealId:'deal',agreementId:'signed',seq:2}
+const today='2026-12-31'
+const terms={mode:'half_prepaid',balance_due:'after_delivery',upfront_jpy:'1394',
+  shipment_required_jpy:'1394',total_jpy:'2787',rounding:'half_upfront_ceil_yen'}
+const lines=['a','b'].map((key,i)=>({quote_id:key,quantity:100,quantity_unit:'個',
+  unit_jpy:i?15.33:10,net_jpy:i?1533:1000,price_revision:'price-'+key}))
+function packet(kind:'quotation'|'invoice'){
+  return {id:kind==='invoice'?'doc':'quote',deal_id:'deal',client_id:'buyer',document_type:kind,
+    status:'active',approval_packet_id:kind==='invoice'?'quote':null,
+    snapshot:{agreement_id:'signed',revision:'rev',total:'2787.00',company:{id:'issuer'},payment_conditions:{...terms},
+      lines:lines.map(l=>({quote_id:l.quote_id,variant_id:'v-'+l.quote_id,quantity:'100',quantity_unit:'個',
+        unit_jpy:l.unit_jpy.toFixed(4),net:String(l.net_jpy)+'.00'}))}}
+}
+const report=(key:string,n:string,value:string)=>({id:n,order_id:'po-'+key,terms_id:'t-'+key,
+  amount_usd:value,reference:'report-'+n,sent_on:'2026-12-20'})
+const receipt=(key:string,n:string,reportId:string,value:string,date='2026-12-21')=>({
+  id:n,order_id:'po-'+key,report_id:reportId,amount_usd:value,bank_reference:'receipt-'+n,received_on:date})
+
+function records(){
+  return structuredClone({
+    profiles:[{id:'staff',role:'sales'}],
+    deals:[{id:'deal',client_id:'buyer',sales_user_id:'staff',archived_at:null as string|null}],
+    order_agreements:[{id:'signed',deal_id:'deal',seq:2,status:'agreed',snapshot:{settlement:'portal',revision:'rev',
+      issuer:{id:'issuer'},subtotal_jpy:2533,tax_jpy:254,tax_rate:10,total_jpy:2787,payment_conditions:terms,lines}}],
+    client_document_packets:[packet('invoice'),packet('quotation')],
+    client_document_responses:[{packet_id:'quote',decision:'approved'}],
+    deal_quotes:lines.map(l=>({id:l.quote_id,deal_id:'deal',status:'approved',factory_id:'f-'+l.quote_id,
+      price_revision:l.price_revision,spec_revision:'spec',quantity:100,quantity_unit:'個',
+      variant_id:'v-'+l.quote_id,selling_price_jpy:String(l.unit_jpy),
+      factory_unit_price_usd:'0.1000',total_billing_jpy:String(l.net_jpy)})),
+    factory_purchase_orders:lines.map(l=>({id:'po-'+l.quote_id,deal_id:'deal',factory_id:'f-'+l.quote_id,
+      source_quote_id:l.quote_id,status:'ordered',quantity:100,unit_price_usd:'0.10',snapshot:{
+        agreement_revision:'rev',variant_id:'v-'+l.quote_id,spec_revision:'spec',quantity:100,quantity_unit:'個',unit_price_usd:'0.1000'}})),
+    factory_terms_agreements:lines.map(l=>({order_id:'po-'+l.quote_id,terms_id:'t-'+l.quote_id})),
+    factory_final_terms:lines.map(l=>({id:'t-'+l.quote_id,order_id:'po-'+l.quote_id,version:2,total_usd:'10.0000'})),
+    factory_transfer_reports:[report('a','1','6.0001'),report('a','2','3.9999'),report('b','3','10')],
+    factory_bank_acknowledgments:[receipt('a','1','1','2.0001'),receipt('a','2','1','4','2026-12-24'),
+      receipt('a','3','2','1'),receipt('b','4','3','10')]
+  })
+}
+
+// Use the installed query builder, with all input, authentication and transport in memory.
+type Tables=ReturnType<typeof records>
+type Page={table:keyof Tables;from:number;read:number;rows:unknown[];count:number}
+function local(source:Tables,visit?:(page:Page)=>void,actor:string|null='staff'){
+  const requests:Page[]=[]
+  const fake:typeof fetch=async(input,init)=>{
+    const url=new URL(String(input)),params=url.searchParams
+    const table=url.pathname.split('/').pop() as keyof Tables
+    assert.equal(init?.method,'GET')
+    assert.ok(Object.hasOwn(source,table))
+    const fields=params.get('select')!
+    assert.doesNotMatch(fields,/\*|bank_snapshot|registered_bank|snapshot->bank|contact|token|email|reference|note/)
+    let rows=source[table] as Record<string,unknown>[]
+    for(const [name,value] of params){
+      if(value.startsWith('eq.'))rows=rows.filter(row=>row[name]===value.slice(3))
+      if(value.startsWith('in.('))rows=rows.filter(row=>value.slice(4,-1).split(',').includes(String(row[name])))
+    }
+    const from=Number(params.get('offset')),limit=Number(params.get('limit'))
+    const page={table,read:requests.filter(r=>r.table===table).length+1,from,
+      rows:limit?rows.slice(from,from+limit):rows.slice(),count:rows.length}
+    requests.push(page)
+    visit?.(page)
+    const data=page.rows.map(row=>Object.fromEntries(fields.split(',').map(field=>{
+      const [first,second]=field.replace('::text','').split(':')
+      const path=(second??first).split(/->>?/)
+      const value=path.reduce<unknown>((obj,key)=>(obj as Record<string,unknown> | undefined)?.[key],row)
+      // Missing JSON paths are returned as SQL NULL by PostgREST.
+      return [first,value??null]
+    })))
+    if(!limit && data.length!==1)return new Response('{}',{status:406})
+    if(limit){
+      assert.equal(new Headers(init?.headers).get('prefer'),'count=exact')
+      assert.equal(params.get('order'),(table==='factory_terms_agreements'?'order_id':'id')+'.asc')
+    }
+    return new Response(JSON.stringify(limit?data:data[0]),{headers:{'content-range':'*/'+page.count}})
+  }
+  const client=createClient('https://example.invalid','synthetic',{
+    auth:{persistSession:false,autoRefreshToken:false,detectSessionInUrl:false},global:{fetch:fake}})
+  const db={auth:{getUser:async()=>({data:{user:actor?{id:actor}:null},error:null})},
+    from:client.from.bind(client)} as unknown as SupabaseClient
+  return {db,requests}
+}
+function held(result:Awaited<ReturnType<typeof readFactoryReceipts>>){
+  assert.equal(result.state,'held')
+  assert.deepEqual(Object.keys(result).sort(),['reason','state'])
+}
+
+test('担当の同一合意から2発注、複数送金と分割受取をUSD小数4桁で別々に返す',async()=>{
+  const source=records(),before=structuredClone(source)
+  const {db}=local(source)
+  assert.deepEqual(await readReceiptScope(db,ref),{actorId:'staff',role:'sales',revision:'rev',issuerId:'issuer',
+    totalJpy:2787,lines,paymentConditions:terms})
+  const result=await readFactoryReceipts(db,ref,today)
+  assert.deepEqual(result,{state:'read',orders:[
+    {orderId:'po-a',currency:'USD',reportedUsd:'10.0000',receivedUsd:'7.0001',reports:[
+      {sentOn:'2026-12-20',amountUsd:'6.0001',receipts:[
+        {receivedOn:'2026-12-21',amountUsd:'2.0001'},{receivedOn:'2026-12-24',amountUsd:'4.0000'}]},
+      {sentOn:'2026-12-20',amountUsd:'3.9999',receipts:[{receivedOn:'2026-12-21',amountUsd:'1.0000'}]}]},
+    {orderId:'po-b',currency:'USD',reportedUsd:'10.0000',receivedUsd:'10.0000',reports:[
+      {sentOn:'2026-12-20',amountUsd:'10.0000',receipts:[{receivedOn:'2026-12-21',amountUsd:'10.0000'}]}]}
+  ]})
+  assert.deepEqual(source,before)
+})
+
+test('送金未報告と未着金にゼロを作らず、顧客入金・返金や自社明細を読まない',async()=>{
+  const source=records()
+  source.profiles[0].role='admin'
+  source.factory_bank_acknowledgments=[]
+  source.factory_transfer_reports.pop()
+  const {db,requests}=local(source)
+  const result=await readFactoryReceipts(db,ref,today)
+  assert.equal(result.state,'read')
+  assert.deepEqual(result.orders.map(r=>[r.reportedUsd,r.receivedUsd]),[['10.0000',null],[null,null]])
+  assert.equal(requests.some(r=>/payment|refund|statement/.test(r.table)),false)
+})
+
+test('採用順を維持し末尾ゼロを許容。明細の欠落・重複、単価や小計の微差は見逃さない',async()=>{
+  const source=records()
+  const scope=await readReceiptScope(local(source).db,ref)
+  const rows=source.client_document_packets[0].snapshot.lines
+  const [a,b]=rows
+  const expected=[{quoteId:'a',variantId:'v-a'},{quoteId:'b',variantId:'v-b'}]
+  assert.deepEqual(receiptLines(scope,rows),expected)
+  assert.deepEqual(await readInvoicePackets(local(source).db,ref,scope),{id:'doc',approvalId:'quote',lines:expected})
+  for(const invalid of [null,{},[],[a],[a,a],[b,a],[a,b,a],[a,undefined],[a,{...b,variant_id:a.variant_id}],
+    ...[{quote_id:'other'},{variant_id:null},{quantity:'101'},{quantity:100},{quantity_unit:'箱'},
+      {unit_jpy:15.33},{unit_jpy:'15.3300000000000001'},{unit_jpy:'15.33e0'},{unit_jpy:'15.34'},
+      {net:'1533.000000000000001'},{net:'1534'},{net:' 1533'},{net:null}].map(update=>[a,{...b,...update}])
+  ])assert.throws(()=>receiptLines(scope,invalid))
+})
+
+test('同額の別明細・別規格、未承認や引継ぎのある請求は工場の送金記録を読む前に保留',async()=>{
+  for(const [i,change] of [
+    (s:Tables)=>s.order_agreements[0].snapshot.lines[0].unit_jpy=0,
+    (s:Tables)=>s.order_agreements[0].snapshot.lines[0].quote_id='different',
+    (s:Tables)=>s.client_document_packets[0].snapshot.lines[0].quote_id='different',
+    (s:Tables)=>s.client_document_packets[1].snapshot.lines.reverse(),
+    (s:Tables)=>s.client_document_packets[1].snapshot.lines[0].variant_id='different',
+    (s:Tables)=>s.factory_purchase_orders[0].snapshot.variant_id='other',
+    (s:Tables)=>s.deal_quotes[0].variant_id='other',
+    (s:Tables)=>{s.deal_quotes[0].variant_id=s.factory_purchase_orders[0].snapshot.variant_id='other'},
+    (s:Tables)=>s.deal_quotes[0].selling_price_jpy='10.0000000000000001',
+    (s:Tables)=>s.deal_quotes[0].total_billing_jpy='1001',
+    (s:Tables)=>s.client_document_packets[0].status='superseded',
+    (s:Tables)=>s.client_document_packets[0].approval_packet_id='other',
+    (s:Tables)=>s.client_document_packets[1].status='cancelled',
+    (s:Tables)=>s.client_document_responses[0].decision='revision_requested',
+    (s:Tables)=>s.client_document_responses[0].packet_id='other',
+    (s:Tables)=>Object.assign(s.client_document_packets[0].snapshot,{replaces_packet_id:'old'}),
+    (s:Tables)=>Object.assign(s.client_document_packets[0].snapshot,{payment_origin_packet_ids:['old']}),
+    (s:Tables)=>Object.assign(s.client_document_packets[1].snapshot,{reprices_invoice_id:'old'}),
+    (s:Tables)=>Object.assign(s.client_document_packets[1].snapshot,{payment_carry_jpy:'0'}),
+    (s:Tables)=>Object.assign(s.client_document_packets[0].snapshot,{reissue_kind:'same_obligation'})
+  ].entries()){
+    const source=records()
+    change(source)
+    const before=structuredClone(source),{db,requests}=local(source)
+    held(await readFactoryReceipts(db,ref,today))
+    assert.equal(requests.some(p=>p.table==='factory_transfer_reports'),false,'case '+i)
+    assert.deepEqual(source,before)
+  }
+})
+
+test('未認証、他権限・担当・法人・案件・合意と請求条件の不一致は保留',async()=>{
+  const {db,requests}=local(records(),undefined,null)
+  held(await readFactoryReceipts(db,ref,today))
+  assert.equal(requests.length,0)
+  for(const change of [
+    (s:Tables)=>s.profiles[0].role='factory',
+    (s:Tables)=>s.deals[0].sales_user_id='other',
+    (s:Tables)=>s.deals[0].client_id='other',
+    (s:Tables)=>s.deals[0].archived_at=today,
+    (s:Tables)=>s.order_agreements[0].id='other',
+    (s:Tables)=>s.order_agreements[0].deal_id='other',
+    (s:Tables)=>s.order_agreements[0].seq++,
+    (s:Tables)=>s.order_agreements[0].status='sent',
+    (s:Tables)=>s.order_agreements[0].snapshot.payment_conditions.upfront_jpy='1393',
+    (s:Tables)=>s.client_document_packets[0].client_id='other',
+    (s:Tables)=>s.client_document_packets[0].snapshot.company.id='other',
+    (s:Tables)=>s.client_document_packets[0].snapshot.revision='old',
+    (s:Tables)=>s.client_document_packets[0].snapshot.payment_conditions.balance_due='before_shipment'
+  ]){
+    const source=records()
+    change(source)
+    const attempt=local(source)
+    held(await readFactoryReceipts(attempt.db,ref,today))
+    assert.equal(attempt.requests.some(p=>p.table==='factory_transfer_reports'),false)
+  }
+})
+
+test('発注・見積・条件の版や原価、通貨、金額、日付、重複、他発注の取り違えを許さない',async()=>{
+  for(const change of [
+    (s:Tables)=>s.factory_purchase_orders.pop(),
+    (s:Tables)=>s.factory_purchase_orders[0].snapshot.agreement_revision='old',
+    (s:Tables)=>s.factory_purchase_orders[0].factory_id='f-b',
+    (s:Tables)=>s.factory_purchase_orders[0].source_quote_id='b',
+    (s:Tables)=>s.factory_purchase_orders[0].status='cancelled',
+    (s:Tables)=>s.factory_purchase_orders[0].quantity++,
+    (s:Tables)=>s.deal_quotes[0].price_revision='old',
+    (s:Tables)=>s.deal_quotes[0].spec_revision='old',
+    (s:Tables)=>s.deal_quotes[0].factory_unit_price_usd='0.1001',
+    (s:Tables)=>s.factory_terms_agreements[0].terms_id='t-b',
+    (s:Tables)=>s.factory_final_terms.push({...s.factory_final_terms[0],version:3,id:'new'}),
+    (s:Tables)=>s.factory_final_terms[0].total_usd='10.01',
+    (s:Tables)=>s.factory_transfer_reports[0].amount_usd='6.0002',
+    (s:Tables)=>s.factory_transfer_reports[0].terms_id='t-b',
+    (s:Tables)=>s.factory_transfer_reports[0].id='3',
+    (s:Tables)=>s.factory_transfer_reports[0].sent_on='2026-02-31',
+    (s:Tables)=>s.factory_bank_acknowledgments[0].id='2',
+    (s:Tables)=>s.factory_bank_acknowledgments[0].report_id='3',
+    (s:Tables)=>s.factory_bank_acknowledgments[0].received_on='2026-12-19',
+    (s:Tables)=>s.factory_bank_acknowledgments[0].received_on='2027-01-01',
+    (s:Tables)=>s.factory_bank_acknowledgments[0].amount_usd='2.0002',
+    (s:Tables)=>s.factory_bank_acknowledgments[0].amount_usd='2.00011',
+    (s:Tables)=>Object.assign(s.factory_bank_acknowledgments[0],{amount_usd:undefined,amount_jpy:100})
+  ]){
+    const source=records()
+    change(source)
+    held(await readFactoryReceipts(local(source).db,ref,today))
+  }
+})
+
+test('受取201件の2ページ目まで両回確認、欠落・重複・件数変化で金額を返さない',async()=>{
+  const source=records()
+  source.factory_bank_acknowledgments=Array.from({length:201},(_,i)=>receipt('a',String(i),'1','0.0001'))
+  const {db,requests}=local(source)
+  const result=await readFactoryReceipts(db,ref,today)
+  assert.equal(result.state,'read')
+  assert.equal(result.orders[0].receivedUsd,'0.0201')
+  assert.deepEqual(requests.filter(p=>p.table==='factory_bank_acknowledgments').map(p=>p.from),[0,200,0,200])
+  for(const change of [(p:Page)=>p.rows.length=0,(p:Page)=>p.count++,
+    (p:Page)=>p.rows[0]=source.factory_bank_acknowledgments[0]]){
+    const attempt=local(source,page=>{if(page.table==='factory_bank_acknowledgments' && page.from===200)change(page)})
+    held(await readFactoryReceipts(attempt.db,ref,today))
+  }
+})
+
+test('途中の担当交替、同額の証拠の差替え、追加・消失、原本エラーは古い結果を返さない',async()=>{
+  for(const change of [
+    (s:Tables)=>s.deals[0].sales_user_id='next',
+    (s:Tables)=>s.profiles[0].role='admin',
+    (s:Tables)=>s.order_agreements[0].seq++,
+    (s:Tables)=>s.client_document_packets[0].snapshot.lines[0].quote_id='other',
+    (s:Tables)=>s.client_document_responses[0].decision='revision_requested',
+    (s:Tables)=>{
+      for(const p of s.client_document_packets)p.snapshot.lines[0].variant_id='other'
+      s.factory_purchase_orders[0].snapshot.variant_id=s.deal_quotes[0].variant_id='other'
+    },
+    (s:Tables)=>s.factory_bank_acknowledgments[0].id='other',
+    (s:Tables)=>s.factory_bank_acknowledgments[0].received_on='2026-12-22',
+    (s:Tables)=>s.factory_transfer_reports[0].sent_on='2026-12-19',
+    (s:Tables)=>s.factory_bank_acknowledgments.push(receipt('a','5','2','0.1')),
+    (s:Tables)=>s.factory_bank_acknowledgments.pop()
+  ]){
+    const source=records()
+    const {db}=local(source,p=>{if(p.table==='client_document_packets' && p.read===2)change(source)})
+    held(await readFactoryReceipts(db,ref,today))
+  }
+  const failed=local(records(),p=>{if(p.table==='factory_bank_acknowledgments')throw new Error('test read failed')})
+  held(await readFactoryReceipts(failed.db,ref,today))
+})
