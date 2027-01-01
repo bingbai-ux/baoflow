@@ -1,6 +1,8 @@
+import {handoffId} from '../handoffs/load'
+import {documentReview} from '../portal/document-review'
 import {validQuantity} from '../process/offer-format'
 import {stableStamp} from './checkout'
-import {readCustomerInstalments,type InvoiceInstalmentRecords} from './instalments'
+import {readCustomerInstalments,type InvoiceInstalmentRecords,type ViewedInvoice} from './instalments'
 
 type Reader=InvoiceInstalmentRecords
 type Publication='contract'|'buyerTerms'
@@ -46,9 +48,40 @@ export function readIssuedInstalments(db:Database,dealId:string,records:IssuedIn
   return readAssigned(db,dealId,{issued:true,source:records},displayed)
 }
 
+const row=(v:unknown):v is Record<string,unknown>=>!!v&&typeof v==='object'&&!Array.isArray(v)
+const id=(v:unknown):v is string=>typeof v==='string'&&handoffId.test(v)
+
+function viewedInvoice(packetId:string,context:unknown):ViewedInvoice|null{
+  if(!id(packetId)||!row(context)||!row(context.snapshot)||context.paid_in_full!==false)return null
+  const view=documentReview(packetId,context)
+  if(view?.kind!=='current'||view.decision!==null||view.confirmed!=='0'||view.reports.length||
+    view.paymentTotals?.gross_jpy!=='0'||view.paymentTotals.refund_jpy!=='0')return null
+  const {type,agreement_id,total,due_date,payment_conditions,reprices_invoice_id}=view.snapshot
+  const {deal_id,client_id,document_id,revision}=context.snapshot
+  if(type!=='invoice'||!due_date||!payment_conditions||reprices_invoice_id||!id(agreement_id)||
+    !id(deal_id)||!id(client_id)||!id(document_id)||!id(revision))return null
+  return {invoiceId:packetId.toLowerCase(),documentId:document_id,clientId:client_id,dealId:deal_id,
+    agreementId:agreement_id,revision,total,dueOn:due_date}
+}
+
+// Use only the context already resolved on the server for this document.
+// Neither its bank details nor payment references go to any publisher.
+export async function readInvoiceInstalments(db:Database,packetId:string,context:unknown,
+  records:IssuedInstalmentSources|null,displayed?:string){
+  if(typeof window!=='undefined'||!records)return held
+  try{
+    const viewed=viewedInvoice(packetId,context)
+    if(!viewed)return held
+    const result=await readAssigned(db,viewed.dealId,{issued:true,source:records,viewed},displayed)
+    if(result.state==='read'&&stableStamp([viewedInvoice(packetId,context)])!==stableStamp([viewed]))return held
+    return result
+  }catch{return held}
+}
+
 async function readAssigned(db:Database,dealId:string,
-  binding:{issued:false;source:PortalInstalmentSources|null}|{issued:true;source:IssuedInstalmentSources|null},displayed?:string){
+  binding:{issued:false;source:PortalInstalmentSources|null}|{issued:true;source:IssuedInstalmentSources|null;viewed?:ViewedInvoice},displayed?:string){
   const {issued,source}=binding
+  const viewed=issued?binding.viewed:undefined
   if(typeof window!=='undefined'||!source||'offer' in source)return held
   const checks:(()=>boolean)[]=[]
   let issuers:Assignment['issuers']|undefined
@@ -75,7 +108,7 @@ async function readAssigned(db:Database,dealId:string,
         const entry=one(await source.assignment(owner,id))
         if(!entry)return null
         const pins=entry.record.issuers
-        if(!pins||!['record','synthetic'].includes(pins.source)||
+        if(!pins||(viewed&&pins.source!=='record')||!['record','synthetic'].includes(pins.source)||
            ![pins.assignedId,pins.lenderId,pins.contract,pins.buyerTerms].every(named)||
            (issuers&&stableStamp([issuers])!==stableStamp([pins])))return null
         if(issued){
@@ -110,7 +143,7 @@ async function readAssigned(db:Database,dealId:string,
       buyerTerms:async lookup=>published('buyerTerms',await source.buyerTerms(lookup)),
       nowMs:()=>source.nowMs(),
     }
-    const result=await readCustomerInstalments(db,dealId,reader,displayed)
+    const result=await readCustomerInstalments(db,dealId,reader,displayed,viewed)
     if(result.state==='read'&&!checks.every(valid=>valid()))return displayed===undefined?held:changed
     return result
   }catch{return held}

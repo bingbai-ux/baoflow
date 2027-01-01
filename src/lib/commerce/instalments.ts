@@ -216,12 +216,23 @@ function orderKey({clientId,dealId,agreementId,seq,offerId,round,orderRevision}:
   return {clientId,dealId,agreementId,seq,offerId,round,orderRevision}
 }
 
+// Optional restriction from the server document viewer. It can only narrow
+// the authenticated current invoice, never select or authorize an assignment.
+export type ViewedInvoice=Readonly<{invoiceId:string;documentId:string;clientId:string;dealId:string
+  agreementId:string;revision:string;total:string;dueOn:string}>
+
 export async function readCustomerInstalments(db:Parameters<typeof currentInvoice>[0],dealId:string,
-  source:InvoiceInstalments|InvoiceInstalmentRecords|null,displayed?:string){
+  source:InvoiceInstalments|InvoiceInstalmentRecords|null,displayed?:string,viewed?:ViewedInvoice){
   try{
     if(!source)return held
     const visible=await currentInvoice(db,dealId)
     const owner=Object.freeze(visible.owner)
+    if(viewed){
+      const {invoiceId,originals,line}=visible.pair
+      if(viewed.dealId!==dealId||viewed.clientId!==owner.clientId||viewed.invoiceId!==invoiceId||
+        viewed.documentId!==originals[1]||viewed.agreementId!==line.agreement||
+        viewed.revision!==line.revision||viewed.total!==String(line.total))return held
+    }
     const entry=await source.link(owner,dealId)
     if(!entry||!(entry.invalidated instanceof AbortSignal)||entry.invalidated.aborted)return held
     const {invalidated}=entry
@@ -254,7 +265,7 @@ export async function readCustomerInstalments(db:Parameters<typeof currentInvoic
     if(original===null)return refresh
     const first=await read(reader,owner,grant.order,start,undefined,{visible,grant,publication:original})
     if(!first||invalidated.aborted)return refresh
-    const stamp=[first.stamp,visible,grant,base]
+    const stamp=[first.stamp,visible,grant,base,...(viewed?[viewed.dueOn]:[])]
     const tag=await reviewFingerprint({stamp:stableStamp(original?[...stamp,original.stamp]:stamp)})
     const replay=published?await publishedTerms(published,grant):undefined
     if(replay===null||original?.stamp!==replay?.stamp)return refresh

@@ -16,7 +16,7 @@ import { createPricedPortalIssuer, type PortalPricingRecords } from '../src/lib/
 import { createOwnerPortalAction, createPortalOwnerSource, portalBuyerSql, portalOrderSql,
   type PortalOwnerSource, type PortalPublications, type PortalPublicationRecords } from '../src/lib/commerce/portal-originals'
 import { readCustomerInstalments, type InvoiceInstalmentRecords, type InvoiceInstalments } from '../src/lib/commerce/instalments'
-import { readIssuedInstalments, readPortalInstalments, type IssuedInstalmentSources, type PortalInstalmentSources } from '../src/lib/commerce/portal-instalments'
+import { readInvoiceInstalments, readIssuedInstalments, readPortalInstalments, type IssuedInstalmentSources, type PortalInstalmentSources } from '../src/lib/commerce/portal-instalments'
 import type { ReorderPort } from '../src/lib/commerce/reorder'
 import { sampleChoices, sampleShop } from './fixtures/commerce'
 import { caseId, caseTransaction, prepareCase } from './fixtures/commerce-db'
@@ -2078,6 +2078,52 @@ test('invoice connects the original unpaid order to its own schedule without cha
       assert.equal(reads,2)
       assert.deepEqual(await view(initial.tag),initial)
       assert.deepEqual(await view(original.tag),changed)
+      await t.test('請求書の閲覧からはその原本だけ。旧版、申告中、見本や期日・負担の欠落は非表示',async()=>{
+        const snapshot={...data.packets[0].snapshot,deal_id:deal,client_id:company,due_date:'2027-02-10'}
+        const context={packet_id:invoice,snapshot,current_price:true,decision:null,paid_in_full:false,
+          confirmed_jpy:'0',reports:[],payment_totals:{gross_jpy:'0',refund_jpy:'0',net_jpy:'0'}}
+        // In-memory stand-ins for the three owners of published records.
+        const allocation={...link,issuers:{...issuers,source:'record' as const}}
+        const agreement={...signed,source:'record' as const}
+        const schedule={...structuredClone(terms),source:'record' as const}
+        let assignments=0
+        const issued:IssuedInstalmentSources={
+          current:provider.current,nowMs:provider.nowMs,
+          assignment:async()=>{assignments++;return page([allocation])},
+          contract:async()=>page([agreement]),
+          buyerTerms:async()=>page([schedule]),
+          async balance(owner,caseId){
+            const record=await records.balance(owner,caseId)
+            assert.equal(record.state,'read')
+            return {record,balanceRevision:1,invalidated:stop.signal}
+          },
+        }
+        const show=(tag?:string)=>readInvoiceInstalments(db,invoice,context,issued,tag)
+        for(const change of [{document_id:id(90)},{revision:id(91)},{client_id:id(92)},{due_date:''},{type:'quotation'}]){
+          assert.deepEqual(await readInvoiceInstalments(db,invoice,{...context,snapshot:{...snapshot,...change}},issued),hold)
+        }
+        const old=id(93)
+        assert.deepEqual(await readInvoiceInstalments(db,old,{...context,packet_id:old},issued),hold)
+        assert.deepEqual(await readInvoiceInstalments(db,invoice,{...context,current_price:false},issued),hold)
+        const report={id:id(94),amount_jpy:'80',paid_on:'2027-01-04',status:'pending'}
+        assert.deepEqual(await readInvoiceInstalments(db,invoice,{...context,reports:[report]},issued),hold)
+        assert.equal(assignments,0)
+        assert.deepEqual(await readInvoiceInstalments(db,invoice,context,{...issued,assignment:publications.assignment,
+          contract:publications.contract,buyerTerms:publications.buyerTerms}),hold)
+        const result=await show()
+        assert.equal(result.state,'read')
+        assert.deepEqual(result,{...initial,source:'record',tag:result.tag})
+        assert.deepEqual(await show(result.tag),result)
+        snapshot.due_date='2027-02-11'
+        assert.deepEqual(await show(result.tag),changed)
+        const lost=local(structuredClone(data),(x,name,n)=>{if(name==='user'&&n===2)x.login=null})
+        assert.deepEqual(await readInvoiceInstalments(lost.db,invoice,context,issued),hold)
+        schedule.offer.customerFeeJpy=null
+        assert.deepEqual(await show(),hold)
+        schedule.offer.customerFeeJpy=60
+        schedule.offer.payments[0].dueOn=''
+        assert.deepEqual(await show(),hold)
+      })
       await t.test('独立した経理残高を本人の割当と照合し、同額改版・照会中の撤回を見逃さない',async()=>{
         const assigned=structuredClone(link),agreement=structuredClone(signed),conditions=structuredClone(terms)
         const firstBalance=new AbortController(),secondBalance=new AbortController()
