@@ -501,7 +501,9 @@ export async function withStockScreen(orders,inspect){
   try{
     const [{purchase:first},{purchase:second}]=rows
     const scope=stockExercise(first.salesId,first.dealId,first.orderId)
-    check(first.orderId!==second.orderId && await scope.records.permission(second)===null,
+    const one=scope.forOrder(first.orderId),two=scope.forOrder(second.orderId)
+    check(first.orderId!==second.orderId&&one&&two&&scope.forOrder(first.dealId)===null&&
+      await one.permission(second)===null&&await two.permission(first)===null,
       'a different purchase cannot use the selected stock grant')
     await inspect()
   }finally{

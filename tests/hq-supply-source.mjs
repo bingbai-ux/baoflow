@@ -12,18 +12,23 @@ function localSample(file){
   return readFileSync(file,'utf8')
 }
 
-/** @returns {{from:string,records:import('../src/lib/finance/supply-records.ts').PurchaseSupplyRecords}} */
+/** @returns {{from:string,forOrder:(id:string)=>import('../src/lib/finance/supply-records.ts').PurchaseSupplyRecords|null}} */
 export function stockExercise(actorId,dealId,orderId){
   const file=stockPath(),body=localSample(file)
-  const rows=JSON.parse(body).filter(({purchase:p})=>
-    p.salesId===actorId&&p.dealId===dealId&&p.orderId===orderId)
-  if(rows.length!==1)throw Error('Expected the signed-in exercise order')
-  const [{purchase,records}]=rows,guard=new AbortController()
-  // Retain the original issued header. Only the named field crosses the
-  // owner boundary, so the usage read stays behind the consent check.
-  return issuedPurchaseSupply({salesId:actorId,dealId,orderId,from:purchase.from},async name=>{
-    if(localSample(file)!==body)guard.abort()
-    if(guard.signal.aborted)return null
-    return {rows:[{purchase,records:{[name]:records[name]}}],invalidated:guard.signal}
-  })
+  const rows=JSON.parse(body).filter(({purchase:p})=>p.salesId===actorId&&p.dealId===dealId)
+  const selection=rows.filter(({purchase:p})=>p.orderId===orderId)
+  if(selection.length!==1)throw Error('Expected the signed-in exercise order')
+  const {from}=selection[0].purchase,guard=new AbortController()
+  // The selected PO tells the page which result to show. The assigned
+  // agreement, not the selection, determines the complete set to read.
+  return {from,forOrder(id){
+    const found=rows.filter(({purchase:p})=>p.orderId===id)
+    if(found.length!==1||found[0].purchase.from!==from)return null
+    const [{purchase,records}]=found
+    return issuedPurchaseSupply({salesId:actorId,dealId,orderId:id,from},async name=>{
+      if(localSample(file)!==body)guard.abort()
+      if(guard.signal.aborted)return null
+      return {rows:[{purchase,records:{[name]:records[name]}}],invalidated:guard.signal}
+    }).records
+  }}
 }
