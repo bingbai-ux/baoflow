@@ -1,16 +1,62 @@
 // Server only. A sales assignment is not a campaign appointment. Revoke
 // the latter on any change, including a transfer that is later undone.
 import { staffForLeads } from '../leads/repository'
+import { stableRecord } from './archive'
+import type { DraftAssignment } from './job-store'
+import { bindIssuedSalesHistory,type OutcomeRecords } from './outcome-records'
+import type { SalesPartnerSource } from './partner-orders'
 import { readCampaignDisplay,type CampaignOutcomeSource } from './campaign-outcome'
 import { canonicalId } from './lead'
 import { assigned, sameAssignment } from './case-assignment'
 
 type Login=NonNullable<Awaited<ReturnType<typeof staffForLeads>>>
+type OwnerDb=NonNullable<Awaited<ReturnType<SalesPartnerSource['ownerDb']>>>
+type Posting=Pick<OutcomeRecords,'accounting'|'issuedCosts'|'attribution'|'exclusion'>
+type Edition=Pick<CampaignOutcomeSource,'scope'> & (
+  | {posting:Posting;outcome?:never}
+  | {outcome:OutcomeRecords;posting?:never}
+)
+export type CampaignSales=Omit<SalesPartnerSource,'ownerDb'>
+
+// An issued statement cannot choose its own CRM session, salesperson,
+// expenses or buyer. A registered sales source cannot fall back to the old
+// preassembled history when a current publication is missing.
+export function bindCampaignEdition(issued:Edition,records:CampaignOutcomeSource['records'],
+  service:{partnerEvidence?:CampaignSales|null;writer:typeof staffForLeads;db:OwnerDb},
+  assignment:Pick<DraftAssignment,'ownerId'|'target'>){
+  const {partnerEvidence:sales,writer,db}=service
+  const {posting,outcome}=issued
+  if(!sales||!posting){
+    if(sales!==undefined||'posting' in issued||!outcome)return null
+    return {outcome,current:()=>issued.outcome===outcome&&service.partnerEvidence===undefined&&!('posting' in issued)}
+  }
+  if('outcome' in issued)return null
+  const {ownerId,target}=assignment
+  const selection=stableRecord(target)
+  const {history,review,payments,confirmedReorder}=sales
+  const {accounting,issuedCosts,attribution,exclusion}=posting
+  const current=()=>issued.posting===posting&&!('outcome' in issued)&&service.writer===writer&&service.db===db&&
+    service.partnerEvidence===sales&&sales.history===history&&sales.review===review&&sales.payments===payments&&
+    sales.confirmedReorder===confirmedReorder&&assignment.ownerId===ownerId&&stableRecord(assignment.target)===selection&&
+    posting.accounting===accounting&&posting.issuedCosts===issuedCosts&&posting.attribution===attribution&&
+    posting.exclusion===exclusion
+  const bound=bindIssuedSalesHistory({
+    async ownerDb(id){return current()&&id===ownerId?db:null},
+    async history(actor,key){
+      if(!current()||actor.actorId!==ownerId||stableRecord(key)!==selection)return null
+      const rows=await history.call(sales,actor,key)
+      return current()?rows:null
+    },
+    confirmedReorder:confirmedReorder&&(async key=>current()?confirmedReorder.call(sales,key):null),
+  },records)
+  return {current,outcome:{...bound,writer,accounting,issuedCosts,attribution,exclusion,partner:sales}}
+}
+
 // A statement selects the accounting edition. It cannot supply the
 // creative ledger, media measurements, adoption or approved assets.
 export type CampaignPublication=(actorId:string,dealId:string)=>Promise<Readonly<{
   actorId:string;dealId:string;campaignId:string;campaignRevision:number;companyId:string
-  invalidated:AbortSignal;source:Pick<CampaignOutcomeSource,'scope'|'outcome'>|null
+  invalidated:AbortSignal;source:Edition|null
 }>|null>
 export type CampaignCaseResolver=(login:Login,dealId:string,assignment:Readonly<{client:string;owner:string}>)=>Promise<Readonly<{
   actorId:string;dealId:string;companyId:string;invalidated:AbortSignal;source:CampaignOutcomeSource|null

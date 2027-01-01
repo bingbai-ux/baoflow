@@ -42,19 +42,21 @@ async function readSelected<T>(dealId:string,source:CampaignOutcomeSource|null,i
     const {store,records,outcome,approval,assets}=source
     const scope=structuredClone(source.scope)
     const {ref,companyId,period,statementRevision}=scope
-    const {issuedCosts,attribution,accounting,partner,exclusion,writer,ownerDb,history}=outcome
+    const {issuedCosts,attribution,accounting,partner,exclusion,writer,ownerDb,history,measurements}=outcome
+    if(measurements!==undefined&&measurements!==records)return hold
     const {drafts,media,expenses,attribution:conversion}=records
     if(ref.dealId!==dealId||!canonicalId(companyId)||!issuedCosts||!attribution||!drafts)return hold
     const current=()=>source.store===store&&source.records===records&&source.outcome===outcome&&
       source.approval===approval&&source.assets===assets&&same(source.scope,scope)&&
       records.media===media&&records.attribution===conversion&&records.expenses===expenses&&
-      outcome.writer===writer&&outcome.ownerDb===ownerDb&&outcome.history===history&&
+      outcome.writer===writer&&outcome.ownerDb===ownerDb&&outcome.history===history&&outcome.measurements===measurements&&
       outcome.issuedCosts===issuedCosts&&outcome.attribution===attribution&&
       outcome.accounting===accounting&&outcome.partner===partner&&outcome.exclusion===exclusion&&records.drafts===drafts
 
     // No unissued, direct or preassembled accounting fallback. Check the
     // selection before opening the owner's history or partner statements.
-    const posted=connectOutcomeRecords(outcome)
+    let execution:string|undefined
+    const posted=connectOutcomeRecords(outcome,()=>execution)
     if(!('bindSales' in posted)||!posted.signedConversion)return hold
     const signed=posted.signedConversion
     // Keep the actual posting check through the final login. Its independent
@@ -101,6 +103,7 @@ async function readSelected<T>(dealId:string,source:CampaignOutcomeSource|null,i
         if(!current())return null
         const row=await records.media(...args)
         if(!row)return null
+        execution=stableRecord(row.execution)
         evidence.medium=row.execution.medium
         const {executedAt,observedAt}=row.execution
         return dateInJapan(new Date(executedAt))===period.from&&

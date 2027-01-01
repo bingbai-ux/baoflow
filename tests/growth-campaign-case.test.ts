@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { caseCampaign,createCampaignCase,type CampaignCaseResolver,type CampaignSummarySource } from '../src/lib/growth/campaign-case'
+import { bindCampaignEdition,caseCampaign,createCampaignCase,type CampaignCaseResolver,type CampaignSales,type CampaignSummarySource } from '../src/lib/growth/campaign-case'
 import type { CampaignOutcomeSource } from '../src/lib/growth/campaign-outcome'
 import { connectCaseCampaign,createIssuedCampaignSource,type CreativeCampaignIssuer } from '../src/lib/growth/creative-issuer'
 import { director,event,example,id,pilot,reviewer } from './fixtures/growth'
@@ -183,6 +183,39 @@ test('G05/G07/K08 | 合意と同じ売上会社の集客実績だけを匿名で
     grossProfitJpy:733,acquisitionJpy:172,contributionJpy:561})
   assert.doesNotMatch(JSON.stringify(view),/Id"|[a-f0-9]{8}-|evidence|revision|source|record|actor|receipt/i)
   assert.deepEqual(view.costs.production,{inGrossJpy:8,additionalJpy:12})
+  // The case owner supplies the sales login. The publication carries only
+  // its own posting, and the existing measurement contains the charge.
+  const db=await accounting.ownerDb(sales.actorId)
+  assert.ok(db&&s.referral)
+  const {target}=s.signed.conversion
+  const assignment={ownerId:sales.actorId,target}
+  const partnerEvidence:CampaignSales={...s.referral.records,async history(actor,key){
+    assert.deepEqual([actor,key],[sales,target])
+    const rows=await accounting.history(actor,key)
+    return rows&&{...rows,cases:rows.cases.map(row=>({...row,edition:{invoiceRevision,saleRevision:5},
+      expenses:null,outcome:row.outcome&&{...row.outcome,costJpy:null}}))}
+  }}
+  const service={db,writer:identify(sales),partnerEvidence}
+  const {accounting:book,attribution,issuedCosts}=source.outcome
+  const published={scope,posting:{accounting:book,attribution,issuedCosts}}
+  assert.equal(bindCampaignEdition({scope,outcome:source.outcome},s.records,service,assignment),null)
+  assert.equal(bindCampaignEdition(published,s.records,{...service,partnerEvidence:null},assignment),null)
+  let measurement=0,otherMedium=false
+  const records={...s.records,async expenses(...args:Parameters<typeof s.records.expenses>){
+    const row=await s.records.expenses(...args)
+    // Identical execution ID, time, sale and amount. The posting must
+    // reject the other channel returned after the campaign's first read.
+    return row&&otherMedium&&++measurement>1?{...row,execution:{...row.execution,medium:'other'}}:row
+  }}
+  const native=bindCampaignEdition(published,records,service,assignment)
+  assert.ok(native)
+  const joined=createCampaignCase(async()=>({...grant,source:{...source,records,outcome:native.outcome}}),login)
+  assert.deepEqual(await joined(dealId),view)
+  otherMedium=true
+  assert.deepEqual(await joined(dealId),hold)
+  assert.ok(measurement>1)
+  service.partnerEvidence={...partnerEvidence}
+  assert.equal(native.current(),false)
   // The amount has already been reconciled. A withdrawal during the last
   // case login must still suppress it, with no second reconciliation.
   async function withdrawn(change:()=>void){

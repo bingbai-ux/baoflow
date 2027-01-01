@@ -229,7 +229,7 @@ export function connectIssuedCreativeReview(session:CreativeSession,dealId:strin
 // The statement selects accounting, never the approval or its appointment.
 // Do not bind a dispatch, recovery roster or review authority to a case read.
 export type CreativeCampaignIssuer=Pick<CreativeIssuer,'dealId'|'invalidated'> & Readonly<{
-  service:CreativeReviewIssuer['service'] & Pick<Service,'approval'|'publication'|'assets'|'records'>
+  service:CreativeReviewIssuer['service'] & Pick<Service,'approval'|'publication'|'assets'|'records'|'partnerEvidence'>
 }>
 type ResolveCampaign=(...args:Parameters<CampaignSummarySource>)=>Promise<Readonly<{
   session:CreativeSession;read:()=>CreativeCampaignIssuer|null
@@ -254,11 +254,12 @@ export function createIssuedCampaignSource(resolve:ResolveCampaign,identify=staf
     const issued=source?.read()
     if(!source||!issued||issued.dealId!==dealId||issued.invalidated.aborted)return null
     const {service}=issued
-    const {approval,assets,records,publication}=service
+    const {approval,assets,records,publication,partnerEvidence}=service
     if(!publication)return null
     // Pin the actual readers, including optional appointments. Do not read
     // records.accounting: it cannot replace the separately issued statement.
-    const readers=()=>[service.approval,service.assets,service.records,
+    const readers=()=>[service.approval,service.assets,service.records,service.partnerEvidence,
+      partnerEvidence?.history,partnerEvidence?.confirmedReorder,partnerEvidence?.review,partnerEvidence?.payments,
       approval?.approval,approval?.appointment,approval?.authority,approval?.permission,
       assets?.permissions,assets?.reviewUse,assets?.originals,assets?.content,
       records?.media,records?.attribution,records?.expenses,records?.drafts]
@@ -268,7 +269,7 @@ export function createIssuedCampaignSource(resolve:ResolveCampaign,identify=staf
       return [service.publication]
     })
     const {summary}=connectCreativeService(source.session,{
-      ...bindings,approval,assets,records,publication:guarded(publication.bind(service)),
+      ...bindings,approval,assets,records,partnerEvidence,publication:guarded(publication.bind(service)),
     },dealId,guarded(async()=>{
       const current=await identify()
       return current?.actor===actor?current:null

@@ -6,7 +6,7 @@ import type { StaffScope } from '../contracts/work'
 import type { Evidence } from '../leads/evidence'
 import { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
-import { createCampaignCase, type CampaignPublication, type KeepCampaignCheck } from './campaign-case'
+import { bindCampaignEdition, createCampaignCase, type CampaignPublication, type CampaignSales, type KeepCampaignCheck } from './campaign-case'
 import type { CampaignRecords } from './campaign-records'
 import { salesClock } from './clock'
 import type { CreativeApprovalReader } from './creative-approval'
@@ -33,6 +33,7 @@ type Source=Readonly<{
 export interface AssignedCreative extends Omit<CreativeHost,'assignedClaim'|'resolve'|'resolveRecovery'|'report'|'measurement'|'accounting'> {
   records?:CampaignRecords
   publication?:CampaignPublication
+  partnerEvidence?:CampaignSales|null
   assets?:CreativeAssetReader
   approval?:CreativeApprovalReader
   writer:Session
@@ -205,14 +206,15 @@ function connectOwner(service:AssignedCreative,dealId:string,identify:Session,as
     const signal=AbortSignal.any([invalidated,campaign.invalidated,withdrawn])
     // Use the media owner's existing records. Only the statement can
     // choose its own period, close revision and issued cost reader.
-    const source=issued&&approval&&records?{store:worker.store,approval,assets,
-      records,scope:issued.scope,outcome:issued.outcome}:null
+    const edition=issued&&approval&&records&&bindCampaignEdition(issued,records,service,assignment)
+    const source=issued&&approval&&records&&edition?{store:worker.store,approval,assets,
+      records,scope:issued.scope,outcome:edition.outcome}:null
     return {actorId:actor,dealId,companyId,invalidated:signal,confirm,get source(){
       check(service.publication===publication&&service.records===records&&service.approval===approval&&
         service.assets===assets&&grant.actorId===actor&&grant.dealId===dealId&&
         grant.campaignId===campaign.id&&grant.campaignRevision===campaign.revision&&
         grant.invalidated===withdrawn&&grant.companyId===companyId&&grant.source===issued&&
-        (!source||issued&&issued.scope===source.scope&&issued.outcome===source.outcome))
+        (!source||issued&&issued.scope===source.scope&&edition?.current()))
       return source
     }}
   },identify)
@@ -238,7 +240,7 @@ export function connectCreativeService(session:CreativeSession,
   const owner=connectRecoveryRoster(creativeWriter(session,service.retain.bind(service)),roster,dispatch?.match)
   const worker=connectOwner({...service,...owner,get quota(){return service.quota??null},
     get records(){return service.records},get approval(){return service.approval},get assets(){return service.assets},
-    get publication(){return service.publication}},dealId,identify,dispatch?.claim)
+    get partnerEvidence(){return service.partnerEvidence},get publication(){return service.publication}},dealId,identify,dispatch?.claim)
   if(!dispatch)return worker
   return {...worker,async produce(...args:Parameters<typeof worker.produce>){
     try{return await worker.produce(...args)}

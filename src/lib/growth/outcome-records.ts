@@ -70,7 +70,7 @@ export function bindIssuedSalesHistory(sales:Pick<SalesPartnerSource,'history'|'
 }
 
 async function measuredHistory(raw:History,target:CrmTarget,campaign:Measurements,director:StaffScope,
-  report:Statement,media:Media,checks:Array<()=>void>){
+  report:Statement,media:Media,checks:Array<()=>void>,observed?:()=>string|undefined){
   const {ref,costIssue,invoiceRevision,ownerId,directorId}=report
   check(costIssue&&costIssue.mediaEvidenceId===media.evidenceId&&costIssue.costRevision===media.costRevision&&
     (report.partner||report.exclusion))
@@ -82,7 +82,7 @@ async function measuredHistory(raw:History,target:CrmTarget,campaign:Measurement
   const salesSignal=raw.invalidated,stamp=stableRecord(raw)
   requireActive(salesSignal,report.invalidated)
   const original=await campaign.expenses(director,ref.dealId,media.evidenceId)
-  check(original&&same(original.ref,ref))
+  check(original&&same(original.ref,ref)&&(!observed||stableRecord(original.execution)===observed()))
   const {execution,costs}=original
   requireActive(original.invalidated,report.invalidated,salesSignal)
   const {placement,costRevision,...edition}=media
@@ -153,7 +153,9 @@ export function connectCostedOutcomeRecords(records:OutcomeRecords,costs:CostSou
   return {...connectOutcomeRecords(records),...connectCostedAccounting(records.accounting,costs)}
 }
 
-export function connectOutcomeRecords(records:OutcomeRecords):CaseOutcomeReader{
+// The case view has already selected its medium and media revision. Match
+// the entire execution, including fields outside the accounting signature.
+export function connectOutcomeRecords(records:OutcomeRecords,observed?:()=>string|undefined):CaseOutcomeReader{
   const reorder=connectConfirmedReorder(records)
   return {
     get issuedCosts(){return records.issuedCosts},
@@ -185,7 +187,7 @@ export function connectOutcomeRecords(records:OutcomeRecords):CaseOutcomeReader{
         connected()
         if(measurements===undefined)return reorder.attach(rows,director,owner,key)
         check(rows&&media&&measurements)
-        const selected=await measuredHistory(rows,key,measurements,director,report,media,checks)
+        const selected=await measuredHistory(rows,key,measurements,director,report,media,checks,observed)
         connected()
         return reorder.attach(selected,director,owner,key)
       }
