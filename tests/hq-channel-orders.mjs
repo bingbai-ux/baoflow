@@ -16,7 +16,7 @@ import {connectOutcomeRecords} from '../src/lib/growth/outcome-records.ts'
 import {projectOutcome} from '../src/lib/growth/outcome.ts'
 import {assignedCrmTarget} from '../src/lib/growth/crm-account.ts'
 import {readCrmFields} from '../src/lib/growth/crm.ts'
-import {createPartnerDesk} from '../src/lib/growth/partner.ts'
+import {createCasePartner} from '../src/lib/growth/case-partner.ts'
 import {readSalesOrder} from '../src/lib/growth/partner-orders.ts'
 
 // The campaign publication is independent of the sales login. Use the
@@ -211,7 +211,13 @@ test('紹介で初回を支援、本人が再注文、一部返品と別商品�
         return row?.order??null
       },
     }
-    const desk=createPartnerDesk(reader,login)
+    // Follow the case entry, including its separate referral reviewers.
+    // The buyer's signature alone cannot authorise referral compensation.
+    let treasury=0
+    const desk=createCasePartner({...reader,
+      review:async()=>null,
+      payments:async()=>{treasury++;return null},
+    },login)
     // An approved order alone does not say how this customer ordered.
     f.control.assigned=false
     const pending=await desk(repeat)
@@ -258,5 +264,6 @@ test('紹介で初回を支援、本人が再注文、一部返品と別商品�
       reversed.orders[1].bookedJpy,reversed.canPay],[1,2533,'cancelled',null,false])
     await referral.stop()
     assert.equal((await desk(repeat)).status,'hold')
+    assert.equal(treasury,0,'no payment read without the independent referral decision')
   }finally{await db.close()}
 })
