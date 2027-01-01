@@ -16,7 +16,7 @@ diff --git a/tests/growth-postgres.integration.mjs b/tests/growth-postgres.integ
 +    localReview={project,status,testEnv,outcome}
      assert.match(project,/^bao-check-[a-f0-9]{12}$/)
      if(withLogin)await run(project,await fixtureStaff(status,sales),
-@@ -1553,5 +1558,7 @@
+@@ -1575,5 +1580,7 @@
        await documents.sql(`set request.jwt.claim.sub='${sales.actorId}'`)
        const docsDb=exerciseConnection(documents.sql)
 -      revisedId=await returned.resume(proposed,fresh.identify,admin.identify,manager.identify,docsDb,creativeHold?'held':undefined)
@@ -25,7 +25,7 @@ diff --git a/tests/growth-postgres.integration.mjs b/tests/growth-postgres.integ
 +        (read,withdraw)=>exerciseCampaignScreen(localReview,dealId,admin.identify,manager.identify,fresh.identify,read,withdraw))
        assert.ok(revisedId&&revisedId!==creativeId)
      }finally{
-@@ -2084,6 +2091,6 @@
+@@ -2107,6 +2114,6 @@
  await isolated((project,seller,admin,manager)=>crmWithdrawal(project,'workflow',seller,admin,manager),'both')
  console.log(recoveryOnly?'PASS assigned recovery / two backends, one consultation and one expired attempt. Stop and transfer closed old grants. Explicit referral pending after new login. No generation or reservation.':
    creativeHold?'PASS creative hold / original and revision, two expense records. One hold after lost acknowledgement. No adoption, publication or contact.':

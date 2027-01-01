@@ -4,7 +4,6 @@ import {createConnection} from 'node:net'
 import {lstatSync} from 'node:fs'
 import {createInterface} from 'node:readline'
 import {issuerPath} from './hq-portal-issuer.mjs'
-import {staffForLeads} from '../src/lib/leads/repository.ts'
 
 function channel(actor,dealId){
   const path=issuerPath()
@@ -40,21 +39,8 @@ export const reviewExercise=async ({actor},dealId)=>{
   }
 }
 
-/** @returns {Promise<import('../src/lib/growth/campaign-case.ts').CampaignCaseDisplay>} */
-export async function campaignExercise(dealId,actor){
-  async function signedIn(){
-    const staff=await staffForLeads()
-    if(!staff||staff.actor!==actor)return false
-    const profile=await staff.db.from('profiles').select('role').eq('id',actor).single()
-    return !profile.error&&profile.data?.role==='admin'
-  }
-  // The closure on the case page captures both IDs. Resolve the current
-  // login again, including after the accounting read. The private server
-  // checks assignment and deal scope with the same authenticated identity.
-  if(!await signedIn())return {state:'hidden'}
+/** @type {import('../src/lib/growth/campaign-case.ts').CampaignSummarySource} */
+export const campaignExercise=async({actor},dealId)=>{
   const request=channel(actor,dealId)
-  if(!request)return {state:'hidden'}
-  const result=await request(dealId,'campaign')
-  if(!await signedIn())return {state:'hidden'}
-  return result
+  return request?{summary:()=>request(dealId,'campaign')}:null
 }

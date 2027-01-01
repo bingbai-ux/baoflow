@@ -191,7 +191,8 @@ export async function verifyInstalments({staff,client,foreign,dealId,company,dat
         stage==='partial'&&latest.data.confirmed_jpy===String(view.orderUpfrontJpy)&&latest.data.paid_in_full===false),
       'independent payment status '+stage)
     check(same(await fromCase(client),held)&&same(await readInvoiceInstalments(client,invoiceId,latest.data,ordinary),held)&&
-      assigned===priorAssignments,'payment change stops both ordinary routes before assignment '+stage)
+      same(await readInvoiceInstalments(client,invoiceId,context,ordinary),held)&&
+      assigned===priorAssignments,'payment change stops case and both current and previously opened invoices before assignment '+stage)
     check((await current()).state==='held'&&same(await inspect(),held)&&before===requests,stage)
     if(stage==='partial')console.log('PASS HQ instalments / separate contract, payer schedule and independently issued open balance. Same amount after balance correction. Same total, revised last due date and changed publisher. Missing issuer, foreign login, stale payer, expiry, pending and partial payment withheld.')
   }
