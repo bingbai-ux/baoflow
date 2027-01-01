@@ -1,7 +1,12 @@
 // Extra branch of #9's isolated cup journey. Ship 60 straight to the
 // customer, receive the remaining 40 into stock and request 10 from there.
 // The separate --supply pair sends both approved orders to the warehouse.
+import {randomUUID} from 'node:crypto'
 import {isDeepStrictEqual as same} from 'node:util'
+import {assignedAgreement} from '../src/lib/finance/factory-receipts.ts'
+import {accountingReview,mockAccounting} from '../src/lib/finance/accounting.ts'
+import {storageInvoiceAmounts} from '../src/lib/utils/storage-invoice.ts'
+import {paperCup} from './fixtures/standard-cup.ts'
 import {checkedTarget} from '../scripts/local-supabase-target.cjs'
 import {readOrderStock,readOrderStockByPurchase,readOrderSupplyByPurchase} from '../src/lib/finance/delivery-balance.ts'
 import {readCompanyStorageBill,readCurrentStorageEstimateByPurchase,readStorageAccounting,
@@ -424,8 +429,8 @@ async function storageHeld(db,deal,order,month,asOf,role){
   const missing=async()=>{consulted++;return null}
   const observed={auth:db.auth,from(table){tables.push(table);return db.from(table)}}
   const result=await readStorageAccounting(observed,deal,order,month,asOf,
-    {contract:missing,warehouse:missing,approvals:missing,book:missing})
-  check(same(result,{state:'held',invoiceJpy:null,matchedInvoiceJpy:null,journal:null,activeCount:null,
+    {contract:missing,warehouse:missing,reports:missing,approvals:missing,book:missing})
+  check(same(result,{state:'held',reportRevision:null,reportAction:null,bookStatus:'unverified',invoiceJpy:null,matchedInvoiceJpy:null,journal:null,activeCount:null,
     canPost:false,canIssue:false,canPay:false,canRetry:false,orderShareJpy:null,bankReceivedJpy:null}) &&
     !consulted && tables.includes('profiles'),'no invoice inference, financial record access or authority')
   if(role==='admin'){
@@ -459,7 +464,183 @@ export async function verifyAssignedStorage({staff,client,dealId,orders,asOf}){
     await storageHeld(staff,dealId,orderId,month,asOf,'admin')
     await storageHeld(client,dealId,orderId,month,asOf,'client')
   }
+  await verifySyntheticStorage({staff,client,dealId,orders,month,asOf,actorId:admin.id,clientId:deal.client_id})
   await absent()
-  console.log('PASS HQ company storage / assigned administrator reached the missing invoice on both POs. '+
-    'No storage amount, journal, posting or allocation. Customer stopped before invoice lookup.')
+  console.log('PASS HQ company storage / assigned administrator verified the missing DB invoice on both POs. '+
+    'No recorded storage amount, journal, posting or allocation. Customer stopped before invoice lookup.')
+}
+
+// This replay supplies ONLY a fictitious prior month. It is separate from
+// the two unmodified, signed-in missing-invoice checks above. The order,
+// quote, approvals, agreement, profile and login still come from the caller.
+function withSyntheticMonth(db,tables){
+  return {auth:db.auth,from(table){
+    if(!Object.hasOwn(tables,table)){
+      check(['profiles','deals','order_agreements','factory_purchase_orders','client_document_packets',
+        'client_document_responses','deal_quotes'].includes(table),'only signed-in purchase sources')
+      return db.from(table)
+    }
+    return {select(fields,options){
+      const head=options?.head===true
+      check(head===['inbound_shipments','shipment_plans'].includes(table) &&
+        (options?.count==='exact'||table==='inventory_items') && fields!=='*','bounded synthetic month projection')
+      let rows=tables[table]
+      const result=()=>({data:head?null:structuredClone(rows),count:rows.length,error:null})
+      return {
+        eq(k,v){rows=rows.filter(row=>row[k]===v);return this},
+        lt(k,v){rows=rows.filter(row=>row[k]<v);return this},
+        order(k){check(k==='id','movement order');return this},
+        range(from,to){check(from===0 && to>=rows.length-1,'complete synthetic page');return this},
+        limit(n){check(n===2 && rows.length<=n,'unique company bill');return this},
+        returns:result,
+        single(){check(rows.length===1,'dedicated stock item');return {...result(),data:structuredClone(rows[0])}},
+        then(resolve,reject){return Promise.resolve(result()).then(resolve,reject)},
+      }
+    }}
+  }}
+}
+
+function syntheticMonth({ref,scope,month,asOf},po){
+  const {clientId,dealId}=ref,{actorId}=scope
+  const itemId=randomUUID(),shipmentId=randomUUID(),lineId=randomUUID()
+  const invoiceId=randomUUID(),billingId=randomUUID(),requestId=randomUUID(),reportId=randomUUID()
+  const issuedAt=asOf+'T00:00:00+09:00',number='STI-'+asOf.slice(0,7).replace('-','')+'-001'
+  const issuer='試験用発行元・合成経理',registration='T0000000000001'
+  const rates={monthly_rate:125,in_rate:50,out_rate:35}
+  const input={month,issue_date:asOf,due_date:asOf,method:'end_of_month',basis:reportId,confirmed:true,
+    recipient:'warehouse-review@example.test',payment_details:'SYNTHETIC ONLY',cartons:2,in_count:1,out_count:2,tax_rate:10,...rates}
+  const {storage,inbound,outbound,subtotal,tax,total}=storageInvoiceAmounts(input)
+  check(total===407,'one synthetic company bill')
+  const dates={created_at:issuedAt,updated_at:issuedAt}
+  const common={version:1,confirmed_by:actorId,document_number:number,currency:'JPY',subtotal,tax,total}
+  const snapshot={...common,input,created_at:issuedAt,client:{id:clientId,name:'合成カフェ'},issuer:{name:issuer,registration_number:registration}}
+  const document={...common,...dates,id:invoiceId,deal_id:null,document_type:'storage_invoice',issued_at:issuedAt,
+    issued_by_user_id:actorId,client_id:clientId,snapshot_version:1,bill_client:clientId,bill_version:1,bill_number:number,
+    bill_created:issuedAt,issuer,registration,month,issue_date:asOf,due_date:asOf,method:input.method,basis:reportId,
+    confirmed:true,cartons:2,in_count:1,out_count:2,tax_rate:10,...rates}
+  const row={...dates,id:billingId,client_id:clientId,billing_month:month,status:'invoiced',created_by:actorId,
+    request_id:requestId,invoice_document_id:invoiceId,storage_fee:storage,handling_fee_in:inbound,handling_fee_out:outbound,
+    total_amount:total,snapshot,document}
+  const movements=[100,-40,-20].map((quantity_delta,i)=>{
+    const day=month+'-0'+(i+1)
+    return {id:randomUUID(),item_id:itemId,quantity_unit:po.unit,tx_type:i?'outbound':'inbound',
+      quantity_delta,occurred_on:day,created_at:day+'T03:00:00Z'}
+  })
+  const shipment={id:shipmentId,client_id:clientId,deal_id:dealId,purchase_order_id:po.id,status:'received',
+    received_at:movements[0].created_at,received_by:actorId}
+  const tables={storage_billing:[row],inventory_items:[{id:itemId,client_id:clientId,deal_id:dealId,unit:po.unit}],
+    inbound_shipments:[shipment],shipment_plans:[],inventory_transactions:movements.map(m=>({...m,deal_id:dealId,created_by:actorId})),
+    inbound_shipment_items:[{id:lineId,shipment_id:shipmentId,item_id:itemId,quantity_unit:po.unit,expected_quantity:100,
+      received_quantity:100,inbound_shipments:shipment}]}
+  const product={...paperCup,specRevision:po.spec,sku:'DEMO-CUP-350',specification:po.specification,
+    basis:{kind:'approved',reference:'exercise-cup-350'}}
+  const packing={sku:product.sku,specRevision:po.spec,packingRevision:'exercise-20',unit:po.unit,unitsPerCarton:20,
+    outerMm:{length:300,width:300,height:300},grossGrams:10000,basis:{kind:'approved',reference:'exercise-box-20'}}
+  const holding={clientId,itemId,locationId:'exercise-warehouse',unit:po.unit,sku:product.sku,
+    specRevision:po.spec,packingRevision:packing.packingRevision}
+  const terms={month,clientId,method:input.method,taxRate:10,...rates,revision:'exercise-contract',holding,
+    master:structuredClone({product,packing})}
+  const statement={...holding,month,verified:true,evidenceId:reportId,contractRevision:terms.revision,
+    openingUnits:0,closingUnits:40,countedCartons:2,movements}
+  const monthly={scope:'company',complete:true,reportRevision:2,statement,receipts:[{shipmentId,lineId,movementId:movements[0].id}]}
+  const binding={...ref,actorId,companyId:scope.issuerId,agreementRevision:scope.revision,month,asOf,
+    billingId,invoiceId,invoiceVersion:1,number,issuedAt,requestId,confirmedBy:actorId,issuer,registration,
+    reportId,issueDate:asOf,dueDate:asOf,totalJpy:total}
+  return {tables,binding,monthly,contract:{terms,offer:{product,packing,price:null}}}
+}
+
+// Both purchases are presented with the very same company evidence. A
+// different order cannot acquire a copy of the certified item's journal.
+function syntheticClosing({binding,contract,monthly},cancelled){
+  const {actorId,companyId,dealId,clientId,asOf,invoiceId,reportId,totalJpy}=binding
+  const officeId='exercise-office',closedThrough=new Date(Date.parse(asOf.slice(0,7)+'-01T00:00:00Z')-86400000)
+    .toISOString().slice(0,10)
+  const mapping={companyId,officeId,partyId:clientId,dealId,bankCompanyId:companyId,closedThrough,
+    partner:'exercise',project:'exercise',department:'exercise',account:'storage',taxCategory:'exercise'}
+  const history=[],versions=[],corrections=[],entries=[]
+  const actions=cancelled?['propose','correct','cancel']:['propose','correct']
+  for(const [index,action] of actions.entries()){
+    const revision=index+1,previous=versions.at(-1)
+    history.push({approvalId:'report-'+revision,approvedOn:asOf,status:'approved',coverage:'whole',
+      action:index===0?'approve':action,replaces:history.at(-1)?.approvalId??null,
+      monthly:index===0?{...monthly,reportRevision:1,statement:{...monthly.statement,countedCartons:3}}:monthly})
+    const source={companyId,kind:'storage',sourceId:invoiceId,revision,partyId:clientId,dealId,originalId:reportId,
+      bankReference:null,postedOn:asOf,amount:{currency:'JPY',minor:totalJpy},carryingJpy:totalJpy,settledJpy:totalJpy,
+      feeJpy:0,state:'matched',action,replaces:previous?.externalId??null}
+    const draft=accountingReview({role:'admin',actorId},source,mapping,mockAccounting(officeId,entries),[])
+    check(draft.state==='draft','synthetic storage book projection')
+    const externalId='exercise-storage-'+revision
+    entries.push({...draft.candidate,externalId})
+    const version={approvalId:'journal-'+revision,status:'approved',source,mapping,externalId}
+    versions.push(version)
+    if(previous)corrections.push({evidenceId:'change-'+revision,status:'approved',coverage:'whole',before:previous,after:version})
+  }
+  return structuredClone({reports:{complete:true,versions:history},
+    approvals:{complete:true,officeId,closedThrough,reportApprovalId:history.at(-1).approvalId,monthly,
+      terms:contract.terms,versions,corrections},
+    book:{mapping,source:versions.at(-1).source,entries,prior:entries.map(attempt=>({attempt,result:'accepted'}))}})
+}
+
+async function verifySyntheticStorage({staff,client,dealId,orders,month,asOf,actorId,clientId}){
+  const {ref,scope}=await assignedAgreement(staff,dealId,null)
+  check(scope.role==='admin' && scope.actorId===actorId && ref.clientId===clientId &&
+    scope.lines.length===2,'same assigned administrator and agreed pair')
+  const pair=await read(staff.from('factory_purchase_orders').select(
+    'id,source_quote_id,factory_id,quantity,spec:snapshot->>spec_revision,variant:snapshot->>variant_id,'+
+    'unit:snapshot->>quantity_unit,specification:snapshot->specification').eq('deal_id',dealId)
+    .eq('status','ordered'),'two assigned purchase originals')
+  const primary=pair.find(p=>p.specification?.fields?.capacity===350)
+  const second=pair.find(p=>p.specification?.fields?.capacity===400)
+  check(pair.length===2 && primary && second && primary.spec!==second.spec &&
+    pair.every(p=>orders.some(o=>o.orderId===p.id) && p.quantity===100 && p.unit==='個' &&
+      scope.lines.some(l=>l.quote_id===p.source_quote_id)),'two distinct approved cup specifications')
+  const sample=syntheticMonth({ref,scope,month,asOf},primary)
+  const active=syntheticClosing(sample,false),cancelled=syntheticClosing(sample,true)
+  const missing={...active,book:null}
+  async function inspect(db,po,closing){
+    const orderId=po.id,line=scope.lines.find(l=>l.quote_id===po.source_quote_id)
+    const key={...sample.binding,orderId,variantId:po.variant,specRevision:po.spec,quoteId:po.source_quote_id,
+      supplierId:po.factory_id,units:po.quantity,unit:po.unit,priceRevision:line.price_revision}
+    const calls=[],grant=new AbortController()
+    const owner=(name,record)=>async lookup=>{
+      check(same(lookup,{dealId,orderId,month,asOf}),'fixed source scope')
+      calls.push(name)
+      return {key,record,invalidated:grant.signal}
+    }
+    const records={contract:owner('contract',sample.contract),warehouse:owner('warehouse',sample.monthly),
+      reports:owner('reports',closing.reports),approvals:owner('approvals',closing.approvals),book:owner('book',closing.book)}
+    try{
+      const result=await readStorageAccounting(withSyntheticMonth(db,sample.tables),dealId,orderId,month,asOf,records)
+      check(result.orderShareJpy===null && result.bankReceivedJpy===null && result.canPost===false &&
+        result.canIssue===false && result.canPay===false && result.canRetry===false,'no inferred purchase share or financial operation')
+      if(db===client || po===second){
+        check(result.state==='held' && result.bookStatus==='unverified' && result.invoiceJpy===null &&
+          result.activeCount===null && result.journal===null &&
+          (db===client?!calls.length:calls.includes('reports') && !calls.includes('approvals') && !calls.includes('book')),
+        'customer sees no evidence and other specification cannot reuse the certified receipt')
+      }else{
+        check(calls.filter(name=>name==='reports').length===2 && calls.filter(name=>name==='book').length===2 &&
+          result.reportRevision===2 && result.scope==='company' && result.month===month,'stable report and book reread')
+      }
+      return result
+    }finally{grant.abort()}
+  }
+  const both=async closing=>Promise.all([inspect(staff,primary,closing),inspect(staff,second,closing)])
+  const posted=await both(active),[first]=posted
+  check(first.state==='read' && first.reportAction==='correct' && first.bookStatus==='matched' &&
+    first.activeCount===1 && first.matchedInvoiceJpy===407 && first.journal.state==='active' &&
+    same(first.journal.versions.map(v=>v.action),['propose','correct']) &&
+    posted.filter(r=>r.matchedInvoiceJpy!==null).length===1 && same(posted,await both(active)),
+  'one corrected company charge across both purchase paths, unchanged on replay')
+  const [absent]=await both(missing)
+  check(absent.state==='held' && absent.reportAction==='correct' && absent.bookStatus==='missing' &&
+    absent.journal===null && absent.activeCount===null && absent.matchedInvoiceJpy===null,'absent book is not cancellation')
+  const [removed]=await both(cancelled)
+  check(removed.state==='read' && removed.reportAction==='cancel' && removed.bookStatus==='matched' &&
+    removed.journal.state==='cancelled' && removed.activeCount===0 && removed.invoiceJpy===407 &&
+    removed.matchedInvoiceJpy===null && same(removed.journal.versions.map(v=>v.action),['propose','correct','cancel']),
+  'whole cancellation leaves no active storage journal')
+  await inspect(client,primary,active)
+  console.log('PASS HQ synthetic month / original assigned order identities, one dedicated item, two purchase paths. '+
+    'Corrected JPY 407 once on replay. No allocation, missing book distinct from cancellation. No historical DB write.')
 }
