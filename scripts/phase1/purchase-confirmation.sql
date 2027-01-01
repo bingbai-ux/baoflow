@@ -9,6 +9,10 @@ create unique index purchase_confirmation_review on bao_spec.commands((payload#>
 create unique index purchase_confirmation_selection on bao_spec.commands(
   (payload#>>'{draft,dealId}'),(payload#>>'{draft,fingerprint}'))
   where action='purchase_confirmation';
+-- One withdrawn inspection invalidates the entire order as a reorder basis,
+-- including under a new target, request, or inspection edition.
+create unique index purchase_inspection_withdrawal on bao_spec.commands((payload->>'orderId'))
+  where action='withdraw_purchase_inspection';
 
 -- #9 currently appends inspections/rechecks and positive receipts. Its
 -- immutability guards stay in place. Retire only this issued confirmation
@@ -171,8 +175,12 @@ begin
   then raise exception 'PURCHASE_CONFIRMATION_HELD'; end if;
 
   select * into stored from bao_spec.commands where deal_id=p_source and action='purchase_confirmation' for update;
+  if exists(select from bao_spec.commands where action='withdraw_purchase_inspection'
+      and payload->>'orderId'=po.id::text) and
+      (p_action<>'read' or stored.result#>>'{issued,status}' is distinct from 'cancelled')
+  then raise exception 'PURCHASE_CONFIRMATION_HELD'; end if;
   if p_action='save' then
-    if found or p_issued->>'status' is distinct from 'accepted' or
+    if stored.id is not null or p_issued->>'status' is distinct from 'accepted' or
       not bao_spec.purchase_pair_matches(p_draft,p_issued,actor,company,p_source,p_target,po.spec,contract.price,po.unit)
     then raise exception 'PURCHASE_CONFIRMATION_HELD'; end if;
     insert into bao_spec.commands(id,actor,action,deal_id,payload,result)
@@ -206,4 +214,49 @@ exception when no_data_found or too_many_rows or unique_violation then
   raise exception 'PURCHASE_CONFIRMATION_HELD';
 end $$;
 revoke all on function bao_spec.purchase_confirmation(uuid,uuid,text,text,jsonb,jsonb)
+  from public,anon,authenticated;
+
+-- Remove only the authority to reuse this inspection for a purchase.
+-- Neither a correction of delivered quantities nor a refund. The regular
+-- read obtains the same ordered locks as issuance and rechecks the exact
+-- customer, assigned case, order and inspection edition in this transaction.
+create function bao_spec.withdraw_purchase_inspection(p_source uuid,p_target uuid,p_expected text,
+  p_inspection uuid,p_request uuid) returns boolean
+language plpgsql security invoker set search_path='' as $$
+declare
+  actor_id uuid:=auth.uid(); basis jsonb; plan uuid; issued jsonb; cancelled_at timestamptz;
+begin
+  if p_expected is null or p_inspection is null or p_request is null
+  then raise exception 'PURCHASE_CONFIRMATION_HELD'; end if;
+  basis:=bao_spec.purchase_confirmation(p_source,p_target,'read',p_expected);
+  select p.id into strict plan from public.fulfillment_inspections i
+    join public.shipment_plans p on p.id=i.plan_id
+    join public.shipment_customer_receipts r on r.id=i.id and r.plan_id=i.plan_id
+    where i.id=p_inspection and i.accepted>0 and i.created_by=actor_id
+      and r.created_by=actor_id and r.quantity=i.accepted and r.received_on=i.received_on
+      and p.deal_id=p_source and p.order_id=(basis->>'orderId')::uuid
+      and p.client_id=(basis->>'clientId')::uuid;
+
+  issued:=nullif(basis->'issued','null'::jsonb);
+  if issued is not null and issued->>'status' is distinct from 'accepted'
+  then raise exception 'PURCHASE_CONFIRMATION_HELD'; end if;
+  cancelled_at:=clock_timestamp();
+  insert into bao_spec.commands(id,actor,action,deal_id,payload,result)
+    values(p_request,actor_id,'withdraw_purchase_inspection',p_source,
+      (basis-'draft'-'issued')||jsonb_build_object('inspectionId',p_inspection,'planId',plan),
+      jsonb_build_object('reason','inspection','issuedRequestId',issued->>'requestId','cancelledAt',cancelled_at));
+  if issued is not null then
+    update bao_spec.commands c
+      set result=jsonb_set(c.result,'{issued,status}','"cancelled"')||
+        jsonb_build_object('reason','inspection','withdrawalId',p_request,'inspectionId',p_inspection,
+                           'cancelledAt',cancelled_at)
+      where c.action='purchase_confirmation' and c.deal_id=p_source and c.actor=actor_id
+        and c.id=(issued->>'requestId')::uuid and c.result->'issued'=issued;
+    if not found then raise exception 'PURCHASE_CONFIRMATION_HELD'; end if;
+  end if;
+  return true;
+exception when no_data_found or too_many_rows or unique_violation then
+  raise exception 'PURCHASE_CONFIRMATION_HELD';
+end $$;
+revoke all on function bao_spec.withdraw_purchase_inspection(uuid,uuid,text,uuid,uuid)
   from public,anon,authenticated;

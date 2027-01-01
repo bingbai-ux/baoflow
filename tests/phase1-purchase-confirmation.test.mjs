@@ -23,7 +23,7 @@ const issued={actorId:actor,clientId:company,sourceId:origin,dealId:target,reque
 
 // The original command and inspection definitions and selected #9 functions
 // run in memory. The remaining fixture contains only the projected columns.
-async function prepare(db){
+async function prepare(db,receiver=actor){
   const fulfillment='20261230091000_phase1_fulfillment'
   const correction='20261001180000_client_document_corrections_v1'
   await db.exec(`
@@ -86,7 +86,7 @@ async function prepare(db){
         (gen_random_uuid(),'${a}',10,0,null,current_date,'Synthetic','${actor}'),
         (gen_random_uuid(),'${a}',1,0,'${checkId}',current_date,'Synthetic','${actor}'),
         (gen_random_uuid(),'${b}',40,0,null,current_date,'Synthetic','${actor}'),
-        (gen_random_uuid(),'${c}',40,0,null,current_date,'Synthetic','${actor}');
+        (gen_random_uuid(),'${c}',40,0,null,current_date,'Synthetic','${receiver}');
     insert into shipment_customer_receipts select id,plan_id,accepted,received_on,created_by from fulfillment_inspections;
     insert into bao_spec.commands(id,actor,action,deal_id,payload,result)
       values(gen_random_uuid(),'${other}','save','${origin}','{}','{"existing":true}');
@@ -117,7 +117,7 @@ test('非公開の同一受付。3便の検収と再検収、本人の再照会�
     const before=(await original()).rows
     await t.test('既存の顧客・匿名への実行権付与なし。別本人・法人・担当、未達・未解決・返金・期限は保留',async()=>{
       const rights=await db.query(`select count(*)::int as n from pg_proc p join pg_namespace n on p.pronamespace=n.oid
-        where n.nspname='bao_spec' and p.proname like 'purchase_%'
+        where n.nspname='bao_spec' and (p.proname like 'purchase_%' or p.proname='withdraw_purchase_inspection')
           and (has_function_privilege('anon',p.oid,'EXECUTE') or has_function_privilege('authenticated',p.oid,'EXECUTE'))`)
       assert.equal(rights.rows[0].n,0)
       for(const change of [
@@ -189,3 +189,74 @@ test('非公開の同一受付。3便の検収と再検収、本人の再照会�
     })
   }finally{await db.close()}
 })
+
+for(const issueFirst of [false,true]){
+  test(issueFirst?'購入控え発行後の検収根拠の撤回は同じ控えを取消済みで残す':'検収根拠の撤回が先なら購入受付は0件',async t=>{
+    const db=new PGlite()
+    t.after(()=>db.close())
+    await prepare(db,other)
+    const [foreignActor,foreignSource,foreignPo,foreignPlan,foreignCheck,request]=Array.from({length:6},()=>randomUUID())
+    // Use the same immutable inspection guard as #9. The other order has a
+    // genuine inspection by this buyer but is unrelated to the selected PO.
+    await db.exec(`
+      ${await part('20261001130755_factory_production_v1','create function public.keep_factory_workflow_history()')}
+      create trigger immutable_fulfillment before update or delete on public.fulfillment_inspections
+        for each row execute function public.keep_factory_workflow_history();
+      insert into profiles values('${foreignActor}','client',gen_random_uuid(),null);
+      insert into deals values('${foreignSource}','${company}','delivered',null);
+      insert into factory_purchase_orders values('${foreignPo}','${foreignSource}','${factory}',9,gen_random_uuid(),'{}','ordered');
+      insert into shipment_plans values('${foreignPlan}','${foreignPo}','${foreignSource}','${company}','${factory}',9);
+      insert into fulfillment_inspections(id,plan_id,accepted,defective,received_on,evidence,created_by)
+        values('${foreignCheck}','${foreignPlan}',9,0,current_date,'Synthetic','${actor}');
+      insert into shipment_customer_receipts values('${foreignCheck}','${foreignPlan}',9,current_date,'${actor}');
+    `)
+    const original=async()=>(await db.query(`select
+      (select jsonb_agg(i order by id) from fulfillment_inspections i) inspections,
+      (select jsonb_agg(r order by id) from shipment_customer_receipts r) receipts,
+      (select jsonb_agg(r order by id) from factory_purchase_orders r) orders`)).rows[0]
+    const before=await original()
+    const theirs=before.inspections.find(row=>row.created_by===other).id
+    const {edition}=await call(db)
+    const withdraw=async(tx,{version=edition,inspection=checkId,id=request,forCase=target}={})=>
+      (await tx.query('select bao_spec.withdraw_purchase_inspection($1,$2,$3,$4,$5) as ok',
+        [origin,forCase,version,inspection,id])).rows[0].ok
+    const records=async()=>(await db.query(`select id,actor,deal_id,payload,result
+      from bao_spec.commands where action='withdraw_purchase_inspection'`)).rows
+    const save=()=>call(db,'save',edition,draft,issued)
+    const accepted=issueFirst?await save():null
+    for(const inspection of [foreignCheck,theirs,null])await held(withdraw(db,{inspection}))
+    for(const version of ['old',null])await held(withdraw(db,{version}))
+    await held(withdraw(db,{forCase:second}))
+    for(const login of [other,foreignActor,''])await held(db.transaction(async tx=>{
+      await tx.exec(`set local test.actor='${login}'`)
+      await withdraw(tx)
+    }))
+    await assert.rejects(db.transaction(async tx=>{
+      assert.equal(await withdraw(tx),true)
+      throw Error('withdrawal interrupted')
+    }),/withdrawal interrupted/)
+    assert.deepEqual(await records(),[])
+    assert.equal((await call(db)).issued?.status??null,issueFirst?'accepted':null)
+    assert.equal(await db.transaction(tx=>withdraw(tx)),true)
+    const rows=await records()
+    assert.equal(rows.length,1)
+    const [cancel]=rows
+    assert.deepEqual(cancel,{id:request,actor,deal_id:origin,payload:{actorId:actor,clientId:company,
+      sourceId:origin,dealId:target,orderId:po,agreementId:agreement,edition,planId:a,inspectionId:checkId},
+      result:{reason:'inspection',issuedRequestId:issueFirst?requestId:null,cancelledAt:cancel.result.cancelledAt}})
+    assert.ok(Number.isFinite(Date.parse(cancel.result.cancelledAt)))
+    if(issueFirst){
+      assert.deepEqual(await call(db),{...accepted,issued:{...issued,status:'cancelled'}})
+      const result=(await db.query('select result from bao_spec.commands where id=$1',[requestId])).rows[0].result
+      assert.deepEqual(result,{issued:{...issued,status:'cancelled'},reason:'inspection',inspectionId:checkId,
+        withdrawalId:request,cancelledAt:cancel.result.cancelledAt})
+    }else await held(call(db))
+    await held(withdraw(db))
+    await held(withdraw(db,{id:randomUUID()}))
+    await held(save())
+    await held(call(db,'read',null,null,null,second))
+    assert.equal(await count(db),issueFirst?1:0)
+    assert.deepEqual(await records(),rows)
+    assert.deepEqual(await original(),before)
+  })
+}
