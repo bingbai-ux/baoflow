@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { readCurrentOrderSupply, readDeliveryBalance, readOrderStock, readOrderStockByPurchase, readOrderSupplyByPurchase } from '../src/lib/finance/delivery-balance'
-import type { PurchaseReplenishmentReader } from '../src/lib/finance/replenishment'
+import { createSupplyReader } from '../src/lib/finance/supply-records'
 import { carton, paperCup } from './fixtures/standard-cup'
 
 const uuid=(n:number)=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0')
@@ -251,31 +251,36 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
   const grant=new AbortController()
   let used=4,eta='2027-01-08',version=1,reported=false,allowed=true,verified=true
   let confidence:'tentative'|'confirmed'='confirmed'
-  const reader:PurchaseReplenishmentReader={
-    source:'record',from:received,
-    async current(purchase){
-      const common={...holding,consentId:'grant',consentRevision:1,evidenceId:'usage',revision:version,
-        recordedAt:today+'T00:01:00Z',scope:'stock-item',from:received,through:'2027-01-06'} as const
-      const signal=reported?{...common,source:'dispatch-estimate' as const,quantity:10,ids:[uuid(11)],
-        complete:true,returnsExcluded:true,transfersExcluded:true,assumption:'same-pace' as const}:
-        {...common,source:'pos' as const,quantity:4+used,ids:['first','second']}
-      const history=reported?[]:[received,common.through].map((from,i)=>({...holding,from,through:from,
-        quantity:i?used:4,consentId:'grant',evidenceId:i?'second':'first',source:'pos' as const}))
-      return {source:'record',purchase,buyer,master:{product,packing},offer:{product,packing,price:null},
-        stopped:false,ordersVerified:true,invalidated:grant.signal,
-        adopted:{...holding,orderId:uuid(4),variantId:'cup',productReference:'test-product',packingReference:'test-packing'},
-        count:{...holding,verified,evidenceId:'warehouse-count',quantity:20,asOf:today,updatedAt:selected.updatedAt},
-        links:[{movementId:uuid(11),requestId:uuid(113)}],signal,
-        authority:{...holding,actorId:buyer.actorId,salesId:actor,purpose:'replenishment',record:signal,
-          consentId:'grant',consentRevision:1,active:allowed,scope:'stock-item',evidenceId:'usage',
-          fromMs:Date.parse(received),untilMs:Date.parse('2027-01-08'),allSitesPool:false},
-        plan:{...holding,asOf:today,revision:version,consentId:'grant',consentActive:true,history,
-          leadDays:{approval:0,artwork:0,production:1,inspection:0,freight:0,customs:0,local:1,buffer:0},
-          safetyUnits:4,warningDays:7,coverDays:2,minimumUnits:4,multiple:4,
-          arrivals:[{...holding,shipmentId:transit.id,orderId:uuid(4),updatedAt:transit.updated_at,
-            confidence,status:'in_transit',quantity:10,eta}]}}
-    },
+  let otherOrder=false,usageReads=0
+  const invalidated=grant.signal
+  const entries=()=>{
+    const common={...holding,consentId:'grant',consentRevision:1,evidenceId:'usage',revision:version,
+      recordedAt:today+'T00:01:00Z',scope:'stock-item',from:received,through:'2027-01-06'} as const
+    const signal=reported?{...common,source:'dispatch-estimate' as const,quantity:10,ids:[uuid(11)],
+      complete:true,returnsExcluded:true,transfersExcluded:true,assumption:'same-pace' as const}:
+      {...common,source:'pos' as const,quantity:4+used,ids:['first','second']}
+    const history=reported?[]:[received,common.through].map((from,i)=>({...holding,from,through:from,
+      quantity:i?used:4,consentId:'grant',evidenceId:i?'second':'first',source:'pos' as const}))
+    return {signal,history}
   }
+  const reader=createSupplyReader(received,{
+    permission:async purchase=>({purchase,invalidated,record:{buyer,stopped:false,
+      authority:{...holding,actorId:buyer.actorId,salesId:actor,purpose:'replenishment',record:entries().signal,
+        consentId:'grant',consentRevision:1,active:allowed,scope:'stock-item',evidenceId:'usage',
+        fromMs:Date.parse(received),untilMs:Date.parse('2027-01-08'),allSitesPool:false}}}),
+    catalog:async purchase=>({purchase,invalidated,record:{master:{product,packing},offer:{product,packing,price:null},
+      adopted:{...holding,orderId:uuid(4),variantId:'cup',productReference:'test-product',packingReference:'test-packing'}}}),
+    warehouse:async purchase=>({purchase,invalidated,record:{
+      count:{...holding,verified,evidenceId:'warehouse-count',quantity:20,asOf:today,updatedAt:selected.updatedAt},
+      links:[{movementId:uuid(11),requestId:uuid(113)}]}}),
+    inbound:async purchase=>({purchase:otherOrder?{...purchase,orderId:uuid(6)}:purchase,invalidated,
+      record:{ordersVerified:true,arrivals:[{...holding,shipmentId:transit.id,orderId:uuid(4),
+        updatedAt:transit.updated_at,confidence,status:'in_transit',quantity:10,eta}]}}),
+    planning:async purchase=>({purchase,invalidated,record:{...holding,asOf:today,revision:version,consentId:'grant',
+      consentActive:true,leadDays:{approval:0,artwork:0,production:1,inspection:0,freight:0,customs:0,local:1,buffer:0},
+      safetyUnits:4,warningDays:7,coverDays:2,minimumUnits:4,multiple:4}}),
+    async usage(purchase){usageReads++;return {purchase,invalidated,record:entries()}},
+  })
   const read=async(hook?:Hook)=>{
     const source=local(data,hook,actor)
     const result=await readCurrentOrderSupply(source.db,ref.dealId,uuid(4),reader)
@@ -302,10 +307,14 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
   reported=true;version++
   const proxy=await read()
   assert.deepEqual([proxy?.usage.consumed,proxy?.usage.estimated,proxy?.usage.confidence],[null,10,'proxy'])
-  verified=false
+  const before=usageReads
+  otherOrder=true
+  assert.equal(await read(),null)
+  otherOrder=false;verified=false
   assert.equal(await read(),null)
   verified=true;allowed=false
   assert.equal(await read(),null)
+  assert.equal(usageReads,before)
   allowed=true
   assert.equal(await read((table,n)=>{if(table==='shipment_request_items'&&n===2)grant.abort()}),null)
   assert.ok(grant.signal.aborted)

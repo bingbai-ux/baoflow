@@ -5,6 +5,7 @@ import { readCaseFunding, readCaseReceipts, readPurchaseReceipts } from '../src/
 import { readFactoryReceipts, readInvoicePackets, readReceiptScope, receiptLines } from '../src/lib/finance/factory-receipts'
 import { accountingReview, mockAccounting, type JournalApproval, type JournalReceipt } from '../src/lib/finance/accounting'
 import { readCaseAccounting, type CaseAccountingReader } from '../src/lib/finance/case-accounting'
+import { createJournalApprovals } from '../src/lib/finance/closing-records'
 import type { CashPosting } from '../src/lib/finance/cash-position'
 import { readPurchaseSettlement, type PurchaseSettlementReader } from '../src/lib/finance/purchase-settlement'
 import { checkedSettlementIntent, settlementBinding } from '../src/lib/finance/settlement'
@@ -656,8 +657,12 @@ test('仕入照会 | 同工場同額2発注、承認原本・受付・出金・�
     lookup:async key=>({key,invalidated,current:fact,notices:[fact],previous:null,receipt:proof}),
     bank:async key=>({key,invalidated,officeId,debit}),
   }
-  const reader:CaseAccountingReader={settlement,approvals:async(key,asOf)=>({key,asOf,officeId,invalidated,
-    closedThrough:mapping.closedThrough,complete:true,statements:[{statementId:'statement',bankVersion:2,versions}]})}
+  const periods=[{externalId:'journal-1',closedThrough:'2026-11-30'},{externalId:'journal-2',closedThrough:'2026-12-25'}]
+  const reader:CaseAccountingReader={settlement,approvals:createJournalApprovals({
+    approvals:async(key,asOf)=>({key,asOf,officeId,invalidated,complete:true,
+      statements:[{statementId:'statement',bankVersion:2,versions}]}),
+    periods:async(key,asOf)=>({key,asOf,officeId,invalidated,closedThrough:'2026-12-25',complete:true,atApproval:periods}),
+  })}
   const open=(changes:Partial<PurchaseSettlementReader>={},target=selected)=>
     readCaseAccounting(db,target,today,{...reader,settlement:{...settlement,...changes}})
   const a=await open()
@@ -669,6 +674,11 @@ test('仕入照会 | 同工場同額2発注、承認原本・受付・出金・�
   assert.equal(a.journals?.[0].originalExternalId,'journal-1')
   assert.equal(a.journals?.[0].currentExternalId,'journal-2')
   assert.equal(a.journals?.[0].versions[1].afterClose,true)
+  periods[1].closedThrough='2026-12-19'
+  const different=await open()
+  assert.equal(different.journals,null)
+  assert.equal(different.settlement?.bank?.debitedJpy,1550)
+  periods[1].closedThrough='2026-12-25'
   assert.deepEqual(await open(),a)
   assert.equal(a.canPay||a.canPost||a.canRetry||a.canIssue,false)
   const noApproval=await readCaseAccounting(db,selected,today,{settlement,approvals:async()=>null})
