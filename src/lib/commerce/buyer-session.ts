@@ -3,11 +3,12 @@
 // principal setter, retry or request-supplied SQL in either purchase path.
 import type { ClientScope } from '../contracts/work'
 import { sameBuyer, stableStamp } from './checkout'
+import { pinInitialCheckout } from './checkout-binding'
 import { bindOwnerCheckout, checkoutBuyerSql } from './checkout-originals'
 import { createCheckoutPublications, type InitialCheckoutSources } from './checkout-publications'
 import type { CheckoutSession } from './customer-checkout'
 import { isRecord, requestNumber } from './draft'
-import { initialConfirmationSql, initialReceiptStore, type InitialPublicationAuthority } from './checkout-issuer'
+import { initialConfirmationSql, type InitialPublicationAuthority } from './checkout-issuer'
 import { portalConfirmationSql } from './portal-issuer'
 import { createOwnerPortalAction, createPortalOwnerSource, portalBuyerSql, portalOrderSql,
   type PortalPublications } from './portal-originals'
@@ -26,6 +27,10 @@ export interface BuyerConnection extends Sql {
   now():number
   begin():Promise<void>
   commit():Promise<void>
+  // Initial writes only. After any wait, call verify synchronously once
+  // immediately before COMMIT. Never submit if it throws. Keep the login
+  // and all publication locks through completion, including a lost reply.
+  commitInitial?(verify:()=>void):Promise<void>
   rollback():Promise<void>
   discard():void
 }
@@ -36,6 +41,14 @@ export const buyerSessionSql=`select p.id as "actorId",p.client_id as "clientId"
   p.xmin::text as "profileVersion",pg_backend_pid() as backend,transaction_timestamp()::text as started
   from public.profiles p where p.id=auth.uid() and p.role='client'
   and p.client_id=public.my_client_id() and current_setting('transaction_isolation')='read committed' limit 2`
+
+// #9 has already locked this case and buyer profile. Lock the matching
+// company last, on the same connection. No company or contact data leaves.
+export const initialBuyerLockSql=`select p.id as "actorId",c.id as "clientId",
+  p.xmin::text as "profileVersion",c.xmin::text as "companyVersion"
+  from public.profiles p join public.clients c on c.id=p.client_id
+  where p.id=auth.uid() and p.role='client' and c.id=public.my_client_id()
+    and p.id=$1 and c.id=$2 for share of c`
 
 function check(ok:unknown):asserts ok{if(!ok)throw Error('ログイン中の本人と会社を再確認してください')}
 const busy=new WeakSet<BuyerConnection>(),retired=new WeakSet<BuyerConnection>()
@@ -74,6 +87,7 @@ export function createBuyerTransactions(db:CheckoutSession,connection:BuyerConne
       await connection.begin()
       stage='open'
       const first=await identity()
+      const initialCommit=connection.commitInitial
       bound=buyer
       let origin:string|undefined,initial=false,inFlight=false,failed=false
       let slot:string|undefined
@@ -92,7 +106,8 @@ export function createBuyerTransactions(db:CheckoutSession,connection:BuyerConne
             const read=target==='read',lookup=target==='receipt'
             check((!slot||slot===identity)&&(
               read&&expected===null&&next===null||lookup&&!slot&&!!expected&&next===null||
-              !changed&&slot===identity&&!!next&&(target==='save'&&expected===null||target==='cancel'&&!!expected)))
+              !changed&&slot===identity&&!!next&&typeof initialCommit==='function'&&
+                (target==='save'&&expected===null||target==='cancel'&&!!expected)))
             const result=await connection.query<T>(text,params)
             check(owns(sql))
             if(read)slot=identity
@@ -133,10 +148,23 @@ export function createBuyerTransactions(db:CheckoutSession,connection:BuyerConne
         check(stableStamp(rows)===changed.snapshot)
       }
       check(first===await identity())
-      validate()
-      check(live()&&sameBuyer(buyer,owner))
-      stage='commit'
-      await connection.commit()
+      let checked=false
+      const verify=()=>{
+        check(!checked&&stage==='open'&&live()&&sameBuyer(buyer,owner))
+        validate()
+        check(live()&&sameBuyer(buyer,owner))
+        checked=true
+        stage='commit'
+      }
+      if(changed?.text===initialConfirmationSql){
+        check(initialCommit&&connection.commitInitial===initialCommit)
+        await initialCommit.call(connection,verify)
+        stage='commit'
+        check(checked)
+      }else{
+        verify()
+        await connection.commit()
+      }
       check(live())
       return result
     }catch(error){
@@ -166,14 +194,21 @@ export function bindBuyerSession(db:PortalClient,connection:BuyerConnection){
     // the host supplies the records and the independent issuing authority.
     initial(dealId:string,displayedActor:string,displayedCompany:string,records:InitialRecords,
       authority:InitialPublicationAuthority|null){
-      const store=authority&&initialReceiptStore(authority,tx.now)
-      const host=createCheckoutPublications({...records,now:tx.now,
-        custody:store?.custody,recovery:store?.recovery,
-        ownerDb(owner,run,validate){
-          check(owner.actorId===displayedActor&&owner.clientId===displayedCompany)
-          return tx.ownerDb(owner,run,validate)
+      const ownerDb:PortalPublications['ownerDb']=(owner,run,validate)=>{
+        check(owner.actorId===displayedActor&&owner.clientId===displayedCompany)
+        return tx.ownerDb(owner,run,validate)
+      }
+      const host=authority?pinInitialCheckout(records,authority,{now:tx.now,ownerDb,
+        async ownerEdition(sql,owner){
+          check(tx.owns(sql)&&typeof connection.commitInitial==='function')
+          const {rows}=await connection.query<Pick<Identity,'actorId'|'clientId'|'profileVersion'> &
+            {companyVersion:string}>(initialBuyerLockSql,[owner.actorId,owner.clientId])
+          const row=rows[0]
+          check(tx.owns(sql)&&rows.length===1&&row.actorId===owner.actorId&&row.clientId===owner.clientId&&
+            [row.profileVersion,row.companyVersion].every(v=>typeof v==='string'&&/^\d+$/.test(v)))
+          return stableStamp([row.profileVersion,row.companyVersion])
         },
-      })
+      }):createCheckoutPublications({...records,now:tx.now,ownerDb,custody:undefined,recovery:undefined})
       return bindOwnerCheckout(db,dealId,host)
     },
     checkout(dealId:string,sources:Omit<InitialCheckoutSources,'ownerDb'|'now'>|null){

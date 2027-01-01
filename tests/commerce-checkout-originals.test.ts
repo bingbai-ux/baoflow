@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { PGlite } from '@electric-sql/pglite'
-import { bindBuyerSession, buyerSessionSql, type BuyerConnection } from '../src/lib/commerce/buyer-session'
+import { bindBuyerSession, buyerSessionSql, initialBuyerLockSql, type BuyerConnection } from '../src/lib/commerce/buyer-session'
 import { initialConfirmationSql, type InitialPublicationAuthority } from '../src/lib/commerce/checkout-issuer'
 import { bindOwnerCheckout, checkoutBuyerSql, type CheckoutPublications, type CheckoutRecords } from '../src/lib/commerce/checkout-originals'
 import { createCheckoutPublications, type InitialCheckoutSources, type InitialDecision } from '../src/lib/commerce/checkout-publications'
@@ -470,9 +470,11 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   const identity={...ctx.key,actorId,clientId,dealId}
   let saved:InitialConfirmation|null=null,original:InitialReceiptTicket|undefined
   let fault:'factory'|'reply'|null=null,rollbacks=0,discarded=0
-  const writes:string[]=[]
+  const writes:string[]=[],commits:string[]=[]
+  let profileVersion='1',companyVersion='2'
+  let beforeCommit=()=>{},afterStage=()=>{}
   const permission=readPermission(()=>original,async()=>assert.fail('use the private issuer'))
-  const issue=new AbortController()
+  let issue=new AbortController()
   function connect(){
     // Synthetic host and issuer only. Keep the original ticket separately
     // from the current purchase decision, even after losing the reply.
@@ -483,7 +485,11 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
       async query<T>(sql:string,params?:unknown[]){
         assert.ok(open)
         const row=(value:unknown)=>({rows:[structuredClone(value) as T]})
-        if(sql===buyerSessionSql)return row({...buyer,profileVersion:'1',backend:5,started:exerciseNow})
+        if(sql===buyerSessionSql)return row({...buyer,profileVersion,backend:5,started:exerciseNow})
+        if(sql===initialBuyerLockSql){
+          assert.deepEqual(params,[actorId,clientId])
+          return row({actorId,clientId,profileVersion,companyVersion})
+        }
         if(sql===checkoutBuyerSql){
           assert.deepEqual(params,[dealId,clientId,actorId])
           return row(ctx.state.buyer)
@@ -497,15 +503,24 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
           changed=true
           staged=structuredClone(next as InitialConfirmation)
           writes.push(action)
+          afterStage()
           if(fault==='factory')Object.assign(answer.rows[0].offer.price.tiers[0],{netJpy:1})
         }else if(action==='receipt')assert.deepEqual(expected,original)
         else assert.equal(action,'read')
         return row({record:{...identity,confirmation:staged}})
       },
+      async commitInitial(verify){
+        assert.ok(changed)
+        await Promise.resolve()
+        beforeCommit()
+        verify()
+        await this.commit()
+      },
       async commit(){
         assert.ok(open)
         open=false
         saved=staged
+        if(changed&&saved)commits.push(saved.issued.status)
         if(changed&&saved&&!original)original=receiptTicket(saved)
         if(changed&&fault==='reply')throw Error('synthetic reply lost')
       },
@@ -542,6 +557,28 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   assert.notEqual((await failed.accept()).state,'review')
   assert.deepEqual([rollbacks,saved,writes],[1,null,['save']])
   answer.rows=initial.rows
+  fault=null
+  // A fresh provider object replaces the price without notifying the old
+  // one. The independent reread must still reject this staged confirmation.
+  const pricing=pages.pricing
+  afterStage=()=>{pages.pricing={...pricing,revision:'P2'}}
+  const repriced=await prepared({...ctx,open})
+  assert.notEqual((await repriced.accept()).state,'review')
+  assert.deepEqual([rollbacks,saved],[2,null])
+  afterStage=()=>{}
+  pages.pricing=pricing
+  // Revoke after the last asynchronous read, inside the host's final wait.
+  const withdrawn=await prepared({...ctx,open})
+  beforeCommit=()=>issue.abort()
+  assert.notEqual((await withdrawn.accept()).state,'review')
+  assert.deepEqual([rollbacks,saved],[3,null])
+  beforeCommit=()=>{}
+  issue=new AbortController()
+  const replaced=await prepared({...ctx,open})
+  companyVersion='3'
+  assert.notEqual((await replaced.accept()).state,'review')
+  assert.deepEqual(commits,[])
+  const competing=await prepared({...ctx,open:connect()})
   fault='reply'
   const a=await prepared({...ctx,open})
   assert.equal((await a.accept()).state,'lookup')
@@ -550,12 +587,24 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   assert.equal(discarded,1)
   assert.ok(original)
   fault=null
+  assert.notEqual((await competing.accept()).state,'review')
+  assert.deepEqual(commits,['accepted'])
   const again=connect()
   const receipt={state:'review',requestId:original.requestId}
   ctx.loads.length=0
   assert.deepEqual(await again().receipt!(),receipt)
   assert.deepEqual(ctx.loads,[])
   assert.equal((await again().cancel!(crypto.randomUUID())).state,'lookup')
+  profileVersion='7'
+  assert.equal((await connect()().cancel!(receipt.requestId)).state,'lookup')
+  assert.deepEqual(await connect()().receipt!(),receipt)
+  profileVersion='1'
+  beforeCommit=()=>{pages.purchase.revision='B2'}
+  assert.equal((await again().cancel!(receipt.requestId)).state,'lookup')
+  assert.deepEqual(commits,['accepted'])
+  assert.deepEqual(await connect()().receipt!(),receipt)
+  pages.purchase.revision='B1'
+  beforeCommit=()=>{}
   const cancelled={...receipt,state:'cancelled'}
   assert.deepEqual(await again().cancel!(receipt.requestId),cancelled)
   issue.abort()
@@ -564,7 +613,8 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   assert.equal((await connect()().cancel!(receipt.requestId)).state,'lookup')
   permission.grant.abort()
   assert.equal((await connect()().receipt!()).state,'lookup')
-  assert.deepEqual(writes,['save','save','cancel'])
+  assert.deepEqual(commits,['accepted','cancelled'])
+  assert.deepEqual(writes,['save','save','save','save','cancel','cancel'])
 })
 
 // Independent provider contract, in-memory SQL only. The provider already

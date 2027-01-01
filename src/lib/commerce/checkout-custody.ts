@@ -32,6 +32,8 @@ export interface InitialCustody {
   // not permission to write to a particular issuer's confirmation store.
   readonly issuerId:string
   readonly inspectionEdition:string
+  // The authenticated owner can bind both versions without exposing either.
+  readonly ownerEdition?:string
   readonly inspection:Proof
   read():Promise<{count:number;rows:readonly InitialConfirmation[]}|null>
   save(next:InitialConfirmation):Promise<void>

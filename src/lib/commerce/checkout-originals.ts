@@ -177,9 +177,10 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
           check(locked&&review?.inspection&&typeof locked.save==='function'&&typeof locked.cancel==='function')
           const proof=locked.inspection
           const observed=ctx
+          const ownerEdition=locked.ownerEdition
           const {validFrom,validUntil,invalidated}=proof
           verifyProof=()=>{
-            check(locked.issuerId===proof.issuerId&&locked.inspectionEdition===proof.inspectionEdition&&
+            check(locked.ownerEdition===ownerEdition&&locked.issuerId===proof.issuerId&&locked.inspectionEdition===proof.inspectionEdition&&
               proof===locked.inspection&&proof.invalidated===invalidated&&
               proof.validFrom===validFrom&&proof.validUntil===validUntil)
             matchInspection(proof,review.inspection,observed,now())
@@ -187,7 +188,8 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
           verifyProof()
           signals.push(proof.invalidated)
           until=Math.min(until,Date.parse(proof.validUntil))
-          const revision=stableStamp([ctx.review.revision,review.inspection,proof.validFrom,proof.validUntil])
+          const revision=stableStamp([ctx.review.revision,review.inspection,proof.validFrom,proof.validUntil,
+            ...(ownerEdition===undefined?[]:[ownerEdition])])
           ctx={...ctx,review:{...ctx.review,revision}}
           slot=await initialConfirmation(locked,ctx,now,active)
           // draftReceiver takes synchronous snapshots before and after
