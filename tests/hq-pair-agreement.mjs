@@ -139,7 +139,10 @@ export async function preparePair({staff,client,external,supplier,company,dealId
     q.spec_revision===o.specRevision && q.status==='approved' && q.selling_price_jpy===25.33 &&
     q.total_billing_jpy===2533 && q.total_billing_tax_jpy===2787)),'approved prices and line rounding')
 
-  const seller=await call(staff,'save_issuer_company',{p_payload:issuer})
+  // The two independent synthetic issuers share one disposable database.
+  // Keep their company names distinct, as required by the existing registry.
+  const seller=await call(staff,'save_issuer_company',{p_payload:assignedAdmin?
+    {...issuer,name:'試験用発行元・合成経理',registration_number:'T0000000000001'}:issuer})
   const contract=await issue('agreement',{p_issue_date:date(),p_due_date:date(30),p_issuer_id:seller.id,
     p_mode:'full_prepaid',p_balance:'before_shipment',p_scope:'指定納品先までの送料を含む',p_schedule:'校正承認後に製造、納期を双方で合意'})
   await reply('agree_order_agreement',contract)

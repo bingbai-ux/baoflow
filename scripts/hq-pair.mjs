@@ -11,7 +11,8 @@ const base='tests/local/phase1-paper-cup.spec.ts',flow='tests/local/phase1-fulfi
 const file='tests/local/hq-pair.spec.ts'
 const multi='tests/local/phase1-multi.spec.ts'
 const film=process.argv.length===3 && process.argv[2]==='--film'
-const business=process.argv.length===3 && process.argv[2]==='--business'
+const accounts=process.argv.length===3 && process.argv[2]==='--accounts'
+const business=accounts||process.argv.length===3 && process.argv[2]==='--business'
 const screens=[
   ['src/components/portal/client-portal.tsx','32b0be1ab26a49c6c8f6e8fc23dc894484afe1f8'],
   ['src/app/(main)/deals/[id]/page.tsx','239211d86c88036ef43351a4efc5034706a2d895'],
@@ -375,7 +376,9 @@ ${factory}
 `
 }
 
-const generated=[[file,film?filmExample():business?example+'\n'+adminCase():example]]
+const content=film?filmExample():accounts?original.slice(0,original.indexOf("test('合成紙カップ2規格"))+adminCase():
+  business?example+'\n'+adminCase():example
+const generated=[[file,content]]
 for(const [path,content] of generated)transformSync(content,{sourcefile:path,loader:'ts',logLevel:'silent'})
 const created=[]
 try{
