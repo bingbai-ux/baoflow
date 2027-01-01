@@ -9,8 +9,11 @@ import { createCheckoutPublications, type InitialCheckoutSources, type InitialCu
 import { createCheckoutCustody, type InitialConfirmation, type InitialIssuer, type InitialIssuerRecord } from '../src/lib/commerce/checkout-custody'
 import type { InitialReceiptRecovery, InitialReceiptTicket } from '../src/lib/commerce/checkout-recovery'
 import type { CheckoutSession } from '../src/lib/commerce/customer-checkout'
+import { changeUsageDeclaration } from '../src/lib/commerce/usage'
+import type { UsageIssuer } from '../src/lib/commerce/usage-owner'
 import { sampleShop } from './fixtures/commerce'
 import { storageShop } from './fixtures/commerce-storage'
+import { sampleUsageContext } from './fixtures/commerce-usage'
 import { buyer, carton, exerciseNow, order100, paperCup, priceBook } from './fixtures/standard-cup'
 
 const {actorId,clientId}=buyer,{dealId}=order100
@@ -99,8 +102,8 @@ test('authenticated first purchase rechecks one approved quantity and totals wit
   assert.equal((await port.prepare([{...picks[0],quantity:5000}],'transfer')).state,'quote')
 })
 
-test('購入審査された数量だけを全拠点の原入力で比較し、保管費・税込総額と現在の梱包を再計算する',async()=>{
-  const {rows,db,host}=example()
+function storageExample(){
+  const {rows,db,host,state}=example()
   const {rates,plans,storage}=storageShop('m3')
   const {review}=rows.purchase[0]
   assert.ok(review)
@@ -111,6 +114,11 @@ test('購入審査された数量だけを全拠点の原入力で比較し、�
   const price={...rows.pricing[0],tiers:[priceBook.tiers[0],priceBook.tiers[1]]}
   const line={...review.lines[0],...terms,quoteIds:price.tiers.map(t=>t.quoteId)}
   rows.purchase[0]={...rows.purchase[0],review:{...review,lines:[line],offers:[{...review.offers[0],price}]}}
+  return {rows,db,host,state,terms,issued}
+}
+
+test('購入審査された数量だけを全拠点の原入力で比較し、保管費・税込総額と現在の梱包を再計算する',async()=>{
+  const {rows,db,host,terms,issued}=storageExample()
   const revoke=new AbortController()
   let reads=0
   const port=bindOwnerCheckout(db,dealId,host,{actual:async owner=>{
@@ -146,6 +154,85 @@ test('購入審査された数量だけを全拠点の原入力で比較し、�
   assert.equal((await port.prepare(picks,'transfer')).state,'prepared')
   rows.delivery[0]={...rows.delivery[0],terms:{...terms,storage:{...issued,kind:'synthetic-customer'}}}
   assert.notEqual((await port.compare({...input,usage:null})).state,'comparison')
+})
+
+test('本人が選んだ保存版だけで保管を比較し、旧版・撤回・担当や原本の変更時は金額を返さない',async()=>{
+  const {rows,db,host,state}=storageExample()
+  const master=structuredClone(rows.catalog[0])
+  const permission={...sampleUsageContext().permission,untilMs:state.now+1000}
+  const {evidenceId,consentId,consentRevision}=permission
+  const expected={evidenceId,consentId,consentRevision,revision:0}
+  const empty={scope:buyer,master,expected,available:true,current:null}
+  const context={scope:buyer,offer:master,permission,nowMs:state.now}
+  const usage={text:'1.000000',period:'month'} as const
+  const saved=changeUsageDeclaration(context,empty,expected,{kind:'share',agreed:true,usage})
+  let row={...empty,...saved}
+  let active=new AbortController(),after=()=>{},reads=0
+  const issuer:UsageIssuer={async transact(key,run,validate){
+    assert.equal(key.actorId,buyer.actorId)
+    reads++
+    await run({owner:buyer,master,invalidated:active.signal,nowMs:()=>state.now,
+      permission:async()=>({record:permission,invalidated:active.signal}),
+      declaration:async()=>({record:row,invalidated:active.signal}),
+      async save(){throw Error('比較は読取専用')}})
+    validate()
+    after()
+  }}
+  const demand={declarations:issuer}
+  const open=()=>bindOwnerCheckout(db,dealId,host,demand)
+  const port=open()
+  const input={item:0,planId:'monthly-3',payment:'card',months:3} as const
+  assert.equal((await port.inspect()).state,'approved')
+  const manual=await port.compare({...input,usage})
+  assert.equal(manual.state,'comparison')
+  assert.equal(manual.demand.required,3)
+  assert.equal(reads,0)
+  const prior=await port.statement!(0,{kind:'read'})
+  assert.ok(prior.state==='read'&&prior.usage)
+  const choice={...input,usage:{savedVersion:prior.version}}
+  const again=open()
+  assert.equal((await again.inspect()).state,'approved')
+  const result=await again.compare(choice)
+  assert.deepEqual(result,manual)
+  assert.equal(reads,2)
+  assert.doesNotMatch(JSON.stringify(result),/savedVersion|version|1\.000000|consentId|evidenceId|actorId/)
+  const held=async(request=choice)=>{
+    const blocked=await again.compare(request)
+    assert.ok(blocked.state==='blocked'||blocked.state==='quote')
+    assert.deepEqual(Object.keys(blocked).sort(),['reason','state'])
+  }
+  await held({...input,usage:{savedVersion:''}})
+  await held({...input,usage:{...usage,...choice.usage}})
+  state.role='sales'
+  await held()
+  state.role='client'
+  const original=master.product
+  Object.assign(master,{product:{...original,sku:'OTHER'}})
+  await held()
+  Object.assign(master,{product:original})
+  after=()=>{demand.declarations={...issuer}}
+  await held()
+  demand.declarations=issuer
+  function update(kind:'share'|'withdraw'){
+    row={...row,...changeUsageDeclaration(context,row,row.expected,
+      kind==='share'?{kind,agreed:true,usage}:{kind})}
+    active.abort()
+    active=new AbortController()
+  }
+  after=()=>update('share')
+  await held()
+  after=()=>{}
+  await held()
+  update('withdraw')
+  const withdrawn=await again.statement!(0,{kind:'read'})
+  assert.ok(withdrawn.state==='read'&&!withdrawn.usage)
+  await held({...input,usage:{savedVersion:withdrawn.version}})
+  assert.equal((await again.prepare(picks,'transfer')).state,'prepared')
+  update('share')
+  const latest=await again.statement!(0,{kind:'read'})
+  assert.ok(latest.state==='read'&&latest.usage)
+  after=()=>{state.now=permission.untilMs}
+  await held({...input,usage:{savedVersion:latest.version}})
 })
 
 test('an upload, quote review, pending artwork or absent authority cannot become an approval',async()=>{

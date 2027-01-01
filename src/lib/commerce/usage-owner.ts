@@ -59,8 +59,9 @@ export async function readIssuedUsage(owner:ClientScope,master:Master|null,issue
   }catch{return null}
 }
 
-type Access={db:CheckoutSession;selectedBuyer?:ClientScope}|
-  {owner:ClientScope;retain:(signal:AbortSignal)=>void}
+type RetainRead=(signal:AbortSignal,checkedAt:number,untilMs:number)=>void
+type Access={db:CheckoutSession;selectedBuyer?:ClientScope;retain?:RetainRead}|
+  {owner:ClientScope;retain:RetainRead}
 function usageAccess(access:Access,master:Master|null,issuer:UsageIssuer|null){
   const held={state:'held'} as const,recheck={state:'recheck'} as const
   const selected=master&&stableStamp([master.product,master.packing])
@@ -130,7 +131,7 @@ function usageAccess(access:Access,master:Master|null,issuer:UsageIssuer|null){
             current.invalidated===edition&&!edition.aborted)
           const row=inspectUsageDeclaration({...context,nowMs:now},current.record)
           check(stableStamp([row])===stableStamp([next]))
-          if(!customer&&row.current)access.retain(AbortSignal.any([signal,consent,edition]))
+          if(!change&&row.current)access.retain?.(AbortSignal.any([signal,consent,edition]),now,permission.untilMs)
           return row
         }
       },()=>{
@@ -153,7 +154,7 @@ export type BuyerUsageCommand=Readonly<{kind:'read'}|({version:string}&UsageComm
 // Private composition for a selected catalog edition. The browser cannot
 // select a buyer or supply its own product, permission or storage adapter.
 export function createBuyerUsageAction(session:()=>Promise<CheckoutSession>,selection:PackingKey,
-  catalog:SupplyReader|null,issuer:UsageIssuer|null){
+  catalog:SupplyReader|null,issuer:UsageIssuer|null,retain?:RetainRead){
   const {sku,specRevision,packingRevision}=selection
   const held={state:'held'} as const
   return async (input:BuyerUsageCommand)=>{
@@ -168,7 +169,7 @@ export function createBuyerUsageAction(session:()=>Promise<CheckoutSession>,sele
       const offer=await catalog.offer(owner,{sku,specRevision})
       check(offer?.packing&&sameProduct(offer.product,{sku,specRevision})&&offer.packing.packingRevision===packingRevision)
       const master=structuredClone({product:offer.product,packing:offer.packing})
-      const access=usageAccess({db,selectedBuyer:owner},master,issuer)
+      const access=usageAccess({db,selectedBuyer:owner,retain},master,issuer)
       const result=await access(command.kind==='read'?undefined:{version:command.version,
         command:command.kind==='withdraw'?{kind:'withdraw'}:{kind:'share',agreed:command.agreed,usage:command.usage}})
       if(result.state!=='read')return result

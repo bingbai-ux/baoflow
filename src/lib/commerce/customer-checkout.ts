@@ -168,6 +168,15 @@ export function bindCustomerCheckout(client:()=>CheckoutSession,dealId:string,re
   }
 
   const history=demand?.actual,records=demand?.declarations
+  const transactUsage=records?.transact
+  const sameIssuer=()=>records===demand?.declarations&&records?.transact===transactUsage
+  function usageAction(shop:Shop,retain?:Parameters<typeof createBuyerUsageAction>[4]){
+    requireCase(shop.offer.packing&&records&&sameIssuer())
+    const {sku,specRevision,packingRevision}=shop.offer.packing
+    return createBuyerUsageAction(async()=>client(),{sku,specRevision,packingRevision},{
+      async offer(scope){return sameBuyer(scope,shop.scope)&&sameIssuer()?shop.offer:null},
+    },records,retain)
+  }
   async function selected(item:number){
     requireCase(Number.isSafeInteger(item)&&item>=0)
     const entry=await read()
@@ -182,6 +191,23 @@ export function bindCustomerCheckout(client:()=>CheckoutSession,dealId:string,re
         const request=structuredClone(input)
         const shop=await selected(request.item)
         if(!shop)return quote
+        // Explicitly reselect the buyer's own original input, never a rounded
+        // display value or an implicit default from replenishment consent.
+        const {usage}=request
+        if(usage&&typeof usage==='object'&&'savedVersion' in usage){
+          requireCase(isRecord(usage,['savedVersion'])&&typeof usage.savedVersion==='string'&&
+            /^[a-f0-9]{64}$/.test(usage.savedVersion))
+          let active:((now:number)=>boolean)|undefined
+          const read=usageAction(shop,(signal,checkedAt,until)=>{
+            active=now=>!signal.aborted&&checkedAt<=now&&now<until
+          })
+          const saved=await read({kind:'read'})
+          requireCase(saved.state==='read'&&saved.usage&&saved.version===usage.savedVersion&&reader)
+          await identify()
+          const now=time(reader.now())
+          requireCase(sameIssuer()&&active?.(now)&&now<Date.parse(shop.offer.price!.expiresAt))
+          return comparePurchase(shop,{...request,usage:saved.usage},null)??quote
+        }
         const actual=request.usage==='actual'&&history&&history===demand?.actual?
           await history(shop.scope,structuredClone(shop.offer)):null
         if(actual){
@@ -195,20 +221,14 @@ export function bindCustomerCheckout(client:()=>CheckoutSession,dealId:string,re
     // comparison result, the observed history or the state of the cart.
     ...(records?{async statement(item:number,command:BuyerUsageCommand){
       const held={state:'held'} as const
-      if(!stamp||busy||lookupOnly||records!==demand?.declarations)return held
+      if(!stamp||busy||lookupOnly||!sameIssuer())return held
       busy=true
       prepared=undefined
       try{
         const input=structuredClone(command)
         const shop=await selected(item)
-        if(!shop?.offer.packing||records!==demand?.declarations)return held
-        const {sku,specRevision,packingRevision}=shop.offer.packing
-        const action=createBuyerUsageAction(async()=>client(),{sku,specRevision,packingRevision},{
-          async offer(scope){
-            return sameBuyer(scope,shop.scope)&&records===demand?.declarations?shop.offer:null
-          },
-        },records)
-        return await action(input)
+        if(!shop)return held
+        return await usageAction(shop)(input)
       }catch{return held}finally{busy=false}
     }}:{}),
     async inspect(){

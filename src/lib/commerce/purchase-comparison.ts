@@ -15,7 +15,7 @@ export type BuyerDemandSources=Readonly<{
 }>
 export type PurchaseComparison=Readonly<{
   item:number;planId:string|null;payment:'card'|'transfer';months:number
-  usage:Usage|'actual'|null
+  usage:Usage|Readonly<{savedVersion:string}>|'actual'|null
 }>
 
 function observed(row:Window|null,months:number){
@@ -36,6 +36,8 @@ export function comparePurchase(shop:Shop,input:PurchaseComparison,history:Windo
     !Number.isSafeInteger(months)||months<1||months>12||!['card','transfer'].includes(payment)||
     (planId!==null&&(typeof planId!=='string'||!shop.storage||
       !shop.plans.find(plan=>plan.planId===planId)?.storage)))return null
+  // Only the logged-in checkout can resolve a saved version to the original input.
+  if(usage&&typeof usage==='object'&&'savedVersion' in usage)return null
   const manual=usage!==null&&usage!=='actual'?usage:null
   if(manual!==null&&!isRecord(manual,['text','period']))return null
   const actual=usage==='actual'?observed(history,months):null
