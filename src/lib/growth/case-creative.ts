@@ -1,12 +1,14 @@
 import { sameProduct } from '../contracts/catalog'
 import type { StaffScope } from '../contracts/work'
 import { stableRecord } from './archive'
+import { readCampaignPosting, type CaseOutcomeReader } from './case-outcome'
 import type { CreativeStore } from './creative-handoff'
 import { CrmReadError, readCrmFields, type CrmTarget } from './crm'
 import { assignedCaseDraft, matchesIntake } from './desk'
 import { draftInput } from './editorial'
 import { requireActive } from './job-store'
 import { requireConsent, type LeadEvent } from './lead'
+import type { CampaignReceipt } from './marketing'
 import type { SalesSource } from './sales'
 
 type Assignment=NonNullable<Awaited<ReturnType<CreativeStore['current']>>>
@@ -21,6 +23,14 @@ type Scope=Readonly<{
 // in the existing CreativeStore.commit transaction, including during waits.
 export interface CaseCreativeStore extends CreativeStore{
   resolve(actor:StaffScope,dealId:string):Promise<Scope|null>
+  accounting?:CaseOutcomeReader
+  // Resolve one current record by the supplied media reference, never by
+  // matching dates or amounts alone. The campaign, edition and seal come
+  // from the expense source itself. Revoke on corrections, including undo.
+  measurement?(actor:StaffScope,dealId:string,evidenceId:string):Promise<Readonly<{
+    campaignId:string;revision:number;evidenceId:string;adoptedVersion:number;adoptedSeal:string
+    receipt:CampaignReceipt;invalidated:AbortSignal
+  }>|null>
 }
 function check(ok:unknown):asserts ok{
   if(!ok)throw new CrmReadError('mismatch')
@@ -55,18 +65,12 @@ export async function checkCreativeCase(scope:Scope,assigned:Assignment){
   }
   const first=await read()
   const scopeVersion=stableRecord(first)
-  let observation:Report|null=null
-  let reportSignal:AbortSignal|undefined
-  let reportVersion:string|undefined
+  let verifyMeasurement:(()=>void)|undefined
   function current(){
     requireActive(invalidated,campaign.invalidated)
     check(scope.invalidated===invalidated&&scope.ownerDb===ownerDb&&scope.source===source&&
       stableRecord([scope.campaignId,scope.target,scope.event])===identity&&stamp===source.authorizationStamp())
-    if(observation){
-      requireActive(observation.invalidated)
-      check(observation.invalidated===reportSignal&&stableRecord(observation)===reportVersion&&
-        (production?.outcome?.costs.revision()??null)===observation.attribution?.costRevision)
-    }
+    verifyMeasurement?.()
   }
   current()
   return {
@@ -76,20 +80,49 @@ export async function checkCreativeCase(scope:Scope,assigned:Assignment){
       target.lead.leadId,target.lead.clientId,target.lead.contactId,
       target.evidenceVersion,record.authorizationRevision],
     version:[identity,scopeVersion,stamp],
-    report(row:Report|null){
-      if(!row)return null
-      const link=row.attribution
-      check(link&&link.adoptedVersion===assigned.version&&stableRecord(link.target)===stableRecord(target))
-      const result=first.crm.observation.result
-      const outcome=production?.outcome
-      if(outcome)check(result!=='missing'&&outcome.ref.clientId===target.lead.clientId&&
-        outcome.ref.dealId===target.dealId&&outcome.ref.agreementId===first.crm.source.agreementId&&
-        outcome.ref.seq===first.crm.source.seq&&link.wonOn===result.wonOn)
-      observation=row
-      reportSignal=row.invalidated
-      reportVersion=stableRecord(row)
+    async receipt(store:CaseCreativeStore,actor:StaffScope,row:Report,identify:Parameters<typeof readCampaignPosting>[1]){
       current()
-      return row
+      const {link}=assigned
+      const use=row.attribution
+      check(actor.role==='admin'&&actor.actorId===campaign.directorId&&link?.stage==='adopted'&&
+        use&&use.adoptedVersion===assigned.version&&use.adoptedSeal===link.edition.seal&&
+        stableRecord(use.target)===stableRecord(target))
+      const signal=row.invalidated,version=stableRecord(row)
+      const verifyReport=()=>{
+        requireActive(signal)
+        check(row.invalidated===signal&&stableRecord(row)===version)
+      }
+      verifyMeasurement=verifyReport
+      verifyReport()
+      if(use.costRevision===null)return null
+      const result=first.crm.observation.result
+      check(row.impressions!==null&&row.clicks!==null&&use.visits!==null&&use.discussions!==null&&use.discussions>0&&
+        store.measurement&&store.accounting&&result!=='missing'&&use.wonOn===result.wonOn&&
+        Number.isSafeInteger(use.costRevision)&&use.costRevision>0)
+      const measured=await store.measurement(actor,target.dealId,row.evidenceId)
+      check(measured)
+      const {receipt,invalidated:costSignal}=measured
+      const {ref,costs}=receipt
+      verifyMeasurement=()=>{
+        check(measured.receipt===receipt&&receipt.costs===costs&&costs.revision()===use.costRevision&&
+          measured.campaignId===campaign.id&&measured.revision===campaign.revision&&
+          measured.evidenceId===row.evidenceId&&measured.adoptedVersion===use.adoptedVersion&&
+          measured.adoptedSeal===use.adoptedSeal&&measured.invalidated===costSignal&&
+          receipt.ref===ref&&ref.clientId===target.lead.clientId&&ref.dealId===target.dealId&&
+          ref.agreementId===first.crm.source.agreementId&&ref.seq===first.crm.source.seq)
+        requireActive(costSignal)
+        verifyReport()
+      }
+      current()
+      const {campaignId,revision,evidenceId,requestId,draftRevision,executedAt,observedAt}=row
+      const {adoptedVersion,adoptedSeal,costRevision}=use
+      const posting=await readCampaignPosting(store.accounting,identify,{directorId:actor.actorId,
+        ownerId:writerId,target,ref,media:{campaignId,revision,evidenceId,requestId,draftRevision,
+          adoptedVersion,adoptedSeal,costRevision,executedAt,observedAt}})
+      const verify=verifyMeasurement
+      verifyMeasurement=()=>{verify();posting.confirm()}
+      current()
+      return {receipt,posting}
     },
     async reread(copy?:{attempt:number;binding:{stamp:string}}|null){
       check(stableRecord(await read())===scopeVersion&&(!production||

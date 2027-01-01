@@ -8,7 +8,7 @@ import { readCreativeTask, type CampaignReceipt, type CreativeChoice } from '../
 import { jobFor, SalesFlow, type SalesSource } from '../src/lib/growth/sales'
 import { accepted, alternateIdentity, campaignCosts, conditions, director, event, facts, id,
   mockPlanner, MockSales, pilot, referralRecord, reviewer } from './fixtures/growth'
-import { paperCup, sales } from './fixtures/standard-cup'
+import { paperCup, priceBook, sales } from './fixtures/standard-cup'
 
 const limits={canPublish:false,canContact:false,canOrder:false}
 const held={...limits,state:'hold',next:null}
@@ -174,7 +174,8 @@ test('案件から依頼・差戻し・改版・独立採用を再読。費用�
   live.record={...live.record,ref:first.lead}
   const target=()=>({lead:draft.lead,requestId:intake,dealId,evidenceVersion:1})
   const ownerDb={async query<T>(sql:string){
-    const row=sql.includes('bao_jobs.work')?
+    const row=sql.includes('select l.source,ld.channel')?{source:'web',channel:'assisted'}:
+      sql.includes('as "requestId"')?target():sql.includes('bao_jobs.work')?
       {lead_id:draft.lead.leadId,client_id:ref.clientId,contact_id:draft.lead.contactId,version:draft.revision,
         intake_id:intake,draft_id:draft.eventId,claimed:true,status:'done',attempts:1,result_id:draft.eventId,lease_until:null}:
       {owner:sales.actorId,intakeOwner:sales.actorId,intakeOn:'2027-01-04',permission:live.decision,
@@ -184,7 +185,22 @@ test('案件から依頼・差戻し・改版・独立採用を再読。費用�
   type Assignment=NonNullable<Awaited<ReturnType<CaseCreativeStore['current']>>>
   let link:Assignment['link']=null,work:Assignment['campaign']['production']=null,version=1
   let report:Awaited<ReturnType<NonNullable<CaseCreativeStore['report']>>>=null
-  let loseReply=false
+  let measuredCase:Awaited<ReturnType<NonNullable<CaseCreativeStore['measurement']>>>=null
+  let loseReply=false,expenseReads=0
+  // Simulate #9's existing agreement time filter and a corrected work entry.
+  const line={quote_id:priceBook.tiers[0].quoteId,price_revision:priceBook.priceRevision,
+    quantity:100,quantity_unit:'個',unit_jpy:25.33,net_jpy:2533}
+  const bill={id:ref.agreementId,deal_id:dealId,seq:ref.seq,revision:id(850),lines:[line],subtotal:2533,tax:254,total:2787}
+  const day=facts.wonOn
+  let agreedAt=at
+  const posting={...line,bookedJpy:2533,returnedNetJpy:0,costJpy:1800}
+  const workCost={kind:'reconcile',complete:'yes',actual:'1710',additional:'110',storage:'20'}
+  const ledger={revision:3,day,firstDay:day,readOnly:false,legacy:false,complete:true,costs:workCost,
+    minutes:30,history:[
+      {id:id(851),day,revision:3,kind:'reconcile',fields:workCost},
+      {id:id(852),day,revision:2,kind:'work',fields:{kind:'work'},minutes:30,prior:1,replaced:null},
+      {id:id(853),day,revision:1,kind:'work',fields:{kind:'work'},minutes:90,prior:null,replaced:2},
+    ]}
   const store:CaseCreativeStore={
     async resolve(_,id){return id!==dealId?null:{ownerDb,target:target(),event:draft,source,campaignId,invalidated}},
     async current(_,id){
@@ -202,10 +218,20 @@ test('案件から依頼・差戻し・改版・独立採用を再読。費用�
       return change.link
     },
     async report(){return report},
+    async measurement(actor,deal,evidence){
+      assert.deepEqual([actor,deal,evidence],[director,dealId,id(819)])
+      expenseReads++
+      return measuredCase
+    },
   }
   function desk(actor:typeof director){
     const profile={select(){return this},eq(){return this},async single(){return {error:null,data:{role:actor.role}}}}
-    const login=async()=>({actor:actor.actorId,db:{from:()=>profile}})
+    const invoice={select(){return this},eq(){return this},inWindow:false,
+      gte(key:string,d:string){this.inWindow=key==='agreed_at'&&agreedAt>=Date.parse(d);return this},
+      lte(key:string,d:string){this.inWindow&&=key==='agreed_at'&&agreedAt<=Date.parse(d);return this},
+      async maybeSingle(){return {data:this.inWindow?bill:null,error:null}}}
+    const login=async()=>({actor:actor.actorId,db:{from:(table:string)=>table==='profiles'?profile:invoice,
+      rpc:async(name:string)=>({error:null,data:name==='phase1_operation_case'?ledger:null})}})
     return createCaseCreativeHandoff(store,login as unknown as Parameters<typeof createCaseCreativeHandoff>[1])
   }
   async function save(actor:typeof director,command:Parameters<ReturnType<typeof desk>['save']>[2]){
@@ -243,10 +269,38 @@ test('案件から依頼・差戻し・改版・独立採用を再読。費用�
   await restored.prepare(draft,sales)
   const costs=measured(draft.lead,ref,3)
   const period={executedAt:at,observedAt:at}
-  work={...work,outcome:{owner:sales,flow:restored,ref,requestId:draft.eventId,costs:{
-    revision:costs.revision,read:()=>({...costs.read(),job:jobFor(draft,sales),period})}}}
+  const saved=(await store.current(sales,campaignId))!.link!
+  assert.ok(saved.stage==='adopted')
+  const adoptedSeal=saved.edition.seal
+  const corrected=new AbortController()
+  const order={...facts.order,...ref,source:'record' as const,offerId:id(763)}
+  const sale={...costs.read().facts,order,bookedJpy:2533,returnedNetJpy:0}
+  const expenses=[{id:3,basis:'additional' as const,jpy:120},{id:4,basis:'inGross' as const,jpy:20}]
+  const signed={signature:'verified' as const,statementRevision:1,invoiceRevision:bill.revision,operationRevision:3,
+    invalidated,conversion:{directorId:director.actorId,ownerId:sales.actorId,target:target(),ref,
+      media:{campaignId,revision:1,requestId:draft.eventId,draftRevision:3,evidenceId:id(819),
+        adoptedVersion:version,adoptedSeal,costRevision:1,...period}}}
+  let verified=true
+  store.accounting={
+    async ownerDb(owner){return owner===sales.actorId?ownerDb:null},
+    async statement(){return {directorId:director.actorId,ownerId:sales.actorId,period:{from:day,through:day},
+      revision:1,invoiceRevision:bill.revision,operationRevision:3,ref,lines:[posting],invalidated}},
+    async revision(){return 1},
+    async agreement(){return order},
+    async history(){return {acquisition:ref,cases:[{target:target(),outcome:sale,purchase:null,
+      recipient:null,contracts:null,expenses}],invalidated}},
+    async signedConversion(){return verified?signed:null},
+  }
+  const financial={...sale}
+  measuredCase={campaignId,revision:1,evidenceId:id(819),adoptedVersion:version,adoptedSeal,
+    invalidated:corrected.signal,receipt:{owner:sales,flow:restored,ref,requestId:draft.eventId,costs:{
+      revision:costs.revision,read:()=>({...costs.read(),job:jobFor(draft,sales),period,facts:financial,
+        expenses:[{id:3,basis:'additional',jpy:120},{id:4,basis:'inGross',jpy:20}]})}}}
+  const pending=await desk(director).open(dealId)
+  assert.ok(pending.state==='adopted'&&pending.measurement==='hold'&&pending.observation===null)
+  assert.equal(expenseReads,0)
   report={campaignId,revision:1,requestId:draft.eventId,draftRevision:3,evidenceId:id(819),...period,
-    impressions:28,clicks:2,invalidated,attribution:{target:target(),adoptedVersion:version,costRevision:1,
+    impressions:28,clicks:2,invalidated,attribution:{target:target(),adoptedVersion:version,adoptedSeal,costRevision:1,
       visits:2,discussions:1,wonOn:facts.wonOn}}
   const current=await desk(director).open(dealId)
   assert.ok(current.state==='adopted'&&current.history)
@@ -254,14 +308,67 @@ test('案件から依頼・差戻し・改版・独立採用を再読。費用�
     ['briefed',null,'director'],['submitted',2,'writer'],['returned',2,'reviewer'],
     ['resubmitted',3,'writer'],['adopted',3,'reviewer']])
   assert.equal(current.adoptedRevision,3)
+  assert.equal(current.measurement,'observed')
   assert.deepEqual(current.observation?.values,{grossProfitJpy:733,acquisitionJpy:120,contributionJpy:613})
   assert.equal('text' in current,false)
   assert.equal(JSON.stringify(current).includes(accepted.note),false)
-  const writer=await desk(sales).open(dealId)
-  assert.ok(writer.state==='adopted'&&writer.observation===null)
+  for(const actor of [sales,reviewer]){
+    const other=await desk(actor).open(dealId)
+    assert.ok(other.state==='adopted'&&other.observation===null&&!('measurement' in other))
+  }
+  assert.equal(expenseReads,1)
+  assert.deepEqual(current.observation?.accounting,{returnedNetJpy:0,bookedJpy:2533,costJpy:1800,
+    caseMinutes:30,humanSeconds:null})
+  const hold=async()=>{
+    const result=await desk(director).open(dealId)
+    assert.ok(result.state==='hold'&&!('observation' in result))
+  }
+  const reported=report
+  report={...reported,attribution:{...reported.attribution!,discussions:null}}
+  await hold()
+  report=reported
+  verified=false
+  await hold()
+  verified=true
+  agreedAt-- // same Japan day, before the media execution
+  await hold()
+  agreedAt=at
+  signed.conversion.media.evidenceId=id(840)
+  await hold()
+  signed.conversion.media.evidenceId=id(819)
+  expenses[0].id=8 // same amount, different expense
+  await hold()
+  expenses[0].id=3
+  ledger.complete=false
+  await hold()
+  ledger.complete=true
+  for(const record of [sale,posting])Object.assign(record,{bookedJpy:2433,returnedNetJpy:100})
+  await hold() // the cost source still references the original amount
+  Object.assign(financial,{bookedJpy:2433,returnedNetJpy:100})
+  const returned=await desk(director).open(dealId)
+  assert.ok(returned.state==='adopted'&&returned.measurement==='observed')
+  assert.deepEqual(returned.observation?.accounting,{returnedNetJpy:100,bookedJpy:2433,costJpy:1800,
+    caseMinutes:30,humanSeconds:null})
+  assert.deepEqual(returned.observation?.values,{grossProfitJpy:633,acquisitionJpy:120,contributionJpy:513})
+  const original=measuredCase
+  for(const change of [{adoptedVersion:version-1},{adoptedSeal:'変更前の版'},{evidenceId:id(820)},
+    {receipt:{...original.receipt,ref:{...ref,dealId:id(821)}}}]){
+    measuredCase={...original,...change}
+    assert.equal((await desk(director).open(dealId)).state,'hold')
+  }
+  measuredCase=null
+  assert.equal((await desk(director).open(dealId)).state,'hold')
+  measuredCase=original
   period.executedAt-- // only the cost source covers a different interval
   assert.equal((await desk(director).open(dealId)).state,'hold')
-  const saved=(await store.current(sales,campaignId))!.link!
+  period.executedAt=at
+  // Invalidation after the cost read must still win on the way back to the director.
+  measuredCase={...original,receipt:{...original.receipt,costs:{revision:costs.revision,read:()=>{
+    const row=original.receipt.costs.read()
+    corrected.abort()
+    return row
+  }}}}
+  assert.equal((await desk(director).open(dealId)).state,'hold')
   link={...saved,history:saved.history!.filter(step=>step.step.stage!=='returned')}
   assert.equal((await desk(sales).open(dealId)).state,'hold')
   link=saved

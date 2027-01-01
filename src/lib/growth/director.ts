@@ -1,3 +1,4 @@
+import type { ApprovedOrder } from '../contracts/operations'
 import type { LeadRef, StaffScope } from '../contracts/work'
 import { canonicalId } from './lead'
 import { requireTool } from './engine'
@@ -46,8 +47,8 @@ function sum(values:(number|null)[]) {
   return result
 }
 
-export function adviseGrowth(scope:StaffScope,lead:LeadRef,facts:Outcome,conditions:Conditions){
-  return evaluate(scope,lead,facts,conditions,false)
+export function adviseGrowth(scope:StaffScope,lead:LeadRef,facts:Outcome,conditions:Conditions,order?:ApprovedOrder){
+  return evaluate(scope,lead,facts,conditions,false,order)
 }
 
 // A previously released lead is sufficient for historical accounting only.
@@ -91,14 +92,14 @@ export async function adviseCurrentGrowth(scope:StaffScope,flow:SalesFlow,owner:
   return advice
 }
 
-function evaluate(scope:StaffScope,lead:LeadRef,facts:Outcome,conditions:Conditions,current:boolean){
+function evaluate(scope:StaffScope,lead:LeadRef,facts:Outcome,conditions:Conditions,current:boolean,order?:ApprovedOrder){
   requireTool('director','read-outcomes')
   const c=conditions
   if(scope.role!=='admin' || !canonicalId(scope.actorId) || scope.actorId!==c.directorId ||
       !c.version?.trim() || !c.basis?.trim() || c.agreementId!==facts.ref.agreementId)
     throw Error('施策を確認できる担当・根拠・注文版を照合してください')
 
-  const result=projectOutcome(lead,facts)
+  const result=projectOutcome(lead,facts,order)
   const fees=result.referralStatus==='none'?0:result.referralStatus==='allocated'
     ? sum(result.shares.map(row=>row.active===true && (row.state==='confirmed'||row.state==='paid'||row.state==='scheduled')
       ? row.whole : null))

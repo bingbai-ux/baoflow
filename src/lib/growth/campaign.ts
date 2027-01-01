@@ -3,6 +3,7 @@ import type { StaffScope } from '../contracts/work'
 import { dateInJapan } from '../leads/lead'
 import { staffForLeads } from '../leads/repository'
 import { inOrder, receiptInOrder, stableRecord, validTime, type Saved } from './archive'
+import type { CampaignPosting } from './case-outcome'
 import type { CrmTarget } from './crm'
 import { draftInput, renderPlan, withinRights } from './editorial'
 import { checkDraft } from './engine'
@@ -28,7 +29,7 @@ type Report=Readonly<{
   invalidated:AbortSignal
   // Present on the case-bound path only. Never infer recorded visits from
   // clicks, or count the pre-existing project as an additional opportunity.
-  attribution?:Readonly<{target:CrmTarget;adoptedVersion:number;costRevision:number|null
+  attribution?:Readonly<{target:CrmTarget;adoptedVersion:number;adoptedSeal:string;costRevision:number|null
     visits:number|null;discussions:number|null;wonOn:string|null}>
 }>
 export interface CampaignReader {
@@ -37,6 +38,9 @@ export interface CampaignReader {
   assigned(actor:StaffScope,id:string):Promise<Campaign|null>
   // Supplied observations only. No contacts, copy, order data or posting tool.
   report?(id:string,revision:number):Promise<Report|null>
+  // For a case, resolve the independent expense source only after matching
+  // the report to the reviewed job. Do not substitute a preloaded outcome.
+  receipt?(actor:StaffScope,report:Report):Promise<{receipt:CampaignReceipt;posting:CampaignPosting}|null>
 }
 
 function check(value:unknown):asserts value{
@@ -115,7 +119,7 @@ const held={...limits,state:'hold',next:null} as const
 type Copy=Awaited<ReturnType<typeof inspectProduction>>
 type Progress={read?:()=>{quality:Copy['quality'];next:Copy['next']|null
   observation:(Pick<Report,'impressions'|'clicks'>&{observedOn:string;values:CampaignValues|null
-    executedOn?:string;visits?:number|null;discussions?:number|null})|null}}
+    executedOn?:string;visits?:number|null;discussions?:number|null;accounting?:CampaignPosting['values']})|null}}
 
 // One read per authenticated request. No approvals, editorial text or
 // publication rights are carried over from the two historical examples.
@@ -139,7 +143,8 @@ export async function readCampaignTask(id:string,reader:CampaignReader,identify=
       const work=choice.action==='brief'?production:null
       const current=work&&await inspectProduction(work,campaign)
       const report=current?.quality.decision==='recommend'&&reader.report?await reader.report(id,revision):null
-      const receipt=report&&work?work.outcome:null
+      const resolve=reader.receipt
+      let receipt:CampaignReceipt|null=null,posting:CampaignPosting|undefined
       const signal=report?.invalidated
       const stamp=stableRecord(report)
       if(report){
@@ -148,13 +153,21 @@ export async function readCampaignTask(id:string,reader:CampaignReader,identify=
           report.draftRevision===current.job.revision&&validTime(report.executedAt)&&validTime(report.observedAt)&&
           report.executedAt>=current.recorded&&report.observedAt>=report.executedAt&&
           [report.impressions,report.clicks].every(v=>v===null||Number.isSafeInteger(v)&&v>=0))
+        check(work&&(!resolve||work.outcome===null))
+        if(resolve){
+          const converted=await resolve(actor,report)
+          receipt=converted?.receipt??null
+          posting=converted?.posting
+          check(!receipt||posting)
+        }else receipt=work.outcome
+        check(active(signal)&&signal===report.invalidated&&stableRecord(report)===stamp)
         const link=report.attribution
         if(link)check([link.visits,link.discussions].every(v=>v===null||Number.isSafeInteger(v)&&v>=0)&&
           (receipt?link.discussions!==0&&link.costRevision===receipt.costs.revision():link.costRevision===null))
         if(receipt)check(receipt.requestId===current.job.request_id&&
           receipt.owner.actorId===current.job.owner_id&&stableRecord(receipt.flow.reviews.at(-1))===stableRecord(current.assessment))
       }
-      return {receipt,async recheck(measured){
+      return {receipt,posting,async recheck(measured){
         check(await director()===actorId)
         const finish=await current?.recheck()
         if(measured)check(work&&current&&report&&stableRecord(measured.job)===stableRecord(current.job)&&
@@ -165,12 +178,13 @@ export async function readCampaignTask(id:string,reader:CampaignReader,identify=
             measured.period?.executedAt===report.executedAt&&measured.period.observedAt===report.observedAt)))
         if(current)progress.read=()=>{
           if(report)check(work&&signal&&report.invalidated===signal&&active(signal)&&stableRecord(report)===stamp&&
-            work.outcome===receipt)
+            reader.receipt===resolve&&work.outcome===(resolve?null:receipt))
           const link=report?.attribution
           const complete=report&&measured&&report.impressions!==null&&report.clicks!==null&&
             (!link||(link.visits!==null&&link.discussions!==null))
           return {quality:current.quality,next:complete?null:current.next,observation:report?{
             ...(link?{executedOn:dateInJapan(new Date(report.executedAt)),visits:link.visits,discussions:link.discussions}:{}),
+            ...(posting?{accounting:posting.values}:{}),
             observedOn:dateInJapan(new Date(report.observedAt)),impressions:report.impressions,
             clicks:report.clicks,values:measured?.values??null}:null}
         }

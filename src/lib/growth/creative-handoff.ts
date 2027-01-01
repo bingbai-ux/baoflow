@@ -150,15 +150,6 @@ function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:C
     const previous=digest(link)
     check(link?link.selection===key:director&&!work)
     const stage=link?.stage??'selected'
-    // Only the director loads measured examples or post-execution costs.
-    const report=director?await readCampaignTask(id,{
-      assigned:async principal=>principal.actorId===directorId?c:null,
-      report:stage==='adopted'&&store.report?async(id,revision)=>{
-        const row=await store.report!(id,revision)
-        return project?project.report(row):row
-      }:undefined,
-    },identify):null
-    if(report)check(report.state===(work?'production':'brief'))
     const copy=work&&await inspectProduction(work,c,reviewer?actor:undefined)
     const edition=work&&copy?{
       requestId:copy.job.request_id,revision:copy.job.revision,
@@ -186,6 +177,16 @@ function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:C
         copy.assessment.decision===({adopted:'recommend',returned:'revise',held:'hold'} as const)[link.stage])
     }
 
+    // Verify the adopted edition and its full review history before reading
+    // the director's media and cost records. Neither writer nor reviewer
+    // needs either source to inspect the handoff.
+    const report=director?await readCampaignTask(id,{
+      assigned:async principal=>principal.actorId===directorId?c:null,
+      report:stage==='adopted'&&store.report?(id,revision)=>store.report!(id,revision):undefined,
+      receipt:project&&byCase?(principal,row)=>project.receipt(byCase,principal,row,identify):undefined,
+    },identify):null
+    if(report)check(report.state===(work?'production':'brief'))
+
     const token=digest([actor,version,key,previous,edition,...(project?[project.version]:[])])
     await project?.reread(copy)
     const current=await login()
@@ -208,6 +209,8 @@ function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:C
       submittedRevision:project?(link&&'edition' in link?link.edition.revision:null):edition?.revision??null,
       adoptedRevision:stage==='adopted'?edition?.revision:null,
       observation:stage==='adopted'&&report?.state==='production'?report.observation:null,
+      ...(project&&director&&stage==='adopted'?{measurement:
+        report?.state==='production'&&report.observation?.values&&report.next===null?'observed':'hold'}:{}),
       ...(history?{history,draftRevision:edition?.revision??null}:{}),
       ...(action==='review'&&copy?{text:copy.draft.text}:{})} as const
     return {actor,assigned,view,decide(command:Command,at:number):Change{

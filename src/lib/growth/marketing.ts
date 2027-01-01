@@ -2,6 +2,7 @@ import type { OrderRef } from '../contracts/operations'
 import type { JobRequest, LeadRef, StaffScope } from '../contracts/work'
 import { sameProduct } from '../contracts/catalog'
 import { inOrder, receiptInOrder, stableRecord } from './archive'
+import type { CampaignPosting } from './case-outcome'
 import { adviseGrowth, type CampaignCosts } from './director'
 import { draftInput, renderPlan, withinRights } from './editorial'
 import { checkDraft, type PilotPolicy } from './engine'
@@ -55,7 +56,7 @@ function selected(receipt:CampaignReceipt){
     key===stableRecord([receipt.owner,receipt.requestId,receipt.ref])}
 }
 
-async function observe(scope:StaffScope,receipt:ReturnType<typeof selected>,expenses:Set<number>,proofs:Set<string>){
+async function observe(scope:StaffScope,receipt:ReturnType<typeof selected>,expenses:Set<number>,proofs:Set<string>,posting?:CampaignPosting){
   const {flow,owner,requestId,ref,costs}=receipt
   requireMatch(receipt.unchanged())
   let approval:CampaignCheck|undefined
@@ -67,12 +68,15 @@ async function observe(scope:StaffScope,receipt:ReturnType<typeof selected>,expe
     requireMatch(input.revision===revision&&invalidated instanceof AbortSignal&&!invalidated.aborted&&
       job.kind==='draft'&&job.request_id===requestId&&job.owner_id===owner.actorId&&
       job.source_id===lead.leadId&&job.revision===lead.version&&input.day===day&&
-      stableRecord(facts.ref)===stableRecord(ref)&&facts.state==='recognized'&&facts.returnedNetJpy===0)
+      stableRecord(facts.ref)===stableRecord(ref)&&facts.state==='recognized'&&(facts.returnedNetJpy===0||posting))
     requireRecordedSale(facts,day)
     const stamp=stableRecord(input),authority=facts.referralAuthority
     // Only observed figures for the exact approval. Never read a claimed
     // uplift or use a proposal as evidence of a measured effect.
-    const {grossProfitJpy,acquisitionJpy,contributionJpy}=adviseGrowth(scope,lead,facts,{...conditions,comparison:null})
+    // Only the independently posted execution can include a return. The
+    // comparison examples retain their no-returns requirement.
+    const order=posting?.match(facts,input.expenses)
+    const {grossProfitJpy,acquisitionJpy,contributionJpy}=adviseGrowth(scope,lead,facts,{...conditions,comparison:null},order)
     requireMatch(grossProfitJpy!==null&&acquisitionJpy!==null&&contributionJpy!==null)
     checkExpenses(input,acquisitionJpy,expenses)
     for(const id of [facts.referralReview?.evidenceId,...facts.allocations.flatMap(
@@ -103,7 +107,7 @@ export type CampaignValues=Observation['values']
 // Optional continuation inside the same consent and expense checks. Only a
 // separate execution can add an observation. Never recycle either example.
 type FollowUp=()=>Promise<{
-  receipt:CampaignReceipt|null
+  receipt:CampaignReceipt|null;posting?:CampaignPosting
   recheck:(result:Pick<Observation,'job'|'lead'|'day'|'wonOn'|'values'|'revision'|'period'>|null)=>Promise<()=>void>
 }>
 async function compare(actor:StaffScope,baseline:CampaignReceipt,trial:CampaignReceipt,
@@ -133,7 +137,7 @@ async function compare(actor:StaffScope,baseline:CampaignReceipt,trial:CampaignR
       requireMatch(execution.flow instanceof SalesFlow&&execution.owner.role==='sales'&&canonicalId(execution.requestId)&&
         [left,right].every(r=>r.flow!==execution.flow&&r.costs!==execution.costs&&r.requestId!==execution.requestId&&
           r.ref.dealId!==execution.ref.dealId&&r.ref.agreementId!==execution.ref.agreementId))
-      const actual=await observe(scope,selected(execution),expenses,proofs)
+      const actual=await observe(scope,selected(execution),expenses,proofs,work?.posting)
       requireMatch(actual.day===previous.day)
       observations.push(actual)
     }
