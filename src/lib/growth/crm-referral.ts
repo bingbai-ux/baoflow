@@ -123,7 +123,7 @@ async function readSource(db:Reader,actor:StaffScope,dealId:string,source?:Proof
     ?pin(initialRow.check==='verify'&&initialRow.basis===true?source():null):supplied
   function confirmed(){
     if(!(authority instanceof ReferralAuthority)||!review)return false
-    try{return authority.confirms(review)&&authority===proof?.referralAuthority&&review===proof.referralReview}
+    try{return authority.matchesReview(review)&&authority===proof?.referralAuthority&&review===proof.referralReview}
     catch{throw new CrmReadError('unavailable')}
   }
   const initial=confirmed()
@@ -212,13 +212,9 @@ export async function readCrmAllocation(db:Reader,actor:StaffScope,dealId:string
   try{projection=projectOutcome(first.facts.lead,first.facts)}
   catch{throw new CrmReadError('mismatch')}
   // The second read may itself observe a cancellation. partnerShare checks
-  // the independent decision once more after this read, before disclosure.
+  // the independent decision and its current assignment after this read.
   if(!same(load())||!same(first))return null
   const own=partnerShare(first.recipient,projection)
-  // The last decision read in partnerShare can itself observe a reassignment.
-  // Check the current assignment after that read, before returning any version.
-  try{if(!authority.assignedReviewer(review))return null}
-  catch{throw new CrmReadError('unavailable')}
   if(actor.role!=='sales'||actor.actorId!==actorId)throw new CrmReadError('mismatch')
   if(!own||!['confirmed','paid','scheduled'].includes(own.state)||!same(first))return null
   return {status:'hold',revision:own.revision,canContact:false,canOrder:false,canPay:false} as const

@@ -3,9 +3,10 @@ import test from 'node:test'
 import { PGlite } from '@electric-sql/pglite'
 import { CrmReadError } from '../src/lib/growth/crm'
 import { compareCrmReferral, readCrmAllocation, readCrmReferral } from '../src/lib/growth/crm-referral'
-import { ReferralAuthority, type Outcome, type ReferralReview } from '../src/lib/growth/outcome'
+import { partnerShare, projectOutcome, ReferralAuthority, type Outcome, type ReferralReview } from '../src/lib/growth/outcome'
+import { adviseGrowth } from '../src/lib/growth/director'
 import type { Source } from '../src/lib/leads/lead'
-import { facts, id, referralRecord, reviewer } from './fixtures/growth'
+import { conditions, director, facts, id, referralRecord, reviewer } from './fixtures/growth'
 import { prepareGrowthCrm } from './fixtures/growth-crm'
 import { nextFollow } from './fixtures/growth-crm-save'
 import { referralCase } from './fixtures/growth-crm-referral'
@@ -87,6 +88,57 @@ test('G03 | #9の案件だけで参照版と保留根拠を確認。紹介・代
       return {recipient,facts:outcome}
     }
     const restricted={status:'hold',revision:1,canContact:false,canOrder:false,canPay:false}
+    await check('審査割当の失効後は帰属条件が一致しても、旧配分の再表示と紹介費の集計を保留','referral',async c=>{
+      const review=await assigned(c)
+      const costs={...conditions,agreementId:review.ref.agreementId}
+      for(const field of ['assignment','staff'] as const){
+        const {records,proof}=independent(review)
+        const input=assignment(review,proof)
+        const report=()=>adviseGrowth(director,review.lead,input.facts,costs)
+        const read=()=>readCrmAllocation(db,sales,c.dealId,()=>input)
+        assert.deepEqual(await read(),restricted)
+        const original=projectOutcome(review.lead,input.facts)
+        assert.equal(partnerShare(input.recipient,original)?.amount,'60円')
+        assert.equal(report().referralJpy,60)
+        const before=structuredClone(records)
+        records[field]=null
+        assert.equal(await read(),null)
+        assert.deepEqual(await compareCrmReferral(db,sales,c.dealId,proof),held('matched'))
+        assert.equal(partnerShare(input.recipient,original),null)
+        const result=report()
+        assert.deepEqual([result.referralJpy,result.contributionJpy,result.proposalJpy],[null,null,null])
+        Object.assign(records,before)
+        assert.equal(report().referralJpy,null)
+        assert.equal(original.shares[0].whole,60)
+        assert.deepEqual(records.decision,proof.referralReview)
+      }
+    })
+    await check('審査者を指定しても割当根拠なし・受取人の自己審査なら配分額なし','agency',async c=>{
+      const review=await assigned(c)
+      const input=assignment(review)
+      for(const proof of [referralRecord(input.facts.referralReview!),independent(review,input.recipient.actorId).proof]){
+        const outcome={...input.facts,...proof}
+        assert.equal(await readCrmAllocation(db,sales,c.dealId,()=>({...input,facts:outcome})),null)
+        assert.deepEqual(projectOutcome(review.lead,outcome).shares,[])
+      }
+    })
+    await check('配分の再計算中に審査担当が交代。旧配分を復活させない','agency',async c=>{
+      const review=await assigned(c)
+      const {records,proof}=independent(review)
+      const input=assignment(review,proof)
+      assert.deepEqual(await readCrmAllocation(db,sales,c.dealId,()=>input),restricted)
+      const original=projectOutcome(review.lead,input.facts)
+      const decision=records.decision
+      let changed=false
+      Object.defineProperty(records,'decision',{get(){
+        records.assignment={...records.assignment!,reviewerId:id(977)}
+        changed=true
+        return decision
+      }})
+      assert.equal(partnerShare(input.recipient,original),null)
+      assert.equal(changed,true)
+      assert.deepEqual(projectOutcome(review.lead,input.facts).shares,[])
+    })
     for(const origin of ['agency','referral'] as const)
       await check(origin+' | 審査と配分先が一致した版のみ返す。取消・同じ条件の再指定でも旧審査は失効',origin,async c=>{
         const original=assignment(await assigned(c))

@@ -53,10 +53,11 @@ export class ReferralAuthority {
   assignedReviewer(review:ReferralReview|undefined){
     if(this.#unassigned||this.#retired||!this.#reviewers||review?.kind!=='allocated'||
       !review.reviewerId||!canonicalId(review.reviewerId)||stableRecord(review)!==this.#original||
-      review.entries.length!==1)return false
+      !Array.isArray(review.entries)||review.entries.length!==1)return false
+    const [entry]=review.entries
+    if(!entry?.term||entry.actorId===review.reviewerId)return false
     const assignment=this.#reviewers.assigned()
     const staff=this.#reviewers.current()
-    const [entry]=review.entries
     if(assignment?.active!==true||assignment.reviewerId!==review.reviewerId||
       assignment.evidenceId!==review.evidenceId||assignment.confirmationId!==entry.confirmationId||
       assignment.termRevision!==entry.term.revision||stableRecord(assignment.ref)!==stableRecord(review.ref)||
@@ -64,10 +65,20 @@ export class ReferralAuthority {
       this.#unassigned=true
     return !this.#unassigned
   }
-  confirms(review:ReferralReview|undefined){
+  // Matching the historical decision is sufficient for a terms comparison.
+  // It cannot, by itself, authorize an assigned allocation or its reuse.
+  matchesReview(review:ReferralReview|undefined){
     if(this.#retired)return false
     if(stableRecord(this.#current())!==this.#original)this.#retired=true
     return !this.#retired && !!review && stableRecord(review)===this.#original
+  }
+  confirms(review:ReferralReview|undefined){
+    if(!this.matchesReview(review)||!review)return false
+    // Standalone historical examples have neither an assignment reader nor
+    // a named reviewer. A decision with either must recheck both after the
+    // current decision read, including on redisplay and campaign accounting.
+    if(!this.#reviewers&&!('reviewerId' in review))return true
+    return this.assignedReviewer(review)
   }
 }
 export type Outcome = Readonly<{

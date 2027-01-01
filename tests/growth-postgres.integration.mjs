@@ -54,7 +54,7 @@ const {openCrmDraft,nextFollow,sharedRecipient}=require('./fixtures/growth-crm-s
 const {CrmReadError}=require('../src/lib/growth/crm.ts')
 const {createSalesDesk}=require('../src/lib/growth/desk.ts')
 const {createCaseInbox}=require('../src/lib/growth/case-inbox.ts')
-const {readCrmAccount}=require('../src/lib/growth/crm-account.ts')
+const {readCrmAccount,readCrmAccountTask}=require('../src/lib/growth/crm-account.ts')
 const {readCrmReferral}=require('../src/lib/growth/crm-referral.ts')
 const {referralCase}=require('./fixtures/growth-crm-referral.ts')
 const {salesClock}=require('../src/lib/growth/clock.ts')
@@ -815,6 +815,10 @@ async function crmWithdrawal(project,scenario='handoff'){
         missing:['corporationNumber','signal','annual','reference','annualSpendJpy','declaredAnnualJpy'],
         canContact:false,canOrder:false})
       assert.deepEqual(await readCrmAccount(right,sales,sample.target),evidence)
+      const followUp={...evidence,contact:'matched',brand:'unspecified',site:'unspecified',
+        ownerChanged:false,next:'年間購買見込みの申告があるか確認する'}
+      assert.deepEqual(await readCrmAccountTask(left,sales,sample.target.dealId),followUp)
+      assert.deepEqual(await readCrmAccountTask(right,sales,sample.target.dealId),followUp)
     }
     // Private archive writer only. auth.uid() remains the assigned sales owner.
     await first.sql('reset role')
@@ -928,6 +932,8 @@ async function crmWithdrawal(project,scenario='handoff'){
       assert.equal(await writer.growth(sales,lead),'allowed')
       assert.deepEqual(await receipt(left),{...saved,held:true})
       await assert.rejects(view())
+      await assert.rejects(readCrmAccountTask(right,sales,sample.target.dealId),
+        error=>error instanceof CrmReadError && error.reason==='mismatch')
       await assert.rejects(readCrmAccount(right,sales,sample.target.dealId),
         error=>error instanceof CrmReadError && error.reason==='mismatch')
       assert.equal(await first.sql("select count(*) from bao_jobs.work"),'2')
