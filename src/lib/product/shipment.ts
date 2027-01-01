@@ -202,7 +202,7 @@ function arrivalProgress(owner:Owner,plan:DeliveryPlan,row:Original|undefined,ma
   }
   const japanArrivedOn=reported('japan_arrived'),customsReportedOn=reported('import_permit')
   const delivered=reported('carrier_delivered'),domestic=reported('out_for_delivery')
-  const sent=reported('factory_dispatched')
+  const factoryDispatchedOn=reported('factory_dispatched'),internationalDepartedOn=reported('international_departed')
   const original=row?.status==='approved'?row:null
   const notice=original?.transit
   const scoped=notice&&notice.actorId===owner.actor&&notice.planId===plan.id
@@ -210,6 +210,9 @@ function arrivalProgress(owner:Owner,plan:DeliveryPlan,row:Original|undefined,ma
   const japan=notice?.japanExpectedOn??null,from=notice?.customsExpectedFrom??null,by=notice?.customsExpectedBy??null
   const gate=japanArrivedOn??japan
   const passed=!!(customsReportedOn||domestic||delivered)
+  // A downstream report retires this plan's pre-dispatch timetable. Do
+  // not use its date to fill a missing factory or international departure.
+  const hasTransportReport=!!(factoryDispatchedOn||reported('china_received')||internationalDepartedOn||japanArrivedOn||passed)
   // An obsolete or conflicting notice cannot move another shipment's dates.
   // A legacy manifest without a notice still owns its original delivery ETA.
   function problem(){
@@ -226,11 +229,12 @@ function arrivalProgress(owner:Owner,plan:DeliveryPlan,row:Original|undefined,ma
   }
   const issue=problem()
   const etaOn=!issue&&!delivered&&day(original?.etaOn)&&original.etaOn>=asOf?original.etaOn:null
-  const pending=sent&&!issue&&!passed
+  const pending=hasTransportReport&&!issue&&!passed
   const japanExpectedOn=pending&&!japanArrivedOn&&japan&&japan>=asOf?japan:null
   const customsExpectedBy=pending&&by&&by>=asOf?by:null
   const customsClearedOn=matched?customsReportedOn:null
-  return {etaOn,japanArrivedOn,japanExpectedOn,customsReportedOn,customsClearedOn,
+  return {hasTransportReport,factoryDispatchedOn,internationalDepartedOn,etaOn,japanArrivedOn,japanExpectedOn,
+    customsReportedOn,customsClearedOn,
     customsExpectedFrom:customsExpectedBy?from:null,customsExpectedBy,
     basis:{source:original&&!issue?'manifest' as const:null,version:original&&!issue?original.revision:null,verifiedOn},
     unconfirmed:{
@@ -481,13 +485,12 @@ async function purchaseDates(db:SupabaseClient,owner:Owner,po:Purchase,order:Sta
   const forecasts=order.plans.map((plan,index)=>{
     const route=audit.result.routes[index],keyPlan=plans[index]
     const lot=production.find(l=>l.lotId===keyPlan.lotId)!
-    const dispatched=plan.reports.some(r=>r.kind==='factory_dispatched')
     const arrival=route.arrival
     check(arrival&&route.kind==='direct'&&route.id===plan.id)
     const trip=original?.status==='approved'?original.trips.find(r=>r.planId===plan.id):null
     let estimate=null
-    if(trip && !dispatched && !arrival.japanArrivedOn && !arrival.customsReportedOn &&
-      !route.deliveredOn && order.qc_current && plan.dispatch_ready){
+    const reported=arrival.hasTransportReport
+    if(trip && !reported && order.qc_current && plan.dispatch_ready){
       const c=trip.calendar
       check(c.departures.length===1 && c.departures[0].cutoff>=keyPlan.pickupOn &&
         typeof plan.food?.inspection_required==='boolean' && typeof plan.food.filing_required==='boolean' &&
@@ -500,9 +503,10 @@ async function purchaseDates(db:SupabaseClient,owner:Owner,po:Purchase,order:Sta
     // can replace the pre-dispatch trial. Never turn delivery into acceptance.
     const reason=!original?'missing':original.status!=='approved'?'unapproved':!trip?'missing':
       trip.calendar.verifiedOn!==asOf?'stale':!order.qc_current||!plan.dispatch_ready?'not-ready':'inconsistent'
-    const reported=dispatched||arrival.japanArrivedOn||arrival.customsReportedOn||route.deliveredOn
-    return {planId:plan.id,lotId:lot.lotId,quantity:plan.quantity,japanArrivedOn:arrival.japanArrivedOn,
-      japanExpectedOn:estimate?.arrives??arrival.japanExpectedOn,
+    return {planId:plan.id,lotId:lot.lotId,quantity:plan.quantity,pickupOn:keyPlan.pickupOn,
+      factoryDispatchedOn:arrival.factoryDispatchedOn,internationalDepartedOn:arrival.internationalDepartedOn,
+      internationalDepartureExpectedOn:estimate?.leaves??null,
+      japanArrivedOn:arrival.japanArrivedOn,japanExpectedOn:estimate?.arrives??arrival.japanExpectedOn,
       customsExpectedFrom:estimate?.releaseFrom??arrival.customsExpectedFrom,
       customsExpectedBy:estimate?.release??arrival.customsExpectedBy,
       customsReportedOn:arrival.customsReportedOn,customsClearedOn:arrival.customsClearedOn,
@@ -510,7 +514,7 @@ async function purchaseDates(db:SupabaseClient,owner:Owner,po:Purchase,order:Sta
         verifiedOn:day(trip?.calendar.verifiedOn)?trip.calendar.verifiedOn:null},
       unconfirmed:reported?arrival.unconfirmed:estimate?{japan:null,customs:null,delivery:null}:
         {japan:reason,customs:reason,delivery:reason},
-      deliveryFrom:estimate?.from??null,deliveryBy:dispatched?route.etaOn:estimate?.day??null,
+      deliveryFrom:estimate?.from??null,deliveryBy:reported?route.etaOn:estimate?.day??null,
       deliveredOn:route.deliveredOn,acceptedOn:route.acceptedOn}
   })
   // A lot may leave in several consignments. An unallocated remainder or a
