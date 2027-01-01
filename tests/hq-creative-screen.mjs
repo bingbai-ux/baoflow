@@ -82,7 +82,7 @@ async function screenCase(config,dealId,reviewer,manager,sales,desk,campaign){
   const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim()
   assert.ok(root===git('rev-parse','--show-toplevel')&&git('log','-1','--format=%s')==='Ephemeral offline BAO review only'&&
     !git('diff','--name-only','HEAD')&&git('hash-object','src/app/(main)/deals/[id]/page.tsx')==='722330d2d284cd1c33da2666f168758e8b0d9d13'&&
-    git('hash-object','tests/growth-postgres.integration.mjs')==='f6ee909cc994f800a37584a4ae2bc37055aee19d')
+    git('hash-object','tests/growth-postgres.integration.mjs')==='2ded1decc2ddb9b76b0a1965d8772e2b2ef2328d')
   const runtime={
     BAO_TEST_PROJECT:project,BAO_TEST_REVIEW:'fixture',BAO_TEST_BUILT:'1',LOCAL_SUPABASE_URL:gate,
     NEXT_PUBLIC_APP_URL:base,NEXT_PUBLIC_SUPABASE_URL:gate,RESEND_API_KEY:'local-capture-only-no-provider-key',

@@ -190,16 +190,30 @@ export async function trialComparison(scope,master,issued,open,reenter){
     const noInput=await next.compare({...selection,usage:null})
     check(same(noInput,first),'replenishment consent does not select purchase usage')
     const saved=await next.statement(0,{kind:'read'})
-    check(same(saved,confirmation)&&trial.writes===1&&same(monthly,await next.compare({...selection,usage:saved.usage})),
-      'same original and comparison on explicit selection, without another write')
-    const end=await next.statement(0,{kind:'withdraw',version:saved.version})
-    check(end.state==='read'&&end.usage===null&&issuedUsage.invalidated.aborted&&
-      await publication()===null&&trial.writes===2,'withdrawal invalidates only the estimate')
+    const chosen={savedVersion:saved.version}
+    const result=await next.compare({...selection,usage:chosen})
+    check(same(saved,confirmation)&&trial.writes===1&&same(monthly,result),
+      'a version explicitly selected after login resolves to the same comparison without a write')
+    // The two declarations imply the same number of units, but only the
+    // newer edition may be used by either session.
+    const changed=await next.statement(0,{kind:'share',version:saved.version,
+      usage:{period:'day',text:'1'},agreed:true})
+    const current=await publication()
+    const held=view=>['blocked','quote'].includes(view.state)&&!('rows' in view)&&!('demand' in view)
+    check(changed.state==='read'&&changed.version!==saved.version&&trial.writes===2&&
+      issuedUsage.invalidated.aborted&&current?.statement?.period==='day'&&held(await compare(chosen)),
+      'an equivalent day rate invalidates the old monthly selection in the earlier login')
+    const active={savedVersion:changed.version}
+    check(same(monthly,await compare(active))&&trial.writes===2,'the earlier session can explicitly select the new edition')
+    const end=await next.statement(0,{kind:'withdraw',version:changed.version})
+    check(end.state==='read'&&end.usage===null&&current.invalidated.aborted&&
+      await publication()===null&&held(await compare(active))&&trial.writes===3,
+      'withdrawal also stops comparison by reference in the other login')
   })
   const stale=await checkout.statement(0,{kind:'share',version:confirmation.version,usage:original,agreed:true})
-  check(stale.state==='held'&&trial.writes===2&&same(first,await compare(null)),
+  check(stale.state==='held'&&trial.writes===3&&same(first,await compare(null))&&same(monthly,await compare(original)),
     'the earlier login cannot restore a withdrawn declaration or change price')
-  console.log('PASS HQ usage at checkout / One approved carton, same issuer on fresh login. Price without input, explicit comparison, two sites and withdrawal. Old revision held.')
+  console.log('PASS HQ usage at checkout / One approved carton, same issuer on fresh login. Price without input and manual entry preserved. Explicit saved revision, changed day rate and withdrawal across logins.')
 }
 
 // One stock item, its independently issued all-sites permission and the
