@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { taxOnSubtotal, type OrderRef } from '../contracts/operations'
 import { formatUsdUnits, usdUnits } from '../factory-workflow/types'
@@ -305,8 +306,12 @@ export async function beginReceiptCheck(db:SupabaseClient,dealId:string,asOf:str
     invoice:structuredClone({...data.invoice,totalJpy:scope.totalJpy}),
     // Server-side binding only. Never use a deal, officer or issuer supplied
     // alongside a payment amount as evidence of its assignment.
-    binding:()=>({
+    binding:(credits:readonly {id:string;report_id:string;amount_jpy:number;received_on:string}[])=>({
       offer:()=>fundingOffer(db,ref,scope,data.quotes),
+      // #9 receipt IDs are not bank statement IDs. Compare the original
+      // confirmations across reads without retaining either set of records.
+      receiptStamp:createHash('sha256').update(stableSnapshot({invoice:data.invoice,credits,
+        reports:data.reports,receipts:data.receipts})).digest('hex'),
       ref:{...ref},asOf,actorId:scope.actorId,role:scope.role,companyId:scope.issuerId,
       subtotalJpy:scope.subtotalJpy,taxRate:scope.taxRate,taxJpy:scope.taxJpy,totalJpy:scope.totalJpy,
       terms:{...scope.paymentConditions},

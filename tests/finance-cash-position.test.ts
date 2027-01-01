@@ -804,3 +804,96 @@ test('案件資金の元見積。資金読取中の差替えを検知。入出�
   assert.equal(plain.counts.has('price_offers'),false)
   assert.equal(plain.counts.has('deal_product_variants'),false)
 })
+
+test('案件資金。独立索引だけを更新しても自社着金日・出金日・工場受取・同版仕訳を上書きできない',async()=>{
+  const data=await recordExample('USD')
+  const [out,advance,balance]=data.postings
+  const [supplier]=data.suppliers
+  const changes:Record<string,CashCase>={
+    '自社着金日':{...data,postings:[out,{...advance,day:'2027-01-07'},balance]},
+    '自社出金日':{...data,postings:[{...out,day:'2027-01-07'},advance,balance]},
+    '工場受取番号':{...data,suppliers:[{...supplier,receipt:{...supplier.receipt,recipientReceiptId:'other'}}]},
+    '同額の仕訳置換':{...data,postings:[out,{...advance,book:booked({...advance.book.source,postedOn:'2027-01-06'})},balance]},
+  }
+  const missed=[]
+  for(const [name,page] of Object.entries(changes)){
+    const adapter=source(data),reader=new CashPositionReader(identity,adapter)
+    const open=()=>readCaseFunding(caseConnection().db,dealId,data.asOf,reader)
+    assert.equal((await open()).funding.state,'matched')
+    Object.assign(adapter,source(page,2))
+    if((await open()).funding.position!==null)missed.push(name)
+    Object.assign(adapter,source(data,3))
+    assert.equal((await open()).funding.state,'matched')
+  }
+  assert.deepEqual(missed,[])
+})
+
+test('案件資金。訂正元が別の銀行明細なら保留。履歴順は版で確認し、確定済みの旧版への巻戻しと改変を拒否',async()=>{
+  const data=await recordExample('USD'),[out,...rest]=data.postings
+  const corrected=(previous:typeof out.book)=>booked({...out.book.source,revision:2,action:'correct',
+    replaces:previous.entries[0].externalId,postedOn:'2027-01-08'},previous.entries)
+  const page=(book:typeof out.book)=>({...data,postings:[{...out,book},...rest]})
+  const foreign=booked({...out.book.source,bankReference:'other-statement'})
+  const wrong=new CashPositionReader(identity,source(page(corrected(foreign)),2))
+  const initial=await readCaseFunding(caseConnection().db,dealId,data.asOf,wrong)
+  const book=corrected(out.book)
+  const adapter=source(data),reader=new CashPositionReader(identity,adapter)
+  const open=()=>readCaseFunding(caseConnection().db,dealId,data.asOf,reader)
+  const prior=await open()
+  assert.equal(prior.funding.state,'matched')
+  Object.assign(adapter,source(page({...book,entries:[...book.entries].reverse()}),2))
+  const after=await open()
+  assert.equal(after.funding.state,'matched')
+  assert.deepEqual(after.funding.position,prior.funding.position)
+  Object.assign(adapter,source(data,3))
+  const rewind=await open()
+  const replaced=booked({...out.book.source,postedOn:'2027-01-06'})
+  Object.assign(adapter,source(page(corrected(replaced)),4))
+  const rewritten=await open()
+  assert.deepEqual([initial,rewind,rewritten].map(r=>r.funding.state),['unverified','unverified','unverified'])
+})
+
+test('案件資金。送金の確定前と同版の確定への変更を保留。次版の再照合と読取中断後の復帰',async()=>{
+  const data=await recordExample('USD'),[supplier]=data.suppliers
+  const adapter=source(data),reader=new CashPositionReader(identity,adapter)
+  const open=()=>readCaseFunding(caseConnection().db,dealId,data.asOf,reader)
+  const pending={...supplier.fact,state:'pending' as const}
+  adapter.transfer=async()=>pending
+  assert.deepEqual((await open()).funding,unknown)
+  Object.assign(adapter,source(data))
+  const same=await open()
+  const fact={...supplier.fact,revision:supplier.fact.revision+1}
+  const next=source({...data,suppliers:[{...supplier,fact,notices:[pending,fact]}],
+    postings:data.postings.map((p,n)=>n?p:{...p,version:fact.revision})},2)
+  let reads=0
+  Object.assign(adapter,next)
+  adapter.latest=async(...args)=>{
+    if(++reads===2)throw Error('private source detail')
+    return next.latest(...args)
+  }
+  const interrupted=await open()
+  assert.deepEqual(interrupted.funding,unknown)
+  assert.equal(interrupted.receipts.state,'read')
+  assert.doesNotMatch(JSON.stringify(interrupted),/private source/)
+  assert.equal(reads,2)
+  const fresh=await open()
+  assert.equal(fresh.funding.state,'matched')
+  assert.equal(fresh.funding.position.maximumTiedJpy,598)
+  assert.deepEqual(same.funding,unknown)
+})
+
+test('案件資金。同額の顧客着金・工場受取の番号差替えは以前照合した自社明細の根拠にしない',async()=>{
+  const data=await recordExample('USD')
+  const reader=new CashPositionReader(identity,source(data))
+  const rows=caseRecords()
+  const open=()=>readCaseFunding(caseConnection(rows).db,dealId,data.asOf,reader)
+  assert.equal((await open()).funding.state,'matched')
+  const baseline=rows.client_payment_receipts[0].id
+  rows.client_payment_receipts[0].id='different-credit'
+  const customer=await open()
+  rows.client_payment_receipts[0].id=baseline
+  rows.factory_bank_acknowledgments[0].id='different-ack'
+  const supplier=await open()
+  assert.deepEqual([customer,supplier].map(v=>v.receipts.state),['read','read'])
+  assert.deepEqual([customer,supplier].map(v=>v.funding.state),['unverified','unverified'])
+})

@@ -150,7 +150,7 @@ export async function readCaseFunding(db:SupabaseClient,dealId:string,today:stri
     let final:ReturnType<typeof finish>|undefined
     let funding:typeof unknown|{state:'matched';revision:number;asOf:string;
       position:{differenceJpy:number;maximumTiedJpy:number;negativeDays:number}}=unknown
-    const binding=reader instanceof CashPositionReader ? joined.binding() : null
+    const binding=reader instanceof CashPositionReader ? joined.binding(first.entries.receipts) : null
     if(reader && binding?.role==='admin' && !customer.recordedRefundJpy && !customer.invoiceDifferenceJpy &&
       !customer.reports.some(r=>r.status==='pending') && binding.fullyReceived){
       const reports=first.entries.reports.filter(r=>r.status==='confirmed')

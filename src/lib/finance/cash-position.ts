@@ -53,6 +53,10 @@ export type CashIndex=Readonly<{
     planRevision:number|null;stockUpdatedAt:string;externalId:string|null}|null
 }>
 
+function digest(value:unknown){
+  return createHash('sha256').update(stableSnapshot(value)).digest('hex')
+}
+
 // The source certifies immutable details, not just IDs and revision numbers.
 // The reader compares its own page with that independently retained value.
 // Sorting changes no source arrays and preserves the order of correction chains.
@@ -60,7 +64,7 @@ export function cashDetailDigest(data:CashCase,inventory:ReturnType<typeof recei
   data.collections && [...(data.collections.prior??[]),data.collections].map(receiptInventory)){
   const body={asOf:data.asOf,assignment:data.assignment,order:data.order,warehouse:data.warehouse,inventory,
     suppliers:data.suppliers?.map(stableSnapshot).sort(),postings:data.postings?.map(stableSnapshot).sort()}
-  return createHash('sha256').update(stableSnapshot(body)).digest('hex')
+  return digest(body)
 }
 export interface CashReader extends Pick<OperationsPort,'agreement'|'stock'|'payable'|'transfer'> {
   index(actor:StaffScope,ref:OrderRef):Promise<CashIndex|null>
@@ -93,7 +97,10 @@ function journal(actor:StaffScope,input:CashCase,book:Book){
   const {source:row,mapping,entries,prior}=book
   check(row.companyId===input.assignment.companyId && row.dealId===input.order.dealId &&
     mapping.officeId===input.assignment.officeId,'帳簿の法人・案件・事業者が一致しません')
-  return matchedVersions(actor,row,mapping,entries,prior,input.asOf)
+  const versions=matchedVersions(actor,row,mapping,entries,prior,input.asOf)
+  // This reader has no independently approved reassignment of statements.
+  if(versions && entries?.some(e=>e.bankReference!==row.bankReference))return null
+  return versions
 }
 
 const tokyo=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Tokyo',year:'numeric',month:'2-digit',day:'2-digit'})
@@ -293,7 +300,7 @@ function covered(index:CashIndex,data:CashCase){
 async function original<T>(read:()=>Promise<T|null>){
   try{return await read()}catch{return null}
 }
-type TransferObservation={revision:number;returned:boolean}
+type TransferObservation={revision:number;returned:boolean;stamp:string|null}
 async function currentRecords(actor:StaffScope,reader:CashReader,data:CashCase,observed:Map<string,TransferObservation>){
   for(const {payables,record,fact} of data.suppliers??[]){
     for(const {payable} of payables){
@@ -313,8 +320,12 @@ async function currentRecords(actor:StaffScope,reader:CashReader,data:CashCase,o
     const previous=observed.get(intent.requestId)
     if(previous && (previous.returned || transfer.revision<previous.revision))return false
     const returned=transfer.returnedMinor>0
-    observed.set(intent.requestId,{revision:transfer.revision,returned})
-    if(returned || stableSnapshot(transfer)!==stableSnapshot(fact))return false
+    // A pending observation cannot turn into settlement under the same
+    // provider version. Retain the conflict until a newer version is read.
+    const stamp=digest(transfer)
+    const conflict=previous?.revision===transfer.revision && previous.stamp!==stamp
+    observed.set(intent.requestId,{revision:transfer.revision,returned,stamp:conflict?null:stamp})
+    if(returned || conflict || stableSnapshot(transfer)!==stableSnapshot(fact))return false
   }
   const stock=data.warehouse?.balance.stock
   return !stock || stableSnapshot(await original(()=>reader.stock(actor,stock.id)))===stableSnapshot(stock)
@@ -325,6 +336,25 @@ function held(reason:string){
     storage:null,missing:[reason],revision:null}
 }
 
+// A higher case index does not authorize changing a confirmed bank line or
+// rewriting earlier journal receipts. Keep only one digest and revision per
+// request. A genuine accounting correction appends to the verified prefix.
+type ConfirmedPosting={version:number;revision:number;stamp:string}
+function continuedPostings(previous:ReadonlyMap<string,ConfirmedPosting>,data:CashCase){
+  const paid=new Map(data.suppliers?.map(s=>[s.record.intent.requestId,s.receipt]))
+  const next=new Map<string,ConfirmedPosting>()
+  for(const {book,version,...posting} of data.postings??[]){
+    if(!book?.entries?.length || posting.state!=='confirmed')return null
+    const id=posting.requestId,old=previous.get(id)
+    const entries=[...book.entries].sort((a,b)=>a.revision-b.revision)
+    const stamp=(revision:number)=>digest({posting,receipt:paid.get(id),entries:entries.slice(0,revision)})
+    if(old && (version<old.version || entries.length<old.revision || old.stamp!==stamp(old.revision)))return null
+    next.set(id,{version,revision:entries.length,stamp:old?.revision===entries.length?old.stamp:stamp(entries.length)})
+  }
+  for(const id of previous.keys())if(!next.has(id))return null
+  return next
+}
+
 // One instance per order at the reader, independent of the signed-in officer.
 // Keep version checks and unresolved observations, never a second ledger.
 export class CashPositionReader {
@@ -332,6 +362,8 @@ export class CashPositionReader {
   #digest=''
   #collections?:CollectionObservations
   #transfers=new Map<string,TransferObservation>()
+  #confirmed=new Map<string,ConfirmedPosting>()
+  #receiptStamp?:string
   constructor(private readonly ref:OrderRef,private readonly reader:CashReader){}
 
   #sameOrder(head:CashHead|undefined){
@@ -353,7 +385,7 @@ export class CashPositionReader {
     this.#digest=witness.indexDigest
     if(!index || stableSnapshot(index.head)!==stableSnapshot(witness.head) ||
       index.assignment?.actorId!==actor.actorId || index.assignment.companyId!==witness.head.companyId ||
-      createHash('sha256').update(stableSnapshot(index)).digest('hex')!==witness.indexDigest)return null
+      digest(index)!==witness.indexDigest)return null
     return structuredClone(index)
   }
   async read(actor:StaffScope,c?:CaseCheck){
@@ -410,7 +442,14 @@ export class CashPositionReader {
     }catch{return held('照合中に入金の版・返金・異議が変わりました')}
     for(const {record,fact} of data.suppliers??[]){
       const seen=this.#transfers.get(record.intent.requestId)
-      if(!seen || seen.returned || seen.revision!==fact?.revision)return held('照合中に支払の版・返金が変わりました')
+      if(!seen?.stamp || seen.returned || seen.revision!==fact?.revision)return held('照合中に支払の版・返金が変わりました')
+    }
+    if(result.state==='confirmed'){
+      const current=continuedPostings(this.#confirmed,data)
+      if(!current || (c && this.#receiptStamp && this.#receiptStamp!==c.receiptStamp))
+        return held('確認済みの着金・受取・銀行明細と仕訳の訂正元を確認してください')
+      this.#confirmed=current
+      if(c)this.#receiptStamp=c.receiptStamp
     }
     return {...result,revision:end.head.revision}
   }
