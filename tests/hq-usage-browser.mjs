@@ -3,6 +3,37 @@ import {lstat, writeFile} from 'node:fs/promises'
 import {join} from 'node:path'
 import {withUsagePublication} from './hq-usage-publication.mjs'
 
+export async function showTrial({context,page,expect,folder}){
+  assert.equal(context.declarations,undefined)
+  await withUsagePublication(context,async()=>{
+    const launch=page.getByRole('button',{name:'使用量を設定・確認',exact:true})
+    const dialog=page.locator('dialog.stock-usage[open]')
+    const input=dialog.getByRole('textbox')
+    const close=dialog.getByRole('button',{name:'閉じる',exact:true})
+    for(const [label,width,height] of [['wide',1280,900],['phone',390,844]]){
+      await page.setViewportSize({width,height})
+      await launch.click()
+      await expect(dialog).toContainText('この画面だけの試算')
+      await expect(dialog.getByRole('button',{name:/保存|利用をやめる/})).toHaveCount(0)
+      await expect(dialog.locator('.su-balance strong')).toHaveText('30')
+      await expect(input).toHaveValue('')
+      await input.fill('10')
+      await expect(dialog.locator('.su-math dd')).toHaveText(['3日分','600個'])
+      if(label==='phone'){
+        await dialog.getByRole('button',{name:'1か月あたり'}).click()
+        await expect(input).toHaveValue('300')
+        await expect(dialog.locator('.su-math dd')).toHaveText(['3日分','600個'])
+      }
+      assert.ok(await dialog.evaluate(async el=>{
+        await document.fonts.ready
+        return el.scrollWidth<=el.clientWidth+1&&el.getBoundingClientRect().width<=innerWidth+1
+      }))
+      await writeFile(join(folder,'trial-'+label+'.png'),await page.screenshot({animations:'disabled'}),{flag:'wx'})
+      await close.click()
+    }
+  })
+}
+
 export async function showUsage({context,page,expect,folder}){
   const {checkSaved,checkWithdrawn}=context
   await withUsagePublication(context,()=>inspectUsageBrowser({page,expect,folder,checkSaved,checkWithdrawn}))

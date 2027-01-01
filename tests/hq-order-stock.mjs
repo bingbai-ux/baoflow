@@ -66,10 +66,10 @@ async function isolatedStock({staff,colleague,client,foreign,company,dealId,agre
 }
 
 export async function verifyOrderStock({staff,colleague,client,foreign,orderId,company,dealId,agreementId,today,uuid,inspect,
-  order,other,readAtClose,inspectUsage}){
+  order,other,readAtClose,inspectUsage,inspectTrial}){
   const {ref,actors,plus,through,cutoff}=await isolatedStock({staff,colleague,client,foreign,company,dealId,agreementId,today})
   const verifySupply=verifyPurchaseSupply({staff,colleague,client,foreign,ref,orderId,order,other,
-    salesId:actors.get(staff),buyerId:actors.get(client),from:today,through,cutoff,readAtClose,inspectUsage})
+    salesId:actors.get(staff),buyerId:actors.get(client),from:today,through,cutoff,readAtClose,inspectUsage,inspectTrial})
   const inbound=(q,item_id)=>staff.rpc('create_inbound_shipment_atomic',{
     p_input:{purchase_order_id:orderId,deal_id:dealId,client_id:company,request_key:uuid(),
       ...(item_id?{shipped_on:today}:{}),

@@ -1,0 +1,17 @@
+diff --git a/src/components/portal/client-portal.tsx b/src/components/portal/client-portal.tsx
+--- a/src/components/portal/client-portal.tsx
++++ b/src/components/portal/client-portal.tsx
+@@ -21,4 +21,5 @@
+ import {PurchaseHistory} from '@/lib/commerce/purchase-history'
+ import {StockItemUsage} from '@/lib/commerce/stock-item'
++import {StockSampleArt} from '../../../tests/hq-usage-art.mjs'
+ import {canReorder} from '@/lib/commerce/reorder-eligibility'
+ import type { SimpleStatus } from '@/lib/types'
+@@ -292,5 +293,6 @@
+                 <div><strong>{i.item_name}</strong>
+                   <small>{[i.item_code,i.warehouse_name,i.location_note].filter(Boolean).join(' ・ ')}</small>
+-                  <StockItemUsage actorId={actorId} clientId={clientId} item={i}/>
++                  <StockItemUsage actorId={actorId} clientId={clientId} item={i}
++                    art={i.item_name==='合成カップ'?<StockSampleArt/>:undefined}/>
+                 </div>
+               </div>

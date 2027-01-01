@@ -26,6 +26,20 @@ function wire(socket){
   }
 }
 
+// Catalog-only exercise. The data owner never offers a declaration
+// transaction, contact, grant or consent. One read per explicit open.
+export async function trialCatalog(scope,itemId){
+  const file=path(),stat=lstatSync(file)
+  check(stat.isSocket()&&stat.uid===process.getuid?.()&&(stat.mode&0o077)===0)
+  const socket=createConnection(file),{send,next}=wire(socket)
+  try{
+    send({scope,itemId,trial:true})
+    const offer=await next()
+    check(offer.price===null)
+    return {scope,itemId,offer,invalidated:new AbortController().signal}
+  }finally{socket.destroy()}
+}
+
 // The ordinary #18 portal action has already authenticated this buyer and
 // item. This one-use source supplies only its resolver and issuer.
 export async function usagePublication(scope,itemId){
@@ -70,13 +84,14 @@ export async function usagePublication(scope,itemId){
 // until #18 rechecks the login and validates its staged edition.
 export async function withUsagePublication({scope,itemId,resolve,declarations},inspect){
   const file=path(),sockets=new Set(),pending=new Set()
-  let lost=false,failed=false
+  let lost=false,failed=false,lookups=0
   async function serve(socket){
     const {send,next}=wire(socket)
-    check(same(await next(),{scope,itemId}))
+    check(same(await next(),declarations?{scope,itemId}:{scope,itemId,trial:true}))
     const stock=await resolve(scope,itemId)
     check(stock&&!stock.invalidated.aborted&&stock.offer.price===null)
     send(stock.offer)
+    if(!declarations){lookups++;return}
     const {key}=await next()
     let saved=false,active
     await declarations.transact(key,async tx=>{
@@ -116,5 +131,5 @@ export async function withUsagePublication({scope,itemId,resolve,declarations},i
     await new Promise(done=>server.close(done))
     await Promise.all(pending)
   }
-  check(!failed&&lost)
+  check(!failed&&(declarations?lost:lookups===2))
 }

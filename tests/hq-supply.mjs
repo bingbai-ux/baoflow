@@ -292,9 +292,9 @@ async function stockComparison({client,staff,scope,master,itemId,resolve,declara
 // One stock item, its independently issued all-sites permission and the
 // customer's own declaration. Simulated issuers only. The staff reader
 // receives a publication, never the customer's session or UI input.
-async function checkDeclaration({scope,purchase,records,supply,staff,colleague,client,foreign,live=false,adoption,inspectUsage}){
+async function checkDeclaration({scope,purchase,records,supply,staff,colleague,client,foreign,live=false,adoption,inspectUsage,inspectTrial}){
   const {bindStockUsageAction}=await import('../src/lib/commerce/usage-owner.ts')
-  const {bindStockUsageCatalog,readCaseUsageCatalog,issuedCaseSupply,readCaseSupply,bindOrderedStockCatalog}=await import('../src/lib/finance/supply-records.ts')
+  const {bindAssignedUsageCatalog,bindStockUsageCatalog,readCaseUsageCatalog,issuedCaseSupply,readCaseSupply,bindOrderedStockCatalog}=await import('../src/lib/finance/supply-records.ts')
   const {clientId,orderId,salesId,dealId,asOf,from,itemId}=purchase
   check(live===!!adoption,'the current stock run requires its own signed adoption')
   const selected=await records.catalog(purchase)
@@ -453,6 +453,21 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
     visible(await compare.read(),null)
     check((await compare.compare(chosen.version)).state==='blocked'&&same(await compare.compare(null),compare.base)&&
       trial.writes===3,'withdrawn input held, no declaration needed to view storage')
+    if(inspectTrial){
+      // No grant, permission or declaration is offered to this portal.
+      // Only the independent assignment can select the salesperson's login.
+      const retained=new AbortController()
+      const isolated={scope,itemId,salesId,dealId,from,db:staff,issue:issueCatalog,invalidated:retained.signal}
+      const trialCatalog=bindAssignedUsageCatalog(async(owner,item)=>same(owner,scope)&&item===itemId?isolated:null)
+      const {writes,consulted}=trial
+      await inspectTrial({scope,itemId,resolve:trialCatalog})
+      check(writes===trial.writes&&consulted===trial.consulted,'trial never opened a declaration')
+      const observed=await trialCatalog(scope,itemId)
+      check(observed&&!observed.invalidated.aborted&&observed.offer.price===null,'no new quote from owned stock')
+      retained.abort()
+      check(observed.invalidated.aborted&&!await trialCatalog(scope,itemId),'an expired assignment cannot identify stock')
+      console.log('PASS HQ stock trial / assigned catalog only, current 30, 10 daily = 300 monthly, 600 in 60 days. No declaration read or write.')
+    }
     if(inspectUsage){
       const writes=trial.writes
       let current,checked
@@ -502,7 +517,7 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
 }
 
 export function verifyPurchaseSupply({staff,colleague,client,foreign,ref,orderId,order,other,
-  salesId,buyerId,from,through,cutoff,readAtClose,inspectUsage}){
+  salesId,buyerId,from,through,cutoff,readAtClose,inspectUsage,inspectTrial}){
   const {dealId,clientId}=ref
   check(other && other!==clientId,'separate customer')
   /** @type {typeof import('../src/lib/finance/supply-records.ts').readPurchaseSupply} */
@@ -540,7 +555,7 @@ export function verifyPurchaseSupply({staff,colleague,client,foreign,ref,orderId
       const current=exerciseSources({ref,orderId,order,salesId,buyerId,from:yesterday,through:yesterday,
         cutoff:through,capacity:350,live:true,adoption})(version,link,counted,used)
       await checkDeclaration({scope,purchase:current.purchase,records:current.records,
-        staff,colleague,client,foreign,live:true,adoption,inspectUsage})
+        staff,colleague,client,foreign,live:true,adoption,inspectUsage,inspectTrial})
       check(current.reads()===0,'same-day declarations never read POS')
       await checkDeclaration({scope,purchase,records,supply,staff,colleague,client})
       held(await supply(colleague,dealId,orderId,from,records))

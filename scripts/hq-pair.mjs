@@ -22,7 +22,7 @@ const supply=supplyScreen||process.argv.length===3 && process.argv[2]==='--suppl
 const clock='tests/local/hq-pair-close.mjs'
 const integrated=business||supply
 const screens=[
-  ['src/components/portal/client-portal.tsx','32b0be1ab26a49c6c8f6e8fc23dc894484afe1f8'],
+  ['src/components/portal/client-portal.tsx','4e9228989c1db40e5e2ebbd5847903adbc5fda63'],
   ['src/app/(main)/deals/[id]/page.tsx',operationsScreen?'8d75aafa61b7ff5cf1e6ec9149703eec8a8e9613':'239211d86c88036ef43351a4efc5034706a2d895'],
   ['src/app/(main)/deals/[id]/production/page.tsx',supplyScreen?'9c1afa957f3161852c854c08a624e0b8a3648fc4':'38672732de30e48d1db9ebdbed85a3189eb60a93'],
   ['src/app/(main)/deals/[id]/settlement/page.tsx',supplierScreen?'378759287f563847d1a7de7798b02dc1f33b4549':collectionsScreen?'e84b66af5889e723dc165d348222062a5315e816':'057c5bef236fa6dd9b0dcc9ecc0e3a108e274988'],

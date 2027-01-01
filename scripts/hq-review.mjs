@@ -27,9 +27,9 @@ const owners=[
 ]
 const fixed=/^[a-f0-9]{40}$/
 const isSample=['--html','--history','--sales','--creative','--outcome','--usage'].includes(mode)
-if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--journey-candidate','--journey-ui-candidate','--talk-probe','--talk-candidate','--action-probe','--action-candidate','--reorder-candidate','--business-candidate','--creative-candidate','--factory-candidate','--studio-candidate','--operations-candidate','--assigned-candidate','--supplier-candidate','--collections-candidate','--supply-candidate','--usage-candidate','--purchase-candidate','--print-candidate','--timing-candidate','--admission-candidate','--queue-candidate','--html','--history','--sales','--creative','--outcome','--usage'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
+if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--journey-candidate','--journey-ui-candidate','--talk-probe','--talk-candidate','--action-probe','--action-candidate','--reorder-candidate','--business-candidate','--creative-candidate','--factory-candidate','--studio-candidate','--operations-candidate','--assigned-candidate','--supplier-candidate','--collections-candidate','--supply-candidate','--usage-candidate','--trial-candidate','--purchase-candidate','--print-candidate','--timing-candidate','--admission-candidate','--queue-candidate','--html','--history','--sales','--creative','--outcome','--usage'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
     process.argv.length!==(isSample?9:8)||isSample&&!out?.endsWith('.html')){
-  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--ui-candidate|--intake-candidate|--journey-candidate|--journey-ui-candidate|--talk-probe|--talk-candidate|--action-probe|--action-candidate|--reorder-candidate|--business-candidate|--creative-candidate|--factory-candidate|--studio-candidate|--operations-candidate|--assigned-candidate|--supplier-candidate|--collections-candidate|--supply-candidate|--usage-candidate|--purchase-candidate|--print-candidate|--timing-candidate|--admission-candidate|--queue-candidate|--html|--history|--sales|--creative|--outcome|--usage <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
+  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--ui-candidate|--intake-candidate|--journey-candidate|--journey-ui-candidate|--talk-probe|--talk-candidate|--action-probe|--action-candidate|--reorder-candidate|--business-candidate|--creative-candidate|--factory-candidate|--studio-candidate|--operations-candidate|--assigned-candidate|--supplier-candidate|--collections-candidate|--supply-candidate|--usage-candidate|--trial-candidate|--purchase-candidate|--print-candidate|--timing-candidate|--admission-candidate|--queue-candidate|--html|--history|--sales|--creative|--outcome|--usage <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
 }
 const env={PATH:process.env.PATH,HOME:process.env.HOME,TMPDIR:process.env.TMPDIR,LANG:process.env.LANG,
   NEXT_TELEMETRY_DISABLED:'1',SUPABASE_TELEMETRY_DISABLED:'1',GIT_TERMINAL_PROMPT:'0'}
@@ -181,7 +181,8 @@ try{
     const recheck=mode==='--creative-candidate'
     const operations=mode==='--operations-candidate'
     const usage=mode==='--usage-candidate'
-    const business=purchase||stock||usage||collections||recheck||supplier||operations||mode==='--business-candidate'
+    const trial=mode==='--trial-candidate'
+    const business=purchase||stock||usage||trial||collections||recheck||supplier||operations||mode==='--business-candidate'
     const reorder=mode==='--reorder-candidate'||business
     const checks=mode==='--assigned-candidate'?[
       ['worker-login','tests/growth-postgres.integration.mjs','5e1ae6ed56a2fbed51302c320ecefe2721e6d401','0dae604f681403fb16df8552db0e8e750f4f4e0f'],
@@ -205,6 +206,10 @@ try{
     // customer history slot above. No owner branch or DB is updated.
     if(business){
       checks.push(['purchase-history','src/components/portal/client-portal.tsx','0e8d89b4774d8d8a2e3b01987e05e5119709bd78','32b0be1ab26a49c6c8f6e8fc23dc894484afe1f8'])
+      // Approved stock entry, without an illustration, access to a statement
+      // or a substitute for a missing publication on an ordinary portal.
+      checks.push(['usage-entry','src/components/portal/client-portal.tsx','32b0be1ab26a49c6c8f6e8fc23dc894484afe1f8','4e9228989c1db40e5e2ebbd5847903adbc5fda63'])
+      assert.equal(git(['rev-parse',tree+':src/lib/commerce/stock-action.ts']),'22fc7376f1dfa4ca92fb6b01528274e0bc1a626c')
       checks.push(['case-intake','src/app/(main)/deals/[id]/page.tsx','376cc22128573a21a4f03fe076ba1491f990e1b1','239211d86c88036ef43351a4efc5034706a2d895'])
       checks.push(['purchase-check','src/app/(main)/deals/[id]/production/page.tsx','1d01cb6bb8032601ace613bf54619153a5626d8e','38672732de30e48d1db9ebdbed85a3189eb60a93'])
       checks.push(['payment-status','src/app/(main)/deals/[id]/settlement/page.tsx','aa9581dd55f1f3adce8cabfda266bac9a9cd0006','057c5bef236fa6dd9b0dcc9ecc0e3a108e274988'])
@@ -235,10 +240,12 @@ try{
       checks.push(['payment-source','src/app/(main)/deals/[id]/settlement/page.tsx',
         '057c5bef236fa6dd9b0dcc9ecc0e3a108e274988','e84b66af5889e723dc165d348222062a5315e816'])
     }
+    if(trial)checks.push(['usage-trial','src/lib/commerce/stock-action.ts',
+      '22fc7376f1dfa4ca92fb6b01528274e0bc1a626c','78c9184736a08f84be8f04614f67ee1461c71918'])
     if(usage){
       // Keep the approved entry independent from its private, temporary
       // issuer. A normal inventory row never imports the sample artwork.
-      checks.push(['usage-entry','src/components/portal/client-portal.tsx','32b0be1ab26a49c6c8f6e8fc23dc894484afe1f8','381e439fc67eb5dcf1e34218f9f53a6df6475ab1'])
+      checks.push(['usage-sample','src/components/portal/client-portal.tsx','4e9228989c1db40e5e2ebbd5847903adbc5fda63','381e439fc67eb5dcf1e34218f9f53a6df6475ab1'])
       checks.push(['usage-issuer','src/lib/commerce/stock-action.ts','22fc7376f1dfa4ca92fb6b01528274e0bc1a626c','4f17dd445c2518b90f2f9323885c676f51bb2c54'])
     }
     if(stock){
@@ -259,7 +266,7 @@ try{
     if(purchase){
       // The customer UI and the synthetic issuer are independent patches.
       // The private test transport is never imported by an ordinary build.
-      checks.push(['checkout-entry','src/components/portal/client-portal.tsx','32b0be1ab26a49c6c8f6e8fc23dc894484afe1f8','5911a5bde1e940578e477516a8c27e4de420c944'])
+      checks.push(['checkout-entry','src/components/portal/client-portal.tsx','4e9228989c1db40e5e2ebbd5847903adbc5fda63','094cd45d5bf0b79e8d87a5fab59bdbc15c361cde'])
       assert.equal(git(['rev-parse',tree+':src/lib/commerce/portal-originals.ts']),'0ed2a8c6694cc70c720568154d6fec25c2534a92')
       checks.push(['checkout-issuer','src/lib/commerce/portal-purchase.ts','43b78bd7e0d881cd3f44e42b5eacb29831525cb3','5f233aabe1219c506666b461b33024c5bf98c8b7'])
     }

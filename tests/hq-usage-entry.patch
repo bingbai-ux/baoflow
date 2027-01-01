@@ -1,31 +1,29 @@
 diff --git a/src/components/portal/client-portal.tsx b/src/components/portal/client-portal.tsx
 --- a/src/components/portal/client-portal.tsx
 +++ b/src/components/portal/client-portal.tsx
-@@ -20,4 +20,6 @@
+@@ -20,4 +20,5 @@
  import {useUi} from '@/components/ui/ui-store'
  import {PurchaseHistory} from '@/lib/commerce/purchase-history'
 +import {StockItemUsage} from '@/lib/commerce/stock-item'
-+import {StockSampleArt} from '../../../tests/hq-usage-art.mjs'
  import {canReorder} from '@/lib/commerce/reorder-eligibility'
  import type { SimpleStatus } from '@/lib/types'
-@@ -125,5 +127,5 @@
+@@ -125,5 +126,5 @@
        <SectionNavigation label="お客様の表示" items={visibleTabs} value={tab} onChange={setTab} />
 
 -      {tab === 'stock' && <StockTab today={today} items={items} inbound={inbound} request={id => {setStartOrder(id);setTab('order')}} />}
 +      {tab === 'stock' && <StockTab actorId={actorId} clientId={companyId} today={today} items={items} inbound={inbound} request={id => {setStartOrder(id);setTab('order')}} />}
        <div hidden={tab !== 'order'}>
          <OrderTab actorId={actorId} companyId={companyId} requests={requests} items={items} focus={tab === 'order' ? startOrder : null}
-@@ -269,5 +271,5 @@
+@@ -269,5 +270,5 @@
  }
 
 -function StockTab({ items, inbound, request, today }: { today:string; items: CustomerStock[]; inbound: CustomerInbound[]; request: (id:string) => void }) {
 +function StockTab({ actorId, clientId, items, inbound, request, today }: { actorId:string; clientId:string; today:string; items: CustomerStock[]; inbound: CustomerInbound[]; request: (id:string) => void }) {
    const [search,setSearch]=useState('')
    const visible=items.filter(i=>matchesSearch(search,[i.item_name,i.item_code,i.warehouse_name,i.location_note]))
-@@ -291,4 +293,6 @@
+@@ -291,4 +292,5 @@
                  <div><strong>{i.item_name}</strong>
                    <small>{[i.item_code,i.warehouse_name,i.location_note].filter(Boolean).join(' ・ ')}</small>
-+                  <StockItemUsage actorId={actorId} clientId={clientId} item={i}
-+                    art={i.item_name==='合成カップ'?<StockSampleArt/>:undefined}/>
++                  <StockItemUsage actorId={actorId} clientId={clientId} item={i}/>
                  </div>
                </div>
