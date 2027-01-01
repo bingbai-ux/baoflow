@@ -1,6 +1,7 @@
 'use client'
 
-import { useId, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { ArrowRight, CalendarDays, CircleCheck, FileClock, ShieldCheck } from 'lucide-react'
 import type { CampaignCaseDisplay } from '../../lib/growth/campaign-case'
 import { WorkDialog } from '../ui/work-dialog'
@@ -52,6 +53,51 @@ function Totals({data}:{data:Posted}){
 
 function summary(source:CampaignSummaryView):Panel{
   return {source,view:source,phase:'summary'}
+}
+
+// Mount inside the existing case ledger. Do not put financial figures in
+// prefetched HTML or restore a previous view from browser history.
+export function CampaignLedger({lookupAction}:Pick<Props,'lookupAction'>){
+  const marker=useRef<HTMLSpanElement>(null)
+  const [view,show]=useState<CampaignSummaryView|null>(null)
+  useEffect(()=>{
+    const ledger=marker.current?.closest('details')
+    if(!ledger)return
+    const info=ledger.closest('#case-info')
+    let generation=0,open=false
+    function hide(){
+      generation++
+      open=false
+      show(null)
+    }
+    const sync=()=>{
+      const visible=ledger.open&&!info?.hasAttribute('hidden')&&!document.hidden
+      if(open===visible)return
+      if(!visible){hide();return}
+      open=true
+      const key=++generation
+      void lookupAction().then(data=>{
+        if(generation===key)show(data)
+      },()=>{if(generation===key)show({state:'hidden'})})
+    }
+    const leave=()=>flushSync(hide)
+    const visible=()=>{if(document.hidden)leave();else sync()}
+    const watch=new MutationObserver(sync)
+    watch.observe(ledger,{attributes:true,attributeFilter:['open']})
+    if(info)watch.observe(info,{attributes:true,attributeFilter:['hidden']})
+    document.addEventListener('visibilitychange',visible)
+    window.addEventListener('pagehide',leave)
+    window.addEventListener('pageshow',sync)
+    sync()
+    return ()=>{
+      generation++
+      watch.disconnect()
+      document.removeEventListener('visibilitychange',visible)
+      window.removeEventListener('pagehide',leave)
+      window.removeEventListener('pageshow',sync)
+    }
+  },[lookupAction])
+  return <><span hidden ref={marker}/>{view&&<CampaignSummary initial={view} lookupAction={lookupAction}/>}</>
 }
 
 export function CampaignSummary({initial,lookupAction}:Props){

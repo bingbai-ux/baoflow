@@ -6,7 +6,7 @@ import { checkCreativeCase } from '../src/lib/growth/case-creative'
 import { creativeSelection } from '../src/lib/growth/creative-handoff'
 import { connectCreativeService, type AssignedCreative } from '../src/lib/growth/creative-owner'
 import { creativeWriter, trackCreativeSource, type CreativeSession } from '../src/lib/growth/creative-transaction'
-import { appointedCreativeQuota, verifyCreativeQuota, type CreativeQuotaReader } from '../src/lib/growth/creative-quota'
+import { appointedCreativeQuota, bindCreativeQuota, verifyCreativeQuota, type CreativeQuotaReader } from '../src/lib/growth/creative-quota'
 import { creativeTicket } from '../src/lib/growth/creative-receipt'
 import { connectCreativeCase, type CreativeHost } from '../src/lib/growth/creative-storage'
 import { AgentExercise } from '../src/lib/growth/engine'
@@ -79,11 +79,11 @@ async function exercise(){
   }
   const stop=new AbortController()
   let allocation:RecordView|null=null,runs=0
-  const quota:CreativeQuotaReader=async(tx,key)=>{
+  const quota=bindCreativeQuota({job,jobId,attempt:1,rootId:first.eventId},async(tx,key)=>{
     assert.equal(tx,db)
     assert.deepEqual(key,{job,jobId,attempt:1})
     return allocation?[allocation]:null
-  }
+  })
   const host:CreativeHost={db,planning,quota,resolveRecovery:async()=>null,
     resolve:async()=>({actor:sales,writerId,reviewerId,policy:pilot,scope,campaign})}
   const open=()=>connectCreativeCase(host)
@@ -178,6 +178,7 @@ test('改稿審査 | 初稿と改稿を同じ取引で別々に照合。同額�
     allocatedJpy:first.amountJpy+next.amountJpy,
     reservation:{...settled.reservation,id:id(853),target:revised,expense:next}}
   const at=settled.terms.validFrom+1
+  assert.throws(()=>bindCreativeQuota(revised,async()=>[row]),/利用枠/)
   async function review(mode:string){
     const stop=new AbortController(),operations:string[]=[]
     const lease:CreativeSession={
@@ -200,17 +201,24 @@ test('改稿審査 | 初稿と改稿を同じ取引で別々に照合。同額�
       transaction=tx
       trackCreativeSource(tx,{...campaign,kind:'assignment',requestId:next.requestId,revision:revised.job.revision,
         salesRequestId:id(854),dealId:id(811)})
-      const read=appointedCreativeQuota(async(owner,ticket)=>{
+      const original=bindCreativeQuota(root,async(owner,ticket)=>{
         assert.equal(owner,tx)
-        if(ticket.jobId===next.jobId)return [row]
         assert.deepEqual(ticket,{job:root.job,jobId:first.jobId,attempt:first.attempt})
         if(mode==='missing')return null
         const expense=mode==='revision'?{...first,revision:first.revision+1}:first
         return [{...settled,invalidated:stop.signal,expense,reservation:{...settled.reservation,expense}}]
-      },campaign.campaignId,first,next)
-      const initial=mode==='job'?{...root,jobId:'9'}:mode==='attempt'?{...root,attempt:2}:root
+      })
+      const linked=bindCreativeQuota(revised,async(owner,ticket)=>{
+        assert.equal(owner,tx)
+        assert.deepEqual(ticket,{job:revised.job,jobId:next.jobId,attempt:next.attempt})
+        return [row]
+      },{expense:first,read:original})
+      const read=appointedCreativeQuota(linked,campaign.campaignId,first,next)
+      const initial=mode==='job'?{...root,jobId:'9'}:mode==='attempt'?{...root,attempt:2}:
+        mode==='old-first'?{...root,job:{...root.job,revision:root.job.revision-1}}:root
+      const current=mode==='old-update'?{...revised,job:{...revised.job,revision:root.job.revision}}:revised
       await verifyCreativeQuota(read,tx,initial,pilot,first.units,next.requestId)
-      await verifyCreativeQuota(read,tx,revised,pilot,next.units)
+      await verifyCreativeQuota(read,tx,current,pilot,next.units)
     })
     if(mode==='normal')await decide
     else if(mode==='ack')await assert.rejects(decide,{next:'lookup'})
@@ -219,7 +227,7 @@ test('改稿審査 | 初稿と改稿を同じ取引で別々に照合。同額�
     return operations.slice(1)
   }
   assert.deepEqual(await review('normal'),['commit'])
-  for(const mode of ['job','attempt','revision','missing','withdraw'])
+  for(const mode of ['job','attempt','old-first','old-update','revision','missing','withdraw'])
     assert.deepEqual(await review(mode),['rollback'],mode)
   assert.deepEqual(await review('ack'),['commit','discard'])
 })

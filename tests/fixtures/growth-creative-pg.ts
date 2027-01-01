@@ -577,7 +577,9 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
         const subject=(login:Identify,user:StaffScope)=>({login,
           store:connection(login,user,updated,undefined,crm).store,assets:createCreativeLibrary(inventory,login),
           summary:(identify:Identify,publication:NonNullable<AssignedCreative['publication']>)=>
-            connection(identify,user,updated,createCreativeLibrary(inventory,identify),crm,publication).desk.summary()})
+            // Files use the existing authenticated asset owner. The
+            // transaction-local invoice reader has no file permissions.
+            connection(identify,user,updated,createCreativeLibrary(inventory,login),crm,publication).desk.summary()})
         return {approval:placements,usage:readDrafts,job:creativeTicket(updated.event,sales.actorId,campaignId),
           owner:subject(operator,sales),independent:subject(admin,reviewer),director:subject(manager,director)}
       }

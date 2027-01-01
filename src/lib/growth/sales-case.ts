@@ -75,8 +75,9 @@ export function createSalesCase(factory:SalesCaseFactory|null=null,identify:type
       if(action==='lookup'){
         // After a saved follow, the lead has advanced. Recover by the exact
         // #9 event before consulting the now obsolete #11 draft.
-        const result=await workflow.followUp(dealId)
-        if(!await login())return held
+        let current=()=>true
+        const result=await workflow.followUp(dealId,verify=>{current=verify})
+        if(!await login()||!current())return held
         if(result.state==='recorded'||result.state==='ready'){
           services.verifyLookup?.(intake,result.state==='recorded')
           if(result.dueOn!==intake.dueOn)return held

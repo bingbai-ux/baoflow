@@ -5,6 +5,7 @@ import { validateLeadCommand, type LeadCommand } from '../leads/lead'
 import type { staffForLeads } from '../leads/repository'
 import { receiptInOrder, stableRecord } from './archive'
 import type { createCaseInbox } from './case-inbox'
+import type { CommunicationGuard, createCommunicationInbox } from './communication'
 import { databaseTime } from './clock'
 import { readCrmFields, type CrmTarget } from './crm'
 import type { Transaction } from './crm-save'
@@ -71,8 +72,10 @@ async function history(tx:Transaction,a:DraftAssignment,expected?:LeadCommand){
 
 export function bindSalesFollow(runtime:SalesRuntime|null,authority:FollowAuthority|undefined,
   identify:typeof staffForLeads,context:(dealId:string)=>Promise<Context|null>,
-  salesResult:ReturnType<typeof createCaseInbox>['salesResult']){
-  async function run(dealId:string,input?:Input){
+  salesResult:ReturnType<typeof createCaseInbox>['salesResult'],
+  consultation:ReturnType<typeof createCommunicationInbox>['review']){
+  const registered=runtime?.communication
+  async function run(dealId:string,input?:Input,retain?:(current:()=>boolean)=>void){
     if(!runtime||!canonicalId(dealId))return hold('unavailable')
     const {storage}=runtime
     let writing=false
@@ -97,21 +100,39 @@ export function bindSalesFollow(runtime:SalesRuntime|null,authority:FollowAuthor
       const result=await salesResult(dealId)
       if(result.state!=='recorded'||result.decision!=='recommend'||result.receivedAt===null||
         result.revision!==target.lead.version||result.unconfirmed.length)return hold('changed')
-      if(!authority)return hold('unavailable')
+      if(!authority||runtime.communication!==registered)return hold('unavailable')
+      // The #9 note explicitly says "unsent". A registered communication
+      // record can veto it, never issue a concession on the owner's behalf.
+      let contact:CommunicationGuard|undefined,edition:string|undefined
+      if(registered){
+        const history=await consultation(dealId,undefined,{handoff:result,follow:{
+          key:{actorId:actor.actorId,target,draftId:a.requestId,receivedAt:result.receivedAt,brandVersion:result.brandVersion},
+          pin(guard,mark){contact=guard;edition=mark},
+        }})
+        if(history.state!=='review'||!contact||!contact.current())return hold('access')
+      }
+      const current=()=>runtime.communication===registered&&(!contact||contact.current())
       const requestId=followId(a)
       const scope={requestId,assignment:a,receivedAt:result.receivedAt}
       const eligible=await authority.inspect(structuredClone(scope))
       if(eligible==='unknown')return hold('result-unknown')
       if(eligible!=='unsent'||(await identify())?.actor!==actor.actorId)return hold('access')
       await readCrmFields(db,actor,target)
-      const version=digest([scope,result])
-      if(!input)return {...limits,state:'ready',version,dueOn:result.dueOn} as const
+      // Reread before entering the owner's transaction. Only synchronous
+      // invalidation checks are permitted while holding its locks.
+      if((contact&&!await contact.reread())||!current())return hold('access')
+      const version=digest(edition?[scope,result,edition]:[scope,result])
+      if(!input){
+        retain?.(current)
+        return {...limits,state:'ready',version,dueOn:result.dueOn} as const
+      }
       if(input.version!==version)return hold('changed')
       let follow
       try{follow=command(a,input.nextAction,input.dueOn)}catch{return hold('input')}
       const saved=await db.transaction(async tx=>{
+        check(current())
         const gate=await authority.begin(tx,structuredClone(scope))
-        check(gate)
+        check(gate&&current())
         requireActive(gate)
         const locked=await storage.registry.lockScope(tx,a)
         requireActive(gate,locked)
@@ -134,6 +155,7 @@ export function bindSalesFollow(runtime:SalesRuntime|null,authority:FollowAuthor
           assessment:r.assessment,previous:null,prior:null,times:{started:work.started,finished:work.finished,
             recorded:r.recorded,handed:r.handed,read}}))
         requireActive(gate,locked,pin)
+        check(current())
         writing=true
         // Same procedure as saveSalesLead, on the already guarded connection.
         const {rows}=await tx.query<{result:{lead_id:string;version:number;deal_id:null}}>(
@@ -144,6 +166,7 @@ export function bindSalesFollow(runtime:SalesRuntime|null,authority:FollowAuthor
         const at=await databaseTime(tx)
         check(at>=read&&at<terms.validUntil&&withinRights(result.rightsUntil,at))
         requireActive(gate,locked,pin)
+        check(current())
         return observed
       })
       if((await identify())?.actor!==actor.actorId)return hold('result-unknown')
@@ -151,7 +174,7 @@ export function bindSalesFollow(runtime:SalesRuntime|null,authority:FollowAuthor
     }catch{return hold(writing?'result-unknown':'unavailable')}
   }
   return {
-    followUp:(dealId:string)=>run(dealId),
+    followUp:(dealId:string,retain?:(current:()=>boolean)=>void)=>run(dealId,undefined,retain),
     recordFollowUp:(dealId:string,input:Input)=>{
       if(!input||!same(Object.keys(input).sort(),['dueOn','nextAction','version'])||
         !Object.values(input).every(v=>typeof v==='string'))return Promise.resolve(hold('input'))

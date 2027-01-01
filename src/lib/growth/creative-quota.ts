@@ -4,6 +4,7 @@ import { checkCreativeCommit, trackCreativeSource } from './creative-transaction
 import type { Transaction } from './crm-save'
 import type { PilotPolicy } from './engine'
 import { requireActive } from './job-store'
+import { canonicalId } from './lead'
 import type { SalesQuota } from './sales-quota'
 import type { JobRequest } from '../contracts/work'
 
@@ -32,15 +33,41 @@ const amount=(n:unknown):n is number=>typeof n==='number'&&Number.isSafeInteger(
 const id=(s:string)=>typeof s==='string'&&s.length>0&&s.trim()===s
 const same=(a:unknown,b:unknown)=>stableRecord(a)===stableRecord(b)
 
+type Expense=NonNullable<SalesQuota['expense']>
+function matches(ticket:Ticket,campaignId:string,expense:Expense){
+  return ticket.job.kind==='draft'&&ticket.jobId===expense.jobId&&ticket.attempt===expense.attempt&&
+    ticket.job.request_id===expense.requestId&&ticket.job.owner_id===expense.ownerId&&ticket.job.source_id===campaignId
+}
+
+// Bind each registered edition to its own private reader. The revision's
+// inclusive usage totals can never supply a missing first receipt. Forward
+// the original transaction and live records to verifyCreativeQuota unchanged.
+export function bindCreativeQuota(target:Ticket&{rootId:string},read:CreativeQuotaReader,
+  prior?:Readonly<{expense:Expense;read:CreativeQuotaReader}>):CreativeQuotaReader{
+  const {job,jobId,attempt,rootId}=structuredClone(target)
+  check(typeof window==='undefined'&&typeof read==='function'&&job.kind==='draft'&&attempt===1&&
+    /^[1-9]\d*$/.test(jobId)&&amount(job.revision)&&job.revision>0&&
+    [rootId,job.source_id,job.owner_id,job.request_id].every(canonicalId))
+  const initial=prior?.read,first=prior&&structuredClone(prior.expense)
+  if(rootId===job.request_id)check(!prior)
+  else check(first&&typeof initial==='function'&&first.requestId===rootId&&first.ownerId===job.owner_id&&
+    first.confirmed===true&&first.attempt===1&&first.jobId!==jobId&&/^[1-9]\d*$/.test(first.jobId))
+  return async(tx,key)=>{
+    if(same(key,{job,jobId,attempt}))return read(tx,key)
+    check(first&&initial&&matches(key,job.source_id,first)&&key.job.revision<job.revision)
+    const rows=await initial(tx,key)
+    check(rows?.length===1&&same(rows[0].expense,first))
+    return rows
+  }
+}
+
 // Limit the existing quota reader to the two receipts named by the
 // independent appointment. Both tickets come from the stored job chain.
-type Expense=NonNullable<SalesQuota['expense']>
 export function appointedCreativeQuota(read:CreativeQuotaReader,campaignId:string,
   first:Expense,revision:Expense):CreativeQuotaReader{
   return async(tx,ticket)=>{
     const expense=ticket.job.request_id===first.requestId?first:revision
-    check(ticket.jobId===expense.jobId&&ticket.attempt===expense.attempt&&
-      ticket.job.request_id===expense.requestId&&ticket.job.owner_id===expense.ownerId&&ticket.job.source_id===campaignId)
+    check(matches(ticket,campaignId,expense))
     const rows=await read(tx,ticket)
     check(rows?.length===1&&rows[0].reservation.target.rootId===first.requestId&&same(rows[0].expense,expense))
     return rows

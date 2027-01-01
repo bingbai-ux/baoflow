@@ -349,7 +349,12 @@ export type CommunicationEdition=Readonly<{leadVersion:number;evidenceVersion:nu
 
 export type CommunicationGuard=Readonly<{current:()=>boolean;reread:()=>Promise<boolean>}>
 type Handoff=Awaited<ReturnType<typeof scope>>['review']
-type Observation={handoff:Handoff;retain?:(guard:CommunicationGuard)=>void}
+type Observation={
+  handoff:Handoff;retain?:(guard:CommunicationGuard)=>void
+  // A follow-up may only refer to the very same draft. Keep the edition
+  // inside the server's version check, never in the visible history.
+  follow?:{key:Key;pin:(guard:CommunicationGuard,edition:string)=>void}
+}
 
 export function createCommunicationInbox(reader:CommunicationReader|null=null,identify=staffForLeads){
   const hold={...restrictions,state:'hold',history:null,next:'担当・利用許可・連絡記録を再確認'} as const
@@ -364,6 +369,7 @@ export function createCommunicationInbox(reader:CommunicationReader|null=null,id
       if(expected)check(start.key.target.lead.version===expected.leadVersion&&
         start.key.target.evidenceVersion===expected.evidenceVersion)
       if(observe)check(same(observe.handoff,start.review))
+      if(observe?.follow)check(same(observe.follow.key,start.key))
       const file=await reader.original(structuredClone(start.key))
       check(file&&same(file.key,start.key))
       const {invalidated}=file
@@ -408,6 +414,8 @@ export function createCommunicationInbox(reader:CommunicationReader|null=null,id
       }
       check(await reread())
       observe?.retain?.({current:active,reread})
+      if(operations.status!=='hold'&&Object.values(current).every(value=>value===null))
+        observe?.follow?.pin({current:active,reread},version)
       const stopped=current.submission==='attempting'||current.submission==='unknown'||current.submission==='rejected'||
         current.arrival==='undelivered'||current.submission==='accepted'&&!current.arrival||
         current.link==='expired'||current.link==='cancelled'

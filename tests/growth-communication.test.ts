@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { bindCommunicationRecords,bindIssuedCommunication,createCommunicationInbox, type CommunicationGuard, type CommunicationIssuers, type CommunicationReader, type CommunicationSources } from '../src/lib/growth/communication'
 import { createSalesCase } from '../src/lib/growth/sales-case'
+import { bindSalesFollow } from '../src/lib/growth/sales-follow'
+import type { SalesRuntime } from '../src/lib/growth/workflow'
 import { bindIssuedSales, connectAssignedSales, createAssignedSalesCase, type AssignedSales } from '../src/lib/growth/sales-owner'
 import type { staffForLeads } from '../src/lib/leads/repository'
 import { id, mockPlanner, pilot, reviewer } from './fixtures/growth'
@@ -416,6 +418,73 @@ test('G04/K06 | 発行元が未登録なら担当本人の受付と送信記録�
   reader.original=bindIssuedCommunication({attribution:source.attribution})
   s.change=()=>revoked.abort()
   assert.deepEqual(await check(),denied)
+})
+
+test('G04/K06 | 連絡済み、未達、停止や照会失効時は別の未送信許可で対応予定を作れない',async()=>{
+  const {reader,identify,s,ownerDb,revoked}=exercise()
+  const assignment={ownerId:actorId,reviewerId:reviewer.actorId,target,requestId:key.draftId}
+  const original=reader.original,provider=new AbortController(),match=new AbortController()
+  const issued={key,attributionVersion:1,revision:1,attempt}
+  let delivered:'delivered'|'undelivered'|null=null,checks=0,starts=0
+  reader.original=bindIssuedCommunication({
+    async attribution(k){
+      const row=await original(k)
+      return row&&{...row,reply:null}
+    },
+    async dispatch(){return {...issued,invalidated:provider.signal,request}},
+    async outcome(){return delivered?{revision:1,invalidated:provider.signal,result:arrival(delivered).result}:null},
+    async match(){return s.evidence.reply?{...issued,invalidated:match.signal,matchedBy:actorId,
+      mail:{...reply.inbound,communication_id:reply.id},updatedAt:reply.updatedAt}:null},
+  })
+  const unused=async():Promise<never>=>assert.fail('未送信証明の照合だけ')
+  const runtime:SalesRuntime={
+    policy:pilot,planner:mockPlanner,communication:reader.original,
+    ownerDb:unused,proposed:unused,reviewRequest:unused,materials:unused,
+    storage:{registry:{find:async()=>assignment,register:unused,lockScope:unused,pin:unused,enqueue:unused},
+      lock:unused,write:unused},
+  }
+  const active=bindSalesFollow(runtime,{
+    async inspect(){checks++;return 'unsent'},
+    async begin(){starts++;return null},
+  },identify,async()=>({actor:{actorId,role:'sales'},db:{...ownerDb,transaction:run=>run(ownerDb)},target}),
+  reader.salesResult,createCommunicationInbox(reader,identify).review)
+  const form=await active.followUp(dealId)
+  assert.equal(form.state,'ready')
+  assert.equal(checks,1)
+  const record=()=>active.recordFollowUp(dealId,{version:form.version,nextAction:'元の相談を社内で確認',dueOn:'2027-01-08'})
+  s.submission='accepted'
+  // Even missing attribution must not override #9's recorded acceptance.
+  assert.equal((await record()).state,'hold')
+  s.evidence={...s.evidence,attempt}
+  for(const result of [null,'undelivered','delivered'] as const){
+    delivered=result
+    assert.equal((await active.followUp(dealId)).state,'hold')
+    assert.equal((await record()).state,'hold')
+  }
+  s.evidence={...s.evidence,reply}
+  assert.equal((await record()).state,'hold')
+  s.submission=null
+  s.evidence={...s.evidence,attempt:null,reply:null,permission:'stopped'}
+  assert.equal((await record()).state,'hold')
+  s.evidence={...s.evidence,permission:'allowed'}
+  s.permission='stopped'
+  assert.equal((await record()).state,'hold')
+  s.permission='allowed'
+  s.owner=reviewer.actorId
+  assert.equal((await record()).state,'hold')
+  s.owner=actorId
+  assert.equal(checks,1)
+  s.evidence={...s.evidence,version:2}
+  assert.equal((await record()).state,'hold')
+  const retained:Array<()=>boolean>=[]
+  const fresh=await active.followUp(dealId,pin=>retained.push(pin))
+  assert.equal(fresh.state,'ready')
+  assert.notEqual(fresh.version,form.version)
+  assert.equal(retained[0](),true)
+  revoked.abort()
+  assert.equal(retained[0](),false)
+  assert.equal(starts,0)
+  assert.ok(!s.sql.some(sql=>sql.includes('save_sales_lead_v1')))
 })
 
 test('G04/K06 | 受付・配信結果・担当の受信照合は別々に再読。旧版、別人と配信元の失効は保留',async()=>{

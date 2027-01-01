@@ -1394,6 +1394,15 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
       assert.deepEqual(observed,{state:'hold',next:'再送せず受付・到達と相手の記録を確認',
         history:{link:null,submission:'accepted',arrival:null,reply:null,manual:null},
         canSend:false,canRetry:false,canContact:false,canOrder:false})
+      // The same assignment still has its synthetic unsent concession.
+      // Verify that lookup consults the actual receipt before offering it.
+      async function noUnsentForm(){
+        const beforeRead=attributions
+        assert.deepEqual(await consult({action:'lookup',dealId}),denied)
+        assert.ok(attributions>beforeRead)
+      }
+      step='case / accepted receipt prevents an unsent follow even without a delivery report'
+      await noUnsentForm()
       step='case / independent synthetic delivery and later reply attribution on the same receipt'
       issued.arrive()
       const arrived=await consult({action:'communication',dealId})
@@ -1408,7 +1417,11 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
       withdraw()
       const hidden=await consult({action:'communication',dealId})
       assert.deepEqual([hidden.state,hidden.history,hidden.canSend,hidden.canRetry],['hold',null,false,false])
+      step='case / withdrawn attribution cannot reopen the unsent follow'
+      await noUnsentForm()
     })
+    // The fixture retires only its own receipt. Another submission would
+    // change this read. The later #9 history check requires exactly one follow.
     assert.deepEqual(await readContact(reentry),contact)
     step='case / withdrawal during the next read hides the original, no arrival or inbound lookup'
     withdrawOn=attributions+2

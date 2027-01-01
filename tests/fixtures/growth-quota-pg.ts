@@ -3,7 +3,7 @@
 // No budget or job is created, claimed or updated by this fixture.
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import type { CreativeQuotaReader } from '../../src/lib/growth/creative-quota'
+import { bindCreativeQuota,type CreativeQuotaReader } from '../../src/lib/growth/creative-quota'
 import type { connectAssignedCreative } from '../../src/lib/growth/creative-owner'
 import { creativeTicket } from '../../src/lib/growth/creative-receipt'
 import type { LeadEvent } from '../../src/lib/growth/lead'
@@ -28,11 +28,7 @@ export async function prepareCreativeQuota(db:ExerciseDB,start:number,campaignId
   const {jobId,authority,binding}=rows[0]
   assert.match(authority,/^[a-f0-9]{64}$/)
   assert.match(binding,/^[a-f0-9]{64}$/)
-  if(prior){
-    assert.notEqual(jobId,prior.jobId)
-    assert.notEqual(event.eventId,rootId)
-    assert.deepEqual([prior.requestId,prior.ownerId],[rootId,job.owner_id])
-  }else assert.equal(event.eventId,rootId)
+  assert.equal(!!prior,!!readPrior)
   const ticket={job,jobId,attempt:1}
   const terms={ownerId:job.owner_id,assignment:'marketing',revision:1,policyVersion:pilot.version,
     validFrom:start,validUntil:start+3600000,maxJpy:200,perCallJpy:100} as const
@@ -49,17 +45,12 @@ export async function prepareCreativeQuota(db:ExerciseDB,start:number,campaignId
   const settled:View={...reserved,units:(prior?prior.units:0)+expense.units,expense,appliedTo:event.eventId,
     allocatedJpy:(prior?prior.amountJpy:0)+expense.amountJpy,reservation:{...reservation,expense}}
   let observed=false,visible=true,generated=0
-  const read:CreativeQuotaReader=async(tx,key)=>{
-    if(prior&&key.job.request_id===rootId){
-      // Only the original reader can supply the first reservation and
-      // its live withdrawal signal. Inclusive totals are not evidence.
-      return readPrior?readPrior(tx,key):null
-    }
+  const read=bindCreativeQuota({...ticket,rootId},async(_,key)=>{
     assert.deepEqual(key,ticket)
     if(!visible)return null
     if(!generated)observed=true
     return [generated?settled:reserved]
-  }
+  },prior&&readPrior?{expense:prior,read:readPrior}:undefined)
   const planner:typeof mockPlanner={...mockPlanner,async generate(input,signal){
     assert.ok(observed&&generated===0)
     const answer=await mockPlanner.generate(input,signal)

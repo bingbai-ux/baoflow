@@ -111,7 +111,7 @@ export function createSalesWorkflow(runtime:SalesRuntime|null=null,identify:type
     await readCrmFields(db,actor,target)
     return {actor,target,db,jobs:createDraftJobs(db,runtime.storage.registry,actor)}
   }
-  const continuation=bindSalesFollow(runtime,follow,identify,context,inbox.salesResult)
+  const continuation=bindSalesFollow(runtime,follow,identify,context,inbox.salesResult,communication.review)
 
   async function request(dealId:string){
     let writing=false

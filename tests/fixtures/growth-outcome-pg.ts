@@ -33,7 +33,7 @@ type Crm=Pick<ExerciseDB,'query'>
 type Production={
   drafts:readonly [Draft,Draft];invalidated:AbortSignal
   issued?:(db:StaffDb,example:NonNullable<Awaited<ReturnType<Issued>>>)=>Issued
-  showCase?:(read:(actor:string)=>Promise<CampaignCaseDisplay>,withdraw:()=>void)=>Promise<void>
+  showCase?:(read:(actor:string)=>Promise<CampaignCaseDisplay>,change:(event:'available'|'transferred')=>void)=>Promise<void>
   campaign(crm:Crm):{
     approval:CampaignOutcomeSource['approval'];usage:NonNullable<CampaignRecords['drafts']>;job:JobRequest
     owner:Viewer;independent:Viewer;director:Viewer
@@ -557,17 +557,19 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
           const {showCase}=production
           if(showCase){
             const sessions=new Map([[directorId,viewer],[ownerId,access.owner],[independent.actor,access.independent]])
-            let available:Pick<CampaignOutcomeSource,'scope'|'records'|'outcome'>|null={
-              scope:currentScope,records:latest,outcome:current}
+            const assignment=new AbortController()
+            const authorized=AbortSignal.any([live,assignment.signal])
+            let available:Pick<CampaignOutcomeSource,'scope'|'records'|'outcome'>|null=null
             const publish:CampaignPublication=async(actorId,id)=>{
               assert.deepEqual([actorId,id],[directorId,dealId])
-              return {actorId,dealId,companyId,campaignId,campaignRevision:revision,invalidated:live,source:available}
+              return {actorId,dealId,companyId,campaignId,campaignRevision:revision,invalidated:authorized,source:available}
             }
             assert.deepEqual(await viewer.summary(viewer.login,async()=>({
               actorId:directorId,dealId,companyId,campaignId,campaignRevision:revision+1,
               invalidated:live,source:available})),{state:'hidden'})
-            // The bridge selects an existing session, never a role. Only
-            // this view loses its source when the exercise withdraws it.
+            // Start before the accounting owner is ready. A separate
+            // synthetic roster can later revoke this publication even
+            // while the manager is signed in and the costs remain valid.
             const read=async(actor:string):Promise<CampaignCaseDisplay>=>{
               const session=sessions.get(actor)
               if(!session)return {state:'hidden'}
@@ -576,11 +578,21 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
                 return actual?.actor===actor?actual:null
               }
               const result=await session.summary(identify,publish)
-              assert.deepEqual(result,actor!==directorId?{state:'hidden'}:available?expected:{state:'hold'})
+              assert.deepEqual(result,actor!==directorId||authorized.aborted?
+                {state:'hidden'}:available?expected:{state:'hold'})
               return result
             }
-            await showCase(read,()=>{available=null})
-            assert.equal(available,null)
+            await showCase(read,event=>{
+              if(event==='available'){
+                assert.ok(!available&&!authorized.aborted)
+                available={scope:currentScope,records:latest,outcome:current}
+              }else{
+                assert.equal(event,'transferred')
+                assert.ok(available&&!authorized.aborted)
+                assignment.abort()
+              }
+            })
+            assert.ok(authorized.aborted&&!live.aborted)
             assert.deepEqual([approvals,appointments,projected,agreements],[3,3,3,6])
           }
           appointment.abort()
