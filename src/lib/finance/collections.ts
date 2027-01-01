@@ -116,7 +116,7 @@ function validateRequest(current:ApprovedOrder,r:Collection,source:ApprovedOrder
   check(id(r.requestId) && ['checkout','bank'].includes(r.method) && amount(r.expectedJpy,1) &&
     r.expectedJpy<=current.invoice.total_jpy && amount(r.openedMs) && amount(r.expiresMs,r.openedMs+1),'入金依頼を確認してください')
 }
-type Original={requestId:string;latest:Payment;facts:Payment[];statementId?:string}
+type Original={requestId:string;latest:Payment;facts:Payment[];statementId?:string;reportId?:string}
 function reconcile(current: ApprovedOrder, requests: readonly Collection[], sources: Sources,
   checks?: ProductionChecks, originals?:Original[],cash?:{source:ApprovedOrder['source'];statements:BankMatch[]}) {
   const source=cash?.source??'synthetic'
@@ -142,7 +142,7 @@ function reconcile(current: ApprovedOrder, requests: readonly Collection[], sour
       // unrelated original. A pending payout has no statement yet.
       check(latest && (statement || (!match && latest.bankNetJpy===null)) &&
         !originals.some(o=>o.latest.providerId===latest.providerId),'入金原本と依頼の対応を確認してください')
-      originals.push({requestId:r.requestId,latest,statementId:match?.statementId,
+      originals.push({requestId:r.requestId,latest,statementId:match?.statementId,reportId:match?.reportId,
         facts:[latest,...(checkout?.notices.map(n=>n.fact)??[]),...(checkout && statement?[statement]:[])]})
     }
     const f=r.method==='checkout' ? checkout?.confirmed?latest:null : statement
@@ -289,7 +289,7 @@ function inspect(order:ApprovedOrder,row:CollectionRevision,cash?:Pick<CashRead,
   const originals:Original[]=[]
   const review=reconcile(order,row.requests,row.sources,undefined,originals,cash)
   const stamp=JSON.stringify([row.requests.map(r=>[r.requestId,r.method,r.expectedJpy,r.openedMs,r.expiresMs]),
-    originals.map(o=>[o.requestId,o.statementId,o.facts.map(paymentKey)]),review])
+    originals.map(o=>[o.requestId,o.statementId,o.reportId,o.facts.map(paymentKey)]),review])
   return {review,stamp,originals}
 }
 
@@ -391,6 +391,8 @@ function reviewHistory(order:ApprovedOrder,head:CollectionRevision,historyFor:()
   const {review}=current.value
   check(previous?.revision!==revision || JSON.stringify(previous.review)===JSON.stringify(review),changed)
   const payments=new Map<string,Original>(),versions=new Map<string,string>()
+  const final=new Map(current.value.originals.map(o=>[o.requestId,o.latest]))
+  const unresolved=new Set<Hold>()
   let prior:readonly Collection[]=[]
   for(const [index,row] of history.entries()){
     check(row.revision===index+1 && row.requests.length>0 && preserved(prior,row.requests),missing)
@@ -401,9 +403,16 @@ function reviewHistory(order:ApprovedOrder,head:CollectionRevision,historyFor:()
     for(const item of original.originals){
       const {latest,requestId}=item, before=payments.get(requestId)
       check(!before || (before.latest.providerId===latest.providerId && before.latest.capturedMs===latest.capturedMs &&
-        before.latest.version<=latest.version && (!before.statementId || before.statementId===item.statementId)),missing)
+        before.latest.version<=latest.version && (!before.statementId ||
+          (before.statementId===item.statementId && before.reportId===item.reportId))),missing)
+      const headFact=final.get(requestId)
+      check(headFact,missing)
       for(const fact of item.facts){
         check(fact.providerId===latest.providerId && fact.capturedMs===latest.capturedMs && fact.version<=latest.version,missing)
+        // A hold on the balance cannot resolve one on the advance. Amounts
+        // are cumulative per payment and no release document is available.
+        if(fact.refundJpy>headFact.refundJpy)unresolved.add('reversed')
+        if(fact.disputedJpy>headFact.disputedJpy)unresolved.add('dispute')
         const id=JSON.stringify([requestId,fact.version]),value=paymentKey(fact)
         check(!versions.has(id)||versions.get(id)===value,changed)
         versions.set(id,value)
@@ -415,6 +424,7 @@ function reviewHistory(order:ApprovedOrder,head:CollectionRevision,historyFor:()
   authorized()
   observations.requireResolution(revision,review.holds)
   check(history.length===revision,missing)
+  if(unresolved.size)throw new UnresolvedCollection([...new Set([...unresolved,...review.holds])])
   return {revision,requests:structuredClone(requests),review}
 }
 

@@ -3,7 +3,7 @@ import { requireAgreement } from '../contracts/operations'
 import { matchedVersions } from './accounting'
 import type { CashPosting } from './cash-position'
 import { amount, check, id, isoDay, stableSnapshot } from './check'
-import { cashReceipts, CollectionObservations, type CashCollections, type CollectionRevision } from './collections'
+import { cashReceipts, CollectionObservations, UnresolvedCollection, type CashCollections, type CollectionRevision } from './collections'
 import { collectionInvoice } from './customer-receipts'
 
 type Invoice=Awaited<ReturnType<typeof collectionInvoice>>
@@ -109,14 +109,25 @@ function inspect(invoice:Invoice,e:CollectionEvidence,asOf:string){
     confirmed.some(r=>r.id===reportId&&r.amount_jpy===fact.paidJpy))
   const requests=new Map(batch.requests.map(r=>[r.requestId,r.expectedJpy]))
   const short=statements.some(({fact})=>fact.paidJpy<requests.get(fact.requestId)!)
-  const matched=scheduled&&reported&&!short&&!holds.length&&!observed.recordedRefundJpy&&
-    !data.reports.some(r=>r.status==='pending')&&cash.remainingJpy===observed.invoiceDifferenceJpy
+  const complete=scheduled&&reported&&!data.reports.some(r=>r.status==='pending')&&
+    statements.length===requests.size&&!holds.includes('unverified')&&!holds.includes('payout')
+  const adjusted=observed.recordedRefundJpy>0||holds.includes('dispute')||holds.includes('reversed')
+  // Compare only the current, individually matched payments. #9 exposes an
+  // invoice-level refund total, not a second deduction or a dispute decision.
+  const adjustments=adjusted&&complete?{
+    refundJpy:statements.reduce((n,s)=>n+s.fact.refundJpy,0),
+    disputedJpy:statements.reduce((n,s)=>n+s.fact.disputedJpy,0),
+    undisputedJpy:observed.invoiceJpy-cash.remainingJpy,
+  }:null
+  const matched=complete&&!short&&!holds.length&&!adjusted&&cash.remainingJpy===observed.invoiceDifferenceJpy
   const bank=matched?ledger(invoice,statements,e.account,asOf):null
   const checkout=batch.requests.filter(r=>r.method==='checkout').length
   return {revision:e.revision,...stats,holds,short,scheduled,matched,bank,
     checkout,noticesMatched:checkout?!holds.includes('unverified'):null,
     matchedStatements:statements.length,confirmedReports:confirmed.length,reportsMatched:reported,
-    differenceJpy:holds.includes('unverified')||holds.includes('payout')?null:cash.remainingJpy}
+    ...(adjusted?{adjustments:adjustments&&{...adjustments,
+      refundTotalMatches:adjustments.refundJpy===observed.recordedRefundJpy}}:{}),
+    differenceJpy:adjusted||!complete?null:cash.remainingJpy}
 }
 
 // Session-bound #9 database. Never issue, retry, post or acknowledge here.
@@ -132,13 +143,23 @@ export async function readCaseCollections(db:SupabaseClient,dealId:string,asOf:s
       pendingReports:observed.reports.filter(r=>r.status==='pending').length,
       upfrontShortJpy:Math.max(0,upfrontJpy-observed.netReceivedJpy),differenceJpy:observed.invoiceDifferenceJpy}
     let evidence:CollectionEvidence|null=null,payment:ReturnType<typeof inspect>|null=null
+    let unresolved:UnresolvedCollection|null=null
     try{
       evidence=source&&await source.read({...current.key},asOf)
       if(evidence)payment=inspect(current,evidence,asOf)
-    }catch{payment=null}
+    }catch(error){if(evidence&&error instanceof UnresolvedCollection)unresolved=error}
     if(!same(current,await collectionInvoice(db,dealId,asOf)))return blocked
-    if(evidence?.invalidated?.aborted||(evidence?.current&&evidence.current()!==true))payment=null
+    if(evidence?.invalidated?.aborted||(evidence?.current&&evidence.current()!==true)){
+      payment=null
+      unresolved=null
+    }else if(payment&&evidence){
+      // The final invoice read may have overlapped a newer payment read.
+      try{evidence.observations.requireResolution(payment.revision,payment.holds)}
+      catch(error){payment=null;if(error instanceof UnresolvedCollection)unresolved=error}
+    }
     const next=invoice.pendingReports?'顧客の申告と着金記録を照合してください':
+      unresolved?'訂正前の異議・返金・過入金に対する確認記録を照合してください':
+      payment?.adjustments?.refundTotalMatches===false?'請求と決済元の返金額の違いを確認してください':
       payment?.holds.includes('dispute')?'異議の対象と最新の決済記録を確認してください':
       invoice.refundedJpy||payment?.holds.includes('reversed')?'返金と請求への反映を確認してください':
       payment?.holds.includes('overpaid')?'依頼額を超えた入金を確認してください':

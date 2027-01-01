@@ -4,7 +4,7 @@ import { todayInJapan } from '../process/stages'
 import { amount, check, id, instantNs, isoDay, stableSnapshot } from './check'
 import type { ReorderSource } from './reorder'
 import type { PurchaseRegister } from './stock-source'
-import { estimateUsage, type UsageAuthority, type UsageSignal } from './usage'
+import { dispatchPeriod, estimateUsage, type UsageAuthority, type UsageSignal } from './usage'
 import { sameHolding, type Arrival, type Balance, type Forecast } from './warehouse'
 
 type Purchase=OrderRef & Readonly<{
@@ -150,26 +150,41 @@ export async function prepareReplenishment(reader:SupplyReader,ref:Purchase,regi
   }
   const start=nowMs()
   const first=await load()
+  const observedAt=first.source==='record'?register.observedAt:undefined
+  const opening=Date.parse(ref.asOf+(observedAt?'T00:00:00+09:00':'T00:00:00Z'))
   check(first.stopped===false && first.ordersVerified===true &&
     stableSnapshot(first.purchase)===stableSnapshot(ref) && first.buyer.clientId===ref.clientId &&
     first.authority?.active===true && first.authority.salesId===ref.salesId &&
-    amount(start) && start>=Date.parse(ref.asOf) &&
+    amount(start) && start>=opening &&
     start>=first.authority.fromMs && start<first.authority.untilMs,reason)
   const {count,plan,signal,authority,buyer,offer}=first
   check(plan.asOf===ref.asOf && plan.specRevision===ref.specRevision && plan.itemId===ref.itemId &&
     plan.unit===ref.unit && plan.consentActive===true && count.verified===true &&
     id(count.evidenceId) && count.asOf===ref.asOf && instantNs(count.updatedAt)===instantNs(ref.updatedAt) &&
     sameHolding(plan,count) && signal && (signal.source==='declared-estimate' || signal.from===ref.from),reason)
-  const {scheduled,inbound,held}=checkArrivals(register,ref,plan,first.source==='record' && first.itemLines!==undefined)
+  const verified=first.source==='record' && first.itemLines!==undefined
+  const {scheduled,inbound,held}=checkArrivals(register,ref,plan,verified)
+  const todayReceipt=verified?register.todayReceipt:undefined
   const balance=balanceOf(register,first)
+  const through=new Date(Date.parse(ref.asOf)-86400000).toISOString().slice(0,10)
   const recheck=async()=>check(stableSnapshot(first)===stableSnapshot(await load()),reason)
-  function project(pending:{requested:number;bookShortfall:number},outbound:number){
+  function project(pending:{requested:number;bookShortfall:number}|null,outbound:number|null){
+    // The historical report remains unknown after a posting. Only the
+    // separately checked live count may be combined with prior-day usage.
+    if(!pending || outbound===null){
+      if(!todayReceipt)return null
+      const {requested}=todayReceipt
+      pending={requested,bookShortfall:Math.max(0,requested-(register.item.quantity-register.reserved))}
+      outbound=dispatchPeriod(balance.dispatches,ref.from,through).quantity
+    }
     const now=nowMs()
     check(amount(now) && now>=start && (!record || guards.length===2 &&
       !guards.some(s=>s.aborted) && reader.source==='record' && reader.from===ref.from && ref.asOf===todayInJapan()),reason)
     // Still verify consent, history and count when dates are missing. No
     // projected shortage, quantity or deadline is released in that case.
-    const result=estimateUsage(buyer,offer,balance,{...plan,arrivals:scheduled},signal,authority,now,record?'approved':'synthetic')
+    const basis=observedAt?{kind:'approved' as const,observedAt,receivedAt:todayReceipt?.receivedAt}:
+      record?'approved':'synthetic'
+    const result=estimateUsage(buyer,offer,balance,{...plan,arrivals:scheduled},signal,authority,now,basis)
     check(result.state==='forecast',reason)
     const p=result.projection
     const {approval,artwork,production,inspection,freight,customs,local,buffer}=plan.leadDays
@@ -190,7 +205,7 @@ export async function prepareReplenishment(reader:SupplyReader,ref:Purchase,regi
       ...(inbound?{inbound:{...inbound,held}}:{}),
       counted:balance.counted,onHand:balance.stock.quantity_on_hand,reserved:balance.stock.reserved_quantity,
       available:p.available,requested:pending.requested,bookShortfall:pending.bookShortfall,
-      dispatch:{from:ref.from,through:new Date(Date.parse(ref.asOf)-86400000).toISOString().slice(0,10),outbound},
+      dispatch:{from:ref.from,through,outbound},
       usage:{source:result.source,confidence:result.confidence,days:p.days,recent,
         consumed:result.source==='pos'?p.total:null,estimated:result.source==='pos'?null:p.total},
       arrivals:plan.arrivals.map(({quantity,eta,confidence})=>({quantity,eta,confidence:eta && eta>=ref.asOf?confidence:null})),

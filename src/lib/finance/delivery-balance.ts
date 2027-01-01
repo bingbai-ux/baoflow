@@ -317,8 +317,7 @@ function stockView({order,quote,line}:StockLine,stock:Stock,prepared?:Prepared){
     check(amount(days) && days<=2147483647 && days===answer,reason)
     previousProductionDays=days
   }
-  const replenishment=prepared && review?.pending && review.outbound!==null ?
-    prepared.project(review.pending,review.outbound):null
+  const replenishment=prepared && review?prepared.project(review.pending,review.outbound):null
   return {state:'read',unit:line.unit,ordered:line.ordered,...(replenishment?{replenishment}:{}),
     direct:{planned:line.planned,accepted:line.accepted,
     openDefects:line.openDefects,resolvedDefects:line.resolvedDefects,planCount:line.planCount,receivedCount:line.receivedCount},

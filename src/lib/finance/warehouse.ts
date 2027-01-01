@@ -117,6 +117,9 @@ export type Forecast = Holding & Readonly<{
 export type Balance = Readonly<{
   master:StockMaster; holding: Holding; stock: Stock; reservations: readonly Reservation[]; dispatches: readonly Dispatch[]; counted: number
 }>
+// Only the assigned PO reader supplies a live receipt. A balance supplied
+// for a monthly report or a draft never overrides its own cut-off.
+export type ForecastBasis='synthetic'|'approved'|Readonly<{kind:'approved';receivedAt?:string;observedAt:string}>
 const dayMs=86400000
 const day=(date:string)=>Date.parse(date)/dayMs
 const date=(days:number)=>new Date(days*dayMs).toISOString().slice(0,10)
@@ -129,7 +132,7 @@ type Rate = Readonly<{
 
 // Only verified actual usage can enter the reviewed reorder flow.
 export function forecastReplenishment(buyer:ClientScope,offer:CatalogOffer,balance:Balance,plan:Forecast,
-  basis:'synthetic'|'approved'='synthetic') {
+  basis:ForecastBasis='synthetic') {
   return outlook(buyer,offer,balance,plan,null,basis)
 }
 
@@ -161,15 +164,17 @@ export function warehouseContext(actor:StaffScope,order:ApprovedOrder,asOf:strin
 
 // Estimates are always marked for human review, never a draft proposal.
 export function estimateFromRate(buyer:ClientScope,offer:CatalogOffer,balance:Balance,plan:Forecast,rate:Rate,
-  basis:'synthetic'|'approved'='synthetic') {
+  basis:ForecastBasis='synthetic') {
   check(rate?.origin && !plan.history.length && amount(rate.quantity,1) && amount(rate.scale,1) && amount(rate.days,1),
     '申告や出庫の推定値と実消費を混ぜずに確認してください')
   return outlook(buyer,offer,balance,plan,rate,basis)
 }
 
-// The cut-off is the start of asOf. Confirmed receipts arrive before daily use.
+// Use the opening balance, or a live PO count after a verified receipt.
+// Both cover the full day's demand. Never count a posted receipt as an ETA.
 function outlook(buyer:ClientScope,offer:CatalogOffer,balance:Balance,plan:Forecast,rate:Rate|null,
-  basis:'synthetic'|'approved'='synthetic') {
+  source:ForecastBasis='synthetic') {
+  const basis=typeof source==='string'?source:source.kind
   checkedPackage(plan,offer,balance.master,basis)
   const {stock,reservations,dispatches,counted}=balance
   const {available}=stockReview(buyer,stock,reservations,dispatches,counted)
@@ -182,7 +187,12 @@ function outlook(buyer:ClientScope,offer:CatalogOffer,balance:Balance,plan:Forec
     amount(lead) && amount(plan.warningDays) && amount(plan.coverDays,1) &&
     lead+plan.coverDays+plan.warningDays<=730 && amount(plan.safetyUnits) &&
     amount(plan.minimumUnits,1) && amount(plan.multiple,1),'補充条件と確認期間を確認してください')
-  check(/(?:Z|[+-]\d\d:\d\d)$/.test(stock.updated_at) && Date.parse(stock.updated_at)<=Date.parse(plan.asOf) &&
+  const cutoff=instantNs(plan.asOf+(typeof source==='string'?'T00:00:00Z':'T00:00:00+09:00'))
+  const updated=instantNs(stock.updated_at)
+  check((typeof source==='string'? updated<=cutoff :
+    basis==='approved' && instantNs(source.observedAt)>=cutoff &&
+    (source.receivedAt===undefined?updated<cutoff:instantNs(source.receivedAt)===updated && updated>=cutoff) &&
+    updated<=instantNs(source.observedAt) && instantNs(source.observedAt)<cutoff+BigInt('86400000000000')) &&
     dispatches.every(row=>row.occurred_on<plan.asOf),'基準日より新しい在庫や出庫実績は使用できません')
   const start=day(plan.asOf)
   const evidence=new Set<string>()

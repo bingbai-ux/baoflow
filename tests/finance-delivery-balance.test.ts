@@ -269,7 +269,10 @@ function twoOrders(){
 }
 
 test('担当発注から補充を再照会。実消費の増加、入荷遅延と確度、予約取消、出庫推定と許諾を分ける',async t=>{
-  t.mock.timers.enable({apis:['Date'],now:Date.parse(today+'T01:00:00Z')})
+  // At 01:00 in Japan the database still has the previous UTC date.
+  t.mock.timers.enable({apis:['Date'],now:Date.parse(today+'T01:00:00+09:00')})
+  const startMs=Date.parse(received+'T00:00:00+09:00')
+  let fromMs=startMs,untilMs=Date.parse('2027-01-08T00:00:00+09:00')
   const {data,transit,actor,selected,line}=partialSupply()
   const subject={clientId:ref.clientId,sku:paperCup.sku,specRevision:'spec',packingRevision:carton.packingRevision,unit:'個'} as const
   const holding={...subject,itemId:selected.id,locationId:'warehouse'}
@@ -283,7 +286,7 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
   const invalidated=grant.signal
   const entries=()=>{
     const common={...holding,consentId:'grant',consentRevision:1,evidenceId:'usage',revision:version,
-      recordedAt:today+'T00:01:00Z',scope:'stock-item',from:received,through:'2027-01-06'} as const
+      recordedAt:'2027-01-06T15:01:00Z',scope:'stock-item',from:received,through:'2027-01-06'} as const
     const signal=reported?{...common,source:'dispatch-estimate' as const,quantity:10,ids:[uuid(11)],
       complete:true,returnsExcluded:true,transfersExcluded:true,assumption:'same-pace' as const}:
       {...common,source:'pos' as const,quantity:4+used,ids:['first','second']}
@@ -295,7 +298,7 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
     permission:async purchase=>({purchase,invalidated,record:{buyer,stopped:false,
       authority:{...holding,actorId:buyer.actorId,salesId:actor,purpose:'replenishment',record:entries().signal,
         consentId:'grant',consentRevision:1,active:allowed,scope:'stock-item',evidenceId:'usage',
-        fromMs:Date.parse(received),untilMs:Date.parse('2027-01-08'),allSitesPool:false}}}),
+        fromMs,untilMs,allSitesPool:false}}}),
     catalog:async purchase=>({purchase,invalidated,record:{master:{product,packing},offer:{product,packing,price:null},
       adopted:{...holding,orderId:uuid(4),variantId:'cup',productReference:'test-product',packingReference:'test-packing'}}}),
     warehouse:async purchase=>({purchase,invalidated,record:{
@@ -383,14 +386,14 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
     const signed={...ref,salesId:actor,orderId:uuid(30),agreementRevision:'rev',variantId:'cup2',specRevision:'spec2',
       itemId:b.itemId,updatedAt:selected.updatedAt,unit:'個',asOf:today,from:received}
     const signal={...b,consentId:'grant2',consentRevision:1,evidenceId:'usage2',revision:1,
-      recordedAt:today+'T00:02:00Z',scope:'stock-item' as const,source:'pos' as const,from:received,
+      recordedAt:'2027-01-06T15:02:00Z',scope:'stock-item' as const,source:'pos' as const,from:received,
       through:'2027-01-06',quantity:5,ids:['third']}
     const count={...b,verified:true,evidenceId:'count2',quantity:100,asOf:today,updatedAt:signed.updatedAt}
     let current=structuredClone(signal)
     const second:PurchaseSupplyRecords={
       permission:async()=>({purchase:signed,invalidated,record:{buyer,stopped:false,authority:{...b,actorId:'buyer',
         salesId:actor,purpose:'replenishment',record:current,consentId:'grant2',consentRevision:1,active:true,
-        scope:'stock-item',evidenceId:'usage2',fromMs:Date.parse(received),untilMs:Date.parse('2027-01-08'),allSitesPool:false}}}),
+        scope:'stock-item',evidenceId:'usage2',fromMs:startMs,untilMs,allSitesPool:false}}}),
       catalog:async()=>({purchase:signed,invalidated,record:{master,offer:{...master,price:null},
         adopted:{...b,orderId:uuid(30),variantId:'cup2',productReference:'test-product',packingReference:'test-packing'}}}),
       warehouse:async()=>({purchase:signed,invalidated,record:{count,links:[]}}),
@@ -452,7 +455,7 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
         originalPlan.stockoutOn,originalPlan.reorderBy,originalPlan.quantity],[10,10,'2027-01-13','2027-01-10',8])
       // A change today can affect the next arrival without rewriting yesterday's POS history.
       const update=(eta_date:string|null,minute:number)=>{
-        const updated_at=today+'T00:'+minute+':00Z'
+        const updated_at=today+'T00:'+minute+':00+09:00'
         Object.assign(late,{eta_date,updated_at})
         return updated_at
       }
@@ -492,7 +495,7 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
       const replacement=structuredClone(late),last=replacement.inbound_shipment_items[0]
       replacement.id=last.shipment_id=uuid(73)
       last.id=uuid(74)
-      const updatedAt=today+'T00:15:00Z'
+      const updatedAt=today+'T00:15:00+09:00'
       Object.assign(replacement,{status:'in_transit',updated_at:updatedAt,eta_date:'2027-01-08'})
       s.inbound_shipments.push(replacement)
       confirmations.push({...confirmation,shipmentId:replacement.id,lineId:last.id,updatedAt})
@@ -502,6 +505,47 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
       assert.deepEqual(await readSplit((name,n)=>{
         if(name==='inbound_shipments' && n===3)replacement.status='cancelled'
       }),held)
+    })
+    await suite.test('O04/O11 日本の午前0時に入庫。1時と10時の照会で予定から実在庫へ一度だけ移す',async()=>{
+      const s=twoOrders(),arrived=s.inbound_shipments[1],stamp='2027-01-06T15:00:00Z'
+      Object.assign(arrived,{status:'received',updated_at:stamp,received_at:stamp,received_by:actor})
+      arrived.inbound_shipment_items[0].received_quantity=10
+      s.inbound_shipment_items=s.inbound_shipments.flatMap(p=>p.inbound_shipment_items.map(item=>
+        ({...item,inbound_shipments:p})))
+      s.inventory_transactions.push({...s.inventory_transactions[0],id:uuid(84),quantity_delta:10,
+        occurred_on:'2027-01-06',created_at:stamp})
+      Object.assign(s.inventory_items[0],{quantity_on_hand:30,updated_at:stamp})
+      const posted:PurchaseSupplyRecords={...a,receiving:async purchase=>({purchase,invalidated:shared.signal,
+        record:{ordersVerified:true,confirmations:[]}})}
+      const read=()=>inspect(s,undefined,actor,id=>id===uuid(4)?posted:owners(id))
+      assert.deepEqual(await read(),held) // stale count
+      posted.warehouse=async purchase=>{
+        const row=await a.warehouse(purchase)
+        return row && {...row,record:{...row.record,count:{...row.record.count,quantity:30,updatedAt:stamp}}}
+      }
+      const result=await read()
+      assert.equal(result.state,'read')
+      assert.deepEqual(result.orders[1],view.orders[1])
+      const {stock,replenishment:r}=result.orders[0]
+      assert.ok(r?.inbound)
+      assert.deepEqual([stock.received,r.onHand,r.counted,r.available,r.bookShortfall,r.inbound.remaining,
+        r.inbound.confirmed,r.arrivals,r.dispatch.outbound,r.usage.consumed],[40,30,30,26,5,0,0,[],10,8])
+      assert.deepEqual([r.stockoutOn,r.reorderBy,r.quantity,r.canOrder,r.canSend],['2027-01-13','2027-01-10',8,false,false])
+      assert.equal(stock.dispatchReview?.outbound,null) // the previous close is not reconstructed
+      fromMs=startMs+1
+      assert.deepEqual(await read(),held)
+      fromMs=startMs
+      const expires=untilMs
+      untilMs=Date.now()
+      assert.deepEqual(await read(),held)
+      untilMs=expires
+      t.mock.timers.setTime(Date.parse(today+'T10:00:00+09:00'))
+      assert.deepEqual(await read(),result)
+      posted.receiving=a.receiving
+      assert.deepEqual(await read(),held) // the old ETA still includes the posted ten
+      posted.receiving=async purchase=>({purchase,invalidated:shared.signal,record:{ordersVerified:true,confirmations:[]}})
+      s.shipment_request_items[0].request.updated_at=stamp
+      assert.deepEqual(await read(),held)
     })
     let opened=0
     const noAccess=()=>{opened++;return null}

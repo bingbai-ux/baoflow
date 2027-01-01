@@ -260,6 +260,23 @@ export type PurchaseRegister={
   item:Version;cartonsVerified:boolean|null;reserved:number
   requests:ReturnType<typeof requestUnits>['requests'];outbounds:Movement[];plans:Inbound[]
   observedAt?:string;remainder:Receipt['remainder']
+  todayReceipt?:{receivedAt:string;requested:number}
+}
+// snapshot has already paired every inbound with one receipt on this PO.
+// Only a receipt can advance the stock used for planning past the close.
+// Never infer a past balance from today's count or reopen the dispatch report.
+function todayReceipt(link:Link|undefined,item:Version,{movements,lines}:Awaited<ReturnType<typeof records>>,requested:number){
+  if(!link?.trackRemainder || !link.observedAt || !link.reviewOn)return
+  const asOf=link.reviewOn,cutoff=instantNs(asOf+'T00:00:00+09:00')
+  const last=movements.at(-1)
+  // #9 writes current_date on the DB and posts the receipt and movement
+  // at the same instant. Before 09:00 in Japan the UTC date is yesterday.
+  if(!last || last.tx_type!=='inbound' || instantNs(last.created_at)<cutoff ||
+    instantNs(last.created_at)!==instantNs(item.updatedAt) || instantNs(item.updatedAt)>instantNs(link.observedAt) ||
+    !movements.every(m=>instantNs(m.created_at)<cutoff ? m.occurred_on<asOf :
+      m.tx_type==='inbound' && (m.occurred_on===asOf || m.occurred_on===new Date(m.created_at).toISOString().slice(0,10))) ||
+    !lines.every(l=>l.request && instantNs(l.request.updated_at)<cutoff))return
+  return {receivedAt:last.created_at,requested}
 }
 type Initial={scope:Awaited<ReturnType<typeof current>>;receipt:Receipt
   observe?:(register:PurchaseRegister)=>Promise<()=>Promise<void>>}
@@ -273,6 +290,7 @@ async function prepareVerification(db:SupabaseClient,seen:Version,link?:Link,ini
   const balance=reconcile(seen,scope.cartons_verified,first.data)
   const recheckUsage=await initial?.observe?.({item:seen,cartonsVerified:scope.cartons_verified,
     reserved:balance.result.reserved,requests:balance.requests,
+    todayReceipt:todayReceipt(link,seen,first.data,balance.requested),
     outbounds:first.data.movements.filter(m=>m.tx_type==='outbound'),plans:initial.receipt.plans,
     observedAt:link?.observedAt,remainder:initial.receipt.remainder})
   return async()=>{
@@ -318,13 +336,16 @@ function requestTiming({byDate,requested,result:{available}}:Awaited<ReturnType<
 }
 
 function reviewDispatches({from,asOf}:Period,item:Version,verifiedStock:Awaited<ReturnType<typeof verified>>,
-  inTransit?:Receipt['inTransit']){
+  inTransit?:Receipt['inTransit'],live=false){
   const {data,requested,requestCount,result:{reserved,available}}=verifiedStock
   check(id(from) && isoDay(from) && isoDay(asOf) && from<asOf,mismatch)
-  const cutoff=instantNs(asOf+'T00:00:00Z')
+  // The dated ledger report retains its inclusive UTC cut-off. Live
+  // replenishment closes the previous business day before Tokyo midnight.
+  const cutoff=instantNs(asOf+(live?'T00:00:00+09:00':'T00:00:00Z'))
+  const closed=(stamp:string)=>live?instantNs(stamp)<cutoff:instantNs(stamp)<=cutoff
   const through=new Date(Date.parse(asOf)-86400000).toISOString().slice(0,10)
-  const stockCurrent=instantNs(item.updatedAt)<=cutoff && data.movements.every(m=>m.occurred_on<asOf)
-  const current=stockCurrent && data.lines.every(line=>line.request && instantNs(line.request.updated_at)<=cutoff)
+  const stockCurrent=closed(item.updatedAt) && data.movements.every(m=>m.occurred_on<asOf)
+  const current=stockCurrent && data.lines.every(line=>line.request && closed(line.request.updated_at))
   const outbound=current?dispatchPeriod(data.movements.filter(m=>m.tx_type==='outbound'),from,through).quantity:null
   // Phase 1 confirms a request against on-hand less *confirmed* units. The
   // open requests for this item are a what-if total at cutoff, independent
@@ -393,5 +414,6 @@ function allocated(verifiedStock:Awaited<ReturnType<typeof verified>>,item:Versi
   const {onHand,reserved,available,consumed,counted,cartons,movementCount}=verifiedStock.result
   const received=initial?initial.receipt.received:link.due
   return {received,outbound:received-onHand,onHand,reserved,available,consumed,counted,cartons,movementCount,
-    ...(period?{dispatchReview:reviewDispatches(period,item,verifiedStock,initial?.receipt.inTransit)}:{})}
+    ...(period?{dispatchReview:reviewDispatches(period,item,verifiedStock,initial?.receipt.inTransit,
+      !!(link.trackRemainder && link.observedAt))}:{})}
 }

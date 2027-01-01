@@ -2,7 +2,7 @@ import type { PackingKey, CatalogOffer } from '../contracts/catalog'
 import type { ClientScope } from '../contracts/work'
 import type { QuantityUnit } from '../process/package-spec'
 import { amount, id, isoDay, stableSnapshot } from './check'
-import { estimateFromRate, forecastReplenishment, matchesStockMaster, sameHolding, type Balance, type Forecast } from './warehouse'
+import { estimateFromRate, forecastReplenishment, matchesStockMaster, sameHolding, type Balance, type Forecast, type ForecastBasis } from './warehouse'
 
 type Subject=PackingKey & Readonly<{clientId:string;unit:QuantityUnit}>
 type Evidence=Subject & Readonly<{
@@ -94,8 +94,11 @@ function exactFields(signal:UsageSignal){
 }
 
 export function estimateUsage(buyer:ClientScope,offer:CatalogOffer,balance:Balance,plan:Forecast,
-  signal:UsageSignal|null,authority:UsageAuthority|null,nowMs:number,basis:'synthetic'|'approved'='synthetic'){
-  const a=authority,cutoff=Date.parse(plan.asOf)
+  signal:UsageSignal|null,authority:UsageAuthority|null,nowMs:number,basis:ForecastBasis='synthetic'){
+  // Live PO periods are Tokyo calendar dates. Dated forecasts retain UTC.
+  // Consent and recording timestamps are instants, never rounded to a day.
+  const opening=(day:string)=>Date.parse(day+(typeof basis==='string'?'T00:00:00Z':'T00:00:00+09:00'))
+  const a=authority,cutoff=opening(plan.asOf)
   if(!signal)return unknownUsage('使用量が未入力か、利用の同意が撤回されています。')
   if(!exactFields(signal) || !matchesStockMaster(balance.master,offer) || !sameHolding(plan,balance.holding))
     return unknownUsage('使用量の対象と商品・梱包の原本を確認してください。')
@@ -136,7 +139,7 @@ export function estimateUsage(buyer:ClientScope,offer:CatalogOffer,balance:Balan
   }
   if(signal.scope!=='stock-item' || signal.itemId!==plan.itemId || signal.locationId!==plan.locationId ||
     !isoDay(signal.from) || !isoDay(signal.through) || signal.from>signal.through ||
-    Date.parse(signal.through)!==cutoff-dayMs || recorded<cutoff || Date.parse(signal.from)<a.fromMs)
+    opening(signal.through)!==cutoff-dayMs || recorded<cutoff || opening(signal.from)<a.fromMs)
     return unknownUsage('対象の保管場所と前日までの期間を確認してください。')
   if(signal.source==='pos'){
     if(plan.history[0]?.from!==signal.from || plan.history.at(-1)?.through!==signal.through ||
@@ -151,7 +154,7 @@ export function estimateUsage(buyer:ClientScope,offer:CatalogOffer,balance:Balan
   const {records,quantity}=dispatchPeriod(balance.dispatches,signal.from,signal.through)
   if(!sameIds(signal.ids,records.map(d=>d.id)))return unknownUsage('期間内の出庫を照合できません。')
   if(!amount(quantity,1) || signal.quantity!==quantity)return unknownUsage('出庫数量と予測の根拠を照合できません。')
-  const days=(cutoff-Date.parse(signal.from))/dayMs
+  const days=(cutoff-opening(signal.from))/dayMs
   return ready(estimateFromRate(buyer,offer,balance,plan,{quantity,days,scale:1,
     origin:{...version,source:signal.source}},basis),'proxy')
 }

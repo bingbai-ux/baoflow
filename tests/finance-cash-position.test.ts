@@ -12,7 +12,8 @@ import type { CashClose, CashFreshness } from '../src/lib/finance/cash-position'
 import { beginReceiptCheck } from '../src/lib/finance/factory-receipts'
 import { cashDetailDigest, cashPostingDigest, CashPositionReader, type CashCase, type CashPosting, type CashIndex, type CashReader } from '../src/lib/finance/cash-position'
 import { stableSnapshot } from '../src/lib/finance/check'
-import { mockSources, reconcileCollections } from '../src/lib/finance/collections'
+import { CollectionObservations, mockSources, reconcileCollections, type CollectionRevision } from '../src/lib/finance/collections'
+import { readCaseCollections } from '../src/lib/finance/case-collections'
 import { confirmed, exerciseRecords, reported } from '../src/lib/finance/exercise'
 import { reserveSettlement, reviewSettlement, type SettlementReader, type SettlementRecord } from '../src/lib/finance/settlement'
 import type { CheckedPayable, TransferDraft } from '../src/lib/finance/treasury'
@@ -632,6 +633,53 @@ function caseConnection(rows=caseRecords(),before?:(table:keyof typeof rows,n:nu
   } as unknown as SupabaseClient
   return {db,counts}
 }
+
+test('C05 | 案件の前受と残金。部分返金と異議の訂正は最新累計のみ、別入金への付替えでは解消しない',async()=>{
+  const rows=caseRecords(),order={...order100,source:'record' as const}
+  const sample=exerciseRecords(order100,buyer,'balance',Date.parse(exerciseNow),42)
+  const requests=sample.requests.map(r=>({...r,order}))
+  const key={clientId,dealId,agreementId,seq,actorId:officer.actorId,companyId,
+    invoiceId:'inv',approvalId:'approved',agreementRevision:'D1'}
+  const observations=new CollectionObservations(order)
+  const revision=(revision:number,refund:number,dispute:number,move=false,reportId?:string)=>{
+    const facts=requests.map((r,i)=>{
+      const original=sample.sources.bank.match(r)!.fact
+      const [refundJpy,disputedJpy]=i===Number(move)?[refund,dispute]:[0,0]
+      return {...original,version:original.version+revision-1,refundJpy,disputedJpy,
+        bankNetJpy:original.paidJpy-original.merchantFeeJpy-refundJpy-disputedJpy}
+    })
+    const bank=facts.map(confirmed)
+    if(reportId)bank[0].reportId=reportId
+    return {revision,requests,sources:mockSources([reported(facts[0])],[facts[0]],bank)}
+  }
+  const read=(current:CollectionRevision,prior:CollectionRevision[],seen=observations,hook?:Parameters<typeof caseConnection>[1])=>
+    readCaseCollections(caseConnection(rows,hook).db,dealId,'2027-01-10',{read:async()=>({key,
+      revision:current.revision,requestIds:requests.map(r=>r.requestId),collections:{...current,prior},
+      invalidated:new AbortController().signal,observations:seen,account:null})})
+  const initial=revision(1,0,0),part=revision(2,200,50),corrected=revision(3,250,75)
+  const original=await read(initial,[])
+  assert.deepEqual([original.payment?.matched,original.payment?.differenceJpy,original.payment?.bank],[true,0,null])
+  const mismatch=await read(part,[initial])
+  assert.equal(mismatch.payment?.adjustments?.refundTotalMatches,false)
+  assert.match(mismatch.next!,/返金額の違い/)
+  Object.assign(rows.summary[1].payment_totals!,{refund_jpy:'250',net_jpy:'2537'})
+  const result=await read(corrected,[initial,part])
+  assert.deepEqual(result.payment?.adjustments,{refundJpy:250,disputedJpy:75,undisputedJpy:2462,refundTotalMatches:true})
+  assert.deepEqual([result.invoice?.differenceJpy,result.state,result.payment?.differenceJpy,result.payment?.bank,
+    result.payment?.matched,result.canPost,result.canPay,result.canConfirm,result.canRelease],
+    [250,'held',null,null,false,false,false,false,false])
+  assert.doesNotMatch(JSON.stringify(result),/DEMO|statementId|reportId|providerId|actorId/)
+  const moved=await read(revision(4,250,75,true),[initial,part,corrected],new CollectionObservations(order))
+  assert.equal(moved.payment,null)
+  assert.match(moved.next!,/訂正前/)
+  assert.equal((await read(corrected,[initial],new CollectionObservations(order))).payment,null)
+  const overlap=await read(corrected,[initial,part],observations,(table,n)=>{
+    if(table==='summary'&&n===2)observations.begin(order,4)
+  })
+  assert.equal(overlap.payment,null)
+  rows.client_payment_reports[0].id=rows.client_payment_receipts[0].report_id='replacement'
+  assert.equal((await read(revision(4,250,75,false,'replacement'),[initial,part,corrected])).payment,null)
+})
 
 const unknown={state:'unverified',position:null}
 function financeCase(){
