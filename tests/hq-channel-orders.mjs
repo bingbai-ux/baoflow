@@ -163,8 +163,8 @@ async function reviewReturn(f,salesReader,service,target,instant,partner){
   const edition=bindCampaignEdition({scope,posting:book},measurements,service,{ownerId,target})
   assert.ok(edition?.current())
   const records=edition.outcome
-  const read=()=>readCampaignPosting(connectOutcomeRecords(records),async()=>({actor:directorId,db}),
-    conversion,async()=>[charge])
+  const read=(charges=async()=>[charge])=>readCampaignPosting(connectOutcomeRecords(records),
+    async()=>({actor:directorId,db}),conversion,charges)
   await assert.rejects(read)
   assert.equal(checks,0,'no inspection without an independent reviewer')
   if(partner)partner.appoint()
@@ -187,17 +187,25 @@ async function reviewReturn(f,salesReader,service,target,instant,partner){
   if(partner)assert.deepEqual(posting.partner.measured(director,target.lead,{...conditions,agreementId}),
     {grossProfitJpy:633,acquisitionJpy:176,contributionJpy:457})
   posting.confirm()
-  // The independent accounting projection is unchanged. A fresh read must
-  // still reject a different PO or a cancellation on the sales connection.
+  // The accounting projection is unchanged. While the manager is reading
+  // creative charges, replace or cancel just the sales PO. The current
+  // opening and a fresh opening must both hold the result.
   const salesDb=service.db
-  await salesDb.exec('begin; reset role')
+  let revised=false
+  await salesDb.exec('begin')
   try{
-    const changed=await salesDb.query(partner?
-      "update factory_purchase_orders set id=$2 where id=$1 returning status":
-      "update factory_purchase_orders set status=$2 where id=$1 returning status",
-      [purchase.id,partner?id(787):'cancelled'])
-    assert.equal(changed.rows.length,1)
-    await salesDb.exec('set role authenticated')
+    await assert.rejects(()=>read(async()=>{
+      await salesDb.exec('reset role')
+      const changed=await salesDb.query(partner?
+        "update factory_purchase_orders set id=$2 where id=$1 returning status":
+        "update factory_purchase_orders set status=$2 where id=$1 returning status",
+        [purchase.id,partner?id(787):'cancelled'])
+      assert.equal(changed.rows.length,1)
+      await salesDb.exec('set role authenticated')
+      revised=true
+      return [charge]
+    }))
+    assert.equal(revised,true)
     assert.equal(accountingGrant.signal.aborted,false)
     await assert.rejects(read)
   }finally{await salesDb.exec('rollback')}
