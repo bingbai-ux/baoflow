@@ -7,6 +7,7 @@ import { CrmReadError } from './crm'
 import { transactionPins, type Transaction } from './crm-save'
 import { draftJob, draftReceipt, requireActive, type DraftAssignment, type DraftRegistry } from './job-store'
 import { canonicalId } from './lead'
+import { bindAssignedPartnerHistory, type AssignedPartnerEvidence } from './partner-orders'
 import { createSalesCase, type SalesCaseFactory } from './sales-case'
 import { createSalesStorage, type SalesStorageSource } from './sales-storage'
 import { readSalesReceipts, type FollowAuthority } from './sales-follow'
@@ -34,7 +35,7 @@ export type AssignedSales=Pick<SalesHost,'evidence'|'planner'|'brandLibrary'|'po
   // The follow-up concession above is not a record of dispatch. Only an
   // independent, current attribution can link the handed draft to #9.
   communication?:CommunicationReader['original']|Parameters<typeof bindIssuedCommunication>[0]
-  partnerEvidence?:SalesRuntime['partnerEvidence']
+  partnerEvidence?:AssignedPartnerEvidence|null
 }
 const same=(a:unknown,b:unknown)=>stableRecord(a)===stableRecord(b)
 function check(value:unknown):asserts value{
@@ -462,10 +463,10 @@ export function connectAssignedSales(source:AssignedSales){
   // reads. The reviewer and settlement records have their own authority.
   const partner=source.partnerEvidence
   let scoped=runtime
-  if(partner&&typeof partner.history==='function'&&typeof partner.review==='function'&&typeof partner.payments==='function'){
-    const {history,review,payments,confirmedReorder}=partner
-    const active=()=>source.partnerEvidence===partner&&partner.history===history&&partner.review===review&&
-      partner.payments===payments&&partner.confirmedReorder===confirmedReorder&&source.current===current&&
+  const selected=partner&&bindAssignedPartnerHistory(db,ownerId,partner)
+  if(partner&&selected){
+    const {review,payments,confirmedReorder}=partner
+    const active=()=>source.partnerEvidence===partner&&selected.current()&&source.current===current&&
       source.ownerId===ownerId&&source.dealId===dealId&&source.db===db&&source.policy.disabled===false
     const records:SalesRuntime['partnerEvidence']={
       async history(actor,target){
@@ -473,7 +474,7 @@ export function connectAssignedSales(source:AssignedSales){
         const grant=await db.transaction(tx=>find(tx,true))
         check(grant&&same(grant.assignment.target,target)&&active())
         requireActive(grant.revoked)
-        const row=await history.call(partner,actor,target)
+        const row=await selected.history(actor,target)
         check(active())
         requireActive(grant.revoked)
         return row&&{...row,invalidated:AbortSignal.any([grant.revoked,row.invalidated])}

@@ -4,7 +4,7 @@ import { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
 import type { DraftAssignment } from './job-store'
 import { bindIssuedSalesHistory,type OutcomeRecords } from './outcome-records'
-import type { SalesPartnerSource } from './partner-orders'
+import { bindAssignedPartnerHistory,type AssignedPartnerEvidence,type SalesPartnerSource } from './partner-orders'
 import { readCampaignDisplay,type CampaignOutcomeSource } from './campaign-outcome'
 import { canonicalId } from './lead'
 import { assigned, sameAssignment } from './case-assignment'
@@ -16,7 +16,7 @@ type Edition=Pick<CampaignOutcomeSource,'scope'> & (
   | {posting:Posting;outcome?:never}
   | {outcome:OutcomeRecords;posting?:never}
 )
-export type CampaignSales=Omit<SalesPartnerSource,'ownerDb'>
+export type CampaignSales=AssignedPartnerEvidence
 
 // An issued statement cannot choose its own CRM session, salesperson,
 // expenses or buyer. A registered sales source cannot fall back to the old
@@ -33,18 +33,19 @@ export function bindCampaignEdition(issued:Edition,records:CampaignOutcomeSource
   if('outcome' in issued)return null
   const {ownerId,target}=assignment
   const selection=stableRecord(target)
-  const {history,review,payments,confirmedReorder}=sales
+  const selected=bindAssignedPartnerHistory(db,ownerId,sales)
+  if(!selected)return null
+  const {confirmedReorder}=sales
   const {accounting,issuedCosts,attribution,exclusion}=posting
   const current=()=>issued.posting===posting&&!('outcome' in issued)&&service.writer===writer&&service.db===db&&
-    service.partnerEvidence===sales&&sales.history===history&&sales.review===review&&sales.payments===payments&&
-    sales.confirmedReorder===confirmedReorder&&assignment.ownerId===ownerId&&stableRecord(assignment.target)===selection&&
+    service.partnerEvidence===sales&&selected.current()&&assignment.ownerId===ownerId&&stableRecord(assignment.target)===selection&&
     posting.accounting===accounting&&posting.issuedCosts===issuedCosts&&posting.attribution===attribution&&
     posting.exclusion===exclusion
   const bound=bindIssuedSalesHistory({
     async ownerDb(id){return current()&&id===ownerId?db:null},
     async history(actor,key){
       if(!current()||actor.actorId!==ownerId||stableRecord(key)!==selection)return null
-      const rows=await history.call(sales,actor,key)
+      const rows=await selected.history(actor,key)
       return current()?rows:null
     },
     confirmedReorder:confirmedReorder&&(async key=>current()?confirmedReorder.call(sales,key):null),

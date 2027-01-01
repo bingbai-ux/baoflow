@@ -259,7 +259,8 @@ export function createIssuedCampaignSource(resolve:ResolveCampaign,identify=staf
     // Pin the actual readers, including optional appointments. Do not read
     // records.accounting: it cannot replace the separately issued statement.
     const readers=()=>[service.approval,service.assets,service.records,service.partnerEvidence,
-      partnerEvidence?.history,partnerEvidence?.confirmedReorder,partnerEvidence?.review,partnerEvidence?.payments,
+      partnerEvidence?.history,partnerEvidence?.postings,partnerEvidence?.referral,
+      partnerEvidence?.confirmedReorder,partnerEvidence?.review,partnerEvidence?.payments,
       approval?.approval,approval?.appointment,approval?.authority,approval?.permission,
       assets?.permissions,assets?.reviewUse,assets?.originals,assets?.content,
       records?.media,records?.attribution,records?.expenses,records?.drafts]

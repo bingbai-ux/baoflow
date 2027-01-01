@@ -142,7 +142,8 @@ export async function scenario(revised=false,referralBasis?:Basis){
     history:[{id:id(919),day,revision:2,kind:'reconcile',fields:costs},
       {id:id(920),day,revision:1,kind:'work',fields:{kind:'work'},minutes:30,prior:null,replaced:null}]}
   const identify=(actor:StaffScope=director)=>{
-    const profile={select(){return this},eq(){return this},async single(){return {data:{role:actor.role},error:null}}}
+    const profile={select(){return this},eq(){return this},async single(){return {data:{role:actor.role},error:null}},
+      async maybeSingle(){return this.single()}}
     const invoice={select(){return this},eq(){return this},gte(){return this},lte(){return this},
       async maybeSingle(){return {data:bill,error:null}}}
     const login=async()=>({actor:actor.actorId,db:{from:(table:string)=>table==='profiles'?profile:invoice,

@@ -237,6 +237,37 @@ export function bindSalesPostingHistory(db:Source<'ownerDb'>,ownerId:string,
   }
 }
 
+// The server selects exactly one route. A posting reader has no connection
+// selector of its own: the assigned sales or campaign service supplies it.
+type PostingReaders=Parameters<typeof bindSalesPostingHistory>
+export type AssignedPartnerEvidence=Pick<SalesPartnerSource,'review'|'payments'|'confirmedReorder'>&(
+  | {history:SalesPartnerSource['history'];postings?:never;referral?:never}
+  | {postings:PostingReaders[2];referral?:PostingReaders[3];history?:never}
+)
+
+export function bindAssignedPartnerHistory(db:Source<'ownerDb'>,ownerId:string,source:AssignedPartnerEvidence){
+  if(typeof window!=='undefined'||!canonicalId(ownerId)||typeof db?.query!=='function')return null
+  const {history,postings,referral,review,payments,confirmedReorder}=source
+  const issued='postings' in source,claims='referral' in source,query=db.query
+  if(issued===('history' in source)||typeof review!=='function'||typeof payments!=='function'||
+    confirmedReorder!==undefined&&typeof confirmedReorder!=='function'||
+    (issued?'ownerDb' in source||typeof postings!=='function'||claims&&typeof referral!=='function':
+      claims||typeof history!=='function'))return null
+  const current=()=>db.query===query&&issued===('postings' in source)&&issued!==('history' in source)&&
+    (!issued||!('ownerDb' in source))&&claims===('referral' in source)&&source.postings===postings&&
+    source.referral===referral&&source.history===history&&source.review===review&&source.payments===payments&&
+    source.confirmedReorder===confirmedReorder
+  const read=postings?bindSalesPostingHistory(db,ownerId,
+    async(actor,key)=>current()?postings.call(source,actor,key):null,
+    referral&&(async(actor,key)=>current()?referral.call(source,actor,key):null)):history
+  if(!read)return null
+  return {current,async history(actor:StaffScope,key:CrmTarget){
+    if(!current()||actor.role!=='sales'||actor.actorId!==ownerId)return null
+    const rows=await read.call(source,actor,key)
+    return current()?rows:null
+  }}
+}
+
 const limits={canContact:false,canOrder:false,canPay:false} as const
 const hold={...limits,status:'hold',next:'担当と受注訂正・契約・配分の現行版を確認'} as const
 

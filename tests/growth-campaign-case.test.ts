@@ -3,7 +3,9 @@ import test from 'node:test'
 import { bindCampaignEdition,caseCampaign,createCampaignCase,type CampaignCaseResolver,type CampaignSales,type CampaignSummarySource } from '../src/lib/growth/campaign-case'
 import type { CampaignOutcomeSource } from '../src/lib/growth/campaign-outcome'
 import { connectCaseCampaign,createIssuedCampaignSource,type CreativeCampaignIssuer } from '../src/lib/growth/creative-issuer'
-import { director,event,example,id,pilot,reviewer } from './fixtures/growth'
+import { bindIssuedSales,connectAssignedSales,type AssignedSales } from '../src/lib/growth/sales-owner'
+import { createSalesWorkflow } from '../src/lib/growth/workflow'
+import { director,event,example,id,mockPlanner,pilot,reviewer } from './fixtures/growth'
 import { pair } from './fixtures/growth-creative'
 import { scenario } from './fixtures/growth-campaign-records'
 import { lead,paperCup,sales } from './fixtures/standard-cup'
@@ -137,7 +139,7 @@ test('G05/G07/K05 | 案件には照会だけを渡す。会計待ちと、任命
   assert.deepEqual({writes,reads},{writes:0,reads:3})
 })
 
-test('G05/G07/K08 | 合意と同じ売上会社の集客実績だけを匿名で再照会。欠測・任命撤回で旧金額を返さない',async()=>{
+test('G05/G07/K08 | 合意と同じ売上会社の集客実績だけを匿名で再照会。欠測・任命撤回で旧金額を返さない',async t=>{
   const s=await scenario(true,'additional')
   const {store,identify,approvalReader,assets,issue,approval}=s.placement()
   issue()
@@ -216,6 +218,61 @@ test('G05/G07/K08 | 合意と同じ売上会社の集客実績だけを匿名で
   assert.ok(measurement>1)
   service.partnerEvidence={...partnerEvidence}
   assert.equal(native.current(),false)
+
+  // The registered sales desk and the director's campaign use the same two
+  // publishers. Neither supplies a prebuilt history or chooses a connection.
+  // The sales desk checks the current business day. Use the campaign's
+  // synthetic clock so this order has actually been recognized on that day.
+  t.mock.timers.enable({apis:['Date'],now:s.live.now()})
+  const live=new AbortController(),saleStop=new AbortController(),termsStop=new AbortController()
+  const selected={...assignment,requestId:id(999),reviewerId:reviewer.actorId}
+  const {contracts,allocation}=s.referral
+  const scopeOfSale={ownerId:sales.actorId,target,ref,period,wonOn,first:true,
+    bookedJpy:2533,returnedNetJpy:0,freightNetJpy:0,edition:{invoiceRevision,saleRevision:5}}
+  const sale={...scopeOfSale,state:'recognized' as const,invalidated:saleStop.signal}
+  const claim={...structuredClone(scopeOfSale),contracts,allocations:[allocation],invalidated:termsStop.signal}
+  let available=true
+  const raw:CampaignSales={...s.referral.records,
+    async postings(actor,key){
+      assert.deepEqual([actor,key],[sales,target])
+      return available?sale:null
+    },
+    async referral(actor,key){
+      assert.deepEqual([actor,key],[sales,target])
+      return claim
+    }}
+  const forbidden=async():Promise<never>=>assert.fail('照会以外の操作')
+  const assigned:AssignedSales={ownerId:sales.actorId,dealId,db:{...db,
+    transaction:run=>run({async query<T>(sql:string,args?:unknown[]){
+      assert.match(sql,/k.payload as assignment/)
+      assert.deepEqual(args,[sales.actorId,dealId])
+      return {rows:[{assignment:selected,registered:true} as T]}
+    }})},current:()=>live.signal,policy:pilot,planner:mockPlanner,
+    evidence:forbidden,budget:forbidden,expense:forbidden,delivery:null,partnerEvidence:raw}
+  const {runtime}=connectAssignedSales(bindIssuedSales(selected,()=>assigned))
+  const inbox=createSalesWorkflow(runtime,identify(sales)).inbox
+  const seller=()=>inbox.referralReview(dealId)
+  const connect=(evidence:CampaignSales)=>bindCampaignEdition(published,s.records,
+    {db,writer:identify(sales),partnerEvidence:evidence},assignment)
+  assert.equal(connect({...raw,history:partnerEvidence.history} as unknown as CampaignSales),null)
+  const connected=connect(raw)
+  assert.ok(connected)
+  const report=createCampaignCase(async()=>({...grant,source:{...source,outcome:connected.outcome}}),login)
+  const credited=await seller()
+  assert.ok(credited.status==='observed'&&credited.shares?.[0].stage==='paid'&&!credited.canPay)
+  assert.doesNotMatch(JSON.stringify(credited),/Jpy|partnerId|receiptId|contractId/)
+  assert.deepEqual(await report(dealId),view)
+  available=false
+  assert.equal((await seller()).status,'hold')
+  assert.deepEqual(await report(dealId),hold)
+  available=true
+  termsStop.abort()
+  assert.equal((await seller()).status,'hold')
+  assert.deepEqual(await report(dealId),hold)
+  Object.assign(raw,{history:partnerEvidence.history})
+  assert.equal(connected.current(),false)
+  assert.equal((await seller()).status,'hold')
+  t.mock.timers.reset()
   // The amount has already been reconciled. A withdrawal during the last
   // case login must still suppress it, with no second reconciliation.
   async function withdrawn(change:()=>void){

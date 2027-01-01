@@ -12,7 +12,7 @@ import type { CrmTarget } from '../../src/lib/growth/crm'
 import { adviseGrowth } from '../../src/lib/growth/director'
 import type { Outcome } from '../../src/lib/growth/outcome'
 import { bindIssuedSalesHistory,connectOutcomeRecords,type OutcomeRecords } from '../../src/lib/growth/outcome-records'
-import { bindSalesPostingHistory,createSalesPartner,createSalesPartnerHistory,type SalesPartnerSource } from '../../src/lib/growth/partner-orders'
+import { bindAssignedPartnerHistory,createSalesPartner,createSalesPartnerHistory,type SalesPartnerSource } from '../../src/lib/growth/partner-orders'
 import type { SalesQuota } from '../../src/lib/growth/sales-quota'
 import { dateInJapan } from '../../src/lib/leads/lead'
 import type { Ledger, Reconcile, Work } from '../../src/lib/operations/records'
@@ -489,12 +489,14 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
           bookedJpy:2533,returnedNetJpy:0,freightNetJpy:0,invalidated:salesStop.signal}
         const partnerEvidence:CampaignSales={
           review:partner.review,payments:partner.payments,
-          history:bindSalesPostingHistory(db,ownerId,async(actor,key)=>{
+          async postings(actor,key){
             assert.deepEqual([actor,key],[sales,salesPosting.target])
             return salesRead?salesPosting:null
-          }),
+          },
         }
-        const currentSales={ownerDb:partner.ownerDb,...partnerEvidence}
+        const bound=bindAssignedPartnerHistory(db,ownerId,partnerEvidence)
+        assert.ok(bound)
+        const currentSales={ownerDb:partner.ownerDb,history:bound.history,review:partner.review,payments:partner.payments}
         const salesHistory=createSalesPartnerHistory(currentSales,writer)
         const observed=await salesHistory(dealId)
         assert.ok(observed.status==='observed')
