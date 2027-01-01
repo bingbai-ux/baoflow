@@ -5,9 +5,9 @@ import { PurchaseStock } from '../src/lib/finance/purchase-stock'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { readCurrentOrderSupply, readDeliveryBalance, readOrderStock, readOrderStockByPurchase, readOrderSupplyByPurchase,
   readReplenishmentByPurchase } from '../src/lib/finance/delivery-balance'
-import { createSupplyReader, issuedCaseSupply, issuedPurchaseSupply, readCaseSupply, readPurchaseSupply,
+import { bindStockUsageCatalog, createSupplyReader, issuedCaseSupply, issuedPurchaseSupply, readCaseSupply, readPurchaseSupply,
   type PurchaseSupplyRecords, type SupplyIssuer, type SupplyRecords } from '../src/lib/finance/supply-records'
-import { carton, paperCup } from './fixtures/standard-cup'
+import { carton, paperCup, priceBook } from './fixtures/standard-cup'
 
 const uuid=(n:number)=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0')
 const ref={clientId:uuid(1),dealId:uuid(2),agreementId:'signed',seq:1}
@@ -315,6 +315,57 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
       safetyUnits:4,warningDays:7,coverDays:2,minimumUnits:4,multiple:4}}),
     async usage(purchase){usageReads++;return {purchase,invalidated,record:entries()}},
   }
+  await t.test('本人の在庫商品を採用版で再読。許諾・申告・売価を渡さず、同一在庫の版違いは保留',async()=>{
+    const purchase={...ref,salesId:actor,orderId:uuid(4),agreementRevision:'rev',variantId:'cup',specRevision:'spec',
+      itemId:selected.id,updatedAt:selected.updatedAt,unit:'個',asOf:today,from:received}
+    const first=await sources.catalog(purchase)
+    assert.ok(first)
+    const retained=new AbortController(),live=new AbortController()
+    const original={...first,invalidated:retained.signal}
+    const {adopted,master}=original.record
+    let current:typeof first|null={purchase,invalidated:live.signal,record:{adopted,master,
+      offer:{...master,price:{...priceBook,clientId:buyer.clientId,specRevision:product.specRevision}}}}
+    let reads=0
+    const resolve=bindStockUsageCatalog(buyer,purchase,original,{async catalog(){
+      reads++
+      return current
+    }})
+    const {itemId}=purchase
+    assert.equal(await resolve({...buyer,actorId:'another'},itemId),null)
+    assert.equal(await resolve({...buyer,clientId:'other'},itemId),null)
+    assert.equal(await resolve(buyer,uuid(99)),null)
+    const otherUnit={...purchase,unit:'kg'}
+    assert.equal(await bindStockUsageCatalog(buyer,otherUnit,{...original,purchase:otherUnit},
+      {catalog:async()=>({...original,purchase:otherUnit})})(buyer,itemId),null)
+    assert.equal(reads,0)
+    const found=await resolve(buyer,itemId)
+    assert.ok(found)
+    assert.deepEqual(found,{scope:buyer,itemId,offer:{product,packing,price:null},invalidated:found.invalidated})
+    const issued=current
+    for(const next of [
+      {product:{...product,material:'別の紙'},packing},
+      {product,packing:{...packing,unitsPerCarton:packing.unitsPerCarton+1}},
+      {product,packing:{...packing,packingRevision:'other'}},
+    ]){
+      current={...issued,record:{master:next,offer:{...next,price:null},
+        adopted:{...adopted,packingRevision:next.packing.packingRevision}}}
+      assert.equal(await resolve(buyer,itemId),null)
+    }
+    current={...issued,purchase:{...purchase,orderId:uuid(77)}}
+    assert.equal(await resolve(buyer,itemId),null)
+    current=null
+    assert.equal(await resolve(buyer,itemId),null)
+    current=issued
+    live.abort()
+    assert.equal(found.invalidated.aborted,true)
+    assert.equal(await resolve(buyer,itemId),null)
+    current={...issued,invalidated:new AbortController().signal}
+    const reread=await resolve(buyer,itemId)
+    assert.ok(reread)
+    retained.abort()
+    assert.equal(reread.invalidated.aborted,true)
+    assert.equal(await resolve(buyer,itemId),null)
+  })
   await t.test('O10/O11 発注から品目を逆引きし、直送・入庫・実棚・消費を分けて照会',async()=>{
     const purchase={...ref,salesId:actor,orderId:uuid(4),agreementRevision:'rev',variantId:'cup',specRevision:'spec',
       itemId:selected.id,updatedAt:selected.updatedAt,unit:'個',asOf:today,from:received}

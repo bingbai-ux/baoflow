@@ -34,6 +34,46 @@ export interface SupplyRecords {
   planning:Read<Omit<Plan,'history'|'arrivals'>>
 }
 
+type CatalogRead=Awaited<ReturnType<SupplyRecords['catalog']>>
+
+// The server retains the buyer, purchase and adoption shown for this shelf.
+// Commerce reauthenticates the buyer and checks their stock unit. No staff
+// grant or usage declaration is needed to identify the buyer's own item.
+export function bindStockUsageCatalog(scope:Report['buyer'],purchase:Purchase,selected:CatalogRead,
+  records:Pick<SupplyRecords,'catalog'>|null){
+  const actorId=scope?.actorId,clientId=scope?.clientId,catalog=records?.catalog
+  const prior=selected?.invalidated,stamp=stableSnapshot(purchase)
+  const edition=stableSnapshot([selected?.record?.adopted,selected?.record?.master])
+  function matches(row:NonNullable<CatalogRead>){
+    const {master,adopted,offer}=row.record
+    return stableSnapshot(row.purchase)===stamp && stableSnapshot([adopted,master])===edition &&
+      adopted.clientId===clientId && adopted.itemId===purchase.itemId && adopted.unit===purchase.unit &&
+      adopted.specRevision===purchase.specRevision && [adopted.locationId,adopted.productReference,
+        adopted.packingReference,master.product.catalogId].every(id) &&
+      matchesPurchaseMaster(purchase,adopted,master) && matchesStockMaster(master,offer)
+  }
+  return async (owner:Report['buyer'],itemId:string)=>{
+    if(typeof window!=='undefined'||!records||typeof catalog!=='function'||!selected||
+      !(prior instanceof AbortSignal)||!purchase||purchase.clientId!==clientId||purchase.itemId!==itemId||
+      ![actorId,clientId,itemId,purchase.salesId,purchase.dealId,purchase.agreementId,purchase.agreementRevision,
+        purchase.orderId,purchase.variantId,purchase.updatedAt].every(id)||!amount(purchase.seq,1)||
+      !isoDay(purchase.from)||!isoDay(purchase.asOf))return null
+    const current=()=>scope?.role==='client' && scope.actorId===actorId && scope.clientId===clientId &&
+      owner?.role==='client' && owner.actorId===actorId && owner.clientId===clientId &&
+      records.catalog===catalog && selected.invalidated===prior && !prior.aborted &&
+      stableSnapshot(purchase)===stamp && matches(selected)
+    try{
+      if(!current())return null
+      const row=await catalog.call(records,structuredClone(purchase))
+      if(!row||!(row.invalidated instanceof AbortSignal)||row.invalidated.aborted||!current()||!matches(row))return null
+      const {product,packing}=row.record.master
+      const offer=structuredClone({product,packing,price:null})
+      const invalidated=AbortSignal.any([prior,row.invalidated])
+      return invalidated.aborted?null:{scope:{role:'client' as const,actorId,clientId},itemId,offer,invalidated}
+    }catch{return null}
+  }
+}
+
 const reason='発注・在庫の版・利用許可と補充の記録元を確認してください'
 export function createSupplyReader(from:string,records:SupplyRecords):PurchaseReplenishmentReader{
   const configured=records.declaration
