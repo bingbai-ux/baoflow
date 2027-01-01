@@ -159,14 +159,12 @@ export async function readCustomerCupStudio(db:SupabaseClient,selection:ProductK
     const grant=grants?.[0]
     if(!Array.isArray(grants)||grants.length!==1||!grant||!same(scope,grant.buyer)||
        !sameProduct(grant,key)||grant.purpose!=='quote-preview'||!currentCatalog(grant)||
-       grant.decision?.action!=='adopt'||!id(grant.decision.originalId))return unavailable
-    const originalId=grant.decision.originalId
-    const current=await load(source,originalId,inspect)
-    if(!current||current.checked.state!=='checked'||!same(grant.decision,current.entry.decision)||
-       current.content!==grant.decision.content)return unavailable
-    const original=current.entry.original
+       grant.decision?.actorId===scope.actorId)return unavailable
+    const adopted=await adoptedEdition(source,grant)
+    if(!adopted)return unavailable
+    const {entry}=adopted,{original}=entry
     const props=studioProps(scope,original,grant)
-    if(!props||!await unchangedCup(current.entry,source)||
+    if(!props||!await unchangedCup(entry,source)||
        !same(grants,await source.forBuyer({...scope},{...key}))||!same(scope,await customer(db))||
        !same(key,selection)||!currentCatalog(original)||!currentCatalog(grant))return unavailable
     return {state:'quote',props,...restricted} as const
@@ -326,18 +324,29 @@ async function load<T extends CatalogBasis,C>(store:CatalogDecisions<T>, origina
   return {entry,content,checked,reviewKey:fingerprint([content,entry.decision])}
 }
 
+function adoptionPin(pin:PrintAdoption){
+  return typeof window==='undefined'&&!!pin?.shapeRevision?.trim()&&pin.decision?.action==='adopt'&&
+    pin.decision.reason===null&&id(pin.decision.originalId)
+}
+
+// Preview, proof and initial purchase must resolve the same clean adoption.
+// A buyer's display grant does not override a return or replace the original.
+async function adoptedEdition(store:Pick<PrintCatalog,'read'>,pin:PrintAdoption){
+  if(!adoptionPin(pin))return null
+  const current=await load(store,pin.decision.originalId,inspect)
+  if(!current||current.checked.state!=='checked'||!same(current.entry.decision,pin.decision)||
+     current.content!==pin.decision.content)return null
+  const {entry}=current,{studio}=entry.original
+  return studio&&studio.shapeRevision===pin.shapeRevision?{entry,studio}:null
+}
+
 // Common supplier original for an initial proof and an existing order.
 // This checks the administrator's adoption only, never a customer grant.
 export async function readAdoptedCup(store:Pick<PrintCatalog,'read'>,pin:PrintAdoption){
-  if(typeof window!=='undefined'||!pin?.shapeRevision?.trim()||pin.decision?.action!=='adopt'||
-     pin.decision.reason!==null||!id(pin.decision.originalId))return null
-  const originalId=pin.decision.originalId
-  const current=await load(store,originalId,inspect)
-  if(!current||current.checked.state!=='checked'||!same(current.entry.decision,pin.decision)||
-     current.content!==pin.decision.content)return null
+  const current=await adoptedEdition(store,pin)
+  if(!current)return null
   const o=current.entry.original
-  if(!o.studio||o.studio.shapeRevision!==pin.shapeRevision)return null
-  const {detail}=o.studio
+  const {detail}=current.studio
   const master:CupRevision={product:o.product,detail,diagram:o.drawing,minimumUnits:o.minimumUnits,
     carton:{...o.carton,materialRevision:detail.material.revision}}
   return {master,current:()=>currentCatalog(o),validFrom:productTimestamp(o.validFrom),expiresAt:o.expiresAt,async recheck(){
@@ -360,8 +369,7 @@ function selectedFactoryReview(link:Link){
 // requires the independently retained reply on this very same quote link.
 export async function readPrintAdoption(store:PrintCatalog,key:CupLineKey,pin:PrintAdoption,reply?:CupReplyPin,
   factoryReviewId?:string){
-  if(typeof window!=='undefined'||!pin?.shapeRevision?.trim()||pin.decision?.action!=='adopt'||
-     pin.decision.reason!==null||!id(pin.decision.originalId))return null
+  if(!adoptionPin(pin))return null
   const links=structuredClone(await store.forQuote({...key}))
   const link=links?.[0]
   if(!Array.isArray(links)||links.length!==1||!link||!same(link.key,key)||
