@@ -4,7 +4,8 @@ import { PGlite } from '@electric-sql/pglite'
 import type { StaffScope } from '../src/lib/contracts/work'
 import { databaseTime } from '../src/lib/growth/clock'
 import { AssignedClaimUnconfirmed,bindCreativeDispatch,type CreativeDispatch } from '../src/lib/growth/creative-assigned'
-import { connectCreativeService,type AssignedCreative } from '../src/lib/growth/creative-owner'
+import { connectIssuedCreativeService,type CreativeIssuer } from '../src/lib/growth/creative-issuer'
+import type { AssignedCreative } from '../src/lib/growth/creative-owner'
 import type { RecoveryRoster } from '../src/lib/growth/creative-recovery'
 import type { CreativeSession } from '../src/lib/growth/creative-transaction'
 import { AgentExercise } from '../src/lib/growth/engine'
@@ -19,6 +20,7 @@ const original={dealId,campaignRevision:1,rootId:requestId,ownerId:sales.actorId
 
 test('専用取得で任命元や原受付が欠けると通常処理に戻らない',async()=>{
   assert.throws(()=>bindCreativeDispatch(dealId,()=>null),/専用担当/)
+  assert.throws(()=>connectIssuedCreativeService({} as CreativeSession,dealId,()=>null),/発行元/)
   const invalidated=new AbortController().signal
   const reject=async()=>assert.fail('未照合の取得')
   const source:CreativeDispatch={original:async()=>({...original,invalidated}),pin:reject,claimAssignedDraft:reject}
@@ -68,7 +70,7 @@ export async function verifyAssignedDraft(candidate:string,draft:string,
       pin:async()=>({id:id(820),revision:1,validUntil:null,action:'lookup',ticket:lookup,withdrawn:false,revoked:invalidated}),
       stopped:async()=>true,
     }
-    type Mode='normal'|'old'|'withdraw'|'unknown'|'wrong'
+    type Mode='normal'|'old'|'withdraw'|'unknown'|'wrong'|'replace'
     let quota:Awaited<ReturnType<typeof prepareCreativeQuota>>|undefined
     let discarded=0,claims=0
     function open(actor:StaffScope=sales,mode:Mode='normal'){
@@ -109,14 +111,17 @@ export async function verifyAssignedDraft(candidate:string,draft:string,
             invalidated:worker.signal,confirmed:()=>mode==='unknown'?null:committed}
         },
       }
-      const service:Parameters<typeof connectCreativeService>[1]={
-        writer:login(sales),dispatch,planning:{plan:async()=>plan,permit:async()=>permit},
+      const planning={plan:async()=>plan,permit:async()=>permit}
+      const service:CreativeIssuer['service']={
+        writer:login(sales),dispatch,planning,
         async current(tx){
+          // The same permit value returned by a different owner is insufficient.
+          if(mode==='replace')planning.permit=async()=>permit
           connection??=tx
           assert.equal(tx,connection)
           return {campaign,event:ticket,assignment,record:{...record,ref:lead},product:left.live.product,invalidated,policy:pilot}
         },
-        quota:quota?.read,
+        quota:quota?.read??(async()=>null),
         async retain(tx,keys){
           assert.equal(tx,connection)
           if(keys.some(k=>k.kind==='quota')){
@@ -126,7 +131,8 @@ export async function verifyAssignedDraft(candidate:string,draft:string,
           return {records:keys,transaction:tx,invalidated,confirmed:()=>committed}
         },
       }
-      return connectCreativeService(session,service,dealId,login(actor),roster)
+      const issued:CreativeIssuer={dealId,service,roster,invalidated}
+      return connectIssuedCreativeService(session,dealId,()=>issued,login(actor))
     }
     assert.equal(await open().register(),'registered')
     const brief=await open(director).desk.open(dealId)
@@ -142,6 +148,7 @@ export async function verifyAssignedDraft(candidate:string,draft:string,
     await restart(queued)
     const first=new AgentExercise(pilot)
     await assert.rejects(open(sales,'old').produce(first,quota.planner),/cutover unverified/)
+    await assert.rejects(open(sales,'replace').produce(first,quota.planner),/発行元/)
     assert.equal(claims,0)
     await assert.rejects(open(sales,'withdraw').produce(first,quota.planner))
     assert.equal(claims,1)
