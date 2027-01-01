@@ -12,6 +12,7 @@ import { withinRights } from './editorial'
 import { draftJob, draftReceipt, pinDraft, requireActive, type DraftAssignment } from './job-store'
 import { canonicalId } from './lead'
 import { requireReview } from './review'
+import { checkSalesQuota } from './sales-quota'
 import type { SalesRuntime } from './workflow'
 
 type Scope=Readonly<{assignment:DraftAssignment;requestId:string;receivedAt:number}>
@@ -116,7 +117,8 @@ export function bindSalesFollow(runtime:SalesRuntime|null,authority:FollowAuthor
         requireActive(gate,locked)
         const pin=await pinDraft(tx,storage.registry,a)
         const work=await draftReceipt(tx,a)
-        const {receipt:r,stopped,policy}=await storage.lock(tx,a)
+        const snapshot=await storage.lock(tx,a)
+        const {receipt:r,stopped,policy}=snapshot
         check(work?.lease.status==='done'&&work.started!==null&&r?.state==='received'&&
           r.withdrawn===false&&stopped===false&&same(policy,runtime.policy)&&policy.disabled===false&&
           r.requestId===a.requestId&&r.jobId===work.id&&r.attempt===1&&work.lease.attempts===1&&
@@ -127,6 +129,7 @@ export function bindSalesFollow(runtime:SalesRuntime|null,authority:FollowAuthor
         requireReview(r.assessment)
         await readCrmFields(tx,actor,target)
         const read=await databaseTime(tx)
+        const {terms}=checkSalesQuota(a,snapshot,read)
         check(withinRights(result.rightsUntil,read)&&receiptInOrder({attempt:1,draft:r.draft,
           assessment:r.assessment,previous:null,prior:null,times:{started:work.started,finished:work.finished,
             recorded:r.recorded,handed:r.handed,read}}))
@@ -138,7 +141,8 @@ export function bindSalesFollow(runtime:SalesRuntime|null,authority:FollowAuthor
         check(rows.length===1&&rows[0].result.lead_id===target.lead.leadId&&
           rows[0].result.version===target.lead.version+1&&rows[0].result.deal_id===null)
         const observed=await history(tx,a,follow)
-        check(withinRights(result.rightsUntil,await databaseTime(tx)))
+        const at=await databaseTime(tx)
+        check(at>=read&&at<terms.validUntil&&withinRights(result.rightsUntil,at))
         requireActive(gate,locked,pin)
         return observed
       })

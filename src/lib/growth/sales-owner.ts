@@ -3,23 +3,31 @@
 import { stableRecord } from './archive'
 import { CrmReadError } from './crm'
 import type { Transaction } from './crm-save'
-import { draftJob, requireActive, type DraftAssignment, type DraftRegistry } from './job-store'
+import { draftJob, draftReceipt, requireActive, type DraftAssignment, type DraftRegistry } from './job-store'
 import { canonicalId } from './lead'
+import { createSalesCase, type SalesCaseFactory } from './sales-case'
+import { createSalesStorage, type SalesStorageSource } from './sales-storage'
 import type { FollowAuthority } from './sales-follow'
 import { createSalesRuntime, type SalesHost } from './sales-runtime'
 
 type Delivery=Parameters<FollowAuthority['inspect']>[0]
-type Concession=Readonly<{scope:Delivery;state:'unsent'|'unknown';evidenceId:string;invalidated:AbortSignal}>
+type Records=NonNullable<Awaited<ReturnType<SalesStorageSource>>>
+type Ticket=Readonly<{jobId:string;ownerId:string;requestId:string;attempt:number}>
+type Recovery=NonNullable<Awaited<ReturnType<NonNullable<DraftRegistry['recovery']>>>>
+type Concession=Readonly<{jobId:string;scope:Delivery;state:'unsent'|'unknown';evidenceId:string;invalidated:AbortSignal}>
 type Connection=NonNullable<Awaited<ReturnType<SalesHost['ownerDb']>>>
 export type AssignedSales=Pick<SalesHost,'evidence'|'planner'|'brandLibrary'|'policy'> & {
   ownerId:string;dealId:string;db:Connection
   // Re-read all mutable inputs on this transaction. The revocation channel
   // covers changes while preparing a draft outside the transaction.
   current:(assignment:DraftAssignment)=>AbortSignal
-  storage:Omit<SalesHost['storage'],'registry'>
-  recovery?:DraftRegistry['recovery']
-  // Provider/CRM record of non-delivery. Absence is never proof of non-delivery.
-  delivery:(tx:Transaction,scope:Delivery)=>Promise<Concession|null>
+  // Independent, transaction-local records. Pin the current facts through
+  // commit. No remote I/O, supplied balances, receipt selection or retries.
+  budget:(tx:Transaction,a:DraftAssignment)=>Promise<Omit<Records,'expense'>|null>
+  expense:(tx:Transaction,ticket:Ticket)=>Promise<Records['expense']>
+  recovery?:(tx:Transaction,ticket:Ticket)=>Promise<Omit<Recovery,'lease'>|null>
+  // No adapter means lookup only. No evidence means outcome unknown.
+  delivery:((tx:Transaction,scope:Delivery,jobId:string)=>Promise<Concession|null>)|null
 }
 const same=(a:unknown,b:unknown)=>stableRecord(a)===stableRecord(b)
 function check(value:unknown):asserts value{
@@ -107,12 +115,48 @@ export function connectAssignedSales(source:AssignedSales){
       check(row&&same(row.assignment,a))
       return row.revoked
     },
-    recovery:source.recovery,
+    recovery:source.recovery?async(tx,jobId)=>{
+      const grant=await find(tx,true)
+      check(grant)
+      const {assignment:a,revoked}=grant
+      const work=await draftReceipt(tx,a)
+      check(work?.id===jobId&&work.lease.attempts===1)
+      const duty=await source.recovery!(tx,{jobId,ownerId,requestId:a.requestId,attempt:work.lease.attempts})
+      requireActive(revoked)
+      if(!duty)return null
+      check(duty.jobId===jobId&&canonicalId(duty.operatorId))
+      requireActive(duty.revoked)
+      return {...duty,lease:work.lease,revoked:AbortSignal.any([revoked,duty.revoked])}
+    }:undefined,
   }
+  // Called under the existing owner budget lock. Resolve the exact ticket
+  // before requesting any independent cost. No receipt or amount from UI.
+  const storage=createSalesStorage(async(tx,a)=>{
+    const signal=match(a)
+    const {rows}=await tx.query<{id:string;attempts:number;reserved:boolean}>(`
+      select j.id::text as id,j.attempts,j.sales_archive is not null as reserved
+        from bao_jobs.work j join bao_spec.commands k on k.id=j.request_id
+       where j.kind='draft' and j.owner_id=auth.uid() and j.owner_id=$1 and j.request_id=$2
+         and j.source_id=$3 and j.revision=$4 and k.action='sales.assignment'
+         and k.deal_id=$5 and k.payload=$6::jsonb and k.result->>'registeredAt' is not null
+         and k.result->>'revokedAt' is null and k.actor=$7`,
+    [ownerId,a.requestId,a.target.lead.leadId,a.target.lead.version,dealId,a,a.reviewerId])
+    const ticket=rows[0]
+    check(rows.length===1&&/^[1-9]\d*$/.test(ticket.id)&&typeof ticket.reserved==='boolean'&&
+      (!ticket.reserved||ticket.attempts===1)&&typeof source.expense==='function')
+    const budget=await source.budget(tx,structuredClone(a))
+    check(budget&&same(budget.policy,source.policy)&&budget.terms?.ownerId===ownerId&&
+      typeof budget.stopped==='boolean')
+    requireActive(signal)
+    const expense=ticket.reserved?await source.expense(tx,{jobId:ticket.id,ownerId,
+      requestId:a.requestId,attempt:ticket.attempts}):null
+    requireActive(signal)
+    return {...budget,expense}
+  })
   const runtime=createSalesRuntime({
     jobs:'targeted',policy:source.policy,planner:source.planner,brandLibrary:source.brandLibrary,
     evidence:a=>source.evidence(a),ownerDb:async id=>id===ownerId?db:null,
-    storage:{lock:source.storage.lock,write:source.storage.write,registry},
+    storage:{...storage,registry},
     async assignment(key,tx){
       const grant=tx?await find(tx,false,true):await db.transaction(t=>find(t,false))
       if(!grant)return null
@@ -123,8 +167,8 @@ export function connectAssignedSales(source:AssignedSales){
     const a=scope.assignment
     const changed=await pinScope(tx,a)
     const bound=await registry.pin(tx,a)
-    const {rows}=await tx.query<{unused:boolean}>(`
-      select k.result->>'followId' is null as unused
+    const {rows}=await tx.query<{jobId:string;unused:boolean}>(`
+      select j.id::text as "jobId",k.result->>'followId' is null as unused
         from bao_spec.commands k join bao_jobs.work j on j.request_id=k.id and j.kind='draft'
        where k.id=$1 and k.action='sales.assignment' and k.payload=$2::jsonb and k.deal_id=$3
          and j.owner_id=auth.uid() and j.owner_id=$4 and j.status='done' and j.result_id=k.id
@@ -133,10 +177,12 @@ export function connectAssignedSales(source:AssignedSales){
          and j.sales_archive#>>'{assessment,decision}'='recommend' for update of j nowait`,
     [a.requestId,a,dealId,ownerId,a.target.lead.leadId,a.target.lead.version,scope.receivedAt])
     check(rows.length===1)
-    if(!rows[0].unused)return null
-    const proof=await delivery(tx,structuredClone(scope))
-    check(proof&&same(proof.scope,scope)&&canonicalId(scope.requestId))
-    if(proof.state==='unknown')return null
+    if(!rows[0].unused||!delivery)return null
+    const {jobId}=rows[0]
+    check(canonicalId(scope.requestId))
+    const proof=await delivery(tx,structuredClone(scope),jobId)
+    if(!proof||proof.state==='unknown')return null
+    check(proof.jobId===jobId&&same(proof.scope,scope))
     check(proof.state==='unsent'&&typeof proof.evidenceId==='string'&&proof.evidenceId.trim())
     requireActive(changed,bound,proof.invalidated)
     return {proof,gate:AbortSignal.any([changed,bound,proof.invalidated])}
@@ -164,5 +210,18 @@ export function connectAssignedSales(source:AssignedSales){
       return result.gate
     },
   }
-  return {runtime,follow}
+  return {runtime,follow:delivery?follow:null}
+}
+
+// Page commands contain only the selected deal and the user's next action.
+// The authenticated owner and private adapters are resolved again per call.
+export function createAssignedSalesCase(
+  resolve:(...args:Parameters<SalesCaseFactory>)=>Promise<Omit<AssignedSales,'ownerId'|'dealId'>|null>,
+  identify?:Parameters<typeof createSalesCase>[1],
+){
+  return createSalesCase(async(staff,dealId)=>{
+    const ownerId=staff.actor
+    const source=await resolve(staff,dealId)
+    return source&&connectAssignedSales({...source,ownerId,dealId})
+  },identify)
 }

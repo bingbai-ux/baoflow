@@ -857,40 +857,34 @@ async function installAssigned(left){
   }
 }
 
-function assignedRuntime(left,assignment,evidence,signal,recovery){
-  const {connectAssignedSales}=require('../src/lib/growth/sales-owner.ts')
-  const {createSalesStorage}=require('../src/lib/growth/sales-storage.ts')
-  const {ownerId,requestId,target:{dealId}}=assignment
-  return connectAssignedSales({ownerId,dealId,db:left,policy:pilot,planner:model,
+// Only the independent policy, expense and provider records are synthetic.
+// The server resolves the registered assignment, reservation and lease.
+function assignedSource(db,assignment,evidence,signal,recovery){
+  const {ownerId,requestId}=assignment
+  return {db,policy:pilot,planner:model,
     current:a=>{assert.deepEqual(a,assignment);return signal},evidence,recovery,
-    // Independent synthetic cost and delivery records. No model or provider.
-    storage:createSalesStorage(async(tx,a)=>{
+    async budget(tx,a){
       assert.deepEqual(a,assignment)
-      const {rows}=await tx.query(`select id::text as id,sales_archive is not null as reserved
-        from bao_jobs.work where request_id=$1 and owner_id=auth.uid() and kind='draft'`,[requestId])
-      assert.equal(rows.length,1)
-      const ticket=rows[0]
       return {policy:pilot,stopped:false,terms:{ownerId,assignment:'sales',revision:1,
-        policyVersion:pilot.version,validFrom:0,validUntil:Date.UTC(2099,0,1),maxJpy:100,perCallJpy:100},
-        expense:ticket.reserved?{evidenceId:'synthetic-'+requestId,revision:1,confirmed:true,
-          jobId:ticket.id,requestId,ownerId,attempt:1,model:pilot.model,units:2,amountJpy:63}:null}
-    }),
-    async delivery(tx,scope){
-      assert.deepEqual(scope.assignment,assignment)
-      const {rows}=await tx.query('select auth.uid() as id')
-      assert.equal(rows[0].id,ownerId)
-      return {scope,invalidated:signal,evidenceId:'synthetic-unsent-'+requestId,state:'unsent'}
+        policyVersion:pilot.version,validFrom:0,validUntil:Date.UTC(2099,0,1),maxJpy:100,perCallJpy:100}}
     },
-  })
+    async expense(tx,ticket){
+      assert.deepEqual(ticket,{jobId:ticket.jobId,requestId,ownerId,attempt:1})
+      return {...ticket,evidenceId:'synthetic-'+requestId,revision:1,confirmed:true,
+        model:pilot.model,units:2,amountJpy:63}
+    },
+    async delivery(tx,scope,jobId){
+      assert.deepEqual(scope.assignment,assignment)
+      return {jobId,scope,invalidated:signal,evidenceId:'synthetic-unsent-'+requestId,state:'unsent'}
+    },
+  }
 }
 
 // One consultation and two authenticated backends. The recovery duty is
 // synthetic and limited to referring the first attempt, never executing it.
 async function caseRecovery(left,right,writer,sample,signIn,signInReviewer){
-  const {acceptSalesAssignment}=require('../src/lib/growth/sales-owner.ts')
-  const {draftLeaseFields}=require('../src/lib/growth/job-store.ts')
+  const {acceptSalesAssignment,connectAssignedSales,createAssignedSalesCase}=require('../src/lib/growth/sales-owner.ts')
   const {createSalesWorkflow}=require('../src/lib/growth/workflow.ts')
-  const {createSalesCase}=require('../src/lib/growth/sales-case.ts')
   const {target,evidence,event}=sample
   const {lead,dealId}=target
   const operator=await signIn(),admin=await signInReviewer()
@@ -904,7 +898,11 @@ async function caseRecovery(left,right,writer,sample,signIn,signInReviewer){
     if(compete)await compete()
   })
   let materialReads=0
-  const runtime=(db,a,recovery)=>assignedRuntime(db,a,async()=>{materialReads++;return null},active.signal,recovery).runtime
+  const source=(db,a,recovery)=>({
+    ...assignedSource(db,a,async()=>{materialReads++;return null},active.signal,recovery),
+    delivery:null,async expense(){assert.fail('Interrupted before reservation')},
+  })
+  const runtime=(db,a,recovery)=>connectAssignedSales({...source(db,a,recovery),ownerId,dealId}).runtime
   const work=(db,a)=>createSalesWorkflow(runtime(db,a),operator.identify)
   step='recovery / stop wins before admission, regrant cannot revive old assignment'
   await accept(initial)
@@ -996,16 +994,12 @@ async function caseRecovery(left,right,writer,sample,signIn,signInReviewer){
 
   step='recovery / lookup only, followed by explicit referral on the same ticket'
   const duty=new AbortController()
-  const recovery=async(tx,jobId)=>{
-    assert.equal(jobId,String(queued.id))
-    const {rows}=await tx.query(`select ${draftLeaseFields} from bao_jobs.work
-      where id=$1 and request_id=$2 and owner_id=auth.uid() and kind='draft' and attempts=1`,[jobId,a.requestId])
-    assert.equal(rows.length,1)
-    const {id,...lease}=rows[0]
-    return {jobId:id,operatorId:reviewerId,lease,revoked:duty.signal,canRefer:true}
+  const recovery=async(tx,ticket)=>{
+    assert.deepEqual(ticket,{jobId:String(queued.id),ownerId,requestId:a.requestId,attempt:1})
+    return {jobId:ticket.jobId,operatorId:reviewerId,revoked:duty.signal,canRefer:true}
   }
   const assigned=db=>runtime(db,a,recovery)
-  const lookup=(db,login)=>createSalesCase(async()=>({runtime:assigned(db),follow:null}),login.identify)(
+  const lookup=(db,login)=>createAssignedSalesCase(async()=>source(db,a,recovery),login.identify)(
     {dealId,action:'lookup'})
   const routed={state:'unknown',action:'lookup',next:'recovery'}
   assert.deepEqual(await lookup(left,operator),routed)
@@ -1052,7 +1046,9 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   const revoked=new AbortController()
   const record=currentRecord()
   for(const k of ['ownerId','reviewerId','ref','evidence','evidenceVersion'])delete record[k]
-  const assigned=()=>assignedRuntime(left,assignment,readEvidence,revoked.signal)
+  const {connectAssignedSales,createAssignedSalesCase}=require('../src/lib/growth/sales-owner.ts')
+  const source=()=>assignedSource(left,assignment,readEvidence,revoked.signal)
+  const assigned=()=>connectAssignedSales({...source(),ownerId:assignment.ownerId,dealId})
   const runtimeForRequest=()=>assignedOnly?assigned().runtime:createSalesRuntime({
     ownerDb:async actor=>actor===assignment.ownerId?left:null,storage,policy:pilot,planner:model,
     async assignment(key){
@@ -1091,10 +1087,15 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   }
   // Each command gets a new server runtime and rechecks the login. Only
   // the private storage, CRM and shared ticket survive between requests.
-  const submit=(session,command,authority=permit)=>createSalesCase(async(staff,selected)=>{
-    if(staff.actor!==assignment.ownerId||selected!==dealId)return null
-    return {runtime:runtimeForRequest(),follow:authority}
-  },session.identify)({dealId,...command})
+  const submit=(session,command,authority=permit)=>{
+    const run=assignedOnly
+      ?createAssignedSalesCase(async()=>authority?source():{...source(),delivery:null},session.identify)
+      :createSalesCase(async(staff,selected)=>{
+        if(staff.actor!==assignment.ownerId||selected!==dealId)return null
+        return {runtime:runtimeForRequest(),follow:authority}
+      },session.identify)
+    return run({dealId,...command})
+  }
   const open={action:'open'},lookup={action:'lookup'}
   const denied={state:'hold',action:null},receipt={state:'saved',action:'lookup'}
   const runtime=runtimeForRequest()
@@ -1238,14 +1239,14 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   assert.deepEqual(response,receipt)
   if(assignedOnly){
     step='case / durable handoff, real work receipt and one synthetic charge'
-    const record=await left.query(`select k.result->>'followId' as id,
+    const record=await left.query(`select k.result->>'followId' as id,k.result->>'deliveryEvidence' as proof,
       (j.sales_archive#>>'{charge,expense,amountJpy}')::integer as amount,
       j.sales_archive#>>'{assessment,reviewerId}' as reviewer
       from bao_spec.commands k join bao_jobs.work j on j.request_id=k.id
       where k.action='sales.assignment' and j.kind='draft' and j.owner_id=auth.uid() and k.id=$1`,[assignment.requestId])
     assert.equal(record.rows.length,1)
     used=record.rows[0].id
-    assert.deepEqual(record.rows,[{id:used,amount:63,reviewer:assignment.reviewerId}])
+    assert.deepEqual(record.rows,[{id:used,proof:'synthetic-unsent-'+assignment.requestId,amount:63,reviewer:assignment.reviewerId}])
   }
   assert.ok(used)
   if(assignedOnly){
