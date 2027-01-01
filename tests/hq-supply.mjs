@@ -122,14 +122,16 @@ export async function trialUsage(scope,master,fromMs,untilMs,live=false){
     writes++
     if(loseReply){loseReply=false;throw Error('Synthetic lost declaration acknowledgement')}
   }}
-  return {issuer,grant,consent,get state(){return state},get writes(){return writes},get consulted(){return consulted}}
+  const {bindUsagePublication}=await import('../src/lib/commerce/usage-owner.ts')
+  const access=bindUsagePublication(issuer)
+  check(access&&bindUsagePublication(null)===null,'one enabled publication for the two server operations')
+  return {...access,grant,consent,get state(){return state},get writes(){return writes},get consulted(){return consulted}}
 }
 
 // Independent sample publications for the same reviewed catalog edition.
 // No plan, quantity or intent is inferred from the optional estimate.
 export async function trialComparison(scope,master,issued,open,reenter){
   const {readActualUsage}=await import('../src/lib/finance/actual-usage.ts')
-  const {readIssuedUsage}=await import('../src/lib/commerce/usage-owner.ts')
   const {clientId,actorId}=scope,{sku,specRevision,unit}=master.product,{packingRevision}=master.packing
   const item={clientId,sku,specRevision,packingRevision,unit}
   const trial=await trialUsage(scope,master,issued-1,issued+3600000)
@@ -150,7 +152,7 @@ export async function trialComparison(scope,master,issued,open,reenter){
         lines:[{evidenceId:'trial-sale-'+i,kind:'sale',quantity:i?3:1,on:i?period.through:period.from}]}))})
     },
   }
-  const demand={actual:(buyer,offer)=>readActualUsage(buyer,offer,source),declarations:trial.issuer}
+  const demand={actual:(buyer,offer)=>readActualUsage(buyer,offer,source),declarations:trial.declarations}
   const checkout=open(demand)
   const details=await checkout.inspect()
   check(details.state==='approved'&&same(details.items[0].quantities,[100]),'one approved tier')
@@ -178,7 +180,7 @@ export async function trialComparison(scope,master,issued,open,reenter){
   const empty=await checkout.statement(0,{kind:'read'})
   check(empty.state==='read'&&empty.usage===null&&!trial.writes,'separate replenishment grant')
   const confirmation=await checkout.statement(0,{kind:'share',version:empty.version,usage:original,agreed:true})
-  const publication=()=>readIssuedUsage(scope,master,trial.issuer)
+  const publication=()=>trial.declaration(scope,master)
   const issuedUsage=await publication()
   check(confirmation.state==='read'&&same(confirmation.usage,original)&&trial.writes===1&&
     issuedUsage?.statement?.quantity===30000000&&issuedUsage.statement.scale===1000000&&
@@ -220,8 +222,8 @@ export async function trialComparison(scope,master,issued,open,reenter){
 // customer's own declaration. Simulated issuers only. The staff reader
 // receives a publication, never the customer's session or UI input.
 async function checkDeclaration({scope,purchase,records,supply,staff,colleague,client,live=false}){
-  const {createBuyerUsageAction,readIssuedUsage}=await import('../src/lib/commerce/usage-owner.ts')
-  const {issuedPurchaseSupply}=await import('../src/lib/finance/supply-records.ts')
+  const {createBuyerUsageAction}=await import('../src/lib/commerce/usage-owner.ts')
+  const {issuedCaseSupply}=await import('../src/lib/finance/supply-records.ts')
   const {clientId,orderId,salesId,dealId,asOf,from,itemId}=purchase
   const {record:{master}}=await records.catalog(purchase)
   const {record:plan}=await records.planning(purchase)
@@ -231,8 +233,8 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
   const {sku,specRevision,unit}=product,{packingRevision}=packing
   const trial=await trialUsage(scope,master,Date.parse(from+'T00:00:00+09:00'),
     Date.parse(asOf+'T00:00:00+09:00')+86400000,live)
-  const {issuer,grant,consent}=trial,{consentId}=consent
-  const published=()=>readIssuedUsage(scope,master,issuer)
+  const {declarations,declaration,grant,consent}=trial,{consentId}=consent
+  const published=()=>declaration(scope,master)
   check(consent.clientId===clientId,'one customer for declaration and stock')
   // Resolve the published item with the customer session on every request.
   // The stock owner still uses the private declaration, never the browser reply.
@@ -242,7 +244,7 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
       const entry=await records.catalog(purchase)
       return entry.invalidated.aborted?null:entry.record.offer
     },
-  },issuer)
+  },declarations)
   function visible(view,usage){
     check(view.state==='read'&&/^[a-f0-9]{64}$/.test(view.version)&&
       same(view,{state:'read',unit,version:view.version,usage}),'buyer response contains only original input, unit and version')
@@ -253,13 +255,16 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
   const selection={salesId,dealId,orderId,from}
   function approval(record){
     const original={buyer:scope,stopped:false,authority:{...authority,record:structuredClone(record)}}
-    return issuedPurchaseSupply(selection,async(name,requested)=>{
+    const bindings=issuedCaseSupply({salesId,dealId,from},async(name,requested)=>{
       check(same(selection,requested)&&name!=='usage','no POS, estimates or client-selected item')
       if(name==='permission')return {rows:[{purchase,records:{permission:original}}],invalidated:grant.signal}
       const field=await records[name](purchase)
       return {rows:[{purchase:field.purchase,records:{[name]:name==='planning'?
         {...field.record,consentId,revision:record.revision}:field.record}}],invalidated:field.invalidated}
-    },(permitted,adopted)=>readIssuedUsage(permitted,adopted,issuer)).records
+    },declaration)
+    const selected=bindings.forOrder(orderId)
+    check(selected,'assigned purchase resolver')
+    return selected
   }
   const read=(approved,db=staff)=>supply(db,dealId,orderId,from,approved)
   const held=answer=>check(same(answer,{state:'held'}),'revoked or stale declaration withheld')
@@ -502,7 +507,9 @@ export async function withStockScreen(orders,inspect){
     const [{purchase:first},{purchase:second}]=rows
     const scope=stockExercise(first.salesId,first.dealId,first.orderId)
     const one=scope.forOrder(first.orderId),two=scope.forOrder(second.orderId)
-    check(first.orderId!==second.orderId&&one&&two&&scope.forOrder(first.dealId)===null&&
+    const unrelated=scope.forOrder(first.dealId)
+    check(first.orderId!==second.orderId&&one&&two&&
+      (!unrelated||await unrelated.permission(first)===null)&&
       await one.permission(second)===null&&await two.permission(first)===null,
       'a different purchase cannot use the selected stock grant')
     await inspect()
