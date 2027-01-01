@@ -27,7 +27,7 @@ async function one<T>(query:PromiseLike<{data:T[]|null;count:number|null;error:u
 
 // A PO has no catalog-decision column. Resolve its original quote first.
 // Never search by SKU or by a similar set of dimensions and quantities.
-async function cupAnswer(db:SupabaseClient, selection:CupLineSelection){
+async function cupAnswer(db:SupabaseClient, selection:CupLineSelection, history=false){
   if(typeof window!=='undefined' || !id(selection?.id) || Object.keys(selection).length!==2 ||
      !id('order' in selection?selection.order:selection.quote))return null
   const {data,error}=await db.auth.getUser()
@@ -48,12 +48,13 @@ async function cupAnswer(db:SupabaseClient, selection:CupLineSelection){
     invitation:factory_response->>invitation_id,line:factory_response->line`,exact).eq('deal_id',deal.id).eq('id',quoteId))
   const line=q.line
   if(!line || typeof line!=='object' || Array.isArray(line))return null
+  const supply=supplyState(line.supply_terms)
   if(q.id!==quoteId || q.deal_id!==deal.id || !id(q.factory_id) || !id(q.variant_id) || !id(q.spec_revision) ||
     !id(q.price_revision) || !id(q.invitation) || !['rfq_response','pricing_revision'].includes(q.source_type) ||
     !['drafting','presented','approved'].includes(q.status) || !validQuantity(q.moq) || !validQuantity(q.quantity) ||
     q.quantity_unit!=='個' || !id(line.product_id) || line.variant_id!==q.variant_id || line.spec_revision!==q.spec_revision ||
     line.quantity!==q.quantity || line.quantity_unit!==q.quantity_unit || line.moq!==q.moq ||
-    supplyState(line.supply_terms)!=='valid' ||
+    (supply!=='valid'&&!(history&&order&&supply==='expired')) ||
     (order && (q.status!=='approved' || order.factory_id!==q.factory_id || order.quantity!==q.quantity)))return null
   const [variant,confirmation]=await Promise.all([
     one(db.from('deal_product_variants').select(
@@ -82,6 +83,17 @@ async function cupAnswer(db:SupabaseClient, selection:CupLineSelection){
 
 export async function selectedCupLine(db:SupabaseClient, selection:CupLineSelection){
   return (await cupAnswer(db,selection))?.selected??null
+}
+
+// The price may have expired since ordering. Only a placed PO can use
+// this historical reference. It exposes neither a price nor a new offer.
+export async function orderedCupReview(db:SupabaseClient,selection:ProductionSelection){
+  if(!('order' in selection))return null
+  const row=await cupAnswer(db,selection,true)
+  if(!row||row.selected.status!=='approved'||row.selected.specification?.template!=='cup'||
+    !positiveAmount(row.unitPrice)||row.answer.unit_price_usd!==row.unitPrice)return null
+  const {actor,key,confirmationId,revision}=row.selected
+  return {actor,key,confirmationId,revision,invitationId:row.invitationId}
 }
 
 // The private price is checked against the original answer, never returned to

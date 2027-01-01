@@ -8,9 +8,11 @@ import { reviewForOrder, type FactoryMarks } from '../process/factory-review'
 import { isQuantityUnit, SPEC_TEMPLATES, type QuantityUnit, type SpecKind } from '../process/package-spec'
 import type { ProductionSelection } from './packing-check'
 import { compareQualityOriginals, type ReadQualityOriginals } from './quality-originals'
+import { orderReview, type CupQualitySource } from './quality-quote'
 import { qualityShipments } from './quality-shipment'
 
 export type { ReadQualityOriginals } from './quality-originals'
+export type { CupQualitySource } from './quality-quote'
 
 const restrictions = { purchase: false, manufacture: false, ship: false } as const
 const held = Object.freeze({ state: 'held', ...restrictions, next: '担当案件と選択中の発注の最新記録を再確認' } as const)
@@ -101,7 +103,7 @@ function inspection(po: Purchase, qc: History, order: StaffOrder) {
 }
 
 async function records(db: SupabaseClient, po: Purchase, owner: Awaited<ReturnType<typeof assigned>>,
-  readOriginals?: ReadQualityOriginals | null) {
+  readOriginals?: ReadQualityOriginals | null, source?: CupQualitySource | null) {
   const [choices, qc, queue, lots, samples] = await Promise.all([
     db.rpc('phase1_factory_choices', {}, exact).select('id,marks').eq('id', po.factory_id),
     db.rpc('factory_qc_context', { p_order_id: po.id }),
@@ -152,6 +154,9 @@ async function records(db: SupabaseClient, po: Purchase, owner: Awaited<ReturnTy
   const latest = rounds.at(-1)
   const rejection = rounds.findLast(row => row.decision === 'rejected')
   const required = food?.approved ? food.inspection_required : po.inspection
+  const scope = { actorId: owner.user, companyId: owner.company,
+    purchase: { dealId: po.deal_id, orderId: po.id, factoryId: po.factory_id, quoteId: po.source_quote_id,
+      agreementRevision: po.agreement, variantId: po.variant, specRevision: po.revision, unit: po.unit, quantity: po.quantity } }
   // The current factory rating applies to new orders only. Physical records
   // are instead tied to the frozen agreement, inspection version and lot.
   async function audit(read: ReadQualityOriginals) {
@@ -171,9 +176,7 @@ async function records(db: SupabaseClient, po: Purchase, owner: Awaited<ReturnTy
         quantity: row.quantity, scope: row.scope, affected }]
     })
     return compareQualityOriginals(read, {
-      actorId: owner.user, companyId: owner.company,
-      purchase: { dealId: po.deal_id, orderId: po.id, factoryId: po.factory_id, quoteId: po.source_quote_id,
-        agreementRevision: po.agreement, variantId: po.variant, specRevision: po.revision, unit: po.unit, quantity: po.quantity },
+      ...scope,
       lots: links.map(lot => ({ ...lot, submissionId: submitted(lot.version) })),
       food: food?.id ? { id: food.id, revision: food.revision } : null, findings,
       approvals: rounds.filter(row => row.decision === 'approved' && row.version > lastReset)
@@ -191,7 +194,35 @@ async function records(db: SupabaseClient, po: Purchase, owner: Awaited<ReturnTy
   // A delivery follow-up does not settle a separate rejection in factory QC.
   const prevention = !incident ? 'no_recorded_issue' : !rejection &&
     shipments.every(p => !p.hadDefects || p.prevention === 'linked') ? 'linked' : 'unverified'
+  const review = source && po.kind === 'cup' ? await orderReview(db, source, marks, scope) : null
+  // A matching factory is insufficient. Each actual lot must refer to
+  // the same audit, equipment and certificate edition. Keep the physical
+  // acceptance and corrective history readable even when reapproval is due.
+  const lotEvidence = new Map((evidence?.records ?? []).flatMap(r => r.kind === 'equipment' ? [[r.target.lot.id, r] as const] : []))
+  const reviewedLots = links.map(({id}) => {
+    if (review?.state !== 'linked') return {lotId:id, state:review?.state ?? 'unknown'} as const
+    const r = lotEvidence.get(id)
+    if (!r) return {lotId:id, state:'unknown'} as const
+    const {audit, equipment} = review.saved.selected
+    const matches = r.auditId === audit.id && r.equipmentId === equipment.equipmentId && r.id === equipment.id &&
+      r.revision === equipment.revision && r.sha256 === equipment.sha256 && r.issuedOn === equipment.issuedOn &&
+      r.validThrough === equipment.validThrough && r.status === equipment.status
+    return {lotId:id, state:matches ? 'linked' : 'reapproval_required'} as const
+  })
+  const reviewedPlans = shipments.map(p => {
+    const lot = reviewedLots.find(row => row.lotId === p.lotId)
+    const complete = current && !rejection && p.accepted === p.quantity && p.correction !== 'unverified' &&
+      p.factoryReinspection !== 'unverified' && p.prevention !== 'unverified'
+    const state = lot?.state === 'linked' && !complete ? 'unknown' : lot?.state ?? 'unknown'
+    return {planId:p.planId, lotId:p.lotId, state}
+  })
+  const reapprove = review?.state === 'reapproval_required' || reviewedLots.some(l => l.state === 'reapproval_required')
+  const covered = review?.state === 'linked' && originals?.equipment.state === 'matched' &&
+    shipments.reduce((n, p) => n + p.quantity, 0) === po.quantity && reviewedPlans.every(p => p.state === 'linked')
+  const factoryTrace = review ? {state:reapprove ? 'reapproval_required' : covered ? 'linked' : 'unknown',
+    selection:review.state, lots:reviewedLots, shipments:reviewedPlans} as const : null
   function next() {
+    if (reapprove) return '見積時の工場・審査版と発注後の設備記録を照合し再承認を依頼'
     if (received.open) return '顧客検収で保留中の品と対象ロットの是正状況を確認'
     if (latest?.decision === 'rejected') return latest.scope === 'new_quantity'
       ? '追加分の指摘箇所の是正と再提出を工場に確認' : '全数の是正と再提出を工場に確認'
@@ -203,6 +234,7 @@ async function records(db: SupabaseClient, po: Purchase, owner: Awaited<ReturnTy
         !p.linkedRejections.includes(c.rejectedVersion)))) return '再検査の対象数量と出荷時の検品版を便ごとに照合'
     if (approved && !current) return '承認時の検品資料が現在も揃っているか確認'
     if (assessment?.blocked) return '工場の現行評価とこの発注への影響を確認'
+    if (review?.state === 'unknown') return '見積時の技術審査と発注時の工場評価の原本を確認'
     if (shipments.some(p => p.correction === 'unverified')) return '不良があった便とロットの是正記録を確認'
     if (shipments.some(p => p.factoryReinspection === 'unverified')) return '不良原因と是正記録に対応する工場の再検査資料を確認'
     if (shipments.some(p => p.prevention === 'unverified')) return '同じ不良原因と再検査に対応する再発防止策の記録を確認'
@@ -226,7 +258,7 @@ async function records(db: SupabaseClient, po: Purchase, owner: Awaited<ReturnTy
     return '対象規格に使用した設備の原本を確認'
   }
   return {
-    trace: { evidence, links, versions, rounds, site: marks.all, mark, sample, foodId: food?.id, plans: trace },
+    trace: { evidence, review, links, versions, rounds, site: marks.all, mark, sample, foodId: food?.id, plans: trace },
     result: {
       state: 'read' as const, ...restrictions, next: next(), quantity: po.quantity, unit: po.unit,
       factory: { newOrderReview: assessment.text, revision: mark?.revision ?? null, equipmentOriginal: originals?.equipment.state ?? 'unknown' },
@@ -238,21 +270,22 @@ async function records(db: SupabaseClient, po: Purchase, owner: Awaited<ReturnTy
       test: { required, foodRecord: food?.id ? food.approved : null, original: originals?.food.state ?? 'unknown',
         laboratory: originals?.food.state === 'matched' ? 'linked' : 'unknown' },
       ...(originals ? { originals } : {}),
+      ...(factoryTrace ? { factoryTrace } : {}),
     } as const,
   }
 }
 
 /** Read only. An approval in one ledger is never a shipping or manufacturing decision. */
 export async function readPurchaseQuality(db: SupabaseClient, selection: ProductionSelection,
-  readOriginals?: ReadQualityOriginals | null) {
+  readOriginals?: ReadQualityOriginals | null, source?: CupQualitySource | null) {
   if (typeof window !== 'undefined' || !uuid(selection?.id) || !uuid(selection.order)) return held
   const key = { id: selection.id, order: selection.order }
   if (!same(key, selection)) return held
   try {
     const owner = await assigned(db, key)
     const po = await purchase(db, key)
-    const before = structuredClone(await records(db, po, owner, readOriginals))
-    if (!same(before, await records(db, po, owner, readOriginals)) || !same(po, await purchase(db, key)) ||
+    const before = structuredClone(await records(db, po, owner, readOriginals, source))
+    if (!same(before, await records(db, po, owner, readOriginals, source)) || !same(po, await purchase(db, key)) ||
       !same(owner, await assigned(db, key)) || !same(selection, key)) return held
     return before.result
   } catch {

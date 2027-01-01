@@ -4,9 +4,9 @@ import {artworkId,artworkDigest} from '../process/artwork'
 import {reviewForOrder,type FactoryMarks} from '../process/factory-review'
 import {validQuantity} from '../process/offer-format'
 import {readSupply,supplyToday} from '../process/supply-terms'
-import {selectedCupReply,type CupLineKey} from './catalog-selection'
+import {orderedCupReview,selectedCupReply,type CupLineKey} from './catalog-selection'
 import {namedPlace} from './factory-reply'
-import {certificateStatus,evidenceStatus,qualityDay,type QualityEvidence} from './quality-originals'
+import {certificateStatus,evidenceStatus,qualityDay,type QualityEvidence,type ReadQualityOriginals} from './quality-originals'
 
 type Target=Readonly<{
   key:CupLineKey;unit:'個';invitationId:string;confirmationId:string;confirmationRevision:string
@@ -24,6 +24,18 @@ type Assessment=Readonly<{
 // exact quantity and unit. "none" must be explicit. Never treat an empty list
 // of corrective actions, or the daily capacity alone, as a technical signoff.
 export type ReadCupFactoryEvidence=(subject:{actorId:string;target:Target})=>Promise<readonly Assessment[]|null>
+
+// Private, read-only projection of #9's immutable order allocation joined
+// to its review, plus the technical dossier retained at quote selection.
+// Neither current marks nor the review history's order count can supply it.
+type Allocation=Readonly<{
+  orderId:string;reviewId:string;factoryId:string;revision:number;kind:'cup';unit:'個';decision:'approved'
+  selected:Assessment
+}>
+export type CupQualitySource=Readonly<{
+  allocated:(subject:{actorId:string;dealId:string;orderId:string})=>Promise<readonly Allocation[]|null>
+  current:ReadCupFactoryEvidence
+}>
 
 const restricted={manufacture:false,purchase:false,publish:false} as const
 const stop=(reason:'selection'|'unknown'|'changed'|'expired'|'revoked'|'suspended'|'unsuitable'|'correction')=>
@@ -75,6 +87,16 @@ function assess(target:Target,records:readonly Assessment[]|null,today:string){
   return null
 }
 
+function review(marks:FactoryMarks,today:string){
+  const {cup,all}=marks
+  if(all?.decision==='hold'||cup?.decision==='hold')return stop('suspended')
+  if(cup?.decision==='expired'||(qualityDay(cup?.through)&&cup.through<today))return stop('expired')
+  if((all&&(!validQuantity(all.revision)||all.decision!=='cleared'))||
+    !cup||!validQuantity(cup.revision)||!qualityDay(cup.through)||!validQuantity(cup.capacity)||
+    reviewForOrder(marks,'cup','個')?.blocked!==false)return stop('unknown')
+  return {factoryReview:cup.revision,siteReview:all?.revision??null}
+}
+
 // Private quote-stage comparison only. A positive result does not resolve
 // a supplier, grant procurement, qualify a lot or publish a selling price.
 export async function readCupFactoryFit(db:SupabaseClient,selection:Parameters<typeof selectedCupReply>[1],
@@ -83,14 +105,12 @@ export async function readCupFactoryFit(db:SupabaseClient,selection:Parameters<t
     const selected={...selection},today=supplyToday()
     const first=await current(db,selected)
     if(!first)return stop('selection')
-    const {row,marks}=first,{cup,all}=marks
-    if(all?.decision==='hold'||cup?.decision==='hold')return stop('suspended')
-    if(cup?.decision==='expired'||(qualityDay(cup?.through)&&cup.through<today))return stop('expired')
-    if((all&&(!validQuantity(all.revision)||all.decision!=='cleared'))||
-      !cup||!validQuantity(cup.revision)||!qualityDay(cup.through)||!validQuantity(cup.capacity)||
-      reviewForOrder(marks,'cup','個')?.blocked!==false||!read)return stop('unknown')
+    const {row,marks}=first
+    const revisions=review(marks,today)
+    if('state' in revisions)return revisions
+    if(!read)return stop('unknown')
     const target:Target={key:row.key,unit:'個',invitationId:row.invitationId,confirmationId:row.confirmationId,
-      confirmationRevision:row.revision,factoryReview:cup.revision,siteReview:all?.revision??null}
+      confirmationRevision:row.revision,...revisions}
     const source=()=>read({actorId:row.actor,target:structuredClone(target)})
     const records=structuredClone(await source())
     const issue=assess(target,records,today)
@@ -100,4 +120,38 @@ export async function readCupFactoryFit(db:SupabaseClient,selection:Parameters<t
     const {quoteId,priceRevision,quantity}=row.key
     return {state:'matched',quoteId,priceRevision,quantity,unit:'個',priceComparison:true,...restricted} as const
   }catch{return stop('unknown')}
+}
+
+// Called within readPurchaseQuality's two independently authenticated reads.
+// A link proves identity of the records only; it cannot approve any goods.
+export async function orderReview(db:SupabaseClient,source:CupQualitySource,marks:FactoryMarks,
+  scope:Pick<Parameters<ReadQualityOriginals>[0],'actorId'|'companyId'|'purchase'>){
+  const {actorId,companyId,purchase:p}=scope
+  const {dealId,orderId}=p
+  const unknown={state:'unknown'} as const,changed={state:'reapproval_required'} as const
+  const row=await orderedCupReview(db,{id:dealId,order:orderId})
+  if(!row||row.actor!==actorId||row.key.companyId!==companyId)return unknown
+  const {key}=row
+  if(key.quoteId!==p.quoteId||key.factoryId!==p.factoryId||key.variantId!==p.variantId||
+    key.specRevision!==p.specRevision||key.quantity!==p.quantity||p.unit!=='個'||
+    row.revision!==p.agreementRevision)return changed
+  const original=structuredClone(await source.allocated({actorId,dealId,orderId}))
+  if(!Array.isArray(original)||original.length!==1)return unknown
+  const saved:Allocation=original[0]
+  if(!saved?.selected?.target||!uuid(saved.reviewId)||!validQuantity(saved.revision))return unknown
+  const previous=saved.selected.target
+  if(saved.orderId!==orderId||saved.factoryId!==key.factoryId||saved.revision!==previous.factoryReview||
+    saved.kind!=='cup'||saved.unit!==p.unit||saved.decision!=='approved'||!same(previous.key,key)||
+    saved.revision!==marks.cup?.revision||previous.siteReview!==(marks.all?.revision??null))return changed
+  const today=supplyToday(),revisions=review(marks,today)
+  if('state' in revisions)return revisions.reason==='unknown'?unknown:changed
+  const target:Target={key,unit:'個',invitationId:row.invitationId,confirmationId:row.confirmationId,
+    confirmationRevision:row.revision,...revisions}
+  if(!same(previous,target))return changed
+  const current=structuredClone(await source.current({actorId,target:structuredClone(target)}))
+  if(!Array.isArray(current)||current.length!==1)return unknown
+  const issue=assess(target,current,today)
+  if(issue?.reason==='unknown')return unknown
+  if(issue||!same(saved.selected,current[0]))return changed
+  return {state:'linked',saved} as const
 }

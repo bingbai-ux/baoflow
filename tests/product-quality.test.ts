@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { readPurchaseQuality, type ReadQualityOriginals } from '../src/lib/product/quality'
+import { readPurchaseQuality, type CupQualitySource, type ReadQualityOriginals } from '../src/lib/product/quality'
+import { readCupFactoryFit } from '../src/lib/product/quality-quote'
+import { cupReplyExample } from './fixtures/product-reply'
+import { paperCup } from './fixtures/standard-cup'
 
 const uid=(n:number)=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0')
 const id=uid(1),order=uid(2),factory=uid(3),client=uid(4),actor=uid(5),lot=uid(6)
@@ -59,10 +62,12 @@ function fixture(affected=100,three=false){
     const data=structuredClone(tables[name])
     return {data,count:data.length,error:null,select(){return this},eq(){return this},order(){return this},returns(){return this}}
   }
+  const confirmation={}
   const db={auth:{getUser:async()=>({data:{user:{id:actor}}})},from:query,
-    rpc:(name:string)=>name==='factory_qc_context'?{data:qc}:name==='fulfillment_context_v1'?{data:queue}:query(name),
+    rpc:(name:string)=>name==='factory_qc_context'?{data:qc}:name==='fulfillment_context_v1'?{data:queue}:
+      name==='phase1_confirmation_state'?{data:confirmation}:query(name),
   } as unknown as SupabaseClient
-  return {db,originals,deal,profile,target,retest,correction,rows}
+  return {db,originals,deal,profile,target,retest,correction,rows,confirmation,tables,po}
 }
 
 test('担当発注の是正→再検査→分便。工場の原本照合と顧客の再検収を区別する',async()=>{
@@ -89,8 +94,7 @@ test('担当発注の是正→再検査→分便。工場の原本照合と顧�
   assert.ok(checked.shipments.every(s=>s.linkedRejections.length===0))
 })
 
-test('3便の不良1個を顧客が再検収した後も、同じ原因・是正・再検査と再発防止の原本を別々に照合する',async()=>{
-  const {db,target}=fixture(100,true)
+function deliveryIncident(target:ReturnType<typeof fixture>['target']){
   const edition=(n:number,digit:string)=>({id:uid(n),revision:1,sha256:digit.repeat(64)})
   const incident={target,planId:uid(20),clearanceId:uid(21),defectId:uid(22),recheckId:uid(23),quantity:1,
     cause:edition(50,'c'),status:'verified' as const}
@@ -99,6 +103,12 @@ test('3便の不良1個を顧客が再検収した後も、同じ原因・是正
   const retest={...incident,...reinspection,kind:'delivery_reinspection' as const,correction,issuedOn:'2026-01-05'}
   const prevent={...incident,...edition(53,'d'),kind:'delivery_prevention' as const,
     correction,reinspection,issuedOn:'2026-01-06'}
+  return {fix,retest,prevent,incident,correction,reinspection}
+}
+
+test('3便の不良1個を顧客が再検収した後も、同じ原因・是正・再検査と再発防止の原本を別々に照合する',async()=>{
+  const {db,target}=fixture(100,true)
+  const {fix,retest,prevent,incident,correction,reinspection}=deliveryIncident(target)
   const inspect=async(...records:NonNullable<Awaited<ReturnType<ReadQualityOriginals>>>)=>{
     const result=await readPurchaseQuality(db,key,async()=>records)
     assert.equal(result.state,'read')
@@ -161,4 +171,89 @@ test('別担当・別発注・規格や検品版の差替え・別便の再検�
   })
   assert.equal(read,2)
   assert.equal(changed.state,'held')
+})
+
+test('見積時の審査から発注時の割当・実使用設備・3便の再検査まで。工場・版の変更は再承認',async()=>{
+  const {db,deal,target,confirmation,tables,po}=fixture(100,true)
+  const {fix,retest,prevent}=deliveryIncident(target)
+  const {line,productId,master}=cupReplyExample
+  const {specification}=paperCup
+  const invitation=uid(101),confirmationId=uid(102),priceRevision=uid(103),equipmentId=uid(104)
+  const answer={...line,variant_id:variant,spec_revision:spec,supply_terms:{...line.supply_terms,valid_until:'2099-01-01'}}
+  tables.deal_quotes=[{id:quote,deal_id:id,factory_id:factory,variant_id:variant,status:'approved',quantity:100,
+    source_type:'rfq_response',quantity_unit:'個',moq:100,spec_revision:spec,price_revision:priceRevision,
+    factory_unit_price_usd:answer.unit_price_usd,invitation,line:answer}]
+  tables.deal_product_variants=[{id:variant,product_id:productId,spec_revision:spec,quantity_unit:'個',
+    requested_quantities:[100],specification}]
+  Object.assign(po,{diagram:master.diagram})
+  Object.assign(confirmation,{latestId:confirmationId,revision:agreement,current:true,stale:false,items:[
+    {variant_id:variant,spec_revision:spec,quantity_unit:'個',quantities:[100],specification,diagram:master.diagram}]})
+  const mark={decision:'approved',revision:2,through:'2099-01-01',capacity:100,unit:'個'}
+  tables.phase1_factory_choices=[{id:factory,marks:{cup:mark}}]
+  // Synthetic originals maintained separately from the arguments of either lookup.
+  const certificate={revision:1,status:'verified' as const,issuedOn:'2025-10-01',validThrough:'2099-01-01'}
+  const audit={id:uid(105),revision:1,sha256:'e'.repeat(64)}
+  const proof={...certificate,id:uid(106),sha256:'f'.repeat(64),equipmentId}
+  const chosen={target:{unit:'個' as const,invitationId:invitation,confirmationId,confirmationRevision:agreement,
+    factoryReview:2,siteReview:null,key:{dealId:id,factoryId:factory,companyId:client,productId,variantId:variant,
+      quoteId:quote,priceRevision,quantity:100,specRevision:spec}},
+    audit:{...certificate,...audit,fit:'confirmed' as const},equipment:{...proof,audit},
+    correction:{status:'verified' as const,outcome:'closed' as const,id:uid(107),revision:1,
+      sha256:'9'.repeat(64),audit,issuedOn:'2025-11-01'}}
+  const archive={orderId:order,reviewId:uid(108),factoryId:factory,revision:2,kind:'cup' as const,
+    unit:'個' as const,decision:'approved' as const,selected:structuredClone(chosen)}
+  const equipment={...proof,kind:'equipment' as const,auditId:audit.id,target}
+  let reads=0
+  const source:CupQualitySource={
+    async allocated(request){
+      reads++
+      assert.deepEqual(request,{actorId:actor,dealId:id,orderId:order})
+      return [archive]
+    },
+    async current(request){
+      assert.deepEqual(request,{actorId:actor,target:chosen.target})
+      return [chosen]
+    },
+  }
+  const offer=()=>readCupFactoryFit(db,{id,quote},source.current)
+  assert.equal((await offer()).priceComparison,true)
+  answer.supply_terms.valid_until='2025-12-31'
+  assert.equal((await offer()).priceComparison,false)
+  const complete:ReadQualityOriginals=async()=>[fix,retest,prevent,equipment]
+  const check=async(originals:ReadQualityOriginals=complete,read:CupQualitySource=source)=>{
+    const result=await readPurchaseQuality(db,key,originals,read)
+    assert.equal(result.state,'read')
+    assert.ok(!result.manufacture&&!result.ship&&!result.purchase)
+    assert.doesNotMatch(JSON.stringify(result),/sha256|private|reviewId/)
+    assert.ok(result.factoryTrace)
+    return result.factoryTrace
+  }
+  const linked=await check()
+  assert.equal(linked.state,'linked')
+  assert.deepEqual(linked.shipments.map(p=>[p.planId,p.lotId,p.state]),
+    [20,30,40].map(n=>[uid(n),lot,'linked']))
+  const pending=await check(async()=>[equipment,fix,retest])
+  assert.equal(pending.state,'unknown')
+  assert.deepEqual(pending.shipments.map(p=>p.state),['unknown','linked','linked'])
+  assert.equal((await check(async()=>[fix,retest,prevent])).state,'unknown')
+  assert.equal((await check(complete,{...source,allocated:async()=>null})).state,'unknown')
+  for(const different of [{factoryId:uid(109)},{orderId:uid(110)},{revision:1}])
+    assert.equal((await check(complete,{...source,allocated:async()=>[{...archive,...different}]})).state,'reapproval_required')
+  chosen.correction.revision++
+  assert.equal((await check()).state,'reapproval_required')
+  chosen.correction.revision--
+  mark.revision++
+  assert.equal((await check()).state,'reapproval_required')
+  mark.revision--
+  equipment.equipmentId=uid(111)
+  assert.equal((await check()).state,'reapproval_required')
+  equipment.equipmentId=equipmentId
+  let calls=0
+  const changed=await readPurchaseQuality(db,key,complete,{...source,
+    allocated:async()=>[{...archive,reviewId:uid(200+(calls++))}]})
+  assert.equal(changed.state,'held')
+  deal.sales_user_id=uid(112)
+  const before=reads
+  assert.equal((await readPurchaseQuality(db,key,complete,source)).state,'held')
+  assert.equal(before,reads)
 })
