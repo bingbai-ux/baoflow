@@ -510,7 +510,7 @@ async function exercise({staff,client,supplier,company,dealId,agreementId,journa
   }
   const {verifyCatalog}=await import('./hq-catalog.mjs')
   await verifyCatalog({staff,client,actorId})
-  console.log('PASS HQ catalog / admin saved a pending sample once. Reopened with drawing missing. Buyer excluded.')
+  console.log('PASS HQ catalog / pending sample retained. Later synthetic drawing and rights on a separate version. Admin adopted, buyer read only, revoked source held.')
   const {verifyCashClose}=await import('./hq-cash-close.mjs')
   await verifyCashClose({staff,client,scope,offer,start,syntheticRecords})
 

@@ -8,6 +8,7 @@ import {verifyCustomerIssuer} from './hq-checkout-session.mjs'
 import {exerciseIssuer} from './hq-portal-issuer.mjs'
 import {purchaseFields,purchaseReference} from './hq-pricing.mjs'
 import {checkedTarget} from '../scripts/local-supabase-target.cjs'
+import {todayInJapan} from '../src/lib/process/stages.ts'
 import {customerWorkspace} from '../src/lib/portal/customer-workspace.ts'
 import {canReorder} from '../src/lib/commerce/reorder-eligibility.ts'
 import {reviewFingerprint} from '../src/lib/commerce/draft.ts'
@@ -407,7 +408,10 @@ async function checkQuality(ctx,{a,q,f,v}){
   console.log('PASS HQ quality / assigned PO, 20+20+60 accepted. One customer recheck leaves factory evidence unknown. Synthetic correction, retest and prevention linked to that incident only. Other sales and company held.')
 }
 
-async function checkDeliveries({staff,foreign,asOf},ref){
+async function checkDeliveries({staff,foreign},ref){
+  // The signed fixture dates use UTC. Delivery reconciles the creation,
+  // dispatch and inspection instants as business days in Japan.
+  const asOf=todayInJapan()
   const result=await readDeliveryBalance(staff,ref,asOf)
   const line={unit:'個',ordered:100,planned:100,accepted:100,openDefects:0,resolvedDefects:1,planCount:3,receivedCount:3}
   verify(same(result,{state:'read',delivery:'delivered',warehouseOnHand:null,lines:[line]}),
