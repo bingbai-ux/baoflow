@@ -317,8 +317,9 @@ if(printing){
     const priorRoot=process.cwd()
     try{
       process.chdir(resolve(testInfo.file,'../../..'))
-      return await servePrintCase({files:{rpc:admin.rpc.bind(admin),storage:admin.storage},
-        staff,client,company,dealId,orderId,quoteId:quote.id,
+      const files=Object.freeze({rpc:admin.rpc.bind(admin),storage:admin.storage,
+        supabaseUrl:Reflect.get(admin,'supabaseUrl')})
+      return await servePrintCase({files,staff,client,company,dealId,orderId,quoteId:quote.id,
         agreementId:contract.id,variantId:save.variantId,specRevision:restored.spec_revision,
         diagram,sha,revisedSha})
     }finally{process.chdir(priorRoot)}
