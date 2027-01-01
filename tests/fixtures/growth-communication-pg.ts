@@ -56,21 +56,24 @@ export async function withAcceptedCommunication(db:ExerciseDB,key:Parameters<Ori
       state:'delivered' as const,resultRef:randomUUID(),at}}
     const match={key:structuredClone(key),attempt:structuredClone(attempt),attributionVersion:2,mail,updatedAt,
       matchedBy:actorId,revision:1,invalidated:reply.signal}
-    let delivered=false,linked=false
-    const read=bindIssuedCommunication({
-      async attribution(request){
-        assert.deepEqual(request,key)
-        const before=await original(request)
-        if(!before||before.attempt!==null||before.reply!==null||before.arrival!==null)return null
-        return {...before,version:before.version+1,attempt:structuredClone(attempt),
-          invalidated:AbortSignal.any([stop.signal,before.invalidated])}
-      },
+    const attribution:CommunicationSources['attribution']=async request=>{
+      assert.deepEqual(request,key)
+      const before=await original(request)
+      if(!before||before.attempt!==null||before.reply!==null||before.arrival!==null)return null
+      return {...before,version:before.version+1,attempt:structuredClone(attempt),
+        invalidated:AbortSignal.any([stop.signal,before.invalidated])}
+    }
+    // First consult with no registered issuers. Only the explicit arrival
+    // step connects the separate synthetic result and reply readers.
+    let read=bindIssuedCommunication({attribution}),linked=false
+    const registered=bindIssuedCommunication({
+      attribution,
       async dispatch(selected){assert.deepEqual(selected,key);return dispatch},
-      async outcome(id){assert.equal(id,providerId);return delivered?outcome:null},
+      async outcome(id){assert.equal(id,providerId);return outcome},
       async match(selected){assert.deepEqual(selected,key);return linked?match:null},
     })
-    await verify(read,()=>stop.abort(),{
-      arrive(){delivered=true},link(){linked=true},revokeMatch(){reply.abort()},
+    await verify(request=>read(request),()=>stop.abort(),{
+      arrive(){read=registered},link(){linked=true},revokeMatch(){reply.abort()},
     })
   }finally{
     stop.abort()

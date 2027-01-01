@@ -339,6 +339,45 @@ test('連絡原本 | 発行元不明は受付まで。原受付・配信番号�
   assert.deepEqual(await check(),denied)
 })
 
+test('G04/K06 | 発行元が未登録なら担当本人の受付と送信記録を照合。権限・版・登録の変更時は非開示',async()=>{
+  const {reader,s,check,revoked}=exercise()
+  s.submission='accepted'
+  s.evidence={...s.evidence,attempt}
+  const source={attribution:reader.original}
+  reader.original=bindIssuedCommunication(source)
+  const held={...restrictions,state:'hold',next:'再送せず受付・到達と相手の記録を確認',
+    history:{...empty,submission:'accepted'}}
+  s.owner=reviewer.actorId
+  assert.deepEqual(await check(),denied)
+  assert.equal(s.reads,0)
+  s.owner=actorId
+  assert.deepEqual(await check(),held)
+  assert.equal(s.reads,2)
+  reader.original=bindIssuedCommunication({attribution:async()=>({key,version:1,invalidated:revoked.signal,
+    permission:'allowed',approved:client,recorded:client,attempt,linkId:null,manual:null})})
+  assert.deepEqual(await check(),held)
+  s.outgoing=null
+  assert.deepEqual(await check(),denied)
+  s.outgoing=outgoing
+  for(const evidence of [{reply},{arrival:arrival('delivered')},{permission:'stopped' as const}]){
+    reader.original=bindIssuedCommunication({attribution:async()=>({...s.evidence,...evidence})})
+    assert.deepEqual(await check(),denied)
+  }
+  reader.original=bindIssuedCommunication({attribution:async()=>null})
+  assert.deepEqual(await check(),denied)
+  reader.original=bindIssuedCommunication(source)
+  const second=s.reads+2
+  s.change=()=>{if(s.reads===second)s.evidence={...s.evidence,version:2}}
+  assert.deepEqual(await check(),denied)
+  s.change=()=>{Object.assign(source,{match:undefined})}
+  assert.deepEqual(await check(),denied)
+  reader.original=bindIssuedCommunication(source)
+  assert.deepEqual(await check(),denied)
+  reader.original=bindIssuedCommunication({attribution:source.attribution})
+  s.change=()=>revoked.abort()
+  assert.deepEqual(await check(),denied)
+})
+
 test('G04/K06 | 受付・配信結果・担当の受信照合は別々に再読。旧版、別人と配信元の失効は保留',async()=>{
   const {reader,s,identify,check,revoked}=exercise()
   s.submission='accepted'
@@ -375,8 +414,10 @@ test('G04/K06 | 受付・配信結果・担当の受信照合は別々に再読�
     assert.deepEqual(await read({dispatch:async()=>({...dispatch,...change})}),denied)
   }
   assert.deepEqual([results,matches],[0,0])
+  assert.deepEqual(await read({dispatch:async()=>{throw Error('配信元を参照できません')}}),denied)
   assert.deepEqual((await read({dispatch:async()=>null,match:async()=>null})).history,accepted)
   assert.equal(results,0)
+  assert.deepEqual(await read({match:async()=>undefined as never}),denied)
   assert.deepEqual((await read({outcome:async()=>null})).history,{...accepted,reply:'matched'})
   assert.deepEqual((await read({match:async()=>null})).history,{...accepted,arrival:'delivered'})
   assert.deepEqual(await read({outcome:async()=>({...event,result:{...event.result,provider_id:'other'}})}),denied)

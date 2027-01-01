@@ -156,13 +156,19 @@ export type CommunicationIssuers=Readonly<{
   }>|null>
 }>
 
-export function bindIssuedCommunication(source:CommunicationIssuers):CommunicationReader['original']{
+type ReceiptSource=Pick<CommunicationIssuers,'attribution'> & {dispatch?:never;outcome?:never;match?:never}
+export function bindIssuedCommunication(source:CommunicationIssuers|ReceiptSource):CommunicationReader['original']{
   const {attribution,dispatch,outcome,match}=source
+  // Only an entirely unregistered provider can use receipt-only reads.
+  // A partial binding, removal or failure must stop the consultation.
+  const unregistered=()=>!('dispatch' in source||'outcome' in source||'match' in source)
+  const receiptOnly=unregistered()
+  const connected=typeof dispatch==='function'&&typeof outcome==='function'&&typeof match==='function'
   return async key=>{
     const guards:Array<()=>void>=[],signals:AbortSignal[]=[]
     const active=()=>{
       check(typeof window==='undefined'&&source.attribution===attribution&&source.dispatch===dispatch&&
-        source.outcome===outcome&&source.match===match)
+        source.outcome===outcome&&source.match===match&&receiptOnly===unregistered())
       requireActive(...signals)
       for(const guard of guards)guard()
     }
@@ -174,12 +180,20 @@ export function bindIssuedCommunication(source:CommunicationIssuers):Communicati
       active()
     }
     active()
+    check(receiptOnly||connected)
     const approved=await attribution.call(source,structuredClone(key))
     if(!approved)return null
     const {attempt,version,invalidated}=approved,stamp=stableRecord(approved)
     signals.push(invalidated)
     guards.push(()=>check(approved.invalidated===invalidated&&stableRecord(approved)===stamp))
     active()
+    if(!connected){
+      check(approved.reply==null&&(!('arrival' in approved)||approved.arrival===null)&&
+        !('replyRevision' in approved)&&!('dispatchRevision' in approved)&&!('outcomeRevision' in approved))
+      const file=await bindCommunicationRecords({attribution:async()=>({...approved,reply:null})})(key)
+      active()
+      return file
+    }
     const assigned=(row:ReceiptMatch)=>{
       pin(row)
       check(same(row.key,key)&&row.attributionVersion===version&&same(row.attempt,attempt))
@@ -190,14 +204,14 @@ export function bindIssuedCommunication(source:CommunicationIssuers):Communicati
       async delivery(scope,receipt){
         active()
         const row=await dispatch.call(source,scope)
-        if(!row)return null
+        if(row===null)return null
         assigned(row)
         const {request}=row
         check(canonicalId(request.id)&&request.receipt_id===receipt.id&&
           reference(request.provider_id)&&request.provider_id.length<=200)
         dispatchRevision=row.revision
         const event=await outcome.call(source,request.provider_id)
-        if(!event)return null
+        if(event===null)return null
         pin(event)
         check(event.result.provider_id===request.provider_id)
         outcomeRevision=event.revision
@@ -207,7 +221,7 @@ export function bindIssuedCommunication(source:CommunicationIssuers):Communicati
         active()
         if(!attempt?.communication_id)return null
         const row=await match.call(source,scope)
-        if(!row)return null
+        if(row===null)return null
         assigned(row)
         const {mail,updatedAt,matchedBy}=row
         return {key:row.key,revision:row.revision,attributionVersion:row.attributionVersion,invalidated:row.invalidated,
