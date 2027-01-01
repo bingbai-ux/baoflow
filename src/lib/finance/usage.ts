@@ -33,7 +33,8 @@ export const unknownUsage=(reason:string)=>({state:'unknown',source:null,confide
 const stages={approval:'承認',artwork:'入稿',production:'製造',inspection:'検品',
   freight:'輸送',customs:'通関',local:'国内配送',buffer:'余裕'} satisfies Record<keyof Forecast['leadDays'],string>
 
-type InputReview={plan:Forecast;balance:Balance;source:UsageSignal['source']}|{plan:null;from:string;through:string}
+type InputReview={plan:Forecast;balance:Balance;source:UsageSignal['source']}|
+  {plan:null;from:string;through:string;inTransit?:readonly {quantity:number;eta:string|null}[]}
 // The sales reader and the authorised forecast use the same input names and
 // checks. A complete list alone never authorises a forecast or an order.
 export function reviewReplenishmentInputs(input:InputReview){
@@ -59,7 +60,12 @@ export function reviewReplenishmentInputs(input:InputReview){
     (entry.confidence!=='confirmed' && entry.confidence!=='tentative'))){
     arrivals='missing'
     missing.push('入荷予定（対象の発注・数量・到着日・確度、予定なしの場合はその確認）')
-  }else if(plan.arrivals.some(entry=>entry.eta<plan.asOf)){
+  }
+  // A PO's unreceived consignments are only leads for a recheck, not an
+  // independently confirmed arrival list for this holding and all orders.
+  if(input.plan===null && input.inTransit?.length)missing.push('未入庫の便の受取状況（利用可能数には含めません）')
+  if(input.plan===null?input.inTransit?.some(p=>p.eta!==null && p.eta<=input.through):
+    arrivals===null && input.plan.arrivals.some(entry=>entry.eta<input.plan.asOf)){
     arrivals='overdue'
     missing.push('入荷予定日を過ぎた発注の受取記録または新しい到着日')
   }

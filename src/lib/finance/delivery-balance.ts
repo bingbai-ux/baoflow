@@ -241,20 +241,33 @@ export async function readOrderStock(db:SupabaseClient,reference:OrderRef,today:
 
 // The deal page already has these two keys. A replacement PO, even for
 // identical goods, must not silently replace the one viewed by the salesperson.
-export async function readOrderStockByPurchase(db:SupabaseClient,dealId:string,orderId:string,
+export function readOrderStockByPurchase(db:SupabaseClient,dealId:string,orderId:string,
   today:string,dispatchFrom?:string){
+  return byPurchase(db,dealId,orderId,today,dispatchFrom,false)
+}
+
+// The regular balance still requires every receipt. Only this planning
+// observation can show an explicitly linked, not yet received consignment.
+export function readOrderSupplyByPurchase(db:SupabaseClient,dealId:string,orderId:string,
+  today:string,dispatchFrom:string){
+  return byPurchase(db,dealId,orderId,today,dispatchFrom,true)
+}
+
+async function byPurchase(db:SupabaseClient,dealId:string,orderId:string,
+  today:string,dispatchFrom:string|undefined,arrivals:boolean){
   try{
     check(id(orderId) && stockId.test(orderId) && isoDay(today),reason)
+    if(arrivals)check(id(dispatchFrom) && isoDay(dispatchFrom) && dispatchFrom<today,reason)
     const {actor,client}=await readStockDeal(db,dealId)
     const {data:a,error}=await db.from('order_agreements').select('id,deal_id,seq,status,revision:snapshot->>revision')
       .eq('deal_id',dealId).eq('status','agreed').single<{id:string;deal_id:string;seq:number;status:string;revision:string}>()
     check(!error && a && id(a.id) && a.deal_id===dealId && a.status==='agreed' && amount(a.seq,1) && id(a.revision),reason)
     const ref={dealId,clientId:client,agreementId:a.id,seq:a.seq}
-    return await orderStock(db,ref,today,{actor,orderId,revision:a.revision},dispatchFrom)
+    return await orderStock(db,ref,today,{actor,orderId,revision:a.revision,arrivals},dispatchFrom)
   }catch{return {state:'held'} as const}
 }
 
-type StockChoice={selected:Parameters<typeof readAllocatedStock>[1]} | {actor:string;orderId:string;revision:string}
+type StockChoice={selected:Parameters<typeof readAllocatedStock>[1]} | {actor:string;orderId:string;revision:string;arrivals:boolean}
 function orderStock(db:SupabaseClient,reference:OrderRef,today:string,choice:StockChoice,dispatchFrom?:string){
   const item='selected' in choice?{...choice.selected}:null
   return checkDelivery(db,reference,today,async(view,{first,scope,ref,recheck})=>{
@@ -262,7 +275,7 @@ function orderStock(db:SupabaseClient,reference:OrderRef,today:string,choice:Sto
     const [line]=view.lines
     const due=line.ordered-line.planned
     check(amount(due,1),reason)
-    const period=dispatchFrom===undefined?undefined:{from:dispatchFrom,asOf:today}
+    const period=dispatchFrom===undefined?undefined:{from:dispatchFrom,asOf:today,arrivals:'arrivals' in choice && choice.arrivals}
     const link={actor:scope.actorId,orderId:first.orders[0].id,due,unit:line.unit}
     let stock
     if('selected' in choice){

@@ -1,4 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { readPages } from '../supabase/read-pages'
 import { storageInvoiceAmounts, validateStorageInvoice, type StorageInvoiceInput, type StorageInvoiceSnapshot } from '../utils/storage-invoice'
 import { stockId } from '../warehouse/stock-ledger'
 import { amount, check, id, instantNs, stableSnapshot } from './check'
@@ -102,15 +103,17 @@ async function purchase(db:SupabaseClient,dealId:string,orderId:string,scope:Awa
   return stableSnapshot({ref,agreement,invoice,o,q})
 }
 
-// Keep the private invoice snapshot inside this reader. A selected purchase
-// must be current on both sides of the bill read, even at the same amount.
-async function checkedBill(db:SupabaseClient,dealId:string,month:string,selected?:{orderId:string}){
+// A selected purchase must be current on both sides of the company read,
+// even if the amount did not change. Keep both private snapshots here.
+type Scope=Awaited<ReturnType<typeof readStockDeal>>
+async function checkedCompany<T>(db:SupabaseClient,dealId:string,month:string,
+  observe:(scope:Scope)=>Promise<T>,selected?:{orderId:string}){
   check(typeof window==='undefined' && id(month) && /^(?!0000)\d{4}-(0[1-9]|1[0-2])$/.test(month) &&
     (!selected || uuid(selected.orderId)),reason)
   const scope=await readStockDeal(db,dealId)
   const before=selected && await purchase(db,dealId,selected.orderId,scope)
-  const stamp=stableSnapshot(await issued(db,scope.client,month))
-  const latest=await issued(db,scope.client,month)
+  const stamp=stableSnapshot(await observe(scope))
+  const latest=await observe(scope)
   check(stamp===stableSnapshot(latest),reason)
   if(selected)check(before===await purchase(db,dealId,selected.orderId,scope),reason)
   check((await readStockDeal(db,dealId,scope.client)).actor===scope.actor,reason)
@@ -125,18 +128,61 @@ const held={state:'held'} as const
 
 export async function readCompanyStorageBill(db:SupabaseClient,dealId:string,month:string){
   try{
-    const bill=await checkedBill(db,dealId,month)
+    const bill=await checkedCompany(db,dealId,month,s=>issued(db,s.client,month))
     return {state:'read',scope:'company',month,...amounts(bill)} as const
   }catch{return held}
 }
 
-// 051 stores one issued bill per company/month. Neither version 1 nor an
-// email receipt proves an absence of corrections or a bank deposit.
+// 051 issues only v1 with no predecessor. Ask the issuer for the replaced
+// and current invoices. Accounting corrections refer to journals, and #9
+// packet replacements cover sales documents, not these storage invoices.
 export async function readStorageBillByPurchase(db:SupabaseClient,dealId:string,orderId:string,month:string){
   try{
-    const bill=await checkedBill(db,dealId,month,{orderId})
+    const bill=await checkedCompany(db,dealId,month,s=>issued(db,s.client,month),{orderId})
     const {input,version}=bill.snapshot
     return {state:'read',scope:'company',month,correctionHistory:'unknown',plannedJpy:null,bankReceivedJpy:null,
       issued:{version,issueDate:input.issue_date,dueDate:input.due_date,...amounts(bill)}} as const
+  }catch{return held}
+}
+
+// #9's inventory reference, not historical billing terms. Count the whole
+// company without loading another deal's stock. A subset cannot be priced
+// as the company total, even if the omitted cartons happen to be zero.
+type Inventory={id:string;client_id:string;deal_id:string;updated_at:string;cartons_verified:boolean;cartons_on_hand:number}
+async function currentStorage(db:SupabaseClient,dealId:string,{client,actor}:Scope){
+  const count=await db.from('inventory_items').select('id',{count:'exact',head:true}).eq('client_id',client)
+  check(!count.error && amount(count.count,1),reason)
+  const {rows,error}=await readPages<Inventory>((from,to)=>db.from('inventory_items').select(
+    'id,client_id,deal_id,updated_at,cartons_verified,cartons_on_hand',{count:'exact'})
+    .eq('client_id',client).eq('deal_id',dealId).order('id').range(from,to).returns<Inventory[]>())
+  check(!error && rows.length===count.count,reason)
+  const now=BigInt(Date.now())*BigInt(1_000_000)
+  let cartons=0
+  for(const item of rows){
+    check(uuid(item.id) && item.client_id===client && item.deal_id===dealId && instantNs(item.updated_at)<=now &&
+      item.cartons_verified===true && amount(item.cartons_on_hand),reason)
+    cartons+=item.cartons_on_hand
+  }
+  check(amount(cartons),reason)
+  // Check company assignment in the query. Do not fetch the staff list,
+  // other rates, contact details, or billing records.
+  const rate=await db.from('clients').select('id,updated_at,monthly:storage_rate_config->monthly_per_carton')
+    .eq('id',client).eq('uses_storage_service',true).contains('assigned_sales_ids',[actor]).single()
+  const value:unknown=rate.data?.monthly
+  check(!rate.error && rate.data?.id===client && instantNs(rate.data.updated_at)<=now &&
+    typeof value==='number' && Number.isFinite(value) && value>=0,reason)
+  // Match the whole-yen display in StorageFeeSection. No handling fee or tax.
+  const storageJpy=Math.round(cartons*value)
+  check(amount(storageJpy),reason)
+  return {rows,rate:rate.data,storageJpy}
+}
+
+const currentMonth=()=>new Date(Date.now()).toLocaleDateString('sv-SE',{timeZone:'Asia/Tokyo'}).slice(0,7)
+export async function readCurrentStorageEstimateByPurchase(db:SupabaseClient,dealId:string,orderId:string,month:string){
+  try{
+    check(month===currentMonth(),reason)
+    const {storageJpy}=await checkedCompany(db,dealId,month,s=>currentStorage(db,dealId,s),{orderId})
+    check(month===currentMonth(),reason)
+    return {state:'reference',scope:'company',month,basis:'current-cartons',storageJpy} as const
   }catch{return held}
 }

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
-import { readCompanyStorageBill, readStorageBillByPurchase } from '../src/lib/finance/storage-bill'
+import { readCompanyStorageBill, readCurrentStorageEstimateByPurchase, readStorageBillByPurchase } from '../src/lib/finance/storage-bill'
 import { storageInvoiceAmounts } from '../src/lib/utils/storage-invoice'
 import { bill } from './fixtures/finance-warehouse'
 
@@ -39,6 +39,10 @@ function example(){
   const issued={...snapshot,client:{...snapshot.client,id:client},issuer:{...snapshot.issuer,registration_number:'demo-id'},
     document_number:number,confirmed_by:issuer}
   return {actor:sales as string|null,profile:{id:sales,role:'sales'},...purchase(),
+    company:{id:client,assigned_sales_ids:[sales],uses_storage_service:true,updated_at:'2025-12-01T09:00:00+09:00',
+      storage_rate_config:{monthly_per_carton:105.5 as number|null}},
+    items:[1,2].map(n=>({id:id(30+n),client_id:client,deal_id:deal as string|null,updated_at:'2025-12-01T00:00:00Z',
+      cartons_verified:true,cartons_on_hand:n as number|null})),
     deal:{id:deal,client_id:client,sales_user_id:sales,archived_at:null as string|null},
     count:1 as number|null,missing:false,
     row:{...dates,id:id(7),request_id:id(8),created_by:issuer,client_id:client,
@@ -60,7 +64,7 @@ function project(record:unknown,projection:string){
   }))
 }
 
-// The real query builder uses only this local GET transport. Deliberately
+// The real query builder uses only this local read transport. Deliberately
 // allow an out-of-scope row to test independent checks on the returned data.
 function local(x:Data,visit?:(table:string,n:number)=>void){
   const calls:string[]=[]
@@ -70,8 +74,36 @@ function local(x:Data,visit?:(table:string,n:number)=>void){
   }
   const fake:typeof fetch=async(raw,init)=>{
     const url=new URL(String(raw)),table=url.pathname.split('/').at(-1)!,q=url.searchParams
+    if(table==='inventory_items'){
+      assert.equal(q.get('client_id'),'eq.'+client)
+      assert.match(new Headers(init?.headers).get('prefer')!,/count=exact/)
+      if(init?.method==='HEAD'){
+        touch('company-count')
+        assert.equal(q.get('select'),'id')
+        assert.ok(!q.has('deal_id'))
+        return new Response(null,{headers:{'content-range':'*/'+x.items.length}})
+      }
+      touch(table)
+      assert.equal(init?.method,'GET')
+      assert.equal(q.get('select'),'id,client_id,deal_id,updated_at,cartons_verified,cartons_on_hand')
+      assert.equal(q.get('deal_id'),'eq.'+deal)
+      assert.equal(q.get('order'),'id.asc')
+      const rows=x.items.filter(item=>item.deal_id===deal)
+      const from=Number(q.get('offset'))
+      return Response.json(rows.slice(from,from+Number(q.get('limit'))),{headers:{'content-range':'*/'+rows.length}})
+    }
     assert.equal(init?.method,'GET')
     touch(table)
+    if(table==='clients'){
+      assert.equal(q.get('id'),'eq.'+client)
+      assert.equal(q.get('uses_storage_service'),'eq.true')
+      assert.equal(q.get('assigned_sales_ids'),'cs.{'+sales+'}')
+      const fields=q.get('select')!
+      assert.equal(fields,'id,updated_at,monthly:storage_rate_config->monthly_per_carton')
+      if(!x.company.uses_storage_service || !x.company.assigned_sales_ids.includes(sales))
+        return Response.json(null,{status:406})
+      return Response.json(project(x.company,fields))
+    }
     if(table==='profiles')return Response.json(x.profile)
     if(table==='deals')return Response.json(x.deal)
     if(table!=='storage_billing'){
@@ -117,6 +149,7 @@ function local(x:Data,visit?:(table:string,n:number)=>void){
     return {data:{user:x.actor?{id:x.actor}:null},error:null}
   }}} as unknown as SupabaseClient
   return {calls,read:(key=deal,period=month)=>readCompanyStorageBill(db,key,period),
+    estimate:(period=month)=>readCurrentStorageEstimateByPurchase(db,deal,orderId,period),
     byOrder:(key=orderId,period=month)=>readStorageBillByPurchase(db,deal,key,period)}
 }
 
@@ -305,4 +338,71 @@ test('発注起点でも発行記録の時差を照合。1マイクロ秒だけ�
   assert.deepEqual(await local(x).byOrder(),expectedByOrder)
   row.document.issued_at='2026-01-05T09:00:00.000001+09:00'
   assert.deepEqual(await local(x).byOrder(),held)
+})
+
+test('保管料参考額 | 当月の保存単価と確認済み箱数に限る。配賦・料金設定・予定総額・発行・入金を返さない',async t=>{
+  let now=Date.parse('2025-12-31T14:59:59.999Z')
+  t.mock.method(Date,'now',()=>now)
+  const x=example(),before=structuredClone(x),view=local(x)
+  const reference={state:'reference',scope:'company',month,basis:'current-cartons',storageJpy:317}
+  assert.deepEqual(await view.estimate(),reference)
+  assert.deepEqual(x,before)
+  for(const table of ['clients','inventory_items','company-count'])assert.equal(view.calls.filter(n=>n===table).length,2)
+  assert.equal(view.calls.some(n=>/storage_billing|payment|journal|bank/.test(n)),false)
+  x.company.storage_rate_config.monthly_per_carton=0
+  assert.deepEqual(await view.estimate(),{...reference,storageJpy:0})
+  now++
+  const later=local(before)
+  assert.deepEqual(await later.estimate(),held)
+  assert.deepEqual(later.calls,[])
+  now=Date.parse('2026-01-06T00:00:00Z')
+  assert.deepEqual(await later.byOrder(),expectedByOrder)
+  assert.deepEqual(await later.estimate('2026-02'),held)
+})
+
+test('保管料参考額 | 別担当・他案件・担当なし・法人違いと未確認の箱数は0箱でも保留',async t=>{
+  t.mock.method(Date,'now',()=>Date.parse('2025-12-30T00:00:00Z'))
+  const edits:((x:Data)=>void)[]=[
+    x=>x.actor=null,x=>x.profile.role='client',x=>x.deal.sales_user_id=other,x=>x.order.status='cancelled',
+    x=>x.company.assigned_sales_ids=[other],x=>x.company.uses_storage_service=false,
+    x=>x.company.id=other,x=>x.company.storage_rate_config.monthly_per_carton=null,
+    x=>x.items[0].client_id=other,x=>x.items[0].cartons_on_hand=null,x=>x.items[0].cartons_verified=false,
+    x=>x.items[0].updated_at='2025-12-30T00:00:00.000001Z',x=>x.items.length=0,
+  ]
+  for(const [i,edit] of edits.entries()){
+    const x=example()
+    edit(x)
+    assert.deepEqual(await local(x).estimate(),held,String(i))
+  }
+  for(const otherDeal of [null,other]){
+    const x=example()
+    x.items[0].deal_id=otherDeal
+    x.items[0].cartons_on_hand=0
+    const view=local(x)
+    assert.deepEqual(await view.estimate(),held)
+    assert.equal(view.calls.includes('clients'),false)
+  }
+})
+
+test('保管料参考額 | 201件を再読。合計不変の訂正・料金変更・担当交代・月替わりは保留',async t=>{
+  const date=Date.parse('2025-12-30T00:00:00Z')
+  let now=date
+  t.mock.method(Date,'now',()=>now)
+  const x=example()
+  x.items=Array.from({length:201},(_,i)=>({...x.items[0],id:id(100+i)}))
+  const view=local(x)
+  assert.deepEqual(await view.estimate(),{state:'reference',scope:'company',month,basis:'current-cartons',storageJpy:21206})
+  assert.equal(view.calls.filter(n=>n==='inventory_items').length,4)
+  const changes:((x:Data)=>void)[]=[
+    x=>{x.items[0].cartons_on_hand=2;x.items[1].cartons_on_hand=1},
+    x=>x.items[0].deal_id=other,x=>x.company.storage_rate_config.monthly_per_carton=300,
+    x=>x.company.assigned_sales_ids=[],x=>x.deal.sales_user_id=other,x=>x.agreement.seq++,
+    ()=>{now=Date.parse('2025-12-31T15:00:00Z')},
+  ]
+  for(const [i,change] of changes.entries()){
+    now=date
+    const y=example()
+    const session=local(y,(name,n)=>{if(name==='company-count' && n===2)change(y)})
+    assert.deepEqual(await session.estimate(),held,String(i))
+  }
 })

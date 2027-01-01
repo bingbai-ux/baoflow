@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
-import { readDeliveryBalance, readOrderStock, readOrderStockByPurchase } from '../src/lib/finance/delivery-balance'
+import { readDeliveryBalance, readOrderStock, readOrderStockByPurchase, readOrderSupplyByPurchase } from '../src/lib/finance/delivery-balance'
 
 const uuid=(n:number)=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0')
 const ref={clientId:uuid(1),dealId:uuid(2),agreementId:'signed',seq:1}
@@ -220,6 +220,107 @@ function withRequests(){
   }
   return s
 }
+
+function partialSupply(){
+  const s=withRequests(),{data}=s
+  const [arrived]=data.inbound_shipments
+  const posted=arrived.inbound_shipment_items[0]
+  posted.received_quantity=posted.expected_quantity=data.inventory_transactions[0].quantity_delta=30
+  data.inventory_items[0].quantity_on_hand=s.selected.quantity=20
+  Object.assign(arrived,{updated_at:arrived.received_at})
+  const transit=Object.assign(structuredClone(s.cancelled),{status:'in_transit',updated_at:'2027-01-06T11:00:00Z',
+    shipped_on:'2027-01-05',eta_date:'2027-01-08' as string|null})
+  const line=transit.inbound_shipment_items[0]
+  line.expected_quantity=10
+  line.item_id=s.selected.id
+  data.inbound_shipments.push(transit)
+  return {...s,transit,line}
+}
+const supply=(db:SupabaseClient)=>readOrderSupplyByPurchase(db,ref.dealId,uuid(4),today,received)
+
+test('補充前の分納 | 直送60、入庫30、輸送中10。予定と確保を二重計上せず、予定日不明と遅れを区別',async()=>{
+  const s=partialSupply(),{data,transit}=s
+  assert.deepEqual(await readOrderStockByPurchase(local(data,undefined,s.actor).db,ref.dealId,uuid(4),today,received),
+    {state:'held'})
+  for(const eta of ['2027-01-08',today,null,'2027-01-06']){
+    transit.eta_date=eta
+    const before=structuredClone(data),{db,requests}=local(data,undefined,s.actor)
+    const view=await supply(db)
+    assert.equal(view.state,'read')
+    const {stock}=view,review=stock.dispatchReview
+    assert.ok(review)
+    assert.deepEqual([view.direct.accepted,stock.received,stock.outbound,stock.onHand,stock.reserved,stock.available],
+      [60,30,10,20,4,16])
+    assert.deepEqual(review.inTransit,[{quantity:10,eta}])
+    assert.deepEqual(review.pending,{asOf:today,requestCount:2,requested:31,bookShortfall:15})
+    assert.equal(review.missingInputs.arrivals,eta && eta<today?'overdue':'missing')
+    assert.equal(review.next.record,'入庫予定')
+    assert.match(review.usage.reason,/不足.*使用量.*所要日数.*未入庫/)
+    if(eta && eta<today)assert.match(review.next.action,/受取記録/)
+    assert.deepEqual([stock.counted,stock.consumed,review.usage.quantity,review.usage.reorderBy],[null,null,null,null])
+    assert.doesNotMatch(JSON.stringify(view),/00000000-|actorId|request_id|consentId/)
+    assert.deepEqual(data,before)
+    assert.equal(requests.filter(r=>r.table==='inbound_shipments' && r.fields.includes('eta_date')).length,2)
+  }
+})
+
+test('補充前の分納 | 取消だけで残数を埋めず、代替便の実入庫と記帳を照合して初めて加算する',async()=>{
+  const {actor,data,transit}=partialSupply()
+  const load=()=>supply(local(data,undefined,actor).db)
+  transit.status='cancelled'
+  assert.deepEqual(await load(),{state:'held'})
+  const replacement=structuredClone(transit)
+  replacement.id=replacement.inbound_shipment_items[0].shipment_id=uuid(66)
+  replacement.inbound_shipment_items[0].id=uuid(67)
+  replacement.status='received'
+  replacement.received_by=actor
+  replacement.received_at=replacement.updated_at='2027-01-06T13:00:00Z'
+  replacement.inbound_shipment_items[0].received_quantity=10
+  data.inbound_shipments.push(replacement)
+  assert.deepEqual(await load(),{state:'held'})
+  data.inventory_items[0].updated_at=replacement.received_at
+  data.inventory_items[0].quantity_on_hand=30
+  data.inventory_transactions.push({...data.inventory_transactions[0],id:uuid(68),quantity_delta:10,
+    occurred_on:'2027-01-06',created_at:replacement.received_at})
+  const view=await load()
+  assert.equal(view.state,'read')
+  const review=view.stock.dispatchReview
+  assert.ok(review)
+  assert.deepEqual(review.inTransit,[])
+  assert.deepEqual([view.stock.received,view.stock.available,review.pending?.bookShortfall,review.usage.quantity],[40,26,5,null])
+  assert.equal(review.missingInputs.arrivals,'missing')
+  assert.equal(review.next.record,'出荷依頼')
+})
+
+test('補充前の分納 | 未着時の実数0・重複・別規格・移管・読取中の予定日変更を保留',async()=>{
+  type Supply=ReturnType<typeof partialSupply>
+  const changes:((s:Supply)=>void)[]=[
+    s=>s.line.received_quantity=0,
+    s=>s.line.item_id=null,
+    s=>s.line.item_id=uuid(80),
+    s=>s.line.quantity_unit='巻',
+    s=>s.line.expected_quantity++,
+    s=>s.transit.purchase_order_id=uuid(81),
+    s=>s.transit.client_id=uuid(82),
+    s=>s.transit.updated_at=today+'T00:00:00.000001Z',
+    s=>s.transit.eta_date='2027-02-29',
+    s=>s.transit.eta_date='2027-01-04',
+    s=>s.data.inbound_shipments.push(structuredClone(s.transit)),
+    s=>s.data.factory_purchase_orders[0].snapshot.spec_revision='other',
+    s=>s.data.factory_purchase_orders[0].status='cancelled',
+    s=>s.data.profiles[0].role='client',
+  ]
+  for(const [i,edit] of changes.entries()){
+    const s=partialSupply()
+    edit(s)
+    assert.deepEqual(await supply(local(s.data,undefined,s.actor).db),{state:'held'},String(i))
+  }
+  for(const change of [(s:Supply)=>s.transit.eta_date='2027-01-09',(s:Supply)=>s.data.deals[0].sales_user_id=uuid(83)]){
+    const s=partialSupply()
+    const {db}=local(s.data,(table,n)=>{if(table==='inbound_shipments' && n===2)change(s)},s.actor)
+    assert.deepEqual(await supply(db),{state:'held'})
+  }
+})
 
 test('分納の未確保31個に対し帳簿上26個。確保・出庫・取消を再照会し、不足5個を補充量にしない',async()=>{
   const {actor,data}=withRequests()
