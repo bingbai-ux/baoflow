@@ -123,8 +123,12 @@ test('営業 | 受付は現担当だけが閲覧し、原稿・連絡・受注�
     await t.test('案件のみで受付を参照。#11未提供でも調査でき、原稿なしとは判断しない',async()=>{
       calls.length=0
       assert.deepEqual(await inbox.intake(target.dealId),checked('allowed',1))
-      for(const source of ['sales_lead_deals','rpc/phase1_lead_growth','rpc/phase1_lead_evidence'])
+      for(const source of ['sales_lead_deals','rpc/phase1_lead_growth'])
         assert.equal(calls.filter(c=>c===source).length,1)
+      // First resolve the unpinned contact, then verify the assignment on
+      // both sides of the contact-specific decision.
+      assert.equal(calls.filter(c=>c==='deals').length,3)
+      assert.equal(calls.filter(c=>c==='rpc/phase1_lead_evidence').length,2)
       const count=calls.length
       assert.deepEqual(await inbox.open(target.dealId),{...restricted,state:'hold',next:null,reason:'unavailable'})
       assert.deepEqual(await inbox.intake(target as never),held('mismatch'))
@@ -230,6 +234,37 @@ test('営業 | 受付は現担当だけが閲覧し、原稿・連絡・受注�
       assert.equal(deleted.affectedRows,1)
       await pg.exec('set role authenticated')
       assert.deepEqual(await read({...target,lead:{...lead,version:pageSize+1}}),held('mismatch'))
+    }))
+    for(const during of [false,true])await t.test('案件だけの担当交替を確認'+(during?'中':'前')+'に検出',()=>variant(async()=>{
+      const move=async()=>{
+        await pg.exec('reset role')
+        const changed=await pg.query('update deals set sales_user_id=$1 where id=$2 and sales_user_id=$3',
+          [reviewer.actorId,target.dealId,sales.actorId])
+        assert.equal(changed.affectedRows,1)
+        await pg.exec('set role authenticated')
+      }
+      if(during)controls.afterGrowth=move
+      else await move()
+      assert.deepEqual(await read(target),held('unassigned'))
+      controls.afterGrowth=undefined
+      assert.deepEqual(await inbox.next(target.dealId),noTask('担当を確認できません'))
+    }))
+    await t.test('照会中に同じ会社の別窓口だけが許諾。元の窓口の許諾に読み替えない',()=>variant(async()=>{
+      await pg.exec('reset role')
+      await pg.query("insert into client_contacts(id,client_id,name,email,is_primary) values($1,$2,'別窓口','alternate@example.invalid',false)",
+        [id(866),clientId])
+      await pg.exec('set role authenticated')
+      const contact=await crm.one<{id:string;tag:string}>(`select c->>'id' as id,c->>'tag' as tag
+        from jsonb_array_elements(phase1_lead_evidence($1,$2,null,null)->'contacts') c where c->>'id'=$3`,
+        [leadId,clientId,id(866)])
+      controls.afterGrowth=async()=>{
+        controls.afterGrowth=undefined
+        assert.equal(await crm.record(lead,1,{...evidence,contact_id:contact.id,contact_tag:contact.tag}),2)
+      }
+      assert.deepEqual(await inbox.intake(target.dealId),held('stale'))
+      assert.equal(await crm.growth(sales,lead),'unknown')
+      assert.equal(await crm.growth(sales,{...lead,contactId:contact.id}),'allowed')
+      assert.deepEqual(await inbox.next(target.dealId),noTask('営業案内は保留'))
     }))
     await t.test('許可の照合中に停止。旧版を拒否し、新版は停止、再開後も旧版を使わない',()=>variant(async()=>{
       controls.afterGrowth=async()=>{await crm.record(lead,1,{...evidence,stopped:true})}

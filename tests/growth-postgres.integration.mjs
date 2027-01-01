@@ -491,7 +491,8 @@ async function stoppedBeforeAcknowledgement(project){
 
 // The two real #9 writers know nothing about the in-process authorization
 // counter. No synthetic archive withdrawal is issued by the other backend.
-async function crmWithdrawal(project,reopen=false){
+async function crmWithdrawal(project,scenario='handoff'){
+  const reopen=scenario==='reopen'
   const first=session(project),second=session(project)
   try{
     step='isolated CRM and job setup'
@@ -551,8 +552,8 @@ async function crmWithdrawal(project,reopen=false){
       status:'done',result:sample.event.eventId,attempts:1,units:2})
 
     let approved
-    if(reopen){
-      step='CRM approval before reopening'
+    if(reopen || scenario==='project'){
+      step='CRM approval before assignment check'
       approved=await worker.review()
     }else{
       step='review waits for an uncommitted CRM transfer'
@@ -570,6 +571,23 @@ async function crmWithdrawal(project,reopen=false){
     assert.deepEqual(await receipt(left),saved)
 
     const view=()=>sample.worker(left).flow.reopen(sample.event,sales)
+    if(scenario==='project'){
+      step='project reassigned independently of the original enquiry'
+      await second.sql('begin')
+      assert.equal(await second.sql(`update deals set sales_user_id='${reviewer.actorId}'
+        where id='${sample.target.dealId}' and sales_user_id='${sales.actorId}' returning id`),sample.target.dealId)
+      const releasing=worker.handoff().then(()=>null,error=>error)
+      await waitForLock(second,pid)
+      await second.sql('commit')
+      const refused=await releasing
+      assert.ok(refused instanceof CrmReadError && refused.reason==='mismatch')
+      assert.equal(await writer.growth(sales,lead),'allowed')
+      assert.deepEqual(await receipt(left),{...saved,held:true})
+      await assert.rejects(view())
+      assert.equal(await first.sql("select count(*) from bao_jobs.work"),'1')
+      assert.deepEqual(await receipt(left),{...saved,held:true})
+      return
+    }
     if(!reopen){
       step='bounded wait for a stop on another company sharing the same contact'
       const shared=await sharedRecipient(left,writer,sample)
@@ -624,7 +642,9 @@ async function crmWithdrawal(project,reopen=false){
 
 await isolated(crmWithdrawal)
 console.log('PASS CRM save: transfer rollback, cross-company shared contact timeout and cross-enquiry stop commit, 3 verified waits. One completed draft, original verdict preserved, 0 handoffs even after regrant. Sandbox removed.')
-await isolated(project=>crmWithdrawal(project,true))
+await isolated(project=>crmWithdrawal(project,'project'))
+console.log('PASS CRM assignment / one handoff waited for a separate project transfer. Enquiry still allowed, original verdict preserved, no handoff or reopening.')
+await isolated(project=>crmWithdrawal(project,'reopen'))
 console.log('PASS CRM reopen: waited for #9 stop rollback and commit on another enquiry. Original review preserved, no text after stop or regrant. Sandbox removed.')
 await isolated(marketing)
 await isolated(salesWithdrawal)

@@ -130,18 +130,18 @@ async function inspect(target:CrmTarget|string,identify:typeof staffForLeads,mod
     const cases=db.from('sales_lead_cases')
     const fields='archived,mismatched,missing_evidence,linked_at'
     const selection=mode==='task'?cases.select(`${fields},quoted,agreed`):cases.select(fields)
+    const readDeal=()=>db.from('deals').select('id,sales_user_id').eq('id',dealId)
+      .eq('client_id',clientId).eq('contact_id',contactId).gte('created_at',opened).lte('created_at',linked).maybeSingle()
     const [after,deal,record]=await Promise.all([
-      assigned(current,leadId,clientId,version),
-      db.from('deals').select('id,sales_user_id').eq('id',dealId).eq('client_id',clientId).eq('contact_id',contactId)
-        .gte('created_at',opened).lte('created_at',linked).maybeSingle(),
+      assigned(current,leadId,clientId,version),readDeal(),
       selection.eq('lead_id',leadId).eq('deal_id',dealId).maybeSingle(),
     ])
     if(before.phase!==after.phase||before.dueOn!==after.dueOn)throw new Hold('stale')
     if(deal.error||record.error)throw new Hold('unavailable')
-    if(!pinned&&deal.data?.sales_user_id!==actor)throw new Hold('unassigned')
     const c=record.data
     if(deal.data?.id!==dealId||c?.archived!==false||c.mismatched!==false||
       c.missing_evidence!==false||c.linked_at!==linked)throw new Hold('mismatch')
+    if(deal.data.sales_user_id!==actor)throw new Hold('unassigned')
     // The queue aggregates the entire enquiry. A sibling's quote or agreement
     // cannot determine the next task for this particular deal.
     let phase=after.phase
@@ -153,20 +153,26 @@ async function inspect(target:CrmTarget|string,identify:typeof staffForLeads,mod
     }
 
     const scope={p_lead_id:leadId,p_client_id:clientId}
+    // Consent can move to a different contact without changing the lead or
+    // the summary label. Compare revisions around the contact-specific read.
+    async function consent(){
+      const evidence=await db.rpc('phase1_lead_evidence',{...scope,p_before:1,p_request_id:null})
+      const state=evidence.data
+      if(evidence.error||!Number.isSafeInteger(state?.revision)||state.revision<0||
+        !Number.isSafeInteger(state?.leadVersion)||!Array.isArray(state.contacts))throw new Hold('unavailable')
+      if(state.leadVersion!==version)throw new Hold('stale')
+      if(!state.contacts.some((contact:{id:string})=>contact.id===contactId))throw new Hold('mismatch')
+      return {revision:state.revision as number,latest:decision(state.decision)}
+    }
+    const evidenceVersion=pinned?pinned.evidenceVersion:(await consent()).revision
     const result=await db.rpc('phase1_lead_growth',{...scope,p_contact_id:contactId})
     if(result.error)throw new Hold('unavailable')
     const permission=decision(result.data)
-    // No evidence history needed. The summary checks the lead version again,
-    // including ownership changes made during the contact-specific lookup.
-    const evidence=await db.rpc('phase1_lead_evidence',{...scope,p_before:1,p_request_id:null})
-    const state=evidence.data
-    if(evidence.error||!Number.isSafeInteger(state?.revision)||!Number.isSafeInteger(state?.leadVersion)||
-      !Array.isArray(state.contacts))throw new Hold('unavailable')
-    if(state.revision<0)throw new Hold('unavailable')
-    const evidenceVersion:number=pinned?pinned.evidenceVersion:state.revision
-    if(state.leadVersion!==version||state.revision!==evidenceVersion)throw new Hold('stale')
-    if(!state.contacts.some((contact:{id:string})=>contact.id===contactId))throw new Hold('mismatch')
-    const latest=decision(state.decision)
+    const [{revision,latest},confirmed]=await Promise.all([consent(),readDeal()])
+    if(revision!==evidenceVersion)throw new Hold('stale')
+    if(confirmed.error)throw new Hold('unavailable')
+    if(confirmed.data?.id!==dealId)throw new Hold('mismatch')
+    if(confirmed.data.sales_user_id!==actor)throw new Hold('unassigned')
     if((permission==='allowed'&&(!evidenceVersion||latest!=='allowed'))||
       (latest==='stopped'&&permission!=='stopped'))throw new Hold('stale')
     return {...restricted,status:'checked',permission,...after,phase,evidenceVersion} as const

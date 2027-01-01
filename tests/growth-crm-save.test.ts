@@ -110,6 +110,27 @@ test('営業の保存 | #9 相談・許諾と #11 の完了記録を審査・引
         catch(error){await db.exec('rollback to savepoint storage_call;release savepoint storage_call');throw error}
       },
     }
+    for(const stage of ['審査','引渡し'])await t.test(stage+'の保存中に案件だけが移管されても保留',async()=>{
+      await db.exec('begin')
+      try{
+        let saving=false,changes=0
+        const owner=worker(intercept(fixture,async()=>{
+          if(!saving)return
+          const changed=await db.query('update deals set sales_user_id=$1 where id=$2 and sales_user_id=$3',
+            [reviewer.actorId,target.dealId,sales.actorId])
+          assert.equal(changed.affectedRows,1)
+          changes++
+        },()=>false))
+        await owner.prepare()
+        if(stage==='引渡し')await owner.review()
+        const saved=await receipt(db)
+        saving=true
+        await assert.rejects(stage==='引渡し'?owner.handoff():owner.review(),
+          e=>e instanceof CrmReadError && e.reason==='mismatch')
+        assert.equal(changes,1)
+        assert.deepEqual(await receipt(db),{...saved,held:true})
+      }finally{await db.exec('rollback')}
+    })
     await t.test('別法人で同じメールの停止が届くと旧審査を再利用できない',async()=>{
       await db.exec('begin')
       try{

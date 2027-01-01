@@ -61,7 +61,7 @@ async function permitted(tx:Transaction,b:Binding,target:CrmTarget,row:Saved,sub
   const match=await tx.query(`select l.id from public.sales_leads l
     join public.clients company on company.id=l.client_id
     join public.client_contacts recipient on recipient.id=$3 and recipient.client_id=company.id
-    join public.deals d on d.id=$4 and d.client_id=company.id and d.contact_id=recipient.id
+    join public.deals d on d.id=$4 and d.client_id=company.id and d.contact_id=recipient.id and d.sales_user_id=$5
     join public.profiles writer on writer.id=l.owner_id and writer.id=auth.uid() and writer.role='sales'
     join public.profiles reviewer on reviewer.id=$6 and reviewer.role='admin'
     where l.id=$1 and l.client_id=$2 and l.owner_id=$5 and l.version=$7

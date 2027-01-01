@@ -51,6 +51,7 @@ export async function readCrmFields(db:Reader, actor:StaffScope, target:CrmTarge
       join sales_lead_events b on b.lead_id=q.id and b.deal_id=c.deal_id and b.action='project'
         and b.version>e.version and b.version<=q.version and b.created_at=c.linked_at
       join deals d on d.id=c.deal_id and d.client_id=q.client_id and d.contact_id=$5
+        and (p.role='admin' or d.sales_user_id=q.owner_id)
       cross join lateral phase1_lead_evidence(q.id,q.client_id,null,null) ev(data)
       left join order_agreements a on a.deal_id=d.id and a.status='agreed'
      where q.id=$6 and q.client_id=$7 and q.version=$8 and q.phase in ('deal','quote','contract','repeat')
