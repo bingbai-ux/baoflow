@@ -61,7 +61,8 @@ function checkedCarton({variant,quote,purchase}:Originals){
 function match(tx:CustomerTransaction,visible:Delivery,sourceId:string){
   const {records,source}=tx
   const {owner,line,orderId}=visible
-  requireMatch(source==='synthetic' && records)
+  // Also reject an untyped adapter trying to enable the fixture-only path.
+  requireMatch(source==='synthetic' && records && tx.isolatedDraftRecovery===undefined)
   const {agreement,offer,variant}=records
   const ref={clientId:owner.clientId,dealId:sourceId,agreementId:line.agreement,
     seq:agreement.seq,offerId:offer.id,round:offer.round}

@@ -13,6 +13,7 @@ type Database=Pick<Awaited<ReturnType<typeof createClient>>,'auth'|'rpc'|'from'>
 type Document={id:string;company_id:string;deal_id:string;document_type:string;status:string;stage:string;total:string}
 type Packet={
   id:string;client_id:string;deal_id:string;document_type:string;status:string;approval_packet_id:string|null
+  document_id:string;original:string;kind:string
   agreement:string;revision:string;issuer:string;lines:unknown;subtotal:string;tax:string;total:string
   terms:unknown;origin:unknown;replaces:unknown;reprices:unknown;carry:unknown;reissue:unknown
 }
@@ -65,6 +66,7 @@ async function documents(db:Database,company:string,deal:string,invoiceId:string
       .eq('company_id',company).eq('deal_id',deal).order('id').range(0,1).returns<Document[]>(),
     db.from('client_document_packets').select(
       'id,client_id,deal_id,document_type,status,approval_packet_id,agreement:snapshot->>agreement_id,'+
+      'document_id,original:snapshot->>document_id,kind:snapshot->>type,'+
       'revision:snapshot->>revision,issuer:snapshot->company->>id,lines:snapshot->lines,'+
       'subtotal:snapshot->>subtotal,tax:snapshot->>tax,total:snapshot->>total,terms:snapshot->payment_conditions,'+
       'origin:snapshot->payment_origin_packet_ids,replaces:snapshot->>replaces_packet_id,'+
@@ -78,14 +80,15 @@ async function documents(db:Database,company:string,deal:string,invoiceId:string
   const read=(kind:'quotation'|'invoice')=>{
     const p=issued.find(row=>row.document_type===kind),d=rows.find(row=>row.document_type===kind)
     requireFact(p && d && uuid(p.id) && p.id===d.id && d.company_id===company && p.client_id===company &&
+      uuid(p.document_id) && p.original===p.document_id && p.kind===kind &&
       d.deal_id===deal && p.deal_id===deal && p.status==='active' && d.status==='active' &&
       d.stage===(kind==='invoice'?'settled':'approved') && value(d.total)===value(p.total))
-    return {id:p.id,approval:p.approval_packet_id,line:edition(p)}
+    return {id:p.id,original:p.original,approval:p.approval_packet_id,line:edition(p)}
   }
   const quote=read('quotation'),invoice=read('invoice')
-  requireFact(quote.id!==invoice.id && quote.approval===null && invoice.approval===quote.id &&
+  requireFact(quote.id!==invoice.id && quote.original!==invoice.original && quote.approval===null && invoice.approval===quote.id &&
     invoice.id===invoiceId && stableStamp([invoice.line])===stableStamp([quote.line]))
-  return {quoteId:quote.id,invoiceId,line:invoice.line}
+  return {quoteId:quote.id,invoiceId,line:invoice.line,originals:[quote.original,invoice.original]}
 }
 
 async function delivered(db:Database,actor:string,sourceId:string){

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { PGlite } from '@electric-sql/pglite'
 import { createClient } from '@supabase/supabase-js'
-import { repeatSelection } from '../src/lib/commerce/cart-store'
+import { emptyBasket, readBasket, repeatSelection, saveBasket } from '../src/lib/commerce/cart-store'
 import { confirmCheckout, reviewCart, selectLine } from '../src/lib/commerce/checkout'
 import { bindCustomerReorder, readCustomerReorderReceipt, type CustomerReorderTransact } from '../src/lib/commerce/customer-reorder'
 import { readDeliveredSource } from '../src/lib/commerce/delivered-source'
@@ -22,8 +22,10 @@ const terms={mode:'half_prepaid',balance_due:'after_delivery',upfront_jpy:'1394'
 const expected={state:'read',quantity:100,unit:'個',previousTotalJpy:2787,receivedCount:3,canReorder:false}
 
 function packet(kind:'invoice'|'quotation'){
-  return {id:kind==='invoice'?invoice:quote,client_id:company,deal_id:deal,document_type:kind,
+  const document_id=kind==='invoice'?id(15):id(16)
+  return {id:kind==='invoice'?invoice:quote,document_id,client_id:company,deal_id:deal,document_type:kind,
     status:'active',approval_packet_id:kind==='invoice'?quote:null,snapshot:{
+      document_id,type:kind,
       agreement_id:id(7),revision:id(8),company:{id:id(9)},payment_conditions:{...terms},
       subtotal:'2533.00',tax:'254.00',total:'2787',
       lines:[{name:'合成紙カップ',variant:'350ml',quote_id:id(10),variant_id:id(11),
@@ -170,6 +172,7 @@ test('同じ金額のまま両書類の版が変わった場合、再認証・�
     [account,x=>x.account.payload.dates[deal].actualOn='2027-01-04'],
     [documents,x=>x.documents[0].stage='pending'],
     [packets,x=>x.packets.forEach(p=>p.snapshot.revision=id(44))],
+    [packets,x=>x.packets[0].snapshot.document_id=x.packets[0].document_id=id(46)],
     [packets,x=>x.packets.forEach(p=>p.snapshot.lines[0].quote_id=id(45))],
     [queue,x=>x.orders[0].plans[0].updated='2027-01-04T10:00:00Z'],
   ] as [string,Change][]){
@@ -186,6 +189,7 @@ test('同じ金額のまま両書類の版が変わった場合、再認証・�
 
 // The signed records and assigned catalog are independent of the two customer
 // packets. No purchase, payment, database or browser storage is used.
+type CustomerTx=Parameters<Parameters<CustomerReorderTransact>[2]>[0]
 function customer(){
   const x=example(),target=id(100),revision=id(8),variantId=id(11),quoteId=id(10)
   const {offerId,seq,round,invoice:amounts}=order100
@@ -223,6 +227,7 @@ function customer(){
   })
   const rows:(CheckedDraft & {historyReview:string})[]=[]
   const state={connected:local(x),scope:{...buyer},assigned:target,now:shop.nowMs,privateReads:0,
+    flags:{} as Pick<CustomerTx,'isolatedDraftRecovery'>,
     owners:[] as unknown[],readIssued:undefined as HistoryTransaction['readIssued'],receiptReads:0,
     issued:0,saves:0,signable:true,loseReply:false,afterSave:()=>{},source:'synthetic' as const}
   const transact:CustomerReorderTransact=async(owner,sourceId,run)=>{
@@ -230,7 +235,7 @@ function customer(){
     state.owners.push([owner,sourceId])
     const staged:typeof rows=[]
     const result=await run({
-      source:state.source,records,readIssued:state.readIssued,
+      ...state.flags,source:state.source,records,readIssued:state.readIssued,
       current:async()=>({scope:state.scope,choices:[structuredClone(shop)],
         assignment:{actorId:actor,clientId:company,dealId:state.assigned},
         deal:{id:target,client_id:company,simple_status:'quoting',archived_at:null}}),
@@ -619,11 +624,18 @@ async function lostSession(){
 test('担当側の受付と取消を別端末・再認証・元の番号照会で共通に再確認し、再送しない',async t=>{
   type Data=Awaited<ReturnType<typeof lostSession>>
   const changes:Record<string,(d:Data)=>void>={
+    '通常の顧客接続に旧演習の設定が混入':d=>{
+      // @ts-expect-error The runtime must also reject a misconfigured untyped adapter.
+      d.state.flags={isolatedDraftRecovery:true}
+    },
     '発行元の読取なし':d=>d.state.readIssued=undefined,
     '受付なし':d=>d.state.readIssued=async()=>({count:0,rows:[]}),
     '同じ受付の重複':d=>d.state.readIssued=async()=>({count:2,rows:[d.link,d.link]}),
     '取消と再発行':d=>d.state.readIssued=async()=>({count:2,rows:[{...d.link,status:'cancelled'},d.link]}),
     '書類再発行':d=>Object.assign(d.x.packets[1].snapshot,{reissue_kind:'replacement'}),
+    '請求の原本が別書類':d=>d.x.packets[0].snapshot.document_id=id(97),
+    '見積に請求書の写し':d=>d.x.packets[1].snapshot.type='invoice',
+    '見積の原本欠落':d=>Reflect.deleteProperty(d.x.packets[1].snapshot,'document_id'),
     '保存後に複数明細':d=>d.rows[0]={...d.rows[0],lines:[d.rows[0].lines[0],d.rows[0].lines[0]]},
     '取消':d=>d.state.readIssued=async()=>({count:1,rows:[{...d.link,status:'cancelled'}]}),
     '照会中に取消':d=>{
@@ -662,6 +674,52 @@ test('担当側の受付と取消を別端末・再認証・元の番号照会�
     assert.deepEqual([d.x,d.records,d.signed,d.basis,d.shop,rows,intent,pending],before)
     assert.deepEqual([state.saves,state.issued,rows.length],[1,1,1])
   })
+})
+
+test('同額で発行書類だけが差し替われば復旧を保留。同じ明細の通常カートを変更しない',async t=>{
+  const d=await lostSession()
+  // Exercise the real cart serializer and reader. Only the browser's key/value
+  // store is in memory; count writes even if the same value is written again.
+  const previous=Object.getOwnPropertyDescriptor(globalThis,'indexedDB')
+  const rows=new Map<string,unknown>()
+  let writes=0
+  const db={close(){},transaction(){
+    const tx={oncomplete(){},objectStore:()=>({
+      get(key:string){
+        const op={result:structuredClone(rows.get(key)),onsuccess(){}}
+        queueMicrotask(()=>{op.onsuccess();tx.oncomplete()})
+        return op
+      },
+      put(value:unknown,key:string){writes++;rows.set(key,structuredClone(value))},
+    })}
+    return tx
+  }}
+  Object.defineProperty(globalThis,'indexedDB',{configurable:true,value:{open(){
+    const op={result:db,onsuccess(){}}
+    queueMicrotask(()=>op.onsuccess())
+    return op
+  }}})
+  t.after(()=>{
+    if(previous)Object.defineProperty(globalThis,'indexedDB',previous)
+    else Reflect.deleteProperty(globalThis,'indexedDB')
+  })
+  const entry=selectLine(d.shop,100,null)
+  assert.equal(entry.state,'line')
+  await saveBasket(d.shop,{...emptyBasket,revision:1,lines:[entry]})
+  const before=await readBasket(d.shop,[d.shop])
+  assert.deepEqual(before.lines[0].selection,d.intent.lines[0])
+  assert.ok(before.lines[0].stamp)
+  const original=d.x.packets[0].document_id
+  const receipt=await d.receipt()
+  assert.equal(receipt.state,'review')
+  d.x.packets[0].document_id=d.x.packets[0].snapshot.document_id=id(97)
+  assert.deepEqual(await d.receipt(),{state:'held'})
+  assert.equal(await d.open().recover(d.pending),null)
+  assert.equal(await d.port.status(d.pending.requestId),null)
+  d.x.packets[0].document_id=d.x.packets[0].snapshot.document_id=original
+  assert.deepEqual(await d.receipt(),receipt)
+  assert.deepEqual(await readBasket(d.shop,[d.shop]),before)
+  assert.deepEqual([writes,d.state.saves,d.rows.length],[1,1,1])
 })
 
 test('新規受付の返答が届いても発行元を読めない間は再確認を保留。同じ記録が戻れば再送せず復旧',async()=>{
