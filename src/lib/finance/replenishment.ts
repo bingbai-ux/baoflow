@@ -41,6 +41,7 @@ export interface ReplenishmentReader {
 export interface PurchaseReplenishmentReader {
   source:'record'
   from:string
+  bound?():boolean
   current(purchase:Purchase):Promise<(Omit<Evidence,'source'> & Readonly<{
     source:'record';invalidated:AbortSignal;itemLines?:readonly InboundItem[];declaration?:true
     adopted:Balance['holding'] & Readonly<{
@@ -132,6 +133,10 @@ function checkArrivals({plans,observedAt,remainder}:PurchaseRegister,ref:Purchas
 // reader then rechecks reservations, movements, receipts and assignment.
 export async function prepareReplenishment(reader:SupplyReader,ref:Purchase,register:PurchaseRegister){
   const record=reader.source==='record'
+  const bound=record?reader.bound:undefined
+  const current=reader.current
+  const active=()=>reader.source==='record'&&reader.current===current&&reader.bound===bound&&
+    (!bound||bound.call(reader))
   const guards:AbortSignal[]=[]
   const nowMs=()=>reader.source==='record'?Date.now():reader.nowMs()
   const load=async()=>{
@@ -140,7 +145,7 @@ export async function prepareReplenishment(reader:SupplyReader,ref:Purchase,regi
       check(row?.source==='synthetic',reason)
       return structuredClone(row)
     }
-    check(typeof window==='undefined' && ref.from===reader.from && ref.asOf===todayInJapan(),reason)
+    check(typeof window==='undefined' && active() && ref.from===reader.from && ref.asOf===todayInJapan(),reason)
     const row=await reader.current({...ref})
     check(row?.source==='record' && row.invalidated instanceof AbortSignal && !row.invalidated.aborted,reason)
     const {invalidated,...data}=row
@@ -194,7 +199,7 @@ export async function prepareReplenishment(reader:SupplyReader,ref:Purchase,regi
     }
     const now=nowMs()
     check(amount(now) && now>=start && (!record || guards.length===2 &&
-      !guards.some(s=>s.aborted) && reader.source==='record' && reader.from===ref.from && ref.asOf===todayInJapan()),reason)
+      !guards.some(s=>s.aborted) && active() && reader.from===ref.from && ref.asOf===todayInJapan()),reason)
     // Still verify consent, history and count when dates are missing. No
     // projected shortage, quantity or deadline is released in that case.
     const basis=observedAt?{kind:'approved' as const,observedAt,receivedAt:todayReceipt?.receivedAt,

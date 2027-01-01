@@ -658,6 +658,14 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
         assert.deepEqual(await inspect(same,undefined,actor,resolve),held)
         assert.match(await display(all,orderId,same),hidden)
       }finally{select('CUP-2','spec2')}
+      // The first order's stock has already been reread. A new owner
+      // supplying the identical quantity and revision cannot take its place.
+      const originalWarehouse=first.warehouse
+      assert.deepEqual(await inspect(twoOrders(),(name,n)=>{
+        if(name==='inventory_transactions'&&n===4)first.warehouse=key=>originalWarehouse(key)
+      },actor,resolve),held)
+      assert.notEqual(first.warehouse,originalWarehouse)
+      first.warehouse=originalWarehouse
       assert.deepEqual(await inspect(twoOrders(),(name,n)=>{
         if(name==='inventory_transactions'&&n===4)stopped.abort()
       },actor,resolve),held)

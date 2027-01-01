@@ -76,15 +76,30 @@ export function bindStockUsageCatalog(scope:Report['buyer'],purchase:Purchase,se
 
 const reason='発注・在庫の版・利用許可と補充の記録元を確認してください'
 export function createSupplyReader(from:string,records:SupplyRecords):PurchaseReplenishmentReader{
+  return bindSupply(from,records,records)
+}
+
+// Keep the actual owners, not forwarding functions which can silently
+// switch to another stocktake or consent provider between the two reads.
+function bindSupply(from:string,records:SupplyRecords|PurchaseSupplyRecords,
+  arrivals:Pick<SupplyRecords,'inbound'>):PurchaseReplenishmentReader{
+  const {permission,catalog,warehouse,planning}=records
+  const {inbound}=arrivals
+  const receiving='receiving' in records?records.receiving:undefined
+  let consumption:SupplyRecords['usage']|undefined
   const configured=records.declaration
   const byPermission=typeof configured==='object'&&configured!==null
   const declaration=byPermission?configured.byPermission:configured
-  const bound=()=>records.declaration===configured&&(!byPermission||configured.byPermission===declaration)
-  return {source:'record',from,async current(purchase){
+  const bound=()=>records.permission===permission&&records.catalog===catalog&&records.warehouse===warehouse&&
+    records.planning===planning&&(!consumption||records.usage===consumption)&&
+    arrivals.inbound===inbound&&(records===arrivals||'receiving' in records&&records.receiving===receiving)&&
+    records.declaration===configured&&(!byPermission||configured.byPermission===declaration)
+  return {source:'record',from,bound,async current(purchase){
     if(typeof window!=='undefined'||!isoDay(from)||purchase.from!==from)return null
     const key=structuredClone(purchase),stamp=stableSnapshot(key)
     const guards:AbortSignal[]=[]
     async function read<T>(owner:Read<T>){
+      check(bound(),reason)
       const part=await owner.call(records,{...key})
       check(part && part.invalidated instanceof AbortSignal && !part.invalidated.aborted &&
         stableSnapshot(part.purchase)===stamp && part.record!=null,reason)
@@ -94,7 +109,7 @@ export function createSupplyReader(from:string,records:SupplyRecords):PurchaseRe
     try{
       // Do not ask for the customer's consumption before checking the
       // current grant to this salesperson. estimateUsage rechecks it at use.
-      const {buyer,authority:a,stopped}=await read(records.permission)
+      const {buyer,authority:a,stopped}=await read(permission)
       const now=Date.now()
       check(stopped===false && a?.active===true && a.purpose==='replenishment' &&
         buyer.role==='client' && id(buyer.actorId) && buyer.actorId===a.actorId &&
@@ -103,7 +118,7 @@ export function createSupplyReader(from:string,records:SupplyRecords):PurchaseRe
         id(a.consentId) && amount(a.consentRevision,1) && id(a.evidenceId) && id(a.locationId) &&
         amount(a.fromMs) && amount(a.untilMs) && a.fromMs<=now && now<a.untilMs,reason)
       const [{adopted,master,offer},{count,links},{ordersVerified,arrivals,itemLines},plan]=await Promise.all([
-        read(records.catalog),read(records.warehouse),read(records.inbound),read(records.planning),
+        read(catalog),read(warehouse),read(inbound),read(planning),
       ])
       check(ordersVerified===true && Array.isArray(arrivals) && arrivals.every(row=>sameHolding(a,row)) && Array.isArray(links) &&
         count?.verified===true && amount(count.quantity) && id(count.evidenceId) && count.asOf===key.asOf &&
@@ -117,7 +132,8 @@ export function createSupplyReader(from:string,records:SupplyRecords):PurchaseRe
       if(expected.source!=='declared-estimate'){
         check((configured===undefined||byPermission)&&a.scope==='stock-item'&&expected.scope===a.scope&&
           (expected.source==='pos'||expected.source==='dispatch-estimate'),reason)
-        const usage=await read(records.usage)
+        consumption??=records.usage
+        const usage=await read(consumption)
         check(usage.signal?.source===expected.source,reason)
         signal=usage.signal
         history=usage.history
@@ -219,10 +235,7 @@ export function issuedCaseSupply({salesId,dealId,from}:Omit<Assignment,'orderId'
 // an open shipment without changing this PO or the posted stock version.
 function purchaseReader(db:SupabaseClient,dealId:string,orderId:string,from:string,
   records:PurchaseSupplyRecords){
-  return createSupplyReader(from,{
-    permission:p=>records.permission(p),catalog:p=>records.catalog(p),warehouse:p=>records.warehouse(p),
-    usage:p=>records.usage(p),planning:p=>records.planning(p),
-    get declaration(){return records.declaration},
+  return bindSupply(from,records,{
     async inbound(purchase){
       const proof=await records.receiving({...purchase})
       check(proof && !proof.invalidated.aborted && stableSnapshot(proof.purchase)===stableSnapshot(purchase) &&
