@@ -79,7 +79,9 @@ export async function verifyOrderStock({staff,colleague,client,foreign,orderId,c
   // to stock must fit the remaining 40, including concurrent receipts.
   const rejected=await inbound(41)
   check(rejected.error?.message==='Allocation exceeds QC approved cumulative quantity' && !rejected.data,'direct and stored units counted twice')
-  const selected=(actor=staff,order=orderId,asOf=today,from)=>readOrderStockByPurchase(actor,dealId,order,asOf,from)
+  // Inspection timestamps belong to the Tokyo day. Keep the dated
+  // movement window on the original posting date, including before 09:00.
+  const selected=(actor=staff,order=orderId,asOf=through,from)=>readOrderStockByPurchase(actor,dealId,order,asOf,from)
   const supply=(actor=staff,asOf=cutoff,order=orderId)=>readOrderSupplyByPurchase(actor,dealId,order,asOf,today)
   const held=result=>check(same(result,{state:'held'}),'unverified or changed evidence')
   const month='2025-03'
@@ -165,8 +167,8 @@ export async function verifyOrderStock({staff,colleague,client,foreign,orderId,c
   held(await estimate(staff,month))
   held(await invoice(staff,orderId,current))
   const opened=await snapshot()
-  const view=(version=opened,actor=staff,source=ref)=>readOrderStock(actor,source,today,version)
-  const paired=async (version=opened,asOf=today,from)=>{
+  const view=(version=opened,actor=staff,source=ref)=>readOrderStock(actor,source,through,version)
+  const paired=async (version=opened,asOf=through,from)=>{
     const direct=await readOrderStock(staff,ref,asOf,version,from)
     const result=await selected(staff,orderId,asOf,from)
     check(direct.state==='read' && result.state==='read' && same(direct,result),'purchase selection agrees with explicit inventory version')
@@ -220,7 +222,13 @@ export async function verifyOrderStock({staff,colleague,client,foreign,orderId,c
     check(same(await paired(next),expected(0,true)),'outbound and released hold')
     await dispatch(next,cutoff,today,10,0)
     // A stock snapshot after the requested cutoff cannot prove a prior zero.
-    await dispatch(next,today,plus(today,-1),null,0)
+    if(through===today)await dispatch(next,today,plus(today,-1),null,0)
+    else{
+      // Yesterday's UTC observation predates the local inspection day.
+      // Both selectors must withhold it instead of returning a prior zero.
+      held(await readOrderStock(staff,ref,today,next,plus(today,-1)))
+      held(await selected(staff,orderId,today,plus(today,-1)))
+    }
   }
   // Pending requests are not reservations. Check the effect of further
   // requests and cancellation against the same selected purchase.

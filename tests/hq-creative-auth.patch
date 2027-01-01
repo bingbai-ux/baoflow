@@ -16,7 +16,13 @@ diff --git a/tests/growth-postgres.integration.mjs b/tests/growth-postgres.integ
 +    localReview={project,status,testEnv,outcome}
      assert.match(project,/^bao-check-[a-f0-9]{12}$/)
      if(withLogin)await run(project,await fixtureStaff(status,sales),
-@@ -1638,5 +1643,7 @@
+@@ -1308,4 +1313,5 @@
+             [dealId,ownerId,requestId])
+           assert.deepEqual(closed.rows,[{id:dealId}])
++          await localReview.withdraw?.()
+         })
+       if(creativeRevision){
+@@ -1638,7 +1644,11 @@
        await documents.sql(`set request.jwt.claim.sub='${sales.actorId}'`)
        const docsDb=exerciseConnection(documents.sql)
 -      revisedId=await returned.resume(proposed,fresh.identify,admin.identify,manager.identify,docsDb,creativeHold?'held':undefined)
@@ -24,8 +30,12 @@ diff --git a/tests/growth-postgres.integration.mjs b/tests/growth-postgres.integ
 +        (deal,review)=>exerciseCreativeScreen(localReview,deal,review,admin.identify,manager.identify,fresh.identify),
 +        (read,withdraw)=>exerciseCampaignScreen(localReview,dealId,admin.identify,manager.identify,fresh.identify,read,withdraw))
        assert.ok(revisedId&&revisedId!==creativeId)
++      assert.equal(localReview.finished,outcome==='adopted'?true:undefined)
      }finally{
-@@ -2170,6 +2177,6 @@
++      await localReview.cancel?.()
+       await documents.close()
+       await manager.signOut()
+@@ -2170,6 +2180,6 @@
  await isolated((project,seller,admin,manager)=>crmWithdrawal(project,'workflow',seller,admin,manager),'both')
  console.log(recoveryOnly?'PASS assigned recovery / two backends, one consultation and one expired attempt. Stop and transfer closed old grants. Explicit referral pending after new login. No generation or reservation.':
    creativeHold?'PASS creative hold / original and revision, two expense records. One hold after lost acknowledgement. No adoption, publication or contact.':

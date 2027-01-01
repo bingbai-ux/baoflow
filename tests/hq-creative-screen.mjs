@@ -45,8 +45,30 @@ export function exerciseCreativeScreen(config,dealId,desk,reviewer,manager,sales
   return screenCase(config,dealId,reviewer,manager,sales,desk,null)
 }
 
-export function exerciseCampaignScreen(config,dealId,reviewer,manager,sales,read,change){
-  return screenCase(config,dealId,reviewer,manager,sales,null,{read,change})
+// Leave the browser open while the rollback-only documents are retired.
+// The ordinary lookup is already disabled by the roster. Only the verified
+// transfer on the separate #9 connection can release the UI notification.
+// This local bridge is not a deployed subscription or a production SLA.
+export async function exerciseCampaignScreen(config,dealId,reviewer,manager,sales,read,change){
+  const opened=Promise.withResolvers(),transfer=Promise.withResolvers()
+  const observe=async()=>{
+    change('transferred')
+    opened.resolve()
+    assert.equal(await transfer.promise,true)
+  }
+  const pending=screenCase(config,dealId,reviewer,manager,sales,null,{read,change,observe})
+  config.cancel=async()=>{
+    transfer.resolve(false)
+    await pending.catch(()=>{}) // preserve the original fixture failure during cleanup
+  }
+  await Promise.race([opened.promise,pending.then(()=>stop('Expected open breakdown'))])
+  config.withdraw=async()=>{
+    assert.ok(!config.finished)
+    transfer.resolve(true)
+    await pending
+    config.finished=true
+    delete config.cancel
+  }
 }
 
 async function screenCase(config,dealId,reviewer,manager,sales,desk,campaign){
@@ -60,7 +82,7 @@ async function screenCase(config,dealId,reviewer,manager,sales,desk,campaign){
   const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim()
   assert.ok(root===git('rev-parse','--show-toplevel')&&git('log','-1','--format=%s')==='Ephemeral offline BAO review only'&&
     !git('diff','--name-only','HEAD')&&git('hash-object','src/app/(main)/deals/[id]/page.tsx')==='722330d2d284cd1c33da2666f168758e8b0d9d13'&&
-    git('hash-object','tests/growth-postgres.integration.mjs')==='a19bd2f4c8d5f587b6a95517b1a83b1cb6d1fd4e')
+    git('hash-object','tests/growth-postgres.integration.mjs')==='00ee792c231fa2c791abda5000deeab195f812b2')
   const runtime={
     BAO_TEST_PROJECT:project,BAO_TEST_REVIEW:'fixture',BAO_TEST_BUILT:'1',LOCAL_SUPABASE_URL:gate,
     NEXT_PUBLIC_APP_URL:base,NEXT_PUBLIC_SUPABASE_URL:gate,RESEND_API_KEY:'local-capture-only-no-provider-key',
@@ -155,10 +177,10 @@ async function screenCase(config,dealId,reviewer,manager,sales,desk,campaign){
     const role=localRole(page,users)
     if(campaign){
       stage='campaign'
-      await checkCampaignScreen({page,role,base,dealId,change:campaign.change})
+      await checkCampaignScreen({page,role,base,dealId,change:campaign.change,observe:campaign.observe})
       assert.deepEqual([reads,writes,bad,outside.length],[5,0,0,0])
       clean()
-      console.log('PASS HQ campaign screen / same ledger reopened after hold, open details cleared on return, reassignment withheld.')
+      console.log('PASS HQ campaign screen / same ledger reopened after hold, second connection closed assignment, open figures removed before navigation, no revival.')
       return
     }
     const section=page.locator('.creative-recheck')

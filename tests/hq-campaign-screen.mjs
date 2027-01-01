@@ -7,7 +7,7 @@ function check(ok){
   if(!ok)throw Error('Campaign screen mismatch')
 }
 
-export async function checkCampaignScreen({page,role,base,dealId,change}){
+export async function checkCampaignScreen({page,role,base,dealId,change,observe}){
   let stage='scope'
   try{
     check(base==='http://127.0.0.1:3200'&&/^[0-9a-f-]{36}$/.test(dealId))
@@ -139,7 +139,13 @@ export async function checkCampaignScreen({page,role,base,dealId,change}){
     if(capture)images.push(await page.screenshot({animations:'disabled'}))
 
     stage='transfer with open breakdown'
-    change('transferred')
+    await observe()
+    check(await dialog.isVisible()&&await section.count()===1&&!await page.evaluate(()=>document.hidden))
+    // The fixture host receives only a revocation, without an identifier
+    // or any numbers. Opening the ledger again still requires a server read.
+    await page.evaluate(()=>window.dispatchEvent(new Event('bao:campaign-invalidated')))
+    check(await section.count()===0&&await dialog.count()===0)
+    stage='page restored after transfer'
     await page.evaluate(()=>window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true})))
     check(await section.count()===0&&await dialog.count()===0)
     const resumed=await consult(()=>page.evaluate(()=>window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}))))
