@@ -311,6 +311,57 @@ test('本人が選んだ保存版だけで保管を比較し、旧版・撤回�
   assert.ok(withdrawn.state==='read'&&!withdrawn.usage)
   await held({...input,usage:{savedVersion:withdrawn.version}})
   assert.equal((await again.prepare(picks,'transfer')).state,'prepared')
+  await t.test('別の本人照会で日10個から20個に訂正・撤回しても、再比較で選択済みの100個と金額・梱包は変わらない',async t=>{
+    t.mock.timers.enable({apis:['Date'],now:state.now})
+    const purchase=rows.purchase[0],offer=purchase.review?.offers[0]
+    assert.ok(offer)
+    const view=bindPortalCheckout(db,dealId,{purchase:async()=>purchase,offer:async()=>offer},demand)
+    const editor=open()
+    assert.equal((await view.inspect()).state,'approved')
+    assert.equal((await editor.inspect()).state,'approved')
+    const selected=structuredClone(picks)
+    const prepared=await view.prepare(selected,'transfer')
+    assert.ok(prepared.state==='prepared'&&!prepared.canAccept&&prepared.totalJpy===2787)
+    const direct={item:0,planId:null,payment:'transfer',months:2} as const
+    const revise=async(text:string|null)=>{
+      const current=await editor.statement!(0,{kind:'read'})
+      assert.ok(current.state==='read')
+      const {version}=current
+      beforeCommit=()=>{}
+      try{
+        const result=await editor.statement!(0,text===null?{kind:'withdraw',version}:
+          {kind:'share',version,agreed:true,usage:{period:'day',text}})
+        // This issuer retires its transaction signal together with the old
+        // declaration. Confirm the committed revision by reading, never replay.
+        assert.deepEqual(result,{state:'recheck'})
+      }finally{beforeCommit=null}
+      const latest=await editor.statement!(0,{kind:'read'})
+      assert.ok(latest.state==='read'&&latest.version!==version)
+      assert.deepEqual(latest.usage,text===null?null:{period:'day',text})
+    }
+    const compare=async(text:string|null,required:number|null,days:number|null)=>{
+      const current=await view.readStatement!(0)
+      assert.ok(current.state==='read')
+      assert.deepEqual(current.usage,text===null?null:{period:'day',text})
+      const result=await view.compare({...direct,usage:text===null?null:{savedVersion:current.version}})
+      assert.ok(result.state==='comparison')
+      const option=result.rows.find(r=>r.quantity===selected[0].quantity)
+      assert.ok(option?.state==='estimate')
+      assert.deepEqual([result.demand.required,option.coverage?.days??null],[required,days])
+      assert.deepEqual([option.quantity,option.unitJpy,option.totalJpy,option.packing?.cartons],[100,25.33,2787,1])
+      assert.deepEqual(selected,picks)
+      assert.deepEqual(await view.prepare(selected,'transfer'),prepared)
+      return current.version
+    }
+    await revise('10')
+    const ten=await compare('10',600,10)
+    await revise('20')
+    assert.equal((await view.compare({...direct,usage:{savedVersion:ten}})).state,'blocked')
+    const twenty=await compare('20',1200,5)
+    await revise(null)
+    assert.equal((await view.compare({...direct,usage:{savedVersion:twenty}})).state,'blocked')
+    await compare(null,null,null)
+  })
   update('share')
   const latest=await again.statement!(0,{kind:'read'})
   assert.ok(latest.state==='read'&&latest.usage)
