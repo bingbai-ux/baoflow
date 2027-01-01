@@ -147,7 +147,7 @@ type Inbound={id:string;client_id:string;deal_id:string;purchase_order_id:string
     expected_quantity:number;received_quantity:number|null;received_cartons:number|null}>}
 
 // The PO is a direct link. Do not identify goods by their description, unit or
-// price. Only support one clean receipt into a dedicated item for this order.
+// price. Each consignment must be complete and use the same dedicated item.
 async function allocation(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,link:Allocation){
   const rows=await readPages<Inbound>((from,to)=>db.from('inbound_shipments').select(
     'id,client_id,deal_id,purchase_order_id,status,received_by,received_at,'+
@@ -155,7 +155,8 @@ async function allocation(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,l
     {count:'exact'}).eq('purchase_order_id',link.orderId).order('id').range(from,to).returns<Inbound[]>())
   check(!rows.error,mismatch)
   const ids=new Set<string>()
-  let receipt:Inbound|undefined
+  const postings=new Map<string,number|null>()
+  let total=0,itemId:string|undefined
   for(const plan of rows.rows){
     check(uuid(plan.id) && plan.client_id===item.client && plan.deal_id===item.deal &&
       plan.purchase_order_id===link.orderId && Array.isArray(plan.inbound_shipment_items) &&
@@ -171,34 +172,38 @@ async function allocation(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,l
         line.received_quantity===null && line.received_cartons===null,mismatch)
       continue
     }
-    check(!receipt && plan.status==='received' && uuid(plan.received_by) &&
-      uuid(line.item_id) && line.expected_quantity===link.due && line.received_quantity===link.due &&
+    check(plan.status==='received' && uuid(plan.received_by) && id(plan.received_at) &&
+      uuid(line.item_id) && line.received_quantity===line.expected_quantity &&
       (line.received_cartons===null || quantity(line.received_cartons)),mismatch)
-    receipt=plan
+    itemId??=line.item_id
+    total+=line.received_quantity
+    // #9 posts the receipt and the movement in the same transaction. Two
+    // indistinguishable postings cannot establish a one-to-one match.
+    const key=shipmentKey(plan.received_by,plan.received_at,line.received_quantity)
+    check(total<=link.due && !postings.has(key),mismatch)
+    postings.set(key,line.received_cartons)
   }
-  check(receipt,mismatch)
-  const itemId=receipt.inbound_shipment_items[0].item_id
+  check(total===link.due,mismatch)
   check(uuid(itemId) && rows.rows.every(p=>{
     const key=p.inbound_shipment_items[0].item_id
     return key===null || key===itemId
   }),mismatch)
-  return {receipt,plans:rows.rows,itemId}
+  return {postings,plans:rows.rows,itemId}
 }
 
 type Receipt=Awaited<ReturnType<typeof allocation>>
 async function snapshot(db:SupabaseClient,item:Version,link?:Allocation,initial?:Receipt){
   const [data,allocationView]=await Promise.all([records(db,item.id),initial??(link?allocation(db,item,link):null)])
   if(allocationView){
-    // #9 records the receipt and inbound movement in one transaction. No
-    // adjustment or additional receipt is attributable to this order here.
-    const {receipt}=allocationView
-    const [first,...rest]=data.movements
-    const [line]=receipt.inbound_shipment_items
-    check(allocationView.itemId===item.id && first.tx_type==='inbound' &&
-      first.deal_id===item.deal && first.created_by===receipt.received_by &&
-      id(receipt.received_at) &&
-      instantNs(first.created_at)===instantNs(receipt.received_at) && first.cartons_delta===line.received_cartons &&
-      first.quantity_delta===line.received_quantity && rest.every(m=>m.tx_type==='outbound'),mismatch)
+    check(allocationView.itemId===item.id && data.movements[0].tx_type==='inbound',mismatch)
+    const remaining=new Map(allocationView.postings)
+    for(const movement of data.movements){
+      if(movement.tx_type==='outbound')continue
+      check(movement.tx_type==='inbound' && movement.deal_id===item.deal && uuid(movement.created_by),mismatch)
+      const key=shipmentKey(movement.created_by,movement.created_at,movement.quantity_delta)
+      check(remaining.get(key)===movement.cartons_delta && remaining.delete(key),mismatch)
+    }
+    check(!remaining.size,mismatch)
   }
   return {data,plans:allocationView?.plans}
 }

@@ -124,6 +124,60 @@ const split={state:'read',unit:'個',ordered:100,
   stock:{received:40,outbound:10,onHand:30,reserved:4,available:26,consumed:null,counted:null,cartons:null,movementCount:2}}
 
 type Split=ReturnType<typeof splitOrder>
+
+// One PO, two separately received consignments on the same item. The
+// shipment id order does not imply a posting order.
+function twoReceipts(){
+  const s=splitOrder()
+  const {inventory_transactions:tx,inbound_shipments:shipments}=s.data
+  const first=shipments[0],a=first.inbound_shipment_items[0]
+  a.expected_quantity=a.received_quantity=tx[0].quantity_delta=20
+  const second=structuredClone(first)
+  second.id=second.inbound_shipment_items[0].shipment_id=uuid(61)
+  second.inbound_shipment_items[0].id=uuid(62)
+  second.received_at='2027-01-05T12:00:00.000001Z'
+  shipments.unshift(second,s.cancelled)
+  tx.splice(1,0,{...tx[0],id:uuid(63),created_at:second.received_at})
+  return s
+}
+
+test('同じ発注・品目への入庫20個を2回。2回目の到着と出荷を1件ずつ照合し、引当を再度引かない',async()=>{
+  const s=twoReceipts(),before=structuredClone(s.data)
+  const {db,requests}=local(s.data,undefined,s.actor)
+  const expected={...split,stock:{...split.stock,movementCount:3}}
+  assert.deepEqual(await readOrderStockByPurchase(db,ref.dealId,uuid(4),today),expected)
+  assert.equal(requests.filter(r=>r.table==='inbound_shipments').length,2)
+  assert.deepEqual(await readOrderStock(db,ref,today,s.selected),expected)
+  assert.deepEqual(s.data,before)
+})
+
+test('複数入庫で未着・数量の相殺・別品目・曖昧な時刻・重複・箱数不明への差替えは合計が同じでも保留',async()=>{
+  const changes:((s:Split)=>void)[]=[
+    s=>s.data.inbound_shipments[0].status='in_transit',
+    s=>s.data.inbound_shipments[0].inbound_shipment_items[0].received_quantity=null,
+    s=>s.data.inbound_shipments[0].inbound_shipment_items[0].item_id=uuid(64),
+    s=>s.data.inbound_shipments[0].inbound_shipment_items[0].received_cartons=0,
+    s=>s.data.inbound_shipments[0].received_by=uuid(66),
+    s=>s.data.inbound_shipments[0].inbound_shipment_items[0].id=uuid(9),
+    s=>s.data.inbound_shipments[0].inbound_shipment_items[0].expected_quantity=19,
+    s=>s.data.inbound_shipments[0].received_at=s.data.inventory_transactions[1].created_at=s.data.inventory_transactions[0].created_at,
+    s=>s.data.inventory_transactions[1].created_at=s.data.inventory_transactions[0].created_at,
+    s=>{s.data.inventory_transactions[0].quantity_delta++;s.data.inventory_transactions[1].quantity_delta--},
+    s=>{s.data.inventory_transactions[0].quantity_delta=40;s.data.inventory_transactions.splice(1,1)},
+  ]
+  for(const [i,change] of changes.entries()){
+    const s=twoReceipts()
+    change(s)
+    const {db}=local(s.data,undefined,s.actor)
+    assert.deepEqual(await readOrderStockByPurchase(db,ref.dealId,uuid(4),today),{state:'held'},String(i))
+  }
+  const s=twoReceipts()
+  const {db}=local(s.data,(table,n)=>{
+    if(table==='inbound_shipments'&&n===2)s.data.inbound_shipments[0].inbound_shipment_items[0].id=uuid(67)
+  },s.actor)
+  assert.deepEqual(await readOrderStock(db,ref,today,s.selected),{state:'held'})
+})
+
 test('案件画面の案件・発注番号から直送60、入庫40、出庫10、確保4を照会。版指定と同じ結果で原本不変',async()=>{
   const s=splitOrder()
   s.data.inbound_shipments.unshift(s.cancelled)
