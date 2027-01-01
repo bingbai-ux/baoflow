@@ -33,7 +33,8 @@ export function packageFor(holding:Holding,offer:CatalogOffer,master:StockMaster
 }
 function checkedPackage(holding:Holding,offer:CatalogOffer,master:StockMaster,basis:'synthetic'|'approved') {
   const {product,packing}=offer
-  check(matchesStockMaster(master,offer) && [holding.itemId,holding.locationId,holding.clientId].every(id) &&
+  check((basis==='synthetic'||basis==='approved') && matchesStockMaster(master,offer) &&
+    [holding.itemId,holding.locationId,holding.clientId].every(id) &&
     packing && fitsProduct(product,packing) && product.standard===true &&
     product.basis.kind===basis && packing.basis.kind===basis &&
     id(product.basis.reference) && id(packing.basis.reference) &&
@@ -127,8 +128,9 @@ type Rate = Readonly<{
 }>
 
 // Only verified actual usage can enter the reviewed reorder flow.
-export function forecastReplenishment(buyer:ClientScope,offer:CatalogOffer,balance:Balance,plan:Forecast) {
-  return outlook(buyer,offer,balance,plan,null)
+export function forecastReplenishment(buyer:ClientScope,offer:CatalogOffer,balance:Balance,plan:Forecast,
+  basis:'synthetic'|'approved'='synthetic') {
+  return outlook(buyer,offer,balance,plan,null,basis)
 }
 
 export type WarehouseContext=Readonly<{
@@ -158,10 +160,11 @@ export function warehouseContext(actor:StaffScope,order:ApprovedOrder,asOf:strin
 }
 
 // Estimates are always marked for human review, never a draft proposal.
-export function estimateFromRate(buyer:ClientScope,offer:CatalogOffer,balance:Balance,plan:Forecast,rate:Rate) {
+export function estimateFromRate(buyer:ClientScope,offer:CatalogOffer,balance:Balance,plan:Forecast,rate:Rate,
+  basis:'synthetic'|'approved'='synthetic') {
   check(rate?.origin && !plan.history.length && amount(rate.quantity,1) && amount(rate.scale,1) && amount(rate.days,1),
     '申告や出庫の推定値と実消費を混ぜずに確認してください')
-  return outlook(buyer,offer,balance,plan,rate)
+  return outlook(buyer,offer,balance,plan,rate,basis)
 }
 
 // The cut-off is the start of asOf. Confirmed receipts arrive before daily use.

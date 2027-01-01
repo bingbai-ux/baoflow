@@ -6,7 +6,7 @@ import { completedNotes } from '../shipping/completed-notes'
 import { readPages } from '../supabase/read-pages'
 import { amount, check, id, instantNs, isoDay, stableSnapshot } from './check'
 import { readAllocatedStock, readPurchaseStock, readStockDeal, type PurchaseRegister } from './stock-source'
-import { prepareReplenishment, type ReplenishmentReader } from './replenishment'
+import { prepareReplenishment, type SupplyReader } from './replenishment'
 import { stockId } from '../warehouse/stock-ledger'
 import { readInvoicePackets, readReceiptScope } from './factory-receipts'
 
@@ -251,29 +251,29 @@ export function readOrderStockByPurchase(db:SupabaseClient,dealId:string,orderId
 // The regular balance still requires every receipt. Only this planning
 // observation can show an explicitly linked, not yet received consignment.
 export function readOrderSupplyByPurchase(db:SupabaseClient,dealId:string,orderId:string,
-  today:string,dispatchFrom:string,reader?:ReplenishmentReader){
+  today:string,dispatchFrom:string,reader?:SupplyReader){
   return byPurchase(db,dealId,orderId,today,dispatchFrom,true,reader)
 }
 
 // Staff open this at any time of day. Never advance the closing date
 // just to include a posted receipt. Pin the live reading on the server.
-export function readCurrentOrderSupply(db:SupabaseClient,dealId:string,orderId:string,reader?:ReplenishmentReader){
+export function readCurrentOrderSupply(db:SupabaseClient,dealId:string,orderId:string,reader?:SupplyReader){
   const observedAt=new Date().toISOString()
   const today=todayInJapan()
-  const from=new Date(Date.parse(today)-86400000).toISOString().slice(0,10)
+  const from=reader?.source==='record'?reader.from:new Date(Date.parse(today)-86400000).toISOString().slice(0,10)
   return byPurchase(db,dealId,orderId,today,from,true,reader,observedAt)
 }
 
 // Only the current sales assignee may combine the register with explicitly
 // shared evidence. Never fall back to a dispatch count or an earlier result.
 export async function readReplenishmentByPurchase(db:SupabaseClient,dealId:string,orderId:string,
-  today:string,dispatchFrom:string,reader:ReplenishmentReader){
+  today:string,dispatchFrom:string,reader:SupplyReader){
   const result=await readOrderSupplyByPurchase(db,dealId,orderId,today,dispatchFrom,reader)
   return result.state==='read' && result.replenishment ? result.replenishment : {state:'held'} as const
 }
 
 async function byPurchase(db:SupabaseClient,dealId:string,orderId:string,
-  today:string,dispatchFrom:string|undefined,arrivals:boolean,reader?:ReplenishmentReader,observedAt?:string){
+  today:string,dispatchFrom:string|undefined,arrivals:boolean,reader?:SupplyReader,observedAt?:string){
   try{
     check(id(orderId) && stockId.test(orderId) && isoDay(today),reason)
     if(arrivals)check(id(dispatchFrom) && isoDay(dispatchFrom) && dispatchFrom<today,reason)
@@ -287,7 +287,7 @@ async function byPurchase(db:SupabaseClient,dealId:string,orderId:string,
 }
 
 type StockChoice={selected:Parameters<typeof readAllocatedStock>[1]} |
-  {actor:string;orderId:string;revision:string;arrivals:boolean;reader?:ReplenishmentReader;observedAt?:string}
+  {actor:string;orderId:string;revision:string;arrivals:boolean;reader?:SupplyReader;observedAt?:string}
 function orderStock(db:SupabaseClient,reference:OrderRef,today:string,choice:StockChoice,dispatchFrom?:string){
   const item='selected' in choice?{...choice.selected}:null
   return checkDelivery(db,reference,today,async(view,{first,scope,ref,recheck})=>{

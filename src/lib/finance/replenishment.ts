@@ -1,5 +1,6 @@
 import type { OrderRef, Reservation } from '../contracts/operations'
 import type { ClientScope } from '../contracts/work'
+import { todayInJapan } from '../process/stages'
 import { amount, check, id, instantNs, isoDay, stableSnapshot } from './check'
 import type { ReorderSource } from './reorder'
 import type { PurchaseRegister } from './stock-source'
@@ -23,13 +24,30 @@ type Evidence=Pick<ReorderSource,'offer'|'stopped'|'ordersVerified'> & Readonly<
 // including permission to share with this salesperson and the complete list
 // of open arrivals. No stocktake, POS, dispatch link or grant is inferred.
 export interface ReplenishmentReader {
+  source?:'synthetic'
   current(purchase:Purchase):Promise<Evidence|null>
   nowMs():number
 }
+
+// The server supplies the window and the warehouse's binding to the
+// approved SKU. A grant, a count or a product name is not that binding.
+// The owner invalidates a snapshot on any change, including withdrawal
+// or a cancelled arrival while the final inventory query is in flight.
+export interface PurchaseReplenishmentReader {
+  source:'record'
+  from:string
+  current(purchase:Purchase):Promise<(Omit<Evidence,'source'> & Readonly<{
+    source:'record';invalidated:AbortSignal
+    adopted:Balance['holding'] & Readonly<{
+      orderId:string;variantId:string;productReference:string;packingReference:string
+    }>
+  }>)|null>
+}
+export type SupplyReader=ReplenishmentReader|PurchaseReplenishmentReader
 const reason='担当、棚卸、使用量の同意と補充条件の最新版を確認してください'
 
 function balanceOf({item,requests,reserved,cartonsVerified,outbounds}:PurchaseRegister,
-  {links,master,count}:Evidence):Balance{
+  {links,master,count}:Pick<Evidence,'links'|'master'|'count'>):Balance{
   const clientId=item.client
   check(id(clientId) && clientId===count.clientId,reason)
   const reservations:Reservation[]=[]
@@ -79,11 +97,31 @@ function checkArrivals({plans}:PurchaseRegister,ref:Purchase,arrivals:readonly I
 
 // Read before and after the original order recheck. The existing stock
 // reader then rechecks reservations, movements, receipts and assignment.
-export async function prepareReplenishment(reader:ReplenishmentReader,ref:Purchase,register:PurchaseRegister){
-  const load=async()=>structuredClone(await reader.current({...ref}))
-  const start=reader.nowMs()
+export async function prepareReplenishment(reader:SupplyReader,ref:Purchase,register:PurchaseRegister){
+  const record=reader.source==='record'
+  const guards:AbortSignal[]=[]
+  const nowMs=()=>reader.source==='record'?Date.now():reader.nowMs()
+  const load=async()=>{
+    if(!record){
+      const row=await reader.current({...ref})
+      check(row?.source==='synthetic',reason)
+      return structuredClone(row)
+    }
+    check(typeof window==='undefined' && ref.from===reader.from && ref.asOf===todayInJapan(),reason)
+    const row=await reader.current({...ref})
+    check(row?.source==='record' && row.invalidated instanceof AbortSignal && !row.invalidated.aborted,reason)
+    const {invalidated,...data}=row
+    guards.push(invalidated)
+    const {adopted,master,plan}=data
+    check(sameHolding(adopted,plan) && adopted.orderId===ref.orderId && adopted.variantId===ref.variantId &&
+      adopted.productReference===master.product.basis.reference &&
+      adopted.packingReference===master.packing.basis.reference &&
+      master.product.basis.kind==='approved' && master.packing.basis.kind==='approved',reason)
+    return structuredClone(data)
+  }
+  const start=nowMs()
   const first=await load()
-  check(first && first.source==='synthetic' && first.stopped===false && first.ordersVerified===true &&
+  check(first.stopped===false && first.ordersVerified===true &&
     stableSnapshot(first.purchase)===stableSnapshot(ref) && first.buyer.clientId===ref.clientId &&
     first.authority?.active===true && first.authority.salesId===ref.salesId &&
     amount(start) && start>=Date.parse(ref.asOf) &&
@@ -97,9 +135,10 @@ export async function prepareReplenishment(reader:ReplenishmentReader,ref:Purcha
   const balance=balanceOf(register,first)
   const recheck=async()=>check(stableSnapshot(first)===stableSnapshot(await load()),reason)
   function project(pending:{requested:number;bookShortfall:number},outbound:number){
-    const now=reader.nowMs()
-    check(amount(now) && now>=start,reason)
-    const result=estimateUsage(buyer,offer,balance,plan,signal,authority,now)
+    const now=nowMs()
+    check(amount(now) && now>=start && (!record || guards.length===2 &&
+      !guards.some(s=>s.aborted) && reader.source==='record' && reader.from===ref.from && ref.asOf===todayInJapan()),reason)
+    const result=estimateUsage(buyer,offer,balance,plan,signal,authority,now,record?'approved':'synthetic')
     check(result.state==='forecast',reason)
     const p=result.projection
     const {approval,artwork,production,inspection,freight,customs,local,buffer}=plan.leadDays
@@ -110,7 +149,13 @@ export async function prepareReplenishment(reader:ReplenishmentReader,ref:Purcha
     }))
     // Return only the arithmetic needed for human review. A customer's
     // draft permission and an inferred order are deliberately out of scope.
-    return {state:'read',source:'synthetic',action:'review',asOf:p.asOf,unit:p.unit,
+    const [previous,latest]=recent
+    const pace=recent.length<2?null:
+      BigInt(latest.quantity)*BigInt(previous.days)-BigInt(previous.quantity)*BigInt(latest.days)
+    return {state:'read',source:first.source,action:'review',asOf:p.asOf,unit:p.unit,
+      ...(record?{canSend:false,canOrder:false,revision:plan.revision,
+        dailyUseChange:pace===null?null:pace>0?'up':pace<0?'down':'same',
+        tentativeUnits:p.tentative,deadlinePassed:p.reorderBy!==null && p.reorderBy<p.asOf}:{}),
       counted:balance.counted,onHand:balance.stock.quantity_on_hand,reserved:balance.stock.reserved_quantity,
       available:p.available,requested:pending.requested,bookShortfall:pending.bookShortfall,
       dispatch:{from:ref.from,through:new Date(Date.parse(ref.asOf)-86400000).toISOString().slice(0,10),outbound},

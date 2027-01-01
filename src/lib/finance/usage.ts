@@ -94,7 +94,7 @@ function exactFields(signal:UsageSignal){
 }
 
 export function estimateUsage(buyer:ClientScope,offer:CatalogOffer,balance:Balance,plan:Forecast,
-  signal:UsageSignal|null,authority:UsageAuthority|null,nowMs:number){
+  signal:UsageSignal|null,authority:UsageAuthority|null,nowMs:number,basis:'synthetic'|'approved'='synthetic'){
   const a=authority,cutoff=Date.parse(plan.asOf)
   if(!signal)return unknownUsage('使用量が未入力か、利用の同意が撤回されています。')
   if(!exactFields(signal) || !matchesStockMaster(balance.master,offer) || !sameHolding(plan,balance.holding))
@@ -132,7 +132,7 @@ export function estimateUsage(buyer:ClientScope,offer:CatalogOffer,balance:Balan
       !amount(quantity*(period==='day'?30:1)*12,1))
       return unknownUsage('全拠点の共通在庫、申告期間と使用量を確認してください。')
     return ready(estimateFromRate(buyer,offer,balance,plan,
-      {quantity,scale,days:period==='month'?30:1,origin:{...version,source:signal.source}}),'reported')
+      {quantity,scale,days:period==='month'?30:1,origin:{...version,source:signal.source}},basis),'reported')
   }
   if(signal.scope!=='stock-item' || signal.itemId!==plan.itemId || signal.locationId!==plan.locationId ||
     !isoDay(signal.from) || !isoDay(signal.through) || signal.from>signal.through ||
@@ -143,7 +143,7 @@ export function estimateUsage(buyer:ClientScope,offer:CatalogOffer,balance:Balan
       plan.history.reduce((sum,use)=>sum+use.quantity,0)!==signal.quantity ||
       !sameIds(signal.ids,plan.history.map(use=>use.evidenceId)) || plan.history.some(use=>use.source!=='pos'))
       return unknownUsage('販売記録と実消費の対象期間を確認してください。')
-    return ready(forecastReplenishment(buyer,offer,balance,plan),'observed')
+    return ready(forecastReplenishment(buyer,offer,balance,plan,basis),'observed')
   }
   if(signal.source!=='dispatch-estimate' || signal.complete!==true || signal.transfersExcluded!==true ||
     signal.returnsExcluded!==true || signal.assumption!=='same-pace' || plan.history.length)
@@ -153,5 +153,5 @@ export function estimateUsage(buyer:ClientScope,offer:CatalogOffer,balance:Balan
   if(!amount(quantity,1) || signal.quantity!==quantity)return unknownUsage('出庫数量と予測の根拠を照合できません。')
   const days=(cutoff-Date.parse(signal.from))/dayMs
   return ready(estimateFromRate(buyer,offer,balance,plan,{quantity,days,scale:1,
-    origin:{...version,source:signal.source}}),'proxy')
+    origin:{...version,source:signal.source}},basis),'proxy')
 }

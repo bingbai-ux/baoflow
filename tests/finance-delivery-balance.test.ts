@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
-import { readDeliveryBalance, readOrderStock, readOrderStockByPurchase, readOrderSupplyByPurchase } from '../src/lib/finance/delivery-balance'
+import { readCurrentOrderSupply, readDeliveryBalance, readOrderStock, readOrderStockByPurchase, readOrderSupplyByPurchase } from '../src/lib/finance/delivery-balance'
+import type { PurchaseReplenishmentReader } from '../src/lib/finance/replenishment'
+import { carton, paperCup } from './fixtures/standard-cup'
 
 const uuid=(n:number)=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0')
 const ref={clientId:uuid(1),dealId:uuid(2),agreementId:'signed',seq:1}
@@ -237,6 +239,77 @@ function partialSupply(){
   return {...s,transit,line}
 }
 const supply=(db:SupabaseClient)=>readOrderSupplyByPurchase(db,ref.dealId,uuid(4),today,received)
+
+test('担当発注から補充を再照会。実消費の増加、入荷遅延と確度、予約取消、出庫推定と許諾を分ける',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse(today+'T01:00:00Z')})
+  const {data,transit,actor,selected}=partialSupply()
+  const subject={clientId:ref.clientId,sku:paperCup.sku,specRevision:'spec',packingRevision:carton.packingRevision,unit:'個'} as const
+  const holding={...subject,itemId:selected.id,locationId:'warehouse'}
+  const buyer={clientId:ref.clientId,role:'client',actorId:'buyer'} as const
+  const product={...paperCup,specRevision:'spec',basis:{kind:'approved' as const,reference:'test-product'}}
+  const packing={...carton,specRevision:'spec',basis:{kind:'approved' as const,reference:'test-packing'}}
+  const grant=new AbortController()
+  let used=4,eta='2027-01-08',version=1,reported=false,allowed=true,verified=true
+  let confidence:'tentative'|'confirmed'='confirmed'
+  const reader:PurchaseReplenishmentReader={
+    source:'record',from:received,
+    async current(purchase){
+      const common={...holding,consentId:'grant',consentRevision:1,evidenceId:'usage',revision:version,
+        recordedAt:today+'T00:01:00Z',scope:'stock-item',from:received,through:'2027-01-06'} as const
+      const signal=reported?{...common,source:'dispatch-estimate' as const,quantity:10,ids:[uuid(11)],
+        complete:true,returnsExcluded:true,transfersExcluded:true,assumption:'same-pace' as const}:
+        {...common,source:'pos' as const,quantity:4+used,ids:['first','second']}
+      const history=reported?[]:[received,common.through].map((from,i)=>({...holding,from,through:from,
+        quantity:i?used:4,consentId:'grant',evidenceId:i?'second':'first',source:'pos' as const}))
+      return {source:'record',purchase,buyer,master:{product,packing},offer:{product,packing,price:null},
+        stopped:false,ordersVerified:true,invalidated:grant.signal,
+        adopted:{...holding,orderId:uuid(4),variantId:'cup',productReference:'test-product',packingReference:'test-packing'},
+        count:{...holding,verified,evidenceId:'warehouse-count',quantity:20,asOf:today,updatedAt:selected.updatedAt},
+        links:[{movementId:uuid(11),requestId:uuid(113)}],signal,
+        authority:{...holding,actorId:buyer.actorId,salesId:actor,purpose:'replenishment',record:signal,
+          consentId:'grant',consentRevision:1,active:allowed,scope:'stock-item',evidenceId:'usage',
+          fromMs:Date.parse(received),untilMs:Date.parse('2027-01-08'),allSitesPool:false},
+        plan:{...holding,asOf:today,revision:version,consentId:'grant',consentActive:true,history,
+          leadDays:{approval:0,artwork:0,production:1,inspection:0,freight:0,customs:0,local:1,buffer:0},
+          safetyUnits:4,warningDays:7,coverDays:2,minimumUnits:4,multiple:4,
+          arrivals:[{...holding,shipmentId:transit.id,orderId:uuid(4),updatedAt:transit.updated_at,
+            confidence,status:'in_transit',quantity:10,eta}]}}
+    },
+  }
+  const read=async(hook?:Hook)=>{
+    const source=local(data,hook,actor)
+    const result=await readCurrentOrderSupply(source.db,ref.dealId,uuid(4),reader)
+    assert.ok(source.requests.every(r=>r.method==='GET'))
+    return result.state==='read'?result.replenishment:null
+  }
+  const first=await read()
+  assert.ok(first)
+  assert.deepEqual([first.source,first.counted,first.reserved,first.available,first.usage.consumed,
+    first.stockoutOn,first.reorderBy,first.quantity,first.canOrder,first.canSend],
+  ['record',20,4,16,8,'2027-01-13','2027-01-10',8,false,false])
+  used=12;version++
+  const surge=await read()
+  assert.deepEqual([surge?.dailyUseChange,surge?.stockoutOn,surge?.quantity],['up','2027-01-10',12])
+  transit.eta_date='2027-01-11'
+  assert.equal(await read(),null)
+  eta=transit.eta_date;version++
+  const delayed=await read()
+  assert.deepEqual([delayed?.stockoutOn,delayed?.reorderBy,delayed?.quantity],['2027-01-09','2027-01-06',20])
+  eta=transit.eta_date='2027-01-08';confidence='tentative';version++
+  assert.equal((await read())?.stockoutOn,'2027-01-09')
+  data.shipment_request_items[0].request.status='cancelled'
+  assert.equal((await read())?.available,20)
+  reported=true;version++
+  const proxy=await read()
+  assert.deepEqual([proxy?.usage.consumed,proxy?.usage.estimated,proxy?.usage.confidence],[null,10,'proxy'])
+  verified=false
+  assert.equal(await read(),null)
+  verified=true;allowed=false
+  assert.equal(await read(),null)
+  allowed=true
+  assert.equal(await read((table,n)=>{if(table==='shipment_request_items'&&n===2)grant.abort()}),null)
+  assert.ok(grant.signal.aborted)
+})
 
 test('補充前の希望日 | 同一依頼の複数行と同日分を合算。入庫予定日が動いても帳簿や発注数に足さない',async()=>{
   const {actor,data,transit}=partialSupply()
