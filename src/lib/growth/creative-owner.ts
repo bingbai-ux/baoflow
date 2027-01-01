@@ -188,7 +188,16 @@ function connectOwner(service:AssignedCreative,dealId:string,identify:Session,as
     if(campaign.directorId!==actor||assignment.ownerId!==owner||assignment.target.dealId!==dealId||
       assignment.target.lead.clientId!==client||assignment.reviewerId===actor||
       !canonicalId(campaign.id)||!Number.isSafeInteger(campaign.revision)||campaign.revision<1)return null
-    requireActive(invalidated,campaign.invalidated)
+    // A CRM transfer permanently closes the original sales assignment,
+    // even if the exact same person is put back before the response.
+    // Check that receipt on the authenticated writer, including on hold.
+    const confirm=async()=>{
+      requireActive(invalidated,campaign.invalidated)
+      const writer=await login(service.writer)
+      await origin(service.db,{actorId:actor,role:'admin'},writer,dealId,current,false)
+      requireActive(invalidated,campaign.invalidated)
+    }
+    await confirm()
     const grant=await publication.call(service,actor,dealId)
     if(!grant||grant.actorId!==actor||grant.dealId!==dealId||grant.campaignId!==campaign.id||
       grant.campaignRevision!==campaign.revision)return null
@@ -196,7 +205,7 @@ function connectOwner(service:AssignedCreative,dealId:string,identify:Session,as
     const signal=AbortSignal.any([invalidated,campaign.invalidated,withdrawn])
     const source=issued&&approval?{store:worker.store,approval,assets,
       records:issued.records,scope:issued.scope,outcome:issued.outcome}:null
-    return {actorId:actor,dealId,companyId,invalidated:signal,get source(){
+    return {actorId:actor,dealId,companyId,invalidated:signal,confirm,get source(){
       check(service.publication===publication&&grant.actorId===actor&&grant.dealId===dealId&&
         grant.campaignId===campaign.id&&grant.campaignRevision===campaign.revision&&
         grant.invalidated===withdrawn&&grant.companyId===companyId&&grant.source===issued&&

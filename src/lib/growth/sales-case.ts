@@ -3,7 +3,7 @@ import type { CaseVersion } from './case-inbox'
 import type { CommunicationEdition, createCommunicationInbox } from './communication'
 import { readSalesIntake } from './intake'
 import { canonicalId } from './lead'
-import type { FollowAuthority } from './sales-follow'
+import type { FollowAuthority, readSalesReceipts } from './sales-follow'
 import { createSalesWorkflow, type SalesRuntime } from './workflow'
 
 // This is a server composition, not a server action. Only the command is
@@ -11,6 +11,7 @@ import { createSalesWorkflow, type SalesRuntime } from './workflow'
 export type SalesCaseFactory=(staff:NonNullable<Awaited<ReturnType<typeof staffForLeads>>>,dealId:string)=>
   Promise<{
     runtime:SalesRuntime;follow:FollowAuthority|null
+    receipts?:()=>ReturnType<typeof readSalesReceipts>
     verifyLookup?:(expected:CommunicationEdition,recorded:boolean)=>void
     communication?:(login:typeof staffForLeads,expected:CommunicationEdition)=>
       ReturnType<ReturnType<typeof createCommunicationInbox>['review']>
@@ -18,6 +19,7 @@ export type SalesCaseFactory=(staff:NonNullable<Awaited<ReturnType<typeof staffF
 export type SalesCaseCommand=
   | {dealId:string;action:'open'}
   | {dealId:string;action:'lookup'}
+  | {dealId:string;action:'receipts'}
   | {dealId:string;action:'communication'}
   | {dealId:string;action:'handoff';version:CaseVersion}
   | {dealId:string;action:'record';version:string;nextAction:string;dueOn:string}
@@ -30,7 +32,7 @@ function valid(input:SalesCaseCommand){
   if(!input||!canonicalId(input.dealId))return false
   const keys=Object.keys(input).sort().join(',')
   switch(input.action){
-    case 'open':case 'lookup':case 'communication':return keys==='action,dealId'
+    case 'open':case 'lookup':case 'receipts':case 'communication':return keys==='action,dealId'
     case 'handoff':return keys==='action,dealId,version'
     case 'record':return keys==='action,dealId,dueOn,nextAction,version' &&
       typeof input.version==='string' && /^[a-f0-9]{64}$/.test(input.version) &&
@@ -60,6 +62,19 @@ export function createSalesCase(factory:SalesCaseFactory|null=null,identify:type
       if(intake.status!=='checked'||intake.permission!=='allowed')return held
       const services=await factory(session,dealId)
       if(!services?.runtime||!await login())return held
+      // Both receipts are private to this owner. Recheck the exact opening
+      // and permission after reading, even when no follow form is available.
+      if(action==='receipts'){
+        if(!services.receipts||!services.verifyLookup)return held
+        const {target,receipt,dueOn}=await services.receipts()
+        const latest=await readSalesIntake(target,login)
+        if(target.dealId!==dealId||latest.status!=='checked'||latest.permission!=='allowed'||
+          latest.leadVersion!==intake.leadVersion||latest.evidenceVersion!==intake.evidenceVersion||
+          latest.dueOn!==intake.dueOn||receipt.schedule.state==='saved'&&latest.dueOn!==dueOn||
+          !await login()||services.runtime.policy.disabled!==false)return held
+        services.verifyLookup(latest,receipt.schedule.state==='saved')
+        return receipt
+      }
       // The owner's reader reopens workflow.inbox.salesResult and checks
       // the current attribution through its last login. No follow-up permit
       // or write is needed, and an acceptance never proves delivery.

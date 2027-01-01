@@ -9,7 +9,7 @@ import { draftJob, draftReceipt, requireActive, type DraftAssignment, type Draft
 import { canonicalId } from './lead'
 import { createSalesCase, type SalesCaseFactory } from './sales-case'
 import { createSalesStorage, type SalesStorageSource } from './sales-storage'
-import type { FollowAuthority } from './sales-follow'
+import { readSalesReceipts, type FollowAuthority } from './sales-follow'
 import { createSalesRuntime, type SalesHost } from './sales-runtime'
 import { createSalesWorkflow } from './workflow'
 
@@ -381,6 +381,27 @@ export function connectAssignedSales(source:AssignedSales){
       return ('dealId' in key?key.dealId===dealId:key.requestId===grant.assignment.requestId)?grant:null
     },
   })
+  // Read the same registered handoff used by the writer. Never consume
+  // another delivery concession, pin a job, or obtain the original copy.
+  async function receipts(){
+    check(source.policy.disabled===false)
+    return db.transaction(async tx=>{
+      const active=await find(tx,true)
+      const grant=active??await find(tx,true,false,true)
+      check(grant)
+      const {assignment:a,revoked}=grant
+      const {rows}=await tx.query<{handoff:string;schedule:string|null}>(`
+        select j.request_id::text as handoff,k.result->>'followId' as schedule
+          from bao_spec.commands k join bao_jobs.work j on ${handed}
+         where k.id=$1 and k.action='sales.assignment' and k.payload=$2::jsonb and k.deal_id=$3
+           and j.owner_id=$4 and k.actor=$5 and k.result->>'registeredAt' is not null
+           and k.result->>'revokedAt' is null`,[a.requestId,a,dealId,ownerId,a.reviewerId])
+      check(rows.length===1)
+      const result=await readSalesReceipts(tx,a,!active,rows[0])
+      requireActive(revoked)
+      return result
+    })
+  }
   async function evidence(tx:Transaction,scope:Delivery){
     const a=scope.assignment
     const changed=await pinScope(tx,a)
@@ -437,7 +458,7 @@ export function connectAssignedSales(source:AssignedSales){
     }
     return createSalesWorkflow(runtime,login).communication.review(dealId,expected)
   }
-  return {runtime,follow:delivery?follow:null,communication}
+  return {runtime,follow:delivery?follow:null,communication,receipts}
 }
 
 // Page commands contain only the selected deal and the user's next action.

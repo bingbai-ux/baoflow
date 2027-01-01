@@ -70,6 +70,23 @@ async function history(tx:Transaction,a:DraftAssignment,expected?:LeadCommand){
   return {...limits,state:'recorded',revision:current.lead.version,nextAction:entry.next_action,dueOn:entry.due_on} as const
 }
 
+// Read only a handoff already verified by the assignment owner. A missing
+// follow result never authorizes another save. Only return its ID after
+// matching the actual #9 event, not merely the ID we would have submitted.
+export async function readSalesReceipts(tx:Transaction,a:DraftAssignment,advancedLead:boolean,
+  record:Readonly<{handoff:string;schedule:string|null}>){
+  const {handoff,schedule:storedId}=record
+  check(handoff===a.requestId)
+  const target=advancedLead?advanced(a):a.target
+  check(advancedLead?storedId===followId(a):storedId===null)
+  const saved=advancedLead?await history(tx,a):null
+  if(!advancedLead)await readCrmFields(tx,{actorId:a.ownerId,role:'sales'},target)
+  return {target,dueOn:saved?.dueOn,receipt:{
+    state:'receipts',handoff:{state:'saved',requestId:handoff},
+    schedule:storedId===null?{state:'unknown',requestId:null} as const:{state:'saved',requestId:storedId} as const,
+  }} as const
+}
+
 export function bindSalesFollow(runtime:SalesRuntime|null,authority:FollowAuthority|undefined,
   identify:typeof staffForLeads,context:(dealId:string)=>Promise<Context|null>,
   salesResult:ReturnType<typeof createCaseInbox>['salesResult'],

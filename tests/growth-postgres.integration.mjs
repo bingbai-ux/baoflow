@@ -1266,7 +1266,22 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
     try{
       step=creativeRevision?'case / original creative returned for revision':
         'case / creative admission, independent adoption and original receipt'
-      const first=await exerciseCreativeCase(left,sample,operator.identify,independent.identify,manager.identify,creativeRevision)
+      const first=await exerciseCreativeCase(left,sample,operator.identify,independent.identify,manager.identify,creativeRevision,
+        async requestId=>{
+          step='case / second authenticated connection transfers and restores ownership during the campaign read'
+          assert.ok(creativeRevision&&!creativeHold&&proposed&&proposed.requestId===requestId)
+          const {ownerId,reviewerId}=proposed
+          await right.transaction(async tx=>{
+            await tx.query("select set_config('request.jwt.claim.sub',$1,true)",[reviewerId])
+            await moveFixtureCase(tx,dealId,ownerId,reviewerId)
+            await moveFixtureCase(tx,dealId,reviewerId,ownerId)
+          })
+          const closed=await left.query(`select d.id from public.deals d
+            join bao_spec.commands c on c.deal_id=d.id and c.action='sales.assignment' and c.id=$3
+            where d.id=$1 and d.sales_user_id=$2 and c.result->>'revokedAt' is not null`,
+            [dealId,ownerId,requestId])
+          assert.deepEqual(closed.rows,[{id:dealId}])
+        })
       if(creativeRevision){
         assert.equal(typeof first.resume,'function')
         returned=first
@@ -1313,8 +1328,12 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
   assert.equal((await reopened.inbox.brief(dealId)).intake.permission,'allowed')
   assert.deepEqual(await reopened.caseTask(dealId),{...safe,note:'社内引取済み。送信・到達は未確認',
     action:'案件の連絡記録を確認してください',dueOn:null})
+  const receiptState={action:'receipts'}
+  const handoffId={state:'saved',requestId:assignment.requestId}
   let readContact,attributions=0
   if(salesAssigned){
+    assert.deepEqual(await submit(reentry,receiptState,null),{state:'receipts',handoff:handoffId,
+      schedule:{state:'unknown',requestId:null}})
     const {bindCommunicationRecords}=require('../src/lib/growth/communication.ts')
     const {assignedCrmTarget}=require('../src/lib/growth/crm-account.ts')
     const live=new AbortController()
@@ -1492,6 +1511,7 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
   assert.deepEqual(await submit(reentry,lookup),denied)
   if(salesAssigned){
     step='case / signed-out owner cannot see the previous schedule or contact history'
+    assert.deepEqual(await submit(reentry,receiptState,null),denied)
     const beforeRead=attributions
     assert.deepEqual(await readContact(reentry),denied)
     assert.equal(attributions,beforeRead)
@@ -1502,6 +1522,8 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
   const resumed=createSalesWorkflow(runtime,fresh.identify,permit)
   const entry={state:'recorded',nextAction:form.nextAction,dueOn:form.dueOn}
   assert.deepEqual(await submit(fresh,lookup,null),entry)
+  if(salesAssigned)assert.deepEqual(await submit(fresh,receiptState,null),{
+    state:'receipts',handoff:handoffId,schedule:{state:'saved',requestId:used}})
   assert.deepEqual(await submit(fresh,form),denied)
   assert.deepEqual(await submit(fresh,open),denied)
   assert.equal((await resumed.caseTask(dealId)).note,'次の対応を記録済み')
@@ -1573,6 +1595,7 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
   assert.equal((await createPartnerDesk(null,fresh.identify)(dealId)).status,'hold')
   if(salesAssigned){
     step='case / shared-contact stop hides the recorded work and contact history before attribution'
+    assert.deepEqual(await submit(fresh,receiptState,null),denied)
     const beforeRead=attributions
     assert.deepEqual(await readContact(fresh),denied)
     assert.equal(attributions,beforeRead)

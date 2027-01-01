@@ -12,6 +12,8 @@ import { exerciseNow, lead, sales } from './fixtures/standard-cup'
 const owner=sales.actorId,dealId=id(320),dueOn='2027-02-04',nextAction='元の案件で紙カップの数量を確認'
 const target={dealId,lead:{...lead,version:3},requestId:id(321),evidenceVersion:1}
 const assignment={ownerId:owner,target,requestId:id(322),reviewerId:reviewer.actorId}
+// Pinned #9 request for the synthetic handoff; never selected by the caller.
+const scheduleId='c613deb3-d65b-8575-aaf8-271eedf6a2ad'
 const version=4
 const assigned={...assignment,requestId:id(323),target:{...target,lead:{...lead,version}}}
 
@@ -25,7 +27,7 @@ function example(){
   const state={role:'sales',terms:null as number|null,selected:null as number|null,events:[] as (typeof candidate)[],
     eventReads:0,observe:()=>{},owner:owner as string,actor:owner as string,unresolved:false,stop:false,history:true,
     dealId,current:false,receipt:true,jobId:'41',opening:target.requestId,revision:version,cases:1,available:true,
-    handed:true,proof:true,scheduled:dueOn,evidenceVersion:1,readSchedule:false,afterSchedule:()=>{},
+    handed:true,proof:true,scheduleId:scheduleId as string|null,scheduled:dueOn,evidenceVersion:1,readSchedule:false,afterSchedule:()=>{},
     reads:0,snapshots:0,origins:0,channel:'assisted',source:'web',linked:lead.leadId as string,changed:()=>{},unexpected:[] as string[]}
   const client=createClient('https://operations.invalid','synthetic',{
     accessToken:async()=>null,global:{async fetch(input){
@@ -92,7 +94,14 @@ function example(){
           assert.match(sql,/btrim\(k.result->>'deliveryEvidence'\)<>''/)
           return state.handed&&state.proof?one({assignment,registered:true}):{rows:[]}
         }
-        return state.current?one({assignment:assigned,registered:true}):{rows:[]}
+        return state.current?one({assignment:state.revision===3?assignment:assigned,registered:true}):{rows:[]}
+      }
+      if(sql.includes('j.request_id::text as handoff')){
+        assert.deepEqual(args,[assignment.requestId,assignment,dealId,owner,reviewer.actorId])
+        assert.match(sql,/j\.owner_id=auth\.uid\(\)/)
+        assert.match(sql,/"withdrawn":false/)
+        assert.doesNotMatch(sql,/for update|save_sales_lead|insert into|update bao/i)
+        return state.handed?one({handoff:assignment.requestId,schedule:state.scheduleId}):{rows:[]}
       }
       if(sql.includes('bao_evidence.pin_sales_scope'))return one({id:assigned.requestId})
       if(sql.includes('from public.profiles reviewer'))return one({ok:true})
@@ -130,6 +139,10 @@ function example(){
     return {actor:state.actor,db:client}
   }
   return {state,live,registration:()=>createPartnerDesk(null,login)(dealId),read:()=>createOperationsInbox({sales:bindSalesOperation(resolve)},login).next(dealId),
+    receipts:()=>createAssignedSalesCase(async(staff,id)=>{
+      const issued=await resolve(staff,id)
+      return issued&&{...issued,delivery:null}
+    },login)({action:'receipts',dealId}),
     lookup:()=>createAssignedSalesCase(resolve,login)({action:'lookup',dealId}),
     ordinary:()=>createOperationsInbox({},login).next(dealId),
     page:(route:'assigned'|'ordinary'|'bound')=>createCaseNext(
@@ -138,6 +151,35 @@ function example(){
       login,{includeOrigin:true})(dealId),
     assigned:()=>createCaseNext(resolve,login)(dealId),directory:()=>createCaseNext(null,login)(dealId)}
 }
+
+test('営業受付 | 引取と予定の保存を別々に確認。記録権・送信照会なしで同じ受付だけを再読',async()=>{
+  const f=example()
+  const handoff={state:'saved',requestId:assignment.requestId}
+  Object.assign(f.state,{current:true,revision:3,scheduleId:null})
+  assert.deepEqual(await f.receipts(),{state:'receipts',handoff,schedule:{state:'unknown',requestId:null}})
+  assert.equal(f.state.readSchedule,false)
+  // The reply was lost. Only the existing event and owner records advance.
+  Object.assign(f.state,{current:false,revision:4,scheduleId})
+  const saved={state:'receipts',handoff,schedule:{state:'saved',requestId:scheduleId}}
+  assert.deepEqual(await f.receipts(),saved)
+  assert.equal(f.state.readSchedule,true)
+  assert.deepEqual(await f.receipts(),saved)
+  assert.deepEqual(f.state.unexpected,[])
+})
+
+test('受付番号 | 別の受付、許諾停止、移管、取消や履歴欠損で旧番号を返さない',async()=>{
+  type Setup=(f:ReturnType<typeof example>)=>void
+  const changes:Setup[]=[f=>{f.state.scheduleId=id(345)},f=>{f.state.history=false},f=>{f.state.proof=false},
+    f=>{f.state.handed=false},f=>{f.state.scheduled='2027-02-05'},f=>{f.state.actor=id(350)},
+    f=>{f.state.afterSchedule=()=>{f.state.owner=id(350)}},f=>{f.state.afterSchedule=()=>{f.state.stop=true}},
+    f=>{f.state.afterSchedule=()=>f.live.abort()},f=>{f.state.afterSchedule=()=>{f.state.evidenceVersion++}}]
+  for(const change of changes){
+    const f=example()
+    change(f)
+    assert.deepEqual(await f.receipts(),{state:'hold',action:null})
+    assert.deepEqual(f.state.unexpected,[])
+  }
+})
 
 test('営業受付 | 再接続で元の引取と予定を照合し、撤回・移管・再同意・別期日は非開示',async()=>{
   const f=example()

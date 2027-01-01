@@ -29,7 +29,8 @@ type Identify=NonNullable<Parameters<typeof createCaseCreativeHandoff>[1]>
 type Sample=Awaited<ReturnType<typeof openCrmDraft>>
 
 export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
-  writerLogin:Identify,reviewLogin:Identify,directorLogin:Identify,revise=false){
+  writerLogin:Identify,reviewLogin:Identify,directorLogin:Identify,revise=false,
+  transferDuringRead?:(requestId:string)=>Promise<void>){
   const start=await databaseTime(db)
   const {left,right,choice}=await pair(start)
   const target=structuredClone(sample.target)
@@ -638,6 +639,25 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       assert.deepEqual(rows,[
         {...done,request_id:requestId,result_id:requestId,revision:lead.version,decision:'revise',prior:null},
         {...done,request_id:revisedId,result_id:revisedId,revision:current.lead.version,decision:'recommend',prior:requestId}])
+      // The CRM owner looks identical after the second connection's
+      // transfer. Only the original receipt records the intervening change.
+      assert.ok(transferDuringRead)
+      const issuer=randomUUID()
+      let queries=0,restored=false
+      const summary=()=>connection(manager,director,updated,undefined,undefined,async(actorId,id)=>{
+        assert.deepEqual([actorId,id],[director.actorId,dealId])
+        ++queries
+        if(queries===2){
+          await transferDuringRead(next.requestId)
+          restored=true
+        }
+        return {actorId,dealId,companyId:issuer,campaignId,campaignRevision:1,invalidated,source:null}
+      }).desk.summary()
+      assert.deepEqual(await summary(),{state:'hold'})
+      assert.deepEqual(await summary(),{state:'hidden'})
+      assert.ok(restored&&!invalidated.aborted)
+      assert.deepEqual(await summary(),{state:'hidden'})
+      assert.equal(queries,2)
       return revisedId
     }}
   }

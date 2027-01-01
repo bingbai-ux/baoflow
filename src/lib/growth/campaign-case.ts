@@ -13,6 +13,7 @@ export type CampaignPublication=(actorId:string,dealId:string)=>Promise<Readonly
 }>|null>
 export type CampaignCaseResolver=(login:Login,dealId:string,assignment:Readonly<{client:string;owner:string}>)=>Promise<Readonly<{
   actorId:string;dealId:string;companyId:string;invalidated:AbortSignal;source:CampaignOutcomeSource|null
+  confirm():Promise<void>
 }>|null>
 type Matched=Extract<Awaited<ReturnType<typeof readCampaignDisplay>>,{state:'matched'}>
 export type CampaignCaseDisplay={state:'hidden'}|{state:'hold'}|Omit<Matched,'companyId'>
@@ -29,9 +30,35 @@ async function assigned(login:Login|null,dealId:string){
   return {actor,client:row.client_id,owner:row.sales_user_id}
 }
 
+const hidden={state:'hidden'} as const
+const sameAssignment=(first:NonNullable<Awaited<ReturnType<typeof assigned>>>,last:Awaited<ReturnType<typeof assigned>>)=>
+  last?.actor===first.actor&&last.client===first.client&&last.owner===first.owner
+
+// The case page captures both IDs on the server. The only capability it
+// receives from the authenticated creative desk is a read for this case.
+// This check also covers a writer running on a separate connection.
+export type CampaignSummarySource=(login:Login,dealId:string)=>Promise<{
+  summary():Promise<CampaignCaseDisplay>
+}|null>
+
+export async function caseCampaign(dealId:string,actor:string,source:CampaignSummarySource,
+  identify=staffForLeads):Promise<CampaignCaseDisplay>{
+  try{
+    if(typeof window!=='undefined'||!canonicalId(dealId)||!canonicalId(actor))return hidden
+    const login=await identify()
+    if(!login||login.actor!==actor)return hidden
+    const before=await assigned(login,dealId)
+    if(!before||before.actor!==actor)return hidden
+    const desk=await source(login,dealId)
+    if(!desk)return hidden
+    const view=await desk.summary()
+    return sameAssignment(before,await assigned(await identify(),dealId))?view:hidden
+  }catch{return hidden}
+}
+
 export function createCampaignCase(resolve:CampaignCaseResolver|null,identify=staffForLeads){
   return async (dealId:string):Promise<CampaignCaseDisplay>=>{
-    const hidden={state:'hidden'} as const,hold={state:'hold'} as const
+    const hold={state:'hold'} as const
     try{
       if(typeof window!=='undefined'||!resolve||!canonicalId(dealId))return hidden
       const login=await identify()
@@ -55,9 +82,10 @@ export function createCampaignCase(resolve:CampaignCaseResolver|null,identify=st
         return current
       }
       const result=source&&await readCampaignDisplay(dealId,source,sameLogin)
+      if(!active())return hidden
+      await grant.confirm()
       const final=await assigned(await sameLogin(),dealId)
-      if(!final||final.actor!==initial.actor||final.client!==initial.client||final.owner!==initial.owner||
-        !active()||source&&!selected())return hidden
+      if(!sameAssignment(initial,final)||!active()||source&&!selected())return hidden
       if(result?.state!=='matched')return hold
       if(result.companyId!==companyId)return hidden
       // Only the reviewed web label may cross into the case view. Media

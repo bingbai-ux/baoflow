@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createCampaignCase,type CampaignCaseResolver } from '../src/lib/growth/campaign-case'
+import { caseCampaign,createCampaignCase,type CampaignCaseResolver } from '../src/lib/growth/campaign-case'
 import type { CampaignOutcomeSource } from '../src/lib/growth/campaign-outcome'
 import { director,id,reviewer } from './fixtures/growth'
 import { scenario } from './fixtures/growth-campaign-records'
@@ -32,7 +32,7 @@ function session(dealId:string,clientId:string,base?:()=>Promise<Login|null>){
 test('G05/K08 | 担当管理者だけが保留を確認。営業・別担当・失効・終了案件には表示しない',async()=>{
   const dealId=id(950),{identify,profile,deal}=session(dealId,id(951))
   const stop=new AbortController()
-  const assignment={actorId:director.actorId,dealId,companyId,source:null,invalidated:stop.signal}
+  const assignment={actorId:director.actorId,dealId,companyId,source:null,invalidated:stop.signal,async confirm(){}}
   let reads=0
   const read=createCampaignCase(async()=>{reads++;return assignment},identify)
   profile.role='sales'
@@ -50,6 +50,21 @@ test('G05/K08 | 担当管理者だけが保留を確認。営業・別担当・�
   stop.abort()
   assert.deepEqual(await read(dealId),hidden)
   assert.deepEqual(await createCampaignCase(async()=>null,identify)(dealId),hidden)
+})
+
+test('G05/K08 | 案件の照会中に担当が変われば表示しない。別人からは原本を開かない',async()=>{
+  const dealId=id(955),{identify,deal}=session(dealId,id(956))
+  let opened=0
+  const source=async()=>({async summary(){
+    opened++
+    if(opened===2)deal.sales_user_id=reviewer.actorId
+    return {state:'hold'} as const
+  }})
+  assert.deepEqual(await caseCampaign(dealId,reviewer.actorId,source,identify),hidden)
+  assert.equal(opened,0)
+  assert.deepEqual(await caseCampaign(dealId,director.actorId,source,identify),hold)
+  assert.deepEqual(await caseCampaign(dealId,director.actorId,source,identify),hidden)
+  assert.equal(opened,2)
 })
 
 test('G05/G07/K08 | 合意と同じ売上会社の集客実績だけを匿名で再照会。欠測・任命撤回で旧金額を返さない',async()=>{
@@ -85,7 +100,7 @@ test('G05/G07/K08 | 合意と同じ売上会社の集客実績だけを匿名で
         lines:[{orderId:id(975),quoteId:line.quote_id,priceRevision:line.price_revision,costJpy:1800,state:'confirmed'}]}
     },
   }}
-  const grant={actorId:director.actorId,dealId,companyId,invalidated:stop.signal,source}
+  const grant={actorId:director.actorId,dealId,companyId,invalidated:stop.signal,source,async confirm(){}}
   const read=createCampaignCase(async()=>grant,login)
   grant.companyId=id(991)
   assert.deepEqual(await read(dealId),hidden)
