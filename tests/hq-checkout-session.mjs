@@ -648,7 +648,9 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
           assign(sql,owner,id)
           return current.read(sql,owner,id)
         },
-        adoption:(sql,owner,id)=>supply.adoption.read(sql,owner,id),pricing:pricing.read,rights:rights.read,
+        adoption:(sql,owner,id)=>supply.adoption.read(sql,owner,id),
+        pricing:(...args)=>supply.noPriceBook?null:pricing.read(...args),
+        rights:(...args)=>supply.noRights?null:rights.read(...args),
         async quotation(sql,owner,id){
           bound(sql,owner,id)
           priceReads++
@@ -705,14 +707,20 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     requireFact((await port.inspect()).state==='quote'&&publications.every(p=>p.count()===0),'purchase review still pending')
     pending.withdraw()
     current=approval
-    const items=await port.inspect()
-    requireFact(items.state==='approved'&&!items.canAccept&&items.items.length===1&&same(items.items[0].quantities,[100]),
-      'only reviewed quantity available')
     const picks=[{item:0,quantity:100,planId:null}]
-    const check=await port.prepare(picks,'transfer')
-    requireFact(check.state==='prepared'&&check.totalJpy===2787&&check.canAccept===false&&
-      [approval,...publications].every(p=>p.count()===2),'fresh initial checkout and grant')
-    requireFact((await port.prepare([{item:0,quantity:101,planId:null}],'transfer')).state==='quote',
+    const quoteOnly=result=>result.state==='quote'&&!('items' in result)&&!('totalJpy' in result)&&
+      !('canAccept' in result)&&!('fingerprint' in result)
+    requireFact(quoteOnly(await port.inspect())&&quoteOnly(await port.prepare(picks,'transfer'))&&
+      !('accept' in port),'no price or confirmation without the factory and artwork review owner')
+    const approvedPort=withIssuer(session)
+    const items=await approvedPort.inspect()
+    requireFact(items.state==='approved'&&items.canAccept&&items.items.length===1&&same(items.items[0].quantities,[100]),
+      'only independently reviewed quantity available')
+    const editionsRead=[approval,...publications].map(p=>p.count())
+    const check=await approvedPort.prepare(picks,'transfer')
+    requireFact(check.state==='prepared'&&check.totalJpy===2787&&check.canAccept&&
+      [approval,...publications].every((p,i)=>editionsRead[i]>0&&p.count()>editionsRead[i]),'fresh initial checkout and grant')
+    requireFact(quoteOnly(await approvedPort.prepare([{item:0,quantity:101,planId:null}],'transfer')),
       'unapproved initial quantity is quote-only')
     const {trialComparison}=await import('./hq-supply.mjs')
     requireFact(!('statement' in port)&&!('statement' in withIssuer(session)),
@@ -738,16 +746,18 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     const newSale={...sale,revision:'exercise-sale-S2'}
     for(const change of [{factoryAnswer:newAnswer},{shipping:newShipping},{shipping:rerouted},{adoption:readopted},
       {sale:newSale},{sale:null},
-      {sale:{...sale,issuerId:publishers.factory}},{sale:{...sale,validFrom:until(-1),validUntil:until(0)}}]){
+      {noPriceBook:true},{noRights:true},{sale:{...sale,validFrom:until(-1),validUntil:until(0)}}]){
       const supply={factoryAnswer,shipping,sale,adoption}
       const preview=bind(session,true,supply)
       const original=await preview.inspect()
       requireFact(original.state==='approved'&&original.canAccept,'current issuer before revised supply')
       Object.assign(supply,change)
       const next=await preview.prepare(picks,'transfer')
-      requireFact(next.state==='quote'&&!('totalJpy' in next)&&!confirmed.length,
-        'revised supply or missing, changed or expired selling price requires another review')
+      requireFact(quoteOnly(next)&&!confirmed.length,
+        'missing approval inputs or changed commercial terms require another review')
     }
+    const crossed=bind(session,true,{factoryAnswer,shipping,adoption,sale:{...sale,issuerId:publishers.factory}})
+    requireFact((await crossed.inspect()).state==='blocked'&&!confirmed.length,'supplier cannot impersonate selling issuer')
     requireFact([newAnswer,newShipping,rerouted,readopted].every(p=>p.count()===1),
       'each changed supply, address and adoption was independently read')
     const approvedCup=await readInitialCupRelease(session,dealId,productSource,reviewedLine)
@@ -812,8 +822,8 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
         (await withIssuer(fresh).inspect()).state==='blocked','initial cancellation retained without reissue')
     }finally{requireFact(!(await fresh.auth.signOut({scope:'local'})).error,'close initial receipt session')}
     priceStop.abort()
-    requireFact((await port.inspect()).state==='approved'&&(await withIssuer(session).inspect()).state==='quote',
-      'preview remains separate after withdrawal of the selling price')
+    requireFact(quoteOnly(await port.inspect())&&quoteOnly(await withIssuer(session).inspect()),
+      'withdrawn selling price is unavailable with or without an issuer')
     const retained=await countStored()
     requireFact(same(retained,{count:1,quantity:100,request:saved.requestId,status:'cancelled'}),
       'a new connection found the same cancelled initial receipt')
@@ -844,8 +854,9 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     repeatPermission.abort()
     const reads=rights.count()
     rights.withdraw()
-    requireFact((await port.prepare(picks,'transfer')).state==='quote'&&
-      (await open(session).inspect()).state==='blocked'&&rights.count()===reads+1,'initial withdrawal and fresh read')
+    requireFact(quoteOnly(await port.prepare(picks,'transfer'))&&quoteOnly(await open(session).inspect())&&
+      rights.count()===reads,'missing factory review does not use withdrawn rights or show old prices')
+    console.log('PASS HQ initial quote / missing reviewer, selling book or licence withheld money. Wrong seller and foreign customer blocked. Issued receipt retained.')
   })
 }
 
