@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createCaseOutcome, readCampaignPosting } from '../src/lib/growth/case-outcome'
+import { projectOutcome } from '../src/lib/growth/outcome'
 import { connectOutcomeRecords, type OutcomeRecords } from '../src/lib/growth/outcome-records'
-import { director, facts, id } from './fixtures/growth'
+import { director, facts, id, referralRecord } from './fixtures/growth'
 import { lead, order100, priceBook, sales } from './fixtures/standard-cup'
 
 // All identities, source rows, signed decisions and ledgers here are synthetic.
@@ -194,6 +195,22 @@ function issuedScenario(){
     ownerId:sales.actorId,amountJpy:20,confirmed:true}])
   return {...s,read,issued,live,costIssue,signature:signed.costIssue,reads:()=>reads}
 }
+
+test('G03/G07 発行原価のある成約で候補欄が空でも、過去の対象外記録だけでは紹介料なしにしない',async()=>{
+  const s=issuedScenario()
+  const posting=await s.read()
+  const order=posting.match(s.sale,s.expenses)
+  assert.equal(projectOutcome(lead,s.sale,order).referralStatus,'unresolved')
+  // No current reviewer appointment accompanies this historical example.
+  const historical=referralRecord({kind:'none',evidenceId:id(115),ref:s.sale.ref,lead})
+  const reviewed={...s.sale,...historical}
+  assert.equal(projectOutcome(lead,reviewed,order).referralStatus,'none')
+  assert.throws(()=>posting.match(reviewed,s.expenses))
+  Object.assign(s.sale,historical)
+  await assert.rejects(s.read())
+  assert.equal(s.reads(),1)
+  assert.throws(posting.confirm)
+})
 
 test('G05/G07/K08 経理の発行原価・受注・営業の成約と集客費を同一会社で照合し、同額訂正も再署名まで保留',async()=>{
   const s=issuedScenario()

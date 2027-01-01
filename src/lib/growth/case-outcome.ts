@@ -284,6 +284,10 @@ function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conv
         partner=await readPartnerPosting(sales.partner,db,owner,history.cases,selected,order,
           acquisition,report.partner,report.invoiceRevision)
       }
+      // Empty #9 markers also follow a cancelled candidate. A standalone
+      // historical review cannot certify an exclusion on an issued sale.
+      // The current assignment reader only covers allocated contracts.
+      if(costIssue&&!partner)check(sale.referralReview===undefined)
       let verifyIssue:(()=>void)|undefined
       if(costIssue){
         check(issued&&sale.state==='recognized'&&costIssue.wonOn===sale.wonOn&&
