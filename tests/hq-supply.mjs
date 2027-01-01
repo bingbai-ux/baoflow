@@ -224,7 +224,7 @@ export function trialStorage(issued,priceRevision,clientId,packing,payloadGrams)
   const ref={basis:'m3',locationId:'trial-location',allocationId:'trial-allocation',revision:'trial-v1'}
   const plan={planId:'trial-last',planRevision:'trial-delivery',dispatch:'last',months:2,storage:ref}
   return {addressId:'exercise-initial-bulk',plans:[plan],invoiceTaxPercent:10,
-    deliveryPriceRevision:price.priceRevision,rates:{direct:0,taxPercent:10,inbound:100,perCarton:20,
+    deliveryPriceRevision:priceRevision,rates:{direct:0,taxPercent:10,inbound:100,perCarton:20,
       perDispatch:80,cartonMonth:null,perDelivery:500},storage:{
         ...ref,kind:'issued-customer',clientId,priceRevision,packing,planId:plan.planId,
         planRevision:plan.planRevision,dispatch:plan.dispatch,
