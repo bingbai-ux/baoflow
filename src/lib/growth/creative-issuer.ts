@@ -142,8 +142,10 @@ function pinAppointment(issued:CreativeReviewIssuer){
   }}
 }
 
+export type ReviewGuard=(actor:string,owner:string)=>boolean
 export function connectIssuedCreativeReview(session:CreativeSession,dealId:string,
-  read:()=>CreativeReviewIssuer|null,identify?:Parameters<typeof connectCreativeService>[3]){
+  read:()=>CreativeReviewIssuer|null,identify?:Parameters<typeof connectCreativeService>[3],
+  keep?:(guard:ReviewGuard)=>void){
   check(typeof window==='undefined'&&canonicalId(dealId))
   const issued=read()
   check(issued&&issued.dealId===dealId&&issued.service?.planning)
@@ -155,7 +157,7 @@ export function connectIssuedCreativeReview(session:CreativeSession,dealId:strin
   // The existing storage readers still validate the full #11 chain, terms,
   // usage and grant. Only compare the independent appointment's coordinates.
   const quota=appointedCreativeQuota(bindings.quota,a.campaignId,a.initialExpense,a.revisedExpense)
-  return connectCreativeService(session,{
+  const desk=connectCreativeService(session,{
     ...bindings,get quota(){active();return quota},
     async current(tx,actor,id,lock){
       if(actor.role!=='admin'||actor.actorId!==a.reviewerId)return null
@@ -181,6 +183,13 @@ export function connectIssuedCreativeReview(session:CreativeSession,dealId:strin
       return bindings.retain(tx,keys)
     },
   },dealId,identify).reviewDesk()
+  // The CRM and current login are read asynchronously. Retain the same
+  // appointment and both expense editions through that last comparison.
+  keep?.((actor,owner)=>{
+    active()
+    return actor===a.reviewerId&&owner===a.ownerId
+  })
+  return desk
 }
 
 // The statement selects accounting, never the approval or its appointment.

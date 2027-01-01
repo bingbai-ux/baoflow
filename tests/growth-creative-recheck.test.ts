@@ -20,12 +20,12 @@ function mandate(invalidated:AbortSignal):CreativeReviewAppointment{
 }
 
 function session(){
-  const state={actor,archived:false,role:'admin'}
+  const state={actor,archived:false,role:'admin',owner:sales.actorId as string,client:id(827)}
   const identify=(async()=>({actor:state.actor,db:{from(table:string){
     return {select(){return this},eq(){return this},single(){
-      if(table==='profiles')return {data:{role:state.role}}
+      if(table==='profiles')return {data:{id:state.actor,role:state.role}}
       assert.equal(table,'deals')
-      return {data:{id:dealId,archived_at:state.archived?'closed':null}}
+      return {data:{id:dealId,sales_user_id:state.owner,client_id:state.client,archived_at:state.archived?'closed':null}}
     }}
   }}})) as unknown as Identify
   return {state,identify}
@@ -56,6 +56,32 @@ test('案件の改稿再審査は毎回本人と案件を再照会し、応答�
   state.role='sales'
   assert.deepEqual(await page.lookup(),blocked)
   assert.deepEqual([reads,writes],[2,1])
+})
+
+test('再審査の照会中に担当が変われば非開示。記録後の任命失効では結果を再送しない',async()=>{
+  const {state,identify}=session()
+  const revoke=new AbortController()
+  let writes=0
+  const page=caseRecheck(dealId,actor,async(_login,_selected,keep)=>{
+    keep?.((reviewerId,owner)=>!revoke.signal.aborted&&reviewerId===actor&&owner===sales.actorId)
+    return {
+      async recheck(){
+        state.owner=director.actorId
+        return {state:'review',stamp:'receipt',version:'edition',text:'改稿',previous:'前回の指摘'}
+      },
+      async decideRevision(){
+        writes++
+        revoke.abort()
+        return {state:'adopted',stamp:'receipt'}
+      },
+    }
+  },identify)
+  assert.deepEqual(await page.lookup(),blocked)
+  assert.deepEqual(await page.submit('receipt','edition',accepted),blocked)
+  state.owner=sales.actorId
+  assert.deepEqual(await page.submit('receipt','edition',accepted),{state:'unknown'})
+  assert.deepEqual(await page.lookup(),blocked)
+  assert.equal(writes,1)
 })
 
 test('原本が失効・移管・欠落したら他担当の原稿、費用や実行機能に進まない',async()=>{
