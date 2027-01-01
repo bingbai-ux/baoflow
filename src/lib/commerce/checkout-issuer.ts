@@ -25,7 +25,8 @@ export type ReviewedQuotation=Readonly<{
 // The proof owner supplies its current selection. The approved price and
 // destination are independent and never flow into the product reader.
 type InitialRelease=Pick<NonNullable<PortalPricingRecords['adoption']>,'product'|'factory'> & Readonly<{
-  factoryReviewId:string;minimumUnits:number;proof:NonNullable<Awaited<ReturnType<InitialIssuer['proof']>>>
+  factoryReviewId:string;minimumUnits:number
+  proof:NonNullable<Awaited<ReturnType<InitialIssuer['proof']>>> & Readonly<{factoryCheckedOn:string}>
 }>
 
 // These independent readers are private server dependencies. They must keep

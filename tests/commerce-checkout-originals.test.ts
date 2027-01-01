@@ -400,7 +400,7 @@ async function prepared(ctx:ReturnType<typeof reviewedProof>){
   const result=await port.prepare(picks,'transfer')
   assert.equal(result.state,'prepared')
   assert.equal(result.totalJpy,2787)
-  assert.doesNotMatch(JSON.stringify([list,result]),/initial-issuer|inspectionEdition|proofId|actorId|synthetic-publisher|decisionDigest/)
+  assert.doesNotMatch(JSON.stringify([list,result]),/initial-issuer|inspectionEdition|proofId|actorId|synthetic-publisher|decisionDigest|factoryCheckedOn/)
   assert.ok(port.accept)
   return {port,accept:()=>port.accept!(result.fingerprint),version:result.fingerprint}
 }
@@ -568,7 +568,8 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   Object.assign(pages.pricing.rows[0].price,{factoryReviewId,minimumUnits:100})
   const offer=structuredClone({product,packing:factory.packing,price:pages.pricing.rows[0].price})
   const supply={factoryId:factory.factoryId,factoryReviewId}
-  const released={factoryReviewId,minimumUnits:100,...structuredClone({product,factory}),proof}
+  const released={factoryReviewId,minimumUnits:100,...structuredClone({product,factory}),
+    proof:{...proof,factoryCheckedOn:'2027-01-05'}}
   const shipping={...supply,issuerId:publishers.delivery}
   Object.assign(pages.delivery,{origin:shipping})
   const answer={...pages.pricing,revision:'F1',origin:{...supply,issuerId:publishers.factory},
@@ -591,7 +592,7 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   let fault:'factory'|'reply'|null=null,rollbacks=0,discarded=0
   const writes:string[]=[],commits:string[]=[]
   let profileVersion='1',companyVersion='2'
-  let beforeCommit=()=>{},afterStage=()=>{},afterRead=()=>{}
+  let beforeCommit=()=>{},afterStage=()=>{},afterRead=()=>{},afterLock=()=>{}
   const permission=readPermission(()=>original,async()=>assert.fail('use the private issuer'))
   let issue=new AbortController()
   function connect(now=sources.now){
@@ -607,6 +608,7 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
         if(sql===buyerSessionSql)return row({...buyer,profileVersion,backend:5,started:exerciseNow})
         if(sql===initialBuyerLockSql){
           assert.deepEqual(params,[actorId,clientId])
+          afterLock()
           return row({actorId,clientId,profileVersion,companyVersion})
         }
         if(sql===checkoutBuyerSql){
@@ -730,6 +732,12 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
     assert.equal((await open().inspect()).state,'quote')
     Object.assign(row,original)
   }
+  for(const change of [{factoryCheckedOn:undefined},{factoryCheckedOn:'2027-01-04'},{validUntil:exerciseNow}]){
+    const before={...released.proof}
+    Object.assign(released.proof,change)
+    assert.equal((await open().inspect()).state,'quote')
+    Object.assign(released.proof,before)
+  }
   const issuer=publishers.delivery
   publishers.delivery=shipping.issuerId='synthetic-publisher-other'
   assert.equal((await open().inspect()).state,'quote')
@@ -780,6 +788,27 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   companyVersion='3'
   assert.notEqual((await replaced.accept()).state,'review')
   assert.deepEqual(commits,[])
+  // All source deadlines still span midnight in Japan. A changed day
+  // before staging must prevent the write, and at commit must roll it back.
+  const midnight=Date.parse('2027-01-06T00:00:00+09:00')
+  const originalEnd=sale.validUntil
+  sale.validUntil=validUntil
+  for(const point of ['lock','commit']){
+    let wall=midnight-1
+    const next=connect(()=>wall)
+    const attempt=await prepared({...ctx,open:next})
+    const cross=()=>{wall=midnight}
+    if(point==='lock')afterLock=cross
+    else beforeCommit=cross
+    const previous:number=writes.length
+    assert.notEqual((await attempt.accept()).state,'review')
+    assert.equal(wall,midnight)
+    assert.equal(writes.length-previous,point==='lock'?0:1)
+    assert.deepEqual([commits,saved],[[],null])
+    afterLock=beforeCommit=()=>{}
+    assert.equal((await next().inspect()).state,'quote')
+  }
+  sale.validUntil=originalEnd
   const competing=await prepared({...ctx,open:connect()})
   fault='reply'
   const a=await prepared({...ctx,open})
@@ -795,6 +824,7 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   const receipt={state:'review',requestId:original.requestId}
   ctx.loads.length=0
   assert.deepEqual(await again().receipt!(),receipt)
+  assert.deepEqual(await connect(()=>midnight)().receipt!(),receipt)
   assert.deepEqual(ctx.loads,[])
   // The ticket and amount stay the same. Replacing either independent
   // publication during the lookup still withholds the status.
@@ -881,11 +911,12 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   issue.abort()
   pages.rights.status='withdrawn'
   assert.deepEqual(await connect()().receipt!(),cancelled)
+  assert.deepEqual(await connect(()=>midnight)().receipt!(),cancelled)
   assert.equal((await connect()().cancel!(receipt.requestId)).state,'lookup')
   permission.grant.abort()
   assert.equal((await connect()().receipt!()).state,'lookup')
   assert.deepEqual(commits,['accepted','cancelled'])
-  assert.deepEqual(writes,['save','save','save','save','save','save','cancel','cancel','cancel'])
+  assert.deepEqual(writes,['save','save','save','save','save','save','save','cancel','cancel','cancel'])
 })
 
 // Independent provider contract, in-memory SQL only. The provider already

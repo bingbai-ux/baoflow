@@ -1,5 +1,6 @@
 import type { ClientScope } from '../contracts/work'
 import { validQuantity } from '../process/offer-format'
+import { supplyToday } from '../process/supply-terms'
 import { stableStamp } from './checkout'
 import { initialReceiptStore, type InitialPublicationAuthority, type ReviewedQuotation } from './checkout-issuer'
 import { matchesCheckoutDelivery, type CheckoutPage, type CheckoutPublications } from './checkout-originals'
@@ -14,6 +15,7 @@ type Host=Pick<CheckoutPublications,'ownerDb'|'now'> & {
 }
 type Read<T>=(sql:Sql,owner:ClientScope,id:string)=>Promise<T|null>
 type Pin={verify():void;refresh():Promise<void>}
+type Session={pins:Pin[];openedOn:string;verifyFactory?:()=>void}
 type Supply={
   grant:NonNullable<Awaited<ReturnType<InitialPublicationAuthority['issuance']>>>
   factory:NonNullable<Awaited<ReturnType<NonNullable<Records['factory']>>>>
@@ -35,10 +37,10 @@ export function initialDecisionDigest(revision:string,decision:InitialDecision){
 // replaced record, even if its published revision has not advanced. Keep
 // both withdrawal signals live until the connection's final commit check.
 export function pinInitialCheckout(records:Records,authority:InitialPublicationAuthority,host:Host){
-  const sessions=new WeakMap<Sql,Pin[]>()
+  const sessions=new WeakMap<Sql,Session>()
   function watch<T extends {invalidated:AbortSignal}>(read:Read<T>):Read<T>{
     return async(sql,owner,id)=>{
-      const pins=sessions.get(sql)
+      const pins=sessions.get(sql)?.pins
       check(pins)
       const first=await read(sql,owner,id)
       if(!first)return null
@@ -161,6 +163,18 @@ export function pinInitialCheckout(records:Records,authority:InitialPublicationA
       inspection??=proof
     }
     if(!inspection)return quote
+    // A factory decision covers one Japan calendar day within the original
+    // proof window. Do not rewrite the expiry or the stored receipt identity.
+    const session=sessions.get(sql)
+    check(session)
+    const {factoryCheckedOn,validFrom,validUntil}=inspection
+    if(factoryCheckedOn!==session.openedOn||!validDeadline(validFrom)||!validDeadline(validUntil))return quote
+    const currentProof=()=>{
+      const now=host.now()
+      return supplyToday(new Date(now))===factoryCheckedOn&&Date.parse(validFrom)<=now&&now<Date.parse(validUntil)
+    }
+    if(!currentProof())return quote
+    session.verifyFactory=()=>check(currentProof())
     supply.set(sql,{grant,inspection:{...inspection,invalidated:AbortSignal.any(signals)},
       factory:answer,factoryRead:false,delivery:terms,adoption:catalog})
     // Include the independently issued window in the reviewed version. Use
@@ -194,29 +208,31 @@ export function pinInitialCheckout(records:Records,authority:InitialPublicationA
     // permission, including after loss of the current purchase permission.
     recovery:store.recovery,
     async custody(sql,owner,id){
+      const session=sessions.get(sql)
+      check(session?.verifyFactory&&session.pins.length)
+      const {verifyFactory,pins}=session
       const slot=await store.custody(sql,owner,id)
       check(slot)
       const ownerEdition=await host.ownerEdition(sql,owner)
       const refresh=async()=>{
-        const pins=sessions.get(sql)
-        check(pins?.length)
         for(const pin of pins)await pin.refresh()
         check(await host.ownerEdition(sql,owner)===ownerEdition)
       }
       return {...slot,ownerEdition,
-        async save(next){await slot.save(next);await refresh()},
-        async cancel(expected){await slot.cancel(expected);await refresh()},
+        async save(next){verifyFactory();await slot.save(next);await refresh()},
+        async cancel(expected){verifyFactory();await slot.cancel(expected);await refresh()},
       }
     },
     ownerDb(owner,run,validate){
-      const pins:Pin[]=[]
+      const session:Session={pins:[],openedOn:supplyToday(new Date(host.now()))}
       return host.ownerDb(owner,async sql=>{
         check(!sessions.has(sql))
-        sessions.set(sql,pins)
+        sessions.set(sql,session)
         try{return await run(sql)}finally{sessions.delete(sql);supply.delete(sql)}
       },()=>{
-        for(const pin of pins)pin.verify()
+        for(const pin of session.pins)pin.verify()
         validate()
+        session.verifyFactory?.()
       })
     },
   })
