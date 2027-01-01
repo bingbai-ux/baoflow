@@ -39,6 +39,7 @@ function exercise(){
       linkId:null,attempt:null,arrival:null,reply:null,manual:null} as Evidence,
     submission:null as null|'accepted'|'unknown'|'rejected'|'attempting',authorRole:'staff',
     mailFactory:null as string|null,newer:null as {revision:number;state:string;at:string}|null,
+    handoffSource:null as string|null,recent:[] as {id:string;party:string;ownerId:string|null;subject:string;subjectId:string}[],
     outgoing:{...outgoing} as typeof outgoing|null,link:{expires_at:date(3600000),status:'active'},
     related:false,inbound:reply.inbound.email_id as string,reads:0,change:()=>{},sql:[] as string[]}
   const db={
@@ -53,7 +54,7 @@ function exercise(){
       }
       if(name==='phase1_handoff_details')return {error:null,data:{
         audience:'staff',readonly:false,dates:[],moreDates:false,dateId:null,unresolvedParties:[],
-        tasks:[],recent:[],staff:[],scopes:[],notices:[],lastChat:{},proposalNotice:null,
+        tasks:[],recent:s.recent,staff:[],scopes:[],notices:[],lastChat:{},proposalNotice:null,
         summary:{desiredOn:null,firstForecastOn:null,originalOn:null,agreedOn:null,etaOn:null,etaFrom:null,
           actualOn:null,proposedOn:null,updatedAt:date(0),nextUpdateAt:null,risk:false,partial:false,
           planCount:0,receivedCount:0,criteriaClient:lead.clientId,openCount:0,next:null}}}
@@ -73,7 +74,7 @@ function exercise(){
         talk_links:{id:id(907),deal_id:dealId,factory_id:factory.recipientId,created_by:actorId,
           created_at:date(1),...s.link},
         phase1_talk_receipts:{...attempt,deal_id:dealId,created_by:actorId,party:s.mailFactory?'factory':'client',factory_id:s.mailFactory,
-          status:s.submission,created_at:date(10),finished_at:s.submission==='attempting'?null:date(20),
+          handoff_source:s.handoffSource,status:s.submission,created_at:date(10),finished_at:s.submission==='attempting'?null:date(20),
           communication_id:s.submission==='accepted'?id(908):null,outgoing:s.submission==='accepted'?s.outgoing:null},
         inbound_mails:{...reply.inbound,email_id:s.inbound,deal_id:dealId,party:s.mailFactory?'factory':'client',
           communication_id:reply.id,received_at:date(40)},
@@ -85,7 +86,7 @@ function exercise(){
       }
       return {select(fields:string){
           assert.doesNotMatch(fields,/body|subject|token|address|provider_id/)
-          if(table==='phase1_talk_receipts')assert.ok(fields.includes(
+          if(table==='phase1_talk_receipts')assert.ok(fields.includes('handoff_source')&&fields.includes(
             'outgoing:deal_communications!communication_id(id,deal_id,author_user_id,author_role,channel,occurred_at)'))
           return this
         },
@@ -588,6 +589,29 @@ test('G04/K06 | 受付・配信結果・担当の受信照合は別々に再読�
   const before=results
   assert.deepEqual(await read({dispatch:async()=>{revoked.abort();return dispatch}}),denied)
   assert.equal(results,before)
+})
+
+test('営業受付 | 工場への送信受付に明示した引継ぎだけを発注まで再照合。受付は到達や返信を証明しない',async()=>{
+  const {s,reader,check}=exercise()
+  reader.original=bindIssuedCommunication({attribution:reader.original})
+  s.mailFactory=factory.recipientId
+  s.submission='accepted'
+  s.evidence={...s.evidence,approved:factory,recorded:factory,attempt}
+  const task={id:id(971),party:'factory',ownerId:null,subject:'order',subjectId:factory.orderId}
+  s.handoffSource=task.id
+  s.recent=[{...task,id:id(972),subjectId:id(973)},task]
+  assert.deepEqual(await check(),{...restrictions,state:'hold',next:'再送せず受付・到達と相手の記録を確認',
+    history:{...empty,submission:'accepted'}})
+  for(const change of [{subjectId:id(973)},{party:'client'},{subject:'deal'},{ownerId:reviewer.actorId}]){
+    s.recent=[{...task,...change}]
+    assert.deepEqual(await check(),denied)
+  }
+  s.recent=Array.from({length:20},(_,i)=>({...task,id:id(980+i)}))
+  assert.deepEqual(await check(),denied)
+  const second=s.reads+2
+  s.recent=[task]
+  s.change=()=>{if(s.reads===second)s.handoffSource=null}
+  assert.deepEqual(await check(),denied)
 })
 
 test('営業受付 | 同一案件・同じ宛先への別メールがあっても、原稿に帰属した受付だけで到達・返信を照合',async()=>{

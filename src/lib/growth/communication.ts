@@ -1,5 +1,6 @@
 // Staff-side read after an internal sales handoff. It can neither request
 // delivery nor construct a link, message, reminder or attachment.
+import { readHandoffDetails } from '../handoffs/load'
 import { staffForLeads } from '../leads/repository'
 import { talkStatus, type TalkReceipt } from '../process/talk-receipts'
 import { stableRecord, validTime } from './archive'
@@ -336,6 +337,7 @@ async function history(db:Session['db'],file:Evidence){
   check(receipts)
   const latest=receipts.find(r=>r.party===a.party&&r.factoryId===(a.party==='factory'?a.recipientId:null))
   let submission:TalkReceipt['state']|null=null
+  let factorySource:string|null=null
   let acceptedAt:number|null=null,link:'created'|'expired'|'cancelled'|null=null
   let linkFrom=0,expiresAt=0
   if(linkId!==null){
@@ -357,7 +359,7 @@ async function history(db:Session['db'],file:Evidence){
     // instant. Read both through the staff login and the exact FK. This
     // establishes the sender, never a provider result or a matched reply.
     const {data:r,error}=await db.from('phase1_talk_receipts')
-      .select(`id,deal_id,revision,party,factory_id,status,created_at,created_by,finished_at,communication_id,
+      .select(`id,deal_id,revision,party,factory_id,status,created_at,created_by,finished_at,communication_id,handoff_source,
         outgoing:deal_communications!communication_id(id,deal_id,author_user_id,author_role,channel,occurred_at)`)
       .eq('deal_id',dealId).eq('id',attempt.id).maybeSingle()
     check(!error&&r?.id===attempt.id&&r.deal_id===dealId&&r.created_by===actorId&&r.revision===attempt.revision&&
@@ -374,6 +376,21 @@ async function history(db:Session['db'],file:Evidence){
       check(canonicalId(r.communication_id)&&manual?.id!==r.communication_id&&
         same(r.outgoing,{id:r.communication_id,deal_id:dealId,author_user_id:actorId,
           author_role:'staff',channel:'email',occurred_at:r.finished_at}))
+      // #9 links a task only by explicit choice. A null source leaves the
+      // independently attributed order and receipt above as the sole evidence.
+      // Never substitute another task, a client proposal or the latest notice.
+      if(a.party==='factory'&&r.handoff_source!==null){
+        check(canonicalId(r.handoff_source))
+        const read=await db.rpc('phase1_handoff_details',{p_deal_id:dealId,p_audience:'staff',p_before:null})
+        const details=!read.error&&readHandoffDetails(read.data,'staff')
+        check(details&&!details.readonly&&details.summary.criteriaClient===lead.clientId)
+        // Closed tasks outside the last 20 cannot be confirmed. A factory
+        // task has no internal owner; created_by and the case verify the sender.
+        const rows=[...details.tasks,...details.recent].filter(t=>t.id===r.handoff_source)
+        check(rows.length===1&&rows[0].party==='factory'&&rows[0].ownerId===null&&
+          rows[0].subject==='order'&&rows[0].subjectId===a.orderId)
+        factorySource=r.handoff_source
+      }
       acceptedAt=instant(r.finished_at)
     }else check(r.communication_id===null&&r.outgoing===null)
   }else check(!latest||(instant(latest.at)<receivedAt&&latest.state==='accepted'))
@@ -412,7 +429,7 @@ async function history(db:Session['db'],file:Evidence){
         instant(r.occurred_at)>=linkFrom&&instant(r.occurred_at)<expiresAt)
     }
   }
-  return {expiresAt,latestRevision:latest?.revision,record:{link,submission,arrival:arrival?.result.state??null,
+  return {expiresAt,latestRevision:latest?.revision,factorySource,record:{link,submission,arrival:arrival?.result.state??null,
     reply:reply?'matched':null,manual:manual?'recorded':null}} as const
 }
 
