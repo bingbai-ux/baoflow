@@ -17,10 +17,12 @@ import {selectedCupLine} from '../src/lib/product/catalog-selection'
 import type {CupMaterialSource} from '../src/lib/product/material-proof'
 import {centred} from '../src/lib/product/placement'
 import {bindCustomerPrintQuote,type PrintQuoteGrant,type ResolvePrintUpload} from '../src/lib/product/print-upload'
+import {connectPrintOwner,type PrintOwner,type PrintReview} from '../src/lib/product/print-owner'
 import type {CustomerPrintSource} from '../src/lib/product/submission'
 import {paperCup} from './fixtures/standard-cup'
 
 type Case={
+  files:Pick<SupabaseClient,'rpc'|'storage'>
   staff:SupabaseClient;client:SupabaseClient;company:string;dealId:string;orderId:string;quoteId:string
   agreementId:string;variantId:string;specRevision:string;diagram:Drawing;sha:string;revisedSha:string
 }
@@ -158,7 +160,29 @@ type Design=ReturnType<typeof designed>
 type Opening={design:Design;catalog:Catalog;mode:'submission'|'receipt';previousProofId:string|null}
 type Reply={opening:Opening}|{active:true}|{proof:Proof}
 
+function printCatalog({original,decision,link}:Catalog):PrintOwner['catalog']{
+  return {
+    read:async id=>id!==original.id?null:{original:{...original,pdf:Uint8Array.from(Buffer.from(original.pdf,'base64'))},decision},
+    forQuote:async key=>same(key,link.key)?[link]:null,
+  }
+}
+
+// Both ends use this same projection. Only the isolated exercise process
+// holds the file reader. The web process receives neither credentials nor bytes.
+function edition(input:Receipt,{source,evidence,pin}:Design,previousProofId:string|null){
+  const {viewer,order,master,artwork,product,use}=source
+  const {dealId,variantId,orderId,specRevision,fileId:proofId,digest,version}=input
+  const key={dealId,variantId,orderId,specRevision,clientId:viewer.clientId,proofId}
+  return {
+    active:{...source,evidence:{...evidence,previousProofId}},
+    adopted:{order,product,master,print:{...use,artwork,digest,version,key}},
+    link:{...pin,dealId,variantId,orderId,proofId,digest},
+  }
+}
+
 async function prepare(c:Case){
+  check([c.staff,c.client,c.files].every(db=>db&&Reflect.get(db,'supabaseUrl')?.replace(/\/$/,'')===
+    'http://127.0.0.1:56081'),'existing isolated clients and file reader')
   const {facts,proof}=structuredClone(await observe(c))
   check(!proof.history.length&&c.diagram.sha256===c.sha&&artworkDigest.test(c.sha)&&
     artworkDigest.test(c.revisedSha)&&c.revisedSha!==c.sha,'initial proof and fixture bytes')
@@ -180,13 +204,27 @@ async function prepare(c:Case){
     materialRevision:studio.detail.material.revision,packingRevision:carton.packing.packingRevision,
     drawing,rightsId:rights.id,use:designs.V2.source.use,current:true,published:true,
     validFrom:original.validFrom,expiresAt:original.expiresAt})
-  const receipts=new Map<Version,{input:Receipt;prior:Proof['history'];observed?:Proof['history'][number]
-    lookup:'none'|'opened'|'verified'}>()
+  type Item={input:Receipt;prior:Proof['history'];observed?:Proof['history'][number]
+    lookup:'none'|'opened'|'verified';originals?:CustomerPrintSource}
+  const receipts=new Map<Version,Item>()
   let verified:Proof['history'][number]|undefined
   async function current(){
     const now=await observe(c)
     check(same(now.facts,facts)&&same({...now.proof,history:[]},proof),'unchanged order and owner')
     return now.proof
+  }
+  function owner(item:Item,version:Version,registration:PrintReview['registration'],forProof?:PrintOwner['forProof']){
+    const {input,prior}=item,invalidated=new AbortController().signal
+    const retained=edition(input,designs[version],prior[0]?.id??null)
+    const {clientId,...selected}=retained.adopted.print.key
+    return connectPrintOwner(c.files,{catalog:printCatalog(catalog),forProof,async read(buyer,key){
+      if(clientId!==c.company||!same(buyer,facts.viewer)||!same(key,selected)||receipts.get(version)!==item)return null
+      const now=await current()
+      const stored=now.history[0]?.id===input.fileId
+      if(!same(stored?now.history.slice(1):now.history,prior)||(!stored&&registration!=='reserved'))return null
+      return [{...retained,scope:'packaging-print',receipt:input,previous:prior,invalidated,sample:null,
+        registration:stored&&registration==='reserved'?'registered':registration}]
+    }})
   }
   async function read(step:Step,input:Receipt):Promise<Reply>{
     const {version,digest,actorId,dealId,variantId,specRevision,orderId,fileId,requestId}=input
@@ -219,11 +257,24 @@ async function prepare(c:Case){
         check(version==='V2'&&registered&&seen.observed&&seen.lookup==='none','previously registered V2 only')
         seen.lookup='opened'
       }
-      return {opening:{catalog,design:designs[version],previousProofId:prior[0]?.id??null,
-        mode:registered?'receipt':'submission'}}
+      const item=receipts.get(version)
+      check(item,'reserved request')
+      const result=await owner(item,version,registered?'unknown':'reserved').resolve(c.client,input)
+      check(result&&result!=='ordinary'&&result.companyId===c.company&&result.previousProofId===(prior[0]?.id??null)&&
+        result.mode===(registered?'receipt':'submission'),'normal owner resolved this exact request')
+      item.originals=result.originals
+      return {opening:{catalog,design:designs[version],previousProofId:result.previousProofId,mode:result.mode}}
     }
-    if(step==='active'&&!registered)return {active:true}
-    check(step==='submitted'&&registered&&seen,'post-registration lookup')
+    check(seen?.originals,'retained request')
+    if(step==='active'&&!registered){
+      const rows=await seen.originals.active({dealId,variantId,orderId})
+      check(same(rows,[edition(input,designs[version],prior[0]?.id??null).active]),'normal pre-registration review')
+      return {active:true}
+    }
+    check(step==='submitted'&&registered,'post-registration lookup')
+    const row=await seen.originals.submitted({actorId,clientId:c.company,dealId,variantId,orderId,specRevision,proofId:fileId})
+    check(row?.invalidated===seen.originals.invalidated&&!row.invalidated.aborted&&
+      same(row.current?.source.evidence?.link.proof,latest),'registered file and same complete history')
     if(seen.lookup==='opened')seen.lookup='verified'
     seen.observed=structuredClone(first)
     return {proof:latest}
@@ -243,14 +294,9 @@ async function prepare(c:Case){
     const {dealId,variantId,orderId,specRevision}=c
     const selected={dealId,variantId,orderId,specRevision,proofId:id}
     // Reuse only the submitted lookup. Never reopen an upload or retry a write.
-    const originals=()=>{
-      const resolved=resolveOriginals(read,item.input,{catalog,design:designs.V2,mode:'receipt',previousProofId})
-      check(resolved,'V2 original for quote')
-      return resolved.originals
-    }
-    const bind=()=>bindCustomerPrintQuote(c.client,selected,{originals:originals(),
-      forProof:async(buyer,key,proof)=>same(buyer,grant.buyer)&&same(key,cup)&&same(proof,selected)?[grant]:null})
-    const preview=await bind().studio(cup)
+    const bind=()=>owner(item,version,'registered',async(buyer,key,proof)=>
+      same(buyer,grant.buyer)&&same(key,cup)&&same(proof,selected)?[grant]:null).quote(c.client,selected)
+    const preview=await (await bind()).studio(cup)
     check(preview.state==='quote'&&preview.props.quoteOnly&&preview.props.offer.price===null&&
       same(preview.props.scope,facts.viewer)&&!preview.purchase&&!preview.manufacture&&!preview.publish,
       'V2 customer quote preview only')
@@ -258,14 +304,15 @@ async function prepare(c:Case){
     const restricted={purchase:false,manufacture:false,publish:false}
     check(same(await bindCustomerPrintQuote(c.client,selected).readQuote(ask),{state:'held',...restricted}),
       'no estimate without independent originals')
-    const draft=await bind().readQuote(ask)
+    const draft=await (await bind()).readQuote(ask)
     check(same(draft,{state:'draft',...ask,unit:'個',cartons:6,partial:true,...restricted}),
       'unsent V2 estimate keeps 101 units, five full cartons and one partial')
     if(materials){
       const ref={...selected,clientId:c.company}
       const key={...facts.selected.key,actorId:facts.selected.actor,orderId,proofId:id,
         agreementId:c.agreementId,agreementRevision:facts.selected.revision}
-      const registered=originals()
+      const registered=item.originals
+      check(registered,'retained V2 lookup')
       await materials({...key},{catalog:registered.catalog,async read(selection){
         if(!same(selection,key))return null
         const row=await registered.submitted({...ref,actorId:facts.viewer.actorId})
@@ -327,30 +374,23 @@ const request:Read=async(step,input)=>{
 
 function resolveOriginals(read:Read,input:Receipt,opening:Opening){
   const {catalog,design,mode,previousProofId}=opening
-  const {original,decision,link}=catalog
-  const {source,evidence,pin}=design
-  const {viewer,order,master,artwork,product,use}=source
-  const {dealId,variantId,orderId,specRevision,fileId:proofId,digest,version,actorId}=input
-  const {clientId}=viewer
-  if(viewer.actorId!==actorId||artwork.digest!==digest)return null
+  const {active,adopted,link}=edition(input,design,previousProofId)
+  const {dealId,variantId,orderId,actorId}=input
+  const {clientId}=active.viewer
+  if(active.viewer.actorId!==actorId||active.artwork.digest!==input.digest)return null
   const invalidated=new AbortController().signal
-  const originals:CustomerPrintSource={invalidated,catalog:{
-    read:async id=>id!==original.id?null:{original:{...original,pdf:Uint8Array.from(Buffer.from(original.pdf,'base64'))},decision},
-    forQuote:async key=>same(key,link.key)?[link]:null},
+  const originals:CustomerPrintSource={invalidated,catalog:printCatalog(catalog),
     async active(key){
       if(mode!=='submission'||!same(key,{dealId,variantId,orderId}))return null
       const now=await read('active',input)
-      return 'active' in now&&now.active?[{...source,evidence:{...evidence,previousProofId}}]:null
+      return 'active' in now&&now.active?[active]:null
     },
     async submitted(key){
-      const ref={dealId,variantId,orderId,specRevision,clientId,proofId}
-      if(!same(key,{...ref,actorId}))return null
+      if(!same(key,{...adopted.print.key,actorId}))return null
       const now=await read('submitted',input)
       if(!('proof' in now))return null
-      const print={...use,artwork,digest,version,key:ref}
-      const submitted={...source,evidence:{...evidence,previousProofId,
-        link:{...pin,dealId,variantId,orderId,proofId,digest,proof:now.proof}}}
-      return {invalidated,adopted:{order,product,master,print},current:{source:submitted,print,sample:null}}
+      const submitted={...active,evidence:{...active.evidence,link:{...link,proof:now.proof}}}
+      return {invalidated,adopted,current:{source:submitted,print:adopted.print,sample:null}}
     }}
   return {companyId:clientId,mode,previousProofId,originals}
 }
