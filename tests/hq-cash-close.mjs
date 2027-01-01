@@ -9,7 +9,8 @@ import {depositExample,incomeExample} from './hq-deposit.mjs'
 import {CollectionObservations,mockSources} from '../src/lib/finance/collections.ts'
 import {bindCurrentCaseCollections} from '../src/lib/finance/issued-collections.ts'
 import {stableSnapshot} from '../src/lib/finance/check.ts'
-import {syntheticMonth,syntheticClosing} from './hq-order-stock.mjs'
+import {readStorageAccounting} from '../src/lib/finance/storage-bill.ts'
+import {syntheticMonth,syntheticClosing,withSyntheticMonth} from './hq-order-stock.mjs'
 
 /** @returns {asserts ok} */
 function check(ok,step){
@@ -146,14 +147,39 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
     payable:async(_,id,rev)=>payables.find(p=>p.payableId===id&&p.revision===rev)??null,
     transfer:async(_,id)=>suppliers.find(s=>s.fact.requestId===id)?.fact??null,
   })
-  const {orderId,supplierId,units,unit}=selected
-  const storageKey={...binding,...bound.storageLine(orderId),orderId,supplierId,units,unit}
+  const {orderId}=selected
   const guard=new AbortController()
   let lookups=0
-  const part=record=>async()=>({key:storageKey,record,invalidated:guard.signal})
-  const records={contract:part(contract),warehouse:part(monthly),reports:part(approved.reports),
-    approvals:part(approved.approvals),book:part(approved.book)}
+  // The second purchase references the company journal only. The actual
+  // synthetic warehouse item and its receipt still belong to the 350 ml PO.
+  function retain({orderId,supplierId,units,unit},closing){
+    const key={...binding,...bound.storageLine(orderId),orderId,supplierId,units,unit}
+    const originals=structuredClone({contract,warehouse:monthly,...closing})
+    const reads=new Set()
+    const part=record=>async lookup=>{
+      if(!same(lookup,{dealId:ref.dealId,orderId,month,asOf}))return null
+      return {key,record,invalidated:guard.signal}
+    }
+    const read=name=>async lookup=>{
+      const result=await part(originals[name])(lookup)
+      if(result)reads.add(name)
+      return result
+    }
+    return {part,reads,records:{contract:read('contract'),warehouse:read('warehouse'),reports:read('reports'),
+      approvals:read('approvals'),book:read('book')}}
+  }
+  const first=retain(selected,approved),second=retain(other,approved)
+  const {records,part}=first
   const storage={orderId,records}
+  const linked=async (main,reference)=>{
+    const source=name=>async lookup=>{
+      const row=lookup.orderId===orderId?main:lookup.orderId===other.orderId?reference:null
+      return row?row.records[name](lookup):null
+    }
+    const sources={contract:source('contract'),warehouse:source('warehouse'),reports:source('reports'),
+      approvals:source('approvals'),book:source('book')}
+    return readStorageAccounting(withSyntheticMonth(staff,tables),ref.dealId,orderId,month,asOf,sources,[other.orderId])
+  }
   const current={...key,asOf}
   let selectedBooks=0
   const resolve=(changes={})=>async request=>{
@@ -200,6 +226,12 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
       reportRevision:2,journalRevision:2,matchedInvoiceJpy:407,orderShareJpy:null}),
     'one corrected company charge, unchanged bank totals and no unallocated profit')
   check(same(result,await inspect(staff)),'a second look cannot duplicate storage or bank records')
+  const company=await linked(first,second)
+  check(company.state==='read'&&company.reportAction==='correct'&&company.activeCount===1&&
+    company.matchedInvoiceJpy===result.statement?.storage?.matchedInvoiceJpy&&company.orderShareJpy===null&&
+    company.bankReceivedJpy===null&&company.journal.currentExternalId===approved.book.entries.at(-1).externalId&&
+    same(company.journal.versions.map(v=>v.action),['propose','correct'])&&second.reads.size===5&&
+    same(company,await linked(first,second)),'two signed PO references retain one corrected company journal')
   check(result.statement.receivableJpy===0&&result.statement.payableJpy===0&&!('outlook' in result.statement),
     'fully settled case has no inferred schedule')
 
@@ -281,10 +313,20 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
   const separate=await joined(ref.dealId)
   check(unchanged(separate)&&'finance' in separate&&separate.finance===null,
     'a separate 600 JPY receivable cannot change or extend the paid invoice')
+  const cancelled=syntheticClosing(sample,true)
+  const left=retain(selected,cancelled),right=retain(other,cancelled)
+  const mixed=await linked(first,right)
+  check(mixed.state==='held'&&mixed.activeCount===null&&mixed.matchedInvoiceJpy===null,
+    'a cancellation not yet reflected in both references holds the company charge')
+  const removed=await linked(left,right)
+  check(removed.state==='read'&&removed.reportAction==='cancel'&&removed.activeCount===0&&
+    removed.journal.state==='cancelled'&&removed.matchedInvoiceJpy===null&&removed.invoiceJpy===407&&
+    removed.orderShareJpy===null&&removed.bankReceivedJpy===null&&left.reads.size===5&&right.reads.size===5,
+    'one whole cancellation for both references without a PO share or bank movement')
   guard.abort()
   check(same(await manager(ref.dealId),excluded),'withdrawal holds the case amounts')
   check(held(await inspect(staff)),'withdrawn approval holds the trial, signed receipts preserved')
   console.log('PASS HQ synthetic close / separate inspection and freight example. Bank +5573 -3400 JPY. '+
-    'One corrected company invoice 407 JPY, no PO share or confirmed profit. Paid invoice forecast 923 JPY. '+
+    'Two PO references matched 407 JPY once, then cancellation. No PO share or confirmed profit. Paid invoice forecast 923 JPY. '+
     'Separate case forecast 1523 JPY withheld on the paid invoice.')
 }

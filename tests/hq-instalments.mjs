@@ -5,7 +5,8 @@ import {checkedTarget} from '../scripts/local-supabase-target.cjs'
 import {isDeepStrictEqual as same} from 'node:util'
 import {todayInJapan} from '../src/lib/process/stages.ts'
 import {bindOpenInstalmentBalance,readOpenInstalmentBase} from '../src/lib/finance/customer-receipts.ts'
-import {readInvoiceInstalments,readIssuedInstalments} from '../src/lib/commerce/portal-instalments.ts'
+import {customerWorkspace} from '../src/lib/portal/customer-workspace.ts'
+import {readInvoiceInstalments,readIssuedInstalments,readPaymentInstalments} from '../src/lib/commerce/portal-instalments.ts'
 import {selectLine} from '../src/lib/commerce/checkout.ts'
 import {carton,paperCup,priceBook} from './fixtures/standard-cup.ts'
 import {sampleShop} from './fixtures/commerce.ts'
@@ -108,7 +109,19 @@ export async function verifyInstalments({staff,client,foreign,dealId,company,dat
     'a document does not grant another buyer access')
   check(same(await readInvoiceInstalments(client,invoiceId,context,ordinary),held)&&assigned===1&&!lookups&&!requests,
     'synthetic contract cannot be displayed with the invoice')
-  console.log('PASS HQ document / current invoice only. No instalment amount without issued terms.')
+  // Reuse the actual signed-in case pointer, including when a later
+  // report makes that pointer stale. Never label these demo terms as issued.
+  const workspace=await customerWorkspace(client)
+  const matches=workspace.deals.filter(deal=>deal.id===dealId)
+  const packet=matches[0]?.document
+  check(workspace.actorId===actorId&&workspace.companyId===company&&matches.length===1&&
+    packet?.deal===dealId&&packet.stage==='invoice'&&packet.id===invoiceId,'current case and invoice')
+  const fromCase=login=>readPaymentInstalments(login,dealId,packet,ordinary)
+  check(same(await fromCase(foreign),held)&&same(await readPaymentInstalments(client,dealId,packet,null),held)&&
+    assigned===1,'foreign case and missing publications withheld before assignment')
+  check(same(await fromCase(client),held)&&assigned===2&&!lookups&&!requests,
+    'same invoice reached from the case, demo terms still withheld')
+  console.log('PASS HQ document / current case and invoice only. No instalment amount without issued terms.')
   const inspect=(tag,source=records)=>readIssuedInstalments(client,dealId,source,tag)
   const view=await inspect()
   check(view.state==='read'&&view.source==='synthetic'&&view.orderUpfrontJpy===1394&&view.principalJpy===2787&&
@@ -166,7 +179,14 @@ export async function verifyInstalments({staff,client,foreign,dealId,company,dat
   check(latest.state==='read'&&latest.tag!==replaced.tag&&same({...latest,tag:replaced.tag},replaced),
     'the same amount can be reconsidered only with the new balance and both matching publications')
   return async stage=>{
-    const before=requests
+    const before=requests,priorAssignments=assigned
+    const latest=await client.rpc('client_finance_context',{p_packet_id:invoiceId,p_token:null})
+    check(!latest.error&&latest.data?.packet_id===invoiceId&&
+      (stage==='pending'?latest.data.reports?.some(report=>report.status==='pending'):
+        stage==='partial'&&latest.data.confirmed_jpy===String(view.orderUpfrontJpy)&&latest.data.paid_in_full===false),
+      'independent payment status '+stage)
+    check(same(await fromCase(client),held)&&same(await readInvoiceInstalments(client,invoiceId,latest.data,ordinary),held)&&
+      assigned===priorAssignments,'payment change stops both ordinary routes before assignment '+stage)
     check((await current()).state==='held'&&same(await inspect(),held)&&before===requests,stage)
     if(stage==='partial')console.log('PASS HQ instalments / separate contract, payer schedule and independently issued open balance. Same amount after balance correction. Same total, revised last due date and changed publisher. Missing issuer, foreign login, stale payer, expiry, pending and partial payment withheld.')
   }

@@ -474,7 +474,7 @@ export async function verifyAssignedStorage({staff,client,dealId,orders,asOf}){
 // This replay supplies ONLY a fictitious prior month. It is separate from
 // the two unmodified, signed-in missing-invoice checks above. The order,
 // quote, approvals, agreement, profile and login still come from the caller.
-function withSyntheticMonth(db,tables){
+export function withSyntheticMonth(db,tables){
   return {auth:db.auth,from(table){
     if(!Object.hasOwn(tables,table)){
       check(['profiles','deals','order_agreements','factory_purchase_orders','client_document_packets',
