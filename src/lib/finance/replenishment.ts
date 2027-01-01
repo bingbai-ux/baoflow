@@ -180,5 +180,9 @@ export async function prepareReplenishment(reader:SupplyReader,ref:Purchase,regi
       coverDays:plan.coverDays,warningDays:plan.warningDays,minimumUnits:plan.minimumUnits,multiple:plan.multiple,
       stockoutOn:p.stockoutOn,reorderBy:p.reorderBy,quantity:p.quantity} as const
   }
-  return {recheck,project}
+  // Internal only. A second PO must not claim this item's stock or the same
+  // usage evidence, even if the two sets of quantities happen to agree.
+  const proof={item:ref.itemId,count:count.evidenceId,usage:signal.evidenceId,
+    entries:signal.source==='declared-estimate'?[]:signal.ids}
+  return {recheck,project,proof}
 }

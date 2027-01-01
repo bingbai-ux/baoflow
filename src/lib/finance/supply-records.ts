@@ -3,7 +3,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { readPages } from '../supabase/read-pages'
 import { amount, check, id, instantNs, isoDay, stableSnapshot } from './check'
-import { readCurrentOrderSupply } from './delivery-balance'
+import { readCurrentCaseSupply, readCurrentOrderSupply } from './delivery-balance'
 import type { InboundItem, PurchaseReplenishmentReader } from './replenishment'
 import { matchesStockMaster, sameHolding } from './warehouse'
 
@@ -79,9 +79,9 @@ export type PurchaseSupplyRecords=Omit<SupplyRecords,'inbound'> & {
 // already reconciles customer inspections, goods received and postings.
 // Check the reverse item links here: a different PO could otherwise add
 // an open shipment without changing this PO or the posted stock version.
-export function readPurchaseSupply(db:SupabaseClient,dealId:string,orderId:string,from:string,
+function purchaseReader(db:SupabaseClient,dealId:string,orderId:string,from:string,
   records:PurchaseSupplyRecords){
-  const reader=createSupplyReader(from,{
+  return createSupplyReader(from,{
     permission:p=>records.permission(p),catalog:p=>records.catalog(p),warehouse:p=>records.warehouse(p),
     usage:p=>records.usage(p),planning:p=>records.planning(p),
     async inbound(purchase){
@@ -115,5 +115,19 @@ export function readPurchaseSupply(db:SupabaseClient,dealId:string,orderId:strin
       return {purchase:proof.purchase,invalidated:proof.invalidated,record:{ordersVerified:true,arrivals,itemLines:lines.rows}}
     },
   })
-  return readCurrentOrderSupply(db,dealId,orderId,reader)
+}
+
+export function readPurchaseSupply(db:SupabaseClient,dealId:string,orderId:string,from:string,
+  records:PurchaseSupplyRecords){
+  return readCurrentOrderSupply(db,dealId,orderId,purchaseReader(db,dealId,orderId,from,records))
+}
+
+// The server resolves owners only for approved POs on the assigned deal.
+// Never accept an item list or a production/usage snapshot from the browser.
+export function readCaseSupply(db:SupabaseClient,dealId:string,from:string,
+  forOrder:(orderId:string)=>PurchaseSupplyRecords|null){
+  return readCurrentCaseSupply(db,dealId,from,orderId=>{
+    const records=forOrder(orderId)
+    return records && purchaseReader(db,dealId,orderId,from,records)
+  })
 }

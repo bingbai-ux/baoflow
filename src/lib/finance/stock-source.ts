@@ -248,7 +248,7 @@ export type PurchaseRegister={
 }
 type Initial={scope:Awaited<ReturnType<typeof current>>;receipt:Receipt
   observe?:(register:PurchaseRegister)=>Promise<()=>Promise<void>>}
-async function verified(db:SupabaseClient,seen:Version,link?:Link,recheckOrder?:()=>Promise<void>,initial?:Initial){
+async function prepareVerification(db:SupabaseClient,seen:Version,link?:Link,initial?:Initial){
   check(uuid(seen.id) && uuid(seen.client) && uuid(seen.deal) && id(seen.unit) &&
     quantity(seen.quantity) && (seen.cartons===null || quantity(seen.cartons)),mismatch)
   const scope=initial?.scope??await current(db,seen)
@@ -259,11 +259,18 @@ async function verified(db:SupabaseClient,seen:Version,link?:Link,recheckOrder?:
   const recheckUsage=await initial?.observe?.({item:seen,cartonsVerified:scope.cartons_verified,
     reserved:balance.result.reserved,requests:balance.requests,
     outbounds:first.data.movements.filter(m=>m.tx_type==='outbound'),plans:initial.receipt.plans})
+  return async()=>{
+    if(recheckUsage)await recheckUsage()
+    check(stableSnapshot(first)===stableSnapshot(await snapshot(db,seen,link)) &&
+      stableSnapshot(scope)===stableSnapshot(await current(db,seen)),mismatch)
+    return {...balance,data:first.data}
+  }
+}
+
+async function verified(db:SupabaseClient,seen:Version,link?:Link,recheckOrder?:()=>Promise<void>){
+  const finish=await prepareVerification(db,seen,link)
   if(recheckOrder)await recheckOrder()
-  if(recheckUsage)await recheckUsage()
-  check(stableSnapshot(first)===stableSnapshot(await snapshot(db,seen,link)) &&
-    stableSnapshot(scope)===stableSnapshot(await current(db,seen)),mismatch)
-  return {...balance,data:first.data}
+  return finish()
 }
 
 export async function readStockSource(db:SupabaseClient,selected:Version){
@@ -339,24 +346,26 @@ function reviewDispatches({from,asOf}:Period,item:Version,verifiedStock:Awaited<
 // signed allocation. No API exposes an allocation supplied by the customer.
 export async function readAllocatedStock(db:SupabaseClient,selected:Version,expected:Allocation,
   recheckOrder?:()=>Promise<void>,period?:Period){
-  return allocated(db,{...selected},{...expected,reviewOn:undefined},recheckOrder,period)
+  const item={...selected},link={...expected,reviewOn:undefined}
+  return allocated(await verified(db,item,link,recheckOrder),item,link,period)
 }
 
 // Resolve the item only from the unique receipt for the already verified PO.
 // Include this observation in the two-pass check, not a detached preliminary read.
-export async function readPurchaseStock(db:SupabaseClient,deal:string,client:string,expected:Allocation,
-  recheckOrder:()=>Promise<void>,period?:Period & {arrivals?:boolean},observe?:Initial['observe']){
+export async function preparePurchaseStock(db:SupabaseClient,deal:string,client:string,expected:Allocation,
+  period?:Period & {arrivals?:boolean},observe?:Initial['observe']){
   const link={...expected,reviewOn:period?.arrivals?period.asOf:undefined,observedAt:period?.observedAt}
   const scope=await readStockDeal(db,deal,client)
   check(scope.client===client && scope.actor===link.actor && uuid(link.orderId),mismatch)
   const receipt=await allocation(db,{deal,client},link)
   const {cartons_verified,...item}=await itemVersion(db,{deal,client,id:receipt.itemId})
-  return allocated(db,item,link,recheckOrder,period,{scope:{actor:scope.actor,cartons_verified},receipt,observe})
+  const initial={scope:{actor:scope.actor,cartons_verified},receipt,observe}
+  const finish=await prepareVerification(db,item,link,initial)
+  return async()=>allocated(await finish(),item,link,period,initial)
 }
 
-async function allocated(db:SupabaseClient,item:Version,link:Link,recheckOrder?:()=>Promise<void>,
+function allocated(verifiedStock:Awaited<ReturnType<typeof verified>>,item:Version,link:Link,
   period?:Period,initial?:Initial){
-  const verifiedStock=await verified(db,item,link,recheckOrder,initial)
   if(link.observedAt){
     const asOf=link.reviewOn
     const limit=instantNs(link.observedAt)

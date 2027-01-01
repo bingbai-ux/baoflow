@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { readCurrentOrderSupply, readDeliveryBalance, readOrderStock, readOrderStockByPurchase, readOrderSupplyByPurchase } from '../src/lib/finance/delivery-balance'
-import { createSupplyReader, readPurchaseSupply, type SupplyRecords } from '../src/lib/finance/supply-records'
+import { createSupplyReader, readCaseSupply, readPurchaseSupply, type PurchaseSupplyRecords,
+  type SupplyRecords } from '../src/lib/finance/supply-records'
 import { carton, paperCup } from './fixtures/standard-cup'
 
 const uuid=(n:number)=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0')
@@ -240,6 +241,33 @@ function partialSupply(){
 }
 const supply=(db:SupabaseClient)=>readOrderSupplyByPurchase(db,ref.dealId,uuid(4),today,received)
 
+// Equal order totals, different variants. The PO list arrives in reverse
+// agreement order. The second order's entire quantity has been posted.
+function twoOrders(){
+  const {data}=partialSupply()
+  const paid={...terms,upfront_jpy:'2787',shipment_required_jpy:'2787',total_jpy:'5573'}
+  const agreed=data.order_agreements[0].snapshot
+  Object.assign(agreed,{subtotal_jpy:5066,tax_jpy:507,total_jpy:5573,payment_conditions:paid})
+  Object.assign(agreed.lines[0],{spec_revision:'spec'})
+  agreed.lines.push(Object.assign({...agreed.lines[0],quote_id:'q2'},{spec_revision:'spec2'}))
+  for(const {snapshot} of data.client_document_packets){
+    Object.assign(snapshot,{subtotal:'5066',tax:'507',total:'5573',payment_conditions:paid})
+    snapshot.lines.push({...snapshot.lines[0],quote_id:'q2',variant_id:'cup2'})
+  }
+  const order=data.factory_purchase_orders[0]
+  const variant={variant_id:'cup2',spec_revision:'spec2'}
+  data.factory_purchase_orders.unshift({...order,id:uuid(30),source_quote_id:'q2',snapshot:{...order.snapshot,...variant}})
+  data.deal_quotes.push({...data.deal_quotes[0],id:'q2',...variant})
+  data.inventory_items.push({...data.inventory_items[0],id:uuid(31),quantity_on_hand:100})
+  data.inventory_transactions.push({...data.inventory_transactions[0],id:uuid(34),item_id:uuid(31),quantity_delta:100})
+  const first=data.inbound_shipments[0]
+  data.inbound_shipments.push({...first,id:uuid(32),purchase_order_id:uuid(30),
+    inbound_shipment_items:[{...first.inbound_shipment_items[0],id:uuid(33),shipment_id:uuid(32),item_id:uuid(31),
+      expected_quantity:100,received_quantity:100}]})
+  return structuredClone({...data,inbound_shipment_items:data.inbound_shipments.flatMap(
+    p=>p.inbound_shipment_items.map(item=>({...item,inbound_shipments:p})))})
+}
+
 test('担当発注から補充を再照会。実消費の増加、入荷遅延と確度、予約取消、出庫推定と許諾を分ける',async t=>{
   t.mock.timers.enable({apis:['Date'],now:Date.parse(today+'T01:00:00Z')})
   const {data,transit,actor,selected,line}=partialSupply()
@@ -343,6 +371,101 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
         else copy.inbound_shipment_items[0].id=uuid(95)
       })).result,held,table)
     }
+  })
+  await t.test('O10/O11 営業本人の案件で複数発注の入庫・予定・実棚・消費訂正を合意行ごとに照合',async()=>{
+    const shared=new AbortController()
+    const a:PurchaseSupplyRecords={...sources,receiving:async purchase=>({purchase,invalidated:shared.signal,
+      record:{ordersVerified:true,confirmations:[{...holding,orderId:uuid(4),shipmentId:transit.id,
+        lineId:line.id,updatedAt:transit.updated_at,confidence:'confirmed'}]}})}
+    const b={...holding,sku:'CUP-2',specRevision:'spec2',itemId:uuid(31)}
+    const master={product:{...product,sku:b.sku,specRevision:b.specRevision},
+      packing:{...packing,sku:b.sku,specRevision:b.specRevision}}
+    const signed={...ref,salesId:actor,orderId:uuid(30),agreementRevision:'rev',variantId:'cup2',specRevision:'spec2',
+      itemId:b.itemId,updatedAt:selected.updatedAt,unit:'個',asOf:today,from:received}
+    const signal={...b,consentId:'grant2',consentRevision:1,evidenceId:'usage2',revision:1,
+      recordedAt:today+'T00:02:00Z',scope:'stock-item' as const,source:'pos' as const,from:received,
+      through:'2027-01-06',quantity:5,ids:['third']}
+    const count={...b,verified:true,evidenceId:'count2',quantity:100,asOf:today,updatedAt:signed.updatedAt}
+    let current=structuredClone(signal)
+    const second:PurchaseSupplyRecords={
+      permission:async()=>({purchase:signed,invalidated,record:{buyer,stopped:false,authority:{...b,actorId:'buyer',
+        salesId:actor,purpose:'replenishment',record:current,consentId:'grant2',consentRevision:1,active:true,
+        scope:'stock-item',evidenceId:'usage2',fromMs:Date.parse(received),untilMs:Date.parse('2027-01-08'),allSitesPool:false}}}),
+      catalog:async()=>({purchase:signed,invalidated,record:{master,offer:{...master,price:null},
+        adopted:{...b,orderId:uuid(30),variantId:'cup2',productReference:'test-product',packingReference:'test-packing'}}}),
+      warehouse:async()=>({purchase:signed,invalidated,record:{count,links:[]}}),
+      receiving:async()=>({purchase:signed,invalidated,record:{ordersVerified:true,confirmations:[]}}),
+      planning:async()=>({purchase:signed,invalidated,record:{...b,asOf:today,revision:signal.revision,consentId:'grant2',
+        consentActive:true,leadDays:{approval:0,artwork:0,production:1,inspection:0,freight:0,customs:0,local:1,buffer:0},
+        safetyUnits:4,warningDays:7,coverDays:2,minimumUnits:4,multiple:4}}),
+      usage:async()=>({purchase:signed,invalidated,record:{signal,history:[{...b,from:received,through:signal.through,
+        quantity:signal.quantity,consentId:'grant2',evidenceId:signal.ids[0],source:'pos'}]}}),
+    }
+    const owners=(id:string)=>id===uuid(4)?a:id===uuid(30)?second:null
+    const inspect=(data=twoOrders(),hook?:Hook,actorId=actor,resolve:(id:string)=>PurchaseSupplyRecords|null=owners)=>
+      readCaseSupply(local(data,hook,actorId).db,ref.dealId,received,resolve)
+    const original=twoOrders(),before=structuredClone(original)
+    const {db,requests}=local(original,undefined,actor)
+    const view=await readCaseSupply(db,ref.dealId,received,owners)
+    assert.equal(view.state,'read')
+    assert.deepEqual(view.orders.map(({orderId,direct,stock,replenishment:r})=>[orderId,direct.accepted,stock.received,
+      stock.onHand,r?.counted,r?.usage.consumed,r?.arrivals.map(a=>a.quantity),r?.canOrder,r?.canSend]),
+    [[uuid(4),60,30,20,20,8,[10],false,false],[uuid(30),0,100,100,100,5,[],false,false]])
+    assert.deepEqual(original,before)
+    assert.ok(requests.every(r=>r.method==='GET'))
+    assert.equal(requests.filter(r=>r.table==='factory_purchase_orders').length,2)
+    assert.doesNotMatch(JSON.stringify(view),/actorId|shipmentId|consentId|evidenceId|itemId|salesId/)
+    const {orderId,...expected}=view.orders[1]
+    assert.deepEqual(await readPurchaseSupply(db,ref.dealId,orderId,received,second),expected)
+    const held={state:'held'}
+    let opened=0
+    const noAccess=()=>{opened++;return null}
+    for(const role of ['admin','client']){
+      const other=twoOrders()
+      other.profiles[0].role=role
+      assert.deepEqual(await inspect(other,undefined,actor,noAccess),held)
+    }
+    const reassigned=twoOrders()
+    reassigned.deals[0].sales_user_id=uuid(93)
+    assert.deepEqual(await inspect(reassigned,undefined,actor,noAccess),held)
+    assert.equal(opened,0)
+    assert.deepEqual(await inspect(twoOrders(),undefined,actor,()=>a),held)
+    assert.deepEqual(await inspect(twoOrders(),undefined,actor,id=>id===uuid(4)?a:null),held)
+    const cross=twoOrders()
+    cross.inbound_shipment_items[2].inbound_shipments.purchase_order_id=uuid(4)
+    assert.deepEqual(await inspect(cross),held)
+    const stale=twoOrders()
+    Object.assign(stale.order_agreements[0].snapshot.lines[1],{spec_revision:'spec'})
+    assert.deepEqual(await inspect(stale),held)
+    signed.agreementRevision='old'
+    assert.deepEqual(await inspect(),held)
+    signed.agreementRevision='rev'
+    count.quantity=99
+    assert.deepEqual(await inspect(),held)
+    count.quantity=100
+    count.evidenceId='warehouse-count'
+    assert.deepEqual(await inspect(),held)
+    count.evidenceId='count2'
+    signal.ids=['first']
+    current=structuredClone(signal)
+    assert.deepEqual(await inspect(),held)
+    signal.ids=['third']
+    current={...signal,revision:2,quantity:7}
+    assert.deepEqual(await inspect(),held)
+    Object.assign(signal,current)
+    const corrected=await inspect()
+    assert.equal(corrected.state,'read')
+    assert.deepEqual(corrected.orders[0],view.orders[0])
+    assert.equal(corrected.orders[1].replenishment?.usage.consumed,7)
+    const changed=twoOrders()
+    assert.deepEqual(await inspect(changed,(table,n)=>{
+      if(table==='factory_purchase_orders' && n===2)changed.factory_purchase_orders[0].snapshot.agreement_revision='old'
+    }),held)
+    // Revocation during the last movement read still invalidates the first PO.
+    assert.deepEqual(await inspect(twoOrders(),(table,n)=>{
+      if(table==='inventory_transactions' && n===4)shared.abort()
+    }),held)
+    assert.equal(shared.signal.aborted,true)
   })
   const reader=createSupplyReader(received,sources)
   const read=async(hook?:Hook)=>{

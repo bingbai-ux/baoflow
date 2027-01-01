@@ -5,8 +5,8 @@ import { todayInJapan } from '../process/stages'
 import { completedNotes } from '../shipping/completed-notes'
 import { readPages } from '../supabase/read-pages'
 import { amount, check, id, instantNs, isoDay, stableSnapshot } from './check'
-import { readAllocatedStock, readPurchaseStock, readStockDeal, type PurchaseRegister } from './stock-source'
-import { prepareReplenishment, type SupplyReader } from './replenishment'
+import { readAllocatedStock, preparePurchaseStock, readStockDeal, type PurchaseRegister } from './stock-source'
+import { prepareReplenishment, type PurchaseReplenishmentReader, type SupplyReader } from './replenishment'
 import { stockId } from '../warehouse/stock-ledger'
 import { readInvoicePackets, readReceiptScope } from './factory-receipts'
 
@@ -166,6 +166,7 @@ function project(data:Evidence,scope:Scope,ref:OrderRef,today:string){
     check(q && o && q.status==='approved' && q.variant_id===data.invoice.lines[index].variantId &&
       o.variant===q.variant_id && id(o.spec) && q.spec_revision===o.spec && id(o.factory_id) &&
       o.factory_id===q.factory_id && o.revision===scope.revision &&
+      (line.spec_revision===undefined || line.spec_revision===o.spec) &&
       (q.price_revision===null?q.id:q.price_revision)===line.price_revision &&
       isQuantityUnit(o.unit) && o.unit===q.quantity_unit && o.unit===line.quantity_unit &&
       o.quantity===line.quantity && o.frozen===o.quantity && o.quantity===q.quantity,reason)
@@ -272,18 +273,71 @@ export async function readReplenishmentByPurchase(db:SupabaseClient,dealId:strin
   return result.state==='read' && result.replenishment ? result.replenishment : {state:'held'} as const
 }
 
+async function salesAgreement(db:SupabaseClient,dealId:string){
+  const {actor,client}=await readStockDeal(db,dealId)
+  const {data:a,error}=await db.from('order_agreements').select('id,deal_id,seq,status,revision:snapshot->>revision')
+    .eq('deal_id',dealId).eq('status','agreed').single<{id:string;deal_id:string;seq:number;status:string;revision:string}>()
+  check(!error && a && id(a.id) && a.deal_id===dealId && a.status==='agreed' && amount(a.seq,1) && id(a.revision),reason)
+  const ref={dealId,clientId:client,agreementId:a.id,seq:a.seq}
+  return {actor,ref,revision:a.revision}
+}
+
 async function byPurchase(db:SupabaseClient,dealId:string,orderId:string,
   today:string,dispatchFrom:string|undefined,arrivals:boolean,reader?:SupplyReader,observedAt?:string){
   try{
     check(id(orderId) && stockId.test(orderId) && isoDay(today),reason)
     if(arrivals)check(id(dispatchFrom) && isoDay(dispatchFrom) && dispatchFrom<today,reason)
-    const {actor,client}=await readStockDeal(db,dealId)
-    const {data:a,error}=await db.from('order_agreements').select('id,deal_id,seq,status,revision:snapshot->>revision')
-      .eq('deal_id',dealId).eq('status','agreed').single<{id:string;deal_id:string;seq:number;status:string;revision:string}>()
-    check(!error && a && id(a.id) && a.deal_id===dealId && a.status==='agreed' && amount(a.seq,1) && id(a.revision),reason)
-    const ref={dealId,clientId:client,agreementId:a.id,seq:a.seq}
-    return await orderStock(db,ref,today,{actor,orderId,revision:a.revision,arrivals,reader,observedAt},dispatchFrom)
+    const {ref,actor,revision}=await salesAgreement(db,dealId)
+    return await orderStock(db,ref,today,{actor,orderId,revision,arrivals,reader,observedAt},dispatchFrom)
   }catch{return {state:'held'} as const}
+}
+
+type Period=Parameters<typeof preparePurchaseStock>[4]
+type Prepared=Awaited<ReturnType<typeof prepareReplenishment>>
+type Stock=Awaited<ReturnType<typeof readAllocatedStock>>
+
+function stockLine(view:Delivery,first:Evidence,scope:Scope,index:number){
+  const {quote_id}=scope.lines[index]
+  const order=first.orders.find(o=>o.source_quote_id===quote_id)
+  const quote=first.quotes.find(q=>q.id===quote_id)
+  const line=view.lines[index]
+  check(order && quote && stockId.test(order.id),reason)
+  const link={actor:scope.actorId,orderId:order.id,due:line.ordered-line.planned,unit:line.unit}
+  return {order,quote,line,link}
+}
+type StockLine=ReturnType<typeof stockLine>
+
+function stockView({order,quote,line}:StockLine,stock:Stock,prepared?:Prepared){
+  // The original production quote can inform a recheck. It is neither an
+  // observed duration nor a lead time promised for a new replenishment.
+  const {dispatchReview:review,...counts}=stock
+  const days=order.production,answer=quote.production
+  let previousProductionDays:number|null=null
+  if(review && review.outbound!==null && days!=null && answer!=null){
+    check(amount(days) && days<=2147483647 && days===answer,reason)
+    previousProductionDays=days
+  }
+  const replenishment=prepared && review?.pending && review.outbound!==null ?
+    prepared.project(review.pending,review.outbound):null
+  return {state:'read',unit:line.unit,ordered:line.ordered,...(replenishment?{replenishment}:{}),
+    direct:{planned:line.planned,accepted:line.accepted,
+    openDefects:line.openDefects,resolvedDefects:line.resolvedDefects,planCount:line.planCount,receivedCount:line.receivedCount},
+    stock:{...counts,...(review?{dispatchReview:{...review,previousProductionDays}}:{})}} as const
+}
+
+async function prepareLine(db:SupabaseClient,ref:OrderRef,row:StockLine,period:Period,reader?:SupplyReader){
+  const {order,link}=row
+  check(amount(link.due,1),reason)
+  let prepared:Prepared|undefined
+  const observe=reader?async (register:PurchaseRegister)=>{
+    check(period?.arrivals,reason)
+    prepared=await prepareReplenishment(reader,{...ref,salesId:link.actor,orderId:order.id,
+      agreementRevision:order.revision,variantId:order.variant,specRevision:order.spec,
+      itemId:register.item.id,updatedAt:register.item.updatedAt,unit:link.unit,asOf:period.asOf,from:period.from},register)
+    return prepared.recheck
+  }:undefined
+  const finish=await preparePurchaseStock(db,ref.dealId,ref.clientId,link,period,observe)
+  return {row,finish,prepared}
 }
 
 type StockChoice={selected:Parameters<typeof readAllocatedStock>[1]} |
@@ -291,48 +345,62 @@ type StockChoice={selected:Parameters<typeof readAllocatedStock>[1]} |
 function orderStock(db:SupabaseClient,reference:OrderRef,today:string,choice:StockChoice,dispatchFrom?:string){
   const item='selected' in choice?{...choice.selected}:null
   return checkDelivery(db,reference,today,async(view,{first,scope,ref,recheck})=>{
-    check(first.orders.length===1 && view.lines.length===1,reason)
-    const [line]=view.lines
-    const due=line.ordered-line.planned
-    check(amount(due,1),reason)
     const period=dispatchFrom===undefined?undefined:{from:dispatchFrom,asOf:today,
       arrivals:'arrivals' in choice && choice.arrivals,observedAt:'observedAt' in choice?choice.observedAt:undefined}
-    const link={actor:scope.actorId,orderId:first.orders[0].id,due,unit:line.unit}
-    let stock
-    let prepared:Awaited<ReturnType<typeof prepareReplenishment>>|undefined
     if('selected' in choice){
-      check(item && item.deal===ref.dealId && item.client===ref.clientId && line.unit===item.unit,reason)
-      stock=await readAllocatedStock(db,item,link,recheck,period)
+      check(view.lines.length===1 && item && item.deal===ref.dealId && item.client===ref.clientId,reason)
+      const row=stockLine(view,first,scope,0)
+      check(row.line.unit===item.unit && amount(row.link.due,1),reason)
+      const stock=await readAllocatedStock(db,item,row.link,recheck,period)
       check(stableSnapshot(item)===stableSnapshot(choice.selected),reason)
-    }else{
-      check(scope.role==='sales' && scope.actorId===choice.actor && scope.revision===choice.revision &&
-        link.orderId===choice.orderId && (scope.lines[0].spec_revision===undefined ||
-          scope.lines[0].spec_revision===first.orders[0].spec),reason)
-      const {reader}=choice
-      const observe=reader?async (register:PurchaseRegister)=>{
-        check(period?.arrivals,reason)
-        const order=first.orders[0]
-        prepared=await prepareReplenishment(reader,{...ref,salesId:scope.actorId,orderId:order.id,
-          agreementRevision:scope.revision,variantId:order.variant,specRevision:order.spec,
-          itemId:register.item.id,updatedAt:register.item.updatedAt,unit:line.unit,asOf:today,from:period.from},register)
-        return prepared.recheck
-      }:undefined
-      stock=await readPurchaseStock(db,ref.dealId,ref.clientId,link,recheck,period,observe)
+      return stockView(row,stock)
     }
-    // The original production quote can inform a recheck. It is neither an
-    // observed duration nor a lead time promised for a new replenishment.
-    const {dispatchReview:review,...counts}=stock
-    const days=first.orders[0].production,answer=first.quotes[0].production
-    let previousProductionDays:number|null=null
-    if(review && review.outbound!==null && days!=null && answer!=null){
-      check(amount(days) && days<=2147483647 && days===answer,reason)
-      previousProductionDays=days
-    }
-    const replenishment=prepared && review?.pending && review.outbound!==null ?
-      prepared.project(review.pending,review.outbound):null
-    return {state:'read',unit:line.unit,ordered:line.ordered,...(replenishment?{replenishment}:{}),
-      direct:{planned:line.planned,accepted:line.accepted,
-      openDefects:line.openDefects,resolvedDefects:line.resolvedDefects,planCount:line.planCount,receivedCount:line.receivedCount},
-      stock:{...counts,...(review?{dispatchReview:{...review,previousProductionDays}}:{})}} as const
+    check(scope.role==='sales' && scope.actorId===choice.actor && scope.revision===choice.revision &&
+      (view.lines.length===1 || choice.reader?.source==='record'),reason)
+    const selected=first.orders.find(o=>o.id===choice.orderId)
+    check(selected,reason)
+    const index=scope.lines.findIndex(l=>l.quote_id===selected.source_quote_id)
+    const row=stockLine(view,first,scope,index)
+    const {finish,prepared}=await prepareLine(db,ref,row,period,choice.reader)
+    await recheck()
+    return stockView(row,await finish(),prepared)
   },dispatchFrom!==undefined)
+}
+
+// Server only. All first observations precede the common agreement recheck.
+// Publish nothing until every receipt and usage record has been reread. The
+// final projections run together without awaiting between consent checks.
+export async function readCurrentCaseSupply(db:SupabaseClient,dealId:string,from:string,
+  forOrder:(orderId:string)=>PurchaseReplenishmentReader|null){
+  try{
+    const observedAt=new Date().toISOString(),asOf=todayInJapan()
+    check(typeof window==='undefined' && isoDay(from) && from<asOf,reason)
+    const assignment=await salesAgreement(db,dealId)
+    const period={from,asOf,observedAt,arrivals:true}
+    return await checkDelivery(db,assignment.ref,asOf,async(view,{first,scope,ref,recheck})=>{
+      check(scope.role==='sales' && scope.actorId===assignment.actor && scope.revision===assignment.revision,reason)
+      const rows=view.lines.map((_,i)=>stockLine(view,first,scope,i))
+      const pending=[]
+      for(const row of rows){
+        const reader=forOrder(row.order.id)
+        check(reader?.source==='record' && reader.from===from,reason)
+        const {finish,prepared}=await prepareLine(db,ref,row,period,reader)
+        check(prepared,reason)
+        pending.push({row,finish,prepared})
+      }
+      for(const key of ['item','count','usage'] as const)
+        check(new Set(pending.map(p=>p.prepared.proof[key])).size===pending.length,reason)
+      const entries=pending.flatMap(p=>p.prepared.proof.entries)
+      check(new Set(entries).size===entries.length,reason)
+      await recheck()
+      const verified=[]
+      for(const {row,finish,prepared} of pending)verified.push({row,stock:await finish(),prepared})
+      const orders=verified.map(({row,stock,prepared})=>{
+        const result=stockView(row,stock,prepared)
+        check(result.replenishment?.source==='record',reason)
+        return {orderId:row.order.id,...result}
+      })
+      return {state:'read',orders} as const
+    },true)
+  }catch{return {state:'held'} as const}
 }
