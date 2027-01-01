@@ -12,11 +12,11 @@ import { jobFor } from './sales'
 
 // The director selects a prior example, not the finished work. Resolve the
 // actual writer's job and its archived independent review separately.
-type Production=Original&Readonly<{
+export type Production=Original&Readonly<{
   basedOn:CreativeChoice; event:LeadEvent; owner:StaffScope; previous:string|null
   outcome:CampaignReceipt|null
 }>
-type Campaign=Readonly<{
+export type Campaign=Readonly<{
   id:string; revision:number; directorId:string; invalidated:AbortSignal
   baseline:CampaignReceipt; trial:CampaignReceipt; choice:CreativeChoice; original:Original
   production:Production|null
@@ -42,7 +42,9 @@ function version(row:Saved){
   return stableRecord({...row,times:{...row.times,read:undefined}})
 }
 
-async function inspect(work:Production,campaign:Campaign){
+// Internal projection for the existing campaign reader and its assigned
+// handoff. The binding, draft and prior decision stay on the server.
+export async function inspectProduction(work:Production,campaign:Campaign,reviewer?:StaffScope){
   const {event,source,owner,policy,previous}=work
   const {choice}=campaign
   const job=jobFor(event,owner)
@@ -53,7 +55,11 @@ async function inspect(work:Production,campaign:Campaign){
     event.eventId!==choice.baseline&&event.eventId!==choice.trial&&
     event.lead.clientId===campaign[choice.option].ref.clientId)
   const {record,product}=structuredClone(await source.current())
-  await requireConsent(event,record,owner,source,source.now())
+  const consent=async()=>{
+    await requireConsent(event,record,owner,source,source.now())
+    if(reviewer)await requireConsent(event,record,reviewer,source,source.now(),true)
+  }
+  await consent()
   const input=draftInput(product,record,'marketing',policy.knowledge,source.now())
   const {guide,reviewerId}=record
   check(sameProduct(product,choice)&&input.purpose===choice.purpose&&guide.version===choice.brandVersion&&
@@ -83,8 +89,9 @@ async function inspect(work:Production,campaign:Campaign){
     scores:decision==='recommend'?Object.fromEntries(axes.map(([key])=>[key,assessment!.scores[key]])):null}
   const next:'writer'|'marketing'|'reviewer'|'director'=decision==='revise'?'writer':
     decision==='hold'?'marketing':decision==='pending'?'reviewer':'director'
-  return {job,quality,next,assessment,recorded:times.recorded,async recheck(){
-    await requireConsent(event,record,owner,source,source.now())
+  return {job,quality,next,assessment,recorded:times.recorded,binding,draft,prior,attempt:saved.attempt,
+    finishedAt:times.finished,async recheck(){
+    await consent()
     checkDraft(await source.lookup(job),job,saved.attempt)
     const current=await archive.read(binding)
     check(current?.times&&current.times.read>=times.read&&receiptInOrder(current)&&version(current)===initial&&
@@ -100,7 +107,7 @@ async function inspect(work:Production,campaign:Campaign){
 
 const limits={canContact:false,canOrder:false,canPublish:false,canSpend:false,effectJpy:null,proposalJpy:null} as const
 const held={...limits,state:'hold',next:null} as const
-type Copy=Awaited<ReturnType<typeof inspect>>
+type Copy=Awaited<ReturnType<typeof inspectProduction>>
 type Progress={read?:()=>{quality:Copy['quality'];next:Copy['next']|null
   observation:(Pick<Report,'impressions'|'clicks'>&{observedOn:string;values:CampaignValues|null})|null}}
 
@@ -124,7 +131,7 @@ export async function readCampaignTask(id:string,reader:CampaignReader,identify=
     const progress:Progress={}
     const result=await readCreativeTask(actor,baseline,trial,choice,original,async()=>{
       const work=choice.action==='brief'?production:null
-      const current=work&&await inspect(work,campaign)
+      const current=work&&await inspectProduction(work,campaign)
       const report=current?.quality.decision==='recommend'&&reader.report?await reader.report(id,revision):null
       const receipt=report&&work?work.outcome:null
       const signal=report?.invalidated
