@@ -12,7 +12,7 @@ import {checkDocker,testEnv} from '../scripts/local-supabase-stack.mjs'
 import {bindPortalReorder} from '../src/lib/commerce/portal-reorder.ts'
 import {checkoutBuyerSql} from '../src/lib/commerce/checkout-originals.ts'
 import {bindBuyerSession,buyerSessionSql} from '../src/lib/commerce/buyer-session.ts'
-import {initialReceiptStore,initialConfirmationSql} from '../src/lib/commerce/checkout-issuer.ts'
+import {initialConfirmationSql} from '../src/lib/commerce/checkout-issuer.ts'
 import {portalConfirmationSql} from '../src/lib/commerce/portal-issuer.ts'
 import {stableStamp} from '../src/lib/commerce/checkout.ts'
 import {beginDelivery} from '../src/lib/commerce/delivered-source.ts'
@@ -501,8 +501,7 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
         },
         adoption:adoption.read,pricing:pricing.read,rights:rights.read,delivery:shipping.read,
       }
-      if(!issued)return shared.checkout(dealId,source)
-      const store=initialReceiptStore({
+      const authority=issued?{
         async proof(sql,owner,id){
           bound(sql,owner,id)
           return readInitialCupProof(login,id,cup.source)
@@ -520,8 +519,8 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
           return permission?{ticket:structuredClone(permission),purpose:'lookup',allowed:true,
             validUntil:lookupUntil,invalidated:revokeRead.signal}:null
         },
-      },()=>Date.now())
-      return shared.checkout(dealId,{...source,...store})
+      }:null
+      return shared.initial(dealId,buyer.actorId,buyer.clientId,source,authority)
     }
     const open=login=>bind(login)
     const withIssuer=login=>bind(login,true)

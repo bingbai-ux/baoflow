@@ -55,8 +55,8 @@ export async function checkFactorySuspension(input){
     const target={key,unit:/** @type {const} */ ('個'),invitationId,confirmationId,confirmationRevision,
       factoryReview:cup.revision,siteReview:site.revision}
     /** @param {string} kind */
-    const evidence=kind=>({id:randomUUID(),revision:1,
-      sha256:createHash('sha256').update(JSON.stringify(['synthetic only',kind,target])).digest('hex')})
+    const evidence=(kind,basis=target)=>({id:randomUUID(),revision:1,
+      sha256:createHash('sha256').update(JSON.stringify(['synthetic only',kind,basis])).digest('hex')})
     const audit=evidence('audit')
     const issued={status:/** @type {const} */ ('verified'),issuedOn:cup.reviewed_on}
     /** @type {NonNullable<Awaited<ReturnType<Read>>>[number]} */
@@ -102,10 +102,10 @@ export async function checkFactorySuspension(input){
         check(!latest.error&&latest.count===1&&current?.all?.revision===8&&current.all.decision==='cleared'&&
           current.cup?.revision===target.factoryReview,'read back the site and retained cup reviews')
         const updated={...target,siteReview:current.all.revision}
-        const audit=evidence('second audit')
+        const audit=evidence('second audit',updated)
         return {target:updated,audit:{...fixture.audit,...audit},
-          equipment:{...fixture.equipment,...evidence('current equipment'),audit},
-          correction:{...fixture.correction,...evidence('closed technical review'),audit}}
+          equipment:{...fixture.equipment,...evidence('current equipment',updated),audit},
+          correction:{...fixture.correction,...evidence('closed technical review',updated),audit}}
       }
       return {actorId,selected:structuredClone(fixture),current:read,releaseSite}
     }
