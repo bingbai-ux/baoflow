@@ -5,6 +5,7 @@
 import {PGlite} from '@electric-sql/pglite'
 import {verifyCustomerIssuer} from './hq-checkout-session.mjs'
 import {exerciseIssuer} from './hq-portal-issuer.mjs'
+import {purchaseFields,purchaseReference} from './hq-pricing.mjs'
 import {checkedTarget} from '../scripts/local-supabase-target.cjs'
 import {customerWorkspace} from '../src/lib/portal/customer-workspace.ts'
 import {canReorder} from '../src/lib/commerce/reorder-eligibility.ts'
@@ -43,16 +44,16 @@ async function originals({staff,company,dealId,agreementId,offerId,orderId,quote
   const one=(table,columns,status)=>load(staff.from(table).select(columns).eq('deal_id',dealId)
     .eq('status',status).single(),table)
   const [d,a,o,q,f,proofs]=await Promise.all([
-    load(staff.from('deals').select('id,client_id,simple_status,archived_at').eq('id',dealId).single(),'case'),
-    one('order_agreements','id,deal_id,seq,status,expires_at,snapshot','agreed'),
-    one('price_offers','id,deal_id,status,round,snapshot,choices,expires_at','approved'),
-    one('deal_quotes','id,deal_id,status,variant_id,factory_id,spec_revision,price_revision,quantity,quantity_unit,selling_price_jpy,total_billing_jpy,total_billing_tax_jpy,factory_response','approved'),
-    one('factory_purchase_orders','id,deal_id,status,factory_id,quantity,source_quote_id,snapshot','ordered'),
+    load(staff.from('deals').select(purchaseFields.d).eq('id',dealId).single(),'case'),
+    one('order_agreements',purchaseFields.a,'agreed'),
+    one('price_offers',purchaseFields.o,'approved'),
+    one('deal_quotes',purchaseFields.q,'approved'),
+    one('factory_purchase_orders',purchaseFields.f,'ordered'),
     load(staff.rpc('phase1_proofs',{p_deal_id:dealId,p_order_id:orderId}),'proofs'),
   ])
   verify(d.client_id===company && a.id===agreementId && o.id===offerId && f.id===orderId &&
     q.id===quoteId,'expected case and approved IDs')
-  const v=await load(staff.from('deal_product_variants').select('id,product_id,spec_revision,quantity_unit,specification')
+  const v=await load(staff.from('deal_product_variants').select(purchaseFields.v)
     .eq('id',q.variant_id).single(),'confirmed product')
   const [proof]=proofs
   verify(proofs.length===1 && proof.role==='staff' && proof.dealId===dealId && proof.orderId===f.id &&
@@ -76,7 +77,7 @@ function projection({d,a,o,q,f,v,proof},buyer,authority){
       proofState(proof).complete && o.status==='approved' && q.status==='approved' &&
       v.specification.fields.packing===f.snapshot.pcs_per_carton+'個箱入り','assigned fixture evidence')
   }
-  const ref={clientId,dealId:d.id,agreementId:a.id,seq:a.seq,offerId:o.id,round:o.round}
+  const ref=purchaseReference({d,a,o})
   const {order,tier,offeredUntil,agreementUntil}=confirmedReorderLine(buyer,ref,authority?'record':'synthetic',
     {deal:d,agreement:a,offer:o,quote:q,variant:v,purchase:f})
   const {total_jpy,tax_rate}=order.invoice
@@ -341,12 +342,13 @@ async function runJourney(ctx,after){
   await showPortal(active)
   if(!ctx.original)await checkIntake(ctx)
   const first=await originals(ctx)
-  const initial=projection(first,buyer)
-  if(!ctx.original)await (await import('./hq-campaign.mjs')).verifyCampaign(ctx,staffSession,initial.signed.ref)
-  await checkPayments(ctx,initial.signed.ref)
-  await checkDeliveries(ctx,initial.signed.ref)
-  if(ctx.approved)return verifyCustomerIssuer(ctx,buyer,active,first,after,originals,projection)
+  const ref=purchaseReference(first)
+  if(!ctx.original)await (await import('./hq-campaign.mjs')).verifyCampaign(ctx,staffSession,ref)
+  await checkPayments(ctx,ref)
+  await checkDeliveries(ctx,ref)
+  if(ctx.approved)return verifyCustomerIssuer(ctx,buyer,active,first,after,originals)
   if(ctx.business)return verifyPortalRecord(ctx,buyer,active,first,after)
+  const initial=projection(first,buyer)
   let db=new PGlite()
   after(()=>db.close())
   await prepareCase(db,buyer)

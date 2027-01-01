@@ -13,6 +13,7 @@ import {bindPortalReorder} from '../src/lib/commerce/portal-reorder.ts'
 import {stableStamp} from '../src/lib/commerce/checkout.ts'
 import {beginDelivery} from '../src/lib/commerce/delivered-source.ts'
 import {checkoutFixture,issuerPath} from './hq-portal-issuer.mjs'
+import {fixedPurchaseTerms,purchaseFields,purchaseRecords} from './hq-pricing.mjs'
 
 function requireFact(ok,step){
   if(!ok)throw Error('HQ authenticated reorder: '+step)
@@ -242,29 +243,35 @@ async function serve(path,assignment,owner,observe,orderId,recovery){
   }
 }
 
-// Hold the exact approved quote and variant in the same transaction as
-// inspections and the command, independently of what the browser displays.
-async function lockedFacts(db,a,first){
-  const {d,o,q,v,f}=first
-  const check=await db.query(`select true from public.deals d
-    join public.price_offers o on o.deal_id=d.id
-    join public.deal_quotes q on q.deal_id=d.id
+// Lock the current rows and read only the columns independently selected
+// by sales. Compare arrays exactly, not by jsonb containment. The one-row
+// response guard also rejects duplicate current approvals.
+const selected=Object.entries(purchaseFields).map(([alias,fields])=>
+  `'${alias}',jsonb_build_object(${fields.split(',').map(column=>`'${column}',${alias}.${column}`).join(',')})`).join(',')
+
+async function lockedFacts(db,assignment,first){
+  const {sourceId,actorId,clientId}=assignment
+  const current=await db.query(`select jsonb_build_object(${selected}) from public.deals d
+    join public.price_offers o on o.deal_id=d.id and o.status='approved'
+    join public.deal_quotes q on q.deal_id=d.id and q.status='approved'
     join public.deal_product_variants v on v.id=q.variant_id
-    join public.factory_purchase_orders f on f.deal_id=d.id and f.source_quote_id=q.id
-    join public.order_agreements c on c.deal_id=d.id
-   where d.id=${uuid(a.sourceId)} and to_jsonb(d) @> ${json(d)}
-     and to_jsonb(o) @> ${json(o)} and to_jsonb(q) @> ${json(q)}
-     and to_jsonb(v) @> ${json(v)} and to_jsonb(f) @> ${json(f)}
-     and to_jsonb(c) @> ${json(first.a)}
-   for share of d,o,q,v,f,c nowait`,'case and offer versions')
-  requireFact(check===true,'source records')
-  const proof=await db.query(`select public.phase1_proofs(${uuid(d.id)},${uuid(f.id)})`,'buyer proof')
-  requireFact(proof.length===1&&proof[0].role==='client'&&
-    same({...proof[0],role:'staff'},first.proof),'latest print approval')
-  return db.query(readPair(a),'locked inspection edition')
+    join public.factory_purchase_orders f on f.deal_id=d.id and f.source_quote_id=q.id and f.status='ordered'
+    join public.order_agreements a on a.deal_id=d.id and a.status='agreed'
+   where d.id=${uuid(sourceId)} and d.client_id=${uuid(clientId)}
+     and auth.uid()=${uuid(actorId)} and public.my_client_id()=d.client_id
+     and d.archived_at is null and d.simple_status='delivered'
+   for share of d,o,q,v,f,a nowait`,'case and offer versions')
+  const records=purchaseRecords(current)
+  requireFact(same(records,purchaseRecords(first)),'source records')
+  const rows=await db.query(`select public.phase1_proofs(${uuid(sourceId)},${uuid(current.f.id)})`,'buyer proof')
+  requireFact(Array.isArray(rows)&&rows.length===1&&rows[0]?.role==='client'&&first.proof.role==='staff','buyer proof scope')
+  const {role:buyerRole,...buyerProof}=rows[0],{role:staffRole,...staffProof}=first.proof
+  requireFact(buyerRole!==staffRole&&same(buyerProof,staffProof),'latest print approval')
+  const locked=await db.query(readPair(assignment),'locked inspection edition')
+  return {records,proof:rows[0],locked}
 }
 
-export async function verifyCustomerIssuer(ctx,buyer,session,first,after,originals,projection){
+export async function verifyCustomerIssuer(ctx,buyer,session,first,after,originals){
   const {company,dealId,orderId,foreign,loginAgain}=ctx
   const path=issuerPath()
   await install()
@@ -272,9 +279,7 @@ export async function verifyCustomerIssuer(ctx,buyer,session,first,after,origina
     p_payload:{client_id:company,deal_name:'紙カップ 再確認用の見積案件'}})
   requireFact(!fresh.error&&fresh.data?.dealId&&fresh.data.dealId!==dealId,'distinct assigned quotation')
   const assignment=Object.freeze({actorId:buyer.actorId,clientId:company,sourceId:dealId,dealId:fresh.data.dealId})
-  const authority=Object.freeze({dealId,company,variant:first.v.id,revision:first.v.spec_revision,proofId:ctx.proofId,
-    quoteId:first.q.id,pack:orderId,product:first.v.product_id,terms:first.o.id})
-  const firstIssue=projection(first,buyer,authority)
+  const terms=fixedPurchaseTerms(ctx,buyer,assignment,first)
   const recorded=()=>inSession(async db=>{
     requireFact(await db.query(start(assignment),'read login')===true,'assigned account')
     const row=await db.query(readPair(assignment),'persisted result')
@@ -285,15 +290,13 @@ export async function verifyCustomerIssuer(ctx,buyer,session,first,after,origina
   requireFact(prior.draft===null&&prior.issued===null&&prior.orderId===orderId,'empty original receipt')
   let client=session
   const supply=async db=>{
-    const locked=await lockedFacts(db,assignment,first)
+    const {records,proof,locked}=await lockedFacts(db,assignment,first)
     const seen=await beginDelivery(client,dealId)
     await seen.confirm(()=>client)
     requireFact(same(seen.owner,buyer)&&seen.orderId===orderId&&seen.receivedCount===3&&
-      locked.edition===prior.edition,'assigned three inspections')
-    const {d,a,o,q,v,f}=first
-    const {shop,signed,basis}=projection(first,buyer,authority)
-    return {assignment,records:{deal:d,agreement:a,offer:o,quote:q,variant:v,purchase:f},
-      basis,shop,signed,stamp:seen.stamp,inspectionEdition:locked.edition}
+      locked.edition===prior.edition&&locked.orderId===orderId&&locked.agreementId===records.agreement.id,
+      'assigned three inspections')
+    return {assignment,records,proof,stamp:seen.stamp,inspectionEdition:locked.edition,...terms.read()}
   }
   const recovery=ctx.purchaseRecovery===true
   const service=await serve(path,assignment,buyer,supply,orderId,recovery)
@@ -301,10 +304,12 @@ export async function verifyCustomerIssuer(ctx,buyer,session,first,after,origina
   const open=db=>bindPortalReorder(db,dealId,buyer.actorId,checkoutFixture)
   const prepared=await open(session).prepare()
   requireFact(prepared.state==='ready'&&prepared.quantity===100&&prepared.totalJpy===2787,'assigned checkout')
+  requireFact((await open(session).prepare(5000)).state==='held'&&same(prior,await recorded()),
+    'no second approved quantity or receipt')
   const receipt=await ctx.showPortal(session,'save')
   const confirmed=await recorded()
   requireFact(confirmed.issued?.requestId===receipt&&confirmed.issued.status==='accepted'&&
-    confirmed.draft?.requestId===receipt&&same(confirmed.draft.lines,[firstIssue.signed.line])&&
+    confirmed.draft?.requestId===receipt&&same(confirmed.draft.lines,[terms.expected])&&
     confirmed.draft.dealId===assignment.dealId&&confirmed.edition===prior.edition,'paired confirmation')
   requireFact(!(await session.auth.signOut({scope:'local'})).error,'initial sign out')
   requireFact((await open(foreign).receipt()).state==='held','different login')
@@ -320,5 +325,5 @@ export async function verifyCustomerIssuer(ctx,buyer,session,first,after,origina
   requireFact(same(service.audit(),{accepted:recovery?1:2,aborted:0,lost:recovery?1:0,errors:0}),'no extra issuance')
   requireFact(!(await client.auth.signOut({scope:'local'})).error,'second sign out')
   if(recovery)console.log('PASS HQ withdrawal / prior cancellation held with zero receipts inside rolled back savepoint. Issued first: lost reply, fresh lookup, exactly one confirmed record then one committed withdrawal. Inspection unchanged.')
-  console.log('PASS HQ assigned purchase / same PostgreSQL as inspections, 100 units 2787 JPY, confirmed once, fresh browser receipt, cancellation preserved original. Synthetic offer and entitlement only.')
+  console.log('PASS HQ assigned purchase / locked order and customer proof, 100 units 2787 JPY, 5000 held. One receipt, fresh lookup, cancellation preserved original. Synthetic adoption, pricing and reuse only.')
 }

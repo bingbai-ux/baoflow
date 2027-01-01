@@ -1,0 +1,209 @@
+// Only the isolated two-cup journey. The assigned admin reopens #9's
+// agreement, orders, supplier reports and receipts. No service client,
+// account data, executed payment, posting or new permission is used here.
+import {createHash} from 'node:crypto'
+import {isDeepStrictEqual as same} from 'node:util'
+import {checkedTarget} from '../scripts/local-supabase-target.cjs'
+import {usdUnits} from '../src/lib/factory-workflow/types.ts'
+import {accountingReview,mockAccounting} from '../src/lib/finance/accounting.ts'
+import {readCaseAccounting} from '../src/lib/finance/case-accounting.ts'
+import {id,instantNs,isoDay} from '../src/lib/finance/check.ts'
+import {createJournalApprovals} from '../src/lib/finance/closing-records.ts'
+import {beginReceiptCheck} from '../src/lib/finance/factory-receipts.ts'
+import {checkedSettlementIntent,settlementBinding} from '../src/lib/finance/settlement.ts'
+import {reviewTransfer} from '../src/lib/finance/treasury.ts'
+
+function check(ok,step){
+  if(!ok)throw Error('HQ journal: '+step)
+}
+async function read(query){
+  const row=await Promise.resolve(query).catch(()=>null)
+  check(row&&!row.error&&row.data,'missing signed-in original')
+  return row.data
+}
+
+async function signedIn({staff,client,company}){
+  const {url}=checkedTarget(process.env)
+  check(url==='http://127.0.0.1:56081'&&process.env.BAO_TEST_STACK==='isolated'&&
+    process.env.BAO_TEST_BUILT==='1'&&process.env.BAO_TEST_REVIEW==='fixture'&&
+    /^bao-check-[a-f0-9]{12}$/.test(process.env.BAO_TEST_PROJECT||'')&&
+    process.env.NEXT_PUBLIC_APP_URL==='http://127.0.0.1:3200'&&
+    process.env.NODE_OPTIONS?.includes('local-mailpit-fetch.cjs')&&
+    [staff,client].every(db=>db.supabaseUrl===url||db.supabaseUrl===url+'/'),'isolated pair only')
+  async function participant(db,role,clientId){
+    const {user}=await read(db.auth.getUser())
+    check(/^cup-[a-f0-9-]{36}@example\.test$/.test(user?.email),'fixture session only')
+    const p=await read(db.from('profiles').select('id,role,client_id').eq('id',user.id).single())
+    check(p.id===user.id&&p.role===role&&p.client_id===clientId,'fixture membership')
+    return p.id
+  }
+  const actorId=await participant(staff,'admin',null)
+  check(actorId!==await participant(client,'client',company),'separate participants')
+  return actorId
+}
+
+// Source of each date and amount is the corresponding order record. Select
+// only the version timestamp in bank_snapshot, never its private data.
+async function supplierRecords(staff,ids,order,actorId){
+  const {orderId,termsId,reportId,receiptId}=ids
+  const one=(table,fields)=>read(staff.from(table).select(fields).eq('order_id',orderId).single())
+  const [terms,sent,ack]=await Promise.all([
+    one('factory_final_terms','id,order_id,version,upfront_usd::text,factory:bank_snapshot->>factory_id,'+
+      'source:bank_snapshot->>source,stamp:bank_snapshot->>updated_at'),
+    one('factory_transfer_reports','id,order_id,terms_id,amount_usd::text,sent_on,created_at,created_by'),
+    one('factory_bank_acknowledgments','id,order_id,report_id,amount_usd::text,received_on'),
+  ])
+  check(order.orderId===orderId&&order.termsId===termsId&&terms.id===termsId&&
+    terms.factory===order.supplierId&&terms.source==='factories.bank_info'&&
+    usdUnits(terms.upfront_usd)===usdUnits(order.agreedUsd)&&
+    [terms,sent,ack].every(r=>r.order_id===orderId)&&sent.id===reportId&&sent.created_by===actorId&&
+    sent.terms_id===termsId&&ack.id===receiptId&&ack.report_id===sent.id&&
+    order.schedule?.version===terms.version&&order.schedule.upfrontUsd===order.agreedUsd&&
+    order.agreedUsd==='10.0000'&&order.reports.length===1&&order.reports[0].receipts.length===1&&
+    order.reports[0].sentOn===sent.sent_on&&order.reports[0].receipts[0].receivedOn===ack.received_on&&
+    usdUnits(order.agreedUsd)===usdUnits(sent.amount_usd)&&usdUnits(ack.amount_usd)===usdUnits(sent.amount_usd),
+    'order, terms, reported and received USD by original ID')
+  return {terms,sent,ack}
+}
+
+// Synthetic accounting/settlement documents ONLY. A #9 report does not supply
+// a vendor invoice, approval history, exchange rate, bank debit or MF record.
+// Nothing is submitted, accepted, signed, granted or persisted by this fixture.
+function syntheticRecords(scope,offer,purchase,{terms,sent,ack}){
+  const {actorId,companyId,ref,asOf}=scope
+  const {orderId,supplierId,termsId,unit,units}=purchase
+  const key={...ref,actorId,companyId,orderId,supplierId,termsId}
+  const order={...ref,source:'record',status:'agreed',currency:'JPY',offerId:offer.offerId,round:offer.round,
+    invoice:{subtotal_jpy:scope.subtotalJpy,tax_rate:scope.taxRate,tax_jpy:scope.taxJpy,total_jpy:scope.totalJpy,
+      payment_conditions:scope.terms}}
+  const actor={role:'admin',actorId}
+  const accountId='synthetic-destination',fundingId='synthetic-funding',officeId='synthetic-books'
+  const refId=name=>'synthetic-'+name+'-'+orderId
+  const requestId=refId('request'),invoiceId=refId('invoice'),statementId=refId('debit')
+  const receivedOn=ack.received_on,sentOn=sent.sent_on,nowMs=Date.parse(sent.created_at)
+  check(instantNs(terms.stamp)<=BigInt(nowMs)*1_000_000n&&
+    new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tokyo'}).format(nowMs)===sentOn,
+    'cannot reconcile the report date and the Tokyo approval date')
+  // This pair is exactly USD 10 per order. Do not round a sub-cent amount.
+  const minor=Number(usdUnits(ack.amount_usd)/100n)
+  check(minor===1000&&BigInt(minor)*100n===usdUnits(ack.amount_usd),'exact supplier amount')
+  const total={currency:'USD',minor}
+  const line={orderId,dealId:ref.dealId,payableId:refId('payable'),revision:1,minor,units,unit}
+  const digest=createHash('sha256').update(JSON.stringify([invoiceId,termsId,line])).digest('hex')
+  const bill={companyId,supplierId,accountId,invoiceId,creatorId:'synthetic-author',originalId:refId('original'),
+    version:1,total,lines:[line],digest,receivedOn:sentOn}
+  const payables=[{companyId,termsId,unit,units,match:{kind:'deposit',termsApproved:true},
+    payable:{...line,invoiceId,supplierId,amount:total,dueOn:receivedOn,state:'approved'}}]
+  const quote={kind:'overseas',routeId:'synthetic-route',quoteId:refId('fx'),destination:total,arrivalOn:receivedOn,
+    quotedMs:nowMs-1000,expiresMs:nowMs+1000,principalJpy:1500,feeJpy:40,intermediaryJpy:10,recipientJpy:0,
+    fixedAllocationJpy:5,midpointJpy:1490}
+  const policy={companyId,supplierId,accountId,fundingId,routeId:quote.routeId,revision:1,independentlyVerified:true,
+    accountChanged:true,stopped:false,remainingDailyJpy:5000,fundsJpy:10000,maxOutlayJpy:2000,dualFromJpy:1500,
+    allowedApprovers:['synthetic-first','synthetic-second'],nowMs}
+  const draft={requestId,bill,quote,payables}
+  const reviewKey=settlementBinding(reviewTransfer(actor,draft,policy).reviewKey,order)
+  const approvals=policy.allowedApprovers.map(person=>({actor:{role:'admin',actorId:person},approvedMs:nowMs,
+    reviewKey,approvalId:refId(person),mfa:true}))
+  const intent=checkedSettlementIntent(actor,draft,order,policy,approvals,[])
+  const record={bill,quote,order,intent,policyRevision:policy.revision,approvals,operatorId:'synthetic-operator'}
+  const decision=structuredClone({requestId,asOf,status:'approved',policy,approvals,operatorId:record.operatorId,
+    termsVersion:terms.version,accountRevision:1,factoryUpdatedAt:terms.stamp})
+  const fact={requestId,companyId,accountId,routeId:quote.routeId,amount:total,revision:1,verified:true,
+    returnedMinor:0,state:'settled',reference:refId('provider')}
+  const receipt={companyId,accountId,fundingId,reviewer:actor,recipientReceiptId:ack.id,statementId,
+    reference:fact.reference,receivedOn,received:total,bankDebitJpy:1550}
+  const closedThrough=new Date(Date.parse(sentOn)-86400000).toISOString().slice(0,10)
+  const entries=[],versions=[]
+  for(const revision of [1,2]){
+    const mapping={companyId,officeId,partyId:supplierId,dealId:ref.dealId,bankCompanyId:companyId,closedThrough,
+      partner:'synthetic-factory',department:revision===1?'test-original':'test-corrected',project:ref.dealId,
+      account:'test-bank',taxCategory:'test-tax'}
+    const source={companyId,kind:'supplier-settlement',partyId:supplierId,sourceId:requestId,dealId:ref.dealId,
+      originalId:bill.originalId,bankReference:statementId,amount:total,settledJpy:1500,carryingJpy:1490,feeJpy:50,
+      state:'reconciled',revision,action:revision===1?'propose':'correct',replaces:entries.at(-1)?.externalId??null,
+      postedOn:receivedOn}
+    const candidate=accountingReview(actor,source,mapping,mockAccounting(officeId,entries),[])
+    check(candidate.state==='draft','synthetic journal projection')
+    const externalId=refId('entry'+revision)
+    entries.push({...candidate.candidate,externalId})
+    versions.push({approvalId:refId('approval'+revision),externalId,status:'approved',source,mapping})
+  }
+  const {source,mapping}=versions[1]
+  const correction=structuredClone({evidenceId:refId('correction'),statementId,bankVersion:fact.revision,
+    status:'approved',coverage:'whole',before:versions[0],after:versions[1]})
+  const debit={...ref,companyId,fundingId,requestId,statementId,providerId:fact.reference,version:fact.revision,
+    currency:'JPY',state:'confirmed',day:sentOn,changeJpy:-1550,
+    book:{source,mapping,entries,prior:entries.map(attempt=>({attempt,result:'unknown'}))}}
+  const invalidated=new AbortController().signal
+  const claim={key,invalidated}
+  const settlement={
+    file:async()=>({...claim,requests:[requestId],record,policy,payables,prior:[],invoiceDigest:digest,
+      accountRevision:1,reportId:sent.id}),
+    decision:async()=>({...claim,...decision}),
+    destination:async()=>({...claim,accountId,revision:1,factoryUpdatedAt:terms.stamp,independentlyVerified:true}),
+    lookup:async()=>({...claim,current:fact,notices:[fact],previous:null,receipt}),
+    bank:async()=>({...claim,officeId,debit}),
+  }
+  const header={officeId,asOf,invalidated,complete:true,key:{...key,kind:'supplier-settlement',invoiceId,
+    invoiceVersion:bill.version,invoiceDigest:digest}}
+  const closing={
+    approvals:async()=>({...header,statements:[{statementId,bankVersion:fact.revision,versions}]}),
+    periods:async()=>({...header,closedThrough,atApproval:entries.map(({externalId})=>({externalId,closedThrough}))}),
+    corrections:async()=>({...header,corrections:[correction]}),
+  }
+  return {settlement,closing,correction,receivedOn,sentOn}
+}
+
+async function exercise({staff,client,supplier,company,dealId,agreementId,journalIds,asOf},actorId){
+  check(isoDay(asOf)&&journalIds.length===2&&['orderId','termsId','reportId','receiptId'].every(field=>
+    journalIds.every(r=>id(r[field]))&&journalIds[0][field]!==journalIds[1][field]),'two independent sets of original IDs')
+  const start=await beginReceiptCheck(staff,dealId,asOf,null,true,null,true)
+  const scope=start.binding([])
+  check(scope.role==='admin'&&scope.actorId===actorId&&scope.ref.clientId===company&&
+    scope.ref.agreementId===agreementId&&scope.fullyReceived&&scope.orders.length===2&&
+    scope.totalJpy===5573&&scope.subtotalJpy===5066&&scope.taxJpy===507,'one two-line customer invoice')
+  const offer=await scope.offer()
+  const purchases=await start.finish(offer.snapshot)
+  const samples=[]
+  for(const ids of journalIds){
+    const po=purchases.find(o=>o.orderId===ids.orderId)
+    check(po?.supplierId===supplier&&po.units===100&&po.unit==='個','selected order and supplier')
+    const originals=await supplierRecords(staff,ids,po,actorId)
+    samples.push(syntheticRecords(scope,offer,po,originals))
+  }
+  const journals=new Set()
+  for(const [i,{settlement,closing,correction,receivedOn,sentOn}] of samples.entries()){
+    const selected={id:dealId,order:journalIds[i].orderId}
+    const readFor=(db,records)=>readCaseAccounting(db,selected,asOf,records)
+    const open=(sources=closing)=>readFor(staff,{settlement,approvals:createJournalApprovals(sources)})
+    const empty=await readFor(staff,null)
+    check(empty.state==='held'&&empty.settlement===null&&empty.journals===null,'no simulated evidence by default')
+    let consulted=false
+    const denied=await readFor(client,{settlement:{...settlement,file:async()=>{consulted=true;return null}},
+      approvals:createJournalApprovals(closing)})
+    check(!consulted&&denied.state==='held'&&denied.journals===null&&denied.settlement===null,'customer held')
+    const result=await open()
+    const trace=result.journals?.[0],review=result.settlement
+    check(result.state==='read'&&result.activeCount===1&&result.journals.length===1&&
+      trace.state==='active'&&trace.originalExternalId===correction.before.externalId&&
+      trace.currentExternalId===correction.after.externalId&&trace.versions.length===2&&
+      trace.versions[1].replaces===trace.originalExternalId&&trace.versions[1].correctionId===correction.evidenceId&&
+      review?.state==='reconciled'&&review.bank?.debitedOn===sentOn&&review.bank.debitedJpy===1550&&
+      review.receivedOn===receivedOn&&review.outlayJpy===1555&&review.approvals===2&&
+      !result.canPay&&!result.canIssue&&!result.canPost&&!result.canRetry,'one corrected posting per order')
+    check(same(result,await open()),'fresh read does not add a second posting')
+    for(const item of trace.versions)journals.add(item.externalId)
+    for(const corrections of [undefined,samples[1-i].closing.corrections]){
+      const missing=await open({...closing,corrections})
+      check(missing.state==='held'&&missing.activeCount===null&&missing.journals===null&&
+        same(missing.settlement,review),'missing or cross-order correction preserves only the verified settlement')
+    }
+  }
+  check(journals.size===4,'two disjoint correction histories')
+}
+
+export async function verifyPairJournals(input){
+  const actorId=await signedIn(input)
+  await exercise(input,actorId)
+  console.log('PASS HQ assigned admin / #9 one JPY 5573 invoice, two USD 10 supplier receipts. Synthetic bills, approval history, bank and MF only: two current postings after re-read. Other order, missing correction and customer held.')
+}

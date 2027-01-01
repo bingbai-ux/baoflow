@@ -33,7 +33,9 @@ if((process.argv.length!==2 && !film && !business) || process.env.BAO_TEST_STACK
     git('hash-object','src/components/portal/client-portal.tsx')!=='a59593781ace199103e81bb82f8c62c70d2517be') ||
   [file,'.next',...(business?['finance.png','quality.png','purchases.png','account.png','shipment.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
   throw Error('Expected the pinned isolated integration workspace')
-for(const path of [...(film?[multi,'src/lib/product/film-order.ts']:[]),'src/lib/commerce/delivered-source.ts','src/lib/product/packing-check.ts',
+for(const path of [...(film?[multi,'src/lib/product/film-order.ts']:[]),
+  ...(business?['tests/hq-journal.mjs','src/lib/finance/case-accounting.ts','src/lib/finance/closing-records.ts']:[]),
+  'src/lib/commerce/delivered-source.ts','src/lib/product/packing-check.ts',
   'src/lib/product/customer-proof.ts','src/lib/finance/customer-receipts.ts','tests/hq-pair-agreement.mjs','tests/hq-pair-shipment.mjs']){
   if(!existsSync(path)||realpathSync(path)!==join(root,path)||!git('ls-files','--',path))
     throw Error('Assemble the customer and production readers first')
@@ -344,7 +346,12 @@ function adminCase(){
   const {readCaseCollections}=await import('../../src/lib/finance/case-collections')
   const {readPurchaseSettlement}=await import('../../src/lib/finance/purchase-settlement')
   const {readCaseFinance}=await import('../../src/lib/finance/customer-receipts')
-  const {orders,totalJpy}=await preparePair({staff,client,external,supplier,company,dealId,cup,issuer,date,uuid,finance:true})
+  const {verifyPairJournals}=await import('../hq-journal.mjs')
+  const {orders:prepared,totalJpy,agreementId}=await preparePair({staff,client,external,supplier,company,dealId,cup,issuer,date,uuid,finance:true})
+  const orders=prepared.map(item=>{
+    if(!('orderId' in item)||typeof item.orderId!=='string'||!item.orderId)throw Error('Missing issued purchase order')
+    return {orderId:item.orderId}
+  })
   expect(totalJpy).toBe(5573)
   const invoice=await readCaseCollections(staff,dealId,date(),null)
   expect(invoice).toMatchObject({state:'held',invoice:{totalJpy,upfrontJpy:5573,balanceJpy:0,
@@ -358,9 +365,11 @@ function adminCase(){
   await expect(panel).toContainText('銀行明細と仕訳は未確認です')
   await panel.screenshot({path:${JSON.stringify(join(root,'finance.png'))}})
   console.log('PASS HQ admin / invoice and recorded receipts 5573. No bank posting inferred.')
+  const journalIds:{orderId:string;termsId:string;reportId:string;receiptId:string}[]=[]
   for(const {orderId} of orders){
 ${factory}
-  ${lines(473)}
+    const ack=${lines(473).trim()}
+    journalIds.push({orderId,termsId:proposal.terms_id,reportId:transfer.report_id,receiptId:ack.acknowledgment_id})
   }
   const finance=await readCaseFinance(staff,dealId,date(),null)
   expect(finance.receipts).toMatchObject({state:'read',canPay:false,customer:{netJpy:5573},supplier:{orders:2}})
@@ -370,6 +379,7 @@ ${factory}
   expect(settlement).toMatchObject({state:'held',review:null,canPay:false,canRetry:false,canPost:false,
     purchase:{agreedUsd:'10.0000',reportedUsd:'10.0000',receivedUsd:'10.0000'}})
   expect((await readPurchaseSettlement(client,picked,date(),null)).purchase).toBeNull()
+  await verifyPairJournals({staff,client,supplier,company,dealId,agreementId,journalIds,asOf:date()})
   verifyRender()
   console.log('PASS HQ supplier / assigned admin read a single payable. No transfer, retry or posting authority.')
 })

@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os'
 import {basename,dirname,join} from 'node:path'
 import {createConnection} from 'node:net'
 import {createInterface} from 'node:readline'
-import {createPortalIssuer} from '../src/lib/commerce/portal-issuer.ts'
+import {createPricedPortalIssuer} from '../src/lib/commerce/portal-pricing.ts'
 import {stableStamp} from '../src/lib/commerce/checkout.ts'
 import {caseTransaction,caseId} from './fixtures/commerce-db.ts'
 
@@ -83,7 +83,7 @@ export function exerciseIssuer(store){
 // browser server may send fixed operations to its test process over a private
 // local socket. It never accepts a database address, query or credentials.
 const statement='select bao_spec.purchase_confirmation($1,$2,$3,$4,$5,$6) as confirmation'
-export const checkoutFixture=createPortalIssuer({
+const checkoutSource={
   async ownerDb(owner,run){
     const channel=createConnection(issuerPath())
     const stop=new AbortController()
@@ -127,6 +127,14 @@ export const checkoutFixture=createPortalIssuer({
     requireCase(a.actorId===owner.actorId&&a.clientId===owner.clientId&&a.sourceId===source)
     return a.dealId
   },
-  async evidence(sql){return sql.facts()},
+  async originals(sql,owner,key){
+    const facts=await sql.facts()
+    requireCase(same(sql.assignment,facts.assignment) && facts.assignment.actorId===owner.actorId &&
+      facts.assignment.clientId===owner.clientId && facts.assignment.sourceId===key.sourceId &&
+      facts.assignment.dealId===key.dealId && facts.records.purchase.id===key.orderId &&
+      facts.records.agreement.id===key.agreementId && facts.inspectionEdition===key.edition)
+    return facts
+  },
   now:()=>Date.now(),
-})
+}
+export const checkoutFixture=createPricedPortalIssuer(checkoutSource)
