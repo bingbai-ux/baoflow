@@ -103,7 +103,10 @@ export interface CashFreshness {
   // Where the invoice and each purchase have separate approval owners,
   // closing is the invoice source only. A missing purchase stays unresolved.
   supplierClosings?:ReadonlyMap<string,ClosingRecords|null>|null
-  storage?:Readonly<{orderId:string;records:StorageAccountingRecords}>|null
+  // The physical receipt belongs to orderId. Other assigned purchases can
+  // retain a reference to the same company journal, never an inferred share.
+  storage?:Readonly<{orderId:string;records:StorageAccountingRecords
+    references?:ReadonlyMap<string,StorageAccountingRecords|null>}>|null
   nowMs():number
   current(actor:StaffScope,ref:OrderRef,asOf:string):Promise<CashClose|null>
 }
@@ -464,16 +467,27 @@ async function currentJournals(c:CaseCheck,data:CashCase,records:ClosingRecords,
   let storage:Movement['versions']|undefined
   if(data.warehouse || owner || trial){
     const purchase=c.orders.find(row=>row.orderId===orderId)
-    check(c.role==='admin' && data.warehouse && source && purchase && trial,reason)
+    check(c.role==='admin' && data.warehouse && owner && source && purchase && trial,reason)
     // The service month can precede the invoice. Use the effective posting
     // dates of the corrections and the bank's own transaction dates here.
     check(coversPeriod(data,close,trial)&&trial.companyInvoiceJpy===data.warehouse.bill.total,reason)
     const line=c.storageLine(purchase.orderId)
     check(line.specRevision===data.warehouse.statement.specRevision && purchase.unit===data.warehouse.statement.unit,reason)
+    const links=owner.references
+    check(links===undefined||links instanceof Map,reason)
+    const retained=links?[...links]:[]
+    owners.push(()=>owner.references===links&&(!links||links.size===retained.length&&
+      retained.every(([id,records])=>links.get(id)===records)))
+    const references=retained.map(([id,records])=>{
+      const other=c.orders.find(row=>row.orderId===id)
+      check(other&&id!==orderId&&records,reason)
+      const {supplierId,units,unit}=other
+      return {order:{...c.storageLine(id),orderId:id,supplierId,units,unit},records}
+    }).sort((a,b)=>a.order.orderId.localeCompare(b.order.orderId))
     const proof=await readStorageClosing({role:c.role,actorId:c.actorId},
       {...scope,...line,orderId:purchase.orderId,asOf:c.asOf,supplierId:purchase.supplierId,
         units:purchase.units,unit:purchase.unit,agreementRevision:c.invoiceKey.agreementRevision},
-      data.warehouse,assignment.officeId,closedThrough,source)
+      data.warehouse,assignment.officeId,closedThrough,source,references)
     check(proof.approvals.every(id=>!approvals.has(id)) && proof.changes.every(id=>!changes.has(id)),reason)
     signals.push(...proof.guards)
     stamps.push(digest(proof.stamp))

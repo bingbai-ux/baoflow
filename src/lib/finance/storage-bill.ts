@@ -345,14 +345,34 @@ function matchStorageJournal(key:StorageKey,
   return trace
 }
 
+type StorageOrder=Pick<StorageKey,'orderId'|'supplierId'|'units'|'unit'|'variantId'|'specRevision'|'quoteId'|'priceRevision'>
+type StorageReference=Readonly<{order:StorageOrder;records:StorageAccountingRecords}>
+
+// An additional PO points to the same company charge, not another receipt.
+// Compare every independently retained copy before using one set of books.
+function sharedStorage(targets:readonly {key:StorageKey;records:StorageAccountingRecords}[],guards:AbortSignal[]){
+  return async function read<T>(select:(records:StorageAccountingRecords)=>Part<T>,
+    first?:NonNullable<Awaited<ReturnType<Part<T>>>>){
+    const rows=await Promise.all(targets.map(async({key,records},i)=>{
+      const {dealId,orderId,month,asOf}=key
+      const part=i===0&&first?first:await select(records).call(records,{dealId,orderId,month,asOf})
+      check(part && same(part.key,key) && part.invalidated instanceof AbortSignal &&
+        !part.invalidated.aborted && part.record!==undefined,reason)
+      guards.push(part.invalidated)
+      return structuredClone(part.record)
+    }))
+    check(rows.every(row=>same(row,rows[0])),reason)
+    return rows[0]
+  }
+}
+
 // The current cash reader already has a sealed company invoice, ledger,
 // statement and stock snapshot. Bind that same snapshot to both independent
 // approval histories. This is never evidence of a PO allocation or a receipt.
 export async function readStorageClosing(actor:StaffScope,
-  scope:OrderRef & Pick<StorageKey,'actorId'|'companyId'|'agreementRevision'|'variantId'|'specRevision'|
-    'asOf'|'orderId'|'supplierId'|'units'|'unit'|'quoteId'|'priceRevision'>,
+  scope:OrderRef & StorageOrder & Pick<StorageKey,'actorId'|'companyId'|'agreementRevision'|'asOf'>,
   warehouse:WarehouseContext & {invoiceId:string;reportRevision:number;book:Parameters<typeof traceApprovedJournal>[1]|null},
-  officeId:string,closedThrough:string,records:StorageAccountingRecords){
+  officeId:string,closedThrough:string,records:StorageAccountingRecords,references:readonly StorageReference[]=[]){
   admin(actor)
   check(typeof window==='undefined' && actor.actorId===scope.actorId,reason)
   const {statement,bill,offer,terms}=warehouse,{month}=statement
@@ -362,26 +382,25 @@ export async function readStorageClosing(actor:StaffScope,
   const read=async()=>{
     const retained=await records.warehouse({...lookup})
     check(retained && retained.invalidated instanceof AbortSignal && !retained.invalidated.aborted,reason)
-    guards.push(retained.invalidated)
-    const key=structuredClone(retained.key),monthly=structuredClone(retained.record)
+    const key=structuredClone(retained.key)
     const registration=bill.issuer.registration_number
     check(id(registration) && [key.billingId,key.requestId,key.number,key.confirmedBy,key.variantId].every(id) &&
       'document_number' in bill && key.number===bill.document_number && 'confirmed_by' in bill && key.confirmedBy===bill.confirmed_by &&
       bill.input.issue_date.slice(0,7)>month && same(key,{...key,...scope,month,
         invoiceId:warehouse.invoiceId,invoiceVersion:bill.version,issuedAt:bill.created_at,issuer:bill.issuer.name,
-        registration,reportId:statement.evidenceId,issueDate:bill.input.issue_date,dueDate:bill.input.due_date,totalJpy:bill.total}) &&
-      same(monthly.statement,statement) && monthly.reportRevision===warehouse.reportRevision,reason)
-    async function part<T>(owner:Part<T>){
-      const value=await owner.call(records,{...lookup})
-      check(value && same(value.key,key) && value.invalidated instanceof AbortSignal && !value.invalidated.aborted,reason)
-      guards.push(value.invalidated)
-      return structuredClone(value.record)
-    }
+        registration,reportId:statement.evidenceId,issueDate:bill.input.issue_date,dueDate:bill.input.due_date,totalJpy:bill.total}),reason)
+    const linked=references.map(({order,records})=>{
+      const {orderId,supplierId,units,unit,variantId,specRevision,quoteId,priceRevision}=order
+      return {key:{...key,orderId,supplierId,units,unit,variantId,specRevision,quoteId,priceRevision},records}
+    })
+    const part=sharedStorage([{key,records},...linked],guards)
+    const monthly=await part(r=>r.warehouse,retained)
+    check(same(monthly.statement,statement) && monthly.reportRevision===warehouse.reportRevision,reason)
     const [contract,reports,approval,book]=await Promise.all([
-      part(records.contract),part(records.reports),part(records.approvals),part(records.book)])
+      part(r=>r.contract),part(r=>r.reports),part(r=>r.approvals),part(r=>r.book)])
     check(same(contract,{terms,offer}) && book && same(book,warehouse.book) &&
       approval.officeId===officeId && approval.closedThrough===closedThrough,reason)
-    return {key,monthly,reports,approval,book}
+    return {key,monthly,reports,approval,book,...(linked.length?{references:linked.map(row=>row.key)}:{})}
   }
   const first=await read(),{key,monthly,reports,approval,book}=first
   const head=matchReportHistory(key,monthly,reports)
@@ -424,40 +443,30 @@ export async function readStorageAccounting(db:SupabaseClient,dealId:string,orde
       issueDate:bill.input.issue_date,dueDate:bill.input.due_date,totalJpy:row.total_amount}))
     const [key]=keys
     const guards:AbortSignal[]=[]
-    async function read<T>(owner:Part<T>){
-      const records=await Promise.all(keys.map(async target=>{
-        const part=await owner.call(sources,{dealId,orderId:target.orderId,month,asOf})
-        check(part && same(part.key,target) && part.invalidated instanceof AbortSignal &&
-          !part.invalidated.aborted && part.record!==undefined,reason)
-        guards.push(part.invalidated)
-        return structuredClone(part.record)
-      }))
-      check(records.every(record=>same(record,records[0])),reason)
-      return records[0]
-    }
+    const read=sharedStorage(keys.map(key=>({key,records:sources})),guards)
     const warehouse=async()=>{
-      const {terms,offer}=await read(sources.contract)
+      const {terms,offer}=await read(r=>r.contract)
       const pack=terms.master.packing
       check(pack.unitsPerCarton===o.pieces && pack.outerMm.width/10===o.width && pack.outerMm.height/10===o.height &&
         pack.outerMm.length/10===o.depth && pack.grossGrams/1000===o.kg,reason)
-      const monthly=await read(sources.warehouse)
+      const monthly=await read(r=>r.warehouse)
       check(offer.price===null && monthly.scope==='company' && monthly.complete===true && amount(monthly.reportRevision,1),reason)
       reviewWarehouseBill({role:'admin',actorId:key.actorId},offer,terms,monthly.statement,bill,'approved')
-      const reports=await read(sources.reports)
+      const reports=await read(r=>r.reports)
       const head=matchReportHistory(key,monthly,reports)
       const posted=await monthlyReceipts(db,key,monthly)
       return {terms,offer,monthly,posted,reports,head}
     }
     const first=await warehouse()
-    const approvals=await read(sources.approvals)
+    const approvals=await read(r=>r.approvals)
     check(same(first.terms,approvals.terms) && approvals.complete===true &&
       approvals.reportApprovalId===first.head.approvalId && same(approvals.monthly,first.monthly),reason)
-    const book=await read(sources.book)
+    const book=await read(r=>r.book)
     const journal=book===null?null:matchStorageJournal(key,approvals,book)
     if(journal)check((first.head.action!=='cancel' || journal.state==='cancelled') &&
       journal.versions[journal.versions.length-1].postedOn>=first.head.approvedOn,reason)
-    check(same(first,await warehouse()) && same(approvals,await read(sources.approvals)) &&
-      same(book,await read(sources.book)) && same(row,await issued(db,ref.clientId,month)) &&
+    check(same(first,await warehouse()) && same(approvals,await read(r=>r.approvals)) &&
+      same(book,await read(r=>r.book)) && same(row,await issued(db,ref.clientId,month)) &&
       same(purchases,await bound()) &&
       same(agreement,(await assignedAgreement(db,dealId,ref)).scope) && !guards.some(g=>g.aborted),reason)
     const report={scope:'company',month,reportRevision:first.monthly.reportRevision,

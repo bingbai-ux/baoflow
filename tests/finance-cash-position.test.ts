@@ -13,7 +13,7 @@ import { buyer, cupOffer, exerciseNow, order100, sales } from './fixtures/standa
 import { mapping, officer, supplierExercise } from './fixtures/finance'
 import { balance, bill, plan, statement, terms } from './fixtures/finance-warehouse'
 import { accountingReview, mockAccounting, type JournalApproval, type JournalReceipt, type Source } from '../src/lib/finance/accounting'
-import type { StorageAccountingRecords, StorageReportApproval } from '../src/lib/finance/storage-bill'
+import { readStorageClosing, type StorageAccountingRecords, type StorageReportApproval } from '../src/lib/finance/storage-bill'
 import type { ClosingRecords } from '../src/lib/finance/closing-records'
 import type { CashClose, CashFreshness } from '../src/lib/finance/cash-position'
 import { beginReceiptCheck } from '../src/lib/finance/factory-receipts'
@@ -1299,9 +1299,9 @@ test('O08/K08 | 同じ帳簿・期間の月報訂正と仕訳再訂正を再照�
       receipts:[{shipmentId:'in',lineId:'goods',movementId:'arrival'}]}}
   const amended:StorageReportApproval={...original,approvalId:'signed-2',action:'correct',
     approvedOn:'2027-01-08',replaces:original.approvalId,monthly:{...original.monthly,reportRevision:2}}
-  const current=(revised:boolean)=>{
+  const current=(revised:boolean,binding=key)=>{
     const controller=new AbortController()
-    const part=<T,>(record:T)=>async()=>({key,record:structuredClone(record),invalidated:controller.signal})
+    const part=<T,>(record:T)=>async()=>({key:binding,record:structuredClone(record),invalidated:controller.signal})
     const reports=revised?[amended,original]:[original],{approvalId,monthly}=reports[0]
     const versions=(revised?[old,mid,latest]:[old]).map(first.approval)
     const corrections=versions.slice(1).map((after,i)=>({evidenceId:'amend-'+i,status:'approved' as const,
@@ -1329,6 +1329,23 @@ test('O08/K08 | 同じ帳簿・期間の月報訂正と仕訳再訂正を再照�
   const initial=await read({storage:before.storage})
   assert.deepEqual(initial.statement?.storage,{scope:'company',month:statement.month,invoiceVersion:1,reportRevision:1,
     journalRevision:1,matchedInvoiceJpy:407,orderShareJpy:null})
+  const other={...key,orderId:'PO-REFERENCE',quoteId:'q2',variantId:'large',specRevision:'large-1'}
+  const linked=current(true,other)
+  const references=new Map([[other.orderId,linked.storage.records]])
+  const foreign=await read({storage:{...before.storage,references}})
+  assert.equal(foreign.statement,null)
+  assert.equal(foreign.receipts.state,'read')
+  // This case has only one assigned PO. Check the two separately retained
+  // reference sets directly without inventing an extra authorised purchase.
+  const proof=async(records:StorageAccountingRecords)=>readStorageClosing(officer,key,
+    {...w,terms,statement,reportRevision:2,book:latest,bill:invoice},officeId,closedThrough,after.storage.records,
+    [{order:other,records}])
+  const shared=await proof(linked.storage.records)
+  assert.equal(shared.versions.length,3)
+  assert.equal(shared.changes.length,2)
+  await assert.rejects(proof(current(false,other).storage.records))
+  linked.controller.abort()
+  assert.ok(shared.guards.some(signal=>signal.aborted))
   Object.assign(first.bank,second.bank)
   const changes={current:async()=>second.close,storage:after.storage}
   assert.equal((await read({...changes,storage:before.storage})).statement,null)
