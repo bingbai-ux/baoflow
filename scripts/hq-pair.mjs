@@ -52,7 +52,7 @@ for(const path of [...(film?[multi,'src/lib/product/film-order.ts']:[]),
     'src/lib/finance/purchase-settlement.ts','src/lib/finance/delivery-balance.ts']:[]),
   ...(supplierScreen?['tests/hq-supplier-screen.mjs']:[]),
   ...(collectionsScreen?['tests/hq-collection-screen.mjs','src/lib/finance/provider-collections.ts','src/lib/finance/issued-collections.ts']:[]),
-  ...(accounts?['src/lib/finance/case-collections.ts','src/lib/finance/collections.ts','src/lib/finance/exercise.ts']:[]),
+  ...(accounts?['tests/hq-deposit.mjs','src/lib/finance/case-collections.ts','src/lib/finance/collections.ts','src/lib/finance/exercise.ts']:[]),
   'src/lib/commerce/delivered-source.ts','src/lib/product/packing-check.ts',
   'src/lib/product/customer-proof.ts','src/lib/finance/customer-receipts.ts','tests/hq-pair-agreement.mjs','tests/hq-pair-shipment.mjs']){
   if(!existsSync(path)||realpathSync(path)!==join(root,path)||!git('ls-files','--',path))
@@ -465,6 +465,15 @@ function adminCase(){
         await expect(item.locator('summary')).toBeVisible()
         if(status==='current')return
         await item.locator('summary').click()
+        if(status==='booked'){
+          await expect(item).toContainText('オンライン決済の受付額 5,573円')
+          await expect(item).toContainText('差引入金記録 5,573円')
+          await expect(item).toContainText('銀行明細と仕訳の照合額 5,531円')
+          await expect(item).not.toContainText('trial-')
+          await expect(item.getByRole('button')).toHaveCount(0)
+          console.log('PASS HQ invoice / synthetic bank, journal and closing match 5531 versus 5573 checkout. Other statement withheld.')
+          return
+        }
         await expect(item).toContainText('オンライン決済の受付は未確認です。')
         await expect(item).toContainText('差引入金記録 5,573円')
         await expect(item).toContainText('銀行明細と仕訳は未確認です。')

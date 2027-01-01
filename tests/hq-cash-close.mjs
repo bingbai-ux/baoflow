@@ -5,11 +5,10 @@ import {createHash} from 'node:crypto'
 import {isDeepStrictEqual as same} from 'node:util'
 import {CashPositionReader,cashDetailDigest,cashPostingDigest} from '../src/lib/finance/cash-position.ts'
 import {collectionInvoice,readCurrentCaseFinance} from '../src/lib/finance/customer-receipts.ts'
-import {accountingReview,mockAccounting} from '../src/lib/finance/accounting.ts'
+import {depositExample,incomeExample} from './hq-deposit.mjs'
 import {CollectionObservations,mockSources} from '../src/lib/finance/collections.ts'
-import {issuedCaseCollections} from '../src/lib/finance/issued-collections.ts'
+import {bindCollectionBank,issuedCaseCollections} from '../src/lib/finance/issued-collections.ts'
 import {readCaseCollections} from '../src/lib/finance/case-collections.ts'
-import {paidAttempt,confirmed} from '../src/lib/finance/exercise.ts'
 import {stableSnapshot} from '../src/lib/finance/check.ts'
 import {syntheticMonth,syntheticClosing} from './hq-order-stock.mjs'
 
@@ -20,36 +19,13 @@ function check(ok,step){
 
 function creditFor(scope,trial,order,report){
   const {ref,actorId,companyId,asOf,invoiceKey}=scope
-  const {officeId,closedThrough,fundingId}=trial
   const openedMs=Date.parse(report.paid_on+'T00:00:00+09:00')
   /** @type {import('../src/lib/finance/collections.ts').Collection} */
-  const request={order,requestId:'trial-credit-'+report.id,method:'bank',expectedJpy:5573,
+  const request={order,requestId:'trial-credit-'+invoiceKey.invoiceId,method:'bank',expectedJpy:5573,
     openedMs,expiresMs:openedMs+86400000}
-  const fact=paidAttempt(request),match={...confirmed(fact),reportId:report.id}
-  const {statementId}=match,externalId='trial-receipt-'+report.id
-  /** @type {import('../src/lib/finance/accounting.ts').Source} */
-  const source={companyId,kind:'customer-receipt',sourceId:request.requestId,originalId:report.id,
-    dealId:ref.dealId,partyId:ref.clientId,postedOn:asOf,amount:{currency:'JPY',minor:5573},carryingJpy:5573,
-    settledJpy:5573,feeJpy:0,bankReference:statementId,state:'reconciled',revision:1,action:'propose',replaces:null}
-  const mapping={companyId,officeId,closedThrough,bankCompanyId:companyId,partyId:ref.clientId,dealId:ref.dealId,
-    department:'trial',project:'trial',partner:'trial-customer',account:'trial-bank',taxCategory:'trial'}
-  const draft=accountingReview({role:'admin',actorId},source,mapping,mockAccounting(officeId,[]),[])
-  check(draft.state==='draft','credit projection')
-  const credit={...ref,companyId,fundingId,requestId:request.requestId,providerId:fact.providerId,statementId,
-    version:1,day:asOf,currency:'JPY',state:'confirmed',changeJpy:5573,sequence:1,
-    book:{source,mapping,entries:[{...draft.candidate,externalId}],prior:[]}}
-  const key={...ref,companyId,actorId,...invoiceKey,kind:'customer-receipt',revision:1}
-  const version={source,mapping,externalId,status:'approved',approvalId:'trial-credit-approval'}
-  const header={key,officeId,asOf,complete:true,invalidated:new AbortController().signal}
-  const closing={
-    approvals:async()=>({...header,statements:[{statementId,bankVersion:1,versions:[version]}]}),
-    periods:async()=>({...header,closedThrough,atApproval:[{externalId,closedThrough}]}),
-    corrections:async()=>({...header,corrections:[]}),
-  }
-  // Reuse these exact synthetic payment and bank records. Only the #9
-  // invoice and its existing receipt report are signed-in case observations.
+  const {credit,closing,ledger,match}=incomeExample(scope,trial,report)
   const invoice={...ref,companyId,actorId,...invoiceKey}
-  const original={key:invoice,asOf,revision:1,invalidated:header.invalidated}
+  const original={key:invoice,asOf,revision:1,invalidated:new AbortController().signal}
   const observations=new CollectionObservations(order)
   const bankOnly=async()=>{throw Error('HQ synthetic close: checkout is not a bank receipt')}
   const provider={nowMs:Date.now,approval:bankOnly,inbox:bankOnly,verify:bankOnly,
@@ -58,12 +34,7 @@ function creditFor(scope,trial,order,report){
       return {...original,observations,requestIds:[request.requestId],
         history:[{revision:1,entries:[{request,checkout:null}]}]}
     }}
-  const bank={async statements(selected,day){
-    if(!same(selected,invoice)||day!==asOf)return null
-    return {...original,account:{officeId,fundingId,credits:[credit]},
-      history:[{revision:1,entries:[{requestId:request.requestId,match}]}]}
-  }}
-  return {credit,closing,provider,bank,collections:{revision:1,requests:[request],sources:mockSources([],[],[match])}}
+  return {credit,closing,provider,ledger,collections:{revision:1,requests:[request],sources:mockSources([],[],[match])}}
 }
 
 // Seal a complete, immutable inventory before exposing the detail readers.
@@ -134,7 +105,8 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
   const {binding,monthly,contract,tables}=sample
   const approved=syntheticClosing(sample,false)
   const trial={officeId:'exercise-office',closedThrough,fundingId:'trial-funding'}
-  const {credit,collections,provider,bank,closing:income}=creditFor(scope,trial,order,report)
+  const deposit=depositExample(scope)
+  const {credit,collections,provider,ledger,closing:income}=creditFor(scope,trial,order,report)
   const postings=[credit],suppliers=[],closings=new Map()
   const issuedAt=asOf+'T00:00:00+09:00'
   for(const purchase of orders){
@@ -192,14 +164,27 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
       closing,storage,current:async()=>{lookups++;return issued.close},nowMs:Date.now,...changes}}
   }
   const inspect=(db,changes={})=>readCurrentCaseFinance(db,ref.dealId,asOf,resolve(changes))
-  const source=issuedCaseCollections({provider,bank,funding:resolve()})
-  const joined=db=>readCaseCollections(db,ref.dealId,asOf,source)
+  let bankReads=0,journalReads=0
+  const joined=(db,exported=deposit)=>{
+    const bank=bindCollectionBank({
+      bank:{async credits(selected,day){
+        bankReads++
+        return same(selected,key)&&day===asOf?exported:null
+      }},
+      accounting:{async journals(selected,day){
+        journalReads++
+        return same(selected,key)&&day===asOf?ledger:null
+      }},
+      closing,
+    })
+    return readCaseCollections(db,ref.dealId,asOf,issuedCaseCollections({provider,bank,funding:resolve()}))
+  }
   const held=result=>result.statement===null&&result.review?.bank===null&&result.funding.position===null&&
     result.receipts.state==='read'&&result.receipts.customer.netJpy===5573
   const denied=await inspect(client)
   check(!lookups&&!selectedBooks&&denied.receipts.state==='held'&&denied.statement===null,'buyer excluded before trial access')
   const buyer=await joined(client)
-  check(!lookups&&!selectedBooks&&buyer.invoice===null&&buyer.payment===null&&!('finance' in buyer),
+  check(!bankReads&&!journalReads&&!lookups&&!selectedBooks&&buyer.invoice===null&&buyer.payment===null&&!('finance' in buyer),
     'buyer excluded from both original readers')
   const old={complete:true,versions:approved.reports.versions.slice(0,1)}
   check(held(await inspect(staff,{storage:{orderId,records:{...records,reports:part(old)}}})),
@@ -216,10 +201,23 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
     'fully settled case has no inferred schedule')
 
   const settled=await joined(staff)
-  check(settled.state==='read'&&settled.invoice?.differenceJpy===0&&settled.invoice.netJpy===5573&&
+  check(bankReads===1&&journalReads===1&&settled.payment?.revision===1&&settled.state==='read'&&settled.invoice?.differenceJpy===0&&settled.invoice.netJpy===5573&&
     same(settled.payment?.bank,{netJpy:5573,matchedEntries:1})&&'finance' in settled&&
     same(settled.finance,{position:result.funding.position,bank:result.review?.bank,statement:result.statement}),
     'the paid invoice matches the same single bank credit, corrections and month')
+  const [movement]=deposit.credits
+  const originalLookups=[lookups,selectedBooks]
+  for(const [cause,raw] of [
+    ['missing bank export',null],
+    ['other company',{...deposit,key:{...key,companyId:'trial-other-company'}}],
+    ['different net',{...deposit,credits:[{...movement,changeJpy:5572}]}],
+    ['different transaction',{...deposit,credits:[{...movement,providerId:'trial-other',statementId:'trial-other'}]}],
+    ['unreviewed bank revision',{...deposit,revision:8}],
+  ]){
+    const pending=await joined(staff,raw)
+    check(pending.state==='held'&&same(pending.invoice,settled.invoice)&&pending.payment===null&&
+      !('finance' in pending)&&same(originalLookups,[lookups,selectedBooks]),'hold before trial access: '+cause)
+  }
   const unchanged=state=>state.state==='read'&&same(state.invoice,settled.invoice)&&same(state.payment,settled.payment)&&
     !state.canPost&&!state.canPay&&'finance' in state
 
