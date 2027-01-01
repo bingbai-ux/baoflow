@@ -562,7 +562,7 @@ export function bindCupCatalog(db:SupabaseClient, store?:CupCatalogStore|null) {
       if(!same(links,await store.forQuote({...line.key})) || !await unchangedCup(entry,store) ||
          !same(line,await selected()) || !same(selection,key) || !currentCatalog(original))return held('changed')
       const view={state:'adopted',decisionId:decision.id,spec:checked.spec,...restricted} as const
-      return {view,link}
+      return {view,link,line,original}
     }catch{return held('source')}
   }
   async function read(selection:CupLineSelection){
@@ -580,7 +580,27 @@ export function bindCupCatalog(db:SupabaseClient, store?:CupCatalogStore|null) {
     if(!selected)return held('decision')
     return {...view,companyId:link.key.companyId,selected} as const
   }
-  return {review,read,readForInitial,candidate:(input:CandidateIntent)=>cupCandidate(db,store,input)}
+  // Server-only input for the separate stock owner. The deal's client ID
+  // identifies the buyer, not a billing entity or a grant to access stock.
+  async function readForStock(selection:Readonly<{id:string;order:string}>){
+    if(!store||!selection||!id(selection.order)||'quote' in selection)return null
+    const {order:orderId}=selection,{read,forQuote}=store
+    const result=await resolve(selection)
+    if(!('view' in result)||selection.order!==orderId||store.read!==read||store.forQuote!==forQuote)return null
+    const {line,link,original,view:{spec}}=result
+    const {sku,specRevision,catalogId,unit,material,fields,drawing}=spec
+    const {name,standard,basis}=original.product
+    if(typeof name!=='string'||!name.trim())return null
+    const carton=original.carton.packing
+    const product:Product={sku,specRevision,catalogId,name,unit,material,standard,
+      basis:{kind:basis.kind,reference:basis.reference},
+      specification:{schema_version:1,template:'cup',fields,drawing,extra:[]}}
+    const packing:FactoryPacking['packing']={sku,specRevision,unit,...spec.packing,
+      basis:{kind:carton.basis.kind,reference:carton.basis.reference}}
+    return {salesId:line.actor,key:line.key,orderId,agreementRevision:line.revision,
+      originalId:link.originalId,decisionId:link.decisionId,product,packing} as const
+  }
+  return {review,read,readForInitial,readForStock,candidate:(input:CandidateIntent)=>cupCandidate(db,store,input)}
 }
 
 // A film comparison is a private reference to a supplier specification.

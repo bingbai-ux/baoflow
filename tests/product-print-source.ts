@@ -87,7 +87,7 @@ type Facts=Awaited<ReturnType<typeof observe>>['facts']
 
 // Deliberately separate from the 100-pc catalog fixture. Build one independent
 // synthetic supplier sheet, reviewed in memory before either request arrives.
-async function syntheticCatalog(facts:Facts){
+async function syntheticCatalog(facts:Pick<Facts,'selected'>&{order:{id:string}}){
   const {order,selected:{key,specification,diagram}}=facts
   check(diagram,'drawing')
   const {factoryId,specRevision,productId}=key
@@ -167,6 +167,19 @@ function printCatalog({original,decision,link}:Catalog):PrintOwner['catalog']{
     read:async id=>id!==original.id?null:{original:{...original,pdf:Uint8Array.from(Buffer.from(original.pdf,'base64'))},decision},
     forQuote:async key=>same(key,link.key)?[link]:null,
   }
+}
+
+// #15 stock exercise. Only the assigned order is read from the test stack.
+// The adopted sheet stays in memory, with no registration or decision method.
+export async function stockCupFixture(staff:SupabaseClient,dealId:string,orderId:string){
+  fixturePath()
+  check(staff&&Reflect.get(staff,'supabaseUrl')?.replace(/\/$/,'')==='http://127.0.0.1:56081','isolated sales client')
+  const selected=await selectedCupLine(staff,{id:dealId,order:orderId})
+  check(selected&&selected.key.dealId===dealId&&selected.key.quantity===100&&selected.minimumUnits===100&&
+    selected.specification.fields.capacity===350&&selected.specification.fields.packing==='20個箱入り'&&
+    same(selected.packing,{count:20,widthCm:30,depthCm:30,heightCm:30,grossKg:10}),'assigned 350 ml stock fixture')
+  const catalog=await syntheticCatalog({selected,order:{id:orderId}})
+  return {store:printCatalog(catalog),...structuredClone({link:catalog.link,master:catalog.master})}
 }
 
 // Both ends use this same projection. Only the isolated exercise process

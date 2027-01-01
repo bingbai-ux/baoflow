@@ -5,6 +5,7 @@ import {cupReplyExample} from './fixtures/product-reply'
 import {adoptedCup} from './fixtures/product-adoption'
 import {quoteArtwork} from '../src/lib/product/artwork'
 import {checkAdoptedMaster,reviewContent} from '../src/lib/product/catalog'
+import {bindCupCatalog} from '../src/lib/product/catalog-adoption'
 import {readProofMaterialCheck,type CupMaterialSource} from '../src/lib/product/material-proof'
 import {readCupMaterialCheck,readPackingCheck,readProductionCheck,type ReadCupCatalog,type PackingKey,type ProductionSelection} from '../src/lib/product/packing-check'
 
@@ -70,7 +71,7 @@ function source(s:Source,change?:(table:string,visit:number)=>void,other?:Source
       }
       return {error:error||name!=='phase1_confirmation_state',data:s.confirmation}
     },
-    from(table:keyof Source['records']){
+    from(table:keyof Source['records']|'deal_product_variants'){
       const filters:Row={}
       let columns='',counted=false,limit=Number.MAX_SAFE_INTEGER
       return {
@@ -79,8 +80,12 @@ function source(s:Source,change?:(table:string,visit:number)=>void,other?:Source
         limit(n:number){limit=n;return this},
         then(resolve:(value:unknown)=>void){
           const error=visit(table)
-          const rows:Row[]=[s.records[table]]
-          if(other && (['factory_purchase_orders','deal_quotes'].includes(table) ||
+          const product=s.records.deal_products
+          const rows:Row[]=table==='deal_product_variants'
+            ? product.deal_product_variants.map(v=>({...v,'deal_products.deal_id':product.deal_id,
+                'deal_products.category_l1':product.category_l1}))
+            : [s.records[table]]
+          if(table!=='deal_product_variants' && other && (['factory_purchase_orders','deal_quotes'].includes(table) ||
             (table==='deal_products' && other.records.deal_products.id!==s.records.deal_products.id)))
             rows.push(other.records[table])
           const found=rows.filter(raw=>Object.entries(filters).every(([k,v])=>raw[k]===v))
@@ -524,7 +529,7 @@ function catalogExample(s:Source){
   return {key:ref,adopted,current:structuredClone(adopted)}
 }
 
-test('管理者採用と包装印刷の利用記録を選択発注に限定。光源と加工の変更、別校正、失効を区別',async()=>{
+test('管理者採用と包装印刷の利用記録を選択発注に限定。光源と加工の変更、別校正、失効を区別',async t=>{
   const s=sample(),{key:base}=catalogExample(s)
   const {original,decision,studio,store,drawing}=await adoptedCup()
   const {product,carton,minimumUnits}=original
@@ -555,6 +560,27 @@ test('管理者採用と包装印刷の利用記録を選択発注に限定。�
   const {actorId,proofId:proofKey,agreementRevision,agreementId,orderId:order,...line}=key
   assert.deepEqual([actorId,proofKey,agreementRevision,agreementId,order],[actor,proofId,revision,agreement_id,orderId])
   const link={key:line,originalId:original.id,decisionId:decision.id,packingRevision}
+  await t.test('在庫には担当発注と一致する採用品と梱包のみ。担当外・梱包不一致・採用差替は保留',async()=>{
+    const assigned=structuredClone(s)
+    Object.assign(assigned.item,{diagram:drawing})
+    assigned.line.supply_terms.valid_until=assigned.po.supply_terms.valid_until='2099-12-31'
+    const {db}=source(assigned)
+    const catalog=bindCupCatalog(db,{read:store.read,forQuote:async()=>[link]})
+    assert.deepEqual(await catalog.readForStock(page),{salesId:actor,key:line,orderId,agreementRevision:revision,
+      originalId:original.id,decisionId:decision.id,product,packing:carton.packing})
+    const display=await catalog.read(page)
+    assert.ok(display.state==='adopted'&& !('key' in display)&& !('salesId' in display)&& !('originalId' in display))
+    assigned.records.deals.sales_user_id=id(45)
+    assert.equal(await catalog.readForStock(page),null)
+    assigned.records.deals.sales_user_id=actor
+    assigned.po.carton_width_cm=24
+    assert.equal(await catalog.readForStock(page),null)
+    assigned.po.carton_width_cm=23
+    let calls=0
+    const revised=bindCupCatalog(db,{read:store.read,forQuote:async()=>[++calls===1?link:{...link,decisionId:id(46)}]})
+    assert.equal(await revised.readForStock(page),null)
+    assert.equal(calls,2)
+  })
   let calls=0
   const records:CupMaterialSource={catalog:{read:store.read,forQuote:async()=>[link]},read:async selected=>{
     calls++
