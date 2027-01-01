@@ -164,7 +164,14 @@ export async function launchPortal(t,fixture=portalFixture){
     const data=await fixture(t,expired,paired)
     let workspace=await data.workspace()
     const sourceId=data.sourceId
-    const bind=()=>source.bindReorder(data.transact,data.buyer,sourceId)
+    const bind=()=>{
+      if(Object.hasOwn(data,'bind')){
+        assert.equal(typeof data.bind,'function')
+        return data.bind()
+      }
+      assert.equal(typeof data.transact,'function')
+      return source.bindReorder(data.transact,data.buyer,sourceId)
+    }
     let handler=bind()
     const peerId=data.sibling?.sourceId
     const bindPeer=()=>data.sibling && source.bindReorder(data.sibling.transact,data.buyer,peerId)

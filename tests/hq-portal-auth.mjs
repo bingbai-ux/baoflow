@@ -7,12 +7,13 @@ import {checkedTarget} from '../scripts/local-supabase-target.cjs'
 import {customerWorkspace} from '../src/lib/portal/customer-workspace.ts'
 import {canReorder} from '../src/lib/commerce/reorder-eligibility.ts'
 import {selectLine,stableStamp} from '../src/lib/commerce/checkout.ts'
-import {bindReorder} from '../src/lib/commerce/reorder.ts'
+import {bindCustomerReorder} from '../src/lib/commerce/customer-reorder.ts'
 import {confirmedReorderLine} from '../src/lib/commerce/confirmed-line.ts'
-import {readCustomerReceipts} from '../src/lib/finance/customer-receipts.ts'
+import {readCustomerReceipts,readCaseReceipts} from '../src/lib/finance/customer-receipts.ts'
 import {readFactoryReceipts} from '../src/lib/finance/factory-receipts.ts'
 import {readDeliveredSource} from '../src/lib/commerce/delivered-source.ts'
 import {readCustomerProof} from '../src/lib/product/customer-proof.ts'
+import {createCaseInbox} from '../src/lib/growth/case-inbox.ts'
 import {readSalesIntake} from '../src/lib/growth/intake.ts'
 import {readDeliveryBalance} from '../src/lib/finance/delivery-balance.ts'
 import {readCupSubmission} from '../src/lib/product/submission.ts'
@@ -114,6 +115,17 @@ async function checkPayments({staff,foreign,asOf,factoryDate,orderId},ref){
       verify(response.state==='held' && !('orders' in response) && !('reports' in response),'cross-owner or stale balance')
     }
   }
+  const combined=await readCaseReceipts(staff,ref.dealId,asOf)
+  verify(same(combined,{
+    state:'read',customer:{currency:'JPY',invoiceJpy:2787,receivedJpy:2787,refundedJpy:0,netJpy:2787,
+      differenceJpy:0,pendingReports:0},
+    supplier:{currency:'USD',orders:1,unreportedOrders:0,reportedUsd:'10.0000',receivedUsd:'10.0000',unconfirmedReports:0},
+    bankDebitJpy:null,peakAdvanceJpy:null,canPay:false,
+  }),'same case in two currencies')
+  const unrelated=await readCaseReceipts(foreign,ref.dealId,asOf)
+  verify(unrelated.state==='held' && !unrelated.canPay && !('customer' in unrelated) && !('supplier' in unrelated),
+    'no case totals for an unrelated login')
+  console.log('PASS HQ case balances / one case, JPY 2787 and USD 10, no debit inference, no payment or unrelated totals.')
   console.log('PASS HQ receipts / staff matched JPY 1394 + 1393, separate supplier report and acknowledgement USD 10. No inference of bank debit. Other firm and stale signed revision held.')
 }
 
@@ -139,10 +151,17 @@ async function checkIntake({staff,leadId,company,dealId,contactId,foreign}){
   verify(revision===0 && leadVersion===version,'unsigned sales permission')
   const target={lead:{leadId,clientId:company,contactId,version},requestId:request_id,dealId,evidenceVersion:revision}
   const owner=staffSession(staff)
-  const view=await readSalesIntake(target,owner)
+  const inbox=createCaseInbox(null,owner)
+  const view=await inbox.intake(dealId)
   const stopped={canContact:false,canOrder:false}
   verify(same(view,{...stopped,status:'checked',permission:'unknown',phase,dueOn:due_on,leadVersion:version,
     evidenceVersion:0}),'sales receipt for owner')
+  verify(same(await readSalesIntake(target,owner),view),'server-derived and pinned intake disagree')
+  verify(same(await inbox.open(dealId),{...stopped,state:'hold',reason:'unavailable',next:null}),
+    'missing archive is not an empty inbox')
+  const hidden=await createCaseInbox(null,staffSession(foreign)).intake(dealId)
+  verify(hidden.status==='hold' && hidden.permission===null && !hidden.canContact && !hidden.canOrder &&
+    !('leadVersion' in hidden),'intake hidden from another company')
   for(const [session,input,reason] of [
     [owner,{...target,lead:{...target.lead,version:version+1}},'stale'],
     [owner,{...target,evidenceVersion:1},'stale'],
@@ -241,29 +260,30 @@ async function runJourney(ctx,after){
   const verifyOriginal=async()=>verify(same(first,await originals(ctx)),'prior order changed')
   // The exercise's private receipt commits in PGlite. Recheck the separate
   // authenticated projection before the isolated transaction commits. This is not cross-DB atomicity.
-  const transact=async run=>{
-    const ws=await current()
-    if(!ws)return run({current:async()=>null,workspace:async()=>null})
+  const transact=async(owner,sourceId,run)=>{
+    verify(same(owner,buyer) && sourceId===dealId,'bound owner and delivered case')
     const record=await originals(ctx)
-    const {order,signed,shop}=projection(record,buyer)
-    const inCase=caseTransaction(db,{scope:buyer,catalog:()=>[shop],factoryNow:()=>Date.now()})
+    const {d,a,o,q,v,f}=record
+    const {signed,shop}=projection(record,buyer)
+    const inCase=caseTransaction(db,{scope:owner,catalog:()=>[shop],factoryNow:()=>Date.now()})
     return inCase(async tx=>{
-      const result=await run({...tx,workspace:async()=>ws,
+      const result=await run({...tx,source:'synthetic',
+        records:{deal:d,agreement:a,offer:o,quote:q,variant:v,purchase:f},
         basis:async(scope,id)=>same(scope,buyer) && id===dealId?structuredClone(initial.basis):null,
-        agreement:async(scope,ref)=>same(scope,buyer) && Object.keys(ref).every(k=>ref[k]===order[k])?order:null,
         agreedLine:async(scope,ref)=>same(scope,buyer)&&same(ref,signed.ref)?signed:null,
         offer:async(scope,key)=>same(scope,buyer)&&key.sku===shop.offer.product.sku &&
           key.specRevision===shop.offer.product.specRevision?shop.offer:null,
       })
       // Still inside the isolated draft transaction. Reject stale reads too.
       await verifyOriginal()
-      const check=await current()
-      verify(check && same(check.deals,ws.deals) && same(check.dates,ws.dates),'viewer changed before return')
+      const last=await current()
+      verify(last && same(last.deals,account.deals) && same(last.dates,account.dates),'last authenticated workspace')
       return result
     })
   }
   const session={after}
-  const launch=await launchPortal(session,async()=>({transact,workspace,buyer,sourceId:dealId}))
+  const bind=(id=dealId)=>bindCustomerReorder(()=>active,id,transact)
+  const launch=await launchPortal(session,async()=>({bind,workspace,sourceId:dealId}))
   const v=await launch(390)
   const start='もう一度注文する',next='受付記録を確認'
   const actions=kind=>v.trace.filter(m=>m===kind).length
@@ -307,13 +327,13 @@ async function runJourney(ctx,after){
   verify(other.companyId!==buyer.clientId && !other.deals.some(d=>d.id===dealId),'other company scope')
   await checkAccount(foreign,scope,false)
   active=foreign
-  verify(!await bindReorder(transact,buyer,dealId).recover(inquiry),'foreign read')
+  verify(!await bind().recover(inquiry),'foreign read')
   active=await loginAgain()
   await checkAccount(active,scope,true)
   console.log('PASS HQ signed-in history / two customer sessions, 3 deliveries, 100 units, 2787 JPY and a closed proof. Other firm held. No new rights.')
   await showPortal(active)
-  verify(!await bindReorder(transact,buyer,caseId).recover(inquiry),'other case')
-  verify(!await bindReorder(transact,buyer,dealId).status(held.requestId),'number alone')
+  verify(!await bind(caseId).recover(inquiry),'other case')
+  verify(!await bind().status(held.requestId),'number alone')
   await v.fresh()
   await v.press(start)
   await v.press(next)
