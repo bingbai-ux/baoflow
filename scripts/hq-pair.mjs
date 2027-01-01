@@ -11,19 +11,27 @@ const base='tests/local/phase1-paper-cup.spec.ts',flow='tests/local/phase1-fulfi
 const file='tests/local/hq-pair.spec.ts'
 const multi='tests/local/phase1-multi.spec.ts'
 const film=process.argv.length===3 && process.argv[2]==='--film'
+const business=process.argv.length===3 && process.argv[2]==='--business'
+const screens=[
+  ['src/components/portal/client-portal.tsx','32b0be1ab26a49c6c8f6e8fc23dc894484afe1f8'],
+  ['src/app/(main)/deals/[id]/page.tsx','239211d86c88036ef43351a4efc5034706a2d895'],
+  ['src/app/(main)/deals/[id]/production/page.tsx','38672732de30e48d1db9ebdbed85a3189eb60a93'],
+  ['src/app/(main)/deals/[id]/settlement/page.tsx','057c5bef236fa6dd9b0dcc9ecc0e3a108e274988'],
+]
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim()
-if((process.argv.length!==2 && !film) || process.env.BAO_TEST_STACK!=='isolated' ||
+if((process.argv.length!==2 && !film && !business) || process.env.BAO_TEST_STACK!=='isolated' ||
   dirname(root)!==realpathSync(tmpdir()) || !basename(root).startsWith('bao-hq-review-') ||
   realpathSync('tests/local')!==join(root,'tests/local') || git('rev-parse','--show-toplevel')!==root ||
   git('log','-1','--format=%s')!=='Ephemeral offline BAO review only' || git('diff','--name-only','HEAD') ||
   git('diff','--name-only','HEAD^','HEAD','--','tests/local','tests/e2e','scripts/measure-phase1-browser.mjs',
-    'src/components/portal/client-portal.tsx','src/components/process/invoice-panel.tsx') ||
+    'src/components/process/invoice-panel.tsx',...(business?[]:['src/components/portal/client-portal.tsx'])) ||
   (film && git('hash-object',multi)!=='6c0b2a8448c10d36c463fc9409474eea381556cb') ||
   git('hash-object',base)!=='ddffc34debbd5aac314987a2c67bbdb4d92dfd2b' ||
   git('hash-object',flow)!=='5268fb4d5a8a478cba828f70a8860e075037c0b4' ||
-  git('hash-object','src/components/portal/client-portal.tsx')!=='a59593781ace199103e81bb82f8c62c70d2517be' ||
+  (business?screens.some(([path,hash])=>git('hash-object',path)!==hash):
+    git('hash-object','src/components/portal/client-portal.tsx')!=='a59593781ace199103e81bb82f8c62c70d2517be') ||
   [file,'.next','.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
-  throw Error('Expected an isolated, unpatched review workspace')
+  throw Error('Expected the pinned isolated integration workspace')
 for(const path of [...(film?[multi,'src/lib/product/film-order.ts']:[]),'src/lib/commerce/delivered-source.ts','src/lib/product/packing-check.ts',
   'src/lib/product/customer-proof.ts','src/lib/finance/customer-receipts.ts','tests/hq-pair-agreement.mjs','tests/hq-pair-shipment.mjs']){
   if(!existsSync(path)||realpathSync(path)!==join(root,path)||!git('ls-files','--',path))
@@ -46,6 +54,25 @@ const example=media+'\n'+original+'\n'+`
   const {readPurchaseReceipts}=await import('../../src/lib/finance/customer-receipts')
   const {readProductionCheck,readCupMaterialCheck}=await import('../../src/lib/product/packing-check')
   const {openCustomerProofSelection,preflightCustomerForm}=await import('../../src/lib/product/customer-proof')
+  const BUSINESS=${business}
+  if(BUSINESS){
+    const scope={p_lead_id:leadId,p_client_id:company}
+    const state=await ok(staff.rpc('phase1_lead_evidence',scope))
+    const record=state.contacts.find((item:{id:string})=>item.id===contactId)
+    if(!record?.tag||state.revision!==0)throw Error('Expected the initial synthetic consultation')
+    await ok(staff.rpc('phase1_save_lead_evidence',{...scope,p_actor_id:sessions.get('staff')!.user.id,
+      p_lead_version:state.leadVersion,p_revision:state.revision,p_request_id:uuid(),p_data:{
+        contact_id:contactId,contact_tag:record.tag,brand_id:null,address_id:null,acquired_on:date(),
+        provider:'合成相談フォーム',basis:'合成の社内案内確認',confidence:'verified',
+        consent:'granted',purpose:'growth',restriction:null,stopped:false,resume_reason:null}}))
+    await view(detail)
+    const facts=page.locator('#case-info')
+    if(!await facts.isVisible())await page.locator('[aria-controls="case-info"]').click()
+    await facts.getByText('営業の確認事項',{exact:true}).click()
+    await expect(facts.getByRole('link',{name:'相談記録を確認'})).toHaveAttribute('href','/leads/'+leadId)
+    await expect(facts).toContainText('法人番号を確認する')
+    console.log('PASS HQ sales / signed-in salesperson opened the linked case and the next account check.')
+  }
   const {orders,subtotalJpy,taxJpy,totalJpy}=await preparePair({staff,client,external,supplier,company,dealId,cup,issuer,date,uuid})
   expect([orders.length,subtotalJpy,taxJpy,totalJpy]).toEqual([2,5066,507,5573])
   console.log('PASS HQ pair agreement / two signed lines, two orders, one settlement, total tax rounded once.')
@@ -225,6 +252,26 @@ ${lines(604,608)}
     expect(own.guidance).toEqual({state:'started',next:null,...rights})
     const crossed=await openCustomerProofSelection(client,{...key(1-index),plan})
     expect(crossed.guidance).toEqual({state:'blocked',next:null,...rights})
+  }
+  if(BUSINESS){
+    await role('staff')
+    await view(detail+'/production?order='+orders[0].orderId+'&check=stock')
+    await page.getByText('紙カップの梱包・校正を確認',{exact:true}).click()
+    await expect(page.getByText('1箱 20個',{exact:false})).toBeVisible()
+    await expect(page.getByRole('region',{name:'在庫・保管料'})).toContainText('入庫と出荷依頼')
+    await view(detail+'/settlement')
+    await expect(page.getByText('前払・残額と入出金を照合',{exact:true})).toHaveCount(0)
+    console.log('PASS HQ purchase / the current cup and packing, no stock assumption or administrator view for sales.')
+    await role('client')
+    await page.setViewportSize({width:390,height:844})
+    await view('/portal?tab=deals')
+    const previous=page.locator('details').filter({has:page.getByText('前回の注文内容を確認',{exact:true})})
+    await previous.locator('summary').click()
+    await expect(previous).toContainText('350ml入り')
+    await expect(previous).toContainText('400ml入り')
+    await expect(previous).toContainText('5,573円')
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1)).toBe(true)
+    console.log('PASS HQ portal / two inspected lines and tax-inclusive sum in mobile purchase history.')
   }
   verifyRender()
   console.log('PASS HQ pair shipment / one inspection held. Both delivered, 5066 + 507 = 5573 JPY. No single-line reorder.')
