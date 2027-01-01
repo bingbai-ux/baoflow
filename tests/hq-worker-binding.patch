@@ -37,7 +37,7 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
 +        await backend.exec(command)
          active=command==='begin isolation level read committed'
          committed=command==='commit'
-@@ -173,16 +178,9 @@
+@@ -175,16 +180,9 @@
        return {campaign,event,assignment,record,product,policy:pilot,invalidated:pin?.signal??invalidated}
      }}
 -    const worker=connectCreativeService(session,host,dealId,identify,roster)
@@ -59,7 +59,7 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
 +    return connectIssuedCreativeService(session,dealId,()=>issued,identify)
    }
 
-@@ -203,6 +201,9 @@
+@@ -205,6 +203,9 @@
 
    const engine=new AgentExercise(pilot),retry=new AgentExercise(pilot)
 +  await worker.prepare({dealId,campaignRevision:1,rootId:requestId,ownerId:sales.actorId,

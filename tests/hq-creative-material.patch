@@ -7,7 +7,7 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
 +import { exerciseIssuedCosts } from '../hq-cost-review.mjs'
  import { prepareCreativeQuota } from './growth-quota-pg'
  import { accepted, director, mockPlanner, pilot, reviewer } from './growth'
-@@ -333,5 +334,7 @@
+@@ -336,5 +337,7 @@
          },
        }
 -      const inspect=()=>connection(admin,reviewer,updated,assets).desk.materials(dealId)
@@ -16,7 +16,7 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
 +      const inspect=(reader=assets)=>connection(admin,reviewer,updated,reader).desk.materials(dealId)
        const restrictions={canPrint:false,canReuse:false,canSpend:false,canOrder:false,canPublish:false,canContact:false}
        const denied={...restrictions,state:'hold'}
-@@ -339,7 +342,9 @@
+@@ -342,7 +345,9 @@
        assert.deepEqual(await connection(operator,sales,updated,assets).desk.materials(dealId),denied)
        assert.equal(fileReads,0)
 -      assert.deepEqual(await inspect(),{...restrictions,state:'available',use:'internal-review',
@@ -27,14 +27,14 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
 +      assert.equal(fileReads,1)
        replaced=true // Same metadata, different bytes in private storage.
        assert.deepEqual(await inspect(),denied)
-@@ -348,5 +353,5 @@
+@@ -351,5 +356,5 @@
        assert.deepEqual(await inspect(),denied)
        assert.equal(fileReads,2)
 -      assert.deepEqual(requestedBy,[sales.actorId,reviewer.actorId,reviewer.actorId,reviewer.actorId])
 +      assert.deepEqual(requestedBy,[sales.actorId,...Array(6).fill(reviewer.actorId)])
        // Remember only the file edition already checked in this case. Never
        // reuse the reviewer's grant or choose a different file by recency.
-@@ -540,5 +545,5 @@
+@@ -543,5 +548,5 @@
        }
        const proposal={...execution,placement:captured}
 -      const production={drafts:[initialExpense,revisedExpense] as const,
