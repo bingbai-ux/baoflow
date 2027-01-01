@@ -24,7 +24,7 @@ export type UsageContext = Readonly<{
   }>
 }>
 
-type UsageCommand = Readonly<{ kind: 'share'; agreed: true; usage: Usage } | { kind: 'withdraw' }>
+export type UsageCommand = Readonly<{ kind: 'share'; agreed: true; usage: Usage } | { kind: 'withdraw' }>
 type Event = Readonly<{
   kind: 'share' | 'withdraw' | 'invalidated'; revision: number; consentRevision: number; recordedAt: string | null
 }>
@@ -49,6 +49,29 @@ function matchesUsageMaster({product,packing}:Master,p:UsageContext['permission'
     !!product.specification.drawing && !specIssues(product.specification).length &&
     product.basis.kind===basis && !!product.basis.reference.trim() &&
     packing.basis.kind===basis && !!packing.basis.reference.trim()
+}
+
+type Projection = Pick<UsageView,'available'|'expected'|'current'>
+
+// The issuer supplies the subject and timestamp. The command supplies only
+// an explicit declaration or a withdrawal, never a calculated display rate.
+function revise(subject:Subject,recordedAt:string,prior:Projection,expected:Version,command:UsageCommand):Projection{
+  if(prior.available!==true||!isRecord(expected,[...versions])||
+    versions.some(k=>prior.expected[k]!==expected[k]))throw Error(stale)
+  const revision=prior.expected.revision+1
+  if(!validQuantity(revision))throw Error(stale)
+  const next={expected:{...prior.expected,revision},available:true}
+  if(command?.kind==='withdraw'&&isRecord(command,['kind'])&&prior.current)
+    return {...next,current:null}
+  if(command?.kind!=='share'||!isRecord(command,['kind','agreed','usage'])||command.agreed!==true||
+    !isRecord(command.usage,['period','text'])||typeof command.usage.text!=='string')
+    throw Error('補充への利用には、現在の使用量と同意を確認してください。')
+  const rate=usageRate(command.usage)
+  if(rate.state!=='ready')throw Error('使用量が不明です。正の数を入力してください。')
+  const {period}=command.usage
+  const quantity=period==='day'?rate.count/30:rate.count
+  return {...next,current:{...subject,...next.expected,source:'declared-estimate',scope:'all-sites',
+    recordedAt,period,quantity,scale:rate.scale}}
 }
 
 // One synthetic, in-memory declaration, bound to a trusted reader. No caller
@@ -121,24 +144,11 @@ export function createUsageExercise(load: () => UsageContext | null): UsageExerc
     read: () => view(inspect()),
     change(expected, command) {
       const state = inspect()
-      if (!state.available || !isRecord(expected,[...versions]) ||
-          versions.some(k => state.expected[k] !== expected[k])) throw Error(stale)
-      const { recordedAt, subject } = state
-      const revision = history.length + 1
-      if (command?.kind === 'withdraw' && isRecord(command,['kind']) && current) {
-        current = null
-      } else if (command?.kind === 'share' && isRecord(command,['kind','agreed','usage']) &&
-          command.agreed === true && isRecord(command.usage,['period','text']) &&
-          typeof command.usage.text === 'string') {
-        const rate = usageRate(command.usage)
-        if (rate.state !== 'ready') throw Error('使用量が不明です。正の数を入力してください。')
-        const { period } = command.usage
-        const quantity = period === 'day' ? rate.count / 30 : rate.count
-        current = { ...subject, ...state.expected, revision, source:'declared-estimate', scope:'all-sites',
-          recordedAt, period, quantity, scale:rate.scale }
-      } else throw Error('補充への利用には、現在の使用量と同意を確認してください。')
-      history.push({ kind:command.kind, revision, consentRevision:expected.consentRevision, recordedAt })
-      return view({...state,expected:{...state.expected,revision}})
+      const next=revise(state.subject,state.recordedAt,{...state,current},expected,command)
+      current=next.current
+      history.push({kind:command.kind,revision:next.expected.revision,
+        consentRevision:next.expected.consentRevision,recordedAt:state.recordedAt})
+      return view({...state,expected:next.expected})
     },
   }
 }
@@ -148,7 +158,7 @@ export function createUsageExercise(load: () => UsageContext | null): UsageExerc
 // on every replacement or withdrawal, even if the previous value is restored.
 type Lookup = Subject & Readonly<{actorId:string}>
 type Original<T> = Readonly<{record:T;invalidated:AbortSignal}>
-type Declaration = Pick<UsageView,'available'|'expected'|'current'> & Readonly<{
+type Declaration = Projection & Readonly<{
   scope:ClientScope;master:Master
 }>
 export interface UsageOriginals {
@@ -169,6 +179,39 @@ function validStatement(row:UsageStatement,permission:UsageContext['permission']
     (period==='month'||period==='day') && validQuantity(quantity) &&
     [1,10,100,1000,10000,100000,1000000].includes(scale) && quantity<10_000_000_000*scale &&
     Number.isSafeInteger(quantity*(period==='day'?30:1)*12)
+}
+
+function activePermission(owner:Pick<ClientScope,'actorId'|'clientId'>,offer:Master,
+  p:UsageContext['permission'],now:number,basis:'approved'|'synthetic'){
+  return p.active===true&&p.actorId===owner.actorId&&p.clientId===owner.clientId&&
+    requestNumber(p.consentId)&&validQuantity(p.consentRevision)&&matchesUsageMaster(offer,p,basis)&&
+    validTime(p.fromMs)&&validTime(p.untilMs)&&now>=p.fromMs&&now<p.untilMs
+}
+
+/**
+ * Server-only transition. The issuer must load the authenticated buyer,
+ * immutable master, consent and current declaration in one transaction.
+ * For a first declaration the issuer supplies its own empty revision 0.
+ * Hold these originals through commit and compare-and-set on the entire
+ * expected version for this buyer and master. Reject a lost race, retire
+ * the old read signal and never retry on an unknown acknowledgement.
+ * This pure function does not reserve, persist or authorize an order.
+ */
+export function changeUsageDeclaration(ctx:Omit<UsageContext,'offer'>&{offer:Master},
+  prior:Declaration,expected:Version,command:UsageCommand):Projection{
+  if(typeof window!=='undefined'||!ctx||!prior)throw Error(stale)
+  const {scope,offer,permission:p,nowMs}=ctx
+  if(!sameBuyer(scope,prior.scope)||!requestNumber(scope.actorId)||!requestNumber(scope.clientId)||
+    !validTime(nowMs)||!activePermission(scope,offer,p,nowMs,'approved')||
+    stableStamp([prior.master.product,prior.master.packing])!==stableStamp([offer.product,offer.packing]))
+    throw Error(stale)
+  const {clientId,sku,specRevision,packingRevision,unit,evidenceId,consentId,consentRevision}=p
+  const last=prior.expected
+  if(!isRecord(last,[...versions])||!Number.isSafeInteger(last.revision)||last.revision<0||
+    last.evidenceId!==evidenceId||last.consentId!==consentId||last.consentRevision!==consentRevision||
+    (prior.current!==null&&(!prior.current||!validStatement(prior.current,p,nowMs)||
+      prior.current.revision!==last.revision)))throw Error(stale)
+  return revise({clientId,sku,specRevision,packingRevision,unit},new Date(nowMs).toISOString(),prior,expected,command)
 }
 
 // The authenticated replenishment reader supplies the buyer and its own stock
@@ -201,9 +244,7 @@ export async function readUsageStatement(owner:ClientScope,offer:Master,source:U
     for(let pass=0;pass<2;pass++){
       const p=retain(await source.permission(key))
       const now=source.nowMs()
-      if(!p||!validTime(now)||now<time||p.active!==true||p.actorId!==actorId||p.clientId!==clientId||
-         !requestNumber(p.consentId)||!validQuantity(p.consentRevision)||!matchesUsageMaster(offer,p,basis)||
-         !validTime(p.fromMs)||!validTime(p.untilMs)||now<p.fromMs||now>=p.untilMs||
+      if(!p||!validTime(now)||now<time||!activePermission(key,offer,p,now,basis)||
          !checks.every(active=>active()))return null
       const row=retain(await source.declaration(key))
       time=source.nowMs()

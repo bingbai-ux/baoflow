@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { createUsageExercise, readUsageStatement, type UsageContext, type UsageExercise, type UsageOriginals } from '../src/lib/commerce/usage'
+import { changeUsageDeclaration, createUsageExercise, readUsageStatement, type UsageContext, type UsageExercise, type UsageOriginals } from '../src/lib/commerce/usage'
 import { sampleUsageContext, sampleUsageDirectory } from './fixtures/commerce-usage'
 import { sampleShop, sampleChoices } from './fixtures/commerce'
 
@@ -183,6 +183,60 @@ test('same revision cannot silently change product or packing, other readers can
   const altered = {...sampleShop,nowMs:Date.parse('2027-03-01')}
   assert.equal(sampleUsageDirectory()(altered),undefined)
   assert.throws(() => sampleUsageContext(altered))
+})
+
+test('価格のない承認済商品でも本人が全拠点の申告を改版・撤回。古い版や別の本人では更新しない',async()=>{
+  // In-memory projections of the two issuers only. No real approval or stock.
+  const {scope,nowMs}=context
+  const {product,packing}=context.offer
+  assert.ok(packing)
+  const offer={
+    product:{...product,basis:{kind:'approved' as const,reference:'test-product'}},
+    packing:{...packing,basis:{kind:'approved' as const,reference:'test-packing'}},
+  }
+  const ctx={scope,permission,offer,nowMs}
+  const {evidenceId,consentId,consentRevision}=permission
+  const initial={evidenceId,consentId,consentRevision,revision:0}
+  let row:Parameters<typeof changeUsageDeclaration>[1]={
+    scope:structuredClone(scope),master:structuredClone(offer),expected:initial,available:true,current:null,
+  }
+  const consent=new AbortController()
+  let edition=new AbortController()
+  const read=()=>readUsageStatement(scope,offer,{
+    nowMs:()=>nowMs,permission:async()=>({record:permission,invalidated:consent.signal}),
+    declaration:async()=>({record:row,invalidated:edition.signal}),
+  })
+  // The issuer applies each transition to its current row, never a caller's copy.
+  function change(expected:typeof initial,command:Parameters<typeof changeUsageDeclaration>[3]){
+    const next=changeUsageDeclaration(ctx,row,expected,command)
+    edition.abort()
+    edition=new AbortController()
+    row={...row,...next}
+    return next
+  }
+  const first=change(initial,share)
+  assert.equal(initial.revision,0)
+  const seen=await read()
+  assert.ok(seen)
+  assert.deepEqual(seen.statement,first.current)
+  assert.deepEqual([seen.statement.quantity,seen.statement.scale,seen.statement.revision],[10001,100,1])
+  const stale=first.expected
+  const second=change(stale,{...share,usage:{period:'month',text:'3000.30'}})
+  assert.ok(seen.invalidated.aborted)
+  assert.deepEqual([second.current?.period,second.current?.quantity,second.expected.revision],['month',300030,2])
+  assert.throws(()=>change(stale,withdraw))
+  for(const identity of [{actorId:randomUUID()},{clientId:randomUUID()}])
+    assert.throws(()=>changeUsageDeclaration({...ctx,scope:{...scope,...identity},
+      permission:{...permission,...identity}},row,second.expected,withdraw))
+  const other={...offer,packing:{...offer.packing,unitsPerCarton:packing.unitsPerCarton+1}}
+  for(const invalid of [context,{...ctx,offer:other},{...ctx,permission:{...permission,consentRevision:2}},
+    {...ctx,nowMs:permission.untilMs},{...ctx,permission:{...permission,active:false}}])
+    assert.throws(()=>changeUsageDeclaration(invalid,row,second.expected,share))
+  assert.deepEqual((await read())?.statement,second.current)
+  const last=change(second.expected,withdraw)
+  assert.deepEqual(last,{available:true,current:null,expected:{...initial,revision:3}})
+  assert.equal(await read(),null)
+  assert.throws(()=>change(second.expected,share))
 })
 
 test('補充照会は独立した同意と申告の最新版を保持し、同じ使用ペースの書き直しも区別する',async()=>{
