@@ -7,6 +7,7 @@ import type { StaffScope } from '../../src/lib/contracts/work'
 import { databaseTime } from '../../src/lib/growth/clock'
 import { createCaseCreativeHandoff } from '../../src/lib/growth/creative-handoff'
 import { connectAssignedCreative, type AssignedCreative } from '../../src/lib/growth/creative-owner'
+import type { Transaction } from '../../src/lib/growth/crm-save'
 import { assignedCrmTarget } from '../../src/lib/growth/crm-account'
 import { AgentExercise } from '../../src/lib/growth/engine'
 import type { DraftAssignment } from '../../src/lib/growth/job-store'
@@ -47,7 +48,20 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
   const initial={assignment,event,writerLogin}
   function connection(identify:Identify,expected:StaffScope,edition=initial,assets?:AssignedCreative['assets']){
     const {assignment,event,writerLogin}=edition
-    const host:AssignedCreative={db,writer:writerLogin,records,assets,planning:{
+    // Only this isolated fixture grants synthetic status lookup after a
+    // campaign stop. No permission to refer, no business authority source.
+    const guards=new WeakMap<Transaction,()=>Promise<void>>()
+    const owner:AssignedCreative['db']={
+      query:db.query.bind(db),
+      transaction:run=>db.transaction(async tx=>{
+        try{
+          const result=await run(tx)
+          await guards.get(tx)?.()
+          return result
+        }finally{guards.delete(tx)}
+      }),
+    }
+    const host:AssignedCreative={db:owner,writer:writerLogin,records,assets,planning:{
       async plan(_,actor,deal,id){
         assert.deepEqual(actor,expected)
         return deal===dealId&&id===campaignId?plan:null
@@ -56,18 +70,29 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
         assert.deepEqual(actor,expected)
         return id===permitId?permit:null
       },
-    },async duty(tx,operator,selected){
-      if(operator.actorId!==reviewer.actorId||selected!==dealId)return null
-      const {rows}=await tx.query<{id:string;attempts:0|1}>(`
-        select id::text,attempts from bao_jobs.work
-        where auth.uid()=owner_id and owner_id=$1 and kind='draft'
-          and request_id=$2 and source_id=$3 and revision=$4 limit 2`,
-        [sales.actorId,event.eventId,campaignId,event.revision])
-      if(rows.length!==1)return null
-      return {dealId,revoked:revoked.signal,stopped:invalidated.aborted,jobId:rows[0].id,
-        campaignId,campaignRevision:1,rootId:requestId,requestId:event.eventId,revision:event.revision,
-        writerId:sales.actorId,reviewerId:reviewer.actorId,directorId:director.actorId,attempt:rows[0].attempts}
-    },async current(_,actor,selected){
+    },recovery:{async pin(tx,request){
+      if(request.operator.actorId!==reviewer.actorId||request.writer.actorId!==sales.actorId||
+        request.dealId!==dealId||request.action!=='lookup')return null
+      async function current(connection:Transaction){
+        assert.equal(connection,tx)
+        const {rows}=await tx.query<{id:string;attempts:0|1}>(`
+          select id::text,attempts from bao_jobs.work
+          where auth.uid()=owner_id and owner_id=$1 and kind='draft'
+            and request_id=$2 and source_id=$3 and revision=$4 limit 2`,
+          [sales.actorId,event.eventId,campaignId,event.revision])
+        if(rows.length!==1||revoked.signal.aborted)return null
+        return {dealId,operator:reviewer,revoked:revoked.signal,stopped:invalidated.aborted,jobId:rows[0].id,
+          campaignId,campaignRevision:1,rootId:requestId,requestId:event.eventId,revision:event.revision,
+          writerId:sales.actorId,reviewerId:reviewer.actorId,directorId:director.actorId,attempt:rows[0].attempts}
+      }
+      const duty=await current(tx)
+      if(!duty)return null
+      return {duty,current,beforeCommit(connection,guard){
+        assert.equal(connection,tx)
+        assert.equal(guards.has(tx),false)
+        guards.set(tx,guard)
+      }}
+    }},async current(_,actor,selected){
       // The campaign, catalog and marketing grant remain synthetic. Actor,
       // assignment, contact evidence and its revision come from the service.
       assert.deepEqual(actor,expected)

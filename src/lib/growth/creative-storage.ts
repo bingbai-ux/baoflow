@@ -145,14 +145,25 @@ async function frame(db:Transaction,c:Current,lock:boolean):Promise<Frame>{
   need(row.data.binding===digest(bindingRecord(bound)))
   return {current:c,job,key,root,row,at:await databaseTime(db)}
 }
-async function change(db:Transaction,row:Row,next:Stored){
-  const {rows}=await db.query<{id:string}>(`
-    update bao_jobs.work set creative_archive=$1::jsonb
-      where id=$2 and owner_id=auth.uid() and kind='draft' and status=$3
-        and attempts=$4 and sales_archive is null and creative_archive=$5::jsonb
-      returning id::text`,[JSON.stringify(next),row.id,row.status,row.attempts,JSON.stringify(row.data)])
-  need(rows.length===1&&rows[0].id===row.id)
-  return {...row,data:next}
+// Private adapter. The operator and current writer come from principal()
+// inside this transaction. A caller can never supply a replacement archive.
+// #11 builds it from a typed change and requires the exact previous record.
+type Mutation=
+  | {action:'register';input:Identity & Pick<Stored,'binding'>}
+  | {action:'produce';input:{copy:Saved;units:number}}
+  | {action:'assess';input:{assessment:NonNullable<Saved['assessment']>;read:number}}
+  | {action:'advance';input:Link}
+
+async function commitCreative(tx:Transaction,c:Current,previous:Pick<Row,'id'|'attempts'|'status'> & {data:Stored|null},
+  operation:Mutation,next:Stored){
+  live(c)
+  const {data,status,attempts,id}=previous
+  const {rows}=await tx.query<{id:string;data:Stored}>(
+    'select id::text,data from bao_jobs.write_creative($1,$2,$3,$4::jsonb,$5,$6,$7::jsonb)',
+    [id,status,attempts,data===null?null:JSON.stringify(data),c.actor.actorId,operation.action,JSON.stringify(operation.input)])
+  need(rows.length===1&&rows[0].id===id&&same(rows[0].data,next))
+  live(c)
+  return rows[0].data
 }
 
 function projection(tx:Transaction,f:Frame){
@@ -213,7 +224,9 @@ function connectStorage(host:CreativeHost){
       const current={...copy,assessment,times:{...copy.times,recorded:assessment.at,read:await databaseTime(tx)}}
       need(receiptInOrder(current))
       live(c)
-      sealed.row=await change(tx,row,{...row.data,copy:current})
+      const data=await commitCreative(tx,c,row,{action:'assess',input:{assessment,read:current.times.read}},
+        {...row.data,copy:current})
+      sealed.row={...row,data}
       if(sealed.row.id===sealed.root.id)sealed.root=sealed.row
       return 1
     },
@@ -224,7 +237,7 @@ function connectStorage(host:CreativeHost){
       need(c.campaign.id===campaignId&&root.data.version===version&&link.history?.length===version&&
         link.history.at(-1)?.actorId===c.actor.actorId&&link.history.at(-1)?.fromVersion===version)
       live(c)
-      await change(tx,root,{...root.data,version:version+1,link})
+      await commitCreative(tx,c,root,{action:'advance',input:link},{...root.data,version:version+1,link})
       return 1
     },
   }
@@ -299,12 +312,10 @@ async function register(host:CreativeHost,tx:Transaction){
   }
   const result=await tx.query<{id:string}>('select bao_jobs.enqueue_draft($1,$2,$3,$4)::text as id',params(owner.job))
   need(result.rows.length===1&&result.rows[0].id)
-  const data:Stored={...key,version:first?0:1,link:null,copy:null,binding:digest(bindingRecord(owner.binding)),units:null}
-  const tagged=await tx.query<{id:string}>(`
-    update bao_jobs.work set creative_archive=$1::jsonb
-     where owner_id=auth.uid() and kind='draft' and id=$2 and status='queued' and attempts=0
-       and sales_archive is null and creative_archive is null returning id::text`,[JSON.stringify(data),result.rows[0].id])
-  need(tagged.rows.length===1&&tagged.rows[0].id===result.rows[0].id)
+  const input={...key,binding:digest(bindingRecord(owner.binding))}
+  const data:Stored={...input,version:first?0:1,link:null,copy:null,units:null}
+  await commitCreative(tx,c,{id:result.rows[0].id,status:'queued',attempts:0,data:null},
+    {action:'register',input},data)
   const stored=await frame(tx,c,true)
   need(same(stored.row.data,data)&&stored.root.request_id===rootId)
   await owner.confirm()
@@ -373,7 +384,8 @@ async function produce(host:CreativeHost,engine:AgentExercise,model:ExerciseMode
     need(receiptInOrder(saved))
     const binding=digest(bindingRecord(target.binding))
     need(binding===row.data.binding)
-    await change(tx,row,{...row.data,copy:saved,units:used[0].units})
+    const input={copy:saved,units:used[0].units}
+    await commitCreative(tx,c,row,{action:'produce',input},{...row.data,...input})
     const done=await tx.query<{status:string}>("select bao_jobs.finish($1,$2,'done',$3) as status",
       [id,row.attempts,job.request_id])
     need(done.rows.length===1&&done.rows[0].status==='done')

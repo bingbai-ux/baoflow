@@ -14,9 +14,30 @@ export type CreativeRecoveryDuty=Readonly<{
   dealId:string; jobId:string; campaignId:string; campaignRevision:number; rootId:string
   writerId:string; directorId:string; reviewerId:string; requestId:string; revision:number; attempt:0|1
 }>
-export type ResolveCreativeRecovery=(tx:Transaction,action:'lookup'|'recover')=>Promise<CreativeRecoveryDuty|null>
+type Action='lookup'|'recover'
+type RecoveryPin=Readonly<{
+  duty:CreativeRecoveryDuty
+  current(tx:Transaction):Promise<CreativeRecoveryDuty|null>
+  beforeCommit(tx:Transaction,guard:()=>Promise<void>):void
+}>
+// A trusted server provider, not a decision supplied by an operator. Pin
+// the independent appointment AND its revocation order on this exact tx.
+// The transaction owner must await the guard once after the application
+// callback, immediately before COMMIT, rolling back on rejection. Retain
+// the pin until commit/rollback and retire its signal even on a temporary
+// change. No such authority or transaction boundary means no recovery.
+export interface CreativeRecoveryAuthority {
+  pin(tx:Transaction,request:Readonly<{writer:StaffScope;operator:StaffScope;dealId:string;action:Action}>):
+    Promise<RecoveryPin|null>
+}
+export type ResolveCreativeRecovery=(tx:Transaction,action:Action)=>Promise<RecoveryPin|null>
 type Ticket=Omit<CreativeRecoveryDuty,'revoked'>
 type Status={status:Job['status'];expired:boolean}
+type Result=Pick<Ticket,'requestId'|'revision'|'attempt'>&Pick<Status,'status'>
+export class CreativeRecoveryUnconfirmed extends Error {
+  readonly next='lookup'
+  constructor(){super('復旧結果を確定できません。同じ受付の状態だけを確認してください')}
+}
 function verify(ok:unknown):asserts ok {
   if(!ok)throw new CrmReadError('mismatch')
 }
@@ -24,14 +45,16 @@ function verify(ok:unknown):asserts ok {
 async function checkOperator(tx:Transaction,d:Ticket,lock:boolean){
   const {operator,writerId,reviewerId,directorId,campaignId,requestId,rootId}=d
   verify([d.dealId,operator.actorId,writerId,reviewerId,directorId,campaignId,requestId,rootId].every(canonicalId)&&
-    (operator.role==='sales'||operator.role==='admin')&&new Set([writerId,reviewerId,directorId]).size===3&&
+    (operator.role==='sales'||operator.role==='admin')&&operator.actorId!==writerId&&
+    new Set([writerId,reviewerId,directorId]).size===3&&
     typeof d.stopped==='boolean'&&typeof d.jobId==='string'&&/^[1-9]\d*$/.test(d.jobId)&&
     requestId!==campaignId&&rootId!==campaignId&&(d.attempt===0||d.attempt===1)&&
     [d.revision,d.campaignRevision].every(v=>Number.isSafeInteger(v)&&v>0))
-  const {rows}=await tx.query(`select 1 from public.profiles
-    where auth.uid()=$1 and id=$2 and role::text=$3
+  const {rows}=await tx.query(`select 1 from public.profiles w
+    join public.profiles p on p.id=$2 and p.role::text=$3 and p.id<>w.id
+    where auth.uid()=$1 and w.id=auth.uid() and w.role='sales'
       and current_setting('transaction_isolation')='read committed'
-    ${lock?'for share nowait':''}`,[writerId,operator.actorId,operator.role])
+    ${lock?'for share of w,p nowait':''}`,[writerId,operator.actorId,operator.role])
   verify(rows.length===1)
 }
 
@@ -55,44 +78,90 @@ async function receipt(tx:Transaction,d:Ticket,lock:boolean){
   return rows[0]
 }
 
+async function refer(tx:Transaction,d:Ticket,pending:boolean){
+  // #11's existing recovery does not retire a never-claimed draft.
+  // Its draft_boundary and work_places triggers release the same slots.
+  const result=pending
+    ?await tx.query<{id:string;status:string}>(`
+      update bao_jobs.work set status='review',updated_at=clock_timestamp()
+        where id=$1 and owner_id=auth.uid() and kind='draft' and status='queued' and attempts=0
+          and creative_archive is not null and sales_archive is null returning id::text,status`,[d.jobId])
+    :await tx.query<{id:string;status:string}>(
+      'select id::text,status from bao_jobs.recover_draft($1,$2,$3,$4::bigint)',
+      [d.writerId,d.requestId,d.campaignId,d.revision])
+  verify(result.rows.length===1&&result.rows[0].id===d.jobId&&result.rows[0].status==='review')
+  verify((await receipt(tx,d,false)).status==='review')
+}
+
 export function connectCreativeRecovery(db:Database,resolve:ResolveCreativeRecovery){
-  async function act(action:'lookup'|'recover'){
+  // This request-scoped restriction cannot establish a fresh session's
+  // authority. The provider must always resolve the original appointment.
+  let uncertain:string|undefined
+  async function act(action:Action){
     verify(typeof window==='undefined'&&typeof resolve==='function')
     const write=action==='recover'
-    return db.transaction(async tx=>{
-      const duty=await resolve(tx,action)
-      verify(duty&&(!write||duty.canRefer===true))
-      const {revoked,...scope}=duty
-      const d=structuredClone(scope)
-      function live(){
-        requireActive(revoked)
-        verify(duty?.revoked===revoked&&stableRecord({...duty,revoked:undefined})===stableRecord(d))
-      }
-      live()
-      await checkOperator(tx,d,write)
-      const before=await receipt(tx,d,write)
-      live()
-      const pending=before.status==='queued'&&d.stopped
-      const expired=before.status==='running'&&before.expired
-      let {status}=before
-      if(write&&(pending||expired)){
-        // #11's existing recovery does not retire a never-claimed draft.
-        // Its draft_boundary and work_places triggers release the same slots.
-        const result=pending
-          ?await tx.query<{id:string;status:string}>(`
-            update bao_jobs.work set status='review',updated_at=clock_timestamp()
-              where id=$1 and owner_id=auth.uid() and kind='draft' and status='queued' and attempts=0
-                and creative_archive is not null and sales_archive is null returning id::text,status`,[d.jobId])
-          :await tx.query<{id:string;status:string}>(
-            'select id::text,status from bao_jobs.recover_draft($1,$2,$3,$4::bigint)',
-            [d.writerId,d.requestId,d.campaignId,d.revision])
-        verify(result.rows.length===1&&result.rows[0].id===d.jobId&&result.rows[0].status==='review')
-        status=(await receipt(tx,d,false)).status
-        verify(status==='review')
-      }
-      live()
-      return {requestId:d.requestId,revision:d.revision,attempt:d.attempt,status}
-    })
+    if(write&&uncertain)throw new CreativeRecoveryUnconfirmed()
+    let open=true,entered=false,issued=false
+    let finish:(()=>Result)|undefined
+    try{
+      await db.transaction(async tx=>{
+        verify(!entered)
+        entered=true
+        const grant=await resolve(tx,action)
+        verify(grant&&typeof grant.current==='function'&&typeof grant.beforeCommit==='function')
+        const {duty}=grant
+        const {revoked,...scope}=duty
+        const d=structuredClone(scope)
+        const key=stableRecord([d.operator,d.dealId,d.writerId,d.jobId,d.requestId,d.campaignId,
+          d.campaignRevision,d.rootId,d.reviewerId,d.directorId,d.revision,d.attempt])
+        verify((!write||d.canRefer===true)&&(!uncertain||key===uncertain))
+        const verifyDuty=(current:CreativeRecoveryDuty|null)=>{
+          requireActive(revoked)
+          verify(open&&grant.duty===duty&&current?.revoked===revoked&&
+            stableRecord({...current,revoked:undefined})===stableRecord(d))
+        }
+        const live=()=>verifyDuty(duty)
+        const recheck=async()=>{
+          live()
+          verifyDuty(await grant.current(tx))
+          live()
+        }
+        live()
+        await checkOperator(tx,d,write)
+        live()
+        let armed=false,executed=false
+        grant.beforeCommit(tx,async()=>{
+          verify(armed&&!executed)
+          executed=true
+          await recheck()
+          const before=await receipt(tx,d,write)
+          live()
+          const pending=before.status==='queued'&&d.stopped
+          let {status}=before
+          if(write&&(pending||before.status==='running'&&before.expired)){
+            verify(!uncertain)
+            uncertain=key
+            issued=true
+            await refer(tx,d,pending)
+            await recheck()
+            status='review'
+          }
+          live()
+          finish=()=>{
+            live()
+            return {requestId:d.requestId,revision:d.revision,attempt:d.attempt,status}
+          }
+        })
+        armed=true
+      })
+      verify(finish)
+      const result=finish()
+      if(issued)uncertain=undefined
+      return result
+    }catch(error){
+      if(issued)throw new CreativeRecoveryUnconfirmed()
+      throw error
+    }finally{open=false}
   }
   return {lookup:()=>act('lookup'),recover:()=>act('recover')}
 }

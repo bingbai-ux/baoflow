@@ -10,7 +10,7 @@ import type { CampaignRecords } from './campaign-records'
 import { salesClock } from './clock'
 import type { CreativeAssetReader } from './creative-assets'
 import { createCaseCreativeHandoff } from './creative-handoff'
-import type { CreativeRecoveryDuty } from './creative-recovery'
+import type { CreativeRecoveryAuthority } from './creative-recovery'
 import { connectCreativeCase, type CreativeHost } from './creative-storage'
 import { assignedProjectFrom, CrmReadError, readCrmFields } from './crm'
 import type { Transaction } from './crm-save'
@@ -33,10 +33,9 @@ export interface AssignedCreative extends Omit<CreativeHost,'resolve'|'resolveRe
   // Independently stored selection, product and editorial use. For writes
   // pin them through commit and revoke even on a temporary withdrawal.
   current(tx:Transaction,actor:StaffScope,dealId:string,lock:boolean):Promise<Source|null>
-  // May remain available after a transfer. Its authority is deliberately
-  // limited to one receipt's status, with referral as an explicit opt-in.
-  duty(tx:Transaction,actor:StaffScope,dealId:string,action:'lookup'|'recover'):
-    Promise<(Omit<CreativeRecoveryDuty,'operator'>&{dealId:string})|null>
+  // No inference from the campaign roles, stop, or a previous approval.
+  // A separate appointment can outlive a campaign, never its own revocation.
+  recovery?:CreativeRecoveryAuthority
 }
 const same=(a:unknown,b:unknown)=>stableRecord(a)===stableRecord(b)
 function check(test:unknown):asserts test{
@@ -91,10 +90,31 @@ export function connectAssignedCreative(service:AssignedCreative,dealId:string,i
   const host:CreativeHost={
     db:service.db,planning:service.planning,
     async resolveRecovery(tx,action){
-      const operator=await login(identify)
-      const duty=await service.duty(tx,operator,dealId,action)
-      check(duty&&duty.dealId===dealId)
-      return {...duty,operator}
+      const provider=service.recovery
+      check(provider&&typeof provider.pin==='function')
+      const identities=async()=>{
+        const writer=await login(service.writer)
+        const operator=await login(identify)
+        check(writer.role==='sales'&&writer.actorId!==operator.actorId)
+        return Object.freeze({writer,operator,dealId,action})
+      }
+      const request=await identities()
+      const pin=await provider.pin(tx,request)
+      check(pin&&typeof pin.beforeCommit==='function'&&typeof pin.current==='function'&&
+        pin.duty.dealId===dealId&&pin.duty.writerId===request.writer.actorId&&same(pin.duty.operator,request.operator))
+      const {duty}=pin
+      return {duty,
+        beforeCommit(owner,guard){
+          check(owner===tx)
+          pin.beforeCommit(tx,guard)
+        },
+        async current(owner){
+          check(owner===tx&&same(request,await identities()))
+          const current=await pin.current(tx)
+          check(current&&service.recovery===provider&&pin.duty===duty)
+          return current
+        },
+      }
     },
     async resolve(tx,lock){
       const actor=await login(identify)

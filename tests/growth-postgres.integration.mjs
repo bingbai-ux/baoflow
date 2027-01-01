@@ -851,7 +851,7 @@ async function installAssigned(left){
   const {readFileSync}=await import('node:fs')
   const {createHash}=await import('node:crypto')
   const pins={
-    'scripts/perf/jobs/draft.sql': 'e49fb087e32d2773d4b4e1c4fbfe67e4fd4654001b108a69c8885d804862525c',
+    'scripts/perf/jobs/draft.sql': 'c48cb3bba57834f94a4ea73d9604bba521c082ff38b729bddcec487dffac0a5c',
     'scripts/phase1/sales-scope.sql': '494df14fab24a31216ab6a1f894ba93ad0effe9c4e700caf6b1eda5044f90872'
   }
   await setupJobs(left)
@@ -861,6 +861,14 @@ async function installAssigned(left){
     assert.equal(createHash('sha256').update(sql).digest('hex'),expected)
     await left.exec(sql)
   }
+  // Verify effective permissions on the disposable database only. This
+  // test neither grants access nor assumes a raw table is a service API.
+  const guard=await left.query(`select count(*)::int as n,
+    bool_and(not (has_schema_privilege(r.oid,'bao_jobs','USAGE') and
+      (has_column_privilege(r.oid,'bao_jobs.work','creative_archive','UPDATE')
+       or has_function_privilege(r.oid,'bao_jobs.write_creative(bigint,text,integer,jsonb,uuid,text,jsonb)','EXECUTE')))) as private
+    from pg_catalog.pg_roles r where rolname in ('anon','authenticated','service_role')`)
+  assert.deepEqual(guard.rows,[{n:3,private:true}])
 }
 
 // Only the independent policy, expense and provider records are synthetic.
@@ -1248,6 +1256,22 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
     action:'相談に記録した次の対応を確認してください',dueOn:follow.dueOn})
   assert.deepEqual(await submit(reentry,take),denied)
   assert.equal((await reopened.request(dealId)).state,'handed')
+  if(assignedOnly){
+    step='case / reentry sees a handoff, never a transmission inferred from it'
+    let originals=0
+    const consult=connectAssignedSales({...source(),ownerId:assignment.ownerId,dealId,
+      async communication(key){
+        originals++
+        assert.equal(key.actorId,assignment.ownerId)
+        assert.equal(key.target.dealId,dealId)
+        assert.equal(key.receivedAt,follow.receivedAt)
+        return null
+      }})
+    const denied=await consult.communication(reentry.identify)
+    assert.equal(originals,1)
+    assert.deepEqual([denied.state,denied.history,denied.canSend,denied.canRetry,denied.canContact],
+      ['hold',null,false,false,false])
+  }
   step='case / same handoff, no injected permission to record a follow-up'
   assert.deepEqual(await reopened.inbox.salesResult(dealId),follow)
   assert.deepEqual(await submit(reentry,lookup,null),denied)
