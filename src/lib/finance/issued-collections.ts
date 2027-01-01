@@ -106,15 +106,15 @@ export function bindCollectionBank(records:CollectionBankRecords|null):Collectio
   }}
 }
 
-type CurrentRecords=CollectionBankRecords & Pick<CollectionOwners,'provider'|'funding'>
+export type CurrentCollectionRecords=CollectionBankRecords & Pick<CollectionOwners,'provider'|'funding'>
 const japan=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tokyo'})
 
-// Only the deal is selected by the caller. Keep the provider clock, bank,
-// journals and optional cash forecast on the same JST day through re-read.
-// This does not change or attest to the database session's CURRENT_DATE.
-export function bindCurrentCaseCollections(db:SupabaseClient,records:CurrentRecords|null){
-  const source:CaseCollectionSource={async read(key,day){
-    if(!records)return null
+// Shared by the case and settlement readers after the same assigned
+// administrator and invoice check. Never accept a second, combined bank
+// projection in place of either of the independent publications.
+export function currentCollectionSource(records:CurrentCollectionRecords|null):CaseCollectionSource{
+  return {async read(key,day){
+    if(typeof window!=='undefined'||!records||!isoDay(day)||'statements' in records.bank)return null
     const {provider,bank,accounting,closing,funding}=records
     if(Object.is(provider,bank)||Object.is(provider,accounting)||
       Object.is(provider.payments,bank.credits)||Object.is(provider.payments,accounting.journals))return null
@@ -126,6 +126,12 @@ export function bindCurrentCaseCollections(db:SupabaseClient,records:CurrentReco
     }
     return issued({provider,bank:bindCollectionBank(records),funding},current).read(key,day)
   }}
+}
+
+// Only the deal is selected by the caller. This does not change or attest
+// to the database session's CURRENT_DATE.
+export function bindCurrentCaseCollections(db:SupabaseClient,records:CurrentCollectionRecords|null){
+  const source=currentCollectionSource(records)
   return (dealId:string)=>readTodaysCaseCollections(db,dealId,source)
 }
 

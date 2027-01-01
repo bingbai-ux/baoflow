@@ -3,7 +3,8 @@ import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { SettlementCheck } from '../src/lib/finance/settlement-check'
-import { bindCollectionBank, bindCurrentCaseCollections, issuedCaseCollections, type CollectionBankRecords, type CollectionOwners } from '../src/lib/finance/issued-collections'
+import { bindCollectionBank, bindCurrentCaseCollections, currentCollectionSource, issuedCaseCollections,
+  type CollectionBankRecords, type CollectionOwners, type CurrentCollectionRecords } from '../src/lib/finance/issued-collections'
 import type { ProviderCollectionReader } from '../src/lib/finance/provider-collections'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { bindCaseCashReview, readCaseFinance, readCaseFunding, readCaseReceipts, readCurrentCaseFinance,
@@ -1012,7 +1013,7 @@ test('O09/C05 | 同一請求の入金仕訳と残高のみ管理者照会に接�
   }
   const owners={...receipts,funding:resolve(base,full)}
   const rows=financeCase()
-  const render=async(source:CollectionOwners)=>renderToStaticMarkup(await SettlementCheck({
+  const render=async(source:CollectionOwners|CurrentCollectionRecords)=>renderToStaticMarkup(await SettlementCheck({
     db:caseConnection(rows).db,dealId,owners:source}))
   for(const role of ['sales','client']){
     rows.profiles[0].role=role
@@ -1058,14 +1059,28 @@ test('O09/C05 | 同一請求の入金仕訳と残高のみ管理者照会に接�
   const db=caseConnection(rows).db
   const today=bindCurrentCaseCollections(db,records)
   assert.equal((await today(dealId)).payment,null)
+  const priorDay=await render(records)
+  assert.match(priorDay,/オンライン決済の受付は未確認/)
+  assert.doesNotMatch(priorDay,/受付額|仕訳の照合額/)
   providerTime++
+  const duplicate=await SettlementCheck({db,dealId,owners:records,source:currentCollectionSource(records)})
+  assert.doesNotMatch(renderToStaticMarkup(duplicate),/円/)
+  assert.doesNotMatch(await render({...records,bank:{...records.bank,...owners.bank}}),/円/)
   rows.profiles[0].role='sales'
   assert.equal((await today(dealId)).invoice,null)
+  assert.equal(await render(records),'')
   assert.equal(bankReads,0)
   rows.profiles[0].role='admin'
   const matched=await today(dealId)
   assert.deepEqual(matched,joined)
   assert.equal(bankReads,1)
+  assert.equal(await render(records),before)
+  const shared=renderToStaticMarkup(await SettlementCheck({db,dealId,
+    source:currentCollectionSource(records),supplierRecords:()=>null}))
+  assert.match(shared,/オンライン決済の受付額 1,394円/)
+  assert.match(shared,/銀行明細と仕訳の照合額 2,745円/)
+  assert.match(shared,/工場への支払い・仕訳　未確認/)
+  assert.doesNotMatch(shared,/bank-export|ledger-export|DEMO|journal|仕入原価/)
   const mixed=await bindCurrentCaseCollections(db,{...records,accounting:{journals:async()=>({
     ...await records.accounting.journals(),key:{...key,invoiceId:'other'},
   })}})(dealId)

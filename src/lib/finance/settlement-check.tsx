@@ -1,9 +1,8 @@
 import React from 'react'
 import type {SupabaseClient} from '@supabase/supabase-js'
-import {todayInJapan} from '../process/stages'
-import {readCaseCollections,type CaseCollectionSource} from './case-collections'
+import {readTodaysCaseCollections,type CaseCollectionSource} from './case-collections'
 import {bindProviderCollections,type ProviderCollectionReader} from './provider-collections'
-import {issuedCaseCollections,type CollectionOwners} from './issued-collections'
+import {currentCollectionSource,issuedCaseCollections,type CollectionOwners,type CurrentCollectionRecords} from './issued-collections'
 import {readSupplierAccounting} from './case-accounting'
 
 type Suppliers=Parameters<typeof readSupplierAccounting>[3]
@@ -22,7 +21,7 @@ function supplierStatus({orders}:Awaited<ReturnType<typeof readSupplierAccountin
 // not turn a customer's payment report into a matching bank credit.
 export async function SettlementCheck({db,dealId,source=null,provider=null,owners,supplierRecords=null}:{
   db:SupabaseClient;dealId:string;source?:CaseCollectionSource|null;provider?:ProviderCollectionReader|null
-  owners?:CollectionOwners|null
+  owners?:CollectionOwners|CurrentCollectionRecords|null
   supplierRecords?:Suppliers
 }){
   if(typeof window!=='undefined')return null
@@ -30,9 +29,11 @@ export async function SettlementCheck({db,dealId,source=null,provider=null,owner
   if(error||!data.user)return null
   const profile=await db.from('profiles').select('role').eq('id',data.user.id).single()
   if(profile.error||profile.data?.role!=='admin')return null
-  const asOf=todayInJapan()
-  const ambiguous=owners!==undefined?!!(provider||source):!!(provider&&source)
-  const records=owners!==undefined?issuedCaseCollections(owners):provider?bindProviderCollections(provider):source
+  const mixed=owners?.bank&&'statements' in owners.bank&&
+    ('credits' in owners.bank||'accounting' in owners||'closing' in owners)
+  const ambiguous=owners!==undefined?!!(provider||source||mixed):!!(provider&&source)
+  const records=owners&&'accounting' in owners?currentCollectionSource(owners):
+    owners!==undefined?issuedCaseCollections(owners):provider?bindProviderCollections(provider):source
   const actorId=data.user.id
   const supplier:{authorized:boolean;guard?:AbortSignal;status:string}={authorized:false,status:'未確認'}
   // Read both sides inside the same invoice check. Only a summary of
@@ -47,8 +48,8 @@ export async function SettlementCheck({db,dealId,source=null,provider=null,owner
     supplier.status=supplierStatus(result)
     return received??null
   }}:records
-  const {invoice,payment,next}=await readCaseCollections(db,dealId,asOf,ambiguous?null:joined)
-  if(!invoice||asOf!==todayInJapan()||ambiguous||(supplierRecords&&!supplier.authorized))
+  const {invoice,payment,next}=await readTodaysCaseCollections(db,dealId,ambiguous?null:joined)
+  if(!invoice||ambiguous||(supplierRecords&&!supplier.authorized))
     return <p className="hub-note">経理確認には、担当と合意版・入出金記録の照合が必要です。</p>
   const yen=(amount:number)=>amount.toLocaleString('ja-JP')+'円'
   const receipt=payment?.checkoutReceipt
