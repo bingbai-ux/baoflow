@@ -7,7 +7,15 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
 +import { exerciseIssuedCosts } from '../hq-cost-review.mjs'
  import { prepareCreativeQuota } from './growth-quota-pg'
  import { accepted, director, mockPlanner, pilot, reviewer } from './growth'
-@@ -362,5 +363,7 @@
+@@ -242,5 +243,6 @@
+     // admits its own next sales request. Do not edit an old scope in place.
+     return {requestId,async resume(next:DraftAssignment,operator:Identify,admin:Identify,manager:Identify,
+-      docsDb:ExerciseDB,exercise?:'held'|((id:string,desk:()=>ReturnType<typeof connectCreativeService>['desk'])=>Promise<'held'|'adopted'>)){
++      docsDb:ExerciseDB,exercise?:'held'|((id:string,desk:()=>ReturnType<typeof connectCreativeService>['desk'])=>Promise<'held'|'adopted'>),
++      showCase?:Parameters<typeof verifyAdoptedOutcome>[5]['showCase']){
+       assert.ok(docsDb&&docsDb!==db)
+       const current=await assignedCrmTarget(db,sales.actorId,dealId)
+@@ -362,5 +364,7 @@
          },
        }
 -      const inspect=()=>connection(admin,reviewer,updated,assets).desk.materials(dealId)
@@ -16,7 +24,7 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
 +      const inspect=(reader=assets)=>connection(admin,reviewer,updated,reader).desk.materials(dealId)
        const restrictions={canPrint:false,canReuse:false,canSpend:false,canOrder:false,canPublish:false,canContact:false}
        const denied={...restrictions,state:'hold'}
-@@ -368,7 +371,9 @@
+@@ -368,7 +372,9 @@
        assert.deepEqual(await connection(operator,sales,updated,assets).desk.materials(dealId),denied)
        assert.equal(fileReads,0)
 -      assert.deepEqual(await inspect(),{...restrictions,state:'available',use:'internal-review',
@@ -27,31 +35,31 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
 +      assert.equal(fileReads,1)
        replaced=true // Same metadata, different bytes in private storage.
        assert.deepEqual(await inspect(),denied)
-@@ -377,5 +382,5 @@
+@@ -377,5 +383,5 @@
        assert.deepEqual(await inspect(),denied)
        assert.equal(fileReads,2)
 -      assert.deepEqual(requestedBy,[sales.actorId,reviewer.actorId,reviewer.actorId,reviewer.actorId])
 +      assert.deepEqual(requestedBy,[sales.actorId,...Array(6).fill(reviewer.actorId)])
        // Remember only the file edition already checked in this case. Never
        // reuse the reviewer's grant or choose a different file by recency.
-@@ -569,5 +574,5 @@
+@@ -569,5 +575,5 @@
        }
        const proposal={...execution,placement:captured}
 -      const production={drafts:[initialExpense,revisedExpense] as const,
-+      const production={issued:exerciseIssuedCosts,drafts:[initialExpense,revisedExpense] as const,
++      const production={showCase,issued:exerciseIssuedCosts,drafts:[initialExpense,revisedExpense] as const,
          invalidated:AbortSignal.any([usageGrant.signal,endReview.signal,endUse.signal,registered.invalidated,
            photoDuty.invalidated,adPlacement.invalidated])}
-@@ -590,19 +595,19 @@
+@@ -590,19 +596,19 @@
            assert.ok(unverified.state==='hold'&&!('observation' in unverified)&&!unverified.canSpend)
            await deniedReads()
 -          assert.deepEqual(checks,{placement:4,use:4,grants:3,files:3})
-+          assert.deepEqual(checks,{placement:6,use:6,grants:5,files:5})
++          assert.deepEqual(checks,{placement:8,use:8,grants:7,files:7})
            expectReads(1)
            // Active approval for the registered photo cannot replace the
            // absent signature, production allocation or accounting costs.
            assert.deepEqual(await reopen().reconcile(dealId),unconfirmedCosts)
 -          assert.deepEqual(checks,{placement:5,use:5,grants:4,files:4})
-+          assert.deepEqual(checks,{placement:7,use:7,grants:6,files:6})
++          assert.deepEqual(checks,{placement:9,use:9,grants:8,files:8})
            expectReads(2)
            endReview.abort()
            assert.deepEqual(await readPlacement(manager,director),held)
@@ -59,9 +67,9 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
            assert.deepEqual(await readPlacement(manager,director),held)
            await deniedReads()
 -          assert.deepEqual(checks,{placement:7,use:7,grants:5,files:4})
-+          assert.deepEqual(checks,{placement:9,use:9,grants:7,files:6})
++          assert.deepEqual(checks,{placement:11,use:11,grants:9,files:8})
            assert.deepEqual(await reopen().reconcile(dealId),unconfirmedCosts)
 -          assert.deepEqual(checks,{placement:8,use:8,grants:5,files:4})
-+          assert.deepEqual(checks,{placement:10,use:10,grants:7,files:6})
++          assert.deepEqual(checks,{placement:12,use:12,grants:9,files:8})
            expectReads(2)
          }finally{records=previous}

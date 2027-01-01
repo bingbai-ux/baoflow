@@ -4,7 +4,7 @@ diff --git a/tests/growth-postgres.integration.mjs b/tests/growth-postgres.integ
 @@ -20,4 +20,8 @@
  if((process.argv.length!==2&&!workflowOnly&&!evidenceOnly) || process.env.BAO_TEST_STACK!=='isolated')
    throw Error('Use only the dedicated BAO test VM without arguments')
-+import { exerciseCreativeScreen } from './hq-creative-screen.mjs'
++import { exerciseCreativeScreen, exerciseCampaignScreen } from './hq-creative-screen.mjs'
 +const outcome=process.env.BAO_HQ_RECHECK
 +if(creativeHold||!creativeRevision||!['held','adopted'].includes(outcome))throw Error('Expected an isolated recheck')
 +let localReview
@@ -16,15 +16,16 @@ diff --git a/tests/growth-postgres.integration.mjs b/tests/growth-postgres.integ
 +    localReview={project,status,testEnv,outcome}
      assert.match(project,/^bao-check-[a-f0-9]{12}$/)
      if(withLogin)await run(project,await fixtureStaff(status,sales),
-@@ -1540,5 +1545,6 @@
+@@ -1540,5 +1545,7 @@
        await documents.sql(`set request.jwt.claim.sub='${sales.actorId}'`)
        const docsDb=exerciseConnection(documents.sql)
 -      revisedId=await returned.resume(proposed,fresh.identify,admin.identify,manager.identify,docsDb,creativeHold?'held':undefined)
 +      revisedId=await returned.resume(proposed,fresh.identify,admin.identify,manager.identify,docsDb,
-+        (deal,review)=>exerciseCreativeScreen(localReview,deal,review,admin.identify,manager.identify,fresh.identify))
++        (deal,review)=>exerciseCreativeScreen(localReview,deal,review,admin.identify,manager.identify,fresh.identify),
++        (read,withdraw)=>exerciseCampaignScreen(localReview,dealId,admin.identify,manager.identify,fresh.identify,read,withdraw))
        assert.ok(revisedId&&revisedId!==creativeId)
      }finally{
-@@ -2071,6 +2077,6 @@
+@@ -2071,6 +2078,6 @@
  await isolated((project,seller,admin,manager)=>crmWithdrawal(project,'workflow',seller,admin,manager),'both')
  console.log(recoveryOnly?'PASS assigned recovery / two backends, one consultation and one expired attempt. Stop and transfer closed old grants. Explicit referral pending after new login. No generation or reservation.':
    creativeHold?'PASS creative hold / original and revision, two expense records. One hold after lost acknowledgement. No adoption, publication or contact.':

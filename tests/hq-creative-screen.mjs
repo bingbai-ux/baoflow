@@ -5,11 +5,12 @@ import assert from 'node:assert/strict'
 import {once} from 'node:events'
 import {createServer} from 'node:net'
 import {execFileSync,spawn,spawnSync} from 'node:child_process'
-import {chmodSync,existsSync,realpathSync} from 'node:fs'
+import {chmodSync,existsSync,readFileSync,realpathSync} from 'node:fs'
 import {resolve} from 'node:path'
 import {setTimeout as pause} from 'node:timers/promises'
 import {createInterface} from 'node:readline'
 import {chromium} from '@playwright/test'
+import {checkCampaignScreen} from './hq-campaign-screen.mjs'
 import {issuerPath} from './hq-portal-issuer.mjs'
 import {localRole,watchRendering} from './local/local-session.ts'
 
@@ -38,16 +39,28 @@ async function ready(child){
   stop('Preview unavailable')
 }
 
-export async function exerciseCreativeScreen({project,status,testEnv,outcome},dealId,desk,reviewer,manager,sales){
+const tested=new WeakMap()
+
+export function exerciseCreativeScreen(config,dealId,desk,reviewer,manager,sales){
+  return screenCase(config,dealId,reviewer,manager,sales,desk,null)
+}
+
+export function exerciseCampaignScreen(config,dealId,reviewer,manager,sales,read,withdraw){
+  return screenCase(config,dealId,reviewer,manager,sales,null,{read,withdraw})
+}
+
+async function screenCase(config,dealId,reviewer,manager,sales,desk,campaign){
+  const {project,status,testEnv,outcome}=config
   const adopt=outcome==='adopted'
   assert.ok((adopt||outcome==='held')&&testEnv.DOCKER_CONTEXT==='colima-bao-phase1'&&
     testEnv.BAO_TEST_STACK==='isolated'&&status.API_URL===gate&&status.ANON_KEY&&
     /^bao-check-[0-9a-f]{12}$/.test(project)&&/^[a-f0-9-]{36}$/.test(dealId))
-  assert.ok(!['.env','.env.local','.env.production','.env.production.local','.next'].some(p=>existsSync(p)))
+  assert.ok(!['.env','.env.local','.env.production','.env.production.local'].some(p=>existsSync(p)))
+  assert.ok(campaign?tested.has(config)&&adopt:!existsSync('.next'))
   const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim()
   assert.ok(root===git('rev-parse','--show-toplevel')&&git('log','-1','--format=%s')==='Ephemeral offline BAO review only'&&
-    !git('diff','--name-only','HEAD')&&git('hash-object','src/app/(main)/deals/[id]/page.tsx')==='8788aff789fd7300415cb7e946ffa8b405d452d6'&&
-    git('hash-object','tests/growth-postgres.integration.mjs')==='ecc2c921d033f275a28bb9b65f9336095a7e9212')
+    !git('diff','--name-only','HEAD')&&git('hash-object','src/app/(main)/deals/[id]/page.tsx')==='c4dcec0c99c4da24ae0b6052284e46cc03dc4df6'&&
+    git('hash-object','tests/growth-postgres.integration.mjs')==='ea54960f49b19ff58b578d38edfa5c00e29bf3c0')
   const runtime={
     BAO_TEST_PROJECT:project,BAO_TEST_REVIEW:'fixture',BAO_TEST_BUILT:'1',LOCAL_SUPABASE_URL:gate,
     NEXT_PUBLIC_APP_URL:base,NEXT_PUBLIC_SUPABASE_URL:gate,RESEND_API_KEY:'local-capture-only-no-provider-key',
@@ -61,13 +74,22 @@ export async function exerciseCreativeScreen({project,status,testEnv,outcome},de
   const users=new Map([['independent',await sign(reviewer)],['director',await sign(manager)],['writer',await sign(sales)]])
   const principal=users.get('independent').user.id
   assert.equal(new Set([...users.values()].map(x=>x.user.id)).size,3)
-  const build=spawnSync(process.execPath,[next,'build'],{env,timeout:240000,encoding:'utf8',maxBuffer:8*1024*1024})
-  if(build.status!==0){
-    const issue=[build.stdout,build.stderr].join('\n').match(/(?:Type error|Module not found|SyntaxError|Error compiling|[A-Za-z0-9_-]+\.tsx?:\d+:\d+)/)
-    console.error('Recheck build stopped',issue?.[0]??'see isolated type check')
-    stop('Isolated build')
+  const actors=[...users.values()].map(u=>u.user.id)
+  const buildId=()=>readFileSync('.next/BUILD_ID','utf8').trim()
+  if(campaign){
+    // Reopen only the verified build from the preceding review. No session
+    // or cached monetary result is carried over to the accounting lookup.
+    assert.deepEqual(tested.get(config),{project,dealId,build:buildId(),actors})
+    tested.delete(config)
+  }else{
+    const build=spawnSync(process.execPath,[next,'build'],{env,timeout:240000,encoding:'utf8',maxBuffer:8*1024*1024})
+    if(build.status!==0){
+      const issue=[build.stdout,build.stderr].join('\n').match(/(?:Type error|Module not found|SyntaxError|Error compiling|[A-Za-z0-9_-]+\.tsx?:\d+:\d+)/)
+      console.error('Recheck build stopped',issue?.[0]??'see isolated type check')
+      stop('Isolated build')
+    }
+    assert.ok(existsSync('.next/BUILD_ID'))
   }
-  assert.ok(existsSync('.next/BUILD_ID'))
   let writes=0,reads=0,interrupted=0,bad=0,denied=0
   const server=createServer(async socket=>{
     socket.setTimeout(25000,()=>socket.destroy())
@@ -77,6 +99,14 @@ export async function exerciseCreativeScreen({project,status,testEnv,outcome},de
       const line=await input[Symbol.asyncIterator]().next()
       assert.ok(!line.done&&line.value.length<=8192)
       const req=JSON.parse(line.value)
+      if(campaign){
+        assert.ok(req.command==='campaign'&&req.dealId===dealId&&actors.includes(req.actor))
+        const value=await campaign.read(req.actor)
+        if(req.actor===users.get('director').user.id)reads++
+        else assert.equal(value.state,'hidden')
+        socket.end(JSON.stringify({ok:true,value})+'\n')
+        return
+      }
       const login=await reviewer()
       let value={state:'blocked'}
       if(req.dealId!==dealId||req.actor!==principal||login?.actor!==principal){
@@ -95,7 +125,11 @@ export async function exerciseCreativeScreen({project,status,testEnv,outcome},de
         }
       }
       socket.end(JSON.stringify({ok:true,value})+'\n')
-    }catch{
+    }catch(error){
+      if(campaign){
+        const origin=error?.stack?.match(/(?:growth-outcome-pg\.ts|hq-creative-screen\.mjs):\d+:\d+/)?.[0]
+        console.error('Campaign read stopped',origin??'private lookup')
+      }
       bad++
       socket.destroy()
     }finally{input.close()}
@@ -119,6 +153,14 @@ export async function exerciseCreativeScreen({project,status,testEnv,outcome},de
     page.setDefaultTimeout(22500)
     const clean=watchRendering(page)
     const role=localRole(page,users)
+    if(campaign){
+      stage='campaign'
+      await checkCampaignScreen({page,role,base,dealId,withdraw:campaign.withdraw})
+      assert.deepEqual([reads,writes,bad,outside.length],[3,0,0,0])
+      clean()
+      console.log('PASS HQ campaign screen / authorized case and breakdown, private costs withheld, withdrawal held.')
+      return
+    }
     const section=page.locator('.creative-recheck')
     const target=base+'/deals/'+dealId+'?check=creative'
     const see=name=>section.getByRole('heading',{name,exact:true}).waitFor()
@@ -218,6 +260,7 @@ export async function exerciseCreativeScreen({project,status,testEnv,outcome},de
     assert.deepEqual([writes,interrupted,bad,outside.length],[1,Number(adopt),0,0])
     clean()
     console.log('PASS HQ creative screen / three logins, returned copy, retained review, private outcome '+outcome+', no distribution.')
+    if(adopt)tested.set(config,{project,dealId,build:buildId(),actors})
     return outcome
   }catch(error){
     const line=error?.stack?.match(/hq-creative-screen\.mjs:(\d+):\d+/)?.[1]??'?'

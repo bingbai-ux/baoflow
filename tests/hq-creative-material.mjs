@@ -48,8 +48,7 @@ export async function prepareCupMaterials(product,active,originals,assets){
   let denied=0
   /** @param {Source} provider @returns {Reader} */
   function scoped(provider){
-    return {...assets,async permissions(actor,deal,id){
-      const grant=await assets.permissions(actor,deal,id)
+    return {...assets,async reviewUse(actor,deal,id,grant){
       assert.ok(grant&&grant.actorId===reviewerId&&!grant.invalidated.aborted)
       const checked=await readCupReviewPermissions(actor,deal,id,grant,provider)
       if(checked)accepted.push(checked.invalidated)
