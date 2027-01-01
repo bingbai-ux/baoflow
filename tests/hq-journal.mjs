@@ -267,23 +267,20 @@ async function verifyCurrentFinance(staff,client,scope,purchases){
  * @param {ReturnType<ReceiptCheck['binding']>} scope
  * @param {Map<string,ReturnType<typeof syntheticRecords>>} owners
  * @param {CostRecords['supplier']} supplier
+ * @param {ReturnType<ReceiptCheck['purchaseLines']>} purchases
  */
-async function verifyAssignedCosts(staff,client,scope,owners,supplier){
+async function verifyAssignedCosts(staff,client,scope,owners,supplier,purchases){
   const {ref,actorId,companyId,asOf}=scope
-  const agreement=await read(staff.from('order_agreements')
-    .select('id,seq,revision:snapshot->>revision,lines:snapshot->lines')
-    .eq('deal_id',ref.dealId).eq('status','agreed').single())
-  /** @type {{id:string,source_quote_id:string}[]} */
-  const purchases=await read(staff.from('factory_purchase_orders').select('id,source_quote_id')
-    .eq('deal_id',ref.dealId).eq('status','ordered'))
-  check(purchases.length===2&&owners.size===2,'issued pair')
+  // #19 has already re-read the active agreement, invoice, adopted
+  // quotations and assigned orders through finish(). Keep that exact order.
+  check(purchases.length===2&&new Set(purchases.map(p=>p.orderId)).size===2&&owners.size===2,'issued pair')
   const [a,b]=[...owners.values()].map(({link})=>{
-    const purchase=purchases.find(p=>p.id===link.orderId)
-    if(!purchase||!id(purchase.source_quote_id))throw Error('HQ journal: missing adopted quote')
-    return {...link,quoteId:purchase.source_quote_id}
+    const purchase=purchases.find(p=>p.orderId===link.orderId)
+    if(!purchase||!id(purchase.line.quote_id))throw Error('HQ journal: missing adopted quote')
+    return {...link,quoteId:purchase.line.quote_id}
   })
-  check(agreement.id===ref.agreementId&&agreement.seq===ref.seq&&agreement.revision===scope.invoiceKey.agreementRevision&&
-    agreement.lines.length===2&&a.quoteId!==b.quoteId,'two agreed quote lines for the cost comparison')
+  check(a.quoteId!==b.quoteId,'two agreed quote lines for the cost comparison')
+  const agreement={revision:scope.invoiceKey.agreementRevision,lines:purchases.map(p=>p.line)}
   const period={from:asOf,through:asOf}
   /** @type {Parameters<CostRecords['costs']>} */
   const args=[{role:'admin',actorId},ref.dealId,period]
@@ -493,7 +490,7 @@ async function exercise({staff,client,supplier,company,dealId,agreementId,journa
   authorityOnly(withdrawn,{atDecision:'matched',asOf:'withdrawn'})
   check(!/appointment-|synthetic-decision-|synthetic-first|synthetic-second/.test(JSON.stringify(withdrawn)),
     'no signer or appointment identifiers in the returned accounting view')
-  await verifyAssignedCosts(staff,client,scope,owners,owner)
+  await verifyAssignedCosts(staff,client,scope,owners,owner,start.purchaseLines())
 
   // These are the same signed order lines before shipment. A supplier
   // acknowledgment is not a customer inspection, a stock count or POS usage.
