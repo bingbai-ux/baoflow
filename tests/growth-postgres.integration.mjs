@@ -215,7 +215,19 @@ async function isolated(run,withLogin=false){
       withLogin==='both'?await fixtureStaff(status,reviewer):null,
       withLogin==='both'&&assignedOnly&&!recoveryOnly?await fixtureStaff(status,director):null)
     else await run(project)
-  }catch{
+  }catch(error){
+    // Retain only test locations and small assertion counters. No values
+    // from authentication, SQL, the submitted text or the browser.
+    const frames=String(error?.stack).split('\n').slice(1)
+      .map(line=>line.match(/\/(growth-[\w-]+\.(?:ts|mjs)):(\d+):\d+\)?$/))
+      .filter(Boolean).slice(0,5).map(row=>row[1]+'#'+row[2])
+    if(frames.length)console.error('Exercise locations',frames.join(' '))
+    if(error instanceof assert.AssertionError){
+      const counts=value=>Array.isArray(value)&&value.length>0&&value.length<12&&
+        value.every(n=>Number.isSafeInteger(n)&&n>=0&&n<30)
+      if(counts(error.expected)&&counts(error.actual))console.error('Exercise count check',
+        error.actual.join(','),'expected',error.expected.join(','))
+    }
     throw Error('Growth PostgreSQL check stopped at '+step+'. Raw database output withheld.')
   }finally{
     sandbox.close()
