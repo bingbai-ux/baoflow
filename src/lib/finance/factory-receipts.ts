@@ -22,7 +22,7 @@ const evidence = '工場発注、条件、送金報告と受取記録を確認�
 
 // Server only. Use the same signed-in #9 client for every read, with RLS in place.
 // The unique live agreement is selected by deal, never by a caller's invoice ID alone.
-async function assignedAgreement(db:SupabaseClient,dealId:string,selected:OrderRef|null){
+export async function assignedAgreement(db:SupabaseClient,dealId:string,selected:OrderRef|null){
   check(id(dealId) && (selected===null || (selected.dealId===dealId && id(selected.clientId) &&
     id(selected.agreementId) && amount(selected.seq,1))),approval)
   const auth=await db.auth.getUser()
@@ -209,13 +209,14 @@ async function readEvidence(db:SupabaseClient,ref:OrderRef,scope:Scope,funding:b
   return {invoice,orders:orders.rows,quotes:quotes.rows,terms,agreements,reports,receipts}
 }
 
+type InvoiceQuote=Omit<Quote,'factory_id'|'factory_unit_price_usd'>
 type Offer={id:string;deal_id:string;status:string;round:number;choices:string[];revision:string;offeredRound:number;
   rate:number;items:Pick<OfferItem,'product_id'|'options'>[]}
 type Variant={id:string;product_id:string;spec_revision:string;quantity_unit:string}
 
 // #9 fixes the adopted quote rows in the agreement but does not store the
 // originating offer ID there. Never guess between two approved rounds.
-async function fundingOffer(db:SupabaseClient,ref:OrderRef,scope:Scope,quotes:Quote[]){
+async function fundingOffer(db:SupabaseClient,ref:OrderRef,scope:Scope,quotes:InvoiceQuote[]){
   const {data:o,error}=await db.from('price_offers').select(
     'id,deal_id,status,round,choices,revision:snapshot->>revision,offeredRound:snapshot->round,'+
     'rate:snapshot->tax_rate,items:snapshot->items'
@@ -253,6 +254,26 @@ async function fundingOffer(db:SupabaseClient,ref:OrderRef,scope:Scope,quotes:Qu
   }
   check(!selected.size,approval)
   return {offerId:o.id,round:o.round,snapshot:stableSnapshot(o)}
+}
+
+// A customer advance can arrive before a purchase order exists. Check the
+// same approved offer, without reading any supplier or bank information.
+export async function invoiceOffer(db:SupabaseClient,ref:OrderRef,scope:Scope,lines:{quoteId:string;variantId:string}[]){
+  const result=await readPages<InvoiceQuote>((from,to)=>
+    db.from('deal_quotes').select('id,deal_id,status,variant_id,price_revision,spec_revision,quantity,quantity_unit,'+
+      'selling_price_jpy::text,total_billing_jpy::text,total_billing_tax_jpy::text',{count:'exact'})
+      .eq('deal_id',ref.dealId).eq('status','approved').order('id').range(from,to).returns<InvoiceQuote[]>())
+  check(!result.error && result.rows.length===lines.length,approval)
+  const signed=new Map(scope.lines.map(l=>[l.quote_id,l]))
+  const variants=new Map(lines.map(l=>[l.quoteId,l.variantId]))
+  for(const q of result.rows){
+    const line=signed.get(q.id)
+    check(line && q.deal_id===ref.dealId && q.status==='approved' && id(q.spec_revision) &&
+      variants.get(q.id)===q.variant_id && line.price_revision===q.price_revision &&
+      q.quantity===line.quantity && q.quantity_unit===line.quantity_unit &&
+      sameDecimal(q.selling_price_jpy,line.unit_jpy) && sameDecimal(q.total_billing_jpy,line.net_jpy),approval)
+  }
+  return fundingOffer(db,ref,scope,result.rows)
 }
 
 function usd(value:string){

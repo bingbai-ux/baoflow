@@ -1,0 +1,149 @@
+import type { SupabaseClient } from '@supabase/supabase-js'
+import { requireAgreement } from '../contracts/operations'
+import { matchedVersions } from './accounting'
+import type { CashPosting } from './cash-position'
+import { amount, check, id, isoDay, stableSnapshot } from './check'
+import { cashReceipts, CollectionObservations, type CashCollections, type CollectionRevision } from './collections'
+import { collectionInvoice } from './customer-receipts'
+
+type Invoice=Awaited<ReturnType<typeof collectionInvoice>>
+type Selection=Invoice['key']
+// Private receive-only port. The independent index owns the exact current
+// request set and revision, the observations survive operator changes. No
+// destination, checkout URL, webhook payload or client-supplied payment.
+export type CollectionEvidence=Readonly<{
+  key:Selection;revision:number;requestIds:readonly string[];collections:CashCollections
+  observations:CollectionObservations;invalidated:AbortSignal
+  account:{fundingId:string;officeId:string;credits:readonly CashPosting[]}|null
+}>
+export interface CaseCollectionSource{
+  read(key:Readonly<Selection>,asOf:string):Promise<CollectionEvidence|null>
+}
+
+const issue='同じ請求版の決済通知・決済元の最新状態・銀行明細を照合してください'
+const restrictions={canPost:false,canPay:false,canConfirm:false,canRelease:false} as const
+const same=(a:unknown,b:unknown)=>stableSnapshot(a)===stableSnapshot(b)
+const clock=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tokyo'})
+
+// Normalize exact duplicates and transport ordering only. An event ID with
+// changed content must never be collapsed into a successful payment.
+function normalize(row:CollectionRevision,stats?:{duplicates:number;late:number}):CollectionRevision{
+  const {checkout,bank}=row.sources
+  return {revision:row.revision,requests:structuredClone(row.requests),sources:{bank,checkout:{
+    lookup:r=>checkout.lookup(r),
+    notifications(r){
+      const seen=new Map<string,string>()
+      let highest=0
+      return checkout.notifications(r).filter(n=>{
+        const stamp=stableSnapshot(n)
+        if(seen.has(n.eventId)){
+          check(seen.get(n.eventId)===stamp,issue)
+          if(stats)stats.duplicates++
+          return false
+        }
+        if(stats&&highest>n.fact.version)stats.late++
+        highest=Math.max(highest,n.fact.version)
+        seen.set(n.eventId,stamp)
+        return true
+      }).sort((a,b)=>a.eventId<b.eventId?-1:a.eventId>b.eventId?1:0)
+    },
+  }}}
+}
+
+type Statements=ReturnType<typeof cashReceipts>['statements']
+// Only independent, already booked bank credits count. A provider's payout
+// estimate or a customer's report alone supplies neither date nor posting.
+function ledger(invoice:Invoice,rows:Statements,account:CollectionEvidence['account'],day:string){
+  if(!account||!rows.length||rows.length!==account.credits.length)return null
+  const {order,key}=invoice
+  const used=new Set<string>()
+  let netJpy=0
+  for(const {statementId,reportId,fact:f} of rows){
+    const p=account.credits.find(x=>x.statementId===statementId)
+    if(!p||p.state!=='confirmed'||!p.book||!p.day||!isoDay(p.day)||p.day>day||
+      p.day<clock.format(f.capturedMs)||p.companyId!==key.companyId||!id(account.fundingId)||
+      p.fundingId!==account.fundingId||p.requestId!==f.requestId||p.providerId!==f.providerId||
+      p.version!==f.version||p.currency!=='JPY'||p.changeJpy!==f.bankNetJpy||p.changeJpy===null)return null
+    requireAgreement(order,p,'record')
+    const {source:s,mapping,entries,prior}=p.book
+    if(s.companyId!==key.companyId||s.dealId!==order.dealId||s.kind!=='customer-receipt'||
+      s.sourceId!==f.requestId||s.partyId!==order.clientId||s.originalId!==reportId||
+      s.bankReference!==statementId||s.amount.currency!=='JPY'||s.amount.minor!==f.paidJpy||
+      s.feeJpy!==f.merchantFeeJpy||mapping.officeId!==account.officeId)return null
+    const versions=matchedVersions({role:'admin',actorId:key.actorId},s,mapping,entries,prior,day)
+    if(!versions||entries?.some(entry=>entry.bankReference!==statementId))return null
+    for(const v of versions){
+      if(used.has(v.externalId))return null
+      used.add(v.externalId)
+    }
+    netJpy+=p.changeJpy
+    check(amount(netJpy),issue)
+  }
+  return {netJpy,matchedEntries:rows.length}
+}
+
+function inspect(invoice:Invoice,e:CollectionEvidence,asOf:string){
+  const {key,order,data,observed}=invoice
+  const batch=e.collections
+  check(same(key,e.key)&&e.observations instanceof CollectionObservations&&
+    e.invalidated instanceof AbortSignal&&!e.invalidated.aborted&&batch.revision===e.revision&&
+    new Set(e.requestIds).size===e.requestIds.length&&
+    same([...e.requestIds].sort(),batch.requests.map(r=>r.requestId).sort()),issue)
+  const stats={duplicates:0,late:0}
+  const cash=cashReceipts({role:'admin',actorId:key.actorId},order,{
+    ...normalize(batch,stats),prior:batch.prior?.map(r=>normalize(r)),
+  },asOf,e.observations)
+  const {statements,holds}=cash
+  const upfront=Number(order.invoice.payment_conditions.upfront_jpy)
+  // Use the agreed instalment, never a replacement amount supplied by a
+  // notification. Only an earlier matched receipt can lower the next sum.
+  const scheduled=batch.requests.every(r=>{
+    const previous=statements.filter(({fact})=>fact.requestId!==r.requestId&&fact.capturedMs<r.openedMs)
+      .reduce((n,{fact})=>n+fact.paidJpy,0)
+    return amount(previous)&&r.expectedJpy===(previous<upfront?upfront:order.invoice.total_jpy)-previous
+  })
+  const confirmed=data.reports.filter(r=>r.status==='confirmed')
+  const reported=confirmed.length===statements.length&&statements.every(({reportId,fact})=>
+    confirmed.some(r=>r.id===reportId&&r.amount_jpy===fact.paidJpy))
+  const requests=new Map(batch.requests.map(r=>[r.requestId,r.expectedJpy]))
+  const short=statements.some(({fact})=>fact.paidJpy<requests.get(fact.requestId)!)
+  const matched=scheduled&&reported&&!short&&!holds.length&&!observed.recordedRefundJpy&&
+    !data.reports.some(r=>r.status==='pending')&&cash.remainingJpy===observed.invoiceDifferenceJpy
+  const bank=matched?ledger(invoice,statements,e.account,asOf):null
+  const checkout=batch.requests.filter(r=>r.method==='checkout').length
+  return {revision:e.revision,...stats,holds,short,scheduled,matched,bank,
+    checkout,noticesMatched:checkout?!holds.includes('unverified'):null,
+    matchedStatements:statements.length,confirmedReports:confirmed.length,reportsMatched:reported,
+    differenceJpy:holds.includes('unverified')||holds.includes('payout')?null:cash.remainingJpy}
+}
+
+// Session-bound #9 database. Never issue, retry, post or acknowledge here.
+export async function readCaseCollections(db:SupabaseClient,dealId:string,asOf:string,source:CaseCollectionSource|null){
+  const blocked={state:'held',invoice:null,payment:null,next:'担当管理者・発行請求・合意版を再確認してください',...restrictions} as const
+  try{
+    const current=await collectionInvoice(db,dealId,asOf)
+    const {order,observed}=current
+    const upfrontJpy=Number(order.invoice.payment_conditions.upfront_jpy)
+    const invoice={seq:order.seq,totalJpy:observed.invoiceJpy,upfrontJpy,
+      balanceJpy:observed.invoiceJpy-upfrontJpy,receivedJpy:observed.receivedJpy,
+      refundedJpy:observed.recordedRefundJpy,netJpy:observed.netReceivedJpy,
+      pendingReports:observed.reports.filter(r=>r.status==='pending').length,
+      upfrontShortJpy:Math.max(0,upfrontJpy-observed.netReceivedJpy),differenceJpy:observed.invoiceDifferenceJpy}
+    let evidence:CollectionEvidence|null=null,payment:ReturnType<typeof inspect>|null=null
+    try{
+      evidence=source&&await source.read({...current.key},asOf)
+      if(evidence)payment=inspect(current,evidence,asOf)
+    }catch{payment=null}
+    if(!same(current,await collectionInvoice(db,dealId,asOf)))return blocked
+    if(evidence?.invalidated?.aborted)payment=null
+    const next=invoice.pendingReports?'顧客の申告と着金記録を照合してください':
+      payment?.holds.includes('dispute')?'異議の対象と最新の決済記録を確認してください':
+      invoice.refundedJpy||payment?.holds.includes('reversed')?'返金と請求への反映を確認してください':
+      payment?.holds.includes('overpaid')?'依頼額を超えた入金を確認してください':
+      payment?.short?'不足した入金と同じ依頼の未収額を確認してください':
+      !payment?.matched?issue:!payment.bank?'同じ入金の銀行記録と会計の訂正履歴を確認してください':
+      invoice.upfrontShortJpy?'前受金の残額を確認してください':
+      invoice.differenceJpy?'残金の支払条件を確認してください':null
+    return {state:payment?.bank?'read':'held',invoice,payment,next,...restrictions} as const
+  }catch{return blocked}
+}

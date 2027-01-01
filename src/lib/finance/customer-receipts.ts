@@ -1,9 +1,9 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import type { OrderRef } from '../contracts/operations'
+import type { ApprovedOrder, OrderRef } from '../contracts/operations'
 import { readPages } from '../supabase/read-pages'
 import { amount, check, id, isoDay, stableSnapshot } from './check'
 import { formatUsdUnits, usdUnits } from '../factory-workflow/types'
-import { readReceiptScope, readInvoicePackets, beginReceiptCheck } from './factory-receipts'
+import { readReceiptScope, readInvoicePackets, beginReceiptCheck, assignedAgreement, invoiceOffer } from './factory-receipts'
 import { CashPositionReader } from './cash-position'
 
 // Assigned staff, read only. The existing staff summary sees refunds across
@@ -108,6 +108,27 @@ export async function readCustomerReceipts(db:SupabaseClient,reference:OrderRef,
       !same(first,await readReceiptScope(db,ref)) || !same(ref,reference))return held()
     return result
   }catch{return held()}
+}
+
+// Private source for the assigned administrator's collection review. The
+// caller must repeat this projection after the payment-side read.
+export async function collectionInvoice(db:SupabaseClient,dealId:string,asOf:string){
+  check(isoDay(asOf),reason)
+  const {ref,scope}=await assignedAgreement(db,dealId,null)
+  check(scope.role==='admin',reason)
+  const bill=await invoice(db,ref,scope)
+  const offer=await invoiceOffer(db,ref,scope,bill.lines)
+  const data=await records(db,bill.invoiceId)
+  const observed=reconcile(bill,data,asOf)
+  // The offer and receipt reads can span several pages. Revalidate the
+  // assignment before asking an adapter for payment evidence or returning it.
+  check(same(scope,await readReceiptScope(db,ref)),reason)
+  const order:ApprovedOrder={...ref,offerId:offer.offerId,round:offer.round,source:'record',status:'agreed',
+    currency:'JPY',invoice:{payment_conditions:scope.paymentConditions,total_jpy:scope.totalJpy,
+      tax_rate:scope.taxRate,tax_jpy:scope.taxJpy,subtotal_jpy:scope.subtotalJpy}}
+  const key={...ref,actorId:scope.actorId,companyId:scope.issuerId,invoiceId:bill.invoiceId,
+    agreementRevision:scope.revision,approvalId:bill.quoteId}
+  return {key,order,observed,data,offer:offer.snapshot,lines:bill.lines}
 }
 
 function completeTotal(values:(string|null)[]){

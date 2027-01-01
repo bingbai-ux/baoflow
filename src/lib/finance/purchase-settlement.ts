@@ -1,0 +1,192 @@
+import type { SupabaseClient } from '@supabase/supabase-js'
+import { requireAgreement, type OrderRef } from '../contracts/operations'
+import { usdUnits } from '../factory-workflow/types'
+import { matchedVersions } from './accounting'
+import type { CashPosting } from './cash-position'
+import { amount, check, id, instantNs, isoDay, matches, stableSnapshot } from './check'
+import type { FundingSelection } from './customer-receipts'
+import { beginReceiptCheck } from './factory-receipts'
+import { checkedSettlementIntent, type SettlementRecord, type VerifiedPayout } from './settlement'
+import { reconcileTransfer, type CheckedPayable, type PayoutReceipt, type PriorAttempt,
+  type TransferFact, type TreasuryPolicy } from './treasury'
+
+type Key=OrderRef & Readonly<{actorId:string;companyId:string;orderId:string;supplierId:string;termsId:string}>
+type Versioned={key:Key;invalidated:AbortSignal}
+type File=Versioned & Readonly<{
+  // Complete set for this debt, including uncertain attempts. Do not select
+  // a convenient result if several references claim the same original.
+  requests:readonly string[];record:SettlementRecord;policy:TreasuryPolicy;payables:readonly CheckedPayable[]
+  prior:readonly PriorAttempt[];invoiceDigest:string;accountRevision:number;reportId:string|null
+}>
+type Destination=Versioned & Readonly<{accountId:string;revision:number;factoryUpdatedAt:string;independentlyVerified:boolean}>
+type Observation=Versioned & Readonly<{
+  current:TransferFact|null;notices:readonly TransferFact[];previous:VerifiedPayout|null;receipt:PayoutReceipt|null
+}>
+type Bank=Versioned & Readonly<{officeId:string;debit:CashPosting}>
+// Trusted readers only. No send, retry, approval, account edit or journal API.
+export interface PurchaseSettlementReader{
+  file(key:Key):Promise<File|null>
+  destination(key:Key):Promise<Destination|null>
+  lookup(key:Key,requestId:string):Promise<Observation|null>
+  bank(key:Key,requestId:string):Promise<Bank|null>
+}
+
+type Check=Awaited<ReturnType<typeof beginReceiptCheck>>
+type Purchase=ReturnType<Check['binding']>['orders'][number]
+const same=(a:unknown,b:unknown)=>stableSnapshot(a)===stableSnapshot(b)
+const blocked={canPay:false,canRetry:false,canPost:false} as const
+const reason='担当・発注・仕入請求と支払条件の版を確認してください'
+
+// Compare only version metadata. The supplier update timestamp is not by
+// itself proof of the destination. Never read bank_snapshot.data or a bank reference.
+async function version(db:SupabaseClient,key:Key){
+  const [terms,factory]=await Promise.all([
+    db.from('factory_final_terms').select('id,order_id,version,upfront_usd::text,factory:bank_snapshot->>factory_id,'+
+      'source:bank_snapshot->>source,stamp:bank_snapshot->>updated_at').eq('id',key.termsId)
+      .eq('order_id',key.orderId).single<{id:string;order_id:string;version:number;upfront_usd:string;
+        factory:string;source:string;stamp:string}>(),
+    db.from('factories').select('id,updated_at').eq('id',key.supplierId).single(),
+  ])
+  const t=terms.data,f=factory.data
+  check(!terms.error&&!factory.error&&t?.id===key.termsId&&t.order_id===key.orderId&&
+    t.factory===key.supplierId&&t.source==='factories.bank_info'&&f?.id===key.supplierId&&
+    amount(t.version,1)&&instantNs(t.stamp)===instantNs(f.updated_at),reason)
+  return {version:t.version,stamp:t.stamp,upfront:t.upfront_usd}
+}
+
+// A provider receipt must designate the #9 acknowledgment itself. Never
+// identify a transfer by supplier, amount or the ordering of two same-day rows.
+async function accepted(db:SupabaseClient,key:Key,file:File,proof:PayoutReceipt){
+  const {intent}=file.record
+  check(id(file.reportId),reason)
+  const [sent,received]=await Promise.all([
+    db.from('factory_transfer_reports').select('id,order_id,terms_id,amount_usd::text,sent_on')
+      .eq('id',file.reportId).eq('order_id',key.orderId).single(),
+    db.from('factory_bank_acknowledgments').select('id,order_id,report_id,amount_usd::text,received_on')
+      .eq('id',proof.recipientReceiptId).eq('order_id',key.orderId).single(),
+  ])
+  const r=sent.data,p=received.data
+  const expected=BigInt(intent.destination.minor)*BigInt(100)
+  check(!sent.error&&!received.error&&r?.id===file.reportId&&r.order_id===key.orderId&&r.terms_id===key.termsId&&
+    p?.id===proof.recipientReceiptId&&p.order_id===key.orderId&&p.report_id===r.id&&
+    isoDay(r.sent_on)&&r.sent_on>=intent.approvedOn&&r.sent_on<=p.received_on&&p.received_on===proof.receivedOn&&
+    usdUnits(r.amount_usd)===expected&&usdUnits(p.amount_usd)===expected,reason)
+  return {sent:r,received:p}
+}
+
+function historical(file:File,account:Destination,order:Purchase,upfront:string,asOf:string){
+  const {record,policy,payables,prior,key}=file
+  const {bill,quote,intent}=record
+  const item=payables[0]
+  check(file.requests.length===1&&file.requests[0]===intent.requestId&&id(record.operatorId)&&
+    bill.companyId===key.companyId&&bill.supplierId===key.supplierId&&bill.digest===file.invoiceDigest&&
+    policy.revision===record.policyRevision&&intent.approvedOn<=asOf&&bill.total.currency==='USD'&&
+    amount(file.accountRevision,1)&&file.accountRevision===account.revision&&account.independentlyVerified===true&&
+    account.accountId===bill.accountId&&payables.length===1&&item.termsId===key.termsId&&
+    item.payable.dealId===key.dealId&&item.payable.orderId===key.orderId&&
+    item.unit===order.unit&&item.units===order.units&&item.match.kind!=='freight',reason)
+  const total=BigInt(bill.total.minor)*BigInt(100)
+  check(total===usdUnits(item.match.kind==='deposit'?upfront:order.agreedUsd),reason)
+  // Same historic verification as CashPositionReader: compare a retained
+  // decision, including MFA and ceilings at approval. Never return an intent.
+  check(same(intent,checkedSettlementIntent({role:'admin',actorId:key.actorId},
+    {bill,quote,payables,requestId:intent.requestId},record.order,policy,record.approvals,prior)),reason)
+}
+
+function books(file:File,bank:Bank,proof:PayoutReceipt,fact:TransferFact,asOf:string){
+  const {key,record:{intent,quote,bill}}=file
+  const p=bank.debit
+  requireAgreement(file.record.order,p,'record')
+  check(p.companyId===key.companyId&&p.fundingId===intent.fundingId&&p.currency==='JPY'&&
+    p.state==='confirmed'&&p.statementId===proof.statementId&&p.requestId===intent.requestId&&
+    p.providerId===fact.reference&&p.version===fact.revision&&p.day&&isoDay(p.day)&&p.day>=intent.approvedOn&&
+    p.day<=asOf&&p.changeJpy===-proof.bankDebitJpy,reason)
+  const result={debitedOn:p.day,debitedJpy:proof.bankDebitJpy}
+  if(!p.book)return {...result,corrections:null}
+  // An unavailable or closed journal cannot erase an independently checked bank debit.
+  try{
+    const {source:s,mapping,entries,prior}=p.book
+    check(s.companyId===key.companyId&&s.dealId===key.dealId&&s.kind==='supplier-settlement'&&
+      s.partyId===key.supplierId&&s.originalId===bill.originalId&&s.bankReference===p.statementId&&
+      s.sourceId===intent.requestId&&matches(s.amount,bill.total)&&s.settledJpy===quote.principalJpy&&
+      s.feeJpy===proof.bankDebitJpy-quote.principalJpy&&mapping.officeId===bank.officeId,reason)
+    const versions=matchedVersions({role:'admin',actorId:key.actorId},s,mapping,entries,prior,asOf)
+    return {...result,corrections:versions&&entries?.every(e=>e.bankReference===p.statementId)?versions.length-1:null}
+  }catch{return {...result,corrections:null}}
+}
+
+export async function readPurchaseSettlement(db:SupabaseClient,target:FundingSelection,asOf:string,
+  reader:PurchaseSettlementReader|null){
+  const unavailable={state:'held',purchase:null,review:null,next:reason,...blocked} as const
+  try{
+    const selected={...target}
+    check(id(selected.id)&&id(selected.order)&&Object.keys(selected).length===2,reason)
+    const start=await beginReceiptCheck(db,selected.id,asOf,null,true,null,true)
+    const binding=start.binding([])
+    const rows=binding.orders.filter(o=>o.orderId===selected.order)
+    check(binding.role==='admin'&&rows.length===1,reason)
+    const {supplierId,termsId,orderId}=rows[0]
+    const key:Key=Object.freeze({...binding.ref,actorId:binding.actorId,companyId:binding.companyId,
+      supplierId,termsId,orderId})
+    const guards:AbortSignal[]=[]
+    function active<T extends Versioned>(item:T|null):T{
+      check(item&&same(item.key,key)&&item.invalidated instanceof AbortSignal&&!item.invalidated.aborted,reason)
+      guards.push(item.invalidated)
+      return item
+    }
+    let next='仕入請求の原本と同じ債務の受付履歴を確認してください'
+    let review=null,offer:string|undefined
+    const inspect=async()=>{
+      if(!reader)return null
+      const file=active(await reader.file(key))
+      const {record}=file
+      const {intent,order}=record
+      requireAgreement(order,binding.ref,'record')
+      const price=await binding.offer()
+      offer=price.snapshot
+      const i=order.invoice,t=i.payment_conditions
+      check(order.offerId===price.offerId&&order.round===price.round&&i.total_jpy===binding.totalJpy&&
+        i.subtotal_jpy===binding.subtotalJpy&&i.tax_rate===binding.taxRate&&i.tax_jpy===binding.taxJpy&&
+        t.mode===binding.terms.mode&&t.balance_due===binding.terms.balance_due&&
+        t.upfront_jpy===binding.terms.upfront_jpy&&t.shipment_required_jpy===binding.terms.shipment_required_jpy,reason)
+      next='登録先の変更と独立した確認記録を照合してください'
+      const account=active(await reader.destination(key))
+      const source=await version(db,key)
+      check(instantNs(source.stamp)===instantNs(account.factoryUpdatedAt)&&
+        instantNs(source.stamp)<=BigInt(file.policy.nowMs)*BigInt(1_000_000),reason)
+      next='債務明細、保存済みの承認と当時の上限を確認してください'
+      historical(file,account,rows[0],source.upfront,asOf)
+      const audit={invoiceVersion:record.bill.version,accountRevision:account.revision,
+        policyRevision:record.policyRevision,approvals:record.approvals.length}
+      next='再送せず、同じ受付番号で送金結果を照会してください'
+      const outcome=active(await reader.lookup(key,intent.requestId))
+      const {current,notices,previous,receipt}=outcome
+      check(previous===null||previous?.fact&&previous.receipt!==undefined,reason)
+      const state=reconcileTransfer(intent,{kind:intent.kind,current:()=>current},notices,receipt,previous?.fact)
+      check(!previous?.receipt||same(previous.receipt,receipt),reason)
+      let bank=null
+      if(state==='reconciled'&&receipt&&current){
+        next='同じ発注の送金報告と工場の受取記録を照合してください'
+        check(receipt.receivedOn<=asOf,reason)
+        const confirmation=await accepted(db,key,file,receipt)
+        next='自社の出金明細、会計の締めと訂正履歴を照合してください'
+        try{
+          const entry=await reader.bank(key,intent.requestId)
+          if(entry)bank=books(file,active(entry),receipt,current,asOf)
+        }catch{bank=null}
+        check(same(confirmation,await accepted(db,key,file,receipt)),reason)
+        if(bank)next='会計の締めと訂正履歴を照合してください'
+      }else if(state==='awaiting-receipt')next='工場の受取記録を確認してください'
+      check(same(source,await version(db,key)),reason)
+      return {...audit,termsVersion:source.version,state,bank}
+    }
+    try{review=await inspect()}catch{review=null}
+    const order=(await start.finish(offer)).find(o=>o.orderId===orderId)
+    check(order?.schedule&&same(selected,target)&&(!review||review.termsVersion===order.schedule.version),reason)
+    if(guards.some(s=>s.aborted)){review=null;next=reason}
+    const purchase={termsVersion:order.schedule.version,agreedUsd:order.agreedUsd,
+      reportedUsd:order.reportedUsd,receivedUsd:order.receivedUsd}
+    const matched=review?.bank?.corrections!=null
+    return {state:matched?'read':'held',purchase,review,next:matched?null:next,...blocked} as const
+  }catch{return unavailable}
+}
