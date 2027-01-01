@@ -14,6 +14,19 @@ test('reconsider the submitted copy, keep notes private and look up a lost reply
       const tools=()=>page.getByText('見本の操作',{exact:true}).click()
       const note=page.getByLabel('集客への申し送り')
       const start=()=>press('第2稿を審査する')
+      const details=page.locator('details.review-values')
+      const breakdown=async(checks,ratings)=>{
+        const summary=details.locator('summary')
+        assert.equal((await summary.textContent()).replace(/\s/g,''),
+          '必須確認'+checks.filter(Boolean).length+'/5件評価入力'+ratings.filter(Boolean).length+'/5件内訳')
+        await summary.press('Enter')
+        const labels=await details.locator('dt').allTextContents()
+        assert.deepEqual(labels,['相談内容と商品の事実が一致','利用許諾と表現の条件を確認','素材の利用権を確認',
+          'ブランド基準に適合','未確定の価格・納期・製造を約束していない','提案の目的','顧客の理解','独自性','伝わりやすさ','次の行動'])
+        assert.deepEqual(await details.locator('dd').allTextContents(),[
+          ...checks.map(ok=>ok?'確認済み':'未確認'),...ratings.map(score=>score?score+' / 5':'未評価')])
+        assert.equal(await details.locator('input,select,textarea,button').count(),0)
+      }
       const history=page.getByRole('complementary')
       const recommendation='飲み物の量を先に確かめる表現に修正済み。'
       await see('修正した原稿が届きました')
@@ -23,8 +36,10 @@ test('reconsider the submitted copy, keep notes private and look up a lost reply
       if(width===320){
         await start()
         await note.fill('写真の権利を調べる')
+        await page.locator('form input[type=checkbox]').first().check()
         await press('保留する')
         await see('審査結果の確認')
+        await breakdown([true,false,false,false,false],[null,null,null,null,null])
         await press('保留を記録する')
         await see('第2稿を保留にしました')
         await snap('hold')
@@ -49,11 +64,20 @@ test('reconsider the submitted copy, keep notes private and look up a lost reply
       await note.fill(recommendation)
       await press('確認結果を集客に戻す')
       await see('審査結果の確認')
+      const checked=[true,true,true,true,true]
+      await breakdown(checked,[4,4,4,4,4])
       await press('審査を見直す')
       assert.equal(await note.inputValue(),recommendation)
+      assert.equal(await page.locator('form input[type=checkbox]:checked').count(),5)
+      const ratings=page.getByRole('combobox')
+      assert.deepEqual(await ratings.evaluateAll(rows=>rows.map(row=>row.value)),['4','4','4','4','4'])
+      await page.getByRole('combobox',{name:'伝わりやすさ'}).selectOption('5')
       await press('確認結果を集客に戻す')
       await see('審査結果の確認')
       await snap('decision')
+      await breakdown(checked,[4,4,4,5,4])
+      await snap('breakdown',true)
+      await details.locator('summary').press('Enter')
       await press('第2稿を社内で採用')
       if(width===390){
         await see('記録の結果を確認してください')
@@ -62,7 +86,7 @@ test('reconsider the submitted copy, keep notes private and look up a lost reply
       }
       await see('第2稿を社内で採用しました')
       assert.equal(await history.getByRole('listitem').count(),5)
-      assert.equal(await page.locator('article,form,a[href]').count(),0)
+      assert.equal(await page.locator('article,form,a[href],details.review-values').count(),0)
       assert.doesNotMatch(await page.locator('main').innerText(),/前回の指摘|飲み物の量/)
     })
   }
