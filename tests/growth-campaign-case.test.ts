@@ -2,9 +2,11 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { caseCampaign,createCampaignCase,type CampaignCaseResolver } from '../src/lib/growth/campaign-case'
 import type { CampaignOutcomeSource } from '../src/lib/growth/campaign-outcome'
-import { director,id,reviewer } from './fixtures/growth'
+import { createIssuedCampaignSource,type CreativeCampaignIssuer } from '../src/lib/growth/creative-issuer'
+import { director,event,example,id,pilot,reviewer } from './fixtures/growth'
+import { pair } from './fixtures/growth-creative'
 import { scenario } from './fixtures/growth-campaign-records'
-import { sales } from './fixtures/standard-cup'
+import { lead,paperCup,sales } from './fixtures/standard-cup'
 
 type Login=Parameters<CampaignCaseResolver>[0]
 const hidden={state:'hidden'},hold={state:'hold'}
@@ -65,6 +67,63 @@ test('G05/K08 | 案件の照会中に担当が変われば表示しない。別�
   assert.deepEqual(await caseCampaign(dealId,director.actorId,source,identify),hold)
   assert.deepEqual(await caseCampaign(dealId,director.actorId,source,identify),hidden)
   assert.equal(opened,2)
+})
+
+test('G05/G07/K05 | 案件には照会だけを渡す。会計待ちと、任命失効・承認元差し替えを区別',async()=>{
+  const dealId=id(976),campaignId=id(977),stop=new AbortController(),invalidated=stop.signal
+  const {identify,deal,profile}=session(dealId,lead.clientId)
+  const writer=session(dealId,lead.clientId)
+  Object.assign(writer.profile,{id:sales.actorId,role:'sales'})
+  const {left,right,choice}=await pair()
+  const target={dealId,lead,evidenceVersion:1,requestId:id(978)}
+  const assignment={target,requestId:id(979),ownerId:sales.actorId,reviewerId:reviewer.actorId}
+  const campaign={id:campaignId,revision:1,directorId:director.actorId,invalidated,
+    baseline:left.receipt,trial:right.receipt,choice,original:left.original}
+  let writes=0,reads=0,replace=false
+  const unavailable=async():Promise<never>=>{writes++;throw Error('照会から実行しない')}
+  const approval={approval:async()=>null,permission:async()=>null}
+  const issued:CreativeCampaignIssuer={dealId,invalidated,service:{
+    writer:writer.identify,approval,planning:{plan:unavailable,permit:unavailable},quota:unavailable,retain:unavailable,
+    async current(_,actor,selected,lock){
+      assert.deepEqual([actor,selected,lock],[director,dealId,false])
+      return {assignment,campaign,record:example,policy:pilot,event,product:paperCup,invalidated}
+    },
+    async publication(actorId,selected){
+      reads++
+      if(replace)approval.permission=async()=>null
+      return {actorId,dealId:selected,companyId,campaignId,campaignRevision:1,invalidated,source:null}
+    },
+  }}
+  const source=createIssuedCampaignSource(async()=>({read:()=>issued,session:{
+    async query<T>(sql:string){
+      assert.match(sql,/phase1_lead_evidence/)
+      return {rows:[{evidence:example.evidence} as T]}
+    },exec:unavailable,discard(){writes++},
+  }}),identify)
+  const view=()=>caseCampaign(dealId,director.actorId,source,identify)
+  const desk=await source(await identify(),dealId)
+  assert.ok(desk)
+  assert.deepEqual(Object.keys(desk),['summary'])
+  assert.deepEqual(await view(),hold)
+  deal.client_id=id(980)
+  assert.deepEqual(await view(),hidden)
+  deal.client_id=lead.clientId
+  profile.role='sales'
+  assert.deepEqual(await view(),hidden)
+  profile.role='admin'
+  replace=true
+  assert.deepEqual(await view(),hidden)
+  assert.deepEqual(await desk.summary(),hidden)
+  replace=false
+  let checks=0
+  const revokeAtReturn=async()=>{
+    if(++checks===2)stop.abort()
+    return identify()
+  }
+  assert.deepEqual(await caseCampaign(dealId,director.actorId,source,revokeAtReturn),hidden)
+  assert.ok(stop.signal.aborted)
+  assert.deepEqual(await view(),hidden)
+  assert.deepEqual({writes,reads},{writes:0,reads:3})
 })
 
 test('G05/G07/K08 | 合意と同じ売上会社の集客実績だけを匿名で再照会。欠測・任命撤回で旧金額を返さない',async()=>{

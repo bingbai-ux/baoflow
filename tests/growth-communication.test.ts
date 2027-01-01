@@ -36,7 +36,7 @@ function exercise(){
     evidence:{key,version:1,invalidated:revoked.signal,permission:'allowed',approved:client,recorded:client,
       linkId:null,attempt:null,arrival:null,reply:null,manual:null} as Evidence,
     submission:null as null|'accepted'|'unknown'|'rejected'|'attempting',authorRole:'staff',
-    outgoing:{...outgoing} as typeof outgoing|null,
+    outgoing:{...outgoing} as typeof outgoing|null,link:{expires_at:date(3600000),status:'active'},
     related:false,inbound:reply.inbound.email_id as string,reads:0,change:()=>{},sql:[] as string[]}
   const db={
     rpc(name:string){
@@ -67,7 +67,7 @@ function exercise(){
         deals:{id:dealId,client_id:lead.clientId,contact_id:lead.contactId,sales_user_id:s.owner,updated_at:date(0),archived_at:null},
         factory_purchase_orders:{id:factory.orderId,deal_id:dealId,factory_id:factory.recipientId,status:'ordered'},
         talk_links:{id:id(907),deal_id:dealId,factory_id:factory.recipientId,created_by:actorId,
-          created_at:date(1),expires_at:date(3600000),status:'active'},
+          created_at:date(1),...s.link},
         phase1_talk_receipts:{...attempt,deal_id:dealId,created_by:actorId,party:'client',factory_id:null,
           status:s.submission,created_at:date(10),finished_at:s.submission==='attempting'?null:date(20),
           communication_id:s.submission==='accepted'?id(908):null,outgoing:s.submission==='accepted'?s.outgoing:null},
@@ -341,15 +341,14 @@ test('連絡原本 | 発行元不明は受付まで。原受付・配信番号�
   assert.deepEqual(await check(),denied)
 })
 
-test('営業受付 | 担当の発行元を直接接続。受付だけでは到達・返信は保留、停止・任命失効後は非開示',async()=>{
-  const {reader,s,ownerDb,identify}=exercise()
+function salesDesk({reader,ownerDb,identify}:ReturnType<typeof exercise>,communication:AssignedSales['communication']){
   const assigned=new AbortController()
   const assignment={ownerId:actorId,reviewerId:reviewer.actorId,target,requestId:key.draftId}
   const forbidden=async():Promise<never>=>assert.fail('受付の照会だけ')
   const source:AssignedSales={
     ownerId:actorId,dealId,db:{...ownerDb,transaction:run=>run(ownerDb)},current:()=>assigned.signal,
     policy:pilot,planner:mockPlanner,evidence:forbidden,budget:forbidden,expense:forbidden,delivery:null,
-    communication:{attribution:reader.original},
+    communication,
   }
   const {runtime}=connectAssignedSales(bindIssuedSales(assignment,()=>source))
   const original=runtime.communication!
@@ -359,6 +358,12 @@ test('営業受付 | 担当の発行元を直接接続。受付だけでは到�
   const desk=createSalesCase(async()=>({runtime,follow:null,
     communication:(login,edition)=>inbox(login).review(dealId,edition)}),identify)
   const read=()=>desk({action:'communication',dealId})
+  return {read,original,assigned,inbox}
+}
+
+test('営業受付 | 担当の発行元を直接接続。受付だけでは到達・返信は保留、停止・任命失効後は非開示',async()=>{
+  const session=exercise(),{reader,s,identify}=session
+  const {read,original,assigned,inbox}=salesDesk(session,{attribution:reader.original})
   s.submission='accepted'
   s.evidence={...s.evidence,attempt}
   assert.equal(await original({...key,actorId:reviewer.actorId}),null)
@@ -617,6 +622,50 @@ test('受信原本 | 受付と別の発行元から本人の返信だけを照�
   assert.ok(await observe())
   stop.abort()
   assert.equal(guards[2].current(),false)
+  assert.deepEqual(await read(),denied)
+})
+
+test('営業受付 | 工場リンクと発注・投稿を独立照合。対応元なしはリンクのみ、版の変更や撤回時は非開示',async()=>{
+  const session=exercise(),{s}=session
+  const linkId=id(907),revoked=new AbortController()
+  // The stored factory post alone does not identify its originating link.
+  s.evidence={...s.evidence,approved:factory,recorded:factory,linkId,
+    reply:{channel:'link',id:id(910),updatedAt:date(41),matchedBy:actorId,linkId}}
+  const attribution=async()=>({...s.evidence,reply:null})
+  const issued={key,attributionVersion:1,revision:3,invalidated:revoked.signal,matchedBy:actorId,
+    orderId:id(906),factoryId:id(905),linkId:id(907),communication_id:id(910),updatedAt:date(41)}
+  const link={...restrictions,state:'review',next:'案件の連絡履歴を確認',history:{...empty,link:'created'}}
+  assert.deepEqual(await salesDesk(session,{attribution}).read(),link)
+  let record:Awaited<ReturnType<NonNullable<CommunicationIssuers['linkMatch']>>>=null,reads=0
+  const source:Pick<CommunicationIssuers,'attribution'|'linkMatch'>={attribution,linkMatch:async scope=>{
+    assert.deepEqual(scope,key)
+    reads++
+    return record
+  }}
+  const {read}=salesDesk(session,source)
+  assert.deepEqual(await read(),link)
+  record=issued
+  assert.deepEqual(await read(),{...link,history:{...link.history,reply:'matched'}})
+  const before=reads
+  s.owner=reviewer.actorId
+  assert.deepEqual(await read(),{state:'hold',action:null})
+  assert.equal(reads,before)
+  s.owner=actorId
+  for(const change of [{orderId:id(921)},{factoryId:id(922)},{linkId:id(923)},{communication_id:id(924)},
+    {key:{...key,draftId:id(925)}},{matchedBy:reviewer.actorId},{updatedAt:date(42)},{attributionVersion:2}]){
+    record={...issued,...change}
+    assert.deepEqual(await read(),denied)
+  }
+  record=issued
+  s.link.status='cancelled'
+  assert.deepEqual(await read(),denied)
+  s.link={expires_at:date(50),status:'active'}
+  assert.deepEqual(await read(),denied)
+  s.link.expires_at=date(3600000)
+  let revision=issued.revision
+  const changing=salesDesk(session,{attribution,linkMatch:async()=>({...issued,revision:revision++})})
+  assert.deepEqual(await changing.read(),denied)
+  revoked.abort()
   assert.deepEqual(await read(),denied)
 })
 

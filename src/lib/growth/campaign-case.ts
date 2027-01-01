@@ -37,8 +37,11 @@ const sameAssignment=(first:NonNullable<Awaited<ReturnType<typeof assigned>>>,la
 // The case page captures both IDs on the server. The only capability it
 // receives from the authenticated creative desk is a read for this case.
 // This check also covers a writer running on a separate connection.
+// The owner's synchronous guard covers the final, asynchronous CRM check.
+// It can only veto a response and never select a different case or amount.
+export type KeepCampaignCheck=(current:()=>boolean)=>void
 export type CampaignSummarySource=(login:Login,dealId:string)=>Promise<{
-  summary():Promise<CampaignCaseDisplay>
+  summary(keep?:KeepCampaignCheck):Promise<CampaignCaseDisplay>
 }|null>
 
 export async function caseCampaign(dealId:string,actor:string,source:CampaignSummarySource,
@@ -51,13 +54,15 @@ export async function caseCampaign(dealId:string,actor:string,source:CampaignSum
     if(!before||before.actor!==actor)return hidden
     const desk=await source(login,dealId)
     if(!desk)return hidden
-    const view=await desk.summary()
-    return sameAssignment(before,await assigned(await identify(),dealId))?view:hidden
+    let current:(()=>boolean)|undefined
+    const view=await desk.summary(check=>{current=check})
+    if(!sameAssignment(before,await assigned(await identify(),dealId)))return hidden
+    return current&&!current()?hidden:view
   }catch{return hidden}
 }
 
 export function createCampaignCase(resolve:CampaignCaseResolver|null,identify=staffForLeads){
-  return async (dealId:string):Promise<CampaignCaseDisplay>=>{
+  return async (dealId:string,keep?:KeepCampaignCheck):Promise<CampaignCaseDisplay>=>{
     const hold={state:'hold'} as const
     try{
       if(typeof window!=='undefined'||!resolve||!canonicalId(dealId))return hidden
@@ -85,7 +90,9 @@ export function createCampaignCase(resolve:CampaignCaseResolver|null,identify=st
       if(!active())return hidden
       await grant.confirm()
       const final=await assigned(await sameLogin(),dealId)
-      if(!sameAssignment(initial,final)||!active()||source&&!selected())return hidden
+      const current=()=>active()&&(!source||selected())
+      if(!sameAssignment(initial,final)||!current())return hidden
+      keep?.(current)
       if(result?.state!=='matched')return hold
       if(result.companyId!==companyId)return hidden
       // Only the reviewed web label may cross into the case view. Media

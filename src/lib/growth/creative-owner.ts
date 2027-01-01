@@ -6,7 +6,7 @@ import type { StaffScope } from '../contracts/work'
 import type { Evidence } from '../leads/evidence'
 import { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
-import { createCampaignCase, type CampaignPublication } from './campaign-case'
+import { createCampaignCase, type CampaignPublication, type KeepCampaignCheck } from './campaign-case'
 import type { CampaignRecords } from './campaign-records'
 import { salesClock } from './clock'
 import type { CreativeApprovalReader } from './creative-approval'
@@ -216,7 +216,7 @@ function connectOwner(service:AssignedCreative,dealId:string,identify:Session,as
       return source
     }}
   },identify)
-  return {...worker,desk:{...desk,summary:()=>summary(dealId)},
+  return {...worker,desk:{...desk,summary:(keep?:KeepCampaignCheck)=>summary(dealId,keep)},
     reviewDesk(){
       const {recheck,decideRevision}=createCaseCreativeHandoff(worker.reviewStore(),identify)
       return {recheck,decideRevision}

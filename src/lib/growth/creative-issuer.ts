@@ -1,5 +1,7 @@
 // Private case service. Pin the set of issuers, never the data they return.
 // Each owner still reads its own current original on the supplied transaction.
+import { staffForLeads } from '../leads/repository'
+import type { CampaignSummarySource } from './campaign-case'
 import { stableRecord } from './archive'
 import { readAssignedDraftOriginal, type CreativeDispatch } from './creative-assigned'
 import { connectCreativeService } from './creative-owner'
@@ -136,6 +138,50 @@ export function connectIssuedCreativeReview(session:CreativeSession,dealId:strin
       return bindings.retain(tx,keys)
     },
   },dealId,identify).reviewDesk()
+}
+
+// The statement selects accounting, never the approval or its appointment.
+// Do not bind a dispatch, recovery roster or review authority to a case read.
+export type CreativeCampaignIssuer=Pick<CreativeIssuer,'dealId'|'invalidated'> & Readonly<{
+  service:CreativeReviewIssuer['service'] & Pick<Service,'approval'|'publication'|'assets'|'records'>
+}>
+type ResolveCampaign=(...args:Parameters<CampaignSummarySource>)=>Promise<Readonly<{
+  session:CreativeSession;read:()=>CreativeCampaignIssuer|null
+}>|null>
+
+export function createIssuedCampaignSource(resolve:ResolveCampaign,identify=staffForLeads):CampaignSummarySource{
+  return async(login,dealId)=>{
+    const actor=login.actor
+    if(typeof window!=='undefined'||!canonicalId(actor)||!canonicalId(dealId))return null
+    const source=await resolve(login,dealId)
+    const issued=source?.read()
+    if(!source||!issued||issued.dealId!==dealId||issued.invalidated.aborted)return null
+    const {service}=issued
+    const {approval,assets,records,publication}=service
+    if(!publication)return null
+    // Pin the actual readers, including optional appointments. Do not read
+    // records.accounting: it cannot replace the separately issued statement.
+    const readers=()=>[service.approval,service.assets,service.records,
+      approval?.approval,approval?.appointment,approval?.authority,approval?.permission,
+      assets?.permissions,assets?.reviewUse,assets?.originals,assets?.content,
+      records?.media,records?.attribution,records?.expenses,records?.drafts]
+    const fixed=readers()
+    const {bindings,guarded,active}=bindOwners(issued,dealId,()=>source.read(),()=>{
+      check(readers().every((reader,i)=>reader===fixed[i]))
+      return [service.publication]
+    })
+    const {summary}=connectCreativeService(source.session,{
+      ...bindings,approval,assets,records,publication:guarded(publication.bind(service)),
+    },dealId,guarded(async()=>{
+      const current=await identify()
+      return current?.actor===actor?current:null
+    })).desk
+    const read=guarded(summary)
+    return {async summary(keep){
+      try{return await read(current=>keep?.(()=>{active();return current()}))}
+      catch{return {state:'hidden'} as const}
+    }}
+  }
 }
 
 function bindOwners(issued:CreativeReviewIssuer,dealId:string,read:()=>CreativeReviewIssuer|null,

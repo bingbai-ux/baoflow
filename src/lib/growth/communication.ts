@@ -149,6 +149,12 @@ type Version=Readonly<{revision:number;invalidated:AbortSignal}>
 type ReceiptMatch=Version & Readonly<{key:Key;attributionVersion:number;attempt:Attempt}>
 export type CommunicationIssuers=Readonly<{
   attribution:CommunicationSources['attribution']
+  // An order-specific issuer binds talk_links.id to the exact factory
+  // post in deal_communications. It receives no expected IDs to echo.
+  linkMatch?(key:Key):Promise<Version & Readonly<{
+    key:Key;attributionVersion:number;matchedBy:string;factoryId:string;orderId:string
+    linkId:string;communication_id:string;updatedAt:string
+  }>|null>
   dispatch(key:Key):Promise<ReceiptMatch & {request:Delivery['request']}|null>
   outcome(providerId:string):Promise<Version & {result:Delivery['result']}|null>
   match(key:Key):Promise<ReceiptMatch & Readonly<{
@@ -156,10 +162,11 @@ export type CommunicationIssuers=Readonly<{
   }>|null>
 }>
 
-type ReceiptSource=Pick<CommunicationIssuers,'attribution'> & {dispatch?:never;outcome?:never;match?:never}
+type ReceiptSource=Pick<CommunicationIssuers,'attribution'|'linkMatch'> & {dispatch?:never;outcome?:never;match?:never}
 export function bindIssuedCommunication(source:CommunicationIssuers|ReceiptSource):CommunicationReader['original']{
-  const {attribution,dispatch,outcome,match}=source
-  // Only an entirely unregistered provider can use receipt-only reads.
+  const {attribution,dispatch,outcome,match,linkMatch}=source
+  const links='linkMatch' in source
+  // The link issuer is independent of the complete set of mail readers.
   // A partial binding, removal or failure must stop the consultation.
   const unregistered=()=>!('dispatch' in source||'outcome' in source||'match' in source)
   const receiptOnly=unregistered()
@@ -168,7 +175,8 @@ export function bindIssuedCommunication(source:CommunicationIssuers|ReceiptSourc
     const guards:Array<()=>void>=[],signals:AbortSignal[]=[]
     const active=()=>{
       check(typeof window==='undefined'&&source.attribution===attribution&&source.dispatch===dispatch&&
-        source.outcome===outcome&&source.match===match&&receiptOnly===unregistered())
+        source.outcome===outcome&&source.match===match&&receiptOnly===unregistered()&&
+        source.linkMatch===linkMatch&&links===('linkMatch' in source)&&(!links||typeof linkMatch==='function'))
       requireActive(...signals)
       for(const guard of guards)guard()
     }
@@ -190,9 +198,6 @@ export function bindIssuedCommunication(source:CommunicationIssuers|ReceiptSourc
     if(!connected){
       check(approved.reply==null&&(!('arrival' in approved)||approved.arrival===null)&&
         !('replyRevision' in approved)&&!('dispatchRevision' in approved)&&!('outcomeRevision' in approved))
-      const file=await bindCommunicationRecords({attribution:async()=>({...approved,reply:null})})(key)
-      active()
-      return file
     }
     const assigned=(row:ReceiptMatch)=>{
       pin(row)
@@ -203,6 +208,7 @@ export function bindIssuedCommunication(source:CommunicationIssuers|ReceiptSourc
       attribution:async()=>approved,
       async delivery(scope,receipt){
         active()
+        if(!connected)return null
         const row=await dispatch.call(source,scope)
         if(row===null)return null
         assigned(row)
@@ -219,9 +225,24 @@ export function bindIssuedCommunication(source:CommunicationIssuers|ReceiptSourc
       },
       async incoming(scope){
         active()
-        if(!attempt?.communication_id)return null
+        let post:Incoming|null=null
+        if(linkMatch&&approved.linkId!==null){
+          const row=await linkMatch.call(source,structuredClone(scope))
+          if(row!==null){
+            pin(row)
+            const audience=approved.approved
+            check(audience.party==='factory'&&audience.orderId===row.orderId&&
+              audience.recipientId===row.factoryId&&canonicalId(row.communication_id))
+            post={key:row.key,revision:row.revision,attributionVersion:row.attributionVersion,invalidated:row.invalidated,
+              reply:{channel:'link',linkId:row.linkId,id:row.communication_id,updatedAt:row.updatedAt,matchedBy:row.matchedBy}}
+          }
+          active()
+        }
+        if(!connected||!attempt?.communication_id)return post
         const row=await match.call(source,scope)
-        if(row===null)return null
+        if(row===null)return post
+        // One visible reply cannot stand in for two different sources.
+        check(post===null)
         assigned(row)
         const {mail,updatedAt,matchedBy}=row
         return {key:row.key,revision:row.revision,attributionVersion:row.attributionVersion,invalidated:row.invalidated,
@@ -231,6 +252,7 @@ export function bindIssuedCommunication(source:CommunicationIssuers|ReceiptSourc
     })(key)
     if(!file)return null
     active()
+    if(!connected)return file
     // Keep the independent editions through the inbox's final history read,
     // including a dispatch whose outcome has yet to be reported.
     return {...file,dispatchRevision,outcomeRevision,invalidated:AbortSignal.any(signals)}
@@ -335,7 +357,7 @@ async function history(db:Session['db'],file:Evidence){
         check(!error&&mail?.id===inbound.id&&mail.email_id===inbound.email_id&&mail.deal_id===dealId&&
           mail.party===a.party&&mail.communication_id===item.id&&
           instant(mail.received_at)>=acceptedAt&&instant(mail.received_at)<=now)
-      }else check(reply.channel==='link'&&a.party==='factory'&&linkId!==null&&reply.linkId===linkId&&
+      }else check(reply.channel==='link'&&a.party==='factory'&&link==='created'&&linkId!==null&&reply.linkId===linkId&&
         instant(r.occurred_at)>=linkFrom&&instant(r.occurred_at)<expiresAt)
     }
   }

@@ -1084,7 +1084,27 @@ function salesMaterials(assignment,evidence,record){
   }}
 }
 
-async function caseWorkflow(openSession,left,right,crm,writer,sample,another,signIn,signInReviewer,signInDirector){
+// Only lose the caller's acknowledgement after the existing writer has
+// committed the exact handoff or follow event. A rollback is never a save.
+function loseSalesReply(db,committed){
+  return {...db,async transaction(run){
+    const writes=[]
+    const value=await db.transaction(tx=>run({async query(sql,args){
+      const response=await tx.query(sql,args)
+      if(sql.startsWith('update bao_jobs.work set sales_archive=')&&sql.includes("jsonb_build_object('handed',")&&
+        response.rows.length===1)writes.push({action:'handoff',requestId:args[1]})
+      if(sql.startsWith('select public.save_sales_lead_v1(')&&response.rows.length===1)
+        writes.push({action:'record',requestId:args[0]})
+      if(sql==='rollback to savepoint growth_permission')writes.length=0
+      return response
+    }}))
+    if(!writes.length)return value
+    committed.push(...writes)
+    throw Error('Synthetic loss of the committed sales reply')
+  }}
+}
+
+async function caseWorkflow(openSession,left,right,crm,writer,sample,another,signIn,signInReviewer,signInDirector,transfer=false){
   const {workflowStore}=require('./fixtures/growth-workflow.ts')
   const {paperCup}=require('./fixtures/standard-cup.ts')
   const {createSalesRuntime}=require('../src/lib/growth/sales-runtime.ts')
@@ -1146,10 +1166,10 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
   }
   // Each command gets a new server runtime and rechecks the login. Only
   // the private storage, CRM and shared ticket survive between requests.
-  const submit=(session,command,authority=permit)=>{
+  const submit=(session,command,authority=permit,db=left)=>{
     const run=assignedOnly
       ?createAssignedSalesCase(async(staff,selected)=>{
-        const owner=await resolveSales(staff,selected)
+        const owner=await resolveSales(staff,selected,db)
         return owner&&!authority?{...owner,delivery:null}:owner
       },session.identify)
       :createSalesCase(async(staff,selected)=>{
@@ -1286,7 +1306,7 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
   assert.deepEqual(verdict,saved)
   assert.deepEqual(await submit(independent,open),denied)
   let creativeId=null,returned=null,revisedId=null,proposed=null
-  if(assignedOnly){
+  if(assignedOnly&&!transfer){
     const {exerciseCreativeCase}=require('./fixtures/growth-creative-pg.ts')
     const manager=await signInDirector()
     try{
@@ -1348,6 +1368,71 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
   assert.equal(ready.version.revision,mark.revision)
   assert.match(ready.version.draftVersion,/^[a-f0-9]{64}$/)
   const take={action:'handoff',version:ready.version}
+  const receiptState={action:'receipts'}
+  const handoffId={state:'saved',requestId:assignment.requestId}
+  if(transfer){
+    assert.ok(salesAssigned)
+    // Separate disposable case: no shared-contact stop or revoked licence
+    // can mask the committed change of sales owner below.
+    const committed=[],lost=loseSalesReply(left,committed)
+    const unknown={state:'unknown',action:'lookup'}
+    step='case / lost handoff reply, new login reads the original number only'
+    assert.deepEqual(await submit(reentry,take,permit,lost),unknown)
+    assert.deepEqual(committed,[{action:'handoff',requestId:assignment.requestId}])
+    await reentry.signOut()
+    const replacement=await signIn()
+    assert.deepEqual(await submit(replacement,receiptState,null),{state:'receipts',handoff:handoffId,
+      schedule:{state:'unknown',requestId:null}})
+    const editable=await submit(replacement,lookup)
+    assert.equal(editable.state,'follow')
+    const form={action:'record',version:editable.version,nextAction:'納品予定の根拠を社内で照合',dueOn:'2027-01-08'}
+    step='case / lost schedule reply, new login recovers both numbers without replay'
+    assert.deepEqual(await submit(replacement,form,permit,lost),unknown)
+    await replacement.signOut()
+    const fresh=await signIn()
+    try{
+      const observed=await submit(fresh,receiptState,null)
+      const staff=await fresh.identify()
+      assert.equal(staff.actor,assignment.ownerId)
+      const history=await staff.db.from('sales_lead_events')
+        .select('request_id,actor_id,owner_id,deal_id,version,next_action,due_on',{count:'exact'})
+        .eq('lead_id',lead.leadId).eq('action','follow')
+      assert.equal(history.error,null)
+      assert.equal(history.count,1)
+      const [{request_id:requestId}]=history.data
+      const revision=lead.version+1
+      assert.ok(requestId&&requestId!==assignment.requestId&&requestId!==target.requestId)
+      assert.deepEqual(history.data,[{request_id:requestId,actor_id:sales.actorId,owner_id:sales.actorId,
+        deal_id:null,version:revision,next_action:form.nextAction,due_on:form.dueOn}])
+      assert.deepEqual(committed,[{action:'handoff',requestId:assignment.requestId},{action:'record',requestId}])
+      assert.deepEqual(observed,{state:'receipts',handoff:handoffId,schedule:{state:'saved',requestId}})
+      assert.deepEqual(await submit(fresh,lookup,null),{state:'recorded',nextAction:form.nextAction,dueOn:form.dueOn})
+      assert.equal(calls,before+1)
+      step='case / authenticated second writer transfers the live lead, hiding both numbers'
+      const {assignedCrmTarget}=require('../src/lib/growth/crm-account.ts')
+      assert.deepEqual(await assignedCrmTarget(left,assignment.ownerId,dealId),{...target,lead:{...lead,version:revision}})
+      assert.deepEqual(await submit(fresh,receiptState,null),observed)
+      const moved=await writer.save({...nextFollow,action:'follow',owner_id:assignment.reviewerId,
+        lead_id:lead.leadId,version:String(revision),note:'合成の移管'})
+      assert.equal(moved.lead_id,lead.leadId)
+      assert.equal(moved.version,revision+1)
+      const recipient=await signInReviewer()
+      try{
+        const owner=await recipient.identify()
+        assert.equal(owner.actor,assignment.reviewerId)
+        const current=await owner.db.from('sales_lead_queue').select('owner_id,version')
+          .eq('id',lead.leadId).eq('owner_id',owner.actor).single()
+        assert.equal(current.error,null)
+        assert.deepEqual(current.data,{owner_id:owner.actor,version:revision+1})
+      }finally{await recipient.signOut()}
+      await assert.rejects(assignedCrmTarget(left,assignment.ownerId,dealId),
+        error=>error instanceof CrmReadError&&error.reason==='mismatch')
+      assert.deepEqual(await submit(fresh,receiptState,null),denied)
+      assert.deepEqual(await submit(fresh,lookup,null),denied)
+      assert.equal((await fresh.identify()).actor,assignment.ownerId)
+    }finally{await fresh.signOut()}
+    return
+  }
   assert.deepEqual(await submit(reentry,take,null),denied)
   const handed=await submit(reentry,take)
   phase('handoff',handed)
@@ -1361,8 +1446,6 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
   assert.equal((await reopened.inbox.brief(dealId)).intake.permission,'allowed')
   assert.deepEqual(await reopened.caseTask(dealId),{...safe,note:'社内引取済み。送信・到達は未確認',
     action:'案件の連絡記録を確認してください',dueOn:null})
-  const receiptState={action:'receipts'}
-  const handoffId={state:'saved',requestId:assignment.requestId}
   let readContact,attributions=0
   if(salesAssigned){
     assert.deepEqual(await submit(reentry,receiptState,null),{state:'receipts',handoff:handoffId,
@@ -1685,7 +1768,7 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
   assert.deepEqual(rows.sort(compare),receipts.sort(compare))
 }
 
-async function crmWithdrawal(project,scenario='handoff',signIn=null,signInReviewer=null,signInDirector=null){
+async function crmWithdrawal(project,scenario='handoff',signIn=null,signInReviewer=null,signInDirector=null,transfer=false){
   assert.equal(typeof signIn==='function',['unassigned','desk','referral','workflow','project'].includes(scenario))
   const partnerLogin=evidenceOnly&&scenario==='referral'
   assert.equal(typeof signInReviewer==='function',partnerLogin||['desk','workflow'].includes(scenario))
@@ -1909,7 +1992,7 @@ async function crmWithdrawal(project,scenario='handoff',signIn=null,signInReview
     // Private archive writer only. auth.uid() remains the assigned sales owner.
     await first.sql('reset role')
     if(scenario==='workflow'){
-      await caseWorkflow(()=>session(project),left,right,crm,writer,sample,another,signIn,signInReviewer,signInDirector)
+      await caseWorkflow(()=>session(project),left,right,crm,writer,sample,another,signIn,signInReviewer,signInDirector,transfer)
       return
     }
     step='CRM draft claim'
@@ -2168,9 +2251,13 @@ console.log('PASS CRM desk: 3 real commits followed by synthetic late acknowledg
 }
 if(!evidenceOnly){
 await isolated((project,seller,admin,manager)=>crmWithdrawal(project,'workflow',seller,admin,manager),'both')
+// Use an independent live assignment for transfer. Resuming the stopped
+// contact cannot restore the previous consent or its two private receipts.
+if(salesAssigned)await isolated((project,seller,admin,manager)=>
+  crmWithdrawal(project,'workflow',seller,admin,manager,true),'both')
 console.log(recoveryOnly?'PASS assigned recovery / two backends, one consultation and one expired attempt. Stop and transfer closed old grants. Explicit referral pending after new login. No generation or reservation.':
   creativeHold?'PASS creative hold / original and revision, two expense records. One hold after lost acknowledgement. No adoption, publication or contact.':
   creativeRevision?'PASS creative revision / one CRM follow, next sales receipt queued only, revised copy independently adopted. Synthetic sale matched, actual cost and attribution unconfirmed, staged agreement rolled back. No publication or contact.':
-  assignedOnly?'PASS assigned workflow / #9 independent assignment, #11 isolated sales and creative tickets, three logins, independent adoption after reply loss. CRM follow and new login. Synthetic evidence only.':
+  assignedOnly?'PASS assigned workflow / #9 independent assignment, #11 isolated sales and creative tickets, three logins, independent adoption after reply loss. Two lost sales replies, one follow, exact receipts after login. Stop and transfer independently hid both. Synthetic evidence only.':
   'PASS case workflow / logged-in consultation, admission, shared claim, review, re-login, sales handoff, next action and stop. No live AI or contact.')
 }

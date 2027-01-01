@@ -4,6 +4,8 @@
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
 import type { StaffScope } from '../../src/lib/contracts/work'
+import { caseCampaign } from '../../src/lib/growth/campaign-case'
+import { createIssuedCampaignSource } from '../../src/lib/growth/creative-issuer'
 import { databaseTime } from '../../src/lib/growth/clock'
 import { createCaseCreativeHandoff } from '../../src/lib/growth/creative-handoff'
 import { createCreativeLibrary, type CreativeLibraryRecords } from '../../src/lib/growth/creative-library'
@@ -65,7 +67,7 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
   let switched=false,loseLookup=false,loseFinish=false,discarded=0
   let holdCommit=false,holdActions:unknown[]|undefined
   let transfer:AbortController|undefined
-  function connection(identify:Identify,expected:StaffScope,edition=initial,assets?:AssignedCreative['assets'],
+  function sources(expected:StaffScope,edition=initial,assets?:AssignedCreative['assets'],
     crm?:Pick<ExerciseDB,'query'>,publication?:AssignedCreative['publication'],media=records){
     const {assignment,event,writerLogin}=edition
     // These are synthetic source owners. Prove that the same transaction
@@ -192,6 +194,22 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       if(pin)checkCreativeCommit(tx,()=>pin.abort())
       return {campaign,event,assignment,record,product,policy:pilot,invalidated:pin?.signal??invalidated}
     }}
+    return {host,session,roster}
+  }
+  function readSummary(identify:Identify,expected:StaffScope,edition:typeof initial,assets:AssignedCreative['assets'],
+    crm:Pick<ExerciseDB,'query'>|undefined,publication:NonNullable<AssignedCreative['publication']>,media=records){
+    const source=createIssuedCampaignSource(async(login,selected)=>{
+      if(login.actor!==expected.actorId||selected!==dealId)return null
+      const {host,session}=sources(expected,edition,assets,crm,publication,media)
+      if(!host.quota)return null
+      const issued={dealId,invalidated,service:{...host,quota:host.quota}}
+      return {session,read:()=>approval===host.approval?issued:null}
+    },identify)
+    return caseCampaign(dealId,expected.actorId,source,identify)
+  }
+  function connection(identify:Identify,expected:StaffScope,edition=initial,assets?:AssignedCreative['assets'],
+    crm?:Pick<ExerciseDB,'query'>){
+    const {host,session,roster}=sources(expected,edition,assets,crm)
     const worker=connectCreativeService(session,host,dealId,identify,roster)
     if(!revise||edition===initial||expected.actorId!==reviewer.actorId)return worker
     const issuer=host.quota&&appointment?
@@ -583,7 +601,7 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
           summary:(identify:Identify,publication:NonNullable<AssignedCreative['publication']>,media:NonNullable<AssignedCreative['records']>)=>
             // Files use the existing authenticated asset owner. The
             // transaction-local invoice reader has no file permissions.
-            connection(identify,user,updated,createCreativeLibrary(inventory,login),crm,publication,media).desk.summary()})
+            readSummary(identify,user,updated,createCreativeLibrary(inventory,login),crm,publication,media)})
         return {approval:placements,usage:readDrafts,job:creativeTicket(updated.event,sales.actorId,campaignId),
           owner:subject(operator,sales),independent:subject(admin,reviewer),director:subject(manager,director)}
       }
@@ -647,7 +665,7 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       assert.ok(transferDuringRead)
       const issuer=randomUUID()
       let queries=0,restored=false
-      const summary=()=>connection(manager,director,updated,undefined,undefined,async(actorId,id)=>{
+      const summary=()=>readSummary(manager,director,updated,undefined,undefined,async(actorId,id)=>{
         assert.deepEqual([actorId,id],[director.actorId,dealId])
         ++queries
         if(queries===2){
@@ -655,7 +673,7 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
           restored=true
         }
         return {actorId,dealId,companyId:issuer,campaignId,campaignRevision:1,invalidated,source:null}
-      }).desk.summary()
+      })
       assert.deepEqual(await summary(),{state:'hold'})
       assert.deepEqual(await summary(),{state:'hidden'})
       assert.ok(restored&&!invalidated.aborted)
