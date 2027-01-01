@@ -41,3 +41,27 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
 +      const production={issued:exerciseIssuedCosts,drafts:[initialExpense,revisedExpense] as const,
          invalidated:AbortSignal.any([usageGrant.signal,endReview.signal,endUse.signal,registered.invalidated,
            photoDuty.invalidated,adPlacement.invalidated])}
+@@ -590,19 +595,19 @@
+           assert.ok(unverified.state==='hold'&&!('observation' in unverified)&&!unverified.canSpend)
+           await deniedReads()
+-          assert.deepEqual(checks,{placement:4,use:4,grants:3,files:3})
++          assert.deepEqual(checks,{placement:6,use:6,grants:5,files:5})
+           expectReads(1)
+           // Active approval for the registered photo cannot replace the
+           // absent signature, production allocation or accounting costs.
+           assert.deepEqual(await reopen().reconcile(dealId),unconfirmedCosts)
+-          assert.deepEqual(checks,{placement:5,use:5,grants:4,files:4})
++          assert.deepEqual(checks,{placement:7,use:7,grants:6,files:6})
+           expectReads(2)
+           endReview.abort()
+           assert.deepEqual(await readPlacement(manager,director),held)
+           endUse.abort()
+           assert.deepEqual(await readPlacement(manager,director),held)
+           await deniedReads()
+-          assert.deepEqual(checks,{placement:7,use:7,grants:5,files:4})
++          assert.deepEqual(checks,{placement:9,use:9,grants:7,files:6})
+           assert.deepEqual(await reopen().reconcile(dealId),unconfirmedCosts)
+-          assert.deepEqual(checks,{placement:8,use:8,grants:5,files:4})
++          assert.deepEqual(checks,{placement:10,use:10,grants:7,files:6})
+           expectReads(2)
+         }finally{records=previous}
