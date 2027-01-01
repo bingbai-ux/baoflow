@@ -427,7 +427,7 @@ test('期限切れの価格と再照会失敗を新規受付に転用しない�
 // browser record, selection, old session or cart is passed to the new reader.
 async function lostSession(){
   const d=customer(),port=d.open()
-  const {intent,confirmation,issued}=await prepare(port)
+  const {intent,confirmation,issued,pending}=await prepare(port)
   const link={...issued,actorId:actor,clientId:company,sourceId:deal,dealId:d.target,status:'accepted' as const}
   const prior=structuredClone([d.x,d.records,d.signed,d.basis,d.shop,intent])
   d.state.loseReply=true
@@ -439,8 +439,50 @@ async function lostSession(){
     queries.push(key)
     return {count:1,rows:[link]}
   }
-  return {...d,link,prior,intent,queries}
+  return {...d,link,prior,intent,queries,port,confirmation,pending}
 }
+
+test('担当側の受付と取消を別端末・再認証・元の番号照会で共通に再確認し、再送しない',async t=>{
+  type Data=Awaited<ReturnType<typeof lostSession>>
+  const changes:Record<string,(d:Data)=>void>={
+    '取消':d=>d.state.readIssued=async()=>({count:1,rows:[{...d.link,status:'cancelled'}]}),
+    '照会中に取消':d=>{
+      let reads=0
+      d.state.readIssued=async()=>({count:1,rows:[{...d.link,status:++reads%2?'accepted':'cancelled'}]})
+    },
+    '別の受付もある':d=>d.state.readIssued=async()=>({count:2,rows:[d.link,{...d.link,requestId:id(97)}]}),
+    '別本人':d=>d.link.actorId=id(97),
+    '別番号':d=>d.link.requestId=id(97),
+    '別の発行元':d=>d.link.proof='a'.repeat(64),
+    '欠測':d=>d.state.readIssued=async()=>null,
+    '読取失敗':d=>d.state.readIssued=async()=>{throw Error('staff only')},
+    '同額の別版':d=>{
+      for(const p of d.x.packets)p.snapshot.revision=id(99)
+      const r=d.records
+      r.agreement.snapshot.revision=r.offer.snapshot.revision=r.purchase.snapshot.agreement_revision=id(99)
+    },
+  }
+  for(const [name,change] of Object.entries(changes))await t.test(name,async()=>{
+    const d=await lostSession()
+    const {port,pending,intent,confirmation,state,rows}=d
+    const fresh=d.open()
+    const receipt={state:'review',requestId:pending.requestId,dealId:d.target,fingerprint:pending.fingerprint}
+    assert.deepEqual(await d.receipt(),receipt)
+    assert.deepEqual(await fresh.recover(pending),receipt)
+    assert.deepEqual(await port.status(pending.requestId),receipt)
+    change(d)
+    const before=structuredClone([d.x,d.records,d.signed,d.basis,d.shop,rows,intent,pending])
+    const local=d.open()
+    assert.deepEqual([await d.receipt(),await local.recover(pending),await port.status(pending.requestId)],
+      [{state:'held'},null,null])
+    for(const reader of [local,fresh,port]){
+      assert.equal((await reader.inspect()).state,'blocked')
+      assert.equal((await reader.accept(intent,confirmation)).state,'blocked')
+    }
+    assert.deepEqual([d.x,d.records,d.signed,d.basis,d.shop,rows,intent,pending],before)
+    assert.deepEqual([state.saves,state.issued,rows.length],[1,1,1])
+  })
+})
 
 test('別端末。元案件から同じ本人の確定した受付1件を照会。未送信の内容、旧注文、保存済み明細は不変',async()=>{
   const d=await lostSession()

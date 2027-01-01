@@ -204,40 +204,53 @@ export function recoverCaseHistory(transact:HistoryTransact,owner:ClientScope,so
 function receiptFromSource(transact:HistoryTransact,owner:ClientScope,sourceId:string,
   pending:ReorderRecovery|null):Promise<DraftReceipt|null>{
   return transact(async tx=>{
-    const viewed=await resolveHistory(tx,sourceId,owner)
-    if(viewed.state!=='ready') return null
-    const dealId=viewed.ctx.deal.id
-    const issued=pending??await issuedProof(tx,owner,sourceId,dealId)
-    if(!issued)return null
-    const {requestId,proof}=issued
-    const row=structuredClone(await tx.byRequest(requestId))
-    if(!storedReview(row,owner,dealId,requestId))return null
-    const {fingerprint}=row
-    if(pending && fingerprint!==pending.fingerprint)return null
-    const summary=priceQuantity(viewed,row.lines[0].quantity)
-    if(summary.state!=='summary' || summary.reason || summary.total===null || summary.comparison?.difference!==0 ||
-      !same(row.lines,summary.selections) || summary.sources[0].offer.price?.factoryReviewId!==undefined ||
-      await reviewFingerprint(summary)!==fingerprint ||
-      await comparison(row.historyReview,viewed.binding,requestId,fingerprint)!==proof)return null
-    // Recompute the version from the signed source. Old pending confirmations
-    // also require a valid proof binding that exact agreement and issuer.
-    if(pending){
-      const tag=await agreementTag(owner,viewed.original,tx.deliveryEdition)
-      if(await repeatSelection(sourceId,row.lines,tag)!==pending.selection &&
-        await repeatSelection(sourceId,row.lines)!==pending.selection)return null
-    }
-    // The assignment, receipt and clock must also hold at the end of the read.
-    if(!same(row,await tx.byRequest(requestId)))return null
-    if(!pending && !same(issued,await issuedProof(tx,owner,sourceId,dealId)))return null
-    const latest=await resolveHistory(tx,sourceId,owner)
-    if(latest.state!=='ready' || latest.binding!==viewed.binding ||
-      latest.ctx.choices[0].nowMs<viewed.ctx.choices[0].nowMs)return null
-    const until=latest.summary.sources[0].offer.price?.expiresAt
-    const now=tx.factoryNow?.()
-    if(!until || now===undefined || !Number.isSafeInteger(now) ||
-      now<latest.ctx.choices[0].nowMs || now>=Date.parse(until))return null
+    const row=await matchingDraft(tx,owner,sourceId,pending)
+    if(!row)return null
+    const {requestId,dealId,fingerprint}=row
     return {state:'review',requestId,dealId,fingerprint}
   })
+}
+
+// Where the issuer's record is available, it must corroborate every lookup.
+// An old device proof may narrow the match but can never override a cancellation.
+async function matchingDraft(tx:HistoryTransaction,owner:ClientScope,sourceId:string,
+  pending:ReorderRecovery|null,original?:{requestId:string;binding:string}){
+  const viewed=await resolveHistory(tx,sourceId,owner)
+  if(viewed.state!=='ready' || original && viewed.binding!==original.binding)return null
+  const dealId=viewed.ctx.deal.id
+  const checkIssuer=!pending || tx.readIssued!==undefined
+  const issued=checkIssuer?await issuedProof(tx,owner,sourceId,dealId):pending
+  if(!issued)return null
+  const {requestId,proof}=issued
+  if(original && original.requestId!==requestId ||
+     pending && (pending.requestId!==requestId || pending.proof!==proof))return null
+  const row=structuredClone(await tx.byRequest(requestId))
+  if(!storedReview(row,owner,dealId,requestId))return null
+  const {fingerprint}=row
+  if(pending && fingerprint!==pending.fingerprint)return null
+  const summary=priceQuantity(viewed,row.lines[0].quantity)
+  if(summary.state!=='summary' || summary.reason || summary.total===null || summary.comparison?.difference!==0 ||
+    !same(row.lines,summary.selections) || summary.sources[0].offer.price?.factoryReviewId!==undefined ||
+    await reviewFingerprint(summary)!==fingerprint ||
+    await comparison(row.historyReview,viewed.binding,requestId,fingerprint)!==proof)return null
+  // Recompute the version from the signed source. Old pending confirmations
+  // also require a valid proof binding that exact agreement and issuer.
+  if(pending){
+    const tag=await agreementTag(owner,viewed.original,tx.deliveryEdition)
+    if(await repeatSelection(sourceId,row.lines,tag)!==pending.selection &&
+      await repeatSelection(sourceId,row.lines)!==pending.selection)return null
+  }
+  // The assignment, receipt and clock must also hold at the end of the read.
+  if(!same(row,await tx.byRequest(requestId)))return null
+  if(checkIssuer && !same(issued,await issuedProof(tx,owner,sourceId,dealId)))return null
+  const latest=await resolveHistory(tx,sourceId,owner)
+  if(latest.state!=='ready' || latest.binding!==viewed.binding ||
+    latest.ctx.choices[0].nowMs<viewed.ctx.choices[0].nowMs)return null
+  const until=latest.summary.sources[0].offer.price?.expiresAt
+  const now=tx.factoryNow?.()
+  if(!until || now===undefined || !Number.isSafeInteger(now) ||
+    now<latest.ctx.choices[0].nowMs || now>=Date.parse(until))return null
+  return row
 }
 
 // Isolated server-side review. A ready selection is not a saved draft.
@@ -279,7 +292,9 @@ export async function reviewHistory(transact:HistoryTransact, sourceId:string, p
       },
       factoryNow:tx.factoryNow?.bind(tx),factoryVersions:tx.factoryVersions?.bind(tx),
       byRequest:async id=>{
-        const row=await tx.byRequest(id)
+        const row=mode==='receipt' && tx.readIssued!==undefined
+          ?await matchingDraft(tx,owner,sourceId,null,{requestId:id,binding})
+          :await tx.byRequest(id)
         if(mode!=='receipt' || !row)return row
         if(row.historyReview!==historyReview || row.target!==null || row.selectionKey!==selectionKey(lines) ||
           ('lines' in row && !same(row.lines,lines)) || ('state' in row && row.state!=='checked') ||
