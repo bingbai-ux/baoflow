@@ -195,7 +195,7 @@ try{
       // The customer UI and the synthetic issuer are independent patches.
       // The private test transport is never imported by an ordinary build.
       checks.push(['checkout-entry','src/components/portal/client-portal.tsx','32b0be1ab26a49c6c8f6e8fc23dc894484afe1f8','5911a5bde1e940578e477516a8c27e4de420c944'])
-      assert.equal(git(['rev-parse',tree+':src/lib/commerce/portal-originals.ts']),'f9b010212aa9d154e896cbba10de3ac48a64a5c2')
+      assert.equal(git(['rev-parse',tree+':src/lib/commerce/portal-originals.ts']),'0ed2a8c6694cc70c720568154d6fec25c2534a92')
       checks.push(['checkout-issuer','src/lib/commerce/portal-purchase.ts','43b78bd7e0d881cd3f44e42b5eacb29831525cb3','5f233aabe1219c506666b461b33024c5bf98c8b7'])
     }
     if(actions){

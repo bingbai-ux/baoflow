@@ -1,4 +1,4 @@
-// Isolated #9 cup journey only. These are *synthetic* adoption, price,
+// Isolated #9 cup journey only. These are *synthetic* assignment, adoption, price,
 // delivery and design permissions. A previous sale or a proof approval
 // does not grant any of them in a real account.
 import {confirmedReorderLine} from '../src/lib/commerce/confirmed-line.ts'
@@ -40,6 +40,8 @@ export function fixedPurchaseTerms(ctx,buyer,assignment,first){
 
   const subject={assignment,orderId,agreementId,agreementRevision,variantId,specRevision,quoteId}
   const period={validFrom:new Date(now).toISOString(),validUntil:agreementUntil}
+  /** @type {Records['destination']} */
+  const destination={subject,...period,revision:'exercise-destination-1',purpose:'reorder',status:'approved'}
   const key={sku:'DEMO-CUP-350-20',specRevision}
   const addressId='exercise-bulk-destination'
   /** @type {import('../src/lib/contracts/catalog.ts').Product} */
@@ -69,11 +71,12 @@ export function fixedPurchaseTerms(ctx,buyer,assignment,first){
     design,diagram:proof.diagram,proofVersion:'V2',proofDigest:latest.digest}
   // Freeze once before any checkout request. Reload separate copies so an
   // in-flight replacement cannot re-authorise itself on the next read.
+  /** @template T @param {T} record */
   const fixed=record=>{
     const frozen=JSON.stringify(record)
-    return ()=>JSON.parse(frozen)
+    return ()=>({complete:true,rows:[JSON.parse(frozen)]})
   }
-  return {adoption:fixed(adoption),pricing:fixed(pricing),reuse:fixed(reuse),
+  return {destination:fixed(destination),adoption:fixed(adoption),pricing:fixed(pricing),reuse:fixed(reuse),
     expected:{...key,priceRevision,packingRevision:orderId,
     unit:'個',quantity:100,design,delivery:{kind:'bulk',addressId}}}
 }

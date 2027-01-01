@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os'
 import {basename,dirname,join} from 'node:path'
 import {createConnection} from 'node:net'
 import {createInterface} from 'node:readline'
-import {portalOrderSql} from '../src/lib/commerce/portal-originals.ts'
+import {createPortalOwnerSource,portalBuyerSql,portalOrderSql} from '../src/lib/commerce/portal-originals.ts'
 import {stableStamp} from '../src/lib/commerce/checkout.ts'
 import {caseTransaction,caseId} from './fixtures/commerce-db.ts'
 
@@ -83,18 +83,12 @@ export function exerciseIssuer(store){
 // browser server may send fixed operations to its test process over a private
 // local socket. It never accepts a database address, query or credentials.
 const statement='select bao_spec.purchase_confirmation($1,$2,$3,$4,$5,$6) as confirmation'
-// These are independent fixture reads, never values from a customer action.
-function term(kind){
-  return async (sql,owner,subject)=>{
-    requireCase(same(sql.owner,owner)&&same(sql.assignment,subject.assignment))
-    const result=await sql.pinned(kind)
-    requireCase(same(result.record.subject,subject))
-    return result
-  }
-}
-/** @type {import('../src/lib/commerce/portal-originals.ts').PortalOwnerSource} */
-export const checkoutSource={
-  async ownerDb(owner,run){
+// Never use a publication from another SQL connection. Read the four
+// complete sets through #18's normal source, not a pre-computed cart.
+const connections=new WeakMap()
+/** @type {import('../src/lib/commerce/portal-originals.ts').PortalPublications} */
+export const checkoutPublications={
+  async ownerDb(owner,run,validate){
     const channel=createConnection(issuerPath())
     const stop=new AbortController()
     channel.on('error',()=>stop.abort())
@@ -112,21 +106,30 @@ export const checkoutSource={
       return response.value
     }
     try{
-      const assignment=await call('begin',owner)
-      const result=await run({
-        owner,assignment,
+      const origin=await call('begin',owner)
+      requireCase(origin.actorId===owner.actorId&&origin.clientId===owner.clientId)
+      /** @type {Parameters<typeof run>[0]} */
+      const connection={
         async query(sql,values){
-          if(sql===portalOrderSql){
-            requireCase(same(values,[assignment.sourceId,assignment.clientId,assignment.actorId]))
-            return {rows:[await call('order',null)]}
+          if(sql===portalOrderSql||sql===portalBuyerSql){
+            requireCase(same(values,[origin.sourceId,origin.clientId,origin.actorId]))
+            return {rows:[await call(sql===portalBuyerSql?'buyer':'order',null)]}
           }
           requireCase(sql===statement)
           return {rows:[{confirmation:await call('pair',values)}]}
         },
-        async pinned(kind){
-          return {record:await call(kind,null),invalidated:stop.signal}
-        },
-      })
+      }
+      connections.set(connection,{sourceId:origin.sourceId,call,invalidated:stop.signal})
+      let result
+      try{
+        result=await run(connection)
+        validate()
+      }catch(error){
+        // A known refusal is rolled back. Never retry or cancel a commit
+        // whose reply was lost: only a fresh receipt lookup may follow.
+        if(!stop.signal.aborted)await call('rollback',null)
+        throw error
+      }finally{connections.delete(connection)}
       await call('commit',null)
       return result
     }finally{
@@ -135,15 +138,12 @@ export const checkoutSource={
       channel.destroy()
     }
   },
-  async assignment(sql,owner,source){
-    const a=sql.assignment
-    requireCase(same(sql.owner,owner)&&a.actorId===owner.actorId&&a.clientId===owner.clientId&&a.sourceId===source)
-    const result=await sql.pinned('assignment')
-    requireCase(same(result.record,a))
-    return result
+  async current(sql,kind,sourceId){
+    const bound=connections.get(sql)
+    requireCase(bound&&sourceId===bound.sourceId&&['destination','adoption','pricing','reuse'].includes(kind))
+    const page=await bound.call(kind,null)
+    return {complete:page.complete,rows:page.rows,invalidated:bound.invalidated}
   },
-  adoption:term('adoption'),
-  pricing:term('pricing'),
-  reuse:term('reuse'),
   now:()=>Date.now(),
 }
+export const checkoutSource=createPortalOwnerSource(checkoutPublications)

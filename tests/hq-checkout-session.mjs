@@ -12,8 +12,8 @@ import {checkDocker,testEnv} from '../scripts/local-supabase-stack.mjs'
 import {bindPortalReorder} from '../src/lib/commerce/portal-reorder.ts'
 import {stableStamp} from '../src/lib/commerce/checkout.ts'
 import {beginDelivery} from '../src/lib/commerce/delivered-source.ts'
-import {createOwnerPortalAction,createOwnerPortalIssuer,portalOrderSql} from '../src/lib/commerce/portal-originals.ts'
-import {checkoutSource,issuerPath} from './hq-portal-issuer.mjs'
+import {createOwnerPortalAction,createOwnerPortalIssuer,createPortalOwnerSource,portalBuyerSql,portalOrderSql} from '../src/lib/commerce/portal-originals.ts'
+import {checkoutPublications,checkoutSource,issuerPath} from './hq-portal-issuer.mjs'
 import {fixedPurchaseTerms,purchaseRecords} from './hq-pricing.mjs'
 
 function requireFact(ok,step){
@@ -168,6 +168,8 @@ async function withdrawIssued(a,before,receipt){
   })
 }
 
+const grants=['destination','adoption','pricing','reuse']
+const sequence=['buyer','destination','order','adoption','pricing','reuse']
 async function serve(path,assignment,owner,first,terms,prior,recovery){
   const {sourceId,dealId}=assignment
   const {orderId}=prior
@@ -183,8 +185,10 @@ async function serve(path,assignment,owner,first,terms,prior,recovery){
     const send=value=>socket.write(JSON.stringify({ok:true,value})+'\n')
     const task=inSession(async db=>{
       let opened=false,read=false,wrote=false
-      const reads={assignment:0,order:0,adoption:0,pricing:0,reuse:0}
-      const checked=count=>Object.values(reads).every(n=>n===count)
+      const pinned=new Map()
+      let count=0
+      /** @param {number} times */
+      const checked=times=>count===times*sequence.length
       for await(const input of lines){
         requireFact(input.length<220000,'operation size')
         const [method,body]=JSON.parse(input)
@@ -192,11 +196,25 @@ async function serve(path,assignment,owner,first,terms,prior,recovery){
           requireFact(method==='begin'&&same(body,owner),'current owner')
           requireFact(await db.query(start(assignment),'owner on transaction')===true,'bound client')
           opened=true
-          send(assignment)
+          send({sourceId,clientId:assignment.clientId,actorId:assignment.actorId})
           continue
+        }
+        if(method==='rollback'){
+          requireFact(body===null&&await db.query('rollback;select true','refused purchase')===true,'private rollback')
+          if(wrote)aborted++
+          send(true)
+          return
         }
         if(method==='commit'){
           requireFact(read&&checked(2)&&body===null,'all sources rechecked')
+          const now=Date.now()
+          for(const kind of grants){
+            const current=terms[kind]()
+            const grant=current.rows[0]
+            requireFact(same(current,pinned.get(kind))&&grant.status==='approved'&&
+              Date.parse(grant.validFrom)<=now&&now<Date.parse(grant.validUntil),'publication at commit')
+          }
+          requireFact(now<Date.parse(first.a.expires_at)&&(!wrote||now<Date.parse(first.o.expires_at)),'current agreement and price')
           requireFact(await db.query('commit;select true','receipt commit')===true,'committed')
           if(wrote)accepted++
           // Simulate a lost acknowledgement only after the private transaction
@@ -205,16 +223,21 @@ async function serve(path,assignment,owner,first,terms,prior,recovery){
           send(true)
           return
         }
-        if(typeof method==='string'&&Object.hasOwn(reads,method)){
-          requireFact(body===null&&(read||method==='assignment')&&++reads[method]<=2,'fixed owner read')
-          if(method==='assignment')send(assignment)
-          else if(method==='order')send(await lockedOrder(db,assignment,first))
-          else send(terms[method]())
+        if(sequence.includes(method)){
+          requireFact(body===null&&!checked(2)&&method===sequence[count%sequence.length]&&(read||count<2),'ordered owner read')
+          const row=method==='buyer'?await lockedBuyer(db,assignment,first)
+            :method==='order'?await lockedOrder(db,assignment,first):terms[method]()
+          if(grants.includes(method))requireFact(row?.complete===true&&row.rows.length===1&&
+            same(row.rows[0].subject.assignment,assignment),'one assigned publication')
+          if(count<sequence.length)pinned.set(method,structuredClone(row))
+          else requireFact(same(row,pinned.get(method)),'unchanged owner source')
+          count++
+          send(row)
           continue
         }
         requireFact(method==='pair','no arbitrary operation')
         const [source,target,action]=body
-        requireFact(source===sourceId&&target===dealId&&reads.assignment>0&&
+        requireFact(source===sourceId&&target===dealId&&(count===2||checked(1))&&
           (action==='read'||read&&checked(1)&&!wrote),'inspection and evidence before transition')
         if(recovery&&action==='save'){
           requireFact(accepted===0&&!wrote,'no replay after a lost receipt')
@@ -266,14 +289,29 @@ function expectedOrder(first){
   return {...purchaseRecords(first),agreement,offer,quote,purchase}
 }
 
-async function lockedOrder(db,assignment,first){
+/** @param {string} sql @param {{sourceId:string,actorId:string,clientId:string}} assignment */
+function boundStatement(sql,assignment){
   const {sourceId,actorId,clientId}=assignment
   // Execute the actual fixed #18 statement inside the same transaction as
   // #9. psql carries one JSON value per row and rejects zero or two rows.
   const ids=[sourceId,clientId,actorId]
-  const statement=portalOrderSql.replace(/\$([123])\b/g,(_,n)=>uuid(ids[Number(n)-1]))
-  requireFact(!statement.includes('$'),'bound order parameters')
-  const row=await db.query(`select to_jsonb(r) from (${statement}) r`,'owner order and proof')
+  const statement=sql.replace(/\$([123])\b/g,(_,n)=>uuid(ids[Number(n)-1]))
+  requireFact(!statement.includes('$'),'bound owner parameters')
+  return `select to_jsonb(r) from (${statement}) r`
+}
+
+/** @param {ReturnType<typeof backend>} db @param {Parameters<typeof boundStatement>[1]} assignment
+ * @param {{a:{id:string,snapshot:{revision:string},expires_at:string}}} first */
+async function lockedBuyer(db,assignment,first){
+  const {actorId,clientId,sourceId}=assignment
+  const row=await db.query(boundStatement(portalBuyerSql,assignment),'owner quotation approval')
+  requireFact(same(row,{actorId,clientId,sourceId,agreementId:first.a.id,
+    agreementRevision:first.a.snapshot.revision,agreementUntil:first.a.expires_at}),'active buyer and quotation')
+  return row
+}
+
+async function lockedOrder(db,assignment,first){
+  const row=await db.query(boundStatement(portalOrderSql,assignment),'owner order and proof')
   requireFact(same(row.records,expectedOrder(first)),'source records')
   const rows=row.proofs
   requireFact(Array.isArray(rows)&&rows.length===1&&rows[0]?.role==='client'&&first.proof.role==='staff','buyer proof scope')
@@ -306,6 +344,43 @@ export async function verifyCustomerIssuer(ctx,buyer,session,first,after,origina
   const recovery=ctx.purchaseRecovery===true
   const service=await serve(path,assignment,buyer,first,terms,prior,recovery)
   after(()=>service.close())
+  const unavailable=createOwnerPortalAction(async()=>session,null)
+  requireFact((await unavailable(dealId,buyer.actorId,{action:'inspect'},company)).state==='held','no implicit publication')
+  // Omit each publication independently, then invalidate it after both
+  // reads but before commit.
+  // An unrelated failure, e.g. no matching buyer, must not pass this check.
+  for(const field of grants){
+    let missing=false
+    const incomplete=createOwnerPortalAction(async()=>session,createPortalOwnerSource({
+      ...checkoutPublications,
+      async current(sql,kind,origin){
+        if(kind!==field)return checkoutPublications.current(sql,kind,origin)
+        missing=true
+        return null
+      },
+    }))
+    requireFact((await incomplete(dealId,buyer.actorId,{action:'inspect'},company)).state==='held'&&missing,
+      'held missing '+field)
+    const stale=new AbortController()
+    let observed=0,refused=false
+    const source=createPortalOwnerSource({
+      ...checkoutPublications,
+      ownerDb:(who,run,validate)=>checkoutPublications.ownerDb(who,run,()=>{
+        stale.abort()
+        try{validate()}catch(error){refused=true;throw error}
+      }),
+      async current(sql,kind,origin){
+        const page=await checkoutPublications.current(sql,kind,origin)
+        if(!page||kind!==field)return page
+        observed++
+        return {...page,invalidated:AbortSignal.any([page.invalidated,stale.signal])}
+      },
+    })
+    const held=await createOwnerPortalIssuer(async()=>session,source).transact(buyer,dealId,async()=>true)
+      .then(()=>false,()=>true)
+    requireFact(held&&observed===2&&refused,'refused changed '+field)
+  }
+  requireFact(same(prior,await recorded()),'no receipt after refusal')
   const open=db=>bindPortalReorder(db,dealId,buyer.actorId,createOwnerPortalIssuer(async()=>db,checkoutSource))
   const action=createOwnerPortalAction(async()=>session,checkoutSource)
   const review=input=>action(dealId,buyer.actorId,input,company)
@@ -334,5 +409,5 @@ export async function verifyCustomerIssuer(ctx,buyer,session,first,after,origina
   requireFact(same(service.audit(),{accepted:recovery?1:2,aborted:0,lost:recovery?1:0,errors:0}),'no extra issuance')
   requireFact(!(await client.auth.signOut({scope:'local'})).error,'second sign out')
   if(recovery)console.log('PASS HQ withdrawal / prior cancellation held with zero receipts inside rolled back savepoint. Issued first: lost reply, fresh lookup, exactly one confirmed record then one committed withdrawal. Inspection unchanged.')
-  console.log('PASS HQ assigned purchase / locked order and customer proof, 100 units 2787 JPY, 5000 held. One receipt, fresh lookup, cancellation preserved original. Synthetic adoption, pricing and reuse only.')
+  console.log('PASS HQ assigned purchase / approved buyer, locked order and proof, 100 units 2787 JPY, 5000 held. One receipt, fresh lookup, cancellation preserved original. Synthetic destination, adoption, pricing and reuse each held on withdrawal.')
 }
