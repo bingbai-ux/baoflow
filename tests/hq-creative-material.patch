@@ -42,14 +42,22 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
 +      assert.deepEqual(requestedBy,[sales.actorId,...Array(7).fill(reviewer.actorId)])
        // Remember only the file edition already checked in this case. Never
        // reuse the reviewer's grant or choose a different file by recency.
-@@ -591,5 +597,5 @@
+@@ -502,5 +508,7 @@
+         assert.deepEqual([actor,deal,id],[director,dealId,campaignId])
+       }
++      const photo=cup.registeredPhoto(registered,material)
+       const inventory:CreativeLibraryRecords={
++        reviewUse:photo.reviewUse,
+         async permissions(actor,deal,id){
+           checks.grants++
+@@ -591,5 +599,5 @@
        }
        const proposal={...execution,placement:captured}
 -      const production={drafts:[initialExpense,revisedExpense] as const,
 +      const production={showCase,issued:exerciseIssuedCosts,drafts:[initialExpense,revisedExpense] as const,
          invalidated:AbortSignal.any([usageGrant.signal,endReview.signal,endUse.signal,registered.invalidated,
            photoDuty.invalidated,adPlacement.invalidated])}
-@@ -630,19 +636,21 @@
+@@ -630,22 +638,25 @@
            assert.ok(unverified.state==='hold'&&!('observation' in unverified)&&!unverified.canSpend)
            await deniedReads()
 -          assert.deepEqual(checks,{placement:4,use:4,grants:3,files:3})
@@ -75,3 +83,7 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
 +          assert.deepEqual(checks,{placement:13,use:13,grants:10,files:9})
            expectReads(2)
          }finally{records=previous}
+       })
++      photo.complete()
+       const unchanged=await connection(manager,director,updated).store.current(director,campaignId)
+       assert.deepEqual({version:unchanged?.version,link:unchanged?.link},before)

@@ -282,9 +282,9 @@ test('紹介で初回を支援、本人が再注文、一部返品と別商品�
       if(!grant)return null
       audits.push(query.viewer.role)
       if(amendment){amendment=false;correction++;supersede()}
-      const {selfOrder,agreedLine}=f.source
+      const {selfOrder,readIssued,agreedLine}=f.source
       return {subject:grant.subject,invalidated:grant.stop.signal,consent:consent.signal,
-        buyer:f.buyer,repeat:f.second,source:{selfOrder,agreedLine}}
+        buyer:f.buyer,repeat:f.second,source:{selfOrder,readIssued,agreedLine}}
     })
     const reader={
       confirmedReorder,
@@ -336,7 +336,13 @@ test('紹介で初回を支援、本人が再注文、一部返品と別商品�
     assert.equal(correction,1)
     await pastEdition()
     assert.deepEqual(await desk(repeat),after,'the same return is deducted exactly once')
-    // Remove only the link to self-service, then the separate buyer line.
+    // A cancelled issuance must not rewrite sales. A separate loss of the
+    // self-service record or grant also leaves the order channel unverified.
+    const cancelledReceipt={...f.issued.rows[0],status:'cancelled'}
+    f.issued.rows=[cancelledReceipt]
+    f.receipt.abort()
+    const noReceipt=await desk(repeat)
+    assert.deepEqual([noReceipt.bookedJpy,noReceipt.selfJpy,noReceipt.orders[1].channel],[4966,null,'unknown'])
     f.self.abort()
     const unlinked=await desk(repeat)
     assert.deepEqual([unlinked.bookedJpy,unlinked.selfJpy,unlinked.orders[1].channel],[4966,null,'unknown'])

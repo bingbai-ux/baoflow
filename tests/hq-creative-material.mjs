@@ -65,6 +65,36 @@ export async function prepareCupMaterials(product,active,originals,assets){
   }
   return {
     reader:scoped(source),
+    // The approved photo is an actual private generation in the local
+    // exercise. Its director permission has its own edition and lifetime.
+    /** @param {Files} files @param {Files['materials'][number]} material */
+    registeredPhoto(files,material){
+      assert.deepEqual(files.subject,subject)
+      assert.equal(files.materials.length,1)
+      const {reference,revision,kind,sha256}=files.materials[0]
+      assert.deepEqual({reference,revision,kind,sha256,permissionRevision:2},material)
+      assert.equal(kind,'photo')
+      const lifetime=new AbortController()
+      const record={...use,materials:[structuredClone(material)],
+        invalidated:AbortSignal.any([lifetime.signal,files.invalidated])}
+      const read=bindCupReviewUse(product,{catalog:store,async current(viewer,deal,id){
+        return viewer.actorId===campaign.directorId&&deal===subject.dealId&&id===subject.campaignId?[record]:null
+      }})
+      /** @type {AbortSignal[]} */
+      const checks=[]
+      /** @type {NonNullable<Reader['reviewUse']>} */
+      const reviewUse=async(actor,deal,id,grant)=>{
+        const verified=await read(actor,deal,id,grant)
+        if(verified)checks.push(verified.invalidated)
+        return verified
+      }
+      return {reviewUse,complete(){
+        assert.ok(checks.length>0)
+        lifetime.abort()
+        assert.ok(checks.every(signal=>signal.aborted))
+        console.log('PASS HQ adopted material / registered private photo, director login, same cup drawing and paper. Internal review only.')
+      }}
+    },
     /** @param {(reader:Reader)=>Promise<unknown>} inspect @param {unknown} held */
     async verify(inspect,held){
       assert.equal(accepted.length,1)
