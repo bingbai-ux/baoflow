@@ -97,11 +97,19 @@ export function draftFactoryCup(selected:CupCatalogRow<'approved'>, pdf:Uint8Arr
 // Film dimensions describe a roll. The quotation unit is a separate,
 // explicit field on every reading, including the factory minimum.
 export type FilmCatalogRow=CupCatalogRow<Origin> & Readonly<{quantityUnit:QuantityUnit}>
-export async function draftFactoryFilm(row:FilmCatalogRow,pdf:Uint8Array|null,reading:Reading<Origin>,
+async function filmEvidence(scope:'comparison'|'candidate',row:FilmCatalogRow,pdf:Uint8Array|null,reading:Reading<Origin>,
   specification:PackageSpec,minimumUnits:number){
   if((row.kind!=='synthetic' && row.kind!=='approved') || !position(minimumUnits) || !isQuantityUnit(row.quantityUnit) ||
     specification.schema_version!==1 || specification.template!=='film' || specification.extra.length ||
-    specIssues(specification).length || !same(cleanSpec(specification),specification))return hold('value')
+    (scope==='comparison' && specIssues(specification).length) ||
+    !same(cleanSpec(specification),specification))return hold('value')
+  if(scope==='candidate'){
+    // The roll construction can be read before the drawing arrives. No
+    // machine, winding, print or food-use condition is inferred from it.
+    const {layers,width,thickness}=specification.fields
+    if(specification.drawing!==null || typeof layers!=='string' || !named(layers) || layers==='要確認' ||
+      typeof width!=='number' || typeof thickness!=='number')return hold('value')
+  }
   return draft(row.kind,row,pdf,reading,(_,source)=>{
     const fields=new Set([...Object.keys(specification.fields),'minimumUnits'])
     const columns=new Set<number>()
@@ -125,4 +133,13 @@ export async function draftFactoryFilm(row:FilmCatalogRow,pdf:Uint8Array|null,re
     }
     return fields.size ? hold('unreadable') : {state:'draft'} as const
   })
+}
+
+export function draftFactoryFilm(row:FilmCatalogRow,pdf:Uint8Array|null,reading:Reading<Origin>,
+  specification:PackageSpec,minimumUnits:number){
+  return filmEvidence('comparison',row,pdf,reading,specification,minimumUnits)
+}
+
+export function draftFilmCandidate(...args:Parameters<typeof draftFactoryFilm>){
+  return filmEvidence('candidate',...args)
 }

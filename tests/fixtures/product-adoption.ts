@@ -4,7 +4,8 @@ import { PDFDocument } from 'pdf-lib'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { factoryPacking, paperCup } from './standard-cup'
 import type { CupCatalogRow, CupCatalogCell } from '../../src/lib/product/catalog-evidence'
-import { bindCupCatalog, type CupCatalogStore, type CupCatalogOriginal } from '../../src/lib/product/catalog-adoption'
+import { bindCupCatalog, type CupCatalogStore, type CupCatalogOriginal, type FilmCatalogOriginal } from '../../src/lib/product/catalog-adoption'
+import { emptySpec } from '../../src/lib/process/package-spec'
 import { sampleD1 } from '../../src/lib/product/catalog'
 
 export const otherId='20000000-0000-4000-8000-000000000012'
@@ -26,6 +27,24 @@ export async function book() {
   const first=line(a,['350','90','55','110','0.35','320'])
   const second=line(b,['400','90','60','120','0.40','320'])
   return {a,b,bytes,first,second,reading:{from:2,to:2,cells:[...second,...first]}}
+}
+
+export async function filmProposal(){
+  // A separate synthetic supplier row, including its actual source bytes.
+  const id=(n:number)=>'40000000-0000-4000-8000-'+String(n).padStart(12,'0')
+  const file=await PDFDocument.create(),page=file.addPage()
+  page.drawText('SKU   layers   width mm   thickness micron   minimum kg',{y:700})
+  page.drawText('FILM-350   PET/PE   350.0   60   100',{y:675})
+  const pdf=await file.save()
+  const row={kind:'synthetic' as const,factoryId:id(1),version:'F1',sha256:digest(pdf),page:1,row:2,
+    sku:'FILM-350',specRevision:id(2),quantityUnit:'kg' as const}
+  const cells=['layers','width','thickness','minimumUnits'].map((field,i)=>({...row,field,column:i+2,
+    unit:['','mm','µm','kg'][i],value:['PET/PE','350.0','60','100'][i],legible:true}))
+  const fields={layers:'PET/PE',width:350,thickness:60}
+  const proposal:FilmCatalogOriginal={id:id(3),current:true,published:true,purpose:'film-comparison',
+    validFrom:'2026-01-01T00:00:00Z',expiresAt:'2100-01-01T00:00:00Z',pdf,row,reading:{from:1,to:1,cells},
+    diagram:null,specification:{...emptySpec('film'),fields},minimumUnits:100}
+  return {proposal,cells,fields,id}
 }
 
 export async function adoptedCup(drawingDigest='9'.repeat(64)){

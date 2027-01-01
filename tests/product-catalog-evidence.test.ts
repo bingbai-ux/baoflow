@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { adoptedCup, book, otherId, digest } from './fixtures/product-adoption'
+import { adoptedCup, book, otherId, digest, filmProposal } from './fixtures/product-adoption'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { CupDesigner } from '../src/components/product/cup-designer'
 import { buyer, factoryPacking, paperCup, priceBook } from './fixtures/standard-cup'
 import { draftCupCatalog, type CupCatalogCell } from '../src/lib/product/catalog-evidence'
-import { bindCupCatalog, readCustomerCupQuote, readCustomerCupStudio, readPrintAdoption, type CupCatalogCandidate,
-  type CupCatalogStore, type CustomerCupStudioSource } from '../src/lib/product/catalog-adoption'
+import { bindCupCatalog, bindFilmCatalog, readCustomerCupQuote, readCustomerCupStudio, readPrintAdoption, type CupCatalogCandidate,
+  type CupCatalogStore, type CustomerCupStudioSource, type FilmCatalogOriginal, type FilmCatalogStore } from '../src/lib/product/catalog-adoption'
 import { inspectCup, inspectQuoteCup, sampleD1 } from '../src/lib/product/catalog'
 import { cupMesh } from '../src/lib/product/geometry'
 import { designForQuote, quoteArtwork, revise } from '../src/lib/product/artwork'
@@ -151,6 +151,69 @@ test('管理者が図面前の規格・素材・箱を同じカタログに一�
   source=null
   assert.equal((await candidate(save)).state,'held')
   assert.equal(writes,1)
+})
+
+test('フィルムの材質・幅・厚みと最低数量を一度登録。図面前の候補は比較や採用に使えない',async()=>{
+  const {proposal,cells,fields,id}=await filmProposal()
+  let actor=id(4),role='sales',reads=0,writes=0,decisions=0
+  let source:FilmCatalogOriginal|null=proposal,entry:Awaited<ReturnType<FilmCatalogStore['read']>>=null
+  const db={auth:{getUser:async()=>({data:{user:{id:actor}}})},
+    from:()=>({select:()=>({eq:()=>({count:1,data:[{id:actor,role}]})})})} as unknown as SupabaseClient
+  const store:FilmCatalogStore={
+    proposal:async key=>{reads++;return key===proposal.id?source:null},
+    read:async key=>{reads++;return key===proposal.id?entry:null},forQuote:async()=>null,
+    async register(expected,by){
+      assert.equal(by,id(4))
+      assert.deepEqual(expected,proposal)
+      assert.equal(entry,null)
+      writes++
+      entry={original:structuredClone(expected),decision:null}
+      throw Error('lost acknowledgement')
+    },
+    decide:async()=>{decisions++;return 'conflict'},
+  }
+  const {candidate,review}=bindFilmCatalog(db,store)
+  const preview={id:proposal.id,action:'inspect'} as const
+  assert.equal((await candidate(preview)).state,'held')
+  role='client'
+  assert.equal((await candidate(preview)).state,'held')
+  assert.equal(reads,0)
+  role='admin'
+  const first=await candidate(preview)
+  assert.equal(first.state,'candidate')
+  assert.deepEqual(first.spec.fields,fields)
+  assert.deepEqual([first.spec.unit,first.spec.minimumUnits],['kg',100])
+  assert.ok(first.spec.pendingFields.includes('図面番号・版・参照位置'))
+  assert.doesNotMatch(JSON.stringify(first),/factoryId|sha256|pdf|reading|factory_response/)
+  const save={id:proposal.id,action:'register',candidateKey:first.candidateKey} as const
+  actor=id(5)
+  assert.equal((await candidate(save)).state,'held')
+  actor=id(4)
+  for(const patch of [{row:3},{version:'F2'},{factoryId:id(6)},{quantityUnit:'m'},{value:'PP'},{legible:false}]){
+    source={...proposal,reading:{...proposal.reading,cells:[{...cells[0],...patch},...cells.slice(1)]}}
+    assert.equal((await candidate(preview)).state,'held')
+  }
+  source={...proposal,pdf:null}
+  assert.equal((await candidate(preview)).state,'held')
+  source={...proposal,reading:{...proposal.reading,cells:cells.slice(0,-1)}}
+  assert.equal((await candidate(preview)).state,'held')
+  source={...proposal,expiresAt:'2099-01-01T00:00:00Z'}
+  assert.equal((await candidate(save)).state,'held')
+  assert.equal(writes,0)
+  source=proposal
+  assert.equal((await candidate(save)).state,'unknown')
+  const recovered=await bindFilmCatalog(db,store).candidate(preview)
+  assert.deepEqual(recovered,{...first,state:'registered'})
+  assert.deepEqual(await candidate(save),recovered)
+  assert.deepEqual([recovered.drawingVerified,recovered.physicalVerified,recovered.rightsVerified,
+    recovered.purchase,recovered.manufacture,recovered.publish],[false,false,false,false,false,false])
+  const checked=await review(preview)
+  assert.equal(checked.state,'review')
+  assert.equal(checked.checked.state,'held')
+  assert.equal((await review({id:proposal.id,action:'adopt',reviewKey:checked.reviewKey})).state,'held')
+  source=null
+  assert.equal((await candidate(preview)).state,'held')
+  assert.deepEqual([writes,decisions],[1,0])
 })
 
 test('登録済み紙カップの図面と許可は別版に追加し、採用後も見積の指定と元の登録を照合する',async()=>{

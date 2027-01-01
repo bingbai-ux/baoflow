@@ -9,7 +9,7 @@ import { cleanSpec, specIssues, type PackageSpec } from '../process/package-spec
 import { validQuantity } from '../process/offer-format'
 import { readProductionCheck } from './packing-check'
 import { inspectQuoteCup, matchesCatalogMaterial, productTimestamp, type CupDetail, type CupMaterial, type CupRevision } from './catalog'
-import { draftFactoryCup, draftFactoryFilm, type CupCatalogCell, type CupCatalogRow, type FilmCatalogRow } from './catalog-evidence'
+import { draftFactoryCup, draftFactoryFilm, draftFilmCandidate, type CupCatalogCell, type CupCatalogRow, type FilmCatalogRow } from './catalog-evidence'
 import { selectedCupLine, type CupLineKey, type CupLineSelection } from './catalog-selection'
 import { selectedFilmLine, type FilmLineKey, type FilmSelection } from './film-order'
 
@@ -51,14 +51,16 @@ interface CatalogDecisions<T extends CatalogBasis> {
   decide?(expected:Entry<T>, decision:Decision):Promise<'saved'|'conflict'>
 }
 export type CupCatalogCandidate=CupCatalogOriginal & Readonly<{material:CupMaterial;carton:CupRevision['carton']}>
-export interface CupCatalogStore extends CatalogDecisions<CupCatalogOriginal> {
+interface CatalogRegistration<T extends CatalogBasis>{
   // The same unique, current supplier proposal before and after registration.
-  // Resolve the catalog item, material and carton by their keys, never by name.
-  proposal?(id:string):Promise<CupCatalogCandidate|null>
+  // Resolve the catalog item and material by their keys, never by name.
+  proposal?(id:string):Promise<T|null>
   // Under the same lock recheck admin, live proposal, any linked registration
   // and absence of an entry at the new ID.
   // Insert once into read() with decision:null. Never replace a row or decide.
-  register?(expected:CupCatalogCandidate,actorId:string):Promise<'saved'|'conflict'>
+  register?(expected:T,actorId:string):Promise<'saved'|'conflict'>
+}
+export interface CupCatalogStore extends CatalogDecisions<CupCatalogOriginal>, CatalogRegistration<CupCatalogCandidate> {
   // The existing quote-side record must pin a decision, never locate it by dimensions.
   forQuote(key:CupLineKey):Promise<readonly Link[]|null>
 }
@@ -386,7 +388,12 @@ type CandidateIntent=Readonly<{id:string} & (
 
 // Record the supplier specification in the ordinary catalog. No studio
 // measurements, drawing or rights decision are required to register it.
-async function cupCandidate(db:SupabaseClient,store:CupCatalogStore|null|undefined,input:CandidateIntent) {
+async function catalogCandidate<O extends CatalogBasis,T extends O,S>(
+  db:SupabaseClient,store:(CatalogDecisions<O>&CatalogRegistration<T>)|null|undefined,input:CandidateIntent,
+  kind:'cup-candidate'|'film-candidate',
+  inspectCandidate:(o:T,source:CatalogDecisions<O>)=>Promise<{state:'checked'}|ReturnType<typeof held>|null>,
+  summary:(o:T)=>S,
+  linked?:(o:T,source:CatalogDecisions<O>)=>Promise<boolean>) {
   const unknown={state:'unknown',...restricted} as const
   let writing=false
   try {
@@ -397,18 +404,18 @@ async function cupCandidate(db:SupabaseClient,store:CupCatalogStore|null|undefin
     const actorId=await admin(db)
     if(!actorId)return held('selection')
     const original=structuredClone(await store.proposal(originalId))
-    if(!original||original.id!==originalId||!original.material||'decision' in original)return held('source')
-    const issue=original.registration===undefined?await inspectSpecification(original):await inspect(original,store)
+    if(!original||original.id!==originalId||'decision' in original)return held('source')
+    const issue=await inspectCandidate(original,store)
     if(issue?.state==='held')return issue
     const {pdf,...metadata}=original
-    // inspectSpecification has already compared the bytes to row.sha256.
-    const candidateKey=fingerprint(['cup-candidate',actorId,metadata])
+    // Both readers have already compared the bytes to row.sha256.
+    const candidateKey=fingerprint([kind,actorId,metadata])
     if(request.action==='register'&&request.candidateKey!==candidateKey)return held('changed')
     const entry=structuredClone(await store.read(originalId))
     const pending={original,decision:null}
     if(entry!==null&&!same(entry,pending))return held('changed')
     const current=async(expected:typeof entry)=>same(original,structuredClone(await store.proposal!(originalId)))&&
-      same(expected,structuredClone(await store.read(originalId)))&&await matchesRegistration(original,store)&&
+      same(expected,structuredClone(await store.read(originalId)))&&(!linked||await linked(original,store))&&
       actorId===await admin(db)&&
       same(request,input)&&currentCatalog(original)
     if(!pdf||!await current(entry))return held('changed')
@@ -419,11 +426,19 @@ async function cupCandidate(db:SupabaseClient,store:CupCatalogStore|null|undefin
       if(result==='conflict')return held('changed')
       if(result!=='saved'||!await current(pending))return unknown
     }
-    const {material}=original
-    return {state:entry||writing?'registered':'candidate',candidateKey,...restricted,
-      spec:{...specificationSummary(original),material:{revision:material.revision,name:material.name,
-        coating:material.coating,thickness:material.thickness,gramsPerSqM:material.gramsPerSqM}}} as const
+    return {state:entry||writing?'registered':'candidate',candidateKey,...restricted,spec:summary(original)} as const
   }catch{return writing?unknown:held('source')}
+}
+
+function cupCandidate(db:SupabaseClient,store:CupCatalogStore|null|undefined,input:CandidateIntent){
+  return catalogCandidate(db,store,input,'cup-candidate',async(original,source)=>{
+    if(!original.material)return held('source')
+    return original.registration===undefined?inspectSpecification(original):inspect(original,source)
+  },original=>{
+    const {material}=original
+    return {...specificationSummary(original),material:{revision:material.revision,name:material.name,
+      coating:material.coating,thickness:material.thickness,gramsPerSqM:material.gramsPerSqM}}
+  },matchesRegistration)
 }
 
 /** Server composition only. A missing store cannot enable writes or reuse. */
@@ -465,7 +480,7 @@ export type FilmCatalogOriginal=CatalogBasis & Readonly<{
   specification:PackageSpec;diagram:Drawing|null;minimumUnits:number
 }>
 type FilmLink=Readonly<{key:FilmLineKey;decision:Decision}>
-export interface FilmCatalogStore extends CatalogDecisions<FilmCatalogOriginal>{
+export interface FilmCatalogStore extends CatalogDecisions<FilmCatalogOriginal>, CatalogRegistration<FilmCatalogOriginal>{
   // The exact decision retained when the quote was prepared, not a newly
   // constructed link to whichever document happens to be current now.
   forQuote(key:FilmLineKey):Promise<readonly FilmLink[]|null>
@@ -484,6 +499,19 @@ async function inspectFilm(o:FilmCatalogOriginal){
 
 export function bindFilmCatalog(db:SupabaseClient,store?:FilmCatalogStore|null){
   const decisions=catalogDecisions(db,store,inspectFilm)
+  async function candidate(input:CandidateIntent){
+    const result=await catalogCandidate(db,store,input,'film-candidate',async o=>{
+      if(o.purpose!=='film-comparison'||o.diagram!==null||!o.pdf||!o.reading||!o.current||!o.published)return held('source')
+      if(!currentCatalog(o))return held('expired')
+      const draft=await draftFilmCandidate(o.row,o.pdf,o.reading,o.specification,o.minimumUnits)
+      return draft.state==='draft'?null:held(draft.reason==='source'?'source':'specification')
+    },({row,specification,minimumUnits})=>{
+      const {layers,width,thickness}=specification.fields
+      return {sku:row.sku,specRevision:row.specRevision,unit:row.quantityUnit,minimumUnits,
+        fields:{layers,width,thickness},pendingFields:specIssues(specification)}
+    })
+    return {...result,...filmOnly}
+  }
   async function review(intent:Intent){
     return {...await decisions.review(intent),...filmOnly}
   }
@@ -511,5 +539,5 @@ export function bindFilmCatalog(db:SupabaseClient,store?:FilmCatalogStore|null){
       return {state:'adopted',decisionId:decision.id,questions:line.questions,...filmOnly} as const
     }catch{return blocked}
   }
-  return {review,read}
+  return {review,read,candidate}
 }
