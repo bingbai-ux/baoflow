@@ -210,7 +210,8 @@ async function isolated(run,withLogin=false){
     const {project,status}=inspectStack(sandbox.workdir)
     assert.match(project,/^bao-check-[a-f0-9]{12}$/)
     if(withLogin)await run(project,await fixtureStaff(status,sales),
-      withLogin==='both'?await fixtureStaff(status,reviewer):null)
+      withLogin==='both'?await fixtureStaff(status,reviewer):null,
+      withLogin==='both'&&assignedOnly&&!recoveryOnly?await fixtureStaff(status,director):null)
     else await run(project)
   }catch{
     throw Error('Growth PostgreSQL check stopped at '+step+'. Raw database output withheld.')
@@ -849,7 +850,7 @@ async function installAssigned(left){
   const {readFileSync}=await import('node:fs')
   const {createHash}=await import('node:crypto')
   const pins={
-    'scripts/perf/jobs/draft.sql': 'eb5e17a532083ab15eb13360f1f13e0b7e7f25101bbea8d8d76cc9417833ccba',
+    'scripts/perf/jobs/draft.sql': 'e49fb087e32d2773d4b4e1c4fbfe67e4fd4654001b108a69c8885d804862525c',
     'scripts/phase1/sales-scope.sql': '494df14fab24a31216ab6a1f894ba93ad0effe9c4e700caf6b1eda5044f90872'
   }
   await setupJobs(left)
@@ -1033,7 +1034,7 @@ async function caseRecovery(left,right,writer,sample,signIn,signInReviewer){
   await admin.signOut()
 }
 
-async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer){
+async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer,signInDirector){
   const {workflowStore}=require('./fixtures/growth-workflow.ts')
   const {paperCup}=require('./fixtures/standard-cup.ts')
   const {createSalesRuntime}=require('../src/lib/growth/sales-runtime.ts')
@@ -1190,6 +1191,15 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   phase('review',verdict)
   assert.deepEqual(verdict,saved)
   assert.deepEqual(await submit(independent,open),denied)
+  let creativeId=null
+  if(assignedOnly){
+    const {exerciseCreativeCase}=require('./fixtures/growth-creative-pg.ts')
+    const manager=await signInDirector()
+    try{
+      step='case / creative admission, independent adoption and original receipt'
+      creativeId=await exerciseCreativeCase(left,sample,operator.identify,independent.identify,manager.identify)
+    }finally{await manager.signOut()}
+  }
   await independent.signOut()
   assert.equal((await asReviewer.inbox.openReview(dealId)).state,'hold')
   step='case / original operator signs out before reading'
@@ -1301,10 +1311,13 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   if(!assignedOnly)assert.equal(attempts,1)
   assert.equal(calls,before+1)
   const {rows}=await left.query("select status,attempts,result_id from bao_jobs.work where kind='draft'")
-  assert.deepEqual(rows,[{status:'done',attempts:1,result_id:assignment.requestId}])
+  const expected=[assignment.requestId]
+  if(assignedOnly){assert.ok(creativeId);expected.push(creativeId)}
+  assert.deepEqual(rows.sort((a,b)=>a.result_id.localeCompare(b.result_id)),
+    expected.sort((a,b)=>a.localeCompare(b)).map(result_id=>({status:'done',attempts:1,result_id})))
 }
 
-async function crmWithdrawal(project,scenario='handoff',signIn=null,signInReviewer=null){
+async function crmWithdrawal(project,scenario='handoff',signIn=null,signInReviewer=null,signInDirector=null){
   assert.equal(typeof signIn==='function',['unassigned','desk','referral','workflow','project'].includes(scenario))
   assert.equal(typeof signInReviewer==='function',['desk','workflow'].includes(scenario))
   const reopen=scenario==='reopen'
@@ -1342,6 +1355,7 @@ async function crmWithdrawal(project,scenario='handoff',signIn=null,signInReview
       ${seed}
       update profiles set role='sales' where id='${sales.actorId}';
       update profiles set role='admin' where id='${reviewer.actorId}';
+      ${signInDirector?"update profiles set role='admin' where id='"+director.actorId+"';":''}
       insert into clients(id,company_name) values('${account.clientId}','${account.name}');
       insert into client_contacts(client_id,name,email,is_primary)
         values('${account.clientId}','模擬受付','inquiry@example.invalid',true);
@@ -1472,7 +1486,7 @@ async function crmWithdrawal(project,scenario='handoff',signIn=null,signInReview
     // Private archive writer only. auth.uid() remains the assigned sales owner.
     await first.sql('reset role')
     if(scenario==='workflow'){
-      await caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer)
+      await caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer,signInDirector)
       return
     }
     step='CRM draft claim'
@@ -1729,8 +1743,8 @@ await isolated(project=>crmWithdrawal(project,'lateDesk'))
 console.log('PASS CRM desk: 3 real commits followed by synthetic late acknowledgements. No success or content in replies. Same receipt and next task on 2 backends from reservation through handoff, one generation, one verdict, 2 units. Sandbox removed.')
 }
 if(!evidenceOnly){
-await isolated((project,seller,admin)=>crmWithdrawal(project,'workflow',seller,admin),'both')
+await isolated((project,seller,admin,manager)=>crmWithdrawal(project,'workflow',seller,admin,manager),'both')
 console.log(recoveryOnly?'PASS assigned recovery / two backends, one consultation and one expired attempt. Stop and transfer closed old grants. Explicit referral pending after new login. No generation or reservation.':
-  assignedOnly?'PASS assigned workflow / #9 independent assignment, #11 targeted ticket, #16 single charge, CRM follow and new login. Synthetic evidence only.':
+  assignedOnly?'PASS assigned workflow / #9 independent assignment, #11 isolated sales and creative tickets, three logins, independent adoption after reply loss. CRM follow and new login. Synthetic evidence only.':
   'PASS case workflow / logged-in consultation, admission, shared claim, review, re-login, sales handoff, next action and stop. No live AI or contact.')
 }

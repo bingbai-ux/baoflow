@@ -1,11 +1,11 @@
 import { sameProduct } from '../contracts/catalog'
 import type { StaffScope } from '../contracts/work'
-import { stableRecord } from './archive'
+import { stableRecord, type Binding } from './archive'
 import { readCampaignPosting, type CaseOutcomeReader } from './case-outcome'
 import { checkCreativePlan, type CreativePlanReader } from './creative-plan'
 import type { CreativeStore } from './creative-handoff'
 import { CrmReadError, readCrmFields, type CrmTarget } from './crm'
-import { assignedCaseDraft, matchesIntake } from './desk'
+import { readCreativeReceipt } from './creative-receipt'
 import { draftInput } from './editorial'
 import { requireActive } from './job-store'
 import { requireConsent, type LeadEvent } from './lead'
@@ -49,7 +49,8 @@ export async function checkCreativeCase(scope:Scope,assigned:Assignment){
   check(stamp?.trim()&&scope.campaignId===campaign.id&&target.requestId!==event.eventId&&
     stableRecord(event.lead)===stableRecord(target.lead)&&
     target.lead.clientId===campaign[choice.option].ref.clientId&&
-    (!production||(stableRecord(production.event)===stableRecord(event)&&
+    (!production||(source.campaignId===campaign.id&&production.source.campaignId===campaign.id&&
+      stableRecord(production.event)===stableRecord(event)&&
       production.source.authorizationStamp()===stamp&&production.owner.actorId===writerId)))
   const {record,product}=await source.current()
   check(record.reviewerId===reviewerId&&record.evidenceVersion===target.evidenceVersion)
@@ -60,9 +61,8 @@ export async function checkCreativeCase(scope:Scope,assigned:Assignment){
 
   async function read(){
     const crm=await readCrmFields(ownerDb,owner,target)
-    const job=production&&await assignedCaseDraft(ownerDb,target.dealId,writerId)
-    if(production)check(job&&matchesIntake(job,target)&&job.draft_id===event.eventId&&
-      job.status==='done'&&job.result_id===event.eventId&&job.lease_until===null)
+    const job=production&&await readCreativeReceipt(ownerDb,target,event,{
+      campaignId:campaign.id,campaignRevision:campaign.revision,writerId,reviewerId,directorId:campaign.directorId})
     return {crm,job}
   }
   const first=await read()
@@ -74,6 +74,7 @@ export async function checkCreativeCase(scope:Scope,assigned:Assignment){
     media?.verify(at)
     requireActive(invalidated,campaign.invalidated)
     check(scope.invalidated===invalidated&&scope.ownerDb===ownerDb&&scope.source===source&&
+      (!production||source.campaignId===campaign.id)&&
       stableRecord([scope.campaignId,scope.target,scope.event])===identity&&stamp===source.authorizationStamp())
     verifyMeasurement?.()
   }
@@ -130,9 +131,10 @@ export async function checkCreativeCase(scope:Scope,assigned:Assignment){
       current()
       return {receipt,posting}
     },
-    async reread(copy?:{attempt:number;binding:{stamp:string}}|null){
+    async reread(copy?:{attempt:number;binding:Pick<Binding,'job'|'stamp'>}|null){
       check(stableRecord(await read())===scopeVersion&&(!production||
-        (copy&&first.job?.attempts===copy.attempt&&copy.binding.stamp===stableRecord([record,product]))))
+        (copy&&first.job?.attempts===copy.attempt&&stableRecord(first.job.job)===stableRecord(copy.binding.job)&&
+          copy.binding.stamp===stableRecord([record,product]))))
       current()
     },
     current,

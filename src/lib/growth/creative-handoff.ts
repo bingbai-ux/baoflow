@@ -47,7 +47,7 @@ function check(ok:unknown):asserts ok{
   if(!ok)throw Error('制作の依頼・担当・審査版を確認してください')
 }
 
-function selection({campaign:c,writerId,reviewerId}:Assignment){
+export function creativeSelection({campaign:c,writerId,reviewerId}:Assignment){
   const origin=c.original.source.authorizationStamp()
   check(origin?.trim()&&c.choice.action==='brief'&&c.baseline.requestId===c.choice.baseline&&
     c.trial.requestId===c.choice.trial&&c.original.policy.disabled===false)
@@ -127,7 +127,7 @@ async function inspectAssignment(actor:StaffScope,id:string,assigned:Assignment,
   const reviewer=actor.role==='admin'&&actor.actorId===reviewerId
   check(director||writer||reviewer)
   const project=scope&&await checkCreativeCase(scope,assigned)
-  const selected=()=>project?digest([selection(assigned),project.series]):selection(assigned)
+  const selected=()=>project?digest([creativeSelection(assigned),project.series]):creativeSelection(assigned)
   const key=selected()
   const previous=digest(link)
   check(link?link.selection===key:director&&!work)

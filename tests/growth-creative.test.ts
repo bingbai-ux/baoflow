@@ -1,98 +1,20 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { bindingRecord, type GrowthArchive, type Saved } from '../src/lib/growth/archive'
+import type { Saved } from '../src/lib/growth/archive'
 import type { CreativePlanReader } from '../src/lib/growth/creative-plan'
 import type { CaseCreativeStore } from '../src/lib/growth/case-creative'
 import type { StaffScope } from '../src/lib/contracts/work'
 import { createCaseCreativeHandoff, createCaseCreativeStore } from '../src/lib/growth/creative-handoff'
+import { creativeTicket } from '../src/lib/growth/creative-receipt'
 import { AgentExercise } from '../src/lib/growth/engine'
-import { readCreativeTask, type CampaignReceipt, type CreativeChoice } from '../src/lib/growth/marketing'
+import { readCreativeTask } from '../src/lib/growth/marketing'
 import { jobFor, SalesFlow, type SalesSource } from '../src/lib/growth/sales'
-import { accepted, alternateIdentity, campaignCosts, conditions, director, event, facts, id,
-  mockPlanner, MockSales, pilot, referralRecord, reviewer } from './fixtures/growth'
+import { accepted, director, event, facts, id, mockPlanner, MockSales, pilot, reviewer } from './fixtures/growth'
+import { archiveFor, measured, pair } from './fixtures/growth-creative'
 import { paperCup, priceBook, sales } from './fixtures/standard-cup'
 
 const limits={canPublish:false,canContact:false,canOrder:false}
 const held={...limits,state:'hold',next:null}
-
-// Existing G05 draft, independent review and measured order. The archive is
-// an in-memory stand-in for the same receipt, not an additional choice ledger.
-async function campaign(trial:boolean){
-  const live=new MockSales()
-  const lead=trial?{leadId:id(751),clientId:id(752),contactId:id(753),version:1}:event.lead
-  const ref=trial?{clientId:lead.clientId,dealId:id(754),agreementId:id(755),seq:1}:facts.ref
-  const started={...event,eventId:trial?id(756):event.eventId,sourceId:lead.leadId,lead}
-  const job=jobFor(started,sales)
-  if(trial){
-    live.record={...live.record,ref:lead,identity:alternateIdentity(lead.clientId),
-      evidence:{...live.record.evidence,contact_id:lead.contactId,contact_tag:'d'.repeat(64)}}
-    live.lease={...live.lease!,...job}
-  }
-  const {source,store,stop}=archiveFor(live)
-  const engine=new AgentExercise(pilot)
-  const flow=new SalesFlow(engine,source,mockPlanner,'marketing')
-  await flow.prepare(started,sales)
-  await flow.review(reviewer,started.eventId,accepted)
-  let expenses=0
-  const costs=measured(lead,ref,trial?2:1)
-  const receipt:CampaignReceipt={flow,owner:sales,requestId:started.eventId,ref,costs:{revision:costs.revision,read(){
-    expenses++
-    return {...costs.read(),job}
-  }}}
-  return {live,engine,receipt,original:{source,policy:pilot},store,expires:Date.parse(live.record.guide.validUntil),
-    reads:()=>expenses,stop}
-}
-
-function archiveFor(live:MockSales){
-  let binding='',cancelled=false
-  const at=live.now()
-  const store:{row:Saved|null}={row:null}
-  const archive:GrowthArchive={
-    async reserve(entry){binding=bindingRecord(entry)},
-    async finish({attempt,prior},draft){
-      live.complete()
-      store.row={attempt,draft,assessment:null,prior,previous:prior?.requestId??null,
-        times:{started:at,finished:at,recorded:null,handed:null,read:at}}
-    },
-    async observe(_,__,stamp){if(stamp===null)cancelled=true},
-    async hold(){assert.fail('生成の失敗は想定しない')},
-    async assess(key,assessment){
-      assert.equal(bindingRecord(key),binding)
-      assert.ok(store.row?.times)
-      store.row={...store.row,assessment,times:{...store.row.times,recorded:at}}
-    },
-    async read(key){
-      if(cancelled||bindingRecord(key)!==binding||!store.row?.times)return null
-      return structuredClone({...store.row,times:{...store.row.times,read:at}})
-    },
-    async decide(key,check){return check(await archive.read(key))},
-  }
-  const source:SalesSource={archive,current:()=>live.current(),authorizationStamp:()=>live.authorizationStamp(),
-    now:()=>at,lookup:key=>live.lookup(key),growth:()=>live.growth()}
-  return {source,archive,store,stop:()=>{cancelled=true}}
-}
-
-function measured(lead:typeof event.lead,ref:CampaignReceipt['ref'],index:number){
-  const outcome={...facts,ref,lead,costJpy:index===2?1700:1800,
-    order:{...facts.order,...ref,offerId:index===1?facts.order.offerId:index===2?id(757):id(763)},
-    link:{...facts.link,lead_id:lead.leadId,lead_version:lead.version,client_id:lead.clientId,deal_id:ref.dealId,
-      agreement_id:ref.agreementId,term_revision:null,referral_check:null},
-    allocations:[],...referralRecord({kind:'none',evidenceId:index===1?id(759):index===2?id(758):id(764),lead,ref})}
-  const costs=campaignCosts(outcome,{...conditions,agreementId:ref.agreementId})
-  return {revision:costs.revision,read:()=>({...costs.read(),day:'2027-01-05',
-    expenses:[{id:index,basis:'additional' as const,jpy:120}]})}
-}
-
-async function pair(){
-  const left=await campaign(false),right=await campaign(true)
-  const choice={option:'baseline',baseline:left.receipt.requestId,trial:right.receipt.requestId,
-    revision:1,purpose:'CREATE',brandVersion:left.live.record.brandVersion,use:'internal-text',
-    basis:left.live.record.guide.basis,validUntil:left.live.record.guide.validUntil,
-    sku:paperCup.sku,specRevision:paperCup.specRevision,action:'brief'} as const satisfies CreativeChoice
-  const read=(input:CreativeChoice|null=choice,actor=director)=>
-    readCreativeTask(actor,left.receipt,right.receipt,input,left.original)
-  return {left,right,choice,read}
-}
 
 test('制作 | 観測差の大小で選ばない。担当者の指定版だけを社内原稿用に照合し、差戻しは集客へ',async()=>{
   const {left,right,read,choice}=await pair()
@@ -108,6 +30,17 @@ test('制作 | 観測差の大小で選ばない。担当者の指定版だけ�
     {...choice,option:'trial'},right.original),{...summary,option:'trial',state:'brief',next:'writer'})
   assert.deepEqual(left.store,before)
   for(const c of [left,right])assert.deepEqual([c.engine.history.length,c.engine.units,c.receipt.flow.reviews.length],[1,2,1])
+})
+
+test('制作 | 隔離試験の比較用見本は固定日から独立し、指定時点の合成資料だけで照合する',async()=>{
+  for(const at of [Date.UTC(2027,0,1),Date.UTC(2027,2,1)]){
+    const {left,right,read}=await pair(at)
+    assert.equal((await read()).state,'brief')
+    for(const sample of [left,right]){
+      assert.equal(sample.store.row?.times?.recorded,at)
+      assert.ok(sample.expires>at)
+    }
+  }
 })
 
 test('制作 | 担当外・選択なし・別の受付や版・別用途・規格・権利原本の欠落では制作指示なし',async()=>{
@@ -162,24 +95,84 @@ test('制作 | 期限直前は確認可能。両施策の停止・審査取消�
   }
 })
 
+test('制作 | 再開時に原本と許諾を再読し、読取中の取消・審査変更・再許諾を保留する',async()=>{
+  for(const change of ['なし','取消','審査変更','同版差替え','再許諾','保存先変更','期限到来','時刻逆転']){
+    const live=new MockSales(),campaignId=id(820)
+    const {source,archive,store,stop}=archiveFor(live)
+    live.lease={...live.lease!,...creativeTicket(event,sales.actorId,campaignId)}
+    const writer=new SalesFlow(new AgentExercise(pilot),{...source,campaignId},mockPlanner,'marketing')
+    const original=await writer.prepare(event,sales)
+    await writer.review(reviewer,event.eventId,accepted)
+    assert.ok(store.row?.assessment)
+    const engine=new AgentExercise(pilot)
+    let reads=0,grant=1
+    const reopened:SalesSource={...source,campaignId,authorizationStamp:()=>source.authorizationStamp()+':'+grant,
+      archive:{...archive,async read(key){
+        const row=await archive.read(key)
+        if(++reads===1){
+          assert.ok(row?.assessment)
+          if(change==='取消')stop()
+          if(change==='審査変更')store.row={...row,assessment:{...row.assessment,decision:'hold'}}
+          if(change==='同版差替え')store.row={...row,draft:{...row.draft,text:'差替え'}}
+          if(change==='再許諾')grant++
+        }else if(row?.times){
+          if(change==='保存先変更')reopened.archive=archive
+          const read=change==='期限到来'?Date.parse(live.record.guide.validUntil):
+            row.times.read+(change==='時刻逆転'?-1:1)
+          return {...row,times:{...row.times,read}}
+        }
+        return row
+      }}}
+    const reader=new SalesFlow(engine,reopened,mockPlanner,'marketing')
+    if(change==='なし'){
+      assert.deepEqual(await reader.prepare(event,sales),original)
+      assert.deepEqual(reader.reviews,writer.reviews)
+    }else{
+      await assert.rejects(reader.prepare(event,sales),/保存済み|利用許可|再審査/,change)
+      assert.deepEqual(reader.reviews,[],change)
+    }
+    assert.deepEqual([reads,engine.history.length,engine.units],[2,0,0],change)
+  }
+})
+
 // The original request stores the link as JSON. Only the signed-in profiles,
 // owner query results, transaction and already supplied observation are simulated.
 test('案件から依頼・差戻し・改版・独立採用を再読。費用は同期間の管理者だけ、履歴欠落や停止で保留',async()=>{
   const {left,right,choice}=await pair()
   const live=new MockSales()
-  const {archive,source,store:archived}=archiveFor(live)
+  const {archive,source:base,store:archived}=archiveFor(live)
   const at=live.now(),campaignId=id(810),dealId=id(811),intake=id(812)
+  const source={...base,campaignId}
   const first={...event,eventId:id(813),revision:2,lead:{...event.lead,leadId:id(814),version:2},sourceId:id(814)}
   const ref={...facts.ref,dealId,agreementId:id(815)}
   const invalidated=new AbortController().signal
   let draft=first
   live.record={...live.record,ref:first.lead}
   const target=()=>({lead:draft.lead,requestId:intake,dealId,evidenceVersion:1})
-  const ownerDb={async query<T>(sql:string){
+  // The same CRM lead and version can already have a sales draft. Only
+  // the physical campaign receipt carries the approved creative linkage.
+  let receipts:'both'|'only-sales'|'foreign'|'wrong-attempt'|'unmatched'|'duplicate'='both'
+  const ownerDb={async query<T>(sql:string,args:unknown[]=[]){
+    if(sql.includes('bao_jobs.work')){
+      assert.deepEqual(args,[dealId,sales.actorId,draft.eventId,campaignId,draft.revision,1,reviewer.actorId,
+        director.actorId,draft.lead.leadId,ref.clientId,draft.lead.contactId,intake])
+      assert.ok(sql.includes('j.sales_archive is null')&&sql.includes('p.id=auth.uid()'))
+      for(const key of ['campaignId','campaignRevision','dealId','intakeId','leadId','clientId','contactId',
+        'requestId','revision','writerId','reviewerId','directorId','attempt'])
+        assert.ok(sql.includes(`creative_archive->>'${key}'`))
+      const completed={status:'done',lease_until:null,attempts:1}
+      const salesDraft={...completed,...jobFor({...draft,eventId:id(822)},sales),id:'1',result_id:id(822),matched:false}
+      const creative={...completed,...creativeTicket(draft,sales.actorId,campaignId),id:'2',result_id:draft.eventId,
+        matched:receipts!=='unmatched',attempts:receipts==='wrong-attempt'?2:1}
+      if(receipts==='foreign')creative.owner_id=id(831)
+      const jobs=[salesDraft]
+      if(receipts!=='only-sales')jobs.push(creative)
+      if(receipts==='duplicate')jobs.push({...creative,id:'3'})
+      return {rows:jobs.filter(j=>j.owner_id===args[1]&&
+        (j.request_id===args[2]||j.source_id===args[3]&&j.revision===args[4])) as T[]}
+    }
     const row=sql.includes('select l.source,ld.channel')?{source:'web',channel:'assisted'}:
-      sql.includes('as "requestId"')?target():sql.includes('bao_jobs.work')?
-      {lead_id:draft.lead.leadId,client_id:ref.clientId,contact_id:draft.lead.contactId,version:draft.revision,
-        intake_id:intake,draft_id:draft.eventId,claimed:true,status:'done',attempts:1,result_id:draft.eventId,lease_until:null}:
+      sql.includes('as "requestId"')?target():
       {owner:sales.actorId,intakeOwner:sales.actorId,intakeOn:'2027-01-04',permission:live.decision,
         evidenceVersion:1,recordedAt:event.occurredAt,agreed:true,agreementId:ref.agreementId,seq:ref.seq,wonOn:facts.wonOn}
     return {rows:[row as T]}
@@ -221,9 +214,9 @@ test('案件から依頼・差戻し・改版・独立採用を再読。費用�
   // reopened session until the entire callback returns successfully.
   let operator:StaffScope=director
   let changed=false,conflict=false
-  const tx={async query<T>(sql:string){
+  const tx={async query<T>(sql:string,args:unknown[]=[]){
     if(sql.startsWith('select floor(extract(epoch'))return {rows:[{at} as T]}
-    return ownerDb.query<T>(sql)
+    return ownerDb.query<T>(sql,args)
   }}
   let staged:{version:number;link:Assignment['link'];row:Saved|null}
   const plan={campaignId,revision:1,dealId,directorId:director.actorId,medium:'web',
@@ -309,7 +302,7 @@ test('案件から依頼・差戻し・改版・独立採用を再読。費用�
     if(previous)await author.prepare(first,sales) // restore the archived return
     draft=previous?{...first,revision:3,eventId:id(816),lead:{...first.lead,version:3}}:first
     live.record={...live.record,ref:draft.lead}
-    live.lease={...new MockSales().lease!,...jobFor(draft,sales)}
+    live.lease={...new MockSales().lease!,...creativeTicket(draft,sales.actorId,campaignId)}
     await author.prepare(draft,sales)
     return {basedOn:choice,owner:sales,event:draft,source,policy:pilot,previous,outcome:null}
   }
@@ -330,6 +323,11 @@ test('案件から依頼・差戻し・改版・独立採用を再読。費用�
   stopOnSave=false
   await save(director,{action:'brief'})
   work=await assign(null)
+  for(const mismatch of ['only-sales','foreign','wrong-attempt','unmatched','duplicate'] as const){
+    receipts=mismatch
+    assert.equal((await desk(sales).open(dealId)).state,'hold',mismatch)
+  }
+  receipts='both'
   const stale=await save(sales,{action:'submit'})
   assert.equal((await desk(sales).save(dealId,stale,{action:'adopt',review:accepted})).state,'hold')
   await save(reviewer,{action:'return',review:{...accepted,decision:'revise'}})
@@ -387,7 +385,7 @@ test('案件から依頼・差戻し・改版・独立採用を再読。費用�
   const financial={...sale}
   measuredCase={campaignId,revision:1,evidenceId:id(819),adoptedVersion:version,adoptedSeal,
     invalidated:corrected.signal,receipt:{owner:sales,flow:restored,ref,requestId:draft.eventId,costs:{
-      revision:costs.revision,read:()=>({...costs.read(),job:jobFor(draft,sales),period,facts:financial,
+      revision:costs.revision,read:()=>({...costs.read(),job:creativeTicket(draft,sales.actorId,campaignId),period,facts:financial,
         expenses:[{id:3,basis:'additional',jpy:120},{id:4,basis:'inGross',jpy:20}]})}}}
   const pending=await desk(director).open(dealId)
   assert.ok(pending.state==='adopted'&&pending.measurement==='hold'&&pending.observation===null)

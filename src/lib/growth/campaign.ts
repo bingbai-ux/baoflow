@@ -10,7 +10,7 @@ import { checkDraft } from './engine'
 import { canonicalId, requireConsent, type LeadEvent } from './lead'
 import { readCreativeTask, type CampaignReceipt, type CampaignValues, type CreativeChoice, type Original } from './marketing'
 import { axes, conditions, requireReview } from './review'
-import { jobFor } from './sales'
+import { creativeTicket } from './creative-receipt'
 
 // The director selects a prior example, not the finished work. Resolve the
 // actual writer's job and its archived independent review separately.
@@ -56,10 +56,10 @@ function version(row:Saved){
 export async function inspectProduction(work:Production,campaign:Campaign,reviewer?:StaffScope){
   const {event,source,owner,policy,previous}=work
   const {choice}=campaign
-  const job=jobFor(event,owner)
+  const job=creativeTicket(event,owner.actorId,campaign.id)
   const archive=source.archive,stamp=source.authorizationStamp()
   const key=stableRecord([event,owner,policy,previous,work.basedOn])
-  check(archive&&stamp?.trim()&&policy.disabled===false&&policy.evaluation.trim()&&
+  check(source.campaignId===job.source_id&&archive&&stamp?.trim()&&policy.disabled===false&&policy.evaluation.trim()&&
     stableRecord(work.basedOn)===stableRecord(choice)&&
     event.eventId!==choice.baseline&&event.eventId!==choice.trial&&
     event.lead.clientId===campaign[choice.option].ref.clientId)
@@ -107,7 +107,7 @@ export async function inspectProduction(work:Production,campaign:Campaign,review
       withinRights(guide.validUntil,current.times.read))
     return ()=>{
       const now=source.now()
-      check(work.source===source&&source.archive===archive&&stamp===source.authorizationStamp()&&
+      check(campaign.id===job.source_id&&source.campaignId===job.source_id&&work.source===source&&source.archive===archive&&stamp===source.authorizationStamp()&&
         key===stableRecord([work.event,work.owner,work.policy,work.previous,work.basedOn])&&
         inOrder(draft,assessment,now)&&withinRights(guide.validUntil,now))
     }
@@ -164,7 +164,7 @@ export async function readCampaignTask(id:string,reader:CampaignReader,identify=
         const link=report.attribution
         if(link)check([link.visits,link.discussions].every(v=>v===null||Number.isSafeInteger(v)&&v>=0)&&
           (receipt?link.discussions!==0&&link.costRevision===receipt.costs.revision():link.costRevision===null))
-        if(receipt)check(receipt.requestId===current.job.request_id&&
+        if(receipt)check(receipt.flow.campaignId===id&&receipt.requestId===current.job.request_id&&
           receipt.owner.actorId===current.job.owner_id&&stableRecord(receipt.flow.reviews.at(-1))===stableRecord(current.assessment))
       }
       return {receipt,posting,async recheck(measured){

@@ -67,7 +67,7 @@ async function observe(scope:StaffScope,receipt:ReturnType<typeof selected>,expe
     const {job,facts,conditions,invalidated}=input
     requireMatch(input.revision===revision&&invalidated instanceof AbortSignal&&!invalidated.aborted&&
       job.kind==='draft'&&job.request_id===requestId&&job.owner_id===owner.actorId&&
-      job.source_id===lead.leadId&&job.revision===lead.version&&input.day===day&&
+      job.source_id===(flow.campaignId??lead.leadId)&&job.revision===lead.version&&input.day===day&&
       stableRecord(facts.ref)===stableRecord(ref)&&facts.state==='recognized'&&(facts.returnedNetJpy===0||posting))
     requireRecordedSale(facts,day)
     const stamp=stableRecord(input),authority=facts.referralAuthority

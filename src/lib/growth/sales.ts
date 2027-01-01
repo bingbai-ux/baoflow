@@ -6,6 +6,7 @@ import { assess, canonicalId, requireAssignment, requireConsent, type LeadEvent,
 import { draftInput, renderPlan, withinRights, type DraftInput } from './editorial'
 import { conditions, requireReview, type Review } from './review'
 import { companyBrief, type CompanyResearch } from './account'
+import { creativeTicket } from './creative-receipt'
 import type { CrmTarget } from './crm'
 import type { salesClock } from './clock'
 import { inOrder, receiptInOrder, stableRecord, validTime, type Assessment, type Binding, type Draft, type GrowthArchive, type ReviewerCheck, type Reservation, type Saved } from './archive'
@@ -17,6 +18,8 @@ export type { Draft, Assessment } from './archive'
 type Snapshot = Readonly<{record:Opportunity; product:Product}>
 type BrandScope=Readonly<{clientId:string;brandId:string|null;guide:Opportunity['guide'];use:'sales'}>
 export type SalesSource = LeadReader & DraftReader & {
+  // A production campaign binds the physical draft to the campaign, never to a sales intake.
+  readonly campaignId?:string
   readonly crmTarget?:CrmTarget
   readonly initialAssignment?:ReviewerCheck
   readonly reviewAssignment?:ReviewerCheck
@@ -69,14 +72,23 @@ export class SalesFlow {
   readonly #withdrawn=new Set<string>()
   readonly #history:Assessment[]=[]
   readonly #archive:GrowthArchive|null
+  readonly #campaignId?:string
   readonly #crm?:CrmTarget
   constructor(private readonly engine:AgentExercise, private readonly source:SalesSource,
     private readonly model:ExerciseModel<DraftInput>, private readonly assignment:Assignment='sales') {
     if(source.archive===undefined)throw Error('下書きの保存先が指定されていません')
+    this.#campaignId=source.campaignId
+    if(this.#campaignId!==undefined&&(assignment!=='marketing'||!canonicalId(this.#campaignId)))
+      throw Error('集客の制作依頼を確認してください')
     this.#archive=source.archive
     this.#crm=source.crmTarget && structuredClone(source.crmTarget)
     if(this.#crm && this.#archive && (assignment!=='sales'||!this.#archive.forCrm))
       throw Error('営業の保存時に許諾を照合できません')
+  }
+  get campaignId(){return this.#campaignId}
+  #job(event:LeadEvent,scope:StaffScope){
+    if(this.source.campaignId!==this.#campaignId)throw new AuthorizationChanged()
+    return this.#campaignId===undefined?jobFor(event,scope):creativeTicket(event,scope.actorId,this.#campaignId)
   }
   get reviews(){return this.#history.slice()}
 
@@ -101,7 +113,7 @@ export class SalesFlow {
     if(this.engine.stopped)throw Error('管理者が処理を停止しています')
     requireTool(this.assignment,this.assignment==='sales'?'read-lead':'read-segment')
     const active=this.#current?.draft.requestId===event.eventId?this.#current:undefined
-    let job=active?.binding.job??jobFor(event,scope)
+    let job=active?.binding.job??this.#job(event,scope)
     // An unrelated caller or a substituted event cannot cancel the owner's review.
     if(scope.role!==(review?'admin':'sales') || (active && (stableRecord(event)!==stableRecord(active.event) ||
        scope.actorId!==(review?active.binding.reviewerId:job.owner_id))))
@@ -111,7 +123,7 @@ export class SalesFlow {
       // A reviewer reopens the owner's receipt under their own CRM identity.
       // Reject unrelated users before any withdrawal can affect the owner.
       requireAssignment(event,data.record,scope,true)
-      job=jobFor(event,{actorId:data.record.ownerId,role:'sales'})
+      job=this.#job(event,{actorId:data.record.ownerId,role:'sales'})
     }
     let input:DraftInput
     let company:ReturnType<typeof companyBrief>|null=null
@@ -176,6 +188,8 @@ export class SalesFlow {
   }
 
   #authorization(){
+    if(this.source.campaignId!==this.#campaignId||
+      (this.#campaignId!==undefined&&this.source.archive!==this.#archive))throw new AuthorizationChanged()
     const stamp=this.source.authorizationStamp?.()
     if(typeof stamp!=='string'||!stamp.trim())throw Error('利用許可の現行版を照合してください')
     return stamp
@@ -361,13 +375,14 @@ export class SalesFlow {
     return project(history)
   }
 
-  #restore(event:LeadEvent,scope:StaffScope,input:DraftInput,binding:Binding,stored:Saved){
+  #restore(event:LeadEvent,scope:StaffScope,input:DraftInput,binding:Binding,stored:Saved,creativeAuthorization?:string){
+    if(this.#campaignId!==undefined&&(!creativeAuthorization||!receiptInOrder(stored)))throw Error(timeHold)
     return this.#checkedReceipt(event,scope,input,binding,stored,history=>{
       const draft=Object.freeze(stored.draft)
       this.#history.push(...history.map(freezeReview))
       this.#current={binding,event:structuredClone(event),draft,attempt:stored.attempt}
       return draft
-    })
+    },creativeAuthorization)
   }
 
   // Fresh server-side owner read. Never open a draft on this flow or carry
@@ -383,7 +398,7 @@ export class SalesFlow {
       if(expected&&(expected.use!==this.assignment||expected.clientId!==record.ref.clientId||
           expected.brandId!==record.evidence.brand_id||expected.guide.audience!==record.segment.purpose||
           stableRecord(record.guide)!==stableRecord(expected.guide)))return held
-      const binding=this.#binding(jobFor(selected,owner),stamp,record)
+      const binding=this.#binding(this.#job(selected,owner),stamp,record)
       const stored=await this.#saved(binding)
       if(!stored?.assessment||!receiptInOrder(stored))return held
       return await this.#checkedReceipt(selected,owner,input,binding,stored,history=>{
@@ -434,9 +449,13 @@ export class SalesFlow {
   async prepare(event:LeadEvent,scope:StaffScope) {
     event=structuredClone(event)
     scope=structuredClone(scope)
+    // Capture before the first await. A campaign can be withdrawn and
+    // regranted while the saved draft is loading, even with identical text.
+    const creativeAuthorization=this.#campaignId!==undefined&&!this.#current&&this.#archive
+      ?this.#authorization():undefined
     const {record:r,input,stamp}=await this.#read(event,scope)
     const score=assess(r.ratings).points
-    const job=jobFor(event,scope)
+    const job=this.#job(event,scope)
     const prior=this.#current
     if (prior?.draft.requestId===job.request_id) {
       if (prior.binding.stamp!==stamp || prior.event.sourceId!==event.sourceId || prior.event.revision!==event.revision)
@@ -450,7 +469,7 @@ export class SalesFlow {
     const stored=await this.#saved(binding)
     if(stored){
       if(stored.assessment?.decision==='hold')throw Error('保留中の原稿は利用できません')
-      return this.#restore(event,scope,input,binding,stored)
+      return this.#restore(event,scope,input,binding,stored,creativeAuthorization)
     }
     const correction=!!prior
     if (prior && (this.#withdrawn.has(prior.draft.requestId) || this.#history.length!==1 ||
