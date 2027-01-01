@@ -10,6 +10,26 @@ import type { StaffScope } from '../contracts/work'
 // host. None of these methods switch roles or establish a session.
 export type Transaction={query<T>(sql:string,params?:unknown[]):Promise<{rows:T[]}>}
 export type Database={transaction<T>(run:(tx:Transaction)=>Promise<T>):Promise<T>}
+// A timed view keeps the current transaction's identity but never exposes
+// its raw connection. A reused connection starts with a fresh identity.
+const scopes=new WeakMap<Transaction,object>()
+export function transactionPins<T>(){
+  const values=new WeakMap<object,T>()
+  return {
+    get(tx:Transaction){
+      const scope=scopes.get(tx)
+      return scope&&values.get(scope)
+    },
+    async run<R>(tx:Transaction,value:T,fn:()=>Promise<R>){
+      if(scopes.has(tx))throw new CrmReadError('unavailable')
+      const scope={}
+      scopes.set(tx,scope)
+      values.set(scope,value)
+      try{return await fn()}
+      finally{values.delete(scope);scopes.delete(tx)}
+    },
+  }
+}
 // Transaction-only checks. Do not expose an owner's budget to the reviewer.
 type Observation=Saved & {accounting?:Readonly<{until:number;stamp:string}>}
 // The legacy exercise uses an advisory key and a table barrier. The server
@@ -81,6 +101,8 @@ function timedTransaction(connection:Transaction,remaining:()=>number){
       throw new CrmReadError('unavailable')
     }
   }}
+  const scope=scopes.get(connection)
+  if(scope)scopes.set(tx,scope)
   return {tx,aborted:()=>aborted}
 }
 

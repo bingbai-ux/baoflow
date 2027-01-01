@@ -4,7 +4,7 @@ import { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
 import type { CommunicationEdition, CommunicationReader } from './communication'
 import { CrmReadError } from './crm'
-import type { Transaction } from './crm-save'
+import { transactionPins, type Transaction } from './crm-save'
 import { draftJob, draftReceipt, requireActive, type DraftAssignment, type DraftRegistry } from './job-store'
 import { canonicalId } from './lead'
 import { createSalesCase, type SalesCaseFactory } from './sales-case'
@@ -77,7 +77,7 @@ export function bindIssuedSales(original:DraftAssignment,read:()=>AssignedSales|
   active()
   // The guards live only during the owner's transaction. Keep its actual
   // connection and locks. Do not open a second connection or retry on loss.
-  const pending=new WeakMap<Transaction,Set<AbortSignal>>()
+  const pending=transactionPins<Set<AbortSignal>>()
   const pins=(tx:Transaction)=>{
     active()
     const signals=pending.get(tx)
@@ -97,15 +97,14 @@ export function bindIssuedSales(original:DraftAssignment,read:()=>AssignedSales|
       const signals=new Set<AbortSignal>()
       let started=false
       const result=await db.transaction(async tx=>{
-        check(!started&&!pending.has(tx))
+        check(!started)
         started=true
-        pending.set(tx,signals)
-        try{
+        return pending.run(tx,signals,async()=>{
           active()
           const value=await run(tx)
           pins(tx)
           return value
-        }finally{pending.delete(tx)}
+        })
       })
       check(started)
       active()
