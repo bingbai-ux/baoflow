@@ -34,12 +34,17 @@ export async function openBusinessDay<Key extends object>(clock:BusinessClock<Ke
   }
   const start=await read()
   let finish:AbortSignal|undefined
+  let invalidated:AbortSignal|null=null
   const current=()=>active()&&!start.signal.aborted&&!finish?.aborted
-  return {current,async recheck(){
+  // A caller making further checks may retain both observations only
+  // after a successful recheck. The owner still controls their lifetime.
+  return {current,get invalidated(){return invalidated},async recheck(){
     if(!current()||finish)return false
     const end=await read()
     if(finish)return false
     finish=end.signal
-    return current()&&end.instant>=start.instant
+    if(!current()||end.instant<start.instant)return false
+    invalidated=AbortSignal.any([start.signal,finish])
+    return true
   }}
 }

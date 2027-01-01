@@ -164,9 +164,10 @@ export interface OpenBalanceIssuer {
 // Private input to the portal's comparison. The caller still checks the
 // customer's current agreement, offer and permissions on each side of the
 // read. No staff session or evidence of payments goes into the response.
-export function bindOpenInstalmentBalance(client:SupabaseClient,staff:SupabaseClient,issuer:OpenBalanceIssuer|null){
+export function bindOpenInstalmentBalance(client:SupabaseClient,staff:SupabaseClient,issuer:OpenBalanceIssuer|null,
+  calendar:InvoiceCalendar|null=null){
   return async function balance(buyer:ClientScope,dealId:string){
-    if(typeof window!=='undefined'||!issuer||client===staff||!id(dealId))return null
+    if(typeof window!=='undefined'||!issuer||!calendar||client===staff||!id(dealId))return null
     try{
       const {current}=issuer
       const asOf=todayInJapan()
@@ -186,15 +187,22 @@ export function bindOpenInstalmentBalance(client:SupabaseClient,staff:SupabaseCl
       check(same(owner,publication.owner)&&publication.asOf===asOf&&amount(balanceRevision,1)&&
         issued.state==='read'&&issued.order.clientId===owner.clientId&&issued.order.dealId===dealId&&
         issued.assignedId!==owner.actorId&&issued.canPay===false,reason)
+      const {clientId,agreementId,seq}=issued.order
+      const day=await openBusinessDay(calendar,{clientId,dealId,agreementId,seq,actorId:issued.assignedId,
+        companyId:issued.issuerId,invoiceId:issued.invoiceId,agreementRevision:issued.revision,approvalId:issued.approvalId},asOf)
+      check(day.current()&&!invalidated.aborted&&issuer.current===current,reason)
       const record=await readOpenInstalmentBase(staff,dealId,asOf)
-      check(record.state==='read'&&same(record,issued)&&!invalidated.aborted,reason)
+      check(record.state==='read'&&same(record,issued)&&!invalidated.aborted&&day.current(),reason)
       await assigned()
       const final=await current.call(issuer,owner,dealId)
-      check(final&&final.invalidated instanceof AbortSignal&&issuer.current===current&&todayInJapan()===asOf,reason)
+      check(final&&final.invalidated instanceof AbortSignal&&!final.invalidated.aborted&&issuer.current===current,reason)
       const {invalidated:confirmed,...latest}=final
-      const live=AbortSignal.any([invalidated,confirmed])
-      check(!live.aborted&&same(owner,buyer)&&first.invalidated===invalidated&&
-        same(publication,latest)&&same(first,{...publication,invalidated}),reason)
+      check(same(publication,latest)&&await day.recheck()&&day.invalidated,reason)
+      // The portal keeps this signal through its own terms and amount checks.
+      const live=AbortSignal.any([invalidated,confirmed,day.invalidated])
+      check(!live.aborted&&day.current()&&issuer.current===current&&same(owner,buyer)&&
+        first.invalidated===invalidated&&same(first,{...publication,invalidated})&&
+        final.invalidated===confirmed&&same(final,{...publication,invalidated:confirmed}),reason)
       return {record,balanceRevision,invalidated:live}
     }catch{return null}
   }

@@ -208,17 +208,43 @@ test('C07 担当者が同じ請求の未収を確認し、別会社・旧残高�
     from(){return {select(){return this},eq(){return this},single:async()=>({data:profile,error:null})}}} as unknown as SupabaseClient
   const original={owner:buyer,record,asOf,balanceRevision:5,invalidated:live.signal}
   let calls=0
-  const read=bindOpenInstalmentBalance(client,db,{current:async()=>{calls++;return original}})
+  const issuer={current:async()=>{calls++;return original}}
+  const key={...ref,actorId:sales.actorId,companyId:'issuer',invoiceId:'inv',agreementRevision:'D1',approvalId:'q'}
+  const sample=()=>({key,databaseDay:asOf,observedAt:new Date().toISOString(),invalidated:new AbortController().signal})
+  const observed:unknown[]=[]
+  const calendar={async sample(request:unknown){observed.push(request);return sample()}}
+  const read=bindOpenInstalmentBalance(client,db,issuer,calendar)
   assert.equal(await read({...buyer,clientId:'other'},dealId),null)
-  assert.equal(calls,0)
+  assert.equal(await bindOpenInstalmentBalance(client,db,issuer)(buyer,dealId),null)
+  assert.deepEqual([calls,observed],[0,[]])
   const value=await read(buyer,dealId)
   assert.ok(value&&value.balanceRevision===5)
   assert.deepEqual(value.record,record)
   assert.equal(value.invalidated.aborted,false)
+  assert.deepEqual(observed,[key,key])
+  const wrong=bindOpenInstalmentBalance(client,db,issuer,{sample:async()=>({...sample(),key:{...key,invoiceId:'other'}})})
+  assert.equal(await wrong(buyer,dealId),null)
+  for(const change of ['day','revoked','first','last']){
+    let reads=0
+    const stop=new AbortController()
+    const retry=bindOpenInstalmentBalance(client,db,issuer,{async sample(){
+      if(++reads===1)return change==='last'?sample():{...sample(),invalidated:stop.signal}
+      if(change==='day')return {...sample(),databaseDay:'2000-01-01'}
+      if(change==='revoked')stop.abort()
+      return change==='last'?{...sample(),invalidated:stop.signal}:sample()
+    }})
+    const latest=await retry(buyer,dealId)
+    assert.equal(reads,2)
+    if(change==='first'||change==='last'){
+      assert.equal(latest?.invalidated.aborted,false)
+      stop.abort()
+      assert.equal(latest?.invalidated.aborted,true)
+    }else assert.equal(latest,null)
+  }
   const before=calls
   const amended=bindOpenInstalmentBalance(client,db,{current:async()=>{
     return ++calls===before+1?original:{...original,balanceRevision:6}
-  }})
+  }},calendar)
   assert.equal(await amended(buyer,dealId),null)
   rows.client_payment_reports.push({...report,status:'pending'})
   assert.equal(await read(buyer,dealId),null)
