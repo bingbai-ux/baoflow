@@ -154,7 +154,8 @@ export async function readInvoicePackets(db:SupabaseClient,ref:OrderRef,scope:Sc
 // this check before the customer-side read, without requiring a transfer
 // or a factory acknowledgement to exist.
 async function purchaseRows(db:SupabaseClient,ref:OrderRef,scope:Scope,
-  invoiceLines:{quoteId:string;variantId:string}[],funding:boolean,selectedOrder:string|null){
+  invoiceLines:{quoteId:string;variantId:string}[],funding:boolean,selectedOrder:string|null,
+  purpose:'active'|'inspect-cancellation'='active'){
   const variants=new Map(invoiceLines.map(l=>[l.quoteId,l.variantId]))
   const [orders,quotes]=await Promise.all([
     readPages<Purchase>((from,to)=>db.from('factory_purchase_orders').select(
@@ -177,7 +178,8 @@ async function purchaseRows(db:SupabaseClient,ref:OrderRef,scope:Scope,
   const adopted=new Map(quotes.rows.map(q=>[q.id,q]))
   for(const o of orders.rows){
     const q=adopted.get(o.source_quote_id),line=lines.get(o.source_quote_id)
-    check(id(o.id) && o.status==='ordered' && o.deal_id===ref.dealId && o.revision===scope.revision &&
+    const cancelled=purpose==='inspect-cancellation' && scope.role==='admin' && o.status==='cancelled'
+    check(id(o.id) && (o.status==='ordered'||cancelled) && o.deal_id===ref.dealId && o.revision===scope.revision &&
       q && line && q.status==='approved' && q.deal_id===ref.dealId && id(o.factory_id) && q.factory_id===o.factory_id &&
       q.variant_id===variants.get(q.id) && o.variant===q.variant_id &&
       id(o.spec) && q.spec_revision===o.spec && (line.spec_revision===undefined || line.spec_revision===o.spec) &&
@@ -191,12 +193,35 @@ async function purchaseRows(db:SupabaseClient,ref:OrderRef,scope:Scope,
   return {orders:orders.rows,quotes:quotes.rows}
 }
 
-async function readEvidence(db:SupabaseClient,ref:OrderRef,scope:Scope,funding:boolean,selectedOrder:string|null,finance:boolean){
+async function approvedInvoice(db:SupabaseClient,ref:OrderRef,scope:Scope){
   const invoice=await readInvoicePackets(db,ref,scope)
   const response=await db.from('client_document_responses').select('packet_id,decision')
     .eq('packet_id',invoice.approvalId).single()
   check(!response.error && response.data?.packet_id===invoice.approvalId &&
     response.data.decision==='approved',approval)
+  return invoice
+}
+
+// A cancelled PO is a current order fact only. It says nothing about a
+// refund, the accounting period of a reversal or a zero cost of sales.
+export async function confirmedPurchaseCancellation(db:SupabaseClient,ref:OrderRef,scope:Scope){
+  const target=stableSnapshot({ref,scope})
+  const assigned=async()=>stableSnapshot(await assignedAgreement(db,ref.dealId,ref))===target
+  check(typeof window==='undefined' && scope.role==='admin' && await assigned(),access)
+  async function current(){
+    const invoice=await approvedInvoice(db,ref,scope)
+    const {orders,quotes}=await purchaseRows(db,ref,scope,invoice.lines,false,null,'inspect-cancellation')
+    check(new Set(orders.map(row=>row.id)).size===orders.length,evidence)
+    return {invoice,orders,quotes}
+  }
+  const first=await current()
+  if(!first.orders.some(row=>row.status==='cancelled'))return false
+  const stamp=stableSnapshot(first)
+  return stamp===stableSnapshot(await current()) && await assigned() && stableSnapshot({ref,scope})===target
+}
+
+async function readEvidence(db:SupabaseClient,ref:OrderRef,scope:Scope,funding:boolean,selectedOrder:string|null,finance:boolean){
+  const invoice=await approvedInvoice(db,ref,scope)
   const {orders,quotes}=await purchaseRows(db,ref,scope,invoice.lines,funding,selectedOrder)
   const terms:Terms[]=[],agreements:Agreement[]=[],reports:Report[]=[],receipts:Receipt[]=[]
   for(let start=0;start<orders.length;start+=64){

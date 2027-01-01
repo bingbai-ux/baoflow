@@ -227,6 +227,26 @@ test('発注範囲・担当・版違いと訂正前の仕訳は拒否。別人�
   assert.equal(old.invalidated.aborted,true)
 })
 
+test('担当管理者の2発注 | 同じ合意版の発注取消だけを仕訳未確認と区別し、原価は持ち出さない',async()=>{
+  const x=example()
+  const inspect=()=>x.checked.inspect(actor,ref.dealId,period)
+  const pending={state:'held',need:'journals'}
+  const b=x.tables.factory_purchase_orders[1]
+  const supplier=x.records.supplier
+  x.records.supplier=()=>null
+  assert.deepEqual(await inspect(),pending)
+  x.records.supplier=supplier
+  b.status='cancelled'
+  assert.deepEqual(await inspect(),{state:'held',need:'order-cancelled'})
+  assert.equal(await x.checked.orderCosts(actor,target),null)
+  assert.equal(await x.checked.statement(actor,ref.dealId,period),null)
+  b.revision='prior'
+  assert.deepEqual(await inspect(),pending)
+  b.revision='agreed'
+  x.deal.sales_user_id='another'
+  assert.deepEqual(await inspect(),{state:'held',need:'assignment'})
+})
+
 test('担当管理者の2発注 | 片方の欠測から原価原本を訂正。旧結果は失効し同じ売上版でも再照会できる',async()=>{
   const x=example()
   x.postings[1].netJpy=null

@@ -6,7 +6,7 @@ import type { InvoiceLine } from '../process/invoice-format'
 import type { JournalApproval } from './accounting'
 import { readCostLinks, type SupplierRecords } from './case-accounting'
 import { admin, amount, check, id, isoDay, stableSnapshot } from './check'
-import { assignedAgreement } from './factory-receipts'
+import { assignedAgreement, confirmedPurchaseCancellation } from './factory-receipts'
 
 type Line=Required<Pick<InvoiceLine,'quote_id'|'price_revision'|'quantity'|'quantity_unit'|'unit_jpy'|'net_jpy'>>
 type Posting=Readonly<Line & {bookedJpy:number|null;returnedNetJpy:number;costJpy:number|null}>
@@ -52,7 +52,7 @@ export interface CaseCostRecords {
 
 const same=(a:unknown,b:unknown)=>stableSnapshot(a)===stableSnapshot(b)
 const reason='担当・合意版・売上と発注別の原価、訂正後の仕訳を確認してください'
-type Need='assignment'|'sales'|'costs'|'journals'|'mismatch'
+type Need='assignment'|'sales'|'costs'|'journals'|'order-cancelled'|'mismatch'
 
 function capture<T extends {invalidated:AbortSignal}>(value:T|null){
   check(value && value.invalidated instanceof AbortSignal && !value.invalidated.aborted,reason)
@@ -134,7 +134,7 @@ export function createCostCheckedAccounting(db:SupabaseClient,records:CaseCostRe
     check(signed.scope.role==='admin'&&signed.scope.actorId===actor.actorId,reason)
     return signed
   }
-  async function review(actor:StaffScope,dealId:string,range:Period,target?:OrderCostTarget){
+  async function review(actor:StaffScope,dealId:string,range:Period,target?:OrderCostTarget,explain=false){
     let need:Need='assignment'
     try{
       const requested=target&&structuredClone(target)
@@ -176,6 +176,10 @@ export function createCostCheckedAccounting(db:SupabaseClient,records:CaseCostRe
         check(source.current()&&sales.current()&&records.supplier===supplier,reason)
         return supplier.call(records,id)
       })
+      // A missing settlement alone is not evidence of cancellation. Only
+      // the assigned administrator's inspection may explain that hold.
+      if(!links&&explain&&await confirmedPurchaseCancellation(db,ref,scope)&&
+        same(args,[actor,dealId,range]))need='order-cancelled'
       check(links,reason)
       need='mismatch'
       check(links.actorId===scope.actorId&&same(links.ref,ref)&&links.companyId===scope.issuerId&&
@@ -250,7 +254,7 @@ export function createCostCheckedAccounting(db:SupabaseClient,records:CaseCostRe
     },
     async statement(...args:Request){return (await review(...args)).statement},
     async inspect(...args:Request){
-      const {state,need}=await review(...args)
+      const {state,need}=await review(...args,undefined,true)
       return {state,need}
     },
   }
