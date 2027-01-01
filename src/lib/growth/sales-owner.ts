@@ -11,7 +11,7 @@ import { createSalesCase, type SalesCaseFactory } from './sales-case'
 import { createSalesStorage, type SalesStorageSource } from './sales-storage'
 import { readSalesReceipts, type FollowAuthority } from './sales-follow'
 import { createSalesRuntime, type SalesHost } from './sales-runtime'
-import { createSalesWorkflow } from './workflow'
+import { createSalesWorkflow, type SalesRuntime } from './workflow'
 
 type Delivery=Parameters<FollowAuthority['inspect']>[0]
 type Records=NonNullable<Awaited<ReturnType<SalesStorageSource>>>
@@ -34,6 +34,7 @@ export type AssignedSales=Pick<SalesHost,'evidence'|'planner'|'brandLibrary'|'po
   // The follow-up concession above is not a record of dispatch. Only an
   // independent, current attribution can link the handed draft to #9.
   communication?:CommunicationReader['original']|Parameters<typeof bindIssuedCommunication>[0]
+  partnerEvidence?:SalesRuntime['partnerEvidence']
 }
 const same=(a:unknown,b:unknown)=>stableRecord(a)===stableRecord(b)
 function check(value:unknown):asserts value{
@@ -77,6 +78,7 @@ export function bindIssuedSales(original:DraftAssignment,read:()=>AssignedSales|
   check(source&&source.ownerId===assignment.ownerId&&source.dealId===assignment.target.dealId)
   const {db,ownerId,dealId,current,budget,expense,recovery,evidence,policy,planner,brandLibrary,delivery}=source
   const communication=communicationReader(source)
+  const partner=source.partnerEvidence
   const owners=()=>[source.current,source.budget,source.expense,source.recovery,source.evidence,
     source.delivery,source.communication,source.brandLibrary,db.query,db.transaction,planner.generate,
     'companyEvidence' in source,source.companyEvidence,source.companyEvidence?.declaration,source.companyEvidence?.company]
@@ -138,6 +140,7 @@ export function bindIssuedSales(original:DraftAssignment,read:()=>AssignedSales|
   return {
     ownerId,dealId,db:connection,policy,
     ...('companyEvidence' in source?{companyEvidence:source.companyEvidence}:{}),
+    get partnerEvidence(){return partner&&read()===source&&source.partnerEvidence===partner?partner:null},
     current(a){
       match(a)
       const signal=current.call(source,a)
@@ -455,6 +458,31 @@ export function connectAssignedSales(source:AssignedSales){
   }
   const original=communicationReader(source)
   if(original)runtime.communication=original
+  // An assigned inbox must still name this registered case on both history
+  // reads. The reviewer and settlement records have their own authority.
+  const partner=source.partnerEvidence
+  let scoped=runtime
+  if(partner&&typeof partner.history==='function'&&typeof partner.review==='function'&&typeof partner.payments==='function'){
+    const {history,review,payments,confirmedReorder}=partner
+    const active=()=>source.partnerEvidence===partner&&partner.history===history&&partner.review===review&&
+      partner.payments===payments&&partner.confirmedReorder===confirmedReorder&&source.current===current&&
+      source.ownerId===ownerId&&source.dealId===dealId&&source.db===db&&source.policy.disabled===false
+    const records:SalesRuntime['partnerEvidence']={
+      async history(actor,target){
+        check(active()&&actor.actorId===ownerId&&target.dealId===dealId)
+        const grant=await db.transaction(tx=>find(tx,true))
+        check(grant&&same(grant.assignment.target,target)&&active())
+        requireActive(grant.revoked)
+        const row=await history.call(partner,actor,target)
+        check(active())
+        requireActive(grant.revoked)
+        return row&&{...row,invalidated:AbortSignal.any([grant.revoked,row.invalidated])}
+      },
+      review:review.bind(partner),payments:payments.bind(partner),
+      confirmedReorder:confirmedReorder?.bind(partner),
+    }
+    scoped={...runtime,get partnerEvidence(){return active()?records:null}}
+  }
   // A new workflow per read keeps the archive and the session scoped to
   // this owner. No receipt, recipient or delivery decision from the caller.
   function communication(identify=staffForLeads,expected?:CommunicationEdition){
@@ -464,7 +492,7 @@ export function connectAssignedSales(source:AssignedSales){
     }
     return createSalesWorkflow(runtime,login).communication.review(dealId,expected)
   }
-  return {runtime,follow:delivery?follow:null,communication,receipts}
+  return {runtime:scoped,follow:delivery?follow:null,communication,receipts}
 }
 
 // Page commands contain only the selected deal and the user's next action.

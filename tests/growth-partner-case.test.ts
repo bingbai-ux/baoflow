@@ -10,7 +10,9 @@ import { readCreativeTask,type CampaignValues } from '../src/lib/growth/marketin
 import { connectOutcomeRecords,type OutcomeRecords } from '../src/lib/growth/outcome-records'
 import { createPartnerDesk } from '../src/lib/growth/partner'
 import { createSalesPartner, type SalesPartnerSource } from '../src/lib/growth/partner-orders'
-import { conditions, director, facts, id, reviewer } from './fixtures/growth'
+import { bindIssuedSales, connectAssignedSales, type AssignedSales } from '../src/lib/growth/sales-owner'
+import { createSalesWorkflow } from '../src/lib/growth/workflow'
+import { conditions, director, facts, id, mockPlanner, pilot, reviewer } from './fixtures/growth'
 import { pair } from './fixtures/growth-creative'
 import { buyer, lead, paperCup, sales } from './fixtures/standard-cup'
 
@@ -253,8 +255,10 @@ test('担当外、役割や許諾の停止、他社混入、照合中の撤回�
 test('担当営業本人の案件から採用明細・複数の支援を照合。訂正、再審査、取消を同じ読取で追う',async()=>{
   const d=sample()
   const {claim,review,statement,document}=d.repeat
+  const inbox=createCaseInbox({ownerDb:d.source.ownerDb,partnerEvidence:d.issued},d.identify)
+  const read=()=>inbox.referralReview(claim.target.dealId)
   const fixed=JSON.stringify([document,statement.schedules])
-  const result=await d.assigned()
+  const result=await read()
   assert.equal(result.status,'observed')
   assert.equal(d.control.orders,4)
   assert.deepEqual([result.channel,result.partialReturn,result.shares],['self',true,[
@@ -265,23 +269,64 @@ test('担当営業本人の案件から採用明細・複数の支援を照合�
   // must cease to attest the corrected sale even if all amounts return.
   claim.edition.saleRevision++
   Object.assign(claim.outcome,{returnedNetJpy:110,bookedJpy:2423})
-  assert.equal((await d.assigned()).status,'hold')
+  assert.equal((await read()).status,'hold')
   Object.assign(claim.outcome,{returnedNetJpy:100,bookedJpy:2433})
   claim.edition.saleRevision++
-  assert.equal((await d.assigned()).status,'hold')
+  assert.equal((await read()).status,'hold')
   review.edition.saleRevision=claim.edition.saleRevision
   review.revision++
-  assert.equal((await d.assigned()).status,'hold')
+  assert.equal((await read()).status,'hold')
   statement.revision++
   statement.reviewRevision=review.revision
-  assert.deepEqual(await d.assigned(),result)
+  assert.deepEqual(await read(),result)
   claim.edition.saleRevision++
   Object.assign(claim.outcome,{state:'cancelled',bookedJpy:null})
-  const cancelled=await d.assigned()
+  const cancelled=await read()
   assert.equal(cancelled.status,'cancelled')
   assert.match(cancelled.next,/支払記録と調整/)
   assert.ok(!('shares' in cancelled)&&!cancelled.canPay)
   assert.equal(JSON.stringify([document,statement.schedules]),fixed)
+})
+
+test('案件受付の紹介審査は本人の接続だけを使い、登録と任命が一致しない時は明細を返さない',async()=>{
+  const d=sample(),{target}=d.repeat.claim
+  const {dealId}=target,ownerId=sales.actorId
+  const db=await d.issued.ownerDb(ownerId)
+  assert.ok(db)
+  const assignment={ownerId,requestId:id(997),reviewerId:reviewer.actorId,target}
+  const live=new AbortController()
+  let registered=true
+  const forbidden=async():Promise<never>=>assert.fail('照会以外の操作')
+  const source:AssignedSales={
+    ownerId,dealId,db:{...db,transaction:run=>run({async query<T>(sql:string,params?:unknown[]){
+      assert.match(sql,/k.payload as assignment/)
+      assert.deepEqual(params,[ownerId,dealId])
+      return {rows:[{assignment,registered} as T]}
+    }})},current:()=>live.signal,policy:pilot,planner:mockPlanner,
+    evidence:forbidden,budget:forbidden,expense:forbidden,delivery:null,partnerEvidence:d.issued,
+  }
+  d.issued.ownerDb=forbidden
+  const {runtime}=connectAssignedSales(bindIssuedSales(assignment,()=>source))
+  const inbox=createSalesWorkflow(runtime,d.identify).inbox
+  const read=()=>inbox.referralReview(dealId)
+  const held=async(view:ReturnType<typeof read>)=>{
+    const result=await view
+    assert.ok(result.status==='hold'&&!result.canPay&&!('shares' in result))
+  }
+  await held(createCaseInbox({ownerDb:d.source.ownerDb},d.identify).referralReview(dealId))
+  await held(inbox.referralReview(d.initial.original.dealId))
+  registered=false
+  await held(read())
+  registered=true
+  d.control.cancelled=true
+  await held(read())
+  assert.equal(d.control.calls,0)
+  d.control.cancelled=false
+  const result=await read()
+  assert.ok(result.status==='observed'&&result.shares?.[0].stage==='paid')
+  assert.doesNotMatch(JSON.stringify(result),/Jpy|orders|contractId|partnerId|receiptId|0000-4000/)
+  d.control.afterRead=()=>live.abort()
+  await held(read())
 })
 
 test('担当・法人・合意・採用行の相違、契約欠測、紹介取消と読取中の訂正を保留。営業に金額を返さない',async()=>{
@@ -293,7 +338,8 @@ test('担当・法人・合意・採用行の相違、契約欠測、紹介取�
     unit:d=>d.repeat.document.selected[0][0].quantity_unit='箱',
     absent:d=>Object.assign(d.repeat.document.lines[0],{price_revision:null}),
     edition:d=>d.repeat.document.offerRevision=id(920),contract:d=>Object.assign(d.repeat.claim,{contracts:null}),
-    term:d=>d.control.cancelled=true,
+    term:d=>d.control.cancelled=true,assignment:d=>d.repeat.review.assignment.active=false,
+    issuer:d=>d.control.afterRead=()=>{d.issued.payments=async()=>null},
     correction:d=>d.control.afterRead=()=>{d.initial.document.lines[0].unit_jpy=25.34
       d.initial.document.selected[0][0].unit_jpy=25.34},
     withdrawn:d=>d.control.afterRead=()=>d.scope.abort(),
@@ -303,7 +349,8 @@ test('担当・法人・合意・採用行の相違、契約欠測、紹介取�
   for(const [name,change] of Object.entries(faults)){
     const d=sample()
     change(d)
-    const result=await d.assigned()
+    const result=await createCaseInbox({ownerDb:d.source.ownerDb,partnerEvidence:d.issued},d.identify)
+      .referralReview(d.repeat.original.dealId)
     assert.equal(result.status,'hold',name)
     assert.ok(!('shares' in result)&&!('orders' in result)&&!result.canPay,name)
     if(['owner','role','stopped'].includes(name))assert.equal(d.control.orders,0,name)

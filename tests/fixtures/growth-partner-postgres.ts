@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { createCaseInbox } from '../../src/lib/growth/case-inbox'
 import { assignedCrmTarget } from '../../src/lib/growth/crm-account'
 import { CrmReadError } from '../../src/lib/growth/crm'
-import { createSalesPartner, readSalesOrder, type SalesPartnerSource } from '../../src/lib/growth/partner-orders'
+import { readSalesOrder, type SalesPartnerSource } from '../../src/lib/growth/partner-orders'
 import { readRecordedOrder } from '../../src/lib/growth/outcome'
 import { readPartnerPosting, type PartnerPosting } from '../../src/lib/growth/partner-outcome'
 import type { Term } from '../../src/lib/leads/lead'
@@ -11,7 +12,7 @@ import type { ExerciseDB } from './growth-archive'
 import type { CrmCommands } from './growth-crm-save'
 import { order100, paperCup, sales } from './standard-cup'
 
-type Login=NonNullable<Parameters<typeof createSalesPartner>[1]>
+type Login=NonNullable<Parameters<typeof createCaseInbox>[1]>
 
 // Only for a rollback-only synthetic snapshot in the existing isolated PG
 // fixture. This supplies historical documents, not issuance or a customer
@@ -154,7 +155,8 @@ export async function verifyPartnerHistory(db:ExerciseDB,crm:CrmCommands,identif
       return statement
     },
   }
-  const open=createSalesPartner(source,identify)
+  const {ownerDb,...partnerEvidence}=source
+  const open=createCaseInbox({ownerDb,partnerEvidence},identify).referralReview
   const observed=async(stage:'scheduled'|'paid',returned:boolean)=>{
     const result=await open(dealId)
     assert.ok(result.status==='observed')
@@ -191,7 +193,7 @@ export async function verifyPartnerHistory(db:ExerciseDB,crm:CrmCommands,identif
     assert.equal((await logins.reviewer())?.actor,reviewerId)
     assert.equal((await logins.director())?.actor,director.actorId)
     assert.equal(new Set([ownerId,reviewerId,director.actorId]).size,3)
-    const denied=await createSalesPartner(source,logins.director)(dealId)
+    const denied=await createCaseInbox({ownerDb,partnerEvidence},logins.director).referralReview(dealId)
     assert.ok(denied.status==='hold'&&!('shares' in denied)&&!denied.canPay)
   }
   assert.equal(payments,0)
