@@ -9,7 +9,7 @@ import {canReorder} from '../src/lib/commerce/reorder-eligibility.ts'
 import {selectLine,stableStamp} from '../src/lib/commerce/checkout.ts'
 import {bindCustomerReorder,readCustomerReorderReceipt} from '../src/lib/commerce/customer-reorder.ts'
 import {confirmedReorderLine} from '../src/lib/commerce/confirmed-line.ts'
-import {readCustomerReceipts,readCaseReceipts} from '../src/lib/finance/customer-receipts.ts'
+import {readCustomerReceipts,readCaseFunding} from '../src/lib/finance/customer-receipts.ts'
 import {readFactoryReceipts} from '../src/lib/finance/factory-receipts.ts'
 import {readDeliveredSource} from '../src/lib/commerce/delivered-source.ts'
 import {readCustomerProof,openCustomerProofSelection} from '../src/lib/product/customer-proof.ts'
@@ -34,8 +34,8 @@ async function load(query,label){
 }
 
 // Read only approved, unarchived facts. Never upgrade the standard #9
-// mismatch. The variant's product specification is 20 per carton at intake.
-async function originals({staff,company,dealId,agreementId,offerId,orderId,quoteId,proofId}){
+// mismatch. The two isolated inputs request 100 and 20 units per carton.
+async function originals({staff,company,dealId,agreementId,offerId,orderId,quoteId,proofId,original}){
   const one=(table,columns,status)=>load(staff.from(table).select(columns).eq('deal_id',dealId)
     .eq('status',status).single(),table)
   const [d,a,o,q,f,proofs]=await Promise.all([
@@ -56,9 +56,9 @@ async function originals({staff,company,dealId,agreementId,offerId,orderId,quote
     proofState(proof).latest.id===proofId,'final approved proof')
   const reply=q.factory_response.line
   verify(reply.pcs_per_carton===20 && f.snapshot.pcs_per_carton===20 &&
-    v.specification.fields.packing==='20個箱入り' && v.specification.drawing.version==='D1' &&
+    v.specification.fields.packing===(original?'100個箱入り':'20個箱入り') && v.specification.drawing.version==='D1' &&
     reply.carton_w_cm===30 && reply.carton_h_cm===30 && reply.carton_d_cm===30 && reply.gross_weight_kg===10,
-    'matching intake and supplier carton')
+    'specified and supplied carton records')
   return {d,a,o,q,f,v,proof}
 }
 
@@ -115,7 +115,8 @@ async function checkPayments({staff,foreign,asOf,factoryDate,orderId},ref){
       verify(response.state==='held' && !('orders' in response) && !('reports' in response),'cross-owner or stale balance')
     }
   }
-  const combined=await readCaseReceipts(staff,ref.dealId,asOf)
+  const {receipts:combined,funding}=await readCaseFunding(staff,ref.dealId,asOf,null)
+  verify(same(funding,{state:'unverified',position:null}),'no indexed company debit or cash ledger')
   verify(same(combined,{
     state:'read',customer:{currency:'JPY',invoiceJpy:2787,receivedJpy:2787,refundedJpy:0,netJpy:2787,
       differenceJpy:0,pendingReports:0},
@@ -123,7 +124,9 @@ async function checkPayments({staff,foreign,asOf,factoryDate,orderId},ref){
       unreportedUsd:'0.0000',receivedUsd:'10.0000',unconfirmedUsd:'0.0000',unconfirmedReports:0},
     bankDebitJpy:null,peakAdvanceJpy:null,canPay:false,
   }),'same case in two currencies')
-  const unrelated=await readCaseReceipts(foreign,ref.dealId,asOf)
+  const other=await readCaseFunding(foreign,ref.dealId,asOf,null)
+  verify(same(other.funding,funding),'no funding details for another company')
+  const unrelated=other.receipts
   verify(unrelated.state==='held' && !unrelated.canPay && !('customer' in unrelated) && !('supplier' in unrelated),
     'no case totals for an unrelated login')
   console.log('PASS HQ case balances / one case, JPY 2787 and USD 10, no debit inference, no payment or unrelated totals.')
@@ -142,23 +145,25 @@ function staffSession(db){
   }
 }
 
-async function checkIntake({staff,leadId,company,dealId,contactId,foreign}){
+async function checkIntake({staff,leadId,company,dealId,contactId,foreign,asOf}){
   const {version,phase,due_on}=await load(staff.from('sales_lead_queue').select('version,phase,due_on')
     .eq('id',leadId).eq('client_id',company).single(),'assigned sales lead')
   const {request_id}=await load(staff.from('sales_lead_events').select('request_id')
     .eq('lead_id',leadId).eq('action','open').eq('version',1).single(),'initial sales receipt')
-  const {revision,leadVersion}=await load(staff.rpc('phase1_lead_evidence',
+  const {revision,leadVersion,contacts}=await load(staff.rpc('phase1_lead_evidence',
     {p_lead_id:leadId,p_client_id:company,p_before:1,p_request_id:null}),'current permissions')
   verify(revision===0 && leadVersion===version,'unsigned sales permission')
   const target={lead:{leadId,clientId:company,contactId,version},requestId:request_id,dealId,evidenceVersion:revision}
   const owner=staffSession(staff)
   const inbox=createCaseInbox(null,owner)
-  const view=await inbox.intake(dealId)
+  const summary=await inbox.brief(dealId)
+  const view=summary.intake
   const stopped={canContact:false,canOrder:false}
   verify(same(view,{...stopped,status:'checked',permission:'unknown',phase,dueOn:due_on,leadVersion:version,
     evidenceVersion:0}),'sales receipt for owner')
   verify(same(await readSalesIntake(target,owner),view),'server-derived and pinned intake disagree')
-  verify(same(await inbox.next(dealId),{action:null,reason:'営業案内は保留'}),'unsigned enquiry stays on hold')
+  verify(same(summary,{intake:view,referral:null,projectPhase:null,next:{action:null,reason:'営業案内は保留'}}),
+    'unsigned enquiry stays on hold')
   const missing={...stopped,state:'hold',reason:'unavailable',next:null}
   verify(same(await inbox.open(dealId),missing) && same(await inbox.status(dealId),missing) &&
     same(await inbox.openReview(dealId),missing),'missing archive is not an empty inbox or review assignment')
@@ -173,6 +178,38 @@ async function checkIntake({staff,leadId,company,dealId,contactId,foreign}){
     verify(same(await readSalesIntake(input,session),{...stopped,status:'hold',reason,permission:null}),
       'stale or foreign sales scope')
   }
+  // Only #9's disposable sales employee and explicitly synthetic contact.
+  // Exercise the existing staff command without adding any real permission.
+  const identity=await owner()
+  const contact=contacts.find(c=>c.id===contactId)
+  verify(identity && contact?.tag && phase==='contract','current recipient on the agreed enquiry')
+  const evidence={provider:'合成面談',acquired_on:asOf,basis:'隔離試験の合成同意票',confidence:'verified',consent:'granted',
+    purpose:'growth',stopped:false,restriction:null,resume_reason:null,contact_id:contactId,contact_tag:contact.tag,
+    brand_id:null,address_id:null}
+  const record=async(n,patch)=>{
+    const saved=await load(staff.rpc('phase1_save_lead_evidence',{p_lead_id:leadId,p_client_id:company,
+      p_actor_id:identity.actor,p_request_id:crypto.randomUUID(),p_revision:n-1,p_lead_version:version,
+      p_data:{...evidence,...patch}}),'isolated staff evidence')
+    verify(saved===n,'new evidence version')
+  }
+  await record(1,{})
+  const active=await inbox.brief(dealId)
+  const next={action:due_on===null?'案件で次の工程を確認':'相談に記録した次の対応を確認',reason:null}
+  verify(same(active,{intake:{...view,evidenceVersion:1,permission:'allowed'},projectPhase:'contract',referral:null,next}),
+    'assigned signed-in employee sees one internal next step')
+  await record(2,{stopped:true,basis:'合成の停止希望'})
+  const quiet=await inbox.brief(dealId)
+  verify(same(quiet,{intake:{...view,evidenceVersion:2,permission:'stopped'},projectPhase:null,referral:null,
+    next:{action:null,reason:'連絡停止中'}}),'stop prevents any new instruction')
+  await record(3,{consent:'unknown',resume_reason:'隔離環境で解除を確認'})
+  verify(same(await inbox.brief(dealId),{...summary,intake:{...view,evidenceVersion:3}}),'lifting the stop is not consent')
+  await record(4,{basis:'隔離試験の新しい合成同意票'})
+  verify(same(await inbox.brief(dealId),{...active,intake:{...active.intake,evidenceVersion:4}}),'new permission')
+  for(const v of [0,1,2,3]){
+    const old=await readSalesIntake({...target,evidenceVersion:v},owner)
+    verify(old.status==='hold' && old.reason==='stale' && old.permission===null,'never restore an old permission')
+  }
+  console.log('PASS HQ sales brief / one signed case, allowed, stopped, released without consent, new consent. Old versions 0-3 held. No order or outreach.')
   console.log('PASS HQ sales intake / owner matched original receipt and current case, version 0 unknown, foreign and stale reads held. No outreach or order.')
 }
 
@@ -208,7 +245,7 @@ async function runJourney(ctx,after){
     'customer-visible completed inspection')
   verify(account.deals[0].jobs.length===3 && account.dates.rows[dealId].receivedCount===3,'three delivered plans')
   await showPortal(active)
-  await checkIntake(ctx)
+  if(!ctx.original)await checkIntake(ctx)
   const first=await originals(ctx)
   const initial=projection(first,buyer)
   await checkPayments(ctx,initial.signed.ref)
@@ -274,6 +311,7 @@ async function runJourney(ctx,after){
   // with the matching save and expose it only after the transaction returns.
   let pending,issued,issuer
   let available=true,lookups=0,saves=0
+  let joined=0,clockReads=0
   const lookup=()=>readCustomerReorderReceipt(()=>active,dealId,transact)
   const transact=async(owner,sourceId,run)=>{
     verify(same(owner,buyer) && sourceId===dealId,'bound owner and delivered case')
@@ -283,7 +321,9 @@ async function runJourney(ctx,after){
     const inCase=caseTransaction(db,{scope:owner,catalog:()=>[shop],factoryNow:()=>Date.now()})
     let staged
     const outcome=await inCase(async tx=>{
+      joined++
       const result=await run({...tx,source:'synthetic',
+        factoryNow:()=>{clockReads++;return tx.factoryNow()},
         async save(draft){
           verify(!staged && !issued && pending && draft.requestId===pending.requestId &&
             draft.fingerprint===pending.fingerprint && draft.dealId===caseId,'one matching server confirmation')
@@ -323,6 +363,17 @@ async function runJourney(ctx,after){
       pending={requestId,fingerprint,proof}
       return proof
     }}
+  }
+  if(ctx.original){
+    // Same approved price and supplier line, but the signed cup requested a
+    // different carton. Reject before consulting the current price or saving.
+    const stopped=await bind().inspect()
+    verify(stopped.state==='blocked' && joined===1 && clockReads===0 && !saves && !pending &&
+      !issued && !(await saved()).length,'mismatched carton must stop at original records')
+    await verifyOriginal()
+    verify(!((await active.auth.signOut({scope:'local'})).error),'end original synthetic session')
+    console.log('PASS HQ reorder stopped / requested 100 per carton, supplier and order 20. One assigned original, no cart or new receipt.')
+    return
   }
   const launch=await launchPortal(session,async()=>({bind,workspace,sourceId:dealId}))
   const v=await launch(390)
@@ -404,7 +455,7 @@ async function runJourney(ctx,after){
 }
 
 export async function verifyReorder(ctx){
-  verify(process.env.BAO_TEST_STACK==='isolated' && process.env.BAO_TEST_BUILT==='1' &&
+  verify(typeof ctx.original==='boolean' && process.env.BAO_TEST_STACK==='isolated' && process.env.BAO_TEST_BUILT==='1' &&
     process.env.BAO_TEST_REVIEW==='fixture' && /^bao-check-[a-f0-9]{12}$/.test(process.env.BAO_TEST_PROJECT) &&
     checkedTarget(process.env).url==='http://127.0.0.1:56081' &&
     process.env.NEXT_PUBLIC_APP_URL==='http://127.0.0.1:3200','dedicated local environment')

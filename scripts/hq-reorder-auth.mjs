@@ -67,6 +67,7 @@ replaceOnce("  const finalProof=await submitVersion('V2')",`  const returnedKey=
   expect(await pageReturn.check(client,pageRef,chosen('V2',revisedBytes))).toEqual(finding('replacement'))
   expect(correction.guidance).toEqual({...finding('returned'),next:'client'})
   expect(await correction.check(client,returnedKey,chosen('V1',revisedBytes))).toEqual(finding('duplicateVersion'))
+  expect(await pageReturn.check(client,pageRef,chosen('V2\\ncopy',revisedBytes))).toEqual(finding('invalidVersion'))
   expect(await correction.check(client,returnedKey,chosen('V2',bytes))).toEqual(finding('sameContent'))
   expect(await correction.check(client,returnedKey,chosen('V2',revisedBytes))).toEqual(finding('replacement'))
   const finalProof=await submitVersion('V2')
@@ -90,6 +91,7 @@ if(!opening)throw Error('Review the paper cup lead before use')
 replaceOnce(opening[0],`  const {openWithLostReply}=await import('../hq-sales-receipt.mjs')
   const {dealId,leadId}=await openWithLostReply({page,staff,company},()=>${opening[1]})
   console.log('PASS HQ lead receipt / empty before, 1 original intake after the lost browser reply, 1 lookup, 0 resends, 1 linked project.')`)
+}
 replaceOnce('  async function actor(',`  let loginAgain:(()=>Promise<SupabaseClient>)|undefined
   async function actor(`)
 replaceOnce('    sessions.set(name,login.data.session)',`    sessions.set(name,login.data.session)
@@ -121,11 +123,10 @@ replaceOnce("  await image('cup-received')",`  await image('cup-received')
   const workdir=process.cwd()
   try{
     process.chdir(resolve(testInfo.file,'../../..'))
-    await verifyReorder({staff,company,dealId,leadId,contactId,foreign,loginAgain,showPortal,proofId:finalProof.id,
+    await verifyReorder({staff,company,dealId,leadId,contactId,foreign,loginAgain,showPortal,proofId:finalProof.id,original:${original},
       asOf:date(),factoryDate:days.start,
       agreementId:contract.id,offerId:offer.id,orderId,quoteId:quote.id})
   }finally{process.chdir(workdir)}`)
-}
 // No imported credentials, patched application route or owner file. The
 // existing runner performs all stack guards, build, providers and teardown.
 // Check the generated names against the original fixture before building a database.
