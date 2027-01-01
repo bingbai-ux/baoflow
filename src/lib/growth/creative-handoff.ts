@@ -394,13 +394,15 @@ function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:C
   async function revision(id:string){
     const current=await openRequest(id,true)
     const {actor,assigned,view}=current
-    const {link,version}=assigned
+    const {link,version,reviewEvidence}=assigned
     const history=link?.history
     check(link&&history&&history.length===version-1&&history[2]?.step.stage==='returned'&&
       history[3]?.step.stage==='submitted')
     // The verified selection includes the case, customer, people and medium.
-    // Keep the same four entries across a lost reply and a fresh login.
-    const stamp=digest([id,actor,link.selection,history.slice(0,4)])
+    // The fifth entry records the decision. A fresh connection must still
+    // match both jobs and expense editions when reconciling a lost reply.
+    const stamp=digest([id,actor,link.selection,history.slice(0,4),
+      ...(reviewEvidence?[reviewEvidence.version]:[])])
     if(link.stage==='adopted'||link.stage==='held'){
       check(history.length===5)
       return {current,result:{state:link.stage,stamp} as const}

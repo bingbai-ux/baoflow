@@ -193,6 +193,7 @@ async function exerciseCase(t:TestContext,result?:'adopted'|'held'|'unknown'){
   }}
   type Assignment=NonNullable<Awaited<ReturnType<CaseCreativeStore['current']>>>
   let link:Assignment['link']=null,work:Assignment['campaign']['production']=null,version=1
+  let reviewEvidence:Assignment['reviewEvidence']
   let report:Awaited<ReturnType<NonNullable<CaseCreativeStore['report']>>>=null
   let measuredCase:Awaited<ReturnType<NonNullable<CaseCreativeStore['measurement']>>>=null
   let loseReply=false,expenseReads=0
@@ -212,9 +213,10 @@ async function exerciseCase(t:TestContext,result?:'adopted'|'held'|'unknown'){
     ]}
   const reader:Omit<CaseCreativeStore,'commit'>={
     async resolve(_,id){return id!==dealId?null:{ownerDb,target:target(),event:draft,source,campaignId,invalidated}},
-    async current(_,id){
+    async current(actor,id){
       return id!==campaignId?null:{campaign:{id,revision:1,directorId:director.actorId,invalidated,
         baseline:left.receipt,trial:right.receipt,choice,original:left.original,production:work},
+        ...(actor.actorId===reviewer.actorId&&reviewEvidence?{reviewEvidence}:{}),
         writerId:sales.actorId,reviewerId:reviewer.actorId,version,link:structuredClone(link)}
     },
     async report(){return report},
@@ -353,6 +355,12 @@ async function exerciseCase(t:TestContext,result?:'adopted'|'held'|'unknown'){
   assert.ok(revised.state==='returned'&&revised.draftRevision===3&&revised.submittedRevision===2)
   assert.deepEqual(await desk(reviewer).recheck(dealId),blocked)
   await save(sales,{action:'resubmit'})
+  // The review store supplies one opaque version for both verified receipts.
+  const evidence=(initial:number,revised:number)=>({
+    version:createHash('sha256').update(JSON.stringify([first.eventId,initial,draft.eventId,revised])).digest('hex'),
+    current(){assert.equal(live.decision,'allowed')},
+  })
+  if(result==='unknown')reviewEvidence=evidence(1,1)
   const review=await desk(reviewer).open(dealId)
   assert.ok('version' in review&&review.version)
   const opened=await desk(reviewer).recheck(dealId)
@@ -372,6 +380,17 @@ async function exerciseCase(t:TestContext,result?:'adopted'|'held'|'unknown'){
     assert.deepEqual(await desk(reviewer).recheck(dealId),final)
     assert.deepEqual(await desk(director).recheck(dealId),blocked)
     assert.deepEqual(await decide(input),blocked)
+    if(result==='unknown'){
+      // Both the appointment and the receipts have been reissued together.
+      // The same text and history cannot identify the old acknowledgement.
+      for(const current of [evidence(2,1),evidence(1,2)]){
+        reviewEvidence=current
+        const changed=await desk(reviewer).recheck(dealId)
+        assert.equal(changed.state,'adopted')
+        assert.notEqual(changed.stamp,stamp)
+        assert.deepEqual(Object.keys(changed).sort(),['stamp','state'])
+      }
+    }
     const saved=await desk(reviewer).open(dealId)
     assert.ok('history' in saved&&saved.history?.length===5&&saved.state===final.state&&
       !saved.action&&!saved.canPublish&&!saved.canContact&&!saved.canSpend&&!saved.canOrder)
