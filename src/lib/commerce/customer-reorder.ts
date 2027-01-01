@@ -4,7 +4,8 @@ import type { PackageSpec } from '../process/package-spec'
 import { sameBuyer, stableStamp } from './checkout'
 import { confirmedReorderLine, type ReorderRecords } from './confirmed-line'
 import { beginDelivery } from './delivered-source'
-import { HistoryChanged, type HistoryTransaction, type HistoryTransact } from './history'
+import type { DraftReceipt } from './draft'
+import { HistoryChanged, recoverCaseHistory, type HistoryTransaction, type HistoryTransact } from './history'
 import { bindReorder, type ReorderPort } from './reorder'
 
 type Database=Parameters<typeof beginDelivery>[0]
@@ -109,7 +110,19 @@ function assignedSession(client:()=>Database,sourceId:string,transact:CustomerRe
       return result
     })
   }
-  return bindReorder(guarded,owner,sourceId)
+  return guarded
+}
+
+// No request ID, issuer or local cart supplied by the buyer. A held lookup
+// never means a draft was not received, and cannot authorize another save.
+export async function readCustomerReorderReceipt(client:()=>Database,sourceId:string,transact:CustomerReorderTransact)
+  :Promise<DraftReceipt|{state:'held'}>{
+  const held={state:'held'} as const
+  try{
+    const first=await beginDelivery(client(),sourceId)
+    const guarded=assignedSession(client,sourceId,transact,first)
+    return await recoverCaseHistory(guarded,first.owner,sourceId)??held
+  }catch{return held}
 }
 
 // The only browser inputs are those of the existing ReorderPort. Identity,
@@ -122,7 +135,8 @@ export function bindCustomerReorder(client:()=>Database,sourceId:string,transact
     if(loading)return null
     loading=true
     try{
-      port=assignedSession(client,sourceId,transact,await beginDelivery(client(),sourceId))
+      const first=await beginDelivery(client(),sourceId)
+      port=bindReorder(assignedSession(client,sourceId,transact,first),first.owner,sourceId)
       return port
     }finally{loading=false}
   }

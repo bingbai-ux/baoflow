@@ -32,10 +32,20 @@ type Workspace = Pick<WorkspaceData, 'actorId' | 'companyId' | 'deals'> & Partia
 // Stored only inside the existing private draft. Legacy rows or other callers
 // may lack this field. Never infer the issuer from the amount or request ID.
 type Issue = Readonly<{historyReview:string}>
+// The assigned reader must include cancellations and provide the exact count.
+// Only use the original proof at issuance, never reconstruct it from today's
+// version and the draft. The draft alone does not identify its source order.
+type IssuedReceipt=Readonly<{
+  actorId:string;clientId:string;sourceId:string;dealId:string
+  status:'accepted'|'cancelled';requestId:string;proof:string
+}>
 export interface HistoryTransaction extends Omit<DraftTransaction,'byRequest'|'save'>, Pick<OperationsPort,'agreement'>, SupplyReader {
   // Authenticated sessions also bind the approved customer documents to
   // the receipt. Older isolated readers keep their existing proof format.
   readonly deliveryEdition?:string
+  readIssued?(scope:ClientScope,sourceId:string,dealId:string):Promise<{
+    count:number;rows:readonly IssuedReceipt[]
+  }|null>
   byRequest(requestId:string): Promise<(ReceiptRef & Partial<Issue>) | null>
   save(draft:CheckedDraft & Issue): Promise<void>
   workspace(): Promise<Workspace | null>
@@ -156,14 +166,25 @@ function comparison(historyReview:string,binding:string,requestId:string,fingerp
   return reviewFingerprint({stamp:stableStamp(['reorder-recovery-v1',historyReview,binding,requestId,fingerprint])})
 }
 
-function storedReview(row:unknown,scope:ClientScope,dealId:string,pending:ReorderRecovery):row is CheckedDraft & Issue {
+function storedReview(row:unknown,scope:ClientScope,dealId:string,requestId:string):row is CheckedDraft & Issue {
   return isRecord(row,['state','requestId','dealId','clientId','actorId','target','lines','payment',
     'selectionKey','fingerprint','historyReview']) && row.state==='checked' && row.payment==='transfer' &&
-    row.requestId===pending.requestId && row.fingerprint===pending.fingerprint && row.target===null &&
+    row.requestId===requestId && digest(row.fingerprint) && row.target===null &&
     row.dealId===dealId && row.actorId===scope.actorId && row.clientId===scope.clientId &&
     requestNumber(row.historyReview) && row.historyReview!==row.requestId &&
     Array.isArray(row.lines) && row.lines.length===1 && validSelection(row.lines[0],scope.clientId) &&
     row.selectionKey===selectionKey(row.lines)
+}
+
+async function issuedProof(tx:HistoryTransaction,owner:ClientScope,sourceId:string,dealId:string){
+  if(!tx.deliveryEdition || !tx.readIssued)return null
+  const result=await tx.readIssued({...owner},sourceId,dealId)
+  if(result?.count!==1 || !Array.isArray(result.rows) || result.rows.length!==1)return null
+  const row=result.rows[0]
+  if(!isRecord(row,['actorId','clientId','sourceId','dealId','status','requestId','proof']) ||
+    row.actorId!==owner.actorId || row.clientId!==owner.clientId || row.sourceId!==sourceId ||
+    row.dealId!==dealId || row.status!=='accepted' || !requestNumber(row.requestId) || !digest(row.proof))return null
+  return {requestId:row.requestId,proof:row.proof}
 }
 
 // Read only, from the newly authenticated transaction. A missing original,
@@ -172,26 +193,42 @@ export async function recoverHistory(transact:HistoryTransact,owner:ClientScope,
   input:ReorderRecovery):Promise<DraftReceipt|null>{
   if(!owner || owner.role!=='client' || !isRecord(input,['requestId','fingerprint','selection','proof']) ||
     !requestNumber(input.requestId) || ![input.fingerprint,input.selection,input.proof].every(digest)) return null
-  const pending={...input}
-  const {requestId,fingerprint}=pending
+  return receiptFromSource(transact,owner,sourceId,{...input})
+}
+
+// Separate server-only entry. Invalid device inputs can never enter this path.
+export function recoverCaseHistory(transact:HistoryTransact,owner:ClientScope,sourceId:string){
+  return receiptFromSource(transact,owner,sourceId,null)
+}
+
+function receiptFromSource(transact:HistoryTransact,owner:ClientScope,sourceId:string,
+  pending:ReorderRecovery|null):Promise<DraftReceipt|null>{
   return transact(async tx=>{
     const viewed=await resolveHistory(tx,sourceId,owner)
     if(viewed.state!=='ready') return null
     const dealId=viewed.ctx.deal.id
+    const issued=pending??await issuedProof(tx,owner,sourceId,dealId)
+    if(!issued)return null
+    const {requestId,proof}=issued
     const row=structuredClone(await tx.byRequest(requestId))
-    if(!storedReview(row,owner,dealId,pending))return null
+    if(!storedReview(row,owner,dealId,requestId))return null
+    const {fingerprint}=row
+    if(pending && fingerprint!==pending.fingerprint)return null
     const summary=priceQuantity(viewed,row.lines[0].quantity)
     if(summary.state!=='summary' || summary.reason || summary.total===null || summary.comparison?.difference!==0 ||
       !same(row.lines,summary.selections) || summary.sources[0].offer.price?.factoryReviewId!==undefined ||
       await reviewFingerprint(summary)!==fingerprint ||
-      await comparison(row.historyReview,viewed.binding,requestId,fingerprint)!==pending.proof)return null
+      await comparison(row.historyReview,viewed.binding,requestId,fingerprint)!==proof)return null
     // Recompute the version from the signed source. Old pending confirmations
     // also require a valid proof binding that exact agreement and issuer.
-    const tag=await agreementTag(owner,viewed.original,tx.deliveryEdition)
-    if(await repeatSelection(sourceId,row.lines,tag)!==pending.selection &&
-      await repeatSelection(sourceId,row.lines)!==pending.selection)return null
+    if(pending){
+      const tag=await agreementTag(owner,viewed.original,tx.deliveryEdition)
+      if(await repeatSelection(sourceId,row.lines,tag)!==pending.selection &&
+        await repeatSelection(sourceId,row.lines)!==pending.selection)return null
+    }
     // The assignment, receipt and clock must also hold at the end of the read.
     if(!same(row,await tx.byRequest(requestId)))return null
+    if(!pending && !same(issued,await issuedProof(tx,owner,sourceId,dealId)))return null
     const latest=await resolveHistory(tx,sourceId,owner)
     if(latest.state!=='ready' || latest.binding!==viewed.binding ||
       latest.ctx.choices[0].nowMs<viewed.ctx.choices[0].nowMs)return null

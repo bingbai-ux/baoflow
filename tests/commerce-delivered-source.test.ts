@@ -3,9 +3,10 @@ import test from 'node:test'
 import { createClient } from '@supabase/supabase-js'
 import { repeatSelection } from '../src/lib/commerce/cart-store'
 import { confirmCheckout, reviewCart, selectLine } from '../src/lib/commerce/checkout'
-import { bindCustomerReorder, type CustomerReorderTransact } from '../src/lib/commerce/customer-reorder'
+import { bindCustomerReorder, readCustomerReorderReceipt, type CustomerReorderTransact } from '../src/lib/commerce/customer-reorder'
 import { readDeliveredSource } from '../src/lib/commerce/delivered-source'
 import { reviewFingerprint, type CheckedDraft } from '../src/lib/commerce/draft'
+import type { HistoryTransaction } from '../src/lib/commerce/history'
 import type { ReorderPort } from '../src/lib/commerce/reorder'
 import { sampleShop } from './fixtures/commerce'
 import { buyer, carton, factoryPacking, order100, paperCup, priceBook } from './fixtures/standard-cup'
@@ -217,14 +218,14 @@ function customer(){
   })
   const rows:(CheckedDraft & {historyReview:string})[]=[]
   const state={connected:local(x),scope:{...buyer},assigned:target,now:shop.nowMs,privateReads:0,
-    owners:[] as unknown[],
+    owners:[] as unknown[],readIssued:undefined as HistoryTransaction['readIssued'],receiptReads:0,
     issued:0,saves:0,signable:true,loseReply:false,afterSave:()=>{},source:'synthetic' as const}
   const transact:CustomerReorderTransact=async(owner,sourceId,run)=>{
     state.privateReads++
     state.owners.push([owner,sourceId])
     const staged:typeof rows=[]
     const result=await run({
-      source:state.source,records,
+      source:state.source,records,readIssued:state.readIssued,
       current:async()=>({scope:state.scope,choices:[structuredClone(shop)],
         assignment:{actorId:actor,clientId:company,dealId:state.assigned},
         deal:{id:target,client_id:company,simple_status:'quoting',archived_at:null}}),
@@ -232,7 +233,7 @@ function customer(){
       agreedLine:async()=>state.signable?structuredClone(signed):null,
       offer:async()=>structuredClone(shop.offer),
       factoryNow:()=>state.now,
-      byRequest:async n=>rows.find(r=>r.requestId===n)??null,
+      byRequest:async n=>{state.receiptReads++;return rows.find(r=>r.requestId===n)??null},
       bySelection:async(d,k)=>rows.find(r=>r.dealId===d && r.selectionKey===k)??null,
       save:async draft=>{state.saves++;staged.push(structuredClone(draft));state.afterSave()},
     })
@@ -242,7 +243,8 @@ function customer(){
     return result
   }
   const open=(source=deal)=>bindCustomerReorder(()=>state.connected.db,source,transact)
-  return {x,rows,open,state,shop,records,basis,signed,target}
+  const receipt=(source=deal)=>readCustomerReorderReceipt(()=>state.connected.db,source,transact)
+  return {x,rows,open,receipt,state,shop,records,basis,signed,target}
 }
 
 async function prepare(port:ReorderPort){
@@ -261,7 +263,7 @@ async function prepare(port:ReorderPort){
   const proof=await port.prepareRecovery(requestId,fingerprint)
   assert.ok(proof)
   const selection=await repeatSelection(deal,checkout.intent.lines,agreementTag)
-  return {snapshot,intent:checkout.intent,confirmation:{payment:summary.payment,fingerprint},
+  return {snapshot,intent:checkout.intent,confirmation:{payment:summary.payment,fingerprint},issued:{requestId,proof},
     pending:{requestId,selection,fingerprint,proof}}
 }
 
@@ -419,4 +421,112 @@ test('期限切れの価格と再照会失敗を新規受付に転用しない�
   assert.equal((await retry.accept(intent,confirmation)).state,'blocked')
   assert.deepEqual(intent,cart)
   assert.equal(d.state.saves,0)
+})
+
+// Synthetic staff evidence from the server's original confirmation. No pending
+// browser record, selection, old session or cart is passed to the new reader.
+async function lostSession(){
+  const d=customer(),port=d.open()
+  const {intent,confirmation,issued}=await prepare(port)
+  const link={...issued,actorId:actor,clientId:company,sourceId:deal,dealId:d.target,status:'accepted' as const}
+  const prior=structuredClone([d.x,d.records,d.signed,d.basis,d.shop,intent])
+  d.state.loseReply=true
+  await assert.rejects(port.accept(intent,confirmation),/再送せず/)
+  d.state.connected=local(d.x)
+  d.state.receiptReads=0
+  const queries:unknown[]=[]
+  d.state.readIssued=async(...key)=>{
+    queries.push(key)
+    return {count:1,rows:[link]}
+  }
+  return {...d,link,prior,intent,queries}
+}
+
+test('別端末。元案件から同じ本人の確定した受付1件を照会。未送信の内容、旧注文、保存済み明細は不変',async()=>{
+  const d=await lostSession()
+  const {x,records,signed,basis,shop,rows,intent,state,link,target}=d
+  const before=structuredClone(rows)
+  assert.deepEqual(await d.receipt(),{state:'review',requestId:link.requestId,dealId:target,fingerprint:rows[0].fingerprint})
+  assert.deepEqual(d.queries,[[buyer,deal,target],[buyer,deal,target]])
+  assert.equal(state.connected.calls.length,10)
+  assert.deepEqual([state.saves,state.issued,state.receiptReads,rows.length],[1,1,2,1])
+  assert.deepEqual(rows,before)
+  assert.deepEqual([x,records,signed,basis,shop,intent],d.prior)
+})
+
+test('担当側に対応記録なし、件数不明・複数、取消、別本人・法人・案件、不完全な番号では受付を探さない',async()=>{
+  const {state,receipt,link,rows}=await lostSession()
+  const before=structuredClone(rows)
+  const readers:HistoryTransaction['readIssued'][]=[
+    undefined,async()=>null,async()=>{throw Error('staff only')},async()=>({count:0,rows:[]}),
+    async()=>({count:NaN,rows:[link]}),
+    async()=>({count:2,rows:[link]}),async()=>({count:1,rows:[link,link]}),
+    async()=>({count:2,rows:[link,{...link,requestId:id(97)}]}),
+    async()=>({count:1,rows:[{...link,status:'cancelled'}]}),
+    ...['actorId','clientId','sourceId','dealId','proof','requestId'].map(field=>
+      async()=>({count:1,rows:[{...link,[field]:field==='requestId'?'':id(97)}]})),
+  ]
+  for(const [i,read] of readers.entries()){
+    state.readIssued=read
+    assert.deepEqual(await receipt(),{state:'held'},'case '+i)
+  }
+  assert.deepEqual([state.receiptReads,state.saves],[0,1])
+  assert.deepEqual(rows,before)
+})
+
+test('再ログイン本人・法人・元案件、割当・権利・価格の有効性を確かめてから対応記録を読む',async()=>{
+  type Data=Awaited<ReturnType<typeof lostSession>>
+  const edits:((d:Data)=>void)[]=[
+    d=>d.x.login=null,d=>d.x.login=d.x.account.payload.id=d.x.account.payload.profileId=id(99),
+    d=>d.x.account.company_id=id(99),d=>d.x.case.payload.simple_status='shipped',
+    d=>d.state.assigned=id(99),d=>Object.assign(d.state.scope,{actorId:id(99)}),
+    d=>Object.assign(d.state.scope,{clientId:id(99)}),
+    d=>d.state.signable=false,d=>Object.assign(d.shop.design!,{rights:'pending'}),
+    d=>d.state.now=Date.parse(d.records.offer.expires_at),d=>d.state.now=Date.parse(d.records.agreement.expires_at),
+  ]
+  for(const [i,edit] of edits.entries()){
+    const d=await lostSession()
+    edit(d)
+    assert.deepEqual(await d.receipt(),{state:'held'},'case '+i)
+    assert.deepEqual([d.queries.length,d.state.receiptReads,d.state.saves],[0,0,1])
+  }
+  const other=await lostSession()
+  assert.deepEqual(await other.receipt(id(99)),{state:'held'})
+  assert.deepEqual(other.queries,[])
+})
+
+test('同額の新版・別発行元・複数明細、照会中の取消・原本変更・失効を保留し、再送しない',async()=>{
+  type Data=Awaited<ReturnType<typeof lostSession>>
+  const edits:((d:Data)=>void)[]=[
+    d=>{
+      for(const p of d.x.packets)p.snapshot.revision=id(99)
+      const r=d.records
+      r.agreement.snapshot.revision=r.offer.snapshot.revision=r.purchase.snapshot.agreement_revision=id(99)
+    },
+    d=>d.link.proof='a'.repeat(64),d=>d.rows[0].historyReview=id(99),
+    d=>d.rows[0]={...d.rows[0],actorId:id(99)},d=>d.rows[0]={...d.rows[0],clientId:id(99)},
+    d=>d.rows[0]={...d.rows[0],dealId:id(99)},
+    d=>d.rows[0]={...d.rows[0],lines:[d.rows[0].lines[0],d.rows[0].lines[0]]},d=>d.rows.pop(),
+    d=>{
+      let reads=0
+      d.state.readIssued=async()=>({count:1,rows:[{...d.link,status:++reads===1?'accepted':'cancelled'}]})
+    },
+    d=>d.state.readIssued=async()=>{
+      d.state.assigned=id(99)
+      return {count:1,rows:[d.link]}
+    },
+    d=>d.state.readIssued=async()=>{
+      d.state.now=Date.parse(d.records.offer.expires_at)
+      return {count:1,rows:[d.link]}
+    },
+    d=>d.state.connected=local(d.x,(x,name,n)=>{if(name===packets && n===2)x.packets[0].snapshot.revision=id(99)}),
+  ]
+  for(const [i,edit] of edits.entries()){
+    const d=await lostSession()
+    edit(d)
+    const before=structuredClone(d.rows)
+    assert.deepEqual(await d.receipt(),{state:'held'},'case '+i)
+    assert.deepEqual(d.rows,before)
+    assert.deepEqual([d.state.saves,d.state.issued],[1,1])
+  }
 })
