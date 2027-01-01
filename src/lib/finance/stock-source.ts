@@ -5,6 +5,7 @@ import { readPages } from '../supabase/read-pages'
 import { isInventoryInteger } from '../utils/inventory-validation'
 import { stockId, type stockVersion } from '../warehouse/stock-ledger'
 import { check, id, instantNs, isoDay, stableSnapshot } from './check'
+import { dispatchPeriod, unknownUsage } from './usage'
 
 type Version = ReturnType<typeof stockVersion>
 type Item = Version & {cartons_verified:boolean|null}
@@ -194,19 +195,39 @@ async function verified(db:SupabaseClient,seen:Version,link?:Allocation,recheckO
   if(recheckOrder)await recheckOrder()
   check(stableSnapshot(first)===stableSnapshot(await snapshot(db,seen,link)) &&
     stableSnapshot(scope)===stableSnapshot(await current(db,seen)),mismatch)
-  return result
+  return {result,data:first.data}
 }
 
 export async function readStockSource(db:SupabaseClient,selected:Version){
-  try{return await verified(db,{...selected})}
+  try{return (await verified(db,{...selected})).result}
   catch{return {state:'held'} as const}
+}
+
+// The current register cannot reconstruct an earlier stock or reservation.
+// A dated dispatch count is not consent, physical stock or a usage rate.
+type Period=Readonly<{from:string;asOf:string}>
+function reviewDispatches({from,asOf}:Period,item:Version,data:Awaited<ReturnType<typeof records>>,reserved:number){
+  check(id(from) && isoDay(from) && isoDay(asOf) && from<asOf,mismatch)
+  const cutoff=instantNs(asOf+'T00:00:00Z')
+  const through=new Date(Date.parse(asOf)-86400000).toISOString().slice(0,10)
+  const current=instantNs(item.updatedAt)<=cutoff && data.movements.every(m=>m.occurred_on<asOf) &&
+    data.lines.every(line=>line.request && instantNs(line.request.updated_at)<=cutoff)
+  const outbound=current?dispatchPeriod(data.movements.filter(m=>m.tx_type==='outbound'),from,through).quantity:null
+  const reason=outbound===null?'基準日より新しい記録があります。基準日と前日までの在庫を確認してください。':
+    outbound>0?'期間内の出庫は実消費と区別し、移動や返品の有無と使用実績を確認してください。':
+    reserved>0?'確保中の数量は出庫に含めず、出荷状況と使用実績を確認してください。':
+    '期間内に出庫がなくても消費ゼロとは限りません。使用実績を確認してください。'
+  return {from,through,outbound,usage:unknownUsage(reason+
+    '補充には顧客の利用同意と期限、実棚、商品・梱包版、他の発注と入荷予定の照合が必要です。')}
 }
 
 // Internal evidence for readOrderStock. Its caller pins and rechecks the
 // signed allocation. No API exposes an allocation supplied by the customer.
 export async function readAllocatedStock(db:SupabaseClient,selected:Version,expected:Allocation,
-  recheckOrder?:()=>Promise<void>){
-  const link={...expected}
-  const {onHand,reserved,available,consumed,counted,cartons,movementCount}=await verified(db,{...selected},link,recheckOrder)
-  return {received:link.due,outbound:link.due-onHand,onHand,reserved,available,consumed,counted,cartons,movementCount}
+  recheckOrder?:()=>Promise<void>,period?:Period){
+  const link={...expected},item={...selected}
+  const {result,data}=await verified(db,item,link,recheckOrder)
+  const {onHand,reserved,available,consumed,counted,cartons,movementCount}=result
+  return {received:link.due,outbound:link.due-onHand,onHand,reserved,available,consumed,counted,cartons,movementCount,
+    ...(period?{dispatchReview:reviewDispatches(period,item,data,reserved)}:{})}
 }

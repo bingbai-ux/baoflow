@@ -123,6 +123,90 @@ const split={state:'read',unit:'個',ordered:100,
   direct:{planned:60,accepted:60,openDefects:0,resolvedDefects:1,planCount:3,receivedCount:3},
   stock:{received:40,outbound:10,onHand:30,reserved:4,available:26,consumed:null,counted:null,cartons:null,movementCount:2}}
 
+type Split=ReturnType<typeof splitOrder>
+async function dispatchReview(s:Split,from:string,asOf=today){
+  const original=structuredClone(s)
+  const source=local(s.data,undefined,s.actor)
+  const view=await readOrderStock(source.db,ref,asOf,s.selected,from)
+  assert.equal(view.state,'read')
+  assert.deepEqual(s,original)
+  assert.ok(source.requests.every(r=>r.method==='GET'))
+  for(const table of ['inventory_transactions','shipment_request_items','order_agreements'])
+    assert.equal(source.requests.filter(r=>r.table===table).length,2)
+  const {dispatchReview:review,...stock}=view.stock
+  assert.ok(review)
+  assert.deepEqual([view.ordered,view.direct.accepted,stock.received,stock.counted,stock.consumed],[100,60,40,null,null])
+  assert.match(review.usage.reason,/同意と期限.*実棚.*商品・梱包版.*他の発注/)
+  assert.deepEqual(review.usage,{state:'unknown',confidence:'unknown',source:null,action:'review',reason:review.usage.reason,
+    stockoutOn:null,reorderBy:null,quantity:null})
+  assert.doesNotMatch(JSON.stringify(view),/00000000-|actor|consentId|request_id|evidenceId/)
+  return {stock,review}
+}
+
+test('担当営業の補充前確認。直送60と入庫40、確保10から出庫10へ移っても帳簿残30。実棚・同意・実消費は不明',async()=>{
+  const s=splitOrder()
+  const {inventory_items:[item],inventory_transactions:movements,shipment_request_items:requests}=s.data
+  const shipped=requests[1],dispatch=movements[1]
+  requests.splice(0,2,{...shipped,request:{...shipped.request,status:'confirmed',shipped_by:null,shipped_at:null}})
+  movements.pop()
+  item.quantity_on_hand=s.selected.quantity=40
+  item.updated_at=s.selected.updatedAt=movements[0].created_at
+  const first=await dispatchReview(s,received)
+  assert.deepEqual([first.stock.onHand,first.stock.reserved,first.stock.available,first.review.outbound],[40,10,30,0])
+  assert.match(first.review.usage.reason,/確保中/)
+  const previous={...s.selected}
+  requests[0]=shipped
+  movements.push(dispatch)
+  item.quantity_on_hand=s.selected.quantity=30
+  item.updated_at=s.selected.updatedAt=dispatch.created_at
+  assert.deepEqual(await readOrderStock(local(s.data,undefined,s.actor).db,ref,today,previous,received),{state:'held'})
+  const {stock,review}=await dispatchReview(s,'2027-01-06')
+  assert.deepEqual([stock.onHand,stock.reserved,stock.available,stock.outbound],[30,0,30,10])
+  assert.deepEqual([review.from,review.through,review.outbound],['2027-01-06','2027-01-06',10])
+  assert.match(review.usage.reason,/移動や返品/)
+  const later=await dispatchReview(s,today,'2027-01-08')
+  assert.deepEqual([later.stock.outbound,later.review.outbound],[10,0])
+  assert.match(later.review.usage.reason,/消費ゼロとは限りません/)
+})
+
+test('出庫日、記帳時刻、引当更新が基準より新しければ現残を過去の根拠にしない',async()=>{
+  for(const edit of [
+    (s:Split)=>s.data.inventory_transactions[1].occurred_on=today,
+    (s:Split)=>s.data.inventory_items[0].updated_at=s.selected.updatedAt=today+'T00:00:00.000001Z',
+    (s:Split)=>s.data.shipment_request_items[0].request.updated_at=today+'T09:00:00.000001+09:00'
+  ]){
+    const s=splitOrder()
+    edit(s)
+    const {stock,review}=await dispatchReview(s,received)
+    assert.deepEqual([stock.available,stock.outbound,review.outbound],[26,10,null])
+    assert.match(review.usage.reason,/基準日/)
+  }
+})
+
+test('補充前の読取も未入庫・別発注・過剰確保・規格欠落・案件移管・顧客本人・期間不明で数量を返さない',async()=>{
+  const edits:((s:Split)=>void)[]=[
+    s=>s.data.inbound_shipments[0].status='in_transit',
+    s=>s.data.inbound_shipments[0].inbound_shipment_items[0].received_quantity=null,
+    s=>s.data.inbound_shipments[0].purchase_order_id=uuid(77),
+    s=>s.data.shipment_request_items[0].quantity=31,
+    s=>s.data.factory_purchase_orders[0].snapshot.spec_revision='',
+    s=>s.data.deals[0].sales_user_id=uuid(90),
+    s=>s.data.profiles[0].role='client'
+  ]
+  for(const edit of edits){
+    const s=splitOrder()
+    edit(s)
+    assert.deepEqual(await readOrderStock(local(s.data,undefined,s.actor).db,ref,today,s.selected,received),{state:'held'})
+  }
+  const s=splitOrder()
+  for(const from of ['',today,'2027-01-08','2026-02-31'])
+    assert.deepEqual(await readOrderStock(local(s.data,undefined,s.actor).db,ref,today,s.selected,from),{state:'held'})
+  const changed=local(s.data,(table,n)=>{
+    if(table==='order_agreements' && n===2)s.data.shipment_request_items.push(s.extra)
+  },s.actor)
+  assert.deepEqual(await readOrderStock(changed.db,ref,today,s.selected,received),{state:'held'})
+})
+
 for(const cancelled of [false,true])test('同一発注の直送60個と入庫40個。'+(cancelled?'未入庫の取消後に作り直した予定':'通常の入庫'),async()=>{
   const s=splitOrder()
   if(cancelled)s.data.inbound_shipments.push(s.cancelled)

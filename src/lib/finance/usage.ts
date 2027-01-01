@@ -29,6 +29,13 @@ export type UsageAuthority=Subject & Readonly<{
 const dayMs=86400000
 export const unknownUsage=(reason:string)=>({state:'unknown',source:null,confidence:'unknown',reason,
   action:'review',stockoutOn:null,reorderBy:null,quantity:null} as const)
+// Count posted dispatches for exactly the same inclusive dates in both the
+// sales check and the separately authorised customer estimate.
+export function dispatchPeriod<T extends {occurred_on:string;quantity_delta:number}>(
+  dispatches:readonly T[],from:string,through:string){
+  const records=dispatches.filter(d=>d.occurred_on>=from && d.occurred_on<=through)
+  return {records,quantity:records.reduce((total,d)=>total-d.quantity_delta,0)}
+}
 const sameIds=(a:readonly string[],b:readonly string[])=>Array.isArray(a) && a.length>0 &&
   a.length===b.length && new Set(a).size===a.length && a.every(v=>id(v) && b.includes(v))
 const subject=['clientId','sku','specRevision','packingRevision','unit','consentId'] as const
@@ -94,9 +101,8 @@ export function estimateUsage(buyer:ClientScope,offer:CatalogOffer,balance:Balan
   if(signal.source!=='dispatch-estimate' || signal.complete!==true || signal.transfersExcluded!==true ||
     signal.returnsExcluded!==true || signal.assumption!=='same-pace' || plan.history.length)
     return unknownUsage('移動や返品の除外、出庫記録の範囲と推定条件を確認してください。')
-  const records=balance.dispatches.filter(d=>d.occurred_on>=signal.from && d.occurred_on<=signal.through)
+  const {records,quantity}=dispatchPeriod(balance.dispatches,signal.from,signal.through)
   if(!sameIds(signal.ids,records.map(d=>d.id)))return unknownUsage('期間内の出庫を照合できません。')
-  const quantity=records.reduce((total,d)=>total-d.quantity_delta,0)
   if(!amount(quantity,1) || signal.quantity!==quantity)return unknownUsage('出庫数量と予測の根拠を照合できません。')
   const days=(cutoff-Date.parse(signal.from))/dayMs
   return ready(estimateFromRate(buyer,offer,balance,plan,{quantity,days,scale:1,

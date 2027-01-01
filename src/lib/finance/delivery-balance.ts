@@ -232,7 +232,7 @@ export function readDeliveryBalance(db:SupabaseClient,reference:OrderRef,today:s
 // disjoint counts for a fully allocated, single-line PO with its own receipt.
 // No inference of the customer's usage, warehouse count or stock by lot.
 export async function readOrderStock(db:SupabaseClient,reference:OrderRef,today:string,
-  selected:Parameters<typeof readAllocatedStock>[1]){
+  selected:Parameters<typeof readAllocatedStock>[1],dispatchFrom?:string){
   const item={...selected}
   return checkDelivery(db,reference,today,async(view,{first,scope,ref,recheck})=>{
     check(first.orders.length===1 && view.lines.length===1 && item.deal===ref.dealId &&
@@ -240,7 +240,8 @@ export async function readOrderStock(db:SupabaseClient,reference:OrderRef,today:
     const [line]=view.lines
     const due=line.ordered-line.planned
     check(amount(due,1) && line.unit===item.unit,reason)
-    const stock=await readAllocatedStock(db,item,{actor:scope.actorId,orderId:first.orders[0].id,due,unit:line.unit},recheck)
+    const period=dispatchFrom===undefined?undefined:{from:dispatchFrom,asOf:today}
+    const stock=await readAllocatedStock(db,item,{actor:scope.actorId,orderId:first.orders[0].id,due,unit:line.unit},recheck,period)
     check(stableSnapshot(item)===stableSnapshot(selected),reason)
     return {state:'read',unit:line.unit,ordered:line.ordered,direct:{planned:line.planned,accepted:line.accepted,
       openDefects:line.openDefects,resolvedDefects:line.resolvedDefects,planCount:line.planCount,receivedCount:line.receivedCount},
