@@ -6,7 +6,9 @@ import {isDeepStrictEqual as same} from 'node:util'
 import {CashPositionReader,cashDetailDigest,cashPostingDigest} from '../src/lib/finance/cash-position.ts'
 import {collectionInvoice,readCurrentCaseFinance} from '../src/lib/finance/customer-receipts.ts'
 import {accountingReview,mockAccounting} from '../src/lib/finance/accounting.ts'
-import {mockSources} from '../src/lib/finance/collections.ts'
+import {CollectionObservations,mockSources} from '../src/lib/finance/collections.ts'
+import {issuedCaseCollections} from '../src/lib/finance/issued-collections.ts'
+import {readCaseCollections} from '../src/lib/finance/case-collections.ts'
 import {paidAttempt,confirmed} from '../src/lib/finance/exercise.ts'
 import {stableSnapshot} from '../src/lib/finance/check.ts'
 import {syntheticMonth,syntheticClosing} from './hq-order-stock.mjs'
@@ -44,16 +46,36 @@ function creditFor(scope,trial,order,report){
     periods:async()=>({...header,closedThrough,atApproval:[{externalId,closedThrough}]}),
     corrections:async()=>({...header,corrections:[]}),
   }
-  return {credit,closing,collections:{revision:1,requests:[request],sources:mockSources([],[],[match])}}
+  // Reuse these exact synthetic payment and bank records. Only the #9
+  // invoice and its existing receipt report are signed-in case observations.
+  const invoice={...ref,companyId,actorId,...invoiceKey}
+  const original={key:invoice,asOf,revision:1,invalidated:header.invalidated}
+  const observations=new CollectionObservations(order)
+  const bankOnly=async()=>{throw Error('HQ synthetic close: checkout is not a bank receipt')}
+  const provider={nowMs:Date.now,approval:bankOnly,inbox:bankOnly,verify:bankOnly,
+    async payments(selected,day){
+      if(!same(selected,invoice)||day!==asOf)return null
+      return {...original,observations,requestIds:[request.requestId],
+        history:[{revision:1,entries:[{request,checkout:null}]}]}
+    }}
+  const bank={async statements(selected,day){
+    if(!same(selected,invoice)||day!==asOf)return null
+    return {...original,account:{officeId,fundingId,credits:[credit]},
+      history:[{revision:1,entries:[{requestId:request.requestId,match}]}]}
+  }}
+  return {credit,closing,provider,bank,collections:{revision:1,requests:[request],sources:mockSources([],[],[match])}}
 }
 
 // Seal a complete, immutable inventory before exposing the detail readers.
 // The bank totals and company charge below are independent fixed examples.
-/** @param {string|null} [until] */
-function publish(page,scope,trial,until=null){
+/**
+ * @param {string|null} [until]
+ * @param {boolean} [anotherSale]
+ */
+function publish(page,scope,trial,until=null,anotherSale=false){
   const {asOf,assignment,collections,suppliers,postings,warehouse:w}=page
   const {ref,companyId,receiptStamp}=scope
-  const revision=until?3:2
+  const revision=anotherSale?4:until?3:2
   const head={...ref,companyId,asOf,revision,evidenceId:'trial-index-'+revision}
   const index=structuredClone({head,assignment,collectionRevision:collections.revision,
     detailDigest:cashDetailDigest(page),collectionIds:collections.requests.map(r=>r.requestId),
@@ -74,11 +96,13 @@ function publish(page,scope,trial,until=null){
   const period={...trial,scope:/** @type {const} */('case'),companyId,from:asOf.slice(0,7)+'-01',through:asOf,
     indexDigest,postingDigest}
   const warehouseClose={...period,companyInvoiceJpy:407}
-  // The independent trial in the second scenario has two open balances.
-  // Neither is a remainder of the paid invoice or a share of storage.
-  const balances=until?{receivables:{debitJpy:6173,creditJpy:5573},payables:{debitJpy:3280,creditJpy:4530},
-    outlook:{...period,complete:/** @type {const} */(true),count:2,until}}:
-    {receivables:{debitJpy:5573,creditJpy:5573},payables:{debitJpy:3280,creditJpy:3280}}
+  // Independent synthetic controls. The open payable is unrelated to the
+  // paid invoice or warehouse. Only the third inventory adds a separate sale.
+  const balances={
+    receivables:{debitJpy:anotherSale?6173:5573,creditJpy:5573},
+    payables:{debitJpy:3280,creditJpy:until?4530:3280},
+    ...(until?{outlook:{...period,complete:/** @type {const} */(true),count:anotherSale?2:1,until}}:{}),
+  }
   /** @type {import('../src/lib/finance/cash-position.ts').CashClose} */
   const close={originals,closedThrough:trial.closedThrough,through:new Date(now).toISOString(),
     validUntil:new Date(now+300000).toISOString(),invalidated:new AbortController().signal,
@@ -110,7 +134,7 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
   const {binding,monthly,contract,tables}=sample
   const approved=syntheticClosing(sample,false)
   const trial={officeId:'exercise-office',closedThrough,fundingId:'trial-funding'}
-  const {credit,collections,closing:income}=creditFor(scope,trial,order,report)
+  const {credit,collections,provider,bank,closing:income}=creditFor(scope,trial,order,report)
   const postings=[credit],suppliers=[],closings=new Map()
   const issuedAt=asOf+'T00:00:00+09:00'
   for(const purchase of orders){
@@ -161,16 +185,22 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
   const storage={orderId,records}
   const current={...key,asOf}
   let selectedBooks=0
-  const inspect=(db,changes={})=>readCurrentCaseFinance(db,ref.dealId,asOf,async request=>{
+  const resolve=(changes={})=>async request=>{
     selectedBooks++
     check(same(request,current),'same assigned administrator, agreement, company and accounting period')
     return {key:current,reader,invalidated:guard.signal,freshness:{
       closing,storage,current:async()=>{lookups++;return issued.close},nowMs:Date.now,...changes}}
-  })
+  }
+  const inspect=(db,changes={})=>readCurrentCaseFinance(db,ref.dealId,asOf,resolve(changes))
+  const source=issuedCaseCollections({provider,bank,funding:resolve()})
+  const joined=db=>readCaseCollections(db,ref.dealId,asOf,source)
   const held=result=>result.statement===null&&result.review?.bank===null&&result.funding.position===null&&
     result.receipts.state==='read'&&result.receipts.customer.netJpy===5573
   const denied=await inspect(client)
   check(!lookups&&!selectedBooks&&denied.receipts.state==='held'&&denied.statement===null,'buyer excluded before trial access')
+  const buyer=await joined(client)
+  check(!lookups&&!selectedBooks&&buyer.invoice===null&&buyer.payment===null&&!('finance' in buyer),
+    'buyer excluded from both original readers')
   const old={complete:true,versions:approved.reports.versions.slice(0,1)}
   check(held(await inspect(staff,{storage:{orderId,records:{...records,reports:part(old)}}})),
     'old report cannot confirm the corrected invoice')
@@ -185,6 +215,14 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
   check(result.statement.receivableJpy===0&&result.statement.payableJpy===0&&!('outlook' in result.statement),
     'fully settled case has no inferred schedule')
 
+  const settled=await joined(staff)
+  check(settled.state==='read'&&settled.invoice?.differenceJpy===0&&settled.invoice.netJpy===5573&&
+    same(settled.payment?.bank,{netJpy:5573,matchedEntries:1})&&'finance' in settled&&
+    same(settled.finance,{position:result.funding.position,bank:result.review?.bank,statement:result.statement}),
+    'the paid invoice matches the same single bank credit, corrections and month')
+  const unchanged=state=>state.state==='read'&&same(state.invoice,settled.invoice)&&same(state.payment,settled.payment)&&
+    !state.canPost&&!state.canPay&&'finance' in state
+
   // Same three actual bank entries, two corrected purchases and company
   // invoice. Use the separate #19 synthetic schedule, in reverse input order.
   const after=days=>new Date(Date.parse(asOf)+days*86400000).toISOString().slice(0,10)
@@ -192,7 +230,16 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
   const plans=[600,-1250].map((changeJpy,i)=>({...ref,companyId,fundingId:trial.fundingId,
     requestId:'trial-plan-'+i,statementId:'trial-future-'+i,providerId:'trial-forecast-'+i,
     day,changeJpy,sequence:2-i,version:1,currency:'JPY',state:'planned',book:null}))
-  issued=publish({...page,postings:[...postings,...plans]},bound,trial,until)
+  issued=publish({...page,postings:[...postings,plans[1]]},bound,trial,until)
+  const due=await joined(staff)
+  const funds='finance' in due?due.finance:null
+  check(unchanged(due)&&funds&&same(funds.bank,result.review?.bank)&&same(funds.position,result.funding.position)&&
+    same(funds.statement.storage,result.statement.storage)&&same(funds.statement.movements,result.statement.movements)&&
+    funds.statement.receivableJpy===0&&funds.statement.payableJpy===1250&&funds.statement.profitJpy===null&&
+    same(funds.statement.outlook,{through:until,openingDifferenceJpy:2173,receiptsJpy:0,paymentsJpy:1250,
+      differenceJpy:923,maximumTiedJpy:0,movements:[{day,changeJpy:-1250}]}),
+    'only the outstanding payment changes the projection for the settled invoice')
+  issued=publish({...page,postings:[...postings,...plans]},bound,trial,until,true)
   const before=[lookups,selectedBooks]
   const withheld=await inspect(client)
   check(withheld.statement===null&&withheld.receipts.state==='held'&&same(before,[lookups,selectedBooks]),
@@ -214,8 +261,12 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
     projected.funding.position?.differenceJpy===2173&&statement.profitJpy===null&&
     statement.revenueJpy===5066&&statement.expenseJpy===3400&&!projected.canPost&&!projected.canPay,
     'future movements are neither bank entries, profit nor purchase allocations')
+  const separate=await joined(staff)
+  check(unchanged(separate)&&'finance' in separate&&separate.finance===null,
+    'a separate 600 JPY receivable cannot change or extend the paid invoice')
   guard.abort()
   check(held(await inspect(staff)),'withdrawn approval holds the trial, signed receipts preserved')
   console.log('PASS HQ synthetic close / separate inspection and freight example. Bank +5573 -3400 JPY. '+
-    'One corrected company invoice 407 JPY, no PO share or confirmed profit. Separate forecast 1523 JPY.')
+    'One corrected company invoice 407 JPY, no PO share or confirmed profit. Paid invoice forecast 923 JPY. '+
+    'Separate case forecast 1523 JPY withheld on the paid invoice.')
 }
