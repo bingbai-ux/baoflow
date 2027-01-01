@@ -8,11 +8,11 @@ import type { CampaignCaseDisplay, CampaignPublication, CampaignSales } from '..
 import type { CampaignRecords } from '../../src/lib/growth/campaign-records'
 import { createCaseOutcome,readCampaignPosting } from '../../src/lib/growth/case-outcome'
 import { databaseTime } from '../../src/lib/growth/clock'
-import { readCrmFields,type CrmTarget } from '../../src/lib/growth/crm'
+import type { CrmTarget } from '../../src/lib/growth/crm'
 import { adviseGrowth } from '../../src/lib/growth/director'
 import type { Outcome } from '../../src/lib/growth/outcome'
 import { bindIssuedSalesHistory,connectOutcomeRecords,type OutcomeRecords } from '../../src/lib/growth/outcome-records'
-import { createSalesPartner,createSalesPartnerHistory,readSalesOrder,type SalesPartnerSource } from '../../src/lib/growth/partner-orders'
+import { bindSalesPostingHistory,createSalesPartner,createSalesPartnerHistory,type SalesPartnerSource } from '../../src/lib/growth/partner-orders'
 import type { SalesQuota } from '../../src/lib/growth/sales-quota'
 import { dateInJapan } from '../../src/lib/leads/lead'
 import type { Ledger, Reconcile, Work } from '../../src/lib/operations/records'
@@ -484,29 +484,15 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
         // history, the director's statement and the exclusion decision.
         // Re-read the owner's actual agreement and permission on each open.
         const salesStop=new AbortController()
-        const salesPosting={ref:structuredClone(ref),target:structuredClone(target),edition:{invoiceRevision,saleRevision:3},
-          state:'recognized' as const,first:true,bookedJpy:2533,returnedNetJpy:0,freightNetJpy:0,
-          invalidated:salesStop.signal}
+        const salesPosting={ownerId,ref:structuredClone(ref),target:structuredClone(target),period:structuredClone(period),
+          wonOn,edition:{invoiceRevision,saleRevision:3},state:'recognized' as const,first:true,
+          bookedJpy:2533,returnedNetJpy:0,freightNetJpy:0,invalidated:salesStop.signal}
         const partnerEvidence:CampaignSales={
           review:partner.review,payments:partner.payments,
-          async history(actor,key){
+          history:bindSalesPostingHistory(db,ownerId,async(actor,key)=>{
             assert.deepEqual([actor,key],[sales,salesPosting.target])
-            const {invalidated,ref,edition}=salesPosting
-            if(invalidated.aborted||!salesRead)return null
-            const {source,observation}=await readCrmFields(db,actor,key)
-            const document=await readSalesOrder(db,actor.actorId,{target:key,edition},ref)
-            assert.ok(document&&observation.result!=='missing')
-            assert.deepEqual([source.owner,source.agreementId,source.seq,observation.result.wonOn],
-              [actor.actorId,ref.agreementId,ref.seq,wonOn])
-            const {first,state,bookedJpy,returnedNetJpy,freightNetJpy}=salesPosting
-            const raw={ref,order:document.order,lead:key.lead,wonOn:observation.result.wonOn,
-              first,state,bookedJpy,returnedNetJpy,freightNetJpy,costJpy:null,allocations:[],
-              link:{deal_id:key.dealId,client_id:key.lead.clientId,lead_id:key.lead.leadId,lead_version:key.lead.version,
-                agreement_id:ref.agreementId,seq:ref.seq,agreed:true,archived:false,mismatched:false,missing_evidence:false,
-                term_revision:null,referral_check:null}}
-            return {acquisition:ref,invalidated,cases:[{target:key,edition,outcome:raw,
-              purchase:null,recipient:null,contracts:null,expenses:null}]}
-          },
+            return salesRead?salesPosting:null
+          }),
         }
         const currentSales={ownerDb:partner.ownerDb,...partnerEvidence}
         const salesHistory=createSalesPartnerHistory(currentSales,writer)

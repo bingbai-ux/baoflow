@@ -7,11 +7,16 @@ import { stableRecord } from './archive'
 import { bindIssuedPartnerRecords, type CasePartnerSource } from './case-partner'
 import type { ConfirmedReorder } from './channel'
 import { createPartnerDesk } from './partner'
-import { assignedProjectFrom } from './crm'
+import { assignedProjectFrom, readCrmFields, type CrmTarget } from './crm'
+import { readCrmReferral } from './crm-referral'
+import { validDue } from '../portal/document-review'
+import { projectOutcome, readRecordedOrder, type Outcome } from './outcome'
+import type { StaffScope } from '../contracts/work'
 import { canonicalId } from './lead'
 
 type Source<K extends keyof CasePartnerSource>=NonNullable<Awaited<ReturnType<NonNullable<CasePartnerSource[K]>>>>
 type Line=Required<Pick<InvoiceLine,'quote_id'|'price_revision'|'quantity'|'quantity_unit'|'unit_jpy'|'net_jpy'>>
+type Period=Readonly<{from:string;through:string}>
 type Edition=Readonly<{invoiceRevision:string;saleRevision:number}>
 type Case=Source<'history'>['cases'][number] & {edition:Edition|null}
 type Document=Pick<ApprovedOrder,'offerId'|'round'|'invoice'|'agreementId'|'seq'|'clientId'|'dealId'> & {
@@ -24,7 +29,7 @@ type Document=Pick<ApprovedOrder,'offerId'|'round'|'invoice'|'agreementId'|'seq'
 export type SalesPartnerSource=Pick<CasePartnerSource,'ownerDb'> & {
   confirmedReorder?:ConfirmedReorder
   history(...args:Parameters<CasePartnerSource['history']>):Promise<
-    Omit<Source<'history'>,'cases'>&{cases:readonly Case[]}|null>
+    Omit<Source<'history'>,'cases'>&{cases:readonly Case[];period?:Period}|null>
   review(...args:Parameters<CasePartnerSource['review']>):Promise<Source<'review'>&{edition:Edition}|null>
   payments(...args:Parameters<CasePartnerSource['payments']>):Promise<
     Source<'payments'>&{reviewRevision:number}|null>
@@ -97,6 +102,51 @@ export async function readSalesOrder(db:Source<'ownerDb'>,owner:string,row:Pick<
   const order:ApprovedOrder={...ref,source:'record',currency:'JPY',status:'agreed',
     offerId:doc.offerId,round:doc.round,invoice:doc.invoice}
   return {order,stamp:stableRecord(doc)}
+}
+
+// Server-owned projection of a single current order, including corrections
+// and reversals. A booking is independent of both the approved invoice and
+// the director's accounting. The issuer revokes this read on every change,
+// even when a corrected amount equals the original amount.
+export type IssuedSalesPosting=Pick<Outcome,'ref'|'wonOn'|'first'|'state'|'bookedJpy'|'returnedNetJpy'|'freightNetJpy'>&
+  Readonly<{ownerId:string;target:CrmTarget;edition:Edition;period:Period;invalidated:AbortSignal}>
+
+export function bindSalesPostingHistory(db:Source<'ownerDb'>,ownerId:string,
+  read:(actor:StaffScope,target:CrmTarget)=>Promise<IssuedSalesPosting|null>):SalesPartnerSource['history']{
+  return async(actor,key)=>{
+    if(typeof window!=='undefined'||actor.role!=='sales'||actor.actorId!==ownerId||!canonicalId(ownerId))return null
+    const target=structuredClone(key),scope=stableRecord(target)
+    const {source,observation}=await readCrmFields(db,actor,target)
+    if(observation.result==='missing'||!source.agreementId||!source.seq)return null
+    const {dealId,lead}=target,{wonOn}=observation.result
+    const ref={dealId,clientId:lead.clientId,agreementId:source.agreementId,seq:source.seq}
+    const row=await read({role:'sales',actorId:ownerId},structuredClone(target))
+    if(!row||row.ownerId!==ownerId||stableRecord(row.target)!==scope||stableRecord(row.ref)!==stableRecord(ref)||
+      row.wonOn!==wonOn||!row.edition||!row.period||!(row.invalidated instanceof AbortSignal)||row.invalidated.aborted)return null
+    const {invalidated,first,state,bookedJpy,returnedNetJpy,freightNetJpy}=row
+    const {from,through}=row.period,{invoiceRevision,saleRevision}=row.edition
+    if(!validDue(from)||!validDue(through)||from.startsWith('0000')||wonOn<from||wonOn>through)return null
+    const edition={invoiceRevision,saleRevision},stamp=stableRecord(row)
+    const order=await readRecordedOrder({
+      async agreement(sales,orderRef){
+        return (await readSalesOrder(db,sales.actorId,{target,edition},orderRef))?.order??null
+      },
+    },actor,ref,invalidated)
+    const origin=await readCrmReferral(db,actor,dealId)
+    if(origin.leadVersion!==lead.version||origin.evidenceVersion!==target.evidenceVersion||
+      actor.role!=='sales'||actor.actorId!==ownerId||stableRecord(key)!==scope||
+      row.invalidated!==invalidated||invalidated.aborted||stableRecord(row)!==stamp)return null
+    // Project only the order and its CRM pointer. A registered term is not
+    // a signed allocation; neither a fee nor a cost is inferred here.
+    const outcome:Outcome={ref,order,lead,wonOn,first,state,bookedJpy,returnedNetJpy,freightNetJpy,
+      costJpy:null,allocations:[],link:{deal_id:dealId,client_id:lead.clientId,lead_id:lead.leadId,
+        lead_version:lead.version,agreement_id:ref.agreementId,seq:ref.seq,agreed:true,
+        archived:false,mismatched:false,missing_evidence:false,
+        term_revision:origin.selectedRevision,referral_check:origin.check}}
+    projectOutcome(lead,outcome,order)
+    return {period:{from,through},invalidated,acquisition:first?ref:null,
+      cases:[{target,edition,outcome,purchase:null,recipient:null,contracts:null,expenses:null}]}
+  }
 }
 
 const limits={canContact:false,canOrder:false,canPay:false} as const

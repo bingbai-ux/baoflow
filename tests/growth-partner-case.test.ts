@@ -9,7 +9,7 @@ import { bindChannelReorder, type ConfirmedReorder } from '../src/lib/growth/cha
 import { readCreativeTask,type CampaignValues } from '../src/lib/growth/marketing'
 import { connectOutcomeRecords,type OutcomeRecords } from '../src/lib/growth/outcome-records'
 import { createPartnerDesk } from '../src/lib/growth/partner'
-import { createSalesPartner, createSalesPartnerHistory, type SalesPartnerSource } from '../src/lib/growth/partner-orders'
+import { bindSalesPostingHistory, createSalesPartner, createSalesPartnerHistory, type IssuedSalesPosting, type SalesPartnerSource } from '../src/lib/growth/partner-orders'
 import { bindIssuedSales, connectAssignedSales, type AssignedSales } from '../src/lib/growth/sales-owner'
 import { createSalesWorkflow } from '../src/lib/growth/workflow'
 import { conditions, director, facts, id, mockPlanner, pilot, reviewer } from './fixtures/growth'
@@ -250,6 +250,57 @@ test('担当外、役割や許諾の停止、他社混入、照合中の撤回�
     assert.ok(!('orders' in result)&&!('bookedJpy' in result))
     if(['owner','role','company','permission','order'].includes(flag))assert.equal(d.control.calls,0)
   }
+})
+
+test('営業の独立した計上版を一件だけ再読。返品・同額訂正・取消と集計期間を区別する',async()=>{
+  const d=sample()
+  const {target,outcome:{ref,wonOn},edition}=d.initial.claim
+  const db=await d.issued.ownerDb(sales.actorId)
+  assert.ok(db)
+  const period={from:'2025-01-01',through:'2025-01-31'}
+  let stop=new AbortController()
+  let issue:IssuedSalesPosting & {costJpy:number;directorId:string}={ownerId:sales.actorId,target,ref,wonOn,period,edition:{...edition},first:true,
+    state:'recognized',bookedJpy:2533,returnedNetJpy:0,freightNetJpy:0,invalidated:stop.signal,
+    costJpy:1800,directorId:director.actorId}
+  function revise(fields:Partial<IssuedSalesPosting>){
+    stop.abort()
+    stop=new AbortController()
+    issue={...issue,...fields,edition:{...edition,saleRevision:issue.edition.saleRevision+1},invalidated:stop.signal}
+  }
+  let reads=0
+  const history=bindSalesPostingHistory(db,sales.actorId,async()=>{
+    reads++
+    return issue
+  })
+  const desk=createSalesPartnerHistory({...d.issued,history},d.identify)
+  const read=()=>desk(target.dealId)
+  assert.equal(await history(director,target),null)
+  assert.equal(await history({...sales,actorId:id(909)},target),null)
+  assert.equal(reads,0)
+  const first=await read()
+  assert.ok(first.status==='observed'&&first.bookedJpy===2533&&first.grossProfitJpy===null&&first.orders.length===1)
+  assert.doesNotMatch(JSON.stringify(first),/1800|directorId|invoiceRevision|agreementId|saleRevision/)
+  revise({bookedJpy:2433,returnedNetJpy:100})
+  const revised=await read()
+  assert.ok(revised.status==='observed'&&revised.bookedJpy===2433&&revised.orders[0].partialReturn)
+  const previous=await history(sales,target)
+  revise({})
+  assert.ok(previous?.invalidated.aborted)
+  const latest=await history(sales,target)
+  assert.equal(latest?.cases[0].edition?.saleRevision,3)
+  assert.equal(latest?.cases[0].outcome?.costJpy,null)
+  assert.deepEqual(latest?.period,period)
+  assert.doesNotMatch(JSON.stringify(latest),/directorId|1800/)
+  revise({state:'cancelled',bookedJpy:null})
+  const cancelled=await read()
+  assert.ok(cancelled.status==='observed'&&cancelled.bookedJpy===null&&cancelled.orders[0].state==='cancelled')
+  revise({ref:{...ref,agreementId:id(911)}})
+  assert.equal((await read()).status,'hold')
+  revise({ref,period:{...period,from:'2025-01-06'}})
+  assert.equal((await read()).status,'hold')
+  revise({period})
+  stop.abort()
+  assert.equal((await read()).status,'hold')
 })
 
 test('担当営業本人の案件から採用明細・複数の支援を照合。訂正、再審査、取消を同じ読取で追う',async()=>{
@@ -604,6 +655,12 @@ test('G03→G07 | 再注文の返品100円、原価内紹介56円、別計上の
   d.partner.entries.pop()
   d.signature.partner=structuredClone(d.partner)
   assert.deepEqual(await d.measure(),{grossProfitJpy:633,acquisitionJpy:120,contributionJpy:513})
+  const {history}=d.records
+  d.records.history=async(...args)=>{
+    const current=await history(...args)
+    return current&&{...current,period:{...d.statement.period,through:'2025-02-28'}}
+  }
+  await assert.rejects(d.read)
 })
 
 test('G03→G07 | 購入控えのみ、同額別明細、別の購入者や仕様、照会中の取消ではセルフ再注文にしない',async()=>{

@@ -185,6 +185,7 @@ export function connectOutcomeRecords(records:OutcomeRecords,observed?:()=>strin
         connected()
         const rows=await records.history(director,owner,structuredClone(key))
         connected()
+        if(rows&&'period' in rows)check(same(rows.period,report.period))
         if(measurements===undefined)return reorder.attach(rows,director,owner,key)
         check(rows&&media&&measurements)
         const selected=await measuredHistory(rows,key,measurements,director,report,media,checks,observed)
