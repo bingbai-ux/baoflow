@@ -133,17 +133,21 @@ function books(file:File,bank:Bank,proof:PayoutReceipt|null,fact:TransferFact,as
   }catch{return {...result,corrections:null}}
 }
 
-export async function readPurchaseSettlement(db:SupabaseClient,target:FundingSelection,asOf:string,
-  reader:PurchaseSettlementReader|null){
-  const unavailable={state:'held',purchase:null,review:null,next:reason,...blocked} as const
-  try{
-    const selected={...target}
-    check(typeof window==='undefined'&&id(selected.id)&&id(selected.order)&&Object.keys(selected).length===2,reason)
-    const start=await beginReceiptCheck(db,selected.id,asOf,null,true,null,true)
-    const binding=start.binding([])
-    const rows=binding.orders.filter(o=>o.orderId===selected.order)
-    check(binding.role==='admin'&&rows.length===1,reason)
-    const {supplierId,termsId,orderId}=rows[0]
+type ByOrder=(orderId:string)=>PurchaseSettlementReader|null
+
+// The same assigned agreement and offer cover all orders. Keep the external
+// invalidation signals live until the final #9 read, including later orders.
+async function purchases(db:SupabaseClient,dealId:string,asOf:string,byOrder:ByOrder,only?:string){
+  check(typeof window==='undefined'&&id(dealId)&&isoDay(asOf),reason)
+  const start=await beginReceiptCheck(db,dealId,asOf,null,true,null,true)
+  const binding=start.binding([])
+  const rows=binding.orders.filter(o=>only===undefined||o.orderId===only)
+  check(binding.role==='admin'&&rows.length&&new Set(rows.map(o=>o.orderId)).size===rows.length,reason)
+  let offer:Awaited<ReturnType<typeof binding.offer>>|undefined
+  const checks=[]
+  for(const purchase of rows){
+    const {supplierId,termsId,orderId}=purchase
+    const reader=byOrder(orderId)
     const key:Key=Object.freeze({...binding.ref,actorId:binding.actorId,companyId:binding.companyId,
       supplierId,termsId,orderId})
     const guards:AbortSignal[]=[]
@@ -154,15 +158,15 @@ export async function readPurchaseSettlement(db:SupabaseClient,target:FundingSel
       return {...structuredClone(data),invalidated} as T
     }
     let next='仕入請求の原本と同じ債務の受付履歴を確認してください'
-    let review=null,offer:string|undefined
+    let review=null
     const inspect=async()=>{
       if(!reader)return null
       const file=active(await reader.file(key))
       const {record}=file
       const {intent,order}=record
       requireAgreement(order,binding.ref,'record')
-      const price=await binding.offer()
-      offer=price.snapshot
+      offer??=await binding.offer()
+      const price=offer
       const i=order.invoice,t=i.payment_conditions
       check(order.offerId===price.offerId&&order.round===price.round&&i.total_jpy===binding.totalJpy&&
         i.subtotal_jpy===binding.subtotalJpy&&i.tax_rate===binding.taxRate&&i.tax_jpy===binding.taxJpy&&
@@ -176,7 +180,7 @@ export async function readPurchaseSettlement(db:SupabaseClient,target:FundingSel
       next='債務明細、保存済みの承認と当時の上限を確認してください'
       check(reader.decision,reason)
       const decision=active(await reader.decision(key,intent.requestId,asOf))
-      const audit=historical(file,account,rows[0],source,decision,asOf)
+      const audit=historical(file,account,purchase,source,decision,asOf)
       next='再送せず、同じ受付番号で送金結果を照会してください'
       const outcome=active(await reader.lookup(key,intent.requestId))
       const {current,notices,previous,receipt}=outcome
@@ -201,16 +205,45 @@ export async function readPurchaseSettlement(db:SupabaseClient,target:FundingSel
         if(!receipt)next='工場の受取記録を確認してください'
         else if(bank)next='会計の締めと訂正履歴を照合してください'
       }
-      check(same(source,await version(db,key)),reason)
-      return {...audit,termsVersion:source.version,state,bank,receivedOn}
+      return {source,review:{...audit,termsVersion:source.version,state,bank,receivedOn}}
     }
     try{review=await inspect()}catch{review=null}
-    const order=(await start.finish(offer)).find(o=>o.orderId===orderId)
-    check(order?.schedule&&same(selected,target)&&(!review||review.termsVersion===order.schedule.version),reason)
+    checks.push({key,guards,review,next})
+  }
+  // A later order may have been read while the first supplier's registered
+  // account changed. Compare the version metadata only after the entire pass.
+  for(const row of checks){
+    if(!row.review)continue
+    try{check(same(row.review.source,await version(db,row.key)),reason)}
+    catch{row.review=null;row.next=reason}
+  }
+  const orders=new Map((await start.finish(offer?.snapshot)).map(o=>[o.orderId,o]))
+  return checks.map(({key,guards,review:checked,next})=>{
+    const order=orders.get(key.orderId)
+    let review=checked?.review??null
+    check(order?.schedule&&(!review||review.termsVersion===order.schedule.version),reason)
     if(guards.some(s=>s.aborted)){review=null;next=reason}
     const purchase={termsVersion:order.schedule.version,agreedUsd:order.agreedUsd,
       reportedUsd:order.reportedUsd,receivedUsd:order.receivedUsd}
     const matched=review?.bank?.corrections!=null
-    return {state:matched?'read':'held',purchase,review,next:matched?null:next,...blocked} as const
+    return {orderId:key.orderId,result:{state:matched?'read':'held',purchase,review,next:matched?null:next,...blocked}} as const
+  })
+}
+
+// Server-side input to the whole-case accounting check. No caller-selected
+// subset, customer amount allocation or assertion about combined journals.
+export async function readPurchaseSettlements(db:SupabaseClient,dealId:string,asOf:string,byOrder:ByOrder){
+  return purchases(db,dealId,asOf,byOrder)
+}
+
+export async function readPurchaseSettlement(db:SupabaseClient,target:FundingSelection,asOf:string,
+  reader:PurchaseSettlementReader|null){
+  const unavailable={state:'held',purchase:null,review:null,next:reason,...blocked} as const
+  try{
+    const selected={...target}
+    check(id(selected.order)&&Object.keys(selected).length===2,reason)
+    const [row]=await purchases(db,selected.id,asOf,()=>reader,selected.order)
+    check(same(selected,target),reason)
+    return row.result
   }catch{return unavailable}
 }

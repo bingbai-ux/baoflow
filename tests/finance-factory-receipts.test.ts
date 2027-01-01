@@ -4,7 +4,8 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { readCaseFunding, readCaseReceipts, readPurchaseReceipts } from '../src/lib/finance/customer-receipts'
 import { readFactoryReceipts, readInvoicePackets, readReceiptScope, receiptLines } from '../src/lib/finance/factory-receipts'
 import { accountingReview, mockAccounting, type JournalApproval, type JournalReceipt } from '../src/lib/finance/accounting'
-import { readCaseAccounting, type CaseAccountingReader, type JournalCorrection } from '../src/lib/finance/case-accounting'
+import { readCaseAccounting, readSupplierAccounting, type CaseAccountingReader, type JournalCorrection,
+  type SupplierRecords } from '../src/lib/finance/case-accounting'
 import { createJournalApprovals, type ClosingRecords } from '../src/lib/finance/closing-records'
 import type { CashPosting } from '../src/lib/finance/cash-position'
 import { readPurchaseSettlement, type PurchaseSettlementReader } from '../src/lib/finance/purchase-settlement'
@@ -585,7 +586,7 @@ test('発注別 | 他社・別担当・片方の取消や版違い、途中の�
   }
 })
 
-test('仕入照会 | 同工場同額2発注、承認原本・受付・出金・着金と締め後の訂正を同じ管理者が照合',async()=>{
+function supplierSources(side:'a'|'b',repeat?:'statement'|'journal'|'correction'){
   const actor={role:'admin',actorId:'staff'} as const
   const companyId='issuer',supplierId='same',accountId='destination',officeId='office',fundingId='fund'
   const stamp='2026-12-10T09:00:00+09:00',nowMs=Date.parse('2026-12-19T14:00:00+09:00')
@@ -604,32 +605,35 @@ test('仕入照会 | 同工場同額2発注、承認原本・受付・出金・�
   Object.assign(x,{factories:[{id:supplierId,updated_at:stamp}],
     deal_product_variants:x.deal_quotes.map(q=>({id:q.variant_id,product_id:'item-'+q.id,spec_revision:'spec',quantity_unit:'個'})),
     price_offers:[{id:'offer',deal_id:'deal',status:'approved',round:1,choices:['a','b'],snapshot:{revision:'rev',round:1,tax_rate:10,items}}]})
-  const {db}=local(x),before=structuredClone(x),selected={id:'deal',order:'po-a'}
+  const suffix=side==='a'?'':'-b'
+  const statementId='statement'+(repeat==='statement'?'':suffix)
+  const journal=(n:number)=>'journal-'+n+(repeat==='journal'?'':suffix)
+  const selected={id:'deal',order:'po-'+side}
   const order={...ref,source:'record',status:'agreed',currency:'JPY',offerId:'offer',round:1,
     invoice:{subtotal_jpy:2533,tax_jpy:254,tax_rate:10,total_jpy:2787,payment_conditions:terms}} as const
   const policy:TreasuryPolicy={companyId,supplierId,accountId,fundingId,routeId:'route',revision:4,
     independentlyVerified:true,accountChanged:true,stopped:false,remainingDailyJpy:2100,fundsJpy:5000,
     maxOutlayJpy:2000,dualFromJpy:1900,allowedApprovers:['first','second'],nowMs}
-  const requestId='transfer',invoiceId='bill',total={currency:'USD',minor:1000} as const
-  const line={orderId:'po-a',dealId:'deal',payableId:'payable',revision:3,minor:1000,units:100,unit:'個'}
+  const requestId='transfer'+suffix,invoiceId='bill'+suffix,total={currency:'USD',minor:1000} as const
+  const line={orderId:selected.order,dealId:'deal',payableId:'payable'+suffix,revision:3,minor:1000,units:100,unit:'個'}
   const draft:TransferDraft={requestId,bill:{companyId,supplierId,accountId,invoiceId,creatorId:'creator',
-    version:2,total,lines:[line],originalId:'document',digest:'a'.repeat(64),receivedOn:'2026-12-18'},
+    version:2,total,lines:[line],originalId:'document'+suffix,digest:side.repeat(64),receivedOn:'2026-12-18'},
     quote:{kind:'overseas',routeId:'route',quoteId:'fx',destination:total,quotedMs:nowMs-100,expiresMs:nowMs+100,
       principalJpy:1500,feeJpy:40,intermediaryJpy:10,recipientJpy:0,fixedAllocationJpy:5,midpointJpy:1490,arrivalOn:'2026-12-23'},
-    payables:[{companyId,units:100,unit:'個',termsId:'t-a',match:{kind:'deposit',termsApproved:true},
+    payables:[{companyId,units:100,unit:'個',termsId:'t-'+side,match:{kind:'deposit',termsApproved:true},
       payable:{...line,invoiceId,supplierId,amount:total,dueOn:'2026-12-25',state:'approved'}}]}
   const {bill,quote,payables}=draft
   const reviewKey=settlementBinding(reviewTransfer(actor,draft,policy).reviewKey,order)
   const approvals=policy.allowedApprovers.map(actorId=>({actor:{...actor,actorId},approvedMs:nowMs-50,
-    mfa:true,reviewKey,approvalId:'sign-'+actorId}))
+    mfa:true,reviewKey,approvalId:'sign-'+actorId+suffix}))
   const intent=checkedSettlementIntent(actor,draft,order,policy,approvals,[])
   const record={bill,quote,intent,order,operatorId:'operator',policyRevision:4,approvals}
   const approval=structuredClone({policy,approvals,operatorId:'operator',factoryUpdatedAt:stamp,
     status:'approved' as const,accountRevision:5,termsVersion:2,requestId,asOf:today})
   const fact:TransferFact={requestId,companyId,accountId,routeId:'route',amount:total,revision:2,
-    verified:true,returnedMinor:0,state:'settled',reference:'transfer-a'}
-  const proof={companyId,accountId,fundingId,reviewer:actor,recipientReceiptId:'ack-a',statementId:'statement',
-    bankDebitJpy:1550,received:total,receivedOn:'2026-12-21',reference:'transfer-a'}
+    verified:true,returnedMinor:0,state:'settled',reference:'transfer-'+side}
+  const proof={companyId,accountId,fundingId,reviewer:actor,recipientReceiptId:'ack-'+side,statementId,
+    bankDebitJpy:1550,received:total,receivedOn:'2026-12-21',reference:'transfer-'+side}
   const mapping={companyId,officeId,partyId:supplierId,dealId:'deal',partner:'p',department:'d',account:'bank',
     project:'project',taxCategory:'tax',bankCompanyId:companyId,closedThrough:'2026-12-25'}
   const entries:JournalReceipt[]=[],versions:JournalApproval[]=[]
@@ -641,34 +645,127 @@ test('仕入照会 | 同工場同額2発注、承認原本・受付・出金・�
       postedOn:revision===1?proof.receivedOn:'2026-12-26'} as const
     const projected=accountingReview(actor,source,map,mockAccounting(officeId,entries),[])
     assert.equal(projected.state,'draft')
-    const externalId='journal-'+revision
+    const externalId=journal(revision)
     entries.push({...projected.candidate,externalId})
-    versions.push({approvalId:'book-'+revision,externalId,status:'approved',source,mapping:map})
+    versions.push({approvalId:'book-'+revision+suffix,externalId,status:'approved',source,mapping:map})
   }
-  const debit:CashPosting={...ref,companyId,fundingId,requestId,statementId:'statement',providerId:'transfer-a',
+  const debit:CashPosting={...ref,companyId,fundingId,requestId,statementId,providerId:'transfer-'+side,
     version:2,state:'confirmed',currency:'JPY',day:'2026-12-20',changeJpy:-1550,
     book:{source:versions[1].source,mapping,entries,prior:entries.map(attempt=>({attempt,result:'unknown'}))}}
-  const invalidated=new AbortController().signal
+  const controller=new AbortController(),invalidated=controller.signal
+  const scope={...ref,actorId:'staff',companyId,orderId:selected.order,supplierId,termsId:'t-'+side}
   const settlement:PurchaseSettlementReader={
-    file:async key=>({key,invalidated,requests:[requestId],record,policy,payables,prior:[],invoiceDigest:bill.digest,
-      accountRevision:5,reportId:'sent-a'}),
+    file:async()=>({key:scope,invalidated,requests:[requestId],record,policy,payables,prior:[],invoiceDigest:bill.digest,
+      accountRevision:5,reportId:'sent-'+side}),
     destination:async key=>({key,invalidated,accountId,revision:5,factoryUpdatedAt:stamp,independentlyVerified:true}),
     decision:async key=>({key,invalidated,...approval}),
     lookup:async key=>({key,invalidated,current:fact,notices:[fact],previous:null,receipt:proof}),
     bank:async key=>({key,invalidated,officeId,debit}),
   }
-  const periods=[{externalId:'journal-1',closedThrough:'2026-11-30'},{externalId:'journal-2',closedThrough:'2026-12-25'}]
+  const periods=[{externalId:journal(1),closedThrough:'2026-11-30'},{externalId:journal(2),closedThrough:'2026-12-25'}]
   // Separate, retained test document. Re-reading the import must not change
   // either of the accounting versions originally cited by the correction.
-  const correction:JournalCorrection=structuredClone({evidenceId:'adjustment-1',statementId:'statement',bankVersion:2,
+  const correction:JournalCorrection=structuredClone({evidenceId:'adjustment-1'+(repeat==='correction'?'':suffix),statementId,bankVersion:2,
     status:'approved',coverage:'whole',before:versions[0],after:versions[1]})
   const closing:ClosingRecords={
     approvals:async(key,asOf)=>({key,asOf,officeId,invalidated,complete:true,
-      statements:[{statementId:'statement',bankVersion:2,versions}]}),
+      statements:[{statementId,bankVersion:2,versions}]}),
     periods:async(key,asOf)=>({key,asOf,officeId,invalidated,closedThrough:'2026-12-25',complete:true,atApproval:periods}),
     corrections:async(key,asOf)=>({key,asOf,officeId,invalidated,complete:true,corrections:[correction]}),
   }
   const reader:CaseAccountingReader={settlement,approvals:createJournalApprovals(closing)}
+  return {x,selected,settlement,closing,reader,actor,officeId,invalidated,controller,entries,versions,
+    correction,periods,debit,mapping,fact,proof,approval,policy,approvals}
+}
+
+test('案件仕入 | 担当管理者が全発注の請求・受取・出金を照合。訂正前後を足さず各1件',async()=>{
+  const a=supplierSources('a'),b=supplierSources('b'),before=structuredClone(a.x)
+  const {db,requests}=local(a.x)
+  const records=new Map([['po-b',b],['po-a',a]])
+  const read=()=>readSupplierAccounting(db,'deal',today,order=>records.get(order)??null)
+  const result=await read()
+  assert.equal(result.state,'read')
+  assert.equal(result.activeCount,2)
+  assert.equal(result.canPay||result.canPost||result.canRetry||result.canIssue,false)
+  assert.deepEqual(result.orders?.map(row=>[row.orderId,row.invoice,row.purchase.receivedUsd,
+    row.settlement?.receivedOn,row.settlement?.bank?.debitedJpy,row.activeCount,
+    row.journals?.[0].versions.map(v=>[v.externalId,v.correctionId,v.afterClose])]),[
+    ['po-a',{version:2,amount:{currency:'USD',minor:1000}},'10.0000','2026-12-21',1550,1,
+      [['journal-1',null,false],['journal-2','adjustment-1',true]]],
+    ['po-b',{version:2,amount:{currency:'USD',minor:1000}},'10.0000','2026-12-21',1550,1,
+      [['journal-1-b',null,false],['journal-2-b','adjustment-1-b',true]]],
+  ])
+  for(const table of ['factory_purchase_orders','price_offers'])
+    assert.equal(requests.filter(p=>p.table===table).length,2)
+  assert.deepEqual(await read(),result)
+  assert.deepEqual(a.x,before)
+  const empty=await readSupplierAccounting(db,'deal',today,null)
+  assert.equal(empty.state,'held')
+  assert.equal(empty.activeCount,null)
+  assert.deepEqual(empty.orders?.map(o=>[o.purchase.receivedUsd,o.invoice,o.settlement,o.journals]),
+    [['10.0000',null,null,null],['10.0000',null,null,null]])
+})
+
+test('案件仕入 | 同額の別発注の原本や失効した訂正は使用せず、一部だけの件数を確定しない',async()=>{
+  const a=supplierSources('a'),b=supplierSources('b'),{db}=local(a.x)
+  const read=(second:SupplierRecords)=>readSupplierAccounting(db,'deal',today,id=>id==='po-a'?a:second)
+  const swapped=await read(a)
+  assert.equal(swapped.activeCount,null)
+  assert.equal(swapped.orders?.[1].settlement,null)
+  assert.equal(swapped.orders?.[1].invoice,null)
+  for(const corrections of [undefined,a.closing.corrections]){
+    const missing=await read({...b,closing:{...b.closing,corrections}})
+    assert.equal(missing.activeCount,null)
+    assert.equal(missing.orders?.[0].activeCount,1)
+    assert.equal(missing.orders?.[1].journals,null)
+    assert.equal(missing.orders?.[1].settlement?.bank?.debitedJpy,1550)
+  }
+  const mismatch=await read({...b,settlement:{...b.settlement,bank:async(key,request)=>{
+    const entry=await b.settlement.bank(key,request)
+    return entry&&{...entry,debit:{...entry.debit,changeJpy:-1549}}
+  }}})
+  assert.equal(mismatch.activeCount,null)
+  assert.equal(mismatch.orders?.[1].settlement?.bank,null)
+  assert.equal(mismatch.orders?.[1].journals,null)
+  for(const repeat of ['statement','journal','correction'] as const){
+    const conflict=await read(supplierSources('b',repeat))
+    assert.equal(conflict.state,'held')
+    assert.equal(conflict.activeCount,null)
+    assert.equal(conflict.orders,null)
+  }
+  const revoked=await read({...b,settlement:{...b.settlement,file:async key=>{
+    a.controller.abort()
+    return b.settlement.file(key)
+  }}})
+  assert.equal(revoked.activeCount,null)
+  assert.equal(revoked.orders?.[0].settlement,null)
+  assert.equal(revoked.orders?.[1].activeCount,1)
+})
+
+test('案件仕入 | 別担当や営業からは原本を読まず、読取途中の交替では両方を伏せる',async()=>{
+  const a=supplierSources('a'),b=supplierSources('b')
+  for(const change of [(x:Tables)=>x.profiles[0].role='sales',(x:Tables)=>x.deals[0].sales_user_id='other']){
+    const x=structuredClone(a.x)
+    change(x)
+    let consulted=false
+    const denied=await readSupplierAccounting(local(x).db,'deal',today,()=>{consulted=true;return a})
+    assert.equal(consulted,false)
+    assert.equal(denied.orders,null)
+    assert.equal(denied.activeCount,null)
+  }
+  const changed=await readSupplierAccounting(local(a.x).db,'deal',today,id=>{
+    if(id==='po-a')return a
+    a.x.deals[0].sales_user_id='other'
+    return b
+  })
+  assert.equal(changed.state,'held')
+  assert.equal(changed.orders,null)
+})
+
+test('仕入照会 | 同工場同額2発注、承認原本・受付・出金・着金と締め後の訂正を同じ管理者が照合',async()=>{
+  const {x,selected,settlement,closing,reader,actor,officeId,invalidated,entries,versions,
+    correction,periods,debit,mapping,fact,proof,approval,policy,approvals}=supplierSources('a')
+  const {db}=local(x),before=structuredClone(x)
   const open=(changes:Partial<PurchaseSettlementReader>={},target=selected)=>
     readCaseAccounting(db,target,today,{...reader,settlement:{...settlement,...changes}})
   const a=await open()

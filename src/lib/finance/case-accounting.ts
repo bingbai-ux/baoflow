@@ -4,7 +4,8 @@ import { readCaseCollections, type CaseCollectionSource, type CollectionEvidence
 import type { CashPosting } from './cash-position'
 import { check, id, isoDay, matches, stableSnapshot } from './check'
 import type { BankMatch } from './collections'
-import { readPurchaseSettlement, type PurchaseSettlementReader } from './purchase-settlement'
+import { createJournalApprovals, type ClosingRecords } from './closing-records'
+import { readPurchaseSettlement, readPurchaseSettlements, type PurchaseSettlementReader } from './purchase-settlement'
 
 type SupplierKey=Parameters<PurchaseSettlementReader['bank']>[0]
 type Key=(CollectionEvidence['key'] & {kind:'customer-receipt';revision:number}) |
@@ -136,13 +137,13 @@ async function customer(db:SupabaseClient,dealId:string,asOf:string,reader:CaseA
   return reconcile(key,asOf,account.officeId,account.credits,approval)
 }
 
-async function supplier(db:SupabaseClient,target:{id:string;order:string},asOf:string,reader:CaseAccountingReader){
+function supplierCheck(asOf:string,reader:CaseAccountingReader){
   const source=reader.settlement
-  if(!source)return held
+  check(source,reason)
   type File=NonNullable<Awaited<ReturnType<PurchaseSettlementReader['file']>>>
   const captured:{file?:File;key?:Key;approval?:ApprovalSet;debit?:CashPosting;office?:string}={}
   let received=false
-  const result=await readPurchaseSettlement(db,target,asOf,{
+  const settlement:PurchaseSettlementReader={
     async file(key){
       const file=await source.file(key)
       if(file)captured.file={...file,record:structuredClone(file.record)}
@@ -162,6 +163,7 @@ async function supplier(db:SupabaseClient,target:{id:string;order:string},asOf:s
       // A confirmed debit is observable before the factory acknowledges it.
       // Missing journal approvals must not erase independent bank evidence.
       const p=structuredClone(bank.debit),s=p.book?.source
+      captured.debit=p
       const entry={...bank,debit:p}
       if(!received||!s)return entry
       const {bill,quote}=file.record
@@ -171,11 +173,16 @@ async function supplier(db:SupabaseClient,target:{id:string;order:string},asOf:s
         s.originalId!==bill.originalId||!matches(s.amount,bill.total)||s.settledJpy!==quote.principalJpy||
         s.feeJpy!==-p.changeJpy-quote.principalJpy)return entry
       const approval=await reader.approvals({...key},asOf).catch(()=>null)
-      if(approval)Object.assign(captured,{key,approval:snapshot(approval),debit:p,office:bank.officeId})
+      if(approval)Object.assign(captured,{key,approval:snapshot(approval),office:bank.officeId})
       return entry
     },
-  })
-  const {debit,office,approval,key}=captured
+  }
+  return {settlement,captured}
+}
+
+type SupplierCheck=ReturnType<typeof supplierCheck>
+function reviewedSupplier(result:Awaited<ReturnType<typeof readPurchaseSettlement>>,asOf:string,
+  {debit,office,approval,key}:SupplierCheck['captured']){
   const review=result.review
   if(!review)return {...held,next:result.next??reason}
   // Only the independently approved ledger below may disclose corrections.
@@ -185,6 +192,77 @@ async function supplier(db:SupabaseClient,target:{id:string;order:string},asOf:s
     debit.changeJpy===null||review.bank.debitedJpy!==-debit.changeJpy)return pending
   try{return {...reconcile(key,asOf,office,[debit],approval),settlement}}
   catch{return pending}
+}
+
+async function supplier(db:SupabaseClient,target:{id:string;order:string},asOf:string,reader:CaseAccountingReader){
+  const {settlement,captured}=supplierCheck(asOf,reader)
+  return reviewedSupplier(await readPurchaseSettlement(db,target,asOf,settlement),asOf,captured)
+}
+
+// Trusted server owners only. The assigned case, never an incoming list of
+// orders or approval IDs, decides which original to request from each owner.
+export type SupplierRecords=Readonly<{settlement:PurchaseSettlementReader;closing:ClosingRecords|null}>
+export async function readSupplierAccounting(db:SupabaseClient,dealId:string,asOf:string,
+  records:((orderId:string)=>SupplierRecords|null)|null){
+  const unavailable={state:'held',orders:null,activeCount:null,next:reason,...restricted} as const
+  try{
+    const sources=new Map<string,SupplierCheck>()
+    const purchases=await readPurchaseSettlements(db,dealId,asOf,orderId=>{
+      const owner=records?.(orderId)
+      if(!owner)return null
+      const source=supplierCheck(asOf,{settlement:owner.settlement,
+        approvals:owner.closing?createJournalApprovals(owner.closing):async()=>null})
+      sources.set(orderId,source)
+      return source.settlement
+    })
+    // Individually plausible, equal-amount payments can claim the same
+    // invoice, bank statement or correction. Never choose the first winner.
+    const used=new Set<string>()
+    const claim=(kind:string,...ids:string[])=>{
+      const key=JSON.stringify([kind,...ids])
+      check(ids.every(id)&&!used.has(key),reason)
+      used.add(key)
+    }
+    let closing:string|undefined
+    const orders=purchases.map(({orderId,result})=>{
+      const captured=sources.get(orderId)?.captured
+      const view=reviewedSupplier(result,asOf,captured??{})
+      const {file,debit,approval}=captured??{}
+      let invoice=null
+      if(view.settlement){
+        check(file,reason)
+        const {bill,intent,approvals}=file.record
+        claim('invoice',bill.supplierId,bill.invoiceId)
+        claim('original',bill.originalId)
+        claim('document',file.invoiceDigest)
+        claim('request',intent.requestId)
+        for(const payable of intent.payableIds)claim('payable',payable)
+        for(const a of approvals)claim('decision',a.approvalId)
+        invoice={version:bill.version,amount:{...bill.total}}
+        if(view.settlement.bank){
+          check(debit,reason)
+          claim('statement',debit.statementId)
+          claim('transfer',intent.routeId,debit.providerId)
+        }
+      }
+      if(view.journals){
+        check(approval,reason)
+        const scope=JSON.stringify([approval.officeId,approval.closedThrough])
+        check(!closing||closing===scope,reason)
+        closing=scope
+        for(const s of approval.statements)for(const v of s.versions){
+          claim('journal',v.externalId)
+          claim('approval',v.approvalId)
+        }
+        for(const c of approval.corrections??[])claim('correction',c.evidenceId)
+      }
+      return {orderId,purchase:result.purchase,invoice,...view}
+    })
+    const complete=orders.every(row=>row.state==='read')
+    const activeCount=complete?orders.flatMap(row=>row.journals).filter(j=>j?.state==='active').length:null
+    return {state:complete?'read':'held',orders,activeCount,
+      next:complete?orders.find(row=>row.next)?.next??null:reason,...restricted} as const
+  }catch{return unavailable}
 }
 
 export async function readCaseAccounting(db:SupabaseClient,selection:Readonly<{id:string;order?:string}>,
