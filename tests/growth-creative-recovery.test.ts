@@ -4,7 +4,7 @@ import type { Database, Transaction } from '../src/lib/growth/crm-save'
 import { connectCreativeRecovery, type CreativeRecoveryDuty } from '../src/lib/growth/creative-recovery'
 
 const id=(n:number)=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0')
-const registration={campaignId:id(1),campaignRevision:4,rootId:id(2),writerId:id(3),
+const registration={dealId:id(9),campaignId:id(1),campaignRevision:4,rootId:id(2),writerId:id(3),
   directorId:id(4),reviewerId:id(5),requestId:id(6),revision:9}
 type State='queued'|'running'|'done'|'review'|'failed'
 

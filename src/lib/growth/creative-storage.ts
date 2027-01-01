@@ -43,7 +43,7 @@ type Identity=Readonly<{
   directorId:string;attempt:number;rootId:string;authority:string
 }>
 type Stored=Identity & Readonly<{
-  version:number;link:Link|null;binding:string|null;copy:Saved|null;units:number|null
+  version:number;link:Link|null;binding:string;copy:Saved|null;units:number|null
 }>
 type Row=DraftLease & Readonly<{id:string;data:Stored;started:number|null}>
 type Frame={current:Current;job:JobRequest;key:Identity;root:Row;row:Row;at:number}
@@ -129,12 +129,20 @@ async function chain(db:Transaction,c:Current,lock:boolean){
 function matches(r:Row,key:Identity){
   return Object.entries(key).every(([k,v])=>r.data[k as keyof Identity]===v)
 }
+function creativeBinding(c:Current,job:JobRequest,stamp:string):Binding{
+  return {job,policy:c.policy,reviewerId:c.reviewerId,assignment:'marketing',stamp}
+}
 async function frame(db:Transaction,c:Current,lock:boolean):Promise<Frame>{
   const rows=await chain(db,c,lock),root=rows[0],row=rows.at(-1)
   need(root&&row&&!['review','failed'].includes(row.status))
   const key=coordinates(c,root.request_id,row.attempts)
   need(matches(row,key))
   const job=creativeTicket(c.scope.event,c.writerId,c.campaign.id)
+  // Even before drafting, the selected SKU and version alone cannot
+  // establish that the contents still match the original request.
+  const {record,product}=await c.scope.source.current()
+  const bound=creativeBinding(c,job,stableRecord([record,product]))
+  need(row.data.binding===digest(bindingRecord(bound)))
   return {current:c,job,key,root,row,at:await databaseTime(db)}
 }
 async function change(db:Transaction,row:Row,next:Stored){
@@ -249,8 +257,7 @@ async function authority(host:CreativeHost,tx:Transaction,c:Current,rootId:strin
   const {record,product}=structuredClone(await source.current())
   const input=draftInput(product,record,'marketing',c.policy.knowledge,await databaseTime(tx))
   need(record.ownerId===c.writerId&&record.reviewerId===c.reviewerId&&input.purpose===c.campaign.choice.purpose)
-  const binding:Binding={job,policy:c.policy,reviewerId:c.reviewerId,assignment:'marketing',
-    stamp:stableRecord([record,product])}
+  const binding=creativeBinding(c,job,stableRecord([record,product]))
   const series=[...projectCheck.series]
   // An explicit revision stays with the brief and the prior return.
   series[2]=rootId
@@ -277,7 +284,8 @@ async function register(host:CreativeHost,tx:Transaction){
   const owner=await authority(host,tx,c,rootId)
   const existing=rows.at(-1)
   if(existing&&existing.request_id===request){
-    need(matches(existing,{...key,attempt:existing.attempts})&&
+    need(existing.data.binding===digest(bindingRecord(owner.binding))&&
+      matches(existing,{...key,attempt:existing.attempts})&&
       (!first.data.link||first.data.link.selection===owner.selection))
     await owner.confirm()
     return 'existing' as const
@@ -291,7 +299,7 @@ async function register(host:CreativeHost,tx:Transaction){
   }
   const result=await tx.query<{id:string}>('select bao_jobs.enqueue_draft($1,$2,$3,$4)::text as id',params(owner.job))
   need(result.rows.length===1&&result.rows[0].id)
-  const data:Stored={...key,version:first?0:1,link:null,copy:null,binding:null,units:null}
+  const data:Stored={...key,version:first?0:1,link:null,copy:null,binding:digest(bindingRecord(owner.binding)),units:null}
   const tagged=await tx.query<{id:string}>(`
     update bao_jobs.work set creative_archive=$1::jsonb
      where owner_id=auth.uid() and kind='draft' and id=$2 and status='queued' and attempts=0
@@ -306,7 +314,7 @@ async function register(host:CreativeHost,tx:Transaction){
 async function intent(host:CreativeHost,tx:Transaction,f:Frame){
   const {current:c,root,row}=f
   const facts=await authority(host,tx,c,root.request_id)
-  need(facts.selection===root.data.link?.selection&&
+  need(row.data.binding===digest(bindingRecord(facts.binding))&&facts.selection===root.data.link?.selection&&
     root.data.link.stage===(row.id===root.id?'briefed':'returned'))
   const prior=row.id===root.id?null:root.data.copy!.assessment
   if(prior)need(prior.decision==='revise'&&prior.reviewerId===c.reviewerId&&
@@ -364,7 +372,8 @@ async function produce(host:CreativeHost,engine:AgentExercise,model:ExerciseMode
     }
     need(receiptInOrder(saved))
     const binding=digest(bindingRecord(target.binding))
-    await change(tx,row,{...row.data,binding,copy:saved,units:used[0].units})
+    need(binding===row.data.binding)
+    await change(tx,row,{...row.data,copy:saved,units:used[0].units})
     const done=await tx.query<{status:string}>("select bao_jobs.finish($1,$2,'done',$3) as status",
       [id,row.attempts,job.request_id])
     need(done.rows.length===1&&done.rows[0].status==='done')
@@ -388,7 +397,8 @@ export function connectCreativeCase(host:CreativeHost){
       const c=await principal(host,host.db,false)
       const f=await frame(host.db,c,false)
       const grant=await authority(host,host.db,c,f.root.request_id)
-      need(!f.root.data.link||grant.selection===f.root.data.link.selection)
+      need(f.row.data.binding===digest(bindingRecord(grant.binding))&&
+        (!f.root.data.link||grant.selection===f.root.data.link.selection))
       await grant.confirm()
       return {requestId:f.row.request_id,stage:f.root.data.link?.stage??'selected',
         status:f.row.status,attempt:f.row.attempts,version:f.root.data.version,units:f.row.data.units}

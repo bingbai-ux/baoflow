@@ -11,7 +11,7 @@ import { canonicalId } from './lead'
 
 export type CreativeRecoveryDuty=Readonly<{
   operator:StaffScope; revoked:AbortSignal; canRefer?:true; stopped:boolean
-  jobId:string; campaignId:string; campaignRevision:number; rootId:string
+  dealId:string; jobId:string; campaignId:string; campaignRevision:number; rootId:string
   writerId:string; directorId:string; reviewerId:string; requestId:string; revision:number; attempt:0|1
 }>
 export type ResolveCreativeRecovery=(tx:Transaction,action:'lookup'|'recover')=>Promise<CreativeRecoveryDuty|null>
@@ -23,7 +23,7 @@ function verify(ok:unknown):asserts ok {
 
 async function checkOperator(tx:Transaction,d:Ticket,lock:boolean){
   const {operator,writerId,reviewerId,directorId,campaignId,requestId,rootId}=d
-  verify([operator.actorId,writerId,reviewerId,directorId,campaignId,requestId,rootId].every(canonicalId)&&
+  verify([d.dealId,operator.actorId,writerId,reviewerId,directorId,campaignId,requestId,rootId].every(canonicalId)&&
     (operator.role==='sales'||operator.role==='admin')&&new Set([writerId,reviewerId,directorId]).size===3&&
     typeof d.stopped==='boolean'&&typeof d.jobId==='string'&&/^[1-9]\d*$/.test(d.jobId)&&
     requestId!==campaignId&&rootId!==campaignId&&(d.attempt===0||d.attempt===1)&&
@@ -39,7 +39,7 @@ async function checkOperator(tx:Transaction,d:Ticket,lock:boolean){
 // or CRM identifiers are loaded, including for a previously completed ticket.
 async function receipt(tx:Transaction,d:Ticket,lock:boolean){
   const {writerId,campaignId,campaignRevision,requestId,rootId,reviewerId,directorId,revision,attempt}=d
-  const expected={writerId,campaignId,campaignRevision,requestId,rootId,reviewerId,directorId,revision,attempt}
+  const expected={dealId:d.dealId,writerId,campaignId,campaignRevision,requestId,rootId,reviewerId,directorId,revision,attempt}
   const {rows}=await tx.query<Status>(`
     select status,(status='running' and lease_until<=clock_timestamp()) as expired
       from bao_jobs.work where id=$1 and owner_id=$2 and auth.uid()=$2 and kind='draft'

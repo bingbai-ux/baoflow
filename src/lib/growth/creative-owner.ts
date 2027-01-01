@@ -1,0 +1,143 @@
+// Server owner for the case path. Only the case ID is selected by the caller.
+// The independently authenticated writer connection stays the CRM principal.
+// Login, CRM permission and the grant for a medium each have a separate owner.
+import type { Product } from '../contracts/catalog'
+import type { StaffScope } from '../contracts/work'
+import type { Evidence } from '../leads/evidence'
+import { staffForLeads } from '../leads/repository'
+import { stableRecord } from './archive'
+import { salesClock } from './clock'
+import { createCaseCreativeHandoff } from './creative-handoff'
+import type { CreativeRecoveryDuty } from './creative-recovery'
+import { connectCreativeCase, type CreativeHost } from './creative-storage'
+import { assignedProjectFrom, CrmReadError, readCrmFields } from './crm'
+import type { Transaction } from './crm-save'
+import { draftJob, requireActive, type DraftAssignment } from './job-store'
+import { canonicalId, type Opportunity } from './lead'
+import type { SalesSource } from './sales'
+
+type Session=typeof staffForLeads
+type Current=NonNullable<Awaited<ReturnType<CreativeHost['resolve']>>>
+type Source=Readonly<{
+  campaign:Current['campaign'];policy:Current['policy'];event:Current['scope']['event']
+  assignment:DraftAssignment;invalidated:AbortSignal
+  record:Omit<Opportunity,'evidence'>;product:Product
+}>
+
+export interface AssignedCreative extends Omit<CreativeHost,'resolve'|'resolveRecovery'> {
+  writer:Session
+  // Independently stored selection, product and editorial use. For writes
+  // pin them through commit and revoke even on a temporary withdrawal.
+  current(tx:Transaction,actor:StaffScope,dealId:string,lock:boolean):Promise<Source|null>
+  // May remain available after a transfer. Its authority is deliberately
+  // limited to one receipt's status, with referral as an explicit opt-in.
+  duty(tx:Transaction,actor:StaffScope,dealId:string,action:'lookup'|'recover'):
+    Promise<(Omit<CreativeRecoveryDuty,'operator'>&{dealId:string})|null>
+}
+const same=(a:unknown,b:unknown)=>stableRecord(a)===stableRecord(b)
+function check(test:unknown):asserts test{
+  if(!test)throw new CrmReadError('mismatch')
+}
+async function login(identify:Session){
+  const person=await identify()
+  check(person&&canonicalId(person.actor))
+  const row=await person.db.from('profiles').select('role').eq('id',person.actor).single()
+  const role=row.data?.role
+  check(!row.error&&(role==='sales'||role==='admin'))
+  return Object.freeze({actorId:person.actor,role} satisfies StaffScope)
+}
+
+async function origin(tx:Transaction,actor:StaffScope,owner:StaffScope,dealId:string,c:Source,lock:boolean){
+  const {assignment:a,record,campaign}=c
+  draftJob(a)
+  const {target,reviewerId,ownerId}=a
+  const {lead,evidenceVersion}=target
+  check(owner.actorId===ownerId&&owner.role==='sales'&&target.dealId===dealId&&
+    (actor.role==='sales'?actor.actorId===ownerId:
+      actor.role==='admin'&&[reviewerId,campaign.directorId].includes(actor.actorId))&&
+    new Set([ownerId,reviewerId,campaign.directorId]).size===3&&
+    record.ownerId===ownerId&&record.reviewerId===reviewerId&&same(record.ref,lead)&&
+    record.evidenceVersion===evidenceVersion&&same(c.event.lead,lead)&&
+    c.event.eventId!==a.requestId&&campaign.id!==a.requestId)
+  if(lock){
+    const pinned=await tx.query<{id:string}>('select bao_evidence.pin_sales_scope($1::jsonb) as id',[a])
+    check(pinned.rows.length===1&&pinned.rows[0].id===a.requestId)
+  }
+  const {rows}=await tx.query<{evidence:Evidence}>(`
+    select ev.data#>'{history,0,data}' as evidence
+    ${assignedProjectFrom}
+    join bao_spec.commands k on k.deal_id=d.id and k.action='sales.assignment'
+      and k.id=$3 and k.payload=$4::jsonb and k.result->>'registeredAt' is not null
+      and k.result->>'revokedAt' is null
+    join public.profiles r on r.id=k.actor and r.id=$5 and r.role='admin'
+    join public.profiles m on m.id=$6 and m.role='admin'
+    cross join lateral public.phase1_lead_evidence(l.id,l.client_id,null,null) ev(data)
+    where l.id=$7 and l.version=$8 and d.client_id=$9 and d.contact_id=$10 and o.request_id=$11
+      and (ev.data->>'revision')::integer=$12 and (ev.data#>>'{history,0,revision}')::integer=$12
+      and ev.data->>'decision'='allowed'
+    limit 2 ${lock?'for share of k,p,r,m nowait':''}`,
+    [dealId,ownerId,a.requestId,a,reviewerId,campaign.directorId,lead.leadId,lead.version,
+      lead.clientId,lead.contactId,target.requestId,evidenceVersion])
+  check(rows.length===1&&rows[0].evidence)
+  return rows[0].evidence
+}
+
+export function connectAssignedCreative(service:AssignedCreative,dealId:string,identify:Session=staffForLeads){
+  check(typeof window==='undefined'&&canonicalId(dealId))
+  const host:CreativeHost={
+    db:service.db,planning:service.planning,
+    report:service.report?.bind(service),measurement:service.measurement?.bind(service),
+    get accounting(){return service.accounting},
+    async resolveRecovery(tx,action){
+      const operator=await login(identify)
+      const duty=await service.duty(tx,operator,dealId,action)
+      check(duty&&duty.dealId===dealId)
+      return {...duty,operator}
+    },
+    async resolve(tx,lock){
+      const actor=await login(identify)
+      const c=await service.current(tx,actor,dealId,lock)
+      check(c)
+      const {campaign,invalidated,policy,assignment}=c
+      const {ownerId:writerId,reviewerId,target}=assignment
+      const {id:campaignId}=campaign
+      const {lead}=target
+      function active(){requireActive(invalidated,campaign.invalidated)}
+      active()
+      const owner=await login(service.writer)
+      const evidence=await origin(tx,actor,owner,dealId,c,lock)
+      const crm=await readCrmFields(tx,owner,target)
+      const record={...c.record,evidence}
+      const version=stableRecord([assignment,c.event,record,c.product,policy,crm.source])
+      const clock=salesClock(tx)
+      await clock.clock.read()
+      const source:SalesSource={campaignId,...clock,archive:null,
+        async lookup(){throw new CrmReadError('unavailable')},
+        authorizationStamp(){
+          active()
+          check(same(record,{...c.record,evidence})&&
+            stableRecord([c.assignment,c.event,record,c.product,c.policy,crm.source])===version)
+          return version
+        },
+        async current(){
+          active()
+          return structuredClone({record,product:c.product})
+        },
+        async growth(subject,ref){
+          check(same(ref,lead)&&(same(subject,owner)||
+            (subject.actorId===reviewerId&&subject.role==='admin'&&same(actor,subject))))
+          const current=await readCrmFields(tx,owner,target)
+          check(same(current.source,crm.source))
+          await clock.clock.read()
+          active()
+          return current.source.permission
+        },
+      }
+      active()
+      return {actor,writerId,reviewerId,policy,scope:{campaignId,target,event:c.event,source,invalidated},
+        campaign:{...campaign,original:{...campaign.original,source:{...campaign.original.source,now:clock.now}}}}
+    },
+  }
+  const worker=connectCreativeCase(host)
+  return {...worker,desk:createCaseCreativeHandoff(worker.store,identify)}
+}
