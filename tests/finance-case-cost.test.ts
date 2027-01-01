@@ -267,6 +267,19 @@ test('原価の発行元不明・訂正の欠落や取違え・再読時の差�
   const edits:((x:Example)=>void)[]=[
     x=>x.records.publisher={id:'other',originals:async()=>x.originals},
     x=>x.records.publisher={id:'cost-office',originals:async()=>null},
+    // Same edition and amounts do not let a different owner finish the read.
+    x=>x.records.sales.statement=async()=>{
+      x.records.publisher={id:'cost-office',originals:async()=>x.originals}
+      return x.sale
+    },
+    x=>x.records.costs=async()=>{
+      x.records.sales={...x.records.sales}
+      return x.ledger
+    },
+    x=>{
+      const supplier=x.records.supplier
+      x.records.supplier=id=>{x.records.supplier=supplier;return supplier(id)}
+    },
     x=>x.records.costs=async()=>{x.records.costs=async()=>x.ledger;return x.ledger},
     x=>Object.assign(x.history[0].line,{invoiceDigest:'c'.repeat(64)}),
     x=>x.history.shift(),

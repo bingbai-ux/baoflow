@@ -117,6 +117,16 @@ function matchOriginals(issuer:string,originals:Omit<CostOriginals,'invalidated'
 // salesperson, sale state, CRM attribution and work log. Do not expose a
 // margin here or pass a supplier ID, amount or journal to the sales desk.
 export function createCostCheckedAccounting(db:SupabaseClient,records:CaseCostRecords){
+  // A replacement sales register can have the same statement number and
+  // amounts after a return. Keep its identity through the last case read.
+  function salesReader(){
+    const {sales}=records,{revision,statement}=sales
+    const current=()=>records.sales===sales&&sales.revision===revision&&sales.statement===statement
+    return {current,
+      revision(...args:Request){check(current(),reason);return revision.call(sales,...args)},
+      statement(...args:Request){check(current(),reason);return statement.call(sales,...args)},
+    }
+  }
   async function assigned(actor:StaffScope,dealId:string,period:Period){
     admin(actor)
     check(typeof window==='undefined'&&isoDay(period.from)&&isoDay(period.through)&&period.from<=period.through,reason)
@@ -132,10 +142,13 @@ export function createCostCheckedAccounting(db:SupabaseClient,records:CaseCostRe
       const {ref,scope}=await assigned(...args)
       if(requested)check(same(requested.ref,ref)&&requested.invoiceRevision===scope.revision&&
         same(requested.period,args[2])&&Array.isArray(requested.orders)&&requested.orders.length===scope.lines.length,reason)
+      need='costs'
+      const source=costReaders(records),{supplier}=records
       need='sales'
-      const revision=await records.sales.revision(...args)
+      const sales=salesReader()
+      const revision=await sales.revision(...args)
       check(amount(revision,1)&&(!requested||requested.statementRevision===revision),reason)
-      const sale=await records.sales.statement(...args)
+      const sale=await sales.statement(...args)
       check(sale&&sale.revision===revision&&sale.directorId===scope.actorId&&same(sale.ref,ref)&&
         id(sale.ownerId)&&sale.ownerId!==scope.actorId&&same(sale.period,args[2])&&
         sale.invoiceRevision===scope.revision&&amount(sale.saleRevision,1)&&amount(sale.operationRevision)&&
@@ -146,7 +159,7 @@ export function createCostCheckedAccounting(db:SupabaseClient,records:CaseCostRe
         l.bookedJpy<=l.net_jpy-l.returnedNetJpy),reason)
       need='costs'
       check(snapshot.lines.every(l=>amount(l.costJpy)||(requested&&l.costJpy===null)),reason)
-      const source=costReaders(records)
+      check(sales.current()&&records.supplier===supplier,reason)
       const current=await source.costs(...args)
       check(current&&current.complete===true&&current.kind==='cost-of-sales'&&current.currency==='JPY'&&
         current.tax==='excluded',reason)
@@ -159,7 +172,10 @@ export function createCostCheckedAccounting(db:SupabaseClient,records:CaseCostRe
         costs.lines.length===snapshot.lines.length,reason)
       matchOriginals(source.issuer,original.data,costs)
       need='journals'
-      const links=await readCostLinks(db,dealId,args[2].through,id=>records.supplier(id))
+      const links=await readCostLinks(db,dealId,args[2].through,id=>{
+        check(source.current()&&sales.current()&&records.supplier===supplier,reason)
+        return supplier.call(records,id)
+      })
       check(links,reason)
       need='mismatch'
       check(links.actorId===scope.actorId&&same(links.ref,ref)&&links.companyId===scope.issuerId&&
@@ -198,16 +214,16 @@ export function createCostCheckedAccounting(db:SupabaseClient,records:CaseCostRe
       // A replacement object may leave the first snapshot unchanged. Read
       // all owners again, retaining every revocation signal for the caller.
       const [updatedSale,updatedCosts,updatedOriginal]=await Promise.all([
-        records.sales.statement(...args),source.costs(...args),source.originals(...args),
+        sales.statement(...args),source.costs(...args),source.originals(...args),
       ])
       const nextSale=capture(updatedSale),nextCosts=capture(updatedCosts),nextOriginal=capture(updatedOriginal)
       const live=AbortSignal.any([invalidated,costLive,links.invalidated,original.invalidated,
         nextSale.invalidated,nextCosts.invalidated,nextOriginal.invalidated])
       check(!entries.size&&!expected.size&&same(snapshot,nextSale.data)&&same(costs,nextCosts.data)&&
-        same(original.data,nextOriginal.data)&&await records.sales.revision(...args)===revision&&
+        same(original.data,nextOriginal.data)&&await sales.revision(...args)===revision&&
         same(await assigned(...args),{ref,scope})&&same(args,[actor,dealId,range])&&
         (!requested||same(requested,target))&&
-        source.current()&&
+        source.current()&&sales.current()&&records.supplier===supplier&&
         sale.invalidated===invalidated&&current.invalidated===costLive&&!live.aborted&&
         same(sale,{...snapshot,invalidated})&&same(current,{...costs,invalidated:costLive}),reason)
       const orders:OrderCostResult={directorId:scope.actorId,ref,period:{from:range.from,through:range.through},
@@ -227,8 +243,9 @@ export function createCostCheckedAccounting(db:SupabaseClient,records:CaseCostRe
       try{
         const pinned:Request=[Object.freeze({...args[0]}),args[1],Object.freeze({...args[2]})]
         const first=await assigned(...pinned)
-        const n=await records.sales.revision(...pinned)
-        return amount(n,1)&&same(first,await assigned(...pinned))&&same(args,pinned)?n:null
+        const sales=salesReader()
+        const n=await sales.revision(...pinned)
+        return amount(n,1)&&same(first,await assigned(...pinned))&&same(args,pinned)&&sales.current()?n:null
       }catch{return null}
     },
     async statement(...args:Request){return (await review(...args)).statement},
