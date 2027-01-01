@@ -9,6 +9,7 @@ import { bindIssuedCustomerReorder, readCustomerReorderReceipt,
 import { beginDelivery, readCustomerDocumentHistory, readCustomerDocumentTotals, readDeliveredSource } from '../src/lib/commerce/delivered-source'
 import { reviewFingerprint, type CheckedDraft } from '../src/lib/commerce/draft'
 import type { HistoryTransaction, IssuedReceipt } from '../src/lib/commerce/history'
+import { buyerSessionSql, createBuyerTransactions } from '../src/lib/commerce/buyer-session'
 import { bindPortalReorder, createPortalReorderAction } from '../src/lib/commerce/portal-reorder'
 import { createPortalIssuer, type PortalIssuerSource } from '../src/lib/commerce/portal-issuer'
 import { createPricedPortalIssuer, type PortalPricingRecords } from '../src/lib/commerce/portal-pricing'
@@ -1863,22 +1864,30 @@ async function publishedPurchase(){
   const host:PortalPublications={
     now:owner.now,
     ownerDb:(who,run,validate)=>owner.ownerDb(who,async tx=>{
-      const sql:Sql={async query<T>(command:string,params?:unknown[]){
-        if(command!==portalBuyerSql)return tx.query<T>(command,params)
-        assert.ok(open.has(sql))
-        assert.deepEqual(params,[deal,company,actor])
-        assert.match(command,/r.created_by=p.id/)
-        assert.match(command,/p.id=auth.uid\(\).*p.client_id=public.my_client_id\(\)/)
-        assert.doesNotMatch(command,/parent_deal_id|sales_user_id|bank|token/)
-        return {rows:[structuredClone(approval) as T]}
-      }}
-      open.add(sql)
-      try{
-        const result=await run(sql)
-        state.beforeCommit()
-        validate()
-        return result
-      }finally{open.delete(sql)}
+      // The surrounding fixture stages the private #9 pair. The shared
+      // connection decides whether that staged transaction may commit.
+      const client=await session()
+      let committed=false
+      const shared=createBuyerTransactions(client,{
+        now:owner.now,invalidated:new AbortController().signal,
+        async begin(){},async commit(){committed=true},async rollback(){},discard(){assert.fail('unexpected discard')},
+        async query<T>(command:string,params?:unknown[]){
+          if(command===buyerSessionSql)return {rows:[{...buyer,profileVersion:'1',backend:1,started:'synthetic'} as T]}
+          if(command!==portalBuyerSql)return tx.query<T>(command,params)
+          assert.deepEqual(params,[deal,company,actor])
+          assert.match(command,/r.created_by=p.id/)
+          assert.match(command,/p.id=auth.uid\(\).*p.client_id=public.my_client_id\(\)/)
+          assert.doesNotMatch(command,/parent_deal_id|sales_user_id|bank|token/)
+          return {rows:[structuredClone(approval) as T]}
+        },
+      })
+      const result=await shared.ownerDb(who,async sql=>{
+        assert.ok(shared.owns(sql))
+        open.add(sql)
+        try{return await run(sql)}finally{open.delete(sql)}
+      },()=>{state.beforeCommit();validate()})
+      assert.ok(committed)
+      return result
     }),
     async current(sql,kind,origin){
       assert.ok(open.has(sql))

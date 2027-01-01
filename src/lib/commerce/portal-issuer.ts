@@ -35,7 +35,7 @@ function check(ok:unknown):asserts ok{
   if(!ok)throw Error('検収と購入確認の記録を再照合してください')
 }
 
-const lookup='select bao_spec.purchase_confirmation($1,$2,$3,$4,$5,$6) as confirmation'
+export const portalConfirmationSql='select bao_spec.purchase_confirmation($1,$2,$3,$4,$5,$6) as confirmation'
 const fields=['sourceId','dealId','orderId','agreementId','edition','actorId','clientId','draft','issued']
 
 // No access by request number alone. #9 resolves and locks the pair by
@@ -52,7 +52,7 @@ export function createPortalIssuer(source:PortalIssuerSource):CustomerReorderAda
       const assignment={actorId,clientId,sourceId,dealId}
       async function call(expected:Origin|null,action:'read'|'save'|'cancel'='read',
         draft:Draft|null=null,issued:IssuedReceipt|null=null){
-        const {rows}=await sql.query<{confirmation:Pair}>(lookup,[sourceId,dealId,action,expected?.edition??null,draft,issued])
+        const {rows}=await sql.query<{confirmation:Pair}>(portalConfirmationSql,[sourceId,dealId,action,expected?.edition??null,draft,issued])
         const row=rows[0]?.confirmation
         check(rows.length===1 && isRecord(row,fields) && row.actorId===actorId && row.clientId===clientId &&
           row.sourceId===sourceId && row.dealId===dealId && requestNumber(row.orderId) && requestNumber(row.agreementId) &&

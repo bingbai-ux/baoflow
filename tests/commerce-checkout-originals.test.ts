@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { PGlite } from '@electric-sql/pglite'
+import { bindBuyerSession, buyerSessionSql, type BuyerConnection } from '../src/lib/commerce/buyer-session'
 import { bindOwnerCheckout, checkoutBuyerSql, type CheckoutPublications, type CheckoutRecords } from '../src/lib/commerce/checkout-originals'
 import { createCheckoutPublications, type InitialCheckoutSources, type InitialDecision } from '../src/lib/commerce/checkout-publications'
 import { createCheckoutCustody, type InitialConfirmation, type InitialIssuer, type InitialIssuerRecord } from '../src/lib/commerce/checkout-custody'
@@ -180,7 +181,7 @@ function initial(){
     pricing:read('pricing'),rights:read('rights'),delivery:read('delivery'),
   }
   const open=()=>bindOwnerCheckout(db,dealId,createCheckoutPublications(sources))
-  return {pages,state,sources,loads,open}
+  return {db,pages,state,sources,loads,open}
 }
 
 test('a fresh owner transaction resolves independent adopted product, price and grant for each read',async()=>{
@@ -553,4 +554,80 @@ test('issuer SQL survives reopening with one paired confirmation, then only its 
   assert.deepEqual((await replace(db,accepted,cancelled)).rows,[])
   assert.deepEqual((await replace(db,empty,pair)).rows,[])
   assert.deepEqual(await current(),{...accepted,confirmation:cancelled})
+})
+
+test('shared buyer connection rolls back changed company and lost replies only reopen the original ticket',async t=>{
+  const pg=new PGlite()
+  t.after(()=>pg.close())
+  await pg.exec(`
+    create schema auth;
+    create function auth.uid() returns uuid language sql as $$select '${actorId}'::uuid$$;
+    create table profiles(id uuid primary key, client_id uuid, role text);
+    insert into profiles values ('${actorId}','${clientId}','client');
+    create function my_client_id() returns uuid language sql as $$select client_id from profiles where id=auth.uid()$$;
+    create table deals(id uuid,client_id uuid,archived_at timestamptz,simple_status text,updated_at timestamptz);
+    insert into deals values ('${dealId}','${clientId}',null,'quoting','${exerciseNow}');
+    create table exercise_inspection (
+      "issuerId" text, "inspectionEdition" text, "actorId" uuid, "clientId" uuid, "dealId" uuid,
+      confirmation jsonb, primary key ("issuerId","inspectionEdition"));
+    insert into exercise_inspection values ('initial-issuer','I1','${actorId}','${clientId}','${dealId}',null);
+  `)
+  const ctx=reviewedProof()
+  const {dealUpdatedAt}=(await pg.query<{dealUpdatedAt:string}>(checkoutBuyerSql,[dealId,clientId,actorId])).rows[0]
+  Object.assign(ctx.pages.purchase.rows[0],{dealUpdatedAt})
+  for(const page of Object.values(ctx.pages))Object.assign(page.subject,{dealUpdatedAt})
+  let changed=false,discarded=0,rollbacks=0,writes=0,attempt:InitialReceiptTicket|undefined
+  let fault:'company'|'login'|'reply'|null=null
+  function connect(){
+    const connection:BuyerConnection={
+      now:ctx.sources.now,invalidated:new AbortController().signal,
+      async begin(){await pg.query('begin');changed=false},
+      async query<T>(text:string,params?:unknown[]){
+        if(changed&&text===buyerSessionSql&&fault==='company')await pg.query('update profiles set client_id=null')
+        return pg.query<T>(text,params)
+      },
+      async commit(){
+        await pg.query('commit')
+        if(changed&&fault==='reply')throw Error('lost acknowledgement')
+      },
+      async rollback(){await pg.query('rollback');rollbacks++},
+      discard(){discarded++},
+    }
+    const shared=bindBuyerSession({...ctx.db,from:()=>{throw Error('unexpected table read')}},connection)
+    const custody=createCheckoutCustody({
+      proof:async()=>ctx.proof,
+      lock(sql,scope,id){assert.ok(shared.owns(sql));return lock(pg,scope,id)},
+      replace(sql,before,next){
+        assert.ok(shared.owns(sql))
+        writes++
+        changed=true
+        attempt=receiptTicket(next)
+        if(fault==='login')ctx.state.login=clientId
+        return replace(pg,before,next)
+      },
+    })
+    const recovery=readPermission(()=>attempt,async sql=>{
+      assert.ok(shared.owns(sql))
+      const {rows}=await lock(pg,buyer,dealId)
+      return {count:rows.length,rows}
+    }).read
+    return ()=>shared.checkout(dealId,{...ctx.sources,custody,recovery})
+  }
+  const open=connect()
+  for(const failure of ['company','login'] as const){
+    fault=failure
+    const a=await prepared({...ctx,open})
+    assert.notEqual((await a.accept()).state,'review')
+    ctx.state.login=actorId
+    assert.equal((await lock(pg,buyer,dealId)).rows[0].confirmation,null)
+  }
+  assert.equal(rollbacks,2)
+  fault='reply'
+  const a=await prepared({...ctx,open})
+  assert.equal((await a.accept()).state,'lookup')
+  assert.equal((await a.accept()).state,'lookup')
+  assert.equal((await open().receipt!()).state,'lookup')
+  assert.deepEqual([writes,rollbacks,discarded],[3,2,1])
+  const original=(await lock(pg,buyer,dealId)).rows[0].confirmation!
+  assert.deepEqual(await connect()().receipt!(),{state:'review',requestId:original.issued.requestId})
 })
