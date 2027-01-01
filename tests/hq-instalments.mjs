@@ -78,7 +78,18 @@ export async function verifyInstalments({staff,client,foreign,dealId,company,dat
     lookups++
     return {...issued,invalidated:finance.signal}
   }}
-  const balance=bindOpenInstalmentBalance(client,staff,financeSource)
+  // The clock is a separate, synthetic publication. It cannot come from
+  // the financing schedule or decide when a payment is recorded.
+  const invoiceKey={clientId:company,dealId,agreementId,seq:booked.seq,actorId:assignedId,
+    companyId:issuerId,invoiceId,agreementRevision:revision,approvalId}
+  let samples=0
+  const calendar={async sample(selected){
+    check(same(selected,invoiceKey),'same assigned invoice for the clock')
+    samples++
+    return {key:invoiceKey,databaseDay:issued.asOf,observedAt:new Date().toISOString(),
+      invalidated:new AbortController().signal}
+  }}
+  const balance=bindOpenInstalmentBalance(client,staff,financeSource,calendar)
   const records={
     assignment:async(owner,id)=>owner.role==='client'&&owner.actorId===actorId&&owner.clientId===company&&id===dealId?
       page(record,appointment.signal):null,
@@ -123,7 +134,11 @@ export async function verifyInstalments({staff,client,foreign,dealId,company,dat
     'same invoice reached from the case, demo terms still withheld')
   console.log('PASS HQ document / current case and invoice only. No instalment amount without issued terms.')
   const inspect=(tag,source=records)=>readIssuedInstalments(client,dealId,source,tag)
+  const noClock=bindOpenInstalmentBalance(client,staff,financeSource,null)
+  check(same(await inspect(undefined,{...records,balance:noClock}),held)&&!requests&&!samples,
+    'unknown finance date withheld before lender lookup')
   const view=await inspect()
+  check(samples===4,'same invoice clock before and after each of the two independent balance reads')
   check(view.state==='read'&&view.source==='synthetic'&&view.orderUpfrontJpy===1394&&view.principalJpy===2787&&
     view.totalJpy===2847&&view.customerFeeJpy===60&&view.payments.length===3&&!view.canPay,'separate terms')
 
@@ -194,6 +209,6 @@ export async function verifyInstalments({staff,client,foreign,dealId,company,dat
       same(await readInvoiceInstalments(client,invoiceId,context,ordinary),held)&&
       assigned===priorAssignments,'payment change stops case and both current and previously opened invoices before assignment '+stage)
     check((await current()).state==='held'&&same(await inspect(),held)&&before===requests,stage)
-    if(stage==='partial')console.log('PASS HQ instalments / separate contract, payer schedule and independently issued open balance. Same amount after balance correction. Same total, revised last due date and changed publisher. Missing issuer, foreign login, stale payer, expiry, pending and partial payment withheld.')
+    if(stage==='partial')console.log('PASS HQ instalments / separate contract, payer schedule and same-day invoice balance. Missing clock held. Same amount after balance correction. Same total, revised last due date and changed publisher. Missing issuer, foreign login, stale payer, expiry, pending and partial payment withheld.')
   }
 }
