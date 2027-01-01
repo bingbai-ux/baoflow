@@ -2,6 +2,7 @@
 // are synthetic. Nothing here supplies a deployment or an authenticated app.
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import {exerciseInspection} from './hq-cost-review.mjs'
 import {publishedOrderCosts} from '../src/lib/finance/case-cost.ts'
 import {connectOutcomeRecords} from '../src/lib/growth/outcome-records.ts'
 import {scenario} from './fixtures/growth-campaign-records.ts'
@@ -46,11 +47,7 @@ async function verifyCase(basis){
   const access=new AbortController()
   let retained=new AbortController(),visits=0
   const costs=publishedOrderCosts(db,{
-    async access(actor,selection){
-      assert.deepEqual([actor,selection],[director,scope])
-      visits++
-      return {release:approved,purpose:'case-contribution',atDecision:'matched',asOf:'matched',invalidated:access.signal}
-    },
+    access:exerciseInspection(director,scope,approved,access.signal,()=>{visits++}),
     async publication(){return {release,state:'issued',orders:[purchase],invalidated:retained.signal}},
     async costs(){return {...covered,lines:[posting],invalidated:retained.signal}},
     publisher:{id:publisherId,async originals(){return {...covered,publisherId,versions:history,invalidated:retained.signal}}},
@@ -106,7 +103,7 @@ async function verifyCase(basis){
     assert.equal(result.costs.productionJpy,20)
     assert.equal(result.costs.additionalProductionJpy,12)
     assert.ok(!result.canPublish&&!result.canSpend&&!result.canOrder&&!result.canContact)
-    assert.doesNotMatch(JSON.stringify(result),/orderId|journalId|invoiceDigest|publisherId|officeId|settlementId|receiptId|scheduleId|contractId|partnerId/)
+    assert.doesNotMatch(JSON.stringify(result),/orderId|journalId|invoiceDigest|publisherId|officeId|settlementId|receiptId|scheduleId|contractId|partnerId|approvalId|checkedMs/)
   }
   await reconcile()
   assert.ok(visits>0&&referral.reads.payment>0)
