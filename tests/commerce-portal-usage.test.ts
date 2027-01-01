@@ -30,7 +30,8 @@ function sample(){
       return {order(){return this},range(){return {count:rows.length,data:rows,error:null}}}
     },
   } as unknown as CheckoutSession
-  const permission={...original},grant=new AbortController(),assignment=new AbortController()
+  const permission={...original,purchaseComparison:'quantity-and-storage' as const}
+  const grant=new AbortController(),assignment=new AbortController()
   const {evidenceId,consentId,consentRevision}=permission
   type Row=NonNullable<Awaited<ReturnType<UsageTransaction['declaration']>>>['record']
   let row:Row={scope,master,available:true,current:null,expected:{evidenceId,consentId,consentRevision,revision:0}}

@@ -9,9 +9,9 @@ import { sampleUsageContext } from './fixtures/commerce-usage'
 import { comparePurchase } from '../src/lib/commerce/purchase-comparison'
 import { storageShop } from './fixtures/commerce-storage'
 
-function fixture(){
+function fixture(purchaseComparison?:'quantity-and-storage'){
   const {scope,offer,permission:issued,nowMs}=sampleUsageContext()
-  const permission={...issued}
+  const permission={...issued,...(purchaseComparison?{purchaseComparison}:{})}
   assert.ok(offer.packing)
   const master={
     product:{...offer.product,basis:{kind:'approved' as const,reference:'test-product'}},
@@ -67,7 +67,7 @@ function fixture(){
 }
 
 test('見積が閉じた後も本人の在庫から申告の原入力を確認し、訂正・撤回を補充へ反映する',async()=>{
-  const {db,master,scope,issuer,state}=fixture()
+  const {db,master,scope,issuer,state}=fixture('quantity-and-storage')
   const publication=bindUsagePublication(issuer)!
   const id=randomUUID(),unit=master.product.unit
   state.items=[{id,unit}]
@@ -95,8 +95,29 @@ test('見積が閉じた後も本人の在庫から申告の原入力を確認�
   assert.deepEqual(state.items,[{id,unit}])
 })
 
+test('補充だけに同意した旧申告は補充に残し、在庫本人は確認・撤回できるが両用途の保存はできない',async()=>{
+  const {db,master,scope,issuer,expected,state}=fixture()
+  const publication=bindUsagePublication(issuer)!
+  const share={kind:'share',agreed:true,usage:{period:'day',text:'10'}} as const
+  const prior=await bindBuyerUsage(db,master,publication.declarations).change(expected,share)
+  assert.ok(prior.state==='read'&&prior.current)
+  const stock=await publication.declaration(scope,master)
+  assert.deepEqual(stock?.statement,prior.current)
+  const itemId=randomUUID()
+  state.items=[{id:itemId,unit:master.product.unit}]
+  const resolve=async()=>({scope,itemId,offer:{...master,price:null},invalidated:new AbortController().signal})
+  const action=bindStockUsageAction(async()=>db,scope,itemId,resolve,publication.declarations)!
+  const view=await action({kind:'read'})
+  assert.ok(view.state==='read'&&view.usage?.text==='10'&&view.replenishmentOnly)
+  assert.deepEqual(await action({...share,version:view.version}),{state:'held'})
+  assert.equal(state.saves,1)
+  const withdrawn=await action({kind:'withdraw',version:view.version})
+  assert.ok(withdrawn.state==='read'&&withdrawn.usage===null&&withdrawn.replenishmentOnly&&stock?.invalidated.aborted)
+  assert.equal(await publication.declaration(scope,master),null)
+})
+
 test('在庫の本人・会社・一意な品目と単位を固定し、他の在庫の照合版や確定直前の任命失効を拒む',async()=>{
-  const {db,master,scope,issuer,state}=fixture()
+  const {db,master,scope,issuer,state}=fixture('quantity-and-storage')
   const id=randomUUID(),other=randomUUID(),unit=master.product.unit
   const assignment=new AbortController(),session=async()=>db
   const mapped={scope,itemId:id,offer:{...master,price:null},invalidated:assignment.signal}
@@ -185,7 +206,7 @@ test('本人の任意申告は最新版だけを更新。応答不明は再照�
 })
 
 test('本人表示は元の値・期間・単位と照合版だけ。会社の指定や同意・商品・梱包の差替えを確定しない',async()=>{
-  const {db,master,issuer,scope,permission,state,read}=fixture()
+  const {db,master,issuer,scope,permission,state,read}=fixture('quantity-and-storage')
   const publication=bindUsagePublication(issuer)
   assert.ok(publication)
   const catalog={offer:async()=>({...master,price:null})}

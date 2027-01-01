@@ -157,10 +157,36 @@ test('購入審査された数量だけを全拠点の原入力で比較し、�
   assert.notEqual((await port.compare({...input,usage:null})).state,'comparison')
 })
 
+test('補充専用の同意では購入比較から申告を読まず、使用量なし・手入力・購入準備は維持',async()=>{
+  const {rows,db,host,state}=storageExample()
+  const permission={...sampleUsageContext().permission,untilMs:state.now+1000}
+  const invalidated=new AbortController().signal
+  let grants=0,reads=0
+  const declarations:UsageIssuer={async transact(_key,run,validate){
+    await run({owner:buyer,master:rows.catalog[0],invalidated,nowMs:()=>state.now,
+      permission:async()=>{grants++;return {record:permission,invalidated}},
+      declaration:async()=>{reads++;return null},
+      save:async()=>assert.fail('使用量の変更不可')})
+    validate()
+  }}
+  const port=bindOwnerCheckout(db,dealId,host,{declarations})
+  const input={item:0,planId:'monthly-3',payment:'card',months:3} as const
+  assert.equal((await port.inspect()).state,'approved')
+  assert.deepEqual(await port.statement!(0,{kind:'read'}),{state:'held'})
+  assert.equal((await port.compare({...input,usage:{savedVersion:'a'.repeat(64)}})).state,'blocked')
+  assert.deepEqual([grants,reads],[2,0])
+  const empty=await port.compare({...input,usage:null})
+  const manual=await port.compare({...input,usage:{period:'day',text:'10'}})
+  assert.ok(empty.state==='comparison'&&empty.demand.required===null)
+  assert.ok(manual.state==='comparison'&&manual.demand.required===900)
+  assert.equal((await port.prepare(picks,'transfer')).state,'prepared')
+  assert.deepEqual([grants,reads],[2,0])
+})
+
 test('本人が選んだ保存版だけで保管を比較し、旧版・撤回・担当や原本の変更時は金額を返さない',async t=>{
   const {rows,db,host,state}=storageExample()
   const master=structuredClone(rows.catalog[0])
-  const permission={...sampleUsageContext().permission,untilMs:state.now+1000}
+  const permission={...sampleUsageContext().permission,untilMs:state.now+1000,purchaseComparison:'quantity-and-storage' as const}
   const {evidenceId,consentId,consentRevision}=permission
   const expected={evidenceId,consentId,consentRevision,revision:0}
   const empty={scope:buyer,master,expected,available:true,current:null}

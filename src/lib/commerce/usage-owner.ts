@@ -74,7 +74,7 @@ async function workspace(db:CheckoutSession){
 // Private server binding. No purchase, quote or cart depends on a statement.
 // A lost reply leads only to an authenticated read of the current edition.
 export function bindBuyerUsage(db:CheckoutSession,master:Master|null,issuer:UsageIssuer|null){
-  const access=usageAccess({db},master,issuer)
+  const access=usageAccess({db,comparison:false},master,issuer)
   return {read:()=>access(),change:(expected:Version,command:UsageCommand)=>access({expected,command})}
 }
 
@@ -96,7 +96,7 @@ export async function readIssuedUsage(owner:ClientScope,master:Master|null,issue
 
 type RetainRead=(signal:AbortSignal,checkedAt:number,untilMs:number)=>void
 type SelectionCheck=Readonly<{itemId?:string;current:()=>boolean}>
-type Access={db:CheckoutSession;selectedBuyer?:ClientScope;retain?:RetainRead;selection?:SelectionCheck}|
+type Access={db:CheckoutSession;selectedBuyer?:ClientScope;retain?:RetainRead;selection?:SelectionCheck;comparison:boolean}|
   {owner:ClientScope;retain:RetainRead}
 function usageAccess(access:Access,master:Master|null,issuer:UsageIssuer|null){
   const held={state:'held'} as const,recheck={state:'recheck'} as const
@@ -121,7 +121,7 @@ function usageAccess(access:Access,master:Master|null,issuer:UsageIssuer|null){
       const key=Object.freeze({actorId:owner.actorId,clientId:owner.clientId,sku,specRevision,unit,
         packingRevision:master.packing.packingRevision})
       let entered=false,validated=false,verify:(()=>Projection)|undefined,result:Projection|undefined
-      let version:string|undefined,retained:AbortSignal|undefined
+      let version:string|undefined,retained:AbortSignal|undefined,replenishmentOnly=false
       await issuer.transact(key,async tx=>{
         check(!entered)
         entered=true
@@ -135,6 +135,10 @@ function usageAccess(access:Access,master:Master|null,issuer:UsageIssuer|null){
         check(grant&&grant.invalidated instanceof AbortSignal&&!grant.invalidated.aborted&&active())
         const permission=structuredClone(grant.record),consent=grant.invalidated,opened=tx.nowMs()
         check(activeUsagePermission(owner,tx.master,permission,opened,'approved'))
+        // Check the intended use before reading even an empty declaration.
+        // The existing version check and commit guard cover this same grant.
+        replenishmentOnly=permission.purchaseComparison!=='quantity-and-storage'
+        if(customer&&access.comparison)check(!replenishmentOnly)
         const prior=await tx.declaration(key)
         const nowMs=tx.nowMs()
         check(prior&&prior.invalidated instanceof AbortSignal&&!prior.invalidated.aborted&&active()&&
@@ -186,7 +190,8 @@ function usageAccess(access:Access,master:Master|null,issuer:UsageIssuer|null){
       })
       check(validated&&result&&retained&&!retained.aborted&&(!selection||selection.current()))
       uncertain=false
-      return {state:'read',...result,...(version?{version}:{})} as const
+      return {state:'read',...result,...(version?{version}:{}),
+        ...(itemId&&replenishmentOnly?{replenishmentOnly:true as const}:{})} as const
     }catch{
       if(saving)uncertain=true
       return uncertain?recheck:held
@@ -212,7 +217,7 @@ export function bindStockUsageAction(session:()=>Promise<CheckoutSession>,displa
   resolve:StockUsageResolver|null,issuer:UsageIssuer|null){
   if(typeof window!=='undefined'||!issuer||typeof resolve!=='function'||typeof issuer.transact!=='function')return null
   const expected=Object.freeze({...displayed}),transact=issuer.transact
-  return buyerUsageAction(session,issuer,async(owner,items)=>{
+  return buyerUsageAction(session,issuer,'stock',async(owner,items)=>{
     check(sameBuyer(owner,expected)&&requestNumber(itemId)&&issuer.transact===transact)
     const unit=stockUnit(items,itemId)
     const row=await resolve(owner,itemId)
@@ -235,14 +240,14 @@ export function createBuyerUsageAction(session:()=>Promise<CheckoutSession>,sele
   // provider replacement cannot accept the previous provider's command.
   const transact=issuer?.transact
   const current=()=>issuer?.transact===transact&&(!connected||connected())
-  return buyerUsageAction(session,issuer,catalog?(async owner=>{
+  return buyerUsageAction(session,issuer,'purchase',catalog?(async owner=>{
     const offer=await catalog.offer(owner,{sku,specRevision})
     check(offer?.packing&&sameProduct(offer.product,{sku,specRevision})&&offer.packing.packingRevision===packingRevision)
     return {offer,selection:{current}}
   }):null,retain)
 }
 
-function buyerUsageAction(session:()=>Promise<CheckoutSession>,issuer:UsageIssuer|null,
+function buyerUsageAction(session:()=>Promise<CheckoutSession>,issuer:UsageIssuer|null,route:'stock'|'purchase',
   select:((owner:ClientScope,items:readonly CustomerStock[])=>Promise<{offer:CatalogOffer;selection:SelectionCheck}>)|null,
   retain?:RetainRead){
   const held={state:'held'} as const
@@ -258,13 +263,17 @@ function buyerUsageAction(session:()=>Promise<CheckoutSession>,issuer:UsageIssue
       const {offer,selection}=await select(owner,items)
       check(selection.current())
       const master=structuredClone({product:offer.product,packing:offer.packing})
-      const access=usageAccess({db,selectedBuyer:owner,retain,selection},master,issuer)
+      // Both buyer forms promise both uses when saving. The owner may still
+      // inspect and withdraw a replenishment-only declaration from stock.
+      const comparison=command.kind==='share'||(route==='purchase'&&command.kind==='read')
+      const access=usageAccess({db,selectedBuyer:owner,retain,selection,comparison},master,issuer)
       const result=await access(command.kind==='read'?undefined:{version:command.version,
         command:command.kind==='withdraw'?{kind:'withdraw'}:{kind:'share',agreed:command.agreed,usage:command.usage}})
       if(result.state!=='read')return result
       check(result.version)
       const {current,version}=result
-      const view={state:'read',unit:master.product.unit,version} as const
+      const view={state:'read',unit:master.product.unit,version,
+        ...(result.replenishmentOnly?{replenishmentOnly:true as const}:{})} as const
       if(!current)return {...view,usage:null}
       // Restore the entered decimal and period exactly. A rounded day/month
       // display must never become a new declaration.

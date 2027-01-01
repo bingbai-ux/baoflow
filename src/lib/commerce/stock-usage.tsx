@@ -7,7 +7,7 @@ import {coverage, displayRate, quantityFor, usageRate, type Period, type Usage} 
 import type {BuyerUsageCommand} from './usage-owner'
 import './stock-usage.css'
 
-type View=Readonly<{state:'read';version:string;unit:string;usage:Usage|null}>
+type View=Readonly<{state:'read';version:string;unit:string;usage:Usage|null;replenishmentOnly?:true}>
 type Props={
   actorId:string;clientId:string;itemId:string;product:string;unit:string;onHand:number;art?:ReactNode
   action:(command:BuyerUsageCommand)=>Promise<View|{state:'held'|'recheck'}>
@@ -120,7 +120,7 @@ function UsageSession({product,unit,onHand,art,action}:Omit<Props,'actorId'|'cli
       setDraft(answer.usage??empty)
       setPeriod(answer.usage?.period??'day')
       open(answer.usage?'saved':'input',command.kind==='read'?'':command.kind==='withdraw'?
-        '補充と次回購入の計算から外しました。':changing?'使用量を変更しました。':'使用量を保存しました。')
+        (answer.replenishmentOnly?'補充の計算から外しました。':'補充と次回購入の計算から外しました。'):changing?'使用量を変更しました。':'使用量を保存しました。')
     }catch{
       if(turn===generation.current)open(command.kind==='read'?'held':'recheck')
     }finally{
@@ -130,6 +130,7 @@ function UsageSession({product,unit,onHand,art,action}:Omit<Props,'actorId'|'cli
   }
   function read(){return run({kind:'read'})}
   function confirm(){
+    if(record?.replenishmentOnly)return
     if(rate.state!=='ready'){
       setAttempted(true)
       field.current?.focus()
@@ -195,8 +196,10 @@ function UsageSession({product,unit,onHand,art,action}:Omit<Props,'actorId'|'cli
                 <p>{rate.state==='ready'?'各拠点の手元在庫は含みません。1か月は30日で試算し、発注数は箱の入数に合わせて別に確認します。':'使用量を入れると目安がわかります。'}</p>
               </div>}
               {page==='input'&&<>
-                <p className="su-note">試算だけでも使えます。自動発注はしません。</p>
-                <button type="button" className="su-primary" onClick={confirm}>保存内容を確認 <ArrowRight size={18} aria-hidden/></button>
+                <p className="su-note">{record.replenishmentOnly?
+                  '今は試算のみです。保存には、補充と次回購入の両方に利用できる同意設定が必要です。':
+                  '試算だけでも使えます。自動発注はしません。'}</p>
+                {!record.replenishmentOnly&&<button type="button" className="su-primary" onClick={confirm}>保存内容を確認 <ArrowRight size={18} aria-hidden/></button>}
                 {record.usage&&<button type="button" className="su-link" onClick={read}>変更せずに戻る</button>}
               </>}
               {page==='confirm'&&<>
@@ -208,12 +211,14 @@ function UsageSession({product,unit,onHand,art,action}:Omit<Props,'actorId'|'cli
                 </div>
               </>}
               {page==='saved'&&<>
-                <p className="su-note">この使用量を、補充と次回購入時の数量・保管の目安に使います。在庫数や発注内容は変わりません。</p>
-                <button type="button" className="su-primary" onClick={()=>open('input')}><Pencil size={16} aria-hidden/>使用量を変更</button>
+                <p className="su-note">{record.replenishmentOnly?
+                  '補充の目安にだけ使っています。次回購入の比較には使いません。':
+                  'この使用量を、補充と次回購入時の数量・保管の目安に使います。在庫数や発注内容は変わりません。'}</p>
+                {!record.replenishmentOnly&&<button type="button" className="su-primary" onClick={()=>open('input')}><Pencil size={16} aria-hidden/>使用量を変更</button>}
                 <button type="button" className="su-link" onClick={()=>open('remove')}>利用をやめる</button>
               </>}
               {page==='remove'&&<>
-                <p>この使用量を、補充と次回購入時の数量・保管の計算から外します。<br/>倉庫の在庫数や過去の注文は変わりません。</p>
+                <p>{record.replenishmentOnly?'この使用量を補充の計算から外します。':'この使用量を、補充と次回購入時の数量・保管の計算から外します。'}<br/>倉庫の在庫数や過去の注文は変わりません。</p>
                 <div className="su-actions">
                   <button type="button" className="su-back" onClick={read}>戻る</button>
                   <button type="button" className="su-stop" onClick={()=>run({kind:'withdraw',version:record.version})}>利用をやめる</button>

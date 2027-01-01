@@ -20,6 +20,9 @@ export type UsageContext = Readonly<{
   scope: ClientScope; offer: CatalogOffer; nowMs: number
   permission: Subject & Omit<Version,'revision'> & Readonly<{
     actorId: string; active: boolean; purpose: 'replenishment'; scope: 'all-sites'
+    // Optional on older grants. This is part of the same consent revision,
+    // never an authorization inferred from the declaration or a cart.
+    purchaseComparison?: 'quantity-and-storage'
     fromMs: number; untilMs: number
   }>
 }>
@@ -118,7 +121,7 @@ export function createUsageExercise(load: () => UsageContext | null): UsageExerc
     // A revision must keep its original contents, including dimensions,
     // drawing, units per carton, weight and the two source references.
     const key = stableStamp([subject,p.actorId,evidenceId,product,packing])
-    const terms = JSON.stringify([consentId,p.fromMs,p.untilMs])
+    const terms = JSON.stringify([consentId,p.fromMs,p.untilMs,p.purchaseComparison])
     if ((owner !== undefined && owner !== key) || !Number.isSafeInteger(consentRevision) ||
         consentRevision < 1 || consentRevision < lastConsent ||
         (consentRevision === lastConsent && terms !== permissionKey) ||
