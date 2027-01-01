@@ -414,6 +414,7 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     const revokeRead=new AbortController(),closeIssuer=new AbortController(),lookupUntil=until(4)
     const confirmed=[]
     let original,permission,otherEdition=false,transactions=0
+    let replacePermit=false,permitEdition=1,permitReads=0
     const authorizations=new WeakMap()
     function bound(sql,owner,id){
       requireFact(authorizations.get(sql)?.()===true&&id===dealId&&same(owner,buyer),'assigned initial publication')
@@ -578,8 +579,12 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
         },
         async permit(sql,owner,id){
           bound(sql,owner,id)
-          return permission?{ticket:structuredClone(permission),purpose:'lookup',allowed:true,
-            validUntil:lookupUntil,invalidated:revokeRead.signal}:null
+          if(!permission)return null
+          const revision='exercise-lookup-'+permitEdition
+          permitReads++
+          if(replacePermit){replacePermit=false;permitEdition++}
+          return {ticket:structuredClone(permission),purpose:'lookup',allowed:true,revision,
+            validUntil:lookupUntil,invalidated:revokeRead.signal}
         },
       }:null
       return shared.initial(dealId,buyer.actorId,buyer.clientId,source,authority)
@@ -645,7 +650,14 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
       otherEdition=true
       requireFact((await reopened.receipt()).state==='lookup','different issuer edition cannot answer the first request')
       otherEdition=false
+      const priorReads=permitReads
+      replacePermit=true
+      requireFact(same(await reopened.receipt(),{state:'lookup'})&&permitReads===priorReads+2&&
+        same(confirmed,['save'])&&same(await countStored(),
+          {count:1,quantity:100,request:saved.requestId,status:'accepted'}),
+        'a replacement lookup grant with the identical request withholds the receipt without reissue')
       requireFact(same(await reopened.receipt(),saved),'initial receipt from fresh owner login')
+      console.log('PASS HQ initial lookup / Same ticket, changed lookup grant. One original, no duplicate. New login reread the current grant.')
       const changed=bind(fresh,true,{factoryAnswer,shipping:newShipping})
       requireFact((await changed.cancel(saved.requestId)).state==='lookup'&&same(await changed.receipt(),saved)&&
         same(confirmed,['save']),'revised shipping cannot cancel the original receipt')
