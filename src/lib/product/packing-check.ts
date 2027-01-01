@@ -1,11 +1,14 @@
 import {isDeepStrictEqual as same} from 'node:util'
 import type {SupabaseClient} from '@supabase/supabase-js'
 import {checkHistory} from './proof-history'
-import {artworkId,proofState,type Proof} from '../process/artwork'
+import {artworkDigest,artworkId,proofState,type Proof} from '../process/artwork'
 import {quoteContext,validQuantity} from '../process/offer-format'
 import {specIssues} from '../process/package-spec'
 import {readSupply} from '../process/supply-terms'
 import type {CupReply} from './factory-reply'
+import type {CupRevision} from './catalog'
+import type {Finish} from './geometry'
+import {compareCupReuse} from './material-reuse'
 
 export type PackingKey=Readonly<{
   dealId:string;companyId:string;agreementId:string;quoteId:string;orderId:string;specRevision:string
@@ -13,6 +16,14 @@ export type PackingKey=Readonly<{
 // ProductionPage resolves the displayed order, including its default selection.
 // Do not pick the first open PO here: the displayed one may have been cancelled.
 export type ProductionSelection=Readonly<{id:string;order:string}>
+
+type CatalogKey=PackingKey & Readonly<{productId:string;variantId:string;factoryId:string;agreementRevision:string}>
+// Supplied by the server only. The supplier side must independently bind the
+// adopted and current records to this selection. No default catalog or D1.
+export type ReadCupCatalog=(key:CatalogKey)=>Promise<readonly Readonly<{
+  key:CatalogKey;adopted:CupRevision|null;current:CupRevision|null
+}>[]|null>
+type MaterialRequest={readCatalog?:ReadCupCatalog;finish:Finish|null}
 
 const id=(value:unknown):value is string=>typeof value==='string' && artworkId.test(value)
 const record=(value:unknown):value is Record<string,unknown>=>!!value && typeof value==='object' && !Array.isArray(value)
@@ -55,24 +66,39 @@ async function group<T>(query:Query<T> & {limit(count:number):Query<T>},complete
   if(error || !validQuantity(count) || !data?.length || data.length>count)throw Error('Missing records')
   return {rows:structuredClone(data),count}
 }
-async function read(db:SupabaseClient,dealId:string,complete:boolean){
+async function read(db:SupabaseClient,dealId:string,complete:boolean,materials:boolean){
+  // Only this comparison needs the attributes already frozen by #9's order
+  // guard. Keep both reads of the same size; never fetch the entire snapshot.
+  const productFields='id,deal_id,category_l1,variants:deal_product_variants(id,product_id,spec_revision,quantity_unit,requested_quantities,specification'
+  const orderFields=`
+      id,deal_id,status,source_quote_id,factory_id,quantity,variant_id:snapshot->>variant_id,item_name:snapshot->>item_name,
+      spec_revision:snapshot->>spec_revision,agreement_revision:snapshot->>agreement_revision,
+      specification:snapshot->specification,units:snapshot->quantity,quantity_unit:snapshot->>quantity_unit,
+      supply_terms:snapshot->supply_terms,pcs_per_carton:snapshot->pcs_per_carton,
+      carton_width_cm:snapshot->carton_width_cm,carton_depth_cm:snapshot->carton_depth_cm,
+      carton_height_cm:snapshot->carton_height_cm,gross_weight_kg:snapshot->gross_weight_kg`
+  const variantColumns=',processing,material,print_method,print_color_count,pantone_colors,color_description,width_mm,height_mm,depth_mm,material_note,print_note,size_note,capacity_text,diameter_mm'
+  const frozen=`,diagram:snapshot->diagram,processing:snapshot->processing,material:snapshot->material,
+    print_method:snapshot->print_method,print_color_count:snapshot->print_color_count,
+    pantone_colors:snapshot->pantone_colors,color_description:snapshot->color_description,
+    width_mm:snapshot->width_mm,height_mm:snapshot->height_mm,depth_mm:snapshot->depth_mm,
+    material_note:snapshot->material_note,print_note:snapshot->print_note,size_note:snapshot->size_note,
+    capacity_text:snapshot->capacity_text,diameter_mm:snapshot->diameter_mm`
   const [products,agreement,packet,quotes,orders,confirmation]=await Promise.all([
-    group(db.from('deal_products').select('id,deal_id,category_l1,variants:deal_product_variants(id,product_id,spec_revision,quantity_unit,requested_quantities,specification)',exact)
-      .eq('deal_id',dealId),complete),
+    materials
+      ? group(db.from('deal_products').select(`${productFields}${variantColumns})`,exact).eq('deal_id',dealId),complete)
+      : group(db.from('deal_products').select(`${productFields})`,exact).eq('deal_id',dealId),complete),
     one(db.from('order_agreements').select('id,deal_id,status,seq,revision:snapshot->>revision,lines:snapshot->lines',exact)
       .eq('deal_id',dealId).eq('status','agreed').limit(1)),
     one(db.from('client_document_packets').select('id,deal_id,client_id,document_type,status,agreement_id:snapshot->>agreement_id,revision:snapshot->>revision,lines:snapshot->lines',exact)
       .eq('deal_id',dealId).eq('document_type','quotation').eq('status','active').limit(1)),
     group(db.from('deal_quotes').select('id,deal_id,status,source_type,variant_id,factory_id,quantity,quantity_unit,spec_revision,price_revision,moq,invitation:factory_response->>invitation_id,line:factory_response->line',exact)
       .eq('deal_id',dealId).eq('status','approved'),complete),
-    group(db.from('factory_purchase_orders').select(`
-      id,deal_id,status,source_quote_id,factory_id,quantity,variant_id:snapshot->>variant_id,item_name:snapshot->>item_name,
-      spec_revision:snapshot->>spec_revision,agreement_revision:snapshot->>agreement_revision,
-      specification:snapshot->specification,units:snapshot->quantity,quantity_unit:snapshot->>quantity_unit,
-      supply_terms:snapshot->supply_terms,pcs_per_carton:snapshot->pcs_per_carton,
-      carton_width_cm:snapshot->carton_width_cm,carton_depth_cm:snapshot->carton_depth_cm,
-      carton_height_cm:snapshot->carton_height_cm,gross_weight_kg:snapshot->gross_weight_kg`,exact)
-      .eq('deal_id',dealId).eq('status','ordered'),complete),
+    materials
+      ? group(db.from('factory_purchase_orders').select(`${orderFields}${frozen}`,exact)
+          .eq('deal_id',dealId).eq('status','ordered'),complete)
+      : group(db.from('factory_purchase_orders').select(orderFields,exact)
+          .eq('deal_id',dealId).eq('status','ordered'),complete),
     db.rpc('phase1_confirmation_state',{p_deal_id:dealId})
   ])
   if(confirmation.error || !confirmation.data)throw Error('Customer confirmation unavailable')
@@ -235,7 +261,43 @@ function withProof(packing:Exclude<ReturnType<typeof compare>,typeof held>,rows:
   return {packing,proof:{state:row.started?'started' as const:'approved' as const,...readOnly}}
 }
 
-async function inspect(db:SupabaseClient,key:PackingKey|ProductionSelection,includeProof:boolean){
+const noMaterial=Object.freeze({state:'held' as const,reuseBaseModel:false,...readOnly})
+
+// The JSON projection is not typed as a frozen order. Validate only the
+// selected columns and keep the original specification intact.
+function materialSnapshot(s:Record<string,unknown>,variant:Selection['product']['variants'][number]):
+  s is Parameters<typeof compareCupReuse>[0]['order']['snapshot']{
+  const d=s.diagram
+  return id(s.spec_revision)&&s.quantity_unit==='個'&&units(s.pcs_per_carton)&&
+    typeof s.item_name==='string'&&same(s.specification,variant.specification)&&
+    (d===null||(record(d)&&id(d.id)&&typeof d.version==='string'&&!!d.version.trim()&&
+      typeof d.sha256==='string'&&artworkDigest.test(d.sha256)))&&
+    (s.diameter_mm==null||typeof s.diameter_mm==='number')&&
+    ['capacity_text','size_note','material_note','print_note'].every(k=>s[k]==null||typeof s[k]==='string')
+}
+
+function materialCheck({order,product}:Selection,key:CatalogKey,rows:Awaited<ReturnType<ReadCupCatalog>>,finish:Finish|null){
+  if(rows!==null && (!Array.isArray(rows)||rows.length>1))return noMaterial
+  const row=rows?.[0]
+  if(rows?.length && !same(row?.key,key))return noMaterial
+  const master=row?.adopted??null,current=row?.current??null
+  const {id,deal_id,status,source_quote_id,factory_id,quantity,units,...fields}=order
+  if(master){
+    const {packing,factoryId}=master.carton
+    if(factoryId!==factory_id||master.product.specRevision!==key.specRevision||quantity<master.minimumUnits||
+        packing.unitsPerCarton!==order.pcs_per_carton||packing.outerMm.width/10!==order.carton_width_cm||
+        packing.outerMm.length/10!==order.carton_depth_cm||packing.outerMm.height/10!==order.carton_height_cm||
+        packing.grossGrams/1000!==order.gross_weight_kg)return noMaterial
+  }
+  const snapshot={...fields,quantity:units}
+  if(!materialSnapshot(snapshot,product.variants[0]))return noMaterial
+  const frozen={id,deal_id,status,source_quote_id,factory_id,quantity,snapshot}
+  const result=compareCupReuse({order:frozen,product,master},product.variants[0],current,finish)
+  const state=master&&current&&result.revision!=='unknown'?'compared' as const:'unlinked' as const
+  return {state,...result,...readOnly}
+}
+
+async function inspect(db:SupabaseClient,key:PackingKey|ProductionSelection,includeProof:boolean,materials?:MaterialRequest){
   try{
     if(typeof window!=='undefined')return block()
     const selected={...key}
@@ -247,7 +309,7 @@ async function inspect(db:SupabaseClient,key:PackingKey|ProductionSelection,incl
       ![selected.companyId,selected.agreementId,selected.quoteId,selected.specRevision].every(id)))return block()
     const owner=await viewer(db,dealId)
     if(!owner || (!page && owner.companyId!==selected.companyId))return block()
-    const first=await read(db,dealId,includeProof)
+    const first=await read(db,dealId,includeProof,!!materials)
     const selectedLine=selectOrder(first,orderId,includeProof)
     if(!selectedLine)return block(first.orders.count>1?'multipleOrders':'held')
     // Derive the references from the current customer document and frozen PO.
@@ -258,15 +320,26 @@ async function inspect(db:SupabaseClient,key:PackingKey|ProductionSelection,incl
     // Query only a validated, unique selection. Bound the two proof snapshots
     // by reads of the underlying order and salesperson's assignment.
     const before=includeProof && packing.state!=='held'?await proofs(db,pinned):null
+    const production=before && packing.state!=='held'?withProof(packing,before,pinned,selectedLine.order):null
+    const {order,product}=selectedLine
+    const catalogKey=materials && production?.packing.state==='match' && before &&
+      'diagram' in order && same(order.diagram,before[0].diagram)
+      ? {...pinned,productId:product.id,variantId:order.variant_id,factoryId:order.factory_id,agreementRevision:order.agreement_revision} : null
+    const readCatalog=materials?.readCatalog
+    const original=catalogKey && readCatalog?structuredClone(await readCatalog({...catalogKey})):null
     const after=before?await proofs(db,pinned):null
-    const last=await read(db,dealId,includeProof)
+    const proofsUnchanged=same(before,after)
+    const refreshed=proofsUnchanged && catalogKey && readCatalog?await readCatalog({...catalogKey}):null
+    const last=await read(db,dealId,includeProof,!!materials)
     if(!same(owner,await viewer(db,dealId)) || !same(selected,key))return block()
-    if(!same(first,last) || !same(before,after))return block('changed')
+    if(!proofsUnchanged||!same(first,last)||!same(original,refreshed))return block('changed')
     if(packing.state==='held'){
       const current=single(selectedLine.product.variants)?.spec_revision
       return block(id(current) && id(pinned.specRevision) && current!==pinned.specRevision?'stale':'held')
     }
-    return after?withProof(packing,after,pinned,selectedLine.order):{packing,proof:block().proof}
+    if(materials && catalogKey && production)
+      return {...production,material:materialCheck(selectedLine,catalogKey,original,materials.finish)}
+    return production??{packing,proof:block().proof}
   }catch{return block()}
 }
 
@@ -276,6 +349,14 @@ export async function readPackingCheck(db:SupabaseClient,key:PackingKey|Producti
 }
 
 /** Same selection as the production page. Review status confers no release rights. */
-export function readProductionCheck(db:SupabaseClient,selection:ProductionSelection){
-  return inspect(db,selection,true)
+export async function readProductionCheck(db:SupabaseClient,selection:ProductionSelection){
+  const {packing,proof}=await inspect(db,selection,true)
+  return {packing,proof}
+}
+
+/** Assigned staff only. An unlinked supply record can never authorise reuse. */
+export async function readCupMaterialCheck(db:SupabaseClient,selection:ProductionSelection,
+  readCatalog?:ReadCupCatalog,finish:Finish|null=null){
+  const result=await inspect(db,selection,true,{readCatalog,finish})
+  return 'material' in result?result.material:noMaterial
 }

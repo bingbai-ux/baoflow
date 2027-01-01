@@ -226,3 +226,36 @@ export async function openCustomerProofSelection(db:SupabaseClient,requested:Tar
   }
   return {guidance:{...view,rights:'unknown' as const},check,preflight,preflightWithReview}
 }
+
+// The existing DocumentUpload fields arrive together. The caller supplies
+// the displayed customer, order and last proof separately. They are stale-view
+// checks only. All authority comes from this request's customer session.
+type DisplayedProof=CustomerProofKey & Readonly<{actorId:string;companyId:string}>
+export async function preflightCustomerForm(db:SupabaseClient,displayed:DisplayedProof,form:FormData)
+  :Promise<ReturnType<typeof finding> & {details:Details|null;printFit:'unknown'}>{
+  const held={...finding('held'),details:null,printFit:'unknown' as const}
+  if(typeof window!=='undefined'||!displayed||!(form instanceof FormData))return held
+  const {actorId,companyId,dealId,orderId,variantId,specRevision,proofId}=displayed
+  const key={dealId,orderId,variantId,specRevision,proofId}
+  const requestId=form.get('requestId'),version=form.get('version'),file=form.get('file')
+  if(!id(actorId)||!id(companyId)||!id(requestId)||typeof version!=='string'||!(file instanceof File))return held
+  const fields={dealId,orderId,variantId,revision:specRevision,requestId,version,file}
+  function unchanged(){
+    return Object.keys(fields).length===Array.from(form.keys()).length &&
+      Object.entries(fields).every(([name,value])=>form.get(name)===value) &&
+      same(displayed,{actorId,companyId,...key})
+  }
+  if(!unchanged())return held
+  let details:Details|null=null
+  let result:Finding='held'
+  const verified=await inspect(db,key,async({owner,record:{proof,stage}})=>{
+    if(owner.actorId!==actorId||owner.companyId!==companyId||!unchanged()||
+      checkHistory(proof.history)||(proof.history[0]?.id??null)!==proofId||
+      !proofState(proof).canUpload||stage!==(proofId===null?'upload':'returned'))return
+    result=await compareFile(proof,{version,file},async(bytes,format)=>{
+      details=await measure(bytes,format,file)
+    })
+  })
+  if(verified.state!==(proofId===null?'initial':'returned')||!unchanged())return held
+  return {...finding(result),details,printFit:'unknown' as const}
+}

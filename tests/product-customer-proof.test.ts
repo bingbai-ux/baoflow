@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import test from 'node:test'
-import { openCustomerProofSelection, readCustomerProof, type CustomerProofKey } from '../src/lib/product/customer-proof'
+import { openCustomerProofSelection, preflightCustomerForm, readCustomerProof, type CustomerProofKey } from '../src/lib/product/customer-proof'
 import { revise } from '../src/lib/product/artwork'
 import { centred } from '../src/lib/product/placement'
 import { reviewedCup, type RecordOfReview } from '../src/lib/product/revision'
@@ -676,4 +676,43 @@ test('選択中の権利失効・審査記録差替え・本人や校正の変�
     }
     assert.deepEqual(await check(async()=>active?[sourceRow]:[]),recordHeld,change)
   }
+})
+
+test('既存の校正フォームを発注と表示版に結び、追加の保存や許可なしで判定する',async()=>{
+  const data=returned(),{db,calls}=source(data)
+  const displayed={...key,actorId:data.actorId,companyId:data.companyId}
+  const form=new FormData(),file=onePixel()
+  const fields={orderId,dealId,variantId,revision:specRevision,version:'V3',requestId:id(9)}
+  for(const [name,value] of Object.entries(fields))form.set(name,value)
+  form.set('file',file)
+  const read=()=>preflightCustomerForm(db,displayed,form)
+  const held=preflightResult('held')
+  assert.deepEqual(await read(),preflightResult('replacement',
+    {kind:'imageHeader',format:'png',unit:'px',width:1,height:1}))
+  assert.equal(calls.filter(name=>name==='phase1_proofs').length,2)
+  form.set('version',' V2 ')
+  assert.deepEqual(await read(),preflightResult('duplicateVersion'))
+  form.set('version','V3')
+  const bytes=file.arrayBuffer.bind(file)
+  let reads=0
+  file.arrayBuffer=async()=>{reads++;return bytes()}
+  for(const field of ['orderId','dealId','variantId','revision'] as const){
+    form.set(field,id(11))
+    assert.deepEqual(await read(),held)
+    form.set(field,fields[field])
+  }
+  form.append('file',file)
+  assert.deepEqual(await read(),held)
+  form.set('file',file)
+  for(const patch of [{actorId:id(12)},{companyId:id(13)},{proofId:id(5)},{proofId:null}])
+    assert.deepEqual(await preflightCustomerForm(db,{...displayed,...patch},form),held)
+  data.scope=false
+  assert.deepEqual(await read(),held)
+  assert.equal(reads,0)
+  data.scope=true
+  file.arrayBuffer=async()=>{form.set('version','V4');return bytes()}
+  assert.deepEqual(await read(),held)
+  file.arrayBuffer=async()=>{data.scope=false;return bytes()}
+  assert.deepEqual(await read(),held)
+  assert.equal(data.scope,false)
 })

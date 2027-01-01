@@ -1,7 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import type {Proof} from '../src/lib/process/artwork'
-import {readPackingCheck,readProductionCheck,type PackingKey,type ProductionSelection} from '../src/lib/product/packing-check'
+import {cupReplyExample} from './fixtures/product-reply'
+import {readCupMaterialCheck,readPackingCheck,readProductionCheck,type ReadCupCatalog,type PackingKey,type ProductionSelection} from '../src/lib/product/packing-check'
 
 const id=(n:number)=>'60000000-0000-4000-8000-'+String(n).padStart(12,'0')
 const key={dealId:id(1),companyId:id(2),agreementId:id(3),quoteId:id(4),orderId:id(5),specRevision:id(6)}
@@ -48,7 +49,7 @@ type Row=Record<string,unknown>
 // Simulate only the authenticated reads, including the JSON columns requested
 // by the actual query. Other database operations are not available.
 function source(s:Source,change?:(table:string,visit:number)=>void,other?:Source){
-  const calls=new Map<string,number>()
+  const calls=new Map<string,number>(),queries:string[]=[]
   const visit=(table:string)=>{
     const n=(calls.get(table)??0)+1
     calls.set(table,n)
@@ -69,7 +70,7 @@ function source(s:Source,change?:(table:string,visit:number)=>void,other?:Source
       const filters:Row={}
       let columns='',counted=false,limit=Number.MAX_SAFE_INTEGER
       return {
-        select(cols:string,options:{count:string}){columns=cols;counted=options.count==='exact';return this},
+        select(cols:string,options:{count:string}){queries.push(cols);columns=cols;counted=options.count==='exact';return this},
         eq(column:string,value:unknown){filters[column]=value;return this},
         limit(n:number){limit=n;return this},
         then(resolve:(value:unknown)=>void){
@@ -92,7 +93,7 @@ function source(s:Source,change?:(table:string,visit:number)=>void,other?:Source
       }
     }
   } as unknown as Parameters<typeof readPackingCheck>[0]
-  return {calls,read:(pin:PackingKey|ProductionSelection=key)=>readPackingCheck(db,pin),
+  return {calls,queries,db,read:(pin:PackingKey|ProductionSelection=key)=>readPackingCheck(db,pin),
     inspect:(pin:ProductionSelection=page)=>readProductionCheck(db,pin)}
 }
 
@@ -496,4 +497,109 @@ test('two selected quotes on the same product cannot hide behind two different c
   first.confirmation.items.push({...structuredClone(first.item),variant_id:extra.id,spec_revision:extra.spec_revision})
   assert.deepEqual((await inspect(page)).packing,held)
   assert.equal(calls.has('phase1_proofs'),false)
+})
+
+const materialHeld={state:'held',...readOnly,reuseBaseModel:false}
+function catalogExample(s:Source){
+  const {factory_purchase_orders:order,deal_products:product}=s.records
+  const adopted=structuredClone(cupReplyExample.master)
+  for(const item of [adopted.product,adopted.detail,adopted.detail.material,adopted.carton.packing])
+    Object.assign(item,{specRevision:s.v.spec_revision})
+  adopted.product.specification.fields.packing='20個箱入り'
+  Object.assign(adopted.carton,{factoryId:order.factory_id})
+  Object.assign(adopted.carton.packing,{unitsPerCarton:20,outerMm:{width:315,length:260,height:229}})
+  const attrs={processing:'マット加工',material:'紙',print_color_count:'1色',print_method:'オフセット',
+    pantone_colors:null,color_description:null,width_mm:null,height_mm:null,depth_mm:null,diameter_mm:null,
+    material_note:null,print_note:null,size_note:null,capacity_text:null}
+  for(const item of [s.item,s.v,s.po])Object.assign(item,{specification:structuredClone(adopted.product.specification)})
+  Object.assign(s.v,attrs)
+  Object.assign(s.po,attrs,{diagram:structuredClone(adopted.diagram)})
+  s.proofs[0].diagram=structuredClone(adopted.diagram)
+  const ref={dealId:deal_id,companyId:client_id,agreementId:agreement_id,agreementRevision:revision,orderId:order.id,
+    quoteId:order.source_quote_id,productId:product.id,variantId:s.v.id,specRevision:s.v.spec_revision,factoryId:order.factory_id}
+  return {key:ref,adopted,current:structuredClone(adopted)}
+}
+
+test('選択中の発注から素材原本を前後で照会。追加のDB照会、資料の公開、旧審査の引継ぎなし',async()=>{
+  const s=sample(),row=catalogExample(s),before=structuredClone({s,row})
+  const ordinary=source(s),materials=source(s)
+  await ordinary.inspect()
+  const refs:Parameters<ReadCupCatalog>[0][]=[]
+  const result=await readCupMaterialCheck(materials.db,page,async ref=>{refs.push(ref);return [row]},'matte')
+  assert.deepEqual(refs,[row.key,row.key])
+  assert.deepEqual(result,{state:'compared',shape:'same',material:'same',drawingPosition:'same',processing:'same',
+    revision:'same',materialRevision:'same',drawingRevision:'same',studioFinish:'singleInk',printSides:'unknown',
+    printableArea:'unknown',physicalSample:'pending',reuseBaseModel:true,...readOnly})
+  assert.deepEqual({s,row},before)
+  assert.deepEqual(materials.calls,ordinary.calls)
+  assert.ok(!ordinary.queries.some(q=>q.includes('processing')))
+  assert.equal(materials.queries.filter(q=>q.includes('processing:snapshot->processing')).length,2)
+  assert.equal(materials.queries.filter(q=>q.includes('variants:deal_product_variants(')&&q.includes('processing')).length,2)
+  const foil=await readCupMaterialCheck(source(s).db,page,async()=>[row],'gold')
+  assert.equal(foil.reuseBaseModel,false)
+})
+
+test('原本なしの通常照会と複数・別発注・別箱の資料を区別し、再利用を保留',async()=>{
+  const s=sample(),{db}=source(s)
+  Object.assign(s.po,{diagram:null})
+  const ordinary=await readCupMaterialCheck(db,page)
+  assert.equal(ordinary.state,'unlinked')
+  assert.equal(ordinary.reuseBaseModel,false)
+  const row=catalogExample(s)
+  for(const records of [null,[],[{...row,adopted:null}],[{...row,current:null}]]){
+    const result=await readCupMaterialCheck(db,page,async()=>records,'matte')
+    assert.equal(result.state,'unlinked')
+    assert.equal(result.reuseBaseModel,false)
+  }
+  for(const records of [[row,row],[{...row,key:{...row.key,orderId:id(100)}}],[{...row,key:{...row.key,agreementRevision:id(101)}}]])
+    assert.deepEqual(await readCupMaterialCheck(db,page,async()=>records,'matte'),materialHeld)
+  Object.assign(row.adopted.carton.packing,{grossGrams:1390})
+  assert.deepEqual(await readCupMaterialCheck(db,page,async()=>[row],'matte'),materialHeld)
+})
+
+test('同数量・同入数の2発注で選択した発注だけを参照し、隣の発注や旧規格を使わない',async()=>{
+  const {first,other,second}=twoCups('20個箱入り')
+  const a=catalogExample(first),b=catalogExample(other)
+  b.current.diagram.sha256='d'.repeat(64)
+  const {db}=source(first,undefined,other)
+  const lookedUp:string[]=[]
+  const read:ReadCupCatalog=async ref=>{
+    lookedUp.push(ref.orderId)
+    return [ref.orderId===orderId?a:b]
+  }
+  const firstResult=await readCupMaterialCheck(db,page,read,'matte')
+  assert.equal(firstResult.reuseBaseModel,true)
+  const secondResult=await readCupMaterialCheck(db,second,read,'matte')
+  assert.equal(secondResult.state,'compared')
+  assert.equal(secondResult.drawingRevision,'replaced')
+  assert.equal(secondResult.reuseBaseModel,false)
+  assert.deepEqual(await readCupMaterialCheck(db,{...page,order:''},read,'matte'),materialHeld)
+  assert.deepEqual(lookedUp,[orderId,orderId,second.order,second.order])
+  assert.deepEqual(await readCupMaterialCheck(db,second,async()=>[a],'matte'),materialHeld)
+  other.records.factory_purchase_orders.snapshot.variant_id=variant_id
+  assert.deepEqual(await readCupMaterialCheck(db,page,read,'matte'),materialHeld)
+  assert.equal(lookedUp.length,4)
+})
+
+test('担当外や現在の校正と違う原本は照会しない。読取中の担当・加工・採用版・供給資料の変化で非開示',async()=>{
+  for(const change of ['other','proof','packing','actor','process','version','catalog','missing','duplicate','error']){
+    const s=sample(),row=catalogExample(s),{db}=source(s)
+    let calls=0
+    if(change==='other')s.records.deals.sales_user_id=id(111)
+    if(change==='proof')s.proofs[0].diagram=null
+    if(change==='packing')s.po.pcs_per_carton=100
+    const read:ReadCupCatalog=async()=>{
+      calls++
+      if(change==='actor')s.records.deals.sales_user_id=id(112)
+      if(change==='process'&&calls===2)Object.assign(s.v,{processing:'エンボス'})
+      if(change==='version')s.po.spec_revision=id(113)
+      if(change==='catalog'&&calls===2)row.current.diagram.sha256='b'.repeat(63)+'a'
+      if(change==='missing'&&calls===2)return []
+      if(change==='duplicate'&&calls===2)return [row,row]
+      if(change==='error')throw Error('合成資料の取得不可')
+      return [row]
+    }
+    assert.deepEqual(await readCupMaterialCheck(db,page,read,'matte'),materialHeld,change)
+    if(['other','proof','packing'].includes(change))assert.equal(calls,0)
+  }
 })
