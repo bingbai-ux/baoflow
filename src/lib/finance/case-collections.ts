@@ -122,7 +122,26 @@ function inspect(invoice:Invoice,e:CollectionEvidence,asOf:string){
   const matched=complete&&!short&&!holds.length&&!adjusted&&cash.remainingJpy===observed.invoiceDifferenceJpy
   const bank=matched?ledger(invoice,statements,e.account,asOf):null
   const checkout=batch.requests.filter(r=>r.method==='checkout').length
+  // A verified capture can precede a payout. Use each latest provider
+  // original once, never the notices, earlier revisions or a bank estimate.
+  let checkoutReceipt=null
+  if(checkout && scheduled && !holds.includes('unverified')){
+    const head=cash.inventory.at(-1)
+    check(head?.revision===e.revision,issue)
+    const entries=head.entries.filter(row=>row.request.method==='checkout')
+    check(entries.length===checkout,issue)
+    const totals={paidJpy:0,refundJpy:0,disputedJpy:0}
+    for(const {payment} of entries){
+      check(payment,issue)
+      totals.paidJpy+=payment.paidJpy
+      totals.refundJpy+=payment.refundJpy
+      totals.disputedJpy+=payment.disputedJpy
+    }
+    check(Object.values(totals).every(n=>amount(n)),issue)
+    checkoutReceipt=totals
+  }
   return {revision:e.revision,...stats,holds,short,scheduled,matched,bank,
+    ...(checkout?{checkoutReceipt}:{}),
     checkout,noticesMatched:checkout?!holds.includes('unverified'):null,
     matchedStatements:statements.length,confirmedReports:confirmed.length,reportsMatched:reported,
     ...(adjusted?{adjustments:adjustments&&{...adjustments,

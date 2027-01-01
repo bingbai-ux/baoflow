@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { test } from 'node:test'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { SettlementCheck } from '../src/lib/finance/settlement-check'
+import type { ProviderCollectionReader } from '../src/lib/finance/provider-collections'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { readCaseFinance, readCaseFunding, readCaseReceipts, readCurrentCaseFinance } from '../src/lib/finance/customer-receipts'
 import { buyer, cupOffer, exerciseNow, order100, sales } from './fixtures/standard-cup'
@@ -634,6 +637,72 @@ function caseConnection(rows=caseRecords(),before?:(table:keyof typeof rows,n:nu
   } as unknown as SupabaseClient
   return {db,counts}
 }
+
+test('C05/O06 | 管理者の受付額、銀行と仕訳、訂正後の返金・異議を同じ原本で再照会',async t=>{
+  const data=await recordExample('USD'),{order,collections}=data
+  t.mock.timers.enable({apis:['Date'],now:Date.parse('2027-01-10T03:00:00Z')})
+  const [advance,balance]=collections.requests
+  const captured=collections.sources.bank.match(advance)!.fact
+  const facts=[{...captured,version:1,bankNetJpy:null},captured,
+    {...captured,version:captured.version+1,refundJpy:250,disputedJpy:75,bankNetJpy:1027}]
+  const key={clientId,dealId,agreementId,seq,actorId:officer.actorId,companyId,
+    invoiceId:'inv',approvalId:'approved',agreementRevision:'D1'}
+  const endpoint={companyId,connectionId:'checkout',approvalRevision:1,merchantId:'demo'}
+  const events=facts.map(fact=>({eventId:reported(fact).eventId,fact}))
+  const history=facts.map((latest,i)=>({revision:i+1,entries:[
+    {request:advance,bank:i?confirmed(latest):null,checkout:{...endpoint,latest,
+      providerId:latest.providerId,events:[events[i]]}},
+    ...(i?[{request:balance,bank:collections.sources.bank.match(balance),checkout:null}]:[]),
+  ]}))
+  const observations=new CollectionObservations(order),approval=new AbortController()
+  const {signal:invalidated}=approval
+  let revision=1,reads=0
+  const provider:ProviderCollectionReader={
+    async originals(){
+      reads++
+      return {key,revision,observations,invalidated,history:history.slice(0,revision),
+        requestIds:history[revision-1].entries.map(e=>e.request.requestId),
+        account:revision>1?{fundingId:identity.fundingId,officeId,credits:data.postings.slice(1)}:null}
+    },
+    nowMs:Date.now,
+    approval:async()=>({invalidated,value:{...endpoint,approved:true,fromMs:Date.parse('2027-01-01'),
+      untilMs:Date.parse('2027-02-01')}}),
+    inbox:async()=>({invalidated,deliveries:[events[revision-1].eventId,...events.slice(0,revision).map(e=>e.eventId)]}),
+    async verify(_,delivery){
+      const event=events.find(e=>e.eventId===delivery)
+      return event?{...endpoint,...event,invoiceId:key.invoiceId}:null
+    },
+  }
+  const rows=caseRecords()
+  const read=async(hook?:Parameters<typeof caseConnection>[1])=>renderToStaticMarkup(await SettlementCheck({
+    db:caseConnection(rows,hook).db,dealId,provider}))
+  for(const role of ['sales','client']){
+    rows.profiles[0].role=role
+    assert.equal(await read(),'')
+  }
+  rows.profiles[0].role='admin'
+  assert.equal(reads,0)
+  rows.client_payment_receipts=[]
+  rows.client_payment_reports=[]
+  Object.assign(rows.summary[1].payment_totals!,{gross_jpy:'0',net_jpy:'0'})
+  const pending=await read()
+  assert.match(pending,/オンライン決済の受付額 1,394円/)
+  assert.match(pending,/銀行明細と仕訳は未確認/)
+  Object.assign(rows,caseRecords())
+  revision=2
+  assert.match(await read(),/銀行明細と仕訳の照合額 2,745円/)
+  revision=3
+  Object.assign(rows.summary[1].payment_totals!,{refund_jpy:'250',net_jpy:'2537'})
+  const corrected=await read()
+  assert.match(corrected,/差引入金記録 2,537円/)
+  assert.match(corrected,/決済元の返金 250円　異議 75円/)
+  assert.match(corrected,/銀行明細と仕訳は未確認/)
+  assert.doesNotMatch(corrected,/DEMO|providerId|eventId|2,745円/)
+  assert.equal(await read(),corrected)
+  const revoked=await read((table,n)=>{if(table==='summary'&&n===2)approval.abort()})
+  assert.match(revoked,/オンライン決済の受付は未確認/)
+  assert.doesNotMatch(revoked,/異議 75円|受付額 1,394円/)
+})
 
 test('C05 | 案件の前受と残金。部分返金と異議の訂正は最新累計のみ、別入金への付替えでは解消しない',async()=>{
   const rows=caseRecords(),order={...order100,source:'record' as const}
