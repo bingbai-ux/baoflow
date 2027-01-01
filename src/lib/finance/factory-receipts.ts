@@ -180,7 +180,8 @@ async function readEvidence(db:SupabaseClient,ref:OrderRef,scope:Scope,funding:b
     check(id(o.id) && o.status==='ordered' && o.deal_id===ref.dealId && o.revision===scope.revision &&
       q && line && q.status==='approved' && q.deal_id===ref.dealId && id(o.factory_id) && q.factory_id===o.factory_id &&
       q.variant_id===variants.get(q.id) && o.variant===q.variant_id &&
-      id(o.spec) && q.spec_revision===o.spec && (q.price_revision===null?q.id:q.price_revision)===line.price_revision &&
+      id(o.spec) && q.spec_revision===o.spec && (line.spec_revision===undefined || line.spec_revision===o.spec) &&
+      (q.price_revision===null?q.id:q.price_revision)===line.price_revision &&
       o.units===line.quantity_unit && q.quantity_unit===o.units && q.quantity===line.quantity &&
       o.quantity===q.quantity && o.frozenQuantity===o.quantity && sameDecimal(q.total_billing_jpy,line.net_jpy) &&
       sameDecimal(q.selling_price_jpy,line.unit_jpy) &&

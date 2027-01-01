@@ -33,7 +33,8 @@ async function invoice(db:SupabaseClient,ref:OrderRef,scope:Scope){
   return amounts({...doc,totalJpy:scope.totalJpy},summary)
 }
 
-type ApprovedInvoice=Awaited<ReturnType<typeof beginReceiptCheck>>['invoice']
+type ReceiptCheck=Awaited<ReturnType<typeof beginReceiptCheck>>
+type ApprovedInvoice=ReceiptCheck['invoice']
 function amounts(doc:ApprovedInvoice,summary:{error:unknown;data:unknown}){
   check(!summary.error && Array.isArray(summary.data),reason)
   const active=(summary.data as Summary[]).filter(p=>p.status==='active' &&
@@ -121,6 +122,22 @@ function difference(total:string|null,observed:string|null){
   return formatUsdUnits(balance)
 }
 
+function supplierSummary(orders:Awaited<ReturnType<ReceiptCheck['finish']>>){
+  const reports=orders.flatMap(o=>o.reports)
+  const unconfirmed=reports.filter(r=>!r.receipts.length ||
+    r.receipts.reduce((n,p)=>n+usdUnits(p.amountUsd),BigInt(0))<usdUnits(r.amountUsd))
+  const agreedUsd=completeTotal(orders.map(o=>o.agreedUsd))
+  const reportedUsd=completeTotal(orders.map(o=>o.reportedUsd))
+  // One confirmed report cannot fill a missing receipt on a second report
+  // for the same order. Keep the count visible even if the sum is unknown.
+  const receivedUsd=reports.some(r=>!r.receipts.length)?null:completeTotal(orders.map(o=>o.receivedUsd))
+  return {
+    currency:'USD',orders:orders.length,unreportedOrders:orders.filter(o=>!o.reports.length).length,
+    agreedUsd,reportedUsd,unreportedUsd:difference(agreedUsd,reportedUsd),
+    receivedUsd,unconfirmedUsd:difference(reportedUsd,receivedUsd),unconfirmedReports:unconfirmed.length,
+  } as const
+}
+
 // The staff member opens one case. Both payment streams must still refer to
 // the same accepted revision. Reuse its assignment and packet reads instead
 // of performing a complete lookup independently for each currency.
@@ -131,6 +148,22 @@ export async function readCaseReceipts(db:SupabaseClient,dealId:string,today:str
 // Use the displayed order including the page's resolved default. The string
 // form remains the existing case total, never a fallback for a missing order.
 export type FundingSelection=Readonly<{id:string;order:string}>
+
+// Staff can inspect one supplier payment even when the customer pays for
+// several purchases together. Verify the whole invoice twice before selecting.
+export async function readPurchaseReceipts(db:SupabaseClient,target:FundingSelection,today:string){
+  const issue='担当・合意版と選択した発注、工場の送金・受取記録を確認してください'
+  try{
+    const selected={...target}
+    check(Object.keys(selected).length===2 && id(selected.id) && id(selected.order),issue)
+    const joined=await beginReceiptCheck(db,selected.id,today)
+    check(same(target,selected),issue)
+    const purchase=(await joined.finish()).filter(o=>o.orderId===selected.order)
+    check(same(target,selected) && purchase.length===1,issue)
+    return {state:'read',supplier:supplierSummary(purchase),customer:null,
+      bankDebitJpy:null,peakAdvanceJpy:null,canPay:false} as const
+  }catch{return {state:'held',reason:issue,canPay:false} as const}
+}
 
 // Server only. The source owns one reader per agreement across requests.
 // A missing or incomplete bank source must not erase valid #9 observations.
@@ -176,14 +209,6 @@ export async function readCaseFunding(db:SupabaseClient,target:string|FundingSel
     const orders=await (final??finish())
     // The final independent bank read can finish after the case recheck.
     if(typeof target!=='string')check(same(target,selected),reason)
-    const reports=orders.flatMap(o=>o.reports)
-    const unconfirmed=reports.filter(r=>!r.receipts.length ||
-      r.receipts.reduce((n,p)=>n+usdUnits(p.amountUsd),BigInt(0))<usdUnits(r.amountUsd))
-    const agreedUsd=completeTotal(orders.map(o=>o.agreedUsd))
-    const reportedUsd=completeTotal(orders.map(o=>o.reportedUsd))
-    // One confirmed report cannot fill a missing receipt on a second report
-    // for the same order. Keep the count visible even if the sum is unknown.
-    const receivedUsd=reports.some(r=>!r.receipts.length)?null:completeTotal(orders.map(o=>o.receivedUsd))
     const receipts={
       state:'read',
       customer:{
@@ -191,11 +216,7 @@ export async function readCaseFunding(db:SupabaseClient,target:string|FundingSel
         refundedJpy:customer.recordedRefundJpy,netJpy:customer.netReceivedJpy,
         differenceJpy:customer.invoiceDifferenceJpy,pendingReports:customer.reports.filter(r=>r.status==='pending').length,
       },
-      supplier:{
-        currency:'USD',orders:orders.length,unreportedOrders:orders.filter(o=>!o.reports.length).length,
-        agreedUsd,reportedUsd,unreportedUsd:difference(agreedUsd,reportedUsd),
-        receivedUsd,unconfirmedUsd:difference(reportedUsd,receivedUsd),unconfirmedReports:unconfirmed.length,
-      },
+      supplier:supplierSummary(orders),
       // Source records show the counterparty's observations only. There is
       // no bank posting, FX rate, freight invoice or independently closed book.
       bankDebitJpy:null,peakAdvanceJpy:null,canPay:false,

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
-import { readCaseFunding, readCaseReceipts } from '../src/lib/finance/customer-receipts'
+import { readCaseFunding, readCaseReceipts, readPurchaseReceipts } from '../src/lib/finance/customer-receipts'
 import { readFactoryReceipts, readInvoicePackets, readReceiptScope, receiptLines } from '../src/lib/finance/factory-receipts'
 
 const ref={clientId:'buyer',dealId:'deal',agreementId:'signed',seq:2}
@@ -469,5 +469,108 @@ test('製造画面 | 2つの発注のうち片方を選んでも、共通の入�
     assert.deepEqual(result.funding,{state:'unverified',position:null})
     assert.equal(requests.find(p=>p.table==='factory_purchase_orders')?.count,2)
     assert.ok(!requests.some(p=>['summary','client_payment_receipts','factory_transfer_reports'].includes(p.table)))
+  }
+})
+
+function pairedPurchases(){
+  const x=records(),signed=x.order_agreements[0].snapshot
+  const payment={...terms,mode:'full_prepaid',balance_due:'before_shipment',upfront_jpy:'5573',
+    shipment_required_jpy:'5573',total_jpy:'5573'}
+  Object.assign(signed,{subtotal_jpy:5066,tax_jpy:507,total_jpy:5573,payment_conditions:payment})
+  for(const [i,spec_revision] of ['350ml','400ml'].entries()){
+    Object.assign(signed.lines[i],{spec_revision,unit_jpy:25.33,net_jpy:2533})
+    Object.assign(x.deal_quotes[i],{spec_revision,factory_id:'same',selling_price_jpy:'25.33',total_billing_jpy:'2533'})
+    x.factory_purchase_orders[i].factory_id='same'
+    x.factory_purchase_orders[i].snapshot.spec_revision=spec_revision
+  }
+  // The invoice puts the second purchase first. Both have identical prices.
+  signed.lines.reverse()
+  for(const {snapshot} of x.client_document_packets){
+    Object.assign(snapshot,{subtotal:'5066',tax:'507',total:'5573',payment_conditions:{...payment}})
+    for(const line of snapshot.lines)Object.assign(line,{unit_jpy:'25.3300',net:'2533'})
+    snapshot.lines.reverse()
+  }
+  x.client_payment_reports.length=1
+  x.client_payment_reports[0].amount_jpy=x.client_payment_receipts[0].amount_jpy=5573
+  x.summary[1].payment_totals={gross_jpy:'5573',refund_jpy:'0',net_jpy:'5573'}
+  return x
+}
+
+test('発注別 | 同工場・同額の別規格で合意順に依存せず、工場側だけを返し、顧客や自社の金額を配賦しない',async()=>{
+  const x=pairedPurchases(),before=structuredClone(x)
+  for(const [order,receivedUsd,unconfirmedUsd,unconfirmedReports] of [
+    ['po-a','7.0001','2.9999',1],['po-b','10.0000','0.0000',0]
+  ] as const){
+    const {db,requests}=local(x)
+    const selected={id:'deal',order}
+    assert.deepEqual(await readPurchaseReceipts(db,selected,today),{
+      state:'read',supplier:{currency:'USD',orders:1,agreedUsd:'10.0000',reportedUsd:'10.0000',
+        unreportedOrders:0,unreportedUsd:'0.0000',receivedUsd,unconfirmedUsd,unconfirmedReports},
+      customer:null,bankDebitJpy:null,peakAdvanceJpy:null,canPay:false})
+    for(const table of ['factory_purchase_orders','factory_final_terms','factory_transfer_reports','factory_bank_acknowledgments']){
+      const count=x[table as keyof Tables].length
+      assert.deepEqual(requests.filter(p=>p.table===table).map(p=>p.count),[count,count])
+    }
+    assert.ok(!requests.some(p=>/summary|payment|statement|journal/.test(p.table)))
+    assert.equal((await readCaseFunding(db,selected,today,null)).receipts.state,'held')
+  }
+  assert.deepEqual(x,before)
+})
+
+test('発注別 | 未報告と未確認を0にせず、もう一方の受取で補わない',async()=>{
+  const x=pairedPurchases()
+  x.factory_bank_acknowledgments.splice(2,1)
+  const inspect=async(order:string)=>{
+    const view=await readPurchaseReceipts(local(x).db,{id:'deal',order},today)
+    assert.equal(view.state,'read')
+    const s=view.supplier
+    return [s.reportedUsd,s.unreportedUsd,s.receivedUsd,s.unconfirmedUsd,s.unreportedOrders,s.unconfirmedReports]
+  }
+  assert.deepEqual(await inspect('po-a'),['10.0000','0.0000',null,null,0,1])
+  assert.deepEqual(await inspect('po-b'),['10.0000','0.0000','10.0000','0.0000',0,0])
+  x.factory_transfer_reports.splice(1,1)
+  assert.deepEqual(await inspect('po-a'),['6.0001','3.9999','6.0001','0.0000',0,0])
+  x.factory_transfer_reports.shift()
+  x.factory_bank_acknowledgments.splice(0,2)
+  assert.deepEqual(await inspect('po-a'),[null,null,null,null,1,0])
+})
+
+test('発注別 | 他社・別担当・片方の取消や版違い、途中の選択変更や別発注の欠落で金額は保留',async()=>{
+  const reject=async(db:SupabaseClient,selected={id:'deal',order:'po-a'})=>{
+    const view=await readPurchaseReceipts(db,selected,today)
+    assert.equal(view.state,'held')
+    assert.equal(view.canPay,false)
+    assert.deepEqual(Object.keys(view).sort(),['canPay','reason','state'])
+  }
+  for(const change of [
+    (x:Tables)=>x.deals[0].sales_user_id='another',
+    (x:Tables)=>x.deals[0].client_id='another',
+    (x:Tables)=>x.factory_purchase_orders[1].status='cancelled',
+    (x:Tables)=>x.factory_purchase_orders[0].snapshot.agreement_revision='old',
+    (x:Tables)=>x.factory_purchase_orders[0].source_quote_id='b',
+    (x:Tables)=>x.deal_quotes[1].price_revision='obsolete',
+    (x:Tables)=>Object.assign(x.order_agreements[0].snapshot.lines[0],{spec_revision:'old'}),
+    (x:Tables)=>x.factory_terms_agreements[0].terms_id='t-b',
+    (x:Tables)=>x.factory_bank_acknowledgments[3].report_id='1',
+    (x:Tables)=>x.factory_final_terms.pop(),
+    (x:Tables)=>x.factory_purchase_orders.pop(),
+  ]){
+    const x=pairedPurchases()
+    change(x)
+    await reject(local(x).db)
+  }
+  await reject(local(pairedPurchases(),undefined,null).db)
+  await reject(local(pairedPurchases()).db,{id:'deal',order:'missing'})
+  for(const change of [
+    (x:Tables)=>x.deals[0].sales_user_id='next',
+    (x:Tables)=>x.order_agreements[0].seq++,
+    (x:Tables)=>x.factory_bank_acknowledgments[3].id='changed',
+    (_x:Tables,selected:{order:string})=>selected.order='po-b',
+  ]){
+    const x=pairedPurchases(),selected={id:'deal',order:'po-a'}
+    const {db}=local(x,p=>{
+      if(p.table==='factory_purchase_orders' && p.read===2)change(x,selected)
+    })
+    await reject(db,selected)
   }
 })
