@@ -17,7 +17,7 @@ function sample(){
     packing:{...offer.packing,basis:{kind:'approved' as const,reference:'test-packing'}},
   }
   const id=randomUUID(),unit=master.product.unit
-  const state={actor:scope.actorId,company:scope.clientId,items:[id] as string[],opens:0,saves:0,logins:0,
+  const state={actor:scope.actorId,company:scope.clientId,items:[id] as string[],unit,onHand:52,opens:0,saves:0,logins:0,
     lost:'',validating:()=>{},staging:()=>{}}
   const db={
     auth:{async getUser(){state.logins++;return {data:{user:{id:state.actor}},error:null}}},
@@ -26,7 +26,7 @@ function sample(){
       const rows=[{section:'account',id:'account',company_id:state.company,ordinal:0,
         payload:{id:state.actor,profileId:state.actor,role:'client',company:'合成法人',orders:[],dateMode:'inline',dates:{}}},
         ...state.items.map((item,i)=>({section:'stock',id:'stock:'+item,company_id:state.company,ordinal:i+1,
-          payload:{id:item,unit,quantity_on_hand:52,reserved_quantity:0}}))]
+          payload:{id:item,unit:state.unit,quantity_on_hand:state.onHand,reserved_quantity:0}}))]
       return {order(){return this},range(){return {count:rows.length,data:rows,error:null}}}
     },
   } as unknown as CheckoutSession
@@ -71,7 +71,7 @@ function sample(){
   }
   const open=()=>createPortalUsageAction(async()=>db,source)
   const action=open()
-  return {state,id,unit,scope,assignment,records,action,open,permission,
+  return {state,id,unit,scope,assignment,records,action,open,permission,db,source,
     rotate(){
       permission.consentRevision++
       row={...row,expected:{...row.expected,consentRevision:permission.consentRevision}}
@@ -80,6 +80,52 @@ function sample(){
     },
     run:(command:BuyerUsageCommand)=>action(scope,id,command)}
 }
+
+test('同意の保存先と独立した試算は、本人の倉庫実数と単位だけを返し申告や撤回を受け付けない',async()=>{
+  const {state,id,unit,scope,records,db,source}=sample()
+  const session=async()=>db
+  let reads=0
+  const trial=createPortalUsageAction(session,null,async(owner,item)=>{
+    assert.deepEqual([owner,item],[scope,id])
+    reads++
+    return records.resolve()
+  })
+  const version='a'.repeat(64)
+  assert.deepEqual(await trial({...scope,actorId:randomUUID()},id,read),held)
+  assert.deepEqual(await trial({...scope,clientId:randomUUID()},id,read),held)
+  assert.deepEqual(await trial(scope,randomUUID(),read),held)
+  assert.deepEqual(await trial(scope,id,{...read,onHand:80} as BuyerUsageCommand),held)
+  assert.deepEqual(await trial(scope,id,share(version)),held)
+  assert.deepEqual(await trial(scope,id,{kind:'withdraw',version}),held)
+  assert.equal(reads,0)
+  for(const onHand of [52,0]){
+    state.onHand=onHand
+    assert.deepEqual(await trial(scope,id,read),{state:'estimate',unit,onHand})
+  }
+  assert.deepEqual(await createPortalUsageAction(session,null)(scope,id,read),held)
+  assert.deepEqual(await createPortalUsageAction(session,source,records.resolve)(scope,id,read),held)
+  assert.deepEqual(await createPortalUsageAction(session,async()=>null)(scope,id,read),held)
+  assert.deepEqual([reads,state.opens,state.saves],[2,0,0])
+})
+
+test('試算の照会中に採用品・梱包・本人・単位・倉庫実数の一致が崩れれば保留する',async()=>{
+  for(const mismatch of ['packing','pending','unit','company','balance','withdrawn']){
+    const {state,id,scope,assignment,records,db}=sample()
+    const trial=createPortalUsageAction(async()=>db,null,async()=>{
+      const row=await records.resolve()
+      if(mismatch==='packing')return {...row,offer:{...row.offer,
+        packing:{...row.offer.packing,specRevision:'other'}}}
+      if(mismatch==='pending')return {...row,offer:{...row.offer,product:{...row.offer.product,
+        basis:{kind:'pending',reference:'unapproved'}}}}
+      if(mismatch==='unit')state.unit='kg'
+      if(mismatch==='company')state.company=randomUUID()
+      if(mismatch==='balance')state.onHand++
+      if(mismatch==='withdrawn')assignment.abort()
+      return row
+    })
+    assert.deepEqual(await trial(scope,id,read),held,mismatch)
+  }
+})
 
 test('本人の在庫から申告する。同じ版を並行保存しても一度だけ反映し、撤回できる',async()=>{
   const {state,scope,id,run,open,unit}=sample()

@@ -1,4 +1,4 @@
-import { sameProduct, type CatalogOffer, type PackingKey } from '../contracts/catalog'
+import { fitsProduct, sameProduct, type CatalogOffer, type PackingKey } from '../contracts/catalog'
 import type { ClientScope, SupplyReader } from '../contracts/work'
 import { customerWorkspace, type CustomerStock } from '../portal/customer-workspace'
 import { sameBuyer, stableStamp } from './checkout'
@@ -168,7 +168,7 @@ function usageAccess(access:Access,master:Master|null,issuer:UsageIssuer|null){
         const edition=current.invalidated
         if(customer){
           const latest=await workspace(access.db)
-          check(sameBuyer(owner,latest.owner)&&(itemId===undefined||stockUnit(latest.items,itemId)===unit))
+          check(sameBuyer(owner,latest.owner)&&(itemId===undefined||stockItem(latest.items,itemId).unit===unit))
         }
         verify=()=>{
           const now=tx.nowMs()
@@ -205,10 +205,41 @@ export type StockUsageResolver=(owner:ClientScope,itemId:string)=>Promise<Readon
   scope:ClientScope;itemId:string;offer:CatalogOffer;invalidated:AbortSignal
 }>|null>
 
-function stockUnit(items:readonly CustomerStock[],itemId:string){
+function stockItem(items:readonly CustomerStock[],itemId:string){
   const matches=items.filter(item=>item.id===itemId)
   check(matches.length===1)
-  return matches[0].unit
+  return matches[0]
+}
+
+async function selectStock(owner:ClientScope,item:CustomerStock,resolve:StockUsageResolver){
+  const {id:itemId,unit}=item
+  const row=await resolve(owner,itemId)
+  check(row&&row.offer.packing&&row.offer.product.unit===unit&&row.offer.packing.unit===unit)
+  const {invalidated,offer}=row
+  const stamp=stableStamp([offer.product,offer.packing])
+  const current=()=>invalidated instanceof AbortSignal&&!invalidated.aborted&&row.invalidated===invalidated&&
+    row.itemId===itemId&&sameBuyer(owner,row.scope)&&stableStamp([row.offer.product,row.offer.packing])===stamp
+  return {offer,current}
+}
+
+// No declaration, consent or version is inferred here. The stock resolver
+// pins the adopted product and packing. The buyer's warehouse supplies the
+// physical balance, never a usage rate, outbound total or forecast.
+export async function readStockEstimate(db:CheckoutSession,displayed:ClientScope,itemId:string,resolve:StockUsageResolver){
+  check(typeof window==='undefined'&&requestNumber(itemId))
+  const {owner,items}=await workspace(db)
+  check(sameBuyer(owner,displayed))
+  const item=stockItem(items,itemId)
+  const {unit,quantity_on_hand:onHand}=item
+  check(Number.isSafeInteger(onHand)&&onHand>=0)
+  const {offer:{product,packing},current}=await selectStock(owner,item,resolve)
+  check(current()&&product.catalogId?.trim()&&packing&&fitsProduct(product,packing)&&
+    [product,packing].every(row=>row.basis.kind==='approved'&&row.basis.reference?.trim()))
+  const latest=await workspace(db)
+  check(sameBuyer(owner,latest.owner))
+  const after=stockItem(latest.items,itemId)
+  check(after.unit===unit&&after.quantity_on_hand===onHand&&current())
+  return {state:'estimate',unit,onHand} as const
 }
 
 // An inventory row selects a product, never a consumption amount. Its
@@ -219,15 +250,8 @@ export function bindStockUsageAction(session:()=>Promise<CheckoutSession>,displa
   const expected=Object.freeze({...displayed}),transact=issuer.transact
   return buyerUsageAction(session,issuer,'stock',async(owner,items)=>{
     check(sameBuyer(owner,expected)&&requestNumber(itemId)&&issuer.transact===transact)
-    const unit=stockUnit(items,itemId)
-    const row=await resolve(owner,itemId)
-    check(row&&row.offer.packing&&row.offer.product.unit===unit&&row.offer.packing.unit===unit)
-    const {invalidated,offer}=row
-    const stamp=stableStamp([offer.product,offer.packing])
-    const current=()=>invalidated instanceof AbortSignal&&!invalidated.aborted&&row.invalidated===invalidated&&
-      issuer.transact===transact&&row.itemId===itemId&&sameBuyer(owner,row.scope)&&
-      stableStamp([row.offer.product,row.offer.packing])===stamp
-    return {offer,selection:{itemId,current}}
+    const {offer,current}=await selectStock(owner,stockItem(items,itemId),resolve)
+    return {offer,selection:{itemId,current:()=>issuer.transact===transact&&current()}}
   })
 }
 

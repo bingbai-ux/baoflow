@@ -121,10 +121,14 @@ function storageExample(){
 test('購入審査された数量だけを全拠点の原入力で比較し、保管費・税込総額と現在の梱包を再計算する',async()=>{
   const {rows,db,host,terms,issued}=storageExample()
   const revoke=new AbortController()
-  let reads=0
+  let reads=0,changeDuringRead=false
   const port=bindOwnerCheckout(db,dealId,host,{actual:async owner=>{
     assert.deepEqual(owner,buyer)
     reads++
+    if(changeDuringRead){
+      rows.delivery[0]={...rows.delivery[0],terms:{...terms,storage:{...issued,kind:'synthetic-customer'}}}
+      return null
+    }
     return {quantity:4,days:3,from:'2026-12-28',through:'2026-12-30',
       invalidated:revoke.signal,active:()=>!revoke.signal.aborted}
   }})
@@ -153,7 +157,8 @@ test('購入審査された数量だけを全拠点の原入力で比較し、�
   assert.equal(invalid.state,'comparison')
   assert.deepEqual(invalid.demand,{source:'unavailable',required:null})
   assert.equal((await port.prepare(picks,'transfer')).state,'prepared')
-  rows.delivery[0]={...rows.delivery[0],terms:{...terms,storage:{...issued,kind:'synthetic-customer'}}}
+  changeDuringRead=true
+  assert.notEqual((await port.compare({...input,usage:'actual'})).state,'comparison')
   assert.notEqual((await port.compare({...input,usage:null})).state,'comparison')
 })
 
@@ -317,8 +322,11 @@ test('本人が選んだ保存版だけで保管を比較し、旧版・撤回�
     assert.ok(offer)
     const view=bindPortalCheckout(db,dealId,{purchase:async()=>purchase,offer:async()=>offer},demand)
     const editor=open()
+    const confirmation=custody(reviewedProof(initial({db,state,rows,host})))
+    const buyerView=bindOwnerCheckout(db,dealId,createCheckoutPublications(confirmation.sources),demand)
     assert.equal((await view.inspect()).state,'approved')
     assert.equal((await editor.inspect()).state,'approved')
+    assert.equal((await buyerView.inspect()).state,'approved')
     const selected=structuredClone(picks)
     const prepared=await view.prepare(selected,'transfer')
     assert.ok(prepared.state==='prepared'&&!prepared.canAccept&&prepared.totalJpy===2787)
@@ -355,12 +363,31 @@ test('本人が選んだ保存版だけで保管を比較し、旧版・撤回�
     }
     await revise('10')
     const ten=await compare('10',600,10)
+    const order=await buyerView.prepare(selected,'transfer')
+    assert.ok(order.state==='prepared'&&order.canAccept&&order.totalJpy===2787)
+    const refresh=buyerView.statement!(0,{kind:'read'})
+    assert.deepEqual(await buyerView.accept!(order.fingerprint),{state:'held'})
+    const draft=await refresh
+    assert.ok(draft.state==='read'&&draft.version===ten)
     await revise('20')
     assert.equal((await view.compare({...direct,usage:{savedVersion:ten}})).state,'blocked')
+    assert.equal((await buyerView.compare({...direct,usage:{savedVersion:ten}})).state,'blocked')
     const twenty=await compare('20',1200,5)
+    const corrected=await buyerView.compare({...direct,usage:{savedVersion:twenty}})
+    assert.ok(corrected.state==='comparison'&&corrected.demand.required===1200)
+    // Accept exactly the buyer's original selection, without a second prepare.
+    const receipt=await buyerView.accept!(order.fingerprint)
+    assert.equal(receipt.state,'review')
+    const retained=structuredClone(confirmation.saved.rows)
+    assert.equal(retained[0].draft.lines[0].quantity,100)
     await revise(null)
     assert.equal((await view.compare({...direct,usage:{savedVersion:twenty}})).state,'blocked')
     await compare(null,null,null)
+    const manual=await view.compare({...direct,usage:{period:'day',text:'15'}})
+    assert.ok(manual.state==='comparison'&&manual.demand.required===900)
+    assert.deepEqual(await confirmation.open().receipt!(),receipt)
+    assert.deepEqual(confirmation.saved.rows,retained)
+    assert.deepEqual([confirmation.saved.saves,confirmation.saved.cancels],[1,0])
   })
   update('share')
   const latest=await again.statement!(0,{kind:'read'})
@@ -418,8 +445,7 @@ test('missing, changed, expired and revoked sources cannot reuse the initial app
 
 // Independent, first-purchase publications only. No delivered case, historical
 // invoice, reorder consent or issuer is part of this exercise.
-function initial(){
-  const {db,state,rows,host}=example()
+function initial({db,state,rows,host}:Pick<ReturnType<typeof example>,'db'|'state'|'rows'|'host'>=example()){
   const purchase=rows.purchase[0]
   const {offers,...review}=purchase.review!
   const selected=offers[0]
@@ -523,8 +549,7 @@ test('replacing a private factory under the same public price and version needs 
 
 // The exercise stages a single confirmation in the same owner transaction.
 // No #9 delivery, previous order, payment or external issuer is involved.
-function reviewedProof(){
-  const ctx=initial()
+function reviewedProof(ctx=initial()){
   const {pages}=ctx
   const inspection={issuerId:'initial-issuer',inspectionEdition:'I1',proofId:'proof',proofVersion:'1',
     decisionId:'approval',materialRevision:'M1',packingRevision:carton.packingRevision}
@@ -560,8 +585,7 @@ function readPermission(ticket:()=>InitialReceiptTicket|undefined,record:Initial
   return {read,grant}
 }
 
-function custody(){
-  const ctx=reviewedProof()
+function custody(ctx=reviewedProof()){
   const {sources,proof,revoke,key}=ctx
   const saved={rows:[] as InitialConfirmation[],missing:false,unknown:false,revokeOnSave:false,
     saves:0,cancels:0,loseReply:false}
@@ -755,6 +779,25 @@ test('a missing proof, another issuer, unconfirmed rights or revocation before c
     assert.deepEqual(ctx.saved.rows,[])
     assert.equal(ctx.saved.saves,ctx.saved.revokeOnSave?1:0)
   }
+})
+
+test('再比較で同額の条件を読んでも、選択時の利用権失効や本人変更で旧確認は使えない',async()=>{
+  const input={item:0,planId:null,payment:'transfer',months:2,usage:null} as const
+  const ctx=custody(),grant=new AbortController()
+  ctx.pages.rights.invalidated=grant.signal
+  const purchase=await prepared(ctx)
+  ctx.pages.rights.invalidated=new AbortController().signal
+  assert.equal((await purchase.port.compare(input)).state,'comparison')
+  grant.abort()
+  assert.notEqual((await purchase.accept()).state,'review')
+  assert.equal(ctx.saved.saves,0)
+
+  const other=custody(),original=await prepared(other)
+  other.state.login=clientId
+  assert.equal((await original.port.compare(input)).state,'blocked')
+  other.state.login=actorId
+  assert.equal((await original.accept()).state,'held')
+  assert.equal(other.saved.saves,0)
 })
 
 test('same amount under a later inspection requires fresh confirmation and cannot recover an old receipt',async()=>{

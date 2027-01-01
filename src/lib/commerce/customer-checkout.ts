@@ -179,9 +179,16 @@ export function bindCustomerCheckout(client:()=>CheckoutSession,dealId:string,re
   }
   async function selected(item:number){
     requireCase(Number.isSafeInteger(item)&&item>=0)
+    // Usage only affects the estimate. Retain the buyer's explicit selection
+    // only across a successful read of the same approved checkout.
+    const selection=prepared
+    prepared=undefined
     const entry=await read()
-    return entry&&entry.stamp===stamp?entry.choices[item]:null
+    if(!entry||entry.stamp!==stamp)return null
+    prepared=selection
+    return entry.choices[item]
   }
+  const preparedFor=(fingerprint:string)=>!busy&&!lookupOnly&&prepared?.confirmation.fingerprint===fingerprint
   async function readStatement(item:number,shop:Shop){
     let active:((now:number)=>boolean)|undefined
     const read=usageAction(shop,(signal,checkedAt,until)=>{
@@ -197,10 +204,11 @@ export function bindCustomerCheckout(client:()=>CheckoutSession,dealId:string,re
     return saved
   }
   return {
+    // The owner must not issue a request number while a recheck is in flight.
+    preparedFor,
     async compare(input:PurchaseComparison){
       if(!stamp||busy||lookupOnly)return blocked
       busy=true
-      prepared=undefined
       try{
         const request=structuredClone(input)
         const shop=await selected(request.item)
@@ -213,15 +221,17 @@ export function bindCustomerCheckout(client:()=>CheckoutSession,dealId:string,re
             /^[a-f0-9]{64}$/.test(usage.savedVersion))
           const saved=await readStatement(request.item,shop)
           requireCase(saved.usage&&saved.version===usage.savedVersion)
-          return comparePurchase(shop,{...request,usage:saved.usage},null)??quote
+          // The stamp fixes prices and storage terms, but the storage window
+          // must still cover the time of the last review after loading usage.
+          return comparePurchase({...shop,nowMs:clock},{...request,usage:saved.usage},null)??quote
         }
-        const actual=request.usage==='actual'&&history&&history===demand?.actual?
-          await history(shop.scope,structuredClone(shop.offer)):null
-        if(actual){
-          await identify()
-          requireCase(demand?.actual===history&&reader&&time(reader.now())<Date.parse(shop.offer.price!.expiresAt))
+        if(usage==='actual'&&history&&history===demand?.actual){
+          const actual=await history(shop.scope,structuredClone(shop.offer))
+          const current=await selected(request.item)
+          requireCase(current&&demand?.actual===history)
+          return comparePurchase(current,request,actual)??quote
         }
-        return comparePurchase(shop,request,actual)??quote
+        return comparePurchase(shop,request,null)??quote
       }catch{return blocked}finally{busy=false}
     },
     // Declarations have their own permission and version. Never write a
@@ -230,7 +240,6 @@ export function bindCustomerCheckout(client:()=>CheckoutSession,dealId:string,re
       const held={state:'held'} as const
       if(!stamp||busy||lookupOnly||!sameIssuer())return held
       busy=true
-      prepared=undefined
       try{
         const input=structuredClone(command)
         const shop=await selected(item)
@@ -291,8 +300,7 @@ export function bindCustomerCheckout(client:()=>CheckoutSession,dealId:string,re
       }catch{return blocked}finally{busy=false}
     },
     async accept(requestId:string,fingerprint:string){
-      if(busy||lookupOnly||!prepared||!owner||!paired()||!requestNumber(requestId)||
-          fingerprint!==prepared.confirmation.fingerprint)return blocked
+      if(!prepared||!preparedFor(fingerprint)||!owner||!paired()||!requestNumber(requestId))return blocked
       lookupOnly=true
       const {lines,confirmation}=prepared
       prepared=undefined

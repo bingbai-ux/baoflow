@@ -2,7 +2,7 @@ import type { ClientScope } from '../contracts/work'
 import { sameBuyer } from './checkout'
 import type { CheckoutSession } from './customer-checkout'
 import { isRecord, requestNumber } from './draft'
-import { bindStockUsageAction } from './usage-owner'
+import { bindStockUsageAction, readStockEstimate } from './usage-owner'
 import type { BuyerUsageCommand, UsageIssuer, StockUsageResolver } from './usage-owner'
 
 export type PortalUsageSource=(owner:ClientScope,itemId:string)=>Promise<Readonly<{
@@ -14,11 +14,12 @@ const held={state:'held'} as const
 // Bind to one buyer's open inventory view. The issuer owns the locked
 // edition and any unresolved transaction across requests or restarts.
 // This handle never retries a write or saves a copy of a declaration.
-export function createPortalUsageAction(session:()=>Promise<CheckoutSession>,source:PortalUsageSource|null){
+export function createPortalUsageAction(session:()=>Promise<CheckoutSession>,source:PortalUsageSource|null,
+  trial?:StockUsageResolver|null){
   let pending:{owner:ClientScope;itemId:string}|undefined
   let busy=false
   return async function usage(displayed:ClientScope,itemId:string,command:BuyerUsageCommand){
-    if(typeof window!=='undefined'||busy||!source||arguments.length!==3)return held
+    if(typeof window!=='undefined'||busy||arguments.length!==3)return held
     busy=true
     try{
       if(!isRecord(displayed,['role','actorId','clientId'])||displayed.role!=='client'||
@@ -26,6 +27,13 @@ export function createPortalUsageAction(session:()=>Promise<CheckoutSession>,sou
         command.kind==='share'&&(command.agreed!==true||!isRecord(command.usage,['period','text'])))return held
       const expected=Object.freeze({...displayed})
       const reading=command.kind==='read'
+      // An estimate is an explicitly separate server binding, never the
+      // result of a failed declaration read, withdrawal or uncertain write.
+      if(source===null){
+        if(typeof trial!=='function'||!reading||!isRecord(command,['kind']))return held
+        return await readStockEstimate(await session(),expected,itemId,trial)
+      }
+      if(typeof source!=='function'||trial!=null)return held
       let invoke:UsageIssuer['transact']|undefined
       let current=()=>true
       const transact:UsageIssuer['transact']=(...args)=>{

@@ -89,7 +89,7 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
   const custody=host?.custody,recovery=host?.recovery
   let attempted:InitialReceiptTicket|undefined
   let bound:CheckoutCase['scope']|undefined,basis:Custody['basis']|undefined
-  let displayed:{version:string;fingerprint:string;basis:Custody['basis']}|undefined
+  let displayed:{version:string;fingerprint:string;basis:Custody['basis'];active:()=>void}|undefined
   // A request number alone does not identify the displayed terms. Retain
   // the original issuer and both proofs even if the write reply is lost.
   function remember(ticket:InitialReceiptTicket){
@@ -245,7 +245,10 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
         basis=slot?.basis
         return ctx
       })
-      live=active
+      // Later estimates must not replace the revocation signals attached to
+      // the displayed purchase, even when a publisher reissues the same terms.
+      const retained=displayed?.active
+      live=retained?()=>{retained();active()}:active
       return result
     },
   }:null,issuer,demand)
@@ -299,7 +302,8 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
     ...(issuer?{
       async accept(version:string){
         if(pending||attempted)return lookup
-        if(!inspected||!live||!displayed||displayed.version!==version)return held
+        if(!inspected||!live||!displayed||displayed.version!==version||
+          !checkout.preparedFor(displayed.fingerprint))return held
         const {fingerprint}=displayed
         pending=true
         try{
@@ -326,7 +330,6 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
     async compare(...args:Parameters<typeof checkout.compare>){
       if(!inspected||!live||pending||attempted)return quote
       const previous=live
-      displayed=undefined
       try{
         previous()
         const result=await checkout.compare(...args)
@@ -339,7 +342,6 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
       const held={state:'held'} as const
       if(!inspected||!live||!checkout.statement||pending||attempted)return held
       const previous=live
-      displayed=undefined
       let started=false
       try{
         previous()
@@ -363,7 +365,7 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
           check(basis)
           const original=basis
           const version=await reviewFingerprint({stamp:stableStamp([original.approval,result.fingerprint])})
-          displayed={version,fingerprint:result.fingerprint,basis:original}
+          displayed={version,fingerprint:result.fingerprint,basis:original,active:live}
         }
         inspectedVersion()
         live()
