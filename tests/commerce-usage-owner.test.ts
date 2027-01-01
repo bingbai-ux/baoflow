@@ -2,8 +2,9 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import type { CheckoutSession } from '../src/lib/commerce/customer-checkout'
+import { bindBuyerSession } from '../src/lib/commerce/buyer-session'
 import { readUsageStatement, type UsageOriginals, type UsageCommand } from '../src/lib/commerce/usage'
-import { bindBuyerUsage, createBuyerUsageAction, readIssuedUsage, type UsageIssuer } from '../src/lib/commerce/usage-owner'
+import { bindBuyerUsage, bindUsagePublication, createBuyerUsageAction, readIssuedUsage, type UsageIssuer } from '../src/lib/commerce/usage-owner'
 import { sampleUsageContext } from './fixtures/commerce-usage'
 import { comparePurchase } from '../src/lib/commerce/purchase-comparison'
 import { storageShop } from './fixtures/commerce-storage'
@@ -63,8 +64,10 @@ function fixture(){
 
 test('本人の任意申告は最新版だけを更新。応答不明は再照会し、訂正・撤回後の旧版を補充へ渡さない',async()=>{
   const {db,master,issuer,scope,expected,state,read}=fixture()
-  const service=bindBuyerUsage(db,master,issuer)
-  const supply=()=>readIssuedUsage(scope,master,issuer)
+  const publication=bindUsagePublication(issuer)
+  assert.ok(publication)
+  const service=bindBuyerUsage(db,master,publication.declarations)
+  const supply=()=>publication.declaration(scope,master)
   assert.equal(await supply(),null)
   assert.equal(await readIssuedUsage(scope,master,null),null)
   const daily={kind:'share',agreed:true,usage:{period:'day',text:'10'}} as const
@@ -89,8 +92,8 @@ test('本人の任意申告は最新版だけを更新。応答不明は再照�
   const dailySource=await supply()
   assert.ok(dailySource)
   assert.deepEqual(dailySource.statement,latest.current)
-  assert.equal(await readIssuedUsage({...scope,clientId:randomUUID()},master,issuer),null)
-  assert.equal(await readIssuedUsage(scope,{...master,packing:{...master.packing,packingRevision:randomUUID()}},issuer),null)
+  assert.equal(await publication.declaration({...scope,clientId:randomUUID()},master),null)
+  assert.equal(await publication.declaration(scope,{...master,packing:{...master.packing,packingRevision:randomUUID()}}),null)
   const revised=await service.change(latest.expected,monthly)
   assert.ok(revised.state==='read'&&revised.current?.quantity===300&&first.invalidated.aborted)
   const second=await read()
@@ -109,8 +112,10 @@ test('本人の任意申告は最新版だけを更新。応答不明は再照�
 
 test('本人表示は元の値・期間・単位と照合版だけ。会社の指定や同意・商品・梱包の差替えを確定しない',async()=>{
   const {db,master,issuer,scope,permission,state,read}=fixture()
+  const publication=bindUsagePublication(issuer)
+  assert.ok(publication)
   const catalog={offer:async()=>({...master,price:null})}
-  const open=()=>createBuyerUsageAction(async()=>db,master.packing,catalog,issuer)
+  const open=()=>createBuyerUsageAction(async()=>db,master.packing,catalog,publication.declarations)
   const action=open(),held={state:'held'}
   const initial=await action({kind:'read'})
   assert.ok(initial.state==='read')
@@ -160,11 +165,51 @@ test('本人表示は元の値・期間・単位と照合版だけ。会社の�
   const comparison=compare(current.usage)
   assert.equal(comparison?.demand.required,3)
   assert.ok(comparison?.rows.some(r=>r.state==='estimate'&&r.serviceNetJpy.storage===3499))
-  const supplied=await readIssuedUsage(scope,master,issuer)
+  const supplied=await publication.declaration(scope,master)
   assert.deepEqual(supplied?.statement,prior.statement)
   assert.equal(state.saves,1)
   const removed=await action({kind:'withdraw',version:current.version})
   assert.ok(removed.state==='read'&&removed.usage===null&&prior.invalidated.aborted&&supplied?.invalidated.aborted)
   assert.deepEqual(await open()({kind:'read'}),removed)
   assert.equal(await read(),null)
+})
+
+test('同じ申告元だけを購入・補充へ接続。差替え、同意失効後に旧版を再使用しない',async()=>{
+  assert.equal(bindUsagePublication(null),null)
+  const {issuer,scope,db,master,state,expected}=fixture()
+  const published=bindUsagePublication(issuer)
+  assert.ok(published)
+  const forbidden=async()=>assert.fail('申告窓口の接続で購入処理を開始しない')
+  const session=bindBuyerSession({...db,from:()=>assert.fail('対象外')},{
+    begin:forbidden,commit:forbidden,query:forbidden,rollback:forbidden,
+    now:()=>assert.fail('対象外'),discard:()=>assert.fail('対象外'),invalidated:new AbortController().signal,
+  })
+  const deal=randomUUID()
+  assert.equal('statement' in session.checkout(deal,null),false)
+  const checkout=session.checkout(deal,null,{declarations:published.declarations})
+  assert.ok(checkout.statement)
+  assert.deepEqual(await checkout.statement(0,{kind:'read'}),{state:'held'})
+  assert.equal(state.saves,0)
+  const service=bindBuyerUsage(db,master,published.declarations)
+  const share={kind:'share',agreed:true,usage:{text:'0.25',period:'day'}} as const
+  const result=await service.change(expected,share)
+  assert.equal(result.state,'read')
+  const old=await published.declaration(scope,master)
+  assert.ok(old)
+  assert.deepEqual(old.statement,result.current)
+  const original=issuer.transact
+  let replaced=0
+  issuer.transact=async()=>{replaced++}
+  assert.equal(await published.declaration(scope,master),null)
+  assert.ok(old.invalidated.aborted)
+  issuer.transact=original
+  assert.deepEqual(await service.read(),{state:'held'})
+  assert.equal(await published.declaration(scope,master),null)
+  const fresh=bindUsagePublication(issuer)!
+  const current=await fresh.declaration(scope,master)
+  assert.ok(current)
+  state.stop=true
+  assert.equal(await fresh.declaration(scope,master),null)
+  assert.ok(current.invalidated.aborted)
+  assert.deepEqual([state.saves,replaced],[1,0])
 })

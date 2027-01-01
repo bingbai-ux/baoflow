@@ -27,6 +27,41 @@ export interface UsageIssuer {
   transact(key:Key,run:(tx:UsageTransaction)=>Promise<void>,validate:()=>void):Promise<void>
 }
 
+// Bind once on the server. Pass only declarations to the buyer and only
+// declaration to the authenticated stock reader. A replaced issuer needs
+// a fresh binding even if its previous method is subsequently restored.
+export function bindUsagePublication(issuer:UsageIssuer|null){
+  if(typeof window!=='undefined'||!issuer)return null
+  const selected=issuer.transact
+  if(typeof selected!=='function')return null
+  const retired=new AbortController()
+  const current=()=>{
+    if(issuer.transact!==selected)retired.abort()
+    return !retired.signal.aborted
+  }
+  const transact:UsageIssuer['transact']=async(key,run,validate)=>{
+    check(current())
+    await selected.call(issuer,key,async tx=>{
+      check(current())
+      await run(tx)
+      check(current())
+    },()=>{
+      check(current())
+      validate()
+      check(current())
+    })
+    check(current())
+  }
+  // Checkout compares the transaction identity again after its last login.
+  const unavailable=async()=>{throw Error('使用量の発行元を再確認してください')}
+  const declarations:UsageIssuer=Object.freeze({get transact(){return current()?transact:unavailable}})
+  return Object.freeze({declarations,async declaration(owner:ClientScope,master:Master){
+    const result=await readIssuedUsage(owner,master,declarations)
+    if(!result||!current()||result.invalidated.aborted)return null
+    return {statement:result.statement,invalidated:AbortSignal.any([retired.signal,result.invalidated])}
+  }})
+}
+
 function check(ok:unknown):asserts ok {if(!ok)throw Error('本人と使用量の最新版を確認してください')}
 async function buyer(db:CheckoutSession):Promise<ClientScope>{
   const {data,error}=await db.auth.getUser()

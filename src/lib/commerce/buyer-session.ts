@@ -212,8 +212,8 @@ export function bindBuyerSession(db:PortalClient,connection:BuyerConnection){
       }):createCheckoutPublications({...records,now:tx.now,ownerDb,custody:undefined,recovery:undefined})
       return bindOwnerCheckout(db,dealId,host,demand)
     },
-    checkout(dealId:string,sources:Omit<InitialCheckoutSources,'ownerDb'|'now'>|null){
-      return bindOwnerCheckout(db,dealId,sources?createCheckoutPublications({...sources,...tx}):null)
+    checkout(dealId:string,sources:Omit<InitialCheckoutSources,'ownerDb'|'now'>|null,demand?:BuyerDemandSources){
+      return bindOwnerCheckout(db,dealId,sources?createCheckoutPublications({...sources,...tx}):null,demand)
     },
     reorder(sources:Pick<PortalPublications,'current'>|null){
       return createOwnerPortalAction(async()=>db,sources?createPortalOwnerSource({...sources,...tx}):null)
