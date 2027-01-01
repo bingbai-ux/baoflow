@@ -41,13 +41,13 @@ async function readSelected<T>(dealId:string,source:CampaignOutcomeSource|null,i
     const {store,records,outcome,approval,assets}=source
     const scope=structuredClone(source.scope)
     const {ref,companyId,period,statementRevision}=scope
-    const {issuedCosts,attribution,accounting,partner}=outcome
+    const {issuedCosts,attribution,accounting,partner,exclusion}=outcome
     const {drafts}=records
     if(ref.dealId!==dealId||!canonicalId(companyId)||!issuedCosts||!attribution||!drafts)return hold
     const current=()=>source.store===store&&source.records===records&&source.outcome===outcome&&
       source.approval===approval&&source.assets===assets&&same(source.scope,scope)&&
       outcome.issuedCosts===issuedCosts&&outcome.attribution===attribution&&
-      outcome.accounting===accounting&&outcome.partner===partner&&records.drafts===drafts
+      outcome.accounting===accounting&&outcome.partner===partner&&outcome.exclusion===exclusion&&records.drafts===drafts
 
     // No unissued, direct or preassembled accounting fallback. Check the
     // selection before opening the owner's history or partner statements.
@@ -66,6 +66,7 @@ async function readSelected<T>(dealId:string,source:CampaignOutcomeSource|null,i
           }}
         },
         get issuedCosts(){return current()?issuedCosts:null},
+        get exclusion(){return current()?exclusion:null},
         async revision(actor,id,range){
           if(!current()||id!==dealId||!same(range,period))return null
           const version=await posted.revision(actor,id,range)

@@ -17,7 +17,8 @@ import { canonicalId } from './lead'
 import { projectOutcome, readRecordedOrder, type Outcome } from './outcome'
 import type { PartnerReader } from './partner'
 import { confirmIssuedCosts,type ReadIssuedOrderCosts } from './order-cost'
-import { readPartnerPosting,type PartnerPosting,type PartnerRecords } from './partner-outcome'
+import { readPartnerPosting,readReferralExclusion,type ExclusionRecords,type PartnerPosting,type PartnerRecords,
+  type ReferralExclusion } from './partner-outcome'
 import type { SalesQuota } from './sales-quota'
 
 type Period=Readonly<{from:string;through:string}>
@@ -48,7 +49,7 @@ type CostIssue=Readonly<{
 type Statement=Readonly<{
   directorId:string;ownerId:string;ref:OrderRef;period:Period;invoiceRevision:string
   revision:number;operationRevision:number;lines:readonly Posting[];invalidated:AbortSignal
-  partner?:PartnerPosting;creative?:CreativePosting;costIssue?:CostIssue
+  partner?:PartnerPosting;creative?:CreativePosting;costIssue?:CostIssue;exclusion?:ReferralExclusion
 }>
 // Private read-only dependencies. Pin the director's assignment and the
 // current accounting period through the read. Replacements, even reversions,
@@ -60,11 +61,13 @@ type SalesRecords=Pick<PartnerReader,'ownerDb'|'agreement'|'history'>&{
 export type CaseOutcomeReader=(SalesRecords|{bindSales(actor:StaffScope,report:Statement):SalesRecords})&{
   // If selected, only the issued read is permitted. No direct-cost fallback.
   issuedCosts?:ReadIssuedOrderCosts|null
+  exclusion?:ExclusionRecords|null
   // Private source verifies the unique attribution signature over these
   // exact fields. Revoke if the decision, link or any covered revision changes.
   signedConversion?(actor:StaffScope,ref:OrderRef,evidenceId:string):Promise<Readonly<{
     signature:'verified';conversion:Conversion;statementRevision:number;invoiceRevision:string
     operationRevision:number;invalidated:AbortSignal;partner?:PartnerPosting;creative?:CreativePosting;costIssue?:CostIssue
+    exclusion?:ReferralExclusion
   }>|null>
   statement(actor:StaffScope,dealId:string,period:Period):Promise<Statement|null>
   revision(actor:StaffScope,dealId:string,period:Period):Promise<number|null>
@@ -217,7 +220,8 @@ function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conv
       check(report&&report.directorId===staff.actor&&report.revision===revision&&same(report.period,period)&&
         report.ref.dealId===dealId&&canonicalId(report.ownerId)&&report.ownerId!==staff.actor)
       const {invalidated,costIssue}=report,stamp=stableRecord(report)
-      const issued=reader.issuedCosts
+      const issued=reader.issuedCosts,exclusion=reader.exclusion
+      if(report.exclusion!==undefined)check(report.exclusion&&exclusion&&costIssue&&report.partner===undefined)
       if(issued!==undefined||costIssue!==undefined){
         check(issued&&conversion&&costIssue&&report.creative&&canonicalId(costIssue.companyId)&&
           'saleRevision' in report&&amount(costIssue.saleRevision)&&costIssue.saleRevision>0&&
@@ -236,7 +240,7 @@ function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conv
           check(proof.invalidated===live&&proof.signature==='verified'&&same(proof.conversion,conversion)&&
             proof.statementRevision===revision&&proof.invoiceRevision===report.invoiceRevision&&
             proof.operationRevision===report.operationRevision&&same(proof.partner,report.partner)&&
-            same(proof.creative,report.creative)&&same(proof.costIssue,costIssue))
+            same(proof.creative,report.creative)&&same(proof.costIssue,costIssue)&&same(proof.exclusion,report.exclusion))
         }
         verify()
       }
@@ -278,7 +282,7 @@ function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conv
       const referral=costIssue&&(sale.first&&isPartner(route.acquired)||sale.referralReview?.kind==='allocated'||
         sale.link.term_revision!==null||sale.link.referral_check!==null)
       if(conversion&&(referral||sale.allocations.length||selected.contracts?.length||report.partner)){
-        check(sales.partner&&report.partner&&acquisition&&route.acquired!=='unknown'&&
+        check(!report.exclusion&&sales.partner&&report.partner&&acquisition&&route.acquired!=='unknown'&&
           route.orders[index].channel!=='unknown'&&'saleRevision' in report&&
           report.saleRevision===report.partner.saleRevision)
         partner=await readPartnerPosting(sales.partner,db,owner,history.cases,selected,order,
@@ -286,8 +290,23 @@ function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conv
       }
       // Empty #9 markers also follow a cancelled candidate. A standalone
       // historical review cannot certify an exclusion on an issued sale.
-      // The current assignment reader only covers allocated contracts.
-      if(costIssue&&!partner)check(sale.referralReview===undefined)
+      // Keep a missing review unresolved. Only a separate current appointment
+      // and the same signed decision can support an explicit exclusion.
+      let verifyExclusion:(()=>void)|undefined
+      if(costIssue&&!partner&&(sale.referralReview!==undefined||report.exclusion)){
+        check(exclusion&&report.exclusion&&sale.state==='recognized'&&acquisition&&
+          route.acquired!=='unknown'&&route.orders[index].channel!=='unknown'&&
+          ![costIssue.evidenceId,costIssue.mediaEvidenceId,...(report.creative?.drafts.map(d=>d.evidenceId)??[])]
+            .includes(report.exclusion.evidenceId))
+        verify?.()
+        requireActive(invalidated,withdrawn)
+        verifyExclusion=await readReferralExclusion(exclusion,db,director,owner,history.cases,selected,{
+          directorId:director.actorId,ownerId:owner.actorId,ref:report.ref,target,period,
+          companyId:costIssue.companyId,invoiceRevision:report.invoiceRevision,statementRevision:revision,
+          saleRevision:costIssue.saleRevision,operationRevision:report.operationRevision,
+          costEvidenceId:costIssue.evidenceId,costRevision:costIssue.revision,
+        },report.exclusion)
+      }
       let verifyIssue:(()=>void)|undefined
       if(costIssue){
         check(issued&&sale.state==='recognized'&&costIssue.wonOn===sale.wonOn&&
@@ -304,7 +323,8 @@ function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conv
         header(await page(current.db,dealId,null))===work.version&&
         await reader.revision(director,dealId,period)===revision)
       const confirm=()=>{
-        check(reader.issuedCosts===issued)
+        check(reader.issuedCosts===issued&&reader.exclusion===exclusion)
+        verifyExclusion?.()
         verifyIssue?.()
         verifyOwner?.()
         verify?.()

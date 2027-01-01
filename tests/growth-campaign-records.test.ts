@@ -155,6 +155,152 @@ test('K05 | 当時の任命原本が費用照会中に失効したら掲載照�
 })
 
 
+async function issuedCampaign(costJpy:number,basis?:'additional'|'inGross'){
+  const s=await scenario(true,basis)
+  Object.assign(s.price.read().facts,{costJpy})
+  const {store,approvalReader,assets,identify,issue}=s.placement()
+  issue()
+  const {accounting}=s.records
+  assert.ok('ownerDb' in accounting)
+  const {ref,wonOn}=s.conversion
+  const companyId=id(971),invoiceRevision=s.bill.revision
+  const period={from:wonOn,through:wonOn},[line]=s.bill.lines
+  const original={...ref}
+  Object.assign(s.bill,{issuer:companyId})
+  const costIssue={companyId,evidenceId:id(974),revision:1,saleRevision:5,
+    mediaEvidenceId:s.signed.conversion.media.evidenceId,costRevision:1,wonOn,
+    expenses:s.accountingExpenses.map(({id,basis,jpy})=>{
+      assert.ok(jpy!==null)
+      return {id,basis,jpy}
+    })}
+  Object.assign(s.signed,{costIssue:structuredClone(costIssue)})
+  const scope={companyId,ref:original,period,invoiceRevision,statementRevision:1}
+  let costs=0
+  const outcome:CampaignOutcomeSource['outcome']={
+    writer:identify(sales),ownerDb:accounting.ownerDb,partner:s.referral?.records,
+    async history(actor,owner,key){
+      assert.deepEqual([actor,owner,key],[director,sales,s.signed.conversion.target])
+      const history=await accounting.history(owner,key)
+      return history&&{...history,cases:history.cases.map(row=>({...row,edition:{invoiceRevision,saleRevision:5}}))}
+    },
+    accounting:{revision:accounting.revision,async statement(...args){
+      const row=await accounting.statement(...args)
+      return row&&{...row,costIssue,saleRevision:5,lines:row.lines.map(line=>({...line,costJpy}))}
+    }},
+    attribution:accounting.signedConversion,
+    async issuedCosts(actor,target){
+      assert.deepEqual([actor,target],[director,scope])
+      costs++
+      return {directorId:director.actorId,ownerId:sales.actorId,companyId,ref:original,period,invoiceRevision,
+        statementRevision:1,saleRevision:5,evidenceId:id(974),revision:1,currency:'JPY',tax:'excluded',
+        invalidated:new AbortController().signal,lines:[{orderId:id(975),quoteId:line.quote_id,
+          priceRevision:line.price_revision,costJpy,state:'confirmed'}]}
+    },
+  }
+  const source={store,approval:approvalReader,assets,records:s.records,outcome,scope}
+  const read=(actor?:Parameters<typeof identify>[0],selected=scope)=>readCampaignOutcome(ref.dealId,
+    {...source,scope:selected},identify(actor))
+  const display=(actor?:Parameters<typeof identify>[0])=>readCampaignDisplay(ref.dealId,source,identify(actor))
+  const hidden=async(actor?:Parameters<typeof identify>[0])=>{
+    const view=await display(actor)
+    assert.equal(view.state,'hold')
+    assert.doesNotMatch(JSON.stringify(view),/Jpy|companyId|attribution|period|measurement|caseMinutes|impressions|clicks|visits|discussions/)
+  }
+  return {s,outcome,scope,read,display,hidden,companyId,period,ref,wonOn,costs:()=>costs}
+}
+
+test('G03/G07 | 原価発行済みの成約で、当該期間の署名・対象外審査・現任の独立担当が揃う時だけ紹介料なし',async()=>{
+  const {s,outcome,scope,display,hidden,ref,wonOn,costs}=await issuedCampaign(1800)
+  await hidden() // historical review only
+  const {target}=s.signed.conversion
+  const review=s.price.read().facts.referralReview
+  assert.ok(review?.kind==='none')
+  const posting={kind:'none' as const,evidenceId:review.evidenceId,reviewRevision:2,
+    reviewerId:id(980),appointmentId:id(981),appointmentRevision:1}
+  const issued={...scope,directorId:director.actorId,ownerId:sales.actorId,target,
+    operationRevision:2,saleRevision:5,costEvidenceId:id(974),costRevision:1}
+  const revoked=new AbortController(),withdrawn=new AbortController()
+  const approval={...structuredClone({scope:issued,posting,review}),invalidated:withdrawn.signal}
+  const duty={...structuredClone({scope:issued,posting}),active:true,invalidated:revoked.signal}
+  const signature=structuredClone(posting)
+  const {statement}=outcome.accounting
+  outcome.accounting.statement=async(...args)=>{
+    const row=await statement(...args)
+    return row&&{...row,exclusion:posting}
+  }
+  await hidden() // not covered by the conversion
+  Object.assign(s.signed,{exclusion:signature})
+  await hidden() // no independent records
+  const {ownerDb}=outcome
+  let active=true,cancelled=false,missing=true
+  outcome.ownerDb=async owner=>{
+    const db=await ownerDb(owner)
+    return db&&{async query<T>(sql:string,args:(string|number)[]){
+      if(!sql.includes('sales_referral_terms'))return db.query<T>(sql,args)
+      assert.deepEqual(args.slice(0,2),[ref.dealId,sales.actorId])
+      return {rows:[{marker:'synthetic',permission:'allowed',source:cancelled?'referral':'web',
+        version:target.lead.version,evidenceVersion:target.evidenceVersion,latest:cancelled?1:0,
+        retired:false,selected:null,check:null,coverage:null,missing:false,agreed:true,
+        lastAction:cancelled?'cancel_candidate':null,lastRevision:cancelled?1:null,
+        attribution:{...ref,...target.lead,wonOn,term:null,latestHash:null},
+        ...(args.length===3?{reviewerActive:active&&args[2]===id(980)}:{})} as T]}
+    }}
+  }
+  outcome.exclusion={
+    async review(actor,order){assert.deepEqual([actor,order],[director,ref]);return missing?null:approval},
+    async appointment(actor,order){assert.deepEqual([actor,order],[director,ref]);return duty},
+  }
+  await hidden()
+  missing=false
+  await hidden(sales)
+  await hidden({role:'admin',actorId:id(988)})
+  assert.equal(costs(),0)
+  const current=await display()
+  assert.equal(current.state,'matched')
+  assert.deepEqual(current.costs.referral,{additionalJpy:0,inGrossJpy:0})
+  assert.deepEqual([current.actual.acquisitionJpy,current.actual.contributionJpy],[112,621])
+  assert.doesNotMatch(JSON.stringify(current),/appointmentId|evidenceId|reviewerId|agreementId/)
+  cancelled=true
+  await hidden()
+  cancelled=false
+  active=false
+  await hidden()
+  active=true
+  for(const change of [{ownerId:id(989)},{companyId:id(990)},{ref:{...ref,seq:ref.seq+1}},
+    {period:{...scope.period,through:'2027-01-06'}},{saleRevision:6},{invoiceRevision:id(991)},
+    {statementRevision:2},{costRevision:2}]){
+    Object.assign(approval.scope,change)
+    await hidden()
+    approval.scope=structuredClone(issued)
+  }
+  signature.reviewRevision++
+  await hidden()
+  signature.reviewRevision--
+  duty.posting.appointmentRevision++
+  await hidden()
+  duty.posting.appointmentRevision--
+  duty.active=false
+  await hidden()
+  duty.active=true
+  assert.equal(costs(),1)
+  // An exclusion must never override the signed partition of a fee.
+  const allocated=await issuedCampaign(1800,'additional')
+  const accounting=allocated.outcome.accounting,prior=accounting.statement
+  accounting.statement=async(...args)=>{
+    const row=await prior(...args)
+    return row&&{...row,exclusion:posting}
+  }
+  Object.assign(allocated.s.signed,{exclusion:signature})
+  allocated.outcome.exclusion=outcome.exclusion
+  await allocated.hidden()
+  assert.equal(allocated.costs(),0)
+  const read=outcome.issuedCosts!
+  outcome.issuedCosts=async(...args)=>{revoked.abort();return read(...args)}
+  await hidden()
+  assert.equal(costs(),2)
+  s.unchanged()
+})
+
 test('G03/G05/G07/K05/K08 | 同じ成約の発行原価・初稿と改稿・媒体費・独立確認済の紹介料を一度だけ控除',async()=>{
   // A separate issue for each synthetic case. Keep positive gross below
   // acquisition cost, zero gross and negative gross as signed yen amounts.
@@ -162,58 +308,9 @@ test('G03/G05/G07/K05/K08 | 同じ成約の発行原価・初稿と改稿・媒�
     ['additional',1800,733,561],['inGross',1800,733,621],
     ['additional',2433,100,-72],['additional',2533,0,-172],['additional',2583,-50,-222],
   ] as const){
-    const s=await scenario(true,basis)
-    Object.assign(s.price.read().facts,{costJpy})
+    const {s,outcome,scope,read,display,hidden,companyId,period,ref,wonOn,costs}=await issuedCampaign(costJpy,basis)
     assert.ok(s.referral)
     const referral=s.referral
-    const {store,approvalReader,assets,identify,issue}=s.placement()
-    issue()
-    const {accounting}=s.records
-    assert.ok('ownerDb' in accounting)
-    const {ref,wonOn}=s.conversion
-    const companyId=id(971),invoiceRevision=s.bill.revision
-    const period={from:wonOn,through:wonOn},[line]=s.bill.lines
-    const original={...ref}
-    Object.assign(s.bill,{issuer:companyId})
-    const costIssue={companyId,evidenceId:id(974),revision:1,saleRevision:5,
-      mediaEvidenceId:s.signed.conversion.media.evidenceId,costRevision:1,wonOn,
-      expenses:s.accountingExpenses.map(({id,basis,jpy})=>{
-        assert.ok(jpy!==null)
-        return {id,basis,jpy}
-      })}
-    Object.assign(s.signed,{costIssue:structuredClone(costIssue)})
-    const scope={companyId,ref:original,period,invoiceRevision,statementRevision:1}
-    let costs=0
-    const outcome:CampaignOutcomeSource['outcome']={
-      writer:identify(sales),ownerDb:accounting.ownerDb,partner:referral.records,
-      async history(actor,owner,key){
-        assert.deepEqual([actor,owner,key],[director,sales,s.signed.conversion.target])
-        const history=await accounting.history(owner,key)
-        return history&&{...history,cases:history.cases.map(row=>({...row,edition:{invoiceRevision,saleRevision:5}}))}
-      },
-      accounting:{revision:accounting.revision,async statement(...args){
-        const row=await accounting.statement(...args)
-        return row&&{...row,costIssue,saleRevision:5,lines:row.lines.map(line=>({...line,costJpy}))}
-      }},
-      attribution:accounting.signedConversion,
-      async issuedCosts(actor,target){
-        assert.deepEqual([actor,target],[director,scope])
-        costs++
-        return {directorId:director.actorId,ownerId:sales.actorId,companyId,ref:original,period,invoiceRevision,
-          statementRevision:1,saleRevision:5,evidenceId:id(974),revision:1,currency:'JPY',tax:'excluded',
-          invalidated:new AbortController().signal,lines:[{orderId:id(975),quoteId:line.quote_id,
-            priceRevision:line.price_revision,costJpy,state:'confirmed'}]}
-      },
-    }
-    const source={store,approval:approvalReader,assets,records:s.records,outcome,scope}
-    const read=(actor?:Parameters<typeof identify>[0],selected=scope)=>readCampaignOutcome(ref.dealId,
-      {...source,scope:selected},identify(actor))
-    const display=(actor?:Parameters<typeof identify>[0])=>readCampaignDisplay(ref.dealId,source,identify(actor))
-    const hidden=async(actor?:Parameters<typeof identify>[0])=>{
-      const view=await display(actor)
-      assert.equal(view.state,'hold')
-      assert.doesNotMatch(JSON.stringify(view),/Jpy|companyId|attribution|period|measurement|caseMinutes|impressions|clicks|visits|discussions/)
-    }
     const shown=async(clicks=2)=>{
       const fee=basis==='additional'?60:0
       assert.deepEqual(await display(),{state:'matched',companyId,period,attribution:{basis:'signed',medium:'web',wonOn},
@@ -248,7 +345,7 @@ test('G03/G05/G07/K05/K08 | 同じ成約の発行原価・初稿と改稿・媒�
     await denied()
     await hidden()
     outcome.issuedCosts=published
-    assert.deepEqual([costs,referral.reads.review,referral.reads.payment],[0,0,0])
+    assert.deepEqual([costs(),referral.reads.review,referral.reads.payment],[0,0,0])
     const projected=async()=>{
       const result=await read()
       assert.equal(result.state,'matched')
@@ -259,7 +356,7 @@ test('G03/G05/G07/K05/K08 | 同じ成約の発行原価・初稿と改稿・媒�
       assert.doesNotMatch(JSON.stringify(result),/receiptId|contractId|evidenceId|orderId|partnerId|scheduleId/)
     }
     await projected()
-    assert.deepEqual([costs,referral.reads.review,referral.reads.payment],[1,2,2])
+    assert.deepEqual([costs(),referral.reads.review,referral.reads.payment],[1,2,2])
     await shown()
     if(basis==='additional'){
       // A recorded zero is independent of observed visits. A missing

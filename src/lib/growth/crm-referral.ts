@@ -241,6 +241,21 @@ function sameTerm(dealId:string,r:Row,review:Pick<Outcome,'ref'|'lead'|'wonOn'|'
     review.wonOn===a.wonOn&&(r.coverage!=='first'||review.first)&&stableRecord(term)===stableRecord(a.term)
 }
 
+// A blank candidate is only a consistency check. It cannot establish an
+// exclusion. Reuse the owner-bound read and the separate reviewer directory
+// check, including the latest cancellation even when both columns are null.
+export async function checkCrmReferralExclusion(db:Reader,actor:StaffScope,facts:Outcome,
+  evidenceVersion:number,reviewerId:string){
+  if(!canonicalId(reviewerId)||reviewerId===actor.actorId)return false
+  const {ref,lead,wonOn}=facts
+  const {current:r,reviewerActive}=await readSource(db,actor,ref.dealId,undefined,undefined,reviewerId)
+  const a=r.attribution
+  return reviewerActive&&r.lastAction===null&&r.selected===null&&r.check===null&&r.agreed&&!r.missing&&
+    r.evidenceVersion===evidenceVersion&&r.version===lead.version&&a?.leadId===lead.leadId&&
+    a.contactId===lead.contactId&&a.clientId===ref.clientId&&a.agreementId===ref.agreementId&&
+    a.seq===ref.seq&&a.wonOn===wonOn&&a.term===null
+}
+
 // Only the selected CRM contract is anchored here. A re-registration of
 // identical terms has a different candidate event and must be reviewed anew.
 export async function checkCrmPartnerTerm(db:Reader,actor:StaffScope,facts:Outcome,term:Term,

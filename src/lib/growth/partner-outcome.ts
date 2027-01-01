@@ -4,8 +4,12 @@ import type { ApprovedOrder,OrderRef } from '../contracts/operations'
 import type { LeadRef,StaffScope } from '../contracts/work'
 import { stableRecord } from './archive'
 import { bindIssuedPartnerRecords } from './case-partner'
+import { checkCrmReferralExclusion } from './crm-referral'
 import type { Conditions } from './director'
+import { requireActive } from './job-store'
 import { canonicalId } from './lead'
+import type { ReadIssuedOrderCosts } from './order-cost'
+import { ReferralAuthority, type ReferralReview } from './outcome'
 import { compareRewards,consistentContracts,type PartnerEvidence,type PartnerReader } from './partner'
 import type { SalesPartnerSource } from './partner-orders'
 
@@ -26,6 +30,60 @@ const same=(a:unknown,b:unknown)=>stableRecord(a)===stableRecord(b)
 const amount=(n:unknown):n is number=>typeof n==='number'&&Number.isSafeInteger(n)&&n>=0
 function check(ok:unknown):asserts ok{
   if(!ok)throw Error('紹介・営業支援の審査版と計上内訳を確認してください')
+}
+
+// The signed statement names the decision and the appointment it relied on.
+// Neither the directory role nor an empty set of contracts supplies either.
+export type ReferralExclusion=Readonly<{
+  kind:'none';evidenceId:string;reviewRevision:number;reviewerId:string;appointmentId:string;appointmentRevision:number
+}>
+type Scope=Parameters<ReadIssuedOrderCosts>[1]&Readonly<{
+  directorId:string;ownerId:string;target:Case['target'];saleRevision:number;operationRevision:number
+  costEvidenceId:string;costRevision:number
+}>
+type Original=Readonly<{scope:Scope;posting:ReferralExclusion;invalidated:AbortSignal}>
+// Independent, current server reads. Invalidate both on withdrawal or
+// correction, including an intervening change followed by a restoration.
+export type ExclusionRecords=Readonly<{
+  review(actor:StaffScope,ref:OrderRef):Promise<Original&{review:Extract<ReferralReview,{kind:'none'}>}|null>
+  appointment(actor:StaffScope,ref:OrderRef):Promise<Original&{active:boolean}|null>
+}>
+
+export async function readReferralExclusion(records:ExclusionRecords,db:Db,director:StaffScope,owner:StaffScope,
+  cases:readonly Case[],selected:Case,scope:Scope,posting:ReferralExclusion){
+  const {outcome:sale,target}=selected
+  const {evidenceId,reviewRevision,reviewerId,appointmentId,appointmentRevision}=posting
+  const {review,appointment}=records
+  check(sale&&director.role==='admin'&&owner.role==='sales'&&reviewerId!==owner.actorId&&
+    [evidenceId,reviewerId,appointmentId].every(canonicalId)&&evidenceId!==appointmentId&&
+    [reviewRevision,appointmentRevision].every(n=>amount(n)&&n>0)&&
+    same(posting,{kind:'none',evidenceId,reviewRevision,reviewerId,appointmentId,appointmentRevision})&&
+    !sale.allocations.length&&!selected.contracts?.length&&sale.link.term_revision===null&&sale.link.referral_check===null&&
+    cases.every(row=>row===selected||row.outcome?.referralReview?.evidenceId!==evidenceId&&
+      !row.outcome?.allocations.some(a=>[a.confirmationId,a.scheduleId,a.receiptId].includes(evidenceId))))
+  const authority=sale.referralAuthority
+  const decision={kind:'none',evidenceId,lead:target.lead,ref:sale.ref} as const
+  check(authority instanceof ReferralAuthority&&same(sale.referralReview,decision)&&authority.confirms(decision))
+  const expected=stableRecord({scope,posting})
+  const approved=await review.call(records,director,structuredClone(sale.ref))
+  check(approved&&same(approved.review,decision)&&same({scope:approved.scope,posting:approved.posting},{scope,posting}))
+  const approval=approved.invalidated
+  requireActive(approval)
+  const assigned=await appointment.call(records,director,structuredClone(sale.ref))
+  check(assigned)
+  const duty=assigned.invalidated
+  const confirm=()=>{
+    check(records.review===review&&records.appointment===appointment&&
+      sale.referralAuthority===authority&&authority.confirms(decision)&&same(sale.referralReview,decision)&&
+      same(approved.review,decision)&&assigned.active===true&&
+      approved.invalidated===approval&&assigned.invalidated===duty&&
+      [approved,assigned].every(({scope,posting})=>stableRecord({scope,posting})===expected))
+    requireActive(approval,duty)
+  }
+  confirm()
+  check(await checkCrmReferralExclusion(db,owner,sale,target.evidenceVersion,reviewerId))
+  confirm()
+  return confirm
 }
 
 export async function readPartnerPosting(records:PartnerRecords,db:Db,owner:StaffScope,
