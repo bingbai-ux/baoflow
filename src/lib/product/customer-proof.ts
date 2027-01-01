@@ -1,6 +1,7 @@
 import { isDeepStrictEqual as same } from 'node:util'
 import { createHash } from 'node:crypto'
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { customerShipments } from '../portal/customer-shipping'
 import { customerWorkspace } from '../portal/customer-workspace'
 import { artworkFormat, artworkId, MAX_ARTWORK_BYTES, proofState, type Proof } from '../process/artwork'
 import { shippingOrders, validPlanLink } from '../shipping/queue'
@@ -37,7 +38,9 @@ async function viewer(db:SupabaseClient,orderId:string,dealId?:string,plan?:stri
 
 // Both projections run as the customer. No staff order, factory price, file
 // access, approval or privileged registration call is necessary here.
-async function read(db:SupabaseClient,dealId:string,orderId:string,plan?:string,pinned?:CustomerProofKey){
+async function read(db:SupabaseClient,owner:NonNullable<Awaited<ReturnType<typeof viewer>>>,
+  orderId:string,plan?:string,pinned?:CustomerProofKey){
+  const {dealId,tasks}=owner
   const [queue,proofs]=await Promise.all([
     db.rpc('phase1_shipping_queue',{p_actor:'client',p_order_id:orderId}),
     db.rpc('phase1_proofs',{p_deal_id:dealId,p_order_id:orderId})
@@ -52,7 +55,9 @@ async function read(db:SupabaseClient,dealId:string,orderId:string,plan?:string,
       !id(proof.variantId) || (pinned && proof.variantId!==pinned.variantId))return 'blocked'
   if(!id(proof.revision)||!text(proof.label)||!Array.isArray(proof.history)||typeof proof.started!=='boolean')return 'missing'
   if(pinned && proof.revision!==pinned.specRevision)return 'stale'
-  if(proof.label!==order.item_name)return 'changed'
+  // The workspace and the selected order both project phase1_shipping_queue.
+  // Rebuild only this order's tasks before inspecting a selected file.
+  if(proof.label!==order.item_name || !same(tasks,customerShipments([dealId],[order]).get(dealId)))return 'changed'
   if(!proof.started){
     const scope=await db.rpc('phase1_upload_scope',{p_deal_id:dealId,p_order_id:orderId,
       p_variant_id:proof.variantId,p_revision:proof.revision})
@@ -83,14 +88,14 @@ async function inspect(db:SupabaseClient,requested:Target,between?:(seen:Observa
         (pinned.proofId!==null&&!id(pinned.proofId)))))return guidance('blocked')
     const owner=await viewer(db,orderId,pinned?.dealId,plan)
     if(!owner)return guidance('blocked')
-    const first=await read(db,owner.dealId,orderId,plan,pinned)
+    const first=await read(db,owner,orderId,plan,pinned)
     if(typeof first==='string')return guidance(first)
     // Reuse the first scoped observation. A later read must match the exact
     // variant, specification and latest proof, never silently follow a newer one.
     const key=pinned??{dealId:owner.dealId,orderId,variantId:first.proof.variantId,
       specRevision:first.proof.revision,proofId:first.proof.history[0]?.id??null}
     if(between)await between({owner,record:first})
-    const current=await read(db,owner.dealId,orderId,plan,key)
+    const current=await read(db,owner,orderId,plan,key)
     const after=await viewer(db,orderId,owner.dealId,plan)
     if(!after || owner.actorId!==after.actorId || owner.companyId!==after.companyId)return guidance('blocked')
     if(typeof current==='string')return guidance(current==='blocked'?'blocked':current==='scopeLost'?'scopeLost':'changed')

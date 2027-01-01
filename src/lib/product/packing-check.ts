@@ -66,7 +66,7 @@ async function read(db:SupabaseClient,dealId:string,complete:boolean){
     group(db.from('deal_quotes').select('id,deal_id,status,source_type,variant_id,factory_id,quantity,quantity_unit,spec_revision,price_revision,moq,invitation:factory_response->>invitation_id,line:factory_response->line',exact)
       .eq('deal_id',dealId).eq('status','approved'),complete),
     group(db.from('factory_purchase_orders').select(`
-      id,deal_id,status,source_quote_id,factory_id,quantity,variant_id:snapshot->>variant_id,
+      id,deal_id,status,source_quote_id,factory_id,quantity,variant_id:snapshot->>variant_id,item_name:snapshot->>item_name,
       spec_revision:snapshot->>spec_revision,agreement_revision:snapshot->>agreement_revision,
       specification:snapshot->specification,units:snapshot->quantity,quantity_unit:snapshot->>quantity_unit,
       supply_terms:snapshot->supply_terms,pcs_per_carton:snapshot->pcs_per_carton,
@@ -210,13 +210,17 @@ async function proofs(db:SupabaseClient,key:PackingKey){
   return structuredClone(data) as Proof[]
 }
 
-function withProof(packing:Exclude<ReturnType<typeof compare>,typeof held>,rows:Proof[],key:PackingKey,variantId:string){
+function withProof(packing:Exclude<ReturnType<typeof compare>,typeof held>,rows:Proof[],key:PackingKey,order:Selection['order']){
   if(rows.length!==1)return block(rows.length?'duplicate':'missing')
   const [row]=rows
   if(!row || row.role!=='staff' || row.orderId!==key.orderId || row.dealId!==key.dealId ||
-    row.variantId!==variantId)return block()
+    row.variantId!==order.variant_id)return block()
   if(!id(row.revision) || typeof row.started!=='boolean' || !Array.isArray(row.history) ||
-    typeof row.label!=='string' || !row.label.trim())return block('missing')
+    typeof row.label!=='string' || !row.label.trim() ||
+    typeof order.item_name!=='string' || !order.item_name.trim())return block('missing')
+  // #9 derives the proof label from this exact PO, never from a nearby
+  // item with matching quantities. Compare only after resolving by ID.
+  if(row.label!==order.item_name)return block('changed')
   if(row.revision!==key.specRevision)return block('stale')
   const issue=checkHistory(row.history)
   if(issue)return block(issue)
@@ -262,7 +266,7 @@ async function inspect(db:SupabaseClient,key:PackingKey|ProductionSelection,incl
       const current=single(selectedLine.product.variants)?.spec_revision
       return block(id(current) && id(pinned.specRevision) && current!==pinned.specRevision?'stale':'held')
     }
-    return after?withProof(packing,after,pinned,selectedLine.order.variant_id):{packing,proof:block().proof}
+    return after?withProof(packing,after,pinned,selectedLine.order):{packing,proof:block().proof}
   }catch{return block()}
 }
 

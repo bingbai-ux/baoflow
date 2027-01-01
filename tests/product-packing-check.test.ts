@@ -24,7 +24,7 @@ function sample(packing='20個箱入り'){
     carton_w_cm:31.5,carton_d_cm:26,carton_h_cm:22.9,gross_weight_kg:1.38,supply_terms}
   const signed={...quantity,price_revision,quote_id}
   const shared={quote_id,variant_id,quantity:'100',quantity_unit:'個'}
-  const po={...structuredClone(spec),quantity:100,variant_id,agreement_revision:revision,pcs_per_carton:20,
+  const po={...structuredClone(spec),item_name:'社内見本名',quantity:100,variant_id,agreement_revision:revision,pcs_per_carton:20,
     carton_width_cm:31.5,carton_depth_cm:26,carton_height_cm:22.9,gross_weight_kg:1.38,supply_terms:{...supply_terms}}
   const records={
     profiles:{id:actor,role:'sales'},
@@ -364,8 +364,8 @@ test('staff recheck the current return, order and assignment even when the summa
   }
 })
 
-function twoCups(){
-  const first=sample(),other=sample('100個箱入り')
+function twoCups(secondPacking='100個箱入り'){
+  const first=sample(),other=sample(secondPacking)
   const product=id(51),variant=id(52),revision=id(53),quote=id(54),order=id(55)
   const {deal_products:p,deal_quotes:q,factory_purchase_orders:o}=other.records
   p.id=product
@@ -393,6 +393,31 @@ test('the production page follows the chosen order across two confirmed cup vari
   assert.deepEqual(await inspect(second),{packing:{...match,state:'mismatch',requested:100},proof})
   const unknown={...page,order:id(56)}
   assert.deepEqual(await inspect(unknown),blocked('multipleOrders'))
+})
+
+test('同じ100個20入でも営業は発注ごとに校正と品名を照合し、他商品の差戻しを混ぜない',async()=>{
+  const {first,other,second}=twoCups('20個箱入り')
+  first.po.item_name=first.proofs[0].label='紙カップ (350ml)'
+  other.po.item_name=other.proofs[0].label='紙カップ (400ml)'
+  for(const row of [other.item,other.po,other.v])row.specification.fields.capacity=400
+  for(const row of [first,other]){
+    Object.assign(row.signed,{unit_jpy:25,net_jpy:2500})
+    Object.assign(row.shared,{unit_jpy:'25',net:'2500'})
+  }
+  const latest=file()
+  latest.decisions.push(reply('factory','return'))
+  other.proofs[0].history.push(latest)
+  const {inspect,read}=source(first,undefined,other)
+  assert.deepEqual(await inspect({id:deal_id,order:''}),blocked())
+  assert.deepEqual(await read(second),held)
+  assert.deepEqual(await inspect(page),{packing:match,proof:{state:'initial',...readOnly}})
+  assert.deepEqual(await inspect(second),{packing:match,proof:{
+    state:'returned',returnedBy:'factory',reasonAt:'入稿・校正',...readOnly}})
+  other.proofs[0].label=first.po.item_name
+  assert.deepEqual(await inspect(second),blocked('changed'))
+  other.proofs[0].label=other.po.item_name
+  other.po.item_name=''
+  assert.deepEqual(await inspect(second),blocked('missing'))
 })
 
 test('two orders never substitute a neighbouring variant, price, signed line, missing record or updated selection',async()=>{

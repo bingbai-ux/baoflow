@@ -27,7 +27,9 @@ function sample(){
 type Sample=ReturnType<typeof sample>
 // The #9 workspace, shipment parser and proof status logic run normally. Only
 // the signed-in connection is simulated. There is no staff or storage client.
-function source(data:Sample,change?:(name:string,read:number)=>void,orders=[data.order]){
+function source(data:Sample,change?:(name:string,read:number)=>void,orders=[data.order],
+  workspace=[data.order],selected=key){
+  const {orderId,variantId,specRevision}=selected
   const calls:string[]=[]
   function hit(name:string){
     calls.push(name)
@@ -43,7 +45,7 @@ function source(data:Sample,change?:(name:string,read:number)=>void,orders=[data
           assert.deepEqual(input,{p_dates:true})
           const account={id:'account',ordinal:0,section:'account',company_id:data.companyId,payload:{
             role:data.client?'client':'factory',id:data.profileId,profileId:data.profileId,company:'試験会社',
-            orders:data.visible?[data.order]:[],dateMode:'unavailable',dates:null}}
+            orders:data.visible?workspace:[],dateMode:'unavailable',dates:null}}
           const page=data.visible?[account,{id:'deal:'+dealId,ordinal:1,section:'deal',company_id:data.companyId,
             payload:{id:dealId,document:null,simple_status:'paid'}}]:[account]
           return {order(){return this},range(){return {data:structuredClone(page),error:null,count:page.length}}}
@@ -215,6 +217,40 @@ test('案件番号との取り違え、版の混入、本人外、複数発注�
     assert.deepEqual(guidance,{...answer(state),rights:'unknown'})
     assert.deepEqual(await check(db,{id:orderId},choose()),selection('held'))
   }
+})
+
+test('同じ100個の2商品を顧客の一覧と発注で突合し、他の商品の案内では原稿を開かない',async()=>{
+  const a=returned(),b=returned(),second={...key,orderId:id(91),variantId:id(92),specRevision:id(93),proofId:id(94)}
+  a.order.item_name=a.proof.label='紙カップ (350ml)'
+  a.order.proof='upload'
+  a.proof.history=[]
+  b.order.item_name=b.proof.label='紙カップ (400ml)'
+  b.order.id=b.proof.orderId=second.orderId
+  b.proof.variantId=second.variantId
+  b.proof.revision=second.specRevision
+  b.latest.id=second.proofId
+  const workspace=[structuredClone(b.order),a.order]
+  const first=source(a,undefined,[a.order],workspace)
+  const last=source(b,undefined,[b.order],workspace,second)
+  const target={id:second.orderId}
+  const notAnOrder=await openCustomerProofSelection(first.db,{id:dealId})
+  assert.deepEqual(notAnOrder.guidance,{...answer('blocked'),rights:'unknown'})
+  assert.equal(first.calls.includes('phase1_proofs'),false)
+  const initial=await openCustomerProofSelection(first.db,{id:orderId})
+  const returnedCup=await openCustomerProofSelection(last.db,target)
+  assert.deepEqual(initial.guidance,{...answer('initial','client'),rights:'unknown'})
+  assert.deepEqual(returnedCup.guidance,{...answer('returned','client'),rights:'unknown'})
+  assert.deepEqual(await returnedCup.check(last.db,target,choose()),selection('replacement'))
+  workspace[0].item_name=a.order.item_name
+  const stale=await openCustomerProofSelection(last.db,target)
+  assert.deepEqual(stale.guidance,{...answer('changed'),rights:'unknown'})
+  let reads=0
+  const draft=choose()
+  draft.file.arrayBuffer=async()=>{reads++;return new ArrayBuffer(0)}
+  assert.deepEqual(await stale.preflight(last.db,target,draft),preflightResult('held'))
+  assert.deepEqual(await returnedCup.preflight(last.db,target,draft),preflightResult('held'))
+  assert.deepEqual(await initial.preflight(last.db,target,draft),preflightResult('held'))
+  assert.equal(reads,0)
 })
 
 test('同一発注の配送便を照合。製造開始後は履歴の状態だけでファイルを確認しない',async()=>{
