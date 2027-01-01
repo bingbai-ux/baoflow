@@ -31,34 +31,41 @@ export async function seedPartnerDocuments(db:ExerciseDB,dealId:string){
 // actual revised adoption as a separate guard. Never reuse either comparison
 // order's agreement number or leave the historical documents behind.
 export async function withCreativeDocuments(db:ExerciseDB,dealId:string,requestId:string,seal:string,
-  run:(docs:Awaited<ReturnType<typeof insertDocuments>>)=>Promise<void>){
+  run:(docs:Awaited<ReturnType<typeof insertDocuments>>&{companyId:string;campaignId:string
+    rootId:string;firstJob:string;lastJob:string})=>Promise<void>){
   assert.equal(process.env.BAO_TEST_STACK,'isolated')
   assert.deepEqual(process.argv.slice(2),['--creative-revision'])
   await db.exec('begin isolation level read committed')
   try{
-    const ready=await db.query<{ok:boolean}>(`select current_user='postgres' and auth.uid()=$1 and exists(
-      select 1 from public.deals d join public.sales_lead_cases c on c.deal_id=d.id
+    const ready=await db.query<{campaignId:string;rootId:string;firstJob:string;lastJob:string}>(`
+      select j.source_id as "campaignId",root.request_id as "rootId",root.id::text as "firstJob",j.id::text as "lastJob"
+      from public.deals d join public.sales_lead_cases c on c.deal_id=d.id
         join bao_jobs.work j on j.owner_id=d.sales_user_id and j.kind='draft' and j.request_id=$4
         join bao_jobs.work root on root.source_id=j.source_id and root.owner_id=j.owner_id
           and root.kind='draft' and root.request_id::text=j.creative_archive->>'rootId'
-      where d.id=$2 and d.client_id=$3 and d.sales_user_id=auth.uid() and c.term_revision is null
+      where current_user='postgres' and auth.uid()=$1 and d.id=$2 and d.client_id=$3
+        and d.sales_user_id=auth.uid() and c.term_revision is null
         and not (c.quoted or c.agreed or c.mismatched or c.archived or c.missing_evidence)
         and j.status='done' and j.result_id=j.request_id and root.revision<j.revision
         and j.creative_archive->>'dealId'=d.id::text and j.creative_archive->>'directorId'=$5
         and j.creative_archive->>'reviewerId'=$6 and j.creative_archive#>>'{copy,assessment,decision}'='recommend'
         and root.creative_archive#>>'{link,stage}'='adopted'
         and root.creative_archive#>>'{link,edition,seal}'=$7
-        and root.creative_archive#>>'{link,edition,requestId}'=j.request_id::text) as ok`,
+        and root.creative_archive#>>'{link,edition,requestId}'=j.request_id::text limit 2`,
     [sales.actorId,dealId,order100.clientId,requestId,director.actorId,reviewer.actorId,seal])
-    assert.deepEqual(ready.rows,[{ok:true}])
-    await run(await insertDocuments(db,dealId,randomUUID(),randomUUID()))
+    assert.equal(ready.rows.length,1)
+    // A fresh synthetic issuer on this agreement only. Never change a
+    // registered company or share the agency exercise's invoice.
+    const companyId=randomUUID()
+    const docs=await insertDocuments(db,dealId,randomUUID(),randomUUID(),companyId)
+    await run({...docs,...ready.rows[0],companyId})
   }finally{await db.exec('rollback')}
   const after=await db.query(`select 1 from public.order_agreements where deal_id=$1
     union all select 1 from public.price_offers where deal_id=$1`,[dealId])
   assert.deepEqual(after.rows,[])
 }
 
-async function insertDocuments(db:ExerciseDB,dealId:string,offerId:string,agreementId:string){
+async function insertDocuments(db:ExerciseDB,dealId:string,offerId:string,agreementId:string,companyId?:string){
   const product=id(701),variant=id(702),quote=id(703)
   await db.query('insert into public.deal_products(id,deal_id,product_no,description) values($1,$2,1,$3)',
     [product,dealId,paperCup.name])
@@ -86,7 +93,8 @@ async function insertDocuments(db:ExerciseDB,dealId:string,offerId:string,agreem
     due_date,snapshot,contact_name,contact_email,created_by,agreed_at,expires_at)
     select d.id,$2,1,d.deal_code||'-I1',gen_random_uuid()::text,'agreed',current_date,current_date+1,
     $3::jsonb,c.name,c.email,auth.uid(),now(),now()+interval '1 day' ${recipient}`,
-  [dealId,agreementId,{...order100.invoice,revision,lines:[line]}])
+  [dealId,agreementId,{...order100.invoice,revision,lines:[line],
+    ...(companyId?{issuer:{id:companyId,name:'SYNTHETIC CREATIVE ISSUER'}}:{})}])
   return {revision,offerId,agreementId,quote,price_revision}
 }
 

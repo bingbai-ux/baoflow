@@ -6,9 +6,12 @@ import type { CampaignRecords } from '../../src/lib/growth/campaign-records'
 import { createCaseOutcome,readCampaignPosting } from '../../src/lib/growth/case-outcome'
 import { databaseTime } from '../../src/lib/growth/clock'
 import type { CrmTarget } from '../../src/lib/growth/crm'
+import { adviseGrowth } from '../../src/lib/growth/director'
 import { connectOutcomeRecords, type OutcomeRecords } from '../../src/lib/growth/outcome-records'
 import { createSalesPartner,type SalesPartnerSource } from '../../src/lib/growth/partner-orders'
+import type { SalesQuota } from '../../src/lib/growth/sales-quota'
 import { dateInJapan } from '../../src/lib/leads/lead'
+import type { Ledger, Reconcile, Work } from '../../src/lib/operations/records'
 import { director } from './growth'
 import type { ExerciseDB } from './growth-archive'
 import { withCreativeDocuments } from './growth-partner-postgres'
@@ -16,21 +19,31 @@ import { order100, sales } from './standard-cup'
 
 type Login=OutcomeRecords['writer']
 type Execution=NonNullable<Awaited<ReturnType<CampaignRecords['media']>>>['execution']
+type Draft=NonNullable<SalesQuota['expense']>&{amountJpy:number}
+type Production={drafts:readonly [Draft,Draft];invalidated:AbortSignal}
 
-// A second PostgREST connection cannot see an uncommitted agreement. Adapt
-// only this one exact projection to the same session, under authenticated
-// RLS with the verified director's ID. The ordinary profile and operation
-// RPCs still run on the signed-in director's client. No staged work entries.
+// PostgREST cannot see uncommitted rows. Keep the original signed-in
+// profile and operation reads except for this transaction's exact invoice
+// and, only inside the work savepoint, the same director's operation RPC.
 function localStatement(db:ExerciseDB,manager:Login,dealId:string,
-  range?:Pick<Execution,'executedAt'|'observedAt'>&{matched():void}):Login{
+  range?:Pick<Execution,'executedAt'|'observedAt'>&{matched():void;work?(ledger:Ledger):void}):Login{
   return async()=>{
     const staff=await manager()
     assert.equal(staff?.actor,director.actorId)
     assert.ok(staff)
+    const work=range?.work
+    const asDirector=async<T>(read:()=>Promise<T>)=>{
+      await db.exec('savepoint director_read')
+      try{
+        await db.query("select set_config('request.jwt.claim.sub',$1,true)",[staff.actor])
+        return await read()
+      }finally{await db.exec('rollback to savepoint director_read; release savepoint director_read')}
+    }
     let from:string|null=null,through:string|null=null
     const invoice={
       select(columns:string){
-        assert.equal(columns,'id,deal_id,seq,revision:snapshot->>revision,lines:snapshot->lines,subtotal:snapshot->subtotal_jpy,tax:snapshot->tax_jpy,total:snapshot->total_jpy')
+        const fields='id,deal_id,seq,revision:snapshot->>revision,lines:snapshot->lines,subtotal:snapshot->subtotal_jpy,tax:snapshot->tax_jpy,total:snapshot->total_jpy'
+        assert.equal(columns,work?fields+',issuer:snapshot->issuer->>id':fields)
         return this
       },
       eq(key:string,value:string){
@@ -49,12 +62,11 @@ function localStatement(db:ExerciseDB,manager:Login,dealId:string,
       },
       async maybeSingle(){
         assert.ok(range?from&&through:from===null&&through===null)
-        await db.exec('savepoint director_read')
-        try{
-          await db.query("select set_config('request.jwt.claim.sub',$1,true)",[staff.actor])
+        return asDirector(async()=>{
           const {rows}=await db.query(`select a.id,a.deal_id,a.seq,a.snapshot->>'revision' as revision,
             a.snapshot->'lines' as lines,a.snapshot->'subtotal_jpy' as subtotal,
             a.snapshot->'tax_jpy' as tax,a.snapshot->'total_jpy' as total
+            ${work?",a.snapshot->'issuer'->>'id' as issuer":''}
             from public.order_agreements a join public.profiles p on p.id=auth.uid() and p.role='admin'
             where current_user='authenticated' and p.id=$1 and a.deal_id=$2 and a.status='agreed'
               and ($3::timestamptz is null or a.agreed_at between $3::timestamptz and $4::timestamptz)
@@ -62,7 +74,7 @@ function localStatement(db:ExerciseDB,manager:Login,dealId:string,
           assert.equal(rows.length,1)
           range?.matched()
           return {data:rows[0],error:null}
-        }finally{await db.exec('rollback to savepoint director_read; release savepoint director_read')}
+        })
       },
     }
     const service={
@@ -71,14 +83,60 @@ function localStatement(db:ExerciseDB,manager:Login,dealId:string,
         assert.equal(table,'profiles')
         return staff.db.from(table)
       },
-      rpc:staff.db.rpc.bind(staff.db),
+      rpc:work?async(name:string,args:unknown)=>{
+        assert.equal(name,'phase1_operation_case')
+        assert.deepEqual(args,{p_deal:dealId,p_before:null})
+        return asDirector(async()=>{
+          const {rows}=await db.query<{data:Ledger}>(`select public.phase1_operation_case(d.id,null) as data
+            from public.deals d join public.profiles p on p.id=auth.uid() and p.role='admin'
+            where current_user='authenticated' and p.id=$1 and d.id=$2 and d.sales_user_id=$3`,
+          [staff.actor,dealId,sales.actorId])
+          assert.equal(rows.length,1)
+          work(rows[0].data)
+          return {data:rows[0].data,error:null}
+        })
+      }:staff.db.rpc.bind(staff.db),
     }
     return {actor:staff.actor,db:service as unknown as typeof staff.db}
   }
 }
 
+// The existing sales session owns both entries. The director can only
+// reread the resulting ledger. Neither operation outlives this savepoint.
+async function withRecordedWork(db:ExerciseDB,writer:Login,dealId:string,day:string,
+  run:(verify:(ledger:Ledger)=>void)=>Promise<void>){
+  const owner=await writer()
+  assert.ok(owner&&owner.actor===sales.actorId)
+  const profile=await owner.db.from('profiles').select('role').eq('id',owner.actor).single()
+  assert.ok(!profile.error&&profile.data?.role==='sales')
+  const work:Work={kind:'work',category:'regular',day,minutes:'18',evidence:'SYNTH-CREATIVE-WORK'}
+  const close:Reconcile={kind:'reconcile',standard:'yes',complete:'yes',estimated:'1700',
+    actual:'1765',additional:'65',storage:'15',evidence:'SYNTH-CREATIVE-CLOSE'}
+  const assigned=`from public.deals d join public.profiles p on p.id=d.sales_user_id and p.role='sales'
+    where current_user='authenticated' and p.id=auth.uid() and p.id=$1 and d.id=$2 and d.archived_at is null`
+  const workId=randomUUID(),closeId=randomUUID()
+  await db.exec('savepoint creative_work')
+  try{
+    for(const [revision,id,entry] of [[0,workId,work],[1,closeId,close]] as const){
+      const saved:{rows:{saved:number}[]}=await db.query(
+        `select public.phase1_record_operation(d.id,$3,$4,$5::jsonb) as saved ${assigned}`,
+        [owner.actor,dealId,id,revision,entry])
+      assert.deepEqual(saved.rows,[{saved:revision+1}])
+    }
+    await run(ledger=>{
+      assert.deepEqual([ledger.revision,ledger.complete,ledger.minutes,ledger.costs],[2,true,18,close])
+      assert.deepEqual(ledger.history.map(({id,own,kind})=>[id,own,kind]),
+        [[closeId,false,'reconcile'],[workId,false,'work']])
+    })
+  }finally{await db.exec('rollback to savepoint creative_work; release savepoint creative_work')}
+  const {rows}=await db.query(`select public.phase1_operation_case(d.id,null)->'revision' as revision
+    ${assigned}`,[owner.actor,dealId])
+  assert.deepEqual(rows,[{revision:0}])
+}
+
 export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Login,target:CrmTarget,
-  prior:Execution,checkCampaign:(records:CampaignRecords,expectReads:(attempts:1|2)=>void)=>Promise<void>){
+  prior:Execution,production:Production,
+  checkCampaign:(records:CampaignRecords,expectReads:(attempts:1|2)=>void)=>Promise<void>){
   const {dealId,lead}=target
   const {actorId:ownerId}=sales,{actorId:directorId}=director
   assert.equal((await writer())?.actor,ownerId)
@@ -193,6 +251,88 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
     await rejected(receipt)
     assert.deepEqual([checked,owners,historyReads,statements,invoices,reviews,payments,costReads],
       [2,opened+2,4,3,2,0,0,0])
+
+    // Separate synthetic accounting edition. The director reads the
+    // salesperson's actual staged work. The attribution, advertising
+    // charge and #19 response below exist only in this fixture's memory.
+    await withRecordedWork(db,writer,dealId,wonOn,async verifyLedger=>{
+      const {companyId,rootId,firstJob,lastJob}=docs
+      const [initial,revised]=production.drafts
+      assert.deepEqual([docs.campaignId,initial.requestId,initial.jobId,revised.requestId,revised.jobId],
+        [campaignId,rootId,firstJob,requestId,lastJob])
+      assert.ok(!production.invalidated.aborted&&execution.placement)
+      const issue=new AbortController(),costId=randomUUID()
+      const expenses=[
+        {id:801,basis:'additional' as const,jpy:63},
+        {id:802,basis:'additional' as const,jpy:42},
+        {id:803,basis:'additional' as const,jpy:120},
+      ]
+      const creative={media:[{expenseId:803,basis:'additional' as const}],
+        drafts:production.drafts.map(({requestId,evidenceId,revision},index)=>({
+          requestId,evidenceId,revision,expenseId:expenses[index].id,basis:expenses[index].basis}))}
+      const costIssue={companyId,evidenceId:costId,revision:1,saleRevision:2,mediaEvidenceId:evidenceId,
+        costRevision:2,wonOn,expenses:structuredClone(expenses)}
+      const selection={...conversion,media:{...conversion.media,costRevision:2,
+        placement:{...execution.placement,mediaRevision:execution.mediaRevision}}}
+      const signed={signature:'verified' as const,conversion:structuredClone(selection),statementRevision:2,
+        invoiceRevision,operationRevision:2,creative:structuredClone(creative),costIssue:structuredClone(costIssue),
+        invalidated:production.invalidated}
+      const sale={...outcome,costJpy:1800}
+      const posted={...history,cases:[{...history.cases[0],outcome:sale,expenses,edition:{invoiceRevision,saleRevision:2}}]}
+      const report={...statement,revision:2,saleRevision:2,operationRevision:2,creative,costIssue,
+        lines:[{...statement.lines[0],costJpy:1800}]}
+      const issued={directorId,ownerId,companyId,ref:structuredClone(ref),period:structuredClone(period),
+        evidenceId:costId,revision:1,statementRevision:2,saleRevision:2,invoiceRevision,currency:'JPY',tax:'excluded',
+        invalidated:issue.signal,lines:[{orderId:randomUUID(),quoteId:quote,priceRevision:price_revision,
+          costJpy:1800,state:'confirmed'}]} as const
+      let bills=0,ledgers=0,issues=0,usage=0
+      const reader=connectOutcomeRecords({
+        writer,ownerDb:partner.ownerDb,
+        async history(actor,owner,key){
+          assert.deepEqual([actor,owner,key],[director,sales,target])
+          return posted
+        },
+        accounting:{
+          async revision(actor,id,range){assert.deepEqual([actor,id,range],[director,dealId,period]);return 2},
+          async statement(actor,id,range){assert.deepEqual([actor,id,range],[director,dealId,period]);return report},
+        },
+        async attribution(actor,order,id){
+          assert.deepEqual([actor,order,id],[director,ref,evidenceId])
+          return signed
+        },
+        async issuedCosts(actor,key){
+          assert.deepEqual([actor,key],[director,{ref,period,invoiceRevision,statementRevision:2,companyId}])
+          issues++
+          return issue.signal.aborted?null:issued
+        },
+      })
+      const login=localStatement(db,manager,dealId,{executedAt,observedAt,matched(){bills++},
+        work(ledger){verifyLedger(ledger);ledgers++}})
+      const read=(identify:Login)=>readCampaignPosting(reader,identify,selection,async()=>{
+        assert.ok(!production.invalidated.aborted)
+        usage++
+        return production.drafts
+      })
+      await assert.rejects(read(writer))
+      assert.deepEqual([bills,ledgers,issues,usage],[0,0,0,0])
+      const posting=await read(login)
+      assert.deepEqual([bills,ledgers,issues,usage],[2,2,1,1])
+      assert.deepEqual(posting.values,{bookedJpy:2533,returnedNetJpy:0,costJpy:1800,caseMinutes:18,humanSeconds:null})
+      const costs=posting.usageCosts
+      assert.ok(costs&&!posting.partner)
+      assert.deepEqual([costs.model,costs.media],[{total:105,additional:105},{total:120,additional:120}])
+      // A web acquisition does not certify a zero referral fee.
+      const result=adviseGrowth(director,lead,sale,{directorId,agreementId,version:'2',basis:'SYNTH-CREATIVE',
+        paidMediaJpy:costs.media.additional,modelJpy:costs.model.additional,availableBudgetJpy:null,
+        proposedJpy:null,capacity:null,onTime:null,cashAvailable:null,comparison:null},posting.match(sale,expenses))
+      assert.deepEqual([result.grossProfitJpy,result.referralJpy,result.acquisitionJpy,result.contributionJpy,
+        result.proposalJpy],[733,null,null,null,null])
+      posting.confirm()
+      issue.abort()
+      assert.throws(posting.confirm)
+      await assert.rejects(read(login))
+      assert.deepEqual([bills,ledgers,issues,usage],[3,3,2,1])
+    })
     salesRead=false
     await db.exec('rollback to savepoint sales_read; release savepoint sales_read')
 

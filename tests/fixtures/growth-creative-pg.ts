@@ -517,8 +517,6 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       assert.deepEqual(await checkedUsage(),{state:'confirmed',drafts:2,amountJpy:105,
         canContact:false,canPublish:false,canOrder:false,canSpend:false})
       assert.equal(usageReads,1)
-      usageGrant.abort()
-      assert.equal((await checkedUsage()).state,'hold')
       assert.deepEqual(reads,{media:0,link:0,cost:0})
       const metrics=await connection(manager,director,updated).desk.open(dealId)
       assert.ok(metrics.state==='adopted'&&metrics.measurement==='hold'&&metrics.observation&&
@@ -533,7 +531,12 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
         }
       }
       const proposal={...execution,placement:captured}
-      await verifyAdoptedOutcome(db,operator,manager,current,proposal,async(candidate,expectReads)=>{
+      const production={drafts:[initialExpense,revisedExpense] as const,
+        invalidated:AbortSignal.any([usageGrant.signal,endReview.signal,endUse.signal,registered.invalidated,
+          photoDuty.invalidated,adPlacement.invalidated])}
+      await verifyAdoptedOutcome(db,operator,manager,current,proposal,production,async(candidate,expectReads)=>{
+        usageGrant.abort()
+        assert.equal((await checkedUsage()).state,'hold')
         const previous=records
         records=candidate
         try{

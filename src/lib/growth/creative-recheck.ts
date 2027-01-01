@@ -14,13 +14,19 @@ const blocked={state:'blocked'} as const
 type ResolveReview=(...args:Parameters<ReviewSource>)=>Promise<Readonly<{
   session:CreativeSession;read:()=>CreativeReviewIssuer|null
 }>|null>
-export function createIssuedReviewSource(resolve:ResolveReview,identify=staffForLeads):ReviewSource{
+export function createIssuedReviewSource(resolve:ResolveReview,identify=staffForLeads,
+  options?:Readonly<{requireAppointment:true}>):ReviewSource{
+  const required=options?.requireAppointment===true
   return async(login,dealId)=>{
     const actor=login.actor
     if(typeof window!=='undefined'||!canonicalId(actor)||!canonicalId(dealId))return null
     const source=await resolve(login,dealId)
     if(!source)return null
-    return connectIssuedCreativeReview(source.session,dealId,()=>source.read(),async()=>{
+    const read=()=>{
+      const issuer=source.read()
+      return required&&typeof issuer?.appointment!=='function'?null:issuer
+    }
+    return connectIssuedCreativeReview(source.session,dealId,read,async()=>{
       const current=await identify()
       return current?.actor===actor?current:null
     })

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import type { CreativeReviewIssuer } from '../src/lib/growth/creative-issuer'
+import type { CreativeReviewAppointment, CreativeReviewIssuer } from '../src/lib/growth/creative-issuer'
 import { caseRecheck, createIssuedReviewSource, type ReviewSource } from '../src/lib/growth/creative-recheck'
 import type { CreativeSession } from '../src/lib/growth/creative-transaction'
-import { accepted, director, id, reviewer } from './fixtures/growth'
+import { accepted, director, event, id, MockSales, pilot, reviewer } from './fixtures/growth'
+import { pair } from './fixtures/growth-creative'
 import { sales } from './fixtures/standard-cup'
 
 const dealId=id(811),actor=reviewer.actorId,blocked={state:'blocked'}
@@ -75,4 +76,61 @@ test('原本が失効・移管・欠落したら他担当の原稿、費用や�
   assert.deepEqual(await original.recheck(dealId),blocked)
   assert.deepEqual(await page.submit('old','old',accepted),blocked)
   assert.deepEqual([reads,other],[1,0])
+})
+
+test('独立任命を必須にした審査で、任命なし・初稿費の流用・担当交代・照会中の撤回は保留',async()=>{
+  const {identify}=session(),{left,right,choice}=await pair(),live=new MockSales()
+  const campaignId=id(821),ownerId=sales.actorId,salesRequestId=id(822)
+  const stop=new AbortController(),invalidated=new AbortController().signal
+  const initialExpense={ownerId,jobId:'31',requestId:id(823),attempt:1,evidenceId:id(824),revision:1,
+    confirmed:true,model:pilot.model,units:2,amountJpy:63}
+  const revisedExpense={...initialExpense,jobId:'32',requestId:event.eventId,evidenceId:id(825),amountJpy:0}
+  const original:CreativeReviewAppointment={dealId,campaignId,ownerId,directorId:director.actorId,reviewerId:actor,
+    salesRequestId,requestId:event.eventId,permitId:id(826),permitRevision:1,initialExpense,revisedExpense,
+    invalidated:stop.signal}
+  let appointment:CreativeReviewAppointment|null=null
+  let reads=0,writers=0,other=0,withdraw=false
+  const unavailable=async():Promise<never>=>{other++;throw Error('対象外')}
+  const lease:CreativeSession={query:unavailable,exec:unavailable,discard(){other++}}
+  const service:CreativeReviewIssuer['service']={
+    quota:unavailable,retain:unavailable,planning:{plan:unavailable,permit:unavailable},
+    async writer(){writers++;return null}, // Stop before any database work.
+    async current(){
+      reads++
+      if(withdraw)stop.abort()
+      return {campaign:{id:campaignId,revision:1,directorId:director.actorId,invalidated,
+        baseline:left.receipt,trial:right.receipt,choice,original:left.original},
+        assignment:{ownerId,reviewerId:actor,requestId:salesRequestId,
+          target:{lead:event.lead,dealId,evidenceVersion:1,requestId:id(827)}},
+        event,invalidated,product:live.product,policy:pilot,record:live.record}
+    },
+  }
+  let issuer:CreativeReviewIssuer={dealId,invalidated,service}
+  const source=createIssuedReviewSource(async()=>({session:lease,read:()=>issuer}),identify,{requireAppointment:true})
+  const page=caseRecheck(dealId,actor,source,identify)
+  assert.deepEqual(await page.lookup(),blocked)
+  issuer={...issuer,appointment:()=>appointment}
+  for(const row of [null,{...original,reviewerId:ownerId},{...original,reviewerId:id(828)},
+    {...original,revisedExpense:{...revisedExpense,amountJpy:null}},
+    {...original,revisedExpense:{...revisedExpense,attempt:2}},
+    {...original,revisedExpense:{...revisedExpense,evidenceId:initialExpense.evidenceId}}]){
+    appointment=row
+    assert.deepEqual(await page.lookup(),blocked)
+  }
+  assert.deepEqual([reads,writers,other],[0,0,0])
+  appointment=original
+  const opened=await source((await identify())!,dealId)
+  assert.ok(opened)
+  appointment={...original,salesRequestId:id(829)}
+  assert.deepEqual(await opened.recheck(dealId),blocked)
+  assert.equal(reads,0)
+  assert.deepEqual(await page.lookup(),blocked)
+  assert.deepEqual([reads,writers],[1,0])
+  appointment=original
+  assert.deepEqual(await page.lookup(),blocked)
+  assert.deepEqual([reads,writers],[2,1]) // A confirmed zero is a real receipt.
+  withdraw=true
+  assert.deepEqual(await page.lookup(),blocked)
+  assert.deepEqual(await page.submit('old','old',accepted),blocked)
+  assert.deepEqual([reads,writers,other],[3,1,0])
 })
