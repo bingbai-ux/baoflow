@@ -5,6 +5,7 @@ import { readPages } from '../supabase/read-pages'
 import { amount, check, id, instantNs, isoDay, stableSnapshot } from './check'
 import { readCurrentCaseSupply, readCurrentOrderSupply } from './delivery-balance'
 import type { InboundItem, PurchaseReplenishmentReader } from './replenishment'
+import type { UsageStatement } from './usage'
 import { matchesStockMaster, sameHolding } from './warehouse'
 
 type Report=NonNullable<Awaited<ReturnType<PurchaseReplenishmentReader['current']>>>
@@ -14,6 +15,10 @@ type Read<T>=(purchase:Purchase)=>Promise<Readonly<{
   purchase:Purchase;invalidated:AbortSignal;record:T
 }>|null>
 
+// Commerce supplies only the current declaration, never the purchase,
+// inventory scope or permission to use it. Resolve it again on every read.
+type ReadDeclaration=()=>Promise<Readonly<{statement:UsageStatement;invalidated:AbortSignal}>|null>
+
 // The stock item is not a SKU or a grant. Invalidate a projection on a
 // revision, withdrawal or a change to membership, even if later restored.
 export interface SupplyRecords {
@@ -22,11 +27,13 @@ export interface SupplyRecords {
   warehouse:Read<Pick<Report,'count'|'links'>>
   inbound:Read<Pick<Report,'ordersVerified'|'itemLines'>&Pick<Plan,'arrivals'>>
   usage:Read<Pick<Report,'signal'>&Pick<Plan,'history'>>
+  declaration?:ReadDeclaration|null
   planning:Read<Omit<Plan,'history'|'arrivals'>>
 }
 
 const reason='発注・在庫の版・利用許可と補充の記録元を確認してください'
 export function createSupplyReader(from:string,records:SupplyRecords):PurchaseReplenishmentReader{
+  const declaration=records.declaration
   return {source:'record',from,async current(purchase){
     if(typeof window!=='undefined'||!isoDay(from)||purchase.from!==from)return null
     const key=structuredClone(purchase),stamp=stableSnapshot(key)
@@ -58,9 +65,24 @@ export function createSupplyReader(from:string,records:SupplyRecords):PurchaseRe
         plan.consentId===a.consentId && [plan,count,adopted].every(row=>sameHolding(a,row)) &&
         matchesStockMaster(master,offer) && adopted.orderId===key.orderId && adopted.variantId===key.variantId &&
         !guards.some(g=>g.aborted) && Date.now()<a.untilMs,reason)
-      const {signal,history}=await read(records.usage)
+      check(records.declaration===declaration,reason)
+      let signal:Report['signal'],history:Plan['history']
+      if(declaration===undefined){
+        ({signal,history}=await read(records.usage))
+      }else{
+        // Only a single shared holding may use the all-sites rate. Never
+        // read POS/dispatch instead of a missing or withdrawn declaration.
+        check(declaration && a.scope==='all-sites' && a.allSitesPool===true &&
+          a.record.source==='declared-estimate' && plan.asOf===key.asOf,reason)
+        const issued=await declaration()
+        check(issued && issued.invalidated instanceof AbortSignal && !issued.invalidated.aborted &&
+          issued.statement?.source==='declared-estimate' && stableSnapshot(issued.statement)===stableSnapshot(a.record),reason)
+        guards.push(issued.invalidated)
+        signal=structuredClone(issued.statement)
+        history=[]
+      }
       const invalidated=AbortSignal.any(guards)
-      check(!invalidated.aborted && signal && Array.isArray(history) && Date.now()<a.untilMs &&
+      check(records.declaration===declaration && !invalidated.aborted && signal && Array.isArray(history) && Date.now()<a.untilMs &&
         stableSnapshot(purchase)===stamp,reason)
       return {source:'record',purchase:key,invalidated,stopped,buyer,authority:a,adopted,master,offer,
         count,links,ordersVerified,itemLines,signal,plan:{...plan,history,arrivals}}
@@ -76,7 +98,7 @@ export type PurchaseSupplyRecords=Omit<SupplyRecords,'inbound'> & {
   receiving:Read<{ordersVerified:boolean;confirmations:readonly Confirmation[]}>
 }
 
-type SourceName=keyof PurchaseSupplyRecords
+type SourceName=Exclude<keyof PurchaseSupplyRecords,'declaration'>
 type Assignment=Pick<Purchase,'salesId'|'dealId'|'orderId'|'from'>
 // Server owners publish their own order header and just the requested
 // field. A private exercise may retain the six fields in the same row.
@@ -92,7 +114,8 @@ export type SupplyIssuer=(name:SourceName,assignment:Assignment)=>Promise<Readon
 // The logged-in reader resolves the actual agreement, item and stock
 // version via #9 before requesting any facts. Send the owners only an
 // assigned PO selector, never a stock version to echo as their evidence.
-export function issuedPurchaseSupply({salesId,dealId,orderId,from}:Assignment,issue:SupplyIssuer){
+export function issuedPurchaseSupply({salesId,dealId,orderId,from}:Assignment,issue:SupplyIssuer,
+  declaration?:ReadDeclaration|null){
   function source<K extends SourceName>(name:K){
     return async (purchase:Purchase)=>{
       if(typeof window!=='undefined'||!isoDay(from)||![salesId,dealId,orderId].every(id)||
@@ -114,6 +137,7 @@ export function issuedPurchaseSupply({salesId,dealId,orderId,from}:Assignment,is
   const records:PurchaseSupplyRecords={
     permission:source('permission'),catalog:source('catalog'),warehouse:source('warehouse'),
     receiving:source('receiving'),planning:source('planning'),usage:source('usage'),
+    ...(declaration!==undefined?{declaration}:{}),
   }
   return {from,records}
 }
@@ -127,6 +151,7 @@ function purchaseReader(db:SupabaseClient,dealId:string,orderId:string,from:stri
   return createSupplyReader(from,{
     permission:p=>records.permission(p),catalog:p=>records.catalog(p),warehouse:p=>records.warehouse(p),
     usage:p=>records.usage(p),planning:p=>records.planning(p),
+    get declaration(){return records.declaration},
     async inbound(purchase){
       const proof=await records.receiving({...purchase})
       check(proof && !proof.invalidated.aborted && stableSnapshot(proof.purchase)===stableSnapshot(purchase) &&

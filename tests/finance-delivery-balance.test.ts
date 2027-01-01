@@ -371,6 +371,44 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
     assert.ok(consent.signal.aborted)
     const held={state:'held'}
     const reads=usageReads
+    // A customer's monthly declaration is neither the POS observations
+    // nor the ten dispatched units of the same stock item.
+    const declared={...subject,source:'declared-estimate',scope:'all-sites',period:'month',quantity:120,scale:1,
+      consentId:'grant',consentRevision:1,evidenceId:'customer-use',revision:2,recordedAt} as const
+    const authority={...holding,actorId:buyer.actorId,salesId:actor,purpose:'replenishment' as const,
+      scope:'all-sites' as const,consentId:'grant',consentRevision:1,evidenceId:'customer-use',
+      active:true,fromMs,untilMs,allSitesPool:true,record:structuredClone(declared)}
+    const withdrawn=new AbortController()
+    let declarationReads=0
+    let current:{statement:typeof declared;invalidated:AbortSignal}|null=null
+    const issued=issuedPurchaseSupply(purchase,async name=>{
+      const part=name==='permission'?{record:{buyer,stopped:false,authority}}:await owners[name](purchase)
+      return part&&{rows:[{purchase,records:{[name]:part.record}}],invalidated}
+    },async()=>{declarationReads++;return current})
+    const forecast=(viewer=actor,hook?:Hook)=>readPurchaseSupply(local(indexed(),hook,viewer).db,
+      ref.dealId,purchase.orderId,issued.from,issued.records)
+    assert.deepEqual(await forecast(uuid(92)),held)
+    authority.allSitesPool=false
+    assert.deepEqual(await forecast(),held)
+    assert.equal(declarationReads,0)
+    authority.allSitesPool=true
+    assert.deepEqual(await forecast(),held)
+    current={statement:declared,invalidated:withdrawn.signal}
+    const projected=await forecast()
+    assert.ok(projected.state==='read'&&projected.replenishment)
+    const proposal=projected.replenishment
+    assert.deepEqual(proposal.usage,{source:'declared-estimate',confidence:'reported',days:30,
+      estimated:120,consumed:null,recent:[]})
+    assert.deepEqual([proposal.available,proposal.stockoutOn,proposal.quantity,proposal.canOrder,proposal.canSend],
+      [16,p.stockoutOn,p.quantity,false,false])
+    current={...current,statement:{...declared,packingRevision:'other'}}
+    assert.deepEqual(await forecast(),held)
+    current={...current,statement:declared}
+    assert.deepEqual(await forecast(actor,(name,n)=>{
+      if(name==='inventory_transactions' && n===2)withdrawn.abort()
+    }),held)
+    assert.ok(withdrawn.signal.aborted)
+    assert.equal(usageReads,reads)
     assert.deepEqual((await inspect(indexed(),undefined,uuid(92))).result,held)
     for(const field of ['client_id','deal_id','purchase_order_id'] as const){
       const mixed=indexed(),extra=structuredClone(mixed.inbound_shipment_items[1])
