@@ -508,6 +508,9 @@ async function exercise({staff,client,supplier,company,dealId,agreementId,journa
       {source:'record',from,current:async()=>{readUsage=true;return null}})
     check(!readUsage&&same(supply,{state:'held'}),'admin cannot borrow sales consent, count or usage corrections')
   }
+  const {verifyCatalog}=await import('./hq-catalog.mjs')
+  await verifyCatalog({staff,client,actorId})
+  console.log('PASS HQ catalog / admin saved a pending sample once. Reopened with drawing missing. Buyer excluded.')
   const {verifyCashClose}=await import('./hq-cash-close.mjs')
   await verifyCashClose({staff,client,scope,offer,start,syntheticRecords})
 

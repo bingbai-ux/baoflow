@@ -4,7 +4,7 @@
 import {createHash} from 'node:crypto'
 import {isDeepStrictEqual as same} from 'node:util'
 import {CashPositionReader,cashDetailDigest,cashPostingDigest} from '../src/lib/finance/cash-position.ts'
-import {collectionInvoice,readCurrentCaseFinance} from '../src/lib/finance/customer-receipts.ts'
+import {bindCaseCashReview,collectionInvoice,readCurrentCaseFinance} from '../src/lib/finance/customer-receipts.ts'
 import {depositExample,incomeExample} from './hq-deposit.mjs'
 import {CollectionObservations,mockSources} from '../src/lib/finance/collections.ts'
 import {bindCollectionBank,issuedCaseCollections} from '../src/lib/finance/issued-collections.ts'
@@ -200,6 +200,14 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
   check(result.statement.receivableJpy===0&&result.statement.payableJpy===0&&!('outlook' in result.statement),
     'fully settled case has no inferred schedule')
 
+  const manager=bindCaseCashReview(staff,resolve())
+  const closed=await manager(ref.dealId)
+  check(closed.state==='read'&&closed.actual.differenceJpy===2173&&closed.outlook===null,
+    'an absent plan remains unknown after close')
+  const excluded={state:'held',close:null,actual:null,outlook:null,canPay:false,canPost:false}
+  const previous=[lookups,selectedBooks]
+  check(same(await bindCaseCashReview(client,resolve())(ref.dealId),excluded)&&same(previous,[lookups,selectedBooks]),
+    'customer cannot load financial snapshots')
   const settled=await joined(staff)
   check(bankReads===1&&journalReads===1&&settled.payment?.revision===1&&settled.state==='read'&&settled.invoice?.differenceJpy===0&&settled.invoice.netJpy===5573&&
     same(settled.payment?.bank,{netJpy:5573,matchedEntries:1})&&'finance' in settled&&
@@ -259,10 +267,17 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
     projected.funding.position?.differenceJpy===2173&&statement.profitJpy===null&&
     statement.revenueJpy===5066&&statement.expenseJpy===3400&&!projected.canPost&&!projected.canPay,
     'future movements are neither bank entries, profit nor purchase allocations')
+  const reviewed=await manager(ref.dealId)
+  check(same(reviewed,{state:'read',close:{asOf,closedThrough,through:statement.through},
+    actual:{...projected.review.bank,...projected.funding.position},
+    outlook:{through:until,openingDifferenceJpy:2173,receiptsJpy:600,paymentsJpy:1250,
+      differenceJpy:1523,maximumTiedJpy:0},canPay:false,canPost:false}),
+    'management reads only the dated closing amounts with the same actuals and one independent plan')
   const separate=await joined(staff)
   check(unchanged(separate)&&'finance' in separate&&separate.finance===null,
     'a separate 600 JPY receivable cannot change or extend the paid invoice')
   guard.abort()
+  check(same(await manager(ref.dealId),excluded),'withdrawal holds the case amounts')
   check(held(await inspect(staff)),'withdrawn approval holds the trial, signed receipts preserved')
   console.log('PASS HQ synthetic close / separate inspection and freight example. Bank +5573 -3400 JPY. '+
     'One corrected company invoice 407 JPY, no PO share or confirmed profit. Paid invoice forecast 923 JPY. '+

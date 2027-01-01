@@ -48,7 +48,7 @@ for(const path of [...(film?[multi,'src/lib/product/film-order.ts']:[]),
   ...(supply?['tests/hq-order-stock.mjs','tests/hq-supply.mjs','src/lib/finance/supply-records.ts',
     'src/lib/finance/stock-source.ts','src/lib/finance/delivery-balance.ts','src/lib/finance/replenishment.ts',
     'src/lib/finance/storage-bill.ts']:[]),
-  ...(business?['tests/hq-journal.mjs','src/lib/finance/case-accounting.ts','src/lib/finance/closing-records.ts',
+  ...(business?['tests/hq-journal.mjs','tests/hq-catalog.mjs','src/lib/finance/case-accounting.ts','src/lib/finance/closing-records.ts',
     'src/lib/finance/purchase-settlement.ts','src/lib/finance/delivery-balance.ts']:[]),
   ...(supplierScreen?['tests/hq-supplier-screen.mjs']:[]),
   ...(collectionsScreen?['tests/hq-collection-screen.mjs','src/lib/finance/provider-collections.ts','src/lib/finance/issued-collections.ts']:[]),
@@ -404,6 +404,11 @@ function adminCase(){
   if(start<0||original.split("actor('staff','sales')").length!==2)throw Error('Expected the isolated customer fixture')
   const setup=original.slice(start).replace('合成紙カップ2規格の個別校正と両便検収','担当管理者が既存請求と仕入受付を照会')
     .replace("actor('staff','sales')","actor('staff','admin')")
+    // The case close and invoice screen use the Japanese business date.
+    // Keep the dated inputs on that same day across the UTC date boundary.
+    .replace('testInfo)=>{',`testInfo)=>{
+  const date=(n=0)=>new Date(Date.now()+n*86400000).toLocaleDateString('sv-SE',{timeZone:'Asia/Tokyo'})`)
+  if(!setup.includes("timeZone:'Asia/Tokyo'"))throw Error('Missing accounting clock')
   return setup+'\n'+`
   const {preparePair}=await import('../hq-pair-agreement.mjs')
   const {readCaseCollections}=await import('../../src/lib/finance/case-collections')
