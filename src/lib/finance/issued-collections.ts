@@ -2,9 +2,9 @@ import { bindProviderCollections, type ProviderCollectionReader } from './provid
 import { amount, check, id, isoDay, stableSnapshot } from './check'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { todayInJapan } from '../process/stages'
-import { openBusinessDay, type BusinessClock } from './business-date'
+import { bindInvoiceClock, openBusinessDay, type BusinessClock, type InvoiceClockSession } from './business-date'
 import { readTodaysCaseCollections, type CaseCollectionSource, type CollectionEvidence } from './case-collections'
-import type { CaseFundingResolver, FundingSelection } from './customer-receipts'
+import { bindCaseCashReview, type CaseFundingResolver, type FundingSelection } from './customer-receipts'
 import type { BankMatch } from './collections'
 import { cashJournalDigest, type CashPosting, type InvoiceCredits } from './cash-position'
 import { createJournalApprovals, reconcilePostings, type ClosingRecords } from './closing-records'
@@ -141,6 +141,71 @@ export function currentCollectionSource(records:CurrentCollectionRecords|null):C
 export function bindCurrentCaseCollections(db:SupabaseClient,records:CurrentCollectionRecords|null){
   const source=currentCollectionSource(records)
   return (target:string|FundingSelection)=>readTodaysCaseCollections(db,target,source)
+}
+
+export type AssignedInvoiceRecords=Omit<CurrentCollectionRecords,'calendar'|'funding'> & Readonly<{
+  funding:CaseFundingResolver
+  calendar?:never
+}>
+
+// Server-only, one signed-in assignment per binding. Both projections re-read
+// the live invoice and the books. Pin the identity, never a previous amount.
+// A missing bank entry can leave a verified invoice visible. Loss of the
+// assignment or its authenticated connection must withhold the invoice too.
+export function bindAssignedInvoiceReview(staff:SupabaseClient,dealId:string,session:InvoiceClockSession|null,
+  records:AssignedInvoiceRecords|null){
+  const denied={state:'held',invoice:null,payment:null,next:'担当管理者・発行請求・合意版を再確認してください',
+    canPost:false,canPay:false,canConfirm:false,canRelease:false} as const
+  const held={state:'held',close:null,actual:null,outlook:null,canPay:false,canPost:false} as const
+  if(typeof window!=='undefined'||!id(dealId)||!staff?.auth||!session||!records||'calendar' in records||
+    !records.provider||!records.bank||'statements' in records.bank||!records.accounting||!records.closing||
+    typeof records.funding!=='function'||typeof session.query!=='function'||!(session.invalidated instanceof AbortSignal))
+    return {collections:async()=>denied,cash:async()=>held}
+  const {provider,bank,accounting,closing,funding}=records
+  const {auth,from,rpc}=staff,{getUser}=auth
+  const {query,invalidated}=session
+  const clock=bindInvoiceClock(session),day=todayInJapan()
+  let invoice:Key|undefined,book:NonNullable<Awaited<ReturnType<CaseFundingResolver>>>['reader']|undefined
+  let retired=false
+  const current=()=>!retired&&!invalidated.aborted&&session.invalidated===invalidated&&session.query===query&&
+    staff.auth===auth&&auth.getUser===getUser&&staff.from===from&&staff.rpc===rpc&&day===todayInJapan()&&
+    records.provider===provider&&records.bank===bank&&records.accounting===accounting&&records.closing===closing&&
+    records.funding===funding&&!('calendar' in records)
+  const calendar:BusinessClock<Key>={async sample(key){
+    if(!current()||key.dealId!==dealId)return null
+    const row=await clock.sample(key)
+    if(!row||!current()||(invoice&&!same(invoice,row.key))){
+      retired=true
+      return null
+    }
+    invoice??=row.key
+    return row
+  }}
+  const resolve:CaseFundingResolver=async key=>{
+    if(!invoice||!current()||!same({...invoice,asOf:day},key))return null
+    const selected=await funding(key)
+    if(!selected||!current()||!same(selected.key,key)||selected.invalidated.aborted)return null
+    if(book&&book!==selected.reader){
+      retired=true
+      return null
+    }
+    book??=selected.reader
+    return selected
+  }
+  const collections=bindCurrentCaseCollections(staff,{provider,bank,accounting,closing,funding:resolve,calendar})
+  const cash=bindCaseCashReview(staff,resolve,calendar)
+  return {
+    async collections(...args:never[]){
+      if(args.length||!current())return denied
+      const result=await collections(dealId)
+      return current()&&invoice?result:denied
+    },
+    async cash(...args:never[]){
+      if(args.length||!current())return held
+      const result=await cash(dealId)
+      return current()?result:held
+    },
+  }
 }
 
 export function issuedCaseCollections(owners:CollectionOwners|null):CaseCollectionSource{

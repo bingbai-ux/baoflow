@@ -3,7 +3,8 @@ import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { SettlementCheck } from '../src/lib/finance/settlement-check'
-import { bindCollectionBank, bindCurrentCaseCollections, currentCollectionSource, issuedCaseCollections,
+import { invoiceDaySql } from '../src/lib/finance/business-date'
+import { bindAssignedInvoiceReview, bindCollectionBank, bindCurrentCaseCollections, currentCollectionSource, issuedCaseCollections,
   type CollectionBankRecords, type CollectionOwners, type CurrentCollectionRecords } from '../src/lib/finance/issued-collections'
 import type { ProviderCollectionReader } from '../src/lib/finance/provider-collections'
 import type { SupabaseClient } from '@supabase/supabase-js'
@@ -1095,6 +1096,42 @@ test('O09/C05 | 同一請求の入金仕訳と残高のみ管理者照会に接�
   const matched=await today(dealId)
   assert.deepEqual(matched,joined)
   assert.equal(bankReads,1)
+  await t.test('同一担当・同一請求・同一資金原本だけを再読し、接続中の失効なら既読の金額も返さない',async()=>{
+    const {provider,bank,accounting,closing,funding}=records
+    const sources={provider,bank,accounting,closing,funding}
+    const login=new AbortController()
+    let samples=0,stopOn=0
+    const session={invalidated:login.signal,async query(sql:string,params:readonly [string]){
+      assert.equal(sql,invoiceDaySql)
+      assert.deepEqual(params,[dealId])
+      if(++samples===stopOn)login.abort()
+      return {rows:[{...key,databaseDay:asOf,observedAt:new Date().toISOString()}]}
+    }}
+    const bound=bindAssignedInvoiceReview(db,dealId,session,sources)
+    assert.equal((await bindAssignedInvoiceReview(db,dealId,null,sources).collections()).invoice,null)
+    assert.equal((await bindAssignedInvoiceReview(db,dealId,session,null).cash()).actual,null)
+    assert.equal((await Reflect.apply(bound.collections,null,['another'])).invoice,null)
+    rows.profiles[0].role='sales'
+    assert.equal((await bound.collections()).invoice,null)
+    assert.equal((await bound.cash()).actual,null)
+    rows.profiles[0].role='admin'
+    assert.equal(samples,0)
+    assert.deepEqual(await bound.collections(),joined)
+    const closed=await bound.cash()
+    assert.deepEqual([closed.state,closed.actual?.differenceJpy,closed.outlook?.differenceJpy,
+      closed.canPay,closed.canPost,samples],['read',795,-455,false,false,4])
+    const changed={...sources}
+    const other=bindAssignedInvoiceReview(db,dealId,session,changed)
+    changed.funding=resolve(base,full)
+    assert.equal((await other.cash()).actual,null)
+    assert.equal((await other.collections()).invoice,null)
+    assert.equal(samples,4)
+    stopOn=samples+2
+    const stopped=await bound.collections()
+    assert.ok(login.signal.aborted)
+    assert.deepEqual([stopped.invoice,stopped.payment,'finance' in stopped,(await bound.cash()).actual],
+      [null,null,false,null])
+  })
   // The second sample comes from the invoice owner after the final read.
   // A held bank match is not an allocation and does not erase the invoice.
   let clockReads=0
