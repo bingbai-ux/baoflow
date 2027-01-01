@@ -13,6 +13,17 @@ test('salesperson takes the reviewed copy and records a plan without a sale',asy
       const press=name=>page.getByRole('button',{name,exact:true}).press('Enter')
       const see=name=>page.getByRole('heading',{name,exact:true}).waitFor()
       const text=()=>page.locator('main').innerText()
+      const simulate=()=>page.getByText('応答の中断・担当変更を試す',{exact:true}).click()
+      const active=async state=>{
+        const card=page.locator('.proposal-focus')
+        assert.equal(await card.locator('.ux-primary').count(),1)
+        for(const detail of ['あなたが担当','営業案内の同意あり',state]){
+          const label=card.getByText(detail).first()
+          await label.waitFor()
+          const box=await label.boundingBox()
+          assert.ok(box&&box.y>=0&&box.y+box.height<=page.viewportSize().height)
+        }
+      }
       const stop=async()=>{
         await press('連絡を停止')
         await see('連絡を停止しました')
@@ -20,16 +31,25 @@ test('salesperson takes the reviewed copy and records a plan without a sale',asy
         assert.doesNotMatch(await text(),/引き取る|記録する|営業案内の同意あり/)
       }
       await see('原稿の審査が終わりました')
-      assert.match(await text(),/第1版・未送信/)
+      await active('第1版・未送信')
       await snap('review')
       if(width===390){
         await stop()
         await snap('stopped')
         await press('見本を最初から試す')
+        await see('原稿の審査が終わりました')
+        await simulate()
+        await press('担当変更を試す')
+        await see('担当者が変わりました')
+        assert.equal(await page.locator('article,textarea,input,.ux-primary').count(),0)
+        assert.doesNotMatch(await text(),/あなたが担当|営業案内の同意あり|連絡を停止|第1版/)
+        await snap('changed')
+        await press('見本を最初から試す')
       }
       await press('原稿を引き取る')
       await see('次の対応を決める')
       assert.equal(await page.locator('h2:focus').count(),1)
+      await active('第1版・社内引取済み・未送信')
       await snap('plan')
       const field=page.getByLabel('次の対応',{exact:true})
       await field.fill('')
@@ -39,12 +59,14 @@ test('salesperson takes the reviewed copy and records a plan without a sale',asy
       const deadline=page.getByLabel('対応期限',{exact:true})
       await deadline.fill('2027-01-08')
       if(width===390){
-        await page.getByText('応答がない場合を試す',{exact:true}).click()
+        await simulate()
         await page.getByRole('checkbox').check()
       }
       await press('相談に記録する')
       if(width===390){
-        await see('記録の結果を確認してください')
+        await see('予定の保存結果が不明です')
+        await active('第1版は社内引取済み・未送信')
+        assert.match(await page.getByRole('alert').innerText(),/予定は再登録せず、元の受付を確認/)
         assert.equal(await page.getByRole('button',{name:'相談に記録する'}).count(),0)
         await snap('unknown')
         await press('元の受付を確認')

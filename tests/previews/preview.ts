@@ -128,7 +128,7 @@ export async function withPreview(name: Preview, width: number, run:(page:Page,s
   const html = await previewHtml(name)
   // Capture the distributed file itself when producing the joint sign-off images.
   const file=name==='handoff'?process.env.BAO_HQ_PREVIEW_HTML:name==='hq-creative'?process.env.BAO_HQ_CREATIVE_HTML:
-    name==='hq-outcome'?process.env.BAO_HQ_OUTCOME_HTML:undefined
+    name==='hq-outcome'?process.env.BAO_HQ_OUTCOME_HTML:name==='hq-sales'?process.env.BAO_HQ_SALES_HTML:undefined
   if(file)assert.ok(file.endsWith('.html')&&await readFile(file,'utf8')===html,'Unexpected preview file')
   const local=file?pathToFileURL(file).href:null
   const browser = await chromium.launch({channel:'chrome',headless:true,args:[
