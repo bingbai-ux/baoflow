@@ -123,12 +123,6 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
     postings.push({...debit,sequence:postings.length+1})
     closings.set(purchase.orderId,target.closing)
   }
-  const readPart=name=>async key=>{
-    const owner=key.kind==='customer-receipt'?income:closings.get(key.orderId)
-    const batch=await owner?.[name]()
-    return batch&&same(batch.key,key)?batch:null
-  }
-  const closing={approvals:readPart('approvals'),periods:readPart('periods'),corrections:readPart('corrections')}
   const {holding,master}=contract.terms
   const stock={id:holding.itemId,client_id:ref.clientId,deal_id:ref.dealId,unit:holding.unit,updated_at:issuedAt,
     quantity_on_hand:40,reserved_quantity:0,cartons_on_hand:2,cartons_verified:true}
@@ -186,7 +180,7 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
     selectedBooks++
     check(same(request,current),'same assigned administrator, agreement, company and accounting period')
     return {key:current,reader,invalidated:guard.signal,freshness:{
-      closing,storage,current:async()=>{lookups++;return issued.close},nowMs:Date.now,...changes}}
+      closing:income,supplierClosings:closings,storage,current:async()=>{lookups++;return issued.close},nowMs:Date.now,...changes}}
   }
   const inspect=(db,changes={})=>readCurrentCaseFinance(db,ref.dealId,asOf,resolve(changes))
   // The signed-in case chooses only a deal. The server pins the JST day;
@@ -205,7 +199,7 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
       journalReads++
       return same(selected,key)&&day===asOf?ledger:null
     }},
-    closing,funding:resolve(),
+    closing:income,funding:resolve(),
   })
   const joined=join(staff)
   const held=result=>result.statement===null&&result.review?.bank===null&&result.funding.position===null&&
@@ -219,6 +213,10 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
   check(held(await inspect(staff,{storage:{orderId,records:{...records,reports:part(old)}}})),
     'old report cannot confirm the corrected invoice')
   check(held(await inspect(staff,{storage:{orderId:other.orderId,records}})),'no other purchase allocation')
+  const incomplete=new Map(closings)
+  check(incomplete.delete(other.orderId),'a second purchase has an independent close')
+  check(held(await inspect(staff,{supplierClosings:incomplete})),
+    'missing purchase close preserves the verified deposit but withholds the cash position')
   const result=await inspect(staff)
   check(result.funding.position?.differenceJpy===2173&&!result.canPay&&!result.canPost&&
     same(result.review?.bank,{creditedJpy:5573,debitedJpy:3400,matchedJournals:3,corrections:2})&&
