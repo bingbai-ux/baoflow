@@ -76,10 +76,32 @@ export function assignedPartnerReview(actor:StaffScope,review:Omit<PartnerEviden
     assignment.evidenceId===evidenceId&&same(assignment.ref,ref)
 }
 
+// A contract may cover later purchases. Its review, confirmations and
+// payments belong to one sale, even when that sale is no longer reviewable.
+export function partnerProofs(cases:readonly PartnerCase[]){
+  const owners=new Map<string,PartnerCase|null>()
+  for(const row of cases){
+    const reserve=(id?:string)=>{
+      if(id)owners.set(id,owners.has(id)&&owners.get(id)!==row?null:row)
+    }
+    reserve(row.outcome?.referralReview?.evidenceId)
+    for(const a of row.outcome?.allocations??[]){
+      reserve(a.confirmationId)
+      reserve(a.scheduleId)
+      reserve(a.receiptId)
+    }
+  }
+  return (row:PartnerCase,id:string)=>{
+    if(owners.has(id)&&owners.get(id)!==row)return false
+    owners.set(id,null) // Already counted, including in this same split.
+    return true
+  }
+}
+
 // Compare all participants together. No partial disclosure when one contract,
 // assignment, cancellation or payment is missing or belongs to another case.
 export async function compareRewards(reader:Pick<PartnerReader,'compensation'>,db:Parameters<typeof readCrmFields>[0],actor:StaffScope,
-  row:PartnerCase,original:ApprovedOrder,acquisition:OrderRef,used:Set<string>){
+  row:PartnerCase,original:ApprovedOrder,acquisition:OrderRef,claim:ReturnType<typeof partnerProofs>){
   const {outcome:facts,contracts,target}=row
   const read=reader.compensation
   if(!facts||!contracts?.length||!read||contracts.length!==facts.allocations.length||
@@ -125,11 +147,10 @@ export async function compareRewards(reader:Pick<PartnerReader,'compensation'>,d
     details.push({service:entry.service,stage:entry.stage})
     for(const identifier of [confirmationId,scheduleId,receiptId])if(identifier!==undefined)ids.push(identifier)
   }
-  if(!await checkCrmPartnerTerm(db,actor,facts,primary.term,candidateId,reviewerId,primary.authorId)||
+  if(!await checkCrmPartnerTerm(db,actor,facts,primary.term,candidateId,reviewerId,primary.authorId,target.evidenceVersion)||
     reader.compensation!==read||!same(proof,await fetch())||prior&&!authority?.confirms(prior))return null
   for(const id of ids){
-    if(used.has(id)||contracts.some(c=>c.contractId===id))throw Error('別の報酬の記録が含まれています')
-    used.add(id)
+    if(!claim(row,id)||contracts.some(c=>c.contractId===id))throw Error('別の報酬の記録が含まれています')
   }
   return details
 }
@@ -253,14 +274,14 @@ export function createPartnerDesk(reader:PartnerReader|null=null,identify:typeof
       const report=await readChannelSeries(db,actor,asOf,acquisition,
         compensation?cases.map(c=>({...c,recipient:null})):cases,originals)
       const stages=new Map<number,Awaited<ReturnType<typeof compareRewards>>>()
-      const used=new Set<string>()
       if(compensation&&acquisition&&report.acquired!=='unknown'){
         const consistent=consistentContracts(cases)
+        const claim=partnerProofs(cases)
         for(const [i,row] of cases.entries()){
           const order=originals.get(row.target.dealId)
           if(!order||row.outcome?.state!=='recognized'||report.orders[i].channel==='unknown'||
             !consistent(row))continue
-          stages.set(i,await compareRewards(reader,db,actor,row,order,acquisition,used))
+          stages.set(i,await compareRewards(reader,db,actor,row,order,acquisition,claim))
         }
       }
       // The last payment read can overlap a correction to an earlier sale.

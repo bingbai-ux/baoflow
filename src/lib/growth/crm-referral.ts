@@ -259,10 +259,11 @@ export async function checkCrmReferralExclusion(db:Reader,actor:StaffScope,facts
 // Only the selected CRM contract is anchored here. A re-registration of
 // identical terms has a different candidate event and must be reviewed anew.
 export async function checkCrmPartnerTerm(db:Reader,actor:StaffScope,facts:Outcome,term:Term,
-  candidateId:string,reviewerId:string,termAuthor:string){
+  candidateId:string,reviewerId:string,termAuthor:string,evidenceVersion:number){
   if(!canonicalId(reviewerId)||reviewerId===actor.actorId||!canonicalId(candidateId))return false
   const {current,reviewerActive}=await readSource(db,actor,facts.ref.dealId,undefined,undefined,reviewerId)
-  return reviewerActive && current.lastAction==='candidate' && current.candidateId===candidateId &&
+  return reviewerActive && current.evidenceVersion===evidenceVersion &&
+    current.lastAction==='candidate' && current.candidateId===candidateId &&
     current.termAuthor===termAuthor &&
     [current.termAuthor,current.candidateAuthor].every(id=>id&&canonicalId(id)&&id!==reviewerId) &&
     sameTerm(facts.ref.dealId,current,facts,term)

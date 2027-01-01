@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import type { JobRequest } from '../../src/lib/contracts/work'
 import { readCampaignDisplay, readCampaignOutcome, type CampaignOutcomeSource } from '../../src/lib/growth/campaign-outcome'
-import { createCampaignCase,type CampaignCaseDisplay } from '../../src/lib/growth/campaign-case'
+import type { CampaignCaseDisplay, CampaignPublication } from '../../src/lib/growth/campaign-case'
 import type { CampaignRecords } from '../../src/lib/growth/campaign-records'
 import { createCaseOutcome,readCampaignPosting } from '../../src/lib/growth/case-outcome'
 import { databaseTime } from '../../src/lib/growth/clock'
@@ -26,7 +26,9 @@ type Execution=NonNullable<Awaited<ReturnType<CampaignRecords['media']>>>['execu
 type Draft=NonNullable<SalesQuota['expense']>&{amountJpy:number}
 type StaffDb=NonNullable<Awaited<ReturnType<Login>>>['db']
 type Issued=NonNullable<OutcomeRecords['issuedCosts']>
-type Viewer=Pick<CampaignOutcomeSource,'store'|'assets'> & {login:Login}
+type Viewer=Pick<CampaignOutcomeSource,'store'|'assets'> & {login:Login
+  summary(identify:Login,publication:CampaignPublication):Promise<CampaignCaseDisplay>
+}
 type Crm=Pick<ExerciseDB,'query'>
 type Production={
   drafts:readonly [Draft,Draft];invalidated:AbortSignal
@@ -554,21 +556,26 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
           assert.deepEqual([approvals,appointments,projected,agreements],[1,1,1,2])
           const {showCase}=production
           if(showCase){
-            const sessions=new Map([[directorId,viewer.login],[ownerId,access.owner.login],
-              [independent.actor,access.independent.login]])
-            let available:CampaignOutcomeSource|null=source
+            const sessions=new Map([[directorId,viewer],[ownerId,access.owner],[independent.actor,access.independent]])
+            let available:Pick<CampaignOutcomeSource,'scope'|'records'|'outcome'>|null={
+              scope:currentScope,records:latest,outcome:current}
+            const publish:CampaignPublication=async(actorId,id)=>{
+              assert.deepEqual([actorId,id],[directorId,dealId])
+              return {actorId,dealId,companyId,campaignId,campaignRevision:revision,invalidated:live,source:available}
+            }
+            assert.deepEqual(await viewer.summary(viewer.login,async()=>({
+              actorId:directorId,dealId,companyId,campaignId,campaignRevision:revision+1,
+              invalidated:live,source:available})),{state:'hidden'})
             // The bridge selects an existing session, never a role. Only
             // this view loses its source when the exercise withdraws it.
             const read=async(actor:string):Promise<CampaignCaseDisplay>=>{
               const session=sessions.get(actor)
               if(!session)return {state:'hidden'}
               const identify:Login=async()=>{
-                const actual=await session()
+                const actual=await session.login()
                 return actual?.actor===actor?actual:null
               }
-              const result=await createCampaignCase(async(staff,id)=>
-                staff.actor===directorId&&id===dealId?
-                  {actorId:directorId,dealId,companyId,invalidated:live,source:available}:null,identify)(dealId)
+              const result=await session.summary(identify,publish)
               assert.deepEqual(result,actor!==directorId?{state:'hidden'}:available?expected:{state:'hold'})
               return result
             }

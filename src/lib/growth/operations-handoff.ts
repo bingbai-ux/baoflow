@@ -84,7 +84,7 @@ function transferred({absent:a,recipient:r}:Replacement,current:Authority,detail
     !!p.evidence?.trim()&&p.evidence.trim()===prior.evidence
 }
 
-function inspect(actor:string,a:Authority,s:Snapshot,now:number){
+function inspect(actor:string,a:Authority,s:Snapshot,now:number,link?:Replacement){
   const {details:d,rows}=s
   const head=d.summary.next
   const active=d.tasks.filter(t=>t.threadId===a.threadId)
@@ -109,7 +109,7 @@ function inspect(actor:string,a:Authority,s:Snapshot,now:number){
       !!prior.ownerId&&prior.ownerId!==t.ownerId,takenAt:null,
     path:'/deals/'+a.dealId+'#handoff-'+a.dealId}
   const version=createHash('sha256').update(stableRecord([actor,a,s.version,t.openedAt,t.action,t.importance,
-    owner,prior?.id])).digest('hex')
+    owner,prior?.id,...(link?[link.absent]:[])])).digest('hex')
   if(a.state==='absent'){
     const p=a.transfer
     const substitute=staff(p.ownerId)
@@ -152,10 +152,11 @@ export function bindHandoff(source:HandoffSource|undefined,identify:typeof staff
       if(decision==='lookup'&&a.state==='absent')return hold('access')
       const verified=summary?await identify():session
       if(verified?.actor!==actor||grant.revoked.aborted)return hold('access')
-      const before=summary?await read(verified,dealId,a.salesId):null
-      if(summary&&(!before||before.details.summary.criteriaClient!==a.clientId))return hold('access')
-      // A page never selects 'replacement' itself. A transferred task
-      // needs its exact predecessor and a separate, live lookup grant.
+      // A connected absence roster governs the inbox and receipt as well
+      // as the case page. A direct #9 assignment has no absence record.
+      const checkThread=summary||(decision!=='lookup'&&!!source.replacement&&a.state!=='absent'&&a.taskId!==a.threadId)
+      const before=checkThread?await read(verified,dealId,a.salesId):null
+      if(checkThread&&(!before||before.details.summary.criteriaClient!==a.clientId))return hold('access')
       const transferredTask=before&&a.state!=='absent'&&inspect(actor,a,before,Date.now())?.next.reassigned
       const lookup=decision==='lookup'||!!transferredTask
       if(lookup&&!source.replacement)return hold('unavailable')
@@ -163,7 +164,7 @@ export function bindHandoff(source:HandoffSource|undefined,identify:typeof staff
       if(origin==='result-unknown')return hold('result-unknown')
       if(lookup&&(!origin||!(origin.revoked instanceof AbortSignal)||
         origin.revoked.aborted||origin.link.absent.ownerId===actor))return hold('access')
-      const link=origin&&structuredClone(origin.link)
+      const link=origin?structuredClone(origin.link):undefined
       const initial=before??await read(session,dealId,a.salesId)
       if(!initial||initial.details.summary.criteriaClient!==a.clientId)return hold('access')
       const confirmed=summary?await source.read(actor,dealId):null
@@ -185,21 +186,23 @@ export function bindHandoff(source:HandoffSource|undefined,identify:typeof staff
         const priority=summary&&operationsPriority(dealId,current.details,current.rows)
         if(priority)return actor===a.salesId?{status:'priority' as const,priority}:hold('access')
       }
-      const view=inspect(actor,a,current,Date.now())
+      const view=inspect(actor,a,current,Date.now(),link)
       if(!view)return hold('changed')
       if(lookup&&(!origin||!link||!view.next.reassigned||!transferred(link,a,initial.details)||
           !transferred(link,a,current.details)))return hold('changed')
-      if(summary||decision==='lookup'){
-        if(!lookup&&view.status!=='transfer'&&view.next.reassigned)return hold('changed')
-        return view
-      }
+      if(checkThread&&!lookup&&view.status!=='transfer'&&view.next.reassigned)return hold('changed')
+      if(summary||decision==='lookup')return view
       if(!decision)return view
       if(a.state==='taken'||!('version' in view)||view.status!==decision.kind||view.version!==decision.version)return hold('changed')
+      // The live predecessor is outside the ordinary task fingerprint.
+      // Verify it under the owner's lock and retain both grants until commit.
+      const revoked=origin?AbortSignal.any([grant.revoked,origin.revoked]):grant.revoked
       writing=true
-      const result=await source.commit(actor,structuredClone(a),grant.revoked,pinned=>{
-        const confirmed=inspect(actor,a,pinned,Date.now())
-        return !!confirmed&&'version' in confirmed&&confirmed.status===view.status&&confirmed.version===view.version&&
-          !grant.revoked.aborted&&same(grant.record,a)
+      const result=await source.commit(actor,structuredClone(a),revoked,pinned=>{
+        if(revoked.aborted||!same(grant.record,a)||
+          (link&&(!origin||!same(origin.link,link)||!transferred(link,a,pinned.details))))return false
+        const confirmed=inspect(actor,a,pinned,Date.now(),link)
+        return !!confirmed&&'version' in confirmed&&confirmed.status===view.status&&confirmed.version===view.version
       })
       if(result==='unavailable')return hold('unavailable')
       if(result==='changed'||result==='existing')return hold('changed')
@@ -219,13 +222,17 @@ export function bindHandoff(source:HandoffSource|undefined,identify:typeof staff
           return hold('result-unknown')
       }else{
         const fresh=await source.read(actor,dealId)
-        if(!fresh||fresh==='result-unknown'||!(fresh.revoked instanceof AbortSignal)||fresh.revoked.aborted||
-          fresh.record.requestId!==a.requestId||fresh.record.revision!==a.revision||
-          fresh.record.taskId!==a.taskId||fresh.record.threadId!==a.threadId||fresh.record.dealId!==dealId||
-          fresh.record.salesId!==a.salesId||fresh.record.ownerId!==actor||fresh.record.dueAt!==a.dueAt||
+        if(!fresh||fresh==='result-unknown'||!(fresh.revoked instanceof AbortSignal)||fresh.revoked.aborted)
+          return hold('result-unknown')
+        const retained=link?await source.replacement?.(actor,dealId):null
+        if((await identify())?.actor!==actor||fresh.revoked.aborted||
+          fresh.record.state!=='taken'||!same(fresh.record,{...a,state:'taken',takenBy:actor,takenAt:fresh.record.takenAt})||
           inspect(actor,fresh.record,after,Date.now())?.status!=='taken')return hold('result-unknown')
+        if(link&&(!origin||origin.revoked.aborted||!retained||retained==='result-unknown'||
+          !(retained.revoked instanceof AbortSignal)||retained.revoked.aborted||!same(retained.link,link)||
+          !transferred(link,fresh.record,after.details)))return hold('result-unknown')
       }
-      if((await identify())?.actor!==actor)return hold('result-unknown')
+      if(a.state==='absent'&&(await identify())?.actor!==actor)return hold('result-unknown')
       return {...internal,status:a.state==='absent'?'reassigned':'received',next:null} as const
     }catch{return hold(writing?'result-unknown':'unavailable')}
   }

@@ -62,6 +62,7 @@ export function connectIssuedCreativeService(session:CreativeSession,dealId:stri
   return connectCreativeService(session,{
     ...service,...bindings,
     get dispatch(){active();return selected},
+    get publication(){active();return service.publication},
     get quota(){active();return bindings.quota},
   },dealId,identify,{
     original:guarded(roster.original.bind(roster)),pin:guarded(roster.pin.bind(roster)),

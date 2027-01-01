@@ -16,9 +16,10 @@ import { buyer, lead, paperCup, sales } from './fixtures/standard-cup'
 function sample(){
   const scope=new AbortController(),approval=new AbortController(),payments=new AbortController()
   const control={owner:sales.actorId as string,role:'sales',permission:'allowed',reviewer:true,
-    cancelled:false,missing:false,agency:false,calls:0,orders:0,afterRead:()=>{}}
+    cancelled:false,missing:false,agency:false,calls:0,orders:0,evidenceVersion:1,afterRead:()=>{}}
   const product={sku:paperCup.sku,specRevision:paperCup.specRevision}
-  const acquisition=facts.ref
+  // The baseline in pair() uses facts.ref. Neither signed sale may reuse it.
+  const acquisition={...facts.ref,dealId:id(99),agreementId:id(100)}
   function instance(first:boolean){
     const ref=first?acquisition:{...acquisition,dealId:id(101),agreementId:id(102)}
     const target={lead:{...lead,version:8},dealId:ref.dealId,requestId:id(103),evidenceVersion:1}
@@ -107,7 +108,7 @@ function sample(){
     if(sql.includes('select l.source,ld.channel'))return {rows:[{source,channel:order===initial||control.agency?'assisted':'self'} as T]}
     assert.ok(sql.includes('sales_referral_terms')&&sql.includes('auth.uid()'))
     const stopped=control.cancelled&&order===repeat
-    return {rows:[{marker:'synthetic',permission,source,evidenceVersion:1,version:8,
+    return {rows:[{marker:'synthetic',permission,source,evidenceVersion:control.evidenceVersion,version:8,
       latest:1,retired:false,agreed:true,missing:false,basis:true,selected:stopped?null:1,
       coverage:stopped?null:'including_repeats',check:stopped?null:'verify',
       lastAction:stopped?'cancel_candidate':'candidate',lastRevision:1,candidateId:order===initial?id(132):id(133),
@@ -143,7 +144,7 @@ function sample(){
   const issued:SalesPartnerSource={ownerDb,history,review,payments:paid}
   const assigned=createSalesPartner(issued,identify)
   return {control,initial,repeat,scope,approval,payments,source,issued,run:()=>read(repeat.original.dealId),
-    assigned:()=>assigned(repeat.original.dealId),
+    assigned:(dealId=repeat.original.dealId)=>assigned(dealId),
     referrals:()=>createCaseInbox({ownerDb},identify).referralCases(lead.leadId)}
 }
 
@@ -306,43 +307,46 @@ test('営業代行は面談と成約支援の記録を分け、同じ条件の�
   assert.equal((await d.assigned()).status,'hold')
 })
 
-// Independent synthetic media attribution, statement and corrected expense
-// categories for the same repeat as the salesperson above. No live provider.
-function settlement(){
-  const d=sample()
-  const {claim,document}=d.repeat
+// Use the salesperson's order and two independent sources for both sales.
+// The director's synthetic expense lines belong to just the selected sale.
+function settlement(d=sample(),first=false){
+  const {claim,document}=first?d.initial:d.repeat
+  const record=(n:number)=>id(first?n+10:n)
+  const [referral,closing,ad,draft]=first?[601,602,603,604]:[701,702,703,704]
   const {target,outcome:sale}=claim
   const {ref,wonOn:day}=sale
   const {invoiceRevision}=document
   const directorId=director.actorId,ownerId=sales.actorId
-  const media={campaignId:id(160),revision:1,requestId:id(161),draftRevision:8,adoptedVersion:4,
-    adoptedSeal:'b'.repeat(64),evidenceId:id(162),costRevision:1,
+  const media={campaignId:record(160),revision:1,requestId:record(161),draftRevision:8,adoptedVersion:4,
+    adoptedSeal:(first?'a':'b').repeat(64),evidenceId:record(162),costRevision:1,
     executedAt:Date.parse(day+'T00:00:00Z'),observedAt:Date.parse(day+'T04:00:00Z')}
   const conversion={directorId,ownerId,target,ref,media}
   const expenses=[
-    {id:701,basis:'inGross' as const,jpy:56},{id:702,basis:'additional' as const,jpy:20},
-    {id:703,basis:'additional' as const,jpy:100},{id:704,basis:'additional' as const,jpy:20},
+    {id:referral,basis:'inGross' as const,jpy:first?60:56},{id:closing,basis:'additional' as const,jpy:20},
+    {id:ad,basis:'additional' as const,jpy:100},{id:draft,basis:'additional' as const,jpy:20},
   ]
-  const partner={evidenceId:id(131),saleRevision:1,reviewRevision:1,paymentRevision:2,entries:[
-    {contractId:id(12),confirmationId:id(137),scheduleId:id(141),receiptId:id(143),expenseId:701,basis:'inGross' as const},
-    {contractId:id(22),confirmationId:id(138),scheduleId:id(142),expenseId:702,basis:'additional' as const},
+  const partner={evidenceId:first?id(130):id(131),saleRevision:1,reviewRevision:1,paymentRevision:2,entries:[
+    {contractId:id(12),confirmationId:first?id(169):id(137),expenseId:referral,basis:'inGross' as const,
+      ...(first?{}:{scheduleId:id(141),receiptId:id(143)})},
+    {contractId:id(22),confirmationId:first?id(136):id(138),expenseId:closing,basis:'additional' as const,
+      ...(first?{}:{scheduleId:id(142)})},
   ]}
-  const charge={ownerId,jobId:'48',requestId:media.requestId,attempt:1,units:2,model:'synthetic',
-    confirmed:true,evidenceId:id(168),revision:1,amountJpy:20}
-  const creative={media:[{expenseId:703,basis:'additional' as const}],drafts:[{
-    requestId:media.requestId,evidenceId:charge.evidenceId,revision:1,expenseId:704,basis:'additional' as const}]}
+  const charge={ownerId,jobId:first?'47':'48',requestId:media.requestId,attempt:1,units:2,model:'synthetic',
+    confirmed:true,evidenceId:record(168),revision:1,amountJpy:20}
+  const creative={media:[{expenseId:ad,basis:'additional' as const}],drafts:[{
+    requestId:media.requestId,evidenceId:charge.evidenceId,revision:1,expenseId:draft,basis:'additional' as const}]}
   const stated=new AbortController(),signed=new AbortController()
   const statement={directorId,ownerId,period:{from:day,through:day},ref,invoiceRevision,partner,creative,
     saleRevision:1,revision:3,operationRevision:2,invalidated:stated.signal,
-    lines:[{...document.lines[0],bookedJpy:2433,costJpy:1800,returnedNetJpy:100}]}
+    lines:[{...document.lines[0],bookedJpy:first?2533:2433,costJpy:1800,returnedNetJpy:first?0:100}]}
   const signature={conversion:structuredClone(conversion),invoiceRevision,statementRevision:3,operationRevision:2,
     signature:'verified' as const,invalidated:signed.signal,partner:structuredClone(partner),creative:structuredClone(creative)}
   const bill={id:ref.agreementId,deal_id:ref.dealId,seq:ref.seq,revision:invoiceRevision,
     lines:structuredClone(document.lines),subtotal:2533,tax:254,total:2787}
   const cost={kind:'reconcile',complete:'yes',actual:'1700',additional:'20',storage:'0'}
   const work={day,firstDay:day,legacy:false,readOnly:false,complete:true,costs:cost,minutes:35,revision:2,history:[
-    {id:id(164),day,revision:2,kind:'reconcile',fields:cost},
-    {id:id(165),day,revision:1,kind:'work',minutes:35,fields:{kind:'work'},prior:null,replaced:null},
+    {id:record(164),day,revision:2,kind:'reconcile',fields:cost},
+    {id:record(165),day,revision:1,kind:'work',minutes:35,fields:{kind:'work'},prior:null,replaced:null},
   ]}
   function login(manager:boolean):OutcomeRecords['writer']{
     return (async()=>({actor:manager?directorId:d.control.owner,db:{
@@ -360,8 +364,8 @@ function settlement(){
     partner:d.issued,
     async history(manager,owner,key){
       assert.deepEqual([manager,owner,key],[director,sales,target])
-      return {acquisition:d.initial.claim.outcome.ref,
-        cases:[d.initial.claim,{...claim,expenses}],invalidated:d.scope.signal}
+      const history=await d.issued.history(owner,key)
+      return history&&{...history,cases:history.cases.map(row=>row.target.dealId===ref.dealId?{...row,expenses}:row)}
     },
     accounting:{async revision(){return statement.revision},async statement(){return statement}},
     async attribution(){return signature},
@@ -385,6 +389,39 @@ function settlement(){
   return {...d,expenses,partner,statement,signature,records,read,measure,media,withoutUsage}
 }
 
+test('G03→G07 | 同じ営業と管理者が初回の審査確定と一部返品後の再注文を別々に照合',async()=>{
+  const d=sample(),first=settlement(d,true),repeat=settlement(d)
+  const open=()=>d.assigned(d.initial.original.dealId)
+  const candidate=await open()
+  assert.ok(candidate.status==='observed'&&candidate.shares?.[0].stage==='candidate')
+  await assert.rejects(first.read)
+  // Independent synthetic confirmation of the first referral. A correction
+  // must reach the payment statement and signed posting before it can count.
+  const {claim,review,statement}=d.initial
+  claim.outcome.allocations[0].confirmationId=id(169)
+  review.entries[0].allocation.confirmationId=id(169)
+  review.entries[0].amountJpy=60
+  review.revision++
+  assert.equal((await open()).status,'hold')
+  statement.reviewRevision++
+  statement.revision++
+  const confirmed=await open()
+  assert.ok(confirmed.status==='observed'&&!confirmed.partialReturn&&!confirmed.canPay)
+  assert.deepEqual(confirmed.shares,[{service:'referral',stage:'confirmed'},{service:'closing',stage:'confirmed'}])
+  assert.doesNotMatch(JSON.stringify(confirmed),/Jpy|expenseId|partnerId|receiptId|contractId/)
+  await assert.rejects(first.read)
+  first.partner.reviewRevision++
+  first.partner.paymentRevision++
+  first.statement.revision++
+  first.signature.statementRevision++
+  first.signature.partner=structuredClone(first.partner)
+  assert.deepEqual(await first.measure(),{grossProfitJpy:733,acquisitionJpy:140,contributionJpy:593})
+  const returned=await d.assigned()
+  assert.ok(returned.status==='observed'&&returned.partialReturn&&!returned.canPay)
+  assert.deepEqual(returned.shares,[{service:'referral',stage:'paid'},{service:'closing',stage:'scheduled'}])
+  assert.deepEqual(await repeat.measure(),{grossProfitJpy:633,acquisitionJpy:140,contributionJpy:493})
+})
+
 test('G03→G07 | 再注文の返品100円、原価内紹介56円、別計上の成約支援20円。単一契約も一度だけ控除',async()=>{
   const d=settlement()
   const before=JSON.stringify([d.initial,d.repeat,d.statement])
@@ -400,6 +437,30 @@ test('G03→G07 | 再注文の返品100円、原価内紹介56円、別計上の
   d.partner.entries.pop()
   d.signature.partner=structuredClone(d.partner)
   assert.deepEqual(await d.measure(),{grossProfitJpy:633,acquisitionJpy:120,contributionJpy:513})
+})
+
+test('G03→G07 | 初回審査の失効後も再注文に確認番号を流用できず、許諾の版違いも保留',async()=>{
+  const d=settlement()
+  d.initial.review.assignment.active=false
+  // The contract explicitly covers repeat sales. Both orders include a
+  // 20-yen closing fee, each with its own confirmation after returns.
+  assert.equal((await d.assigned()).status,'observed')
+  assert.deepEqual(await d.measure(),{grossProfitJpy:633,acquisitionJpy:140,contributionJpy:493})
+  const previous=d.initial.claim.outcome.allocations[1].confirmationId
+  assert.ok(previous)
+  d.repeat.claim.outcome.allocations[1].confirmationId=previous
+  d.repeat.review.entries[1].allocation.confirmationId=previous
+  d.repeat.statement.schedules[0].confirmationId=previous
+  d.partner.entries[1].confirmationId=previous
+  d.signature.partner=structuredClone(d.partner)
+  const changed=settlement()
+  changed.control.evidenceVersion++
+  for(const entry of [d,changed]){
+    const result=await entry.assigned()
+    assert.equal(result.status,'hold')
+    assert.ok(!('shares' in result)&&!result.canPay)
+    await assert.rejects(entry.read)
+  }
 })
 
 test('G03→G07 | 原価内の紹介・媒体・制作は追加せず、同額でも別原本の支援料だけを控除',async()=>{
@@ -503,7 +564,7 @@ test('G03→G07 | 一部返品後の同額の受領訂正と予定の支払完�
   Object.assign(d.partner.entries[1],{receiptId:id(966)})
   d.signature.partner=structuredClone(d.partner)
   await assert.rejects(d.read)
-  d.partner.entries[0].receiptId=id(965)
+  Object.assign(d.partner.entries[0],{receiptId:id(965)})
   await assert.rejects(d.read)
   d.signature.partner=structuredClone(d.partner)
   assert.deepEqual(await d.measure(),expected)

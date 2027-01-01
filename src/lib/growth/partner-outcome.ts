@@ -10,7 +10,7 @@ import { requireActive } from './job-store'
 import { canonicalId } from './lead'
 import type { ReadIssuedOrderCosts } from './order-cost'
 import { ReferralAuthority, type ReferralReview } from './outcome'
-import { compareRewards,consistentContracts,type PartnerEvidence,type PartnerReader } from './partner'
+import { compareRewards,consistentContracts,partnerProofs,type PartnerEvidence,type PartnerReader } from './partner'
 import type { SalesPartnerSource } from './partner-orders'
 
 type Case=NonNullable<Awaited<ReturnType<PartnerReader['history']>>>['cases'][number]
@@ -95,16 +95,13 @@ export async function readPartnerPosting(records:PartnerRecords,db:Db,owner:Staf
     [posted.saleRevision,posted.reviewRevision,posted.paymentRevision].every(n=>amount(n)&&n>0))
   const issued=bindIssuedPartnerRecords(records,()=>({ref:sale.ref,
     edition:{invoiceRevision,saleRevision:posted.saleRevision},posting:posted}))
-  const used=new Set<string>()
+  const claim=partnerProofs(cases)
   const lines=new Map(expenses.map(e=>[e.id,e]))
   check(lines.size===expenses.length)
   for(const row of cases){
     if(row===selected)continue
     // A repeat may reuse the contract, never the original order's expense.
     check(!row.expenses?.some(e=>lines.has(e.id)))
-    const other=row.outcome
-    if(other?.referralReview)used.add(other.referralReview.evidenceId)
-    for(const a of other?.allocations??[])for(const id of [a.confirmationId,a.scheduleId,a.receiptId])if(id)used.add(id)
   }
   // compareRewards reads twice, separated by the current #9 term and
   // reviewer lookup. Keep both reads live through the final observation.
@@ -119,7 +116,7 @@ export async function readPartnerPosting(records:PartnerRecords,db:Db,owner:Staf
     check(data)
     verified=data
     return data
-  }},db,owner,selected,order,acquisition,used)
+  }},db,owner,selected,order,acquisition,claim)
   check(matched&&verified&&posted.entries.length===verified.entries.length)
   let additional=0
   for(const entry of verified.entries){

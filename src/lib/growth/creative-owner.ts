@@ -6,6 +6,7 @@ import type { StaffScope } from '../contracts/work'
 import type { Evidence } from '../leads/evidence'
 import { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
+import { createCampaignCase, type CampaignPublication } from './campaign-case'
 import type { CampaignRecords } from './campaign-records'
 import { salesClock } from './clock'
 import type { CreativeApprovalReader } from './creative-approval'
@@ -31,6 +32,7 @@ type Source=Readonly<{
 
 export interface AssignedCreative extends Omit<CreativeHost,'assignedClaim'|'resolve'|'resolveRecovery'|'report'|'measurement'|'accounting'> {
   records?:CampaignRecords
+  publication?:CampaignPublication
   assets?:CreativeAssetReader
   approval?:CreativeApprovalReader
   writer:Session
@@ -174,7 +176,35 @@ function connectOwner(service:AssignedCreative,dealId:string,identify:Session,as
     },
   }
   const worker=connectCreativeCase(host)
-  return {...worker,desk:createCaseCreativeHandoff(worker.store,identify,service.records,service.assets,service.approval),
+  const desk=createCaseCreativeHandoff(worker.store,identify,service.records,service.assets,service.approval)
+  // Resolve the existing creative appointment before opening accounting.
+  // This also covers a withdrawn statement (no source to reconcile).
+  const summary=createCampaignCase(async({actor},id,{client,owner})=>{
+    const {publication,approval,assets}=service
+    if(id!==dealId||!publication)return null
+    const current=await service.current(service.db,{actorId:actor,role:'admin'},dealId,false)
+    if(!current)return null
+    const {campaign,assignment,invalidated}=current
+    if(campaign.directorId!==actor||assignment.ownerId!==owner||assignment.target.dealId!==dealId||
+      assignment.target.lead.clientId!==client||assignment.reviewerId===actor||
+      !canonicalId(campaign.id)||!Number.isSafeInteger(campaign.revision)||campaign.revision<1)return null
+    requireActive(invalidated,campaign.invalidated)
+    const grant=await publication.call(service,actor,dealId)
+    if(!grant||grant.actorId!==actor||grant.dealId!==dealId||grant.campaignId!==campaign.id||
+      grant.campaignRevision!==campaign.revision)return null
+    const {source:issued,companyId,invalidated:withdrawn}=grant
+    const signal=AbortSignal.any([invalidated,campaign.invalidated,withdrawn])
+    const source=issued&&approval?{store:worker.store,approval,assets,
+      records:issued.records,scope:issued.scope,outcome:issued.outcome}:null
+    return {actorId:actor,dealId,companyId,invalidated:signal,get source(){
+      check(service.publication===publication&&grant.actorId===actor&&grant.dealId===dealId&&
+        grant.campaignId===campaign.id&&grant.campaignRevision===campaign.revision&&
+        grant.invalidated===withdrawn&&grant.companyId===companyId&&grant.source===issued&&
+        (!source||issued&&issued.records===source.records&&issued.scope===source.scope&&issued.outcome===source.outcome))
+      return source
+    }}
+  },identify)
+  return {...worker,desk:{...desk,summary:()=>summary(dealId)},
     reviewDesk(){
       const {recheck,decideRevision}=createCaseCreativeHandoff(worker.reviewStore(),identify)
       return {recheck,decideRevision}
@@ -194,7 +224,8 @@ export function connectCreativeService(session:CreativeSession,
   // to an ordinary claim. Existing isolated hosts omit this field entirely.
   const dispatch='dispatch' in service?bindCreativeDispatch(dealId,()=>service.dispatch):undefined
   const owner=connectRecoveryRoster(creativeWriter(session,service.retain.bind(service)),roster,dispatch?.match)
-  const worker=connectOwner({...service,...owner,get quota(){return service.quota??null}},dealId,identify,dispatch?.claim)
+  const worker=connectOwner({...service,...owner,get quota(){return service.quota??null},
+    get publication(){return service.publication}},dealId,identify,dispatch?.claim)
   if(!dispatch)return worker
   return {...worker,async produce(...args:Parameters<typeof worker.produce>){
     try{return await worker.produce(...args)}

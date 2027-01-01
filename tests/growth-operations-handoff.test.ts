@@ -134,7 +134,7 @@ test('保存応答が消えたら元の引取記録を再照会し、記録不�
   assert.equal(f.state.writes,1)
 })
 
-test('不在の元依頼から営業と新担当が同じ移管結果を確認する。移管と受領は別',async()=>{
+function replacementFixture(){
   const f=fixture()
   const {state,assignment}=f
   const old=state.details.recent[0]
@@ -145,12 +145,45 @@ test('不在の元依頼から営業と新担当が同じ移管結果を確認�
     operatorId:salesId,revision:'absence-1',transfer:{kind:'transfer',taskId:threadId,evidence:'非公開',
       party:'us',ownerId,action:state.task.action,dueAt,importance:state.task.importance}} as const
   const link={absent,recipient:assignment}
-  let unknown=false
+  const result={unknown:false}
   const provider:OperationsHandoffOwner={...f.owner,async replacement(actor,deal){
     assert.equal(deal,dealId)
     assert.ok(actor===salesId||actor===ownerId)
-    return unknown?'result-unknown':{link,revoked:revoked.signal}
+    return result.unknown?'result-unknown':{link,revoked:revoked.signal}
   }}
+  return {f,provider,link,old,revoked,result}
+}
+
+test('不在の移管版は通常の引取にも必須。前任記録の差し替えや失効時は保存しない',async()=>{
+  for(const change of ['missing','revised','revoked','history','unknown','after','received']){
+    const {f,provider,link,old,revoked,result}=replacementFixture()
+    const desk=f.desk(provider)
+    const offer=await desk.handoff(dealId)
+    assert.equal(offer.status,'take')
+    assert.deepEqual(offer,await desk.lookupReplacement(dealId))
+    if(change==='revised')Object.assign(link.absent,{revision:'absence-2'})
+    if(change==='revoked')f.state.pin=()=>revoked.abort()
+    if(change==='history')f.state.pin=()=>{old.evidence='他の理由'}
+    if(change==='unknown')result.unknown=true
+    if(change==='after')f.state.pin=()=>{result.unknown=true}
+    const answer=await f.save(offer.version,change==='missing'?f.owner:provider)
+    if(change==='after'||change==='unknown'){
+      assert.ok(answer.status==='hold'&&answer.reason==='result-unknown')
+      result.unknown=false
+    }else assert.equal(answer.status,change==='received'?'received':'hold',change)
+    const saved=change==='after'||change==='received'
+    if(saved){
+      assert.equal((await desk.lookupReplacement(dealId)).status,'taken')
+      assert.equal((await f.save(offer.version,provider)).status,'hold')
+    }
+    assert.equal(f.state.writes,saved?1:0,change)
+  }
+})
+
+test('不在の元依頼から営業と新担当が同じ移管結果を確認する。移管と受領は別',async()=>{
+  const {f,provider,link,old,revoked,result:origin}=replacementFixture()
+  const {state,assignment}=f
+  const {absent}=link
   const read=()=>f.desk(provider).lookupReplacement(dealId)
   const unavailable=await f.desk().lookupReplacement(dealId)
   assert.ok(unavailable.status==='hold'&&unavailable.reason==='unavailable')
@@ -173,10 +206,10 @@ test('不在の元依頼から営業と新担当が同じ移管結果を確認�
   assert.equal(result.status,'taken')
   assert.ok(result.next.takenAt&&result.next.reassigned)
   assert.doesNotMatch(JSON.stringify(result),/非公開|前任者|検収資料/)
-  unknown=true
+  origin.unknown=true
   const blocked=await read()
   assert.ok(blocked.status==='hold'&&blocked.reason==='result-unknown')
-  unknown=false
+  origin.unknown=false
   for(const changed of [{...link,recipient:{...assignment,requestId:id(15)}},
     {...link,absent:{...absent,requestId:id(16)}}]){
     const desk=f.desk({...provider,replacement:async()=>({link:changed,revoked:revoked.signal})})

@@ -65,7 +65,7 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
   let holdCommit=false,holdActions:unknown[]|undefined
   let transfer:AbortController|undefined
   function connection(identify:Identify,expected:StaffScope,edition=initial,assets?:AssignedCreative['assets'],
-    crm?:Pick<ExerciseDB,'query'>){
+    crm?:Pick<ExerciseDB,'query'>,publication?:AssignedCreative['publication']){
     const {assignment,event,writerLogin}=edition
     // These are synthetic source owners. Prove that the same transaction
     // passed through the existing providers, never that production holds locks.
@@ -139,7 +139,7 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       discard(){closed=true;discarded++},
     }
     const budget=quota?.read
-    const host:Parameters<typeof connectCreativeService>[1]={writer:writerLogin,records,assets,approval,
+    const host:Parameters<typeof connectCreativeService>[1]={writer:writerLogin,records,assets,approval,publication,
       async retain(tx,keys){
         assert.ok(active&&transaction===tx)
         const required=new Set<string>()
@@ -575,7 +575,9 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       assert.ok(placements&&readDrafts)
       const campaign=(crm:Pick<ExerciseDB,'query'>)=>{
         const subject=(login:Identify,user:StaffScope)=>({login,
-          store:connection(login,user,updated,undefined,crm).store,assets:createCreativeLibrary(inventory,login)})
+          store:connection(login,user,updated,undefined,crm).store,assets:createCreativeLibrary(inventory,login),
+          summary:(identify:Identify,publication:NonNullable<AssignedCreative['publication']>)=>
+            connection(identify,user,updated,createCreativeLibrary(inventory,identify),crm,publication).desk.summary()})
         return {approval:placements,usage:readDrafts,job:creativeTicket(updated.event,sales.actorId,campaignId),
           owner:subject(operator,sales),independent:subject(admin,reviewer),director:subject(manager,director)}
       }

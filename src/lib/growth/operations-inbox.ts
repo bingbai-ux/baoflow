@@ -99,10 +99,12 @@ export interface OperationsHandoffOwner {
   replacement?:HandoffSource['replacement']
   // Same authenticated transaction, pin #9's case, work, permissions and
   // assignment until commit. Save once by requestId using the owner's clock.
+  // Hold the supplied invalidation signal through commit. It also covers
+  // the independent predecessor when this is an absence replacement.
   // Roll back on error, invalidation or a different login. No transfer here.
   transaction?(actor:string,dealId:string,run:(pin:Readonly<{
     actor:string;original:Assignment;work:Work;receive(expected:Pending):Promise<Result>
-  }>)=>Promise<Result>):Promise<Result>
+  }>)=>Promise<Result>,revoked:AbortSignal):Promise<Result>
 }
 
 export function connectOperationsHandoff(owner:OperationsHandoffOwner,identify:typeof staffForLeads=staffForLeads){
@@ -139,7 +141,7 @@ export function connectOperationsHandoff(owner:OperationsHandoffOwner,identify:t
         const saved=await pin.receive(structuredClone(expected))
         if(revoked.aborted||original.revoked.aborted)throw Error('担当変更のため引取を保留しました')
         return saved
-      })
+      },revoked)
       if(!attempted&&result==='saved')throw Error('引取記録を再照会してください')
       return result
     },

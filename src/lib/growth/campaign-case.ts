@@ -5,7 +5,13 @@ import { readCampaignDisplay,type CampaignOutcomeSource } from './campaign-outco
 import { canonicalId } from './lead'
 
 type Login=NonNullable<Awaited<ReturnType<typeof staffForLeads>>>
-export type CampaignCaseResolver=(login:Login,dealId:string)=>Promise<Readonly<{
+// Accounting can select its own signed edition, never the campaign store,
+// the independent adoption decision or the source of the approved assets.
+export type CampaignPublication=(actorId:string,dealId:string)=>Promise<Readonly<{
+  actorId:string;dealId:string;campaignId:string;campaignRevision:number;companyId:string
+  invalidated:AbortSignal;source:Pick<CampaignOutcomeSource,'scope'|'records'|'outcome'>|null
+}>|null>
+export type CampaignCaseResolver=(login:Login,dealId:string,assignment:Readonly<{client:string;owner:string}>)=>Promise<Readonly<{
   actorId:string;dealId:string;companyId:string;invalidated:AbortSignal;source:CampaignOutcomeSource|null
 }>|null>
 type Matched=Extract<Awaited<ReturnType<typeof readCampaignDisplay>>,{state:'matched'}>
@@ -31,7 +37,7 @@ export function createCampaignCase(resolve:CampaignCaseResolver|null,identify=st
       const login=await identify()
       const initial=await assigned(login,dealId)
       if(!login||!initial||login.actor!==initial.actor)return hidden
-      const grant=await resolve(login,dealId)
+      const grant=await resolve(login,dealId,initial)
       if(!grant||!canonicalId(grant.companyId)||!(grant.invalidated instanceof AbortSignal))return hidden
       const {companyId,invalidated,source}=grant
       const active=()=>grant.actorId===initial.actor&&grant.dealId===dealId&&grant.companyId===companyId&&
