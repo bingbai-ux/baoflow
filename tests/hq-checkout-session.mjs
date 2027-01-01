@@ -11,7 +11,7 @@ import {join} from 'node:path'
 import {checkDocker,testEnv} from '../scripts/local-supabase-stack.mjs'
 import {bindPortalReorder} from '../src/lib/commerce/portal-reorder.ts'
 import {checkoutBuyerSql} from '../src/lib/commerce/checkout-originals.ts'
-import {bindBuyerSession,buyerSessionSql,initialBuyerLockSql} from '../src/lib/commerce/buyer-session.ts'
+import {bindBuyerSession,buyerSessionSql,initialBuyerLockSql,issuedReceiptSql} from '../src/lib/commerce/buyer-session.ts'
 import {initialDecisionDigest} from '../src/lib/commerce/checkout-binding.ts'
 import {initialConfirmationSql} from '../src/lib/commerce/checkout-issuer.ts'
 import {portalConfirmationSql} from '../src/lib/commerce/portal-issuer.ts'
@@ -355,6 +355,52 @@ async function lockedBuyer(db,assignment,first){
   requireFact(same(row,{actorId,clientId,sourceId,agreementId:first.a.id,
     agreementRevision:first.a.snapshot.revision,agreementUntil:first.a.expires_at}),'active buyer and quotation')
   return row
+}
+
+// One private, read-only projection of the #9 issuance. Run the actual
+// buyer-session checks. An issuance never establishes a second order.
+async function checkRetainedReceipt(login,buyer,subject,expected){
+  const {assignment,orderId,agreementId,agreementRevision,variantId,specRevision,quoteId}=subject
+  const {sourceId,clientId,actorId,dealId}=assignment
+  const params=[sourceId,clientId,actorId,dealId,orderId,agreementId,agreementRevision,variantId,specRevision,quoteId]
+  const invalidation=new AbortController()
+  await inSession(async db=>{
+    const lease=new AbortController()
+    let committed=false,reads=0,stage='login'
+    const opened=bindBuyerSession(login,{
+      now:Date.now,invalidated:lease.signal,
+      async begin(){requireFact(await db.query(start(assignment,true),'readonly buyer'),'buyer login')},
+      async query(sql,values){
+        if(sql===buyerSessionSql&&values===undefined)
+          return {rows:[await db.query('select to_jsonb(r) from ('+sql+') r','identity')]}
+        if(sql===portalBuyerSql&&same(values,params.slice(0,3))){
+          stage='original approval'
+          return {rows:[await db.query(boundStatement(sql,assignment),'accepted quotation')]}
+        }
+        stage='issuer projection'
+        requireFact(sql===issuedReceiptSql&&same(values,params),'only the original buyer, issue and approval')
+        const statement=sql.replace(/\$(\d+)\b/g,(_,n)=>{
+          const i=Number(n)-1
+          return i>=6&&i<=8?'('+json(params[i])+"#>>'{}')":uuid(params[i])
+        })
+        reads++
+        const rows=await db.query("select coalesce(jsonb_agg(r),'[]'::jsonb) from ("+statement+') r','retained issuance')
+        stage=rows.length===1?'one retained row':'missing or duplicate receipt'
+        return {rows}
+      },
+      async commit(){committed=await db.query('commit;select true','read commit')},
+      async rollback(){await db.query('rollback;select true','read rollback')},
+      discard(){lease.abort()},
+    })
+    const read=opened.issuedReceipt({subject,invalidated:invalidation.signal})
+    requireFact(typeof read==='function','assigned issue source')
+    const result=await read(buyer,sourceId,dealId)
+    requireFact(committed&&reads===1&&result&&!result.invalidated.aborted&&
+      same(result.record,{count:1,rows:[expected]}),'retained '+expected.status+' / '+stage)
+    invalidation.abort()
+    requireFact(result.invalidated.aborted&&reads===1,'prior grant closed')
+    lease.abort()
+  })
 }
 
 async function lockedOrder(db,assignment,first){
@@ -925,6 +971,8 @@ export async function verifyCustomerIssuer(ctx,buyer,session,first,after,origina
   requireFact(confirmed.issued?.requestId===receipt&&confirmed.issued.status==='accepted'&&
     confirmed.draft?.requestId===receipt&&same(confirmed.draft.lines,[terms.expected])&&
     confirmed.draft.dealId===assignment.dealId&&confirmed.edition===prior.edition,'paired confirmation')
+  const [{subject}]=terms.destination().rows
+  await checkRetainedReceipt(session,buyer,subject,confirmed.issued)
   // A persisted pair is not the second order used for channel reporting.
   // Run #18's assigned-buyer lookup on both cases under this same login.
   await inSession(async db=>{
@@ -947,6 +995,8 @@ export async function verifyCustomerIssuer(ctx,buyer,session,first,after,origina
   requireFact(same(cancelled,{...confirmed,issued:{...confirmed.issued,status:'cancelled'}})&&
     (await open(client).receipt()).state==='held'&&(await open(client).prepare()).state==='held'&&
     same(first,await originals(ctx)),'no reissue or order change')
+  await checkRetainedReceipt(client,buyer,subject,cancelled.issued)
+  console.log('PASS HQ issued receipt / original buyer on separate reader. Same acceptance and cancellation, no draft or price returned.')
   requireFact(same(service.audit(),{accepted:recovery?1:2,aborted:0,lost:recovery?1:0,errors:0}),'no extra issuance')
   requireFact(!(await client.auth.signOut({scope:'local'})).error,'second sign out')
   if(recovery)console.log('PASS HQ withdrawal / prior cancellation held with zero receipts inside rolled back savepoint. Issued first: lost reply, fresh lookup, exactly one confirmed record then one committed withdrawal. Inspection unchanged.')
