@@ -97,6 +97,7 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
         check(!done)
         const buyer=()=>assignmentDate(sql,owner,id)
         const updated=await buyer()
+        let factoryPage:string|undefined
         const read=async<K extends keyof CheckoutRecords>(kind:K):Promise<readonly CheckoutRecords[K][]>=>{
           const page=await host.current(sql,kind,id)
           check(page?.complete===true&&Array.isArray(page.rows)&&page.invalidated instanceof AbortSignal&&
@@ -105,7 +106,13 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
           signals.push(page.invalidated)
           until=Math.min(until,Date.parse(page.validUntil))
           active()
-          editions.push([kind,page.revision,page.validFrom,page.validUntil])
+          const edition=[kind,page.revision,page.validFrom,page.validUntil]
+          editions.push(edition)
+          if(kind==='factory'){
+            const version=stableStamp([edition,page.rows])
+            check(!factoryPage||factoryPage===version)
+            factoryPage=version
+          }
           return structuredClone(page.rows)
         }
         const purchase=one(await read('purchase'),()=>true)
@@ -127,6 +134,11 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
               amount(rates.direct)&&amount(rates.taxPercent)&&rates.taxPercent<=100)
           }
           const catalog=await read('catalog'),prices=await read('pricing')
+          const factoryOffer=async(ref:string)=>{
+            const row=one(await read('factory'),r=>r.offer.price?.factoryReviewId===ref)
+            check(subject(row))
+            return row.offer
+          }
           const reader=portalReader({
             purchase:async()=>purchase,
             async offer(_,key){
@@ -140,15 +152,23 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
               active()
               return {product,packing,price}
             },
-            async readFactoryOffer(ref){
-              const row=one(await read('factory'),r=>r.offer.price?.factoryReviewId===ref)
-              return subject(row)?row.offer:null
-            },
+            readFactoryOffer:factoryOffer,
           },now)
           const ctx=await reader.current(owner,id,deal)
           if(!ctx?.review)return ctx
           // Also bind the private editions stripped by the buyer projection.
-          return {...ctx,review:{...ctx.review,revision:stableStamp([updated,editions,review.revision])}}
+          return {...ctx,review:{...ctx.review,revision:stableStamp([updated,editions,review.revision])},
+            // The independent answer covers a complete price book. Recheck
+            // that exact publication, then return only the approved tiers.
+            async readFactoryOffer(ref,assigned){
+              check(factoryPage&&assigned.dealId===id&&sameBuyer(assigned.scope,owner))
+              const {offer}=one(ctx.choices,s=>s.offer.price?.factoryReviewId===ref)
+              const full=await factoryOffer(ref)
+              check(offer.price&&full.price)
+              const ids=new Set(offer.price.tiers.map(t=>t.quoteId))
+              return {...full,price:{...full.price,tiers:full.price.tiers.filter(t=>ids.has(t.quoteId))}}
+            },
+          }
         }
         let ctx=await resolve()
         let slot:Custody|undefined
@@ -170,6 +190,16 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
           const revision=stableStamp([ctx.review.revision,review.inspection,proof.validFrom,proof.validUntil])
           ctx={...ctx,review:{...ctx.review,revision}}
           slot=await initialConfirmation(locked,ctx,now,active)
+          // draftReceiver takes synchronous snapshots before and after
+          // staging. Only this transaction's pinned factory page qualifies.
+          const ref=ctx.choices[0].offer.price?.factoryReviewId
+          if(ref){
+            slot.tx.factoryVersions=(ids,assigned)=>{
+              active()
+              check(factoryPage&&assigned.dealId===id&&sameBuyer(assigned.scope,owner)&&same(ids,[ref]))
+              return new Map([[ref,factoryPage]])
+            }
+          }
         }
         active()
         const value=await run(ctx,slot)

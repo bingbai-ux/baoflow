@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { PGlite } from '@electric-sql/pglite'
 import { bindBuyerSession, buyerSessionSql, type BuyerConnection } from '../src/lib/commerce/buyer-session'
+import { initialConfirmationSql, type InitialPublicationAuthority } from '../src/lib/commerce/checkout-issuer'
 import { bindOwnerCheckout, checkoutBuyerSql, type CheckoutPublications, type CheckoutRecords } from '../src/lib/commerce/checkout-originals'
 import { createCheckoutPublications, type InitialCheckoutSources, type InitialDecision } from '../src/lib/commerce/checkout-publications'
 import { createCheckoutCustody, type InitialConfirmation, type InitialIssuer, type InitialIssuerRecord } from '../src/lib/commerce/checkout-custody'
@@ -453,6 +454,117 @@ test('same amount under a later inspection requires fresh confirmation and canno
   assert.equal((await ctx.open().cancel!(receipt.requestId)).state,'lookup')
   assert.deepEqual(ctx.saved.rows,before)
   assert.deepEqual([ctx.saved.saves,ctx.saved.cancels],[1,0])
+})
+
+test('顧客本人の初回入口で工場回答を再照合し、応答不明後に元票で照会・取消する',async()=>{
+  const ctx=reviewedProof()
+  const {pages,sources,proof}=ctx
+  const approval=pages.purchase.rows[0].review!.approval!
+  const {product,factory,price}=approval.adopted[0]
+  const factoryReviewId=crypto.randomUUID()
+  Object.assign(approval.editions,{factory:'F1'})
+  Object.assign(price,{factoryReviewId,minimumUnits:100})
+  Object.assign(pages.pricing.rows[0].price,{factoryReviewId,minimumUnits:100})
+  const offer=structuredClone({product,packing:factory.packing,price:pages.pricing.rows[0].price})
+  const answer={...pages.pricing,revision:'F1',rows:[{factoryId:factory.factoryId,offer}]}
+  const identity={...ctx.key,actorId,clientId,dealId}
+  let saved:InitialConfirmation|null=null,original:InitialReceiptTicket|undefined
+  let fault:'factory'|'reply'|null=null,rollbacks=0,discarded=0
+  const writes:string[]=[]
+  const permission=readPermission(()=>original,async()=>assert.fail('use the private issuer'))
+  const issue=new AbortController()
+  function connect(){
+    // Synthetic host and issuer only. Keep the original ticket separately
+    // from the current purchase decision, even after losing the reply.
+    let staged:InitialConfirmation|null=null,open=false,changed=false
+    const session:BuyerConnection={
+      now:sources.now,invalidated:new AbortController().signal,
+      async begin(){assert.ok(!open);open=true;changed=false;staged=structuredClone(saved)},
+      async query<T>(sql:string,params?:unknown[]){
+        assert.ok(open)
+        const row=(value:unknown)=>({rows:[structuredClone(value) as T]})
+        if(sql===buyerSessionSql)return row({...buyer,profileVersion:'1',backend:5,started:exerciseNow})
+        if(sql===checkoutBuyerSql){
+          assert.deepEqual(params,[dealId,clientId,actorId])
+          return row(ctx.state.buyer)
+        }
+        assert.equal(sql,initialConfirmationSql)
+        const [key,action,expected,next]=params!
+        assert.deepEqual(key,identity)
+        if(action==='save'||action==='cancel'){
+          assert.deepEqual(expected,staged)
+          assert.ok(!changed&&next)
+          changed=true
+          staged=structuredClone(next as InitialConfirmation)
+          writes.push(action)
+          if(fault==='factory')Object.assign(answer.rows[0].offer.price.tiers[0],{netJpy:1})
+        }else if(action==='receipt')assert.deepEqual(expected,original)
+        else assert.equal(action,'read')
+        return row({record:{...identity,confirmation:staged}})
+      },
+      async commit(){
+        assert.ok(open)
+        open=false
+        saved=staged
+        if(changed&&saved&&!original)original=receiptTicket(saved)
+        if(changed&&fault==='reply')throw Error('synthetic reply lost')
+      },
+      async rollback(){open=false;rollbacks++},
+      discard(){discarded++},
+    }
+    const shared=bindBuyerSession({...ctx.db,from:()=>assert.fail('unexpected table read')},session)
+    const authority:InitialPublicationAuthority={
+      async issuance(sql,owner,id){
+        assert.ok(shared.owns(sql))
+        assert.deepEqual([owner,id],[buyer,dealId])
+        return {key:identity,invalidated:issue.signal,purpose:'initial-confirmation',validUntil}
+      },
+      async proof(sql){assert.ok(shared.owns(sql));return proof},
+      original(sql,owner,id){assert.ok(shared.owns(sql));return permission.read.original(sql,owner,id)},
+      permit(sql,owner,id){assert.ok(shared.owns(sql));return permission.read.permit(sql,owner,id)},
+    }
+    const records={...sources,async factory(sql:Parameters<InitialPublicationAuthority['proof']>[0]){
+      assert.ok(shared.owns(sql))
+      return answer
+    }}
+    return (actor:string=actorId,company:string=clientId,issuer:InitialPublicationAuthority|null=authority)=>
+      shared.initial(dealId,actor,company,records,issuer)
+  }
+  const open=connect()
+  assert.equal((await open(clientId).inspect()).state,'blocked')
+  assert.equal((await open(actorId,actorId).inspect()).state,'blocked')
+  assert.equal(ctx.loads.length,0)
+  const preview=open(actorId,clientId,null)
+  assert.deepEqual(Object.keys(preview).sort(),['inspect','prepare'])
+  const initial=structuredClone(answer)
+  fault='factory'
+  const failed=await prepared({...ctx,open})
+  assert.notEqual((await failed.accept()).state,'review')
+  assert.deepEqual([rollbacks,saved,writes],[1,null,['save']])
+  answer.rows=initial.rows
+  fault='reply'
+  const a=await prepared({...ctx,open})
+  assert.equal((await a.accept()).state,'lookup')
+  assert.equal((await a.accept()).state,'lookup')
+  assert.equal((await open().receipt!()).state,'lookup')
+  assert.equal(discarded,1)
+  assert.ok(original)
+  fault=null
+  const again=connect()
+  const receipt={state:'review',requestId:original.requestId}
+  ctx.loads.length=0
+  assert.deepEqual(await again().receipt!(),receipt)
+  assert.deepEqual(ctx.loads,[])
+  assert.equal((await again().cancel!(crypto.randomUUID())).state,'lookup')
+  const cancelled={...receipt,state:'cancelled'}
+  assert.deepEqual(await again().cancel!(receipt.requestId),cancelled)
+  issue.abort()
+  pages.rights.status='withdrawn'
+  assert.deepEqual(await connect()().receipt!(),cancelled)
+  assert.equal((await connect()().cancel!(receipt.requestId)).state,'lookup')
+  permission.grant.abort()
+  assert.equal((await connect()().receipt!()).state,'lookup')
+  assert.deepEqual(writes,['save','save','cancel'])
 })
 
 // Independent provider contract, in-memory SQL only. The provider already

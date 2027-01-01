@@ -7,13 +7,14 @@ import { bindOwnerCheckout, checkoutBuyerSql } from './checkout-originals'
 import { createCheckoutPublications, type InitialCheckoutSources } from './checkout-publications'
 import type { CheckoutSession } from './customer-checkout'
 import { isRecord, requestNumber } from './draft'
-import { initialConfirmationSql } from './checkout-issuer'
+import { initialConfirmationSql, initialReceiptStore, type InitialPublicationAuthority } from './checkout-issuer'
 import { portalConfirmationSql } from './portal-issuer'
 import { createOwnerPortalAction, createPortalOwnerSource, portalBuyerSql, portalOrderSql,
   type PortalPublications } from './portal-originals'
 
 type Sql=Parameters<Parameters<PortalPublications['ownerDb']>[1]>[0]
 type PortalClient=Awaited<ReturnType<Parameters<typeof createOwnerPortalAction>[0]>>
+type InitialRecords=Omit<InitialCheckoutSources,'ownerDb'|'now'|'custody'|'recovery'>
 type Identity=ClientScope & {profileVersion:string;backend:number;started:string}
 
 // begin opens READ COMMITTED with the verified application principal.
@@ -160,6 +161,21 @@ export function bindBuyerSession(db:PortalClient,connection:BuyerConnection){
   const tx=createBuyerTransactions(db,connection)
   return {
     owns:tx.owns,
+    // One displayed checkout per server binding. The displayed identity
+    // can only narrow the signed-in buyer, never select an account. Only
+    // the host supplies the records and the independent issuing authority.
+    initial(dealId:string,displayedActor:string,displayedCompany:string,records:InitialRecords,
+      authority:InitialPublicationAuthority|null){
+      const store=authority&&initialReceiptStore(authority,tx.now)
+      const host=createCheckoutPublications({...records,now:tx.now,
+        custody:store?.custody,recovery:store?.recovery,
+        ownerDb(owner,run,validate){
+          check(owner.actorId===displayedActor&&owner.clientId===displayedCompany)
+          return tx.ownerDb(owner,run,validate)
+        },
+      })
+      return bindOwnerCheckout(db,dealId,host)
+    },
     checkout(dealId:string,sources:Omit<InitialCheckoutSources,'ownerDb'|'now'>|null){
       return bindOwnerCheckout(db,dealId,sources?createCheckoutPublications({...sources,...tx}):null)
     },
