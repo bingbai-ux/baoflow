@@ -7,10 +7,12 @@ import { customerWorkspace } from '../portal/customer-workspace'
 import { artworkId, artworkDigest, type Drawing } from '../process/artwork'
 import { cleanSpec, specIssues, type PackageSpec } from '../process/package-spec'
 import { validQuantity } from '../process/offer-format'
+import { readSupply } from '../process/supply-terms'
+import { namedPlace } from './factory-reply'
 import { readProductionCheck } from './packing-check'
 import { inspectQuoteCup, matchesCatalogMaterial, productTimestamp, type CupDetail, type CupMaterial, type CupRevision } from './catalog'
 import { draftFactoryCup, draftFactoryFilm, draftFilmCandidate, type CupCatalogCell, type CupCatalogRow, type FilmCatalogRow } from './catalog-evidence'
-import { selectedCupLine, type CupLineKey, type CupLineSelection } from './catalog-selection'
+import { selectedCupLine, selectedCupReply, type CupLineKey, type CupLineSelection } from './catalog-selection'
 import { selectedFilmLine, type FilmLineKey, type FilmSelection } from './film-order'
 
 type Located = CupCatalogRow<'approved'>
@@ -41,7 +43,12 @@ type Decision = Readonly<{
   action:'adopt'|'return'; reason:string|null
 }>
 type Entry<T> = Readonly<{ original:T; decision:Decision|null }>
-type Link = Readonly<{ key:CupLineKey; originalId:string; decisionId:string; packingRevision:string }>
+// The quote owner retains these references when the original answer is
+// selected. A PO or print lookup has its own independent confirmation.
+type Link = Readonly<{
+  key:CupLineKey; originalId:string; decisionId:string; packingRevision:string
+  reply?:Readonly<{salesId:string;invitationId:string;confirmationId:string;confirmationRevision:string}>
+}>
 interface CatalogDecisions<T extends CatalogBasis> {
   // Unique current decision and complete originals, never a cached last approval.
   read(id:string):Promise<Entry<T>|null>
@@ -448,25 +455,35 @@ export function bindCupCatalog(db:SupabaseClient, store?:CupCatalogStore|null) {
     try {
       if(typeof window!=='undefined' || !store)return held('source')
       const key={...selection}
-      const line=await selectedCupLine(db,key)
+      const selected=()=> 'quote' in key ? selectedCupReply(db,key) : selectedCupLine(db,key)
+      const line=await selected()
       if(!line)return held('selection')
       const links=structuredClone(await store.forQuote({...line.key}))
       const link=links?.[0]
       if(!Array.isArray(links) || links.length!==1 || !link || !same(link.key,line.key) ||
         !id(link.originalId) || !id(link.decisionId))return held('decision')
+      if('quote' in key){
+        // The immutable RFQ answer is identified by the invitation and
+        // the selected quote/price edition. Never disclose cost or terms.
+        if(!('invitationId' in line)||!('supply' in line)||!same(link.reply,{
+          salesId:line.actor,invitationId:line.invitationId,confirmationId:line.confirmationId,
+          confirmationRevision:line.revision}))return held('decision')
+        const terms=readSupply(line.supply)
+        if(!terms||!namedPlace(terms.named_place)||line.key.quantity<line.minimumUnits)return held('selection')
+      }
       const current=await load(link.originalId)
       if(!current)return held('source')
       const {checked,entry,content}=current
       if(checked.state==='held')return checked
       const {original,decision}=entry
-      if(decision?.action!=='adopt' || decision.id!==link.decisionId || decision.content!==content ||
+      if(decision?.action!=='adopt' || decision.reason!==null || decision.id!==link.decisionId || decision.content!==content ||
          original.row.factoryId!==line.key.factoryId || original.row.specRevision!==line.key.specRevision ||
          original.carton.packing.packingRevision!==link.packingRevision)return held('decision')
       if(!same(line.specification,original.product.specification) || !same(line.diagram,original.drawing))return held('specification')
       if(!matchesCupCarton(line,original.carton.packing,original.minimumUnits))return held('packing')
       if('order' in key && (await readProductionCheck(db,key)).packing.state!=='match')return held('packing')
       if(!same(links,await store.forQuote({...line.key})) || !await unchangedCup(entry,store) ||
-         !same(line,await selectedCupLine(db,key)) || !same(selection,key) || !currentCatalog(original))return held('changed')
+         !same(line,await selected()) || !same(selection,key) || !currentCatalog(original))return held('changed')
       return {state:'adopted',decisionId:decision.id,spec:checked.spec,...restricted} as const
     }catch{return held('source')}
   }

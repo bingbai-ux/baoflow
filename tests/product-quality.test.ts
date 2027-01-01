@@ -4,7 +4,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { renderToReadableStream } from 'react-dom/server'
 import { PurchaseSpec } from '../src/lib/product/purchase-spec'
 import { readPurchaseQuality, type CupQualitySource, type ReadQualityOriginals } from '../src/lib/product/quality'
-import { readCupFactoryFit } from '../src/lib/product/quality-quote'
+import { bindCupAllocation, readCupFactoryFit, type CupAllocationRecords } from '../src/lib/product/quality-quote'
 import { cupReplyExample } from './fixtures/product-reply'
 import { paperCup } from './fixtures/standard-cup'
 
@@ -208,6 +208,76 @@ function orderedCup(){
   const equipment={...proof,kind:'equipment' as const,auditId:audit.id,target}
   return {...base,archive,chosen,equipment,mark,answer,equipmentId,fix,retest,prevent}
 }
+
+test('発注時の割当と審査IDを独立した選定時資料に照合。現行評価だけで埋めず、撤回と担当変更を保留',async()=>{
+  const {db,deal,chosen,equipment,fix,retest,prevent}=orderedCup()
+  // Separate synthetic projections. Do not copy today's marks or the
+  // selected evidence from the argument of a read.
+  const link={allocation:{order_id:order,review_id:uid(108)},
+    review:{id:uid(108),factory_id:factory,revision:2,kind:'cup',unit:'個',decision:'approved'}}
+  const selected=structuredClone(chosen)
+  const request={actorId:actor,dealId:id,orderId:order}
+  const scope={...request,role:'sales' as const}
+  const first=new AbortController(),second=new AbortController()
+  let allocations=0,retained=0
+  const records:CupAllocationRecords={
+    async allocation(input){
+      assert.deepEqual(input,request)
+      allocations++
+      return {scope,complete:true,rows:[link],invalidated:second.signal}
+    },
+    async retained(input){
+      assert.deepEqual(input,request)
+      retained++
+      return {scope,complete:true,rows:[selected],invalidated:retained===1?first.signal:second.signal}
+    },
+  }
+  const current:CupQualitySource['current']=async()=>[chosen]
+  const check=(issuer:CupAllocationRecords|null,read=current)=>readPurchaseQuality(db,key,
+    async()=>[equipment,fix,retest,prevent],{current:read,allocated:bindCupAllocation(issuer)})
+  const linked=await check(records)
+  assert.equal(linked.state,'read')
+  assert.equal(linked.factoryTrace?.state,'linked')
+  assert.deepEqual([linked.manufacture,linked.ship,linked.purchase],[false,false,false])
+  assert.doesNotMatch(JSON.stringify(linked),/reviewId|review_id|sha256|equipmentId|actorId/)
+  assert.deepEqual([allocations,retained],[2,2])
+  for(const issuer of [null,{...records,allocation:async()=>null},{...records,retained:async()=>null}]){
+    const absent=await check(issuer)
+    assert.equal(absent.state,'read')
+    assert.equal(absent.factoryTrace?.selection,'unknown')
+    assert.deepEqual(absent.received,linked.received)
+  }
+  const previous=retained
+  for(const mismatch of [{allocation:{...link.allocation,review_id:uid(140)}},
+    {allocation:{...link.allocation,order_id:uid(141)}},{review:{...link.review,kind:'film'}}]){
+    const result=await check({...records,allocation:async()=>({
+      scope,complete:true,rows:[{...link,...mismatch}],invalidated:second.signal})})
+    assert.equal(result.state,'read')
+    assert.equal(result.factoryTrace?.state,'unknown')
+  }
+  assert.equal(retained,previous)
+  selected.target.factoryReview++
+  const changed=await check(records)
+  assert.equal(changed.state,'read')
+  assert.equal(changed.factoryTrace?.selection,'unknown')
+  selected.target.factoryReview--
+  selected.equipment.revision++
+  const newDossier=await check(records)
+  assert.equal(newDossier.state,'read')
+  assert.equal(newDossier.factoryTrace?.selection,'reapproval_required')
+  selected.equipment.revision--
+  retained=0
+  const withdrawn=await check(records,async()=>{
+    if(retained===2)first.abort()
+    return [chosen]
+  })
+  assert.equal(first.signal.aborted,true)
+  assert.equal(withdrawn.state,'held')
+  deal.sales_user_id=uid(142)
+  const count=allocations
+  assert.equal((await check(records)).state,'held')
+  assert.equal(allocations,count)
+})
 
 test('見積時の審査から発注時の割当・実使用設備・3便の再検査まで。工場・版の変更は再承認',async()=>{
   const {db,deal,archive,chosen,equipment,mark,answer,equipmentId,fix,retest,prevent}=orderedCup()

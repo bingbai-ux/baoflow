@@ -46,8 +46,9 @@ type Reapproval=Certificate & Coverage & Readonly<{
   decision:'approved'|'pending'|'rejected'; original:Allocation; current:Assessment
   reviewerId:string;authority:Authority
 }>
+type Retain=(valid:()=>boolean)=>void
 export type CupQualitySource=Readonly<{
-  allocated:(subject:OrderKey)=>Promise<readonly Allocation[]|null>
+  allocated:(subject:OrderKey,retain?:Retain)=>Promise<readonly Allocation[]|null>
   current:ReadCupFactoryEvidence
   reapproval?:(subject:OrderKey)=>Promise<readonly Reapproval[]|null>
   // Read the present appointment independently of the decision's saved copy.
@@ -58,6 +59,56 @@ const restricted={manufacture:false,purchase:false,publish:false} as const
 const stop=(reason:'selection'|'unknown'|'changed'|'expired'|'revoked'|'suspended'|'unsuitable'|'correction')=>
   ({state:'held',reason,priceComparison:false,...restricted} as const)
 const uuid=(v:unknown):v is string=>typeof v==='string'&&artworkId.test(v)
+
+// #9's private bao_supplier.allocations and reviews are not readable by
+// sales. The existing issuer must authorize this exact sales assignment
+// and project only their join. No role change or history-count fallback.
+type SupplierAllocation=Readonly<{
+  allocation:Readonly<{order_id:string;review_id:string}>
+  review:Readonly<{id:string;factory_id:string;revision:number;kind:string;unit:string|null;decision:string}>
+}>
+type Assigned<T>=Readonly<{
+  scope:OrderKey & {role:'sales'};complete:true;rows:readonly T[];invalidated:AbortSignal
+}>
+export interface CupAllocationRecords {
+  allocation(scope:OrderKey):Promise<Assigned<SupplierAllocation>|null>
+  // Independent, immutable quote-selection copy. Never today's assessment.
+  retained(scope:OrderKey):Promise<Assigned<Assessment>|null>
+}
+
+export function bindCupAllocation(records:CupAllocationRecords|null):CupQualitySource['allocated']{
+  const allocation=records?.allocation,retained=records?.retained
+  return async(subject,retain)=>{
+    if(typeof window!=='undefined'||!records||!allocation||!retained)return null
+    const {actorId,dealId,orderId}=subject
+    const key=Object.freeze({actorId,dealId,orderId})
+    if(!same(subject,key)||![actorId,dealId,orderId].every(uuid))return null
+    const scope={...key,role:'sales'}
+    const checks:(()=>boolean)[]=[]
+    function one<T>(page:Assigned<T>|null){
+      if(!page||!same(page.scope,scope)||page.complete!==true||!Array.isArray(page.rows)||page.rows.length!==1)return null
+      const {invalidated}=page
+      if(!(invalidated instanceof AbortSignal)||invalidated.aborted)return null
+      const row:T=structuredClone(page.rows[0])
+      checks.push(()=>page.invalidated===invalidated&&!invalidated.aborted&&same(page.scope,scope)&&
+        page.complete===true&&page.rows.length===1&&same(page.rows[0],row))
+      return row
+    }
+    const active=()=>records.allocation===allocation&&records.retained===retained&&checks.every(valid=>valid())
+    const link=one(await allocation.call(records,key))
+    if(!link?.allocation||!link.review||link.allocation.order_id!==orderId||!active())return null
+    const {id:reviewId,factory_id:factoryId,revision,kind,unit,decision}=link.review
+    if(!uuid(reviewId)||link.allocation.review_id!==reviewId||!uuid(factoryId)||!validQuantity(revision)||
+      kind!=='cup'||unit!=='個'||decision!=='approved')return null
+    // #9 enforces unique(factory_id,revision). The issuer's selection
+    // must name that very review before orderReview checks the signed line.
+    const selected=one(await retained.call(records,key))
+    if(!selected?.target?.key||selected.target.key.dealId!==dealId||selected.target.key.factoryId!==factoryId||
+      selected.target.factoryReview!==revision||selected.target.unit!==unit||!active())return null
+    retain?.(active)
+    return [{orderId,reviewId,factoryId,revision,kind,unit,decision,selected}]
+  }
+}
 
 async function current(db:SupabaseClient,selection:Parameters<typeof selectedCupReply>[1]){
   const row=await selectedCupReply(db,selection)
@@ -185,7 +236,7 @@ function authorized(record:Reapproval,active:readonly Authority[]|null,actorId:s
 // Called within readPurchaseQuality's two independently authenticated reads.
 // A link proves identity of the records only; it cannot approve any goods.
 export async function orderReview(db:SupabaseClient,source:CupQualitySource,marks:FactoryMarks,
-  scope:Pick<OrderScope,'actorId'|'companyId'|'purchase'> & Partial<Coverage>){
+  scope:Pick<OrderScope,'actorId'|'companyId'|'purchase'> & Partial<Coverage>,retain?:Retain){
   const {actorId,companyId,purchase:p}=scope
   const {dealId,orderId}=p
   const unknown={state:'unknown'} as const,changed={state:'reapproval_required'} as const
@@ -195,7 +246,7 @@ export async function orderReview(db:SupabaseClient,source:CupQualitySource,mark
   if(key.quoteId!==p.quoteId||key.factoryId!==p.factoryId||key.variantId!==p.variantId||
     key.specRevision!==p.specRevision||key.quantity!==p.quantity||p.unit!=='個'||
     row.revision!==p.agreementRevision)return changed
-  const original=structuredClone(await source.allocated({actorId,dealId,orderId}))
+  const original=structuredClone(await source.allocated({actorId,dealId,orderId},retain))
   if(!Array.isArray(original)||original.length!==1)return unknown
   const saved:Allocation=original[0]
   if(!saved?.selected?.target||!uuid(saved.reviewId)||!validQuantity(saved.revision))return unknown

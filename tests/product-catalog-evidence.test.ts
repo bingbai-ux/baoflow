@@ -3,7 +3,8 @@ import { test } from 'node:test'
 import { adoptedCup, book, otherId, digest, filmProposal } from './fixtures/product-adoption'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { CupDesigner } from '../src/components/product/cup-designer'
-import { buyer, factoryPacking, paperCup, priceBook } from './fixtures/standard-cup'
+import { cupReplyExample } from './fixtures/product-reply'
+import { buyer, factoryPacking, paperCup, priceBook, sales } from './fixtures/standard-cup'
 import { draftCupCatalog, type CupCatalogCell } from '../src/lib/product/catalog-evidence'
 import { bindCupCatalog, bindFilmCatalog, readCustomerCupQuote, readCustomerCupStudio, readPrintAdoption, type CupCatalogCandidate,
   type CupCatalogStore, type CustomerCupStudioSource, type FilmCatalogOriginal, type FilmCatalogStore } from '../src/lib/product/catalog-adoption'
@@ -232,8 +233,29 @@ test('登録済み紙カップの図面と許可は別版に追加し、採用�
     from:()=>({select:()=>({eq:()=>({count:1,data:[{id:actor,role}]})})})} as unknown as SupabaseClient
   type Entry=NonNullable<Awaited<ReturnType<CupCatalogStore['read']>>>
   const records=new Map<string,Entry>()
-  const line={dealId:id(24),companyId:buyer.clientId,factoryId:base.row.factoryId,productId:id(25),
-    variantId:id(26),specRevision:base.row.specRevision,quoteId:id(27),priceRevision:id(28),quantity:100}
+  const {dealId,productId,variantId,reply,selected}=cupReplyExample
+  const line={dealId,companyId:buyer.clientId,factoryId:base.row.factoryId,productId,
+    variantId,specRevision:base.row.specRevision,quoteId:selected.quoteId,priceRevision:priceBook.priceRevision,quantity:100}
+  // Independent sales fixture. Its retained RFQ and confirmation IDs are
+  // not populated from the live reply at lookup time.
+  const pinReply={salesId:sales.actorId,invitationId:id(31),confirmationId:id(32),confirmationRevision:id(33)}
+  const selection={id:dealId,quote:selected.quoteId}
+  const answer={...cupReplyExample.line,supply_terms:{...cupReplyExample.line.supply_terms,valid_until:'2099-12-31'}}
+  const quote={...reply,status:'drafting',source_type:'rfq_response',factory_unit_price_usd:answer.unit_price_usd,
+    line:answer,invitation:id(31)}
+  const user={id:sales.actorId,role:'sales'}
+  const deal={id:dealId,sales_user_id:String(user.id),client_id:buyer.clientId,archived_at:null}
+  const variant={id:variantId,product_id:productId,spec_revision:paperCup.specRevision,quantity_unit:'個',
+    requested_quantities:[100],specification:structuredClone(paperCup.specification)}
+  const state={latestId:id(32),revision:id(33),current:true,stale:false,items:[{variant_id:variantId,
+    spec_revision:paperCup.specRevision,quantity_unit:'個',quantities:[100],
+    specification:structuredClone(paperCup.specification),diagram:structuredClone(original.drawing)}]}
+  const rows={profiles:user,deals:deal,deal_quotes:quote,deal_product_variants:variant}
+  const staff={auth:{getUser:async()=>({data:{user}})},
+    from:(table:keyof typeof rows)=>({select(){return this},eq(){return this},count:1,data:[rows[table]]}),
+    rpc:(name:string)=>{assert.equal(name,'phase1_confirmation_state');return {data:state}},
+  } as unknown as SupabaseClient
+  let retained=false
   const store:CupCatalogStore={
     proposal:async key=>key===proposal.id?proposal:null,
     read:async key=>records.get(key)??null,
@@ -251,7 +273,7 @@ test('登録済み紙カップの図面と許可は別版に追加し、採用�
     async forQuote(){
       const decision=records.get(next.id)?.decision
       return linked&&decision?[{key:line,originalId:next.id,decisionId:decision.id,
-        packingRevision:next.carton.packing.packingRevision}]:null
+        packingRevision:next.carton.packing.packingRevision,...(retained?{reply:pinReply}:{})}]:null
     },
   }
   const {candidate,review}=bindCupCatalog(db,store)
@@ -285,12 +307,32 @@ test('登録済み紙カップの図面と許可は別版に追加し、採用�
   const pin={decision,shapeRevision:studio.shapeRevision}
   assert.equal(await readPrintAdoption(store,line,pin),null)
   linked=true
+  const checkReply=()=>bindCupCatalog(staff,store).read(selection)
+  assert.equal((await checkReply()).state,'held')
+  retained=true
+  assert.equal((await bindCupCatalog(db,store).read(selection)).state,'held')
+  const matched=await checkReply()
+  assert.equal(matched.state,'adopted')
+  assert.equal(matched.decisionId,decision.id)
+  assert.deepEqual([matched.manufacture,matched.purchase,matched.publish],[false,false,false])
+  assert.doesNotMatch(JSON.stringify(matched),/invitation|factoryId|unit_price|named_place|sha256|salesId/)
+  for(const [record,patch] of [[quote,{invitation:id(34)}],[quote,{price_revision:id(35)}],
+    [quote,{factory_unit_price_usd:0.2}],[answer,{gross_weight_kg:1.39}],[answer,{carton_w_cm:24}],
+    [state,{revision:id(36)}],[state,{latestId:id(37)}],[pinReply,{salesId:id(38)}],
+    [deal,{sales_user_id:id(39)}]] as const){
+    const before={...record}
+    Object.assign(record,patch)
+    assert.equal((await checkReply()).state,'held')
+    Object.assign(record,before)
+  }
+  assert.deepEqual(await checkReply(),matched)
   const proof=await readPrintAdoption(store,line,pin)
   assert.ok(proof)
   assert.deepEqual(proof.master.carton,base.carton)
   assert.deepEqual(proof.master.detail.material,material)
   assert.equal(await proof.recheck(),true)
   records.set(base.id,{original:{...base,pdf:null},decision:null})
+  assert.equal((await checkReply()).state,'held')
   assert.equal(await proof.recheck(),false)
   records.set(base.id,{original:{...base,current:false},decision:null})
   assert.equal(await readPrintAdoption(store,line,pin),null)

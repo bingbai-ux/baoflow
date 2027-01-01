@@ -103,7 +103,7 @@ function inspection(po: Purchase, qc: History, order: StaffOrder) {
 }
 
 async function records(db: SupabaseClient, po: Purchase, owner: Awaited<ReturnType<typeof assigned>>,
-  readOriginals?: ReadQualityOriginals | null, source?: CupQualitySource | null) {
+  retain: (valid: () => boolean) => void, readOriginals?: ReadQualityOriginals | null, source?: CupQualitySource | null) {
   const [choices, qc, queue, lots, samples] = await Promise.all([
     db.rpc('phase1_factory_choices', {}, exact).select('id,marks').eq('id', po.factory_id),
     db.rpc('factory_qc_context', { p_order_id: po.id }),
@@ -193,7 +193,7 @@ async function records(db: SupabaseClient, po: Purchase, owner: Awaited<ReturnTy
   // A delivery follow-up does not settle a separate rejection in factory QC.
   const prevention = !incident ? 'no_recorded_issue' : !rejection &&
     shipments.every(p => !p.hadDefects || p.prevention === 'linked') ? 'linked' : 'unverified'
-  const review = source && po.kind === 'cup' ? await orderReview(db, source, marks, { ...scope, shipments: releases }) : null
+  const review = source && po.kind === 'cup' ? await orderReview(db, source, marks, { ...scope, shipments: releases }, retain) : null
   // A matching factory is insufficient. Each actual lot must refer to
   // the same audit, equipment and certificate edition. Keep the physical
   // acceptance and corrective history readable even when reapproval is due.
@@ -283,9 +283,12 @@ export async function readPurchaseQuality(db: SupabaseClient, selection: Product
   try {
     const owner = await assigned(db, key)
     const po = await purchase(db, key)
-    const before = structuredClone(await records(db, po, owner, readOriginals, source))
-    if (!same(before, await records(db, po, owner, readOriginals, source)) || !same(po, await purchase(db, key)) ||
-      !same(owner, await assigned(db, key)) || !same(selection, key)) return held
+    // Keep both private allocations live through the last assignment read.
+    const checks: (() => boolean)[] = []
+    const read = () => records(db, po, owner, valid => checks.push(valid), readOriginals, source)
+    const before = structuredClone(await read())
+    if (!same(before, await read()) || !same(po, await purchase(db, key)) ||
+      !same(owner, await assigned(db, key)) || !same(selection, key) || !checks.every(valid => valid())) return held
     return before.result
   } catch {
     return held
