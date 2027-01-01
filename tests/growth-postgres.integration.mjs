@@ -51,6 +51,7 @@ const {claimDraft,currentEvent,currentRecord,exerciseConnection,isolatedJob,setu
 const {growthCrmCommands}=require('./fixtures/growth-crm.ts')
 const {openCrmDraft,nextFollow,sharedRecipient}=require('./fixtures/growth-crm-save.ts')
 const {CrmReadError}=require('../src/lib/growth/crm.ts')
+const {readCrmAccount}=require('../src/lib/growth/crm-account.ts')
 const {salesClock}=require('../src/lib/growth/clock.ts')
 const {id,pilot,mockPlanner,accepted,reviewer,alternateIdentity,director,datedOutcome,campaignCosts}=require('./fixtures/growth.ts')
 const {costStore,installCosts,propose,funds}=require('./fixtures/growth-costs.ts')
@@ -539,6 +540,15 @@ async function crmWithdrawal(project,scenario='handoff'){
       client_id:lead.clientId,source:'sales',title:'別の相談から停止'})
     const another={...lead,leadId:other.lead_id,version:other.version}
     assert.notEqual(another.leadId,lead.leadId)
+    if(scenario==='project'){
+      step='annual account evidence under the assigned salesperson before any draft'
+      const evidence=await readCrmAccount(left,sales,sample.target.dealId)
+      assert.deepEqual(evidence,{status:'hold',companyNameMatched:true,leadVersion:lead.version,
+        evidenceVersion:1,declaredAnnualJpy:null,annualUnits:null,annualSpendJpy:null,potentialJpy:null,
+        missing:['corporationNumber','signal','annual','reference','annualSpendJpy','declaredAnnualJpy'],
+        canContact:false,canOrder:false})
+      assert.deepEqual(await readCrmAccount(right,sales,sample.target),evidence)
+    }
     // Private archive writer only. auth.uid() remains the assigned sales owner.
     await first.sql('reset role')
     step='CRM draft claim'
@@ -584,6 +594,8 @@ async function crmWithdrawal(project,scenario='handoff'){
       assert.equal(await writer.growth(sales,lead),'allowed')
       assert.deepEqual(await receipt(left),{...saved,held:true})
       await assert.rejects(view())
+      await assert.rejects(readCrmAccount(right,sales,sample.target.dealId),
+        error=>error instanceof CrmReadError && error.reason==='mismatch')
       assert.equal(await first.sql("select count(*) from bao_jobs.work"),'1')
       assert.deepEqual(await receipt(left),{...saved,held:true})
       return
@@ -643,7 +655,7 @@ async function crmWithdrawal(project,scenario='handoff'){
 await isolated(crmWithdrawal)
 console.log('PASS CRM save: transfer rollback, cross-company shared contact timeout and cross-enquiry stop commit, 3 verified waits. One completed draft, original verdict preserved, 0 handoffs even after regrant. Sandbox removed.')
 await isolated(project=>crmWithdrawal(project,'project'))
-console.log('PASS CRM assignment / one handoff waited for a separate project transfer. Enquiry still allowed, original verdict preserved, no handoff or reopening.')
+console.log('PASS CRM assignment / missing annual amount held before draft. After transfer no account read, handoff or reopening. Enquiry allowed, original verdict preserved.')
 await isolated(project=>crmWithdrawal(project,'reopen'))
 console.log('PASS CRM reopen: waited for #9 stop rollback and commit on another enquiry. Original review preserved, no text after stop or regrant. Sandbox removed.')
 await isolated(marketing)

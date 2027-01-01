@@ -6,6 +6,20 @@ import { canonicalId, type Opportunity } from './lead'
 // This read does not enqueue a job or grant permission to contact anyone.
 type Reader = {query<T>(sql:string,values:(string|number)[]):Promise<{rows:T[]}>}
 export type CrmTarget = Readonly<{lead:LeadRef;requestId:string;dealId:string;evidenceVersion:number}>
+// Shared by the inbound account check and the optional #11 draft lookup.
+// $1 is the selected deal, $2 the current sales owner. Only newly created
+// projects carry both initial events. Later links have a separate path.
+export const assignedProjectFrom=`
+    from public.deals d
+    join public.profiles p on p.id=d.sales_user_id and p.id=auth.uid() and p.role='sales'
+      and d.id=$1 and p.id=$2 and d.archived_at is null
+    join public.sales_lead_deals ld on ld.deal_id=d.id
+    join public.sales_leads l on l.id=ld.lead_id and l.owner_id=p.id and l.client_id=d.client_id
+    join public.sales_lead_events o on o.lead_id=l.id and o.version=1 and o.action='open'
+      and o.actor_id=l.created_by and o.created_at=l.created_at
+    join public.sales_lead_events b on b.lead_id=l.id and b.action='project' and b.deal_id=d.id
+      and b.actor_id=ld.linked_by and b.created_at=ld.linked_at and b.version<=l.version`
+
 type Row = {
   intakeOn:string;intakeOwner:string;owner:string;permission:GrowthDecision
   evidenceVersion:number;recordedAt:string|null

@@ -1,6 +1,6 @@
 import { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
-import { CrmReadError, type readCrmFields } from './crm'
+import { assignedProjectFrom, CrmReadError, type readCrmFields } from './crm'
 import { createSalesDesk, hold, type DeskServices, type DeskReceipt, type DeskStatus, type DeskView } from './desk'
 import { readSalesIntake, readSalesTask } from './intake'
 import { canonicalId } from './lead'
@@ -23,16 +23,9 @@ type Receipt={
 const lookup=`
   select l.id as lead_id,l.client_id,d.contact_id,l.version,
          o.request_id as intake_id,j.request_id as draft_id
-    from public.deals d
-    join public.profiles p on p.id=d.sales_user_id and p.id=auth.uid() and p.role='sales'
-    join public.sales_lead_deals ld on ld.deal_id=d.id
-    join public.sales_leads l on l.id=ld.lead_id and l.owner_id=p.id and l.client_id=d.client_id
-    join public.sales_lead_events o on o.lead_id=l.id and o.version=1 and o.action='open'
-      and o.actor_id=l.created_by and o.created_at=l.created_at
-    join public.sales_lead_events b on b.lead_id=l.id and b.action='project' and b.deal_id=d.id
-      and b.actor_id=ld.linked_by and b.created_at=ld.linked_at and b.version<=l.version
+  ${assignedProjectFrom}
     join bao_jobs.work j on j.kind='draft' and j.owner_id=p.id and j.source_id=l.id and j.revision=l.version
-   where d.id=$1 and p.id=$2 and d.archived_at is null limit 2`
+   limit 2`
 
 export type CaseVersion=Readonly<{revision:number;draftVersion:string}>
 type Action={kind:'open'|'status'|'openReview'}|{kind:'review';version:CaseVersion;review:Review}|
