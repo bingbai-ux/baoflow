@@ -267,6 +267,8 @@ test('原価の発行元不明・訂正の欠落や取違え・再読時の差�
   const edits:((x:Example)=>void)[]=[
     x=>x.records.publisher={id:'other',originals:async()=>x.originals},
     x=>x.records.publisher={id:'cost-office',originals:async()=>null},
+    x=>x.records.costs=async()=>{x.records.costs=async()=>x.ledger;return x.ledger},
+    x=>Object.assign(x.history[0].line,{invoiceDigest:'c'.repeat(64)}),
     x=>x.history.shift(),
     x=>x.history.push(x.history[0]),
     x=>x.history[1]={...x.history[1],replaces:'b-1'},
@@ -325,6 +327,7 @@ test('G07/K08 営業と異なる管理者に発行した対象期間・成約だ
   // A replaced cost must not claim the other PO's document or settlement.
   const other=x.postings[1]
   for(const change of [{settlementId:other.settlementId},{invoiceDigest:other.invoiceDigest},
+    {invoiceDigest:'c'.repeat(64)},{invoiceVersion:2,invoiceDigest:'missing'},
     {journalId:other.settlementId},{settlementId:other.journalId}]){
     const versions=x.history.map((row,i)=>i?row:{...row,line:{...row.line,...change}})
     const publisher={id:release.publisherId,originals:async()=>({...x.originals,versions})}
@@ -345,8 +348,10 @@ test('G07/K08 営業と異なる管理者に発行した対象期間・成約だ
   release.revision++
   assert.equal(await read(actor,scope),null)
   release.revision--
-  x.history.push({issueId:'a-3',status:'issued',replaces:'a-2',line:{...x.postings[0],revision:3}})
-  x.postings[0].revision=3
+  // A corrected bill, at the same cost, is legitimate with its own edition
+  // and a matching issue and viewing approval. Preserve both earlier bills.
+  Object.assign(x.postings[0],{revision:3,invoiceVersion:2,invoiceDigest:'c'.repeat(64)})
+  x.history.push({issueId:'a-3',status:'issued',replaces:'a-2',line:{...x.postings[0]}})
   assert.equal(await read(actor,scope),null)
   issue[0].issueId='a-3'
   release.revision++

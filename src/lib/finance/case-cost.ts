@@ -60,6 +60,21 @@ function capture<T extends {invalidated:AbortSignal}>(value:T|null){
   return {invalidated,data:structuredClone(data)}
 }
 
+// A direct case review and a separately authorised publication must both
+// re-read the same accounting owners. Never switch to a replacement reader
+// mid-review, even when it returns the same amount and publisher ID.
+function costReaders(records:Pick<CaseCostRecords,'publisher'|'costs'>){
+  const {publisher,costs}=records
+  check(publisher&&id(publisher.id),reason)
+  const {id:issuer,originals}=publisher
+  const current=()=>records.publisher===publisher&&publisher.id===issuer&&
+    publisher.originals===originals&&records.costs===costs
+  return {issuer,current,
+    costs(...args:Request){check(current(),reason);return costs.call(records,...args)},
+    originals(...args:Request){check(current(),reason);return originals.call(publisher,...args)},
+  }
+}
+
 function matchOriginals(issuer:string,originals:Omit<CostOriginals,'invalidated'>,costs:Omit<PostedCosts,'invalidated'>){
   const {versions,publisherId,...scope}=originals,{lines,...expected}=costs
   check(id(issuer)&&publisherId===issuer&&same(scope,expected)&&Array.isArray(versions),reason)
@@ -69,9 +84,10 @@ function matchOriginals(issuer:string,originals:Omit<CostOriginals,'invalidated'
   // Neither may support another order, even via a superseded issue. This
   // checks the publication itself without borrowing the seller's PO access.
   const settlements=new Map<string,string>(),documents=new Map<string,string>()
-  function retain(owners:Map<string,string>,reference:string,orderId:string){
-    check(id(reference)&&(!owners.has(reference)||owners.get(reference)===orderId),reason)
-    owners.set(reference,orderId)
+  const editions=new Map<string,string>()
+  function retain(owners:Map<string,string>,reference:string,owner:string){
+    check(id(reference)&&(!owners.has(reference)||owners.get(reference)===owner),reason)
+    owners.set(reference,owner)
   }
   for(const version of [...versions].sort((a,b)=>a.line.revision-b.line.revision)){
     const {line,issueId,replaces,status}=version
@@ -80,12 +96,15 @@ function matchOriginals(issuer:string,originals:Omit<CostOriginals,'invalidated'
       line.revision===(prior?.line.revision??0)+1&&line.status==='posted'&&id(line.orderId)&&
       line.journalId!==line.settlementId&&!settlements.has(line.journalId)&&!journals.has(line.settlementId)&&
       (!prior||prior.line.quoteId===line.quoteId&&prior.line.invoiceId===line.invoiceId)&&
-      amount(line.invoiceVersion,1)&&isoDay(line.postedOn)&&
+      id(line.invoiceId)&&amount(line.invoiceVersion,1)&&/^[a-f0-9]{64}$/.test(line.invoiceDigest)&&isoDay(line.postedOn)&&
       line.postedOn<=scope.period.through&&(amount(line.netJpy)||line.netJpy===null),reason)
     issued.add(issueId)
     retain(journals,line.journalId,line.orderId)
     retain(settlements,line.settlementId,line.orderId)
     retain(documents,line.invoiceDigest,line.orderId)
+    // A cost correction can keep the bill or cite a new edition. It cannot
+    // silently replace the file for the same order, invoice and edition.
+    retain(editions,stableSnapshot([line.orderId,line.invoiceId,line.invoiceVersion]),line.invoiceDigest)
     latest.set(line.orderId,version)
   }
   check(latest.size===lines.length,reason)
@@ -127,20 +146,18 @@ export function createCostCheckedAccounting(db:SupabaseClient,records:CaseCostRe
         l.bookedJpy<=l.net_jpy-l.returnedNetJpy),reason)
       need='costs'
       check(snapshot.lines.every(l=>amount(l.costJpy)||(requested&&l.costJpy===null)),reason)
-      const publisher=records.publisher
-      check(publisher&&id(publisher.id),reason)
-      const issuer=publisher.id
-      const current=await records.costs(...args)
+      const source=costReaders(records)
+      const current=await source.costs(...args)
       check(current&&current.complete===true&&current.kind==='cost-of-sales'&&current.currency==='JPY'&&
         current.tax==='excluded',reason)
       const {invalidated:costLive,data:costs}=capture(current)
-      const original=capture(await publisher.originals(...args))
+      const original=capture(await source.originals(...args))
       need='mismatch'
       check(costs.directorId===scope.actorId&&same(costs.ref,ref)&&same(costs.period,args[2])&&
         costs.companyId===scope.issuerId&&costs.invoiceRevision===scope.revision&&
         costs.statementRevision===revision&&costs.saleRevision===snapshot.saleRevision&&
         costs.lines.length===snapshot.lines.length,reason)
-      matchOriginals(issuer,original.data,costs)
+      matchOriginals(source.issuer,original.data,costs)
       need='journals'
       const links=await readCostLinks(db,dealId,args[2].through,id=>records.supplier(id))
       check(links,reason)
@@ -181,7 +198,7 @@ export function createCostCheckedAccounting(db:SupabaseClient,records:CaseCostRe
       // A replacement object may leave the first snapshot unchanged. Read
       // all owners again, retaining every revocation signal for the caller.
       const [updatedSale,updatedCosts,updatedOriginal]=await Promise.all([
-        records.sales.statement(...args),records.costs(...args),publisher.originals(...args),
+        records.sales.statement(...args),source.costs(...args),source.originals(...args),
       ])
       const nextSale=capture(updatedSale),nextCosts=capture(updatedCosts),nextOriginal=capture(updatedOriginal)
       const live=AbortSignal.any([invalidated,costLive,links.invalidated,original.invalidated,
@@ -190,7 +207,7 @@ export function createCostCheckedAccounting(db:SupabaseClient,records:CaseCostRe
         same(original.data,nextOriginal.data)&&await records.sales.revision(...args)===revision&&
         same(await assigned(...args),{ref,scope})&&same(args,[actor,dealId,range])&&
         (!requested||same(requested,target))&&
-        records.publisher===publisher&&publisher.id===issuer&&
+        source.current()&&
         sale.invalidated===invalidated&&current.invalidated===costLive&&!live.aborted&&
         same(sale,{...snapshot,invalidated})&&same(current,{...costs,invalidated:costLive}),reason)
       const orders:OrderCostResult={directorId:scope.actorId,ref,period:{from:range.from,through:range.through},
@@ -315,11 +332,10 @@ export function publishedOrderCosts(db:SupabaseClient,records:CostPublications|n
       const {ref,invoiceRevision,period,companyId,statementRevision}=requested
       const {clientId,agreementId,dealId,seq}=ref
       publicationTarget(requested)
-      const {access,publication,publisher,costs}=records
-      check(publisher&&id(publisher.id)&&!Object.is(access,publication),reason)
-      const {originals,id:issuer}=publisher
-      const current=()=>records.access===access&&records.publication===publication&&records.publisher===publisher&&
-        publisher.id===issuer&&publisher.originals===originals&&records.costs===costs
+      const {access,publication}=records
+      check(!Object.is(access,publication),reason)
+      const readers=costReaders(records)
+      const current=()=>records.access===access&&records.publication===publication&&readers.current()
       async function authorize(){
         const login=await db.auth.getUser()
         check(!login.error&&login.data.user?.id===director.actorId,reason)
@@ -329,7 +345,7 @@ export function publishedOrderCosts(db:SupabaseClient,records:CostPublications|n
         const {release,purpose,atDecision,asOf}=grant.data
         const {ownerId,publisherId}=release
         check(purpose==='case-contribution'&&atDecision==='matched'&&asOf==='matched'&&
-          publisherId===issuer&&matchesRelease(release,director,requested),reason)
+          publisherId===readers.issuer&&matchesRelease(release,director,requested),reason)
         const deal=await db.from('deals').select('id,client_id,sales_user_id,archived_at').eq('id',dealId).single()
         check(!deal.error&&deal.data?.id===dealId&&deal.data.client_id===clientId&&
           deal.data.sales_user_id===ownerId&&deal.data.archived_at===null,reason)
@@ -349,13 +365,13 @@ export function publishedOrderCosts(db:SupabaseClient,records:CostPublications|n
       check(current()&&!first.grant.invalidated.aborted&&same(issue.data.release,release)&&
         issue.data.state==='issued'&&issue.data.orders.length===first.lines.length,reason)
       const args:Request=[director,dealId,Object.freeze({...period})]
-      const [extract,history]=await Promise.all([costs.call(records,...args),originals.call(publisher,...args)])
+      const [extract,history]=await Promise.all([readers.costs(...args),readers.originals(...args)])
       const ledger=capture(extract),source=capture(history)
       const {lines:entries,...binding}=ledger.data
       const {directorId,officeId,saleRevision,evidenceId,revision,ownerId}=release
       check(same(binding,{...requested,directorId,officeId,saleRevision,complete:true,
         kind:'cost-of-sales',currency:'JPY',tax:'excluded'})&&entries.length===first.lines.length,reason)
-      const versions=matchOriginals(issuer,source.data,ledger.data)
+      const versions=matchOriginals(readers.issuer,source.data,ledger.data)
       const byQuote=new Map(issue.data.orders.map(line=>[line.quoteId,line]))
       const lines:OrderCostResult['lines'][number][]=[]
       for(const signed of first.lines){
@@ -370,7 +386,7 @@ export function publishedOrderCosts(db:SupabaseClient,records:CostPublications|n
           {orderId,quoteId,priceRevision,state:'confirmed',costJpy:adopted.costJpy})
       }
       const [second,newCosts,newHistory]=await Promise.all([
-        readPublication(),costs.call(records,...args),originals.call(publisher,...args),
+        readPublication(),readers.costs(...args),readers.originals(...args),
       ])
       const nextLedger=capture(newCosts),nextSource=capture(newHistory)
       const last=await authorize()
