@@ -28,14 +28,17 @@ type Placement=Readonly<{
 }>
 type Grant=Material & Pick<Reference,'validUntil'|'approved'>&Readonly<{use:'internal-review'}>
 type RecordSet<T>=Readonly<{subject:Subject;materials:readonly T[];invalidated:AbortSignal}>
+type Rights=RecordSet<Grant>&{readonly actorId:string}
 type VerifyRead=()=>Promise<void>
 
 // Resolve the actual current editions in the private library separately
 // from the operator's rights. A withdrawal (including subsequent restoration)
 // must revoke the old signal and advance the permission revision.
 export interface CreativeAssetReader {
-  permissions(actor:StaffScope,dealId:string,campaignId:string):
-    Promise<RecordSet<Grant>&{readonly actorId:string}|null>
+  permissions(actor:StaffScope,dealId:string,campaignId:string):Promise<Rights|null>
+  // When this material requires a product-side check, the server supplies
+  // that reader or explicit null. It can only narrow an existing grant.
+  reviewUse?:((actor:StaffScope,dealId:string,campaignId:string,grant:Rights)=>Promise<Rights|null>)|null
   originals(actor:StaffScope,dealId:string,campaignId:string):Promise<RecordSet<Material>|null>
   // The private library opens the exact immutable generation for this login.
   // Never accept a path or transfer a URL, file or key to the browser.
@@ -84,10 +87,17 @@ export async function checkCreativeAssets(reader:CreativeAssetReader,actor:Staff
   const subject={sku,specRevision,purpose,brandVersion,clientId,brandId,dealId,medium:media.medium,
     campaignId,revision,writerId,reviewerId,directorId,requestId,draftRevision,adoptedVersion,adoptedSeal}
   const confirmBrand=()=>checkAssignedBrand(ownerDb,writerId,target,brandId)
+  const {permissions,reviewUse,originals}=reader
   await confirmBrand()
-  const rights=await reader.permissions(actor,dealId,campaignId)
+  const rights=await permissions.call(reader,actor,dealId,campaignId)
   check(rights&&rights.actorId===actor.actorId)
-  const currentRights=pin(rights,subject)
+  const grant=pin(rights,subject)
+  let usage:(()=>void)|undefined
+  const currentRights=()=>{
+    check(reader.permissions===permissions&&reader.reviewUse===reviewUse&&reader.originals===originals)
+    grant()
+    usage?.()
+  }
   const at=await databaseTime(ownerDb)
   placement?.verify(at)
   const permitted=new Map<string,Grant>()
@@ -107,7 +117,25 @@ export async function checkCreativeAssets(reader:CreativeAssetReader,actor:Staff
     permitted.set(item.reference,item)
   }
   currentRights()
-  const files=await reader.originals(actor,dealId,campaignId)
+  if(reviewUse!==undefined){
+    check(reviewUse)
+    const checked=await reviewUse.call(reader,actor,dealId,campaignId,rights)
+    check(checked&&checked.actorId===rights.actorId)
+    usage=pin(checked,subject)
+    // Check every edition before looking up originals. A product decision
+    // cannot replace a file, a viewer's licence or the adopted manuscript.
+    const remaining=new Map(permitted)
+    for(const item of checked.materials){
+      const prior=remaining.get(item.reference)
+      check(prior&&stableRecord({...item,validUntil:prior.validUntil})===stableRecord(prior)&&
+        Date.parse(item.validUntil)<=Date.parse(prior.validUntil))
+      expires(item.validUntil)
+      remaining.delete(item.reference)
+    }
+    check(!remaining.size)
+    currentRights()
+  }
+  const files=await originals.call(reader,actor,dealId,campaignId)
   check(files)
   const currentFiles=pin(files,subject)
   // Ordering in the library is unrelated to placement. Match the entire

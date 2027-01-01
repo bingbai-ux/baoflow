@@ -13,7 +13,7 @@ type FileRef=Files['materials'][number]
 // Both independent publications must use the registered file UUID as
 // reference and version_number as revision. Withdrawal or a new edition
 // invalidates the old signal even if the same file is later restored.
-export type CreativeLibraryRecords=Pick<CreativeAssetReader,'permissions'|'originals'>
+export type CreativeLibraryRecords=Pick<CreativeAssetReader,'permissions'|'originals'|'reviewUse'>
 function check(ok:unknown):asserts ok{
   if(!ok)throw Error('社内審査用の登録資料と閲覧権限を確認してください')
 }
@@ -41,6 +41,9 @@ async function registered(db:Db,dealId:string,item:FileRef){
 /** Bind only on the server as AssignedCreative.assets. The authenticated
  * viewer opens the bytes, not the writer connection used for CRM evidence. */
 export function createCreativeLibrary(records:CreativeLibraryRecords|null,identify:Login=staffForLeads):CreativeAssetReader{
+  const configured=records&&'reviewUse' in records
+  const review=records?.reviewUse
+  const bound=review?.bind(records)
   async function session(actor:StaffScope){
     check(typeof window==='undefined'&&canonicalId(actor.actorId)&&(actor.role==='admin'||actor.role==='sales'))
     const person=await identify()
@@ -50,6 +53,12 @@ export function createCreativeLibrary(records:CreativeLibraryRecords|null,identi
     return person.db
   }
   return {
+    // Preserve the exact optional registration across the whole read.
+    // Losing a required product reader must not reopen the ordinary grant.
+    get reviewUse(){
+      if(!records||!configured&&!('reviewUse' in records))return undefined
+      return configured&&records.reviewUse===review?bound??null:null
+    },
     async permissions(actor,dealId,campaignId){
       if(!records)return null
       await session(actor)

@@ -79,7 +79,8 @@ function exercise(kind:'photo'|'video'|'3d'='photo'){
     directorId,id:campaignId,revision:3},link:{stage:'adopted',edition:{requestId,revision:2,seal}}} as unknown as Arguments[3]
   const inspect=(reader=assets)=>checkCreativeAssets(reader,reviewer,scope,assigned,
     stableRecord([record,product]),{medium,validUntil})
-  return {inspect,state,grant,rights,index,info,file,assets,library}
+  return {inspect,state,grant,rights,index,info,file,assets,library,records,
+    connect:(source:CreativeLibraryRecords)=>createCreativeLibrary(source,login)}
 }
 
 test('private staff generation, grant and bytes must match the adopted edition for this reviewer',async()=>{
@@ -125,4 +126,69 @@ test('same size substitute, restored generation, expiry and withdrawal during re
     await assert.rejects(x.inspect())
     assert.equal(x.state.downloads,1)
   }
+})
+
+// The product owner supplies only a restriction on this exact manuscript.
+// The historical grant and the separate use decision both remain revocable.
+function restricted(){
+  const x=exercise('video')
+  const cancelled=new AbortController(),until=new Date(at+1000).toISOString()
+  const selected={...structuredClone({subject:x.rights.subject,materials:x.rights.materials}),
+    actorId:reviewer.actorId,invalidated:cancelled.signal}
+  selected.materials[0].validUntil=until
+  const counts={uses:0,files:0}
+  const source:CreativeLibraryRecords={
+    ...x.records,
+    async reviewUse(actor,deal,campaign,right){
+      assert.deepEqual([actor,deal,campaign],[reviewer,dealId,campaignId])
+      assert.equal(right,x.rights)
+      counts.uses++
+      return selected
+    },
+    async originals(...key){counts.files++;return x.records.originals(...key)},
+  }
+  const library=x.connect(source)
+  return {...x,selected,cancelled,source,counts,until,open:()=>x.inspect(library)}
+}
+
+test('K02 素材の利用期間で社内審査を制限。元の許可と商品側の利用記録の双方を最後まで照合',async()=>{
+  for(const stop of ['grant','cancelled'] as const){
+    const x=restricted()
+    const confirm=await x.open()
+    assert.deepEqual(confirm(at),{state:'available',use:'internal-review',adoptedRevision:2,validUntil:x.until,
+      materials:[{kind:'video',revision:5}]})
+    assert.deepEqual(x.counts,{uses:1,files:1})
+    assert.equal(x.state.downloads,1)
+    assert.throws(()=>confirm(Date.parse(x.until)))
+    x[stop].abort()
+    assert.throws(()=>confirm(at))
+  }
+  const x=restricted()
+  x.state.after=()=>x.cancelled.abort()
+  await assert.rejects(x.open())
+  assert.equal(x.state.downloads,1)
+})
+
+test('K02 利用記録なし・別人・旧採用版・不一致・期限延長は原本を開く前に保留',async()=>{
+  for(const mutate of [
+    x=>x.selected.actorId=directorId,x=>x.selected.subject.adoptedVersion++,
+    x=>x.selected.subject.adoptedSeal='a'.repeat(64),x=>x.selected.subject.specRevision=id(80),
+    x=>x.selected.materials[0].revision++,x=>x.selected.materials[0].permissionRevision++,
+    x=>x.selected.materials[0].sha256='b'.repeat(64),x=>x.selected.materials[0].reference=id(81),
+    x=>x.selected.materials[0].validUntil='2027-01-11T00:00:00Z',
+    x=>x.selected.materials.push({...x.selected.materials[0]}),
+    x=>x.rights.materials.push({...x.rights.materials[0],reference:id(82)}),
+    x=>Object.assign(x.selected.materials[0],{use:'advertising'}),
+    x=>x.cancelled.abort(),x=>delete x.source.reviewUse,x=>x.source.reviewUse=async()=>null,
+    x=>x.rights.materials[0].approved=false,
+  ] satisfies ((x:ReturnType<typeof restricted>)=>unknown)[]){
+    const x=restricted()
+    mutate(x)
+    await assert.rejects(x.open())
+    assert.deepEqual([x.counts.files,x.state.downloads],[0,0])
+  }
+  const x=exercise()
+  await assert.rejects(x.inspect(x.connect({...x.records,reviewUse:null})))
+  await assert.rejects(x.inspect(x.connect({...x.records,reviewUse:async()=>null})))
+  assert.equal(x.state.downloads,0)
 })
