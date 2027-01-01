@@ -123,7 +123,7 @@ async function reviewReturn(f,salesReader,writer,target,instant){
   assert.deepEqual(posting.values,{bookedJpy:2433,returnedNetJpy:100,costJpy:1800,caseMinutes:35,humanSeconds:null})
   const current=await records.history(director,sales,target)
   const unpriced=current.cases.find(c=>c.target.dealId===ref.dealId)
-  assert.deepEqual([unpriced.outcome.costJpy,unpriced.outcome.referralReview,unpriced.expenses],[null,undefined,undefined])
+  assert.deepEqual([unpriced.outcome.costJpy,unpriced.outcome.referralReview,unpriced.expenses],[null,undefined,null])
   const projected=projectOutcome(target.lead,facts,posting.match(facts,measurement.expenses))
   assert.deepEqual([projected.bookedJpy,projected.grossProfitJpy],[2433,633])
   assert.equal(posting.usageCosts.media.additional,100)
