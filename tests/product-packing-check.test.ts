@@ -1,11 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {readPackingCheck,type PackingKey} from '../src/lib/product/packing-check'
+import {readPackingCheck,type PackingKey,type ProductionSelection} from '../src/lib/product/packing-check'
 
 const id=(n:number)=>'60000000-0000-4000-8000-'+String(n).padStart(12,'0')
 const key={dealId:id(1),companyId:id(2),agreementId:id(3),quoteId:id(4),orderId:id(5),specRevision:id(6)}
 const {dealId:deal_id,companyId:client_id,agreementId:agreement_id,quoteId:quote_id,orderId,specRevision:spec_revision}=key
 const actor=id(7),product_id=id(8),variant_id=id(9),factory_id=id(10),revision=id(11),price_revision=id(12)
+const page={id:deal_id,order:orderId}
 const held={state:'held',purchase:false,manufacture:false}
 const match={...held,state:'match',unit:'個',requested:20,reply:20,ordered:20}
 
@@ -73,7 +74,7 @@ function source(s:Source,change?:(table:string,visit:number)=>void){
       }
     }
   } as unknown as Parameters<typeof readPackingCheck>[0]
-  return {calls,read:(pin:PackingKey=key)=>readPackingCheck(db,pin)}
+  return {calls,read:(pin:PackingKey|ProductionSelection=key)=>readPackingCheck(db,pin)}
 }
 
 test('the signed one-line cup shows the three counts, never an approval, identity, price or drawing',async()=>{
@@ -83,6 +84,38 @@ test('the signed one-line cup shows the three counts, never an approval, identit
   assert.deepEqual(await source(sample('100個箱入り')).read(),{...match,state:'mismatch',requested:100})
   s.po.pcs_per_carton=25
   assert.deepEqual(await source(s).read(),{...match,state:'mismatch',ordered:25})
+})
+
+test('the production page identifies just the deal and displayed order without another round of queries',async()=>{
+  const pinned=source(sample()),selected=source(sample())
+  assert.deepEqual(await pinned.read(),match)
+  assert.deepEqual(await selected.read(page),match)
+  assert.deepEqual(selected.calls,pinned.calls)
+  assert.deepEqual(await source(sample('100個箱入り')).read(page),{...match,state:'mismatch',requested:100})
+  assert.deepEqual(await source(sample()).read({...page,id:id(20)}),held)
+  // A previously shown order was cancelled. Never switch to its replacement.
+  const other=sample()
+  other.records.factory_purchase_orders.id=id(20)
+  assert.deepEqual(await source(other).read(page),held)
+  assert.deepEqual(await source(other).read({...page,order:id(20)}),match)
+  for(const invalid of [{id:deal_id},{...page,order:''},{...page,order:[orderId]},
+    {...page,...key},{...key,order:orderId},{...page,companyId:client_id}]){
+    const {read,calls}=source(sample())
+    assert.deepEqual(await read(invalid as ProductionSelection),held)
+    assert.equal(calls.size,0)
+  }
+})
+
+test('the page holds a selection or company changed during either read',async()=>{
+  for(const change of ['id','order','company'] as const){
+    const s=sample(),selection={...page}
+    const {read}=source(s,(table,n)=>{
+      if(table!=='order_agreements'||n!==2)return
+      if(change==='company')s.records.deals.client_id=id(20)
+      else selection[change]=id(20)
+    })
+    assert.deepEqual(await read(selection),held)
+  }
 })
 
 test('a PO fallback, missing units and ambiguous or mixed packing are not evidence',async()=>{
@@ -95,6 +128,7 @@ test('a PO fallback, missing units and ambiguous or mixed packing are not eviden
     const s=sample()
     Object.assign(s.line,{pcs_per_carton:value})
     assert.deepEqual(await source(s).read(),held)
+    assert.deepEqual(await source(s).read(page),held)
   }
   for(const target of ['v','item','line','signed','shared','po'] as const){
     const s=sample()
@@ -114,6 +148,10 @@ test('only the assigned salesperson of the open company case can read commercial
     const {read,calls}=source(s)
     assert.deepEqual(await read(),held)
     assert.equal(calls.has('deal_quotes'),false)
+    const selected=source(s)
+    assert.deepEqual(await selected.read(page),held)
+    // The page has no trusted company ID. Detect a changed client on the packet.
+    if(s.records.deals.client_id===client_id)assert.equal(selected.calls.has('deal_quotes'),false)
   }
   for(const field of Object.keys(key))assert.deepEqual(await source(sample()).read({...key,[field]:id(20)}),held)
 })
@@ -122,7 +160,9 @@ test('a stale approval, wrong item, company, receipt, quote or order cannot rele
   const changes:((s:Source)=>void)[]=[
     s=>{s.confirmation.current=false},s=>{s.confirmation.stale=true},s=>{s.confirmation.revision=id(20)},
     s=>{s.records.client_document_packets.client_id=id(20)},s=>{s.records.client_document_packets.snapshot.agreement_id=id(20)},
-    s=>{s.records.order_agreements.status='cancelled'},s=>{s.signed.price_revision=id(20)},s=>{s.shared.quote_id=id(20)},
+    s=>{s.records.factory_purchase_orders.status='cancelled'},s=>{s.records.factory_purchase_orders.source_quote_id=id(20)},
+    s=>{s.records.deal_quotes.status='returned'},s=>{s.signed.quantity=500},s=>{s.shared.quantity='200'},
+    s=>{s.po.spec_revision=''},s=>{s.records.order_agreements.status='cancelled'},s=>{s.signed.price_revision=id(20)},s=>{s.shared.quote_id=id(20)},
     s=>{s.po.agreement_revision=id(20)},s=>{s.po.spec_revision=id(20)},s=>{s.line.spec_revision=id(20)},
     s=>{s.item.specification.fields.rim=92},s=>{s.po.specification.fields.packing='100個箱入り'},
     s=>{s.line.product_id=id(20)},s=>{s.line.variant_id=id(20)},s=>{s.line.quantity=200},s=>{s.po.quantity=200},
@@ -136,6 +176,7 @@ test('a stale approval, wrong item, company, receipt, quote or order cannot rele
     const s=sample()
     change(s)
     assert.deepEqual(await source(s).read(),held)
+    assert.deepEqual(await source(s).read(page),held)
   }
 })
 
@@ -144,6 +185,7 @@ test('re-read the originals and viewer, holding duplicates, lost scope and chang
     const s=sample()
     s.duplicate=table
     assert.deepEqual(await source(s).read(),held)
+    assert.deepEqual(await source(s).read(page),held)
   }
   const changes:Record<string,(s:Source)=>void>={
     auth:s=>{s.user=id(20)},deals:s=>{s.records.deals.sales_user_id=id(20)},
@@ -152,11 +194,13 @@ test('re-read the originals and viewer, holding duplicates, lost scope and chang
     phase1_confirmation_state:s=>{s.confirmation.latestId=id(20)},client_document_packets:s=>{s.records.client_document_packets.id=id(20)}
   }
   for(const [table,change] of Object.entries(changes)){
-    const s=sample()
-    const {read,calls}=source(s,(name,n)=>{if(name===table&&n===2)change(s)})
-    assert.deepEqual(await read(),held)
-    assert.equal(calls.get(table),2)
-    s.failure=table
-    assert.deepEqual(await source(s).read(),held)
+    for(const pin of [key,page]){
+      const s=sample()
+      const {read,calls}=source(s,(name,n)=>{if(name===table&&n===2)change(s)})
+      assert.deepEqual(await read(pin),held)
+      assert.equal(calls.get(table),2)
+      s.failure=table
+      assert.deepEqual(await source(s).read(pin),held)
+    }
   }
 })

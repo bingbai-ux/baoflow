@@ -9,6 +9,10 @@ import type {CupReply} from './factory-reply'
 export type PackingKey=Readonly<{
   dealId:string;companyId:string;agreementId:string;quoteId:string;orderId:string;specRevision:string
 }>
+// ProductionPage resolves the displayed order, including its default selection.
+// Do not pick the first open PO here: the displayed one may have been cancelled.
+export type ProductionSelection=Readonly<{id:string;order:string}>
+
 const id=(value:unknown):value is string=>typeof value==='string' && artworkId.test(value)
 const record=(value:unknown):value is Record<string,unknown>=>!!value && typeof value==='object' && !Array.isArray(value)
 const units=(value:unknown):value is number=>typeof value==='number' && validQuantity(value)
@@ -26,15 +30,15 @@ async function one<T>(query:PromiseLike<{data:T[]|null;count:number|null;error:u
   if(error || count!==1 || data?.length!==1)throw Error('Single current record required')
   return structuredClone(data[0])
 }
-async function viewer(db:SupabaseClient,key:PackingKey){
+async function viewer(db:SupabaseClient,dealId:string){
   const {data,error}=await db.auth.getUser()
   const actor=data?.user?.id
   if(error || !id(actor))return null
   const user=await one(db.from('profiles').select('id,role',exact).eq('id',actor))
   if(user.id!==actor || user.role!=='sales')return null
-  const deal=await one(db.from('deals').select('id,client_id,sales_user_id,archived_at',exact).eq('id',key.dealId))
-  return deal.id===key.dealId && deal.client_id===key.companyId &&
-    deal.sales_user_id===actor && deal.archived_at===null ? actor : null
+  const deal=await one(db.from('deals').select('id,client_id,sales_user_id,archived_at',exact).eq('id',dealId))
+  return deal.id===dealId && id(deal.client_id) && deal.sales_user_id===actor && deal.archived_at===null
+    ? {actor,companyId:deal.client_id} : null
 }
 
 async function read(db:SupabaseClient,dealId:string){
@@ -100,15 +104,27 @@ function compare(key:PackingKey,{product,agreement,packet,quote:q,order,confirme
 }
 
 /** Server-only comparison for the assigned salesperson. No purchase, drawing or production approval. */
-export async function readPackingCheck(db:SupabaseClient,key:PackingKey){
+export async function readPackingCheck(db:SupabaseClient,key:PackingKey|ProductionSelection){
   try{
-    const pinned={...key}
-    if(![key.dealId,key.companyId,key.agreementId,key.quoteId,key.orderId,key.specRevision].every(id))return held
-    const actor=await viewer(db,pinned)
-    if(!actor)return held
-    const first=await read(db,pinned.dealId)
-    const last=await read(db,pinned.dealId)
-    if(!same(first,last) || await viewer(db,pinned)!==actor || !same(pinned,key))return held
+    if(typeof window!=='undefined')return held
+    const selected={...key}
+    const page='id' in selected
+    if(page!==('order' in selected) || (page && Object.keys(selected).length!==2))return held
+    const dealId=page?selected.id:selected.dealId
+    const orderId=page?selected.order:selected.orderId
+    if(!id(dealId) || !id(orderId) || (!page &&
+      ![selected.companyId,selected.agreementId,selected.quoteId,selected.specRevision].every(id)))return held
+    const owner=await viewer(db,dealId)
+    if(!owner || (!page && owner.companyId!==selected.companyId))return held
+    const first=await read(db,dealId)
+    if(first.order.id!==orderId)return held
+    // Derive the references from the current customer document and frozen PO.
+    // compare() still requires the independent agreement, quote and product.
+    const pinned=page?{dealId,orderId,companyId:owner.companyId,agreementId:first.packet.agreement_id,
+      quoteId:first.order.source_quote_id,specRevision:first.order.spec_revision}:selected
+    if(!id(pinned.specRevision))return held
+    const last=await read(db,dealId)
+    if(!same(first,last) || !same(owner,await viewer(db,dealId)) || !same(selected,key))return held
     return compare(pinned,last)
   }catch{return held}
 }
