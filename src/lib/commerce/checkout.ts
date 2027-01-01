@@ -185,7 +185,7 @@ export function selectionKey(lines: readonly LineSelection[]) {
   return JSON.stringify(lines.map(lineKey).sort())
 }
 
-function validSchedule(f: Financing, now: number) {
+export function validInstalmentSchedule(f: Financing, now: number) {
   // The exercise uses the last instant of the stated Japanese calendar day.
   const dates = f.dueDates
   return !!dates && dates.length === f.instalments.length && dates.every((date, i) => {
@@ -211,7 +211,7 @@ function customerFee(shop: Shop, selections: readonly LineSelection[], principal
       !activeFinancing(f.expiresAt,shop.nowMs) ||
       !validQuantity(principal) || f.principal !== principal || !amount(f.fee) ||
       selectionKey(f.selections) !== selectionKey(selections) ||
-      f.instalments.length < 2 || !f.instalments.every(validQuantity) || !validSchedule(f, shop.nowMs) ||
+      f.instalments.length < 2 || !f.instalments.every(validQuantity) || !validInstalmentSchedule(f, shop.nowMs) ||
       sum(...f.instalments) !== sum(principal, f.fee)) return null
   return f.fee
 }

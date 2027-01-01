@@ -3,7 +3,7 @@ import { conditions } from '../process/contract-terms'
 import { currentInvoice } from './delivered-source'
 import type { ClientScope, OperationsPort } from '../contracts/work'
 import { validQuantity } from '../process/offer-format'
-import { reviewCart, sameBuyer, selectionKey, stableStamp, type CartEntry, type Financing, type Shop } from './checkout'
+import { reviewCart, sameBuyer, selectionKey, stableStamp, validInstalmentSchedule, type CartEntry, type Financing, type Shop } from './checkout'
 import { reviewFingerprint, validSelection, type DraftContext } from './draft'
 import { checkoutEntry } from './entry'
 import { validDeadline } from './period'
@@ -47,7 +47,8 @@ async function read(reader:Reader, owner:ClientScope, order:Order, since:number,
   const loadOffer = async (key:Terms) => structuredClone(issued?.publication
     ? issued.publication.offer : await reader.offer?.({...key}))
   const replay = prior && { offer:await loadOffer(prior), agreed:await loadAgreement() }
-  const source = structuredClone(await reader.current({...ref}))
+  const assigned = await reader.current({...ref})
+  const source = structuredClone(assigned)
   if (!source || source.active !== true || !sameBuyer(owner,source.scope) || owner.clientId !== clientId) return null
   const { assignment, terms, choices, cart, agreementUntil } = source
   const { actorId, contractId, reference, revision, ...linked } = terms
@@ -111,7 +112,10 @@ async function read(reader:Reader, owner:ClientScope, order:Order, since:number,
     .reduce((a,b) => Date.parse(a) <= Date.parse(b) ? a : b)
   const view = { state:'read', source:offer.source, canPay:false, count:offer.count, payments,
     principalJpy:bill.principal, customerFeeJpy:bill.fee, totalJpy:bill.total, expiresAt } as const
-  return { now, view, terms, upfront:Number(invoice.payment_conditions.upfront_jpy),
+  // The final invoice and payment reads may span the first due date.
+  // The lender's offer expiry alone does not cover this shorter window.
+  const active = (at:number) => validInstalmentSchedule(booked,at) && same(assigned,source)
+  return { now, view, terms, active, upfront:Number(invoice.payment_conditions.upfront_jpy),
     stamp:stableStamp([terms,agreementUntil,agreed,bill.stamp,view]) }
 }
 
@@ -199,10 +203,12 @@ async function publishedTerms(records:InvoiceInstalmentRecords,grant:Link){
   const offer={source,terms:buyer.key.terms,...buyer.offer}
   if(offer.source!==source||!same(offer.terms,terms))return null
   const buyerSignal=conditions.invalidated
+  const stamp=stableStamp([contract,buyer])
   const active=(now:number)=>Number.isSafeInteger(now)&&now>=start&&now<Date.parse(validUntil)&&
-    agreement.invalidated===agreementSignal&&!agreementSignal.aborted&&conditions.invalidated===buyerSignal&&!buyerSignal.aborted
+    agreement.invalidated===agreementSignal&&!agreementSignal.aborted&&conditions.invalidated===buyerSignal&&!buyerSignal.aborted&&
+    stableStamp([agreement.record,conditions.record])===stamp
   if(!active(records.nowMs()))return null
-  return {offer,until:validUntil,stamp:stableStamp([contract,buyer]),active}
+  return {offer,until:validUntil,stamp,active}
 }
 
 function currentLine(visible:Visible,grant:Link,order:ApprovedOrder){
@@ -295,7 +301,7 @@ export async function readCustomerInstalments(db:Parameters<typeof currentInvoic
       !same(await currentInvoice(db,target),visible))return held
     const now=source.nowMs()
     if(!Number.isSafeInteger(now)||now<last.now||now>=Date.parse(first.view.expiresAt)||
-      (original&&!original.active(now))||(replay&&!replay.active(now))||
+      !first.active(now)||!last.active(now)||(original&&!original.active(now))||(replay&&!replay.active(now))||
       invalidated.aborted||entry.invalidated!==invalidated||current.invalidated.aborted||
       !same(current.record,grant)||!same(entry.record,grant))return refresh
     if(displayed!==undefined&&displayed!==tag)return {state:'changed',canPay:false} as const

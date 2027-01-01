@@ -2174,6 +2174,22 @@ test('invoice connects the original unpaid order to its own schedule without cha
           assert.equal(reads,2)
         }
         assert.deepEqual(await readPaymentInstalments(paid.db,deal,pointer,null),hold)
+        // A correction while the last invoice is loading must invalidate
+        // the terms even if the finance and payment amounts have not moved.
+        const atFinalPacket=(change:()=>void)=>local(structuredClone(opened),(_,name,n)=>{
+          if(name===packets&&n===2)change()
+        },undefined,()=>payment).db
+        assert.deepEqual(await fromCase(atFinalPacket(()=>{financing.fee=61})),changed)
+        financing.fee=60
+        const originalDay=financing.dueDates[0]
+        financing.dueDates[0]=schedule.offer.payments[0].dueOn='2027-01-05'
+        let now=shop.nowMs
+        const today={...issued,nowMs:()=>now}
+        const before=await readInvoiceInstalments(db,invoice,context,today)
+        assert.equal(before.state,'read')
+        const rollover=atFinalPacket(()=>{now=Date.parse('2027-01-06T00:00:00+09:00')})
+        assert.deepEqual(await readInvoiceInstalments(rollover,invoice,context,today,before.tag),changed)
+        financing.dueDates[0]=schedule.offer.payments[0].dueOn=originalDay
         for(const change of [{due_date:'2027-02-11'},{payment_conditions:beforeShipment}]){
           const revised=local(structuredClone(opened),(x,name,n)=>{
             if(name===packets&&n===2)x.packets.forEach(p=>Object.assign(p.snapshot,change))
@@ -2298,6 +2314,11 @@ test('invoice connects the original unpaid order to its own schedule without cha
     assert.equal(renewed.state,'read')
     assert.notEqual(original.tag,renewed.tag)
     assert.deepEqual(await show(renewed.tag),renewed)
+    const corrected=local(structuredClone(data),(_,name,n)=>{
+      if(name===packets&&n===2)offer.customerFeeJpy=61
+    })
+    assert.deepEqual(await readCustomerInstalments(corrected.db,deal,provider,renewed.tag),changed)
+    offer.customerFeeJpy=60
     const expired={...provider,nowMs:()=>Date.parse(lender.validUntil)}
     assert.deepEqual(await readCustomerInstalments(db,deal,expired,renewed.tag),changed)
     revokeAt=balances+2
