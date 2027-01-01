@@ -379,6 +379,10 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain){
       lines:[{...delivery,catalogId,design,packingRevision,priceRevision,quoteIds:[quoteId]}]})
     // Synthetic issuer only. Stage an exact transition on the existing
     // inspection and publish it only after the read-only owner transaction.
+    // The independent test issuer remembers the original ticket. The
+    // permission to view its status is separate from the right to print.
+    const revokeRead=new AbortController(),lookupUntil=until(4)
+    let original,permission,otherEdition=false
     let stored={...assignment,issuerId,inspectionEdition,confirmation:null}
     let staged,active,transactions=0
     // Each publication has its own server-side reader, frozen edition,
@@ -423,7 +427,15 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain){
         try{
           const value=await run(active)
           validate()
+          const newlyIssued=!stored.confirmation&&staged.confirmation
+          if(newlyIssued)requireFact(!original&&!permission&&newlyIssued.issued.status==='accepted',
+            'single synthetic initial origin')
           await db.query('commit;select true','initial read only')
+          if(newlyIssued){
+            original=structuredClone({...assignment,issuerId,inspectionEdition,requestId:newlyIssued.issued.requestId,
+              approval:newlyIssued.approval,proof:newlyIssued.issued.proof})
+            permission=structuredClone(original)
+          }
           stored=staged
           return value
         }catch(error){
@@ -474,7 +486,25 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain){
           return {rows:[structuredClone(staged)]}
         },
       })
-      return bindOwnerCheckout(login,dealId,createCheckoutPublications({...source,custody}))
+      const recovery={
+        async original(sql,owner,id){
+          bound(sql,owner,id)
+          return original?{ticket:structuredClone(original),invalidated:revokeRead.signal}:null
+        },
+        async permit(sql,owner,id){
+          bound(sql,owner,id)
+          return permission?{ticket:structuredClone(permission),purpose:'lookup',allowed:true,
+            validUntil:lookupUntil,invalidated:revokeRead.signal}:null
+        },
+        async record(sql,ticket){
+          bound(sql,buyer,ticket.dealId)
+          requireFact(same(ticket,original),'only the original confirmation')
+          const row=structuredClone(staged)
+          if(otherEdition)row.inspectionEdition='another-inspection'
+          return {count:1,rows:[row]}
+        },
+      }
+      return bindOwnerCheckout(login,dealId,createCheckoutPublications({...source,custody,recovery}))
     }
     const initial=withIssuer(session)
     const reviewed=await initial.inspect()
@@ -489,6 +519,9 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain){
     const fresh=await loginAgain()
     try{
       const reopened=withIssuer(fresh)
+      otherEdition=true
+      requireFact((await reopened.receipt()).state==='lookup','different issuer edition cannot answer the first request')
+      otherEdition=false
       requireFact(same(await reopened.receipt(),saved),'initial receipt from fresh owner login')
       const cancelled=await reopened.cancel(saved.requestId)
       requireFact(same(cancelled,{state:'cancelled',requestId:saved.requestId})&&
@@ -498,8 +531,11 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain){
     requireFact((await port.inspect()).state==='approved','new inspection before withdrawal')
     const retained=structuredClone(stored)
     cup.withdraw()
+    requireFact(same(await withIssuer(session).receipt(),{state:'cancelled',requestId:saved.requestId})&&
+      same(stored,retained),'original status readable after proof withdrawal, no reissue')
+    revokeRead.abort()
     requireFact((await withIssuer(session).receipt()).state==='lookup'&&same(stored,retained),
-      'withdrawn initial proof withheld without rewriting the confirmation')
+      'withdrawn receipt permission withholds original status')
     const reads=rights.count()
     rights.withdraw()
     requireFact((await port.prepare(picks,'transfer')).state==='quote'&&
@@ -530,7 +566,7 @@ export async function verifyCustomerIssuer(ctx,buyer,session,first,after,origina
     prior.agreementId===first.a.id,'assigned three inspections')
   await checkInitialPurchase(session,foreign,buyer,assignment.dealId,loginAgain)
   requireFact(same(prior,await recorded())&&same(first,await originals(ctx)),'synthetic initial confirmation left reorder and original intact')
-  console.log('PASS HQ first checkout / signed-in quote. Synthetic proof and purchase grant, 100 units 2787 JPY. One simulated confirmation, fresh login lookup and cancellation. Upload, pending and 101 quote only. Other buyer, proof and grant withdrawal held. No reorder receipt.')
+  console.log('PASS HQ first checkout / signed-in quote. Synthetic proof and purchase grant, 100 units 2787 JPY. One simulated confirmation, fresh login and cancellation. Original status after proof withdrawal. Other buyer, changed edition and withdrawn permission held. Upload, pending and 101 quote only. No reorder receipt.')
   const recovery=ctx.purchaseRecovery===true
   const service=await serve(path,assignment,buyer,first,terms,prior,recovery)
   after(()=>service.close())
