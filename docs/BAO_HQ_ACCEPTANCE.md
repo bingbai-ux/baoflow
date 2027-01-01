@@ -950,4 +950,4 @@ K03 は [比較担当の接続](https://github.com/bingbai-ux/baoflow/blob/cf80b
 | 対象 | #15 | 引数 | 実行した結合版 | 生成方法と確認 |
 |---|---|---|---|---|
 | 経理の本人承認、原価内・外の紹介、制作と広告費。合成のみ | `aaf9dfcdb92f87a46240bb64432ddfb01aba03ed` | `0c80e5e5f e962b8f7c a4a6ec7f5 cf80ba258 9d8b03655` | `ca7ee75b91e6f12177aeff9a266b2397a406d2c0` | `--workspace` → `node --import tsx --test tests/hq-issued-costs.integration.mjs` |
-| G06 の通常照会と作業記録。経理は模擬応答、紹介は未確認 | `f4ee347259dd9da2079a381b112e92dc1c5bc99f` | `e34cd7c70 e962b8f7c 520008c1e 4a73b4a44 9d8b03655` | `3501e9569aad7c702207740551d3e1489295d00d` | `--creative-candidate` → `BAO_HQ_RECHECK=adopted node --import tsx tests/growth-postgres.integration.mjs --creative-revision` |
+| 改稿（G06）の照会と作業記録。経理は模擬応答、紹介は未確認 | `f4ee347259dd9da2079a381b112e92dc1c5bc99f` | `e34cd7c70 e962b8f7c 520008c1e 4a73b4a44 9d8b03655` | `3501e9569aad7c702207740551d3e1489295d00d` | `--creative-candidate` → `BAO_HQ_RECHECK=adopted node --import tsx tests/growth-postgres.integration.mjs --creative-revision` |
