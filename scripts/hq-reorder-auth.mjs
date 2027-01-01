@@ -254,6 +254,47 @@ replaceOnce("  await image('cup-received')",`  await image('cup-received')
 // Only the dedicated print snapshot can call the pinned POST with the
 // review resolver. Keep the original sales submission in the other modes.
 if(printing){
+  const register="    await btn('校正版を登録').click()"
+  replaceOnce(register,`    if(version==='V2'){
+      const endpoint='http://127.0.0.1:3200/external/packaging-file'
+      const prior=(await getProofs(client,orderId))[0].history
+      expect(prior).toMatchObject([{version:'V1',digest:sha,decisions:[{party:'client',verdict:'return'}]}])
+      const stored=async()=>{
+        const {data,error}=await objects.list(dealId+'/'+save.variantId,{limit:4,sortBy:{column:'name',order:'asc'}})
+        if(error||data?.length!==3||data.some(row=>!row.id||!row.updated_at))
+          throw Error('Expected the diagram, V1 and V2 only')
+        return data.map(({id,name,updated_at})=>({id,name,updated_at}))
+      }
+      // Deliver the real POST once. Drop only its success response after
+      // registration, leaving the customer's existing form and key intact.
+      let lostId=''
+      await page.route(endpoint,async route=>{
+        const req=route.request()
+        if(req.method()!=='POST'||req.headers()['x-bao-file']!=='upload')throw Error('Expected proof upload')
+        const sent=await route.fetch({maxRedirects:0,maxRetries:0})
+        try{
+          if(sent.status()!==200)throw Error('Expected a registered V2 before dropping the response')
+          const saved=await sent.json()
+          if(!saved.id||saved.version!=='V2'||saved.sha256!==revisedSha)throw Error('Unexpected V2 receipt')
+          lostId=saved.id
+          await route.abort('failed')
+        }finally{await sent.dispose()}
+      },{times:1})
+  ${register}
+      await expect(page.getByRole('alert').filter({hasText:'登録結果が不明です。同じ内容で再試行してください。'})).toBeVisible({timeout:12000})
+      const before=(await getProofs(client,orderId))[0].history
+      expect(before).toEqual([expect.objectContaining({id:lostId,version:'V2',digest:revisedSha,decisions:[]}),...prior])
+      const files=await stored()
+      expect(files.map(row=>row.name)).toEqual([diagram.id,prior[0].id,lostId].map(id=>id+'.png').sort())
+      const [receipt]=await Promise.all([page.waitForResponse(r=>r.url()===endpoint&&
+        r.request().headers()['x-bao-file']==='upload'),btn('校正版を登録').click()])
+      expect(receipt.status()).toBe(200)
+      expect(await receipt.json()).toEqual({id:lostId,version:'V2',sha256:revisedSha})
+      expect((await getProofs(client,orderId))[0].history).toEqual(before)
+      expect(await stored()).toEqual(files)
+    }else{
+  ${register}
+    }`)
   const first="  const firstProof=await submitVersion('V1')"
   const second="  const finalProof=await submitVersion('V2')"
   replaceOnce(first,`  const {tsImport:loadPrint}=await import('tsx/esm/api')
@@ -277,7 +318,7 @@ ${first}
   await view('/portal/shipments/'+orderId)
 ${second}
   await printer.verify('V2',finalProof.id)
-  console.log('PASS HQ print / client uploaded both versions via the assigned proof panel, stored originals and current proof matched after return. Synthetic rights and material only.')`)
+  console.log('PASS HQ print / client V1 return and V2. Lost V2 response recovered by receipt only. Same customer history, three unchanged originals including the diagram. Synthetic rights and material only.')`)
   const finish='  verifyRender()\n})'
   replaceOnce(finish,'  verifyRender()\n  }finally{await printer.close()}\n})')
 }
