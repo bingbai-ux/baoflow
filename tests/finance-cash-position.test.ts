@@ -1002,13 +1002,13 @@ test('O09/C05 | 同一請求の入金仕訳と残高のみ管理者照会に接�
     outlook:{...trial.totals.outlook!,count:1}}}
   const stop=new AbortController()
   let calls=0,closes=0
-  function resolve(fixture:typeof base,close:CashClose):CaseFundingResolver{
+  function resolve(fixture:typeof base,close:CashClose,supplierClosings?:CashFreshness['supplierClosings']):CaseFundingResolver{
     const reader=new CashPositionReader(identity,fixture.bank)
     return async selection=>{
       calls++
       assert.deepEqual(selection,{...key,asOf})
       return {key:{...key,asOf},reader,invalidated:stop.signal,freshness:{
-        closing:fixture.closing,nowMs:()=>now,current:async()=>{closes++;return close}}}
+        closing:fixture.closing,supplierClosings,nowMs:()=>now,current:async()=>{closes++;return close}}}
     }
   }
   const owners={...receipts,funding:resolve(base,full)}
@@ -1084,6 +1084,29 @@ test('O09/C05 | 同一請求の入金仕訳と残高のみ管理者照会に接�
   const matched=await today(dealId)
   assert.deepEqual(matched,joined)
   assert.equal(bankReads,1)
+  // A separate supplier registry owns all three parts of the correction.
+  // Even though base.closing could also answer, it is no longer a fallback.
+  let corrections=0
+  const factory:ClosingRecords={...base.closing,async corrections(selected,day){
+    assert.ok(selected.kind==='supplier-settlement'&&selected.orderId==='PO-CASH'&&day===asOf)
+    corrections++
+    return base.closing.corrections!(selected,day)
+  }}
+  const byOrder=new Map([['PO-CASH',factory]])
+  const split={...records,funding:resolve(base,full,byOrder)}
+  const reopened=bindCurrentCaseCollections(db,split)
+  assert.deepEqual(await reopened(dealId),joined)
+  assert.equal(corrections,1)
+  byOrder.clear()
+  separate(await reopened(dealId))
+  byOrder.set('PO-CASH',{...factory,corrections:async()=>null})
+  separate(await reopened(dealId))
+  byOrder.set('PO-CASH',factory)
+  const atRead=closes
+  const moved=caseConnection(rows,table=>{
+    if(table==='summary'&&closes===atRead+2)byOrder.set('PO-CASH',{...factory})
+  })
+  separate(await bindCurrentCaseCollections(moved.db,split)(dealId))
   replaced=true
   separate(await today(dealId))
   replaced=false

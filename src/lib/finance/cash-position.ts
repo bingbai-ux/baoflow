@@ -100,6 +100,9 @@ export interface CashFreshness {
   // Separate owners retain the approvals and the period in force at each
   // version. The trial balance cannot certify its own correction history.
   closing:ClosingRecords|null
+  // Where the invoice and each purchase have separate approval owners,
+  // closing is the invoice source only. A missing purchase stays unresolved.
+  supplierClosings?:ReadonlyMap<string,ClosingRecords|null>|null
   storage?:Readonly<{orderId:string;records:StorageAccountingRecords}>|null
   nowMs():number
   current(actor:StaffScope,ref:OrderRef,asOf:string):Promise<CashClose|null>
@@ -388,9 +391,10 @@ function splitSchedule(data:CashCase,close:Close){
 
 // Only private #9 bindings and the independently sealed originals select
 // the invoice and purchase. Never split one payment among several orders.
-async function currentJournals(c:CaseCheck,data:CashCase,records:ClosingRecords,close:Omit<CashClose,'invalidated'>){
+async function currentJournals(c:CaseCheck,data:CashCase,records:ClosingRecords,close:Omit<CashClose,'invalidated'>,
+  byOrder:CashFreshness['supplierClosings']){
   const {closedThrough,totals:{warehouseClose:trial}}=close
-  const read=createJournalApprovals(records)
+  const owners:(()=>boolean)[]=[]
   const reason='案件の入出金・仕訳承認・締め日と訂正原票を確認してください'
   const {postings,suppliers,collections,assignment}=data
   check(postings && suppliers && collections && (!data.warehouse ||
@@ -413,9 +417,18 @@ async function currentJournals(c:CaseCheck,data:CashCase,records:ClosingRecords,
   const scope={...c.ref,actorId:c.actorId,companyId:c.companyId}
   const verified=new Map<string,Movement['versions']>()
   const approvals=new Set<string>(),changes=new Set<string>(),signals:AbortSignal[]=[],stamps:string[]=[]
-  async function review(key:Parameters<typeof read>[0],rows:readonly CashPosting[]){
-    const proof=await read(key,c.asOf)
-    check(proof && proof.closedThrough===closedThrough,reason)
+  async function review(key:Parameters<ReturnType<typeof createJournalApprovals>>[0],rows:readonly CashPosting[]){
+    // Select only by an order already matched against #9 and the bill.
+    // Never use the invoice owner to fill a gap in a split publication.
+    const select=()=>key.kind==='supplier-settlement'&&byOrder!==undefined?byOrder?.get(key.orderId):records
+    const owner=select()
+    check(owner&&c.freshness?.supplierClosings===byOrder,reason)
+    const {approvals:decisions,periods,corrections}=owner
+    const active=()=>select()===owner&&owner.approvals===decisions&&owner.periods===periods&&
+      owner.corrections===corrections
+    owners.push(active)
+    const proof=await createJournalApprovals(owner)(key,c.asOf)
+    check(active() && proof && proof.closedThrough===closedThrough,reason)
     const journals=reconcilePostings(key,c.asOf,assignment.officeId,rows,proof)
     for(const [index,journal] of journals.entries()){
       const {statementId}=rows[index]
@@ -467,7 +480,8 @@ async function currentJournals(c:CaseCheck,data:CashCase,records:ClosingRecords,
     storage=proof.versions
   }
   return {verified,storage,stamp:digest(stamps.sort()),active:()=>signals.every(s=>!s.aborted) &&
-    c.freshness?.storage===owner && owner?.orderId===orderId && owner?.records===source}
+    c.freshness?.closing===records && c.freshness.supplierClosings===byOrder && owners.every(current=>current()) &&
+    c.freshness.storage===owner && owner?.orderId===orderId && owner?.records===source}
 }
 
 // Keep invoice balances, accounting profit and cash movements distinct.
@@ -671,7 +685,7 @@ export class CashPositionReader {
       c.ref.clientId!==this.ref.clientId || c.ref.dealId!==this.ref.dealId))
       return held('担当と合意版を確認してください')
     const fresh=c?.freshness
-    const closing=fresh?.closing
+    const closing=fresh?.closing,byOrder=fresh?.supplierClosings
     const close=c && fresh && closing?await original(()=>currentClose(actor,c,fresh)):null
     if(fresh && !close)return held('独立した照合日時と担当・最新の帳簿を確認してください')
     const first=await this.#proof(actor,close?.snapshot.originals)
@@ -725,7 +739,7 @@ export class CashPositionReader {
     if(!split)return held('締め時点の資金予定と口座原本を確認してください')
     const {posted,schedule}=split
     const proof=close && c && closing?
-      await original(()=>currentJournals(c,posted,closing,close.snapshot)):null
+      await original(()=>currentJournals(c,posted,closing,close.snapshot,byOrder)):null
     if(close && !proof?.active())return held('入出金ごとの承認原本・締め日と訂正履歴を確認してください')
     const result=historical??reviewCashPosition(actor,posted,incoming,proof?.verified,proof?.storage)
     if(c){

@@ -314,6 +314,7 @@ async function fundingSource(db:SupabaseClient,b:Binding,resolve:CaseFundingReso
     if(!active())return null
     const current:CashFreshness={
       get closing(){return freshness.closing},
+      get supplierClosings(){return freshness.supplierClosings},
       get storage(){return freshness.storage},
       nowMs:()=>freshness.nowMs(),
       async current(...args){
