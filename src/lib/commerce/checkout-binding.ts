@@ -1,6 +1,6 @@
 import type { ClientScope } from '../contracts/work'
 import { stableStamp } from './checkout'
-import { initialReceiptStore, type InitialPublicationAuthority } from './checkout-issuer'
+import { initialReceiptStore, type InitialPublicationAuthority, type ReviewedQuotation } from './checkout-issuer'
 import type { CheckoutPublications } from './checkout-originals'
 import { createCheckoutPublications, type InitialCheckoutSources, type InitialDecision } from './checkout-publications'
 import { reviewFingerprint } from './draft'
@@ -16,6 +16,7 @@ type Pin={verify():void;refresh():Promise<void>}
 type Supply={
   grant:NonNullable<Awaited<ReturnType<InitialPublicationAuthority['issuance']>>>
   factory:NonNullable<Awaited<ReturnType<NonNullable<Records['factory']>>>>
+  quotations:readonly ReviewedQuotation[]
   factoryRead:boolean
   delivery:NonNullable<Awaited<ReturnType<Records['delivery']>>>
 }
@@ -75,9 +76,21 @@ export function pinInitialCheckout(records:Records,authority:InitialPublicationA
     const {approval}=review
     const item=approval?.adopted[0],publishers=approval?.publishers
     const factoryId=item?.factory.factoryId,factoryReviewId=item?.price.factoryReviewId
-    if(!factory||!approval?.inspection||approval.adopted.length!==1||review.lines.length!==1||
+    if(!factory||!item||!factoryId||!approval?.inspection||approval.adopted.length!==1||review.lines.length!==1||
       !publishers||![publishers.factory,publishers.delivery,approval.editions.factory,approval.editions.delivery,
         factoryId,factoryReviewId,page.revision].every(label))return quote
+    // Derive each quote from the frozen approval. A different tier with
+    // identical pricing is not proof for this quantity or this supplier.
+    const {quoteIds,priceRevision}=review.lines[0]
+    if(!Array.isArray(quoteIds)||!quoteIds.length||new Set(quoteIds).size!==quoteIds.length||
+      !label(priceRevision)||priceRevision!==item.price.priceRevision)return quote
+    const quotations:ReviewedQuotation[]=[]
+    for(const quoteId of quoteIds){
+      const tiers=item.price.tiers.filter(t=>t.quoteId===quoteId)
+      if(!label(quoteId)||tiers.length!==1||tiers[0].priceRevision!==priceRevision||
+        !Number.isSafeInteger(tiers[0].quantity)||tiers[0].quantity<1)return quote
+      quotations.push(Object.freeze({factoryId,quoteId,priceRevision,quantity:tiers[0].quantity}))
+    }
     const digest=await initialDecisionDigest(page.revision,decision)
     const grant=await issuance(sql,owner,id)
     if(!grant||grant.purpose!=='initial-confirmation'||grant.decisionDigest!==digest||
@@ -96,11 +109,27 @@ export function pinInitialCheckout(records:Records,authority:InitialPublicationA
     // Return these same watched pages for projection. The existing reader
     // checks the actual offers, rates and tiers. Save and cancel reload all
     // the raw records and revalidate both signals right up to commit.
-    supply.set(sql,{grant,factory:answer,factoryRead:false,delivery:terms})
+    supply.set(sql,{grant,quotations,factory:answer,factoryRead:false,delivery:terms})
     return {...page,revision:digest}
   }
   const store=initialReceiptStore({
-    issuance:async sql=>supply.get(sql)?.grant??null,proof:watch(authority.proof.bind(authority)),
+    issuance:async sql=>supply.get(sql)?.grant??null,
+    async proof(sql,owner,id){
+      const scope=supply.get(sql)
+      check(scope)
+      // Keep an independent pin through commit for every approved quantity.
+      // A single inspection can cover several tiers only if all agree.
+      const signals:AbortSignal[]=[]
+      let original:Awaited<ReturnType<typeof authority.proof>>=null
+      for(const selected of scope.quotations){
+        const read=watch((sql,owner,id)=>authority.proof(sql,owner,id,selected))
+        const proof=await read(sql,owner,id)
+        if(!proof||original&&stableStamp([proof])!==stableStamp([original]))return null
+        signals.push(proof.invalidated)
+        original??=proof
+      }
+      return original&&{...original,invalidated:AbortSignal.any(signals)}
+    },
     original:authority.original.bind(authority),permit:authority.permit.bind(authority),
   },host.now)
   return createCheckoutPublications({

@@ -15,10 +15,17 @@ type Permission=Readonly<{
   decisionDigest:string
 }>
 
+// Matched against the reviewed supplier reply, never the shopper's entries.
+// Keep the supplier identity and agreement reference on the server.
+export type ReviewedQuotation=Readonly<{
+  factoryId:string;quoteId:string;priceRevision:string;quantity:number
+}>
+
 // These independent readers are private server dependencies. They must keep
 // the exact editions pinned through commit. Any replacement retires the
 // corresponding signal. The lookup grant never authorizes a write.
-export interface InitialPublicationAuthority extends Pick<InitialReceiptRecovery,'original'|'permit'>,Pick<InitialIssuer,'proof'>{
+export interface InitialPublicationAuthority extends Pick<InitialReceiptRecovery,'original'|'permit'>{
+  proof(sql:Sql,owner:ClientScope,dealId:string,selected:ReviewedQuotation):ReturnType<InitialIssuer['proof']>
   issuance(sql:Sql,owner:ClientScope,dealId:string):Promise<Permission|null>
 }
 
@@ -37,7 +44,7 @@ async function resolve(sql:Sql,key:Key,action:'read'|'save'|'cancel'|'receipt',
   return row
 }
 
-export function initialReceiptStore(source:InitialPublicationAuthority,now:()=>number)
+export function initialReceiptStore(source:Omit<InitialPublicationAuthority,'proof'>&Pick<InitialIssuer,'proof'>,now:()=>number)
   :Required<Pick<CheckoutPublications,'custody'|'recovery'>>{
   const custody:NonNullable<CheckoutPublications['custody']>=async(sql,owner,dealId)=>{
     const grant=await source.issuance(sql,owner,dealId)

@@ -544,7 +544,14 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
         assert.deepEqual([owner,id],[buyer,dealId])
         return {key:identity,invalidated:issue.signal,purpose:'initial-confirmation',validUntil,decisionDigest}
       },
-      async proof(sql){assert.ok(shared.owns(sql));return proof},
+      async proof(sql,owner,id,selected){
+        assert.ok(shared.owns(sql))
+        assert.deepEqual([owner,id],[buyer,dealId])
+        const {quoteId,quantity}=price.tiers[0]
+        assert.deepEqual(selected,{factoryId:factory.factoryId,quoteId,priceRevision:price.priceRevision,quantity})
+        assert.ok(Object.isFrozen(selected))
+        return proof
+      },
       original(sql,owner,id){assert.ok(shared.owns(sql));return permission.read.original(sql,owner,id)},
       permit(sql,owner,id){assert.ok(shared.owns(sql));return permission.read.permit(sql,owner,id)},
     }
