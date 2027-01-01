@@ -10,10 +10,10 @@ import {confirmedReorderExample} from './fixtures/commerce-confirmed-reorders.ts
 import {bindBuyerSession,buyerSessionSql} from '../src/lib/commerce/buyer-session.ts'
 import {portalBuyerSql,portalOrderSql} from '../src/lib/commerce/portal-originals.ts'
 import {sales} from './fixtures/standard-cup.ts'
-import {director,id,referralRecord,reviewer} from './fixtures/growth.ts'
+import {campaignCosts,conditions,director,id,referralRecord,reviewer} from './fixtures/growth.ts'
 import {publishedExample} from './hq-cost-review.mjs'
 import {readCampaignPosting} from '../src/lib/growth/case-outcome.ts'
-import {connectOutcomeRecords} from '../src/lib/growth/outcome-records.ts'
+import {bindIssuedSalesHistory,connectOutcomeRecords} from '../src/lib/growth/outcome-records.ts'
 import {projectOutcome} from '../src/lib/growth/outcome.ts'
 import {assignedCrmTarget} from '../src/lib/growth/crm-account.ts'
 import {readCrmFields} from '../src/lib/growth/crm.ts'
@@ -33,7 +33,7 @@ async function reviewReturn(f,salesReader,writer,target,instant){
   const period={from:wonOn,through:wonOn},directorId=director.actorId,ownerId=sales.actorId
   const invoiceRevision=snapshot.revision,statementRevision=2,saleRevision=2,operationRevision=2
   const scope={ref,companyId:id(711),invoiceRevision,statementRevision,period}
-  const campaign={campaignId:id(712),revision:1,requestId:id(713),draftRevision:1,adoptedVersion:4,
+  const campaign={campaignId:id(712),revision:1,requestId:id(713),draftRevision:target.lead.version,adoptedVersion:4,
     adoptedSeal:'a'.repeat(64),evidenceId:id(714),costRevision:1,executedAt:instant-1,observedAt:instant+1}
   const conversion={directorId,ownerId,ref,target,media:campaign}
   const expenses=[{id:1,basis:'additional',jpy:100},{id:2,basis:'additional',jpy:20}]
@@ -82,31 +82,50 @@ async function reviewReturn(f,salesReader,writer,target,instant){
     revision:costIssue.revision,invalidated:accountingGrant.signal,
     lines:[{orderId:purchase.id,quoteId:line.quote_id,priceRevision:line.price_revision,state:'confirmed',costJpy:1800}]}
   let checks=0,appointed=false
-  const records={writer,ownerDb:salesReader.ownerDb,confirmedReorder:salesReader.confirmedReorder,
+  // Freeze an independent synthetic cost publication before opening the
+  // manager's view. The sales owner never loads this or adds its fields.
+  const facts={...structuredClone(selectedSale.outcome),costJpy:1800,...referralRecord(review)}
+  const ledger=campaignCosts(facts,{...conditions,agreementId})
+  const job={kind:'draft',owner_id:ownerId,source_id:campaign.campaignId,
+    request_id:campaign.requestId,revision:campaign.draftRevision}
+  const {costRevision,...media}=campaign
+  const execution={...media,directorId,ownerId,dealId,medium:'web',mediaRevision:1}
+  const measurement={...ledger.read(),job,day:wonOn,
+    period:{executedAt:campaign.executedAt,observedAt:campaign.observedAt},expenses:structuredClone(expenses)}
+  const retained=new AbortController()
+  assert.equal(costRevision,ledger.revision())
+  const retainedCosts={execution,ref,invalidated:retained.signal,
+    costs:{revision:ledger.revision,read:()=>measurement}}
+  const originalRequest=job.request_id
+  const sources=bindIssuedSalesHistory(salesReader,{
+    async expenses(actor,deal,evidenceId){
+      assert.deepEqual([actor,deal,evidenceId],[director,dealId,media.evidenceId])
+      return retainedCosts
+    },
+  })
+  const records={writer,...sources,
     issuedCosts:publishedExample(db,issue,()=>checks++),
     accounting:{async revision(){return statementRevision},async statement(){return statement}},
     async attribution(){return signature},
     exclusion:{async review(){return decision},async appointment(){return appointed?appointment:null}},
-    async history(actor,owner,key){
-      assert.deepEqual([actor,owner,key],[director,sales,target])
-      const history=await salesReader.history(owner,key)
-      const current=history.cases.find(c=>c.target.dealId===ref.dealId)
-      current.expenses=expenses
-      current.outcome.costJpy=1800
-      Object.assign(current.outcome,referralRecord(review))
-      return history
-    }}
+  }
   const read=()=>readCampaignPosting(connectOutcomeRecords(records),async()=>({actor:directorId,db}),
     conversion,async()=>[charge])
   await assert.rejects(read)
   assert.equal(checks,0,'no inspection without an independent reviewer')
   appointed=true
+  // A different creative job with the same figures is not this cost.
+  job.request_id=id(721)
+  await assert.rejects(read)
+  assert.equal(checks,0)
+  job.request_id=originalRequest
   const posting=await read()
   assert.equal(checks,2)
   assert.deepEqual(posting.values,{bookedJpy:2433,returnedNetJpy:100,costJpy:1800,caseMinutes:35,humanSeconds:null})
   const current=await records.history(director,sales,target)
-  const {outcome}=current.cases.find(c=>c.target.dealId===ref.dealId)
-  const projected=projectOutcome(target.lead,outcome,posting.match(outcome,expenses))
+  const unpriced=current.cases.find(c=>c.target.dealId===ref.dealId)
+  assert.deepEqual([unpriced.outcome.costJpy,unpriced.outcome.referralReview,unpriced.expenses],[null,undefined,undefined])
+  const projected=projectOutcome(target.lead,facts,posting.match(facts,measurement.expenses))
   assert.deepEqual([projected.bookedJpy,projected.grossProfitJpy],[2433,633])
   assert.equal(posting.usageCosts.media.additional,100)
   assert.equal(posting.usageCosts.model.additional,20)
