@@ -34,7 +34,7 @@ if((process.argv.length!==2 && !film && !integrated) || process.env.BAO_TEST_STA
   git('hash-object',flow)!=='5268fb4d5a8a478cba828f70a8860e075037c0b4' ||
   (integrated?screens.some(([path,hash])=>git('hash-object',path)!==hash):
     git('hash-object','src/components/portal/client-portal.tsx')!=='a59593781ace199103e81bb82f8c62c70d2517be') ||
-  [file,'.next',...(supply?[clock]:[]),...(business?['finance.png','quality.png','purchases.png','account.png','shipment.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
+  [file,'.next',...(supply?[clock]:[]),...(business?['finance.png','quality.png','purchases.png','account.png','handoff.png','shipment.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
   throw Error('Expected the pinned isolated integration workspace')
 for(const path of [...(film?[multi,'src/lib/product/film-order.ts']:[]),
   ...(business&&!accounts?['src/lib/product/shipment.ts']:[]),
@@ -87,6 +87,33 @@ const example=media+'\n'+original+'\n'+`
     await expect(facts).toContainText('受注経路の登録')
     await facts.screenshot({path:${JSON.stringify(join(root,'account.png'))}})
     console.log('PASS HQ sales / signed-in salesperson opened the linked case and the next account check.')
+    const taskId=uuid(),handoffTitle='合成 紙カップの規格を確認'
+    const handover=(id:string,input:object)=>ok(staff.rpc('phase1_handoff_apply',
+      {...deal,p_request_id:id,p_input:input}))
+    await handover(taskId,{kind:'add',subject:'deal',subjectId:dealId,dependsOn:null,
+      action:handoffTitle,party:'us',ownerId:sessions.get('staff')!.user.id,importance:'review',
+      dueAt:new Date(Date.now()+86400000).toISOString()})
+    const reopen=async()=>{
+      await view(detail)
+      if(!await facts.isVisible())await page.locator('[aria-controls="case-info"]').click()
+    }
+    await reopen()
+    const intake=facts.getByText('営業の確認事項',{exact:true})
+    const follow=facts.getByText('引き継ぎの確認事項',{exact:true})
+    await expect(intake).toHaveCount(0)
+    await follow.click()
+    const openTask=facts.getByRole('link',{name:'引き継ぎ内容を確認'})
+    await expect(openTask).toHaveAttribute('href',detail+'#handoff-'+dealId)
+    await expect(facts).toContainText('（日本時間）')
+    await facts.screenshot({path:${JSON.stringify(join(root,'handoff.png'))}})
+    await openTask.click()
+    await expect(page.locator('#handoff-'+dealId).getByText(handoffTitle,{exact:true})).toBeVisible()
+    await handover(uuid(),{kind:'complete',taskId,evidence:'合成 規格を照合済み'})
+    await reopen()
+    await expect(follow).toHaveCount(0)
+    await intake.click()
+    await expect(facts.getByRole('link',{name:'相談記録を確認'})).toHaveAttribute('href','/leads/'+leadId)
+    console.log('PASS HQ handoff / assigned work opened in the case. Once complete, the same consultation was next.')
   }
   const {orders,subtotalJpy,taxJpy,totalJpy}=await preparePair({staff,client,external,supplier,company,dealId,cup,issuer,date,uuid})
   expect([orders.length,subtotalJpy,taxJpy,totalJpy]).toEqual([2,5066,507,5573])
