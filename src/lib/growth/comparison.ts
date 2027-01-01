@@ -175,6 +175,9 @@ type Proof=Readonly<{
   // Reserved exclusively by this round before exposure, retained across
   // sign-outs. An exercise cannot claim an unused example.
   firstUse:{comparisonId:string;revision:number}|null
+  // Optional only for the original offline desk. An owner-backed desk pins
+  // the separately permitted archive edition through the final decision.
+  archive?:Readonly<{edition:string;current:(at:number)=>void}>
 }>
 
 export interface ComparisonStore {
@@ -229,7 +232,8 @@ function approvedExamples(plan:Plan,rows:readonly Proof[]){
         prior.reviewerId===assessment.reviewerId&&validTime(prior.at)&&prior.at<=draft.at)
     }
     // Do not bind a new read's wall time, or expose draft text or staff notes.
-    return [proof.validUntil,proof.firstUse,attempt,draft,assessment,prior,times.started,times.finished,times.recorded]
+    return [proof.validUntil,proof.firstUse,attempt,draft,assessment,prior,times.started,times.finished,times.recorded,
+      ...(proof.archive?[proof.archive.edition]:[])]
   })
   return digest([plan,stamps])
 }
@@ -277,6 +281,7 @@ export function createComparisonDesk(store:ComparisonStore|null=null,identify=st
       check(validTime(at)&&at>=last&&live.invalidated===invalidated&&!invalidated.aborted&&
         digest([live.plan,live.version,live.decisions])===before&&
         approvedExamples(plan,originals)===seal&&originals.every(p=>withinRights(p.validUntil,at)&&p.receipt.times!.read<=at))
+      for(const proof of originals)proof.archive?.current(at)
     }
     check((await login()).actorId===actor.actorId)
     const now=await store.now()

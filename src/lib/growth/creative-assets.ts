@@ -1,5 +1,6 @@
 // Private metadata only. An adopted text, print proof, sample or QC image
 // does not confer permission to use the material in a campaign.
+import { createHash } from 'node:crypto'
 import type { StaffScope } from '../contracts/work'
 import { artworkDigest } from '../process/artwork'
 import { stableRecord } from './archive'
@@ -31,6 +32,9 @@ export interface CreativeAssetReader {
   permissions(actor:StaffScope,dealId:string,campaignId:string):
     Promise<RecordSet<Grant>&{readonly actorId:string}|null>
   originals(actor:StaffScope,dealId:string,campaignId:string):Promise<RecordSet<Material>|null>
+  // The private library opens the exact immutable generation for this login.
+  // Never accept a path or transfer a URL, file or key to the browser.
+  content(actor:StaffScope,files:RecordSet<Material>,item:Material):Promise<AsyncIterable<Uint8Array>|null>
 }
 
 function check(ok:unknown):asserts ok{
@@ -99,6 +103,28 @@ export async function checkCreativeAssets(reader:CreativeAssetReader,actor:Staff
     return {kind:item.kind,revision:item.revision}
   })
   check(!permitted.size)
+  // First match the entire set and permissions. A matching catalogue digest
+  // alone cannot establish that the private asset still contains those bytes.
+  const read=reader.content
+  for(const item of files.materials){
+    const now=await databaseTime(ownerDb)
+    currentRights()
+    currentFiles()
+    check(now>=at&&withinRights(validUntil,now)&&reader.content===read)
+    const chunks=await read.call(reader,actor,files,item)
+    check(chunks&&typeof chunks[Symbol.asyncIterator]==='function')
+    const digest=createHash('sha256')
+    let nonempty=false
+    for await(const chunk of chunks){
+      requireActive(files.invalidated,rights.invalidated)
+      check(chunk instanceof Uint8Array)
+      if(chunk.byteLength)nonempty=true
+      digest.update(chunk)
+    }
+    currentRights()
+    currentFiles()
+    check(nonempty&&digest.digest('hex')===item.sha256)
+  }
   await confirmBrand()
   return (now:number)=>{
     currentRights()

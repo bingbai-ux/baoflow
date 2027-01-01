@@ -1,0 +1,174 @@
+// Server only. The comparison reviewer cannot choose a writer, a case or a
+// receipt. The writer's existing connection stays separate from that login.
+import { createHash } from 'node:crypto'
+import type { StaffScope } from '../contracts/work'
+import { staffForLeads } from '../leads/repository'
+import { companyBrief } from './account'
+import { bindingRecord,stableRecord,type Binding,type Saved } from './archive'
+import type { CaseCreativeStore } from './case-creative'
+import { createComparisonDesk,type ComparisonStore } from './comparison'
+import { createCaseCreativeHandoff } from './creative-handoff'
+import { creativeTicket } from './creative-receipt'
+import { draftInput,withinRights } from './editorial'
+import { checkDraft,type PilotPolicy } from './engine'
+import { requireActive } from './job-store'
+import { canonicalId,requireConsent,type LeadEvent } from './lead'
+import { jobFor,type SalesSource } from './sales'
+
+type Proof=NonNullable<Awaited<ReturnType<ComparisonStore['originals']>>>[number]
+type Round={comparisonId:string;revision:number}
+type Permission=Omit<Proof,'receipt'|'archive'|'firstUse'> & Readonly<Round & {
+  use:'blind-comparison';dealId:string;edition:string;invalidated:AbortSignal
+}>
+type Reservation=Readonly<Round & {
+  reference:string;original:Proof['example']['original'];invalidated:AbortSignal
+}>
+type Sales={kind:'sales';source:SalesSource;event:LeadEvent;policy:PilotPolicy}
+type Creative={kind:'marketing';store:CaseCreativeStore}
+
+// Supply independent, existing records only. current() must invalidate its
+// session on any edit, including undo. commit() pins those same records,
+// identities and exclusive first-use reservations until the append commits.
+// Neither a recommendation nor an internal-text permit is a comparison grant.
+export interface ComparisonRecords extends Pick<ComparisonStore,'current'|'now'|'commit'> {
+  writer:typeof staffForLeads
+  permissions(actor:StaffScope,id:string,revision:number):Promise<readonly Permission[]|null>
+  reserved(actor:StaffScope,reference:string):Promise<Reservation|null>
+  original(owner:StaffScope,requestId:string):Promise<Sales|Creative|null>
+}
+
+function check(value:unknown):asserts value{
+  if(!value)throw Error('比較の利用許可・未使用の予約と原稿の審査版を照合してください')
+}
+const same=(a:unknown,b:unknown)=>stableRecord(a)===stableRecord(b)
+// Compare against the edition already recorded by the permission owner.
+// Do not create a grant or retain any source text. Reading time alone varies.
+export function comparisonEdition(binding:Binding,row:Saved,adoption:string|null){
+  return createHash('sha256').update(stableRecord([bindingRecord(binding),adoption,
+    {...row,times:{...row.times,read:undefined}}])).digest('hex')
+}
+
+async function writer(records:ComparisonRecords,id:string){
+  const user=await records.writer()
+  check(user&&user.actor===id&&canonicalId(id))
+  const role=await user.db.from('profiles').select('role').eq('id',id).single()
+  check(!role.error&&role.data?.role==='sales')
+  return Object.freeze({actorId:id,role:'sales'} as const)
+}
+
+async function creative(entry:Creative,grant:Permission,owner:StaffScope,identify:typeof staffForLeads){
+  const {store}=entry
+  const scope=await store.resolve(owner,grant.dealId)
+  check(scope&&scope.target.dealId===grant.dealId)
+  const assignment=await store.current(owner,scope.campaignId)
+  const campaign=assignment?.campaign,link=assignment?.link,work=campaign?.production
+  check(assignment&&assignment.writerId===owner.actorId&&campaign&&campaign.id===scope.campaignId&&
+    work&&same(work.owner,owner)&&same(work.event,scope.event)&&link?.stage==='adopted'&&
+    link.edition.requestId===grant.example.original.requestId&&link.edition.revision===grant.example.original.revision)
+  // Reuse the case reader's existing checks of the adoption history, CRM,
+  // independent review, media rights and the exact edition. No submit action.
+  const view=await createCaseCreativeHandoff({
+    async resolve(actor,deal){return same(actor,owner)&&deal===grant.dealId?scope:null},
+    async current(actor,id){return same(actor,owner)&&id===campaign.id?assignment:null},
+    async commit(){throw Error('比較から制作の記録は変更できません')},
+  },identify).open(grant.dealId)
+  check(view.state==='adopted'&&view.adoptedRevision===link.edition.revision)
+  const adoption=stableRecord([scope.target,campaign.revision,assignment.version,link])
+  return {source:work.source,policy:work.policy,event:work.event,adoption,
+    job:creativeTicket(work.event,owner.actorId,campaign.id),
+    current(){
+      requireActive(scope.invalidated,campaign.invalidated)
+      check(work.source.campaignId===campaign.id&&
+        stableRecord([scope.target,campaign.revision,assignment.version,assignment.link])===adoption)
+    }}
+}
+
+async function archived(records:ComparisonRecords,grant:Permission,owner:StaffScope){
+  const {example,spec,dealId,edition}=grant
+  const entry=await records.original(owner,example.original.requestId)
+  check(entry&&entry.kind===(example.sample.input.signal?'sales':'marketing'))
+  const item=entry.kind==='marketing'?await creative(entry,grant,owner,()=>records.writer()):
+    {...entry,job:jobFor(entry.event,owner),adoption:null,current:undefined}
+  const {source,event,job,policy}=item
+  const {archive,crmTarget,reviewAssignment}=source
+  const stamp=source.authorizationStamp()
+  check(archive&&stamp?.trim()&&job.request_id===example.original.requestId&&job.revision===example.original.revision&&
+    policy.disabled===false&&policy.knowledge===spec.knowledge&&policy.prompt===spec.prompt&&policy.evaluation===spec.evaluation)
+  const {record,product}=structuredClone(await source.current())
+  if(source.clock)await source.clock.read()
+  const now=source.now()
+  await requireConsent(event,record,owner,source,now)
+  check(same(draftInput(product,record,entry.kind,policy.knowledge,now),example.sample.input))
+  const research=entry.kind==='sales'&&source.research?.(record.ref.clientId)
+  const company=research&&companyBrief(record,product,research,now)
+  const binding:Binding={job,policy,assignment:entry.kind,reviewerId:record.reviewerId,
+    stamp:stableRecord(company?[record,product,company]:[record,product]),
+    ...(entry.kind==='sales'?{crmTarget}:{})}
+  let row:Saved|null
+  const pins:AbortSignal[]=[]
+  if(entry.kind==='sales'){
+    check(!source.campaignId&&crmTarget?.dealId===dealId&&same(crmTarget.lead,event.lead)&&
+      crmTarget.evidenceVersion===record.evidenceVersion&&reviewAssignment)
+    const access=archive.forCrm?.(crmTarget,owner)
+    check(access?.readAssigned)
+    row=await access.readAssigned(binding,async tx=>{
+      const pin=await reviewAssignment(tx)
+      requireActive(pin)
+      pins.push(pin)
+      return pin
+    })
+    check(pins.length)
+  }else row=await archive.read(binding)
+  check(row?.assessment?.reviewerId===record.reviewerId&&comparisonEdition(binding,row,item.adoption)===edition)
+  checkDraft(await source.lookup(job),job,row.attempt)
+  return {receipt:structuredClone(row),archive:{edition,current(at:number){
+    item.current?.()
+    requireActive(...pins)
+    check(source.archive===archive&&source.authorizationStamp()===stamp&&withinRights(record.guide.validUntil,at))
+  }}}
+}
+
+export function connectComparisonRecords(records:ComparisonRecords|null=null,identify=staffForLeads){
+  if(!records)return createComparisonDesk(null,identify)
+  return createComparisonDesk({
+    current:(actor,id)=>records.current(actor,id),now:()=>records.now(),
+    commit:(actor,expected,decide)=>records.commit(actor,expected,decide),
+    async originals(actor,plan){
+      check(plan.mode==='independent'&&typeof records.commit==='function')
+      const {id,revision,spec,examples}=plan
+      const grants=await records.permissions(actor,id,revision)
+      check(Array.isArray(grants)&&grants.length===examples.length)
+      const owner=await writer(records,spec.writerId)
+      const now=await records.now()
+      const proofs:Proof[]=[]
+      for(const [i,example] of examples.entries()){
+        const grant:Permission=grants[i]
+        check(grant?.use==='blind-comparison'&&grant.approved===true&&grant.comparisonId===id&&grant.revision===revision&&
+          canonicalId(grant.dealId)&&same(grant.spec,spec)&&same(grant.example,example)&&withinRights(grant.validUntil,now))
+        const stamp=stableRecord(grant),signals=[grant.invalidated]
+        let firstUse:Proof['firstUse']=null
+        let confirmReservation:(()=>void)|undefined
+        if(example.sample.set==='holdout'){
+          const reservation=await records.reserved(actor,example.reference)
+          check(reservation&&reservation.reference===example.reference&&same(reservation.original,example.original)&&
+            reservation.comparisonId===id&&reservation.revision===revision)
+          firstUse={comparisonId:reservation.comparisonId,revision:reservation.revision}
+          const reserved=stableRecord(reservation)
+          confirmReservation=()=>check(stableRecord(reservation)===reserved)
+          signals.push(reservation.invalidated)
+        }
+        requireActive(...signals)
+        const {receipt,archive}=await archived(records,grant,owner)
+        proofs.push({approved:grant.approved,validUntil:grant.validUntil,example,spec,receipt,firstUse,
+          archive:{edition:archive.edition,current(at){
+            requireActive(...signals)
+            confirmReservation?.()
+            check(grants[i]===grant&&stableRecord(grant)===stamp)
+            archive.current(at)
+          }}})
+      }
+      await writer(records,spec.writerId)
+      return proofs
+    },
+  },identify)
+}

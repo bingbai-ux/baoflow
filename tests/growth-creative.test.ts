@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { createHash } from 'node:crypto'
 import type { Saved } from '../src/lib/growth/archive'
 import type { CreativePlanReader } from '../src/lib/growth/creative-plan'
 import type { CreativeAssetReader } from '../src/lib/growth/creative-assets'
@@ -378,7 +379,7 @@ test('案件から依頼・差戻し・改版・独立採用を再読。費用�
       campaignId,revision:plan.revision,directorId:director.actorId,writerId:sales.actorId,
       reviewerId:reviewer.actorId,requestId:draft.eventId,draftRevision:draft.revision,adoptedVersion:version,adoptedSeal}
     const files=(['photo','video','3d'] as const).map((kind,i)=>({kind,reference:'private-'+kind,
-      revision:i+2,permissionRevision:2,sha256:String(i).repeat(64)}))
+      revision:i+2,permissionRevision:2,sha256:createHash('sha256').update(kind).digest('hex')}))
     const expires=new Date(at+3000).toISOString()
     const grants=files.map(item=>({...item,use:'internal-review' as const,approved:true,
       validUntil:item.kind==='video'?expires:choice.validUntil}))
@@ -391,6 +392,11 @@ test('案件から依頼・差戻し・改版・独立採用を再読。費用�
         return rights
       },
       async originals(){reads++;return library},
+      async content(actor,source,item){
+        assert.deepEqual(actor,reviewer)
+        assert.equal(source,library)
+        return (async function*(){yield Buffer.from(item.kind)})()
+      },
     }
     const open=(user=reviewer,source=reader)=>desk(user,source).materials(dealId)
     const unavailable={...limits,canSpend:false,canPrint:false,canReuse:false,state:'hold'}
@@ -419,7 +425,8 @@ test('案件から依頼・差戻し・改版・独立採用を再読。費用�
       assert.deepEqual(await open(reviewer,{...reader,originals:async()=>({...library,materials:replaced})}),unavailable)
     }
     const stop=new AbortController()
-    assert.deepEqual(await open(reviewer,{permissions:async()=>({...rights,invalidated:stop.signal}),
+    assert.deepEqual(await open(reviewer,{...reader,content:async()=>null}),unavailable)
+    assert.deepEqual(await open(reviewer,{...reader,permissions:async()=>({...rights,invalidated:stop.signal}),
       originals:async()=>{stop.abort();return library}}),unavailable)
     assert.deepEqual(await open(reviewer,{...reader,originals:async()=>{assetTime=at+3000;return library}}),unavailable)
     assetTime=at

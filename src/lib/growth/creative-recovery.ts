@@ -4,6 +4,8 @@
 // stop signal may be supplied by a form. Hold both through transaction commit.
 import type { Job, StaffScope } from '../contracts/work'
 import { stableRecord } from './archive'
+import { databaseTime } from './clock'
+import { withinRights } from './editorial'
 import { CrmReadError } from './crm'
 import type { Database, Transaction } from './crm-save'
 import { requireActive } from './job-store'
@@ -40,6 +42,74 @@ export class CreativeRecoveryUnconfirmed extends Error {
 }
 function verify(ok:unknown):asserts ok {
   if(!ok)throw new CrmReadError('mismatch')
+}
+
+type RecoveryRequest=Parameters<CreativeRecoveryAuthority['pin']>[1]
+type Appointment=Readonly<{
+  id:string; revision:number; action:Action; validUntil:string|null; duty:CreativeRecoveryDuty
+}>
+// The trusted reader locks the independent appointment and its withdrawal
+// record on this transaction. Neither a login nor a CRM assignment is such
+// an appointment. null expiry must explicitly mean no term in the original.
+export type ReadAppointment=(tx:Transaction,request:RecoveryRequest)=>Promise<Appointment|null>
+type Pending={requested:boolean;guard?:()=>Promise<void>}
+
+export function bindCreativeRecovery(db:Database & Transaction,read?:ReadAppointment){
+  verify(typeof window==='undefined')
+  const active=new WeakMap<Transaction,Pending>()
+  const owner:Database & Transaction={
+    query:db.query.bind(db),
+    transaction:run=>db.transaction(async tx=>{
+      verify(!active.has(tx))
+      const state:Pending={requested:false}
+      active.set(tx,state)
+      try{
+        const result=await run(tx)
+        if(state.requested){
+          verify(state.guard)
+          await state.guard()
+        }
+        return result
+      }finally{active.delete(tx)}
+    }),
+  }
+  if(!read)return {db:owner}
+  const recovery:CreativeRecoveryAuthority={
+    async pin(tx,request){
+      const state=active.get(tx)
+      verify(state&&!state.requested)
+      state.requested=true
+      const grant=await read(tx,request)
+      verify(grant&&canonicalId(grant.id)&&Number.isSafeInteger(grant.revision)&&grant.revision>0)
+      const {id,revision,action,validUntil,duty}=grant
+      const {revoked}=duty
+      verify(action===request.action&&duty.writerId===request.writer.actorId&&
+        duty.dealId===request.dealId&&stableRecord(duty.operator)===stableRecord(request.operator))
+      async function check(current:Appointment|null){
+        verify(active.get(tx)===state&&current?.id===id&&current.revision===revision&&
+          current.action===action&&current.validUntil===validUntil&&current.duty.revoked===revoked)
+        requireActive(revoked)
+        if(validUntil!==null)verify(withinRights(validUntil,await databaseTime(tx)))
+        requireActive(revoked)
+        return current.duty
+      }
+      await check(grant)
+      return {duty,
+        async current(connection){
+          verify(connection===tx&&active.get(tx)===state)
+          return check(await read(tx,request))
+        },
+        beforeCommit(connection,guard){
+          verify(connection===tx&&active.get(tx)===state&&!state.guard)
+          state.guard=async()=>{
+            await guard()
+            await check(grant)
+          }
+        },
+      }
+    },
+  }
+  return {db:owner,recovery}
 }
 
 async function checkOperator(tx:Transaction,d:Ticket,lock:boolean){

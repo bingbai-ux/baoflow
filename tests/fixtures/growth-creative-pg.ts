@@ -2,12 +2,12 @@
 // The three logins come from local Auth. The separate private connection
 // stays with the same CRM owner throughout, including the review transaction.
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { StaffScope } from '../../src/lib/contracts/work'
 import { databaseTime } from '../../src/lib/growth/clock'
 import { createCaseCreativeHandoff } from '../../src/lib/growth/creative-handoff'
 import { connectAssignedCreative, type AssignedCreative } from '../../src/lib/growth/creative-owner'
-import type { Transaction } from '../../src/lib/growth/crm-save'
+import { bindCreativeRecovery } from '../../src/lib/growth/creative-recovery'
 import { assignedCrmTarget } from '../../src/lib/growth/crm-account'
 import { AgentExercise } from '../../src/lib/growth/engine'
 import type { DraftAssignment } from '../../src/lib/growth/job-store'
@@ -34,6 +34,7 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
   assert.equal(lead.clientId,left.receipt.ref.clientId)
   assert.equal(new Set([sales.actorId,reviewer.actorId,director.actorId]).size,3)
   const stop=new AbortController(),revoked=new AbortController()
+  const appointmentId=randomUUID(),appointmentRevision=1
   const invalidated=stop.signal
   let product=paperCup
   const plan={campaignId,revision:1,dealId,directorId:director.actorId,medium:'web',
@@ -50,18 +51,21 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
     const {assignment,event,writerLogin}=edition
     // Only this isolated fixture grants synthetic status lookup after a
     // campaign stop. No permission to refer, no business authority source.
-    const guards=new WeakMap<Transaction,()=>Promise<void>>()
-    const owner:AssignedCreative['db']={
-      query:db.query.bind(db),
-      transaction:run=>db.transaction(async tx=>{
-        try{
-          const result=await run(tx)
-          await guards.get(tx)?.()
-          return result
-        }finally{guards.delete(tx)}
-      }),
-    }
-    const host:AssignedCreative={db:owner,writer:writerLogin,records,assets,planning:{
+    const owner=bindCreativeRecovery(db,async(tx,request)=>{
+      if(request.operator.actorId!==reviewer.actorId||request.writer.actorId!==sales.actorId||
+        request.dealId!==dealId||request.action!=='lookup')return null
+      const {rows}=await tx.query<{id:string;attempts:0|1}>(`
+        select id::text,attempts from bao_jobs.work
+        where auth.uid()=owner_id and owner_id=$1 and kind='draft'
+          and request_id=$2 and source_id=$3 and revision=$4 limit 2`,
+        [sales.actorId,event.eventId,campaignId,event.revision])
+      if(rows.length!==1||revoked.signal.aborted)return null
+      return {id:appointmentId,revision:appointmentRevision,action:request.action,validUntil:choice.validUntil,
+        duty:{dealId,operator:reviewer,revoked:revoked.signal,stopped:invalidated.aborted,jobId:rows[0].id,
+          campaignId,campaignRevision:1,rootId:requestId,requestId:event.eventId,revision:event.revision,
+          writerId:sales.actorId,reviewerId:reviewer.actorId,directorId:director.actorId,attempt:rows[0].attempts}}
+    })
+    const host:AssignedCreative={...owner,writer:writerLogin,records,assets,planning:{
       async plan(_,actor,deal,id){
         assert.deepEqual(actor,expected)
         return deal===dealId&&id===campaignId?plan:null
@@ -70,29 +74,7 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
         assert.deepEqual(actor,expected)
         return id===permitId?permit:null
       },
-    },recovery:{async pin(tx,request){
-      if(request.operator.actorId!==reviewer.actorId||request.writer.actorId!==sales.actorId||
-        request.dealId!==dealId||request.action!=='lookup')return null
-      async function current(connection:Transaction){
-        assert.equal(connection,tx)
-        const {rows}=await tx.query<{id:string;attempts:0|1}>(`
-          select id::text,attempts from bao_jobs.work
-          where auth.uid()=owner_id and owner_id=$1 and kind='draft'
-            and request_id=$2 and source_id=$3 and revision=$4 limit 2`,
-          [sales.actorId,event.eventId,campaignId,event.revision])
-        if(rows.length!==1||revoked.signal.aborted)return null
-        return {dealId,operator:reviewer,revoked:revoked.signal,stopped:invalidated.aborted,jobId:rows[0].id,
-          campaignId,campaignRevision:1,rootId:requestId,requestId:event.eventId,revision:event.revision,
-          writerId:sales.actorId,reviewerId:reviewer.actorId,directorId:director.actorId,attempt:rows[0].attempts}
-      }
-      const duty=await current(tx)
-      if(!duty)return null
-      return {duty,current,beforeCommit(connection,guard){
-        assert.equal(connection,tx)
-        assert.equal(guards.has(tx),false)
-        guards.set(tx,guard)
-      }}
-    }},async current(_,actor,selected){
+    },async current(_,actor,selected){
       // The campaign, catalog and marketing grant remain synthetic. Actor,
       // assignment, contact evidence and its revision come from the service.
       assert.deepEqual(actor,expected)
@@ -186,17 +168,19 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       const withdrawn=new AbortController(),library=new AbortController()
       const validUntil=new Date(start+3600000).toISOString()
       const usage={use:'internal-review',approved:true,validUntil,permissionRevision:1} as const
+      const bytes=(kind:string)=>Buffer.from('synthetic-media-'+kind)
+      const hash=(kind:string)=>createHash('sha256').update(bytes(kind)).digest('hex')
       const grant={subject:structuredClone(subject),actorId:reviewer.actorId,invalidated:withdrawn.signal,materials:[
-        {...usage,kind:'photo',reference:'sample-photo',revision:2,sha256:'a'.repeat(64)},
-        {...usage,kind:'video',reference:'sample-video',revision:1,sha256:'b'.repeat(64)},
-        {...usage,kind:'3d',reference:'sample-model',revision:3,sha256:'c'.repeat(64)},
+        {...usage,kind:'photo',reference:'sample-photo',revision:2,sha256:hash('photo')},
+        {...usage,kind:'video',reference:'sample-video',revision:1,sha256:hash('video')},
+        {...usage,kind:'3d',reference:'sample-model',revision:3,sha256:hash('3d')},
       ]} as const
       const originals={subject:structuredClone(subject),invalidated:library.signal,materials:[
-        {kind:'photo' as const,reference:'sample-photo',revision:2,sha256:'a'.repeat(64),permissionRevision:1},
-        {kind:'video' as const,reference:'sample-video',revision:1,sha256:'b'.repeat(64),permissionRevision:1},
-        {kind:'3d' as const,reference:'sample-model',revision:3,sha256:'c'.repeat(64),permissionRevision:1},
+        {kind:'photo' as const,reference:'sample-photo',revision:2,sha256:hash('photo'),permissionRevision:1},
+        {kind:'video' as const,reference:'sample-video',revision:1,sha256:hash('video'),permissionRevision:1},
+        {kind:'3d' as const,reference:'sample-model',revision:3,sha256:hash('3d'),permissionRevision:1},
       ]}
-      let fileReads=0
+      let fileReads=0,replaced=false
       const requestedBy:string[]=[]
       const assets:NonNullable<AssignedCreative['assets']>={
         async permissions(actor,deal,id){
@@ -210,6 +194,12 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
           fileReads++
           return originals
         },
+        async content(actor,source,item){
+          assert.deepEqual(actor,reviewer)
+          assert.equal(source,originals)
+          const body=bytes(replaced&&item.kind==='video'?'new-cut':item.kind)
+          return (async function*(){yield body.subarray(0,3);yield body.subarray(3)})()
+        },
       }
       const inspect=()=>connection(admin,reviewer,updated,assets).desk.materials(dealId)
       const restrictions={canPrint:false,canReuse:false,canSpend:false,canOrder:false,canPublish:false,canContact:false}
@@ -220,7 +210,7 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       assert.deepEqual(await inspect(),{...restrictions,state:'available',use:'internal-review',
         adoptedRevision:current.lead.version,validUntil,materials:[
           {kind:'photo',revision:2},{kind:'video',revision:1},{kind:'3d',revision:3}]})
-      originals.materials[1].sha256='d'.repeat(64)
+      replaced=true // Same metadata, different bytes in private storage.
       assert.deepEqual(await inspect(),denied)
       assert.equal(fileReads,2)
       withdrawn.abort()
