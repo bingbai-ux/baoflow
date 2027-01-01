@@ -895,6 +895,13 @@ function assignedSource(db,assignment,evidence,signal,recovery){
   }
 }
 
+// Existing #9 synthetic transfer, under the authenticated fixture owner.
+async function moveFixtureCase(tx,dealId,from,to){
+  const moved=await tx.query('update public.deals set sales_user_id=$1 where id=$2 and sales_user_id=$3 returning id',
+    [to,dealId,from])
+  assert.deepEqual(moved.rows,[{id:dealId}])
+}
+
 // One consultation and two authenticated backends. The recovery duty is
 // synthetic and limited to referring the first attempt, never executing it.
 async function caseRecovery(left,right,writer,sample,signIn,signInReviewer){
@@ -931,9 +938,7 @@ async function caseRecovery(left,right,writer,sample,signIn,signInReviewer){
   for(const [from,to] of [[ownerId,reviewerId],[reviewerId,ownerId]]){
     await right.transaction(async tx=>{
       await tx.query("select set_config('request.jwt.claim.sub',$1,true)",[reviewerId])
-      const moved=await tx.query('update public.deals set sales_user_id=$1 where id=$2 and sales_user_id=$3 returning id',
-        [to,dealId,from])
-      assert.deepEqual(moved.rows,[{id:dealId}])
+      await moveFixtureCase(tx,dealId,from,to)
     })
     assert.equal((await work(left,next).request(dealId)).state,'hold')
   }
@@ -1044,7 +1049,7 @@ async function caseRecovery(left,right,writer,sample,signIn,signInReviewer){
   await admin.signOut()
 }
 
-async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer,signInDirector){
+async function caseWorkflow(left,right,crm,writer,sample,another,signIn,signInReviewer,signInDirector){
   const {workflowStore}=require('./fixtures/growth-workflow.ts')
   const {paperCup}=require('./fixtures/standard-cup.ts')
   const {createSalesRuntime}=require('../src/lib/growth/sales-runtime.ts')
@@ -1260,7 +1265,31 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   assert.equal((await reopened.inbox.brief(dealId)).intake.permission,'allowed')
   assert.deepEqual(await reopened.caseTask(dealId),{...safe,note:'社内引取済み。送信・到達は未確認',
     action:'案件の連絡記録を確認してください',dueOn:null})
+  let readContact,attributions=0
   if(salesAssigned){
+    const {bindCommunicationRecords}=require('../src/lib/growth/communication.ts')
+    const {assignedCrmTarget}=require('../src/lib/growth/crm-account.ts')
+    const live=new AbortController()
+    const audience={party:'client',purpose:'growth',language:'ja',recipientId:lead.contactId,attachments:[]}
+    // Only an independent attribution to the handed-off draft is synthetic.
+    // No mail receipt, delivery issuer or matched reply exists in this case.
+    const expectedKey=structuredClone({actorId:assignment.ownerId,target,draftId:assignment.requestId,
+      receivedAt:follow.receivedAt,brandVersion:follow.brandVersion})
+    let replace=false
+    const communication=bindCommunicationRecords({async attribution(key){
+      attributions++
+      assert.deepEqual(key,expectedKey)
+      return {key,invalidated:live.signal,version:replace&&attributions===3?2:1,permission:'allowed',
+        approved:audience,recorded:audience,linkId:null,attempt:null,manual:null,reply:null}
+    }})
+    const resolveContact=async(staff,selected)=>{
+      const owner=await resolveSales(staff,selected)
+      return owner&&{...owner,communication}
+    }
+    readContact=(session,db=left)=>createAssignedSalesCase(async(staff,selected)=>{
+      const owner=await resolveContact(staff,selected)
+      return owner&&{...owner,db}
+    },session.identify)({action:'communication',dealId})
     step='case / handoff shows one private case action, preserving any existing operational priority'
     const {createOperationsInbox}=require('../src/lib/growth/operations-inbox.ts')
     const operations=await createOperationsInbox({},reentry.identify).next(dealId)
@@ -1272,31 +1301,41 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
         action:'案件の連絡記録を確認してください'}})
       step='case / a handed draft and an empty attributed history never establish dispatch'
       const {createCaseNext}=require('../src/lib/growth/operations-sales.ts')
-      let reads=0,replace=false
-      const live=new AbortController()
-      const audience={party:'client',purpose:'growth',language:'ja',recipientId:lead.contactId,attachments:[]}
-      const read=createCaseNext(async(staff,selected)=>{
-        const owner=await resolveSales(staff,selected)
-        if(!owner)return null
-        return {...owner,async communication(key){
-          assert.equal(key.receivedAt,follow.receivedAt)
-          assert.equal(key.draftId,assignment.requestId)
-          reads++
-          return {key,invalidated:live.signal,version:replace&&reads===3?2:1,permission:'allowed',
-            approved:audience,recorded:audience,linkId:null,attempt:null,manual:null,arrival:null,reply:null}
-        }}
-      },reentry.identify)
+      const read=createCaseNext(resolveContact,reentry.identify)
       assert.deepEqual(await read(dealId),summary)
-      assert.equal(reads,3)
-      reads=0
+      assert.equal(attributions,3)
+      attributions=0
       replace=true
       const stale=await read(dealId)
-      assert.equal(reads,3)
+      assert.equal(attributions,3)
       assert.deepEqual([stale.status,stale.next],['hold',null])
+      replace=false
     }else{
       assert.ok(operations.next)
       assert.deepEqual(summary,operations)
     }
+    step='case / reauthenticated owner sees no invented submission, delivery or reply'
+    const contact=await readContact(reentry)
+    assert.deepEqual(contact.history,{link:null,submission:null,arrival:null,reply:null,manual:null})
+    assert.deepEqual([contact.canSend,contact.canRetry,contact.canContact,contact.canOrder],[false,false,false,false])
+    step='case / #9 transfer invalidates the old contact read before attribution'
+    // Inside this rollback-only branch the second, authenticated #9
+    // connection sees its own move. It must stop at assignedCrmTarget,
+    // before any private archive access. No new login or role switch.
+    const rollback=Error('return to original synthetic assignment')
+    const beforeMove=attributions
+    assert.deepEqual(await assignedCrmTarget(right,assignment.ownerId,dealId),target)
+    await assert.rejects(right.transaction(async tx=>{
+      await moveFixtureCase(tx,dealId,assignment.ownerId,assignment.reviewerId)
+      await assert.rejects(assignedCrmTarget(tx,assignment.ownerId,dealId),
+        e=>e instanceof CrmReadError&&e.reason==='mismatch')
+      const blocked=await readContact(reentry,right)
+      assert.deepEqual([blocked.state,blocked.history,blocked.canSend,blocked.canRetry],['hold',null,false,false])
+      assert.equal(attributions,beforeMove)
+      throw rollback
+    }),error=>error===rollback)
+    assert.deepEqual(await assignedCrmTarget(right,assignment.ownerId,dealId),target)
+    assert.deepEqual(await readContact(reentry),contact)
   }
   assert.deepEqual(await submit(reentry,take),denied)
   assert.equal((await reopened.request(dealId)).state,'handed')
@@ -1360,7 +1399,10 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   await reentry.signOut()
   assert.deepEqual(await submit(reentry,lookup),denied)
   if(salesAssigned){
-    step='case / signed-out owner cannot see the previous schedule'
+    step='case / signed-out owner cannot see the previous schedule or contact history'
+    const beforeRead=attributions
+    assert.deepEqual(await readContact(reentry),denied)
+    assert.equal(attributions,beforeRead)
     assert.deepEqual(await caseNext(reentry),{...safe,canSend:false,status:'hold',reason:'access',next:null,reminder:null})
   }
   step='case / new login recovers the same #9 event, old draft stays closed'
@@ -1428,7 +1470,10 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   assert.equal((await resumed.caseTask(dealId)).note,'受付内容を確認できません')
   assert.equal((await createPartnerDesk(null,fresh.identify)(dealId)).status,'hold')
   if(salesAssigned){
-    step='case / shared-contact stop also hides the recorded work on a fresh inbox read'
+    step='case / shared-contact stop hides the recorded work and contact history before attribution'
+    const beforeRead=attributions
+    assert.deepEqual(await readContact(fresh),denied)
+    assert.equal(attributions,beforeRead)
     const stopped={...safe,canSend:false,status:'hold',reason:'changed',next:null,reminder:null}
     assert.deepEqual(await nextWork(),stopped)
     assert.deepEqual(await caseNext(fresh),stopped)
@@ -1647,7 +1692,7 @@ async function crmWithdrawal(project,scenario='handoff',signIn=null,signInReview
     // Private archive writer only. auth.uid() remains the assigned sales owner.
     await first.sql('reset role')
     if(scenario==='workflow'){
-      await caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer,signInDirector)
+      await caseWorkflow(left,right,crm,writer,sample,another,signIn,signInReviewer,signInDirector)
       return
     }
     step='CRM draft claim'
