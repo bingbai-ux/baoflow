@@ -339,8 +339,11 @@ test('営業 | 案件から原稿を開いても初回受付をジョブに変�
       await owner.review()
       const approved=await sample.receipt(pg)
       assert.ok(approved.original)
-      assert.deepEqual(await inbox.open(dealId),
-        {...restricted,state:'ready',next:'sales',revision:lead.version,text:draft.text})
+      const opened=await inbox.open(dealId)
+      assert.ok('draftVersion' in opened)
+      assert.match(opened.draftVersion,/^[a-f0-9]{64}$/)
+      assert.deepEqual(opened,{...restricted,state:'ready',next:'sales',revision:lead.version,text:draft.text,
+        draftVersion:opened.draftVersion})
       assert.deepEqual(await sample.receipt(pg),approved)
       await crm.record(lead,1,{...evidence,stopped:true})
       const withheld=await inbox.open(dealId)

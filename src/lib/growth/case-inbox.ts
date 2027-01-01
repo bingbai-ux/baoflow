@@ -1,14 +1,17 @@
 import { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
 import { CrmReadError, type readCrmFields } from './crm'
-import { createSalesDesk, hold, type DeskServices } from './desk'
+import { createSalesDesk, hold, type DeskServices, type DeskReceipt, type DeskStatus, type DeskView } from './desk'
 import { readSalesIntake } from './intake'
 import { canonicalId } from './lead'
+import type { Review } from './review'
 
 // Supplied only by a server that already has an owner-bound #11 reader.
 // A missing service or inconclusive match is not evidence of an empty inbox.
 export type CaseDrafts=DeskServices & {
   ownerDb:(actor:string)=>Promise<Parameters<typeof readCrmFields>[0]|null>
+  // An existing, explicitly assigned review. No owner lookup as an admin.
+  reviewRequest?:(actor:string,dealId:string)=>Promise<string|null>
 }
 type Receipt={
   lead_id:string;client_id:string;contact_id:string;version:number
@@ -31,8 +34,16 @@ const lookup=`
     join bao_jobs.work j on j.kind='draft' and j.owner_id=p.id and j.source_id=l.id and j.revision=l.version
    where d.id=$1 and p.id=$2 and d.archived_at is null limit 2`
 
-// The only input from the case is its ID. No caller-controlled CRM fields,
-// planner, action, role or request ID are forwarded to the desk.
+export type CaseVersion=Readonly<{revision:number;draftVersion:string}>
+type Action={kind:'open'|'status'|'openReview'}|{kind:'review';version:CaseVersion;review:Review}|
+  {kind:'handoff';version:CaseVersion}
+
+function valid(v:CaseVersion){
+  return v&&typeof v==='object'&&Object.keys(v).length===2&&Number.isSafeInteger(v.revision)&&v.revision>0&&
+    typeof v.draftVersion==='string'&&/^[a-f0-9]{64}$/.test(v.draftVersion)
+}
+
+// No caller-controlled CRM fields, planner, role or receipt IDs.
 export function createCaseInbox(drafts:CaseDrafts|null=null,identify:typeof staffForLeads=staffForLeads){
   if(typeof window!=='undefined')throw Error('案件受付はサーバー専用です')
   async function intake(dealId:string){
@@ -40,33 +51,53 @@ export function createCaseInbox(drafts:CaseDrafts|null=null,identify:typeof staf
     return readSalesIntake(dealId,identify)
   }
 
-  async function open(dealId:string){
+  function run(dealId:string,action:{kind:'status'}):Promise<DeskStatus>
+  function run(dealId:string,action:{kind:'open'|'openReview'}):Promise<DeskView>
+  function run(dealId:string,action:Extract<Action,{version:CaseVersion}>):Promise<DeskReceipt>
+  async function run(dealId:string,action:Action):Promise<DeskView|DeskReceipt>{
     if(!canonicalId(dealId))return hold('input')
+    try{action=structuredClone(action)}catch{return hold('input')}
+    if('version' in action&&!valid(action.version))return hold('input')
+    const reviewing=action.kind==='openReview'||action.kind==='review'
     try{
       const staff=await identify()
       if(!staff||!canonicalId(staff.actor))return hold('access')
       if(!drafts)return hold('unavailable')
       const actor=staff.actor
-      const db=await drafts.ownerDb(actor)
-      if(!db)return hold('unavailable')
-      const {rows}=await db.query<Receipt>(lookup,[dealId,actor])
-      const row=rows[0]
-      if(rows.length!==1||![row.lead_id,row.client_id,row.contact_id,row.intake_id,row.draft_id].every(canonicalId)||
-        row.intake_id===row.draft_id||!Number.isSafeInteger(row.version)||row.version<1)return hold('verification')
-      const lead={leadId:row.lead_id,clientId:row.client_id,contactId:row.contact_id,version:row.version}
-      // Reuse the initial identity just once. The desk independently renews
-      // it and rechecks the binding, completed job and consent on explicit open.
+      const assignment=drafts.reviewRequest?.bind(drafts)
+      let owned:Receipt|undefined,requestId:string
+      if(reviewing){
+        if(!assignment)return hold('unavailable')
+        const request=await assignment(actor,dealId)
+        if(!request||!canonicalId(request))return hold('access')
+        requestId=request
+      }else{
+        const db=await drafts.ownerDb(actor)
+        if(!db)return hold('unavailable')
+        const {rows}=await db.query<Receipt>(lookup,[dealId,actor])
+        const row=rows[0]
+        if(rows.length!==1||![row.lead_id,row.client_id,row.contact_id,row.intake_id,row.draft_id].every(canonicalId)||
+          row.intake_id===row.draft_id||!Number.isSafeInteger(row.version)||row.version<1)return hold('verification')
+        owned=row
+        requestId=row.draft_id
+      }
+      // Reuse the first identity just once. Check the reviewer assignment
+      // again on every fresh login. The desk checks the owner-bound receipt.
       let first=true
       const desk=createSalesDesk({
         planner:drafts.planner,policy:drafts.policy,
         async resolve(request,caller){
-          if(request!==row.draft_id||caller!==actor)return null
+          if(request!==requestId||caller!==actor)return null
           const task=await drafts.resolve(request,caller)
           if(!task)throw new CrmReadError('unavailable')
           // The host may refresh an assignment in place while current()
           // awaits the source. Keep the verified case, not that mutable alias.
           const target=structuredClone(task.target),event=structuredClone(task.event)
-          if(target.dealId!==dealId||target.requestId!==row.intake_id||stableRecord(target.lead)!==stableRecord(lead)||
+          const lead=target.lead
+          if(owned&&(target.requestId!==owned.intake_id||lead.leadId!==owned.lead_id||
+            lead.clientId!==owned.client_id||lead.contactId!==owned.contact_id||lead.version!==owned.version))
+            throw new CrmReadError('mismatch')
+          if(target.dealId!==dealId||!canonicalId(target.requestId)||target.requestId===requestId||
             !Number.isSafeInteger(target.evidenceVersion)||target.evidenceVersion<1||
             event.eventId!==request||event.kind!=='lead.review'||event.sourceId!==lead.leadId||
             event.revision!==lead.version||stableRecord(event.lead)!==stableRecord(lead))throw new CrmReadError('mismatch')
@@ -75,19 +106,35 @@ export function createCaseInbox(drafts:CaseDrafts|null=null,identify:typeof staf
             authorizationStamp:()=>task.authorizationStamp(),research:task.research?.bind(task),
             async current(){
               const data=await task.current()
-              if(data.record.ownerId!==actor||stableRecord(task.target)!==stableRecord(target))
+              const assigned=reviewing?data.record.reviewerId:data.record.ownerId
+              if(assigned!==actor||data.record.ownerId===data.record.reviewerId||stableRecord(task.target)!==stableRecord(target))
                 throw new CrmReadError('mismatch')
               return data
             },
           }
         },
       },async()=>{
-        if(!first)return identify()
-        first=false
-        return staff
-      })
-      return await desk.execute({action:'open',requestId:row.draft_id})
+        if(first){first=false;return staff}
+        const refreshed=await identify()
+        if(!refreshed||refreshed.actor!==actor)return null
+        if(reviewing&&await assignment?.(actor,dealId)!==requestId)return null
+        return refreshed
+      },'version' in action?{expected:action.version.draftVersion}:action.kind==='status'?'status':'open')
+      if(!('version' in action)){
+        const result=await desk.execute({action:'open',requestId})
+        if(action.kind==='status'&&'text' in result)return hold('verification')
+        return result
+      }
+      return await desk.execute({action:action.kind,requestId,revision:action.version.revision,
+        ...(action.kind==='review'?{review:action.review}:{})})
     }catch{return hold('unavailable')}
   }
-  return {intake,open}
+  return {
+    intake,
+    status:(dealId:string)=>run(dealId,{kind:'status'}),
+    open:(dealId:string)=>run(dealId,{kind:'open'}),
+    openReview:(dealId:string)=>run(dealId,{kind:'openReview'}),
+    review:(dealId:string,version:CaseVersion,review:Review)=>run(dealId,{kind:'review',version,review}),
+    handoff:(dealId:string,version:CaseVersion)=>run(dealId,{kind:'handoff',version}),
+  }
 }

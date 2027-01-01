@@ -1,5 +1,6 @@
 // Internal server composition, not a public route or a callable Server Action.
 // Only execute() accepts a client message. The host owns every dependency.
+import { createHash } from 'node:crypto'
 import { staffForLeads } from '../leads/repository'
 import type { StaffScope } from '../contracts/work'
 import { stableRecord, type GrowthArchive } from './archive'
@@ -64,9 +65,24 @@ function opened(view:Awaited<ReturnType<SalesFlow['reopen']>>){
     text:view.text,revision:view.revision} as const
 }
 
+type Display=Extract<ReturnType<typeof opened>,{text:string}>
+export type DeskStatus=Exclude<ReturnType<typeof opened>,Display>|Omit<Display,'text'|'revision'>
+export type DeskView=DeskStatus|Display|(Display&{readonly draftVersion:string})
+export type DeskReceipt=ReturnType<typeof hold>|ReturnType<typeof saved>
+
+// Rebuild the public receipt from allowlisted fields even if the internal
+// result grows additional metadata or content in a later change.
+function receiptOnly(result:DeskReceipt|DeskView):DeskReceipt{
+  if(result.state==='saved')return saved()
+  return hold(result.state==='hold'?result.reason:'verification')
+}
+
+// Only the server case adapter sets this context. A digest is a version
+// comparison, never permission to read, review or use a draft.
+type CaseUse='status'|'open'|{expected:string}
 class Unassigned extends Error {}
 
-export function createSalesDesk(services:DeskServices,identify:()=>Promise<Principal|null>=staffForLeads){
+export function createSalesDesk(services:DeskServices,identify:()=>Promise<Principal|null>=staffForLeads,caseUse?:CaseUse){
   if(typeof window!=='undefined')throw Error('営業受付はサーバー専用です')
   async function attach(requestId:string,expected?:string){
     const staff=await identify()
@@ -101,7 +117,7 @@ export function createSalesDesk(services:DeskServices,identify:()=>Promise<Princ
     })
     // A new preparation validates a running lease. A replay reopens a
     // completed job instead. Observe the same lookup without polling again.
-    let running=false
+    let running=false,attempt:number|undefined
     const source:SalesSource={...reader,archive,...salesClock(ownerDb),current:()=>task.current(),
       research:task.research?.bind(task),authorizationStamp:()=>task.authorizationStamp(),
       async lookup(job){
@@ -111,11 +127,12 @@ export function createSalesDesk(services:DeskServices,identify:()=>Promise<Princ
           [job.owner_id,job.request_id,job.source_id,job.revision])
         const lease=rows.length===1?rows[0]:null
         if(lease?.status==='running')running=true
+        if(lease?.status==='done')attempt=lease.attempts
         return lease
       },
     }
     const flow=new SalesFlow(new AgentExercise(services.policy),source,services.planner)
-    return {flow,scope,event,sawRunning:()=>running,key:stableRecord([event,reader.crmTarget,ownerId,reviewerId])}
+    return {flow,scope,event,sawRunning:()=>running,attempt:()=>attempt,key:stableRecord([event,reader.crmTarget,ownerId,reviewerId])}
   }
 
   async function run(command:Command|{action:'prepare';requestId:string}){
@@ -131,7 +148,12 @@ export function createSalesDesk(services:DeskServices,identify:()=>Promise<Princ
         const current=await attach(command.requestId,scope.actorId)
         if(current.key!==initial.key)throw new CrmReadError('mismatch')
         const view=await current.flow.reopen(current.event,current.scope)
-        return {flow:current.flow,view}
+        const version=()=>{
+          const attempt=current.attempt()
+          if(!attempt)throw new CrmReadError('unavailable')
+          return createHash('sha256').update(stableRecord([current.key,current.scope,attempt,view,current.flow.reviews])).digest('hex')
+        }
+        return {flow:current.flow,view,version}
       }
       if(command.action==='prepare'){
         const draft=await initial.flow.prepare(event,scope)
@@ -139,14 +161,21 @@ export function createSalesDesk(services:DeskServices,identify:()=>Promise<Princ
         const {view}=await resume()
         return view.revision===draft.revision&&view.text===draft.text?saved():hold('verification')
       }
-      const {flow,view}=await resume()
-      if(command.action==='open')return opened(view)
+      const {flow,view,version}=await resume()
+      if(command.action==='open'){
+        const summary=opened(view)
+        if(!caseUse||!('text' in summary))return summary
+        const actionable=scope.role==='admin'?view.decision===null:view.decision==='recommend'
+        if(caseUse==='status'||(scope.role==='admin'&&!actionable))
+          return {...restrictions,state:summary.state,next:summary.next}
+        return actionable?{...summary,draftVersion:version()}:summary
+      }
+      if(command.action==='review'?view.decision!==null:view.handed)return hold('existing')
+      if(caseUse&&(typeof caseUse!=='object'||caseUse.expected!==version()))return hold('verification')
       if(command.action==='review'){
-        if(view.decision!==null)return hold('existing')
         const result=await flow.review(scope,command.requestId,command.review)
         return (await resume()).view.decision===result.decision?saved():hold('verification')
       }
-      if(view.handed)return hold('existing')
       if(view.decision!=='recommend')return hold('verification')
       await flow.handoff(scope,command.requestId)
       return (await resume()).view.handed?saved():hold('verification')
@@ -157,15 +186,22 @@ export function createSalesDesk(services:DeskServices,identify:()=>Promise<Princ
       return hold(error instanceof CrmReadError && error.reason!=='unavailable'?'verification':'unavailable')
     }
   }
+  function execute(message:{action:'open';requestId:string}):Promise<DeskView>
+  function execute(message:{action:'review'|'handoff';requestId:string;revision:number;review?:Review}):Promise<DeskReceipt>
+  function execute(message:unknown):Promise<DeskView|DeskReceipt>
+  async function execute(message:unknown):Promise<DeskView|DeskReceipt>{
+    let command
+    try{command=parse(message)}catch{return hold('input')}
+    if(!command)return hold('input')
+    const result=await run(command)
+    if(command.action!=='open')return receiptOnly(result)
+    return result.state==='saved'?hold('verification'):result
+  }
   return {
-    async execute(message:unknown){
-      let command
-      try{command=parse(message)}catch{return hold('input')}
-      return command?run(command):hold('input')
-    },
+    execute,
     // Host only. The existing #11 lease and archive govern execution and cost.
-    async prepareAssigned(requestId:string){
-      return canonicalId(requestId)?run({action:'prepare',requestId}):hold('input')
+    async prepareAssigned(requestId:string):Promise<DeskReceipt>{
+      return canonicalId(requestId)?receiptOnly(await run({action:'prepare',requestId})):hold('input')
     },
   }
 }
