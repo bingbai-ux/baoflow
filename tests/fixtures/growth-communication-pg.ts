@@ -15,7 +15,8 @@ export async function withAcceptedCommunication(db:ExerciseDB,key:Parameters<Ori
   const incoming=randomUUID(),mailId=randomUUID(),emailId=randomUUID()
   // The login reads on a separate connection. Retire only the synthetic
   // rows belonging to this branch before testing the unsent follow-up.
-  const {attempt,at,mail,updatedAt}=await db.transaction(async tx=>{
+  const laterReceipt=randomUUID(),laterMessage=randomUUID()
+  const {attempt,at,mail,updatedAt,laterRevision}=await db.transaction(async tx=>{
     const sent=await tx.query(`insert into public.deal_communications
       (id,deal_id,author_user_id,author_role,channel,body,occurred_at)
       select $1,d.id,d.sales_user_id,'staff','email','隔離確認用の架空の受付',clock_timestamp()
@@ -43,7 +44,22 @@ export async function withAcceptedCommunication(db:ExerciseDB,key:Parameters<Ori
       (id,email_id,deal_id,party,communication_id,received_at) values($1,$2,$3,'client',$4,clock_timestamp())
       returning id,email_id,communication_id`,[mailId,emailId,dealId,incoming])
     assert.deepEqual(received.rows,[{id:mailId,email_id:emailId,communication_id:incoming}])
-    return {attempt:row,at,mail:received.rows[0],updatedAt:inbound.rows[0].updated_at}
+    // #9 returns just the newest receipt per destination. Keep a second
+    // accepted message with no attribution. The assigned reader must still
+    // consult the original receipt for its arrival and human reply match.
+    const newer=await tx.query<{id:string;revision:number}>(`with msg as (
+      insert into public.deal_communications
+        (id,deal_id,author_user_id,author_role,channel,body,occurred_at)
+        values ($1,$2,$3,'staff','email','隔離確認用の別の受付',clock_timestamp())
+        returning id,deal_id,author_user_id,occurred_at)
+      insert into public.phase1_talk_receipts
+        (id,deal_id,created_by,created_at,party,status,finished_at,communication_id)
+        select $4,deal_id,author_user_id,occurred_at,'client','accepted',occurred_at,id from msg
+      returning id,revision`,[laterMessage,dealId,actorId,laterReceipt])
+    assert.equal(newer.rows.length,1)
+    const [last]=newer.rows
+    assert.ok(last.id===laterReceipt&&Number.isSafeInteger(last.revision)&&last.revision>row.revision)
+    return {attempt:row,at,mail:received.rows[0],updatedAt:inbound.rows[0].updated_at,laterRevision:last.revision}
   })
   const stop=new AbortController(),submission=new AbortController(),event=new AbortController(),reply=new AbortController()
   try{
@@ -89,14 +105,16 @@ export async function withAcceptedCommunication(db:ExerciseDB,key:Parameters<Ori
         where id=$1 and deal_id=$2 and author_user_id is null and author_role='client' and channel='email' returning id`,
       [incoming,dealId])
       assert.deepEqual(inbound.rows,[{id:incoming}])
-      const removed=await tx.query(`delete from public.phase1_talk_receipts where id=$1 and deal_id=$2
-        and created_by=$3 and communication_id=$4 and revision=$5 and status='accepted' returning id`,
-      [receipt,dealId,actorId,message,attempt.revision])
-      assert.deepEqual(removed.rows,[{id:receipt}])
-      const retired=await tx.query(`delete from public.deal_communications
-        where id=$1 and deal_id=$2 and author_user_id=$3 and author_role='staff' and channel='email' returning id`,
-      [message,dealId,actorId])
-      assert.deepEqual(retired.rows,[{id:message}])
+      for(const [id,post,revision] of [[receipt,message,attempt.revision],[laterReceipt,laterMessage,laterRevision]] as const){
+        const removed=await tx.query(`delete from public.phase1_talk_receipts where id=$1 and deal_id=$2
+          and created_by=$3 and communication_id=$4 and revision=$5 and status='accepted' returning id`,
+        [id,dealId,actorId,post,revision])
+        assert.deepEqual(removed.rows,[{id}])
+        const retired=await tx.query(`delete from public.deal_communications
+          where id=$1 and deal_id=$2 and author_user_id=$3 and author_role='staff' and channel='email' returning id`,
+        [post,dealId,actorId])
+        assert.deepEqual(retired.rows,[{id:post}])
+      }
     })
   }
 }

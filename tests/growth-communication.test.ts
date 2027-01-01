@@ -38,6 +38,7 @@ function exercise(){
     evidence:{key,version:1,invalidated:revoked.signal,permission:'allowed',approved:client,recorded:client,
       linkId:null,attempt:null,arrival:null,reply:null,manual:null} as Evidence,
     submission:null as null|'accepted'|'unknown'|'rejected'|'attempting',authorRole:'staff',
+    mailFactory:null as string|null,newer:null as {revision:number;state:string;at:string}|null,
     outgoing:{...outgoing} as typeof outgoing|null,link:{expires_at:date(3600000),status:'active'},
     related:false,inbound:reply.inbound.email_id as string,reads:0,change:()=>{},sql:[] as string[]}
   const db={
@@ -46,7 +47,8 @@ function exercise(){
       if(name==='phase1_lead_evidence')return {data:{revision:s.evidenceVersion,decision:s.permission,
         leadVersion:3,contacts:[{id:lead.contactId}]},error:null}
       if(name==='phase1_talk_status'){
-        const data=s.submission?[{party:'client',factoryId:null,revision:attempt.revision,state:s.submission,at:date(10)}]:[]
+        const data=s.submission?[{party:s.mailFactory?'factory':'client',factoryId:s.mailFactory,
+          revision:attempt.revision,state:s.submission,at:date(10),...s.newer}]:[]
         return {data,error:null}
       }
       if(name==='phase1_handoff_details')return {error:null,data:{
@@ -70,13 +72,13 @@ function exercise(){
         factory_purchase_orders:{id:factory.orderId,deal_id:dealId,factory_id:factory.recipientId,status:'ordered'},
         talk_links:{id:id(907),deal_id:dealId,factory_id:factory.recipientId,created_by:actorId,
           created_at:date(1),...s.link},
-        phase1_talk_receipts:{...attempt,deal_id:dealId,created_by:actorId,party:'client',factory_id:null,
+        phase1_talk_receipts:{...attempt,deal_id:dealId,created_by:actorId,party:s.mailFactory?'factory':'client',factory_id:s.mailFactory,
           status:s.submission,created_at:date(10),finished_at:s.submission==='attempting'?null:date(20),
           communication_id:s.submission==='accepted'?id(908):null,outgoing:s.submission==='accepted'?s.outgoing:null},
-        inbound_mails:{...reply.inbound,email_id:s.inbound,deal_id:dealId,party:'client',
+        inbound_mails:{...reply.inbound,email_id:s.inbound,deal_id:dealId,party:s.mailFactory?'factory':'client',
           communication_id:reply.id,received_at:date(40)},
         deal_communications:s.evidence.reply?{id:id(910),deal_id:dealId,author_user_id:null,
-          author_role:s.evidence.reply.channel==='link'?'factory':'client',
+          author_role:s.evidence.reply.channel==='link'||s.mailFactory?'factory':'client',
           channel:s.evidence.reply.channel,occurred_at:date(40),updated_at:date(41),delivery:null}:
           {id:id(909),deal_id:dealId,author_user_id:actorId,author_role:s.authorRole,
           channel:'email',occurred_at:date(1),updated_at:date(2),delivery:s.related?{id:attempt.id}:null},
@@ -586,6 +588,49 @@ test('G04/K06 | 受付・配信結果・担当の受信照合は別々に再読�
   const before=results
   assert.deepEqual(await read({dispatch:async()=>{revoked.abort();return dispatch}}),denied)
   assert.equal(results,before)
+})
+
+test('営業受付 | 同一案件・同じ宛先への別メールがあっても、原稿に帰属した受付だけで到達・返信を照合',async()=>{
+  for(const audience of [client,factory]){
+    const session=exercise(),{s,reader}=session
+    const original=audience.party==='factory'?audience.recipientId:null
+    s.mailFactory=original
+    s.submission='accepted'
+    s.newer={revision:attempt.revision+1,state:'accepted',at:date(35)}
+    s.evidence={...s.evidence,approved:audience,recorded:audience,attempt,reply}
+    const linked=new AbortController()
+    const retained={key,attributionVersion:1,revision:1,attempt,invalidated:linked.signal}
+    let match:typeof attempt|null=null
+    const {read}=salesDesk(session,{
+      async attribution(k){return {...(await reader.original(k))!,reply:null}},
+      async dispatch(){return {...retained,request}},
+      async outcome(provider){assert.equal(provider,request.provider_id)
+        return {revision:1,invalidated:linked.signal,result:arrival('delivered').result}},
+      async match(){return match&&{...retained,attempt:match,matchedBy:actorId,updatedAt:reply.updatedAt,
+        mail:{...reply.inbound,communication_id:reply.id}}},
+    })
+    const sent={...restrictions,state:'review',next:'案件の連絡履歴を確認',
+      history:{...empty,submission:'accepted',arrival:'delivered'}}
+    assert.deepEqual(await read(),sent)
+    match={id:id(989),revision:s.newer.revision,communication_id:id(990)}
+    assert.deepEqual(await read(),denied)
+    match=attempt
+    assert.deepEqual(await read(),{...sent,history:{...sent.history,reply:'matched'}})
+    s.mailFactory=original?null:factory.recipientId
+    assert.deepEqual(await read(),denied)
+    s.mailFactory=original
+    s.newer.state='unknown'
+    assert.deepEqual(await read(),denied)
+    s.newer.state='accepted'
+    const second=s.reads+2
+    s.change=()=>{if(s.reads===second)s.newer!.revision++}
+    assert.deepEqual(await read(),denied)
+    s.change=()=>{s.owner=reviewer.actorId}
+    assert.deepEqual(await read(),denied)
+    s.owner=actorId
+    s.change=()=>{s.permission='stopped'}
+    assert.deepEqual(await read(),denied)
+  }
 })
 
 test('受信原本 | 受付と別の発行元から本人の返信だけを照合。対応なしなら配信結果まで、訂正・移管・撤回後は再確認',async()=>{

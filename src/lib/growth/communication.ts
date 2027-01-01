@@ -1,7 +1,7 @@
 // Staff-side read after an internal sales handoff. It can neither request
 // delivery nor construct a link, message, reminder or attachment.
 import { staffForLeads } from '../leads/repository'
-import { talkStatus } from '../process/talk-receipts'
+import { talkStatus, type TalkReceipt } from '../process/talk-receipts'
 import { stableRecord, validTime } from './archive'
 import type { createCaseInbox } from './case-inbox'
 import { readCrmFields, type CrmTarget } from './crm'
@@ -335,6 +335,7 @@ async function history(db:Session['db'],file:Evidence){
   const receipts=await talkStatus(db,dealId)
   check(receipts)
   const latest=receipts.find(r=>r.party===a.party&&r.factoryId===(a.party==='factory'?a.recipientId:null))
+  let submission:TalkReceipt['state']|null=null
   let acceptedAt:number|null=null,link:'created'|'expired'|'cancelled'|null=null
   let linkFrom=0,expiresAt=0
   if(linkId!==null){
@@ -349,7 +350,8 @@ async function history(db:Session['db'],file:Evidence){
     link=r.status==='cancelled'?'cancelled':expiresAt<=now?'expired':'created'
   }
   if(attempt!==null){
-    check(canonicalId(attempt.id)&&latest&&latest.revision===attempt.revision&&
+    check(canonicalId(attempt.id)&&Number.isSafeInteger(attempt.revision)&&attempt.revision>0&&
+      latest&&latest.revision>=attempt.revision&&
       instant(latest.at)>=receivedAt&&instant(latest.at)<=now)
     // #9 writes the accepted outgoing message and receipt at the same
     // instant. Read both through the staff login and the exact FK. This
@@ -358,10 +360,16 @@ async function history(db:Session['db'],file:Evidence){
       .select(`id,deal_id,revision,party,factory_id,status,created_at,created_by,finished_at,communication_id,
         outgoing:deal_communications!communication_id(id,deal_id,author_user_id,author_role,channel,occurred_at)`)
       .eq('deal_id',dealId).eq('id',attempt.id).maybeSingle()
-    check(!error&&r?.id===attempt.id&&r.deal_id===dealId&&r.created_by===actorId&&r.revision===latest.revision&&
+    check(!error&&r?.id===attempt.id&&r.deal_id===dealId&&r.created_by===actorId&&r.revision===attempt.revision&&
       r.communication_id===attempt.communication_id&&r.party===a.party&&r.factory_id===latest.factoryId&&
-      r.status===latest.state&&instant(r.created_at)===instant(latest.at)&&
+      instant(r.created_at)>=receivedAt&&
       (r.status==='attempting'?r.finished_at===null:instant(r.finished_at)>=instant(r.created_at)&&instant(r.finished_at)<=now))
+    // talk_status returns only the newest receipt for this destination.
+    // Another accepted email cannot replace the exact attributed message.
+    // Keep a later unresolved attempt on hold, including during a reread.
+    if(latest.revision===r.revision)check(r.status===latest.state&&instant(r.created_at)===instant(latest.at))
+    else check(r.status==='accepted'&&latest.state==='accepted'&&instant(r.finished_at)<=instant(latest.at))
+    submission=r.status
     if(r.status==='accepted'){
       check(canonicalId(r.communication_id)&&manual?.id!==r.communication_id&&
         same(r.outgoing,{id:r.communication_id,deal_id:dealId,author_user_id:actorId,
@@ -404,7 +412,7 @@ async function history(db:Session['db'],file:Evidence){
         instant(r.occurred_at)>=linkFrom&&instant(r.occurred_at)<expiresAt)
     }
   }
-  return {expiresAt,record:{link,submission:attempt?latest!.state:null,arrival:arrival?.result.state??null,
+  return {expiresAt,latestRevision:latest?.revision,record:{link,submission,arrival:arrival?.result.state??null,
     reply:reply?'matched':null,manual:manual?'recorded':null}} as const
 }
 
