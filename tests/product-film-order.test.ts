@@ -280,6 +280,15 @@ test('後着図面の社内採用と営業の見積・発注を照合。担当�
   const decision=records.get(next.id)?.decision
   assert.ok(decision)
   link=[{key:retained,decision,salesId:id(10),supply}]
+  assert.deepEqual(await read(quote),held)
+  assert.ok(next.diagram)
+  const comparison={id:id(45),revision:id(46)}
+  const permission=new AbortController()
+  const grant={...comparison,purpose:'film-comparison' as const,salesId:id(10),key:structuredClone(retained),
+    row:structuredClone(next.row),registeredId:base.id,originalId:next.id,decisionId:decision.id,
+    drawing:structuredClone(next.diagram),validFrom:next.validFrom,expiresAt:next.expiresAt}
+  link=[{...link[0],comparison}]
+  store.comparison=async()=>({grant,invalidated:permission.signal})
   const result=await read(quote)
   assert.ok(result.state==='questions'&&'catalog' in result)
   assert.deepEqual([result.catalog,result.unit,result.quantity,result.machine.widthMm,result.roll.lengthM],
@@ -305,9 +314,18 @@ test('後着図面の社内採用と営業の見積・発注を照合。担当�
     tab.control.actor=s.deal.sales_user_id=actorId
     assert.deepEqual(await read(key),actorId===id(84)?held:result)
   }
+  const current=store.comparison
+  store.comparison=async()=>({grant:{...grant,row:{...grant.row,page:2}},invalidated:permission.signal})
+  assert.deepEqual(await read(key),held)
+  store.comparison=current
   records.delete(base.id)
   assert.deepEqual(await read(key),held)
   assert.deepEqual(await read(quote),held)
+  records.set(base.id,{original:base,decision:null})
+  assert.deepEqual(await read(quote),result)
+  permission.abort()
+  assert.deepEqual(await read(quote),held)
+  assert.deepEqual(await read(key),held)
   assert.deepEqual(await readFilmOrderCheck(tab.db,key,null),held)
   const independent=await tab.read()
   assert.ok(independent.state==='questions'&&!('catalog' in independent))

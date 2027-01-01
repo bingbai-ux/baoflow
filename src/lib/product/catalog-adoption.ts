@@ -512,16 +512,48 @@ export type FilmCatalogOriginal=CatalogBasis & Readonly<{
   purpose:'film-comparison';row:FilmCatalogRow;reading:Parameters<typeof draftFactoryFilm>[2]
   specification:PackageSpec;diagram:Drawing|null;minimumUnits:number
 }>
+// Internal comparison permission is specific to one supplier row, later
+// drawing and assigned offer. It cannot authorize customer use or printing.
+type ComparisonPin=Readonly<{id:string;revision:string}>
+export type FilmComparison=ComparisonPin & Readonly<{
+  purpose:'film-comparison';salesId:string;key:FilmLineKey;row:FilmCatalogRow
+  registeredId:string;originalId:string;decisionId:string;drawing:Drawing
+  validFrom:string;expiresAt:string
+}>
 type FilmLink=Readonly<{
   key:FilmLineKey;decision:Decision
   // Retained separately with the original quote. Mandatory when linking
   // the drawing back to a registered roll, never inferred on a later read.
-  salesId?:string;supply?:SupplyTerms
+  salesId?:string;supply?:SupplyTerms;comparison?:ComparisonPin
 }>
 export interface FilmCatalogStore extends CatalogDecisions<FilmCatalogOriginal>, CatalogRegistration<FilmCatalogOriginal>{
   // The exact decision retained when the quote was prepared, not a newly
   // constructed link to whichever document happens to be current now.
   forQuote(key:FilmLineKey):Promise<readonly FilmLink[]|null>
+  // Independent current issue. Retire on correction, transfer or withdrawal,
+  // even if the original terms are subsequently restored.
+  comparison?(key:FilmLineKey):Promise<Readonly<{grant:FilmComparison;invalidated:AbortSignal}>|null>
+}
+async function comparisonGuard(store:FilmCatalogStore,link:FilmLink,original:FilmCatalogOriginal){
+  const read=store.comparison,pin=link.comparison
+  if(!read||!original.registration||!original.diagram||!pin||!id(pin.id)||!id(pin.revision)||!id(link.salesId))return null
+  const issue=await read.call(store,{...link.key})
+  if(!issue||!(issue.invalidated instanceof AbortSignal)||issue.invalidated.aborted)return null
+  const {invalidated}=issue
+  const {validFrom,expiresAt}=issue.grant
+  const expected:FilmComparison={id:pin.id,revision:pin.revision,purpose:'film-comparison',
+    key:link.key,salesId:link.salesId,row:original.row,registeredId:original.registration.id,
+    originalId:original.id,decisionId:link.decision.id,drawing:original.diagram,validFrom,expiresAt}
+  const current=()=>{
+    const now=Date.now()*1000
+    return store.comparison===read&&issue.invalidated===invalidated&&!invalidated.aborted&&
+      same(issue.grant,expected)&&productTimestamp(validFrom)<=now&&now<productTimestamp(expiresAt)
+  }
+  if(!current())return null
+  return async()=>{
+    const latest=await read.call(store,{...link.key})
+    return current()&&latest?.invalidated instanceof AbortSignal&&!latest.invalidated.aborted&&same(latest.grant,expected)
+  }
 }
 const filmOnly={...restricted,drawingVerified:false,physicalVerified:false,rightsVerified:false} as const
 function matchesFilmRegistration(o:FilmCatalogOriginal,store:Pick<FilmCatalogStore,'read'>){
@@ -587,9 +619,12 @@ export function bindFilmCatalog(db:SupabaseClient,store?:FilmCatalogStore|null){
       if(original.row.factoryId!==line.key.factoryId || original.row.specRevision!==line.key.specRevision ||
         original.row.quantityUnit!==line.key.quantityUnit || original.minimumUnits!==line.minimumUnits ||
         !same(original.specification,line.specification) || !same(original.diagram,line.diagram))return blocked
+      const needsGrant=!!original.registration||'comparison' in links[0]||'comparison' in store
+      const compare=needsGrant?await comparisonGuard(store,links[0],original):null
+      if(needsGrant&&!compare)return blocked
       if(!same(links,await store.forQuote({...line.key})) || !same(current.entry,await store.read(decision.originalId)) ||
         !await matchesFilmRegistration(original,store) || !same(line,await selectedFilmLine(db,selected)) ||
-        !same(selection,selected) || !currentCatalog(original))return blocked
+        (compare&&!await compare()) || !same(selection,selected) || !currentCatalog(original))return blocked
       return {state:'adopted',decisionId:decision.id,questions:line.questions,...filmOnly} as const
     }catch{return blocked}
   }

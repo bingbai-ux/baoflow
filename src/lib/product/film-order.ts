@@ -172,10 +172,11 @@ async function references(db:SupabaseClient,dealId:string,variantId:string,quote
 // Derive the variant and quote from the selected PO, never from browser data.
 // Bound both reads of the supporting records by the PO and sales assignment.
 export async function readFilmOrderCheck(db:SupabaseClient,selection:FilmSelection,
-  catalog?:Pick<FilmCatalogStore,'read'|'forQuote'>|null){
+  catalog?:Pick<FilmCatalogStore,'read'|'forQuote'|'comparison'>|null){
   if(typeof window!=='undefined'||!id(selection?.id))return held
   // Only an existing PO can use the legacy technical check. A quote or a
-  // configured catalog requires the registration as well as the approval.
+  // configured catalog also requires registration, adoption and a current
+  // internal comparison grant for the exact drawing and sales assignment.
   if(catalog!==undefined||'quote' in selection){
     if(!catalog)return held
     const selected={...selection}
