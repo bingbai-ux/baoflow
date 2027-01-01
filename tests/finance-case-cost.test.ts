@@ -167,6 +167,11 @@ test('O09/G07 本人に当該発注の訂正後税抜原価のみ。並び順、
   x.costs.abort()
   assert.equal(invalidated.aborted,true)
   assert.equal(await read(),null)
+  const returned=example()
+  returned.sale.lines[0].returnedNetJpy=100
+  assert.equal(await returned.checked.orderCosts(actor,target),null)
+  returned.sale.lines[0].bookedJpy=900
+  assert.deepEqual((await returned.checked.orderCosts(actor,target))?.lines,view.lines)
   for(const source of ['sale','ledger']){
     const y=example()
     if(source==='sale')y.sale.lines[1].costJpy=null
@@ -316,10 +321,21 @@ test('G07/K08 営業と異なる管理者に発行した対象期間・成約だ
   assert.equal(await read({role:'sales',actorId:'sales'},scope),null)
   assert.equal(await read({...actor,actorId:'another'},scope),null)
   assert.equal(await read(actor,{...scope,companyId:'other'}),null)
+  // Keep both current amounts and the manager's independent release intact.
+  // A replaced cost must not claim the other PO's document or settlement.
+  const other=x.postings[1]
+  for(const change of [{settlementId:other.settlementId},{invoiceDigest:other.invoiceDigest},
+    {journalId:other.settlementId},{settlementId:other.journalId}]){
+    const versions=x.history.map((row,i)=>i?row:{...row,line:{...row.line,...change}})
+    const publisher={id:release.publisherId,originals:async()=>({...x.originals,versions})}
+    assert.equal(await publishedOrderCosts(x.db,{...resources,publisher})(actor,scope),null)
+  }
+  assert.deepEqual(x.calls,[])
   const before=publications
   for(const mismatch of [null,{...live,approvalId:'inspect-B'},{...live,actor:{...actor,actorId:'other'}},
     {...live,release:{...release,companyId:'other'}},{...live,release:{...release,period:{...period,from:'2026-11-01'}}},
-    {...live,release:{...release,revision:3}},{...live,direct:false},{...live,fromMs:decision.approvedMs+1},
+    {...live,release:{...release,revision:3}},{...live,release:{...release,saleRevision:2}},
+    {...live,direct:false},{...live,fromMs:decision.approvedMs+1},
     {...live,untilMs:now},{...live,withdrawnMs:now}]){
     right=mismatch
     assert.equal(await read(actor,scope),null)

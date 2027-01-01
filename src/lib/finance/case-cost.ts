@@ -65,18 +65,27 @@ function matchOriginals(issuer:string,originals:Omit<CostOriginals,'invalidated'
   check(id(issuer)&&publisherId===issuer&&same(scope,expected)&&Array.isArray(versions),reason)
   const latest=new Map<string,CostOriginals['versions'][number]>()
   const issued=new Set<string>(),journals=new Map<string,string>()
+  // A corrected cost can retain its own supplier document and settlement.
+  // Neither may support another order, even via a superseded issue. This
+  // checks the publication itself without borrowing the seller's PO access.
+  const settlements=new Map<string,string>(),documents=new Map<string,string>()
+  function retain(owners:Map<string,string>,reference:string,orderId:string){
+    check(id(reference)&&(!owners.has(reference)||owners.get(reference)===orderId),reason)
+    owners.set(reference,orderId)
+  }
   for(const version of [...versions].sort((a,b)=>a.line.revision-b.line.revision)){
     const {line,issueId,replaces,status}=version
     const prior=latest.get(line.orderId)
     check(status==='issued'&&id(issueId)&&!issued.has(issueId)&&replaces===(prior?.issueId??null)&&
       line.revision===(prior?.line.revision??0)+1&&line.status==='posted'&&id(line.orderId)&&
-      id(line.journalId)&&id(line.settlementId)&&line.journalId!==line.settlementId&&
-      (!journals.has(line.journalId)||journals.get(line.journalId)===line.orderId)&&
+      line.journalId!==line.settlementId&&!settlements.has(line.journalId)&&!journals.has(line.settlementId)&&
       (!prior||prior.line.quoteId===line.quoteId&&prior.line.invoiceId===line.invoiceId)&&
-      amount(line.invoiceVersion,1)&&id(line.invoiceDigest)&&isoDay(line.postedOn)&&
+      amount(line.invoiceVersion,1)&&isoDay(line.postedOn)&&
       line.postedOn<=scope.period.through&&(amount(line.netJpy)||line.netJpy===null),reason)
     issued.add(issueId)
-    journals.set(line.journalId,line.orderId)
+    retain(journals,line.journalId,line.orderId)
+    retain(settlements,line.settlementId,line.orderId)
+    retain(documents,line.invoiceDigest,line.orderId)
     latest.set(line.orderId,version)
   }
   check(latest.size===lines.length,reason)
