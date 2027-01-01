@@ -4,7 +4,8 @@
 import {isDeepStrictEqual as same} from 'node:util'
 import {checkedTarget} from '../scripts/local-supabase-target.cjs'
 import {readOrderStock,readOrderStockByPurchase,readOrderSupplyByPurchase} from '../src/lib/finance/delivery-balance.ts'
-import {readCompanyStorageBill,readCurrentStorageEstimateByPurchase,readStorageBillByPurchase} from '../src/lib/finance/storage-bill.ts'
+import {readCompanyStorageBill,readCurrentStorageEstimateByPurchase,readStorageAccounting,
+  readStorageBillByPurchase} from '../src/lib/finance/storage-bill.ts'
 import {stockVersion} from '../src/lib/warehouse/stock-ledger.ts'
 import {verifyPairSupply,verifyPurchaseSupply} from './hq-supply.mjs'
 
@@ -28,21 +29,26 @@ async function afterRecord(timestamp){
   check(Date.now()>recorded,'recorded instant reached')
 }
 
-async function isolatedStock({staff,colleague,client,foreign,company,dealId,agreementId,today}){
+async function isolatedActors(databases){
   const {url:local}=checkedTarget(process.env)
   check(local==='http://127.0.0.1:56081' && process.env.BAO_TEST_BUILT==='1' &&
     process.env.BAO_TEST_REVIEW==='fixture' && process.env.BAO_TEST_STACK==='isolated' && /^bao-check-[a-f0-9]{12}$/.test(process.env.BAO_TEST_PROJECT||'') &&
     process.env.NEXT_PUBLIC_APP_URL==='http://127.0.0.1:3200' && process.env.NODE_OPTIONS?.includes('local-mailpit-fetch.cjs'),
     'isolated runner required')
   const actors=new Map()
-  for(const db of [staff,colleague,client,foreign]){
+  for(const db of databases){
     const url=new URL(db.supabaseUrl)
     check(url.origin===local && url.pathname==='/','local database required')
     const {data,error}=await db.auth.getUser()
     check(!error && data.user?.id && data.user.email?.endsWith('@example.test'),'synthetic account required')
     actors.set(db,data.user.id)
   }
-  check(new Set(actors.values()).size===4,'four distinct synthetic logins required')
+  check(new Set(actors.values()).size===databases.length,'distinct synthetic logins required')
+  return actors
+}
+
+async function isolatedStock({staff,colleague,client,foreign,company,dealId,agreementId,today}){
+  const actors=await isolatedActors([staff,colleague,client,foreign])
   const {seq}=await read(staff.from('order_agreements').select('seq').eq('id',agreementId).eq('deal_id',dealId)
     .eq('status','agreed').single(),'current agreement')
   const ref={clientId:company,dealId,agreementId,seq}
@@ -284,6 +290,7 @@ export async function verifyOrderStock({staff,colleague,client,foreign,orderId,c
   check(same(linked,{state:'read',scope:'company',month,correctionHistory:'unknown',
     plannedJpy:null,bankReceivedJpy:null,issued:{version:1,issueDate:'2025-04-01',dueDate:'2025-04-30',
       method,cartons,storageJpy,inboundJpy,outboundJpy,taxJpy,totalJpy}}),'same company bill from approved purchase')
+  await storageHeld(staff,dealId,orderId,month,today,'sales')
   held(await invoice(client))
   held(await invoice(colleague))
   held(await invoice(foreign))
@@ -380,7 +387,63 @@ export async function verifyPairStock({staff,colleague,client,foreign,company,de
   const posted=await inventory()
   check(same(posted[1],pending[1]),'second PO untouched by first receipt')
   await verify(posted,null)
+  const month=previousMonth(today)
+  for(const {orderId} of orders)await storageHeld(staff,dealId,orderId,month,today,'sales')
   check(same(await inventory(),posted),'POS correction changed no stock')
   console.log('PASS HQ sales pair / #9 issued 100 each, received 80 + 20 once and 100. '+
     'Synthetic close, grants, counts and POS 8 and 5 to 7 only. No reorder or accounting authority.')
+}
+
+function previousMonth(asOf){
+  const first=new Date(asOf.slice(0,7)+'-01T00:00:00Z')
+  first.setUTCMonth(first.getUTCMonth()-1)
+  return first.toISOString().slice(0,7)
+}
+
+// Observe only table names. Each request keeps the actual signed-in client,
+// RLS and unmodified response. A generic hold before login is not sufficient.
+async function storageHeld(db,deal,order,month,asOf,role){
+  const tables=[]
+  let consulted=0
+  const missing=async()=>{consulted++;return null}
+  const observed={auth:db.auth,from(table){tables.push(table);return db.from(table)}}
+  const result=await readStorageAccounting(observed,deal,order,month,asOf,
+    {contract:missing,warehouse:missing,approvals:missing,book:missing})
+  check(same(result,{state:'held',invoiceJpy:null,matchedInvoiceJpy:null,journal:null,activeCount:null,
+    canPost:false,canIssue:false,canPay:false,canRetry:false,orderShareJpy:null,bankReceivedJpy:null}) &&
+    !consulted && tables.includes('profiles'),'no invoice inference, financial record access or authority')
+  if(role==='admin'){
+    check(tables.includes('factory_purchase_orders') && tables.includes('deal_quotes') &&
+      tables.filter(t=>t==='storage_billing').length===1,'assigned administrator reached the missing invoice')
+  }else{
+    check(!tables.includes('storage_billing') && !tables.includes('factory_purchase_orders') &&
+      tables.includes('order_agreements')===(role==='sales'),'sales and customer stop before accounting evidence')
+  }
+}
+
+// Called after the two supplier journals in --accounts. No company invoice,
+// historical stock or billing basis is created to complete this exercise.
+export async function verifyAssignedStorage({staff,client,dealId,orders,asOf}){
+  const actors=await isolatedActors([staff,client])
+  const month=previousMonth(asOf)
+  const deal=await read(staff.from('deals').select('client_id,sales_user_id,archived_at')
+    .eq('id',dealId).single(),'current case for storage review')
+  const admin=await read(staff.from('profiles').select('id,role').eq('id',actors.get(staff)).single(),'assigned administrator')
+  const buyer=await read(client.from('profiles').select('id,role,client_id').eq('id',actors.get(client)).single(),'own customer')
+  check(admin.role==='admin' && admin.id===deal.sales_user_id && deal.archived_at===null &&
+    buyer.role==='client' && buyer.client_id===deal.client_id && orders.length===2 &&
+    orders[0].orderId!==orders[1].orderId,'same two-order case with distinct admin and customer')
+  const absent=async()=>{
+    const result=await staff.from('storage_billing').select('id',{head:true,count:'exact'})
+      .eq('client_id',deal.client_id).eq('billing_month',month)
+    check(!result.error && result.count===0,'verified absence of a previous-month company bill')
+  }
+  await absent()
+  for(const {orderId} of orders){
+    await storageHeld(staff,dealId,orderId,month,asOf,'admin')
+    await storageHeld(client,dealId,orderId,month,asOf,'client')
+  }
+  await absent()
+  console.log('PASS HQ company storage / assigned administrator reached the missing invoice on both POs. '+
+    'No storage amount, journal, posting or allocation. Customer stopped before invoice lookup.')
 }

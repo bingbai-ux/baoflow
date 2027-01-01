@@ -386,7 +386,9 @@ ${factory}
   expect(settlement).toMatchObject({state:'held',review:null,canPay:false,canRetry:false,canPost:false,
     purchase:{agreedUsd:'10.0000',reportedUsd:'10.0000',receivedUsd:'10.0000'}})
   expect((await readPurchaseSettlement(client,picked,date(),null)).purchase).toBeNull()
-  await verifyPairJournals({staff,client,supplier,company,dealId,agreementId,journalIds,asOf:date()})
+  await verifyPairJournals({staff,client,supplier,company,dealId,agreementId,journalIds,asOf:date()})${accounts?`
+  const {verifyAssignedStorage}=await import('../hq-order-stock.mjs')
+  await verifyAssignedStorage({staff,client,dealId,orders,asOf:date()})`:''}
   verifyRender()
   console.log('PASS HQ supplier / assigned admin checked the selected purchase and both orders. No transfer, retry or posting authority.')
 })
