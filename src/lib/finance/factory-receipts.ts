@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { taxOnSubtotal, type OrderRef } from '../contracts/operations'
-import { formatUsdUnits, usdUnits } from '../factory-workflow/types'
+import { formatUsdUnits, usdUnits, type FactoryTerms } from '../factory-workflow/types'
 import { conditions, previewTerms, type AgreedTerms, type ConditionKey } from '../process/contract-terms'
 import type { OfferItem } from '../process/offer-format'
 import { isQuantityUnit } from '../process/package-spec'
@@ -106,7 +106,8 @@ type Purchase={id:string;deal_id:string;factory_id:string;source_quote_id:string
 type Quote={id:string;deal_id:string;factory_id:string;status:string;quantity:number;quantity_unit:string;
   variant_id:string;price_revision:string|null;spec_revision:string;factory_unit_price_usd:string;
   selling_price_jpy:string;total_billing_jpy:string;total_billing_tax_jpy?:string}
-type Terms={id:string;order_id:string;version:number;total_usd:string}
+type Terms={id:string;order_id:string;version:number;total_usd:string} &
+  Partial<Pick<FactoryTerms,'payment_mode'|'upfront_usd'|'balance_due'>>
 type Agreement={id:string;terms_id:string}
 type Report={id:string;order_id:string;terms_id:string;amount_usd:string;sent_on:string}
 type Receipt={id:string;order_id:string;report_id:string;amount_usd:string;received_on:string}
@@ -149,7 +150,7 @@ export async function readInvoicePackets(db:SupabaseClient,ref:OrderRef,scope:Sc
   check(q.approvalId===null && p.approvalId===q.id && stableSnapshot(q.lines)===stableSnapshot(p.lines),approval)
   return {id:p.id,approvalId:q.id,lines:p.lines}
 }
-async function readEvidence(db:SupabaseClient,ref:OrderRef,scope:Scope,funding:boolean,selectedOrder:string|null){
+async function readEvidence(db:SupabaseClient,ref:OrderRef,scope:Scope,funding:boolean,selectedOrder:string|null,finance:boolean){
   const invoice=await readInvoicePackets(db,ref,scope)
   const response=await db.from('client_document_responses').select('packet_id,decision')
     .eq('packet_id',invoice.approvalId).single()
@@ -192,7 +193,8 @@ async function readEvidence(db:SupabaseClient,ref:OrderRef,scope:Scope,funding:b
   for(let start=0;start<orders.rows.length;start+=64){
     const ids=orders.rows.slice(start,start+64).map(o=>o.id)
     const [t,a,r,b]=await Promise.all([
-      byOrder<Terms>(db,'factory_final_terms','id,order_id,version,total_usd::text',ids),
+      byOrder<Terms>(db,'factory_final_terms','id,order_id,version,total_usd::text'+
+        (finance?',payment_mode,upfront_usd::text,balance_due':''),ids),
       byOrder<Agreement>(db,'factory_terms_agreements','id:order_id,terms_id',ids),
       byOrder<Report>(db,'factory_transfer_reports','id,order_id,terms_id,amount_usd::text,sent_on',ids),
       byOrder<Receipt>(db,'factory_bank_acknowledgments','id,order_id,report_id,amount_usd::text,received_on',ids)
@@ -259,7 +261,20 @@ function usd(value:string){
   check(units>BigInt(0),evidence)
   return units
 }
-function project(data:Awaited<ReturnType<typeof readEvidence>>,asOf:string){
+// The approved #9 terms split the same PO total. Neither a due milestone nor
+// a transfer report is a bank debit. Do not read the bank snapshot or notes.
+function instalments(terms:Terms,total:bigint){
+  const {payment_mode:mode,upfront_usd:raw,balance_due:due}=terms
+  check(typeof raw==='string' && (due==='before_shipment'||due==='after_delivery'),evidence)
+  const upfront=usdUnits(raw)
+  check((mode==='full_prepaid' && upfront===total && due==='before_shipment') ||
+    (mode==='partial_prepaid' && upfront>BigInt(0) && upfront<total) ||
+    (mode==='postpaid' && upfront===BigInt(0) && due==='after_delivery'),evidence)
+  return {version:terms.version,upfrontUsd:formatUsdUnits(upfront),
+    balanceUsd:formatUsdUnits(total-upfront),balanceDue:upfront===total?null:due}
+}
+
+function project(data:Awaited<ReturnType<typeof readEvidence>>,asOf:string,finance:boolean){
   for(const rows of [data.terms,data.reports,data.receipts])
     check(new Set(rows.map(row=>row.id)).size===rows.length,evidence)
   return data.orders.map(order=>{
@@ -292,6 +307,7 @@ function project(data:Awaited<ReturnType<typeof readEvidence>>,asOf:string){
     check(matched===acks.length && sent<=agreed,evidence)
     return {orderId:order.id,supplierId:order.factory_id,termsId:selected.id,units:order.quantity,unit:order.units,
       currency:'USD' as const,agreedUsd:formatUsdUnits(agreed),
+      schedule:finance?instalments(selected,agreed):null,
       reportedUsd:reports.length?formatUsdUnits(sent):null,
       receivedUsd:matched?formatUsdUnits(received):null,reports}
   })
@@ -301,14 +317,16 @@ function project(data:Awaited<ReturnType<typeof readEvidence>>,asOf:string){
 // agreement selected by the caller. Keep order and payment records private
 // until both sides of the observation match. This is not a write lock.
 export async function beginReceiptCheck(db:SupabaseClient,dealId:string,asOf:string,expected:OrderRef|null=null,
-  funding=false,selectedOrder:string|null=null){
+  funding=false,selectedOrder:string|null=null,finance=false){
   check(isoDay(asOf),evidence)
   const {ref,scope}=await assignedAgreement(db,dealId,expected)
-  const current=()=>readEvidence(db,ref,scope,funding && scope.role==='admin',selectedOrder)
+  if(finance)check(scope.role==='admin',access)
+  const current=()=>readEvidence(db,ref,scope,funding && scope.role==='admin',selectedOrder,finance)
   const data=await current()
-  const orders=project(data,asOf)
+  const orders=project(data,asOf,finance)
   return {
     invoice:structuredClone({...data.invoice,totalJpy:scope.totalJpy}),
+    paymentConditions:finance?{...scope.paymentConditions}:null,
     // Server-side binding only. Never use a deal, officer or issuer supplied
     // alongside a payment amount as evidence of its assignment.
     binding:(credits:readonly {id:string;report_id:string;amount_jpy:number;received_on:string}[])=>({

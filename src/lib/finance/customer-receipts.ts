@@ -168,12 +168,61 @@ export async function readPurchaseReceipts(db:SupabaseClient,target:FundingSelec
 // Server only. The source owns one reader per agreement across requests.
 // A missing or incomplete bank source must not erase valid #9 observations.
 export async function readCaseFunding(db:SupabaseClient,target:string|FundingSelection,today:string,reader:CashPositionReader|null){
+  const {receipts,funding}=await inspectCase(db,target,today,reader,false)
+  return {receipts,funding}
+}
+
+// Server only. Supply the session-bound #9 client, the accounting day and
+// the retained per-agreement CashReader adapter. The page selects a deal only.
+// No payment, journal, amount, operator or approval can be supplied by it.
+export async function readCaseFinance(db:SupabaseClient,dealId:string,today:string,reader:CashPositionReader|null){
+  const review=await inspectCase(db,typeof dealId==='string'?dealId:'',today,reader,true)
+  return {...review,canPay:false,canPost:false} as const
+}
+
+// Only CashPositionReader's matched bank movements have full settlement and
+// journal chains. Count a corrected entry once. Neither storage invoices nor
+// scheduled movements are bank events, even for this same agreement.
+function bankReview(cash:Awaited<ReturnType<CashPositionReader['read']>>){
+  check(cash.state==='confirmed' && cash.position && cash.actual.length,reason)
+  let creditedJpy=0,debitedJpy=0,corrections=0
+  for(const {changeJpy,versions} of cash.actual){
+    if(changeJpy<0)debitedJpy-=changeJpy
+    else creditedJpy+=changeJpy
+    corrections+=versions.length-1
+  }
+  check(amount(creditedJpy)&&amount(debitedJpy)&&creditedJpy-debitedJpy===cash.position.differenceJpy,reason)
+  return {creditedJpy,debitedJpy,matchedJournals:cash.actual.length,corrections}
+}
+
+function financeReview(terms:NonNullable<ReceiptCheck['paymentConditions']>,
+  customer:ReturnType<typeof reconcile>,orders:Awaited<ReturnType<ReceiptCheck['finish']>>,
+  bank:ReturnType<typeof bankReview>|null){
+  const upfrontJpy=yen(terms.upfront_jpy)
+  const schedule=orders.map(({orderId,schedule,reportedUsd,receivedUsd})=>{
+    check(schedule,reason)
+    return {orderId,...schedule,reportedUsd,receivedUsd}
+  })
+  const waiting=schedule.some(p=>p.reportedUsd!==null&&p.reportedUsd!==p.receivedUsd)
+  const next=customer.recordedRefundJpy || customer.reports.some(r=>r.status==='pending')?
+    '顧客の申告と着金・返金記録を照合する':
+    waiting?'同じ送金報告で工場の受取を確認する':
+    customer.netReceivedJpy<upfrontJpy?'顧客の前払条件と差引着金を照合する':
+    orders.some(o=>o.reportedUsd!==o.agreedUsd)?'発注ごとの支払条件と既存の送金履歴を確認する':
+    customer.invoiceDifferenceJpy?'顧客の残金条件と差引着金を照合する':
+    !bank?'同じ受付の銀行明細と仕訳・訂正履歴を再照合する':null
+  return {customer:{upfrontJpy,balanceJpy:customer.invoiceJpy-upfrontJpy,
+    balanceDue:upfrontJpy===customer.invoiceJpy?null:terms.balance_due},schedule,bank,next}
+}
+
+async function inspectCase(db:SupabaseClient,target:string|FundingSelection,today:string,
+  reader:CashPositionReader|null,finance:boolean){
   const unknown={state:'unverified',position:null} as const
   try{
     const selected=typeof target==='string'?{id:target,order:null}:{...target}
     const {id:dealId,order}=selected
     if(typeof target!=='string')check(Object.keys(selected).length===2 && id(dealId) && id(order),reason)
-    const joined=await beginReceiptCheck(db,dealId,today,null,reader instanceof CashPositionReader,order)
+    const joined=await beginReceiptCheck(db,dealId,today,null,reader instanceof CashPositionReader,order,finance)
     if(typeof target!=='string')check(same(target,selected),reason)
     const current=async()=>{
       const [summary,entries]=await Promise.all([
@@ -189,6 +238,7 @@ export async function readCaseFunding(db:SupabaseClient,target:string|FundingSel
       return joined.finish(offerSnapshot)
     }
     let final:ReturnType<typeof finish>|undefined
+    let bank:ReturnType<typeof bankReview>|null=null
     let funding:typeof unknown|{state:'matched';revision:number;asOf:string;
       position:{differenceJpy:number;maximumTiedJpy:number;negativeDays:number}}=unknown
     const binding=reader instanceof CashPositionReader ? joined.binding(first.entries.receipts) : null
@@ -203,6 +253,7 @@ export async function readCaseFunding(db:SupabaseClient,target:string|FundingSel
       // receipt side. Never retry the failed read to hide a changed snapshot.
       if(final && result?.state==='confirmed' && result.position && result.position.negativeDays!==null){
         const {differenceJpy,maximumTiedJpy,negativeDays}=result.position
+        if(finance)bank=bankReview(result)
         funding={state:'matched',revision:result.revision,asOf:today,position:{differenceJpy,maximumTiedJpy,negativeDays}}
       }
     }
@@ -221,9 +272,10 @@ export async function readCaseFunding(db:SupabaseClient,target:string|FundingSel
       // no bank posting, FX rate, freight invoice or independently closed book.
       bankDebitJpy:null,peakAdvanceJpy:null,canPay:false,
     } as const
-    return {receipts,funding}
+    const review=joined.paymentConditions?financeReview(joined.paymentConditions,customer,orders,bank):null
+    return {receipts,funding,review}
   }catch{
     const receipts={state:'held',reason:'担当・合意版と顧客および工場の入出金記録を確認してください',canPay:false} as const
-    return {receipts,funding:unknown}
+    return {receipts,funding:unknown,review:null}
   }
 }

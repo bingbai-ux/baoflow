@@ -1,0 +1,41 @@
+import Link from 'next/link'
+import type { SupabaseClient } from '@supabase/supabase-js'
+import { todayInJapan } from '../process/stages'
+import { readOrderSupplyByPurchase } from './delivery-balance'
+import { readCurrentStorageEstimateByPurchase, readStorageBillByPurchase } from './storage-bill'
+
+// The previous calendar month is an issued company bill. This month's
+// carton-based reference is neither an invoice nor the cost of this PO.
+export async function PurchaseStock({db,dealId,orderId,open}:{
+  db:SupabaseClient;dealId:string;orderId:string;open:boolean
+}){
+  if(!open)return <Link className="ux-text-action inline-flex min-h-11 items-center" prefetch={false}
+    href={'/deals/'+dealId+'/production?order='+orderId+'&check=stock#company-stock'}>在庫・保管料を確認</Link>
+  const asOf=todayInJapan()
+  const month=asOf.slice(0,7)
+  const dayBefore=(date:string)=>new Date(Date.parse(date)-86400000).toISOString().slice(0,10)
+  const previous=dayBefore(month+'-01').slice(0,7)
+  const [view,bill,estimate]=await Promise.all([
+    readOrderSupplyByPurchase(db,dealId,orderId,asOf,dayBefore(asOf)),
+    readStorageBillByPurchase(db,dealId,orderId,previous),
+    readCurrentStorageEstimateByPurchase(db,dealId,orderId,month),
+  ])
+  const yen=(n:number)=>n.toLocaleString('ja-JP')+'円'
+  if(asOf!==todayInJapan())return <p role="alert">日付が変わりました。再度確認してください。</p>
+  const stock=view.state==='read'?view.stock:null
+  const review=stock?.dispatchReview
+  const gap=review&&'timing' in review?review.timing?.firstDatedGap:null
+  return <section id="company-stock" aria-label="在庫・保管料" className="factory-history">
+    <h2 className="font-semibold">在庫・保管料</h2>
+    {stock&&view.state==='read'?<>
+      <p>帳簿 {stock.onHand}{view.unit}　確保済み {stock.reserved}{view.unit}　利用可能 {stock.available}{view.unit}</p>
+      {gap&&<p>{gap.desiredDate}までの依頼に対して {gap.bookShortfall}{view.unit}不足しています。</p>}
+      {review&&'inTransit' in review&&review.inTransit?.map((item,index)=>
+        <p key={index}>未入庫 {item.quantity}{view.unit}　到着予定 {item.eta??'未確認'}</p>)}
+      <p className="hub-note">営業担当　{review?.next.action??'実棚と出荷依頼を照合してください。'}</p>
+    </>:<p>この発注に対応する在庫を確認できません。入庫と出荷依頼を確認してください。</p>}
+    <p>{previous} 法人の保管・入出庫請求（税込）　{bill.state==='read'?yen(bill.issued.totalJpy):'未確認'}</p>
+    <p>{month} 法人の保管料目安　{estimate.state==='reference'?yen(estimate.storageJpy):'未確認'}</p>
+    <p className="hub-note">保管料目安は現在の箱数に基づきます。発注別の費用と入金は未確認です。</p>
+  </section>
+}

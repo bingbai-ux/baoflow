@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { readCaseFunding, readCaseReceipts } from '../src/lib/finance/customer-receipts'
+import { readCaseFinance, readCaseFunding, readCaseReceipts } from '../src/lib/finance/customer-receipts'
 import { buyer, cupOffer, exerciseNow, order100, sales } from './fixtures/standard-cup'
 import { mapping, officer, supplierExercise } from './fixtures/finance'
 import { balance, bill, plan, statement, terms } from './fixtures/finance-warehouse'
@@ -632,6 +632,57 @@ function caseConnection(rows=caseRecords(),before?:(table:keyof typeof rows,n:nu
 }
 
 const unknown={state:'unverified',position:null}
+function financeCase(){
+  const rows=caseRecords()
+  return {...rows,factory_final_terms:rows.factory_final_terms.map(t=>({...t,
+    payment_mode:'partial_prepaid',upfront_usd:'45.0000',balance_due:'before_shipment'}))}
+}
+
+test('案件経理 | 支払予定・工場受取・口座を分け、訂正後の仕訳を一度だけ数える',async()=>{
+  const data=await recordExample('USD'),[out,...credits]=data.postings
+  const book=booked({...out.book.source,revision:2,action:'correct',postedOn:'2027-01-08',
+    replaces:out.book.entries[0].externalId},out.book.entries)
+  const rows=financeCase(),before=structuredClone(rows),{db,counts}=caseConnection(rows)
+  const reader=new CashPositionReader(identity,source({...data,postings:[{...out,book},...credits]},2))
+  const result=await readCaseFinance(db,dealId,data.asOf,reader)
+  assert.deepEqual(result.review,{customer:{upfrontJpy:1394,balanceJpy:1393,balanceDue:'after_delivery'},
+    schedule:[{orderId:'PO-CASH',version:1,upfrontUsd:'45.0000',balanceUsd:'45.0000',balanceDue:'before_shipment',
+      reportedUsd:'90.0000',receivedUsd:'90.0000'}],
+    bank:{creditedJpy:2745,debitedJpy:1950,matchedJournals:3,corrections:1},next:null})
+  assert.equal(result.funding.position?.differenceJpy,795)
+  assert.deepEqual([result.canPay,result.canPost],[false,false])
+  assert.doesNotMatch(JSON.stringify(result),/statementId|officeId|fundingId|approvalId|externalId|recipientReceiptId/)
+  assert.deepEqual(rows,before)
+  for(const key of Object.keys(rows))assert.equal(counts.get(key),2,key)
+  rows.factory_bank_acknowledgments.length=0
+  const waiting=await readCaseFinance(db,dealId,data.asOf,null)
+  assert.deepEqual(waiting.funding,unknown)
+  assert.equal(waiting.review?.schedule[0].receivedUsd,null)
+  assert.equal(waiting.review?.bank,null)
+  assert.equal(waiting.review?.next,'同じ送金報告で工場の受取を確認する')
+})
+
+test('案件経理 | 失権・前払額不整合と重複仕訳を保留。口座未接続は未確認',async()=>{
+  const data=await recordExample('USD'),[out,...credits]=data.postings
+  const rows=financeCase(),{db}=caseConnection(rows)
+  const missing=await readCaseFinance(db,dealId,data.asOf,null)
+  assert.equal(missing.review?.bank,null)
+  assert.ok(missing.review?.next)
+  const duplicate={...out.book,entries:[...out.book.entries,...out.book.entries]}
+  const reader=new CashPositionReader(identity,source({...data,postings:[{...out,book:duplicate},...credits]}))
+  const mismatch=await readCaseFinance(db,dealId,data.asOf,reader)
+  assert.deepEqual(mismatch.funding,unknown)
+  assert.equal(mismatch.review?.bank,null)
+  assert.ok(mismatch.review?.next)
+  rows.factory_final_terms[0].upfront_usd='90.0001'
+  assert.equal((await readCaseFinance(db,dealId,data.asOf,reader)).review,null)
+  const changedRows=financeCase()
+  const changed=caseConnection(changedRows,(key,n)=>{
+    if(key==='profiles'&&n===2)changedRows.profiles[0].role='sales'
+  })
+  assert.equal((await readCaseFinance(changed.db,dealId,data.asOf,reader)).receipts.state,'held')
+})
+
 test('案件資金。担当管理者の合意と独立索引を一度の往復で確認。仕入90ドル、運賃5ドルを重ねない',async()=>{
   const data=await recordExample('USD')
   const records=caseRecords(),before=structuredClone(records)
