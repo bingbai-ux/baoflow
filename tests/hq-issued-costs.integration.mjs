@@ -108,7 +108,8 @@ async function verifyCase(basis){
     assert.equal(result.costs.productionJpy,20)
     assert.equal(result.costs.additionalProductionJpy,12)
     assert.deepEqual(await display(),{state:'matched',companyId,period,attribution:{basis:'signed',medium:'web',wonOn},
-      actual:{bookedJpy:2533,returnedNetJpy:0,grossProfitJpy:733,acquisitionJpy:112+fee,contributionJpy:621-fee},
+      measurement:{executedOn:wonOn,observedOn:wonOn,impressions:28,clicks:2,visits:2,discussions:1},
+      actual:{bookedJpy:2533,returnedNetJpy:0,grossProfitJpy:733,acquisitionJpy:112+fee,contributionJpy:621-fee,caseMinutes:30},
       estimate:null,costs:{media:{additionalJpy:100,inGrossJpy:0},production:{additionalJpy:12,inGrossJpy:8},
         referral:{additionalJpy:fee,inGrossJpy:60-fee}}})
     assert.ok(!result.canPublish&&!result.canSpend&&!result.canOrder&&!result.canContact)
