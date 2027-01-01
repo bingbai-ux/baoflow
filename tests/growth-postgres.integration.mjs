@@ -538,7 +538,7 @@ async function lateDesk(left,crm,writer,sample,onOtherBackend){
 // runs #9 as authenticated for each actor. The first keeps the sales uid
 // and the fixture's private archive privileges, never granted to either user.
 // No production assignment source or staff login is exercised here.
-async function assignedDesk(left,crm,writer,sample,{interrupt,late}={}){
+async function assignedDesk(left,crm,writer,sample,{interrupt,late,returning}={}){
   const before=calls
   const {event,target,evidence,receipt}=sample
   const {lead,dealId}=target
@@ -604,26 +604,38 @@ async function assignedDesk(left,crm,writer,sample,{interrupt,late}={}){
     assert.deepEqual(await receipt(left),held)
     assert.equal((await worker.prepareAssigned(request)).state,'hold')
     assert.deepEqual(await receipt(left),held)
+    step='CRM desk reloads an interrupted reservation by case on the other backend'
+    await returning(async(other,unique)=>{
+      const expected=unique?{...hold('result-unknown'),next:'sales',action:'draftTask'}:
+        {...hold('verification'),action:null}
+      await readBackOnLogin(other,held,expected,true)
+    })
+    assert.deepEqual(await receipt(left),held)
     assert.equal(calls,before+1)
     return
+  }
+  async function readBackOnLogin(other,expected,result,unresolved){
+    const {source}=isolatedJob(other,assigned,model,pilot,'sales')
+    const observed={event,target,archive:source.archive,current:source.current,ownerDb:other,
+      authorizationStamp:writer.authorizationStamp}
+    const reader=createCaseInbox({...services,
+      resolve:async(key,actor)=>actor===sales.actorId&&key===request?observed:null,
+      ownerDb:async actor=>actor===sales.actorId?other:null,
+    },login(sales,crm))
+    assert.deepEqual(await receipt(other),expected)
+    assert.deepEqual(await reader.draftTask(dealId),result)
+    if(unresolved){
+      assert.equal('text' in await reader.open(dealId),false)
+      assert.deepEqual(await reader.draftTask(dealId),result)
+    }
+    assert.deepEqual(await receipt(other),expected)
   }
   async function checkTask(stage,expected,state,next,action){
     step='CRM desk next action at '+stage
     const result={...restricted,state,next,action}
     assert.deepEqual(await inbox.draftTask(dealId),result)
     assert.deepEqual(await receipt(left),expected)
-    if(late)await late(stage,async other=>{
-      const {source}=isolatedJob(other,assigned,model,pilot,'sales')
-      const observed={event,target,archive:source.archive,current:source.current,ownerDb:other,
-        authorizationStamp:writer.authorizationStamp}
-      const reader=createCaseInbox({...services,
-        resolve:async(key,actor)=>actor===sales.actorId&&key===request?observed:null,
-        ownerDb:async actor=>actor===sales.actorId?other:null,
-      },login(sales,crm))
-      assert.deepEqual(await receipt(other),expected)
-      assert.deepEqual(await reader.draftTask(dealId),result)
-      assert.deepEqual(await receipt(other),expected)
-    })
+    if(late)await late(stage,other=>readBackOnLogin(other,expected,result,false))
   }
   // The reservation is committed, but the synthetic planner has not run.
   // Observe it outside any transaction and outside the model's time limit.
@@ -848,6 +860,26 @@ async function crmWithdrawal(project,scenario='handoff'){
           // and its visibility are database-backed evidence in this fixture.
           return duplicate?pin:null
         }finally{await second.sql(actor)}
+      },returning:async check=>{
+        // Recreate the login and archive reader separately. Reinstated
+        // synthetic assignment cannot authorize a second model attempt.
+        await first.sql(actor)
+        await second.sql('reset role')
+        try{
+          await check(right,!duplicate)
+          if(!duplicate){
+            step='CRM desk hides interrupted task from its previous owner'
+            await second.sql(actor)
+            const updated=await right.query(`update public.deals set sales_user_id=$1
+              where id=$2 and sales_user_id=$3 returning id`,[reviewer.actorId,sample.target.dealId,sales.actorId])
+            assert.deepEqual(updated.rows,[{id:sample.target.dealId}])
+            await second.sql('reset role')
+            await check(right,false)
+          }
+        }finally{
+          await first.sql('reset role')
+          await second.sql(actor)
+        }
       }})
       assert.equal(observed,true)
       assert.equal(await first.sql(total),'1|'+pilot.unitsPerCall+'|0')
@@ -1028,9 +1060,9 @@ await isolated(salesWithdrawal)
 await isolated(stoppedBeforeAcknowledgement)
 console.log('PASS isolated growth: marketing 5 verified waits including a rejected stale cost write, sales 1 withdrawal wait. Each used 2 backends, 1 reviewed draft, 2/5 units. Marketing resumed with one review on the next JST day. Synthetic budget 600 to 0 to 600 held the pending decision, 0 gave no proposal, only revision 3 allowed 300 after reconnect. Licence expiry and sales stop each persisted one withdrawal. Sales stop after committed review and before acknowledgement preserved the verdict, blocked current use and replay. All three sandboxes removed.')
 await isolated(project=>crmWithdrawal(project,'unassigned'))
-console.log('PASS CRM first draft / synthetic assignment withdrawn during staging. Other connection saw no draft. No completed job or regeneration. Reservation held for review.')
+console.log('PASS CRM first draft / interrupted. Same reservation on another backend, held after transfer. No regeneration.')
 await isolated(project=>crmWithdrawal(project,'duplicate'))
-console.log('PASS CRM first draft / same lead and revision enqueued on a second backend during staging. No completed job or regeneration. Reservation held for review.')
+console.log('PASS CRM first draft / duplicate job detected. No action, content, completed job or regeneration.')
 await isolated(project=>crmWithdrawal(project,'desk'))
 console.log('PASS CRM desk: 2 backends, synthetic assignment and identity, authenticated CRM reads, one claim, one generation, 2 units. Revoked assignment rolled back. Independent review, internal handoff and text-free reopen verified. Sandbox removed.')
 await isolated(project=>crmWithdrawal(project,'lateDesk'))

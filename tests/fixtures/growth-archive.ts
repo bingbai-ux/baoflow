@@ -186,19 +186,23 @@ export function archiveFor(db:ExerciseDB):GrowthArchive {
       const j=e.job
       if(e.prior!==null||!e.crmTarget||e.assignment!=='sales'||j.kind!=='draft'||
         e.policy.disabled!==false||e.reviewerId===j.owner_id)return false
-      const {rows}=await db.query(`select 1 from test_growth.drafts d
+      const {rows}=await db.query<{state:string}>(`select d.state from test_growth.drafts d
         join bao_jobs.work j on d.job=j.id and j.request_id=d.request and j.attempts=d.attempt
-        join test_growth.limits p on not p.stopped and p.policy=$8
+        join test_growth.limits p on p.policy=$8
         where d.request=$1 and d.attempt=$2 and d.binding=$3 and d.client=$4 and d.contact=$5
-          and d.assignment=$6 and d.units=$7 and d.previous is null and d.state='reserved'
+          and d.assignment=$6 and d.units=$7 and d.previous is null
           and d.draft_hash=$9 and d.source_hash=$10 and d.draft is null and d.assessment is null
+          and d.assessment_hash is null and d.handed_at is null
           and j.owner_id=$11 and j.source_id=$12 and j.revision=$13 and j.kind='draft'
-          and j.status='running' and j.lease_until>clock_timestamp() and j.result_id is null
+          and j.result_id is null and j.attempts between 1 and 3
+          and ((d.state='reserved' and not p.stopped and j.status='running' and j.lease_until>clock_timestamp())
+            or (d.state='hold' and p.stopped and j.status='review' and j.lease_until is null))
           and current_setting('transaction_isolation')='read committed'
+          and not exists(select 1 from test_growth.verdicts where request=d.request)
           and not exists(select 1 from test_growth.withdrawals where request=d.request)`,
         [j.request_id,e.attempt,key(e),e.clientId,e.contactTag,e.assignment,e.policy.unitsPerCall,
           e.policy,recorded(e,e.policy.unitsPerCall,null),digest(e.stamp),j.owner_id,j.source_id,j.revision])
-      return rows.length===1
+      return rows.length===1&&(rows[0].state==='hold'?'held':rows[0].state==='reserved')
     },
     reserve:e=>db.transaction(async tx=>{
       await lock(tx,e)

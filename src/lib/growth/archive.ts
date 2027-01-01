@@ -60,9 +60,10 @@ export interface GrowthArchive {
   read(binding:Binding):Promise<Saved|null>
   // Decide synchronously under the same lock that serializes withdrawals.
   decide<T>(binding:Binding,check:(saved:Saved|null)=>T):Promise<T>
-  // Optional private read. Only true for the exact live first reservation,
-  // with no hold or withdrawal. A job claim alone is never evidence.
-  reserved?(expected:Reservation):Promise<boolean>
+  // Only true for the exact live first reservation. 'held' requires the
+  // same sealed reservation AND a job stopped for review without a result.
+  // Neither a job status alone nor an unavailable reader proves either.
+  reserved?(expected:Reservation):Promise<boolean|'held'>
   reserve(entry:Reservation):Promise<void>
   finish(entry:Reservation,draft:Draft,used:number):Promise<void>
   hold(entry:Reservation):Promise<void>

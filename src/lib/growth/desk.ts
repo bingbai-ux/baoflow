@@ -216,8 +216,14 @@ export function createSalesDesk(services:DeskServices,identify:()=>Promise<Princ
       if(typeof version!=='string'||!version.trim())return false
       const job=jobFor(event,scope)
       const ticket={...job,...row}
+      // A #11 review with no result has no live lease. It can identify a
+      // held charge for inquiry only, never a completed or resumable draft.
+      const held=row.status==='review'
+      if(held&&(row.lease_until!==null||row.result_id!==null||!Number.isSafeInteger(row.attempts)||
+        row.attempts<1||row.attempts>3))return false
+      const proof=held?'held':true
       await source.clock.read()
-      remainingLease(ticket,job,source.now())
+      if(!held)remainingLease(ticket,job,source.now())
       await requireConsent(event,record,scope,reader,source.now())
       const research=source.research?.(record.ref.clientId)
       const company=research&&companyBrief(record,product,research,source.now())
@@ -225,7 +231,7 @@ export function createSalesDesk(services:DeskServices,identify:()=>Promise<Princ
       const stamp=stableRecord(company?[record,product,company]:[record,product])
       const expected:Reservation={job,assignment:'sales',crmTarget:target,policy:engine.policy,
         stamp,reviewerId,attempt:row.attempts,clientId:record.ref.clientId,contactTag:record.evidence.contact_tag!,prior:null}
-      if(await archive.reserved(expected)!==true||(await identify())?.actor!==ownerId||
+      if(await archive.reserved(expected)!==proof||(await identify())?.actor!==ownerId||
         await services.reviewRequest(reviewerId,dealId)!==requestId)return false
       const active=await services.resolve(requestId,ownerId)
       if(!active?.archive?.reserved||stableRecord(active.target)!==stableRecord(target)||
@@ -234,12 +240,12 @@ export function createSalesDesk(services:DeskServices,identify:()=>Promise<Princ
       if(stamp!==stableRecord(company?[latestSource.record,latestSource.product,company]:
         [latestSource.record,latestSource.product]))return false
       // A withdrawal, hold or completion can arrive during the login refresh.
-      if(await active.archive.reserved(expected)!==true)return false
-      const latest=await assignedCaseDraft(ownerDb,dealId,ownerId,ticket)
+      if(await active.archive.reserved(expected)!==proof)return false
+      const latest=await assignedCaseDraft(active.ownerDb,dealId,ownerId,held?undefined:ticket)
       if(!latest||stableRecord(latest)!==stableRecord(row)||!matchesIntake(latest,target))return false
-      await readCrmFields(ownerDb,owner,target)
+      await readCrmFields(active.ownerDb,owner,target)
       await source.clock.read()
-      remainingLease(ticket,job,source.now())
+      if(!held)remainingLease(ticket,job,source.now())
       draftInput(product,record,'sales',engine.policy.knowledge,source.now())
       return version===source.authorizationStamp()&&active.authorizationStamp()===version
     }
@@ -312,7 +318,7 @@ export function createSalesDesk(services:DeskServices,identify:()=>Promise<Princ
     execute,
     // Internal case reader only. Never prepare or retry a job on lookup.
     async reserved(row:Receipt){
-      if(caseUse!=='status'||row.status!=='running')return false
+      if(caseUse!=='status'||(row.status!=='running'&&row.status!=='review'))return false
       const current=await attach(row.draft_id)
       return current.scope.role==='sales'&&current.reserved(row)
     },

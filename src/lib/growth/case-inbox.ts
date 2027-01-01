@@ -17,6 +17,8 @@ export type CaseVersion=Readonly<{revision:number;draftVersion:string}>
 type Action={kind:'open'|'status'|'draftTask'|'openReview'}|{kind:'review';version:CaseVersion;review:Review}|
   {kind:'handoff';version:CaseVersion}
 const reserved={state:'reserved',next:'sales',canContact:false,canOrder:false} as const
+const unresolved={...reserved,state:'hold',reason:'result-unknown'} as const
+type ReservationStatus=typeof reserved|typeof unresolved
 
 function valid(v:CaseVersion){
   return v&&typeof v==='object'&&Object.keys(v).length===2&&Number.isSafeInteger(v.revision)&&v.revision>0&&
@@ -32,10 +34,10 @@ export function createCaseInbox(drafts:CaseDrafts|null=null,identify:typeof staf
   }
 
   function run(dealId:string,action:{kind:'status'}):Promise<DeskStatus>
-  function run(dealId:string,action:{kind:'draftTask'}):Promise<DeskStatus|typeof reserved>
+  function run(dealId:string,action:{kind:'draftTask'}):Promise<DeskStatus|ReservationStatus>
   function run(dealId:string,action:{kind:'open'|'openReview'}):Promise<DeskView>
   function run(dealId:string,action:Extract<Action,{version:CaseVersion}>):Promise<DeskReceipt>
-  async function run(dealId:string,action:Action):Promise<DeskView|DeskReceipt|typeof reserved>{
+  async function run(dealId:string,action:Action):Promise<DeskView|DeskReceipt|ReservationStatus>{
     if(!canonicalId(dealId))return hold('input')
     try{action=structuredClone(action)}catch{return hold('input')}
     if('version' in action&&!valid(action.version))return hold('input')
@@ -103,8 +105,10 @@ export function createCaseInbox(drafts:CaseDrafts|null=null,identify:typeof staf
         return refreshed
       },'version' in action?{expected:action.version.draftVersion}:
         action.kind==='status'||action.kind==='draftTask'?'status':'open')
-      if(action.kind==='draftTask'&&owned?.status==='running')
-        return await desk.reserved(owned)?{...reserved}:hold('verification')
+      if(action.kind==='draftTask'&&(owned?.status==='running'||owned?.status==='review')){
+        if(!await desk.reserved(owned))return hold('verification')
+        return owned.status==='review'?{...unresolved}:{...reserved}
+      }
       if(!('version' in action)){
         const result=await desk.execute({action:'open',requestId})
         if((action.kind==='status'||action.kind==='draftTask')&&'text' in result)return hold('verification')
@@ -120,6 +124,7 @@ export function createCaseInbox(drafts:CaseDrafts|null=null,identify:typeof staf
   // again on an uncertain result. Only an explicit open can return content.
   async function draftTask(dealId:string){
     const status=await run(dealId,{kind:'draftTask'})
+    if(status.state==='hold'&&status.reason==='result-unknown')return {...status,action:'draftTask'} as const
     const actions={reserved:'draftTask',review:'openReview',ready:'open',handed:null} as const
     const action=status.state==='hold'?(status.next==='sales'?'brief':null):actions[status.state]
     return {...status,action} as const
