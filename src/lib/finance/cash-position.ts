@@ -5,6 +5,7 @@ import { formatUsdUnits } from '../factory-workflow/types'
 import type { beginReceiptCheck } from './factory-receipts'
 import { matchedVersions, type JournalReceipt, type Mapping, type Source, type Synchronization } from './accounting'
 import { admin, amount, check, id, instantNs, isoDay, matches, stableSnapshot } from './check'
+import { createJournalApprovals, reconcilePostings, type ClosingRecords } from './closing-records'
 import { cashReceipts, CollectionObservations, receiptInventory, type CashCollections } from './collections'
 import { checkedSettlementIntent, type SettlementRecord } from './settlement'
 import { reconcileTransfer, type CheckedPayable, type PayoutReceipt,
@@ -78,10 +79,13 @@ type Sides=Readonly<{debitJpy:number;creditJpy:number}>
 // corrections. Never generate it from CashReader's responses, a receipt or
 // a cached page. A revision covers both the bank proofs and these totals.
 export type CashClose=Readonly<{
-  originals:CashOriginals;through:string;validUntil:string;invalidated:AbortSignal
+  originals:CashOriginals;through:string;closedThrough:string;validUntil:string;invalidated:AbortSignal
   totals:Readonly<{complete:true;currency:'JPY';bank:Sides;receivables:Sides;payables:Sides;revenue:Sides;expenses:Sides}>
 }>
 export interface CashFreshness {
+  // Separate owners retain the approvals and the period in force at each
+  // version. The trial balance cannot certify its own correction history.
+  closing:ClosingRecords|null
   nowMs():number
   current(actor:StaffScope,ref:OrderRef,asOf:string):Promise<CashClose|null>
 }
@@ -150,7 +154,8 @@ function supplierEvidence(actor:StaffScope,input:CashCase,supplier:Supplier){
     expectedArrivalOn:quote.arrivalOn,receipt:state==='reconciled' && receipt && receipt.receivedOn<=input.asOf?receipt:null}
 }
 
-function reviewCashPosition(actor:StaffScope,input:CashCase,incoming:ReturnType<typeof cashReceipts>|null){
+function reviewCashPosition(actor:StaffScope,input:CashCase,incoming:ReturnType<typeof cashReceipts>|null,
+  approved?:ReadonlyMap<string,Movement['versions']>){
   admin(actor)
   const {assignment:a,order,asOf,collections,suppliers,postings,warehouse}=input
   check(a.actorId===actor.actorId && amount(a.revision,1) && [a.companyId,a.fundingId,a.officeId].every(id) &&
@@ -180,7 +185,7 @@ function reviewCashPosition(actor:StaffScope,input:CashCase,incoming:ReturnType<
       return
     }
     const row=p.book?.source
-    const versions=p.book && journal(actor,input,p.book)
+    const versions=approved?approved.get(p.statementId):p.book && journal(actor,input,p.book)
     if(!row || !versions || row.sourceId!==requestId || row.kind!==expected.kind || row.partyId!==expected.partyId ||
       row.originalId!==expected.originalId || row.bankReference!==statementId || !matches(row.amount,expected.amount) ||
       row.feeJpy!==expected.feeJpy || row.settledJpy!==expected.settledJpy){
@@ -296,7 +301,8 @@ async function currentClose(actor:StaffScope,c:CaseCheck,source:CashFreshness){
     return !invalidated.aborted && amount(ms) && ms>=now && tokyo.format(ms)===c.asOf &&
       BigInt(ms)*BigInt(1_000_000)<instantNs(validUntil)
   }
-  if(!amount(now) || !active() || instantNs(through)>BigInt(now)*BigInt(1_000_000) ||
+  if(!amount(now) || !active() || !isoDay(snapshot.closedThrough) || snapshot.closedThrough>c.asOf ||
+    instantNs(through)>BigInt(now)*BigInt(1_000_000) ||
     tokyo.format(Date.parse(through))!==c.asOf || head.asOf!==c.asOf || head.companyId!==c.companyId ||
     assignment.actorId!==actor.actorId || assignment.companyId!==c.companyId || receiptStamp!==c.receiptStamp ||
     totals.complete!==true || totals.currency!=='JPY' ||
@@ -305,9 +311,55 @@ async function currentClose(actor:StaffScope,c:CaseCheck,source:CashFreshness){
   return {snapshot,now,active}
 }
 
+// Only private #9 bindings and the independently sealed originals select
+// the invoice and purchase. Never split one payment among several orders.
+async function currentJournals(c:CaseCheck,data:CashCase,records:ClosingRecords,closedThrough:string){
+  const read=createJournalApprovals(records)
+  const reason='案件の入出金・仕訳承認・締め日と訂正原票を確認してください'
+  const {postings,suppliers,collections,assignment}=data
+  check(postings && suppliers && collections && (!data.warehouse ||
+    data.warehouse.book?.mapping.closedThrough===closedThrough),reason)
+  const scope={...c.ref,actorId:c.actorId,companyId:c.companyId}
+  const verified=new Map<string,Movement['versions']>()
+  const approvals=new Set<string>(),changes=new Set<string>(),signals:AbortSignal[]=[],stamps:string[]=[]
+  async function review(key:Parameters<typeof read>[0],rows:readonly CashPosting[]){
+    const proof=await read(key,c.asOf)
+    check(proof && proof.closedThrough===closedThrough,reason)
+    const journals=reconcilePostings(key,c.asOf,assignment.officeId,rows,proof)
+    for(const [index,journal] of journals.entries()){
+      const {statementId}=rows[index]
+      check(journal.state==='active' && !verified.has(statementId),reason)
+      verified.set(statementId,journal.versions.map(({revision,externalId})=>({revision,externalId})))
+    }
+    for(const row of proof.statements)for(const v of row.versions){
+      check(!approvals.has(v.approvalId),reason)
+      approvals.add(v.approvalId)
+      stamps.push(digest([key,row.statementId,row.bankVersion,v]))
+    }
+    for(const change of proof.corrections??[]){
+      check(!changes.has(change.evidenceId),reason)
+      changes.add(change.evidenceId)
+      stamps.push(digest(change))
+    }
+    signals.push(proof.invalidated)
+  }
+  await review({...scope,...c.invoiceKey,kind:'customer-receipt',revision:collections.revision},
+    postings.filter(p=>p.book?.source.kind==='customer-receipt'))
+  for(const {record:{bill,intent},payables} of suppliers){
+    const purchase=c.orders.find(o=>o.orderId===payables[0]?.payable.orderId)
+    check(purchase && purchase.supplierId===bill.supplierId &&
+      payables.every(p=>p.payable.orderId===purchase.orderId && p.termsId===purchase.termsId),reason)
+    const {orderId,supplierId,termsId}=purchase
+    await review({...scope,orderId,supplierId,termsId,kind:'supplier-settlement',invoiceId:bill.invoiceId,
+      invoiceVersion:bill.version,invoiceDigest:bill.digest},postings.filter(p=>p.requestId===intent.requestId))
+  }
+  check(verified.size===postings.length,reason)
+  return {verified,stamp:digest(stamps.sort()),active:()=>signals.every(s=>!s.aborted)}
+}
+
 // Keep invoice balances, accounting profit and cash movements distinct.
 // The external ledger supplies the account classification and any taxes.
-function caseAmounts({totals,through}:Omit<CashClose,'invalidated'>,actual:readonly Movement[]){
+function caseAmounts({totals,through,closedThrough}:Omit<CashClose,'invalidated'>,actual:readonly Movement[]){
   const net=({debitJpy,creditJpy}:Sides,credit=false)=>{
     check(amount(debitJpy) && amount(creditJpy),'帳簿の借方と貸方を確認してください')
     return credit?creditJpy-debitJpy:debitJpy-creditJpy
@@ -321,7 +373,7 @@ function caseAmounts({totals,through}:Omit<CashClose,'invalidated'>,actual:reado
   check(amount(incoming) && amount(outgoing) && incoming===totals.bank.debitJpy && outgoing===totals.bank.creditJpy &&
     amount(receivableJpy) && amount(payableJpy) && Number.isSafeInteger(profitJpy),
     '同じ案件の残高と自社口座の入出金を確認してください')
-  return {through,movements,receivableJpy,payableJpy,revenueJpy,expenseJpy,profitJpy}
+  return {scope:'case' as const,through,closedThrough,movements,receivableJpy,payableJpy,revenueJpy,expenseJpy,profitJpy}
 }
 
 // Restrict the joined view to direct common identifiers. No guessed report,
@@ -490,7 +542,8 @@ export class CashPositionReader {
       c.ref.clientId!==this.ref.clientId || c.ref.dealId!==this.ref.dealId))
       return held('担当と合意版を確認してください')
     const fresh=c?.freshness
-    const close=c && fresh?await original(()=>currentClose(actor,c,fresh)):null
+    const closing=fresh?.closing
+    const close=c && fresh && closing?await original(()=>currentClose(actor,c,fresh)):null
     if(fresh && !close)return held('独立した照合日時と担当・最新の帳簿を確認してください')
     const first=await this.#proof(actor,close?.snapshot.originals)
     if(!first)return held('担当・全件一覧・独立した最新版を確認してください')
@@ -525,7 +578,9 @@ export class CashPositionReader {
         incoming=cashReceipts(actor,data.order,data.collections,data.asOf,pending)
       }catch{return held('入金の履歴・照合日・異議と返金を確認してください')}
     }
-    const result=reviewCashPosition(actor,data,incoming)
+    // Keep the historical reader's duplicate checks. A current read can
+    // accept a closed posting only after the separate approval check below.
+    const historical=close?null:reviewCashPosition(actor,data,incoming)
     if(!covered(start,data) || start.detailDigest!==cashDetailDigest(data,incoming?.inventory??null))
       return held('全件一覧と入出金・請求・倉庫の対応を確認してください')
     if(originals && originals.postingDigest!==cashPostingDigest(data))
@@ -536,6 +591,12 @@ export class CashPositionReader {
     if(c){
       requireAgreement(data.order,c.ref,'record')
       if(!matchesCase(c,data,incoming))return held('合意条件・着金・仕入の対応を確認してください')
+    }
+    const proof=close && c && closing?
+      await original(()=>currentJournals(c,data,closing,close.snapshot.closedThrough)):null
+    if(close && !proof?.active())return held('入出金ごとの承認原本・締め日と訂正履歴を確認してください')
+    const result=historical??reviewCashPosition(actor,data,incoming,proof?.verified)
+    if(c){
       if(!offer)return held('承認済み見積を確認してください')
       // Bracket the last assigned case read with both independent index reads.
       await c.recheck(offer.snapshot)
@@ -546,14 +607,15 @@ export class CashPositionReader {
     let current=null
     if(close && fresh && c){
       const final=await original(()=>currentClose(actor,c,fresh))
-      const stamp=digest([close.snapshot.originals,close.snapshot.totals])
-      if(!final || final.now<close.now || !close.active() || !final.active() ||
+      const stamp=digest([close.snapshot.originals,close.snapshot.totals,close.snapshot.closedThrough,proof?.stamp])
+      if(!proof?.active() || fresh.closing!==closing || !final || final.now<close.now || !close.active() || !final.active() ||
         stableSnapshot(final.snapshot)!==stableSnapshot(close.snapshot) ||
         this.#revision!==end.head.revision || this.#digest!==last.indexDigest ||
         (this.#closed && this.#closed!==stamp) || result.state!=='confirmed' ||
         (result.storage && result.storage.matchedInvoiceJpy===null))
         return held('照合中に資金原本・帳簿または確認期限が変わりました')
-      current={stamp,statement:caseAmounts(final.snapshot,result.actual),active:()=>close.active() && final.active()}
+      current={stamp,statement:caseAmounts(final.snapshot,result.actual),
+        active:()=>proof.active() && close.active() && final.active() && fresh.closing===closing}
     }
     // Another read may have observed a return while the current one awaited
     // individual records, before the source could publish the next index.

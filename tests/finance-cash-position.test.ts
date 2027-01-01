@@ -2,11 +2,13 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { readCaseFinance, readCaseFunding, readCaseReceipts } from '../src/lib/finance/customer-receipts'
+import { readCaseFinance, readCaseFunding, readCaseReceipts, readCurrentCaseFinance } from '../src/lib/finance/customer-receipts'
 import { buyer, cupOffer, exerciseNow, order100, sales } from './fixtures/standard-cup'
 import { mapping, officer, supplierExercise } from './fixtures/finance'
 import { balance, bill, plan, statement, terms } from './fixtures/finance-warehouse'
-import { accountingReview, mockAccounting, type JournalReceipt, type Source } from '../src/lib/finance/accounting'
+import { accountingReview, mockAccounting, type JournalApproval, type JournalReceipt, type Source } from '../src/lib/finance/accounting'
+import type { ClosingRecords } from '../src/lib/finance/closing-records'
+import type { CashClose, CashFreshness } from '../src/lib/finance/cash-position'
 import { beginReceiptCheck } from '../src/lib/finance/factory-receipts'
 import { cashDetailDigest, cashPostingDigest, CashPositionReader, type CashCase, type CashPosting, type CashIndex, type CashReader } from '../src/lib/finance/cash-position'
 import { stableSnapshot } from '../src/lib/finance/check'
@@ -637,6 +639,145 @@ function financeCase(){
   return {...rows,factory_final_terms:rows.factory_final_terms.map(t=>({...t,
     payment_mode:'partial_prepaid',upfront_usd:'45.0000',balance_due:'before_shipment'}))}
 }
+
+// Capture the two independent approval batches before the reader runs.
+// The first debit was in the closed period. Its correction is in January's
+// next open period. A balance alone cannot prove that transition.
+async function currentCase(){
+  const data=await recordExample('USD'),[out,...credits]=data.postings
+  const {asOf}=data,closedThrough='2027-01-07'
+  const revised=booked({...out.book.source,revision:2,action:'correct',postedOn:'2027-01-08',
+    replaces:out.book.entries[0].externalId},out.book.entries)
+  const atClose=(book:typeof out.book)=>({...book,mapping:{...book.mapping,closedThrough}})
+  const page={...data,warehouse:null,postings:[{...out,book:atClose(revised)},
+    ...credits.map(p=>({...p,book:atClose(p.book)}))]}
+  const bank=source(page,2)
+  const originals=await bank.originals!(officer,identity)
+  assert.ok(originals)
+  const trial=new AbortController(),ledger=new AbortController()
+  const close:CashClose={originals,through:'2027-01-10T02:50:00Z',validUntil:'2027-01-10T04:00:00Z',
+    closedThrough,invalidated:trial.signal,totals:{complete:true,currency:'JPY',
+      bank:{debitJpy:2745,creditJpy:1950},receivables:{debitJpy:2787,creditJpy:2787},
+      payables:{debitJpy:1900,creditJpy:1900},revenue:{creditJpy:2533,debitJpy:0},expenses:{debitJpy:1992,creditJpy:0}}}
+  const approval=(book:typeof out.book):JournalApproval=>structuredClone({
+    approvalId:'decision-'+book.entries.at(-1)!.externalId,externalId:book.entries.at(-1)!.externalId,
+    status:'approved',source:book.source,mapping:book.mapping})
+  const before=approval(out.book),after=approval(atClose(revised))
+  const correction={evidenceId:'change-2',status:'approved',coverage:'whole',before,after,
+    statementId:out.statementId,bankVersion:out.version} as const
+  const ref={clientId,dealId,agreementId,seq,actorId:officer.actorId,companyId}
+  const {bill}=data.suppliers[0].record
+  const batches=[
+    {key:{...ref,kind:'customer-receipt',invoiceId:'inv',approvalId:'approved',agreementRevision:'D1',revision:1},
+      statements:credits.map(p=>({statementId:p.statementId,bankVersion:p.version,versions:[approval(p.book)]})),
+      corrections:[]},
+    {key:{...ref,kind:'supplier-settlement',orderId:'PO-CASH',supplierId:'DEMO-paper',termsId:'terms-CASH',
+      invoiceId:bill.invoiceId,invoiceVersion:bill.version,invoiceDigest:bill.digest},
+      statements:[{statementId:out.statementId,bankVersion:out.version,versions:[before,after]}],corrections:[correction]},
+  ] as const
+  const lookup=(key:Parameters<ClosingRecords['approvals']>[0])=>{
+    const row=batches.find(b=>stableSnapshot(b.key)===stableSnapshot(key))
+    return row && {...structuredClone(row),asOf,officeId,complete:true as const,invalidated:ledger.signal}
+  }
+  const closing:ClosingRecords={
+    approvals:async key=>lookup(key)??null,
+    periods:async key=>{
+      const rows=lookup(key)
+      return rows?{...rows,closedThrough,atApproval:rows.statements.flatMap(row=>row.versions.map(v=>
+        ({externalId:v.externalId,closedThrough:v.mapping.closedThrough})))}:null
+    },
+    corrections:async key=>lookup(key)??null,
+  }
+  const fresh:CashFreshness={closing,nowMs:()=>Date.parse('2027-01-10T03:00:00Z'),current:async()=>close}
+  const reader=new CashPositionReader(identity,bank)
+  const open=(changes:Partial<CashFreshness>={},db=caseConnection(financeCase()).db)=>
+    readCurrentCaseFinance(db,dealId,asOf,reader,{...fresh,...changes})
+  return {open,closing,close,ledger,correction}
+}
+
+test('O09 | 担当者の合意版・自社入出金と独立した締め後の訂正を照合。資金差額と案件利益を区別',async()=>{
+  const {open,close,closing,correction}=await currentCase()
+  const rows=financeCase(),saved=structuredClone(rows)
+  const view=await open({},caseConnection(rows).db)
+  assert.deepEqual(view.review?.bank,{creditedJpy:2745,debitedJpy:1950,matchedJournals:3,corrections:1})
+  assert.deepEqual(view.funding.position,{differenceJpy:795,maximumTiedJpy:598,negativeDays:3})
+  assert.deepEqual(view.statement,{scope:'case',through:close.through,closedThrough:'2027-01-07',
+    movements:[{day:'2027-01-05',changeJpy:1352},{day:'2027-01-06',changeJpy:-1950},
+      {day:'2027-01-09',changeJpy:1393}],receivableJpy:0,payableJpy:0,revenueJpy:2533,expenseJpy:1992,profitJpy:541})
+  assert.deepEqual([view.canPost,view.canPay],[false,false])
+  assert.doesNotMatch(JSON.stringify(view),/statementId|officeId|externalId|approvalId|evidenceId|companyId/)
+  assert.deepEqual(rows,saved)
+  const replaced=await open({closing:{...closing,corrections:async(...args)=>{
+    const part=await closing.corrections!(...args)
+    return part?.corrections.length?{...part,corrections:[{...correction,evidenceId:'other'}]}:part
+  }}})
+  assert.equal(replaced.statement,null)
+  assert.deepEqual(await open(),view)
+})
+
+test('O09 | 会社・合意・締め・訂正原票の矛盾や失効時は資金不明。確認済の請求と相手先受取を維持',async()=>{
+  const {open,close,closing,ledger,correction}=await currentCase()
+  const {originals,totals}=close
+  let count=0,reads=0
+  const faults:Record<string,Partial<CashFreshness>>={
+    '会社違い':{current:async()=>({...close,originals:{...originals,head:{...originals.head,companyId:'foreign'}}})},
+    '締めなし':{closing:null},'帳簿なし':{current:async()=>null},
+    '口座不一致':{current:async()=>({...close,totals:{...totals,bank:{...totals.bank,creditJpy:1949}}})},
+    '期限切れ':{nowMs:()=>Date.parse(close.validUntil)},
+    '締めのずれ':{current:async()=>({...close,closedThrough:'2027-01-06'})},
+    '最終読取で原価変更':{current:async()=>++reads===1?close:{...close,totals:{...totals,
+      expenses:{...totals.expenses,debitJpy:1993}}}},
+    '別の帳簿':{closing:{...closing,periods:async(...args)=>{
+      const p=await closing.periods(...args)
+      return p && {...p,officeId:'another-office'}
+    }}},
+    '当時の締めなし':{closing:{...closing,periods:async(...args)=>{
+      const p=await closing.periods(...args)
+      return p && {...p,atApproval:p.atApproval.slice(1)}
+    }}},
+    '合意版不一致':{closing:{...closing,approvals:async(...args)=>{
+      const p=await closing.approvals(...args)
+      return p?.key.kind==='customer-receipt'?{...p,key:{...p.key,agreementRevision:'old'}}:p
+    }}},
+    '訂正原票なし':{closing:{...closing,corrections:undefined}},
+    '承認前':{closing:{...closing,corrections:async(...args)=>{
+      const p=await closing.corrections!(...args)
+      return p?.corrections.length?{...p,corrections:[{...correction,status:'pending'}]}:p
+    }}},
+    '訂正前の差替':{closing:{...closing,corrections:async(...args)=>{
+      const p=await closing.corrections!(...args)
+      return p?.corrections.length?{...p,corrections:[{...correction,before:correction.after}]}:p
+    }}},
+    '最終照合中に撤回':{current:async()=>{if(++count===2)ledger.abort();return close}},
+  }
+  for(const [name,change] of Object.entries(faults)){
+    const view=await open(change)
+    assert.deepEqual(view.funding,unknown,name)
+    assert.equal(view.statement,null,name)
+    assert.equal(view.review?.bank,null,name)
+    assert.equal(view.receipts.state,'read',name)
+    assert.equal(view.receipts.customer.netJpy,2787,name)
+    assert.equal(view.review?.schedule[0].receivedUsd,'90.0000',name)
+  }
+  assert.deepEqual([reads,count],[2,2])
+})
+
+test('O09 | 他担当・営業は会計原本を照会せず、照会中の権限喪失は記録も伏せる',async()=>{
+  const {open,close}=await currentCase()
+  let calls=0
+  for(const fault of ['営業','他担当','移管']){
+    const rows=financeCase()
+    if(fault==='営業')rows.profiles[0].role='sales'
+    if(fault==='他担当')rows.deals[0].sales_user_id='other'
+    const {db}=caseConnection(rows,(name,n)=>{
+      if(fault==='移管' && name==='profiles' && n===2)rows.profiles[0].role='sales'
+    })
+    const view=await open({current:async()=>{calls++;return close}},db)
+    assert.equal(view.receipts.state,'held',fault)
+    assert.deepEqual([view.review,view.statement,view.funding],[null,null,unknown],fault)
+    assert.equal(calls,fault==='移管'?1:0,fault)
+  }
+})
 
 test('案件経理 | 支払予定・工場受取・口座を分け、訂正後の仕訳を一度だけ数える',async()=>{
   const data=await recordExample('USD'),[out,...credits]=data.postings

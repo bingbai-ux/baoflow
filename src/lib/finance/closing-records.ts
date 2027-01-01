@@ -1,8 +1,10 @@
 // Private adapter for readCaseAccounting. The approved posting and the
 // close that applied to it are independent records. Never derive either
 // from today's close, the posting date, or the bank transaction date.
-import { id, isoDay, stableSnapshot } from './check'
-import type { CaseAccountingReader } from './case-accounting'
+import { traceApprovedJournal } from './accounting'
+import { check, id, isoDay, matches, stableSnapshot } from './check'
+import type { CaseAccountingReader, JournalCorrection } from './case-accounting'
+import type { CashPosting } from './cash-position'
 
 type Read=CaseAccountingReader['approvals']
 type SetOfApprovals=NonNullable<Awaited<ReturnType<Read>>>
@@ -56,4 +58,61 @@ export function createJournalApprovals(records:ClosingRecords):Read{
         invalidated:AbortSignal.any(parts.map(row=>row.invalidated))}
     }catch{return null}
   }
+}
+
+// Both the assigned case review and the current cash position must follow
+// the very same approvals and whole corrections, even for a closed original.
+export function reconcilePostings(key:SetOfApprovals['key'],asOf:string,office:string,
+  postings:readonly CashPosting[],approval:SetOfApprovals){
+  const reason='案件・承認済みの証憑・会計の元伝票と締め日を照合してください'
+  const same=(a:unknown,b:unknown)=>stableSnapshot(a)===stableSnapshot(b)
+  check(approval.complete===true && approval.asOf===asOf && same(approval.key,key) &&
+    approval.officeId===office && isoDay(approval.closedThrough) && approval.closedThrough<=asOf &&
+    approval.invalidated instanceof AbortSignal && !approval.invalidated.aborted &&
+    postings.length && postings.length===approval.statements.length,reason)
+  const used=new Set<string>(),ids=new Set<string>(),statements=new Set<string>(),requests=new Set<string>()
+  const evidence=new Set<string>(),changes=new Map<string,JournalCorrection>()
+  for(const change of approval.corrections??[]){
+    check(id(change.evidenceId)&&!evidence.has(change.evidenceId)&&change.status==='approved'&&
+      change.coverage==='whole'&&!changes.has(change.after.externalId),reason)
+    evidence.add(change.evidenceId)
+    changes.set(change.after.externalId,change)
+  }
+  const journals=postings.map(p=>{
+    const {book}=p
+    const proof=approval.statements.find(x=>x.statementId===p.statementId)
+    check(proof && proof.bankVersion===p.version && id(p.statementId) && !statements.has(p.statementId) &&
+      !requests.has(p.requestId) && p.state==='confirmed' && p.currency==='JPY' && p.day && isoDay(p.day) &&
+      p.day<=asOf && p.companyId===key.companyId && p.dealId===key.dealId && p.agreementId===key.agreementId &&
+      p.seq===key.seq && p.clientId===key.clientId && book && book.mapping.officeId===office &&
+      book.mapping.closedThrough===approval.closedThrough && book.source.bankReference===p.statementId &&
+      book.source.kind===key.kind && book.source.companyId===key.companyId &&
+      book.source.dealId===key.dealId && book.source.sourceId===p.requestId,reason)
+    statements.add(p.statementId)
+    requests.add(p.requestId)
+    const trace=traceApprovedJournal({role:'admin',actorId:key.actorId},book,proof.versions,asOf)
+    for(const {approvalId,externalId} of proof.versions){
+      check(!used.has(approvalId)&&!ids.has(externalId),reason)
+      used.add(approvalId)
+      ids.add(externalId)
+    }
+    // Match transitions, not merely the resulting balance. The same MF
+    // receipt can be re-read, but no correction can cover two transitions.
+    const versions=trace.versions.map(v=>{
+      if(v.action==='propose')return {...v,correctionId:null}
+      const change=changes.get(v.externalId)
+      check(change&&change.statementId===p.statementId&&change.bankVersion===p.version&&
+        same(change.before,proof.versions.find(a=>a.externalId===v.replaces))&&
+        same(change.after,proof.versions.find(a=>a.externalId===v.externalId)),reason)
+      const a=change.before.source,b=change.after.source
+      // This reader cannot treat a partial reversal as a full cancellation.
+      if(v.action==='cancel')check(matches(a.amount,b.amount)&&a.carryingJpy===b.carryingJpy&&
+        a.settledJpy===b.settledJpy&&a.feeJpy===b.feeJpy,reason)
+      changes.delete(v.externalId)
+      return {...v,correctionId:change.evidenceId}
+    })
+    return {...trace,versions}
+  })
+  check(changes.size===0,reason)
+  return journals
 }

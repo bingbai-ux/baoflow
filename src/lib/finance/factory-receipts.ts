@@ -357,6 +357,7 @@ export async function beginReceiptCheck(db:SupabaseClient,dealId:string,asOf:str
       receiptStamp:createHash('sha256').update(stableSnapshot({invoice:data.invoice,credits,
         reports:data.reports,receipts:data.receipts})).digest('hex'),
       ref:{...ref},asOf,actorId:scope.actorId,role:scope.role,companyId:scope.issuerId,
+      invoiceKey:{invoiceId:data.invoice.id,approvalId:data.invoice.approvalId,agreementRevision:scope.revision},
       subtotalJpy:scope.subtotalJpy,taxRate:scope.taxRate,taxJpy:scope.taxJpy,totalJpy:scope.totalJpy,
       terms:{...scope.paymentConditions},
       fullyReceived:orders.every(o=>o.agreedUsd===o.receivedUsd),

@@ -1,10 +1,10 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { traceApprovedJournal, type JournalApproval } from './accounting'
+import type { JournalApproval } from './accounting'
 import { readCaseCollections, type CaseCollectionSource, type CollectionEvidence } from './case-collections'
 import type { CashPosting } from './cash-position'
 import { check, id, isoDay, matches, stableSnapshot } from './check'
 import type { BankMatch } from './collections'
-import { createJournalApprovals, type ClosingRecords } from './closing-records'
+import { createJournalApprovals, reconcilePostings, type ClosingRecords } from './closing-records'
 import { readPurchaseSettlement, readPurchaseSettlements, type PurchaseSettlementReader } from './purchase-settlement'
 
 type SupplierKey=Parameters<PurchaseSettlementReader['bank']>[0]
@@ -39,54 +39,7 @@ function snapshot({invalidated,...data}:ApprovalSet){
 }
 
 function reconcile(key:Key,asOf:string,office:string,postings:readonly CashPosting[],approval:ApprovalSet){
-  check(approval.complete===true && approval.asOf===asOf && same(approval.key,key) &&
-    approval.officeId===office && isoDay(approval.closedThrough) && approval.closedThrough<=asOf &&
-    approval.invalidated instanceof AbortSignal && !approval.invalidated.aborted &&
-    postings.length && postings.length===approval.statements.length,reason)
-  const used=new Set<string>(),ids=new Set<string>(),statements=new Set<string>(),requests=new Set<string>()
-  const evidence=new Set<string>(),changes=new Map<string,JournalCorrection>()
-  for(const change of approval.corrections??[]){
-    check(id(change.evidenceId)&&!evidence.has(change.evidenceId)&&change.status==='approved'&&
-      change.coverage==='whole'&&!changes.has(change.after.externalId),reason)
-    evidence.add(change.evidenceId)
-    changes.set(change.after.externalId,change)
-  }
-  const journals=postings.map(p=>{
-    const {book}=p
-    const proof=approval.statements.find(x=>x.statementId===p.statementId)
-    check(proof && proof.bankVersion===p.version && id(p.statementId) && !statements.has(p.statementId) &&
-      !requests.has(p.requestId) && p.state==='confirmed' && p.currency==='JPY' && p.day && isoDay(p.day) &&
-      p.day<=asOf && p.companyId===key.companyId && p.dealId===key.dealId && p.agreementId===key.agreementId &&
-      p.seq===key.seq && p.clientId===key.clientId && book && book.mapping.officeId===office &&
-      book.mapping.closedThrough===approval.closedThrough && book.source.bankReference===p.statementId &&
-      book.source.kind===key.kind && book.source.companyId===key.companyId &&
-      book.source.dealId===key.dealId && book.source.sourceId===p.requestId,reason)
-    statements.add(p.statementId)
-    requests.add(p.requestId)
-    const trace=traceApprovedJournal({role:'admin',actorId:key.actorId},book,proof.versions,asOf)
-    for(const {approvalId,externalId} of proof.versions){
-      check(!used.has(approvalId)&&!ids.has(externalId),reason)
-      used.add(approvalId)
-      ids.add(externalId)
-    }
-    // Match transitions, not merely the resulting balance. The same MF
-    // receipt can be re-read, but no correction can cover two transitions.
-    const versions=trace.versions.map(v=>{
-      if(v.action==='propose')return {...v,correctionId:null}
-      const change=changes.get(v.externalId)
-      check(change&&change.statementId===p.statementId&&change.bankVersion===p.version&&
-        same(change.before,proof.versions.find(a=>a.externalId===v.replaces))&&
-        same(change.after,proof.versions.find(a=>a.externalId===v.externalId)),reason)
-      const a=change.before.source,b=change.after.source
-      // This reader cannot treat a partial reversal as a full cancellation.
-      if(v.action==='cancel')check(matches(a.amount,b.amount)&&a.carryingJpy===b.carryingJpy&&
-        a.settledJpy===b.settledJpy&&a.feeJpy===b.feeJpy,reason)
-      changes.delete(v.externalId)
-      return {...v,correctionId:change.evidenceId}
-    })
-    return {...trace,versions}
-  })
-  check(changes.size===0,reason)
+  const journals=reconcilePostings(key,asOf,office,postings,approval)
   return {state:'read',kind:key.kind,journals,activeCount:journals.filter(j=>j.state==='active').length,settlement:null,
     next:journals.some(j=>j.state==='cancelled')?'取消後の銀行明細と会計残高を照合してください':null,...restricted} as const
 }
