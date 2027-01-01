@@ -1,0 +1,162 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {readPackingCheck,type PackingKey} from '../src/lib/product/packing-check'
+
+const id=(n:number)=>'60000000-0000-4000-8000-'+String(n).padStart(12,'0')
+const key={dealId:id(1),companyId:id(2),agreementId:id(3),quoteId:id(4),orderId:id(5),specRevision:id(6)}
+const {dealId:deal_id,companyId:client_id,agreementId:agreement_id,quoteId:quote_id,orderId,specRevision:spec_revision}=key
+const actor=id(7),product_id=id(8),variant_id=id(9),factory_id=id(10),revision=id(11),price_revision=id(12)
+const held={state:'held',purchase:false,manufacture:false}
+const match={...held,state:'match',unit:'個',requested:20,reply:20,ordered:20}
+
+function sample(packing='20個箱入り'){
+  const specification={schema_version:1,template:'cup',extra:[],drawing:null,fields:{
+    capacity:350,rim:90,base:55,height:110,thickness:0.35,basisWeight:320,coating:'片面PE',
+    lid:'90 mm',printing:'単色',foodContact:'あり',packing}}
+  const spec={spec_revision,quantity_unit:'個',specification}
+  const v={id:variant_id,product_id,...spec,requested_quantities:[100,200,300]}
+  const item={variant_id,...structuredClone(spec),quantities:[100,200,300]}
+  const quantity={quantity:100,quantity_unit:'個'}
+  const supply_terms={incoterm:'FCA',named_place:'合成工場の出荷口',valid_until:'2026-12-31'}
+  const line={...quantity,product_id,variant_id,spec_revision,moq:100,pcs_per_carton:20,supply_terms}
+  const signed={...quantity,price_revision,quote_id}
+  const shared={quote_id,variant_id,quantity:'100',quantity_unit:'個'}
+  const po={...structuredClone(spec),quantity:100,variant_id,agreement_revision:revision,pcs_per_carton:20,supply_terms:{...supply_terms}}
+  const records={
+    profiles:{id:actor,role:'sales'},
+    deals:{id:deal_id,client_id,sales_user_id:actor,archived_at:null as string|null},
+    deal_products:{id:product_id,deal_id,category_l1:'紙カップ',deal_product_variants:[v]},
+    deal_quotes:{id:quote_id,deal_id,status:'approved',source_type:'rfq_response',factory_id,variant_id,...quantity,spec_revision,price_revision,
+      moq:100,factory_response:{line,invitation_id:id(13)}},
+    factory_purchase_orders:{id:orderId,deal_id,status:'ordered',source_quote_id:quote_id,factory_id,quantity:100,snapshot:po},
+    order_agreements:{id:agreement_id,deal_id,status:'agreed',seq:1,snapshot:{revision,lines:[signed]}},
+    client_document_packets:{id:id(14),deal_id,client_id,status:'active',document_type:'quotation',
+      snapshot:{agreement_id,revision,lines:[shared]}},
+  }
+  const confirmation={current:true,stale:false,latestId:id(15),revision,items:[item]}
+  return {records,confirmation,v,line,item,signed,shared,po,user:actor,duplicate:'',failure:''}
+}
+type Source=ReturnType<typeof sample>
+type Row=Record<string,unknown>
+
+// Simulate only the authenticated reads, including the JSON columns requested
+// by the actual query. Other database operations are not available.
+function source(s:Source,change?:(table:string,visit:number)=>void){
+  const calls=new Map<string,number>()
+  const visit=(table:string)=>{
+    const n=(calls.get(table)??0)+1
+    calls.set(table,n)
+    change?.(table,n)
+    return s.failure===table
+  }
+  const db={
+    auth:{getUser:async()=>({error:visit('auth'),data:{user:{id:s.user}}})},
+    rpc:async(name:string,params:Row)=>({error:visit(name)||name!=='phase1_confirmation_state'||params.p_deal_id!==deal_id,
+      data:s.confirmation}),
+    from(table:keyof Source['records']){
+      const filters:Row={}
+      let columns='',counted=false
+      return {
+        select(cols:string,options:{count:string}){columns=cols;counted=options.count==='exact';return this},
+        eq(column:string,value:unknown){filters[column]=value;return this},
+        limit(){return this},
+        then(resolve:(value:unknown)=>void){
+          const error=visit(table),raw:Row=s.records[table]
+          const found=Object.entries(filters).every(([k,v])=>raw[k]===v)
+          const row:Row={}
+          for(const field of columns.replace(/\s/g,'').replace(/\([^()]*\)/g,'').split(',')){
+            const [alias,path=alias]=field.split(':')
+            row[alias]=path.split(/->>?/).reduce((r,key)=>(r as Row)[key],raw as unknown)
+          }
+          resolve({data:found?[row]:[],count:!counted?null:!found?0:s.duplicate===table?2:1,error})
+        }
+      }
+    }
+  } as unknown as Parameters<typeof readPackingCheck>[0]
+  return {calls,read:(pin:PackingKey=key)=>readPackingCheck(db,pin)}
+}
+
+test('the signed one-line cup shows the three counts, never an approval, identity, price or drawing',async()=>{
+  const s=sample(),before=structuredClone(s)
+  assert.deepEqual(await source(s).read(),match)
+  assert.deepEqual(s,before)
+  assert.deepEqual(await source(sample('100個箱入り')).read(),{...match,state:'mismatch',requested:100})
+  s.po.pcs_per_carton=25
+  assert.deepEqual(await source(s).read(),{...match,state:'mismatch',ordered:25})
+})
+
+test('a PO fallback, missing units and ambiguous or mixed packing are not evidence',async()=>{
+  for(const packing of ['', '20個入り','約20個箱入り','20個箱入り / 100個箱入り','20個箱入り混載','0個箱入り','020個箱入り','20.0個箱入り']){
+    const s=sample(packing)
+    Object.assign(s.item,{notes:'20個箱入り'})
+    assert.deepEqual(await source(s).read(),held)
+  }
+  for(const value of [undefined,null,'20',0,2.5,Number.MAX_SAFE_INTEGER+1]){
+    const s=sample()
+    Object.assign(s.line,{pcs_per_carton:value})
+    assert.deepEqual(await source(s).read(),held)
+  }
+  for(const target of ['v','item','line','signed','shared','po'] as const){
+    const s=sample()
+    s[target].quantity_unit='kg'
+    assert.deepEqual(await source(s).read(),held)
+  }
+})
+
+test('only the assigned salesperson of the open company case can read commercial records',async()=>{
+  for(const change of [
+    (s:Source)=>{s.user=id(20)},(s:Source)=>{s.records.profiles.role='admin'},
+    (s:Source)=>{s.records.profiles.role='client'},(s:Source)=>{s.records.deals.sales_user_id=id(20)},
+    (s:Source)=>{s.records.deals.client_id=id(20)},(s:Source)=>{s.records.deals.archived_at='closed'}
+  ]){
+    const s=sample()
+    change(s)
+    const {read,calls}=source(s)
+    assert.deepEqual(await read(),held)
+    assert.equal(calls.has('deal_quotes'),false)
+  }
+  for(const field of Object.keys(key))assert.deepEqual(await source(sample()).read({...key,[field]:id(20)}),held)
+})
+
+test('a stale approval, wrong item, company, receipt, quote or order cannot release even identical counts',async()=>{
+  const changes:((s:Source)=>void)[]=[
+    s=>{s.confirmation.current=false},s=>{s.confirmation.stale=true},s=>{s.confirmation.revision=id(20)},
+    s=>{s.records.client_document_packets.client_id=id(20)},s=>{s.records.client_document_packets.snapshot.agreement_id=id(20)},
+    s=>{s.records.order_agreements.status='cancelled'},s=>{s.signed.price_revision=id(20)},s=>{s.shared.quote_id=id(20)},
+    s=>{s.po.agreement_revision=id(20)},s=>{s.po.spec_revision=id(20)},s=>{s.line.spec_revision=id(20)},
+    s=>{s.item.specification.fields.rim=92},s=>{s.po.specification.fields.packing='100個箱入り'},
+    s=>{s.line.product_id=id(20)},s=>{s.line.variant_id=id(20)},s=>{s.line.quantity=200},s=>{s.po.quantity=200},
+    s=>{s.records.factory_purchase_orders.factory_id=id(20)},s=>{s.records.deal_quotes.quantity_unit='kg'},
+    s=>{s.records.deal_quotes.source_type='manual'},s=>{s.po.supply_terms.named_place='別の引渡し先'},
+    s=>{s.records.deal_quotes.factory_response.invitation_id=''},s=>{s.line.supply_terms.valid_until='2026-02-30'},
+    s=>{s.records.deal_products.deal_product_variants.push(s.v)},s=>{s.records.order_agreements.snapshot.lines.push(s.signed)},
+    s=>{s.confirmation.items.push(s.item)},s=>{s.records.client_document_packets.snapshot.lines.push(s.shared)}
+  ]
+  for(const change of changes){
+    const s=sample()
+    change(s)
+    assert.deepEqual(await source(s).read(),held)
+  }
+})
+
+test('re-read the originals and viewer, holding duplicates, lost scope and changes during the read',async()=>{
+  for(const table of Object.keys(sample().records)){
+    const s=sample()
+    s.duplicate=table
+    assert.deepEqual(await source(s).read(),held)
+  }
+  const changes:Record<string,(s:Source)=>void>={
+    auth:s=>{s.user=id(20)},deals:s=>{s.records.deals.sales_user_id=id(20)},
+    profiles:s=>{s.records.profiles.role='admin'},deal_quotes:s=>{s.line.pcs_per_carton=40},
+    factory_purchase_orders:s=>{s.po.pcs_per_carton=40},order_agreements:s=>{s.records.order_agreements.seq++},
+    phase1_confirmation_state:s=>{s.confirmation.latestId=id(20)},client_document_packets:s=>{s.records.client_document_packets.id=id(20)}
+  }
+  for(const [table,change] of Object.entries(changes)){
+    const s=sample()
+    const {read,calls}=source(s,(name,n)=>{if(name===table&&n===2)change(s)})
+    assert.deepEqual(await read(),held)
+    assert.equal(calls.get(table),2)
+    s.failure=table
+    assert.deepEqual(await source(s).read(),held)
+  }
+})
