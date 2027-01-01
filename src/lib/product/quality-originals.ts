@@ -21,6 +21,9 @@ type Corrected = Readonly<{ finding:Finding; quantity:number }>
 type Original = Document & (
   | { kind:'equipment'; auditId:string; equipmentId:string; validThrough:string|null }
   | { kind:'food'; check:FoodCheck; laboratoryId:string; validThrough:string|null }
+  // A customer replacement is distinct from a factory QC rejection.
+  // The supporting record must name both original inspection entries.
+  | { kind:'delivery_correction'; planId:string; clearanceId:string; defectId:string; recheckId:string; quantity:number }
   | ({ kind:'correction' } & Corrected)
   | ({ kind:'reinspection'; correction:Pick<Document,'id'|'revision'|'sha256'>; approval:Round } & Corrected)
 )
@@ -81,6 +84,11 @@ export async function compareQualityOriginals(read:ReadQualityOriginals, request
       uuid(record.id) && validQuantity(record.revision) && typeof record.sha256==='string' && artworkDigest.test(record.sha256))
     if(kind==='equipment')requireLink(uuid(record.auditId) && uuid(record.equipmentId))
     else if(kind==='food')requireLink(food && same(food,record.check) && uuid(record.laboratoryId))
+    else if(kind==='delivery_correction'){
+      requireLink(!actions.has(record.id)&&[record.planId,record.clearanceId,record.defectId,record.recheckId].every(uuid)&&
+        record.defectId!==record.recheckId&&validQuantity(record.quantity)&&record.quantity<=lot.quantity)
+      actions.add(record.id)
+    }
     else {
       requireLink(!actions.has(record.id) && (kind==='correction' || kind==='reinspection') && findings.some(f=>same(f,record.finding)) &&
         validQuantity(record.quantity) && record.quantity<=lot.quantity &&
@@ -93,7 +101,7 @@ export async function compareQualityOriginals(read:ReadQualityOriginals, request
       totals.set(issue,amount)
     }
     const incident=kind==='correction' || kind==='reinspection'
-    const targetKey=key(kind,lot.id,incident?record.finding.submissionId:'')
+    const targetKey=key(kind,lot.id,incident?record.finding.submissionId:kind==='delivery_correction'?record.defectId:'')
     requireLink(!entries.has(targetKey))
     entries.set(targetKey,record)
   }
@@ -124,5 +132,9 @@ export async function compareQualityOriginals(read:ReadQualityOriginals, request
     return [{lotId,rejectedVersion:c.finding.version,quantity:c.quantity,correction:status(c,today),
       reinspection:state,approvalVersion:retest?.kind==='reinspection'&&state==='matched'?retest.approval.version:null}]
   })
-  return {records,corrections,result:{equipment:certificates('equipment'),food:certificates('food'),correction,reinspection}}
+  const deliveries=(records??[]).flatMap(c=>c.kind==='delivery_correction'?[{
+    lotId:c.target.lot.id,planId:c.planId,clearanceId:c.clearanceId,defectId:c.defectId,recheckId:c.recheckId,
+    quantity:c.quantity,issuedOn:c.issuedOn,state:status(c,today),
+  }]:[])
+  return {records,corrections,deliveries,result:{equipment:certificates('equipment'),food:certificates('food'),correction,reinspection}}
 }

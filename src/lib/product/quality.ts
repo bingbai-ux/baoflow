@@ -184,8 +184,10 @@ async function records(db: SupabaseClient, po: Purchase, owner: Awaited<ReturnTy
   const originals = evidence?.result
   const corrections = evidence?.corrections ?? []
   const { trace, shipments, received } = await qualityShipments(db, order, owner.company, po.factory_id,
-    versions, links, rounds, corrections)
+    versions, links, rounds, corrections, evidence?.deliveries ?? [])
   const incident = !!rejection || received.hadDefects || received.open > 0
+  const linked = (!rejection || originals?.correction === 'matched') &&
+    shipments.every(p => !p.hadDefects || p.correction === 'linked')
   function next() {
     if (received.open) return '顧客検収で保留中の品と対象ロットの是正状況を確認'
     if (latest?.decision === 'rejected') return latest.scope === 'new_quantity'
@@ -224,8 +226,7 @@ async function records(db: SupabaseClient, po: Purchase, owner: Awaited<ReturnTy
       factory: { newOrderReview: assessment.text, revision: mark?.revision ?? null, equipmentOriginal: originals?.equipment.state ?? 'unknown' },
       inspection: { latest: latest ?? null, approved, current, productionRecorded: order.production },
       lots: { count: links.length, allocated, recheck }, received, shipments, corrections,
-      followUp: { rejection: rejection ?? null, correction: !incident ? 'no_recorded_issue' :
-        originals?.correction === 'matched' && !received.hadDefects && !received.open ? 'linked' : 'unverified',
+      followUp: { rejection: rejection ?? null, correction: !incident ? 'no_recorded_issue' : linked ? 'linked' : 'unverified',
         prevention: incident ? 'unverified' : 'no_recorded_issue' },
       sample: { required: po.sample, dealRound: sample?.round ?? null, dealDecision: sample?.result ?? null, original: 'unknown' },
       test: { required, foodRecord: food?.id ? food.approved : null, original: originals?.food.state ?? 'unknown',

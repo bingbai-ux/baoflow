@@ -13,6 +13,7 @@ type Plan = {
   receipts:{id:string; received_on:string; quantity:number}[]
 }
 type Correction=Awaited<ReturnType<typeof compareQualityOriginals>>['corrections'][number]
+type DeliveryCorrection=Awaited<ReturnType<typeof compareQualityOriginals>>['deliveries'][number]
 const uuid=(id:unknown):id is string=>typeof id==='string' && artworkId.test(id)
 const compare=(a:{id:string},b:{id:string})=>a.id.localeCompare(b.id)
 function requireLink(ok:unknown):asserts ok{
@@ -22,13 +23,13 @@ function requireLink(ok:unknown):asserts ok{
 // #9 does not expose resolves in the plan summary. Match each positive
 // quantity to the receipt written by that exact inspection. A carrier scan
 // or a recheck for another consignment of the same lot cannot resolve it.
-function acceptance(plan:DeliveryPlan,row:Plan){
+function acceptance(plan:DeliveryPlan,row:Plan,documents:Map<string,DeliveryCorrection>){
   const totals=inspectionTotals(plan)
   requireLink(totals&&totals.remaining>=0&&Array.isArray(plan.open)&&Array.isArray(plan.inspections))
   const pending=new Map(row.checks.filter(c=>c.defective>0).map(c=>[c.id,c]))
   const receipts=new Map(row.receipts.map(r=>[r.id,r]))
   requireLink(receipts.size===row.receipts.length&&new Set(row.checks.map(c=>c.id)).size===row.checks.length)
-  let accepted=0,rechecked=0
+  let accepted=0,rechecked=0,linked=0
   const projected=row.checks.map(c=>{
     const {id,accepted:n,defective,received_on,resolves}=c
     requireLink(uuid(id)&&Number.isSafeInteger(n)&&n>=0&&Number.isSafeInteger(defective)&&defective>=0&&
@@ -42,6 +43,13 @@ function acceptance(plan:DeliveryPlan,row:Plan){
     if(resolves!==null){
       const prior=pending.get(resolves)
       requireLink(prior&&prior.defective===n&&defective===0&&prior.received_on<=received_on)
+      const record=documents.get(resolves)
+      if(record){
+        requireLink(record.planId===plan.id&&record.clearanceId===plan.clearance_id&&
+          record.lotId===plan.lot_id&&record.recheckId===id&&record.quantity===n)
+        documents.delete(resolves)
+        if(record.state==='matched'&&record.issuedOn>=prior.received_on)linked+=n
+      }
       pending.delete(resolves)
       rechecked+=n
     }
@@ -51,14 +59,18 @@ function acceptance(plan:DeliveryPlan,row:Plan){
   const held=[...pending.values()].map(({id,defective,received_on})=>({id,defective,received_on}))
   requireLink(!receipts.size&&accepted===plan.accepted&&same(projected.sort(),visible.sort())&&
     same(held.sort(compare),plan.open.map(({id,defective,received_on})=>({id,defective,received_on})).sort(compare)))
-  return {accepted,open:totals.held,rechecked,hadDefects:rechecked>0||totals.held>0}
+  const hadDefects=rechecked>0||totals.held>0
+  const correction=!hadDefects?'no_recorded_issue':!totals.held&&linked===rechecked?'linked':'unverified'
+  return {accepted,open:totals.held,rechecked,hadDefects,correction}
 }
 
 // Only staff assigned to this PO reach this reader. Compare the release
 // actually attached to each plan with the inspection that created its lot.
 export async function qualityShipments(db:SupabaseClient,order:StaffOrder,company:string,factory:string,
   versions:Map<string,number>,lots:readonly {id:string;quantity:number;version:number}[],
-  rounds:readonly {decision:string}[],corrections:readonly Correction[]){
+  rounds:readonly {decision:string}[],corrections:readonly Correction[],deliveries:readonly DeliveryCorrection[]){
+  const documents=new Map(deliveries.map(d=>[d.defectId,d]))
+  requireLink(documents.size===deliveries.length)
   const manifest=new Map<string,Plan>()
   if(order.plans.length){
     const {data,count,error}=await db.from('shipment_plans').select(`
@@ -90,7 +102,7 @@ export async function qualityShipments(db:SupabaseClient,order:StaffOrder,compan
     requireLink(release&&version&&version>=lot.version&&uuid(release.id)&&release.id===plan.clearance_id&&
       release.revision===plan.revision&&row.releases.every((r,i)=>r.revision===i+1)&&
       rounds[version-1]?.decision==='approved')
-    const inspected=acceptance(plan,row)
+    const inspected=acceptance(plan,row,documents)
     open+=inspected.open
     hadDefects||=inspected.hadDefects
     // An original naming just part of a lot cannot identify which split
@@ -100,7 +112,7 @@ export async function qualityShipments(db:SupabaseClient,order:StaffOrder,compan
     return {planId:plan.id,lotId:lot.id,quantity:plan.quantity,lotVersion:lot.version,releaseVersion:version,
       releaseRevision:release.revision,linkedRejections:linked,...inspected}
   })
-  requireLink(!manifest.size&&order.lots.every(l=>Number.isSafeInteger(l.remaining)&&l.remaining>=0&&
+  requireLink(!documents.size&&!manifest.size&&order.lots.every(l=>Number.isSafeInteger(l.remaining)&&l.remaining>=0&&
     l.remaining+(planned.get(l.id)??0)===l.quantity))
   return {trace,shipments,received:{open,hadDefects}}
 }
