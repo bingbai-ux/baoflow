@@ -70,6 +70,7 @@ function checkExercise(group,images) {
 checkExercise('history',{order:[1280,900],expiry:[390,844],'portal-wide':[1280,900],
   'repeat-wide':[1280,900],'review-mobile':[390,924],'quote-mobile':[390,844]})
 checkExercise('sales',{'review-wide':[1280,900],'plan-mobile':[390,844],'lookup-mobile':[390,844]})
+checkExercise('creative',{'review-wide':[1280,900],'decision-mobile':[390,844]})
 checkExercise('checkout',{'cart-mobile':[390,820],'confirm-mobile':[390,820],'receipt-wide':[1280,900]})
 // Check the actual review menu against the ledger, including the interactive-only study.
 const navigation=readFileSync('tests/previews/hq-navigation.tsx','utf8').split('const entries={')[1]?.split('} as const')[0]
@@ -150,6 +151,6 @@ function visit(file){
   done.add(file)
 }
 for(const file of input)visit(file)
-console.log('Verified history, sales and checkout images against the linked digests')
+console.log('Verified history, sales, creative and checkout images against the linked digests')
 console.log('Verified',ids.length,'IDs,',menu.length,'mock entries,',screenshots.length,'images,',
   input.length,'source files,',Array.from(graph.values()).flat().length,'runtime links,',erased,'type links, no new routes or migrations')
