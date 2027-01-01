@@ -229,7 +229,7 @@ export async function scenario(revised=false){
     return {read:(actor:StaffScope=director)=>desk(actor,records,reader,assets).reconcile(dealId),
       count:()=>lookups,issue,approval,signedStamp,livePermission,liveAppointment}
   }
-  return {placement,usage:(actor:StaffScope=director)=>desk(actor,records).usage(dealId),
+  return {bill,order,placement,usage:(actor:StaffScope=director)=>desk(actor,records).usage(dealId),
     open:(actor=director)=>desk(actor,records).open(dealId),records,reads,channel,conversion,signed,
     price,conditions:posted.conditions,additional,accountingEntry,unchanged,live,entries,lines,creative}
 }
