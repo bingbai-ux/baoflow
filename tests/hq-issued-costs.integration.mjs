@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {exerciseInspection} from './hq-cost-review.mjs'
 import {publishedOrderCosts} from '../src/lib/finance/case-cost.ts'
-import {connectOutcomeRecords} from '../src/lib/growth/outcome-records.ts'
+import {readCampaignOutcome} from '../src/lib/growth/campaign-outcome.ts'
 import {scenario} from './fixtures/growth-campaign-records.ts'
 import {director,id,reviewer} from './fixtures/growth.ts'
 import {sales} from './fixtures/standard-cup.ts'
@@ -16,8 +16,8 @@ async function verifyCase(basis){
   const s=await scenario(true,basis)
   const {referral}=s
   assert.ok(referral)
-  const {read,issue}=s.placement()
-  issue()
+  const p=s.placement()
+  p.issue()
   const {bill,order,records,conversion:{ref,wonOn},signed}=s
   const {dealId,clientId}=ref,ownerId=sales.actorId,directorId=director.actorId
   const {accounting}=records,companyId=id(971),officeId=id(972),publisherId=id(973)
@@ -86,7 +86,9 @@ async function verifyCase(basis){
       async statement(...args){return {...await accounting.statement(...args),costIssue,saleRevision}}},
     attribution:accounting.signedConversion,
   }
-  records.accounting=connectOutcomeRecords(inputs)
+  const read=(actor=director)=>readCampaignOutcome(dealId,{
+    scope,store:p.store,records,outcome:inputs,approval:p.approvalReader,assets:p.assets,
+  },p.identify(actor))
   const denied=async actor=>{
     const result=await read(actor)
     assert.equal(result.state,'hold')
