@@ -3,7 +3,7 @@ import { crmDraftReader } from '../../src/lib/growth/crm'
 import { salesClock } from '../../src/lib/growth/clock'
 import { AgentExercise } from '../../src/lib/growth/engine'
 import { SalesFlow } from '../../src/lib/growth/sales'
-import { accepted, account, id, mockPlanner, pilot, reviewer } from './growth'
+import { accepted, account, alternateIdentity, id, mockPlanner, pilot, reviewer } from './growth'
 import { currentEvent, currentRecord, claimDraft, isolatedJob, type ExerciseDB } from './growth-archive'
 import type { growthCrmCommands } from './growth-crm'
 import { sales } from './standard-cup'
@@ -31,27 +31,30 @@ export async function sharedRecipient(db:ExerciseDB,crm:CrmCommands,sample:Await
     evidence:{...sample.evidence,contact_id:contact.id,contact_tag:contact.tag}}
 }
 
-export async function openCrmDraft(crm:CrmCommands,validUntil?:string){
-  const requestId=id(970)
-  const opened=await crm.save({action:'open',company_name:account.name,client_id:account.clientId,
-    source:'web',title:'合成の紙カップ相談',...nextFollow},requestId)
+export async function openCrmDraft(crm:CrmCommands,validUntil?:string,second=false){
+  const requestId=id(second?971:970)
+  const clientId=second?id(973):account.clientId
+  const identity=second?alternateIdentity(clientId):currentRecord().identity
+  assert.ok(identity.state==='matched')
+  const opened=await crm.save({action:'open',company_name:second?identity.registered.name:account.name,client_id:clientId,
+    source:'web',title:second?'合成の別案件の相談':'合成の紙カップ相談',...nextFollow},requestId)
   const contact=await crm.one<{id:string;tag:string}>(`select c->>'id' as id,c->>'tag' as tag
     from jsonb_array_elements(phase1_lead_evidence($1,$2,null,null)->'contacts') c`,
-    [opened.lead_id,account.clientId])
+    [opened.lead_id,clientId])
   const start=await crm.save({action:'start',lead_id:opened.lead_id,version:String(opened.version),
     ...nextFollow,note:'合成の確認'})
   const project=await crm.save({action:'project',lead_id:opened.lead_id,version:String(start.version),
-    client_id:account.clientId,contact_id:contact.id,deal_name:'合成の紙カップ',channel:'assisted'})
+    client_id:clientId,contact_id:contact.id,deal_name:'合成の紙カップ',channel:'assisted'})
   assert.ok(project.deal_id)
-  const lead={leadId:opened.lead_id,clientId:account.clientId,contactId:contact.id,version:project.version}
+  const lead={leadId:opened.lead_id,clientId,contactId:contact.id,version:project.version}
   const initial=currentRecord()
   if(validUntil!==undefined)initial.guide.validUntil=validUntil
   const evidence={...initial.evidence,contact_id:contact.id,contact_tag:contact.tag}
   const evidenceVersion=await crm.record(lead,0,evidence)
   assert.equal(evidenceVersion,1)
   const target={lead,dealId:project.deal_id,requestId,evidenceVersion}
-  const record={...initial,evidence,evidenceVersion,ref:lead}
-  const event={...currentEvent(),lead,sourceId:lead.leadId,revision:lead.version}
+  const record={...initial,identity,evidence,evidenceVersion,ref:lead}
+  const event={...currentEvent(),...(second?{eventId:id(972)}:{}),lead,sourceId:lead.leadId,revision:lead.version}
 
   function worker(db:ExerciseDB,now?:()=>number){
     const {source}=isolatedJob(db,record,mockPlanner,pilot,'sales')

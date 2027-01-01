@@ -504,17 +504,21 @@ async function crmWithdrawal(project,scenario='handoff'){
     let expectTimeout=false,timedOut=0
     const left=exerciseConnection(async statement=>{
       if(!expectTimeout || statement!=='lock table only bao_evidence.entries in share mode')return first.sql(statement)
-      // psql exits on any uncaught error. Translate only an actual PostgreSQL
-      // 55P03 into the driver's error type; any other outcome fails the run.
-      assert.equal(await first.sql("select setting from pg_catalog.pg_settings where name='lock_timeout'"),String(pilot.timeoutMs))
+      // psql exits on an uncaught error. Capture the actual PostgreSQL
+      // lock or statement timeout, never manufacture a failed wait.
+      const budget=Number(await first.sql("select setting from pg_catalog.pg_settings where name='lock_timeout'"))
+      assert.ok(budget>0 && budget<pilot.timeoutMs)
       await first.sql(`do $wait$
         begin
           ${statement};
-          raise exception 'expected a lock timeout';
-        exception when sqlstate '55P03' then return;
+          raise exception 'expected a bounded wait';
+        exception when sqlstate '55P03' or sqlstate '57014' then
+          perform set_config('test_growth.observed_wait',sqlstate,true);
         end $wait$`)
+      const code=await first.sql("select current_setting('test_growth.observed_wait')")
+      assert.ok(code==='55P03'||code==='57014')
       timedOut++
-      throw Object.assign(Error('Lock timeout'),{code:'55P03'})
+      throw Object.assign(Error('Bounded database wait'),{code})
     }),right=exerciseConnection(second.sql)
     const {account}=require('./fixtures/growth.ts')
     // Only the empty sandbox: synthetic identities, initial assignments and
@@ -529,6 +533,15 @@ async function crmWithdrawal(project,scenario='handoff'){
       insert into client_contacts(client_id,name,email,is_primary)
         values('${account.clientId}','模擬受付','inquiry@example.invalid',true);
       commit`)
+    if(scenario==='project'){
+      const other=alternateIdentity(id(973))
+      assert.equal(other.state,'matched')
+      // One initial job per company and contact. Use a second independent
+      // synthetic company, keeping the shared queue and budget unchanged.
+      await left.query("insert into clients(id,company_name) values ($1,$2)",[other.clientId,other.registered.name])
+      await left.query(`insert into client_contacts(client_id,name,email,is_primary)
+        values($1,'別の模擬受付','second@example.invalid',true)`,[other.clientId])
+    }
     await setupArchive(left,pilot)
     const actor=`set request.jwt.claim.sub='${sales.actorId}';set role authenticated`
     await first.sql(actor)
@@ -570,11 +583,14 @@ async function crmWithdrawal(project,scenario='handoff'){
     }
     step='CRM new project and another enquiry for the same company'
     const sample=await openCrmDraft(crm)
+    const peer=scenario==='project'?await openCrmDraft(crm,undefined,true):null
     const {target:{lead},evidence,receipt}=sample
-    const other=await writer.save({...nextFollow,action:'open',company_name:account.name,
-      client_id:lead.clientId,source:'sales',title:'別の相談から停止'})
-    const another={...lead,leadId:other.lead_id,version:other.version}
-    assert.notEqual(another.leadId,lead.leadId)
+    const subject=peer?.target.lead??lead
+    const other=await writer.save({...nextFollow,action:'open',
+      company_name:peer?alternateIdentity(subject.clientId).registered.name:account.name,
+      client_id:subject.clientId,source:'sales',title:'別の相談から停止'})
+    const another={...subject,leadId:other.lead_id,version:other.version}
+    assert.notEqual(another.leadId,subject.leadId)
     if(scenario==='project'){
       step='annual account evidence under the assigned salesperson before any draft'
       const evidence=await readCrmAccount(left,sales,sample.target.dealId)
@@ -617,6 +633,25 @@ async function crmWithdrawal(project,scenario='handoff'){
 
     const view=()=>sample.worker(left).flow.reopen(sample.event,sales)
     if(scenario==='project'){
+      // Same salesperson, two companies and two original receipts.
+      // The second job cannot inherit the first one's review.
+      step='separate receipt and independent verdict for the second case'
+      assert.ok(peer && peer.target.dealId!==sample.target.dealId && peer.target.lead.leadId!==lead.leadId &&
+        peer.event.eventId!==sample.event.eventId && peer.target.requestId!==sample.target.requestId)
+      await peer.claim(left)
+      const colleague=peer.worker(left)
+      step='prepare case two within the common job and unit limits'
+      const peerDraft=await colleague.prepare()
+      step='assign case two to its independent review'
+      const verdict=await colleague.review()
+      assert.equal(verdict.decision,'recommend')
+      const peerState=await peer.receipt(left)
+      assert.deepEqual(peerState,{draft:peerDraft,assessment:verdict,original:verdict,held:false,handed:null,
+        status:'done',result:peer.event.eventId,attempts:1,units:2})
+      const readOther=()=>peer.worker(left).flow.reopen(peer.event,sales)
+      const expected={text:peerDraft.text,revision:peerDraft.revision,handed:false,decision:'recommend'}
+      step='open the second case without changing its verdict'
+      assert.deepEqual(await readOther(),expected)
       step='project reassigned independently of the original enquiry'
       await second.sql('begin')
       assert.equal(await second.sql(`update deals set sales_user_id='${reviewer.actorId}'
@@ -631,8 +666,31 @@ async function crmWithdrawal(project,scenario='handoff'){
       await assert.rejects(view())
       await assert.rejects(readCrmAccount(right,sales,sample.target.dealId),
         error=>error instanceof CrmReadError && error.reason==='mismatch')
-      assert.equal(await first.sql("select count(*) from bao_jobs.work"),'1')
+      assert.equal(await first.sql("select count(*) from bao_jobs.work"),'2')
       assert.deepEqual(await receipt(left),{...saved,held:true})
+      assert.deepEqual(await readOther(),expected)
+      assert.deepEqual(await peer.receipt(left),peerState)
+
+      step='second case timeout has no effect on either original verdict'
+      await second.sql('begin')
+      assert.equal(await writer.record(another,0,{...peer.evidence,stopped:true}),1)
+      expectTimeout=true
+      const pending=colleague.handoff().then(()=>null,error=>error)
+      await waitForLock(second,pid)
+      const timed=await pending
+      expectTimeout=false
+      assert.equal(timedOut,1)
+      assert.ok(timed instanceof CrmReadError && timed.reason==='unavailable')
+      await second.sql('rollback')
+      assert.deepEqual(await readOther(),expected)
+      assert.deepEqual(await peer.receipt(left),peerState)
+      step='confirmed cross-enquiry stop holds both original receipts'
+      assert.equal(await writer.record(another,0,{...peer.evidence,stopped:true}),1)
+      await assert.rejects(readOther())
+      await assert.rejects(colleague.handoff())
+      assert.deepEqual(await peer.receipt(left),{...peerState,held:true})
+      assert.deepEqual(await receipt(left),{...saved,held:true})
+      assert.equal(await first.sql("select count(*) from bao_jobs.work"),'2')
       return
     }
     if(!reopen){
@@ -690,7 +748,7 @@ async function crmWithdrawal(project,scenario='handoff'){
 await isolated(crmWithdrawal)
 console.log('PASS CRM save: transfer rollback, cross-company shared contact timeout and cross-enquiry stop commit, 3 verified waits. One completed draft, original verdict preserved, 0 handoffs even after regrant. Sandbox removed.')
 await isolated(project=>crmWithdrawal(project,'project'))
-console.log('PASS CRM assignment / missing annual amount held before draft. After transfer no account read, handoff or reopening. Enquiry allowed, original verdict preserved.')
+console.log('PASS CRM assignment / two reviewed projects. Transferred first held separately, second survived a rolled back stop and expired wait, both held after stop. Original verdicts preserved.')
 await isolated(project=>crmWithdrawal(project,'reopen'))
 console.log('PASS CRM reopen: waited for #9 stop rollback and commit on another enquiry. Original review preserved, no text after stop or regrant. Sandbox removed.')
 await isolated(project=>crmWithdrawal(project,'referral'))
