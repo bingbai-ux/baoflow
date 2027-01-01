@@ -47,15 +47,18 @@ export async function withAcceptedCommunication(db:ExerciseDB,key:Parameters<Ori
     // #9 returns just the newest receipt per destination. Keep a second
     // accepted message with no attribution. The assigned reader must still
     // consult the original receipt for its arrival and human reply match.
-    const newer=await tx.query<{id:string;revision:number}>(`with msg as (
-      insert into public.deal_communications
-        (id,deal_id,author_user_id,author_role,channel,body,occurred_at)
-        values ($1,$2,$3,'staff','email','隔離確認用の別の受付',clock_timestamp())
-        returning id,deal_id,author_user_id,occurred_at)
-      insert into public.phase1_talk_receipts
-        (id,deal_id,created_by,created_at,party,status,finished_at,communication_id)
-        select $4,deal_id,author_user_id,occurred_at,'client','accepted',occurred_at,id from msg
-      returning id,revision`,[laterMessage,dealId,actorId,laterReceipt])
+    // The exercise driver wraps each returned result in a top-level CTE.
+    // Keep both writes inside this transaction without nesting a modifying CTE.
+    const mailPost=await tx.query(`insert into public.deal_communications
+      (id,deal_id,author_user_id,author_role,channel,body,occurred_at)
+      values ($1,$2,$3,'staff','email','隔離確認用の別の受付',clock_timestamp()) returning id`,
+    [laterMessage,dealId,actorId])
+    assert.deepEqual(mailPost.rows,[{id:laterMessage}])
+    const newer=await tx.query<{id:string;revision:number}>(`insert into public.phase1_talk_receipts
+      (id,deal_id,created_by,created_at,party,status,finished_at,communication_id)
+      select $1,deal_id,author_user_id,occurred_at,'client','accepted',occurred_at,id
+      from public.deal_communications where id=$2 and deal_id=$3 and author_user_id=$4
+      returning id,revision`,[laterReceipt,laterMessage,dealId,actorId])
     assert.equal(newer.rows.length,1)
     const [last]=newer.rows
     assert.ok(last.id===laterReceipt&&Number.isSafeInteger(last.revision)&&last.revision>row.revision)
