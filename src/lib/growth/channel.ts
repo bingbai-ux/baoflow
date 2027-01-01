@@ -2,6 +2,9 @@ import { sameProduct, type ProductKey } from '../contracts/catalog'
 import type { ApprovedOrder, OrderRef } from '../contracts/operations'
 import type { ClientScope, PartnerScope, StaffScope } from '../contracts/work'
 import { channels, sources, type Channel, type Source } from '../leads/lead'
+import type { InvoiceLine } from '../process/invoice-format'
+import { validQuantity } from '../process/offer-format'
+import { isQuantityUnit } from '../process/package-spec'
 import { stableRecord } from './archive'
 import { assignedProjectFrom, CrmReadError, readCrmFields, type CrmTarget } from './crm'
 import { readCrmAllocation } from './crm-referral'
@@ -16,24 +19,116 @@ export type ChannelCase = Readonly<{
   enquiryProduct?:ProductKey
 }>
 type Reader=Parameters<typeof readCrmFields>[0]
-type Route={source:Source;channel:Channel}
+type Route={source:Source;channel:Channel;confirmed?:boolean}
 const mismatch=()=>new CrmReadError('mismatch')
 const matches=(a:OrderRef,b:OrderRef)=>a.clientId===b.clientId&&a.dealId===b.dealId&&
   a.agreementId===b.agreementId&&a.seq===b.seq
 
-async function inspect(db:Reader,actor:StaffScope,target:CrmTarget){
+type IssuedPurchase=Purchase & Readonly<{
+  invoiceRevision:string;invalidated:AbortSignal
+  line:Readonly<Required<Pick<InvoiceLine,'quote_id'|'price_revision'|'spec_revision'|'quantity'|'quantity_unit'|'unit_jpy'|'net_jpy'>>>
+}>
+export type ChannelReorder=Readonly<{initial:IssuedPurchase;repeat:IssuedPurchase}>
+export type ChannelHistory<C extends ChannelCase>=Readonly<{
+  acquisition:OrderRef|null;cases:readonly C[];invalidated:AbortSignal
+  reorder?:ChannelReorder|null
+}>
+const issued=new WeakMap<Purchase,{order:Omit<IssuedPurchase,'invalidated'>;live:AbortSignal}>()
+
+// Bind the independently verified buyer orders to this history read only.
+// Both desks reload history and keep its signal through the last confirmation.
+// An unbound purchase claim (including a checkout receipt) proves no repeat.
+export function bindChannelReorder<C extends ChannelCase>(history:ChannelHistory<C>,pair:ChannelReorder|null){
+  if(typeof window!=='undefined'||Object.hasOwn(history,'reorder')&&history.reorder!==pair||
+    history.cases.some(row=>row.purchase&&issued.has(row.purchase)))throw mismatch()
+  if(pair===null)return history
+  const {initial,repeat}=pair
+  if(!history.acquisition||!matches(initial.ref,history.acquisition)||initial.from!==null||
+    !repeat.from||!matches(repeat.from,initial.ref)||repeat.ref.dealId===initial.ref.dealId||
+    repeat.ref.clientId!==initial.ref.clientId||initial.buyer.role!=='client'||repeat.buyer.role!=='client'||
+    initial.buyer.clientId!==initial.ref.clientId||repeat.buyer.clientId!==repeat.ref.clientId||
+    initial.buyer.actorId!==repeat.buyer.actorId||!canonicalId(initial.buyer.actorId)||
+    !sameProduct(initial.product,repeat.product)||initial.line.quote_id===repeat.line.quote_id||
+    ![initial,repeat].every(order=>history.cases.some(row=>row.target.dealId===order.ref.dealId)))throw mismatch()
+  const invalidated=AbortSignal.any([history.invalidated,initial.invalidated,repeat.invalidated])
+  if(invalidated.aborted)throw mismatch()
+  const cases=history.cases.map(row=>{
+    const order=row.target.dealId===initial.ref.dealId?initial:row.target.dealId===repeat.ref.dealId?repeat:null
+    if(!order)return row
+    const {ref,buyer,product,from,line,invoiceRevision}=order
+    const claim=row.purchase
+    if(!row.outcome||!matches(row.outcome.ref,ref)||!canonicalId(invoiceRevision)||
+      !canonicalId(line.quote_id)||!line.price_revision||!canonicalId(line.price_revision)||
+      !line.spec_revision||line.spec_revision!==product.specRevision||!isQuantityUnit(line.quantity_unit)||
+      !validQuantity(line.quantity)||!Number.isFinite(line.unit_jpy)||line.unit_jpy<=0||
+      !Number.isSafeInteger(line.net_jpy)||line.net_jpy!==row.outcome.order.invoice.subtotal_jpy||
+      (claim&&(!matches(claim.ref,ref)||claim.buyer.role!==buyer.role||claim.buyer.actorId!==buyer.actorId||
+        claim.buyer.clientId!==buyer.clientId||!sameProduct(claim.product,product)||
+        (from?!claim.from||!matches(claim.from,from):claim.from!==null))))throw mismatch()
+    const purchase=Object.freeze({ref:Object.freeze({...ref}),buyer:Object.freeze({...buyer}),
+      product:Object.freeze({...product}),from:from&&Object.freeze({...from}),
+      line:Object.freeze({...line}),invoiceRevision})
+    issued.set(purchase,{order:purchase,live:invalidated})
+    return {...row,purchase}
+  })
+  return {...history,cases,invalidated}
+}
+
+// Both authenticated desks use this once per read, including the final
+// reread. Only an omitted field permits a previously bound server history.
+export function openChannelHistory<C extends ChannelCase>(source:ChannelHistory<C>,target:CrmTarget){
+  const {reorder,invalidated}=source
+  const supplied=Object.hasOwn(source,'reorder')
+  if(typeof window!=='undefined'||!(invalidated instanceof AbortSignal)||invalidated.aborted||
+    supplied!==(reorder!==undefined)||source.cases.some(row=>row.target.lead.clientId!==target.lead.clientId))
+    throw mismatch()
+  const stamp=stableRecord(source)
+  const initial=reorder?.initial.invalidated,repeat=reorder?.repeat.invalidated
+  const history=reorder===undefined?source:bindChannelReorder(source,reorder)
+  for(const {purchase} of history.cases){
+    const proof=purchase&&issued.get(purchase)
+    if(proof&&proof.live!==history.invalidated)throw mismatch()
+  }
+  // Binding copies the order details. Keep checking the original reader's
+  // history and both original signals even if the source replaces its copy.
+  function confirm(){
+    if(history.invalidated.aborted||source.invalidated!==invalidated||source.reorder!==reorder||
+      reorder?.initial.invalidated!==initial||reorder?.repeat.invalidated!==repeat||
+      stableRecord(source)!==stamp)throw mismatch()
+  }
+  return {history,confirm}
+}
+
+// #9 signed lines retain the chosen quote and price revision. The product
+// specification comes from that adopted option in the buyer's order reader.
+const signedLine=`,exists(select 1 from public.order_agreements a
+    where a.deal_id=d.id and a.status='agreed' and a.id=$7 and a.seq=$8
+      and a.snapshot->>'revision'=$9 and jsonb_array_length(a.snapshot->'lines')=1
+      and (a.snapshot->'lines'->0) @> $10::jsonb) as confirmed`
+
+async function inspect(db:Reader,actor:StaffScope,{target,purchase}:ChannelCase){
   const {lead,dealId}=target
   const {source,observation}=await readCrmFields(db,actor,target)
-  const {rows}=await db.query<Route>(`select l.source,ld.channel ${assignedProjectFrom}
-    where l.id=$3 and l.version=$4 and d.client_id=$5 and d.contact_id=$6 limit 2`,
-    [dealId,actor.actorId,lead.leadId,lead.version,lead.clientId,lead.contactId])
+  const proof=purchase&&issued.get(purchase)
+  const args=[dealId,actor.actorId,lead.leadId,lead.version,lead.clientId,lead.contactId]
+  if(proof){
+    if(proof.live.aborted)throw mismatch()
+    const {ref,invoiceRevision,line}=proof.order
+    const {quote_id,price_revision,quantity,quantity_unit,unit_jpy,net_jpy}=line
+    args.push(ref.agreementId,ref.seq,invoiceRevision,
+      JSON.stringify({quote_id,price_revision,quantity,quantity_unit,unit_jpy,net_jpy}))
+  }
+  const {rows}=await db.query<Route>(`select l.source,ld.channel${proof?signedLine:''} ${assignedProjectFrom}
+    where l.id=$3 and l.version=$4 and d.client_id=$5 and d.contact_id=$6 limit 2`,args)
+  if(proof&&(proof.live.aborted||rows[0]?.confirmed!==true))throw mismatch()
   if(rows.length!==1||!Object.hasOwn(sources,rows[0].source)||!Object.hasOwn(channels,rows[0].channel))
     throw mismatch()
   return {...rows[0],fields:source,result:observation.result}
 }
 
-function confirmedLine({purchase,outcome}:ChannelCase){
-  if(!purchase||!outcome||!matches(purchase.ref,outcome.ref)||purchase.buyer.role!=='client'||
+function confirmedLine({purchase,outcome}:ChannelCase,recorded:boolean){
+  if(!purchase||!outcome||recorded!==issued.has(purchase)||
+    !matches(purchase.ref,outcome.ref)||purchase.buyer.role!=='client'||
     !canonicalId(purchase.buyer.actorId)||purchase.buyer.clientId!==outcome.ref.clientId)return null
   return purchase
 }
@@ -53,14 +148,14 @@ export async function readChannelSeries(db:Reader,actor:StaffScope,asOf:string,a
     new Set(cases.map(c=>c.target.dealId)).size!==cases.length)throw mismatch()
   const agreements=new Set<string>()
   const evidence=new Set<string>()
-  const previous=original&&confirmedLine(original)
+  const previous=original&&confirmedLine(original,!!originals)
   const records=[]
   const orders=[]
   const authorities=cases.map(row=>row.outcome?.referralAuthority)
   let acquired:Source='unknown',booked=0,self=0,recognized=0,unclassified=false
   for(const row of cases){
     const {target,outcome,recipient}=row
-    const record=await inspect(db,actor,target)
+    const record=await inspect(db,actor,row)
     records.push(record)
     const {fields,result,source}=record
     if(!outcome){
@@ -88,8 +183,9 @@ export async function readChannelSeries(db:Reader,actor:StaffScope,asOf:string,a
     if(row===original&&state==='recognized'&&source!=='repeat'&&source!=='other')acquired=source
     let channel=record.channel
     if(channel==='self'){
-      const current=confirmedLine(row)
-      if(!current?.from||!previous||!first||row===original||first.state!=='recognized'||
+      const current=confirmedLine(row,!!originals)
+      if(!current?.from||!previous||previous.from!==null||!first||row===original||
+         state!=='recognized'||first.state!=='recognized'||issued.get(previous)?.live!==issued.get(current)?.live||
          !matches(current.from,previous.ref)||current.buyer.actorId!==previous.buyer.actorId||
          !sameProduct(current.product,previous.product))channel='unknown'
     }
@@ -114,7 +210,7 @@ export async function readChannelSeries(db:Reader,actor:StaffScope,asOf:string,a
   // Detect transfer, permission withdrawal, agreement or route edits while
   // processing the rest of the series. No identifiers or partner data leave.
   for(const [i,row] of cases.entries()){
-    if(stableRecord(records[i])!==stableRecord(await inspect(db,actor,row.target)))throw mismatch()
+    if(stableRecord(records[i])!==stableRecord(await inspect(db,actor,row)))throw mismatch()
   }
   if(stamp!==stableRecord([actor,acquisition,cases]))throw mismatch()
   for(const [i,row] of cases.entries()){

@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { isDeepStrictEqual } from 'node:util'
 import { createClient } from '@supabase/supabase-js'
 import { createCaseInbox } from '../src/lib/growth/case-inbox'
 import { createCasePartner, type CasePartnerSource } from '../src/lib/growth/case-partner'
 import { readCampaignPosting } from '../src/lib/growth/case-outcome'
+import { bindChannelReorder } from '../src/lib/growth/channel'
 import { readCreativeTask,type CampaignValues } from '../src/lib/growth/marketing'
 import { connectOutcomeRecords,type OutcomeRecords } from '../src/lib/growth/outcome-records'
 import { createSalesPartner, type SalesPartnerSource } from '../src/lib/growth/partner-orders'
@@ -16,7 +18,7 @@ import { buyer, lead, paperCup, sales } from './fixtures/standard-cup'
 function sample(){
   const scope=new AbortController(),approval=new AbortController(),payments=new AbortController()
   const control={owner:sales.actorId as string,role:'sales',permission:'allowed',reviewer:true,
-    cancelled:false,missing:false,agency:false,calls:0,orders:0,evidenceVersion:1,afterRead:()=>{}}
+    cancelled:false,missing:false,agency:false,receiptOnly:false,calls:0,orders:0,evidenceVersion:1,afterRead:()=>{}}
   const product={sku:paperCup.sku,specRevision:paperCup.specRevision}
   // The baseline in pair() uses facts.ref. Neither signed sale may reuse it.
   const acquisition={...facts.ref,dealId:id(99),agreementId:id(100)}
@@ -63,7 +65,12 @@ function sample(){
     const document={...structuredClone(ref),offerId:original.offerId,round:1,invoice:structuredClone(original.invoice),
       invoiceRevision:edition.invoiceRevision,offerRevision:edition.invoiceRevision,choices:[line.quote_id],
       lines:[line],selected:[[structuredClone(line)]]}
-    return {claim:{...claim,edition},original,review:{...review,edition:{...edition}},
+    // The adopted quote supplies the specification. The signed invoice
+    // has the quote and price version, with no product specification field.
+    const withdrawn=new AbortController()
+    const issued={...structuredClone(claim.purchase),invoiceRevision:edition.invoiceRevision,
+      line:{...line,spec_revision:product.specRevision},invalidated:withdrawn.signal}
+    return {claim:{...claim,edition},original,issued,withdrawn,review:{...review,edition:{...edition}},
       statement:{...statement,reviewRevision:1},document}
   }
   const initial=instance(true),repeat=instance(false)
@@ -105,7 +112,16 @@ function sample(){
       agreementId:ref.agreementId,seq:ref.seq,wonOn} as T]}
     if(sql.includes('as "requestId"'))return {rows:[target as T]}
     const source=control.agency?'agency':'referral'
-    if(sql.includes('select l.source,ld.channel'))return {rows:[{source,channel:order===initial||control.agency?'assisted':'self'} as T]}
+    if(sql.includes('select l.source,ld.channel')){
+      const route={source,channel:order===initial||control.agency?'assisted':'self'}
+      if(!sql.includes('as confirmed'))return {rows:[route as T]}
+      assert.match(sql,/a.status='agreed'/)
+      assert.match(sql,/jsonb_array_length\(a.snapshot->'lines'\)=1/)
+      const {agreementId,seq,invoiceRevision,lines}=order.document
+      const confirmed=args[6]===agreementId&&args[7]===seq&&args[8]===invoiceRevision&&
+        lines.length===1&&isDeepStrictEqual(JSON.parse(String(args[9])),lines[0])
+      return {rows:[{...route,confirmed} as T]}
+    }
     assert.ok(sql.includes('sales_referral_terms')&&sql.includes('auth.uid()'))
     const stopped=control.cancelled&&order===repeat
     return {rows:[{marker:'synthetic',permission,source,evidenceVersion:control.evidenceVersion,version:8,
@@ -126,7 +142,8 @@ function sample(){
   const source:CasePartnerSource & SalesPartnerSource={
     ownerDb:async actor=>actor===sales.actorId?db:null,
     agreement:async(actor,ref)=>actor.actorId===sales.actorId?get(ref.dealId)?.original??null:null,
-    history:async()=>({acquisition,cases:[initial.claim,repeat.claim],invalidated:scope.signal}),
+    history:async()=>({acquisition,cases:[initial.claim,repeat.claim],invalidated:scope.signal,
+      reorder:control.receiptOnly?null:{initial:initial.issued,repeat:repeat.issued}}),
     review:async(_actor,target)=>get(target.dealId)?.review??null,
     payments:async(_actor,target)=>{
       control.calls++
@@ -437,6 +454,77 @@ test('G03→G07 | 再注文の返品100円、原価内紹介56円、別計上の
   d.partner.entries.pop()
   d.signature.partner=structuredClone(d.partner)
   assert.deepEqual(await d.measure(),{grossProfitJpy:633,acquisitionJpy:120,contributionJpy:513})
+})
+
+test('G03→G07 | 購入控えのみ、同額別明細、別の購入者や仕様、照会中の取消ではセルフ再注文にしない',async()=>{
+  const receipt=settlement()
+  receipt.control.receiptOnly=true
+  const view=await receipt.run()
+  assert.equal(view.status,'observed')
+  assert.deepEqual([view.bookedJpy,view.selfJpy,view.orders[1].channel],[4966,null,'unknown'])
+  assert.equal((await receipt.assigned()).status,'hold')
+  await assert.rejects(receipt.read)
+  const faults:Record<string,(d:ReturnType<typeof settlement>)=>void>={
+    quote:d=>d.initial.issued.line.quote_id=id(944),
+    price:d=>d.repeat.issued.line.price_revision=id(945),
+    edition:d=>d.initial.issued.invoiceRevision=id(946),
+    spec:d=>d.repeat.issued.line.spec_revision=id(947),
+    buyer:d=>Object.assign(d.repeat.issued.buyer,{actorId:id(948)}),
+    missing:d=>d.initial.withdrawn.abort(),
+    withdrawal:d=>d.control.afterRead=()=>d.repeat.withdrawn.abort(),
+  }
+  for(const [name,change] of Object.entries(faults)){
+    const sales=settlement(),manager=settlement()
+    change(sales)
+    change(manager)
+    assert.equal((await sales.assigned()).status,'hold',name)
+    await assert.rejects(manager.read,name)
+  }
+  const current=settlement()
+  const supplied=await current.issued.history(sales,current.repeat.claim.target)
+  assert.ok(supplied?.reorder)
+  assert.throws(()=>bindChannelReorder(supplied,null))
+  assert.throws(()=>bindChannelReorder({...supplied,reorder:null},supplied.reorder!))
+  const posting=await current.read()
+  current.initial.withdrawn.abort()
+  assert.throws(posting.confirm)
+})
+
+test('G03→G07 | 既存の手渡しは維持。二重結合・明示的な欠測・再読した証明の撤回は保留',async()=>{
+  for(const mode of ['manual','double','null','omitted','withdrawn','later']){
+    const d=settlement(),second=new AbortController()
+    const read=d.issued.history
+    let reads=0
+    d.issued.history=async(...args)=>{
+      const source=await read(...args)
+      assert.ok(source?.reorder)
+      const {reorder,...history}=source
+      if(mode==='omitted')return history
+      if(mode==='withdrawn'||mode==='later'){
+        if(++reads%2)return source
+        if(mode==='withdrawn')second.abort()
+        return {...history,reorder:{...reorder,repeat:{...reorder.repeat,invalidated:second.signal}}}
+      }
+      const bound=bindChannelReorder(history,reorder)
+      const purchase=bound.cases[1].purchase
+      assert.ok(purchase&&Object.isFrozen(purchase)&&Object.values(purchase).every(Object.isFrozen))
+      if(mode==='manual')return bound
+      return {...bound,reorder:mode==='double'?reorder:null}
+    }
+    if(mode==='manual'||mode==='later'){
+      assert.equal((await d.assigned()).status,'observed',mode)
+      const posting=await d.read()
+      posting.confirm()
+      if(mode==='later'){
+        assert.equal(reads,4)
+        second.abort()
+        assert.throws(posting.confirm)
+      }
+    }else{
+      assert.equal((await d.assigned()).status,'hold',mode)
+      await assert.rejects(d.read,mode)
+    }
+  }
 })
 
 test('G03→G07 | 初回審査の失効後も再注文に確認番号を流用できず、許諾の版違いも保留',async()=>{

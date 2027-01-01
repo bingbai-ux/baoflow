@@ -6,6 +6,7 @@ import type { StaffScope } from '../contracts/work'
 import type { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
 import type { CaseOutcomeReader } from './case-outcome'
+import { openChannelHistory } from './channel'
 import type { CrmTarget } from './crm'
 import { requireActive } from './job-store'
 import { readAssignedCosts, type CostSource } from './order-cost'
@@ -141,16 +142,14 @@ export function connectOutcomeRecords(records:OutcomeRecords):CaseOutcomeReader{
           check(current)
           const latest=await records.history(director,owner,structuredClone(target))
           check(latest&&same(latest,history))
-          const live=latest.invalidated,stamp=stableRecord(latest)
+          const {history:checked,confirm}=openChannelHistory(latest,target)
+          const live=checked.invalidated
           requireActive(live,history.invalidated,report.invalidated)
           for(const [dealId,previous] of stamps){
             const key=dealId===ref.dealId?ref:latest.acquisition
-            check(key&&key.dealId===dealId&&previous===(await document(current,latest,key)).stamp)
+            check(key&&key.dealId===dealId&&previous===(await document(current,checked,key)).stamp)
           }
-          return ()=>{
-            requireActive(live)
-            check(latest.invalidated===live&&stableRecord(latest)===stamp)
-          }
+          return confirm
         },
       }
     },

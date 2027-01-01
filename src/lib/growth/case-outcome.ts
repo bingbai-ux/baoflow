@@ -8,7 +8,7 @@ import { validDue } from '../portal/document-review'
 import type { InvoiceLine } from '../process/invoice-format'
 import { isQuantityUnit } from '../process/package-spec'
 import { stableRecord } from './archive'
-import { readChannelSeries } from './channel'
+import { openChannelHistory, readChannelSeries } from './channel'
 import { readCrmFields, type CrmTarget } from './crm'
 import { assignedCrmTarget } from './crm-account'
 import { requireTool } from './engine'
@@ -257,8 +257,9 @@ function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conv
       const target=await assignedCrmTarget(db,owner.actorId,dealId)
       check(target.lead.clientId===report.ref.clientId&&(!conversion||same(target,conversion.target)))
       await readCrmFields(db,owner,target)
-      const history=await sales.history(owner,structuredClone(target))
-      check(history)
+      const rawHistory=await sales.history(owner,structuredClone(target))
+      check(rawHistory)
+      const {history,confirm:confirmHistory}=openChannelHistory(rawHistory,target)
       const {acquisition,invalidated:withdrawn}=history
       requireActive(invalidated,withdrawn)
       const cases=history.cases.filter(row=>row.target.dealId===dealId||row.target.dealId===acquisition?.dealId)
@@ -330,6 +331,7 @@ function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conv
         verifyExclusion?.()
         verifyIssue?.()
         verifyOwner?.()
+        confirmHistory()
         verify?.()
         partner?.confirm()
         requireActive(invalidated,withdrawn)

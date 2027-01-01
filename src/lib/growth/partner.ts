@@ -3,7 +3,7 @@ import type { OperationsPort, StaffScope } from '../contracts/work'
 import { channels, dateInJapan, isPartner, sources, type Channel, type Source } from '../leads/lead'
 import { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
-import { readChannelSeries, type ChannelCase } from './channel'
+import { openChannelHistory, readChannelSeries, type ChannelCase, type ChannelHistory } from './channel'
 import { readCrmFields, type CrmTarget } from './crm'
 import { assignedCrmTarget } from './crm-account'
 import { checkCrmPartnerTerm } from './crm-referral'
@@ -39,9 +39,7 @@ export type PartnerReader=Pick<OperationsPort,'agreement'> & {
   compensation?:(actor:StaffScope,target:CrmTarget)=>Promise<PartnerEvidence|null>
   // Invalidate on any correction, including a return, compensation record or
   // change to a contract, the approved order, a cost basis, or the actor's access.
-  history:(actor:StaffScope,target:CrmTarget)=>Promise<Readonly<{
-    acquisition:OrderRef|null;cases:readonly PartnerCase[];invalidated:AbortSignal
-  }>|null>
+  history:(actor:StaffScope,target:CrmTarget)=>Promise<ChannelHistory<PartnerCase>|null>
 }
 
 const restricted={canPay:false,canContact:false,canOrder:false} as const
@@ -252,12 +250,16 @@ export function createPartnerDesk(reader:PartnerReader|null=null,identify:typeof
       if(!db)return hold
       const target=await assignedCrmTarget(db,actor.actorId,dealId)
       await readCrmFields(db,actor,target)
-      const history=await reader.history({...actor},structuredClone(target))
-      if(!history)return hold
+      const load=async()=>{
+        const source=await reader.history({...actor},structuredClone(target))
+        return source&&openChannelHistory(source,target)
+      }
+      const first=await load()
+      if(!first)return hold
+      const {history}=first
       const {acquisition,cases,invalidated}=history
       const selected=cases.findIndex(c=>c.target.dealId===dealId)
-      if(!(invalidated instanceof AbortSignal)||invalidated.aborted||selected<0||
-        stableRecord(cases[selected].target)!==stableRecord(target))return hold
+      if(selected<0||stableRecord(cases[selected].target)!==stableRecord(target))return hold
       const stamp=stableRecord(history)
       const originals=new Map<string,ApprovedOrder>()
       for(const row of cases){
@@ -287,9 +289,10 @@ export function createPartnerDesk(reader:PartnerReader|null=null,identify:typeof
       // The last payment read can overlap a correction to an earlier sale.
       // Require a fresh history and signed orders in addition to revocation of
       // the original read. A newly loaded copy need not be the same object.
-      const latest=compensation?await reader.history({...actor},structuredClone(target)):history
-      if(!latest||!(latest.invalidated instanceof AbortSignal)||latest.invalidated.aborted||
-        stableRecord(latest)!==stamp)return hold
+      const reread=compensation?await load():first
+      if(!reread)return hold
+      const latest=reread.history
+      if(stableRecord(latest)!==stamp)return hold
       if(compensation)for(const {outcome} of latest.cases){
         if(outcome&&!same(originals.get(outcome.ref.dealId),
           await readRecordedOrder(reader,actor,outcome.ref,latest.invalidated)))return hold
@@ -306,6 +309,8 @@ export function createPartnerDesk(reader:PartnerReader|null=null,identify:typeof
         return {...item,selected:index===selected,contract,reward,split,shares,
           partialReturn:item.state==='recognized'&&!!row.outcome?.returnedNetJpy}
       })
+      first.confirm()
+      if(reread!==first)reread.confirm()
       if(compensation!==reader.compensation||invalidated.aborted||history.invalidated!==invalidated||stamp!==stableRecord(history)||dateInJapan()!==asOf)
         return hold
       const next=orders.some(o=>o.state==='cancelled')?'取消前の支払記録と調整の要否を確認':
