@@ -41,6 +41,14 @@ ALTER TABLE bao_jobs.work ADD COLUMN creative_archive jsonb
 
 CREATE FUNCTION bao_jobs.guard_creative() RETURNS trigger
 LANGUAGE plpgsql SECURITY INVOKER SET search_path='' AS $$
+DECLARE
+ p_actor uuid;
+ p_input jsonb;
+ p_action text;
+ updated jsonb;
+ prior_history jsonb;
+ stage text;
+ v integer;
 BEGIN
  IF TG_OP='INSERT' THEN
   IF NEW.creative_archive IS NOT NULL THEN RAISE EXCEPTION 'register creative after enqueue'; END IF;
@@ -68,6 +76,7 @@ BEGIN
    RAISE EXCEPTION 'creative changes during claim';
   END IF;
   NEW.creative_archive:=jsonb_set(OLD.creative_archive,'{attempt}','1'::jsonb);
+  RETURN NEW;
  ELSIF OLD.creative_archive IS DISTINCT FROM NEW.creative_archive THEN
   -- A completed attempt may still receive its independent assessment. #16
   -- pins the human reviewer separately and updates only this JSON column.
@@ -76,13 +85,96 @@ BEGIN
      OR (OLD.status='running' AND OLD.lease_until<=clock_timestamp()) THEN
    RAISE EXCEPTION 'creative archive unavailable';
   END IF;
+ ELSE RETURN NEW;
  END IF;
+ -- No public or application role is allowed to present a document, even
+ -- when it has the writer's login. This private extension adds no grants.
+ PERFORM bao_jobs.check_draft_owner(OLD.owner_id);
+ IF NOT EXISTS(SELECT 1 FROM pg_catalog.pg_class c WHERE c.oid=TG_RELID
+     AND pg_catalog.pg_get_userbyid(c.relowner)=current_user) THEN
+  RAISE EXCEPTION 'private creative writer required';
+ END IF;
+ -- Always check the prior document and authenticated writer at the table,
+ -- including calls from the former direct-UPDATE adapter. A command is
+ -- never a stored document. Only append, never replace, an assessment.
+ IF (NEW.creative_archive-ARRAY['operator','command','input']) IS DISTINCT FROM
+    jsonb_build_object('ticket',OLD.id,'status',OLD.status,'attempt',OLD.attempts,'previous',OLD.creative_archive) THEN
+  RAISE EXCEPTION 'creative_identity requires current command';
+ END IF;
+ p_actor=(NEW.creative_archive->>'operator')::uuid;
+ p_input=NEW.creative_archive->'input';
+ p_action=NEW.creative_archive->>'command';
+ IF p_actor IS NULL OR jsonb_typeof(p_input) IS DISTINCT FROM 'object' THEN
+   RAISE EXCEPTION 'creative input required';
+ END IF;
+ IF p_action='register' AND OLD.creative_archive IS NULL AND p_actor=OLD.owner_id
+   AND OLD.status='queued' AND OLD.attempts=0 THEN
+  IF NOT p_input ?& ARRAY['rootId','requestId','writerId','directorId','reviewerId','authority','binding',
+       'campaignId','campaignRevision','dealId','clientId','contactId','leadId','intakeId','revision','attempt']
+    OR p_input-ARRAY['rootId','requestId','writerId','directorId','reviewerId','authority','binding',
+       'campaignId','campaignRevision','dealId','clientId','contactId','leadId','intakeId','revision','attempt']<>'{}'
+    OR p_input->>'reviewerId' IS NULL OR p_input->>'directorId' IS NULL
+    OR p_input->>'reviewerId' IN (p_actor::text,p_input->>'directorId') OR p_input->>'directorId'=p_actor::text THEN
+   RAISE EXCEPTION 'creative registration mismatch';
+  END IF;
+  updated=p_input||jsonb_build_object('copy',NULL,'units',NULL,'link',NULL,
+    'version',CASE WHEN p_input->>'rootId'=OLD.request_id::text THEN 1 ELSE 0 END);
+ ELSIF p_action='produce' AND p_actor=OLD.owner_id AND OLD.status='running' AND OLD.attempts=1
+   AND OLD.creative_archive @> '{"copy":null,"units":null}' AND p_input-ARRAY['copy','units']='{}'
+   AND p_input->'copy' @> jsonb_build_object('attempt',1,'assessment',NULL,'draft',jsonb_build_object(
+     'requestId',OLD.request_id,'writerId',OLD.owner_id,'revision',OLD.revision,'assignment','marketing'))
+   AND jsonb_typeof(p_input->'units')='number' AND (p_input->>'units')::numeric>=0 THEN
+  updated=OLD.creative_archive||p_input;
+ ELSIF p_action='assess' AND p_actor::text=OLD.creative_archive->>'reviewerId' AND OLD.status='done' AND OLD.attempts=1
+   AND OLD.creative_archive#>'{copy,assessment}'='null' AND p_input-ARRAY['assessment','read']='{}'
+   AND p_input->'assessment' @> jsonb_build_object('requestId',OLD.request_id,'reviewerId',p_actor)
+   AND jsonb_typeof(p_input#>'{assessment,at}')='number' AND jsonb_typeof(p_input->'read')='number' THEN
+  updated=jsonb_set(jsonb_set(jsonb_set(OLD.creative_archive,'{copy,assessment}',p_input->'assessment'),
+    '{copy,times,recorded}',p_input#>'{assessment,at}'),'{copy,times,read}',p_input->'read');
+ ELSIF p_action='advance' AND OLD.request_id::text=OLD.creative_archive->>'rootId' THEN
+  v=(OLD.creative_archive->>'version')::int;
+  stage=p_input->>'stage';
+  prior_history=coalesce(OLD.creative_archive#>'{link,history}','[]'::jsonb);
+  IF NOT coalesce(
+     v>=1 AND jsonb_array_length(p_input->'history')=v AND ((p_input->'history')-(-1))=prior_history
+     AND p_input#>'{history,-1,fromVersion}'=to_jsonb(v)
+     AND p_input#>>'{history,-1,actorId}'=p_actor::text
+     AND p_input#>'{history,-1,step}'=p_input-ARRAY['history','selection']
+     AND (v=1 OR p_input->'selection'=OLD.creative_archive#>'{link,selection}')
+     AND ((v=1 AND stage='briefed' AND p_actor::text=OLD.creative_archive->>'directorId')
+       OR (stage='submitted' AND p_actor=OLD.owner_id AND OLD.creative_archive#>>'{link,stage}' IN ('briefed','returned'))
+       OR (stage IN ('returned','adopted','held') AND p_actor::text=OLD.creative_archive->>'reviewerId'
+           AND OLD.creative_archive#>>'{link,stage}'='submitted' AND p_input->'edition'=OLD.creative_archive#>'{link,edition}')),false)
+    THEN RAISE EXCEPTION 'creative history mismatch'; END IF;
+  updated=OLD.creative_archive||jsonb_build_object('link',p_input,'version',v+1);
+ ELSE RAISE EXCEPTION 'creative command rejected';
+ END IF;
+ NEW.creative_archive=updated;
  RETURN NEW;
 END $$;
 
 CREATE TRIGGER draft_creative BEFORE INSERT OR UPDATE OF creative_archive,status,created_at
  ON bao_jobs.work FOR EACH ROW EXECUTE FUNCTION bao_jobs.guard_creative();
 REVOKE ALL ON FUNCTION bao_jobs.guard_creative() FROM PUBLIC;
+
+-- A private, invoker-only mutation for the existing #16 service. This is
+-- not a grant. The writer's DB session is not the reviewer login. #16 pins
+-- that login, the CRM assignment and the current duty on the same transaction.
+-- Never expose a replacement document or run a browser-supplied SQL command.
+CREATE FUNCTION bao_jobs.write_creative(
+ p_id bigint,p_status text,p_attempt int,p_before jsonb,p_actor uuid,p_action text,p_input jsonb
+) RETURNS TABLE(id bigint,data jsonb) LANGUAGE plpgsql SECURITY INVOKER SET search_path='' AS $$
+BEGIN
+ -- The trigger consumes this transient command. Only the computed state
+ -- is stored. A former writer sending the full archive fails there too.
+ RETURN QUERY UPDATE bao_jobs.work w SET creative_archive=jsonb_build_object(
+   'ticket',p_id,'status',p_status,'attempt',p_attempt,'previous',p_before,
+   'operator',p_actor,'command',p_action,'input',p_input)
+ WHERE w.id=p_id AND w.owner_id=auth.uid() AND w.kind='draft' AND w.sales_archive IS NULL
+   AND w.status=p_status AND w.attempts=p_attempt AND w.creative_archive IS NOT DISTINCT FROM p_before
+ RETURNING w.id,w.creative_archive;
+END $$;
+REVOKE ALL ON FUNCTION bao_jobs.write_creative(bigint,text,int,jsonb,uuid,text,jsonb) FROM PUBLIC;
 
 -- #16 writes sales_archive only for the first draft (prior IS NULL).
 -- A hold, withdrawal, new owner or later period must not give a second

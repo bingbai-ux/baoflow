@@ -3,7 +3,9 @@ import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { PGlite } from '@electric-sql/pglite'
-import { dispatchNext } from '../scripts/perf/jobs/dispatch.mjs'
+import { dispatchNext, isolatedSupervisor } from '../scripts/perf/jobs/dispatch.mjs'
+
+/** @typedef {(tx:{query:(sql:string)=>Promise<unknown>})=>Promise<unknown>} DispatchStep */
 
 test('営業原稿の受付・本人の対象取得と復旧は既存の一件に収束し一括再実行しない',async t=>{
  const db=new PGlite()
@@ -182,13 +184,19 @@ test('集客は新しい本人受付に限定。旧取得停止の確認、専�
  const login=actor=>db.query("select set_config('test.owner',$1,false)",[actor])
  await login(writer)
  const ticket=()=>[writer,randomUUID(),randomUUID(),2]
- const envelope=([writerId,requestId,campaignId,revision])=>({writerId,requestId,campaignId,revision,attempt:0})
+ const base={directorId:randomUUID(),reviewerId:randomUUID(),dealId:randomUUID(),clientId:randomUUID(),
+   leadId:randomUUID(),intakeId:randomUUID(),contactId:randomUUID(),authority:'sample',binding:'pin',campaignRevision:1}
+ const envelope=([writerId,requestId,campaignId,revision])=>({...base,writerId,requestId,campaignId,revision,
+   attempt:0,rootId:requestId})
+ const initial=key=>({...envelope(key),copy:null,units:null,link:null,version:1})
+ const command=(tx,id,status,attempt,previous,actor,action,payload)=>tx.query(
+   'select id::text,data from bao_jobs.write_creative($1,$2,$3,$4,$5,$6,$7)',
+   [id,status,attempt,previous===null?null:JSON.stringify(previous),actor,action,JSON.stringify(payload)])
  const add=async(tx,key)=>(await tx.query('select bao_jobs.enqueue_draft($1,$2,$3,$4)::text id',key)).rows[0].id
  const write=(tx,id,doc)=>tx.query('update bao_jobs.work set creative_archive=$2::jsonb where id=$1',[id,JSON.stringify(doc)])
  const open=(key,doc=envelope(key))=>db.transaction(async tx=>{
   const id=await add(tx,key)
-  const {rows}=await tx.query(`update bao_jobs.work set creative_archive=$2::jsonb
-    where id=$1 and creative_archive is null returning id`,[id,JSON.stringify(doc)])
+  const {rows}=await command(tx,id,'queued',0,null,writer,'register',doc)
   return {id,created:rows.length}
  })
  const claim=async key=>(await db.query('select id::text from bao_jobs.claim_draft($1,$2,$3,$4)',key)).rows
@@ -218,20 +226,61 @@ test('集客は新しい本人受付に限定。旧取得停止の確認、専�
  assert.deepEqual((await read(seller)).sales,{})
  const waiting=(await open(held)).id
  await db.query("update bao_jobs.work set status='review' where id=$1",[waiting])
- assert.deepEqual((await read(waiting)).doc,envelope(held))
+ assert.deepEqual((await read(waiting)).doc,initial(held))
  assert.deepEqual(await claim(held),[])
  await assert.rejects(write(db,waiting,{...envelope(held),changed:true}),/unavailable/)
 
  const general=(await db.query("select bao_jobs.enqueue($1,'catalog',$2,$3,$4)::text id",ticket())).rows[0].id
  const grant={legacyStopped:true,legacyInUse:0,revision:1,invalidated:new AbortController().signal}
- for(const state of [null,{...grant,legacyInUse:null},{...grant,legacyStopped:false},{...grant,legacyInUse:1}]){
+ const owner=isolatedSupervisor(db)
+ t.after(()=>owner.stop())
+ const take=()=>dispatchNext(db,owner.readCutover)
+ for(const state of [null,grant,{...grant,legacyInUse:null},{...grant,legacyStopped:false},{...grant,legacyInUse:1}]){
   assert.equal((await dispatchNext(db,async()=>state)).state,'hold')
  }
- let version=0
- assert.deepEqual(await dispatchNext(db,async()=>({...grant,revision:++version})),{state:'hold',reason:'cutover-changed'})
+ assert.equal((await take()).state,'hold') // No observed stop yet.
+ assert.equal(await owner.start(),true)
+ assert.equal((await take()).state,'hold')
+ const started=Promise.withResolvers(),drained=Promise.withResolvers()
+ const active=owner.use(async()=>{started.resolve(undefined);await drained.promise})
+ await Promise.race([started.promise,active])
+ try{
+  assert.equal(await owner.stop(),true)
+  const snapshot=owner.readCutover()
+  assert.deepEqual([snapshot.legacyStopped,snapshot.legacyInUse],[true,1])
+  assert.equal((await take()).state,'hold')
+ }finally{drained.resolve(undefined);await active}
+ const former=owner.readCutover,prior=former()
+ assert.deepEqual([prior.legacyStopped,prior.legacyInUse,prior.invalidated.aborted],[true,0,false])
+ assert.equal((await dispatchNext(db,()=>prior)).state,'hold')
+ assert.equal(await owner.start(),true)
+ assert.equal(prior.invalidated.aborted,true)
+ assert.equal(owner.readCutover().revision,prior.revision+1)
+ assert.equal((await take()).state,'hold')
+ assert.equal(await owner.stop(),true)
+ assert.equal((await dispatchNext(db,former)).state,'hold')
+ // Request a restart after the actual UPDATE but before the second check.
+ // Record outcomes outside dispatchNext, which intentionally catches failures.
+ let launched=null
+ const run=db.transaction.bind(db),current=owner.readCutover()
+ const interrupt=t.mock.method(db,'transaction',/** @param {DispatchStep} fn */ fn=>run(tx=>fn({
+  query:async sql=>{
+   const result=await tx.query(sql)
+   launched=await owner.start()
+   return result
+  },
+ })))
+ assert.deepEqual(await take(),{state:'hold',reason:'cutover-changed'})
+ interrupt.mock.restore()
+ assert.equal(launched,false)
+ assert.equal(current.invalidated.aborted,true)
+ assert.equal((await take()).state,'hold')
  assert.equal((await read(general)).attempts,0)
- const running=await dispatchNext(db,async()=>grant)
+ assert.equal(await owner.start(),true)
+ assert.equal(await owner.stop(),true)
+ const running=await take()
  assert.equal(running.state,'running')
+ assert.ok('job' in running&&running.job)
  assert.equal(running.job.id,general)
  assert.equal((await read(id)).attempts,0)
  await login(randomUUID())
@@ -239,16 +288,24 @@ test('集客は新しい本人受付に限定。旧取得停止の確認、専�
  await login(writer)
  assert.deepEqual(await claim(first),[{id}])
  assert.deepEqual(await claim(first),[])
- const stamp={...envelope(first),attempt:1}
+ const stamp={...initial(first),attempt:1}
  assert.deepEqual((await read(id)).doc,stamp)
  await assert.rejects(write(db,id,envelope(first)),/creative_identity/)
+ const production={units:1,copy:{draft:{writerId:writer,assignment:'marketing',requestId:first[1],revision:2},
+   attempt:1,assessment:null,times:{recorded:null,read:1}}}
+ // Even a shape-compatible full document from the old private owner
+ // cannot bypass the operator, action and original-state comparison.
+ await assert.rejects(write(db,id,{...stamp,...production}),/creative_identity requires current command/)
+ await assert.rejects(command(db,id,'running',1,stamp,base.reviewerId,'produce',production),/command rejected/)
  await db.transaction(async tx=>{
-  await write(tx,id,{...stamp,saved:{assessment:null}})
+  const ack=await command(tx,id,'running',1,stamp,writer,'produce',production)
+  assert.deepEqual(ack.rows,[{id,data:{...stamp,...production}}])
+  assert.deepEqual((await command(tx,id,'running',1,stamp,writer,'produce',production)).rows,[])
   await tx.query("select bao_jobs.finish($1,1,'done',$2)",[id,first[1]])
  })
  assert.deepEqual(await recover(first),[{id,status:'done'}])
  assert.deepEqual(await open(first),{id,created:0})
- assert.deepEqual((await read(id)).doc,{...stamp,saved:{assessment:null}})
+ assert.deepEqual((await read(id)).doc,{...stamp,...production})
  assert.equal((await read(id)).result_id,first[1])
 
  const late=(await open(expired)).id
@@ -257,7 +314,7 @@ test('集客は新しい本人受付に限定。旧取得停止の確認、専�
  const frozen=await read(late)
  await assert.rejects(write(db,late,{...frozen.doc,changed:true}),/unavailable/)
  await assert.rejects(finish(late,expired),/expired/)
- assert.deepEqual(await dispatchNext(db,async()=>grant),{state:'empty'})
+ assert.deepEqual(await take(),{state:'empty'})
  assert.deepEqual(await read(late),frozen)
  await login(randomUUID())
  await assert.rejects(recover(expired),/draft context/)
@@ -266,3 +323,63 @@ test('集客は新しい本人受付に限定。旧取得停止の確認、専�
  assert.deepEqual(await read(late),{...frozen,status:'review'})
  assert.deepEqual(await claim(expired),[])
 })
+
+for(const edge of ['commit','response','no-receipt']){
+ test('旧処理の切替 | '+edge+' 境界の結果不明は同一受付の照会だけ、別の取得なし',async t=>{
+  const db=new PGlite()
+  const owner=isolatedSupervisor(db)
+  t.after(async()=>{await owner.stop();await db.close()})
+  for(const name of ['candidate','draft'])
+   await db.exec(readFileSync(new URL('../scripts/perf/jobs/'+name+'.sql',import.meta.url),'utf8'))
+  const keys=Array.from({length:2},()=>[randomUUID(),randomUUID(),randomUUID()])
+  const ids=[]
+  for(const key of keys){
+   const {rows}=await db.query("select bao_jobs.enqueue($1,'catalog',$2,$3,1)::text id",key)
+   ids.push(rows[0].id)
+  }
+  assert.equal(await owner.start(),true)
+  assert.equal(await owner.stop(),true)
+  const take=()=>dispatchNext(db,isolatedSupervisor(db).readCutover)
+  const run=db.transaction.bind(db),signal=owner.readCutover().invalidated
+  let launched=null,busy=null,calls=0
+  const gate=t.mock.method(db,'transaction',/** @param {DispatchStep} fn */ async fn=>{
+   calls++
+   const result=await run(async tx=>{
+    const outcome=await fn({query:async sql=>{
+     const reply=await tx.query(sql)
+     if(edge==='no-receipt')throw Error('claim reply lost')
+     return reply
+    }})
+    // The final guard has returned, but COMMIT has not yet begun.
+    if(edge==='commit'){
+     busy=await take()
+     launched=await owner.start()
+    }
+    return outcome
+   })
+   if(edge==='response')throw Error('committed reply lost')
+   return result
+  })
+  const held={state:'hold',reason:'dispatch-unknown'}
+  assert.deepEqual(await take(),held)
+  if(edge==='commit'){
+   assert.equal(launched,false)
+   assert.deepEqual(busy,{state:'hold',reason:'dispatch-busy'})
+   assert.equal(signal.aborted,true)
+  }
+  assert.equal(await owner.start(),false)
+  assert.deepEqual(await take(),held)
+  assert.equal(calls,1)
+  gate.mock.restore()
+  const retained=isolatedSupervisor(db)
+  const expected=edge==='no-receipt'?{state:'hold',reason:'receipt-unverified'}:
+   {state:'observed',receipt:{id:ids[0],request_id:keys[0][1],status:'running',attempts:1}}
+  assert.deepEqual(await retained.lookup(ids[1]),{state:'hold',reason:'receipt-unverified'})
+  assert.deepEqual(await retained.lookup(),expected)
+  assert.deepEqual(await retained.lookup(),expected)
+  assert.deepEqual(await take(),held)
+  const {rows}=await db.query('select id::text as ticket,status,attempts from bao_jobs.work order by id')
+  assert.deepEqual(rows,[edge==='no-receipt'?{ticket:ids[0],status:'queued',attempts:0}:
+   {ticket:ids[0],status:'running',attempts:1},{ticket:ids[1],status:'queued',attempts:0}])
+ })
+}
