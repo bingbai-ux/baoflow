@@ -13,7 +13,7 @@ import { readProductionCheck } from './packing-check'
 import { inspectQuoteCup, matchesCatalogMaterial, productTimestamp, type CupDetail, type CupMaterial, type CupRevision } from './catalog'
 import { draftFactoryCup, draftFactoryFilm, draftFilmCandidate, type CupCatalogCell, type CupCatalogRow, type FilmCatalogRow } from './catalog-evidence'
 import { selectedCupLine, selectedCupReply, type CupLineKey, type CupLineSelection } from './catalog-selection'
-import { selectedFilmLine, type FilmLineKey, type FilmSelection } from './film-order'
+import { selectedFilmLine, type FilmLineKey, type FilmSelection } from './film-selection'
 
 type Located = CupCatalogRow<'approved'>
 type Reading = NonNullable<Parameters<typeof draftFactoryCup>[2]>

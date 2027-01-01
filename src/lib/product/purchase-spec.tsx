@@ -39,7 +39,10 @@ export async function PurchaseSpec({quality,...props}: CheckProps & {
   </>
 }
 
-type CheckProps={db:SupabaseClient;selection:ProductionSelection;template:PackageSpec['template']|undefined}
+type CheckProps={
+  db:SupabaseClient;selection:ProductionSelection;template:PackageSpec['template']|undefined
+  filmCatalog?:Parameters<typeof readFilmOrderCheck>[2]
+}
 async function DeliveryRecord({db,selection}:CheckProps){
   const result=await readCaseShipment(db,{id:selection.id})
   if(result.state==='held')return <p className="hub-note">配送と検収の記録を照合できません。案件の配送状況を確認してください。</p>
@@ -65,11 +68,11 @@ async function DeliveryRecord({db,selection}:CheckProps){
   </details>
 }
 
-async function Specification({db,selection,template}:CheckProps){
+async function Specification({db,selection,template,filmCatalog}:CheckProps){
   if(template!=='film'&&template!=='cup')return null
   const held=<p className="hub-note">発注の規格と担当を確認してください。</p>
   if(template==='film'){
-    const result=await readFilmOrderCheck(db,selection)
+    const result=await readFilmOrderCheck(db,selection,filmCatalog)
     if(result.state==='held')return held
     if(result.state==='clarify')return <p className="hub-note">営業担当　{result.fields.join('・')}を工場に確認してください。</p>
     const {machine,print,roll}=result
