@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { PGlite } from '@electric-sql/pglite'
 import { createClient } from '@supabase/supabase-js'
 import { repeatSelection } from '../src/lib/commerce/cart-store'
 import { confirmCheckout, reviewCart, selectLine } from '../src/lib/commerce/checkout'
 import { bindCustomerReorder, readCustomerReorderReceipt, type CustomerReorderTransact } from '../src/lib/commerce/customer-reorder'
 import { readDeliveredSource } from '../src/lib/commerce/delivered-source'
 import { reviewFingerprint, type CheckedDraft } from '../src/lib/commerce/draft'
-import type { HistoryTransaction } from '../src/lib/commerce/history'
+import type { HistoryTransaction, IssuedReceipt } from '../src/lib/commerce/history'
 import type { ReorderPort } from '../src/lib/commerce/reorder'
 import { sampleShop } from './fixtures/commerce'
+import { caseId, caseTransaction, prepareCase } from './fixtures/commerce-db'
 import { buyer, carton, factoryPacking, order100, paperCup, priceBook } from './fixtures/standard-cup'
 
 const id=(n:number)=>'10000000-0000-4000-8000-'+String(n).padStart(12,'0')
@@ -277,6 +279,90 @@ async function prepare(port:ReorderPort){
   return {snapshot,intent:checkout.intent,confirmation:{payment:summary.payment,fingerprint},issued:{requestId,proof},
     pending:{requestId,selection,fingerprint,proof}}
 }
+
+function issuingCase(db:PGlite){
+  const {state,shop,records,basis,signed,x}=customer()
+  const fault={rollback:false,wrongProof:false,missing:false,disabled:false,conflict:false}
+  const transact:CustomerReorderTransact=async(owner,sourceId,run)=>{
+    assert.deepEqual([owner,sourceId],[buyer,deal])
+    let wrote=false
+    const assigned=caseTransaction(db,{scope:owner,catalog:()=>[shop],factoryNow:()=>state.now,
+      issueWithDraft:fault.disabled?undefined:true,failBeforeCommit:fault.rollback})
+    const result=await assigned(tx=>run({
+      ...tx,source:'synthetic',records,basis:async()=>basis,agreedLine:async()=>signed,offer:async()=>shop.offer,
+      readIssued:fault.missing?undefined:fault.conflict?async()=>({count:1,rows:[]}):tx.readIssued,
+      save:async(draft,issued)=>{
+        state.saves++
+        await tx.save(draft,issued && fault.wrongProof?{...issued,proof:'0'.repeat(64)}:issued)
+        wrote=true
+        state.afterSave()
+      },
+    }))
+    if(wrote && state.loseReply)throw Error('synthetic reply loss')
+    return result
+  }
+  return {state,fault,original:[x,records,basis,signed,shop],
+    open:()=>bindCustomerReorder(()=>state.connected.db,deal,transact),
+    receipt:()=>readCustomerReorderReceipt(()=>state.connected.db,deal,transact)}
+}
+
+test('担当側で下書きと受付を同時保存。失敗は両方取消、応答消失後に再接続して元案件だけで照会',async t=>{
+  let db=new PGlite()
+  t.after(async()=>{await db.close()})
+  await prepareCase(db)
+  const read=async()=> (await db.query<{draft:CheckedDraft;issued:IssuedReceipt}>(
+    'select draft,issued from exercise_review order by request_id')).rows
+  for(const fault of ['rollback','wrongProof','missing','conflict','disabled','expired'] as const)
+    await t.test(fault,async()=>{
+      const c=issuingCase(db),port=c.open(),before=structuredClone(c.original)
+      const {intent,confirmation}=await prepare(port)
+      if(fault==='expired')c.state.afterSave=()=>{c.state.now=Date.parse('2027-02-01T00:00:00Z')}
+      else c.fault[fault]=true
+      if(fault==='rollback')await assert.rejects(port.accept(intent,confirmation),/再送せず/)
+      else assert.equal((await port.accept(intent,confirmation)).state,fault==='expired'?'quote':'blocked')
+      assert.equal(c.state.saves,['missing','conflict','disabled'].includes(fault)?0:1)
+      assert.deepEqual(await read(),[])
+      assert.deepEqual(c.original,before)
+    })
+  const c=issuingCase(db),port=c.open(),before=structuredClone(c.original)
+  const {intent,confirmation,pending,issued}=await prepare(port)
+  pending.proof='0'.repeat(64)
+  c.state.loseReply=true
+  await assert.rejects(port.accept(intent,confirmation),/再送せず/)
+  const saved=await read()
+  assert.equal(saved.length,1)
+  assert.deepEqual(saved[0].issued,{...issued,actorId:actor,clientId:company,sourceId:deal,dealId:caseId,status:'accepted'})
+  assert.equal(saved[0].draft.requestId,issued.requestId)
+  assert.deepEqual(c.original,before)
+  const image=await db.dumpDataDir('none')
+  await db.close()
+  db=new PGlite({loadDataDir:image})
+  const fresh=issuingCase(db)
+  const receipt={state:'review',requestId:issued.requestId,dealId:caseId,fingerprint:pending.fingerprint}
+  assert.deepEqual(await fresh.receipt(),receipt)
+  assert.equal(await fresh.open().recover(pending),null)
+  assert.deepEqual(await fresh.open().recover({...pending,proof:issued.proof}),receipt)
+  assert.deepEqual(await read(),saved)
+  await t.test('取消・複数明細・重複は再発行せず保留',async()=>{
+    const held=async()=>{
+      assert.deepEqual(await fresh.receipt(),{state:'held'})
+      assert.equal(await fresh.open().recover({...pending,proof:issued.proof}),null)
+    }
+    const [{draft,issued:link}]=saved
+    await db.query('update exercise_review set issued=$1',[{...link,status:'cancelled'}])
+    await held()
+    await db.query('update exercise_review set issued=$1,draft=$2',[link,{...draft,lines:[...draft.lines,...draft.lines]}])
+    await held()
+    await db.query('update exercise_review set draft=$1',[draft])
+    const requestId=id(98)
+    await db.query('insert into exercise_review values ($1,$2,$3,$4,$5)',
+      [requestId,caseId,'synthetic-duplicate',{...draft,requestId},{...link,requestId}])
+    await held()
+    assert.equal((await read()).length,2)
+  })
+  assert.deepEqual([c.state.saves,fresh.state.saves],[1,0])
+  assert.deepEqual(fresh.original,before)
+})
 
 test('本人の再注文で指定の入数・工場回答・発注・現行の梱包を照合する',async t=>{
   type Sample=ReturnType<typeof customer>

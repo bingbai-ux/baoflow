@@ -35,7 +35,7 @@ type Issue = Readonly<{historyReview:string}>
 // The assigned reader must include cancellations and provide the exact count.
 // Only use the original proof at issuance, never reconstruct it from today's
 // version and the draft. The draft alone does not identify its source order.
-type IssuedReceipt=Readonly<{
+export type IssuedReceipt=Readonly<{
   actorId:string;clientId:string;sourceId:string;dealId:string
   status:'accepted'|'cancelled';requestId:string;proof:string
 }>
@@ -44,12 +44,14 @@ export interface HistoryTransaction extends Omit<DraftTransaction,'byRequest'|'s
   // the receipt. Older isolated readers keep their existing proof format.
   readonly deliveryEdition?:string
   readonly isolatedDraftRecovery?:true
+  // Opt in only when save and readIssued use the same locked transaction.
+  readonly issueWithDraft?:true
   confirmDelivery?():Promise<void>
   readIssued?(scope:ClientScope,sourceId:string,dealId:string):Promise<{
     count:number;rows:readonly IssuedReceipt[]
   }|null>
   byRequest(requestId:string): Promise<(ReceiptRef & Partial<Issue>) | null>
-  save(draft:CheckedDraft & Issue): Promise<void>
+  save(draft:CheckedDraft & Issue,issued?:IssuedReceipt): Promise<void>
   workspace(): Promise<Workspace | null>
   basis(scope: ClientScope, dealId: string): Promise<HistoryBasis | null>
   agreedLine(scope: ClientScope, ref: OrderRef & OfferRef): Promise<AgreedLine | null>
@@ -142,7 +144,7 @@ async function resolveHistory(tx:HistoryTransaction, sourceId:string, owner?:Cli
     summary.comparison.subtotal!==order.invoice.subtotal_jpy || summary.goodsTax!==order.invoice.tax_jpy ||
     summary.comparison.rate!==order.invoice.tax_rate || summary.total!==order.invoice.total_jpy) return changed
   if(inspect && !inspect(shop,line,origin,false,await agreementTag(scope,ref,edition))) return changed
-  return {state:'ready' as const,ctx:{...ctx,choices:fresh},summary,original:ref,
+  return {state:'ready' as const,ctx:{...ctx,choices:fresh},summary,original:ref,issueWithDraft:tx.issueWithDraft,
     binding:stableStamp([origin,summary.stamp])}
 }
 
@@ -189,6 +191,23 @@ async function issuedProof(tx:HistoryTransaction,owner:ClientScope,sourceId:stri
   return {requestId:row.requestId,proof:row.proof}
 }
 
+// Construct both halves from the checked server draft and signed source.
+// No browser recovery record is an input. An adapter which ignores the second
+// argument, loses either write or returns multiple issues must roll back.
+async function saveIssued(tx:HistoryTransaction,owner:ClientScope,sourceId:string,dealId:string,
+  binding:string,draft:CheckedDraft & Issue){
+  const {requestId,historyReview,fingerprint}=draft
+  if(!tx.deliveryEdition || !tx.readIssued || !storedReview(draft,owner,dealId,requestId))
+    throw new HistoryChanged(denied)
+  const before=await tx.readIssued({...owner},sourceId,dealId)
+  if(before?.count!==0 || !Array.isArray(before.rows) || before.rows.length)throw new HistoryChanged(denied)
+  const proof=await comparison(historyReview,binding,requestId,fingerprint)
+  await tx.save(structuredClone(draft),{actorId:owner.actorId,clientId:owner.clientId,sourceId,
+    dealId,status:'accepted',requestId,proof})
+  if(!same(draft,await tx.byRequest(requestId)) ||
+    !same({requestId,proof},await issuedProof(tx,owner,sourceId,dealId)))throw new HistoryChanged(denied)
+}
+
 // Read only, from the newly authenticated transaction. A missing original,
 // legacy receipt projection, withdrawn right or expired offer cannot recover.
 export async function recoverHistory(transact:HistoryTransact,owner:ClientScope,sourceId:string,
@@ -217,7 +236,7 @@ function receiptFromSource(transact:HistoryTransact,owner:ClientScope,sourceId:s
 // verify a device proof against its own draft alone. A missing reader on a
 // customer session must never downgrade the session to this compatibility path.
 function isolatedDraftOnly(tx:HistoryTransaction){
-  return tx.isolatedDraftRecovery===true && tx.deliveryEdition===undefined &&
+  return tx.isolatedDraftRecovery===true && tx.issueWithDraft===undefined && tx.deliveryEdition===undefined &&
     tx.confirmDelivery===undefined && tx.readIssued===undefined
 }
 
@@ -270,14 +289,15 @@ async function matchingDraft(tx:HistoryTransaction,owner:ClientScope,sourceId:st
 export async function reviewHistory(transact:HistoryTransact, sourceId:string, portal?:Portal) {
   const viewed=await transact(tx=>resolveHistory(tx,sourceId,portal?.owner,portal?.inspect))
   if(viewed.state!=='ready') return viewed
-  const {binding}=viewed
+  const {binding,issueWithDraft}=viewed
+  if(issueWithDraft!==undefined && (issueWithDraft!==true || !portal))return denied
   const owner={...viewed.ctx.scope}
   const target=viewed.ctx.deal.id
   const {clientId,dealId,agreementId,offerId}=viewed.original
   const reread=async(tx:HistoryTransaction)=>{
     const latest=await resolveHistory(tx,sourceId,portal?.owner)
     if(latest.state!=='ready') return {state:latest.state,reason:latest.reason} as const
-    if(!sameBuyer(owner,latest.ctx.scope) || latest.ctx.deal.id!==target) return denied
+    if(!sameBuyer(owner,latest.ctx.scope) || latest.ctx.deal.id!==target || latest.issueWithDraft!==issueWithDraft) return denied
     if(latest.binding!==binding) return changed
     return latest
   }
@@ -314,7 +334,12 @@ export async function reviewHistory(transact:HistoryTransact, sourceId:string, p
         return {requestId,dealId,clientId,actorId,target,selectionKey:row.selectionKey,fingerprint}
       },
       bySelection:(id,key)=>tx.bySelection(id,key),
-      save:async draft=>{await tx.save({...draft,historyReview});stagedId=draft.requestId},
+      save:async draft=>{
+        const row={...draft,historyReview}
+        if(issueWithDraft)await saveIssued(tx,owner,sourceId,target,binding,row)
+        else await tx.save(row)
+        stagedId=draft.requestId
+      },
     })
     // Callback completion only enables a lookup. After a rollback a later
     // draft with the same request number must carry a different issuer.

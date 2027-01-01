@@ -1,7 +1,8 @@
 import type { PGlite } from '@electric-sql/pglite'
 import type { Shop } from '../../src/lib/commerce/checkout'
 import type { ClientScope } from '../../src/lib/contracts/work'
-import { draftReceiver, reviewFingerprint, type DraftContext, type DraftTransaction, type ReceiptRef } from '../../src/lib/commerce/draft'
+import { draftReceiver, reviewFingerprint, type CheckedDraft, type DraftContext, type DraftTransaction, type ReceiptRef } from '../../src/lib/commerce/draft'
+import type { HistoryTransaction, IssuedReceipt } from '../../src/lib/commerce/history'
 import { buyer } from './standard-cup'
 import { sampleChoices } from './commerce'
 
@@ -15,7 +16,7 @@ export async function prepareCase(db: PGlite, viewer: ClientScope = buyer) {
     create table exercise_access (actor_id uuid primary key, client_id uuid not null, deal_id uuid not null references deals);
     create table exercise_review (
       request_id uuid primary key, deal_id uuid not null references deals, selection_digest text not null,
-      draft jsonb not null, unique (deal_id, selection_digest)
+      draft jsonb not null, issued jsonb, unique (deal_id, selection_digest)
     );`)
   await db.query("insert into deals values ($1,$2,'quoting',null)", [caseId, viewer.clientId])
   await db.query('insert into exercise_access values ($1,$2,$3)', [viewer.actorId, viewer.clientId, caseId])
@@ -23,8 +24,12 @@ export async function prepareCase(db: PGlite, viewer: ClientScope = buyer) {
 
 type CaseOptions = {
   scope?: ClientScope; catalog?: () => readonly Shop[]; failBeforeCommit?: boolean
+  issueWithDraft?:true
   readFactoryOffer?: DraftContext['readFactoryOffer']; factoryNow?: () => number
   factoryVersions?: DraftTransaction['factoryVersions']
+}
+type CaseTransaction=Omit<DraftTransaction,'save'> & Pick<HistoryTransaction,'readIssued'|'issueWithDraft'> & {
+  save(draft:CheckedDraft,issued?:IssuedReceipt):Promise<void>
 }
 
 export function caseReceiver(db: PGlite, options?: CaseOptions) {
@@ -32,8 +37,8 @@ export function caseReceiver(db: PGlite, options?: CaseOptions) {
 }
 
 export function caseTransaction(db: PGlite, {
-  scope = buyer, catalog = () => sampleChoices, failBeforeCommit = false, readFactoryOffer, factoryNow, factoryVersions,
-}: CaseOptions = {}): Parameters<typeof draftReceiver>[0] {
+  scope = buyer, catalog = () => sampleChoices, failBeforeCommit = false, readFactoryOffer, factoryNow, factoryVersions, issueWithDraft,
+}: CaseOptions = {}): <T>(operation:(tx:CaseTransaction)=>Promise<T>)=>Promise<T> {
   // In the standalone synthetic scenarios the test advances time through
   // catalogAt(). Re-read that fixture clock, never the browser's saved time.
   // A factory or dedicated capacity scenario must supply its own clock.
@@ -46,7 +51,22 @@ export function caseTransaction(db: PGlite, {
   return operation => db.transaction(async tx => {
     const find = async (where: string, values: string[]) =>
       (await tx.query<{draft: ReceiptRef}>('select draft from exercise_review where ' + where, values)).rows[0]?.draft ?? null
+    // One synthetic assigned case. Include cancellations and fail closed on
+    // an older or unrelated row. This uses the same transaction as current().
+    const readIssued:NonNullable<HistoryTransaction['readIssued']>=async(owner,sourceId,dealId)=>{
+      if(owner.actorId!==scope.actorId || owner.clientId!==scope.clientId || dealId!==caseId)return null
+      const {rows}=await tx.query<{request_id:string;issued:IssuedReceipt|null}>(
+        'select request_id, issued from exercise_review where deal_id=$1 for update',[dealId])
+      const found:IssuedReceipt[]=[]
+      for(const {request_id,issued} of rows){
+        if(!issued || issued.requestId!==request_id || issued.dealId!==dealId || issued.sourceId!==sourceId ||
+          issued.actorId!==scope.actorId || issued.clientId!==scope.clientId)return null
+        found.push(issued)
+      }
+      return {count:found.length,rows:found}
+    }
     return operation({
+      ...(issueWithDraft?{issueWithDraft,readIssued}:{}),
       factoryNow:factoryNow ?? (readFactoryOffer || factoryVersions ? undefined : standaloneClock),factoryVersions,
       current: async () => {
         const row = (await tx.query<DraftContext['deal'] & { actor_id:string }>(`
@@ -59,9 +79,11 @@ export function caseTransaction(db: PGlite, {
       byRequest: id => find('request_id=$1', [id]),
       bySelection: async (dealId, key) => find('deal_id=$1 and selection_digest=$2',
         [dealId, await reviewFingerprint({stamp:key})]),
-      save: async draft => {
-        await tx.query('insert into exercise_review values ($1, $2, $3, $4)',
-          [draft.requestId, draft.dealId, await reviewFingerprint({stamp:draft.selectionKey}), draft])
+      save: async (draft,issued) => {
+        if(!!issued!==!!issueWithDraft)throw Error('synthetic issuer mismatch')
+        const values=[draft.requestId,draft.dealId,await reviewFingerprint({stamp:draft.selectionKey}),draft]
+        if(issued)await tx.query('insert into exercise_review values ($1, $2, $3, $4, $5)',[...values,issued])
+        else await tx.query('insert into exercise_review (request_id,deal_id,selection_digest,draft) values ($1, $2, $3, $4)',values)
         if (failBeforeCommit) throw Error('synthetic interruption')
       },
     })
