@@ -16,8 +16,7 @@ import {readCampaignPosting} from '../src/lib/growth/case-outcome.ts'
 import {bindIssuedSalesHistory,connectOutcomeRecords} from '../src/lib/growth/outcome-records.ts'
 import {projectOutcome} from '../src/lib/growth/outcome.ts'
 import {assignedCrmTarget} from '../src/lib/growth/crm-account.ts'
-import {readCrmFields} from '../src/lib/growth/crm.ts'
-import {createSalesPartnerHistory,readSalesOrder} from '../src/lib/growth/partner-orders.ts'
+import {createSalesPartnerHistory,bindSalesPostingHistory} from '../src/lib/growth/partner-orders.ts'
 
 // The campaign publication is independent of the sales login. Use the
 // repeat case's actual CRM rows with an explicitly synthetic administrator,
@@ -229,25 +228,14 @@ test('紹介で初回を支援、本人が再注文、一部返品と別商品�
     await documents(db,f)
     const assigned=deal=>assignedCrmTarget(db,sales.actorId,deal)
     let returned=0,amendment=false,correction=0,cancelled=false
-    async function sale(ref,document,isFirst){
-      const target=await assigned(ref.dealId)
-      const {lead}=target
-      const {observation}=await readCrmFields(db,sales,target)
-      assert.notEqual(observation.result,'missing')
-      const edition={invoiceRevision:document.agreement.snapshot.revision,saleRevision:isFirst?1:(returned?2:1)+correction}
-      const {order}=await readSalesOrder(db,sales.actorId,{target,edition},ref)
-      const returnedNetJpy=isFirst?0:returned
-      return {target,edition,purchase:null,recipient:null,outcome:{
-        ref,lead,order,wonOn:observation.result.wonOn,first:isFirst,state:'recognized',
-        link:{deal_id:ref.dealId,client_id:clientId,lead_id:lead.leadId,lead_version:lead.version,
-          agreement_id:ref.agreementId,seq:ref.seq,agreed:true,archived:false,mismatched:false,
-          missing_evidence:false,term_revision:null,referral_check:null},
-        bookedJpy:order.invoice.subtotal_jpy-returnedNetJpy,returnedNetJpy,costJpy:null,freightNetJpy:0,allocations:[],
-      }}
-    }
-    const initial=await sale(f.first,f.origin,true)
-    const followUp={target:await assigned(enquiry),purchase:null,outcome:null,recipient:null,
-      enquiryProduct:{sku:'DEMO-CUP-400',specRevision:id(107)}}
+    const {won,instant}=await crm.one(`select (agreed_at at time zone 'Asia/Tokyo')::date::text as won,
+      floor(extract(epoch from agreed_at)*1000)::bigint::text as instant
+      from order_agreements where deal_id=$1 and status='agreed'`,[repeat])
+    const period={from:won,through:won}
+    const initial={ref:f.first,target:await assigned(first),first:true,ownerId:sales.actorId,period,wonOn:won,
+      edition:{invoiceRevision:f.origin.agreement.snapshot.revision,saleRevision:1},state:'recognized',
+      bookedJpy:2533,returnedNetJpy:0,freightNetJpy:0,invalidated:new AbortController().signal}
+    const followUp={target:await assigned(enquiry),enquiryProduct:{sku:'DEMO-CUP-400',specRevision:id(107)}}
     const profile={from(table){
       assert.equal(table,'profiles')
       return {select(field){
@@ -289,13 +277,15 @@ test('紹介で初回を支援、本人が再注文、一部返品と別商品�
     const reader={
       confirmedReorder,
       ownerDb:async actor=>actor===sales.actorId?db:null,
-      async history(actor,target){
+      history:bindSalesPostingHistory(db,sales.actorId,async(actor,target)=>{
         assert.deepEqual(actor,sales)
-        assert.equal(target.dealId,repeat)
-        const renewed=await sale(f.second,f.next,false)
-        if(cancelled)Object.assign(renewed.outcome,{state:'cancelled',bookedJpy:null})
-        return {acquisition:f.first,cases:[initial,renewed,followUp],invalidated:edition.signal}
-      },
+        assert.deepEqual(target,project)
+        const renewed={ref:f.second,target:project,first:false,ownerId:sales.actorId,period,wonOn:won,
+          edition:{invoiceRevision:f.next.agreement.snapshot.revision,saleRevision:(returned?2:1)+correction},
+          state:cancelled?'cancelled':'recognized',bookedJpy:cancelled?null:2533-returned,returnedNetJpy:returned,
+          freightNetJpy:0,invalidated:edition.signal}
+        return {acquisition:f.first,postings:[initial,renewed],enquiries:[followUp],invalidated:edition.signal}
+      }),
     }
     // Follow the case entry, including its separate referral reviewers.
     // The buyer's signature alone cannot authorise referral compensation.
@@ -325,8 +315,6 @@ test('紹介で初回を支援、本人が再注文、一部返品と別商品�
     assert.equal(after.orders[1].partialReturn,true)
     assert.equal(after.orders[2].product,'different')
     assert.deepEqual(await desk(repeat),after)
-    const {instant}=await crm.one(`select floor(extract(epoch from agreed_at)*1000)::bigint::text as instant
-      from order_agreements where deal_id=$1 and status='agreed'`,[repeat])
     const pastEdition=await reviewReturn(f,reader,login,project,Number(instant))
     assert.ok(audits.filter(role=>role==='admin').length>=2,'manager reloads the independent buyer evidence')
     // An accounting correction can keep the amount and change only its
