@@ -1,5 +1,6 @@
 import { staffForLeads } from '../leads/repository'
 import type { CaseVersion } from './case-inbox'
+import type { CommunicationEdition, createCommunicationInbox } from './communication'
 import { readSalesIntake } from './intake'
 import { canonicalId } from './lead'
 import type { FollowAuthority } from './sales-follow'
@@ -8,10 +9,15 @@ import { createSalesWorkflow, type SalesRuntime } from './workflow'
 // This is a server composition, not a server action. Only the command is
 // supplied by the page. Resolve a fresh, owner-bound connection per request.
 export type SalesCaseFactory=(staff:NonNullable<Awaited<ReturnType<typeof staffForLeads>>>,dealId:string)=>
-  Promise<{runtime:SalesRuntime;follow:FollowAuthority|null}|null>
+  Promise<{
+    runtime:SalesRuntime;follow:FollowAuthority|null
+    communication?:(login:typeof staffForLeads,expected:CommunicationEdition)=>
+      ReturnType<ReturnType<typeof createCommunicationInbox>['review']>
+  }|null>
 export type SalesCaseCommand=
   | {dealId:string;action:'open'}
   | {dealId:string;action:'lookup'}
+  | {dealId:string;action:'communication'}
   | {dealId:string;action:'handoff';version:CaseVersion}
   | {dealId:string;action:'record';version:string;nextAction:string;dueOn:string}
 
@@ -23,7 +29,7 @@ function valid(input:SalesCaseCommand){
   if(!input||!canonicalId(input.dealId))return false
   const keys=Object.keys(input).sort().join(',')
   switch(input.action){
-    case 'open':case 'lookup':return keys==='action,dealId'
+    case 'open':case 'lookup':case 'communication':return keys==='action,dealId'
     case 'handoff':return keys==='action,dealId,version'
     case 'record':return keys==='action,dealId,dueOn,nextAction,version' &&
       typeof input.version==='string' && /^[a-f0-9]{64}$/.test(input.version) &&
@@ -53,6 +59,15 @@ export function createSalesCase(factory:SalesCaseFactory|null=null,identify:type
       if(intake.status!=='checked'||intake.permission!=='allowed')return held
       const services=await factory(session,dealId)
       if(!services?.runtime||!await login())return held
+      // The owner's reader reopens workflow.inbox.salesResult and checks
+      // the current attribution through its last login. No follow-up permit
+      // or write is needed, and an acceptance never proves delivery.
+      if(action==='communication'){
+        if(!services.communication)return held
+        return await services.communication(login,{
+          leadVersion:intake.leadVersion,evidenceVersion:intake.evidenceVersion,
+        })
+      }
       const {runtime,follow}=services
       const connected=follow&&typeof follow.inspect==='function'&&typeof follow.begin==='function'
       const workflow=createSalesWorkflow(runtime,login,connected?follow:undefined)

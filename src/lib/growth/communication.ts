@@ -132,15 +132,27 @@ async function history(db:Session['db'],file:Evidence){
     reply:reply?'matched':null,manual:manual?'recorded':null}} as const
 }
 
+// Only server-read CRM editions may constrain this lookup. Never accept
+// an actor, draft, recipient, receipt or consent flag from a case command.
+export type CommunicationEdition=Readonly<{leadVersion:number;evidenceVersion:number}>
+
+export type CommunicationGuard=Readonly<{current:()=>boolean;reread:()=>Promise<boolean>}>
+type Handoff=Awaited<ReturnType<typeof scope>>['review']
+type Observation={handoff:Handoff;retain?:(guard:CommunicationGuard)=>void}
+
 export function createCommunicationInbox(reader:CommunicationReader|null=null,identify=staffForLeads){
   const hold={...restrictions,state:'hold',history:null,next:'担当・利用許可・連絡記録を再確認'} as const
-  return {async review(dealId:string){
+  async function review(dealId:string,expected?:CommunicationEdition,observe?:Observation){
     if(typeof window!=='undefined'||!reader||!canonicalId(dealId))return hold
     try{
+      const source=reader,original=reader.original
       const first=await identify()
       check(first&&canonicalId(first.actor))
       const actor=first.actor
       const start=structuredClone(await scope(reader,actor,dealId))
+      if(expected)check(start.key.target.lead.version===expected.leadVersion&&
+        start.key.target.evidenceVersion===expected.evidenceVersion)
+      if(observe)check(same(observe.handoff,start.review))
       const file=await reader.original(structuredClone(start.key))
       check(file&&same(file.key,start.key))
       const {invalidated}=file
@@ -156,18 +168,37 @@ export function createCommunicationInbox(reader:CommunicationReader|null=null,id
       // A deliberate pause for human review may retain the history. A
       // changed assignment or a failed session read must hide it instead.
       check(operations.status!=='hold'||operations.reason==='stopped')
-      const latest=await reader.original(structuredClone(start.key))
-      check(latest&&stableRecord(latest)===version)
-      const nextSignal=latest.invalidated
-      requireActive(nextSignal)
-      const final=await history((await login()).db,latest)
-      check(same(initial,final)&&same(start,await scope(reader,actor,dealId)))
-      await login()
-      requireActive(invalidated,nextSignal)
-      const current=final.record
-      check(file.invalidated===invalidated&&latest.invalidated===nextSignal&&stableRecord(latest)===version&&
-        stableRecord(file)===version&&withinRights(start.review.rightsUntil,Date.now())&&
-        (current.link!=='created'||final.expiresAt>Date.now()))
+      const current=initial.record
+      // The outer case inbox rechecks operations after computing its sales
+      // candidate. Keep the independent records live through that last read.
+      const pins=[{row:file,signal:invalidated}]
+      let valid=true
+      const active=()=>valid&&source.original===original&&pins.every(({row,signal})=>row.invalidated===signal&&!signal.aborted&&
+        stableRecord(row)===version)&&withinRights(start.review.rightsUntil,Date.now())&&
+        (current.link!=='created'||initial.expiresAt>Date.now())
+      async function reread(){
+        try{
+          check(active())
+          // A retained read can run after a change of owner or consent.
+          // Reopen the exact assignment before accessing the private source.
+          if(pins.length>1){
+            await login()
+            check(same(start,await scope(source,actor,dealId))&&active())
+          }
+          const latest=await source.original(structuredClone(start.key))
+          check(latest&&stableRecord(latest)===version)
+          const signal=latest.invalidated
+          requireActive(signal)
+          pins.push({row:latest,signal})
+          const final=await history((await login()).db,latest)
+          check(same(initial,final)&&same(start,await scope(source,actor,dealId)))
+          await login()
+          check(active())
+          return true
+        }catch{valid=false;return false}
+      }
+      check(await reread())
+      observe?.retain?.({current:active,reread})
       const stopped=current.submission==='attempting'||current.submission==='unknown'||current.submission==='rejected'||
         current.arrival==='undelivered'||current.submission==='accepted'&&!current.arrival||
         current.link==='expired'||current.link==='cancelled'
@@ -175,5 +206,18 @@ export function createCommunicationInbox(reader:CommunicationReader|null=null,id
       return {...restrictions,state:operations.status==='hold'?'hold':'review',history:current,
         next:operations.next?.action??(operations.status==='hold'?hold.next:'案件の連絡履歴を確認')} as const
     }catch{return hold}
-  }}
+  }
+  async function guidance(dealId:string,handoff:Handoff,retain?:Observation['retain']){
+    const {history}=await review(dealId,undefined,{handoff,retain})
+    if(!history)return null
+    const {submission,arrival,reply,manual,link}=history
+    const facts=['社内引取済み']
+    if(link)facts.push(({created:'リンク作成済み',expired:'リンク期限切れ',cancelled:'リンク取消済み'})[link])
+    if(submission)facts.push(({attempting:'受付処理中',accepted:'送信受付済み',rejected:'受付拒否',unknown:'受付結果不明'})[submission])
+    facts.push(arrival==='delivered'?'到達確認済み':arrival==='undelivered'?'未達':'送信・到達は未確認')
+    if(manual)facts.push('手動記録あり')
+    if(reply)facts.push('返信照合済み')
+    return {note:facts.join('。'),action:reply?'案件の返信を確認してください':'案件の連絡記録を確認してください'}
+  }
+  return {review,guidance}
 }

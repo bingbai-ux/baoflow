@@ -2,6 +2,7 @@ import { staffForLeads } from '../leads/repository'
 import { stableRecord, type GrowthArchive } from './archive'
 import { bindBrandLibrary, type BrandReader } from './brand-library'
 import { createCaseInbox, type CaseDrafts } from './case-inbox'
+import { createCommunicationInbox, type CommunicationGuard, type CommunicationReader } from './communication'
 import { readCrmFields, type CrmTarget } from './crm'
 import { assignedCrmTarget } from './crm-account'
 import { createCrmArchive, type CrmArchiveStore } from './crm-archive'
@@ -31,6 +32,7 @@ export type SalesRuntime=Pick<DeskServices,'planner'|'policy'> & {
   // Optional only for the existing fixed-template route. Once provided,
   // an unavailable/withdrawn library must never fall back to that route.
   brandLibrary?:BrandReader
+  communication?:CommunicationReader['original']
 }
 
 const limits={canContact:false,canOrder:false} as const
@@ -85,6 +87,13 @@ export function createSalesWorkflow(runtime:SalesRuntime|null=null,identify:type
   if(typeof window!=='undefined')throw Error('営業処理はサーバー専用です')
   const services=runtime?connect(runtime):null
   const inbox=createCaseInbox(services,identify)
+  const original=runtime?.communication
+  // Only the original handoff is read inside this inbox. It never invokes
+  // the sales guidance or submits a contact, even when operations has work.
+  const communication=createCommunicationInbox(services&&original?{
+    ownerDb:services.ownerDb,salesResult:inbox.salesResult,
+    original:key=>runtime?.communication===original?original.call(runtime,key):Promise.resolve(null),
+  }:null,identify)
   async function context(dealId:string){
     if(!runtime||!canonicalId(dealId))return null
     const staff=await identify()
@@ -198,7 +207,7 @@ export function createSalesWorkflow(runtime:SalesRuntime|null=null,identify:type
   }
   // This is the sales-side reading of the record. It cannot reserve, run or
   // confirm a draft. Never substitute the account task after a failed lookup.
-  async function caseGuidance(dealId:string){
+  async function caseGuidance(dealId:string,retain?:(guard:CommunicationGuard)=>void){
     const item=(note:string,action:string,dueOn:string|null=null)=>({...limits,note,action,dueOn})
     if(!canonicalId(dealId))return null
     if(!runtime){
@@ -229,10 +238,18 @@ export function createSalesWorkflow(runtime:SalesRuntime|null=null,identify:type
       return item(saved.reason??'独立審査で保留','相談記録と未確認の条件を照合してください',saved.dueOn)
     if(saved.receivedAt===null)
       return item('審査済み・引取前','審査した原稿と申し送りを確認してください',saved.dueOn)
-    return item('社内引取済み・未送信','相談に記録した次の対応を確認してください',saved.dueOn)
+    if(!original){
+      if(runtime.communication)return null
+      retain?.({current:()=>!runtime.communication,reread:async()=>same(saved,await inbox.salesResult(dealId))})
+      return item('社内引取済み。送信・到達は未確認','案件の連絡記録を確認してください')
+    }
+    const result=await communication.guidance(dealId,saved,retain)
+    return result?item(result.note,result.action):'contact-hold' as const
   }
   async function caseTask(dealId:string){
     const result=await caseGuidance(dealId)
+    if(result==='contact-hold')return {...limits,note:'送信・到達は未確認',
+      action:'担当と利用許可、案件の連絡記録を確認してください',dueOn:null}
     if(result==='unknown')return {...limits,note:'結果が未確認です',action:'再作成せず元の受付を確認してください',dueOn:null}
     return result??{...limits,note:'受付内容を確認できません',action:'元の相談で担当と利用の許可を確認してください',dueOn:null}
   }
@@ -253,5 +270,5 @@ export function createSalesWorkflow(runtime:SalesRuntime|null=null,identify:type
       return await task.references()
     }catch{return held}
   }
-  return {inbox,request,lookup,claimDraft,recover,processClaim,caseTask,caseGuidance,brandTask,...continuation}
+  return {inbox,communication,request,lookup,claimDraft,recover,processClaim,caseTask,caseGuidance,brandTask,...continuation}
 }

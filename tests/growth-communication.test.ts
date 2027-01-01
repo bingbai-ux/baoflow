@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createCommunicationInbox, type CommunicationReader } from '../src/lib/growth/communication'
-import { connectAssignedSales } from '../src/lib/growth/sales-owner'
+import { createCommunicationInbox, type CommunicationGuard, type CommunicationReader } from '../src/lib/growth/communication'
+import { createSalesCase } from '../src/lib/growth/sales-case'
+import { connectAssignedSales, createAssignedSalesCase } from '../src/lib/growth/sales-owner'
 import type { staffForLeads } from '../src/lib/leads/repository'
 import { id, mockPlanner, pilot, reviewer } from './fixtures/growth'
 import { lead, sales } from './fixtures/standard-cup'
@@ -22,13 +23,16 @@ const denied={...restrictions,state:'hold',next:'担当・利用許可・連絡�
 // receipt writer or access to a database in this exercise.
 function exercise(){
   const revoked=new AbortController()
-  const s={actor:actorId as string,owner:actorId as string,permission:'allowed',handed:true,
+  const s={actor:actorId as string,owner:actorId as string,permission:'allowed',role:'sales',evidenceVersion:2,handed:true,
     evidence:{key,version:1,invalidated:revoked.signal,permission:'allowed',approved:client,recorded:client,
       linkId:null,attempt:null,arrival:null,reply:null,manual:null} as Evidence,
     submission:null as null|'accepted'|'unknown'|'rejected'|'attempting',authorRole:'staff',
     related:false,reads:0,change:()=>{},sql:[] as string[]}
   const db={
     rpc(name:string){
+      if(name==='phase1_lead_growth')return {data:s.permission,error:null}
+      if(name==='phase1_lead_evidence')return {data:{revision:s.evidenceVersion,decision:s.permission,
+        leadVersion:3,contacts:[{id:lead.contactId}]},error:null}
       if(name==='phase1_talk_status'){
         const data=s.submission?[{party:'client',factoryId:null,revision:attempt.revision,state:s.submission,at:date(10)}]:[]
         return {data,error:null}
@@ -44,18 +48,30 @@ function exercise(){
     },
     from(table:string){
       const rows:Record<string,unknown>={
-        deals:{id:dealId,client_id:lead.clientId,sales_user_id:s.owner,updated_at:date(0),archived_at:null},
+        profiles:{role:s.role},sales_lead_deals:{lead_id:lead.leadId,linked_by:actorId,linked_at:date(-500)},
+        sales_lead_queue:{owner_id:s.owner,client_id:lead.clientId,version:3,phase:'deal',due_on:null},
+        sales_leads:{version:3,created_by:actorId,created_at:date(-900),qualified_at:date(-700)},
+        sales_lead_events:{version:3,actor_id:actorId,action:'project',created_at:date(-500)},
+        sales_lead_cases:{archived:false,mismatched:false,missing_evidence:false,quoted:false,agreed:false,
+          linked_at:date(-500),term_revision:null,referral_check:null},
+        deals:{id:dealId,client_id:lead.clientId,contact_id:lead.contactId,sales_user_id:s.owner,updated_at:date(0),archived_at:null},
         factory_purchase_orders:{id:factory.orderId,deal_id:dealId,factory_id:factory.recipientId,status:'ordered'},
         talk_links:{id:id(907),deal_id:dealId,factory_id:factory.recipientId,created_by:actorId,
           created_at:date(1),expires_at:date(3600000),status:'active'},
         phase1_talk_receipts:{...attempt,deal_id:dealId,created_by:actorId,party:'client',factory_id:null,
           status:s.submission,created_at:date(10),finished_at:s.submission==='attempting'?null:date(20),
           communication_id:s.submission==='accepted'?id(908):null},
-        deal_communications:{id:id(909),deal_id:dealId,author_user_id:actorId,author_role:s.authorRole,
+        deal_communications:s.evidence.reply?{id:id(910),deal_id:dealId,author_user_id:null,author_role:'client',
+          channel:'email',occurred_at:date(40),updated_at:date(41),delivery:null}:
+          {id:id(909),deal_id:dealId,author_user_id:actorId,author_role:s.authorRole,
           channel:'email',occurred_at:date(1),updated_at:date(2),delivery:s.related?{id:attempt.id}:null},
       }
       return {select(fields:string){assert.doesNotMatch(fields,/body|subject|token/);return this},
-        eq(){return this},is(){return this},not(){return {error:null,count:0}},
+        eq(){return this},is(){return this},in(){return this},gte(){return this},lte(){return this},order(){return this},
+        limit(n:number){return n===1?{error:null,count:3,data:[{version:3,owner_id:s.owner}]}:
+          {error:null,count:2,data:[{version:1,action:'open',actor_id:actorId,request_id:target.requestId,
+            created_at:date(-900),deal_id:null},{version:2,action:'start',created_at:date(-700),deal_id:null}]}},
+        not(){return {error:null,count:0}},
         maybeSingle(){assert.ok(rows[table]);return {error:null,data:rows[table]}}}
     },
   }
@@ -108,6 +124,88 @@ test('営業本人の連絡照会 | 未接続・別のログイン・割当欠�
   assert.deepEqual(await bound(reader.original),denied)
   assert.ok(s.sql.some(sql=>sql.includes('k.payload as assignment')))
   assert.deepEqual([s.reads,writes],[0,0])
+})
+
+test('営業相談 | 本人の受付から連絡を再照会。社内引取、手動記録、送信受付、到達、返信を区別し停止・移管時は非開示',async()=>{
+  const {s,reader,ownerDb,identify}=exercise()
+  let writes=0
+  const forbidden=async():Promise<never>=>{writes++;throw Error('照会のみ')}
+  const source={db:{...ownerDb,transaction:<T>(run:(db:typeof ownerDb)=>Promise<T>)=>run(ownerDb)},
+    current:()=>new AbortController().signal,policy:pilot,planner:mockPlanner,
+    evidence:forbidden,budget:forbidden,expense:forbidden,delivery:null,communication:reader.original}
+  const input={action:'communication',dealId} as const,held={state:'hold',action:null}
+  const assigned=createAssignedSalesCase(async()=>source,identify)
+  const forged={...input,attempt}
+  assert.deepEqual(await assigned(forged),held)
+  assert.deepEqual(await assigned(input),denied) // no registered workflow ticket
+  assert.equal(s.reads,0)
+  // Supply only the synthetic review result for a registered ticket. Use
+  // the same session, actual intake, communication reads and restrictions.
+  const read=()=>createSalesCase(async()=>({
+    ...connectAssignedSales({...source,ownerId:actorId,dealId}),
+    communication:(login,edition)=>createCommunicationInbox(reader,login).review(dealId,edition),
+  }),identify)(input)
+  const review={...restrictions,state:'review',next:'案件の連絡履歴を確認'}
+  s.evidenceVersion=3
+  assert.deepEqual(await read(),denied)
+  assert.equal(s.reads,0)
+  s.evidenceVersion=2
+  assert.deepEqual(await read(),{...review,history:empty})
+  s.evidence={...s.evidence,manual:{id:id(909),updatedAt:date(2)}}
+  assert.deepEqual(await read(),{...review,history:{...empty,manual:'recorded'}})
+  s.submission='accepted'
+  s.evidence={...s.evidence,manual:null,attempt}
+  assert.deepEqual(await read(),{...denied,next:'再送せず受付・到達と相手の記録を確認',history:{...empty,submission:'accepted'}})
+  s.evidence={...s.evidence,arrival:{...attempt,state:'delivered',at:receivedAt+30},
+    reply:{id:id(910),updatedAt:date(41),matchedBy:actorId}}
+  assert.deepEqual(await read(),{...review,history:{...empty,submission:'accepted',arrival:'delivered',reply:'matched'}})
+  s.role='admin'
+  assert.deepEqual(await read(),held)
+  s.role='sales'
+  s.change=()=>s.permission='stopped'
+  assert.deepEqual(await read(),denied)
+  assert.deepEqual(await read(),held)
+  s.permission='allowed'
+  s.change=()=>s.owner=reviewer.actorId
+  assert.deepEqual(await read(),denied)
+  assert.deepEqual(await read(),held)
+  assert.equal(writes,0)
+})
+
+test('営業の次の一手 | 受付で送信を断定せず、手動・到達・返信の事実だけを案内。同じ内容でも版の更新は保留',async()=>{
+  const {reader,identify,s,revoked}=exercise()
+  const saved=await reader.salesResult(dealId)
+  assert.ok(saved.state==='recorded')
+  const inbox=createCommunicationInbox(reader,identify)
+  const guards:CommunicationGuard[]=[]
+  const check=()=>inbox.guidance(dealId,saved,guard=>guards.push(guard))
+  const action='案件の連絡記録を確認してください'
+  assert.deepEqual(await check(),{note:'社内引取済み。送信・到達は未確認',action})
+  s.evidence={...s.evidence,manual:{id:id(909),updatedAt:date(2)}}
+  assert.deepEqual(await check(),{note:'社内引取済み。送信・到達は未確認。手動記録あり',action})
+  s.submission='accepted'
+  s.evidence={...s.evidence,manual:null,attempt}
+  assert.deepEqual(await check(),{note:'社内引取済み。送信受付済み。送信・到達は未確認',action})
+  s.evidence={...s.evidence,arrival:{...attempt,state:'delivered',at:receivedAt+30}}
+  assert.deepEqual(await check(),{note:'社内引取済み。送信受付済み。到達確認済み',action})
+  s.evidence={...s.evidence,reply:{id:id(910),updatedAt:date(41),matchedBy:actorId}}
+  assert.deepEqual(await check(),{note:'社内引取済み。送信受付済み。到達確認済み。返信照合済み',
+    action:'案件の返信を確認してください'})
+  assert.equal(await inbox.guidance(dealId,{...saved,receivedAt:receivedAt-1}),null)
+  const guard=guards.at(-1)!
+  assert.equal(await guard.reread(),true)
+  s.evidence={...s.evidence,version:2}
+  assert.equal(await guard.reread(),false)
+  assert.equal(guard.current(),false)
+  await check()
+  const transferred=guards.at(-1)!
+  const before=s.reads
+  s.owner=reviewer.actorId
+  assert.equal(await transferred.reread(),false)
+  assert.equal(s.reads,before)
+  revoked.abort()
+  assert.equal(transferred.current(),false)
+  assert.equal(await check(),null)
 })
 
 test('連絡 | 引取、手動、工場用リンク、送信受付、到達はそれぞれ別の記録。未達や不明は再送しない',async()=>{

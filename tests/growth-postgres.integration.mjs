@@ -1258,8 +1258,8 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   receivedAt=follow.receivedAt
   assert.deepEqual(follow,{...result,receivedAt:follow.receivedAt,action:'brief'})
   assert.equal((await reopened.inbox.brief(dealId)).intake.permission,'allowed')
-  assert.deepEqual(await reopened.caseTask(dealId),{...safe,note:'社内引取済み・未送信',
-    action:'相談に記録した次の対応を確認してください',dueOn:follow.dueOn})
+  assert.deepEqual(await reopened.caseTask(dealId),{...safe,note:'社内引取済み。送信・到達は未確認',
+    action:'案件の連絡記録を確認してください',dueOn:null})
   if(salesAssigned){
     step='case / handoff shows one private case action, preserving any existing operational priority'
     const {createOperationsInbox}=require('../src/lib/growth/operations-inbox.ts')
@@ -1268,9 +1268,31 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
     if(operations.status==='clear'){
       // A closed shape keeps draft text, personal details and actual costs out.
       assert.deepEqual(summary,{...safe,canSend:false,status:'review',reminder:null,next:{
-        party:'us',path:'/leads/'+lead.leadId,reason:'社内引取済み・未送信',
-        action:'相談に記録した次の対応を確認してください',
-        ...(follow.dueOn?{dueOn:follow.dueOn,zone:'Asia/Tokyo'}:{})}})
+        party:'us',path:'/leads/'+lead.leadId,reason:'社内引取済み。送信・到達は未確認',
+        action:'案件の連絡記録を確認してください'}})
+      step='case / a handed draft and an empty attributed history never establish dispatch'
+      const {createCaseNext}=require('../src/lib/growth/operations-sales.ts')
+      let reads=0,replace=false
+      const live=new AbortController()
+      const audience={party:'client',purpose:'growth',language:'ja',recipientId:lead.contactId,attachments:[]}
+      const read=createCaseNext(async(staff,selected)=>{
+        const owner=await resolveSales(staff,selected)
+        if(!owner)return null
+        return {...owner,async communication(key){
+          assert.equal(key.receivedAt,follow.receivedAt)
+          assert.equal(key.draftId,assignment.requestId)
+          reads++
+          return {key,invalidated:live.signal,version:replace&&reads===3?2:1,permission:'allowed',
+            approved:audience,recorded:audience,linkId:null,attempt:null,manual:null,arrival:null,reply:null}
+        }}
+      },reentry.identify)
+      assert.deepEqual(await read(dealId),summary)
+      assert.equal(reads,3)
+      reads=0
+      replace=true
+      const stale=await read(dealId)
+      assert.equal(reads,3)
+      assert.deepEqual([stale.status,stale.next],['hold',null])
     }else{
       assert.ok(operations.next)
       assert.deepEqual(summary,operations)
@@ -1281,15 +1303,15 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   if(assignedOnly){
     step='case / reentry sees a handoff, never a transmission inferred from it'
     let originals=0
-    const consult=connectAssignedSales({...source(),ownerId:assignment.ownerId,dealId,
+    const consult=createAssignedSalesCase(async()=>({...source(),
       async communication(key){
         originals++
         assert.equal(key.actorId,assignment.ownerId)
         assert.equal(key.target.dealId,dealId)
         assert.equal(key.receivedAt,follow.receivedAt)
         return null
-      }})
-    const denied=await consult.communication(reentry.identify)
+      }}),reentry.identify)
+    const denied=await consult({action:'communication',dealId})
     assert.equal(originals,1)
     assert.deepEqual([denied.state,denied.history,denied.canSend,denied.canRetry,denied.canContact],
       ['hold',null,false,false,false])

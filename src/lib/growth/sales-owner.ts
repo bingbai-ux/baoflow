@@ -2,7 +2,7 @@
 // the sales operator can enqueue. Never grant a browser access to these calls.
 import { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
-import { createCommunicationInbox, type CommunicationReader } from './communication'
+import type { CommunicationEdition, CommunicationReader } from './communication'
 import { CrmReadError } from './crm'
 import type { Transaction } from './crm-save'
 import { draftJob, draftReceipt, requireActive, type DraftAssignment, type DraftRegistry } from './job-store'
@@ -216,21 +216,17 @@ export function connectAssignedSales(source:AssignedSales){
       return result.gate
     },
   }
+  const original=source.communication
+  if(original)runtime.communication=key=>key.actorId===ownerId&&key.target.dealId===dealId&&
+    source.communication===original?original.call(source,key):Promise.resolve(null)
   // A new workflow per read keeps the archive and the session scoped to
   // this owner. No receipt, recipient or delivery decision from the caller.
-  function communication(identify=staffForLeads){
-    const original=source.communication
-    if(!original)return createCommunicationInbox().review(dealId)
+  function communication(identify=staffForLeads,expected?:CommunicationEdition){
     const login=async()=>{
       const staff=await identify()
       return staff?.actor===ownerId?staff:null
     }
-    const {inbox}=createSalesWorkflow(runtime,login)
-    return createCommunicationInbox({
-      ownerDb:runtime.ownerDb,salesResult:inbox.salesResult,
-      original:key=>key.actorId===ownerId&&key.target.dealId===dealId
-        ?original.call(source,key):Promise.resolve(null),
-    },login).review(dealId)
+    return createSalesWorkflow(runtime,login).communication.review(dealId,expected)
   }
   return {runtime,follow:delivery?follow:null,communication}
 }

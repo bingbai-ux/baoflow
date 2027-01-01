@@ -1,6 +1,7 @@
 import { channels, sources, type Channel, type Source } from '../leads/lead'
 import { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
+import type { CommunicationGuard } from './communication'
 import { readCrmFields } from './crm'
 import type { Transaction } from './crm-save'
 import { readAccountOperation } from './intake'
@@ -121,10 +122,11 @@ async function salesTask(resolve:CaseSource,session:Session,deal:Deal,
   const live=source?source.current(structuredClone(original)):
     await db.transaction(tx=>runtime.storage.registry.pin(tx,structuredClone(original)))
   requireActive(live)
+  let contact:CommunicationGuard|undefined
   const proposed=async()=>{
     if(first.current){
-      const task=await workflow.caseGuidance(dealId)
-      if(!task||task==='unknown')return null
+      const task=await workflow.caseGuidance(dealId,guard=>{contact=guard})
+      if(!task||task==='unknown'||task==='contact-hold')return null
       return review(target.lead.leadId,task.action,task.note,task.dueOn)
     }
     const entry=await workflow.followUp(dealId)
@@ -146,8 +148,11 @@ async function salesTask(resolve:CaseSource,session:Session,deal:Deal,
       await readCrmFields(tx,{actorId:actor,role:'sales'},current)
       return true
     })
-    if(!same||!await login()||live.aborted||runtime.policy.disabled!==false||
-      source&&source.policy.disabled!==false)return operationsHold('changed')
+    if(!same||live.aborted||!await login())return operationsHold('changed')
+    if(contact&&(!contact.current()||!await contact.reread()||!await login()||!contact.current()))
+      return operationsHold('changed')
+    if(live.aborted||runtime.policy.disabled!==false||source&&source.policy.disabled!==false)
+      return operationsHold('changed')
     return candidate
   }
 }
