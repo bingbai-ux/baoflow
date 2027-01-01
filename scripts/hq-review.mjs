@@ -240,7 +240,11 @@ try{
       checks.push(['purchase-supply','src/app/(main)/deals/[id]/production/page.tsx',
         '38672732de30e48d1db9ebdbed85a3189eb60a93','9c1afa957f3161852c854c08a624e0b8a3648fc4'])
     }
-    if(studio)checks.push(['print-studio','src/app/portal/shipments/[id]/page.tsx','8fd3349076c8f07335dd43ae678c2325462ecdb5','261f19948e0f310b1a2ba7d33f3cfc8df86c9a97'])
+    if(studio){
+      const pin='567adc5ea7da9f3796f459c1e9828f92a3009cec'
+      assert.ok(git(['show',gate+':scripts/hq-reorder-auth.mjs']).includes("['src/app/portal/shipments/[id]/page.tsx','"+pin+"']"))
+      checks.push(['print-studio','src/app/portal/shipments/[id]/page.tsx','8fd3349076c8f07335dd43ae678c2325462ecdb5',pin])
+    }
     if(printing){
       assert.equal(git(['rev-parse',phase1+':src/app/external/packaging-file/route.ts']),'4c45de19130207baf66bbce3add623f25f19c0f5')
       checks.push(['print-route','src/app/external/packaging-file/route.ts','4c45de19130207baf66bbce3add623f25f19c0f5','223ada400875eddb273cf6a1f8130b47de5f11cb'])

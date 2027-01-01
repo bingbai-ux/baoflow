@@ -26,7 +26,7 @@ if(approved)screens.push(
   ['src/lib/commerce/portal-originals.ts','0ed2a8c6694cc70c720568154d6fec25c2534a92'],
   ['src/lib/commerce/portal-purchase.ts','5f233aabe1219c506666b461b33024c5bf98c8b7'])
 screens.push(['src/app/external/packaging-file/route.ts',printing?'223ada400875eddb273cf6a1f8130b47de5f11cb':'4c45de19130207baf66bbce3add623f25f19c0f5'])
-if(cupStudio)screens.push(['src/app/portal/shipments/[id]/page.tsx','261f19948e0f310b1a2ba7d33f3cfc8df86c9a97'])
+if(cupStudio)screens.push(['src/app/portal/shipments/[id]/page.tsx','567adc5ea7da9f3796f459c1e9828f92a3009cec'])
 const original=process.argv.length===3 && process.argv[2]==='--original-packing'
 const portal=original?'a59593781ace199103e81bb82f8c62c70d2517be':'0e8d89b4774d8d8a2e3b01987e05e5119709bd78'
 if((!original && !business && process.argv.length!==2) || process.env.BAO_TEST_STACK!=='isolated' ||
@@ -377,7 +377,12 @@ ${cupStudio?`
   const scene=page.getByRole('region',{name:'紙カップのカスタマイズ'})
   await openStudio(firstProof.id)
   await expect(scene).toHaveCount(0)
-  await openStudio(finalProof.id)
+  await view('/portal')
+  await proofLink.click()
+  const previewLink=page.getByRole('link',{name:'V2の規格で見積条件を確認'})
+  await expect(previewLink).toHaveAttribute('href','/portal/shipments/'+orderId+'?quote='+finalProof.id)
+  await previewLink.click()
+  await expect(page.getByText('V2の規格を使います。登録した画像は表示されません。',{exact:false})).toBeVisible()
   await expect(scene).toBeVisible({timeout:12000})
   await expect(scene).toContainText('見積専用・製造不可')
   await scene.getByRole('button',{name:/素材・梱包の詳細/}).click()
@@ -403,7 +408,7 @@ ${cupStudio?`
   await expect(page).toHaveURL(new RegExp('/portal/shipments/'+orderId+'$'))
   expect((await getProofs(client,orderId))[0].history.map((r:{id:string})=>r.id)).toEqual([finalProof.id,firstProof.id])
   await page.setViewportSize(priorSize)
-  console.log('PASS HQ print studio / current V2, material and carton terms, unsent 101 units in 6 cartons. V1 withheld, both original versions retained. No purchase.')`:''}
+  console.log('PASS HQ print studio / customer portal to proof and current V2, material and carton terms, unsent 101 units in 6 cartons. V1 withheld, both original versions retained. No purchase.')`:''}
   console.log('PASS HQ print / client V1 return and V2. Lost V2 response recovered by receipt only. Same customer history, three unchanged originals including the diagram. Synthetic rights and material only.')`)
   const finish='  verifyRender()\n})'
   replaceOnce(finish,'  verifyRender()\n  }finally{await printer.close()}\n})')
