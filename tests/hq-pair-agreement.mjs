@@ -157,11 +157,15 @@ export async function preparePair({staff,client,external,supplier,company,dealId
       .select('id,status,approval_packet_id,agreement:snapshot->>agreement_id,revision:snapshot->>revision,terms:snapshot->payment_conditions,lines:snapshot->lines,subtotal:snapshot->>subtotal,tax:snapshot->>tax,total:snapshot->>total')
       .eq('deal_id',dealId).eq('client_id',company).eq('document_type',type).single(),type)
     check(row.status==='active' && row.approval_packet_id===approval && row.agreement===agreementId &&
-      row.revision===state.revision && same(row.terms,terms) && row.subtotal===String(subtotalJpy) &&
-      row.tax===String(taxJpy) && row.total===String(totalJpy) && row.lines.length===2 &&
+      row.revision===state.revision && same(row.terms,terms),'customer '+type+' version')
+    // The sum of decimal(15,2) line prices and its tax preserve their
+    // scale in JSON text. The once-rounded grand total is whole yen.
+    check(row.subtotal===subtotalJpy.toFixed(2) && row.tax===taxJpy.toFixed(2) &&
+      row.total===String(totalJpy),'customer '+type+' amounts')
+    check(row.lines.length===2 &&
       orders.every(o=>row.lines.some(l=>l.quote_id===o.quoteId && l.variant_id===o.variantId &&
-        l.quantity==='100' && l.quantity_unit==='個' && Number(l.unit_jpy)===25.33 && Number(l.net)===2533 &&
-        Number(l.gross)===2787)),'customer '+type+' totals and lines')
+        l.quantity==='100' && l.quantity_unit==='個' && l.unit_jpy==='25.33' && l.net==='2533.00' &&
+        l.gross==='2787.00')),'customer '+type+' signed lines')
     return row.id
   }
   const finance=(db,p_operation,p_input)=>call(db,'client_finance_command',{p_request_id:uuid(),p_operation,p_input})
