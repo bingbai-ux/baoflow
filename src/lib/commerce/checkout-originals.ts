@@ -30,11 +30,12 @@ export type CheckoutRecords={
 // Only the owner-bound server can supply these independent current sets.
 // Include withdrawals. Invalidate on any replacement through the last read.
 // No authority is inferred from #9 visibility or from catalog publication.
+export type CheckoutPage<T>=Readonly<{
+  complete:true;revision:string;status:'approved'|'withdrawn'|'pending'
+  validFrom:string;validUntil:string;invalidated:AbortSignal;rows:readonly T[]
+}>
 export interface CheckoutPublications extends Pick<PortalPublications,'ownerDb'|'now'>{
-  current<K extends keyof CheckoutRecords>(sql:Sql,kind:K,dealId:string):Promise<Readonly<{
-    complete:true;revision:string;status:'approved'|'withdrawn'|'pending'
-    validFrom:string;validUntil:string;invalidated:AbortSignal;rows:readonly CheckoutRecords[K][]
-  }>|null>
+  current<K extends keyof CheckoutRecords>(sql:Sql,kind:K,dealId:string):Promise<CheckoutPage<CheckoutRecords[K]>|null>
 }
 
 export const checkoutBuyerSql=`select p.id as "actorId",p.client_id as "clientId",d.id as "dealId",
