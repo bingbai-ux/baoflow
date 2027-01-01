@@ -4,14 +4,14 @@
 // from the dedicated #9/#11 stack. This creates no table, queue or grant.
 import assert from 'node:assert/strict'
 import {randomUUID} from 'node:crypto'
-import {readAssignedDraftOriginal} from '../src/lib/growth/creative-assigned.ts'
+import {bindAssignedDraftPin,readAssignedDraftOriginal} from '../src/lib/growth/creative-assigned.ts'
 import {claimAssignedDraft} from '../scripts/perf/jobs/dispatch.mjs'
 
 export async function withAssignedWorkers(open,connect,run){
   assert.ok(process.env.BAO_TEST_STACK==='isolated'&&process.argv.length===3&&
     process.argv[2]==='--sales-assigned')
   const seen=new Set()
-  let channel,client,principal,current,original,withdrawn,appointmentId
+  let channel,client,principal,current,original,withdrawn,retirement,appointmentId
   let newClaims=0,stopped=false,restarted=false
   const next=async()=>{
     const previous=current
@@ -19,6 +19,7 @@ export async function withAssignedWorkers(open,connect,run){
       await channel.close()
       channel=client=undefined
       withdrawn.abort()
+      retirement.abort()
     }
     assert.match(principal,/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/)
     channel=open()
@@ -35,6 +36,7 @@ export async function withAssignedWorkers(open,connect,run){
       stopped=true
     }
     withdrawn=new AbortController()
+    retirement=new AbortController()
     appointmentId=randomUUID()
   }
   async function read(tx,campaignId){
@@ -66,7 +68,14 @@ export async function withAssignedWorkers(open,connect,run){
     dispatch(confirmed){
       const db=client
       const duty=Object.freeze({...original,appointmentId,appointmentRevision:seen.size-1})
-      const invalidated=withdrawn.signal
+      const invalidated=withdrawn.signal,stoppedLease=retirement.signal
+      const {jobId,ownerId,requestId,sourceId,revision}=original
+      const attempt={jobId,ownerId,requestId,sourceId,revision,attempt:0,retirementRevision:seen.size-1}
+      async function currentWriter(tx){
+        assert.ok(db===client)
+        const {rows:[check]}=await tx.query('select pg_backend_pid() as pid,auth.uid() as owner')
+        assert.ok(check.pid===current&&check.owner===principal)
+      }
       return {
         claimAssignedDraft,
         async original(tx,id){
@@ -75,14 +84,21 @@ export async function withAssignedWorkers(open,connect,run){
           assert.ok(db===client&&tx&&id===original.dealId&&!invalidated.aborted)
           return {...duty,invalidated}
         },
-        async pin(tx){
-          assert.ok(db===client&&stopped&&!invalidated.aborted)
-          const {rows:[check]}=await tx.query('select pg_backend_pid() as pid,auth.uid() as owner')
-          assert.ok(check.pid===current&&check.owner===principal)
-          newClaims++
-          return {...duty,action:'claim-draft',transaction:tx,attempt:0,
-            invalidated,legacyStopped:stopped,legacyInUse:0,confirmed}
-        },
+        pin:bindAssignedDraftPin({
+          async retirement(tx){
+            await currentWriter(tx)
+            if(!stopped||stoppedLease.aborted)return null
+            return {...attempt,transaction:tx,invalidated:stoppedLease,legacyStopped:true,legacyInUse:0,
+              confirmed:()=>stopped&&!stoppedLease.aborted&&confirmed()}
+          },
+          async appointment(tx){
+            await currentWriter(tx)
+            if(invalidated.aborted)return null
+            newClaims++
+            return {...attempt,appointmentId:duty.appointmentId,appointmentRevision:duty.appointmentRevision,
+              action:'claim-draft',transaction:tx,invalidated,confirmed:()=>!invalidated.aborted&&confirmed()}
+          },
+        }),
       }
     },
     async restart(){
@@ -90,10 +106,10 @@ export async function withAssignedWorkers(open,connect,run){
       const before=await read(client,original.sourceId)
       assert.deepEqual([before.id,before.attempts,before.status,before.result_id],
         [original.jobId,1,'done',original.requestId])
-      const previous=withdrawn.signal
+      const previous=withdrawn.signal,formerStop=retirement.signal
       await next()
       restarted=true
-      assert.ok(previous.aborted&&seen.size===3)
+      assert.ok(previous.aborted&&formerStop.aborted&&seen.size===3)
       const appointment=worker.dispatch(()=>true)
       let retained=false
       await assert.rejects(client.transaction(async tx=>{
@@ -101,6 +117,7 @@ export async function withAssignedWorkers(open,connect,run){
         // must not lease an already attempted job on the new backend.
         const ticket=await readAssignedDraftOriginal(appointment.original)(tx,original.dealId)
         assert.ok(ticket&&ticket.jobId===original.jobId&&ticket.requestId===original.requestId)
+        assert.equal(await bindAssignedDraftPin(null)(tx),null)
         const unbound=readAssignedDraftOriginal(async()=>({...ticket,requestId:randomUUID()}))
         assert.equal(await unbound(tx,original.dealId),null)
         await claimAssignedDraft(tx,{...ticket,attempt:0},{
@@ -121,7 +138,7 @@ export async function withAssignedWorkers(open,connect,run){
   try{
     const result=await run(worker)
     assert.ok(restarted&&newClaims===2&&seen.size===3)
-    console.log('PASS HQ assigned draft / three independent local database sessions. Two confirmed exits, one attempt, fresh appointment could not restart the same job.')
+    console.log('PASS HQ assigned draft / three independent local database sessions. Two confirmed exits, independent test stop and appointment records, one attempt. A fresh appointment could not restart the same job.')
     return result
   }catch(error){
     // Keep SQL, connection details and assertion values out of reports.
@@ -131,6 +148,7 @@ export async function withAssignedWorkers(open,connect,run){
     throw error
   }finally{
     withdrawn?.abort()
+    retirement?.abort()
     await channel?.close()
   }
 }

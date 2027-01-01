@@ -183,8 +183,8 @@ try{
     const business=purchase||stock||collections||recheck||supplier||operations||mode==='--business-candidate'
     const reorder=mode==='--reorder-candidate'||business
     const checks=mode==='--assigned-candidate'?[
-      ['worker-login','tests/growth-postgres.integration.mjs','c14cea975523ba46b2a32c9e9229ac5e28b11e58','cdd0a06a407595812aaa6be9cded2ef6101ae558'],
-      ['worker-binding','tests/fixtures/growth-creative-pg.ts','beed666dac20ff70a39504877f02d261fcd5cf23','9adeb3e5682311114741224206e0a8fac8f542da'],
+      ['worker-login','tests/growth-postgres.integration.mjs','5e1ae6ed56a2fbed51302c320ecefe2721e6d401','0dae604f681403fb16df8552db0e8e750f4f4e0f'],
+      ['worker-binding','tests/fixtures/growth-creative-pg.ts','764ddecfa84e6975cc7f9f7c4917e75f224cc9af','a8231d05be67907a70021b5daf3d35fe50cd3ae7'],
     ]:actions||talk||reorder||mode==='--journey-candidate'?[]:mode==='--intake-candidate'?[
       ['intake','tests/e2e/process-stage6.spec.ts','d1df640f261188598ccce9637a6a79d18236e899'],
     ]:[
