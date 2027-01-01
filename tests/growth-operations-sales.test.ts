@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createClient } from '@supabase/supabase-js'
 import type { Transaction } from '../src/lib/growth/crm-save'
+import { connectAssignedSales } from '../src/lib/growth/sales-owner'
 import { createOperationsInbox } from '../src/lib/growth/operations-inbox'
 import { bindSalesOperation, createCaseNext, type SalesOperationSource } from '../src/lib/growth/operations-sales'
 import { id, mockPlanner, pilot, reviewer } from './fixtures/growth'
@@ -18,7 +19,7 @@ function example(){
   const live=new AbortController()
   const state={owner:owner as string,actor:owner as string,unresolved:false,stop:false,history:true,
     dealId,current:false,receipt:true,jobId:'41',opening:target.requestId,revision:version,cases:1,available:true,
-    reads:0,snapshots:0,changed:()=>{},unexpected:[] as string[]}
+    reads:0,snapshots:0,origins:0,channel:'assisted',source:'web',linked:lead.leadId as string,changed:()=>{},unexpected:[] as string[]}
   const client=createClient('https://operations.invalid','synthetic',{
     accessToken:async()=>null,global:{async fetch(input){
       const url=new URL(String(input)),table=url.pathname.split('/').pop()!,params=url.searchParams
@@ -45,11 +46,12 @@ function example(){
           action:'open',created_at:exerciseNow,deal_id:null},{action:'start',version:2,created_at:exerciseNow,deal_id:null}],
           {headers:{'Content-Range':'0-1/2'}}):Response.json([{owner_id:owner,version:state.revision}],{headers:{'Content-Range':'0-0/'+state.revision}})
       }
+      if(table==='sales_lead_deals'&&params.get('select')==='lead_id,channel')state.origins++
       const rows:Record<string,unknown>={
-        profiles:{role:'sales'},sales_lead_deals:{lead_id:lead.leadId,linked_by:owner,linked_at:exerciseNow},
+        profiles:{role:'sales'},sales_lead_deals:{lead_id:state.linked,channel:state.channel,linked_by:owner,linked_at:exerciseNow},
         sales_leads:{version:state.revision,created_by:owner,created_at:exerciseNow,qualified_at:exerciseNow},
         sales_lead_events:{version:3,actor_id:owner,action:'project',created_at:exerciseNow},
-        sales_lead_queue:{owner_id:state.owner,client_id:lead.clientId,version:state.revision,phase:'deal',
+        sales_lead_queue:{owner_id:state.owner,source:state.source,client_id:lead.clientId,version:state.revision,phase:'deal',
           due_on:dueOn,case_count:state.cases,company_key:'社外秘・合成会社名'},
         deals:{id:dealId,brand_id:null,client_id:lead.clientId,contact_id:lead.contactId,sales_user_id:owner,
           updated_at:exerciseNow,archived_at:null},
@@ -91,16 +93,21 @@ function example(){
     transaction<T>(run:(tx:Transaction)=>Promise<T>){return run(db)},
   }
   const forbidden=async():Promise<never>=>{state.unexpected.push('受付・原稿');throw Error('照会専用')}
+  const source={db,policy:pilot,planner:mockPlanner,current:()=>live.signal,budget:forbidden,
+    evidence:forbidden,expense:forbidden,delivery:forbidden}
   const resolve:SalesOperationSource=async(staff,selected)=>{
     state.reads++
     assert.deepEqual([staff.actor,selected],[owner,dealId])
     if(!state.available)return null
-    return {db,policy:pilot,planner:mockPlanner,current:()=>live.signal,budget:forbidden,
-      evidence:forbidden,expense:forbidden,delivery:forbidden}
+    return source
   }
   const login=async()=>({actor:state.actor,db:client})
   return {state,live,read:()=>createOperationsInbox({sales:bindSalesOperation(resolve)},login).next(dealId),
     ordinary:()=>createOperationsInbox({},login).next(dealId),
+    page:(route:'assigned'|'ordinary'|'bound')=>createCaseNext(
+      route==='ordinary'?null:route==='assigned'?resolve:
+        connectAssignedSales({...source,dealId,ownerId:owner,delivery:null}).runtime,
+      login,{includeOrigin:true})(dealId),
     assigned:()=>createCaseNext(resolve,login)(dealId),directory:()=>createCaseNext(null,login)(dealId)}
 }
 
@@ -179,6 +186,44 @@ test('照会中の停止・移管・版や受付の変更は旧予定を保留�
       assert.equal(f.state.snapshots,2,route)
       assert.equal(result.status,'hold',route)
       assert.equal(result.next,null,route)
+      assert.deepEqual(f.state.unexpected,[])
+    }
+  }
+})
+
+test('案件詳細 | 営業と運営の片方だけ。通常の本人確認では既存の経路と相談リンクを保つ',async()=>{
+  const f=example()
+  const section={kind:'sales',source:'web',channel:'assisted'}
+  assert.deepEqual(await f.page('ordinary'),{...guidance,section,
+    next:{...link,action:'法人番号を確認する',reason:'相談記録'}})
+  assert.deepEqual([f.state.reads,f.state.origins],[0,2])
+  f.state.unresolved=true
+  const handoff=await f.page('assigned')
+  assert.equal(handoff.next?.reason,'送信結果不明')
+  assert.equal('section' in handoff,false)
+  assert.deepEqual([f.state.reads,f.state.origins],[0,2])
+  f.state.unresolved=false
+  assert.deepEqual(await f.page('assigned'),{...guidance,section,next:{...link,
+    action:'相談に記録した次の対応を確認',reason:'営業担当が記録した次の対応',dueOn,zone:'Asia/Tokyo'}})
+  assert.equal((await f.page('bound')).next,null)
+  f.state.current=true
+  assert.deepEqual(await f.page('bound'),{...guidance,section,next:{...link,
+    action:'同じ受付の状況を確認してください',reason:'原稿の準備中'}})
+  assert.deepEqual(f.state.unexpected,[])
+})
+
+test('案件詳細 | 本人・相談・版・経路の交替と停止後は旧リンク、日付、経路を一緒に伏せる',async()=>{
+  type State=ReturnType<typeof example>['state']
+  const changes:((s:State)=>void)[]=[s=>{s.actor=id(326)},s=>{s.owner=id(327)},s=>{s.revision++},
+    s=>{s.linked=id(328)},s=>{s.channel='self'},s=>{s.source='agency'},s=>{s.stop=true}]
+  for(const route of ['ordinary','assigned'] as const){
+    for(const change of changes){
+      const f=example()
+      f.state.changed=()=>change(f.state)
+      const result=await f.page(route)
+      assert.equal(result.status,'hold')
+      assert.equal(result.next,null)
+      assert.notEqual(result.section?.kind,'sales')
       assert.deepEqual(f.state.unexpected,[])
     }
   }
