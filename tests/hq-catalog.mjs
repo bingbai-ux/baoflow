@@ -7,7 +7,7 @@ import {isDeepStrictEqual as same} from 'node:util'
 import {bindCupCatalog,bindFilmCatalog,readAdoptedCup,readCustomerCupStudio} from '../src/lib/product/catalog-adoption.ts'
 import {customerWorkspace} from '../src/lib/portal/customer-workspace.ts'
 import {sampleD1} from '../src/lib/product/catalog.ts'
-import {book,digest,filmProposal} from './fixtures/product-adoption.ts'
+import {book,digest,filmEditions} from './fixtures/product-adoption.ts'
 import {factoryPacking,paperCup} from './fixtures/standard-cup.ts'
 
 /** @returns {Promise<import('../src/lib/product/catalog-adoption.ts').CupCatalogCandidate>} */
@@ -46,24 +46,33 @@ function supplement(original){
 
 // One independent supplier line, retained in memory for this exercise.
 async function verifyFilm(staff,client,actorId){
-  const {proposal}=await filmProposal()
-  const {id}=proposal
+  const {base,next:edition}=await filmEditions()
+  const {id}=base
   /** @typedef {import('../src/lib/product/catalog-adoption.ts').FilmCatalogStore} FilmStore */
-  /** @type {Awaited<ReturnType<FilmStore['read']>>} */
-  let retained=null
+  /** @type {Map<string, NonNullable<Awaited<ReturnType<FilmStore['read']>>>>} */
+  const entries=new Map()
+  const proposals=new Map([[id,base],[edition.id,edition]])
+  const retained=()=>same(entries.get(id),{original:base,decision:null})
   let reads=0,saves=0,decisions=0
   /** @type {FilmStore} */
   const store={
-    async proposal(key){reads++;return id===key?proposal:null},
-    async read(key){return key===id?retained:null},
+    async proposal(key){reads++;return proposals.get(key)??null},
+    async read(key){return entries.get(key)??null},
     async register(expected,by){
-      if(retained||by!==actorId||!same(expected,proposal))return 'conflict'
+      if(entries.has(expected.id)||by!==actorId||!same(expected,proposals.get(expected.id))||
+        (expected.id!==id&&!retained()))return 'conflict'
       saves++
-      retained={original:structuredClone(expected),decision:null}
+      entries.set(expected.id,{original:structuredClone(expected),decision:null})
       return 'saved'
     },
     async forQuote(){return null},
-    async decide(){decisions++;return 'conflict'},
+    async decide(expected,decision){
+      if(decision.originalId!==edition.id||decision.actorId!==actorId||decision.action!=='adopt'||
+        expected.decision||!same(entries.get(edition.id),expected)||!retained())return 'conflict'
+      decisions++
+      entries.set(edition.id,{...expected,decision:structuredClone(decision)})
+      return 'saved'
+    },
   }
   const lookup=/** @type {const} */({id,action:'inspect'})
   assert.equal((await bindFilmCatalog(client,store).candidate(lookup)).state,'held')
@@ -84,7 +93,23 @@ async function verifyFilm(staff,client,actorId){
   assert.equal(review.checked.state,'held')
   assert.equal((await next.review({id,action:'adopt',reviewKey:review.reviewKey})).state,'held')
   assert.deepEqual([saves,decisions],[1,0])
-  console.log('PASS HQ film / assigned admin retained one synthetic film row and material. Missing drawing blocks adoption. Buyer excluded.')
+  const inspect=/** @type {const} */({id:edition.id,action:'inspect'})
+  const addition=await next.candidate(inspect)
+  assert.equal(addition.state,'candidate')
+  const registered=await next.candidate({id:edition.id,action:'register',candidateKey:addition.candidateKey})
+  assert.equal(registered.state,'registered')
+  const checked=await next.review(inspect)
+  assert.equal(checked.state,'review')
+  assert.equal(checked.checked.state,'checked')
+  const adopt=/** @type {const} */({id:edition.id,action:'adopt',reviewKey:checked.reviewKey})
+  assert.equal((await bindFilmCatalog(client,store).review(adopt)).state,'held')
+  const result=await next.review(adopt)
+  assert.equal(result.state,'adopted')
+  assert.deepEqual([result.drawingVerified,result.physicalVerified,result.rightsVerified,
+    result.publish,result.purchase,result.manufacture],[false,false,false,false,false,false])
+  assert.deepEqual([saves,decisions,retained()],[2,1,true])
+  assert.equal(entries.get(edition.id)?.decision?.action,'adopt')
+  console.log('PASS HQ film / admin registered a synthetic row, adopted only the later drawing edition for comparison. Buyer excluded. No publication, purchase or production.')
 }
 
 export async function verifyCatalog({staff,client,actorId}){
