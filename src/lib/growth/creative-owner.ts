@@ -8,6 +8,7 @@ import { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
 import type { CampaignRecords } from './campaign-records'
 import { salesClock } from './clock'
+import type { CreativeAssetReader } from './creative-assets'
 import { createCaseCreativeHandoff } from './creative-handoff'
 import type { CreativeRecoveryDuty } from './creative-recovery'
 import { connectCreativeCase, type CreativeHost } from './creative-storage'
@@ -27,6 +28,7 @@ type Source=Readonly<{
 
 export interface AssignedCreative extends Omit<CreativeHost,'resolve'|'resolveRecovery'|'report'|'measurement'|'accounting'> {
   records?:CampaignRecords
+  assets?:CreativeAssetReader
   writer:Session
   // Independently stored selection, product and editorial use. For writes
   // pin them through commit and revoke even on a temporary withdrawal.
@@ -139,5 +141,5 @@ export function connectAssignedCreative(service:AssignedCreative,dealId:string,i
     },
   }
   const worker=connectCreativeCase(host)
-  return {...worker,desk:createCaseCreativeHandoff(worker.store,identify,service.records)}
+  return {...worker,desk:createCaseCreativeHandoff(worker.store,identify,service.records,service.assets)}
 }

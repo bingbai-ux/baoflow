@@ -29,6 +29,22 @@ function check(ok:unknown):asserts ok{
 }
 const scope=({clientId,brandId,guide,use}:Scope)=>({clientId,brandId,guide,use})
 
+// A company-wide reference requires an unbranded project AND unbranded
+// contact evidence. A missing brand is not a wildcard for another brand.
+export async function checkAssignedBrand(db:Parameters<typeof readCrmFields>[0],ownerId:string,
+  target:DraftAssignment['target'],brandId:string|null){
+  check(typeof window==='undefined'&&(brandId===null||canonicalId(brandId)))
+  const {lead,dealId}=target
+  const {rows}=await db.query(`select 1 ${assignedProjectFrom}
+    cross join lateral public.phase1_lead_evidence(l.id,l.client_id,null,null) ev(data)
+    where l.id=$3 and l.version=$4 and d.client_id=$5 and d.contact_id=$6
+      and d.brand_id is not distinct from nullif($7::text,'unbranded')::uuid
+      and (ev.data#>>'{history,0,data,brand_id}')::uuid is not distinct from nullif($7::text,'unbranded')::uuid
+      and (ev.data->>'revision')::integer=$8 and ev.data#>>'{history,0,data,contact_id}'=$6::text`,
+    [dealId,ownerId,lead.leadId,lead.version,lead.clientId,lead.contactId,brandId??'unbranded',target.evidenceVersion])
+  check(rows.length===1)
+}
+
 export async function bindBrandLibrary(reader:BrandReader,actorId:string,assignment:DraftAssignment,
   db:Parameters<typeof readCrmFields>[0],source:Pick<SalesSource,'current'|'authorizationStamp'>,
   event:LeadEvent,knowledge:string){
@@ -90,17 +106,7 @@ export async function bindBrandLibrary(reader:BrandReader,actorId:string,assignm
     const {record,product}=data
     check(record.evidenceVersion===target.evidenceVersion&&record.evidence.brand_id===kit.brandId&&
       record.reviewerId===reviewerId&&equal(record.guide,kit.guide)&&record.guide.audience===record.segment.purpose)
-    const {lead,dealId}=target
-    // A company-wide reference requires an explicitly unbranded deal AND
-    // contact scope. A missing brand is not a wildcard for another brand.
-    const {rows}=await db.query(`select 1 ${assignedProjectFrom}
-      cross join lateral public.phase1_lead_evidence(l.id,l.client_id,null,null) ev(data)
-      where l.id=$3 and l.version=$4 and d.client_id=$5 and d.contact_id=$6
-        and d.brand_id is not distinct from nullif($7::text,'unbranded')::uuid
-        and (ev.data#>>'{history,0,data,brand_id}')::uuid is not distinct from nullif($7::text,'unbranded')::uuid
-        and (ev.data->>'revision')::integer=$8 and ev.data#>>'{history,0,data,contact_id}'=$6::text`,
-      [dealId,ownerId,lead.leadId,lead.version,lead.clientId,lead.contactId,kit.brandId??'unbranded',target.evidenceVersion])
-    check(rows.length===1)
+    await checkAssignedBrand(db,ownerId,target,kit.brandId)
     await requireConsent(event,record,owner,{growth:async()=> (await readCrmFields(db,owner,target)).source.permission},
       await databaseTime(db))
     const at=await databaseTime(db)

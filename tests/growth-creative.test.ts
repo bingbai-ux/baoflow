@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { Saved } from '../src/lib/growth/archive'
 import type { CreativePlanReader } from '../src/lib/growth/creative-plan'
+import type { CreativeAssetReader } from '../src/lib/growth/creative-assets'
 import type { CaseCreativeStore } from '../src/lib/growth/case-creative'
 import type { StaffScope } from '../src/lib/contracts/work'
 import { createCaseCreativeHandoff, createCaseCreativeStore } from '../src/lib/growth/creative-handoff'
@@ -137,7 +138,7 @@ test('制作 | 再開時に原本と許諾を再読し、読取中の取消・�
 
 // The original request stores the link as JSON. Only the signed-in profiles,
 // owner query results, transaction and already supplied observation are simulated.
-test('案件から依頼・差戻し・改版・独立採用を再読。費用は同期間の管理者だけ、履歴欠落や停止で保留',async()=>{
+test('案件から依頼・差戻し・改版・独立採用を再読。費用は同期間の管理者だけ、履歴欠落や停止で保留',async t=>{
   const {left,right,choice}=await pair()
   const live=new MockSales()
   const {archive,source:base,store:archived}=archiveFor(live)
@@ -152,7 +153,15 @@ test('案件から依頼・差戻し・改版・独立採用を再読。費用�
   // The same CRM lead and version can already have a sales draft. Only
   // the physical campaign receipt carries the approved creative linkage.
   let receipts:'both'|'only-sales'|'foreign'|'wrong-attempt'|'unmatched'|'duplicate'='both'
+  let assetTime=at,brandMatches=true
   const ownerDb={async query<T>(sql:string,args:unknown[]=[]){
+    if(sql.startsWith('select floor(extract(epoch'))return {rows:[{at:assetTime} as T]}
+    if(sql.includes('d.brand_id is not distinct')){
+      assert.deepEqual(args,[dealId,sales.actorId,draft.lead.leadId,draft.revision,ref.clientId,
+        draft.lead.contactId,'unbranded',1])
+      assert.match(sql,/p.id=auth.uid\(\)/)
+      return {rows:brandMatches?[{} as T]:[]}
+    }
     if(sql.includes('bao_jobs.work')){
       assert.deepEqual(args,[dealId,sales.actorId,draft.eventId,campaignId,draft.revision,1,reviewer.actorId,
         director.actorId,draft.lead.leadId,ref.clientId,draft.lead.contactId,intake])
@@ -277,7 +286,7 @@ test('案件から依頼・差戻し・改版・独立採用を再読。費用�
       return stopOnSave&&connection===tx?{...permit,decision:'stopped'}:permission
     },
   })
-  function desk(actor:typeof director){
+  function desk(actor:typeof director,assets?:CreativeAssetReader){
     operator=actor
     const profile={select(){return this},eq(){return this},async single(){return {error:null,data:{role:actor.role}}}}
     const invoice={select(){return this},eq(){return this},inWindow:false,
@@ -286,7 +295,7 @@ test('案件から依頼・差戻し・改版・独立採用を再読。費用�
       async maybeSingle(){return {data:this.inWindow?bill:null,error:null}}}
     const login=async()=>({actor:actor.actorId,db:{from:(table:string)=>table==='profiles'?profile:invoice,
       rpc:async(name:string)=>({error:null,data:name==='phase1_operation_case'?ledger:null})}})
-    return createCaseCreativeHandoff(store,login as unknown as Parameters<typeof createCaseCreativeHandoff>[1])
+    return createCaseCreativeHandoff(store,login as unknown as Parameters<typeof createCaseCreativeHandoff>[1],undefined,assets)
   }
   async function save(actor:typeof director,command:Parameters<ReturnType<typeof desk>['save']>[2]){
     const current=await desk(actor).open(dealId)
@@ -363,6 +372,62 @@ test('案件から依頼・差戻し・改版・独立採用を再読。費用�
   const saved=(await store.current(sales,campaignId))!.link!
   assert.ok(saved.stage==='adopted')
   const adoptedSeal=saved.edition.seal
+  await t.test('G06/K02 採用した改稿と同じ企画で、写真・動画・3Dの社内審査権を版ごとに照合',async()=>{
+    const subject={sku:choice.sku,specRevision:choice.specRevision,purpose:choice.purpose,
+      brandVersion:choice.brandVersion,clientId:ref.clientId,brandId:null,dealId,medium:plan.medium,
+      campaignId,revision:plan.revision,directorId:director.actorId,writerId:sales.actorId,
+      reviewerId:reviewer.actorId,requestId:draft.eventId,draftRevision:draft.revision,adoptedVersion:version,adoptedSeal}
+    const files=(['photo','video','3d'] as const).map((kind,i)=>({kind,reference:'private-'+kind,
+      revision:i+2,permissionRevision:2,sha256:String(i).repeat(64)}))
+    const expires=new Date(at+3000).toISOString()
+    const grants=files.map(item=>({...item,use:'internal-review' as const,approved:true,
+      validUntil:item.kind==='video'?expires:choice.validUntil}))
+    const rights={subject:structuredClone(subject),materials:grants,invalidated,actorId:reviewer.actorId}
+    const library={subject:structuredClone(subject),materials:structuredClone(files).reverse(),invalidated}
+    let reads=0
+    const reader:CreativeAssetReader={
+      async permissions(actor,deal,id){
+        assert.deepEqual([actor,deal,id],[operator,dealId,campaignId])
+        return rights
+      },
+      async originals(){reads++;return library},
+    }
+    const open=(user=reviewer,source=reader)=>desk(user,source).materials(dealId)
+    const unavailable={...limits,canSpend:false,canPrint:false,canReuse:false,state:'hold'}
+    assert.deepEqual(await desk(reviewer).materials(dealId),unavailable)
+    assert.deepEqual(await open({...reviewer,actorId:id(860)}),unavailable)
+    assert.deepEqual(await open(sales),unavailable)
+    assert.deepEqual(await open(director),unavailable)
+    const wrong={...grants[0],use:'internal-text'}
+    const textOnly={...reader,permissions:async()=>({...rights,materials:[wrong]})} as unknown as CreativeAssetReader
+    assert.deepEqual(await open(reviewer,textOnly),unavailable)
+    for(const change of [{clientId:id(860)},{brandId:id(861)},{reviewerId:id(862)},{writerId:id(863)},
+      {adoptedVersion:3},{adoptedSeal:'0'.repeat(64)},{medium:'banner'},{requestId:first.eventId}]){
+      const stale={...rights,subject:{...subject,...change}}
+      assert.deepEqual(await open(reviewer,{...reader,permissions:async()=>stale}),unavailable)
+    }
+    assert.equal(reads,0)
+    const result=await open()
+    assert.ok(result.state==='available'&&result.use==='internal-review'&&result.validUntil===expires&&
+      result.adoptedRevision===3&&!result.canPublish&&!result.canPrint&&!result.canSpend&&!result.canReuse)
+    assert.deepEqual(result.materials,[{kind:'3d',revision:4},{kind:'video',revision:3},{kind:'photo',revision:2}])
+    assert.doesNotMatch(JSON.stringify(result),/private-|sha256|adoptedSeal|actorId|campaignId|https?:|\btext\b/)
+    assert.deepEqual(await open(reviewer,{...reader,originals:async()=>null}),unavailable)
+    for(const change of [{sha256:'f'.repeat(64)},{revision:5},{permissionRevision:1},{reference:files[0].reference}]){
+      const replaced=structuredClone(library.materials)
+      Object.assign(replaced[0],change)
+      assert.deepEqual(await open(reviewer,{...reader,originals:async()=>({...library,materials:replaced})}),unavailable)
+    }
+    const stop=new AbortController()
+    assert.deepEqual(await open(reviewer,{permissions:async()=>({...rights,invalidated:stop.signal}),
+      originals:async()=>{stop.abort();return library}}),unavailable)
+    assert.deepEqual(await open(reviewer,{...reader,originals:async()=>{assetTime=at+3000;return library}}),unavailable)
+    assetTime=at
+    assert.deepEqual(await open(reviewer,{...reader,originals:async()=>{brandMatches=false;return library}}),unavailable)
+    brandMatches=true
+    assert.deepEqual([expenseReads,version],[0,6])
+    assert.deepEqual((await store.current(reviewer,campaignId))?.link,saved)
+  })
   const corrected=new AbortController()
   const order={...facts.order,...ref,source:'record' as const,offerId:id(763)}
   const sale={...costs.read().facts,order,bookedJpy:2533,returnedNetJpy:0}

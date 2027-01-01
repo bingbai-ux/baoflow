@@ -7,6 +7,7 @@ import { bindingRecord, stableRecord, validTime, type Assessment, type Binding }
 import { inspectProduction, readCampaignTask, type Campaign, type CampaignReader } from './campaign'
 import { campaignRecords, type CampaignRecords } from './campaign-records'
 import { checkCreativeCase, type CaseCreativeStore } from './case-creative'
+import { checkCreativeAssets, type CreativeAssetReader } from './creative-assets'
 import type { CreativePlanReader } from './creative-plan'
 import { databaseTime } from './clock'
 import type { Database, Transaction } from './crm-save'
@@ -283,12 +284,12 @@ export function createCreativeHandoff(store:CreativeStore|null=null,identify=sta
 // Only the case number is supplied by the caller. A missing resolver never
 // makes it a campaign number or enables the standalone exercise path.
 export function createCaseCreativeHandoff(store:CaseCreativeStore|null=null,identify=staffForLeads,
-  records?:CampaignRecords){
-  return handoff(store,identify,store,records)
+  records?:CampaignRecords,assets?:CreativeAssetReader){
+  return handoff(store,identify,store,records,assets)
 }
 
 function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:CaseCreativeStore|null,
-  records?:CampaignRecords){
+  records?:CampaignRecords,assets?:CreativeAssetReader){
   async function login(){
     const staff=await identify()
     check(staff&&canonicalId(staff.actor))
@@ -298,7 +299,7 @@ function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:C
     return Object.freeze({actorId:staff.actor,role} satisfies StaffScope)
   }
 
-  async function openRequest(input:string){
+  async function inspect(input:string){
     check(typeof window==='undefined'&&store&&canonicalId(input))
     const actor=await login()
     const scope=byCase&&await byCase.resolve(actor,input)
@@ -306,9 +307,18 @@ function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:C
     const id=scope?scope.campaignId:input
     const assigned=await store.current(actor,id)
     check(assigned)
+    const inspected=await inspectAssignment(actor,id,assigned,scope)
+    const confirm=()=>inspected.confirm(async()=>{
+      const current=await login()
+      check(current.actorId===actor.actorId&&current.role===actor.role)
+    })
+    return {actor,scope,id,assigned,inspected,confirm,store}
+  }
+
+  async function openRequest(input:string){
+    const {actor,scope,id,assigned,inspected,confirm,store}=await inspect(input)
     const {campaign:c}=assigned
     const {directorId,choice,production:work}=c
-    const inspected=await inspectAssignment(actor,id,assigned,scope)
     const {director,project,stage,history,edition,action,token,copy,link}=inspected
     // Verify the adopted edition and its full review history before reading
     // the director's media and cost records. Neither writer nor reviewer
@@ -327,10 +337,7 @@ function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:C
     },identify):null
     if(report)check(report.state===(work?'production':'brief'))
 
-    const {decide}=await inspected.confirm(async()=>{
-      const current=await login()
-      check(current.actorId===actor.actorId&&current.role===actor.role)
-    })
+    const {decide}=await confirm()
     recordsForCase?.confirm()
     const view={...limits,state:stage,action,version:action?token:null,option:choice.option,
       purpose:choice.purpose,brandVersion:choice.brandVersion,specRevision:choice.specRevision,
@@ -347,6 +354,20 @@ function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:C
   }
 
   return {
+    async materials(id:string){
+      const restricted={...limits,canPrint:false,canReuse:false} as const
+      try{
+        check(byCase&&assets)
+        const {actor,scope,assigned,inspected,confirm}=await inspect(id)
+        const {stage,project,copy}=inspected
+        check(stage==='adopted'&&scope&&project?.media&&copy)
+        const verify=await checkCreativeAssets(assets,actor,scope,assigned,copy.binding.stamp,project.media)
+        const {validate}=await confirm()
+        const at=await databaseTime(scope.ownerDb)
+        validate(at)
+        return {...restricted,...verify(at)}
+      }catch{return {...restricted,state:'hold'} as const}
+    },
     async open(id:string){
       try{return (await openRequest(id)).view}catch{return held}
     },

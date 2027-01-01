@@ -1,0 +1,109 @@
+// Private metadata only. An adopted text, print proof, sample or QC image
+// does not confer permission to use the material in a campaign.
+import type { StaffScope } from '../contracts/work'
+import { artworkDigest } from '../process/artwork'
+import { stableRecord } from './archive'
+import { checkAssignedBrand, type BrandReader } from './brand-library'
+import type { CaseCreativeStore } from './case-creative'
+import { databaseTime } from './clock'
+import { withinRights } from './editorial'
+import { requireActive } from './job-store'
+import type { CreativeChoice } from './marketing'
+
+type Scope=NonNullable<Awaited<ReturnType<CaseCreativeStore['resolve']>>>
+type Assignment=NonNullable<Awaited<ReturnType<CaseCreativeStore['current']>>>
+type Reference=NonNullable<Awaited<ReturnType<BrandReader>>>['materials'][number]
+type Subject=Pick<CreativeChoice,'sku'|'specRevision'|'purpose'|'brandVersion'>&Readonly<{
+  clientId:string;brandId:string|null;dealId:string;medium:string;campaignId:string;revision:number
+  writerId:string;reviewerId:string;directorId:string;requestId:string;draftRevision:number
+  adoptedVersion:number;adoptedSeal:string
+}>
+type Material=Pick<Reference,'reference'|'revision'>&Readonly<{
+  kind:'photo'|'video'|'3d';sha256:string;permissionRevision:number
+}>
+type Grant=Material & Pick<Reference,'validUntil'|'approved'>&Readonly<{use:'internal-review'}>
+type RecordSet<T>=Readonly<{subject:Subject;materials:readonly T[];invalidated:AbortSignal}>
+
+// Resolve the actual current editions in the private library separately
+// from the operator's rights. A withdrawal (including subsequent restoration)
+// must revoke the old signal and advance the permission revision.
+export interface CreativeAssetReader {
+  permissions(actor:StaffScope,dealId:string,campaignId:string):
+    Promise<RecordSet<Grant>&{readonly actorId:string}|null>
+  originals(actor:StaffScope,dealId:string,campaignId:string):Promise<RecordSet<Material>|null>
+}
+
+function check(ok:unknown):asserts ok{
+  if(!ok)throw Error('制作素材の利用範囲と採用版を確認してください')
+}
+function pin(row:RecordSet<Material>,expected:Subject){
+  const {invalidated}=row,stamp=stableRecord(row)
+  check(Array.isArray(row.materials)&&row.materials.length&&stableRecord(row.subject)===stableRecord(expected))
+  const current=()=>{
+    requireActive(invalidated)
+    check(row.invalidated===invalidated&&stableRecord(row)===stamp)
+  }
+  current()
+  return current
+}
+
+// The enclosing case read verifies the recorded adoption, live permissions,
+// independent reviewer and owner login again before calling the final check.
+export async function checkCreativeAssets(reader:CreativeAssetReader,actor:StaffScope,scope:Scope,
+  assigned:Assignment,binding:string,media:{medium:string;validUntil:string}){
+  const {link,version:adoptedVersion,writerId,reviewerId,campaign}=assigned
+  check(typeof window==='undefined'&&link?.stage==='adopted')
+  const {choice,id:campaignId,directorId,revision}=campaign
+  check(actor.role==='sales'?actor.actorId===writerId:actor.role==='admin'&&
+    (actor.actorId===reviewerId||actor.actorId===directorId))
+  const {target,source,ownerDb}=scope
+  const {dealId,lead:{clientId}}=target
+  const {sku,specRevision,purpose,brandVersion}=choice
+  const {requestId,revision:draftRevision,seal:adoptedSeal}=link.edition
+  const {record,product}=await source.current()
+  check(stableRecord([record,product])===binding)
+  const brandId=record.evidence.brand_id
+  const subject={sku,specRevision,purpose,brandVersion,clientId,brandId,dealId,medium:media.medium,
+    campaignId,revision,writerId,reviewerId,directorId,requestId,draftRevision,adoptedVersion,adoptedSeal}
+  const confirmBrand=()=>checkAssignedBrand(ownerDb,writerId,target,brandId)
+  await confirmBrand()
+  const rights=await reader.permissions(actor,dealId,campaignId)
+  check(rights&&rights.actorId===actor.actorId)
+  const currentRights=pin(rights,subject)
+  const at=await databaseTime(ownerDb)
+  const permitted=new Map<string,Grant>()
+  let validUntil=choice.validUntil
+  function expires(limit:string){
+    check(withinRights(limit,at))
+    if(Date.parse(limit)<Date.parse(validUntil))validUntil=limit
+  }
+  expires(choice.validUntil)
+  expires(media.validUntil)
+  for(const item of rights.materials){
+    check(item.approved===true&&item.use==='internal-review'&&['photo','video','3d'].includes(item.kind)&&
+      typeof item.reference==='string'&&item.reference.trim()&&!permitted.has(item.reference)&&
+      Number.isSafeInteger(item.revision)&&item.revision>0&&typeof item.sha256==='string'&&artworkDigest.test(item.sha256)&&
+      Number.isSafeInteger(item.permissionRevision)&&item.permissionRevision>0)
+    expires(item.validUntil)
+    permitted.set(item.reference,item)
+  }
+  currentRights()
+  const files=await reader.originals(actor,dealId,campaignId)
+  check(files)
+  const currentFiles=pin(files,subject)
+  const materials=Array.from(files.materials,item=>{
+    const grant=permitted.get(item.reference)
+    check(grant&&grant.kind===item.kind&&grant.sha256===item.sha256&&grant.revision===item.revision&&
+      grant.permissionRevision===item.permissionRevision)
+    permitted.delete(item.reference)
+    return {kind:item.kind,revision:item.revision}
+  })
+  check(!permitted.size)
+  await confirmBrand()
+  return (now:number)=>{
+    currentRights()
+    currentFiles()
+    check(now>=at&&withinRights(validUntil,now))
+    return {state:'available',use:'internal-review',adoptedRevision:draftRevision,validUntil,materials} as const
+  }
+}
