@@ -80,10 +80,11 @@ function Recheck({reset}:{reset:()=>void}){
       .creative-sample .review-values summary b {display:inline-flex;align-items:center;gap:3px;margin-left:auto;color:var(--active);font-weight:550}
       .creative-sample .review-values[open] summary svg {transform:rotate(180deg)}
       .creative-sample .review-values h3 {margin:4px 0 6px;font-size:13px}
-      .creative-sample .review-values dl {margin:0 0 14px;padding:0}
+      .creative-sample .review-values dl {display:block;margin:0 0 14px;padding:0}
       .creative-sample .review-values dl>div {display:flex;justify-content:space-between;align-items:baseline;gap:10px;padding-block:6px;line-height:1.55}
       .creative-sample .review-values dl>div+div {border-top:var(--rule)}
-      .creative-sample .review-values dd {margin:0;white-space:nowrap;font-weight:550;font-variant-numeric:tabular-nums}
+      .creative-sample .review-values dt {min-width:0}
+      .creative-sample .review-values dd {flex-shrink:0;margin:0;white-space:nowrap;font-weight:550;font-variant-numeric:tabular-nums}
       .creative-sample .review-values dd svg {display:inline;vertical-align:middle;color:var(--active);margin-right:3px}
       .creative-sample .steps {margin:20px 0 6px;padding:0;list-style:none}
       .creative-sample .steps li {display:flex;align-items:flex-start;gap:12px;position:relative;min-height:60px}
