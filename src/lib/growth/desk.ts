@@ -124,7 +124,7 @@ class Unassigned extends Error {}
 export function createSalesDesk(services:DeskServices,identify:()=>Promise<Principal|null>=staffForLeads,caseUse?:CaseUse){
   if(typeof window!=='undefined')throw Error('営業受付はサーバー専用です')
   const claimed=services.claimed && structuredClone(services.claimed)
-  async function attach(requestId:string,expected?:string,preparing=false){
+  async function attach(requestId:string,expected?:string,preparing=false,history?:Receipt){
     const staff=await identify()
     if(!staff||!canonicalId(staff.actor)||(expected&&staff.actor!==expected))throw new Unassigned()
     const actorId=staff.actor
@@ -170,12 +170,30 @@ export function createSalesDesk(services:DeskServices,identify:()=>Promise<Princ
     // A new preparation validates a running lease. A replay reopens a
     // completed job instead. Observe the same lookup without polling again.
     let running=false,attempt:number|undefined
+    let historyPin:AbortSignal|undefined
     const pinReviewer:ReviewerCheck=async tx=>{
       const pin=await services.reviewRequest?.(reviewerId,dealId,tx)
       if(!pin||typeof pin==='string'||pin.requestId!==requestId)throw new Unassigned()
+      if(history){
+        const latest=await assignedCaseDraft(tx,dealId,ownerId)
+        if(!latest||stableRecord(latest)!==stableRecord(history)||!matchesIntake(latest,target))
+          throw new Unassigned()
+        historyPin=pin.revoked
+      }
       return pin.revoked
     }
-    const source:SalesSource={...reader,archive,...salesClock(ownerDb),
+    // Keep SalesFlow's checks, including its final atomic CRM read. The
+    // owner cannot borrow the reviewer's role or bypass a missing pin.
+    const store:GrowthArchive=history?{
+      ...archive,observe:archive.observe.bind(archive),read:archive.read.bind(archive),
+      forCrm(target,actor){
+        const access=archive.forCrm!(target,actor)
+        const read=access.readAssigned?.bind(access)
+        if(!read)throw new Unassigned()
+        return {...access,read:binding=>read(binding,pinReviewer)}
+      },
+    }:archive
+    const source:SalesSource={...reader,archive:store,...salesClock(ownerDb),
       initialAssignment:preparing?pinReviewer:undefined,
       reviewAssignment:caseUse&&role==='admin'?pinReviewer:undefined,
       async current(){
@@ -249,7 +267,8 @@ export function createSalesDesk(services:DeskServices,identify:()=>Promise<Princ
       draftInput(product,record,'sales',engine.policy.knowledge,source.now())
       return version===source.authorizationStamp()&&active.authorizationStamp()===version
     }
-    return {flow,scope,event,reserved,sawRunning:()=>running,attempt:()=>attempt,key:stableRecord([event,reader.crmTarget,ownerId,reviewerId])}
+    return {flow,scope,event,reserved,archive,assigned:()=>historyPin?.aborted===false,
+      sawRunning:()=>running,attempt:()=>attempt,key:stableRecord([event,reader.crmTarget,ownerId,reviewerId])}
   }
 
   async function run(command:Command|{action:'prepare';requestId:string}){
@@ -316,6 +335,19 @@ export function createSalesDesk(services:DeskServices,identify:()=>Promise<Princ
   }
   return {
     execute,
+    // Internal case lookup only. No browser command, draft opening or
+    // assessment details. An unconfirmed result never identifies a person.
+    async brandReview(row:Receipt){
+      if(caseUse!=='status'||row.status!=='done'||row.result_id!==row.draft_id||
+        !services.reviewRequest)return null
+      const first=await attach(row.draft_id)
+      if(first.scope.role!=='sales')return null
+      const current=await attach(row.draft_id,first.scope.actorId,false,row)
+      if(current.key!==first.key||current.archive!==first.archive||current.scope.role!=='sales')return null
+      const result=await current.flow.brandReview(current.event,current.scope)
+      if(result.state!=='recorded'||!current.assigned())return null
+      return {state:'recorded',decision:result.decision,...restrictions,canReuse:false} as const
+    },
     // Internal case reader only. Never prepare or retry a job on lookup.
     async reserved(row:Receipt){
       if(caseUse!=='status'||(row.status!=='running'&&row.status!=='review'))return false

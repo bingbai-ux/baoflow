@@ -4,7 +4,7 @@ import { dateInJapan } from '../leads/lead'
 import { AgentExercise, checkDraft, remainingLease, requireTool, type DraftReader, type ExerciseModel } from './engine'
 import { assess, canonicalId, requireAssignment, requireConsent, type LeadEvent, type Opportunity, type Assignment } from './lead'
 import { draftInput, renderPlan, withinRights, type DraftInput } from './editorial'
-import { requireReview, type Review } from './review'
+import { conditions, requireReview, type Review } from './review'
 import { companyBrief, type CompanyResearch } from './account'
 import type { CrmTarget } from './crm'
 import type { salesClock } from './clock'
@@ -320,13 +320,15 @@ export class SalesFlow {
       ...(this.#crm?{crmTarget:this.#crm}:{})}
   }
 
-  async #restore(event:LeadEvent,scope:StaffScope,input:DraftInput,binding:Binding,stored:Saved){
+  async #checkedReceipt<T>(event:LeadEvent,scope:StaffScope,input:DraftInput,binding:Binding,stored:Saved,
+    project:(history:Assessment[])=>T,historyAuthorization?:string){
     const {job}=binding
     if(this.#current || stored.draft.requestId!==job.request_id || stored.draft.writerId!==job.owner_id ||
        stored.draft.revision!==job.revision || stored.draft.assignment!==this.assignment ||
        stored.draft.text!==renderPlan(input,{topic:input.signal??input.purpose},!!stored.prior))
       throw Error('保全済みの原稿と版を照合してください')
-    const first=this.#crm && {authorization:this.#authorization(),version:receiptVersion(stored)}
+    const first=(this.#crm||historyAuthorization) &&
+      {authorization:historyAuthorization??this.#authorization(),version:receiptVersion(stored)}
     checkDraft(await this.source.lookup(job),job,stored.attempt)
     const validUntil=await this.#confirm(event,scope,binding.stamp,scope.role==='admin')
     if(first){
@@ -338,7 +340,11 @@ export class SalesFlow {
       if(!latest?.times || !stored.times || latest.times.read<stored.times.read ||
           receiptVersion(latest)!==first.version)
         throw Error('保存済みの原稿・審査・引渡しが変わりました。受付を開き直してください')
-      if(this.#authorization()!==first.authorization || !withinRights(validUntil,this.#decisionTime())){
+      const now=this.#decisionTime()
+      if(historyAuthorization&&(!receiptInOrder(latest)||!inOrder(latest.draft,latest.assessment,now)||
+          receiptVersion(stored)!==first.version))throw Error(timeHold)
+      if(this.#authorization()!==first.authorization || !withinRights(validUntil,now) ||
+         (historyAuthorization&&!withinRights(validUntil,latest.times.read))){
         await this.#withdraw(job)
         throw new AuthorizationChanged()
       }
@@ -351,10 +357,40 @@ export class SalesFlow {
         (stored.assessment && stored.assessment.requestId!==job.request_id) ||
         history.some(row=>row.reviewerId!==binding.reviewerId) || this.engine.stopped || this.#current)
       throw Error('保全済みの審査記録を照合してください')
-    const draft=Object.freeze(stored.draft)
-    this.#history.push(...history.map(freezeReview))
-    this.#current={binding,event:structuredClone(event),draft,attempt:stored.attempt}
-    return draft
+    return project(history)
+  }
+
+  #restore(event:LeadEvent,scope:StaffScope,input:DraftInput,binding:Binding,stored:Saved){
+    return this.#checkedReceipt(event,scope,input,binding,stored,history=>{
+      const draft=Object.freeze(stored.draft)
+      this.#history.push(...history.map(freezeReview))
+      this.#current={binding,event:structuredClone(event),draft,attempt:stored.attempt}
+      return draft
+    })
+  }
+
+  // Fresh server-side owner read. Never open a draft on this flow or carry
+  // an earlier revision's verdict across a change of purpose or guide.
+  async brandReview(event:LeadEvent,scope:StaffScope){
+    const restricted={canReuse:false,canContact:false,canOrder:false} as const
+    const held={...restricted,state:'hold'} as const
+    try{
+      if(typeof window!=='undefined'||!this.#archive||this.#current||scope.role!=='sales')return held
+      const selected=structuredClone(event),owner=structuredClone(scope)
+      const authorization=this.#authorization()
+      const {record,input,stamp}=await this.#read(selected,owner)
+      const binding=this.#binding(jobFor(selected,owner),stamp,record)
+      const stored=await this.#saved(binding)
+      if(!stored?.assessment||!receiptInOrder(stored))return held
+      return await this.#checkedReceipt(selected,owner,input,binding,stored,history=>{
+        const verdict=history.at(-1)
+        if(verdict?.requestId!==selected.eventId||scope.role!==owner.role||scope.actorId!==owner.actorId||
+           stableRecord(event)!==stableRecord(selected))
+          return held
+        return {...restricted,state:'recorded',assignment:this.assignment,revision:selected.revision,
+          decision:verdict.decision,unconfirmed:conditions.filter(([key])=>!verdict.checks[key]).map(([key])=>key)} as const
+      },authorization)
+    }catch{return held}
   }
 
   // No generation, lease claim or owner impersonation on the read path.

@@ -266,6 +266,11 @@ export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:
       if(role!=='admin'||typeof check!=='function')throw Error('審査担当を照合してください')
       return crmDecisions(db,storage,fixed,{actorId,role},check)
     },
+    async readAssigned(b,check){
+      if(role!=='sales'||actorId!==b.job.owner_id||typeof check!=='function')
+        throw Error('営業本人と審査割当を照合してください')
+      return crmDecisions(db,storage,fixed,{actorId,role},check).read(b)
+    },
     async read(b){
       b=structuredClone(b)
       if(!((role==='sales'&&actorId===b.job.owner_id)||(role==='admin'&&actorId===b.reviewerId)))

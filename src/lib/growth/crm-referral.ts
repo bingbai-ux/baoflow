@@ -81,7 +81,8 @@ function reason(row:Row){
   return '案件の指定版と紹介先・配分の独立した審査記録を照合してください'
 }
 
-async function readSource(db:Reader,actor:StaffScope,dealId:string,source?:Proof|null|(()=>Proof|null)){
+async function readSource(db:Reader,actor:StaffScope,dealId:string,source?:Proof|null|(()=>Proof|null),
+  refresh?:()=>Promise<Reader>){
   requireTool('sales','read-lead')
   const {role,actorId}=actor
   if(typeof window!=='undefined'||role!=='sales'||![actorId,dealId].every(canonicalId))
@@ -90,11 +91,11 @@ async function readSource(db:Reader,actor:StaffScope,dealId:string,source?:Proof
   const supplied=pin(typeof source==='function'?null:source)
   const allocation=typeof source==='function'
   const compare=allocation||(supplied.authority instanceof ReferralAuthority&&supplied.review?.kind==='allocated')
-  async function read(reviewerId?:string){
+  async function read(connection:Reader,reviewerId?:string){
     const sql=query(compare,allocation,!!reviewerId)
     let result
     try{
-      result=await db.query<Row & {reviewerActive?:boolean}>(sql,
+      result=await connection.query<Row & {reviewerActive?:boolean}>(sql,
         reviewerId?[dealId,actorId,reviewerId]:[dealId,actorId])
     }catch{throw new CrmReadError('unavailable')}
     const r=result.rows[0]
@@ -117,7 +118,7 @@ async function readSource(db:Reader,actor:StaffScope,dealId:string,source?:Proof
   }
   // Check the authenticated owner and CRM permission before consulting
   // a staff-side allocation reader. Keep the supplied proof pinned.
-  const initialRow=await read()
+  const initialRow=await read(db)
   const before=stableRecord(initialRow)
   const {proof,authority,review}=typeof source==='function'
     ?pin(initialRow.check==='verify'&&initialRow.basis===true?source():null):supplied
@@ -130,7 +131,7 @@ async function readSource(db:Reader,actor:StaffScope,dealId:string,source?:Proof
   // Only query the selected reviewer on the owner's connection after the
   // independent evidence passed. Never take the directory role from that evidence.
   const reviewerId=allocation&&initial&&review?.kind==='allocated'?review.reviewerId:undefined
-  const {reviewerActive,...current}=await read(reviewerId)
+  const {reviewerActive,...current}=await read(refresh?await refresh():db,reviewerId)
   if(before!==stableRecord(current))throw new CrmReadError('mismatch')
   const eligible=!allocation||(!!reviewerId&&reviewerActive===true)
   return {current,review:initial&&eligible&&confirmed()?structuredClone(review):null}
@@ -138,8 +139,8 @@ async function readSource(db:Reader,actor:StaffScope,dealId:string,source?:Proof
 
 // A sales-only pointer. Even #9's verify (or no candidate) does not supply
 // the separate ReferralReview / ReferralAuthority required by outcome.ts.
-export async function readCrmReferral(db:Reader,actor:StaffScope,dealId:string){
-  const {current}=await readSource(db,actor,dealId)
+export async function readCrmReferral(db:Reader,actor:StaffScope,dealId:string,refresh?:()=>Promise<Reader>){
+  const {current}=await readSource(db,actor,dealId,undefined,refresh)
   return {
     status:'hold',source:current.source,leadVersion:current.version,evidenceVersion:current.evidenceVersion,
     selectedRevision:current.selected,latestRevision:current.latest||null,retiredForNew:current.retired,

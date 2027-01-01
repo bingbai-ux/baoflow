@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { PGlite } from '@electric-sql/pglite'
+import { createClient } from '@supabase/supabase-js'
+import { createCaseInbox } from '../src/lib/growth/case-inbox'
 import { CrmReadError } from '../src/lib/growth/crm'
 import { compareCrmReferral, readCrmAllocation, readCrmReferral } from '../src/lib/growth/crm-referral'
 import { partnerShare, projectOutcome, ReferralAuthority, type Outcome, type ReferralReview } from '../src/lib/growth/outcome'
@@ -36,6 +38,107 @@ test('G03 | #9の案件だけで参照版と保留根拠を確認。紹介・代
       await db.exec('begin')
       try{await run(await scenario(source))}finally{await db.exec('rollback')}
     })
+    const client=createClient('https://referral.invalid','local-only',{accessToken:async()=>null,
+      global:{fetch:async()=>assert.fail('紹介の確認に外部照会は不要')}})
+    const login=async()=>({actor:sales.actorId,db:client})
+    const access={ownerDb:async(actor:string)=>actor===sales.actorId?db:null}
+    const inbox=createCaseInbox(access,login)
+    const denied={status:'hold',canContact:false,canOrder:false,canPay:false}
+    const blocked=(reason:string)=>({...denied,reason,next:null})
+    const proposed=(source:Source,selectedRevision:number|null,next:string)=>
+      ({...denied,source,selectedRevision,cancelledRevision:null,next})
+    const waiting='受注前の候補です。契約後に対象期間を照合します。'
+    const verify='案件の指定版と紹介先・配分の独立した審査記録を照合してください'
+    await check('案件番号だけで本人の代行候補を確認。別案件の版・新規停止・個別取消を混同しない','agency',async c=>{
+      const read=(key=c.dealId)=>inbox.referralTask(key)
+      assert.deepEqual(await read(),proposed('agency',null,'紹介・代行の条件が未登録です'))
+      await c.terms()
+      assert.deepEqual(await read(),proposed('agency',null,'この案件の条件版が未指定です'))
+      await c.assign('1')
+      const other=await c.sibling()
+      await c.terms('including_repeats')
+      await c.assign('2',other)
+      await c.save({action:'retire',note:'新規のみ停止'})
+      const history=()=>db.query('select version,term_revision,action from sales_lead_events order by version')
+      const before=await history()
+      assert.deepEqual(await read(),proposed('agency',1,waiting))
+      assert.deepEqual(await read(other),proposed('agency',2,waiting))
+      assert.deepEqual(await history(),before)
+      await c.cancel()
+      assert.deepEqual(await read(),{...blocked('cancelled'),source:'agency',selectedRevision:null,cancelledRevision:1})
+      assert.deepEqual(await read(other),proposed('agency',2,waiting))
+      await c.stop()
+      assert.deepEqual(await read(),blocked('permission'))
+      assert.deepEqual(await read(other),blocked('permission'))
+    })
+    await check('紹介先・審査者の割当や報酬を推定しない。独立審査と初回限定の確認は各1件','referral',async c=>{
+      await c.terms()
+      await c.assign('1')
+      await c.agreement()
+      assert.deepEqual(await inbox.referralTask(c.dealId),proposed('referral',1,verify))
+      const other=await c.sibling()
+      await c.agreement(other)
+      assert.deepEqual(await inbox.referralTask(c.dealId),
+        proposed('referral',1,'初回限定です。先行または同日の受注を確認してください。'))
+      assert.deepEqual(await inbox.referralTask(other),proposed('referral',null,'この案件の条件版が未指定です'))
+    })
+    await check('紹介の確認は案件の営業本人だけ。相談番号・管理者・別の営業・許諾不明は候補も非開示','referral',async c=>{
+      await c.terms()
+      await c.assign('1')
+      assert.deepEqual(await inbox.referralTask(c.currentLead().leadId),blocked('mismatch'))
+      assert.deepEqual(await createCaseInbox(null,login).referralTask(c.dealId),blocked('unavailable'))
+      assert.deepEqual(await createCaseInbox(access,async()=>null).referralTask(c.dealId),blocked('unassigned'))
+      await c.unknown()
+      assert.deepEqual(await inbox.referralTask(c.dealId),blocked('permission'))
+      await db.exec('reset role')
+      await db.query("insert into profiles values($1,'sales','合成・別担当')",[id(960)])
+      await db.exec('set role authenticated')
+      for(const actor of [reviewer.actorId,id(960)]){
+        await db.query("select set_config('test.actor',$1,true)",[actor])
+        const other=createCaseInbox({ownerDb:async()=>db},async()=>({actor,db:client}))
+        assert.deepEqual(await other.referralTask(c.dealId),blocked('mismatch'))
+      }
+    })
+    for(const change of ['本人','ログアウト','本人交替','別接続','役割変更','移管','許諾停止','読取障害','取消','条件追加'])
+      await check('案件の紹介を2回の照合で確認 | '+change,'referral',async c=>{
+        await c.terms()
+        await c.assign('1')
+        await c.agreement()
+        let logins=0,connections=0
+        const reads=[0,0]
+        const reader=createCaseInbox({async ownerDb(actor){
+          assert.equal(actor,sales.actorId)
+          const index=connections++
+          if(index===1&&change==='別接続')await db.query("select set_config('test.actor',$1,true)",[reviewer.actorId])
+          return {async query<T>(sql:string,args:(string|number)[]){
+            reads[index]++
+            assert.deepEqual(args,[c.dealId,sales.actorId])
+            assert.doesNotMatch(sql,/bao_jobs|test_growth|reviewerActive|attribution/)
+            if(index===1&&change==='読取障害')throw Error('非公開の接続診断')
+            return db.query<T>(sql,args)
+          }}
+        }},async()=>{
+          if(++logins===2){
+            if(change==='ログアウト')return null
+            if(change==='本人交替')return {actor:reviewer.actorId,db:client}
+            if(change==='役割変更'){
+              await db.exec('reset role')
+              await db.query("update profiles set role='admin' where id=$1",[sales.actorId])
+              await db.exec('set role authenticated')
+            }
+            if(change==='移管')await c.save({action:'follow',...nextFollow,owner_id:reviewer.actorId,note:'合成移管'})
+            if(change==='許諾停止')await c.stop()
+            if(change==='取消')await c.cancel()
+            if(change==='条件追加')await c.terms('including_repeats')
+          }
+          return login()
+        })
+        const result=await reader.referralTask(c.dealId)
+        const switched=change==='ログアウト'||change==='本人交替'
+        assert.deepEqual([logins,connections,reads],[2,switched?1:2,[1,switched?0:1]])
+        assert.deepEqual(result,change==='本人'?proposed('referral',1,verify):
+          blocked(change==='許諾停止'?'permission':change==='読取障害'?'unavailable':'mismatch'))
+      })
     // Independent, synthetic review. Use the transaction's clock and the
     // recorded identifiers, never copy the current CRM term into its proof.
     async function reviewFor(c:Case){

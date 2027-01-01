@@ -45,6 +45,8 @@ export type ReviewerCheck=(tx:Parameters<typeof readCrmFields>[0])=>Promise<Abor
 type Decisions=Pick<GrowthArchive,'read'|'assess'|'decide'>
 export type CrmDecisions=Decisions & {
   forReviewer(check:ReviewerCheck):Decisions
+  // Owner-only historical read. No authority to assess or hand off.
+  readAssigned?(binding:Binding,check:ReviewerCheck):Promise<Saved|null>
   finishAssigned(entry:Reservation,draft:Draft,used:number,check:ReviewerCheck):Promise<void>
 }
 
