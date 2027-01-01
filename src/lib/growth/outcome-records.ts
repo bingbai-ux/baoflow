@@ -40,28 +40,37 @@ const same=(a:unknown,b:unknown)=>stableRecord(a)===stableRecord(b)
 // This entry requires a verified administrator-only projection in addition
 // to the statement. Never call the CRM login to fetch accounting records,
 // infer missing costs or replace a corrected sale with a bank movement.
+export function connectCostedAccounting(base:OutcomeRecords['accounting'],costs:CostSource):OutcomeRecords['accounting']{
+  return {
+    revision:(...args)=>base.revision(...args),
+    async statement(actor,dealId,period){
+      try{
+        check(typeof window==='undefined'&&actor.role==='admin'&&costs)
+        const report=await base.statement(actor,dealId,period)
+        check(report&&report.directorId===actor.actorId&&report.ref.dealId===dealId&&same(report.period,period))
+        const {ref,invoiceRevision,revision,invalidated}=report
+        const stamp=stableRecord(report)
+        requireActive(invalidated)
+        const verified=await readAssignedCosts(costs,actor,{ref,invoiceRevision,period,statementRevision:revision})
+        check(verified&&verified.lines.length===report.lines.length&&
+          await base.revision(actor,dealId,period)===revision&&report.invalidated===invalidated&&stamp===stableRecord(report))
+        requireActive(invalidated,verified.invalidated)
+        for(const [i,line] of report.lines.entries()){
+          const cost=verified.lines[i]
+          check(cost.state==='confirmed'&&cost.quoteId===line.quote_id&&cost.priceRevision===line.price_revision&&
+            cost.costJpy===line.costJpy)
+        }
+        return {...report,invalidated:AbortSignal.any([invalidated,verified.invalidated])}
+      }catch{return null}
+    },
+  }
+}
+
+// The accounting owner can reconcile a statement independently. The
+// integrated reader must additionally bind the real salesperson before
+// reporting attribution or profit. Neither path creates an owner login.
 export function connectCostedOutcomeRecords(records:OutcomeRecords,costs:CostSource):CaseOutcomeReader{
-  const base=connectOutcomeRecords(records)
-  return {...base,async statement(actor,dealId,period){
-    try{
-      check(typeof window==='undefined'&&actor.role==='admin'&&costs)
-      const report=await base.statement(actor,dealId,period)
-      check(report&&report.directorId===actor.actorId&&report.ref.dealId===dealId&&same(report.period,period))
-      const {ref,invoiceRevision,revision,invalidated}=report
-      const stamp=stableRecord(report)
-      requireActive(invalidated)
-      const verified=await readAssignedCosts(costs,actor,{ref,invoiceRevision,period,statementRevision:revision})
-      check(verified&&verified.lines.length===report.lines.length&&
-        await base.revision(actor,dealId,period)===revision&&report.invalidated===invalidated&&stamp===stableRecord(report))
-      requireActive(invalidated,verified.invalidated)
-      for(const [i,line] of report.lines.entries()){
-        const cost=verified.lines[i]
-        check(cost.state==='confirmed'&&cost.quoteId===line.quote_id&&cost.priceRevision===line.price_revision&&
-          cost.costJpy===line.costJpy)
-      }
-      return {...report,invalidated:AbortSignal.any([invalidated,verified.invalidated])}
-    }catch{return null}
-  }}
+  return {...connectOutcomeRecords(records),...connectCostedAccounting(records.accounting,costs)}
 }
 
 export function connectOutcomeRecords(records:OutcomeRecords):CaseOutcomeReader{
