@@ -1,5 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { ApprovedOrder, OrderRef } from '../contracts/operations'
+import type { ClientScope } from '../contracts/work'
 import { readPages } from '../supabase/read-pages'
 import { amount, check, id, isoDay, stableSnapshot } from './check'
 import { formatUsdUnits, usdUnits } from '../factory-workflow/types'
@@ -145,6 +146,57 @@ export async function readOpenInstalmentBase(db:SupabaseClient,dealId:string,asO
       revision:scope.revision,invoiceId:bill.invoiceId,approvalId:bill.quoteId,quoteId,variantId,
       specRevision:String(q.spec_revision),priceRevision:signed.price_revision,openJpy:bill.totalJpy,canPay:false} as const
   }catch{return {state:'held',canPay:false} as const}
+}
+
+type Unpaid=Extract<Awaited<ReturnType<typeof readOpenInstalmentBase>>,{state:'read'}>
+type BalanceIssue=Readonly<{
+  owner:ClientScope;asOf:string;balanceRevision:number;record:Unpaid;invalidated:AbortSignal
+}>
+
+// Existing invoice-side owner. Resolve the current publication independently
+// of the lender and cart. Revoke on assignment, report, receipt, refund or
+// correction, including a return to the previous outstanding amount.
+export interface OpenBalanceIssuer {
+  current(owner:ClientScope,dealId:string):Promise<BalanceIssue|null>
+}
+
+// Private input to the portal's comparison. The caller still checks the
+// customer's current agreement, offer and permissions on each side of the
+// read. No staff session or evidence of payments goes into the response.
+export function bindOpenInstalmentBalance(client:SupabaseClient,staff:SupabaseClient,issuer:OpenBalanceIssuer|null){
+  return async function balance(buyer:ClientScope,dealId:string){
+    if(typeof window!=='undefined'||!issuer||client===staff||!id(dealId))return null
+    try{
+      const {current}=issuer
+      const asOf=todayInJapan()
+      const owner=Object.freeze({...buyer})
+      check(owner.role==='client'&&id(owner.actorId)&&id(owner.clientId),reason)
+      async function assigned(){
+        const login=await client.auth.getUser()
+        check(!login.error&&login.data.user?.id===owner.actorId,reason)
+        const {error,data}=await client.from('profiles').select('id,role,client_id').eq('id',owner.actorId).single()
+        check(!error&&data?.id===owner.actorId&&data.role==='client'&&data.client_id===owner.clientId,reason)
+      }
+      await assigned()
+      const first=await current.call(issuer,owner,dealId)
+      check(first&&first.invalidated instanceof AbortSignal&&!first.invalidated.aborted,reason)
+      const {invalidated,...entry}=first
+      const publication=structuredClone(entry),{balanceRevision,record:issued}=publication
+      check(same(owner,publication.owner)&&publication.asOf===asOf&&amount(balanceRevision,1)&&
+        issued.state==='read'&&issued.order.clientId===owner.clientId&&issued.order.dealId===dealId&&
+        issued.assignedId!==owner.actorId&&issued.canPay===false,reason)
+      const record=await readOpenInstalmentBase(staff,dealId,asOf)
+      check(record.state==='read'&&same(record,issued)&&!invalidated.aborted,reason)
+      await assigned()
+      const final=await current.call(issuer,owner,dealId)
+      check(final&&final.invalidated instanceof AbortSignal&&issuer.current===current&&todayInJapan()===asOf,reason)
+      const {invalidated:confirmed,...latest}=final
+      const live=AbortSignal.any([invalidated,confirmed])
+      check(!live.aborted&&same(owner,buyer)&&first.invalidated===invalidated&&
+        same(publication,latest)&&same(first,{...publication,invalidated}),reason)
+      return {record,balanceRevision,invalidated:live}
+    }catch{return null}
+  }
 }
 
 // Private source for the assigned administrator's collection review. The

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { readCustomerReceipts } from '../src/lib/finance/customer-receipts'
-import { order100, sales } from './fixtures/standard-cup'
+import { todayInJapan } from '../src/lib/process/stages'
+import { bindOpenInstalmentBalance, readCustomerReceipts, readOpenInstalmentBase } from '../src/lib/finance/customer-receipts'
+import { buyer, order100, sales } from './fixtures/standard-cup'
 
 const {dealId,clientId,agreementId,seq}=order100
 const ref={dealId,clientId,agreementId,seq}
@@ -182,4 +183,46 @@ test('read every page and recheck the assigned staff, refund and declarations ev
   assert.equal((await read(x,(data,t,n)=>{
     if(t==='client_payment_reports'&&n===2)data.client_payment_reports.pop()
   })).state,'held')
+})
+
+// Use the existing authenticated staff projection. No synthetic bank details
+// or observations are delegated to the buyer.
+test('C07 担当者が同じ請求の未収を確認し、別会社・旧残高版・入金申告と撤回を保留',async()=>{
+  const rows=example()
+  rows.client_payment_reports=[]
+  rows.client_payment_receipts=[]
+  rows.summary[1].payment_totals={gross_jpy:'0',refund_jpy:'0',net_jpy:'0'}
+  const [signed]=rows.order_agreements[0].lines
+  const {db}=connect(Object.assign(rows,{
+    deal_quotes:[{id:'q1',deal_id:dealId,status:'approved',variant_id:'cup1',spec_revision:'cup',price_revision:'rev1',
+      quantity:100,quantity_unit:'個',selling_price_jpy:'25.33',total_billing_jpy:'2533',total_billing_tax_jpy:'2787'}],
+    deal_product_variants:[{id:'cup1',product_id:'cup',spec_revision:'cup',quantity_unit:'個'}],
+    price_offers:[{id:'offer',deal_id:dealId,status:'approved',round:1,offeredRound:1,choices:['q1'],revision:'D1',
+      rate:10,items:[{product_id:'cup',options:[{...signed,spec_revision:'cup',tax_jpy:2787}]}]}],
+  }))
+  const asOf=todayInJapan(),record=await readOpenInstalmentBase(db,dealId,asOf)
+  assert.ok(record.state==='read'&&record.openJpy===2787)
+  const live=new AbortController()
+  const profile={id:buyer.actorId,role:'client',client_id:String(clientId)}
+  const client={auth:{getUser:async()=>({data:{user:{id:buyer.actorId}},error:null})},
+    from(){return {select(){return this},eq(){return this},single:async()=>({data:profile,error:null})}}} as unknown as SupabaseClient
+  const original={owner:buyer,record,asOf,balanceRevision:5,invalidated:live.signal}
+  let calls=0
+  const read=bindOpenInstalmentBalance(client,db,{current:async()=>{calls++;return original}})
+  assert.equal(await read({...buyer,clientId:'other'},dealId),null)
+  assert.equal(calls,0)
+  const value=await read(buyer,dealId)
+  assert.ok(value&&value.balanceRevision===5)
+  assert.deepEqual(value.record,record)
+  assert.equal(value.invalidated.aborted,false)
+  const before=calls
+  const amended=bindOpenInstalmentBalance(client,db,{current:async()=>{
+    return ++calls===before+1?original:{...original,balanceRevision:6}
+  }})
+  assert.equal(await amended(buyer,dealId),null)
+  rows.client_payment_reports.push({...report,status:'pending'})
+  assert.equal(await read(buyer,dealId),null)
+  live.abort()
+  assert.equal(value.invalidated.aborted,true)
+  assert.equal(await read(buyer,dealId),null)
 })
