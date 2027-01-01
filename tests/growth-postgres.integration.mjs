@@ -10,10 +10,11 @@ import { dirname } from 'node:path'
 import { createInterface } from 'node:readline'
 import { mock } from 'node:test'
 
+const evidenceOnly=process.argv.length===3&&process.argv[2]==='--sales-evidence'
 const recoveryOnly=process.argv.length===3&&process.argv[2]==='--sales-recovery'
 const assignedOnly=recoveryOnly||(process.argv.length===3&&process.argv[2]==='--sales-assigned')
 const workflowOnly=assignedOnly||(process.argv.length===3&&process.argv[2]==='--sales-workflow')
-if((process.argv.length!==2&&!workflowOnly) || process.env.BAO_TEST_STACK!=='isolated')
+if((process.argv.length!==2&&!workflowOnly&&!evidenceOnly) || process.env.BAO_TEST_STACK!=='isolated')
   throw Error('Use only the dedicated BAO test VM without arguments')
 const {startSandbox,testEnv}=await import('../scripts/local-supabase-stack.mjs')
 const {inspectStack}=await import('../scripts/run-local-supabase-e2e.mjs')
@@ -60,6 +61,9 @@ const {CrmReadError}=require('../src/lib/growth/crm.ts')
 const {createSalesDesk}=require('../src/lib/growth/desk.ts')
 const {createCaseInbox}=require('../src/lib/growth/case-inbox.ts')
 const {readCrmAccount,readCrmAccountTask}=require('../src/lib/growth/crm-account.ts')
+const {verifyCompanyEvidence}=require('./fixtures/growth-company-postgres.ts')
+const {seedPartnerDocuments,verifyPartnerHistory}=require('./fixtures/growth-partner-postgres.ts')
+const {createSalesPartner}=require('../src/lib/growth/partner-orders.ts')
 const {readCrmReferral}=require('../src/lib/growth/crm-referral.ts')
 const {referralCase}=require('./fixtures/growth-crm-referral.ts')
 const {salesClock}=require('../src/lib/growth/clock.ts')
@@ -1301,7 +1305,7 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
 }
 
 async function crmWithdrawal(project,scenario='handoff',signIn=null,signInReviewer=null){
-  assert.equal(typeof signIn==='function',['unassigned','desk','referral','workflow'].includes(scenario))
+  assert.equal(typeof signIn==='function',['unassigned','desk','referral','workflow','project'].includes(scenario))
   assert.equal(typeof signInReviewer==='function',['desk','workflow'].includes(scenario))
   const reopen=scenario==='reopen'
   const first=session(project),second=session(project)
@@ -1380,6 +1384,25 @@ async function crmWithdrawal(project,scenario='handoff',signIn=null,signInReview
         cancelledRevision:p.cancelledRevision,next:p.reason,canContact:false,canOrder:false,canPay:false})
       assert.deepEqual(await inbox.referralTask(c.dealId),snapshot(selected))
       assert.deepEqual(await inbox.referralTask(sibling),snapshot(next))
+      step='agency candidate alone has no sale or payment proof'
+      let missingReads=0
+      const missing=createSalesPartner({ownerDb:async id=>id===sales.actorId?right:null,
+        history:async()=>{missingReads++;return null},
+        review:async()=>assert.fail('no order'),payments:async()=>assert.fail('no order')},actor.identify)
+      const pending=await missing(c.dealId)
+      assert.ok(pending.status==='hold'&&!('shares' in pending)&&!pending.canPay)
+      assert.equal(missingReads,1)
+      // Private fixture writes stay inside this transaction. All business
+      // reads run as the assigned, logged-in seller. No grant or real payment.
+      step='historical synthetic quote and order in rollback-only fixture'
+      await first.sql('begin isolation level read committed; reset role')
+      try{
+        const edition=await seedPartnerDocuments(left,c.dealId)
+        await first.sql('set local role authenticated')
+        step='sales login / signed lines, independent return, review and payment editions'
+        await verifyPartnerHistory(left,crm,actor.identify,c.dealId,sibling,edition)
+      }finally{await first.sql('rollback')}
+      assert.deepEqual(await inbox.referralTask(c.dealId),snapshot(selected))
       step='cancellation committed on one project during the other connection read'
       let calls=0
       const observing={async query(sql,args){
@@ -1400,7 +1423,10 @@ async function crmWithdrawal(project,scenario='handoff',signIn=null,signInReview
         assert.deepEqual(await inbox.referralTask(id),{status:'hold',reason:'permission',next:null,
           canContact:false,canOrder:false,canPay:false})
       }
+      assert.equal((await missing(c.dealId)).status,'hold')
       await actor.signOut()
+      assert.equal((await missing(c.dealId)).status,'hold')
+      assert.equal(missingReads,1)
       assert.equal((await inbox.referralTask(c.dealId)).reason,'unassigned')
       await assert.rejects(readCrmReferral(right,sales,sibling),
         e=>e instanceof CrmReadError && e.reason==='permission')
@@ -1433,6 +1459,15 @@ async function crmWithdrawal(project,scenario='handoff',signIn=null,signInReview
         ownerChanged:false,next:'年間購買見込みの申告があるか確認する'}
       assert.deepEqual(await readCrmAccountTask(left,sales,sample.target.dealId),followUp)
       assert.deepEqual(await readCrmAccountTask(right,sales,sample.target.dealId),followUp)
+      const loggedIn=await signIn()
+      step='sales login / declared amount, dated company sources and withdrawal'
+      await first.sql('begin isolation level read committed')
+      try{
+        await verifyCompanyEvidence(left,crm,sample.target,loggedIn.identify)
+      }finally{await first.sql('rollback')}
+      await loggedIn.signOut()
+      assert.deepEqual(await readCrmAccount(left,sales,sample.target),evidence)
+      if(evidenceOnly)return
     }
     // Private archive writer only. auth.uid() remains the assigned sales owner.
     await first.sql('reset role')
@@ -1665,14 +1700,20 @@ async function crmWithdrawal(project,scenario='handoff',signIn=null,signInReview
   }finally{await Promise.all([first.close(),second.close()])}
 }
 
-if(!workflowOnly){
+const companyEvidence=()=>isolated((project,login)=>crmWithdrawal(project,'project',login),true)
+const partnerEvidence=()=>isolated((project,login)=>crmWithdrawal(project,'referral',login),true)
+if(evidenceOnly){
+  await companyEvidence()
+  await partnerEvidence()
+  console.log('PASS sales evidence / 2 local sales logins. Declared and projected annual amounts stay distinct. Synthetic historical order, corrected return and payment history rolled back. No payment or contact.')
+}else if(!workflowOnly){
 await isolated(crmWithdrawal)
 console.log('PASS CRM save: transfer rollback, cross-company shared contact timeout and cross-enquiry stop commit, 3 verified waits. One completed draft, original verdict preserved, 0 handoffs even after regrant. Sandbox removed.')
-await isolated(project=>crmWithdrawal(project,'project'))
+await companyEvidence()
 console.log('PASS CRM assignment / two reviewed projects. Transferred first held separately, second survived a rolled back stop and expired wait, both held after stop. Original verdicts preserved.')
 await isolated(project=>crmWithdrawal(project,'reopen'))
 console.log('PASS CRM reopen: waited for #9 stop rollback and commit. Saved brand verdict only, hidden on stop and regrant. No text or new approval. Sandbox removed.')
-await isolated((project,signIn)=>crmWithdrawal(project,'referral',signIn),true)
+await partnerEvidence()
 console.log('PASS CRM referral / local sales login, 2 assigned editions, cancelled first while reading, second preserved until stop. No commission or contact.')
 await isolated(marketing)
 await isolated(salesWithdrawal)
@@ -1687,7 +1728,9 @@ console.log('PASS CRM desk: 2 backends, synthetic assignment, two local staff lo
 await isolated(project=>crmWithdrawal(project,'lateDesk'))
 console.log('PASS CRM desk: 3 real commits followed by synthetic late acknowledgements. No success or content in replies. Same receipt and next task on 2 backends from reservation through handoff, one generation, one verdict, 2 units. Sandbox removed.')
 }
+if(!evidenceOnly){
 await isolated((project,seller,admin)=>crmWithdrawal(project,'workflow',seller,admin),'both')
 console.log(recoveryOnly?'PASS assigned recovery / two backends, one consultation and one expired attempt. Stop and transfer closed old grants. Explicit referral pending after new login. No generation or reservation.':
   assignedOnly?'PASS assigned workflow / #9 independent assignment, #11 targeted ticket, #16 single charge, CRM follow and new login. Synthetic evidence only.':
   'PASS case workflow / logged-in consultation, admission, shared claim, review, re-login, sales handoff, next action and stop. No live AI or contact.')
+}
