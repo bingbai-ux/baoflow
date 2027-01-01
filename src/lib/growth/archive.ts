@@ -44,7 +44,7 @@ export function receiptInOrder(row:Saved){
 // finish the job with the result atomically, and fence off a lost response on restart.
 export interface GrowthArchive {
   // Required for a persisted CRM draft. Never fall back to a preview decision.
-  forCrm?(target:CrmTarget,actor:StaffScope):Pick<GrowthArchive,'assess'|'decide'>
+  forCrm?(target:CrmTarget,actor:StaffScope):Pick<GrowthArchive,'read'|'assess'|'decide'>
   // Compare a trusted source snapshot with the original on reopen. Null is
   // an observed withdrawal. Never clear a previous withdrawal on a retry.
   observe(job:JobRequest,assignment:Assignment,stamp:string|null):Promise<void>

@@ -204,16 +204,23 @@ for(const change of ['時刻だけ','別画面で引渡し','保存先の保留'
       const display=(last:'same'|'missing'|'changed'='same')=>createSalesDesk({...services,
         resolve:async()=>({...task,archive:{...archive,async read(binding){
           const row=await archive.read(binding)
-          if(++reads===1){
-            if(change==='別画面で引渡し')await session().execute(handoff)
-            if(change==='保存先の保留')await archive.observe(binding.job,binding.assignment,null)
-            if(change==='連絡停止')await crm.record(sample.target.lead,1,{...sample.evidence,stopped:true})
-          }else if(row?.times && change==='時刻だけ'){
-            if(last==='missing')return null
-            if(last==='changed')return {...row,draft:{...row.draft,revision:row.draft.revision+1}}
-            return {...row,times:{...row.times,read:row.times.read+1}}
-          }
+          reads++
+          if(change==='別画面で引渡し')await session().execute(handoff)
+          if(change==='保存先の保留')await archive.observe(binding.job,binding.assignment,null)
+          if(change==='連絡停止')await crm.record(sample.target.lead,1,{...sample.evidence,stopped:true})
           return row
+        },forCrm(target,actor){
+          const scoped=archive.forCrm!(target,actor)
+          return {...scoped,async read(binding){
+            reads++
+            const row=await scoped.read(binding)
+            if(row?.times && change==='時刻だけ'){
+              if(last==='missing')return null
+              if(last==='changed')return {...row,draft:{...row.draft,revision:row.draft.revision+1}}
+              return {...row,times:{...row.times,read:row.times.read+1}}
+            }
+            return row
+          }}
         }}})
       },identify).execute(open)
       const result=await display()

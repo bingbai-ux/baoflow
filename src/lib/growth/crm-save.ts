@@ -2,6 +2,7 @@ import { inOrder, receiptInOrder, stableRecord, type Assessment, type Binding, t
 import { CrmReadError, readCrmFields, type CrmTarget } from './crm'
 import { requireReview } from './review'
 import { databaseTime } from './clock'
+import { withinRights } from './editorial'
 import type { StaffScope } from '../contracts/work'
 
 // Private server connection, bound to the sales owner by the authenticated
@@ -66,41 +67,71 @@ async function permitted(tx:Transaction,b:Binding,target:CrmTarget,row:Saved,sub
   return {...row,times:{...row.times,read:at}}
 }
 
-export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:StaffScope):Pick<GrowthArchive,'assess'|'decide'>{
+// fingerprint() includes the original guide as the first record's guide.
+// Read the expiry from the verified binding. Accepting it as a separate
+// parameter would allow a caller to extend the rights of a saved draft.
+function boundExpiry(binding:Binding):string{
+  const snapshot=JSON.parse(binding.stamp)
+  const until=Array.isArray(snapshot)&&snapshot[0]?.guide?.validUntil
+  if(typeof until!=='string')throw new CrmReadError('permission')
+  return until
+}
+
+type Checked=Awaited<ReturnType<typeof permitted>>
+export function crmDecisions(db:Database,storage:Storage,target:CrmTarget,actor:StaffScope):Pick<GrowthArchive,'read'|'assess'|'decide'>{
   const fixed=structuredClone(target)
   const {actorId,role}=actor
-  async function save<T>(b:Binding,write:(tx:Transaction,row:Saved)=>Promise<T>,submitted?:Assessment):Promise<T>{
+  async function guarded<T>(b:Binding,use:(tx:Transaction,row:Checked,until:string)=>Promise<T>,submitted?:Assessment):Promise<T>{
     const outcome=await db.transaction(async tx=>{
       const row=await storage.load(tx,b)
       if(!row)throw Error('保存済みの下書きを確認してください')
       await tx.query('savepoint growth_permission')
       const hold=async(error:unknown)=>{
-        // Recover an aborted SQL statement before recording the hold. The
-        // verified draft lock was acquired before the savepoint and remains.
+        // The original receipt lock survives rolling back this operation.
         await tx.query('rollback to savepoint growth_permission')
         await storage.withdraw(tx,b)
         return {ok:false,error:error instanceof CrmReadError?error:new CrmReadError('unavailable')} as const
       }
-      let checked
-      try{checked=await permitted(tx,b,fixed,row,submitted)}catch(error){return hold(error)}
-      const value=await write(tx,checked)
-      // Verify the actual database timestamps after writing. A clock change
-      // must roll back only the attempted operation, leaving prior evidence.
-      let saved
-      try{saved=await storage.reread(tx,b)}catch(error){return hold(error)}
-      if(!saved?.times||!receiptInOrder(saved)||saved.times.read<checked.times.read||
-         stableRecord(saved.assessment)!==stableRecord(submitted??row.assessment))
-        return hold(new CrmReadError('chronology'))
-      const storedAt=submitted?saved.times.recorded:saved.times.handed
-      if(storedAt===null||(checked.times.handed===null?storedAt<checked.times.read:storedAt!==checked.times.handed))
-        return hold(new CrmReadError('chronology'))
-      return {ok:true,value} as const
+      let checked,until
+      try{
+        until=boundExpiry(b)
+        checked=await permitted(tx,b,fixed,row,submitted)
+        if(!withinRights(until,checked.times.read))throw new CrmReadError('permission')
+      }catch(error){return hold(error)}
+      try{return {ok:true,value:await use(tx,checked,until)} as const}
+      catch(error){
+        if(error instanceof CrmReadError)return hold(error)
+        throw error
+      }
     })
     // Throwing inside the transaction would erase the hold on a retry.
     if(!outcome.ok)throw outcome.error
     return outcome.value
   }
+  function save<T>(b:Binding,write:(tx:Transaction,row:Saved)=>Promise<T>,submitted?:Assessment):Promise<T>{
+    return guarded(b,async(tx,checked,until)=>{
+      const value=await write(tx,checked)
+      // The write can itself wait. Check the timestamp actually recorded,
+      // preserving an earlier verdict or first handoff on a late reply.
+      let saved
+      try{saved=await storage.reread(tx,b)}catch{throw new CrmReadError('unavailable')}
+      if(!saved?.times||!receiptInOrder(saved)||saved.times.read<checked.times.read||
+         stableRecord(saved.assessment)!==stableRecord(submitted??checked.assessment))
+        throw new CrmReadError('chronology')
+      const storedAt=submitted?saved.times.recorded:saved.times.handed
+      if(storedAt===null||(checked.times.handed===null?storedAt<checked.times.read:storedAt!==checked.times.handed))
+        throw new CrmReadError('chronology')
+      if(!withinRights(until,storedAt))throw new CrmReadError('permission')
+      return value
+    },submitted)
+  }
   return {
+    async read(b){
+      b=structuredClone(b)
+      if(!((role==='sales'&&actorId===b.job.owner_id)||(role==='admin'&&actorId===b.reviewerId)))
+        throw Error('閲覧担当が違います')
+      return guarded(b,async(_tx,row)=>row)
+    },
     async assess(b,result){
       b=structuredClone(b)
       result=structuredClone(result)

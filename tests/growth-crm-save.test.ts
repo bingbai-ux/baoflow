@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { PGlite } from '@electric-sql/pglite'
 import { CrmReadError, readCrmFields } from '../src/lib/growth/crm'
 import type { Binding } from '../src/lib/growth/archive'
-import { salesClock } from '../src/lib/growth/clock'
+import { databaseTime, salesClock } from '../src/lib/growth/clock'
 import { accepted, account, mockPlanner, pilot, reviewer } from './fixtures/growth'
 import { setupArchive, exerciseConnection, type ExerciseDB, isolatedJob, claimDraft, currentEvent, currentRecord } from './fixtures/growth-archive'
 import { growthCrmCommands, prepareGrowthCrm } from './fixtures/growth-crm'
@@ -52,12 +52,12 @@ type Change=typeof changes[number]
 // Inject a change after the last application read and the archive lock,
 // immediately before the SQL guard. Separate real backends are tested in
 // growth-postgres.integration.mjs. No lock or authorization check is mocked.
-function intercept(db:ExerciseDB,run:(crm:CrmCommands)=>Promise<void>,interrupt:boolean):ExerciseDB{
+function intercept(db:ExerciseDB,run:(crm:CrmCommands)=>Promise<void>,interrupt:()=>boolean):ExerciseDB{
   return {...db,exec:sql=>db.exec(sql),query:(sql,args)=>db.query(sql,args),
     transaction:execute=>db.transaction(tx=>execute({
       async query<T>(sql:string,args?:unknown[]){
         if(sql==='savepoint growth_permission')await run(growthCrmCommands(tx,'test.actor'))
-        if(interrupt && sql.includes('as "intakeOn"'))await tx.query('select 1/0')
+        if(interrupt() && sql.includes('as "intakeOn"'))await tx.query('select 1/0')
         return tx.query<T>(sql,args)
       },
     }))}
@@ -119,13 +119,15 @@ test('営業の保存 | #9 相談・許諾と #11 の完了記録を審査・引
           const verdict=stage==='引渡し'?await fresh.review():null
           const saved=await receipt(db)
           assert.deepEqual(saved,{...before,original:verdict,assessment:verdict})
-          let entered=0
+          let entered=0,saving=false
           let other:typeof lead|undefined
           const held=worker(intercept(fixture,async writer=>{
+            if(!saving)return
             assert.equal(++entered,1)
             other=await changeAtSave(writer,sample,change)
-          },change==='取得不能'))
+          },()=>saving&&change==='取得不能'))
           assert.deepEqual(await held.prepare(),draft)
+          saving=true
           const expected=change==='取得不能'?'unavailable':change==='別相談の停止'?'permission':'mismatch'
           await assert.rejects(stage==='引渡し'?held.handoff():held.review(),
             err=>err instanceof CrmReadError && err.reason===expected)
@@ -174,6 +176,8 @@ test('営業の保存 | #9 相談・許諾と #11 の完了記録を審査・引
         const verdict={...accepted,reviewerId:reviewer.actorId,requestId:sample.event.eventId,at:Date.now()}
         let deliveries=0
         const release=()=>++deliveries
+        await assert.rejects(archive.forCrm(target,{...sales,actorId:reviewer.actorId}).read(binding),/閲覧担当/)
+        await assert.rejects(archive.forCrm(target,{...reviewer,actorId:sales.actorId}).read(binding),/閲覧担当/)
         await assert.rejects(archive.forCrm(target,sales).assess(binding,verdict),/審査担当/)
         await assert.rejects(archive.forCrm(target,reviewer).decide(binding,release),/営業担当/)
         await assert.rejects(archive.assess(binding,verdict),/許諾照合/)
@@ -249,5 +253,80 @@ test('営業の保存 | #9 相談・許諾と #11 の完了記録を審査・引
       assert.deepEqual(await receipt(db),saved)
       assert.deepEqual(await readCrmFields(db,sales,target),original)
     })
+  }finally{await db.close()}
+})
+
+// Use a second #9 writer with its own observation counter on the same
+// disposable database. The real connection and lock wait are exercised in PG.
+test('営業の最終照合 | 最後の再読直前に別の営業窓口で停止したら旧稿を表示しない',async()=>{
+  const db=new PGlite()
+  try{
+    const crm=await prepareGrowthCrm(db)
+    const sample=await openCrmDraft(crm)
+    await db.exec('reset role')
+    await setupArchive(db,pilot)
+    await sample.claim(db)
+    const owner=sample.worker(db)
+    await owner.prepare()
+    await owner.review()
+    const original=await sample.receipt(db)
+    const unchanged=crm.authorizationStamp()
+    let reads=0
+    const worker=sample.worker({
+      query:(sql,args)=>db.query(sql,args),exec:sql=>db.exec(sql),
+      transaction:run=>db.transaction(tx=>run({
+        async query<T>(sql:string,args?:unknown[]){
+          if(sql.includes('select d.binding,d.state')&&++reads===2){
+            const writer=growthCrmCommands(tx,'test.actor')
+            assert.equal(await writer.record(sample.target.lead,1,{...sample.evidence,stopped:true}),2)
+          }
+          return tx.query<T>(sql,args)
+        },
+      })),
+    })
+    await assert.rejects(worker.flow.reopen(sample.event,sales),CrmReadError)
+    assert.equal(reads,2)
+    assert.equal(crm.authorizationStamp(),unchanged)
+    assert.equal(await crm.growth(sales,sample.target.lead),'stopped')
+    assert.deepEqual(await sample.receipt(db),{...original,held:true})
+  }finally{await db.close()}
+})
+
+for(const review of [true,false])test('営業の最終照合 | '+(review?'審査':'引渡し')+'の記録中に素材期限に達したら今回の記録だけを戻す',async()=>{
+  const db=new PGlite()
+  try{
+    const crm=await prepareGrowthCrm(db)
+    const expires=await databaseTime(db)+1000
+    const sample=await openCrmDraft(crm,new Date(expires).toISOString())
+    await db.exec('reset role')
+    await setupArchive(db,pilot)
+    await sample.claim(db)
+    const mark=review?'insert into test_growth.verdicts':'update test_growth.drafts set handed_at'
+    let recorded:number|undefined
+    const worker=sample.worker({
+      query:(sql,args)=>db.query(sql,args),exec:sql=>db.exec(sql),
+      transaction:run=>db.transaction(tx=>run({
+        async query<T>(sql:string,args?:unknown[]){
+          if(!sql.startsWith(mark))return tx.query<T>(sql,args)
+          const remaining=expires-await databaseTime(tx)
+          assert.ok(remaining>0)
+          await new Promise(resolve=>setTimeout(resolve,remaining+1))
+          const result=await tx.query<T>(sql,args)
+          const column=review?'recorded_at':'handed_at'
+          const table=review?'test_growth.verdicts':'test_growth.drafts'
+          const {rows}=await tx.query<{at:number}>(`select floor(extract(epoch from ${column})*1000)::double precision as at
+            from ${table} where request=$1`,[sample.event.eventId])
+          recorded=rows[0].at
+          return result
+        },
+      })),
+    })
+    await worker.prepare()
+    if(!review)await worker.review()
+    const original=await sample.receipt(db)
+    await assert.rejects(review?worker.review():worker.handoff())
+    assert.ok(recorded!==undefined&&recorded>=expires)
+    assert.deepEqual(await sample.receipt(db),{...original,held:true})
+    await assert.rejects(sample.worker(db).prepare())
   }finally{await db.close()}
 })

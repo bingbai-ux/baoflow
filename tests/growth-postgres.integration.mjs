@@ -491,7 +491,7 @@ async function stoppedBeforeAcknowledgement(project){
 
 // The two real #9 writers know nothing about the in-process authorization
 // counter. No synthetic archive withdrawal is issued by the other backend.
-async function crmWithdrawal(project){
+async function crmWithdrawal(project,reopen=false){
   const first=session(project),second=session(project)
   try{
     step='isolated CRM and job setup'
@@ -536,23 +536,40 @@ async function crmWithdrawal(project){
     assert.deepEqual(original,{draft,assessment:null,original:null,held:false,handed:null,
       status:'done',result:sample.event.eventId,attempts:1,units:2})
 
-    step='review waits for an uncommitted CRM transfer'
-    await second.sql('begin')
-    const transfer=await writer.save({...nextFollow,owner_id:reviewer.actorId,action:'follow',
-      lead_id:lead.leadId,version:String(lead.version),note:'合成の移管'})
-    assert.equal(transfer.version,lead.version+1)
-    const reviewing=worker.review().catch(()=>null)
-    await waitForLock(second,pid)
-    await second.sql('rollback')
-    const approved=await reviewing
+    let approved
+    if(reopen){
+      step='CRM approval before reopening'
+      approved=await worker.review()
+    }else{
+      step='review waits for an uncommitted CRM transfer'
+      await second.sql('begin')
+      const transfer=await writer.save({...nextFollow,owner_id:reviewer.actorId,action:'follow',
+        lead_id:lead.leadId,version:String(lead.version),note:'合成の移管'})
+      assert.equal(transfer.version,lead.version+1)
+      const reviewing=worker.review().catch(()=>null)
+      await waitForLock(second,pid)
+      await second.sql('rollback')
+      approved=await reviewing
+    }
     assert.equal(approved?.decision,'recommend')
     const saved={...original,assessment:approved,original:approved}
     assert.deepEqual(await receipt(left),saved)
 
-    step='handoff waits for an independent stop on another enquiry'
+    const view=()=>sample.worker(left).flow.reopen(sample.event,sales)
+    if(reopen){
+      step='final CRM read waits for a rolled-back stop'
+      await second.sql('begin')
+      assert.equal(await writer.record(another,0,{...evidence,stopped:true}),1)
+      const pending=view().catch(()=>null)
+      await waitForLock(second,pid)
+      await second.sql('rollback')
+      assert.deepEqual(await pending,{text:draft.text,revision:draft.revision,handed:false,decision:'recommend'})
+      assert.deepEqual(await receipt(left),saved)
+    }
+    step=(reopen?'final CRM read':'handoff')+' waits for an independent stop on another enquiry'
     await second.sql('begin')
     assert.equal(await writer.record(another,0,{...evidence,stopped:true}),1)
-    const releasing=worker.handoff().then(()=>null,error=>error)
+    const releasing=(reopen?view():worker.handoff()).then(()=>null,error=>error)
     await waitForLock(second,pid)
     await second.sql('commit')
     const refused=await releasing
@@ -565,6 +582,7 @@ async function crmWithdrawal(project){
     assert.equal(await writer.record(lead,1,evidence),2)
     assert.equal(await writer.growth(sales,lead),'allowed')
     await assert.rejects(sample.worker(left).prepare(),/担当|停止|照合/)
+    if(reopen)await assert.rejects(view(),/担当|停止|照合/)
     await assert.rejects(worker.handoff())
     assert.deepEqual(await receipt(left),{...saved,held:true})
     assert.equal(await first.sql("select count(*) from bao_jobs.work"),'1')
@@ -573,6 +591,8 @@ async function crmWithdrawal(project){
 
 await isolated(crmWithdrawal)
 console.log('PASS CRM save: #9 transfer rollback and cross-enquiry stop commit, 2 verified waits; #11 1 completed draft, original verdict preserved, 0 handoffs even after regrant. Sandbox removed.')
+await isolated(project=>crmWithdrawal(project,true))
+console.log('PASS CRM reopen: waited for #9 stop rollback and commit on another enquiry. Original review preserved, no text after stop or regrant. Sandbox removed.')
 await isolated(marketing)
 await isolated(salesWithdrawal)
 await isolated(stoppedBeforeAcknowledgement)

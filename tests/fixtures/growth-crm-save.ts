@@ -11,7 +11,7 @@ import { sales } from './standard-cup'
 export type CrmCommands=ReturnType<typeof growthCrmCommands>
 export const nextFollow={owner_id:sales.actorId,due_on:'2027-01-06',next_action:'営業の資料を照合'}
 
-export async function openCrmDraft(crm:CrmCommands){
+export async function openCrmDraft(crm:CrmCommands,validUntil?:string){
   const requestId=id(970)
   const opened=await crm.save({action:'open',company_name:account.name,client_id:account.clientId,
     source:'web',title:'合成の紙カップ相談',...nextFollow},requestId)
@@ -25,6 +25,7 @@ export async function openCrmDraft(crm:CrmCommands){
   assert.ok(project.deal_id)
   const lead={leadId:opened.lead_id,clientId:account.clientId,contactId:contact.id,version:project.version}
   const initial=currentRecord()
+  if(validUntil!==undefined)initial.guide.validUntil=validUntil
   const evidence={...initial.evidence,contact_id:contact.id,contact_tag:contact.tag}
   const evidenceVersion=await crm.record(lead,0,evidence)
   assert.equal(evidenceVersion,1)

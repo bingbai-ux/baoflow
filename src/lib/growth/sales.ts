@@ -136,8 +136,9 @@ export class SalesFlow {
     await this.#archive?.observe(job,this.assignment,null)
   }
 
-  async #saved(binding:Binding){
-    const row=await this.#archive?.read(binding)
+  async #saved(binding:Binding,finalScope?:StaffScope){
+    const archive=finalScope?this.#decisions(finalScope):this.#archive
+    const row=await archive?.read(binding)
     if(row && this.assignment==='sales' && (this.#crm||row.times||this.source.clock)){
       try{
         if(row.times)this.source.clock?.observe(row.times.read)
@@ -315,7 +316,9 @@ export class SalesFlow {
     if(first){
       // A second session can hand off, withdraw or review the same draft
       // during the job and permission checks. Never restore the older view.
-      const latest=await this.#saved(binding)
+      // The final receipt and the owner's CRM permission must be checked
+      // together. A separate #9 writer need not change the local stamp.
+      const latest=await this.#saved(binding,scope)
       if(!latest?.times || !stored.times || latest.times.read<stored.times.read ||
           receiptVersion(latest)!==first.version)
         throw Error('保存済みの原稿・審査・引渡しが変わりました。受付を開き直してください')
