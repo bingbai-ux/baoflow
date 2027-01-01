@@ -1,5 +1,6 @@
 import { staffForLeads } from '../leads/repository'
 import { stableRecord, type GrowthArchive } from './archive'
+import { bindBrandLibrary, type BrandReader } from './brand-library'
 import { createCaseInbox, type CaseDrafts } from './case-inbox'
 import { readCrmFields, type CrmTarget } from './crm'
 import { assignedCrmTarget } from './crm-account'
@@ -26,6 +27,9 @@ export type SalesRuntime=Pick<DeskServices,'planner'|'policy'> & {
   // must not reserve usage or generate a draft.
   proposed:(owner:string,target:CrmTarget)=>Promise<DraftAssignment|null>
   materials:(actor:string,requestId:string)=>Promise<Materials|null>
+  // Optional only for the existing fixed-template route. Once provided,
+  // an unavailable/withdrawn library must never fall back to that route.
+  brandLibrary?:BrandReader
 }
 
 const limits={canContact:false,canOrder:false} as const
@@ -34,7 +38,7 @@ const same=(left:unknown,right:unknown)=>stableRecord(left)===stableRecord(right
 
 // Scope the archive to this request and its current server connection. A
 // reused request number must never acquire another person's stored decision.
-function connect(runtime:SalesRuntime):CaseDrafts{
+function connect(runtime:SalesRuntime){
   const archives=new Map<string,{db:Database;stamp:string;archive:GrowthArchive}>()
   return {
     policy:runtime.policy,planner:runtime.planner,ownerDb:actor=>runtime.ownerDb(actor),
@@ -53,21 +57,24 @@ function connect(runtime:SalesRuntime):CaseDrafts{
       const active=await jobs.status(target.dealId)
       if(!active||!same(active.assignment,saved)||
         await runtime.reviewRequest(reviewerId,target.dealId)!==request)return null
-      const stamp=stableRecord([saved,material.occurredAt])
+      const lead=target.lead
+      const event={kind:'lead.review',eventId:request,sourceId:lead.leadId,revision:lead.version,
+        occurredAt:material.occurredAt,lead} as const
+      const library=runtime.brandLibrary===undefined?null:
+        await bindBrandLibrary(runtime.brandLibrary,actor,saved,db,material,event,runtime.policy.knowledge)
+      const stamp=stableRecord([saved,material.occurredAt,library?.stamp])
       const existing=archives.get(request)
       if(existing&&(existing.db!==db||existing.stamp!==stamp))return null
-      const archive=existing?.archive??createCrmArchive(db,runtime.storage,saved)
+      const archive=existing?.archive??createCrmArchive(db,runtime.storage,saved,library?.invalidated)
       archives.set(request,{db,stamp,archive})
-      const lead=target.lead
       return {
-        target,ownerDb:db,archive,
-        event:{kind:'lead.review',eventId:request,sourceId:lead.leadId,revision:lead.version,
-          occurredAt:material.occurredAt,lead},
-        current:()=>material.current(),authorizationStamp:()=>material.authorizationStamp(),
+        target,ownerDb:db,archive,event,references:library?.references,
+        current:library?.current??(()=>material.current()),
+        authorizationStamp:library?.authorizationStamp??(()=>material.authorizationStamp()),
         research:material.research?.bind(material),
       }
     },
-  }
+  } satisfies CaseDrafts
 }
 
 // Without the assigned storage, the existing authenticated consultation and
@@ -169,5 +176,22 @@ export function createSalesWorkflow(runtime:SalesRuntime|null=null,identify:type
       return item('審査済み・引取前','審査した原稿と申し送りを確認してください',saved.dueOn)
     return item('社内引取済み・未送信','相談に記録した次の対応を確認してください',saved.dueOn)
   }
-  return {inbox,request,lookup,processClaim,caseTask}
+  // Owner-only references for an existing ticket. Never issue a job or
+  // return a prior draft, a customer's contact, an approval or a free note.
+  async function brandTask(dealId:string){
+    const held={...limits,state:'hold',canReuse:false} as const
+    try{
+      if(!services||!runtime?.brandLibrary)return held
+      const current=await context(dealId)
+      if(!current)return held
+      const {actor,target,jobs}=current
+      const ticket=await jobs.status(dealId)
+      if(!ticket||!same(ticket.assignment.target,target)||
+        !['queued','running','done'].includes(ticket.lease.status))return held
+      const task=await services.resolve(ticket.assignment.requestId,actor.actorId)
+      if(!task?.references||!same(task.target,target)||(await identify())?.actor!==actor.actorId)return held
+      return await task.references()
+    }catch{return held}
+  }
+  return {inbox,request,lookup,processClaim,caseTask,brandTask}
 }

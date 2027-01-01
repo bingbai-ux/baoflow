@@ -15,6 +15,7 @@ export type { Review } from './review'
 export type { Draft, Assessment } from './archive'
 
 type Snapshot = Readonly<{record:Opportunity; product:Product}>
+type BrandScope=Readonly<{clientId:string;brandId:string|null;guide:Opportunity['guide'];use:'sales'}>
 export type SalesSource = LeadReader & DraftReader & {
   readonly crmTarget?:CrmTarget
   readonly initialAssignment?:ReviewerCheck
@@ -371,7 +372,7 @@ export class SalesFlow {
 
   // Fresh server-side owner read. Never open a draft on this flow or carry
   // an earlier revision's verdict across a change of purpose or guide.
-  async #ownerReview(event:LeadEvent,scope:StaffScope){
+  async #ownerReview(event:LeadEvent,scope:StaffScope,expected?:BrandScope){
     const restricted={canReuse:false,canContact:false,canOrder:false} as const
     const held={...restricted,state:'hold'} as const
     try{
@@ -379,6 +380,9 @@ export class SalesFlow {
       const selected=structuredClone(event),owner=structuredClone(scope)
       const authorization=this.#authorization()
       const {record,input,stamp}=await this.#read(selected,owner)
+      if(expected&&(expected.use!==this.assignment||expected.clientId!==record.ref.clientId||
+          expected.brandId!==record.evidence.brand_id||expected.guide.audience!==record.segment.purpose||
+          stableRecord(record.guide)!==stableRecord(expected.guide)))return held
       const binding=this.#binding(jobFor(selected,owner),stamp,record)
       const stored=await this.#saved(binding)
       if(!stored?.assessment||!receiptInOrder(stored))return held
@@ -395,8 +399,8 @@ export class SalesFlow {
     }catch{return held}
   }
 
-  async brandReview(event:LeadEvent,scope:StaffScope){
-    const result=await this.#ownerReview(event,scope)
+  async brandReview(event:LeadEvent,scope:StaffScope,expected?:BrandScope){
+    const result=await this.#ownerReview(event,scope,expected)
     if(result.state==='hold')return result
     const {state,assignment,revision,decision,unconfirmed,canReuse,canContact,canOrder}=result
     return {state,assignment,revision,decision,unconfirmed,canReuse,canContact,canOrder} as const

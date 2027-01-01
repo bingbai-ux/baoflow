@@ -838,6 +838,8 @@ async function assignedDesk(left,crm,writer,sample,{interrupt,late,returning,sig
 // job state use the same isolated services as the rest of this exercise.
 async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer){
   const {workflowStore}=require('./fixtures/growth-workflow.ts')
+  const {paperCup}=require('./fixtures/standard-cup.ts')
+  const {createSalesRuntime}=require('../src/lib/growth/sales-runtime.ts')
   const {createSalesWorkflow}=require('../src/lib/growth/workflow.ts')
   const before=calls
   const {target,evidence,event}=sample
@@ -845,24 +847,22 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   const assignment={requestId:event.eventId,target,ownerId:sales.actorId,reviewerId:reviewer.actorId}
   step='case admission / owner scope and synthetic private storage'
   const storage=await workflowStore(left,assignment,pilot)
-  const {source}=isolatedJob(left,{...currentRecord(),ref:lead,evidence,evidenceVersion:target.evidenceVersion},model,pilot,'sales')
-  const runtime={
+  // Only the independent grant, catalogue and opportunity are synthetic.
+  // The server resolves #9 permission and the actual #11 ticket from the DB.
+  const revoked=new AbortController()
+  const record=currentRecord()
+  for(const k of ['ownerId','reviewerId','ref','evidence','evidenceVersion'])delete record[k]
+  const runtime=createSalesRuntime({
     ownerDb:async actor=>actor===assignment.ownerId?left:null,storage,policy:pilot,planner:model,
-    async proposed(actor,observed){
-      assert.equal(actor,sales.actorId)
-      assert.deepEqual(observed,target)
-      return structuredClone(assignment)
+    async assignment(key){
+      const matches='requestId' in key?key.requestId===assignment.requestId:key.dealId===dealId
+      return matches?{assignment:structuredClone(assignment),revoked:revoked.signal}:null
     },
-    async reviewRequest(actor,id,tx){
-      if(actor!==reviewer.actorId||id!==dealId)return null
-      if(!tx)return assignment.requestId
-      return {requestId:assignment.requestId,revoked:await storage.registry.pin(tx,assignment)}
+    async evidence(observed){
+      assert.deepEqual(observed,assignment)
+      return {assignment,record,product:paperCup,authorizationStamp:crm.authorizationStamp}
     },
-    async materials(actor,request){
-      if(![sales.actorId,reviewer.actorId].includes(actor)||request!==assignment.requestId)return null
-      return {assignment,occurredAt:event.occurredAt,current:source.current,authorizationStamp:crm.authorizationStamp}
-    },
-  }
+  })
   const operator=await signIn(),independent=await signInReviewer()
   const asSeller=createSalesWorkflow(runtime,operator.identify)
   const asReviewer=createSalesWorkflow(runtime,independent.identify)
@@ -901,6 +901,11 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   assert.equal(claimed.rows.length,1)
   const claim=claimed.rows[0]
   assert.equal(claim.request_id,event.eventId)
+  step='case / current CRM permission bound to the claimed ticket'
+  const material=await runtime.materials(sales.actorId,claim.request_id)
+  assert.ok(material)
+  assert.deepEqual((await material.current()).record.evidence,evidence)
+  assert.equal(await runtime.materials(sales.actorId,target.requestId),null)
   step='case / draft commit and cost'
   const draft=await asSeller.processClaim(dealId,claim)
   phase('processing',draft)
