@@ -19,10 +19,10 @@ const owners=[
     'scripts/phase1/sales-scope.sql':'ac7360d5390c036f7fd1fab292faaed56585a69c',
     'tests/phase1-purchase-confirmation.test.mjs':'7df04c29971c4d4469297a99650a5dac023fc9ed',
   }],
-  [perf,'455887d4ce1533940a4dcca3e2484c7fcaab4e86',{
-    'scripts/perf/jobs/draft.sql':'1bac56011d4a084a4c7af18f714046f15f5d5979',
-    'scripts/perf/jobs/dispatch.mjs':'55f2a99c60119c05b09ed1b794cf264a9c0c2dd9',
-    'tests/performance-draft.test.mjs':'452c63e775849da4bd6c369eda4179c2d0446411',
+  [perf,'cd735101ac7a790679badf8fbb5b9aa65cb77405',{
+    'scripts/perf/jobs/draft.sql':'eeaaa5c6eefe7eb98b3d348007c8a8d6b7c79aaf',
+    'scripts/perf/jobs/dispatch.mjs':'904e0bc7db01750d64e666ded496f176f48c2544',
+    'tests/performance-draft.test.mjs':'2eb91779ce1118c3be32b8d798ae3a1a090cecbe',
   }],
 ]
 const fixed=/^[a-f0-9]{40}$/
