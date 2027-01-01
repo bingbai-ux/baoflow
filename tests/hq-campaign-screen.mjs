@@ -25,11 +25,32 @@ export async function checkCampaignScreen({page,role,base,dealId,change}){
 
     const summary=ledger.locator(':scope > summary')
     const privateFigures=/集客と採算|金額の内訳を見る|grossProfitJpy|acquisitionJpy|contributionJpy|inGrossJpy|additionalJpy|costIssue/
+    // The server action is a streamed fetch. Read its clone in the same
+    // browser, returning only the disclosure check, never the response body.
+    await page.addInitScript(({target,pattern})=>{
+      const fetchOriginal=window.fetch.bind(window)
+      const forbidden=new RegExp(pattern)
+      window.fetch=(input,init)=>{
+        const url=new URL(input instanceof Request?input.url:input,location.href)
+        const pending=fetchOriginal(input,init)
+        const headers=new Headers(init?.headers??(input instanceof Request?input.headers:undefined))
+        if(url.href===target&&headers.has('next-action')){
+          window.caseRead=pending.then(async response=>{
+            const text=await response.clone().text()
+            return text.length>0?forbidden.test(text):null
+          })
+        }
+        return pending
+      }
+    },{target,pattern:privateFigures.source})
     const consult=async(run=()=>button.click())=>{
+      await page.evaluate(()=>{window.caseRead=null})
       const [response]=await Promise.all([page.waitForResponse(r=>r.url()===target&&
         r.request().method()==='POST'&&!!r.request().headers()['next-action']),run()])
       check(response.status()===200&&page.url()===target)
-      return response.text()
+      const financial=await page.evaluate(()=>window.caseRead)
+      check(typeof financial==='boolean')
+      return financial
     }
     const reopen=()=>consult(()=>summary.click())
     for(const person of ['writer','independent','director']){
@@ -49,7 +70,7 @@ export async function checkCampaignScreen({page,role,base,dealId,change}){
         // Check the delivered HTML including the serialized server payload.
         // Do not print the response or any of the surrounding account data.
         check(await page.locator('.impact-case').count()===0)
-        check(!privateFigures.test(result))
+        check(!result)
       }
     }
 
@@ -60,7 +81,7 @@ export async function checkCampaignScreen({page,role,base,dealId,change}){
     await summary.click()
     await section.waitFor({state:'detached'})
     change('available')
-    await reopen()
+    check(await reopen())
     const layout=async node=>{
       await page.evaluate(()=>document.fonts.ready)
       check(await node.evaluate(element=>{
@@ -97,7 +118,7 @@ export async function checkCampaignScreen({page,role,base,dealId,change}){
     if(capture)images.push(await page.screenshot({animations:'disabled'}))
 
     stage='current breakdown'
-    await consult()
+    check(await consult())
     await dialog.waitFor()
     const rows=await dialog.locator('.impact-lines dl>div').evaluateAll(nodes=>nodes.map(node=>[
       [...node.querySelector('dt').childNodes].filter(n=>n.nodeType===Node.TEXT_NODE).map(n=>n.textContent).join(''),
@@ -122,7 +143,7 @@ export async function checkCampaignScreen({page,role,base,dealId,change}){
     await page.evaluate(()=>window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true})))
     check(await section.count()===0&&await dialog.count()===0)
     const resumed=await consult(()=>page.evaluate(()=>window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}))))
-    check(!privateFigures.test(resumed)&&await section.count()===0)
+    check(!resumed&&await section.count()===0)
     stage='browser back and re-entry'
     await page.goto('about:blank')
     const back=await page.goBack()
@@ -131,7 +152,7 @@ export async function checkCampaignScreen({page,role,base,dealId,change}){
     await info.waitFor()
     if(await info.getAttribute('aria-expanded')!=='true')await info.click()
     if(await ledger.evaluate(node=>node.open))await summary.click()
-    check(!privateFigures.test(await reopen()))
+    check(!await reopen())
     check(await section.count()===0&&await dialog.count()===0)
     await page.setViewportSize(desktop)
     stage='save captures'
