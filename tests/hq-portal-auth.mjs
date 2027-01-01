@@ -3,6 +3,7 @@
 // carton edition, assigned target and private receipt remain test fixtures.
 // No customer can request a staff projection or supply the owner or selection.
 import {PGlite} from '@electric-sql/pglite'
+import {createHash,randomUUID} from 'node:crypto'
 import {verifyCustomerIssuer} from './hq-checkout-session.mjs'
 import {exerciseIssuer} from './hq-portal-issuer.mjs'
 import {purchaseFields,purchaseReference} from './hq-pricing.mjs'
@@ -18,6 +19,7 @@ import {readFactoryReceipts} from '../src/lib/finance/factory-receipts.ts'
 import {bindPortalReorder} from '../src/lib/commerce/portal-reorder.ts'
 import {beginDelivery,readDeliveredSource} from '../src/lib/commerce/delivered-source.ts'
 import {readCustomerProof,openCustomerProofSelection} from '../src/lib/product/customer-proof.ts'
+import {readPurchaseQuality} from '../src/lib/product/quality.ts'
 import {createCaseInbox} from '../src/lib/growth/case-inbox.ts'
 import {readSalesIntake} from '../src/lib/growth/intake.ts'
 import {readDeliveryBalance} from '../src/lib/finance/delivery-balance.ts'
@@ -244,6 +246,58 @@ async function checkAccount(db,key,owned){
   verify(same(delivered,owned?expected:{state:'held'}),owned?'customer delivery and accepted price':'cross-company delivery')
 }
 
+async function checkQuality({staff,foreign,colleague,dealId,orderId},{a,q,f,v}){
+  const key={id:dealId,order:orderId}
+  const held=r=>r.state==='held'&&!r.ship&&!r.manufacture&&!r.purchase&&!r.shipments&&!r.corrections
+  let exposed=false
+  for(const other of [colleague,foreign]){
+    verify(held(await readPurchaseQuality(other,key,async()=>{exposed=true;return null}))&&!exposed,
+      'quality originals restricted to assigned sales')
+  }
+  // Run the actual production reader without any external records first.
+  const actual=await readPurchaseQuality(staff,key)
+  verify(actual.state==='read'&&!actual.purchase&&!actual.manufacture&&!actual.ship&&
+    actual.inspection.approved===100&&actual.inspection.current&&actual.inspection.latest?.decision==='approved'&&
+    actual.lots.count===1&&actual.lots.allocated===100&&actual.shipments.length===3&&
+    actual.received.open===0&&actual.received.hadDefects&&actual.followUp.rejection===null&&
+    actual.followUp.correction==='unverified'&&actual.followUp.prevention==='unverified'&&
+    actual.test.original==='unknown'&&actual.factory.equipmentOriginal==='unknown',
+    'one approved lot, customer recheck does not certify factory action')
+  const {actor,order}=await load(staff.rpc('fulfillment_context_v1',{p_deal_id:dealId,p_order_id:orderId}),'quality order')
+  verify(actor==='staff'&&order.id===orderId&&order.spec_revision===q.spec_revision&&
+    order.lots.length===1&&order.qc_version===1&&same(order.plans.map(p=>p.quantity),[20,20,60])&&
+    actual.shipments.every((s,i)=>{
+      const p=order.plans[i]
+      return s.planId===p.id&&s.lotId===order.lots[0].id&&p.lot_id===s.lotId&&
+        s.releaseRevision===p.revision&&s.lotVersion===1&&s.releaseVersion===1&&
+        s.open===0&&s.quantity===p.quantity&&s.accepted===p.quantity&&s.rechecked===(i===0?1:0)&&
+        s.correction===(i===0?'unverified':'no_recorded_issue')&&!s.linkedRejections.length
+    }),'quality and the three consignment originals')
+  const [first,second]=order.plans
+  const checks=await load(staff.from('fulfillment_inspections').select('id,resolves,accepted,defective,received_on')
+    .eq('plan_id',first.id),'customer quality inspection records')
+  const defect=checks.find(c=>c.defective===1)
+  const replacement=checks.find(c=>c.resolves===defect?.id)
+  verify(checks.length===3&&defect?.accepted===9&&replacement?.accepted===1&&replacement.defective===0,
+    'actual one-unit replacement resolves the original hold')
+  // Only the external correction report is synthetic. No factory rejection,
+  // second QC approval, cause or preventive measure is inferred from a return.
+  const target={purchase:{dealId,orderId,factoryId:f.factory_id,quoteId:q.id,agreementRevision:a.snapshot.revision,
+      variantId:v.id,specRevision:q.spec_revision,unit:q.quantity_unit,quantity:q.quantity},
+    lot:{id:order.lots[0].id,quantity:order.lots[0].quantity,submissionId:order.submission_id,version:order.qc_version}}
+  const report={kind:'delivery_correction',id:randomUUID(),revision:1,status:'verified',issuedOn:replacement.received_on,
+    target,planId:first.id,clearanceId:first.clearance_id,defectId:defect.id,recheckId:replacement.id,quantity:1}
+  const synthetic={...report,sha256:createHash('sha256').update('HQ synthetic only '+JSON.stringify(report)).digest('hex')}
+  const linked=await readPurchaseQuality(staff,key,async()=>[synthetic])
+  verify(linked.state==='read'&&linked.followUp.correction==='linked'&&linked.followUp.prevention==='unverified'&&
+    linked.originals.reinspection==='unknown'&&linked.originals.correction==='unknown'&&
+    same(linked.shipments,actual.shipments.map((s,i)=>i===0?{...s,correction:'linked'}:s))&&
+    !linked.ship&&!linked.manufacture&&!linked.purchase,'synthetic correction linked to the exact customer recheck only')
+  verify(held(await readPurchaseQuality(staff,key,async()=>[{...synthetic,planId:second.id,clearanceId:second.clearance_id}])),
+    'same-size consignment cannot reuse the correction')
+  console.log('PASS HQ quality / assigned PO, one approved lot, 20+20+60 accepted, 1 customer recheck. Only synthetic correction linked. Factory retest and prevention unknown. Other sales and company held.')
+}
+
 async function checkDeliveries({staff,foreign,asOf},ref){
   const result=await readDeliveryBalance(staff,ref,asOf)
   const line={unit:'個',ordered:100,planned:100,accepted:100,openDefects:0,resolvedDefects:1,planCount:3,receivedCount:3}
@@ -346,6 +400,7 @@ async function runJourney(ctx,after){
   if(!ctx.original)await (await import('./hq-campaign.mjs')).verifyCampaign(ctx,staffSession,ref)
   await checkPayments(ctx,ref)
   await checkDeliveries(ctx,ref)
+  await checkQuality(ctx,first)
   if(ctx.approved)return verifyCustomerIssuer(ctx,buyer,active,first,after,originals)
   if(ctx.business)return verifyPortalRecord(ctx,buyer,active,first,after)
   const initial=projection(first,buyer)
