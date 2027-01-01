@@ -269,7 +269,7 @@ export async function readPrintAdoption(store:PrintCatalog,key:CupLineKey,pin:Pr
   if(!adopted||adopted.master.carton.factoryId!==key.factoryId||
      adopted.master.product.specRevision!==key.specRevision||
      adopted.master.carton.packing.packingRevision!==link.packingRevision)return null
-  return {master:adopted.master,current:adopted.current,validFrom:adopted.validFrom,async recheck(){
+  return {master:adopted.master,current:adopted.current,validFrom:adopted.validFrom,expiresAt:adopted.expiresAt,async recheck(){
     return same(links,await store.forQuote({...key}))&&await adopted.recheck()
   }}
 }
@@ -319,6 +319,14 @@ function catalogDecisions<T extends CatalogBasis,C extends {state:'checked'|'hel
   return {review,load:async(id:string)=>store?load(store,id,inspect):null}
 }
 
+// Compare the count, weight and each axis against the same supplier carton.
+export function matchesCupCarton(line:NonNullable<Awaited<ReturnType<typeof selectedCupLine>>>,
+  packing:FactoryPacking['packing'],minimumUnits:number){
+  const {unitsPerCarton,outerMm,grossGrams}=packing
+  return line.minimumUnits===minimumUnits&&same(line.packing,{count:unitsPerCarton,
+    widthCm:outerMm.width/10,depthCm:outerMm.length/10,heightCm:outerMm.height/10,grossKg:grossGrams/1000})
+}
+
 /** Server composition only. A missing store cannot enable writes or reuse. */
 export function bindCupCatalog(db:SupabaseClient, store?:CupCatalogStore|null) {
   const {review,load}=catalogDecisions(db,store,inspect)
@@ -341,10 +349,7 @@ export function bindCupCatalog(db:SupabaseClient, store?:CupCatalogStore|null) {
          original.row.factoryId!==line.key.factoryId || original.row.specRevision!==line.key.specRevision ||
          original.carton.packing.packingRevision!==link.packingRevision)return held('decision')
       if(!same(line.specification,original.product.specification) || !same(line.diagram,original.drawing))return held('specification')
-      const {unitsPerCarton,outerMm,grossGrams}=checked.spec.packing
-      if(line.minimumUnits!==original.minimumUnits || !same(line.packing,{count:unitsPerCarton,
-        widthCm:outerMm.width/10,depthCm:outerMm.length/10,heightCm:outerMm.height/10,grossKg:grossGrams/1000}))
-        return held('packing')
+      if(!matchesCupCarton(line,original.carton.packing,original.minimumUnits))return held('packing')
       if('order' in key && (await readProductionCheck(db,key)).packing.state!=='match')return held('packing')
       if(!same(links,await store.forQuote({...line.key})) || !same(entry,structuredClone(await store.read(link.originalId))) ||
          !same(line,await selectedCupLine(db,key)) || !same(selection,key) || !currentCatalog(original))return held('changed')

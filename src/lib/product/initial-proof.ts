@@ -3,10 +3,13 @@ import type {SupabaseClient} from '@supabase/supabase-js'
 import type {ClientScope} from '../contracts/work'
 import {customerWorkspace} from '../portal/customer-workspace'
 import {artworkDigest,artworkId,type Drawing,type Proof} from '../process/artwork'
-import {validQuantity} from '../process/offer-format'
+import {positiveAmount,validQuantity} from '../process/offer-format'
+import {readSupply,type SupplyTerms} from '../process/supply-terms'
 import {quoteArtwork} from './artwork'
 import {checkAdoptedMaster,productTimestamp as stamp} from './catalog'
-import {readAdoptedCup,type PrintCatalog} from './catalog-adoption'
+import {matchesCupCarton,readAdoptedCup,readPrintAdoption,type PrintCatalog} from './catalog-adoption'
+import {selectedCupReply,type CupLineKey} from './catalog-selection'
+import {namedPlace} from './factory-reply'
 import {specifiedCupPrint} from './material-reuse'
 import {artworkLayout} from './placement'
 import {checkHistory} from './proof-history'
@@ -14,12 +17,23 @@ import {inspectAdoptedRecords,type RecordOfReview} from './revision'
 import type {CupSubmissionSource,ReadActiveCupPrint} from './submission'
 
 type Selection=Readonly<{buyer:ClientScope;dealId:string;lastActivityAt:string}>
+type PurchaseSelection=Pick<CupLineKey,'factoryId'|'quoteId'|'priceRevision'|'quantity'>
 type Active=NonNullable<Awaited<ReturnType<ReadActiveCupPrint>>>[number]
+type Authority=Readonly<{
+  scope:'cup-catalog-adoption';id:string;revision:number;actorId:string;factoryId:string;originalId:string
+  status:'approved'|'withdrawn'|'pending';validFrom:string;validUntil:string
+}>
+// Retained at inspection, never filled in from today's supplier quote.
+type Quotation=Readonly<{
+  key:CupLineKey;salesId:string;confirmationId:string;confirmationRevision:string;invitationId:string
+  unitPriceUsd:number;supply:SupplyTerms;authority:Authority
+}>
 type Issued=Selection & Readonly<{
   issuerId:string;inspectionEdition:string;scope:'packaging-print';state:'approved'
   issuedAt:string;validUntil:string;drawing:Drawing;proof:Pick<Proof['history'][number],'id'|'version'|'digest'>
   use:NonNullable<Active['use']>;line:Parameters<typeof specifiedCupPrint>[0]
   artwork:NonNullable<CupSubmissionSource['artwork']>;records:readonly RecordOfReview[]
+  quotation?:Quotation
 }>
 // The selected edition comes from the case, not the request. The issuer
 // must resolve today's single edition independently, including original
@@ -27,6 +41,12 @@ type Issued=Selection & Readonly<{
 // issuer, proof or adoption, even on subsequent restoration.
 export type InitialCupSource=Readonly<{
   catalog:Pick<PrintCatalog,'read'>
+  // A separate assigned staff login reads the quote. Resolve the current
+  // adoption duty independently of the old decision and invalidate on change.
+  quotation?:Readonly<{
+    sales:SupabaseClient;forQuote:PrintCatalog['forQuote']
+    authority(key:Selection):Promise<readonly {record:Authority;invalidated:AbortSignal}[]|null>
+  }>
   selected(key:Selection):Promise<readonly Issued[]|null>
   current(key:Selection,issuerId:string):Promise<readonly {
     issued:Issued;history:Proof['history'];invalidated:AbortSignal
@@ -47,12 +67,52 @@ async function target(db:SupabaseClient,dealId:string):Promise<Selection|null>{
   return {buyer:{role:'client',actorId,clientId:companyId},dealId,lastActivityAt:d.last_activity_at}
 }
 
+async function quotedCup(source:InitialCupSource,selection:Selection,issued:Issued,purchase?:PurchaseSelection){
+  const provider=source.quotation,pin=issued.quotation
+  if(!provider||!pin||!purchase)return null
+  const {authority,key,unitPriceUsd}=pin,{adoption}=issued.use
+  const {factoryId,quoteId,priceRevision,quantity}=key
+  if(!same(purchase,{factoryId,quoteId,priceRevision,quantity}))return null
+  const supply=readSupply(pin.supply)
+  if(key.dealId!==selection.dealId||key.companyId!==selection.buyer.clientId||
+    !positiveAmount(unitPriceUsd)||!supply||!namedPlace(supply.named_place)||
+    !id(authority.id)||!validQuantity(authority.revision)||authority.scope!=='cup-catalog-adoption'||
+    authority.status!=='approved'||authority.actorId!==adoption.decision.actorId||
+    authority.factoryId!==key.factoryId||authority.originalId!==adoption.decision.originalId||
+    !(stamp(authority.validFrom)<=stamp(issued.issuedAt)))return null
+  const reply=()=>selectedCupReply(provider.sales,{id:key.dealId,quote:key.quoteId},unitPriceUsd)
+  const first=await reply()
+  if(!first||!same(first.key,key)||first.actor!==pin.salesId||first.invitationId!==pin.invitationId||
+    first.confirmationId!==pin.confirmationId||first.revision!==pin.confirmationRevision||
+    !same(first.supply,supply)||key.quantity<first.minimumUnits)return null
+  const duty=async()=>{
+    const rows=await provider.authority(structuredClone(selection))
+    if(!Array.isArray(rows)||rows.length!==1||!same(rows[0].record,authority))return null
+    return rows[0].invalidated
+  }
+  const signal=await duty()
+  if(!(signal instanceof AbortSignal)||signal.aborted)return null
+  const adopted=await readPrintAdoption({read:id=>source.catalog.read(id),forQuote:k=>provider.forQuote(k)},key,adoption)
+  if(!adopted||!same(first.diagram,adopted.master.diagram)||
+    !same(first.specification,adopted.master.product.specification)||
+    !matchesCupCarton(first,adopted.master.carton.packing,adopted.master.minimumUnits))return null
+  const end=new Date(Date.parse(supply.valid_until+'T00:00:00+09:00')+86400000).toISOString()
+  return {...adopted,signal,deadlines:[end,authority.validUntil],async recheck(){
+    return !signal.aborted&&await adopted.recheck()&&same(first,await reply())&&
+      await duty()===signal&&!signal.aborted&&source.quotation===provider
+  }}
+}
+
 // No purchase order exists on an initial quote. Do not generate a dummy
 // order or transfer approvals from a shipment. The private projection is
 // for matching a separate purchase review, never a grant of purchase rights.
-export async function readInitialCupProof(db:SupabaseClient,dealId:string,source?:InitialCupSource|null){
+export async function readInitialCupProof(db:SupabaseClient,dealId:string,source?:InitialCupSource|null,
+  purchase?:PurchaseSelection){
   try{
     if(typeof window!=='undefined'||!source||!id(dealId))return null
+    // The purchase reviewer supplies this selection independently of the
+    // product issuer. Never infer a missing selection from the current reply.
+    const reviewed=structuredClone(purchase),hasProvider='quotation' in source
     const selected=await target(db,dealId)
     if(!selected)return null
     const {buyer,lastActivityAt}=selected
@@ -79,7 +139,11 @@ export async function readInitialCupProof(db:SupabaseClient,dealId:string,source
       !validQuantity(artwork.draft.edition)||artwork.originalWidth*artwork.originalHeight>16_000_000||
       rights.item!=='rights'||rights.reviewerId===buyer.actorId||adoption.decision.actorId===buyer.actorId||
       !Array.isArray(records)||records.length!==5||!same(records.filter(r=>r.item==='rights'),[rights]))return null
-    const accepted=await readAdoptedCup(source.catalog,adoption)
+    // A proof without a quote remains a proof only. Never downgrade an
+    // assigned quotation to a catalog-only read when either side is missing.
+    const quoted=hasProvider||'quotation' in record||reviewed!==undefined
+    const match=quoted?await quotedCup(source,selected,record,reviewed):null
+    const accepted=quoted?match:await readAdoptedCup(source.catalog,adoption)
     if(!accepted||!same(record.drawing,accepted.master.diagram)||accepted.master.product.material!==line.material||
       !(accepted.validFrom<=stamp(latest.at)&&stamp(use.validFrom)<=stamp(latest.at)))return null
     const {master}=accepted
@@ -94,14 +158,16 @@ export async function readInitialCupProof(db:SupabaseClient,dealId:string,source
     if(next?.length!==1||next[0].invalidated!==invalidated||!same(next[0].history,history)||
       !same(next[0].issued,record)||!same(rows,await source.selected(structuredClone(selected)))||
       !await accepted.recheck()||!same(selected,await target(db,dealId)))return null
-    const until=[validUntil,use.validUntil,accepted.expiresAt]
+    const until=[validUntil,use.validUntil,accepted.expiresAt,...(match?.deadlines??[])]
     const now=Date.now()*1000
-    if(invalidated.aborted||!accepted.current()||!(stamp(issuedAt)<=now)||
+    if(!same(reviewed,purchase)||hasProvider!==('quotation' in source)||
+      invalidated.aborted||match?.signal.aborted||!accepted.current()||!(stamp(issuedAt)<=now)||
       !until.every(t=>now<stamp(t))||!same(initial[0].issued,record)||!same(initial[0].history,history))return null
     const {id:designId,revision,sku,specRevision,clientId}=ref
     return {buyer,dealId,lastActivityAt,issuerId,inspectionEdition,proofId:proof.id,proofVersion:proof.version,
       design:{id:designId,revision,sku,specRevision,clientId},decisionId:adoption.decision.id,
       materialRevision:master.detail.material.revision,packingRevision:master.carton.packing.packingRevision,
-      validFrom:issuedAt,validUntil:until.reduce((a,b)=>stamp(a)<=stamp(b)?a:b),invalidated}
+      validFrom:issuedAt,validUntil:until.reduce((a,b)=>stamp(a)<=stamp(b)?a:b),
+      invalidated:match?AbortSignal.any([invalidated,match.signal]):invalidated}
   }catch{return null}
 }

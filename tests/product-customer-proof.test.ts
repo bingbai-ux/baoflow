@@ -5,7 +5,7 @@ import { openCustomerProofSelection, openCustomerPrintForm, preflightCustomerFor
 import { quoteArtwork, revise } from '../src/lib/product/artwork'
 import { checkAdoptedMaster, reviewContent } from '../src/lib/product/catalog'
 import { adoptedCup } from './fixtures/product-adoption'
-import { initialCupFixture } from './fixtures/product-initial'
+import { initialCupFixture,initialCupQuotationFixture } from './fixtures/product-initial'
 import { bindCustomerPrintQuote, openPrintUpload, type PrintQuoteGrant, type ResolvePrintUpload } from '../src/lib/product/print-upload'
 import { connectPrintOwner, type PrintOwner, type PrintReview } from '../src/lib/product/print-owner'
 import { readInitialCupProof, type InitialCupSource } from '../src/lib/product/initial-proof'
@@ -1008,7 +1008,7 @@ test('合成の採用原本と見積から本人の入稿開始・登録直前�
   assert.deepEqual(await bind().readQuote(ask),unavailable)
 })
 
-test('初回見積の本人照会は発注を仮定せず発行元の校正版と採用・素材を照合し、購入権限は返さない',async()=>{
+test('初回見積の本人照会は発注を仮定せず発行元の校正版と採用・素材を照合し、購入権限は返さない',async t=>{
   type Issued=NonNullable<Awaited<ReturnType<InitialCupSource['selected']>>>[number]
   const lastActivityAt='2026-12-31T05:00:00Z',selection={buyer,dealId,lastActivityAt}
   const {source,design,issuerId,inspectionEdition,decisionId,materialRevision,packingRevision,proofId,proofVersion,
@@ -1051,6 +1051,69 @@ test('初回見積の本人照会は発注を仮定せず発行元の校正版�
   const changed={...entry,original:{...entry.original,studio:{...studio,detail}}}
   assert.equal(await read({catalog:{read:async()=>changed}}),null)
   assert.deepEqual(await read(),view)
+  await t.test('初回の採用資料・工場回答・梱包・採用権限が揃う場合だけ同じ校正版を返す',async()=>{
+    const publication={quoteId:id(408),priceRevision:id(409)}
+    const purchase={...publication,factoryId:cupReplyExample.selected.factoryId,quantity:100}
+    const f=await initialCupQuotationFixture(selection,publication)
+    publication.quoteId=id(410)
+    const fixed=f.source.quotation!
+    const inspect=(patch:Partial<InitialCupSource>={})=>readInitialCupProof(db,dealId,{...f.source,...patch},purchase)
+    const current=await inspect()
+    assert.ok(current)
+    assert.deepEqual([current.decisionId,current.packingRevision,current.inspectionEdition],
+      [f.decisionId,f.packingRevision,f.inspectionEdition])
+    assert.doesNotMatch(JSON.stringify(current),/authority|factoryId|unitPrice|supply|invitation|sha256|quoteId/)
+    assert.equal(await readInitialCupProof(db,dealId,f.source),null)
+    assert.equal(await readInitialCupProof(db,dealId,source,purchase),null)
+    assert.equal(await readInitialCupProof(db,dealId,{...source,quotation:fixed},purchase),null)
+    assert.equal(await inspect({quotation:undefined}),null)
+    assert.equal(await read({quotation:fixed}),null)
+    for(const changed of [{quoteId:id(410)},{priceRevision:id(411)},{factoryId:id(412)},{quantity:101}]){
+      assert.equal(await readInitialCupProof(db,dealId,f.source,{...purchase,...changed}),null)
+    }
+    const switching={...purchase}
+    assert.equal(await readInitialCupProof(db,dealId,{...f.source,selected:async key=>{
+      switching.quoteId=id(413)
+      return f.source.selected(key)
+    }},switching),null)
+    for(const links of [null,[],[f.link,f.link],[{...f.link,packingRevision:id(401)}]])
+      assert.equal(await inspect({quotation:{...fixed,forQuote:async()=>links}}),null)
+    for(const change of [{revision:2},{actorId:id(402)},{factoryId:id(403)},{originalId:id(404)},
+      {status:'withdrawn' as const},{validUntil:f.validFrom}]){
+      const record={...f.authority,...change}
+      assert.equal(await inspect({quotation:{...fixed,authority:async()=>[{record,invalidated:f.appointment.signal}]}}),null)
+    }
+    assert.equal(await inspect({quotation:{...fixed,authority:async()=>null}}),null)
+    const entry=await f.source.catalog.read(f.link.originalId)
+    assert.ok(entry)
+    const o=entry.original
+    for(const position of [{row:3},{page:1}]){
+      const original={...o,row:{...o.row,...position},
+        reading:{...o.reading,cells:o.reading.cells.map(cell=>({...cell,...position}))},
+        cartonCells:o.cartonCells.map(cell=>({...cell,...position}))}
+      assert.equal(await inspect({catalog:{read:async()=>({...entry,original})}}),null)
+    }
+    const {quote}=f
+    const before=structuredClone(quote)
+    for(const change of [{invitation:id(405)},{price_revision:id(406)},{id:id(410)},
+      {line:{...before.line,pcs_per_carton:99}},{line:{...before.line,gross_weight_kg:1.37}},
+      {line:{...before.line,supply_terms:{...before.line.supply_terms,named_place:'別の引渡し場所'}}},
+      {factory_unit_price_usd:0.2,line:{...before.line,unit_price_usd:0.2}}]){
+      Object.assign(quote,before,change)
+      assert.equal(await inspect(),null)
+    }
+    Object.assign(quote,before)
+    actor=id(407)
+    assert.equal(await inspect(),null)
+    actor=buyer.actorId
+    assert.ok(await inspect())
+    let accesses=0
+    assert.equal(await inspect({quotation:{...fixed,authority:async key=>{
+      if(++accesses===2)f.appointment.abort()
+      return fixed.authority(key)
+    }}}),null)
+    assert.equal(current.invalidated.aborted,true)
+  })
   let reads=0
   assert.equal(await read({current:async()=>{
     if(++reads===2)withdraw()

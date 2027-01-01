@@ -9,6 +9,8 @@ import { checkAdoptedMaster, productTimestamp, reviewContent } from '../../src/l
 import type { InitialCupSource } from '../../src/lib/product/initial-proof'
 import { centred } from '../../src/lib/product/placement'
 import { adoptedCup } from './product-adoption'
+import { cupReplyExample } from './product-reply'
+import { sales } from './standard-cup'
 
 type Selection=Parameters<InitialCupSource['selected']>[0]
 type Issued=NonNullable<Awaited<ReturnType<InitialCupSource['selected']>>>[number]
@@ -60,4 +62,55 @@ export async function initialCupFixture(input:Selection){
   const design={clientId,sku,specRevision,id,revision}
   return {source,...structuredClone({product,factory,packing,design}),issuerId,inspectionEdition,decisionId:decision.id,
     proofId,proofVersion,materialRevision,packingRevision,validFrom,validUntil,invalidated,withdraw:()=>controller.abort()}
+}
+
+// Optional isolated quotation exercise. Staff assignment, supplier reply
+// and appointment are synthetic. Keep the customer workspace read separate.
+export async function initialCupQuotationFixture(input:Selection,publication:Readonly<{quoteId:string;priceRevision:string}>){
+  const {quoteId,priceRevision}=structuredClone(publication)
+  const selection=structuredClone(input)
+  const base=await initialCupFixture(selection)
+  const [issued]=(await base.source.selected(selection))!
+  const {dealId,buyer:{clientId:companyId}}=selection
+  const {productId,variantId,reply,line,selected}=structuredClone(cupReplyExample)
+  const {factoryId}=selected
+  const {specRevision,specification}=base.product
+  const key={dealId,companyId,factoryId,quoteId,priceRevision,quantity:line.quantity,
+    productId,variantId,specRevision}
+  const {decision}=issued.use.adoption
+  const authority={id:randomUUID(),revision:1,actorId:decision.actorId,factoryId,originalId:decision.originalId,
+    scope:'cup-catalog-adoption' as const,status:'approved' as const,
+    validFrom:'2026-01-01T00:00:00Z',validUntil:'2099-12-31T00:00:00Z'}
+  const invitationId=randomUUID(),confirmationId=randomUUID(),confirmationRevision=randomUUID()
+  const supply={incoterm:'FCA' as const,named_place:'合成出荷口',valid_until:'2099-12-31'}
+  const pin=structuredClone({key,salesId:sales.actorId,confirmationId,confirmationRevision,invitationId,
+    authority,unitPriceUsd:line.unit_price_usd,supply})
+  const link=structuredClone({key,decisionId:decision.id,originalId:decision.originalId,packingRevision:base.packingRevision})
+  const appointment=new AbortController()
+  const user={id:sales.actorId,role:'sales'},quantities=[line.quantity]
+  const deal={id:dealId,sales_user_id:String(user.id),client_id:companyId,archived_at:null}
+  const answer={...line,supply_terms:supply}
+  const quote={...reply,id:quoteId,price_revision:priceRevision,deal_id:dealId,status:'drafting',
+    source_type:'rfq_response',invitation:invitationId,factory_unit_price_usd:line.unit_price_usd,
+    factory_response:{invitation_id:invitationId,line:answer},line:answer}
+  const variant={id:variantId,product_id:productId,spec_revision:specRevision,quantity_unit:'個',
+    requested_quantities:quantities,specification}
+  const confirmation={latestId:confirmationId,revision:confirmationRevision,current:true,stale:false,
+    items:[{variant_id:variantId,spec_revision:specRevision,quantity_unit:'個',quantities,specification,diagram:issued.drawing}]}
+  const rows={profiles:user,deals:deal,deal_quotes:quote,deal_product_variants:variant}
+  const staff={auth:{getUser:async()=>({data:{user}})},
+    from:(table:keyof typeof rows)=>({select(){return this},eq(){return this},count:1,data:[rows[table]]}),
+    rpc(name:string){
+      assert.equal(name,'phase1_confirmation_state')
+      return {data:confirmation}
+    }} as unknown as NonNullable<InitialCupSource['quotation']>['sales']
+  const source:InitialCupSource={
+    catalog:base.source.catalog,
+    selected:async key=>(await base.source.selected(key))?.map(row=>({...row,quotation:structuredClone(pin)}))??null,
+    current:async(key,id)=>(await base.source.current(key,id))?.map(row=>({...row,
+      issued:{...row.issued,quotation:structuredClone(pin)}}))??null,
+    quotation:{sales:staff,forQuote:async key=>same(key,link.key)?[structuredClone(link)]:null,
+      authority:async key=>same(key,selection)?[{record:structuredClone(authority),invalidated:appointment.signal}]:null},
+  }
+  return {...base,source,quote,deal,confirmation,link,authority,appointment}
 }

@@ -98,10 +98,11 @@ export async function orderedCupReview(db:SupabaseClient,selection:ProductionSel
 
 // The private price is checked against the original answer, never returned to
 // the catalog, to the technical reviewer or to the customer.
-export async function selectedCupReply(db:SupabaseClient,selection:Readonly<{id:string;quote:string}>){
+export async function selectedCupReply(db:SupabaseClient,selection:Readonly<{id:string;quote:string}>,
+  reviewedUnitUsd?:number){
   if(!('quote' in selection))return null
   const row=await cupAnswer(db,selection)
   if(!row||row.selected.specification?.template!=='cup'||!positiveAmount(row.unitPrice)||
-    row.answer.unit_price_usd!==row.unitPrice)return null
+    row.answer.unit_price_usd!==row.unitPrice||(reviewedUnitUsd!==undefined&&reviewedUnitUsd!==row.unitPrice))return null
   return {...row.selected,invitationId:row.invitationId,supply:structuredClone(row.answer.supply_terms)}
 }
