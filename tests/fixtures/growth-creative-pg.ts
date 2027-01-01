@@ -7,12 +7,13 @@ import type { StaffScope } from '../../src/lib/contracts/work'
 import { databaseTime } from '../../src/lib/growth/clock'
 import { createCaseCreativeHandoff } from '../../src/lib/growth/creative-handoff'
 import { connectAssignedCreative, type AssignedCreative } from '../../src/lib/growth/creative-owner'
-import { bindCreativeRecovery } from '../../src/lib/growth/creative-recovery'
+import { connectRecoveryRoster } from '../../src/lib/growth/creative-recovery'
 import { assignedCrmTarget } from '../../src/lib/growth/crm-account'
 import { AgentExercise } from '../../src/lib/growth/engine'
 import type { DraftAssignment } from '../../src/lib/growth/job-store'
 import type { openCrmDraft } from './growth-crm-save'
 import type { ExerciseDB } from './growth-archive'
+import { verifyStaffLibrary } from './growth-library-pg'
 import { verifyAdoptedOutcome } from './growth-outcome-pg'
 import { accepted, director, mockPlanner, pilot, reviewer } from './growth'
 import { pair } from './growth-creative'
@@ -46,26 +47,24 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
     authorizationRevision:left.live.record.authorizationRevision,invalidated} as const
 
   let records:AssignedCreative['records']
+  let approval:AssignedCreative['approval']
   const initial={assignment,event,writerLogin}
   function connection(identify:Identify,expected:StaffScope,edition=initial,assets?:AssignedCreative['assets']){
     const {assignment,event,writerLogin}=edition
-    // Only this isolated fixture grants synthetic status lookup after a
-    // campaign stop. No permission to refer, no business authority source.
-    const owner=bindCreativeRecovery(db,async(tx,request)=>{
-      if(request.operator.actorId!==reviewer.actorId||request.writer.actorId!==sales.actorId||
-        request.dealId!==dealId||request.action!=='lookup')return null
-      const {rows}=await tx.query<{id:string;attempts:0|1}>(`
-        select id::text,attempts from bao_jobs.work
-        where auth.uid()=owner_id and owner_id=$1 and kind='draft'
-          and request_id=$2 and source_id=$3 and revision=$4 limit 2`,
-        [sales.actorId,event.eventId,campaignId,event.revision])
-      if(rows.length!==1||revoked.signal.aborted)return null
-      return {id:appointmentId,revision:appointmentRevision,action:request.action,validUntil:choice.validUntil,
-        duty:{dealId,operator:reviewer,revoked:revoked.signal,stopped:invalidated.aborted,jobId:rows[0].id,
-          campaignId,campaignRevision:1,rootId:requestId,requestId:event.eventId,revision:event.revision,
-          writerId:sales.actorId,reviewerId:reviewer.actorId,directorId:director.actorId,attempt:rows[0].attempts}}
+    // The synthetic independent appointment names only the first draft.
+    // No inherited right to recover, read the revision or inspect its copy.
+    const owner=connectRecoveryRoster(db,{
+      async pin(_,id,selected){
+        if(id!==reviewer.actorId||selected!==dealId)return null
+        return {id:appointmentId,revision:appointmentRevision,action:'lookup',
+          validUntil:choice.validUntil,withdrawn:revoked.signal.aborted,revoked:revoked.signal,
+          ticket:{dealId,operator:reviewer,campaignId,campaignRevision:1,rootId:requestId,
+            requestId,revision:initial.event.revision,writerId:sales.actorId,
+            reviewerId:reviewer.actorId,directorId:director.actorId,attempt:1}}
+      },
+      async stopped(_,id,version){return id===campaignId&&version===1?invalidated.aborted:null},
     })
-    const host:AssignedCreative={...owner,writer:writerLogin,records,assets,planning:{
+    const host:AssignedCreative={...owner,writer:writerLogin,records,assets,approval,planning:{
       async plan(_,actor,deal,id){
         assert.deepEqual(actor,expected)
         return deal===dealId&&id===campaignId?plan:null
@@ -220,6 +219,8 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       assert.deepEqual(await inspect(),denied)
       assert.equal(fileReads,2)
       assert.deepEqual(requestedBy,[sales.actorId,reviewer.actorId,reviewer.actorId,reviewer.actorId])
+      await verifyStaffLibrary(subject,validUntil,{operator,admin,manager},(login,actor,source)=>
+        connection(login,actor,updated,source).desk.materials(dealId))
       const reread=await connection(manager,director,updated).store.current(director,campaignId)
       assert.deepEqual({version:reread?.version,link:reread?.link},before)
       const at=await databaseTime(db)
@@ -227,6 +228,40 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
         directorId:director.actorId,ownerId:sales.actorId,dealId,adoptedSeal:active.link.edition.seal,
         adoptedVersion:active.version,medium:'web',mediaRevision:1,evidenceId:randomUUID(),
         executedAt:at,observedAt:at}
+      // Both advertising records are synthetic. Neither adoption, the
+      // internal grant nor the execution below supplies either decision.
+      const publication=()=>connection(manager,director,updated).desk.publication(dealId)
+      const limits={canApprove:false,canPublish:false,canContact:false,canOrder:false,canSpend:false}
+      assert.deepEqual(await publication(),{...limits,state:'unconfirmed'})
+      const stopAd=new AbortController(),permissionId=randomUUID()
+      const fromMs=at,untilMs=at+3600000
+      const placement={subject:structuredClone(subject),id:randomUUID(),revision:1,use:'advertising',
+        fromMs,untilMs,approvedAt:at,decision:'approved',permissionId,permissionRevision:2,
+        revoked:false,invalidated:stopAd.signal} as const
+      const adUse={subject:structuredClone(subject),id:permissionId,revision:2,use:'advertising',
+        fromMs,untilMs,decision:'allowed',revoked:false,invalidated:new AbortController().signal} as const
+      const access={approval:0,permission:0}
+      approval={
+        async approval(actor,deal,id){
+          access.approval++
+          assert.deepEqual([actor,deal,id],[director,dealId,campaignId])
+          return stopAd.signal.aborted?{...placement,revision:2,revoked:true,invalidated:new AbortController().signal}:placement
+        },
+        async permission(actor,deal,id){
+          access.permission++
+          assert.deepEqual([actor,deal,id],[director,dealId,campaignId])
+          return adUse
+        },
+      }
+      for(const desk of [write().desk,review()])assert.deepEqual(await desk.publication(dealId),{...limits,state:'hold'})
+      assert.deepEqual(access,{approval:0,permission:0})
+      assert.deepEqual(await publication(),{...limits,state:'matched',adoptedRevision:current.lead.version,
+        medium:plan.medium,purpose:choice.purpose,fromMs,untilMs})
+      stopAd.abort()
+      assert.deepEqual(await publication(),{...limits,state:'hold'})
+      assert.deepEqual(access,{approval:2,permission:1})
+      const unchanged=await connection(manager,director,updated).store.current(director,campaignId)
+      assert.deepEqual({version:unchanged?.version,link:unchanged?.link},before)
       const reads={media:0,link:0,cost:0}
       records={
         async media(actor,deal,id){
@@ -268,6 +303,12 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
         creative_archive#>>'{copy,assessment,decision}' as decision,
         creative_archive#>>'{copy,assessment,reviewerId}' as reviewer
         from bao_jobs.work where kind='draft' and owner_id=auth.uid() and source_id=$1 order by revision`,[campaignId])
+      assert.deepEqual(await connection(admin,reviewer,updated).lookupRecovery(),
+        {requestId,revision:lead.version,attempt:1,status:'done'})
+      await assert.rejects(connection(admin,reviewer,updated).recover())
+      await assert.rejects(connection(manager,director,updated).lookupRecovery())
+      revoked.abort()
+      await assert.rejects(connection(admin,reviewer,updated).lookupRecovery())
       const done={root:requestId,status:'done',attempts:1,reviewer:reviewer.actorId}
       assert.deepEqual(rows,[
         {...done,request_id:requestId,result_id:requestId,revision:lead.version,decision:'revise',prior:null},

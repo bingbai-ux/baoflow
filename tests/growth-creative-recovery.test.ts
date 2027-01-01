@@ -27,7 +27,18 @@ function example(initial:State){
     async transaction(run){
       let staged=status
       const tx:Transaction={async query<T>(sql:string,args?:unknown[]){
-        assert.doesNotMatch(sql,/sales_leads|contact|client_id|copy|assessment|select\s+\*|enqueue|claim_draft|finish\(/i)
+        // Check only status and lease expiry leave the DB. The WHERE clause
+        // must also reject a partial completion without returning the copy.
+        let restricted=sql
+        if(sql.includes('from bao_jobs.work')){
+          assert.equal(sql.slice(0,sql.indexOf('from bao_jobs.work')).trim(),
+            "select status,(status='running' and lease_until<=clock_timestamp()) as expired")
+          const complete="jsonb_typeof(creative_archive->'copy')='object'"
+          const empty=`creative_archive @> '{"copy":null,"units":null}'`
+          assert.ok(sql.includes(complete)&&sql.includes(empty))
+          restricted=sql.replace(complete,'').replace(empty,'')
+        }
+        assert.doesNotMatch(restricted,/sales_leads|contact|client_id|copy|assessment|select\s+\*|enqueue|claim_draft|finish\(/i)
         function reply(rows:unknown[]){return {rows:rows as T[]}}
         if(sql.includes('from public.profiles')){
           assert.match(sql,/w.id=auth.uid\(\) and w.role='sales'/)

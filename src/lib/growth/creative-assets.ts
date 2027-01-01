@@ -24,6 +24,7 @@ type Material=Pick<Reference,'reference'|'revision'>&Readonly<{
 }>
 type Grant=Material & Pick<Reference,'validUntil'|'approved'>&Readonly<{use:'internal-review'}>
 type RecordSet<T>=Readonly<{subject:Subject;materials:readonly T[];invalidated:AbortSignal}>
+type VerifyRead=()=>Promise<void>
 
 // Resolve the actual current editions in the private library separately
 // from the operator's rights. A withdrawal (including subsequent restoration)
@@ -34,7 +35,16 @@ export interface CreativeAssetReader {
   originals(actor:StaffScope,dealId:string,campaignId:string):Promise<RecordSet<Material>|null>
   // The private library opens the exact immutable generation for this login.
   // Never accept a path or transfer a URL, file or key to the browser.
-  content(actor:StaffScope,files:RecordSet<Material>,item:Material):Promise<AsyncIterable<Uint8Array>|null>
+  content(actor:StaffScope,files:RecordSet<Material>,item:Material,verify?:VerifyRead):Promise<AsyncIterable<Uint8Array>|null>
+}
+
+// A raw reference or a copy of a grant cannot open storage. This callback
+// lives only during the authorised read of one item in the matched set.
+const reads=new WeakMap<VerifyRead,{reader:CreativeAssetReader;actor:StaffScope;files:RecordSet<Material>;item:Material}>()
+export function verifyLibraryRead(reader:CreativeAssetReader,actor:StaffScope,files:RecordSet<Material>,
+  item:Material,verify?:VerifyRead):asserts verify is VerifyRead{
+  const active=verify&&reads.get(verify)
+  check(verify&&active&&active.reader===reader&&active.actor===actor&&active.files===files&&active.item===item)
 }
 
 function check(ok:unknown):asserts ok{
@@ -107,11 +117,17 @@ export async function checkCreativeAssets(reader:CreativeAssetReader,actor:Staff
   // alone cannot establish that the private asset still contains those bytes.
   const read=reader.content
   for(const item of files.materials){
-    const now=await databaseTime(ownerDb)
-    currentRights()
-    currentFiles()
-    check(now>=at&&withinRights(validUntil,now)&&reader.content===read)
-    const chunks=await read.call(reader,actor,files,item)
+    const verify=async()=>{
+      const now=await databaseTime(ownerDb)
+      currentRights()
+      currentFiles()
+      check(now>=at&&withinRights(validUntil,now)&&reader.content===read)
+    }
+    await verify()
+    reads.set(verify,{reader,actor,files,item})
+    let chunks
+    try{chunks=await read.call(reader,actor,files,item,verify)}
+    finally{reads.delete(verify)}
     check(chunks&&typeof chunks[Symbol.asyncIterator]==='function')
     const digest=createHash('sha256')
     let nonempty=false

@@ -7,6 +7,7 @@ import { bindingRecord, stableRecord, validTime, type Assessment, type Binding }
 import { inspectProduction, readCampaignTask, type Campaign, type CampaignReader } from './campaign'
 import { campaignRecords, type CampaignRecords } from './campaign-records'
 import { checkCreativeCase, type CaseCreativeStore } from './case-creative'
+import { checkCreativeApproval, type CreativeApprovalReader } from './creative-approval'
 import { checkCreativeAssets, type CreativeAssetReader } from './creative-assets'
 import type { CreativePlanReader } from './creative-plan'
 import { databaseTime } from './clock'
@@ -284,12 +285,12 @@ export function createCreativeHandoff(store:CreativeStore|null=null,identify=sta
 // Only the case number is supplied by the caller. A missing resolver never
 // makes it a campaign number or enables the standalone exercise path.
 export function createCaseCreativeHandoff(store:CaseCreativeStore|null=null,identify=staffForLeads,
-  records?:CampaignRecords,assets?:CreativeAssetReader){
-  return handoff(store,identify,store,records,assets)
+  records?:CampaignRecords,assets?:CreativeAssetReader,approval?:CreativeApprovalReader){
+  return handoff(store,identify,store,records,assets,approval)
 }
 
 function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:CaseCreativeStore|null,
-  records?:CampaignRecords,assets?:CreativeAssetReader){
+  records?:CampaignRecords,assets?:CreativeAssetReader,approval?:CreativeApprovalReader){
   async function login(){
     const staff=await identify()
     check(staff&&canonicalId(staff.actor))
@@ -362,6 +363,20 @@ function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:C
   }
 
   return {
+    async publication(id:string){
+      const restricted={...limits,canApprove:false} as const
+      try{
+        const {actor,scope,assigned,inspected,confirm}=await inspect(id)
+        const {director,stage,project,copy}=inspected
+        check(director&&scope&&stage==='adopted'&&project?.media&&copy)
+        const verify=approval&&await checkCreativeApproval(approval,actor,scope,assigned,
+          copy.binding.stamp,project.media.medium,await databaseTime(scope.ownerDb))
+        const {validate}=await confirm()
+        const at=await databaseTime(scope.ownerDb)
+        validate(at)
+        return {...restricted,...(verify?verify(at):{state:'unconfirmed'} as const)}
+      }catch{return {...restricted,state:'hold'} as const}
+    },
     async materials(id:string){
       const restricted={...limits,canPrint:false,canReuse:false} as const
       try{

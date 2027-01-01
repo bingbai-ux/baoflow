@@ -112,6 +112,59 @@ export function bindCreativeRecovery(db:Database & Transaction,read?:ReadAppoint
   return {db:owner,recovery}
 }
 
+// Only an independent server owner may issue a current, action-specific
+// appointment. It must lock both the assignment and withdrawal order on tx
+// through its completion. Never infer the appointment, attempt or operator
+// from the job, a client input, the campaign's state or a CRM role.
+export type RecoveryRoster={
+  pin(tx:Transaction,operatorId:string,dealId:string):Promise<Readonly<{
+    id:string;revision:number;validUntil:string|null;action:Action;withdrawn:boolean|null
+    revoked:AbortSignal
+    ticket:Omit<Ticket,'jobId'|'canRefer'|'stopped'>
+  }> | null>
+  // Stopping a campaign is separate from retiring a recovery authorization.
+  stopped(tx:Transaction,campaignId:string,revision:number):Promise<boolean|null>
+}
+
+// The directory selects the original request, never a caller-selected job
+// or the latest revision. A change of attempt needs its own appointment.
+// Lookup can outlive a campaign but cannot refer a job or retrieve a draft.
+export function connectRecoveryRoster(db:Database & Transaction,roster?:RecoveryRoster){
+  if(!roster)return bindCreativeRecovery(db)
+  return bindCreativeRecovery(db,async(tx,request)=>{
+    const row=await roster.pin(tx,request.operator.actorId,request.dealId)
+    if(!row)return null
+    const {revoked,ticket,id,revision,validUntil,action}=row
+    const scope=structuredClone(ticket)
+    const live=()=>{
+      requireActive(revoked)
+      verify(row.revoked===revoked&&row.withdrawn===false&&row.id===id&&row.revision===revision&&
+        row.validUntil===validUntil&&row.action===action&&stableRecord(scope)===stableRecord(row.ticket))
+    }
+    live()
+    const {writerId,operator,dealId,requestId,campaignId,campaignRevision,attempt}=scope
+    verify(canonicalId(id)&&action===request.action&&writerId===request.writer.actorId&&
+      request.writer.role==='sales'&&operator.actorId!==writerId&&stableRecord(operator)===stableRecord(request.operator)&&
+      dealId===request.dealId&&canonicalId(requestId)&&canonicalId(campaignId)&&
+      (attempt===0||attempt===1)&&Number.isSafeInteger(scope.revision)&&scope.revision>0&&
+      !('jobId' in scope)&&!('canRefer' in scope)&&!('stopped' in scope)&&!('revoked' in scope))
+    if(validUntil!==null)verify(withinRights(validUntil,await databaseTime(tx)))
+    const stopped=await roster.stopped(tx,campaignId,campaignRevision)
+    verify(typeof stopped==='boolean')
+    live()
+    const {rows}=await tx.query<{id:string}>(`
+      select id::text from bao_jobs.work
+        where owner_id=auth.uid() and owner_id=$1 and kind='draft' and request_id=$2
+          and source_id=$3 and revision=$4 and attempts=$5
+          and creative_archive is not null and sales_archive is null limit 2`,
+      [writerId,requestId,campaignId,scope.revision,attempt])
+    live()
+    verify(rows.length===1)
+    return {id,revision,action,validUntil,duty:{...scope,revoked,stopped,jobId:rows[0].id,
+      ...(action==='recover'?{canRefer:true as const}:{})}}
+  })
+}
+
 async function checkOperator(tx:Transaction,d:Ticket,lock:boolean){
   const {operator,writerId,reviewerId,directorId,campaignId,requestId,rootId}=d
   verify([d.dealId,operator.actorId,writerId,reviewerId,directorId,campaignId,requestId,rootId].every(canonicalId)&&
