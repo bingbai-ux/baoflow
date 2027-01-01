@@ -8,13 +8,13 @@
 
 | 順番 | 確認できたこと | 実際に使うために残ること |
 |---|---|---|
-| 2　商品・入稿 | 顧客の案件・合意した規格と校正を2回ずつ照合。製造開始後の再入稿を禁止 | 正式な仕様・図面、印刷データの検査、製造への引渡し |
-| 3　購入・在庫 | 納品済みの1件から採用明細を照合。返事を失い、再ログイン後に下書き1件を確認。顧客の着金と工場の受取を別々に読取 | 通常画面の接続、再利用権、正式な受付、最新の入出金・在庫・会計原本と通しの受入 |
-| 5　営業・集客 | 相談、担当、許諾の版と受付を審査保存・社内引渡しで再照合。後付け案件だけで成約・紹介・接触可と扱わない | 既存権限で使える保存先と接続の合意。実際の営業時間・費用、受注率の計測 |
+| 2　商品・入稿 | 顧客本人が選んだ初稿と差替えを区別。見積・発注の入数違い、差戻しと製造開始を検出 | 正式図面、素材の利用権、印刷データの検査、製造への引渡し |
+| 3　購入・在庫 | 納品済みの1案件から採用明細を照合し、再ログイン後に下書き1件を確認。着金と工場受取を分離。別の案件で在庫の版と台帳残を確認 | 通常画面、再利用権、正式な受付、同じ発注での保管・分納、自社口座と会計原本 |
+| 5　営業・集客 | 案件から原稿を特定し、担当と審査者を分け、停止・許諾変更時の再利用を拒否。保存の返事には本文を含めない | 実際の権限で使える受付・保管先・更新順の合意、集客用の許諾と費用、成約の検証 |
 | 4　法人購買 | 契約価格、申請と決裁、掛け枠、拠点別分納を設計し合成例で演習 | 実契約、在庫と請求の連携。現在は設計まで |
 | 全体　公開条件 | 10項目のうち部分確認5、性能未達1、未検証4。旧試験の同時1,000人で通常の95%点10.26〜11.31秒。上限変更案も9.15〜9.67秒で不採用 | Phase 4で目標1秒を検証、未確認の公開条件、担当間の合意と個別承認 |
 
-**今の優先事項**　営業は、記録済みという事実と現時点の閲覧可否を分け、停止した原稿を保存の返事に含めない。再注文は、合意した仕様・利用権の正式な取得元と、再ログインした担当が照会できる範囲の確定が必要。紙カップの質感は維持。集中試験の追加はPhase 4で行う。
+**今の優先事項**　営業の審査と連絡停止が重なっても、無関係な会社の更新を長く止めない方法を確認する。再注文は別端末から照会するための元の受付、倉庫は同じ発注を直送分と保管分に分けた照合が必要。紙カップの質感は維持。集中試験の追加はPhase 4で行う。
 
 | 提示済みの見本の照合 | 固定値 |
 |---|---|
@@ -88,8 +88,8 @@
 
 - Chromeで390pxと1280pxの各1組。同じD1・100個の履歴を開いた時点から数えた。有効なら3操作で購入確認を終え、合成受付で下書き1件。期限切れなら旧価格を出さず、2操作で同仕様の未送信見積を表示。いずれも数量の再入力0回。履歴を開く操作は対象外。別の試験で数量変更も確認。到達点が違うため、操作数の差を省力化としない。人が費やした秒数・業務での差戻し率は欠測。
 - 案件一覧は合成DB上の #9 `portal_my_deals()` を使い、ログイン中の利用者、会社、検収、同額の新合意、利用権と期限を再照合。購入例の一括納品は送料が0円と確認できた場合に限り、支払見込に振込手数料を含めない旨を表示。送料が不明なら購入を止める。別窓の変更、別デザイン、同じ明細でも元案件が違う未送信カート、保存中の画面移動を検査した。元の注文は維持。
-- [受付と照会](https://github.com/bingbai-ux/baoflow/blob/78dfb9a531db48f5aefbeb4720843722f1e7228b/src/lib/commerce/history.ts) は既存の非公開の下書きに発行元を記録。端末には合意版ごとに異なる重複防止用の照合値を保持。本人・法人・元案件・合意・受付明細・価格・有効期限をサーバー側で照合する。元の確認処理では期限切れでも発行済みの受付を照会できる。別のログインでは期限切れ・版違い・旧式の証拠不足なら保留し、番号だけで再送しない。
-- [隔離した認証付き確認](https://github.com/bingbai-ux/baoflow/blob/d86867975360cdf756694c9c360a56f36da9b0c9/tests/hq-portal-auth.mjs) では同じ顧客の独立したログインを2回使う。既存の顧客画面に再注文ボタンはなく、専用版の画面部品を別に起動。認証・既存注文と下書き保管は別のDBで、まとめて確定する保証はない。照会したのは下書きの受付で、発注・決済には進んでいない。
+- [受付と照会](https://github.com/bingbai-ux/baoflow/blob/33107191e062e11596dd77579ca508e4bffc329c/src/lib/commerce/history.ts) は既存の非公開の下書きに発行元を記録。端末には合意版ごとに異なる重複防止用の照合値を保持。本人・法人・元案件・合意・受付明細・価格・有効期限をサーバー側で照合する。元の確認処理では期限切れでも発行済みの受付を照会できる。別のログインでは期限切れ・版違い・旧式の証拠不足なら保留し、番号だけで再送しない。
+- [隔離した認証付き確認](https://github.com/bingbai-ux/baoflow/blob/5a354e3e2f32f855f8da5223c3fe2a712e641cb8/tests/hq-portal-auth.mjs) では同じ顧客の独立したログインを2回使う。既存の顧客画面に再注文ボタンはなく、専用版の画面部品を別に起動。認証・既存注文と下書き保管は別のDBで、まとめて確定する保証はない。照会したのは下書きの受付で、発注・決済には進んでいない。
 
 ### 配布した操作見本の照合
 
@@ -221,19 +221,21 @@
 
 ### 今回つながった仕事と未接続の境界
 
-段階を変更したのは C03・O09 の2件。G01・G04・C04・O01・O06 は既存機能や隔離実装の中で通常業務への接続候補が進んだ。候補は別件として加算しない。
+R68で C03 と O09 を試作から隔離実装に変更。R70 は既存の受付と業務処理の接続を進めた。41領域の段階は据え置き、同じ機能の追加確認を件数に足さない。
 
 | 領域・版 | 実装と試験の範囲 | 通常業務へ進める条件 |
 |---|---|---|
-| G01・G04 #16 `26699bfa7` | [原稿の受付](https://github.com/bingbai-ux/baoflow/blob/26699bfa72154a3b1dad88222c6c0ec131acfeaa/src/lib/growth/desk.ts)と[保存時の照合](https://github.com/bingbai-ux/baoflow/blob/26699bfa72154a3b1dad88222c6c0ec131acfeaa/src/lib/growth/crm-save.ts)を追加。担当、独立した審査者、許諾版と停止、相談版、原稿の版と受付を照合。保存と最終読取を照合。記録が期限外なら今回分だけ取り消す。停止の取消しと確定を区別 | #9 の担当・許諾と #11 の既存受付を利用するサーバー権限、保管先・排他方法を担当間で合意。後付けを成約と数えない。外部モデルと連絡は対象外 |
-| C04・O01 #18 `78dfb9a53`、#15 `d86867975` | [採用明細](https://github.com/bingbai-ux/baoflow/blob/78dfb9a531db48f5aefbeb4720843722f1e7228b/src/lib/commerce/confirmed-line.ts)と[再ログイン後の照会](https://github.com/bingbai-ux/baoflow/blob/78dfb9a531db48f5aefbeb4720843722f1e7228b/src/lib/commerce/history.ts)を追加。同額の別規格、別法人、失効、新旧の合意版と元カートを区別 | #9 の顧客画面に対する合意、再利用権、割当と期限の正本、注文と受付を同じ権限・更新単位で読む処理 |
-| O06・O09・O10 #19 `8b2b32d13` | [顧客着金](https://github.com/bingbai-ux/baoflow/blob/8b2b32d13285585b3f6fca1124fe3a317acacc88/src/lib/finance/customer-receipts.ts)と[工場受取](https://github.com/bingbai-ux/baoflow/blob/8b2b32d13285585b3f6fca1124fe3a317acacc88/src/lib/finance/factory-receipts.ts)を同じ合意に紐付けた。[案件別の資金拘束](https://github.com/bingbai-ux/baoflow/blob/8b2b32d13285585b3f6fca1124fe3a317acacc88/src/lib/finance/cash-position.ts)は試作から隔離実装へ。自社の出金・費用を補わない | 口座の全明細と仕訳・倉庫・実消費・換算根拠を証明する独立した最新版。返金・異議の解消、旧請求からの引継ぎを照合する履歴 |
-| 校正 C03 #17 `3116d6c11` | [規格と本人の校正](https://github.com/bingbai-ux/baoflow/blob/3116d6c11a242b8923dd20c1a45f28828f1d3823/src/lib/product/submission.ts)を試作から隔離実装へ。途中の変更と製造開始済みを区別し、差替えで旧承認を使わない | 正式な図面、印刷データとの対応、権利、実機と製造条件。仮図面の合成データで本入稿は許可しない |
+| G01・G04 #16 `a276a5563` | [案件からの照会](https://github.com/bingbai-ux/baoflow/blob/a276a55635aefe2d563f02936c64c63377a40456/src/lib/growth/case-inbox.ts)で営業の初回受付と原稿受付を分ける。[保存・審査・引渡し](https://github.com/bingbai-ux/baoflow/blob/a276a55635aefe2d563f02936c64c63377a40456/src/lib/growth/desk.ts)の結果は状態だけ。開き直すときに本人・用途・許諾と版を確認 | #9 の担当と許諾、#11 の非公開の受付、審査の割当と保管先、更新順・待機上限を合意。営業での利用と外部連絡は保留 |
+| C04・O01 #18 `33107191e`、#15 `5a354e3e2` | [本人が受け取った商品](https://github.com/bingbai-ux/baoflow/blob/33107191e062e11596dd77579ca508e4bffc329c/src/lib/commerce/customer-reorder.ts)を合意・発注・価格と照合し、[応答消失後の再照会](https://github.com/bingbai-ux/baoflow/blob/5a354e3e2f32f855f8da5223c3fe2a712e641cb8/tests/hq-portal-auth.mjs)で元注文とカートを保護 | #9 の顧客画面と本人の履歴、正式な受付と使用期限、許諾原本。複数明細・再発行や別端末は未接続 |
+| O06・O09・O10・O11 #19 `d06ad72cf` | [同じ合意の入出金](https://github.com/bingbai-ux/baoflow/blob/d06ad72cfd84b2f2068b83d8cdeb421668c78efe/src/lib/finance/customer-receipts.ts)は請求と見積の小計・税額・総額を照合。未報告額と工場の受取未確認額を分離。[在庫の照合](https://github.com/bingbai-ux/baoflow/blob/d06ad72cfd84b2f2068b83d8cdeb421668c78efe/src/lib/finance/stock-source.ts)は確保済みだけを控除 | 自社口座の全明細、独立した最新版と仕訳・訂正履歴。実棚・実消費、同じ発注への入出庫と検収の接続 |
+| 校正 C03・規格 S01 #17 `7f3d6cb48` | [原稿を選ぶ前後の照合](https://github.com/bingbai-ux/baoflow/blob/7f3d6cb4889287d059cef01be555950657018c7c/src/lib/product/customer-proof.ts)で既存の版名・同一内容・製造開始を検出。[入数の照合](https://github.com/bingbai-ux/baoflow/blob/7f3d6cb4889287d059cef01be555950657018c7c/src/lib/product/packing-check.ts)で1箱100個の指定と工場回答20個を区別 | 使える図面・印刷データの対応、権利、実機と製造条件。見積と異なる入数の採用は担当が再確認 |
 | 法人購買 #20 `9d8b03655` | 既存設計と計算演習を維持 | 実装・契約・掛け枠設定は保留 |
 
-**本人別の確認**　[営業の受付確認](https://github.com/bingbai-ux/baoflow/blob/26699bfa72154a3b1dad88222c6c0ec131acfeaa/src/lib/growth/intake.ts)は現在の担当が本人の初回受付と許諾版を読んでも連絡を許可しない。[顧客の検収履歴](https://github.com/bingbai-ux/baoflow/blob/78dfb9a531db48f5aefbeb4720843722f1e7228b/src/lib/commerce/delivered-source.ts)は前回の数量と支払額だけを示し、再購入の権利は与えない。[顧客の校正](https://github.com/bingbai-ux/baoflow/blob/3116d6c11a242b8923dd20c1a45f28828f1d3823/src/lib/product/customer-proof.ts)は現在の版と次の担当だけ、[納品照合](https://github.com/bingbai-ux/baoflow/blob/8b2b32d13285585b3f6fca1124fe3a317acacc88/src/lib/finance/delivery-balance.ts)は営業本人に検収と未解決の不良数を返す。納品数量を倉庫残や使用量に置き換えない。
+**本人別の確認**　[営業の受付確認](https://github.com/bingbai-ux/baoflow/blob/a276a55635aefe2d563f02936c64c63377a40456/src/lib/growth/intake.ts)は現在の担当が本人の初回受付と許諾版を読んでも連絡を許可しない。[顧客の検収履歴](https://github.com/bingbai-ux/baoflow/blob/33107191e062e11596dd77579ca508e4bffc329c/src/lib/commerce/delivered-source.ts)は前回の数量と支払額だけを示し、再購入の権利は与えない。[顧客の校正](https://github.com/bingbai-ux/baoflow/blob/7f3d6cb4889287d059cef01be555950657018c7c/src/lib/product/customer-proof.ts)は現在の版と次の担当だけ、[納品照合](https://github.com/bingbai-ux/baoflow/blob/d06ad72cfd84b2f2068b83d8cdeb421668c78efe/src/lib/finance/delivery-balance.ts)は営業本人に検収と未解決の不良数を返す。納品数量を倉庫残や使用量に置き換えない。
 
 **担当境界**　#9 `d3c60a9815b451a95325f0e14e1181233a575f2b`、#11 `e101c8297b90c0f60157662c3f9fb981ac2296c7` は今回の変更対象外。通常版に `src/components/portal/client-portal.tsx` の接続は含めない。専用版だけに [差分](../tests/hq-portal-reorder.patch) を適用。#11 のジョブ保存先を一般のログイン権限には開放しない。担当間の合意は未確認。本人の画面判断は維持し、別の画面変更や本番の承認に広げない。
+
+**再注文の担当範囲**　#9 が `src/components/portal/client-portal.tsx` と本人限定の案件・確定書類・検収履歴を管理する。#15 は `tests/hq-portal-reorder.patch` でこの1ファイルを専用環境だけに接続する。#18 の [照会処理](https://github.com/bingbai-ux/baoflow/blob/33107191e062e11596dd77579ca508e4bffc329c/src/lib/commerce/history.ts) は本人・法人・元の案件・合意・期限と下書きの受付を照合する。下書きの保存と照会は試験用の別DB。実際の受付を保存・取消・再取得する担当と、#9 の履歴を同時に固定する方法は未合意。#11 の営業用ジョブを顧客の注文受付には使わない。
 
 ### 購入と顧客対応
 
@@ -255,7 +257,7 @@
 | G01 | リード管理 | 既存 | #9 #16 | `src/lib/growth/linked-case.ts` | 初回の相談から発生した案件と後付けを区別。本人・担当・法人・窓口・版・許諾・時系列を確認。移管後の旧稿を禁止し後付けの成約と紹介は保留 | 結合当時の窓口履歴、外部経路の停止を反映し、担当移管時にも審査を分離 | 実企業の名寄せと権限移管後の履歴継承 |
 | G02 | 企業情報 | 隔離実装 | #16 #9 | `tests/growth-account.test.ts` | 法人の正式名・番号と選択先を照合。出店・刷新・新商品、年必要数と参考ロットで根拠のある見込みを計算 | 法人の発見、資料の利用条件別取得、更新履歴と精度評価 | 実際の取得・再提供権と国内での網羅性。見込み、数量別見積、購入実績を区別 |
 | G03 | パートナーCRM・紹介 | 隔離実装 | #9 #16 | `tests/growth-flow.test.ts` | 紹介元と担当を区別。契約版・配分・取消・支払済み差を照合。料率5％は例 | アポイント専用の役割・引継ぎと実契約の接続 | 担当外の案件の非開示、複数社配分と再注文条件の合意 |
-| G04 | AI営業 | 隔離実装 | #16 | `src/lib/growth/desk.ts` | 既存相談と原稿受付から担当と独立審査者を分け直す。版・許諾を保存と引渡しで照合。保存時の停止では原判定を残して旧稿を保留。合成10社の比較は優劣不明 | 応答中の版変更は未解決。実運用の受付・権限の合意、資料調査・代行先選定・次回提案。外部モデル・送信は未実施 | 配点30/25/20/10/15は仮説。実成約・粗利・継続で校正 |
+| G04 | AI営業 | 隔離実装 | #16 | `src/lib/growth/desk.ts` | 既存相談と原稿受付から担当と独立審査者を分け直す。版・許諾を保存と引渡しで照合。保存時の停止では原判定を残して旧稿を保留。合成10社の比較は優劣不明 | 表全体に及ぶ待機の縮小、実運用の受付・権限の合意、資料調査・代行先選定・次回提案。外部モデル・送信は未実施 | 配点30/25/20/10/15は仮説。実成約・粗利・継続で校正 |
 | G05 | AIマーケ | 試作 | #16 | `tests/growth-campaign.test.ts` | 集客用の原稿を目的・許諾・停止状態で審査。2案の比較と効果の対照値は別の合成試験 | 市場調査、検索流入、広告、SNS、顧客育成、配信と比較実験の計測 | 実際の増分効果、対照群の妥当性。媒体公開は未承認 |
 | G06 | AI Creative Studio | 設計 | #16 #17 | `src/lib/growth/editorial.ts` | 制約付きのコピーと第三者審査は営業・集客の見本で実現。制作統括機能は設計段階 | 制作統括、企業別3D、写真・動画制作と差戻し | 素材の使用範囲、事実・独自性・ブランド品質 |
 | G07 | AI Growth Director | 隔離実装 | #16 | `tests/growth-races.test.ts` | 売上、粗利、紹介料、広告費、AI費用を分け、予算・供給・資金と成約日を判定。提案と履歴表示を分離し費用改訂を再起動・別接続で確認。2方式とも原価不足。業務全体の分数・実費を転記せず、運転資金の根拠不足でも自動採用を保留 | 経営指標の分解、施策配分と回収の評価。最新提案の画面接続は承認後 | 日単位の日本時間。成約時分、実際の効果、回収期間・権限・費用原本の完全性は未確認 |
@@ -273,14 +275,14 @@
 | O07 | 国内外送金 | 外部確認待ち | #19 | `src/lib/finance/treasury.ts` | 4金額帯の費用比較、口座変更時の独立確認、複数承認、上限、結果不明時の再送停止を演習 | 国内外の承認済みの送金依頼、照会と着金消込を認可済みの接続先へ | 実際の為替・手数料・最低利用、契約、限度額、着金。送金なし |
 | O08 | MF会計 | 外部確認待ち | #19 | `src/lib/finance/accounting.ts` | MFを確定帳簿とする方針。事業所変更時も重複と結果不明を照合。倉庫の訂正前後を同じ受付で区別。承認と確定を別々に確認し、照合中に模擬帳簿が改版されれば件数も金額も保留 | 会計・請求・債務・経費の利用範囲を選び、認可された連携だけを実装 | 実サービスの利用権、締め後訂正、法税務、実帳簿との一致 |
 | O09 | AI Finance Director | 隔離実装 | #19 #16 | `src/lib/finance/cash-position.ts` | 予定・実績と不足資料を区別。注文別の立替上限と解消までの日数を原本の版と照合。日付・運賃・返金が未確認なら保留。AIに送金権限なし | 自社口座、請求・手数料、倉庫、訂正履歴の全件を裏付ける独立した最新版を接続し、利益と現金の動きを区別 | 現預金、債権・債務、原価の実データと予測精度 |
-| O10 | 保管・出庫・分納 | 既存 | #9 #18 #19 | `tests/finance-lots.test.ts` | 保管と出庫、取置き、分納、配送、実績請求。ロットごとの確保・返品。月報の担当交替と訂正1回を合成照合。訂正後は第2版の1件407円だけを集計。担当交替、保留、帳簿の版と取得時刻の不一致で旧額を使わない | 倉庫請求の実際の担当割当、確認記録、訂正手続を既存依頼に接続 | 現行の入出庫と出荷依頼の明細にロット欄なし。現品、原本の完全性、課金数量と契約料は別途確認 |
+| O10 | 保管・出庫・分納 | 既存 | #9 #18 #19 | `tests/finance-lots.test.ts` | 保管と出庫、取置き、分納、配送、実績請求。営業本人で在庫台帳と現在の版を照合。ロットごとの確保・返品は演習。月報の担当交替と訂正1回を合成照合。訂正後は第2版の1件407円だけを集計。担当交替、保留、帳簿の版と取得時刻の不一致で旧額を使わない | 倉庫請求の実際の担当割当、確認記録、訂正手続を既存依頼に接続 | 現行の入出庫と出荷依頼の明細にロット欄なし。現品、原本の完全性、課金数量と契約料は別途確認 |
 | O11 | AI Inventory Manager | 隔離実装 | #19 #18 | `tests/finance-r3.test.ts` | 同意・実消費・出庫推定・既発注、安全在庫、全工程の所要日数で欠品日と補充期限。承認後も下書き | 急増と入荷延期の見逃しを改善。通知の承認経路と停止履歴を接続 | 未使用の実績で精度と発注量を評価。自動発注・実通知なし |
 
 ### 供給先と商品情報
 
 | ID | 要件 | 現状 | 担当 | 根拠の例 | 確認した範囲 | 残る開発・判断 | 受入条件・未確認 |
 |---|---|---|---|---|---|---|---|
-| S01 | 商品カタログ・梱包規格 | 試作 | #9 #17 | `tests/product-factory.test.ts` | 規格・単位・最低数量・工場別の箱・図面・価格を別々の原本と照合。PDFは草稿の扱い | PDFからの根拠付き抽出と管理者の確認、公開までを接続 | 正式な工場規格、梱包実測、印刷・食品適合資料 |
+| S01 | 商品カタログ・梱包規格 | 試作 | #9 #17 | `tests/product-factory.test.ts` | 規格・単位・最低数量・工場別の箱・図面・価格を別々の原本と照合。合成案件で入数の相違・一致を照合。PDFは草稿の扱い | PDFからの根拠付き抽出と管理者の確認、公開までを接続 | 正式な工場規格、梱包実測、印刷・食品適合資料 |
 | S02 | 素材ライブラリ | 試作 | #17 | `src/lib/product/catalog.ts` | 紙質、寸法、厚さと印刷の見本。既存ロールのフィルム構成は別に記録 | 形状・素材・印刷面・加工・照明の再利用と版管理 | 反射・凹凸・色、形状ごとの実物校正 |
 | S03 | 工場能力・品質 | 既存 | #9 #17 | `src/lib/process/factory-review.ts` | 工場別の能力、単位、期限、停止や発注可否を判定 | 設備・認証・監査・不適合の是正と再発防止を工場評価に連動 | 承認済みサンプル、試験証明、設備と監査の現地確認 |
 | S04 | AI Procurement Manager | 未着手 | #14 | `docs/ADR-001-gate0.md` | 候補工場の事前条件は既存で参照。選定AIは対象外 | Phase 6で適合と物流を先に確認し、価格・品質・納期・供給能力の選定理由を表示 | 実務の選定との差と例外時の人による承認 |
@@ -478,7 +480,7 @@
 
 **下書きの審査と引渡し**　[同じ相談の試験](https://github.com/bingbai-ux/baoflow/blob/a9dbad4afda6e477ca9efcd21e6877959f45539d/tests/growth-crm-fields.test.ts) では、営業担当の認証済み接続と相談・許諾の版、別の審査担当を固定した。既存の処理から操作時に再照会し、変更がない場合は同一相談への参照だけを引き渡す。停止・許諾不明・移管・許諾版更新・取得失敗を2時点で試し、10条件とも旧稿の引渡し0件。許諾の保留、版不一致、取得不能、読取に成功しても費用が不明の場合を区別した。
 
-原稿生成、審査入力と保存先は合成。後から既存案件に結び付けた場合は、[専用の照合](https://github.com/bingbai-ux/baoflow/blob/26699bfa72154a3b1dad88222c6c0ec131acfeaa/src/lib/growth/linked-case.ts)で初回と結合時の受付を分ける。担当、法人、窓口と許諾がそろっても、成約と紹介の帰属は不明。連絡・受注は許可しない。
+原稿生成、審査入力と保存先は合成。後から既存案件に結び付けた場合は、[専用の照合](https://github.com/bingbai-ux/baoflow/blob/a276a55635aefe2d563f02936c64c63377a40456/src/lib/growth/linked-case.ts)で初回と結合時の受付を分ける。担当、法人、窓口と許諾がそろっても、成約と紹介の帰属は不明。連絡・受注は許可しない。
 
 保存から再表示までの時刻は既存受付と同じDBから取得する。端末と隔離VMに35〜36msの差を観測し、異なる時計を混ぜた試験では停止箇所が変わった。記録に時差を加算せず、原稿より前の審査、逆行、欠測、未確定の担当変更を拒否。閲覧中に別担当が引渡しを完了した場合も、変化前の本文は返さない。検証は合成の許諾・担当・審査に限る。アプリの通常権限に保存先や許諾原本のロックを許可していない。
 
@@ -498,7 +500,7 @@
 
 **今回の案件別読取**　既存の認証を通す紙カップ1件で、担当営業が顧客の前受1,394円と残金1,393円を読取。工場への送金報告10米ドルと工場の受取10米ドルも別々の記録で照合。異なる法人と旧合意では金額を返さない。自社からの出金日、換算、手数料、追加運賃、経理確認はこの記録だけでは未確定。
 
-**別の合成帳簿**　[案件と銀行・仕訳の照合](https://github.com/bingbai-ux/baoflow/blob/8b2b32d13285585b3f6fca1124fe3a317acacc88/tests/finance-cash-position.test.ts)で、自社への着金1,352円に対し、仕入請求1件では最大立替598円・3日・差額795円、2件では948円・3日・差額445円。保管407円と実績を伴わない予測を口座へ加算しない。自社出金日・追加運賃・訂正履歴の欠測、未解消の異議や返金、同じ版での差替え、仕入証憑の重複を保留。実際の営業記録や同一の認証試験から計算した金額には含めない。
+**別の合成帳簿**　[案件と銀行・仕訳の照合](https://github.com/bingbai-ux/baoflow/blob/d06ad72cfd84b2f2068b83d8cdeb421668c78efe/tests/finance-cash-position.test.ts)で、自社への着金1,352円に対し、仕入請求1件では最大立替598円・3日・差額795円、2件では948円・3日・差額445円。保管407円と実績を伴わない予測を口座へ加算しない。自社出金日・追加運賃・訂正履歴の欠測、未解消の異議や返金、同じ版での差替え、仕入証憑の重複を保留。実際の営業記録や同一の認証試験から計算した金額には含めない。
 
 [CASH-004の提案](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8264643448) は[評価の補足として採用](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8265057481)。[合成2組の検査](https://github.com/bingbai-ux/baoflow/blob/560c3e4aaee77d99308c07ac54be13b6a0cd5627/tests/finance-treasury.test.ts#L62-L129) は試験専用の算術。売上や会計上の利益を確定する処理、与信や資金上限の判断、実契約への適用は含まない。
 
@@ -617,86 +619,35 @@
 
 ### 版と再現方法
 
-**R68　受入候補と再開版**　以下はコードを試験した固定版。表の更新だけを加えた #15 の先頭と再構成用の2つのtreeは [#14](https://github.com/bingbai-ux/baoflow/issues/14) のR68を参照。
+**R70　案件と受付の照合**　[機能優先指令](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8267914680) と [R68のレビュー](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8270430562) に対応。各試験の固定版を次に示す。表だけ更新した後の #15 と再構成した2つのtreeは #14 のR70に記す。
 
-- #15 `d86867975360cdf756694c9c360a56f36da9b0c9`、#16 `26699bfa72154a3b1dad88222c6c0ec131acfeaa`、#17 `3116d6c11a242b8923dd20c1a45f28828f1d3823`
-- #18 `78dfb9a531db48f5aefbeb4720843722f1e7228b`、#19 `8b2b32d13285585b3f6fca1124fe3a317acacc88`、#20 `9d8b03655533f44af29ecbdef0001feeecb46329`
-- 通常版 `08f8c30379d1de438892fdda307cbe4503a40f52`、再注文専用版 `e6b2e152b7374a86ca7df4b357e227a688dc497f`。違いは #9 の顧客画面1ファイル。通常版で担当の変更14ファイルの試験192件、型・静的検査と受入表の検査。R67の全試験や通常の認証28件の再実行とは区別。
-- 専用版で営業の初回保存に対するブラウザの応答を失い、履歴を1回照合して案件作成。同じ案件の顧客がログインし直し、過去の合意、3便100個、税込2,787円、製造開始済みの校正、再注文の下書きを照合。営業が顧客着金・工場受取と再検収1個を確認。別法人・旧版は保留。倉庫残と消費は未確認。
-- #16 の別接続で再表示の直前に連絡停止の記録を待機。取消しでは元の内容に復帰し、確定では旧稿を表示せず元の判定を保存。再許諾後も旧稿は利用不可。記録にかかる間の素材失効を含む追加3件は修正前3件失敗、修正後3件合格。実際の審査・引渡しの保存時刻を照合し、失効した操作の記録だけを戻す。
-- **残る境界**　最終読取が確定してから応答を受け取るまでの間に、別担当が停止すると保存結果に旧本文が含まれる場合を別の合成演習で確認。次の表示では保留。業務での利用は保留し、作成・審査の保存応答から本文を分離する。原本と審査保存の権限合意も未完。
-- 開発用の11画面 809,546 bytes、SHA-256 `77f222700018f18dea64f9aa6af3260c793141119d3f754071c6e6e3d2abaedf`、履歴 502,240 bytes、SHA-256 `ba3f6deab833c3141df613a657d4ef84e6eae46d301c666d948d566ef298579d`。本人が判断した見本は不変。各段階の試験は重複するので合算しない。
+- #15 `5a354e3e2f32f855f8da5223c3fe2a712e641cb8`、#16 `a276a55635aefe2d563f02936c64c63377a40456`、#17 `7f3d6cb4889287d059cef01be555950657018c7c`
+- #18 `33107191e062e11596dd77579ca508e4bffc329c`、#19 `d06ad72cfd84b2f2068b83d8cdeb421668c78efe`、#20 `9d8b03655533f44af29ecbdef0001feeecb46329`
+- 通常版 `b73ce9c84a43598883129a42c5f3b6ccee2e60b8`、専用版 `dd458ba92c521993d5ee9f9227252e17e0e73559`。差は顧客画面1ファイル。専用版で既存の認証を通した合成の紙カップ1件。営業の保存応答が途切れた後に受付確認1回、再送0、案件1件。顧客は2回ログインし、3便100個と不良1個の再検収、税込2,787円、工場受取10米ドル、再注文の下書き1件と再送0を確認。実際の口座引落しは不明。
+- 同じ顧客の初稿、差戻し後の改訂、同名の旧版、同じ内容、別法人、開いた後の版変更、製造開始をファイル選択時に確認。原稿の利用権は不明。既存の試験が合成ファイルを登録し、追加した処理は読取だけ。
 
-**R67　業務経路を確認した固定版**　[機能開発の優先指示](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8267914680) と [R66のレビュー](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8267286985) に対応。R67の結果に限り、以下の版で再現する。
+**保存応答の修正**　[最終確認後の停止・同文の新版](https://github.com/bingbai-ux/baoflow/blob/a276a55635aefe2d563f02936c64c63377a40456/tests/growth-desk.test.ts)で、作成・審査の保存結果に旧本文を出さない。[案件からの独立審査と社内引渡し](https://github.com/bingbai-ux/baoflow/blob/a276a55635aefe2d563f02936c64c63377a40456/tests/growth-case-inbox.test.ts)では状態だけで保存済みかを照会し、案件が違えば同じ文・同じ版でも保留した。引渡し応答の中断後も原判定・試行1回・合成利用量2を維持。[サーバー入口](https://github.com/bingbai-ux/baoflow/blob/a276a55635aefe2d563f02936c64c63377a40456/src/lib/growth/desk.ts)で保存と状態の型・出力を限定し、ログや共有キャッシュへの出力を加えていない。原稿の保存先は合成。実運用時の通信・記録・キャッシュの確認は別途必要。明示して本文を開いた後の停止は、次回の照会・審査・引渡しで再検査する。
 
-- #15 `f61c1d9264a9c1d5cdb58dd2c6cab2993450a5e9`、#16 `f97cfb1535c24f6e1d8e8e135c4ec8e0bd77c1e6`、#17 `9a61c24b2ec948d308a347767af23eec6354f066`
-- #18 `535243a9a09d4fcb11cb98c6de13ca1aa68cbe71`、#19 `8328eec65b3e5857f93637eafd76690fc9c8e943`、#20 `9d8b03655533f44af29ecbdef0001feeecb46329`
-- 通常版 `db6e39965bffa8d4d547c81c5dd6780d1f776880`。再注文専用版 `3c4a49fc63ccce44efc5e79b32d15c79e1d4c495`。違いは #9 の顧客画面1ファイル。再注文の通常画面への接続は保留。アプリのルート、画面から呼ぶ処理、DB定義、既存の認証試験とCIの設定は両方で一致。
-- 通常版の初回は、四捨五入した表示単価と原本の小計を区別できず、1,167件中1件が失敗。#18 を `dfc650ffb15dd1304aa7540e6e6cba917c624851` から上記へ修正後、1,167件と補助3検査、型・静的検査、受入表57項目と11画面が合格。公開判定は自己検査を通し、証拠が足りない雛形を拒否。
-- 専用版の顧客画面50件、履歴17件、操作138件が合格。390px と 1280px の各幅で通常確認、数量の修正、重複阻止を各20回確認。試験件数には重なりがある。実際の顧客が使う時間や継続率は未測定。
-- 開発用の見本は11画面 809,512 bytes、SHA-256 `fd9b68423730ba5e9558503a51bd9e9d9fa6a5640355391c8d0a82bff647cc87`、履歴 502,240 bytes、SHA-256 `ba3f6deab833c3141df613a657d4ef84e6eae46d301c666d948d566ef298579d`。判断時の原本は更新していない。
-- 通常版で既存の認証を通す28件が合格。必要な照合も終了。画面操作の通信567件中、HTTP 200で完了547件、中断9件、終了時に完了未確認11件（うち2件は応答開始まで確認）。意図的な通信断も含む。同じ試験であっても過去の回数に揃えず、20件の受付成否は推定しない。
-- 専用版の紙カップ1件で、本人の再ログインと過去の注文の再確認、下書きの受理1件・再送0件、製造開始済みの校正、顧客と工場の入出金記録を照合。通常の試験とは別の入数が一致する合成例。二つのDBをまたぐ処理で、一括保存や本番の権限は未確認。
-- 各担当の隔離DBに2接続。#16 は担当移管の取消しと同一窓口の別相談による停止の競合2件、既存の集客5件・営業1件。旧判定は残し、再許諾後も旧稿の引渡し0件。#18 は競合5件・取消し2件・控え復旧1件。#19 は競合10件と倉庫の4件。実行版は下の再現手順に記載。ほかの権限で同じ結果を保証するものではない。
+**金額の修正**　同じ総額2,787円で請求書だけ小計2,534円、税253円に入れ替えた場合、修正前は読取成功、修正後は合意の2,533円と254円に合わず保留。別の2発注では合計20米ドルのうち報告・受取16.0001米ドル、未報告3.9999米ドル、報告のうち未確認0米ドル。報告や受取記録の欠落は不明のまま。実資金は動かさない。
 
-**再検証の範囲**　通常版の初回は型検査中にビルド停止、専用版の初回は入金・校正の確認後に中断。どちらも実行環境のスリープと重なった。単独の型検査を確認し、ビルド出力と隔離DBを初期化して同じ版で再実行した結果を掲載。初回の失敗を成功に含めていない。
+**検証の内訳**　下の各版で実行した件数は重複を含む。版をまたいだ合算はしない。
 
-**通信と受付の関係**　R68で行った初回保存の照合は新しい合成例1件。R67の20件、R64の18件には受付番号との対応がないので未確認のままにする。
+- R70b は上記の #15 だけを `441d73cc3bb8ca4d730e0c30c36c1bf1816543ab` に戻した通常版 `d51abdd0e5cefaa3aec30d144dd3e5ec9991406c`。型・ソースのlint・境界検査と対象136件が通過。専用版の通し試験は生成した変数名が重なり起動前に停止。上記のR70で変数名を修正し、生成コードの構文を先に検査して再実行。変更は `scripts/hq-reorder-auth.mjs` だけ。
+- R70a は #15 `a75203d4c7f762a267eb93325819f6ce20b26c49`、#16 `a78b8dab9cf093e354befe5f2ddb8c248c6f733e`、#17 `98da5307b72ac281789f059bdc84f385d467f478`、#18 `33107191e062e11596dd77579ca508e4bffc329c`、#19 `d41d491464d3b41ea8d047e9c674d9a733437181`、#20 `9d8b03655533f44af29ecbdef0001feeecb46329`。通常版 `dcf9875adb3880db21d472483b2e885dff1f0449` で対象183件と型・ソースのlint・境界検査、専用版 `aba61b8497e93bddc0ef55cb1e7cb7653fee2250` で顧客画面50件、履歴17件。認証付き検査は通常版で元の指定100個・工場回答と発注20個の相違、専用版で指定・回答・発注が各20個の一致を確認。どちらも製造・購入の許可は出さない。
+- R69 は #15 `5bd61c5a25c977d8755e4126e28ab8fe9c528742`、#16 `bcee442fac68d14300d1c738b80db19c2056e1fb`、#17 `3116d6c11a242b8923dd20c1a45f28828f1d3823`、#18 `78dfb9a531db48f5aefbeb4720843722f1e7228b`、#19 `acdc06686462c53c1ed28f8de82f4bfc5cc4919c`、#20 `9d8b03655533f44af29ecbdef0001feeecb46329`。通常版 `dca2018a037311fb9f9c1abe9a9becace3da53cb` で別の合成案件の在庫台帳51、56、57、64巻を順に照合。旧版3件と担当外3役は保留。記録上の2箱を検証済みの箱数として使わない。棚卸と実消費は不明。
 
-**R64　業務部品と試験の固定版**　[R63の固定表](https://github.com/bingbai-ux/baoflow/blob/bad971a0818944b571f508f3e80352aec19c269c/docs/BAO_HQ_ACCEPTANCE.md#版と再現方法) 以降、#15 は9ファイル、#16 は3、#18 は11、#19 は2。25ファイルに担当間の重複なし。#17・#20・#9・#11の版は据置き。通常の結合と、再注文の接続を有効にした試験を区別する。各検査で同じ内容を取り上げており、件数は合算しない。
-
-通常の結合tree `9fdf15a34df7c043db7a4915e43e8c778837e677`。以下の隔離検証には専用tree `993bebf66efa3ff7d63d14d006b1f1402002a7b2` を使用。差は既存の顧客画面1ファイルのみ。
-- #15 `687d563722341ddc65ab49d75f24b45c2888b16d`、#17 `0373d6c88ed13413292761e99d108d93dd680a78`、#18 `51b11a768559fcf4949c9a48dd2196e9a4c10cc1`
-- #19 `971727a4dd698f361a102253a3b8f2ddb7e57827`、#16 `a9dbad4afda6e477ca9efcd21e6877959f45539d`、#20 `9d8b03655533f44af29ecbdef0001feeecb46329`
-
-- 通常1,021件と補助3検査、型・静的検査、57項目と11画面。対象12ファイル190件。公開判断は自己検査に合格し、性能の根拠のない雛形を拒否。
-- 操作138件、履歴17件、顧客画面の接続41件。別の繰返し試験では390pxと1280pxの各幅で通常確認20回、数量を直して再確認20回、重複阻止20回。自動操作で人の作業時間は代用しない。既存の14画像は再撮影した画像と全て同一。
-- 判定時のファイルは維持し、開発用に別途生成。11画面は803,298 bytes、SHA-256 `64b47882180d9a356325847378d5135127bf9d6951691e5cfd7abea8ba59b888`。再注文は500,791 bytes、`ba5b6e9629945b04fff3d2b861bd442d6e36f6579bb65902e51f5d4a1cbb1146`。画像一致は見本の範囲に限り、検証版全体の追加承認を意味しない。
-- ログインを含む既存の業務試験28件が合格。紙カップ1件の合意額2,787円、前受1,394円と残金1,393円の営業確認、校正2件、訂正後30分と実費2,330円、営業利用の拒否を照合。工場の入数20と希望100は不一致。経理確認・会計・紹介は保留。旧画面には再注文の受け手を指定せず、通常の業務試験から再注文の実接続を推定しない。
-- 観測対象の画面操作に伴う通信566件中、完了548件はHTTP 200。中断9件、画面を閉じた時点で完了未確認9件（うち2件はHTTP 200の応答開始まで）。意図的な通信断も含む試験。原因・処理の成否を推定せず、欠測を0秒として扱わない。下のR60の欠測も解消扱いにしない。
-- ローカルDBを2接続で検証。集客5件・営業1件で競合を確認し、審査の保存後に停止しても原判定を保持し利用を拒否。購入5件の競合、取消し2件、控え復元1件。会計関係10件と倉庫の追加4件で競合を確認。月報の再照合407円、出荷1件、残り20個。いずれも合成の独立事例。前後に専用のコンテナ・保存領域・専用ネットワークの残存0件を確認。
-
-**R65　別案件・通常購入との往復、人数別の再集計**　#15だけを `1e06c8add399810a056416f91b51f168425f2aa5` に変更。ほか5版はR64と同一。通常の結合tree `27c9b3f91eae1f600d4ad40a1f612c13da406fec`、専用tree `f4fa94dc27359de56bf1f39459aa6779662672af`。差分は試験と集計の5ファイル。2つのHTMLを再生成してR64と同一内容を確認。
-
-- 専用版で対象191件、履歴17件と顧客画面46件が合格。受付を含む従来の試験と重複がある。R64の通常1,021件・補助3検査、操作138件や認証28件をR65で全て再実行したことにはしない。
-- 390pxと1280pxで、D1の1件目を5,000個に変更し、同じD1の2件目を開いた。元のカートを保護し、2件目の受付0件。1件目に戻ると5,000個で再開でき、下書き1件を保存。別途、通常購入から同じD1を100個入れた場合は他の履歴へ引き継がず、通常購入に戻って2,787円を確認。各回とも元の案件を保持。
-- 顧客画面の掲載4枚はR64と同一。追加検査の14枚のうち差があるのは掲載外のPC見積1枚で、左上マークの16画素だけ。金額・数量・操作部分は一致。性能集計は既存の測定行と照合。送信上限・料金・実環境は変更していない。
-
-**担当交代時の観測（R60）**　同じ紙カップの合成案件で比較。事前の探索2回では、試験末尾だけ待つと82件中2件が未確認。交代時点の通信だけを待つと、待機中に始まった1件を取りこぼした。探索値は比較に足さない。
-
-tree `5fe101d0c9f8ce3c8ef516195eba8d2251e2e29e`
-- #15 `625c442dba23b1fa79b69e12d529997991ecd9ab`、#17 `0373d6c88ed13413292761e99d108d93dd680a78`、#18 `168dd5762d6d2222c83b5cfb50d4faff5a9d2f95`
-- #19 `560c3e4aaee77d99308c07ac54be13b6a0cd5627`、#16 `9b3af1ad4f2fdafb1a2ab2274f89c67827904c5f`、#20 `9d8b03655533f44af29ecbdef0001feeecb46329`
-
-| 空の専用環境で各1回 | 試験用の結合tree | 画面からの処理と切替 |
-|---|---|---|
-| 交代前に待たない | `52523c48f6226eae1aa1ef908ed5a357bff8d611` | 82件中81件の完了、1件未確認。13番の開始から次の画面への移動まで19ms |
-| 交代前に後続の処理も待つ | `e6778ac1cf9d6e8cb8181bf46b16fbcfc9e3093e` | 82件の完了、未確認0件。11回の交代のうち待機は2回。11msと53ms。32番を待つ間に始まった33番も完了 |
-
-両方とも同じ箇所で2回、交代前に処理が残った。最後の操作後は両方とも上限2秒の終了確認。完了分はすべてHTTP 200。中断の観測は0件。通番は試験ごとの観測順で、取引の識別には使えない。未確認の理由、サーバー側の成否や所要時間、通常画面での改善は不明。#9の試験原本も維持した。反映には担当の合意が必要。
-
-両方で認証付きの引合いから受注、双方の校正・製造・分便検収、前受1,394円と残金1,393円、訂正後30分と実費2,330円、営業利用の拒否を照合。入数20と希望100の相違、経理・会計・紹介の確認は引き続き保留。各終了後に専用コンテナ・保存領域・独自ネットワークの残りは0件。
-
-R58の以前の観測では82件中1件は開始からページを閉じるまで27,825ms応答未確認。原因や完了時間は不明。[当時の機能確認と版](https://github.com/bingbai-ux/baoflow/blob/5968dea7b957f715d9c247d371ff66b71ce445c3/docs/BAO_HQ_ACCEPTANCE.md#L545-L559) に認証付き1件、通常981件・補助3件・対象87件の範囲を記載。
-
-**表示・操作の確認（R57）**　#9 `d3c60a9815b451a95325f0e14e1181233a575f2b` と #11 `e101c8297b90c0f60157662c3f9fb981ac2296c7` は今回のすべての結合版で固定した。次の6版で画面・操作・連携138件。うち見本のファイルを指定した13件。実際に配布したファイルでも13件を含む再開20件を確認。画面切替は別途 WebKit でも確認。合計しない。
-
-tree `a3dbda067a4c6325ee5ffb9bbfeb70798acb057f`
-- #15 `c0c60980a5031536f0f6ca27421350230930ee5e`、#17 `0373d6c88ed13413292761e99d108d93dd680a78`、#18 `3b8bf36415ce35b434c1a0d560af08d3c0e5711a`
-- #19 `75aabdbbae7097b8c2bf47639890441914f75b9d`、#16 `3a8704c731f2567cdafa1865e2215b8ccd11c5b4`、#20 `9d8b03655533f44af29ecbdef0001feeecb46329`
-
-**以前の記録**　[直前の固定表](https://github.com/bingbai-ux/baoflow/blob/de3159c606ecac0c4bd297b2c7f2a32d6c7f949d/docs/BAO_HQ_ACCEPTANCE.md#L632-L686) に以前の結合版と各試験の対象を保存。通常973件・補助3件、変更に関係する71件、認証付き紙カップ1件と倉庫の別接続10＋4回は `f4132e6549c0934aba6e6596f4dc0b2b8aab9229`。さらに前の操作137件・認証付き28件は `57c897803c2997a5b956ba8d32cc286cf7b6f22f`。今回の数字には加えていない。
+**以前の版**　[R68までの再現手順と未確認事項](https://github.com/bingbai-ux/baoflow/blob/f3d54dc0dc08808fe020db290f0f710af34e44dc/docs/BAO_HQ_ACCEPTANCE.md#L618-L765) を参照。R67の通常1,167件と補助3検査・認証28件、専用の操作138件、R68の対象192件は当時の版に限る。R67の通信567件中547件完了、9件中断、11件は終了時に未確認。これら20件とR64の18件の業務受付は不明。今回の受付1件から過去の成否を推定しない。
 
 旧画面の比較では試験・見本と運用中のアプリを区別する。各結合版のアプリのルート一式 `1f721d3e4f17640c026afabd735bc20bda8ff2d8`、画面から呼ぶ処理 src/lib/actions `8b45ec4db1477fbcdf39c20c09182cb6af29d03f`、DB定義 supabase `c8ebd8f1a8e12a1e51e97c1c4f03d8befe72d1a9` を照合。通常画面には素材比較を組み込まない。詳細は[共通の決定と停止条件](ADR-001-gate0.md) に記載。
 
 1. [#14の最新指示](https://github.com/bingbai-ux/baoflow/issues/14) と各PRの先頭・変更範囲を比較。版が進んだら旧版の合格を引き継がない。#9・#11・#15〜20の各行のコミットと履歴が手元に必要。本人の作業場所を切り替えず、対応する#15の固定版を専用の作業場所で開く。追跡ファイルに差分があれば中断。依存はロックファイルに合わせる。検証時はmacOS、Node 26.8.2、Git 2.50.1、Chrome 159。
-2. 既存の6ブランチと #9、#11 の対象コミットを取得済みの、依存関係を確認した専用の #15 作業環境で開始する。以下はR68の再開手順。#15 単独では別担当の実装がそろわないので、結合後の作業場所で試す。過去の試験を再現するときは #15 と5つの引数、結合treeを同じ行の組に戻す。GitHubの各PR先頭から再開する場合は #14 の同じ報告にある6版と結合treeを一組で使う。
+2. 既存の6ブランチと #9、#11 の対象コミットを取得済みの、依存関係を確認した専用の #15 作業環境で開始する。以下はR70の再開手順。#15 単独では別担当の実装がそろわないので、結合後の作業場所で試す。過去の試験を再現するときは #15 と5つの引数、結合treeを同じ行の組に戻す。GitHubの各PR先頭から再開する場合は #14 の同じ報告にある6版と結合treeを一組で使う。
 
 ```sh
 set -eu
-test "$(git rev-parse HEAD)" = d86867975360cdf756694c9c360a56f36da9b0c9
-set -- $(git rev-parse 3116d6c11 78dfb9a53 8b2b32d13 26699bfa7 9d8b03655)
-test "$(node scripts/hq-review.mjs --tree "$@")" = "Gate d86867975360cdf756694c9c360a56f36da9b0c9 tree 08f8c30379d1de438892fdda307cbe4503a40f52"
+test "$(git rev-parse HEAD)" = 5a354e3e2f32f855f8da5223c3fe2a712e641cb8
+set -- $(git rev-parse 7f3d6cb48 33107191e d06ad72cf a276a5563 9d8b03655)
+test "$(node scripts/hq-review.mjs --tree "$@")" = "Gate 5a354e3e2f32f855f8da5223c3fe2a712e641cb8 tree b73ce9c84a43598883129a42c5f3b6ccee2e60b8"
 out=$(mktemp -d)
 export BAO_TEST_STACK=isolated NEXT_TELEMETRY_DISABLED=1 SUPABASE_TELEMETRY_DISABLED=1
 export BAO_HQ_PREVIEW_HTML="$out/BAO-Connect-Review.html"
@@ -712,7 +663,7 @@ node scripts/hq-review.mjs --reorder-candidate "$@"
 3. 同じシェル（bashかzsh）で、表示された2種類の一時環境のうち、画面検証には再注文専用の作業場所へ移動し、`HEAD^{tree}` を照合して実行。下記は目的別の一覧。見本の再開20件は `tests/hq-file.integration.mjs` から始まる1行で実行できる。138件の操作試験にもこの20件が含まれる。操作見本は端末内のファイルだけを使う。原本ZIPがある場合に限り、`zip` にそのパスを設定して `unzip -p "$zip" REQUIREMENTS_AUDIT.md | node scripts/hq-audit.mjs --ledger-stdin` で照合する。未指定時は原本の再照合を実施したことにならない。過去の合成結果や順位を再採点しない。営業については使い切った例と判定を[固定記録](https://github.com/bingbai-ux/baoflow/blob/0939d705db41a7904948cf025b7d1ff9caa64000/docs/growth.md) で確認する。
 
 ```sh
-test "$(git rev-parse 'HEAD^{tree}')" = e6b2e152b7374a86ca7df4b357e227a688dc497f
+test "$(git rev-parse 'HEAD^{tree}')" = dd458ba92c521993d5ee9f9227252e17e0e73559
 node scripts/hq-audit.mjs
 npm run lint
 npm run typecheck
@@ -720,7 +671,7 @@ npm test
 node scripts/readiness.mjs --self-test
 node scripts/readiness.mjs --template > "$out/release-template.json"
 if node scripts/readiness.mjs --release "$out/release-template.json"; then exit 1; fi
-node --import tsx --test --test-concurrency=1 tests/growth-crm-save.test.ts tests/growth-desk.test.ts tests/growth-linked-case.test.ts tests/product-submission.test.ts tests/commerce-confirmed-line.test.ts tests/commerce-draft.test.ts tests/commerce-reorder.test.ts tests/finance-cash-position.test.ts tests/finance-customer-receipts.test.ts tests/finance-factory-receipts.test.ts tests/growth-intake.test.ts tests/product-customer-proof.test.ts tests/commerce-delivered-source.test.ts tests/finance-delivery-balance.test.ts
+node --import tsx --test --test-concurrency=1 tests/growth-case-inbox.test.ts tests/growth-intake.test.ts tests/growth-desk.test.ts tests/growth-crm-save.test.ts tests/product-customer-proof.test.ts tests/product-submission.test.ts tests/finance-customer-receipts.test.ts tests/finance-factory-receipts.test.ts tests/finance-delivery-balance.test.ts
 mkdir "$out/portal"
 BAO_PREVIEW_OUTPUT="$out/portal" node --import tsx --test --test-concurrency=1 tests/hq-portal-reorder.integration.mjs
 node --import tsx --test --test-concurrency=1 tests/hq-file.integration.mjs tests/hq-purchase.integration.mjs tests/hq-light.integration.mjs tests/hq-reorder.integration.mjs
@@ -737,29 +688,10 @@ node --import tsx --test tests/hq-simplicity.integration.mjs
 
 | 試験 | 専用環境での実行 |
 |---|---|
-| R68　同一案件の受付・再注文・納品 | 再注文専用版で `node scripts/hq-reorder-auth.mjs`。既存の認証・DBと合成原本。新しい営業・顧客・工場で実行。通常版ではこの専用試験を実行しない |
-| R68　営業の記録と競合 | #16 の上記版で `node --import tsx --test --test-concurrency=1 tests/growth-crm-save.test.ts tests/growth-desk.test.ts`。別途、空の隔離DBで `node --import tsx tests/growth-postgres.integration.mjs` |
-| R67　通常版の認証付き操作28件 | `--workspace` で作った空のビルド環境で `test "$(git rev-parse 'HEAD^{tree}')" = db6e39965bffa8d4d547c81c5dd6780d1f776880` を確認後、`node scripts/run-local-supabase-e2e.mjs --isolated --built --review-fixture --observe-actions --reporter="list,$PWD/scripts/hq-reconcile.mjs"`。通信件数は観測ごとに照合 |
-| R67　再注文専用版の紙カップ1件 | `--reorder-candidate` による別の空のビルド環境で上記の専用treeを照合し、`node scripts/hq-reorder-auth.mjs`。入力の入数が既存の合成例と異なる場合は停止 |
-| R67　保存と別接続の競合 | #16・#18・#19 はそれぞれ下記の R64 と同じコマンド。上記通常版の同じ6版で個別に実行。DBの残存がないことを毎回確認 |
-| R64　既存の認証付き操作28件 | 専用の空環境で `node scripts/run-local-supabase-e2e.mjs --isolated --built --review-fixture --observe-actions --reporter="list,$PWD/scripts/hq-reconcile.mjs"`。合成のログインと業務記録を使用。試験終了と照合の両方を確認 |
-| R64　DBの競合 | 1件ずつ別の空環境を確認し、`node --import tsx tests/growth-postgres.integration.mjs`、`node --import tsx tests/commerce-postgres.integration.mjs`、`node --import tsx tests/finance-postgres.integration.mjs` |
-| R58の認証付き紙カップ1件 | 空の専用環境で `node scripts/run-local-supabase-e2e.mjs --isolated --built --review-fixture --observe-actions --reporter="list,$PWD/scripts/hq-reconcile.mjs" phase1-paper-cup.spec.ts`。許諾なしの拒否を確認する読取専用の照合を含む |
-| 以前の認証、別接続、復元、旧画面、集中試験 | [以前の対象版と個別手順](https://github.com/bingbai-ux/baoflow/blob/de3159c606ecac0c4bd297b2c7f2a32d6c7f949d/docs/BAO_HQ_ACCEPTANCE.md#L728-L741) を参照。当時の指定と試験条件を保ち、旧版の結果を現行版に読み替えない。新たな集中試験はPhase 4の計画に従う |
-
-**R60の比較を再現する場合のみ**　R60の #15 専用環境を用意し、以下で基準のtreeを照合する。両方の作業場所を別々に生成する。表示のtreeが上表と違えば中断。#9のファイルを直接編集しない。
-
-```sh
-set -eu
-test "$(git rev-parse HEAD)" = 625c442dba23b1fa79b69e12d529997991ecd9ab
-set -- $(git rev-parse 0373d6c88 168dd5762 560c3e4aa 9b3af1ad4 9d8b03655)
-test "$(node scripts/hq-review.mjs --tree "$@")" = "Gate 625c442dba23b1fa79b69e12d529997991ecd9ab tree 5fe101d0c9f8ce3c8ef516195eba8d2251e2e29e"
-node scripts/hq-review.mjs --action-probe "$@"
-node scripts/hq-review.mjs --action-candidate "$@"
-```
-
-専用環境の条件は手順4と同じ。生成した場所に一つずつ移動し、上の紙カップ1件と同じコマンドの標準出力・エラーを非公開の一時ファイルに保存する。実行成功と環境の終了を確認してから次へ進む。R61の結合作業場所で、対応する記録を `node scripts/hq-action-report.mjs --action-probe < "$out/control.log"` と `node scripts/hq-action-report.mjs --action-candidate < "$out/wait.log"` で確認。記録が欠けたら停止。交代時に残る処理がなければ比較は未成立。アプリの採用・公開判断には使用しない。
-
-手元の `BAO-Load` に4試行の再集計に必要な測定行のみを残した。許可した項目名、固定の区分、数値、成否、欠測、終了確認に限定。各ファイルを `01-one.txt`、`02-four.txt`、`03-four.txt`、`04-one.txt` の順で[再集計](https://github.com/bingbai-ux/baoflow/blob/de3159c606ecac0c4bd297b2c7f2a32d6c7f949d/docs/BAO_HQ_ACCEPTANCE.md#L741-L743)に渡し、元の4試行との共通項目が全て一致することを確認。同順の連結で 243,281 bytes、SHA-256 `488a87c25426c61e7bd1ab87d1e222f20da68610780b068db7e0ad8b28ca5282`。生ログやファイル本体は非公開。
+| R70　顧客と営業の紙カップ1件 | 再注文専用版の空環境で `node scripts/hq-reorder-auth.mjs`。ここで使うのは合成の営業・顧客・工場だけ |
+| R70a　入数が違う元の試験 | R70a の通常版で `node scripts/hq-reorder-auth.mjs --original-packing`。一致側は同じ版の専用環境で引数なし |
+| R70a　対象183件 | 同版の通常版で `node --import tsx --test --test-concurrency=1 tests/growth-desk.test.ts tests/growth-crm-save.test.ts tests/growth-intake.test.ts tests/commerce-delivered-source.test.ts tests/commerce-confirmed-line.test.ts tests/commerce-history.test.ts tests/commerce-reorder.test.ts tests/finance-customer-receipts.test.ts tests/finance-factory-receipts.test.ts tests/finance-stock-source.test.ts tests/finance-delivery-balance.test.ts tests/product-packing-check.test.ts tests/product-customer-proof.test.ts tests/product-submission.test.ts` |
+| R69　在庫の読取 | R69 の通常版で `node scripts/hq-stock-auth.mjs` |
+| R68以前の認証・別接続・復元・旧画面・旧集中試験 | [版と手順](https://github.com/bingbai-ux/baoflow/blob/f3d54dc0dc08808fe020db290f0f710af34e44dc/docs/BAO_HQ_ACCEPTANCE.md#L618-L765) |
 
 いずれも試験終了後に一時領域に未回収の変更や実行中の処理がないことを確認し、試験のために作成した領域だけを片付ける。重要な画面への組込み、業務受入、マージ、本番反映を個別に判断する。
