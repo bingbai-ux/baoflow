@@ -6,6 +6,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { StaffScope } from '../../src/lib/contracts/work'
 import { databaseTime } from '../../src/lib/growth/clock'
 import { createCaseCreativeHandoff } from '../../src/lib/growth/creative-handoff'
+import { createCreativeLibrary, type CreativeLibraryRecords } from '../../src/lib/growth/creative-library'
 import { connectCreativeService, type AssignedCreative } from '../../src/lib/growth/creative-owner'
 import type { RecoveryRoster } from '../../src/lib/growth/creative-recovery'
 import { checkCreativeCommit, type CreativeSession } from '../../src/lib/growth/creative-transaction'
@@ -317,8 +318,28 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       assert.deepEqual(await inspect(),denied)
       assert.equal(fileReads,2)
       assert.deepEqual(requestedBy,[sales.actorId,reviewer.actorId,reviewer.actorId,reviewer.actorId])
-      await verifyStaffLibrary(subject,validUntil,{operator,admin,manager},(login,actor,source)=>
-        connection(login,actor,updated,source).desk.materials(dealId))
+      // Remember only the file edition already checked in this case. Never
+      // reuse the reviewer's grant or choose a different file by recency.
+      type FileSet=NonNullable<Awaited<ReturnType<CreativeLibraryRecords['originals']>>>
+      const inspected:FileSet[]=[]
+      await verifyStaffLibrary(subject,validUntil,{operator,admin,manager},async(login,actor,source)=>{
+        let selected:FileSet|null=null
+        const reader={...source,async originals(...args:Parameters<CreativeLibraryRecords['originals']>){
+          selected=await source.originals(...args)
+          return selected
+        }}
+        const result=await connection(login,actor,updated,reader).desk.materials(dealId)
+        if(result.state==='available'){
+          assert.deepEqual(actor,reviewer)
+          assert.ok(selected)
+          inspected.push(selected)
+        }
+        return result
+      })
+      assert.equal(inspected.length,1)
+      const [registered]=inspected
+      assert.deepEqual(registered.subject,subject)
+      assert.equal(registered.materials.length,1)
       const reread=await connection(manager,director,updated).store.current(director,campaignId)
       assert.deepEqual({version:reread?.version,link:reread?.link},before)
       const at=await databaseTime(db)
@@ -358,6 +379,63 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       stopAd.abort()
       assert.deepEqual(await publication(),{...limits,state:'hold'})
       assert.deepEqual(access,{approval:2,permission:1})
+
+      // The director gets a separate synthetic review grant. The library
+      // must open the registered generation again using the director login.
+      // Neither the grant nor the two advertising records publishes a file.
+      const {reference,kind,revision,sha256}=registered.materials[0]
+      const material={reference,kind,revision,sha256,permissionRevision:2}
+      const endReview=new AbortController(),endUse=new AbortController()
+      const reviewGrant={...material,use:'internal-review' as const,approved:true,validUntil}
+      const expiredGrant={...reviewGrant,permissionRevision:3,validUntil:new Date(at).toISOString()}
+      const checks={placement:0,use:0,grants:0,files:0}
+      const verifyDirector=(actor:StaffScope,deal:string,id:string)=>{
+        assert.deepEqual([actor,deal,id],[director,dealId,campaignId])
+      }
+      const inventory:CreativeLibraryRecords={
+        async permissions(actor,deal,id){
+          checks.grants++
+          verifyDirector(actor,deal,id)
+          const expired=endReview.signal.aborted
+          return {subject:structuredClone(subject),actorId:director.actorId,
+            invalidated:expired?new AbortController().signal:endReview.signal,materials:[expired?expiredGrant:reviewGrant]}
+        },
+        async originals(actor,deal,id){
+          checks.files++
+          verifyDirector(actor,deal,id)
+          return {subject:registered.subject,invalidated:registered.invalidated,materials:[{...material}]}
+        },
+      }
+      const adPermit={...adUse,id:randomUUID(),revision:1,untilMs:Date.parse(validUntil),
+        materials:[{...material}],invalidated:endUse.signal}
+      const adPlacement={...placement,id:randomUUID(),permissionId:adPermit.id,permissionRevision:adPermit.revision,
+        untilMs:adPermit.untilMs,materials:[{...material}],invalidated:new AbortController().signal}
+      approval={
+        async approval(actor,deal,id){
+          checks.placement++
+          verifyDirector(actor,deal,id)
+          return adPlacement
+        },
+        async permission(actor,deal,id){
+          checks.use++
+          verifyDirector(actor,deal,id)
+          return adPermit
+        },
+      }
+      const readPlacement=(login:Identify,user:StaffScope)=>
+        connection(login,user,updated,createCreativeLibrary(inventory,login)).desk.publication(dealId)
+      const held={...limits,state:'hold'}
+      assert.deepEqual(await readPlacement(operator,sales),held)
+      assert.deepEqual(await readPlacement(admin,reviewer),held)
+      assert.deepEqual(checks,{placement:0,use:0,grants:0,files:0})
+      assert.deepEqual(await publication(),{...limits,state:'unconfirmed'})
+      assert.deepEqual(await readPlacement(manager,director),{...limits,state:'matched',adoptedRevision:current.lead.version,
+        medium:plan.medium,purpose:choice.purpose,fromMs,untilMs:adPermit.untilMs,materials:[{kind:'photo',revision}]})
+      endReview.abort()
+      assert.deepEqual(await readPlacement(manager,director),held)
+      endUse.abort()
+      assert.deepEqual(await readPlacement(manager,director),held)
+      assert.deepEqual(checks,{placement:4,use:4,grants:2,files:1})
       const unchanged=await connection(manager,director,updated).store.current(director,campaignId)
       assert.deepEqual({version:unchanged?.version,link:unchanged?.link},before)
       const reads={media:0,link:0,cost:0}
