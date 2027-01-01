@@ -9,7 +9,7 @@ import type {CupReply} from './factory-reply'
 import type {CupRevision} from './catalog'
 import type {Finish} from './geometry'
 import {compareAdoptedCup,compareCupReuse} from './material-reuse'
-import type {CupMaterialSource,openProofMaterials} from './material-proof'
+import type {openProofMaterials} from './material-proof'
 
 export type PackingKey=Readonly<{
   dealId:string;companyId:string;agreementId:string;quoteId:string;orderId:string;specRevision:string
@@ -24,7 +24,8 @@ type CatalogKey=PackingKey & Readonly<{productId:string;variantId:string;factory
 export type ReadCupCatalog=(key:CatalogKey)=>Promise<readonly Readonly<{
   key:CatalogKey;adopted:CupRevision|null;current:CupRevision|null
 }>[]|null>
-type MaterialRequest={readCatalog?:ReadCupCatalog;finish:Finish|null;source?:CupMaterialSource}
+type ProofReader={open:(key:Parameters<typeof openProofMaterials>[1],proof:Proof)=>ReturnType<typeof openProofMaterials>}
+type MaterialRequest={readCatalog?:ReadCupCatalog;finish:Finish|null;source?:ProofReader}
 
 const id=(value:unknown):value is string=>typeof value==='string' && artworkId.test(value)
 const record=(value:unknown):value is Record<string,unknown>=>!!value && typeof value==='object' && !Array.isArray(value)
@@ -349,7 +350,7 @@ async function inspect(db:SupabaseClient,key:PackingKey|ProductionSelection,incl
     const proof=before?.[0],latest=proof?.history[0]
     // Only the authenticated, unambiguous order can select a retained use.
     const retained=catalogKey && materials?.source && proof?.diagram && latest
-      ?await (await import('./material-proof')).openProofMaterials(materials.source,{...catalogKey,
+      ?await materials.source.open({...catalogKey,
         actorId:owner.actor,proofId:latest.id,priceRevision:selectedLine.quote.price_revision,quantity:order.quantity},proof)
       :null
     const after=before?await proofs(db,pinned):null
@@ -384,7 +385,7 @@ export async function readProductionCheck(db:SupabaseClient,selection:Production
 
 /** Assigned staff only. An unlinked supply record can never authorise reuse. */
 export async function readCupMaterialCheck(db:SupabaseClient,selection:ProductionSelection,
-  readCatalog?:ReadCupCatalog|CupMaterialSource,finish:Finish|null=null){
+  readCatalog?:ReadCupCatalog|ProofReader,finish:Finish|null=null){
   if(typeof readCatalog==='object'&&finish!==null)return noMaterial
   const request=typeof readCatalog==='object'&&readCatalog!==null?{source:readCatalog,finish:null}:{readCatalog,finish}
   const result=await inspect(db,selection,true,request)

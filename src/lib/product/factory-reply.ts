@@ -24,7 +24,7 @@ const unresolvedPlaces=new Set([
   '別途連絡','なし','未指定','指定なし','応相談','調整中','na','tbd','tbc','tba','unknown','pending',
   'tobeconfirmed','tobedetermined','tobeannounced','notapplicable',
 ])
-function namedPlace(value:string) {
+export function namedPlace(value:string) {
   const key=value.normalize('NFKC').replace(/[\s\p{P}\p{S}\p{Cf}]/gu,'').toLowerCase()
     .replace(/^(?:(?:引渡し?場所|受渡し?場所|場所|納品先|location)(?:は)?|fca|exw)+/,'')
     .replace(/(?:仮|です)$/,'')

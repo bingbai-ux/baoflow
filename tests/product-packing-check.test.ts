@@ -5,7 +5,7 @@ import {cupReplyExample} from './fixtures/product-reply'
 import {adoptedCup} from './fixtures/product-adoption'
 import {quoteArtwork} from '../src/lib/product/artwork'
 import {checkAdoptedMaster,reviewContent} from '../src/lib/product/catalog'
-import type {CupMaterialSource} from '../src/lib/product/material-proof'
+import {readProofMaterialCheck,type CupMaterialSource} from '../src/lib/product/material-proof'
 import {readCupMaterialCheck,readPackingCheck,readProductionCheck,type ReadCupCatalog,type PackingKey,type ProductionSelection} from '../src/lib/product/packing-check'
 
 const id=(n:number)=>'60000000-0000-4000-8000-'+String(n).padStart(12,'0')
@@ -562,7 +562,7 @@ test('管理者採用と包装印刷の利用記録を選択発注に限定。�
     return {adopted,current,key,invalidated:controller.signal}
   }}
   const {db}=source(s)
-  const check=()=>readCupMaterialCheck(db,page,records)
+  const check=()=>readProofMaterialCheck(db,page,records)
   s.user=id(45)
   assert.deepEqual(await check(),materialHeld)
   assert.equal(calls,0)
@@ -591,7 +591,7 @@ test('管理者採用と包装印刷の利用記録を選択発注に限定。�
   assert.deepEqual(await check(),materialHeld)
   current.scope='packaging-print'
   const changedDuringRead=source(s,(table,n)=>{if(table==='phase1_proofs'&&n===2)controller.abort()})
-  assert.deepEqual(await readCupMaterialCheck(changedDuringRead.db,page,records),materialHeld)
+  assert.deepEqual(await readProofMaterialCheck(changedDuringRead.db,page,records),materialHeld)
 })
 
 test('選択中の発注から素材原本を前後で照会。追加のDB照会、資料の公開、旧審査の引継ぎなし',async()=>{

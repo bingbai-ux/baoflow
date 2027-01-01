@@ -51,19 +51,28 @@ type Check = { state:State; validThrough:string|null }
 const uuid=(v:unknown)=>typeof v==='string' && artworkId.test(v)
 const day=(v:unknown):v is string=>typeof v==='string' && /^\d{4}-\d\d-\d\d$/.test(v) &&
   Number.isFinite(Date.parse(v)) && new Date(v).toISOString().startsWith(v)
+export {day as qualityDay}
 function requireLink(ok:unknown):asserts ok {
   if(!ok)throw Error('Quality original not linked to the selected records')
 }
 
-function status(record:Original,today:string):State {
+export type QualityEvidence=Pick<Document,'status'|'issuedOn'|'id'|'revision'|'sha256'>
+export function evidenceStatus(record:Pick<Document,'status'|'issuedOn'>,today:string):State {
   if(record.status==='revoked')return 'revoked'
-  if(record.status!=='verified' || !day(record.issuedOn) || record.issuedOn>today)return 'unknown'
-  if(record.kind==='equipment' || record.kind==='food'){
-    // Never infer an exemption, a default lifetime or a legal expiry date.
-    if(!day(record.validThrough) || record.validThrough<record.issuedOn)return 'unknown'
-    if(record.validThrough<today)return 'expired'
-  }
+  return record.status==='verified'&&day(record.issuedOn)&&record.issuedOn<=today?'matched':'unknown'
+}
+export function certificateStatus(record:Pick<Document,'status'|'issuedOn'> & {validThrough:string|null},today:string):State {
+  const issued=evidenceStatus(record,today)
+  if(issued!=='matched')return issued
+  // Never infer an exemption, a default lifetime or a legal expiry date.
+  if(!day(record.validThrough) || record.validThrough<record.issuedOn)return 'unknown'
+  if(record.validThrough<today)return 'expired'
   return 'matched'
+}
+
+function status(record:Original,today:string):State {
+  if(record.kind==='equipment' || record.kind==='food')return certificateStatus(record,today)
+  return evidenceStatus(record,today)
 }
 
 function summary(records:readonly Original[],complete:boolean,today:string):Check {
