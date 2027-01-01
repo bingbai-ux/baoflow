@@ -4,7 +4,7 @@
 import {isDeepStrictEqual as same} from 'node:util'
 import {checkedTarget} from '../scripts/local-supabase-target.cjs'
 import {readOrderStock,readOrderStockByPurchase} from '../src/lib/finance/delivery-balance.ts'
-import {readCompanyStorageBill} from '../src/lib/finance/storage-bill.ts'
+import {readCompanyStorageBill,readStorageBillByPurchase} from '../src/lib/finance/storage-bill.ts'
 import {stockVersion} from '../src/lib/warehouse/stock-ledger.ts'
 
 function check(ok,stage){
@@ -135,6 +135,11 @@ export async function verifyOrderStock({staff,client,foreign,orderId,company,dea
       same(review.pending,{asOf:cutoff,requestCount,requested,bookShortfall}) &&
       review.usage.state==='unknown' && review.usage.quantity===null && review.usage.action==='review',
     'pending demand and recorded stock must remain distinct')
+    check(review.previousProductionDays===20 && review.next.role==='sales' && review.next.record==='出荷依頼' &&
+      review.next.action===(bookShortfall?'未確保の依頼ごとの数量と帳簿上の不足を照合':'確保中の数量と出荷状況を照合') &&
+      same(review.missingInputs,{counted:true,history:true,arrivals:'missing',
+        leadDays:['approval','artwork','production','inspection','freight','customs','local','buffer']}),
+    'the previous factory quote is not a new production date or a stock count')
     const {reason}=review.usage
     check(reason.includes(today+'～'+review.through) && /実棚.*使用量.*所要日数.*入荷予定/.test(reason) &&
       reason.includes('帳簿上の残数が不足')===(bookShortfall>0),'distinguish missing evidence from a shortfall')
@@ -175,6 +180,16 @@ export async function verifyOrderStock({staff,client,foreign,orderId,company,dea
   const shown=await billFor(staff)
   check(same(shown,{state:'read',scope:'company',month,method:'end_of_month',cartons:2,storageJpy:250,
     inboundJpy:50,outboundJpy:70,taxJpy:37,totalJpy:407}),'month and private document must agree')
+  const invoice=(db,order=orderId,when=month)=>readStorageBillByPurchase(db,dealId,order,when)
+  const {method,cartons,storageJpy,inboundJpy,outboundJpy,taxJpy,totalJpy}=shown
+  const linked=await invoice(staff)
+  check(same(linked,{state:'read',scope:'company',month,correctionHistory:'unknown',
+    plannedJpy:null,bankReceivedJpy:null,issued:{version:1,issueDate:'2025-04-01',dueDate:'2025-04-30',
+      method,cartons,storageJpy,inboundJpy,outboundJpy,taxJpy,totalJpy}}),'same company bill from approved purchase')
+  held(await invoice(client))
+  held(await invoice(foreign))
+  held(await invoice(staff,dealId))
+  held(await invoice(staff,orderId,'2025-04'))
   held(await billFor(client))
   held(await billFor(foreign))
   held(await billFor(staff,orderId))
@@ -186,9 +201,9 @@ export async function verifyOrderStock({staff,client,foreign,orderId,company,dea
     unchanged[0].updated_at===original.updated_at && same(posted,await snapshot()),'read only storage bill')
   const mail=await read(staff.from('document_email_receipts').select('document_id')
     .eq('document_id',original.invoice_document_id),'no delivery request')
-  check(mail.length===0 && same(await billFor(staff),shown),'no mail attempt or change to the invoice')
-  console.log('PASS HQ company bill / one synthetic monthly invoice, JPY 407. No order allocation, email attempt or payment.')
-  console.log('PASS HQ usage / missing count, usage period, lead times and arrivals distinguished from book shortfall.')
+  check(mail.length===0 && same(await billFor(staff),shown) && same(await invoice(staff),linked),'no mail attempt or change to the invoice')
+  console.log('PASS HQ company bill / selected purchase, issued JPY 407. No allocation or mail. Correction history, planned and paid unknown.')
+  console.log('PASS HQ usage / previous quote 20 days. Count, actual usage, arrivals and all new lead times missing. One next check.')
   console.log('PASS HQ demand / 30 on hand, 4 held, 31 requested, gap 5. Reserving 15 keeps gap 5. Withdrawing 16 clears gap. Reorder and consumption unknown.')
   held(await view())
   console.log('PASS HQ two receipts / pending and partial held, twice 20 posted once each to the same item')

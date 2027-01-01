@@ -1,0 +1,166 @@
+// Run one two-product branch of #9's synthetic example. Never edit the
+// original tests or include these additions in a normal customer build.
+import {execFileSync,spawnSync} from 'node:child_process'
+import {existsSync,readFileSync,realpathSync,unlinkSync,writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {basename,dirname,join} from 'node:path'
+import {transformSync} from 'esbuild'
+
+const root=realpathSync(process.cwd())
+const base='tests/local/phase1-paper-cup.spec.ts',flow='tests/local/phase1-fulfillment-flow.ts'
+const file='tests/local/hq-pair.spec.ts'
+const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim()
+if(process.argv.length!==2 || process.env.BAO_TEST_STACK!=='isolated' ||
+  dirname(root)!==realpathSync(tmpdir()) || !basename(root).startsWith('bao-hq-review-') ||
+  realpathSync('tests/local')!==join(root,'tests/local') || git('rev-parse','--show-toplevel')!==root ||
+  git('log','-1','--format=%s')!=='Ephemeral offline BAO review only' || git('diff','--name-only','HEAD') ||
+  git('diff','--name-only','HEAD^','HEAD','--','tests/local','tests/e2e','scripts/measure-phase1-browser.mjs',
+    'src/components/portal/client-portal.tsx','src/components/process/invoice-panel.tsx') ||
+  git('hash-object',base)!=='ddffc34debbd5aac314987a2c67bbdb4d92dfd2b' ||
+  git('hash-object',flow)!=='5268fb4d5a8a478cba828f70a8860e075037c0b4' ||
+  git('hash-object','src/components/portal/client-portal.tsx')!=='a59593781ace199103e81bb82f8c62c70d2517be' ||
+  [file,'.next','.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
+  throw Error('Expected an isolated, unpatched review workspace')
+for(const path of ['src/lib/commerce/delivered-source.ts','src/lib/product/packing-check.ts',
+  'src/lib/product/customer-proof.ts','tests/hq-pair-agreement.mjs','tests/hq-pair-shipment.mjs']){
+  if(!existsSync(path)||realpathSync(path)!==join(root,path)||!git('ls-files','--',path))
+    throw Error('Assemble the customer and production readers first')
+}
+
+// Both source files are pinned above. Reuse the original session guards,
+// customer sign-in, proof download, production dates and local media builder.
+// No edits to the original owner files or shared customer page.
+const source=readFileSync(base,'utf8').split('\n')
+const lines=(from,to=from)=>source.slice(from-1,to).join('\n')
+const original=lines(1,80).replace(/^test\('[^']+',async/m,"test('合成紙カップ2規格の個別校正と両便検収',async")
+const media=readFileSync(flow,'utf8').split('\n').slice(21,53).join('\n')
+const commands=[lines(455,456),lines(463,464),lines(466),lines(468,470),lines(473)].join('\n')
+const factory=commands.split('\n').map(line=>'  '+line).join('\n')
+const example=media+'\n'+original+'\n'+`
+  const {preparePair}=await import('../hq-pair-agreement.mjs')
+  const {deliverPair}=await import('../hq-pair-shipment.mjs')
+  const {readCustomerDocumentTotals,readDeliveredSource}=await import('../../src/lib/commerce/delivered-source')
+  const {readProductionCheck}=await import('../../src/lib/product/packing-check')
+  const {openCustomerProofSelection}=await import('../../src/lib/product/customer-proof')
+  const {orders,subtotalJpy,taxJpy,totalJpy}=await preparePair({staff,client,external,supplier,company,dealId,cup,issuer,date,uuid})
+  expect([orders.length,subtotalJpy,taxJpy,totalJpy]).toEqual([2,5066,507,5573])
+  console.log('PASS HQ pair agreement / two signed lines, two orders, one settlement, total tax rounded once.')
+  const held={state:'held'}
+  const totals=()=>readCustomerDocumentTotals(client,dealId)
+  expect(await totals()).toEqual(held)
+  const starts=[]
+  for(const {orderId} of orders){
+    // The original fixture uses the same synthetic USD 10 terms for each
+    // independent factory order. No real bank, recipient or transfer exists.
+${factory}
+    await blocked(start(),/校正/)
+    starts.push(start)
+  }
+  const rights={upload:false,manufacture:false,rights:'unknown'}
+  const restriction={manufacture:false,purchase:false}
+  const packing={state:'match',unit:'個',requested:20,reply:20,ordered:20,...restriction}
+  async function proof(index:number,state:string){
+    const order=orders[index].orderId
+    const waiting=state==='review'?{waiting:['client','factory']}:{}
+    expect(await readProductionCheck(staff,{id:dealId,order}),'production selection '+index+' '+state)
+      .toEqual({packing,proof:{state,...waiting,...restriction,upload:false}})
+    const target={id:order}
+    const opening=await openCustomerProofSelection(client,target)
+    expect(opening.guidance,'customer selection '+index+' '+state).toEqual({state,...rights,
+      next:state==='initial'||state==='review'?'client':null})
+    return opening
+  }
+  const key=(index:number)=>({id:orders[index].orderId})
+  const first=await proof(0,'initial')
+  const other=await proof(1,'initial')
+  expect((await openCustomerProofSelection(foreign,key(0))).guidance).toEqual({...rights,state:'blocked',next:null})
+  const invalid=await readProductionCheck(staff,{id:dealId,order:orders[1].quoteId})
+  expect(invalid.packing.state).toBe('held')
+  await role('staff')
+  await page.setViewportSize({width:1366,height:900})
+  await view(detail+'?step=9')
+  const denied={state:'held',...rights,details:null,printFit:'unknown'}
+  const files=[]
+  for(const [index,{orderId}] of orders.entries()){
+    const size=index?32:16
+    const bytes=await page.screenshot({caret:'initial',clip:{x:0,y:0,width:size,height:16}})
+    const pick={version:'V1',file:new File([Uint8Array.from(bytes)],'cup.png',{type:'image/png'})}
+    const current=index?other:first
+    expect(await current.preflight(client,key(index),pick)).toEqual({state:'initial',...rights,printFit:'unknown',
+      details:{kind:'imageHeader',format:'png',unit:'px',width:size,height:16}})
+    const separate=await openCustomerProofSelection(client,key(index))
+    expect(await separate.preflight(client,key(1-index),pick)).toEqual(denied)
+    const label=page.locator('a[href="/deals/'+dealId+'/production?order='+orderId+'"]')
+    const panel=page.getByRole('region',{name:'発注ごとの確認'}).locator(':scope > div').filter({has:label})
+    await expect(panel).toHaveCount(1)
+    await panel.getByLabel('校正版番号').fill('V1')
+    await panel.getByLabel('校正ファイル').setInputFiles({name:'cup.png',mimeType:'image/png',buffer:bytes})
+    await panel.getByRole('button',{name:'校正版を登録',exact:true}).click()
+    await expect(panel.getByRole('button',{name:'校正をダウンロード · V1'})).toBeVisible()
+    const rows=await getProofs(staff,orderId)
+    expect(rows).toHaveLength(1)
+    expect(rows[0].history).toHaveLength(1)
+    const latest=rows[0].history[0],digest=createHash('sha256').update(bytes).digest('hex')
+    expect(latest.version).toBe('V1')
+    expect(latest.digest).toBe(digest)
+    expect(await current.preflight(client,key(index),pick)).toEqual(denied)
+    files.push({id:latest.id,digest})
+    await proof(0,'review')
+    await proof(1,index?'review':'initial')
+  }
+  expect(files[0].id).not.toEqual(files[1].id)
+  expect(files[0].digest).not.toEqual(files[1].digest)
+  console.log('PASS HQ pair proof / two V1 files distinguished. Other order, prior opening and unrelated login held.')
+  for(const [name,db] of [['factory',factory],['client',client]] as const){
+    await role(name)
+    for(const {id,digest} of files){
+      const file=await fileRequest(page,id)
+      expect(file.status()).toBe(200)
+      expect(createHash('sha256').update(await file.body()).digest('hex')).toBe(digest)
+      await ok(db.rpc('phase1_review_proof',{p_file_id:id,p_digest:digest,p_decision:'approve',p_basis:'確認'}))
+    }
+  }
+  for(const index of [0,1])await proof(index,'approved')
+${lines(592,597)}
+  for(const start of starts)await ok(start())
+${lines(604,608)}
+  for(const index of [0,1])await proof(index,'started')
+  console.log('PASS HQ pair production / two independent proofs, factory and buyer decisions, two starts, one case.')
+  let pending=0
+  const afterFirst=async()=>{
+    expect(await totals()).toEqual(held)
+    expect(await readDeliveredSource(client,dealId)).toEqual(held)
+    pending++
+  }
+  const {planIds,documents}=await deliverPair({admin,staff,client,factory,page,company,dealId,orders,media,uuid,date,afterFirst})
+  expect([pending,planIds.length,documents.length]).toEqual([1,2,2])
+  expect(await totals()).toEqual({state:'read',scope:'documents',subtotalJpy,taxJpy,totalJpy,canReorder:false})
+  expect(await readDeliveredSource(client,dealId)).toEqual(held)
+  expect(await readCustomerDocumentTotals(foreign,dealId)).toEqual(held)
+  for(const [index,plan] of planIds.entries()){
+    const own=await openCustomerProofSelection(client,{...key(index),plan})
+    expect(own.guidance).toEqual({state:'started',next:null,...rights})
+    const crossed=await openCustomerProofSelection(client,{...key(1-index),plan})
+    expect(crossed.guidance).toEqual({state:'blocked',next:null,...rights})
+  }
+  verifyRender()
+  console.log('PASS HQ pair shipment / one inspection held. Both delivered, 5066 + 507 = 5573 JPY. No single-line reorder.')
+})
+`
+const generated=[[file,example]]
+for(const [path,content] of generated)transformSync(content,{sourcefile:path,loader:'ts',logLevel:'silent'})
+const created=[]
+try{
+  for(const [path,content] of generated){
+    writeFileSync(path,content,{flag:'wx',mode:0o600})
+    created.push([path,content])
+  }
+  const run=spawnSync(process.execPath,['scripts/run-local-supabase-e2e.mjs',
+    '--isolated','--built','--review-fixture','--reporter=list',basename(file)],{stdio:'inherit'})
+  if(run.error||run.status!==0)process.exitCode=1
+}finally{
+  for(const [path,content] of created){
+    if(readFileSync(path,'utf8')!==content)throw Error('Unexpected change to the temporary pair test')
+    unlinkSync(path)
+  }
+}

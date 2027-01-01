@@ -1,0 +1,212 @@
+// Used only by the generated, isolated two-product branch of #9's cup journey.
+// No mail transport, administrative client, table writes or skipped stages.
+import {isDeepStrictEqual as same} from 'node:util'
+import {checkedTarget} from '../scripts/local-supabase-target.cjs'
+
+function check(ok,stage){
+  if(!ok)throw Error('HQ pair: '+stage)
+}
+async function read(request,stage){
+  // Do not include database errors, request contents or link credentials in test output.
+  const response=await Promise.resolve(request).catch(()=>null)
+  check(response && !response.error && response.data!=null,stage)
+  return response.data
+}
+
+async function checkFixture(staff,client,external,company,dealId,supplier){
+  const {url:local}=checkedTarget(process.env)
+  check(local==='http://127.0.0.1:56081' && process.env.BAO_TEST_BUILT==='1' &&
+    process.env.BAO_TEST_REVIEW==='fixture' && process.env.BAO_TEST_STACK==='isolated' &&
+    /^bao-check-[a-f0-9]{12}$/.test(process.env.BAO_TEST_PROJECT||'') &&
+    process.env.NEXT_PUBLIC_APP_URL==='http://127.0.0.1:3200' &&
+    process.env.NODE_OPTIONS?.includes('local-mailpit-fetch.cjs'),'isolated runner required')
+  for(const db of [staff,client,external]){
+    check(db.supabaseUrl===local || db.supabaseUrl===local+'/','local database required')
+  }
+  check((await read(external.auth.getSession(),'anonymous link client')).session===null,'anonymous session required')
+  async function actor(db,role){
+    const {user}=await read(db.auth.getUser(),'local actor')
+    check(/^cup-[a-f0-9-]{36}@example\.test$/.test(user?.email),'synthetic user required')
+    const profile=await read(db.from('profiles').select('id,role,client_id').eq('id',user.id).single(),'local role')
+    check(profile.role===role && profile.client_id===(role==='client'?company:null),'fixture membership')
+    return user.id
+  }
+  const seller=await actor(staff,'sales')
+  check(await actor(client,'client')!==seller,'distinct participants')
+  const d=await read(staff.from('deals').select('client_id,sales_user_id,archived_at').eq('id',dealId).single(),'case')
+  check(d.client_id===company && d.sales_user_id===seller && d.archived_at===null,'assigned current case')
+  const buyer=await read(staff.from('clients').select('company_name,email').eq('id',company).single(),'customer')
+  const factory=await read(staff.from('factories').select('factory_name,basic_info_completed,contact_email')
+    .eq('id',supplier).single(),'factory')
+  check(buyer.company_name==='合成カフェ '+company.slice(0,6) && buyer.email==='cup-'+company+'@example.test' &&
+    factory.factory_name==='合成製造所 0' && factory.contact_email==='cup-'+supplier+'@example.test' &&
+    factory.basic_info_completed===true,'synthetic parties')
+  for(const table of ['deal_products','price_offers','order_agreements','client_document_packets','factory_purchase_orders']){
+    check((await read(staff.from(table).select('id').eq('deal_id',dealId).limit(1),'empty case read')).length===0,
+      'new case required')
+  }
+}
+
+export async function preparePair({staff,client,external,supplier,company,dealId,cup,issuer,date,uuid}){
+  await checkFixture(staff,client,external,company,dealId,supplier)
+  check(cup?.specification?.template==='cup' && cup.specification.drawing===null && cup.category_l1==='紙カップ' &&
+    !cup.product_id && !cup.variant_id && cup.food_inspection_required===true && cup.sample_required===false &&
+    issuer?.name==='試験用発行元' && issuer.email==='sales@example.test' && issuer.registration_number==='T0000000000000',
+    'original synthetic templates')
+  const deal={p_deal_id:dealId}
+  const call=(db,method,args)=>read(db.rpc(method,args),method)
+  const orders=[]
+  for(const capacity of [350,400]){
+    const specification=structuredClone(cup.specification)
+    specification.fields={...specification.fields,capacity,packing:'20個箱入り'}
+    const r=await call(staff,'phase1_save_product',{p_request_id:uuid(),p_payload:{
+      ...cup,deal_id:dealId,capacity_text:capacity+'ml',shipping_arranger:'partner',quantity_unit:'個',quantities:[100],specification}})
+    check(r.success && r.productId && r.variantId && r.spec_revision &&
+      !orders.some(o=>o.productId===r.productId || o.variantId===r.variantId),'two separate products')
+    const v=await read(staff.from('deal_product_variants').select('product_id,spec_revision,specification,quantity_unit')
+      .eq('id',r.variantId).single(),'saved specification')
+    check(v.product_id===r.productId && v.spec_revision===r.spec_revision && v.quantity_unit==='個' &&
+      same(v.specification,specification),'saved size and packing')
+    orders.push({productId:r.productId,variantId:r.variantId,specRevision:r.spec_revision})
+  }
+  const cups=await read(staff.from('deal_products').select('id,shipping_arranger').eq('deal_id',dealId),'product records')
+  check(cups.length===2 && orders.every(o=>cups.some(p=>p.id===o.productId && p.shipping_arranger==='partner')),
+    'partner transport for each product')
+  const state=await call(staff,'phase1_confirmation_state',deal)
+  check(state.revision && state.reviewKey && !state.latestId && state.items.length===2 && orders.every(o=>
+    state.items.some(i=>i.variant_id===o.variantId && i.spec_revision===o.specRevision && i.quantity_unit==='個' &&
+      same(i.quantities,[100]) && i.food_inspection_required===true && i.diagram===null)),'two current specifications')
+  const invitation=await call(staff,'phase1_customer_request',{...deal,p_request_id:uuid(),p_review_key:state.reviewKey,p_basis:null})
+  async function reply(method,document,args={}){
+    check(document.token && document.contactEmail==='cup-'+company+'@example.test','synthetic recipient')
+    const result=await call(external,method,{p_token:document.token,...args})
+    check(result.success===true && result.already===false,method)
+  }
+  await reply('confirm_customer_confirmation',invitation)
+  const current=await call(staff,'phase1_confirmation_state',deal)
+  check(current.current && current.revision===state.revision && current.latestId===invitation.id,'confirmed revision')
+
+  const selection=orders.map(o=>({product_id:o.productId,variant_id:o.variantId,quantities:[100]}))
+  const rfq={...deal,p_selection:selection,p_factory_ids:[supplier]}
+  const preview=await call(staff,'phase1_preview_rfq',rfq)
+  const issued=await call(staff,'phase1_create_rfq',{...rfq,p_request_id:uuid(),p_expected:preview})
+  check(issued.invitations.length===1 && issued.invitations[0].factoryId===supplier,'one supplier')
+  const p_token=issued.invitations[0].formToken
+  const form=await call(external,'phase1_rfq_context',{p_token})
+  check(form.stale===false && form.products.length===2 && orders.every(o=>form.products.some(p=>p.id===o.productId &&
+    p.variants.length===1 && p.variants[0].id===o.variantId && p.variants[0].spec_revision===o.specRevision &&
+    p.variants[0].quantity_unit==='個' && same(p.variants[0].requested_quantities,[100]) &&
+    p.variants[0].supply_terms_required===true)),'factory request revisions')
+  const supply_terms={incoterm:'FCA',named_place:'合成工場A・出荷口',valid_until:date(30)}
+  const products=orders.map(o=>({product_id:o.productId,variant_id:o.variantId,spec_revision:o.specRevision,
+    quantity:100,quantity_unit:'個',supply_terms,unit_price_usd:0.1,moq:100,pcs_per_carton:20,
+    carton_w_cm:30,carton_h_cm:30,carton_d_cm:30,gross_weight_kg:10,production_lead_days:20}))
+  check((await call(external,'ext_submit_rfq',{p_token,p_payload:{products}})).success,'factory response')
+  const answers=()=>read(staff.from('deal_quotes')
+    .select('id,factory_id,variant_id,spec_revision,quantity_unit,quantity,factory_unit_price_usd,factory_response,status,selling_price_jpy,total_billing_jpy,total_billing_tax_jpy')
+    .eq('deal_id',dealId).eq('source_type','rfq_response'),'quote records')
+  const quotes=await answers()
+  check(quotes.length===2,'two supplier lines')
+  for(const [i,o] of orders.entries()){
+    const q=quotes.find(q=>q.variant_id===o.variantId)
+    check(q?.id && q.spec_revision===o.specRevision && q.factory_id===supplier && q.quantity_unit==='個' &&
+      q.quantity===100 && q.factory_unit_price_usd===0.1 && same(q.factory_response.line,products[i]),'saved factory response')
+    o.quoteId=q.id
+  }
+  const prices=await call(staff,'save_offer_prices_v1',{...deal,p_payload:{exchange_rate:150,tax_rate:10,
+    lines:orders.map(o=>({quote_id:o.quoteId,factory_unit_price_usd:0.1,fees_usd:2,freight_usd:1,selling_price_jpy:25.33}))}})
+  check(prices.success && prices.saved===2,'two saved prices')
+
+  // Each adopted line has a legacy gross of 2,787. The invoice rounds once
+  // across both lines: 5,066 + 507, not 2,787 + 2,787.
+  const subtotalJpy=5066,taxJpy=507,totalJpy=5573
+  async function issue(p_kind,values){
+    const input={...deal,p_kind,p_input:{...values,p_mail_ready:false}}
+    const review=await call(staff,'phase1_document_review',input)
+    check(review.reviewKey && !review.latestId && review.contactEmail==='cup-'+company+'@example.test' &&
+      (p_kind!=='agreement' || review.total===totalJpy),'first document review')
+    return call(staff,'phase1_issue_reviewed_document',{...input,p_review_key:review.reviewKey})
+  }
+  const offer=await issue('offer',{})
+  const choices=Object.fromEntries(orders.map(o=>[o.productId,o.quoteId]))
+  await reply('decide_price_offer',offer,{p_decision:'approve',p_choices:choices})
+  const picked=await read(staff.from('price_offers').select('id,round,status,choices').eq('deal_id',dealId).single(),'offer')
+  check(picked.id===offer.id && picked.round===1 && picked.status==='approved' &&
+    same([...picked.choices].sort(),Object.values(choices).sort()),'both products approved')
+  const adopted=await answers()
+  check(adopted.length===2 && orders.every(o=>adopted.some(q=>q.id===o.quoteId && q.variant_id===o.variantId &&
+    q.spec_revision===o.specRevision && q.status==='approved' && q.selling_price_jpy===25.33 &&
+    q.total_billing_jpy===2533 && q.total_billing_tax_jpy===2787)),'approved prices and line rounding')
+
+  const seller=await call(staff,'save_issuer_company',{p_payload:issuer})
+  const contract=await issue('agreement',{p_issue_date:date(),p_due_date:date(30),p_issuer_id:seller.id,
+    p_mode:'full_prepaid',p_balance:'before_shipment',p_scope:'指定納品先までの送料を含む',p_schedule:'校正承認後に製造、納期を双方で合意'})
+  await reply('agree_order_agreement',contract)
+  const agreement=await read(staff.from('order_agreements')
+    .select('id,seq,status,revision:snapshot->>revision,terms:snapshot->payment_conditions,lines:snapshot->lines,subtotal:snapshot->subtotal_jpy,tax:snapshot->tax_jpy,total:snapshot->total_jpy')
+    .eq('deal_id',dealId).single(),'agreement')
+  const {id:agreementId,terms}=agreement
+  check(agreementId===contract.id && agreement.seq===1 && agreement.status==='agreed' && agreement.revision===state.revision &&
+    agreement.subtotal===subtotalJpy && agreement.tax===taxJpy && agreement.total===totalJpy &&
+    terms.mode==='full_prepaid' && terms.balance_due==='before_shipment' && terms.upfront_jpy===String(totalJpy) &&
+    terms.shipment_required_jpy===String(totalJpy) && terms.total_jpy===String(totalJpy) &&
+    agreement.lines.length===2 && orders.every(o=>agreement.lines.some(l=>l.quote_id===o.quoteId &&
+      l.quantity===100 && l.quantity_unit==='個' && l.unit_jpy===25.33 && l.net_jpy===2533)),'first agreed bill')
+  async function packet(type,approval){
+    const row=await read(client.from('client_document_packets')
+      .select('id,status,approval_packet_id,agreement:snapshot->>agreement_id,revision:snapshot->>revision,terms:snapshot->payment_conditions,lines:snapshot->lines,subtotal:snapshot->>subtotal,tax:snapshot->>tax,total:snapshot->>total')
+      .eq('deal_id',dealId).eq('client_id',company).eq('document_type',type).single(),type)
+    check(row.status==='active' && row.approval_packet_id===approval && row.agreement===agreementId &&
+      row.revision===state.revision && same(row.terms,terms) && row.subtotal===String(subtotalJpy) &&
+      row.tax===String(taxJpy) && row.total===String(totalJpy) && row.lines.length===2 &&
+      orders.every(o=>row.lines.some(l=>l.quote_id===o.quoteId && l.variant_id===o.variantId &&
+        l.quantity==='100' && l.quantity_unit==='個' && Number(l.unit_jpy)===25.33 && Number(l.net)===2533 &&
+        Number(l.gross)===2787)),'customer '+type+' totals and lines')
+    return row.id
+  }
+  const finance=(db,p_operation,p_input)=>call(db,'client_finance_command',{p_request_id:uuid(),p_operation,p_input})
+  const quotation=await packet('quotation',null)
+  await finance(client,'respond_quote',{packet_id:quotation,decision:'approved',note:'合計と全額前払い・送料を確認'})
+  const invoice=await packet('invoice',quotation)
+  const inv={packet_id:invoice}
+  const report=await finance(client,'report_payment',{...inv,amount_jpy:totalJpy,paid_on:date(),reference:'TEST-'+uuid()})
+  check(report.report_id && report.status==='pending' && report.payment_confirmed===false,'unconfirmed report')
+  const receipt=await finance(staff,'confirm_receipt',{...inv,report_id:report.report_id,amount_jpy:totalJpy,
+    received_on:date(),bank_reference:'TEST-'+uuid(),bank_confirmed:true})
+  check(receipt.receipt_id && receipt.paid_in_full===true && receipt.confirmed_jpy===totalJpy,'full receipt')
+  const paid=await read(staff.from('client_payment_receipts').select('id,report_id,amount_jpy')
+    .eq('packet_id',invoice).single(),'payment record')
+  check(paid.id===receipt.receipt_id && paid.report_id===report.report_id && Number(paid.amount_jpy)===totalJpy,
+    'one full payment linked to report')
+  await finance(staff,'advance_paid',inv)
+  const documents=await read(client.rpc('phase1_customer_documents',{p_active_only:true})
+    .select('id,stage,total').eq('company_id',company).eq('deal_id',dealId),'settlement readback')
+  check(documents.length===2 && documents.every(d=>d.total===String(totalJpy)) &&
+    documents.some(d=>d.id===quotation && d.stage==='approved') && documents.some(d=>d.id===invoice && d.stage==='settled'),
+    'customer approval and settlement')
+
+  const evaluation={kind:'cup',decision:'approved',reviewed_on:date(),valid_through:date(30),equipment:'SYNTH-PRESS',
+    checks:'SYNTH-TEST',capacity:'1200',unit:'個',evidence:'INTERNAL-ASSESSMENT',action:'SYNTH-PASS'}
+  check(await call(staff,'phase1_record_factory_review',{p_factory:supplier,p_id:uuid(),p_revision:0,p_review:evaluation})===1,
+    'first cup assessment')
+  for(const o of orders){
+    const result=await call(staff,'create_factory_order_atomic',{p_factory_id:supplier,p_quote_id:o.quoteId,
+      p_order_no:'TEST-'+uuid().slice(0,15)})
+    check(result.orderId && !orders.some(item=>item.orderId===result.orderId),'distinct purchase orders')
+    o.orderId=result.orderId
+  }
+  const saved=await read(staff.from('factory_purchase_orders').select('id,source_quote_id,factory_id,status,quantity,unit_price_usd,snapshot')
+    .eq('deal_id',dealId),'purchase order records')
+  check(saved.length===2,'two purchase orders')
+  for(const o of orders){
+    const po=saved.find(p=>p.id===o.orderId)
+    const s=po?.snapshot
+    check(po?.source_quote_id===o.quoteId && po.factory_id===supplier && po.status==='ordered' &&
+      po.quantity===100 && po.unit_price_usd===0.1 && s.variant_id===o.variantId && s.spec_revision===o.specRevision &&
+      s.agreement_revision===state.revision && s.quantity_unit==='個' && s.quantity===100 && s.unit_price_usd===0.1 &&
+      s.food_inspection_required===true && s.sample_required===false && s.diagram===null && same(s.supply_terms,supply_terms) &&
+      s.specification.fields.packing==='20個箱入り' && s.pcs_per_carton===20 && s.gross_weight_kg===10 &&
+      s.carton_width_cm===30 && s.carton_height_cm===30 && s.carton_depth_cm===30,'order matches approved cup')
+  }
+  return {agreementId,subtotalJpy,taxJpy,totalJpy,orders}
+}

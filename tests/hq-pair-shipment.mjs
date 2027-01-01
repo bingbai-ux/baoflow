@@ -1,0 +1,239 @@
+// Two approved products on one synthetic case. Use #9's authenticated writers,
+// including the existing delivery-note preview and loopback-only capture.
+import {createHash} from 'node:crypto'
+import {expect} from '@playwright/test'
+import {createClient} from '@supabase/supabase-js'
+import {checkedTarget} from '../scripts/local-supabase-target.cjs'
+import {localRole} from './local/local-session.ts'
+import {shipmentTimestamp} from './local/production-dates.ts'
+import {segments} from '../src/lib/fulfillment/model.ts'
+
+const app='http://127.0.0.1:3200'
+const synthetic=value=>typeof value==='string' && /^[^@\s,;<>]+@example\.test$/.test(value)
+const id=value=>typeof value==='string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value)
+function check(ok,stage){
+  if(!ok)throw Error('HQ pair shipment: '+stage)
+}
+async function read(request,stage){
+  const {data,error}=await request
+  check(!error && data!=null,stage)
+  return data
+}
+function isolated(){
+  const env=process.env,{url,mailpit}=checkedTarget(env)
+  check(env.BAO_TEST_STACK==='isolated' && env.BAO_TEST_BUILT==='1' && env.BAO_TEST_REVIEW==='fixture' &&
+    /^bao-check-[a-f0-9]{12}$/.test(env.BAO_TEST_PROJECT) && env.NEXT_PUBLIC_APP_URL===app &&
+    url==='http://127.0.0.1:56081' && mailpit==='http://127.0.0.1:56084' &&
+    env.NODE_OPTIONS?.includes('local-mailpit-fetch.cjs'),'isolated runner and local capture required')
+  return {url,mailpit}
+}
+async function signedIn(db){
+  const {session}=await read(db.auth.getSession(),'session')
+  const {user}=await read(db.auth.getUser(),'signed-in account')
+  check(user && session?.user.id===user.id && synthetic(user.email) && user.email===session.user.email,
+    'synthetic account required')
+  return session
+}
+
+async function carriers(admin,url,uuid,date){
+  const operators={},legs={}
+  for(const part of segments){
+    const partner=uuid(),email='shipment-'+part+'-'+uuid()+'@example.test',password=uuid()+uuid()
+    const {error}=await admin.from('logistics_partners').insert({
+      id:partner,partner_kind:'shipping',company_name:'Synthetic '+part+' '+partner.slice(0,6),is_active:true})
+    check(!error,'synthetic partner')
+    const {user}=await read(admin.auth.admin.createUser({email,password,email_confirm:true}),'create synthetic carrier')
+    check(user?.email===email && id(user.id),'new carrier account')
+    const assigned=await read(admin.from('profiles').update({role:'logistics',logistics_partner_id:partner,
+      display_name:'Synthetic '+part}).eq('id',user.id).select('id').single(),'assign synthetic carrier')
+    check(assigned.id===user.id,'carrier assignment')
+    const db=createClient(url,process.env.LOCAL_SUPABASE_ANON_KEY,{auth:{persistSession:false,autoRefreshToken:false}})
+    await read(db.auth.signInWithPassword({email,password}),'carrier login')
+    check((await signedIn(db)).user.id===user.id,'assigned carrier')
+    operators[part]=db
+    legs[part]={actor_id:user.id,partner_id:partner,due_on:date(3),expires_at:date(7)+'T23:59:59+09:00'}
+  }
+  return {operators,legs}
+}
+
+export async function deliverPair({admin,staff,client,factory,page,company,dealId,orders,media,uuid,date,afterFirst}){
+  const {url,mailpit}=isolated()
+  check(page.url()==='about:blank' || new URL(page.url()).origin===app,'local test browser')
+  check(id(company) && id(dealId) && orders?.length===2 && typeof afterFirst==='function' &&
+    typeof media==='function' && typeof date==='function' && typeof uuid==='function','two-order fixture')
+  for(const key of ['orderId','quoteId','productId','variantId','specRevision']){
+    const ids=orders.map(o=>o[key])
+    check(ids.every(id) && new Set(ids).size===2,'distinct '+key)
+  }
+  for(const db of [admin,staff,client,factory])check(db.supabaseUrl.replace(/\/$/,'')===url,'local database')
+  const sessions=new Map()
+  for(const [name,db] of Object.entries({staff,client,factory}))sessions.set(name,await signedIn(db))
+  check(new Set([...sessions.values()].map(s=>s.user.id)).size===3,'distinct synthetic accounts')
+  const role=localRole(page,sessions)
+  const deal=await read(staff.from('deals').select('client_id,sales_user_id').eq('id',dealId).single(),'case')
+  check(deal.client_id===company && deal.sales_user_id===sessions.get('staff').user.id,'assigned sales and customer')
+  const customer=await read(staff.from('clients').select('email').eq('id',company).single(),'company')
+  check(synthetic(customer.email),'synthetic recipient')
+  const buyer=await read(client.from('profiles').select('role,client_id').eq('id',sessions.get('client').user.id)
+    .single(),'buyer account')
+  check(buyer.role==='client' && buyer.client_id===company,'own customer profile')
+  const issued=await read(staff.from('factory_purchase_orders').select('id,factory_id,source_quote_id,quantity,snapshot')
+    .eq('deal_id',dealId).eq('status','ordered'),'both purchase orders')
+  check(issued.length===2 && issued[0].factory_id===issued[1].factory_id,'one factory, two orders')
+  const context=async(db,orderId,actor)=>{
+    const view=await read(db.rpc('fulfillment_context_v1',{p_order_id:orderId}),'read '+actor+' order')
+    check(view.actor===actor && view.order?.id===orderId && view.order.unit==='個','scoped '+actor+' order')
+    return view.order
+  }
+  for(const {orderId,quoteId,productId,variantId,specRevision} of orders){
+    const po=issued.find(o=>o.id===orderId)
+    const variant=await read(staff.from('deal_product_variants').select('product_id,spec_revision')
+      .eq('id',variantId).single(),'product version')
+    check(po?.source_quote_id===quoteId && po.quantity===100 && po.snapshot.variant_id===variantId &&
+      po.snapshot.spec_revision===specRevision && variant.product_id===productId && variant.spec_revision===specRevision &&
+      po.snapshot.pcs_per_carton===20,'adopted quote, variant, revision and packing')
+    const order=await context(staff,orderId,'staff')
+    check(order.deal_id===dealId && order.spec_revision===specRevision && order.deal_status==='in_production' &&
+      order.quantity===100 && order.production===true && order.inspection_required===true &&
+      order.lots.length===0 && order.plans.length===0 && order.reserved===0,'unallocated started order')
+    await context(factory,orderId,'factory')
+  }
+
+  await role('staff')
+  const {operators,legs}=await carriers(admin,url,uuid,date)
+  const plans=[]
+  for(const {orderId,specRevision} of orders){
+    const command=(db,op,input,key=uuid())=>read(db.rpc('fulfillment_command_v1',{
+      p_request_id:key,p_order_id:orderId,p_operation:op,p_input:{
+        confirmed:true,evidence:'Synthetic verified custody record',unit:'個',
+        ...(db===staff?{spec_revision:specRevision}:{}),...input}
+    }),'fulfillment '+op+(input.kind?' '+input.kind:''))
+    const qc=(db,op,input,key=uuid())=>read(db.rpc('factory_qc_command',{
+      p_request_id:key,p_order_id:orderId,p_operation:op,p_input:input
+    }),'QC '+op)
+    const upload=async(kind,bytes)=>{
+      const aid=uuid(),movie=kind==='video',path=orderId+'/'+aid+(movie?'.mp4':'.png')
+      const sha256=createHash('sha256').update(bytes).digest('hex')
+      await read(factory.storage.from('factory-qc').upload(path,bytes,{
+        contentType:movie?'video/mp4':'image/png',cacheControl:'0',upsert:false,metadata:{sha256}
+      }),'synthetic QC asset')
+      await qc(factory,'register_asset',{kind,object_path:path,sha256},aid)
+      return aid
+    }
+    const proof=await media(page)
+    const overall=await upload('overall_photo',Buffer.from(proof.images[0],'base64'))
+    const packing=await upload('packing_photo',Buffer.from(proof.images[1],'base64'))
+    const movie=await upload('video',Buffer.from(proof.video))
+    const info=await read(factory.rpc('factory_qc_context',{p_order_id:orderId}),'factory QC date')
+    const {submission_id}=await qc(factory,'submit_qc',{asset_ids:[overall,packing,movie],
+      quantity:100,completed_on:info.today,note:'Synthetic cups',completion_confirmed:true})
+    await qc(staff,'review_qc',{submission_id,decision:'approved',note:'Synthetic QC approved',evidence_checked:true})
+    const label_id=await upload('packing_photo',Buffer.from(proof.images[2],'base64'))
+    const lot_id=uuid(),food_id=uuid()
+    await command(staff,'lot',{submission_id,lot_code:'SYNTH-'+uuid(),quantity:100,expected_allocated:0},lot_id)
+    await command(staff,'food',{expected_revision:0,approved:true,inspection_required:true,filing_required:true,
+      certificate:'Synthetic food cert',manufacturer:'Synthetic manufacturer',material_scope:'Cup and coating',
+      examiner:'Synthetic examiner'},food_id)
+    const {plan_id}=await command(staff,'release',{expected_revision:0,submission_id,label_id,food_id,lot_id,
+      method:'sea',pickup_on:date(),cartons:5,shipping_ref:'SYN-'+uuid(),quantity:100,expected_remaining:100,
+      china_address:'Synthetic export depot',destination_address:'Synthetic domestic destination',
+      recipient:'Synthetic domestic recipient',phone:'000-0000',instruction_ref:'Synthetic instructions',legs})
+    const current=await context(staff,orderId,'staff'),[plan]=current.plans
+    check(current.plans.length===1 && plan.id===plan_id && plan.quantity===100 && plan.cartons===5 &&
+      plan.lot_id===lot_id && plan.dispatch_ready && plan.legs.length===4 && plan.accepted===0,
+      'one cleared plan per order')
+    // The client cannot see an order through fulfillment until a plan exists.
+    const buyerOrder=await context(client,orderId,'client')
+    check(buyerOrder.plans.length===1 && buyerOrder.plans[0].id===plan_id,'buyer sees own shipment')
+    plans.push({orderId,plan,command})
+  }
+
+  const planIds=plans.map(({plan})=>plan.id)
+  const rows=await read(staff.from('shipment_plans').select('id,created_at').eq('deal_id',dealId)
+    .order('created_at',{ascending:false}),'shipment times')
+  check(rows.length===2 && planIds[0]!==planIds[1] && rows.every(r=>planIds.includes(r.id)),'two separate plans')
+  const stamp=await shipmentTimestamp(page,rows[0].created_at)
+  const occurred_at=await page.evaluate(local=>new Date(local).toISOString(),stamp)
+  const received_on=new Date(occurred_at).toLocaleDateString('sv-SE',{timeZone:'Asia/Tokyo'})
+  for(const {plan,command} of plans){
+    await command(factory,'report',{plan_id:plan.id,kind:'factory_dispatched',clearance_id:plan.clearance_id,
+      occurred_at,source:'Synthetic dispatch',reference:'CN-'+uuid()})
+  }
+  // The case transition requires actual dispatch of BOTH orders.
+  await plans[0].command(staff,'advance_shipped',{plan_id:planIds[0]})
+  for(const {plan,command} of plans){
+    for(const [segment,kind] of [['import','food_filed'],['export','china_received'],['export','export_cleared'],
+      ['international','international_departed'],['international','japan_arrived'],['import','food_cleared'],
+      ['import','import_permit'],['domestic','out_for_delivery'],['domestic','carrier_delivered']]){
+      const leg=plan.legs.find(l=>l.segment===segment)
+      check(leg?.live && !leg.revoked,'assigned '+segment+' leg')
+      await command(operators[segment],'report',{plan_id:plan.id,leg_id:leg.id,kind,occurred_at,
+        source:'Synthetic logistics proof',reference:'REF-'+uuid()})
+    }
+  }
+
+  const documents=[]
+  for(const [index,{orderId,plan,command}] of plans.entries()){
+    const plan_id=plan.id
+    const inspection=await command(client,'inspect',{plan_id,received_on,accepted:100,defective:0,
+      expected_accepted:0,expected_defective:0})
+    check(inspection.fully_received && inspection.accepted===100,'buyer accepted this shipment')
+    const {document_id}=await command(staff,'document',{plan_id})
+    const doc=await read(staff.from('shipment_delivery_documents').select('id,snapshot')
+      .eq('plan_id',plan_id).single(),'delivery document')
+    const note=doc.snapshot
+    check(doc.id===document_id && note.plan_id===plan_id && note.client_id===company &&
+      note.shipping_ref===plan.shipping_ref && note.quantity===100 && note.quantity_unit==='個' &&
+      note.received_on===received_on,'document for this plan only')
+    documents.push(document_id)
+
+    // Delivery completion requires both acceptance records. Only #9's reserved
+    // send action may produce them, and only inside the existing Mailpit runner.
+    isolated()
+    await role('staff')
+    const path='/deals/'+dealId+'/shipping?order='+orderId+'&plan='+plan_id
+    await page.goto(app+path)
+    const panel=page.getByRole('region',{name:'製造ロット・出荷・検収',exact:true})
+    const pdfPath='/api/delivery-notes/'+document_id+'/pdf'
+    await expect(panel.getByRole('link',{name:/納品書 DLV-/})).toHaveAttribute('href',pdfPath)
+    await panel.getByRole('button',{name:'納品書の送付先と内容を確認'}).click()
+    const preview=panel.locator('form').filter({hasText:'宛先と納品書を確認しました'})
+    await expect(preview).toContainText('宛先　'+customer.email)
+    const buyerPath='/portal/shipments/'+orderId+'?plan='+plan_id
+    await expect(preview).toContainText(app+buyerPath)
+    await preview.getByRole('checkbox',{name:'宛先と納品書を確認しました'}).check()
+    isolated()
+    check(new URL(page.url()).origin===app && synthetic(customer.email),'local preview only')
+    await preview.getByRole('button',{name:'この宛先に納品書を送る'}).click()
+    await expect(panel).toContainText('送付受付済みです。')
+    const sent=await read(staff.from('shipment_mail_receipts').select('status,provider_id')
+      .eq('event_key',plan_id+':delivery').single(),'local acceptance')
+    check(sent.status==='accepted' && sent.provider_id,'accepted by local inbox')
+    const response=await fetch(mailpit+'/api/v1/message/'+encodeURIComponent(sent.provider_id),{redirect:'error'})
+    check(response.ok,'read local delivery')
+    const capture=await response.json()
+    check(capture.To?.length===1 && capture.To[0].Address===customer.email && capture.Text.includes(buyerPath) &&
+      capture.Text.includes('100個') && capture.Attachments?.length===1,'local note, quantity and address')
+    if(index===0){
+      const [first,second]=await Promise.all(plans.map(p=>context(client,p.orderId,'client')))
+      check(first.plans[0].accepted===100 && first.plans[0].document?.status==='accepted' &&
+        second.plans[0].accepted===0 && !second.plans[0].document &&
+        (await context(staff,orderId,'staff')).deal_status==='shipped','one receipt must not close both orders')
+      await afterFirst()
+    }
+  }
+  await plans[1].command(staff,'advance_delivered',{plan_id:planIds[1]})
+  const receipts=await read(staff.from('shipment_customer_receipts').select('plan_id,quantity')
+    .in('plan_id',planIds),'both receipts')
+  check(receipts.length===2 && new Set(documents).size===2,'two receipts and documents')
+  for(const [index,{orderId,plan}] of plans.entries()){
+    const order=await context(staff,orderId,'staff')
+    const buyerOrder=await context(client,orderId,'client')
+    const [received]=buyerOrder.plans
+    check(order.deal_status==='delivered' && buyerOrder.plans.length===1 && received.id===plan.id &&
+      received.accepted===100 && received.open.length===0 && received.document?.id===documents[index] &&
+      received.document.status==='accepted' && receipts.some(r=>r.plan_id===plan.id && r.quantity===100),
+      'closed case and matching buyer receipt for each order')
+  }
+  return {planIds,documents}
+}
