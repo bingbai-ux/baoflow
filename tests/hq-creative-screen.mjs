@@ -143,18 +143,19 @@ export async function exerciseCreativeScreen({project,status,testEnv,outcome},de
     }
     stage='active copy'
     await see('修正した原稿が届きました')
-    assert.ok((await section.innerText()).includes('使用時期と数量の確認を先に示してください。'))
+    assert.ok((await section.innerText()).includes('最初に飲み物の量を確かめ、数量別の見積を案内してください。'))
     assert.equal(await section.locator('aside li').count(),4)
     if(adopt)await screen('active-wide')
     await press('第2稿を審査する')
     await see('第2稿を審査')
     const checks=section.locator('form input[type=checkbox]')
     const scores=section.getByRole('combobox')
-    const reason=adopt?'使用時期と数量を先に確認する内容になりました。':'素材の利用範囲をもう一度確認してください。'
+    const reason=adopt?'飲み物の量と数量別の見積について、修正を確認しました。':'素材の利用範囲をもう一度確認してください。'
     stage='review and edit'
     assert.equal(await checks.count(),5)
-    assert.equal(await scores.count(),5)
+    assert.equal(await scores.count(),0)
     for(let i=0;i<(adopt?5:1);i++)await checks.nth(i).check()
+    assert.equal(await scores.count(),adopt?5:0)
     if(adopt)for(const score of await scores.all())await score.selectOption('4')
     await note.fill(reason)
     const review=()=>press(adopt?'確認結果を集客に戻す':'保留する')
@@ -162,6 +163,7 @@ export async function exerciseCreativeScreen({project,status,testEnv,outcome},de
     await see('審査結果の確認')
     await press('審査を見直す')
     await see('第2稿を審査')
+    stage='input retention'
     assert.equal(await note.inputValue(),reason)
     assert.equal(await section.locator('form input[type=checkbox]:checked').count(),adopt?5:1)
     if(adopt){
@@ -203,7 +205,8 @@ export async function exerciseCreativeScreen({project,status,testEnv,outcome},de
     console.log('PASS HQ creative screen / three logins, returned copy, retained review, private outcome '+outcome+', no distribution.')
     return outcome
   }catch(error){
-    console.error('Creative browser stopped at '+stage+' / '+(error?.name==='TimeoutError'?'pending':error?.name==='AssertionError'?'assertion':'runtime'))
+    const line=error?.stack?.match(/hq-creative-screen\.mjs:(\d+):\d+/)?.[1]??'?'
+    console.error('Creative browser stopped at '+stage+' line '+line+' / '+(error?.name==='TimeoutError'?'pending':error?.name==='AssertionError'?'assertion':'runtime'))
     throw Error('Creative screen verification failed')
   }finally{
     await browser?.close()
