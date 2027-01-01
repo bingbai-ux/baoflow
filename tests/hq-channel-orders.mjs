@@ -17,8 +17,7 @@ import {connectOutcomeRecords} from '../src/lib/growth/outcome-records.ts'
 import {projectOutcome} from '../src/lib/growth/outcome.ts'
 import {assignedCrmTarget} from '../src/lib/growth/crm-account.ts'
 import {readCrmFields} from '../src/lib/growth/crm.ts'
-import {createCasePartner} from '../src/lib/growth/case-partner.ts'
-import {readSalesOrder} from '../src/lib/growth/partner-orders.ts'
+import {createSalesPartnerHistory,readSalesOrder} from '../src/lib/growth/partner-orders.ts'
 
 // The campaign publication is independent of the sales login. Use the
 // repeat case's actual CRM rows with an explicitly synthetic administrator,
@@ -27,7 +26,10 @@ async function reviewReturn(f,salesReader,writer,target,instant){
   const ref=f.second,{clientId,dealId,agreementId,seq}=ref
   const {agreement,purchase}=f.next
   const {snapshot}=agreement,[line]=snapshot.lines
-  const {wonOn}=(await salesReader.history(sales,target)).cases[1].outcome
+  const selectedSale=(await salesReader.history(sales,target)).cases.find(c=>c.target.dealId===ref.dealId)
+  assert.deepEqual(selectedSale.outcome.ref,ref)
+  assert.deepEqual(selectedSale.edition,{invoiceRevision:snapshot.revision,saleRevision:2})
+  const {wonOn}=selectedSale.outcome
   const period={from:wonOn,through:wonOn},directorId=director.actorId,ownerId=sales.actorId
   const invoiceRevision=snapshot.revision,statementRevision=2,saleRevision=2,operationRevision=2
   const scope={ref,companyId:id(711),invoiceRevision,statementRevision,period}
@@ -88,7 +90,7 @@ async function reviewReturn(f,salesReader,writer,target,instant){
     async history(actor,owner,key){
       assert.deepEqual([actor,owner,key],[director,sales,target])
       const history=await salesReader.history(owner,key)
-      const current=history.cases[1]
+      const current=history.cases.find(c=>c.target.dealId===ref.dealId)
       current.expenses=expenses
       current.outcome.costJpy=1800
       Object.assign(current.outcome,referralRecord(review))
@@ -103,15 +105,21 @@ async function reviewReturn(f,salesReader,writer,target,instant){
   assert.equal(checks,2)
   assert.deepEqual(posting.values,{bookedJpy:2433,returnedNetJpy:100,costJpy:1800,caseMinutes:35,humanSeconds:null})
   const current=await records.history(director,sales,target)
-  const {outcome}=current.cases[1]
+  const {outcome}=current.cases.find(c=>c.target.dealId===ref.dealId)
   const projected=projectOutcome(target.lead,outcome,posting.match(outcome,expenses))
   assert.deepEqual([projected.bookedJpy,projected.grossProfitJpy],[2433,633])
   assert.equal(posting.usageCosts.media.additional,100)
   assert.equal(posting.usageCosts.model.additional,20)
   posting.confirm()
-  accountingGrant.abort()
-  assert.throws(()=>posting.confirm())
-  await assert.rejects(read)
+  return async function pastEdition(){
+    // A new edition with the same amounts may not use the old statement,
+    // even if the independent accounting owner has not withdrawn it yet.
+    assert.throws(()=>posting.confirm())
+    assert.equal(accountingGrant.signal.aborted,false)
+    await assert.rejects(read)
+    accountingGrant.abort()
+    await assert.rejects(read)
+  }
 }
 
 async function documents(db,example){
@@ -201,13 +209,13 @@ test('紹介で初回を支援、本人が再注文、一部返品と別商品�
     const f=confirmedReorderExample({first,repeat})
     await documents(db,f)
     const assigned=deal=>assignedCrmTarget(db,sales.actorId,deal)
-    let returned=0
+    let returned=0,amendment=false,correction=0,cancelled=false
     async function sale(ref,document,isFirst){
       const target=await assigned(ref.dealId)
       const {lead}=target
       const {observation}=await readCrmFields(db,sales,target)
       assert.notEqual(observation.result,'missing')
-      const edition={invoiceRevision:document.agreement.snapshot.revision,saleRevision:isFirst||!returned?1:2}
+      const edition={invoiceRevision:document.agreement.snapshot.revision,saleRevision:isFirst?1:(returned?2:1)+correction}
       const {order}=await readSalesOrder(db,sales.actorId,{target,edition},ref)
       const returnedNetJpy=isFirst?0:returned
       return {target,edition,purchase:null,recipient:null,outcome:{
@@ -242,14 +250,19 @@ test('紹介で初回を支援、本人が再注文、一部返品と別商品�
     const grants=[sales,director].map(viewer=>({
       subject:structuredClone({viewer,owner:sales,...project}),stop:new AbortController(),
     }))
-    let amendment=false,correction=0,cancelled=false
+    // Synthetic sales owner, separate from the buyer and ledger issuers.
+    let edition=new AbortController()
+    function supersede(){
+      edition.abort()
+      edition=new AbortController()
+    }
     const buyer=await buyerReader(buyerStore,f)
     const consent=new AbortController()
     const confirmedReorder=buyer.session.confirmedReorder(async query=>{
       const grant=grants.find(g=>g.subject.viewer.actorId===query.viewer.actorId)
       if(!grant)return null
       audits.push(query.viewer.role)
-      if(amendment){amendment=false;correction++}
+      if(amendment){amendment=false;correction++;supersede()}
       const {selfOrder,agreedLine}=f.source
       return {subject:grant.subject,invalidated:grant.stop.signal,consent:consent.signal,
         buyer:f.buyer,repeat:f.second,source:{selfOrder,agreedLine}}
@@ -261,21 +274,14 @@ test('紹介で初回を支援、本人が再注文、一部返品と別商品�
         assert.deepEqual(actor,sales)
         assert.equal(target.dealId,repeat)
         const renewed=await sale(f.second,f.next,false)
-        renewed.edition.saleRevision+=correction
         if(cancelled)Object.assign(renewed.outcome,{state:'cancelled',bookedJpy:null})
-        return {acquisition:f.first,cases:[initial,renewed,followUp],invalidated:new AbortController().signal}
-      },
-      async agreement(actor,ref){
-        const project=await assigned(ref.dealId)
-        const invoiceRevision=ref.dealId===first?f.origin.agreement.snapshot.revision:f.next.agreement.snapshot.revision
-        const row=await readSalesOrder(db,actor.actorId,{target:project,edition:{invoiceRevision,saleRevision:1}},ref)
-        return row?.order??null
+        return {acquisition:f.first,cases:[initial,renewed,followUp],invalidated:edition.signal}
       },
     }
     // Follow the case entry, including its separate referral reviewers.
     // The buyer's signature alone cannot authorise referral compensation.
     let treasury=0
-    const desk=createCasePartner({...reader,
+    const desk=createSalesPartnerHistory({...reader,
       review:async()=>null,
       payments:async()=>{treasury++;return null},
     },login)
@@ -290,6 +296,7 @@ test('紹介で初回を支援、本人が再注文、一部返品と別商品�
     assert.deepEqual([before.status,before.acquired,before.bookedJpy,before.selfJpy],
       ['observed','referral',5066,2533])
     returned=100
+    supersede()
     const after=await desk(repeat)
     assert.deepEqual([after.recognized,after.bookedJpy,after.selfJpy,after.canPay,after.grossProfitJpy],
       [2,4966,2433,false,null])
@@ -301,13 +308,14 @@ test('紹介で初回を支援、本人が再注文、一部返品と別商品�
     assert.deepEqual(await desk(repeat),after)
     const {instant}=await crm.one(`select floor(extract(epoch from agreed_at)*1000)::bigint::text as instant
       from order_agreements where deal_id=$1 and status='agreed'`,[repeat])
-    await reviewReturn(f,reader,login,project,Number(instant))
+    const pastEdition=await reviewReturn(f,reader,login,project,Number(instant))
     assert.ok(audits.filter(role=>role==='admin').length>=2,'manager reloads the independent buyer evidence')
     // An accounting correction can keep the amount and change only its
     // edition. A result spanning that cut must be withheld until reopened.
     amendment=true
     assert.equal((await desk(repeat)).status,'hold')
     assert.equal(correction,1)
+    await pastEdition()
     assert.deepEqual(await desk(repeat),after,'the same return is deducted exactly once')
     // Remove only the link to self-service, then the separate buyer line.
     f.self.abort()
@@ -323,6 +331,7 @@ test('紹介で初回を支援、本人が再注文、一部返品と別商品�
     // agreement and the independent first order are still readable.
     cancelled=true
     correction++
+    supersede()
     const reversed=await desk(repeat)
     assert.deepEqual([reversed.recognized,reversed.bookedJpy,reversed.orders[1].state,
       reversed.orders[1].bookedJpy,reversed.canPay],[1,2533,'cancelled',null,false])
