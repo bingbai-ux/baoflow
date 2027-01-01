@@ -445,9 +445,20 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     const publishers={factory:randomUUID(),delivery:randomUUID(),quotation:sale.issuerId}
     const editions={adoption:'exercise-catalog-A1',pricing:'exercise-price-P1',
       rights:'exercise-licence-G1',delivery:'exercise-shipping-D1',factory:'exercise-answer-F1',quotation:sale.revision}
-    const delivery={addressId:'exercise-initial-bulk',plans:[],invoiceTaxPercent:10,
-      deliveryPriceRevision:price.priceRevision,rates:{direct:0,taxPercent:10,inbound:null,perCarton:null,
-        perDispatch:null,cartonMonth:null,perDelivery:null}}
+    // A separate synthetic offer for two full months. No real allocation,
+    // warehouse charge or order is created by a comparison.
+    const ref={basis:'m3',locationId:'trial-location',allocationId:'trial-allocation',revision:'trial-v1'}
+    const plan={planId:'trial-last',planRevision:'trial-delivery',dispatch:'last',months:2,storage:ref}
+    const delivery={addressId:'exercise-initial-bulk',plans:[plan],invoiceTaxPercent:10,
+      deliveryPriceRevision:price.priceRevision,rates:{direct:0,taxPercent:10,inbound:100,perCarton:20,
+        perDispatch:80,cartonMonth:null,perDelivery:500},storage:{
+          ...ref,kind:'issued-customer',clientId,priceRevision,packing,planId:plan.planId,
+          planRevision:plan.planRevision,dispatch:plan.dispatch,
+          firstMonth:new Date(issued+40*86400000).toISOString().slice(0,7),validFromMs:issued,validUntilMs:issued+150*86400000,
+          charging:'month-opening',rounding:'ceil-yen-monthly',minimumScope:'line',unitJpy:2000,minimumJpy:600,freeMonths:0,
+          layout:'fixed-upright-single-pallet',maxLayers:2,lengthMm:1100,widthMm:900,usableHeightMm:1000,
+          payloadGrams:42000,allocatedPositions:[1,1],
+        }}
     const approved=structuredClone(/** @type {const} */({assignment,purpose:'purchase',revision:subject.reviewRevision,status:'approved',
       designs:[design],approval:{adopted:[{product,factory,price}],editions,publishers,inspection},
       lines:[{...delivery,catalogId,design,packingRevision,priceRevision,quoteIds:[quoteId]}]}))
@@ -601,7 +612,7 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     const shipping=publication('exercise-shipping-D1',until(2),{sku,specRevision,terms:delivery},deliveryOrigin)
     let current=upload
     const ownerSession=privateBuyer(session)
-    const bind=(login,issued=false,supply={factoryAnswer,shipping,sale,adoption})=>{
+    const bind=(login,issued=false,supply={factoryAnswer,shipping,sale,adoption},demand=undefined)=>{
       const shared=login===session?ownerSession:privateBuyer(login)
       function assign(sql,owner,id){
         requireFact(shared.owns(sql)&&same(owner,buyer)&&id===dealId,'current buyer on same private connection')
@@ -648,7 +659,7 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
             validUntil:lookupUntil,invalidated:revokeRead.signal}
         },
       }:null
-      return shared.initial(dealId,buyer.actorId,buyer.clientId,source,authority)
+      return shared.initial(dealId,buyer.actorId,buyer.clientId,source,authority,demand)
     }
     const open=login=>bind(login)
     const withIssuer=login=>bind(login,true)
@@ -678,6 +689,9 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
       [approval,...publications].every(p=>p.count()===2),'fresh initial checkout and grant')
     requireFact((await port.prepare([{item:0,quantity:101,planId:null}],'transfer')).state==='quote',
       'unapproved initial quantity is quote-only')
+    const {trialComparison}=await import('./hq-supply.mjs')
+    await trialComparison(buyer,{product,packing},issued,demand=>bind(session,false,undefined,demand))
+    requireFact((await countStored()).count===0,'comparisons never generate a purchase receipt')
     // Isolated replacements after inspection. Keep the issuer's decision
     // unchanged even when a new answer quotes exactly the same amount.
     const newAnswer=publication('exercise-answer-F2',until(1),answer,answerOrigin)

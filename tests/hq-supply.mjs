@@ -68,28 +68,17 @@ function exerciseSources({ref,orderId,order,salesId,buyerId,from,through,cutoff,
   }
 }
 
-// One stock item, its independently issued all-sites permission and the
-// customer's own declaration. Simulated issuers only. The staff reader
-// receives a publication, never the customer's session or UI input.
-async function checkDeclaration({scope,purchase,records,supply,staff,colleague,client,live=false}){
+// Shared isolated issuer for the first comparison and the later stock read.
+export async function trialUsage(scope,master,fromMs,untilMs,live=false){
   const {randomUUID}=await import('node:crypto')
-  const {readUsageStatement}=await import('../src/lib/commerce/usage.ts')
-  const {createBuyerUsageAction}=await import('../src/lib/commerce/usage-owner.ts')
-  const {issuedPurchaseSupply}=await import('../src/lib/finance/supply-records.ts')
-  const {clientId,orderId,salesId,dealId,asOf,from,itemId}=purchase
-  const {record:{master}}=await records.catalog(purchase)
-  const {record:plan}=await records.planning(purchase)
-  const {product,packing}=master
-  check(product.specification.drawing?.version==='D1'&&product.specRevision===purchase.specRevision&&
-    packing.unitsPerCarton===20&&plan.itemId===itemId,'agreed drawing and shared stock article')
-  const {sku,specRevision,unit}=product,{packingRevision}=packing
+  const {clientId}=scope,{sku,specRevision,unit}=master.product,{packingRevision}=master.packing
   const subject={clientId,sku,specRevision,unit,packingRevision}
   const key={...subject,actorId:scope.actorId}
   const consentId=randomUUID(),evidenceId=randomUUID(),consentRevision=1
   const grant=new AbortController()
   const version={consentId,evidenceId,consentRevision}
   const consent={...key,...version,active:true,purpose:'replenishment',scope:'all-sites',
-    fromMs:Date.parse(from+'T00:00:00+09:00'),untilMs:Date.parse(asOf+'T00:00:00+09:00')+86400000}
+    fromMs,untilMs}
   const permission=structuredClone(consent)
   const retained=structuredClone({scope,master})
   let state={available:true,expected:{...version,revision:0},current:null}
@@ -133,6 +122,89 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
     writes++
     if(loseReply){loseReply=false;throw Error('Synthetic lost declaration acknowledgement')}
   }}
+  return {issuer,customer,grant,consent,get state(){return state},get writes(){return writes},get consulted(){return consulted}}
+}
+
+// Independent sample publications for the same reviewed catalog edition.
+// No plan, quantity or intent is inferred from the optional estimate.
+export async function trialComparison(scope,master,issued,open){
+  const {readActualUsage}=await import('../src/lib/finance/actual-usage.ts')
+  const {readUsageStatement}=await import('../src/lib/commerce/usage.ts')
+  const {clientId,actorId}=scope,{sku,specRevision,unit}=master.product,{packingRevision}=master.packing
+  const item={clientId,sku,specRevision,packingRevision,unit}
+  const trial=await trialUsage(scope,master,issued-1,issued+3600000)
+  const day=n=>new Date(issued-n*86400000).toISOString().slice(0,10)
+  const period={from:day(4),through:day(2)}
+  const edition={...period,consentId:'trial-compare',consentRevision:1,evidenceId:'trial-ledger',revision:3,sitesRevision:2}
+  const revoked=new AbortController()
+  const row=record=>({key:{...item,actorId},record,invalidated:revoked.signal})
+  let reads=0
+  const ids=['trial-north','trial-south']
+  const source={
+    permission:async()=>row({...edition,scope:'all-sites',purpose:'quantity-comparison',
+      active:true,fromMs:issued-1,untilMs:issued+3600000}),
+    sites:async()=>row({...period,revision:2,complete:true,ids}),
+    async sales(){
+      reads++
+      return row({...edition,source:'pos',rows:ids.map((siteId,i)=>({...item,...period,siteId,complete:true,
+        lines:[{evidenceId:'trial-sale-'+i,kind:'sale',quantity:i?3:1,on:i?period.through:period.from}]}))})
+    },
+  }
+  const checkout=open({actual:(buyer,offer)=>readActualUsage(buyer,offer,source),declarations:trial.issuer})
+  const details=await checkout.inspect()
+  check(details.state==='approved'&&same(details.items[0].quantities,[100]),'one approved tier')
+  const selection={item:0,payment:'transfer',months:2,planId:'trial-last'}
+  const compare=usage=>checkout.compare({...selection,usage})
+  const first=await compare(null)
+  const estimate=first.rows?.[0]
+  check(first.state==='comparison'&&first.demand.required===null&&first.rows.length===1&&
+    estimate?.state==='estimate'&&estimate.packing.cartons===1&&estimate.goodsGrossJpy===2787&&
+    estimate.serviceNetJpy.storage===1200&&estimate.totalJpy===4877&&estimate.coverage===null,
+    'same approved tier and storage review without demand')
+  const original={period:'month',text:'30.000000'}
+  const monthly=await compare(original)
+  check(monthly.state==='comparison'&&monthly.demand.required===60&&
+    same(monthly,await compare({period:'day',text:'1'}))&&!reads&&!trial.writes,'optional all-site inputs')
+  const observed=await compare('actual')
+  check(observed.state==='comparison'&&observed.demand.source==='actual'&&observed.demand.quantity===4&&
+    observed.demand.days===3&&observed.demand.required===80&&observed.rows[0].coverage.days===75&&
+    ![...ids,actorId,clientId,edition.evidenceId,edition.consentId,'trial-allocation'].some(v=>JSON.stringify(observed).includes(v))&&
+    reads===1&&!trial.writes,'complete three calendar days across two sites without any automatic write')
+  revoked.abort()
+  const stopped=await compare('actual')
+  check(stopped.state==='comparison'&&stopped.demand.source==='unavailable'&&!stopped.rows[0].coverage&&
+    stopped.rows[0].totalJpy===4877,'withdrawn comparison data leaves prices available')
+  const empty=await checkout.statement(0,{kind:'read'})
+  check(empty.state==='read'&&empty.usage===null&&!trial.writes,'separate replenishment grant')
+  const confirmation=await checkout.statement(0,{kind:'share',version:empty.version,usage:original,agreed:true})
+  const issuedUsage=await readUsageStatement(scope,master,trial.customer)
+  check(confirmation.state==='read'&&same(confirmation.usage,original)&&trial.writes===1&&
+    issuedUsage?.statement?.quantity===30000000&&issuedUsage.statement.scale===1000000&&
+    issuedUsage.statement.period==='month','only the entered quantity is declared')
+  const end=await checkout.statement(0,{kind:'withdraw',version:confirmation.version})
+  check(end.state==='read'&&end.usage===null&&issuedUsage.invalidated.aborted&&
+    await readUsageStatement(scope,master,trial.customer)===null,'withdrawal invalidates only the estimate')
+  console.log('PASS HQ usage at checkout / One approved carton. No input, day and month, two sites over three days. Storage and goods separated. Explicit share and withdrawal only.')
+}
+
+// One stock item, its independently issued all-sites permission and the
+// customer's own declaration. Simulated issuers only. The staff reader
+// receives a publication, never the customer's session or UI input.
+async function checkDeclaration({scope,purchase,records,supply,staff,colleague,client,live=false}){
+  const {readUsageStatement}=await import('../src/lib/commerce/usage.ts')
+  const {createBuyerUsageAction}=await import('../src/lib/commerce/usage-owner.ts')
+  const {issuedPurchaseSupply}=await import('../src/lib/finance/supply-records.ts')
+  const {clientId,orderId,salesId,dealId,asOf,from,itemId}=purchase
+  const {record:{master}}=await records.catalog(purchase)
+  const {record:plan}=await records.planning(purchase)
+  const {product,packing}=master
+  check(product.specification.drawing?.version==='D1'&&product.specRevision===purchase.specRevision&&
+    packing.unitsPerCarton===20&&plan.itemId===itemId,'agreed drawing and shared stock article')
+  const {sku,specRevision,unit}=product,{packingRevision}=packing
+  const trial=await trialUsage(scope,master,Date.parse(from+'T00:00:00+09:00'),
+    Date.parse(asOf+'T00:00:00+09:00')+86400000,live)
+  const {issuer,customer,grant,consent}=trial,{consentId}=consent
+  check(consent.clientId===clientId,'one customer for declaration and stock')
   // Resolve the published item with the customer session on every request.
   // The stock owner still uses the private declaration, never the browser reply.
   const buyer=createBuyerUsageAction(async()=>client,{sku,specRevision,packingRevision},{
@@ -165,28 +237,28 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
   const share=(period,text)=>({kind:'share',agreed:true,usage:{period,text}})
   const initial=await buyer({kind:'read'})
   visible(initial,null)
-  check(state.expected.revision===0&&await readUsageStatement(scope,master,customer)===null,
+  check(trial.state.expected.revision===0&&await readUsageStatement(scope,master,customer)===null,
     'optional use starts without a quantity')
   const command=share('day','10')
   if(live){
     held(await buyer({...command,version:initial.version,agreed:false}))
     const {readOrderStockByPurchase}=await import('../src/lib/finance/delivery-balance.ts')
     const order=await readOrderStockByPurchase(staff,dealId,orderId,asOf)
-    check(writes===0&&state.current===null&&order.state==='read'&&order.ordered===100&&
+    check(trial.writes===0&&trial.state.current===null&&order.state==='read'&&order.ordered===100&&
       order.direct.accepted===60&&order.stock.onHand===30,'existing purchase independent of optional declaration')
   }
   let saved=await buyer({...command,version:initial.version})
   if(live){
-    check(saved.state==='recheck'&&writes===1,'lost acknowledgement after one save')
+    check(saved.state==='recheck'&&trial.writes===1,'lost acknowledgement after one save')
     saved=await buyer({kind:'read'})
   }
   visible(saved,command.usage)
-  check(saved.version!==initial.version&&state.expected.revision===1&&writes===1,'one edition on buyer lookup')
+  check(saved.version!==initial.version&&trial.state.expected.revision===1&&trial.writes===1,'one edition on buyer lookup')
   held(await buyer({kind:'withdraw',version:initial.version}))
-  const daily=approval(state.current)
-  const before=consulted
+  const daily=approval(trial.state.current)
+  const before=trial.consulted
   held(await read(daily,colleague))
-  check(consulted===before,'no buyer data before PO assignment')
+  check(trial.consulted===before,'no buyer data before PO assignment')
   async function confirmed(approved,days,units){
     const result=await read(approved)
     const p=result.replenishment
@@ -206,15 +278,15 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
   const first=await confirmed(daily,1,10)
   const revised=await buyer({...share('month','300'),version:saved.version})
   visible(revised,{period:'month',text:'300'})
-  check(saved.version!==revised.version&&state.expected.revision===2&&writes===2,
+  check(saved.version!==revised.version&&trial.state.expected.revision===2&&trial.writes===2,
     'revised declaration independently stored')
   held(await read(daily))
-  const monthly=approval(state.current)
+  const monthly=approval(trial.state.current)
   check(first[0]&&same(first,await confirmed(monthly,30,300)),'one rate across two independently approved editions')
   const withdrawn=await buyer({kind:'withdraw',version:revised.version})
   visible(withdrawn,null)
   held(await read(monthly))
-  check(state.expected.revision===3&&state.current===null&&writes===3,'no retained customer quantity after withdrawal')
+  check(trial.state.expected.revision===3&&trial.state.current===null&&trial.writes===3,'no retained customer quantity after withdrawal')
   if(live)console.log('PASS HQ buyer usage / public edition only, existing PO unchanged. In-memory save, lost reply, one edition on lookup, revised then withdrawn.')
   console.log(live?'PASS HQ same-day declaration / 40 received, 10 posted, 30 available. 10/day = 300/month, prior close unknown. Review only.':
     'PASS HQ declared supply / signed-in buyer, shared 30 units, 10/day = 300/month, dispatch 10 kept separate. Withdrawn or stale held.')
