@@ -71,7 +71,7 @@ function exerciseSources({ref,orderId,order,salesId,buyerId,from,through,cutoff,
 // One stock item, its independently issued all-sites permission and the
 // customer's own declaration. Simulated issuers only. The staff reader
 // receives a publication, never the customer's session or UI input.
-async function checkDeclaration({scope,purchase,records,supply,staff,colleague}){
+async function checkDeclaration({scope,purchase,records,supply,staff,colleague,live=false}){
   const {randomUUID}=await import('node:crypto')
   const {readUsageStatement,changeUsageDeclaration}=await import('../src/lib/commerce/usage.ts')
   const {issuedPurchaseSupply}=await import('../src/lib/finance/supply-records.ts')
@@ -130,17 +130,26 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague})
   const read=(approved,db=staff)=>supply(db,dealId,orderId,from,approved)
   const held=answer=>check(same(answer,{state:'held'}),'revoked or stale declaration withheld')
   const share=(period,text)=>update({kind:'share',agreed:true,usage:{period,text}})
+  if(live)check(await readUsageStatement(scope,master,customer)===null,'optional use starts without a quantity')
   share('day','10')
   const daily=approval(state.current)
+  const before=consulted
   held(await read(daily,colleague))
-  check(consulted===0,'no buyer data before PO assignment')
+  check(consulted===before,'no buyer data before PO assignment')
   async function confirmed(approved,days,units){
     const result=await read(approved)
     const p=result.replenishment
-    check(result.state==='read'&&p?.available===30&&p.dispatch.outbound===10&&p.quantity===100&&
+    check(result.state==='read'&&p?.available===30&&p.dispatch.outbound===(live?null:10)&&p.quantity===100&&
       !p.canOrder&&!p.canSend&&p.action==='review'&&p.usage.consumed===null&&
       p.usage.days===days&&p.usage.estimated===units&&p.usage.confidence==='reported'&&
       p.usage.source==='declared-estimate'&&!p.usage.recent.length,'reported demand only, outgoing stock separate')
+    if(live){
+      const {stock}=result
+      check(stock.received===40&&stock.outbound===10&&stock.consumed===null&&stock.dispatchReview?.outbound===null&&
+        p.asOf===asOf&&p.dispatch.from===from&&p.dispatch.through===from&&p.onHand===30&&p.counted===30&&
+        p.reserved===0&&p.inbound?.remaining===0&&!p.inbound.held&&!p.arrivals.length,
+      'posted dispatch included once in current count, prior close unknown')
+    }
     return [p.stockoutOn,p.reorderBy,p.quantity]
   }
   const first=await confirmed(daily,1,10)
@@ -151,7 +160,8 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague})
   update({kind:'withdraw'})
   held(await read(monthly))
   check(state.current===null,'no retained customer quantity after withdrawal')
-  console.log('PASS HQ declared supply / signed-in buyer, shared 30 units, 10/day = 300/month, dispatch 10 kept separate. Withdrawn or stale held.')
+  console.log(live?'PASS HQ same-day declaration / 40 received, 10 posted, 30 available. 10/day = 300/month, prior close unknown. Review only.':
+    'PASS HQ declared supply / signed-in buyer, shared 30 units, 10/day = 300/month, dispatch 10 kept separate. Withdrawn or stale held.')
 }
 
 export function verifyPurchaseSupply({staff,colleague,client,foreign,ref,orderId,order,other,
@@ -185,6 +195,15 @@ export function verifyPurchaseSupply({staff,colleague,client,foreign,ref,orderId
       check(ws.actorId===buyerId&&ws.companyId===clientId&&ws.deals.some(d=>d.id===dealId)&&
         ws.items.some(item=>item.id===purchase.itemId&&item.quantity_on_hand===counted),'same buyer, case and stock')
       const scope={role:'client',actorId:ws.actorId,clientId:ws.companyId}
+      // Keep the same PO, actual post-shipment version and request link.
+      // Only the separate closing exercise below uses the next day's clock.
+      const {readPurchaseSupply}=await import('../src/lib/finance/supply-records.ts')
+      const yesterday=new Date(Date.parse(through)-86400000).toISOString().slice(0,10)
+      const current=exerciseSources({ref,orderId,order,salesId,buyerId,from:yesterday,through:yesterday,
+        cutoff:through,capacity:350,live:true})(version,link,counted,used)
+      await checkDeclaration({scope,purchase:current.purchase,records:current.records,supply:readPurchaseSupply,
+        staff,colleague,live:true})
+      check(current.reads()===0,'same-day declarations never read POS')
       await checkDeclaration({scope,purchase,records,supply,staff,colleague})
       held(await supply(colleague,dealId,orderId,from,records))
       held(await supply(foreign,dealId,orderId,from,records))
