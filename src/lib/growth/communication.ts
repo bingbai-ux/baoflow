@@ -481,6 +481,7 @@ export function createCommunicationInbox(reader:CommunicationReader|null=null,id
       observe?.retain?.({current:active,reread})
       if(operations.status!=='hold'&&Object.values(current).every(value=>value===null))
         observe?.follow?.pin({current:active,reread},version)
+      check(active())
       const stopped=current.submission==='attempting'||current.submission==='unknown'||current.submission==='rejected'||
         current.arrival==='undelivered'||current.submission==='accepted'&&!current.arrival||
         current.link==='expired'||current.link==='cancelled'

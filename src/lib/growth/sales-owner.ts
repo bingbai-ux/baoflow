@@ -198,9 +198,15 @@ export function bindIssuedSales(original:DraftAssignment,read:()=>AssignedSales|
     communication:communication?async key=>{
       active()
       check(key.actorId===ownerId&&key.draftId===assignment.requestId&&same(key.target,assignment.target))
+      // The issuer may hand each read its own withdrawal signal. Keep
+      // both observations live, even when the same grant is restored.
+      const signal=current.call(source,structuredClone(assignment))
+      requireActive(signal)
+      active()
       const value=await communication(key)
       active()
-      return value&&{...value,invalidated:AbortSignal.any([revoked,value.invalidated])}
+      requireActive(signal)
+      return value&&{...value,invalidated:AbortSignal.any([revoked,signal,value.invalidated])}
     }:undefined,
   }
 }
@@ -476,6 +482,7 @@ export function createAssignedSalesCase(
     // response reconstructed on another connection still names one intake.
     const active=new Set<AbortSignal>()
     let selected:DraftAssignment|undefined
+    const {communication,current}=source
     const services=connectAssignedSales({...source,ownerId,dealId,current(a){
       selected??=structuredClone(a)
       const signal=source.current(a)
@@ -483,10 +490,20 @@ export function createAssignedSalesCase(
       active.add(signal)
       return signal
     }})
-    return {...services,verifyLookup(expected,recorded){
+    function verifyLookup(expected:CommunicationEdition,recorded:boolean){
       check(selected&&selected.target.lead.version+Number(recorded)===expected.leadVersion&&
         selected.target.evidenceVersion===expected.evidenceVersion)
       requireActive(...active)
+    }
+    return {...services,verifyLookup,async communication(login,expected){
+      const result=await services.communication(login,expected)
+      // A held delivery can still contain a receipt. Cover all assignment
+      // reads made by the registered handoff, including the final login.
+      if(result.history){
+        check(source.current===current&&source.communication===communication&&source.policy.disabled===false)
+        verifyLookup(expected,false)
+      }
+      return result
     }}
   },identify)
 }

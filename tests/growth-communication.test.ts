@@ -343,12 +343,13 @@ test('連絡原本 | 発行元不明は受付まで。原受付・配信番号�
   assert.deepEqual(await check(),denied)
 })
 
-function salesDesk({reader,ownerDb,identify}:ReturnType<typeof exercise>,communication:AssignedSales['communication']){
+function salesDesk({reader,ownerDb,identify}:ReturnType<typeof exercise>,communication:AssignedSales['communication'],
+  current?:AssignedSales['current']){
   const assigned=new AbortController()
   const assignment={ownerId:actorId,reviewerId:reviewer.actorId,target,requestId:key.draftId}
   const forbidden=async():Promise<never>=>assert.fail('受付の照会だけ')
   const source:AssignedSales={
-    ownerId:actorId,dealId,db:{...ownerDb,transaction:run=>run(ownerDb)},current:()=>assigned.signal,
+    ownerId:actorId,dealId,db:{...ownerDb,transaction:run=>run(ownerDb)},current:current??(()=>assigned.signal),
     policy:pilot,planner:mockPlanner,evidence:forbidden,budget:forbidden,expense:forbidden,delivery:null,
     communication,
   }
@@ -386,6 +387,30 @@ test('営業受付 | 担当の発行元を直接接続。受付だけでは到�
   assert.equal(guards[0].current(),false)
   assert.deepEqual(await read(),denied)
   assert.equal(s.reads,4)
+})
+
+test('G04/K06 | 最終引取照会で最初の任命が失効したら、同じ版に復帰していても受付を伏せる',async()=>{
+  const session=exercise(),{reader,s}=session
+  s.submission='accepted'
+  s.evidence={...s.evidence,attempt}
+  const grants:AbortController[]=[]
+  const handoff=reader.salesResult
+  reader.salesResult=async deal=>{
+    const result=await handoff(deal)
+    // The original server binding and second read are still active.
+    if(s.reads===2)grants[1]?.abort()
+    return result
+  }
+  const {read}=salesDesk(session,{attribution:reader.original},()=>{
+    const grant=new AbortController()
+    grants.push(grant)
+    return grant.signal
+  })
+  assert.deepEqual(await read(),denied)
+  assert.deepEqual(grants.map(row=>row.signal.aborted),[false,true,false])
+  const fresh=await read()
+  assert.ok('history' in fresh)
+  assert.deepEqual(fresh.history,{...empty,submission:'accepted'})
 })
 
 test('G04/K06 | 発行元が未登録なら担当本人の受付と送信記録を照合。権限・版・登録の変更時は非開示',async()=>{
@@ -638,6 +663,9 @@ test('営業受付 | 工場リンクと発注・投稿を独立照合。対応�
     orderId:id(906),factoryId:id(905),linkId:id(907),communication_id:id(910),updatedAt:date(41)}
   const link={...restrictions,state:'review',next:'案件の連絡履歴を確認',history:{...empty,link:'created'}}
   assert.deepEqual(await salesDesk(session,{attribution}).read(),link)
+  s.evidence={...s.evidence,recorded:{...factory,orderId:id(979)}}
+  assert.deepEqual(await salesDesk(session,{attribution}).read(),denied)
+  s.evidence={...s.evidence,recorded:factory}
   let record:Awaited<ReturnType<NonNullable<CommunicationIssuers['linkMatch']>>>=null,reads=0
   const source:Pick<CommunicationIssuers,'attribution'|'linkMatch'>={attribution,linkMatch:async scope=>{
     assert.deepEqual(scope,key)
