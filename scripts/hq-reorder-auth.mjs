@@ -33,12 +33,18 @@ replaceOnce(received,`${received}
   const {readPackingCheck}=await import('../../src/lib/product/packing-check')
   const packRef={dealId,companyId:company,agreementId:contract.id,quoteId:quote.id,orderId,specRevision:restored.spec_revision}
   const staffCheck=await readPackingCheck(staff,packRef)
+  const pageKey={id:dealId,order:orderId}
+  if(!isDeepStrictEqual(await readPackingCheck(staff,pageKey),staffCheck))
+    throw Error('Production order and explicitly pinned carton disagree')
   const packHold={state:'held',manufacture:false,purchase:false}
   if(!isDeepStrictEqual(staffCheck,{...packHold,state:'${original?'mismatch':'match'}',unit:'個',requested:${packing},reply:20,ordered:20}))
     throw Error('Unexpected packing comparison')
   if(!isDeepStrictEqual(await readPackingCheck(foreign,packRef),packHold) ||
+     !isDeepStrictEqual(await readPackingCheck(foreign,pageKey),packHold) ||
+     !isDeepStrictEqual(await readPackingCheck(staff,{...pageKey,order:uuid()}),packHold) ||
      !isDeepStrictEqual(await readPackingCheck(staff,{...packRef,specRevision:save.spec_revision}),packHold))
     throw Error('Stale or unrelated packing must be held')
+  console.log('PASS HQ production page / selected order matched six pinned references. Foreign login and different order held.')
   console.log('PASS HQ packing / requested ${packing}, quoted and purchased in cartons of 20. No approval, unrelated and stale held.')`)
 
 if(!original){

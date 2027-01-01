@@ -69,11 +69,33 @@ export async function verifyOrderStock({staff,client,foreign,orderId,company,dea
   const p_lines=header.shipment_request_items.map(l=>[l.id,l.item_id,l.quantity])
   await read(staff.rpc('phase1_confirm_shipment',{p_id:header.id,p_lines}),'confirm shipment')
   check(same(opened,await snapshot()) && same(await view(),expected(10)),'reserve exactly once')
+  // Freeze this synthetic business day and observe the posted movements
+  // at the next UTC cutoff. No real future inventory or consumption inferred.
+  const plus=(date,n)=>new Date(Date.parse(date)+n*86400000).toISOString().slice(0,10)
+  const through=[today,new Date().toLocaleDateString('sv-SE',{timeZone:'Asia/Tokyo'})].sort().at(-1)
+  const cutoff=plus(through,1)
+  const dispatch=async(version,asOf,from,count,reserved)=>{
+    const result=await readOrderStock(staff,ref,asOf,version,from)
+    const stock=result.stock,review=stock?.dispatchReview,usage=review?.usage
+    check(result.state==='read' && stock.reserved===reserved && stock.consumed===null && stock.counted===null &&
+      review?.from===from && review.through===plus(asOf,-1) && review.outbound===count &&
+      usage.state==='unknown' && usage.source===null && usage.confidence==='unknown' && usage.action==='review' &&
+      usage.stockoutOn===null && usage.reorderBy===null && usage.quantity===null && usage.reason,
+      'dispatch is not usage or authority to reorder')
+    const {dispatchReview,...balance}=stock
+    check(same({...result,stock:balance},expected(reserved,!reserved)) && dispatchReview===review,
+      'stock movement must agree with the unextended receipt')
+  }
+  await dispatch(opened,cutoff,today,0,10)
   for(let attempt=0;attempt<2;attempt++){
     await read(staff.rpc('ship_shipment_request_atomic',{p_request_id:header.id}),'ship or recover')
     const next=await snapshot()
     check(same(await view(next),expected(0,true)),'outbound and released hold')
+    await dispatch(next,cutoff,today,10,0)
+    // A stock snapshot after the requested cutoff cannot prove a prior zero.
+    await dispatch(next,today,plus(today,-1),null,0)
   }
   held(await view())
+  console.log('PASS HQ dispatch / 0 held-as-shipped, 10 posted once after close, earlier count unknown. Physical count, usage and reorder quantity unknown.')
   console.log('PASS HQ split stock / 100 ordered, direct 60 including 1 reinspected, warehouse 40, held 10, outbound 10 once, 30 left. No consumption, no actual count.')
 }

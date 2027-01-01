@@ -312,7 +312,15 @@ async function runJourney(ctx,after){
   let pending,issued,issuer
   let available=true,lookups=0,saves=0
   let joined=0,clockReads=0
-  const lookup=()=>readCustomerReorderReceipt(()=>active,dealId,transact)
+  let connected=true,cancelAt=null
+  const customer=()=>{
+    if(cancelAt!==null && lookups===cancelAt){
+      cancelAt=null
+      issued.status='cancelled'
+    }
+    return active
+  }
+  const lookup=()=>readCustomerReorderReceipt(customer,dealId,transact)
   const transact=async(owner,sourceId,run)=>{
     verify(same(owner,buyer) && sourceId===dealId,'bound owner and delivered case')
     const record=await originals(ctx)
@@ -332,12 +340,12 @@ async function runJourney(ctx,after){
             requestId:pending.requestId,proof:pending.proof}
           saves++
         },
-        async readIssued(scope,id,target){
+        readIssued:connected?async(scope,id,target)=>{
           verify(same(scope,buyer) && id===dealId && target===caseId,'server receipt assignment')
           lookups++
           if(!available)return null
           return issued?{count:1,rows:[{...issued}]}:{count:0,rows:[]}
-        },
+        }:undefined,
         records:{deal:d,agreement:a,offer:o,quote:q,variant:v,purchase:f},
         basis:async(scope,id)=>same(scope,buyer) && id===dealId?structuredClone(initial.basis):null,
         agreedLine:async(scope,ref)=>same(scope,buyer)&&same(ref,signed.ref)?signed:null,
@@ -355,7 +363,7 @@ async function runJourney(ctx,after){
   }
   const session={after}
   const bind=(id=dealId)=>{
-    const port=bindCustomerReorder(()=>active,id,transact)
+    const port=bindCustomerReorder(customer,id,transact)
     return {...port,async prepareRecovery(requestId,fingerprint){
       const proof=await port.prepareRecovery(requestId,fingerprint)
       verify(proof && !pending && !issuer && id===dealId,'fresh server confirmation')
@@ -429,6 +437,11 @@ async function runJourney(ctx,after){
   // previous session nor its IndexedDB inquiry is an input to lookup().
   const expected={state:'review',requestId:before[0].draft.requestId,dealId:caseId,
     fingerprint:before[0].draft.fingerprint}
+  connected=false
+  const absentReads=lookups
+  verify(same(await lookup(),{state:'held'}) && !await bind().recover(inquiry) &&
+    !await issuer.status(requestId) && lookups===absentReads,'no issuer service, no recovery from device alone')
+  connected=true
   available=false
   verify(same(await lookup(),{state:'held'}),'issuing record unavailable')
   available=true
@@ -444,11 +457,16 @@ async function runJourney(ctx,after){
   verify(actions('status')===1 && actions('recover')===1 && actions('accept')===1 &&
     actions('inspect')===1 && same(before,await saved()),'read-only recovery')
   await v.fits()
-  issued.status='cancelled'
+  // Simulate a single cancellation just when the delivery reader reopens
+  // the customer's connection after first seeing an accepted receipt.
+  const initialReads=lookups
+  cancelAt=initialReads+1
+  verify(!await bind().recover(inquiry) && cancelAt===null && issued.status==='cancelled' &&
+    lookups===initialReads+2,'cancelled during the last customer check')
   verify(same(await lookup(),{state:'held'}) && !await bind().recover(inquiry) &&
     !await issuer.status(requestId),'cancellation holds all receipt routes')
   verify(saves===1 && same(before,await saved()),'no retransmission or draft change after cancellation')
-  console.log('PASS HQ receipts / fresh login used original case only, missing issuer held, cancellation held 3 routes. Synthetic issuer, 1 save, 0 resends.')
+  console.log('PASS HQ receipts / fresh login by original case. Missing issuer service and cancellation held all 3 routes. Cancellation during final customer read detected. Synthetic issuer, 1 save, 0 resends.')
   await verifyOriginal()
   verify(!((await active.auth.signOut({scope:'local'})).error),'end synthetic session')
   console.log('PASS HQ reorder / 2 independent customer logins, 3 inspected plans, 1 signed line at 20 units/carton, 1 offline draft, 1 lost reply, 1 lookup, 0 resends. Old order unchanged.')
