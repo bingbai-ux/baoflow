@@ -134,6 +134,9 @@ export async function verifyOrderStock({staff,client,foreign,orderId,company,dea
       same(review.pending,{asOf:cutoff,requestCount,requested,bookShortfall}) &&
       review.usage.state==='unknown' && review.usage.quantity===null && review.usage.action==='review',
     'pending demand and recorded stock must remain distinct')
+    const {reason}=review.usage
+    check(reason.includes(today+'～'+review.through) && /実棚.*使用量.*所要日数.*入荷予定/.test(reason) &&
+      reason.includes('帳簿上の残数が不足')===(bookShortfall>0),'distinguish missing evidence from a shortfall')
   }
   const first=await requestUnits(4)
   await reserve(first)
@@ -147,6 +150,7 @@ export async function verifyOrderStock({staff,client,foreign,orderId,company,dea
   check(cancelled.status==='cancelled','withdrawn before reservation')
   await demand(19,0,0,0)
   check(same(posted,await snapshot()),'requests alone do not move inventory')
+  console.log('PASS HQ usage / missing count, usage period, lead times and arrivals distinguished from book shortfall.')
   console.log('PASS HQ demand / 30 on hand, 4 held, 31 requested, gap 5. Reserving 15 keeps gap 5. Withdrawing 16 clears gap. Reorder and consumption unknown.')
   held(await view())
   console.log('PASS HQ two receipts / pending and partial held, twice 20 posted once each to the same item')
