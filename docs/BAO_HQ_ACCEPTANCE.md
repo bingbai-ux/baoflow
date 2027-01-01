@@ -680,15 +680,15 @@ node --import tsx --test --test-concurrency=1 tests/hq-file.integration.mjs test
 
 ### 営業の引取と次の対応
 
-**画面判断待ち**　営業本人が審査済みの未送信原稿を読み、「原稿を引き取る」→次の対応と期限を調整→「相談に記録する」。応答が途切れた場合は「元の受付を確認」へ。[企画提案](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8286707034)の担当者・同意・原稿版と、予定保存の可否を区別する観点は判断材料。画面承認や実装指示は未受領。従来の一覧11項目と再注文見本は変更しない。
+**修正版を提示、画面判断待ち**　[企画012](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8286707034)と[開発指示](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8287141066)を反映。担当本人・同意・原稿版・未送信を主操作の前で確認。「原稿を引き取る」→対応と期限を調整→「相談に記録する」。原稿の引取と予定の保存を分けた。
 
-本人判断の対象は[R89の再現手順](#r89で移管した営業見本の再現)で作成した版（SHA-256 `10f8e309cbee316991025836fc73cd561dd55ff1bd7773df07b4238d49bd1272`）。現在の結合版で生成したHTMLの識別値は上の再開手順に記載。3つの画像が一致しても承認に読み替えない。入力は読み込み直すと消え、実案件の登録・送信、報酬や公開は含まない。
+本人判断の対象は[営業の修正版](#営業の修正版の再現)（SHA-256 `7a7951243b881d5df326acc22a517f334aaf382033ee6d782f8dde8a6dc2067d`）。「応答の中断・担当変更を試す」で中断を選ぶと、予定は保存未確認。「元の受付を確認」で登録した内容へ戻る。担当変更・連絡停止で旧原稿と操作を隠す。入力は再読込で消える。実際の引取・記録・送信・公開は含まない。
 
 | 画面 | 幅 | SHA-256 |
 |---|---|---|
-| [審査済みの原稿を引き取る](hq-sales/review-wide.png) | 1280px | `62aa4252a0eb0dc282a483c2a88fd912687087eff234a6399d467badb0dbf46b` |
-| [次の対応と期限を記録](hq-sales/plan-mobile.png) | 390px | `7ced635032e372a2994b4ff205183614265af07ad6cdb4295d3934bc185d3857` |
-| [応答がない場合の再照会](hq-sales/lookup-mobile.png) | 390px | `c975a7bf1526a6ca3917fe86580a46a0e21584886db554de1d316c516e96deab` |
+| [審査済みの原稿を引き取る](hq-sales/review-wide.png) | 1280px | `27877a69e84fdec0727b6662be3cdbec7f36c6c2a34ecee801ebaa7ac1e0faf9` |
+| [次の対応と期限を記録](hq-sales/plan-mobile.png) | 390px | `bc4e57a4178e18b5fb156e5696747b7e74fe5cc49af01f5ee808115daf2e5e9c` |
+| [応答がない場合の再照会](hq-sales/lookup-mobile.png) | 390px | `e7edc434d299c23dafd2a3d71e8295fcb24744856a2f3ef19806b2d425632a17` |
 
 設計の根拠は [ClickUp](https://mobbin.com/screens/c01a5abf-c7f3-43bb-b59a-7f7420e4b313) の履歴、[Bonsai](https://mobbin.com/screens/d14efc6e-ca9a-433b-97fc-f74bf231e4d4) の作業と詳細の分離、[担当を示すカード](https://21st.dev/@shadcnspace/components/card-11)。既存の部品と配色で担当と主操作を1つずつ示し、履歴を横または下に残した。外部コードや画像の転載なし。
 
@@ -730,23 +730,23 @@ node scripts/hq-reorder-auth.mjs --purchase
 
 担当の作業場所は[引受記録](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8276303562)を参照。#9・#11の対象限定差分は別担当が確認し、未登録の旧割当や原稿が別の取得処理へ混ざる経路を切り分けた。初回と再注文の照会許可、監督切断後の再取得停止は別担当が確認。上記の既存Draftに限定。共有環境の変更、新しい台帳・別キュー、広域ロック、権限の付与なし。  [集客の合意](https://github.com/bingbai-ux/baoflow/issues/14#issuecomment-8277401413)では#16が元依頼・版・独立審査と成果、#11を兼任する#16が既存受付・試行番号・完了、#15が統合と独立レビューを担当。#9の本人・相談・許諾は参照のみ。集客は制作番号と元相談を分けて照合する。 #15 は確定直前の移管、別担当、旧試行、応答喪失後の照会と任命差替えを確認。#16 は確定命令の送信直前まで取消信号に従い、結果が不明なら接続を廃棄。送信後も任命・使用許可の固定を維持する正式な提供元と、結果不明の原依頼を再接続後も保持する仕組みは別途必要。
 
-### R89で移管した営業見本の再現
+### 営業の修正版の再現
 
-R88は #15 単体で #16 試験用依存の解決に失敗。営業見本を #16 の `tests/previews/growth-sales.tsx` に移し、#15 で結合時だけ選択。R89 は下記各版の独立した作業場所で `npm run typecheck` が成功。baoflow の開発プレビューで同じ版の状態を照合した。
+[R89の旧版](https://github.com/bingbai-ux/baoflow/blob/11074f680c5698bc516ad9202f4333d69e32ad81/docs/BAO_HQ_ACCEPTANCE.md#L733)と同じカードと主操作を維持。#16 の `tests/previews/growth-sales.tsx` を #15 の見本にだけ接続。既存の相談経路に新しい画面を追加していない。
 
-- #15 `a10b2e38c115cd4b7434655ad9aa0c78ae62b6a3`　`dpl_8BZtHw27FMHVYKtTZo8C8YKW6nAx` READY
-- #16 `f0ad2c314d2b88787c7a152e90615dc22012aebd`　`dpl_DRZRhJPUUYNbfxr58mWw9udjHB7q` READY
+- #15 `fc9d13b790c3f5c1ef6288199f02a4a4ed23ecd2`、#16 `57f8cdaf8d5170a7bc6186b2caf962ae6cb09eb5`。生成・操作した結合版 `14dfb6653962a85f9a1a3493840a0a488bd6783f`。
+- 390px・1280pxで保存したHTMLを直接操作。390pxは担当変更と停止を試した後、再度引き取り、1月8日に変更して予定の保存応答を中断。再照会で同じ予定を確認。実機と初見での理解は未確認。
 
-R89 の #15 で次を実行。すべての版の履歴と固定依存が必要。生成したHTMLをローカルで開く。R88 の手順は[旧受入表](https://github.com/bingbai-ux/baoflow/blob/9589bd7782dd78bb09052aefb612b8a737454d46/docs/BAO_HQ_ACCEPTANCE.md#L620)に保持。開発環境の準備完了から画面承認・実利用の結果は判定しない。
+固定した #15 で次を実行する。出力されたHTMLをローカルで開く。上記画像は同じ `--workspace` の `tests/hq-sales-handoff.integration.mjs` に `BAO_HQ_SALES_HTML` と `BAO_PREVIEW_OUTPUT` を指定して撮影した。
 
 ```sh
 set -eu
-test "$(git rev-parse HEAD)" = a10b2e38c115cd4b7434655ad9aa0c78ae62b6a3
-set -- $(git rev-parse 2edd86465 d9e471199 23e909c58 f0ad2c314 9d8b03655)
-test "$(node scripts/hq-review.mjs --tree "$@")" = "Gate a10b2e38c115cd4b7434655ad9aa0c78ae62b6a3 tree fd2f0c88a601f9ea6c8777c65729276d31d6fdc3"
+test "$(git rev-parse HEAD)" = fc9d13b790c3f5c1ef6288199f02a4a4ed23ecd2
+set -- $(git rev-parse 78129bdf6 67900c20f 273effc44 57f8cdaf8 9d8b03655)
+test "$(node scripts/hq-review.mjs --tree "$@")" = "Gate fc9d13b790c3f5c1ef6288199f02a4a4ed23ecd2 tree 14dfb6653962a85f9a1a3493840a0a488bd6783f"
 out=$(mktemp -d)
-node scripts/hq-review.mjs --sales "$@" "$out/BAO-Sales-Handoff.html"
-test "$(shasum -a 256 "$out/BAO-Sales-Handoff.html" | cut -d " " -f 1)" = 10f8e309cbee316991025836fc73cd561dd55ff1bd7773df07b4238d49bd1272
+node scripts/hq-review.mjs --sales "$@" "$out/BAO-Sales-Review.html"
+test "$(shasum -a 256 "$out/BAO-Sales-Review.html" | cut -d " " -f 1)" = 7a7951243b881d5df326acc22a517f334aaf382033ee6d782f8dde8a6dc2067d
 ```
 
 ### 全社改善と工場比較の企画
