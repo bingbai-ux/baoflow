@@ -6,7 +6,7 @@ import { readFile, mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-export type Preview = 'product' | 'commerce' | 'finance' | 'growth' | 'handoff' | 'hq-history' | 'hq-sales'
+export type Preview = 'product' | 'commerce' | 'finance' | 'growth' | 'handoff' | 'hq-history' | 'hq-sales' | 'hq-creative'
 const styles = ['design-system/fc-tokens.css', 'src/styles/workspace.css', 'src/styles/task-guidance.css']
 const reset = `*{box-sizing:border-box}body,h1,h2,h3,p,ul,ol,dl,dd,figure{margin:0}
   button,select,input,textarea{font:inherit;color:inherit}button:enabled,summary{cursor:pointer}
@@ -59,7 +59,7 @@ async function historyScreen(withRecipient=false){
 
 export async function previewHtml(name: Preview, recipient=false) {
   if(recipient)assert.equal(name,'hq-history')
-  if (!['product','commerce','finance','growth','handoff','hq-history','hq-sales'].includes(name)) throw Error('Unknown exercise')
+  if (!['product','commerce','finance','growth','handoff','hq-history','hq-sales','hq-creative'].includes(name)) throw Error('Unknown exercise')
   // Only the explicit integration run needs the five independent review branches.
   const history=name==='hq-history'
   const screens = history ? await historyScreen(recipient) : name === 'handoff' ? `import Product,{blankShape} from './tests/previews/product'
@@ -82,7 +82,7 @@ export async function previewHtml(name: Preview, recipient=false) {
     }
     const screens={Product,Materials:MaterialStudy,Commerce,ReceiptCheck,Finance,Overview,Growth,makeUsage,Sites:()=> <Enterprise prepare={prepareSites}/>}` : 'const screens={}'
   const start = `import {createRoot} from 'react-dom/client'
-    import View from './tests/previews/${name==='hq-sales'?'growth-sales':name}'
+    import View from './tests/previews/${name==='hq-sales'?'growth-sales':name==='hq-creative'?'growth-creative':name}'
     ${screens}
     createRoot(document.getElementById('root')).render(<View {...screens}/>)`
   const result = await build({
@@ -108,7 +108,7 @@ export async function previewHtml(name: Preview, recipient=false) {
   const mark=name==='handoff'||history?'':`<header class="preview-bar"><span aria-hidden="true" class="login-mark">B</span><strong>BAO Connect</strong>
   <span>模擬データ · 外部送信なし</span></header>`
   return `<!doctype html><html lang="ja"><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="${policy}">
-  <meta name="viewport" content="width=device-width,initial-scale=1"><title>BAO Connect · ${history?'再注文の見本':name==='hq-sales'?'営業の引取と次の対応':'検証用'}</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1"><title>BAO Connect · ${history?'再注文の見本':name==='hq-sales'?'営業の引取と次の対応':name==='hq-creative'?'原稿の再審査':'検証用'}</title>
   <style>${[reset,...sheets,...extra].join('\n').replace(/<\/style/gi,'<\\/style')}</style>
   <body class="preview">${mark}<div id="root"></div>
   <script>${script.text.replace(/<\/script/gi,'<\\/script')}</script></body></html>`
@@ -118,8 +118,8 @@ type Snapshot = (suffix:string, fullPage?:boolean)=>Promise<void>
 export async function withPreview(name: Preview, width: number, run:(page:Page,snap:Snapshot)=>Promise<void>) {
   const html = await previewHtml(name)
   // Capture the distributed file itself when producing the joint sign-off images.
-  const file=name==='handoff'?process.env.BAO_HQ_PREVIEW_HTML:undefined
-  if(file)assert.ok(file.endsWith('.html')&&await readFile(file,'utf8')===html,'Unexpected handoff file')
+  const file=name==='handoff'?process.env.BAO_HQ_PREVIEW_HTML:name==='hq-creative'?process.env.BAO_HQ_CREATIVE_HTML:undefined
+  if(file)assert.ok(file.endsWith('.html')&&await readFile(file,'utf8')===html,'Unexpected preview file')
   const local=file?pathToFileURL(file).href:null
   const browser = await chromium.launch({channel:'chrome',headless:true,args:[
     '--disable-background-networking','--disable-component-update','--host-resolver-rules=MAP * ~NOTFOUND',

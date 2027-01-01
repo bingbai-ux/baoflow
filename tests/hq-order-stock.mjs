@@ -376,13 +376,29 @@ export async function verifyPairStock({staff,colleague,client,foreign,company,de
   const first=await (await schedule(issued[0],80)).post()
   const second=await (await schedule(issued[1],100)).post()
   check(first!==second,'one dedicated stock item for each PO')
-  const remaining=await schedule(issued[0],20,first)
+  const original=await schedule(issued[0],20,first)
   const inventory=()=>Promise.all([first,second].map(async id=>stockVersion(await read(staff.from('inventory_items')
     .select('id,client_id,deal_id,unit,quantity_on_hand,cartons_on_hand,cartons_verified,updated_at')
     .eq('id',id).eq('deal_id',dealId).eq('client_id',company).single(),'dedicated inventory'))))
   const pending=await inventory()
-  await verify(pending,remaining.arrival)
-  check(same(await inventory(),pending),'pending check changed no stock')
+  // Only edit this exercise's unposted PO line, with the same updates as
+  // #9's updateInboundField and cancelInboundShipment. A stale edit must fail.
+  async function revise(arrival,eta){
+    check(arrival.shipmentId===original.arrival.shipmentId,'original open consignment only')
+    const change=eta===null?{status:'cancelled'}:{eta_date:eta}
+    const row=await read(staff.from('inbound_shipments').update(change)
+      .eq('id',arrival.shipmentId).eq('purchase_order_id',issued[0].id).eq('client_id',company).eq('deal_id',dealId)
+      .eq('status','in_transit').eq('updated_at',arrival.updatedAt).is('received_at',null)
+      .select('updated_at,status,eta_date,received_at').single(),'revise open consignment')
+    check(row.updated_at && row.updated_at!==arrival.updatedAt && row.received_at===null &&
+      (eta===null?row.status==='cancelled':row.status==='in_transit' && row.eta_date===eta),'updated plan only')
+    return {...arrival,updatedAt:row.updated_at}
+  }
+  await verify(pending,original.arrival,revise)
+  check(same(await inventory(),pending),'delay and cancellation changed no stock')
+  const remaining=await schedule(issued[0],20,first)
+  check(remaining.arrival.shipmentId!==original.arrival.shipmentId && same(await inventory(),pending),
+    'new replacement plan without posting')
   check(await remaining.post()===first && await remaining.post()===first,'same receipt retry')
   const posted=await inventory()
   check(same(posted[1],pending[1]),'second PO untouched by first receipt')
@@ -390,7 +406,7 @@ export async function verifyPairStock({staff,colleague,client,foreign,company,de
   const month=previousMonth(today)
   for(const {orderId} of orders)await storageHeld(staff,dealId,orderId,month,today,'sales')
   check(same(await inventory(),posted),'POS correction changed no stock')
-  console.log('PASS HQ sales pair / #9 issued 100 each, received 80 + 20 once and 100. '+
+  console.log('PASS HQ sales pair / #9 issued 100 each. 20 delayed, cancelled, unplanned, replaced. Received 80 + 20 once and 100. '+
     'Synthetic close, grants, counts and POS 8 and 5 to 7 only. No reorder or accounting authority.')
 }
 

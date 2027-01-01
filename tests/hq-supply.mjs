@@ -9,7 +9,7 @@ function check(ok,stage){
   if(!ok)throw Error('HQ purchase supply: '+stage)
 }
 
-function exerciseSources({ref,orderId,order,salesId,buyerId,from,through,cutoff,capacity}){
+function exerciseSources({ref,orderId,order,salesId,buyerId,from,through,cutoff,capacity,warningDays=7}){
   const {dealId,clientId}=ref
   check(orderId!==dealId && order.quantity===100 && order.quantity_unit==='個' &&
     order.variant_id && order.spec_revision && order.agreement_revision && order.specification?.template==='cup' &&
@@ -26,7 +26,7 @@ function exerciseSources({ref,orderId,order,salesId,buyerId,from,through,cutoff,
     outerMm:{length:300,width:300,height:300},grossGrams:10000,
     basis:{kind:/** @type {const} */('approved'),reference:'exercise-carton-'+capacity}}
   const variantId=order.variant_id,agreementRevision=order.agreement_revision
-  return (version,link,counted,used,revision=1)=>{
+  return (version,link,counted,used,revision=1,confidence='tentative')=>{
     const pending=link && 'shipmentId' in link
     check(version.client===clientId && version.deal===dealId && version.unit===product.unit &&
       version.quantity===counted,'expected client and inventory stage')
@@ -56,9 +56,9 @@ function exerciseSources({ref,orderId,order,salesId,buyerId,from,through,cutoff,
       // Only confidence is supplied here. The arrival date, quantity and
       // posting status must come from the selected PO's own shipment.
       receiving:source({ordersVerified:true,
-        confirmations:pending?[{...holding,...link,orderId,confidence:'tentative'}]:[]}),
+        confirmations:pending?[{...holding,...link,orderId,confidence}]:[]}),
       planning:source({...holding,asOf:cutoff,consentActive:true,consentId,revision,safetyUnits:4,
-        minimumUnits:100,multiple:20,warningDays:7,coverDays:2,
+        minimumUnits:100,multiple:20,warningDays,coverDays:2,
         leadDays:{approval:0,artwork:0,production:3,inspection:0,freight:4,customs:1,local:1,buffer:0}}),
       usage:async()=>{reads++;return usage()},
     }
@@ -112,10 +112,12 @@ export function verifyPairSupply({staff,colleague,client,foreign,ref,salesId,buy
   const supply=readCaseAtClose(cutoff)
   check(typeof supply==='function','expected the case supply reader')
   const [first,second]=orders
+  // UTC and Tokyo may span two observation days. Include both possible
+  // depletion dates for the first PO (up to 25 days at four units/day).
   const [a,b]=orders.map(({id:orderId,snapshot:order},i)=>
-    exerciseSources({ref,orderId,order,salesId,buyerId,from,through,cutoff,capacity:i?400:350}))
+    exerciseSources({ref,orderId,order,salesId,buyerId,from,through,cutoff,capacity:i?400:350,warningDays:i?7:18}))
   const held=result=>check(same(result,{state:'held'}),'missing, stale or crossed evidence must remain unknown')
-  return async (versions,arrival)=>{
+  return async (versions,arrival,revise)=>{
     const counted=arrival?80:100
     const one=a(versions[0],arrival,counted,8)
     const two=b(versions[1],null,100,5)
@@ -137,7 +139,43 @@ export function verifyPairSupply({staff,colleague,client,foreign,ref,salesId,buy
       const expected=order===first && arrival?[{quantity:20,eta:cutoff,confidence:'tentative'}]:[]
       check(same(p.arrivals,expected),'posted receipt cannot remain a forecast arrival')
     }
-    if(arrival)return
+    const primary=find(view,first.id).replenishment
+    if(arrival){
+      const days=(Date.parse(cutoff)-Date.parse(from))/86400000
+      const after=n=>new Date(Date.parse(cutoff)+n*86400000).toISOString().slice(0,10)
+      const without=after(10*days),withArrival=after(Math.floor(100*days/8))
+      check((days===1 || days===2) && primary.inbound?.remaining===20 && primary.inbound.confirmed===0 &&
+        primary.tentativeUnits===20 && primary.stockoutOn===without,'tentative units excluded from stockout')
+      const inspect=async link=>{
+        const current=a(versions[0],link,80,8,1,'confirmed')
+        const result=await read(staff,two.records,current.records)
+        check(result.state==='read' && result.orders.length===2 && current.reads()===2 &&
+          same(find(result,second.id),find(view,second.id)),'no change to second PO')
+        const row=find(result,first.id),p=row?.replenishment
+        check(row?.stock.received===80 && row.stock.onHand===80 && row.stock.outbound===0 &&
+          p?.counted===80 && p.available===80 && p.usage.consumed===8 && p.inbound?.remaining===20 &&
+          p.canOrder===false && p.canSend===false,'forecast did not post, order or send')
+        return {p,records:current.records}
+      }
+      const due=await inspect(arrival)
+      check(due.p.inbound.confirmed===20 && due.p.stockoutOn===withArrival &&
+        same(due.p.arrivals,[{quantity:20,eta:cutoff,confidence:'confirmed'}]),'only confirmed arrival changes coverage')
+      const eta=after(26)
+      const late=await revise(arrival,eta)
+      held(await read(staff,two.records,due.records))
+      const delayed=await inspect(late)
+      check(delayed.p.stockoutOn===without && delayed.p.reorderBy===primary.reorderBy &&
+        same(delayed.p.arrivals,[{quantity:20,eta,confidence:'confirmed'}]),'late arrival no longer covers early shortage')
+      await revise(late,null)
+      held(await read(staff,two.records,delayed.records))
+      const {p}=await inspect(null)
+      check(!p.arrivals.length && p.inbound.cancelledCount===1 && p.inbound.confirmed===0 &&
+        p.inbound.unplanned===20 && p.inbound.held && p.stockoutOn===null && p.reorderBy===null &&
+        p.quantity===null && p.deadlinePassed===null,'cancelled balance unplanned, decision unknown')
+      return
+    }
+    check(primary.inbound?.cancelledCount===1 && primary.inbound.remaining===0 && primary.inbound.unplanned===0 &&
+      !primary.inbound.held && primary.quantity!==null,'replacement posted once, no arrival outstanding')
     held(await read(staff,null))
     held(await read(staff,one.records,two.records))
     held(await read(staff,{...two.records,warehouse:one.records.warehouse}))

@@ -10,6 +10,7 @@ import {createInterface} from 'node:readline'
 import {join} from 'node:path'
 import {checkDocker,testEnv} from '../scripts/local-supabase-stack.mjs'
 import {bindPortalReorder} from '../src/lib/commerce/portal-reorder.ts'
+import {bindOwnerCheckout,checkoutBuyerSql} from '../src/lib/commerce/checkout-originals.ts'
 import {stableStamp} from '../src/lib/commerce/checkout.ts'
 import {beginDelivery} from '../src/lib/commerce/delivered-source.ts'
 import {createOwnerPortalAction,createOwnerPortalIssuer,createPortalOwnerSource,portalBuyerSql,portalOrderSql} from '../src/lib/commerce/portal-originals.ts'
@@ -82,8 +83,8 @@ function pairSql(a,values){
     ${draft===null?'null':json(draft)},${issued===null?'null':json(issued)})`
 }
 const readPair=a=>pairSql(a,[a.sourceId,a.dealId,'read',null,null,null])
-function start(a){
-  return `begin isolation level read committed;
+function start(a,readOnly=false){
+  return `begin isolation level read committed${readOnly?' read only':''};
     set local statement_timeout='10s'; set local idle_in_transaction_session_timeout='16s';
     set local request.jwt.claim.sub='${a.actorId}';
     select to_jsonb(auth.uid()=${uuid(a.actorId)} and public.my_client_id()=${uuid(a.clientId)})`
@@ -320,6 +321,95 @@ async function lockedOrder(db,assignment,first){
   return row
 }
 
+// First checkout is a read-only exercise on the *quoting* case. Share the
+// synthetic cup catalog and price book, never a reorder permission, signed
+// line, previous artwork or receipt. No order or issuer is attached here.
+async function checkInitialPurchase(session,foreign,buyer,target,terms){
+  const {dealId,clientId,actorId}=target
+  const assignment={dealId,clientId,actorId}
+  const statement=boundStatement(checkoutBuyerSql,{sourceId:dealId,clientId,actorId})
+  const other=await foreign.auth.getUser()
+  requireFact(!other.error&&other.data.user?.id&&other.data.user.id!==actorId,'different customer signed in')
+  await inSession(async db=>{
+    const begin=async()=>requireFact(await db.query(start(assignment,true),'initial owner')===true,'initial login')
+    await begin()
+    const row=await db.query(statement,'initial quoting case')
+    const {dealUpdatedAt}=row
+    requireFact(dealUpdatedAt&&same(row,{...assignment,dealUpdatedAt}),'current initial assignment')
+    await db.query('commit;select true','close version read')
+
+    // The independently frozen adoption and price describe the same material.
+    // A separate synthetic decision, destination and grant are needed even
+    // for this one fixture. No record is created for the uploaded candidate.
+    const [catalog]=terms.adoption().rows,[book]=terms.pricing().rows
+    requireFact(catalog.status==='approved'&&book.status==='approved'&&
+      same(catalog.subject.assignment,target)&&same(book.subject.assignment,target),'initial catalog and price scope')
+    const {product,factory:{packing},price}=catalog
+    const {sku,specRevision,catalogId}=product
+    const design={sku,specRevision,clientId,id:randomUUID(),revision:'D1',rights:'cleared'}
+    const subject={assignment,purpose:'purchase',reviewRevision:'exercise-initial-review-1'}
+    const delivery={addressId:'exercise-initial-bulk',plans:[],invoiceTaxPercent:10,
+      deliveryPriceRevision:price.priceRevision,rates:{direct:0,taxPercent:10,inbound:null,perCarton:null,
+        perDispatch:null,cartonMonth:null,perDelivery:null}}
+    const approved=structuredClone({assignment,purpose:'purchase',revision:subject.reviewRevision,status:'approved',
+      designs:[design],offers:[{product,packing,price}],lines:[{...delivery,catalogId,design,
+        packingRevision:packing.packingRevision,priceRevision:price.priceRevision,quoteIds:[price.tiers[0].quoteId]}]})
+    const grant=new AbortController()
+    const sources={
+      purchase:{source:'record',assignment,dealUpdatedAt,review:null},
+      rights:{...subject,design},delivery:{...subject,sku,specRevision,terms:delivery},
+      catalog:{product,packing},pricing:book.price,
+    }
+    let active,transactions=0,rightsReads=0
+    /** @type {import('../src/lib/commerce/checkout-originals.ts').CheckoutPublications} */
+    const host={
+      now:()=>Date.now(),
+      async ownerDb(owner,run,validate){
+        requireFact(!active&&same(owner,buyer),'assigned initial buyer')
+        await begin()
+        transactions++
+        active={async query(sql,values){
+          requireFact(sql===checkoutBuyerSql&&same(values,[dealId,clientId,actorId]),'only initial buyer lookup')
+          return {rows:[await db.query(statement,'read current initial buyer')]}
+        }}
+        try{
+          const value=await run(active)
+          validate()
+          await db.query('commit;select true','initial read only')
+          return value
+        }catch(error){
+          await db.query('rollback;select true','close held read')
+          throw error
+        }finally{active=undefined}
+      },
+      async current(sql,kind,id){
+        requireFact(active&&sql===active&&id===dealId&&Object.hasOwn(sources,kind),'bound initial publication')
+        if(kind==='rights')rightsReads++
+        return {complete:true,revision:'exercise-initial-'+kind,status:kind==='rights'&&grant.signal.aborted?'withdrawn':'approved',
+          validFrom:catalog.validFrom,validUntil:catalog.validUntil,rows:[structuredClone(sources[kind])],
+          invalidated:kind==='rights'?grant.signal:new AbortController().signal}
+      },
+    }
+    const open=login=>bindOwnerCheckout(login,dealId,host)
+    const port=open(session)
+    requireFact((await open(foreign).inspect()).state==='blocked'&&transactions===0,'no foreign original')
+    requireFact((await port.inspect()).state==='quote','upload without decision')
+    sources.purchase.review={...approved,status:'pending'}
+    requireFact((await port.inspect()).state==='quote'&&!rightsReads,'purchase review still pending')
+    sources.purchase.review=approved
+    const items=await port.inspect()
+    requireFact(items.state==='approved'&&!items.canAccept&&items.items.length===1&&same(items.items[0].quantities,[100]),
+      'only reviewed quantity available')
+    const picks=[{item:0,quantity:100,planId:null}]
+    const check=await port.prepare(picks,'transfer')
+    requireFact(check.state==='prepared'&&check.totalJpy===2787&&check.canAccept===false&&rightsReads===2,
+      'fresh initial checkout and grant')
+    grant.abort()
+    requireFact((await port.prepare(picks,'transfer')).state==='quote'&&
+      (await open(session).inspect()).state==='blocked'&&rightsReads===3,'initial withdrawal and fresh read')
+  })
+}
+
 export async function verifyCustomerIssuer(ctx,buyer,session,first,after,originals){
   const {company,dealId,orderId,foreign,loginAgain}=ctx
   const path=issuerPath()
@@ -341,6 +431,9 @@ export async function verifyCustomerIssuer(ctx,buyer,session,first,after,origina
   await seen.confirm(()=>session)
   requireFact(same(seen.owner,buyer)&&seen.orderId===orderId&&seen.receivedCount===3&&
     prior.agreementId===first.a.id,'assigned three inspections')
+  await checkInitialPurchase(session,foreign,buyer,assignment,terms)
+  requireFact(same(prior,await recorded())&&same(first,await originals(ctx)),'initial preview left receipt and original intact')
+  console.log('PASS HQ first checkout / signed-in quoting case. Upload and pending review quote only. Separate synthetic approval for 100 units, 2787 JPY. Other buyer and revoked grant held. No receipt.')
   const recovery=ctx.purchaseRecovery===true
   const service=await serve(path,assignment,buyer,first,terms,prior,recovery)
   after(()=>service.close())
