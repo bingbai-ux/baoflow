@@ -222,6 +222,11 @@ try{
         '16c3f48f74994d69502430896994295526d16bc9','8cf4ccc0657630f1e4cc92814675d11b34f9a8c6'])
       checks.push(['creative-auth','tests/growth-postgres.integration.mjs',
         'f3882e998e37e922ab8fb8d35e8f39d4ee2bf1af','f9b187290a7b41b643e75a813f2114d877681477'])
+      const verifier=git(['show',tree+':tests/hq-creative-screen.mjs'])
+      for(const [name,path,,hash] of checks){
+        if(name==='creative-auth'||name==='creative-entry')
+          assert.ok(verifier.includes("git('hash-object','"+path+"')==='"+hash+"'"),'Mismatched case reader pin')
+      }
     }
     if(collections){
       // Only this isolated review supplies a synthetic payment reader.
