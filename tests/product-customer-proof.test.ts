@@ -5,7 +5,7 @@ import { openCustomerProofSelection, openCustomerPrintForm, preflightCustomerFor
 import { quoteArtwork, revise } from '../src/lib/product/artwork'
 import { checkAdoptedMaster, reviewContent } from '../src/lib/product/catalog'
 import { adoptedCup } from './fixtures/product-adoption'
-import { openPrintUpload, type ResolvePrintUpload } from '../src/lib/product/print-upload'
+import { bindCustomerPrintQuote, openPrintUpload, type PrintQuoteGrant, type ResolvePrintUpload } from '../src/lib/product/print-upload'
 import { centred } from '../src/lib/product/placement'
 import { reviewedCup, type RecordOfReview } from '../src/lib/product/revision'
 import type { CustomerPrintSource, ReadActiveCupPrint, ReadPrintOriginals } from '../src/lib/product/submission'
@@ -810,7 +810,7 @@ test('別発注同名・用途・面・素材・画像の差替え、失効、�
 })
 
 test('合成の採用原本と見積から本人の入稿開始・登録直前・登録後を同じ版で照合。改版や失効は保留',async()=>{
-  const {decision,original,studio,drawing,store,review}=await adoptedCup()
+  const {decision,original,studio,drawing,store,review,rights,period,key:cupKey}=await adoptedCup()
   const {data,db,input,sourceRow:row}=await printReview(true)
   const {product,carton,minimumUnits}=original
   const materialRevision=studio.detail.material.revision
@@ -914,10 +914,45 @@ test('合成の採用原本と見積から本人の入稿開始・登録直前�
   assert.equal((await submit()).state,'held')
   const read=()=>readCustomerPrintValidity(db,{...key,proofId},originals)
   assert.equal((await read()).state,'pending')
+  // Simulate independent permission for this exact receipt in memory. Each
+  // request starts with a fresh server binding, with only the edition carried over.
+  const selected={...key,proofId}
+  const permission:PrintQuoteGrant=structuredClone({...period,...cupKey,buyer,purpose:'quote-preview' as const,
+    decision,factoryId,catalogId:product.catalogId,drawing,rightsId:rights.id,shapeRevision:studio.shapeRevision,
+    materialRevision,packingRevision,receipt,previousProofId:null,use})
+  const bind=(grants:readonly PrintQuoteGrant[]=[permission])=>bindCustomerPrintQuote(db,selected,{originals,
+    forProof:async(owner,k,proof)=>owner.actorId===buyer.actorId&&owner.clientId===buyer.clientId&&
+      k.sku===cupKey.sku&&proof.proofId===proofId?grants:null})
+  const preview=await bind().studio(cupKey)
+  assert.equal(preview.state,'quote')
+  const ask={...cupKey,edition:preview.props.quoteEdition,quantity:carton.packing.unitsPerCarton+1}
+  const unavailable={state:'held',purchase:false,manufacture:false,publish:false}
+  const estimate=await bind().readQuote(ask)
+  assert.deepEqual(estimate,{...ask,state:'draft',unit:carton.packing.unit,cartons:2,partial:true,
+    purchase:false,manufacture:false,publish:false})
+  for(const field of [drawing.id,drawing.sha256,records[0].recordId,proofId,digest,use.purpose,decision.id,rights.id])
+    assert.ok(!JSON.stringify([preview.props,estimate]).includes(field))
+  assert.deepEqual(await bindCustomerPrintQuote(db,selected).readQuote(ask),unavailable)
+  assert.deepEqual(await bind([]).readQuote(ask),unavailable)
+  assert.deepEqual(await bind([permission,permission]).readQuote(ask),unavailable)
+  for(const change of [{receipt:{...receipt,fileId:id(235)}},{receipt:{...receipt,digest:'a'.repeat(64)}},
+    {use:{...use,purpose:'別の目的'}},{use:{...use,rights:{...use.rights,recordId:id(236)}}},
+    {use:{...use,surface:{...use.surface,version:'F2'}}},{drawing:{...drawing,sha256:'a'.repeat(64)}},
+    {expiresAt:period.validFrom},{previousProofId:id(237)},{decision:{...decision,id:id(238)}}])
+    assert.equal((await bind([{...permission,...change}]).studio(cupKey)).state,'held')
+  data.actorId=data.profileId=id(239)
+  assert.deepEqual(await bind().readQuote(ask),unavailable)
+  data.actorId=data.profileId=buyer.actorId
+  const renewed={...permission,validFrom:'2026-01-02T00:00:00Z'}
+  const fresh=await bind([renewed]).studio(cupKey)
+  assert.equal(fresh.state,'quote')
+  assert.notEqual(fresh.props.quoteEdition,ask.edition)
+  assert.deepEqual(await bind([renewed]).readQuote(ask),unavailable)
   const status=await review({id:original.id,action:'inspect'})
   assert.equal(status.state,'review')
   const returned=await review({id:original.id,action:'return',reviewKey:status.reviewKey,reason:'合成差戻し'})
   assert.equal(returned.state,'returned')
   assert.equal((await read()).state,'held')
   assert.equal((await submit(receiptOnly)).state,'held')
+  assert.deepEqual(await bind().readQuote(ask),unavailable)
 })

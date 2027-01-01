@@ -65,7 +65,7 @@ function currentCatalog(original:Pick<CatalogBasis,'validFrom'|'expiresAt'|'curr
 
 // A server-side permission to display one adopted revision, not permission
 // for a customer's artwork, publication, production or purchase.
-type StudioGrant=Pick<CatalogBasis,'validFrom'|'expiresAt'|'current'|'published'> & ProductKey & Readonly<{
+export type StudioGrant=Pick<CatalogBasis,'validFrom'|'expiresAt'|'current'|'published'> & ProductKey & Readonly<{
   buyer:ClientScope; purpose:'quote-preview'; decision:Decision; factoryId:string; catalogId:string
   drawing:Drawing; rightsId:string; shapeRevision:string; materialRevision:string; packingRevision:string
 }>

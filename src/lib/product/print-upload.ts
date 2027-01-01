@@ -1,7 +1,11 @@
 import {createHash} from 'node:crypto'
 import {isDeepStrictEqual as same} from 'node:util'
 import type {SupabaseClient} from '@supabase/supabase-js'
+import type {ProductKey} from '../contracts/catalog'
+import type {ClientScope} from '../contracts/work'
 import {artworkDigest, artworkId, MAX_ARTWORK_BYTES} from '../process/artwork'
+import {readCustomerCupQuote,readCustomerCupStudio,type CustomerCupStudioSource,type ReadCupQuote,
+  type StudioGrant} from './catalog-adoption'
 import {openCustomerPrintForm, readCustomerPrintValidity, type CustomerProofKey} from './customer-proof'
 import {versionLabel} from './proof-history'
 import type {CustomerPrintSource, ReadActiveCupPrint} from './submission'
@@ -25,6 +29,15 @@ const held={state:'held'} as const
 const id=(v:unknown)=>typeof v==='string'&&artworkId.test(v)
 const hash=(bytes:Uint8Array)=>createHash('sha256').update(bytes).digest('hex')
 type Active=NonNullable<Awaited<ReturnType<ReadActiveCupPrint>>>[number]
+type SubmittedRecord=Awaited<ReturnType<CustomerPrintSource['submitted']>>
+
+function registered(record:SubmittedRecord,receipt:Receipt,previousProofId:string|null){
+  const after=record?.current
+  if(!after?.print||after.print.digest!==receipt.digest||after.print.version!==receipt.version||
+     after.print.artwork.digest!==receipt.digest||!after.source.evidence||
+     (after.source.evidence.link.proof.history[1]?.id??null)!==previousProofId)return null
+  return {print:after.print,source:after.source,diagram:after.source.evidence.link.proof.diagram}
+}
 
 // No client upload permission, service key, file write or proof decision is
 // created here. Keep this object on the server for one POST only.
@@ -60,11 +73,8 @@ export async function openPrintUpload(db:SupabaseClient,request:Receipt,form:For
       async submitted(target){
         if(target.actorId!==actorId||target.clientId!==companyId||target.proofId!==fileId)return null
         const record=await originals.submitted(target)
-        const after=record?.current
-        if(!after?.print||after.print.digest!==digest||after.print.version!==version||
-           after.print.artwork.digest!==digest||!after.source.evidence||!current())return null
-        const prior=after.source.evidence.link.proof.history[1]?.id??null
-        if(prior!==previousProofId)return null
+        const after=registered(record,input,previousProofId)
+        if(!after||!current())return null
         if(pin){
           const {artwork,adoption,purpose,surface,rights,validFrom,validUntil}=after.print
           if(!same(pin.use,{adoption,purpose,surface,rights,validFrom,validUntil})||!same(pin.artwork,artwork)||
@@ -108,4 +118,64 @@ export async function openPrintUpload(db:SupabaseClient,request:Receipt,form:For
     }
     return {state:'checked',beforeRegister,afterRegister} as const
   }catch{return held}
+}
+
+// The independent quote-preview grant must pin the exact uploaded work and
+// its intended use. A catalog display grant alone says nothing about artwork.
+// Only the server can resolve this evidence. Never merge a browser declaration.
+export type PrintQuoteGrant=StudioGrant & Readonly<{
+  receipt:Receipt; previousProofId:string|null; use:NonNullable<Active['use']>
+}>
+export type PrintQuoteSource=Readonly<{
+  originals:CustomerPrintSource
+  forProof(buyer:ClientScope,product:ProductKey,selection:CustomerProofKey):Promise<readonly PrintQuoteGrant[]|null>
+}>
+
+// Bind once per authenticated request. The existing editor carries only the
+// public product and edition. The grant fingerprint also pins the selected
+// receipt, drawing, use and review when the quantity arrives on another request.
+export function bindCustomerPrintQuote(db:SupabaseClient,selection:CustomerProofKey,source?:PrintQuoteSource|null){
+  const key={...selection}
+  const originals=source?.originals
+  const active=originals?.invalidated
+  const valid=()=>typeof window==='undefined'&&same(selection,key)&&id(key.proofId)&&
+    active instanceof AbortSignal&&!active.aborted&&active===originals?.invalidated&&source?.originals===originals
+  const scoped:CustomerCupStudioSource|null=!source||!originals?null:{
+    read:key=>originals.catalog.read(key),
+    async forBuyer(buyer,product){
+      if(!valid()||key.specRevision!==product.specRevision)return null
+      let grants:readonly PrintQuoteGrant[]|null=null
+      const status=await readCustomerPrintValidity(db,key,{...originals,
+        // A returned or missing proof must never reopen an upload here.
+        active:async()=>null,
+        async submitted(target){
+          if(!valid()||target.actorId!==buyer.actorId||target.clientId!==buyer.clientId||
+             target.proofId!==key.proofId)return null
+          const rows=structuredClone(await source.forProof({...buyer},{...product},{...key}))
+          if(!Array.isArray(rows)||rows.length!==1||!valid())return null
+          const grant:PrintQuoteGrant=rows[0]
+          const {receipt,previousProofId,use}=grant
+          if(grant.purpose!=='quote-preview'||!same(grant.buyer,buyer)||!id(receipt.requestId)||
+             receipt.actorId!==target.actorId||receipt.fileId!==target.proofId||receipt.dealId!==target.dealId||
+             receipt.variantId!==target.variantId||receipt.orderId!==target.orderId||receipt.specRevision!==target.specRevision||
+             !same(use.adoption,{decision:grant.decision,shapeRevision:grant.shapeRevision}))return null
+          const record=await originals.submitted(target)
+          const matched=registered(record,receipt,previousProofId)
+          if(!matched||!same(grant.drawing,matched.diagram))return null
+          const {adoption,purpose,surface,rights,validFrom,validUntil}=matched.print
+          if(!same(use,{adoption,purpose,surface,rights,validFrom,validUntil}))return null
+          grants=rows
+          return record
+        }})
+      return valid()&&(status.state==='pending'||status.state==='matched')?grants:null
+    }}
+  const unavailable={state:'held',purchase:false,manufacture:false,publish:false} as const
+  const readQuote:ReadCupQuote=async input=>{
+    const result=await readCustomerCupQuote(db,input,scoped)
+    return valid()?result:unavailable
+  }
+  return {readQuote,async studio(product:ProductKey){
+    const result=await readCustomerCupStudio(db,product,scoped)
+    return valid()?result:{...unavailable,props:null}
+  }}
 }
