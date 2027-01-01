@@ -223,9 +223,10 @@ export async function trialComparison(scope,master,issued,open,reenter){
 // receives a publication, never the customer's session or UI input.
 async function checkDeclaration({scope,purchase,records,supply,staff,colleague,client,foreign,live=false}){
   const {bindStockUsageAction}=await import('../src/lib/commerce/usage-owner.ts')
-  const {issuedCaseSupply,readCaseSupply}=await import('../src/lib/finance/supply-records.ts')
+  const {bindStockUsageCatalog,issuedCaseSupply,readCaseSupply}=await import('../src/lib/finance/supply-records.ts')
   const {clientId,orderId,salesId,dealId,asOf,from,itemId}=purchase
-  const {record:{master}}=await records.catalog(purchase)
+  const selected=await records.catalog(purchase)
+  const {record:{master}}=selected
   const {record:plan}=await records.planning(purchase)
   const {product,packing}=master
   check(product.specification.drawing?.version==='D1'&&product.specRevision===purchase.specRevision&&
@@ -238,14 +239,16 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
   check(consent.clientId===clientId,'one customer for declaration and stock')
   // Resolve the published item with the customer session on every request.
   // The stock owner still uses the private declaration, never the browser reply.
-  let resolved=0
-  const resolve=async(owner,id)=>{
+  let resolved=0,repacked=false
+  const resolve=bindStockUsageCatalog(scope,purchase,selected,{async catalog(key){
     resolved++
-    if(!same(scope,owner)||id!==itemId)return null
-    const {record:{offer,adopted},invalidated}=await records.catalog(purchase)
-    if(adopted.itemId!==id||adopted.orderId!==orderId||adopted.clientId!==owner.clientId)return null
-    return {scope,itemId:adopted.itemId,offer,invalidated}
-  }
+    const row=await records.catalog(key)
+    if(!repacked)return row
+    const record=structuredClone(row.record)
+    record.master.packing.unitsPerCarton=40
+    record.offer.packing.unitsPerCarton=40
+    return {...row,record}
+  }})
   const bind=db=>bindStockUsageAction(async()=>db,scope,itemId,resolve,declarations)
   const buyer=bind(client)
   check(buyer,'current stock owner')
@@ -334,7 +337,16 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
   visible(withdrawn,null)
   held(await read(monthly))
   check(trial.state.expected.revision===3&&trial.state.current===null&&trial.writes===3,'no retained customer quantity after withdrawal')
-  if(live)console.log('PASS HQ buyer usage / signed-in inventory, separate company held, original PO and full case match. In-memory save, lost reply, one edition on lookup, revised then withdrawn.')
+  if(live){
+    visible(await buyer({kind:'read'}),null)
+    const ownItem=await resolve(scope,itemId)
+    check(ownItem&&ownItem.offer.price===null,'own stock remains readable without a price after withdrawal')
+    const before=trial.consulted
+    repacked=true
+    held(await buyer({kind:'read'}))
+    check(trial.consulted===before,'same inventory ID after repacking cannot read the former declaration')
+    console.log('PASS HQ buyer usage / signed-in inventory, separate company held. Lost reply, revised, withdrawn. Item still readable without price, changed pack held before lookup.')
+  }
   console.log(live?'PASS HQ same-day declaration / 40 received, 10 posted, 30 available. 10/day = 300/month, prior close unknown. Review only.':
     'PASS HQ declared supply / signed-in buyer, shared 30 units, 10/day = 300/month, dispatch 10 kept separate. Withdrawn or stale held.')
 }
