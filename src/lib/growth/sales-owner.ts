@@ -205,6 +205,21 @@ export function bindIssuedSales(original:DraftAssignment,read:()=>AssignedSales|
   }
 }
 
+// The same private receipt must support both consuming the concession and
+// reading its saved follow. Check the handoff without selecting any copy.
+const handed=`
+  j.kind='draft' and j.request_id=k.id and j.owner_id=auth.uid()
+  and j.owner_id::text=k.payload->>'ownerId' and j.source_id::text=k.payload#>>'{target,lead,leadId}'
+  and j.revision::text=k.payload#>>'{target,lead,version}'
+  and j.status='done' and j.result_id=k.id and j.attempts=1
+  and j.sales_archive @> '{"state":"received","withdrawn":false,"attempt":1}'::jsonb
+  and j.sales_archive->>'jobId'=j.id::text and j.sales_archive->>'requestId'=k.id::text
+  and j.sales_archive->>'clientId'=k.payload#>>'{target,lead,clientId}'
+  and jsonb_typeof(j.sales_archive->'handed')='number'
+  and j.sales_archive#>>'{assessment,requestId}'=k.id::text
+  and j.sales_archive#>>'{assessment,reviewerId}'=k.actor::text
+  and j.sales_archive#>>'{assessment,decision}'='recommend'`
+
 export function connectAssignedSales(source:AssignedSales){
   const {db,ownerId,dealId,current,delivery}=source
   check(typeof window==='undefined'&&canonicalId(ownerId)&&canonicalId(dealId))
@@ -231,7 +246,10 @@ export function connectAssignedSales(source:AssignedSales){
          and k.actor::text=k.payload->>'reviewerId' and k.payload->>'ownerId'=$1::text
          and k.id::text=k.payload->>'requestId' and k.result->>'revokedAt' is null
          and l.version=(k.payload#>>'{target,lead,version}')::integer+${previous?1:0}
-         ${previous?`and exists(
+         ${previous?`and jsonb_typeof(k.result->'deliveryEvidence')='string'
+           and btrim(k.result->>'deliveryEvidence')<>'' and exists(
+           select from bao_jobs.work j where ${handed})
+           and exists(
            select from public.sales_lead_events e where e.actor_id=p.id and e.owner_id=p.id
              and e.lead_id=l.id and e.version=l.version and e.action='follow'
              and e.request_id::text=k.result->>'followId')`:''}
@@ -369,12 +387,10 @@ export function connectAssignedSales(source:AssignedSales){
     const bound=await registry.pin(tx,a)
     const {rows}=await tx.query<{jobId:string;unused:boolean}>(`
       select j.id::text as "jobId",k.result->>'followId' is null as unused
-        from bao_spec.commands k join bao_jobs.work j on j.request_id=k.id and j.kind='draft'
+        from bao_spec.commands k join bao_jobs.work j on ${handed}
        where k.id=$1 and k.action='sales.assignment' and k.payload=$2::jsonb and k.deal_id=$3
-         and j.owner_id=auth.uid() and j.owner_id=$4 and j.status='done' and j.result_id=k.id
-         and j.attempts=1 and j.source_id=$5 and j.revision=$6
-         and (j.sales_archive->>'handed')::bigint=$7 and j.sales_archive->>'withdrawn'='false'
-         and j.sales_archive#>>'{assessment,decision}'='recommend' for update of j nowait`,
+         and j.owner_id=$4 and j.source_id=$5 and j.revision=$6
+         and (j.sales_archive->>'handed')::bigint=$7 for update of j nowait`,
     [a.requestId,a,dealId,ownerId,a.target.lead.leadId,a.target.lead.version,scope.receivedAt])
     check(rows.length===1)
     if(!rows[0].unused||!delivery)return null
@@ -434,6 +450,22 @@ export function createAssignedSalesCase(
     const ownerId=staff.actor
     const source=await resolve(staff,dealId)
     if(source&&('ownerId' in source&&source.ownerId!==ownerId||'dealId' in source&&source.dealId!==dealId))return null
-    return source&&connectAssignedSales({...source,ownerId,dealId})
+    if(!source)return null
+    // Keep the owner's withdrawal notice until the last login check. A
+    // response reconstructed on another connection still names one intake.
+    const active=new Set<AbortSignal>()
+    let selected:DraftAssignment|undefined
+    const services=connectAssignedSales({...source,ownerId,dealId,current(a){
+      selected??=structuredClone(a)
+      const signal=source.current(a)
+      check(same(a,selected))
+      active.add(signal)
+      return signal
+    }})
+    return {...services,verifyLookup(expected,recorded){
+      check(selected&&selected.target.lead.version+Number(recorded)===expected.leadVersion&&
+        selected.target.evidenceVersion===expected.evidenceVersion)
+      requireActive(...active)
+    }}
   },identify)
 }

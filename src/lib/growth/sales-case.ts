@@ -11,6 +11,7 @@ import { createSalesWorkflow, type SalesRuntime } from './workflow'
 export type SalesCaseFactory=(staff:NonNullable<Awaited<ReturnType<typeof staffForLeads>>>,dealId:string)=>
   Promise<{
     runtime:SalesRuntime;follow:FollowAuthority|null
+    verifyLookup?:(expected:CommunicationEdition,recorded:boolean)=>void
     communication?:(login:typeof staffForLeads,expected:CommunicationEdition)=>
       ReturnType<ReturnType<typeof createCommunicationInbox>['review']>
   }|null>
@@ -76,6 +77,10 @@ export function createSalesCase(factory:SalesCaseFactory|null=null,identify:type
         // #9 event before consulting the now obsolete #11 draft.
         const result=await workflow.followUp(dealId)
         if(!await login())return held
+        if(result.state==='recorded'||result.state==='ready'){
+          services.verifyLookup?.(intake,result.state==='recorded')
+          if(result.dueOn!==intake.dueOn)return held
+        }
         if(result.state==='recorded'&&result.revision===intake.leadVersion)
           return {state:'recorded',nextAction:result.nextAction,dueOn:result.dueOn} as const
         if(result.state==='ready')return {state:'follow',version:result.version,dueOn:result.dueOn} as const

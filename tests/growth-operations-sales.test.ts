@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createClient } from '@supabase/supabase-js'
 import type { Transaction } from '../src/lib/growth/crm-save'
-import { connectAssignedSales } from '../src/lib/growth/sales-owner'
+import { connectAssignedSales, createAssignedSalesCase } from '../src/lib/growth/sales-owner'
 import { createPartnerDesk } from '../src/lib/growth/partner'
 import { createOperationsInbox } from '../src/lib/growth/operations-inbox'
 import { bindSalesOperation, createCaseNext, type SalesOperationSource } from '../src/lib/growth/operations-sales'
@@ -25,6 +25,7 @@ function example(){
   const state={role:'sales',terms:null as number|null,selected:null as number|null,events:[] as (typeof candidate)[],
     eventReads:0,observe:()=>{},owner:owner as string,actor:owner as string,unresolved:false,stop:false,history:true,
     dealId,current:false,receipt:true,jobId:'41',opening:target.requestId,revision:version,cases:1,available:true,
+    handed:true,proof:true,scheduled:dueOn,evidenceVersion:1,readSchedule:false,afterSchedule:()=>{},
     reads:0,snapshots:0,origins:0,channel:'assisted',source:'web',linked:lead.leadId as string,changed:()=>{},unexpected:[] as string[]}
   const client=createClient('https://operations.invalid','synthetic',{
     accessToken:async()=>null,global:{async fetch(input){
@@ -44,7 +45,7 @@ function example(){
       if(table==='phase1_lead_growth')return Response.json(decision)
       // A POST RPC with maybeSingle returns the one row, unlike a table GET.
       if(table==='sales_lead_companies_v1')return Response.json({id:lead.clientId})
-      if(table==='phase1_lead_evidence')return Response.json({leadVersion:state.revision,revision:1,
+      if(table==='phase1_lead_evidence')return Response.json({leadVersion:state.revision,revision:state.evidenceVersion,
         contacts:[{id:lead.contactId,tag:'合成連絡先'}],decision,history:[{revision:1,stopped:false,
           data:{contact_id:lead.contactId,contact_tag:'合成連絡先',brand_id:null,address_id:null}}]})
       if(table==='sales_lead_events'&&!params.get('deal_id')){
@@ -84,7 +85,13 @@ function example(){
       if(sql.includes('k.payload as assignment')){
         assert.deepEqual(args,[owner,dealId])
         if(state.owner!==owner||state.dealId!==dealId)return {rows:[]}
-        if(sql.includes("k.result->>'followId'"))return one({assignment,registered:true})
+        if(sql.includes("k.result->>'followId'")){
+          assert.match(sql,/j\.request_id=k\.id.*j\.owner_id=auth\.uid\(\)/)
+          assert.match(sql,/"withdrawn":false/)
+          assert.match(sql,/jsonb_typeof\(j.sales_archive->'handed'\)='number'/)
+          assert.match(sql,/btrim\(k.result->>'deliveryEvidence'\)<>''/)
+          return state.handed&&state.proof?one({assignment,registered:true}):{rows:[]}
+        }
         return state.current?one({assignment:assigned,registered:true}):{rows:[]}
       }
       if(sql.includes('bao_evidence.pin_sales_scope'))return one({id:assigned.requestId})
@@ -101,7 +108,8 @@ function example(){
           agreed:false}):{rows:[]}
       if(sql.includes('select e.next_action,e.due_on::text')){
         assert.deepEqual(args.slice(1,4),[owner,lead.leadId,version])
-        return state.history?one({next_action:nextAction,due_on:dueOn}):{rows:[]}
+        state.readSchedule=true
+        return state.history?one({next_action:nextAction,due_on:state.scheduled}):{rows:[]}
       }
       state.unexpected.push('SQL')
       throw Error('対象外の操作')
@@ -117,8 +125,12 @@ function example(){
     if(!state.available)return null
     return source
   }
-  const login=async()=>({actor:state.actor,db:client})
+  const login=async()=>{
+    if(state.readSchedule)state.afterSchedule()
+    return {actor:state.actor,db:client}
+  }
   return {state,live,registration:()=>createPartnerDesk(null,login)(dealId),read:()=>createOperationsInbox({sales:bindSalesOperation(resolve)},login).next(dealId),
+    lookup:()=>createAssignedSalesCase(resolve,login)({action:'lookup',dealId}),
     ordinary:()=>createOperationsInbox({},login).next(dealId),
     page:(route:'assigned'|'ordinary'|'bound')=>createCaseNext(
       route==='ordinary'?null:route==='assigned'?resolve:
@@ -126,6 +138,24 @@ function example(){
       login,{includeOrigin:true})(dealId),
     assigned:()=>createCaseNext(resolve,login)(dealId),directory:()=>createCaseNext(null,login)(dealId)}
 }
+
+test('営業受付 | 再接続で元の引取と予定を照合し、撤回・移管・再同意・別期日は非開示',async()=>{
+  const f=example()
+  const recorded={state:'recorded',nextAction,dueOn}
+  assert.deepEqual(await f.lookup(),recorded)
+  assert.deepEqual(await f.lookup(),recorded)
+  assert.deepEqual(f.state.unexpected,[])
+  type Setup=(f:ReturnType<typeof example>)=>void
+  const changes:Setup[]=[f=>{f.state.handed=false},f=>{f.state.proof=false},f=>{f.state.history=false},
+    f=>{f.state.owner=id(326)},f=>{f.state.evidenceVersion++},f=>{f.state.scheduled='2027-02-05'},
+    f=>{f.state.afterSchedule=()=>f.live.abort()}]
+  for(const change of changes){
+    const sample=example()
+    change(sample)
+    assert.deepEqual(await sample.lookup(),{state:'hold',action:null})
+    assert.deepEqual(sample.state.unexpected,[])
+  }
+})
 
 test('営業が保存した次の対応を元の相談と期限で再照会。重複受付なし、未解決の引継ぎを優先',async()=>{
   const f=example()
