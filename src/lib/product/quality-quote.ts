@@ -178,17 +178,23 @@ function quoteTarget(row:Reply,revisions:Pick<Target,'factoryReview'|'siteReview
 // Private initial-purchase check. The selected answer was read by the
 // assigned salesperson. Neither a price comparison nor a later assessment
 // can replace the dossier retained when this edition was reviewed.
-export async function initialCupFit(db:SupabaseClient,row:Reply,selected:Assessment,read:ReadCupFactoryEvidence){
-  if(typeof window!=='undefined'||!selected||typeof read!=='function')return null
-  const today=supplyToday(),marks=await factoryMarks(db,row.key)
+export async function initialCupFit(db:SupabaseClient,row:Reply,selected:Assessment,read:ReadCupFactoryEvidence,
+  selectedOn:string){
+  const today=supplyToday()
+  if(typeof window!=='undefined'||!selected||typeof read!=='function'||!qualityDay(selectedOn)||selectedOn>today)return null
+  const marks=await factoryMarks(db,row.key)
   const revisions=review(marks,today)
   if('state' in revisions)return null
   const target=quoteTarget(row,revisions)
-  if(assess(target,[selected],today))return null
+  // A dossier issued after this selection cannot validate it retroactively.
+  // Today's copy must still be identical and its earliest deadline unexpired.
+  if(assess(target,[selected],selectedOn))return null
   const matches=async()=>same(await read({actorId:row.actor,target:structuredClone(target)}),[selected])
   const dates=[marks.cup?.through,selected.audit.validThrough,selected.equipment.validThrough]
-  if(!dates.every(qualityDay)||!await matches())return null
-  return {through:dates.sort()[0],async recheck(){
+  if(!dates.every(qualityDay))return null
+  const through=dates.sort()[0]
+  if(through<today||!await matches()||today!==supplyToday())return null
+  return {through,checkedOn:today,async recheck(){
     return today===supplyToday()&&await matches()&&same(marks,await factoryMarks(db,row.key))&&today===supplyToday()
   }}
 }

@@ -1125,6 +1125,43 @@ test('初回見積の本人照会は発注を仮定せず発行元の校正版�
     assert.ok(proof.invalidated.aborted)
     assert.equal(await read(),null)
   })
+  await t.test('初回控えの工場評価は照会中の日付変更だけを保留。承認期間と照会日を分離する',async context=>{
+    const start=Date.parse('2027-01-07T14:59:59Z')
+    context.mock.timers.enable({apis:['Date'],now:start})
+    const issue={quoteId:id(431),priceRevision:id(432),factoryReviewId:id(433)}
+    const purchase={...issue,factoryId:cupReplyExample.selected.factoryId,quantity:100}
+    const f=await initialCupQuotationFixture(selection,issue)
+    const release=()=>readInitialCupRelease(db,dealId,f.source,purchase)
+    const before=await release()
+    assert.equal(before?.proof.factoryCheckedOn,'2027-01-07')
+    assert.equal(before?.proof.validUntil,f.validUntil)
+    // Change day before the first factory read, then after its final recheck.
+    for(const boundary of [1,2]){
+      context.mock.timers.setTime(start)
+      let logins=0
+      const crossing={...db,auth:{getUser:async()=>{
+        if(++logins===boundary)context.mock.timers.tick(1000)
+        return db.auth.getUser()
+      }}} as unknown as typeof db
+      assert.equal(await readInitialCupRelease(crossing,dealId,f.source,purchase),null)
+      assert.ok(logins>=boundary)
+    }
+    const fresh=await release()
+    assert.equal(fresh?.proof.factoryCheckedOn,'2027-01-08')
+    assert.equal(fresh?.proof.validUntil,f.validUntil)
+    // Even a matching current certificate cannot predate its actual issue.
+    const [original]=(await f.source.current(selection,f.issuerId))!
+    const later={...original.issued,quotation:{...original.issued.quotation!,quality:f.quality}}
+    const records={...f.source,selected:async()=>[later],current:async()=>[{...original,issued:later}]}
+    assert.ok(await readInitialCupRelease(db,dealId,records,purchase))
+    f.quality.equipment.issuedOn='2027-01-08'
+    assert.equal(await readInitialCupRelease(db,dealId,records,purchase),null)
+    f.quality.equipment.issuedOn='2026-01-01'
+    f.marks.cup.through='2027-01-07'
+    assert.equal(await release(),null)
+    context.mock.timers.setTime(start)
+    assert.equal((await release())?.proof.validUntil,'2027-01-07T15:00:00.000Z')
+  })
   await t.test('初回の採用資料・工場回答・梱包・採用権限が揃う場合だけ同じ校正版を返す',async()=>{
     const publication={quoteId:id(408),priceRevision:id(409)}
     const purchase={...publication,factoryId:cupReplyExample.selected.factoryId,quantity:100}

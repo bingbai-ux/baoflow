@@ -4,7 +4,7 @@ import type {ClientScope} from '../contracts/work'
 import {customerWorkspace} from '../portal/customer-workspace'
 import {artworkDigest,artworkId,type Drawing,type Proof} from '../process/artwork'
 import {positiveAmount,validQuantity} from '../process/offer-format'
-import {readSupply,type SupplyTerms} from '../process/supply-terms'
+import {readSupply,supplyToday,type SupplyTerms} from '../process/supply-terms'
 import {quoteArtwork} from './artwork'
 import {checkAdoptedMaster,productTimestamp as stamp} from './catalog'
 import {matchesCupCarton,matchesCupReply,readAdoptedCup,readPrintAdoption,type CupReplyPin,type PrintCatalog} from './catalog-adoption'
@@ -108,12 +108,13 @@ async function quotedCup(source:InitialCupSource,selection:Selection,issued:Issu
     !same(first.specification,adopted.master.product.specification)||
     !matchesCupCarton(first,adopted.master.carton.packing,adopted.master.minimumUnits))return null
   const {sales,quality:read}=provider
-  const fit=factoryReviewId&&quality&&read?await initialCupFit(sales,first,quality,read.bind(provider)):null
+  const fit=factoryReviewId&&quality&&read?
+    await initialCupFit(sales,first,quality,read.bind(provider),supplyToday(new Date(issued.issuedAt))):null
   if(factoryReviewId!==undefined&&!fit)return null
   const end=(day:string)=>new Date(Date.parse(day+'T00:00:00+09:00')+86400000).toISOString()
   const deadlines=[end(supply.valid_until),authority.validUntil]
   if(fit)deadlines.push(end(fit.through))
-  return {...adopted,signal,deadlines,async recheck(){
+  return {...adopted,signal,deadlines,factoryCheckedOn:fit?.checkedOn,async recheck(){
     return !signal.aborted&&await adopted.recheck()&&same(first,await reply())&&
       await duty()===signal&&(!fit||await fit.recheck())&&!signal.aborted&&source.quotation===provider&&
       provider.sales===sales&&provider.quality===read
@@ -129,6 +130,7 @@ async function inspectInitialCup(db:SupabaseClient,dealId:string,source?:Initial
     if(typeof window!=='undefined'||!source||!id(dealId))return null
     // The purchase reviewer supplies this selection independently of the
     // product issuer. Never infer a missing selection from the current reply.
+    const startedOn=supplyToday()
     const reviewed=structuredClone(purchase),hasProvider='quotation' in source
     const selected=await target(db,dealId)
     if(!selected)return null
@@ -188,25 +190,30 @@ async function inspectInitialCup(db:SupabaseClient,dealId:string,source?:Initial
       validFrom:issuedAt,validUntil:until.reduce((a,b)=>stamp(a)<=stamp(b)?a:b),
       invalidated:match?AbortSignal.any([invalidated,match.signal]):invalidated}
     const factoryReviewId=record.quotation?.factoryReviewId
-    const supply=match&&factoryReviewId?{factoryReviewId,product:inspected.product,minimumUnits:master.minimumUnits,
-      factory:{factoryId:master.carton.factoryId,packing:inspected.carton}}:null
-    return {proof:evidence,supply}
+    if(!match||!factoryReviewId)return {proof:evidence,supply:null}
+    // A daily check belongs to this read, not to the lifetime of the approval.
+    if(match.factoryCheckedOn!==startedOn||supplyToday()!==startedOn)return null
+    const supply={factoryReviewId,product:inspected.product,minimumUnits:master.minimumUnits,
+      factory:{factoryId:master.carton.factoryId,packing:inspected.carton}}
+    return {proof:{...evidence,factoryCheckedOn:startedOn},supply}
   }catch{return null}
 }
 
 export async function readInitialCupProof(db:SupabaseClient,dealId:string,source?:InitialCupSource|null,
   purchase?:PurchaseSelection){
   const result=await inspectInitialCup(db,dealId,source,purchase)
-  return result&&!result.proof.invalidated.aborted?result.proof:null
+  if(!result||result.proof.invalidated.aborted||result.supply&&result.proof.factoryCheckedOn!==supplyToday())return null
+  return result.proof
 }
 
 // Server-only. Use the reference retained by the purchase reviewer, never
 // an ID assigned on read. The price and the grant to buy are separate issues.
-// Retire both projections on proof.invalidated or expiry, including at commit.
+// At commit verify factoryCheckedOn against the current Japan date alongside
+// proof.invalidated and validUntil. A new day requires a fresh factory read.
 export async function readInitialCupRelease(db:SupabaseClient,dealId:string,source:InitialCupSource|null,
   purchase:PurchaseSelection & {readonly factoryReviewId:string}){
   if(!id(purchase?.factoryReviewId))return null
   const result=await inspectInitialCup(db,dealId,source,purchase)
-  if(!result?.supply||result.proof.invalidated.aborted)return null
+  if(!result?.supply||result.proof.invalidated.aborted||result.proof.factoryCheckedOn!==supplyToday())return null
   return {...result.supply,proof:result.proof}
 }
