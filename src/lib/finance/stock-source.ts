@@ -11,7 +11,7 @@ type Version = ReturnType<typeof stockVersion>
 type Item = Version & {cartons_verified:boolean|null}
 type Movement = Omit<InventoryTxRow,'note'|'destination'> & {deal_id:string|null;created_by:string|null}
 type Request = Pick<ShipmentRequestRow,'id'|'client_id'|'status'|'shipped_at'> &
-  {updated_at:string;confirmed_by:string|null;shipped_by:string|null}
+  {updated_at:string;confirmed_by:string|null;shipped_by:string|null;desired_date?:string|null}
 type Line = Pick<ShipmentRequestItemRow,'id'|'request_id'|'item_id'|'quantity'> & {request:Request|null}
 const mismatch='担当案件、在庫の版、入出庫と確保の明細を確認してください'
 const uuid=(v:unknown):v is string=>id(v) && stockId.test(v)
@@ -54,14 +54,15 @@ async function current(db:SupabaseClient,seen:Version){
   return {actor,cartons_verified}
 }
 
-async function records(db:SupabaseClient,item:string){
+async function records(db:SupabaseClient,item:string,withDates:boolean){
   // A left join keeps lines with a missing/invisible header detectable.
   const [movements,lines]=await Promise.all([
     readPages<Movement>((from,to)=>db.from('inventory_transactions')
       .select('id,item_id,deal_id,quantity_unit,tx_type,quantity_delta,cartons_delta,occurred_on,created_at,created_by',{count:'exact'})
       .eq('item_id',item).order('created_at').order('id').range(from,to).returns<Movement[]>()),
     readPages<Line>((from,to)=>db.from('shipment_request_items')
-      .select('id,item_id,request_id,quantity,request:shipment_requests(id,client_id,status,updated_at,confirmed_by,shipped_at,shipped_by)',{count:'exact'})
+      .select('id,item_id,request_id,quantity,request:shipment_requests(id,client_id,status,updated_at,confirmed_by,shipped_at,shipped_by'+
+        (withDates?',desired_date':'')+')',{count:'exact'})
       .eq('item_id',item).order('id').range(from,to).returns<Line[]>())
   ])
   check(!movements.error && !lines.error && movements.rows.length>0,mismatch)
@@ -87,6 +88,7 @@ function requestUnits(item:Version,lines:Line[],outbounds:Map<string,number>){
     requests.set(r.id,{header:r,units})
   }
   let reserved=0,requested=0,requestCount=0
+  const byDate=new Map<string|null,number>()
   for(const {header:r,units} of requests.values()){
     const updated=instantNs(r.updated_at)
     if(r.status==='shipped' || r.status==='delivered'){
@@ -106,11 +108,16 @@ function requestUnits(item:Version,lines:Line[],outbounds:Map<string,number>){
       check(r.confirmed_by===null,mismatch)
       requested+=units
       requestCount++
+      if(r.desired_date!==undefined){
+        const date=r.desired_date
+        check(date===null || (id(date) && isoDay(date) && !date.startsWith('0000')),mismatch)
+        byDate.set(date,(byDate.get(date)??0)+units)
+      }
     }else{
       check(r.status==='cancelled' && (r.confirmed_by===null || uuid(r.confirmed_by)),mismatch)
     }
   }
-  return {reserved,requested,requestCount}
+  return {reserved,requested,requestCount,byDate}
 }
 
 function reconcile(item:Version,verified:boolean|null,{movements,lines}:Awaited<ReturnType<typeof records>>){
@@ -138,10 +145,10 @@ function reconcile(item:Version,verified:boolean|null,{movements,lines}:Awaited<
     check(quantity(units) && (boxes===null || quantity(boxes)),mismatch)
   }
   check(units===item.quantity && boxes===item.cartons && verified===known,mismatch)
-  const {reserved,requested,requestCount}=requestUnits(item,lines,outbounds)
+  const {reserved,requested,requestCount,byDate}=requestUnits(item,lines,outbounds)
   const result={state:'read',unit:item.unit,onHand:units,reserved,available:units-reserved,
     movementCount:movements.length,consumed:null,counted:null,cartons:known?boxes:null} as const
-  return {result,requested,requestCount}
+  return {result,requested,requestCount,byDate}
 }
 
 type Allocation=Readonly<{actor:string;orderId:string;due:number;unit:string}>
@@ -214,7 +221,7 @@ async function allocation(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,l
 
 type Receipt=Awaited<ReturnType<typeof allocation>>
 async function snapshot(db:SupabaseClient,item:Version,link?:Link,initial?:Receipt){
-  const [data,allocationView]=await Promise.all([records(db,item.id),initial??(link?allocation(db,item,link):null)])
+  const [data,allocationView]=await Promise.all([records(db,item.id,link?.reviewOn!==undefined),initial??(link?allocation(db,item,link):null)])
   if(allocationView){
     check(allocationView.itemId===item.id && data.movements[0].tx_type==='inbound',mismatch)
     const remaining=new Map(allocationView.postings)
@@ -254,6 +261,26 @@ export async function readStockSource(db:SupabaseClient,selected:Version){
 // The current register cannot reconstruct an earlier stock or reservation.
 // A dated dispatch count is not consent, physical stock or a usage rate.
 type Period=Readonly<{from:string;asOf:string}>
+// #9's desired date is a request, not a promised delivery or a reservation.
+// Compare cumulative dated demand against the available register alone.
+// Neither an earlier ETA nor a same-day ETA proves stock will be usable.
+function requestTiming({byDate,requested,result:{available}}:Awaited<ReturnType<typeof verified>>,
+  inTransit:NonNullable<Receipt['inTransit']>){
+  check([...byDate.values()].reduce((sum,q)=>sum+q,0)===requested,mismatch)
+  const undatedUnits=byDate.get(null)??0
+  let cumulative=0
+  const dated=[...byDate].filter((row):row is [string,number]=>row[0]!==null)
+  for(const [date,units] of dated.sort(([a],[b])=>a.localeCompare(b))){
+    cumulative+=units
+    if(cumulative<=available)continue
+    const arrivingLater=inTransit.some(p=>p.eta===null)?null:
+      inTransit.reduce((sum,p)=>sum+(p.eta!==null && p.eta>date?p.quantity:0),0)
+    return {undatedUnits,firstDatedGap:{desiredDate:date,requestedThrough:cumulative,
+      bookShortfall:cumulative-available,arrivingLater}}
+  }
+  return {undatedUnits,firstDatedGap:null}
+}
+
 function reviewDispatches({from,asOf}:Period,item:Version,verifiedStock:Awaited<ReturnType<typeof verified>>,
   inTransit?:Receipt['inTransit']){
   const {data,requested,requestCount,result:{reserved,available}}=verifiedStock
@@ -268,6 +295,7 @@ function reviewDispatches({from,asOf}:Period,item:Version,verifiedStock:Awaited<
   // of the dispatch window. They do not reduce stock or authorise a split.
   check(Number.isSafeInteger(requested),mismatch)
   const pending=current?{asOf,requestCount,requested,bookShortfall:Math.max(0,requested-available)}:null
+  const timing=current && inTransit?requestTiming(verifiedStock,inTransit):null
   const gap=pending?.bookShortfall?
     'この品目の未確保の依頼をすべて賄うには帳簿上の残数が不足します。依頼ごとの数量と入庫予定を確認してください。':''
   const reason=outbound===null?'基準日より新しい記録があります。基準日と前日までの在庫を確認してください。':
@@ -281,6 +309,8 @@ function reviewDispatches({from,asOf}:Period,item:Version,verifiedStock:Awaited<
   function next(){
     if(!stockCurrent)return {record:'入出庫履歴',action:'基準日前日までの入出庫と記帳時点を照合'}
     if(!pending)return {record:'出荷依頼',action:'基準時点を過ぎて更新された依頼の確保状況を照合'}
+    if(timing?.firstDatedGap?.arrivingLater && missingInputs.arrivals!=='overdue')
+      return {record:'入庫予定',action:'未確保の出荷依頼の希望日より遅い入庫予定と帳簿上の不足を照合'}
     if(inTransit?.length)return {record:'入庫予定',action:missingInputs.arrivals==='overdue'?
       '到着予定を過ぎた便の受取記録または新しい到着日を確認':'未入庫の便ごとの数量と到着予定日を確認'}
     if(pending.bookShortfall>0)return {record:'出荷依頼',action:'未確保の依頼ごとの数量と帳簿上の不足を照合'}
@@ -288,7 +318,7 @@ function reviewDispatches({from,asOf}:Period,item:Version,verifiedStock:Awaited<
     if(reserved>0)return {record:'出荷依頼',action:'確保中の数量と出荷状況を照合'}
     return {record:'顧客の利用同意',action:'補充検討への同意の有無と対象品目・有効期間を確認'}
   }
-  return {from,through,outbound,pending,...(inTransit?{inTransit}:{}),missingInputs,
+  return {from,through,outbound,pending,...(inTransit?{inTransit,timing}:{}),missingInputs,
     usage:unknownUsage(gap+reason+checks),next:{role:'sales',...next()} as const}
 }
 

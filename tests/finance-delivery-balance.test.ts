@@ -101,7 +101,7 @@ function splitOrder(){
   const selected={id:item,client:ref.clientId,deal:ref.dealId,unit:'個',quantity:30,cartons:null,updatedAt:shipped}
   const movement={item_id:item,quantity_unit:'個',cartons_delta:null,created_by:actor}
   const request=(n:number,quantity:number,sent=false)=>({item_id:item,id:uuid(n),request_id:uuid(100+n),quantity,
-    request:{id:uuid(100+n),client_id:ref.clientId,status:sent?'shipped':'confirmed',updated_at:shipped,
+    request:{id:uuid(100+n),client_id:ref.clientId,status:sent?'shipped':'confirmed',updated_at:shipped,desired_date:null as string|null,
       confirmed_by:actor as string|null,shipped_by:sent?actor:null,shipped_at:sent?shipped:null}})
   const inbound=(cancelled:boolean)=>{
     const id=cancelled?uuid(7):shipment
@@ -237,6 +237,80 @@ function partialSupply(){
   return {...s,transit,line}
 }
 const supply=(db:SupabaseClient)=>readOrderSupplyByPurchase(db,ref.dealId,uuid(4),today,received)
+
+test('補充前の希望日 | 同一依頼の複数行と同日分を合算。入庫予定日が動いても帳簿や発注数に足さない',async()=>{
+  const {actor,data,transit}=partialSupply()
+  const [held,shipped,a,b,c]=data.shipment_request_items
+  held.request.desired_date=shipped.request.desired_date=received
+  a.request.desired_date=b.request.desired_date='2027-01-09'
+  c.request.desired_date=today
+  async function inspect(){
+    const before=structuredClone(data),source=local(data,undefined,actor)
+    const current=await supply(source.db)
+    assert.equal(current.state,'read')
+    const {stock}=current,review=stock.dispatchReview
+    assert.ok(review?.timing)
+    assert.deepEqual([stock.onHand,stock.reserved,stock.available,stock.outbound],[20,4,16,10])
+    assert.deepEqual([stock.consumed,stock.counted,review.usage.quantity,review.usage.reorderBy],[null,null,null,null])
+    assert.equal(review.usage.state,'unknown')
+    assert.equal(review.usage.action,'review')
+    assert.deepEqual(before,data)
+    assert.equal(source.requests.filter(r=>r.table==='shipment_request_items' && r.fields.includes('desired_date')).length,2)
+    assert.ok(source.requests.every(r=>r.method==='GET' && !/destination|email|phone|address|note/.test(r.fields)))
+    return review
+  }
+  const desiredDate='2027-01-09'
+  for(const [date,later] of [['2027-01-08',0],[desiredDate,0],['2027-01-10',10],[null,null]] as const){
+    transit.eta_date=date
+    const review=await inspect()
+    assert.deepEqual(review.pending,{asOf:today,requestCount:2,requested:31,bookShortfall:15})
+    assert.deepEqual(review.timing,{undatedUnits:0,firstDatedGap:{
+      desiredDate,requestedThrough:31,bookShortfall:15,arrivingLater:later}})
+    assert.equal(review.next.action.includes('希望日より遅い'),later===10)
+  }
+  transit.eta_date='2027-01-10'
+  c.request.desired_date=desiredDate
+  assert.equal((await inspect()).timing?.firstDatedGap?.bookShortfall,15)
+  c.request.desired_date=null
+  assert.deepEqual((await inspect()).timing,{undatedUnits:5,firstDatedGap:{
+    desiredDate,requestedThrough:26,bookShortfall:10,arrivingLater:10}})
+  a.request.status=b.request.status='cancelled'
+  const after=await inspect()
+  assert.deepEqual(after.pending,{asOf:today,requestCount:1,requested:5,bookShortfall:0})
+  assert.deepEqual(after.timing,{undatedUnits:5,firstDatedGap:null})
+  c.request.status='cancelled'
+  assert.deepEqual((await inspect()).timing,{undatedUnits:0,firstDatedGap:null})
+})
+
+test('補充前の希望日 | 担当違い・途中変更・同じ依頼の不一致・重複は保留。基準日後は不明',async()=>{
+  const {actor,data}=partialSupply()
+  const lines=data.shipment_request_items,[,,a,b]=lines
+  const read=(hook?:Hook,viewer=actor)=>supply(local(data,hook,viewer).db)
+  a.request.desired_date=b.request.desired_date=today
+  const hold={state:'held'}
+  assert.deepEqual(await read(undefined,uuid(86)),hold)
+  assert.deepEqual(await read((table,n)=>{
+    if(table==='shipment_request_items'&&n===2)a.request.desired_date=b.request.desired_date='2027-01-08'
+  }),hold)
+  a.request.desired_date=null
+  assert.deepEqual(await read(),hold)
+  a.request.desired_date=b.request.desired_date='2027-02-29'
+  assert.deepEqual(await read(),hold)
+  a.request.desired_date=b.request.desired_date=today
+  lines.push(structuredClone(a))
+  assert.deepEqual(await read(),hold)
+  lines.pop()
+  a.request.updated_at=b.request.updated_at=today+'T00:00:00.000001Z'
+  const late=await read()
+  assert.equal(late.state,'read')
+  assert.equal(late.stock.dispatchReview?.timing,null)
+  assert.equal(late.stock.dispatchReview?.pending,null)
+  const old=local(withRequests().data,undefined,actor)
+  const strict=await readOrderStockByPurchase(old.db,ref.dealId,uuid(4),today,received)
+  assert.equal(strict.state,'read')
+  assert.ok(strict.stock.dispatchReview && !('timing' in strict.stock.dispatchReview))
+  assert.ok(old.requests.every(r=>!r.fields.includes('desired_date')))
+})
 
 test('補充前の分納 | 直送60、入庫30、輸送中10。予定と確保を二重計上せず、予定日不明と遅れを区別',async()=>{
   const s=partialSupply(),{data,transit}=s
