@@ -5,6 +5,7 @@ import { validQuantity } from '../process/offer-format'
 import { isQuantityUnit } from '../process/package-spec'
 import { stableRecord } from './archive'
 import { bindIssuedPartnerRecords, type CasePartnerSource } from './case-partner'
+import type { ConfirmedReorder } from './channel'
 import { createPartnerDesk } from './partner'
 import { assignedProjectFrom } from './crm'
 import { canonicalId } from './lead'
@@ -21,6 +22,7 @@ type Document=Pick<ApprovedOrder,'offerId'|'round'|'invoice'|'agreementId'|'seq'
 // voids and restorations. The independent review signs that edition. A
 // payment statement must refer to that review, even for an unchanged fee.
 export type SalesPartnerSource=Pick<CasePartnerSource,'ownerDb'> & {
+  confirmedReorder?:ConfirmedReorder
   history(...args:Parameters<CasePartnerSource['history']>):Promise<
     Omit<Source<'history'>,'cases'>&{cases:readonly Case[]}|null>
   review(...args:Parameters<CasePartnerSource['review']>):Promise<Source<'review'>&{edition:Edition}|null>
@@ -100,7 +102,11 @@ export async function readSalesOrder(db:Source<'ownerDb'>,owner:string,row:Pick<
 // Server binding for a single sales case. The request supplies only its ID.
 // Use the owner's existing read-committed connection on both passes.
 export function createSalesPartner(source:SalesPartnerSource,identify=staffForLeads){
+  const confirmedReorder=source.confirmedReorder
+  const limits={canContact:false,canOrder:false,canPay:false} as const
+  const hold={...limits,status:'hold',next:'担当と受注訂正・契約・配分の現行版を確認'} as const
   return async function read(dealId:string){
+    if(source.confirmedReorder!==confirmedReorder)return hold
     const cases=new Map<string,Case>()
     const stamps=new Map<string,string>()
     const records=bindIssuedPartnerRecords(source,target=>{
@@ -109,6 +115,7 @@ export function createSalesPartner(source:SalesPartnerSource,identify=staffForLe
     })
     let db:Source<'ownerDb'>|null=null,owner=''
     const result=await createPartnerDesk({
+      get confirmedReorder(){return source.confirmedReorder},
       async ownerDb(id){
         owner=id
         db=await source.ownerDb(id)
@@ -136,10 +143,9 @@ export function createSalesPartner(source:SalesPartnerSource,identify=staffForLe
       },
       compensation:records.compensation,
     },identify)(dealId)
-    const limits={canContact:false,canOrder:false,canPay:false} as const
     const item=result.status==='observed'&&result.orders.find(order=>order.selected)
-    if(!item||!records.current()||!['observed','cancelled'].includes(item.reward))
-      return {...limits,status:'hold',next:'担当と受注訂正・契約・配分の現行版を確認'} as const
+    if(!item||!records.current()||source.confirmedReorder!==confirmedReorder||
+      !['observed','cancelled'].includes(item.reward))return hold
     if(item.reward==='cancelled')
       return {...limits,status:'cancelled',next:'取消前の支払記録と調整の要否を確認'} as const
     return {...limits,status:'observed',channel:item.channel,partialReturn:item.partialReturn,

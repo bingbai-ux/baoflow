@@ -6,7 +6,7 @@ import type { StaffScope } from '../contracts/work'
 import type { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
 import type { CaseOutcomeReader } from './case-outcome'
-import { openChannelHistory } from './channel'
+import { connectConfirmedReorder, openChannelHistory } from './channel'
 import type { CrmTarget } from './crm'
 import { requireActive } from './job-store'
 import { readAssignedCosts, type CostSource } from './order-cost'
@@ -22,7 +22,7 @@ type OwnerDb=NonNullable<Awaited<ReturnType<SalesPartnerSource['ownerDb']>>>
 // sales history. Revoke both snapshots on any intervening change, even undo.
 // Only the attribution service can verify a signed conversion; no matching
 // date, sales channel or order number is a substitute for that decision.
-export interface OutcomeRecords extends Pick<SalesPartnerSource,'ownerDb'>{
+export interface OutcomeRecords extends Pick<SalesPartnerSource,'ownerDb'|'confirmedReorder'>{
   writer:typeof staffForLeads
   history(director:StaffScope,owner:StaffScope,target:CrmTarget):Promise<History|null>
   accounting:Pick<CaseOutcomeReader,'revision'>&{
@@ -79,6 +79,7 @@ export function connectCostedOutcomeRecords(records:OutcomeRecords,costs:CostSou
 }
 
 export function connectOutcomeRecords(records:OutcomeRecords):CaseOutcomeReader{
+  const reorder=connectConfirmedReorder(records)
   return {
     get issuedCosts(){return records.issuedCosts},
     get exclusion(){return records.exclusion},
@@ -95,6 +96,10 @@ export function connectOutcomeRecords(records:OutcomeRecords):CaseOutcomeReader{
       const owner=Object.freeze({actorId:ownerId,role:'sales'} as const)
       const stamps=new Map<string,string>()
       let db:OwnerDb|null=null,history:History|null=null,target:CrmTarget|null=null
+      async function load(key:CrmTarget){
+        const rows=await records.history(director,owner,structuredClone(key))
+        return reorder.attach(rows,director,owner,key)
+      }
       async function login(){
         const session=await records.writer()
         check(session&&session.actor===ownerId)
@@ -122,7 +127,7 @@ export function connectOutcomeRecords(records:OutcomeRecords):CaseOutcomeReader{
         async history(actor,key){
           check(db&&!history&&same(actor,owner)&&key.dealId===ref.dealId&&key.lead.clientId===ref.clientId)
           target=structuredClone(key)
-          history=await records.history(director,owner,key)
+          history=await load(target)
           check(history&&history.cases.every(c=>c.target.lead.clientId===ref.clientId))
           requireActive(history.invalidated,report.invalidated)
           const selected=history.cases.find(c=>c.target.dealId===ref.dealId)
@@ -140,7 +145,7 @@ export function connectOutcomeRecords(records:OutcomeRecords):CaseOutcomeReader{
           await login()
           const current=await records.ownerDb(ownerId)
           check(current)
-          const latest=await records.history(director,owner,structuredClone(target))
+          const latest=await load(target)
           check(latest&&same(latest,history))
           const {history:checked,confirm}=openChannelHistory(latest,target)
           const live=checked.invalidated
@@ -149,7 +154,7 @@ export function connectOutcomeRecords(records:OutcomeRecords):CaseOutcomeReader{
             const key=dealId===ref.dealId?ref:latest.acquisition
             check(key&&key.dealId===dealId&&previous===(await document(current,checked,key)).stamp)
           }
-          return confirm
+          return ()=>{confirm();check(reorder.current())}
         },
       }
     },

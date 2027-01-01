@@ -3,7 +3,8 @@ import type { OperationsPort, StaffScope } from '../contracts/work'
 import { channels, dateInJapan, isPartner, sources, type Channel, type Source } from '../leads/lead'
 import { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
-import { openChannelHistory, readChannelSeries, type ChannelCase, type ChannelHistory } from './channel'
+import { connectConfirmedReorder, openChannelHistory, readChannelSeries,
+  type ChannelCase, type ChannelHistory, type ConfirmedReorder } from './channel'
 import { readCrmFields, type CrmTarget } from './crm'
 import { assignedCrmTarget } from './crm-account'
 import { checkCrmPartnerTerm } from './crm-referral'
@@ -34,6 +35,7 @@ type PartnerCase=ChannelCase & Readonly<{
 }>
 export type PartnerReader=Pick<OperationsPort,'agreement'> & {
   ownerDb:(actorId:string)=>Promise<Parameters<typeof readCrmFields>[0]|null>
+  confirmedReorder?:ConfirmedReorder
   // Only the signed distribution, its current reviewer assignment and the
   // independently recorded per-contract evidence. No payout operation.
   compensation?:(actor:StaffScope,target:CrmTarget)=>Promise<PartnerEvidence|null>
@@ -238,6 +240,7 @@ async function registered(dealId:string,staff:Session,identify:typeof staffForLe
 
 // Bind these readers on the server. The caller selects only a deal.
 export function createPartnerDesk(reader:PartnerReader|null=null,identify:typeof staffForLeads=staffForLeads){
+  const reorder=reader&&connectConfirmedReorder(reader)
   return async function readPartnerTask(dealId:string){
     if(typeof window!=='undefined'||!canonicalId(dealId))return hold
     try{
@@ -245,13 +248,14 @@ export function createPartnerDesk(reader:PartnerReader|null=null,identify:typeof
       if(!staff||!canonicalId(staff.actor))return hold
       const actor={role:'sales',actorId:staff.actor} as const
       if(!reader)return await registered(dealId,staff,identify)
-      if(!await salesProfile(staff))return hold
+      if(!reorder?.current()||!await salesProfile(staff))return hold
       const db=await reader.ownerDb(actor.actorId)
       if(!db)return hold
       const target=await assignedCrmTarget(db,actor.actorId,dealId)
       await readCrmFields(db,actor,target)
       const load=async()=>{
-        const source=await reader.history({...actor},structuredClone(target))
+        const rows=await reader.history({...actor},structuredClone(target))
+        const source=await reorder.attach(rows,actor,actor,target)
         return source&&openChannelHistory(source,target)
       }
       const first=await load()
@@ -289,11 +293,11 @@ export function createPartnerDesk(reader:PartnerReader|null=null,identify:typeof
       // The last payment read can overlap a correction to an earlier sale.
       // Require a fresh history and signed orders in addition to revocation of
       // the original read. A newly loaded copy need not be the same object.
-      const reread=compensation?await load():first
+      const reread=compensation||reader.confirmedReorder?await load():first
       if(!reread)return hold
       const latest=reread.history
       if(stableRecord(latest)!==stamp)return hold
-      if(compensation)for(const {outcome} of latest.cases){
+      if(reread!==first)for(const {outcome} of latest.cases){
         if(outcome&&!same(originals.get(outcome.ref.dealId),
           await readRecordedOrder(reader,actor,outcome.ref,latest.invalidated)))return hold
       }
@@ -311,7 +315,8 @@ export function createPartnerDesk(reader:PartnerReader|null=null,identify:typeof
       })
       first.confirm()
       if(reread!==first)reread.confirm()
-      if(compensation!==reader.compensation||invalidated.aborted||history.invalidated!==invalidated||stamp!==stableRecord(history)||dateInJapan()!==asOf)
+      if(!reorder.current()||compensation!==reader.compensation||invalidated.aborted||
+        history.invalidated!==invalidated||stamp!==stableRecord(history)||dateInJapan()!==asOf)
         return hold
       const next=orders.some(o=>o.state==='cancelled')?'取消前の支払記録と調整の要否を確認':
         orders.some(o=>o.state==='recognized'&&o.channel==='unknown')?'未確認の受注経路を照合':

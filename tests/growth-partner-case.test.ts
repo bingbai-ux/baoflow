@@ -4,10 +4,11 @@ import { isDeepStrictEqual } from 'node:util'
 import { createClient } from '@supabase/supabase-js'
 import { createCaseInbox } from '../src/lib/growth/case-inbox'
 import { createCasePartner, type CasePartnerSource } from '../src/lib/growth/case-partner'
-import { readCampaignPosting } from '../src/lib/growth/case-outcome'
-import { bindChannelReorder } from '../src/lib/growth/channel'
+import { createCaseOutcome, readCampaignPosting } from '../src/lib/growth/case-outcome'
+import { bindChannelReorder, type ConfirmedReorder } from '../src/lib/growth/channel'
 import { readCreativeTask,type CampaignValues } from '../src/lib/growth/marketing'
 import { connectOutcomeRecords,type OutcomeRecords } from '../src/lib/growth/outcome-records'
+import { createPartnerDesk } from '../src/lib/growth/partner'
 import { createSalesPartner, type SalesPartnerSource } from '../src/lib/growth/partner-orders'
 import { conditions, director, facts, id, reviewer } from './fixtures/growth'
 import { pair } from './fixtures/growth-creative'
@@ -160,7 +161,7 @@ function sample(){
   const {ownerDb,history,review,payments:paid}=source
   const issued:SalesPartnerSource={ownerDb,history,review,payments:paid}
   const assigned=createSalesPartner(issued,identify)
-  return {control,initial,repeat,scope,approval,payments,source,issued,run:()=>read(repeat.original.dealId),
+  return {control,initial,repeat,scope,approval,payments,source,issued,identify,run:()=>read(repeat.original.dealId),
     assigned:(dealId=repeat.original.dealId)=>assigned(dealId),
     referrals:()=>createCaseInbox({ownerDb},identify).referralCases(lead.leadId)}
 }
@@ -403,8 +404,72 @@ function settlement(d=sample(),first=false){
     return view.state==='brief'?result:null
   }
   const withoutUsage=()=>readCampaignPosting(connectOutcomeRecords(records),login(true),conversion)
-  return {...d,expenses,partner,statement,signature,records,read,measure,media,withoutUsage}
+  return {...d,expenses,partner,statement,signature,records,read,measure,media,withoutUsage,manager:login(true)}
 }
+
+test('G03→G07 | 営業と管理者が同じ成立原本を再照会し、帰属不明でも返品後の売上は残す',async()=>{
+  const d=settlement(),{target}=d.repeat.claim
+  const {history}=d.issued
+  const queries:Parameters<ConfirmedReorder>[0][]=[]
+  let mode:'issued'|'missing'|'double'|'replaced'='issued'
+  const second=new AbortController()
+  d.issued.history=async(...args)=>{
+    const value=await history(...args)
+    assert.ok(value)
+    return {acquisition:value.acquisition,invalidated:value.invalidated,
+      cases:value.cases.map(row=>({...row,purchase:null})),...(mode==='double'?{reorder:null}:{})}
+  }
+  const confirmed:ConfirmedReorder=async query=>{
+    queries.push(query)
+    if(mode==='missing')return null
+    if(mode==='replaced'){
+      const source=query.viewer.role==='sales'?d.issued:d.records
+      source.confirmedReorder=next=>confirmed(next)
+    }
+    return {initial:d.initial.issued,repeat:mode!=='issued'||queries.length%2?d.repeat.issued:
+      {...d.repeat.issued,invalidated:second.signal}}
+  }
+  d.issued.confirmedReorder=d.records.confirmedReorder=confirmed
+  const assigned=createSalesPartner(d.issued,d.identify)
+  const totals=createPartnerDesk({ownerDb:d.source.ownerDb,agreement:d.source.agreement,
+    history:d.issued.history,get confirmedReorder(){return d.issued.confirmedReorder}},d.identify)
+  const outcome=createCaseOutcome(connectOutcomeRecords(d.records),d.manager)
+  const read=()=>outcome(target.dealId,d.statement.period)
+  const salesView=await assigned(target.dealId)
+  assert.ok(salesView.status==='observed'&&salesView.channel==='self'&&salesView.partialReturn)
+  assert.doesNotMatch(JSON.stringify(salesView),/actorId|invoiceRevision|Jpy|agreementId/)
+  assert.deepEqual(await d.measure(),{grossProfitJpy:633,acquisitionJpy:140,contributionJpy:493})
+  assert.deepEqual(queries,[sales,sales,director,director].map(viewer=>({viewer,owner:sales,...target})))
+  const total=await totals(target.dealId)
+  assert.ok(total.status==='observed')
+  assert.deepEqual([total.bookedJpy,total.selfJpy,total.additionalJpy],[4966,2433,null])
+  assert.deepEqual(queries.slice(4),[sales,sales].map(viewer=>({viewer,owner:sales,...target})))
+  const posting=await d.read()
+  second.abort()
+  assert.throws(posting.confirm)
+  mode='missing'
+  const unknown=await totals(target.dealId)
+  assert.ok(unknown.status==='observed')
+  assert.deepEqual([unknown.bookedJpy,unknown.selfJpy,unknown.orders[1].channel],[4966,null,'unknown'])
+  const summary=await read()
+  assert.ok(summary.status==='partial')
+  assert.deepEqual([summary.acquired,summary.channel,summary.bookedJpy,summary.returnedNetJpy],['referral','unknown',2433,100])
+  assert.equal((await assigned(target.dealId)).status,'hold')
+  await assert.rejects(d.read)
+  queries.length=0
+  d.control.role='admin'
+  assert.equal((await assigned(target.dealId)).status,'hold')
+  assert.equal((await read()).status,'hold')
+  d.control.role='sales'
+  mode='double'
+  assert.equal((await assigned(target.dealId)).status,'hold')
+  assert.equal((await read()).status,'hold')
+  assert.equal(queries.length,0)
+  mode='replaced'
+  assert.equal((await assigned(target.dealId)).status,'hold')
+  assert.equal((await read()).status,'hold')
+  assert.equal(queries.length,2)
+})
 
 test('G03→G07 | 同じ営業と管理者が初回の審査確定と一部返品後の再注文を別々に照合',async()=>{
   const d=sample(),first=settlement(d,true),repeat=settlement(d)

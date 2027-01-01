@@ -1,6 +1,6 @@
 import { sameProduct, type ProductKey } from '../contracts/catalog'
 import type { ApprovedOrder, OrderRef } from '../contracts/operations'
-import type { ClientScope, PartnerScope, StaffScope } from '../contracts/work'
+import type { ClientScope, LeadRef, PartnerScope, StaffScope } from '../contracts/work'
 import { channels, sources, type Channel, type Source } from '../leads/lead'
 import type { InvoiceLine } from '../process/invoice-format'
 import { validQuantity } from '../process/offer-format'
@@ -29,11 +29,42 @@ type IssuedPurchase=Purchase & Readonly<{
   line:Readonly<Required<Pick<InvoiceLine,'quote_id'|'price_revision'|'spec_revision'|'quantity'|'quantity_unit'|'unit_jpy'|'net_jpy'>>>
 }>
 export type ChannelReorder=Readonly<{initial:IssuedPurchase;repeat:IssuedPurchase}>
+export type ConfirmedReorder=(query:Readonly<{
+  viewer:StaffScope;owner:StaffScope;lead:LeadRef;requestId:string;dealId:string;evidenceVersion:number
+}>)=>Promise<ChannelReorder|null>
 export type ChannelHistory<C extends ChannelCase>=Readonly<{
   acquisition:OrderRef|null;cases:readonly C[];invalidated:AbortSignal
   reorder?:ChannelReorder|null
 }>
 const issued=new WeakMap<Purchase,{order:Omit<IssuedPurchase,'invalidated'>;live:AbortSignal}>()
+
+// Call the buyer's issuer only after the desk has established the assigned
+// CRM target. Neither the viewer nor the issuer receives the other's ledger.
+// Every reread obtains its own pair; openChannelHistory retains both signals.
+export function connectConfirmedReorder(source:{confirmedReorder?:ConfirmedReorder}){
+  const read=source.confirmedReorder
+  const current=()=>source.confirmedReorder===read
+  return {current,async attach<C extends ChannelCase>(history:ChannelHistory<C>|null,
+    viewer:StaffScope,owner:StaffScope,target:CrmTarget):Promise<ChannelHistory<C>|null>{
+    if(!history||!current())return null
+    if(read===undefined)return history
+    const {lead:{leadId,clientId,contactId,version},requestId,dealId,evidenceVersion}=target
+    const {invalidated,cases}=history
+    if(typeof window!=='undefined'||'reorder' in history||owner.role!=='sales'||
+      !(invalidated instanceof AbortSignal)||invalidated.aborted||
+      !(viewer.role==='sales'?viewer.actorId===owner.actorId:viewer.role==='admin'&&viewer.actorId!==owner.actorId)||
+      cases.some(row=>row.target.lead.clientId!==clientId||row.purchase&&issued.has(row.purchase))||
+      !cases.some(row=>stableRecord(row.target)===stableRecord(target)))return null
+    const stamp=stableRecord(history)
+    const reorder=await read({
+      viewer:{role:viewer.role,actorId:viewer.actorId},owner:{role:owner.role,actorId:owner.actorId},
+      lead:{leadId,clientId,contactId,version},requestId,dealId,evidenceVersion,
+    })
+    if(!current()||invalidated.aborted||history.invalidated!==invalidated||
+      'reorder' in history||stableRecord(history)!==stamp)return null
+    return {...history,reorder}
+  }}
+}
 
 // Bind the independently verified buyer orders to this history read only.
 // Both desks reload history and keep its signal through the last confirmation.
