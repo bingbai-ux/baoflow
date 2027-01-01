@@ -1,7 +1,8 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { storageInvoiceAmounts, validateStorageInvoice, type StorageInvoiceInput, type StorageInvoiceSnapshot } from '../utils/storage-invoice'
 import { stockId } from '../warehouse/stock-ledger'
-import { check, id, instantNs, stableSnapshot } from './check'
+import { amount, check, id, instantNs, stableSnapshot } from './check'
+import { readInvoicePackets, readReceiptScope } from './factory-receipts'
 import { readStockDeal } from './stock-source'
 
 // 022 adds the issue columns. 051 copies the approved figures into metadata.
@@ -65,20 +66,77 @@ async function issued(db:SupabaseClient,client:string,month:string){
   return row
 }
 
-// Server only. Assigned sales already have company billing access in #9.
-// The case identifies the company, never an allocation, payment or verified
-// warehouse statement. Keep the private invoice snapshot inside this reader.
+// 044 gives the PO a deal and an adopted quote but no customer ID. The signed
+// customer documents anchor the company even if the case is later reassigned.
+type Purchase={id:string;deal_id:string;status:string;source_quote_id:string;factory_id:string;quantity:number;
+  revision:string;spec:string;variant:string;unit:string;frozen:number}
+async function purchase(db:SupabaseClient,dealId:string,orderId:string,scope:Awaited<ReturnType<typeof readStockDeal>>){
+  const {data:o,error}=await db.from('factory_purchase_orders').select(
+    'id,deal_id,status,source_quote_id,factory_id,quantity,revision:snapshot->>agreement_revision,'+
+    'spec:snapshot->>spec_revision,variant:snapshot->>variant_id,unit:snapshot->>quantity_unit,frozen:snapshot->quantity'
+  ).eq('deal_id',dealId).eq('id',orderId).single<Purchase>()
+  check(!error && o?.id===orderId && o.deal_id===dealId && o.status==='ordered' && uuid(o.source_quote_id) &&
+    uuid(o.factory_id) && uuid(o.revision) && uuid(o.spec) && uuid(o.variant) && amount(o.quantity,1) &&
+    o.quantity===o.frozen,reason)
+  const selected=await db.from('order_agreements').select('id,deal_id,status,seq')
+    .eq('deal_id',dealId).eq('status','agreed').single()
+  const a=selected.data
+  check(!selected.error && a?.deal_id===dealId && a.status==='agreed' && uuid(a.id) && amount(a.seq,1),reason)
+  const ref={dealId,clientId:scope.client,agreementId:a.id,seq:a.seq}
+  const agreement=await readReceiptScope(db,ref)
+  const line=agreement.lines.find(l=>l.quote_id===o.source_quote_id)
+  check(agreement.role==='sales' && agreement.actorId===scope.actor && agreement.revision===o.revision &&
+    line && line.quantity===o.quantity && line.quantity_unit===o.unit &&
+    (line.spec_revision===undefined || line.spec_revision===o.spec),reason)
+  const invoice=await readInvoicePackets(db,ref,agreement)
+  check(invoice.lines.some(l=>l.quoteId===o.source_quote_id && l.variantId===o.variant),reason)
+  const decision=await db.from('client_document_responses').select('packet_id,decision')
+    .eq('packet_id',invoice.approvalId).single()
+  check(!decision.error && decision.data?.packet_id===invoice.approvalId && decision.data.decision==='approved',reason)
+  const quote=await db.from('deal_quotes').select('id,deal_id,status,factory_id,variant_id,spec_revision,price_revision,quantity,quantity_unit')
+    .eq('deal_id',dealId).eq('id',o.source_quote_id).single()
+  const q=quote.data
+  check(!quote.error && q?.id===o.source_quote_id && q.deal_id===dealId && q.status==='approved' &&
+    q.factory_id===o.factory_id && q.variant_id===o.variant && q.spec_revision===o.spec && q.quantity===o.quantity &&
+    q.quantity_unit===o.unit && (q.price_revision===null?q.id:q.price_revision)===line.price_revision,reason)
+  return stableSnapshot({ref,agreement,invoice,o,q})
+}
+
+// Keep the private invoice snapshot inside this reader. A selected purchase
+// must be current on both sides of the bill read, even at the same amount.
+async function checkedBill(db:SupabaseClient,dealId:string,month:string,selected?:{orderId:string}){
+  check(typeof window==='undefined' && id(month) && /^(?!0000)\d{4}-(0[1-9]|1[0-2])$/.test(month) &&
+    (!selected || uuid(selected.orderId)),reason)
+  const scope=await readStockDeal(db,dealId)
+  const before=selected && await purchase(db,dealId,selected.orderId,scope)
+  const stamp=stableSnapshot(await issued(db,scope.client,month))
+  const latest=await issued(db,scope.client,month)
+  check(stamp===stableSnapshot(latest),reason)
+  if(selected)check(before===await purchase(db,dealId,selected.orderId,scope),reason)
+  check((await readStockDeal(db,dealId,scope.client)).actor===scope.actor,reason)
+  return latest
+}
+
+function amounts(row:IssuedBill){
+  return {method:row.snapshot.input.method,cartons:row.snapshot.input.cartons,storageJpy:row.storage_fee,
+    inboundJpy:row.handling_fee_in,outboundJpy:row.handling_fee_out,taxJpy:row.snapshot.tax,totalJpy:row.total_amount}
+}
+const held={state:'held'} as const
+
 export async function readCompanyStorageBill(db:SupabaseClient,dealId:string,month:string){
-  const held={state:'held'} as const
-  if(typeof window!=='undefined' || !id(month) || !/^(?!0000)\d{4}-(0[1-9]|1[0-2])$/.test(month))return held
   try{
-    const scope=await readStockDeal(db,dealId)
-    const first=await issued(db,scope.client,month)
-    const stamp=stableSnapshot(first)
-    const latest=await issued(db,scope.client,month)
-    if(stamp!==stableSnapshot(latest) || (await readStockDeal(db,dealId,scope.client)).actor!==scope.actor)return held
-    return {state:'read',scope:'company',month,method:latest.snapshot.input.method,cartons:latest.snapshot.input.cartons,
-      storageJpy:latest.storage_fee,inboundJpy:latest.handling_fee_in,outboundJpy:latest.handling_fee_out,
-      taxJpy:latest.snapshot.tax,totalJpy:latest.total_amount} as const
+    const bill=await checkedBill(db,dealId,month)
+    return {state:'read',scope:'company',month,...amounts(bill)} as const
+  }catch{return held}
+}
+
+// 051 stores one issued bill per company/month. Neither version 1 nor an
+// email receipt proves an absence of corrections or a bank deposit.
+export async function readStorageBillByPurchase(db:SupabaseClient,dealId:string,orderId:string,month:string){
+  try{
+    const bill=await checkedBill(db,dealId,month,{orderId})
+    const {input,version}=bill.snapshot
+    return {state:'read',scope:'company',month,correctionHistory:'unknown',plannedJpy:null,bankReceivedJpy:null,
+      issued:{version,issueDate:input.issue_date,dueDate:input.due_date,...amounts(bill)}} as const
   }catch{return held}
 }

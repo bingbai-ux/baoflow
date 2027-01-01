@@ -243,6 +243,7 @@ test('分納の未確保31個に対し帳簿上26個。確保・出庫・取消�
   const first=await read()
   assert.deepEqual(first.amounts,[30,4,26,10])
   assert.deepEqual(first.pending,{asOf:today,requestCount:2,requested:31,bookShortfall:5})
+  assert.deepEqual(first.next,{role:'sales',record:'出荷依頼',action:'未確保の依頼ごとの数量と帳簿上の不足を照合'})
   assert.match(first.usage.reason,/帳簿上.*使用量と対象期間.*所要日数.*入荷予定/)
   assert.match(first.usage.reason,/不足/)
   const newer=await read('2027-01-08',today)
@@ -264,7 +265,85 @@ test('分納の未確保31個に対し帳簿上26個。確保・出庫・取消�
   lines[4].request.status='cancelled'
   const cancelled=await read()
   assert.deepEqual(cancelled.pending,{asOf:today,requestCount:0,requested:0,bookShortfall:0})
+  assert.deepEqual(cancelled.next,{role:'sales',record:'出荷依頼',action:'確保中の数量と出荷状況を照合'})
   assert.doesNotMatch(cancelled.usage.reason,/不足/)
+})
+
+test('担当営業の確認先は一度に1件。基準時点・未確保・取消後の同意を再読し、移管後には案内しない',async()=>{
+  const s=splitOrder(),{data,actor}=s
+  const pending=data.shipment_request_items[0].request
+  Object.assign(pending,{status:'requested',confirmed_by:null})
+  const read=(db:SupabaseClient)=>readOrderStockByPurchase(db,ref.dealId,uuid(4),'2027-01-08',today)
+  async function next(){
+    const before=structuredClone(data)
+    const source=local(data,undefined,actor)
+    const view=await read(source.db)
+    assert.equal(view.state,'read')
+    const review=view.stock.dispatchReview
+    assert.ok(review)
+    assert.deepEqual(data,before)
+    assert.ok(source.requests.every(r=>r.method==='GET'))
+    assert.deepEqual([view.stock.counted,view.stock.consumed,review.usage.quantity,review.usage.reorderBy],[null,null,null,null])
+    assert.match(review.usage.reason,/実棚.*使用量と対象期間.*所要日数.*入荷予定/)
+    return review
+  }
+  const open=await next()
+  assert.equal(open.outbound,0)
+  assert.deepEqual(open.pending,{asOf:'2027-01-08',requestCount:1,requested:4,bookShortfall:0})
+  assert.equal(open.previousProductionDays,null)
+  assert.deepEqual(open.next,{role:'sales',record:'出荷依頼',action:'未確保の依頼ごとの数量と確保状況を照合'})
+  pending.status='cancelled'
+  const closed=await next()
+  assert.equal(closed.outbound,0)
+  assert.deepEqual(closed.next,{role:'sales',record:'顧客の利用同意',action:'補充検討への同意の有無と対象品目・有効期間を確認'})
+  const late='2027-01-08T00:00:00.000001Z'
+  pending.updated_at=late
+  const changed=await next()
+  assert.deepEqual([changed.pending,changed.outbound],[null,null])
+  assert.deepEqual(changed.next,{role:'sales',record:'出荷依頼',action:'基準時点を過ぎて更新された依頼の確保状況を照合'})
+  data.inventory_items[0].updated_at=late
+  const stale=await next()
+  assert.deepEqual([stale.pending,stale.outbound],[null,null])
+  assert.deepEqual(stale.next,{role:'sales',record:'入出庫履歴',action:'基準日前日までの入出庫と記帳時点を照合'})
+  const transfer=local(data,(table,n)=>{
+    if(table==='order_agreements' && n===3)data.deals[0].sales_user_id=uuid(87)
+  },actor)
+  assert.deepEqual(await read(transfer.db),{state:'held'})
+  assert.equal(data.deals[0].sales_user_id,uuid(87))
+  assert.deepEqual(await read(local(data,undefined,actor).db),{state:'held'})
+})
+
+test('当時の工場回答と発注で日数を照合。前回の製造日数や帳簿不足は次回の所要日数・需要に転記しない',async()=>{
+  const s=withRequests(),{data,actor}=s
+  const order=data.factory_purchase_orders[0].snapshot
+  const line={production_lead_days:20 as number|null}
+  Object.assign(data.deal_quotes[0],{factory_response:{line}})
+  const read=(db:SupabaseClient)=>readOrderStockByPurchase(db,ref.dealId,uuid(4),today,received)
+  for(const [prior,reply,expected] of [[20,20,20],[0,0,0],[null,0,null],[20,null,null]] as const){
+    Object.assign(order,{production_lead_days:prior})
+    line.production_lead_days=reply
+    const source=local(data,undefined,actor),before=structuredClone(data)
+    const view=await read(source.db)
+    assert.equal(view.state,'read')
+    const review=view.stock.dispatchReview
+    assert.ok(review)
+    assert.deepEqual([review.pending?.bookShortfall,review.outbound,review.previousProductionDays],[5,10,expected])
+    assert.deepEqual(review.missingInputs,{counted:true,history:true,arrivals:'missing',
+      leadDays:['approval','artwork','production','inspection','freight','customs','local','buffer']})
+    assert.deepEqual([review.usage.quantity,review.usage.reorderBy,view.stock.counted,view.stock.consumed],[null,null,null,null])
+    assert.deepEqual(data,before)
+    const fields=source.requests.filter(r=>r.fields.includes('production_lead_days'))
+    assert.equal(fields.length,4)
+    assert.ok(fields.every(r=>r.method==='GET' && !/\*|factory_response(,|$)|snapshot(,|$)/.test(r.fields)))
+  }
+  line.production_lead_days=19
+  assert.deepEqual(await read(local(data,undefined,actor).db),{state:'held'})
+  line.production_lead_days=20
+  const changed=local(data,(table,n)=>{
+    if(table==='deal_quotes' && n===2)line.production_lead_days=0
+  },actor)
+  assert.deepEqual(await read(changed.db),{state:'held'})
+  assert.equal(line.production_lead_days,0)
 })
 
 test('未確保依頼の版違い・他社・品目違い・未入庫・途中変更・件数欠落で不足をゼロ扱いしない',async()=>{

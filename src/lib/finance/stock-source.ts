@@ -5,7 +5,7 @@ import { readPages } from '../supabase/read-pages'
 import { isInventoryInteger } from '../utils/inventory-validation'
 import { stockId, type stockVersion } from '../warehouse/stock-ledger'
 import { check, id, instantNs, isoDay, stableSnapshot } from './check'
-import { dispatchPeriod, replenishmentGap, unknownUsage } from './usage'
+import { dispatchPeriod, reviewReplenishmentInputs, unknownUsage } from './usage'
 
 type Version = ReturnType<typeof stockVersion>
 type Item = Version & {cartons_verified:boolean|null}
@@ -242,8 +242,8 @@ function reviewDispatches({from,asOf}:Period,item:Version,verifiedStock:Awaited<
   check(id(from) && isoDay(from) && isoDay(asOf) && from<asOf,mismatch)
   const cutoff=instantNs(asOf+'T00:00:00Z')
   const through=new Date(Date.parse(asOf)-86400000).toISOString().slice(0,10)
-  const current=instantNs(item.updatedAt)<=cutoff && data.movements.every(m=>m.occurred_on<asOf) &&
-    data.lines.every(line=>line.request && instantNs(line.request.updated_at)<=cutoff)
+  const stockCurrent=instantNs(item.updatedAt)<=cutoff && data.movements.every(m=>m.occurred_on<asOf)
+  const current=stockCurrent && data.lines.every(line=>line.request && instantNs(line.request.updated_at)<=cutoff)
   const outbound=current?dispatchPeriod(data.movements.filter(m=>m.tx_type==='outbound'),from,through).quantity:null
   // Phase 1 confirms a request against on-hand less *confirmed* units. The
   // open requests for this item are a what-if total at cutoff, independent
@@ -256,8 +256,19 @@ function reviewDispatches({from,asOf}:Period,item:Version,verifiedStock:Awaited<
     outbound>0?'期間内の出庫は実消費と区別し、移動や返品の有無と使用実績を確認してください。':
     reserved>0?'確保中の数量は出庫に含めず、出荷状況と使用実績を確認してください。':
     '期間内に出庫がなくても消費ゼロとは限りません。使用実績を確認してください。'
-  const checks=replenishmentGap({plan:null,from,through})
-  return {from,through,outbound,pending,usage:unknownUsage(gap+reason+checks)}
+  const {missingInputs,reason:checks}=reviewReplenishmentInputs({plan:null,from,through})
+  check(checks,mismatch)
+  // Only the assigned salesperson has been rechecked. Suggest one record to
+  // inspect, never assume a warehouse assignment or permission to use sales.
+  function next(){
+    if(!stockCurrent)return {record:'入出庫履歴',action:'基準日前日までの入出庫と記帳時点を照合'}
+    if(!pending)return {record:'出荷依頼',action:'基準時点を過ぎて更新された依頼の確保状況を照合'}
+    if(pending.bookShortfall>0)return {record:'出荷依頼',action:'未確保の依頼ごとの数量と帳簿上の不足を照合'}
+    if(pending.requestCount>0)return {record:'出荷依頼',action:'未確保の依頼ごとの数量と確保状況を照合'}
+    if(reserved>0)return {record:'出荷依頼',action:'確保中の数量と出荷状況を照合'}
+    return {record:'顧客の利用同意',action:'補充検討への同意の有無と対象品目・有効期間を確認'}
+  }
+  return {from,through,outbound,pending,missingInputs,usage:unknownUsage(gap+reason+checks),next:{role:'sales',...next()} as const}
 }
 
 // Internal evidence for readOrderStock. Its caller pins and rechecks the

@@ -9,9 +9,9 @@ import { stockId } from '../warehouse/stock-ledger'
 import { readInvoicePackets, readReceiptScope } from './factory-receipts'
 
 type Scope=Awaited<ReturnType<typeof readReceiptScope>>
-type Purchase={id:string;deal_id:string;factory_id:string;status:'ordered'|'cancelled';source_quote_id:string;
+type Purchase={id:string;deal_id:string;factory_id:string;status:'ordered'|'cancelled';source_quote_id:string;production?:unknown;
   quantity:number;variant:string;spec:string;revision:string;unit:QuantityUnit;frozen:number}
-type Quote={id:string;deal_id:string;status:string;factory_id:string;variant_id:string;spec_revision:string;
+type Quote={id:string;deal_id:string;status:string;factory_id:string;variant_id:string;spec_revision:string;production?:unknown;
   price_revision:string|null;quantity:number;quantity_unit:string}
 type Lot={id:string;deal_id:string;order_id:string;quantity:number;unit:string}
 type One<T>=T|T[]|null
@@ -34,7 +34,7 @@ function one<T>(value:One<T>){
   return value[0]??null
 }
 
-async function evidence(db:SupabaseClient,ref:OrderRef,scope:Scope){
+async function evidence(db:SupabaseClient,ref:OrderRef,scope:Scope,withProduction:boolean){
   const invoice=await readInvoicePackets(db,ref,scope)
   const response=await db.from('client_document_responses').select('packet_id,decision')
     .eq('packet_id',invoice.approvalId).single()
@@ -59,8 +59,9 @@ async function evidence(db:SupabaseClient,ref:OrderRef,scope:Scope){
   const [orders,quotes,lots,plans]=await Promise.all([
     forDeal<Purchase>('factory_purchase_orders','id,deal_id,factory_id,status,source_quote_id,quantity,'+
       'variant:snapshot->>variant_id,spec:snapshot->>spec_revision,revision:snapshot->>agreement_revision,'+
-      'unit:snapshot->>quantity_unit,frozen:snapshot->quantity'),
-    forDeal<Quote>('deal_quotes','id,deal_id,status,factory_id,variant_id,spec_revision,price_revision,quantity,quantity_unit'),
+      'unit:snapshot->>quantity_unit,frozen:snapshot->quantity'+(withProduction?',production:snapshot->production_lead_days':'')),
+    forDeal<Quote>('deal_quotes','id,deal_id,status,factory_id,variant_id,spec_revision,price_revision,quantity,quantity_unit'+
+      (withProduction?',production:factory_response->line->production_lead_days':'')),
     forDeal<Lot>('fulfillment_lots','id,deal_id,order_id,quantity,unit'),
     forDeal<Plan>('shipment_plans','id,order_id,deal_id,client_id,factory_id,quantity,created_at,'+
       'phase1:snapshot->phase1,unit:snapshot->>quantity_unit,fulfillment_loads(lot_id,shipping_ref,pickup_on),'+
@@ -206,14 +207,15 @@ type Delivery=ReturnType<typeof project>
 // committed during the second order read can change without a stock version
 // change. Each comparison ends at its own last read, never at a future save.
 async function checkDelivery<T>(db:SupabaseClient,reference:OrderRef,today:string,
-  projectResult:(view:Delivery,order:{first:Evidence;scope:Scope;ref:OrderRef;recheck:()=>Promise<void>})=>Promise<T>){
+  projectResult:(view:Delivery,order:{first:Evidence;scope:Scope;ref:OrderRef;recheck:()=>Promise<void>})=>Promise<T>,
+  withProduction=false){
   try{
     check(typeof today==='string' && isoDay(today),reason)
     const ref=structuredClone(reference)
     const scope=await readReceiptScope(db,ref)
-    const first=await evidence(db,ref,scope)
+    const first=await evidence(db,ref,scope,withProduction)
     async function recheck(){
-      check(stableSnapshot(first)===stableSnapshot(await evidence(db,ref,scope)) &&
+      check(stableSnapshot(first)===stableSnapshot(await evidence(db,ref,scope,withProduction)) &&
         stableSnapshot(scope)===stableSnapshot(await readReceiptScope(db,ref)),reason)
     }
     const result=await projectResult(project(first,scope,ref,today),{first,scope,ref,recheck})
@@ -273,8 +275,17 @@ function orderStock(db:SupabaseClient,reference:OrderRef,today:string,choice:Sto
           scope.lines[0].spec_revision===first.orders[0].spec),reason)
       stock=await readPurchaseStock(db,ref.dealId,ref.clientId,link,recheck,period)
     }
+    // The original production quote can inform a recheck. It is neither an
+    // observed duration nor a lead time promised for a new replenishment.
+    const {dispatchReview:review,...counts}=stock
+    const days=first.orders[0].production,answer=first.quotes[0].production
+    let previousProductionDays:number|null=null
+    if(review && review.outbound!==null && days!=null && answer!=null){
+      check(amount(days) && days<=2147483647 && days===answer,reason)
+      previousProductionDays=days
+    }
     return {state:'read',unit:line.unit,ordered:line.ordered,direct:{planned:line.planned,accepted:line.accepted,
       openDefects:line.openDefects,resolvedDefects:line.resolvedDefects,planCount:line.planCount,receivedCount:line.receivedCount},
-      stock} as const
-  })
+      stock:{...counts,...(review?{dispatchReview:{...review,previousProductionDays}}:{})}} as const
+  },dispatchFrom!==undefined)
 }

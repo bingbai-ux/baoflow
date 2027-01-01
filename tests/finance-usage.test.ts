@@ -6,7 +6,7 @@ import { buyer, carton, cupOffer, paperCup } from './fixtures/standard-cup'
 import { balance, plan, arrival } from './fixtures/finance-warehouse'
 import { assumedPlan, declaration, declaredPlan, dispatch, now, observed, sampleAuthority, sampleForecast,
   shipped, type UsagePermission } from './fixtures/finance-usage'
-import { estimateUsage, type UsageStatement } from '../src/lib/finance/usage'
+import { estimateUsage, reviewReplenishmentInputs, type UsageStatement } from '../src/lib/finance/usage'
 import { forecastReplenishment } from '../src/lib/finance/warehouse'
 import { recordSuggestion, withdrawEstimate } from './fixtures/finance-stock'
 
@@ -54,6 +54,10 @@ test('補充に足りない記録を区別。使用実績ゼロ・工程ゼロ�
   Reflect.deleteProperty(incomplete.leadDays,'freight')
   const missing=held(read({...incomplete,history:[],arrivals:[{...arrival,eta:'2027-01-04'}]}),
     /使用量.*所要日数（輸送）.*受取記録.*新しい到着日/)
+  const needs=reviewReplenishmentInputs({source:'pos',balance,
+    plan:{...incomplete,history:[],arrivals:[{...arrival,eta:'2027-01-04'}]}})
+  assert.equal(needs.reason,missing)
+  assert.deepEqual(needs.missingInputs,{counted:false,history:true,leadDays:['freight'],arrivals:'overdue'})
   assert.doesNotMatch(missing,/承認|入稿|製造|実棚/)
   const noCount=structuredClone(balance)
   Reflect.deleteProperty(noCount,'counted')
@@ -63,7 +67,10 @@ test('補充に足りない記録を区別。使用実績ゼロ・工程ゼロ�
     assert.doesNotMatch(reason,/foreign|incoming|old|所要日数/)
   }
   const zero={...observed,quantity:0}
-  const result=estimateUsage(buyer,cupOffer,balance,{...plan,history:[{...plan.history[0],quantity:0}]},
+  const recordedZero={...plan,history:[{...plan.history[0],quantity:0}]}
+  assert.deepEqual(reviewReplenishmentInputs({source:'pos',balance,plan:recordedZero}),
+    {missingInputs:{counted:false,history:false,leadDays:[],arrivals:null},reason:null})
+  const result=estimateUsage(buyer,cupOffer,balance,recordedZero,
     zero,sampleAuthority(zero,observed),now)
   assert.equal(result.state,'forecast')
   assert.deepEqual([result.projection.total,result.projection.lead,result.quantity,result.action],[0,7,0,'watch'])
