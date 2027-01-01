@@ -13,6 +13,7 @@ import { bindPortalReorder, createPortalReorderAction } from '../src/lib/commerc
 import { createPortalIssuer, type PortalIssuerSource } from '../src/lib/commerce/portal-issuer'
 import { createPricedPortalIssuer, type PortalPricingRecords } from '../src/lib/commerce/portal-pricing'
 import { createOwnerPortalAction, portalOrderSql, type PortalOwnerSource } from '../src/lib/commerce/portal-originals'
+import { readCustomerInstalments, type InvoiceInstalments } from '../src/lib/commerce/instalments'
 import type { ReorderPort } from '../src/lib/commerce/reorder'
 import { sampleChoices, sampleShop } from './fixtures/commerce'
 import { caseId, caseTransaction, prepareCase } from './fixtures/commerce-db'
@@ -1839,4 +1840,55 @@ test('C04 通常購入 | 保存直後の同額改版・顧客校正変更・撤�
     assert.notEqual((await d.send({action:'accept',quantity:100,version:prepared.version})).state,'review')
     assert.deepEqual([d.control.saves,d.control.commits,d.control.current],[1,0,null],event)
   }
+})
+
+test('invoice connects the original unpaid order to its own schedule without charging',async()=>{
+  const data=example()
+  data.account.payload.orders=[]
+  data.case.payload.simple_status='quote_confirmed'
+  data.case.payload.document.stage='invoice'
+  data.documents[0].stage='invoice'
+  const {db,calls}=local(data)
+  const ref={clientId:company,dealId:deal,agreementId:id(7),seq:1,offerId:order100.offerId,round:1,orderRevision:id(8)}
+  const basis={kind:'approved' as const,reference:'isolated cup'}
+  const price={...priceBook,basis,tiers:[{...priceBook.tiers[0],quoteId:id(10)}]}
+  const shop={...sampleShop,offer:{product:{...paperCup,basis},packing:{...carton,basis},price}}
+  const line=selectLine(shop,100,null)
+  assert.equal(line.state,'line')
+  const cart=[{selection:line.selection,stamp:line.stamp}]
+  const financing={...sampleShop.financing!,selections:[line.selection],dueDates:['2027-01-25','2027-02-25','2027-03-25']}
+  const contract={...ref,actorId:actor,contractId:id(35),reference:financing.reference,revision:1}
+  const grant={actorId:actor,order:ref,invoiceId:invoice,approvalId:quote,issuerId:id(9),variantId:id(11),
+    quoteId:id(10),selection:line.selection,openJpy:2787,balanceRevision:1,terms:contract,conditionsVersion:'payer-v1'}
+  const assignment={actorId:actor,clientId:company,dealId:deal}
+  const controller=new AbortController()
+  let fee:number|null=60
+  const records:InvoiceInstalments={
+    link:async(owner,caseId)=>owner.actorId===actor&&owner.clientId===company&&caseId===deal?{record:grant,invalidated:controller.signal}:null,
+    current:async()=>({scope:buyer,assignment,active:true,terms:contract,agreementUntil:financing.expiresAt,
+      cart,choices:[{...shop,financing}]}),
+    agreement:async()=>({...order100,...ref,source:'record'}),
+    offer:async()=>({source:'synthetic',terms:contract,status:'confirmed',selections:financing.selections,
+      currency:'JPY',expiresAt:financing.expiresAt,principalJpy:2787,customerFeeJpy:fee,count:3,totalJpy:2847,
+      payments:financing.dueDates.map(dueOn=>({dueOn,amountJpy:949}))}),
+    nowMs:()=>shop.nowMs,
+  }
+  const read=(tag?:string)=>readCustomerInstalments(db,deal,records,tag)
+  const open=await read()
+  assert.equal(open.state,'read')
+  assert.deepEqual([open.orderUpfrontJpy,open.principalJpy,open.customerFeeJpy,open.totalJpy,open.canPay,
+    open.payments.map(p=>p.amountJpy)],[1394,2787,60,2847,false,[949,949,949]])
+  assert.equal((await read(open.tag)).state,'read')
+  financing.dueDates[2]='2027-03-26'
+  assert.deepEqual(await read(open.tag),{state:'changed',canPay:false})
+  const hold={state:'held',canPay:false}
+  fee=null
+  assert.deepEqual(await read(),hold)
+  fee=60
+  grant.openJpy=1393
+  assert.deepEqual(await read(),hold)
+  grant.openJpy=2787
+  data.documents[0].stage='settled'
+  assert.deepEqual(await read(),hold)
+  assert.equal(calls.includes(queue),false)
 })

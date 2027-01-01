@@ -98,7 +98,8 @@ function multiEdition(p:Packet){
 
 // Only this customer's two current documents. Use the public decision stages,
 // never the finance detail RPC (which also returns bank data and references).
-async function documents<T>(db:Database,company:string,deal:string,invoiceId:string,project:(packet:Packet)=>T){
+async function documents<T>(db:Database,company:string,deal:string,invoiceId:string,project:(packet:Packet)=>T,
+  invoiceStage:'settled'|'invoice'='settled'){
   // #9 on_agreement cannot issue a shared pair over existing packets. Count
   // historical headers too for multi-line totals, but read only active lines.
   const multiple=project===multiEdition
@@ -124,7 +125,7 @@ async function documents<T>(db:Database,company:string,deal:string,invoiceId:str
     requireFact(p && d && uuid(p.id) && p.id===d.id && d.company_id===company && p.client_id===company &&
       uuid(p.document_id) && p.original===p.document_id && p.kind===kind &&
       d.deal_id===deal && p.deal_id===deal && p.status==='active' && d.status==='active' &&
-      d.stage===(kind==='invoice'?'settled':'approved') && value(d.total)===value(p.total))
+      d.stage===(kind==='invoice'?invoiceStage:'approved') && value(d.total)===value(p.total))
     if(multiple)requireFact(p.number===d.number)
     return {id:p.id,original:p.original,number:p.number,approval:p.approval_packet_id,line:project(p)}
   }
@@ -138,6 +139,24 @@ async function documents<T>(db:Database,company:string,deal:string,invoiceId:str
   requireFact(typeof invoice.number==='string' && /^.+-I[1-9]\d*$/.test(invoice.number) &&
     quote.number===invoice.number+'-Q')
   return {...pair,invoiceNumber:invoice.number}
+}
+
+// A single open invoice may be compared with a separate lender quote.
+// Pending payment reports and settled documents are not eligible. A partial
+// payment cannot be ruled out here. The owner must confirm the balance.
+export async function currentInvoice(db:Database,dealId:string){
+  requireFact(typeof window==='undefined'&&uuid(dealId))
+  const {data,error}=await db.auth.getUser()
+  const actorId=data.user?.id
+  requireFact(!error&&uuid(actorId))
+  const ws=await customerWorkspace(db)
+  const clientId=ws.companyId
+  const matches=ws.deals.filter(d=>d.id===dealId)
+  requireFact(ws.actorId===actorId&&uuid(clientId)&&matches.length===1)
+  const packet=matches[0].document
+  requireFact(packet?.stage==='invoice'&&packet.deal===dealId)
+  const pair=await documents(db,clientId,dealId,packet.id,edition,'invoice')
+  return {owner:{role:'client' as const,actorId,clientId},dealId,pair}
 }
 
 async function visibleCase(db:Database,actor:string,sourceId:string){
