@@ -80,8 +80,12 @@ example+=`  await runFulfillmentFlow({orderId,admin,staff,client,factory,page})
     await panel.screenshot({path:${JSON.stringify(root)}+'/stock-'+stage+'.png'})
     console.log('PASS HQ sales stock',stage,units,fee)
   }:undefined
-  await verifyOrderStock({staff,colleague,client,foreign,orderId,company,dealId,agreementId:contract.id,today:date(),uuid,inspect,
-    order:orders[0].snapshot,other,readAtClose})
+  const workdir=process.cwd()
+  try{
+    process.chdir(resolve(testInfo.file,'../../..'))
+    await verifyOrderStock({staff,colleague,client,foreign,orderId,company,dealId,agreementId:contract.id,today:date(),uuid,inspect,
+      order:orders[0].snapshot,other,readAtClose})
+  }finally{process.chdir(workdir)}
   verifyRender()
 })
 `
