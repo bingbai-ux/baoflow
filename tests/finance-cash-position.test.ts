@@ -1137,7 +1137,8 @@ test('O09/C05 | 同一請求の入金仕訳と残高のみ管理者照会に接�
   assert.deepEqual([expired.state,expired.invoice,expired.payment],['held',null,null])
 })
 
-test('O09 | 担当管理者だけが訂正仕訳・試算表の残高と同じ原本で資金予定を確認する。実績、利益には加算しない',async()=>{
+test('O09 | 担当管理者だけが訂正仕訳・試算表の残高と同じ原本で資金予定を確認する。実績、利益には加算しない',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse('2027-01-10T03:00:00Z')})
   const {bank,close,closing}=await currentCase(null,3,scheduled)
   const issued=withSchedule(close),reader=new CashPositionReader(identity,bank)
   const stop=new AbortController(),day=close.originals.head.asOf
@@ -1247,7 +1248,8 @@ test('O09/K07 | 担当の最終確認中に同額の訂正版を再照会した�
   assert.deepEqual(await review(dealId),latest)
 })
 
-test('O09 | 欠測、旧締め、別の帳簿・期間、予定の二重計上、照会中の訂正は金額不明。相手先の受取を保持',async()=>{
+test('O09 | 欠測、旧締め、別の帳簿・期間、予定の二重計上、照会中の訂正は金額不明。相手先の受取を保持',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse('2027-01-10T03:00:00Z')})
   const {open,close}=await currentCase(null,3,scheduled)
   const current=withSchedule(close),{totals}=current,plan=totals.outlook!
   const rejected=(result:Awaited<ReturnType<typeof open>>)=>{
@@ -1371,9 +1373,28 @@ test('O08/K08 | 同じ帳簿・期間の月報訂正と仕訳再訂正を再照�
   const differentPeriod={...issued,totals:{...issued.totals,outlook:{...issued.totals.outlook!,from:'2027-01-02'}}}
   const held=await forecast.open({storage:approved,current:async()=>differentPeriod},caseConnection(rows).db)
   assert.equal(held.statement,null)
+
+  // The case crosses midnight in Japan during the final close. Its owner
+  // still serves the previous day's snapshot and clock, including the stored
+  // company charge. Retain the separately verified receipt, never the trial.
+  const midnight=Date.parse('2027-01-11T00:00:00+09:00')
+  t.mock.timers.setTime(midnight-1)
+  const closing={...issued,validUntil:'2027-01-11T00:30:00+09:00'}
+  let closes=0
+  const inspect=()=>forecast.open({storage:approved,supplierClosings:new Map([[orderId,forecast.closing]]),
+    nowMs:()=>midnight-1,async current(){
+      if(++closes===2)t.mock.timers.setTime(midnight)
+      return closing
+    }},caseConnection(rows).db)
+  const crossed=await inspect()
+  assert.deepEqual(crossed.receipts,joined.receipts)
+  assert.deepEqual([crossed.statement,crossed.review?.bank,crossed.funding],[null,null,unknown])
+  assert.deepEqual(await inspect(),crossed)
+  assert.equal(closes,2)
 })
 
-test('O09 | 担当者の合意版・自社入出金と独立した締め後の訂正を照合。資金差額と案件利益を区別',async()=>{
+test('O09 | 担当者の合意版・自社入出金と独立した締め後の訂正を照合。資金差額と案件利益を区別',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse('2027-01-10T03:00:00Z')})
   const {open,close,closing,correction}=await currentCase()
   const rows=financeCase(),saved=structuredClone(rows)
   const view=await open({},caseConnection(rows).db)
@@ -1393,7 +1414,8 @@ test('O09 | 担当者の合意版・自社入出金と独立した締め後の�
   assert.deepEqual(await open(),view)
 })
 
-test('O09 | 同じ担当の会社・合意・請求に限って資金原本を選択し、訂正と一括失効を照合',async()=>{
+test('O09 | 同じ担当の会社・合意・請求に限って資金原本を選択し、訂正と一括失効を照合',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse('2027-01-10T03:00:00Z')})
   const {bank,open,close,closing}=await currentCase()
   const reader=new CashPositionReader(identity,bank)
   const key={clientId,dealId,agreementId,seq,companyId,actorId:officer.actorId,asOf:'2027-01-10',
@@ -1440,7 +1462,8 @@ test('O09 | 同じ担当の会社・合意・請求に限って資金原本を�
   assert.equal(revoked.receipts.state,'read')
 })
 
-test('O09 | 会社・合意・締め・訂正原票の矛盾や失効時は資金不明。確認済の請求と相手先受取を維持',async()=>{
+test('O09 | 会社・合意・締め・訂正原票の矛盾や失効時は資金不明。確認済の請求と相手先受取を維持',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse('2027-01-10T03:00:00Z')})
   const {open,close,closing,ledger,correction}=await currentCase()
   const {originals,totals}=close
   let count=0,reads=0
@@ -1487,7 +1510,8 @@ test('O09 | 会社・合意・締め・訂正原票の矛盾や失効時は資�
   assert.deepEqual([reads,count],[2,2])
 })
 
-test('O09 | 他担当・営業は会計原本を照会せず、照会中の権限喪失は記録も伏せる',async()=>{
+test('O09 | 他担当・営業は会計原本を照会せず、照会中の権限喪失は記録も伏せる',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse('2027-01-10T03:00:00Z')})
   const {open,close}=await currentCase()
   let calls=0
   for(const fault of ['営業','他担当','移管']){

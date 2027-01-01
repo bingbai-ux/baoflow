@@ -410,6 +410,11 @@ async function inspectCase(db:SupabaseClient,target:string|FundingSelection,toda
     const selected=typeof target==='string'?{id:target,order:null}:{...target}
     const {id:dealId,order}=selected
     if(typeof target!=='string')check(Object.keys(selected).length===2 && id(dealId) && id(order),reason)
+    // Only a live close must match the application's Japanese day. The
+    // retained ledger can still report yesterday on both reads. Its clock
+    // does not certify the database date or replace the receipt check.
+    const openingDay=freshness||resolve?todayInJapan():null
+    const onDay=()=>openingDay===null||(openingDay===today&&todayInJapan()===today)
     const withFunding=reader instanceof CashPositionReader || !!resolve
     const joined=await beginReceiptCheck(db,dealId,today,null,withFunding,order,finance)
     if(typeof target!=='string')check(same(target,selected),reason)
@@ -434,7 +439,7 @@ async function inspectCase(db:SupabaseClient,target:string|FundingSelection,toda
     const binding=withFunding?joined.binding(first.entries.receipts):null
     let selectedSource:Awaited<ReturnType<typeof fundingSource>>=null
     if(binding?.role==='admin' && !customer.recordedRefundJpy && !customer.invoiceDifferenceJpy &&
-      !customer.reports.some(r=>r.status==='pending') && binding.fullyReceived){
+      !customer.reports.some(r=>r.status==='pending') && binding.fullyReceived && onDay()){
       if(resolve && typeof window==='undefined'){
         selectedSource=await fundingSource(db,binding,key=>
           !invoice||same(invoice.key,key)?resolve(key):Promise.resolve(null))
@@ -459,14 +464,14 @@ async function inspectCase(db:SupabaseClient,target:string|FundingSelection,toda
     const orders=await (final??finish())
     // The last independent close can finish after #9's own recheck.
     if(final && selectedSource)await selectedSource.recheckAssignment()
-    if(closing && (!closing.active() || (selectedSource && !selectedSource.active()))){
+    if(closing && (!closing.active() || (selectedSource && !selectedSource.active()) || !onDay())){
       bank=null
       funding=unknown
       closing=null
     }
     if(invoice&&closing&&selectedSource){
       const source=selectedSource,close=closing
-      invoice.watch(()=>close.active()&&source.active())
+      invoice.watch(()=>close.active()&&source.active()&&onDay())
     }
     // The final independent bank read can finish after the case recheck.
     if(typeof target!=='string')check(same(target,selected),reason)
