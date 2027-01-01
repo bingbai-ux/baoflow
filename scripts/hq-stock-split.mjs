@@ -1,0 +1,92 @@
+// Run one split-allocation branch of #9's synthetic example. Never edit the
+// original tests or include these additions in a normal customer build.
+import {execFileSync,spawnSync} from 'node:child_process'
+import {existsSync,readFileSync,realpathSync,unlinkSync,writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {basename,dirname,join} from 'node:path'
+import {transformSync} from 'esbuild'
+
+const root=realpathSync(process.cwd())
+const base='tests/local/phase1-paper-cup.spec.ts',flow='tests/local/phase1-fulfillment-flow.ts'
+const file='tests/local/hq-stock-split.spec.ts',delivery='tests/local/hq-stock-delivery.ts'
+const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim()
+if(process.argv.length!==2 || process.env.BAO_TEST_STACK!=='isolated' ||
+  dirname(root)!==realpathSync(tmpdir()) || !basename(root).startsWith('bao-hq-review-') ||
+  realpathSync('tests/local')!==join(root,'tests/local') || git('rev-parse','--show-toplevel')!==root ||
+  git('log','-1','--format=%s')!=='Ephemeral offline BAO review only' || git('diff','--name-only','HEAD') ||
+  git('diff','--name-only','HEAD^','HEAD','--','tests/local','tests/e2e','scripts/measure-phase1-browser.mjs',
+    'src/components/portal/client-portal.tsx','src/components/process/invoice-panel.tsx') ||
+  git('hash-object',base)!=='ddffc34debbd5aac314987a2c67bbdb4d92dfd2b' ||
+  git('hash-object',flow)!=='5268fb4d5a8a478cba828f70a8860e075037c0b4' ||
+  git('hash-object','src/components/portal/client-portal.tsx')!=='a59593781ace199103e81bb82f8c62c70d2517be' ||
+  [file,delivery,'.next','.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
+  throw Error('Expected an isolated, unpatched review workspace')
+for(const path of ['src/lib/finance/delivery-balance.ts','src/lib/finance/stock-source.ts','tests/hq-order-stock.mjs']){
+  if(!existsSync(path)||realpathSync(path)!==join(root,path)||!git('ls-files','--',path))
+    throw Error('Assemble the assigned finance readers first')
+}
+function change(input,anchor,replacement){
+  if(input.split(anchor).length!==2)throw Error('Check the pinned paper cup example')
+  return input.replace(anchor,()=>replacement)
+}
+function before(input,anchor){
+  const parts=input.split(anchor)
+  if(parts.length!==2)throw Error('Check the pinned delivery steps')
+  return parts[0]
+}
+
+// Keep the original synthetic accounts, commercial terms, two-sided proof
+// and production checks. This branch ends at partial deliveries, never at a
+// "delivered" transition or the collection of a final payment.
+let example=before(readFileSync(base,'utf8'),'  const shippedDocs=await runFulfillmentFlow(')
+example=change(example,"from './phase1-fulfillment-flow'","from './hq-stock-delivery'")
+example=change(example,'"packing":"100個箱入り"','"packing":"20個箱入り"')
+example=change(example,'合成紙カップをリードから版の固定、半額前受、工場の両者校正、製造、分便の検収まで進める',
+  '紙カップ100個の直送と保管を分け、再検収、確保、出庫と残数を照合する')
+example+=`  await runFulfillmentFlow({orderId,admin,staff,client,factory,page})
+  const {verifyOrderStock}=await import('../hq-order-stock.mjs')
+  await verifyOrderStock({staff,client,foreign,orderId,company,dealId,agreementId:contract.id,today:date(),uuid})
+  verifyRender()
+})
+`
+
+// Reuse the QC, lot, operators and transport evidence. Deliver only 3 x 20.
+// The original (20, 20, 60) case is tested separately without this split.
+const source=readFileSync(flow,'utf8')
+let partial=before(source,"  expect((await execute(staff,'advance_shipped',{plan_id:planIds[0]})).error).not.toBeNull()")
+partial=change(partial,'release(60,60)','release(20,60)')
+partial=change(partial,'[20,20,60]','[20,20,20]')
+partial=change(partial,'cartons:2,shipping_ref','cartons:1,shipping_ref')
+const start='  for (const [index,p] of planned.entries()) {'
+const path=before(source,"    if (index===0) {")
+if(path.split(start).length!==2)throw Error('Check delivery inspection anchor')
+partial+=`  for(const p of planned)await checked(execute(factory,'report',{
+    plan_id:p.id,kind:'factory_dispatched',clearance_id:p.clearance_id,occurred_at,source:'Synthetic dispatch',reference:'CN-'+uuid(),
+  }))
+`+start+path.split(start)[1]+`    if(index===0){
+      const pending=uuid()
+      await checked(execute(client,'inspect',{...receipt,accepted:19,defective:1,evidence:'Synthetic damaged rim'},pending))
+      await checked(execute(client,'inspect',{...receipt,accepted:1,expected_accepted:19,expected_defective:1,
+        resolves:pending,evidence:'Synthetic rim rechecked'}))
+    }else await checked(execute(client,'inspect',receipt))
+  }
+  expect((await current()).deal_status).toBe('in_production')
+}
+`
+const generated=[[delivery,partial],[file,example]]
+for(const [path,content] of generated)transformSync(content,{sourcefile:path,loader:'ts',logLevel:'silent'})
+const created=[]
+try{
+  for(const [path,content] of generated){
+    writeFileSync(path,content,{flag:'wx',mode:0o600})
+    created.push([path,content])
+  }
+  const run=spawnSync(process.execPath,['scripts/run-local-supabase-e2e.mjs',
+    '--isolated','--built','--review-fixture','--reporter=list',basename(file)],{stdio:'inherit'})
+  if(run.error||run.status!==0)process.exitCode=1
+}finally{
+  for(const [path,content] of created){
+    if(readFileSync(path,'utf8')!==content)throw Error('Unexpected change to the temporary split test')
+    unlinkSync(path)
+  }
+}
