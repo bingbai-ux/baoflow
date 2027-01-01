@@ -16,9 +16,11 @@ export type PartnerRecords=Pick<SalesPartnerSource,'review'|'payments'>
 // Existing expense rows may already be inside the posted cost of goods.
 // The accounting statement and the signed attribution must both identify
 // the same allocation. Never infer that link from an amount or row order.
+type PaymentOrigin=Pick<PartnerEvidence['entries'][number]['allocation'],
+  'contractId'|'confirmationId'|'scheduleId'|'receiptId'>
 export type PartnerPosting=Readonly<{
   saleRevision:number;reviewRevision:number;paymentRevision:number;evidenceId:string
-  entries:readonly Readonly<{contractId:string;expenseId:number;basis:'inGross'|'additional'}>[]
+  entries:readonly Readonly<PaymentOrigin & {expenseId:number;basis:'inGross'|'additional'}>[]
 }>
 
 const same=(a:unknown,b:unknown)=>stableRecord(a)===stableRecord(b)
@@ -77,8 +79,13 @@ export async function readPartnerPosting(records:PartnerRecords,db:Db,owner:Staf
   check(matched&&verified&&posted.entries.length===verified.entries.length)
   let additional=0
   for(const entry of verified.entries){
-    const row=posted.entries.find(e=>e.contractId===entry.allocation.contractId)
+    const {contractId,confirmationId,scheduleId,receiptId}=entry.allocation
+    const row=posted.entries.find(e=>e.contractId===contractId)
     check(row&&amount(row.expenseId)&&row.expenseId>0&&amount(entry.amountJpy)&&entry.stage!=='candidate')
+    // A revised payment can keep its amount and ledger line. Require both
+    // signed sources to name the current issued IDs, including any settlement.
+    check(confirmationId!==undefined&&row.confirmationId===confirmationId&&
+      row.scheduleId===scheduleId&&row.receiptId===receiptId)
     const line=lines.get(row.expenseId)
     check(line&&line.jpy===entry.amountJpy&&line.basis===row.basis&&
       (line.basis==='inGross'||line.basis==='additional'))

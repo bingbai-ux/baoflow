@@ -288,8 +288,8 @@ function settlement(){
     {id:703,basis:'additional' as const,jpy:100},{id:704,basis:'additional' as const,jpy:20},
   ]
   const partner={evidenceId:id(131),saleRevision:1,reviewRevision:1,paymentRevision:2,entries:[
-    {contractId:id(12),expenseId:701,basis:'inGross' as const},
-    {contractId:id(22),expenseId:702,basis:'additional' as const},
+    {contractId:id(12),confirmationId:id(137),scheduleId:id(141),receiptId:id(143),expenseId:701,basis:'inGross' as const},
+    {contractId:id(22),confirmationId:id(138),scheduleId:id(142),expenseId:702,basis:'additional' as const},
   ]}
   const charge={ownerId,jobId:'48',requestId:media.requestId,attempt:1,units:2,model:'synthetic',
     confirmed:true,evidenceId:id(168),revision:1,amountJpy:20}
@@ -392,7 +392,7 @@ test('G03→G07 | 署名後の同額再計上は再審査・支払照合・再�
   assert.ok(first.partner)
   assert.throws(()=>first.partner!.measured(other,d.repeat.claim.target.lead,
     {...conditions,directorId:other.actorId,agreementId:d.repeat.original.agreementId}))
-  assert.doesNotMatch(JSON.stringify(first),/evidenceId|reviewerId|contractId|receiptId|supplement|partnerId/)
+  assert.doesNotMatch(JSON.stringify(first),/evidenceId|reviewerId|contractId|confirmationId|scheduleId|receiptId|supplement|partnerId/)
   d.approval.abort()
   assert.throws(first.confirm)
   assert.throws(first.partner.evidence)
@@ -419,12 +419,42 @@ test('G03→G07 | 署名後の同額再計上は再審査・支払照合・再�
   assert.deepEqual(await changed.measure(),{grossProfitJpy:633,acquisitionJpy:140,contributionJpy:493})
 })
 
+test('G03→G07 | 一部返品後の同額の受領訂正と予定の支払完了は、両方の計上根拠を更新して一度だけ控除',async()=>{
+  const d=settlement()
+  const expected={grossProfitJpy:633,acquisitionJpy:140,contributionJpy:493}
+  assert.deepEqual(await d.measure(),expected)
+  const prior=await d.read()
+  const {claim,statement}=d.repeat
+  // Payment records are independently ordered, with a replacement receipt
+  // for the in-gross fee and a first settlement for the additional fee.
+  Object.assign(claim.outcome.allocations[0],{receiptId:id(965)})
+  statement.schedules[1].result!.receiptId=id(965)
+  Object.assign(claim.outcome.allocations[1],{receiptId:id(966),recordedJpy:20})
+  statement.schedules[0].result={state:'settled',receiptId:id(966),recordedJpy:20}
+  statement.revision++
+  d.partner.paymentRevision++
+  d.statement.revision++
+  d.signature.statementRevision++
+  d.signature.partner=structuredClone(d.partner)
+  assert.throws(prior.confirm)
+  await assert.rejects(d.read)
+  Object.assign(d.partner.entries[1],{receiptId:id(966)})
+  d.signature.partner=structuredClone(d.partner)
+  await assert.rejects(d.read)
+  d.partner.entries[0].receiptId=id(965)
+  await assert.rejects(d.read)
+  d.signature.partner=structuredClone(d.partner)
+  assert.deepEqual(await d.measure(),expected)
+})
+
 test('G03→G07 | 担当・審査・独立資料の欠落、内訳相違と二重割当、支払後訂正の保留',async()=>{
   const faults:Record<string,(d:ReturnType<typeof settlement>)=>void>={
     actor:d=>d.control.owner=id(192),role:d=>d.control.role='admin',transfer:d=>Object.assign(d.repeat.review,{ownerId:id(191)}),
     reviewer:d=>d.control.reviewer=false,removed:d=>d.control.cancelled=true,
     missing:d=>delete d.records.partner,absent:d=>d.expenses.shift(),
     basis:d=>Object.assign(d.expenses[0],{basis:'additional'}),
+    unconfirmed:d=>{Reflect.deleteProperty(d.partner.entries[1],'confirmationId');d.signature.partner=structuredClone(d.partner)},
+    wrongSchedule:d=>{d.partner.entries[0].scheduleId=id(142);d.signature.partner=structuredClone(d.partner)},
     repeated:d=>{d.partner.entries[1].expenseId=701;d.signature.partner=structuredClone(d.partner)},
     sharedCharge:d=>{d.statement.creative.drafts[0].expenseId=702;d.signature.creative=structuredClone(d.statement.creative)},
     previousOrder:d=>Object.assign(d.initial.claim,{expenses:[structuredClone(d.expenses[1])]}),
