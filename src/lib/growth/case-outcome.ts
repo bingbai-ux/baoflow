@@ -59,7 +59,7 @@ type SalesRecords=Pick<PartnerReader,'ownerDb'|'agreement'|'history'>&{
   partner?:PartnerRecords
 }
 export type CaseOutcomeReader=(SalesRecords&Pick<PartnerReader,'confirmedReorder'>|
-  {bindSales(actor:StaffScope,report:Statement):SalesRecords})&{
+  {bindSales(actor:StaffScope,report:Statement,media?:Media):SalesRecords})&{
   // The enclosing campaign may recheck this posting through its final login.
   // No amounts, order identities or additional reads are passed to the caller.
   keepPosting?(confirm:()=>void):void
@@ -256,7 +256,7 @@ function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conv
       const owner=Object.freeze({role:'sales',actorId:report.ownerId} as const)
       // Scope the owner's authenticated reads to this one statement. Two
       // concurrent opens must never share an order, an actor or a revision.
-      const sales='bindSales' in reader?reader.bindSales(director,report):reader
+      const sales='bindSales' in reader?reader.bindSales(director,report,conversion?.media):reader
       const db=await sales.ownerDb(owner.actorId)
       check(db)
       const target=await assignedCrmTarget(db,owner.actorId,dealId)

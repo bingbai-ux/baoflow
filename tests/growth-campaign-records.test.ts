@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { bindIssuedSalesHistory } from '../src/lib/growth/outcome-records'
 import { readCampaignDisplay, readCampaignOutcome, type CampaignOutcomeSource } from '../src/lib/growth/campaign-outcome'
 import { director, id, reviewer } from './fixtures/growth'
 import { sales } from './fixtures/standard-cup'
@@ -294,10 +295,37 @@ test('G03/G07 | 原価発行済みの成約で、当該期間の署名・対象�
   allocated.outcome.exclusion=outcome.exclusion
   await allocated.hidden()
   assert.equal(allocated.costs(),0)
+  // Use the same unpriced history as the sales desk. Only the independent
+  // manager's measurement contains costs and the historical review.
+  const rows=await outcome.history(director,sales,target)
+  const selected=rows?.cases[0]
+  assert.ok(rows&&selected?.outcome&&selected.edition)
+  const sale={...selected.outcome,costJpy:null,referralAuthority:undefined,referralReview:undefined}
+  const edition={...selected.edition}
+  const raw={...rows,cases:[{...selected,edition,expenses:null,outcome:sale}]}
+  const crm:Parameters<typeof bindIssuedSalesHistory>[0]={ownerDb:outcome.ownerDb,async history(actor,key){
+    assert.deepEqual([actor,key],[sales,target])
+    return raw
+  }}
+  Object.assign(outcome,bindIssuedSalesHistory(crm,s.records))
+  await hidden(sales)
+  edition.saleRevision++
+  await hidden()
+  edition.saleRevision--
+  sale.returnedNetJpy++
+  await hidden()
+  sale.returnedNetJpy--
+  missing=true
+  await hidden()
+  missing=false
+  assert.deepEqual(await display(),current)
+  assert.deepEqual([sale.costJpy,sale.referralReview,sale.referralAuthority,raw.cases[0].expenses],
+    [null,undefined,undefined,null])
+  assert.equal(costs(),2)
   const read=outcome.issuedCosts!
   outcome.issuedCosts=async(...args)=>{revoked.abort();return read(...args)}
   await hidden()
-  assert.equal(costs(),2)
+  assert.equal(costs(),3)
   s.unchanged()
 })
 
