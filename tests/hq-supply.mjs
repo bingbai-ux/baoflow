@@ -209,5 +209,29 @@ export function verifyPairSupply({staff,colleague,client,foreign,ref,salesId,buy
       find(corrected,second.id).replenishment?.usage.consumed===7 &&
       find(corrected,second.id).replenishment.revision===2,'only second POS corrected, same warehouse originals')
     check(same(await read(staff,current.records),corrected),'re-reading the same correction is stable')
+    return counts.map(({purchase,records})=>({purchase,records,plan:find(live,purchase.orderId).replenishment}))
+  }
+}
+
+// Allow the disposable server to read the exact independent sources used
+// above. The page still has to read the PO, receipts and stock itself.
+export async function withStockScreen(orders,inspect){
+  const {readFileSync,writeFileSync,unlinkSync}=await import('node:fs')
+  const {stockPath}=await import('./hq-supply-source.mjs')
+  const file=stockPath(),rows=[]
+  for(const {purchase,records} of orders){
+    const row={purchase,records:{}}
+    for(const name of ['permission','catalog','warehouse','receiving','planning','usage']){
+      const page=await records[name](purchase)
+      check(!page.invalidated.aborted&&same(page.purchase,purchase),'active independent screen record')
+      row.records[name]=page.record
+    }
+    rows.push(row)
+  }
+  const input=JSON.stringify(rows)
+  writeFileSync(file,input,{flag:'wx',mode:0o600})
+  try{await inspect()}finally{
+    check(readFileSync(file,'utf8')===input,'screen source changed')
+    unlinkSync(file)
   }
 }

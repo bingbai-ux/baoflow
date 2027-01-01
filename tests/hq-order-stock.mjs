@@ -407,12 +407,13 @@ export async function verifyPairStock({staff,colleague,client,foreign,company,de
   check(await remaining.post()===first && await remaining.post()===first,'same receipt retry')
   const posted=await inventory()
   check(same(posted[1],pending[1]),'second PO untouched by first receipt')
-  await verify(posted,null)
+  const current=await verify(posted,null)
   const month=previousMonth(today)
   for(const {orderId} of orders)await storageHeld(staff,dealId,orderId,month,today,'sales')
   check(same(await inventory(),posted),'POS correction changed no stock')
   console.log('PASS HQ sales pair / #9 issued 100 each. 20 delayed, cancelled, unplanned, replaced. Received 80 + 20 once and 100. '+
     'Synthetic close, grants, counts and POS 8 and 5 to 7 only. No reorder or accounting authority.')
+  return current
 }
 
 function previousMonth(asOf){

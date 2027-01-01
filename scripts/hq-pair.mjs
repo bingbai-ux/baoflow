@@ -13,13 +13,14 @@ const multi='tests/local/phase1-multi.spec.ts'
 const film=process.argv.length===3 && process.argv[2]==='--film'
 const accounts=process.argv.length===3 && process.argv[2]==='--accounts'
 const business=accounts||process.argv.length===3 && process.argv[2]==='--business'
-const supply=process.argv.length===3 && process.argv[2]==='--supply'
+const supplyScreen=process.argv.length===3 && process.argv[2]==='--supply-screen'
+const supply=supplyScreen||process.argv.length===3 && process.argv[2]==='--supply'
 const clock='tests/local/hq-pair-close.mjs'
 const integrated=business||supply
 const screens=[
   ['src/components/portal/client-portal.tsx','32b0be1ab26a49c6c8f6e8fc23dc894484afe1f8'],
   ['src/app/(main)/deals/[id]/page.tsx','239211d86c88036ef43351a4efc5034706a2d895'],
-  ['src/app/(main)/deals/[id]/production/page.tsx','38672732de30e48d1db9ebdbed85a3189eb60a93'],
+  ['src/app/(main)/deals/[id]/production/page.tsx',supplyScreen?'9c1afa957f3161852c854c08a624e0b8a3648fc4':'38672732de30e48d1db9ebdbed85a3189eb60a93'],
   ['src/app/(main)/deals/[id]/settlement/page.tsx','057c5bef236fa6dd9b0dcc9ecc0e3a108e274988'],
 ]
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim()
@@ -34,7 +35,7 @@ if((process.argv.length!==2 && !film && !integrated) || process.env.BAO_TEST_STA
   git('hash-object',flow)!=='5268fb4d5a8a478cba828f70a8860e075037c0b4' ||
   (integrated?screens.some(([path,hash])=>git('hash-object',path)!==hash):
     git('hash-object','src/components/portal/client-portal.tsx')!=='a59593781ace199103e81bb82f8c62c70d2517be') ||
-  [file,'.next',...(supply?[clock]:[]),...(business?['finance.png','quality.png','purchases.png','account.png','handoff.png','shipment.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
+  [file,'.next',...(supply?[clock]:[]),...(supplyScreen?['replenishment.png']:[]),...(business?['finance.png','quality.png','purchases.png','account.png','handoff.png','shipment.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
   throw Error('Expected the pinned isolated integration workspace')
 for(const path of [...(film?[multi,'src/lib/product/film-order.ts']:[]),
   ...(business&&!accounts?['src/lib/product/shipment.ts']:[]),
@@ -475,7 +476,26 @@ function supplyExample(){
   const colleague=await actor('colleague','sales')
   await deliverPair({admin,staff,client,factory,page,company,dealId,orders,media,uuid,date,warehouse:true,
     afterFirst:async()=>{throw Error('Unexpected direct delivery')}})
-  await verifyPairStock({staff,colleague,client,foreign,company,dealId,agreementId,orders,today:date(),uuid,readCaseAtClose})
+  const stock=await verifyPairStock({staff,colleague,client,foreign,company,dealId,agreementId,orders,today:date(),uuid,readCaseAtClose})${supplyScreen?`
+  const {withStockScreen}=await import('../hq-supply.mjs')
+  await role('staff')
+  const cwd=process.cwd()
+  try{
+    process.chdir(${JSON.stringify(root)})
+    await withStockScreen(stock,async()=>{
+      for(const [i,{purchase,plan}] of stock.entries()){
+        expect(purchase.orderId).toBe(orders[i].orderId)
+        await view(detail+'/production?order='+purchase.orderId+'&check=stock')
+        const card=page.getByRole('region',{name:'在庫・保管料'})
+        await expect(card).toContainText('実棚 100個')
+        await expect(card).toContainText('実消費 '+(i?5:8)+'個')
+        await expect(card).toContainText('補充の目安 '+plan.quantity+'個')
+        await expect(card.getByRole('button')).toHaveCount(0)
+        if(!i)await card.screenshot({path:${JSON.stringify(join(root,'replenishment.png'))}})
+      }
+    })
+  }finally{process.chdir(cwd)}
+  console.log('PASS HQ stock screen / selected 350ml and 400ml orders, two independent usage records, no dispatch or ordering action.')`:''}
   verifyRender()
 })
 `

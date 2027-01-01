@@ -1,0 +1,16 @@
+diff --git a/src/app/(main)/deals/[id]/production/page.tsx b/src/app/(main)/deals/[id]/production/page.tsx
+--- a/src/app/(main)/deals/[id]/production/page.tsx
++++ b/src/app/(main)/deals/[id]/production/page.tsx
+@@ -11,3 +11,4 @@
+ import { PurchaseSpec } from '@/lib/product/purchase-spec'
+ import { PurchaseStock } from '@/lib/finance/purchase-stock'
++import { stockExercise } from '../../../../../../tests/hq-supply-source.mjs'
+ import { RetryFactoryRead } from '@/components/external/factory-language'
+@@ -51,5 +52,6 @@
+         <PurchaseSpec db={db} selection={{id,order:selected.id}} template={selected.snapshot.specification?.template}/>
+         {context?.production&&selected.snapshot.specification?.template==='cup'&&
+-          <PurchaseStock db={db} dealId={id} orderId={selected.id} open={check==='stock'}/>}
++          <PurchaseStock db={db} dealId={id} orderId={selected.id} open={check==='stock'}
++            supply={check==='stock'?stockExercise(user.id,id,selected.id):undefined}/>}
+       </>:null}
+       {selected?.snapshot.spec_revision&&selected.status==='ordered'?<ProofPanel orderId={selected.id} audience="staff"/>:null}
