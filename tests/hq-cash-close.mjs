@@ -180,13 +180,16 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
   // The signed-in case chooses only a deal. The server pins the JST day;
   // each independent publication still carries its own date and invoice.
   let paymentReads=0,bankReads=0,journalReads=0
+  // The same synthetic clock is bound to the exact assigned invoice in
+  // both reads. Neither the QC viewer nor a timezone preference can issue it.
+  let dayReads=0
+  const calendar={async sample(selected){
+    if(!same(selected,key))return null
+    dayReads++
+    return {key,databaseDay:asOf,observedAt:new Date().toISOString(),invalidated:guard.signal}
+  }}
   const join=(db,exported=deposit)=>bindCurrentCaseCollections(db,{
-    // Only the dated statement here is synthetic. No inspection or
-    // request preference is evidence of a payment-session clock.
-    calendar:{async sample(selected){
-      if(!same(selected,key))return null
-      return {key,databaseDay:asOf,observedAt:new Date().toISOString(),invalidated:guard.signal}
-    }},
+    calendar,
     provider:{...provider,async payments(selected,day){
       paymentReads++
       return provider.payments(selected,day)
@@ -240,16 +243,18 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
   check(result.statement.receivableJpy===0&&result.statement.payableJpy===0&&!('outlook' in result.statement),
     'fully settled case has no inferred schedule')
 
-  const manager=bindCaseCashReview(staff,resolve())
+  const manager=bindCaseCashReview(staff,resolve(),calendar)
+  const samples=dayReads
   const closed=await manager(ref.dealId)
-  check(closed.state==='read'&&closed.actual.differenceJpy===2173&&closed.outlook===null,
+  check(dayReads===samples+2&&closed.state==='read'&&closed.actual.differenceJpy===2173&&closed.outlook===null,
     'an absent plan remains unknown after close')
   const excluded={state:'held',close:null,actual:null,outlook:null,canPay:false,canPost:false}
-  const previous=[lookups,selectedBooks]
-  check(same(await bindCaseCashReview(client,resolve())(ref.dealId),excluded)&&same(previous,[lookups,selectedBooks]),
-    'customer cannot load financial snapshots')
+  const previous=[lookups,selectedBooks,dayReads]
+  check(same(await bindCaseCashReview(client,resolve(),calendar)(ref.dealId),excluded)&&
+    same(await bindCaseCashReview(staff,resolve(),null)(ref.dealId),excluded)&&
+    same(previous,[lookups,selectedBooks,dayReads]),'no cash position without both administrator and invoice clock')
   const settled=await joined(ref.dealId)
-  check(paymentReads===1&&bankReads===1&&journalReads===1&&settled.payment?.revision===1&&settled.state==='read'&&settled.invoice?.differenceJpy===0&&settled.invoice.netJpy===5573&&
+  check(dayReads===samples+4&&paymentReads===1&&bankReads===1&&journalReads===1&&settled.payment?.revision===1&&settled.state==='read'&&settled.invoice?.differenceJpy===0&&settled.invoice.netJpy===5573&&
     same(settled.payment?.bank,{netJpy:5573,matchedEntries:1})&&'finance' in settled&&
     same(settled.finance,{position:result.funding.position,bank:result.review?.bank,statement:result.statement}),
     'the paid invoice matches the same single bank credit, corrections and month')
