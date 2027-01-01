@@ -1,0 +1,203 @@
+-- Isolated extension after the unchanged candidate.sql. Only the existing
+-- private server can call these invoker functions. #16 pins #9's assignment
+-- and permission first. Without auth.uid() a draft may not be operated.
+-- Stop all original dispatchers before this isolated exercise. After loading
+-- it use claim_dispatch() only. Never run claim() alongside it. That
+-- original, candidate.sql-only exercise locks due/expired drafts too and
+-- can block or roll back other dispatches. No existing routine is replaced.
+-- Existing conflicting registrations must be resolved by the owner, never
+-- deleted, merged or silently selected here.
+CREATE UNIQUE INDEX draft_source_once ON bao_jobs.work(source_id,revision) WHERE kind='draft';
+CREATE UNIQUE INDEX draft_request_once ON bao_jobs.work(request_id) WHERE kind='draft';
+
+CREATE FUNCTION bao_jobs.check_draft_owner(actor uuid) RETURNS void
+LANGUAGE plpgsql SECURITY INVOKER SET search_path='' AS $$
+BEGIN
+ IF current_setting('transaction_isolation') <> 'read committed' OR actor IS NULL
+    OR to_regprocedure('auth.uid()') IS NULL THEN
+  RAISE EXCEPTION 'draft context required';
+ END IF;
+ IF auth.uid() IS DISTINCT FROM actor THEN RAISE EXCEPTION 'draft context required'; END IF;
+END $$;
+
+-- Preserve the existing 1000 active / 20 per owner / 4 running bounds even
+-- when the targeted and original dispatchers run concurrently. The same work
+-- row owns the places until it leaves that state. No queue-wide mutex. The
+-- optional numbers keep the original pre-extension rows unchanged.
+ALTER TABLE bao_jobs.work ADD COLUMN active_slot smallint, ADD COLUMN owner_slot smallint,
+ ADD COLUMN running_slot smallint, ADD COLUMN sales_archive jsonb
+ CHECK(sales_archive IS NULL OR (kind='draft' AND jsonb_typeof(sales_archive)='object'));
+
+-- #16 writes sales_archive only for the first draft (prior IS NULL).
+-- A hold, withdrawal, new owner or later period must not give a second
+-- initial contact. Revisions are not new initial drafts. The expense ID
+-- is supplied on settlement only; independent reservations may have NULL.
+CREATE UNIQUE INDEX sales_first_client ON bao_jobs.work ((sales_archive->>'clientId'))
+ WHERE kind='draft' AND sales_archive IS NOT NULL;
+CREATE UNIQUE INDEX sales_first_contact ON bao_jobs.work ((sales_archive->>'contactTag'))
+ WHERE kind='draft' AND sales_archive IS NOT NULL;
+CREATE UNIQUE INDEX sales_expense_once ON bao_jobs.work ((sales_archive#>>'{charge,expense,evidenceId}'))
+ WHERE kind='draft' AND sales_archive IS NOT NULL;
+
+CREATE UNIQUE INDEX work_active_slot ON bao_jobs.work(active_slot) WHERE active_slot IS NOT NULL;
+CREATE UNIQUE INDEX work_owner_slot ON bao_jobs.work(owner_id,owner_slot) WHERE owner_slot IS NOT NULL;
+CREATE UNIQUE INDEX work_running_slot ON bao_jobs.work(running_slot) WHERE running_slot IS NOT NULL;
+
+CREATE FUNCTION bao_jobs.free_place(occupied smallint[], capacity int, pool int, actor uuid DEFAULT NULL)
+RETURNS smallint LANGUAGE plpgsql SECURITY INVOKER SET search_path='' AS $$
+DECLARE used smallint[]:=coalesce(occupied,'{}'::smallint[]); n int;
+BEGIN
+ -- Pre-extension rows without a slot still count against this limit.
+ capacity:=capacity-cardinality(array_positions(used,NULL::smallint));
+ used:=array_remove(used,NULL::smallint);
+ FOR n IN 1..capacity LOOP
+  -- The nonblocking lock avoids waiting behind an uncommitted reservation.
+  -- The unique index is authoritative if another writer has just committed.
+  IF n<>ALL(used) AND pg_try_advisory_xact_lock(pool,
+       CASE WHEN actor IS NULL THEN n ELSE hashtext(actor::text||':'||n) END) THEN
+   RETURN n;
+  END IF;
+ END LOOP;
+ RAISE EXCEPTION 'queue full';
+END $$;
+
+CREATE FUNCTION bao_jobs.reserve_places() RETURNS trigger
+LANGUAGE plpgsql SECURITY INVOKER SET search_path='' AS $$
+BEGIN
+ IF NEW.status NOT IN ('queued','running') THEN
+  NEW.active_slot:=NULL; NEW.owner_slot:=NULL;
+ ELSIF TG_OP='INSERT' OR OLD.status NOT IN ('queued','running') THEN
+  NEW.owner_slot:=bao_jobs.free_place((SELECT array_agg(owner_slot) FROM bao_jobs.work
+   WHERE status IN ('queued','running') AND owner_id=NEW.owner_id),20,813735,NEW.owner_id);
+  NEW.active_slot:=bao_jobs.free_place((SELECT array_agg(active_slot) FROM bao_jobs.work
+   WHERE status IN ('queued','running')),1000,813734);
+ END IF;
+ IF NEW.status<>'running' THEN
+  NEW.running_slot:=NULL;
+ ELSIF TG_OP='INSERT' OR OLD.status<>'running' THEN
+  NEW.running_slot:=bao_jobs.free_place((SELECT array_agg(running_slot) FROM bao_jobs.work
+   WHERE status='running'),4,813736);
+ END IF;
+ RETURN NEW;
+END $$;
+
+-- Same single generic dispatcher, isolation level, lock and shared capacity
+-- as candidate.sql. Exclude drafts before taking expiration or claim locks.
+-- Expired drafts still count as running until explicit recovery by the owner.
+CREATE FUNCTION bao_jobs.claim_dispatch() RETURNS SETOF bao_jobs.work
+LANGUAGE plpgsql SECURITY INVOKER SET search_path='' AS $$
+DECLARE checked_at timestamptz;
+BEGIN
+ IF current_setting('transaction_isolation') <> 'read committed' THEN
+  RAISE EXCEPTION 'queue needs read committed';
+ END IF;
+ PERFORM pg_advisory_xact_lock(813732,2);
+ checked_at := clock_timestamp();
+ UPDATE bao_jobs.work SET status=CASE WHEN kind IN ('mail','reminder') THEN 'review'
+   WHEN attempts>=3 THEN 'failed' ELSE 'queued' END,
+   lease_until=NULL, available_at=checked_at+interval '30 seconds', updated_at=checked_at
+ WHERE kind<>'draft' AND status='running' AND lease_until<=checked_at;
+ IF (SELECT count(*) FROM bao_jobs.work WHERE status='running')>=4 THEN RETURN; END IF;
+ RETURN QUERY WITH candidate AS (
+  SELECT id FROM bao_jobs.work WHERE kind<>'draft' AND status='queued' AND available_at<=checked_at AND attempts<3
+  ORDER BY available_at,id LIMIT 1 FOR UPDATE SKIP LOCKED
+ ) UPDATE bao_jobs.work w SET status='running', attempts=attempts+1, started_at=checked_at,
+   lease_until=checked_at+interval '5 minutes', updated_at=checked_at FROM candidate c WHERE w.id=c.id RETURNING w.*;
+END $$;
+
+-- Keep waiting times finite for health(). Only a targeted claim stamps
+-- available_at with its lease end (strictly after the due time, even when
+-- enqueue and claim share one clock tick). Reject old generic sweeps
+-- rather than silently moving a draft to review without explicit recovery.
+CREATE FUNCTION bao_jobs.guard_draft() RETURNS trigger
+LANGUAGE plpgsql SECURITY INVOKER SET search_path='' AS $$
+BEGIN
+ IF TG_OP='INSERT' THEN
+  IF NEW.kind<>'draft' THEN RETURN NEW; END IF;
+  PERFORM bao_jobs.check_draft_owner(NEW.owner_id);
+  IF NEW.status<>'queued' OR NEW.attempts<>0 THEN RAISE EXCEPTION 'invalid draft registration'; END IF;
+  NEW.available_at:=clock_timestamp();
+  RETURN NEW;
+ END IF;
+ IF OLD.kind<>'draft' AND NEW.kind<>'draft' THEN RETURN NEW; END IF;
+ IF (OLD.id,OLD.owner_id,OLD.kind,OLD.request_id,OLD.source_id,OLD.revision) IS DISTINCT FROM
+    (NEW.id,NEW.owner_id,NEW.kind,NEW.request_id,NEW.source_id,NEW.revision) THEN
+  RAISE EXCEPTION 'draft identity changed';
+ END IF;
+ IF (OLD.status='running' AND NEW.status IN ('queued','failed') AND OLD.lease_until<=NEW.updated_at)
+ OR (OLD.status='queued' AND NEW.status='running' AND NEW.available_at=OLD.available_at) THEN
+  RAISE EXCEPTION 'use claim_dispatch for non-draft jobs';
+ END IF;
+ PERFORM bao_jobs.check_draft_owner(OLD.owner_id);
+ IF OLD.status='queued' AND NEW.status='running' AND OLD.attempts=0 AND NEW.attempts=1
+    AND NEW.available_at=NEW.lease_until AND NEW.lease_until>clock_timestamp() THEN RETURN NEW; END IF;
+ IF OLD.status IN ('queued','running') AND NEW.status='review' AND NEW.attempts=OLD.attempts THEN RETURN NEW; END IF;
+ IF OLD.status='running' AND OLD.attempts=1 AND NEW.attempts=1 AND OLD.lease_until>clock_timestamp() THEN
+  IF NEW.status='queued' THEN NEW.status:='review'; RETURN NEW; END IF;
+  IF NEW.status='failed' OR (NEW.status='done' AND NEW.result_id=OLD.request_id) THEN RETURN NEW; END IF;
+ END IF;
+ RAISE EXCEPTION 'invalid draft transition';
+END $$;
+
+-- PostgreSQL applies same-event triggers in name order. Review conversion
+-- must release the places just like a normal terminal state.
+CREATE TRIGGER draft_boundary BEFORE INSERT OR UPDATE OF status,owner_id,kind,request_id,source_id,revision,attempts,result_id,available_at
+ ON bao_jobs.work FOR EACH ROW EXECUTE FUNCTION bao_jobs.guard_draft();
+CREATE TRIGGER work_places BEFORE INSERT OR UPDATE OF status ON bao_jobs.work
+ FOR EACH ROW EXECUTE FUNCTION bao_jobs.reserve_places();
+
+CREATE FUNCTION bao_jobs.enqueue_draft(actor uuid, req uuid, source uuid, version bigint)
+RETURNS bigint LANGUAGE plpgsql SECURITY INVOKER SET search_path='' AS $$
+DECLARE ticket bigint;
+BEGIN
+ PERFORM bao_jobs.check_draft_owner(actor);
+ SELECT id INTO ticket FROM bao_jobs.work WHERE kind='draft' AND owner_id=actor AND request_id=req
+   AND source_id=source AND revision=version FOR UPDATE NOWAIT;
+ IF FOUND THEN RETURN ticket; END IF;
+ INSERT INTO bao_jobs.work(owner_id,kind,request_id,source_id,revision)
+  VALUES(actor,'draft',req,source,version) ON CONFLICT DO NOTHING RETURNING id INTO ticket;
+ IF FOUND THEN RETURN ticket; END IF;
+ SELECT id INTO ticket FROM bao_jobs.work WHERE kind='draft' AND owner_id=actor AND request_id=req
+   AND source_id=source AND revision=version FOR UPDATE NOWAIT;
+ IF NOT FOUND THEN RAISE EXCEPTION 'draft registration conflict'; END IF;
+ RETURN ticket;
+END $$;
+
+CREATE FUNCTION bao_jobs.claim_draft(actor uuid, req uuid, source uuid, version bigint)
+RETURNS SETOF bao_jobs.work LANGUAGE plpgsql SECURITY INVOKER SET search_path='' AS $$
+DECLARE ticket bigint; checked_at timestamptz;
+BEGIN
+ PERFORM bao_jobs.check_draft_owner(actor);
+ SELECT id INTO ticket FROM bao_jobs.work WHERE kind='draft' AND owner_id=actor AND request_id=req
+  AND source_id=source AND revision=version AND status='queued' AND attempts=0
+  AND available_at<=clock_timestamp() FOR UPDATE NOWAIT;
+ IF NOT FOUND OR (SELECT count(*) FROM bao_jobs.work WHERE status='running')>=4 THEN RETURN; END IF;
+ checked_at:=clock_timestamp();
+ RETURN QUERY UPDATE bao_jobs.work SET status='running',attempts=1,started_at=checked_at,updated_at=checked_at,
+  available_at=checked_at+interval '5 minutes',lease_until=checked_at+interval '5 minutes' WHERE id=ticket RETURNING *;
+END $$;
+
+-- Explicit recovery, not the ordinary read. No successful result is invented
+-- for a missing reply. An already committed result is returned unchanged.
+CREATE FUNCTION bao_jobs.recover_draft(actor uuid, req uuid, source uuid, version bigint)
+RETURNS SETOF bao_jobs.work LANGUAGE plpgsql SECURITY INVOKER SET search_path='' AS $$
+DECLARE item bao_jobs.work; checked_at timestamptz;
+BEGIN
+ PERFORM bao_jobs.check_draft_owner(actor);
+ SELECT * INTO item FROM bao_jobs.work WHERE kind='draft' AND owner_id=actor AND request_id=req
+  AND source_id=source AND revision=version FOR UPDATE NOWAIT;
+ IF NOT FOUND THEN RETURN; END IF;
+ checked_at:=clock_timestamp();
+ IF (item.status='queued' AND item.attempts>0) OR
+    (item.status='running' AND (item.lease_until<=checked_at OR item.attempts<>1)) THEN
+  UPDATE bao_jobs.work SET status='review',lease_until=NULL,updated_at=checked_at WHERE id=item.id RETURNING * INTO item;
+ END IF;
+ IF item.status='done' AND (item.attempts<>1 OR item.result_id IS DISTINCT FROM req) THEN
+  RAISE EXCEPTION 'draft result mismatch';
+ END IF;
+ RETURN NEXT item;
+END $$;
+
+REVOKE ALL ON FUNCTION bao_jobs.check_draft_owner(uuid),bao_jobs.free_place(smallint[],int,int,uuid),
+ bao_jobs.reserve_places(),bao_jobs.guard_draft(),bao_jobs.claim_dispatch(),bao_jobs.enqueue_draft(uuid,uuid,uuid,bigint),
+ bao_jobs.claim_draft(uuid,uuid,uuid,bigint),bao_jobs.recover_draft(uuid,uuid,uuid,bigint) FROM PUBLIC;
