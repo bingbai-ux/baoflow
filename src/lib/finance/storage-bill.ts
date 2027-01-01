@@ -3,9 +3,10 @@ import { readPages } from '../supabase/read-pages'
 import { storageInvoiceAmounts, validateStorageInvoice, type StorageInvoiceInput, type StorageInvoiceSnapshot } from '../utils/storage-invoice'
 import { stockId } from '../warehouse/stock-ledger'
 import type { OrderRef } from '../contracts/operations'
+import type { StaffScope } from '../contracts/work'
 import { traceApprovedJournal, type JournalApproval } from './accounting'
 import type { JournalCorrection } from './case-accounting'
-import { amount, check, id, instantNs, isoDay, stableSnapshot } from './check'
+import { admin, amount, check, id, instantNs, isoDay, stableSnapshot } from './check'
 import { assignedAgreement, readInvoicePackets } from './factory-receipts'
 import { readStockDeal } from './stock-source'
 import { orderedMovements, reviewWarehouseBill, sameHolding, type WarehouseMonth, type WarehouseContext } from './warehouse'
@@ -342,6 +343,56 @@ function matchStorageJournal(key:StorageKey,
     seen.add(change.evidenceId)
   }
   return trace
+}
+
+// The current cash reader already has a sealed company invoice, ledger,
+// statement and stock snapshot. Bind that same snapshot to both independent
+// approval histories. This is never evidence of a PO allocation or a receipt.
+export async function readStorageClosing(actor:StaffScope,
+  scope:OrderRef & Pick<StorageKey,'actorId'|'companyId'|'agreementRevision'|'variantId'|'specRevision'|
+    'asOf'|'orderId'|'supplierId'|'units'|'unit'|'quoteId'|'priceRevision'>,
+  warehouse:WarehouseContext & {invoiceId:string;reportRevision:number;book:Parameters<typeof traceApprovedJournal>[1]|null},
+  officeId:string,closedThrough:string,records:StorageAccountingRecords){
+  admin(actor)
+  check(typeof window==='undefined' && actor.actorId===scope.actorId,reason)
+  const {statement,bill,offer,terms}=warehouse,{month}=statement
+  const {dealId,orderId,asOf}=scope
+  const lookup={dealId,orderId,asOf,month}
+  const guards:AbortSignal[]=[]
+  const read=async()=>{
+    const retained=await records.warehouse({...lookup})
+    check(retained && retained.invalidated instanceof AbortSignal && !retained.invalidated.aborted,reason)
+    guards.push(retained.invalidated)
+    const key=structuredClone(retained.key),monthly=structuredClone(retained.record)
+    const registration=bill.issuer.registration_number
+    check(id(registration) && [key.billingId,key.requestId,key.number,key.confirmedBy,key.variantId].every(id) &&
+      'document_number' in bill && key.number===bill.document_number && 'confirmed_by' in bill && key.confirmedBy===bill.confirmed_by &&
+      bill.input.issue_date.slice(0,7)>month && same(key,{...key,...scope,month,
+        invoiceId:warehouse.invoiceId,invoiceVersion:bill.version,issuedAt:bill.created_at,issuer:bill.issuer.name,
+        registration,reportId:statement.evidenceId,issueDate:bill.input.issue_date,dueDate:bill.input.due_date,totalJpy:bill.total}) &&
+      same(monthly.statement,statement) && monthly.reportRevision===warehouse.reportRevision,reason)
+    async function part<T>(owner:Part<T>){
+      const value=await owner.call(records,{...lookup})
+      check(value && same(value.key,key) && value.invalidated instanceof AbortSignal && !value.invalidated.aborted,reason)
+      guards.push(value.invalidated)
+      return structuredClone(value.record)
+    }
+    const [contract,reports,approval,book]=await Promise.all([
+      part(records.contract),part(records.reports),part(records.approvals),part(records.book)])
+    check(same(contract,{terms,offer}) && book && same(book,warehouse.book) &&
+      approval.officeId===officeId && approval.closedThrough===closedThrough,reason)
+    return {key,monthly,reports,approval,book}
+  }
+  const first=await read(),{key,monthly,reports,approval,book}=first
+  const head=matchReportHistory(key,monthly,reports)
+  check(head.action!=='cancel' && approval.complete===true && approval.reportApprovalId===head.approvalId &&
+    same(approval.monthly,monthly) && same(approval.terms,terms),reason)
+  const journal=matchStorageJournal(key,approval,book)
+  check(journal.state==='active' && journal.versions.at(-1)!.postedOn>=head.approvedOn &&
+    same(first,await read()) && guards.every(g=>!g.aborted),reason)
+  return {versions:journal.versions.map(({revision,externalId})=>({revision,externalId})),
+    approvals:approval.versions.map(v=>v.approvalId),changes:approval.corrections.map(c=>c.evidenceId),
+    guards,stamp:stableSnapshot(first)}
 }
 
 export async function readStorageAccounting(db:SupabaseClient,dealId:string,orderId:string,month:string,asOf:string,

@@ -10,6 +10,7 @@ import { cashReceipts, CollectionObservations, receiptInventory, type CashCollec
 import { checkedSettlementIntent, type SettlementRecord } from './settlement'
 import { reconcileTransfer, type CheckedPayable, type PayoutReceipt,
   type TransferFact, type TreasuryPolicy } from './treasury'
+import { readStorageClosing, type StorageAccountingRecords } from './storage-bill'
 import { warehouseContext, type WarehouseContext } from './warehouse'
 
 // Trusted projections of one assigned order. Nothing here submits an entry.
@@ -33,7 +34,8 @@ export type CashPosting=OrderRef & Readonly<{
 export type CashCase=Readonly<{
   asOf:string; assignment:Assignment; order:ApprovedOrder; collections:CashCollections|null
   suppliers:readonly Supplier[]|null; postings:readonly CashPosting[]|null
-  warehouse:(WarehouseContext & {companyId:string; invoiceId:string; reportRevision:number; book:Book|null})|null
+  warehouse:(WarehouseContext & {companyId:string; invoiceId:string; reportRevision:number; book:Book|null
+    bill:WarehouseContext['bill'] & {document_number?:string;confirmed_by?:string}})|null
 }>
 
 // The order-level inventory comes from the source, not from the rows being
@@ -86,6 +88,7 @@ export interface CashFreshness {
   // Separate owners retain the approvals and the period in force at each
   // version. The trial balance cannot certify its own correction history.
   closing:ClosingRecords|null
+  storage?:Readonly<{orderId:string;records:StorageAccountingRecords}>|null
   nowMs():number
   current(actor:StaffScope,ref:OrderRef,asOf:string):Promise<CashClose|null>
 }
@@ -155,7 +158,7 @@ function supplierEvidence(actor:StaffScope,input:CashCase,supplier:Supplier){
 }
 
 function reviewCashPosition(actor:StaffScope,input:CashCase,incoming:ReturnType<typeof cashReceipts>|null,
-  approved?:ReadonlyMap<string,Movement['versions']>){
+  approved?:ReadonlyMap<string,Movement['versions']>,approvedStorage?:Movement['versions']){
   admin(actor)
   const {assignment:a,order,asOf,collections,suppliers,postings,warehouse}=input
   check(a.actorId===actor.actorId && amount(a.revision,1) && [a.companyId,a.fundingId,a.officeId].every(id) &&
@@ -255,7 +258,8 @@ function reviewCashPosition(actor:StaffScope,input:CashCase,incoming:ReturnType<
       '倉庫の法人・月報版・請求番号を確認してください')
     const month=warehouseContext(actor,order,asOf,warehouse)
     const row=warehouse.book?.source
-    const versions=warehouse.book && row?.kind==='storage' && row.sourceId===warehouse.invoiceId && row.partyId===order.clientId &&
+    const versions=approved ? approvedStorage??null :
+      warehouse.book && row?.kind==='storage' && row.sourceId===warehouse.invoiceId && row.partyId===order.clientId &&
       row.originalId===month.evidenceId && row.revision===month.invoiceRevision &&
       row.postedOn===warehouse.bill.input.issue_date && row.amount.currency==='JPY' && row.amount.minor===month.invoiceJpy
       ? journal(actor,input,warehouse.book):null
@@ -354,7 +358,24 @@ async function currentJournals(c:CaseCheck,data:CashCase,records:ClosingRecords,
       invoiceVersion:bill.version,invoiceDigest:bill.digest},postings.filter(p=>p.requestId===intent.requestId))
   }
   check(verified.size===postings.length,reason)
-  return {verified,stamp:digest(stamps.sort()),active:()=>signals.every(s=>!s.aborted)}
+  const owner=c.freshness?.storage,orderId=owner?.orderId,source=owner?.records
+  let storage:Movement['versions']|undefined
+  if(data.warehouse || owner){
+    const purchase=c.orders.find(row=>row.orderId===orderId)
+    check(c.role==='admin' && data.warehouse && source && purchase,reason)
+    const line=c.storageLine(purchase.orderId)
+    check(line.specRevision===data.warehouse.statement.specRevision && purchase.unit===data.warehouse.statement.unit,reason)
+    const proof=await readStorageClosing({role:c.role,actorId:c.actorId},
+      {...scope,...line,orderId:purchase.orderId,asOf:c.asOf,supplierId:purchase.supplierId,
+        units:purchase.units,unit:purchase.unit,agreementRevision:c.invoiceKey.agreementRevision},
+      data.warehouse,assignment.officeId,closedThrough,source)
+    check(proof.approvals.every(id=>!approvals.has(id)) && proof.changes.every(id=>!changes.has(id)),reason)
+    signals.push(...proof.guards)
+    stamps.push(digest(proof.stamp))
+    storage=proof.versions
+  }
+  return {verified,storage,stamp:digest(stamps.sort()),active:()=>signals.every(s=>!s.aborted) &&
+    c.freshness?.storage===owner && owner?.orderId===orderId && owner?.records===source}
 }
 
 // Keep invoice balances, accounting profit and cash movements distinct.
@@ -595,7 +616,7 @@ export class CashPositionReader {
     const proof=close && c && closing?
       await original(()=>currentJournals(c,data,closing,close.snapshot.closedThrough)):null
     if(close && !proof?.active())return held('入出金ごとの承認原本・締め日と訂正履歴を確認してください')
-    const result=historical??reviewCashPosition(actor,data,incoming,proof?.verified)
+    const result=historical??reviewCashPosition(actor,data,incoming,proof?.verified,proof?.storage)
     if(c){
       if(!offer)return held('承認済み見積を確認してください')
       // Bracket the last assigned case read with both independent index reads.
@@ -614,7 +635,11 @@ export class CashPositionReader {
         (this.#closed && this.#closed!==stamp) || result.state!=='confirmed' ||
         (result.storage && result.storage.matchedInvoiceJpy===null))
         return held('照合中に資金原本・帳簿または確認期限が変わりました')
-      current={stamp,statement:caseAmounts(final.snapshot,result.actual),
+      const month=result.storage
+      const storage=month && {scope:'company' as const,month:month.month,invoiceVersion:month.invoiceRevision,
+        reportRevision:month.reportRevision,journalRevision:month.versions!.at(-1)!.revision,
+        matchedInvoiceJpy:month.matchedInvoiceJpy,orderShareJpy:null}
+      current={stamp,statement:{...caseAmounts(final.snapshot,result.actual),...(storage?{storage}:{})},
         active:()=>proof.active() && close.active() && final.active() && fresh.closing===closing}
     }
     // Another read may have observed a return while the current one awaited

@@ -363,6 +363,13 @@ export async function beginReceiptCheck(db:SupabaseClient,dealId:string,asOf:str
     // alongside a payment amount as evidence of its assignment.
     binding:(credits:readonly {id:string;report_id:string;amount_jpy:number;received_on:string}[])=>({
       offer:()=>fundingOffer(db,ref,scope,data.quotes),
+      storageLine(orderId:string){
+        check(finance && scope.role==='admin',access)
+        const order=data.orders.find(row=>row.id===orderId)
+        const quote=data.quotes.find(row=>row.id===order?.source_quote_id)
+        check(order && quote && id(quote.price_revision),evidence)
+        return {variantId:order.variant,specRevision:order.spec,quoteId:quote.id,priceRevision:quote.price_revision}
+      },
       // #9 receipt IDs are not bank statement IDs. Compare the original
       // confirmations across reads without retaining either set of records.
       receiptStamp:createHash('sha256').update(stableSnapshot({invoice:data.invoice,credits,
