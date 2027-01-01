@@ -13,10 +13,11 @@ import {sales} from './fixtures/standard-cup.ts'
 import {campaignCosts,conditions,director,id,referralRecord,reviewer} from './fixtures/growth.ts'
 import {publishedExample} from './hq-cost-review.mjs'
 import {readCampaignPosting} from '../src/lib/growth/case-outcome.ts'
-import {bindIssuedSalesHistory,connectOutcomeRecords} from '../src/lib/growth/outcome-records.ts'
+import {bindCampaignEdition} from '../src/lib/growth/campaign-case.ts'
+import {connectOutcomeRecords} from '../src/lib/growth/outcome-records.ts'
 import {projectOutcome} from '../src/lib/growth/outcome.ts'
 import {assignedCrmTarget} from '../src/lib/growth/crm-account.ts'
-import {createSalesPartnerHistory,bindSalesPostingHistory} from '../src/lib/growth/partner-orders.ts'
+import {createSalesPartnerHistory,bindAssignedPartnerHistory} from '../src/lib/growth/partner-orders.ts'
 
 // Read the immutable #9 candidate from the salesperson's own CRM. The
 // contract, review and empty settlement statement are independent synthetic
@@ -69,7 +70,7 @@ async function referralForRepeat(crm,f,target,wonOn){
 
 // The director receives either an independent exclusion or an issued
 // referral posting, never both, for this one repeat and sales edition.
-async function reviewReturn(f,salesReader,writer,target,instant,partner){
+async function reviewReturn(f,salesReader,service,target,instant,partner){
   const ref=f.second,{clientId,dealId,agreementId,seq}=ref
   const {agreement,purchase}=f.next
   const {snapshot}=agreement,[line]=snapshot.lines
@@ -145,19 +146,23 @@ async function reviewReturn(f,salesReader,writer,target,instant,partner){
   const retainedCosts={execution,ref,invalidated:retained.signal,
     costs:{revision:ledger.revision,read:()=>measurement}}
   const originalRequest=job.request_id
-  const sources=bindIssuedSalesHistory(salesReader,{
+  const measurements={
     async expenses(actor,deal,evidenceId){
       assert.deepEqual([actor,deal,evidenceId],[director,dealId,media.evidenceId])
       return retainedCosts
     },
-  })
-  const records={writer,...sources,
+  }
+  const book={
     issuedCosts:publishedExample(db,issue,()=>checks++),
     accounting:{async revision(){return statementRevision},async statement(){return statement}},
     async attribution(){return signature},
-    ...(partner?{partner:partner.records}:
-      {exclusion:{async review(){return decision},async appointment(){return appointed?appointment:null}}}),
+    ...(partner?{}:{exclusion:{async review(){return decision},async appointment(){return appointed?appointment:null}}}),
   }
+  // Use the normal case reader to resolve the assigned sales publication.
+  // The independent book cannot inject a history or choose the CRM login.
+  const edition=bindCampaignEdition({scope,posting:book},measurements,service,{ownerId,target})
+  assert.ok(edition?.current())
+  const records=edition.outcome
   const read=()=>readCampaignPosting(connectOutcomeRecords(records),async()=>({actor:directorId,db}),
     conversion,async()=>[charge])
   await assert.rejects(read)
@@ -332,10 +337,11 @@ async function exercise(withContract){
       return {subject:grant.subject,invalidated:grant.stop.signal,consent:consent.signal,
         buyer:f.buyer,repeat:f.second,source:{selfOrder,readIssued,agreedLine}}
     })
-    const reader={
-      confirmedReorder,
-      ownerDb:async actor=>actor===sales.actorId?db:null,
-      history:bindSalesPostingHistory(db,sales.actorId,async(actor,target)=>{
+    let treasury=0
+    const absent={review:async()=>null,payments:async()=>{treasury++;return null}}
+    const evidence={
+      confirmedReorder,...(partner?partner.records:absent),
+      async postings(actor,target){
         assert.deepEqual(actor,sales)
         assert.deepEqual(target,project)
         const renewed={ref:f.second,target:project,first:false,ownerId:sales.actorId,period,wonOn:won,
@@ -343,13 +349,17 @@ async function exercise(withContract){
           state:cancelled?'cancelled':'recognized',bookedJpy:cancelled?null:2533-returned,returnedNetJpy:returned,
           freightNetJpy:0,invalidated:edition.signal}
         return {acquisition:f.first,postings:[initial,renewed],enquiries:[followUp],invalidated:edition.signal}
-      },partner?async(actor,target)=>returned?partner.referral(actor,target):null:undefined),
+      },
+      ...(partner?{referral:async(actor,target)=>returned?partner.referral(actor,target):null}:{}),
     }
     // Follow the case entry, including its separate referral reviewers.
     // The buyer's signature alone cannot authorise referral compensation.
-    let treasury=0
-    const absent={review:async()=>null,payments:async()=>{treasury++;return null}}
-    const desk=createSalesPartnerHistory({...reader,...(partner?partner.records:absent)},login)
+    const service={db,writer:login,partnerEvidence:evidence}
+    const bound=bindAssignedPartnerHistory(db,sales.actorId,evidence)
+    assert.ok(bound?.current())
+    const reader={ownerDb:async actor=>actor===sales.actorId?db:null,history:bound.history,
+      confirmedReorder,review:evidence.review,payments:evidence.payments}
+    const desk=createSalesPartnerHistory(reader,login)
     // An approved order alone does not say how this customer ordered.
     f.control.assigned=false
     const pending=await desk(repeat)
@@ -371,7 +381,7 @@ async function exercise(withContract){
     assert.equal(after.orders[1].partialReturn,true)
     assert.equal(after.orders[2].product,'different')
     assert.deepEqual(await desk(repeat),after)
-    const pastEdition=await reviewReturn(f,reader,login,project,Number(instant),partner)
+    const pastEdition=await reviewReturn(f,reader,service,project,Number(instant),partner)
     assert.ok(audits.filter(role=>role==='admin').length>=2,'manager reloads the independent buyer evidence')
     if(partner){
       const reviewed=await desk(repeat)
