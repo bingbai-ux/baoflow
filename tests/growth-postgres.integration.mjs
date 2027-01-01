@@ -10,7 +10,9 @@ import { dirname } from 'node:path'
 import { createInterface } from 'node:readline'
 import { mock } from 'node:test'
 
-const workflowOnly=process.argv.length===3&&process.argv[2]==='--sales-workflow'
+const recoveryOnly=process.argv.length===3&&process.argv[2]==='--sales-recovery'
+const assignedOnly=recoveryOnly||(process.argv.length===3&&process.argv[2]==='--sales-assigned')
+const workflowOnly=assignedOnly||(process.argv.length===3&&process.argv[2]==='--sales-workflow')
 if((process.argv.length!==2&&!workflowOnly) || process.env.BAO_TEST_STACK!=='isolated')
   throw Error('Use only the dedicated BAO test VM without arguments')
 const {startSandbox,testEnv}=await import('../scripts/local-supabase-stack.mjs')
@@ -836,6 +838,203 @@ async function assignedDesk(left,crm,writer,sample,{interrupt,late,returning,sig
 // Use the ordinary case entry, not a claim injected into a test-only desk.
 // Host ownership and storage are disposable; CRM, staff logins and the shared
 // job state use the same isolated services as the rest of this exercise.
+// The assigned scenario owns this disposable DB only. No temporary registry,
+// second receipt store or fallback to the general-purpose dispatcher.
+async function installAssigned(left){
+  const {setupJobs}=require('./fixtures/growth-archive.ts')
+  const {readFileSync}=await import('node:fs')
+  const {createHash}=await import('node:crypto')
+  const pins={
+    'scripts/perf/jobs/draft.sql': 'eb5e17a532083ab15eb13360f1f13e0b7e7f25101bbea8d8d76cc9417833ccba',
+    'scripts/phase1/sales-scope.sql': '494df14fab24a31216ab6a1f894ba93ad0effe9c4e700caf6b1eda5044f90872'
+  }
+  await setupJobs(left)
+  for(const [name,expected] of Object.entries(pins)){
+    assert.equal(realpathSync(name),process.cwd()+'/'+name)
+    const sql=readFileSync(name,'utf8')
+    assert.equal(createHash('sha256').update(sql).digest('hex'),expected)
+    await left.exec(sql)
+  }
+}
+
+function assignedRuntime(left,assignment,evidence,signal,recovery){
+  const {connectAssignedSales}=require('../src/lib/growth/sales-owner.ts')
+  const {createSalesStorage}=require('../src/lib/growth/sales-storage.ts')
+  const {ownerId,requestId,target:{dealId}}=assignment
+  return connectAssignedSales({ownerId,dealId,db:left,policy:pilot,planner:model,
+    current:a=>{assert.deepEqual(a,assignment);return signal},evidence,recovery,
+    // Independent synthetic cost and delivery records. No model or provider.
+    storage:createSalesStorage(async(tx,a)=>{
+      assert.deepEqual(a,assignment)
+      const {rows}=await tx.query(`select id::text as id,sales_archive is not null as reserved
+        from bao_jobs.work where request_id=$1 and owner_id=auth.uid() and kind='draft'`,[requestId])
+      assert.equal(rows.length,1)
+      const ticket=rows[0]
+      return {policy:pilot,stopped:false,terms:{ownerId,assignment:'sales',revision:1,
+        policyVersion:pilot.version,validFrom:0,validUntil:Date.UTC(2099,0,1),maxJpy:100,perCallJpy:100},
+        expense:ticket.reserved?{evidenceId:'synthetic-'+requestId,revision:1,confirmed:true,
+          jobId:ticket.id,requestId,ownerId,attempt:1,model:pilot.model,units:2,amountJpy:63}:null}
+    }),
+    async delivery(tx,scope){
+      assert.deepEqual(scope.assignment,assignment)
+      const {rows}=await tx.query('select auth.uid() as id')
+      assert.equal(rows[0].id,ownerId)
+      return {scope,invalidated:signal,evidenceId:'synthetic-unsent-'+requestId,state:'unsent'}
+    },
+  })
+}
+
+// One consultation and two authenticated backends. The recovery duty is
+// synthetic and limited to referring the first attempt, never executing it.
+async function caseRecovery(left,right,writer,sample,signIn,signInReviewer){
+  const {acceptSalesAssignment}=require('../src/lib/growth/sales-owner.ts')
+  const {draftLeaseFields}=require('../src/lib/growth/job-store.ts')
+  const {createSalesWorkflow}=require('../src/lib/growth/workflow.ts')
+  const {createSalesCase}=require('../src/lib/growth/sales-case.ts')
+  const {target,evidence,event}=sample
+  const {lead,dealId}=target
+  const operator=await signIn(),admin=await signInReviewer()
+  const ownerId=(await operator.identify()).actor,reviewerId=(await admin.identify()).actor
+  assert.deepEqual([ownerId,reviewerId],[sales.actorId,reviewer.actorId])
+  const initial={ownerId,reviewerId,target,requestId:randomUUID()}
+  const before=calls,active=new AbortController()
+  const accept=(a,compete)=>left.transaction(async tx=>{
+    await tx.query("select set_config('request.jwt.claim.sub',$1,true)",[reviewerId])
+    assert.equal(await acceptSalesAssignment(tx,a),a.requestId)
+    if(compete)await compete()
+  })
+  let materialReads=0
+  const runtime=(db,a,recovery)=>assignedRuntime(db,a,async()=>{materialReads++;return null},active.signal,recovery).runtime
+  const work=(db,a)=>createSalesWorkflow(runtime(db,a),operator.identify)
+  step='recovery / stop wins before admission, regrant cannot revive old assignment'
+  await accept(initial)
+  assert.equal(await writer.record(lead,1,{...evidence,stopped:true}),2)
+  assert.equal((await work(left,initial).request(dealId)).state,'hold')
+  assert.equal(await writer.record(lead,2,{...evidence,resume_reason:'合成の再許諾'}),3)
+  assert.equal((await work(left,initial).request(dealId)).state,'hold')
+  const next={...initial,requestId:randomUUID(),target:{...target,evidenceVersion:3}}
+  await accept(next)
+  step='recovery / case transfer and restoration close the unregistered assignment'
+  for(const [from,to] of [[ownerId,reviewerId],[reviewerId,ownerId]]){
+    await right.transaction(async tx=>{
+      await tx.query("select set_config('request.jwt.claim.sub',$1,true)",[reviewerId])
+      const moved=await tx.query('update public.deals set sales_user_id=$1 where id=$2 and sales_user_id=$3 returning id',
+        [to,dealId,from])
+      assert.deepEqual(moved.rows,[{id:dealId}])
+    })
+    assert.equal((await work(left,next).request(dealId)).state,'hold')
+  }
+  const closed=await left.query(`select count(*) as n from bao_spec.commands where action='sales.assignment'
+    and id in ($1,$2) and result->>'revokedAt' is not null and result->>'registeredAt' is null`,
+    [initial.requestId,next.requestId])
+  assert.deepEqual(closed.rows,[{n:2}])
+  assert.deepEqual((await left.query('select id from bao_jobs.work')).rows,[])
+
+  step='recovery / same consultation version, second assignment blocked before and after commit'
+  await right.exec('reset role')
+  const a={...next,requestId:event.eventId},duplicate={...a,requestId:randomUUID()}
+  // Catch only the expected PostgreSQL conflicts inside the disposable psql
+  // process. A successful second assignment or any unrelated error must fail.
+  const rejectDuplicate=code=>right.transaction(async tx=>{
+    await tx.query(`select set_config('request.jwt.claim.sub',$1,true),set_config('test_growth.proposal',$2,true)`,
+      [reviewerId,duplicate])
+    await right.exec(`do $check$
+      declare idx text;
+      begin
+        perform bao_evidence.assign_sales(current_setting('test_growth.proposal')::jsonb);
+        raise exception 'duplicate assignment accepted';
+      exception when lock_not_available or unique_violation then
+        get stacked diagnostics idx=constraint_name;
+        if sqlstate<>'${code}' or (sqlstate='23505' and idx is distinct from 'sales_assignment_once') then raise; end if;
+      end $check$`)
+  })
+  await accept(a,()=>rejectDuplicate('55P03'))
+  await rejectDuplicate('23505')
+  step='recovery / two requests by the same owner saw no ticket before admission'
+  const admission={state:'queued',action:'lookup',canContact:false,canOrder:false}
+  const first=runtime(left,a)
+  let raced=false
+  const overlapping=createSalesWorkflow({...first,async proposed(...args){
+    const grant=await first.proposed(...args)
+    assert.deepEqual(grant,a)
+    assert.deepEqual(await work(right,a).request(dealId),admission)
+    raced=true
+    return grant
+  }},operator.identify)
+  assert.deepEqual(await overlapping.request(dealId),admission)
+  assert.equal(raced,true)
+  const ticket=async()=>{
+    const {rows}=await left.query(`select j.*,k.result->>'registeredAt' as registered from bao_jobs.work j
+      left join bao_spec.commands k on k.id=j.request_id and k.action='sales.assignment'
+        and k.deal_id=$1 and k.result->>'revokedAt' is null where j.kind='draft'`,[dealId])
+    assert.equal(rows.length,1)
+    const row=rows[0]
+    assert.ok(row.registered)
+    assert.deepEqual([row.request_id,row.owner_id,row.source_id,row.revision,row.sales_archive,row.result_id,calls,materialReads],
+      [a.requestId,ownerId,lead.leadId,lead.version,null,null,before,0])
+    return row
+  }
+  const queued=await ticket()
+  assert.deepEqual([queued.status,queued.attempts],['queued',0])
+  const dispatch=async expected=>{
+    assert.deepEqual((await right.query('select id from bao_jobs.claim_dispatch()')).rows,[])
+    assert.deepEqual(await ticket(),expected)
+  }
+  await dispatch(queued)
+  step='recovery / dedicated claim expires before any reservation'
+  const claimed=await work(left,a).claimDraft(dealId)
+  assert.equal(claimed.state,'claimed')
+  assert.deepEqual([claimed.lease.request_id,claimed.lease.attempts],[a.requestId,1])
+  // Move only the synthetic lease deadline, never an actual stored result.
+  const expired=await right.query(`update bao_jobs.work set lease_until=clock_timestamp()-interval '1 second'
+    where id=$1 and owner_id=auth.uid() and request_id=$2 and kind='draft' and attempts=1
+      and status='running' and lease_until=$3::timestamptz and lease_until>clock_timestamp() returning id`,
+    [queued.id,a.requestId,claimed.lease.lease_until])
+  assert.deepEqual(expired.rows,[{id:queued.id}])
+  const interrupted=await ticket()
+  await dispatch(interrupted)
+
+  step='recovery / lookup only, followed by explicit referral on the same ticket'
+  const duty=new AbortController()
+  const recovery=async(tx,jobId)=>{
+    assert.equal(jobId,String(queued.id))
+    const {rows}=await tx.query(`select ${draftLeaseFields} from bao_jobs.work
+      where id=$1 and request_id=$2 and owner_id=auth.uid() and kind='draft' and attempts=1`,[jobId,a.requestId])
+    assert.equal(rows.length,1)
+    const {id,...lease}=rows[0]
+    return {jobId:id,operatorId:reviewerId,lease,revoked:duty.signal,canRefer:true}
+  }
+  const assigned=db=>runtime(db,a,recovery)
+  const lookup=(db,login)=>createSalesCase(async()=>({runtime:assigned(db),follow:null}),login.identify)(
+    {dealId,action:'lookup'})
+  const routed={state:'unknown',action:'lookup',next:'recovery'}
+  assert.deepEqual(await lookup(left,operator),routed)
+  const seller=createSalesWorkflow(assigned(left),operator.identify)
+  const offered=await seller.lookup(dealId)
+  assert.ok('version' in offered)
+  assert.match(offered.version,/^[a-f0-9]{64}$/)
+  assert.equal((await seller.claimDraft(dealId)).state,'hold')
+  assert.equal((await seller.processClaim(dealId,claimed.lease)).state,'hold')
+  assert.deepEqual(await ticket(),interrupted)
+  assert.deepEqual(await seller.recover(dealId,offered.version),
+    {state:'referred',action:'lookup',canContact:false,canOrder:false})
+  const pending=await ticket()
+  assert.deepEqual([pending.id,pending.registered,pending.status,pending.attempts,pending.lease_until],
+    [queued.id,queued.registered,'review',1,null])
+  await operator.signOut()
+  assert.deepEqual(await lookup(left,operator),{state:'hold',action:null})
+  step='recovery / fresh login on the other backend cannot requeue or charge'
+  const again=await signIn()
+  assert.deepEqual(await lookup(right,again),{...routed,recovery:'pending'})
+  const resumed=createSalesWorkflow(assigned(right),again.identify)
+  assert.equal((await resumed.recover(dealId,offered.version)).state,'hold')
+  assert.deepEqual(await resumed.request(dealId),{...routed,state:'hold',reason:'result-unknown',
+    canContact:false,canOrder:false,recovery:'pending'})
+  await dispatch(pending)
+  await again.signOut()
+  await admin.signOut()
+}
+
 async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer){
   const {workflowStore}=require('./fixtures/growth-workflow.ts')
   const {paperCup}=require('./fixtures/standard-cup.ts')
@@ -847,28 +1046,30 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   const {dealId,lead}=target
   const assignment={requestId:event.eventId,target,ownerId:sales.actorId,reviewerId:reviewer.actorId}
   step='case admission / owner scope and synthetic private storage'
-  const storage=await workflowStore(left,assignment,pilot)
+  const storage=assignedOnly?null:await workflowStore(left,assignment,pilot)
   // Only the independent grant, catalogue and opportunity are synthetic.
   // The server resolves #9 permission and the actual #11 ticket from the DB.
   const revoked=new AbortController()
   const record=currentRecord()
   for(const k of ['ownerId','reviewerId','ref','evidence','evidenceVersion'])delete record[k]
-  const runtimeForRequest=()=>createSalesRuntime({
+  const assigned=()=>assignedRuntime(left,assignment,readEvidence,revoked.signal)
+  const runtimeForRequest=()=>assignedOnly?assigned().runtime:createSalesRuntime({
     ownerDb:async actor=>actor===assignment.ownerId?left:null,storage,policy:pilot,planner:model,
     async assignment(key){
       const matches='requestId' in key?key.requestId===assignment.requestId:key.dealId===dealId
       return matches?{assignment:structuredClone(assignment),revoked:revoked.signal}:null
     },
-    async evidence(observed){
-      assert.deepEqual(observed,assignment)
-      return {assignment,record,product:paperCup,authorizationStamp:crm.authorizationStamp}
-    },
+    evidence:readEvidence,
   })
+  async function readEvidence(observed){
+    assert.deepEqual(observed,assignment)
+    return {assignment,record,product:paperCup,authorizationStamp:crm.authorizationStamp}
+  }
   // Only the unsent evidence and one-use authority are simulated. This
   // in-process fence cannot establish production writer order or recovery.
   // #9 writes its own follow event on the existing transaction.
   let used=null,attempts=0,receivedAt=null
-  const permit={
+  const permit=assignedOnly?assigned().follow:{
     async inspect(scope){
       assert.deepEqual(scope.assignment,assignment)
       assert.ok(receivedAt)
@@ -898,6 +1099,29 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   const denied={state:'hold',action:null},receipt={state:'saved',action:'lookup'}
   const runtime=runtimeForRequest()
   const operator=await signIn(),independent=await signInReviewer()
+  if(assignedOnly){
+    step='case / assignment bound by independent administrator'
+    const staff=await independent.identify()
+    assert.equal(staff.actor,assignment.reviewerId)
+    const {acceptSalesAssignment}=require('../src/lib/growth/sales-owner.ts')
+    const accept=(a)=>left.transaction(async tx=>{
+      // Only this isolated backend substitutes the identity verified above.
+      await tx.query("select set_config('request.jwt.claim.sub',$1,true)",[staff.actor])
+      assert.equal(await acceptSalesAssignment(tx,a),a.requestId)
+    })
+    const obsolete={...structuredClone(assignment),requestId:randomUUID()}
+    await accept(obsolete)
+    step='case / stop and renewed consent before registration'
+    assert.equal(await writer.record(another,0,{...evidence,stopped:true}),1)
+    assert.equal(await writer.record(another,1,{...evidence,resume_reason:'合成の再許諾'}),2)
+    assert.equal(await writer.record(lead,1,evidence),2)
+    target.evidenceVersion=2
+    await accept(assignment)
+    const inactive=await left.query(`select result->>'reason' as reason from bao_spec.commands
+      where id=$1 and action='sales.assignment' and result->>'registeredAt' is null`,[obsolete.requestId])
+    assert.deepEqual(inactive.rows,[{reason:'superseded-evidence'}])
+    assert.equal((await left.query('select auth.uid() as id')).rows[0].id,assignment.ownerId)
+  }
   const asSeller=createSalesWorkflow(runtime,operator.identify)
   const asReviewer=createSalesWorkflow(runtime,independent.identify)
   const safe={canContact:false,canOrder:false}
@@ -931,9 +1155,17 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   assert.equal((await asSeller.caseTask(dealId)).note,'原稿の準備中')
   assert.equal(before,calls)
   step='case / common draft claim'
-  const claimed=await left.query('select owner_id,request_id,kind,source_id,revision,status,attempts,lease_until::text,result_id from bao_jobs.claim()')
-  assert.equal(claimed.rows.length,1)
-  const claim=claimed.rows[0]
+  let claim
+  if(assignedOnly){
+    const scoped=await asSeller.claimDraft(dealId)
+    phase('assigned claim',scoped)
+    assert.equal(scoped.state,'claimed')
+    claim=scoped.lease
+  }else{
+    const claimed=await left.query('select owner_id,request_id,kind,source_id,revision,status,attempts,lease_until::text,result_id from bao_jobs.claim()')
+    assert.equal(claimed.rows.length,1)
+    claim=claimed.rows[0]
+  }
   assert.equal(claim.request_id,event.eventId)
   step='case / current CRM permission bound to the claimed ticket'
   const material=await runtime.materials(sales.actorId,claim.request_id)
@@ -1004,7 +1236,32 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   const response=await submit(reentry,form)
   phase('follow-up receipt',response)
   assert.deepEqual(response,receipt)
+  if(assignedOnly){
+    step='case / durable handoff, real work receipt and one synthetic charge'
+    const record=await left.query(`select k.result->>'followId' as id,
+      (j.sales_archive#>>'{charge,expense,amountJpy}')::integer as amount,
+      j.sales_archive#>>'{assessment,reviewerId}' as reviewer
+      from bao_spec.commands k join bao_jobs.work j on j.request_id=k.id
+      where k.action='sales.assignment' and j.kind='draft' and j.owner_id=auth.uid() and k.id=$1`,[assignment.requestId])
+    assert.equal(record.rows.length,1)
+    used=record.rows[0].id
+    assert.deepEqual(record.rows,[{id:used,amount:63,reviewer:assignment.reviewerId}])
+  }
   assert.ok(used)
+  if(assignedOnly){
+    step='case / next proposal never obscures the previously recorded action'
+    const login=await signInReviewer()
+    const staff=await login.identify()
+    assert.equal(staff.actor,assignment.reviewerId)
+    const {acceptSalesAssignment}=require('../src/lib/growth/sales-owner.ts')
+    const proposed={...structuredClone(assignment),requestId:randomUUID()}
+    proposed.target.lead.version=revision
+    await left.transaction(async tx=>{
+      await tx.query("select set_config('request.jwt.claim.sub',$1,true)",[staff.actor])
+      assert.equal(await acceptSalesAssignment(tx,proposed),proposed.requestId)
+    })
+    await login.signOut()
+  }
   await reentry.signOut()
   assert.deepEqual(await submit(reentry,lookup),denied)
   step='case / new login recovers the same #9 event, old draft stays closed'
@@ -1025,7 +1282,8 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
     deal_id:null,version:revision,next_action:form.nextAction,due_on:form.dueOn}])
   assert.deepEqual(await submit(fresh,lookup),entry)
   step='case / stop on the shared contact hides the follow-up and blocks resubmission'
-  assert.equal(await writer.record(another,0,{...evidence,stopped:true}),1)
+  const previous=assignedOnly?2:0
+  assert.equal(await writer.record(another,previous,{...evidence,stopped:true}),previous+1)
   assert.equal((await resumed.inbox.brief(dealId)).intake.permission,'stopped')
   assert.deepEqual(await submit(fresh,lookup),denied)
   assert.deepEqual(await submit(fresh,form),denied)
@@ -1035,7 +1293,7 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   assert.equal((await resumed.caseTask(dealId)).note,'受付内容を確認できません')
   assert.equal((await createPartnerDesk(null,fresh.identify)(dealId)).status,'hold')
   await fresh.signOut()
-  assert.equal(attempts,1)
+  if(!assignedOnly)assert.equal(attempts,1)
   assert.equal(calls,before+1)
   const {rows}=await left.query("select status,attempts,result_id from bao_jobs.work where kind='draft'")
   assert.deepEqual(rows,[{status:'done',attempts:1,result_id:assignment.requestId}])
@@ -1092,7 +1350,8 @@ async function crmWithdrawal(project,scenario='handoff',signIn=null,signInReview
       await left.query(`insert into client_contacts(client_id,name,email,is_primary)
         values($1,'別の模擬受付','second@example.invalid',true)`,[other.clientId])
     }
-    await setupArchive(left,pilot)
+    if(assignedOnly)await installAssigned(left)
+    else await setupArchive(left,pilot)
     const actor=`set request.jwt.claim.sub='${sales.actorId}';set role authenticated`
     await first.sql(actor)
     await second.sql(actor)
@@ -1148,6 +1407,11 @@ async function crmWithdrawal(project,scenario='handoff',signIn=null,signInReview
     }
     step='CRM new project and another enquiry for the same company'
     const sample=await openCrmDraft(crm)
+    if(recoveryOnly){
+      await first.sql('reset role')
+      await caseRecovery(left,right,writer,sample,signIn,signInReviewer)
+      return
+    }
     const peer=scenario==='project'?await openCrmDraft(crm,undefined,true):null
     const {target:{lead},evidence,receipt}=sample
     const subject=peer?.target.lead??lead
@@ -1423,4 +1687,6 @@ await isolated(project=>crmWithdrawal(project,'lateDesk'))
 console.log('PASS CRM desk: 3 real commits followed by synthetic late acknowledgements. No success or content in replies. Same receipt and next task on 2 backends from reservation through handoff, one generation, one verdict, 2 units. Sandbox removed.')
 }
 await isolated((project,seller,admin)=>crmWithdrawal(project,'workflow',seller,admin),'both')
-console.log('PASS case workflow / logged-in consultation, admission, shared claim, review, re-login, sales handoff, next action and stop. No live AI or contact.')
+console.log(recoveryOnly?'PASS assigned recovery / two backends, one consultation and one expired attempt. Stop and transfer closed old grants. Explicit referral pending after new login. No generation or reservation.':
+  assignedOnly?'PASS assigned workflow / #9 independent assignment, #11 targeted ticket, #16 single charge, CRM follow and new login. Synthetic evidence only.':
+  'PASS case workflow / logged-in consultation, admission, shared claim, review, re-login, sales handoff, next action and stop. No live AI or contact.')

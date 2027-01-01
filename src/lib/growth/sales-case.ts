@@ -66,9 +66,15 @@ export function createSalesCase(factory:SalesCaseFactory|null=null,identify:type
         if(result.state==='ready')return {state:'follow',version:result.version,dueOn:result.dueOn} as const
         if(result.state!=='hold')return held
         if(result.reason==='result-unknown')return unknown
-        if(!connected||result.reason!=='changed')return held
-        const status=await workflow.lookup(dealId)
-        if(!await login())return held
+        if(result.reason!=='changed'||(!connected&&!runtime.storage.registry.recovery))return held
+        const status=await workflow.lookup(dealId,connected?undefined:'recovery')
+        // The interrupted branch already checked this same login and all
+        // revocations immediately before returning. Do not await again.
+        if(status.state==='hold'&&'next' in status&&status.next==='recovery'){
+          const routed={...unknown,next:'recovery'} as const
+          return 'recovery' in status&&status.recovery==='pending'?{...routed,recovery:'pending'} as const:routed
+        }
+        if(!connected||!await login())return held
         if(status.state==='ready')return {state:'ready',action:'open'} as const
         if(status.state==='queued'||status.state==='reserved'||status.state==='review')
           return {state:'pending',action:'lookup'} as const

@@ -18,11 +18,15 @@ export type ExerciseDB=Transaction & {
 
 const digest=(text:string)=>createHash('sha256').update(text).digest('hex')
 
-export async function setupArchive(db:ExerciseDB,policy:PilotPolicy) {
+export async function setupJobs(db:ExerciseDB) {
   const sql=execFileSync('git',['show','e101c8297b90c0f60157662c3f9fb981ac2296c7:scripts/perf/jobs/candidate.sql'],{encoding:'utf8'})
   if(digest(sql)!=='39d6c8f22642e242a60c552f8d80a93da77378dc3d91963924af9f165db7e475')
     throw Error('共通ジョブの検証対象版が違います')
   await db.exec(sql)
+}
+
+export async function setupArchive(db:ExerciseDB,policy:PilotPolicy) {
+  await setupJobs(db)
   await db.exec(`create schema test_growth;
     revoke all on schema test_growth from public;
     create table test_growth.limits(singleton boolean primary key check(singleton),

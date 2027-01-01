@@ -1,0 +1,168 @@
+// Internal owner connection only. The administrator accepts a version before
+// the sales operator can enqueue. Never grant a browser access to these calls.
+import { stableRecord } from './archive'
+import { CrmReadError } from './crm'
+import type { Transaction } from './crm-save'
+import { draftJob, requireActive, type DraftAssignment, type DraftRegistry } from './job-store'
+import { canonicalId } from './lead'
+import type { FollowAuthority } from './sales-follow'
+import { createSalesRuntime, type SalesHost } from './sales-runtime'
+
+type Delivery=Parameters<FollowAuthority['inspect']>[0]
+type Concession=Readonly<{scope:Delivery;state:'unsent'|'unknown';evidenceId:string;invalidated:AbortSignal}>
+type Connection=NonNullable<Awaited<ReturnType<SalesHost['ownerDb']>>>
+export type AssignedSales=Pick<SalesHost,'evidence'|'planner'|'brandLibrary'|'policy'> & {
+  ownerId:string;dealId:string;db:Connection
+  // Re-read all mutable inputs on this transaction. The revocation channel
+  // covers changes while preparing a draft outside the transaction.
+  current:(assignment:DraftAssignment)=>AbortSignal
+  storage:Omit<SalesHost['storage'],'registry'>
+  recovery?:DraftRegistry['recovery']
+  // Provider/CRM record of non-delivery. Absence is never proof of non-delivery.
+  delivery:(tx:Transaction,scope:Delivery)=>Promise<Concession|null>
+}
+const same=(a:unknown,b:unknown)=>stableRecord(a)===stableRecord(b)
+function check(value:unknown):asserts value{
+  if(!value)throw new CrmReadError('unavailable')
+}
+
+// Called only after authenticating the independent administrator. The DB pins
+// the consultation edition, owner, contact, permission and reviewer together.
+export async function acceptSalesAssignment(tx:Transaction,a:DraftAssignment){
+  check(typeof window==='undefined')
+  const frozen=structuredClone(a)
+  draftJob(frozen)
+  const {rows}=await tx.query<{id:string}>('select bao_evidence.assign_sales($1::jsonb) as id',[frozen])
+  check(rows.length===1&&rows[0].id===frozen.requestId&&same(a,frozen))
+  return frozen.requestId
+}
+
+export function connectAssignedSales(source:AssignedSales){
+  const {db,ownerId,dealId,current,delivery}=source
+  check(typeof window==='undefined'&&canonicalId(ownerId)&&canonicalId(dealId))
+  const match=(a:DraftAssignment)=>{
+    draftJob(a)
+    check(a.ownerId===ownerId&&a.target.dealId===dealId)
+    const signal=current(structuredClone(a))
+    requireActive(signal)
+    return signal
+  }
+  // Only the same edition can be operated on. A following version is
+  // readable solely to recover its exact already committed follow event.
+  async function find(tx:Transaction,registered:boolean,lock=false,previous=false){
+    const {rows}=await tx.query<{assignment:DraftAssignment;registered:boolean}>(`
+      select k.payload as assignment, k.result->>'registeredAt' is not null as registered
+        from bao_spec.commands k
+        join public.deals d on d.id=k.deal_id and d.archived_at is null and d.sales_user_id=$1
+          and d.client_id::text=k.payload#>>'{target,lead,clientId}' and d.contact_id::text=k.payload#>>'{target,lead,contactId}'
+        join public.sales_leads l on l.id::text=k.payload#>>'{target,lead,leadId}' and l.owner_id=$1
+          and l.client_id=d.client_id and not l.retired and l.lost_reason is null
+        join public.profiles p on p.id=$1 and p.role='sales'
+        join public.profiles r on r.id=k.actor and r.role='admin' and r.id<>p.id
+       where k.action='sales.assignment' and auth.uid()=$1 and k.deal_id=$2
+         and k.actor::text=k.payload->>'reviewerId' and k.payload->>'ownerId'=$1::text
+         and k.id::text=k.payload->>'requestId' and k.result->>'revokedAt' is null
+         and l.version=(k.payload#>>'{target,lead,version}')::integer+${previous?1:0}
+         ${previous?`and exists(
+           select from public.sales_lead_events e where e.actor_id=p.id and e.owner_id=p.id
+             and e.lead_id=l.id and e.version=l.version and e.action='follow'
+             and e.request_id::text=k.result->>'followId')`:''}
+       limit 2 ${lock?'for update of k nowait':''}`,[ownerId,dealId])
+    if(!rows.length)return null
+    check(rows.length===1)
+    const [{assignment,registered:bound}]=rows
+    if(registered&&!bound)return null
+    return {assignment,revoked:match(assignment)}
+  }
+  async function pinScope(tx:Transaction,a:DraftAssignment){
+    const live=match(a)
+    const {rows}=await tx.query<{id:string}>('select bao_evidence.pin_sales_scope($1::jsonb) as id',[a])
+    check(rows.length===1&&rows[0].id===a.requestId)
+    requireActive(live)
+    return live
+  }
+  const registry:SalesHost['storage']['registry']={
+    async find(tx,actor,id){
+      check(actor===ownerId&&id===dealId)
+      return (await find(tx,true))?.assignment??null
+    },
+    async previousFollow(tx,actor,id){
+      check(actor===ownerId&&id===dealId)
+      return (await find(tx,true,false,true))?.assignment??null
+    },
+    lockScope:pinScope,
+    async register(tx,a){
+      const row=await find(tx,false,true)
+      check(row&&same(row.assignment,a))
+      const {rows}=await tx.query(`update bao_spec.commands
+        set result=jsonb_build_object('registeredAt',clock_timestamp())
+        where action='sales.assignment' and id=$1 and deal_id=$2 and payload=$3::jsonb
+          and auth.uid()=$4 and actor=$5 and result is null returning id`,
+        [a.requestId,dealId,a,ownerId,a.reviewerId])
+      check(rows.length===1)
+      requireActive(row.revoked)
+    },
+    async pin(tx,a){
+      const row=await find(tx,true,true)
+      check(row&&same(row.assignment,a))
+      return row.revoked
+    },
+    recovery:source.recovery,
+  }
+  const runtime=createSalesRuntime({
+    jobs:'targeted',policy:source.policy,planner:source.planner,brandLibrary:source.brandLibrary,
+    evidence:a=>source.evidence(a),ownerDb:async id=>id===ownerId?db:null,
+    storage:{lock:source.storage.lock,write:source.storage.write,registry},
+    async assignment(key,tx){
+      const grant=tx?await find(tx,false,true):await db.transaction(t=>find(t,false))
+      if(!grant)return null
+      return ('dealId' in key?key.dealId===dealId:key.requestId===grant.assignment.requestId)?grant:null
+    },
+  })
+  async function evidence(tx:Transaction,scope:Delivery){
+    const a=scope.assignment
+    const changed=await pinScope(tx,a)
+    const bound=await registry.pin(tx,a)
+    const {rows}=await tx.query<{unused:boolean}>(`
+      select k.result->>'followId' is null as unused
+        from bao_spec.commands k join bao_jobs.work j on j.request_id=k.id and j.kind='draft'
+       where k.id=$1 and k.action='sales.assignment' and k.payload=$2::jsonb and k.deal_id=$3
+         and j.owner_id=auth.uid() and j.owner_id=$4 and j.status='done' and j.result_id=k.id
+         and j.attempts=1 and j.source_id=$5 and j.revision=$6
+         and (j.sales_archive->>'handed')::bigint=$7 and j.sales_archive->>'withdrawn'='false'
+         and j.sales_archive#>>'{assessment,decision}'='recommend' for update of j nowait`,
+    [a.requestId,a,dealId,ownerId,a.target.lead.leadId,a.target.lead.version,scope.receivedAt])
+    check(rows.length===1)
+    if(!rows[0].unused)return null
+    const proof=await delivery(tx,structuredClone(scope))
+    check(proof&&same(proof.scope,scope)&&canonicalId(scope.requestId))
+    if(proof.state==='unknown')return null
+    check(proof.state==='unsent'&&typeof proof.evidenceId==='string'&&proof.evidenceId.trim())
+    requireActive(changed,bound,proof.invalidated)
+    return {proof,gate:AbortSignal.any([changed,bound,proof.invalidated])}
+  }
+  const follow:FollowAuthority={
+    async inspect(scope){
+      const result=await db.transaction(tx=>evidence(tx,scope))
+      if(!result)return 'unknown'
+      requireActive(result.gate)
+      return 'unsent'
+    },
+    async begin(tx,scope){
+      const result=await evidence(tx,scope)
+      if(!result)return null
+      // Commit this one use with #9's exact follow event. A lost reply can
+      // be resolved from it after reconnecting, with no retry or delivery.
+      const {rows}=await tx.query(`update bao_spec.commands
+        set result=result||jsonb_build_object('followId',$1::uuid,'deliveryEvidence',$2::text)
+        where id=$3 and deal_id=$4 and action='sales.assignment' and payload=$5::jsonb
+          and auth.uid()=$6 and result->>'registeredAt' is not null and result->>'revokedAt' is null
+          and result->>'followId' is null returning id`,
+      [scope.requestId,result.proof.evidenceId,scope.assignment.requestId,dealId,scope.assignment,ownerId])
+      check(rows.length===1)
+      requireActive(result.gate)
+      return result.gate
+    },
+  }
+  return {runtime,follow}
+}

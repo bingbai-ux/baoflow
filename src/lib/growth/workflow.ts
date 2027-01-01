@@ -126,15 +126,56 @@ export function createSalesWorkflow(runtime:SalesRuntime|null=null,identify:type
     }catch{return writing?unknown:hold('unavailable')}
   }
 
-  async function lookup(dealId:string){
+  async function lookup(dealId:string,limit?:'recovery'){
     try{
       const current=await context(dealId)
       if(!current)return hold(runtime?'access':'unavailable')
-      const receipt=await current.jobs.status(dealId)
-      if(!receipt||!same(receipt.assignment.target,current.target))return hold('verification')
+      const receipt=await current.jobs.inspect(current.target)
+      if(!receipt)return hold('verification')
       if((await identify())?.actor!==current.actor.actorId)return hold('access')
-      if(receipt.lease.status==='queued')return {...limits,state:'queued',action:'lookup'} as const
+      if(receipt.interrupted){
+        if(receipt.assigned?.aborted!==false)return unknown
+        const routed={...unknown,next:'recovery'} as const
+        // Even if COMMIT replied late, the original #11 row can establish
+        // that it is awaiting reconciliation. It cannot establish delivery.
+        if(receipt.status==='review')return {...routed,recovery:'pending'} as const
+        return receipt.version?{...routed,version:receipt.version}:routed
+      }
+      if(limit==='recovery')return hold('verification')
+      if(receipt.status==='queued')return {...limits,state:'queued',action:'lookup'} as const
       return await inbox.draftTask(dealId)
+    }catch{return unknown}
+  }
+
+  // Private worker entry only. The existing dispatcher may still supply
+  // processClaim directly. Looking up a case never invokes either operation.
+  async function claimDraft(dealId:string){
+    try{
+      if(!runtime?.storage.registry.targeted)return hold('unavailable')
+      const current=await context(dealId)
+      if(!current)return hold('access')
+      const ticket=await current.jobs.status(dealId)
+      if(!ticket||!same(ticket.assignment.target,current.target)||
+        ticket.lease.status!=='queued'||ticket.lease.attempts!==0)return hold('verification')
+      if((await identify())?.actor!==current.actor.actorId)return hold('access')
+      const {lease}=await current.jobs.claim(ticket.assignment)
+      if((await identify())?.actor!==current.actor.actorId)return unknown
+      return {...limits,state:'claimed',lease} as const
+    }catch{return unknown}
+  }
+
+  // A referral to #11 review is not an editorial verdict or a declaration
+  // of completion. Re-open the existing ticket on uncertain commit, never
+  // repeat the transition, charge again or re-run an expired attempt.
+  async function recover(dealId:string,version:string){
+    try{
+      if(!runtime?.storage.registry.targeted||!runtime.storage.registry.recovery)return hold('unavailable')
+      if(typeof version!=='string'||!(/^[a-f0-9]{64}$/).test(version))return hold('input')
+      const current=await context(dealId)
+      if(!current||(await identify())?.actor!==current.actor.actorId)return hold('access')
+      await current.jobs.recover(current.target,version)
+      if((await identify())?.actor!==current.actor.actorId)return unknown
+      return {...limits,state:'referred',action:'lookup'} as const
     }catch{return unknown}
   }
 
@@ -169,6 +210,11 @@ export function createSalesWorkflow(runtime:SalesRuntime|null=null,identify:type
     if(state.state==='queued'||state.state==='reserved')
       return item('原稿の準備中','同じ受付の状況を確認してください')
     if(state.state==='review')return item('審査担当が確認中','審査結果をお待ちください')
+    if(state.state==='hold'&&'next' in state&&state.next==='recovery'){
+      if('recovery' in state&&state.recovery==='pending')
+        return item('復旧担当の照合待ち','元の受付で照合結果を確認してください')
+      return item('原稿の処理が中断しています','再作成せず、復旧担当に元の受付の照合を依頼してください')
+    }
     if(state.state==='hold'&&state.reason!=='review'&&state.reason!=='revise'){
       // A #9 follow advances the consultation. The preceding receipt is no
       // longer a current draft. Its exact follow event is the only recovery.
@@ -203,5 +249,5 @@ export function createSalesWorkflow(runtime:SalesRuntime|null=null,identify:type
       return await task.references()
     }catch{return held}
   }
-  return {inbox,request,lookup,processClaim,caseTask,brandTask,...continuation}
+  return {inbox,request,lookup,claimDraft,recover,processClaim,caseTask,brandTask,...continuation}
 }

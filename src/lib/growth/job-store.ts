@@ -1,5 +1,6 @@
 // Server-only ports. The host binds db to the authenticated sales owner.
 // No session switch, public action, queue creation or retry loop.
+import { createHash } from 'node:crypto'
 import type { JobRequest, StaffScope } from '../contracts/work'
 import { stableRecord } from './archive'
 import { CrmReadError, readCrmFields, type CrmTarget } from './crm'
@@ -9,10 +10,21 @@ import type { DraftLease } from './engine'
 import { canonicalId } from './lead'
 
 export type DraftAssignment=Readonly<{requestId:string;ownerId:string;target:CrmTarget;reviewerId:string}>
+// Read a current #11 recovery assignment only. The host verifies that the
+// operator is authorised for this attempt and invalidates even on reassignment
+// followed by restoration. No registration, provider call or delivery receipt.
+type RecoveryDuty=Readonly<{
+  jobId:string;lease:DraftLease;operatorId:string;revoked:AbortSignal
+  // Explicit permission to refer *this* attempt for reconciliation only.
+  // A duty alone never confers this permission.
+  canRefer?:true
+}>
 export type DraftRegistry={
   // Resolve one current assignment or fail on ambiguity. Reserve its request
   // AND owner/consultation/revision exactly once in this transaction.
   find(tx:Transaction,ownerId:string,dealId:string):Promise<DraftAssignment|null>
+  // Resolve only a previously saved follow event on the next lead version.
+  previousFollow?(tx:Transaction,ownerId:string,dealId:string):Promise<DraftAssignment|null>
   register(tx:Transaction,assignment:DraftAssignment):Promise<void>
   // #9 pins the project, contact suppression keys (including shared and
   // unlinked records) and transfers in its own writer order through commit.
@@ -22,6 +34,8 @@ export type DraftRegistry={
   // #11 owns admission and acquisition. No exercise-wide advisory key here.
   enqueue(tx:Transaction,job:JobRequest):Promise<void>
   claim?(tx:Transaction):Promise<DraftLease>
+  targeted?(tx:Transaction,job:JobRequest,action:'claim'|'recover'):Promise<{id:string;lease:DraftLease}>
+  recovery?(tx:Transaction,jobId:string):Promise<RecoveryDuty|null>
 }
 
 function requireMatch(ok:unknown):asserts ok{
@@ -52,11 +66,11 @@ export async function pinDraft(tx:Transaction,registry:DraftRegistry,a:DraftAssi
 }
 
 type Work=DraftLease & {id:string;started:number|null;finished:number;live:boolean|null}
+export const draftLeaseFields='id::text,owner_id,kind,request_id,source_id,revision::integer,status,attempts,lease_until::text,result_id'
 export async function draftReceipt(tx:Transaction,a:DraftAssignment){
   const j=draftJob(a)
   // Filtering on request_id alone would miss a second ticket for this version.
-  const {rows}=await tx.query<Work>(`select id::text,owner_id,kind,request_id,source_id,
-    revision::integer,status,attempts,lease_until::text,result_id,
+  const {rows}=await tx.query<Work>(`select ${draftLeaseFields},
     floor(extract(epoch from started_at)*1000)::double precision as started,
     floor(extract(epoch from updated_at)*1000)::double precision as finished,
     lease_until>clock_timestamp() as live from bao_jobs.work
@@ -77,12 +91,22 @@ export async function draftReceipt(tx:Transaction,a:DraftAssignment){
   return {id,started,finished,live,lease}
 }
 
+function interrupted({lease,live}:NonNullable<Awaited<ReturnType<typeof draftReceipt>>>){
+  if(lease.status==='queued')return lease.attempts!==0
+  if(lease.status==='running')return lease.attempts!==1||live!==true
+  return lease.status==='review'||lease.status==='failed'
+}
+
 export function createDraftJobs(db:Database,registry:DraftRegistry,actor:StaffScope){
   const {actorId,role}=actor
   function owner(dealId:string){
     requireMatch(role==='sales'&&canonicalId(actorId)&&canonicalId(dealId))
   }
-  async function run(dealId:string,requested?:DraftAssignment,action?:'queue'|'claim',claimed?:DraftLease){
+  async function run(dealId:string,options:{
+    requested?:DraftAssignment;action?:'queue'|'claim'|'recover';claimed?:DraftLease;inspect?:CrmTarget;version?:string
+  }={}){
+    const {requested,action,inspect}=options
+    let {claimed}=options
     owner(dealId)
     if(requested)requireMatch(requested.ownerId===actorId&&requested.target.dealId===dealId)
     return db.transaction(async tx=>{
@@ -90,6 +114,7 @@ export function createDraftJobs(db:Database,registry:DraftRegistry,actor:StaffSc
       if(!found&&!requested)return null
       const a=structuredClone(requested??found!)
       const job=draftJob(a)
+      if(inspect&&stableRecord(inspect)!==stableRecord(a.target))return null
       requireMatch(a.ownerId===actorId&&a.target.dealId===dealId&&
         (found?stableRecord(found)===stableRecord(a):action==='queue'))
       const scope=await registry.lockScope(tx,a)
@@ -102,14 +127,49 @@ export function createDraftJobs(db:Database,registry:DraftRegistry,actor:StaffSc
         requireMatch(!initial)
         await registry.enqueue(tx,job)
       }else requireMatch(initial)
+      // #11 can requeue an expired draft under the same number. Only the
+      // original, still live first claim can run here. A recovery lookup
+      // cannot confirm, claim, retry or allocate any usage.
+      let assigned:AbortSignal|undefined
+      let version:string|undefined
+      if(inspect&&initial&&interrupted(initial)&&initial.lease.attempts>0&&
+        (initial.lease.status!=='running'||typeof initial.live==='boolean')){
+        const duty=await registry.recovery?.(tx,initial.id)
+        if(duty){
+          requireMatch(canonicalId(duty.operatorId)&&duty.jobId===initial.id&&
+            stableRecord(duty.lease)===stableRecord(initial.lease))
+          requireActive(duty.revoked)
+          assigned=AbortSignal.any([scope,pin,duty.revoked])
+          if(registry.targeted&&duty.canRefer===true&&
+            (initial.lease.status==='queued'||initial.lease.status==='running'))
+            version=createHash('sha256').update(stableRecord([a,initial.id,initial.lease,duty.operatorId])).digest('hex')
+        }
+      }
+      let returned:{id:string;lease:DraftLease}|undefined
       if(action==='claim'&&claimed===undefined){
-        requireMatch(registry.claim&&initial?.lease.status==='queued'&&initial.lease.attempts===0)
-        claimed=await registry.claim(tx)
+        requireMatch(initial?.lease.status==='queued'&&initial.lease.attempts===0)
+        if(registry.targeted){
+          returned=await registry.targeted(tx,job,'claim')
+          claimed=returned.lease
+        }else{
+          requireMatch(registry.claim)
+          claimed=await registry.claim(tx)
+        }
+      }
+      if(action==='recover'){
+        requireMatch(registry.targeted&&assigned&&version&&version===options.version)
+        requireActive(assigned)
+        returned=await registry.targeted(tx,job,'recover')
       }
       await readCrmFields(tx,{actorId,role},a.target)
       const current=await draftReceipt(tx,a)
       requireActive(scope,pin)
       requireMatch(current&&(!initial||initial.id===current.id))
+      if(returned)requireMatch(returned.id===current.id&&stableRecord(returned.lease)===stableRecord(current.lease))
+      if(action==='recover')requireMatch(initial&&current.lease.status==='review'&&
+        initial.lease.attempts===current.lease.attempts)
+      else if(inspect)requireMatch(initial&&stableRecord(initial.lease)===stableRecord(current.lease))
+      if(assigned)requireActive(assigned)
       const {lease}=current
       if(!found)requireMatch(lease.status==='queued'&&lease.attempts===0)
       if(action==='claim'){
@@ -125,12 +185,12 @@ export function createDraftJobs(db:Database,registry:DraftRegistry,actor:StaffSc
           requireActive(scope,pin)
         }
       }
-      return {assignment:a,lease,existing:!!found}
+      return {assignment:a,lease,existing:!!found,interrupted:interrupted(current),assigned,version}
     })
   }
   return {
     async enqueue(input:DraftAssignment):Promise<'queued'|'existing'>{
-      const result=await run(input.target.dealId,structuredClone(input),'queue')
+      const result=await run(input.target.dealId,{requested:structuredClone(input),action:'queue'})
       requireMatch(result)
       return result.existing?'existing':'queued'
     },
@@ -138,8 +198,17 @@ export function createDraftJobs(db:Database,registry:DraftRegistry,actor:StaffSc
       const row=await run(dealId)
       return row&&{assignment:row.assignment,lease:row.lease}
     },
+    async inspect(target:CrmTarget){
+      const row=await run(target.dealId,{inspect:structuredClone(target)})
+      return row&&{status:row.lease.status,interrupted:row.interrupted,assigned:row.assigned,version:row.version}
+    },
+    async recover(target:CrmTarget,version:string){
+      const row=await run(target.dealId,{inspect:structuredClone(target),action:'recover',version})
+      requireMatch(row?.assigned)
+      requireActive(row.assigned)
+    },
     async claim(input:DraftAssignment,claimed?:DraftLease):Promise<NonNullable<DeskServices['claimed']>>{
-      const result=await run(input.target.dealId,structuredClone(input),'claim',structuredClone(claimed))
+      const result=await run(input.target.dealId,{requested:structuredClone(input),action:'claim',claimed:structuredClone(claimed)})
       requireMatch(result)
       return {lease:result.lease,target:result.assignment.target,reviewerId:result.assignment.reviewerId}
     },

@@ -6,7 +6,8 @@ import { stableRecord } from './archive'
 import { assignedProjectFrom, CrmReadError, readCrmFields } from './crm'
 import type { CrmArchiveStore } from './crm-archive'
 import type { Transaction } from './crm-save'
-import { draftJob, requireActive, type DraftAssignment, type DraftRegistry } from './job-store'
+import type { DraftLease } from './engine'
+import { draftJob, draftLeaseFields, requireActive, type DraftAssignment, type DraftRegistry } from './job-store'
 import { canonicalId, type Opportunity } from './lead'
 import type { SalesSource } from './sales'
 import type { SalesRuntime } from './workflow'
@@ -21,6 +22,9 @@ type EvidenceSource=Readonly<{
 }>
 
 export type SalesHost=Pick<SalesRuntime,'ownerDb'|'policy'|'planner'|'brandLibrary'> & {
+  // Explicit opt-in to #11's scoped functions. Legacy exercises supply
+  // externally acquired leases and never perform a general claim here.
+  jobs?:'targeted'
   // The independent assignment source must pin the exact owner, reviewer,
   // receipt and evidence edition when given the existing transaction. No
   // network I/O under the pin. Revoke the signal even on a change followed
@@ -28,7 +32,7 @@ export type SalesHost=Pick<SalesRuntime,'ownerDb'|'policy'|'planner'|'brandLibra
   assignment:(key:AssignmentKey,tx?:Transaction)=>Promise<Grant|null>
   evidence:(assignment:DraftAssignment)=>Promise<EvidenceSource|null>
   storage:Omit<CrmArchiveStore,'registry'>&{
-    registry:Omit<DraftRegistry,'enqueue'|'claim'>
+    registry:Omit<DraftRegistry,'enqueue'|'claim'|'targeted'>
   }
 }
 
@@ -40,6 +44,8 @@ const same=(a:unknown,b:unknown)=>stableRecord(a)===stableRecord(b)
 export function createSalesRuntime(host:SalesHost):SalesRuntime{
   if(typeof window!=='undefined')throw Error('社内の営業受付専用です')
   const {registry}=host.storage
+  const targeted=host.jobs==='targeted'
+  verify(targeted||host.jobs===undefined)
   async function grant(key:AssignmentKey,tx?:Transaction){
     const source=await host.assignment({...key},tx)
     if(!source)return null
@@ -54,6 +60,8 @@ export function createSalesRuntime(host:SalesHost):SalesRuntime{
     write:(tx,a,change)=>host.storage.write(tx,a,change),
     registry:{
       find:(tx,owner,deal)=>registry.find(tx,owner,deal),
+      previousFollow:registry.previousFollow?.bind(registry),
+      recovery:registry.recovery?.bind(registry),
       register:(tx,a)=>registry.register(tx,a),
       lockScope:(tx,a)=>registry.lockScope(tx,a),
       async pin(tx,a){
@@ -67,10 +75,20 @@ export function createSalesRuntime(host:SalesHost):SalesRuntime{
       // only receipt for this consultation version before and after enqueue.
       async enqueue(tx,job){
         verify(job.kind==='draft')
-        const {rows}=await tx.query<{id:string}>(`select bao_jobs.enqueue($1,'draft',$2,$3,$4)::text as id
-          where auth.uid()=$1`,[job.owner_id,job.request_id,job.source_id,job.revision])
+        const sql=targeted?'select bao_jobs.enqueue_draft($1,$2,$3,$4::bigint)::text as id where auth.uid()=$1':
+          "select bao_jobs.enqueue($1,'draft',$2,$3,$4)::text as id where auth.uid()=$1"
+        const {rows}=await tx.query<{id:string}>(sql,[job.owner_id,job.request_id,job.source_id,job.revision])
         verify(rows.length===1&&/^[1-9]\d*$/.test(rows[0].id))
       },
+      targeted:targeted?async(tx,job,action)=>{
+        verify(job.kind==='draft'&&(action==='claim'||action==='recover'))
+        const operation=action==='claim'?'bao_jobs.claim_draft':'bao_jobs.recover_draft'
+        const {rows}=await tx.query<DraftLease&{id:string}>(`select ${draftLeaseFields}
+          from ${operation}($1,$2,$3,$4::bigint)`,[job.owner_id,job.request_id,job.source_id,job.revision])
+        verify(rows.length===1)
+        const {id,...lease}=rows[0]
+        return {id,lease}
+      }:undefined,
     },
   }
   return {

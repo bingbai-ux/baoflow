@@ -80,7 +80,10 @@ export function bindSalesFollow(runtime:SalesRuntime|null,authority:FollowAuthor
       if(!active)return hold('access')
       const {actor,db,target}=active
       const initial=await db.transaction(async tx=>{
-        const row=await storage.registry.find(tx,actor.actorId,dealId)
+        const current=await storage.registry.find(tx,actor.actorId,dealId)
+        // If the next edition is only proposed, a signed-in operator may
+        // still recover the exact last #9 follow. Never use it as a new job.
+        const row=current??(!input?await storage.registry.previousFollow?.(tx,actor.actorId,dealId):null)
         if(!row||row.ownerId!==actor.actorId||row.target.dealId!==dealId)return null
         const a=structuredClone(row)
         draftJob(a)
