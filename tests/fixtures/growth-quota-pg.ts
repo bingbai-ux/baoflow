@@ -16,7 +16,7 @@ type Input={jobId:string;authority:string;binding:string}
 type Prior=NonNullable<View['expense']>&{amountJpy:number}
 
 export async function prepareCreativeQuota(db:ExerciseDB,start:number,campaignId:string,
-  rootId:string,event:LeadEvent,prior?:Prior){
+  rootId:string,event:LeadEvent,prior?:Prior,readPrior?:CreativeQuotaReader){
   const job=creativeTicket(event,sales.actorId,campaignId)
   const {rows}=await db.query<Input>(`select id::text as "jobId",creative_archive->>'authority' as authority,
     creative_archive->>'binding' as binding from bao_jobs.work
@@ -49,7 +49,12 @@ export async function prepareCreativeQuota(db:ExerciseDB,start:number,campaignId
   const settled:View={...reserved,units:(prior?prior.units:0)+expense.units,expense,appliedTo:event.eventId,
     allocatedJpy:(prior?prior.amountJpy:0)+expense.amountJpy,reservation:{...reservation,expense}}
   let observed=false,visible=true,generated=0
-  const read:CreativeQuotaReader=async(_,key)=>{
+  const read:CreativeQuotaReader=async(tx,key)=>{
+    if(prior&&key.job.request_id===rootId){
+      // Only the original reader can supply the first reservation and
+      // its live withdrawal signal. Inclusive totals are not evidence.
+      return readPrior?readPrior(tx,key):null
+    }
     assert.deepEqual(key,ticket)
     if(!visible)return null
     if(!generated)observed=true

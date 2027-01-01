@@ -32,10 +32,26 @@ const amount=(n:unknown):n is number=>typeof n==='number'&&Number.isSafeInteger(
 const id=(s:string)=>typeof s==='string'&&s.length>0&&s.trim()===s
 const same=(a:unknown,b:unknown)=>stableRecord(a)===stableRecord(b)
 
+// Limit the existing quota reader to the two receipts named by the
+// independent appointment. Both tickets come from the stored job chain.
+type Expense=NonNullable<SalesQuota['expense']>
+export function appointedCreativeQuota(read:CreativeQuotaReader,campaignId:string,
+  first:Expense,revision:Expense):CreativeQuotaReader{
+  return async(tx,ticket)=>{
+    const expense=ticket.job.request_id===first.requestId?first:revision
+    check(ticket.jobId===expense.jobId&&ticket.attempt===expense.attempt&&
+      ticket.job.request_id===expense.requestId&&ticket.job.owner_id===expense.ownerId&&ticket.job.source_id===campaignId)
+    const rows=await read(tx,ticket)
+    check(rows?.length===1&&rows[0].reservation.target.rootId===first.requestId&&same(rows[0].expense,expense))
+    return rows
+  }
+}
+
 export async function verifyCreativeQuota(read:CreativeQuotaReader,tx:Transaction,target:Bound,
-  policy:PilotPolicy,used:number|null){
+  policy:PilotPolicy,used:number|null,initialFor?:string){
   const {job,jobId,attempt}=target
   check(typeof window==='undefined'&&job.kind==='draft'&&/^[1-9]\d*$/.test(jobId)&&attempt===1)
+  if(initialFor!==undefined)check(used!==null&&id(initialFor)&&initialFor!==job.request_id&&target.rootId===job.request_id)
   const rows=await read(tx,structuredClone({job,jobId,attempt}))
   check(Array.isArray(rows)&&rows.length===1)
   const row:Record=rows[0]
@@ -71,7 +87,8 @@ export async function verifyCreativeQuota(read:CreativeQuotaReader,tx:Transactio
   current(await databaseTime(tx))
   trackCreativeSource(tx,{kind:'quota',campaignId:job.source_id,campaignRevision:target.campaignRevision,
     requestId:job.request_id,reservationId:r.id,revision:r.revision,termsRevision:t.revision,
-    expenseId:expense?.evidenceId??null,expenseRevision:expense?.revision??null,validUntil:t.validUntil},invalidated)
+    expenseId:expense?.evidenceId??null,expenseRevision:expense?.revision??null,validUntil:t.validUntil,
+    ...(initialFor===undefined?{}:{initialFor})},invalidated)
   checkCreativeCommit(tx,current)
   return {reservation,receipt,current,amountJpy:expense?.amountJpy??null}
 }

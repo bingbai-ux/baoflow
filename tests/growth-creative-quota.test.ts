@@ -5,8 +5,8 @@ import { stableRecord } from '../src/lib/growth/archive'
 import { checkCreativeCase } from '../src/lib/growth/case-creative'
 import { creativeSelection } from '../src/lib/growth/creative-handoff'
 import { connectCreativeService, type AssignedCreative } from '../src/lib/growth/creative-owner'
-import type { CreativeSession } from '../src/lib/growth/creative-transaction'
-import type { CreativeQuotaReader } from '../src/lib/growth/creative-quota'
+import { creativeWriter, trackCreativeSource, type CreativeSession } from '../src/lib/growth/creative-transaction'
+import { appointedCreativeQuota, verifyCreativeQuota, type CreativeQuotaReader } from '../src/lib/growth/creative-quota'
 import { creativeTicket } from '../src/lib/growth/creative-receipt'
 import { connectCreativeCase, type CreativeHost } from '../src/lib/growth/creative-storage'
 import { AgentExercise } from '../src/lib/growth/engine'
@@ -165,6 +165,63 @@ test('制作の原受付で一度だけ生成し、別の照会でも独立し�
   assert.deepEqual([view.status,view.units,view.amountJpy,...x.counts()],['done',2,63,1,1])
   x.supply({...x.settled,appliedTo:id(879)})
   await assert.rejects(x.open().lookup(),/利用枠/)
+})
+
+test('改稿審査 | 初稿と改稿を同じ取引で別々に照合。同額別版・別処理・欠測・確定中の撤回は保留',async()=>{
+  const {settled,expense:first}=await exercise()
+  const {target:root}=settled.reservation
+  const campaign={campaignId:root.job.source_id,campaignRevision:root.campaignRevision}
+  const next={...first,jobId:'8',requestId:id(851),evidenceId:id(852),amountJpy:42}
+  const revised={...root,jobId:next.jobId,job:{...root.job,request_id:next.requestId,revision:root.job.revision+1},
+    binding:'separate-revision'}
+  const row={...settled,expense:next,appliedTo:next.requestId,calls:2,units:first.units+next.units,
+    allocatedJpy:first.amountJpy+next.amountJpy,
+    reservation:{...settled.reservation,id:id(853),target:revised,expense:next}}
+  const at=settled.terms.validFrom+1
+  async function review(mode:string){
+    const stop=new AbortController(),operations:string[]=[]
+    const lease:CreativeSession={
+      async query<T>(sql:string){assert.match(sql,/clock_timestamp/);return {rows:[{at}] as T[]}},
+      async exec(command){
+        operations.push(command)
+        if(command==='commit'&&mode==='ack')stop.abort()
+      },
+      discard(){operations.push('discard')},
+    }
+    let transaction:object|undefined
+    const writer=creativeWriter(lease,async(tx,keys)=>{
+      assert.equal(transaction,tx)
+      assert.deepEqual(keys.filter(k=>k.kind==='quota').map(k=>[k.requestId,k.expenseId,k.expenseRevision,k.initialFor]),
+        [[first.requestId,first.evidenceId,first.revision,next.requestId],[next.requestId,next.evidenceId,next.revision,undefined]])
+      if(mode==='withdraw')stop.abort()
+      return {transaction:tx,records:keys,invalidated:row.invalidated,confirmed:()=>operations.at(-1)==='commit'}
+    })
+    const decide=writer.transaction(async tx=>{
+      transaction=tx
+      trackCreativeSource(tx,{...campaign,kind:'assignment',requestId:next.requestId,revision:revised.job.revision,
+        salesRequestId:id(854),dealId:id(811)})
+      const read=appointedCreativeQuota(async(owner,ticket)=>{
+        assert.equal(owner,tx)
+        if(ticket.jobId===next.jobId)return [row]
+        assert.deepEqual(ticket,{job:root.job,jobId:first.jobId,attempt:first.attempt})
+        if(mode==='missing')return null
+        const expense=mode==='revision'?{...first,revision:first.revision+1}:first
+        return [{...settled,invalidated:stop.signal,expense,reservation:{...settled.reservation,expense}}]
+      },campaign.campaignId,first,next)
+      const initial=mode==='job'?{...root,jobId:'9'}:mode==='attempt'?{...root,attempt:2}:root
+      await verifyCreativeQuota(read,tx,initial,pilot,first.units,next.requestId)
+      await verifyCreativeQuota(read,tx,revised,pilot,next.units)
+    })
+    if(mode==='normal')await decide
+    else if(mode==='ack')await assert.rejects(decide,{next:'lookup'})
+    else if(mode==='withdraw')await assert.rejects(decide,{reason:'unavailable'})
+    else await assert.rejects(decide,/利用枠/)
+    return operations.slice(1)
+  }
+  assert.deepEqual(await review('normal'),['commit'])
+  for(const mode of ['job','attempt','revision','missing','withdraw'])
+    assert.deepEqual(await review(mode),['rollback'],mode)
+  assert.deepEqual(await review('ack'),['commit','discard'])
 })
 
 test('枠が不明・上限超過・別担当・別指示・停止では原稿を作らない',async()=>{

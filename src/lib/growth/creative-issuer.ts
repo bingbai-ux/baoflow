@@ -3,7 +3,7 @@
 import { stableRecord } from './archive'
 import { readAssignedDraftOriginal, type CreativeDispatch } from './creative-assigned'
 import { connectCreativeService } from './creative-owner'
-import type { CreativeQuotaReader } from './creative-quota'
+import { appointedCreativeQuota, type CreativeQuotaReader } from './creative-quota'
 import type { RecoveryRoster } from './creative-recovery'
 import { checkCreativeCommit, type CreativeSession } from './creative-transaction'
 import { requireActive } from './job-store'
@@ -108,14 +108,7 @@ export function connectIssuedCreativeReview(session:CreativeSession,dealId:strin
   })
   // The existing storage readers still validate the full #11 chain, terms,
   // usage and grant. Only compare the independent appointment's coordinates.
-  const quota:CreativeQuotaReader=async(tx,ticket)=>{
-    check(ticket.jobId===a.revisedExpense.jobId&&ticket.attempt===a.revisedExpense.attempt&&
-      ticket.job.request_id===a.requestId&&ticket.job.owner_id===a.ownerId&&ticket.job.source_id===a.campaignId)
-    const rows=await bindings.quota(tx,ticket)
-    check(rows?.length===1&&rows[0].reservation.target.rootId===a.initialExpense.requestId&&
-      stableRecord(rows[0].expense)===stableRecord(a.revisedExpense))
-    return rows
-  }
+  const quota=appointedCreativeQuota(bindings.quota,a.campaignId,a.initialExpense,a.revisedExpense)
   return connectCreativeService(session,{
     ...bindings,get quota(){active();return quota},
     async current(tx,actor,id,lock){
@@ -133,11 +126,12 @@ export function connectIssuedCreativeReview(session:CreativeSession,dealId:strin
       return plan
     }},
     async retain(tx,keys){
-      check(keys.length===3&&keys.every(k=>k.campaignId===a.campaignId)&&
+      check(keys.length===4&&keys.every(k=>k.campaignId===a.campaignId)&&
         keys.some(k=>k.kind==='assignment'&&k.dealId===a.dealId&&k.salesRequestId===a.salesRequestId&&k.requestId===a.requestId)&&
         keys.some(k=>k.kind==='rights'&&k.permitId===a.permitId&&k.permitRevision===a.permitRevision)&&
-        keys.some(k=>k.kind==='quota'&&k.requestId===a.requestId&&k.expenseId===a.revisedExpense.evidenceId&&
-          k.expenseRevision===a.revisedExpense.revision))
+        [a.initialExpense,a.revisedExpense].every(expense=>keys.some(k=>k.kind==='quota'&&
+          k.initialFor===(expense===a.initialExpense?a.requestId:undefined)&&k.requestId===expense.requestId&&
+          k.expenseId===expense.evidenceId&&k.expenseRevision===expense.revision)))
       return bindings.retain(tx,keys)
     },
   },dealId,identify).reviewDesk()

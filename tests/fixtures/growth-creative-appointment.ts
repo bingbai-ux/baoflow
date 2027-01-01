@@ -42,8 +42,19 @@ export function reviewAppointment({dealId,campaignId,reviewerId,ownerId,director
       },
       async quota(tx,ticket){
         const rows=await service.quota(tx,ticket)
-        if(!rows||rows.length!==1||!['old-charge','old-attempt'].includes(mode))return rows
+        if(!rows||rows.length!==1)return rows
         const [row]=rows
+        if(ticket.job.request_id===initialExpense.requestId){
+          assert.deepEqual([ticket.jobId,ticket.attempt,row.expense],
+            [initialExpense.jobId,initialExpense.attempt,initialExpense])
+          if(!mode.startsWith('initial-'))return rows
+          observed=true
+          if(mode==='initial-missing')return null
+          if(mode==='initial-revoked')return [{...row,invalidated:AbortSignal.abort()}]
+          const expense={...initialExpense,revision:initialExpense.revision+1}
+          return [{...row,expense,reservation:{...row.reservation,expense}}]
+        }
+        if(!['old-charge','old-attempt'].includes(mode))return rows
         observed=true
         if(mode==='old-charge')return [{...row,expense:initialExpense,appliedTo:initialExpense.requestId,
           reservation:{...row.reservation,expense:initialExpense}}]
@@ -51,6 +62,11 @@ export function reviewAppointment({dealId,campaignId,reviewerId,ownerId,director
       },
       async retain(tx,keys){
         assert.equal(mode,'')
+        assert.equal(keys.length,4)
+        for(const expense of [initialExpense,revisedExpense]){
+          assert.ok(keys.some(k=>k.kind==='quota'&&k.requestId===expense.requestId&&
+            k.expenseId===expense.evidenceId&&k.expenseRevision===expense.revision))
+        }
         const held=await service.retain(tx,keys)
         if(!held)return null
         return {get transaction(){return held.transaction},get records(){return held.records},
@@ -65,7 +81,8 @@ export function reviewAppointment({dealId,campaignId,reviewerId,ownerId,director
   return {
     bind,
     async verify(review:Read,original:Original){
-      for(const mode of ['missing','appointment','transfer','rights','old-attempt','old-charge']){
+      for(const mode of ['missing','appointment','transfer','rights','old-attempt','old-charge',
+        'initial-missing','initial-revoked','initial-revision']){
         probe=mode
         observed=false
         try{
@@ -79,7 +96,7 @@ export function reviewAppointment({dealId,campaignId,reviewerId,ownerId,director
     async saved(review:Read,stamp:string,outcome:string){
       assert.deepEqual(await review().recheck(dealId),{state:outcome,stamp})
       assert.equal(committed,1)
-      for(const mode of ['transfer','rights']){
+      for(const mode of ['transfer','rights','initial-revoked','initial-revision']){
         probe=mode
         observed=false
         try{

@@ -16,7 +16,7 @@ import { creativeTicket } from './creative-receipt'
 import { connectCreativeRecovery, type ResolveCreativeRecovery } from './creative-recovery'
 import type { Database, Transaction } from './crm-save'
 import { draftInput, renderPlan, type DraftInput } from './editorial'
-import { remainingLease, type AgentExercise, type DraftLease, type ExerciseModel, type PilotPolicy } from './engine'
+import { checkDraft, remainingLease, type AgentExercise, type DraftLease, type ExerciseModel, type PilotPolicy } from './engine'
 import { requireActive } from './job-store'
 import { assess, canonicalId } from './lead'
 import { requireReview } from './review'
@@ -215,11 +215,23 @@ function connectStorage(host:CreativeHost,reviewQuota?:CreativeQuotaReader){
     need(c.actor.role==='admin'&&c.actor.actorId===c.reviewerId&&typeof c.salesRequestId==='string'&&canonicalId(c.salesRequestId)&&
       root.id!==row.id&&root.status==='done'&&row.status==='done'&&
       root.attempts===1&&root.data.copy?.attempt===1&&row.attempts===1&&row.data.copy?.attempt===1&&
-      row.data.units!==null&&host.quota===reviewQuota)
+      root.data.units!==null&&row.data.units!==null&&host.quota===reviewQuota)
+    // Use the original #11 row and its archived binding. The revised CRM
+    // event cannot supply the initial job's revision, usage or expense.
+    const {kind,owner_id,source_id,request_id,revision}=root
+    const job={kind,owner_id,source_id,request_id,revision}
+    const {draft}=root.data.copy
+    need(draft.requestId===request_id&&draft.revision===revision&&draft.writerId===owner_id&&
+      row.data.copy.previous===request_id&&root.data.intakeId===row.data.intakeId&&
+      root.data.leadId===row.data.leadId&&root.data.clientId===row.data.clientId&&root.data.contactId===row.data.contactId)
+    checkDraft(root,job,1)
+    checkDraft(row,f.job,1)
+    const original=quotaTarget({...f,row:root,key:root.data,job})
+    const first=await verifyCreativeQuota(reviewQuota,tx,original,c.policy,root.data.units,row.request_id)
     const cost=await verifyCreativeQuota(reviewQuota,tx,quotaTarget(f),c.policy,row.data.units)
     const reviewEvidence={
-      version:digest([c.salesRequestId,root.id,row.id,cost.receipt]),
-      current(at:number){need(host.quota===reviewQuota);cost.current(at)},
+      version:digest([c.salesRequestId,root.id,row.id,first.receipt,cost.receipt]),
+      current(at:number){need(host.quota===reviewQuota);first.current(at);cost.current(at)},
     }
     return {...result,assigned:{...result.assigned,reviewEvidence}}
   }

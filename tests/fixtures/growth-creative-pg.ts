@@ -136,6 +136,8 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
           }else{
             required.add(key.kind)
             if(key.kind==='rights')assert.deepEqual([key.permitId,key.permitRevision],[permitId,permit.revision])
+            else if(key.kind==='quota'&&key.initialFor!==undefined)
+              assert.deepEqual([key.requestId,key.initialFor,expected.actorId],[requestId,event.eventId,reviewer.actorId])
             else assert.equal(key.requestId,event.eventId)
           }
         }
@@ -215,6 +217,7 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
   if(revise){
     assert.ok(quota)
     const initialExpense=await quota.verify(writer)
+    const initialQuota=quota.read
     const independent=connection(reviewLogin,reviewer).desk
     const first=await independent.open(dealId)
     assert.ok(first.state==='submitted'&&first.action==='review'&&first.version&&first.text)
@@ -238,7 +241,7 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       const review=()=>connection(admin,reviewer,updated).desk
       assert.equal(await write().register(),'registered')
       assert.equal(await write().register(),'existing')
-      quota=await prepareCreativeQuota(db,start,campaignId,requestId,updated.event,initialExpense)
+      quota=await prepareCreativeQuota(db,start,campaignId,requestId,updated.event,initialExpense,initialQuota)
       loseFinish=true
       await assert.rejects(write().produce(engine,quota.planner),{next:'lookup'})
       assert.deepEqual([loseFinish,discarded],[false,1])

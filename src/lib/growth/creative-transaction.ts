@@ -18,7 +18,7 @@ type RecordKey=CampaignKey & Readonly<
   | {kind:'assignment';dealId:string;requestId:string;salesRequestId:string;revision:number}
   | {kind:'rights';permitId:string;permitRevision:number;validUntil:string}
   | {kind:'quota';requestId:string;reservationId:string;revision:number;termsRevision:number;
-    expenseId:string|null;expenseRevision:number|null;validUntil:number}
+    expenseId:string|null;expenseRevision:number|null;validUntil:number;initialFor?:string}
   | {kind:'recovery';dealId:string;requestId:string;rootId:string;jobId:string;revision:number;attempt:number;
     operatorId:string;writerId:string;appointmentId:string;appointmentRevision:number;
     action:'lookup'|'recover';validUntil:string|null;stopped:boolean}
@@ -35,16 +35,19 @@ export type RetainCreativeSources=(tx:Transaction,records:readonly RecordKey[])=
 }>|null>
 
 type ClaimGuard=Readonly<{invalidated:AbortSignal;beforeCommit():void;confirmed():boolean}>
-type Pins={records:Map<RecordKey['kind'],RecordKey>;signals:Set<AbortSignal>;claim?:ClaimGuard}
+type Pins={records:Map<RecordKey['kind']|'initialQuota',RecordKey>;signals:Set<AbortSignal>;claim?:ClaimGuard}
 const pending=new WeakMap<object,Pins>()
 export function trackCreativeSource(tx:object,key:RecordKey,...signals:AbortSignal[]){
   const pins=pending.get(tx)
   // Nontransactional preview reads and low-level stores do not own COMMIT.
   if(!pins)return
   requireActive(...signals)
-  const prior=pins.records.get(key.kind)
+  // The initial receipt is a second pin for a correction, never a
+  // replacement for the current job's reservation.
+  const slot=key.kind==='quota'&&key.initialFor!==undefined?'initialQuota':key.kind
+  const prior=pins.records.get(slot)
   if(prior&&stableRecord(prior)!==stableRecord(key))throw Error('制作の原受付が変わりました')
-  pins.records.set(key.kind,structuredClone(key))
+  pins.records.set(slot,structuredClone(key))
   signals.forEach(signal=>pins.signals.add(signal))
 }
 
@@ -71,9 +74,14 @@ async function retainSources(tx:Transaction,pins:Pins,retain:RetainCreativeSourc
     throw Error('制作の取得には許諾と未使用の予約が必要です')
   const records=[...pins.records.values()]
   const root=pins.records.get('recovery')??pins.records.get('assignment')
+  const first=pins.records.get('initialQuota')
+  if(first&&(pins.claim||first.kind!=='quota'||quota?.kind!=='quota'||first.initialFor!==quota.requestId||
+    first.requestId===quota.requestId||first.reservationId===quota.reservationId||
+    !first.expenseId||!quota.expenseId||first.expenseId===quota.expenseId))
+    throw Error('初稿と改稿の費用記録を照合してください')
   if(!root||root.kind==='recovery'&&records.length!==1||records.some(r=>
     r.campaignId!==root.campaignId||r.campaignRevision!==root.campaignRevision||
-    r.kind==='quota'&&(root.kind!=='assignment'||r.requestId!==root.requestId)))
+    r.kind==='quota'&&(root.kind!=='assignment'||(r.initialFor??r.requestId)!==root.requestId)))
     throw Error('制作の原受付と担当を確認してください')
   const expected=stableRecord(records)
   const held=await retain(tx,structuredClone(records))
