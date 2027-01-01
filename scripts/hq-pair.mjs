@@ -1,4 +1,4 @@
-// Run one two-product branch of #9's synthetic example. Never edit the
+// Run the paired cup order, or the multi-product film example. Never edit the
 // original tests or include these additions in a normal customer build.
 import {execFileSync,spawnSync} from 'node:child_process'
 import {existsSync,readFileSync,realpathSync,unlinkSync,writeFileSync} from 'node:fs'
@@ -9,19 +9,22 @@ import {transformSync} from 'esbuild'
 const root=realpathSync(process.cwd())
 const base='tests/local/phase1-paper-cup.spec.ts',flow='tests/local/phase1-fulfillment-flow.ts'
 const file='tests/local/hq-pair.spec.ts'
+const multi='tests/local/phase1-multi.spec.ts'
+const film=process.argv.length===3 && process.argv[2]==='--film'
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim()
-if(process.argv.length!==2 || process.env.BAO_TEST_STACK!=='isolated' ||
+if((process.argv.length!==2 && !film) || process.env.BAO_TEST_STACK!=='isolated' ||
   dirname(root)!==realpathSync(tmpdir()) || !basename(root).startsWith('bao-hq-review-') ||
   realpathSync('tests/local')!==join(root,'tests/local') || git('rev-parse','--show-toplevel')!==root ||
   git('log','-1','--format=%s')!=='Ephemeral offline BAO review only' || git('diff','--name-only','HEAD') ||
   git('diff','--name-only','HEAD^','HEAD','--','tests/local','tests/e2e','scripts/measure-phase1-browser.mjs',
     'src/components/portal/client-portal.tsx','src/components/process/invoice-panel.tsx') ||
+  (film && git('hash-object',multi)!=='6c0b2a8448c10d36c463fc9409474eea381556cb') ||
   git('hash-object',base)!=='ddffc34debbd5aac314987a2c67bbdb4d92dfd2b' ||
   git('hash-object',flow)!=='5268fb4d5a8a478cba828f70a8860e075037c0b4' ||
   git('hash-object','src/components/portal/client-portal.tsx')!=='a59593781ace199103e81bb82f8c62c70d2517be' ||
   [file,'.next','.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
   throw Error('Expected an isolated, unpatched review workspace')
-for(const path of ['src/lib/commerce/delivered-source.ts','src/lib/product/packing-check.ts',
+for(const path of [...(film?[multi,'src/lib/product/film-order.ts']:[]),'src/lib/commerce/delivered-source.ts','src/lib/product/packing-check.ts',
   'src/lib/product/customer-proof.ts','src/lib/finance/customer-receipts.ts','tests/hq-pair-agreement.mjs','tests/hq-pair-shipment.mjs']){
   if(!existsSync(path)||realpathSync(path)!==join(root,path)||!git('ls-files','--',path))
     throw Error('Assemble the customer and production readers first')
@@ -227,7 +230,29 @@ ${lines(604,608)}
   console.log('PASS HQ pair shipment / one inspection held. Both delivered, 5066 + 507 = 5573 JPY. No single-line reorder.')
 })
 `
-const generated=[[file,example]]
+// Use the actual #9 selection after approval. The pending branch must
+// stop before issuance, so it never calls the purchase-based reader.
+function filmExample(){
+  const source=readFileSync(multi,'utf8')
+  const anchor='  const otherOrder=issued.find(o=>o.factory_id===factories[0])!'
+  if(source.split(anchor).length!==2)throw Error('Missing unique selected purchase')
+  return source.replace(anchor,anchor+`
+  const {readFilmOrderCheck}=await import('../../src/lib/product/film-order')
+  const filmKey={id:deal,order:filmOrder.id}
+  const noPermission={manufacture:false,purchase:false}
+  const hidden={state:'held',...noPermission}
+  expect(await readFilmOrderCheck(customer,filmKey)).toEqual(hidden)
+  expect(await readFilmOrderCheck(factoryB,filmKey)).toEqual(hidden)
+  expect(await readFilmOrderCheck(sales,{id:deal,order:otherOrder.id})).toEqual(hidden)
+  expect(await readFilmOrderCheck(sales,filmKey)).toMatchObject({
+    state:'questions',...noPermission,quantity:300,unit:'kg',
+    machine:{widthMm:350,coreMm:76,thicknessMicrons:60},print:{side:'外巻き',pitchMm:200},
+    roll:{spliceLimit:0,tape:'なし'}
+  })
+  console.log('PASS HQ film / selected 300 kg, width 350 mm, pitch 200 mm. Other product, buyer and factory held.')
+`)
+}
+const generated=[[file,film?filmExample():example]]
 for(const [path,content] of generated)transformSync(content,{sourcefile:path,loader:'ts',logLevel:'silent'})
 const created=[]
 try{
