@@ -292,7 +292,7 @@ test('原価の発行元不明・訂正の欠落や取違え・再読時の差�
   }
 })
 
-test('G07/K08 営業と異なる管理者に発行した対象期間・成約だけを照会し同額差替えを区別',async()=>{
+test('G07/K08 営業と異なる管理者に発行した対象期間・成約だけを照会し同額差替えを区別',async t=>{
   const x=example(),permission=new AbortController()
   x.deal.sales_user_id='sales'
   assert.equal(await x.checked.orderCosts(actor,target),null)
@@ -370,9 +370,27 @@ test('G07/K08 営業と異なる管理者に発行した対象期間・成約だ
   })
   assert.equal(await publishedOrderCosts(x.db,{...resources,access:changed})(actor,scope),null)
   assert.equal(seen,2)
+  // Matching flags cannot replace the retained period and decision.
+  const absentProof=async()=>({release:approved,purpose:inspection.purpose,
+    atDecision:'matched',asOf:'matched',invalidated:permission.signal})
+  assert.equal(await publishedOrderCosts(x.db,{...resources,
+    access:absentProof as unknown as CostPublications['access']})(actor,scope),null)
   x.deal.sales_user_id='moved'
   assert.equal(await read(actor,scope),null)
   x.deal.sales_user_id='sales'
+  // Both grants were valid when read. The final agreement completes at
+  // the exclusive expiry before the owner's revocation event is delivered.
+  let at=live.untilMs-1,agreements=0
+  const from=x.db.from.bind(x.db)
+  t.mock.method(Date,'now',()=>at)
+  t.mock.method(x.db,'from',(table:string)=>{
+    if(table==='order_agreements'&&++agreements===2)at=live.untilMs
+    return from(table)
+  })
+  assert.equal(await read(actor,scope),null)
+  assert.equal(agreements,2)
+  assert.equal(permission.signal.aborted,false)
+  t.mock.restoreAll()
   permission.abort()
   assert.ok(invalidated.aborted)
   assert.equal(await read(actor,scope),null)

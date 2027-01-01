@@ -257,7 +257,8 @@ type ReadPublication<T>=(actor:StaffScope,scope:PublicationTarget)=>Promise<Reta
 // inspection right. The accounting owner retains the approved mapping and
 // per-order issue IDs. All sources must revoke on any change, including expiry.
 export interface CostPublications extends Pick<CaseCostRecords,'publisher'|'costs'> {
-  access:ReadPublication<{purpose:'case-contribution';atDecision:'matched';asOf:'matched'}>
+  access:ReadPublication<{purpose:'case-contribution';atDecision:'matched';asOf:'matched'
+    proof:Readonly<Pick<JournalApproval,'approvalId'>&{approvedMs:number;fromMs:number;untilMs:number}>}>
   publication:ReadPublication<{state:'issued';orders:readonly ReleasedLine[]}>
 }
 type PublishedResult=OrderCostResult & Pick<Release,'companyId'|'evidenceId'|'revision'|'ownerId'|'saleRevision'>
@@ -342,27 +343,35 @@ export function publishedOrderCosts(db:SupabaseClient,records:CostPublications|n
         const profile=await db.from('profiles').select('id,role').eq('id',director.actorId).single()
         check(!profile.error&&profile.data?.id===director.actorId&&profile.data.role==='admin'&&current(),reason)
         const grant=capture(await access.call(records,director,structuredClone(requested)))
-        const {release,purpose,atDecision,asOf}=grant.data
+        const {release,purpose,atDecision,asOf,proof}=grant.data
+        // The retained right may expire while reading the active deal and
+        // agreement, even on the final pass before the issuer signals expiry.
+        function active(){
+          if(!current()||grant.invalidated.aborted)return false
+          const now=Date.now()
+          return !!proof&&id(proof.approvalId)&&amount(proof.fromMs)&&amount(proof.approvedMs,proof.fromMs)&&
+            proof.approvedMs<=now&&amount(proof.untilMs)&&now<proof.untilMs
+        }
         const {ownerId,publisherId}=release
         check(purpose==='case-contribution'&&atDecision==='matched'&&asOf==='matched'&&
-          publisherId===readers.issuer&&matchesRelease(release,director,requested),reason)
+          publisherId===readers.issuer&&matchesRelease(release,director,requested)&&active(),reason)
         const deal=await db.from('deals').select('id,client_id,sales_user_id,archived_at').eq('id',dealId).single()
         check(!deal.error&&deal.data?.id===dealId&&deal.data.client_id===clientId&&
-          deal.data.sales_user_id===ownerId&&deal.data.archived_at===null,reason)
+          deal.data.sales_user_id===ownerId&&deal.data.archived_at===null&&active(),reason)
         const bill=await db.from('order_agreements')
           .select('id,deal_id,seq,status,issuer:snapshot->issuer->>id,revision:snapshot->>revision,lines:snapshot->lines')
           .eq('deal_id',dealId).eq('status','agreed').single()
         const a=bill.data
         check(!bill.error&&a?.id===agreementId&&a.deal_id===dealId&&a.seq===seq&&a.status==='agreed'&&
           a.issuer===companyId&&a.revision===invoiceRevision&&Array.isArray(a.lines)&&a.lines.length&&
-          current()&&!grant.invalidated.aborted,reason)
-        return {grant,lines:structuredClone(a.lines) as Line[]}
+          active(),reason)
+        return {grant,active,lines:structuredClone(a.lines) as Line[]}
       }
       const first=await authorize()
       const {release}=first.grant.data
       const readPublication=async()=>capture(await publication.call(records,director,structuredClone(requested)))
       const issue=await readPublication()
-      check(current()&&!first.grant.invalidated.aborted&&same(issue.data.release,release)&&
+      check(first.active()&&same(issue.data.release,release)&&
         issue.data.state==='issued'&&issue.data.orders.length===first.lines.length,reason)
       const args:Request=[director,dealId,Object.freeze({...period})]
       const [extract,history]=await Promise.all([readers.costs(...args),readers.originals(...args)])
@@ -385,6 +394,7 @@ export function publishedOrderCosts(db:SupabaseClient,records:CostPublications|n
         lines.push(adopted.costJpy===null?{orderId,quoteId,priceRevision,state:'missing',costJpy:null}:
           {orderId,quoteId,priceRevision,state:'confirmed',costJpy:adopted.costJpy})
       }
+      check(first.active(),reason)
       const [second,newCosts,newHistory]=await Promise.all([
         readPublication(),readers.costs(...args),readers.originals(...args),
       ])
@@ -392,10 +402,11 @@ export function publishedOrderCosts(db:SupabaseClient,records:CostPublications|n
       const last=await authorize()
       const invalidated=AbortSignal.any([first.grant.invalidated,issue.invalidated,ledger.invalidated,source.invalidated,
         second.invalidated,nextLedger.invalidated,nextSource.invalidated,last.grant.invalidated])
-      check(!invalidated.aborted&&current()&&!byQuote.size&&!versions.size&&same(first.lines,last.lines)&&
+      check(!invalidated.aborted&&!byQuote.size&&!versions.size&&same(first.lines,last.lines)&&
         same(first.grant.data,last.grant.data)&&same(issue.data,second.data)&&same(director,actor)&&same(requested,target)&&
         same(nextLedger.data,ledger.data)&&same(nextSource.data,source.data)&&
-        same(ledger.data,capture(extract).data)&&same(source.data,capture(history).data),reason)
+        same(ledger.data,capture(extract).data)&&same(source.data,capture(history).data)&&
+        first.active()&&last.active(),reason)
       return {directorId,ref,period,invoiceRevision,statementRevision,currency:'JPY',tax:'excluded',
         companyId,evidenceId,revision,ownerId,saleRevision,lines,invalidated}
     }catch{return null}
