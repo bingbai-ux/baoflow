@@ -46,6 +46,8 @@ export type CustomerReorderTransaction=Omit<CustomerTransaction,'source'|'readIs
   // Only the private #9 issuer sees the individual inspection identities.
   // Preserve the earlier standalone exercise format when none was supplied.
   readonly inspectionEdition?:string
+  // New approvals must invalidate a previous review even at the same price.
+  readonly approvalEdition?:string
   lockDelivery():Promise<(Pick<Delivery,'owner'|'stamp'|'orderId'> & {sourceId:string;inspectionEdition?:string})|null>
   // Count by original case, including cancellations. Changing the draft's
   // target must never make a second issuance look like the first one.
@@ -66,7 +68,7 @@ function requireMatch(ok:unknown):asserts ok {
 
 // #9 can fall back to the variant count when creating a PO. Require the
 // supplier's own answer as well as an unambiguous count in the cup spec.
-function checkedCarton({variant,quote,purchase}:Originals){
+export function checkedCarton({variant,quote,purchase}:Originals){
   const spec=variant.specification,reply=quote.factory_response?.line,po=purchase.snapshot
   requireMatch(spec?.schema_version===1 && spec.template==='cup' && same(spec.extra,[]) &&
     same(po.specification,spec) && reply && reply.product_id===variant.product_id &&
@@ -116,7 +118,10 @@ function match(tx:Transaction,visible:Delivery,sourceId:string,official:boolean)
     invoice.tax_jpy===line.tax && invoice.payment_conditions.mode===terms.mode &&
     invoice.payment_conditions.balance_due===terms.balance)
   const {offeredUntil,agreementUntil}=signed
-  const deliveryEdition=stableStamp([visible.edition,offeredUntil,agreementUntil,...(inspection?[inspection]:[])])
+  const approval=record?.approvalEdition
+  requireMatch(approval===undefined || !!inspection && /^[a-f0-9]{64}$/.test(approval))
+  const deliveryEdition=stableStamp([visible.edition,offeredUntil,agreementUntil,
+    ...(inspection?[inspection]:[]),...(approval?[approval]:[])])
   const txHistory:HistoryTransaction={
     ...tx,isolatedDraftRecovery:undefined,issueWithDraft:tx.issueWithDraft,deliveryEdition,workspace:async()=>visible.workspace,
     recordDelivery:record && cancel?{owner,sourceId,cancelIssued:async expected=>{

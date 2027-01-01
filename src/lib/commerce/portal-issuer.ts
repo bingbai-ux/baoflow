@@ -13,6 +13,7 @@ type Evidence=Readonly<{
   records:CustomerReorderTransaction['records'];shop:Shop;signed:AgreedLine;basis:HistoryBasis
   assignment:Readonly<{actorId:string;clientId:string;sourceId:string;dealId:string}>
   stamp:string;inspectionEdition:string;invalidated:AbortSignal
+  approval?:Readonly<{edition:string;untilMs:number}>
 }>
 
 // Private server dependencies. Set the verified Auth principal on the same
@@ -76,9 +77,15 @@ export function createPortalIssuer(source:PortalIssuerSource):CustomerReorderAda
         shop.offer.product.specification.template==='cup' && shop.offer.price && !('factoryReviewId' in shop.offer.price) &&
         shop.design?.rights==='cleared' && !shop.plans.length && !shop.storage && shop.financing===null)
       const initial=stableStamp([records,shop,signed,basis])
+      const approval=facts.approval && {...facts.approval}
       const active=()=>{
         check(facts.invalidated===invalidated && !invalidated.aborted && facts.stamp===stamp &&
           facts.inspectionEdition===edition && same(facts.assignment,assignment))
+        if(approval){
+          const now=source.now()
+          check(same(approval,facts.approval) && /^[a-f0-9]{64}$/.test(approval.edition) &&
+            Number.isSafeInteger(now) && now>=shop.nowMs && Number.isSafeInteger(approval.untilMs) && now<approval.untilMs)
+        }
       }
       active()
       const current=():DraftContext=>{
@@ -96,6 +103,7 @@ export function createPortalIssuer(source:PortalIssuerSource):CustomerReorderAda
       }
       const result=await run({
         source:'record',issueWithDraft:true,records,inspectionEdition:edition,
+        approvalEdition:approval?.edition,
         factoryNow:()=>source.now(),
         async lockDelivery(){
           const locked=await read()

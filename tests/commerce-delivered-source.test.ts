@@ -11,6 +11,7 @@ import { reviewFingerprint, type CheckedDraft } from '../src/lib/commerce/draft'
 import type { HistoryTransaction, IssuedReceipt } from '../src/lib/commerce/history'
 import { bindPortalReorder, createPortalReorderAction } from '../src/lib/commerce/portal-reorder'
 import { createPortalIssuer, type PortalIssuerSource } from '../src/lib/commerce/portal-issuer'
+import { createPricedPortalIssuer, type PortalPricingRecords } from '../src/lib/commerce/portal-pricing'
 import type { ReorderPort } from '../src/lib/commerce/reorder'
 import { sampleChoices, sampleShop } from './fixtures/commerce'
 import { caseId, caseTransaction, prepareCase } from './fixtures/commerce-db'
@@ -807,6 +808,141 @@ test('C04 SQL受付 | 保存・取消の待機中に検収版や利用権を失�
       assert.deepEqual([control.saves,control.commits,control.current],[1,0,null])
     }
   }
+})
+
+async function pricedIssuer(){
+  const d=await portalIssuer()
+  const {control,source,session,records,shop,signed,grant}=d
+  const diagram={id:id(200),version:'D1',sha256:'b'.repeat(64)}
+  const proofId=shop.design!.id,proofDigest='c'.repeat(64)
+  const subject={assignment:control.assignment,orderId:order,agreementId:records.agreement.id,
+    agreementRevision:records.agreement.snapshot.revision,variantId:records.variant.id,
+    specRevision:records.variant.spec_revision,quoteId:records.quote.id}
+  const approval={subject,revision:'1',status:'approved',validFrom:'2027-01-01T00:00:00Z',
+    validUntil:'2027-02-01T00:00:00Z'} as const
+  const terms={addressId:shop.addressId,deliveryPriceRevision:shop.deliveryPriceRevision,direct:0,deliveryTaxPercent:10}
+  const facts:PortalPricingRecords={
+    stamp:control.stamp,assignment:control.assignment,inspectionEdition:control.edition,invalidated:grant.signal,
+    records:{...records,purchase:{...records.purchase,snapshot:{...records.purchase.snapshot,
+      diagram,material:signed.product.material}}},
+    proof:{dealId:deal,orderId:order,variantId:subject.variantId,revision:subject.specRevision,
+      label:'private',role:'client',started:true,diagram,history:[{id:proofId,version:'V2',digest:proofDigest,
+        at:'2027-01-02T01:00:00Z',decisions:(['factory','client'] as const).map(party=>({
+          party,verdict:'approve',at:'2027-01-02T02:00:00Z',basis:'private'}))}]},
+    adoption:structuredClone({...approval,...terms,ref:signed.ref,product:signed.product,factory:signed.factory,
+      price:signed.price,diagram,proofId,proofDigest}),
+    pricing:structuredClone({...approval,...terms,price:shop.offer.price!}),
+    reuse:structuredClone({...approval,purpose:'reorder',design:shop.design!,proofVersion:'V2',diagram,proofDigest}),
+  }
+  let reads=0
+  const issuer=createPricedPortalIssuer({...source,async originals(sql,owner,key){
+    // Reuse the existing transactional fixture's identity checks. Do not
+    // supply its hand-assembled shop, basis or signed line to this reader.
+    await source.evidence(sql,owner,key)
+    reads++
+    return facts
+  }})
+  const send=(command:Parameters<typeof d.action>[2])=>createPortalReorderAction(session,issuer)(deal,actor,command,company)
+  return {...d,issuer,facts,send,get reads(){return reads}}
+}
+
+test('C04 原本価格 | 確定100個から登録済み5000個だけ再確認し、新しい本人接続で控えを照合。元注文・カートは不変',async t=>{
+  const {send,control,facts}=await pricedIssuer()
+  const before=structuredClone(facts.records)
+  const cart=memoryCart(t),other=selectLine(sampleChoices[1],100,null)
+  assert.equal(other.state,'line')
+  await saveBasket(sampleShop,{...emptyBasket,revision:1,lines:[other]})
+  const original=await readBasket(sampleShop,sampleChoices)
+  const first=await send({action:'inspect'})
+  assert.equal(first.state,'ready')
+  assert.deepEqual([first.quantity,first.item.cartons,first.totalJpy,first.item.design,first.cart.quantities],
+    [100,5,2787,'D1',[100,5000]])
+  assert.doesNotMatch(JSON.stringify(first),/private|staff|factory|proofId|proofDigest|agreementId|addressId|10000000-/)
+  assert.deepEqual(await send({action:'prepare',quantity:900,version:first.version}),{state:'held'})
+  const next=await send({action:'prepare',quantity:5000,version:first.version})
+  assert.equal(next.state,'ready')
+  assert.deepEqual([next.quantity,next.totalJpy,next.cart.summary.goodsTax],[5000,132000,12000])
+  const accept={action:'accept',quantity:5000,version:next.version} as const
+  const saved=await send(accept)
+  assert.equal(saved.state,'review')
+  assert.deepEqual(await send({action:'receipt'}),saved)
+  assert.deepEqual(await send(accept),{state:'held'})
+  assert.deepEqual([control.saves,control.commits,control.current?.draft.lines[0].quantity],[1,1,5000])
+  assert.deepEqual(facts.records,before)
+  assert.deepEqual(await readBasket(sampleShop,sampleChoices),original)
+  assert.equal(cart.writes,1)
+})
+
+test('C04 原本価格 | 権利・採用・工場回答・図面・金額の欠測や不一致を保留',async t=>{
+  const edits:Record<string,(x:PortalPricingRecords)=>void>={
+    '別法人':x=>Object.assign(x.pricing!.subject.assignment,{clientId:id(705)}),
+    '別の担当本人':x=>Object.assign(x.reuse!.subject.assignment,{actorId:id(706)}),
+    '別発注':x=>Object.assign(x.adoption!.subject,{orderId:id(707)}),
+    '採用なし':x=>Object.assign(x,{adoption:null}),
+    '価格なし':x=>Object.assign(x,{pricing:null}),
+    '許可なし':x=>Object.assign(x,{reuse:null}),
+    '利用停止':x=>Object.assign(x.reuse!,{status:'withdrawn'}),
+    '利用期限':x=>Object.assign(x.reuse!,{validUntil:'2027-01-05T00:00:00Z'}),
+    '顧客向け校正なし':x=>Object.assign(x.proof!,{role:'staff'}),
+    '両者未承認':x=>x.proof!.history[0].decisions.pop(),
+    '同じ校正番号で改稿':x=>Object.assign(x.proof!.history[0],{digest:'e'.repeat(64)}),
+    '図面の差替え':x=>Object.assign(x.reuse!.diagram,{sha256:'d'.repeat(64)}),
+    '同版で工場と注文を同時変更':x=>{
+      x.records.quote.factory_response.line.carton_h_cm=40
+      x.records.purchase.snapshot.carton_height_cm=40
+    },
+    '同じ価格版で別単価':x=>Object.assign(x.pricing!.price.tiers[1],{unitJpy:25,netJpy:125000,grossJpy:137500}),
+    '両方の税込を1円変更':x=>{
+      for(const p of [x.adoption!,x.pricing!])Object.assign(p.price.tiers[1],{grossJpy:132001})
+    },
+    '元の金額の差替え':x=>{
+      for(const p of [x.adoption!,x.pricing!])Object.assign(p.price.tiers[0],{unitJpy:25,netJpy:2500,grossJpy:2750})
+    },
+    '数量重複':x=>{
+      for(const p of [x.adoption!,x.pricing!])Object.assign(p.price,{tiers:[...p.price.tiers,p.price.tiers[0]]})
+    },
+    '送料未確認':x=>Object.assign(x.pricing!,{direct:null}),
+  }
+  for(const [label,edit] of Object.entries(edits))await t.test(label,async()=>{
+    const {send,facts,control}=await pricedIssuer()
+    edit(facts)
+    assert.deepEqual(await send({action:'inspect'}),{state:'held'})
+    assert.equal(control.saves,0)
+  })
+})
+
+test('C04 原本価格 | 価格切れは未送信見積案、複数明細は閲覧のみ。どちらも受付なし',async()=>{
+  const d=await pricedIssuer()
+  d.state.now=Date.parse(d.facts.pricing!.price.expiresAt)
+  const previous=await d.send({action:'inspect'})
+  assert.equal(previous.state,'quote')
+  assert.deepEqual(Object.keys(previous).sort(),['item','quantity','state','version'])
+  assert.deepEqual(await d.send({action:'quote',quantity:900,version:previous.version}),{...previous,quantity:900})
+  Object.assign(d.x,multiCase())
+  const reads=d.reads
+  const history=await bindPortalReorder(await d.session(),deal,actor,d.issuer).history()
+  assert.ok(history.state==='read' && 'scope' in history)
+  assert.deepEqual(await d.send({action:'inspect'}),{state:'held'})
+  assert.deepEqual([d.reads,d.control.saves],[reads,0])
+})
+
+test('C04 原本価格 | 同額の再承認で旧確認は無効、保存中の期限到達は取消',async()=>{
+  const {send,facts,state,control}=await pricedIssuer()
+  const start=await send({action:'inspect'})
+  assert.equal(start.state,'ready')
+  const before=await send({action:'prepare',quantity:100,version:start.version})
+  assert.equal(before.state,'ready')
+  Object.assign(facts.reuse!,{revision:'2',validUntil:'2027-01-06T00:00:00Z'})
+  assert.deepEqual(await send({action:'accept',quantity:100,version:before.version}),{state:'held'})
+  const next=await send({action:'inspect'})
+  assert.equal(next.state,'ready')
+  assert.notEqual(next.version,start.version)
+  assert.equal(next.totalJpy,start.totalJpy)
+  const ready=await send({action:'prepare',quantity:100,version:next.version})
+  assert.equal(ready.state,'ready')
+  control.afterSave=()=>{state.now=Date.parse(facts.reuse!.validUntil)}
+  assert.notEqual((await send({action:'accept',quantity:100,version:ready.version})).state,'review')
+  assert.deepEqual([control.saves,control.commits,control.current],[1,0,null])
 })
 
 async function prepare(port:ReorderPort){
