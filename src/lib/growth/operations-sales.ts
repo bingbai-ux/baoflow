@@ -8,7 +8,7 @@ import { readAccountOperation } from './intake'
 import { draftReceipt, requireActive } from './job-store'
 import { registeredOrigin, registeredPartner } from './partner'
 import { operationsHold, type operationsNext } from './operations'
-import { createOperationsInbox } from './operations-inbox'
+import { connectOperationsHandoff, createOperationsInbox, type OperationsHandoffOwner } from './operations-inbox'
 import { connectAssignedSales, type createAssignedSalesCase } from './sales-owner'
 import { createSalesWorkflow, type SalesRuntime } from './workflow'
 
@@ -17,6 +17,33 @@ type CaseSource=SalesOperationSource|SalesRuntime|null
 type Session=NonNullable<Awaited<ReturnType<typeof staffForLeads>>>
 type Deal={id:string;client_id:string|null;sales_user_id:string}
 type Next=ReturnType<typeof operationsNext>
+type CaseNext=Next|(Omit<ReturnType<typeof operationsHold>,'reason'>&{reason:'result-unknown'})
+
+// Bound by the authenticated server for this case only. current() must
+// resolve a distinct personnel appointment, not infer one from #9 login.
+// Revoke its signal on stop, transfer or loss of authority even if restored.
+export type CaseOperations=Pick<OperationsHandoffOwner,'current'|'replacement'>&Readonly<{
+  actorId:string;dealId:string;stopped:boolean
+}>
+async function assignedCase(source:CaseOperations|null,identify:typeof staffForLeads,dealId:string):Promise<CaseNext>{
+  if(!source||typeof window!=='undefined')return operationsHold('unavailable')
+  try{
+    const {actorId,current,replacement}=source
+    const enabled=()=>source.stopped===false&&source.actorId===actorId&&source.dealId===dealId&&
+      source.current===current&&source.replacement===replacement
+    if(source.dealId!==dealId||!actorId)return operationsHold('access')
+    if(!enabled())return operationsHold('stopped')
+    const login=async()=>{
+      const session=await identify()
+      return enabled()&&session?.actor===actorId?session:null
+    }
+    // Pass no transaction/receive capability, even if a wider host object
+    // was supplied. A failed dedicated lookup never reopens the sales path.
+    const desk=connectOperationsHandoff({current:current.bind(source),replacement:replacement?.bind(source)},login)
+    const result=await desk.caseHandoff(dealId)
+    return enabled()?result:operationsHold('stopped')
+  }catch{return operationsHold('unavailable')}
+}
 
 function review(leadId:string,action:string,reason:string,dueOn:string|null):Next{
   return {status:'review',canContact:false,canSend:false,canOrder:false,reminder:null,
@@ -34,8 +61,14 @@ type Section={kind:'missing'|'check'}|{kind:'sales';source:Source;channel:Channe
 // no higher priority work. Keep the route check inside the two reads so a
 // stop or transfer while looking up the labels also suppresses the action.
 export function createCaseNext(resolve:CaseSource,identify:typeof staffForLeads=staffForLeads,
-  options?:{includeOrigin:true}){
-  return async(dealId:string):Promise<Next & {section?:Section}>=>{
+  options?:{includeOrigin?:true;operations?:CaseOperations|null}){
+  const dedicated=options?.operations
+  return async(dealId:string):Promise<CaseNext & {section?:Section}>=>{
+    if(dedicated!==undefined){
+      if(options?.operations!==dedicated)return operationsHold('changed')
+      const result=await assignedCase(dedicated,identify,dealId)
+      return options?.operations===dedicated?result:operationsHold('changed')
+    }
     let section:Section|undefined
     const sales:ReturnType<typeof bindSalesOperation>=async(session,deal,login)=>{
       if(!options?.includeOrigin)return salesTask(resolve,session,deal,login,true)

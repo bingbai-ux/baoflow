@@ -145,7 +145,7 @@ export function connectOperationsHandoff(owner:OperationsHandoffOwner,identify:t
     },
   }
   const inbox=createOperationsInbox({handoff},identify)
-  return {handoff:inbox.handoff,lookupReplacement:inbox.lookupReplacement,confirmHandoff:inbox.confirmHandoff}
+  return {caseHandoff:inbox.caseHandoff,handoff:inbox.handoff,lookupReplacement:inbox.lookupReplacement,confirmHandoff:inbox.confirmHandoff}
 }
 
 export function createOperationsInbox(services:Services={},identify:typeof staffForLeads=staffForLeads){

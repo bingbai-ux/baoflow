@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type {HandoffDetails,Task} from '../src/lib/handoffs/types'
 import type {staffForLeads} from '../src/lib/leads/repository'
+import {createCaseNext,type CaseOperations} from '../src/lib/growth/operations-sales'
 import {connectOperationsHandoff,type OperationsHandoffOwner} from '../src/lib/growth/operations-inbox'
 
 const id=(n:number)=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0')
@@ -65,7 +66,7 @@ function fixture(){
   const desk=(provider=owner)=>connectOperationsHandoff(provider,identify)
   const read=()=>desk().handoff(dealId)
   const save=(version:string,provider=owner)=>desk(provider).confirmHandoff(dealId,{kind:'take',version})
-  return {state,assignment,owner,desk,read,save,set:(patch:Partial<Original>)=>{original={...original,...patch}}}
+  return {state,assignment,owner,desk,read,save,identify,set:(patch:Partial<Original>)=>{original={...original,...patch}}}
 }
 
 test('交替後の一次応答は引取と別。新担当だけが同じ作業を引き取り、新しい照会で確認できる',async()=>{
@@ -187,4 +188,87 @@ test('不在の元依頼から営業と新担当が同じ移管結果を確認�
   revoked.abort()
   assert.equal((await read()).status,'hold')
   assert.equal(state.writes,1)
+})
+
+function caseRead(f:ReturnType<typeof fixture>,operations:CaseOperations|null){
+  return createCaseNext(async()=>assert.fail('専用の担当照会から営業予定を参照しない'),f.identify,
+    {includeOrigin:true,operations})(dealId)
+}
+
+test('通常案件の主操作 | 営業の通常確認と後任本人の照会を分け、移管と引取を区別する',async()=>{
+  const f=fixture()
+  const {state,assignment,owner,identify}=f
+  state.actor=salesId
+  const ordinary=await createCaseNext(null,identify,{includeOrigin:true})(dealId)
+  assert.equal(ordinary.next?.reason,'別の担当者に割当済み')
+  const grant={...owner,actorId:ownerId,dealId,stopped:false}
+  assert.equal((await caseRead(f,grant)).next,null)
+  state.actor=ownerId
+  assert.equal((await caseRead(f,grant)).next,null) // no independent predecessor
+  state.details.recent[0].ownerId=id(8)
+  const absent={...assignment,state:'absent',ownerId:id(8),taskId:threadId,requestId:taskId,
+    operatorId:salesId,revision:'absence-1',transfer:{kind:'transfer',taskId:threadId,evidence:'非公開',
+      party:'us',ownerId,action:state.task.action,dueAt,importance:state.task.importance}} as const
+  const link={absent,recipient:assignment}
+  const provider:CaseOperations={...grant,replacement:async()=>({link,revoked:state.change.signal})}
+  const waiting=await caseRead(f,provider)
+  assert.deepEqual(waiting,{status:'review',canSend:false,canContact:false,canOrder:false,reminder:null,next:{
+    party:'us',path:'/deals/'+dealId+'#handoff-'+dealId,dueAt,
+    reason:'一次応答済み・引取未確認',action:'担当作業と引取記録を確認'}})
+  f.set({receipt:{...assignment,state:'taken',takenBy:ownerId,takenAt:new Date().toISOString()}})
+  const received=await caseRead(f,provider)
+  assert.equal(received.next?.reason,'移管先が引取済み')
+  assert.doesNotMatch(JSON.stringify(received),/非公開|検収資料|作業担当|担当営業|交替先|S1|version/)
+  state.actor=salesId
+  const sales={...provider,actorId:salesId}
+  assert.deepEqual(await caseRead(f,sales),received)
+  state.details.unresolvedParties=['factory']
+  assert.equal((await caseRead(f,sales)).next?.reason,'送信結果不明')
+  state.actor=ownerId
+  assert.equal((await caseRead(f,provider)).next,null)
+  assert.equal(state.writes,0)
+})
+
+test('通常案件の主操作 | 不在時は現在の期限だけ。担当交替・停止・確認不能で旧案内を消す',async()=>{
+  const f=fixture()
+  const {state,assignment,owner}=f
+  state.actor=salesId
+  const expired=new Date(Date.now()-60000).toISOString()
+  state.task.dueAt=expired
+  state.details.summary.next!.dueAt=expired
+  f.set({assignment:{...assignment,dueAt:expired,state:'absent',operatorId:salesId,transfer:{kind:'transfer',
+    taskId,evidence:'非公開',party:'us',ownerId:id(8),action:'非公開',dueAt,importance:'review'}}})
+  const grant={...owner,actorId:salesId,dealId,stopped:false}
+  const result=await caseRead(f,grant)
+  assert.equal(result.next?.reason,'担当者不在・期限超過')
+  assert.equal(result.next?.dueAt,expired)
+  assert.doesNotMatch(JSON.stringify(result),/2099|非公開|交替先の名前|作業担当/)
+  for(const change of ['transfer','stop','revoked','login','date']){
+    const x=fixture()
+    x.state.actor=salesId
+    const duty={...grant,stopped:false,async current(actor:string,deal:string){
+      if(++calls===2){
+        if(change==='transfer')x.set({assignment:{...x.assignment,ownerId:id(8)}})
+        if(change==='stop')duty.stopped=true
+        if(change==='revoked')x.state.change.abort()
+        if(change==='login')x.state.actor=ownerId
+        if(change==='date')x.state.task.dueAt=expired
+      }
+      return x.owner.current(actor,deal)
+    }}
+    let calls=0
+    x.state.details.recent[0].outcome='return'
+    const held=await caseRead(x,duty)
+    assert.equal(calls,2,change)
+    assert.equal(held.status,'hold')
+    assert.equal(held.next,null)
+    assert.equal(held.section,undefined)
+    assert.equal(x.state.writes,0)
+  }
+  f.set({receipt:'unknown'})
+  const unknown=await caseRead(f,grant)
+  assert.ok(unknown.status==='hold'&&unknown.reason==='result-unknown'&&unknown.next===null)
+  const missing=await caseRead(f,null)
+  assert.ok(missing.status==='hold'&&missing.reason==='unavailable'&&missing.next===null)
+  assert.equal(state.writes,0)
 })

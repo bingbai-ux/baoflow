@@ -1,22 +1,22 @@
 import Link from 'next/link'
 import { staffForLeads } from '../leads/repository'
 import { PARTY } from '../process/work'
-import { createCaseNext, type SalesOperationSource } from './operations-sales'
+import { createCaseNext, type CaseOperations, type SalesOperationSource } from './operations-sales'
 import { canonicalId } from './lead'
 import { sources, channels } from '../leads/lead'
 import type { SalesRuntime } from './workflow'
 
 // Resolve just one existing section. The page supplies its authenticated
 // actor; only a server host can supply the dedicated sales connection.
-export async function CaseIntake({dealId,actor,runtime=null}:{
-  dealId:string;actor:string;runtime?:SalesRuntime|SalesOperationSource|null
+export async function CaseIntake({dealId,actor,runtime=null,operations}:{
+  dealId:string;actor:string;runtime?:SalesRuntime|SalesOperationSource|null;operations?:CaseOperations|null
 }){
   if(!canonicalId(dealId)||!canonicalId(actor))return null
   const login=async()=>{
     const staff=await staffForLeads()
     return staff?.actor===actor?staff:null
   }
-  const result=await createCaseNext(runtime,login,{includeOrigin:true})(dealId)
+  const result=await createCaseNext(runtime,login,{includeOrigin:true,operations})(dealId)
   const {section}=result
   if(!result.next){
     if(result.status!=='hold'||result.reason==='access'||section?.kind==='missing')return null

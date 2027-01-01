@@ -53,7 +53,7 @@ export function CreativeRecheck({lookupAction,submitAction}:Props){
   useLayoutEffect(()=>{
     if(step==='loading')return
     header.current?.focus({preventScroll:true})
-    window.scrollTo(0,0)
+    header.current?.closest('.creative-recheck')?.scrollIntoView({block:'start',behavior:'instant'})
   },[step])
 
   const check=useCallback(async function inspect(next?:'review'|'confirm',save?:Review){

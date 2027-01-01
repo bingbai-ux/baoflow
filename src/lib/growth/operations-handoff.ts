@@ -7,7 +7,7 @@ import type { staffForLeads } from '../leads/repository'
 import type { Followup } from '../operations/followup-review'
 import { stableRecord } from './archive'
 import { canonicalId } from './lead'
-import { operationsPriority } from './operations'
+import { operationsHold, operationsPriority } from './operations'
 
 type Transfer=Extract<HandoffInput,{kind:'transfer'}> & {party:'us';ownerId:string;source?:never}
 type Scope=Readonly<{
@@ -134,9 +134,9 @@ function inspect(actor:string,a:Authority,s:Snapshot,now:number){
 }
 
 export function bindHandoff(source:HandoffSource|undefined,identify:typeof staffForLeads,read:Read){
-  async function run(dealId:string,decision?:Decision|'lookup'){
-    const lookup=decision==='lookup'
-    if(!source||!canonicalId(dealId)||(lookup&&!source.replacement))return hold('unavailable')
+  async function run(dealId:string,decision?:Decision|'lookup'|'case'){
+    const summary=decision==='case'
+    if(!source||!canonicalId(dealId)||(decision==='lookup'&&!source.replacement))return hold('unavailable')
     let writing=false
     try{
       const session=await identify()
@@ -149,29 +149,48 @@ export function bindHandoff(source:HandoffSource|undefined,identify:typeof staff
       if(a.dealId!==dealId||!a.revision?.trim()||a.taskId===a.requestId||
         ![a.clientId,a.salesId,a.taskId,a.threadId,a.ownerId,a.requestId].every(canonicalId)||
         (actor!==a.ownerId&&actor!==a.salesId&&!(a.state==='absent'&&actor===a.operatorId)))return hold('access')
-      if(lookup&&a.state==='absent')return hold('access')
+      if(decision==='lookup'&&a.state==='absent')return hold('access')
+      const verified=summary?await identify():session
+      if(verified?.actor!==actor||grant.revoked.aborted)return hold('access')
+      const before=summary?await read(verified,dealId,a.salesId):null
+      if(summary&&(!before||before.details.summary.criteriaClient!==a.clientId))return hold('access')
+      // A page never selects 'replacement' itself. A transferred task
+      // needs its exact predecessor and a separate, live lookup grant.
+      const transferredTask=before&&a.state!=='absent'&&inspect(actor,a,before,Date.now())?.next.reassigned
+      const lookup=decision==='lookup'||!!transferredTask
+      if(lookup&&!source.replacement)return hold('unavailable')
       const origin=lookup&&await source.replacement?.(actor,dealId)
       if(origin==='result-unknown')return hold('result-unknown')
       if(lookup&&(!origin||!(origin.revoked instanceof AbortSignal)||
         origin.revoked.aborted||origin.link.absent.ownerId===actor))return hold('access')
       const link=origin&&structuredClone(origin.link)
-      const initial=await read(session,dealId,a.salesId)
-      if(!initial)return hold('access')
+      const initial=before??await read(session,dealId,a.salesId)
+      if(!initial||initial.details.summary.criteriaClient!==a.clientId)return hold('access')
+      const confirmed=summary?await source.read(actor,dealId):null
+      if(confirmed==='result-unknown')return hold('result-unknown')
+      if(summary&&(!confirmed||!same(confirmed.record,a)))return hold('changed')
       const latest=await identify()
       if(latest?.actor!==actor)return hold('access')
       const current=await read(latest,dealId,a.salesId)
       if(!current||initial.version!==current.version||(await identify())?.actor!==actor||
           grant.revoked.aborted||!same(grant.record,a))return hold('changed')
-      const view=inspect(actor,a,current,Date.now())
-      if(!view)return hold('changed')
-      if(lookup){
-        if(!origin||!link||!view.next.reassigned||!transferred(link,a,initial.details)||
-          !transferred(link,a,current.details))return hold('changed')
-        const fresh=await source.read(actor,dealId)
+      if(lookup||summary){
+        const fresh=confirmed??await source.read(actor,dealId)
         if(fresh==='result-unknown')return hold('result-unknown')
         if(!fresh||!(fresh.revoked instanceof AbortSignal)||(await identify())?.actor!==actor||
-          fresh.revoked.aborted||grant.revoked.aborted||origin.revoked.aborted||
-          !same(fresh.record,a)||!same(grant.record,a)||!same(origin.link,link))return hold('changed')
+          fresh.revoked.aborted||grant.revoked.aborted||!same(fresh.record,a)||!same(grant.record,a)||
+          (origin&&(origin.revoked.aborted||!same(origin.link,link))))return hold('changed')
+        // A worker's assignment never conveys the salesperson's permission
+        // to see another obligation, a customer link or a follow-up.
+        const priority=summary&&operationsPriority(dealId,current.details,current.rows)
+        if(priority)return actor===a.salesId?{status:'priority' as const,priority}:hold('access')
+      }
+      const view=inspect(actor,a,current,Date.now())
+      if(!view)return hold('changed')
+      if(lookup&&(!origin||!link||!view.next.reassigned||!transferred(link,a,initial.details)||
+          !transferred(link,a,current.details)))return hold('changed')
+      if(summary||decision==='lookup'){
+        if(!lookup&&view.status!=='transfer'&&view.next.reassigned)return hold('changed')
         return view
       }
       if(!decision)return view
@@ -210,6 +229,25 @@ export function bindHandoff(source:HandoffSource|undefined,identify:typeof staff
       return {...internal,status:a.state==='absent'?'reassigned':'received',next:null} as const
     }catch{return hold(writing?'result-unknown':'unavailable')}
   }
-  return {handoff:(dealId:string)=>run(dealId),lookupReplacement:(dealId:string)=>run(dealId,'lookup'),
-    confirmHandoff:(dealId:string,decision:Decision)=>run(dealId,decision)}
+  // The existing detail page gets one fixed, read-only instruction. No
+  // assignment version, names, proof, private work text or proposed date.
+  async function caseHandoff(dealId:string){
+    const view=await run(dealId,'case')
+    if(view.status==='priority')return view.priority
+    if(view.status==='hold')return view.reason==='result-unknown'
+      ?{...operationsHold('unavailable'),reason:'result-unknown' as const}:operationsHold(view.reason)
+    if(!view.next)return operationsHold('changed')
+    const {path,dueAt,overdue,reassigned}=view.next
+    const action={transfer:'交替先と期限を確認',pending:'引取記録を確認',
+      take:'担当作業と引取記録を確認',taken:'引取後の進捗を確認'}[view.status]
+    const status=view.status==='taken'?(reassigned?'移管先が引取済み':'担当者が引取済み'):view.next.reason
+    return {...internal,status:'review' as const,reminder:null,
+      next:{party:'us' as const,action,reason:status+(overdue?'・期限超過':''),path,dueAt}}
+  }
+  async function task(dealId:string,decision?:Decision|'lookup'){
+    const result=await run(dealId,decision)
+    return result.status==='priority'?hold('unavailable'):result
+  }
+  return {caseHandoff,handoff:(dealId:string)=>task(dealId),lookupReplacement:(dealId:string)=>task(dealId,'lookup'),
+    confirmHandoff:(dealId:string,decision:Decision)=>task(dealId,decision)}
 }
