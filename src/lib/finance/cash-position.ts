@@ -363,7 +363,9 @@ function splitSchedule(data:CashCase,close:Close){
   if(!control)return {posted:data,schedule:null}
   const reason='予定の期間・全件数と同じ帳簿の残高を確認してください'
   const {postings,assignment,asOf}=data
-  check(postings&&control.complete===true&&amount(control.count,1)&&isoDay(control.until)&&control.until>asOf&&
+  // A sealed empty horizon after settlement is distinct from a missing
+  // forecast. caseAmounts also requires both open balances to be zero.
+  check(postings&&control.complete===true&&amount(control.count)&&isoDay(control.until)&&control.until>asOf&&
     (!close.totals.warehouseClose||close.totals.warehouseClose.from===control.from),reason)
   const posted={...data,postings:postings.filter(p=>p.state==='confirmed')}
   const planned=postings.filter(p=>p.state==='planned')

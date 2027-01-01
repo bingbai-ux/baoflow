@@ -395,34 +395,45 @@ export async function readStorageClosing(actor:StaffScope,
     guards,stamp:stableSnapshot(first)}
 }
 
+// The first purchase proves the physical receipt. Other purchases can point
+// to that same company journal, but cannot add a receipt or claim a share.
+// Require independent order bindings for the entire history, not equal sums.
 export async function readStorageAccounting(db:SupabaseClient,dealId:string,orderId:string,month:string,asOf:string,
-  sources:StorageAccountingRecords|null){
+  sources:StorageAccountingRecords|null,referenceIds:readonly string[]=[]){
   const blocked={canPost:false,canIssue:false,canPay:false,canRetry:false,orderShareJpy:null,bankReceivedJpy:null} as const
   const withheld={state:'held',invoiceJpy:null,matchedInvoiceJpy:null,journal:null,activeCount:null,...blocked} as const
   try{
     check(typeof window==='undefined' && sources && uuid(dealId) && uuid(orderId) && isoDay(asOf) &&
       id(month) && /^(?!0000)\d{4}-(0[1-9]|1[0-2])$/.test(month) && month<asOf.slice(0,7),reason)
-    const original=await purchase(db,dealId,orderId,'admin')
-    const {ref,agreement,o,q}=original
+    check(Array.isArray(referenceIds) && referenceIds.every(uuid),reason)
+    const orders=[...new Set([orderId,...referenceIds])]
+    const bound=()=>Promise.all(orders.map(id=>purchase(db,dealId,id,'admin')))
+    const purchases=await bound()
+    const [{ref,agreement,invoice,o}]=purchases
+    check(purchases.every(p=>same(p.ref,ref) && same(p.agreement,agreement) && same(p.invoice,invoice)),reason)
     const row=await issued(db,ref.clientId,month),bill=row.snapshot
     const registration=bill.issuer.registration_number
     check(id(registration) && bill.input.issue_date<=asOf && bill.input.issue_date.slice(0,7)>month &&
       new Date(bill.created_at).toLocaleDateString('sv-SE',{timeZone:'Asia/Tokyo'})<=asOf,reason)
-    const lookup={dealId,orderId,month,asOf}
-    const key:StorageKey={...lookup,...ref,actorId:agreement.actorId,companyId:agreement.issuerId,
-      agreementRevision:agreement.revision,variantId:o.variant,specRevision:o.spec,quoteId:o.source_quote_id,
+    const keys=purchases.map(({o,q}):StorageKey=>({...ref,orderId:o.id,month,asOf,actorId:agreement.actorId,
+      companyId:agreement.issuerId,agreementRevision:agreement.revision,variantId:o.variant,specRevision:o.spec,quoteId:o.source_quote_id,
       supplierId:o.factory_id,units:o.quantity,unit:o.unit,priceRevision:q.price_revision??q.id,
       billingId:row.id,invoiceId:row.invoice_document_id,invoiceVersion:bill.version,number:bill.document_number,
       issuedAt:bill.created_at,requestId:row.request_id,confirmedBy:bill.confirmed_by,
       issuer:bill.issuer.name,registration,reportId:bill.input.basis,
-      issueDate:bill.input.issue_date,dueDate:bill.input.due_date,totalJpy:row.total_amount}
+      issueDate:bill.input.issue_date,dueDate:bill.input.due_date,totalJpy:row.total_amount}))
+    const [key]=keys
     const guards:AbortSignal[]=[]
     async function read<T>(owner:Part<T>){
-      const part=await owner.call(sources,{...lookup})
-      check(part && same(part.key,key) && part.invalidated instanceof AbortSignal &&
-        !part.invalidated.aborted && part.record!==undefined,reason)
-      guards.push(part.invalidated)
-      return structuredClone(part.record)
+      const records=await Promise.all(keys.map(async target=>{
+        const part=await owner.call(sources,{dealId,orderId:target.orderId,month,asOf})
+        check(part && same(part.key,target) && part.invalidated instanceof AbortSignal &&
+          !part.invalidated.aborted && part.record!==undefined,reason)
+        guards.push(part.invalidated)
+        return structuredClone(part.record)
+      }))
+      check(records.every(record=>same(record,records[0])),reason)
+      return records[0]
     }
     const warehouse=async()=>{
       const {terms,offer}=await read(sources.contract)
@@ -447,7 +458,7 @@ export async function readStorageAccounting(db:SupabaseClient,dealId:string,orde
       journal.versions[journal.versions.length-1].postedOn>=first.head.approvedOn,reason)
     check(same(first,await warehouse()) && same(approvals,await read(sources.approvals)) &&
       same(book,await read(sources.book)) && same(row,await issued(db,ref.clientId,month)) &&
-      same(original,await purchase(db,dealId,orderId,'admin')) &&
+      same(purchases,await bound()) &&
       same(agreement,(await assignedAgreement(db,dealId,ref)).scope) && !guards.some(g=>g.aborted),reason)
     const report={scope:'company',month,reportRevision:first.monthly.reportRevision,
       reportAction:first.head.action} as const

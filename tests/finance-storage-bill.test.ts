@@ -68,7 +68,8 @@ function project(record:unknown,projection:string){
 
 // The real query builder uses only this local read transport. Deliberately
 // allow an out-of-scope row to test independent checks on the returned data.
-function local(x:Data,visit?:(table:string,n:number)=>void,actual?:ReturnType<typeof posted>){
+function local(x:Data,visit?:(table:string,n:number)=>void,actual?:ReturnType<typeof posted>,
+  linked?:Pick<Data,'order'|'quote'>){
   const calls:string[]=[]
   const touch=(table:string)=>{
     calls.push(table)
@@ -148,12 +149,13 @@ function local(x:Data,visit?:(table:string,n:number)=>void,actual?:ReturnType<ty
         return Response.json(project(x.agreement,fields))
       }
       if(table==='deal_quotes'){
-        assert.equal(q.get('id'),'eq.'+x.order.source_quote_id)
-        return Response.json(project(x.quote,fields))
+        const source=linked&&q.get('id')==='eq.'+linked.quote.id?linked:x
+        assert.equal(q.get('id'),'eq.'+source.order.source_quote_id)
+        return Response.json(project(source.quote,fields))
       }
       assert.equal(table,'factory_purchase_orders')
       assert.match(q.get('id')!,/^eq\./)
-      return Response.json(project(x.order,fields))
+      return Response.json(project(linked&&q.get('id')==='eq.'+linked.order.id?linked.order:x.order,fields))
     }
     assert.equal(table,'storage_billing')
     assert.equal(q.get('client_id'),'eq.'+client)
@@ -530,6 +532,51 @@ test('担当管理者 | 発注100個の実入庫・月末90個2箱と法人請�
   const cancel=await storageCase('cancel').open().read()
   assert.equal(cancel.state,'read')
   assert.deepEqual([cancel.journal.state,cancel.invoiceJpy,cancel.matchedInvoiceJpy,cancel.activeCount],['cancelled',407,null,0])
+})
+
+test('O09/K07 | 2発注が同じ訂正済み保管仕訳を参照する場合、法人1件で発注への配賦なし',async()=>{
+  const x=storageCase(),{data,actual}=x
+  const key={...x.key,orderId:id(52),quoteId:id(53),variantId:id(54),priceRevision:id(55)}
+  const linked=structuredClone({order:data.order,quote:data.quote})
+  linked.order.id=key.orderId
+  linked.order.source_quote_id=linked.quote.id=key.quoteId
+  linked.order.snapshot.variant_id=linked.quote.variant_id=key.variantId
+  linked.quote.price_revision=key.priceRevision
+  const [line]=data.agreement.snapshot.lines
+  data.agreement.snapshot.lines=[{...line,unit_jpy:12,net_jpy:1200},
+    {...line,quote_id:key.quoteId,price_revision:key.priceRevision,unit_jpy:13.33,net_jpy:1333}]
+  for(const packet of data.packets){
+    const [first]=packet.snapshot.lines
+    packet.snapshot.lines=[{...first,unit_jpy:'12',net:'1200'},
+      {...first,quote_id:key.quoteId,variant_id:key.variantId,unit_jpy:'13.33',net:'1333'}]
+  }
+  const stop=new AbortController(),book=structuredClone(x.book)
+  let reads=0
+  type Lookup=Parameters<StorageAccountingRecords['book']>[0]
+  type Bound=NonNullable<Awaited<ReturnType<StorageAccountingRecords['book']>>>
+  function reference<T>(owner:(lookup:Lookup)=>Promise<(Omit<Bound,'record'>&{record:T})|null>,record:T){
+    return async (lookup:Lookup)=>{
+      if(lookup.orderId===orderId)return owner(lookup)
+      reads++
+      assert.deepEqual(lookup,{dealId:deal,orderId:key.orderId,asOf,month})
+      return {key,record,invalidated:stop.signal}
+    }
+  }
+  const records:StorageAccountingRecords={contract:reference(x.sources.contract,x.contract),
+    warehouse:reference(x.sources.warehouse,x.monthly),
+    reports:reference(x.sources.reports,{complete:true as const,versions:x.history}),
+    approvals:reference(x.sources.approvals,x.approvals),book:reference(x.sources.book,book)}
+  const {db}=local(data,undefined,actual,linked)
+  const open=()=>readStorageAccounting(db,deal,orderId,month,asOf,records,[key.orderId,orderId,key.orderId])
+  const result=await open()
+  assert.equal(result.state,'read')
+  assert.deepEqual([result.activeCount,result.matchedInvoiceJpy,result.journal.currentExternalId,
+    result.orderShareJpy,result.bankReceivedJpy,reads],[1,407,'storage-test-2',null,null,10])
+  book.entries[1]={...book.entries[1],externalId:'other'}
+  assert.equal((await open()).matchedInvoiceJpy,null)
+  book.entries[1]=x.book.entries[1]
+  stop.abort()
+  assert.equal((await open()).state,'held')
 })
 
 test('月報の全訂正を照合し、再取込も法人1件。会計原本の未着と取消済みを区別する',async()=>{

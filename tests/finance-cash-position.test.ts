@@ -1181,6 +1181,17 @@ test('O09/K07 | 案件だけを選び、当日の管理者に締め・実績・�
   const actual=bindCaseCashReview(db,async key=>({key,reader:history,invalidated:stop.signal,
     freshness:{closing:settled.closing,nowMs:Date.now,current:async()=>settled.close}}))
   assert.deepEqual(await actual(dealId),{...expected,outlook:null})
+  // Only an independent, complete zero-row schedule and cleared trial
+  // balances allow the posted amount to carry through the forecast horizon.
+  const cleared=await currentCase(null,4)
+  const zero={...withSchedule(cleared.close).totals.outlook!,count:0}
+  const totals={...cleared.close.totals,outlook:zero}
+  Object.assign(bank,cleared.bank)
+  trial={...cleared.close,totals:{...totals,payables:issued.totals.payables}}
+  assert.deepEqual(await review(dealId),held)
+  trial={...cleared.close,totals}
+  assert.deepEqual(await review(dealId),{...expected,outlook:{through:zero.until,openingDifferenceJpy:795,
+    receiptsJpy:0,paymentsJpy:0,differenceJpy:795,maximumTiedJpy:0}})
   stop.abort()
   assert.deepEqual(await actual(dealId),held)
   t.mock.timers.setTime(Date.parse(issued.validUntil))
