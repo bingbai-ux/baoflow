@@ -78,7 +78,7 @@ async function observe(scope:StaffScope,receipt:ReturnType<typeof selected>,expe
       requireMatch(!proofs.has(id))
       proofs.add(id)
     }
-    return {day,lead,job:structuredClone(job),values:{grossProfitJpy,acquisitionJpy,contributionJpy},
+    return {day,wonOn:facts.wonOn,lead,job:structuredClone(job),values:{grossProfitJpy,acquisitionJpy,contributionJpy},
       verify(){
         requireMatch(authority?.confirms(facts.referralReview)&&costs.revision()===revision)
       },
@@ -94,8 +94,16 @@ async function observe(scope:StaffScope,receipt:ReturnType<typeof selected>,expe
 // Two distinct, independently reviewed receipts, not two groups or a
 // counterfactual. Observed differences cannot authorize spending or contact.
 type Candidate=Readonly<{job:JobRequest;lead:LeadRef}>
+type Observation=Awaited<ReturnType<typeof observe>>
+export type CampaignValues=Observation['values']
+// Optional continuation inside the same consent and expense checks. Only a
+// separate execution can add an observation. Never recycle either example.
+type FollowUp=()=>Promise<{
+  receipt:CampaignReceipt|null
+  recheck:(result:Pick<Observation,'job'|'lead'|'day'|'wonOn'|'values'>|null)=>Promise<()=>void>
+}>
 async function compare(actor:StaffScope,baseline:CampaignReceipt,trial:CampaignReceipt,
-  inspect?:(left:Candidate,right:Candidate)=>Promise<()=>void>){
+  inspect?:(left:Candidate,right:Candidate)=>Promise<()=>void>,follow?:FollowUp){
   try{
     const scope=structuredClone(actor)
     requireMatch(typeof window==='undefined'&&scope.role==='admin'&&canonicalId(scope.actorId))
@@ -114,16 +122,29 @@ async function compare(actor:StaffScope,baseline:CampaignReceipt,trial:CampaignR
     // Inspect the selected source only after both director checks, before
     // the final recheck of BOTH campaigns. A new price is never fetched.
     const finish=inspect?await inspect(previous,next):undefined
+    const work=follow?await follow():undefined
+    const execution=work?.receipt
+    const observations=[previous,next]
+    if(execution){
+      requireMatch(execution.flow instanceof SalesFlow&&execution.owner.role==='sales'&&canonicalId(execution.requestId)&&
+        [left,right].every(r=>r.flow!==execution.flow&&r.costs!==execution.costs&&r.requestId!==execution.requestId&&
+          r.ref.dealId!==execution.ref.dealId&&r.ref.agreementId!==execution.ref.agreementId))
+      const actual=await observe(scope,selected(execution),expenses,proofs)
+      requireMatch(actual.day===previous.day)
+      observations.push(actual)
+    }
+    const actual=observations[2]
+    const complete=work?await work.recheck(actual?{day:actual.day,wonOn:actual.wonOn,job:actual.job,
+      lead:actual.lead,values:actual.values}:null):undefined
     // A stop, revised cost or withdrawn review can arrive while reading
     // the other campaign. Do not fetch a second, potentially different price.
-    const checks=await Promise.allSettled([previous.approval.reread(),next.approval.reread()])
+    const checks=await Promise.allSettled(observations.map(row=>row.approval.reread()))
     requireMatch(checks.every(check=>check.status==='fulfilled'))
-    previous.verify()
-    next.verify()
+    for(const row of observations)row.verify()
     finish?.()
-    previous.approval.current()
-    next.approval.current()
-    requireMatch(previous.unchanged()&&next.unchanged()&&actor.role===scope.role&&actor.actorId===scope.actorId)
+    complete?.()
+    for(const row of observations)row.approval.current()
+    requireMatch(observations.every(row=>row.unchanged())&&actor.role===scope.role&&actor.actorId===scope.actorId)
     return {...restricted,state:'observed',day:previous.day,baseline:previous.values,trial:next.values,
       grossDifferenceJpy:gross,contributionDifferenceJpy:net} as const
   }catch{
@@ -142,7 +163,7 @@ export type CreativeChoice=Readonly<Pick<EditorialGuide,'sku'|'specRevision'|'ba
   option:'baseline'|'trial';baseline:string;trial:string;revision:number
   purpose:Purpose;brandVersion:string;use:'internal-text'
 } & ({action:'brief'}|{action:'return';reason:keyof Review['checks']})>
-type Original=Readonly<{source:SalesSource;policy:PilotPolicy}>
+export type Original=Readonly<{source:SalesSource;policy:PilotPolicy}>
 
 async function inspectCreative(choice:CreativeChoice,original:Original,receipt:CampaignReceipt,selected:Candidate){
   const {job,lead}=selected
@@ -184,7 +205,7 @@ async function inspectCreative(choice:CreativeChoice,original:Original,receipt:C
 }
 
 export async function readCreativeTask(actor:StaffScope,baseline:CampaignReceipt,trial:CampaignReceipt,
-  selection:CreativeChoice|null,original:Original|null){
+  selection:CreativeChoice|null,original:Original|null,follow?:FollowUp){
   const limits={canPublish:false,canContact:false,canOrder:false} as const
   const held={...limits,state:'hold',next:null} as const
   try{
@@ -198,7 +219,7 @@ export async function readCreativeTask(actor:StaffScope,baseline:CampaignReceipt
       const first=choice.option==='baseline'
       const confirm=await inspectCreative(choice,original,first?baseline:trial,first?left:right)
       return ()=>{brief=confirm()}
-    })
+    },follow)
     if(result.state!=='observed'||!brief||stableRecord(choice)!==stableRecord(selection))return held
     return choice.action==='return'?
       {...limits,...brief,state:'returned',next:'marketing',reason:choice.reason} as const:

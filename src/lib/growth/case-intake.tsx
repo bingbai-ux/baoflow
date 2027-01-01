@@ -1,18 +1,46 @@
 import Link from 'next/link'
 import { staffForLeads } from '../leads/repository'
+import { PARTY } from '../process/work'
+import { createOperationsInbox } from './operations-inbox'
 import { canonicalId } from './lead'
 import { createSalesWorkflow } from './workflow'
 
-// Part of the existing case settings. Only the current salesperson can see
-// the source link. A permission or identity change strips the detail.
+// Only an unresolved handoff belongs in case settings. Its link goes
+// back to the existing work item and never sends a follow-up.
+async function PendingHandoff({dealId,login}:{dealId:string;login:typeof staffForLeads}){
+  const result=await createOperationsInbox({},login).next(dealId)
+  if(!result.next){
+    if(result.status==='hold'&&result.reason!=='access')
+      return <p className="hub-note">案件の引き継ぎ状況を確認できません。担当と作業記録を確認してください。</p>
+    return null
+  }
+  const {party,reason,action,path,dueAt,dueOn,zone}=result.next
+  const due=dueOn?dueOn+(zone==='Asia/Shanghai'?'（中国時間）':'（日本時間）'):
+    dueAt?new Date(dueAt).toLocaleString('ja-JP',{timeZone:'Asia/Tokyo',dateStyle:'short',timeStyle:'short'})+'（日本時間）':null
+  return <details>
+    <summary>引き継ぎの確認事項</summary>
+    <div className="manual-wait">
+      <p>{PARTY[party]}　{reason}{due&&'　期限 '+due}</p>
+      <Link href={path} prefetch={false}>{action}</Link>
+    </div>
+  </details>
+}
+
 export async function CaseIntake({dealId,actor}:{dealId:string;actor:string}){
   if(!canonicalId(dealId)||!canonicalId(actor))return null
+  const login=async()=>{
+    const staff=await staffForLeads()
+    return staff?.actor===actor?staff:null
+  }
+  return <>
+    <SalesIntake dealId={dealId} actor={actor} login={login}/>
+    <PendingHandoff dealId={dealId} login={login}/>
+  </>
+}
+
+async function SalesIntake({dealId,actor,login}:{dealId:string;actor:string;login:typeof staffForLeads}){
   const confirm=<p className="hub-note">営業担当と連絡の許可をリード一覧で確認してください。</p>
   try{
-    const login=async()=>{
-      const staff=await staffForLeads()
-      return staff?.actor===actor?staff:null
-    }
     const staff=await login()
     if(!staff)return null
     const link=await staff.db.from('sales_lead_deals').select('lead_id').eq('deal_id',dealId).maybeSingle()

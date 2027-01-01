@@ -1,0 +1,170 @@
+import { sameProduct } from '../contracts/catalog'
+import type { StaffScope } from '../contracts/work'
+import { dateInJapan } from '../leads/lead'
+import { staffForLeads } from '../leads/repository'
+import { inOrder, receiptInOrder, stableRecord, validTime, type Saved } from './archive'
+import { draftInput, renderPlan, withinRights } from './editorial'
+import { checkDraft } from './engine'
+import { canonicalId, requireConsent, type LeadEvent } from './lead'
+import { readCreativeTask, type CampaignReceipt, type CampaignValues, type CreativeChoice, type Original } from './marketing'
+import { axes, conditions, requireReview } from './review'
+import { jobFor } from './sales'
+
+// The director selects a prior example, not the finished work. Resolve the
+// actual writer's job and its archived independent review separately.
+type Production=Original&Readonly<{
+  basedOn:CreativeChoice; event:LeadEvent; owner:StaffScope; previous:string|null
+  outcome:CampaignReceipt|null
+}>
+type Campaign=Readonly<{
+  id:string; revision:number; directorId:string; invalidated:AbortSignal
+  baseline:CampaignReceipt; trial:CampaignReceipt; choice:CreativeChoice; original:Original
+  production:Production|null
+}>
+type Report=Readonly<{
+  campaignId:string; revision:number; requestId:string; draftRevision:number
+  evidenceId:string; executedAt:number; observedAt:number; impressions:number|null; clicks:number|null
+  invalidated:AbortSignal
+}>
+export interface CampaignReader {
+  // The trusted server invalidates the assignment on ANY change, including a
+  // withdrawal followed by a regrant. Null and missing sources never confer rights.
+  assigned(actor:StaffScope,id:string):Promise<Campaign|null>
+  // Supplied observations only. No contacts, copy, order data or posting tool.
+  report?(id:string,revision:number):Promise<Report|null>
+}
+
+function check(value:unknown):asserts value{
+  if(!value)throw Error('施策の担当・採用版と制作記録を確認してください')
+}
+function active(signal:AbortSignal){return signal instanceof AbortSignal&&!signal.aborted}
+function version(row:Saved){
+  return stableRecord({...row,times:{...row.times,read:undefined}})
+}
+
+async function inspect(work:Production,campaign:Campaign){
+  const {event,source,owner,policy,previous}=work
+  const {choice}=campaign
+  const job=jobFor(event,owner)
+  const archive=source.archive,stamp=source.authorizationStamp()
+  const key=stableRecord([event,owner,policy,previous,work.basedOn])
+  check(archive&&stamp?.trim()&&policy.disabled===false&&policy.evaluation.trim()&&
+    stableRecord(work.basedOn)===stableRecord(choice)&&
+    event.eventId!==choice.baseline&&event.eventId!==choice.trial&&
+    event.lead.clientId===campaign[choice.option].ref.clientId)
+  const {record,product}=structuredClone(await source.current())
+  await requireConsent(event,record,owner,source,source.now())
+  const input=draftInput(product,record,'marketing',policy.knowledge,source.now())
+  const {guide,reviewerId}=record
+  check(sameProduct(product,choice)&&input.purpose===choice.purpose&&guide.version===choice.brandVersion&&
+    guide.validUntil===choice.validUntil&&guide.basis===choice.basis&&guide.rights===choice.use)
+  const binding={job,policy,reviewerId,assignment:'marketing',stamp:stableRecord([record,product])} as const
+  const saved=await archive.read(binding)
+  check(saved?.times&&receiptInOrder(saved))
+  const {draft,assessment,prior,times}=saved
+  checkDraft(await source.lookup(job),job,saved.attempt)
+  check(draft.writerId===owner.actorId&&draft.requestId===event.eventId&&draft.revision===event.revision&&
+    draft.assignment==='marketing'&&draft.text===renderPlan(input,{topic:choice.purpose},!!prior)&&
+    previous===saved.previous&&previous===(prior?.requestId??null)&&withinRights(guide.validUntil,times.read))
+  if(prior){
+    requireReview(prior)
+    check(canonicalId(prior.requestId)&&![draft.requestId,choice.baseline,choice.trial].includes(prior.requestId)&&
+      prior.reviewerId===reviewerId&&
+      prior.decision==='revise'&&validTime(prior.at)&&prior.at<=draft.at&&assessment?.decision!=='revise')
+  }
+  if(assessment){
+    requireReview(assessment)
+    check(assessment.requestId===draft.requestId&&assessment.reviewerId===reviewerId)
+  }
+  const initial=version(saved)
+  const decision=assessment?.decision??'pending'
+  const quality={decision,revision:draft.revision,corrected:!!prior,
+    unconfirmed:conditions.filter(([key])=>!assessment?.checks[key]).map(([key])=>key),
+    scores:decision==='recommend'?Object.fromEntries(axes.map(([key])=>[key,assessment!.scores[key]])):null}
+  const next:'writer'|'marketing'|'reviewer'|'director'=decision==='revise'?'writer':
+    decision==='hold'?'marketing':decision==='pending'?'reviewer':'director'
+  return {job,quality,next,assessment,recorded:times.recorded,async recheck(){
+    await requireConsent(event,record,owner,source,source.now())
+    checkDraft(await source.lookup(job),job,saved.attempt)
+    const current=await archive.read(binding)
+    check(current?.times&&current.times.read>=times.read&&receiptInOrder(current)&&version(current)===initial&&
+      withinRights(guide.validUntil,current.times.read))
+    return ()=>{
+      const now=source.now()
+      check(work.source===source&&source.archive===archive&&stamp===source.authorizationStamp()&&
+        key===stableRecord([work.event,work.owner,work.policy,work.previous,work.basedOn])&&
+        inOrder(draft,assessment,now)&&withinRights(guide.validUntil,now))
+    }
+  }}
+}
+
+const limits={canContact:false,canOrder:false,canPublish:false,canSpend:false,effectJpy:null,proposalJpy:null} as const
+const held={...limits,state:'hold',next:null} as const
+type Copy=Awaited<ReturnType<typeof inspect>>
+type Progress={read?:()=>{quality:Copy['quality'];next:Copy['next']|null
+  observation:(Pick<Report,'impressions'|'clicks'>&{observedOn:string;values:CampaignValues|null})|null}}
+
+// One read per authenticated request. No approvals, editorial text or
+// publication rights are carried over from the two historical examples.
+export async function readCampaignTask(id:string,reader:CampaignReader,identify=staffForLeads){
+  async function director(){
+    const staff=await identify()
+    check(staff&&canonicalId(staff.actor))
+    const profile=await staff.db.from('profiles').select('role').eq('id',staff.actor).single()
+    check(!profile.error&&profile.data?.role==='admin')
+    return staff.actor
+  }
+  try{
+    check(typeof window==='undefined'&&canonicalId(id))
+    const actorId=await director(),actor=Object.freeze({actorId,role:'admin'} as const)
+    const campaign=await reader.assigned(actor,id)
+    check(campaign&&campaign.id===id&&campaign.directorId===actorId)
+    const {baseline,trial,choice,original,production,revision,invalidated}=campaign
+    check(active(invalidated)&&Number.isSafeInteger(revision)&&revision>0&&production!==undefined)
+    const progress:Progress={}
+    const result=await readCreativeTask(actor,baseline,trial,choice,original,async()=>{
+      const work=choice.action==='brief'?production:null
+      const current=work&&await inspect(work,campaign)
+      const report=current?.quality.decision==='recommend'&&reader.report?await reader.report(id,revision):null
+      const receipt=report&&work?work.outcome:null
+      const signal=report?.invalidated
+      const stamp=stableRecord(report)
+      if(report){
+        check(current&&current.recorded!==null&&signal&&active(signal)&&report.evidenceId.trim()&&
+          report.campaignId===id&&report.revision===revision&&report.requestId===current.job.request_id&&
+          report.draftRevision===current.job.revision&&validTime(report.executedAt)&&validTime(report.observedAt)&&
+          report.executedAt>=current.recorded&&report.observedAt>=report.executedAt&&
+          [report.impressions,report.clicks].every(v=>v===null||Number.isSafeInteger(v)&&v>=0))
+        if(receipt)check(receipt.requestId===current.job.request_id&&
+          receipt.owner.actorId===current.job.owner_id&&stableRecord(receipt.flow.reviews.at(-1))===stableRecord(current.assessment))
+      }
+      return {receipt,async recheck(measured){
+        check(await director()===actorId)
+        const finish=await current?.recheck()
+        if(measured)check(work&&current&&report&&stableRecord(measured.job)===stableRecord(current.job)&&
+          stableRecord(measured.lead)===stableRecord(work.event.lead)&&
+          measured.wonOn>=dateInJapan(new Date(report.executedAt)))
+        if(current)progress.read=()=>{
+          if(report)check(work&&signal&&report.invalidated===signal&&active(signal)&&stableRecord(report)===stamp&&
+            work.outcome===receipt)
+          const complete=report&&measured&&report.impressions!==null&&report.clicks!==null
+          return {quality:current.quality,next:complete?null:current.next,observation:report?{
+            observedOn:dateInJapan(new Date(report.observedAt)),impressions:report.impressions,
+            clicks:report.clicks,values:measured?.values??null}:null}
+        }
+        return ()=>{
+          if(report)check(work&&report.observedAt<=work.source.now())
+          finish?.()
+        }
+      }}
+    })
+    if(result.state==='hold'||!active(invalidated)||campaign.invalidated!==invalidated||campaign.directorId!==actorId||
+      campaign.id!==id||campaign.revision!==revision||campaign.production!==production||campaign.choice!==choice||
+      campaign.baseline!==baseline||campaign.trial!==trial||campaign.original!==original)return held
+    if(result.state==='returned'||!progress.read)return {...result,...limits}
+    const {quality,next,observation}=progress.read()
+    return {...limits,state:'production',option:result.option,purpose:result.purpose,brandVersion:result.brandVersion,
+      use:result.use,validUntil:result.validUntil,
+      specRevision:result.specRevision,selectedRevision:result.revision,quality,next,observation} as const
+  }catch{return held}
+}
