@@ -71,10 +71,17 @@ test('別会社・別商品・旧採用版・同じ番号の図面や素材の�
 })
 
 test('再読中の原本の切替と閲覧権の撤回は、既に渡した社内照合結果にも反映する',async()=>{
-  const {source,read,use,stop}=await sample()
+  const {source,read,use,stop,rights}=await sample()
   let reads=0
   assert.equal(await read({...source,current:async()=>[++reads===1?use:{...use,invalidated:new AbortController().signal}]}),null)
   assert.equal(reads,2)
+  reads=0
+  assert.equal(await read({...source,current:async()=>{
+    if(++reads===2)Object.assign(rights,{status:'revoked'})
+    return [use]
+  }}),null)
+  assert.equal(reads,2)
+  Object.assign(rights,{status:'cleared'})
   const issued=await read()
   assert.ok(issued)
   stop.abort()

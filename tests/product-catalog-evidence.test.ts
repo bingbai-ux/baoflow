@@ -9,6 +9,7 @@ import { draftCupCatalog, type CupCatalogCell } from '../src/lib/product/catalog
 import { bindCupCatalog, bindFilmCatalog, readCustomerCupQuote, readCustomerCupStudio, readPrintAdoption, type CupCatalogCandidate,
   type CupCatalogStore, type CustomerCupStudioSource, type FilmCatalogOriginal, type FilmCatalogStore } from '../src/lib/product/catalog-adoption'
 import { inspectCup, inspectQuoteCup, sampleD1 } from '../src/lib/product/catalog'
+import { bindCupReviewUse } from '../src/lib/product/material-review'
 import { cupMesh } from '../src/lib/product/geometry'
 import { designForQuote, quoteArtwork, revise } from '../src/lib/product/artwork'
 import { sharedFields } from '../src/lib/process/package-spec'
@@ -413,9 +414,34 @@ test('登録済み紙カップの図面と許可は別版に追加し、採用�
   assert.deepEqual(proof.master.carton,base.carton)
   assert.deepEqual(proof.master.detail.material,material)
   assert.equal(await proof.recheck(),true)
+
+  // The registered item is also independently authorised for one internal
+  // review. Neither this product selection nor the quote supplies a grant.
+  const viewer={role:'admin',actorId:id(41)} as const,campaignId=id(42)
+  const subject={sku:paperCup.sku,specRevision:paperCup.specRevision,clientId:buyer.clientId,dealId,
+    campaignId,requestId:id(43),draftRevision:2,adoptedVersion:5,adoptedSeal:'e'.repeat(64)}
+  const file={kind:'3d' as const,reference:id(44),sha256:'a'.repeat(64),revision:2,permissionRevision:3}
+  const grant={actorId:viewer.actorId,subject,invalidated:new AbortController().signal,
+    materials:[{...file,use:'internal-review' as const,approved:true,validUntil:next.expiresAt}]}
+  assert.ok(next.drawing)
+  const use={scope:'internal-review' as const,state:'approved' as const,validFrom:next.validFrom,
+    validUntil:next.expiresAt,subject:structuredClone(subject),materials:[structuredClone(file)],
+    adoption:structuredClone(pin),drawing:structuredClone(next.drawing),materialRevision:material.revision,
+    materialReference:material.basis.reference,invalidated:new AbortController().signal}
+  const source={catalog:store,current:async()=>[use]}
+  const reviewUse=bindCupReviewUse(paperCup,source)
+  const checkUse=()=>reviewUse(viewer,dealId,campaignId,grant)
+  const permitted=await checkUse()
+  assert.ok(permitted)
+  assert.doesNotMatch(JSON.stringify(permitted),/materialReference|drawing|decision|catalogId/)
+  assert.equal(await bindCupReviewUse({...paperCup,catalogId:id(45)},source)(viewer,dealId,campaignId,grant),null)
+  use.materialReference='other'
+  assert.equal(await checkUse(),null)
+  use.materialReference=material.basis.reference
   records.set(base.id,{original:{...base,pdf:null},decision:null})
   assert.equal((await checkReply()).state,'held')
   assert.equal(await proof.recheck(),false)
+  assert.equal(await checkUse(),null)
   records.set(base.id,{original:{...base,current:false},decision:null})
   assert.equal(await readPrintAdoption(store,line,pin),null)
 })
