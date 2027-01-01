@@ -205,7 +205,7 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
     const first=await independent.open(dealId)
     assert.ok(first.state==='submitted'&&first.action==='review'&&first.version&&first.text)
     const returned=await independent.save(dealId,first.version,{action:'return',
-      review:{...accepted,decision:'revise',note:'使用時期と数量の確認を先に示してください。'}})
+      review:{...accepted,decision:'revise',note:'最初に飲み物の量を確かめ、数量別の見積を案内してください。'}})
     assert.equal(returned.state,'saved')
     assert.equal((await writer().lookup()).stage,'returned')
     const stale=first.version
@@ -242,7 +242,7 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       const pending=await review().open(dealId)
       assert.ok(pending.state==='submitted'&&pending.version&&pending.action==='review'&&pending.text&&
         pending.text!==first.text&&pending.submittedRevision===current.lead.version)
-      assert.deepEqual(pending.correction,{revision:lead.version,note:'使用時期と数量の確認を先に示してください。'})
+      assert.deepEqual(pending.correction,{revision:lead.version,note:'最初に飲み物の量を確かめ、数量別の見積を案内してください。'})
       assert.equal('correction' in await write().desk.open(dealId),false)
       assert.equal('correction' in await connection(manager,director,updated).desk.open(dealId),false)
       assert.equal((await write().desk.save(dealId,pending.version,adopt)).state,'hold')

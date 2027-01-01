@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createCommunicationInbox, type CommunicationGuard, type CommunicationReader } from '../src/lib/growth/communication'
+import { bindCommunicationRecords,createCommunicationInbox, type CommunicationGuard, type CommunicationReader } from '../src/lib/growth/communication'
 import { createSalesCase } from '../src/lib/growth/sales-case'
 import { connectAssignedSales, createAssignedSalesCase } from '../src/lib/growth/sales-owner'
 import type { staffForLeads } from '../src/lib/leads/repository'
@@ -11,8 +11,13 @@ type Evidence=NonNullable<Awaited<ReturnType<CommunicationReader['original']>>>
 const dealId=id(901),actorId=sales.actorId,receivedAt=Date.now()-60000
 const target={dealId,lead:{...lead,version:3},requestId:id(902),evidenceVersion:2}
 const key={actorId,target,draftId:id(903),receivedAt,brandVersion:'brand-1'}
-const attempt={id:id(904),revision:3}
+const attempt={id:id(904),revision:3,communication_id:id(908)}
+const request={id:id(911),receipt_id:attempt.id,provider_id:'synthetic-outbound'}
+const arrival=(state:'delivered'|'undelivered')=>({request,
+  result:{provider_id:request.provider_id,resultRef:'synthetic-event',state,at:receivedAt+30}})
 const date=(offset:number)=>new Date(receivedAt+offset).toISOString()
+const reply={id:id(910),updatedAt:date(41),matchedBy:actorId,channel:'email',
+  inbound:{id:id(912),email_id:'synthetic-inbound'},receipt_id:attempt.id} as const
 const client={party:'client',purpose:'growth',language:'ja',recipientId:lead.contactId,attachments:[]} as const
 const factory={party:'factory',purpose:'order',language:'zh',recipientId:id(905),orderId:id(906),attachments:[]} as const
 const restrictions={canContact:false,canOrder:false,canSend:false,canRetry:false} as const
@@ -27,7 +32,7 @@ function exercise(){
     evidence:{key,version:1,invalidated:revoked.signal,permission:'allowed',approved:client,recorded:client,
       linkId:null,attempt:null,arrival:null,reply:null,manual:null} as Evidence,
     submission:null as null|'accepted'|'unknown'|'rejected'|'attempting',authorRole:'staff',
-    related:false,reads:0,change:()=>{},sql:[] as string[]}
+    related:false,inbound:reply.inbound.email_id as string,reads:0,change:()=>{},sql:[] as string[]}
   const db={
     rpc(name:string){
       if(name==='phase1_lead_growth')return {data:s.permission,error:null}
@@ -61,6 +66,8 @@ function exercise(){
         phase1_talk_receipts:{...attempt,deal_id:dealId,created_by:actorId,party:'client',factory_id:null,
           status:s.submission,created_at:date(10),finished_at:s.submission==='attempting'?null:date(20),
           communication_id:s.submission==='accepted'?id(908):null},
+        inbound_mails:{...reply.inbound,email_id:s.inbound,deal_id:dealId,party:'client',
+          communication_id:reply.id,received_at:date(40)},
         deal_communications:s.evidence.reply?{id:id(910),deal_id:dealId,author_user_id:null,author_role:'client',
           channel:'email',occurred_at:date(40),updated_at:date(41),delivery:null}:
           {id:id(909),deal_id:dealId,author_user_id:actorId,author_role:s.authorRole,
@@ -156,8 +163,8 @@ test('営業相談 | 本人の受付から連絡を再照会。社内引取、�
   s.submission='accepted'
   s.evidence={...s.evidence,manual:null,attempt}
   assert.deepEqual(await read(),{...denied,next:'再送せず受付・到達と相手の記録を確認',history:{...empty,submission:'accepted'}})
-  s.evidence={...s.evidence,arrival:{...attempt,state:'delivered',at:receivedAt+30},
-    reply:{id:id(910),updatedAt:date(41),matchedBy:actorId}}
+  s.evidence={...s.evidence,arrival:arrival('delivered'),
+    reply}
   assert.deepEqual(await read(),{...review,history:{...empty,submission:'accepted',arrival:'delivered',reply:'matched'}})
   s.role='admin'
   assert.deepEqual(await read(),held)
@@ -186,9 +193,9 @@ test('営業の次の一手 | 受付で送信を断定せず、手動・到達�
   s.submission='accepted'
   s.evidence={...s.evidence,manual:null,attempt}
   assert.deepEqual(await check(),{note:'社内引取済み。送信受付済み。送信・到達は未確認',action})
-  s.evidence={...s.evidence,arrival:{...attempt,state:'delivered',at:receivedAt+30}}
+  s.evidence={...s.evidence,arrival:arrival('delivered')}
   assert.deepEqual(await check(),{note:'社内引取済み。送信受付済み。到達確認済み',action})
-  s.evidence={...s.evidence,reply:{id:id(910),updatedAt:date(41),matchedBy:actorId}}
+  s.evidence={...s.evidence,reply}
   assert.deepEqual(await check(),{note:'社内引取済み。送信受付済み。到達確認済み。返信照合済み',
     action:'案件の返信を確認してください'})
   assert.equal(await inbox.guidance(dealId,{...saved,receivedAt:receivedAt-1}),null)
@@ -228,12 +235,13 @@ test('連絡 | 引取、手動、工場用リンク、送信受付、到達は�
   s.evidence={...s.evidence,approved:client,recorded:client,linkId:null,attempt}
   for(const submission of ['attempting','rejected','unknown','accepted'] as const){
     s.submission=submission
+    s.evidence={...s.evidence,attempt:submission==='accepted'?attempt:{...attempt,communication_id:null}}
     assert.deepEqual(await check(),{...denied,next:'再送せず受付・到達と相手の記録を確認',history:{...empty,submission}})
   }
-  s.evidence={...s.evidence,arrival:{...attempt,state:'undelivered',at:receivedAt+30}}
+  s.evidence={...s.evidence,arrival:arrival('undelivered')}
   assert.deepEqual(await check(),{...denied,next:'再送せず受付・到達と相手の記録を確認',
     history:{...empty,submission:'accepted',arrival:'undelivered'}})
-  s.evidence={...s.evidence,arrival:{...attempt,state:'delivered',at:receivedAt+30}}
+  s.evidence={...s.evidence,arrival:arrival('delivered')}
   assert.deepEqual(await check(),{...review,history:{...empty,submission:'accepted',arrival:'delivered'}})
 })
 
@@ -254,4 +262,49 @@ test('連絡 | 本人・担当・停止・原本の取消・対象の差替え�
     assert.deepEqual(await check(),denied,change)
     assert.ok(s.reads>0)
   }
+})
+
+test('連絡原本 | 発行元不明は受付まで。原受付・配信番号・受信記録の一致だけを本人に返す',async()=>{
+  const {reader,identify,s}=exercise()
+  s.submission='accepted'
+  s.evidence={...s.evidence,attempt}
+  const attribution=reader.original
+  const check=()=>createCommunicationInbox(reader,identify).review(dealId)
+  reader.original=bindCommunicationRecords({attribution})
+  const accepted={...empty,submission:'accepted'}
+  assert.deepEqual((await check()).history,accepted)
+  const receipt=arrival('delivered')
+  const revoked=new AbortController()
+  let evidence:typeof receipt|null=null,reads=0
+  reader.original=bindCommunicationRecords({attribution,async delivery(scope,row){
+    reads++
+    assert.deepEqual(scope,key)
+    assert.deepEqual(row,attempt)
+    return evidence&&{...evidence,invalidated:revoked.signal}
+  }})
+  assert.deepEqual((await check()).history,accepted)
+  evidence={...receipt,request:{...request,receipt_id:id(950)}}
+  assert.deepEqual(await check(),denied)
+  evidence={...receipt,result:{...receipt.result,provider_id:'unrelated'}}
+  assert.deepEqual(await check(),denied)
+  evidence=receipt
+  s.evidence={...s.evidence,reply:{...reply,receipt_id:id(951)}}
+  assert.deepEqual(await check(),denied)
+  s.evidence={...s.evidence,reply}
+  s.inbound='unrelated'
+  assert.deepEqual(await check(),denied)
+  s.inbound=reply.inbound.email_id
+  const valid=await check()
+  assert.deepEqual(valid.history,{...accepted,arrival:'delivered',reply:'matched'})
+  assert.doesNotMatch(JSON.stringify(valid),/synthetic|receipt_id|provider_id|email_id|20000000/)
+  const before=reads
+  s.owner=reviewer.actorId
+  assert.deepEqual(await check(),denied)
+  s.owner=actorId
+  s.permission='stopped'
+  assert.deepEqual(await check(),denied)
+  assert.equal(reads,before)
+  s.permission='allowed'
+  revoked.abort()
+  assert.deepEqual(await check(),denied)
 })

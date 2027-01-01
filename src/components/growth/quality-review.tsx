@@ -6,7 +6,7 @@ import type { Review } from '../../lib/growth/sales'
 
 import { axes, conditions } from '../../lib/growth/review'
 
-type Props={onReview:(result:Review)=>void;busy:boolean;canRevise:boolean;marketing:boolean;notice:ReactNode;permitted:boolean}
+type Props={onReview:(result:Review)=>void;busy:boolean;canRevise:boolean;marketing:boolean;notice:ReactNode;permitted:boolean;guidance?:string}
 
 function nextField(form:HTMLFormElement){
   const unchecked=form.querySelector<HTMLInputElement>('input[type=checkbox]:not(:checked)')
@@ -15,7 +15,7 @@ function nextField(form:HTMLFormElement){
   if(target instanceof HTMLElement)target.focus()
 }
 
-export function QualityReview({onReview,busy,canRevise,marketing,notice,permitted}:Props) {
+export function QualityReview({onReview,busy,canRevise,marketing,notice,permitted,guidance}:Props) {
   const team=marketing?'集客':'営業'
   const [problem,setProblem]=useState('')
   const [count,setCount]=useState(0)
@@ -92,7 +92,9 @@ export function QualityReview({onReview,busy,canRevise,marketing,notice,permitte
       <legend>{team}に戻す前の確認 <small aria-live="polite">{count} / {conditions.length} 項目</small></legend>
       <details>
         <summary>判断に使う情報を見る</summary>
-        <p>模擬相談の紙カップは350ml。案内に使えるのは{marketing?'購入目的':'相談の目的'}と容量のみです。写真やロゴは使わず、確定していない料金・納期・製造条件は約束しません。</p>
+        {guidance?<p>{guidance}</p>:(
+          <p>模擬相談の紙カップは350ml。案内に使えるのは{marketing?'購入目的':'相談の目的'}と容量のみです。写真やロゴは使わず、確定していない料金・納期・製造条件は約束しません。</p>
+        )}
       </details>
       <p className="proposal-keys">スペースで確認、数字の1〜5で評価すると次の欄に進みます。</p>
       {conditions.map(([name,label])=><label key={name}>

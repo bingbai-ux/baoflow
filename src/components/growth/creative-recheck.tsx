@@ -198,6 +198,7 @@ export function CreativeRecheck({lookupAction,submitAction}:Props){
           </div>}
           {step!=='ready'&&<div hidden={step!=='review'}>
             <QualityReview onReview={select} busy={busy||step!=='review'} canRevise={false} marketing permitted
+              guidance="前回の指摘と改稿後の本文を照合してください。確認できない条件があれば、理由を添えて保留にします。"
               notice={<p className="proposal-help">修正依頼は1回までです。さらに修正が必要なときは理由を添えて保留にします。次の画面で結果を確定します。</p>}/>
           </div>}
           {step==='confirm'&&decision&&<>

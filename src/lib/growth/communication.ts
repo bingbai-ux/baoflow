@@ -19,13 +19,30 @@ type Audience=Readonly<{recipientId:string;attachments:readonly string[]} & (
   {party:'factory';purpose:'order';language:'zh';orderId:string}
 )>
 type Message=Readonly<{id:string;updatedAt:string}>
-type Attempt=Readonly<{id:string;revision:number}>
+// #9 public.phase1_talk_receipts.id + revision. Only an accepted
+// attempt has communication_id -> public.deal_communications.id.
+type Attempt=Readonly<{id:string;revision:number;communication_id:string|null}>
+// Private bao_talk.requests.id, receipt_id -> phase1_talk_receipts.id,
+// provider_id unique. Staff cannot query bao_talk or infer delivery from
+// a provider ID. There is no delivery-event table in #9: resultRef, state
+// and at require the independent issuer's own record, never a local guess.
+type Delivery=Readonly<{
+  request:Readonly<{id:string;receipt_id:string;provider_id:string}>
+  result:Readonly<{provider_id:string;resultRef:string;state:'delivered'|'undelivered';at:number}>
+}>
+// Reply id is the inbound deal_communications.id. inbound_mails.email_id
+// identifies the received mail, NOT the outbound provider_id. #9 records
+// no message-to-request or link-to-post FK. Only the verified attribution
+// owner may supply receipt_id or linkId; timestamps alone never match.
+type Reply=Message & Readonly<{matchedBy:string} & (
+  {channel:'email';receipt_id:string;inbound:{id:string;email_id:string}}|
+  {channel:'link';linkId:string}
+)>
 type Evidence=Readonly<{
   key:Key;version:number;invalidated:AbortSignal;permission:'allowed'|'stopped'|'unknown'
   approved:Audience;recorded:Audience
   linkId:string|null;attempt:Attempt|null;manual:Message|null
-  arrival:(Attempt & {state:'delivered'|'undelivered';at:number})|null
-  reply:(Message & {matchedBy:string})|null
+  arrival:Delivery|null;reply:Reply|null
 }>
 
 // Bind salesResult to the existing workflow.inbox under this same login.
@@ -47,6 +64,40 @@ function instant(value:string){
   check(typeof value==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$/.test(value)&&
     new Date(value.slice(0,10)).toISOString().slice(0,10)===value.slice(0,10)&&validTime(Date.parse(value)))
   return Date.parse(value)
+}
+
+// Server-side sources only. Supply the result as AssignedSales.communication.
+// Omit the issuer while unavailable: the independently attributed receipt
+// can still be read, without producing a delivery assertion or a retry.
+export type CommunicationSources=Readonly<{
+  attribution(key:Key):Promise<Omit<Evidence,'arrival'>|null>
+  delivery?(key:Key,attempt:Attempt):Promise<(Delivery & {invalidated:AbortSignal})|null>
+}>
+export function bindCommunicationRecords(source:CommunicationSources):CommunicationReader['original']{
+  const {attribution,delivery}=source
+  return async key=>{
+    check(typeof window==='undefined'&&source.attribution===attribution)
+    const record=await attribution.call(source,structuredClone(key))
+    if(!record||!same(record.key,key)||record.permission!=='allowed')return null
+    const {invalidated,attempt,approved,recorded}=record
+    requireActive(invalidated)
+    check(same(approved,recorded)&&source.attribution===attribution&&source.delivery===delivery)
+    if(!delivery||!attempt?.communication_id)return {...record,arrival:null}
+    check(canonicalId(attempt.id)&&canonicalId(attempt.communication_id)&&
+      Number.isSafeInteger(attempt.revision)&&attempt.revision>0)
+    const stamp=stableRecord(record)
+    const fact=await delivery.call(source,structuredClone(key),structuredClone(attempt))
+    requireActive(invalidated)
+    check(source.attribution===attribution&&source.delivery===delivery&&record.invalidated===invalidated&&
+      stamp===stableRecord(record))
+    if(!fact)return {...record,arrival:null}
+    requireActive(fact.invalidated)
+    return {...record,arrival:{request:fact.request,result:fact.result},
+      invalidated:AbortSignal.any([invalidated,fact.invalidated])}
+  }
+}
+function reference(value:string){
+  return typeof value==='string'&&value.length>0&&value===value.trim()&&!/[\p{Cc}]/u.test(value)
 }
 
 async function scope(reader:CommunicationReader,actorId:string,dealId:string){
@@ -102,16 +153,22 @@ async function history(db:Session['db'],file:Evidence){
       .select('id,deal_id,revision,party,factory_id,status,created_at,created_by,finished_at,communication_id')
       .eq('deal_id',dealId).eq('id',attempt.id).maybeSingle()
     check(!error&&r?.id===attempt.id&&r.deal_id===dealId&&r.created_by===actorId&&r.revision===latest.revision&&
-      r.party===a.party&&r.factory_id===latest.factoryId&&r.status===latest.state&&instant(r.created_at)===instant(latest.at)&&
+      r.communication_id===attempt.communication_id&&r.party===a.party&&r.factory_id===latest.factoryId&&
+      r.status===latest.state&&instant(r.created_at)===instant(latest.at)&&
       (r.status==='attempting'?r.finished_at===null:instant(r.finished_at)>=instant(r.created_at)&&instant(r.finished_at)<=now))
     if(r.status==='accepted'){
       check(canonicalId(r.communication_id)&&manual?.id!==r.communication_id)
       acceptedAt=instant(r.finished_at)
     }else check(r.communication_id===null)
   }else check(!latest||(instant(latest.at)<receivedAt&&latest.state==='accepted'))
-  if(arrival!==null)check(attempt&&acceptedAt!==null&&arrival.id===attempt.id&&arrival.revision===attempt.revision&&
-    ['delivered','undelivered'].includes(arrival.state)&&validTime(arrival.at)&&arrival.at>=acceptedAt&&arrival.at<=now)
-  if(reply!==null)check(reply.matchedBy===actorId&&reply.id!==manual?.id)
+  if(arrival!==null){
+    const {request,result}=arrival
+    check(attempt&&acceptedAt!==null&&canonicalId(request.id)&&request.receipt_id===attempt.id&&
+      reference(request.provider_id)&&request.provider_id.length<=200&&result.provider_id===request.provider_id&&
+      reference(result.resultRef)&&['delivered','undelivered'].includes(result.state)&&
+      validTime(result.at)&&result.at>=acceptedAt&&result.at<=now)
+  }
+  if(reply!==null)check(reply.matchedBy===actorId&&reply.id!==manual?.id&&reply.id!==attempt?.communication_id)
   for(const item of [manual,reply]){
     if(item===null)continue
     check(canonicalId(item.id))
@@ -123,12 +180,23 @@ async function history(db:Session['db'],file:Evidence){
       (r.delivery===null||Array.isArray(r.delivery)&&r.delivery.length===0))
     if(item===manual)check(r.author_user_id===actorId&&(r.author_role==='staff'||r.author_role===a.party)&&
       ['phone','meeting','wechat','email'].includes(r.channel))
-    else check(r.author_user_id===null&&r.author_role===a.party&&
-      (r.channel==='email'&&acceptedAt!==null&&instant(r.occurred_at)>=acceptedAt||
-       r.channel==='link'&&a.party==='factory'&&linkId!==null&&
-         instant(r.occurred_at)>=linkFrom&&instant(r.occurred_at)<expiresAt))
+    else{
+      check(reply&&item===reply&&r.author_user_id===null&&r.author_role===a.party&&r.channel===reply.channel)
+      if(reply.channel==='email'){
+        const {inbound}=reply
+        check(attempt&&acceptedAt!==null&&reply.receipt_id===attempt.id&&instant(r.occurred_at)>=acceptedAt&&
+          canonicalId(inbound.id)&&reference(inbound.email_id))
+        const {data:mail,error}=await db.from('inbound_mails')
+          .select('id,email_id,deal_id,party,communication_id,received_at')
+          .eq('deal_id',dealId).eq('party',a.party).eq('communication_id',item.id).maybeSingle()
+        check(!error&&mail?.id===inbound.id&&mail.email_id===inbound.email_id&&mail.deal_id===dealId&&
+          mail.party===a.party&&mail.communication_id===item.id&&
+          instant(mail.received_at)>=acceptedAt&&instant(mail.received_at)<=now)
+      }else check(reply.channel==='link'&&a.party==='factory'&&linkId!==null&&reply.linkId===linkId&&
+        instant(r.occurred_at)>=linkFrom&&instant(r.occurred_at)<expiresAt)
+    }
   }
-  return {expiresAt,record:{link,submission:attempt?latest!.state:null,arrival:arrival?.state??null,
+  return {expiresAt,record:{link,submission:attempt?latest!.state:null,arrival:arrival?.result.state??null,
     reply:reply?'matched':null,manual:manual?'recorded':null}} as const
 }
 
