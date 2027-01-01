@@ -1,7 +1,7 @@
 import { validQuantity } from '../process/offer-format'
 import { reviewCart, type CartEntry, type Shop } from './checkout'
 import { isRecord, validSelection } from './draft'
-import { amount, sum } from './forecast'
+import { amount, quantityFor, sum, type Usage } from './forecast'
 
 // A single synthetic shop supplies the buyer, artwork, destination, rates and
 // current quote for BOTH alternatives. No supplier order, invoice or reservation.
@@ -14,6 +14,10 @@ export type PurchasePeriod = Readonly<{
   repeats: readonly Repeat[] // one direct receipt per chosen month, in order
   stored: Stored
 }>
+
+// Use the same optional input as comparePeriod, independently of permission
+// to retain or reuse a statement for replenishment. Never combine both inputs.
+type ProjectedPeriod = Omit<PurchasePeriod,'demand'> & Readonly<{usage:Usage}>
 
 const hold = (reason: string) => ({ state: 'quote', reason } as const)
 const instant = (n: number) => Number.isSafeInteger(n) && Number.isFinite(new Date(n).getTime())
@@ -125,27 +129,49 @@ function simulate(shop: Shop, period: PurchasePeriod, calendar: string[], stored
     firstShortageMonth:rows.find(r=>r.shortage)?.month ?? null} as const
 }
 
-export function comparePurchases(shop: Shop, period: PurchasePeriod) {
+export function comparePurchases(shop: Shop, period: PurchasePeriod | ProjectedPeriod) {
   if (!validDeadline(shop.offer.price?.expiresAt)) return hold('価格の有効期限と時差を確認してください')
   if (!instant(shop.nowMs) ||
       typeof period?.firstMonth !== 'string' || (shop.storage && shop.storage.validFromMs > shop.nowMs) ||
       !/^[1-9]\d{3}-(0[1-9]|1[0-2])$/.test(period?.firstMonth) ||
       !validQuantity(period.months) || period.months > 12 || !amount(period.openingUnits) ||
       !validQuantity(period.totalUnits) || sum(period.openingUnits,period.totalUnits) == null ||
-      !Array.isArray(period.demand) || period.demand.length !== period.months ||
-      !Array.from(period.demand).every(validQuantity) || sum(...period.demand) == null ||
       !Array.isArray(period.repeats) || period.repeats.length < 2 || period.repeats.length > period.months)
     return hold('同じ見積、総数量、開始在庫と全月の需要を確認してください')
-  if (!isRecord(period,['firstMonth','months','openingUnits','totalUnits','demand','repeats','stored']))
-    return hold('比較条件を確認してください')
+  const keys = ['firstMonth','months','openingUnits','totalUnits','repeats','stored']
+  let schedule: PurchasePeriod
+  let forecast: Readonly<{ source:'declared-estimate'; scope:'all-sites'; daysPerMonth:30; required:number }> | undefined
+  if ('usage' in period) {
+    if (!isRecord(period,[...keys,'usage']) || !isRecord(period.usage,['text','period']))
+      return hold('比較条件を確認してください')
+    const {firstMonth,months,openingUnits,totalUnits,repeats,stored,usage} = period
+    const rate = {text:usage.text,period:usage.period}
+    const demand: number[] = []
+    let required = 0
+    // Differences of cumulative ceilings preserve the final quantity even
+    // when a positive fractional rate needs no additional unit in a month.
+    for (let i=1;i<=months;i++) {
+      const cumulative = quantityFor(rate,i,'month')
+      if (cumulative == null) return hold('全拠点の使用量と期間を確認してください')
+      demand.push(cumulative-required)
+      required = cumulative
+    }
+    schedule = {firstMonth,months,openingUnits,totalUnits,repeats,stored,demand}
+    forecast = {source:'declared-estimate',scope:'all-sites',daysPerMonth:30,required}
+  } else {
+    if (!isRecord(period,[...keys,'demand']) || !Array.isArray(period.demand) ||
+        period.demand.length !== period.months || !Array.from(period.demand).every(validQuantity) ||
+        sum(...period.demand) == null) return hold('比較条件と全月の需要を確認してください')
+    schedule = period
+  }
   const [year,month] = period.firstMonth.split('-').map(Number)
   if (year === 9999 && month + period.months > 13) return hold('比較期間を確認してください')
   const calendar = Array.from({length:period.months},(_,i) =>
     new Date(Date.UTC(year,month-1+i,1)).toISOString().slice(0,7))
-  const repeated = simulate(shop,period,calendar,false)
+  const repeated = simulate(shop,schedule,calendar,false)
   if (repeated.state === 'quote') return repeated
-  const stored = simulate(shop,period,calendar,true)
+  const stored = simulate(shop,schedule,calendar,true)
   if (stored.state === 'quote') return stored
   return {state:'estimate',receipt:'JST-month-end-after-demand',unmet:'not-backordered',
-    totalUnits:period.totalUnits,openingUnits:period.openingUnits,repeated,stored} as const
+    totalUnits:period.totalUnits,openingUnits:period.openingUnits,repeated,stored,...(forecast ? {forecast} : {})} as const
 }

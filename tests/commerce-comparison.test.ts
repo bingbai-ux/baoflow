@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { selectLine, type Shop } from '../src/lib/commerce/checkout'
+import { comparePeriod, selectLine, type Shop } from '../src/lib/commerce/checkout'
 import { comparePurchases, type PurchasePeriod } from '../src/lib/commerce/period'
 import { sampleChoices, sampleShop } from './fixtures/commerce'
 import { storageShop } from './fixtures/commerce-storage'
@@ -107,6 +107,40 @@ test('two independent invoices round tax separately, not once on the combined su
   const wrong = {...source,offer:{...source.offer,price:{...prices,tiers:
     tiers.map(row=>row.quantity === 5000 ? {...row,grossJpy:132001} : row)}}}
   held(schedule(wrong),wrong)
+})
+
+test('全拠点の任意使用量 | 数量比較と同じ累計を使い、小口と保管の出庫・料金を需要で置き換えない',()=>{
+  const source = exercise('m3')
+  const {demand,...period} = schedule(source)
+  const manual = comparePurchases(source,{...period,demand})
+  assert.equal(manual.state,'estimate')
+  assert.ok(!('forecast' in manual))
+  for (const usage of [{text:'80.01',period:'day'},{text:'2400.3',period:'month'}] as const) {
+    const selected = comparePeriod(source,usage,{length:period.months,period:'month'},
+      {planId:source.storage!.planId,payment:'card'})
+    assert.equal(selected.state,'candidate')
+    assert.equal(selected.required,9602)
+    assert.deepEqual(selected.line.selection,period.stored.entry.selection)
+    const result = comparePurchases(source,{...period,usage})
+    assert.equal(result.state,'estimate')
+    assert.deepEqual(result.forecast,{source:'declared-estimate',scope:'all-sites',daysPerMonth:30,required:selected.required})
+    for (const kind of ['stored','repeated'] as const) {
+      assert.deepEqual(result[kind].rows.map(row=>row.demand),[2401,2400,2400,2401])
+      assert.deepEqual([result[kind].rows[0].consumed,result[kind].rows[0].shortage],[1200,1201])
+      assert.deepEqual(result[kind].rows.map(row=>row.received),manual[kind].rows.map(row=>row.received))
+      assert.equal(result[kind].totalJpy,manual[kind].totalJpy)
+    }
+    assert.equal(result.stored.totalJpy,selected.total)
+    assert.deepEqual(result.stored.rows.map(row=>row.storageNetJpy),[3492,2305,1153,0])
+    assert.doesNotMatch(JSON.stringify(result),/80\.01|2400\.3|consentId|evidenceId/)
+  }
+  const tiny = comparePurchases(source,{...period,usage:{period:'month',text:'0.25'}})
+  assert.equal(tiny.state,'estimate')
+  assert.deepEqual(tiny.stored.rows.map(row=>row.demand),[1,0,0,0])
+  for (const text of ['','0','-1'])
+    assert.equal(comparePurchases(source,{...period,usage:{period:'day',text}}).state,'quote')
+  const mixed = {...period,demand,usage:{period:'day' as const,text:'80.01'}}
+  assert.equal(comparePurchases(source,mixed).state,'quote')
 })
 
 test('explicit monthly capacity contracts retain tax rounding and reject other periods or stale space',()=>{
