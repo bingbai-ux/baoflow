@@ -32,11 +32,11 @@ type Delivery=Readonly<{
 }>
 // Reply id is the inbound deal_communications.id. inbound_mails.email_id
 // identifies the received mail, NOT the outbound provider_id. #9 records
-// no message-to-request or link-to-post FK. Only the verified attribution
-// owner may supply receipt_id or linkId; timestamps alone never match.
+// no inbound-to-outbound mail FK. The private factory post identifies its
+// link, but not a purchase order. Neither can be inferred from timestamps.
 type Reply=Message & Readonly<{matchedBy:string} & (
   {channel:'email';receipt_id:string;inbound:{id:string;email_id:string}}|
-  {channel:'link';linkId:string}
+  {channel:'link';linkId:string;postId?:string}
 )>
 type Evidence=Readonly<{
   key:Key;version:number;invalidated:AbortSignal;permission:'allowed'|'stopped'|'unknown'
@@ -147,20 +147,60 @@ function reference(value:string){
 // original receipt. Each reader revokes its signal on correction or removal.
 type Version=Readonly<{revision:number;invalidated:AbortSignal}>
 type ReceiptMatch=Version & Readonly<{key:Key;attributionVersion:number;attempt:Attempt}>
+type FactoryOrderMatch=Version & Readonly<{
+  key:Key;attributionVersion:number;matchedBy:string;factoryId:string;orderId:string
+  linkId:string;communication_id:string;updatedAt:string
+}>
 export type CommunicationIssuers=Readonly<{
   attribution:CommunicationSources['attribution']
   // An order-specific issuer binds talk_links.id to the exact factory
   // post in deal_communications. It receives no expected IDs to echo.
-  linkMatch?(key:Key):Promise<Version & Readonly<{
-    key:Key;attributionVersion:number;matchedBy:string;factoryId:string;orderId:string
-    linkId:string;communication_id:string;updatedAt:string
-  }>|null>
+  linkMatch?(key:Key):Promise<FactoryOrderMatch & {readonly postId?:string}|null>
   dispatch(key:Key):Promise<ReceiptMatch & {request:Delivery['request']}|null>
   outcome(providerId:string):Promise<Version & {result:Delivery['result']}|null>
   match(key:Key):Promise<ReceiptMatch & Readonly<{
     matchedBy:string;mail:{id:string;email_id:string;communication_id:string};updatedAt:string
   }>|null>
 }>
+
+// Server only. The independent order decision supplies the public message
+// ID. Only an authorised holder of #9 bao_files.replies can resolve its
+// unique message FK. Do not pass it the expected link or purchase order.
+export type FactoryReplyRecords=Readonly<{
+  order(key:Key):Promise<FactoryOrderMatch|null>
+  post(key:Key,communicationId:string):Promise<Readonly<{
+    id:string;link_id:string;deal_id:string;message:string|null;invalidated:AbortSignal
+  }>|null>
+}>
+
+export function bindFactoryLinkMatch(records:FactoryReplyRecords):NonNullable<CommunicationIssuers['linkMatch']>{
+  const {order,post}=records
+  const current=()=>check(typeof window==='undefined'&&records.order===order&&records.post===post&&
+    typeof order==='function'&&typeof post==='function')
+  return async key=>{
+    current()
+    const decision=await order.call(records,structuredClone(key))
+    current()
+    if(decision===null)return null
+    const {invalidated,communication_id,linkId,matchedBy,orderId,factoryId,attributionVersion,revision,updatedAt}=decision
+    const stamp=stableRecord(decision)
+    requireActive(invalidated)
+    check(same(decision.key,key)&&matchedBy===key.actorId&&
+      [matchedBy,key.target.dealId,orderId,factoryId,linkId,communication_id].every(canonicalId)&&
+      [revision,attributionVersion].every(n=>Number.isSafeInteger(n)&&n>0))
+    const row=await post.call(records,structuredClone(key),communication_id)
+    current()
+    requireActive(invalidated)
+    check(decision.invalidated===invalidated&&stableRecord(decision)===stamp)
+    if(row===null)return null
+    requireActive(row.invalidated)
+    check(canonicalId(row.id)&&row.deal_id===key.target.dealId&&row.link_id===linkId)
+    if(row.message===null)return null
+    check(row.message===communication_id)
+    return {key:decision.key,matchedBy,orderId,factoryId,linkId,communication_id,updatedAt,
+      attributionVersion,revision,postId:row.id,invalidated:AbortSignal.any([invalidated,row.invalidated])}
+  }
+}
 
 type ReceiptSource=Pick<CommunicationIssuers,'attribution'|'linkMatch'> & {dispatch?:never;outcome?:never;match?:never}
 export function bindIssuedCommunication(source:CommunicationIssuers|ReceiptSource):CommunicationReader['original']{
@@ -233,8 +273,11 @@ export function bindIssuedCommunication(source:CommunicationIssuers|ReceiptSourc
             const audience=approved.approved
             check(audience.party==='factory'&&audience.orderId===row.orderId&&
               audience.recipientId===row.factoryId&&canonicalId(row.communication_id))
+            // Pin the private request identity across both inbox reads.
+            if(row.postId!==undefined)check(canonicalId(row.postId))
             post={key:row.key,revision:row.revision,attributionVersion:row.attributionVersion,invalidated:row.invalidated,
-              reply:{channel:'link',linkId:row.linkId,id:row.communication_id,updatedAt:row.updatedAt,matchedBy:row.matchedBy}}
+              reply:{channel:'link',linkId:row.linkId,id:row.communication_id,updatedAt:row.updatedAt,matchedBy:row.matchedBy,
+                ...(row.postId===undefined?{}:{postId:row.postId})}}
           }
           active()
         }

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { bindCommunicationRecords,bindIssuedCommunication,createCommunicationInbox, type CommunicationGuard, type CommunicationIssuers, type CommunicationReader, type CommunicationSources } from '../src/lib/growth/communication'
+import { bindCommunicationRecords,bindFactoryLinkMatch,bindIssuedCommunication,createCommunicationInbox,
+  type CommunicationGuard, type CommunicationIssuers, type CommunicationReader, type CommunicationSources,
+  type FactoryReplyRecords } from '../src/lib/growth/communication'
 import { createSalesCase } from '../src/lib/growth/sales-case'
 import { bindSalesFollow } from '../src/lib/growth/sales-follow'
 import type { SalesRuntime } from '../src/lib/growth/workflow'
@@ -628,7 +630,7 @@ test('受信原本 | 受付と別の発行元から本人の返信だけを照�
 test('営業受付 | 工場リンクと発注・投稿を独立照合。対応元なしはリンクのみ、版の変更や撤回時は非開示',async()=>{
   const session=exercise(),{s}=session
   const linkId=id(907),revoked=new AbortController()
-  // The stored factory post alone does not identify its originating link.
+  // The public message alone does not identify its originating link.
   s.evidence={...s.evidence,approved:factory,recorded:factory,linkId,
     reply:{channel:'link',id:id(910),updatedAt:date(41),matchedBy:actorId,linkId}}
   const attribution=async()=>({...s.evidence,reply:null})
@@ -644,11 +646,48 @@ test('営業受付 | 工場リンクと発注・投稿を独立照合。対応�
   }}
   const {read}=salesDesk(session,source)
   assert.deepEqual(await read(),link)
+  // Synthetic projections from the private reply holder and the separate
+  // order issuer. Neither one alone certifies a factory reply.
+  const stop=new AbortController()
+  const posted={id:id(971),link_id:linkId,deal_id:dealId,message:id(910),invalidated:stop.signal}
+  let post:Awaited<ReturnType<FactoryReplyRecords['post']>>=posted,lookups=0,replace=false
+  const linkMatch=bindFactoryLinkMatch({
+    order:source.linkMatch!,
+    async post(scope,message){
+      assert.deepEqual([scope,message],[key,id(910)])
+      lookups++
+      return replace?{...posted,id:id(971+lookups)}:post
+    },
+  })
+  const joined=salesDesk(session,{attribution,linkMatch})
+  assert.deepEqual(await joined.read(),link)
+  assert.equal(lookups,0)
   record=issued
+  post=null
+  assert.deepEqual(await joined.read(),link)
+  post={...posted,message:null}
+  assert.deepEqual(await joined.read(),link)
+  for(const change of [{message:id(972)},{link_id:id(973)},{deal_id:id(974)}]){
+    post={...posted,...change}
+    assert.deepEqual(await joined.read(),denied)
+  }
+  post=posted
+  replace=true
+  assert.deepEqual(await joined.read(),denied)
+  replace=false
+  assert.deepEqual(await joined.read(),{...link,history:{...link.history,reply:'matched'}})
+  const review=await session.reader.salesResult(dealId)
+  assert.ok(review.state==='recorded')
+  const guards:CommunicationGuard[]=[]
+  assert.ok(await joined.inbox(session.identify).guidance(dealId,review,g=>guards.push(g)))
+  stop.abort()
+  assert.equal(guards[0].current(),false)
+  assert.deepEqual(await joined.read(),denied)
   assert.deepEqual(await read(),{...link,history:{...link.history,reply:'matched'}})
   const before=reads
   s.owner=reviewer.actorId
   assert.deepEqual(await read(),{state:'hold',action:null})
+  assert.deepEqual(await joined.read(),{state:'hold',action:null})
   assert.equal(reads,before)
   s.owner=actorId
   for(const change of [{orderId:id(921)},{factoryId:id(922)},{linkId:id(923)},{communication_id:id(924)},
