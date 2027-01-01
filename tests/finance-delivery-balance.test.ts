@@ -384,14 +384,22 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
     const issued=issuedPurchaseSupply(purchase,async name=>{
       const part=name==='permission'?{record:{buyer,stopped:false,authority}}:await owners[name](purchase)
       return part&&{rows:[{purchase,records:{[name]:part.record}}],invalidated}
-    },async()=>{declarationReads++;return current})
+    },async(owner,master)=>{
+      declarationReads++
+      assert.deepEqual(owner,buyer)
+      assert.deepEqual(master,{product,packing})
+      return current
+    })
     const forecast=(viewer=actor,hook?:Hook)=>readPurchaseSupply(local(indexed(),hook,viewer).db,
       ref.dealId,purchase.orderId,issued.from,issued.records)
     assert.deepEqual(await forecast(uuid(92)),held)
     authority.allSitesPool=false
     assert.deepEqual(await forecast(),held)
-    assert.equal(declarationReads,0)
     authority.allSitesPool=true
+    authority.consentRevision++
+    assert.deepEqual(await forecast(),held)
+    authority.consentRevision--
+    assert.equal(declarationReads,0,'no declaration read before matching the retained consent and the shared shelf')
     assert.deepEqual(await forecast(),held)
     current={statement:declared,invalidated:withdrawn.signal}
     const projected=await forecast()

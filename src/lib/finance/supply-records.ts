@@ -4,7 +4,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { readPages } from '../supabase/read-pages'
 import { amount, check, id, instantNs, isoDay, stableSnapshot } from './check'
 import { readCurrentCaseSupply, readCurrentOrderSupply } from './delivery-balance'
-import type { InboundItem, PurchaseReplenishmentReader } from './replenishment'
+import { matchesPurchaseMaster, type InboundItem, type PurchaseReplenishmentReader } from './replenishment'
 import type { UsageStatement } from './usage'
 import { matchesStockMaster, sameHolding } from './warehouse'
 
@@ -17,7 +17,8 @@ type Read<T>=(purchase:Purchase)=>Promise<Readonly<{
 
 // Commerce supplies only the current declaration, never the purchase,
 // inventory scope or permission to use it. Resolve it again on every read.
-type ReadDeclaration=()=>Promise<Readonly<{statement:UsageStatement;invalidated:AbortSignal}>|null>
+type ReadDeclaration=(buyer:Report['buyer'],master:Report['master'])=>
+  Promise<Readonly<{statement:UsageStatement;invalidated:AbortSignal}>|null>
 
 // The stock item is not a SKU or a grant. Invalidate a projection on a
 // revision, withdrawal or a change to membership, even if later restored.
@@ -63,7 +64,7 @@ export function createSupplyReader(from:string,records:SupplyRecords):PurchaseRe
         count?.verified===true && amount(count.quantity) && id(count.evidenceId) && count.asOf===key.asOf &&
         instantNs(count.updatedAt)===instantNs(key.updatedAt) && plan.consentActive===true &&
         plan.consentId===a.consentId && [plan,count,adopted].every(row=>sameHolding(a,row)) &&
-        matchesStockMaster(master,offer) && adopted.orderId===key.orderId && adopted.variantId===key.variantId &&
+        matchesStockMaster(master,offer) && matchesPurchaseMaster(key,adopted,master) &&
         !guards.some(g=>g.aborted) && Date.now()<a.untilMs,reason)
       check(records.declaration===declaration,reason)
       let signal:Report['signal'],history:Plan['history']
@@ -72,9 +73,17 @@ export function createSupplyReader(from:string,records:SupplyRecords):PurchaseRe
       }else{
         // Only a single shared holding may use the all-sites rate. Never
         // read POS/dispatch instead of a missing or withdrawn declaration.
-        check(declaration && a.scope==='all-sites' && a.allSitesPool===true &&
-          a.record.source==='declared-estimate' && plan.asOf===key.asOf,reason)
-        const issued=await declaration()
+        const expected=a.record
+        check(declaration && a.scope==='all-sites' && a.allSitesPool===true && plan.asOf===key.asOf &&
+          expected.source==='declared-estimate' && expected.scope===a.scope &&
+          expected.clientId===a.clientId && expected.sku===a.sku && expected.specRevision===a.specRevision &&
+          expected.packingRevision===a.packingRevision && expected.unit===a.unit &&
+          expected.consentId===a.consentId && expected.consentRevision===a.consentRevision &&
+          expected.evidenceId===a.evidenceId,reason)
+        // Derive the lookup from the current permission and approved catalog.
+        // Never forward the shelf, sales assignment, price or expected rate.
+        const issued=await declaration({role:'client',clientId:buyer.clientId,actorId:buyer.actorId},
+          structuredClone({product:master.product,packing:master.packing}))
         check(issued && issued.invalidated instanceof AbortSignal && !issued.invalidated.aborted &&
           issued.statement?.source==='declared-estimate' && stableSnapshot(issued.statement)===stableSnapshot(a.record),reason)
         guards.push(issued.invalidated)

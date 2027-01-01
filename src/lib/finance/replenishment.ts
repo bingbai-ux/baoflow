@@ -1,3 +1,4 @@
+import { fitsProduct } from '../contracts/catalog'
 import type { OrderRef, Reservation } from '../contracts/operations'
 import type { ClientScope } from '../contracts/work'
 import { todayInJapan } from '../process/stages'
@@ -48,6 +49,18 @@ export interface PurchaseReplenishmentReader {
   }>)|null>
 }
 export type SupplyReader=ReplenishmentReader|PurchaseReplenishmentReader
+
+type CurrentSupply=NonNullable<Awaited<ReturnType<PurchaseReplenishmentReader['current']>>>
+// The grant and the warehouse need to point to the same approved item
+// before reading a customer's private declaration and again at use.
+export function matchesPurchaseMaster(ref:Purchase,adopted:CurrentSupply['adopted'],{product,packing}:Balance['master']){
+  return adopted.orderId===ref.orderId && adopted.variantId===ref.variantId &&
+    adopted.productReference===product.basis.reference && adopted.packingReference===packing.basis.reference &&
+    product.basis.kind==='approved' && packing.basis.kind==='approved' && fitsProduct(product,packing) &&
+    adopted.sku===product.sku && adopted.specRevision===product.specRevision && adopted.unit===product.unit &&
+    adopted.packingRevision===packing.packingRevision
+}
+
 const reason='担当、棚卸、使用量の同意と補充条件の最新版を確認してください'
 
 function balanceOf({item,requests,reserved,cartonsVerified,outbounds}:PurchaseRegister,
@@ -142,10 +155,7 @@ export async function prepareReplenishment(reader:SupplyReader,ref:Purchase,regi
       check(stableSnapshot(expected.sort(byId))===stableSnapshot([...data.itemLines].sort(byId)),reason)
     }
     const {adopted,master,plan}=data
-    check(sameHolding(adopted,plan) && adopted.orderId===ref.orderId && adopted.variantId===ref.variantId &&
-      adopted.productReference===master.product.basis.reference &&
-      adopted.packingReference===master.packing.basis.reference &&
-      master.product.basis.kind==='approved' && master.packing.basis.kind==='approved',reason)
+    check(sameHolding(adopted,plan) && matchesPurchaseMaster(ref,adopted,master),reason)
     return structuredClone(data)
   }
   const start=nowMs()
