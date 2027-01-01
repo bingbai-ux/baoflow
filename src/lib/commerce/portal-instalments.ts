@@ -69,15 +69,25 @@ function viewedInvoice(packetId:string,context:unknown):ViewedInvoice|null{
   return id(deal_id)&&id(client_id)?{...invoice,clientId:client_id,dealId:deal_id}:null
 }
 
-// Use only the context already resolved on the server for this document.
-// Neither its bank details nor payment references go to any publisher.
+// Both portal routes re-read the payment record on this buyer's session.
+// A document opened before a report or refund cannot certify today's balance.
+// Never forward bank details or payment references to a publisher.
+function paymentReader(db:Database,invoiceId:string){
+  return async()=>{
+    const {data,error}=await db.rpc('client_finance_context',{p_packet_id:invoiceId,p_token:null})
+    return error?null:viewedInvoice(invoiceId,data)
+  }
+}
+
 export async function readInvoiceInstalments(db:Database,packetId:string,context:unknown,
   records:IssuedInstalmentSources|null,displayed?:string){
   if(typeof window!=='undefined'||!records)return held
   try{
     const viewed=viewedInvoice(packetId,context)
     if(!viewed)return held
-    const result=await readAssigned(db,{invoiceId:viewed.invoiceId},{issued:true,source:records,viewed},displayed)
+    const {invoiceId}=viewed
+    const result=await readAssigned(db,{invoiceId},{issued:true,source:records,
+      viewed:{...viewed,read:paymentReader(db,invoiceId)}},displayed)
     if(result.state==='read'&&stableStamp([viewedInvoice(packetId,context)])!==stableStamp([viewed]))return held
     return result
   }catch{return held}
@@ -94,10 +104,7 @@ export async function readPaymentInstalments(db:Database,dealId:string,document:
     if(packet?.stage!=='invoice')return held
     const invoiceId=packet.id
     return await readAssigned(db,dealId,{issued:true,source:records,viewed:{
-      invoiceId,dealId,async read(){
-        const {data,error}=await db.rpc('client_finance_context',{p_packet_id:invoiceId,p_token:null})
-        return error?null:viewedInvoice(invoiceId,data)
-      },
+      invoiceId,dealId,read:paymentReader(db,invoiceId),
     }},displayed)
   }catch{return held}
 }

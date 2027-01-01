@@ -229,9 +229,10 @@ function orderKey({clientId,dealId,agreementId,seq,offerId,round,orderRevision}:
 export type ViewedInvoice=Readonly<{invoiceId:string;documentId:string;clientId?:string;dealId?:string
   number:string;dueOn:string;line:Visible['pair']['line']}>
 
-// The signed-in case list only has a pointer. Resolve the payment details
-// on this same session once the original case and packet are authenticated.
-type InvoiceCheck=ViewedInvoice|Readonly<{invoiceId:string;dealId:string;read():Promise<ViewedInvoice|null>}>
+// The case list only has a pointer. The invoice route also pins the exact
+// document the buyer opened. Both resolve payment on the authenticated session.
+type InvoiceCheck=(ViewedInvoice|Readonly<{invoiceId:string;dealId:string}>) &
+  Readonly<{read():Promise<ViewedInvoice|null>}>
 
 export async function readCustomerInstalments(db:Parameters<typeof currentInvoice>[0],target:Parameters<typeof currentInvoice>[1],
   source:InvoiceInstalments|InvoiceInstalmentRecords|null,displayed?:string,viewed?:InvoiceCheck){
@@ -242,10 +243,12 @@ export async function readCustomerInstalments(db:Parameters<typeof currentInvoic
     const paymentMatches=async()=>{
       const {pair}=visible
       if(!viewed||viewed.invoiceId!==pair.invoiceId||(viewed.dealId!==undefined&&viewed.dealId!==dealId))return false
-      const view='read' in viewed?await viewed.read():viewed
-      return view&&'dueOn' in pair&&!!pair.dueOn&&view.dueOn===pair.dueOn&&view.number===pair.invoiceNumber&&
+      const matches=(view:ViewedInvoice|null)=>view&&'dueOn' in pair&&!!pair.dueOn&&
+        view.dueOn===pair.dueOn&&view.number===pair.invoiceNumber&&
         (view.dealId===undefined||view.dealId===dealId)&&(view.clientId===undefined||view.clientId===owner.clientId)&&
         view.invoiceId===pair.invoiceId&&view.documentId===pair.originals[1]&&same(view.line,pair.line)
+      if('documentId' in viewed&&!matches(viewed))return false
+      return matches(await viewed.read())
     }
     if(viewed&&!await paymentMatches())return held
     const entry=await source.link(owner,dealId)
