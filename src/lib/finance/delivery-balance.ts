@@ -287,6 +287,12 @@ async function byPurchase(db:SupabaseClient,dealId:string,orderId:string,
   try{
     check(id(orderId) && stockId.test(orderId) && isoDay(today),reason)
     if(arrivals)check(id(dispatchFrom) && isoDay(dispatchFrom) && dispatchFrom<today,reason)
+    // Record-backed readers are always live. Apply the same Tokyo cutoff
+    // as readCaseSupply even when the caller specifies a dispatch window.
+    if(reader?.source==='record'){
+      observedAt??=new Date().toISOString()
+      check(today===todayInJapan() && reader.from===dispatchFrom,reason)
+    }
     const {ref,actor,revision}=await salesAgreement(db,dealId)
     return await orderStock(db,ref,today,{actor,orderId,revision,arrivals,reader,observedAt},dispatchFrom)
   }catch{return {state:'held'} as const}

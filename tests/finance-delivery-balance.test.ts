@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
-import { readCurrentOrderSupply, readDeliveryBalance, readOrderStock, readOrderStockByPurchase, readOrderSupplyByPurchase } from '../src/lib/finance/delivery-balance'
+import { readCurrentOrderSupply, readDeliveryBalance, readOrderStock, readOrderStockByPurchase, readOrderSupplyByPurchase,
+  readReplenishmentByPurchase } from '../src/lib/finance/delivery-balance'
 import { createSupplyReader, readCaseSupply, readPurchaseSupply, type PurchaseSupplyRecords,
   type SupplyRecords } from '../src/lib/finance/supply-records'
 import { carton, paperCup } from './fixtures/standard-cup'
@@ -282,11 +283,11 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
   const grant=new AbortController()
   let used=4,eta='2027-01-08',version=1,reported=false,allowed=true,verified=true
   let confidence:'tentative'|'confirmed'='confirmed'
-  let otherOrder=false,usageReads=0
+  let otherOrder=false,usageReads=0,recordedAt='2027-01-06T15:01:00Z'
   const invalidated=grant.signal
   const entries=()=>{
     const common={...holding,consentId:'grant',consentRevision:1,evidenceId:'usage',revision:version,
-      recordedAt:'2027-01-06T15:01:00Z',scope:'stock-item',from:received,through:'2027-01-06'} as const
+      recordedAt,scope:'stock-item',from:received,through:'2027-01-06'} as const
     const signal=reported?{...common,source:'dispatch-estimate' as const,quantity:10,ids:[uuid(11)],
       complete:true,returnsExcluded:true,transfersExcluded:true,assumption:'same-pace' as const}:
       {...common,source:'pos' as const,quantity:4+used,ids:['first','second']}
@@ -505,6 +506,48 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
       assert.deepEqual(await readSplit((name,n)=>{
         if(name==='inbound_shipments' && n===3)replacement.status='cancelled'
       }),held)
+
+      // Reopen the original plan without the race. Six are now received
+      // on the replacement, the cancelled six and the old ETA cannot count.
+      const receiptAt=today+'T00:16:00+09:00'
+      Object.assign(replacement,{status:'received',updated_at:receiptAt,received_at:receiptAt,received_by:actor})
+      last.received_quantity=6
+      s.inventory_transactions.push({...s.inventory_transactions[0],id:uuid(75),quantity_delta:6,
+        occurred_on:'2027-01-06',created_at:receiptAt})
+      Object.assign(s.inventory_items[0],{quantity_on_hand:26,updated_at:receiptAt})
+      timed.warehouse=async purchase=>{
+        const row=await a.warehouse(purchase)
+        return row && {...row,record:{...row.record,count:{...row.record.count,quantity:26,updatedAt:receiptAt}}}
+      }
+      assert.deepEqual(await readSplit(),held) // original confirmation still counts six in transit
+      confirmations.pop()
+      const afterReceipt=async()=>{
+        const result=await readSplit()
+        assert.equal(result.state,'read')
+        assert.deepEqual(result.orders[1],view.orders[1])
+        const {stock,replenishment:p}=result.orders[0]
+        assert.ok(p?.inbound)
+        assert.deepEqual([stock.received,stock.onHand,p.counted,p.available,p.inbound.remaining,p.inbound.cancelledCount,
+          p.inbound.confirmed,p.arrivals.map(x=>x.quantity),p.canOrder,p.canSend],[36,26,26,22,4,1,4,[4],false,false])
+        return [p.usage.consumed,p.stockoutOn,p.reorderBy,p.quantity]
+      }
+      assert.deepEqual(await afterReceipt(),[8,'2027-01-13','2027-01-10',8])
+      const saved={used,version,recordedAt}
+      try{
+        used=12;version++
+        recordedAt=new Date(Date.now()+1000).toISOString()
+        // The correction arrives between observing stock and reading usage.
+        assert.deepEqual(await readSplit((table,n)=>{
+          if(table==='inbound_shipments' && n===1)t.mock.timers.setTime(Date.parse(recordedAt))
+        }),held)
+        assert.deepEqual(await afterReceipt(),[16,'2027-01-10','2027-01-07',12])
+        used=20;version++
+        assert.deepEqual(await afterReceipt(),[24,'2027-01-09','2027-01-06',28])
+        timed.usage=async()=>null
+        assert.deepEqual(await readSplit(),held)
+      }finally{
+        used=saved.used;version=saved.version;recordedAt=saved.recordedAt
+      }
     })
     await suite.test('O04/O11 日本の午前0時に入庫。1時と10時の照会で予定から実在庫へ一度だけ移す',async()=>{
       const s=twoOrders(),arrived=s.inbound_shipments[1],stamp='2027-01-06T15:00:00Z'
@@ -605,6 +648,10 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
   }
   const first=await read()
   assert.ok(first)
+  // An explicit window for the same record-backed PO has the same Tokyo
+  // business day as the current view, even for a POS correction before 09:00.
+  assert.deepEqual(await readReplenishmentByPurchase(local(data,undefined,actor).db,
+    ref.dealId,uuid(4),today,received,reader),first)
   assert.deepEqual([first.source,first.counted,first.reserved,first.available,first.usage.consumed,
     first.stockoutOn,first.reorderBy,first.quantity,first.canOrder,first.canSend],
   ['record',20,4,16,8,'2027-01-13','2027-01-10',8,false,false])

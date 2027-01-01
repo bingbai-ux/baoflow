@@ -162,6 +162,9 @@ export async function prepareReplenishment(reader:SupplyReader,ref:Purchase,regi
     plan.unit===ref.unit && plan.consentActive===true && count.verified===true &&
     id(count.evidenceId) && count.asOf===ref.asOf && instantNs(count.updatedAt)===instantNs(ref.updatedAt) &&
     sameHolding(plan,count) && signal && (signal.source==='declared-estimate' || signal.from===ref.from),reason)
+  // A correction recorded after the stock observation belongs to the
+  // next read, even when all usage owners already agree on its revision.
+  if(observedAt)check(instantNs(signal.recordedAt)<=instantNs(observedAt),reason)
   const verified=first.source==='record' && first.itemLines!==undefined
   const {scheduled,inbound,held}=checkArrivals(register,ref,plan,verified)
   const todayReceipt=verified?register.todayReceipt:undefined
