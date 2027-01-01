@@ -1,7 +1,7 @@
 import type { ClientScope } from '../contracts/work'
 import { validQuantity } from '../process/offer-format'
 import { supplyToday } from '../process/supply-terms'
-import { stableStamp } from './checkout'
+import { sameBuyer, stableStamp } from './checkout'
 import { initialReceiptStore, type InitialPublicationAuthority, type ReviewedQuotation } from './checkout-issuer'
 import { matchesCheckoutDelivery, type CheckoutPage, type CheckoutPublications } from './checkout-originals'
 import { createCheckoutPublications, type InitialCheckoutSources, type InitialCustomerQuotation, type InitialDecision } from './checkout-publications'
@@ -23,6 +23,8 @@ type Supply={
   factoryRead:boolean
   adoption:NonNullable<Awaited<ReturnType<Records['adoption']>>>
   delivery:NonNullable<Awaited<ReturnType<Records['delivery']>>>
+  pricing:NonNullable<Awaited<ReturnType<Records['pricing']>>>
+  rights:NonNullable<Awaited<ReturnType<Records['rights']>>>
 }
 
 function check(ok:unknown):asserts ok{if(!ok)throw Error('購入確認の原本と本人・会社の版を再確認してください')}
@@ -43,7 +45,8 @@ export function pinInitialCheckout(records:Records,authority:InitialPublicationA
       const pins=sessions.get(sql)?.pins
       check(pins)
       const first=await read(sql,owner,id)
-      if(!first)return null
+      if(first===null)return null
+      check(first)
       const version=stableStamp([first])
       const retain=(row:T)=>{
         const signal=row.invalidated
@@ -68,6 +71,7 @@ export function pinInitialCheckout(records:Records,authority:InitialPublicationA
   }
   const purchase=watch(records.purchase.bind(records)),issuance=watch(authority.issuance.bind(authority))
   const adoption=watch(records.adoption.bind(records))
+  const pricing=watch(records.pricing.bind(records)),rights=watch(records.rights.bind(records))
   const delivery=watch(records.delivery.bind(records)),factory=records.factory&&watch(records.factory.bind(records))
   const quotation=records.quotation&&watch(records.quotation.bind(records))
   const supply=new WeakMap<Sql,Supply>()
@@ -75,9 +79,13 @@ export function pinInitialCheckout(records:Records,authority:InitialPublicationA
   async function reviewed(sql:Sql,owner:ClientScope,id:string){
     const page=await purchase(sql,owner,id)
     const decision=page?.rows[0],review=decision?.review
-    if(!page||page.rows.length!==1||!decision||review?.purpose!=='purchase'||review.status!=='approved')return page
+    if(!page||page.rows.length!==1||!decision)return page
     const assignment={actorId:owner.actorId,clientId:owner.clientId,dealId:id}
-    check(decision.source==='record'&&stableStamp([decision.assignment,review.assignment])===stableStamp([assignment,assignment]))
+    check(decision.source==='record'&&stableStamp([decision.assignment])===stableStamp([assignment]))
+    if(review===null)return page
+    check(review&&stableStamp([review.assignment])===stableStamp([assignment])&&
+      (review.purpose==='purchase'||review.purpose==='quote')&&['approved','pending','withdrawn'].includes(review.status))
+    if(review.purpose!=='purchase'||review.status!=='approved')return page
     const quote={...page,rows:[{...decision,review:null}]}
     const {approval}=review
     const item=approval?.adopted[0],publishers=approval?.publishers
@@ -107,42 +115,60 @@ export function pinInitialCheckout(records:Records,authority:InitialPublicationA
     }
     const digest=await initialDecisionDigest(page.revision,decision)
     const grant=await issuance(sql,owner,id)
-    if(!grant||grant.purpose!=='initial-confirmation'||grant.decisionDigest!==digest||
-      !validDeadline(grant.validUntil)||host.now()>=Date.parse(grant.validUntil))return quote
     const {issuerId,inspectionEdition}=approval.inspection
-    if(stableStamp([grant.key])!==stableStamp([{...assignment,issuerId,inspectionEdition}]))return quote
-    const current=(row:CheckoutPage<unknown>,kind:'factory'|'delivery'|'quotation'|'adoption')=>
-      row.complete===true&&row.status==='approved'&&row.revision===approval.editions[kind]&&
-      validDeadline(row.validFrom)&&validDeadline(row.validUntil)&&Date.parse(row.validFrom)<=host.now()&&
-      host.now()<Date.parse(row.validUntil)
-    const matches=(row:Supply['factory']|Supply['delivery'],kind:'factory'|'delivery')=>
-      current(row,kind)&&row.rows.length===1&&
-      stableStamp([row.origin])===stableStamp([{issuerId:publishers[kind],factoryId,factoryReviewId}])
+    check(grant&&grant.purpose==='initial-confirmation'&&grant.decisionDigest===digest&&validDeadline(grant.validUntil)&&
+      stableStamp([grant.key])===stableStamp([{...assignment,issuerId,inspectionEdition}]))
+    if(host.now()>=Date.parse(grant.validUntil))return quote
+    const subject={assignment,dealUpdatedAt:decision.dealUpdatedAt,purpose:'purchase',reviewRevision:review.revision}
+    const assigned=(page:{subject:unknown})=>check(stableStamp([page.subject])===stableStamp([subject]))
+    const current=(row:CheckoutPage<unknown>,kind:keyof typeof approval.editions)=>{
+      check(row.complete===true&&['approved','pending','withdrawn'].includes(row.status)&&Array.isArray(row.rows)&&
+        validDeadline(row.validFrom)&&validDeadline(row.validUntil))
+      return row.status==='approved'&&row.revision===approval.editions[kind]&&
+        Date.parse(row.validFrom)<=host.now()&&host.now()<Date.parse(row.validUntil)
+    }
+    const matches=(row:Supply['factory']|Supply['delivery'],kind:'factory'|'delivery')=>{
+      assigned(row)
+      check(row.origin?.issuerId===publishers[kind]&&row.origin.factoryId===factoryId)
+      return current(row,kind)&&row.rows.length===1&&
+        stableStamp([row.origin])===stableStamp([{issuerId:publishers[kind],factoryId,factoryReviewId}])
+    }
     const answer=await factory(sql,owner,id)
     if(!answer||!matches(answer,'factory'))return quote
     // A different buyer, purpose or case is still blocked. Within this
     // exact review a stale adoption or reroute needs a fresh, unsent quote.
-    const subject={assignment,dealUpdatedAt:decision.dealUpdatedAt,purpose:'purchase',reviewRevision:review.revision}
     const terms=await delivery(sql,owner,id)
-    if(!terms)return quote
-    check(stableStamp([terms.subject])===stableStamp([subject]))
-    if(!matches(terms,'delivery')||!matchesCheckoutDelivery(terms.rows[0],review.lines[0]))return quote
+    if(!terms||!matches(terms,'delivery')||!matchesCheckoutDelivery(terms.rows[0],review.lines[0]))return quote
     const catalog=await adoption(sql,owner,id)
     if(!catalog)return quote
-    check(stableStamp([catalog.subject])===stableStamp([subject]))
+    assigned(catalog)
     if(!current(catalog,'adoption')||catalog.rows.length!==1||
       stableStamp([catalog.rows[0].product,catalog.rows[0].factory])!==stableStamp([item.product,item.factory]))return quote
     // The proof binds the supplier answer. Independently compare every
     // customer tier, including the issued inclusive total, without deriving
     // a price from costs, rounded unit prices or the requested quantity.
     const sale=await quotation(sql,owner,id)
-    if(!sale||!current(sale,'quotation')||sale.issuerId!==publishers.quotation||
-      sale.clientId!==owner.clientId||!Array.isArray(sale.rows)||
+    if(!sale)return quote
+    check(sale.issuerId===publishers.quotation&&sale.clientId===owner.clientId&&Array.isArray(sale.rows)&&
+      sale.rows.every(row=>row.deal_id===id&&row.factory_id===factoryId))
+    if(!current(sale,'quotation')||
       sale.rows.length!==prices.length||!prices.every(price=>{
         const rows=sale.rows.filter(row=>row?.id===price.id)
         return rows.length===1&&Object.keys(rows[0]).length===Object.keys(price).length&&
           stableStamp(rows)===stableStamp([price])
       }))return quote
+    // Missing records on this approved case allow an unpriced quote only.
+    // Keep foreign, ambiguous or withdrawn records on the blocked path.
+    const book=await pricing(sql,owner,id)
+    if(!book)return quote
+    assigned(book)
+    const licence=await rights(sql,owner,id)
+    if(!licence)return quote
+    assigned(licence)
+    check(current(book,'pricing')&&current(licence,'rights')&&
+      book.rows.every(row=>row.factoryId===factoryId&&row.price.clientId===owner.clientId)&&
+      licence.rows.every(row=>row.design.clientId===owner.clientId))
+    if(!book.rows.length||!licence.rows.length)return quote
     // One proof may cover multiple quantity tiers. Match every selected
     // tier to the separately issued factory review before presenting money.
     // Re-open the same originals before committing a save or cancellation.
@@ -152,8 +178,9 @@ export function pinInitialCheckout(records:Records,authority:InitialPublicationA
     for(const selected of quotations){
       const read=watch(async(sql,owner,id)=>{
         const record=await authority.release(sql,owner,id,selected)
-        if(!record)return null
+        if(record===null)return null
         const {proof,...supply}=record
+        check(sameBuyer(proof.buyer,owner)&&proof.dealId===id&&proof.issuerId===issuerId)
         if(stableStamp([supply])!==expected)return null
         return proof
       })
@@ -176,7 +203,7 @@ export function pinInitialCheckout(records:Records,authority:InitialPublicationA
     if(!currentProof())return quote
     session.verifyFactory=()=>check(currentProof())
     supply.set(sql,{grant,inspection:{...inspection,invalidated:AbortSignal.any(signals)},
-      factory:answer,factoryRead:false,delivery:terms,adoption:catalog})
+      factory:answer,factoryRead:false,delivery:terms,adoption:catalog,pricing:book,rights:licence})
     // Include the independently issued window in the reviewed version. Use
     // the existing commit-time expiry check for the shorter of both windows.
     const revision=stableStamp([digest,sale.issuerId,sale.revision,sale.validFrom,sale.validUntil])
@@ -190,7 +217,7 @@ export function pinInitialCheckout(records:Records,authority:InitialPublicationA
   return createCheckoutPublications({
     now:host.now,
     purchase:reviewed,adoption:async sql=>supply.get(sql)?.adoption??null,
-    pricing:watch(records.pricing.bind(records)),rights:watch(records.rights.bind(records)),
+    pricing:async sql=>supply.get(sql)?.pricing??null,rights:async sql=>supply.get(sql)?.rights??null,
     delivery:async sql=>supply.get(sql)?.delivery??null,
     async factory(sql,owner,id){
       const scope=supply.get(sql)

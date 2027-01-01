@@ -680,6 +680,7 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   const writes:string[]=[],commits:string[]=[]
   let profileVersion='1',companyVersion='2'
   let beforeCommit=()=>{},afterStage=()=>{},afterRead=()=>{},afterLock=()=>{}
+  let releaseAvailable=true,permissionAvailable=true
   const permission=readPermission(()=>original,async()=>assert.fail('use the private issuer'))
   let issue=new AbortController()
   function connect(now=sources.now){
@@ -741,6 +742,7 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
       async issuance(sql,owner,id){
         assert.ok(shared.owns(sql))
         assert.deepEqual([owner,id],[buyer,dealId])
+        if(!permissionAvailable)return null
         return {key:identity,invalidated:issue.signal,purpose:'initial-confirmation',validUntil,decisionDigest}
       },
       async release(sql,owner,id,selected){
@@ -749,7 +751,7 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
         const {quoteId,quantity}=price.tiers[0]
         assert.deepEqual(selected,{factoryId:factory.factoryId,factoryReviewId,quoteId,priceRevision:price.priceRevision,quantity})
         assert.ok(Object.isFrozen(selected))
-        return released
+        return releaseAvailable?released:null
       },
       original(sql,owner,id){assert.ok(shared.owns(sql));return permission.read.original(sql,owner,id)},
       permit(sql,owner,id){assert.ok(shared.owns(sql));return permission.read.permit(sql,owner,id)},
@@ -771,6 +773,39 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   assert.equal(ctx.loads.length,0)
   const preview=open(actorId,clientId,null)
   assert.deepEqual(Object.keys(preview).sort(),['compare','inspect','prepare'])
+  function unpriced(result:{state:string}){
+    assert.equal(result.state,'quote')
+    assert.doesNotMatch(JSON.stringify(result),/items|goods|totalJpy|canAccept|fingerprint/)
+  }
+  unpriced(await preview.inspect())
+  unpriced(await preview.prepare(picks,'transfer'))
+  assert.deepEqual(ctx.loads,['purchase'])
+  assert.equal((await open(clientId,clientId,null).inspect()).state,'blocked')
+  permissionAvailable=false
+  assert.equal((await open().inspect()).state,'blocked')
+  permissionAvailable=true
+  releaseAvailable=false
+  unpriced(await open().inspect())
+  releaseAvailable=true
+  for(const kind of ['pricing','rights','delivery'] as const){
+    const original=sources[kind]
+    sources[kind]=async()=>null
+    unpriced(await connect()().inspect())
+    sources[kind]=async()=>{throw Error('source offline')}
+    assert.equal((await connect()().inspect()).state,'blocked')
+    Object.assign(sources,{[kind]:original})
+    const port=open()
+    assert.equal((await port.inspect()).state,'approved')
+    const page=pages[kind],rows=page.rows
+    page.rows=[]
+    unpriced(await port.prepare(picks,'transfer'))
+    unpriced(await open().inspect())
+    const assignment=page.subject.assignment
+    page.subject.assignment={...assignment,dealId:clientId}
+    assert.equal((await open().inspect()).state,'blocked')
+    page.subject.assignment=assignment
+    Object.assign(page,{rows})
+  }
   for(const change of [{price_revision:crypto.randomUUID()},{quantity_unit:'kg'},{moq:50},{selling_price_jpy:25.34},
     {total_billing_jpy:2532},{total_billing_tax_jpy:2788},{factory_unit_price_usd:0.2}]){
     quotations=[{...listed,...change}]
@@ -778,15 +813,18 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   }
   quotations=null
   assert.equal((await open().inspect()).state,'quote')
-  assert.equal((await preview.inspect()).state,'approved')
+  unpriced(await preview.inspect())
   quotations=[listed,listed]
   assert.equal((await open().inspect()).state,'quote')
   quotations=[listed]
   quotedCompany=actorId
-  assert.equal((await open().inspect()).state,'quote')
+  assert.equal((await open().inspect()).state,'blocked')
   quotedCompany=clientId
-  for(const change of [{issuerId:publishers.factory},{revision:'S2'},{status:'pending'},{status:'withdrawn'},
-    {validFrom:validUntil},{validUntil:exerciseNow},{issuerId:undefined}]){
+  quotations=[{...listed,deal_id:clientId}]
+  assert.equal((await open().inspect()).state,'blocked')
+  quotations=[listed]
+  for(const change of [{revision:'S2'},{status:'pending'},{status:'withdrawn'},
+    {validFrom:validUntil},{validUntil:exerciseNow}]){
     const before={...sale}
     Object.assign(sale,change)
     assert.equal((await open().inspect()).state,'quote')
@@ -794,9 +832,17 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   }
   // The issuer's retained decision must identify the actual source of both
   // records. Equal money and a reused edition number are insufficient.
+  for(const [record,change] of [[sale,{issuerId:publishers.factory}],[sale,{issuerId:undefined}],
+    [shipping,{issuerId:'other'}],[answer.origin,{factoryId:'other'}],[answer.origin,{issuerId:'other'}],
+    [answer.subject,{assignment:{...answer.subject.assignment,clientId:actorId}}],
+    [released.proof,{buyer:{...buyer,actorId:clientId}}]] as const){
+    const before={...record}
+    Object.assign(record,change)
+    assert.equal((await open().inspect()).state,'blocked')
+    Object.assign(record,before)
+  }
   for(const [record,change] of [[released,{factoryReviewId:crypto.randomUUID()}],[released,{minimumUnits:50}],
-    [shipping,{issuerId:'other'}],[shipping,{factoryReviewId:crypto.randomUUID()}],
-    [answer.origin,{factoryId:'other'}],[answer.origin,{issuerId:'other'}],
+    [shipping,{factoryReviewId:crypto.randomUUID()}],
     [answer,{revision:'F2'}],[pages.delivery,{status:'pending'}],[pages.delivery,{revision:'D2'}]] as const){
     const before={...record}
     Object.assign(record,change)
@@ -827,9 +873,11 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   }
   const issuer=publishers.delivery
   publishers.delivery=shipping.issuerId='synthetic-publisher-other'
-  assert.equal((await open().inspect()).state,'quote')
+  assert.equal((await open().inspect()).state,'blocked')
   publishers.delivery=shipping.issuerId=issuer
   assert.deepEqual(writes,[])
+  // Measure failures during writes separately from denied reads above.
+  rollbacks=0
   const initial=structuredClone(answer)
   fault='factory'
   const failed=await prepared({...ctx,open})

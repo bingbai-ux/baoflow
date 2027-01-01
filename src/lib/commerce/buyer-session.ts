@@ -257,7 +257,18 @@ export function bindBuyerSession(db:PortalClient,connection:BuyerConnection){
             [row.profileVersion,row.companyVersion].every(v=>typeof v==='string'&&/^\d+$/.test(v)))
           return stableStamp([row.profileVersion,row.companyVersion])
         },
-      }):createCheckoutPublications({...records,now:tx.now,ownerDb,custody:undefined,recovery:undefined})
+      }):createCheckoutPublications({...records,now:tx.now,ownerDb,custody:undefined,recovery:undefined,
+        // Still check the login, company, current case and publication.
+        // A stored review without today's proof owner cannot show a price.
+        async purchase(sql,owner,id){
+          const page=await records.purchase(sql,owner,id)
+          if(!page)return null
+          return {...page,rows:page.rows.map(row=>{
+            check(row.review===null||stableStamp([row.review.assignment])===stableStamp([row.assignment]))
+            return {...row,review:null}
+          })}
+        },
+      })
       return bindOwnerCheckout(db,dealId,host,demand)
     },
     checkout(dealId:string,sources:Omit<InitialCheckoutSources,'ownerDb'|'now'>|null,demand?:BuyerDemandSources){
