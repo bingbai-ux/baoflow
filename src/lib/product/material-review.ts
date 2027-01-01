@@ -14,6 +14,12 @@ type Subject=ProductKey & Readonly<{
 type FileEdition=Readonly<{
   reference:string;kind:'photo'|'video'|'3d';revision:number;sha256:string;permissionRevision:number
 }>
+// The file inspected by the private library can be reused as evidence of
+// the generation, never as the next viewer's permission.
+type RegisteredPhoto=Readonly<{
+  subject:Subject & Readonly<{writerId:string;reviewerId:string;directorId:string}>
+  materials:readonly Omit<FileEdition,'permissionRevision'>[];invalidated:AbortSignal
+}>
 type Grant<S extends Subject>=Readonly<{
   actorId:string;subject:S;invalidated:AbortSignal
   materials:readonly (FileEdition & {use:'internal-review';approved:boolean;validUntil:string})[]
@@ -43,13 +49,31 @@ type Item=Pick<Product,'sku'|'specRevision'|'catalogId'|'specification'|'materia
 const selected=({sku,specRevision,catalogId,specification,material}:Item)=>
   ({sku,specRevision,catalogId,specification,material})
 
+function photoEdition<S extends Subject>(files:{subject:S;materials:RegisteredPhoto['materials']}){
+  if(!files?.subject||!Array.isArray(files.materials)||files.materials.length!==1)return null
+  const file=files.materials[0]
+  if(file?.kind!=='photo'||!artworkId.test(file.reference))return null
+  return {subject:files.subject,reference:file.reference,revision:file.revision,sha256:file.sha256}
+}
+
 // Server callback for CreativeAssetReader.reviewUse. Keep it installed even
 // when either source is missing. Never fall back to file permission alone.
-export function bindCupReviewUse(product:Item|null,source:CupReviewSource|null){
+export function bindCupReviewUse(product:Item|null,source:CupReviewSource|null,...registration:[]|[photo:RegisteredPhoto|null]){
   const catalog=source?.catalog,lookup=catalog?.read,current=source?.current
+  const [files]=registration,withdrawn=files?.invalidated
+  const photo=files&&structuredClone(photoEdition(files))
   return async function reviewUse<S extends Subject>(actor:StaffScope,dealId:string,campaignId:string,grant:Grant<S>){
     if(!product||!source||!catalog||source.catalog!==catalog||catalog.read!==lookup||source.current!==current)return null
-    return reviewPermissions(actor,dealId,campaignId,grant,source,product)
+    if(!registration.length)return reviewPermissions(actor,dealId,campaignId,grant,source,product)
+    if(!files||!photo||!(withdrawn instanceof AbortSignal))return null
+    const {writerId,reviewerId,directorId}=photo.subject
+    const assigned=actor.role==='sales'?actor.actorId===writerId:
+      actor.role==='admin'&&(actor.actorId===reviewerId||actor.actorId===directorId)
+    const valid=()=>!withdrawn.aborted&&files.invalidated===withdrawn&&same(photo,photoEdition(files))
+    if(!assigned||!valid()||!same(photo,photoEdition(grant)))return null
+    const checked=await reviewPermissions(actor,dealId,campaignId,grant,source,product)
+    if(!checked||!valid()||checked.invalidated.aborted)return null
+    return {...checked,invalidated:AbortSignal.any([checked.invalidated,withdrawn])}
   }
 }
 

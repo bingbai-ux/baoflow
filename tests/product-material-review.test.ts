@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import test from 'node:test'
-import { readCupReviewPermissions, type CupReviewSource } from '../src/lib/product/material-review'
+import { bindCupReviewUse, readCupReviewPermissions, type CupReviewSource } from '../src/lib/product/material-review'
 import { adoptedCup } from './fixtures/product-adoption'
 import { buyer } from './fixtures/standard-cup'
 
 // Simulated originals from independent custodians. No order or print
 // decision exists for this campaign.
 async function sample(){
-  const {store,decision,studio,drawing,rights,key}=await adoptedCup()
+  const {store,decision,studio,drawing,rights,key,original}=await adoptedCup()
   const actor={role:'admin',actorId:randomUUID()} as const
   const dealId=randomUUID(),campaignId=randomUUID()
   const subject={...key,clientId:buyer.clientId,dealId,campaignId,requestId:randomUUID(),
@@ -27,8 +27,45 @@ async function sample(){
     return [use]
   }}
   const read=(provider:CupReviewSource=source)=>readCupReviewPermissions(actor,dealId,campaignId,grant,provider)
-  return {actor,dealId,campaignId,source,read,grant,use,rights,stop,revoke}
+  return {actor,dealId,campaignId,source,read,grant,use,rights,stop,revoke,
+    product:original.product,materialReference:studio.detail.material.basis.reference}
 }
+
+test('登録写真は同じ採用原稿・紙材・図面に限定し、前の閲覧者の許諾を引き継がない',async()=>{
+  const {grant,use,product,source,dealId,campaignId,materialReference}=await sample()
+  const writer={role:'sales',actorId:randomUUID()} as const
+  const subject={...use.subject,writerId:writer.actorId,directorId:randomUUID()}
+  const withdrawn=new AbortController()
+  const photo=use.materials.find(item=>item.kind==='photo')
+  assert.ok(photo)
+  const file={...photo,permissionRevision:1}
+  const files={subject:structuredClone(subject),materials:[file],invalidated:withdrawn.signal}
+  const record={...use,subject,materials:[photo],materialReference}
+  const viewerGrant={...grant,subject,actorId:writer.actorId,materials:[grant.materials[0]]}
+  const owner={catalog:source.catalog,current:async()=>[record]}
+  const read=bindCupReviewUse(product,owner,files)
+  const open=()=>read(writer,dealId,campaignId,viewerGrant)
+  const approved=await open()
+  assert.ok(approved)
+  assert.equal(approved.materials[0].permissionRevision,2)
+  assert.equal(await bindCupReviewUse(product,owner,null)(writer,dealId,campaignId,viewerGrant),null)
+  const other={...writer,actorId:randomUUID()}
+  assert.equal(await read(other,dealId,campaignId,{...viewerGrant,actorId:other.actorId}),null)
+  for(const changed of [{...file,revision:file.revision+1},{...file,sha256:'f'.repeat(64)}]){
+    const different=bindCupReviewUse(product,owner,{...files,materials:[changed]})
+    assert.equal(await different(writer,dealId,campaignId,viewerGrant),null)
+  }
+  assert.equal(await bindCupReviewUse({...product,specRevision:randomUUID()},owner,files)(
+    writer,dealId,campaignId,viewerGrant),null)
+  let reads=0
+  const changing=bindCupReviewUse(product,{...owner,current:async()=>{
+    if(++reads===2)withdrawn.abort()
+    return [record]
+  }},files)
+  assert.equal(await changing(writer,dealId,campaignId,viewerGrant),null)
+  assert.equal(approved.invalidated.aborted,true)
+  assert.equal(await open(),null)
+})
 
 test('紙カップの図面・紙材に紐づく採用原稿と3点の社内権限を照合。掲載許可や原本を渡さず各期限を短い側に制限',async()=>{
   const {read,use,grant,revoke}=await sample()
