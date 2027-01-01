@@ -139,7 +139,7 @@ async function records(db: SupabaseClient, po: Purchase, owner: Awaited<ReturnTy
     lotById.delete(lot.id)
     allocated += lot.quantity
     if (version < lastReset) recheck += lot.quantity
-    return { id: lot.id, version, quantity: lot.quantity }
+    return { id: lot.id, version, quantity: lot.quantity, submissionId: lot.submission_id }
   })
   requireRecord(allocated <= po.quantity && allocated - recheck <= approved)
   // production_sample_rounds is deal-scoped. Even an approved round does
@@ -154,7 +154,7 @@ async function records(db: SupabaseClient, po: Purchase, owner: Awaited<ReturnTy
   const latest = rounds.at(-1)
   const rejection = rounds.findLast(row => row.decision === 'rejected')
   const required = food?.approved ? food.inspection_required : po.inspection
-  const scope = { actorId: owner.user, companyId: owner.company,
+  const scope = { actorId: owner.user, companyId: owner.company, lots: links,
     purchase: { dealId: po.deal_id, orderId: po.id, factoryId: po.factory_id, quoteId: po.source_quote_id,
       agreementRevision: po.agreement, variantId: po.variant, specRevision: po.revision, unit: po.unit, quantity: po.quantity } }
   // The current factory rating applies to new orders only. Physical records
@@ -177,7 +177,6 @@ async function records(db: SupabaseClient, po: Purchase, owner: Awaited<ReturnTy
     })
     return compareQualityOriginals(read, {
       ...scope,
-      lots: links.map(lot => ({ ...lot, submissionId: submitted(lot.version) })),
       food: food?.id ? { id: food.id, revision: food.revision } : null, findings,
       approvals: rounds.filter(row => row.decision === 'approved' && row.version > lastReset)
         .map(row => ({ submissionId: submitted(row.version), version: row.version, quantity: row.quantity })),

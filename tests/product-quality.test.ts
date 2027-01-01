@@ -67,7 +67,7 @@ function fixture(affected=100,three=false){
     rpc:(name:string)=>name==='factory_qc_context'?{data:qc}:name==='fulfillment_context_v1'?{data:queue}:
       name==='phase1_confirmation_state'?{data:confirmation}:query(name),
   } as unknown as SupabaseClient
-  return {db,originals,deal,profile,target,retest,correction,rows,confirmation,tables,po}
+  return {db,originals,deal,profile,target,retest,correction,rows,confirmation,tables,po,queue}
 }
 
 test('担当発注の是正→再検査→分便。工場の原本照合と顧客の再検収を区別する',async()=>{
@@ -173,8 +173,9 @@ test('別担当・別発注・規格や検品版の差替え・別便の再検�
   assert.equal(changed.state,'held')
 })
 
-test('見積時の審査から発注時の割当・実使用設備・3便の再検査まで。工場・版の変更は再承認',async()=>{
-  const {db,deal,target,confirmation,tables,po}=fixture(100,true)
+function orderedCup(){
+  const base=fixture(100,true)
+  const {target,confirmation,tables,po}=base
   const {fix,retest,prevent}=deliveryIncident(target)
   const {line,productId,master}=cupReplyExample
   const {specification}=paperCup
@@ -203,6 +204,11 @@ test('見積時の審査から発注時の割当・実使用設備・3便の再�
   const archive={orderId:order,reviewId:uid(108),factoryId:factory,revision:2,kind:'cup' as const,
     unit:'個' as const,decision:'approved' as const,selected:structuredClone(chosen)}
   const equipment={...proof,kind:'equipment' as const,auditId:audit.id,target}
+  return {...base,archive,chosen,equipment,mark,answer,equipmentId,fix,retest,prevent}
+}
+
+test('見積時の審査から発注時の割当・実使用設備・3便の再検査まで。工場・版の変更は再承認',async()=>{
+  const {db,deal,archive,chosen,equipment,mark,answer,equipmentId,fix,retest,prevent}=orderedCup()
   let reads=0
   const source:CupQualitySource={
     async allocated(request){
@@ -256,4 +262,71 @@ test('見積時の審査から発注時の割当・実使用設備・3便の再�
   const before=reads
   assert.equal((await readPurchaseQuality(db,key,complete,source)).state,'held')
   assert.equal(before,reads)
+})
+
+test('工場停止後の再承認は元発注と現行審査、全ロットの検品版が揃った時だけ再照合できる',async()=>{
+  const {db,archive,chosen,equipment,mark,answer,fix,retest,prevent,target,tables,queue,rows}=orderedCup()
+  const second=uid(120)
+  target.lot.quantity=40
+  const other={...target,lot:{...target.lot,id:second,quantity:60}}
+  const lots=[target.lot,other.lot]
+  tables.fulfillment_lots=lots.map(l=>({id:l.id,order_id:order,deal_id:id,unit:'個',quantity:l.quantity,
+    submission_id:l.submissionId}))
+  queue.order.lots=lots.map(l=>({id:l.id,physical_check:'private',remaining:0,quantity:l.quantity}))
+  for(const i of [1,2])rows[i].load.lot_id=queue.order.plans[i].lot_id=second
+  const originals=[fix,retest,prevent,equipment,{...equipment,target:other}]
+  const untouched=structuredClone({archive,originals,rows})
+  const site={decision:'hold',revision:3}
+  const current=structuredClone(chosen)
+  const source:CupQualitySource={allocated:async()=>[archive],current:async()=>[current]}
+  async function check(read=source){
+    const result=await readPurchaseQuality(db,key,async()=>originals,read)
+    assert.equal(result.state,'read')
+    assert.ok(!result.manufacture&&!result.purchase&&!result.ship&&result.factoryTrace)
+    assert.deepEqual(result.shipments.map(s=>[s.lotId,s.accepted,s.rechecked]),[[lot,40,1],[second,40,0],[second,20,0]])
+    assert.equal(result.followUp.prevention,'linked')
+    assert.doesNotMatch(JSON.stringify(result),/private|sha256|reviewId/)
+    return result.factoryTrace
+  }
+  const offer=()=>readCupFactoryFit(db,{id,quote},source.current)
+  assert.equal((await offer()).priceComparison,true)
+  const before=await check()
+  assert.equal(before.state,'linked')
+  tables.phase1_factory_choices=[{id:factory,marks:{cup:mark,all:site}}]
+  assert.equal((await offer()).priceComparison,false)
+  assert.deepEqual((await check()).lots,[lot,second].map(lotId=>({lotId,state:'reapproval_required'})))
+  site.decision='cleared'
+  site.revision=4
+  mark.revision=5
+  assert.equal((await offer()).priceComparison,false)
+  Object.assign(current.target,{factoryReview:5,siteReview:4})
+  const audit={id:uid(121),revision:1,sha256:'1'.repeat(64)}
+  current.audit={...chosen.audit,...audit}
+  current.equipment={...chosen.equipment,audit,id:uid(126),sha256:'3'.repeat(64)}
+  current.correction={...chosen.correction,audit,id:uid(127),sha256:'4'.repeat(64)}
+  assert.equal((await offer()).priceComparison,true)
+  assert.equal((await check()).state,'reapproval_required')
+  type Record=NonNullable<Awaited<ReturnType<NonNullable<CupQualitySource['reapproval']>>>>[number]
+  const decision:Record={id:uid(122),revision:1,sha256:'2'.repeat(64),issuedOn:'2026-01-07',validThrough:'2099-01-01',
+    status:'verified',decision:'approved',original:structuredClone(archive),current:structuredClone(current),
+    lots:structuredClone([...lots].reverse())}
+  const reviewed:CupQualitySource={...source,async reapproval(request){
+    assert.deepEqual(request,{actorId:actor,dealId:id,orderId:order})
+    return [decision]
+  }}
+  for(const patch of [{lots:[lots[0]]},{lots:[lots[0],lots[0]]},{lots:[lots[0],{...lots[1],submissionId:uid(124)}]},
+    {original:{...archive,reviewId:uid(125)}},{current:chosen},{status:'revoked'},{decision:'pending'},
+    {validThrough:'2026-01-08'}] satisfies Partial<Record>[]){
+    assert.equal((await check({...source,reapproval:async()=>[{...decision,...patch}]})).state,'reapproval_required')
+  }
+  answer.supply_terms.valid_until='2025-12-31'
+  assert.equal((await offer()).priceComparison,false)
+  assert.deepEqual(await check(reviewed),before)
+  assert.deepEqual(await check(reviewed),before)
+  assert.equal((await check({...reviewed,allocated:async()=>[]})).state,'unknown')
+  let reads=0
+  const changed=await readPurchaseQuality(db,key,async()=>originals,{...source,
+    reapproval:async()=>[{...decision,id:uid(130+reads++)}]})
+  assert.equal(changed.state,'held')
+  assert.deepEqual({archive,originals,rows},untouched)
 })

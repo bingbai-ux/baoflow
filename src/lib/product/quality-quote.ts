@@ -32,9 +32,18 @@ type Allocation=Readonly<{
   orderId:string;reviewId:string;factoryId:string;revision:number;kind:'cup';unit:'個';decision:'approved'
   selected:Assessment
 }>
+type OrderScope=Parameters<ReadQualityOriginals>[0]
+type OrderKey=Pick<OrderScope,'actorId'> & Pick<OrderScope['purchase'],'dealId'|'orderId'>
+// A separate decision joins the original allocation to the current review
+// and the exact production lots it covers. A factory-wide release alone
+// cannot change an order's historical allocation or its inspection records.
+type Reapproval=Certificate & Readonly<{
+  decision:'approved'|'pending'|'rejected'; original:Allocation; current:Assessment; lots:OrderScope['lots']
+}>
 export type CupQualitySource=Readonly<{
-  allocated:(subject:{actorId:string;dealId:string;orderId:string})=>Promise<readonly Allocation[]|null>
+  allocated:(subject:OrderKey)=>Promise<readonly Allocation[]|null>
   current:ReadCupFactoryEvidence
+  reapproval?:(subject:OrderKey)=>Promise<readonly Reapproval[]|null>
 }>
 
 const restricted={manufacture:false,purchase:false,publish:false} as const
@@ -122,10 +131,29 @@ export async function readCupFactoryFit(db:SupabaseClient,selection:Parameters<t
   }catch{return stop('unknown')}
 }
 
+function coversOrder(record:Reapproval,saved:Allocation,current:Assessment,lots:OrderScope['lots'],today:string){
+  if(!record||record.decision!=='approved'||!same(record.original,saved)||!same(record.current,current)||
+    !uuid(record.id)||record.id===saved.reviewId||!validQuantity(record.revision)||
+    typeof record.sha256!=='string'||!artworkDigest.test(record.sha256)||certificateStatus(record,today)!=='matched'||
+    !lots.length||!Array.isArray(record.lots)||record.lots.length!==lots.length)return false
+  for(const review of [saved.selected,current]){
+    const {audit,equipment,correction}=review
+    for(const evidence of [audit,equipment,...(typeof correction==='object'&&correction?[correction]:[])]){
+      if(record.id===evidence.id||record.sha256===evidence.sha256||record.issuedOn<evidence.issuedOn)return false
+    }
+  }
+  const remaining=new Map(lots.map(lot=>[lot.id,lot]))
+  for(const lot of record.lots){
+    if(!lot||!same(remaining.get(lot.id),lot))return false
+    remaining.delete(lot.id)
+  }
+  return !remaining.size&&lots.reduce((n,lot)=>n+lot.quantity,0)===saved.selected.target.key.quantity
+}
+
 // Called within readPurchaseQuality's two independently authenticated reads.
 // A link proves identity of the records only; it cannot approve any goods.
 export async function orderReview(db:SupabaseClient,source:CupQualitySource,marks:FactoryMarks,
-  scope:Pick<Parameters<ReadQualityOriginals>[0],'actorId'|'companyId'|'purchase'>){
+  scope:Pick<OrderScope,'actorId'|'companyId'|'purchase'> & Partial<Pick<OrderScope,'lots'>>){
   const {actorId,companyId,purchase:p}=scope
   const {dealId,orderId}=p
   const unknown={state:'unknown'} as const,changed={state:'reapproval_required'} as const
@@ -141,17 +169,30 @@ export async function orderReview(db:SupabaseClient,source:CupQualitySource,mark
   if(!saved?.selected?.target||!uuid(saved.reviewId)||!validQuantity(saved.revision))return unknown
   const previous=saved.selected.target
   if(saved.orderId!==orderId||saved.factoryId!==key.factoryId||saved.revision!==previous.factoryReview||
-    saved.kind!=='cup'||saved.unit!==p.unit||saved.decision!=='approved'||!same(previous.key,key)||
-    saved.revision!==marks.cup?.revision||previous.siteReview!==(marks.all?.revision??null))return changed
+    saved.kind!=='cup'||saved.unit!==p.unit||saved.decision!=='approved'||!same(previous.key,key))return changed
   const today=supplyToday(),revisions=review(marks,today)
   if('state' in revisions)return revisions.reason==='unknown'?unknown:changed
   const target:Target={key,unit:'個',invitationId:row.invitationId,confirmationId:row.confirmationId,
     confirmationRevision:row.revision,...revisions}
-  if(!same(previous,target))return changed
+  const revised=!same(previous,target)
+  const renewal=revised&&source.reapproval&&scope.lots?.length
+    ?{read:source.reapproval.bind(source),lots:scope.lots}:null
+  if(revised&&(!renewal||!same({...previous,...revisions},target)||
+    previous.factoryReview>target.factoryReview||
+    (previous.siteReview!==null&&(!validQuantity(previous.siteReview)||previous.siteReview>(target.siteReview??0)))||
+    assess(previous,[saved.selected],today)))return changed
   const current=structuredClone(await source.current({actorId,target:structuredClone(target)}))
   if(!Array.isArray(current)||current.length!==1)return unknown
   const issue=assess(target,current,today)
   if(issue?.reason==='unknown')return unknown
-  if(issue||!same(saved.selected,current[0]))return changed
+  if(issue)return changed
+  if(renewal){
+    const records=structuredClone(await renewal.read({actorId,dealId,orderId}))
+    if(!Array.isArray(records)||records.length!==1||!coversOrder(records[0],saved,current[0],renewal.lots,today)||
+      today!==supplyToday())return changed
+    const reapproval:Reapproval=records[0]
+    return {state:'linked',saved,reapproval} as const
+  }
+  if(!same(saved.selected,current[0]))return changed
   return {state:'linked',saved} as const
 }
