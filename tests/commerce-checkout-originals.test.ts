@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { PGlite } from '@electric-sql/pglite'
 import { bindBuyerSession, buyerSessionSql, initialBuyerLockSql, type BuyerConnection } from '../src/lib/commerce/buyer-session'
+import { initialDecisionDigest } from '../src/lib/commerce/checkout-binding'
 import { initialConfirmationSql, type InitialPublicationAuthority } from '../src/lib/commerce/checkout-issuer'
 import { bindOwnerCheckout, checkoutBuyerSql, type CheckoutPublications, type CheckoutRecords } from '../src/lib/commerce/checkout-originals'
 import { createCheckoutPublications, type InitialCheckoutSources, type InitialDecision } from '../src/lib/commerce/checkout-publications'
@@ -349,7 +350,7 @@ async function prepared(ctx:ReturnType<typeof reviewedProof>){
   const result=await port.prepare(picks,'transfer')
   assert.equal(result.state,'prepared')
   assert.equal(result.totalJpy,2787)
-  assert.doesNotMatch(JSON.stringify([list,result]),/initial-issuer|inspectionEdition|proofId|actorId/)
+  assert.doesNotMatch(JSON.stringify([list,result]),/initial-issuer|inspectionEdition|proofId|actorId|synthetic-publisher|decisionDigest/)
   assert.ok(port.accept)
   return {port,accept:()=>port.accept!(result.fingerprint),version:result.fingerprint}
 }
@@ -462,11 +463,20 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   const approval=pages.purchase.rows[0].review!.approval!
   const {product,factory,price}=approval.adopted[0]
   const factoryReviewId=crypto.randomUUID()
+  const publishers={factory:'synthetic-publisher-factory',delivery:'synthetic-publisher-delivery'}
+  Object.assign(approval,{publishers})
   Object.assign(approval.editions,{factory:'F1'})
   Object.assign(price,{factoryReviewId,minimumUnits:100})
   Object.assign(pages.pricing.rows[0].price,{factoryReviewId,minimumUnits:100})
   const offer=structuredClone({product,packing:factory.packing,price:pages.pricing.rows[0].price})
-  const answer={...pages.pricing,revision:'F1',rows:[{factoryId:factory.factoryId,offer}]}
+  const supply={factoryId:factory.factoryId,factoryReviewId}
+  const shipping={...supply,issuerId:publishers.delivery}
+  Object.assign(pages.delivery,{origin:shipping})
+  const answer={...pages.pricing,revision:'F1',origin:{...supply,issuerId:publishers.factory},
+    rows:[{factoryId:factory.factoryId,offer}]}
+  const sign=()=>initialDecisionDigest(pages.purchase.revision,pages.purchase.rows[0])
+  const retained=await sign()
+  let decisionDigest=retained
   const identity={...ctx.key,actorId,clientId,dealId}
   let saved:InitialConfirmation|null=null,original:InitialReceiptTicket|undefined
   let fault:'factory'|'reply'|null=null,rollbacks=0,discarded=0
@@ -532,7 +542,7 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
       async issuance(sql,owner,id){
         assert.ok(shared.owns(sql))
         assert.deepEqual([owner,id],[buyer,dealId])
-        return {key:identity,invalidated:issue.signal,purpose:'initial-confirmation',validUntil}
+        return {key:identity,invalidated:issue.signal,purpose:'initial-confirmation',validUntil,decisionDigest}
       },
       async proof(sql){assert.ok(shared.owns(sql));return proof},
       original(sql,owner,id){assert.ok(shared.owns(sql));return permission.read.original(sql,owner,id)},
@@ -551,6 +561,21 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   assert.equal(ctx.loads.length,0)
   const preview=open(actorId,clientId,null)
   assert.deepEqual(Object.keys(preview).sort(),['inspect','prepare'])
+  // The issuer's retained decision must identify the actual source of both
+  // records. Equal money and a reused edition number are insufficient.
+  for(const [record,change] of [[shipping,{issuerId:'other'}],[shipping,{factoryReviewId:crypto.randomUUID()}],
+    [answer.origin,{factoryId:'other'}],[answer.origin,{issuerId:'other'}],
+    [answer,{revision:'F2'}],[pages.delivery,{status:'pending'}],[pages.delivery,{revision:'D2'}]] as const){
+    const before={...record}
+    Object.assign(record,change)
+    assert.equal((await open().inspect()).state,'quote')
+    Object.assign(record,before)
+  }
+  const issuer=publishers.delivery
+  publishers.delivery=shipping.issuerId='synthetic-publisher-other'
+  assert.equal((await open().inspect()).state,'quote')
+  publishers.delivery=shipping.issuerId=issuer
+  assert.deepEqual(writes,[])
   const initial=structuredClone(answer)
   fault='factory'
   const failed=await prepared({...ctx,open})
@@ -565,13 +590,19 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   const repriced=await prepared({...ctx,open})
   assert.notEqual((await repriced.accept()).state,'review')
   assert.deepEqual([rollbacks,saved],[2,null])
-  afterStage=()=>{}
   pages.pricing=pricing
+  const delivery=pages.delivery
+  afterStage=()=>{pages.delivery=Object.assign({...delivery},{origin:{...shipping,issuerId:'other'}})}
+  const rerouted=await prepared({...ctx,open})
+  assert.notEqual((await rerouted.accept()).state,'review')
+  assert.deepEqual([rollbacks,saved],[3,null])
+  pages.delivery=delivery
+  afterStage=()=>{}
   // Revoke after the last asynchronous read, inside the host's final wait.
   const withdrawn=await prepared({...ctx,open})
   beforeCommit=()=>issue.abort()
   assert.notEqual((await withdrawn.accept()).state,'review')
-  assert.deepEqual([rollbacks,saved],[3,null])
+  assert.deepEqual([rollbacks,saved],[4,null])
   beforeCommit=()=>{}
   issue=new AbortController()
   const replaced=await prepared({...ctx,open})
@@ -594,6 +625,15 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   ctx.loads.length=0
   assert.deepEqual(await again().receipt!(),receipt)
   assert.deepEqual(ctx.loads,[])
+  // Even a genuine new approval for another delivery issuer cannot cancel
+  // the old receipt. Its independent, original read permission still works.
+  publishers.delivery=shipping.issuerId='synthetic-publisher-other'
+  decisionDigest=await sign()
+  assert.equal((await again().cancel!(receipt.requestId)).state,'lookup')
+  assert.deepEqual(await connect()().receipt!(),receipt)
+  assert.deepEqual(commits,['accepted'])
+  publishers.delivery=shipping.issuerId=issuer
+  decisionDigest=retained
   assert.equal((await again().cancel!(crypto.randomUUID())).state,'lookup')
   profileVersion='7'
   assert.equal((await connect()().cancel!(receipt.requestId)).state,'lookup')
@@ -614,7 +654,7 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   permission.grant.abort()
   assert.equal((await connect()().receipt!()).state,'lookup')
   assert.deepEqual(commits,['accepted','cancelled'])
-  assert.deepEqual(writes,['save','save','save','save','cancel','cancel'])
+  assert.deepEqual(writes,['save','save','save','save','save','cancel','cancel'])
 })
 
 // Independent provider contract, in-memory SQL only. The provider already

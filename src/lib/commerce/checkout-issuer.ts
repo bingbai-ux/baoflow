@@ -9,7 +9,11 @@ import { validDeadline } from './period'
 
 type Key=Readonly<Omit<InitialIssuerRecord,'confirmation'>>
 type Sql=Parameters<InitialIssuer['proof']>[0]
-type Permission=Readonly<{key:Key;purpose:'initial-confirmation';validUntil:string;invalidated:AbortSignal}>
+type Permission=Readonly<{
+  key:Key;purpose:'initial-confirmation';validUntil:string;invalidated:AbortSignal
+  // Retained by the issuer at approval, never recomputed from a checkout request.
+  decisionDigest:string
+}>
 
 // These independent readers are private server dependencies. They must keep
 // the exact editions pinned through commit. Any replacement retires the

@@ -23,6 +23,9 @@ type Approval=Readonly<{
   // Frozen at review, not looked up from today's catalogue. Only tiers
   // explicitly covered by the decision belong in these reviewed books.
   inspection?:InitialInspection
+  // The issuing path needs both independent publishers. A catalogue-only
+  // preview cannot supply them on behalf of the purchase reviewer.
+  publishers?:Readonly<{factory:string;delivery:string}>
   adopted:readonly (Adoption & Pick<Book,'price'>)[]
   editions:Readonly<Record<Exclude<keyof Originals,'factory'>,string> & {factory?:string}>
 }>
@@ -31,7 +34,8 @@ export type InitialDecision=Readonly<{
   review:null|(Review & {approval?:Approval})
 }>
 type Page<T>=CheckoutPage<T>&{readonly subject:Subject}
-type Read<T>=(sql:Sql,owner:ClientScope,dealId:string)=>Promise<Page<T>|null>
+type Origin=Readonly<{issuerId:string;factoryId:string;factoryReviewId:string}>
+type Read<T,Extra=unknown>=(sql:Sql,owner:ClientScope,dealId:string)=>Promise<(Page<T>&Extra)|null>
 
 // Each provider independently resolves the complete current publication for
 // the case, not a requested historical revision. Return null when unknown.
@@ -41,8 +45,8 @@ export interface InitialCheckoutSources extends Pick<CheckoutPublications,'owner
   adoption:Read<Originals['adoption']>
   pricing:Read<Originals['pricing']>
   rights:Read<Originals['rights']>
-  delivery:Read<Originals['delivery']>
-  factory?:Read<Originals['factory']>
+  delivery:Read<Originals['delivery'],{readonly origin?:Origin}>
+  factory?:Read<Originals['factory'],{readonly origin?:Origin}>
 }
 
 type Target={subject:Subject;approval:Approval}

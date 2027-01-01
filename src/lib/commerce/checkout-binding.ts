@@ -2,7 +2,9 @@ import type { ClientScope } from '../contracts/work'
 import { stableStamp } from './checkout'
 import { initialReceiptStore, type InitialPublicationAuthority } from './checkout-issuer'
 import type { CheckoutPublications } from './checkout-originals'
-import { createCheckoutPublications, type InitialCheckoutSources } from './checkout-publications'
+import { createCheckoutPublications, type InitialCheckoutSources, type InitialDecision } from './checkout-publications'
+import { reviewFingerprint } from './draft'
+import { validDeadline } from './period'
 
 type Sql=Parameters<InitialPublicationAuthority['proof']>[0]
 type Records=Omit<InitialCheckoutSources,'ownerDb'|'now'|'custody'|'recovery'>
@@ -11,8 +13,20 @@ type Host=Pick<CheckoutPublications,'ownerDb'|'now'> & {
 }
 type Read<T>=(sql:Sql,owner:ClientScope,id:string)=>Promise<T|null>
 type Pin={verify():void;refresh():Promise<void>}
+type Supply={
+  grant:NonNullable<Awaited<ReturnType<InitialPublicationAuthority['issuance']>>>
+  factory:NonNullable<Awaited<ReturnType<NonNullable<Records['factory']>>>>
+  factoryRead:boolean
+  delivery:NonNullable<Awaited<ReturnType<Records['delivery']>>>
+}
 
 function check(ok:unknown):asserts ok{if(!ok)throw Error('購入確認の原本と本人・会社の版を再確認してください')}
+
+// Equality only. Compute once when the issuer records the decision, including
+// the selected amounts, subject, inspection and both publisher editions.
+export function initialDecisionDigest(revision:string,decision:InitialDecision){
+  return reviewFingerprint({stamp:stableStamp(['initial-confirmation',revision,decision])})
+}
 
 // Capture the full publications before projection. A fresh read detects a
 // replaced record, even if its published revision has not advanced. Keep
@@ -47,15 +61,65 @@ export function pinInitialCheckout(records:Records,authority:InitialPublicationA
       return first
     }
   }
+  const purchase=watch(records.purchase.bind(records)),issuance=watch(authority.issuance.bind(authority))
+  const delivery=watch(records.delivery.bind(records)),factory=records.factory&&watch(records.factory.bind(records))
+  const supply=new WeakMap<Sql,Supply>()
+  const label=(s:unknown)=>typeof s==='string'&&!!s&&s.trim()===s
+  async function reviewed(sql:Sql,owner:ClientScope,id:string){
+    const page=await purchase(sql,owner,id)
+    const decision=page?.rows[0],review=decision?.review
+    if(!page||page.rows.length!==1||!decision||review?.purpose!=='purchase'||review.status!=='approved')return page
+    const assignment={actorId:owner.actorId,clientId:owner.clientId,dealId:id}
+    check(decision.source==='record'&&stableStamp([decision.assignment,review.assignment])===stableStamp([assignment,assignment]))
+    const quote={...page,rows:[{...decision,review:null}]}
+    const {approval}=review
+    const item=approval?.adopted[0],publishers=approval?.publishers
+    const factoryId=item?.factory.factoryId,factoryReviewId=item?.price.factoryReviewId
+    if(!factory||!approval?.inspection||approval.adopted.length!==1||review.lines.length!==1||
+      !publishers||![publishers.factory,publishers.delivery,approval.editions.factory,approval.editions.delivery,
+        factoryId,factoryReviewId,page.revision].every(label))return quote
+    const digest=await initialDecisionDigest(page.revision,decision)
+    const grant=await issuance(sql,owner,id)
+    if(!grant||grant.purpose!=='initial-confirmation'||grant.decisionDigest!==digest||
+      !validDeadline(grant.validUntil)||host.now()>=Date.parse(grant.validUntil))return quote
+    const {issuerId,inspectionEdition}=approval.inspection
+    if(stableStamp([grant.key])!==stableStamp([{...assignment,issuerId,inspectionEdition}]))return quote
+    const matches=(row:Supply['factory']|Supply['delivery'],kind:'factory'|'delivery')=>
+      row.complete===true&&row.status==='approved'&&row.rows.length===1&&row.revision===approval.editions[kind]&&
+      validDeadline(row.validFrom)&&validDeadline(row.validUntil)&&Date.parse(row.validFrom)<=host.now()&&
+      host.now()<Date.parse(row.validUntil)&&
+      stableStamp([row.origin])===stableStamp([{issuerId:publishers[kind],factoryId,factoryReviewId}])
+    const answer=await factory(sql,owner,id)
+    if(!answer||!matches(answer,'factory'))return quote
+    const terms=await delivery(sql,owner,id)
+    if(!terms||!matches(terms,'delivery'))return quote
+    // Return these same watched pages for projection. The existing reader
+    // checks the actual offers, rates and tiers. Save and cancel reload all
+    // the raw records and revalidate both signals right up to commit.
+    supply.set(sql,{grant,factory:answer,factoryRead:false,delivery:terms})
+    return {...page,revision:digest}
+  }
   const store=initialReceiptStore({
-    issuance:watch(authority.issuance.bind(authority)),proof:watch(authority.proof.bind(authority)),
+    issuance:async sql=>supply.get(sql)?.grant??null,proof:watch(authority.proof.bind(authority)),
     original:authority.original.bind(authority),permit:authority.permit.bind(authority),
   },host.now)
   return createCheckoutPublications({
     now:host.now,
-    purchase:watch(records.purchase.bind(records)),adoption:watch(records.adoption.bind(records)),
+    purchase:reviewed,adoption:watch(records.adoption.bind(records)),
     pricing:watch(records.pricing.bind(records)),rights:watch(records.rights.bind(records)),
-    delivery:watch(records.delivery.bind(records)),factory:records.factory&&watch(records.factory.bind(records)),
+    delivery:async sql=>supply.get(sql)?.delivery??null,
+    async factory(sql,owner,id){
+      const scope=supply.get(sql)
+      check(scope&&factory)
+      if(!scope.factoryRead){
+        scope.factoryRead=true
+        return scope.factory
+      }
+      // The draft reader can ask for another live answer before staging.
+      const next=await factory(sql,owner,id)
+      check(next&&stableStamp([next])===stableStamp([scope.factory]))
+      return next
+    },
     // Receipt lookup uses only the original ticket and independent read
     // permission, including after loss of the current purchase permission.
     recovery:store.recovery,
@@ -79,7 +143,7 @@ export function pinInitialCheckout(records:Records,authority:InitialPublicationA
       return host.ownerDb(owner,async sql=>{
         check(!sessions.has(sql))
         sessions.set(sql,pins)
-        try{return await run(sql)}finally{sessions.delete(sql)}
+        try{return await run(sql)}finally{sessions.delete(sql);supply.delete(sql)}
       },()=>{
         for(const pin of pins)pin.verify()
         validate()
