@@ -41,6 +41,33 @@ replaceOnce(received,`${received}
   console.log('PASS HQ packing / requested ${packing}, quoted and purchased in cartons of 20. No approval, unrelated and stale held.')`)
 
 if(!original){
+// The candidate checks a chosen file before the original fixture registers
+// its own synthetic V1 and V2. No upload or approval is delegated to it.
+replaceOnce("  const firstProof=await submitVersion('V1')",`  const {openCustomerProofSelection}=await import('../../src/lib/product/customer-proof')
+  const proofKey={dealId,orderId,variantId:save.variantId,specRevision:restored.spec_revision,proofId:null}
+  const chosen=(version:string,buffer:Uint8Array)=>({version,file:new File([Uint8Array.from(buffer)],'cup.png',{type:'image/png'})})
+  const finding=(state:string)=>({state,rights:'unknown',upload:false,manufacture:false})
+  const initial=await openCustomerProofSelection(client,proofKey)
+  expect(initial.guidance).toEqual({...finding('initial'),next:'client'})
+  expect(await initial.check(client,proofKey,chosen('V1',bytes))).toEqual(finding('initial'))
+  const other=await openCustomerProofSelection(foreign,proofKey)
+  expect(await other.check(foreign,proofKey,chosen('V1',bytes))).toEqual(finding('held'))
+  const firstProof=await submitVersion('V1')
+  expect(await initial.check(client,proofKey,chosen('V2',revisedBytes))).toEqual(finding('held'))`)
+replaceOnce("  const finalProof=await submitVersion('V2')",`  const returnedKey={...proofKey,proofId:firstProof.id}
+  const correction=await openCustomerProofSelection(client,returnedKey)
+  expect(correction.guidance).toEqual({...finding('returned'),next:'client'})
+  expect(await correction.check(client,returnedKey,chosen('V1',revisedBytes))).toEqual(finding('duplicateVersion'))
+  expect(await correction.check(client,returnedKey,chosen('V2',bytes))).toEqual(finding('sameContent'))
+  expect(await correction.check(client,returnedKey,chosen('V2',revisedBytes))).toEqual(finding('replacement'))
+  const finalProof=await submitVersion('V2')
+  expect(await correction.check(client,returnedKey,chosen('V3',bytes))).toEqual(finding('held'))`)
+replaceOnce("  await ok(start())",`  await ok(start())
+  const startedKey={...proofKey,proofId:finalProof.id}
+  const locked=await openCustomerProofSelection(client,startedKey)
+  expect(locked.guidance).toEqual({...finding('started'),next:null})
+  expect(await locked.check(client,startedKey,chosen('V3',bytes))).toEqual(finding('held'))
+  console.log('PASS HQ file selection / initial and replacement distinguished. Old version, identical bytes, other firm and production checked. Rights unknown.')`)
 replaceOnce('"packing":"100個箱入り"','"packing":"20個箱入り"')
 replaceOnce('合成紙カップをリードから','再注文用の合成紙カップをリードから')
 // Lose only the opening response in the generated example. The original

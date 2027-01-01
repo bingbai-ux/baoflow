@@ -158,8 +158,9 @@ async function checkIntake({staff,leadId,company,dealId,contactId,foreign}){
   verify(same(view,{...stopped,status:'checked',permission:'unknown',phase,dueOn:due_on,leadVersion:version,
     evidenceVersion:0}),'sales receipt for owner')
   verify(same(await readSalesIntake(target,owner),view),'server-derived and pinned intake disagree')
-  verify(same(await inbox.open(dealId),{...stopped,state:'hold',reason:'unavailable',next:null}),
-    'missing archive is not an empty inbox')
+  const missing={...stopped,state:'hold',reason:'unavailable',next:null}
+  verify(same(await inbox.open(dealId),missing) && same(await inbox.status(dealId),missing) &&
+    same(await inbox.openReview(dealId),missing),'missing archive is not an empty inbox or review assignment')
   const hidden=await createCaseInbox(null,staffSession(foreign)).intake(dealId)
   verify(hidden.status==='hold' && hidden.permission===null && !hidden.canContact && !hidden.canOrder &&
     !('leadVersion' in hidden),'intake hidden from another company')
