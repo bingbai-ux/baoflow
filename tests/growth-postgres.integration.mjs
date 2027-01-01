@@ -13,7 +13,8 @@ import { mock } from 'node:test'
 const evidenceOnly=process.argv.length===3&&process.argv[2]==='--sales-evidence'
 const recoveryOnly=process.argv.length===3&&process.argv[2]==='--sales-recovery'
 const creativeRevision=process.argv.length===3&&process.argv[2]==='--creative-revision'
-const assignedOnly=recoveryOnly||creativeRevision||(process.argv.length===3&&process.argv[2]==='--sales-assigned')
+const salesAssigned=process.argv.length===3&&process.argv[2]==='--sales-assigned'
+const assignedOnly=recoveryOnly||creativeRevision||salesAssigned
 const workflowOnly=assignedOnly||(process.argv.length===3&&process.argv[2]==='--sales-workflow')
 if((process.argv.length!==2&&!workflowOnly&&!evidenceOnly) || process.env.BAO_TEST_STACK!=='isolated')
   throw Error('Use only the dedicated BAO test VM without arguments')
@@ -1332,6 +1333,19 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   assert.deepEqual(history.data,[{request_id:used,actor_id:sales.actorId,owner_id:sales.actorId,
     deal_id:null,version:revision,next_action:form.nextAction,due_on:form.dueOn}])
   assert.deepEqual(await submit(fresh,lookup),entry)
+  const nextWork=()=>{
+    const {createOperationsInbox}=require('../src/lib/growth/operations-inbox.ts')
+    const {bindSalesOperation}=require('../src/lib/growth/operations-sales.ts')
+    const sales=bindSalesOperation(async(staff,selected)=>
+      staff.actor===assignment.ownerId&&selected===dealId?source():null)
+    return createOperationsInbox({sales},fresh.identify).next(dealId)
+  }
+  if(salesAssigned){
+    step='case / fresh owner sees the recorded action and date on the original enquiry'
+    assert.deepEqual(await nextWork(),{...safe,canSend:false,status:'review',reminder:null,
+      next:{party:'us',action:form.nextAction,dueOn:form.dueOn,zone:'Asia/Tokyo',
+        path:'/leads/'+lead.leadId,reason:'営業担当が記録した次の対応'}})
+  }
   if(creativeRevision){
     // An explicit new sales admission is required by the registeredAt check.
     // Keep that receipt queued. No second sales copy, reservation or charge.
@@ -1364,6 +1378,10 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
   assert.equal((await resumed.request(dealId)).state,'hold')
   assert.equal((await resumed.caseTask(dealId)).note,'受付内容を確認できません')
   assert.equal((await createPartnerDesk(null,fresh.identify)(dealId)).status,'hold')
+  if(salesAssigned){
+    step='case / shared-contact stop also hides the recorded work on a fresh inbox read'
+    assert.deepEqual(await nextWork(),{...safe,canSend:false,status:'hold',reason:'changed',next:null,reminder:null})
+  }
   await fresh.signOut()
   if(!assignedOnly)assert.equal(attempts,1)
   assert.equal(calls,before+1)

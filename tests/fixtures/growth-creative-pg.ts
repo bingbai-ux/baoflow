@@ -143,12 +143,15 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       const pending=await review().open(dealId)
       assert.ok(pending.state==='submitted'&&pending.version&&pending.action==='review'&&pending.text&&
         pending.text!==first.text&&pending.submittedRevision===current.lead.version)
+      assert.deepEqual(pending.correction,{revision:lead.version,note:'使用時期と数量の確認を先に示してください。'})
+      assert.equal('correction' in await write().desk.open(dealId),false)
+      assert.equal('correction' in await connection(manager,director,updated).desk.open(dealId),false)
       assert.equal((await write().desk.save(dealId,pending.version,adopt)).state,'hold')
       assert.equal((await review().save(dealId,pending.version,adopt)).state,'saved')
       for(const desk of [write().desk,review(),connection(manager,director,updated).desk]){
         const view=await desk.open(dealId)
         assert.ok(view.state==='adopted'&&view.history&&view.adoptedRevision===current.lead.version&&
-          view.action===null&&!('text' in view)&&!view.canContact&&!view.canPublish&&!view.canOrder&&!view.canSpend)
+          view.action===null&&!('text' in view)&&!('correction' in view)&&!view.canContact&&!view.canPublish&&!view.canOrder&&!view.canSpend)
         assert.deepEqual(view.history.map(s=>[s.role,s.stage,s.revision]),[
           ['director','briefed',null],['writer','submitted',lead.version],['reviewer','returned',lead.version],
           ['writer','resubmitted',current.lead.version],['reviewer','adopted',current.lead.version]])

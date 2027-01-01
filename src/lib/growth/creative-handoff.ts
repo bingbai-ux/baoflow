@@ -339,6 +339,13 @@ function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:C
 
     const {decide}=await confirm()
     recordsForCase?.confirm()
+    // A returning reviewer can see their own reason while judging the
+    // replacement. No previous copy, scores or note in the shared history.
+    const returned=action==='review'&&project&&copy?.prior?history?.find(entry=>entry.stage==='returned'):null
+    const correction=returned&&copy?.prior
+    if(correction)check(correction.reviewerId===actor.actorId&&correction.decision==='revise'&&
+      correction.note?.trim()&&correction.note.length<=300&&returned.revision!==null&&
+      edition&&returned.revision<edition.revision)
     const view={...limits,state:stage,action,version:action?token:null,option:choice.option,
       purpose:choice.purpose,brandVersion:choice.brandVersion,specRevision:choice.specRevision,
       rightsUntil:choice.validUntil,use:choice.use,selectedRevision:choice.revision,
@@ -349,6 +356,7 @@ function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:C
       ...(project&&director&&stage==='adopted'?{measurement:
         report?.state==='production'&&report.observation?.values&&report.next===null?'observed':'hold'}:{}),
       ...(history?{history,draftRevision:edition?.revision??null}:{}),
+      ...(correction?{correction:{revision:returned.revision,note:correction.note}}:{}),
       ...(action==='review'&&copy?{text:copy.draft.text}:{})} as const
     return {actor,assigned,view,decide}
   }

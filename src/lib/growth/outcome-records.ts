@@ -9,6 +9,7 @@ import type { CaseOutcomeReader } from './case-outcome'
 import type { CrmTarget } from './crm'
 import { requireActive } from './job-store'
 import { readSalesOrder, type SalesPartnerSource } from './partner-orders'
+import type { PartnerRecords } from './partner-outcome'
 
 type Statement=NonNullable<Awaited<ReturnType<CaseOutcomeReader['statement']>>>
 type History=NonNullable<Awaited<ReturnType<SalesPartnerSource['history']>>>
@@ -27,6 +28,7 @@ export interface OutcomeRecords extends Pick<SalesPartnerSource,'ownerDb'>{
       Promise<Statement&{readonly saleRevision:number}|null>
   }
   attribution?:CaseOutcomeReader['signedConversion']
+  partner?:PartnerRecords
 }
 
 function check(ok:unknown):asserts ok{
@@ -64,6 +66,7 @@ export function connectOutcomeRecords(records:OutcomeRecords):CaseOutcomeReader{
         return current
       }
       return {
+        partner:records.partner,
         async ownerDb(id){
           check(id===ownerId&&!db)
           await login()

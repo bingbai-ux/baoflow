@@ -3,10 +3,11 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import type { CampaignRecords } from '../../src/lib/growth/campaign-records'
-import { createCaseOutcome } from '../../src/lib/growth/case-outcome'
+import { createCaseOutcome,readCampaignPosting } from '../../src/lib/growth/case-outcome'
 import { databaseTime } from '../../src/lib/growth/clock'
 import type { CrmTarget } from '../../src/lib/growth/crm'
 import { connectOutcomeRecords, type OutcomeRecords } from '../../src/lib/growth/outcome-records'
+import { createSalesPartner,type SalesPartnerSource } from '../../src/lib/growth/partner-orders'
 import { dateInJapan } from '../../src/lib/leads/lead'
 import { director } from './growth'
 import type { ExerciseDB } from './growth-archive'
@@ -20,11 +21,13 @@ type Execution=NonNullable<Awaited<ReturnType<CampaignRecords['media']>>>['execu
 // only this one exact projection to the same session, under authenticated
 // RLS with the verified director's ID. The ordinary profile and operation
 // RPCs still run on the signed-in director's client. No staged work entries.
-function localStatement(db:ExerciseDB,manager:Login,dealId:string):Login{
+function localStatement(db:ExerciseDB,manager:Login,dealId:string,
+  range?:Pick<Execution,'executedAt'|'observedAt'>&{matched():void}):Login{
   return async()=>{
     const staff=await manager()
     assert.equal(staff?.actor,director.actorId)
     assert.ok(staff)
+    let from:string|null=null,through:string|null=null
     const invoice={
       select(columns:string){
         assert.equal(columns,'id,deal_id,seq,revision:snapshot->>revision,lines:snapshot->lines,subtotal:snapshot->subtotal_jpy,tax:snapshot->tax_jpy,total:snapshot->total_jpy')
@@ -34,7 +37,18 @@ function localStatement(db:ExerciseDB,manager:Login,dealId:string):Login{
         assert.ok(key==='deal_id'&&value===dealId||key==='status'&&value==='agreed')
         return this
       },
+      gte(key:string,value:string){
+        assert.ok(range&&key==='agreed_at'&&value===new Date(range.executedAt).toISOString())
+        from=value
+        return this
+      },
+      lte(key:string,value:string){
+        assert.ok(range&&key==='agreed_at'&&value===new Date(range.observedAt).toISOString())
+        through=value
+        return this
+      },
       async maybeSingle(){
+        assert.ok(range?from&&through:from===null&&through===null)
         await db.exec('savepoint director_read')
         try{
           await db.query("select set_config('request.jwt.claim.sub',$1,true)",[staff.actor])
@@ -42,9 +56,11 @@ function localStatement(db:ExerciseDB,manager:Login,dealId:string):Login{
             a.snapshot->'lines' as lines,a.snapshot->'subtotal_jpy' as subtotal,
             a.snapshot->'tax_jpy' as tax,a.snapshot->'total_jpy' as total
             from public.order_agreements a join public.profiles p on p.id=auth.uid() and p.role='admin'
-            where current_user='authenticated' and p.id=$1 and a.deal_id=$2 and a.status='agreed' limit 2`,
-          [staff.actor,dealId])
+            where current_user='authenticated' and p.id=$1 and a.deal_id=$2 and a.status='agreed'
+              and ($3::timestamptz is null or a.agreed_at between $3::timestamptz and $4::timestamptz)
+            limit 2`,[staff.actor,dealId,from,through])
           assert.equal(rows.length,1)
+          range?.matched()
           return {data:rows[0],error:null}
         }finally{await db.exec('rollback to savepoint director_read; release savepoint director_read')}
       },
@@ -98,14 +114,30 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
     const statement={directorId,ownerId,period,ref,invoiceRevision,revision:1,saleRevision:1,operationRevision:0,
       invalidated,lines:[{quote_id:quote,price_revision,quantity:100,quantity_unit:'個',unit_jpy:25.33,
         net_jpy:2533,bookedJpy:2533,costJpy:null,returnedNetJpy:0}]}
-    let salesRead=true
-    const accounting=connectOutcomeRecords({
-      writer,async ownerDb(id){return salesRead&&id===ownerId?db:null},
+    const history={acquisition:ref,invalidated,cases:[{target,outcome,edition:{invoiceRevision,saleRevision:1},
+      purchase:null,recipient:null,contracts:null,expenses:null}]}
+    let salesRead=true,owners=0,partnerReads=0,reviews=0,payments=0
+    const partner:SalesPartnerSource={
+      async ownerDb(id){owners++;return salesRead&&id===ownerId?db:null},
+      async history(actor,key){
+        assert.deepEqual([actor,key],[sales,target])
+        partnerReads++
+        return history
+      },
+      async review(){reviews++;return null},
+      async payments(){payments++;return null},
+    }
+    // This adopted case has no referral agreement. Do not borrow the
+    // appointment fee, approval or ledger line from the agency exercise.
+    const reward=await createSalesPartner(partner,writer)(dealId)
+    assert.ok(reward.status==='hold'&&!reward.canPay&&!('shares' in reward)&&!('grossProfitJpy' in reward))
+    assert.deepEqual([partnerReads,reviews,payments],[2,0,0])
+    const records:OutcomeRecords&{partner:Pick<SalesPartnerSource,'review'|'payments'>}={
+      writer,ownerDb:partner.ownerDb,partner:{review:partner.review,payments:partner.payments},
       async history(actor,owner,key){
         assert.deepEqual([actor,owner,key],[director,sales,target])
         historyReads++
-        return {acquisition:ref,invalidated,cases:[{target,outcome,edition:{invoiceRevision,saleRevision:1},
-          purchase:null,recipient:null,contracts:null,expenses:null}]}
+        return history
       },
       accounting:{
         async revision(actor,id,range){assert.deepEqual([actor,id,range],[director,dealId,period]);return 1},
@@ -120,7 +152,8 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
         signatures++
         return null
       },
-    })
+    }
+    const accounting=connectOutcomeRecords(records)
     const denied=await createCaseOutcome(accounting,writer)(dealId,period)
     assert.ok(denied.status==='hold'&&!('bookedJpy' in denied)&&!statements)
     const summary=await createCaseOutcome(accounting,localStatement(db,manager,dealId))(dealId,period)
@@ -128,6 +161,38 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
     assert.deepEqual([summary.acquired,summary.channel,summary.orderedGrossJpy,summary.bookedJpy,
       summary.grossProfitJpy,summary.minutes,summary.actualJpy],['web','assisted',2787,2533,null,null,null])
     assert.deepEqual([historyReads,statements,signatures],[2,1,0])
+
+    // Negative controls on the exact adopted edition and existing order.
+    // Only the *return value* of a private signature reader is simulated.
+    // No signature, partner claim, expense, work or permission is persisted.
+    const {campaignId,revision,requestId,draftRevision,adoptedVersion,adoptedSeal,evidenceId,
+      executedAt}=execution
+    const conversion={directorId,ownerId,target,ref,media:{campaignId,revision,requestId,draftRevision,
+      adoptedVersion,adoptedSeal,evidenceId,executedAt,observedAt,costRevision:1}}
+    const receipt={signature:'verified' as const,conversion:structuredClone(conversion),invalidated,
+      statementRevision:1,invoiceRevision,operationRevision:0}
+    const unrelated={...receipt,partner:{saleRevision:1,reviewRevision:1,paymentRevision:1,
+      evidenceId:randomUUID(),entries:[{contractId:randomUUID(),expenseId:701,basis:'inGross' as const}]}}
+    let checked=0,invoices=0
+    async function rejected(value:typeof receipt){
+      const reader=connectOutcomeRecords({...records,async attribution(actor,order,id){
+        assert.deepEqual([actor,order,id],[director,ref,evidenceId])
+        checked++
+        return value
+      }})
+      const login=localStatement(db,manager,dealId,{executedAt,observedAt,matched(){invoices++}})
+      await assert.rejects(readCampaignPosting(reader,login,conversion))
+    }
+    const opened=owners
+    // An unrelated allocation on a signed response must stop before the
+    // seller connection, even if the order and all totals still match.
+    await rejected(unrelated)
+    assert.deepEqual([checked,owners,historyReads,statements,invoices],[1,opened,2,2,0])
+    // Matching attribution alone cannot turn absent costs into zero yen.
+    // Both passes must actually have gone through the owner's originals.
+    await rejected(receipt)
+    assert.deepEqual([checked,owners,historyReads,statements,invoices,reviews,payments,costReads],
+      [2,opened+2,4,3,2,0,0,0])
     salesRead=false
     await db.exec('rollback to savepoint sales_read; release savepoint sales_read')
 
@@ -142,6 +207,6 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
       async expenses(){return {execution:structuredClone(execution),ref,invalidated,
         costs:{revision:()=>1,read(){costReads++;throw Error('未承認の費用')}}}},
     })
-    assert.deepEqual([historyReads,statements,signatures,costReads],[2,2,1,0])
+    assert.deepEqual([historyReads,statements,signatures,costReads,reviews,payments],[4,4,1,0,0,0])
   })
 }

@@ -15,6 +15,7 @@ import { requireActive } from './job-store'
 import { canonicalId } from './lead'
 import { projectOutcome, readRecordedOrder, type Outcome } from './outcome'
 import type { PartnerReader } from './partner'
+import { readPartnerPosting,type PartnerPosting,type PartnerRecords } from './partner-outcome'
 
 type Period=Readonly<{from:string;through:string}>
 type Session=NonNullable<Awaited<ReturnType<typeof staffForLeads>>>
@@ -30,19 +31,21 @@ type Conversion=Readonly<{media:Media;ref:OrderRef;directorId:string;ownerId:str
 type Statement=Readonly<{
   directorId:string;ownerId:string;ref:OrderRef;period:Period;invoiceRevision:string
   revision:number;operationRevision:number;lines:readonly Posting[];invalidated:AbortSignal
+  partner?:PartnerPosting
 }>
 // Private read-only dependencies. Pin the director's assignment and the
 // current accounting period through the read. Replacements, even reversions,
 // must invalidate the old statement and the sales owner's history.
 type SalesRecords=Pick<PartnerReader,'ownerDb'|'agreement'|'history'>&{
   recheck?():Promise<()=>void>
+  partner?:PartnerRecords
 }
 export type CaseOutcomeReader=(SalesRecords|{bindSales(actor:StaffScope,report:Statement):SalesRecords})&{
   // Private source verifies the unique attribution signature over these
   // exact fields. Revoke if the decision, link or any covered revision changes.
   signedConversion?(actor:StaffScope,ref:OrderRef,evidenceId:string):Promise<Readonly<{
     signature:'verified';conversion:Conversion;statementRevision:number;invoiceRevision:string
-    operationRevision:number;invalidated:AbortSignal
+    operationRevision:number;invalidated:AbortSignal;partner?:PartnerPosting
   }>|null>
   statement(actor:StaffScope,dealId:string,period:Period):Promise<Statement|null>
   revision(actor:StaffScope,dealId:string,period:Period):Promise<number|null>
@@ -203,7 +206,7 @@ function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conv
           requireActive(live)
           check(proof.invalidated===live&&proof.signature==='verified'&&same(proof.conversion,conversion)&&
             proof.statementRevision===revision&&proof.invoiceRevision===report.invoiceRevision&&
-            proof.operationRevision===report.operationRevision)
+            proof.operationRevision===report.operationRevision&&same(proof.partner,report.partner))
         }
         verify()
       }
@@ -238,6 +241,14 @@ function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conv
       const route=await readChannelSeries(db,owner,period.through,acquisition,
         cases.map(row=>({...row,recipient:null})),originals)
       const result=projectOutcome(target.lead,{...sale,allocations:[],referralAuthority:undefined,referralReview:undefined},order)
+      let partner:Awaited<ReturnType<typeof readPartnerPosting>>|undefined
+      if(conversion&&(sale.allocations.length||selected.contracts?.length||report.partner)){
+        check(sales.partner&&report.partner&&acquisition&&route.acquired!=='unknown'&&
+          route.orders[index].channel!=='unknown'&&'saleRevision' in report&&
+          report.saleRevision===report.partner.saleRevision)
+        partner=await readPartnerPosting(sales.partner,db,owner,history.cases,selected,order,
+          acquisition,report.partner,report.invoiceRevision)
+      }
       const verifyOwner=await sales.recheck?.()
       const current=await admin()
       check(current.actor===director.actorId&&same(bill,await invoice(current.db,dealId,conversion?.media))&&
@@ -246,6 +257,7 @@ function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conv
       const confirm=()=>{
         verifyOwner?.()
         verify?.()
+        partner?.confirm()
         requireActive(invalidated,withdrawn)
         check(report.invalidated===invalidated&&history.invalidated===withdrawn&&
           stamp===stableRecord(report)&&salesStamp===stableRecord(history))
@@ -261,7 +273,7 @@ function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conv
         acquired:route.acquired,channel,orderedGrossJpy:result.orderedGrossJpy,returnedNetJpy:sale.returnedNetJpy,
         bookedJpy:result.bookedJpy,grossProfitJpy:result.grossProfitJpy,...work.values,
         next:complete?null:'未計測の売上・原価・経路と作業記録を確認'} as const
-      return {view,order,sale,expenses:selected.expenses,confirm}
+      return {view,order,sale,expenses:selected.expenses,confirm,partner}
     }catch{return null}
   }
 }
@@ -284,12 +296,22 @@ export async function readCampaignPosting(reader:CaseOutcomeReader,identify:type
   const posted=await source(reader,identify,key)(key.ref.dealId,period)
   check(posted&&posted.view.status==='read'&&posted.sale.state==='recognized'&&posted.expenses&&
     posted.sale.bookedJpy!==null&&posted.sale.costJpy!==null&&posted.view.minutes!==null)
-  const {sale,expenses,order,confirm}=posted
-  return {confirm,values:{bookedJpy:sale.bookedJpy,returnedNetJpy:sale.returnedNetJpy,costJpy:sale.costJpy,
+  const {sale,expenses,order,confirm,partner:review}=posted
+  const partner=review&&{
+    evidence(){confirm();return review.evidenceId},
+    measured(...args:Parameters<typeof review.measured>){
+      confirm()
+      check(args[0].actorId===key.directorId)
+      return review.measured(...args)
+    },
+  }
+  return {confirm,partner,values:{bookedJpy:sale.bookedJpy,returnedNetJpy:sale.returnedNetJpy,costJpy:sale.costJpy,
     caseMinutes:posted.view.minutes,humanSeconds:null},
     match(facts:Outcome,entries:typeof expenses|null){
       confirm()
       check(same(entries,expenses)&&same(facts.ref,sale.ref)&&same(facts.lead,sale.lead)&&
+        same(facts.order,sale.order)&&same(facts.link,sale.link)&&same(facts.allocations,sale.allocations)&&
+        same(facts.referralReview,sale.referralReview)&&
         facts.state===sale.state&&facts.wonOn===sale.wonOn&&facts.first===sale.first&&
         facts.bookedJpy===sale.bookedJpy&&facts.returnedNetJpy===sale.returnedNetJpy&&
         facts.costJpy===sale.costJpy&&facts.freightNetJpy===sale.freightNetJpy)

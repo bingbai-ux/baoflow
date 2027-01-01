@@ -69,7 +69,7 @@ const same=(a:unknown,b:unknown)=>stableRecord(a)===stableRecord(b)
 
 // Compare all participants together. No partial disclosure when one contract,
 // assignment, cancellation or payment is missing or belongs to another case.
-async function compareRewards(reader:PartnerReader,db:Parameters<typeof readCrmFields>[0],actor:StaffScope,
+export async function compareRewards(reader:Pick<PartnerReader,'compensation'>,db:Parameters<typeof readCrmFields>[0],actor:StaffScope,
   row:PartnerCase,original:ApprovedOrder,acquisition:OrderRef,used:Set<string>){
   const {outcome:facts,contracts,target}=row
   const read=reader.compensation
@@ -125,6 +125,18 @@ async function compareRewards(reader:PartnerReader,db:Parameters<typeof readCrmF
     used.add(id)
   }
   return details
+}
+
+// A shared revision must not describe a different service on a repeat.
+export function consistentContracts(cases:readonly PartnerCase[]){
+  const versions=new Map<string,string>(),conflicts=new Set<string>()
+  const key=(c:Contract)=>stableRecord([c.contractId,c.term?.revision])
+  for(const row of cases)for(const contract of row.contracts??[]){
+    const ref=key(contract),value=stableRecord(contract)
+    if(versions.has(ref)&&versions.get(ref)!==value)conflicts.add(ref)
+    versions.set(ref,value)
+  }
+  return (row:PartnerCase)=>!row.contracts?.some(c=>conflicts.has(key(c)))
 }
 
 async function salesProfile(staff:NonNullable<Awaited<ReturnType<typeof staffForLeads>>>){
@@ -193,19 +205,11 @@ export function createPartnerDesk(reader:PartnerReader|null=null,identify:typeof
       const stages=new Map<number,Awaited<ReturnType<typeof compareRewards>>>()
       const used=new Set<string>()
       if(compensation&&acquisition&&report.acquired!=='unknown'){
-        // A shared contract version cannot describe two different services
-        // or terms across a first order and its repeat, even at the same rate.
-        const versions=new Map<string,string>(),conflicts=new Set<string>()
-        const key=(c:Contract)=>stableRecord([c.contractId,c.term?.revision])
-        for(const row of cases)for(const contract of row.contracts??[]){
-          const ref=key(contract),value=stableRecord(contract)
-          if(versions.has(ref)&&versions.get(ref)!==value)conflicts.add(ref)
-          versions.set(ref,value)
-        }
+        const consistent=consistentContracts(cases)
         for(const [i,row] of cases.entries()){
           const order=originals.get(row.target.dealId)
           if(!order||row.outcome?.state!=='recognized'||report.orders[i].channel==='unknown'||
-            row.contracts?.some(c=>conflicts.has(key(c))))continue
+            !consistent(row))continue
           stages.set(i,await compareRewards(reader,db,actor,row,order,acquisition,used))
         }
       }

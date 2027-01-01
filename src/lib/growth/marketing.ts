@@ -82,10 +82,12 @@ async function observe(scope:StaffScope,receipt:ReturnType<typeof selected>,expe
     // Only the independently posted execution can include a return. The
     // comparison examples retain their no-returns requirement.
     const order=posting?.match(facts,input.expenses)
-    const {grossProfitJpy,acquisitionJpy,contributionJpy}=adviseGrowth(scope,lead,facts,{...conditions,comparison:null},order)
+    const {grossProfitJpy,acquisitionJpy,contributionJpy}=posting?.partner
+      ?posting.partner.measured(scope,lead,conditions)
+      :adviseGrowth(scope,lead,facts,{...conditions,comparison:null},order)
     requireMatch(grossProfitJpy!==null&&acquisitionJpy!==null&&contributionJpy!==null)
     checkExpenses(input,acquisitionJpy,expenses)
-    for(const id of [facts.referralReview?.evidenceId,...facts.allocations.flatMap(
+    for(const id of [posting?.partner?.evidence()??facts.referralReview?.evidenceId,...facts.allocations.flatMap(
       row=>[row.confirmationId,row.scheduleId,row.receiptId])]){
       if(id===undefined)continue
       requireMatch(!proofs.has(id))
@@ -94,7 +96,9 @@ async function observe(scope:StaffScope,receipt:ReturnType<typeof selected>,expe
     return {day,wonOn:facts.wonOn,lead,job:structuredClone(job),revision,period:input.period,
       values:{grossProfitJpy,acquisitionJpy,contributionJpy},
       verify(){
-        requireMatch(authority?.confirms(facts.referralReview)&&costs.revision()===revision)
+        if(posting?.partner)posting.confirm()
+        else requireMatch(authority?.confirms(facts.referralReview))
+        requireMatch(costs.revision()===revision)
       },
       unchanged(){
         return !invalidated.aborted&&invalidated===input.invalidated&&authority===input.facts.referralAuthority&&

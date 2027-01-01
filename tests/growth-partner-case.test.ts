@@ -2,8 +2,12 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createClient } from '@supabase/supabase-js'
 import { createCasePartner, type CasePartnerSource } from '../src/lib/growth/case-partner'
+import { readCampaignPosting } from '../src/lib/growth/case-outcome'
+import { readCreativeTask,type CampaignValues } from '../src/lib/growth/marketing'
+import { connectOutcomeRecords,type OutcomeRecords } from '../src/lib/growth/outcome-records'
 import { createSalesPartner, type SalesPartnerSource } from '../src/lib/growth/partner-orders'
-import { facts, id, reviewer } from './fixtures/growth'
+import { conditions, director, facts, id, reviewer } from './fixtures/growth'
+import { pair } from './fixtures/growth-creative'
 import { buyer, lead, paperCup, sales } from './fixtures/standard-cup'
 
 // In-memory owner, CRM, contract and payment sources only. The Supabase
@@ -124,7 +128,7 @@ function sample(){
   // The sales binding receives no order or price loader from the fixture.
   const {ownerDb,history,review,payments:paid}=source
   const assigned=createSalesPartner({ownerDb,history,review,payments:paid},identify)
-  return {control,initial,repeat,scope,approval,payments,run:()=>read(repeat.original.dealId),
+  return {control,initial,repeat,scope,approval,payments,source,run:()=>read(repeat.original.dealId),
     assigned:()=>assigned(repeat.original.dealId)}
 }
 
@@ -264,4 +268,147 @@ test('営業代行は面談と成約支援の記録を分け、同じ条件の�
   assert.deepEqual(result.shares,[{service:'appointment',stage:'paid'},{service:'closing',stage:'scheduled'}])
   d.repeat.review.candidateId=id(941)
   assert.equal((await d.assigned()).status,'hold')
+})
+
+// Independent synthetic media attribution, statement and corrected expense
+// categories for the same repeat as the salesperson above. No live provider.
+function settlement(){
+  const d=sample()
+  const {claim,document}=d.repeat
+  const {target,outcome:sale}=claim
+  const {ref,wonOn:day}=sale
+  const {invoiceRevision}=document
+  const directorId=director.actorId,ownerId=sales.actorId
+  const media={campaignId:id(160),revision:1,requestId:id(161),draftRevision:8,adoptedVersion:4,
+    adoptedSeal:'b'.repeat(64),evidenceId:id(162),costRevision:1,
+    executedAt:Date.parse(day+'T00:00:00Z'),observedAt:Date.parse(day+'T04:00:00Z')}
+  const conversion={directorId,ownerId,target,ref,media}
+  const expenses=[
+    {id:701,basis:'inGross' as const,jpy:56},{id:702,basis:'additional' as const,jpy:20},
+    {id:703,basis:'additional' as const,jpy:120},
+  ]
+  const partner={evidenceId:id(131),saleRevision:1,reviewRevision:1,paymentRevision:2,entries:[
+    {contractId:id(12),expenseId:701,basis:'inGross' as const},
+    {contractId:id(22),expenseId:702,basis:'additional' as const},
+  ]}
+  const stated=new AbortController(),signed=new AbortController()
+  const statement={directorId,ownerId,period:{from:day,through:day},ref,invoiceRevision,partner,
+    saleRevision:1,revision:3,operationRevision:2,invalidated:stated.signal,
+    lines:[{...document.lines[0],bookedJpy:2433,costJpy:1800,returnedNetJpy:100}]}
+  const signature={conversion:structuredClone(conversion),invoiceRevision,statementRevision:3,operationRevision:2,
+    signature:'verified' as const,invalidated:signed.signal,partner:structuredClone(partner)}
+  const bill={id:ref.agreementId,deal_id:ref.dealId,seq:ref.seq,revision:invoiceRevision,
+    lines:structuredClone(document.lines),subtotal:2533,tax:254,total:2787}
+  const cost={kind:'reconcile',complete:'yes',actual:'1700',additional:'20',storage:'0'}
+  const work={day,firstDay:day,legacy:false,readOnly:false,complete:true,costs:cost,minutes:35,revision:2,history:[
+    {id:id(164),day,revision:2,kind:'reconcile',fields:cost},
+    {id:id(165),day,revision:1,kind:'work',minutes:35,fields:{kind:'work'},prior:null,replaced:null},
+  ]}
+  function login(manager:boolean):OutcomeRecords['writer']{
+    return (async()=>({actor:manager?directorId:d.control.owner,db:{
+      from(table:string){
+        if(table==='profiles')return {select(){return this},eq(){return this},
+          async single(){return {data:{role:manager?'admin':d.control.role},error:null}}}
+        assert.ok(manager&&table==='order_agreements')
+        return {select(){return this},eq(){return this},gte(){return this},lte(){return this},
+          async maybeSingle(){return {data:structuredClone(bill),error:null}}}
+      },
+      async rpc(name:string){assert.ok(manager&&name==='phase1_operation_case');return {data:work,error:null}},
+    }})) as unknown as OutcomeRecords['writer']
+  }
+  const records:OutcomeRecords={writer:login(false),ownerDb:d.source.ownerDb,
+    partner:{review:d.source.review,payments:d.source.payments},
+    async history(manager,owner,key){
+      assert.deepEqual([manager,owner,key],[director,sales,target])
+      return {acquisition:d.initial.claim.outcome.ref,
+        cases:[d.initial.claim,{...claim,expenses}],invalidated:d.scope.signal}
+    },
+    accounting:{async revision(){return statement.revision},async statement(){return statement}},
+    async attribution(){return signature},
+  }
+  const read=()=>readCampaignPosting(connectOutcomeRecords(records),login(true),conversion)
+  async function measure(){
+    const posting=await read()
+    const {left,right,choice}=await pair(media.observedAt)
+    const job={kind:'draft' as const,source_id:media.campaignId,owner_id:ownerId,request_id:media.requestId,revision:8}
+    const input={facts:sale,conditions:{...conditions,agreementId:ref.agreementId},revision:1,
+      invalidated:stated.signal,job,day,expenses}
+    let result:CampaignValues|null=null
+    const view=await readCreativeTask(director,left.receipt,right.receipt,choice,left.original,async()=>({
+      receipt:{requestId:media.requestId,owner:sales,ref,origin:'adopted',flow:null,costs:{revision:()=>1,read:()=>input}},
+      posting,posted:{job,lead:target.lead,day,approval:{async reread(){posting.confirm()},current:posting.confirm}},
+      async recheck(row){return ()=>{posting.confirm();result=row?.values??null}},
+    }))
+    return view.state==='brief'?result:null
+  }
+  return {...d,expenses,partner,statement,signature,records,read,measure}
+}
+
+test('G03→G07 | 再注文の返品100円、原価内紹介56円、別計上の成約支援20円。単一契約も一度だけ控除',async()=>{
+  const d=settlement()
+  const before=JSON.stringify([d.initial,d.repeat,d.statement])
+  assert.deepEqual(await d.measure(),{grossProfitJpy:633,acquisitionJpy:140,contributionJpy:493})
+  assert.equal(JSON.stringify([d.initial,d.repeat,d.statement]),before)
+  assert.deepEqual([d.control.calls,d.control.orders],[2,4])
+  const {claim,review,statement}=d.repeat
+  claim.contracts.pop()
+  claim.outcome.allocations.pop()
+  review.entries.pop()
+  statement.schedules.shift()
+  d.expenses.splice(1,1)
+  d.partner.entries.pop()
+  d.signature.partner=structuredClone(d.partner)
+  assert.deepEqual(await d.measure(),{grossProfitJpy:633,acquisitionJpy:120,contributionJpy:513})
+})
+
+test('G03→G07 | 署名後の同額再計上は再審査・支払照合・再署名まで保留',async()=>{
+  const d=settlement()
+  const first=await d.read()
+  const other={...director,actorId:id(962)}
+  assert.ok(first.partner)
+  assert.throws(()=>first.partner!.measured(other,d.repeat.claim.target.lead,
+    {...conditions,directorId:other.actorId,agreementId:d.repeat.original.agreementId}))
+  assert.doesNotMatch(JSON.stringify(first),/evidenceId|reviewerId|contractId|receiptId|supplement|partnerId/)
+  d.approval.abort()
+  assert.throws(first.confirm)
+  assert.throws(first.partner.evidence)
+  const changed=settlement()
+  const {review,claim,statement}=changed.repeat
+  claim.edition.saleRevision++
+  changed.statement.saleRevision++
+  changed.statement.revision++
+  changed.partner.saleRevision++
+  await assert.rejects(changed.read)
+  changed.signature.statementRevision++
+  changed.signature.partner=structuredClone(changed.partner)
+  await assert.rejects(changed.read)
+  review.edition.saleRevision++
+  review.revision++
+  changed.partner.reviewRevision++
+  changed.signature.partner=structuredClone(changed.partner)
+  await assert.rejects(changed.read)
+  statement.reviewRevision++
+  statement.revision++
+  changed.partner.paymentRevision++
+  await assert.rejects(changed.read)
+  changed.signature.partner=structuredClone(changed.partner)
+  assert.deepEqual(await changed.measure(),{grossProfitJpy:633,acquisitionJpy:140,contributionJpy:493})
+})
+
+test('G03→G07 | 担当・審査・独立資料の欠落、内訳相違と二重割当、支払後訂正の保留',async()=>{
+  const faults:Record<string,(d:ReturnType<typeof settlement>)=>void>={
+    actor:d=>d.control.owner=id(192),role:d=>d.control.role='admin',transfer:d=>Object.assign(d.repeat.review,{ownerId:id(191)}),
+    reviewer:d=>d.control.reviewer=false,removed:d=>d.control.cancelled=true,
+    missing:d=>delete d.records.partner,absent:d=>d.expenses.shift(),
+    basis:d=>Object.assign(d.expenses[0],{basis:'additional'}),
+    repeated:d=>{d.partner.entries[1].expenseId=701;d.signature.partner=structuredClone(d.partner)},
+    stale:d=>d.repeat.review.returnedNetJpy=0,
+    adjust:d=>Object.assign(d.repeat.claim.outcome.allocations[0],{recordedJpy:60}),
+    stop:d=>d.control.afterRead=()=>d.payments.abort(),
+  }
+  for(const [name,change] of Object.entries(faults)){
+    const d=settlement()
+    change(d)
+    await assert.rejects(d.read,name)
+  }
 })

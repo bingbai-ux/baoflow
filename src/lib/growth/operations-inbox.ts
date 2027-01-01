@@ -9,10 +9,12 @@ import { requireTool, type AgentExercise } from './engine'
 import { canonicalId } from './lead'
 import { operationsHold, operationsNext, type ReminderBasis } from './operations'
 import { bindHandoff, type HandoffAuthority, type HandoffSource } from './operations-handoff'
+import type { bindSalesOperation } from './operations-sales'
 
 type Session=NonNullable<Awaited<ReturnType<typeof staffForLeads>>>
 type Services={
   handoff?:HandoffSource
+  sales?:ReturnType<typeof bindSalesOperation>
   timing?:(dealId:string,sourceId:string)=>Promise<ReminderBasis|null>
   // A human can inspect the operational record without involving an agent.
   // An agent may only review evidence, never inherit the owner's authority.
@@ -162,6 +164,11 @@ export function createOperationsInbox(services:Services={},identify:typeof staff
       const task=initial.details.summary.next
       const basis=task&&initial.rows.some(row=>row.id===task.id&&row.reason==='waiting')&&services.timing
         ?await services.timing(dealId,task.id):null
+      // Keep handoffs, date problems and unresolved notices ahead of an
+      // internal sales reminder. No other operator or agent gets its text.
+      const sales=!agent&&services.sales
+      const follow=sales&&operationsNext(dealId,first.actor,initial.details,initial.rows,Date.now(),basis).status==='clear'
+        ?await sales(first,initial.current,identify):null
       const latest=await identify()
       if(latest?.actor!==first.actor)return operationsHold('access')
       const current=await read(latest,dealId)
@@ -173,7 +180,10 @@ export function createOperationsInbox(services:Services={},identify:typeof staff
         return operationsHold('access')
       if(!enabled()||(basis&&(!(basis.revoked instanceof AbortSignal)||basis.revoked.aborted)))
         return operationsHold('stopped')
-      return operationsNext(dealId,latest.actor,current.details,current.rows,Date.now(),basis)
+      const next=operationsNext(dealId,latest.actor,current.details,current.rows,Date.now(),basis)
+      if(next.status!=='clear'||!sales)return next
+      if(services.sales!==sales||!follow)return operationsHold('changed')
+      return await follow()
     }catch{return operationsHold('unavailable')}
   }
   // Only a human with a separate, current handoff assignment may use this

@@ -31,7 +31,7 @@ export type CasePartnerSource=Pick<PartnerReader,'ownerDb'|'agreement'|'history'
 
 // Match payment evidence to an independently reviewed distribution. The desk
 // rechecks the CRM candidate, terms, returns, entitlement and exact amounts.
-function join(review:Review,statement:Statement):PartnerEvidence|null{
+export function joinCompensation(review:Review,statement:Statement):PartnerEvidence|null{
   if(statement.complete!==true||statement.evidenceId!==review.evidenceId||
     stableRecord(statement.ref)!==stableRecord(review.ref)||!Array.isArray(statement.schedules)||
     !Array.isArray(review.entries))return null
@@ -89,7 +89,7 @@ export function createCasePartner(source:CasePartnerSource,identify=staffForLead
           review.ref.clientId!==target.lead.clientId)return null
         const statement=await source.payments({...actor},structuredClone(target))
         if(!statement||!current(statement,actorId,'payments:'+target.dealId))return null
-        return join(review,statement)
+        return joinCompensation(review,statement)
       },
     },identify)
     const result=await desk(dealId)
