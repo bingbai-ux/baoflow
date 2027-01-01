@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { ArrowRight, BookOpen, CalendarDays, Check, CirclePause, ClipboardCheck, ShieldCheck, UserRound } from 'lucide-react'
 import { validateLeadCommand, type LeadCommand } from '../../src/lib/leads/lead'
-import { event, account, reviewer, accepted, task, exercise } from '../fixtures/growth'
+import { event, account, id, reviewer, accepted, task, exercise } from '../fixtures/growth'
 import { exerciseNow, sales } from '../fixtures/standard-cup'
 import { previewPermission } from './growth-permission'
 import '../../src/components/growth/proposal.css'
@@ -14,16 +14,18 @@ async function reviewedExample(){
   const draft=await flow.prepare(event,sales)
   source.complete()
   const result=await flow.review(reviewer,event.eventId,accepted)
-  if(result.decision!=='recommend'||sales.actorId===reviewer.actorId)throw Error('別担当の審査を確認できません')
+  if(result.decision!=='recommend'||sales.actorId===reviewer.actorId||task.ownerId!==sales.actorId||
+    draft.writerId!==sales.actorId||draft.requestId!==event.eventId||draft.revision!==event.revision)
+    throw Error('営業担当と審査した原稿の版を確認できません')
   const permission=await previewPermission(sample,event,false)
   return {sample,permission,draft,note:accepted.note}
 }
 type Example=Awaited<ReturnType<typeof reviewedExample>>
-type State='loading'|'reviewed'|'plan'|'unknown'|'saved'|'stopped'|'unavailable'
+type State='loading'|'reviewed'|'plan'|'unknown'|'saved'|'stopped'|'changed'|'unavailable'
 const next={
   loading:'相談と担当を確認しています',reviewed:'原稿の審査が終わりました',plan:'次の対応を決める',
-  saved:'相談に記録しました',unknown:'記録の結果を確認してください',
-  stopped:'連絡を停止しました',unavailable:'原稿を開けません',
+  saved:'相談に記録しました',unknown:'予定の保存結果が不明です',
+  stopped:'連絡を停止しました',changed:'担当者が変わりました',unavailable:'原稿を開けません',
 }
 const day=(date:string)=>new Intl.DateTimeFormat('ja-JP',{month:'long',day:'numeric',timeZone:'Asia/Tokyo'}).format(new Date(date))
 const today=exerciseNow.slice(0,10)
@@ -54,13 +56,14 @@ function ExampleCase({reset}:{reset:()=>void}){
     if(state!=='loading')heading.current?.focus({preventScroll:true})
     window.scrollTo(0,0)
   },[state])
-  const halt=()=>{
+  const halt=(reason:'stopped'|'changed')=>{
     stopped.current=true
     if(example){
-      example.sample.source.decision='stopped'
-      example.sample.engine.stop()
+      const {source,engine}=example.sample
+      if(reason==='changed')source.record={...source.record,ownerId:id(101)}
+      else{source.decision='stopped';engine.stop()}
     }
-    load(undefined);report('');show('stopped')
+    load(undefined);report('');show(reason)
   }
   async function advance(){
     if(!example||waiting.current||stopped.current)return
@@ -104,20 +107,22 @@ function ExampleCase({reset}:{reset:()=>void}){
     <div className="proposal-crumb">営業相談<span aria-hidden>／</span>社内引継ぎ</div>
     <header className="proposal-title">
       <div><h1>{account.name}</h1><p>新店の紙カップのご相談</p></div>
-      {pending&&<button className="ux-secondary" onClick={halt}><CirclePause size={16} aria-hidden/>連絡を停止</button>}
+      {pending&&<button className="ux-secondary" onClick={()=>halt('stopped')}><CirclePause size={16} aria-hidden/>連絡を停止</button>}
     </header>
     <div className="proposal-columns">
       <section className="proposal-focus" aria-busy={busy||state==='loading'}>
         <div className="proposal-meta">
-          <span><UserRound size={15} aria-hidden/>営業担当</span>
+          <span><UserRound size={15} aria-hidden/>{example?'あなたが担当':'営業担当'}</span>
+          {(hand||state==='unknown')&&example&&<span><ShieldCheck size={15} aria-hidden/>{example.permission.label}</span>}
           {(ready||saved)&&<span><CalendarDays size={15} aria-hidden/>対応期限 <time dateTime={saved?.due_on??task.dueOn!}>{day(saved?.due_on??task.dueOn!)}</time></span>}
         </div>
         <h2 ref={heading} tabIndex={-1}>{next[state]}</h2>
         {ready&&<>
-          <p className="proposal-muted">引き取ると次の対応を記録できます。お客様には送信されません。</p>
+          <p className="proposal-muted">{ready.permission.label}。原稿を引き取っても、お客様には送信されません。</p>
           <article><h3>提案文<span>第{ready.draft.revision}版・未送信</span></h3><p>{ready.draft.text}</p></article>
         </>}
-        {(ready||hand)&&example&&<p className="proposal-note"><ClipboardCheck aria-hidden size={17}/><span><b>審査担当からの申し送り</b>{example.note}</span></p>}
+        {(ready||hand)&&example&&<p className="proposal-note"><ClipboardCheck aria-hidden size={17}/><span>
+          <b>{hand?`第${example.draft.revision}版・社内引取済み・未送信`:'審査担当からの申し送り'}</b>{example.note}</span></p>}
         {hand&&<div className="proposal-review">
           <label htmlFor="sales-action">次の対応</label>
           <textarea id="sales-action" ref={input} value={action} onChange={e=>{edit(e.target.value);report('')}} maxLength={200} rows={2}/>
@@ -132,7 +137,8 @@ function ExampleCase({reset}:{reset:()=>void}){
           <article><h3>次の対応<span>営業担当</span></h3><p>{saved.next_action}</p></article>
           <p className="proposal-muted">社内の対応予定です。成約や注文としては扱いません。</p>
         </>}
-        {state==='unknown'&&<p role="alert">記録後の応答が途切れました。もう一度登録せず、元の受付を確認してください。</p>}
+        {state==='unknown'&&example&&<p role="alert">原稿の第{example.draft.revision}版は社内引取済み・未送信です。予定は再登録せず、元の受付を確認してください。</p>}
+        {state==='changed'&&<p role="alert">前の担当者は原稿を開けません。相談の記録で現在の担当者を確認してください。</p>}
         {state==='unavailable'&&<p role="alert">相談記録で担当者、連絡の許可と最新の審査結果を確認してください。</p>}
         {state==='stopped'&&<p className="proposal-muted">この連絡先への案内を停止し、原稿を非表示にしました。相談の記録で停止状況を確認できます。</p>}
         {error&&<p role="alert">{error}</p>}
@@ -151,9 +157,10 @@ function ExampleCase({reset}:{reset:()=>void}){
           <dt>原稿</dt><dd>{ready?'審査済み':hand||state==='unknown'||saved?'社内引取済み':'利用保留'}</dd>
           <dt>お客様への送信</dt><dd>なし</dd></dl>
         {example&&<details><summary>確認できていないこと</summary><p>必要数量・希望納期・金額・製造条件は未確定です。</p></details>}
-        {(ready||hand)&&<details><summary>応答がない場合を試す</summary>
+        {(ready||hand)&&<details><summary>応答の中断・担当変更を試す</summary>
           <label className="proposal-help" style={{display:'flex',alignItems:'center',minHeight:44,gap:8}}>
             <input type="checkbox" checked={lost} onChange={e=>simulate(e.target.checked)}/>記録時に応答を中断</label>
+          <button className="ux-secondary" onClick={()=>halt('changed')}>担当変更を試す</button>
         </details>}
       </aside>
     </div>
