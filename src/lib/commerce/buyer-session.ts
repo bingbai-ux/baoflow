@@ -6,6 +6,8 @@ import { sameBuyer, stableStamp } from './checkout'
 import { pinInitialCheckout } from './checkout-binding'
 import { bindOwnerCheckout, checkoutBuyerSql } from './checkout-originals'
 import { createCheckoutPublications, type InitialCheckoutSources } from './checkout-publications'
+import { createConfirmedReorderReader, type ConfirmedReorderQuery, type ConfirmedReorderResolver,
+  type ConfirmedReorderSources } from './confirmed-reorders'
 import type { CheckoutSession } from './customer-checkout'
 import type { BuyerDemandSources } from './purchase-comparison'
 import { isRecord, requestNumber } from './draft'
@@ -18,6 +20,12 @@ type Sql=Parameters<Parameters<PortalPublications['ownerDb']>[1]>[0]
 type PortalClient=Awaited<ReturnType<Parameters<typeof createOwnerPortalAction>[0]>>
 type InitialRecords=Omit<InitialCheckoutSources,'ownerDb'|'now'|'custody'|'recovery'>
 type Identity=ClientScope & {profileVersion:string;backend:number;started:string}
+type Appointment=NonNullable<Awaited<ReturnType<ConfirmedReorderResolver>>>
+// The server lends this buyer's login only for the consented appointment.
+// Neither a staff login nor a completed order establishes that consent.
+export type BuyerReorderResolver=(query:ConfirmedReorderQuery)=>Promise<Readonly<Omit<Appointment,'source'>&{
+  source:Pick<ConfirmedReorderSources,'selfOrder'|'agreedLine'>;consent:AbortSignal
+}>|null>
 
 // begin opens READ COMMITTED with the verified application principal.
 // Hold the login and all issuer locks through the actual end of commit.
@@ -64,13 +72,15 @@ export function createBuyerTransactions(db:CheckoutSession,connection:BuyerConne
     check(Number.isSafeInteger(time)&&time>=last)
     return last=time
   }
-  const ownerDb:PortalPublications['ownerDb']=async(owner,run,validate)=>{
+  const ownerDb=async<T>(owner:ClientScope,run:(sql:Sql)=>Promise<T>,validate:()=>void,confirmed?:()=>void)=>{
+    confirmed?.()
     check(typeof window==='undefined'&&live()&&!busy.has(connection)&&owner.role==='client'&&
       requestNumber(owner.actorId)&&requestNumber(owner.clientId)&&(!bound||sameBuyer(bound,owner)))
     const buyer=Object.freeze({...owner})
     const login=async()=>{
       const {data,error}=await db.auth.getUser()
       check(live()&&!error&&data.user?.id===buyer.actorId&&sameBuyer(buyer,owner))
+      confirmed?.()
     }
     const identity=async()=>{
       const {rows}=await connection.query<Identity>(buyerSessionSql)
@@ -90,7 +100,7 @@ export function createBuyerTransactions(db:CheckoutSession,connection:BuyerConne
       const first=await identity()
       const initialCommit=connection.commitInitial
       bound=buyer
-      let origin:string|undefined,initial=false,inFlight=false,failed=false
+      let origin:string|undefined,initial=false,inFlight=false,failed=false,orderRead=false
       let slot:string|undefined
       let changed:{text:string;params:unknown[];snapshot:string}|undefined
       const sql:Sql={async query<T>(text:string,values?:unknown[]){
@@ -99,6 +109,13 @@ export function createBuyerTransactions(db:CheckoutSession,connection:BuyerConne
           inFlight=true
           const params=structuredClone(values)
           const [id,target,action,edition]=params
+          // Confirmed history may read only the approval then its order,
+          // once each. The common buyer and case checks below still apply.
+          if(confirmed){
+            confirmed()
+            check(!orderRead&&text===(origin?portalOrderSql:portalBuyerSql))
+            orderRead=!!origin
+          }
           if(text===initialConfirmationSql){
             check(initial&&origin&&params.length===4&&isRecord(id,['issuerId','inspectionEdition','actorId','clientId','dealId'])&&
               id.actorId===buyer.actorId&&id.clientId===buyer.clientId&&id.dealId===origin)
@@ -130,6 +147,7 @@ export function createBuyerTransactions(db:CheckoutSession,connection:BuyerConne
           }
           const reply=await connection.query<T>(text,params)
           check(owns(sql))
+          confirmed?.()
           if(text===portalConfirmationSql&&action!=='read'){
             changed={text,params:[id,target,'read',edition,null,null],snapshot:stableStamp(reply.rows)}
           }
@@ -140,7 +158,7 @@ export function createBuyerTransactions(db:CheckoutSession,connection:BuyerConne
       current=sql
       const result=await run(sql)
       current=undefined
-      check(!failed&&!inFlight&&origin)
+      check(!failed&&!inFlight&&origin&&(!confirmed||orderRead))
       await login()
       // Read the stored pair again under the same #9 lock, including a
       // cancellation. Initial and delivered editions have separate keys.
@@ -152,6 +170,7 @@ export function createBuyerTransactions(db:CheckoutSession,connection:BuyerConne
       let checked=false
       const verify=()=>{
         check(!checked&&stage==='open'&&live()&&sameBuyer(buyer,owner))
+        confirmed?.()
         validate()
         check(live()&&sameBuyer(buyer,owner))
         checked=true
@@ -188,8 +207,37 @@ export function createBuyerTransactions(db:CheckoutSession,connection:BuyerConne
 // lease only while owns(sql) is true. Never give them a raw query runner.
 export function bindBuyerSession(db:PortalClient,connection:BuyerConnection){
   const tx=createBuyerTransactions(db,connection)
+  const login=connection.invalidated
   return {
     owns:tx.owns,
+    // Give the desks only the existing pair reader. No supplied ownerDb,
+    // purchase command or buyer connection crosses this boundary.
+    confirmedReorder(resolve:BuyerReorderResolver|null){
+      return createConfirmedReorderReader(resolve&&(async query=>{
+        if(login.aborted||connection.invalidated!==login||retired.has(connection))return null
+        const grant=await resolve(query)
+        if(!grant)return null
+        const {subject,buyer,repeat,source,consent,invalidated}=grant
+        if(!(consent instanceof AbortSignal)||!(invalidated instanceof AbortSignal))return null
+        const {selfOrder,agreedLine}=source
+        const stamp=stableStamp([subject,buyer,repeat])
+        const signal=AbortSignal.any([login,consent,invalidated])
+        const current=()=>check(!signal.aborted&&grant.consent===consent&&grant.invalidated===invalidated&&
+          grant.source===source&&source.selfOrder===selfOrder&&source.agreedLine===agreedLine&&
+          stamp===stableStamp([grant.subject,grant.buyer,grant.repeat]))
+        current()
+        const records:ConfirmedReorderSources={
+          async ownerDb(owner,run,validate){
+            const result=await tx.ownerDb(owner,run,validate,current)
+            current()
+            return result
+          },
+          selfOrder(...args){current();return selfOrder.apply(source,args)},
+          agreedLine(...args){current();return agreedLine.apply(source,args)},
+        }
+        return {subject,buyer,repeat,source:records,invalidated:signal}
+      }))
+    },
     // One displayed checkout per server binding. The displayed identity
     // can only narrow the signed-in buyer, never select an account. Only
     // the host supplies the records and the independent issuing authority.

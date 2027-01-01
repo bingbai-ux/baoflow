@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import {bindBuyerSession,buyerSessionSql,type BuyerConnection} from '../src/lib/commerce/buyer-session'
+import {checkoutBuyerSql} from '../src/lib/commerce/checkout-originals'
+import {portalConfirmationSql} from '../src/lib/commerce/portal-issuer'
+import {portalBuyerSql,portalOrderSql} from '../src/lib/commerce/portal-originals'
 import {confirmedReorderLine,type ReorderRecords} from '../src/lib/commerce/confirmed-line'
 import {createConfirmedReorderReader,readConfirmedReorderPair,type ConfirmedReorderQuery,
   type ConfirmedReorderSources} from '../src/lib/commerce/confirmed-reorders'
@@ -195,4 +199,85 @@ test('閲覧任命・対象版を途中で差し替えられず、成約側の�
   f.earlier.abort()
   assert.ok(latest.initial.invalidated.aborted&&latest.repeat.invalidated.aborted)
   assert.equal(await current(query),null)
+})
+
+function consentedBuyer(){
+  const f=confirmedReorderExample()
+  const subject={viewer:sales,owner:sales,lead,requestId:id(255),dealId:f.second.dealId,evidenceVersion:1}
+  const consent=new AbortController(),login=new AbortController(),appointment=new AbortController()
+  type Sql=Parameters<ConfirmedReorderSources['selfOrder']>[0]
+  const state={actor:String(buyer.actorId),version:1,logins:0,sql:[] as string[],commits:0,rollbacks:0,
+    provider:async(sql:Sql)=>{assert.ok(shared.owns(sql))}}
+  const db={auth:{async getUser(){
+    state.logins++
+    return {data:{user:{id:state.actor}},error:null}
+  }}} as unknown as Parameters<typeof bindBuyerSession>[0]
+  const connection:BuyerConnection={
+    invalidated:login.signal,now:()=>0,async begin(){},async commit(){state.commits++},
+    async rollback(){state.rollbacks++},discard(){assert.fail('unexpected discard')},
+    async query<T>(sql:string,args?:unknown[]){
+      state.sql.push(sql)
+      if(sql===buyerSessionSql)return {rows:[{...buyer,profileVersion:String(state.version),backend:1,started:'same'} as T]}
+      const records=args?.[0]===f.second.dealId?f.next:f.origin
+      assert.deepEqual(args,[records.deal.id,buyer.clientId,buyer.actorId])
+      if(sql===portalBuyerSql)return {rows:[{actorId:buyer.actorId,clientId:buyer.clientId,sourceId:records.deal.id,
+        agreementId:records.agreement.id,agreementRevision:records.agreement.snapshot.revision} as T]}
+      assert.equal(sql,portalOrderSql)
+      return {rows:[{records:structuredClone(records)} as T]}
+    },
+  }
+  const shared=bindBuyerSession(db,connection)
+  const source:ConfirmedReorderSources={
+    async ownerDb(){assert.fail('別の購入者接続を使用しない')},
+    async selfOrder(...args){await state.provider(args[0]);return f.source.selfOrder(...args)},
+    async agreedLine(...args){assert.ok(shared.owns(args[0]));return f.source.agreedLine(...args)},
+  }
+  const grant={subject,buyer,repeat:f.second,source,consent:consent.signal,invalidated:appointment.signal}
+  const reader=shared.confirmedReorder(async()=>grant)
+  return {f,subject,consent,login,appointment,state,read:()=>reader(subject)}
+}
+
+test('本人の許諾がある担当照会は初回と再注文の各接続でログイン・承認・明細を照合し、撤回は両方に反映',async()=>{
+  const {f,state,read,consent}=consentedBuyer()
+  const result=await read()
+  assert.ok(result)
+  assert.deepEqual([result.initial.ref,result.repeat.ref],[f.first,f.second])
+  const sequence=[buyerSessionSql,portalBuyerSql,portalOrderSql,buyerSessionSql]
+  assert.deepEqual(state.sql,[...sequence,...sequence])
+  assert.deepEqual([state.logins,state.commits,state.rollbacks],[4,2,0])
+  consent.abort()
+  assert.ok(result.initial.invalidated.aborted&&result.repeat.invalidated.aborted)
+  assert.equal(await read(),null)
+  assert.equal(state.logins,4)
+  const next=consentedBuyer(),prior=await next.read()
+  next.login.abort()
+  assert.ok(prior?.repeat.invalidated.aborted)
+  assert.equal(await next.read(),null)
+})
+
+test('本人相違・任命失効・所属版変更では成約を渡さず、別案件・他人・購入確認の照会や変更を接続へ渡さない',async()=>{
+  const {state,read,appointment,subject}=consentedBuyer()
+  state.actor=id(256)
+  assert.equal(await read(),null)
+  assert.deepEqual(state.sql,[])
+  state.actor=buyer.actorId
+  state.provider=async()=>{state.version++}
+  assert.equal(await read(),null)
+  state.provider=async()=>appointment.abort()
+  assert.equal(await read(),null)
+  assert.deepEqual([state.commits,state.rollbacks],[0,2])
+  const {clientId,actorId}=buyer,{dealId}=subject
+  for(const [sql,args] of [
+    [portalOrderSql,[id(257),clientId,actorId]],
+    [portalOrderSql,[dealId,clientId,id(258)]],
+    [checkoutBuyerSql,[dealId,clientId,actorId]],
+    [portalConfirmationSql,[dealId,id(259),'read',null,null,null]],
+    [portalConfirmationSql,[dealId,id(259),'cancel','a'.repeat(64),null,null]],
+  ] as const){
+    const run=consentedBuyer()
+    run.state.provider=async handle=>{await assert.rejects(handle.query(sql,[...args]))}
+    assert.equal(await run.read(),null)
+    assert.deepEqual(run.state.sql,[buyerSessionSql,portalBuyerSql])
+    assert.deepEqual([run.state.commits,run.state.rollbacks],[0,1])
+  }
 })
