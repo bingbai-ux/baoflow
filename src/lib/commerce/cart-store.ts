@@ -140,7 +140,18 @@ export async function readBasket(shop: Shop, choices: readonly Shop[],sourceId?:
 
 export async function saveBasket(shop: Shop, basket: Basket, active?:()=>boolean, sourceId?:string) {
   const owner = ownerOf(shop.scope)
-  const lines = await Promise.all(basket.lines.map(async line =>
-    ({ selection: line.selection, digest: await lineDigest(line,sourceId) })))
-  await exchange(owner, { ...basket, owner, lines },active)
+  // A different cart context (including an ordinary checkout) cannot read
+  // this line's stamp. Preserve its original binding when editing another
+  // line instead of hashing the empty display marker as a new selection.
+  const prior=basket.lines.some(line=>line.stamp==='')?await saved(shop.scope):undefined
+  const lines=await Promise.all(basket.lines.map(async line=>{
+    if(line.stamp!=='')return {selection:line.selection,digest:await lineDigest(line,sourceId)}
+    if(!prior||prior.owner!==owner||prior.pending||basket.pending||prior.revision!==basket.revision-1)
+      throw Error(conflict)
+    const selected=stableStamp([line.selection])
+    const found=prior.lines.filter(row=>unchanged(row.selection,selected))
+    if(found.length!==1)throw Error(conflict)
+    return found[0]
+  }))
+  await exchange(owner,{...basket,owner,lines},active,prior && stableStamp([prior]))
 }

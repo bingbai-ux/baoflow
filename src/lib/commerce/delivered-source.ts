@@ -70,15 +70,30 @@ function edition(p:Packet){
 }
 
 function multiEdition(p:Packet){
-  const bill=amounts(p),{lines,total}=bill
-  requireFact(lines.length>1 && new Set(lines.map(l=>l.quote.toLowerCase())).size===lines.length &&
-    new Set(lines.map(l=>l.variant.toLowerCase())).size===lines.length &&
-    lines.every(l=>typeof l.name==='string' && l.name.trim() && (l.label===null || typeof l.label==='string')))
+  const bill=amounts(p),{total}=bill
+  // #9 share_packet emits only these selected-line fields. An unrecognized
+  // adjustment or cancellation cannot be ignored when comparing the pair.
+  const fields=['name','variant','quote_id','variant_id','quantity','quantity_unit','unit_jpy','net','gross']
+  requireFact(Array.isArray(p.lines)&&p.lines.length>1&&p.lines.every(line=>
+    record(line)&&Object.keys(line).length===fields.length&&fields.every(key=>Object.hasOwn(line,key))))
+  const visible=new Set<string>()
+  const lines=bill.lines.map(line=>{
+    const {name,label}=line
+    requireFact(typeof name==='string'&&name.trim()&&typeof label==='string'&&label.trim())
+    // Distinct internal variant IDs do not help a customer who cannot tell
+    // the two printed labels apart. Preserve the issued text for display.
+    const key=stableStamp([name,label].map(text=>text.normalize('NFKC').trim().replace(/\s+/g,' ')))
+    requireFact(!visible.has(key))
+    visible.add(key)
+    return {...line,name,label}
+  })
+  requireFact(new Set(lines.map(l=>l.quote.toLowerCase())).size===lines.length &&
+    new Set(lines.map(l=>l.variant.toLowerCase())).size===lines.length)
   // The shared packet has the approved invoice tax, not a tax rate. Separate
   // ceilings can exceed the invoice ceiling by at most one yen per extra row.
   const gross=lines.reduce((sum,line)=>sum+line.gross,0)
   requireFact(Number.isSafeInteger(gross) && gross>=total && gross-total<lines.length)
-  return bill
+  return {...bill,lines}
 }
 
 // Only this customer's two current documents. Use the public decision stages,
@@ -211,9 +226,9 @@ async function multiDocuments(db:Database,actor:string,sourceId:string){
   return {stamp:stableStamp([actor,company,sourceId,ws.dates.rows[sourceId],bill,orders]),bill:bill.line}
 }
 
-// Server-only, document totals only. This result is never a reusable line,
-// a per-order receipt, a new price or an instruction to start a purchase.
-export async function readCustomerDocumentTotals(db:Database,sourceId:string){
+// The customer's approved documents, in issued order. Display names, units
+// and quantities only. No quote/variant IDs, per-line tax or PO attribution.
+export async function readCustomerDocumentHistory(db:Database,sourceId:string){
   const held={state:'held'} as const
   if(typeof window!=='undefined' || !uuid(sourceId))return held
   try{
@@ -223,7 +238,16 @@ export async function readCustomerDocumentTotals(db:Database,sourceId:string){
     const last=await multiDocuments(db,actor,sourceId)
     const end=await db.auth.getUser()
     requireFact(!end.error && end.data.user?.id===actor && first.stamp===last.stamp)
-    return {state:'read',scope:'documents',subtotalJpy:last.bill.subtotal,taxJpy:last.bill.tax,
+    const lines=last.bill.lines.map(({name,label,quantity,unit})=>({name,variant:label,quantity,unit}))
+    return {state:'read',scope:'documents',lines,subtotalJpy:last.bill.subtotal,taxJpy:last.bill.tax,
       totalJpy:last.bill.total,canReorder:false} as const
   }catch{return held}
+}
+
+// The totals-only reader retains its public shape and uses the same checks.
+export async function readCustomerDocumentTotals(db:Database,sourceId:string){
+  const result=await readCustomerDocumentHistory(db,sourceId)
+  if(result.state==='held')return result
+  const {state,scope,subtotalJpy,taxJpy,totalJpy,canReorder}=result
+  return {state,scope,subtotalJpy,taxJpy,totalJpy,canReorder} as const
 }
