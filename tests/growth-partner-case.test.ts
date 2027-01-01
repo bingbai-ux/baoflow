@@ -9,7 +9,7 @@ import { bindChannelReorder, type ConfirmedReorder } from '../src/lib/growth/cha
 import { readCreativeTask,type CampaignValues } from '../src/lib/growth/marketing'
 import { connectOutcomeRecords,type OutcomeRecords } from '../src/lib/growth/outcome-records'
 import { createPartnerDesk } from '../src/lib/growth/partner'
-import { createSalesPartner, type SalesPartnerSource } from '../src/lib/growth/partner-orders'
+import { createSalesPartner, createSalesPartnerHistory, type SalesPartnerSource } from '../src/lib/growth/partner-orders'
 import { bindIssuedSales, connectAssignedSales, type AssignedSales } from '../src/lib/growth/sales-owner'
 import { createSalesWorkflow } from '../src/lib/growth/workflow'
 import { conditions, director, facts, id, mockPlanner, pilot, reviewer } from './fixtures/growth'
@@ -257,6 +257,7 @@ test('担当営業本人の案件から採用明細・複数の支援を照合�
   const {claim,review,statement,document}=d.repeat
   const inbox=createCaseInbox({ownerDb:d.source.ownerDb,partnerEvidence:d.issued},d.identify)
   const read=()=>inbox.referralReview(claim.target.dealId)
+  const history=createSalesPartnerHistory(d.issued,d.identify)
   const fixed=JSON.stringify([document,statement.schedules])
   const result=await read()
   assert.equal(result.status,'observed')
@@ -273,6 +274,9 @@ test('担当営業本人の案件から採用明細・複数の支援を照合�
   Object.assign(claim.outcome,{returnedNetJpy:100,bookedJpy:2433})
   claim.edition.saleRevision++
   assert.equal((await read()).status,'hold')
+  const corrected=await history(claim.target.dealId)
+  assert.ok(corrected.status==='observed'&&corrected.bookedJpy===4966&&corrected.selfJpy===2433&&
+    corrected.orders[1].reward==='unknown'&&corrected.orders[1].shares===null)
   review.edition.saleRevision=claim.edition.saleRevision
   review.revision++
   assert.equal((await read()).status,'hold')
@@ -285,6 +289,8 @@ test('担当営業本人の案件から採用明細・複数の支援を照合�
   assert.equal(cancelled.status,'cancelled')
   assert.match(cancelled.next,/支払記録と調整/)
   assert.ok(!('shares' in cancelled)&&!cancelled.canPay)
+  const retained=await history(claim.target.dealId)
+  assert.ok(retained.status==='observed'&&retained.bookedJpy===2533&&retained.orders[1].state==='cancelled')
   assert.equal(JSON.stringify([document,statement.schedules]),fixed)
 })
 
@@ -483,7 +489,9 @@ test('G03→G07 | 営業と管理者が同じ成立原本を再照会し、帰�
   const orders={ownerDb:d.source.ownerDb,agreement:d.source.agreement,history:d.issued.history,
     get confirmedReorder(){return d.issued.confirmedReorder}}
   const totals=createPartnerDesk(orders,d.identify)
-  const referral=createCasePartner({...d.source,...orders,get confirmedReorder(){return d.issued.confirmedReorder}},d.identify)
+  // The sales desk must resolve both agreements itself, with the actual
+  // sales edition, even when the independent buyer assignment disappears.
+  const referral=createSalesPartnerHistory(d.issued,d.identify)
   const selected=createCaseOutcome({...d.records.accounting,...orders,
     get confirmedReorder(){return d.records.confirmedReorder}},d.manager)
   const direct=()=>selected(target.dealId,d.statement.period)
@@ -500,6 +508,7 @@ test('G03→G07 | 営業と管理者が同じ成立原本を再照会し、帰�
   assert.deepEqual(queries.slice(4),[sales,sales].map(viewer=>({viewer,owner:sales,...target})))
   const byCase=await referral(target.dealId)
   assert.ok(byCase.status==='observed'&&byCase.selfJpy===2433&&byCase.orders[1].reward==='observed')
+  assert.deepEqual([byCase.bookedJpy,byCase.additionalJpy,byCase.grossProfitJpy,byCase.canPay],[4966,null,null,false])
   const amount=await direct()
   assert.ok(amount.status==='read'&&amount.channel==='self'&&amount.bookedJpy===2433)
   assert.deepEqual(queries.slice(6),[sales,sales,director,director].map(viewer=>({viewer,owner:sales,...target})))

@@ -99,14 +99,18 @@ export async function readSalesOrder(db:Source<'ownerDb'>,owner:string,row:Pick<
   return {order,stamp:stableRecord(doc)}
 }
 
-// Server binding for a single sales case. The request supplies only its ID.
-// Use the owner's existing read-committed connection on both passes.
-export function createSalesPartner(source:SalesPartnerSource,identify=staffForLeads){
+const limits={canContact:false,canOrder:false,canPay:false} as const
+const hold={...limits,status:'hold',next:'担当と受注訂正・契約・配分の現行版を確認'} as const
+
+// Internal sales history. Resolve each agreement from the current edition
+// over the sales owner's connection, including when no reward was issued.
+// A missing buyer link leaves the channel unknown, not the sale itself.
+export function createSalesPartnerHistory(source:SalesPartnerSource,identify=staffForLeads){
   const confirmedReorder=source.confirmedReorder
-  const limits={canContact:false,canOrder:false,canPay:false} as const
-  const hold={...limits,status:'hold',next:'担当と受注訂正・契約・配分の現行版を確認'} as const
   return async function read(dealId:string){
-    if(source.confirmedReorder!==confirmedReorder)return hold
+    const {ownerDb,history}=source
+    const current=()=>source.ownerDb===ownerDb&&source.history===history&&source.confirmedReorder===confirmedReorder
+    if(!current())return hold
     const cases=new Map<string,Case>()
     const stamps=new Map<string,string>()
     const records=bindIssuedPartnerRecords(source,target=>{
@@ -118,34 +122,46 @@ export function createSalesPartner(source:SalesPartnerSource,identify=staffForLe
       get confirmedReorder(){return source.confirmedReorder},
       async ownerDb(id){
         owner=id
-        db=await source.ownerDb(id)
-        return db
+        db=await ownerDb.call(source,id)
+        return current()?db:null
       },
       async history(actor,target){
-        const history=await source.history(actor,target)
-        if(!history)return null
-        for(const row of history.cases){
-          if(row.outcome&&(!row.edition||!canonicalId(row.edition.invoiceRevision)||
+        if(!current()||!db||actor.role!=='sales'||actor.actorId!==owner||target.dealId!==dealId)return null
+        const rows=await history.call(source,actor,target)
+        if(!rows||!current())return null
+        cases.clear()
+        for(const row of rows.cases){
+          if(cases.has(row.target.dealId)||row.outcome&&(!row.edition||!canonicalId(row.edition.invoiceRevision)||
             !validQuantity(row.edition.saleRevision)))return null
           cases.set(row.target.dealId,row)
         }
-        return history
+        return rows
       },
       async agreement(actor,ref){
         const row=cases.get(ref.dealId)
-        if(!db||actor.role!=='sales'||actor.actorId!==owner||!row?.edition)return null
-        const current=await readSalesOrder(db,owner,row,ref)
-        if(!current)return null
-        const {stamp}=current
+        if(!current()||!db||actor.role!=='sales'||actor.actorId!==owner||!row?.edition||
+          stableRecord(row.outcome?.ref)!==stableRecord(ref))return null
+        const document=await readSalesOrder(db,owner,row,ref)
+        if(!document||!current())return null
+        const {stamp}=document
         if(stamps.has(ref.dealId)&&stamps.get(ref.dealId)!==stamp)return null
         stamps.set(ref.dealId,stamp)
-        return current.order
+        return document.order
       },
       compensation:records.compensation,
     },identify)(dealId)
+    return records.current()&&current()?result:hold
+  }
+}
+
+// The existing referral action exposes only the selected order's review.
+// A verified sale without its own reward evidence cannot pass that action.
+export function createSalesPartner(source:SalesPartnerSource,identify=staffForLeads){
+  const history=createSalesPartnerHistory(source,identify)
+  return async function read(dealId:string){
+    const result=await history(dealId)
     const item=result.status==='observed'&&result.orders.find(order=>order.selected)
-    if(!item||!records.current()||source.confirmedReorder!==confirmedReorder||
-      !['observed','cancelled'].includes(item.reward))return hold
+    if(!item||!['observed','cancelled'].includes(item.reward))return hold
     if(item.reward==='cancelled')
       return {...limits,status:'cancelled',next:'取消前の支払記録と調整の要否を確認'} as const
     return {...limits,status:'observed',channel:item.channel,partialReturn:item.partialReturn,
