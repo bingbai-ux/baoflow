@@ -28,6 +28,62 @@ ALTER TABLE bao_jobs.work ADD COLUMN active_slot smallint, ADD COLUMN owner_slot
  ADD COLUMN running_slot smallint, ADD COLUMN sales_archive jsonb
  CHECK(sales_archive IS NULL OR (kind='draft' AND jsonb_typeof(sales_archive)='object'));
 
+-- Campaign and CRM registrations are different drafts. No backfill. The
+-- private #16 adapter owns assignment, rights and assessment comparisons.
+ALTER TABLE bao_jobs.work ADD COLUMN creative_archive jsonb
+ CONSTRAINT creative_identity CHECK(creative_archive IS NULL OR (
+  kind='draft' AND sales_archive IS NULL AND jsonb_typeof(creative_archive)='object'
+  AND creative_archive @> jsonb_build_object('campaignId',source_id,'writerId',owner_id,
+    'requestId',request_id,'revision',revision,'attempt',attempts)
+  AND ((attempts=0 AND status IN ('queued','review')) OR
+       (attempts=1 AND status IN ('running','review','failed','done')))
+ ));
+
+CREATE FUNCTION bao_jobs.guard_creative() RETURNS trigger
+LANGUAGE plpgsql SECURITY INVOKER SET search_path='' AS $$
+BEGIN
+ IF TG_OP='INSERT' THEN
+  IF NEW.creative_archive IS NOT NULL THEN RAISE EXCEPTION 'register creative after enqueue'; END IF;
+  RETURN NEW;
+ END IF;
+ IF OLD.kind='draft' AND OLD.created_at IS DISTINCT FROM NEW.created_at THEN
+  RAISE EXCEPTION 'draft registration time changed';
+ END IF;
+ IF OLD.creative_archive IS NULL THEN
+  IF NEW.creative_archive IS NULL THEN RETURN NEW; END IF;
+  -- Only the writer may classify a freshly enqueued, unclaimed ticket.
+  -- enqueue_draft can also return an old ID. A prior transaction's draft
+  -- must stay unclassified even when it has never been claimed.
+  PERFORM bao_jobs.check_draft_owner(OLD.owner_id);
+  IF OLD.kind<>'draft' OR OLD.sales_archive IS NOT NULL OR OLD.status<>'queued'
+     OR NEW.status<>'queued' OR OLD.attempts<>0 OR OLD.created_at<>transaction_timestamp()
+     OR NOT EXISTS (SELECT FROM bao_jobs.work w WHERE w.id=OLD.id AND w.xmin=pg_current_xact_id()::xid) THEN
+   RAISE EXCEPTION 'creative registration requires fresh draft';
+  END IF;
+ ELSIF NEW.creative_archive IS NULL THEN
+  RAISE EXCEPTION 'creative registration cannot be cleared';
+ ELSIF OLD.status='queued' AND NEW.status='running' THEN
+  -- draft_boundary already checked the targeted writer and first lease.
+  IF NEW.creative_archive IS DISTINCT FROM OLD.creative_archive THEN
+   RAISE EXCEPTION 'creative changes during claim';
+  END IF;
+  NEW.creative_archive:=jsonb_set(OLD.creative_archive,'{attempt}','1'::jsonb);
+ ELSIF OLD.creative_archive IS DISTINCT FROM NEW.creative_archive THEN
+  -- A completed attempt may still receive its independent assessment. #16
+  -- pins the human reviewer separately and updates only this JSON column.
+  IF current_setting('transaction_isolation')<>'read committed' OR auth.uid() IS NULL
+     OR OLD.status IN ('review','failed') OR NEW.status<>OLD.status
+     OR (OLD.status='running' AND OLD.lease_until<=clock_timestamp()) THEN
+   RAISE EXCEPTION 'creative archive unavailable';
+  END IF;
+ END IF;
+ RETURN NEW;
+END $$;
+
+CREATE TRIGGER draft_creative BEFORE INSERT OR UPDATE OF creative_archive,status,created_at
+ ON bao_jobs.work FOR EACH ROW EXECUTE FUNCTION bao_jobs.guard_creative();
+REVOKE ALL ON FUNCTION bao_jobs.guard_creative() FROM PUBLIC;
+
 -- #16 writes sales_archive only for the first draft (prior IS NULL).
 -- A hold, withdrawal, new owner or later period must not give a second
 -- initial contact. Revisions are not new initial drafts. The expense ID

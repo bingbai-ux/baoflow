@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { PGlite } from '@electric-sql/pglite'
+import { dispatchNext } from '../scripts/perf/jobs/dispatch.mjs'
 
 test('営業原稿の受付・本人の対象取得と復旧は既存の一件に収束し一括再実行しない',async t=>{
  const db=new PGlite()
@@ -168,4 +169,100 @@ test('営業原稿の受付・本人の対象取得と復旧は既存の一件�
  await assert.rejects(recover(b),/permission denied/)
  await assert.rejects(add(a),/permission denied/)
  await assert.rejects(rows('select * from bao_jobs.work'),/permission denied/)
+})
+
+test('集客は新しい本人受付に限定。旧取得停止の確認、専用取得と期限後の照会を分離',async t=>{
+ const db=new PGlite()
+ t.after(()=>db.close())
+ for(const name of ['candidate','draft'])
+  await db.exec(readFileSync(new URL('../scripts/perf/jobs/'+name+'.sql',import.meta.url),'utf8'))
+ await db.exec(`create schema auth;create function auth.uid() returns uuid language sql as
+   $$select current_setting('test.owner',true)::uuid$$`)
+ const writer=randomUUID()
+ const login=actor=>db.query("select set_config('test.owner',$1,false)",[actor])
+ await login(writer)
+ const ticket=()=>[writer,randomUUID(),randomUUID(),2]
+ const envelope=([writerId,requestId,campaignId,revision])=>({writerId,requestId,campaignId,revision,attempt:0})
+ const add=async(tx,key)=>(await tx.query('select bao_jobs.enqueue_draft($1,$2,$3,$4)::text id',key)).rows[0].id
+ const write=(tx,id,doc)=>tx.query('update bao_jobs.work set creative_archive=$2::jsonb where id=$1',[id,JSON.stringify(doc)])
+ const open=(key,doc=envelope(key))=>db.transaction(async tx=>{
+  const id=await add(tx,key)
+  const {rows}=await tx.query(`update bao_jobs.work set creative_archive=$2::jsonb
+    where id=$1 and creative_archive is null returning id`,[id,JSON.stringify(doc)])
+  return {id,created:rows.length}
+ })
+ const claim=async key=>(await db.query('select id::text from bao_jobs.claim_draft($1,$2,$3,$4)',key)).rows
+ const read=async id=>(await db.query(`select status,attempts,creative_archive as doc,sales_archive as sales,
+   result_id from bao_jobs.work where id=$1`,[id])).rows[0]
+ const recover=async key=>(await db.query('select id::text,status from bao_jobs.recover_draft($1,$2,$3,$4)',key)).rows
+ const finish=(id,key)=>db.query("select bao_jobs.finish($1,1,'done',$2)",[id,key[1]])
+ const first=ticket(),sales=ticket(),old=ticket(),held=ticket(),expired=ticket()
+ const previous=await add(db,old)
+ await assert.rejects(open(old),/fresh draft/)
+ assert.equal((await read(previous)).doc,null)
+ const seller=await add(db,sales)
+ await claim(sales)
+ await db.query("update bao_jobs.work set sales_archive='{}' where id=$1",[seller])
+ await assert.rejects(write(db,seller,envelope(sales)),/fresh draft/)
+ const {id,created}=await open(first)
+ assert.equal(created,1)
+ assert.deepEqual(await open(first),{id,created:0})
+ await assert.rejects(open([writer,randomUUID(),first[2],2]),/registration conflict/)
+ for(const bad of [{writerId:randomUUID()},{campaignId:randomUUID()},{requestId:randomUUID()},
+   {revision:'2'},{attempt:1},{attempt:null}]){
+  const key=ticket()
+  await assert.rejects(open(key,{...envelope(key),...bad}),/creative_identity/)
+ }
+ await assert.rejects(db.query("update bao_jobs.work set sales_archive='{}' where id=$1",[id]),/creative_identity/)
+ await assert.rejects(db.query('update bao_jobs.work set creative_archive=null where id=$1',[id]),/cannot be cleared/)
+ assert.deepEqual((await read(seller)).sales,{})
+ const waiting=(await open(held)).id
+ await db.query("update bao_jobs.work set status='review' where id=$1",[waiting])
+ assert.deepEqual((await read(waiting)).doc,envelope(held))
+ assert.deepEqual(await claim(held),[])
+ await assert.rejects(write(db,waiting,{...envelope(held),changed:true}),/unavailable/)
+
+ const general=(await db.query("select bao_jobs.enqueue($1,'catalog',$2,$3,$4)::text id",ticket())).rows[0].id
+ const grant={legacyStopped:true,legacyInUse:0,revision:1,invalidated:new AbortController().signal}
+ for(const state of [null,{...grant,legacyInUse:null},{...grant,legacyStopped:false},{...grant,legacyInUse:1}]){
+  assert.equal((await dispatchNext(db,async()=>state)).state,'hold')
+ }
+ let version=0
+ assert.deepEqual(await dispatchNext(db,async()=>({...grant,revision:++version})),{state:'hold',reason:'cutover-changed'})
+ assert.equal((await read(general)).attempts,0)
+ const running=await dispatchNext(db,async()=>grant)
+ assert.equal(running.state,'running')
+ assert.equal(running.job.id,general)
+ assert.equal((await read(id)).attempts,0)
+ await login(randomUUID())
+ await assert.rejects(claim(first),/draft context/)
+ await login(writer)
+ assert.deepEqual(await claim(first),[{id}])
+ assert.deepEqual(await claim(first),[])
+ const stamp={...envelope(first),attempt:1}
+ assert.deepEqual((await read(id)).doc,stamp)
+ await assert.rejects(write(db,id,envelope(first)),/creative_identity/)
+ await db.transaction(async tx=>{
+  await write(tx,id,{...stamp,saved:{assessment:null}})
+  await tx.query("select bao_jobs.finish($1,1,'done',$2)",[id,first[1]])
+ })
+ assert.deepEqual(await recover(first),[{id,status:'done'}])
+ assert.deepEqual(await open(first),{id,created:0})
+ assert.deepEqual((await read(id)).doc,{...stamp,saved:{assessment:null}})
+ assert.equal((await read(id)).result_id,first[1])
+
+ const late=(await open(expired)).id
+ await claim(expired)
+ await db.query("update bao_jobs.work set lease_until=clock_timestamp()-interval '1 second' where id=$1",[late])
+ const frozen=await read(late)
+ await assert.rejects(write(db,late,{...frozen.doc,changed:true}),/unavailable/)
+ await assert.rejects(finish(late,expired),/expired/)
+ assert.deepEqual(await dispatchNext(db,async()=>grant),{state:'empty'})
+ assert.deepEqual(await read(late),frozen)
+ await login(randomUUID())
+ await assert.rejects(recover(expired),/draft context/)
+ await login(writer)
+ assert.deepEqual(await recover(expired),[{id:late,status:'review'}])
+ assert.deepEqual(await read(late),{...frozen,status:'review'})
+ assert.deepEqual(await claim(expired),[])
 })
