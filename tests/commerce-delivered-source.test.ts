@@ -12,6 +12,7 @@ import type { HistoryTransaction, IssuedReceipt } from '../src/lib/commerce/hist
 import { bindPortalReorder, createPortalReorderAction } from '../src/lib/commerce/portal-reorder'
 import { createPortalIssuer, type PortalIssuerSource } from '../src/lib/commerce/portal-issuer'
 import { createPricedPortalIssuer, type PortalPricingRecords } from '../src/lib/commerce/portal-pricing'
+import { createOwnerPortalAction, portalOrderSql, type PortalOwnerSource } from '../src/lib/commerce/portal-originals'
 import type { ReorderPort } from '../src/lib/commerce/reorder'
 import { sampleChoices, sampleShop } from './fixtures/commerce'
 import { caseId, caseTransaction, prepareCase } from './fixtures/commerce-db'
@@ -1712,5 +1713,130 @@ test('同額の新版・別発行元・複数明細、照会中の取消・原�
     assert.deepEqual(await d.receipt(),{state:'held'},'case '+i)
     assert.deepEqual(d.rows,before)
     assert.deepEqual([d.state.saves,d.state.issued],[1,1])
+  }
+})
+
+// Exercise only the authenticated owner boundary. The fixed statement is
+// intercepted, never run on a database. No appointment, price or permission
+// is supplied to the action by a browser.
+async function ownerAction(){
+  const d=await pricedIssuer()
+  const {source,session,facts}=d
+  const access=new AbortController()
+  const state={rows:1,proofs:1,transactions:0,documents:0,assignment:0,adoption:0,pricing:0,reuse:0}
+  type Sql=Parameters<PortalOwnerSource['assignment']>[0]
+  const active=new Set<Sql>()
+  const supplied=<K extends 'assignment'|'adoption'|'pricing'|'reuse'>(sql:Sql,key:K)=>{
+    assert.ok(active.has(sql))
+    state[key]++
+    const record=facts[key]
+    return record?{record:structuredClone(record),invalidated:access.signal}:null
+  }
+  const owner:PortalOwnerSource={
+    now:source.now,
+    ownerDb:(who,run)=>source.ownerDb(who,async tx=>{
+      state.transactions++
+      const sql:Sql={async query<T>(query:string,params?:unknown[]){
+        if(query!==portalOrderSql)return tx.query<T>(query,params)
+        assert.ok(active.has(sql))
+        assert.deepEqual(params,[deal,company,actor])
+        assert.match(query,/auth.uid\(\)=\$3 and public.my_client_id\(\)=d.client_id/)
+        assert.match(query,/public.phase1_proofs\(d.id,f.id\)/)
+        assert.match(query,/for share of .* nowait/)
+        assert.doesNotMatch(query,/\b(bank|token|unit_price_usd|contact_email)\b/)
+        state.documents++
+        return {rows:Array.from({length:state.rows},()=>structuredClone({
+          records:facts.records,proofs:Array(state.proofs).fill(facts.proof)}) as T)}
+      }}
+      active.add(sql)
+      try{return await run(sql)}finally{active.delete(sql)}
+    }),
+    async assignment(sql,who,id){
+      assert.deepEqual([who,id],[buyer,deal])
+      return supplied(sql,'assignment')
+    },
+    async adoption(sql,who,key){
+      assert.deepEqual([who,key.orderId,key.quoteId],[buyer,order,id(10)])
+      return supplied(sql,'adoption')
+    },
+    async pricing(sql,who,key){
+      assert.deepEqual([who,key.agreementId,key.variantId],[buyer,id(7),id(11)])
+      return supplied(sql,'pricing')
+    },
+    async reuse(sql,who,key){
+      assert.deepEqual([who,key.assignment],[buyer,d.control.assignment])
+      return supplied(sql,'reuse')
+    },
+  }
+  const send=(input:Parameters<typeof d.action>[2])=>createOwnerPortalAction(session,owner)(deal,actor,input,company)
+  return {...d,send,owner,access,observed:state}
+}
+
+test('C04 通常購入 | 本人の合意・発注・顧客校正と別々の権利原本から確定。応答消失後の再照会は一件だけ',async()=>{
+  const {send,observed,session,control,facts}=await ownerAction()
+  const initial=structuredClone(facts.records)
+  assert.deepEqual(await createOwnerPortalAction(session,null)(deal,actor,{action:'inspect'},company),{state:'held'})
+  const first=await send({action:'inspect'})
+  assert.equal(first.state,'ready')
+  assert.deepEqual([first.quantity,first.totalJpy,first.item.cartons],[100,2787,5])
+  assert.doesNotMatch(JSON.stringify(first),/10000000-|private|staff|factory|proofId|agreementId|addressId/)
+  assert.ok(observed.transactions>0)
+  for(const k of ['documents','assignment','adoption','pricing','reuse'] as const)
+    assert.equal(observed[k],observed.transactions*2,k)
+  const prepared=await send({action:'prepare',quantity:100,version:first.version})
+  assert.equal(prepared.state,'ready')
+  const accept={action:'accept',quantity:100,version:prepared.version} as const
+  control.lost=true
+  assert.equal((await send(accept)).state,'lookup')
+  control.lost=false
+  const receipt=await send({action:'receipt'})
+  assert.equal(receipt.state,'review')
+  assert.equal(receipt.requestId,control.current?.issued.requestId)
+  assert.deepEqual(await send(accept),{state:'held'})
+  assert.deepEqual([control.commits,control.saves],[1,1])
+  assert.deepEqual(facts.records,initial)
+})
+
+test('C04 通常購入 | 本人・割当・原本・校正・金額不一致は未受付、失効は未送信の見積だけ',async()=>{
+  const edits:Record<string,(d:Awaited<ReturnType<typeof ownerAction>>)=>void>={
+    actor:d=>{d.x.login=id(501)},company:d=>Object.assign(d.facts.assignment,{clientId:id(502)}),
+    case:d=>Object.assign(d.facts.records.purchase,{id:id(503)}),
+    missing:d=>{d.observed.rows=0},duplicate:d=>{d.observed.rows=2},
+    noProof:d=>{d.observed.proofs=0},twoProofs:d=>{d.observed.proofs=2},
+    staff:d=>Object.assign(d.facts.proof!,{role:'staff'}),
+    adoption:d=>Object.assign(d.facts,{adoption:null}),price:d=>Object.assign(d.facts,{pricing:null}),
+    reuse:d=>Object.assign(d.facts,{reuse:null}),
+    amount:d=>Object.assign(d.facts.pricing!.price.tiers[0],{grossJpy:2788}),
+    stopped:d=>d.access.abort(),
+  }
+  for(const [label,edit] of Object.entries(edits)){
+    const d=await ownerAction()
+    edit(d)
+    assert.deepEqual(await d.send({action:'inspect'}),{state:'held'},label)
+    assert.equal(d.control.saves,0,label)
+    if(label==='actor')assert.equal(d.observed.transactions,0)
+  }
+  const d=await ownerAction()
+  d.state.now=Date.parse(d.facts.pricing!.price.expiresAt)
+  const result=await d.send({action:'inspect'})
+  assert.equal(result.state,'quote')
+  assert.ok(!('totalJpy' in result)&&!('cart' in result))
+  assert.equal(d.control.saves,0)
+})
+
+test('C04 通常購入 | 保存直後の同額改版・顧客校正変更・撤回を再読し控えも下書きも取消',async()=>{
+  for(const event of ['pricing','proof','withdrawn']){
+    const d=await ownerAction()
+    const first=await d.send({action:'inspect'})
+    assert.equal(first.state,'ready')
+    const prepared=await d.send({action:'prepare',quantity:100,version:first.version})
+    assert.equal(prepared.state,'ready')
+    d.control.afterSave=()=>{
+      if(event==='pricing')Object.assign(d.facts.pricing!,{revision:'2'})
+      else if(event==='proof')d.facts.proof!.history[0].decisions.pop()
+      else d.access.abort()
+    }
+    assert.notEqual((await d.send({action:'accept',quantity:100,version:prepared.version})).state,'review')
+    assert.deepEqual([d.control.saves,d.control.commits,d.control.current],[1,0,null],event)
   }
 })

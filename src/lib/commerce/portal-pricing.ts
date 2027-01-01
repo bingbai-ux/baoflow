@@ -32,7 +32,7 @@ type Terms=Readonly<{
 // adopted terms and current book are separate authorities: never populate
 // one with another or with the requested key. Invalidate the shared signal
 // on any change, including a withdrawal followed by a restoration.
-export type PortalPricingRecords=Pick<Evidence,'assignment'|'stamp'|'inspectionEdition'|'invalidated'> & Readonly<{
+export type PortalPricingRecords=Pick<Evidence,'assignment'|'stamp'|'inspectionEdition'|'invalidated'|'recheck'> & Readonly<{
   records:Evidence['records'] & {purchase:{snapshot:{diagram:Drawing|null;material:string}}}
   proof:Proof|null
   adoption:(Approval & Terms & {
@@ -76,7 +76,7 @@ function checkTiers(price:Book,signed:ReturnType<typeof confirmedReorderLine>){
 }
 
 async function project(owner:Args[1],key:Args[2],input:PortalPricingRecords,nowMs:number):Promise<Evidence>{
-  const {invalidated,...data}=input
+  const {invalidated,recheck,...data}=input
   const {assignment,records,stamp,inspectionEdition,proof,adoption,pricing,reuse}=structuredClone(data)
   const {sourceId,dealId,orderId,agreementId}=key
   check(invalidated instanceof AbortSignal && !invalidated.aborted && Number.isSafeInteger(nowMs) &&
@@ -147,8 +147,10 @@ async function project(owner:Args[1],key:Args[2],input:PortalPricingRecords,nowM
   const basis={ref,line,product,factory,rates,currentFactoryId:factoryId}
   const edition=await reviewFingerprint({stamp:stableStamp([subject,approvals,diagram,latest.id,latest.digest,latest.version])})
   check(!invalidated.aborted)
-  const untilMs=Math.min(Date.parse(agreementUntil),...approvals.map(row=>Date.parse(row[2])))
-  return {assignment,records,stamp,inspectionEdition,invalidated,basis,signed,shop,approval:{edition,untilMs}}
+  const expires=Date.parse(price.expiresAt)
+  const untilMs=Math.min(Date.parse(agreementUntil),expires>nowMs?expires:Infinity,
+    ...approvals.map(row=>Date.parse(row[2])))
+  return {assignment,records,stamp,inspectionEdition,invalidated,recheck,basis,signed,shop,approval:{edition,untilMs}}
 }
 
 export function createPricedPortalIssuer(source:PortalPricingSource){
@@ -156,8 +158,8 @@ export function createPricedPortalIssuer(source:PortalPricingSource){
     ownerDb:(owner,run)=>source.ownerDb(owner,run),
     target:(sql,owner,id)=>source.target(sql,owner,id),
     now:()=>source.now(),
-    async evidence(sql,owner,key){
-      const data=await source.originals(sql,owner,key)
+    async evidence(sql,owner,key,inspection){
+      const data=await source.originals(sql,owner,key,inspection)
       return data && project(owner,key,data,source.now())
     },
   })

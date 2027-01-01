@@ -14,6 +14,7 @@ type Evidence=Readonly<{
   assignment:Readonly<{actorId:string;clientId:string;sourceId:string;dealId:string}>
   stamp:string;inspectionEdition:string;invalidated:AbortSignal
   approval?:Readonly<{edition:string;untilMs:number}>
+  recheck?:()=>Promise<void>
 }>
 
 // Private server dependencies. Set the verified Auth principal on the same
@@ -25,7 +26,7 @@ type Evidence=Readonly<{
 export interface PortalIssuerSource{
   ownerDb<T>(owner:ClientScope,run:(sql:Sql)=>Promise<T>):Promise<T>
   target(sql:Sql,owner:ClientScope,sourceId:string):Promise<string|null>
-  evidence(sql:Sql,owner:ClientScope,key:Origin):Promise<Evidence|null>
+  evidence(sql:Sql,owner:ClientScope,key:Origin,inspection?:()=>Promise<string>):Promise<Evidence|null>
   now():number
 }
 
@@ -68,7 +69,7 @@ export function createPortalIssuer(source:PortalIssuerSource):CustomerReorderAda
       const first=await call(null)
       const {orderId,agreementId,edition}=first
       const key=Object.freeze({sourceId,dealId,orderId,agreementId,edition})
-      const facts=await source.evidence(sql,owner,key)
+      const facts=await source.evidence(sql,owner,key,async()=>(await call(key)).edition)
       check(facts)
       const {records,shop,signed,basis,stamp,invalidated}=facts
       check(invalidated instanceof AbortSignal && !invalidated.aborted && typeof stamp==='string' && stamp &&
@@ -155,6 +156,7 @@ export function createPortalIssuer(source:PortalIssuerSource):CustomerReorderAda
           return true
         },
       })
+      await facts.recheck?.()
       active()
       check(initial===stableStamp([facts.records,facts.shop,facts.signed,facts.basis]))
       return result
