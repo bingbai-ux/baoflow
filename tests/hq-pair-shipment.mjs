@@ -1,6 +1,7 @@
 // Two approved products on one synthetic case. Use #9's authenticated writers,
 // including the existing delivery-note preview and loopback-only capture.
 import {createHash} from 'node:crypto'
+import {isDeepStrictEqual as same} from 'node:util'
 import {expect} from '@playwright/test'
 import {createClient} from '@supabase/supabase-js'
 import {checkedTarget} from '../scripts/local-supabase-target.cjs'
@@ -58,7 +59,7 @@ async function carriers(admin,url,uuid,date){
 
 // Only in the --business fixture, after checking both logins and orders.
 // #9 records the case promise. It does not set a carrier ETA for either PO.
-async function caseSchedule({staff,client,dealId,orders,plans,issued,date,uuid}){
+async function caseSchedule({staff,client,deal,dealId,orders,plans,issued,date,uuid}){
   isolated()
   const {readPurchaseSchedule}=await import('../src/lib/product/shipment.ts')
   const current=await read(staff.rpc('phase1_handoff_details',
@@ -89,14 +90,88 @@ async function caseSchedule({staff,client,dealId,orders,plans,issued,date,uuid})
   check((await readPurchaseSchedule(client,selection(orders[0].orderId))).state==='held' &&
     (await readPurchaseSchedule(staff,selection(plans[0].plan.id))).state==='held','wrong role or plan as order')
 
+  // Freeze separate synthetic timetables and carrier notices before any
+  // dispatch. Their links come from the staff records, never lookup inputs.
+  const {supplyToday}=await import('../src/lib/process/supply-terms.ts')
+  const {addDays}=await import('../src/lib/process/delivery.ts')
+  const {sales_user_id:actorId,client_id:companyId}=deal
+  const ids=orders.map(o=>o.orderId)
+  const [agreement,quotes,starts,terms,summaries]=await Promise.all([
+    read(staff.from('order_agreements').select('id,seq,revision:snapshot->>revision')
+      .eq('deal_id',dealId).eq('status','agreed').single(),'agreed case edition'),
+    read(staff.from('deal_quotes').select('id,price_revision,invitation:factory_response->>invitation_id')
+      .eq('deal_id',dealId).eq('status','approved').in('id',orders.map(o=>o.quoteId)),'approved quote editions'),
+    read(staff.from('factory_production_starts').select('order_id,terms_id').in('order_id',ids),'started terms'),
+    read(staff.from('factory_final_terms').select('id,order_id,version').in('order_id',ids),'terms versions'),
+    read(staff.rpc('phase1_handoff_summaries',{p_deal_ids:[dealId]}),'shipping edition'),
+  ])
+  const summary=summaries[dealId],asOf=supplyToday(),on=n=>addDays(asOf,n)
+  const sources=new Map()
+  const timetableFor=async({actorId:actor,key})=>{
+    const record=sources.get(key.purchase.orderId)?.timetable
+    return actor===actorId && record && same(record.key,key)?structuredClone(record):null
+  }
+  for(const [index,{orderId,quoteId,specRevision,variantId}] of orders.entries()){
+    const po=issued.find(o=>o.id===orderId),{plan}=plans[index]
+    const quote=quotes.find(q=>q.id===quoteId),start=starts.find(s=>s.order_id===orderId)
+    const term=terms.find(t=>t.order_id===orderId && t.id===start?.terms_id)
+    check(summary && quote && term && po.snapshot.agreement_revision===agreement.revision &&
+      plans[index].orderId===orderId && plan.food?.inspection_required && plan.food.filing_required,
+    'independent order, trip and required food checks')
+    const purchase={dealId,companyId,orderId,factoryId:po.factory_id,quoteId,specRevision,variantId,
+      agreementRevision:agreement.revision,quantity:po.quantity,unit:po.snapshot.quantity_unit}
+    const route={kind:'direct',id:plan.id,quantity:plan.quantity,clearanceId:plan.clearance_id,revision:plan.revision}
+    const key={purchase,agreementId:agreement.id,seq:agreement.seq,priceRevision:quote.price_revision,
+      revision:{invitationId:quote.invitation,dateId:change},termsId:term.id,termsVersion:term.version,
+      updatedAt:summary.updatedAt,shippingUpdatedAt:summary.shippingUpdatedAt??null,asOf,
+      plans:[{id:plan.id,lotId:plan.lot_id,quantity:plan.quantity,method:plan.method,pickupOn:plan.pickup_on,
+        clearanceId:plan.clearance_id,revision:plan.revision}]}
+    const departure={cutoff:on(1),leaves:on(2+index),arrives:on(5+index)}
+    const calendar={verifiedOn:asOf,departures:[departure],food:'required',filing:'required',
+      precheck:on(1),papers:on(2),filed:on(2),inspection:on(4),factoryDays:'',factoryClosures:[],
+      closures:[],clearance:'1',domestic:'1'}
+    const timetable={key,version:1,status:'approved',trips:[{planId:plan.id,calendar}]}
+    // These are estimates only. No import permit, handover or freight bill
+    // is created from a report (or from the two equal order quantities).
+    const notice={purchase,route,id:uuid(),revision:2,status:'approved',etaOn:on(12+index),
+      transit:{actorId,planId:plan.id,verifiedOn:asOf,japanExpectedOn:on(7+index),
+        customsExpectedFrom:on(8+index),customsExpectedBy:on(10+index)},
+      rate:null,measured:null,handover:null,importerId:null,customs:null,billing:null}
+    const manifest={...notice,sha256:createHash('sha256').update(JSON.stringify(notice)).digest('hex')}
+    sources.set(orderId,{timetable,manifest})
+    const scheduled=await readPurchaseSchedule(staff,selection(orderId),null,timetableFor)
+    const trip=scheduled.dates?.plans[0]
+    check(scheduled.state==='read' && scheduled.schedule.etaOn===estimate && trip?.planId===plan.id &&
+      trip.basis.source==='calendar' && trip.internationalDepartureExpectedOn===departure.leaves &&
+      trip.japanExpectedOn===departure.arrives && trip.factoryDispatchedOn===null && trip.internationalDepartedOn===null &&
+      trip.japanArrivedOn===null && trip.customsClearedOn===null && trip.deliveryBy && !trip.deliveredOn && !trip.acceptedOn,
+    'synthetic calendar for this order only, no actual movement')
+  }
+  const carrier=async request=>{
+    const row=sources.get(request.purchase.orderId)
+    return request.actorId===actorId && row?[structuredClone(row.manifest)]:null
+  }
+  async function moving(orderId,reportedOn){
+    isolated()
+    const {manifest}=sources.get(orderId)
+    const result=await readPurchaseSchedule(staff,selection(orderId),carrier,timetableFor)
+    const trip=result.dates?.plans[0]
+    check(result.state==='read' && trip?.planId===manifest.route.id && trip.basis.source==='manifest' &&
+      trip.factoryDispatchedOn===reportedOn && trip.internationalDepartedOn===reportedOn &&
+      trip.internationalDepartureExpectedOn===null && trip.japanExpectedOn===manifest.transit.japanExpectedOn &&
+      trip.customsExpectedBy===manifest.transit.customsExpectedBy && trip.japanArrivedOn===null &&
+      trip.customsReportedOn===null && trip.customsClearedOn===null && result.dates.expectedDeliveryOn===manifest.etaOn &&
+      result.dates.deliveredOn===null && result.dates.acceptedOn===null,'carrier notice after recorded departure only')
+  }
+
   let changed=null
-  return async function verify(receivedOn,complete){
+  async function verify(receivedOn,complete){
     isolated()
     check(complete===!!changed,'one partial review before full receipt')
     for(const [index,{orderId,quoteId,specRevision}] of orders.entries()){
       const {plan}=plans[index]
       const snapshot=issued.find(row=>row.id===orderId).snapshot
-      const result=await readPurchaseSchedule(staff,selection(orderId))
+      const result=await readPurchaseSchedule(staff,selection(orderId),carrier,timetableFor)
       const {selected,dates,schedule}=result
       const record=dates?.orderVersion,history=dates?.caseDates
       const accepted=complete||index===0?receivedOn:null
@@ -108,6 +183,9 @@ async function caseSchedule({staff,client,dealId,orders,plans,issued,date,uuid})
         dates.quotedDays===snapshot.production_lead_days && dates.agreedDays===20 && dates.lots.length===1 &&
         dates.lots[0].lotId===plan.lot_id && dates.lots[0].acceptedOn===accepted,'same order, version and lot')
       check(dates.plans.length===1 && dates.plans[0].planId===plan.id && dates.plans[0].lotId===plan.lot_id &&
+        dates.plans[0].factoryDispatchedOn===receivedOn && dates.plans[0].internationalDepartedOn===receivedOn &&
+        dates.plans[0].japanExpectedOn===null && dates.plans[0].customsExpectedBy===null &&
+        dates.plans[0].customsReportedOn===receivedOn && dates.plans[0].customsClearedOn===null &&
         dates.plans[0].japanArrivedOn===receivedOn && dates.plans[0].deliveredOn===receivedOn &&
         dates.plans[0].acceptedOn===accepted && dates.deliveredOn===receivedOn && dates.expectedDeliveryOn===null &&
         dates.acceptedOn===accepted && selected.acceptedOn===accepted,'carrier event and personal receipt per purchase')
@@ -122,6 +200,7 @@ async function caseSchedule({staff,client,dealId,orders,plans,issued,date,uuid})
     if(!complete)changed=await accept(revised,change)
     else console.log('PASS HQ schedules / two PO versions, separate delivery and acceptance, one revised case promise.')
   }
+  return {moving,verify}
 }
 
 export async function deliverPair({admin,staff,client,factory,page,company,dealId,orders,media,uuid,date,afterFirst,
@@ -225,7 +304,7 @@ export async function deliverPair({admin,staff,client,factory,page,company,dealI
   }
 
   if(warehouse)return {planIds:[],documents:[]}
-  const verifyDates=checkSchedule?await caseSchedule({staff,client,dealId,orders,plans,issued,date,uuid}):null
+  const schedule=checkSchedule?await caseSchedule({staff,client,deal,dealId,orders,plans,issued,date,uuid}):null
   const planIds=plans.map(({plan})=>plan.id)
   const rows=await read(staff.from('shipment_plans').select('id,created_at').eq('deal_id',dealId)
     .order('created_at',{ascending:false}),'shipment times')
@@ -239,7 +318,7 @@ export async function deliverPair({admin,staff,client,factory,page,company,dealI
   }
   // The case transition requires actual dispatch of BOTH orders.
   await plans[0].command(staff,'advance_shipped',{plan_id:planIds[0]})
-  for(const {plan,command} of plans){
+  for(const {orderId,plan,command} of plans){
     for(const [segment,kind] of [['import','food_filed'],['export','china_received'],['export','export_cleared'],
       ['international','international_departed'],['international','japan_arrived'],['import','food_cleared'],
       ['import','import_permit'],['domestic','out_for_delivery'],['domestic','carrier_delivered']]){
@@ -247,6 +326,7 @@ export async function deliverPair({admin,staff,client,factory,page,company,dealI
       check(leg?.live && !leg.revoked,'assigned '+segment+' leg')
       await command(operators[segment],'report',{plan_id:plan.id,leg_id:leg.id,kind,occurred_at,
         source:'Synthetic logistics proof',reference:'REF-'+uuid()})
+      if(schedule && kind==='international_departed')await schedule.moving(orderId,received_on)
     }
   }
 
@@ -298,14 +378,14 @@ export async function deliverPair({admin,staff,client,factory,page,company,dealI
         second.plans[0].accepted===0 && !second.plans[0].document &&
         (await context(staff,orderId,'staff')).deal_status==='shipped','one receipt must not close both orders')
       await afterFirst()
-      if(verifyDates)await verifyDates(received_on,false)
+      if(schedule)await schedule.verify(received_on,false)
     }
   }
   await plans[1].command(staff,'advance_delivered',{plan_id:planIds[1]})
   const receipts=await read(staff.from('shipment_customer_receipts').select('plan_id,quantity')
     .in('plan_id',planIds),'both receipts')
   check(receipts.length===2 && new Set(documents).size===2,'two receipts and documents')
-  if(verifyDates)await verifyDates(received_on,true)
+  if(schedule)await schedule.verify(received_on,true)
   for(const [index,{orderId,plan}] of plans.entries()){
     const order=await context(staff,orderId,'staff')
     const buyerOrder=await context(client,orderId,'client')
