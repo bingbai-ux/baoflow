@@ -734,8 +734,11 @@ export class CashPositionReader {
       const storage=month && {scope:'company' as const,month:month.month,invoiceVersion:month.invoiceRevision,
         reportRevision:month.reportRevision,journalRevision:month.versions!.at(-1)!.revision,
         matchedInvoiceJpy:month.matchedInvoiceJpy,orderShareJpy:null}
+      // A later read can observe a correction while the caller rechecks the
+      // assigned administrator. The old close cannot survive that handoff.
       current={stamp,statement:{...caseAmounts(final.snapshot,result.actual,schedule,c.orders.length),...(storage?{storage}:{})},
-        active:()=>proof.active() && close.active() && final.active() && fresh.closing===closing}
+        active:()=>proof.active() && close.active() && final.active() && fresh.closing===closing &&
+          this.#revision===end.head.revision && this.#digest===last.indexDigest && this.#closed===stamp}
     }
     // Another read may have observed a return while the current one awaited
     // individual records, before the source could publish the next index.

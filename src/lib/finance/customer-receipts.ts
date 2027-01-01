@@ -3,6 +3,7 @@ import type { ApprovedOrder, OrderRef } from '../contracts/operations'
 import { readPages } from '../supabase/read-pages'
 import { amount, check, id, isoDay, stableSnapshot } from './check'
 import { formatUsdUnits, usdUnits } from '../factory-workflow/types'
+import { todayInJapan } from '../process/stages'
 import { readReceiptScope, readInvoicePackets, beginReceiptCheck, assignedAgreement, invoiceOffer } from './factory-receipts'
 import { CashPositionReader, type CashFreshness, type InvoiceCredits } from './cash-position'
 
@@ -288,6 +289,30 @@ export async function readCurrentCaseFinance(db:SupabaseClient,dealId:string,tod
   const result=await inspectCase(db,typeof dealId==='string'?dealId:'',today,
     freshness && reader instanceof CashPositionReader?reader:null,true,freshness??undefined,resolve,invoice)
   return {...result,statement:'statement' in result?result.statement??null:null,canPay:false,canPost:false} as const
+}
+
+// The case chooses only a deal. The authenticated administrator, agreement,
+// issuer and book come from the current case check. Never project individual
+// orders, posting dates, company expenses or the invoice reader's details.
+export function bindCaseCashReview(db:SupabaseClient,resolve:CaseFundingResolver|null){
+  return async (dealId:string)=>{
+    const held={state:'held',close:null,actual:null,outlook:null,canPay:false,canPost:false} as const
+    if(typeof window!=='undefined'||!id(dealId)||typeof resolve!=='function')return held
+    const asOf=todayInJapan()
+    const {statement,review,funding}=await readCurrentCaseFinance(db,dealId,asOf,resolve)
+    const bank=review?.bank
+    if(!statement||!bank||funding.state!=='matched'||funding.asOf!==asOf||todayInJapan()!==asOf)return held
+    const {closedThrough,through,outlook}=statement
+    const {creditedJpy,debitedJpy,matchedJournals,corrections}=bank
+    const {differenceJpy,maximumTiedJpy,negativeDays}=funding.position
+    // A missing schedule is unknown. It never means zero future costs.
+    return {state:'read',close:{asOf,closedThrough,through},
+      actual:{creditedJpy,debitedJpy,differenceJpy,maximumTiedJpy,negativeDays,matchedJournals,corrections},
+      outlook:outlook?{through:outlook.through,openingDifferenceJpy:outlook.openingDifferenceJpy,
+        receiptsJpy:outlook.receiptsJpy,paymentsJpy:outlook.paymentsJpy,differenceJpy:outlook.differenceJpy,
+        maximumTiedJpy:outlook.maximumTiedJpy}:null,
+      canPay:false,canPost:false} as const
+  }
 }
 
 // Only CashPositionReader's matched bank movements have full settlement and
