@@ -10,7 +10,7 @@ import { cashReceipts, CollectionObservations, receiptInventory, type CashCollec
 import { checkedSettlementIntent, type SettlementRecord } from './settlement'
 import { reconcileTransfer, type CheckedPayable, type PayoutReceipt,
   type TransferFact, type TreasuryPolicy } from './treasury'
-import { readStorageClosing, type StorageAccountingRecords } from './storage-bill'
+import { readStorageClosing, retainStorageOwners, type StorageOwners } from './storage-bill'
 import { warehouseContext, type WarehouseContext } from './warehouse'
 
 // Trusted projections of one assigned order. Nothing here submits an entry.
@@ -105,8 +105,7 @@ export interface CashFreshness {
   supplierClosings?:ReadonlyMap<string,ClosingRecords|null>|null
   // The physical receipt belongs to orderId. Other assigned purchases can
   // retain a reference to the same company journal, never an inferred share.
-  storage?:Readonly<{orderId:string;records:StorageAccountingRecords
-    references?:ReadonlyMap<string,StorageAccountingRecords|null>}>|null
+  storage?:StorageOwners|null
   nowMs():number
   current(actor:StaffScope,ref:OrderRef,asOf:string):Promise<CashClose|null>
 }
@@ -463,31 +462,29 @@ async function currentJournals(c:CaseCheck,data:CashCase,records:ClosingRecords,
       invoiceVersion:bill.version,invoiceDigest:bill.digest},postings.filter(p=>p.requestId===intent.requestId))
   }
   check(verified.size===postings.length,reason)
-  const owner=c.freshness?.storage,orderId=owner?.orderId,source=owner?.records
+  const owner=c.freshness?.storage
   let storage:Movement['versions']|undefined
   if(data.warehouse || owner || trial){
-    const purchase=c.orders.find(row=>row.orderId===orderId)
-    check(c.role==='admin' && data.warehouse && owner && source && purchase && trial,reason)
+    check(c.role==='admin' && data.warehouse && owner && trial,reason)
+    const retained=retainStorageOwners(owner)
+    const purchase=c.orders.find(row=>row.orderId===retained.orderId)
+    check(purchase,reason)
     // The service month can precede the invoice. Use the effective posting
     // dates of the corrections and the bank's own transaction dates here.
     check(coversPeriod(data,close,trial)&&trial.companyInvoiceJpy===data.warehouse.bill.total,reason)
     const line=c.storageLine(purchase.orderId)
     check(line.specRevision===data.warehouse.statement.specRevision && purchase.unit===data.warehouse.statement.unit,reason)
-    const links=owner.references
-    check(links===undefined||links instanceof Map,reason)
-    const retained=links?[...links]:[]
-    owners.push(()=>owner.references===links&&(!links||links.size===retained.length&&
-      retained.every(([id,records])=>links.get(id)===records)))
-    const references=retained.map(([id,records])=>{
+    owners.push(retained.active)
+    const references=retained.linked.map(({orderId:id,records})=>{
       const other=c.orders.find(row=>row.orderId===id)
-      check(other&&id!==orderId&&records,reason)
+      check(other,reason)
       const {supplierId,units,unit}=other
       return {order:{...c.storageLine(id),orderId:id,supplierId,units,unit},records}
     }).sort((a,b)=>a.order.orderId.localeCompare(b.order.orderId))
     const proof=await readStorageClosing({role:c.role,actorId:c.actorId},
       {...scope,...line,orderId:purchase.orderId,asOf:c.asOf,supplierId:purchase.supplierId,
         units:purchase.units,unit:purchase.unit,agreementRevision:c.invoiceKey.agreementRevision},
-      data.warehouse,assignment.officeId,closedThrough,source,references)
+      data.warehouse,assignment.officeId,closedThrough,retained.records,references)
     check(proof.approvals.every(id=>!approvals.has(id)) && proof.changes.every(id=>!changes.has(id)),reason)
     signals.push(...proof.guards)
     stamps.push(digest(proof.stamp))
@@ -495,7 +492,7 @@ async function currentJournals(c:CaseCheck,data:CashCase,records:ClosingRecords,
   }
   return {verified,storage,stamp:digest(stamps.sort()),active:()=>signals.every(s=>!s.aborted) &&
     c.freshness?.closing===records && c.freshness.supplierClosings===byOrder && owners.every(current=>current()) &&
-    c.freshness.storage===owner && owner?.orderId===orderId && owner?.records===source}
+    c.freshness.storage===owner}
 }
 
 // Keep invoice balances, accounting profit and cash movements distinct.

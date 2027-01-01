@@ -567,11 +567,23 @@ test('O09/K07 | 2発注が同じ訂正済み保管仕訳を参照する場合、
     reports:reference(x.sources.reports,{complete:true as const,versions:x.history}),
     approvals:reference(x.sources.approvals,x.approvals),book:reference(x.sources.book,book)}
   const {db}=local(data,undefined,actual,linked)
-  const open=()=>readStorageAccounting(db,deal,orderId,month,asOf,records,[key.orderId,orderId,key.orderId])
+  const references=new Map<string,StorageAccountingRecords|null>([[key.orderId,records]])
+  const storage={orderId,records:x.sources,references}
+  const open=()=>readStorageAccounting(db,deal,orderId,month,asOf,storage)
   const result=await open()
   assert.equal(result.state,'read')
   assert.deepEqual([result.activeCount,result.matchedInvoiceJpy,result.journal.currentExternalId,
     result.orderShareJpy,result.bankReceivedJpy,reads],[1,407,'storage-test-2',null,null,10])
+  assert.deepEqual(await readStorageAccounting(db,deal,orderId,month,asOf,records,[key.orderId,orderId,key.orderId]),result)
+  const before=[x.calls.length,reads]
+  assert.equal((await readStorageAccounting(db,deal,orderId,month,asOf,storage,[key.orderId])).state,'held')
+  references.set(key.orderId,null)
+  assert.equal((await open()).state,'held')
+  references.set(key.orderId,records)
+  data.deal.sales_user_id=other
+  assert.equal((await open()).state,'held')
+  assert.deepEqual([x.calls.length,reads],before)
+  data.deal.sales_user_id=x.key.actorId
   book.entries[1]={...book.entries[1],externalId:'other'}
   assert.equal((await open()).matchedInvoiceJpy,null)
   book.entries[1]=x.book.entries[1]

@@ -232,6 +232,24 @@ export interface StorageAccountingRecords {
   book:Part<Parameters<typeof traceApprovedJournal>[1]|null>
 }
 
+// The cash review and the purchase review share the same server-owned
+// directory. Only the first PO is the source of the physical receipt.
+export type StorageOwners=Readonly<{orderId:string;records:StorageAccountingRecords
+  references?:ReadonlyMap<string,StorageAccountingRecords|null>}>
+
+export function retainStorageOwners(owner:StorageOwners){
+  const {orderId,records,references}=owner
+  check(records && (references===undefined||references instanceof Map),reason)
+  const entries:[string,StorageAccountingRecords|null][]=references?[...references]:[]
+  const linked=entries.map(([id,source])=>{
+    check(id!==orderId && source,reason)
+    return {orderId:id,records:source}
+  })
+  const active=()=>owner.orderId===orderId && owner.records===records && owner.references===references &&
+    (!references || references.size===linked.length && linked.every(row=>references.get(row.orderId)===row.records))
+  return {orderId,records,linked,active}
+}
+
 const same=(left:unknown,right:unknown)=>stableSnapshot(left)===stableSnapshot(right)
 type Movement=WarehouseMonth['movements'][number] & {deal_id:string|null;created_by:string}
 type ReceiptLine={id:string;shipment_id:string;item_id:string;quantity_unit:string;expected_quantity:number
@@ -418,15 +436,22 @@ export async function readStorageClosing(actor:StaffScope,
 // to that same company journal, but cannot add a receipt or claim a share.
 // Require independent order bindings for the entire history, not equal sums.
 export async function readStorageAccounting(db:SupabaseClient,dealId:string,orderId:string,month:string,asOf:string,
-  sources:StorageAccountingRecords|null,referenceIds:readonly string[]=[]){
+  sources:StorageAccountingRecords|StorageOwners|null,referenceIds:readonly string[]=[]){
   const blocked={canPost:false,canIssue:false,canPay:false,canRetry:false,orderShareJpy:null,bankReceivedJpy:null} as const
   const withheld={state:'held',invoiceJpy:null,matchedInvoiceJpy:null,journal:null,activeCount:null,...blocked} as const
   try{
     check(typeof window==='undefined' && sources && uuid(dealId) && uuid(orderId) && isoDay(asOf) &&
       id(month) && /^(?!0000)\d{4}-(0[1-9]|1[0-2])$/.test(month) && month<asOf.slice(0,7),reason)
     check(Array.isArray(referenceIds) && referenceIds.every(uuid),reason)
-    const orders=[...new Set([orderId,...referenceIds])]
-    const bound=()=>Promise.all(orders.map(id=>purchase(db,dealId,id,'admin')))
+    // A split directory is authoritative for all references. Do not
+    // supplement it with separately selected IDs or a fallback reader.
+    const split='records' in sources
+    check(!split || sources.orderId===orderId && !('book' in sources) && !referenceIds.length,reason)
+    const owners=retainStorageOwners(split?sources:{orderId,records:sources,
+      references:new Map(referenceIds.filter(id=>id!==orderId).map(id=>[id,sources]))})
+    const targets=[owners,...owners.linked]
+    check(targets.every(row=>uuid(row.orderId)),reason)
+    const bound=()=>Promise.all(targets.map(row=>purchase(db,dealId,row.orderId,'admin')))
     const purchases=await bound()
     const [{ref,agreement,invoice,o}]=purchases
     check(purchases.every(p=>same(p.ref,ref) && same(p.agreement,agreement) && same(p.invoice,invoice)),reason)
@@ -443,7 +468,8 @@ export async function readStorageAccounting(db:SupabaseClient,dealId:string,orde
       issueDate:bill.input.issue_date,dueDate:bill.input.due_date,totalJpy:row.total_amount}))
     const [key]=keys
     const guards:AbortSignal[]=[]
-    const read=sharedStorage(keys.map(key=>({key,records:sources})),guards)
+    check(owners.active(),reason)
+    const read=sharedStorage(keys.map((key,i)=>({key,records:targets[i].records})),guards)
     const warehouse=async()=>{
       const {terms,offer}=await read(r=>r.contract)
       const pack=terms.master.packing
@@ -468,7 +494,7 @@ export async function readStorageAccounting(db:SupabaseClient,dealId:string,orde
     check(same(first,await warehouse()) && same(approvals,await read(r=>r.approvals)) &&
       same(book,await read(r=>r.book)) && same(row,await issued(db,ref.clientId,month)) &&
       same(purchases,await bound()) &&
-      same(agreement,(await assignedAgreement(db,dealId,ref)).scope) && !guards.some(g=>g.aborted),reason)
+      same(agreement,(await assignedAgreement(db,dealId,ref)).scope) && owners.active() && !guards.some(g=>g.aborted),reason)
     const report={scope:'company',month,reportRevision:first.monthly.reportRevision,
       reportAction:first.head.action} as const
     if(!journal)return {...withheld,...report,bookStatus:'missing'} as const
