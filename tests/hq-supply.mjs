@@ -9,7 +9,7 @@ function check(ok,stage){
   if(!ok)throw Error('HQ purchase supply: '+stage)
 }
 
-function exerciseSources({ref,orderId,order,salesId,buyerId,from,through,cutoff,capacity,warningDays=7,live=false}){
+function exerciseSources({ref,orderId,order,salesId,buyerId,from,through,cutoff,capacity,warningDays=7,live=false,adoption}){
   const {dealId,clientId}=ref
   check(orderId!==dealId && order.quantity===100 && order.quantity_unit==='個' &&
     order.variant_id && order.spec_revision && order.agreement_revision && order.specification?.template==='cup' &&
@@ -18,13 +18,14 @@ function exerciseSources({ref,orderId,order,salesId,buyerId,from,through,cutoff,
     [order.carton_width_cm,order.carton_height_cm,order.carton_depth_cm].every(cm=>cm===30),'frozen split cup order')
   // Synthetic independent catalog adoption for the 20-unit exercise only.
   // No approval, grant, linkage, count, POS or plan is written to the DB.
-  const specRevision=order.spec_revision,packingRevision='exercise-20'
-  const product={...paperCup,sku:'DEMO-CUP-'+capacity,name:'紙カップ '+capacity+'ml',specRevision,
+  const specRevision=order.spec_revision
+  const product=adoption?structuredClone(adoption.master.product):{...paperCup,sku:'DEMO-CUP-'+capacity,name:'紙カップ '+capacity+'ml',specRevision,
     catalogId:'exercise-catalog-'+capacity,specification:order.specification,
     basis:{kind:/** @type {const} */('approved'),reference:'exercise-cup-'+capacity}}
-  const packing={sku:product.sku,specRevision,packingRevision,unit:product.unit,unitsPerCarton:20,
+  const packing=adoption?structuredClone(adoption.master.carton.packing):{sku:product.sku,specRevision,packingRevision:'exercise-20',unit:product.unit,unitsPerCarton:20,
     outerMm:{length:300,width:300,height:300},grossGrams:10000,
     basis:{kind:/** @type {const} */('approved'),reference:'exercise-carton-'+capacity}}
+  const {packingRevision}=packing
   const variantId=order.variant_id,agreementRevision=order.agreement_revision
   return (version,link,counted,used,revision=1,confidence='tentative')=>{
     const pending=link && 'shipmentId' in link
@@ -289,10 +290,11 @@ async function stockComparison({client,staff,scope,master,itemId,resolve,declara
 // One stock item, its independently issued all-sites permission and the
 // customer's own declaration. Simulated issuers only. The staff reader
 // receives a publication, never the customer's session or UI input.
-async function checkDeclaration({scope,purchase,records,supply,staff,colleague,client,foreign,live=false}){
+async function checkDeclaration({scope,purchase,records,supply,staff,colleague,client,foreign,live=false,adoption,inspectUsage}){
   const {bindStockUsageAction}=await import('../src/lib/commerce/usage-owner.ts')
-  const {bindStockUsageCatalog,readCaseUsageCatalog,issuedCaseSupply,readCaseSupply}=await import('../src/lib/finance/supply-records.ts')
+  const {bindStockUsageCatalog,readCaseUsageCatalog,issuedCaseSupply,readCaseSupply,bindOrderedStockCatalog}=await import('../src/lib/finance/supply-records.ts')
   const {clientId,orderId,salesId,dealId,asOf,from,itemId}=purchase
+  check(live===!!adoption,'the current stock run requires its own signed adoption')
   const selected=await records.catalog(purchase)
   const {record:{master}}=selected
   const {record:plan}=await records.planning(purchase)
@@ -309,25 +311,29 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
   // The stock owner still uses the private declaration, never the browser reply.
   let resolved=0,repacked=false
   const selection={salesId,dealId,orderId,from}
-  async function catalog(key){
-    resolved++
-    const row=await records.catalog(key)
-    if(!repacked)return row
-    const record=structuredClone(row.record)
-    record.master.packing.unitsPerCarton=40
-    record.offer.packing.unitsPerCarton=40
-    return {...row,record}
-  }
-  async function issueCatalog(name,requested){
-    check(name==='catalog'&&same(selection,requested),'only the assigned purchase can issue the adoption')
-    const field=await catalog(purchase)
-    return {rows:[{purchase:field.purchase,records:{catalog:field.record}}],invalidated:field.invalidated}
-  }
+  // Only the frozen closing exercise uses a stand-in catalog. Resolve
+  // today's order against the actual assigned #17 reader and its decision.
+  const {bindCupCatalog}=await import('../src/lib/product/catalog-adoption.ts')
+  const catalog=records.catalog
+  const issueCatalog=live?bindOrderedStockCatalog(bindCupCatalog(staff,adoption.store).readForStock,
+    async requested=>{
+      check(same(selection,requested),'only the assigned purchase can issue the adoption')
+      resolved++
+      const {key,originalId,decisionId}=adoption.link
+      const {purchase:pin,record:{adopted},invalidated}=selected
+      return {purchase:pin,key,originalId,decisionId,invalidated,
+        adopted:repacked?{...adopted,packingRevision:'different-carton'}:adopted}
+    }):async(name,requested)=>{
+      check(name==='catalog'&&same(selection,requested),'closing purchase only')
+      const field=await catalog(purchase)
+      return {rows:[{purchase:field.purchase,records:{catalog:field.record}}],invalidated:field.invalidated}
+    }
   const resolve=live?await readCaseUsageCatalog(staff,dealId,from,scope,itemId,issueCatalog):
     bindStockUsageCatalog(scope,purchase,selected,{catalog})
   check(typeof resolve==='function','one signed PO for the authenticated stock client')
   const issued=resolved
   const bind=db=>bindStockUsageAction(async()=>db,scope,itemId,resolve,declarations)
+  const second=live?bind(client):null
   const buyer=bind(client)
   check(buyer,'current stock owner')
   if(live){
@@ -417,7 +423,13 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
     return {version:own.version,estimate}
   }
   const prior=compare&&await choose(saved)
+  const concurrent=second&&await second({kind:'read'})
+  if(second)visible(concurrent,command.usage)
   const revised=await buyer({...share('month','300'),version:saved.version})
+  if(second){
+    held(await second({...share('day','25'),version:concurrent.version}))
+    visible(await second({kind:'read'}),{period:'month',text:'300'})
+  }
   visible(revised,{period:'month',text:'300'})
   check(saved.version!==revised.version&&trial.state.expected.revision===2&&trial.writes===2,
     'revised declaration independently stored')
@@ -439,6 +451,7 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
     visible(await compare.read(),null)
     check((await compare.compare(chosen.version)).state==='blocked'&&same(await compare.compare(null),compare.base)&&
       trial.writes===3,'withdrawn input held, no declaration needed to view storage')
+    if(inspectUsage)await inspectUsage({scope,itemId,resolve,declarations,approval,read,confirmed,compare,trial,visible,held,master})
     const ownItem=await resolve(scope,itemId)
     check(ownItem&&ownItem.offer.price===null,'own stock remains readable without a price after withdrawal')
     const before=trial.consulted
@@ -446,7 +459,7 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
     held(await buyer({kind:'read'}))
     check(trial.consulted===before,'same inventory ID after repacking cannot read the former declaration')
     check((await compare.compare(null)).state==='quote','changed adoption also stops the independent selling comparison')
-    console.log('PASS HQ stock comparison / corrected 10 daily to 300 monthly on the same 20-unit carton. 600 over two months. Five cartons on the quote. Withdrawal leaves the estimate without usage. No purchase right.')
+    console.log('PASS HQ stock comparison / assigned product and carton, concurrent changes denied. Corrected 10 daily to 300 monthly on the same 20-unit carton. 600 over two months. Five cartons on the quote. Withdrawal leaves the estimate without usage. No purchase right.')
     console.log('PASS HQ buyer usage / assigned PO selected from signed stock, separate staff and company held. Lost reply, revised, withdrawn. Item still readable without price, changed pack held before lookup.')
   }
   console.log(live?'PASS HQ same-day declaration / 40 received, 10 posted, 30 available. 10/day = 300/month, prior close unknown. Review only.':
@@ -454,7 +467,7 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
 }
 
 export function verifyPurchaseSupply({staff,colleague,client,foreign,ref,orderId,order,other,
-  salesId,buyerId,from,through,cutoff,readAtClose}){
+  salesId,buyerId,from,through,cutoff,readAtClose,inspectUsage}){
   const {dealId,clientId}=ref
   check(other && other!==clientId,'separate customer')
   /** @type {typeof import('../src/lib/finance/supply-records.ts').readPurchaseSupply} */
@@ -487,10 +500,12 @@ export function verifyPurchaseSupply({staff,colleague,client,foreign,ref,orderId
       // Keep the same PO, actual post-shipment version and request link.
       // Only the separate closing exercise below uses the next day's clock.
       const yesterday=new Date(Date.parse(through)-86400000).toISOString().slice(0,10)
+      const {stockCupFixture}=await import('./product-print-source.ts')
+      const adoption=await stockCupFixture(staff,dealId,orderId)
       const current=exerciseSources({ref,orderId,order,salesId,buyerId,from:yesterday,through:yesterday,
-        cutoff:through,capacity:350,live:true})(version,link,counted,used)
+        cutoff:through,capacity:350,live:true,adoption})(version,link,counted,used)
       await checkDeclaration({scope,purchase:current.purchase,records:current.records,
-        staff,colleague,client,foreign,live:true})
+        staff,colleague,client,foreign,live:true,adoption,inspectUsage})
       check(current.reads()===0,'same-day declarations never read POS')
       await checkDeclaration({scope,purchase,records,supply,staff,colleague,client})
       held(await supply(colleague,dealId,orderId,from,records))
