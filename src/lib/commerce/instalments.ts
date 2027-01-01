@@ -221,19 +221,25 @@ function orderKey({clientId,dealId,agreementId,seq,offerId,round,orderRevision}:
 export type ViewedInvoice=Readonly<{invoiceId:string;documentId:string;clientId?:string;dealId?:string
   number:string;dueOn:string;line:Visible['pair']['line']}>
 
+// The signed-in case list only has a pointer. Resolve the payment details
+// on this same session once the original case and packet are authenticated.
+type InvoiceCheck=ViewedInvoice|Readonly<{invoiceId:string;dealId:string;read():Promise<ViewedInvoice|null>}>
+
 export async function readCustomerInstalments(db:Parameters<typeof currentInvoice>[0],target:Parameters<typeof currentInvoice>[1],
-  source:InvoiceInstalments|InvoiceInstalmentRecords|null,displayed?:string,viewed?:ViewedInvoice){
+  source:InvoiceInstalments|InvoiceInstalmentRecords|null,displayed?:string,viewed?:InvoiceCheck){
   try{
     if(!source||(typeof target!=='string'&&(!viewed||target.invoiceId!==viewed.invoiceId)))return held
     const visible=await currentInvoice(db,target)
     const {dealId}=visible,owner=Object.freeze(visible.owner)
-    if(viewed){
+    const paymentMatches=async()=>{
       const {pair}=visible
-      if(!('dueOn' in pair)||!pair.dueOn||viewed.dueOn!==pair.dueOn||viewed.number!==pair.invoiceNumber||
-        (viewed.dealId!==undefined&&viewed.dealId!==dealId)||
-        (viewed.clientId!==undefined&&viewed.clientId!==owner.clientId)||viewed.invoiceId!==pair.invoiceId||
-        viewed.documentId!==pair.originals[1]||!same(viewed.line,pair.line))return held
+      if(!viewed||viewed.invoiceId!==pair.invoiceId||(viewed.dealId!==undefined&&viewed.dealId!==dealId))return false
+      const view='read' in viewed?await viewed.read():viewed
+      return view&&'dueOn' in pair&&!!pair.dueOn&&view.dueOn===pair.dueOn&&view.number===pair.invoiceNumber&&
+        (view.dealId===undefined||view.dealId===dealId)&&(view.clientId===undefined||view.clientId===owner.clientId)&&
+        view.invoiceId===pair.invoiceId&&view.documentId===pair.originals[1]&&same(view.line,pair.line)
     }
+    if(viewed&&!await paymentMatches())return held
     const entry=await source.link(owner,dealId)
     if(!entry||!(entry.invalidated instanceof AbortSignal)||entry.invalidated.aborted)return held
     const {invalidated}=entry
@@ -274,7 +280,8 @@ export async function readCustomerInstalments(db:Parameters<typeof currentInvoic
     if(!last||first.stamp!==last.stamp||invalidated.aborted)return refresh
     const current=await source.link(owner,dealId)
     if(!current||!(current.invalidated instanceof AbortSignal)||current.invalidated.aborted||
-      !same(base,await source.balance(owner,dealId))||!same(await currentInvoice(db,target),visible))return held
+      !same(base,await source.balance(owner,dealId))||(viewed&&!await paymentMatches())||
+      !same(await currentInvoice(db,target),visible))return held
     const now=source.nowMs()
     if(!Number.isSafeInteger(now)||now<last.now||now>=Date.parse(first.view.expiresAt)||
       (original&&!original.active(now))||(replay&&!replay.active(now))||

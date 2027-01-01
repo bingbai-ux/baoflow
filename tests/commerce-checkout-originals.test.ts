@@ -510,9 +510,10 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   const approval=pages.purchase.rows[0].review!.approval!
   const {product,factory,price}=approval.adopted[0]
   const factoryReviewId=crypto.randomUUID()
-  const publishers={factory:'synthetic-publisher-factory',delivery:'synthetic-publisher-delivery'}
+  const publishers={factory:'synthetic-publisher-factory',delivery:'synthetic-publisher-delivery',
+    quotation:'synthetic-publisher-sale'}
   Object.assign(approval,{publishers})
-  Object.assign(approval.editions,{factory:'F1'})
+  Object.assign(approval.editions,{factory:'F1',quotation:'S1'})
   Object.assign(price,{factoryReviewId,minimumUnits:100})
   Object.assign(pages.pricing.rows[0].price,{factoryReviewId,minimumUnits:100})
   const offer=structuredClone({product,packing:factory.packing,price:pages.pricing.rows[0].price})
@@ -528,6 +529,8 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
     quantity:100,quantity_unit:'個',moq:100,selling_price_jpy:25.33,total_billing_jpy:2533,total_billing_tax_jpy:2787,
   }
   const quoteSignal=new AbortController()
+  const sale={issuerId:'synthetic-publisher-sale',revision:'S1',status:'approved' as const,validFrom:exerciseNow,
+    validUntil:new Date(Date.parse(exerciseNow)+60_000).toISOString()}
   let quotations:InitialCustomerQuotation[]|null=[listed],quotedCompany:string=clientId
   const sign=()=>initialDecisionDigest(pages.purchase.revision,pages.purchase.rows[0])
   const retained=await sign()
@@ -540,12 +543,12 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   let beforeCommit=()=>{},afterStage=()=>{},afterRead=()=>{}
   const permission=readPermission(()=>original,async()=>assert.fail('use the private issuer'))
   let issue=new AbortController()
-  function connect(){
+  function connect(now=sources.now){
     // Synthetic host and issuer only. Keep the original ticket separately
     // from the current purchase decision, even after losing the reply.
     let staged:InitialConfirmation|null=null,open=false,changed=false
     const session:BuyerConnection={
-      now:sources.now,invalidated:new AbortController().signal,
+      now,invalidated:new AbortController().signal,
       async begin(){assert.ok(!open);open=true;changed=false;staged=structuredClone(saved)},
       async query<T>(sql:string,params?:unknown[]){
         assert.ok(open)
@@ -614,7 +617,7 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
     const records:InitialCheckoutSources={...sources,async quotation(sql,owner,id){
       assert.ok(shared.owns(sql))
       assert.deepEqual([owner,id],[buyer,dealId])
-      return quotations&&{complete:true,clientId:quotedCompany,rows:structuredClone(quotations),invalidated:quoteSignal.signal}
+      return quotations&&{...sale,complete:true,clientId:quotedCompany,rows:structuredClone(quotations),invalidated:quoteSignal.signal}
     },async factory(sql){
       assert.ok(shared.owns(sql))
       return answer
@@ -642,6 +645,13 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   quotedCompany=actorId
   assert.equal((await open().inspect()).state,'quote')
   quotedCompany=clientId
+  for(const change of [{issuerId:publishers.factory},{revision:'S2'},{status:'pending'},{status:'withdrawn'},
+    {validFrom:validUntil},{validUntil:exerciseNow},{issuerId:undefined}]){
+    const before={...sale}
+    Object.assign(sale,change)
+    assert.equal((await open().inspect()).state,'quote')
+    Object.assign(sale,before)
+  }
   // The issuer's retained decision must identify the actual source of both
   // records. Equal money and a reused edition number are insufficient.
   for(const [record,change] of [[shipping,{issuerId:'other'}],[shipping,{factoryReviewId:crypto.randomUUID()}],
@@ -753,6 +763,25 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   assert.equal((await again().cancel!(receipt.requestId)).state,'lookup')
   assert.deepEqual(await connect()().receipt!(),receipt)
   quotations=[listed]
+  // A new selling-price issue cannot cancel a receipt for the previous
+  // edition, even when the approved amount and factory are unchanged.
+  sale.revision='S2'
+  Object.assign(approval.editions,{quotation:'S2'})
+  decisionDigest=await sign()
+  assert.equal((await again().cancel!(receipt.requestId)).state,'lookup')
+  assert.deepEqual(await connect()().receipt!(),receipt)
+  assert.deepEqual(commits,['accepted'])
+  sale.revision='S1'
+  Object.assign(approval.editions,{quotation:'S1'})
+  decisionDigest=retained
+  // Advance only this synthetic connection's monotonic clock.
+  let instant=sources.now()
+  const expiring=connect(()=>instant)
+  beforeCommit=()=>{instant=Date.parse(sale.validUntil)}
+  assert.equal((await expiring().cancel!(receipt.requestId)).state,'lookup')
+  assert.deepEqual(commits,['accepted'])
+  beforeCommit=()=>{}
+  assert.deepEqual(await expiring().receipt!(),receipt)
   // Even a genuine new approval for another delivery issuer cannot cancel
   // the old receipt. Its independent, original read permission still works.
   publishers.delivery=shipping.issuerId='synthetic-publisher-other'
@@ -782,7 +811,7 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   permission.grant.abort()
   assert.equal((await connect()().receipt!()).state,'lookup')
   assert.deepEqual(commits,['accepted','cancelled'])
-  assert.deepEqual(writes,['save','save','save','save','save','save','cancel','cancel'])
+  assert.deepEqual(writes,['save','save','save','save','save','save','cancel','cancel','cancel'])
 })
 
 // Independent provider contract, in-memory SQL only. The provider already

@@ -16,7 +16,7 @@ import { createPricedPortalIssuer, type PortalPricingRecords } from '../src/lib/
 import { createOwnerPortalAction, createPortalOwnerSource, portalBuyerSql, portalOrderSql,
   type PortalOwnerSource, type PortalPublications, type PortalPublicationRecords } from '../src/lib/commerce/portal-originals'
 import { readCustomerInstalments, type InvoiceInstalmentRecords, type InvoiceInstalments } from '../src/lib/commerce/instalments'
-import { readInvoiceInstalments, readIssuedInstalments, readPortalInstalments, type IssuedInstalmentSources, type PortalInstalmentSources } from '../src/lib/commerce/portal-instalments'
+import { readInvoiceInstalments, readPaymentInstalments, readIssuedInstalments, readPortalInstalments, type IssuedInstalmentSources, type PortalInstalmentSources } from '../src/lib/commerce/portal-instalments'
 import type { ReorderPort } from '../src/lib/commerce/reorder'
 import { sampleChoices, sampleShop } from './fixtures/commerce'
 import { caseId, caseTransaction, prepareCase } from './fixtures/commerce-db'
@@ -63,7 +63,7 @@ type Visit=(x:Input,table:string,number:number)=>void
 
 // Exercise the installed PostgREST query builder. Authentication and every
 // GET or read-only RPC are supplied by this in-memory transport.
-function local(x:Input,visit?:Visit,missingCount?:string){
+function local(x:Input,visit?:Visit,missingCount?:string,payment?:()=>unknown){
   const calls:string[]=[]
   const touch=(name:string)=>{
     calls.push(name)
@@ -73,6 +73,11 @@ function local(x:Input,visit?:Visit,missingCount?:string){
     const url=new URL(String(input)),name=url.pathname.split('/').at(-1)!
     const params=url.searchParams
     touch(name)
+    if(name==='client_finance_context'&&payment){
+      assert.equal(init?.method,'POST')
+      assert.deepEqual(JSON.parse(String(init.body)),{p_packet_id:invoice,p_token:null})
+      return Response.json(payment())
+    }
     assert.ok([account,documents,packets,queue].includes(name))
     assert.equal(init?.method,name===packets?'GET':'POST')
     let activeOnly=true
@@ -2128,6 +2133,25 @@ test('invoice connects the original unpaid order to its own schedule without cha
         delete packet.client_id
         assert.deepEqual(await readInvoiceInstalments(db,invoice,{...context,snapshot:packet},issued,result.tag),result)
         assert.deepEqual(await readInvoiceInstalments(db,invoice,{...context,snapshot:{...packet,deal_id:deal}},issued),hold)
+        const pointer={id:invoice,deal,stage:'invoice'}
+        const payment={...context,snapshot:packet}
+        const paid=local(structuredClone(opened),undefined,undefined,()=>payment)
+        const fromCase=(target=paid.db)=>readPaymentInstalments(target,deal,pointer,issued,result.tag)
+        assert.deepEqual(await fromCase(),result)
+        assert.equal(paid.calls.filter(call=>call==='client_finance_context').length,2)
+        const seen=assignments
+        for(const change of [{stage:'settled'},{id:old},{deal:old}])
+          assert.deepEqual(await readPaymentInstalments(paid.db,deal,{...pointer,...change},issued),hold)
+        for(const change of [{reports:[report]},{confirmed_jpy:'80',payment_totals:{gross_jpy:'80',refund_jpy:'0',net_jpy:'80'}},
+          {payment_totals:{gross_jpy:'80',refund_jpy:'80',net_jpy:'0'}},{snapshot:{...packet,revision:old}}]){
+          assert.deepEqual(await fromCase(local(structuredClone(opened),undefined,undefined,()=>({...payment,...change})).db),hold)
+        }
+        assert.equal(assignments,seen)
+        let reads=0
+        const pending=local(structuredClone(opened),undefined,undefined,()=>++reads===1?payment:{...payment,reports:[report]})
+        assert.deepEqual(await fromCase(pending.db),hold)
+        assert.equal(reads,2)
+        assert.deepEqual(await readPaymentInstalments(paid.db,deal,pointer,null),hold)
         for(const change of [{due_date:'2027-02-11'},{payment_conditions:beforeShipment}]){
           const revised=local(structuredClone(opened),(x,name,n)=>{
             if(name===packets&&n===2)x.packets.forEach(p=>Object.assign(p.snapshot,change))
@@ -2142,6 +2166,7 @@ test('invoice connects the original unpaid order to its own schedule without cha
         const lost=local(structuredClone(opened),(x,name,n)=>{if(name==='user'&&n===2)x.login=null})
         assert.deepEqual(await readInvoiceInstalments(lost.db,invoice,context,issued),hold)
         schedule.offer.customerFeeJpy=null
+        assert.deepEqual(await readPaymentInstalments(paid.db,deal,pointer,issued),hold)
         assert.deepEqual(await show(),hold)
         schedule.offer.customerFeeJpy=60
         schedule.offer.payments[0].dueOn=''

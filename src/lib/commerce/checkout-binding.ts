@@ -2,7 +2,7 @@ import type { ClientScope } from '../contracts/work'
 import { validQuantity } from '../process/offer-format'
 import { stableStamp } from './checkout'
 import { initialReceiptStore, type InitialPublicationAuthority, type ReviewedQuotation } from './checkout-issuer'
-import type { CheckoutPublications } from './checkout-originals'
+import type { CheckoutPage, CheckoutPublications } from './checkout-originals'
 import { createCheckoutPublications, type InitialCheckoutSources, type InitialCustomerQuotation, type InitialDecision } from './checkout-publications'
 import { reviewFingerprint } from './draft'
 import { validDeadline } from './period'
@@ -79,8 +79,9 @@ export function pinInitialCheckout(records:Records,authority:InitialPublicationA
     const item=approval?.adopted[0],publishers=approval?.publishers
     const factoryId=item?.factory.factoryId,factoryReviewId=item?.price.factoryReviewId
     if(!factory||!quotation||!item||!factoryId||!approval?.inspection||approval.adopted.length!==1||review.lines.length!==1||
-      !publishers||![publishers.factory,publishers.delivery,approval.editions.factory,approval.editions.delivery,
-        factoryId,factoryReviewId,page.revision].every(label))return quote
+      !publishers||publishers.factory===publishers.quotation||
+      ![publishers.factory,publishers.delivery,publishers.quotation,approval.editions.factory,approval.editions.delivery,
+        approval.editions.quotation,factoryId,factoryReviewId,page.revision].every(label))return quote
     // Derive each quote from the frozen approval. A different tier with
     // identical pricing is not proof for this quantity or this supplier.
     const {quoteIds,priceRevision}=review.lines[0]
@@ -106,10 +107,12 @@ export function pinInitialCheckout(records:Records,authority:InitialPublicationA
       !validDeadline(grant.validUntil)||host.now()>=Date.parse(grant.validUntil))return quote
     const {issuerId,inspectionEdition}=approval.inspection
     if(stableStamp([grant.key])!==stableStamp([{...assignment,issuerId,inspectionEdition}]))return quote
-    const matches=(row:Supply['factory']|Supply['delivery'],kind:'factory'|'delivery')=>
-      row.complete===true&&row.status==='approved'&&row.rows.length===1&&row.revision===approval.editions[kind]&&
+    const current=(row:CheckoutPage<unknown>,kind:'factory'|'delivery'|'quotation')=>
+      row.complete===true&&row.status==='approved'&&row.revision===approval.editions[kind]&&
       validDeadline(row.validFrom)&&validDeadline(row.validUntil)&&Date.parse(row.validFrom)<=host.now()&&
-      host.now()<Date.parse(row.validUntil)&&
+      host.now()<Date.parse(row.validUntil)
+    const matches=(row:Supply['factory']|Supply['delivery'],kind:'factory'|'delivery')=>
+      current(row,kind)&&row.rows.length===1&&
       stableStamp([row.origin])===stableStamp([{issuerId:publishers[kind],factoryId,factoryReviewId}])
     const answer=await factory(sql,owner,id)
     if(!answer||!matches(answer,'factory'))return quote
@@ -119,7 +122,8 @@ export function pinInitialCheckout(records:Records,authority:InitialPublicationA
     // customer tier, including the issued inclusive total, without deriving
     // a price from costs, rounded unit prices or the requested quantity.
     const sale=await quotation(sql,owner,id)
-    if(!sale||sale.complete!==true||sale.clientId!==owner.clientId||!Array.isArray(sale.rows)||
+    if(!sale||!current(sale,'quotation')||sale.issuerId!==publishers.quotation||
+      sale.clientId!==owner.clientId||!Array.isArray(sale.rows)||
       sale.rows.length!==prices.length||!prices.every(price=>{
         const rows=sale.rows.filter(row=>row?.id===price.id)
         return rows.length===1&&Object.keys(rows[0]).length===Object.keys(price).length&&
@@ -129,7 +133,10 @@ export function pinInitialCheckout(records:Records,authority:InitialPublicationA
     // checks the actual offers, rates and tiers. Save and cancel reload all
     // the raw records and revalidate both signals right up to commit.
     supply.set(sql,{grant,quotations,factory:answer,factoryRead:false,delivery:terms})
-    return {...page,revision:digest}
+    // Include the independently issued window in the reviewed version. Use
+    // the existing commit-time expiry check for the shorter of both windows.
+    const revision=stableStamp([digest,sale.issuerId,sale.revision,sale.validFrom,sale.validUntil])
+    return {...page,revision,validUntil:Date.parse(sale.validUntil)<Date.parse(page.validUntil)?sale.validUntil:page.validUntil}
   }
   const store=initialReceiptStore({
     issuance:async sql=>supply.get(sql)?.grant??null,

@@ -23,11 +23,11 @@ type Approval=Readonly<{
   // Frozen at review, not looked up from today's catalogue. Only tiers
   // explicitly covered by the decision belong in these reviewed books.
   inspection?:InitialInspection
-  // The issuing path needs both independent publishers. A catalogue-only
+  // Issuance needs all three independent publications. A catalogue-only
   // preview cannot supply them on behalf of the purchase reviewer.
-  publishers?:Readonly<{factory:string;delivery:string}>
+  publishers?:Readonly<{factory:string;delivery:string;quotation?:string}>
   adopted:readonly (Adoption & Pick<Book,'price'>)[]
-  editions:Readonly<Record<Exclude<keyof Originals,'factory'>,string> & {factory?:string}>
+  editions:Readonly<Record<Exclude<keyof Originals,'factory'>,string> & {factory?:string;quotation?:string}>
 }>
 export type InitialDecision=Readonly<{
   source:'record';assignment:PortalPurchaseRecord['assignment'];dealUpdatedAt:string
@@ -45,6 +45,12 @@ export type InitialCustomerQuotation=Readonly<{
   selling_price_jpy:number;total_billing_jpy:number;total_billing_tax_jpy:number
 }>
 
+// The sale publisher owns the version and validity of the whole selection.
+// A tier's price_revision or factory inspection cannot certify this issue.
+export type InitialCustomerQuotationPage=CheckoutPage<InitialCustomerQuotation>&Readonly<{
+  clientId:string;issuerId:string
+}>
+
 // Each provider independently resolves the complete current publication for
 // the case, not a requested historical revision. Return null when unknown.
 // Pin through ownerDb validation and retire the signal on any replacement.
@@ -57,9 +63,7 @@ export interface InitialCheckoutSources extends Pick<CheckoutPublications,'owner
   factory?:Read<Originals['factory'],{readonly origin?:Origin}>
   // Required for issuance and cancellation. A preview or an independent
   // receipt lookup can run without reading today's customer selling price.
-  quotation?(sql:Sql,owner:ClientScope,dealId:string):Promise<Readonly<{
-    complete:true;clientId:string;rows:readonly InitialCustomerQuotation[];invalidated:AbortSignal
-  }>|null>
+  quotation?(sql:Sql,owner:ClientScope,dealId:string):Promise<InitialCustomerQuotationPage|null>
 }
 
 type Target={subject:Subject;approval:Approval}

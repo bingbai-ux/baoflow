@@ -1,4 +1,5 @@
 import {handoffId} from '../handoffs/load'
+import {documentPointer} from '../portal/document-list'
 import {documentReview} from '../portal/document-review'
 import {validQuantity} from '../process/offer-format'
 import {stableStamp} from './checkout'
@@ -82,8 +83,27 @@ export async function readInvoiceInstalments(db:Database,packetId:string,context
   }catch{return held}
 }
 
+// The case stage can still be 'invoice' after a partial payment, refund
+// or rejected report. Never use that label as proof of a clean balance.
+// No document token, browser totals or lender terms come from the pointer.
+export async function readPaymentInstalments(db:Database,dealId:string,document:unknown,
+  records:IssuedInstalmentSources|null,displayed?:string){
+  if(typeof window!=='undefined'||!records||!id(dealId))return held
+  try{
+    const packet=documentPointer(document,dealId)
+    if(packet?.stage!=='invoice')return held
+    const invoiceId=packet.id
+    return await readAssigned(db,dealId,{issued:true,source:records,viewed:{
+      invoiceId,dealId,async read(){
+        const {data,error}=await db.rpc('client_finance_context',{p_packet_id:invoiceId,p_token:null})
+        return error?null:viewedInvoice(invoiceId,data)
+      },
+    }},displayed)
+  }catch{return held}
+}
+
 async function readAssigned(db:Database,target:Parameters<typeof readCustomerInstalments>[1],
-  binding:{issued:false;source:PortalInstalmentSources|null}|{issued:true;source:IssuedInstalmentSources|null;viewed?:ViewedInvoice},displayed?:string){
+  binding:{issued:false;source:PortalInstalmentSources|null}|{issued:true;source:IssuedInstalmentSources|null;viewed?:Parameters<typeof readCustomerInstalments>[4]},displayed?:string){
   const {issued,source}=binding
   const viewed=issued?binding.viewed:undefined
   if(typeof window!=='undefined'||!source||'offer' in source)return held
