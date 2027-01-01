@@ -6,12 +6,14 @@ import { salesClock } from '../src/lib/growth/clock'
 import { jobFor } from '../src/lib/growth/sales'
 import { accepted, id, mockPlanner, pilot, reviewer } from './fixtures/growth'
 import { archiveFor, currentRecord, setupArchive } from './fixtures/growth-archive'
-import { prepareGrowthCrm } from './fixtures/growth-crm'
+import { growthCrmCommands, prepareGrowthCrm } from './fixtures/growth-crm'
 import { nextFollow, openCrmDraft } from './fixtures/growth-crm-save'
 import { paperCup, sales } from './fixtures/standard-cup'
 
 const restricted={canContact:false,canOrder:false}
 const denied={...restricted,state:'hold',reason:'access',next:null}
+const recorded={...restricted,state:'saved',next:null}
+const existing={...denied,reason:'existing'}
 
 test('営業時計 | 測定していない時刻を補わず、同時刻は許可、1msの逆行と欠落を拒否',async()=>{
   const first=Date.parse('2027-01-05T12:00:00Z')
@@ -123,17 +125,15 @@ test('営業受付 | 毎回本人を確認し、下書き1件を作成・再開�
       assert.deepEqual((await db.query('select request from test_growth.drafts')).rows,[])
     })
 
-    const created=await prepare()
-    assert.equal(created.state,'review')
-    assert.equal(created.next,'reviewer')
+    assert.deepEqual(await prepare(),recorded)
     const original=await saved()
-    assert.deepEqual(created,{...restricted,state:'review',next:'reviewer',revision:review.revision,
-      text:(original.draft as {text:string}).text})
+    const created={...restricted,state:'review',next:'reviewer',revision:review.revision,
+      text:(original.draft as {text:string}).text}
     await t.test('同じ受付の再取得は利用1回。ログイン切替時に前の担当の情報を返さない',async()=>{
-      assert.deepEqual(await prepare(),created)
+      assert.deepEqual(await prepare(),existing)
       assert.deepEqual(await desk.execute(open),created)
       assert.deepEqual(await desk.execute(review),denied)
-      assert.equal((await desk.execute(handoff)).state,'hold')
+      assert.deepEqual(await desk.execute(handoff),{...denied,reason:'verification'})
       let count=0
       const switched=createSalesDesk(services,async()=>{
         if(++count===2)login.actor=reviewer.actorId
@@ -149,29 +149,31 @@ test('営業受付 | 毎回本人を確認し、下書き1件を作成・再開�
       assert.deepEqual(await saved(),original)
       assert.equal(trace.calls,1)
     })
-    await t.test('再ログイン後の独立審査は1回。審査者には原稿と次の役割だけを返す',async()=>{
-      const verdict=await session().execute(review)
-      assert.deepEqual(verdict,{...created,state:'ready',next:'sales'})
+    await t.test('再ログイン後の独立審査は1回。本文と次の役割は明示した閲覧だけで返す',async()=>{
+      assert.deepEqual(await session().execute(review),recorded)
+      const verdict={...created,state:'ready',next:'sales'}
+      assert.deepEqual(await session().execute(open),verdict)
       const approved=await saved()
       assert.ok(approved.original)
       assert.deepEqual(approved.original,approved.assessment)
       assert.equal(approved.handed,null)
-      assert.equal((await session().execute(review)).state,'hold')
+      assert.deepEqual(await session().execute(review),existing)
       assert.deepEqual(await session().execute(handoff),denied)
       assert.deepEqual(await saved(),approved)
       login.actor=null
       assert.deepEqual(await desk.execute(open),denied)
       login.actor=sales.actorId
+      assert.deepEqual(await prepare(),existing)
       assert.deepEqual(await session().execute(open),verdict)
     })
     await t.test('担当の引渡し後は再開しても同じ結果で、原本・利用量・初回日時が変わらない',async()=>{
       const approved=await saved()
       const complete={...restricted,state:'handed',next:null}
-      assert.deepEqual(await session().execute(handoff),complete)
+      assert.deepEqual(await session().execute(handoff),recorded)
       const after=await saved()
       assert.ok(after.handed)
       assert.deepEqual(after,{...approved,handed:after.handed})
-      assert.deepEqual(await session().execute(handoff),complete)
+      assert.deepEqual(await session().execute(handoff),existing)
       login.actor=reviewer.actorId
       assert.deepEqual(await session().execute(open),complete)
       assert.deepEqual(await saved(),after)
@@ -189,11 +191,13 @@ for(const change of ['時刻だけ','別画面で引渡し','保存先の保留'
     const db=new PGlite()
     try{
       const {sample,crm,services,identify,trace,prepare,session,open,login,review,handoff,saved}=await scenario(db)
-      assert.equal((await prepare()).state,'review')
+      assert.deepEqual(await prepare(),recorded)
       login.actor=reviewer.actorId
-      const ready=await session().execute(review)
-      assert.equal(ready.state,'ready')
+      assert.deepEqual(await session().execute(review),recorded)
       login.actor=sales.actorId
+      const ready=await session().execute(open)
+      assert.equal(ready.state,'ready')
+      assert.ok('text' in ready)
       const before=await saved()
       const task=await services.resolve(open.requestId,login.actor)
       assert.ok(task)
@@ -254,11 +258,14 @@ for(const change of ['停止','移管','権限喪失','再審査','判定保留'
     try{
       const {sample,crm,session,services,trace,prepare,login,open,review,handoff,saved}=await scenario(db)
       const {lead}=sample.target
-      assert.equal((await prepare()).state,'review')
+      assert.deepEqual(await prepare(),recorded)
       login.actor=reviewer.actorId
       const decision=change==='再審査'?'revise':change==='判定保留'?'hold':'recommend'
       const result=await session().execute({...review,review:{...accepted,decision}})
-      assert.equal(result.state,decision==='recommend'?'ready':'hold')
+      assert.deepEqual(result,recorded)
+      const reopened=await session().execute(open)
+      assert.equal(reopened.state,decision==='recommend'?'ready':'hold')
+      assert.equal('text' in reopened,decision==='recommend')
       const approved=await saved()
       const at=(approved.original as {at:number}).at
       // Only malformed synthetic receipts in this disposable database.
@@ -267,7 +274,7 @@ for(const change of ['停止','移管','権限喪失','再審査','判定保留'
       if(change==='記録時刻が未来')await db.exec("update test_growth.verdicts set recorded_at=clock_timestamp()+interval '1 day'")
       if(change==='引渡し時刻の逆転'){
         login.actor=sales.actorId
-        assert.equal((await session().execute(handoff)).state,'handed')
+        assert.deepEqual(await session().execute(handoff),recorded)
         await db.query('update test_growth.drafts set handed_at=to_timestamp($1::double precision/1000)',[at-1])
       }
       if(change==='時刻根拠の欠落'){
@@ -323,10 +330,10 @@ for(const [stage,change] of [
   try{
     const {sample,crm,services,session,identify,login,prepare,open,review,saved,trace}=await scenario(db)
     const {lead}=sample.target
-    assert.equal((await prepare()).state,'review')
+    assert.deepEqual(await prepare(),recorded)
     login.actor=reviewer.actorId
     if(stage==='閲覧'){
-      assert.equal((await session().execute(review)).state,'ready')
+      assert.deepEqual(await session().execute(review),recorded)
       login.actor=sales.actorId
     }
     let checks=0
@@ -356,6 +363,85 @@ for(const [stage,change] of [
     assert.ok(receipt.original)
     assert.deepEqual(receipt.assessment,receipt.original)
     assert.equal(receipt.handed,null)
+    assert.equal(trace.calls,1)
+  }finally{await db.close()}
+})
+
+for(const stage of ['作成','審査'])for(const change of ['停止','同文新版'])
+  test('営業受付 | '+stage+'の最終読取確定後、応答待ちで'+change+'。書込み応答には本文を含めない',async()=>{
+    const db=new PGlite()
+    try{
+      const {sample,crm,services,identify,login,prepare,open,review,saved,trace}=await scenario(db)
+      if(stage==='審査'){
+        await prepare()
+        assert.ok((await saved()).draft)
+        login.actor=reviewer.actorId
+      }
+      const writer=growthCrmCommands(db,'test.actor')
+      const before=crm.authorizationStamp()
+      const task=await services.resolve(open.requestId,login.actor!)
+      assert.ok(task?.archive.forCrm)
+      const guarded=task.archive.forCrm
+      let changes=0
+      task.archive.forCrm=(target,actor)=>{
+        const scoped=guarded(target,actor)
+        return {...scoped,async read(binding){
+          // Another writer commits after the protected read has committed
+          // but before the first caller receives that exact result.
+          const row=await scoped.read(binding)
+          if(row&&(stage==='作成'||row.assessment)){
+            assert.equal(++changes,1)
+            assert.equal(await writer.record(target.lead,1,{...sample.evidence,stopped:change==='停止'}),2)
+          }
+          return row
+        }}
+      }
+      const desk=createSalesDesk(services,identify)
+      const response=stage==='作成'?await desk.prepareAssigned(open.requestId):await desk.execute(review)
+      assert.equal(changes,1)
+      assert.equal(crm.authorizationStamp(),before)
+      assert.equal(await writer.growth(sales,sample.target.lead),change==='停止'?'stopped':'allowed')
+      assert.equal('text' in response,false)
+      assert.deepEqual(response,recorded)
+      const original=await saved()
+      assert.equal(!!original.original,stage==='審査')
+      const view=await desk.execute(open)
+      assert.equal(view.state,'hold')
+      assert.equal('text' in view,false)
+      assert.deepEqual(await saved(),{...original,held:true})
+      assert.equal(trace.calls,1)
+    }finally{await db.close()}
+  })
+
+test('営業受付 | 引渡しの保存後に応答を確認できなくても、開き直すだけで初回の受付済みと分かる',async()=>{
+  const db=new PGlite()
+  try{
+    const {session,services,identify,login,prepare,open,review,handoff,saved,trace}=await scenario(db)
+    await prepare()
+    login.actor=reviewer.actorId
+    await session().execute(review)
+    login.actor=sales.actorId
+    const original=await saved()
+    assert.ok(original.original)
+    assert.equal(original.handed,null)
+    let lost=false
+    const interrupted=createSalesDesk({...services,async resolve(request,actor){
+      if((await saved()).handed){lost=true;throw Error('合成の応答中断')}
+      return services.resolve(request,actor)
+    }},identify)
+    assert.deepEqual(await interrupted.execute(handoff),{...denied,reason:'unavailable'})
+    assert.equal(lost,true)
+    const committed=await saved()
+    assert.ok(committed.handed)
+    assert.deepEqual(committed,{...original,handed:committed.handed})
+    assert.deepEqual(await session().execute(open),{...restricted,state:'handed',next:null})
+    assert.deepEqual(await session().execute(handoff),existing)
+    assert.deepEqual(await prepare(),existing)
+    login.actor=reviewer.actorId
+    assert.deepEqual(await session().execute(review),existing)
+    assert.deepEqual(await saved(),committed)
+    assert.deepEqual((await db.query('select status,attempts from bao_jobs.work')).rows,[{status:'done',attempts:1}])
+    assert.equal(committed.units,2)
     assert.equal(trace.calls,1)
   }finally{await db.close()}
 })

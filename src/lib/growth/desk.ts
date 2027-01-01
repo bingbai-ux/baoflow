@@ -48,10 +48,15 @@ function parse(message:unknown):Command|null{
 }
 
 const restrictions={canContact:false,canOrder:false} as const
-function hold(reason:'input'|'access'|'verification'|'unavailable'|'review'|'revise'){
+function hold(reason:'input'|'access'|'verification'|'unavailable'|'review'|'revise'|'existing'){
   return {...restrictions,state:'hold',reason,next:reason==='revise'||reason==='review'?'sales':null} as const
 }
-function summary(view:Awaited<ReturnType<SalesFlow['reopen']>>){
+// This is a receipt only. A change can commit after our last read and
+// before the caller receives it. Never return a usable draft on a write.
+function saved(){
+  return {...restrictions,state:'saved',next:null} as const
+}
+function opened(view:Awaited<ReturnType<SalesFlow['reopen']>>){
   if(view.decision==='hold'||view.decision==='revise')return hold(view.decision==='hold'?'review':'revise')
   if(view.handed)return {...restrictions,state:'handed',next:null} as const
   const ready=view.decision==='recommend'
@@ -92,6 +97,9 @@ export function createSalesDesk(services:DeskServices,identify:()=>Promise<Princ
         return data
       },
     })
+    // A new preparation validates a running lease. A replay reopens a
+    // completed job instead. Observe the same lookup without polling again.
+    let running=false
     const source:SalesSource={...reader,archive,...salesClock(ownerDb),current:()=>task.current(),
       research:task.research?.bind(task),authorizationStamp:()=>task.authorizationStamp(),
       async lookup(job){
@@ -99,11 +107,13 @@ export function createSalesDesk(services:DeskServices,identify:()=>Promise<Princ
             status,attempts,lease_until::text,result_id from bao_jobs.work
           where kind='draft' and owner_id=$1 and request_id=$2 and source_id=$3 and revision=$4`,
           [job.owner_id,job.request_id,job.source_id,job.revision])
-        return rows.length===1?rows[0]:null
+        const lease=rows.length===1?rows[0]:null
+        if(lease?.status==='running')running=true
+        return lease
       },
     }
     const flow=new SalesFlow(new AgentExercise(services.policy),source,services.planner)
-    return {flow,scope,event,key:stableRecord([event,reader.crmTarget,ownerId,reviewerId])}
+    return {flow,scope,event,sawRunning:()=>running,key:stableRecord([event,reader.crmTarget,ownerId,reviewerId])}
   }
 
   async function run(command:Command|{action:'prepare';requestId:string}){
@@ -121,17 +131,23 @@ export function createSalesDesk(services:DeskServices,identify:()=>Promise<Princ
         const view=await current.flow.reopen(current.event,current.scope)
         return {flow:current.flow,view}
       }
-      if(command.action==='prepare')await initial.flow.prepare(event,scope)
-      const {flow,view}=await resume()
-      if(command.action==='open'||command.action==='prepare')return summary(view)
-      if(command.action==='review'){
-        if(view.decision!==null)return hold('verification')
-        await flow.review(scope,command.requestId,command.review)
-      }else{
-        if(view.decision!=='recommend')return hold('verification')
-        if(!view.handed)await flow.handoff(scope,command.requestId)
+      if(command.action==='prepare'){
+        const draft=await initial.flow.prepare(event,scope)
+        if(!initial.sawRunning())return hold('existing')
+        const {view}=await resume()
+        return view.revision===draft.revision&&view.text===draft.text?saved():hold('verification')
       }
-      return summary((await resume()).view)
+      const {flow,view}=await resume()
+      if(command.action==='open')return opened(view)
+      if(command.action==='review'){
+        if(view.decision!==null)return hold('existing')
+        const result=await flow.review(scope,command.requestId,command.review)
+        return (await resume()).view.decision===result.decision?saved():hold('verification')
+      }
+      if(view.handed)return hold('existing')
+      if(view.decision!=='recommend')return hold('verification')
+      await flow.handoff(scope,command.requestId)
+      return (await resume()).view.handed?saved():hold('verification')
     }catch(error){
       if(error instanceof Unassigned)return hold('access')
       // No connection, request contents, CRM identities or internal errors
