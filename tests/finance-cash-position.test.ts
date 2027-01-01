@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { SettlementCheck } from '../src/lib/finance/settlement-check'
-import { issuedCaseCollections, type CollectionOwners } from '../src/lib/finance/issued-collections'
+import { bindCollectionBank, issuedCaseCollections, type CollectionBankRecords, type CollectionOwners } from '../src/lib/finance/issued-collections'
 import type { ProviderCollectionReader } from '../src/lib/finance/provider-collections'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { readCaseFinance, readCaseFunding, readCaseReceipts, readCurrentCaseFinance,
@@ -867,6 +867,106 @@ function withSchedule(close:CashClose):CashClose{
       officeId,fundingId:identity.fundingId,from:'2027-01-01',through:'2027-01-10',closedThrough,
       indexDigest,postingDigest,until:'2027-01-15'}}}
 }
+
+test('C05 | 独立した銀行明細と会計訂正の原本を同じ請求に照合し、同額の別取引や撤回を保留',async t=>{
+  const now=Date.parse('2027-01-10T03:00:00Z'),asOf='2027-01-10'
+  t.mock.timers.enable({apis:['Date'],now})
+  const ref={clientId,dealId,agreementId,seq}
+  const key={...ref,companyId,actorId:officer.actorId,invoiceId:'inv',approvalId:'approved',agreementRevision:'D1'}
+  const order={...order100,source:'record' as const},observations=new CollectionObservations(order)
+  const first={order,requestId:'DEMO-ADV',method:'checkout',expectedJpy:1394,openedMs:Date.parse(exerciseNow),
+    expiresMs:Date.parse('2027-01-05T01:00:00Z')} as const
+  const second={order,requestId:'DEMO-BAL',method:'bank',expectedJpy:1393,openedMs:Date.parse('2027-01-09T00:00:00Z'),
+    expiresMs:Date.parse('2027-01-09T01:00:00Z')} as const
+  const endpoint={companyId,connectionId:'checkout',approvalRevision:1,merchantId:'demo'}
+  const payment={...ref,requestId:'DEMO-ADV',method:'checkout',providerId:'txn-A',version:4,currency:'JPY',
+    capturedMs:Date.parse('2027-01-05T00:00:01Z'),paidJpy:1394,refundJpy:0,disputedJpy:0,merchantFeeJpy:42,bankNetJpy:1352} as const
+  const event={eventId:'notification-A',fact:payment},invalidated=new AbortController().signal
+  const provider:CollectionOwners['provider']={
+    async payments(){return {key,asOf,revision:1,observations,invalidated,requestIds:['DEMO-ADV','DEMO-BAL'],
+      history:[{revision:1,entries:[{request:first,checkout:{...endpoint,providerId:'txn-A',latest:payment,events:[event]}},
+        {request:second,checkout:null}]}]}},
+    approval:async()=>({invalidated,value:{...endpoint,approved:true,fromMs:Date.parse('2027-01-01'),untilMs:Date.parse('2027-02-01')}}),
+    inbox:async()=>({invalidated,deliveries:['notification-A']}),
+    verify:async()=>({...endpoint,...event,invoiceId:'inv'}),nowMs:()=>now,
+  }
+
+  // These account movements are authored independently. No event, payment,
+  // exercise bank.match or journal supplied their identifiers or amounts.
+  const bank=new AbortController(),ledger=new AbortController(),review=new AbortController()
+  const header={key,asOf,complete:true} as const
+  const statement={...header,evidenceId:'bank-export',revision:7,invalidated:bank.signal,credits:[
+    {...identity,statementId:'wire-B',requestId:'DEMO-BAL',providerId:'wire-B',version:1,
+      state:'confirmed',currency:'JPY',day:'2027-01-09',changeJpy:1393},
+    {...identity,statementId:'wire-A',requestId:'DEMO-ADV',providerId:'txn-A',version:4,
+      state:'confirmed',currency:'JPY',day:'2027-01-06',changeJpy:1352},
+  ]} as const
+
+  const sourceA={...base,kind:'customer-receipt',partyId:clientId,sourceId:'DEMO-ADV',originalId:'report-DEMO-ADV',
+    bankReference:'wire-A',postedOn:'2027-01-06',amount:yen(1394),carryingJpy:1394,settledJpy:1394,feeJpy:42} as const
+  const correction={...sourceA,action:'correct',postedOn:'2027-01-07',revision:2,replaces:'DEMO-ADV-1'} as const
+  const sourceB={...base,kind:'customer-receipt',partyId:clientId,sourceId:'DEMO-BAL',originalId:'report-DEMO-BAL',
+    bankReference:'wire-B',postedOn:'2027-01-09',amount:yen(1393),carryingJpy:1393,settledJpy:1393,feeJpy:0} as const
+  const account={fundingId:'DEMO-bank',officeId,credits:[
+    {...identity,requestId:'DEMO-ADV',providerId:'txn-A',version:4,statementId:'wire-A',day:'2027-01-06',
+      state:'confirmed',currency:'JPY',changeJpy:1352,book:booked(correction,booked(sourceA).entries)},
+    {...identity,requestId:'DEMO-BAL',providerId:'wire-B',version:1,statementId:'wire-B',day:'2027-01-09',
+      state:'confirmed',currency:'JPY',changeJpy:1393,book:booked(sourceB)},
+  ]} as const
+  const accounting={...header,evidenceId:'ledger-export',revision:11,bankEvidenceId:'bank-export',bankRevision:7,
+    invalidated:ledger.signal,account,collectionRevision:1,history:[{revision:1,entries:[
+      {requestId:'DEMO-ADV',match:{reviewer:officer,statementId:'wire-A',reportId:'report-DEMO-ADV',fact:{
+        ...ref,requestId:'DEMO-ADV',method:'checkout',providerId:'txn-A',version:4,currency:'JPY',
+        capturedMs:Date.parse('2027-01-05T00:00:01Z'),paidJpy:1394,refundJpy:0,disputedJpy:0,merchantFeeJpy:42,bankNetJpy:1352}}},
+      {requestId:'DEMO-BAL',match:{reviewer:officer,statementId:'wire-B',reportId:'report-DEMO-BAL',fact:{
+        ...ref,requestId:'DEMO-BAL',method:'bank',providerId:'wire-B',version:1,currency:'JPY',
+        capturedMs:Date.parse('2027-01-09T00:00:01Z'),paidJpy:1393,refundJpy:0,disputedJpy:0,merchantFeeJpy:0,bankNetJpy:1393}}},
+    ]}]} as const
+
+  const closedThrough='2025-11-30'
+  const approve=(source:Source,externalId:string):JournalApproval=>structuredClone({source,externalId,
+    mapping:{...mapping,dealId,partyId:clientId,closedThrough},status:'approved',approvalId:'approval-'+externalId})
+  const before=approve(sourceA,'DEMO-ADV-1'),after=approve(correction,'DEMO-ADV-2'),last=approve(sourceB,'DEMO-BAL-1')
+  const stamp={...header,key:{...key,kind:'customer-receipt',revision:1},invalidated:review.signal,officeId} as const
+  const closing:ClosingRecords={
+    approvals:async()=>({...stamp,statements:[{statementId:'wire-A',bankVersion:4,versions:[before,after]},
+      {statementId:'wire-B',bankVersion:1,versions:[last]}]}),
+    periods:async()=>({...stamp,closedThrough,atApproval:['DEMO-ADV-1','DEMO-ADV-2','DEMO-BAL-1'].map(externalId=>({externalId,closedThrough}))}),
+    corrections:async()=>({...stamp,corrections:[{evidenceId:'amended-date',statementId:'wire-A',bankVersion:4,
+      coverage:'whole',status:'approved',before,after}]}),
+  }
+  let queries=0
+  const records:CollectionBankRecords={bank:{async credits(){queries++;return statement}},
+    accounting:{journals:async()=>accounting},closing}
+  const rows=caseRecords()
+  function read(patch:Partial<CollectionBankRecords>={},hook?:Parameters<typeof caseConnection>[1]){
+    return readCaseCollections(caseConnection(rows,hook).db,dealId,asOf,
+      issuedCaseCollections({provider,bank:bindCollectionBank({...records,...patch})}))
+  }
+  rows.profiles[0].role='sales'
+  assert.equal((await read()).invoice,null)
+  assert.equal(queries,0)
+  rows.profiles[0].role='admin'
+  const result=await read()
+  assert.equal(result.state,'read')
+  assert.deepEqual(result.payment?.bank,{netJpy:2745,matchedEntries:2})
+  assert.equal(result.payment?.revision,1)
+  assert.doesNotMatch(JSON.stringify(result),/wire-A|txn-A|DEMO-ADV|bank-export|ledger-export/)
+  const hold=async(...args:Parameters<typeof read>)=>{
+    const pending=await read(...args)
+    assert.equal(pending.state,'held')
+    assert.deepEqual(pending.invoice,result.invoice)
+    assert.equal(pending.payment,null)
+  }
+  await hold({bank:{credits:async()=>null}})
+  await hold({accounting:{journals:async()=>null}})
+  await hold({bank:{credits:async()=>({...statement,revision:8})}})
+  await hold({bank:{credits:async()=>({...statement,key:{...key,invoiceId:'other'}})}})
+  await hold({bank:{credits:async()=>({...statement,credits:[statement.credits[0],{...statement.credits[1],providerId:'txn-other'}]})}})
+  await hold({accounting:{journals:async()=>({...accounting,collectionRevision:11})}})
+  await hold({closing:{...closing,corrections:async()=>({...stamp,corrections:[]})}})
+  await hold({},(table,n)=>{if(table==='summary'&&n===2)bank.abort()})
+})
 
 test('O09/C05 | 同一請求の入金仕訳と残高のみ管理者照会に接続。別の売掛や訂正版で請求を上書きしない',async t=>{
   const now=Date.parse('2027-01-10T03:00:00Z')

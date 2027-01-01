@@ -1,8 +1,10 @@
 import { bindProviderCollections, type ProviderCollectionReader } from './provider-collections'
-import { amount, check, isoDay, stableSnapshot } from './check'
+import { amount, check, id, isoDay, stableSnapshot } from './check'
 import type { CaseCollectionSource, CollectionEvidence } from './case-collections'
 import type { CaseFundingResolver } from './customer-receipts'
 import type { BankMatch } from './collections'
+import type { CashPosting, InvoiceCredits } from './cash-position'
+import { createJournalApprovals, reconcilePostings, type ClosingRecords } from './closing-records'
 
 type Book=NonNullable<Awaited<ReturnType<ProviderCollectionReader['originals']>>>
 type Request=Book['history'][number]['entries'][number]
@@ -13,6 +15,7 @@ type Payments=Bound & Pick<Book,'observations'|'requestIds'> & Readonly<{
 }>
 type Statements=Bound & Readonly<{
   account:CollectionEvidence['account']
+  current?:()=>boolean
   history:readonly {revision:number;entries:readonly {requestId:string;match:BankMatch|null}[]}[]
 }>
 
@@ -29,6 +32,67 @@ export type CollectionOwners=Readonly<{
 }>
 const issue='同じ請求の決済元と銀行・会計の原本を確認してください'
 const same=(a:unknown,b:unknown)=>stableSnapshot(a)===stableSnapshot(b)
+
+// Invoice-scoped projections from independent owners. revision belongs to
+// that issuer. Only collectionRevision selects the payment history and the
+// journal approval set. Changes, including withdrawals, revoke each snapshot.
+type Edition=Bound & Readonly<{evidenceId:string;complete:true}>
+export interface CollectionBankRecords {
+  bank:{credits(key:Key,day:string):Promise<(Edition & Readonly<{
+    credits:readonly Omit<CashPosting,'book'>[]
+  }>)|null>}
+  accounting:{journals(key:Key,day:string):Promise<(Edition & Readonly<{
+    bankEvidenceId:string;bankRevision:number;collectionRevision:number
+    account:InvoiceCredits;history:Statements['history']
+  }>)|null>}
+  closing:ClosingRecords
+}
+
+// Neither reader receives a provider event, a proposed amount or the other
+// reader's response. A review of a payout alone cannot supply a bank credit.
+export function bindCollectionBank(records:CollectionBankRecords|null):CollectionOwners['bank']{
+  return {async statements(selection,day){
+    if(typeof window!=='undefined'||!records||!isoDay(day))return null
+    try{
+      const key=Object.freeze({...selection})
+      const {bank,accounting,closing}=records
+      const {credits}=bank,{journals}=accounting
+      const {approvals,periods,corrections}=closing
+      check(!Object.is(bank,accounting)&&!Object.is(credits,journals),issue)
+      const active=()=>records.bank===bank&&records.accounting===accounting&&records.closing===closing&&
+        bank.credits===credits&&accounting.journals===journals&&closing.approvals===approvals&&
+        closing.periods===periods&&closing.corrections===corrections
+      const valid=(row:Edition)=>row.complete===true&&same(row.key,key)&&row.asOf===day&&
+        id(row.evidenceId)&&amount(row.revision,1)&&row.invalidated instanceof AbortSignal&&!row.invalidated.aborted
+      const [statement,ledger]=await Promise.all([credits.call(bank,key,day),journals.call(accounting,key,day)])
+      check(statement&&ledger&&active()&&valid(statement)&&valid(ledger)&&
+        statement.evidenceId!==ledger.evidenceId&&ledger.bankEvidenceId===statement.evidenceId&&
+        ledger.bankRevision===statement.revision&&amount(ledger.collectionRevision,1),issue)
+      const revision=ledger.collectionRevision
+      const {account,history}=structuredClone({account:ledger.account,history:ledger.history})
+      const head=history.at(-1)
+      check(head?.revision===revision&&history.length===revision&&head.entries.length===account.credits.length&&
+        statement.credits.length===account.credits.length&&id(account.officeId)&&id(account.fundingId),issue)
+      const rows=new Map(statement.credits.map(row=>[row.statementId,row]))
+      for(const {book,...credit} of account.credits){
+        const match=head.entries.find(e=>e.requestId===credit.requestId)?.match
+        check(book&&match&&credit.fundingId===account.fundingId&&same(rows.get(credit.statementId),credit)&&
+          rows.delete(credit.statementId)&&match.statementId===credit.statementId&&
+          match.fact.requestId===credit.requestId&&match.fact.providerId===credit.providerId&&
+          match.fact.version===credit.version&&match.fact.bankNetJpy===credit.changeJpy&&
+          book.source.originalId===match.reportId&&book.source.partyId===key.clientId,issue)
+      }
+      const bankStamp=stableSnapshot(statement),ledgerStamp=stableSnapshot(ledger)
+      const review={...key,kind:'customer-receipt' as const,revision}
+      const approval=await createJournalApprovals(closing)(review,day)
+      check(approval&&reconcilePostings(review,day,account.officeId,account.credits,approval)
+        .every(j=>j.state==='active'),issue)
+      const invalidated=AbortSignal.any([statement.invalidated,ledger.invalidated,approval.invalidated])
+      const current=()=>active()&&!invalidated.aborted&&stableSnapshot(statement)===bankStamp&&stableSnapshot(ledger)===ledgerStamp
+      return current()?{key,asOf:day,revision,account,history,invalidated,current}:null
+    }catch{return null}
+  }}
+}
 
 export function issuedCaseCollections(owners:CollectionOwners|null):CaseCollectionSource{
   return {async read(selection,day){
@@ -81,8 +145,11 @@ export function issuedCaseCollections(owners:CollectionOwners|null):CaseCollecti
       })
       const result=await source.read(key,day)
       if(!result||!active())return null
-      if(!funding)return result
-      return {...result,funding:{resolve:funding,current:()=>active()&&owners.funding===funding}}
+      const fresh=()=>active()&&(!booked.current||booked.current())
+      if(!fresh())return null
+      const evidence={...result,current:()=>fresh()&&(!result.current||result.current())}
+      if(!funding)return evidence
+      return {...evidence,funding:{resolve:funding,current:()=>fresh()&&owners.funding===funding}}
     }catch{return null}
   }}
 }
