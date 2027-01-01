@@ -26,7 +26,7 @@ function packet(kind:'invoice'|'quotation'){
   const document_id=kind==='invoice'?id(15):id(16)
   return {id:kind==='invoice'?invoice:quote,document_id,client_id:company,deal_id:deal,document_type:kind,
     status:'active',approval_packet_id:kind==='invoice'?quote:null,snapshot:{
-      document_id,type:kind,
+      document_id,type:kind,number:kind==='invoice'?'TEST-I1':'TEST-I1-Q',
       agreement_id:id(7),revision:id(8),company:{id:id(9)},payment_conditions:{...terms},
       subtotal:'2533.00',tax:'254.00',total:'2787',
       lines:[{name:'合成紙カップ',variant:'350ml',quote_id:id(10),variant_id:id(11),
@@ -47,7 +47,7 @@ function example(){
       payload:{id:deal,simple_status:'delivered',document:{id:invoice,deal,stage:'settled'}}},
     orders:[structuredClone(shipment)],packets:[packet('invoice'),packet('quotation')],
     documents:['invoice','quotation'].map((kind,i)=>({id:i?quote:invoice,company_id:company,deal_id:deal,
-      document_type:kind,status:'active',stage:i?'approved':'settled',total:'2787'}))}
+      document_type:kind,number:i?'TEST-I1-Q':'TEST-I1',status:'active',stage:i?'approved':'settled',total:'2787'}))}
 }
 type Input=ReturnType<typeof example>
 type Change=(x:Input)=>void
@@ -67,6 +67,7 @@ function local(x:Input,visit?:Visit,missingCount?:string){
     touch(name)
     assert.ok([account,documents,packets,queue].includes(name))
     assert.equal(init?.method,name===packets?'GET':'POST')
+    let activeOnly=true
     if(name!==packets){
       const args=JSON.parse(String(init?.body))
       if(name===queue){
@@ -74,7 +75,12 @@ function local(x:Input,visit?:Visit,missingCount?:string){
         assert.deepEqual(args,{p_actor:'client',p_order_id:args.p_order_id})
         return Response.json(x.orders.filter(o=>o.id===args.p_order_id))
       }
-      assert.deepEqual(args,name===account?{p_dates:true}:{p_active_only:true})
+      if(name===account)assert.deepEqual(args,{p_dates:true})
+      else{
+        assert.equal(typeof args.p_active_only,'boolean')
+        activeOnly=args.p_active_only
+        assert.deepEqual(args,{p_active_only:activeOnly})
+      }
     }
     assert.match(new Headers(init?.headers).get('prefer')??'',/count=exact/)
     let rows:unknown[]=[x.account,x.case]
@@ -85,12 +91,13 @@ function local(x:Input,visit?:Visit,missingCount?:string){
       const fields=params.get('select')!
       assert.doesNotMatch(fields,/\*|bank|token|private|note|reference|factory|contact|email|cost|\bsnapshot(,|$)/)
       if(name===packets)assert.equal(params.get('status'),'eq.active')
-      rows=(name===packets?x.packets:x.documents).map(row=>Object.fromEntries(fields.split(',').map(field=>{
-        const [key,path]=field.split(':')
-        const value=(path??key).split(/->>?/).reduce<unknown>((value,part)=>
-          (value as Record<string,unknown> | null)?.[part],row)
-        return [key,value??null]
-      })))
+      rows=(name===packets?x.packets:x.documents).filter(row=>!activeOnly || row.status==='active')
+        .map(row=>Object.fromEntries(fields.split(',').map(field=>{
+          const [key,path]=field.split(':')
+          const value=(path??key).split(/->>?/).reduce<unknown>((value,part)=>
+            (value as Record<string,unknown> | null)?.[part],row)
+          return [key,value??null]
+        })))
     }
     const count=rows.length
     return Response.json(rows.slice(0,Number(params.get('limit'))),{
@@ -165,6 +172,47 @@ test('複数明細の同額差替え・片側欠落・重複・税の誤集計�
     change(x)
     assert.deepEqual(await readCustomerDocumentTotals(local(x).db,deal),{state:'held'},String(change))
   }
+})
+
+function numberPair(x:Input,bill:string,offer=bill+'-Q'){
+  x.documents[0].number=x.packets[0].snapshot.number=bill
+  x.documents[1].number=x.packets[1].snapshot.number=offer
+}
+
+test('発行番号が欠けた場合や同額の別版を見積に流用した場合は金額を返さない',async()=>{
+  const issued=multiCase()
+  // An unsigned agreement can be withdrawn before the first shared pair.
+  numberPair(issued,'TEST-I2')
+  assert.deepEqual(await readCustomerDocumentTotals(local(issued).db,deal),{
+    state:'read',scope:'documents',subtotalJpy:3034,taxJpy:304,totalJpy:3338,canReorder:false})
+  const changes:Change[]=[
+    x=>numberPair(x,'TEST-I2','TEST-I1-Q'),x=>numberPair(x,'TEST-I1','TEST-I1'),
+    x=>numberPair(x,'TEST-I0'),x=>numberPair(x,'TEST-I'),x=>numberPair(x,''),
+    x=>Reflect.deleteProperty(x.documents[0],'number'),x=>Reflect.deleteProperty(x.packets[1].snapshot,'number'),
+    x=>x.documents[0].number='TEST-I2',x=>x.packets[1].snapshot.number='TEST-I2-Q',
+    x=>x.packets[0].snapshot.document_id=x.packets[0].document_id=x.packets[1].document_id,
+  ]
+  for(const change of changes){
+    const x=multiCase()
+    change(x)
+    assert.deepEqual(await readCustomerDocumentTotals(local(x).db,deal),{state:'held'},String(change))
+  }
+})
+
+test('有効な2件の外に旧版が残る案件と照会途中の同額の改版は初版の金額を返さない',async()=>{
+  for(const status of ['cancelled','superseded'])for(const index of [0,1]){
+    const x=multiCase()
+    numberPair(x,'TEST-I2')
+    const old=multiCase()
+    x.documents.push({...old.documents[index],id:id(91),status,stage:'history'})
+    x.packets.push({...old.packets[index],id:id(91),status})
+    assert.deepEqual(await readCustomerDocumentTotals(local(x).db,deal),{state:'held'},status+' '+index)
+  }
+  const {db,calls}=local(multiCase(),(s,name,n)=>{
+    if(name===documents && n===2)numberPair(s,'TEST-I2')
+  })
+  assert.deepEqual(await readCustomerDocumentTotals(db,deal),{state:'held'})
+  assert.equal(calls.filter(name=>name===documents).length,2)
 })
 
 test('複数明細の再読中に本人・同額の両版・2件目の受領が変われば初回の総額も返さない',async()=>{
