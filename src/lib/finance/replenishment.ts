@@ -1,0 +1,126 @@
+import type { OrderRef, Reservation } from '../contracts/operations'
+import type { ClientScope } from '../contracts/work'
+import { amount, check, id, instantNs, isoDay, stableSnapshot } from './check'
+import type { ReorderSource } from './reorder'
+import type { PurchaseRegister } from './stock-source'
+import { estimateUsage, type UsageAuthority, type UsageSignal } from './usage'
+import { sameHolding, type Arrival, type Balance, type Forecast } from './warehouse'
+
+type Purchase=OrderRef & Readonly<{
+  salesId:string;orderId:string;agreementRevision:string;variantId:string;specRevision:string
+  itemId:string;updatedAt:string;unit:string;asOf:string;from:string
+}>
+type Incoming=Arrival & Readonly<{shipmentId:string;updatedAt:string;status:'in_transit'}>
+type Evidence=Pick<ReorderSource,'offer'|'stopped'|'ordersVerified'> & Readonly<{
+  source:'synthetic';purchase:Purchase;buyer:ClientScope;master:Balance['master']
+  count:Balance['holding'] & {verified:boolean;evidenceId:string;quantity:number;asOf:string;updatedAt:string}
+  links:readonly {movementId:string;requestId:string}[]
+  plan:Omit<Forecast,'arrivals'> & {arrivals:readonly Incoming[]}
+  signal:UsageSignal|null;authority:(UsageAuthority & {salesId:string})|null
+}>
+
+// Server only. Supply independent current records for this exact purchase,
+// including permission to share with this salesperson and the complete list
+// of open arrivals. No stocktake, POS, dispatch link or grant is inferred.
+export interface ReplenishmentReader {
+  current(purchase:Purchase):Promise<Evidence|null>
+  nowMs():number
+}
+const reason='担当、棚卸、使用量の同意と補充条件の最新版を確認してください'
+
+function balanceOf({item,requests,reserved,cartonsVerified,outbounds}:PurchaseRegister,
+  {links,master,count}:Evidence):Balance{
+  const clientId=item.client
+  check(id(clientId) && clientId===count.clientId,reason)
+  const reservations:Reservation[]=[]
+  for(const [requestId,{header,units}] of requests){
+    if(header.status==='requested')continue
+    const state=header.status==='confirmed'?'held':header.status==='cancelled'?'released':'shipped'
+    reservations.push({clientId,itemId:item.id,unit:item.unit,requestId,quantity:units,state})
+  }
+  // #9 has no dispatch-to-request foreign key. Compare the separate links to
+  // the actual postings; matching a quantity or date alone is not evidence.
+  check(Array.isArray(links) && links.length===outbounds.length,reason)
+  const pairs=new Map<string,string>(links.map(l=>[l.movementId,l.requestId]))
+  check(pairs.size===links.length && new Set(pairs.values()).size===links.length,reason)
+  const dispatches=outbounds.map(m=>{
+    const requestId=pairs.get(m.id)
+    const row=requestId && requests.get(requestId)
+    check(requestId && row && row.header.shipped_at && row.header.shipped_by===m.created_by &&
+      instantNs(row.header.shipped_at)===instantNs(m.created_at) && row.units===-m.quantity_delta,reason)
+    return {id:m.id,requestId,item_id:item.id,clientId,quantity_unit:item.unit,
+      occurred_on:m.occurred_on,quantity_delta:m.quantity_delta}
+  })
+  return {holding:count,master,counted:count.quantity,reservations,dispatches,
+    stock:{id:item.id,client_id:clientId,deal_id:item.deal,unit:item.unit,updated_at:item.updatedAt,
+      quantity_on_hand:item.quantity,reserved_quantity:reserved,
+      cartons_on_hand:item.cartons,cartons_verified:cartonsVerified}}
+}
+
+function checkArrivals({plans}:PurchaseRegister,ref:Purchase,arrivals:readonly Incoming[]){
+  const own=new Map(plans.filter(p=>p.status==='in_transit').map(p=>[p.id,p]))
+  const known=new Set(plans.map(p=>p.id)),seen=new Set<string>()
+  const cutoff=instantNs(ref.asOf+'T00:00:00Z')
+  for(const a of arrivals){
+    check(a.status==='in_transit' && id(a.shipmentId) && !seen.has(a.shipmentId) &&
+      instantNs(a.updatedAt)<=cutoff && isoDay(a.eta) && a.eta>=ref.asOf,reason)
+    seen.add(a.shipmentId)
+    if(a.orderId!==ref.orderId){
+      check(!known.has(a.shipmentId),reason)
+      continue
+    }
+    const row=own.get(a.shipmentId)
+    check(row?.updated_at && instantNs(row.updated_at)===instantNs(a.updatedAt) &&
+      row.eta_date===a.eta && row.inbound_shipment_items[0].expected_quantity===a.quantity,reason)
+    own.delete(a.shipmentId)
+  }
+  check(!own.size,reason)
+}
+
+// Read before and after the original order recheck. The existing stock
+// reader then rechecks reservations, movements, receipts and assignment.
+export async function prepareReplenishment(reader:ReplenishmentReader,ref:Purchase,register:PurchaseRegister){
+  const load=async()=>structuredClone(await reader.current({...ref}))
+  const start=reader.nowMs()
+  const first=await load()
+  check(first && first.source==='synthetic' && first.stopped===false && first.ordersVerified===true &&
+    stableSnapshot(first.purchase)===stableSnapshot(ref) && first.buyer.clientId===ref.clientId &&
+    first.authority?.active===true && first.authority.salesId===ref.salesId &&
+    amount(start) && start>=Date.parse(ref.asOf) &&
+    start>=first.authority.fromMs && start<first.authority.untilMs,reason)
+  const {count,plan,signal,authority,buyer,offer}=first
+  check(plan.asOf===ref.asOf && plan.specRevision===ref.specRevision && plan.itemId===ref.itemId &&
+    plan.unit===ref.unit && plan.consentActive===true && count.verified===true &&
+    id(count.evidenceId) && count.asOf===ref.asOf && instantNs(count.updatedAt)===instantNs(ref.updatedAt) &&
+    sameHolding(plan,count) && signal && (signal.source==='declared-estimate' || signal.from===ref.from),reason)
+  checkArrivals(register,ref,plan.arrivals)
+  const balance=balanceOf(register,first)
+  const recheck=async()=>check(stableSnapshot(first)===stableSnapshot(await load()),reason)
+  function project(pending:{requested:number;bookShortfall:number},outbound:number){
+    const now=reader.nowMs()
+    check(amount(now) && now>=start,reason)
+    const result=estimateUsage(buyer,offer,balance,plan,signal,authority,now)
+    check(result.state==='forecast',reason)
+    const p=result.projection
+    const {approval,artwork,production,inspection,freight,customs,local,buffer}=plan.leadDays
+    // Different observation windows need not be equally long. Keep the
+    // recent pace visible without inventing a threshold or extrapolating it.
+    const recent=plan.history.slice(-2).map(({from,through,quantity})=>({
+      from,through,quantity,days:(Date.parse(through)-Date.parse(from))/86400000+1,
+    }))
+    // Return only the arithmetic needed for human review. A customer's
+    // draft permission and an inferred order are deliberately out of scope.
+    return {state:'read',source:'synthetic',action:'review',asOf:p.asOf,unit:p.unit,
+      counted:balance.counted,onHand:balance.stock.quantity_on_hand,reserved:balance.stock.reserved_quantity,
+      available:p.available,requested:pending.requested,bookShortfall:pending.bookShortfall,
+      dispatch:{from:ref.from,through:new Date(Date.parse(ref.asOf)-86400000).toISOString().slice(0,10),outbound},
+      usage:{source:result.source,confidence:result.confidence,days:p.days,recent,
+        consumed:result.source==='pos'?p.total:null,estimated:result.source==='pos'?null:p.total},
+      arrivals:plan.arrivals.map(({quantity,eta,confidence})=>({quantity,eta,confidence})),
+      leadDays:{approval,artwork,production,inspection,freight,customs,local,buffer},
+      lead:p.lead,safetyUnits:plan.safetyUnits,horizon:p.horizon,
+      coverDays:plan.coverDays,warningDays:plan.warningDays,minimumUnits:plan.minimumUnits,multiple:plan.multiple,
+      stockoutOn:p.stockoutOn,reorderBy:p.reorderBy,quantity:p.quantity} as const
+  }
+  return {recheck,project}
+}

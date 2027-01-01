@@ -1,13 +1,14 @@
 import Link from 'next/link'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { todayInJapan } from '../process/stages'
+import type { ReplenishmentReader } from './replenishment'
 import { readOrderSupplyByPurchase } from './delivery-balance'
 import { readCurrentStorageEstimateByPurchase, readStorageBillByPurchase } from './storage-bill'
 
 // The previous calendar month is an issued company bill. This month's
 // carton-based reference is neither an invoice nor the cost of this PO.
-export async function PurchaseStock({db,dealId,orderId,open}:{
-  db:SupabaseClient;dealId:string;orderId:string;open:boolean
+export async function PurchaseStock({db,dealId,orderId,open,reader}:{
+  db:SupabaseClient;dealId:string;orderId:string;open:boolean;reader?:ReplenishmentReader
 }){
   if(!open)return <Link className="ux-text-action inline-flex min-h-11 items-center" prefetch={false}
     href={'/deals/'+dealId+'/production?order='+orderId+'&check=stock#company-stock'}>在庫・保管料を確認</Link>
@@ -16,13 +17,14 @@ export async function PurchaseStock({db,dealId,orderId,open}:{
   const dayBefore=(date:string)=>new Date(Date.parse(date)-86400000).toISOString().slice(0,10)
   const previous=dayBefore(month+'-01').slice(0,7)
   const [view,bill,estimate]=await Promise.all([
-    readOrderSupplyByPurchase(db,dealId,orderId,asOf,dayBefore(asOf)),
+    readOrderSupplyByPurchase(db,dealId,orderId,asOf,dayBefore(asOf),reader),
     readStorageBillByPurchase(db,dealId,orderId,previous),
     readCurrentStorageEstimateByPurchase(db,dealId,orderId,month),
   ])
   const yen=(n:number)=>n.toLocaleString('ja-JP')+'円'
   if(asOf!==todayInJapan())return <p role="alert">日付が変わりました。再度確認してください。</p>
   const stock=view.state==='read'?view.stock:null
+  const plan=view.state==='read'?view.replenishment:null
   const review=stock?.dispatchReview
   const gap=review&&'timing' in review?review.timing?.firstDatedGap:null
   return <section id="company-stock" aria-label="在庫・保管料" className="factory-history">
@@ -32,7 +34,12 @@ export async function PurchaseStock({db,dealId,orderId,open}:{
       {gap&&<p>{gap.desiredDate}までの依頼に対して {gap.bookShortfall}{view.unit}不足しています。</p>}
       {review&&'inTransit' in review&&review.inTransit?.map((item,index)=>
         <p key={index}>未入庫 {item.quantity}{view.unit}　到着予定 {item.eta??'未確認'}</p>)}
-      <p className="hub-note">営業担当　{review?.next.action??'実棚と出荷依頼を照合してください。'}</p>
+      {plan?<p>試算用データ　実棚 {plan.counted}{plan.unit}　{plan.usage.source==='pos'?'実消費':'推計消費'} {plan.usage.consumed??plan.usage.estimated}{plan.unit}（{plan.usage.days}日間）
+        {plan.stockoutOn&&<>　欠品見込み {plan.stockoutOn}</>}
+        {plan.reorderBy&&<>　確認期限 {plan.reorderBy}</>}
+        {plan.quantity!==null&&<>　補充の目安 {plan.quantity}{plan.unit}</>}</p>:
+        <p>実棚と消費は未確認です。出庫数から補充量は決められません。</p>}
+      <p className="hub-note">営業担当　{plan?'使用量と入荷予定を確認してください。':review?.next.action??'実棚と出荷依頼を照合してください。'}</p>
     </>:<p>この発注に対応する在庫を確認できません。入庫と出荷依頼を確認してください。</p>}
     <p>{previous} 法人の保管・入出庫請求（税込）　{bill.state==='read'?yen(bill.issued.totalJpy):'未確認'}</p>
     <p>{month} 法人の保管料目安　{estimate.state==='reference'?yen(estimate.storageJpy):'未確認'}</p>

@@ -4,7 +4,8 @@ import { isQuantityUnit, type QuantityUnit } from '../process/package-spec'
 import { completedNotes } from '../shipping/completed-notes'
 import { readPages } from '../supabase/read-pages'
 import { amount, check, id, instantNs, isoDay, stableSnapshot } from './check'
-import { readAllocatedStock, readPurchaseStock, readStockDeal } from './stock-source'
+import { readAllocatedStock, readPurchaseStock, readStockDeal, type PurchaseRegister } from './stock-source'
+import { prepareReplenishment, type ReplenishmentReader } from './replenishment'
 import { stockId } from '../warehouse/stock-ledger'
 import { readInvoicePackets, readReceiptScope } from './factory-receipts'
 
@@ -249,12 +250,20 @@ export function readOrderStockByPurchase(db:SupabaseClient,dealId:string,orderId
 // The regular balance still requires every receipt. Only this planning
 // observation can show an explicitly linked, not yet received consignment.
 export function readOrderSupplyByPurchase(db:SupabaseClient,dealId:string,orderId:string,
-  today:string,dispatchFrom:string){
-  return byPurchase(db,dealId,orderId,today,dispatchFrom,true)
+  today:string,dispatchFrom:string,reader?:ReplenishmentReader){
+  return byPurchase(db,dealId,orderId,today,dispatchFrom,true,reader)
+}
+
+// Only the current sales assignee may combine the register with explicitly
+// shared evidence. Never fall back to a dispatch count or an earlier result.
+export async function readReplenishmentByPurchase(db:SupabaseClient,dealId:string,orderId:string,
+  today:string,dispatchFrom:string,reader:ReplenishmentReader){
+  const result=await readOrderSupplyByPurchase(db,dealId,orderId,today,dispatchFrom,reader)
+  return result.state==='read' && result.replenishment ? result.replenishment : {state:'held'} as const
 }
 
 async function byPurchase(db:SupabaseClient,dealId:string,orderId:string,
-  today:string,dispatchFrom:string|undefined,arrivals:boolean){
+  today:string,dispatchFrom:string|undefined,arrivals:boolean,reader?:ReplenishmentReader){
   try{
     check(id(orderId) && stockId.test(orderId) && isoDay(today),reason)
     if(arrivals)check(id(dispatchFrom) && isoDay(dispatchFrom) && dispatchFrom<today,reason)
@@ -263,11 +272,12 @@ async function byPurchase(db:SupabaseClient,dealId:string,orderId:string,
       .eq('deal_id',dealId).eq('status','agreed').single<{id:string;deal_id:string;seq:number;status:string;revision:string}>()
     check(!error && a && id(a.id) && a.deal_id===dealId && a.status==='agreed' && amount(a.seq,1) && id(a.revision),reason)
     const ref={dealId,clientId:client,agreementId:a.id,seq:a.seq}
-    return await orderStock(db,ref,today,{actor,orderId,revision:a.revision,arrivals},dispatchFrom)
+    return await orderStock(db,ref,today,{actor,orderId,revision:a.revision,arrivals,reader},dispatchFrom)
   }catch{return {state:'held'} as const}
 }
 
-type StockChoice={selected:Parameters<typeof readAllocatedStock>[1]} | {actor:string;orderId:string;revision:string;arrivals:boolean}
+type StockChoice={selected:Parameters<typeof readAllocatedStock>[1]} |
+  {actor:string;orderId:string;revision:string;arrivals:boolean;reader?:ReplenishmentReader}
 function orderStock(db:SupabaseClient,reference:OrderRef,today:string,choice:StockChoice,dispatchFrom?:string){
   const item='selected' in choice?{...choice.selected}:null
   return checkDelivery(db,reference,today,async(view,{first,scope,ref,recheck})=>{
@@ -278,6 +288,7 @@ function orderStock(db:SupabaseClient,reference:OrderRef,today:string,choice:Sto
     const period=dispatchFrom===undefined?undefined:{from:dispatchFrom,asOf:today,arrivals:'arrivals' in choice && choice.arrivals}
     const link={actor:scope.actorId,orderId:first.orders[0].id,due,unit:line.unit}
     let stock
+    let prepared:Awaited<ReturnType<typeof prepareReplenishment>>|undefined
     if('selected' in choice){
       check(item && item.deal===ref.dealId && item.client===ref.clientId && line.unit===item.unit,reason)
       stock=await readAllocatedStock(db,item,link,recheck,period)
@@ -286,7 +297,16 @@ function orderStock(db:SupabaseClient,reference:OrderRef,today:string,choice:Sto
       check(scope.role==='sales' && scope.actorId===choice.actor && scope.revision===choice.revision &&
         link.orderId===choice.orderId && (scope.lines[0].spec_revision===undefined ||
           scope.lines[0].spec_revision===first.orders[0].spec),reason)
-      stock=await readPurchaseStock(db,ref.dealId,ref.clientId,link,recheck,period)
+      const {reader}=choice
+      const observe=reader?async (register:PurchaseRegister)=>{
+        check(period?.arrivals,reason)
+        const order=first.orders[0]
+        prepared=await prepareReplenishment(reader,{...ref,salesId:scope.actorId,orderId:order.id,
+          agreementRevision:scope.revision,variantId:order.variant,specRevision:order.spec,
+          itemId:register.item.id,updatedAt:register.item.updatedAt,unit:line.unit,asOf:today,from:period.from},register)
+        return prepared.recheck
+      }:undefined
+      stock=await readPurchaseStock(db,ref.dealId,ref.clientId,link,recheck,period,observe)
     }
     // The original production quote can inform a recheck. It is neither an
     // observed duration nor a lead time promised for a new replenishment.
@@ -297,7 +317,10 @@ function orderStock(db:SupabaseClient,reference:OrderRef,today:string,choice:Sto
       check(amount(days) && days<=2147483647 && days===answer,reason)
       previousProductionDays=days
     }
-    return {state:'read',unit:line.unit,ordered:line.ordered,direct:{planned:line.planned,accepted:line.accepted,
+    const replenishment=prepared && review?.pending && review.outbound!==null ?
+      prepared.project(review.pending,review.outbound):null
+    return {state:'read',unit:line.unit,ordered:line.ordered,...(replenishment?{replenishment}:{}),
+      direct:{planned:line.planned,accepted:line.accepted,
       openDefects:line.openDefects,resolvedDefects:line.resolvedDefects,planCount:line.planCount,receivedCount:line.receivedCount},
       stock:{...counts,...(review?{dispatchReview:{...review,previousProductionDays}}:{})}} as const
   },dispatchFrom!==undefined)

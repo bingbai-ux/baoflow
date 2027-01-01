@@ -117,7 +117,7 @@ function requestUnits(item:Version,lines:Line[],outbounds:Map<string,number>){
       check(r.status==='cancelled' && (r.confirmed_by===null || uuid(r.confirmed_by)),mismatch)
     }
   }
-  return {reserved,requested,requestCount,byDate}
+  return {reserved,requested,requestCount,byDate,requests}
 }
 
 function reconcile(item:Version,verified:boolean|null,{movements,lines}:Awaited<ReturnType<typeof records>>){
@@ -145,10 +145,10 @@ function reconcile(item:Version,verified:boolean|null,{movements,lines}:Awaited<
     check(quantity(units) && (boxes===null || quantity(boxes)),mismatch)
   }
   check(units===item.quantity && boxes===item.cartons && verified===known,mismatch)
-  const {reserved,requested,requestCount,byDate}=requestUnits(item,lines,outbounds)
+  const {reserved,requested,requestCount,byDate,requests}=requestUnits(item,lines,outbounds)
   const result={state:'read',unit:item.unit,onHand:units,reserved,available:units-reserved,
     movementCount:movements.length,consumed:null,counted:null,cartons:known?boxes:null} as const
-  return {result,requested,requestCount,byDate}
+  return {result,requested,requestCount,byDate,requests}
 }
 
 type Allocation=Readonly<{actor:string;orderId:string;due:number;unit:string}>
@@ -238,7 +238,14 @@ async function snapshot(db:SupabaseClient,item:Version,link?:Link,initial?:Recei
 
 // Holds can change without a new inventory_items version. Compare both
 // full lists and the active assignment again before returning.
-type Initial={scope:Awaited<ReturnType<typeof current>>;receipt:Receipt}
+// Server-only projection for the separately authorised usage check. Never
+// include movement identifiers or the original request rows in the sales view.
+export type PurchaseRegister={
+  item:Version;cartonsVerified:boolean|null;reserved:number
+  requests:ReturnType<typeof requestUnits>['requests'];outbounds:Movement[];plans:Inbound[]
+}
+type Initial={scope:Awaited<ReturnType<typeof current>>;receipt:Receipt
+  observe?:(register:PurchaseRegister)=>Promise<()=>Promise<void>>}
 async function verified(db:SupabaseClient,seen:Version,link?:Link,recheckOrder?:()=>Promise<void>,initial?:Initial){
   check(uuid(seen.id) && uuid(seen.client) && uuid(seen.deal) && id(seen.unit) &&
     quantity(seen.quantity) && (seen.cartons===null || quantity(seen.cartons)),mismatch)
@@ -247,7 +254,11 @@ async function verified(db:SupabaseClient,seen:Version,link?:Link,recheckOrder?:
     isInventoryInteger(link.due,1) && link.unit===seen.unit,mismatch)
   const first=await snapshot(db,seen,link,initial?.receipt)
   const balance=reconcile(seen,scope.cartons_verified,first.data)
+  const recheckUsage=await initial?.observe?.({item:seen,cartonsVerified:scope.cartons_verified,
+    reserved:balance.result.reserved,requests:balance.requests,
+    outbounds:first.data.movements.filter(m=>m.tx_type==='outbound'),plans:initial.receipt.plans})
   if(recheckOrder)await recheckOrder()
+  if(recheckUsage)await recheckUsage()
   check(stableSnapshot(first)===stableSnapshot(await snapshot(db,seen,link)) &&
     stableSnapshot(scope)===stableSnapshot(await current(db,seen)),mismatch)
   return {...balance,data:first.data}
@@ -332,13 +343,13 @@ export async function readAllocatedStock(db:SupabaseClient,selected:Version,expe
 // Resolve the item only from the unique receipt for the already verified PO.
 // Include this observation in the two-pass check, not a detached preliminary read.
 export async function readPurchaseStock(db:SupabaseClient,deal:string,client:string,expected:Allocation,
-  recheckOrder:()=>Promise<void>,period?:Period & {arrivals?:boolean}){
+  recheckOrder:()=>Promise<void>,period?:Period & {arrivals?:boolean},observe?:Initial['observe']){
   const link={...expected,reviewOn:period?.arrivals?period.asOf:undefined}
   const scope=await readStockDeal(db,deal,client)
   check(scope.client===client && scope.actor===link.actor && uuid(link.orderId),mismatch)
   const receipt=await allocation(db,{deal,client},link)
   const {cartons_verified,...item}=await itemVersion(db,{deal,client,id:receipt.itemId})
-  return allocated(db,item,link,recheckOrder,period,{scope:{actor:scope.actor,cartons_verified},receipt})
+  return allocated(db,item,link,recheckOrder,period,{scope:{actor:scope.actor,cartons_verified},receipt,observe})
 }
 
 async function allocated(db:SupabaseClient,item:Version,link:Link,recheckOrder?:()=>Promise<void>,
