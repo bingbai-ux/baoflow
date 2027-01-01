@@ -1,14 +1,15 @@
 import { fitsProduct, sameProduct, type CatalogOffer, type PackingKey } from '../contracts/catalog'
 import type { ClientScope } from '../contracts/work'
 import { specIssues, type QuantityUnit } from '../process/package-spec'
-import { stableStamp } from './checkout'
+import { sameBuyer, stableStamp } from './checkout'
+import { validQuantity } from '../process/offer-format'
 import { isRecord, requestNumber } from './draft'
 import { usageRate, type Period, type Usage } from './forecast'
 
 type Subject = PackingKey & Readonly<{ clientId: string; unit: QuantityUnit }>
 type Version = Readonly<{ evidenceId: string; revision: number; consentId: string; consentRevision: number }>
 
-// Only this projection may enter the inventory exercise. The entered rate is
+// Only this projection may enter replenishment. The entered rate is
 // quantity / scale for one period, never a sale, shipment or site-specific fact.
 export type UsageStatement = Subject & Version & Readonly<{
   source: 'declared-estimate'; scope: 'all-sites'; recordedAt: string
@@ -38,6 +39,17 @@ export interface UsageExercise {
 const validTime = (ms: number) => Number.isSafeInteger(ms) && ms >= 0 && Number.isFinite(new Date(ms).getTime())
 const versions = ['evidenceId','revision','consentId','consentRevision'] as const
 const stale = '補充への利用条件が変わりました。最新の内容を確認してください。'
+
+type Master = Pick<CatalogOffer,'product'|'packing'>
+function matchesUsageMaster({product,packing}:Master,p:UsageContext['permission'],basis:'approved'|'synthetic'){
+  return requestNumber(p.evidenceId) && p.purpose==='replenishment' && p.scope==='all-sites' &&
+    p.unit===product.unit && sameProduct(product,p) && !!packing && fitsProduct(product,packing) &&
+    p.packingRevision===packing.packingRevision && product.standard===true &&
+    !!product.catalogId?.trim() && !!product.material?.trim() && product.specification?.schema_version===1 &&
+    !!product.specification.drawing && !specIssues(product.specification).length &&
+    product.basis.kind===basis && !!product.basis.reference.trim() &&
+    packing.basis.kind===basis && !!packing.basis.reference.trim()
+}
 
 // One synthetic, in-memory declaration, bound to a trusted reader. No caller
 // supplies a company, timestamp, role, eligibility or approval in a command.
@@ -76,13 +88,7 @@ export function createUsageExercise(load: () => UsageContext | null): UsageExerc
     }
 
     const { product, packing } = offer
-    if (!requestNumber(p.evidenceId) || p.purpose !== 'replenishment' || p.scope !== 'all-sites' || p.unit !== product.unit ||
-        !sameProduct(product,p) || !packing || !fitsProduct(product,packing) ||
-        p.packingRevision !== packing.packingRevision || product.standard !== true ||
-        !product.catalogId?.trim() || !product.material?.trim() || product.specification?.schema_version !== 1 ||
-        !product.specification.drawing || specIssues(product.specification).length ||
-        product.basis.kind !== 'synthetic' || !product.basis.reference.trim() ||
-        packing.basis.kind !== 'synthetic' || !packing.basis.reference.trim())
+    if (!matchesUsageMaster(offer,p,'synthetic'))
       throw Error('法人・担当者・対象商品と補充への利用範囲を確認してください。')
     const { clientId, sku, specRevision, packingRevision, unit, evidenceId, consentId, consentRevision } = p
     const subject: Subject = { clientId, sku, specRevision, packingRevision, unit }
@@ -135,4 +141,83 @@ export function createUsageExercise(load: () => UsageContext | null): UsageExerc
       return view({...state,expected:{...state.expected,revision}})
     },
   }
+}
+
+// Server-side owners choose the single current record independently, including
+// withdrawals. Return null for missing or ambiguous originals. Retire a signal
+// on every replacement or withdrawal, even if the previous value is restored.
+type Lookup = Subject & Readonly<{actorId:string}>
+type Original<T> = Readonly<{record:T;invalidated:AbortSignal}>
+type Declaration = Pick<UsageView,'available'|'expected'|'current'> & Readonly<{
+  scope:ClientScope;master:Master
+}>
+export interface UsageOriginals {
+  permission(key:Lookup):Promise<Original<UsageContext['permission']>|null>
+  declaration(key:Lookup):Promise<Original<Declaration>|null>
+  nowMs():number
+}
+
+function validStatement(row:UsageStatement,permission:UsageContext['permission'],now:number){
+  const {quantity,scale,period,recordedAt}=row
+  const recorded=Date.parse(recordedAt)
+  const fields=['clientId','sku','specRevision','packingRevision','unit','consentId','consentRevision','evidenceId'] as const
+  return isRecord(row,[...fields,'revision','source','scope','recordedAt','period','quantity','scale']) &&
+    fields.every(k=>row[k]===permission[k]) && row.source==='declared-estimate' && row.scope==='all-sites' &&
+    validQuantity(row.revision) && typeof recordedAt==='string' && validTime(recorded) &&
+    (new Date(recorded).toISOString()===recordedAt || new Date(recorded).toISOString().replace('.000Z','Z')===recordedAt) &&
+    permission.fromMs<=recorded && recorded<=now &&
+    (period==='month'||period==='day') && validQuantity(quantity) &&
+    [1,10,100,1000,10000,100000,1000000].includes(scale) && quantity<10_000_000_000*scale &&
+    Number.isSafeInteger(quantity*(period==='day'?30:1)*12)
+}
+
+// The authenticated replenishment reader supplies the buyer and its own stock
+// master. The customer's original retains its own master, not today's cart.
+// Do not convert the rate here. Finance alone applies the 30-day convention.
+export async function readUsageStatement(owner:ClientScope,offer:Master,source:UsageOriginals|null):
+  Promise<Readonly<{statement:UsageStatement;invalidated:AbortSignal}>|null>{
+  try{
+    if(typeof window!=='undefined'||!source||owner.role!=='client'||!requestNumber(owner.actorId)||
+      !requestNumber(owner.clientId)||!offer.packing)return null
+    const {actorId,clientId}=owner
+    const {sku,specRevision,unit}=offer.product
+    const key=Object.freeze({actorId,clientId,sku,specRevision,unit,packingRevision:offer.packing.packingRevision})
+    const basis=offer.product.basis.kind
+    if(basis!=='approved'&&basis!=='synthetic')return null
+    const master=stableStamp([offer.product,offer.packing])
+    const signals:AbortSignal[]=[]
+    const checks:(()=>boolean)[]=[]
+    function retain<T>(entry:Original<T>|null){
+      if(!entry||!(entry.invalidated instanceof AbortSignal)||entry.invalidated.aborted)return null
+      const {invalidated}=entry
+      const record=structuredClone(entry.record),stamp=stableStamp([record])
+      signals.push(invalidated)
+      checks.push(()=>entry.invalidated===invalidated&&!invalidated.aborted&&stableStamp([entry.record])===stamp)
+      return record
+    }
+    let first:string|undefined,statement:UsageStatement|null=null
+    let time=source.nowMs()
+    if(!validTime(time))return null
+    for(let pass=0;pass<2;pass++){
+      const p=retain(await source.permission(key))
+      const now=source.nowMs()
+      if(!p||!validTime(now)||now<time||p.active!==true||p.actorId!==actorId||p.clientId!==clientId||
+         !requestNumber(p.consentId)||!validQuantity(p.consentRevision)||!matchesUsageMaster(offer,p,basis)||
+         !validTime(p.fromMs)||!validTime(p.untilMs)||now<p.fromMs||now>=p.untilMs||
+         !checks.every(active=>active()))return null
+      const row=retain(await source.declaration(key))
+      time=source.nowMs()
+      if(!row||!validTime(time)||time<now||time>=p.untilMs||!checks.every(active=>active())||
+         !sameBuyer(row.scope,owner)||owner.actorId!==actorId||owner.clientId!==clientId||
+         stableStamp([offer.product,offer.packing])!==master||stableStamp([row.master.product,row.master.packing])!==master||
+         row.available!==true||!row.current||!validStatement(row.current,p,time)||
+         !versions.every(k=>row.expected[k]===row.current![k]))return null
+      const stamp=stableStamp([p,row.current])
+      if(first!==undefined&&first!==stamp)return null
+      first=stamp
+      statement=row.current
+    }
+    const invalidated=AbortSignal.any(signals)
+    return statement&&!invalidated.aborted?{statement:Object.freeze(statement),invalidated}:null
+  }catch{return null}
 }

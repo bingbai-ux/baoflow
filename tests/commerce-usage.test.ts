@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { createUsageExercise, type UsageContext, type UsageExercise } from '../src/lib/commerce/usage'
+import { createUsageExercise, readUsageStatement, type UsageContext, type UsageExercise, type UsageOriginals } from '../src/lib/commerce/usage'
 import { sampleUsageContext, sampleUsageDirectory } from './fixtures/commerce-usage'
 import { sampleShop, sampleChoices } from './fixtures/commerce'
 
@@ -183,4 +183,75 @@ test('same revision cannot silently change product or packing, other readers can
   const altered = {...sampleShop,nowMs:Date.parse('2027-03-01')}
   assert.equal(sampleUsageDirectory()(altered),undefined)
   assert.throws(() => sampleUsageContext(altered))
+})
+
+test('補充照会は独立した同意と申告の最新版を保持し、同じ使用ペースの書き直しも区別する',async()=>{
+  const {scope,offer,nowMs}=context
+  const book=createUsageExercise(()=>context)
+  const master=structuredClone({product:offer.product,packing:offer.packing})
+  let grant=structuredClone(permission),consent=new AbortController(),notice=new AbortController()
+  const originals:UsageOriginals={
+    nowMs:()=>nowMs,
+    permission:async()=>({record:grant,invalidated:consent.signal}),
+    declaration:async()=>{
+      const {available,current,expected}=book.read()
+      return {record:{scope,master,available,current,expected},invalidated:notice.signal}
+    },
+  }
+  const read=()=>readUsageStatement(scope,offer,originals)
+  assert.equal(await read(),null)
+  const day=book.change(book.read().expected,{...share,usage:{period:'day',text:'10'}})
+  const first=await read()
+  assert.ok(first)
+  assert.deepEqual(first.statement,day.current)
+  assert.doesNotMatch(JSON.stringify(first.statement),/actorId|master|price|history|text|locationId/)
+  const month=book.change(day.expected,{...share,usage:{period:'month',text:'300'}})
+  notice.abort()
+  assert.ok(first.invalidated.aborted)
+  notice=new AbortController()
+  const next=await read()
+  assert.ok(next)
+  assert.deepEqual(next.statement,month.current)
+  assert.deepEqual([next.statement.period,next.statement.quantity,next.statement.revision],['month',300,2])
+  consent.abort()
+  assert.ok(next.invalidated.aborted)
+  consent=new AbortController()
+  grant={...grant,active:false}
+  assert.equal(await read(),null)
+  grant={...grant,active:true,consentRevision:2}
+  assert.equal(await read(),null)
+})
+
+test('別人・別会社・梱包変更・出庫の混入・照会中の差し替えでは全拠点の申告を渡さない',async()=>{
+  const {scope,offer,nowMs}=context
+  const book=createUsageExercise(()=>context)
+  const {current,expected,available}=book.change(book.read().expected,share)
+  assert.ok(current&&offer.packing)
+  const master=structuredClone({product:offer.product,packing:offer.packing})
+  const record={scope,master,current,expected,available}
+  const consent=new AbortController(),notice=new AbortController()
+  let reads=0
+  const source:UsageOriginals={
+    nowMs:()=>nowMs,
+    permission:async()=>({record:permission,invalidated:consent.signal}),
+    declaration:async()=>{reads++;return {record,invalidated:notice.signal}},
+  }
+  for(const owner of [{...scope,clientId:randomUUID()},{...scope,actorId:randomUUID()}])
+    assert.equal(await readUsageStatement(owner,offer,source),null)
+  assert.equal(await readUsageStatement(scope,sampleChoices[2].offer,source),null)
+  assert.equal(await readUsageStatement(scope,offer,{...source,nowMs:()=>permission.untilMs}),null)
+  assert.equal(reads,0)
+  const read=(declaration:UsageOriginals['declaration'])=>readUsageStatement(scope,offer,{...source,declaration})
+  const changed={...master,packing:{...master.packing,unitsPerCarton:200}}
+  for(const patch of [{master:changed},{scope:{...scope,actorId:randomUUID()}},
+    {current:{...current,source:'dispatch-estimate'}},{current:{...current,scope:'stock-item'}},
+    {expected:{...expected,revision:2}}]){
+    assert.equal(await read(async()=>({record:{...record,...patch} as typeof record,invalidated:notice.signal})),null)
+  }
+  assert.equal(await read(async()=>{
+    const revision=++reads
+    return {record:{...record,current:{...current,revision},expected:{...expected,revision}},invalidated:notice.signal}
+  }),null)
+  assert.equal(reads,2)
+  assert.equal(await read(async key=>{consent.abort();return source.declaration(key)}),null)
 })
