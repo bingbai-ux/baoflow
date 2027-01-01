@@ -7,7 +7,7 @@ import { customerWorkspace } from '../portal/customer-workspace'
 import { artworkId, artworkDigest, type Drawing } from '../process/artwork'
 import { cleanSpec, specIssues, type PackageSpec } from '../process/package-spec'
 import { validQuantity } from '../process/offer-format'
-import { readSupply } from '../process/supply-terms'
+import { readSupply, type SupplyTerms } from '../process/supply-terms'
 import { namedPlace } from './factory-reply'
 import { readProductionCheck } from './packing-check'
 import { inspectQuoteCup, matchesCatalogMaterial, productTimestamp, type CupDetail, type CupMaterial, type CupRevision } from './catalog'
@@ -512,7 +512,12 @@ export type FilmCatalogOriginal=CatalogBasis & Readonly<{
   purpose:'film-comparison';row:FilmCatalogRow;reading:Parameters<typeof draftFactoryFilm>[2]
   specification:PackageSpec;diagram:Drawing|null;minimumUnits:number
 }>
-type FilmLink=Readonly<{key:FilmLineKey;decision:Decision}>
+type FilmLink=Readonly<{
+  key:FilmLineKey;decision:Decision
+  // Retained separately with the original quote. Mandatory when linking
+  // the drawing back to a registered roll, never inferred on a later read.
+  salesId?:string;supply?:SupplyTerms
+}>
 export interface FilmCatalogStore extends CatalogDecisions<FilmCatalogOriginal>, CatalogRegistration<FilmCatalogOriginal>{
   // The exact decision retained when the quote was prepared, not a newly
   // constructed link to whichever document happens to be current now.
@@ -558,7 +563,7 @@ export function bindFilmCatalog(db:SupabaseClient,store?:FilmCatalogStore|null){
   async function review(intent:Intent){
     return {...await decisions.review(intent),...filmOnly}
   }
-  async function read(selection:FilmSelection){
+  async function read(selection:FilmSelection,requirement?:'registered'){
     const blocked={state:'held',...filmOnly} as const
     try{
       if(typeof window!=='undefined' || !store)return blocked
@@ -574,12 +579,17 @@ export function bindFilmCatalog(db:SupabaseClient,store?:FilmCatalogStore|null){
       if(!current || current.checked.state!=='checked' || !same(current.entry.decision,decision) ||
         decision.content!==current.content)return blocked
       const {original}=current.entry
+      if(requirement==='registered'&&!original.registration)return blocked
+      if(original.registration||'salesId' in links[0]||'supply' in links[0]){
+        const supply=readSupply(links[0].supply)
+        if(links[0].salesId!==line.actor||!supply||!namedPlace(supply.named_place)||!same(supply,line.terms))return blocked
+      }
       if(original.row.factoryId!==line.key.factoryId || original.row.specRevision!==line.key.specRevision ||
         original.row.quantityUnit!==line.key.quantityUnit || original.minimumUnits!==line.minimumUnits ||
         !same(original.specification,line.specification) || !same(original.diagram,line.diagram))return blocked
       if(!same(links,await store.forQuote({...line.key})) || !same(current.entry,await store.read(decision.originalId)) ||
-        !same(line,await selectedFilmLine(db,selected)) || !same(selection,selected) ||
-        !await matchesFilmRegistration(original,store) || !currentCatalog(original))return blocked
+        !await matchesFilmRegistration(original,store) || !same(line,await selectedFilmLine(db,selected)) ||
+        !same(selection,selected) || !currentCatalog(original))return blocked
       return {state:'adopted',decisionId:decision.id,questions:line.questions,...filmOnly} as const
     }catch{return blocked}
   }

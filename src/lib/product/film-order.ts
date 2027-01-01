@@ -5,6 +5,7 @@ import type {FactoryOrderRow} from '../actions/factory-orders'
 import type {StaffScope} from '../contracts/work'
 import type {ProductionSelection} from './packing-check'
 import type {CupLineKey} from './catalog-selection'
+import type {FilmCatalogStore} from './catalog-adoption'
 import {artworkDigest,artworkId} from '../process/artwork'
 import {quoteContext,validQuantity} from '../process/offer-format'
 import {supplyState} from '../process/supply-terms'
@@ -170,8 +171,25 @@ async function references(db:SupabaseClient,dealId:string,variantId:string,quote
 
 // Derive the variant and quote from the selected PO, never from browser data.
 // Bound both reads of the supporting records by the PO and sales assignment.
-export async function readFilmOrderCheck(db:SupabaseClient,selection:ProductionSelection){
-  if(typeof window!=='undefined' || !id(selection?.id) || !id(selection.order))return held
+export async function readFilmOrderCheck(db:SupabaseClient,selection:FilmSelection,
+  catalog?:Pick<FilmCatalogStore,'read'|'forQuote'>|null){
+  if(typeof window!=='undefined'||!id(selection?.id))return held
+  // Only an existing PO can use the legacy technical check. A quote or a
+  // configured catalog requires the registration as well as the approval.
+  if(catalog!==undefined||'quote' in selection){
+    if(!catalog)return held
+    const selected={...selection}
+    try{
+      const {bindFilmCatalog}=await import('./catalog-adoption')
+      const result=await bindFilmCatalog(db,catalog).read(selected,'registered')
+      if(result.state!=='adopted'||!same(selection,selected))return held
+      // Return the same questions to staff. Neither owner IDs, the approval
+      // nor the private delivery terms are part of this projection.
+      return {...result.questions,catalog:'adopted',publish:false,drawingVerified:false,
+        physicalVerified:false,rightsVerified:false} as const
+    }catch{return held}
+  }
+  if(!id(selection.order))return held
   const key={id:selection.id,order:selection.order}
   if(!same(selection,key))return held
   try{
@@ -236,6 +254,10 @@ export async function selectedFilmLine(db:SupabaseClient,selection:FilmSelection
     factoryId:q.factory_id,productId:variant.product_id,variantId:variant.id,
     specRevision:q.spec_revision,priceRevision:q.price_revision,quantity:q.quantity,
     quantityUnit:questions.unit,invitationId:q.invitation,confirmationId:confirmed.latestId,revision:confirmed.revision}
+  if(!same(owner,await assigned(db,selection)))return null
+  // The same chosen quantity can survive changes to the other requested
+  // quantities or the original roll inputs. Pin those for the second read.
   return structuredClone({key,agreementId,actor:owner.scope.actorId,status:q.status,terms:q.terms,
+    requested:variant.requested_quantities,width:variant.width_mm,rollInputs:variant.size_note,source:q.source_type,
     minimumUnits:q.moq,specification:variant.specification,diagram:confirmed.items[0].diagram,questions})
 }

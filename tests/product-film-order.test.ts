@@ -2,7 +2,9 @@ import assert from 'node:assert/strict'
 import {test} from 'node:test'
 import {ROLL_FIELDS,updateRollField} from '../src/lib/process/roll-spec-notes'
 import {filmFromInputs,emptySpec,type QuantityUnit} from '../src/lib/process/package-spec'
-import {readFilmOrderCheck,type FilmOrderSource} from '../src/lib/product/film-order'
+import {readFilmOrderCheck,type FilmLineKey,type FilmOrderSource} from '../src/lib/product/film-order'
+import {bindFilmCatalog,type FilmCatalogStore} from '../src/lib/product/catalog-adoption'
+import {filmEditions} from './fixtures/product-adoption'
 
 const id=(n:number)=>'10000000-0000-4000-8000-'+String(n).padStart(12,'0')
 const key={id:id(1),order:id(2)}
@@ -46,7 +48,7 @@ function session(s:FilmOrderSource,change?:(name:string,n:number)=>void){
     calls.set(name,n)
     change?.(name,n)
   }
-  const control={role:s.scope.role as string,actor:s.scope.actorId,productDeal:key.id,duplicate:'',failure:'',other:[] as Row[]}
+  const control={role:s.scope.role as string,actor:s.scope.actorId,productDeal:key.id,duplicate:'',failure:'',other:[] as Row[],agreements:[] as Row[]}
   const db={
     auth:{getUser:async()=>{
       visit('auth')
@@ -68,7 +70,7 @@ function session(s:FilmOrderSource,change?:(name:string,n:number)=>void){
           const data:Record<string,Row[]>={
             profiles:[{id:s.scope.actorId,role:control.role}],deals:[s.deal],
             deal_product_variants:[{...s.variant,deal_products:{deal_id:control.productDeal}}],
-            deal_quotes:[s.quote],factory_purchase_orders:[...control.other,s.order],
+            deal_quotes:[s.quote],factory_purchase_orders:[...control.other,s.order],order_agreements:control.agreements,
           }
           const found=data[table].filter(row=>Object.entries(filters).every(([column,value])=>
             column.split('.').reduce((obj,k)=>(obj as Row)[k],row as unknown)===value))
@@ -86,7 +88,7 @@ function session(s:FilmOrderSource,change?:(name:string,n:number)=>void){
       }
     },
   } as unknown as Parameters<typeof readFilmOrderCheck>[0]
-  return {calls,control,read:(selection=key)=>readFilmOrderCheck(db,selection)}
+  return {db,calls,control,read:(selection=key)=>readFilmOrderCheck(db,selection)}
 }
 const run=(source:FilmOrderSource)=>session(source).read()
 function editAll(s:FilmOrderSource,change:(row:FilmOrderSource['variant']|FilmOrderSource['order']['snapshot'])=>void){
@@ -232,4 +234,81 @@ test('再読できない原本や取得件数の不一致は保留。画面か�
   const tab=session(sample()),extra={...key,actorId:id(99)}
   assert.deepEqual(await tab.read(extra),held)
   assert.equal(tab.calls.size,0)
+})
+
+test('後着図面の社内採用と営業の見積・発注を照合。担当移管、供給条件変更、登録失効で保留',async()=>{
+  const {base,next}=await filmEditions()
+  const {factoryId,specRevision}=base.row
+  const priceRevision=id(41),invitationId=id(42)
+  const supply={incoterm:'FCA' as const,named_place:'合成出荷所',valid_until:'2099-12-31'}
+  const s=sample()
+  editAll(s,row=>Object.assign(row,{spec_revision:specRevision,size_note:null,
+    specification:structuredClone(next.specification)}))
+  Object.assign(s.confirmed.items[0],{spec_revision:specRevision,diagram:structuredClone(next.diagram)})
+  s.order.factory_id=factoryId
+  s.order.snapshot.diagram=structuredClone(next.diagram)
+  Object.assign(s.quote,{factory_id:factoryId,spec_revision:specRevision,price_revision:priceRevision,source_type:'rfq_response'})
+  Object.assign(s.quote.factory_response,{invitation_id:invitationId})
+  Object.assign(s.quote.factory_response.line,{spec_revision:specRevision,moq:100,supply_terms:structuredClone(supply)})
+  const tab=session(s)
+  const ordered={quote_id:id(12),price_revision:priceRevision,quantity:300,quantity_unit:'kg',spec_revision:specRevision}
+  tab.control.agreements.push({id:id(43),deal_id:key.id,status:'agreed',snapshot:{revision:id(8),lines:[ordered]}})
+  // The retained selection is independent of later reads of either quote.
+  const retained:FilmLineKey={dealId:key.id,companyId:id(11),quoteId:id(12),factoryId,productId:id(5),variantId:id(4),
+    specRevision,priceRevision,quantity:300,quantityUnit:'kg',invitationId,confirmationId:id(9),revision:id(8)}
+  type Entry=NonNullable<Awaited<ReturnType<FilmCatalogStore['read']>>>
+  const records=new Map<string,Entry>([[base.id,{original:base,decision:null}],[next.id,{original:next,decision:null}]])
+  let link:NonNullable<Awaited<ReturnType<FilmCatalogStore['forQuote']>>>=[]
+  const store:FilmCatalogStore={
+    read:async selected=>records.get(selected)??null,forQuote:async()=>structuredClone(link),
+    async decide(expected,decision){
+      assert.deepEqual(expected,records.get(next.id))
+      records.set(next.id,{...expected,decision})
+      return 'saved'
+    },
+  }
+  const admin={auth:{getUser:async()=>({data:{user:{id:id(44)}}})},
+    from:()=>({select:()=>({eq:()=>({count:1,data:[{id:id(44),role:'admin'}]})})})} as unknown as typeof tab.db
+  const quote={id:key.id,quote:id(12)}
+  const read=(selection:typeof key|typeof quote)=>readFilmOrderCheck(tab.db,selection,store)
+  assert.deepEqual(await read(quote),held)
+  assert.deepEqual(await read(key),held)
+  const {review}=bindFilmCatalog(admin,store)
+  const before=await review({action:'inspect',id:next.id})
+  assert.equal(before.state,'review')
+  assert.equal((await review({action:'adopt',id:next.id,reviewKey:before.reviewKey})).state,'adopted')
+  const decision=records.get(next.id)?.decision
+  assert.ok(decision)
+  link=[{key:retained,decision,salesId:id(10),supply}]
+  const result=await read(quote)
+  assert.ok(result.state==='questions'&&'catalog' in result)
+  assert.deepEqual([result.catalog,result.unit,result.quantity,result.machine.widthMm,result.roll.lengthM],
+    ['adopted','kg',300,350,500])
+  assert.deepEqual([result.publish,result.manufacture,result.purchase,result.drawingVerified,
+    result.physicalVerified,result.rightsVerified],[false,false,false,false,false,false])
+  assert.doesNotMatch(JSON.stringify(result),/Id|revision|sha256|合成出荷所|ROLL-TEST|40000000-/)
+  assert.deepEqual(await read(key),result)
+  for(const [row,patch] of [[s.confirmed,{latestId:id(80)}],[s.quote,{price_revision:id(81)}],
+    [s.quote.factory_response,{invitation_id:id(82)}],[s.quote.factory_response.line,{quantity_unit:'m'}],
+    [s.quote.factory_response.line,{supply_terms:{...supply,named_place:'別の出荷所'}}]] as const){
+    const before={...row}
+    Object.assign(row,patch)
+    assert.deepEqual(await read(quote),held)
+    Object.assign(row,before)
+  }
+  ordered.price_revision=id(83)
+  assert.deepEqual(await read(key),held)
+  assert.deepEqual(await read(quote),result)
+  ordered.price_revision=priceRevision
+  for(const actorId of [id(84),id(10)]){
+    Object.assign(s.scope,{actorId})
+    tab.control.actor=s.deal.sales_user_id=actorId
+    assert.deepEqual(await read(key),actorId===id(84)?held:result)
+  }
+  records.delete(base.id)
+  assert.deepEqual(await read(key),held)
+  assert.deepEqual(await read(quote),held)
+  assert.deepEqual(await readFilmOrderCheck(tab.db,key,null),held)
+  const independent=await tab.read()
+  assert.ok(independent.state==='questions'&&!('catalog' in independent))
 })
