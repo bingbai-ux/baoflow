@@ -39,7 +39,7 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
        assert.deepEqual(await inspect(),denied)
        assert.equal(fileReads,2)
 -      assert.deepEqual(requestedBy,[sales.actorId,reviewer.actorId,reviewer.actorId,reviewer.actorId])
-+      assert.deepEqual(requestedBy,[sales.actorId,...Array(6).fill(reviewer.actorId)])
++      assert.deepEqual(requestedBy,[sales.actorId,...Array(7).fill(reviewer.actorId)])
        // Remember only the file edition already checked in this case. Never
        // reuse the reviewer's grant or choose a different file by recency.
 @@ -569,5 +575,5 @@
