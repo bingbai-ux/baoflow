@@ -2,6 +2,8 @@
 // actual Auth sessions and #9 records are used for both staff identities.
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import type { JobRequest } from '../../src/lib/contracts/work'
+import { readCampaignDisplay, readCampaignOutcome, type CampaignOutcomeSource } from '../../src/lib/growth/campaign-outcome'
 import type { CampaignRecords } from '../../src/lib/growth/campaign-records'
 import { createCaseOutcome,readCampaignPosting } from '../../src/lib/growth/case-outcome'
 import { databaseTime } from '../../src/lib/growth/clock'
@@ -12,7 +14,7 @@ import { createSalesPartner,type SalesPartnerSource } from '../../src/lib/growth
 import type { SalesQuota } from '../../src/lib/growth/sales-quota'
 import { dateInJapan } from '../../src/lib/leads/lead'
 import type { Ledger, Reconcile, Work } from '../../src/lib/operations/records'
-import { director } from './growth'
+import { director, reviewer } from './growth'
 import type { ExerciseDB } from './growth-archive'
 import { withCreativeDocuments } from './growth-partner-postgres'
 import { order100, sales } from './standard-cup'
@@ -22,9 +24,15 @@ type Execution=NonNullable<Awaited<ReturnType<CampaignRecords['media']>>>['execu
 type Draft=NonNullable<SalesQuota['expense']>&{amountJpy:number}
 type StaffDb=NonNullable<Awaited<ReturnType<Login>>>['db']
 type Issued=NonNullable<OutcomeRecords['issuedCosts']>
+type Viewer=Pick<CampaignOutcomeSource,'store'|'assets'> & {login:Login}
+type Crm=Pick<ExerciseDB,'query'>
 type Production={
   drafts:readonly [Draft,Draft];invalidated:AbortSignal
   issued?:(db:StaffDb,example:NonNullable<Awaited<ReturnType<Issued>>>)=>Issued
+  campaign(crm:Crm):{
+    approval:CampaignOutcomeSource['approval'];usage:NonNullable<CampaignRecords['drafts']>;job:JobRequest
+    owner:Viewer;independent:Viewer;director:Viewer
+  }
 }
 
 async function localDirector(db:ExerciseDB,manager:Login){
@@ -182,7 +190,7 @@ async function withRecordedWork(db:ExerciseDB,writer:Login,dealId:string,day:str
 
 export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Login,target:CrmTarget,
   prior:Execution,production:Production,
-  checkCampaign:(records:CampaignRecords,expectReads:(attempts:1|2)=>void)=>Promise<void>){
+  checkCampaign:(records:CampaignRecords,expectReads:(attempts:1|2)=>void,crm:Crm)=>Promise<void>){
   const {dealId,lead}=target
   const {actorId:ownerId}=sales,{actorId:directorId}=director
   assert.equal((await writer())?.actor,ownerId)
@@ -271,6 +279,21 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
     // No signature, partner claim, expense, work or permission is persisted.
     const {campaignId,revision,requestId,draftRevision,adoptedVersion,adoptedSeal,evidenceId,
       executedAt}=execution
+    // Only this session can see the agreement. #11 stays on the existing
+    // archive lease. All three consultations use the same media originals.
+    const crm:Crm={query:db.query.bind(db)}
+    const audience=(costRevision:number,reads:{media:number;links:number}):Pick<CampaignRecords,'media'|'attribution'>=>({
+      async media(actor,deal,id){
+        assert.deepEqual([actor,deal,id],[director,dealId,campaignId])
+        reads.media++
+        return {execution:structuredClone(execution),impressions:18,clicks:2,invalidated}
+      },
+      async attribution(actor,deal,id){
+        assert.deepEqual([actor,deal,id],[director,dealId,evidenceId])
+        reads.links++
+        return {execution:structuredClone(execution),target,visits:2,discussions:1,wonOn,ref,costRevision,invalidated}
+      },
+    })
     const conversion={directorId,ownerId,target,ref,media:{campaignId,revision,requestId,draftRevision,
       adoptedVersion,adoptedSeal,evidenceId,executedAt,observedAt,costRevision:1}}
     const receipt={signature:'verified' as const,conversion:structuredClone(conversion),invalidated,
@@ -337,7 +360,8 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
       const publisher=production.issued
       let published:Issued|undefined
       let bills=0,ledgers=0,issues=0,usage=0,publicationBills=0
-      const reader=connectOutcomeRecords({
+      const scope={ref,period,invoiceRevision,statementRevision:report.revision,companyId}
+      const accountingSource:OutcomeRecords={
         writer,ownerDb:partner.ownerDb,
         async history(actor,owner,key){
           assert.deepEqual([actor,owner,key],[director,sales,target])
@@ -352,13 +376,14 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
           return signed
         },
         async issuedCosts(actor,key){
-          assert.deepEqual([actor,key],[director,{ref,period,invoiceRevision,statementRevision:2,companyId}])
+          assert.deepEqual([actor,key],[director,scope])
           issues++
           if(publisher===undefined)return issue.signal.aborted?null:issued
           published??=publisher(await publicationClient(db,manager,dealId,()=>{publicationBills++}),issued)
           return published(actor,key)
         },
-      })
+      }
+      const reader=connectOutcomeRecords(accountingSource)
       const login=localStatement(db,manager,dealId,{executedAt,observedAt,matched(){bills++},
         work(ledger){verifyLedger(ledger);ledgers++}})
       const read=(identify:Login)=>readCampaignPosting(reader,identify,selection,async()=>{
@@ -380,49 +405,79 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
       assert.deepEqual(costs.model,{total:productionJpy,additional:productionJpy})
       assert.deepEqual(costs.media,{total:ad.jpy,additional:ad.jpy})
       // A web acquisition does not certify a zero referral fee.
-      const result=adviseGrowth(director,lead,sale,{directorId,agreementId,version:'2',basis:'SYNTH-CREATIVE',
-        paidMediaJpy:costs.media.additional,modelJpy:costs.model.additional,availableBudgetJpy:null,
-        proposedJpy:null,capacity:null,onTime:null,cashAvailable:null,comparison:null},posting.match(sale,expenses))
+      const conditions={directorId,agreementId,version:String(report.revision),basis:'SYNTH-CREATIVE',
+        paidMediaJpy:ad.jpy,modelJpy:productionJpy,availableBudgetJpy:null,
+        proposedJpy:null,capacity:null,onTime:null,cashAvailable:null,comparison:null}
+      const result=adviseGrowth(director,lead,sale,conditions,posting.match(sale,expenses))
       assert.deepEqual([result.grossProfitJpy,result.referralJpy,result.acquisitionJpy,result.contributionJpy,
         result.proposalJpy],[733,null,null,null,null])
       posting.confirm()
+      const access=production.campaign(crm)
+      const reads={media:0,links:0,drafts:0,measures:0}
+      const {costRevision}=signed.conversion.media
+      const records:CampaignOutcomeSource['records']={
+        ...audience(costRevision,reads),
+        async drafts(...args){
+          const prior=await access.usage(...args)
+          assert.ok(prior&&!prior.allocation)
+          assert.deepEqual(prior.entries.map(e=>e.expense),[revised,initial])
+          reads.drafts++
+          return {...prior,allocation:{execution,ref:signed.conversion.ref,costRevision}}
+        },
+        async expenses(actor,deal,id){
+          assert.deepEqual([actor,deal,id],[director,dealId,evidenceId])
+          return {execution,ref,invalidated:issue.signal,costs:{revision:()=>costRevision,read(){
+            reads.measures++
+            return {job:access.job,day:period.through,period:{executedAt,observedAt},
+              revision:costRevision,invalidated:issue.signal,facts:sale,conditions,expenses}
+          }}}
+        },
+      }
+      const hidden={state:'hold',observation:null,costs:null,
+        canPublish:false,canContact:false,canSpend:false,canOrder:false,canApprove:false}
+      async function consult({store,assets,login:identify}:Viewer,actorId:string){
+        assert.equal((await identify())?.actor,actorId)
+        const source={store,assets,approval:access.approval,scope,records,outcome:accountingSource}
+        assert.deepEqual(await readCampaignOutcome(dealId,source,identify),hidden)
+        assert.deepEqual(await readCampaignDisplay(dealId,source,identify),hidden)
+      }
+      await consult(access.owner,ownerId)
+      await consult(access.independent,reviewer.actorId)
+      assert.deepEqual(reads,{media:0,links:0,drafts:0,measures:0})
+      assert.deepEqual([bills,ledgers,issues,usage],[2,2,1,1])
+      // A manager reaches the complete posting and the two settled draft
+      // charges. No referral decision exists, so neither view can show net.
+      await consult({...access.director,login},directorId)
+      assert.deepEqual(reads,{media:2,links:2,drafts:2,measures:2})
+      assert.deepEqual([bills,ledgers,issues,usage],[6,6,3,1])
+      assert.equal(publicationBills,publisher===undefined?0:6)
       issue.abort()
       assert.throws(posting.confirm)
       await assert.rejects(read(login))
-      assert.deepEqual([bills,ledgers,issues,usage],[3,3,2,1])
+      assert.deepEqual([bills,ledgers,issues,usage],[7,7,4,1])
     })
     salesRead=false
-    await db.exec('rollback to savepoint sales_read; release savepoint sales_read')
 
-    // The private archive reader can now reopen the adopted edition. A
-    // proposed link to this sale must stop at the missing signature before
+    // A proposed link to this sale must stop at the missing signature before
     // consulting an amount, even with an exact order number and time window.
-    let media=0,links=0,charges=0
+    const reads={media:0,links:0}
+    let charges=0
     function expectReads(attempts:1|2){
       // Ordinary open, then the director's pre-withdrawal comparison.
       // Other roles and withdrawn access must stop before the media feed.
-      assert.deepEqual([media,links,charges,historyReads,statements,signatures,costReads,reviews,payments],
+      assert.deepEqual([reads.media,reads.links,charges,historyReads,statements,signatures,costReads,reviews,payments],
         [attempts,attempts,attempts,4,3+attempts,attempts,0,0,0])
     }
     await checkCampaign({
-      accounting,
-      async media(actor,deal,id){
-        assert.deepEqual([actor,deal,id],[director,dealId,campaignId])
-        media++
-        return {execution:structuredClone(execution),impressions:18,clicks:2,invalidated}
-      },
-      async attribution(actor,deal,id){
-        assert.deepEqual([actor,deal,id],[director,dealId,evidenceId])
-        links++
-        return {execution:structuredClone(execution),target,visits:2,discussions:1,wonOn,ref,costRevision:1,invalidated}
-      },
+      accounting,...audience(conversion.media.costRevision,reads),
       async expenses(actor,deal,id){
         assert.deepEqual([actor,deal,id],[director,dealId,evidenceId])
         charges++
         return {execution:structuredClone(execution),ref,invalidated,
           costs:{revision:()=>1,read(){costReads++;throw Error('未承認の費用')}}}
       },
-    },expectReads)
+    },expectReads,crm)
     expectReads(2)
+    await db.exec('rollback to savepoint sales_read; release savepoint sales_read')
   })
 }

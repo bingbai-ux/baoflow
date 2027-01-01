@@ -1061,7 +1061,7 @@ async function caseRecovery(left,right,writer,sample,signIn,signInReviewer){
   await admin.signOut()
 }
 
-async function caseWorkflow(left,right,crm,writer,sample,another,signIn,signInReviewer,signInDirector){
+async function caseWorkflow(openSession,left,right,crm,writer,sample,another,signIn,signInReviewer,signInDirector){
   const {workflowStore}=require('./fixtures/growth-workflow.ts')
   const {paperCup}=require('./fixtures/standard-cup.ts')
   const {createSalesRuntime}=require('../src/lib/growth/sales-runtime.ts')
@@ -1507,10 +1507,19 @@ async function caseWorkflow(left,right,crm,writer,sample,another,signIn,signInRe
     assert.deepEqual(await owner.lookup(dealId),admission)
     step='case / revised adoption, assigned order and unverified attribution in rollback-only fixture'
     const admin=await signInReviewer(),manager=await signInDirector()
+    // Keep the rollback-only agreement, work and manager's invoice reads
+    // on one backend. The private draft reader sees only committed jobs.
+    const documents=openSession()
     try{
-      revisedId=await returned.resume(proposed,fresh.identify,admin.identify,manager.identify)
+      const id=Number(await documents.sql(bootstrap))
+      const {rows}=await left.query('select pg_backend_pid() as id')
+      assert.ok(Number.isSafeInteger(id)&&id>0&&rows.length===1&&rows[0].id!==id)
+      await documents.sql(`set request.jwt.claim.sub='${sales.actorId}'`)
+      const docsDb=exerciseConnection(documents.sql)
+      revisedId=await returned.resume(proposed,fresh.identify,admin.identify,manager.identify,docsDb)
       assert.ok(revisedId&&revisedId!==creativeId)
     }finally{
+      await documents.close()
       await manager.signOut()
       await admin.signOut()
     }
@@ -1778,7 +1787,7 @@ async function crmWithdrawal(project,scenario='handoff',signIn=null,signInReview
     // Private archive writer only. auth.uid() remains the assigned sales owner.
     await first.sql('reset role')
     if(scenario==='workflow'){
-      await caseWorkflow(left,right,crm,writer,sample,another,signIn,signInReviewer,signInDirector)
+      await caseWorkflow(()=>session(project),left,right,crm,writer,sample,another,signIn,signInReviewer,signInDirector)
       return
     }
     step='CRM draft claim'

@@ -8,6 +8,7 @@ import { databaseTime } from '../../src/lib/growth/clock'
 import { createCaseCreativeHandoff } from '../../src/lib/growth/creative-handoff'
 import { createCreativeLibrary, type CreativeLibraryRecords } from '../../src/lib/growth/creative-library'
 import { connectCreativeService, type AssignedCreative } from '../../src/lib/growth/creative-owner'
+import { creativeTicket } from '../../src/lib/growth/creative-receipt'
 import { caseRecheck, createIssuedReviewSource } from '../../src/lib/growth/creative-recheck'
 import type { RecoveryRoster } from '../../src/lib/growth/creative-recovery'
 import { checkCreativeCommit, type CreativeSession } from '../../src/lib/growth/creative-transaction'
@@ -62,7 +63,8 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
   const task=new AbortController()
   let switched=false,loseLookup=false,loseFinish=false,discarded=0
   let transfer:AbortController|undefined
-  function connection(identify:Identify,expected:StaffScope,edition=initial,assets?:AssignedCreative['assets']){
+  function connection(identify:Identify,expected:StaffScope,edition=initial,assets?:AssignedCreative['assets'],
+    crm?:Pick<ExerciseDB,'query'>){
     const {assignment,event,writerLogin}=edition
     // These are synthetic source owners. Prove that the same transaction
     // passed through the existing providers, never that production holds locks.
@@ -99,6 +101,15 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
     const session:CreativeSession={
       async query<T>(sql:string,args?:unknown[]){
         assert.ok(!closed)
+        // Only the owner CRM read needs the uncommitted #9 agreement.
+        // The archive, assignment and job readers keep their original lease.
+        if(crm&&sql.includes('order_agreements')){
+          assert.ok(sql.includes('from sales_lead_queue q')&&sql.includes('left join order_agreements a'))
+          const {lead,requestId,evidenceVersion}=assignment.target
+          assert.deepEqual(args,[sales.actorId,'sales',requestId,dealId,lead.contactId,lead.leadId,
+            lead.clientId,lead.version,evidenceVersion])
+          return crm.query<T>(sql,args)
+        }
         const result=await db.query<T>(sql,args)
         if(sql.includes('bao_jobs.finish('))finished=true
         return result
@@ -229,7 +240,8 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
     // The caller completes the ordinary #9 follow-up, signs in again and
     // admits its own next sales request. Do not edit an old scope in place.
     return {requestId,async resume(next:DraftAssignment,operator:Identify,admin:Identify,manager:Identify,
-      exercise?:(id:string,desk:()=>ReturnType<typeof connectCreativeService>['desk'])=>Promise<'held'|'adopted'>){
+      docsDb:ExerciseDB,exercise?:(id:string,desk:()=>ReturnType<typeof connectCreativeService>['desk'])=>Promise<'held'|'adopted'>){
+      assert.ok(docsDb&&docsDb!==db)
       const current=await assignedCrmTarget(db,sales.actorId,dealId)
       assert.deepEqual(current,{...target,lead:{...lead,version:lead.version+1}})
       assert.notEqual(next.requestId,assignment.requestId)
@@ -545,30 +557,39 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       const production={drafts:[initialExpense,revisedExpense] as const,
         invalidated:AbortSignal.any([usageGrant.signal,endReview.signal,endUse.signal,registered.invalidated,
           photoDuty.invalidated,adPlacement.invalidated])}
-      await verifyAdoptedOutcome(db,operator,manager,current,proposal,production,async(candidate,expectReads)=>{
+      const placements=approval,readDrafts=records.drafts
+      assert.ok(placements&&readDrafts)
+      const campaign=(crm:Pick<ExerciseDB,'query'>)=>{
+        const subject=(login:Identify,user:StaffScope)=>({login,
+          store:connection(login,user,updated,undefined,crm).store,assets:createCreativeLibrary(inventory,login)})
+        return {approval:placements,usage:readDrafts,job:creativeTicket(updated.event,sales.actorId,campaignId),
+          owner:subject(operator,sales),independent:subject(admin,reviewer),director:subject(manager,director)}
+      }
+      await verifyAdoptedOutcome(docsDb,operator,manager,current,proposal,{...production,campaign},async(candidate,expectReads,crm)=>{
         usageGrant.abort()
         assert.equal((await checkedUsage()).state,'hold')
         const previous=records
         records=candidate
         try{
-          const unverified=await connection(manager,director,updated).desk.open(dealId)
+          const reopen=()=>connection(manager,director,updated,createCreativeLibrary(inventory,manager),crm).desk
+          const unverified=await reopen().open(dealId)
           assert.ok(unverified.state==='hold'&&!('observation' in unverified)&&!unverified.canSpend)
           await deniedReads()
-          assert.deepEqual(checks,{placement:2,use:2,grants:1,files:1})
+          assert.deepEqual(checks,{placement:4,use:4,grants:3,files:3})
           expectReads(1)
           // Active approval for the registered photo cannot replace the
           // absent signature, production allocation or accounting costs.
-          assert.deepEqual(await placementDesk(manager,director).reconcile(dealId),unconfirmedCosts)
-          assert.deepEqual(checks,{placement:3,use:3,grants:2,files:2})
+          assert.deepEqual(await reopen().reconcile(dealId),unconfirmedCosts)
+          assert.deepEqual(checks,{placement:5,use:5,grants:4,files:4})
           expectReads(2)
           endReview.abort()
           assert.deepEqual(await readPlacement(manager,director),held)
           endUse.abort()
           assert.deepEqual(await readPlacement(manager,director),held)
           await deniedReads()
-          assert.deepEqual(checks,{placement:5,use:5,grants:3,files:2})
-          assert.deepEqual(await placementDesk(manager,director).reconcile(dealId),unconfirmedCosts)
-          assert.deepEqual(checks,{placement:6,use:6,grants:3,files:2})
+          assert.deepEqual(checks,{placement:7,use:7,grants:5,files:4})
+          assert.deepEqual(await reopen().reconcile(dealId),unconfirmedCosts)
+          assert.deepEqual(checks,{placement:8,use:8,grants:5,files:4})
           expectReads(2)
         }finally{records=previous}
       })
