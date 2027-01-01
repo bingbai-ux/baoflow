@@ -35,6 +35,9 @@ ALTER TABLE bao_jobs.work ADD COLUMN creative_archive jsonb
   kind='draft' AND sales_archive IS NULL AND jsonb_typeof(creative_archive)='object'
   AND creative_archive @> jsonb_build_object('campaignId',source_id,'writerId',owner_id,
     'requestId',request_id,'revision',revision,'attempt',attempts)
+  AND (status<>'done' OR coalesce(result_id=request_id
+    AND jsonb_typeof(creative_archive->'copy')='object'
+    AND jsonb_typeof(creative_archive->'units')='number',false))
   AND ((attempts=0 AND status IN ('queued','review')) OR
        (attempts=1 AND status IN ('running','review','failed','done')))
  ));
@@ -156,6 +159,27 @@ END $$;
 CREATE TRIGGER draft_creative BEFORE INSERT OR UPDATE OF creative_archive,status,created_at
  ON bao_jobs.work FOR EACH ROW EXECUTE FUNCTION bao_jobs.guard_creative();
 REVOKE ALL ON FUNCTION bao_jobs.guard_creative() FROM PUBLIC;
+
+-- Production and finish use two statements on the same ticket. Check the
+-- final state before COMMIT so neither statement can survive on its own.
+-- Only a produced creative draft pays this check, never a normal claim.
+CREATE FUNCTION bao_jobs.require_creative_finish() RETURNS trigger
+LANGUAGE plpgsql SECURITY INVOKER SET search_path='' AS $$
+BEGIN
+ IF NOT EXISTS (SELECT FROM bao_jobs.work w WHERE w.id=NEW.id
+     AND w.owner_id=NEW.owner_id AND w.request_id=NEW.request_id
+     AND w.status='done' AND w.attempts=1 AND w.result_id=w.request_id
+     AND w.creative_archive IS NOT NULL) THEN
+   RAISE EXCEPTION 'creative finish required';
+ END IF;
+ RETURN NULL;
+END $$;
+REVOKE ALL ON FUNCTION bao_jobs.require_creative_finish() FROM PUBLIC;
+CREATE CONSTRAINT TRIGGER draft_creative_finish AFTER UPDATE ON bao_jobs.work
+ DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+ WHEN (OLD.status='running' AND NEW.status='running' AND
+       OLD.creative_archive IS DISTINCT FROM NEW.creative_archive)
+ EXECUTE FUNCTION bao_jobs.require_creative_finish();
 
 -- A private, invoker-only mutation for the existing #16 service. This is
 -- not a grant. The writer's DB session is not the reviewer login. #16 pins

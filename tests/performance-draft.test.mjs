@@ -293,6 +293,11 @@ test('集客は新しい本人受付に限定。旧取得停止の確認、専�
  await assert.rejects(write(db,id,envelope(first)),/creative_identity/)
  const production={units:1,copy:{draft:{writerId:writer,assignment:'marketing',requestId:first[1],revision:2},
    attempt:1,assessment:null,times:{recorded:null,read:1}}}
+ // The generic finisher cannot close an empty creative ticket. Nor may
+ // production survive a missing finish and leave a partial receipt.
+ await assert.rejects(finish(id,first),/creative_identity/)
+ await assert.rejects(command(db,id,'running',1,stamp,writer,'produce',production),/creative finish required/)
+ assert.deepEqual((await read(id)).doc,stamp)
  // Even a shape-compatible full document from the old private owner
  // cannot bypass the operator, action and original-state comparison.
  await assert.rejects(write(db,id,{...stamp,...production}),/creative_identity requires current command/)
