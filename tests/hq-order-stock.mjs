@@ -82,13 +82,20 @@ export async function verifyOrderStock({staff,client,foreign,orderId,company,dea
   held(await view(opened,client))
   held(await view(opened,staff,{...ref,seq:seq+1}))
   held(await view({...opened,quantity:41}))
-  const request=await read(client.rpc('phase1_request_shipment',{p_request_id:uuid(),p_input:{
-    client_id:company,destination_name:'合成店舗',items:[{item_id:item,quantity:4},{item_id:item,quantity:6}]}}),'request stock')
-  const header=await read(staff.from('shipment_requests').select('id,status,shipment_request_items(id,item_id,quantity)')
-    .eq('client_id',company).eq('request_no',request.requestNo).single(),'request header')
+  async function requestUnits(...quantities){
+    const items=quantities.map(quantity=>({item_id:item,quantity}))
+    const request=await read(client.rpc('phase1_request_shipment',{p_request_id:uuid(),p_input:{
+      client_id:company,destination_name:'合成店舗',items}}),'request stock')
+    return read(staff.from('shipment_requests').select('id,status,shipment_request_items(id,item_id,quantity)')
+      .eq('client_id',company).eq('request_no',request.requestNo).single(),'request header')
+  }
+  async function reserve(r){
+    const p_lines=r.shipment_request_items.map(l=>[l.id,l.item_id,l.quantity])
+    await read(staff.rpc('phase1_confirm_shipment',{p_id:r.id,p_lines}),'confirm shipment')
+  }
+  const header=await requestUnits(4,6)
   check(header.status==='requested' && same(await paired(),expected(0)),'request is not a hold')
-  const p_lines=header.shipment_request_items.map(l=>[l.id,l.item_id,l.quantity])
-  await read(staff.rpc('phase1_confirm_shipment',{p_id:header.id,p_lines}),'confirm shipment')
+  await reserve(header)
   check(same(opened,await snapshot()) && same(await paired(),expected(10)),'reserve exactly once')
   // Freeze this synthetic business day and observe the posted movements
   // at the next UTC cutoff. No real future inventory or consumption inferred.
@@ -100,6 +107,7 @@ export async function verifyOrderStock({staff,client,foreign,orderId,company,dea
     const stock=result.stock,review=stock?.dispatchReview,usage=review?.usage
     check(result.state==='read' && stock.reserved===reserved && stock.consumed===null && stock.counted===null &&
       review?.from===from && review.through===plus(asOf,-1) && review.outbound===count &&
+      same(review.pending,count===null?null:{asOf,requestCount:0,requested:0,bookShortfall:0}) &&
       usage.state==='unknown' && usage.source===null && usage.confidence==='unknown' && usage.action==='review' &&
       usage.stockoutOn===null && usage.reorderBy===null && usage.quantity===null && usage.reason,
       'dispatch is not usage or authority to reorder')
@@ -116,6 +124,30 @@ export async function verifyOrderStock({staff,client,foreign,orderId,company,dea
     // A stock snapshot after the requested cutoff cannot prove a prior zero.
     await dispatch(next,today,plus(today,-1),null,0)
   }
+  // Pending requests are not reservations. Check the effect of further
+  // requests and cancellation against the same selected purchase.
+  const posted=await snapshot()
+  const demand=async(reserved,requestCount,requested,bookShortfall)=>{
+    const {stock}=await paired(posted,cutoff,today)
+    const {dispatchReview:review,...balance}=stock
+    check(same(balance,expected(reserved,true).stock) && review?.outbound===10 &&
+      same(review.pending,{asOf:cutoff,requestCount,requested,bookShortfall}) &&
+      review.usage.state==='unknown' && review.usage.quantity===null && review.usage.action==='review',
+    'pending demand and recorded stock must remain distinct')
+  }
+  const first=await requestUnits(4)
+  await reserve(first)
+  const nextRequest=await requestUnits(5,10)
+  const lastRequest=await requestUnits(16)
+  await demand(4,2,31,5)
+  await reserve(nextRequest)
+  await demand(19,1,16,5)
+  const cancelled=await read(staff.from('shipment_requests').update({status:'cancelled'})
+    .eq('id',lastRequest.id).eq('status','requested').select('status').single(),'withdraw pending shipment')
+  check(cancelled.status==='cancelled','withdrawn before reservation')
+  await demand(19,0,0,0)
+  check(same(posted,await snapshot()),'requests alone do not move inventory')
+  console.log('PASS HQ demand / 30 on hand, 4 held, 31 requested, gap 5. Reserving 15 keeps gap 5. Withdrawing 16 clears gap. Reorder and consumption unknown.')
   held(await view())
   console.log('PASS HQ two receipts / pending and partial held, twice 20 posted once each to the same item')
   console.log('PASS HQ stock by purchase / assigned deal and PO matched versioned stock; wrong PO, foreign and customer held')

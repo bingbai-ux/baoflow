@@ -28,16 +28,40 @@ function replaceOnce(anchor,next) {
 }
 const received="  await image('cup-received')"
 const packing=original?100:20
-replaceOnce(received,`${received}
+// Only the generated journey observes the actual transitions. The portal
+// comparison runs after receipt, when the intervening stages are gone.
+const upload="  expect(await nextFactory()).toBe('upload')"
+replaceOnce(upload,`${upload}
   const {isDeepStrictEqual}=await import('node:util')
-  const {readPackingCheck}=await import('../../src/lib/product/packing-check')
+  const {readPackingCheck,readProductionCheck}=await import('../../src/lib/product/packing-check')
+  const pageKey={id:dealId,order:orderId}
+  const packHold={state:'held',manufacture:false,purchase:false}
+  const expectedPacking={...packHold,state:'${original?'mismatch':'match'}',unit:'個',requested:${packing},reply:20,ordered:20}
+  const checkProduction=async(step:string,proof:object,viewer:SupabaseClient=staff)=>{
+    const expected={packing:viewer===staff?expectedPacking:packHold,proof:{...proof,upload:false,manufacture:false,purchase:false}}
+    if(!isDeepStrictEqual(await readProductionCheck(viewer,pageKey),expected))
+      throw Error('Unexpected production comparison at '+step)
+  }
+  await checkProduction('initial',{state:'initial'})
+  await checkProduction('other company',{state:'held'},foreign)`)
+for(const [anchor,stage,proof] of [
+  ["const firstProof=await submitVersion('V1')",'V1',"{state:'review',waiting:['client','factory']}"],
+  ["expect(await nextFactory()).toBe('returned')",'V1 returned',"{state:'returned',returnedBy:'client',reasonAt:'入稿・校正'}"],
+  ["const finalProof=await submitVersion('V2')",'V2',"{state:'review',waiting:['client','factory']}"],
+  ["expect(await nextFactory()).toBe('client')",'factory approval',"{state:'review',waiting:['client']}"],
+  ["expect(await nextFactory()).toBe('release')",'both approvals',"{state:'approved'}"],
+  ["expect(await nextFactory()).toBe('submit')",'started',"{state:'started'}"],
+])replaceOnce('  '+anchor,`  ${anchor}
+  await checkProduction('${stage}',${proof})`)
+replaceOnce(received,`${received}
+  await checkProduction('after delivery',{state:'started'})
+  await checkProduction('unassigned sales',{state:'held'},colleague)
+  console.log('PASS HQ production / requested ${packing} vs 20. V1 return, V2, factory and both approvals, start. Other firm and unassigned sales held. No release.')
   const packRef={dealId,companyId:company,agreementId:contract.id,quoteId:quote.id,orderId,specRevision:restored.spec_revision}
   const staffCheck=await readPackingCheck(staff,packRef)
-  const pageKey={id:dealId,order:orderId}
   if(!isDeepStrictEqual(await readPackingCheck(staff,pageKey),staffCheck))
     throw Error('Production order and explicitly pinned carton disagree')
-  const packHold={state:'held',manufacture:false,purchase:false}
-  if(!isDeepStrictEqual(staffCheck,{...packHold,state:'${original?'mismatch':'match'}',unit:'個',requested:${packing},reply:20,ordered:20}))
+  if(!isDeepStrictEqual(staffCheck,expectedPacking))
     throw Error('Unexpected packing comparison')
   if(!isDeepStrictEqual(await readPackingCheck(foreign,packRef),packHold) ||
      !isDeepStrictEqual(await readPackingCheck(foreign,pageKey),packHold) ||
