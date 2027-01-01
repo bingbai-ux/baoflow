@@ -70,7 +70,8 @@ function checkExercise(group,images) {
 checkExercise('history',{order:[1280,900],expiry:[390,844],'portal-wide':[1280,900],
   'repeat-wide':[1280,900],'review-mobile':[390,924],'quote-mobile':[390,844]})
 checkExercise('sales',{'review-wide':[1280,900],'plan-mobile':[390,844],'lookup-mobile':[390,844]})
-checkExercise('creative',{'review-wide':[1280,900],'decision-mobile':[390,844],'breakdown-mobile':[390,1738]})
+checkExercise('creative',{'review-wide':[1280,900],'decision-mobile':[390,844],'breakdown-mobile':[390,1738],
+  'active-wide':[940,685],'active-mobile':[390,844],'active-breakdown':[390,844]})
 checkExercise('checkout',{'cart-mobile':[390,820],'confirm-mobile':[390,820],'receipt-wide':[1280,900]})
 // Check the actual review menu against the ledger, including the interactive-only study.
 const navigation=readFileSync('tests/previews/hq-navigation.tsx','utf8').split('const entries={')[1]?.split('} as const')[0]
