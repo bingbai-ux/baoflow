@@ -22,7 +22,7 @@ if(process.argv.length!==2 || process.env.BAO_TEST_STACK!=='isolated' ||
   [file,'.next','.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
   throw Error('Expected an isolated, unpatched review workspace')
 for(const path of ['src/lib/commerce/delivered-source.ts','src/lib/product/packing-check.ts',
-  'src/lib/product/customer-proof.ts','tests/hq-pair-agreement.mjs','tests/hq-pair-shipment.mjs']){
+  'src/lib/product/customer-proof.ts','src/lib/finance/customer-receipts.ts','tests/hq-pair-agreement.mjs','tests/hq-pair-shipment.mjs']){
   if(!existsSync(path)||realpathSync(path)!==join(root,path)||!git('ls-files','--',path))
     throw Error('Assemble the customer and production readers first')
 }
@@ -34,12 +34,13 @@ const source=readFileSync(base,'utf8').split('\n')
 const lines=(from,to=from)=>source.slice(from-1,to).join('\n')
 const original=lines(1,80).replace(/^test\('[^']+',async/m,"test('合成紙カップ2規格の個別校正と両便検収',async")
 const media=readFileSync(flow,'utf8').split('\n').slice(21,53).join('\n')
-const commands=[lines(455,456),lines(463,464),lines(466),lines(468,470),lines(473)].join('\n')
+const commands=[lines(455,456),lines(463,464),lines(466),lines(468,470)].join('\n')
 const factory=commands.split('\n').map(line=>'  '+line).join('\n')
 const example=media+'\n'+original+'\n'+`
   const {preparePair}=await import('../hq-pair-agreement.mjs')
   const {deliverPair}=await import('../hq-pair-shipment.mjs')
   const {readCustomerDocumentTotals,readDeliveredSource}=await import('../../src/lib/commerce/delivered-source')
+  const {readPurchaseReceipts}=await import('../../src/lib/finance/customer-receipts')
   const {readProductionCheck}=await import('../../src/lib/product/packing-check')
   const {openCustomerProofSelection}=await import('../../src/lib/product/customer-proof')
   const {orders,subtotalJpy,taxJpy,totalJpy}=await preparePair({staff,client,external,supplier,company,dealId,cup,issuer,date,uuid})
@@ -49,13 +50,32 @@ const example=media+'\n'+original+'\n'+`
   const totals=()=>readCustomerDocumentTotals(client,dealId)
   expect(await totals()).toEqual(held)
   const starts=[]
-  for(const {orderId} of orders){
+  const purchase=(db:SupabaseClient,order:string,today:string)=>readPurchaseReceipts(db,{id:dealId,order},today)
+  const verifyPurchase=async(index:number,today:string,received:boolean)=>{
+    const result=await purchase(staff,orders[index].orderId,today)
+    expect(result).toEqual({state:'read',canPay:false,bankDebitJpy:null,customer:null,peakAdvanceJpy:null,
+      supplier:{currency:'USD',orders:1,unreportedOrders:0,agreedUsd:'10.0000',reportedUsd:'10.0000',
+        unreportedUsd:'0.0000',receivedUsd:received?'10.0000':null,unconfirmedUsd:received?'0.0000':null,
+        unconfirmedReports:received?0:1}})
+  }
+  for(const [index,{orderId}] of orders.entries()){
     // The original fixture uses the same synthetic USD 10 terms for each
     // independent factory order. No real bank, recipient or transfer exists.
 ${factory}
+    if(index===1){
+      // The other order is already confirmed. Same factory and amount
+      // do not imply that this order's payment has been received too.
+      await verifyPurchase(0,days.start,true)
+      await verifyPurchase(1,days.start,false)
+      expect((await purchase(staff,orders[0].variantId,days.start)).state).toBe('held')
+      expect((await purchase(foreign,orderId,days.start)).state).toBe('held')
+    }
+  ${lines(473)}
+    if(index===1)await verifyPurchase(1,days.start,true)
     await blocked(start(),/校正/)
     starts.push(start)
   }
+  console.log('PASS HQ pair supplier / two equal USD 10 reports, one pending then confirmed. No customer split or bank proof.')
   const rights={upload:false,manufacture:false,rights:'unknown'}
   const restriction={manufacture:false,purchase:false}
   const packing={state:'match',unit:'個',requested:20,reply:20,ordered:20,...restriction}
@@ -88,6 +108,13 @@ ${factory}
     const current=index?secondOpening:first
     expect(await current.preflight(client,key(index),pick)).toEqual({state:'initial',...rights,printFit:'unknown',
       details:{kind:'imageHeader',format:'png',unit:'px',width:size,height:16}})
+    const lookedUp=[]
+    const reviewed=await current.preflightWithReview(client,key(index),pick,async selected=>{
+      lookedUp.push(selected)
+      return []
+    })
+    expect(lookedUp).toEqual([{dealId,orderId,variantId:orders[index].variantId}])
+    expect(reviewed).toEqual({...denied,rightsRecord:'held'})
     const separate=await openCustomerProofSelection(client,key(index))
     expect(await separate.preflight(client,key(1-index),pick)).toEqual(denied)
     const label=page.locator('a[href="/deals/'+dealId+'/production?order='+orderId+'"]')
