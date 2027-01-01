@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import test from 'node:test'
 import type { StaffScope } from '../src/lib/contracts/work'
 import type { CaseCreativeStore } from '../src/lib/growth/case-creative'
 import type { CreativeApprovalReader } from '../src/lib/growth/creative-approval'
+import type { CreativeAssetReader } from '../src/lib/growth/creative-assets'
+import { createCreativeLibrary } from '../src/lib/growth/creative-library'
 import { createCaseCreativeHandoff } from '../src/lib/growth/creative-handoff'
 import { creativeTicket } from '../src/lib/growth/creative-receipt'
 import { AgentExercise } from '../src/lib/growth/engine'
@@ -68,8 +71,8 @@ async function adoptedCase(){
   const login=async()=>({actor:actor.actorId,db:{from(){
     return {select(){return this},eq(){return this},async single(){return {data:{role:actor.role},error:null}}}
   }}})
-  const desk=(reader?:CreativeApprovalReader)=>createCaseCreativeHandoff(store,
-    login as unknown as Parameters<typeof createCaseCreativeHandoff>[1],undefined,undefined,reader)
+  const desk=(reader?:CreativeApprovalReader,assets?:CreativeAssetReader)=>createCaseCreativeHandoff(store,
+    login as unknown as Parameters<typeof createCaseCreativeHandoff>[1],undefined,assets,reader)
   async function save(user:StaffScope,command:Parameters<ReturnType<typeof desk>['save']>[2]){
     actor=user
     const current=await desk().open(dealId)
@@ -168,4 +171,96 @@ test('掲載照会の終了時に期限到達、担当交替、許可撤回、�
     return permission
   }}),hold)
   assert.deepEqual(await read({...reader,permission:async()=>{x.live.decision='stopped';return permission}}),hold)
+})
+
+test('担当照会で写真・動画・3Dの原本と広告許諾、掲載承認を照合。改版後の再承認と撤回を再読',async()=>{
+  const x=await adoptedCase(),before=x.snapshot()
+  const subject=structuredClone(x.approval.subject)
+  const body=(name:string)=>Buffer.from('synthetic-'+name)
+  const digest=(name:string)=>createHash('sha256').update(body(name)).digest('hex')
+  const files=(['photo','video','3d'] as const).map((kind,i)=>({
+    reference:id(931+i),kind,revision:i+1,permissionRevision:4,sha256:digest(kind),
+  }))
+  let approved=structuredClone(files),permitted=structuredClone(files).reverse()
+  let edition=1,readCount=0
+  const withdraw=new AbortController()
+  const source:CreativeApprovalReader={
+    async approval(){return {...x.approval,revision:edition,permissionRevision:edition,
+      materials:approved,invalidated:withdraw.signal}},
+    async permission(){return {...x.permission,revision:edition,materials:permitted}},
+  }
+  const validUntil=new Date(x.untilMs).toISOString()
+  const grants=()=>files.map(f=>({...f,approved:true,validUntil,use:'internal-review' as const}))
+  const right=new AbortController()
+  const index=new AbortController()
+  const name=(f:typeof files[number])=>f.kind==='video'&&f.revision>2?'corrected':f.kind
+  const path=(f:typeof files[number])=>x.dealId+'/work/'+f.reference
+  let corrupt=false,stopOnRead=false
+  // Synthetic staff registry and bytes only. The actual library reader
+  // verifies the generation at both ends of every authorised read.
+  const db={
+    from(table:string){
+      let key=''
+      return {select(){return this},eq(field:string,value:string){if(field==='id')key=value;return this},
+        async single(){
+          if(table==='profiles')return {data:{role:'admin'}}
+          assert.equal(table,'deal_design_files')
+          const f=files.find(i=>i.reference===key)!
+          return {data:{id:key,deal_id:x.dealId,storage_path:path(f),version_number:f.revision,
+            category:f.kind==='photo'?'photo':'other',file_size_bytes:body(name(f)).length}}
+        }}
+    },
+    async rpc(method:string,{p_id}:{p_id:string}){
+      assert.equal(method,'phase1_case_file')
+      const f=files.find(i=>i.reference===p_id)!
+      return {data:{valid:true,path:path(f),digest:f.sha256,bytes:body(name(f)).length}}
+    },
+    storage:{from(bucket:string){
+      assert.equal(bucket,'bao-work-files')
+      return {async download(location:string){
+        const f=files.find(i=>path(i)===location)!
+        const bytes=body(name(f))
+        if(corrupt)bytes[0]++
+        if(stopOnRead)withdraw.abort()
+        readCount++
+        return {data:new Blob([new Uint8Array(bytes)])}
+      }}
+    }},
+  }
+  const library=createCreativeLibrary({
+    async permissions(){return {subject,actorId:director.actorId,materials:grants(),invalidated:right.signal}},
+    async originals(){return {subject,materials:structuredClone(files),invalidated:index.signal}},
+  },(async()=>({actor:director.actorId,db})) as unknown as Parameters<typeof createCreativeLibrary>[1])
+  const desk=x.desk(source,library)
+  const read=()=>desk.publication(x.dealId)
+  const matched=()=>({...limits,state:'matched',adoptedRevision:2,medium:'web',purpose:'CREATE',
+    fromMs:x.at,untilMs:x.untilMs,materials:files.map(({kind,revision})=>({kind,revision}))})
+  assert.deepEqual(await x.desk(source).publication(x.dealId),missing)
+  assert.deepEqual(await x.desk(x.reader,library).publication(x.dealId),missing)
+  x.identify(reviewer)
+  assert.deepEqual(await read(),hold)
+  x.identify(director)
+  assert.equal(readCount,0)
+  assert.deepEqual(await read(),matched())
+  assert.equal(readCount,3)
+  files[1]={...files[1],revision:3,permissionRevision:5,sha256:digest('corrected')}
+  assert.deepEqual(await read(),hold)
+  permitted=structuredClone(files)
+  assert.deepEqual(await read(),hold)
+  approved=structuredClone(files)
+  approved[1].permissionRevision--
+  assert.deepEqual(await read(),hold)
+  assert.equal(readCount,3)
+  edition++
+  approved=structuredClone(files)
+  assert.deepEqual(await read(),matched())
+  corrupt=true
+  assert.deepEqual(await read(),hold)
+  corrupt=false
+  stopOnRead=true
+  const prior=readCount
+  assert.deepEqual(await read(),hold)
+  assert.deepEqual(await read(),hold)
+  assert.equal(readCount,prior+1)
+  assert.deepEqual(x.snapshot(),before)
 })

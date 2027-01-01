@@ -22,6 +22,10 @@ type Subject=Pick<CreativeChoice,'sku'|'specRevision'|'purpose'|'brandVersion'>&
 type Material=Pick<Reference,'reference'|'revision'>&Readonly<{
   kind:'photo'|'video'|'3d';sha256:string;permissionRevision:number
 }>
+type Placement=Readonly<{
+  approved:readonly Material[];permitted:readonly Material[]
+  verify(at:number):void
+}>
 type Grant=Material & Pick<Reference,'validUntil'|'approved'>&Readonly<{use:'internal-review'}>
 type RecordSet<T>=Readonly<{subject:Subject;materials:readonly T[];invalidated:AbortSignal}>
 type VerifyRead=()=>Promise<void>
@@ -64,7 +68,7 @@ function pin(row:RecordSet<Material>,expected:Subject){
 // The enclosing case read verifies the recorded adoption, live permissions,
 // independent reviewer and owner login again before calling the final check.
 export async function checkCreativeAssets(reader:CreativeAssetReader,actor:StaffScope,scope:Scope,
-  assigned:Assignment,binding:string,media:{medium:string;validUntil:string}){
+  assigned:Assignment,binding:string,media:{medium:string;validUntil:string},placement?:Placement){
   const {link,version:adoptedVersion,writerId,reviewerId,campaign}=assigned
   check(typeof window==='undefined'&&link?.stage==='adopted')
   const {choice,id:campaignId,directorId,revision}=campaign
@@ -85,6 +89,7 @@ export async function checkCreativeAssets(reader:CreativeAssetReader,actor:Staff
   check(rights&&rights.actorId===actor.actorId)
   const currentRights=pin(rights,subject)
   const at=await databaseTime(ownerDb)
+  placement?.verify(at)
   const permitted=new Map<string,Grant>()
   let validUntil=choice.validUntil
   function expires(limit:string){
@@ -105,6 +110,16 @@ export async function checkCreativeAssets(reader:CreativeAssetReader,actor:Staff
   const files=await reader.originals(actor,dealId,campaignId)
   check(files)
   const currentFiles=pin(files,subject)
+  // Ordering in the library is unrelated to placement. Match the entire
+  // set, including each file's bytes and licence edition, before opening it.
+  if(placement){
+    const editions=(items:readonly Material[])=>{
+      check(Array.isArray(items)&&items.length===files.materials.length)
+      return stableRecord(items.map(item=>stableRecord(item)).sort())
+    }
+    const current=editions(files.materials)
+    check(editions(placement.approved)===current&&editions(placement.permitted)===current)
+  }
   const materials=Array.from(files.materials,item=>{
     const grant=permitted.get(item.reference)
     check(grant&&grant.kind===item.kind&&grant.sha256===item.sha256&&grant.revision===item.revision&&
@@ -119,6 +134,7 @@ export async function checkCreativeAssets(reader:CreativeAssetReader,actor:Staff
   for(const item of files.materials){
     const verify=async()=>{
       const now=await databaseTime(ownerDb)
+      placement?.verify(now)
       currentRights()
       currentFiles()
       check(now>=at&&withinRights(validUntil,now)&&reader.content===read)
@@ -133,6 +149,7 @@ export async function checkCreativeAssets(reader:CreativeAssetReader,actor:Staff
     let nonempty=false
     for await(const chunk of chunks){
       requireActive(files.invalidated,rights.invalidated)
+      placement?.verify(at)
       check(chunk instanceof Uint8Array)
       if(chunk.byteLength)nonempty=true
       digest.update(chunk)
@@ -143,6 +160,7 @@ export async function checkCreativeAssets(reader:CreativeAssetReader,actor:Staff
   }
   await confirmBrand()
   return (now:number)=>{
+    placement?.verify(now)
     currentRights()
     currentFiles()
     check(now>=at&&withinRights(validUntil,now))

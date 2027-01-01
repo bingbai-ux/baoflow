@@ -3,6 +3,7 @@ import test from 'node:test'
 import { createClient } from '@supabase/supabase-js'
 import type { Transaction } from '../src/lib/growth/crm-save'
 import { connectAssignedSales } from '../src/lib/growth/sales-owner'
+import { createPartnerDesk } from '../src/lib/growth/partner'
 import { createOperationsInbox } from '../src/lib/growth/operations-inbox'
 import { bindSalesOperation, createCaseNext, type SalesOperationSource } from '../src/lib/growth/operations-sales'
 import { id, mockPlanner, pilot, reviewer } from './fixtures/growth'
@@ -14,10 +15,15 @@ const assignment={ownerId:owner,target,requestId:id(322),reviewerId:reviewer.act
 const version=4
 const assigned={...assignment,requestId:id(323),target:{...target,lead:{...lead,version}}}
 
+const candidate={request_id:id(340),lead_id:lead.leadId,deal_id:dealId,owner_id:owner as string,
+  action:'candidate',version:5,term_revision:1}
+const cancel={...candidate,request_id:id(341),action:'cancel_candidate',version:6}
+
 // Synthetic projections only. No actual account, writer or queue.
 function example(){
   const live=new AbortController()
-  const state={owner:owner as string,actor:owner as string,unresolved:false,stop:false,history:true,
+  const state={role:'sales',terms:null as number|null,selected:null as number|null,events:[] as (typeof candidate)[],
+    eventReads:0,observe:()=>{},owner:owner as string,actor:owner as string,unresolved:false,stop:false,history:true,
     dealId,current:false,receipt:true,jobId:'41',opening:target.requestId,revision:version,cases:1,available:true,
     reads:0,snapshots:0,origins:0,channel:'assisted',source:'web',linked:lead.leadId as string,changed:()=>{},unexpected:[] as string[]}
   const client=createClient('https://operations.invalid','synthetic',{
@@ -46,9 +52,19 @@ function example(){
           action:'open',created_at:exerciseNow,deal_id:null},{action:'start',version:2,created_at:exerciseNow,deal_id:null}],
           {headers:{'Content-Range':'0-1/2'}}):Response.json([{owner_id:owner,version:state.revision}],{headers:{'Content-Range':'0-0/'+state.revision}})
       }
-      if(table==='sales_lead_deals'&&params.get('select')==='lead_id,channel')state.origins++
+      if(table==='sales_lead_events'&&params.get('action')==='in.(candidate,cancel_candidate)'){
+        assert.equal(params.get('lead_id'),'eq.'+lead.leadId)
+        assert.equal(params.get('deal_id'),'eq.'+dealId)
+        assert.equal(params.get('order'),'version.desc')
+        assert.equal(params.get('limit'),'2')
+        assert.doesNotMatch(params.get('select')!,/note|next_action|rate|cost|contact|payment/)
+        state.eventReads++
+        state.observe()
+        return Response.json(state.events)
+      }
+      if(table==='sales_lead_deals'&&params.get('select')==='lead_id,channel,term_revision')state.origins++
       const rows:Record<string,unknown>={
-        profiles:{role:'sales'},sales_lead_deals:{lead_id:state.linked,channel:state.channel,linked_by:owner,linked_at:exerciseNow},
+        profiles:{role:state.role},sales_lead_deals:{term_revision:state.terms,lead_id:state.linked,channel:state.channel,linked_by:owner,linked_at:exerciseNow},
         sales_leads:{version:state.revision,created_by:owner,created_at:exerciseNow,qualified_at:exerciseNow},
         sales_lead_events:{version:3,actor_id:owner,action:'project',created_at:exerciseNow},
         sales_lead_queue:{owner_id:state.owner,source:state.source,client_id:lead.clientId,version:state.revision,phase:'deal',
@@ -56,7 +72,7 @@ function example(){
         deals:{id:dealId,brand_id:null,client_id:lead.clientId,contact_id:lead.contactId,sales_user_id:owner,
           updated_at:exerciseNow,archived_at:null},
         sales_lead_cases:{archived:false,mismatched:false,missing_evidence:false,quoted:false,agreed:false,
-          linked_at:exerciseNow,term_revision:null,referral_check:null},
+          linked_at:exerciseNow,term_revision:state.selected,referral_check:state.selected?'waiting':null},
       }
       if(!rows[table])state.unexpected.push(table)
       return Response.json([rows[table]])
@@ -102,7 +118,7 @@ function example(){
     return source
   }
   const login=async()=>({actor:state.actor,db:client})
-  return {state,live,read:()=>createOperationsInbox({sales:bindSalesOperation(resolve)},login).next(dealId),
+  return {state,live,registration:()=>createPartnerDesk(null,login)(dealId),read:()=>createOperationsInbox({sales:bindSalesOperation(resolve)},login).next(dealId),
     ordinary:()=>createOperationsInbox({},login).next(dealId),
     page:(route:'assigned'|'ordinary'|'bound')=>createCaseNext(
       route==='ordinary'?null:route==='assigned'?resolve:
@@ -227,4 +243,64 @@ test('案件詳細 | 本人・相談・版・経路の交替と停止後は旧�
       assert.deepEqual(f.state.unexpected,[])
     }
   }
+})
+
+test('紹介・営業代行 | 選択した案件だけの条件版を登録から取消まで確認し、相談のリンクと操作を一つに保つ',async()=>{
+  const f=example(),s=f.state
+  s.source='agency'
+  assert.equal((await f.page('ordinary')).next?.reason,'相談記録')
+  // The directory cannot select a single reminder across siblings. This
+  // case's own explicit referral marker remains identifiable.
+  Object.assign(s,{revision:5,terms:1,selected:1,events:[candidate],cases:2})
+  const section={kind:'sales',source:'agency',channel:'assisted'}
+  const before=await f.registration()
+  assert.equal(before.status,'registered')
+  assert.deepEqual(before.referral,{revision:1,check:'waiting'})
+  assert.equal(before.cancelledRevision,null)
+  assert.deepEqual(await f.page('ordinary'),{...guidance,section,next:{...link,
+    reason:'紹介条件 第1版の候補を登録済み',action:'相談記録の「紹介・営業代行」で条件を確認'}})
+  Object.assign(s,{revision:6,terms:null,selected:null,events:[cancel,candidate]})
+  const after=await f.registration()
+  assert.equal(after.status,'registered')
+  assert.equal(after.referral,null)
+  assert.equal(after.cancelledRevision,1)
+  assert.deepEqual(await f.page('ordinary'),{...guidance,section,next:{...link,
+    reason:'紹介条件 第1版の候補を取消済み',action:'相談記録の「商談の履歴」で取消内容を確認'}})
+  assert.deepEqual(s.unexpected,[])
+})
+
+test('紹介候補 | 役割・担当・許諾、相談版、案件や取消元の不一致で旧案内を保留',async()=>{
+  type State=ReturnType<typeof example>['state']
+  const changes:((s:State)=>void)[]=[
+    s=>s.role='admin',s=>s.owner=id(343),s=>s.stop=true,s=>s.selected=2,
+    s=>s.events=[{...candidate,deal_id:id(345)}],s=>s.events=[{...candidate,term_revision:2}],
+    s=>Object.assign(s,{terms:null,selected:null,events:[cancel]}),
+    s=>{s.observe=()=>s.stop=true},s=>{s.changed=()=>s.owner=id(346)},
+    s=>{s.changed=()=>s.events=[{...candidate,request_id:id(347)}]},
+    s=>{s.changed=()=>Object.assign(s,{revision:7,terms:null,selected:null,events:[cancel,candidate]})},
+  ]
+  for(const change of changes){
+    const f=example(),s=f.state
+    Object.assign(s,{source:'referral',terms:1,selected:1,revision:6,events:[candidate]})
+    change(s)
+    const page=await f.page('ordinary')
+    assert.equal(page.status,'hold')
+    assert.equal(page.next,null)
+    assert.notEqual(page.section?.kind,'sales')
+    if(s.role!=='sales'||s.owner!==owner&&s.snapshots<2)assert.equal(s.eventReads,0)
+    assert.deepEqual(s.unexpected,[])
+  }
+})
+
+test('紹介候補 | 運営の送信結果不明・専用の営業受付と未確認結果を優先。紹介履歴を取得しない',async()=>{
+  const f=example(),s=f.state
+  Object.assign(s,{source:'referral',terms:1,selected:1,events:[candidate],unresolved:true})
+  assert.equal((await f.page('ordinary')).next?.reason,'送信結果不明')
+  s.unresolved=false
+  s.current=true
+  assert.equal((await f.page('assigned')).next?.reason,'原稿の準備中')
+  s.receipt=false
+  assert.equal((await f.page('assigned')).next,null)
+  assert.equal(s.eventReads,0)
+  assert.deepEqual(s.unexpected,[])
 })

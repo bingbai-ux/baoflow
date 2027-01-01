@@ -4,6 +4,7 @@ import type { StaffScope } from '../contracts/work'
 import { stableRecord, validTime } from './archive'
 import { checkAssignedBrand } from './brand-library'
 import type { CaseCreativeStore } from './case-creative'
+import { checkCreativeAssets, type CreativeAssetReader } from './creative-assets'
 import { requireActive } from './job-store'
 import type { CreativeChoice } from './marketing'
 
@@ -17,6 +18,9 @@ type Subject=Pick<CreativeChoice,'sku'|'specRevision'|'purpose'|'brandVersion'>&
 type Evidence=Readonly<{
   subject:Subject;id:string;revision:number;use:'advertising'
   fromMs:number;untilMs:number;revoked:boolean|null;invalidated:AbortSignal
+  // Independent of the internal review grant. Each advertising source
+  // names the exact editions it covers. Older text records name no files.
+  materials?:NonNullable<Awaited<ReturnType<CreativeAssetReader['originals']>>>['materials']
 }>
 
 // Resolve the unique current record independently at each source, including
@@ -39,7 +43,8 @@ const reference=(id:string)=>typeof id==='string'&&id.length>0&&id.trim()===id
 const revision=(n:number)=>Number.isSafeInteger(n)&&n>0
 
 export async function checkCreativeApproval(reader:CreativeApprovalReader,actor:StaffScope,scope:Scope,
-  assigned:Assignment,binding:string,medium:string,start:number){
+  assigned:Assignment,binding:string,medium:string,start:number,
+  assets?:{reader:CreativeAssetReader;validUntil:string}){
   const {link,campaign,version:adoptedVersion,writerId,reviewerId}=assigned
   const {choice,directorId,id:campaignId,revision:campaignRevision}=campaign
   const adoption=link?.history?.at(-1)
@@ -90,9 +95,18 @@ export async function checkCreativeApproval(reader:CreativeApprovalReader,actor:
   if(permit.decision==='unknown')return missing
   check(permit.decision==='allowed')
   if(permit.revoked===null||approvalRow.revoked===null)return missing
+  let originals:Awaited<ReturnType<typeof checkCreativeAssets>>|undefined
+  if(assets||approvalRow.materials!==undefined||permit.materials!==undefined){
+    if(!assets||!approvalRow.materials||!permit.materials)return missing
+    verify(start)
+    originals=await checkCreativeAssets(assets.reader,actor,scope,assigned,binding,
+      {medium,validUntil:assets.validUntil},{approved:approvalRow.materials,permitted:permit.materials,verify})
+  }
   await brand()
   return (at:number)=>{
     verify(at)
-    return {state:'matched',adoptedRevision:draftRevision,medium,purpose,fromMs,untilMs} as const
+    const files=originals?.(at)
+    return {state:'matched',adoptedRevision:draftRevision,medium,purpose,fromMs,untilMs,
+      ...(files?{materials:files.materials}:{})} as const
   }
 }

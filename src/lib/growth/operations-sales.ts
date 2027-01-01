@@ -1,4 +1,4 @@
-import { channels, sources, type Channel, type Source } from '../leads/lead'
+import { isPartner, type Channel, type Source } from '../leads/lead'
 import { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
 import type { CommunicationGuard } from './communication'
@@ -6,7 +6,7 @@ import { readCrmFields } from './crm'
 import type { Transaction } from './crm-save'
 import { readAccountOperation } from './intake'
 import { draftReceipt, requireActive } from './job-store'
-import { canonicalId } from './lead'
+import { registeredOrigin, registeredPartner } from './partner'
 import { operationsHold, type operationsNext } from './operations'
 import { createOperationsInbox } from './operations-inbox'
 import { connectAssignedSales, type createAssignedSalesCase } from './sales-owner'
@@ -29,23 +29,6 @@ export function bindSalesOperation(resolve:SalesOperationSource){
   return (session:Session,deal:Deal,identify:typeof staffForLeads)=>salesTask(resolve,session,deal,identify,false)
 }
 
-// These are registered routes only. No acquisition, contract or fee is
-// inferred. The owner and permission check still belongs to salesTask.
-async function origin({db,actor}:Session,dealId:string){
-  const link=await db.from('sales_lead_deals').select('lead_id,channel').eq('deal_id',dealId).maybeSingle()
-  if(link.error)throw Error('案件と相談を照合できません')
-  if(!link.data)return null
-  const {lead_id:leadId,channel}=link.data
-  if(!canonicalId(leadId)||!Object.hasOwn(channels,channel))throw Error('受注経路を確認してください')
-  const row=await db.from('sales_lead_queue').select('owner_id,version,source')
-    .eq('id',leadId).eq('owner_id',actor).maybeSingle()
-  if(row.error)throw Error('相談を照合できません')
-  if(row.data?.owner_id!==actor)return null
-  const {version,source}=row.data
-  if(!Number.isSafeInteger(version)||version<1||!Object.hasOwn(sources,source))throw Error('相談経路を確認してください')
-  return {leadId,version,source:source as Source,channel:channel as Channel}
-}
-
 type Section={kind:'missing'|'check'}|{kind:'sales';source:Source;channel:Channel}
 // A case page asks for the existing route labels only when operations has
 // no higher priority work. Keep the route check inside the two reads so a
@@ -57,14 +40,27 @@ export function createCaseNext(resolve:CaseSource,identify:typeof staffForLeads=
     const sales:ReturnType<typeof bindSalesOperation>=async(session,deal,login)=>{
       if(!options?.includeOrigin)return salesTask(resolve,session,deal,login,true)
       section={kind:'check'}
-      const first=await origin(session,dealId)
+      const origin=async(staff:Session)=>{
+        const route=await registeredOrigin(staff,dealId)
+        if(!route||route.clientId!==deal.client_id)return null
+        // A dedicated sales assignment (including an unknown outcome)
+        // always wins. Never substitute this route after a failed lookup.
+        const registration=resolve===null&&isPartner(route.source)
+          ?await registeredPartner(dealId,staff,login,route):null
+        return {...route,registration}
+      }
+      const first=await origin(session)
       if(!first){section={kind:'missing'};return null}
-      const follow=await salesTask(resolve,session,deal,login,true,first)
+      const mark=first.registration?.mark
+      const follow=mark?async()=>review(first.leadId,
+        mark.cancelled?'相談記録の「商談の履歴」で取消内容を確認':'相談記録の「紹介・営業代行」で条件を確認',
+        '紹介条件 第'+mark.revision+'版の候補を'+(mark.cancelled?'取消済み':'登録済み'),null)
+        :await salesTask(resolve,session,deal,login,true,first)
       if(!follow)return null
       return async()=>{
         const latest=await login()
         if(latest?.actor!==session.actor)return operationsHold('access')
-        if(stableRecord(await origin(latest,dealId))!==stableRecord(first))return operationsHold('changed')
+        if(stableRecord(await origin(latest))!==stableRecord(first))return operationsHold('changed')
         const result=await follow()
         if(!result.next)return result
         if(result.next.path!=='/leads/'+first.leadId)return operationsHold('changed')

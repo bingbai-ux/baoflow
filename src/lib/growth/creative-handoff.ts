@@ -387,7 +387,8 @@ function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:C
         const {director,stage,project,copy}=inspected
         check(director&&scope&&stage==='adopted'&&project?.media&&copy)
         const verify=approval&&await checkCreativeApproval(approval,actor,scope,assigned,
-          copy.binding.stamp,project.media.medium,await databaseTime(scope.ownerDb))
+          copy.binding.stamp,project.media.medium,await databaseTime(scope.ownerDb),
+          assets&&{reader:assets,validUntil:project.media.validUntil})
         const {validate}=await confirm()
         const at=await databaseTime(scope.ownerDb)
         validate(at)

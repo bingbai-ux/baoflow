@@ -1533,6 +1533,27 @@ async function crmWithdrawal(project,scenario='handoff',signIn=null,signInReview
         cancelledRevision:p.cancelledRevision,next:p.reason,canContact:false,canOrder:false,canPay:false})
       assert.deepEqual(await inbox.referralTask(c.dealId),snapshot(selected))
       assert.deepEqual(await inbox.referralTask(sibling),snapshot(next))
+      const {createPartnerDesk}=require('../src/lib/growth/partner.ts')
+      const {createCaseNext}=require('../src/lib/growth/operations-sales.ts')
+      const {createOperationsInbox}=require('../src/lib/growth/operations-inbox.ts')
+      const ordinary=createCaseNext(null,actor.identify,{includeOrigin:true})
+      const registered=createPartnerDesk(null,actor.identify)
+      async function selectedCase(id,revision,cancelled=false){
+        const origin=await registered(id)
+        assert.equal(origin.status,'registered')
+        assert.equal(origin.referral?.revision??null,cancelled?null:revision)
+        assert.equal(origin.cancelledRevision,cancelled?revision:null)
+        const operations=await createOperationsInbox({},actor.identify).next(id)
+        const page=await ordinary(id)
+        if(operations.status!=='clear')return assert.deepEqual(page,operations)
+        assert.deepEqual(page.next,{party:'us',path:'/leads/'+c.currentLead().leadId,
+          reason:'紹介条件 第'+revision+'版の候補を'+(cancelled?'取消済み':'登録済み'),
+          action:cancelled?'相談記録の「商談の履歴」で取消内容を確認':'相談記録の「紹介・営業代行」で条件を確認'})
+        assert.equal(page.section?.source,'agency')
+      }
+      step='ordinary owner intake / each case retains its own selected version after retirement'
+      await selectedCase(c.dealId,1)
+      await selectedCase(sibling,2)
       step='agency candidate alone has no sale or payment proof'
       let missingReads=0
       const missing=createSalesPartner({ownerDb:async id=>id===sales.actorId?right:null,
@@ -1567,7 +1588,12 @@ async function crmWithdrawal(project,scenario='handoff',signIn=null,signInReview
       assert.equal((await readCrmReferral(right,sales,sibling)).selectedRevision,2)
       assert.deepEqual(await inbox.referralTask(c.dealId),{...snapshot(cancelled),reason:'cancelled',next:null})
       assert.deepEqual(await inbox.referralTask(sibling),snapshot(next))
+      step='ordinary owner intake / only the cancelled candidate changes, then consent stops'
+      await selectedCase(c.dealId,1,true)
+      await selectedCase(sibling,2)
       await c.stop()
+      assert.equal((await registered(c.dealId)).status,'hold')
+      assert.notEqual((await ordinary(c.dealId)).section?.kind,'sales')
       for(const id of [sibling,c.dealId]){
         assert.deepEqual(await inbox.referralTask(id),{status:'hold',reason:'permission',next:null,
           canContact:false,canOrder:false,canPay:false})

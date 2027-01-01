@@ -1,6 +1,6 @@
 import type { ApprovedOrder, OrderRef } from '../contracts/operations'
 import type { OperationsPort, StaffScope } from '../contracts/work'
-import { channels, dateInJapan, sources, type Channel, type Source } from '../leads/lead'
+import { channels, dateInJapan, isPartner, sources, type Channel, type Source } from '../leads/lead'
 import { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
 import { readChannelSeries, type ChannelCase } from './channel'
@@ -144,25 +144,68 @@ async function salesProfile(staff:NonNullable<Awaited<ReturnType<typeof staffFor
   return !role.error&&role.data?.role==='sales'
 }
 
-// Even without an order/contract reader the authenticated user can check
-// the selected project's recorded route. It does not establish acquisition,
-// self-service, a sale or a contract.
-async function registered(dealId:string,staff:NonNullable<Awaited<ReturnType<typeof staffForLeads>>>,
-  identify:typeof staffForLeads){
-  const actorId=staff.actor
-  const row=await staff.db.from('sales_lead_deals').select('lead_id,channel').eq('deal_id',dealId).maybeSingle()
-  if(row.error||!row.data||!Object.hasOwn(channels,row.data.channel))return hold
-  const lead=await staff.db.from('sales_lead_queue').select('version,source')
-    .eq('id',row.data.lead_id).eq('owner_id',actorId).maybeSingle()
-  if(lead.error||!lead.data||!Object.hasOwn(sources,lead.data.source))return hold
-  const brief=await readSalesBrief(dealId,async()=>{
+type Session=NonNullable<Awaited<ReturnType<typeof staffForLeads>>>
+// Server-only metadata. An owner and permission check must still succeed
+// before displaying a route or looking up a case's registration history.
+export async function registeredOrigin({db,actor}:Session,dealId:string){
+  const link=await db.from('sales_lead_deals').select('lead_id,channel,term_revision').eq('deal_id',dealId).maybeSingle()
+  if(link.error)throw Error('案件と相談を照合できません')
+  if(!link.data)return null
+  const {lead_id:leadId,channel,term_revision:term}=link.data
+  if(!canonicalId(leadId)||!Object.hasOwn(channels,channel))throw Error('受注経路を確認してください')
+  const row=await db.from('sales_lead_queue').select('owner_id,client_id,version,source')
+    .eq('id',leadId).eq('owner_id',actor).maybeSingle()
+  if(row.error)throw Error('相談を照合できません')
+  if(row.data?.owner_id!==actor)return null
+  const {version,source,client_id:clientId}=row.data
+  if(!canonicalId(clientId)||!Number.isSafeInteger(version)||version<1||!Object.hasOwn(sources,source)||
+    term!==null&&(!isPartner(source)||!Number.isSafeInteger(term)||term<1))throw Error('相談経路を確認してください')
+  return {leadId,clientId,term,version,source:source as Source,channel:channel as Channel}
+}
+
+type Origin=NonNullable<Awaited<ReturnType<typeof registeredOrigin>>>
+type Mark=Readonly<{receipt:string;prior?:string;revision:number;cancelled:boolean}>
+export async function registeredPartner(dealId:string,staff:Session,identify:typeof staffForLeads,route:Origin){
+  const {leadId,clientId,version,source,term}=route
+  const login=async()=>{
     const current=await identify()
-    return current?.actor===actorId?current:null
-  })
+    return current?.actor===staff.actor?current:null
+  }
+  // #9 clears the selected revision on cancellation. The preceding event
+  // must name this case's candidate, not the lead's latest terms.
+  const entry:{mark:Mark|null}={mark:null}
+  const brief=await readSalesBrief(dealId,login,{leadId,clientId,version,async read(){
+    if(!isPartner(source))return
+    const current=await login()
+    if(!current)throw Error('担当を確認してください')
+    const {data,error}=await current.db.from('sales_lead_events')
+      .select('lead_id,deal_id,owner_id,version,action,term_revision,request_id')
+      .eq('lead_id',leadId).eq('deal_id',dealId).in('action',['candidate','cancel_candidate'])
+      .order('version',{ascending:false}).limit(2)
+    if(error||!data||data.length>2||data.some(e=>e.lead_id!==leadId||e.deal_id!==dealId||
+      e.owner_id!==staff.actor||!canonicalId(e.request_id)||!Number.isSafeInteger(e.version)||
+      e.version<1||e.version>version||!Number.isSafeInteger(e.term_revision)||e.term_revision<1))
+      throw Error('紹介候補の履歴を照合できません')
+    const [last,prior]=data
+    if(!last&&term===null)return
+    const cancelled=last?.action==='cancel_candidate'
+    if(!last||prior&&(prior.version>=last.version||prior.request_id===last.request_id)||
+      (cancelled?term!==null||prior?.action!=='candidate'||prior.term_revision!==last.term_revision:
+        last.action!=='candidate'||last.term_revision!==term||prior&&prior.action!=='cancel_candidate'))
+      throw Error('紹介条件の指定版を確認してください')
+    entry.mark={receipt:last.request_id,prior:prior?.request_id,revision:last.term_revision,cancelled}
+  }})
   if(brief.intake.status!=='checked'||brief.intake.permission!=='allowed'||
-    brief.intake.leadVersion!==lead.data.version)return hold
-  return {...restricted,status:'registered',source:lead.data.source as Source,
-    recordedChannel:row.data.channel as Channel,referral:brief.referral,
+    (brief.referral?.revision??null)!==term||!await login())throw Error('担当と相談の版を照合できません')
+  return {referral:brief.referral,evidenceVersion:brief.intake.evidenceVersion,mark:entry.mark}
+}
+
+async function registered(dealId:string,staff:Session,identify:typeof staffForLeads){
+  const route=await registeredOrigin(staff,dealId)
+  if(!route)return hold
+  const {referral,mark}=await registeredPartner(dealId,staff,identify,route)
+  return {...restricted,status:'registered',source:route.source,
+    recordedChannel:route.channel,referral,...(mark?{cancelledRevision:mark.cancelled?mark.revision:null}:{}),
     acquired:'unknown',bookedJpy:null,selfJpy:null,grossProfitJpy:null,additionalJpy:null,
     next:'初回の合意と今回の購入記録を照合'} as const
 }

@@ -99,9 +99,10 @@ function withheld(reason:Reason){
 // One staff view, one permission check. The case phase and any referral
 // marker belong to this deal, not to the entire enquiry. A marker is only
 // a pointer for review, never proof of a partner, a fee or an entitlement.
-export async function readSalesBrief(dealId:string,identify:typeof staffForLeads=staffForLeads){
+type CaseCheck=Pick<CrmTarget['lead'],'leadId'|'clientId'|'version'> & {read:()=>Promise<void>}
+export async function readSalesBrief(dealId:string,identify:typeof staffForLeads=staffForLeads,check?:CaseCheck){
   if(!canonicalId(dealId))return withheld('mismatch')
-  return inspect(dealId,identify)
+  return inspect(dealId,identify,false,check)
 }
 
 export async function readSalesTask(dealId:string,identify:typeof staffForLeads=staffForLeads):Promise<Task>{
@@ -161,7 +162,7 @@ function directory(first:EvidenceState,last:EvidenceState,contactId:string,proje
       site?'許諾に記録した拠点が今回の届け先か確認する':'法人番号を確認する'} as const
 }
 
-async function inspect(target:CrmTarget|string,identify:typeof staffForLeads,account=false){
+async function inspect(target:CrmTarget|string,identify:typeof staffForLeads,account=false,selected?:CaseCheck){
   try{
     requireTool('sales','read-lead')
     if(typeof window!=='undefined')throw new Hold('unassigned')
@@ -188,7 +189,8 @@ async function inspect(target:CrmTarget|string,identify:typeof staffForLeads,acc
     const contactId=pinned?pinned.lead.contactId:origin?.data?.contact_id
     if(!link.data||![leadId,clientId,contactId].every(canonicalId)||
       (pinned&&leadId!==pinned.lead.leadId))throw new Hold('mismatch')
-    const before=await assigned(staff,leadId,clientId,pinned?.lead.version,account)
+    if(selected&&(selected.leadId!==leadId||selected.clientId!==clientId))throw new Hold('mismatch')
+    const before=await assigned(staff,leadId,clientId,pinned?.lead.version??selected?.version,account)
     const {leadVersion:version}=before
     const {opened,linked,requestId}=await project(staff,leadId,dealId,version,link.data,pinned?.requestId)
     const current=account?staff:await identify()
@@ -251,7 +253,10 @@ async function inspect(target:CrmTarget|string,identify:typeof staffForLeads,acc
     const result=await current.db.rpc('phase1_lead_growth',{...scope,p_contact_id:contactId})
     if(result.error)throw new Hold('unavailable')
     const permission=decision(result.data)
-    const session=account?await identify():current
+    // Keep a selected case's provisional marker inside the ordinary
+    // owner, lead edition and contact permission checks on both sides.
+    if(selected&&first?.latest==='allowed'&&permission==='allowed'&&evidenceVersion>0)await selected.read()
+    const session=account||selected?await identify():current
     if(!session||session.actor!==actor)throw new Hold('unassigned')
     // Only an explicit, permitted account check needs #9's newest evidence
     // entry. Ordinary intake, brief and follow-up reads never request history.
