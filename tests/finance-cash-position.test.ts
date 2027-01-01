@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { SettlementCheck } from '../src/lib/finance/settlement-check'
-import type { CollectionOwners } from '../src/lib/finance/issued-collections'
+import { issuedCaseCollections, type CollectionOwners } from '../src/lib/finance/issued-collections'
 import type { ProviderCollectionReader } from '../src/lib/finance/provider-collections'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { readCaseFinance, readCaseFunding, readCaseReceipts, readCurrentCaseFinance,
@@ -867,6 +867,85 @@ function withSchedule(close:CashClose):CashClose{
       officeId,fundingId:identity.fundingId,from:'2027-01-01',through:'2027-01-10',closedThrough,
       indexDigest,postingDigest,until:'2027-01-15'}}}
 }
+
+test('O09/C05 | 同一請求の入金仕訳と残高のみ管理者照会に接続。別の売掛や訂正版で請求を上書きしない',async t=>{
+  const now=Date.parse('2027-01-10T03:00:00Z')
+  t.mock.timers.enable({apis:['Date'],now})
+  const data=await recordExample('USD'),{order,collections,asOf}=data
+  const key={clientId,dealId,agreementId,seq,actorId:officer.actorId,companyId,
+    invoiceId:'inv',approvalId:'approved',agreementRevision:'D1'}
+  const [advance,balance]=collections.requests
+  const fact=collections.sources.bank.match(advance)!.fact
+  const endpoint={companyId,connectionId:'checkout',approvalRevision:1,merchantId:'demo'}
+  const event={eventId:reported(fact).eventId,fact}
+  const issued={key,asOf,revision:1,invalidated:new AbortController().signal}
+  const observations=new CollectionObservations(order)
+  const credits=structuredClone(data.postings.slice(1))
+  const receipts:CollectionOwners={
+    provider:{
+      async payments(){return {...issued,requestIds:[advance.requestId,balance.requestId],observations,
+        history:[{revision:1,entries:[{request:advance,checkout:{...endpoint,providerId:fact.providerId,
+          latest:fact,events:[event]}},{request:balance,checkout:null}]}]}},
+      nowMs:()=>now,
+      approval:async()=>({invalidated:issued.invalidated,value:{...endpoint,approved:true,fromMs:Date.parse('2027-01-01'),
+        untilMs:Date.parse('2027-02-01')}}),
+      inbox:async()=>({invalidated:issued.invalidated,deliveries:[event.eventId]}),
+      verify:async()=>({...endpoint,...event,invoiceId:key.invoiceId}),
+    },
+    bank:{async statements(){return {...issued,account:{fundingId:identity.fundingId,officeId,credits},
+      history:[{revision:1,entries:collections.requests.map(r=>({requestId:r.requestId,match:collections.sources.bank.match(r)}))}]}}},
+  }
+  const base=await currentCase(null,3,[scheduled[1]])
+  const trial=withSchedule(base.close)
+  const full={...trial,totals:{...trial.totals,receivables:base.close.totals.receivables,
+    outlook:{...trial.totals.outlook!,count:1}}}
+  const stop=new AbortController()
+  let calls=0,closes=0
+  function resolve(fixture:typeof base,close:CashClose):CaseFundingResolver{
+    const reader=new CashPositionReader(identity,fixture.bank)
+    return async selection=>{
+      calls++
+      assert.deepEqual(selection,{...key,asOf})
+      return {key:{...key,asOf},reader,invalidated:stop.signal,freshness:{
+        closing:fixture.closing,nowMs:()=>now,current:async()=>{closes++;return close}}}
+    }
+  }
+  const owners={...receipts,funding:resolve(base,full)}
+  const rows=financeCase()
+  const render=async(source:CollectionOwners)=>renderToStaticMarkup(await SettlementCheck({
+    db:caseConnection(rows).db,dealId,owners:source}))
+  for(const role of ['sales','client']){
+    rows.profiles[0].role=role
+    assert.equal(await render(owners),'')
+  }
+  assert.equal(calls,0)
+  rows.profiles[0].role='admin'
+  const before=await render(receipts)
+  assert.equal(await render(owners),before)
+  assert.deepEqual([calls,closes],[1,2])
+  const read=(source=owners,hook?:Parameters<typeof caseConnection>[1])=>
+    readCaseCollections(caseConnection(rows,hook).db,dealId,asOf,issuedCaseCollections(source))
+  const joined=await read()
+  assert.ok('finance' in joined&&joined.finance)
+  assert.deepEqual([joined.invoice?.totalJpy,joined.invoice?.differenceJpy,joined.payment?.bank?.netJpy,
+    joined.finance.bank.creditedJpy,joined.finance.position.differenceJpy,joined.finance.statement.outlook?.differenceJpy],
+    [2787,0,2745,2745,795,-455])
+  assert.doesNotMatch(JSON.stringify(joined.finance),/statementId|requestId|fundingId|officeId|externalId|providerId/)
+  function separate(result:Awaited<ReturnType<typeof read>>){
+    assert.ok('finance' in result&&result.finance===null)
+    assert.deepEqual(result.invoice,joined.invoice)
+    assert.deepEqual(result.payment,joined.payment)
+  }
+  const other=await currentCase(null,4,scheduled)
+  separate(await read({...receipts,funding:resolve(other,withSchedule(other.close))}))
+  const old=credits[0].book.entries[0]
+  credits[0].book.entries[0]={...old,externalId:'other-credit'}
+  separate(await read())
+  credits[0].book.entries[0]=old
+  const prior=closes
+  separate(await read(owners,table=>{if(table==='summary'&&closes===prior+2)stop.abort()}))
+  assert.ok(stop.signal.aborted)
+})
 
 test('O09 | 担当管理者だけが訂正仕訳・試算表の残高と同じ原本で資金予定を確認する。実績、利益には加算しない',async()=>{
   const {bank,close,closing}=await currentCase(null,3,scheduled)

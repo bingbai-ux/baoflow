@@ -4,7 +4,7 @@ import { readPages } from '../supabase/read-pages'
 import { amount, check, id, isoDay, stableSnapshot } from './check'
 import { formatUsdUnits, usdUnits } from '../factory-workflow/types'
 import { readReceiptScope, readInvoicePackets, beginReceiptCheck, assignedAgreement, invoiceOffer } from './factory-receipts'
-import { CashPositionReader, type CashFreshness } from './cash-position'
+import { CashPositionReader, type CashFreshness, type InvoiceCredits } from './cash-position'
 
 // Assigned staff, read only. The existing staff summary sees refunds across
 // authors. A staff member's own request history cannot certify the refund total.
@@ -274,13 +274,19 @@ async function fundingSource(db:SupabaseClient,b:Binding,resolve:CaseFundingReso
   }catch{return null}
 }
 
+// Only the assigned invoice reader supplies this corroborating evidence.
+// Keep the independent closing guards live through its last invoice read.
+type InvoiceCheck=Readonly<{
+  key:FundingKey;received:InvoiceCredits & {revision:number};watch(active:()=>boolean):void
+}>
+
 // The current position needs a separate, live source even on a first read
 // after restart. Never downgrade to the historical reconciliation when absent.
 export async function readCurrentCaseFinance(db:SupabaseClient,dealId:string,today:string,
-  reader:CashPositionReader|CaseFundingResolver|null,freshness?:CashFreshness|null){
+  reader:CashPositionReader|CaseFundingResolver|null,freshness?:CashFreshness|null,invoice?:InvoiceCheck){
   const resolve=typeof reader==='function' && freshness===undefined?reader:undefined
   const result=await inspectCase(db,typeof dealId==='string'?dealId:'',today,
-    freshness && reader instanceof CashPositionReader?reader:null,true,freshness??undefined,resolve)
+    freshness && reader instanceof CashPositionReader?reader:null,true,freshness??undefined,resolve,invoice)
   return {...result,statement:'statement' in result?result.statement??null:null,canPay:false,canPost:false} as const
 }
 
@@ -320,7 +326,7 @@ function financeReview(terms:NonNullable<ReceiptCheck['paymentConditions']>,
 }
 
 async function inspectCase(db:SupabaseClient,target:string|FundingSelection,today:string,
-  reader:CashPositionReader|null,finance:boolean,freshness?:CashFreshness,resolve?:CaseFundingResolver){
+  reader:CashPositionReader|null,finance:boolean,freshness?:CashFreshness,resolve?:CaseFundingResolver,invoice?:InvoiceCheck){
   const unknown={state:'unverified',position:null} as const
   try{
     const selected=typeof target==='string'?{id:target,order:null}:{...target}
@@ -352,13 +358,14 @@ async function inspectCase(db:SupabaseClient,target:string|FundingSelection,toda
     if(binding?.role==='admin' && !customer.recordedRefundJpy && !customer.invoiceDifferenceJpy &&
       !customer.reports.some(r=>r.status==='pending') && binding.fullyReceived){
       if(resolve && typeof window==='undefined'){
-        selectedSource=await fundingSource(db,binding,resolve)
+        selectedSource=await fundingSource(db,binding,key=>
+          !invoice||same(invoice.key,key)?resolve(key):Promise.resolve(null))
         reader=selectedSource?.reader??null
         freshness=selectedSource?.current
       }
       const reports=first.entries.reports.filter(r=>r.status==='confirmed')
         .map(r=>({reportId:r.id,amountJpy:r.amount_jpy}))
-      const result=await reader?.read({actorId:binding.actorId,role:binding.role},{...binding,reports,freshness,
+      const result=await reader?.read({actorId:binding.actorId,role:binding.role},{...binding,reports,freshness,received:invoice?.received,
         async recheck(offerSnapshot){await (final??=finish(offerSnapshot))},
       }).catch(()=>null)
       // A #9 recheck failure must hold the entire response, including the
@@ -378,6 +385,10 @@ async function inspectCase(db:SupabaseClient,target:string|FundingSelection,toda
       bank=null
       funding=unknown
       closing=null
+    }
+    if(invoice&&closing&&selectedSource){
+      const source=selectedSource,close=closing
+      invoice.watch(()=>close.active()&&source.active())
     }
     // The final independent bank read can finish after the case recheck.
     if(typeof target!=='string')check(same(target,selected),reason)

@@ -1,6 +1,7 @@
 import { bindProviderCollections, type ProviderCollectionReader } from './provider-collections'
 import { amount, check, isoDay, stableSnapshot } from './check'
 import type { CaseCollectionSource, CollectionEvidence } from './case-collections'
+import type { CaseFundingResolver } from './customer-receipts'
 import type { BankMatch } from './collections'
 
 type Book=NonNullable<Awaited<ReturnType<ProviderCollectionReader['originals']>>>
@@ -24,6 +25,7 @@ export type CollectionOwners=Readonly<{
     payments(key:Key,day:string):Promise<Payments|null>
   }
   bank:{statements(key:Key,day:string):Promise<Statements|null>}
+  funding?:CaseFundingResolver|null
 }>
 const issue='同じ請求の決済元と銀行・会計の原本を確認してください'
 const same=(a:unknown,b:unknown)=>stableSnapshot(a)===stableSnapshot(b)
@@ -33,7 +35,7 @@ export function issuedCaseCollections(owners:CollectionOwners|null):CaseCollecti
     if(typeof window!=='undefined'||!owners||!isoDay(day))return null
     try{
       const key=Object.freeze({...selection})
-      const {provider,bank}=owners
+      const {provider,bank,funding}=owners
       check(provider&&bank&&!Object.is(provider,bank),issue)
       const {payments,approval,inbox,verify,nowMs}=provider
       const {statements}=bank
@@ -78,7 +80,9 @@ export function issuedCaseCollections(owners:CollectionOwners|null):CaseCollecti
         nowMs:()=>active()?nowMs.call(provider):Number.NaN,
       })
       const result=await source.read(key,day)
-      return result&&active()?result:null
+      if(!result||!active())return null
+      if(!funding)return result
+      return {...result,funding:{resolve:funding,current:()=>active()&&owners.funding===funding}}
     }catch{return null}
   }}
 }

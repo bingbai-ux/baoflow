@@ -1,10 +1,10 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { requireAgreement } from '../contracts/operations'
 import { matchedVersions } from './accounting'
-import type { CashPosting } from './cash-position'
+import type { InvoiceCredits } from './cash-position'
 import { amount, check, id, isoDay, stableSnapshot } from './check'
 import { cashReceipts, CollectionObservations, UnresolvedCollection, type CashCollections, type CollectionRevision } from './collections'
-import { collectionInvoice } from './customer-receipts'
+import { collectionInvoice, readCurrentCaseFinance, type CaseFundingResolver } from './customer-receipts'
 
 type Invoice=Awaited<ReturnType<typeof collectionInvoice>>
 type Selection=Invoice['key']
@@ -16,7 +16,8 @@ export type CollectionEvidence=Readonly<{
   observations:CollectionObservations;invalidated:AbortSignal
   // An approved provider may expire during the final invoice re-read.
   current?:()=>boolean
-  account:{fundingId:string;officeId:string;credits:readonly CashPosting[]}|null
+  account:InvoiceCredits|null
+  funding?:Readonly<{resolve:CaseFundingResolver;current():boolean}>
 }>
 export interface CaseCollectionSource{
   read(key:Readonly<Selection>,asOf:string):Promise<CollectionEvidence|null>
@@ -149,6 +150,36 @@ function inspect(invoice:Invoice,e:CollectionEvidence,asOf:string){
     differenceJpy:adjusted||!complete?null:cash.remainingJpy}
 }
 
+// A second source may corroborate a settled invoice. An unavailable case
+// close must never erase the independently matched invoice or bank credit.
+async function financeForInvoice(db:SupabaseClient,current:Invoice,day:string,
+  evidence:CollectionEvidence,payment:ReturnType<typeof inspect>){
+  try{
+    const {funding,account,revision}=evidence
+    const {key,observed}=current
+    if(!funding||!account||!payment.bank||!payment.matched||evidence.invalidated.aborted||
+      !funding.current()||payment.differenceJpy!==observed.invoiceDifferenceJpy)return null
+    const received=structuredClone({...account,revision})
+    let active=()=>false
+    const result=await readCurrentCaseFinance(db,key.dealId,day,funding.resolve,undefined,{
+      key:{...key,asOf:day},received,watch(guard){active=guard},
+    })
+    const {receipts,statement,review}=result
+    const {position}=result.funding
+    if(!statement||!position||receipts.state!=='read'||!review?.bank||
+      review.bank.creditedJpy!==payment.bank.netJpy||receipts.customer.invoiceJpy!==observed.invoiceJpy||
+      receipts.customer.netJpy!==observed.netReceivedJpy||receipts.customer.differenceJpy!==payment.differenceJpy||
+      statement.receivableJpy!==payment.differenceJpy)return null
+    const bank=review.bank
+    return ()=>{
+      try{
+        return active()&&funding.current()&&evidence.funding===funding&&!evidence.invalidated.aborted&&
+          same(received,{...evidence.account,revision:evidence.revision})?{position,bank,statement}:null
+      }catch{return null}
+    }
+  }catch{return null}
+}
+
 // Session-bound #9 database. Never issue, retry, post or acknowledge here.
 export async function readCaseCollections(db:SupabaseClient,dealId:string,asOf:string,source:CaseCollectionSource|null){
   const blocked={state:'held',invoice:null,payment:null,next:'担当管理者・発行請求・合意版を再確認してください',...restrictions} as const
@@ -167,6 +198,7 @@ export async function readCaseCollections(db:SupabaseClient,dealId:string,asOf:s
       evidence=source&&await source.read({...current.key},asOf)
       if(evidence)payment=inspect(current,evidence,asOf)
     }catch(error){if(evidence&&error instanceof UnresolvedCollection)unresolved=error}
+    const finance=evidence?.funding&&payment?.bank?await financeForInvoice(db,current,asOf,evidence,payment):null
     if(!same(current,await collectionInvoice(db,dealId,asOf)))return blocked
     if(evidence?.invalidated?.aborted||(evidence?.current&&evidence.current()!==true)){
       payment=null
@@ -186,6 +218,7 @@ export async function readCaseCollections(db:SupabaseClient,dealId:string,asOf:s
       !payment?.matched?issue:!payment.bank?'同じ入金の銀行記録と会計の訂正履歴を確認してください':
       invoice.upfrontShortJpy?'前受金の残額を確認してください':
       invoice.differenceJpy?'残金の支払条件を確認してください':null
-    return {state:payment?.bank?'read':'held',invoice,payment,next,...restrictions} as const
+    return {state:payment?.bank?'read':'held',invoice,payment,next,...restrictions,
+      ...(evidence?.funding?{finance:payment?.bank&&finance?finance():null}:{})} as const
   }catch{return blocked}
 }

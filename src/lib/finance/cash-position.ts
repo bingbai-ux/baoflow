@@ -298,7 +298,11 @@ function sameRows(expected:readonly unknown[],rows:readonly unknown[]){
     stableSnapshot(rows.map(stableSnapshot).sort())
 }
 
+export type InvoiceCredits=Readonly<{
+  fundingId:string;officeId:string;credits:readonly CashPosting[]
+}>
 type CaseCheck=ReturnType<Awaited<ReturnType<typeof beginReceiptCheck>>['binding']> & {
+  received?:InvoiceCredits & {revision:number}
   reports:{reportId:string;amountJpy:number}[]
   recheck(offerSnapshot:string):Promise<void>
   freshness?:CashFreshness
@@ -377,6 +381,21 @@ async function currentJournals(c:CaseCheck,data:CashCase,records:ClosingRecords,
   const {postings,suppliers,collections,assignment}=data
   check(postings && suppliers && collections && (!data.warehouse ||
     data.warehouse.book?.mapping.closedThrough===closedThrough),reason)
+  if(c.received){
+    // The receipt book records the close at entry. The current journal
+    // checks the later close and every intervening correction independently.
+    // Compare the full signed movements and journal editions, not just sums.
+    const credit=(p:CashPosting)=>{
+      const {book,statementId,requestId,providerId,version,day,currency,changeJpy}=p
+      check(p.state==='confirmed'&&book?.entries?.length&&book.source.kind==='customer-receipt'&&
+        isoDay(book.mapping.closedThrough)&&book.mapping.closedThrough<=closedThrough,reason)
+      return {statementId,requestId,providerId,version,day,currency,changeJpy,source:book.source,
+        mapping:{...book.mapping,closedThrough},entries:[...book.entries].sort((a,b)=>a.revision-b.revision)}
+    }
+    check(c.received.revision===collections.revision&&c.received.officeId===assignment.officeId&&
+      c.received.fundingId===assignment.fundingId&&sameRows(c.received.credits.map(credit),
+        postings.filter(p=>p.book?.source.kind==='customer-receipt').map(credit)),reason)
+  }
   const scope={...c.ref,actorId:c.actorId,companyId:c.companyId}
   const verified=new Map<string,Movement['versions']>()
   const approvals=new Set<string>(),changes=new Set<string>(),signals:AbortSignal[]=[],stamps:string[]=[]
