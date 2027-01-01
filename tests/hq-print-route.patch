@@ -1,0 +1,38 @@
+--- a/src/app/external/packaging-file/route.ts
++++ b/src/app/external/packaging-file/route.ts
+@@ -1 +1,3 @@
++import {openPrintUpload} from '@/lib/product/print-upload'
++import {resolvePrintUpload} from '../../../../tests/hq-print-source'
+ import {createHash} from 'node:crypto'
+@@ -67,2 +69,14 @@
+     const path=`${deal}/${variant}/${id}.${ext}`
++    const print=order?await openPrintUpload(db,{
++      actorId:user.id,dealId:deal,orderId:order,variantId:variant,specRevision:revision,
++      requestId:request,fileId:id,version:label,digest:sha},form,bytes,resolvePrintUpload):null
++    if(print?.state==='held')return denied()
++    if(print?.state==='registered'){
++      const original=await objects.download(path)
++      if(original.error||!original.data||original.data.size!==bytes.length||
++        digest(new Uint8Array(await original.data.arrayBuffer()))!==sha)
++        return failure('保管済みの原本を確認できません。校正履歴を確認してください。',502)
++      return Response.json({id,version:label,sha256:sha},{headers:nonCache})
++    }
++    let stored:Blob|null=null
+     const saved=await objects.upload(path,bytes,{upsert:false,contentType:artworkTypes[ext],cacheControl:'0'})
+@@ -73,2 +87,11 @@
+         return failure('再試行の原本が一致しません。登録履歴を確認してください。',409)
++      stored=prev.data
++    }
++    if(print?.state==='checked'){
++      if(!stored){
++        const object=await objects.download(path)
++        if(!object.error)stored=object.data
++      }
++      if(!stored||!await print.beforeRegister(stored))
++        return failure('保管後に原本と採用版の一致を確認できません。登録を保留しました。',502)
+     }
+@@ -86,2 +109,4 @@
+     }
++    if(print?.state==='checked'&&(result.error||result.data?.id!==id||!await print.afterRegister(result.data.id)))
++      return failure('登録結果と校正版の一致を確認できません。校正履歴を確認してください。',502)
+     if(result.error||result.data?.id!==id)return failure('登録結果が不明です。履歴を確認し、同じ内容で再試行してください。',502)

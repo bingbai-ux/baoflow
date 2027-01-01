@@ -11,7 +11,8 @@ const root=realpathSync(process.cwd())
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8'}).trim()
 const base='tests/local/phase1-paper-cup.spec.ts',file='tests/local/hq-reorder-auth.spec.ts'
 const purchaseRecovery=process.argv.length===3 && process.argv[2]==='--purchase-recovery'
-const approved=purchaseRecovery||process.argv.length===3 && process.argv[2]==='--purchase'
+const printing=process.argv.length===3 && process.argv[2]==='--print-purchase'
+const approved=printing||purchaseRecovery||process.argv.length===3 && process.argv[2]==='--purchase'
 const screens=[
   ['src/components/portal/client-portal.tsx',approved?'5911a5bde1e940578e477516a8c27e4de420c944':'32b0be1ab26a49c6c8f6e8fc23dc894484afe1f8'],
   ['src/app/(main)/deals/[id]/page.tsx','239211d86c88036ef43351a4efc5034706a2d895'],
@@ -20,6 +21,7 @@ const screens=[
 ]
 const business=approved||process.argv.length===3 && process.argv[2]==='--business'
 if(approved)screens.push(['src/lib/commerce/portal-purchase.ts','50c0868c07373e9c6c5ad4993b5aeea62286508c'])
+screens.push(['src/app/external/packaging-file/route.ts',printing?'fa3dfd89ede4b118058a865cc534ead082d7aad3':'4c45de19130207baf66bbce3add623f25f19c0f5'])
 const original=process.argv.length===3 && process.argv[2]==='--original-packing'
 const portal=original?'a59593781ace199103e81bb82f8c62c70d2517be':'0e8d89b4774d8d8a2e3b01987e05e5119709bd78'
 if((!original && !business && process.argv.length!==2) || process.env.BAO_TEST_STACK!=='isolated' ||
@@ -249,6 +251,36 @@ replaceOnce("  await image('cup-received')",`  await image('cup-received')
       asOf:date(),factoryDate:days.start,
       agreementId:contract.id,offerId:offer.id,orderId,quoteId:quote.id})
   }finally{process.chdir(workdir)}`)
+// Only the dedicated print snapshot can call the pinned POST with the
+// review resolver. Keep the original sales submission in the other modes.
+if(printing){
+  const first="  const firstProof=await submitVersion('V1')"
+  const second="  const finalProof=await submitVersion('V2')"
+  replaceOnce(first,`  const {tsImport:loadPrint}=await import('tsx/esm/api')
+  const {servePrintCase}=await loadPrint(resolve(testInfo.file,'../../hq-print-source.ts'),testInfo.file)
+  const printer=await (async()=>{
+    const priorRoot=process.cwd()
+    try{
+      process.chdir(resolve(testInfo.file,'../../..'))
+      return await servePrintCase({staff,client,company,dealId,orderId,quoteId:quote.id,
+        agreementId:contract.id,variantId:save.variantId,specRevision:restored.spec_revision,
+        diagram,sha,revisedSha})
+    }finally{process.chdir(priorRoot)}
+  })()
+  try{
+  await role('client')
+  await view('/portal/shipments/'+orderId)
+${first}
+  await printer.verify('V1',firstProof.id)
+  await role('staff')`)
+  replaceOnce(second,`  await role('client')
+  await view('/portal/shipments/'+orderId)
+${second}
+  await printer.verify('V2',finalProof.id)
+  console.log('PASS HQ print / client uploaded both versions via the assigned proof panel, stored originals and current proof matched after return. Synthetic rights and material only.')`)
+  const finish='  verifyRender()\n})'
+  replaceOnce(finish,'  verifyRender()\n  }finally{await printer.close()}\n})')
+}
 // No imported credentials. The temporary composition is pinned above. The
 // existing runner performs all stack guards, build, providers and teardown.
 // Check the generated names against the original fixture before building a database.
