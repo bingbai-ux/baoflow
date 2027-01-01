@@ -67,7 +67,8 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
   let holdCommit=false,holdActions:unknown[]|undefined
   let transfer:AbortController|undefined
   function sources(expected:StaffScope,edition=initial,assets?:AssignedCreative['assets'],
-    crm?:Pick<ExerciseDB,'query'>,publication?:AssignedCreative['publication'],media=records){
+    crm?:Pick<ExerciseDB,'query'>,publication?:AssignedCreative['publication'],media=records,
+    partnerEvidence?:AssignedCreative['partnerEvidence']){
     const {assignment,event,writerLogin}=edition
     // These are synthetic source owners. Prove that the same transaction
     // passed through the existing providers, never that production holds locks.
@@ -104,13 +105,26 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
     const session:CreativeSession={
       async query<T>(sql:string,args?:unknown[]){
         assert.ok(!closed)
-        // Only the owner CRM read needs the uncommitted #9 agreement.
-        // The archive, assignment and job readers keep their original lease.
+        // Only the assigned salesperson may inspect this case's uncommitted
+        // #9 agreement. Keep the archive, assignment and jobs on their lease.
         if(crm&&sql.includes('order_agreements')){
-          assert.ok(sql.includes('from sales_lead_queue q')&&sql.includes('left join order_agreements a'))
           const {lead,requestId,evidenceVersion}=assignment.target
-          assert.deepEqual(args,[sales.actorId,'sales',requestId,dealId,lead.contactId,lead.leadId,
-            lead.clientId,lead.version,evidenceVersion])
+          if(partnerEvidence&&sql.includes('join public.order_agreements a')){
+            assert.ok(sql.trimStart().startsWith('select ')&&sql.includes('p.id=auth.uid()')&&
+              sql.includes('join public.sales_lead_cases c')&&sql.includes("a.status='agreed'"))
+            if(sql.includes('from public.price_offers')){
+              assert.deepEqual(args,[dealId,sales.actorId,lead.leadId,lead.version,
+                lead.clientId,lead.contactId,requestId,evidenceVersion])
+            }else{
+              assert.ok(sql.includes('left join public.order_agreements a')&&sql.includes('public.sales_referral_terms'))
+              assert.deepEqual(args,sql.includes('as "reviewerActive"')?
+                [dealId,sales.actorId,reviewer.actorId]:[dealId,sales.actorId])
+            }
+          }else{
+            assert.ok(sql.includes('from sales_lead_queue q')&&sql.includes('left join order_agreements a'))
+            assert.deepEqual(args,[sales.actorId,'sales',requestId,dealId,lead.contactId,lead.leadId,
+              lead.clientId,lead.version,evidenceVersion])
+          }
           return crm.query<T>(sql,args)
         }
         const result=await db.query<T>(sql,args)
@@ -141,7 +155,7 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       discard(){closed=true;discarded++},
     }
     const budget=quota?.read
-    const host:Parameters<typeof connectCreativeService>[1]={writer:writerLogin,records:media,assets,approval,publication,
+    const host:Parameters<typeof connectCreativeService>[1]={writer:writerLogin,records:media,assets,approval,publication,partnerEvidence,
       async retain(tx,keys){
         assert.ok(active&&transaction===tx)
         const required=new Set<string>()
@@ -196,10 +210,11 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
     return {host,session,roster}
   }
   function readSummary(identify:Identify,expected:StaffScope,edition:typeof initial,assets:AssignedCreative['assets'],
-    crm:Pick<ExerciseDB,'query'>|undefined,publication:NonNullable<AssignedCreative['publication']>,media=records){
+    crm:Pick<ExerciseDB,'query'>|undefined,publication:NonNullable<AssignedCreative['publication']>,media=records,
+    partnerEvidence?:AssignedCreative['partnerEvidence']){
     const lookup=connectCaseCampaign(dealId,expected.actorId,async(login,selected)=>{
       if(login.actor!==expected.actorId||selected!==dealId)return null
-      const {host,session}=sources(expected,edition,assets,crm,publication,media)
+      const {host,session}=sources(expected,edition,assets,crm,publication,media,partnerEvidence)
       if(!host.quota)return null
       const issued={dealId,invalidated,service:{...host,quota:host.quota}}
       return {session,read:()=>approval===host.approval?issued:null}
@@ -597,10 +612,11 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       const campaign=(crm:Pick<ExerciseDB,'query'>)=>{
         const subject=(login:Identify,user:StaffScope)=>({login,
           store:connection(login,user,updated,undefined,crm).store,assets:createCreativeLibrary(inventory,login),
-          summary:(identify:Identify,publication:NonNullable<AssignedCreative['publication']>,media:NonNullable<AssignedCreative['records']>)=>
+          summary:(identify:Identify,publication:NonNullable<AssignedCreative['publication']>,
+            media:NonNullable<AssignedCreative['records']>,partnerEvidence:NonNullable<AssignedCreative['partnerEvidence']>)=>
             // Files use the existing authenticated asset owner. The
             // transaction-local invoice reader has no file permissions.
-            readSummary(identify,user,updated,createCreativeLibrary(inventory,login),crm,publication,media)})
+            readSummary(identify,user,updated,createCreativeLibrary(inventory,login),crm,publication,media,partnerEvidence)})
         return {approval:placements,usage:readDrafts,job:creativeTicket(updated.event,sales.actorId,campaignId),
           owner:subject(operator,sales),independent:subject(admin,reviewer),director:subject(manager,director)}
       }

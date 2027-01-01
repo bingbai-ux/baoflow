@@ -4,15 +4,15 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import type { JobRequest } from '../../src/lib/contracts/work'
 import { readCampaignDisplay, readCampaignOutcome, type CampaignOutcomeSource } from '../../src/lib/growth/campaign-outcome'
-import type { CampaignCaseDisplay, CampaignPublication } from '../../src/lib/growth/campaign-case'
+import type { CampaignCaseDisplay, CampaignPublication, CampaignSales } from '../../src/lib/growth/campaign-case'
 import type { CampaignRecords } from '../../src/lib/growth/campaign-records'
 import { createCaseOutcome,readCampaignPosting } from '../../src/lib/growth/case-outcome'
 import { databaseTime } from '../../src/lib/growth/clock'
-import type { CrmTarget } from '../../src/lib/growth/crm'
+import { readCrmFields,type CrmTarget } from '../../src/lib/growth/crm'
 import { adviseGrowth } from '../../src/lib/growth/director'
 import type { Outcome } from '../../src/lib/growth/outcome'
-import { connectOutcomeRecords, type OutcomeRecords } from '../../src/lib/growth/outcome-records'
-import { createSalesPartner,type SalesPartnerSource } from '../../src/lib/growth/partner-orders'
+import { bindIssuedSalesHistory,connectOutcomeRecords,type OutcomeRecords } from '../../src/lib/growth/outcome-records'
+import { createSalesPartner,createSalesPartnerHistory,readSalesOrder,type SalesPartnerSource } from '../../src/lib/growth/partner-orders'
 import type { SalesQuota } from '../../src/lib/growth/sales-quota'
 import { dateInJapan } from '../../src/lib/leads/lead'
 import type { Ledger, Reconcile, Work } from '../../src/lib/operations/records'
@@ -27,7 +27,7 @@ type Draft=NonNullable<SalesQuota['expense']>&{amountJpy:number}
 type StaffDb=NonNullable<Awaited<ReturnType<Login>>>['db']
 type Issued=NonNullable<OutcomeRecords['issuedCosts']>
 type Viewer=Pick<CampaignOutcomeSource,'store'|'assets'> & {login:Login
-  summary(identify:Login,publication:CampaignPublication,media:CampaignRecords):Promise<CampaignCaseDisplay>
+  summary(identify:Login,publication:CampaignPublication,media:CampaignRecords,partnerEvidence:CampaignSales):Promise<CampaignCaseDisplay>
 }
 type Crm=Pick<ExerciseDB,'query'>
 type Production={
@@ -480,8 +480,39 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
         const currentCosts={...costIssue,revision:costIssue.revision+1,saleRevision,costRevision}
         const currentStatement={...report,revision:statementRevision,saleRevision,
           costIssue:currentCosts,exclusion:structuredClone(exclusion),invalidated:live}
-        const currentSales={...posted,invalidated:live,cases:[{...posted.cases[0],outcome:revisedSale,
-          edition:{invoiceRevision,saleRevision}}]}
+        // Independent synthetic sales posting, separate from the first
+        // history, the director's statement and the exclusion decision.
+        // Re-read the owner's actual agreement and permission on each open.
+        const salesStop=new AbortController()
+        const salesPosting={ref:structuredClone(ref),target:structuredClone(target),edition:{invoiceRevision,saleRevision:3},
+          state:'recognized' as const,first:true,bookedJpy:2533,returnedNetJpy:0,freightNetJpy:0,
+          invalidated:salesStop.signal}
+        const partnerEvidence:CampaignSales={
+          review:partner.review,payments:partner.payments,
+          async history(actor,key){
+            assert.deepEqual([actor,key],[sales,salesPosting.target])
+            const {invalidated,ref,edition}=salesPosting
+            if(invalidated.aborted||!salesRead)return null
+            const {source,observation}=await readCrmFields(db,actor,key)
+            const document=await readSalesOrder(db,actor.actorId,{target:key,edition},ref)
+            assert.ok(document&&observation.result!=='missing')
+            assert.deepEqual([source.owner,source.agreementId,source.seq,observation.result.wonOn],
+              [actor.actorId,ref.agreementId,ref.seq,wonOn])
+            const {first,state,bookedJpy,returnedNetJpy,freightNetJpy}=salesPosting
+            const raw={ref,order:document.order,lead:key.lead,wonOn:observation.result.wonOn,
+              first,state,bookedJpy,returnedNetJpy,freightNetJpy,costJpy:null,allocations:[],
+              link:{deal_id:key.dealId,client_id:key.lead.clientId,lead_id:key.lead.leadId,lead_version:key.lead.version,
+                agreement_id:ref.agreementId,seq:ref.seq,agreed:true,archived:false,mismatched:false,missing_evidence:false,
+                term_revision:null,referral_check:null}}
+            return {acquisition:ref,invalidated,cases:[{target:key,edition,outcome:raw,
+              purchase:null,recipient:null,contracts:null,expenses:null}]}
+          },
+        }
+        const currentSales={ownerDb:partner.ownerDb,...partnerEvidence}
+        const salesHistory=createSalesPartnerHistory(currentSales,writer)
+        const observed=await salesHistory(dealId)
+        assert.ok(observed.status==='observed')
+        assert.deepEqual([observed.bookedJpy,observed.grossProfitJpy,observed.orders[0].reward],[2533,null,'unknown'])
         const signature={...signed,statementRevision,costIssue:structuredClone(currentCosts),
           conversion:structuredClone({...selection,media:{...selection.media,costRevision}}),
           exclusion:structuredClone(exclusion),invalidated:live}
@@ -494,12 +525,7 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
         // Reopen the same publication for this edition. The preceding
         // edition's publisher is bound to the withdrawn issue.
         let currentPublished:Issued|undefined
-        const current:OutcomeRecords={
-          writer,ownerDb:partner.ownerDb,
-          async history(actor,owner,key){
-            assert.deepEqual([actor,owner,key],[director,sales,target])
-            return currentSales
-          },
+        const issuedPosting:Pick<OutcomeRecords,'accounting'|'attribution'|'issuedCosts'|'exclusion'>={
           accounting:{
             async revision(actor,id,range){
               assert.deepEqual([actor,id,range],[director,dealId,period])
@@ -535,6 +561,7 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
           },
         }
         const latest=forEdition(costRevision,revisedSale,{...conditions,version:String(statementRevision)},live)
+        const current:OutcomeRecords={writer,...bindIssuedSalesHistory(currentSales,latest),...issuedPosting}
         const evidence=({store,assets}:Viewer):CampaignOutcomeSource=>({
           store,assets,approval:access.approval,scope:currentScope,records:latest,outcome:current,
         })
@@ -562,14 +589,14 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
             const media:CampaignRecords={...latest,get accounting():never{
               throw Error('The media owner does not certify the issued accounting statement')
             }}
-            let available:Pick<CampaignOutcomeSource,'scope'|'outcome'>|null=null
+            let available:NonNullable<Awaited<ReturnType<CampaignPublication>>>['source']=null
             const publish:CampaignPublication=async(actorId,id)=>{
               assert.deepEqual([actorId,id],[directorId,dealId])
               return {actorId,dealId,companyId,campaignId,campaignRevision:revision,invalidated:authorized,source:available}
             }
             assert.deepEqual(await viewer.summary(viewer.login,async()=>({
               actorId:directorId,dealId,companyId,campaignId,campaignRevision:revision+1,
-              invalidated:live,source:available}),media),{state:'hidden'})
+              invalidated:live,source:available}),media,partnerEvidence),{state:'hidden'})
             // Start before the accounting owner is ready. A separate
             // synthetic roster can later revoke this publication even
             // while the manager is signed in and the costs remain valid.
@@ -580,7 +607,7 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
                 const actual=await session.login()
                 return actual?.actor===actor?actual:null
               }
-              const result=await session.summary(identify,publish,media)
+              const result=await session.summary(identify,publish,media,partnerEvidence)
               assert.deepEqual(result,actor!==directorId||authorized.aborted?
                 {state:'hidden'}:available?expected:{state:'hold'})
               return result
@@ -588,7 +615,7 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
             await showCase(read,event=>{
               if(event==='available'){
                 assert.ok(!available&&!authorized.aborted)
-                available={scope:currentScope,outcome:current}
+                available={scope:currentScope,posting:issuedPosting}
               }else{
                 assert.equal(event,'transferred')
                 assert.ok(available&&!authorized.aborted)
@@ -600,8 +627,18 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
           }
           appointment.abort()
           assert.deepEqual(await display(viewer),hidden)
-          assert.deepEqual([approvals,appointments,projected,agreements],showCase?[4,4,3,6]:[2,2,1,2])
-        }finally{appointment.abort();active.abort()}
+          const totals=showCase?[4,4,3,6]:[2,2,1,2]
+          assert.deepEqual([approvals,appointments,projected,agreements],totals)
+          // The review withdrawal leaves the seller's own order readable.
+          // Once sales withdraws it, the director stops before any new
+          // review or cost lookup even though accounting is still active.
+          assert.deepEqual(await salesHistory(dealId),observed)
+          salesStop.abort()
+          assert.ok(!live.aborted)
+          assert.equal((await salesHistory(dealId)).status,'hold')
+          assert.deepEqual(await display(viewer),hidden)
+          assert.deepEqual([approvals,appointments,projected,agreements],totals)
+        }finally{salesStop.abort();appointment.abort();active.abort()}
       }
     })
     salesRead=false
