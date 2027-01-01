@@ -4,8 +4,8 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { readCaseFunding, readCaseReceipts, readPurchaseReceipts } from '../src/lib/finance/customer-receipts'
 import { readFactoryReceipts, readInvoicePackets, readReceiptScope, receiptLines } from '../src/lib/finance/factory-receipts'
 import { accountingReview, mockAccounting, type JournalApproval, type JournalReceipt } from '../src/lib/finance/accounting'
-import { readCaseAccounting, type CaseAccountingReader } from '../src/lib/finance/case-accounting'
-import { createJournalApprovals } from '../src/lib/finance/closing-records'
+import { readCaseAccounting, type CaseAccountingReader, type JournalCorrection } from '../src/lib/finance/case-accounting'
+import { createJournalApprovals, type ClosingRecords } from '../src/lib/finance/closing-records'
 import type { CashPosting } from '../src/lib/finance/cash-position'
 import { readPurchaseSettlement, type PurchaseSettlementReader } from '../src/lib/finance/purchase-settlement'
 import { checkedSettlementIntent, settlementBinding } from '../src/lib/finance/settlement'
@@ -658,11 +658,17 @@ test('仕入照会 | 同工場同額2発注、承認原本・受付・出金・�
     bank:async key=>({key,invalidated,officeId,debit}),
   }
   const periods=[{externalId:'journal-1',closedThrough:'2026-11-30'},{externalId:'journal-2',closedThrough:'2026-12-25'}]
-  const reader:CaseAccountingReader={settlement,approvals:createJournalApprovals({
+  // Separate, retained test document. Re-reading the import must not change
+  // either of the accounting versions originally cited by the correction.
+  const correction:JournalCorrection=structuredClone({evidenceId:'adjustment-1',statementId:'statement',bankVersion:2,
+    status:'approved',coverage:'whole',before:versions[0],after:versions[1]})
+  const closing:ClosingRecords={
     approvals:async(key,asOf)=>({key,asOf,officeId,invalidated,complete:true,
       statements:[{statementId:'statement',bankVersion:2,versions}]}),
     periods:async(key,asOf)=>({key,asOf,officeId,invalidated,closedThrough:'2026-12-25',complete:true,atApproval:periods}),
-  })}
+    corrections:async(key,asOf)=>({key,asOf,officeId,invalidated,complete:true,corrections:[correction]}),
+  }
+  const reader:CaseAccountingReader={settlement,approvals:createJournalApprovals(closing)}
   const open=(changes:Partial<PurchaseSettlementReader>={},target=selected)=>
     readCaseAccounting(db,target,today,{...reader,settlement:{...settlement,...changes}})
   const a=await open()
@@ -674,6 +680,52 @@ test('仕入照会 | 同工場同額2発注、承認原本・受付・出金・�
   assert.equal(a.journals?.[0].originalExternalId,'journal-1')
   assert.equal(a.journals?.[0].currentExternalId,'journal-2')
   assert.equal(a.journals?.[0].versions[1].afterClose,true)
+  assert.deepEqual(a.journals?.[0].versions.map(v=>v.correctionId),[null,'adjustment-1'])
+  const trace=(corrections:ClosingRecords['corrections'])=>readCaseAccounting(db,selected,today,
+    {settlement,approvals:createJournalApprovals({...closing,corrections})})
+  const withdrawn=new AbortController()
+  withdrawn.abort()
+  const changes=(...items:JournalCorrection[]):NonNullable<ClosingRecords['corrections']>=>
+    async(key,asOf)=>({key,asOf,officeId,invalidated,complete:true,corrections:items})
+  const invalid:ClosingRecords['corrections'][]=[
+    undefined,changes(),changes(correction,correction),changes({...correction,status:'withdrawn'}),
+    changes({...correction,coverage:'partial'}),changes({...correction,bankVersion:1}),
+    changes({...correction,before:{...correction.before,approvalId:'other'}}),
+    changes({...correction,after:{...correction.after,source:{...correction.after.source,settledJpy:1499}}}),
+    async(key,asOf)=>({key:{...key,orderId:'po-b'},asOf,officeId,invalidated,complete:true,corrections:[correction]}),
+    async(key,asOf)=>({key,asOf,officeId,invalidated:withdrawn.signal,complete:true,corrections:[correction]}),
+  ]
+  for(const source of invalid){
+    const failed=await trace(source)
+    assert.equal(failed.state,'held')
+    assert.equal(failed.settlement?.bank?.debitedJpy,1550)
+    assert.equal(failed.journals,null)
+    assert.equal(failed.activeCount,null)
+  }
+  entries.push(entries[1])
+  assert.equal((await open()).journals,null)
+  entries.pop()
+  assert.deepEqual(await open(),a)
+  // An approved full cancellation closes the journal only. It cannot
+  // reverse the independently observed debit or the factory's receipt.
+  const originalHead=debit.book!,last=versions[1]
+  const cancelled={...last.source,action:'cancel' as const}
+  const cancellation=accountingReview(actor,cancelled,mapping,mockAccounting(officeId,[entries[0]]),[])
+  assert.equal(cancellation.state,'draft')
+  versions[1]={...last,source:cancelled}
+  const replaced=[entries[0],{...cancellation.candidate,externalId:last.externalId}]
+  const cancelledDebit={...debit,book:{...originalHead,source:cancelled,entries:replaced,prior:[]}}
+  const reverse=(coverage:JournalCorrection['coverage'])=>readCaseAccounting(db,selected,today,{
+    settlement:{...settlement,bank:async key=>({key,invalidated,officeId,debit:cancelledDebit})},
+    approvals:createJournalApprovals({...closing,corrections:changes({...correction,coverage,after:versions[1]})}),
+  })
+  assert.equal((await reverse('partial')).journals,null)
+  const reversed=await reverse('whole')
+  assert.equal(reversed.journals?.[0].state,'cancelled')
+  assert.equal(reversed.journals?.[0].currentExternalId,null)
+  assert.equal(reversed.activeCount,0)
+  assert.deepEqual(reversed.settlement,a.settlement)
+  versions[1]=last
   periods[1].closedThrough='2026-12-19'
   const different=await open()
   assert.equal(different.journals,null)
@@ -720,4 +772,9 @@ test('仕入照会 | 同工場同額2発注、承認原本・受付・出金・�
   assert.equal((await direct()).review,null)
   x.profiles[0].role='sales'
   assert.equal((await direct()).purchase,null)
+  let called=false
+  const denied=await trace(async()=>{called=true;return null})
+  assert.equal(called,false)
+  assert.equal(denied.settlement,null)
+  assert.equal(denied.journals,null)
 })

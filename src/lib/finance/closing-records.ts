@@ -7,12 +7,16 @@ import type { CaseAccountingReader } from './case-accounting'
 type Read=CaseAccountingReader['approvals']
 type SetOfApprovals=NonNullable<Awaited<ReturnType<Read>>>
 type ReadPart<T>=(...args:Parameters<Read>)=>Promise<T|null>
+type Header=Omit<SetOfApprovals,'closedThrough'|'statements'|'corrections'>
 
 export interface ClosingRecords {
-  approvals:ReadPart<Omit<SetOfApprovals,'closedThrough'>>
-  periods:ReadPart<Omit<SetOfApprovals,'statements'>&Readonly<{
+  approvals:ReadPart<Header & Pick<SetOfApprovals,'statements'>>
+  periods:ReadPart<Header & Pick<SetOfApprovals,'closedThrough'>&Readonly<{
     atApproval:readonly Readonly<{externalId:string;closedThrough:string}>[]
   }>>
+  // Mandatory for every revision after the first, including cancellations.
+  // A connected index must also report any records absent from this import.
+  corrections?:ReadPart<Header & Required<Pick<SetOfApprovals,'corrections'>>>
 }
 
 export function createJournalApprovals(records:ClosingRecords):Read{
@@ -20,12 +24,17 @@ export function createJournalApprovals(records:ClosingRecords):Read{
     if(typeof window!=='undefined'||!isoDay(asOf))return null
     const stamp=stableSnapshot(key)
     try{
-      const [approval,periods]=await Promise.all([
+      const [approval,periods,changes]=await Promise.all([
         records.approvals({...key},asOf),records.periods({...key},asOf),
+        records.corrections?.({...key},asOf),
       ])
-      if(!approval||!periods||!id(approval.officeId)||approval.officeId!==periods.officeId||
-        stableSnapshot(key)!==stamp||!isoDay(periods.closedThrough)||periods.closedThrough>asOf||
-        ![approval,periods].every(row=>row.complete===true&&row.asOf===asOf&&
+      if(!approval||!periods||!id(approval.officeId)||stableSnapshot(key)!==stamp||
+        !isoDay(periods.closedThrough)||periods.closedThrough>asOf)return null
+      if(changes){
+        if(!Array.isArray(changes.corrections))return null
+      }else if(records.corrections||approval.statements.some(s=>s.versions.length!==1))return null
+      const parts=changes?[approval,periods,changes]:[approval,periods]
+      if(!parts.every(row=>row.officeId===approval.officeId&&row.complete===true&&row.asOf===asOf&&
           stableSnapshot(row.key)===stamp&&row.invalidated instanceof AbortSignal&&!row.invalidated.aborted))return null
       const byJournal=new Map<string,string>()
       for(const {externalId,closedThrough} of periods.atApproval){
@@ -40,11 +49,11 @@ export function createJournalApprovals(records:ClosingRecords):Read{
         }
       }
       if(byJournal.size)return null
-      // traceApprovedJournal still checks the original, supersessions,
-      // amounts and cancellation. No retry, posting or period reopening.
+      // readCaseAccounting matches each correction to the verified MF
+      // sequence. No retry, posting or period reopening.
       return {key:structuredClone(key),asOf,officeId:approval.officeId,closedThrough:periods.closedThrough,
-        complete:true,statements:structuredClone(approval.statements),
-        invalidated:AbortSignal.any([approval.invalidated,periods.invalidated])}
+        complete:true,statements:structuredClone(approval.statements),corrections:structuredClone(changes?.corrections??[]),
+        invalidated:AbortSignal.any(parts.map(row=>row.invalidated))}
     }catch{return null}
   }
 }

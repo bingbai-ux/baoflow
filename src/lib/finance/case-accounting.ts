@@ -9,9 +9,16 @@ import { readPurchaseSettlement, type PurchaseSettlementReader } from './purchas
 type SupplierKey=Parameters<PurchaseSettlementReader['bank']>[0]
 type Key=(CollectionEvidence['key'] & {kind:'customer-receipt';revision:number}) |
   (SupplierKey & {kind:'supplier-settlement';invoiceId:string;invoiceVersion:number;invoiceDigest:string})
+// The retained correction document pins both approvals as they were issued.
+// Do not derive it from the two journal entries currently being imported.
+export type JournalCorrection=Readonly<{
+  evidenceId:string;statementId:string;bankVersion:number;status:'approved'|'pending'|'withdrawn'
+  coverage:'whole'|'partial';before:JournalApproval;after:JournalApproval
+}>
 type ApprovalSet=Readonly<{
   key:Key;asOf:string;officeId:string;closedThrough:string;complete:true;invalidated:AbortSignal
   statements:readonly Readonly<{statementId:string;bankVersion:number;versions:readonly JournalApproval[]}>[]
+  corrections?:readonly JournalCorrection[]
 }>
 // The independent owner returns all active and cancelled approvals through
 // the current version. Changing the office, close or any record invalidates
@@ -36,6 +43,13 @@ function reconcile(key:Key,asOf:string,office:string,postings:readonly CashPosti
     approval.invalidated instanceof AbortSignal && !approval.invalidated.aborted &&
     postings.length && postings.length===approval.statements.length,reason)
   const used=new Set<string>(),ids=new Set<string>(),statements=new Set<string>(),requests=new Set<string>()
+  const evidence=new Set<string>(),changes=new Map<string,JournalCorrection>()
+  for(const change of approval.corrections??[]){
+    check(id(change.evidenceId)&&!evidence.has(change.evidenceId)&&change.status==='approved'&&
+      change.coverage==='whole'&&!changes.has(change.after.externalId),reason)
+    evidence.add(change.evidenceId)
+    changes.set(change.after.externalId,change)
+  }
   const journals=postings.map(p=>{
     const {book}=p
     const proof=approval.statements.find(x=>x.statementId===p.statementId)
@@ -54,8 +68,24 @@ function reconcile(key:Key,asOf:string,office:string,postings:readonly CashPosti
       used.add(approvalId)
       ids.add(externalId)
     }
-    return trace
+    // Match transitions, not merely the resulting balance. The same MF
+    // receipt can be re-read, but no correction can cover two transitions.
+    const versions=trace.versions.map(v=>{
+      if(v.action==='propose')return {...v,correctionId:null}
+      const change=changes.get(v.externalId)
+      check(change&&change.statementId===p.statementId&&change.bankVersion===p.version&&
+        same(change.before,proof.versions.find(a=>a.externalId===v.replaces))&&
+        same(change.after,proof.versions.find(a=>a.externalId===v.externalId)),reason)
+      const a=change.before.source,b=change.after.source
+      // This reader cannot treat a partial reversal as a full cancellation.
+      if(v.action==='cancel')check(matches(a.amount,b.amount)&&a.carryingJpy===b.carryingJpy&&
+        a.settledJpy===b.settledJpy&&a.feeJpy===b.feeJpy,reason)
+      changes.delete(v.externalId)
+      return {...v,correctionId:change.evidenceId}
+    })
+    return {...trace,versions}
   })
+  check(changes.size===0,reason)
   return {state:'read',kind:key.kind,journals,activeCount:journals.filter(j=>j.state==='active').length,settlement:null,
     next:journals.some(j=>j.state==='cancelled')?'取消後の銀行明細と会計残高を照合してください':null,...restricted} as const
 }
