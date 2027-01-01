@@ -5,6 +5,7 @@ import { readPages } from '../supabase/read-pages'
 import { amount, check, id, isoDay, stableSnapshot } from './check'
 import { formatUsdUnits, usdUnits } from '../factory-workflow/types'
 import { todayInJapan } from '../process/stages'
+import { openBusinessDay, type BusinessClock } from './business-date'
 import { readReceiptScope, readInvoicePackets, beginReceiptCheck, assignedAgreement, invoiceOffer } from './factory-receipts'
 import { CashPositionReader, type CashFreshness, type InvoiceCredits } from './cash-position'
 
@@ -298,19 +299,24 @@ export type CaseFundingResolver=(key:FundingKey)=>Promise<Readonly<{
   key:FundingKey;reader:CashPositionReader;freshness:CashFreshness;invalidated:AbortSignal
 }>|null>
 
-async function fundingSource(db:SupabaseClient,b:Binding,resolve:CaseFundingResolver){
+type InvoiceCalendar=BusinessClock<Awaited<ReturnType<typeof collectionInvoice>>['key']>
+async function fundingSource(db:SupabaseClient,b:Binding,resolve:CaseFundingResolver,calendar?:InvoiceCalendar){
   // The first receipt read can span several pages. Check assignment again
   // before looking up a company's independent financial records.
   const scope=await readReceiptScope(db,b.ref)
   check(scope.role==='admin' && scope.actorId===b.actorId && scope.issuerId===b.companyId &&
     scope.revision===b.invoiceKey.agreementRevision,reason)
-  const key={...b.ref,...b.invoiceKey,actorId:b.actorId,companyId:b.companyId,asOf:b.asOf}
+  const invoice={...b.ref,...b.invoiceKey,actorId:b.actorId,companyId:b.companyId}
+  const key={...invoice,asOf:b.asOf}
   try{
+    // The joined collection already pins this invoice day. A standalone
+    // case review must obtain its own observation from the same owner.
+    const day=calendar&&await openBusinessDay(calendar,invoice,b.asOf)
     const selection=await resolve({...key})
     if(!selection || !same(selection.key,key))return null
     const {reader,freshness,invalidated}=selection
     if(!(reader instanceof CashPositionReader) || !freshness?.closing || !(invalidated instanceof AbortSignal))return null
-    const active=()=>!invalidated.aborted && selection.invalidated===invalidated &&
+    const active=()=>!invalidated.aborted && (!day||day.current()) && selection.invalidated===invalidated &&
       selection.reader===reader && selection.freshness===freshness && same(selection.key,key)
     if(!active())return null
     const current:CashFreshness={
@@ -323,7 +329,7 @@ async function fundingSource(db:SupabaseClient,b:Binding,resolve:CaseFundingReso
         return close && active()?{...close,invalidated:AbortSignal.any([invalidated,close.invalidated])}:null
       },
     }
-    return {reader,current,active,async recheckAssignment(){
+    return {reader,current,active,day,async recheckAssignment(){
       check(same(scope,await readReceiptScope(db,b.ref)),reason)
     }}
   }catch{return null}
@@ -334,28 +340,32 @@ async function fundingSource(db:SupabaseClient,b:Binding,resolve:CaseFundingReso
 type InvoiceCheck=Readonly<{
   key:FundingKey;received:InvoiceCredits & {revision:number};watch(active:()=>boolean):void
 }>
+type CashCheck=InvoiceCheck|Readonly<{calendar:InvoiceCalendar;watch:InvoiceCheck['watch']}>
 
 // The current position needs a separate, live source even on a first read
 // after restart. Never downgrade to the historical reconciliation when absent.
 export async function readCurrentCaseFinance(db:SupabaseClient,target:string|FundingSelection,today:string,
-  reader:CashPositionReader|CaseFundingResolver|null,freshness?:CashFreshness|null,invoice?:InvoiceCheck){
+  reader:CashPositionReader|CaseFundingResolver|null,freshness?:CashFreshness|null,proof?:CashCheck){
   const resolve=typeof reader==='function' && freshness===undefined?reader:undefined
   const result=await inspectCase(db,target,today,
-    freshness && reader instanceof CashPositionReader?reader:null,true,freshness??undefined,resolve,invoice)
+    freshness && reader instanceof CashPositionReader?reader:null,true,freshness??undefined,resolve,proof)
   return {...result,statement:'statement' in result?result.statement??null:null,canPay:false,canPost:false} as const
 }
 
 // The case chooses only a deal. The authenticated administrator, agreement,
 // issuer and book come from the current case check. Never project individual
 // orders, posting dates, company expenses or the invoice reader's details.
-export function bindCaseCashReview(db:SupabaseClient,resolve:CaseFundingResolver|null){
+export function bindCaseCashReview(db:SupabaseClient,resolve:CaseFundingResolver|null,calendar:InvoiceCalendar|null=null){
   return async (dealId:string)=>{
     const held={state:'held',close:null,actual:null,outlook:null,canPay:false,canPost:false} as const
-    if(typeof window!=='undefined'||!id(dealId)||typeof resolve!=='function')return held
+    if(typeof window!=='undefined'||!id(dealId)||typeof resolve!=='function'||!calendar)return held
     const asOf=todayInJapan()
-    const {statement,review,funding}=await readCurrentCaseFinance(db,dealId,asOf,resolve)
+    let active=()=>false
+    const {statement,review,funding}=await readCurrentCaseFinance(db,dealId,asOf,resolve,undefined,{
+      calendar,watch(guard){active=guard},
+    })
     const bank=review?.bank
-    if(!statement||!bank||funding.state!=='matched'||funding.asOf!==asOf||todayInJapan()!==asOf)return held
+    if(!statement||!bank||funding.state!=='matched'||funding.asOf!==asOf||!active())return held
     const {closedThrough,through,outlook}=statement
     const {creditedJpy,debitedJpy,matchedJournals,corrections}=bank
     const {differenceJpy,maximumTiedJpy,negativeDays}=funding.position
@@ -405,7 +415,7 @@ function financeReview(terms:NonNullable<ReceiptCheck['paymentConditions']>,
 }
 
 async function inspectCase(db:SupabaseClient,target:string|FundingSelection,today:string,
-  reader:CashPositionReader|null,finance:boolean,freshness?:CashFreshness,resolve?:CaseFundingResolver,invoice?:InvoiceCheck){
+  reader:CashPositionReader|null,finance:boolean,freshness?:CashFreshness,resolve?:CaseFundingResolver,proof?:CashCheck){
   const unknown={state:'unverified',position:null} as const
   try{
     const selected=typeof target==='string'?{id:target,order:null}:{...target}
@@ -414,6 +424,8 @@ async function inspectCase(db:SupabaseClient,target:string|FundingSelection,toda
     // Only a live close must match the application's Japanese day. The
     // retained ledger can still report yesterday on both reads. Its clock
     // does not certify the database date or replace the receipt check.
+    const invoice=proof&&'received' in proof?proof:undefined
+    const calendar=proof&&'calendar' in proof?proof.calendar:undefined
     const openingDay=freshness||resolve?todayInJapan():null
     const onDay=()=>openingDay===null||(openingDay===today&&todayInJapan()===today)
     const withFunding=reader instanceof CashPositionReader || !!resolve
@@ -443,7 +455,7 @@ async function inspectCase(db:SupabaseClient,target:string|FundingSelection,toda
       !customer.reports.some(r=>r.status==='pending') && binding.fullyReceived && onDay()){
       if(resolve && typeof window==='undefined'){
         selectedSource=await fundingSource(db,binding,key=>
-          !invoice||same(invoice.key,key)?resolve(key):Promise.resolve(null))
+          !invoice||same(invoice.key,key)?resolve(key):Promise.resolve(null),calendar)
         reader=selectedSource?.reader??null
         freshness=selectedSource?.current
       }
@@ -465,14 +477,15 @@ async function inspectCase(db:SupabaseClient,target:string|FundingSelection,toda
     const orders=await (final??finish())
     // The last independent close can finish after #9's own recheck.
     if(final && selectedSource)await selectedSource.recheckAssignment()
-    if(closing && (!closing.active() || (selectedSource && !selectedSource.active()) || !onDay())){
+    const changedDay=closing&&selectedSource?.day&&!(await selectedSource.day.recheck().catch(()=>false))
+    if(closing && (changedDay || !closing.active() || (selectedSource && !selectedSource.active()) || !onDay())){
       bank=null
       funding=unknown
       closing=null
     }
-    if(invoice&&closing&&selectedSource){
+    if(proof&&closing&&selectedSource){
       const source=selectedSource,close=closing
-      invoice.watch(()=>close.active()&&source.active()&&onDay())
+      proof.watch(()=>close.active()&&source.active()&&onDay())
     }
     // The final independent bank read can finish after the case recheck.
     if(typeof target!=='string')check(same(target,selected),reason)

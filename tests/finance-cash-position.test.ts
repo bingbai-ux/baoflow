@@ -1196,6 +1196,12 @@ test('O09 | 担当管理者だけが訂正仕訳・試算表の残高と同じ�
   assert.deepEqual([revoked.statement,revoked.review?.bank,revoked.funding,reads],[null,null,unknown,2])
 })
 
+function invoiceDay(){
+  return {key:{clientId,dealId,agreementId,seq,actorId:officer.actorId,companyId,
+    invoiceId:'inv',approvalId:'approved',agreementRevision:'D1'},databaseDay:'2027-01-10',
+    observedAt:'2027-01-10T03:00:00Z',invalidated:new AbortController().signal}
+}
+
 test('O09/K07 | 案件だけを選び、当日の管理者に締め・実績・見込みを別々に返す。別帳簿・失効は保留',async t=>{
   t.mock.timers.enable({apis:['Date'],now:Date.parse('2027-01-10T03:00:00Z')})
   const {bank,close,closing}=await currentCase(null,3,scheduled)
@@ -1206,7 +1212,9 @@ test('O09/K07 | 案件だけを選び、当日の管理者に締め・実績・�
     return {key,reader,invalidated:stop.signal,freshness:{closing,nowMs:Date.now,current:async()=>trial}}
   }
   const rows=financeCase(),{db}=caseConnection(rows)
-  const review=bindCaseCashReview(db,resolve)
+  let samples=0
+  const calendar={async sample(){samples++;return invoiceDay()}}
+  const review=bindCaseCashReview(db,resolve,calendar)
   const held={state:'held',close:null,actual:null,outlook:null,canPay:false,canPost:false}
   for(const role of ['sales','client']){
     rows.profiles[0].role=role
@@ -1216,13 +1224,28 @@ test('O09/K07 | 案件だけを選び、当日の管理者に締め・実績・�
   rows.deals[0].sales_user_id='other'
   assert.deepEqual(await review(dealId),held)
   rows.deals[0].sales_user_id=officer.actorId
-  assert.equal(reads,0)
+  assert.deepEqual(await bindCaseCashReview(db,resolve)(dealId),held)
+  assert.deepEqual([reads,samples],[0,0])
   const expected={state:'read',close:{asOf:'2027-01-10',closedThrough:issued.closedThrough,through:issued.through},
     actual:{creditedJpy:2745,debitedJpy:1950,differenceJpy:795,maximumTiedJpy:598,negativeDays:3,matchedJournals:3,corrections:1},
     outlook:{through:'2027-01-15',openingDifferenceJpy:795,receiptsJpy:600,paymentsJpy:1250,
       differenceJpy:145,maximumTiedJpy:455},canPay:false,canPost:false}
   assert.deepEqual(await review(dealId),expected)
-  assert.deepEqual(await bindCaseCashReview(db,null)(dealId),held)
+  assert.equal(samples,2)
+  assert.deepEqual(await bindCaseCashReview(db,null,calendar)(dealId),held)
+  for(const change of ['day','revocation']){
+    const prior=new AbortController()
+    let observations=0
+    const changed=bindCaseCashReview(db,resolve,{async sample(){
+      if(++observations===1)return {...invoiceDay(),invalidated:prior.signal}
+      if(change==='day')return {...invoiceDay(),databaseDay:'2027-01-09'}
+      prior.abort()
+      return invoiceDay()
+    }})
+    assert.deepEqual(await changed(dealId),held)
+    assert.equal(observations,2)
+  }
+  assert.deepEqual(await review(dealId),expected)
   const control=issued.totals.outlook!
   for(const change of [{companyId:'other'},{officeId:'other'},{fundingId:'other'},{from:'2027-01-08'}]){
     trial={...issued,totals:{...issued.totals,outlook:{...control,...change}}}
@@ -1232,7 +1255,7 @@ test('O09/K07 | 案件だけを選び、当日の管理者に締め・実績・�
   const settled=await currentCase()
   const history=new CashPositionReader(identity,settled.bank)
   const actual=bindCaseCashReview(db,async key=>({key,reader:history,invalidated:stop.signal,
-    freshness:{closing:settled.closing,nowMs:Date.now,current:async()=>settled.close}}))
+    freshness:{closing:settled.closing,nowMs:Date.now,current:async()=>settled.close}}),calendar)
   assert.deepEqual(await actual(dealId),{...expected,outlook:null})
   // Only an independent, complete zero-row schedule and cleared trial
   // balances allow the posted amount to carry through the forecast horizon.
@@ -1249,7 +1272,7 @@ test('O09/K07 | 案件だけを選び、当日の管理者に締め・実績・�
   assert.deepEqual(await actual(dealId),held)
   t.mock.timers.setTime(Date.parse(issued.validUntil))
   const expired=bindCaseCashReview(db,async key=>({key,reader,invalidated:new AbortController().signal,
-    freshness:{closing,nowMs:Date.now,current:async()=>issued}}))
+    freshness:{closing,nowMs:Date.now,current:async()=>issued}}),calendar)
   assert.deepEqual(await expired(dealId),held)
 })
 
@@ -1261,7 +1284,8 @@ test('O09/K07 | 担当の最終確認中に同額の訂正版を再照会した�
   let reads=0,active=first
   const {db}=caseConnection(financeCase())
   const review=bindCaseCashReview(db,async key=>({key,reader,invalidated:guard.signal,
-    freshness:{closing:active.closing,nowMs:Date.now,async current(){reads++;return withSchedule(active.close)}}}))
+    freshness:{closing:active.closing,nowMs:Date.now,async current(){reads++;return withSchedule(active.close)}}}),
+    {sample:async()=>invoiceDay()})
   const login=db.auth.getUser.bind(db.auth)
   let latest:Awaited<ReturnType<typeof review>>|undefined
   db.auth.getUser=async()=>{
