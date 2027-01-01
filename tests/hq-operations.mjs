@@ -1,5 +1,5 @@
 // BAO_TEST_STACK=isolated node --import tsx tests/hq-operations.mjs
-// Two local logins and the existing #9 transfer. Only the roster and receipt
+// Three local logins and the existing #9 transfer. Only the roster and receipt
 // are synthetic. No browser, dispatch, or durable receipt service is used.
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
@@ -70,14 +70,15 @@ async function exercise(workdir){
       await checked(admin.from('profiles').update({role:'sales',display_name:name,client_id:null}).eq('id',user.id))
       return {id:user.id,name,login}
     }
+    const sales=await staff('検証用 案件営業')
     const previous=await staff('検証用 旧担当'),replacement=await staff('検証用 新担当')
-    assert.notEqual(previous.id,replacement.id)
+    assert.equal(new Set([sales.id,previous.id,replacement.id]).size,3)
     await checked(admin.from('clients').insert({id:clientId,company_name:'検証用 社内引継ぎ'}))
     await checked(admin.from('deals').insert({id:dealId,deal_code:'O05-'+dealId.slice(0,8),
-      deal_name:'合成 紙カップの確認',client_id:clientId,sales_user_id:previous.id,waiting_on:'us'}))
-    return {previous,replacement}
+      deal_name:'合成 紙カップの確認',client_id:clientId,sales_user_id:sales.id,waiting_on:'us'}))
+    return {sales,previous,replacement}
   }
-  const {previous,replacement}=await seed()
+  const {sales,previous,replacement}=await seed()
   /** @param {typeof previous} person */
   async function login(person){
     const db=client(status.ANON_KEY)
@@ -95,28 +96,37 @@ async function exercise(workdir){
     await identify()
     return {db,identify}
   }
-  const old=await login(previous),next=await login(replacement)
-  /** @param {typeof old.db} db */
+  const operator=await login(sales),old=await login(previous),next=await login(replacement)
+  /** @param {typeof operator.db} db */
   const read=db=>checked(db.rpc('phase1_handoff_details',{p_deal_id:dealId,p_audience:'staff',p_before:null}))
   /** @param {string} id @param {import('../src/lib/handoffs/types.ts').HandoffInput} input */
   async function apply(id,input){
-    const result=await checked(old.db.rpc('phase1_handoff_apply',{p_deal_id:dealId,p_request_id:id,p_input:input}))
+    const result=await checked(operator.db.rpc('phase1_handoff_apply',{p_deal_id:dealId,p_request_id:id,p_input:input}))
     assert.deepEqual(result,{ok:true,replayed:false})
   }
   /** @param {number} days */
   const deadline=days=>new Date(Date.now()+days*86400000).toISOString().slice(0,19)+'+00:00'
-  const dueAt=deadline(2),action='紙カップの入数を確認'
+  const dueAt=deadline(2),originalDue=deadline(1),action='紙カップの入数を確認'
   // Independent roster fact, specified before the RPC, never copied from the response.
   const assignment=Object.freeze({state:'pending',clientId,dealId,threadId,taskId,dueAt,
-    ownerId:replacement.id,salesId:previous.id,requestId:uuid(),revision:'synthetic-roster-1'})
+    ownerId:replacement.id,salesId:sales.id,requestId:uuid(),revision:'synthetic-roster-1'})
+  // The case salesperson issues the #9 transfer. Neither the former
+  // owner nor the replacement authorizes it. An independent synthetic
+  // personnel record links that transfer to the new personal receipt.
+  const transfer=Object.freeze({kind:'transfer',taskId:threadId,evidence:'合成 社内作業の担当交替',action,
+    party:'us',ownerId:replacement.id,importance:'review',dueAt})
+  const absent=Object.freeze({state:'absent',dealId,clientId,salesId:sales.id,ownerId:previous.id,
+    taskId:threadId,threadId,dueAt:originalDue,revision:'synthetic-absence-1',requestId:taskId,
+    operatorId:sales.id,transfer})
+  const origin=new AbortController()
   await apply(threadId,{kind:'add',subject:'deal',subjectId:dealId,dependsOn:null,action:'紙カップの規格を確認',
-    party:'us',ownerId:previous.id,importance:'review',dueAt:deadline(1)})
-  const before=await read(old.db)
+    party:'us',ownerId:previous.id,importance:'review',dueAt:originalDue})
+  const before=await read(operator.db)
   assert.equal(before.tasks.length,1)
   assert.equal(before.tasks[0].id,threadId)
   assert.equal(before.tasks[0].ownerId,previous.id)
-  await apply(taskId,{kind:'transfer',taskId:threadId,evidence:'合成 社内作業の担当交替',action,
-    party:'us',ownerId:replacement.id,importance:'review',dueAt})
+  assert.equal((await operator.identify()).actor,absent.operatorId)
+  await apply(taskId,transfer)
   const baseline=await read(next.db)
   assert.equal(baseline.recent.length,1)
   assert.equal(baseline.tasks.length,1)
@@ -124,6 +134,12 @@ async function exercise(workdir){
   assert.equal(prior.id,threadId)
   assert.equal(prior.ownerId,previous.id)
   assert.equal(prior.outcome,'transfer')
+  assert.equal(prior.dueAt,absent.dueAt)
+  assert.equal(prior.evidence,transfer.evidence)
+  assert.equal(active.importance,transfer.importance)
+  assert.notEqual(absent.operatorId,prior.ownerId)
+  assert.equal(absent.operatorId,assignment.salesId)
+  assert.notEqual(absent.operatorId,active.ownerId)
   assert.equal(prior.closedAt,active.openedAt)
   assert.equal(active.threadId,threadId)
   assert.equal(active.id,taskId)
@@ -134,10 +150,10 @@ async function exercise(workdir){
   assert.equal(baseline.summary.next.id,taskId)
 
   // Only the replacement can supply the #9 projection during a personal take.
-  /** @param {typeof old.db} db */
+  /** @param {typeof operator.db} db */
   async function work(db){
     const current=await checked(db.from('deals').select('id,client_id,sales_user_id,updated_at,archived_at')
-      .eq('id',dealId).eq('sales_user_id',previous.id).is('archived_at',null).single())
+      .eq('id',dealId).eq('sales_user_id',sales.id).is('archived_at',null).single())
     const details=await read(db)
     const orders=await db.from('factory_purchase_orders').select('id',{count:'exact',head:true})
       .eq('deal_id',dealId).eq('status','ordered').not('snapshot->>spec_revision','is',null)
@@ -153,13 +169,19 @@ async function exercise(workdir){
   /** @type {Receipt|'none'} */
   let receipt='none'
   let writes=0
-  /** @param {typeof old} session */
+  /** @param {typeof operator} session */
   function bind(session){
     /** @type {import('../src/lib/growth/operations-inbox.ts').OperationsHandoffOwner} */
     const roster={
       async current(actor,id){
-        if(id!==dealId||actor!==(await session.identify()).actor)return null
+        if(id!==dealId||actor!==(await session.identify()).actor||
+          (actor!==sales.id&&actor!==replacement.id))return null
         return {assignment,receipt,revoked}
+      },
+      async replacement(actor,id){
+        if(id!==dealId||actor!==(await session.identify()).actor||
+          (actor!==sales.id&&actor!==replacement.id))return null
+        return {link:{absent,recipient:assignment},revoked:origin.signal}
       },
       async transaction(actor,id,run){
         const original=await roster.current(actor,id)
@@ -183,14 +205,24 @@ async function exercise(workdir){
     }
     return connectOperationsHandoff(roster,session.identify)
   }
-  const sender=bind(old),receiver=bind(next)
+  const sender=bind(operator),retired=bind(old),receiver=bind(next)
   const waiting=await sender.handoff(dealId)
   internal(waiting,'pending')
   assert.ok(!('version' in waiting)&&waiting.next?.owner===replacement.name)
   const offer=await receiver.handoff(dealId)
   internal(offer,'take')
   assert.ok(offer.status==='take'&&offer.next.reassigned&&offer.next.work===action&&offer.next.takenAt===null)
-  const take=Object.freeze({kind:'take',version:offer.version})
+  // The predecessor's closure is not a receipt from the new owner.
+  const former=await retired.lookupReplacement(dealId)
+  assert.ok(former.status==='hold'&&former.reason==='access'&&former.next===null)
+  const pending=await sender.lookupReplacement(dealId)
+  internal(pending,'pending')
+  assert.ok(pending.status==='pending'&&pending.next.reassigned&&pending.next.takenAt===null&&
+    pending.next.firstResponseMinutes===null&&!('version' in pending)&&!('work' in pending.next))
+  const linked=await receiver.lookupReplacement(dealId)
+  internal(linked,'take')
+  assert.ok(linked.status==='take'&&linked.version===offer.version&&linked.next.reassigned)
+  const take=Object.freeze({kind:'take',version:linked.version})
   internal(await sender.confirmHandoff(dealId,take),'hold')
   assert.equal(writes,0)
   internal(await receiver.confirmHandoff(dealId,take),'received')
@@ -198,12 +230,17 @@ async function exercise(workdir){
   const received=await reopened.handoff(dealId)
   internal(received,'taken')
   assert.ok(received.next?.takenAt&&received.next.action===action&&received.next.owner===replacement.name)
+  const after=await reopened.lookupReplacement(dealId)
+  internal(after,'taken')
+  assert.ok(after.status==='taken'&&after.next.reassigned&&after.next.takenAt===received.next.takenAt&&
+    after.next.firstResponseMinutes===null)
+  internal(await retired.lookupReplacement(dealId),'hold')
   internal(await reopened.confirmHandoff(dealId,take),'hold')
   assert.equal(writes,1)
-  const confirmed=await sender.handoff(dealId)
+  const confirmed=await sender.lookupReplacement(dealId)
   internal(confirmed,'taken')
   assert.ok(confirmed.next?.takenAt===received.next.takenAt&&confirmed.next.action==='現在の担当者に進捗を確認')
-  assert.deepEqual(await read(old.db),baseline)
+  assert.deepEqual(await read(operator.db),baseline)
 }
 
 const sandbox=startSandbox()
@@ -215,4 +252,4 @@ try{
 }finally{
   sandbox.close()
 }
-console.log('PASS O05 local logins / #9 internal transfer / synthetic roster and one synthetic receipt only')
+console.log('PASS O05 three local logins / #9 sales transfer / prior owner held / synthetic absence assignment / one personal receipt after fresh lookup')
