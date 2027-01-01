@@ -80,6 +80,7 @@ function ExampleCase({reset}:{reset:()=>void}){
       if(!permission.current())throw Error()
       if(state==='reviewed'){
         const linked=await sample.flow.handoff(sales,event.eventId)
+        if(stopped.current)return
         if(linked.leadId!==event.sourceId||linked.version!==event.revision||!permission.current())throw Error()
         show('plan')
       }else if(state==='plan'){
@@ -138,7 +139,7 @@ function ExampleCase({reset}:{reset:()=>void}){
           <p className="proposal-muted">社内の対応予定です。成約や注文としては扱いません。</p>
         </>}
         {state==='unknown'&&example&&<p role="alert">原稿の第{example.draft.revision}版は社内引取済み・未送信です。予定は再登録せず、元の受付を確認してください。</p>}
-        {state==='changed'&&<p role="alert">前の担当者は原稿を開けません。相談の記録で現在の担当者を確認してください。</p>}
+        {state==='changed'&&<p role="alert">この相談は別の担当者に移りました。原稿の引取と予定の記録はできません。</p>}
         {state==='unavailable'&&<p role="alert">相談記録で担当者、連絡の許可と最新の審査結果を確認してください。</p>}
         {state==='stopped'&&<p className="proposal-muted">この連絡先への案内を停止し、原稿を非表示にしました。相談の記録で停止状況を確認できます。</p>}
         {error&&<p role="alert">{error}</p>}
@@ -157,9 +158,9 @@ function ExampleCase({reset}:{reset:()=>void}){
           <dt>原稿</dt><dd>{ready?'審査済み':hand||state==='unknown'||saved?'社内引取済み':'利用保留'}</dd>
           <dt>お客様への送信</dt><dd>なし</dd></dl>
         {example&&<details><summary>確認できていないこと</summary><p>必要数量・希望納期・金額・製造条件は未確定です。</p></details>}
-        {(ready||hand)&&<details><summary>応答の中断・担当変更を試す</summary>
-          <label className="proposal-help" style={{display:'flex',alignItems:'center',minHeight:44,gap:8}}>
-            <input type="checkbox" checked={lost} onChange={e=>simulate(e.target.checked)}/>記録時に応答を中断</label>
+        {pending&&<details><summary>{state==='unknown'?'担当が変わった場合を試す':'応答の中断・担当変更を試す'}</summary>
+          {state!=='unknown'&&<label className="proposal-help" style={{display:'flex',alignItems:'center',minHeight:44,gap:8}}>
+            <input type="checkbox" checked={lost} onChange={e=>simulate(e.target.checked)}/>記録時に応答を中断</label>}
           <button className="ux-secondary" onClick={()=>halt('changed')}>担当変更を試す</button>
         </details>}
       </aside>
