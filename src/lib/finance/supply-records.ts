@@ -1,7 +1,10 @@
 // Server-side adapter for readCurrentOrderSupply. Each owner returns the
 // scope read from its own source, not a copy of the caller's lookup key.
-import { amount, check, id, isoDay, stableSnapshot } from './check'
-import type { PurchaseReplenishmentReader } from './replenishment'
+import type { SupabaseClient } from '@supabase/supabase-js'
+import { readPages } from '../supabase/read-pages'
+import { amount, check, id, instantNs, isoDay, stableSnapshot } from './check'
+import { readCurrentOrderSupply } from './delivery-balance'
+import type { InboundItem, PurchaseReplenishmentReader } from './replenishment'
 import { matchesStockMaster, sameHolding } from './warehouse'
 
 type Report=NonNullable<Awaited<ReturnType<PurchaseReplenishmentReader['current']>>>
@@ -17,7 +20,7 @@ export interface SupplyRecords {
   permission:Read<Pick<Report,'buyer'|'authority'|'stopped'>>
   catalog:Read<Pick<Report,'adopted'|'master'|'offer'>>
   warehouse:Read<Pick<Report,'count'|'links'>>
-  inbound:Read<Pick<Report,'ordersVerified'>&Pick<Plan,'arrivals'>>
+  inbound:Read<Pick<Report,'ordersVerified'|'itemLines'>&Pick<Plan,'arrivals'>>
   usage:Read<Pick<Report,'signal'>&Pick<Plan,'history'>>
   planning:Read<Omit<Plan,'history'|'arrivals'>>
 }
@@ -46,10 +49,10 @@ export function createSupplyReader(from:string,records:SupplyRecords):PurchaseRe
         a.itemId===key.itemId && a.specRevision===key.specRevision && a.unit===key.unit && a.record &&
         id(a.consentId) && amount(a.consentRevision,1) && id(a.evidenceId) && id(a.locationId) &&
         amount(a.fromMs) && amount(a.untilMs) && a.fromMs<=now && now<a.untilMs,reason)
-      const [{adopted,master,offer},{count,links},{ordersVerified,arrivals},plan]=await Promise.all([
+      const [{adopted,master,offer},{count,links},{ordersVerified,arrivals,itemLines},plan]=await Promise.all([
         read(records.catalog),read(records.warehouse),read(records.inbound),read(records.planning),
       ])
-      check(ordersVerified===true && Array.isArray(arrivals) && Array.isArray(links) &&
+      check(ordersVerified===true && Array.isArray(arrivals) && arrivals.every(row=>sameHolding(a,row)) && Array.isArray(links) &&
         count?.verified===true && amount(count.quantity) && plan.consentActive===true &&
         plan.consentId===a.consentId && [plan,count,adopted].every(row=>sameHolding(a,row)) &&
         matchesStockMaster(master,offer) && adopted.orderId===key.orderId && adopted.variantId===key.variantId &&
@@ -59,7 +62,58 @@ export function createSupplyReader(from:string,records:SupplyRecords):PurchaseRe
       check(!invalidated.aborted && signal && Array.isArray(history) && Date.now()<a.untilMs &&
         stableSnapshot(purchase)===stamp,reason)
       return {source:'record',purchase:key,invalidated,stopped,buyer,authority:a,adopted,master,offer,
-        count,links,ordersVerified,signal,plan:{...plan,history,arrivals}}
+        count,links,ordersVerified,itemLines,signal,plan:{...plan,history,arrivals}}
     }catch{return null}
   }}
+}
+
+type Arrival=Plan['arrivals'][number]
+type Confirmation=Omit<Arrival,'status'|'quantity'|'eta'> & {lineId:string}
+export type PurchaseSupplyRecords=Omit<SupplyRecords,'inbound'> & {
+  // #9 has the scheduled date and quantity, but neither a confidence
+  // assessment nor evidence that no other order is still outstanding.
+  receiving:Read<{ordersVerified:boolean;confirmations:readonly Confirmation[]}>
+}
+
+// Start at the assigned PO, not a caller-selected item. The forward read
+// already reconciles customer inspections, goods received and postings.
+// Check the reverse item links here: a different PO could otherwise add
+// an open shipment without changing this PO or the posted stock version.
+export function readPurchaseSupply(db:SupabaseClient,dealId:string,orderId:string,from:string,
+  records:PurchaseSupplyRecords){
+  const reader=createSupplyReader(from,{
+    permission:p=>records.permission(p),catalog:p=>records.catalog(p),warehouse:p=>records.warehouse(p),
+    usage:p=>records.usage(p),planning:p=>records.planning(p),
+    async inbound(purchase){
+      const proof=await records.receiving({...purchase})
+      check(proof && !proof.invalidated.aborted && stableSnapshot(proof.purchase)===stableSnapshot(purchase) &&
+        proof.record.ordersVerified===true && Array.isArray(proof.record.confirmations),reason)
+      const confirmations=structuredClone(proof.record.confirmations)
+      const remaining=new Map(confirmations.map(c=>[c.lineId,c]))
+      check(remaining.size===confirmations.length,reason)
+      const lines=await readPages<InboundItem>((start,end)=>db.from('inbound_shipment_items')
+        .select('id,item_id,shipment_id,quantity_unit,expected_quantity,received_quantity,received_cartons,'+
+          'inbound_shipments(id,client_id,deal_id,purchase_order_id,status,updated_at,eta_date)',{count:'exact'})
+        .eq('item_id',purchase.itemId).order('id').range(start,end).returns<InboundItem[]>())
+      check(!lines.error && lines.rows.length>0 && !proof.invalidated.aborted,reason)
+      const arrivals:Arrival[]=[]
+      for(const row of lines.rows){
+        const plan=row.inbound_shipments
+        check(id(row.id) && row.item_id===purchase.itemId && row.quantity_unit===purchase.unit &&
+          plan && plan.id===row.shipment_id && plan.client_id===purchase.clientId &&
+          plan.deal_id===dealId && plan.purchase_order_id===orderId,reason)
+        if(plan.status==='received'||plan.status==='cancelled')continue
+        const c=remaining.get(row.id)
+        check(plan.status==='in_transit' && c && c.shipmentId===plan.id && c.orderId===orderId &&
+          plan.updated_at && instantNs(c.updatedAt)===instantNs(plan.updated_at) && amount(row.expected_quantity,1) &&
+          plan.eta_date && isoDay(plan.eta_date) && plan.eta_date>=purchase.asOf &&
+          (c.confidence==='confirmed'||c.confidence==='tentative'),reason)
+        remaining.delete(row.id)
+        arrivals.push({...c,quantity:row.expected_quantity,eta:plan.eta_date,status:'in_transit'})
+      }
+      check(!remaining.size,reason)
+      return {purchase:proof.purchase,invalidated:proof.invalidated,record:{ordersVerified:true,arrivals,itemLines:lines.rows}}
+    },
+  })
+  return readCurrentOrderSupply(db,dealId,orderId,reader)
 }

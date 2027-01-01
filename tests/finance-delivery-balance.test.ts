@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { readCurrentOrderSupply, readDeliveryBalance, readOrderStock, readOrderStockByPurchase, readOrderSupplyByPurchase } from '../src/lib/finance/delivery-balance'
-import { createSupplyReader } from '../src/lib/finance/supply-records'
+import { createSupplyReader, readPurchaseSupply, type SupplyRecords } from '../src/lib/finance/supply-records'
 import { carton, paperCup } from './fixtures/standard-cup'
 
 const uuid=(n:number)=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0')
@@ -242,7 +242,7 @@ const supply=(db:SupabaseClient)=>readOrderSupplyByPurchase(db,ref.dealId,uuid(4
 
 test('担当発注から補充を再照会。実消費の増加、入荷遅延と確度、予約取消、出庫推定と許諾を分ける',async t=>{
   t.mock.timers.enable({apis:['Date'],now:Date.parse(today+'T01:00:00Z')})
-  const {data,transit,actor,selected}=partialSupply()
+  const {data,transit,actor,selected,line}=partialSupply()
   const subject={clientId:ref.clientId,sku:paperCup.sku,specRevision:'spec',packingRevision:carton.packingRevision,unit:'個'} as const
   const holding={...subject,itemId:selected.id,locationId:'warehouse'}
   const buyer={clientId:ref.clientId,role:'client',actorId:'buyer'} as const
@@ -263,7 +263,7 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
       quantity:i?used:4,consentId:'grant',evidenceId:i?'second':'first',source:'pos' as const}))
     return {signal,history}
   }
-  const reader=createSupplyReader(received,{
+  const sources:SupplyRecords={
     permission:async purchase=>({purchase,invalidated,record:{buyer,stopped:false,
       authority:{...holding,actorId:buyer.actorId,salesId:actor,purpose:'replenishment',record:entries().signal,
         consentId:'grant',consentRevision:1,active:allowed,scope:'stock-item',evidenceId:'usage',
@@ -280,7 +280,71 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
       consentActive:true,leadDays:{approval:0,artwork:0,production:1,inspection:0,freight:0,customs:0,local:1,buffer:0},
       safetyUnits:4,warningDays:7,coverDays:2,minimumUnits:4,multiple:4}}),
     async usage(purchase){usageReads++;return {purchase,invalidated,record:entries()}},
+  }
+  await t.test('O10/O11 発注から品目を逆引きし、直送・入庫・実棚・消費を分けて照会',async()=>{
+    const purchase={...ref,salesId:actor,orderId:uuid(4),agreementRevision:'rev',variantId:'cup',specRevision:'spec',
+      itemId:selected.id,updatedAt:selected.updatedAt,unit:'個',asOf:today,from:received}
+    // No ETA or quantity in the external confirmation. Both are owned by #9.
+    const confirmed={...holding,orderId:uuid(4),shipmentId:transit.id,lineId:line.id,
+      updatedAt:transit.updated_at,confidence:'confirmed' as const}
+    const approvals={ordersVerified:true,confirmations:[confirmed]}
+    const owners={...sources,receiving:async()=>({purchase,invalidated,record:approvals})}
+    const indexed=()=>structuredClone({...data,inbound_shipment_items:data.inbound_shipments.flatMap(
+      p=>p.inbound_shipment_items.map(item=>({...item,inbound_shipments:p})))})
+    const inspect=async(x=indexed(),hook?:Hook,viewer=actor)=>{
+      const source=local(x,hook,viewer)
+      const result=await readPurchaseSupply(source.db,ref.dealId,uuid(4),received,owners)
+      assert.ok(source.requests.every(q=>q.method==='GET' && !/email|phone|bank|destination|note/.test(q.fields)))
+      return {result,requests:source.requests}
+    }
+    const original=indexed(),before=structuredClone(original)
+    const {result,requests}=await inspect(original)
+    assert.equal(result.state,'read')
+    const {direct,stock,replenishment:p}=result
+    assert.ok(p)
+    assert.deepEqual([direct.accepted,direct.resolvedDefects,stock.received,stock.outbound,p.onHand,
+      p.counted,p.reserved,p.available,p.usage.consumed,p.quantity,p.canOrder,p.canSend],
+      [60,1,30,10,20,20,4,16,8,8,false,false])
+    assert.deepEqual(p.arrivals,[{quantity:10,eta:'2027-01-08',confidence:'confirmed'}])
+    assert.doesNotMatch(JSON.stringify(result),/00000000-|actorId|shipmentId|consentId|evidenceId/)
+    assert.deepEqual(original,before)
+    for(const table of ['inbound_shipments','inbound_shipment_items','fulfillment_inspections','inventory_transactions'])
+      assert.equal(requests.filter(q=>q.table===table).length,2)
+    const held={state:'held'}
+    const reads=usageReads
+    assert.deepEqual((await inspect(indexed(),undefined,uuid(92))).result,held)
+    for(const field of ['client_id','deal_id','purchase_order_id'] as const){
+      const mixed=indexed(),extra=structuredClone(mixed.inbound_shipment_items[1])
+      extra.id=uuid(88)
+      extra.shipment_id=extra.inbound_shipments.id=uuid(89)
+      extra.inbound_shipments[field]=uuid(90)
+      mixed.inbound_shipment_items.push(extra)
+      assert.deepEqual((await inspect(mixed)).result,held,field)
+    }
+    approvals.ordersVerified=false
+    assert.deepEqual((await inspect()).result,held)
+    approvals.ordersVerified=true
+    confirmed.updatedAt='2027-01-06T11:00:00.000001Z'
+    assert.deepEqual((await inspect()).result,held)
+    confirmed.updatedAt=transit.updated_at
+    purchase.agreementRevision='previous'
+    assert.deepEqual((await inspect()).result,held)
+    purchase.agreementRevision='rev'
+    assert.equal(usageReads,reads)
+    const changed=indexed()
+    changed.inbound_shipment_items[1].expected_quantity=11
+    assert.deepEqual((await inspect(changed)).result,held)
+    for(const table of ['fulfillment_inspections','factory_purchase_orders','inbound_shipment_items']){
+      const copy=indexed()
+      assert.deepEqual((await inspect(copy,(name,n)=>{
+        if(name!==table||n!==2)return
+        if(name==='fulfillment_inspections')copy.fulfillment_inspections[0].id=copy.shipment_customer_receipts[0].id='other'
+        else if(name==='factory_purchase_orders')copy.factory_purchase_orders[0].snapshot.agreement_revision='v2'
+        else copy.inbound_shipment_items[0].id=uuid(95)
+      })).result,held,table)
+    }
   })
+  const reader=createSupplyReader(received,sources)
   const read=async(hook?:Hook)=>{
     const source=local(data,hook,actor)
     const result=await readCurrentOrderSupply(source.db,ref.dealId,uuid(4),reader)

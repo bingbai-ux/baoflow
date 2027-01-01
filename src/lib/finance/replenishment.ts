@@ -12,6 +12,10 @@ type Purchase=OrderRef & Readonly<{
   itemId:string;updatedAt:string;unit:string;asOf:string;from:string
 }>
 type Incoming=Arrival & Readonly<{shipmentId:string;updatedAt:string;status:'in_transit'}>
+type Shipment=PurchaseRegister['plans'][number]
+export type InboundItem=Shipment['inbound_shipment_items'][number] & {
+  inbound_shipments:Pick<Shipment,'id'|'client_id'|'deal_id'|'purchase_order_id'|'status'|'updated_at'|'eta_date'>|null
+}
 type Evidence=Pick<ReorderSource,'offer'|'stopped'|'ordersVerified'> & Readonly<{
   source:'synthetic';purchase:Purchase;buyer:ClientScope;master:Balance['master']
   count:Balance['holding'] & {verified:boolean;evidenceId:string;quantity:number;asOf:string;updatedAt:string}
@@ -37,7 +41,7 @@ export interface PurchaseReplenishmentReader {
   source:'record'
   from:string
   current(purchase:Purchase):Promise<(Omit<Evidence,'source'> & Readonly<{
-    source:'record';invalidated:AbortSignal
+    source:'record';invalidated:AbortSignal;itemLines?:readonly InboundItem[]
     adopted:Balance['holding'] & Readonly<{
       orderId:string;variantId:string;productReference:string;packingReference:string
     }>
@@ -112,6 +116,15 @@ export async function prepareReplenishment(reader:SupplyReader,ref:Purchase,regi
     check(row?.source==='record' && row.invalidated instanceof AbortSignal && !row.invalidated.aborted,reason)
     const {invalidated,...data}=row
     guards.push(invalidated)
+    if(data.itemLines!==undefined){
+      // Compare the complete membership, including posted and cancelled
+      // lines. Neither a balanced total nor a matching ETA identifies a PO.
+      const expected=register.plans.flatMap(({id,client_id,deal_id,purchase_order_id,status,updated_at,eta_date,
+        inbound_shipment_items})=>inbound_shipment_items.filter(line=>line.item_id===ref.itemId)
+        .map(line=>({...line,inbound_shipments:{id,client_id,deal_id,purchase_order_id,status,updated_at,eta_date}})))
+      const byId=(a:InboundItem,b:InboundItem)=>a.id.localeCompare(b.id)
+      check(stableSnapshot(expected.sort(byId))===stableSnapshot([...data.itemLines].sort(byId)),reason)
+    }
     const {adopted,master,plan}=data
     check(sameHolding(adopted,plan) && adopted.orderId===ref.orderId && adopted.variantId===ref.variantId &&
       adopted.productReference===master.product.basis.reference &&
