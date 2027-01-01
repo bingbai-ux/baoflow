@@ -240,8 +240,7 @@ export function trialStorage(issued,priceRevision,clientId,packing,payloadGrams)
 // terms. The current stock supplies none of those and cannot issue a draft.
 async function stockComparison({client,staff,scope,master,itemId,resolve,declarations}){
   const {randomUUID}=await import('node:crypto')
-  const {bindCustomerCheckout}=await import('../src/lib/commerce/customer-checkout.ts')
-  const {portalReader}=await import('../src/lib/commerce/portal-checkout.ts')
+  const {bindPortalCheckout}=await import('../src/lib/commerce/portal-checkout.ts')
   const {actorId,clientId}=scope
   const {data,error}=await staff.rpc('create_project_v1',{p_request_id:randomUUID(),
     p_payload:{client_id:clientId,deal_name:'隔離 紙カップの保管比較'}})
@@ -260,7 +259,7 @@ async function stockComparison({client,staff,scope,master,itemId,resolve,declara
     design,catalogId,packingRevision,priceRevision,quoteIds:[quoteId]}
   const decision={source:'record',assignment,review:{status:'approved',purpose:'purchase',assignment,
     revision:'trial-stock-review',designs:[design],lines:[line]}}
-  const reader=portalReader({
+  const checkout=bindPortalCheckout(client,dealId,{
     async purchase(owner,id){return same(owner,scope)&&id===dealId?decision:null},
     async offer(owner,key){
       const current=await resolve(owner,itemId)
@@ -271,12 +270,13 @@ async function stockComparison({client,staff,scope,master,itemId,resolve,declara
     async readFactoryOffer(id,subject){
       return id===factoryReviewId&&same(subject,{scope,dealId})?factory:null
     },
-  })
-  const checkout=bindCustomerCheckout(()=>client,dealId,reader,null,{declarations})
+  },{declarations})
+  check(typeof checkout.readStatement==='function'&&!('statement' in checkout)&&!('accept' in checkout),
+    'the existing portal exposes only a read of this selected declaration')
   const preview=await checkout.inspect()
   check(preview.state==='approved'&&!preview.canAccept&&same(preview.items[0].quantities,[100]),
     'separate customer offer on the current stock adoption, no purchase grant')
-  const read=()=>checkout.statement(0,{kind:'read'})
+  const read=()=>checkout.readStatement(0)
   const compare=version=>checkout.compare({item:0,months:2,payment:'transfer',planId:'trial-last',
     usage:version?{savedVersion:version}:null})
   const base=await compare(null),estimate=base.rows?.[0]
