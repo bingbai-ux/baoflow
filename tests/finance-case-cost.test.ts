@@ -4,7 +4,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import type { OrderCostTarget } from '../src/lib/contracts/order-cost'
 import { accountingReview, mockAccounting, type JournalApproval, type JournalReceipt } from '../src/lib/finance/accounting'
 import type { SupplierRecords } from '../src/lib/finance/case-accounting'
-import { createCostCheckedAccounting, type CaseCostRecords, type PostedCosts } from '../src/lib/finance/case-cost'
+import { createCostCheckedAccounting, type CaseCostRecords, type CostOriginals, type PostedCosts } from '../src/lib/finance/case-cost'
 import { checkedSettlementIntent, settlementBinding } from '../src/lib/finance/settlement'
 import { reviewTransfer, type TransferDraft, type TreasuryPolicy } from '../src/lib/finance/treasury'
 
@@ -135,11 +135,23 @@ function example(){
     revision:2,postedOn:'2026-12-28',status:'posted' as const,netJpy:(i?0:700) as number|null}))
   const ledger:PostedCosts={...scope,companyId:'company',officeId:'office',statementRevision:3,kind:'cost-of-sales',
     complete:true,currency:'JPY',tax:'excluded',invalidated:costs.signal,lines:[postings[1],postings[0]]}
+  // Independent synthetic retained publications, including the replaced version.
+  const publication=new AbortController()
+  const history:CostOriginals['versions'][number][]=postings.flatMap((row,i)=>[
+    {issueId:row.quoteId+'-1',status:'issued',replaces:null,line:{...row,revision:1,
+      journalId:'old-'+row.quoteId,postedOn:'2026-12-27',netJpy:i?null:650}},
+    {issueId:row.quoteId+'-2',status:'issued',replaces:row.quoteId+'-1',line:structuredClone(row)},
+  ])
+  const originals:CostOriginals={...scope,companyId:'company',officeId:'office',statementRevision:3,
+    complete:true,kind:'cost-of-sales',currency:'JPY',tax:'excluded',publisherId:'cost-office',
+    versions:history,invalidated:publication.signal}
   const sources=new Map(orders.map(o=>[o.orderId,supplier(o.quoteId,journals.signal)]))
   const calls:string[]=[]
   const records:CaseCostRecords={sales:{revision:async()=>sale.revision,statement:async()=>sale},
+    publisher:{id:'cost-office',originals:async()=>originals},
     costs:async()=>ledger,supplier:id=>{calls.push(id);return sources.get(id)??null}}
-  return {checked:createCostCheckedAccounting(db,records),records,deal,tables,sales,costs,journals,sale,postings,calls}
+  return {checked:createCostCheckedAccounting(db,records),records,deal,tables,sales,costs,journals,sale,postings,calls,
+    ledger,history,originals,publication}
 }
 
 test('O09/G07 本人に当該発注の訂正後税抜原価のみ。並び順、確定0円、金額の欠測を区別',async()=>{
@@ -157,7 +169,10 @@ test('O09/G07 本人に当該発注の訂正後税抜原価のみ。並び順、
   for(const source of ['sale','ledger']){
     const y=example()
     if(source==='sale')y.sale.lines[1].costJpy=null
-    else y.postings[1].netJpy=null
+    else{
+      y.postings[1].netJpy=null
+      Object.assign(y.history[3].line,{netJpy:null})
+    }
     const partial=await y.checked.orderCosts(actor,target)
     assert.deepEqual(partial?.lines,[view.lines[0],{...orders[1],state:'missing',costJpy:null}])
     assert.equal(await y.checked.statement(actor,ref.dealId,period),null)
@@ -204,4 +219,67 @@ test('発注範囲・担当・版違いと訂正前の仕訳は拒否。別人�
   }
   assert.equal(await changed.checked.orderCosts(actor,target),null)
   assert.equal(old.invalidated.aborted,true)
+})
+
+test('担当管理者の2発注 | 片方の欠測から原価原本を訂正。旧結果は失効し同じ売上版でも再照会できる',async()=>{
+  const x=example()
+  x.postings[1].netJpy=null
+  Object.assign(x.history[3].line,{netJpy:null})
+  const inspect=()=>x.checked.orderCosts(actor,target)
+  const partial=await inspect()
+  assert.deepEqual(partial?.lines,[{...orders[0],state:'confirmed',costJpy:700},{...orders[1],state:'missing',costJpy:null}])
+  assert.equal(await x.checked.statement(actor,ref.dealId,period),null)
+  x.publication.abort()
+  assert.equal(partial?.invalidated.aborted,true)
+  assert.equal(await inspect(),null)
+  const live=new AbortController()
+  const corrected={...x.postings[1],revision:3,journalId:'cost-b3',postedOn:'2026-12-29',netJpy:0}
+  const next:CostOriginals={...x.originals,invalidated:live.signal,versions:[
+    {issueId:'b-3',replaces:'b-2',status:'issued',line:structuredClone(corrected)},...x.history,
+  ]}
+  x.records.publisher={id:'cost-office',originals:async()=>next}
+  x.records.costs=async()=>({...x.ledger,lines:[corrected,x.postings[0]]})
+  const verified=await inspect()
+  assert.deepEqual(verified?.lines,[partial?.lines[0],{...orders[1],state:'confirmed',costJpy:0}])
+  assert.equal(verified?.invalidated.aborted,false)
+  const statement=await x.checked.statement(actor,ref.dealId,period)
+  assert.ok(statement&&!statement.invalidated.aborted)
+  assert.doesNotMatch(JSON.stringify(verified),/publisher|issueId|journal|office|invoiceDigest|cost-b3/)
+  live.abort()
+  assert.equal(verified.invalidated.aborted,true)
+  assert.equal(statement.invalidated.aborted,true)
+  assert.equal(await inspect(),null)
+})
+
+test('原価の発行元不明・訂正の欠落や取違え・再読時の差替えでは一部も返さない',async()=>{
+  const unavailable=example()
+  unavailable.records.publisher=null
+  assert.equal(await unavailable.checked.orderCosts(actor,target),null)
+  assert.deepEqual(await unavailable.checked.inspect(actor,ref.dealId,period),{state:'held',need:'costs'})
+  assert.deepEqual(unavailable.calls,[])
+  type Example=ReturnType<typeof example>
+  const edits:((x:Example)=>void)[]=[
+    x=>x.records.publisher={id:'other',originals:async()=>x.originals},
+    x=>x.records.publisher={id:'cost-office',originals:async()=>null},
+    x=>x.history.shift(),
+    x=>x.history.push(x.history[0]),
+    x=>x.history[1]={...x.history[1],replaces:'b-1'},
+    x=>x.history[1]={...x.history[1],status:'withdrawn'},
+    x=>Object.assign(x.history[1].line,{netJpy:null}),
+    x=>Object.assign(x.originals,{directorId:'other'}),
+    x=>{
+      let reads=0
+      x.records.publisher={id:'cost-office',originals:async()=>++reads===1?x.originals:
+        {...x.originals,versions:x.history.slice(1)}}
+    },
+    x=>{
+      let reads=0
+      x.records.costs=async()=>++reads===1?x.ledger:{...x.ledger,lines:[x.postings[0]]}
+    },
+  ]
+  for(const [i,edit] of edits.entries()){
+    const x=example()
+    edit(x)
+    assert.equal(await x.checked.orderCosts(actor,target),null,String(i))
+  }
 })

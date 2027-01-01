@@ -26,6 +26,15 @@ export type PostedCosts=Scope & Readonly<{
     settlementId:string;journalId:string;revision:number;postedOn:string;status:'posted';netJpy:number|null
   }>[]
 }>
+// The accounting owner retains the issued publications independently of
+// the current extract. The configured issuer is not supplied by a caller.
+// Corrections replace whole order postings, including explicit missing amounts.
+export type CostOriginals=Omit<PostedCosts,'lines'> & Readonly<{
+  publisherId:string
+  versions:readonly Readonly<{
+    issueId:string;replaces:string|null;status:'issued'|'withdrawn';line:PostedCosts['lines'][number]
+  }>[]
+}>
 export interface CaseCostRecords {
   // Retire the current statement's signal on corrections, loss of the
   // administrator's assignment or withdrawal, even if later restored.
@@ -34,12 +43,44 @@ export interface CaseCostRecords {
     statement(...args:Request):Promise<Statement|null>
   }
   costs(...args:Request):Promise<PostedCosts|null>
+  // Invalidate the entire publication on correction, withdrawal, reassignment
+  // or loss of source access, even on a later restoration of the same amount.
+  publisher:Readonly<{id:string;originals(...args:Request):Promise<CostOriginals|null>}>|null
   supplier(orderId:string):SupplierRecords|null
 }
 
 const same=(a:unknown,b:unknown)=>stableSnapshot(a)===stableSnapshot(b)
 const reason='担当・合意版・売上と発注別の原価、訂正後の仕訳を確認してください'
 type Need='assignment'|'sales'|'costs'|'journals'|'mismatch'
+
+function capture<T extends {invalidated:AbortSignal}>(value:T|null){
+  check(value && value.invalidated instanceof AbortSignal && !value.invalidated.aborted,reason)
+  const {invalidated,...data}=value
+  return {invalidated,data:structuredClone(data)}
+}
+
+function matchOriginals(issuer:string,originals:Omit<CostOriginals,'invalidated'>,costs:Omit<PostedCosts,'invalidated'>){
+  const {versions,publisherId,...scope}=originals,{lines,...expected}=costs
+  check(id(issuer)&&publisherId===issuer&&same(scope,expected)&&Array.isArray(versions),reason)
+  const latest=new Map<string,CostOriginals['versions'][number]>()
+  const issued=new Set<string>(),journals=new Map<string,string>()
+  for(const version of [...versions].sort((a,b)=>a.line.revision-b.line.revision)){
+    const {line,issueId,replaces,status}=version
+    const prior=latest.get(line.orderId)
+    check(status==='issued'&&id(issueId)&&!issued.has(issueId)&&replaces===(prior?.issueId??null)&&
+      line.revision===(prior?.line.revision??0)+1&&line.status==='posted'&&id(line.orderId)&&
+      id(line.journalId)&&id(line.settlementId)&&line.journalId!==line.settlementId&&
+      (!journals.has(line.journalId)||journals.get(line.journalId)===line.orderId)&&
+      (!prior||prior.line.quoteId===line.quoteId&&prior.line.invoiceId===line.invoiceId)&&
+      amount(line.invoiceVersion,1)&&id(line.invoiceDigest)&&isoDay(line.postedOn)&&
+      line.postedOn<=scope.period.through&&(amount(line.netJpy)||line.netJpy===null),reason)
+    issued.add(issueId)
+    journals.set(line.journalId,line.orderId)
+    latest.set(line.orderId,version)
+  }
+  check(latest.size===lines.length,reason)
+  for(const line of lines)check(same(latest.get(line.orderId)?.line,line)&&latest.delete(line.orderId),reason)
+}
 
 // Server-only input to the outcome reader. It still verifies the distinct
 // salesperson, sale state, CRM attribution and work log. Do not expose a
@@ -74,16 +115,20 @@ export function createCostCheckedAccounting(db:SupabaseClient,records:CaseCostRe
         l.bookedJpy<=l.net_jpy-l.returnedNetJpy),reason)
       need='costs'
       check(snapshot.lines.every(l=>amount(l.costJpy)||(requested&&l.costJpy===null)),reason)
+      const publisher=records.publisher
+      check(publisher&&id(publisher.id),reason)
+      const issuer=publisher.id
       const current=await records.costs(...args)
       check(current&&current.complete===true&&current.kind==='cost-of-sales'&&current.currency==='JPY'&&
-        current.tax==='excluded'&&current.invalidated instanceof AbortSignal&&!current.invalidated.aborted,reason)
-      const {invalidated:costLive,...data}=current
-      const costs=structuredClone(data)
+        current.tax==='excluded',reason)
+      const {invalidated:costLive,data:costs}=capture(current)
+      const original=capture(await publisher.originals(...args))
       need='mismatch'
       check(costs.directorId===scope.actorId&&same(costs.ref,ref)&&same(costs.period,args[2])&&
         costs.companyId===scope.issuerId&&costs.invoiceRevision===scope.revision&&
         costs.statementRevision===revision&&costs.saleRevision===snapshot.saleRevision&&
         costs.lines.length===snapshot.lines.length,reason)
+      matchOriginals(issuer,original.data,costs)
       need='journals'
       const links=await readCostLinks(db,dealId,args[2].through,id=>records.supplier(id))
       check(links,reason)
@@ -92,6 +137,9 @@ export function createCostCheckedAccounting(db:SupabaseClient,records:CaseCostRe
         links.invoiceRevision===scope.revision&&links.lines.length===snapshot.lines.length,reason)
       const entries=new Map(costs.lines.map(c=>[c.orderId,c]))
       const used=new Set(links.lines.flatMap(p=>p.versions))
+      const settlements=new Map(links.lines.map(p=>[p.orderId,new Set(p.versions)]))
+      check(original.data.versions.every(({line})=>settlements.get(line.orderId)?.has(line.settlementId)&&
+        !used.has(line.journalId)),reason)
       const lines:OrderCostResult['lines'][number][]=[]
       const expected=new Map(requested?.orders.map(o=>[o.orderId,o]))
       for(const [i,purchase] of links.lines.entries()){
@@ -118,10 +166,19 @@ export function createCostCheckedAccounting(db:SupabaseClient,records:CaseCostRe
         entries.delete(cost.orderId)
         used.add(cost.journalId)
       }
-      const live=AbortSignal.any([invalidated,costLive,links.invalidated])
-      check(!entries.size&&!expected.size&&await records.sales.revision(...args)===revision&&
+      // A replacement object may leave the first snapshot unchanged. Read
+      // all owners again, retaining every revocation signal for the caller.
+      const [updatedSale,updatedCosts,updatedOriginal]=await Promise.all([
+        records.sales.statement(...args),records.costs(...args),publisher.originals(...args),
+      ])
+      const nextSale=capture(updatedSale),nextCosts=capture(updatedCosts),nextOriginal=capture(updatedOriginal)
+      const live=AbortSignal.any([invalidated,costLive,links.invalidated,original.invalidated,
+        nextSale.invalidated,nextCosts.invalidated,nextOriginal.invalidated])
+      check(!entries.size&&!expected.size&&same(snapshot,nextSale.data)&&same(costs,nextCosts.data)&&
+        same(original.data,nextOriginal.data)&&await records.sales.revision(...args)===revision&&
         same(await assigned(...args),{ref,scope})&&same(args,[actor,dealId,range])&&
         (!requested||same(requested,target))&&
+        records.publisher===publisher&&publisher.id===issuer&&
         sale.invalidated===invalidated&&current.invalidated===costLive&&!live.aborted&&
         same(sale,{...snapshot,invalidated})&&same(current,{...costs,invalidated:costLive}),reason)
       const orders:OrderCostResult={directorId:scope.actorId,ref,period:{from:range.from,through:range.through},

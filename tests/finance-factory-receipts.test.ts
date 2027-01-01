@@ -722,7 +722,17 @@ test('案件原価 | 売上側の計上と別原本の税抜原価を発注別�
       settlementId:'journal-2-b',journalId:'cost-b',revision:3,status:'posted',postedOn:'2026-12-29',netJpy:975},
     {orderId:'po-a',quoteId:'a',invoiceId:'bill',invoiceVersion:2,invoiceDigest:'a'.repeat(64),
       settlementId:'journal-2',journalId:'cost-a',revision:1,status:'posted',postedOn:'2026-12-30',netJpy:650}]}
+  const [originalB,originalA]=structuredClone(costs.lines)
+  const publications={...key,companyId:'issuer',officeId:'office',statementRevision:8,
+    complete:true,kind:'cost-of-sales',currency:'JPY',tax:'excluded',publisherId:'exercise-office',
+    invalidated:new AbortController().signal,versions:[
+      {issueId:'a1',replaces:null,status:'issued',line:originalA},
+      {issueId:'b1',replaces:null,status:'issued',line:{...originalB,revision:1,journalId:'b-initial',netJpy:null}},
+      {issueId:'b2',replaces:'b1',status:'issued',line:{...originalB,revision:2,journalId:'b-updated',netJpy:900}},
+      {issueId:'b3',replaces:'b2',status:'issued',line:originalB},
+    ]} as const
   const records:CaseCostRecords={supplier:order=>order==='po-a'?a:order==='po-b'?b:null,
+    publisher:{id:'exercise-office',originals:async()=>publications},
     sales:{revision:async()=>8,statement:async()=>statement},costs:async()=>costs}
   const checked=createCostCheckedAccounting(db,records)
   const args=[a.actor,'deal',period] as const
