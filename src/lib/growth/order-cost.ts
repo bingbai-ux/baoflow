@@ -57,17 +57,21 @@ export async function confirmIssuedCosts(read:ReadIssuedOrderCosts,actor:StaffSc
     orders.add(item.orderId)
   }
   check(!quotes.size)
-  // One buyer-confirmed repeat must also match the independently assigned
-  // seller's PO. Never use the issuer's own order number as a lookup key.
-  if(readRepeat){
-    const current=await readRepeat()
-    const {orderId,quoteId,priceRevision}=result.lines[0]
-    check(result.lines.length===1&&same(current,{orderId,quoteId,priceRevision}))
-  }
-  return ()=>{
+  const confirm=()=>{
     requireActive(invalidated)
     check(result.invalidated===invalidated&&stamp===stableRecord(result))
   }
+  // A PO can be replaced or cancelled without revoking this publication.
+  // Reopen it as the seller, never passing an issuer ID or cost to sales.
+  const recheckRepeat=readRepeat&&async function(){
+    confirm()
+    const current=await readRepeat()
+    confirm()
+    const {orderId,quoteId,priceRevision}=result.lines[0]
+    check(result.lines.length===1&&same(current,{orderId,quoteId,priceRevision}))
+  }
+  if(recheckRepeat)await recheckRepeat()
+  return {confirm,recheckRepeat}
 }
 
 async function mapping(db:SupabaseClient,director:StaffScope,{ref,invoiceRevision}:Selection){

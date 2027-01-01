@@ -3,6 +3,7 @@ import test from 'node:test'
 import { createCaseOutcome, readCampaignPosting } from '../src/lib/growth/case-outcome'
 import { projectOutcome } from '../src/lib/growth/outcome'
 import { connectOutcomeRecords, type OutcomeRecords } from '../src/lib/growth/outcome-records'
+import { confirmIssuedCosts } from '../src/lib/growth/order-cost'
 import { director, facts, id, referralRecord } from './fixtures/growth'
 import { lead, order100, priceBook, sales } from './fixtures/standard-cup'
 
@@ -195,6 +196,27 @@ function issuedScenario(){
     ownerId:sales.actorId,amountJpy:20,confirmed:true}])
   return {...s,read,issued,live,costIssue,signature:signed.costIssue,reads:()=>reads}
 }
+
+test('G07 再注文の発注が照合中に差し替わるか取り消されたら、原価発行が有効でも保留',async()=>{
+  const {records,issued,statement,reads}=issuedScenario()
+  const {ref,period,invoiceRevision,statementRevision}=issued
+  const {orderId,quoteId,priceRevision}=issued.lines[0]
+  let current:string|null=orderId
+  const issue=await confirmIssuedCosts(records.issuedCosts!,director,{ref,period,invoiceRevision,statementRevision},
+    issued,statement.lines,async(...args)=>{
+      assert.deepEqual(args,[])
+      if(!current)throw Error('発注取消')
+      return {orderId:current,quoteId,priceRevision}
+    })
+  assert.ok(issue.recheckRepeat)
+  await issue.recheckRepeat()
+  current=id(108)
+  await assert.rejects(issue.recheckRepeat())
+  current=null
+  await assert.rejects(issue.recheckRepeat(),/発注取消/)
+  assert.equal(issued.invalidated.aborted,false)
+  assert.equal(reads(),1)
+})
 
 test('G03/G07 発行原価のある成約で候補欄が空でも、過去の対象外記録だけでは紹介料なしにしない',async()=>{
   const s=issuedScenario()

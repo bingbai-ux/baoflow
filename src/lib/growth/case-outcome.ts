@@ -320,13 +320,13 @@ function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conv
           costEvidenceId:costIssue.evidenceId,costRevision:costIssue.revision,
         },report.exclusion)
       }
-      let verifyIssue:(()=>void)|undefined
+      let issue:Awaited<ReturnType<typeof confirmIssuedCosts>>|undefined
       if(costIssue){
         check(issued&&sale.state==='recognized'&&costIssue.wonOn===sale.wonOn&&
           costIssue.expenses.length&&same(selected.expenses,costIssue.expenses))
         verify?.()
         requireActive(invalidated,withdrawn)
-        verifyIssue=await confirmIssuedCosts(issued,director,{ref:report.ref,period,
+        issue=await confirmIssuedCosts(issued,director,{ref:report.ref,period,
           invoiceRevision:report.invoiceRevision,statementRevision:revision},{...costIssue,ownerId:report.ownerId},
           bill.lines.map(({quote_id,price_revision},i)=>({quote_id,price_revision,costJpy:report.lines[i].costJpy})),
           route.orders[index].channel==='self'?()=>readRepeatPurchase(db,owner,selected):undefined)
@@ -341,7 +341,7 @@ function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conv
       const confirm=()=>{
         check(reader.issuedCosts===issued&&reader.exclusion===exclusion)
         verifyExclusion?.()
-        verifyIssue?.()
+        issue?.confirm()
         verifyOwner?.()
         if(reorder)check(reorder.current())
         latest?.confirm()
@@ -363,7 +363,7 @@ function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conv
         acquired:route.acquired,channel,orderedGrossJpy:result.orderedGrossJpy,returnedNetJpy:sale.returnedNetJpy,
         bookedJpy:result.bookedJpy,grossProfitJpy:result.grossProfitJpy,...work.values,
         next:complete?null:'未計測の売上・原価・経路と作業記録を確認'} as const
-      return {view,order,sale,expenses:selected.expenses,confirm,partner,
+      return {view,order,sale,expenses:selected.expenses,confirm,partner,recheckRepeat:issue?.recheckRepeat,
         creative:report.creative,partnerEntries:report.partner?.entries}
     }catch{return null}
   }
@@ -437,6 +437,13 @@ export async function readCampaignPosting(reader:CaseOutcomeReader,identify:type
     return {model,media,evidence(){confirm();return [...evidence]}}
   }
   const usageCosts=await reconcileUsage()
+  // Issued costs require a signed conversion. Finish its owner, revision
+  // and usage reads before checking the sales-side order one last time.
+  if(posted.recheckRepeat){
+    confirm()
+    await posted.recheckRepeat()
+    confirm()
+  }
   reader.keepPosting?.(confirm)
   const model=usageCosts?.model.additional,media=usageCosts?.media.additional
   const partner=review&&{
