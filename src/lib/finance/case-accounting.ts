@@ -25,7 +25,7 @@ export interface CaseAccountingReader {
 const same=(a:unknown,b:unknown)=>stableSnapshot(a)===stableSnapshot(b)
 const restricted={canPost:false,canIssue:false,canPay:false,canRetry:false} as const
 const reason='案件・承認済みの証憑・会計の元伝票と締め日を照合してください'
-const held={state:'held',journals:null,activeCount:null,next:reason,...restricted} as const
+const held={state:'held',journals:null,activeCount:null,settlement:null,next:reason,...restricted} as const
 function snapshot({invalidated,...data}:ApprovalSet){
   return {...structuredClone(data),invalidated}
 }
@@ -56,7 +56,7 @@ function reconcile(key:Key,asOf:string,office:string,postings:readonly CashPosti
     }
     return trace
   })
-  return {state:'read',kind:key.kind,journals,activeCount:journals.filter(j=>j.state==='active').length,
+  return {state:'read',kind:key.kind,journals,activeCount:journals.filter(j=>j.state==='active').length,settlement:null,
     next:journals.some(j=>j.state==='cancelled')?'取消後の銀行明細と会計残高を照合してください':null,...restricted} as const
 }
 
@@ -111,37 +111,50 @@ async function supplier(db:SupabaseClient,target:{id:string;order:string},asOf:s
   if(!source)return held
   type File=NonNullable<Awaited<ReturnType<PurchaseSettlementReader['file']>>>
   const captured:{file?:File;key?:Key;approval?:ApprovalSet;debit?:CashPosting;office?:string}={}
+  let received=false
   const result=await readPurchaseSettlement(db,target,asOf,{
     async file(key){
       const file=await source.file(key)
-      if(file)captured.file=file
+      if(file)captured.file={...file,record:structuredClone(file.record)}
       return file
     },
     destination:key=>source.destination(key),
-    lookup:(key,request)=>source.lookup(key,request),
+    decision:(key,request,day)=>source.decision?.(key,request,day)??Promise.resolve(null),
+    async lookup(key,request){
+      const observation=await source.lookup(key,request)
+      received=!!observation?.receipt
+      return observation
+    },
     async bank(scope,request){
       const bank=await source.bank(scope,request)
       const file=captured.file
       if(!file||!bank||!same(bank.key,scope)||bank.invalidated.aborted)return null
+      // A confirmed debit is observable before the factory acknowledges it.
+      // Missing journal approvals must not erase independent bank evidence.
+      const p=structuredClone(bank.debit),s=p.book?.source
+      const entry={...bank,debit:p}
+      if(!received||!s)return entry
       const {bill,quote}=file.record
       const key={...scope,kind:'supplier-settlement' as const,invoiceId:bill.invoiceId,
         invoiceVersion:bill.version,invoiceDigest:file.invoiceDigest}
-      const approval=await reader.approvals({...key},asOf)
-      if(!approval)return null
-      const p=structuredClone(bank.debit),s=p.book?.source
-      check(s && p.requestId===request && p.changeJpy!==null && s.partyId===scope.supplierId &&
-        s.originalId===bill.originalId && matches(s.amount,bill.total) && s.settledJpy===quote.principalJpy &&
-        s.feeJpy===-p.changeJpy-quote.principalJpy,reason)
-      Object.assign(captured,{key,approval:snapshot(approval),debit:p,office:bank.officeId})
-      return {...bank,debit:p}
+      if(p.requestId!==request||p.changeJpy===null||s.partyId!==scope.supplierId||
+        s.originalId!==bill.originalId||!matches(s.amount,bill.total)||s.settledJpy!==quote.principalJpy||
+        s.feeJpy!==-p.changeJpy-quote.principalJpy)return entry
+      const approval=await reader.approvals({...key},asOf).catch(()=>null)
+      if(approval)Object.assign(captured,{key,approval:snapshot(approval),debit:p,office:bank.officeId})
+      return entry
     },
   })
   const {debit,office,approval,key}=captured
-  // readPurchaseSettlement validates the approved transfer, supplier
-  // receipt and bank debit independently of the journal correction state.
-  check(result.review?.state==='reconciled' && result.review.bank && key && approval && office && debit &&
-    debit.changeJpy!==null && result.review.bank.debitedJpy===-debit.changeJpy,reason)
-  return reconcile(key,asOf,office,[debit],approval)
+  const review=result.review
+  if(!review)return {...held,next:result.next??reason}
+  // Only the independently approved ledger below may disclose corrections.
+  const settlement={...review,bank:review.bank&&{debitedOn:review.bank.debitedOn,debitedJpy:review.bank.debitedJpy}}
+  const pending={...held,next:result.next??reason,settlement}
+  if(review.state!=='reconciled'||!review.bank||!key||!approval||!office||!debit||
+    debit.changeJpy===null||review.bank.debitedJpy!==-debit.changeJpy)return pending
+  try{return {...reconcile(key,asOf,office,[debit],approval),settlement}}
+  catch{return pending}
 }
 
 export async function readCaseAccounting(db:SupabaseClient,selection:Readonly<{id:string;order?:string}>,

@@ -58,15 +58,19 @@ export function settlementBinding(reviewKey:string,order:ApprovedOrder){
 
 // Apply the same signer, separation, MFA and timing rules to a retained
 // decision as to a reservation. Reconstructing an intent never submits it.
-export function checkedSettlementIntent(actor:StaffScope,current:TransferDraft,order:ApprovedOrder,
+export function checkedSettlementDecision(actor:StaffScope,current:TransferDraft,order:ApprovedOrder,
   policy:TreasuryPolicy,approvals:readonly Approval[],prior:readonly PriorAttempt[]){
-  const {reviewKey}=reviewTransfer(actor,current,policy)
+  const {reviewKey,required}=reviewTransfer(actor,current,policy)
   const binding=settlementBinding(reviewKey,order)
   const checked=approvals.map(a=>{
     check(a.reviewKey===binding,'承認対象の契約または支払条件が変わりました。送金条件を再承認してください')
     return {...a,reviewKey}
   })
-  return authorizeTransfer(actor,current,policy,checked,prior)
+  return {required,intent:authorizeTransfer(actor,current,policy,checked,prior)}
+}
+
+export function checkedSettlementIntent(...args:Parameters<typeof checkedSettlementDecision>){
+  return checkedSettlementDecision(...args).intent
 }
 
 export async function reviewSettlement(actor: StaffScope, requestId: string, reader: SettlementReader) {

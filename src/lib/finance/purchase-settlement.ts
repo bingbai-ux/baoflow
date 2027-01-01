@@ -6,7 +6,7 @@ import type { CashPosting } from './cash-position'
 import { amount, check, id, instantNs, isoDay, matches, stableSnapshot } from './check'
 import type { FundingSelection } from './customer-receipts'
 import { beginReceiptCheck } from './factory-receipts'
-import { checkedSettlementIntent, type SettlementRecord, type VerifiedPayout } from './settlement'
+import { checkedSettlementDecision, type SettlementRecord, type VerifiedPayout } from './settlement'
 import { reconcileTransfer, type CheckedPayable, type PayoutReceipt, type PriorAttempt,
   type TransferFact, type TreasuryPolicy } from './treasury'
 
@@ -19,6 +19,13 @@ type File=Versioned & Readonly<{
   prior:readonly PriorAttempt[];invoiceDigest:string;accountRevision:number;reportId:string|null
 }>
 type Destination=Versioned & Readonly<{accountId:string;revision:number;factoryUpdatedAt:string;independentlyVerified:boolean}>
+// Read the retained authorizations independently of the invoice file. The
+// review keys cover the invoice and quote, not the account revision or
+// the daily allowance. Those must be the values captured at the decision.
+type Decision=Versioned & Pick<SettlementRecord,'approvals'|'operatorId'> & Readonly<{
+  requestId:string;asOf:string;status:'approved'|'pending'|'withdrawn';termsVersion:number
+  accountRevision:number;factoryUpdatedAt:string;policy:TreasuryPolicy
+}>
 type Observation=Versioned & Readonly<{
   current:TransferFact|null;notices:readonly TransferFact[];previous:VerifiedPayout|null;receipt:PayoutReceipt|null
 }>
@@ -27,6 +34,7 @@ type Bank=Versioned & Readonly<{officeId:string;debit:CashPosting}>
 export interface PurchaseSettlementReader{
   file(key:Key):Promise<File|null>
   destination(key:Key):Promise<Destination|null>
+  decision?(key:Key,requestId:string,asOf:string):Promise<Decision|null>
   lookup(key:Key,requestId:string):Promise<Observation|null>
   bank(key:Key,requestId:string):Promise<Bank|null>
 }
@@ -74,7 +82,8 @@ async function accepted(db:SupabaseClient,key:Key,file:File,proof:PayoutReceipt)
   return {sent:r,received:p}
 }
 
-function historical(file:File,account:Destination,order:Purchase,upfront:string,asOf:string){
+function historical(file:File,account:Destination,order:Purchase,source:Awaited<ReturnType<typeof version>>,
+  decision:Decision,asOf:string){
   const {record,policy,payables,prior,key}=file
   const {bill,quote,intent}=record
   const item=payables[0]
@@ -85,24 +94,33 @@ function historical(file:File,account:Destination,order:Purchase,upfront:string,
     account.accountId===bill.accountId&&payables.length===1&&item.termsId===key.termsId&&
     item.payable.dealId===key.dealId&&item.payable.orderId===key.orderId&&
     item.unit===order.unit&&item.units===order.units&&item.match.kind!=='freight',reason)
+  const sorted=(items:SettlementRecord['approvals'])=>[...items].sort((a,b)=>a.approvalId.localeCompare(b.approvalId))
+  check(decision.asOf===asOf&&decision.status==='approved'&&decision.requestId===intent.requestId&&
+    decision.operatorId===record.operatorId&&decision.accountRevision===account.revision&&
+    decision.termsVersion===source.version&&instantNs(decision.factoryUpdatedAt)===instantNs(source.stamp)&&
+    same(decision.policy,policy)&&same(sorted(decision.approvals),sorted(record.approvals)),reason)
   const total=BigInt(bill.total.minor)*BigInt(100)
-  check(total===usdUnits(item.match.kind==='deposit'?upfront:order.agreedUsd),reason)
+  check(total===usdUnits(item.match.kind==='deposit'?source.upfront:order.agreedUsd),reason)
   // Same historic verification as CashPositionReader: compare a retained
   // decision, including MFA and ceilings at approval. Never return an intent.
-  check(same(intent,checkedSettlementIntent({role:'admin',actorId:key.actorId},
-    {bill,quote,payables,requestId:intent.requestId},record.order,policy,record.approvals,prior)),reason)
+  const verified=checkedSettlementDecision({role:'admin',actorId:key.actorId},
+    {bill,quote,payables,requestId:intent.requestId},record.order,decision.policy,decision.approvals,prior)
+  check(same(intent,verified.intent),reason)
+  return {invoiceVersion:bill.version,accountRevision:account.revision,policyRevision:record.policyRevision,
+    approvals:new Set(record.approvals.map(a=>a.actor.actorId)).size,requiredApprovals:verified.required,
+    approvedOn:intent.approvedOn,outlayJpy:intent.outlayJpy,maxOutlayJpy:policy.maxOutlayJpy}
 }
 
-function books(file:File,bank:Bank,proof:PayoutReceipt,fact:TransferFact,asOf:string){
+function books(file:File,bank:Bank,proof:PayoutReceipt|null,fact:TransferFact,asOf:string){
   const {key,record:{intent,quote,bill}}=file
   const p=bank.debit
   requireAgreement(file.record.order,p,'record')
   check(p.companyId===key.companyId&&p.fundingId===intent.fundingId&&p.currency==='JPY'&&
-    p.state==='confirmed'&&p.statementId===proof.statementId&&p.requestId===intent.requestId&&
+    p.state==='confirmed'&&id(p.statementId)&&p.requestId===intent.requestId&&
     p.providerId===fact.reference&&p.version===fact.revision&&p.day&&isoDay(p.day)&&p.day>=intent.approvedOn&&
-    p.day<=asOf&&p.changeJpy===-proof.bankDebitJpy,reason)
-  const result={debitedOn:p.day,debitedJpy:proof.bankDebitJpy}
-  if(!p.book)return {...result,corrections:null}
+    p.day<=asOf&&p.changeJpy===-intent.debitJpy&&(!proof||p.statementId===proof.statementId),reason)
+  const result={debitedOn:p.day,debitedJpy:-p.changeJpy}
+  if(!proof||!p.book)return {...result,corrections:null}
   // An unavailable or closed journal cannot erase an independently checked bank debit.
   try{
     const {source:s,mapping,entries,prior}=p.book
@@ -120,7 +138,7 @@ export async function readPurchaseSettlement(db:SupabaseClient,target:FundingSel
   const unavailable={state:'held',purchase:null,review:null,next:reason,...blocked} as const
   try{
     const selected={...target}
-    check(id(selected.id)&&id(selected.order)&&Object.keys(selected).length===2,reason)
+    check(typeof window==='undefined'&&id(selected.id)&&id(selected.order)&&Object.keys(selected).length===2,reason)
     const start=await beginReceiptCheck(db,selected.id,asOf,null,true,null,true)
     const binding=start.binding([])
     const rows=binding.orders.filter(o=>o.orderId===selected.order)
@@ -131,8 +149,9 @@ export async function readPurchaseSettlement(db:SupabaseClient,target:FundingSel
     const guards:AbortSignal[]=[]
     function active<T extends Versioned>(item:T|null):T{
       check(item&&same(item.key,key)&&item.invalidated instanceof AbortSignal&&!item.invalidated.aborted,reason)
-      guards.push(item.invalidated)
-      return item
+      const {invalidated,...data}=item
+      guards.push(invalidated)
+      return {...structuredClone(data),invalidated} as T
     }
     let next='仕入請求の原本と同じ債務の受付履歴を確認してください'
     let review=null,offer:string|undefined
@@ -155,30 +174,35 @@ export async function readPurchaseSettlement(db:SupabaseClient,target:FundingSel
       check(instantNs(source.stamp)===instantNs(account.factoryUpdatedAt)&&
         instantNs(source.stamp)<=BigInt(file.policy.nowMs)*BigInt(1_000_000),reason)
       next='債務明細、保存済みの承認と当時の上限を確認してください'
-      historical(file,account,rows[0],source.upfront,asOf)
-      const audit={invoiceVersion:record.bill.version,accountRevision:account.revision,
-        policyRevision:record.policyRevision,approvals:record.approvals.length}
+      check(reader.decision,reason)
+      const decision=active(await reader.decision(key,intent.requestId,asOf))
+      const audit=historical(file,account,rows[0],source,decision,asOf)
       next='再送せず、同じ受付番号で送金結果を照会してください'
       const outcome=active(await reader.lookup(key,intent.requestId))
       const {current,notices,previous,receipt}=outcome
       check(previous===null||previous?.fact&&previous.receipt!==undefined,reason)
       const state=reconcileTransfer(intent,{kind:intent.kind,current:()=>current},notices,receipt,previous?.fact)
       check(!previous?.receipt||same(previous.receipt,receipt),reason)
-      let bank=null
-      if(state==='reconciled'&&receipt&&current){
-        next='同じ発注の送金報告と工場の受取記録を照合してください'
-        check(receipt.receivedOn<=asOf,reason)
-        const confirmation=await accepted(db,key,file,receipt)
+      let bank=null,receivedOn=null
+      if((state==='reconciled'||state==='awaiting-receipt')&&current){
+        let confirmation=null
+        if(receipt){
+          next='同じ発注の送金報告と工場の受取記録を照合してください'
+          check(receipt.receivedOn<=asOf,reason)
+          confirmation=await accepted(db,key,file,receipt)
+          receivedOn=receipt.receivedOn
+        }
         next='自社の出金明細、会計の締めと訂正履歴を照合してください'
         try{
           const entry=await reader.bank(key,intent.requestId)
           if(entry)bank=books(file,active(entry),receipt,current,asOf)
         }catch{bank=null}
-        check(same(confirmation,await accepted(db,key,file,receipt)),reason)
-        if(bank)next='会計の締めと訂正履歴を照合してください'
-      }else if(state==='awaiting-receipt')next='工場の受取記録を確認してください'
+        if(receipt)check(same(confirmation,await accepted(db,key,file,receipt)),reason)
+        if(!receipt)next='工場の受取記録を確認してください'
+        else if(bank)next='会計の締めと訂正履歴を照合してください'
+      }
       check(same(source,await version(db,key)),reason)
-      return {...audit,termsVersion:source.version,state,bank}
+      return {...audit,termsVersion:source.version,state,bank,receivedOn}
     }
     try{review=await inspect()}catch{review=null}
     const order=(await start.finish(offer)).find(o=>o.orderId===orderId)

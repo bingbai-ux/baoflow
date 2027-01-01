@@ -3,6 +3,12 @@ import test from 'node:test'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { readCaseFunding, readCaseReceipts, readPurchaseReceipts } from '../src/lib/finance/customer-receipts'
 import { readFactoryReceipts, readInvoicePackets, readReceiptScope, receiptLines } from '../src/lib/finance/factory-receipts'
+import { accountingReview, mockAccounting, type JournalApproval, type JournalReceipt } from '../src/lib/finance/accounting'
+import { readCaseAccounting, type CaseAccountingReader } from '../src/lib/finance/case-accounting'
+import type { CashPosting } from '../src/lib/finance/cash-position'
+import { readPurchaseSettlement, type PurchaseSettlementReader } from '../src/lib/finance/purchase-settlement'
+import { checkedSettlementIntent, settlementBinding } from '../src/lib/finance/settlement'
+import { reviewTransfer, type TransferDraft, type TransferFact, type TreasuryPolicy } from '../src/lib/finance/treasury'
 
 const ref={clientId:'buyer',dealId:'deal',agreementId:'signed',seq:2}
 const today='2026-12-31'
@@ -68,7 +74,10 @@ function local(source:Tables,visit?:(page:Page)=>void,actor:string|null='staff')
     assert.equal(init?.method,'GET')
     assert.ok(Object.hasOwn(source,table))
     const fields=params.get('select')!
-    assert.doesNotMatch(fields,/\*|bank_snapshot|registered_bank|snapshot->bank|contact|token|email|reference|note/)
+    if(table==='factory_final_terms'&&Object.hasOwn(source,'factories')&&fields.includes('bank_snapshot'))
+      assert.equal(fields,'id,order_id,version,upfront_usd::text,factory:bank_snapshot->>factory_id,'+
+        'source:bank_snapshot->>source,stamp:bank_snapshot->>updated_at')
+    else assert.doesNotMatch(fields,/\*|bank_snapshot|registered_bank|snapshot->bank|contact|token|email|reference|note/)
     let rows=source[table] as Record<string,unknown>[]
     for(const [name,value] of params){
       if(value.startsWith('eq.'))rows=rows.filter(row=>row[name]===value.slice(3))
@@ -573,4 +582,132 @@ test('発注別 | 他社・別担当・片方の取消や版違い、途中の�
     })
     await reject(db,selected)
   }
+})
+
+test('仕入照会 | 同工場同額2発注、承認原本・受付・出金・着金と締め後の訂正を同じ管理者が照合',async()=>{
+  const actor={role:'admin',actorId:'staff'} as const
+  const companyId='issuer',supplierId='same',accountId='destination',officeId='office',fundingId='fund'
+  const stamp='2026-12-10T09:00:00+09:00',nowMs=Date.parse('2026-12-19T14:00:00+09:00')
+  const x=records()
+  x.profiles[0].role='admin'
+  const items=lines.map((line,i)=>{
+    const tax_jpy=i?1687:1100
+    Object.assign(x.deal_quotes[i],{factory_id:supplierId,total_billing_tax_jpy:String(tax_jpy)})
+    x.factory_purchase_orders[i].factory_id=supplierId
+    Object.assign(x.factory_final_terms[i],{payment_mode:'full_prepaid',upfront_usd:'10.0000',
+      balance_due:'before_shipment',bank_snapshot:{factory_id:supplierId,source:'factories.bank_info',updated_at:stamp}})
+    return {product_id:'item-'+line.quote_id,options:[{...line,spec_revision:'spec',tax_jpy}]}
+  })
+  x.factory_transfer_reports=[report('a','sent-a','10'),report('b','sent-b','10')]
+  x.factory_bank_acknowledgments=[receipt('a','ack-a','sent-a','10'),receipt('b','ack-b','sent-b','10')]
+  Object.assign(x,{factories:[{id:supplierId,updated_at:stamp}],
+    deal_product_variants:x.deal_quotes.map(q=>({id:q.variant_id,product_id:'item-'+q.id,spec_revision:'spec',quantity_unit:'個'})),
+    price_offers:[{id:'offer',deal_id:'deal',status:'approved',round:1,choices:['a','b'],snapshot:{revision:'rev',round:1,tax_rate:10,items}}]})
+  const {db}=local(x),before=structuredClone(x),selected={id:'deal',order:'po-a'}
+  const order={...ref,source:'record',status:'agreed',currency:'JPY',offerId:'offer',round:1,
+    invoice:{subtotal_jpy:2533,tax_jpy:254,tax_rate:10,total_jpy:2787,payment_conditions:terms}} as const
+  const policy:TreasuryPolicy={companyId,supplierId,accountId,fundingId,routeId:'route',revision:4,
+    independentlyVerified:true,accountChanged:true,stopped:false,remainingDailyJpy:2100,fundsJpy:5000,
+    maxOutlayJpy:2000,dualFromJpy:1900,allowedApprovers:['first','second'],nowMs}
+  const requestId='transfer',invoiceId='bill',total={currency:'USD',minor:1000} as const
+  const line={orderId:'po-a',dealId:'deal',payableId:'payable',revision:3,minor:1000,units:100,unit:'個'}
+  const draft:TransferDraft={requestId,bill:{companyId,supplierId,accountId,invoiceId,creatorId:'creator',
+    version:2,total,lines:[line],originalId:'document',digest:'a'.repeat(64),receivedOn:'2026-12-18'},
+    quote:{kind:'overseas',routeId:'route',quoteId:'fx',destination:total,quotedMs:nowMs-100,expiresMs:nowMs+100,
+      principalJpy:1500,feeJpy:40,intermediaryJpy:10,recipientJpy:0,fixedAllocationJpy:5,midpointJpy:1490,arrivalOn:'2026-12-23'},
+    payables:[{companyId,units:100,unit:'個',termsId:'t-a',match:{kind:'deposit',termsApproved:true},
+      payable:{...line,invoiceId,supplierId,amount:total,dueOn:'2026-12-25',state:'approved'}}]}
+  const {bill,quote,payables}=draft
+  const reviewKey=settlementBinding(reviewTransfer(actor,draft,policy).reviewKey,order)
+  const approvals=policy.allowedApprovers.map(actorId=>({actor:{...actor,actorId},approvedMs:nowMs-50,
+    mfa:true,reviewKey,approvalId:'sign-'+actorId}))
+  const intent=checkedSettlementIntent(actor,draft,order,policy,approvals,[])
+  const record={bill,quote,intent,order,operatorId:'operator',policyRevision:4,approvals}
+  const approval=structuredClone({policy,approvals,operatorId:'operator',factoryUpdatedAt:stamp,
+    status:'approved' as const,accountRevision:5,termsVersion:2,requestId,asOf:today})
+  const fact:TransferFact={requestId,companyId,accountId,routeId:'route',amount:total,revision:2,
+    verified:true,returnedMinor:0,state:'settled',reference:'transfer-a'}
+  const proof={companyId,accountId,fundingId,reviewer:actor,recipientReceiptId:'ack-a',statementId:'statement',
+    bankDebitJpy:1550,received:total,receivedOn:'2026-12-21',reference:'transfer-a'}
+  const mapping={companyId,officeId,partyId:supplierId,dealId:'deal',partner:'p',department:'d',account:'bank',
+    project:'project',taxCategory:'tax',bankCompanyId:companyId,closedThrough:'2026-12-25'}
+  const entries:JournalReceipt[]=[],versions:JournalApproval[]=[]
+  for(const revision of [1,2]){
+    const map={...mapping,closedThrough:revision===1?'2026-11-30':'2026-12-25'}
+    const source={companyId,kind:'supplier-settlement',partyId:supplierId,sourceId:requestId,dealId:'deal',
+      originalId:bill.originalId,bankReference:proof.statementId,amount:total,settledJpy:1500,carryingJpy:1490,feeJpy:50,
+      state:'reconciled',revision,action:revision===1?'propose':'correct',replaces:entries.at(-1)?.externalId??null,
+      postedOn:revision===1?proof.receivedOn:'2026-12-26'} as const
+    const projected=accountingReview(actor,source,map,mockAccounting(officeId,entries),[])
+    assert.equal(projected.state,'draft')
+    const externalId='journal-'+revision
+    entries.push({...projected.candidate,externalId})
+    versions.push({approvalId:'book-'+revision,externalId,status:'approved',source,mapping:map})
+  }
+  const debit:CashPosting={...ref,companyId,fundingId,requestId,statementId:'statement',providerId:'transfer-a',
+    version:2,state:'confirmed',currency:'JPY',day:'2026-12-20',changeJpy:-1550,
+    book:{source:versions[1].source,mapping,entries,prior:entries.map(attempt=>({attempt,result:'unknown'}))}}
+  const invalidated=new AbortController().signal
+  const settlement:PurchaseSettlementReader={
+    file:async key=>({key,invalidated,requests:[requestId],record,policy,payables,prior:[],invoiceDigest:bill.digest,
+      accountRevision:5,reportId:'sent-a'}),
+    destination:async key=>({key,invalidated,accountId,revision:5,factoryUpdatedAt:stamp,independentlyVerified:true}),
+    decision:async key=>({key,invalidated,...approval}),
+    lookup:async key=>({key,invalidated,current:fact,notices:[fact],previous:null,receipt:proof}),
+    bank:async key=>({key,invalidated,officeId,debit}),
+  }
+  const reader:CaseAccountingReader={settlement,approvals:async(key,asOf)=>({key,asOf,officeId,invalidated,
+    closedThrough:mapping.closedThrough,complete:true,statements:[{statementId:'statement',bankVersion:2,versions}]})}
+  const open=(changes:Partial<PurchaseSettlementReader>={},target=selected)=>
+    readCaseAccounting(db,target,today,{...reader,settlement:{...settlement,...changes}})
+  const a=await open()
+  assert.equal(a.state,'read',a.next??'')
+  assert.deepEqual(a.settlement,{invoiceVersion:2,accountRevision:5,policyRevision:4,termsVersion:2,
+    approvals:2,requiredApprovals:2,approvedOn:'2026-12-19',outlayJpy:1555,maxOutlayJpy:2000,state:'reconciled',
+    bank:{debitedOn:'2026-12-20',debitedJpy:1550},receivedOn:'2026-12-21'})
+  assert.equal(a.activeCount,1)
+  assert.equal(a.journals?.[0].originalExternalId,'journal-1')
+  assert.equal(a.journals?.[0].currentExternalId,'journal-2')
+  assert.equal(a.journals?.[0].versions[1].afterClose,true)
+  assert.deepEqual(await open(),a)
+  assert.equal(a.canPay||a.canPost||a.canRetry||a.canIssue,false)
+  const noApproval=await readCaseAccounting(db,selected,today,{settlement,approvals:async()=>null})
+  assert.equal(noApproval.state,'held')
+  assert.equal(noApproval.settlement?.bank?.debitedJpy,1550)
+  assert.equal(noApproval.journals,null)
+  for(const state of ['accepted','unknown','settled'] as const){
+    const stage={...fact,state}
+    const view=await open({lookup:async key=>({key,invalidated,current:stage,notices:[stage],previous:null,receipt:null})})
+    assert.equal(view.state,'held')
+    assert.equal(view.settlement?.state,state==='unknown'?'review':state==='settled'?'awaiting-receipt':'accepted')
+    assert.equal(view.settlement?.bank?.debitedJpy,state==='settled'?1550:undefined)
+    assert.equal(view.settlement?.receivedOn,null)
+    assert.equal(view.canRetry||view.canPay||view.canPost,false)
+    assert.equal(view.journals,null)
+  }
+  for(const check of [
+    open({}, {id:'deal',order:'po-b'}),
+    open({decision:undefined}),
+    open({decision:async key=>({key,invalidated,...approval,status:'withdrawn'})}),
+    open({decision:async key=>({key,invalidated,...approval,accountRevision:4})}),
+    open({lookup:async key=>({key,invalidated,current:fact,notices:[fact],previous:null,
+      receipt:{...proof,recipientReceiptId:'ack-b'}})}),
+  ]){
+    const view=await check
+    assert.equal(view.state,'held')
+    assert.equal(view.settlement,null)
+    assert.equal(view.journals,null)
+    assert.equal(view.canRetry||view.canPay,false)
+  }
+  assert.deepEqual(x,before)
+  const direct=()=>readPurchaseSettlement(db,selected,today,settlement)
+  assert.equal((await direct()).state,'read')
+  for(const p of [policy,approval.policy])Object.assign(p,{remainingDailyJpy:1554})
+  assert.equal((await direct()).review,null)
+  for(const p of [policy,approval.policy])Object.assign(p,{remainingDailyJpy:2100})
+  approval.approvals.pop()
+  approvals.pop()
+  assert.equal((await direct()).review,null)
+  x.profiles[0].role='sales'
+  assert.equal((await direct()).purchase,null)
 })
