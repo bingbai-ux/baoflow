@@ -1,0 +1,83 @@
+import { createHash } from 'node:crypto'
+import { PDFArray, PDFDocument } from 'pdf-lib'
+import { sameProduct, type ProductKey } from '../contracts/catalog'
+import { artworkDigest, artworkId } from '../process/artwork'
+import { CATALOG_MAX_BYTES, CATALOG_MAX_PAGES, CATALOG_PAGES_PER_READ } from '../process/catalog-import'
+import { cleanSpec, emptySpec, specIssues, TEMPLATE_FIELDS } from '../process/package-spec'
+
+// Internal synthetic exercise. The existing category import deliberately omits sizes.
+// Accept located numeric readings separately, before any name-based merging.
+export type CupCatalogRow = ProductKey & Readonly<{
+  kind:'synthetic'; factoryId:string; version:string; sha256:string
+  page:number; row:number
+}>
+export type CupCatalogCell = CupCatalogRow & Readonly<{
+  column:number; field:string; value:string; unit:string; quantityUnit:string; legible:boolean
+}>
+type Reading = Readonly<{from:number; to:number; cells:readonly CupCatalogCell[]}>
+const numeric = TEMPLATE_FIELDS.cup.filter(f=>f.type==='decimal' && f.unit)
+const position = (v:number)=>Number.isSafeInteger(v) && v>0
+const named = (v:string)=>typeof v==='string' && v===v.trim() && v.length>0 && v.length<=120 &&
+  !/[:@\\]|\p{Cc}|\/\/|\.\./u.test(v) && !/^(?:未確認|未定|不明|確認中|仮|pending|unknown|tbd|n\/?a|-+)$/i.test(v.normalize('NFKC'))
+const hold = (reason:'source'|'range'|'row'|'unit'|'duplicate'|'unreadable'|'value')=>({state:'hold',reason} as const)
+
+function readRow(selected:CupCatalogRow, reading:Reading) {
+  const {factoryId,version,sha256,page,row,sku,specRevision}=selected
+  const specification=emptySpec('cup')
+  const evidence:Array<{field:string;column:number;value:string;unit:string}>=[]
+  for (const cell of reading.cells) {
+    if (!cell || cell.kind!=='synthetic' || cell.factoryId!==factoryId || cell.version!==version ||
+        cell.sha256!==sha256) return hold('source')
+    if (!position(cell.page) || cell.page<reading.from || cell.page>reading.to ||
+        !position(cell.row) || !position(cell.column) || !named(cell.sku) ||
+        typeof cell.specRevision!=='string' || !artworkId.test(cell.specRevision)) return hold('row')
+    // Never fill a missing value from the next line, even if the column or SKU matches.
+    if (cell.page!==page || cell.row!==row) {
+      if (cell.sku===sku || cell.specRevision===specRevision) return hold('row')
+      continue
+    }
+    if (!sameProduct(selected,cell)) return hold('row')
+    if (cell.legible!==true || typeof cell.value!=='string' || !cell.value.trim()) return hold('unreadable')
+    const field=numeric.find(f=>f.id===cell.field)
+    if (!field || cell.unit!==field.unit || cell.quantityUnit!=='個') return hold('unit')
+    if (Object.hasOwn(specification.fields,field.id) || evidence.some(e=>e.column===cell.column)) return hold('duplicate')
+    specification.fields[field.id]=cell.value
+    evidence.push({field:field.id,column:cell.column,value:cell.value,unit:cell.unit})
+  }
+  if (numeric.some(f=>f.required && !Object.hasOwn(specification.fields,f.id))) return hold('unreadable')
+  try {
+    const draft=cleanSpec(specification)
+    return {state:'draft',source:{kind:'synthetic',factoryId,version,sha256,page,row,sku,specRevision},
+      evidence,fields:{quantity_unit:'個',spec_revision:specRevision,specification:draft,pending_fields:specIssues(draft)}} as const
+  } catch {
+    return hold('value')
+  }
+}
+
+// The independently selected row and original PDF must come from the supply side.
+// Page count and digest anchor the reading. No OCR, public projection or approval.
+export async function draftCupCatalog(selected:CupCatalogRow, pdf:Uint8Array|null, reading:Reading|null) {
+  if (selected?.kind!=='synthetic' || typeof selected.factoryId!=='string' || !artworkId.test(selected.factoryId) ||
+      !named(selected.version) || typeof selected.sha256!=='string' || !artworkDigest.test(selected.sha256) ||
+      !(pdf instanceof Uint8Array) || !pdf.length || pdf.length>CATALOG_MAX_BYTES) return hold('source')
+  if (!named(selected.sku) || typeof selected.specRevision!=='string' || !artworkId.test(selected.specRevision) ||
+      !position(selected.row) || !position(selected.page)) return hold('row')
+  if (!reading || !Array.isArray(reading.cells)) return hold('unreadable')
+  const {from,to}=reading
+  if (!position(from) || !position(to) || from>selected.page || to<selected.page ||
+      to-from+1>CATALOG_PAGES_PER_READ) return hold('range')
+  const result=readRow(selected,reading)
+  if (result.state==='hold') return result
+  const bytes=new Uint8Array(pdf)
+  if (createHash('sha256').update(bytes).digest('hex')!==selected.sha256) return hold('source')
+  try {
+    const doc=await PDFDocument.load(bytes,{updateMetadata:false,throwOnInvalidObject:true})
+    const pages=doc.getPageCount()
+    if (pages>CATALOG_MAX_PAGES || to>pages) return hold('range')
+    const contents=doc.getPage(result.source.page-1).node.Contents()
+    if (!contents || !(contents instanceof PDFArray ? contents.size() : contents.getContentsSize())) return hold('unreadable')
+  } catch {
+    return hold('source')
+  }
+  return result
+}
