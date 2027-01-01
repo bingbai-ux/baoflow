@@ -8,7 +8,8 @@ import {readSupply} from '../process/supply-terms'
 import type {CupReply} from './factory-reply'
 import type {CupRevision} from './catalog'
 import type {Finish} from './geometry'
-import {compareCupReuse} from './material-reuse'
+import {compareAdoptedCup,compareCupReuse} from './material-reuse'
+import type {CupMaterialSource,openProofMaterials} from './material-proof'
 
 export type PackingKey=Readonly<{
   dealId:string;companyId:string;agreementId:string;quoteId:string;orderId:string;specRevision:string
@@ -23,7 +24,7 @@ type CatalogKey=PackingKey & Readonly<{productId:string;variantId:string;factory
 export type ReadCupCatalog=(key:CatalogKey)=>Promise<readonly Readonly<{
   key:CatalogKey;adopted:CupRevision|null;current:CupRevision|null
 }>[]|null>
-type MaterialRequest={readCatalog?:ReadCupCatalog;finish:Finish|null}
+type MaterialRequest={readCatalog?:ReadCupCatalog;finish:Finish|null;source?:CupMaterialSource}
 
 const id=(value:unknown):value is string=>typeof value==='string' && artworkId.test(value)
 const record=(value:unknown):value is Record<string,unknown>=>!!value && typeof value==='object' && !Array.isArray(value)
@@ -276,7 +277,8 @@ function materialSnapshot(s:Record<string,unknown>,variant:Selection['product'][
     ['capacity_text','size_note','material_note','print_note'].every(k=>s[k]==null||typeof s[k]==='string')
 }
 
-function materialCheck({order,product}:Selection,key:CatalogKey,rows:Awaited<ReturnType<ReadCupCatalog>>,finish:Finish|null){
+function materialCheck({order,product}:Selection,key:CatalogKey,rows:Awaited<ReturnType<ReadCupCatalog>>,finish:Finish|null,
+  inspect=compareCupReuse){
   if(rows!==null && (!Array.isArray(rows)||rows.length>1))return noMaterial
   const row=rows?.[0]
   if(rows?.length && !same(row?.key,key))return noMaterial
@@ -292,9 +294,26 @@ function materialCheck({order,product}:Selection,key:CatalogKey,rows:Awaited<Ret
   const snapshot={...fields,quantity:units}
   if(!materialSnapshot(snapshot,product.variants[0]))return noMaterial
   const frozen={id,deal_id,status,source_quote_id,factory_id,quantity,snapshot}
-  const result=compareCupReuse({order:frozen,product,master},product.variants[0],current,finish)
+  const result=inspect({order:frozen,product,master},product.variants[0],current,finish)
   const state=master&&current&&result.revision!=='unknown'?'compared' as const:'unlinked' as const
   return {state,...result,...readOnly}
+}
+
+function proofMaterials(line:Selection,key:CatalogKey,record:Awaited<ReturnType<typeof openProofMaterials>>){
+  const variant=line.product.variants[0]
+  if(!record?.valid()||record.master.minimumUnits!==line.quote.moq||
+    !('print_method' in variant)||typeof variant.print_method!=='string'||!variant.print_method.trim()||
+    !('print_color_count' in variant)||variant.print_color_count!=='1色')return noMaterial
+  const {master,finish,changes}=record
+  const result=materialCheck(line,key,[{key,adopted:master,current:master}],finish,compareAdoptedCup)
+  if(result.state!=='compared')return noMaterial
+  const fields=[result.shape,result.material,result.drawingPosition,result.processing,result.revision,
+    result.drawingRevision,result.materialRevision,changes.surface,changes.design]
+  // Light and virtual foil change only the view, never the approved process.
+  const reproof=record.returned||fields.includes('changed')||fields.includes('replaced')?'required':
+    fields.includes('unknown')?'unverified':record.complete?'unchanged':'pending'
+  return {...result,...changes,state:'compared',reproof,reuseBaseModel:reproof==='unchanged'&&result.reuseBaseModel,
+    approve:false} as const
 }
 
 async function inspect(db:SupabaseClient,key:PackingKey|ProductionSelection,includeProof:boolean,materials?:MaterialRequest){
@@ -327,9 +346,16 @@ async function inspect(db:SupabaseClient,key:PackingKey|ProductionSelection,incl
       ? {...pinned,productId:product.id,variantId:order.variant_id,factoryId:order.factory_id,agreementRevision:order.agreement_revision} : null
     const readCatalog=materials?.readCatalog
     const original=catalogKey && readCatalog?structuredClone(await readCatalog({...catalogKey})):null
+    const proof=before?.[0],latest=proof?.history[0]
+    // Only the authenticated, unambiguous order can select a retained use.
+    const retained=catalogKey && materials?.source && proof?.diagram && latest
+      ?await (await import('./material-proof')).openProofMaterials(materials.source,{...catalogKey,
+        actorId:owner.actor,proofId:latest.id,priceRevision:selectedLine.quote.price_revision,quantity:order.quantity},proof)
+      :null
     const after=before?await proofs(db,pinned):null
     const proofsUnchanged=same(before,after)
     const refreshed=proofsUnchanged && catalogKey && readCatalog?await readCatalog({...catalogKey}):null
+    if(retained&&(!proofsUnchanged||!await retained.recheck()))return block('changed')
     const last=await read(db,dealId,includeProof,!!materials)
     if(!same(owner,await viewer(db,dealId)) || !same(selected,key))return block()
     if(!proofsUnchanged||!same(first,last)||!same(original,refreshed))return block('changed')
@@ -337,8 +363,10 @@ async function inspect(db:SupabaseClient,key:PackingKey|ProductionSelection,incl
       const current=single(selectedLine.product.variants)?.spec_revision
       return block(id(current) && id(pinned.specRevision) && current!==pinned.specRevision?'stale':'held')
     }
-    if(materials && catalogKey && production)
+    if(materials && catalogKey && production){
+      if(materials.source)return {...production,material:proofMaterials(selectedLine,catalogKey,retained)}
       return {...production,material:materialCheck(selectedLine,catalogKey,original,materials.finish)}
+    }
     return production??{packing,proof:block().proof}
   }catch{return block()}
 }
@@ -356,7 +384,9 @@ export async function readProductionCheck(db:SupabaseClient,selection:Production
 
 /** Assigned staff only. An unlinked supply record can never authorise reuse. */
 export async function readCupMaterialCheck(db:SupabaseClient,selection:ProductionSelection,
-  readCatalog?:ReadCupCatalog,finish:Finish|null=null){
-  const result=await inspect(db,selection,true,{readCatalog,finish})
+  readCatalog?:ReadCupCatalog|CupMaterialSource,finish:Finish|null=null){
+  if(typeof readCatalog==='object'&&finish!==null)return noMaterial
+  const request=typeof readCatalog==='object'&&readCatalog!==null?{source:readCatalog,finish:null}:{readCatalog,finish}
+  const result=await inspect(db,selection,true,request)
   return 'material' in result?result.material:noMaterial
 }

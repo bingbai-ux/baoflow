@@ -2,6 +2,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import type {Proof} from '../src/lib/process/artwork'
 import {cupReplyExample} from './fixtures/product-reply'
+import {adoptedCup} from './fixtures/product-adoption'
+import {quoteArtwork} from '../src/lib/product/artwork'
+import {checkAdoptedMaster,reviewContent} from '../src/lib/product/catalog'
+import type {CupMaterialSource} from '../src/lib/product/material-proof'
 import {readCupMaterialCheck,readPackingCheck,readProductionCheck,type ReadCupCatalog,type PackingKey,type ProductionSelection} from '../src/lib/product/packing-check'
 
 const id=(n:number)=>'60000000-0000-4000-8000-'+String(n).padStart(12,'0')
@@ -519,6 +523,76 @@ function catalogExample(s:Source){
     quoteId:order.source_quote_id,productId:product.id,variantId:s.v.id,specRevision:s.v.spec_revision,factoryId:order.factory_id}
   return {key:ref,adopted,current:structuredClone(adopted)}
 }
+
+test('管理者採用と包装印刷の利用記録を選択発注に限定。光源と加工の変更、別校正、失効を区別',async()=>{
+  const s=sample(),{key:base}=catalogExample(s)
+  const {original,decision,studio,store,drawing}=await adoptedCup()
+  const {product,carton,minimumUnits}=original
+  const materialRevision=studio.detail.material.revision
+  const master={product,detail:studio.detail,minimumUnits,diagram:drawing,carton:{...carton,materialRevision}}
+  const content=reviewContent(master,checkAdoptedMaster(master))
+  assert.ok(content)
+  const {factoryId}=carton,{packingRevision}=carton.packing,{specRevision}=product
+  for(const row of [s.item,s.v,s.po])Object.assign(row,{spec_revision:specRevision,specification:structuredClone(product.specification)})
+  Object.assign(s.po,{diagram:drawing,pcs_per_carton:100,carton_width_cm:23,carton_depth_cm:23,carton_height_cm:33})
+  Object.assign(s.line,{spec_revision:specRevision,pcs_per_carton:100,carton_w_cm:23,carton_d_cm:23,carton_h_cm:33})
+  Object.assign(s.records.deal_quotes,{factory_id:factoryId,spec_revision:specRevision})
+  s.records.factory_purchase_orders.factory_id=factoryId
+  const proofId=id(40),version='V1',digest='a'.repeat(64),at='2026-02-01T00:00:00Z'
+  const decisions=([ 'client','factory' ] as const).map(party=>({party,verdict:'approve' as const,basis:'合成',at}))
+  Object.assign(s.proofs[0],{revision:specRevision,diagram:drawing,history:[{id:proofId,version,digest,at,decisions}]})
+  const buyer={role:'client' as const,actorId:id(41),clientId:client_id}
+  const draft={...quoteArtwork.revise(buyer,product,'green'),declared:true}
+  const rights={content,materialRevision,specRevision,factoryId,packingRevision,designId:draft.ref.id,
+    designRevision:draft.ref.revision,clientId:client_id,item:'rights' as const,state:'verified' as const,
+    recordId:id(42),reviewerId:id(43)}
+  const adopted={scope:'packaging-print' as const,buyer,draft,digest,version,rights,validFrom:original.validFrom,
+    validUntil:original.expiresAt,adoption:{decision,shapeRevision:studio.shapeRevision},purpose:'商品包装に印刷',
+    key:{orderId,dealId:deal_id,clientId:client_id,specRevision,proofId,variantId:variant_id},
+    surface:{id:id(44),version:'F1',sha256:'c'.repeat(64)},preview:{finish:'matte' as const,lowLight:false}}
+  const current=structuredClone(adopted),controller=new AbortController()
+  const key={...base,factoryId,specRevision,actorId:actor,proofId,priceRevision:price_revision,quantity:100}
+  const {actorId,proofId:proofKey,agreementRevision,agreementId,orderId:order,...line}=key
+  assert.deepEqual([actorId,proofKey,agreementRevision,agreementId,order],[actor,proofId,revision,agreement_id,orderId])
+  const link={key:line,originalId:original.id,decisionId:decision.id,packingRevision}
+  let calls=0
+  const records:CupMaterialSource={catalog:{read:store.read,forQuote:async()=>[link]},read:async selected=>{
+    calls++
+    assert.deepEqual(selected,key)
+    return {adopted,current,key,invalidated:controller.signal}
+  }}
+  const {db}=source(s)
+  const check=()=>readCupMaterialCheck(db,page,records)
+  s.user=id(45)
+  assert.deepEqual(await check(),materialHeld)
+  assert.equal(calls,0)
+  s.user=actor
+  current.preview.lowLight=true
+  const light=await check()
+  assert.ok('reproof' in light)
+  assert.deepEqual([light.reproof,light.lighting,light.surface,light.reuseBaseModel,light.physicalSample,
+    light.manufacture,light.approve,light.purchase,light.upload],['unchanged','changed','same',true,'pending',false,false,false,false])
+  for(const ref of [proofId,drawing.id,digest,decision.id,rights.recordId,adopted.purpose])
+    assert.ok(!JSON.stringify(light).includes(ref))
+  current.surface.sha256='b'.repeat(64)
+  const surface=await check()
+  assert.ok('reproof' in surface&&surface.reproof==='required'&&surface.surface==='changed'&&!surface.reuseBaseModel)
+  current.surface.sha256=adopted.surface.sha256
+  Object.assign(s.v,{processing:'箔押し',material:'別の紙'})
+  const changed=await check()
+  assert.ok('reproof' in changed&&changed.processing==='changed'&&changed.material==='changed'&&changed.reproof==='required')
+  current.key.proofId=id(46)
+  assert.deepEqual(await check(),materialHeld)
+  current.key.proofId=proofId
+  current.validUntil='2026-02-02T00:00:00Z'
+  assert.deepEqual(await check(),materialHeld)
+  current.validUntil=original.expiresAt
+  Object.assign(current,{scope:'campaign'})
+  assert.deepEqual(await check(),materialHeld)
+  current.scope='packaging-print'
+  const changedDuringRead=source(s,(table,n)=>{if(table==='phase1_proofs'&&n===2)controller.abort()})
+  assert.deepEqual(await readCupMaterialCheck(changedDuringRead.db,page,records),materialHeld)
+})
 
 test('選択中の発注から素材原本を前後で照会。追加のDB照会、資料の公開、旧審査の引継ぎなし',async()=>{
   const s=sample(),row=catalogExample(s),before=structuredClone({s,row})

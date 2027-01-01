@@ -14,6 +14,7 @@ import {quoteArtwork,type Draft} from '../src/lib/product/artwork'
 import {checkAdoptedMaster,reviewContent,sampleD1} from '../src/lib/product/catalog'
 import {bindCupCatalog,type CupCatalogStore,type CupCatalogOriginal} from '../src/lib/product/catalog-adoption'
 import {selectedCupLine} from '../src/lib/product/catalog-selection'
+import type {CupMaterialSource} from '../src/lib/product/material-proof'
 import {centred} from '../src/lib/product/placement'
 import {bindCustomerPrintQuote,type PrintQuoteGrant,type ResolvePrintUpload} from '../src/lib/product/print-upload'
 import type {CustomerPrintSource} from '../src/lib/product/submission'
@@ -26,6 +27,7 @@ type Case={
 type Receipt=Parameters<ResolvePrintUpload>[1]
 type Step='open'|'active'|'submitted'
 type Version='V1'|'V2'
+type CheckMaterials=(key:Parameters<CupMaterialSource['read']>[0],source:CupMaterialSource)=>Promise<void>
 function check(ok:unknown,step:string):asserts ok{
   if(!ok)throw Error('HQ synthetic print: '+step)
 }
@@ -163,6 +165,10 @@ async function prepare(c:Case){
   const catalog=await syntheticCatalog(facts)
   const V1=designed(facts,catalog,c.sha)
   const designs={V1,V2:designed(facts,catalog,c.revisedSha,V1.source.artwork.draft)}
+  // A distinct synthetic packaging grant, fixed before upload. Neither the
+  // quote permission below nor the synthetic finish overlay authorises reuse.
+  const packaging=structuredClone({...designs.V2.source.use,scope:'packaging-print' as const,
+    buyer:facts.viewer,draft:designs.V2.source.artwork.draft,digest:c.revisedSha,version:'V2',preview:null})
   // Independent synthetic preview permission prepared before either upload.
   // A POST, the catalog display right or a returned V1 cannot create it.
   const {original,decision,shapeRevision}=catalog
@@ -222,7 +228,7 @@ async function prepare(c:Case){
     seen.observed=structuredClone(first)
     return {proof:latest}
   }
-  async function verify(version:Version,id:string){
+  async function verify(version:Version,id:string,materials?:CheckMaterials){
     const currentProof=await current(),item=receipts.get(version)
     check(item?.observed&&id===item.input.fileId&&same(currentProof.history,[item.observed,...item.prior]),
       'route and existing customer proof agree')
@@ -237,12 +243,13 @@ async function prepare(c:Case){
     const {dealId,variantId,orderId,specRevision}=c
     const selected={dealId,variantId,orderId,specRevision,proofId:id}
     // Reuse only the submitted lookup. Never reopen an upload or retry a write.
-    const bind=()=>{
+    const originals=()=>{
       const resolved=resolveOriginals(read,item.input,{catalog,design:designs.V2,mode:'receipt',previousProofId})
       check(resolved,'V2 original for quote')
-      return bindCustomerPrintQuote(c.client,selected,{originals:resolved.originals,
-        forProof:async(buyer,key,proof)=>same(buyer,grant.buyer)&&same(key,cup)&&same(proof,selected)?[grant]:null})
+      return resolved.originals
     }
+    const bind=()=>bindCustomerPrintQuote(c.client,selected,{originals:originals(),
+      forProof:async(buyer,key,proof)=>same(buyer,grant.buyer)&&same(key,cup)&&same(proof,selected)?[grant]:null})
     const preview=await bind().studio(cup)
     check(preview.state==='quote'&&preview.props.quoteOnly&&preview.props.offer.price===null&&
       same(preview.props.scope,facts.viewer)&&!preview.purchase&&!preview.manufacture&&!preview.publish,
@@ -254,6 +261,21 @@ async function prepare(c:Case){
     const draft=await bind().readQuote(ask)
     check(same(draft,{state:'draft',...ask,unit:'個',cartons:6,partial:true,...restricted}),
       'unsent V2 estimate keeps 101 units, five full cartons and one partial')
+    if(materials){
+      const ref={...selected,clientId:c.company}
+      const key={...facts.selected.key,actorId:facts.selected.actor,orderId,proofId:id,
+        agreementId:c.agreementId,agreementRevision:facts.selected.revision}
+      const registered=originals()
+      await materials({...key},{catalog:registered.catalog,async read(selection){
+        if(!same(selection,key))return null
+        const row=await registered.submitted({...ref,actorId:facts.viewer.actorId})
+        if(!row?.adopted||!row.current?.print||!same(row.current.source.viewer,packaging.buyer)||
+          !same(row.current.print,row.adopted.print)||row.invalidated!==registered.invalidated)return null
+        const {artwork,...print}=row.adopted.print
+        const adopted={...print,scope:packaging.scope,buyer:facts.viewer,draft:artwork.draft,preview:null}
+        return {key,adopted,current:{...packaging,key:ref},invalidated:row.invalidated}
+      }})
+    }
     check(same(await current(),currentProof)&&item.lookup==='verified','unchanged proof and original order after estimate')
   }
   return {read,verify}
