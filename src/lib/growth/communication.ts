@@ -121,7 +121,8 @@ async function history(db:Session['db'],file:Evidence){
     check(!error&&r?.id===item.id&&r.deal_id===dealId&&r.updated_at===item.updatedAt&&
       instant(r.occurred_at)>=receivedAt&&instant(r.occurred_at)<=now&&instant(r.updated_at)<=now&&
       (r.delivery===null||Array.isArray(r.delivery)&&r.delivery.length===0))
-    if(item===manual)check(r.author_user_id===actorId&&['phone','meeting','wechat','email'].includes(r.channel))
+    if(item===manual)check(r.author_user_id===actorId&&(r.author_role==='staff'||r.author_role===a.party)&&
+      ['phone','meeting','wechat','email'].includes(r.channel))
     else check(r.author_user_id===null&&r.author_role===a.party&&
       (r.channel==='email'&&acceptedAt!==null&&instant(r.occurred_at)>=acceptedAt||
        r.channel==='link'&&a.party==='factory'&&linkId!==null&&

@@ -1,6 +1,8 @@
 // Internal owner connection only. The administrator accepts a version before
 // the sales operator can enqueue. Never grant a browser access to these calls.
+import { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
+import { createCommunicationInbox, type CommunicationReader } from './communication'
 import { CrmReadError } from './crm'
 import type { Transaction } from './crm-save'
 import { draftJob, draftReceipt, requireActive, type DraftAssignment, type DraftRegistry } from './job-store'
@@ -9,6 +11,7 @@ import { createSalesCase, type SalesCaseFactory } from './sales-case'
 import { createSalesStorage, type SalesStorageSource } from './sales-storage'
 import type { FollowAuthority } from './sales-follow'
 import { createSalesRuntime, type SalesHost } from './sales-runtime'
+import { createSalesWorkflow } from './workflow'
 
 type Delivery=Parameters<FollowAuthority['inspect']>[0]
 type Records=NonNullable<Awaited<ReturnType<SalesStorageSource>>>
@@ -28,6 +31,9 @@ export type AssignedSales=Pick<SalesHost,'evidence'|'planner'|'brandLibrary'|'po
   recovery?:(tx:Transaction,ticket:Ticket)=>Promise<Omit<Recovery,'lease'>|null>
   // No adapter means lookup only. No evidence means outcome unknown.
   delivery:((tx:Transaction,scope:Delivery,jobId:string)=>Promise<Concession|null>)|null
+  // The follow-up concession above is not a record of dispatch. Only an
+  // independent, current attribution can link the handed draft to #9.
+  communication?:CommunicationReader['original']
 }
 const same=(a:unknown,b:unknown)=>stableRecord(a)===stableRecord(b)
 function check(value:unknown):asserts value{
@@ -210,7 +216,23 @@ export function connectAssignedSales(source:AssignedSales){
       return result.gate
     },
   }
-  return {runtime,follow:delivery?follow:null}
+  // A new workflow per read keeps the archive and the session scoped to
+  // this owner. No receipt, recipient or delivery decision from the caller.
+  function communication(identify=staffForLeads){
+    const original=source.communication
+    if(!original)return createCommunicationInbox().review(dealId)
+    const login=async()=>{
+      const staff=await identify()
+      return staff?.actor===ownerId?staff:null
+    }
+    const {inbox}=createSalesWorkflow(runtime,login)
+    return createCommunicationInbox({
+      ownerDb:runtime.ownerDb,salesResult:inbox.salesResult,
+      original:key=>key.actorId===ownerId&&key.target.dealId===dealId
+        ?original.call(source,key):Promise.resolve(null),
+    },login).review(dealId)
+  }
+  return {runtime,follow:delivery?follow:null,communication}
 }
 
 // Page commands contain only the selected deal and the user's next action.

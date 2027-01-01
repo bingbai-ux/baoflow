@@ -45,9 +45,9 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
 
   let records:AssignedCreative['records']
   const initial={assignment,event,writerLogin}
-  function connection(identify:Identify,expected:StaffScope,edition=initial){
+  function connection(identify:Identify,expected:StaffScope,edition=initial,assets?:AssignedCreative['assets']){
     const {assignment,event,writerLogin}=edition
-    const host:AssignedCreative={db,writer:writerLogin,records,planning:{
+    const host:AssignedCreative={db,writer:writerLogin,records,assets,planning:{
       async plan(_,actor,deal,id){
         assert.deepEqual(actor,expected)
         return deal===dealId&&id===campaignId?plan:null
@@ -150,6 +150,60 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       // charge. A recorded zero click count is not a zero amount spent.
       const active=await connection(manager,director,updated).store.current(director,campaignId)
       assert.ok(active?.link?.stage==='adopted')
+      // The CRM identities and adopted history are real within this exercise.
+      // The independent media manifest and reviewer-only grants are synthetic.
+      const subject={sku:choice.sku,specRevision:choice.specRevision,purpose:choice.purpose,
+        brandVersion:choice.brandVersion,brandId:sample.evidence.brand_id,clientId:current.lead.clientId,
+        dealId,campaignId,revision:plan.revision,medium:plan.medium,directorId:director.actorId,
+        writerId:sales.actorId,reviewerId:reviewer.actorId,requestId:revisedId,draftRevision:current.lead.version,
+        adoptedSeal:active.link.edition.seal,adoptedVersion:active.version}
+      const before=structuredClone({version:active.version,link:active.link})
+      const withdrawn=new AbortController(),library=new AbortController()
+      const validUntil=new Date(start+3600000).toISOString()
+      const usage={use:'internal-review',approved:true,validUntil,permissionRevision:1} as const
+      const grant={subject:structuredClone(subject),actorId:reviewer.actorId,invalidated:withdrawn.signal,materials:[
+        {...usage,kind:'photo',reference:'sample-photo',revision:2,sha256:'a'.repeat(64)},
+        {...usage,kind:'video',reference:'sample-video',revision:1,sha256:'b'.repeat(64)},
+        {...usage,kind:'3d',reference:'sample-model',revision:3,sha256:'c'.repeat(64)},
+      ]} as const
+      const originals={subject:structuredClone(subject),invalidated:library.signal,materials:[
+        {kind:'photo' as const,reference:'sample-photo',revision:2,sha256:'a'.repeat(64),permissionRevision:1},
+        {kind:'video' as const,reference:'sample-video',revision:1,sha256:'b'.repeat(64),permissionRevision:1},
+        {kind:'3d' as const,reference:'sample-model',revision:3,sha256:'c'.repeat(64),permissionRevision:1},
+      ]}
+      let fileReads=0
+      const requestedBy:string[]=[]
+      const assets:NonNullable<AssignedCreative['assets']>={
+        async permissions(actor,deal,id){
+          assert.deepEqual([deal,id],[dealId,campaignId])
+          requestedBy.push(actor.actorId)
+          if(actor.actorId!==reviewer.actorId)return null
+          return grant
+        },
+        async originals(actor,deal,id){
+          assert.deepEqual([actor,deal,id],[reviewer,dealId,campaignId])
+          fileReads++
+          return originals
+        },
+      }
+      const inspect=()=>connection(admin,reviewer,updated,assets).desk.materials(dealId)
+      const restrictions={canPrint:false,canReuse:false,canSpend:false,canOrder:false,canPublish:false,canContact:false}
+      const denied={...restrictions,state:'hold'}
+      assert.deepEqual(await review().materials(dealId),denied)
+      assert.deepEqual(await connection(operator,sales,updated,assets).desk.materials(dealId),denied)
+      assert.equal(fileReads,0)
+      assert.deepEqual(await inspect(),{...restrictions,state:'available',use:'internal-review',
+        adoptedRevision:current.lead.version,validUntil,materials:[
+          {kind:'photo',revision:2},{kind:'video',revision:1},{kind:'3d',revision:3}]})
+      originals.materials[1].sha256='d'.repeat(64)
+      assert.deepEqual(await inspect(),denied)
+      assert.equal(fileReads,2)
+      withdrawn.abort()
+      assert.deepEqual(await inspect(),denied)
+      assert.equal(fileReads,2)
+      assert.deepEqual(requestedBy,[sales.actorId,reviewer.actorId,reviewer.actorId,reviewer.actorId])
+      const reread=await connection(manager,director,updated).store.current(director,campaignId)
+      assert.deepEqual({version:reread?.version,link:reread?.link},before)
       const at=await databaseTime(db)
       const execution={campaignId,revision:1,requestId:revisedId,draftRevision:current.lead.version,
         directorId:director.actorId,ownerId:sales.actorId,dealId,adoptedSeal:active.link.edition.seal,
