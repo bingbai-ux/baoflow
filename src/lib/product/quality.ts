@@ -188,6 +188,9 @@ async function records(db: SupabaseClient, po: Purchase, owner: Awaited<ReturnTy
   const incident = !!rejection || received.hadDefects || received.open > 0
   const linked = (!rejection || originals?.correction === 'matched') &&
     shipments.every(p => !p.hadDefects || p.correction === 'linked')
+  // A delivery follow-up does not settle a separate rejection in factory QC.
+  const prevention = !incident ? 'no_recorded_issue' : !rejection &&
+    shipments.every(p => !p.hadDefects || p.prevention === 'linked') ? 'linked' : 'unverified'
   function next() {
     if (received.open) return '顧客検収で保留中の品と対象ロットの是正状況を確認'
     if (latest?.decision === 'rejected') return latest.scope === 'new_quantity'
@@ -200,13 +203,16 @@ async function records(db: SupabaseClient, po: Purchase, owner: Awaited<ReturnTy
         !p.linkedRejections.includes(c.rejectedVersion)))) return '再検査の対象数量と出荷時の検品版を便ごとに照合'
     if (approved && !current) return '承認時の検品資料が現在も揃っているか確認'
     if (assessment?.blocked) return '工場の現行評価とこの発注への影響を確認'
+    if (shipments.some(p => p.correction === 'unverified')) return '不良があった便とロットの是正記録を確認'
+    if (shipments.some(p => p.factoryReinspection === 'unverified')) return '不良原因と是正記録に対応する工場の再検査資料を確認'
+    if (shipments.some(p => p.prevention === 'unverified')) return '同じ不良原因と再検査に対応する再発防止策の記録を確認'
     if (po.sample !== false) return '対象発注のサンプル要否と現物確認の原本を照合'
     if (!order?.production) return 'この発注の製造開始記録を確認'
     if (!latest) return '工場の次の作業を確認（' + factoryTask('submit').ja + '）'
-    if (incident) {
-      if (rejection && originals?.correction === 'matched' && originals.reinspection !== 'matched')
+    if (rejection) {
+      if (originals?.correction === 'matched' && originals.reinspection !== 'matched')
         return '是正記録に対応する再検査の原本と検品版を確認'
-      if (rejection && originals?.reinspection === 'matched' && !received.hadDefects)
+      if (originals?.reinspection === 'matched')
         return '是正・再検査後の再発防止策を確認'
       return '是正結果と再発防止策の確認記録を照合'
     }
@@ -227,7 +233,7 @@ async function records(db: SupabaseClient, po: Purchase, owner: Awaited<ReturnTy
       inspection: { latest: latest ?? null, approved, current, productionRecorded: order.production },
       lots: { count: links.length, allocated, recheck }, received, shipments, corrections,
       followUp: { rejection: rejection ?? null, correction: !incident ? 'no_recorded_issue' : linked ? 'linked' : 'unverified',
-        prevention: incident ? 'unverified' : 'no_recorded_issue' },
+        prevention },
       sample: { required: po.sample, dealRound: sample?.round ?? null, dealDecision: sample?.result ?? null, original: 'unknown' },
       test: { required, foodRecord: food?.id ? food.approved : null, original: originals?.food.state ?? 'unknown',
         laboratory: originals?.food.state === 'matched' ? 'linked' : 'unknown' },

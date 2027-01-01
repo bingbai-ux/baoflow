@@ -29,7 +29,7 @@ function acceptance(plan:DeliveryPlan,row:Plan,documents:Map<string,DeliveryCorr
   const pending=new Map(row.checks.filter(c=>c.defective>0).map(c=>[c.id,c]))
   const receipts=new Map(row.receipts.map(r=>[r.id,r]))
   requireLink(receipts.size===row.receipts.length&&new Set(row.checks.map(c=>c.id)).size===row.checks.length)
-  let accepted=0,rechecked=0,linked=0
+  let accepted=0,rechecked=0,linked=0,reinspected=0,prevented=0
   const projected=row.checks.map(c=>{
     const {id,accepted:n,defective,received_on,resolves}=c
     requireLink(uuid(id)&&Number.isSafeInteger(n)&&n>=0&&Number.isSafeInteger(defective)&&defective>=0&&
@@ -48,7 +48,11 @@ function acceptance(plan:DeliveryPlan,row:Plan,documents:Map<string,DeliveryCorr
         requireLink(record.planId===plan.id&&record.clearanceId===plan.clearance_id&&
           record.lotId===plan.lot_id&&record.recheckId===id&&record.quantity===n)
         documents.delete(resolves)
-        if(record.state==='matched'&&record.issuedOn>=prior.received_on)linked+=n
+        if(record.state==='matched'&&record.issuedOn&&record.issuedOn>=prior.received_on){
+          linked+=n
+          if(record.reinspected)reinspected+=n
+          if(record.prevented)prevented+=n
+        }
       }
       pending.delete(resolves)
       rechecked+=n
@@ -60,8 +64,9 @@ function acceptance(plan:DeliveryPlan,row:Plan,documents:Map<string,DeliveryCorr
   requireLink(!receipts.size&&accepted===plan.accepted&&same(projected.sort(),visible.sort())&&
     same(held.sort(compare),plan.open.map(({id,defective,received_on})=>({id,defective,received_on})).sort(compare)))
   const hadDefects=rechecked>0||totals.held>0
-  const correction=!hadDefects?'no_recorded_issue':!totals.held&&linked===rechecked?'linked':'unverified'
-  return {accepted,open:totals.held,rechecked,hadDefects,correction}
+  const coverage=(n:number)=>!hadDefects?'no_recorded_issue':!totals.held&&n===rechecked?'linked':'unverified'
+  return {accepted,open:totals.held,rechecked,hadDefects,correction:coverage(linked),
+    factoryReinspection:coverage(reinspected),prevention:coverage(prevented)}
 }
 
 // Only staff assigned to this PO reach this reader. Compare the release

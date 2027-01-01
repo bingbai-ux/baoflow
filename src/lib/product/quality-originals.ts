@@ -18,14 +18,23 @@ type Document = Readonly<{
   status:'verified'|'revoked'|'pending'; issuedOn:string
 }>
 type Corrected = Readonly<{ finding:Finding; quantity:number }>
+type Edition = Pick<Document,'id'|'revision'|'sha256'>
+// The customer inspection records the incident, not its factory cause.
+// Earlier replacement records may have no cause reference. They can only
+// account for the correction, never a factory retest or preventive action.
+type Delivery = Document & Readonly<{
+  planId:string; clearanceId:string; defectId:string; recheckId:string; quantity:number
+}> & (
+  | { kind:'delivery_correction'; cause?:Edition }
+  | { kind:'delivery_reinspection'; cause:Edition; correction:Edition }
+  | { kind:'delivery_prevention'; cause:Edition; correction:Edition; reinspection:Edition }
+)
 type Original = Document & (
   | { kind:'equipment'; auditId:string; equipmentId:string; validThrough:string|null }
   | { kind:'food'; check:FoodCheck; laboratoryId:string; validThrough:string|null }
-  // A customer replacement is distinct from a factory QC rejection.
-  // The supporting record must name both original inspection entries.
-  | { kind:'delivery_correction'; planId:string; clearanceId:string; defectId:string; recheckId:string; quantity:number }
+  | Delivery
   | ({ kind:'correction' } & Corrected)
-  | ({ kind:'reinspection'; correction:Pick<Document,'id'|'revision'|'sha256'>; approval:Round } & Corrected)
+  | ({ kind:'reinspection'; correction:Edition; approval:Round } & Corrected)
 )
 
 type Request = Readonly<{
@@ -65,6 +74,33 @@ function summary(records:readonly Original[],complete:boolean,today:string):Chec
   return {state,validThrough:dated.sort()[0]??null}
 }
 
+function deliveryEvidence(group:Delivery[],today:string){
+  const {target,planId,clearanceId,defectId,recheckId,quantity}=group[0]
+  const correction=group.find(d=>d.kind==='delivery_correction')
+  const retest=group.find(d=>d.kind==='delivery_reinspection')
+  const prevention=group.find(d=>d.kind==='delivery_prevention')
+  const edition=({id,revision,sha256}:Edition)=>({id,revision,sha256})
+  const cause=group.find(d=>d.cause)?.cause
+  for(const d of group){
+    requireLink(same(d.target,target)&&d.planId===planId&&d.clearanceId===clearanceId&&
+      d.recheckId===recheckId&&d.quantity===quantity)
+    if(d.cause||d.kind!=='delivery_correction')requireLink(cause&&uuid(cause.id)&&validQuantity(cause.revision)&&
+      typeof cause.sha256==='string'&&artworkDigest.test(cause.sha256)&&same(d.cause,cause))
+    if(d.kind!=='delivery_correction'&&correction)requireLink(same(d.correction,edition(correction)))
+    if(d.kind==='delivery_prevention'&&retest)requireLink(same(d.reinspection,edition(retest)))
+  }
+  const distinct=cause?[...group,cause]:group
+  requireLink(new Set(distinct.map(d=>d.id)).size===distinct.length&&
+    new Set(distinct.map(d=>d.sha256)).size===distinct.length)
+  const state=correction?status(correction,today):'unknown'
+  const reinspected=!!(correction?.cause&&state==='matched'&&retest&&status(retest,today)==='matched'&&
+    correction.issuedOn<=retest.issuedOn)
+  const prevented=!!(reinspected&&retest&&prevention&&status(prevention,today)==='matched'&&
+    retest.issuedOn<=prevention.issuedOn)
+  return {lotId:target.lot.id,planId,clearanceId,defectId,recheckId,quantity,
+    issuedOn:correction?.issuedOn,state,reinspected,prevented}
+}
+
 export async function compareQualityOriginals(read:ReadQualityOriginals, request:Request){
   const {purchase,lots,food,findings,approvals}=request
   requireLink(uuid(purchase.agreementRevision) && (!food || (uuid(food.id) && validQuantity(food.revision))))
@@ -73,6 +109,7 @@ export async function compareQualityOriginals(read:ReadQualityOriginals, request
   const today=supplyToday()
   const byLot=new Map(lots.map(lot=>[lot.id,lot]))
   const entries=new Map<string,Original>()
+  const incidents=new Map<string,Delivery[]>()
   const corrected=new Map<string,number>()
   const retested=new Map<string,number>()
   const actions=new Set<string>()
@@ -84,10 +121,15 @@ export async function compareQualityOriginals(read:ReadQualityOriginals, request
       uuid(record.id) && validQuantity(record.revision) && typeof record.sha256==='string' && artworkDigest.test(record.sha256))
     if(kind==='equipment')requireLink(uuid(record.auditId) && uuid(record.equipmentId))
     else if(kind==='food')requireLink(food && same(food,record.check) && uuid(record.laboratoryId))
-    else if(kind==='delivery_correction'){
+    else if(kind==='delivery_correction'||kind==='delivery_reinspection'||kind==='delivery_prevention'){
       requireLink(!actions.has(record.id)&&[record.planId,record.clearanceId,record.defectId,record.recheckId].every(uuid)&&
         record.defectId!==record.recheckId&&validQuantity(record.quantity)&&record.quantity<=lot.quantity)
       actions.add(record.id)
+      const group=incidents.get(record.defectId)??[]
+      requireLink(!group.some(d=>d.kind===kind))
+      group.push(record)
+      incidents.set(record.defectId,group)
+      continue
     }
     else {
       requireLink(!actions.has(record.id) && (kind==='correction' || kind==='reinspection') && findings.some(f=>same(f,record.finding)) &&
@@ -101,7 +143,7 @@ export async function compareQualityOriginals(read:ReadQualityOriginals, request
       totals.set(issue,amount)
     }
     const incident=kind==='correction' || kind==='reinspection'
-    const targetKey=key(kind,lot.id,incident?record.finding.submissionId:kind==='delivery_correction'?record.defectId:'')
+    const targetKey=key(kind,lot.id,incident?record.finding.submissionId:'')
     requireLink(!entries.has(targetKey))
     entries.set(targetKey,record)
   }
@@ -132,9 +174,6 @@ export async function compareQualityOriginals(read:ReadQualityOriginals, request
     return [{lotId,rejectedVersion:c.finding.version,quantity:c.quantity,correction:status(c,today),
       reinspection:state,approvalVersion:retest?.kind==='reinspection'&&state==='matched'?retest.approval.version:null}]
   })
-  const deliveries=(records??[]).flatMap(c=>c.kind==='delivery_correction'?[{
-    lotId:c.target.lot.id,planId:c.planId,clearanceId:c.clearanceId,defectId:c.defectId,recheckId:c.recheckId,
-    quantity:c.quantity,issuedOn:c.issuedOn,state:status(c,today),
-  }]:[])
+  const deliveries=[...incidents.values()].map(group=>deliveryEvidence(group,today))
   return {records,corrections,deliveries,result:{equipment:certificates('equipment'),food:certificates('food'),correction,reinspection}}
 }
