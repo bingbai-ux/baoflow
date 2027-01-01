@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { SettlementCheck } from '../src/lib/finance/settlement-check'
-import { bindCollectionBank, issuedCaseCollections, type CollectionBankRecords, type CollectionOwners } from '../src/lib/finance/issued-collections'
+import { bindCollectionBank, bindCurrentCaseCollections, issuedCaseCollections, type CollectionBankRecords, type CollectionOwners } from '../src/lib/finance/issued-collections'
 import type { ProviderCollectionReader } from '../src/lib/finance/provider-collections'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { bindCaseCashReview, readCaseFinance, readCaseFunding, readCaseReceipts, readCurrentCaseFinance,
@@ -852,7 +852,7 @@ async function currentCase(warehouse:CashCase['warehouse']=null,revision=2,plann
   const reader=new CashPositionReader(identity,bank)
   const open=(changes:Partial<CashFreshness>={},db=caseConnection(financeCase()).db)=>
     readCurrentCaseFinance(db,dealId,asOf,reader,{...fresh,...changes})
-  return {open,closing,close,ledger,correction,bank,approval}
+  return {open,closing,close,ledger,correction,bank,approval,postedCredits:page.postings.slice(1,credits.length+1)}
 }
 
 // Two independent, synthetic case balances. Neither the customer's paid
@@ -1036,6 +1036,40 @@ test('O09/C05 | 同一請求の入金仕訳と残高のみ管理者照会に接�
     assert.deepEqual(result.invoice,joined.invoice)
     assert.deepEqual(result.payment,joined.payment)
   }
+  // The invoice, bank export and journals retain distinct issuers. Midnight
+  // in Japan is still the previous UTC date. Only the scheduled debit is new.
+  let providerTime=Date.parse('2027-01-09T14:59:59.999Z'),bankReads=0
+  const record={...issued,complete:true as const}
+  const entries=collections.requests.map(r=>({requestId:r.requestId,match:collections.sources.bank.match(r)}))
+  const records={
+    provider:{...receipts.provider,nowMs:()=>providerTime},funding:owners.funding,closing:base.closing,
+    bank:{async credits(){
+      bankReads++
+      return {...record,evidenceId:'bank-export',credits:credits.map(row=>{
+        const {book,...credit}=row
+        assert.ok(book)
+        return credit
+      })}
+    }},
+    accounting:{journals:async()=>({...record,evidenceId:'ledger-export',bankEvidenceId:'bank-export',
+      bankRevision:1,collectionRevision:1,history:[{revision:1,entries}],
+      account:{fundingId:identity.fundingId,officeId,credits:base.postedCredits}})},
+  }
+  const db=caseConnection(rows).db
+  const today=bindCurrentCaseCollections(db,records)
+  assert.equal((await today(dealId)).payment,null)
+  providerTime++
+  rows.profiles[0].role='sales'
+  assert.equal((await today(dealId)).invoice,null)
+  assert.equal(bankReads,0)
+  rows.profiles[0].role='admin'
+  const matched=await today(dealId)
+  assert.deepEqual(matched,joined)
+  assert.equal(bankReads,1)
+  const mixed=await bindCurrentCaseCollections(db,{...records,accounting:{journals:async()=>({
+    ...await records.accounting.journals(),key:{...key,invoiceId:'other'},
+  })}})(dealId)
+  assert.deepEqual([mixed.state,mixed.invoice,mixed.payment],['held',joined.invoice,null])
   const other=await currentCase(null,4,scheduled)
   separate(await read({...receipts,funding:resolve(other,withSchedule(other.close))}))
   const old=credits[0].book.entries[0]
@@ -1045,6 +1079,11 @@ test('O09/C05 | 同一請求の入金仕訳と残高のみ管理者照会に接�
   const prior=closes
   separate(await read(owners,table=>{if(table==='summary'&&closes===prior+2)stop.abort()}))
   assert.ok(stop.signal.aborted)
+  const rollover=caseConnection(rows,(table,n)=>{
+    if(table==='summary'&&n===2)t.mock.timers.setTime(Date.parse('2027-01-10T15:00:00Z'))
+  })
+  const expired=await bindCurrentCaseCollections(rollover.db,{...records,funding:null})(dealId)
+  assert.deepEqual([expired.state,expired.invoice,expired.payment],['held',null,null])
 })
 
 test('O09 | 担当管理者だけが訂正仕訳・試算表の残高と同じ原本で資金予定を確認する。実績、利益には加算しない',async()=>{

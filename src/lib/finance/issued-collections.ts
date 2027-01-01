@@ -1,6 +1,8 @@
 import { bindProviderCollections, type ProviderCollectionReader } from './provider-collections'
 import { amount, check, id, isoDay, stableSnapshot } from './check'
-import type { CaseCollectionSource, CollectionEvidence } from './case-collections'
+import type { SupabaseClient } from '@supabase/supabase-js'
+import { todayInJapan } from '../process/stages'
+import { readTodaysCaseCollections, type CaseCollectionSource, type CollectionEvidence } from './case-collections'
 import type { CaseFundingResolver } from './customer-receipts'
 import type { BankMatch } from './collections'
 import type { CashPosting, InvoiceCredits } from './cash-position'
@@ -87,14 +89,51 @@ export function bindCollectionBank(records:CollectionBankRecords|null):Collectio
       const approval=await createJournalApprovals(closing)(review,day)
       check(approval&&reconcilePostings(review,day,account.officeId,account.credits,approval)
         .every(j=>j.state==='active'),issue)
+      // The receipt reader checks the book as approved. Preserve its exact
+      // historical mapping only after validating today's close and every
+      // correction above. The current ledger remains the funding source.
+      const receipts=account.credits.map(credit=>{
+        const {book}=credit
+        const proof=approval.statements.find(row=>row.statementId===credit.statementId)
+        const head=proof?.versions.find(row=>row.source.revision===book?.source.revision)
+        check(book&&head,issue)
+        return {...credit,book:{...book,mapping:head.mapping}}
+      })
       const invalidated=AbortSignal.any([statement.invalidated,ledger.invalidated,approval.invalidated])
       const current=()=>active()&&!invalidated.aborted&&stableSnapshot(statement)===bankStamp&&stableSnapshot(ledger)===ledgerStamp
-      return current()?{key,asOf:day,revision,account,history,invalidated,current}:null
+      return current()?{key,asOf:day,revision,account:{...account,credits:receipts},history,invalidated,current}:null
     }catch{return null}
   }}
 }
 
+type CurrentRecords=CollectionBankRecords & Pick<CollectionOwners,'provider'|'funding'>
+const japan=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tokyo'})
+
+// Only the deal is selected by the caller. Keep the provider clock, bank,
+// journals and optional cash forecast on the same JST day through re-read.
+// This does not change or attest to the database session's CURRENT_DATE.
+export function bindCurrentCaseCollections(db:SupabaseClient,records:CurrentRecords|null){
+  const source:CaseCollectionSource={async read(key,day){
+    if(!records)return null
+    const {provider,bank,accounting,closing,funding}=records
+    if(Object.is(provider,bank)||Object.is(provider,accounting)||
+      Object.is(provider.payments,bank.credits)||Object.is(provider.payments,accounting.journals))return null
+    const current=()=>{
+      if(records.provider!==provider||records.bank!==bank||records.accounting!==accounting||
+        records.closing!==closing||records.funding!==funding||todayInJapan()!==day)return false
+      const now=provider.nowMs()
+      return amount(now)&&japan.format(now)===day
+    }
+    return issued({provider,bank:bindCollectionBank(records),funding},current).read(key,day)
+  }}
+  return (dealId:string)=>readTodaysCaseCollections(db,dealId,source)
+}
+
 export function issuedCaseCollections(owners:CollectionOwners|null):CaseCollectionSource{
+  return issued(owners)
+}
+
+function issued(owners:CollectionOwners|null,live?:()=>boolean):CaseCollectionSource{
   return {async read(selection,day){
     if(typeof window!=='undefined'||!owners||!isoDay(day))return null
     try{
@@ -105,7 +144,7 @@ export function issuedCaseCollections(owners:CollectionOwners|null):CaseCollecti
       const {statements}=bank
       const current=()=>owners.provider===provider&&owners.bank===bank&&provider.payments===payments&&
         provider.approval===approval&&provider.inbox===inbox&&provider.verify===verify&&
-        provider.nowMs===nowMs&&bank.statements===statements
+        provider.nowMs===nowMs&&bank.statements===statements&&(!live||live())
       check(current(),issue)
       const original=await payments.call(provider,key,day)
       check(original&&current()&&same(original.key,key)&&original.asOf===day&&amount(original.revision,1),issue)

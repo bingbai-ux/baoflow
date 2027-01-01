@@ -1,4 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { todayInJapan } from '../process/stages'
 import { requireAgreement } from '../contracts/operations'
 import { matchedVersions } from './accounting'
 import type { InvoiceCredits } from './cash-position'
@@ -180,9 +181,19 @@ async function financeForInvoice(db:SupabaseClient,current:Invoice,day:string,
   }catch{return null}
 }
 
+const blocked=Object.freeze({state:'held',invoice:null,payment:null,next:'担当管理者・発行請求・合意版を再確認してください',...restrictions} as const)
+
+// Pin a single local day before the first permission check. A midnight
+// rollover also invalidates the invoice, even if its amounts did not change.
+export async function readTodaysCaseCollections(db:SupabaseClient,dealId:string,source:CaseCollectionSource|null){
+  if(typeof window!=='undefined'||!id(dealId))return blocked
+  const day=todayInJapan()
+  const result=await readCaseCollections(db,dealId,day,source)
+  return day===todayInJapan()?result:blocked
+}
+
 // Session-bound #9 database. Never issue, retry, post or acknowledge here.
 export async function readCaseCollections(db:SupabaseClient,dealId:string,asOf:string,source:CaseCollectionSource|null){
-  const blocked={state:'held',invoice:null,payment:null,next:'担当管理者・発行請求・合意版を再確認してください',...restrictions} as const
   try{
     const current=await collectionInvoice(db,dealId,asOf)
     const {order,observed}=current
