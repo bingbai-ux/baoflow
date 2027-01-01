@@ -36,7 +36,7 @@ type Read<T>=(sql:Sql,owner:ClientScope,dealId:string)=>Promise<Page<T>|null>
 // Each provider independently resolves the complete current publication for
 // the case, not a requested historical revision. Return null when unknown.
 // Pin through ownerDb validation and retire the signal on any replacement.
-export interface InitialCheckoutSources extends Pick<CheckoutPublications,'ownerDb'|'now'|'custody'> {
+export interface InitialCheckoutSources extends Pick<CheckoutPublications,'ownerDb'|'now'|'custody'|'recovery'> {
   purchase(sql:Sql,owner:ClientScope,dealId:string):Promise<CheckoutPage<InitialDecision>|null>
   adoption:Read<Originals['adoption']>
   pricing:Read<Originals['pricing']>
@@ -111,6 +111,7 @@ export function createCheckoutPublications(source:InitialCheckoutSources):Checko
   return {
     now:()=>source.now(),
     custody:source.custody?.bind(source),
+    get recovery(){return source.recovery},
     ownerDb:(owner,run,validate)=>source.ownerDb(owner,async sql=>{
       check(typeof window==='undefined'&&owner.role==='client'&&!active.has(sql))
       active.set(sql,{owner})

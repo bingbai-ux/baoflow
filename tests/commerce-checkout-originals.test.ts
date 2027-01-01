@@ -4,6 +4,7 @@ import { PGlite } from '@electric-sql/pglite'
 import { bindOwnerCheckout, checkoutBuyerSql, type CheckoutPublications, type CheckoutRecords } from '../src/lib/commerce/checkout-originals'
 import { createCheckoutPublications, type InitialCheckoutSources, type InitialDecision } from '../src/lib/commerce/checkout-publications'
 import { createCheckoutCustody, type InitialConfirmation, type InitialIssuer, type InitialIssuerRecord } from '../src/lib/commerce/checkout-custody'
+import type { InitialReceiptRecovery, InitialReceiptTicket } from '../src/lib/commerce/checkout-recovery'
 import type { CheckoutSession } from '../src/lib/commerce/customer-checkout'
 import { sampleShop } from './fixtures/commerce'
 import { buyer, carton, exerciseNow, order100, paperCup, priceBook } from './fixtures/standard-cup'
@@ -264,11 +265,39 @@ function reviewedProof(){
   return {...ctx,inspection,proof,revoke,key}
 }
 
+function receiptTicket(pair:InitialConfirmation):InitialReceiptTicket{
+  const {issuerId,inspectionEdition,approval,issued:{requestId,proof}}=pair
+  return {actorId,clientId,dealId,issuerId,inspectionEdition,requestId,approval,proof}
+}
+
+function readPermission(ticket:()=>InitialReceiptTicket|undefined,record:InitialReceiptRecovery['record']){
+  const grant=new AbortController(),origin=new AbortController()
+  const read:InitialReceiptRecovery={
+    async original(){
+      const key=ticket()
+      return key?{ticket:structuredClone(key),invalidated:origin.signal}:null
+    },
+    async permit(){
+      const key=ticket()
+      return key?{ticket:structuredClone(key),purpose:'lookup',allowed:true,validUntil,invalidated:grant.signal}:null
+    },
+    record,
+  }
+  return {read,grant}
+}
+
 function custody(){
   const ctx=reviewedProof()
   const {sources,proof,revoke,key}=ctx
   const saved={rows:[] as InitialConfirmation[],missing:false,unknown:false,revokeOnSave:false,
     saves:0,cancels:0,loseReply:false}
+  let retained:InitialReceiptTicket|undefined
+  const permission=readPermission(()=>retained,async sql=>{
+    assert.equal(sql,active)
+    if(saved.missing||saved.unknown||!staging)return null
+    return {count:staging.length,rows:staging.map(confirmation=>({actorId,clientId,dealId,...key,confirmation}))}
+  })
+  sources.recovery=permission.read
   const transaction=sources.ownerDb
   let staging:InitialConfirmation[]|undefined
   let active:unknown
@@ -277,6 +306,7 @@ function custody(){
     try{
       const result=await transaction(owner,async sql=>{active=sql;return run(sql)},validate)
       saved.rows=staging
+      if(staging.length===1&&!retained)retained=receiptTicket(staging[0])
       if(saved.loseReply){saved.loseReply=false;throw Error('synthetic loss after commit')}
       return result
     }finally{active=undefined;staging=undefined}
@@ -306,7 +336,7 @@ function custody(){
       },
     }
   }
-  return {...ctx,saved}
+  return {...ctx,saved,permission}
 }
 
 async function prepared(ctx:ReturnType<typeof reviewedProof>){
@@ -342,6 +372,50 @@ test('one first-purchase confirmation per issuer and inspection, including cance
   assert.notEqual((await ctx.open().inspect()).state,'approved')
   assert.deepEqual([ctx.saved.saves,ctx.saved.cancels,ctx.saved.rows.length],[1,1,1])
   assert.deepEqual(ctx.pages.purchase.rows,original)
+})
+
+test('a lost initial confirmation can be read after withdrawal without reauthorizing a purchase',async()=>{
+  const ctx=custody(),purchase=await prepared(ctx)
+  ctx.saved.loseReply=true
+  assert.equal((await purchase.accept()).state,'lookup')
+  const original=structuredClone(ctx.saved.rows)
+  const {requestId}=original[0].issued
+  ctx.pages.rights.status='withdrawn'
+  ctx.pages.pricing.revision='P2'
+  ctx.revoke.abort()
+  ctx.loads.length=0
+  const restored=ctx.open()
+  assert.deepEqual(await restored.receipt!(),{state:'review',requestId})
+  assert.deepEqual(ctx.loads,[])
+  assert.equal((await restored.cancel!(requestId)).state,'lookup')
+  assert.notEqual((await restored.inspect()).state,'approved')
+  ctx.permission.grant.abort()
+  assert.equal((await ctx.open().receipt!()).state,'lookup')
+  assert.deepEqual(ctx.saved.rows,original)
+  assert.deepEqual([ctx.saved.saves,ctx.saved.cancels],[1,0])
+})
+
+test('a different active inspection, buyer or recovery ticket cannot stand in for the lost receipt',async()=>{
+  const ctx=custody(),purchase=await prepared(ctx)
+  ctx.saved.loseReply=true
+  assert.equal((await purchase.accept()).state,'lookup')
+  const other=custody()
+  other.inspection.inspectionEdition=other.proof.inspectionEdition=other.key.inspectionEdition='I2'
+  const later=await (await prepared(other)).accept()
+  assert.equal(later.state,'review')
+  const previous=ctx.saved.rows
+  ctx.saved.rows=other.saved.rows
+  ctx.key.inspectionEdition='I2'
+  assert.equal((await ctx.open().receipt!()).state,'lookup')
+  ctx.saved.rows=previous
+  ctx.key.inspectionEdition='I1'
+  ctx.sources.recovery={...ctx.permission.read,permit:other.permission.read.permit}
+  assert.equal((await ctx.open().receipt!()).state,'lookup')
+  ctx.sources.recovery=undefined
+  assert.equal((await ctx.open().receipt!()).state,'lookup')
+  ctx.sources.recovery=ctx.permission.read
+  ctx.state.login=clientId
+  assert.equal((await ctx.open().receipt!()).state,'lookup')
 })
 
 test('a missing proof, another issuer, unconfirmed rights or revocation before commit cannot create a receipt',async()=>{
@@ -395,7 +469,7 @@ const replace:InitialIssuer['replace']=(sql,before,next)=>sql.query<InitialIssue
     returning *`,[before.actorId,before.clientId,before.dealId,before.issuerId,before.inspectionEdition,
       before.confirmation,next])
 
-function issuerSession(db:PGlite){
+function issuerSession(db:PGlite,ticket?:InitialReceiptTicket){
   const ctx=reviewedProof()
   const {sources,proof,revoke}=ctx
   const original=sources.ownerDb
@@ -414,17 +488,21 @@ function issuerSession(db:PGlite){
     return result
   }
   sources.custody=createCheckoutCustody({proof:async()=>proof,lock,replace})
+  sources.recovery=readPermission(()=>ticket,async sql=>{
+    const {rows}=await lock(sql,buyer,dealId)
+    return {count:rows.length,rows}
+  }).read
   return {...ctx,fault}
 }
 
 test('issuer SQL survives reopening with one paired confirmation, then only its exact cancellation',async t=>{
   let db=new PGlite()
   t.after(()=>db.close())
-  const reopen=async()=>{
+  const reopen=async(ticket:InitialReceiptTicket)=>{
     const image=await db.dumpDataDir('none')
     await db.close()
     db=new PGlite({loadDataDir:image})
-    return issuerSession(db)
+    return issuerSession(db,ticket)
   }
   await db.exec(`create table exercise_inspection (
     "issuerId" text not null, "inspectionEdition" text not null,
@@ -460,7 +538,8 @@ test('issuer SQL survives reopening with one paired confirmation, then only its 
   assert.deepEqual((await replace(db,empty,pair)).rows,[])
   assert.deepEqual(await current(),accepted)
 
-  const fresh=await reopen()
+  const ticket=receiptTicket(pair)
+  const fresh=await reopen(ticket)
   const recovered=await fresh.open().receipt!()
   assert.deepEqual(recovered,{state:'review',requestId:pair.issued.requestId})
   assert.equal((await fresh.open().cancel!(crypto.randomUUID())).state,'lookup')
@@ -468,7 +547,7 @@ test('issuer SQL survives reopening with one paired confirmation, then only its 
   fresh.fault.loseReply=true
   assert.equal((await fresh.open().cancel!(pair.issued.requestId)).state,'lookup')
   const cancelled={...pair,issued:{...pair.issued,status:'cancelled' as const}}
-  const after=await reopen()
+  const after=await reopen(ticket)
   assert.deepEqual(await after.open().receipt!(),{state:'cancelled',requestId:pair.issued.requestId})
   assert.notEqual((await after.open().inspect()).state,'approved')
   assert.deepEqual((await replace(db,accepted,cancelled)).rows,[])

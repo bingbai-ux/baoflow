@@ -1,6 +1,7 @@
 import { sameProduct, type DesignRef, type ProductKey } from '../contracts/catalog'
 import { sameBuyer, stableStamp, type Shop } from './checkout'
 import { initialConfirmation, matchInspection, type InitialCustody, type InitialInspection } from './checkout-custody'
+import { readInitialReceipt, type InitialReceiptRecovery } from './checkout-recovery'
 import { bindCustomerCheckout, checkoutBuyer, type CheckoutCase, type CheckoutIssuer, type CheckoutSession } from './customer-checkout'
 import { assigned, requestNumber, reviewFingerprint } from './draft'
 import { amount } from './forecast'
@@ -36,6 +37,7 @@ export type CheckoutPage<T>=Readonly<{
   validFrom:string;validUntil:string;invalidated:AbortSignal;rows:readonly T[]
 }>
 export interface CheckoutPublications extends Pick<PortalPublications,'ownerDb'|'now'>{
+  recovery?:InitialReceiptRecovery
   custody?(sql:Sql,owner:CheckoutCase['scope'],dealId:string):Promise<InitialCustody|null>
   current<K extends keyof CheckoutRecords>(sql:Sql,kind:K,dealId:string):Promise<CheckoutPage<CheckoutRecords[K]>|null>
 }
@@ -55,6 +57,13 @@ function one<T>(rows:readonly T[],matches:(v:T)=>boolean){
   return selected[0]
 }
 
+async function assignmentDate(sql:Sql,owner:CheckoutCase['scope'],id:string){
+  const {rows}=await sql.query<Assignment & {dealUpdatedAt:string}>(checkoutBuyerSql,[id,owner.clientId,owner.actorId])
+  check(rows.length===1&&rows[0].actorId===owner.actorId&&rows[0].clientId===owner.clientId&&
+    rows[0].dealId===id&&validDeadline(rows[0].dealUpdatedAt))
+  return rows[0].dealUpdatedAt
+}
+
 type Custody=Awaited<ReturnType<typeof initialConfirmation>>
 const held={state:'held'} as const
 const lookup={state:'lookup'} as const
@@ -68,7 +77,8 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
     check(n!==undefined&&Number.isSafeInteger(n)&&n>=clock)
     return clock=n
   }
-  const custody=host?.custody
+  const custody=host?.custody,recovery=host?.recovery
+  let attempted:string|undefined
   let bound:CheckoutCase['scope']|undefined,approval:string|undefined
   let displayed:{version:string;fingerprint:string}|undefined
   async function within<T>(owner:CheckoutCase['scope'],id:string,deal:CheckoutCase['deal']|undefined,
@@ -85,12 +95,7 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
       }
       const result=await host.ownerDb(owner,async sql=>{
         check(!done)
-        const buyer=async()=>{
-          const {rows}=await sql.query<Assignment & {dealUpdatedAt:string}>(checkoutBuyerSql,[id,owner.clientId,owner.actorId])
-          check(rows.length===1&&rows[0].actorId===owner.actorId&&rows[0].clientId===owner.clientId&&
-            rows[0].dealId===id&&validDeadline(rows[0].dealUpdatedAt))
-          return rows[0].dealUpdatedAt
-        }
+        const buyer=()=>assignmentDate(sql,owner,id)
         const updated=await buyer()
         const read=async<K extends keyof CheckoutRecords>(kind:K):Promise<readonly CheckoutRecords[K][]>=>{
           const page=await host.current(sql,kind,id)
@@ -198,17 +203,42 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
       return result
     },
   }:null,issuer)
-  // Locate only the authenticated case's current issuance. A request ID
-  // can constrain cancellation but cannot select a different proof or case.
-  async function receipt(cancelId?:string){
+  // A lost reply pins this session's attempt. A new session requires
+  // the owner's retained ticket. Never use the current purchase to find it.
+  async function receipt(){
+    try{
+      check(host&&recovery&&host.recovery===recovery)
+      const {owner}=await checkoutBuyer(db,dealId)
+      check(!bound||sameBuyer(bound,owner))
+      bound=owner
+      let entered=false,validated=false
+      let ready:Awaited<ReturnType<typeof readInitialReceipt>>|undefined
+      const active=()=>{
+        check(ready&&host?.recovery===recovery)
+        ready.active()
+      }
+      await host.ownerDb(owner,async sql=>{
+        check(!entered)
+        entered=true
+        const before=await assignmentDate(sql,owner,dealId)
+        const read=await readInitialReceipt(recovery,sql,owner,dealId,now,attempted)
+        check(sameBuyer((await checkoutBuyer(db,dealId)).owner,owner)&&await assignmentDate(sql,owner,dealId)===before)
+        ready=read
+      },()=>{check(!validated);active();validated=true})
+      check(validated&&ready)
+      active()
+      return ready.result
+    }catch{return lookup}
+  }
+  // Cancellation still needs the current inspection, terms and authority.
+  // A lookup grant is never sufficient to modify the original.
+  async function cancel(cancelId:string){
     try{
       const {owner,deal}=await checkoutBuyer(db,dealId)
       const {result,active}=await within(owner,dealId,deal,async(_,slot)=>{
         check(slot?.existing&&sameBuyer((await checkoutBuyer(db,dealId)).owner,owner))
-        const {requestId,status}=slot.existing
-        if(cancelId!==undefined)await slot.cancel(cancelId)
-        return cancelId!==undefined||status==='cancelled'?{state:'cancelled',requestId} as const:
-          {state:'review',requestId} as const
+        await slot.cancel(cancelId)
+        return {state:'cancelled',requestId:cancelId} as const
       })
       active()
       return result
@@ -216,6 +246,7 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
   }
   let pending=false
   return {
+    ...(issuer||recovery?{receipt}:{}),
     ...(issuer?{
       async accept(version:string){
         if(pending)return lookup
@@ -224,15 +255,15 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
         pending=true
         try{
           live()
-          const result=await checkout.accept(crypto.randomUUID(),fingerprint)
+          attempted=crypto.randomUUID()
+          const result=await checkout.accept(attempted,fingerprint)
           return result.state==='review'?{state:'review',requestId:result.requestId} as const:result
         }catch{return lookup}
       },
-      receipt:()=>receipt(),
       async cancel(requestId:string){
         if(!requestNumber(requestId))return held
         pending=true
-        return receipt(requestId)
+        return cancel(requestId)
       },
     }:{}),
     async inspect(){
