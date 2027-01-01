@@ -72,6 +72,49 @@ export function connectIssuedCreativeService(session:CreativeSession,dealId:stri
   })
 }
 
+// The appointment records the two editions, never their prices. The three
+// private readers are already scoped by their owners and take no proposed
+// review data. Each returns the same live edition until it is invalidated.
+type ExpenseRef=Pick<Expense,'requestId'|'jobId'|'attempt'|'evidenceId'|'revision'>
+type Mandate=Omit<CreativeReviewAppointment,'initialExpense'|'revisedExpense'> & Readonly<{
+  initialExpense:ExpenseRef;revisedExpense:ExpenseRef
+}>
+type IssuedExpense=Readonly<{expense:Expense;invalidated:AbortSignal}>
+export type CreativeReviewSources=Readonly<{
+  appointment():Mandate|null
+  initial():IssuedExpense|null
+  revised():IssuedExpense|null
+}>
+
+export function bindCreativeReviewAppointment(sources:CreativeReviewSources|null):NonNullable<CreativeReviewIssuer['appointment']>{
+  const missing=()=>null
+  if(typeof window!=='undefined'||!sources)return missing
+  const {appointment,initial,revised}=sources
+  if(typeof appointment!=='function'||typeof initial!=='function'||typeof revised!=='function'||initial===revised)return missing
+  const grant=appointment.call(sources)
+  if(!grant||!(grant.invalidated instanceof AbortSignal)||grant.invalidated.aborted)return missing
+  const first=initial.call(sources),next=revised.call(sources)
+  const matches=(ref:ExpenseRef,row:IssuedExpense)=>{
+    if(!row.expense||!(row.invalidated instanceof AbortSignal)||row.invalidated.aborted)return false
+    const {requestId,jobId,attempt,evidenceId,revision,ownerId}=row.expense
+    return ownerId===grant.ownerId&&stableRecord(ref)===stableRecord({requestId,jobId,attempt,evidenceId,revision})
+  }
+  if(!first||!next||!matches(grant.initialExpense,first)||!matches(grant.revisedExpense,next))return missing
+  const originals=[grant,first,next]
+  const edition=stableRecord(originals),signals=originals.map(row=>row.invalidated)
+  const changed=new AbortController(),invalidated=AbortSignal.any([...signals,changed.signal])
+  const view=Object.freeze({...grant,initialExpense:first.expense,revisedExpense:next.expense,invalidated})
+  // pinAppointment rechecks this binding through the existing writer's ACK.
+  // appointedCreativeQuota still verifies both jobs on that transaction.
+  return ()=>{
+    if(invalidated.aborted)return null
+    if(sources.appointment!==appointment||sources.initial!==initial||sources.revised!==revised||
+      sources.appointment()!==grant||sources.initial()!==first||sources.revised()!==next||
+      originals.some((row,i)=>row.invalidated!==signals[i])||stableRecord(originals)!==edition)changed.abort()
+    return invalidated.aborted?null:view
+  }
+}
+
 function pinAppointment(issued:CreativeReviewIssuer){
   // Every revised decision needs its own assignment. Worker recovery
   // appointments and historic sign-ins cannot authorize this read.

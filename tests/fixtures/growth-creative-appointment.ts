@@ -2,7 +2,7 @@
 // receipts are retained from separate reads of the existing draft chain.
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import type { CreativeReviewIssuer, CreativeReviewAppointment } from '../../src/lib/growth/creative-issuer'
+import { bindCreativeReviewAppointment, type CreativeReviewIssuer, type CreativeReviewAppointment } from '../../src/lib/growth/creative-issuer'
 import type { CaseReviewDesk } from '../../src/lib/growth/creative-recheck'
 
 type Read=()=>CaseReviewDesk
@@ -14,21 +14,30 @@ export function reviewAppointment({dealId,campaignId,reviewerId,ownerId,director
   assert.notEqual(initialExpense.requestId,requestId)
   assert.equal(revisedExpense.requestId,requestId)
   assert.equal(revisedExpense.ownerId,ownerId)
+  // The exercise's independent assignment keeps only the two references.
+  // Each original amount was verified separately by its own quota reader.
+  const ref=({requestId,jobId,attempt,evidenceId,revision}:typeof initialExpense)=>({requestId,jobId,attempt,evidenceId,revision})
   const appointment={dealId,campaignId,reviewerId,ownerId,directorId,salesRequestId,requestId,
-    initialExpense,revisedExpense,permitId,permitRevision,invalidated:new AbortController().signal}
+    initialExpense:ref(initialExpense),revisedExpense:ref(revisedExpense),permitId,permitRevision,invalidated:new AbortController().signal}
+  const first={expense:initialExpense,invalidated:new AbortController().signal}
+  const next={expense:revisedExpense,invalidated:new AbortController().signal}
   let probe='',observed=false,committed=0
   function bind(issuer:CreativeReviewIssuer):CreativeReviewIssuer{
     assert.equal(issuer.dealId,dealId)
     const {service}=issuer,mode=probe
     // Only exercise publications are supplied here. The ordinary server
     // checks the assignment, the two receipts, the right and the charge.
-    if(mode==='missing'){observed=true;return issuer}
     const record=mode==='appointment'?{...appointment,invalidated:AbortSignal.abort()}:
       mode==='transfer'?{...appointment,reviewerId:randomUUID()}:appointment
-    return {...issuer,appointment(){
-      if(mode==='appointment'||mode==='transfer')observed=true
-      return record
-    },service:{
+    const read=bindCreativeReviewAppointment({
+      appointment(){
+        if(mode==='missing'||mode==='appointment'||mode==='transfer')observed=true
+        return mode==='missing'?null:record
+      },
+      initial:()=>first,
+      revised:()=>next,
+    })
+    return {...issuer,appointment:read,service:{
       writer:service.writer,
       current:(...args)=>service.current(...args),
       planning:{

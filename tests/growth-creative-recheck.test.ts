@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import type { CreativeReviewAppointment, CreativeReviewIssuer } from '../src/lib/growth/creative-issuer'
+import { bindCreativeReviewAppointment, type CreativeReviewAppointment, type CreativeReviewIssuer } from '../src/lib/growth/creative-issuer'
 import { caseRecheck, createIssuedReviewSource, type ReviewSource } from '../src/lib/growth/creative-recheck'
 import type { CreativeSession } from '../src/lib/growth/creative-transaction'
 import { accepted, director, event, id, MockSales, pilot, reviewer } from './fixtures/growth'
@@ -87,6 +87,32 @@ test('原本が失効・移管・欠落したら他担当の原稿、費用や�
   assert.deepEqual(await original.recheck(dealId),blocked)
   assert.deepEqual(await page.submit('old','old',accepted),blocked)
   assert.deepEqual([reads,other],[1,0])
+})
+
+test('改稿の任命には費用版だけを固定。別の初稿費・欠測・各発行元の撤回で旧照会を閉じる',()=>{
+  const mandateStop=new AbortController(),firstStop=new AbortController(),nextStop=new AbortController()
+  const {initialExpense,revisedExpense,...role}=mandate(mandateStop.signal)
+  const ref=({requestId,jobId,attempt,evidenceId,revision}:typeof initialExpense)=>({requestId,jobId,attempt,evidenceId,revision})
+  const grant={...role,initialExpense:ref(initialExpense),revisedExpense:ref(revisedExpense)}
+  const first={expense:initialExpense,invalidated:firstStop.signal}
+  const next={expense:revisedExpense,invalidated:nextStop.signal}
+  const owners={appointment:()=>grant,initial:()=>first,revised:()=>next}
+  assert.equal(bindCreativeReviewAppointment({...owners,initial:()=>null})(),null)
+  assert.equal(bindCreativeReviewAppointment({...owners,revised:()=>first})(),null)
+  const other={...first,expense:{...initialExpense,revision:initialExpense.revision+1}}
+  assert.equal(bindCreativeReviewAppointment({...owners,initial:()=>other})(),null)
+  const read=bindCreativeReviewAppointment(owners),selected=read()
+  assert.ok(selected&&read()===selected)
+  assert.deepEqual([selected.initialExpense.amountJpy,selected.revisedExpense.amountJpy],[63,0])
+  const original=owners.initial
+  owners.initial=()=>first
+  assert.equal(read(),null)
+  owners.initial=original
+  assert.ok(selected.invalidated.aborted&&read()===null)
+  const reopened=bindCreativeReviewAppointment(owners),live=reopened()
+  assert.ok(live)
+  nextStop.abort()
+  assert.ok(live.invalidated.aborted&&reopened()===null)
 })
 
 test('独立任命を必須にした審査で、任命なし・初稿費の流用・担当交代・照会中の撤回は保留',async()=>{
