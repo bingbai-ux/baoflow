@@ -255,6 +255,7 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
         const before=await assignmentDate(sql,owner,dealId)
         const read=await readInitialReceipt(recovery,sql,owner,dealId,now,attempted)
         check(sameBuyer((await checkoutBuyer(db,dealId)).owner,owner)&&await assignmentDate(sql,owner,dealId)===before)
+        await read.recheck()
         ready=read
       },()=>{check(!validated);active();validated=true})
       check(validated&&ready)

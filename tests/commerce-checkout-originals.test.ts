@@ -482,7 +482,7 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   let fault:'factory'|'reply'|null=null,rollbacks=0,discarded=0
   const writes:string[]=[],commits:string[]=[]
   let profileVersion='1',companyVersion='2'
-  let beforeCommit=()=>{},afterStage=()=>{}
+  let beforeCommit=()=>{},afterStage=()=>{},afterRead=()=>{}
   const permission=readPermission(()=>original,async()=>assert.fail('use the private issuer'))
   let issue=new AbortController()
   function connect(){
@@ -532,6 +532,7 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
         saved=staged
         if(changed&&saved)commits.push(saved.issued.status)
         if(changed&&saved&&!original)original=receiptTicket(saved)
+        if(!changed)afterRead()
         if(changed&&fault==='reply')throw Error('synthetic reply lost')
       },
       async rollback(){open=false;rollbacks++},
@@ -631,6 +632,43 @@ test('顧客本人の初回入口で工場回答を再照合し、応答不明�
   const receipt={state:'review',requestId:original.requestId}
   ctx.loads.length=0
   assert.deepEqual(await again().receipt!(),receipt)
+  assert.deepEqual(ctx.loads,[])
+  // The ticket and amount stay the same. Replacing either independent
+  // publication during the lookup still withholds the status.
+  const {original:readOriginal,permit:readGrant}=permission.read
+  let originals=0,permits=0
+  permission.read.original=async(...args)=>{
+    const origin=await readOriginal(...args)
+    return origin&&{...origin,revision:'ticket-'+(++originals)}
+  }
+  assert.deepEqual(await again().receipt!(),{state:'lookup'})
+  assert.equal(originals,2)
+  permission.read.original=readOriginal
+  permission.read.permit=async(...args)=>{
+    const grant=await readGrant(...args)
+    return grant&&{...grant,revision:'lookup-'+(++permits)}
+  }
+  assert.deepEqual(await again().receipt!(),{state:'lookup'})
+  assert.equal(permits,2)
+  const otherSignal=new AbortController()
+  permission.read.permit=async(...args)=>{
+    const grant=await readGrant(...args)
+    return grant&&{...grant,invalidated:++permits%2?grant.invalidated:otherSignal.signal}
+  }
+  assert.deepEqual(await again().receipt!(),{state:'lookup'})
+  const unversioned=permission.read.permit
+  permission.read.permit=async(...args)=>{
+    const grant=await unversioned(...args)
+    return grant&&{...grant,revision:'lookup-fixed'}
+  }
+  assert.deepEqual(await again().receipt!(),receipt)
+  afterRead=()=>otherSignal.abort()
+  assert.deepEqual(await again().receipt!(),{state:'lookup'})
+  assert.equal(otherSignal.signal.aborted,true)
+  afterRead=()=>{}
+  permission.read.permit=readGrant
+  assert.deepEqual(await again().receipt!(),receipt)
+  assert.deepEqual(commits,['accepted'])
   assert.deepEqual(ctx.loads,[])
   // Even a genuine new approval for another delivery issuer cannot cancel
   // the old receipt. Its independent, original read permission still works.
