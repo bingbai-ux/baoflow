@@ -80,7 +80,8 @@ test('制作の取得は同じ未着手の受付・停止版・作業任命を�
     invalidated:retired.signal,confirmed:():boolean|null=>true}
   const work={...original,transaction:tx,attempt:0 as const,retirementRevision:7,action:'claim-draft' as const,
     invalidated:assigned.signal,confirmed:()=>true}
-  const pin=bindAssignedDraftPin({retirement:async()=>stop,appointment:async()=>work})
+  const sources={retirement:async()=>stop,appointment:async()=>work}
+  const pin=bindAssignedDraftPin(sources)
   assert.equal(await bindAssignedDraftPin(null)(tx),null)
   assert.equal(await pin({...tx}),null)
   stop.legacyInUse=1
@@ -98,6 +99,11 @@ test('制作の取得は同じ未着手の受付・停止版・作業任命を�
   assert.ok(uncertain?.legacyStopped)
   assert.equal(uncertain.confirmed(),null)
   assert.ok(uncertain.invalidated.aborted)
+  const replacement={...sources}
+  const replaced=await bindAssignedDraftPin(replacement)(tx)
+  replacement.appointment=async()=>work
+  assert.equal(replaced?.confirmed(),null)
+  assert.ok(replaced?.invalidated.aborted)
   const active=await pin(tx)
   retired.abort()
   assert.ok(active?.invalidated.aborted)
@@ -138,7 +144,7 @@ export async function verifyAssignedDraft(candidate:string,draft:string,
       brandVersion:choice.brandVersion,validUntil:choice.validUntil,dealId,intakeId:target.requestId,
       clientId:lead.clientId,contactId:lead.contactId,leadId:lead.leadId,evidenceVersion:1,
       authorizationRevision:record.authorizationRevision,invalidated} as const
-    type Mode='normal'|'old'|'withdraw'|'unknown'|'wrong'|'replace'|'unverified'
+    type Mode='normal'|'old'|'withdraw'|'unknown'|'wrong'|'replace'|'unverified'|'switched'|'direct'
     let quota:Awaited<ReturnType<typeof prepareCreativeQuota>>|undefined
     let discarded=0,claims=0,unverifiedCosts=0
     function open(actor:StaffScope=sales,mode:Mode='normal'){
@@ -174,14 +180,14 @@ export async function verifyAssignedDraft(candidate:string,draft:string,
         },
         discard(){discarded++},
       }
-      const dispatch:CreativeDispatch={
+      const dispatch:CreativeIssuer['service']['dispatch']={
         claimAssignedDraft,
         async original(tx){
           connection??=tx
           assert.equal(tx,connection)
           return {...original,invalidated,jobId:mode==='wrong'?'99':original.jobId}
         },
-        pin:bindAssignedDraftPin(mode==='unverified'?null:{
+        sources:mode==='unverified'?null:{
           async retirement(tx){
             assert.equal(tx,connection)
             return {jobId:'1',ownerId,requestId,sourceId:campaignId,revision:2,attempt:0,transaction:tx,
@@ -192,7 +198,7 @@ export async function verifyAssignedDraft(candidate:string,draft:string,
             return {...original,transaction:tx,action:'claim-draft',attempt:0,retirementRevision:7,
               appointmentRevision:mode==='old'?1:2,invalidated:worker.signal,confirmed:()=>mode==='unknown'?null:committed}
           },
-        }),
+        },
       }
       const planning={plan:async()=>plan,permit:async()=>permit}
       const service:CreativeIssuer['service']={
@@ -215,7 +221,10 @@ export async function verifyAssignedDraft(candidate:string,draft:string,
         },
       }
       const issued:CreativeIssuer={dealId,service,roster,invalidated}
-      return connectIssuedCreativeService(session,dealId,()=>issued,login(actor))
+      if(mode==='direct')Object.assign(dispatch,{pin:bindAssignedDraftPin(dispatch.sources)})
+      const connected=connectIssuedCreativeService(session,dealId,()=>issued,login(actor))
+      if(mode==='switched')Object.assign(dispatch,{sources:{...dispatch.sources}})
+      return connected
     }
     assert.equal(await open().register(),'registered')
     const brief=await open(director).desk.open(dealId)
@@ -232,6 +241,8 @@ export async function verifyAssignedDraft(candidate:string,draft:string,
     const first=new AgentExercise(pilot)
     // A restarted process cannot infer a durable stop from a queued
     // ticket. A separate appointment may read only that original status.
+    assert.throws(()=>open(sales,'direct'),/発行元/)
+    await assert.rejects(open(sales,'switched').produce(first,quota.planner),/cutover unverified/)
     await assert.rejects(open(sales,'unverified').produce(first,quota.planner),/cutover unverified/)
     const observer=open(reviewer,'unverified')
     assert.deepEqual(await observer.lookupRecovery(),{requestId,revision:2,status:'queued',attempt:0})

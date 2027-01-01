@@ -45,12 +45,12 @@ export type AssignedDraftSources=Readonly<{
 
 // Bind only the start capability. Original lookup has its own authorization
 // and must remain available if either of these owners cannot be reached.
-export function bindAssignedDraftPin(sources:AssignedDraftSources|null):CreativeDispatch['pin']{
+export function bindAssignedDraftPin(sources:AssignedDraftSources|null,attached=()=>true):CreativeDispatch['pin']{
   const missing=async()=>null
   if(typeof window!=='undefined'||!sources)return missing
   const {retirement,appointment}=sources
   if(typeof retirement!=='function'||typeof appointment!=='function'||Object.is(retirement,appointment))return missing
-  const bound=()=>sources.retirement===retirement&&sources.appointment===appointment
+  const bound=()=>attached()&&sources.retirement===retirement&&sources.appointment===appointment
   return async tx=>{
     if(!tx||typeof tx.query!=='function'||!bound())return null
     const stop=await retirement.call(sources,tx)

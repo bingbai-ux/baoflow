@@ -3,7 +3,7 @@
 import { staffForLeads } from '../leads/repository'
 import { caseCampaign, type CampaignCaseDisplay, type CampaignSummarySource } from './campaign-case'
 import { stableRecord } from './archive'
-import { readAssignedDraftOriginal, type CreativeDispatch } from './creative-assigned'
+import { bindAssignedDraftPin, readAssignedDraftOriginal, type AssignedDraftSources, type CreativeDispatch } from './creative-assigned'
 import { connectCreativeService } from './creative-owner'
 import { appointedCreativeQuota, type CreativeQuotaReader } from './creative-quota'
 import type { RecoveryRoster } from './creative-recovery'
@@ -13,9 +13,12 @@ import { canonicalId } from './lead'
 import type { SalesQuota } from './sales-quota'
 
 type Service=Parameters<typeof connectCreativeService>[1]
+type IssuedDispatch=Pick<CreativeDispatch,'original'|'claimAssignedDraft'> & Readonly<{
+  sources:AssignedDraftSources|null;pin?:never
+}>
 export type CreativeIssuer=Readonly<{
   dealId:string
-  service:Service & {dispatch:CreativeDispatch;quota:CreativeQuotaReader}
+  service:Omit<Service,'dispatch'> & {dispatch:IssuedDispatch;quota:CreativeQuotaReader}
   roster:RecoveryRoster
   // Invalidate on owner replacement, even on a temporary change. This
   // signal is separate from a worker's right to start a particular job.
@@ -52,13 +55,18 @@ export function connectIssuedCreativeService(session:CreativeSession,dealId:stri
   check(issued&&issued.dealId===dealId&&issued.service?.dispatch&&issued.service.planning&&issued.roster)
   const {service,roster}=issued
   const {dispatch}=service
+  check(!('pin' in dispatch)&&'sources' in dispatch)
+  const {sources}=dispatch
   const {guarded,active,bindings}=bindOwners(issued,dealId,read,()=>{
     check(issued.roster===roster&&service.dispatch===dispatch)
-    return [dispatch.original,dispatch.pin,dispatch.claimAssignedDraft,roster.original,roster.pin,roster.stopped]
+    return [dispatch.original,dispatch.claimAssignedDraft,roster.original,roster.pin,roster.stopped]
   })
+  // A new appointment/retirement provider requires a fresh opening to
+  // start work. It cannot revoke a separately authorised receipt lookup.
+  const pin=bindAssignedDraftPin(sources,()=>dispatch.sources===sources&&!('pin' in dispatch))
   const selected:CreativeDispatch={
     original:guarded(readAssignedDraftOriginal(dispatch.original.bind(dispatch))),
-    pin:guarded(dispatch.pin.bind(dispatch)),
+    pin:guarded(pin),
     claimAssignedDraft:dispatch.claimAssignedDraft,
   }
   return connectCreativeService(session,{
