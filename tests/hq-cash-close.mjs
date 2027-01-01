@@ -164,7 +164,7 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
   }
   const first=retain(selected,approved),second=retain(other,approved)
   const {records,part}=first
-  const storage={orderId,records}
+  const storage={orderId,records,references:new Map([[other.orderId,second.records]])}
   const linked=async (main,reference)=>{
     const source=name=>async lookup=>{
       const row=lookup.orderId===orderId?main:lookup.orderId===other.orderId?reference:null
@@ -217,8 +217,9 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
   check(incomplete.delete(other.orderId),'a second purchase has an independent close')
   check(held(await inspect(staff,{supplierClosings:incomplete})),
     'missing purchase close preserves the verified deposit but withholds the cash position')
+  second.reads.clear()
   const result=await inspect(staff)
-  check(result.funding.position?.differenceJpy===2173&&!result.canPay&&!result.canPost&&
+  check(second.reads.size===5&&result.funding.position?.differenceJpy===2173&&!result.canPay&&!result.canPost&&
     same(result.review?.bank,{creditedJpy:5573,debitedJpy:3400,matchedJournals:3,corrections:2})&&
     result.statement?.profitJpy===null&&same(result.statement.storage,{scope:'company',month,invoiceVersion:1,
       reportRevision:2,journalRevision:2,matchedInvoiceJpy:407,orderShareJpy:null}),
@@ -313,6 +314,9 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
     'a separate 600 JPY receivable cannot change or extend the paid invoice')
   const cancelled=syntheticClosing(sample,true)
   const left=retain(selected,cancelled),right=retain(other,cancelled)
+  const mismatch={...storage,references:new Map([[other.orderId,right.records]])}
+  check(held(await inspect(staff,{storage:mismatch})),
+    'a cancellation on one purchase keeps the verified deposit but holds the forecast')
   const mixed=await linked(first,right)
   check(mixed.state==='held'&&mixed.activeCount===null&&mixed.matchedInvoiceJpy===null,
     'a cancellation not yet reflected in both references holds the company charge')
