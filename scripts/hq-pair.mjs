@@ -37,6 +37,7 @@ if((process.argv.length!==2 && !film && !integrated) || process.env.BAO_TEST_STA
   [file,'.next',...(supply?[clock]:[]),...(business?['finance.png','quality.png','purchases.png','account.png','shipment.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
   throw Error('Expected the pinned isolated integration workspace')
 for(const path of [...(film?[multi,'src/lib/product/film-order.ts']:[]),
+  ...(business&&!accounts?['src/lib/product/shipment.ts']:[]),
   ...(supply?['tests/hq-order-stock.mjs','tests/hq-supply.mjs','src/lib/finance/supply-records.ts',
     'src/lib/finance/stock-source.ts','src/lib/finance/delivery-balance.ts','src/lib/finance/replenishment.ts',
     'src/lib/finance/storage-bill.ts']:[]),
@@ -252,7 +253,7 @@ ${lines(604,608)}
     expect(partial).toMatchObject({state:'read',schedule:{partial:true,acceptedOn:null}})
     pending++
   }
-  const {planIds,documents}=await deliverPair({admin,staff,client,factory,page,company,dealId,orders,media,uuid,date,afterFirst})
+  const {planIds,documents}=await deliverPair({admin,staff,client,factory,page,company,dealId,orders,media,uuid,date,afterFirst${business&&!accounts?',checkSchedule:true':''}})
   expect([pending,planIds.length,documents.length]).toEqual([1,2,2])
   expect(await totals()).toEqual({state:'read',scope:'documents',subtotalJpy,taxJpy,totalJpy,canReorder:false})
   expect(await readDeliveredSource(client,dealId)).toEqual(held)

@@ -7,8 +7,10 @@ import {checkedTarget} from '../scripts/local-supabase-target.cjs'
 import {usdUnits} from '../src/lib/factory-workflow/types.ts'
 import {accountingReview,mockAccounting} from '../src/lib/finance/accounting.ts'
 import {readCaseAccounting,readSupplierAccounting} from '../src/lib/finance/case-accounting.ts'
+import {CashPositionReader} from '../src/lib/finance/cash-position.ts'
 import {id,instantNs,isoDay} from '../src/lib/finance/check.ts'
 import {createJournalApprovals} from '../src/lib/finance/closing-records.ts'
+import {readCurrentCaseFinance} from '../src/lib/finance/customer-receipts.ts'
 import {readDeliveryBalance,readOrderSupplyByPurchase} from '../src/lib/finance/delivery-balance.ts'
 import {beginReceiptCheck} from '../src/lib/finance/factory-receipts.ts'
 import {checkedSettlementIntent,settlementBinding} from '../src/lib/finance/settlement.ts'
@@ -155,6 +157,56 @@ function syntheticRecords(scope,offer,purchase,{terms,sent,ack}){
   return {settlement,closing,correction,receivedOn,sentOn}
 }
 
+// Do this before constructing any synthetic bank or accounting documents.
+// The signed-in case has payment reports and acknowledgments, not a JPY
+// debit, a company trial balance, or an independent closing statement.
+/**
+ * @typedef {Awaited<ReturnType<typeof beginReceiptCheck>>} ReceiptCheck
+ * @param {Parameters<typeof readCurrentCaseFinance>[0]} staff
+ * @param {Parameters<typeof readCurrentCaseFinance>[0]} client
+ * @param {ReturnType<ReceiptCheck['binding']>} scope
+ * @param {Awaited<ReturnType<ReceiptCheck['finish']>>} purchases
+ */
+async function verifyCurrentFinance(staff,client,scope,purchases){
+  const {ref,asOf,actorId}=scope
+  /** @type {unknown[]} */
+  const lookups=[]
+  const missing=async()=>{lookups.push('unexpected detail read');return null}
+  const reader=new CashPositionReader(ref,{originals:missing,latest:missing,index:missing,read:missing,
+    agreement:missing,stock:missing,payable:missing,transfer:missing})
+  /** @type {NonNullable<Parameters<typeof readCurrentCaseFinance>[4]>} */
+  const unavailable={closing:{approvals:missing,periods:missing,corrections:missing},nowMs:Date.now,
+    async current(actor,order,day){lookups.push({actor,order,day});return null}}
+  /** @param {Awaited<ReturnType<typeof readCurrentCaseFinance>>} result */
+  const held=(result)=>same(result.funding,{state:'unverified',position:null})&&
+    result.statement===null&&result.canPay===false&&result.canPost===false
+  const denied=await readCurrentCaseFinance(client,ref.dealId,asOf,reader,unavailable)
+  check(held(denied)&&denied.receipts.state==='held'&&denied.review===null&&
+    !('customer' in denied.receipts)&&!('supplier' in denied.receipts)&&!lookups.length,
+    'customer cannot access current financial records')
+  const first=await readCurrentCaseFinance(staff,ref.dealId,asOf,null,null)
+  const {receipts,review}=first
+  if(receipts.state!=='read'||!review)throw Error('HQ journal: signed case unavailable')
+  check(held(first)&&receipts.bankDebitJpy===null&&receipts.peakAdvanceJpy===null&&
+    receipts.canPay===false&&review.bank===null&&id(review.next)&&
+    same(receipts.customer,{currency:'JPY',invoiceJpy:5573,receivedJpy:5573,refundedJpy:0,netJpy:5573,
+      differenceJpy:0,pendingReports:0})&&same(review.customer,{upfrontJpy:5573,balanceJpy:0,balanceDue:null}),
+    'recorded customer receipts are not a bank credit or a funding decision')
+  check(receipts.supplier.orders===2&&receipts.supplier.currency==='USD'&&
+    receipts.supplier.reportedUsd==='20.0000'&&receipts.supplier.receivedUsd==='20.0000'&&
+    review.schedule.length===2&&purchases.every(po=>review.schedule.some(row=>row.orderId===po.orderId&&
+      row.version===po.schedule?.version&&row.upfrontUsd==='10.0000'&&row.reportedUsd==='10.0000'&&
+      row.receivedUsd==='10.0000'&&row.receivedUsd===po.receivedUsd)),
+    'both supplier receipts stay attached to their signed purchases')
+  const noClosing=await readCurrentCaseFinance(staff,ref.dealId,asOf,reader,{...unavailable,closing:null})
+  check(same(first,noClosing)&&!lookups.length,
+    'missing closing records cannot fall back to historical cash')
+  const noStatement=await readCurrentCaseFinance(staff,ref.dealId,asOf,reader,unavailable)
+  check(same(first,noStatement)&&
+    same(lookups,[{actor:{actorId,role:'admin'},order:ref,day:asOf}]),
+    'missing current company statement preserves only the case observations')
+}
+
 async function exercise({staff,client,supplier,company,dealId,agreementId,journalIds,asOf},actorId){
   check(isoDay(asOf)&&journalIds.length===2&&['orderId','termsId','reportId','receiptId'].every(field=>
     journalIds.every(r=>id(r[field]))&&journalIds[0][field]!==journalIds[1][field]),'two independent sets of original IDs')
@@ -165,6 +217,7 @@ async function exercise({staff,client,supplier,company,dealId,agreementId,journa
     scope.totalJpy===5573&&scope.subtotalJpy===5066&&scope.taxJpy===507,'one two-line customer invoice')
   const offer=await scope.offer()
   const purchases=await start.finish(offer.snapshot)
+  await verifyCurrentFinance(staff,client,scope,purchases)
   // Bind the independent owners by purchase ID, never by the position of
   // equal amounts in the invoice. Only #19 may enumerate the case's orders.
   const owners=new Map()
@@ -258,5 +311,6 @@ async function exercise({staff,client,supplier,company,dealId,agreementId,journa
 export async function verifyPairJournals(input){
   const actorId=await signedIn(input)
   await exercise(input,actorId)
+  console.log('PASS HQ current case / JPY 5573 recorded, USD 10 acknowledged per order. Missing bank, close or company statement leaves funding and profit unknown.')
   console.log('PASS HQ assigned admin / #9 JPY 5573 invoice, two USD 10 supplier receipts. Synthetic bills, approvals, bank and MF only. Two current postings after re-read. Customer, cross-order and incomplete evidence held. Stock and usage unknown.')
 }

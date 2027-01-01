@@ -56,7 +56,76 @@ async function carriers(admin,url,uuid,date){
   return {operators,legs}
 }
 
-export async function deliverPair({admin,staff,client,factory,page,company,dealId,orders,media,uuid,date,afterFirst,warehouse=false}){
+// Only in the --business fixture, after checking both logins and orders.
+// #9 records the case promise. It does not set a carrier ETA for either PO.
+async function caseSchedule({staff,client,dealId,orders,plans,issued,date,uuid}){
+  isolated()
+  const {readPurchaseSchedule}=await import('../src/lib/product/shipment.ts')
+  const current=await read(staff.rpc('phase1_handoff_details',
+    {p_deal_id:dealId,p_audience:'staff',p_before:null}),'initial dates')
+  check(current.audience==='staff' && !current.readonly && !current.summary.actualOn &&
+    !current.summary.agreedOn && !current.summary.proposedOn && !current.summary.etaOn,'fresh case dates')
+  const apply=async(db,input)=>{
+    const key=uuid()
+    const result=await read(db.rpc('phase1_handoff_apply',
+      {p_deal_id:dealId,p_request_id:key,p_input:input}),'synthetic case '+input.kind)
+    check(result.ok===true && result.replayed===false,'one dated event')
+    return key
+  }
+  const submit=(kind,day,dateId)=>apply(staff,{kind,day,dateId,from:null,basis:'schedule',
+    reason:'合成 納期の確認',evidence:'Synthetic case schedule',share:true,nextAt:new Date(Date.now()+86400000).toISOString()})
+  const accept=(day,dateId)=>apply(client,{kind:'accept',day,dateId,confirmed:true,reason:''})
+  const first=date(30),revised=date(32),estimate=date(31)
+  const proposal=await submit('propose',first,current.dateId)
+  const original=await accept(first,proposal)
+  const forecast=await submit('forecast',estimate,original)
+  const change=await submit('propose',revised,forecast)
+  const selection=order=>({id:dealId,order})
+  // A case forecast is available but neither plan has left the factory.
+  const before=await readPurchaseSchedule(staff,selection(orders[0].orderId))
+  check(before.state==='read' && before.schedule.etaOn===estimate && before.dates?.state==='held' &&
+    before.dates.expectedDeliveryOn===null && before.dates.deliveredOn===null && before.dates.acceptedOn===null,
+  'missing calendar and no delivery yet')
+  check((await readPurchaseSchedule(client,selection(orders[0].orderId))).state==='held' &&
+    (await readPurchaseSchedule(staff,selection(plans[0].plan.id))).state==='held','wrong role or plan as order')
+
+  let changed=null
+  return async function verify(receivedOn,complete){
+    isolated()
+    check(complete===!!changed,'one partial review before full receipt')
+    for(const [index,{orderId,quoteId,specRevision}] of orders.entries()){
+      const {plan}=plans[index]
+      const snapshot=issued.find(row=>row.id===orderId).snapshot
+      const result=await readPurchaseSchedule(staff,selection(orderId))
+      const {selected,dates,schedule}=result
+      const record=dates?.orderVersion,history=dates?.caseDates
+      const accepted=complete||index===0?receivedOn:null
+      check(result.state==='read' && result.dispatch===false && result.changeAgreement===false &&
+        selected?.orderId===orderId && selected.state==='held' && selected.originals.customs==='unverified' &&
+        selected.originals.freight==='unverified','verified delivery cannot authorize dispatch or freight')
+      check(dates?.state==='checked' && record?.orderId===orderId && record.quoteId===quoteId &&
+        record.specRevision===specRevision && record.agreementRevision===snapshot.agreement_revision &&
+        dates.quotedDays===snapshot.production_lead_days && dates.agreedDays===20 && dates.lots.length===1 &&
+        dates.lots[0].lotId===plan.lot_id && dates.lots[0].acceptedOn===accepted,'same order, version and lot')
+      check(dates.plans.length===1 && dates.plans[0].planId===plan.id && dates.plans[0].lotId===plan.lot_id &&
+        dates.plans[0].japanArrivedOn===receivedOn && dates.plans[0].deliveredOn===receivedOn &&
+        dates.plans[0].acceptedOn===accepted && dates.deliveredOn===receivedOn && dates.expectedDeliveryOn===null &&
+        dates.acceptedOn===accepted && selected.acceptedOn===accepted,'carrier event and personal receipt per purchase')
+      check(schedule.partial===!complete && schedule.acceptedOn===(complete?receivedOn:null) &&
+        schedule.originalOn===first && schedule.agreedOn===(complete?revised:first) &&
+        schedule.proposedOn===(complete?null:revised) && history?.original?.id===original &&
+        history.original.proposalId===proposal && history.current?.id===(complete?changed:original) &&
+        history.published?.id===forecast && history.latestProposal?.id===change &&
+        history.latestProposal.state===(complete?'accept':'pending') && history.latestProposal.decisionId===changed,
+      'case promise and revised proposal remain separate from both orders')
+    }
+    if(!complete)changed=await accept(revised,change)
+    else console.log('PASS HQ schedules / two PO versions, separate delivery and acceptance, one revised case promise.')
+  }
+}
+
+export async function deliverPair({admin,staff,client,factory,page,company,dealId,orders,media,uuid,date,afterFirst,
+  warehouse=false,checkSchedule=false}){
   const {url,mailpit}=isolated()
   check(page.url()==='about:blank' || new URL(page.url()).origin===app,'local test browser')
   check(id(company) && id(dealId) && orders?.length===2 && typeof afterFirst==='function' &&
@@ -100,7 +169,7 @@ export async function deliverPair({admin,staff,client,factory,page,company,dealI
   }
 
   await role('staff')
-  check(typeof warehouse==='boolean','explicit allocation route')
+  check(typeof warehouse==='boolean' && typeof checkSchedule==='boolean' && !(warehouse&&checkSchedule),'explicit allocation route')
   const {operators,legs}=warehouse?{operators:{},legs:{}}:await carriers(admin,url,uuid,date)
   const plans=[]
   for(const {orderId,specRevision} of orders){
@@ -156,6 +225,7 @@ export async function deliverPair({admin,staff,client,factory,page,company,dealI
   }
 
   if(warehouse)return {planIds:[],documents:[]}
+  const verifyDates=checkSchedule?await caseSchedule({staff,client,dealId,orders,plans,issued,date,uuid}):null
   const planIds=plans.map(({plan})=>plan.id)
   const rows=await read(staff.from('shipment_plans').select('id,created_at').eq('deal_id',dealId)
     .order('created_at',{ascending:false}),'shipment times')
@@ -228,12 +298,14 @@ export async function deliverPair({admin,staff,client,factory,page,company,dealI
         second.plans[0].accepted===0 && !second.plans[0].document &&
         (await context(staff,orderId,'staff')).deal_status==='shipped','one receipt must not close both orders')
       await afterFirst()
+      if(verifyDates)await verifyDates(received_on,false)
     }
   }
   await plans[1].command(staff,'advance_delivered',{plan_id:planIds[1]})
   const receipts=await read(staff.from('shipment_customer_receipts').select('plan_id,quantity')
     .in('plan_id',planIds),'both receipts')
   check(receipts.length===2 && new Set(documents).size===2,'two receipts and documents')
+  if(verifyDates)await verifyDates(received_on,true)
   for(const [index,{orderId,plan}] of plans.entries()){
     const order=await context(staff,orderId,'staff')
     const buyerOrder=await context(client,orderId,'client')
