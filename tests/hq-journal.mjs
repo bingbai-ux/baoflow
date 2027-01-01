@@ -9,6 +9,7 @@ import {accountingReview,mockAccounting} from '../src/lib/finance/accounting.ts'
 import {readCaseAccounting,readSupplierAccounting} from '../src/lib/finance/case-accounting.ts'
 import {createCostCheckedAccounting} from '../src/lib/finance/case-cost.ts'
 import {readAssignedCosts} from '../src/lib/growth/order-cost.ts'
+import {connectCostedAccounting} from '../src/lib/growth/outcome-records.ts'
 import {CashPositionReader} from '../src/lib/finance/cash-position.ts'
 import {id,instantNs,isoDay} from '../src/lib/finance/check.ts'
 import {createJournalApprovals} from '../src/lib/finance/closing-records.ts'
@@ -276,16 +277,24 @@ async function verifyAssignedCosts(staff,client,scope,owners,supplier){
     [['confirmed',1620],['confirmed',1680]])&&
     aggregate.lines.every(l=>same(Object.keys(l).sort(),['costJpy','orderId','priceRevision','quoteId','state'])),
     'only the administrator can reconcile both costs through the separate accounting projection')
+  // The accounting reader is usable without a CRM session. This is a
+  // reconciliation of the administrator's own records, never a sale claim.
+  const current=await connectCostedAccounting(records.sales,source).statement(...args)
+  check(current&&!current.invalidated.aborted&&current.revision===result.revision&&
+    current.saleRevision===sale.saleRevision&&same(current.lines,result.lines)&&
+    !('journals' in current)&&!('supplier' in current),'current statement with separately verified PO totals')
   const incomplete=createCostCheckedAccounting(staff,{...records,sales:{...records.sales,
     statement:async()=>({...sale,lines:sale.lines.map(l=>l.quote_id===a.quoteId?{...l,costJpy:null}:l)})}})
   const partial=await readAssignedCosts({db:staff,orderCosts:incomplete.orderCosts},args[0],target)
   check(partial?.lines.find(l=>l.orderId===a.orderId)?.state==='missing'&&
     partial.lines.find(l=>l.orderId===a.orderId)?.costJpy===null&&
     partial.lines.find(l=>l.orderId===b.orderId)?.costJpy===1680,'unknown cost is not a zero or a missing case')
+  check(await connectCostedAccounting(records.sales,{db:staff,orderCosts:incomplete.orderCosts})
+    .statement(...args)===null,'a missing PO amount cannot confirm the complete statement')
   let exposed=false
   const hidden={db:client,orderCosts:async()=>{exposed=true;return null}}
   check(await readAssignedCosts(hidden,args[0],target)===null&&!exposed,'no cost query on behalf of a buyer')
-  console.log('PASS HQ cost projection / two assigned PO totals, 1620 and 1680 synthetic JPY. Missing first line held independently. No CRM or ledger disclosure.')
+  console.log('PASS HQ cost projection / administrator statement checked against two assigned POs, 1620 and 1680 synthetic JPY. One missing cost holds the statement. No CRM access or ledger disclosure.')
   /** @param {Partial<CostRecords>} changes @param {string} need */
   const held=async(changes,need)=>{
     const view=await createCostCheckedAccounting(staff,{...records,...changes}).inspect(...args)

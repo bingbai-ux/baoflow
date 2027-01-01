@@ -43,6 +43,7 @@ for(const path of [...(film?[multi,'src/lib/product/film-order.ts']:[]),
     'src/lib/finance/storage-bill.ts']:[]),
   ...(business?['tests/hq-journal.mjs','src/lib/finance/case-accounting.ts','src/lib/finance/closing-records.ts',
     'src/lib/finance/purchase-settlement.ts','src/lib/finance/delivery-balance.ts']:[]),
+  ...(accounts?['src/lib/finance/case-collections.ts','src/lib/finance/collections.ts','src/lib/finance/exercise.ts']:[]),
   'src/lib/commerce/delivered-source.ts','src/lib/product/packing-check.ts',
   'src/lib/product/customer-proof.ts','src/lib/finance/customer-receipts.ts','tests/hq-pair-agreement.mjs','tests/hq-pair-shipment.mjs']){
   if(!existsSync(path)||realpathSync(path)!==join(root,path)||!git('ls-files','--',path))
@@ -364,7 +365,43 @@ function adminCase(){
   const invoice=await readCaseCollections(staff,dealId,date(),null)
   expect(invoice).toMatchObject({state:'held',invoice:{totalJpy,upfrontJpy:5573,balanceJpy:0,
     netJpy:5573,pendingReports:0},payment:null})
-  expect((await readCaseCollections(client,dealId,date(),null)).invoice).toBeNull()
+  if(${accounts}){
+    const {collectionInvoice}=await import('../../src/lib/finance/customer-receipts')
+    const {CollectionObservations,mockSources}=await import('../../src/lib/finance/collections')
+    const {paidAttempt,confirmed}=await import('../../src/lib/finance/exercise')
+    const day=date()
+    const {order,key,data}=await collectionInvoice(staff,dealId,day)
+    expect(key).toMatchObject({agreementId,dealId,clientId:company,actorId:sessions.get('staff')!.user.id})
+    expect(data.reports).toHaveLength(1)
+    expect(data.receipts).toHaveLength(1)
+    const [report]=data.reports
+    expect(report).toMatchObject({packet_id:key.invoiceId,status:'confirmed',amount_jpy:5573})
+    expect(data.receipts[0]).toMatchObject({report_id:report.id,packet_id:key.invoiceId,amount_jpy:5573})
+    // Keep the recorded receipt and its zero refund untouched. Only the
+    // external statement, revisions and request window are synthetic.
+    const openedMs=Date.parse(report.paid_on+'T00:00:00+09:00')
+    const request={order,requestId:'exercise-'+uuid(),method:'bank' as const,expectedJpy:totalJpy,
+      openedMs,expiresMs:openedMs+86400000}
+    const revision=(revision:number,refundJpy:number,disputedJpy:number)=>{
+      const fact=paidAttempt(request,{version:revision,refundJpy,disputedJpy,bankNetJpy:totalJpy-refundJpy-disputedJpy})
+      const statement={...confirmed(fact),reportId:report.id}
+      return {revision,requests:[request],sources:mockSources([],[],[statement])}
+    }
+    const collections={...revision(3,250,75),prior:[revision(1,0,0),revision(2,200,50)]}
+    const evidence={key,revision:3,requestIds:[request.requestId],collections,account:null,
+      observations:new CollectionObservations(order),invalidated:new AbortController().signal}
+    let reads=0
+    const source={read:async()=>{reads++;return evidence}}
+    expect((await readCaseCollections(client,dealId,day,source)).invoice).toBeNull()
+    expect(reads).toBe(0)
+    const disputed=await readCaseCollections(staff,dealId,day,source)
+    expect(reads).toBe(1)
+    expect(disputed).toMatchObject({state:'held',invoice:{receivedJpy:5573,refundedJpy:0,netJpy:5573},
+      payment:{revision:3,matched:false,differenceJpy:null,bank:null,holds:['dispute','reversed'],
+        adjustments:{refundJpy:250,disputedJpy:75,undisputedJpy:5248,refundTotalMatches:false}},
+      canPay:false,canConfirm:false,canPost:false,canRelease:false})
+    console.log('PASS HQ assigned admin / recorded 5573 unchanged. Synthetic refund 250 and dispute 75 held.')
+  }else expect((await readCaseCollections(client,dealId,date(),null)).invoice).toBeNull()
   await view(detail+'/settlement')
   const panel=page.locator('details').filter({has:page.getByText('前払・残額と入出金を照合',{exact:true})})
   await panel.locator('summary').click()

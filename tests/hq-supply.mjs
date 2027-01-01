@@ -9,7 +9,7 @@ function check(ok,stage){
   if(!ok)throw Error('HQ purchase supply: '+stage)
 }
 
-function exerciseSources({ref,orderId,order,salesId,buyerId,from,through,cutoff,capacity,warningDays=7}){
+function exerciseSources({ref,orderId,order,salesId,buyerId,from,through,cutoff,capacity,warningDays=7,live=false}){
   const {dealId,clientId}=ref
   check(orderId!==dealId && order.quantity===100 && order.quantity_unit==='個' &&
     order.variant_id && order.spec_revision && order.agreement_revision && order.specification?.template==='cup' &&
@@ -37,9 +37,11 @@ function exerciseSources({ref,orderId,order,salesId,buyerId,from,through,cutoff,
       sku:product.sku,specRevision,packingRevision,unit:product.unit}
     const invalidated=new AbortController().signal
     const source=record=>async()=>({purchase,invalidated,record})
-    const consentId='exercise-grant-'+capacity,evidenceId='exercise-use-'+capacity,pos='exercise-pos-'+capacity
+    const sample=live?capacity+'-'+cutoff:capacity
+    const consentId='exercise-grant-'+sample,evidenceId='exercise-use-'+sample,pos='exercise-pos-'+sample
+    const opening=Date.parse(cutoff+'T00:00:00+09:00')
     const signal=/** @type {const} */({...holding,from,through,source:'pos',scope:'stock-item',quantity:used,
-      consentId,consentRevision:1,revision,evidenceId,ids:[pos],recordedAt:cutoff+'T00:01:00Z'})
+      consentId,consentRevision:1,revision,evidenceId,ids:[pos],recordedAt:live?new Date(opening).toISOString():cutoff+'T00:01:00Z'})
     const usage=source({signal,history:[{...holding,from,through,source:'pos',quantity:used,consentId,evidenceId:pos}]})
     let reads=0
     /** @type {import('../src/lib/finance/supply-records.ts').PurchaseSupplyRecords} */
@@ -47,11 +49,11 @@ function exerciseSources({ref,orderId,order,salesId,buyerId,from,through,cutoff,
       permission:source({stopped:false,buyer:{clientId,actorId:buyerId,role:'client'},
         authority:{...holding,salesId,actorId:buyerId,scope:signal.scope,active:true,allSitesPool:false,
           consentId,consentRevision:1,evidenceId,purpose:'replenishment',record:signal,
-          fromMs:Date.parse(from),untilMs:Date.parse(cutoff)+86400000}}),
+          fromMs:Date.parse(from+'T00:00:00+09:00'),untilMs:opening+86400000}}),
       catalog:source({master:{product,packing},offer:{product,packing,price:null},
         adopted:{...holding,orderId,variantId,productReference:product.basis.reference,
           packingReference:packing.basis.reference}}),
-      warehouse:source({count:{...holding,verified:true,evidenceId:'exercise-count-'+capacity,quantity:counted,
+      warehouse:source({count:{...holding,verified:true,evidenceId:'exercise-count-'+sample,quantity:counted,
         asOf:cutoff,updatedAt:version.updatedAt},links:link && !pending?[link]:[]}),
       // Only confidence is supplied here. The arrival date, quantity and
       // posting status must come from the selected PO's own shipment.
@@ -176,6 +178,26 @@ export function verifyPairSupply({staff,colleague,client,foreign,ref,salesId,buy
     }
     check(primary.inbound?.cancelledCount===1 && primary.inbound.remaining===0 && primary.inbound.unplanned===0 &&
       !primary.inbound.held && primary.quantity!==null,'replacement posted once, no arrival outstanding')
+    // Read the actual replacement on the server clock. Only the two counts,
+    // prior-day POS and permissions are new synthetic evidence for this day.
+    const {readCaseSupply}=await import('../src/lib/finance/supply-records.ts')
+    // through is today's Tokyo date. Keep #9's UTC movement dates intact.
+    const yesterday=new Date(Date.parse(through)-86400000).toISOString().slice(0,10)
+    const counts=orders.map(({id:orderId,snapshot:order},i)=>exerciseSources({
+      ref,orderId,order,salesId,buyerId,from:yesterday,through:yesterday,cutoff:through,capacity:i?400:350,live:true,
+    })(versions[i],null,100,i?5:8))
+    const live=await readCaseSupply(staff,ref.dealId,yesterday,
+      id=>id===first.id?counts[0].records:id===second.id?counts[1].records:null)
+    check(live.state==='read' && live.orders.length===2,'current day assigned stock')
+    for(const [i,order] of orders.entries()){
+      const row=find(live,order.id),p=row?.replenishment
+      check(counts[i].reads()===2 && row?.stock.received===100 && row.stock.dispatchReview?.outbound===null &&
+        p?.asOf===through && p.onHand===100 && p.counted===100 && p.available===100 &&
+        p.inbound?.remaining===0 && !p.inbound.held && !p.arrivals.length && p.dispatch.through===yesterday &&
+        p.usage.consumed===(i?5:8) && p.quantity!==null && p.canOrder===false && p.canSend===false,
+      'same-day postings once, no past balance inferred')
+    }
+    console.log('PASS HQ same-day supply / 100 each after replacement. Synthetic counts and prior-day POS only.')
     held(await read(staff,null))
     held(await read(staff,one.records,two.records))
     held(await read(staff,{...two.records,warehouse:one.records.warehouse}))
