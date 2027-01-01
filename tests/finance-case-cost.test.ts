@@ -1,0 +1,207 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import type { SupabaseClient } from '@supabase/supabase-js'
+import type { OrderCostTarget } from '../src/lib/contracts/order-cost'
+import { accountingReview, mockAccounting, type JournalApproval, type JournalReceipt } from '../src/lib/finance/accounting'
+import type { SupplierRecords } from '../src/lib/finance/case-accounting'
+import { createCostCheckedAccounting, type CaseCostRecords, type PostedCosts } from '../src/lib/finance/case-cost'
+import { checkedSettlementIntent, settlementBinding } from '../src/lib/finance/settlement'
+import { reviewTransfer, type TransferDraft, type TreasuryPolicy } from '../src/lib/finance/treasury'
+
+const actor={role:'admin',actorId:'director'} as const
+const ref={clientId:'buyer',dealId:'case',agreementId:'signed',seq:2}
+const period={from:'2026-12-01',through:'2026-12-31'}
+const terms={mode:'full_prepaid',balance_due:'before_shipment',upfront_jpy:'2200',
+  shipment_required_jpy:'2200',total_jpy:'2200',rounding:'half_upfront_ceil_yen'}
+const stamp='2026-12-10T00:00:00Z'
+const orders=['a','b'].map(quoteId=>({quoteId,orderId:'po-'+quoteId,priceRevision:'price-'+quoteId}))
+const target:OrderCostTarget={ref,period,invoiceRevision:'agreed',statementRevision:3,orders}
+const lines=orders.map(o=>({quote_id:o.quoteId,price_revision:o.priceRevision,quantity:100,quantity_unit:'個',
+  unit_jpy:10,net_jpy:1000}))
+
+// Memory-only projection of the columns selected from #9. Both purchases
+// have the same customer price, factory, quantities and supplier payments.
+function local(){
+  const deal={id:'case',client_id:'buyer',sales_user_id:'director',archived_at:null}
+  const tables:Record<string,Record<string,unknown>[]>={
+    profiles:[{id:'director',role:'admin'}],deals:[deal],
+    order_agreements:[{id:'signed',deal_id:'case',seq:2,status:'agreed',settlement:'portal',revision:'agreed',
+      issuer:'company',subtotal:2000,tax:200,rate:10,total:2200,terms,lines}],
+    client_document_packets:['quotation','invoice'].map((kind,i)=>({id:kind,document_type:kind,status:'active',
+      client_id:'buyer',deal_id:'case',agreement:'signed',revision:'agreed',issuer:'company',approval_packet_id:i?'quotation':null,
+      subtotal:'2000',tax:'200',total:'2200',terms,replaces:null,reprices:null,carry:null,reissue:null,origin:null,
+      lines:orders.map(o=>({quote_id:o.quoteId,variant_id:'v-'+o.quoteId,quantity:'100',quantity_unit:'個',unit_jpy:'10',net:'1000'}))})),
+    client_document_responses:[{packet_id:'quotation',decision:'approved'}],
+    factories:[{id:'factory',updated_at:stamp}],
+    factory_purchase_orders:orders.map(o=>({id:o.orderId,deal_id:'case',source_quote_id:o.quoteId,factory_id:'factory',
+      status:'ordered',quantity:100,unit_price_usd:'0.1',revision:'agreed',variant:'v-'+o.quoteId,spec:o.quoteId,
+      units:'個',frozenQuantity:100,frozenPrice:'0.1'})),
+    factory_terms_agreements:orders.map(o=>({id:o.orderId,order_id:o.orderId,terms_id:'terms-'+o.quoteId})),
+    factory_final_terms:orders.map(o=>({id:'terms-'+o.quoteId,order_id:o.orderId,version:1,total_usd:'10',
+      payment_mode:'full_prepaid',upfront_usd:'10',balance_due:'before_shipment',factory:'factory',source:'factories.bank_info',stamp})),
+    factory_transfer_reports:orders.map(o=>({id:'sent-'+o.quoteId,order_id:o.orderId,terms_id:'terms-'+o.quoteId,
+      amount_usd:'10',sent_on:'2026-12-20'})),
+    factory_bank_acknowledgments:orders.map(o=>({id:'ack-'+o.quoteId,order_id:o.orderId,report_id:'sent-'+o.quoteId,
+      amount_usd:'10',received_on:'2026-12-21'})),
+    deal_quotes:orders.map(o=>({id:o.quoteId,deal_id:'case',status:'approved',factory_id:'factory',variant_id:'v-'+o.quoteId,
+      price_revision:o.priceRevision,spec_revision:o.quoteId,quantity:100,quantity_unit:'個',factory_unit_price_usd:'0.1',
+      selling_price_jpy:'10',total_billing_jpy:'1000',total_billing_tax_jpy:'1100'})),
+    deal_product_variants:orders.map(o=>({id:'v-'+o.quoteId,product_id:o.quoteId,spec_revision:o.quoteId,quantity_unit:'個'})),
+    price_offers:[{id:'offer',deal_id:'case',status:'approved',round:1,offeredRound:1,rate:10,choices:['a','b'],
+      revision:'agreed',items:lines.map(l=>({product_id:l.quote_id,options:[{...l,spec_revision:l.quote_id,tax_jpy:1100}]}))}],
+  }
+  const db={auth:{getUser:async()=>({data:{user:{id:'director'}},error:null})},from(name:string){
+    let rows=tables[name]
+    return {select(){return this},order(){return this},range(){return this},
+      eq(k:string,v:string){rows=rows.filter(r=>r[k]===v);return this},
+      in(k:string,values:unknown[]){rows=rows.filter(r=>values.includes(r[k]));return this},
+      async single(){return {data:rows.length===1?structuredClone(rows[0]):null,error:null}},
+      async returns(){return {data:structuredClone(rows),count:rows.length,error:null}}}
+  }} as unknown as SupabaseClient
+  return {db,deal,tables}
+}
+
+// Reconstruct the two independently approved supplier accounting versions.
+// The old and corrected postings concern one payment, not two items of cost.
+function supplier(side:string,invalidated:AbortSignal):SupplierRecords{
+  const companyId='company',supplierId='factory',accountId='account',fundingId='fund',officeId='office'
+  const requestId='transfer-'+side,invoiceId='bill-'+side,statementId='debit-'+side
+  const total={minor:1000,currency:'USD'} as const,nowMs=Date.parse('2026-12-19T01:00:00Z')
+  const policy:TreasuryPolicy={companyId,supplierId,accountId,fundingId,routeId:'route',revision:4,
+    independentlyVerified:true,accountChanged:true,stopped:false,remainingDailyJpy:2100,fundsJpy:5000,
+    maxOutlayJpy:2000,dualFromJpy:1900,allowedApprovers:['first','second'],nowMs}
+  const order={...ref,source:'record',status:'agreed',currency:'JPY',offerId:'offer',round:1,
+    invoice:{subtotal_jpy:2000,tax_jpy:200,tax_rate:10,total_jpy:2200,payment_conditions:terms}} as const
+  const line={orderId:'po-'+side,dealId:'case',payableId:'debt-'+side,revision:1,minor:1000,units:100,unit:'個'}
+  const draft:TransferDraft={requestId,bill:{companyId,supplierId,accountId,invoiceId,creatorId:'creator',version:1,
+    total,lines:[line],originalId:'document-'+side,digest:side.repeat(64),receivedOn:'2026-12-18'},
+    quote:{kind:'overseas',routeId:'route',quoteId:'fx',destination:total,quotedMs:nowMs-100,expiresMs:nowMs+100,
+      principalJpy:1500,feeJpy:40,intermediaryJpy:10,recipientJpy:0,fixedAllocationJpy:5,midpointJpy:1490,arrivalOn:'2026-12-23'},
+    payables:[{companyId,units:100,unit:'個',termsId:'terms-'+side,match:{kind:'deposit',termsApproved:true},
+      payable:{...line,invoiceId,supplierId,amount:total,dueOn:'2026-12-25',state:'approved'}}]}
+  const {bill,quote,payables}=draft
+  const reviewKey=settlementBinding(reviewTransfer(actor,draft,policy).reviewKey,order)
+  const approvals=policy.allowedApprovers.map(actorId=>({actor:{...actor,actorId},approvedMs:nowMs-50,
+    mfa:true,reviewKey,approvalId:actorId+'-'+side}))
+  const intent=checkedSettlementIntent(actor,draft,order,policy,approvals,[])
+  const record={bill,quote,intent,order,operatorId:'operator',policyRevision:4,approvals}
+  const fact={requestId,companyId,accountId,routeId:'route',amount:total,revision:2,
+    verified:true,returnedMinor:0,state:'settled',reference:'paid-'+side} as const
+  const receipt={companyId,accountId,fundingId,reviewer:actor,recipientReceiptId:'ack-'+side,statementId,
+    bankDebitJpy:1550,received:total,receivedOn:'2026-12-21',reference:fact.reference}
+  const entries:JournalReceipt[]=[],versions:JournalApproval[]=[]
+  for(const revision of [1,2]){
+    const mapping={companyId,officeId,partyId:supplierId,dealId:'case',partner:'p',department:'d',account:'bank',
+      project:'project',taxCategory:'tax',bankCompanyId:companyId,closedThrough:revision===1?'2026-11-30':'2026-12-25'}
+    const source={companyId,kind:'supplier-settlement',partyId:supplierId,sourceId:requestId,dealId:'case',
+      originalId:bill.originalId,bankReference:statementId,amount:total,settledJpy:1500,carryingJpy:1490,feeJpy:50,
+      state:'reconciled',revision,action:revision===1?'propose':'correct',replaces:entries.at(-1)?.externalId??null,
+      postedOn:revision===1?receipt.receivedOn:'2026-12-26'} as const
+    const projected=accountingReview(actor,source,mapping,mockAccounting(officeId,entries),[])
+    assert.equal(projected.state,'draft')
+    const externalId='journal-'+side+revision
+    entries.push({...projected.candidate,externalId})
+    versions.push({approvalId:'book-'+side+revision,externalId,status:'approved',source,mapping})
+  }
+  const {source,mapping}=versions[1]
+  const key={...ref,actorId:'director',companyId,orderId:line.orderId,supplierId,termsId:'terms-'+side}
+  return {settlement:{
+    file:async()=>({key,invalidated,requests:[requestId],record,policy,payables,prior:[],invoiceDigest:bill.digest,
+      accountRevision:5,reportId:'sent-'+side}),
+    destination:async()=>({key,invalidated,accountId,revision:5,factoryUpdatedAt:stamp,independentlyVerified:true}),
+    decision:async()=>({key,invalidated,policy,approvals,operatorId:'operator',factoryUpdatedAt:stamp,
+      status:'approved',accountRevision:5,termsVersion:1,requestId,asOf:period.through}),
+    lookup:async()=>({key,invalidated,current:fact,notices:[fact],previous:null,receipt}),
+    bank:async()=>({key,invalidated,officeId,debit:{...ref,companyId,fundingId,requestId,statementId,providerId:fact.reference,
+      version:2,state:'confirmed',currency:'JPY',day:'2026-12-20',changeJpy:-1550,
+      book:{source,mapping,entries,prior:entries.map(attempt=>({attempt,result:'unknown'}))}}}),
+  },closing:{
+    approvals:async(key,asOf)=>({key,asOf,officeId,invalidated,complete:true,statements:[{statementId,bankVersion:2,versions}]}),
+    periods:async(key,asOf)=>({key,asOf,officeId,invalidated,complete:true,closedThrough:'2026-12-25',
+      atApproval:versions.map(v=>({externalId:v.externalId,closedThrough:v.mapping.closedThrough}))}),
+    corrections:async(key,asOf)=>({key,asOf,officeId,invalidated,complete:true,corrections:[{evidenceId:'fix-'+side,
+      statementId,bankVersion:2,status:'approved',coverage:'whole',before:versions[0],after:versions[1]}]}),
+  }}
+}
+
+function example(){
+  const {db,deal,tables}=local()
+  const sales=new AbortController(),costs=new AbortController(),journals=new AbortController()
+  const scope={directorId:'director',ref,period,invoiceRevision:'agreed',saleRevision:1}
+  const sale={...scope,ownerId:'sales',revision:3,operationRevision:2,invalidated:sales.signal,
+    lines:lines.map((line,i)=>({...line,returnedNetJpy:0,bookedJpy:1000,costJpy:(i?0:700) as number|null}))}
+  const postings=orders.map(({orderId,quoteId},i)=>({orderId,quoteId,invoiceId:'bill-'+quoteId,
+    invoiceVersion:1,invoiceDigest:quoteId.repeat(64),journalId:'cost-'+quoteId,settlementId:'journal-'+quoteId+'2',
+    revision:2,postedOn:'2026-12-28',status:'posted' as const,netJpy:(i?0:700) as number|null}))
+  const ledger:PostedCosts={...scope,companyId:'company',officeId:'office',statementRevision:3,kind:'cost-of-sales',
+    complete:true,currency:'JPY',tax:'excluded',invalidated:costs.signal,lines:[postings[1],postings[0]]}
+  const sources=new Map(orders.map(o=>[o.orderId,supplier(o.quoteId,journals.signal)]))
+  const calls:string[]=[]
+  const records:CaseCostRecords={sales:{revision:async()=>sale.revision,statement:async()=>sale},
+    costs:async()=>ledger,supplier:id=>{calls.push(id);return sources.get(id)??null}}
+  return {checked:createCostCheckedAccounting(db,records),records,deal,tables,sales,costs,journals,sale,postings,calls}
+}
+
+test('O09/G07 本人に当該発注の訂正後税抜原価のみ。並び順、確定0円、金額の欠測を区別',async()=>{
+  const x=example(),{orderCosts}=x.checked
+  const read=()=>orderCosts(actor,{...target,orders:[orders[1],orders[0]]})
+  const result=await read()
+  assert.ok(result&&!result.invalidated.aborted)
+  const {invalidated,...view}=result
+  assert.deepEqual(view,{directorId:'director',ref,period,invoiceRevision:'agreed',statementRevision:3,
+    currency:'JPY',tax:'excluded',lines:[{...orders[0],state:'confirmed',costJpy:700},{...orders[1],state:'confirmed',costJpy:0}]})
+  assert.deepEqual(x.calls,['po-a','po-b'])
+  x.costs.abort()
+  assert.equal(invalidated.aborted,true)
+  assert.equal(await read(),null)
+  for(const source of ['sale','ledger']){
+    const y=example()
+    if(source==='sale')y.sale.lines[1].costJpy=null
+    else y.postings[1].netJpy=null
+    const partial=await y.checked.orderCosts(actor,target)
+    assert.deepEqual(partial?.lines,[view.lines[0],{...orders[1],state:'missing',costJpy:null}])
+    assert.equal(await y.checked.statement(actor,ref.dealId,period),null)
+    y.journals.abort()
+    assert.equal(partial?.invalidated.aborted,true)
+  }
+})
+
+test('発注範囲・担当・版違いと訂正前の仕訳は拒否。別人へ仕訳も部分結果も渡さない',async()=>{
+  const x=example(),{orderCosts}=x.checked
+  for(const user of [{...actor,actorId:'other'},{...actor,role:'sales' as const}])
+    assert.equal(await orderCosts(user,target),null)
+  assert.deepEqual(x.calls,[])
+  const [a,b]=orders
+  for(const change of [{ref:{...ref,dealId:'other'}},{ref:{...ref,clientId:'other'}},{invoiceRevision:'old'},
+    {statementRevision:2},{orders:[a]},{orders:[a,a]},{orders:[{...a,priceRevision:'old'},b]},
+    {orders:[{...a,orderId:b.orderId},{...b,orderId:a.orderId}]}])
+    assert.equal(await orderCosts(actor,{...target,...change}),null)
+  const result=await orderCosts(actor,target)
+  assert.ok(result)
+  x.sales.abort()
+  x.deal.sales_user_id='other'
+  assert.equal(result.invalidated.aborted,true)
+  assert.equal(await orderCosts(actor,target),null)
+  for(const change of [{settlementId:'journal-a1'},{journalId:'cost-b'},{netJpy:1550}]){
+    const y=example()
+    Object.assign(y.postings[0],change)
+    assert.equal(await y.checked.orderCosts(actor,target),null)
+  }
+  const crossed=example()
+  crossed.tables.factory_purchase_orders[0].source_quote_id='b'
+  assert.equal(await crossed.checked.orderCosts(actor,target),null)
+  const absent=example()
+  absent.records.costs=async()=>null
+  assert.equal(await absent.checked.orderCosts(actor,target),null)
+  const changed=example()
+  const old=await changed.checked.orderCosts(actor,target)
+  assert.ok(old)
+  const load=changed.records.costs
+  changed.records.costs=async(...args)=>{
+    const current=await load(...args)
+    changed.costs.abort()
+    return current
+  }
+  assert.equal(await changed.checked.orderCosts(actor,target),null)
+  assert.equal(old.invalidated.aborted,true)
+})

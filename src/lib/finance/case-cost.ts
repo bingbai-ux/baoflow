@@ -1,12 +1,12 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { OrderRef } from '../contracts/operations'
+import type { CostPeriod as Period, OrderCostResult, OrderCostTarget, ReadOrderCosts } from '../contracts/order-cost'
 import type { StaffScope } from '../contracts/work'
 import type { InvoiceLine } from '../process/invoice-format'
 import { readCostLinks, type SupplierRecords } from './case-accounting'
 import { admin, amount, check, id, isoDay, stableSnapshot } from './check'
 import { assignedAgreement } from './factory-receipts'
 
-type Period=Readonly<{from:string;through:string}>
 type Line=Required<Pick<InvoiceLine,'quote_id'|'price_revision'|'quantity'|'quantity_unit'|'unit_jpy'|'net_jpy'>>
 type Posting=Readonly<Line & {bookedJpy:number|null;returnedNetJpy:number;costJpy:number|null}>
 type Scope=Readonly<{directorId:string;ref:OrderRef;period:Period;invoiceRevision:string;saleRevision:number}>
@@ -14,18 +14,21 @@ type Statement=Scope & Readonly<{ownerId:string;revision:number;operationRevisio
   lines:readonly Posting[];invalidated:AbortSignal}>
 type Request=[actor:StaffScope,dealId:string,period:Period]
 
-// This is an independent, complete, current cost-of-sales extract, after
-// returns and corrections. The publisher must invalidate it on every change.
+// Complete coverage of the current cost-of-sales records after returns and
+// corrections. An explicit null amount remains unknown, never a zero.
+// The publisher must invalidate the extract on every change.
 // It is not an allocation of debits, FX, inventory or case-wide expenses.
 export type PostedCosts=Scope & Readonly<{
   companyId:string;officeId:string;statementRevision:number;complete:true;invalidated:AbortSignal
   kind:'cost-of-sales';currency:'JPY';tax:'excluded'
   lines:readonly Readonly<{
     quoteId:string;orderId:string;invoiceId:string;invoiceVersion:number;invoiceDigest:string
-    settlementId:string;journalId:string;revision:number;postedOn:string;status:'posted';netJpy:number
+    settlementId:string;journalId:string;revision:number;postedOn:string;status:'posted';netJpy:number|null
   }>[]
 }>
 export interface CaseCostRecords {
+  // Retire the current statement's signal on corrections, loss of the
+  // administrator's assignment or withdrawal, even if later restored.
   sales:{
     revision(...args:Request):Promise<number|null>
     statement(...args:Request):Promise<Statement|null>
@@ -49,14 +52,17 @@ export function createCostCheckedAccounting(db:SupabaseClient,records:CaseCostRe
     check(signed.scope.role==='admin'&&signed.scope.actorId===actor.actorId,reason)
     return signed
   }
-  async function review(actor:StaffScope,dealId:string,range:Period){
+  async function review(actor:StaffScope,dealId:string,range:Period,target?:OrderCostTarget){
     let need:Need='assignment'
     try{
+      const requested=target&&structuredClone(target)
       const args:Request=[Object.freeze({...actor}),dealId,Object.freeze({...range})]
       const {ref,scope}=await assigned(...args)
+      if(requested)check(same(requested.ref,ref)&&requested.invoiceRevision===scope.revision&&
+        same(requested.period,args[2])&&Array.isArray(requested.orders)&&requested.orders.length===scope.lines.length,reason)
       need='sales'
       const revision=await records.sales.revision(...args)
-      check(amount(revision,1),reason)
+      check(amount(revision,1)&&(!requested||requested.statementRevision===revision),reason)
       const sale=await records.sales.statement(...args)
       check(sale&&sale.revision===revision&&sale.directorId===scope.actorId&&same(sale.ref,ref)&&
         id(sale.ownerId)&&sale.ownerId!==scope.actorId&&same(sale.period,args[2])&&
@@ -67,7 +73,7 @@ export function createCostCheckedAccounting(db:SupabaseClient,records:CaseCostRe
       check(snapshot.lines.every(l=>amount(l.returnedNetJpy)&&amount(l.bookedJpy)&&
         l.bookedJpy<=l.net_jpy-l.returnedNetJpy),reason)
       need='costs'
-      check(snapshot.lines.every(l=>amount(l.costJpy)),reason)
+      check(snapshot.lines.every(l=>amount(l.costJpy)||(requested&&l.costJpy===null)),reason)
       const current=await records.costs(...args)
       check(current&&current.complete===true&&current.kind==='cost-of-sales'&&current.currency==='JPY'&&
         current.tax==='excluded'&&current.invalidated instanceof AbortSignal&&!current.invalidated.aborted,reason)
@@ -86,6 +92,8 @@ export function createCostCheckedAccounting(db:SupabaseClient,records:CaseCostRe
         links.invoiceRevision===scope.revision&&links.lines.length===snapshot.lines.length,reason)
       const entries=new Map(costs.lines.map(c=>[c.orderId,c]))
       const used=new Set(links.lines.flatMap(p=>p.versions))
+      const lines:OrderCostResult['lines'][number][]=[]
+      const expected=new Map(requested?.orders.map(o=>[o.orderId,o]))
       for(const [i,purchase] of links.lines.entries()){
         const row=snapshot.lines[i],cost=entries.get(purchase.orderId)
         const {quote_id,price_revision,quantity,quantity_unit,unit_jpy,net_jpy}=row
@@ -93,20 +101,42 @@ export function createCostCheckedAccounting(db:SupabaseClient,records:CaseCostRe
           cost&&cost.quoteId===quote_id&&costs.officeId===purchase.officeId&&cost.invoiceId===purchase.invoiceId&&
           cost.invoiceVersion===purchase.invoiceVersion&&cost.invoiceDigest===purchase.invoiceDigest&&
           cost.settlementId===purchase.settlementId&&id(cost.journalId)&&!used.has(cost.journalId)&&
-          cost.status==='posted'&&amount(cost.revision,1)&&cost.netJpy===row.costJpy&&
+          cost.status==='posted'&&amount(cost.revision,1)&&
+          (amount(cost.netJpy)||(requested&&cost.netJpy===null))&&
           isoDay(cost.postedOn)&&cost.postedOn>=args[2].from&&cost.postedOn<=args[2].through,reason)
+        const verified={orderId:purchase.orderId,quoteId:purchase.line.quote_id,priceRevision:purchase.line.price_revision}
+        if(requested)check(same(expected.get(purchase.orderId),verified)&&expected.delete(purchase.orderId),reason)
+        // A missing amount is meaningful only after both owners have
+        // identified the same order, invoice and current corrected journal.
+        if(row.costJpy===null||cost.netJpy===null){
+          check(requested,reason)
+          lines.push({...verified,state:'missing',costJpy:null})
+        }else{
+          check(cost.netJpy===row.costJpy,reason)
+          lines.push({...verified,state:'confirmed',costJpy:cost.netJpy})
+        }
         entries.delete(cost.orderId)
         used.add(cost.journalId)
       }
       const live=AbortSignal.any([invalidated,costLive,links.invalidated])
-      check(!entries.size&&await records.sales.revision(...args)===revision&&
+      check(!entries.size&&!expected.size&&await records.sales.revision(...args)===revision&&
         same(await assigned(...args),{ref,scope})&&same(args,[actor,dealId,range])&&
+        (!requested||same(requested,target))&&
         sale.invalidated===invalidated&&current.invalidated===costLive&&!live.aborted&&
         same(sale,{...snapshot,invalidated})&&same(current,{...costs,invalidated:costLive}),reason)
-      return {state:'matched',need:null,statement:{...snapshot,invalidated:live}} as const
+      const orders:OrderCostResult={directorId:scope.actorId,ref,period:{from:range.from,through:range.through},
+        invoiceRevision:scope.revision,statementRevision:revision,currency:'JPY',tax:'excluded',invalidated:live,lines}
+      return {state:'matched',need:null,statement:{...snapshot,invalidated:live},orders} as const
     }catch{return {state:'held',need,statement:null} as const}
   }
+  const orderCosts:ReadOrderCosts=async(actor,target)=>{
+    try{
+      const result=await review(actor,target.ref.dealId,target.period,target)
+      return result.state==='matched'&&!result.orders.invalidated.aborted?result.orders:null
+    }catch{return null}
+  }
   return {
+    orderCosts,
     async revision(...args:Request){
       try{
         const pinned:Request=[Object.freeze({...args[0]}),args[1],Object.freeze({...args[2]})]
