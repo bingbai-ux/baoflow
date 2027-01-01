@@ -5,6 +5,7 @@ import type { StaffScope } from '../contracts/work'
 import { staffForLeads } from '../leads/repository'
 import { bindingRecord, stableRecord, validTime, type Assessment, type Binding } from './archive'
 import { inspectProduction, readCampaignTask, type Campaign, type CampaignReader } from './campaign'
+import { checkCreativeCase, type CaseCreativeStore } from './case-creative'
 import { withinRights } from './editorial'
 import { canonicalId } from './lead'
 import { axes, conditions, requireReview, type Review } from './review'
@@ -58,6 +59,16 @@ function reviewInput(command:Extract<Command,{review:Review}>,corrected:boolean)
 }
 
 export function createCreativeHandoff(store:CreativeStore|null=null,identify=staffForLeads){
+  return handoff(store,identify,null)
+}
+
+// Only the case number is supplied by the caller. A missing resolver never
+// makes it a campaign number or enables the standalone exercise path.
+export function createCaseCreativeHandoff(store:CaseCreativeStore|null=null,identify=staffForLeads){
+  return handoff(store,identify,store)
+}
+
+function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:CaseCreativeStore|null){
   async function login(){
     const staff=await identify()
     check(staff&&canonicalId(staff.actor))
@@ -67,9 +78,12 @@ export function createCreativeHandoff(store:CreativeStore|null=null,identify=sta
     return Object.freeze({actorId:staff.actor,role} satisfies StaffScope)
   }
 
-  async function openRequest(id:string){
-    check(typeof window==='undefined'&&store&&canonicalId(id))
+  async function openRequest(input:string){
+    check(typeof window==='undefined'&&store&&canonicalId(input))
     const actor=await login()
+    const scope=byCase&&await byCase.resolve(actor,input)
+    check(!byCase||(scope&&scope.target.dealId===input&&canonicalId(scope.campaignId)))
+    const id=scope?scope.campaignId:input
     const assigned=await store.current(actor,id)
     check(assigned)
     const {campaign:c,writerId,reviewerId,version,link}=assigned
@@ -82,14 +96,19 @@ export function createCreativeHandoff(store:CreativeStore|null=null,identify=sta
     const writer=actor.role==='sales'&&actor.actorId===writerId
     const reviewer=actor.role==='admin'&&actor.actorId===reviewerId
     check(director||writer||reviewer)
-    const key=selection(assigned)
+    const project=scope&&await checkCreativeCase(scope,assigned)
+    const selected=()=>project?digest([selection(assigned),project.series]):selection(assigned)
+    const key=selected()
     const previous=digest(link)
     check(link?link.selection===key:director&&!work)
     const stage=link?.stage??'selected'
     // Only the director loads measured examples or post-execution costs.
     const report=director?await readCampaignTask(id,{
       assigned:async principal=>principal.actorId===directorId?c:null,
-      report:stage==='adopted'?store.report?.bind(store):undefined,
+      report:stage==='adopted'&&store.report?async(id,revision)=>{
+        const row=await store.report!(id,revision)
+        return project?project.report(row):row
+      }:undefined,
     },identify):null
     if(report)check(report.state===(work?'production':'brief'))
     const copy=work&&await inspectProduction(work,c,reviewer?actor:undefined)
@@ -118,15 +137,17 @@ export function createCreativeHandoff(store:CreativeStore|null=null,identify=sta
         copy.assessment.decision===({adopted:'recommend',returned:'revise',held:'hold'} as const)[link.stage])
     }
 
-    const token=digest([actor,version,key,previous,edition])
+    const token=digest([actor,version,key,previous,edition,...(project?[project.version]:[])])
+    await project?.reread(copy)
     const current=await login()
     check(current.actorId===actor.actorId&&current.role===actor.role)
     const verified=await copy?.recheck()
     function validate(at:number){
       verified?.()
+      project?.current()
       check(validTime(at)&&withinRights(choice.validUntil,at)&&(!copy||at>=copy.finishedAt)&&
         assigned!.version===version&&assigned!.campaign===c&&c.production===work&&
-        selection(assigned!)===key&&digest(assigned!.link)===previous&&
+        selected()===key&&digest(assigned!.link)===previous&&
         c.invalidated===invalidated&&!invalidated.aborted)
     }
     validate(work?work.source.now():c.original.source.now())

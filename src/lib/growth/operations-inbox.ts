@@ -8,28 +8,30 @@ import { stableRecord } from './archive'
 import { requireTool, type AgentExercise } from './engine'
 import { canonicalId } from './lead'
 import { operationsHold, operationsNext, type ReminderBasis } from './operations'
+import { bindHandoff, type HandoffSource } from './operations-handoff'
 
 type Session=NonNullable<Awaited<ReturnType<typeof staffForLeads>>>
 type Services={
+  handoff?:HandoffSource
   timing?:(dealId:string,sourceId:string)=>Promise<ReminderBasis|null>
   // A human can inspect the operational record without involving an agent.
   // An agent may only review evidence, never inherit the owner's authority.
   agent?:{role:'reviewer';engine:Pick<AgentExercise,'stopped'>}
 }
 
-async function owner(session:Session,dealId:string){
-  const {db,actor}=session
+async function owner(session:Session,dealId:string,salesId=session.actor){
+  const {db}=session
   const deal=await db.from('deals').select('id,client_id,sales_user_id,updated_at,archived_at')
-    .eq('id',dealId).eq('sales_user_id',actor).is('archived_at',null).maybeSingle()
+    .eq('id',dealId).eq('sales_user_id',salesId).is('archived_at',null).maybeSingle()
   if(deal.error)throw Error('案件を確認できません')
   const current=deal.data
-  if(current?.id!==dealId||current.sales_user_id!==actor||current.archived_at!==null)return null
+  if(current?.id!==dealId||current.sales_user_id!==salesId||current.archived_at!==null)return null
   return current
 }
 
-async function read(session:Session,dealId:string){
+async function read(session:Session,dealId:string,salesId=session.actor){
   const {db,actor}=session
-  const current=await owner(session,dealId)
+  const current=await owner(session,dealId,salesId)
   if(!current)return null
   const result=await db.rpc('phase1_handoff_details',{p_deal_id:dealId,p_audience:'staff',p_before:null})
   const details=!result.error&&readHandoffDetails(result.data,'staff')
@@ -98,5 +100,8 @@ export function createOperationsInbox(services:Services={},identify:typeof staff
       return operationsNext(dealId,latest.actor,current.details,current.rows,Date.now(),basis)
     }catch{return operationsHold('unavailable')}
   }
-  return {next}
+  // Only a human with a separate, current handoff assignment may use this
+  // path. next() above remains restricted to the logged-in case owner.
+  const handoff=bindHandoff(services.handoff,async()=>agent||services.agent?null:identify(),read)
+  return {next,...handoff}
 }

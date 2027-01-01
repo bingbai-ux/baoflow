@@ -10,6 +10,7 @@ import type { DraftLease } from './engine'
 import { readSalesIntake } from './intake'
 import { createDraftJobs, type DraftAssignment } from './job-store'
 import { canonicalId } from './lead'
+import { bindSalesFollow, type FollowAuthority } from './sales-follow'
 
 type Database=Parameters<typeof createDraftJobs>[0] & Parameters<typeof createCrmArchive>[0] &
   Parameters<typeof readCrmFields>[0]
@@ -79,7 +80,8 @@ function connect(runtime:SalesRuntime){
 
 // Without the assigned storage, the existing authenticated consultation and
 // company checks remain available. An unavailable receipt is never a new job.
-export function createSalesWorkflow(runtime:SalesRuntime|null=null,identify:typeof staffForLeads=staffForLeads){
+export function createSalesWorkflow(runtime:SalesRuntime|null=null,identify:typeof staffForLeads=staffForLeads,
+  follow?:FollowAuthority){
   if(typeof window!=='undefined')throw Error('営業処理はサーバー専用です')
   const services=runtime?connect(runtime):null
   const inbox=createCaseInbox(services,identify)
@@ -97,8 +99,9 @@ export function createSalesWorkflow(runtime:SalesRuntime|null=null,identify:type
     })
     if(intake.status!=='checked'||intake.permission!=='allowed')return null
     await readCrmFields(db,actor,target)
-    return {actor,target,jobs:createDraftJobs(db,runtime.storage.registry,actor)}
+    return {actor,target,db,jobs:createDraftJobs(db,runtime.storage.registry,actor)}
   }
+  const continuation=bindSalesFollow(runtime,follow,identify,context,inbox.salesResult)
 
   async function request(dealId:string){
     let writing=false
@@ -166,8 +169,15 @@ export function createSalesWorkflow(runtime:SalesRuntime|null=null,identify:type
     if(state.state==='queued'||state.state==='reserved')
       return item('原稿の準備中','同じ受付の状況を確認してください')
     if(state.state==='review')return item('審査担当が確認中','審査結果をお待ちください')
-    if(state.state==='hold'&&state.reason!=='review'&&state.reason!=='revise')
+    if(state.state==='hold'&&state.reason!=='review'&&state.reason!=='revise'){
+      // A #9 follow advances the consultation. The preceding receipt is no
+      // longer a current draft. Its exact follow event is the only recovery.
+      if(follow&&(state.reason==='verification'||state.reason==='result-unknown')){
+        const entry=await continuation.followUp(dealId)
+        if(entry.state==='recorded')return item('次の対応を記録済み','元の相談で次の対応を確認してください',entry.dueOn)
+      }
       return state.reason==='result-unknown'?item('結果が未確認です','再作成せず元の受付を確認してください'):check
+    }
     const saved=await inbox.salesResult(dealId)
     if(saved.state!=='recorded')return check
     if(saved.decision!=='recommend')
@@ -193,5 +203,5 @@ export function createSalesWorkflow(runtime:SalesRuntime|null=null,identify:type
       return await task.references()
     }catch{return held}
   }
-  return {inbox,request,lookup,processClaim,caseTask,brandTask}
+  return {inbox,request,lookup,processClaim,caseTask,brandTask,...continuation}
 }

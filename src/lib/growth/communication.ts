@@ -1,0 +1,178 @@
+// Staff-side read after an internal sales handoff. It can neither request
+// delivery nor construct a link, message, reminder or attachment.
+import { staffForLeads } from '../leads/repository'
+import { talkStatus } from '../process/talk-receipts'
+import { stableRecord, validTime } from './archive'
+import type { createCaseInbox } from './case-inbox'
+import { readCrmFields, type CrmTarget } from './crm'
+import { assignedCrmTarget } from './crm-account'
+import { assignedCaseDraft, matchesIntake } from './desk'
+import { withinRights } from './editorial'
+import { requireActive } from './job-store'
+import { canonicalId } from './lead'
+import { createOperationsInbox } from './operations-inbox'
+
+type Session=NonNullable<Awaited<ReturnType<typeof staffForLeads>>>
+type Key=Readonly<{actorId:string;target:CrmTarget;draftId:string;receivedAt:number;brandVersion:string}>
+type Audience=Readonly<{recipientId:string;attachments:readonly string[]} & (
+  {party:'client';purpose:'growth';language:'ja'}|
+  {party:'factory';purpose:'order';language:'zh';orderId:string}
+)>
+type Message=Readonly<{id:string;updatedAt:string}>
+type Attempt=Readonly<{id:string;revision:number}>
+type Evidence=Readonly<{
+  key:Key;version:number;invalidated:AbortSignal;permission:'allowed'|'stopped'|'unknown'
+  approved:Audience;recorded:Audience
+  linkId:string|null;attempt:Attempt|null;manual:Message|null
+  arrival:(Attempt & {state:'delivered'|'undelivered';at:number})|null
+  reply:(Message & {matchedBy:string})|null
+}>
+
+// Bind salesResult to the existing workflow.inbox under this same login.
+// #9 has no draft-to-mail key, language manifest or delivery webhook.
+// Only a private, independently approved scope and an exact attribution
+// can supply them. Revoke on any change, even if the old values return.
+export interface CommunicationReader{
+  ownerDb(actor:string):Promise<Parameters<typeof readCrmFields>[0]|null>
+  salesResult:ReturnType<typeof createCaseInbox>['salesResult']
+  original(key:Key):Promise<Evidence|null>
+}
+
+const restrictions={canContact:false,canSend:false,canRetry:false,canOrder:false} as const
+const same=(a:unknown,b:unknown)=>stableRecord(a)===stableRecord(b)
+function check(ok:unknown):asserts ok{
+  if(!ok)throw Error('案件の担当・引取版と連絡記録を照合してください')
+}
+function instant(value:string){
+  check(typeof value==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$/.test(value)&&
+    new Date(value.slice(0,10)).toISOString().slice(0,10)===value.slice(0,10)&&validTime(Date.parse(value)))
+  return Date.parse(value)
+}
+
+async function scope(reader:CommunicationReader,actorId:string,dealId:string){
+  const db=await reader.ownerDb(actorId)
+  check(db)
+  const target=await assignedCrmTarget(db,actorId,dealId)
+  const {source}=await readCrmFields(db,{actorId,role:'sales'},target)
+  const job=await assignedCaseDraft(db,dealId,actorId)
+  check(job&&matchesIntake(job,target)&&job.status==='done'&&job.result_id===job.draft_id&&job.lease_until===null)
+  const review=await reader.salesResult(dealId)
+  check(review.state==='recorded'&&review.decision==='recommend'&&!review.unconfirmed.length&&
+    review.revision===target.lead.version&&review.receivedAt!==null&&validTime(review.receivedAt)&&
+    validTime(review.recordedAt)&&review.recordedAt<=review.receivedAt&&review.receivedAt<=Date.now()&&
+    withinRights(review.rightsUntil,Date.now())&&review.brandVersion.trim())
+  const key:Key={actorId,target,draftId:job.draft_id,receivedAt:review.receivedAt,brandVersion:review.brandVersion}
+  return {key,source,review,attempt:job.attempts}
+}
+
+async function history(db:Session['db'],file:Evidence){
+  const {key:{actorId,target:{lead,dealId},receivedAt},approved:a,attempt,arrival,reply,manual,linkId}=file
+  const now=Date.now()
+  check(file.permission==='allowed'&&Number.isSafeInteger(file.version)&&file.version>0&&
+    same(a,file.recorded)&&canonicalId(a.recipientId)&&Array.isArray(a.attachments)&&a.attachments.length===0)
+  // The current talk transport is text only. An order-specific factory
+  // authorization is separate from a customer's sales consent.
+  if(a.party==='factory'){
+    check(a.purpose==='order'&&a.language==='zh'&&canonicalId(a.orderId))
+    const order=await db.from('factory_purchase_orders').select('id,deal_id,factory_id,status')
+      .eq('id',a.orderId).eq('deal_id',dealId).maybeSingle()
+    check(!order.error&&order.data?.id===a.orderId&&order.data.deal_id===dealId&&
+      order.data.status==='ordered'&&order.data.factory_id===a.recipientId)
+  }else check(a.party==='client'&&a.purpose==='growth'&&a.language==='ja'&&a.recipientId===lead.contactId)
+  const receipts=await talkStatus(db,dealId)
+  check(receipts)
+  const latest=receipts.find(r=>r.party===a.party&&r.factoryId===(a.party==='factory'?a.recipientId:null))
+  let acceptedAt:number|null=null,link:'created'|'expired'|'cancelled'|null=null
+  let linkFrom=0,expiresAt=0
+  if(linkId!==null){
+    check(a.party==='factory'&&canonicalId(linkId))
+    const {data:r,error}=await db.from('talk_links').select('id,deal_id,factory_id,created_at,created_by,expires_at,status')
+      .eq('deal_id',dealId).eq('id',linkId).maybeSingle()
+    check(!error&&r?.id===linkId&&r.deal_id===dealId&&r.factory_id===a.recipientId&&r.created_by===actorId&&
+      instant(r.created_at)>=receivedAt&&instant(r.created_at)<=now&&instant(r.expires_at)>instant(r.created_at)&&
+      (r.status==='active'||r.status==='cancelled'))
+    linkFrom=instant(r.created_at)
+    expiresAt=instant(r.expires_at)
+    link=r.status==='cancelled'?'cancelled':expiresAt<=now?'expired':'created'
+  }
+  if(attempt!==null){
+    check(canonicalId(attempt.id)&&latest&&latest.revision===attempt.revision&&
+      instant(latest.at)>=receivedAt&&instant(latest.at)<=now)
+    const {data:r,error}=await db.from('phase1_talk_receipts')
+      .select('id,deal_id,revision,party,factory_id,status,created_at,created_by,finished_at,communication_id')
+      .eq('deal_id',dealId).eq('id',attempt.id).maybeSingle()
+    check(!error&&r?.id===attempt.id&&r.deal_id===dealId&&r.created_by===actorId&&r.revision===latest.revision&&
+      r.party===a.party&&r.factory_id===latest.factoryId&&r.status===latest.state&&instant(r.created_at)===instant(latest.at)&&
+      (r.status==='attempting'?r.finished_at===null:instant(r.finished_at)>=instant(r.created_at)&&instant(r.finished_at)<=now))
+    if(r.status==='accepted'){
+      check(canonicalId(r.communication_id)&&manual?.id!==r.communication_id)
+      acceptedAt=instant(r.finished_at)
+    }else check(r.communication_id===null)
+  }else check(!latest||(instant(latest.at)<receivedAt&&latest.state==='accepted'))
+  if(arrival!==null)check(attempt&&acceptedAt!==null&&arrival.id===attempt.id&&arrival.revision===attempt.revision&&
+    ['delivered','undelivered'].includes(arrival.state)&&validTime(arrival.at)&&arrival.at>=acceptedAt&&arrival.at<=now)
+  if(reply!==null)check(reply.matchedBy===actorId&&reply.id!==manual?.id)
+  for(const item of [manual,reply]){
+    if(item===null)continue
+    check(canonicalId(item.id))
+    const {data:r,error}=await db.from('deal_communications')
+      .select('id,deal_id,author_user_id,author_role,channel,occurred_at,updated_at,delivery:phase1_talk_receipts!communication_id(id)')
+      .eq('deal_id',dealId).eq('id',item.id).maybeSingle()
+    check(!error&&r?.id===item.id&&r.deal_id===dealId&&r.updated_at===item.updatedAt&&
+      instant(r.occurred_at)>=receivedAt&&instant(r.occurred_at)<=now&&instant(r.updated_at)<=now&&
+      (r.delivery===null||Array.isArray(r.delivery)&&r.delivery.length===0))
+    if(item===manual)check(r.author_user_id===actorId&&['phone','meeting','wechat','email'].includes(r.channel))
+    else check(r.author_user_id===null&&r.author_role===a.party&&
+      (r.channel==='email'&&acceptedAt!==null&&instant(r.occurred_at)>=acceptedAt||
+       r.channel==='link'&&a.party==='factory'&&linkId!==null&&
+         instant(r.occurred_at)>=linkFrom&&instant(r.occurred_at)<expiresAt))
+  }
+  return {expiresAt,record:{link,submission:attempt?latest!.state:null,arrival:arrival?.state??null,
+    reply:reply?'matched':null,manual:manual?'recorded':null}} as const
+}
+
+export function createCommunicationInbox(reader:CommunicationReader|null=null,identify=staffForLeads){
+  const hold={...restrictions,state:'hold',history:null,next:'担当・利用許可・連絡記録を再確認'} as const
+  return {async review(dealId:string){
+    if(typeof window!=='undefined'||!reader||!canonicalId(dealId))return hold
+    try{
+      const first=await identify()
+      check(first&&canonicalId(first.actor))
+      const actor=first.actor
+      const start=structuredClone(await scope(reader,actor,dealId))
+      const file=await reader.original(structuredClone(start.key))
+      check(file&&same(file.key,start.key))
+      const {invalidated}=file
+      requireActive(invalidated)
+      const version=stableRecord(file)
+      const initial=await history(first.db,file)
+      const login=async()=>{
+        const session=await identify()
+        check(session?.actor===actor)
+        return session
+      }
+      const operations=await createOperationsInbox({},login).next(dealId)
+      // A deliberate pause for human review may retain the history. A
+      // changed assignment or a failed session read must hide it instead.
+      check(operations.status!=='hold'||operations.reason==='stopped')
+      const latest=await reader.original(structuredClone(start.key))
+      check(latest&&stableRecord(latest)===version)
+      const nextSignal=latest.invalidated
+      requireActive(nextSignal)
+      const final=await history((await login()).db,latest)
+      check(same(initial,final)&&same(start,await scope(reader,actor,dealId)))
+      await login()
+      requireActive(invalidated,nextSignal)
+      const current=final.record
+      check(file.invalidated===invalidated&&latest.invalidated===nextSignal&&stableRecord(latest)===version&&
+        stableRecord(file)===version&&withinRights(start.review.rightsUntil,Date.now())&&
+        (current.link!=='created'||final.expiresAt>Date.now()))
+      const stopped=current.submission==='attempting'||current.submission==='unknown'||current.submission==='rejected'||
+        current.arrival==='undelivered'||current.submission==='accepted'&&!current.arrival||
+        current.link==='expired'||current.link==='cancelled'
+      if(stopped)return {...hold,history:current,next:'再送せず受付・到達と相手の記録を確認'} as const
+      return {...restrictions,state:operations.status==='hold'?'hold':'review',history:current,
+        next:operations.next?.action??(operations.status==='hold'?hold.next:'案件の連絡履歴を確認')} as const
+    }catch{return hold}
+  }}
+}

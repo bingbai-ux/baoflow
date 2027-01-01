@@ -3,6 +3,7 @@ import type { StaffScope } from '../contracts/work'
 import { dateInJapan } from '../leads/lead'
 import { staffForLeads } from '../leads/repository'
 import { inOrder, receiptInOrder, stableRecord, validTime, type Saved } from './archive'
+import type { CrmTarget } from './crm'
 import { draftInput, renderPlan, withinRights } from './editorial'
 import { checkDraft } from './engine'
 import { canonicalId, requireConsent, type LeadEvent } from './lead'
@@ -25,6 +26,10 @@ type Report=Readonly<{
   campaignId:string; revision:number; requestId:string; draftRevision:number
   evidenceId:string; executedAt:number; observedAt:number; impressions:number|null; clicks:number|null
   invalidated:AbortSignal
+  // Present on the case-bound path only. Never infer recorded visits from
+  // clicks, or count the pre-existing project as an additional opportunity.
+  attribution?:Readonly<{target:CrmTarget;adoptedVersion:number;costRevision:number|null
+    visits:number|null;discussions:number|null;wonOn:string|null}>
 }>
 export interface CampaignReader {
   // The trusted server invalidates the assignment on ANY change, including a
@@ -109,7 +114,8 @@ const limits={canContact:false,canOrder:false,canPublish:false,canSpend:false,ef
 const held={...limits,state:'hold',next:null} as const
 type Copy=Awaited<ReturnType<typeof inspectProduction>>
 type Progress={read?:()=>{quality:Copy['quality'];next:Copy['next']|null
-  observation:(Pick<Report,'impressions'|'clicks'>&{observedOn:string;values:CampaignValues|null})|null}}
+  observation:(Pick<Report,'impressions'|'clicks'>&{observedOn:string;values:CampaignValues|null
+    executedOn?:string;visits?:number|null;discussions?:number|null})|null}}
 
 // One read per authenticated request. No approvals, editorial text or
 // publication rights are carried over from the two historical examples.
@@ -142,6 +148,9 @@ export async function readCampaignTask(id:string,reader:CampaignReader,identify=
           report.draftRevision===current.job.revision&&validTime(report.executedAt)&&validTime(report.observedAt)&&
           report.executedAt>=current.recorded&&report.observedAt>=report.executedAt&&
           [report.impressions,report.clicks].every(v=>v===null||Number.isSafeInteger(v)&&v>=0))
+        const link=report.attribution
+        if(link)check([link.visits,link.discussions].every(v=>v===null||Number.isSafeInteger(v)&&v>=0)&&
+          (receipt?link.discussions!==0&&link.costRevision===receipt.costs.revision():link.costRevision===null))
         if(receipt)check(receipt.requestId===current.job.request_id&&
           receipt.owner.actorId===current.job.owner_id&&stableRecord(receipt.flow.reviews.at(-1))===stableRecord(current.assessment))
       }
@@ -150,12 +159,18 @@ export async function readCampaignTask(id:string,reader:CampaignReader,identify=
         const finish=await current?.recheck()
         if(measured)check(work&&current&&report&&stableRecord(measured.job)===stableRecord(current.job)&&
           stableRecord(measured.lead)===stableRecord(work.event.lead)&&
-          measured.wonOn>=dateInJapan(new Date(report.executedAt)))
+          measured.wonOn>=dateInJapan(new Date(report.executedAt))&&
+          measured.wonOn<=dateInJapan(new Date(report.observedAt))&&
+          (!report.attribution||(measured.wonOn===report.attribution.wonOn&&measured.revision===report.attribution.costRevision&&
+            measured.period?.executedAt===report.executedAt&&measured.period.observedAt===report.observedAt)))
         if(current)progress.read=()=>{
           if(report)check(work&&signal&&report.invalidated===signal&&active(signal)&&stableRecord(report)===stamp&&
             work.outcome===receipt)
-          const complete=report&&measured&&report.impressions!==null&&report.clicks!==null
+          const link=report?.attribution
+          const complete=report&&measured&&report.impressions!==null&&report.clicks!==null&&
+            (!link||(link.visits!==null&&link.discussions!==null))
           return {quality:current.quality,next:complete?null:current.next,observation:report?{
+            ...(link?{executedOn:dateInJapan(new Date(report.executedAt)),visits:link.visits,discussions:link.discussions}:{}),
             observedOn:dateInJapan(new Date(report.observedAt)),impressions:report.impressions,
             clicks:report.clicks,values:measured?.values??null}:null}
         }

@@ -14,12 +14,17 @@ export function operationsHold(reason:'access'|'changed'|'unavailable'|'stopped'
   return {...restrictions,status:'hold',reason,next,reminder:null} as const
 }
 
-export function operationsNext(dealId:string,actor:string,d:HandoffDetails,rows:Followup[],now:number,
-  timing:ReminderBasis|null){
-  const s=d.summary,t=s.next
+function actions(dealId:string){
   const path='/deals/'+dealId+'#handoff-'+dealId
   const review=(next:Next,reminder:Stage|null=null)=>({...restrictions,status:'review',next,reminder} as const)
   const held=(action:string,reason:string)=>operationsHold('stopped',{party:'us',action,reason,path})
+  return {path,review,held}
+}
+
+// A higher priority obligation also blocks the internal assignment action.
+export function operationsPriority(dealId:string,d:HandoffDetails,rows:Followup[]){
+  const s=d.summary,t=s.next
+  const {path,review,held}=actions(dealId)
   const focus=staffFocus(s)
   if(d.unresolvedParties?.length||rows.some(row=>row.reason==='unresolved')||t?.noticeStatus==='unknown')
     return held(followupReasons.unresolved,'送信結果不明')
@@ -41,6 +46,15 @@ export function operationsNext(dealId:string,actor:string,d:HandoffDetails,rows:
         zone:signal.segment==='factory'?'Asia/Shanghai':'Asia/Tokyo'}:{})})
   }
   if(focus?.origin==='date')return review({party:'us',action:focus.action,reason:focus.reason,path})
+  return null
+}
+
+export function operationsNext(dealId:string,actor:string,d:HandoffDetails,rows:Followup[],now:number,
+  timing:ReminderBasis|null){
+  const priority=operationsPriority(dealId,d,rows)
+  if(priority)return priority
+  const s=d.summary,t=s.next
+  const {path,review,held}=actions(dealId)
   if(t?.party==='us'){
     const task=d.tasks.find(item=>item.id===t.id)
     if(!task||task.closedAt!==null||task.ownerId!==t.ownerId||task.party!=='us')return operationsHold('changed')

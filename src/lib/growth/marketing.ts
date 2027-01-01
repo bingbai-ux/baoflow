@@ -15,6 +15,9 @@ import { SalesFlow, type CampaignCheck, type SalesSource } from './sales'
 // nor a caller's baseline/trial figures identify the costs of a campaign.
 type Measurement=ReturnType<CampaignCosts['read']>&Readonly<{
   job:JobRequest; day:string
+  // The ledger's coverage, independent of the execution report. The
+  // reviewer's business day alone does not identify an observation window.
+  period?:Readonly<{executedAt:number;observedAt:number}>
   expenses:readonly {id:number;basis:'additional'|'inGross';jpy:number|null}[]|null
 }>
 export type CampaignReceipt=Readonly<{
@@ -78,7 +81,8 @@ async function observe(scope:StaffScope,receipt:ReturnType<typeof selected>,expe
       requireMatch(!proofs.has(id))
       proofs.add(id)
     }
-    return {day,wonOn:facts.wonOn,lead,job:structuredClone(job),values:{grossProfitJpy,acquisitionJpy,contributionJpy},
+    return {day,wonOn:facts.wonOn,lead,job:structuredClone(job),revision,period:input.period,
+      values:{grossProfitJpy,acquisitionJpy,contributionJpy},
       verify(){
         requireMatch(authority?.confirms(facts.referralReview)&&costs.revision()===revision)
       },
@@ -100,7 +104,7 @@ export type CampaignValues=Observation['values']
 // separate execution can add an observation. Never recycle either example.
 type FollowUp=()=>Promise<{
   receipt:CampaignReceipt|null
-  recheck:(result:Pick<Observation,'job'|'lead'|'day'|'wonOn'|'values'>|null)=>Promise<()=>void>
+  recheck:(result:Pick<Observation,'job'|'lead'|'day'|'wonOn'|'values'|'revision'|'period'>|null)=>Promise<()=>void>
 }>
 async function compare(actor:StaffScope,baseline:CampaignReceipt,trial:CampaignReceipt,
   inspect?:(left:Candidate,right:Candidate)=>Promise<()=>void>,follow?:FollowUp){
@@ -135,6 +139,7 @@ async function compare(actor:StaffScope,baseline:CampaignReceipt,trial:CampaignR
     }
     const actual=observations[2]
     const complete=work?await work.recheck(actual?{day:actual.day,wonOn:actual.wonOn,job:actual.job,
+      revision:actual.revision,period:actual.period,
       lead:actual.lead,values:actual.values}:null):undefined
     // A stop, revised cost or withdrawn review can arrive while reading
     // the other campaign. Do not fetch a second, potentially different price.

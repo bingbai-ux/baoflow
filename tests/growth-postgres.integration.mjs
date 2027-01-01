@@ -948,15 +948,73 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
     action:'相談に記録した次の対応を確認してください',dueOn:follow.dueOn})
   assert.equal((await reopened.inbox.handoff(dealId,ready)).state,'hold')
   assert.equal((await reopened.request(dealId)).state,'handed')
-  step='case / same saved result and next action, then a stop on the shared contact'
+  step='case / same handoff, no injected permission to record a follow-up'
   assert.deepEqual(await reopened.inbox.salesResult(dealId),follow)
-  assert.equal(await writer.record(another,0,{...evidence,stopped:true}),1)
-  assert.equal((await reopened.inbox.salesResult(dealId)).state,'hold')
-  assert.equal((await reopened.inbox.open(dealId)).state,'hold')
-  assert.equal((await reopened.request(dealId)).state,'hold')
-  assert.equal((await reopened.caseTask(dealId)).note,'受付内容を確認できません')
-  assert.equal((await createPartnerDesk(null,reentry.identify)(dealId)).status,'hold')
+  assert.equal((await reopened.followUp(dealId)).reason,'unavailable')
+  // Only the unsent evidence and one-use authority are simulated. This
+  // in-process fence cannot establish production writer order or recovery.
+  // #9 writes its own follow event on the existing transaction.
+  let used=null,attempts=0
+  const permit={
+    async inspect(scope){
+      assert.deepEqual(scope.assignment,assignment)
+      assert.equal(scope.receivedAt,follow.receivedAt)
+      return used===null?'unsent':'unknown'
+    },
+    async begin(tx,scope){
+      attempts++
+      assert.equal(typeof tx.query,'function')
+      assert.equal(used,null)
+      assert.deepEqual(scope.assignment,assignment)
+      assert.equal(scope.receivedAt,follow.receivedAt)
+      assert.notEqual(scope.requestId,target.requestId)
+      assert.notEqual(scope.requestId,assignment.requestId)
+      used=scope.requestId
+      return new AbortController().signal
+    },
+  }
+  step='case / record one #9 follow-up after internal handoff'
+  const assigned=createSalesWorkflow(runtime,reentry.identify,permit)
+  const editable=await assigned.followUp(dealId)
+  assert.equal(editable.state,'ready')
+  const form={version:editable.version,nextAction:'納品予定の根拠を社内で照合',dueOn:'2027-01-08'}
+  const revision=lead.version+1
+  const response=await assigned.recordFollowUp(dealId,form)
+  phase('follow-up receipt',response)
+  assert.deepEqual(response,{...safe,canSend:false,state:'saved',revision,action:'followUp'})
+  assert.ok(used)
   await reentry.signOut()
+  assert.equal((await assigned.followUp(dealId)).state,'hold')
+  step='case / new login recovers the same #9 event, old draft stays closed'
+  const fresh=await signIn()
+  const readOnly=createSalesWorkflow(runtime,fresh.identify)
+  const resumed=createSalesWorkflow(runtime,fresh.identify,permit)
+  const entry={...safe,canSend:false,state:'recorded',revision,nextAction:form.nextAction,dueOn:form.dueOn}
+  assert.deepEqual(await readOnly.followUp(dealId),entry)
+  assert.equal((await resumed.recordFollowUp(dealId,form)).state,'hold')
+  assert.equal((await resumed.inbox.open(dealId)).state,'hold')
+  assert.equal((await resumed.caseTask(dealId)).note,'次の対応を記録済み')
+  const staff=await fresh.identify()
+  const history=await staff.db.from('sales_lead_events')
+    .select('request_id,actor_id,owner_id,deal_id,version,next_action,due_on',{count:'exact'})
+    .eq('lead_id',lead.leadId).eq('action','follow')
+  assert.equal(history.error,null)
+  assert.equal(history.count,1)
+  assert.deepEqual(history.data,[{request_id:used,actor_id:sales.actorId,owner_id:sales.actorId,
+    deal_id:null,version:revision,next_action:form.nextAction,due_on:form.dueOn}])
+  assert.deepEqual(await resumed.followUp(dealId),entry)
+  step='case / stop on the shared contact hides the follow-up and blocks resubmission'
+  assert.equal(await writer.record(another,0,{...evidence,stopped:true}),1)
+  assert.equal((await resumed.inbox.brief(dealId)).intake.permission,'stopped')
+  assert.equal((await resumed.followUp(dealId)).state,'hold')
+  assert.equal((await resumed.recordFollowUp(dealId,form)).state,'hold')
+  assert.equal((await resumed.inbox.salesResult(dealId)).state,'hold')
+  assert.equal((await resumed.inbox.open(dealId)).state,'hold')
+  assert.equal((await resumed.request(dealId)).state,'hold')
+  assert.equal((await resumed.caseTask(dealId)).note,'受付内容を確認できません')
+  assert.equal((await createPartnerDesk(null,fresh.identify)(dealId)).status,'hold')
+  await fresh.signOut()
+  assert.equal(attempts,1)
   assert.equal(calls,before+1)
   const {rows}=await left.query("select status,attempts,result_id from bao_jobs.work where kind='draft'")
   assert.deepEqual(rows,[{status:'done',attempts:1,result_id:assignment.requestId}])

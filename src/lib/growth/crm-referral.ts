@@ -14,7 +14,7 @@ type Row={
   latest:number; retired:boolean; selected:number|null; coverage:Term['coverage']|null
   lastAction:'candidate'|'cancel_candidate'|null; lastRevision:number|null
   check:LinkedDeal['referral_check']; agreed:boolean; missing:boolean; basis:boolean|null
-  termAuthor?:string; candidateAuthor?:string
+  termAuthor?:string; candidateAuthor?:string; candidateId?:string
   attribution?:{leadId:string;clientId:string;contactId:string;agreementId:string;seq:number
     wonOn:string;term:Term|null;latestHash:string|null}
 }
@@ -34,7 +34,7 @@ const query=(compare:boolean,allocation:boolean,checkReviewer:boolean)=>`
          (ev.data->>'revision')::integer as "evidenceVersion",
          jsonb_build_array(o.request_id,b.request_id,d.client_id,d.contact_id,x.request_id,
            ev.data#>>'{history,0,at}',a.id,a.seq,a.agreed_at)::text as marker
-         ${allocation?',t.created_by as "termAuthor",x.actor_id as "candidateAuthor"':''}
+         ${allocation?',t.created_by as "termAuthor",x.actor_id as "candidateAuthor",x.request_id as "candidateId"':''}
          ${compare?`,jsonb_build_object(
            'leadId',l.id,'clientId',d.client_id,'contactId',d.contact_id,
            'agreementId',a.id,'seq',a.seq,'wonOn',(a.agreed_at at time zone 'Asia/Tokyo')::date,
@@ -82,14 +82,14 @@ function reason(row:Row){
 }
 
 async function readSource(db:Reader,actor:StaffScope,dealId:string,source?:Proof|null|(()=>Proof|null),
-  refresh?:()=>Promise<Reader>){
+  refresh?:()=>Promise<Reader>,splitReviewer?:string){
   requireTool('sales','read-lead')
   const {role,actorId}=actor
   if(typeof window!=='undefined'||role!=='sales'||![actorId,dealId].every(canonicalId))
     throw new CrmReadError('mismatch')
   const pin=(proof?:Proof|null)=>({proof,authority:proof?.referralAuthority,review:proof?.referralReview})
   const supplied=pin(typeof source==='function'?null:source)
-  const allocation=typeof source==='function'
+  const allocation=typeof source==='function'||!!splitReviewer
   const compare=allocation||(supplied.authority instanceof ReferralAuthority&&supplied.review?.kind==='allocated')
   async function read(connection:Reader,reviewerId?:string){
     const sql=query(compare,allocation,!!reviewerId)
@@ -130,11 +130,11 @@ async function readSource(db:Reader,actor:StaffScope,dealId:string,source?:Proof
   const initial=confirmed()
   // Only query the selected reviewer on the owner's connection after the
   // independent evidence passed. Never take the directory role from that evidence.
-  const reviewerId=allocation&&initial&&review?.kind==='allocated'?review.reviewerId:undefined
+  const reviewerId=splitReviewer??(allocation&&initial&&review?.kind==='allocated'?review.reviewerId:undefined)
   const {reviewerActive,...current}=await read(refresh?await refresh():db,reviewerId)
   if(before!==stableRecord(current))throw new CrmReadError('mismatch')
   const eligible=!allocation||(!!reviewerId&&reviewerActive===true)
-  return {current,review:initial&&eligible&&confirmed()?structuredClone(review):null}
+  return {current,reviewerActive:reviewerActive===true,review:initial&&eligible&&confirmed()?structuredClone(review):null}
 }
 
 // A sales-only pointer. Even #9's verify (or no candidate) does not supply
@@ -169,12 +169,27 @@ function compareTerms(dealId:string,r:Row,review:Proof['referralReview']|null){
      new Set([review.evidenceId,entry.contractId,entry.confirmationId]).size!==3||
      ![entry.eligibleJpy,review.returnedNetJpy,review.freightNetJpy].every(n=>Number.isSafeInteger(n)&&n>=0)||
      !Number.isSafeInteger(a.seq)||a.seq<1||typeof review.first!=='boolean')return held('unknown')
-  const {ref,lead}=review
-  const same=r.check==='verify'&&r.basis===true&&r.selected===a.term.revision&&
+  return held(sameTerm(dealId,r,review,entry.term)?'matched':'different')
+}
+
+function sameTerm(dealId:string,r:Row,review:Pick<Outcome,'ref'|'lead'|'wonOn'|'first'>,term:Term){
+  const {ref,lead}=review,a=r.attribution
+  return !!a?.term && !!a.latestHash && isPartner(r.source) && r.agreed && !r.missing &&
+    r.check==='verify' && r.basis===true && r.selected===a.term.revision &&
     ref?.dealId===dealId&&ref.clientId===a.clientId&&ref.agreementId===a.agreementId&&ref.seq===a.seq&&
     lead?.leadId===a.leadId&&lead.version===r.version&&lead.clientId===a.clientId&&lead.contactId===a.contactId&&
-    review.wonOn===a.wonOn&&(r.coverage!=='first'||review.first)&&stableRecord(entry.term)===stableRecord(a.term)
-  return held(same?'matched':'different')
+    review.wonOn===a.wonOn&&(r.coverage!=='first'||review.first)&&stableRecord(term)===stableRecord(a.term)
+}
+
+// Only the selected CRM contract is anchored here. A re-registration of
+// identical terms has a different candidate event and must be reviewed anew.
+export async function checkCrmPartnerTerm(db:Reader,actor:StaffScope,facts:Outcome,term:Term,
+  candidateId:string,reviewerId:string){
+  if(!canonicalId(reviewerId)||reviewerId===actor.actorId||!canonicalId(candidateId))return false
+  const {current,reviewerActive}=await readSource(db,actor,facts.ref.dealId,undefined,undefined,reviewerId)
+  return reviewerActive && current.lastAction==='candidate' && current.candidateId===candidateId &&
+    [current.termAuthor,current.candidateAuthor].every(id=>id&&canonicalId(id)&&id!==reviewerId) &&
+    sameTerm(facts.ref.dealId,current,facts,term)
 }
 
 // Internal scope check only. The server supplies the current partner login

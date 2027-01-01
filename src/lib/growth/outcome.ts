@@ -190,16 +190,28 @@ function calculateOutcome(lead:LeadRef, facts:Outcome,original?:ApprovedOrder) {
   if (remaining<0 || eligible<0 || (state==='recognized' && (bookedJpy===null || yen(bookedJpy)>remaining)) ||
       (state!=='recognized' && bookedJpy!==null))
     throw Error('会計上の売上・返品・対象額を照合してください')
+  const shares=allocationStates(facts,eligible)
+  const grossProfitJpy=bookedJpy===null||costJpy===null ? null : bookedJpy-costJpy
+  const status=referralStatus(facts)
+  return {agreementId:ref.agreementId,orderedGrossJpy:invoice.total_jpy,referralStatus:status,
+    activeNetJpy:state==='cancelled'?0:remaining,bookedJpy,grossProfitJpy,shares:status==='allocated'?shares:[]}
+}
+
+// The CRM marker selects one term. Only an independent, order-specific
+// split review may bind the other contracts to their own revisions.
+function allocationStates(facts:Outcome,eligible:number,primary?:string){
+  const {state}=facts
   const partners=new Set<string>(), proofs=new Set<string>()
   if(facts.referralReview)proofs.add(facts.referralReview.evidenceId)
   let unused=eligible
   // Visit every expected row. A missing allocation cannot count as a fully
   // verified split or reach the partner's restricted view.
-  const shares=Array.from(facts.allocations,row=>{
+  return Array.from(facts.allocations,row=>{
     if (!row?.term) throw Error('紹介の配分と条件に欠落があります')
     const {term}=row
     if (![row.partnerId,row.actorId,row.contractId].every(v=>canonicalId(v)) || partners.has(row.partnerId) ||
-        proofs.has(row.contractId) || row.termRevision!==term.revision || link.term_revision!==row.termRevision ||
+        proofs.has(row.contractId) || row.termRevision!==term.revision ||
+        ((primary===undefined||primary===row.contractId)&&facts.link.term_revision!==row.termRevision) ||
         !day(term.starts_on)||!day(term.ends_on) ||
         term.starts_on>facts.wonOn || term.ends_on<facts.wonOn ||
         !(term.coverage==='including_repeats' || (term.coverage==='first' && facts.first===true)))
@@ -214,10 +226,18 @@ function calculateOutcome(lead:LeadRef, facts:Outcome,original?:ApprovedOrder) {
     if (unused<0)throw Error('帰属額が注文の対象額を超えています')
     return allocationState(row,state==='cancelled')
   })
-  const grossProfitJpy=bookedJpy===null||costJpy===null ? null : bookedJpy-costJpy
-  const status=referralStatus(facts)
-  return {agreementId:ref.agreementId,orderedGrossJpy:invoice.total_jpy,referralStatus:status,
-    activeNetJpy:state==='cancelled'?0:remaining,bookedJpy,grossProfitJpy,shares:status==='allocated'?shares:[]}
+}
+
+// Staff comparison only. This does not create a partner-facing projection
+// or override the single-term CRM path used by projectOutcome.
+export function comparePartnerStages(facts:Outcome,original:ApprovedOrder,primary:string){
+  if(!original||facts.state!=='recognized'||!canonicalId(primary)||
+    facts.link.referral_check!=='verify'||facts.allocations.filter(a=>a.contractId===primary).length!==1)
+    throw Error('配分の対象と契約版を照合してください')
+  const sale=calculateOutcome(facts.lead,{...facts,allocations:[],referralReview:undefined,
+    referralAuthority:undefined},original)
+  return allocationStates(facts,sale.activeNetJpy-facts.freightNetJpy,primary)
+    .map(({state,whole})=>({state,whole}))
 }
 
 // A copied report is not permission to disclose a fee. Retain only a private
