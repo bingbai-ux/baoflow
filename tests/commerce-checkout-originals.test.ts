@@ -377,6 +377,53 @@ test('one first-purchase confirmation per issuer and inspection, including cance
   assert.deepEqual(ctx.pages.purchase.rows,original)
 })
 
+test('初回の控えは確認した版だけ再照会・取消できる。応答不明でも別の受付に移らない',async()=>{
+  const ctx=custody()
+  let visible:InitialConfirmation|undefined
+  const read=readPermission(()=>visible&&receiptTicket(visible),async()=>{
+    if(!visible)return null
+    const {issuerId,inspectionEdition}=visible
+    return {count:1,rows:[{actorId,clientId,dealId,issuerId,inspectionEdition,confirmation:visible}]}
+  })
+  ctx.sources.recovery=read.read
+  const purchase=await prepared(ctx)
+  ctx.saved.loseReply=true
+  assert.deepEqual(await purchase.accept(),{state:'lookup'})
+  const original=structuredClone(ctx.saved.rows[0])
+  const {requestId}=original.issued
+  // Even if both lookup providers and their record change together, they
+  // cannot silently replace what this session actually tried to confirm.
+  visible={...original,approval:'1'.repeat(64)}
+  assert.deepEqual(await purchase.port.receipt!(),{state:'lookup'})
+  visible={...original,inspectionEdition:'alternate'}
+  assert.deepEqual(await purchase.port.receipt!(),{state:'lookup'})
+  visible=original
+  const accepted={state:'review',requestId}
+  assert.deepEqual(await purchase.port.receipt!(),accepted)
+  const fresh=ctx.open()
+  assert.deepEqual(await fresh.receipt!(),accepted)
+  const {draft,issued}=original
+  const [line]=draft.lines
+  for(const replacement of [{...line,priceRevision:'another-price'},
+    {...line,delivery:{...line.delivery,addressId:'another-place'}}]){
+    visible={...original,draft:{...draft,lines:[replacement]}}
+    assert.deepEqual(await ctx.open().receipt!(),{state:'lookup'})
+  }
+  const other=crypto.randomUUID()
+  visible={...original,draft:{...draft,requestId:other},issued:{...issued,requestId:other}}
+  ctx.saved.rows=[visible]
+  assert.deepEqual(await fresh.receipt!(),{state:'lookup'})
+  assert.deepEqual(await fresh.cancel!(other),{state:'lookup'})
+  assert.equal(ctx.saved.cancels,0)
+  ctx.saved.rows=[original]
+  ctx.saved.loseReply=true
+  assert.deepEqual(await fresh.cancel!(requestId),{state:'lookup'})
+  assert.deepEqual(await fresh.receipt!(),{state:'lookup'})
+  visible=ctx.saved.rows[0]
+  assert.deepEqual(await fresh.receipt!(),{state:'cancelled',requestId})
+  assert.deepEqual([ctx.saved.saves,ctx.saved.cancels,ctx.saved.rows.length],[1,1,1])
+})
+
 test('a lost initial confirmation can be read after withdrawal without reauthorizing a purchase',async()=>{
   const ctx=custody(),purchase=await prepared(ctx)
   ctx.saved.loseReply=true

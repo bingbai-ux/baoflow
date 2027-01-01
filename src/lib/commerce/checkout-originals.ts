@@ -1,7 +1,7 @@
 import { sameProduct, type DesignRef, type ProductKey } from '../contracts/catalog'
 import { sameBuyer, stableStamp, type Shop } from './checkout'
 import { initialConfirmation, matchInspection, type InitialCustody, type InitialInspection } from './checkout-custody'
-import { readInitialReceipt, type InitialReceiptRecovery } from './checkout-recovery'
+import { readInitialReceipt, type InitialReceiptRecovery, type InitialReceiptTicket } from './checkout-recovery'
 import { bindCustomerCheckout, checkoutBuyer, type CheckoutCase, type CheckoutIssuer, type CheckoutSession } from './customer-checkout'
 import { assigned, requestNumber, reviewFingerprint } from './draft'
 import { amount } from './forecast'
@@ -78,9 +78,15 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
     return clock=n
   }
   const custody=host?.custody,recovery=host?.recovery
-  let attempted:string|undefined
-  let bound:CheckoutCase['scope']|undefined,approval:string|undefined
-  let displayed:{version:string;fingerprint:string}|undefined
+  let attempted:InitialReceiptTicket|undefined
+  let bound:CheckoutCase['scope']|undefined,basis:Custody['basis']|undefined
+  let displayed:{version:string;fingerprint:string;basis:Custody['basis']}|undefined
+  // A request number alone does not identify the displayed terms. Retain
+  // the original issuer and both proofs even if the write reply is lost.
+  function remember(ticket:InitialReceiptTicket){
+    check(!attempted||same(attempted,ticket))
+    attempted??=Object.freeze(ticket)
+  }
   async function within<T>(owner:CheckoutCase['scope'],id:string,deal:CheckoutCase['deal']|undefined,
     run:(ctx:CheckoutCase|null,slot?:Custody)=>Promise<T>,previous?:()=>void){
       check(host&&deal&&id===dealId&&host.custody===custody&&(!bound||sameBuyer(bound,owner)))
@@ -227,8 +233,8 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
     now,
     async current(owner,id,deal){
       const {result,active}=await within(owner,id,deal,async(ctx,slot)=>{
-        check(!slot?.existing)
-        approval=slot?.approval
+        check(!attempted&&!slot?.existing)
+        basis=slot?.basis
         return ctx
       })
       live=active
@@ -260,6 +266,7 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
       },()=>{check(!validated);active();validated=true})
       check(validated&&ready)
       active()
+      remember(ready.ticket)
       return ready.result
     }catch{return lookup}
   }
@@ -269,7 +276,8 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
     try{
       const {owner,deal}=await checkoutBuyer(db,dealId)
       const {result,active}=await within(owner,dealId,deal,async(_,slot)=>{
-        check(slot?.existing&&sameBuyer((await checkoutBuyer(db,dealId)).owner,owner))
+        check(slot?.existing?.requestId===cancelId&&sameBuyer((await checkoutBuyer(db,dealId)).owner,owner))
+        remember({...slot.basis,requestId:cancelId,proof:slot.existing.proof})
         await slot.cancel(cancelId)
         return {state:'cancelled',requestId:cancelId} as const
       })
@@ -282,14 +290,15 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
     ...(issuer||recovery?{receipt}:{}),
     ...(issuer?{
       async accept(version:string){
-        if(pending)return lookup
+        if(pending||attempted)return lookup
         if(!inspected||!live||!displayed||displayed.version!==version)return held
         const {fingerprint}=displayed
         pending=true
         try{
           live()
-          attempted=crypto.randomUUID()
-          const result=await checkout.accept(attempted,fingerprint)
+          const requestId=crypto.randomUUID()
+          remember({...displayed.basis,requestId,proof:fingerprint})
+          const result=await checkout.accept(requestId,fingerprint)
           return result.state==='review'?{state:'review',requestId:result.requestId} as const:result
         }catch{return lookup}
       },
@@ -316,9 +325,10 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
         const result=await checkout.prepare(...args)
         if(result.state!=='prepared')return result
         if(issuer){
-          check(approval)
-          const version=await reviewFingerprint({stamp:stableStamp([approval,result.fingerprint])})
-          displayed={version,fingerprint:result.fingerprint}
+          check(basis)
+          const original=basis
+          const version=await reviewFingerprint({stamp:stableStamp([original.approval,result.fingerprint])})
+          displayed={version,fingerprint:result.fingerprint,basis:original}
         }
         inspectedVersion()
         live()

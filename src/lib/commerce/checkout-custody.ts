@@ -163,7 +163,8 @@ export async function initialConfirmation(slot:InitialCustody,ctx:CheckoutCase,n
       await confirm()
     },
   }
-  return {tx,approval,existing:pair?.issued,async cancel(requestId:string){
+  const basis=Object.freeze({issuerId,inspectionEdition,actorId,clientId,dealId,approval})
+  return {tx,approval,basis,existing:pair?.issued,async cancel(requestId:string){
     check(pair&&pair.issued.requestId===requestId&&pair.issued.status==='accepted')
     active()
     await slot.cancel(structuredClone(pair))
