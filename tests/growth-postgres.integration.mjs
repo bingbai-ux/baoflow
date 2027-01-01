@@ -52,6 +52,8 @@ const {growthCrmCommands}=require('./fixtures/growth-crm.ts')
 const {openCrmDraft,nextFollow,sharedRecipient}=require('./fixtures/growth-crm-save.ts')
 const {CrmReadError}=require('../src/lib/growth/crm.ts')
 const {readCrmAccount}=require('../src/lib/growth/crm-account.ts')
+const {readCrmReferral}=require('../src/lib/growth/crm-referral.ts')
+const {referralCase}=require('./fixtures/growth-crm-referral.ts')
 const {salesClock}=require('../src/lib/growth/clock.ts')
 const {id,pilot,mockPlanner,accepted,reviewer,alternateIdentity,director,datedOutcome,campaignCosts}=require('./fixtures/growth.ts')
 const {costStore,installCosts,propose,funds}=require('./fixtures/growth-costs.ts')
@@ -533,6 +535,39 @@ async function crmWithdrawal(project,scenario='handoff'){
     await second.sql(actor)
     const crm=growthCrmCommands(left,'request.jwt.claim.sub')
     const writer=growthCrmCommands(right,'request.jwt.claim.sub')
+    if(scenario==='referral'){
+      step='registered terms on two sibling projects'
+      const c=await referralCase(crm,'agency')
+      await c.terms()
+      await c.assign('1')
+      const sibling=await c.sibling()
+      await c.terms('including_repeats')
+      await c.assign('2',sibling)
+      await c.save({action:'retire',note:'新規のみ停止'})
+      const selected=await readCrmReferral(right,sales,c.dealId)
+      assert.equal(selected.status,'hold')
+      assert.deepEqual([selected.selectedRevision,selected.latestRevision,selected.coverage,selected.retiredForNew],
+        [1,2,'first',true])
+      const next=await readCrmReferral(right,sales,sibling)
+      assert.deepEqual([next.selectedRevision,next.latestRevision,next.coverage],[2,2,'including_repeats'])
+      step='cancellation committed on one project during the other connection read'
+      let calls=0
+      const observing={async query(sql,args){
+        const rows=await right.query(sql,args)
+        if(++calls===1)await c.cancel()
+        return rows
+      }}
+      await assert.rejects(readCrmReferral(observing,sales,c.dealId),
+        e=>e instanceof CrmReadError && e.reason==='mismatch')
+      assert.equal(calls,2)
+      const cancelled=await readCrmReferral(right,sales,c.dealId)
+      assert.deepEqual([cancelled.selectedRevision,cancelled.cancelledRevision,cancelled.latestRevision],[null,1,2])
+      assert.equal((await readCrmReferral(right,sales,sibling)).selectedRevision,2)
+      await c.stop()
+      await assert.rejects(readCrmReferral(right,sales,sibling),
+        e=>e instanceof CrmReadError && e.reason==='permission')
+      return
+    }
     step='CRM new project and another enquiry for the same company'
     const sample=await openCrmDraft(crm)
     const {target:{lead},evidence,receipt}=sample
@@ -658,6 +693,8 @@ await isolated(project=>crmWithdrawal(project,'project'))
 console.log('PASS CRM assignment / missing annual amount held before draft. After transfer no account read, handoff or reopening. Enquiry allowed, original verdict preserved.')
 await isolated(project=>crmWithdrawal(project,'reopen'))
 console.log('PASS CRM reopen: waited for #9 stop rollback and commit on another enquiry. Original review preserved, no text after stop or regrant. Sandbox removed.')
+await isolated(project=>crmWithdrawal(project,'referral'))
+console.log('PASS CRM referral / 2 assigned editions, cancelled first while reading, second preserved until stop. No commission or contact.')
 await isolated(marketing)
 await isolated(salesWithdrawal)
 await isolated(stoppedBeforeAcknowledgement)
