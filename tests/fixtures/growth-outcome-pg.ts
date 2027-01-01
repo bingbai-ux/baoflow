@@ -27,7 +27,7 @@ type Draft=NonNullable<SalesQuota['expense']>&{amountJpy:number}
 type StaffDb=NonNullable<Awaited<ReturnType<Login>>>['db']
 type Issued=NonNullable<OutcomeRecords['issuedCosts']>
 type Viewer=Pick<CampaignOutcomeSource,'store'|'assets'> & {login:Login
-  summary(identify:Login,publication:CampaignPublication):Promise<CampaignCaseDisplay>
+  summary(identify:Login,publication:CampaignPublication,media:CampaignRecords):Promise<CampaignCaseDisplay>
 }
 type Crm=Pick<ExerciseDB,'query'>
 type Production={
@@ -559,14 +559,17 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
             const sessions=new Map([[directorId,viewer],[ownerId,access.owner],[independent.actor,access.independent]])
             const assignment=new AbortController()
             const authorized=AbortSignal.any([live,assignment.signal])
-            let available:Pick<CampaignOutcomeSource,'scope'|'records'|'outcome'>|null=null
+            const media:CampaignRecords={...latest,get accounting():never{
+              throw Error('The media owner does not certify the issued accounting statement')
+            }}
+            let available:Pick<CampaignOutcomeSource,'scope'|'outcome'>|null=null
             const publish:CampaignPublication=async(actorId,id)=>{
               assert.deepEqual([actorId,id],[directorId,dealId])
               return {actorId,dealId,companyId,campaignId,campaignRevision:revision,invalidated:authorized,source:available}
             }
             assert.deepEqual(await viewer.summary(viewer.login,async()=>({
               actorId:directorId,dealId,companyId,campaignId,campaignRevision:revision+1,
-              invalidated:live,source:available})),{state:'hidden'})
+              invalidated:live,source:available}),media),{state:'hidden'})
             // Start before the accounting owner is ready. A separate
             // synthetic roster can later revoke this publication even
             // while the manager is signed in and the costs remain valid.
@@ -577,7 +580,7 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
                 const actual=await session.login()
                 return actual?.actor===actor?actual:null
               }
-              const result=await session.summary(identify,publish)
+              const result=await session.summary(identify,publish,media)
               assert.deepEqual(result,actor!==directorId||authorized.aborted?
                 {state:'hidden'}:available?expected:{state:'hold'})
               return result
@@ -585,7 +588,7 @@ export async function verifyAdoptedOutcome(db:ExerciseDB,writer:Login,manager:Lo
             await showCase(read,event=>{
               if(event==='available'){
                 assert.ok(!available&&!authorized.aborted)
-                available={scope:currentScope,records:latest,outcome:current}
+                available={scope:currentScope,outcome:current}
               }else{
                 assert.equal(event,'transferred')
                 assert.ok(available&&!authorized.aborted)

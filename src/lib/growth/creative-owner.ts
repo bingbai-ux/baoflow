@@ -180,7 +180,7 @@ function connectOwner(service:AssignedCreative,dealId:string,identify:Session,as
   // Resolve the existing creative appointment before opening accounting.
   // This also covers a withdrawn statement (no source to reconcile).
   const summary=createCampaignCase(async({actor},id,{client,owner})=>{
-    const {publication,approval,assets}=service
+    const {publication,approval,assets,records}=service
     if(id!==dealId||!publication)return null
     const current=await service.current(service.db,{actorId:actor,role:'admin'},dealId,false)
     if(!current)return null
@@ -203,13 +203,16 @@ function connectOwner(service:AssignedCreative,dealId:string,identify:Session,as
       grant.campaignRevision!==campaign.revision)return null
     const {source:issued,companyId,invalidated:withdrawn}=grant
     const signal=AbortSignal.any([invalidated,campaign.invalidated,withdrawn])
-    const source=issued&&approval?{store:worker.store,approval,assets,
-      records:issued.records,scope:issued.scope,outcome:issued.outcome}:null
+    // Use the media owner's existing records. Only the statement can
+    // choose its own period, close revision and issued cost reader.
+    const source=issued&&approval&&records?{store:worker.store,approval,assets,
+      records,scope:issued.scope,outcome:issued.outcome}:null
     return {actorId:actor,dealId,companyId,invalidated:signal,confirm,get source(){
-      check(service.publication===publication&&grant.actorId===actor&&grant.dealId===dealId&&
+      check(service.publication===publication&&service.records===records&&service.approval===approval&&
+        service.assets===assets&&grant.actorId===actor&&grant.dealId===dealId&&
         grant.campaignId===campaign.id&&grant.campaignRevision===campaign.revision&&
         grant.invalidated===withdrawn&&grant.companyId===companyId&&grant.source===issued&&
-        (!source||issued&&issued.records===source.records&&issued.scope===source.scope&&issued.outcome===source.outcome))
+        (!source||issued&&issued.scope===source.scope&&issued.outcome===source.outcome))
       return source
     }}
   },identify)
@@ -234,6 +237,7 @@ export function connectCreativeService(session:CreativeSession,
   const dispatch='dispatch' in service?bindCreativeDispatch(dealId,()=>service.dispatch):undefined
   const owner=connectRecoveryRoster(creativeWriter(session,service.retain.bind(service)),roster,dispatch?.match)
   const worker=connectOwner({...service,...owner,get quota(){return service.quota??null},
+    get records(){return service.records},get approval(){return service.approval},get assets(){return service.assets},
     get publication(){return service.publication}},dealId,identify,dispatch?.claim)
   if(!dispatch)return worker
   return {...worker,async produce(...args:Parameters<typeof worker.produce>){

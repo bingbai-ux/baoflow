@@ -5,11 +5,11 @@ import { readCampaignDisplay,type CampaignOutcomeSource } from './campaign-outco
 import { canonicalId } from './lead'
 
 type Login=NonNullable<Awaited<ReturnType<typeof staffForLeads>>>
-// Accounting can select its own signed edition, never the campaign store,
-// the independent adoption decision or the source of the approved assets.
+// A statement selects the accounting edition. It cannot supply the
+// creative ledger, media measurements, adoption or approved assets.
 export type CampaignPublication=(actorId:string,dealId:string)=>Promise<Readonly<{
   actorId:string;dealId:string;campaignId:string;campaignRevision:number;companyId:string
-  invalidated:AbortSignal;source:Pick<CampaignOutcomeSource,'scope'|'records'|'outcome'>|null
+  invalidated:AbortSignal;source:Pick<CampaignOutcomeSource,'scope'|'outcome'>|null
 }>|null>
 export type CampaignCaseResolver=(login:Login,dealId:string,assignment:Readonly<{client:string;owner:string}>)=>Promise<Readonly<{
   actorId:string;dealId:string;companyId:string;invalidated:AbortSignal;source:CampaignOutcomeSource|null

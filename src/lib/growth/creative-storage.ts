@@ -11,7 +11,7 @@ import type { AssignedClaim } from './creative-assigned'
 import { checkCreativeCommit } from './creative-transaction'
 import { createCaseCreativeStore, creativeSelection, type CreativePersistence } from './creative-handoff'
 import type { CreativePlanReader } from './creative-plan'
-import { verifyCreativeQuota, type CreativeQuotaReader } from './creative-quota'
+import { isAppointedCreativeQuota, verifyCreativeQuota, type CreativeQuotaReader } from './creative-quota'
 import { creativeTicket } from './creative-receipt'
 import { connectCreativeRecovery, type ResolveCreativeRecovery } from './creative-recovery'
 import type { Database, Transaction } from './crm-save'
@@ -487,7 +487,7 @@ export function connectCreativeCase(host:CreativeHost){
   return {
     store:connectStorage(host),
     reviewStore(){
-      need(read&&host.quota===read)
+      need(read&&host.quota===read&&isAppointedCreativeQuota(read))
       return connectStorage(host,read)
     },
     register:()=>host.db.transaction(tx=>register(host,tx)),

@@ -253,6 +253,10 @@ export function createCaseCreativeStore(reader:Omit<CaseCreativeStore,'commit'>,
         }
         const current=await read(from)
         check(current.action&&current.token===token)
+        // The general desk can return the first draft. An internal hold or
+        // adoption of a resubmission requires the appointed review store,
+        // even if the caller used save() instead of decideRevision().
+        if(current.action==='review'&&current.copy?.prior)check(current.assigned.reviewEvidence)
         if(current.action==='brief'){
           const {baseline,trial,choice,original}=current.assigned.campaign
           check((await readCreativeTask(actor,baseline,trial,choice,original)).state==='brief')
@@ -396,13 +400,12 @@ function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:C
     const {actor,assigned,view}=current
     const {link,version,reviewEvidence}=assigned
     const history=link?.history
-    check(link&&history&&history.length===version-1&&history[2]?.step.stage==='returned'&&
+    check(reviewEvidence&&link&&history&&history.length===version-1&&history[2]?.step.stage==='returned'&&
       history[3]?.step.stage==='submitted')
     // The verified selection includes the case, customer, people and medium.
     // The fifth entry records the decision. A fresh connection must still
     // match both jobs and expense editions when reconciling a lost reply.
-    const stamp=digest([id,actor,link.selection,history.slice(0,4),
-      ...(reviewEvidence?[reviewEvidence.version]:[])])
+    const stamp=digest([id,actor,link.selection,history.slice(0,4),reviewEvidence.version])
     if(link.stage==='adopted'||link.stage==='held'){
       check(history.length===5)
       return {current,result:{state:link.stage,stamp} as const}

@@ -61,17 +61,27 @@ export function bindCreativeQuota(target:Ticket&{rootId:string},read:CreativeQuo
   }
 }
 
+// Distinguish the narrowed reader from the general worker's budget reader.
+// This records only the adapter type. The live appointment, its revocations
+// and both actual charges are still checked independently on every read.
+const reviewReaders=new WeakSet<CreativeQuotaReader>()
+export function isAppointedCreativeQuota(read:CreativeQuotaReader){
+  return reviewReaders.has(read)
+}
+
 // Limit the existing quota reader to the two receipts named by the
 // independent appointment. Both tickets come from the stored job chain.
 export function appointedCreativeQuota(read:CreativeQuotaReader,campaignId:string,
   first:Expense,revision:Expense):CreativeQuotaReader{
-  return async(tx,ticket)=>{
+  const review:CreativeQuotaReader=async(tx,ticket)=>{
     const expense=ticket.job.request_id===first.requestId?first:revision
     check(matches(ticket,campaignId,expense))
     const rows=await read(tx,ticket)
     check(rows?.length===1&&rows[0].reservation.target.rootId===first.requestId&&same(rows[0].expense,expense))
     return rows
   }
+  reviewReaders.add(review)
+  return review
 }
 
 export async function verifyCreativeQuota(read:CreativeQuotaReader,tx:Transaction,target:Bound,

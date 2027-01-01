@@ -360,7 +360,17 @@ async function exerciseCase(t:TestContext,result?:'adopted'|'held'|'unknown'){
     version:createHash('sha256').update(JSON.stringify([first.eventId,initial,draft.eventId,revised])).digest('hex'),
     current(){assert.equal(live.decision,'allowed')},
   })
-  if(result==='unknown')reviewEvidence=evidence(1,1)
+  if(!result){
+    // No review owner was bound to the ordinary desk. Its own current
+    // token must not substitute for a reviewer's two verified receipts.
+    const ordinary=await desk(reviewer).open(dealId)
+    assert.ok('version' in ordinary&&ordinary.version)
+    assert.deepEqual(await desk(reviewer).recheck(dealId),blocked)
+    assert.equal((await desk(reviewer).save(dealId,ordinary.version,{action:'adopt',review:accepted})).state,'hold')
+    assert.equal(version,5)
+    assert.equal(archived.row?.assessment,null)
+  }
+  reviewEvidence=evidence(1,1)
   const review=await desk(reviewer).open(dealId)
   assert.ok('version' in review&&review.version)
   const opened=await desk(reviewer).recheck(dealId)

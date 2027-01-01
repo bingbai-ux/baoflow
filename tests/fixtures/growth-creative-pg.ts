@@ -66,7 +66,7 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
   let holdCommit=false,holdActions:unknown[]|undefined
   let transfer:AbortController|undefined
   function connection(identify:Identify,expected:StaffScope,edition=initial,assets?:AssignedCreative['assets'],
-    crm?:Pick<ExerciseDB,'query'>,publication?:AssignedCreative['publication']){
+    crm?:Pick<ExerciseDB,'query'>,publication?:AssignedCreative['publication'],media=records){
     const {assignment,event,writerLogin}=edition
     // These are synthetic source owners. Prove that the same transaction
     // passed through the existing providers, never that production holds locks.
@@ -140,7 +140,7 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       discard(){closed=true;discarded++},
     }
     const budget=quota?.read
-    const host:Parameters<typeof connectCreativeService>[1]={writer:writerLogin,records,assets,approval,publication,
+    const host:Parameters<typeof connectCreativeService>[1]={writer:writerLogin,records:media,assets,approval,publication,
       async retain(tx,keys){
         assert.ok(active&&transaction===tx)
         const required=new Set<string>()
@@ -280,6 +280,9 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       assert.equal('correction' in await write().desk.open(dealId),false)
       assert.equal('correction' in await connection(manager,director,updated).desk.open(dealId),false)
       assert.equal((await write().desk.save(dealId,pending.version,adopt)).state,'hold')
+      // The independent reviewer is authenticated, but only the assigned
+      // recheck (including both expense records) can decide a revision.
+      assert.equal((await review().save(dealId,pending.version,adopt)).state,'hold')
       const opened=await review().recheck(dealId)
       assert.ok(opened.state==='review'&&opened.text===pending.text&&opened.previous===pending.correction.note)
       await appointment.verify(review,opened)
@@ -577,10 +580,10 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       const campaign=(crm:Pick<ExerciseDB,'query'>)=>{
         const subject=(login:Identify,user:StaffScope)=>({login,
           store:connection(login,user,updated,undefined,crm).store,assets:createCreativeLibrary(inventory,login),
-          summary:(identify:Identify,publication:NonNullable<AssignedCreative['publication']>)=>
+          summary:(identify:Identify,publication:NonNullable<AssignedCreative['publication']>,media:NonNullable<AssignedCreative['records']>)=>
             // Files use the existing authenticated asset owner. The
             // transaction-local invoice reader has no file permissions.
-            connection(identify,user,updated,createCreativeLibrary(inventory,login),crm,publication).desk.summary()})
+            connection(identify,user,updated,createCreativeLibrary(inventory,login),crm,publication,media).desk.summary()})
         return {approval:placements,usage:readDrafts,job:creativeTicket(updated.event,sales.actorId,campaignId),
           owner:subject(operator,sales),independent:subject(admin,reviewer),director:subject(manager,director)}
       }

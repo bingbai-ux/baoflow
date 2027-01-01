@@ -160,6 +160,7 @@ async function exercise(){
 test('制作の原受付で一度だけ生成し、別の照会でも独立した実費と利用量を確認する',async()=>{
   const x=await exercise()
   assert.equal(await x.run(),'recorded')
+  assert.throws(()=>x.open().reviewStore(),/制作/)
   assert.equal(await x.run(),'lookup')
   const view=await x.open().lookup()
   assert.deepEqual([view.status,view.units,view.amountJpy,...x.counts()],['done',2,63,1,1])
