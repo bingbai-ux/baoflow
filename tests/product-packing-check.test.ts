@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {readPackingCheck,type PackingKey,type ProductionSelection} from '../src/lib/product/packing-check'
+import type {Proof} from '../src/lib/process/artwork'
+import {readPackingCheck,readProductionCheck,type PackingKey,type ProductionSelection} from '../src/lib/product/packing-check'
 
 const id=(n:number)=>'60000000-0000-4000-8000-'+String(n).padStart(12,'0')
 const key={dealId:id(1),companyId:id(2),agreementId:id(3),quoteId:id(4),orderId:id(5),specRevision:id(6)}
@@ -37,14 +38,16 @@ function sample(packing='20個箱入り'){
       snapshot:{agreement_id,revision,lines:[shared]}},
   }
   const confirmation={current:true,stale:false,latestId:id(15),revision,items:[item]}
-  return {records,confirmation,v,line,item,signed,shared,po,user:actor,duplicate:'',failure:''}
+  const proofs:Proof[]=[{orderId,dealId:deal_id,variantId:variant_id,revision:spec_revision,
+    role:'staff',label:'社内見本名',history:[],started:false,diagram:null}]
+  return {records,confirmation,proofs,v,line,item,signed,shared,po,user:actor,duplicate:'',failure:''}
 }
 type Source=ReturnType<typeof sample>
 type Row=Record<string,unknown>
 
 // Simulate only the authenticated reads, including the JSON columns requested
 // by the actual query. Other database operations are not available.
-function source(s:Source,change?:(table:string,visit:number)=>void){
+function source(s:Source,change?:(table:string,visit:number)=>void,other?:Source){
   const calls=new Map<string,number>()
   const visit=(table:string)=>{
     const n=(calls.get(table)??0)+1
@@ -54,29 +57,42 @@ function source(s:Source,change?:(table:string,visit:number)=>void){
   }
   const db={
     auth:{getUser:async()=>({error:visit('auth'),data:{user:{id:s.user}}})},
-    rpc:async(name:string,params:Row)=>({error:visit(name)||name!=='phase1_confirmation_state'||params.p_deal_id!==deal_id,
-      data:s.confirmation}),
+    rpc:async(name:string,params:Row)=>{
+      const error=visit(name)||params.p_deal_id!==deal_id
+      if(name==='phase1_proofs'){
+        const result=other && params.p_order_id===other.proofs[0]?.orderId?other:s
+        return {error:error||params.p_order_id!==result.records.factory_purchase_orders.id,data:result.proofs}
+      }
+      return {error:error||name!=='phase1_confirmation_state',data:s.confirmation}
+    },
     from(table:keyof Source['records']){
       const filters:Row={}
-      let columns='',counted=false
+      let columns='',counted=false,limit=Number.MAX_SAFE_INTEGER
       return {
         select(cols:string,options:{count:string}){columns=cols;counted=options.count==='exact';return this},
         eq(column:string,value:unknown){filters[column]=value;return this},
-        limit(){return this},
+        limit(n:number){limit=n;return this},
         then(resolve:(value:unknown)=>void){
-          const error=visit(table),raw:Row=s.records[table]
-          const found=Object.entries(filters).every(([k,v])=>raw[k]===v)
-          const row:Row={}
-          for(const field of columns.replace(/\s/g,'').replace(/\([^()]*\)/g,'').split(',')){
-            const [alias,path=alias]=field.split(':')
-            row[alias]=path.split(/->>?/).reduce((r,key)=>(r as Row)[key],raw as unknown)
-          }
-          resolve({data:found?[row]:[],count:!counted?null:!found?0:s.duplicate===table?2:1,error})
+          const error=visit(table)
+          const rows:Row[]=[s.records[table]]
+          if(other && ['factory_purchase_orders','deal_quotes','deal_products'].includes(table))
+            rows.push(other.records[table])
+          const found=rows.filter(raw=>Object.entries(filters).every(([k,v])=>raw[k]===v))
+          const data=found.slice(0,limit).map(raw=>{
+            const row:Row={}
+            for(const field of columns.replace(/\s/g,'').replace(/\([^()]*\)/g,'').split(',')){
+              const [alias,path=alias]=field.split(':')
+              row[alias]=path.split(/->>?/).reduce((r,key)=>(r as Row)[key],raw as unknown)
+            }
+            return row
+          })
+          resolve({data,count:!counted?null:found.length+(s.duplicate===table?1:0),error})
         }
       }
     }
   } as unknown as Parameters<typeof readPackingCheck>[0]
-  return {calls,read:(pin:PackingKey|ProductionSelection=key)=>readPackingCheck(db,pin)}
+  return {calls,read:(pin:PackingKey|ProductionSelection=key)=>readPackingCheck(db,pin),
+    inspect:(pin:ProductionSelection=page)=>readProductionCheck(db,pin)}
 }
 
 test('the signed one-line cup shows the three counts, never an approval, identity, price or drawing',async()=>{
@@ -248,4 +264,160 @@ test('re-read the originals and viewer, holding duplicates, lost scope and chang
       assert.deepEqual(await source(s).read(pin),held)
     }
   }
+})
+
+const readOnly={manufacture:false,purchase:false,upload:false}
+const blocked=(state='held')=>({packing:held,proof:{state,...readOnly}})
+type FileVersion=Proof['history'][number]
+function file(v=1):FileVersion{
+  return {id:id(30+v),version:'版'+v,digest:String(v).repeat(64),at:'2026-12-30T10:0'+v+':00Z',decisions:[]}
+}
+function reply(party:'client'|'factory',verdict:'approve'|'return',minute=1){
+  return {party,verdict,basis:'非公開の指示と連絡先',at:'2026-12-30T10:0'+minute+':30Z'}
+}
+
+test('staff follow the displayed cup from mismatched packing through return and replacement without copying the reason',async()=>{
+  const s=sample('100個箱入り'),row=s.proofs[0]
+  const packing={...match,state:'mismatch',requested:100}
+  const {read,calls,inspect}=source(s)
+  assert.deepEqual(await read(page),packing)
+  assert.equal(calls.has('phase1_proofs'),false)
+  const expectStage=async(proof:Row)=>assert.deepEqual(await inspect(),{packing,proof:{...proof,...readOnly}})
+  await expectStage({state:'initial'})
+  assert.equal(calls.get('phase1_proofs'),2)
+  const first=file()
+  row.history.push(first)
+  await expectStage({state:'review',waiting:['client','factory']})
+  first.decisions.push(reply('client','return'))
+  await expectStage({state:'returned',returnedBy:'client',reasonAt:'入稿・校正'})
+  const second=file(2)
+  row.history.unshift(second)
+  await expectStage({state:'review',waiting:['client','factory']})
+  second.decisions.push(reply('client','approve',2))
+  await expectStage({state:'review',waiting:['factory']})
+  second.decisions.push(reply('factory','return',2))
+  await expectStage({state:'returned',returnedBy:'factory',reasonAt:'入稿・校正'})
+  const third=file(3)
+  row.history.unshift(third)
+  third.decisions.push(reply('factory','approve',3))
+  await expectStage({state:'review',waiting:['client']})
+  third.decisions.push(reply('client','approve',3))
+  await expectStage({state:'approved'})
+  row.started=true
+  await expectStage({state:'started'})
+})
+
+test('an unauthorized, ambiguous or replaced production selection never requests a proof',async()=>{
+  for(const change of [
+    (s:Source)=>{s.user=id(22)},(s:Source)=>{s.records.profiles.role='admin'},
+    (s:Source)=>{s.records.deals.sales_user_id=id(22)},(s:Source)=>{s.records.factory_purchase_orders.status='cancelled'},
+    (s:Source)=>{s.records.factory_purchase_orders.id=id(22)},(s:Source)=>{s.po.spec_revision=''},
+    (s:Source)=>{s.po.spec_revision=id(22)},(s:Source)=>{s.duplicate='factory_purchase_orders'}
+  ]){
+    const s=sample()
+    change(s)
+    const {inspect,calls}=source(s)
+    const state=s.duplicate?'multipleOrders':s.po.spec_revision===id(22)?'stale':'held'
+    assert.deepEqual(await inspect(),blocked(state))
+    assert.equal(calls.has('phase1_proofs'),false)
+  }
+  for(const selection of [key,{...page,companyId:client_id},{...page,order:'wrong'}]){
+    const {inspect,calls}=source(sample())
+    assert.deepEqual(await inspect(selection as ProductionSelection),blocked())
+    assert.equal(calls.size,0)
+  }
+})
+
+test('production never treats missing proofs as an initial upload or stale and contradictory approvals as current',async()=>{
+  const changes:[string,(s:Source,p:Proof)=>void][]=[
+    ['held',s=>{s.failure='phase1_proofs'}],['missing',s=>{s.proofs.length=0}],
+    ['duplicate',(s,p)=>{s.proofs.push(p)}],['held',(_,p)=>{p.role='client'}],
+    ['held',(_,p)=>{p.orderId=id(22)}],['held',(_,p)=>{p.dealId=id(22)}],['held',(_,p)=>{p.variantId=id(22)}],
+    ['stale',(_,p)=>{p.revision=id(22)}],['missing',(_,p)=>{p.revision=''}],
+    ['missing',(_,p)=>{p.history[0].decisions[0].basis=' '}],
+    ['duplicate',(_,p)=>{p.history[0].decisions.push(reply('client','approve'))}],
+    ['changed',(_,p)=>{p.history.unshift(file(2))}],['changed',(_,p)=>{p.started=true}]
+  ]
+  for(const [state,change] of changes){
+    const s=sample(),p=s.proofs[0],latest=file()
+    latest.decisions.push(reply('client','approve'))
+    p.history.push(latest)
+    change(s,p)
+    assert.deepEqual(await source(s).inspect(),blocked(state))
+  }
+})
+
+test('staff recheck the current return, order and assignment even when the summary would be unchanged',async()=>{
+  for(const table of ['phase1_proofs','factory_purchase_orders','deals']){
+    const s=sample(),latest=file()
+    latest.decisions.push(reply('client','return'))
+    s.proofs[0].history.push(latest)
+    const {inspect,calls}=source(s,(name,n)=>{
+      if(name!==table||n!==2)return
+      if(table==='phase1_proofs')latest.decisions[0].basis='更新した理由'
+      if(table==='factory_purchase_orders')s.po.spec_revision=id(22)
+      if(table==='deals')s.records.deals.sales_user_id=id(22)
+    })
+    assert.deepEqual(await inspect(),blocked(table==='deals'?'held':'changed'))
+    assert.equal(calls.get(table),2)
+  }
+})
+
+function twoCups(){
+  const first=sample(),other=sample('100個箱入り')
+  const product=id(51),variant=id(52),revision=id(53),quote=id(54),order=id(55)
+  const {deal_products:p,deal_quotes:q,factory_purchase_orders:o}=other.records
+  p.id=product
+  Object.assign(other.v,{id:variant,product_id:product,spec_revision:revision})
+  Object.assign(q,{id:quote,variant_id:variant,spec_revision:revision})
+  Object.assign(other.line,{product_id:product,variant_id:variant,spec_revision:revision})
+  Object.assign(o,{id:order,source_quote_id:quote})
+  Object.assign(other.po,{variant_id:variant,spec_revision:revision})
+  Object.assign(other.proofs[0],{orderId:order,variantId:variant,revision})
+  Object.assign(other.item,{variant_id:variant,spec_revision:revision})
+  Object.assign(other.signed,{quote_id:quote})
+  Object.assign(other.shared,{variant_id:variant,quote_id:quote})
+  first.confirmation.items.unshift(other.item)
+  first.records.order_agreements.snapshot.lines.push(other.signed)
+  first.records.client_document_packets.snapshot.lines.unshift(other.shared)
+  return {first,other,second:{id:deal_id,order}}
+}
+
+test('the production page follows the chosen order across two confirmed cup variants regardless of line order',async()=>{
+  const {first,other,second}=twoCups()
+  const {read,inspect}=source(first,undefined,other)
+  assert.deepEqual(await read(second),held)
+  const proof={state:'initial',...readOnly}
+  assert.deepEqual(await inspect(page),{packing:match,proof})
+  assert.deepEqual(await inspect(second),{packing:{...match,state:'mismatch',requested:100},proof})
+  const unknown={...page,order:id(56)}
+  assert.deepEqual(await inspect(unknown),blocked('multipleOrders'))
+})
+
+test('two orders never substitute a neighbouring variant, price, signed line, missing record or updated selection',async()=>{
+  for(const edit of [
+    ({other})=>{other.records.factory_purchase_orders.source_quote_id=quote_id},
+    ({other})=>{other.po.variant_id=variant_id},
+    ({other})=>{other.po.spec_revision=spec_revision},
+    ({first})=>{first.item.spec_revision=id(88)},
+    ({other})=>{other.signed.price_revision=price_revision+'x'},
+    ({other})=>{other.shared.quote_id=quote_id},
+    ({first})=>{first.records.client_document_packets.snapshot.lines.shift()},
+    ({first})=>{first.duplicate='deal_products'},
+    ({first})=>{first.duplicate='factory_purchase_orders'},
+    ({other})=>{other.records.deal_quotes.status='rejected'}
+  ] as Array<(pair:ReturnType<typeof twoCups>)=>void>){
+    const pair=twoCups()
+    edit(pair)
+    const {calls,inspect}=source(pair.first,undefined,pair.other)
+    const result=await inspect(pair.second)
+    assert.deepEqual(result.packing,held)
+    assert.ok(['held','multipleOrders'].includes(result.proof.state))
+    assert.equal(calls.has('phase1_proofs'),false)
+  }
+  const {first,other,second}=twoCups()
+  const moved=source(first,(name,n)=>{
+    if(name==='phase1_proofs'&&n===2)other.po.spec_revision=id(99)
+  },other)
+  assert.deepEqual(await moved.inspect(second),blocked('changed'))
 })

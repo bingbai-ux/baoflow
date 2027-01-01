@@ -1,6 +1,7 @@
 import {isDeepStrictEqual as same} from 'node:util'
 import type {SupabaseClient} from '@supabase/supabase-js'
-import {artworkId} from '../process/artwork'
+import {checkHistory} from './proof-history'
+import {artworkId,proofState,type Proof} from '../process/artwork'
 import {quoteContext,validQuantity} from '../process/offer-format'
 import {specIssues} from '../process/package-spec'
 import {readSupply} from '../process/supply-terms'
@@ -25,10 +26,16 @@ const exact={count:'exact'} as const
 
 // Use the full count before selecting a single line. A second active item,
 // quote or order cannot be hidden by filtering for the caller's expected ID.
-async function one<T>(query:PromiseLike<{data:T[]|null;count:number|null;error:unknown}>){
+type Query<T>=PromiseLike<{data:T[]|null;count:number|null;error:unknown}>
+async function counted<T>(query:Query<T>){
   const {data,count,error}=await query
-  if(error || count!==1 || data?.length!==1)throw Error('Single current record required')
-  return structuredClone(data[0])
+  if(error || !validQuantity(count) || data?.length!==1)throw Error('Current record required')
+  return {row:structuredClone(data[0]),count}
+}
+async function one<T>(query:Query<T>){
+  const {row,count}=await counted(query)
+  if(count!==1)throw Error('Single current record required')
+  return row
 }
 async function viewer(db:SupabaseClient,dealId:string){
   const {data,error}=await db.auth.getUser()
@@ -41,32 +48,91 @@ async function viewer(db:SupabaseClient,dealId:string){
     ? {actor,companyId:deal.client_id} : null
 }
 
-async function read(db:SupabaseClient,dealId:string){
-  const [product,agreement,packet,quote,order,confirmation]=await Promise.all([
-    one(db.from('deal_products').select('id,deal_id,category_l1,variants:deal_product_variants(id,product_id,spec_revision,quantity_unit,requested_quantities,specification)',exact)
-      .eq('deal_id',dealId).limit(1)),
+// A complete set is required for a choice across several orders. A supplied
+// order number cannot make a second quote or a second signed line disappear.
+async function group<T>(query:Query<T> & {limit(count:number):Query<T>},complete:boolean){
+  const {data,count,error}=await (complete?query:query.limit(1))
+  if(error || !validQuantity(count) || !data?.length || data.length>count)throw Error('Missing records')
+  return {rows:structuredClone(data),count}
+}
+async function read(db:SupabaseClient,dealId:string,complete:boolean){
+  const [products,agreement,packet,quotes,orders,confirmation]=await Promise.all([
+    group(db.from('deal_products').select('id,deal_id,category_l1,variants:deal_product_variants(id,product_id,spec_revision,quantity_unit,requested_quantities,specification)',exact)
+      .eq('deal_id',dealId),complete),
     one(db.from('order_agreements').select('id,deal_id,status,seq,revision:snapshot->>revision,lines:snapshot->lines',exact)
       .eq('deal_id',dealId).eq('status','agreed').limit(1)),
     one(db.from('client_document_packets').select('id,deal_id,client_id,document_type,status,agreement_id:snapshot->>agreement_id,revision:snapshot->>revision,lines:snapshot->lines',exact)
       .eq('deal_id',dealId).eq('document_type','quotation').eq('status','active').limit(1)),
-    one(db.from('deal_quotes').select('id,deal_id,status,source_type,variant_id,factory_id,quantity,quantity_unit,spec_revision,price_revision,moq,invitation:factory_response->>invitation_id,line:factory_response->line',exact)
-      .eq('deal_id',dealId).eq('status','approved').limit(1)),
-    one(db.from('factory_purchase_orders').select(`
+    group(db.from('deal_quotes').select('id,deal_id,status,source_type,variant_id,factory_id,quantity,quantity_unit,spec_revision,price_revision,moq,invitation:factory_response->>invitation_id,line:factory_response->line',exact)
+      .eq('deal_id',dealId).eq('status','approved'),complete),
+    group(db.from('factory_purchase_orders').select(`
       id,deal_id,status,source_quote_id,factory_id,quantity,variant_id:snapshot->>variant_id,
       spec_revision:snapshot->>spec_revision,agreement_revision:snapshot->>agreement_revision,
       specification:snapshot->specification,units:snapshot->quantity,quantity_unit:snapshot->>quantity_unit,
       supply_terms:snapshot->supply_terms,pcs_per_carton:snapshot->pcs_per_carton,
       carton_width_cm:snapshot->carton_width_cm,carton_depth_cm:snapshot->carton_depth_cm,
       carton_height_cm:snapshot->carton_height_cm,gross_weight_kg:snapshot->gross_weight_kg`,exact)
-      .eq('deal_id',dealId).eq('status','ordered').limit(1)),
+      .eq('deal_id',dealId).eq('status','ordered'),complete),
     db.rpc('phase1_confirmation_state',{p_deal_id:dealId})
   ])
   if(confirmation.error || !confirmation.data)throw Error('Customer confirmation unavailable')
   const {current,stale,latestId,revision,items}=confirmation.data
-  return {product,agreement,packet,quote,order,confirmed:structuredClone({current,stale,latestId,revision,items})}
+  return {products,agreement,packet,quotes,orders,confirmed:structuredClone({current,stale,latestId,revision,items})}
 }
 
-function compare(key:PackingKey,{product,agreement,packet,quote:q,order,confirmed}:Awaited<ReturnType<typeof read>>){
+type Sources=Awaited<ReturnType<typeof read>>
+type Selection=Pick<Sources,'agreement'|'packet'|'confirmed'> & {
+  product:Sources['products']['rows'][number]
+  quote:Sources['quotes']['rows'][number]
+  order:Sources['orders']['rows'][number]
+}
+function unique(values:unknown[]){
+  return values.every(id) && new Set(values).size===values.length
+}
+
+// Keep the original single-line contract. The production selection can
+// additionally resolve a complete one-to-one set of approved cup lines.
+// No data from another order is used to fill a missing field on this one.
+function selectOrder({products,agreement,packet,quotes,orders,confirmed}:Sources,orderId:string,production:boolean):Selection|null{
+  const n=orders.count
+  if([products,quotes,orders].some(group=>group.count!==group.rows.length))return null
+  if(n===1){
+    if(products.count!==1 || quotes.count!==1 || orders.rows[0].id!==orderId)return null
+    return {product:products.rows[0],agreement,packet,quote:quotes.rows[0],order:orders.rows[0],confirmed}
+  }
+  if(!production || !orders.rows.some(o=>o.id===orderId) || quotes.count!==n || !unique(products.rows.map(p=>p.id)) ||
+     !unique(quotes.rows.map(q=>q.id)) || !unique(orders.rows.map(o=>o.id)) ||
+     !unique(orders.rows.map(o=>o.source_quote_id)) || !unique(orders.rows.map(o=>o.variant_id)))return null
+  const variants=products.rows.flatMap(p=>{
+    if(!Array.isArray(p.variants) || !p.variants.length)throw Error('Missing product variant')
+    return p.variants.map(v=>({product:p,variant:v}))
+  })
+  if(variants.length!==n || !unique(variants.map(({variant:v})=>v?.id)))return null
+  const {lines:signed}=agreement,{lines:shared}=packet,{items}=confirmed
+  function line(rows:Sources['agreement']['lines'],key:string,value:unknown){
+    if(!id(value) || !Array.isArray(rows) || rows.length!==n)throw Error('Incomplete confirmed set')
+    const found=rows.filter(row=>record(row) && row[key]===value)
+    if(found.length!==1)throw Error('Line is missing or ambiguous')
+    return found
+  }
+  const linked=orders.rows.map(order=>{
+    const quote=quotes.rows.find(q=>q.id===order.source_quote_id)
+    const selected=variants.find(({variant:v})=>v.id===order.variant_id)
+    if(!quote || !selected)throw Error('Unmatched order')
+    const {product,variant}=selected
+    const row={order,quote,product:{...product,variants:[variant]},
+      agreement:{...agreement,lines:line(signed,'quote_id',quote.id)},
+      packet:{...packet,lines:line(shared,'quote_id',quote.id)},
+      confirmed:{...confirmed,items:line(items,'variant_id',variant.id)}}
+    const pin={dealId:agreement.deal_id,companyId:packet.client_id,agreementId:agreement.id,
+      orderId:order.id,quoteId:quote.id,specRevision:order.spec_revision}
+    if(!id(order.spec_revision) || compare(pin,row).state==='held')throw Error('Order edition mismatch')
+    return row
+  })
+  return linked.find(row=>row.order.id===orderId)??null
+}
+
+function compare(key:PackingKey,{product,agreement,packet,quote:q,order,confirmed}:Selection){
   if(![product,agreement,packet,q,order].every(row=>row.deal_id===key.dealId && id(row.id)) ||
     agreement.id!==key.agreementId || agreement.status!=='agreed' || !validQuantity(agreement.seq) ||
     !id(agreement.revision) || packet.agreement_id!==agreement.id || packet.revision!==agreement.revision ||
@@ -111,28 +177,79 @@ function compare(key:PackingKey,{product,agreement,packet,quote:q,order,confirme
   return {state,unit:'個' as const,requested,reply,ordered,...noRelease}
 }
 
-/** Server-only comparison for the assigned salesperson. No purchase, drawing or production approval. */
-export async function readPackingCheck(db:SupabaseClient,key:PackingKey|ProductionSelection){
+const readOnly={...noRelease,upload:false} as const
+function block(state:'held'|'multipleOrders'|'stale'|'changed'|'missing'|'duplicate'='held'){
+  return {packing:held,proof:{state,...readOnly}}
+}
+
+async function proofs(db:SupabaseClient,key:PackingKey){
+  const {data,error}=await db.rpc('phase1_proofs',{p_deal_id:key.dealId,p_order_id:key.orderId})
+  if(error || !Array.isArray(data))throw Error('Proof record unavailable')
+  return structuredClone(data) as Proof[]
+}
+
+function withProof(packing:Exclude<ReturnType<typeof compare>,typeof held>,rows:Proof[],key:PackingKey,variantId:string){
+  if(rows.length!==1)return block(rows.length?'duplicate':'missing')
+  const [row]=rows
+  if(!row || row.role!=='staff' || row.orderId!==key.orderId || row.dealId!==key.dealId ||
+    row.variantId!==variantId)return block()
+  if(!id(row.revision) || typeof row.started!=='boolean' || !Array.isArray(row.history) ||
+    typeof row.label!=='string' || !row.label.trim())return block('missing')
+  if(row.revision!==key.specRevision)return block('stale')
+  const issue=checkHistory(row.history)
+  if(issue)return block(issue)
+  const {latest,complete,waiting}=proofState(row)
+  if(row.started && !complete)return block('changed')
+  if(!latest)return {packing,proof:{state:'initial' as const,...readOnly}}
+  const reply=latest.decisions.find(d=>d.verdict==='return')
+  // Only #9's original ProofPanel shows the free-form reason. Never infer a
+  // cause from its wording or copy remarks, filenames or digests to this view.
+  if(reply)return {packing,proof:{state:'returned' as const,returnedBy:reply.party,reasonAt:'入稿・校正' as const,...readOnly}}
+  if(!complete)return {packing,proof:{state:'review' as const,waiting,...readOnly}}
+  return {packing,proof:{state:row.started?'started' as const:'approved' as const,...readOnly}}
+}
+
+async function inspect(db:SupabaseClient,key:PackingKey|ProductionSelection,includeProof:boolean){
   try{
-    if(typeof window!=='undefined')return held
+    if(typeof window!=='undefined')return block()
     const selected={...key}
     const page='id' in selected
-    if(page!==('order' in selected) || (page && Object.keys(selected).length!==2))return held
+    if((includeProof && !page) || page!==('order' in selected) || (page && Object.keys(selected).length!==2))return block()
     const dealId=page?selected.id:selected.dealId
     const orderId=page?selected.order:selected.orderId
     if(!id(dealId) || !id(orderId) || (!page &&
-      ![selected.companyId,selected.agreementId,selected.quoteId,selected.specRevision].every(id)))return held
+      ![selected.companyId,selected.agreementId,selected.quoteId,selected.specRevision].every(id)))return block()
     const owner=await viewer(db,dealId)
-    if(!owner || (!page && owner.companyId!==selected.companyId))return held
-    const first=await read(db,dealId)
-    if(first.order.id!==orderId)return held
+    if(!owner || (!page && owner.companyId!==selected.companyId))return block()
+    const first=await read(db,dealId,includeProof)
+    const selectedLine=selectOrder(first,orderId,includeProof)
+    if(!selectedLine)return block(first.orders.count>1?'multipleOrders':'held')
     // Derive the references from the current customer document and frozen PO.
     // compare() still requires the independent agreement, quote and product.
     const pinned=page?{dealId,orderId,companyId:owner.companyId,agreementId:first.packet.agreement_id,
-      quoteId:first.order.source_quote_id,specRevision:first.order.spec_revision}:selected
-    if(!id(pinned.specRevision))return held
-    const last=await read(db,dealId)
-    if(!same(first,last) || !same(owner,await viewer(db,dealId)) || !same(selected,key))return held
-    return compare(pinned,last)
-  }catch{return held}
+      quoteId:selectedLine.order.source_quote_id,specRevision:selectedLine.order.spec_revision}:selected
+    const packing=id(pinned.specRevision)?compare(pinned,selectedLine):held
+    // Query only a validated, unique selection. Bound the two proof snapshots
+    // by reads of the underlying order and salesperson's assignment.
+    const before=includeProof && packing.state!=='held'?await proofs(db,pinned):null
+    const after=before?await proofs(db,pinned):null
+    const last=await read(db,dealId,includeProof)
+    if(!same(owner,await viewer(db,dealId)) || !same(selected,key))return block()
+    if(!same(first,last) || !same(before,after))return block('changed')
+    if(packing.state==='held'){
+      const current=single(selectedLine.product.variants)?.spec_revision
+      return block(id(current) && id(pinned.specRevision) && current!==pinned.specRevision?'stale':'held')
+    }
+    return after?withProof(packing,after,pinned,selectedLine.order.variant_id):{packing,proof:block().proof}
+  }catch{return block()}
+}
+
+/** Server-only comparison for the assigned salesperson. No purchase, drawing or production approval. */
+export async function readPackingCheck(db:SupabaseClient,key:PackingKey|ProductionSelection){
+  return (await inspect(db,key,false)).packing
+}
+
+/** Same selection as the production page. Review status confers no release rights. */
+export function readProductionCheck(db:SupabaseClient,selection:ProductionSelection){
+  return inspect(db,selection,true)
 }
