@@ -184,7 +184,7 @@ export async function verifyOrderStock({staff,colleague,client,foreign,orderId,c
   held(await selected(staff,uuid()))
   held(await view(opened,foreign))
   held(await view(opened,client))
-  held(await view(opened,staff,{...ref,seq:seq+1}))
+  held(await view(opened,staff,{...ref,seq:ref.seq+1}))
   held(await view({...opened,quantity:41}))
   async function requestUnits(desired_date,...quantities){
     const items=quantities.map(quantity=>({item_id:item,quantity}))
