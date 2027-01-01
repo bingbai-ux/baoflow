@@ -4,7 +4,7 @@ import test from 'node:test'
 import type { StaffScope } from '../src/lib/contracts/work'
 import { bindingRecord,stableRecord,type Binding,type GrowthArchive,type Saved } from '../src/lib/growth/archive'
 import type { CaseCreativeStore } from '../src/lib/growth/case-creative'
-import { comparisonEdition,connectComparisonRecords,type ComparisonRecords } from '../src/lib/growth/comparison-owner'
+import { comparisonEdition,connectComparisonRecords,type ComparisonJournal,type ComparisonRecords } from '../src/lib/growth/comparison-owner'
 import { creativeSelection } from '../src/lib/growth/creative-handoff'
 import { creativeTicket } from '../src/lib/growth/creative-receipt'
 import { renderPlan,type DraftInput } from '../src/lib/growth/editorial'
@@ -192,5 +192,90 @@ test('保存を待つ間の営業の審査割当取消と未使用の予約変�
     })
     assert.equal((await desk().save(comparisonId,page.version,0,accepted)).state,'hold')
     assert.equal(session().decisions.length,0)
+  }
+})
+
+// Stage a private append on one synthetic owner. No persistence, external
+// reviewer, reservation creation or change to an original archive.
+function journal(){
+  const source=rehearsal()
+  let stored=source.session()
+  const permission=new AbortController()
+  const control={reviewer:director as StaffScope,lose:false,at,append:0,commits:0,
+    before:()=>{},stage:(row:Session)=>row,finish:()=>{}}
+  const {writer,permissions,reserved,original,now}=source.records
+  const reads={writer,permissions,reserved,original,now}
+  const records:ComparisonJournal={...reads,async current(){return stored},
+    async transaction(actor,id,run){
+      assert.deepEqual(actor,director)
+      assert.equal(id,comparisonId)
+      const prior=stored
+      let pending=prior
+      control.before()
+      const validate=await run({...reads,invalidated:permission.signal,
+        reviewer:()=>login(control.reviewer)(),async current(){return pending},
+        async append(version,entry){
+          assert.equal(version,prior.version)
+          assert.equal(pending,prior)
+          control.append++
+          pending=control.stage({...prior,version:version+1,decisions:[...prior.decisions,structuredClone(entry)]})
+        },
+      })
+      control.finish()
+      validate(control.at)
+      assert.equal(stored,prior)
+      stored=pending
+      control.commits++
+      if(control.lose)throw Error('合成の保存応答喪失')
+    },
+  }
+  return {...source,permission,control,stored:()=>stored,open:(actor=director)=>connectComparisonRecords(records,login(actor))}
+}
+
+test('比較の保存 | 応答が途切れても本人だけが確定済みの判断と版から続行し、同じ版では再登録しない',async()=>{
+  const {open,stored,control}=journal()
+  const first=await open().open(comparisonId)
+  assert.ok(first.state==='review')
+  control.lose=true
+  assert.deepEqual(await open().save(comparisonId,first.version,0,accepted),
+    {state:'unconfirmed',action:'open',modelApproved:false})
+  assert.equal((await open(reviewer).open(comparisonId)).state,'hold')
+  assert.equal((await open().save(comparisonId,first.version,0,accepted)).state,'hold')
+  const second=await open().open(comparisonId)
+  assert.ok(second.state==='review'&&second.completed===1&&second.version!==first.version)
+  assert.doesNotMatch(JSON.stringify(second),/mockOne|mockTwo|private-|actorId|requestId|edition|note|reviewerId/)
+  const prior=structuredClone(stored().decisions[0])
+  assert.deepEqual(prior.review,accepted)
+  control.lose=false
+  assert.deepEqual(await open().save(comparisonId,second.version,1,accepted),
+    {state:'saved',action:'open',modelApproved:false})
+  assert.deepEqual([control.append,control.commits,stored().version,stored().decisions.length],[2,2,3,2])
+  assert.deepEqual(stored().decisions[0],prior)
+})
+
+test('比較の保存 | 既存の判断、原本、許可、審査担当、未使用予約のどれが変わっても確定しない',async()=>{
+  type Context=ReturnType<typeof journal>
+  const changes:Record<string,(c:Context)=>void>={
+    reviewer:c=>c.control.before=()=>{c.control.reviewer=reviewer},
+    otherRound:c=>c.control.before=()=>{c.reservations[0].comparisonId=id(3250)},
+    archive:c=>c.control.stage=row=>{c.rows[0].replace(null);return row},
+    reason:c=>c.control.stage=row=>({...row,decisions:row.decisions.map(entry=>({...entry,
+      review:{...entry.review,note:'合成・異なる審査理由'}}))}),
+    assignment:c=>c.control.finish=()=>c.permission.abort(),
+    originalReview:c=>c.control.finish=()=>c.rows[0].assignmentPin.abort(),
+    approval:c=>c.control.finish=()=>{c.permissions[1]={...c.permissions[1],approved:false}},
+    reservation:c=>c.control.finish=()=>{c.reservations[0].revision++},
+    expired:c=>c.control.at=Date.parse('2027-01-07T00:00:00Z'),
+  }
+  for(const [label,change] of Object.entries(changes)){
+    const c=journal()
+    const view=await c.open().open(comparisonId)
+    assert.ok(view.state==='review')
+    change(c)
+    const saved=await c.open().save(comparisonId,view.version,0,accepted)
+    const initial=label==='reviewer'||label==='otherRound'
+    assert.equal(saved.state,initial?'hold':'unconfirmed',label)
+    assert.deepEqual([c.control.append,c.control.commits,c.stored().version,c.stored().decisions.length],
+      [initial?0:1,0,1,0],label)
   }
 })

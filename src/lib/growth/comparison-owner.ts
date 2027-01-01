@@ -6,7 +6,7 @@ import { staffForLeads } from '../leads/repository'
 import { companyBrief } from './account'
 import { bindingRecord,stableRecord,type Binding,type Saved } from './archive'
 import type { CaseCreativeStore } from './case-creative'
-import { createComparisonDesk,type ComparisonStore } from './comparison'
+import { bindComparisonCommit,createComparisonDesk,type ComparisonPin,type ComparisonStore } from './comparison'
 import { createCaseCreativeHandoff } from './creative-handoff'
 import { creativeTicket } from './creative-receipt'
 import { draftInput,withinRights } from './editorial'
@@ -37,6 +37,15 @@ export interface ComparisonRecords extends Pick<ComparisonStore,'current'|'now'|
   original(owner:StaffScope,requestId:string):Promise<Sales|Creative|null>
 }
 
+type Inputs=Omit<ComparisonRecords,'commit'>
+type PinnedRecords=Inputs & Omit<ComparisonPin,'originals'>
+// The existing record owner supplies transaction-local readers and stages
+// only the append. Reserve by original, not by a user-supplied sample alias.
+// An exclusive reservation survives re-entry and cannot move to a new round.
+export interface ComparisonJournal extends Inputs {
+  transaction(actor:StaffScope,id:string,run:(records:PinnedRecords)=>Promise<(at:number)=>void>):Promise<void>
+}
+
 function check(value:unknown):asserts value{
   if(!value)throw Error('比較の利用許可・未使用の予約と原稿の審査版を照合してください')
 }
@@ -48,7 +57,7 @@ export function comparisonEdition(binding:Binding,row:Saved,adoption:string|null
     {...row,times:{...row.times,read:undefined}}])).digest('hex')
 }
 
-async function writer(records:ComparisonRecords,id:string){
+async function writer(records:Inputs,id:string){
   const user=await records.writer()
   check(user&&user.actor===id&&canonicalId(id))
   const role=await user.db.from('profiles').select('role').eq('id',id).single()
@@ -83,7 +92,7 @@ async function creative(entry:Creative,grant:Permission,owner:StaffScope,identif
     }}
 }
 
-async function archived(records:ComparisonRecords,grant:Permission,owner:StaffScope){
+async function archived(records:Inputs,grant:Permission,owner:StaffScope){
   const {example,spec,dealId,edition}=grant
   const entry=await records.original(owner,example.original.requestId)
   check(entry&&entry.kind===(example.sample.input.signal?'sales':'marketing'))
@@ -128,13 +137,11 @@ async function archived(records:ComparisonRecords,grant:Permission,owner:StaffSc
   }}}
 }
 
-export function connectComparisonRecords(records:ComparisonRecords|null=null,identify=staffForLeads){
-  if(!records)return createComparisonDesk(null,identify)
-  return createComparisonDesk({
+function readers(records:Inputs){
+  return {
     current:(actor,id)=>records.current(actor,id),now:()=>records.now(),
-    commit:(actor,expected,decide)=>records.commit(actor,expected,decide),
     async originals(actor,plan){
-      check(plan.mode==='independent'&&typeof records.commit==='function')
+      check(plan.mode==='independent')
       const {id,revision,spec,examples}=plan
       const grants=await records.permissions(actor,id,revision)
       check(Array.isArray(grants)&&grants.length===examples.length)
@@ -154,7 +161,7 @@ export function connectComparisonRecords(records:ComparisonRecords|null=null,ide
             reservation.comparisonId===id&&reservation.revision===revision)
           firstUse={comparisonId:reservation.comparisonId,revision:reservation.revision}
           const reserved=stableRecord(reservation)
-          confirmReservation=()=>check(stableRecord(reservation)===reserved)
+          confirmReservation=()=>check(reservation.invalidated===signals[1]&&stableRecord(reservation)===reserved)
           signals.push(reservation.invalidated)
         }
         requireActive(...signals)
@@ -163,12 +170,26 @@ export function connectComparisonRecords(records:ComparisonRecords|null=null,ide
           archive:{edition:archive.edition,current(at){
             requireActive(...signals)
             confirmReservation?.()
-            check(grants[i]===grant&&stableRecord(grant)===stamp)
+            check(grants[i]===grant&&grant.invalidated===signals[0]&&stableRecord(grant)===stamp)
             archive.current(at)
           }}})
       }
       await writer(records,spec.writerId)
       return proofs
     },
-  },identify)
+  } satisfies Omit<ComparisonStore,'commit'>
+}
+
+export function connectComparisonRecords(records:ComparisonRecords|ComparisonJournal|null=null,identify=staffForLeads){
+  if(!records)return createComparisonDesk(null,identify)
+  if('transaction' in records){
+    if(typeof records.transaction!=='function')return createComparisonDesk(null,identify)
+    const commit=bindComparisonCommit((actor,id,run)=>records.transaction(actor,id,pin=>run({
+      ...readers(pin),reviewer:()=>pin.reviewer(),get invalidated(){return pin.invalidated},
+      append:(version,entry)=>pin.append(version,entry),
+    })))
+    return createComparisonDesk({...readers(records),commit},identify)
+  }
+  if(typeof records.commit!=='function')return createComparisonDesk(null,identify)
+  return createComparisonDesk({...readers(records),commit:(...args)=>records.commit(...args)},identify)
 }

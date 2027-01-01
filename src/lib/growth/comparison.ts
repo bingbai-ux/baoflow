@@ -245,7 +245,8 @@ function judgement(raw:Review){
     scores:Object.fromEntries(axes.map(([key])=>[key,raw.scores[key]])) as Review['scores']}
 }
 
-export function createComparisonDesk(store:ComparisonStore|null=null,identify=staffForLeads){
+type RoundReader=Pick<ComparisonStore,'current'|'originals'|'now'>
+function comparisonReader(store:RoundReader|null,identify:typeof staffForLeads){
   async function login(){
     const staff=await identify()
     check(staff&&canonicalId(staff.actor))
@@ -253,7 +254,7 @@ export function createComparisonDesk(store:ComparisonStore|null=null,identify=st
     check(!profile.error&&profile.data?.role==='admin')
     return Object.freeze({actorId:staff.actor,role:'admin'} as const)
   }
-  async function resume(id:string){
+  return async function resume(id:string){
     check(typeof window==='undefined'&&store&&canonicalId(id))
     const actor=await login(),session=await store.current(actor,id)
     check(session&&session.plan.id===id&&session.plan.spec.reviewerId===actor.actorId)
@@ -287,7 +288,7 @@ export function createComparisonDesk(store:ComparisonStore|null=null,identify=st
     const now=await store.now()
     current(now)
     const next=trial.next(actor)
-    return {session,actor,trial,next,version:digest([cursor,version]),decide(index:0|1,result:Review,at:number){
+    return {session,actor,trial,next,current,version:digest([cursor,version]),decide(index:0|1,result:Review,at:number){
       current(at)
       check(next&&at>=now&&(index===0||index===1))
       const review=judgement(result)
@@ -295,6 +296,75 @@ export function createComparisonDesk(store:ComparisonStore|null=null,identify=st
       return {mode:plan.mode,version:cursor,reviewerId:actor.actorId,at,sampleId:next.id,index,review}
     }}
   }
+}
+
+// Local reads on a single exclusive round. The owner pins the two staff
+// identities, source editions, independent permissions and first-use
+// reservations through commit or rollback. No network lookup under the pin.
+export type ComparisonPin=RoundReader & Readonly<{
+  reviewer:typeof staffForLeads
+  invalidated:AbortSignal
+  append:(expectedVersion:number,entry:Judgement)=>Promise<void>
+}>
+// The owner must run the returned guard exactly once with its authoritative
+// clock immediately before COMMIT and roll back on any rejection.
+type WriteRound=(actor:StaffScope,id:string,run:(pin:ComparisonPin)=>Promise<(at:number)=>void>)=>Promise<void>
+
+export function bindComparisonCommit(transaction:WriteRound):ComparisonStore['commit']{
+  return async(actor,expected,decide)=>{
+    const {plan,decisions,version,invalidated}=expected
+    check(typeof window==='undefined'&&actor.role==='admin'&&actor.actorId===plan.spec.reviewerId&&
+      plan.mode==='independent'&&positive(version+1)&&invalidated instanceof AbortSignal&&!invalidated.aborted)
+    const before=stableRecord([plan,version,decisions])
+    let started=false,confirmed=false
+    const result:{entry?:Judgement}={}
+    await transaction(actor,plan.id,async pin=>{
+      check(!started)
+      started=true
+      const signal=pin.invalidated
+      function active(){
+        check(signal instanceof AbortSignal&&!signal.aborted&&pin.invalidated===signal&&
+          !invalidated.aborted&&expected.invalidated===invalidated&&
+          stableRecord([expected.plan,expected.version,expected.decisions])===before)
+      }
+      active()
+      const resume=comparisonReader({
+        current:async(staff,id)=>staff.actorId===actor.actorId&&id===plan.id?pin.current(staff,id):null,
+        originals:(staff,round)=>pin.originals(staff,round),now:()=>pin.now(),
+      },()=>pin.reviewer())
+      // Reuse the same blind order and judgement checks as the staff desk.
+      // The write is limited to the one pending option the reviewer saw.
+      const locked=await resume(plan.id)
+      check(locked.next&&stableRecord([locked.session.plan,locked.session.version,locked.session.decisions])===before)
+      const now=await pin.now()
+      active()
+      locked.current(now)
+      const entry=decide(now)
+      check(stableRecord(locked.decide(entry.index,entry.review,now))===stableRecord(entry))
+      const after=stableRecord([plan,version+1,[...decisions,entry]])
+      await pin.append(version,structuredClone(entry))
+      active()
+      // Reject a changed reason, duplicate, overwritten history or a new
+      // original even if the totals and the decision itself still agree.
+      const saved=await resume(plan.id)
+      const row=saved.session
+      check(stableRecord([row.plan,row.version,row.decisions])===after)
+      result.entry=entry
+      return at=>{
+        check(!confirmed&&at>=now)
+        active()
+        locked.current(at)
+        saved.current(at)
+        confirmed=true
+      }
+    })
+    check(confirmed&&result.entry)
+    return result.entry
+  }
+}
+
+export function createComparisonDesk(store:ComparisonStore|null=null,identify=staffForLeads){
+  const resume=comparisonReader(store,identify)
   return {
     async open(id:string){
       try{
