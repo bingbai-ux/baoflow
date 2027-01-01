@@ -90,16 +90,15 @@ async function workspace(tx,delivery,paired){
   return result
 }
 
-// A second, independently identified order for the same buyer, price and
-// signed artwork. Both deliveries appear in the same workspace transaction.
-function secondOrder(state){
-  const order=structuredClone({...state.order,...peerKeys})
-  const basis=structuredClone({...state.basis,ref:{...state.basis.ref,...peerKeys}})
-  const signed=structuredClone({...state.signed,ref:{...state.signed.ref,...peerKeys}})
+// The same lines and price can belong to another order or a new signed revision.
+function signedVersion(state,keys){
+  const order=structuredClone({...state.order,...keys})
+  const basis=structuredClone({...state.basis,ref:{...state.basis.ref,...keys}})
+  const signed=structuredClone({...state.signed,ref:{...state.signed.ref,...keys}})
   const {clientId,dealId,agreementId,seq}=order
   return {originals:[order,basis,signed],readers:{
     async basis(scope,id){
-      assert.deepEqual([scope,id],[buyer,peerId])
+      assert.deepEqual([scope,id],[buyer,dealId])
       return structuredClone(basis)
     },
     async agreement(scope,ref){
@@ -122,8 +121,10 @@ async function historyCase(t,expired,withPortal,paired=false){
   assert.deepEqual(state.order,order100)
   assert.deepEqual(state.signed.line,line)
   if(expired)sample.setDeadline(state,expiredAt)
-  const peer=paired?secondOrder(state):null
-  const originals=async()=>structuredClone([state.order,state.basis,state.signed,peer?.originals,
+  const peer=paired?signedVersion(state,peerKeys):null
+  const next=signedVersion(state,{agreementId:'10000000-0000-4000-8000-000000000154',seq:order100.seq+1})
+  let published=false
+  const originals=async()=>structuredClone([state.order,state.basis,state.signed,peer?.originals,next.originals,
     (await db.query('select * from deals order by id')).rows,
     (await db.query('select * from exercise_access order by actor_id')).rows])
   const before=await originals()
@@ -154,7 +155,7 @@ async function historyCase(t,expired,withPortal,paired=false){
   // All recipient reads share the same local SQL transaction as the case.
   const transact=run=>db.transaction(tx=>{
     const bound=cases.caseTransaction({transaction:op=>op(tx)},{scope,catalog,factoryNow:()=>state.now})
-    return bound(caseTx=>run({...caseTx,...sources,agreement,async workspace(){
+    return bound(caseTx=>run({...caseTx,...sources,agreement,...(published?next.readers:{}),async workspace(){
       counts.workspace++
       if(withPortal && (scope.actorId!==buyer.actorId || scope.clientId!==buyer.clientId))return null
       return workspace(tx,delivery,paired)
@@ -178,6 +179,7 @@ async function historyCase(t,expired,withPortal,paired=false){
     changeCompany:()=>{scope={...scope,clientId:'10000000-0000-4000-8000-000000000142'}},
     restoreCompany:()=>{scope={...scope,clientId:buyer.clientId}},
     changeAgreement:()=>{newer=true},restoreAgreement:()=>{newer=false},
+    publishAgreement:()=>{published=true},
     withholdReceipt:()=>{incomplete=true},restoreReceipt:()=>{incomplete=false},
     withdrawRights:()=>{withdrawn=true},removeFee:()=>{missingFee=true}}
 }

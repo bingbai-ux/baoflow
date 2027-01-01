@@ -1,0 +1,275 @@
+// #15 opt-in only. The account, agreement, shipment and second login use
+// #9's disposable stack. The permission to reuse a design, delivery address,
+// carton edition, assigned target and private receipt remain test fixtures.
+// No customer can request a staff projection or supply the owner or selection.
+import {PGlite} from '@electric-sql/pglite'
+import {checkedTarget} from '../scripts/local-supabase-target.cjs'
+import {customerWorkspace} from '../src/lib/portal/customer-workspace.ts'
+import {canReorder} from '../src/lib/commerce/reorder-eligibility.ts'
+import {selectLine,stableStamp} from '../src/lib/commerce/checkout.ts'
+import {bindReorder} from '../src/lib/commerce/reorder.ts'
+import {confirmedReorderLine} from '../src/lib/commerce/confirmed-line.ts'
+import {readCustomerReceipts} from '../src/lib/finance/customer-receipts.ts'
+import {readFactoryReceipts} from '../src/lib/finance/factory-receipts.ts'
+import {readCupSubmission} from '../src/lib/product/submission.ts'
+import {proofState} from '../src/lib/process/artwork.ts'
+import {caseTransaction,prepareCase,caseId} from './fixtures/commerce-db.ts'
+import {paperCup,carton,priceBook} from './fixtures/standard-cup.ts'
+import {sampleShop} from './fixtures/commerce.ts'
+import {launchPortal} from './hq-portal-reorder.mjs'
+
+function verify(ok,step){
+  if(!ok)throw Error('HQ authenticated reorder: '+step)
+}
+const same=(a,b)=>stableStamp([a])===stableStamp([b])
+async function load(query,label){
+  const {data,error}=await query
+  verify(!error && data,label)
+  return data
+}
+
+// Read only approved, unarchived facts. Never upgrade the standard #9
+// mismatch. The variant's product specification is 20 per carton at intake.
+async function originals({staff,company,dealId,agreementId,offerId,orderId,quoteId,proofId}){
+  const one=(table,columns,status)=>load(staff.from(table).select(columns).eq('deal_id',dealId)
+    .eq('status',status).single(),table)
+  const [d,a,o,q,f,proofs]=await Promise.all([
+    load(staff.from('deals').select('id,client_id,simple_status,archived_at').eq('id',dealId).single(),'case'),
+    one('order_agreements','id,deal_id,seq,status,expires_at,snapshot','agreed'),
+    one('price_offers','id,deal_id,status,round,snapshot,choices,expires_at','approved'),
+    one('deal_quotes','id,deal_id,status,variant_id,factory_id,spec_revision,price_revision,quantity,quantity_unit,selling_price_jpy,total_billing_jpy,total_billing_tax_jpy,factory_response','approved'),
+    one('factory_purchase_orders','id,deal_id,status,factory_id,quantity,source_quote_id,snapshot','ordered'),
+    load(staff.rpc('phase1_proofs',{p_deal_id:dealId,p_order_id:orderId}),'proofs'),
+  ])
+  verify(d.client_id===company && a.id===agreementId && o.id===offerId && f.id===orderId &&
+    q.id===quoteId,'expected case and approved IDs')
+  const v=await load(staff.from('deal_product_variants').select('id,product_id,spec_revision,quantity_unit,specification')
+    .eq('id',q.variant_id).single(),'confirmed product')
+  const [proof]=proofs
+  verify(proofs.length===1 && proof.role==='staff' && proof.dealId===dealId && proof.orderId===f.id &&
+    proof.variantId===v.id && proof.revision===q.spec_revision && proofState(proof).complete &&
+    proofState(proof).latest.id===proofId,'final approved proof')
+  const reply=q.factory_response.line
+  verify(reply.pcs_per_carton===20 && f.snapshot.pcs_per_carton===20 &&
+    v.specification.fields.packing==='20個箱入り' && v.specification.drawing.version==='D1' &&
+    reply.carton_w_cm===30 && reply.carton_h_cm===30 && reply.carton_d_cm===30 && reply.gross_weight_kg===10,
+    'matching intake and supplier carton')
+  return {d,a,o,q,f,v,proof}
+}
+
+// Keep the accepted line independent of the line reselected by the store.
+// No time, price, artwork approval or scope comes from the browser.
+function projection({d,a,o,q,f,v,proof},buyer){
+  const nowMs=Date.now(),clientId=d.client_id
+  const ref={clientId,dealId:d.id,agreementId:a.id,seq:a.seq,offerId:o.id,round:o.round}
+  const {order,tier,offeredUntil,agreementUntil}=confirmedReorderLine(buyer,ref,'synthetic',
+    {deal:d,agreement:a,offer:o,quote:q,variant:v,purchase:f})
+  const {total_jpy,tax_rate}=order.invoice
+  verify(tier.quantity===100 && total_jpy===2787 && Date.parse(offeredUntil)>nowMs &&
+    Date.parse(agreementUntil)>nowMs,'signed total and dates')
+  const key={sku:'DEMO-CUP-350-20',specRevision:v.spec_revision}
+  const product={...paperCup,...key,catalogId:v.product_id,specification:v.specification,
+    basis:{kind:'synthetic',reference:'HQ / 20 per carton'}}
+  const packing={...carton,...key,packingRevision:f.id,unitsPerCarton:f.snapshot.pcs_per_carton,
+    outerMm:{length:300,width:300,height:300},grossGrams:10000,basis:{kind:'synthetic',reference:'HQ / carton 20'}}
+  const factory={factoryId:f.factory_id,packing}
+  const price={...priceBook,...key,clientId,packingRevision:packing.packingRevision,priceRevision:q.price_revision,
+    tiers:[tier],expiresAt:offeredUntil,basis:{kind:'synthetic',reference:'HQ / approved offer'}}
+  const design={...sampleShop.design,...key,clientId,id:proofState(proof).latest.id,revision:v.specification.drawing.version}
+  const shop={...sampleShop,scope:buyer,offer:{product,packing,price},design,nowMs,financing:null,plans:[],
+    deliveryPriceRevision:q.price_revision,invoiceTaxPercent:tax_rate}
+  const entry=selectLine(shop,100,null)
+  verify(entry.state==='line','select approved quantity')
+  const {rates}=shop
+  const basis={ref,line:entry.selection,factory,currentFactoryId:factory.factoryId,product,rates}
+  const signed={ref,factory,product,rates,price,line:{...key,unit:tier.unit,quantity:tier.quantity,
+    priceRevision:tier.priceRevision,packingRevision:f.id,design,delivery:{kind:'bulk',addressId:sampleShop.addressId}}}
+  verify(same(signed.line,basis.line),'independent signed selection')
+  return {basis,order,signed,shop}
+}
+
+// Read the same signed case as the responsible salesperson. A supplier
+// acknowledgement in USD cannot certify a debit from our JPY account.
+async function checkPayments({staff,foreign,asOf,factoryDate,orderId},ref){
+  const customer=await readCustomerReceipts(staff,ref,asOf)
+  verify(customer.state==='read','customer payment source')
+  const credited=customer.reports.flatMap(r=>r.receipts).map(r=>r.amountJpy).sort((a,b)=>a-b)
+  verify(customer.currency==='JPY' && customer.invoiceJpy===2787 && customer.receivedJpy===2787 &&
+    customer.recordedRefundJpy===0 && customer.netReceivedJpy===2787 && customer.invoiceDifferenceJpy===0 &&
+    customer.reports.length===2 && customer.reports.every(r=>r.status==='confirmed' && r.receipts.length===1 &&
+      r.receipts[0].amountJpy===r.reportedJpy) && same(credited,[1393,1394]),'customer split receipts')
+  const supplier=await readFactoryReceipts(staff,ref,asOf)
+  verify(supplier.state==='read','supplier payment source')
+  const [one]=supplier.orders
+  verify(supplier.orders.length===1 && one.orderId===orderId && one.currency==='USD' &&
+    one.reportedUsd==='10.0000' && one.receivedUsd==='10.0000' &&
+    same(one.reports,[{sentOn:factoryDate,amountUsd:'10.0000',receipts:[{receivedOn:factoryDate,amountUsd:'10.0000'}]}]),
+    'supplier receipt on the assigned order')
+  for(const read of [readCustomerReceipts,readFactoryReceipts]){
+    for(const response of [await read(foreign,ref,asOf),await read(staff,{...ref,seq:ref.seq+1},asOf)]){
+      verify(response.state==='held' && !('orders' in response) && !('reports' in response),'cross-owner or stale balance')
+    }
+  }
+  console.log('PASS HQ receipts / staff matched JPY 1394 + 1393, separate supplier report and acknowledgement USD 10. No inference of bank debit. Other firm and stale signed revision held.')
+}
+
+async function runJourney(ctx,after){
+  const {company,dealId,foreign,loginAgain,showPortal}=ctx
+  let active=await loginAgain()
+  const account=await customerWorkspace(active)
+  const buyer={actorId:account.actorId,clientId:account.companyId,role:'client'}
+  const user=await active.auth.getUser()
+  verify(!user.error && user.data.user.id===buyer.actorId && buyer.clientId===company,'customer login')
+  verify(account.deals.length===1 && account.deals[0].id===dealId && canReorder(account.deals[0],account.dates),
+    'customer-visible completed inspection')
+  verify(account.deals[0].jobs.length===3 && account.dates.rows[dealId].receivedCount===3,'three delivered plans')
+  await showPortal(active)
+  const first=await originals(ctx)
+  const initial=projection(first,buyer)
+  await checkPayments(ctx,initial.signed.ref)
+  const db=new PGlite()
+  after(()=>db.close())
+  await prepareCase(db,buyer)
+  const saved=async()=>(await db.query('select draft from exercise_review')).rows
+  const current=async()=>{
+    const identity=await active.auth.getUser()
+    if(identity.error || identity.data.user?.id!==buyer.actorId)return null
+    const ws=await customerWorkspace(active)
+    return ws.actorId===buyer.actorId && ws.companyId===buyer.clientId ? ws : null
+  }
+  const workspace=async()=>{
+    const ws=await current()
+    verify(ws,'signed-in workspace')
+    const {actorId,companyId,company:clientName,items,requests,inbound,outbound,deals,dates}=ws
+    const asOf=Date.now(),today=new Date(asOf).toLocaleDateString('sv-SE',{timeZone:'Asia/Tokyo'})
+    return {actorId,companyId,clientName,items,requests,inbound,outbound,deals,dates,today,asOf}
+  }
+  // #9 provides the client proof through its own authenticated projection.
+  // The private order/variant join is still the isolated server fixture.
+  // Neither an operator's approval nor this purchase grants new upload rights.
+  const product=await load(ctx.staff.from('deal_products').select('id,deal_id').eq('id',first.v.product_id)
+    .eq('deal_id',dealId).single(),'selected product')
+  const key={dealId,variantId:first.v.id,orderId:first.f.id}
+  let submitted=0,proofReads=0
+  const submission=await readCupSubmission(buyer,key,{
+    async load(ref){
+      const ws=await current()
+      if(!same(ref,key) || !ws?.deals.some(d=>d.id===dealId))return null
+      const {d,v,f,a}=await originals(ctx)
+      submitted++
+      return {viewer:buyer,deal:d,product,variant:v,order:f,agreement:a,master:null,artwork:null,evidence:null}
+    },
+    async readProofs(caseId,orderId){
+      proofReads++
+      const rows=await load(active.rpc('phase1_proofs',{p_deal_id:caseId,p_order_id:orderId}),'client proof')
+      verify(rows.length===1 && rows[0].role==='client' && rows[0].history[0].id===ctx.proofId &&
+        proofState(rows[0]).complete,'approved client proof')
+      return {rows,error:null}
+    },
+  })
+  verify(submitted===2 && proofReads===2 && submission.state==='quote' && submission.reason==='started' &&
+    submission.upload===false && submission.manufacture===false,'closed artwork cannot authorize another upload')
+  const absent=await load(foreign.rpc('phase1_proofs',{p_deal_id:dealId,p_order_id:key.orderId}),'separate company')
+  verify(absent.length===0,'no proof disclosed to another company')
+  console.log('PASS HQ customer proof / latest client proof matched both reads. Prior production started. No upload or manufacture. Other company 0 rows.')
+  const verifyOriginal=async()=>verify(same(first,await originals(ctx)),'prior order changed')
+  // The exercise's private receipt commits in PGlite. Recheck the separate
+  // authenticated projection before the isolated transaction commits. This is not cross-DB atomicity.
+  const transact=async run=>{
+    const ws=await current()
+    if(!ws)return run({current:async()=>null,workspace:async()=>null})
+    const record=await originals(ctx)
+    const {order,signed,shop}=projection(record,buyer)
+    const inCase=caseTransaction(db,{scope:buyer,catalog:()=>[shop],factoryNow:()=>Date.now()})
+    return inCase(async tx=>{
+      const result=await run({...tx,workspace:async()=>ws,
+        basis:async(scope,id)=>same(scope,buyer) && id===dealId?structuredClone(initial.basis):null,
+        agreement:async(scope,ref)=>same(scope,buyer) && Object.keys(ref).every(k=>ref[k]===order[k])?order:null,
+        agreedLine:async(scope,ref)=>same(scope,buyer)&&same(ref,signed.ref)?signed:null,
+        offer:async(scope,key)=>same(scope,buyer)&&key.sku===shop.offer.product.sku &&
+          key.specRevision===shop.offer.product.specRevision?shop.offer:null,
+      })
+      // Still inside the isolated draft transaction. Reject stale reads too.
+      await verifyOriginal()
+      const check=await current()
+      verify(check && same(check.deals,ws.deals) && same(check.dates,ws.dates),'viewer changed before return')
+      return result
+    })
+  }
+  const session={after}
+  const launch=await launchPortal(session,async()=>({transact,workspace,buyer,sourceId:dealId}))
+  const v=await launch(390)
+  const start='もう一度注文する',next='受付記録を確認'
+  const actions=kind=>v.trace.filter(m=>m===kind).length
+  await v.press(start)
+  await v.press('同じ仕様でカートに入れる')
+  await v.see('カート')
+  await v.idle()
+  await v.press('注文内容を確認')
+  await v.see('注文内容の確認')
+  await v.idle()
+  v.modes.accept=result=>{
+    if(result?.state==='review')throw Error('Simulate a lost acknowledgement after commit')
+    return result
+  }
+  await v.press('確認を完了')
+  await v.button(next).waitFor()
+  const before=await saved()
+  verify(before.length===1 && before[0].draft.dealId===caseId && before[0].draft.dealId!==dealId &&
+    before[0].draft.actorId===buyer.actorId && same(before[0].draft.lines,[initial.signed.line]) &&
+    actions('accept')===1 && actions('prepareRecovery')===1,'exactly one saved target')
+  const held=await v.page.evaluate(async()=>{
+    const db=await new Promise((ok,no)=>{
+      const open=indexedDB.open('bao-commerce-exercise-v1',1)
+      open.onsuccess=()=>ok(open.result)
+      open.onerror=()=>no(Error('No cart'))
+    })
+    try{
+      return await new Promise((ok,no)=>{
+        const all=db.transaction('carts').objectStore('carts').getAll()
+        all.onsuccess=()=>ok(all.result.length===1?all.result[0].pending:null)
+        all.onerror=()=>no(Error('No saved review'))
+      })
+    }finally{db.close()}
+  })
+  verify(held && held.requestId===before[0].draft.requestId && held.proof,'held selection')
+  const {requestId,fingerprint,selection,proof}=held
+  const inquiry={requestId,fingerprint,selection,proof}
+  const leave=await active.auth.signOut({scope:'local'})
+  verify(!leave.error && !await current(),'logout')
+  const other=await customerWorkspace(foreign)
+  verify(other.companyId!==buyer.clientId && !other.deals.some(d=>d.id===dealId),'other company scope')
+  active=foreign
+  verify(!await bindReorder(transact,buyer,dealId).recover(inquiry),'foreign read')
+  active=await loginAgain()
+  await showPortal(active)
+  verify(!await bindReorder(transact,buyer,caseId).recover(inquiry),'other case')
+  verify(!await bindReorder(transact,buyer,dealId).status(held.requestId),'number alone')
+  await v.fresh()
+  await v.press(start)
+  await v.press(next)
+  await v.see('受付記録を確認しました')
+  verify(actions('status')===1 && actions('recover')===1 && actions('accept')===1 &&
+    actions('inspect')===1 && same(before,await saved()),'read-only recovery')
+  await v.fits()
+  await verifyOriginal()
+  verify(!((await active.auth.signOut({scope:'local'})).error),'end synthetic session')
+  console.log('PASS HQ reorder / 2 independent customer logins, 3 inspected plans, 1 signed line at 20 units/carton, 1 offline draft, 1 lost reply, 1 lookup, 0 resends. Old order unchanged.')
+}
+
+export async function verifyReorder(ctx){
+  verify(process.env.BAO_TEST_STACK==='isolated' && process.env.BAO_TEST_BUILT==='1' &&
+    process.env.BAO_TEST_REVIEW==='fixture' && /^bao-check-[a-f0-9]{12}$/.test(process.env.BAO_TEST_PROJECT) &&
+    checkedTarget(process.env).url==='http://127.0.0.1:56081' &&
+    process.env.NEXT_PUBLIC_APP_URL==='http://127.0.0.1:3200','dedicated local environment')
+  const cleanup=[]
+  try{
+    await runJourney(ctx,fn=>cleanup.unshift(fn))
+  }catch(error){
+    if(error?.message?.startsWith('HQ authenticated reorder:'))throw error
+    const line=error?.stack?.match(/hq-portal-auth\.mjs:(\d+)/)?.[1]??'adapter'
+    throw Error('HQ authenticated reorder failed at '+line)
+  }finally{
+    for(const close of cleanup)await close()
+  }
+}

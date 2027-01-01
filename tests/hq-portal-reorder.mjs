@@ -44,7 +44,8 @@ const client=String.raw`
     await saveBasket(shop,{...emptyBasket,revision:1,lines:[row]})
   }
   const root=createRoot(document.getElementById('root'))
-  const recipient={sourceId:'',inspect:window.inspectOrder,verify:window.verifyOrder,accept:window.acceptOrder,status:window.orderStatus}
+  const recipient={sourceId:'',inspect:window.inspectOrder,verify:window.verifyOrder,accept:window.acceptOrder,
+    prepareRecovery:window.prepareOrder,recover:window.recoverOrder,status:window.orderStatus}
   const picture=blankShape()
   const shape=product=>stableStamp([product])===stableStamp([cupOffer.product])?picture(cupOffer.product):null
   let sibling
@@ -55,7 +56,8 @@ const client=String.raw`
       return
     }
     if(peerId && !sibling)sibling={sourceId:peerId,inspect:window.inspectPeer,
-      verify:window.verifyPeer,accept:window.acceptPeer,status:window.statusPeer}
+      verify:window.verifyPeer,accept:window.acceptPeer,prepareRecovery:window.prepareRecoveryPeer,
+      recover:window.recoverPeer,status:window.statusPeer}
     if(sibling?.sourceId!==peerId)throw Error('Peer changed')
     if(!recipient.sourceId)recipient.sourceId=sourceId
     if(recipient.sourceId!==sourceId)throw Error('Source changed')
@@ -77,6 +79,7 @@ async function buildPage(){
   assert.equal(process.env.BAO_TEST_STACK,'isolated')
   assert.equal(git('hash-object',file),'0e8d89b4774d8d8a2e3b01987e05e5119709bd78','Use the dedicated --reorder-candidate checkout')
   const result=await build({
+    absWorkingDir:process.cwd(),
     stdin:{resolveDir:process.cwd(),loader:'tsx',contents:client},
     bundle:true,write:false,outdir:'out',target:'es2020',platform:'browser',format:'iife',
     jsx:'automatic',minify:true,metafile:true,define:{'process.env.NODE_ENV':'"production"'},
@@ -150,7 +153,7 @@ export async function checkCancelledReceipt(t){
 }
 
 let contents
-export async function launchPortal(t){
+export async function launchPortal(t,fixture=portalFixture){
   contents??=buildPage()
   const html=await contents
   const browser=await chromium.launch({channel:'chrome',headless:true,args:[
@@ -158,8 +161,8 @@ export async function launchPortal(t){
   ]})
   t.after(()=>browser.close())
   return async(width,expired=false,paired=false)=>{
-    const data=await portalFixture(t,expired,paired)
-    const workspace=await data.workspace()
+    const data=await fixture(t,expired,paired)
+    let workspace=await data.workspace()
     const sourceId=data.sourceId
     const bind=()=>source.bindReorder(data.transact,data.buyer,sourceId)
     let handler=bind()
@@ -182,7 +185,8 @@ export async function launchPortal(t){
       faults.push('unexpected '+req.resourceType())
       return route.abort()
     })
-    for(const [key,method] of Object.entries({inspectOrder:'inspect',verifyOrder:'verify',acceptOrder:'accept',orderStatus:'status'})){
+    for(const [key,method] of Object.entries({inspectOrder:'inspect',verifyOrder:'verify',acceptOrder:'accept',
+        prepareOrder:'prepareRecovery',recoverOrder:'recover',orderStatus:'status'})){
       if(sibling)await context.exposeFunction(method+'Peer',async(...args)=>{
         trace.push('peer.'+method)
         return sibling[method](...args)
@@ -214,8 +218,13 @@ export async function launchPortal(t){
       assert.deepEqual(faults,[])
     }
     t.after(async()=>{await context.close();assert.deepEqual(faults,[])})
-    const fresh=async()=>{handler=bind();sibling=bindPeer();await boot()}
+    const fresh=async()=>{
+      workspace=await data.workspace()
+      handler=bind()
+      sibling=bindPeer()
+      await boot()
+    }
     await boot()
-    return {data,page,workspace,sourceId,modes,trace,render,button,press,see,idle,fits,fresh}
+    return {data,page,get workspace(){return workspace},sourceId,modes,trace,render,button,press,see,idle,fits,fresh}
   }
 }
