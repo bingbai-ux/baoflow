@@ -82,7 +82,7 @@ export async function previewHtml(name: Preview, recipient=false) {
     }
     const screens={Product,Materials:MaterialStudy,Commerce,ReceiptCheck,Finance,Overview,Growth,makeUsage,Sites:()=> <Enterprise prepare={prepareSites}/>}` : 'const screens={}'
   const start = `import {createRoot} from 'react-dom/client'
-    import View from './tests/previews/${name}'
+    import View from './tests/previews/${name==='hq-sales'?'growth-sales':name}'
     ${screens}
     createRoot(document.getElementById('root')).render(<View {...screens}/>)`
   const result = await build({
