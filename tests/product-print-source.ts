@@ -15,7 +15,7 @@ import {checkAdoptedMaster,reviewContent,sampleD1} from '../src/lib/product/cata
 import {bindCupCatalog,type CupCatalogStore,type CupCatalogOriginal} from '../src/lib/product/catalog-adoption'
 import {selectedCupLine} from '../src/lib/product/catalog-selection'
 import {centred} from '../src/lib/product/placement'
-import type {ResolvePrintUpload} from '../src/lib/product/print-upload'
+import {bindCustomerPrintQuote,type PrintQuoteGrant,type ResolvePrintUpload} from '../src/lib/product/print-upload'
 import type {CustomerPrintSource} from '../src/lib/product/submission'
 import {paperCup} from './fixtures/standard-cup'
 
@@ -163,6 +163,17 @@ async function prepare(c:Case){
   const catalog=await syntheticCatalog(facts)
   const V1=designed(facts,catalog,c.sha)
   const designs={V1,V2:designed(facts,catalog,c.revisedSha,V1.source.artwork.draft)}
+  // Independent synthetic preview permission prepared before either upload.
+  // A POST, the catalog display right or a returned V1 cannot create it.
+  const {original,decision,shapeRevision}=catalog
+  const {product,carton,drawing,rights,studio}=original
+  check(drawing&&rights&&studio,'synthetic V2 drawing and artwork scope')
+  const cup={sku:product.sku,specRevision:product.specRevision}
+  const permission=structuredClone({...cup,buyer:facts.viewer,decision,shapeRevision,
+    purpose:'quote-preview' as const,catalogId:product.catalogId,factoryId:carton.factoryId,
+    materialRevision:studio.detail.material.revision,packingRevision:carton.packing.packingRevision,
+    drawing,rightsId:rights.id,use:designs.V2.source.use,current:true,published:true,
+    validFrom:original.validFrom,expiresAt:original.expiresAt})
   const receipts=new Map<Version,{input:Receipt;prior:Proof['history'];observed?:Proof['history'][number]
     lookup:'none'|'opened'|'verified'}>()
   let verified:Proof['history'][number]|undefined
@@ -216,7 +227,34 @@ async function prepare(c:Case){
     check(item?.observed&&id===item.input.fileId&&same(currentProof.history,[item.observed,...item.prior]),
       'route and existing customer proof agree')
     check(item.lookup===(version==='V1'?'none':'verified'),'V2 rechecked through receipt only')
-    if(version==='V1')verified=structuredClone(item.observed)
+    if(version==='V1'){
+      verified=structuredClone(item.observed)
+      return
+    }
+    check(verified&&verified.id===item.prior[0]?.id&&item.observed.digest===c.revisedSha,'registered V2 after V1')
+    const previousProofId=verified.id
+    const grant:PrintQuoteGrant={...permission,receipt:structuredClone(item.input),previousProofId}
+    const {dealId,variantId,orderId,specRevision}=c
+    const selected={dealId,variantId,orderId,specRevision,proofId:id}
+    // Reuse only the submitted lookup. Never reopen an upload or retry a write.
+    const bind=()=>{
+      const resolved=resolveOriginals(read,item.input,{catalog,design:designs.V2,mode:'receipt',previousProofId})
+      check(resolved,'V2 original for quote')
+      return bindCustomerPrintQuote(c.client,selected,{originals:resolved.originals,
+        forProof:async(buyer,key,proof)=>same(buyer,grant.buyer)&&same(key,cup)&&same(proof,selected)?[grant]:null})
+    }
+    const preview=await bind().studio(cup)
+    check(preview.state==='quote'&&preview.props.quoteOnly&&preview.props.offer.price===null&&
+      same(preview.props.scope,facts.viewer)&&!preview.purchase&&!preview.manufacture&&!preview.publish,
+      'V2 customer quote preview only')
+    const ask={...cup,edition:preview.props.quoteEdition,quantity:101}
+    const restricted={purchase:false,manufacture:false,publish:false}
+    check(same(await bindCustomerPrintQuote(c.client,selected).readQuote(ask),{state:'held',...restricted}),
+      'no estimate without independent originals')
+    const draft=await bind().readQuote(ask)
+    check(same(draft,{state:'draft',...ask,unit:'個',cartons:6,partial:true,...restricted}),
+      'unsent V2 estimate keeps 101 units, five full cartons and one partial')
+    check(same(await current(),currentProof)&&item.lookup==='verified','unchanged proof and original order after estimate')
   }
   return {read,verify}
 }
@@ -265,39 +303,43 @@ const request:Read=async(step,input)=>{
   }finally{socket.destroy()}
 }
 
+function resolveOriginals(read:Read,input:Receipt,opening:Opening){
+  const {catalog,design,mode,previousProofId}=opening
+  const {original,decision,link}=catalog
+  const {source,evidence,pin}=design
+  const {viewer,order,master,artwork,product,use}=source
+  const {dealId,variantId,orderId,specRevision,fileId:proofId,digest,version,actorId}=input
+  const {clientId}=viewer
+  if(viewer.actorId!==actorId||artwork.digest!==digest)return null
+  const invalidated=new AbortController().signal
+  const originals:CustomerPrintSource={invalidated,catalog:{
+    read:async id=>id!==original.id?null:{original:{...original,pdf:Uint8Array.from(Buffer.from(original.pdf,'base64'))},decision},
+    forQuote:async key=>same(key,link.key)?[link]:null},
+    async active(key){
+      if(mode!=='submission'||!same(key,{dealId,variantId,orderId}))return null
+      const now=await read('active',input)
+      return 'active' in now&&now.active?[{...source,evidence:{...evidence,previousProofId}}]:null
+    },
+    async submitted(key){
+      const ref={dealId,variantId,orderId,specRevision,clientId,proofId}
+      if(!same(key,{...ref,actorId}))return null
+      const now=await read('submitted',input)
+      if(!('proof' in now))return null
+      const print={...use,artwork,digest,version,key:ref}
+      const submitted={...source,evidence:{...evidence,previousProofId,
+        link:{...pin,dealId,variantId,orderId,proofId,digest,proof:now.proof}}}
+      return {invalidated,adopted:{order,product,master,print},current:{source:submitted,print,sample:null}}
+    }}
+  return {companyId:clientId,mode,previousProofId,originals}
+}
+
 function resolveFrom(read:Read):ResolvePrintUpload{
   return async(db,input)=>{
     const {data,error}=await db.auth.getUser()
     if(error||!data.user||data.user.id!==input.actorId)return null
     const result=await read('open',input)
     if(!('opening' in result))return null
-    const {catalog,design,mode,previousProofId}=result.opening
-    const {original,decision,link}=catalog
-    const {source,evidence,pin}=design
-    const {viewer,order,master,artwork,product,use}=source
-    const {dealId,variantId,orderId,specRevision,fileId:proofId,digest,version,actorId}=input
-    const {clientId}=viewer
-    if(viewer.actorId!==actorId||artwork.digest!==digest)return null
-    const invalidated=new AbortController().signal
-    const originals:CustomerPrintSource={invalidated,catalog:{
-      read:async id=>id!==original.id?null:{original:{...original,pdf:Uint8Array.from(Buffer.from(original.pdf,'base64'))},decision},
-      forQuote:async key=>same(key,link.key)?[link]:null},
-      async active(key){
-        if(mode!=='submission'||!same(key,{dealId,variantId,orderId}))return null
-        const now=await read('active',input)
-        return 'active' in now&&now.active?[{...source,evidence:{...evidence,previousProofId}}]:null
-      },
-      async submitted(key){
-        const ref={dealId,variantId,orderId,specRevision,clientId,proofId}
-        if(!same(key,{...ref,actorId}))return null
-        const now=await read('submitted',input)
-        if(!('proof' in now))return null
-        const print={...use,artwork,digest,version,key:ref}
-        const submitted={...source,evidence:{...evidence,previousProofId,
-          link:{...pin,dealId,variantId,orderId,proofId,digest,proof:now.proof}}}
-        return {invalidated,adopted:{order,product,master,print},current:{source:submitted,print,sample:null}}
-      }}
-    return {companyId:clientId,mode,previousProofId,originals}
+    return resolveOriginals(read,input,result.opening)
   }
 }
 export const resolvePrintUpload=resolveFrom(request)
