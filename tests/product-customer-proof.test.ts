@@ -5,8 +5,10 @@ import { openCustomerProofSelection, openCustomerPrintForm, preflightCustomerFor
 import { quoteArtwork, revise } from '../src/lib/product/artwork'
 import { checkAdoptedMaster, reviewContent } from '../src/lib/product/catalog'
 import { adoptedCup } from './fixtures/product-adoption'
+import { initialCupFixture } from './fixtures/product-initial'
 import { bindCustomerPrintQuote, openPrintUpload, type PrintQuoteGrant, type ResolvePrintUpload } from '../src/lib/product/print-upload'
 import { connectPrintOwner, type PrintOwner, type PrintReview } from '../src/lib/product/print-owner'
+import { readInitialCupProof, type InitialCupSource } from '../src/lib/product/initial-proof'
 import { centred } from '../src/lib/product/placement'
 import { reviewedCup, type RecordOfReview } from '../src/lib/product/revision'
 import type { CustomerPrintSource, ReadActiveCupPrint, ReadPrintOriginals } from '../src/lib/product/submission'
@@ -1004,4 +1006,56 @@ test('合成の採用原本と見積から本人の入稿開始・登録直前�
   assert.equal((await read()).state,'held')
   assert.equal((await submit(receiptOnly)).state,'held')
   assert.deepEqual(await bind().readQuote(ask),unavailable)
+})
+
+test('初回見積の本人照会は発注を仮定せず発行元の校正版と採用・素材を照合し、購入権限は返さない',async()=>{
+  type Issued=NonNullable<Awaited<ReturnType<InitialCupSource['selected']>>>[number]
+  const lastActivityAt='2026-12-31T05:00:00Z',selection={buyer,dealId,lastActivityAt}
+  const {source,design,issuerId,inspectionEdition,decisionId,materialRevision,packingRevision,proofId,proofVersion,
+    validFrom,validUntil,invalidated,withdraw}=await initialCupFixture(selection)
+  const issued=(await source.selected(selection))?.[0]
+  const history=(await source.current(selection,issuerId))?.[0]?.history
+  assert.ok(issued&&history)
+  let actor:string=buyer.actorId,status='quoting'
+  const db={auth:{getUser:async()=>({data:{user:{id:actor}}})},rpc:(name:string)=>{
+    assert.equal(name,'phase1_customer_workspace')
+    const page=[{id:'account',ordinal:0,section:'account',company_id:buyer.clientId,payload:{id:actor,
+      profileId:actor,company:'試験会社',role:'client',orders:[],dateMode:'unavailable',dates:null}},
+      {id:'deal:'+dealId,ordinal:1,section:'deal',company_id:buyer.clientId,
+        payload:{id:dealId,document:null,simple_status:status,last_activity_at:lastActivityAt}}]
+    return {order(){return this},range(){return {count:2,data:page,error:null}}}
+  }} as unknown as Parameters<typeof readInitialCupProof>[0]
+  const read=(changes:Partial<InitialCupSource>={})=>readInitialCupProof(db,dealId,{...source,...changes})
+  assert.equal(await readInitialCupProof(db,dealId),null)
+  const view=await read()
+  assert.ok(view)
+  assert.deepEqual(view,{...selection,design,issuerId,inspectionEdition,decisionId,materialRevision,packingRevision,
+    proofId,proofVersion,validFrom,validUntil,invalidated})
+  actor=id(343)
+  assert.equal(await read(),null)
+  actor=buyer.actorId
+  status='paid'
+  assert.equal(await read(),null)
+  status='quoting'
+  for(const changed of [{issuerId:id(342)},{inspectionEdition:'initial-1'},{proof:{...issued.proof,version:'V1'}}])
+    assert.equal(await read({selected:async()=>[{...issued,...changed}]}),null)
+  for(const changed of [{line:{...issued.line,processing:null}},{line:{...issued.line,print_method:'未定'}},
+    {validUntil:issued.issuedAt},{proof:{...issued.proof,id:history[1].id}}]){
+    const incomplete:Issued={...issued,...changed}
+    assert.equal(await read({selected:async()=>[incomplete],current:async()=>[{issued:incomplete,history,invalidated}]}),null)
+  }
+  const entry=await source.catalog.read(issued.use.adoption.decision.originalId)
+  assert.ok(entry?.original.studio)
+  const {studio}=entry.original
+  const detail={...studio.detail,material:{...studio.detail.material,revision:'差替版'}}
+  const changed={...entry,original:{...entry.original,studio:{...studio,detail}}}
+  assert.equal(await read({catalog:{read:async()=>changed}}),null)
+  assert.deepEqual(await read(),view)
+  let reads=0
+  assert.equal(await read({current:async()=>{
+    if(++reads===2)withdraw()
+    return [{issued,history,invalidated}]
+  }}),null)
+  assert.equal(view.invalidated.aborted,true)
+  assert.equal(await read(),null)
 })

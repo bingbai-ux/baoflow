@@ -31,6 +31,11 @@ function processing(value:unknown){
   const list=value.split('・')
   return list.every(text)&&new Set(list).size===list.length?list.sort():null
 }
+// There is no frozen PO on the first review. Require concrete print and
+// finishing specifications, never a display finish or a studio default.
+export function specifiedCupPrint(line:Pick<DealProductVariant,'processing'|'material'|'print_method'|'print_color_count'>){
+  return text(line.material)&&text(line.print_method)&&line.print_color_count==='1色'&&!!processing(line.processing)
+}
 function numeric(a:PackageSpec,b:PackageSpec,fields:string[]):Match {
   const valid=(v:unknown)=>typeof v==='number'&&Number.isFinite(v)&&v>0&&v<=1e9
   if(!fields.every(f=>valid(a.fields[f])&&valid(b.fields[f])))return 'unknown'

@@ -237,9 +237,27 @@ async function load<T extends CatalogBasis,C>(store:CatalogDecisions<T>, origina
   return {entry,content,checked,reviewKey:fingerprint([content,entry.decision])}
 }
 
+// Common supplier original for an initial proof and an existing order.
+// This checks the administrator's adoption only, never a customer grant.
+export async function readAdoptedCup(store:Pick<PrintCatalog,'read'>,pin:PrintAdoption){
+  if(typeof window!=='undefined'||!pin?.shapeRevision?.trim()||pin.decision?.action!=='adopt'||
+     pin.decision.reason!==null||!id(pin.decision.originalId))return null
+  const originalId=pin.decision.originalId
+  const current=await load(store,originalId,inspect)
+  if(!current||current.checked.state!=='checked'||!same(current.entry.decision,pin.decision)||
+     current.content!==pin.decision.content)return null
+  const o=current.entry.original
+  if(!o.studio||o.studio.shapeRevision!==pin.shapeRevision)return null
+  const {detail}=o.studio
+  const master:CupRevision={product:o.product,detail,diagram:o.drawing,minimumUnits:o.minimumUnits,
+    carton:{...o.carton,materialRevision:detail.material.revision}}
+  return {master,current:()=>currentCatalog(o),validFrom:productTimestamp(o.validFrom),expiresAt:o.expiresAt,async recheck(){
+    return same(current.entry,await store.read(originalId))&&currentCatalog(o)
+  }}
+}
+
 // A customer must not use selectedCupLine's sales credentials. Resolve the
 // same quote key from the already scoped order and its agreed invoice line.
-// The decision retained at review must still be the unique current decision.
 export async function readPrintAdoption(store:PrintCatalog,key:CupLineKey,pin:PrintAdoption){
   if(typeof window!=='undefined'||!pin?.shapeRevision?.trim()||pin.decision?.action!=='adopt'||
      pin.decision.reason!==null||!id(pin.decision.originalId))return null
@@ -247,17 +265,12 @@ export async function readPrintAdoption(store:PrintCatalog,key:CupLineKey,pin:Pr
   const link=links?.[0]
   if(!Array.isArray(links)||links.length!==1||!link||!same(link.key,key)||
      link.originalId!==pin.decision.originalId||link.decisionId!==pin.decision.id)return null
-  const current=await load(store,link.originalId,inspect)
-  if(!current||current.checked.state!=='checked'||!same(current.entry.decision,pin.decision)||
-     current.content!==pin.decision.content)return null
-  const o=current.entry.original
-  if(!o.studio||o.studio.shapeRevision!==pin.shapeRevision||o.row.factoryId!==key.factoryId||
-     o.row.specRevision!==key.specRevision||o.carton.packing.packingRevision!==link.packingRevision)return null
-  const {detail}=o.studio
-  const master:CupRevision={product:o.product,detail,diagram:o.drawing,minimumUnits:o.minimumUnits,
-    carton:{...o.carton,materialRevision:detail.material.revision}}
-  return {master,current:()=>currentCatalog(o),validFrom:productTimestamp(o.validFrom),async recheck(){
-    return same(links,await store.forQuote({...key}))&&same(current.entry,await store.read(link.originalId))&&currentCatalog(o)
+  const adopted=await readAdoptedCup(store,pin)
+  if(!adopted||adopted.master.carton.factoryId!==key.factoryId||
+     adopted.master.product.specRevision!==key.specRevision||
+     adopted.master.carton.packing.packingRevision!==link.packingRevision)return null
+  return {master:adopted.master,current:adopted.current,validFrom:adopted.validFrom,async recheck(){
+    return same(links,await store.forQuote({...key}))&&await adopted.recheck()
   }}
 }
 
