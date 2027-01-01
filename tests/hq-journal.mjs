@@ -72,6 +72,34 @@ async function supplierRecords(staff,ids,order,actorId){
   return {terms,sent,ack}
 }
 
+// Independent synthetic directory, issued before constructing a payment
+// decision. Only the assigned order, term version and calendar date come
+// from the case. No authority is inferred from a signature or a bank entry.
+function syntheticAppointments(scope,purchase){
+  const {ref,actorId,companyId,asOf}=scope
+  const {orderId,supplierId,termsId}=purchase
+  const key={...ref,actorId,companyId,orderId,supplierId,termsId}
+  const fromMs=Date.parse(asOf+'T00:00:00+09:00'),untilMs=fromMs+86400000
+  const appointments=['synthetic-first','synthetic-second'].map(person=>({
+    actor:{role:'admin',actorId:person},kind:'supplier-settlement',direct:true,fromMs,untilMs,withdrawnMs:null,
+    approvalId:'synthetic-'+person+'-'+orderId,appointmentId:'appointment-'+person+'-'+orderId,appointmentRevision:2}))
+  const original={key,asOf,requestId:'synthetic-request-'+orderId,complete:true,appointments,
+    decisionId:'synthetic-decision-'+orderId,decisionRevision:3,operator:{role:'admin',actorId:'synthetic-operator'},
+    accountRevision:1,termsVersion:purchase.schedule.version,policyRevision:1}
+  let stop=new AbortController()
+  return {
+    async read(selected,request,day){
+      if(!same(key,selected)||request!==original.requestId||asOf!==day)return null
+      return {...structuredClone(original),checkedMs:Date.now(),invalidated:stop.signal}
+    },
+    withdraw(){
+      stop.abort()
+      original.appointments[0].withdrawnMs=Date.now()
+      stop=new AbortController()
+    },
+  }
+}
+
 // Synthetic accounting/settlement documents ONLY. A #9 report does not supply
 // a vendor invoice, approval history, exchange rate, bank debit or MF record.
 // Nothing is submitted, accepted, signed, granted or persisted by this fixture.
@@ -80,6 +108,7 @@ function syntheticRecords(scope,offer,purchase,{terms,sent,ack},trial){
   const {actorId,companyId,ref,asOf}=scope
   const {orderId,supplierId,termsId,unit,units}=purchase
   const key={...ref,actorId,companyId,orderId,supplierId,termsId}
+  const directory=trial?null:syntheticAppointments(scope,purchase)
   const order={...ref,source:'record',status:'agreed',currency:'JPY',offerId:offer.offerId,round:offer.round,
     invoice:{subtotal_jpy:scope.subtotalJpy,tax_rate:scope.taxRate,tax_jpy:scope.taxJpy,total_jpy:scope.totalJpy,
       payment_conditions:scope.terms}}
@@ -122,7 +151,10 @@ function syntheticRecords(scope,offer,purchase,{terms,sent,ack},trial){
     reviewKey,approvalId:refId(person),mfa:true}))
   const intent=checkedSettlementIntent(actor,draft,order,policy,approvals,[])
   const record={bill,quote,order,intent,policyRevision:policy.revision,approvals,operatorId:'synthetic-operator'}
+  const edition={decisionId:refId('decision'),decisionRevision:3,appointments:approvals.map(a=>({
+    approvalId:a.approvalId,appointmentId:'appointment-'+a.actor.actorId+'-'+orderId,appointmentRevision:2}))}
   const decision=structuredClone({requestId,asOf,status:'approved',policy,approvals,operatorId:record.operatorId,
+    ...(directory?{edition}:{}),
     termsVersion:terms.version,accountRevision:1,factoryUpdatedAt:terms.stamp})
   const fact={requestId,companyId,accountId,routeId:quote.routeId,amount:total,revision:1,verified:true,
     returnedMinor:0,state:'settled',reference:refId('provider')}
@@ -156,6 +188,7 @@ function syntheticRecords(scope,offer,purchase,{terms,sent,ack},trial){
     file:async()=>({...claim,requests:[requestId],record,policy,payables,prior:[],invoiceDigest:digest,
       accountRevision:1,reportId:sent.id}),
     decision:async()=>({...claim,...decision}),
+    ...(directory?{authority:directory.read}:{}),
     destination:async()=>({...claim,accountId,revision:1,factoryUpdatedAt:terms.stamp,independentlyVerified:true}),
     lookup:async()=>({...claim,current:fact,notices:[fact],previous:null,receipt}),
     bank:async()=>({...claim,officeId,debit}),
@@ -169,7 +202,7 @@ function syntheticRecords(scope,offer,purchase,{terms,sent,ack},trial){
   }
   // Preserve references from the fixture inputs before #19 reads anything.
   const link={orderId,invoiceId,invoiceVersion:1,invoiceDigest:digest,settlementId:refId('entry2')}
-  return {settlement,closing,correction,receivedOn,sentOn,link}
+  return {settlement,closing,correction,receivedOn,sentOn,link,directory}
 }
 
 // Do this before constructing any synthetic bank or accounting documents.
@@ -390,6 +423,7 @@ async function exercise({staff,client,supplier,company,dealId,agreementId,journa
   const pair=await paired(staff,owner)
   check(pair.state==='read'&&pair.activeCount===2&&pair.orders?.length===2&&
     !pair.canPay&&!pair.canPost&&!pair.canIssue&&!pair.canRetry,'assigned case and both supplier histories')
+  const verified={atDecision:'matched',asOf:'matched'}
   const journals=new Set()
   for(const [orderId,{settlement,closing,correction,receivedOn,sentOn}] of owners){
     const selected={id:dealId,order:orderId}
@@ -398,15 +432,19 @@ async function exercise({staff,client,supplier,company,dealId,agreementId,journa
     const empty=await readFor(staff,null)
     check(empty.state==='held'&&empty.settlement===null&&empty.journals===null,'no simulated evidence by default')
     let consulted=false
-    const denied=await readFor(client,{settlement:{...settlement,file:async()=>{consulted=true;return null}},
+    const denyRead=async()=>{consulted=true;return null}
+    const denied=await readFor(client,{settlement:{...settlement,file:denyRead,authority:denyRead},
       approvals:createJournalApprovals(closing)})
-    check(!consulted&&denied.state==='held'&&denied.journals===null&&denied.settlement===null,'customer held')
+    check(!consulted&&denied.state==='held'&&denied.journals===null&&denied.settlement===null&&
+      (!('authority' in denied)||same(denied.authority,{atDecision:'held',asOf:'held'})),
+      'customer excluded before reading mandates or payments')
     const result=await open()
     const row=pair.orders.find(row=>row.orderId===selected.order)
     check(row?.state==='read'&&row.invoice?.version===1&&row.invoice.amount.currency==='USD'&&
       row.invoice.amount.minor===1000&&row.purchase.agreedUsd==='10.0000'&&
       row.purchase.reportedUsd==='10.0000'&&row.purchase.receivedUsd==='10.0000'&&
-      row.activeCount===1&&same(row.journals,result.journals)&&same(row.settlement,result.settlement),
+      row.activeCount===1&&same(row.journals,result.journals)&&same(row.settlement,result.settlement)&&
+      same(row.authority,verified)&&same(result.authority,verified),
       'case row matches only its selected purchase and correction')
     const trace=result.journals?.[0],review=result.settlement
     check(result.state==='read'&&result.activeCount===1&&result.journals.length===1&&
@@ -440,6 +478,21 @@ async function exercise({staff,client,supplier,company,dealId,agreementId,journa
     crossed.orders.every(r=>r.invoice===null&&r.settlement===null&&r.journals===null),
     'same supplier and amount cannot swap purchase files')
   check(same(await paired(staff,owner),pair),'fresh case read retains exactly two current postings')
+  // Changing only appointment evidence cannot change either signed receipt,
+  // bank debit, journal correction or a person's ability to execute a payment.
+  const authorityOnly=(view,expected)=>{
+    check(same(view,{...pair,orders:pair.orders.map(row=>row.orderId===first?{...row,authority:expected}:row)}),
+      'only the selected purchase authority can change')
+  }
+  const original=owner(first)
+  const mixed=await paired(staff,id=>id!==first?owner(id):{...original,settlement:{...original.settlement,
+    authority:owner(second).settlement.authority}})
+  authorityOnly(mixed,{atDecision:'held',asOf:'held'})
+  original.directory.withdraw()
+  const withdrawn=await paired(staff,owner)
+  authorityOnly(withdrawn,{atDecision:'matched',asOf:'withdrawn'})
+  check(!/appointment-|synthetic-decision-|synthetic-first|synthetic-second/.test(JSON.stringify(withdrawn)),
+    'no signer or appointment identifiers in the returned accounting view')
   await verifyAssignedCosts(staff,client,scope,owners,owner)
 
   // These are the same signed order lines before shipment. A supplier

@@ -8,7 +8,7 @@ import {todayInJapan} from '../src/lib/process/stages.ts'
 
 const path=()=>issuerPath()+'-supplier'
 const same=(a,b)=>stableSnapshot(a)===stableSnapshot(b)
-const settlementParts=['file','destination','decision','lookup','bank']
+const settlementParts=['file','destination','decision','authority','lookup','bank']
 const closingParts=['approvals','periods','corrections']
 function check(ok){
   if(!ok)throw Error('Expected a private, current two-order supplier exercise')
@@ -28,12 +28,18 @@ function content(file,expected){
 
 // Snapshot the already checked, synthetic documents. Never infer the second
 // approval from the posted entries. Signals belong to the original process.
-async function capture(owner,names){
-  return Object.fromEntries(await Promise.all(names.map(async name=>{
-    const {invalidated,...value}=await owner[name]()
+async function capture(owner,names,asOf){
+  const parts=new Map()
+  for(const name of names){
+    // Only the original request key selects the independent source.
+    const file=parts.get('file')
+    const entry=name==='authority'?await owner.authority(file.key,file.requests[0],asOf):await owner[name]()
+    check(entry)
+    const {invalidated,...value}=entry
     check(invalidated instanceof AbortSignal&&!invalidated.aborted)
-    return [name,value]
-  })))
+    parts.set(name,value)
+  }
+  return Object.fromEntries(parts)
 }
 function validate({version,asOf,ref,rows,complete}){
   check(version===1&&asOf===todayInJapan()&&typeof complete==='boolean'&&rows.length===2&&
@@ -48,6 +54,7 @@ function validate({version,asOf,ref,rows,complete}){
       record.bill.invoiceId==='synthetic-invoice-'+orderId&&record.bill.version===1&&
       record.bill.digest===invoiceDigest&&decision.asOf===asOf&&decision.requestId===requestId&&
       decision.accountRevision===file.accountRevision&&decision.termsVersion>0&&
+      settlement.authority.asOf===asOf&&settlement.authority.requestId===requestId&&
       settlement.lookup.current.revision===bank.debit.version&&
       bank.officeId==='synthetic-books'&&bank.debit.requestId===requestId)
     if(!complete&&i===1){check(closing===null);continue}
@@ -64,7 +71,7 @@ function validate({version,asOf,ref,rows,complete}){
 export async function withSupplierScreen({ref,asOf,owners},inspect){
   const file=path()
   const rows=await Promise.all(owners.map(async owner=>({
-    settlement:await capture(owner.settlement,settlementParts),closing:await capture(owner.closing,closingParts),
+    settlement:await capture(owner.settlement,settlementParts,asOf),closing:await capture(owner.closing,closingParts,asOf),
   })))
   for(const complete of [false,true]){
     const sample={version:1,ref,asOf,complete,
@@ -114,6 +121,7 @@ export async function SettlementCheck({db,dealId}){
         file:async key=>take(s.file,key),
         destination:async key=>take(s.destination,key),
         decision:async(key,id,day)=>take(s.decision,key,id===request&&day===sample.asOf),
+        authority:async(key,id,day)=>take(s.authority,key,id===request&&day===sample.asOf),
         lookup:async(key,id)=>take(s.lookup,key,id===request),
         bank:async(key,id)=>take(s.bank,key,id===request),
       },
