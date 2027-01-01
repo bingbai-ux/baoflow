@@ -26,7 +26,7 @@ async function afterRecord(timestamp){
   check(Date.now()>recorded,'recorded instant reached')
 }
 
-export async function verifyOrderStock({staff,colleague,client,foreign,orderId,company,dealId,agreementId,today,uuid}){
+export async function verifyOrderStock({staff,colleague,client,foreign,orderId,company,dealId,agreementId,today,uuid,inspect}){
   const {url:local}=checkedTarget(process.env)
   check(local==='http://127.0.0.1:56081' && process.env.BAO_TEST_BUILT==='1' &&
     process.env.BAO_TEST_REVIEW==='fixture' && process.env.BAO_TEST_STACK==='isolated' && /^bao-check-[a-f0-9]{12}$/.test(process.env.BAO_TEST_PROJECT||'') &&
@@ -104,6 +104,7 @@ export async function verifyOrderStock({staff,colleague,client,foreign,orderId,c
         .eq('status','in_transit').is('eta_date',null).select('eta_date,shipped_on,received_at').single(),'confirm plan date')
       check(updated.eta_date===cutoff && updated.shipped_on===today && updated.received_at===null,'plan date without a receipt')
       await consignment([{quantity:20,eta:cutoff}])
+      if(inspect)await inspect('inbound',20,'125円',cutoff)
       await consignment([{quantity:20,eta:cutoff}],plus(cutoff,1))
       held(await selected(staff,orderId,cutoff,today))
     }
@@ -134,6 +135,7 @@ export async function verifyOrderStock({staff,colleague,client,foreign,orderId,c
   check(await receive(item)===item,'both receipts use the dedicated item')
   await consignment([])
   await reference(2)
+  if(inspect)await inspect('received',40,'250円')
   held(await estimate(colleague))
   held(await estimate(client))
   held(await estimate(foreign))
@@ -205,6 +207,7 @@ export async function verifyOrderStock({staff,colleague,client,foreign,orderId,c
     'shipment left an unverified former carton count')
   await afterRecord(afterShipment.updated_at)
   held(await estimate())
+  if(inspect)await inspect('outbound',30,'未確認')
   const demand=async(reserved,requestCount,requested,bookShortfall)=>{
     const {stock}=await paired(posted,cutoff,today)
     const {dispatchReview:review,...balance}=stock

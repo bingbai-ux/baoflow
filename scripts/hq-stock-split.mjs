@@ -10,17 +10,25 @@ const root=realpathSync(process.cwd())
 const base='tests/local/phase1-paper-cup.spec.ts',flow='tests/local/phase1-fulfillment-flow.ts'
 const file='tests/local/hq-stock-split.spec.ts',delivery='tests/local/hq-stock-delivery.ts'
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim()
-if(process.argv.length!==2 || process.env.BAO_TEST_STACK!=='isolated' ||
+const business=process.argv.length===3 && process.argv[2]==='--business'
+const screens=[
+  ['src/components/portal/client-portal.tsx','32b0be1ab26a49c6c8f6e8fc23dc894484afe1f8'],
+  ['src/app/(main)/deals/[id]/page.tsx','239211d86c88036ef43351a4efc5034706a2d895'],
+  ['src/app/(main)/deals/[id]/production/page.tsx','38672732de30e48d1db9ebdbed85a3189eb60a93'],
+  ['src/app/(main)/deals/[id]/settlement/page.tsx','057c5bef236fa6dd9b0dcc9ecc0e3a108e274988'],
+]
+if((process.argv.length!==2 && !business) || process.env.BAO_TEST_STACK!=='isolated' ||
   dirname(root)!==realpathSync(tmpdir()) || !basename(root).startsWith('bao-hq-review-') ||
   realpathSync('tests/local')!==join(root,'tests/local') || git('rev-parse','--show-toplevel')!==root ||
   git('log','-1','--format=%s')!=='Ephemeral offline BAO review only' || git('diff','--name-only','HEAD') ||
   git('diff','--name-only','HEAD^','HEAD','--','tests/local','tests/e2e','scripts/measure-phase1-browser.mjs',
-    'src/components/portal/client-portal.tsx','src/components/process/invoice-panel.tsx') ||
+    'src/components/process/invoice-panel.tsx',...(business?[]:['src/components/portal/client-portal.tsx'])) ||
   git('hash-object',base)!=='ddffc34debbd5aac314987a2c67bbdb4d92dfd2b' ||
   git('hash-object',flow)!=='5268fb4d5a8a478cba828f70a8860e075037c0b4' ||
-  git('hash-object','src/components/portal/client-portal.tsx')!=='a59593781ace199103e81bb82f8c62c70d2517be' ||
-  [file,delivery,'.next','.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
-  throw Error('Expected an isolated, unpatched review workspace')
+  (business?screens.some(([path,hash])=>git('hash-object',path)!==hash):
+    git('hash-object','src/components/portal/client-portal.tsx')!=='a59593781ace199103e81bb82f8c62c70d2517be') ||
+  [file,delivery,'.next',...(business?['stock-inbound.png','stock-received.png','stock-outbound.png']:[]),'.env','.env.local','.env.production','.env.production.local','.env.test','.env.test.local'].some(f=>existsSync(f)))
+  throw Error('Expected the pinned isolated review workspace')
 for(const path of ['src/lib/finance/delivery-balance.ts','src/lib/finance/stock-source.ts','src/lib/finance/storage-bill.ts','tests/hq-order-stock.mjs']){
   if(!existsSync(path)||realpathSync(path)!==join(root,path)||!git('ls-files','--',path))
     throw Error('Assemble the assigned finance readers first')
@@ -55,7 +63,21 @@ example=change(example,'合成紙カップをリードから版の固定、半�
 example+=`  await runFulfillmentFlow({orderId,admin,staff,client,factory,page})
   const colleague=await actor('colleague','sales')
   const {verifyOrderStock}=await import('../hq-order-stock.mjs')
-  await verifyOrderStock({staff,colleague,client,foreign,orderId,company,dealId,agreementId:contract.id,today:date(),uuid})
+  const inspect=${business}?async(stage:string,units:number,fee:string,eta?:string)=>{
+    await role('staff')
+    await view(detail+'/production?order='+orderId)
+    await page.getByRole('link',{name:'在庫・保管料を確認'}).click()
+    const panel=page.getByRole('region',{name:'在庫・保管料'})
+    await expect(panel).toContainText('帳簿 '+units+'個')
+    await expect(panel).toContainText('実棚と消費は未確認')
+    await expect(panel).toContainText('法人の保管料目安　'+fee)
+    if(eta)await expect(panel).toContainText('未入庫 20個　到着予定 '+eta)
+    else await expect(panel).not.toContainText('未入庫')
+    await expect(panel.getByRole('button')).toHaveCount(0)
+    await panel.screenshot({path:${JSON.stringify(root)}+'/stock-'+stage+'.png'})
+    console.log('PASS HQ sales stock',stage,units,fee)
+  }:undefined
+  await verifyOrderStock({staff,colleague,client,foreign,orderId,company,dealId,agreementId:contract.id,today:date(),uuid,inspect})
   verifyRender()
 })
 `
