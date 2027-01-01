@@ -1,7 +1,8 @@
 import { sameProduct, type DesignRef, type ProductKey } from '../contracts/catalog'
-import { stableStamp, type Shop } from './checkout'
-import { bindCustomerCheckout, type CheckoutCase, type CheckoutSession } from './customer-checkout'
-import { assigned } from './draft'
+import { sameBuyer, stableStamp, type Shop } from './checkout'
+import { initialConfirmation, matchInspection, type InitialCustody, type InitialInspection } from './checkout-custody'
+import { bindCustomerCheckout, checkoutBuyer, type CheckoutCase, type CheckoutIssuer, type CheckoutSession } from './customer-checkout'
+import { assigned, requestNumber, reviewFingerprint } from './draft'
 import { amount } from './forecast'
 import { validDeadline } from './period'
 import { portalReader, type PortalPurchaseRecord } from './portal-checkout'
@@ -18,7 +19,7 @@ type Offer=Shop['offer']
 // It cannot be reconstructed from the latest price or the uploaded artwork.
 export type CheckoutRecords={
   purchase:PortalPurchaseRecord & Readonly<{dealUpdatedAt:string;review:null|(
-    Review & {offers:readonly Offer[]}
+    Review & {offers:readonly Offer[];inspection?:InitialInspection}
   )}>
   catalog:Pick<Offer,'product'|'packing'>
   pricing:NonNullable<Offer['price']>
@@ -35,6 +36,7 @@ export type CheckoutPage<T>=Readonly<{
   validFrom:string;validUntil:string;invalidated:AbortSignal;rows:readonly T[]
 }>
 export interface CheckoutPublications extends Pick<PortalPublications,'ownerDb'|'now'>{
+  custody?(sql:Sql,owner:CheckoutCase['scope'],dealId:string):Promise<InitialCustody|null>
   current<K extends keyof CheckoutRecords>(sql:Sql,kind:K,dealId:string):Promise<CheckoutPage<CheckoutRecords[K]>|null>
 }
 
@@ -53,7 +55,11 @@ function one<T>(rows:readonly T[],matches:(v:T)=>boolean){
   return selected[0]
 }
 
-/** One server session per displayed checkout. No request creation or payment. */
+type Custody=Awaited<ReturnType<typeof initialConfirmation>>
+const held={state:'held'} as const
+const lookup={state:'lookup'} as const
+
+/** Without an authenticated proof and a transactional issuer, preview only. */
 export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:CheckoutPublications|null){
   const quote={state:'quote',reason:'購入審査と利用権・見積条件を再確認してください'} as const
   let clock=-Infinity,live:(()=>void)|undefined,inspected=false
@@ -62,13 +68,21 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
     check(n!==undefined&&Number.isSafeInteger(n)&&n>=clock)
     return clock=n
   }
-  const checkout=bindCustomerCheckout(()=>db,dealId,host?{
-    now,
-    async current(owner,id,deal){
-      check(deal&&id===dealId)
+  const custody=host?.custody
+  let bound:CheckoutCase['scope']|undefined,approval:string|undefined
+  let displayed:{version:string;fingerprint:string}|undefined
+  async function within<T>(owner:CheckoutCase['scope'],id:string,deal:CheckoutCase['deal']|undefined,
+    run:(ctx:CheckoutCase|null,slot?:Custody)=>Promise<T>,previous?:()=>void){
+      check(host&&deal&&id===dealId&&host.custody===custody&&(!bound||sameBuyer(bound,owner)))
+      bound=owner
+      let verifyProof:(()=>void)|undefined
       const signals:AbortSignal[]=[],editions:unknown[]=[]
       let until=Infinity,done=false,validated=false
-      const active=()=>check(now()<until&&signals.every(s=>!s.aborted))
+      const active=()=>{
+        previous?.()
+        verifyProof?.()
+        check(host.custody===custody&&now()<until&&signals.every(s=>!s.aborted))
+      }
       const result=await host.ownerDb(owner,async sql=>{
         check(!done)
         const buyer=async()=>{
@@ -131,19 +145,98 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
           // Also bind the private editions stripped by the buyer projection.
           return {...ctx,review:{...ctx.review,revision:stableStamp([updated,editions,review.revision])}}
         }
-        const ctx=await resolve()
+        let ctx=await resolve()
+        let slot:Custody|undefined
+        if(custody&&ctx?.review){
+          const locked=await custody.call(host,sql,owner,id)
+          check(locked&&review?.inspection&&typeof locked.save==='function'&&typeof locked.cancel==='function')
+          const proof=locked.inspection
+          const observed=ctx
+          const {validFrom,validUntil,invalidated}=proof
+          verifyProof=()=>{
+            check(locked.issuerId===proof.issuerId&&locked.inspectionEdition===proof.inspectionEdition&&
+              proof===locked.inspection&&proof.invalidated===invalidated&&
+              proof.validFrom===validFrom&&proof.validUntil===validUntil)
+            matchInspection(proof,review.inspection,observed,now())
+          }
+          verifyProof()
+          signals.push(proof.invalidated)
+          until=Math.min(until,Date.parse(proof.validUntil))
+          const revision=stableStamp([ctx.review.revision,review.inspection,proof.validFrom,proof.validUntil])
+          ctx={...ctx,review:{...ctx.review,revision}}
+          slot=await initialConfirmation(locked,ctx,now,active)
+        }
+        active()
+        const value=await run(ctx,slot)
         check(await buyer()===updated)
         active()
         done=true
-        return ctx
+        return value
       },()=>{check(done&&!validated);active();validated=true})
       check(validated)
+      return {result,active}
+  }
+  const issuer:CheckoutIssuer|null=custody?{
+    source:'record',issueWithDraft:true,
+    async transact(owner,id,run,deal){
+      check(live)
+      return (await within(owner,id,deal,async(_,slot)=>{
+        check(slot&&!slot.existing)
+        return run(slot.tx)
+      },live)).result
+    },
+  }:null
+  const checkout=bindCustomerCheckout(()=>db,dealId,host?{
+    now,
+    async current(owner,id,deal){
+      const {result,active}=await within(owner,id,deal,async(ctx,slot)=>{
+        check(!slot?.existing)
+        approval=slot?.approval
+        return ctx
+      })
       live=active
       return result
     },
-  }:null)
+  }:null,issuer)
+  // Locate only the authenticated case's current issuance. A request ID
+  // can constrain cancellation but cannot select a different proof or case.
+  async function receipt(cancelId?:string){
+    try{
+      const {owner,deal}=await checkoutBuyer(db,dealId)
+      const {result,active}=await within(owner,dealId,deal,async(_,slot)=>{
+        check(slot?.existing&&sameBuyer((await checkoutBuyer(db,dealId)).owner,owner))
+        const {requestId,status}=slot.existing
+        if(cancelId!==undefined)await slot.cancel(cancelId)
+        return cancelId!==undefined||status==='cancelled'?{state:'cancelled',requestId} as const:
+          {state:'review',requestId} as const
+      })
+      active()
+      return result
+    }catch{return lookup}
+  }
+  let pending=false
   return {
+    ...(issuer?{
+      async accept(version:string){
+        if(pending)return lookup
+        if(!inspected||!live||!displayed||displayed.version!==version)return held
+        const {fingerprint}=displayed
+        pending=true
+        try{
+          live()
+          const result=await checkout.accept(crypto.randomUUID(),fingerprint)
+          return result.state==='review'?{state:'review',requestId:result.requestId} as const:result
+        }catch{return lookup}
+      },
+      receipt:()=>receipt(),
+      async cancel(requestId:string){
+        if(!requestNumber(requestId))return held
+        pending=true
+        return receipt(requestId)
+      },
+    }:{}),
     async inspect(){
+      displayed=undefined
       inspected=false
       const result=await checkout.inspect()
       if(result.state!=='approved')return result
@@ -153,14 +246,20 @@ export function bindOwnerCheckout(db:CheckoutSession,dealId:string,host?:Checkou
       if(!inspected||!live)return quote
       const inspectedVersion=live
       inspected=false
+      displayed=undefined
       try{
         inspectedVersion()
         const result=await checkout.prepare(...args)
         if(result.state!=='prepared')return result
+        if(issuer){
+          check(approval)
+          const version=await reviewFingerprint({stamp:stableStamp([approval,result.fingerprint])})
+          displayed={version,fingerprint:result.fingerprint}
+        }
         inspectedVersion()
         live()
         inspected=true
-        return result
+        return displayed?{...result,fingerprint:displayed.version}:result
       }catch{return quote}
     },
   }

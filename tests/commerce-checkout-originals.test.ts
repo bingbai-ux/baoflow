@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { PGlite } from '@electric-sql/pglite'
 import { bindOwnerCheckout, checkoutBuyerSql, type CheckoutPublications, type CheckoutRecords } from '../src/lib/commerce/checkout-originals'
 import { createCheckoutPublications, type InitialCheckoutSources, type InitialDecision } from '../src/lib/commerce/checkout-publications'
+import { createCheckoutCustody, type InitialConfirmation, type InitialIssuer, type InitialIssuerRecord } from '../src/lib/commerce/checkout-custody'
 import type { CheckoutSession } from '../src/lib/commerce/customer-checkout'
 import { sampleShop } from './fixtures/commerce'
 import { buyer, carton, exerciseNow, order100, paperCup, priceBook } from './fixtures/standard-cup'
@@ -242,4 +244,234 @@ test('replacing a private factory under the same public price and version needs 
   pages.adoption.rows[0].factory.factoryId=pages.pricing.rows[0].factoryId=factoryId
   assert.equal((await port.prepare(picks,'transfer')).state,'quote')
   assert.equal((await open().inspect()).state,'approved')
+})
+
+// The exercise stages a single confirmation in the same owner transaction.
+// No #9 delivery, previous order, payment or external issuer is involved.
+function reviewedProof(){
+  const ctx=initial()
+  const {pages}=ctx
+  const inspection={issuerId:'initial-issuer',inspectionEdition:'I1',proofId:'proof',proofVersion:'1',
+    decisionId:'approval',materialRevision:'M1',packingRevision:carton.packingRevision}
+  const decision=pages.purchase.rows[0]
+  const review=decision.review!
+  pages.purchase.rows[0]={...decision,review:{...review,approval:{...review.approval!,inspection}}}
+  const revoke=new AbortController()
+  const {id,revision,sku,specRevision}=sampleShop.design!
+  const proof={...inspection,buyer,dealId,design:{id,revision,sku,specRevision,clientId},
+    validFrom:exerciseNow,validUntil,invalidated:revoke.signal}
+  const key={issuerId:inspection.issuerId,inspectionEdition:inspection.inspectionEdition}
+  return {...ctx,inspection,proof,revoke,key}
+}
+
+function custody(){
+  const ctx=reviewedProof()
+  const {sources,proof,revoke,key}=ctx
+  const saved={rows:[] as InitialConfirmation[],missing:false,unknown:false,revokeOnSave:false,
+    saves:0,cancels:0,loseReply:false}
+  const transaction=sources.ownerDb
+  let staging:InitialConfirmation[]|undefined
+  let active:unknown
+  sources.ownerDb=async(owner,run,validate)=>{
+    staging=structuredClone(saved.rows)
+    try{
+      const result=await transaction(owner,async sql=>{active=sql;return run(sql)},validate)
+      saved.rows=staging
+      if(saved.loseReply){saved.loseReply=false;throw Error('synthetic loss after commit')}
+      return result
+    }finally{active=undefined;staging=undefined}
+  }
+  sources.custody=async(sql,owner,deal)=>{
+    assert.equal(sql,active)
+    assert.deepEqual([owner,deal],[buyer,dealId])
+    return saved.missing?null:{
+      ...key,inspection:proof,
+      async read(){
+        assert.equal(sql,active)
+        assert.ok(staging)
+        return saved.unknown?null:{count:staging.length,rows:structuredClone(staging)}
+      },
+      async save(next){
+        assert.equal(sql,active)
+        assert.ok(staging&&!staging.length)
+        saved.saves++
+        staging.push(next)
+        if(saved.revokeOnSave)revoke.abort()
+      },
+      async cancel(expected){
+        assert.equal(sql,active)
+        assert.deepEqual(staging,[expected])
+        saved.cancels++
+        staging=[{...expected,issued:{...expected.issued,status:'cancelled'}}]
+      },
+    }
+  }
+  return {...ctx,saved}
+}
+
+async function prepared(ctx:ReturnType<typeof reviewedProof>){
+  const port=ctx.open()
+  const list=await port.inspect()
+  assert.equal(list.state,'approved')
+  assert.equal(list.canAccept,true)
+  const result=await port.prepare(picks,'transfer')
+  assert.equal(result.state,'prepared')
+  assert.equal(result.totalJpy,2787)
+  assert.doesNotMatch(JSON.stringify([list,result]),/initial-issuer|inspectionEdition|proofId|actorId/)
+  assert.ok(port.accept)
+  return {port,accept:()=>port.accept!(result.fingerprint),version:result.fingerprint}
+}
+
+test('one first-purchase confirmation per issuer and inspection, including cancellation and lost acknowledgement',async()=>{
+  const ctx=custody()
+  const original=structuredClone(ctx.pages.purchase.rows)
+  const a=await prepared(ctx),other=await prepared(ctx)
+  ctx.saved.loseReply=true
+  assert.equal((await a.accept()).state,'lookup')
+  assert.equal((await a.accept()).state,'lookup')
+  assert.notEqual((await other.accept()).state,'review')
+  const fresh=ctx.open()
+  const receipt=await fresh.receipt!()
+  assert.equal(receipt.state,'review')
+  assert.deepEqual(receipt,{state:'review',requestId:ctx.saved.rows[0].issued.requestId})
+  assert.equal((await fresh.cancel!(crypto.randomUUID())).state,'lookup')
+  assert.equal(ctx.saved.cancels,0)
+  const cancelled=await fresh.cancel!(receipt.requestId)
+  assert.deepEqual(cancelled,{...receipt,state:'cancelled'})
+  assert.deepEqual(await ctx.open().receipt!(),cancelled)
+  assert.notEqual((await ctx.open().inspect()).state,'approved')
+  assert.deepEqual([ctx.saved.saves,ctx.saved.cancels,ctx.saved.rows.length],[1,1,1])
+  assert.deepEqual(ctx.pages.purchase.rows,original)
+})
+
+test('a missing proof, another issuer, unconfirmed rights or revocation before commit cannot create a receipt',async()=>{
+  for(const change of [
+    ({saved})=>saved.missing=true,({saved})=>saved.unknown=true,
+    ({key})=>key.issuerId='incorrect store',({key})=>key.inspectionEdition='other edition',
+    ({proof})=>proof.issuerId='another',({proof})=>proof.dealId=clientId,
+    ({proof})=>proof.design.revision='D2',({proof})=>proof.materialRevision='M2',
+    ({proof})=>proof.inspectionEdition='I2',({state})=>state.login=clientId,
+    ({pages})=>pages.rights.status='withdrawn',({revoke})=>revoke.abort(),
+    ({saved})=>saved.revokeOnSave=true,
+  ] satisfies ((ctx:ReturnType<typeof custody>)=>unknown)[]){
+    const ctx=custody(),purchase=await prepared(ctx)
+    change(ctx)
+    assert.notEqual((await purchase.accept()).state,'review')
+    assert.deepEqual(ctx.saved.rows,[])
+    assert.equal(ctx.saved.saves,ctx.saved.revokeOnSave?1:0)
+  }
+})
+
+test('same amount under a later inspection requires fresh confirmation and cannot recover an old receipt',async()=>{
+  const ctx=custody(),old=await prepared(ctx)
+  ctx.key.inspectionEdition=ctx.proof.inspectionEdition=ctx.inspection.inspectionEdition='I2'
+  assert.notEqual((await old.accept()).state,'review')
+  const current=await prepared(ctx)
+  assert.notEqual(current.version,old.version)
+  assert.equal((await current.port.accept!(old.version)).state,'held')
+  const receipt=await current.accept()
+  assert.equal(receipt.state,'review')
+  assert.deepEqual(await ctx.open().receipt!(),receipt)
+  const before=structuredClone(ctx.saved.rows)
+  ctx.key.inspectionEdition=ctx.proof.inspectionEdition=ctx.inspection.inspectionEdition='I3'
+  assert.equal((await ctx.open().receipt!()).state,'lookup')
+  assert.equal((await ctx.open().cancel!(receipt.requestId)).state,'lookup')
+  assert.deepEqual(ctx.saved.rows,before)
+  assert.deepEqual([ctx.saved.saves,ctx.saved.cancels],[1,0])
+})
+
+// Independent provider contract, in-memory SQL only. The provider already
+// has the inspection; checkout can neither create it nor select its version.
+const lock:InitialIssuer['lock']=(sql,owner,id)=>sql.query<InitialIssuerRecord>(
+  'select * from exercise_inspection where "actorId"=$1 and "clientId"=$2 and "dealId"=$3 for update',
+  [owner.actorId,owner.clientId,id])
+const replace:InitialIssuer['replace']=(sql,before,next)=>sql.query<InitialIssuerRecord>(`
+  update exercise_inspection set confirmation=$7::jsonb
+    where "actorId"=$1 and "clientId"=$2 and "dealId"=$3 and "issuerId"=$4 and "inspectionEdition"=$5
+      and confirmation is not distinct from $6::jsonb
+      and ((confirmation is null and $7::jsonb#>>'{issued,status}'='accepted') or
+        (confirmation#>>'{issued,status}'='accepted' and
+         $7::jsonb=jsonb_set(confirmation,'{issued,status}','"cancelled"')))
+    returning *`,[before.actorId,before.clientId,before.dealId,before.issuerId,before.inspectionEdition,
+      before.confirmation,next])
+
+function issuerSession(db:PGlite){
+  const ctx=reviewedProof()
+  const {sources,proof,revoke}=ctx
+  const original=sources.ownerDb
+  const fault={rollback:false,loseReply:false}
+  sources.ownerDb=async(owner,run,validate)=>{
+    // Only the pre-existing mock #9 session handles buyer visibility.
+    // All provider commands on the supplied SQL handle share a single tx.
+    const result=await db.transaction(tx=>original(owner,session=>run({
+      query:<T>(text:string,values?:unknown[])=>text===checkoutBuyerSql?
+        session.query<T>(text,values):tx.query<T>(text,values),
+    }),()=>{
+      if(fault.rollback)revoke.abort()
+      validate()
+    }))
+    if(fault.loseReply)throw Error('synthetic acknowledgement lost after commit')
+    return result
+  }
+  sources.custody=createCheckoutCustody({proof:async()=>proof,lock,replace})
+  return {...ctx,fault}
+}
+
+test('issuer SQL survives reopening with one paired confirmation, then only its exact cancellation',async t=>{
+  let db=new PGlite()
+  t.after(()=>db.close())
+  const reopen=async()=>{
+    const image=await db.dumpDataDir('none')
+    await db.close()
+    db=new PGlite({loadDataDir:image})
+    return issuerSession(db)
+  }
+  await db.exec(`create table exercise_inspection (
+    "issuerId" text not null, "inspectionEdition" text not null,
+    "actorId" uuid not null, "clientId" uuid not null, "dealId" uuid not null,
+    confirmation jsonb, primary key ("issuerId","inspectionEdition")
+  )`)
+  const first=issuerSession(db)
+  assert.equal((await first.open().inspect()).state,'blocked')
+  const insert='insert into exercise_inspection values ($1,$2,$3,$4,$5,null)'
+  const values=['initial-issuer','I1',actorId,clientId,dealId]
+  await db.query(insert,values)
+  await assert.rejects(db.query(insert,values),{code:'23505'})
+  const current=async()=>{
+    const {rows}=await lock(db,buyer,dealId)
+    assert.equal(rows.length,1)
+    return rows[0]
+  }
+  const empty=await current()
+  const rollback=await prepared(first)
+  first.fault.rollback=true
+  assert.equal((await rollback.accept()).state,'lookup')
+  assert.deepEqual(await current(),empty)
+
+  const retry=issuerSession(db),other=await prepared(issuerSession(db))
+  const a=await prepared(retry)
+  retry.fault.loseReply=true
+  assert.equal((await a.accept()).state,'lookup')
+  const accepted=await current()
+  const pair=accepted.confirmation!
+  assert.equal(pair.issued.status,'accepted')
+  assert.equal(pair.draft.requestId,pair.issued.requestId)
+  assert.notEqual((await other.accept()).state,'review')
+  assert.deepEqual((await replace(db,empty,pair)).rows,[])
+  assert.deepEqual(await current(),accepted)
+
+  const fresh=await reopen()
+  const recovered=await fresh.open().receipt!()
+  assert.deepEqual(recovered,{state:'review',requestId:pair.issued.requestId})
+  assert.equal((await fresh.open().cancel!(crypto.randomUUID())).state,'lookup')
+  assert.deepEqual(await current(),accepted)
+  fresh.fault.loseReply=true
+  assert.equal((await fresh.open().cancel!(pair.issued.requestId)).state,'lookup')
+  const cancelled={...pair,issued:{...pair.issued,status:'cancelled' as const}}
+  const after=await reopen()
+  assert.deepEqual(await after.open().receipt!(),{state:'cancelled',requestId:pair.issued.requestId})
+  assert.notEqual((await after.open().inspect()).state,'approved')
+  assert.deepEqual((await replace(db,accepted,cancelled)).rows,[])
+  assert.deepEqual((await replace(db,empty,pair)).rows,[])
+  assert.deepEqual(await current(),{...accepted,confirmation:cancelled})
 })

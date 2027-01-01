@@ -4,6 +4,7 @@ import type { ClientScope } from '../contracts/work'
 import { sameProduct } from '../contracts/catalog'
 import { stableStamp } from './checkout'
 import type { CheckoutPage, CheckoutPublications, CheckoutRecords } from './checkout-originals'
+import type { InitialInspection } from './checkout-custody'
 import type { PortalPurchaseRecord } from './portal-checkout'
 import type { PortalPricingRecords } from './portal-pricing'
 
@@ -21,6 +22,7 @@ type Originals={
 type Approval=Readonly<{
   // Frozen at review, not looked up from today's catalogue. Only tiers
   // explicitly covered by the decision belong in these reviewed books.
+  inspection?:InitialInspection
   adopted:readonly (Adoption & Pick<Book,'price'>)[]
   editions:Readonly<Record<Exclude<keyof Originals,'factory'>,string> & {factory?:string}>
 }>
@@ -34,7 +36,7 @@ type Read<T>=(sql:Sql,owner:ClientScope,dealId:string)=>Promise<Page<T>|null>
 // Each provider independently resolves the complete current publication for
 // the case, not a requested historical revision. Return null when unknown.
 // Pin through ownerDb validation and retire the signal on any replacement.
-export interface InitialCheckoutSources extends Pick<CheckoutPublications,'ownerDb'|'now'> {
+export interface InitialCheckoutSources extends Pick<CheckoutPublications,'ownerDb'|'now'|'custody'> {
   purchase(sql:Sql,owner:ClientScope,dealId:string):Promise<CheckoutPage<InitialDecision>|null>
   adoption:Read<Originals['adoption']>
   pricing:Read<Originals['pricing']>
@@ -87,7 +89,7 @@ export function createCheckoutPublications(source:InitialCheckoutSources):Checko
       // The buyer projection omits private factory IDs. Retain their
       // identity in the server-only comparison across inspect and prepare.
       const revision=stableStamp([page.revision,approval.adopted.map(a=>a.factory.factoryId)])
-      return projection({...page,revision},[{...base,review:{...record,offers}}])
+      return projection({...page,revision},[{...base,review:{...record,offers,inspection:approval.inspection}}])
     },
     catalog:(sql,id)=>read(sql,id,'adoption',source.adoption,(row,{approval})=>{
       const {product,factory}=row
@@ -108,6 +110,7 @@ export function createCheckoutPublications(source:InitialCheckoutSources):Checko
   }
   return {
     now:()=>source.now(),
+    custody:source.custody?.bind(source),
     ownerDb:(owner,run,validate)=>source.ownerDb(owner,async sql=>{
       check(typeof window==='undefined'&&owner.role==='client'&&!active.has(sql))
       active.set(sql,{owner})

@@ -25,7 +25,7 @@ export interface CustomerCheckoutReader {
   current(owner:ClientScope,dealId:string,visibleDeal?:CheckoutCase['deal']):Promise<CheckoutCase|null>
   now():number
 }
-type CheckoutTransaction=Omit<DraftTransaction,'current'|'save'> & {
+export type CheckoutTransaction=Omit<DraftTransaction,'current'|'save'> & {
   current():Promise<CheckoutCase|null>
   readIssued(requestId:string):Promise<{count:number;rows:readonly IssuedReceipt[]}|null>
   save(draft:CheckedDraft,issued:IssuedReceipt):Promise<void>
@@ -35,7 +35,7 @@ type CheckoutTransaction=Omit<DraftTransaction,'current'|'save'> & {
 export interface CheckoutIssuer {
   readonly source:'record'
   readonly issueWithDraft:true
-  transact<T>(owner:ClientScope,dealId:string,run:(tx:CheckoutTransaction)=>Promise<T>):Promise<T>
+  transact<T>(owner:ClientScope,dealId:string,run:(tx:CheckoutTransaction)=>Promise<T>,visibleDeal?:CheckoutCase['deal']):Promise<T>
 }
 
 const blocked={state:'blocked',reason:'本人と案件の担当・受付を確認してください'} as const
@@ -47,7 +47,7 @@ function priced(shop:Shop,{netJpy,grossJpy}:{netJpy:number;grossJpy:number|null}
   return validTax(rate)&&grossJpy===netJpy+taxOnSubtotal(netJpy,rate)
 }
 
-async function visible(db:CheckoutSession,dealId:string){
+export async function checkoutBuyer(db:CheckoutSession,dealId:string){
   requireCase(typeof window==='undefined'&&typeof dealId==='string'&&handoffId.test(dealId))
   const {data,error}=await db.auth.getUser()
   requireCase(!error&&data.user?.id)
@@ -68,7 +68,7 @@ function assignedRecord(ctx:CheckoutCase|null,owner:ClientScope,dealId:string):a
 
 // Rebuild only from the current catalog and a separate purchase review.
 // A new file, a quote-only decision or missing approval cannot yield a cart.
-function approved(ctx:CheckoutCase,nowMs:number){
+export function approvedCheckout(ctx:CheckoutCase,nowMs:number){
   const {review,choices,scope}=ctx
   for(const {offer,scope:viewer} of choices){
     requireCase(sameBuyer(scope,viewer)&&![offer.product,offer.packing,offer.price].some(v=>v?.basis.kind==='synthetic'))
@@ -97,7 +97,7 @@ export function bindCustomerCheckout(client:()=>CheckoutSession,dealId:string,re
   const transact=issuer?.transact
   const paired=()=>issuer?.source==='record'&&issuer.issueWithDraft===true&&typeof transact==='function'&&issuer.transact===transact
   async function identify(){
-    const current=await visible(client(),dealId)
+    const current=await checkoutBuyer(client(),dealId)
     requireCase(!owner||sameBuyer(owner,current.owner))
     owner=current.owner
     return current
@@ -112,14 +112,14 @@ export function bindCustomerCheckout(client:()=>CheckoutSession,dealId:string,re
     const ctx=await reader.current(who,dealId,deal)
     assignedRecord(ctx,who,dealId)
     await identify()
-    return approved(ctx,time(reader.now()))
+    return approvedCheckout(ctx,time(reader.now()))
   }
 
   // Both receipt and draft must be present on the same locked read. For an
   // ordinary checkout source and target are the same case, never a reorder.
   function receiver(writing:boolean){
     return draftReceiver(async run=>{
-      const {owner:who}=await identify()
+      const {owner:who,deal}=await identify()
       requireCase(paired()&&issuer)
       return issuer.transact(who,dealId,async tx=>{
         const current=async()=>{
@@ -129,7 +129,7 @@ export function bindCustomerCheckout(client:()=>CheckoutSession,dealId:string,re
           requireCase(paired())
           if(!writing)return ctx
           if(!tx.factoryNow)return null
-          const entry=approved(ctx,time(tx.factoryNow()))
+          const entry=approvedCheckout(ctx,time(tx.factoryNow()))
           // draftReceiver rolls back a known withdrawal even after staging.
           // Only an uncertain storage reply should force receipt recovery.
           if(!entry||entry.stamp!==stamp)return null
@@ -161,7 +161,7 @@ export function bindCustomerCheckout(client:()=>CheckoutSession,dealId:string,re
             const row=await byRequest(draft.requestId)
             requireCase(row&&row.fingerprint===draft.fingerprint&&row.selectionKey===draft.selectionKey)
           }})
-      })
+      },deal)
     })
   }
 
