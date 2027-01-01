@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { readCampaignOutcome, type CampaignOutcomeSource } from '../src/lib/growth/campaign-outcome'
+import { readCampaignDisplay, readCampaignOutcome, type CampaignOutcomeSource } from '../src/lib/growth/campaign-outcome'
 import { director, id, reviewer } from './fixtures/growth'
 import { sales } from './fixtures/standard-cup'
 import { scenario, correctExpenses } from './fixtures/growth-campaign-records'
@@ -156,8 +156,14 @@ test('K05 | 当時の任命原本が費用照会中に失効したら掲載照�
 
 
 test('G03/G05/G07/K05/K08 | 同じ成約の発行原価・初稿と改稿・媒体費・独立確認済の紹介料を一度だけ控除',async()=>{
-  for(const basis of ['additional','inGross'] as const){
+  // A separate issue for each synthetic case. Keep positive gross below
+  // acquisition cost, zero gross and negative gross as signed yen amounts.
+  for(const [basis,costJpy,grossProfitJpy,contributionJpy] of [
+    ['additional',1800,733,561],['inGross',1800,733,621],
+    ['additional',2433,100,-72],['additional',2533,0,-172],['additional',2583,-50,-222],
+  ] as const){
     const s=await scenario(true,basis)
+    Object.assign(s.price.read().facts,{costJpy})
     assert.ok(s.referral)
     const referral=s.referral
     const {store,approvalReader,assets,identify,issue}=s.placement()
@@ -187,7 +193,7 @@ test('G03/G05/G07/K05/K08 | 同じ成約の発行原価・初稿と改稿・媒�
       },
       accounting:{revision:accounting.revision,async statement(...args){
         const row=await accounting.statement(...args)
-        return row&&{...row,costIssue,saleRevision:5}
+        return row&&{...row,costIssue,saleRevision:5,lines:row.lines.map(line=>({...line,costJpy}))}
       }},
       attribution:accounting.signedConversion,
       async issuedCosts(actor,target){
@@ -196,11 +202,30 @@ test('G03/G05/G07/K05/K08 | 同じ成約の発行原価・初稿と改稿・媒�
         return {directorId:director.actorId,ownerId:sales.actorId,companyId,ref:original,period,invoiceRevision,
           statementRevision:1,saleRevision:5,evidenceId:id(974),revision:1,currency:'JPY',tax:'excluded',
           invalidated:new AbortController().signal,lines:[{orderId:id(975),quoteId:line.quote_id,
-            priceRevision:line.price_revision,costJpy:1800,state:'confirmed'}]}
+            priceRevision:line.price_revision,costJpy,state:'confirmed'}]}
       },
     }
+    const source={store,approval:approvalReader,assets,records:s.records,outcome,scope}
     const read=(actor?:Parameters<typeof identify>[0],selected=scope)=>readCampaignOutcome(ref.dealId,
-      {store,approval:approvalReader,assets,records:s.records,outcome,scope:selected},identify(actor))
+      {...source,scope:selected},identify(actor))
+    const display=(actor?:Parameters<typeof identify>[0])=>readCampaignDisplay(ref.dealId,source,identify(actor))
+    const hidden=async(actor?:Parameters<typeof identify>[0])=>{
+      const view=await display(actor)
+      assert.equal(view.state,'hold')
+      assert.doesNotMatch(JSON.stringify(view),/Jpy|companyId|attribution|period/)
+    }
+    const shown=async()=>{
+      const fee=basis==='additional'?60:0
+      assert.deepEqual(await display(),{state:'matched',companyId,period,attribution:{basis:'signed',medium:'web',wonOn},
+        actual:{bookedJpy:2533,returnedNetJpy:0,grossProfitJpy,acquisitionJpy:112+fee,contributionJpy},
+        estimate:null,costs:{media:{additionalJpy:100,inGrossJpy:0},production:{additionalJpy:12,inGrossJpy:8},
+          referral:{additionalJpy:fee,inGrossJpy:60-fee}}})
+    }
+    if(costJpy!==1800){
+      await shown()
+      s.unchanged()
+      continue
+    }
     const denied=async(...args:Parameters<typeof read>)=>{
       const view=await read(...args)
       assert.deepEqual([view.state,view.observation,view.costs],['hold',null,null])
@@ -208,6 +233,9 @@ test('G03/G05/G07/K05/K08 | 同じ成約の発行原価・初稿と改稿・媒�
     await denied(sales)
     await denied(reviewer)
     await denied({role:'admin',actorId:id(989)})
+    await hidden(sales)
+    await hidden(reviewer)
+    await hidden({role:'admin',actorId:id(989)})
     assert.equal(s.reads.media,0)
     await denied(director,{...scope,period:{from:'2027-01-01',through:wonOn}})
     await denied(director,{...scope,ref:{...ref,agreementId:id(990)}})
@@ -217,6 +245,7 @@ test('G03/G05/G07/K05/K08 | 同じ成約の発行原価・初稿と改稿・媒�
     const published=outcome.issuedCosts
     outcome.issuedCosts=null
     await denied()
+    await hidden()
     outcome.issuedCosts=published
     assert.deepEqual([costs,referral.reads.review,referral.reads.payment],[0,0,0])
     const projected=async()=>{
@@ -230,6 +259,7 @@ test('G03/G05/G07/K05/K08 | 同じ成約の発行原価・初稿と改稿・媒�
     }
     await projected()
     assert.deepEqual([costs,referral.reads.review,referral.reads.payment],[1,2,2])
+    await shown()
     referral.review.returnedNetJpy=100
     await denied()
     referral.review.returnedNetJpy=0
@@ -241,6 +271,7 @@ test('G03/G05/G07/K05/K08 | 同じ成約の発行原価・初稿と改稿・媒�
     // and signed receipt. A ledger with no recorded outcome is insufficient.
     referral.payment.revision++
     await denied()
+    await hidden()
     referral.posting.paymentRevision++
     await denied()
     referral.signature.paymentRevision++

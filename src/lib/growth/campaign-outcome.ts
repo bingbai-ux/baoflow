@@ -25,9 +25,17 @@ const same=(left:unknown,right:unknown)=>stableRecord(left)===stableRecord(right
 const hold={state:'hold',observation:null,costs:null,canPublish:false,canContact:false,
   canSpend:false,canOrder:false,canApprove:false} as const
 
+type Matched=Extract<Awaited<ReturnType<ReturnType<typeof createCaseCreativeHandoff>['reconcile']>>,{state:'matched'}>
+type Evidence={
+  statement?:Pick<NonNullable<Awaited<ReturnType<OutcomeRecords['accounting']['statement']>>>,'partner'|'costIssue'>
+  selected?:Pick<NonNullable<Awaited<ReturnType<OutcomeRecords['history']>>>['cases'][number],'contracts'|'outcome'>
+  medium?:string
+}
+
 // One case read. The ordinary handoff verifies both the current manager
 // and the placement before consulting any media, accounting or fee source.
-export async function readCampaignOutcome(dealId:string,source:CampaignOutcomeSource|null,identify=staffForLeads){
+async function readSelected<T>(dealId:string,source:CampaignOutcomeSource|null,identify:typeof staffForLeads,
+  present:(result:Matched,scope:Selection,evidence:Evidence)=>T){
   try{
     if(typeof window!=='undefined'||!source||!canonicalId(dealId))return hold
     const {store,records,outcome,approval,assets}=source
@@ -44,9 +52,19 @@ export async function readCampaignOutcome(dealId:string,source:CampaignOutcomeSo
     // No unissued, direct or preassembled accounting fallback. Check the
     // selection before opening the owner's history or partner statements.
     const posted=connectOutcomeRecords(outcome)
+    if(!('bindSales' in posted))return hold
+    const evidence:Evidence={}
     const selected:CampaignRecords={
       accounting:{
         ...posted,
+        bindSales(...args){
+          const sales=posted.bindSales(...args)
+          return {...sales,async history(...key){
+            const history=await sales.history(...key)
+            evidence.selected=history?.cases.find(row=>same(row.outcome?.ref,ref))
+            return history
+          }}
+        },
         get issuedCosts(){return current()?issuedCosts:null},
         async revision(actor,id,range){
           if(!current()||id!==dealId||!same(range,period))return null
@@ -56,14 +74,17 @@ export async function readCampaignOutcome(dealId:string,source:CampaignOutcomeSo
         async statement(actor,id,range){
           if(!current()||id!==dealId||!same(range,period))return null
           const row=await posted.statement(actor,id,range)
-          return row&&same(scope,{ref:row.ref,period:row.period,companyId:row.costIssue?.companyId,
-            invoiceRevision:row.invoiceRevision,statementRevision:row.revision})?row:null
+          if(!row||!same(scope,{ref:row.ref,period:row.period,companyId:row.costIssue?.companyId,
+            invoiceRevision:row.invoiceRevision,statementRevision:row.revision}))return null
+          evidence.statement=row
+          return row
         },
       },
       async media(...args){
         if(!current())return null
         const row=await records.media(...args)
         if(!row)return null
+        evidence.medium=row.execution.medium
         const {executedAt,observedAt}=row.execution
         return dateInJapan(new Date(executedAt))===period.from&&
           dateInJapan(new Date(observedAt))===period.through?row:null
@@ -77,6 +98,42 @@ export async function readCampaignOutcome(dealId:string,source:CampaignOutcomeSo
     }
     const desk=createCaseCreativeHandoff(store,identify,selected,assets,approval)
     const result=await desk.reconcile(dealId)
-    return current()?result:hold
+    return current()&&result.state==='matched'?present(result,scope,evidence):hold
   }catch{return hold}
+}
+
+export function readCampaignOutcome(dealId:string,source:CampaignOutcomeSource|null,identify=staffForLeads){
+  return readSelected(dealId,source,identify,result=>result)
+}
+
+// Project only this completed read. A posted fee is not proof of payment
+// or of a causal lift. Never infer a fee by subtracting other categories.
+function display({observation,costs}:Matched,{companyId,period}:Selection,{statement,selected,medium}:Evidence){
+  const issue=statement?.costIssue
+  const {values,accounting}=observation
+  if(!issue||!medium||!values||!accounting||!selected?.outcome)return hold
+  const charges=new Map(issue.expenses.map(line=>[line.id,line]))
+  const split=(total:number,extra:number)=>({additionalJpy:extra,inGrossJpy:total-extra})
+  const referral=split(0,0)
+  const support:Partial<Record<'appointment'|'closing',typeof referral>>={}
+  if(!statement.partner&&selected.outcome.referralReview?.kind!=='none')return hold
+  for(const entry of statement.partner?.entries??[]){
+    const service=selected.contracts?.find(c=>c.contractId===entry.contractId)?.service
+    const line=charges.get(entry.expenseId)
+    if(!service||!line||line.basis!==entry.basis||!charges.delete(entry.expenseId))return hold
+    const fee=service==='referral'?referral:(support[service]??=split(0,0))
+    if(line.basis==='additional')fee.additionalJpy+=line.jpy
+    else fee.inGrossJpy+=line.jpy
+  }
+  const {grossProfitJpy,acquisitionJpy,contributionJpy}=values
+  const {bookedJpy,returnedNetJpy}=accounting
+  return {state:'matched',companyId,period:{from:period.from,through:period.through},
+    attribution:{basis:'signed',medium,wonOn:issue.wonOn},
+    actual:{bookedJpy,returnedNetJpy,grossProfitJpy,acquisitionJpy,contributionJpy},estimate:null,
+    costs:{media:split(costs.mediaJpy,costs.additionalMediaJpy),
+      production:split(costs.productionJpy,costs.additionalProductionJpy),referral,...support}} as const
+}
+
+export function readCampaignDisplay(dealId:string,source:CampaignOutcomeSource|null,identify=staffForLeads){
+  return readSelected(dealId,source,identify,display)
 }
