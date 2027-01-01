@@ -8,6 +8,7 @@ import { stableRecord } from './archive'
 import type { CaseOutcomeReader } from './case-outcome'
 import type { CrmTarget } from './crm'
 import { requireActive } from './job-store'
+import { readAssignedCosts, type CostSource } from './order-cost'
 import { readSalesOrder, type SalesPartnerSource } from './partner-orders'
 import type { PartnerRecords } from './partner-outcome'
 
@@ -36,6 +37,33 @@ function check(ok:unknown):asserts ok{
 }
 const same=(a:unknown,b:unknown)=>stableRecord(a)===stableRecord(b)
 
+// This entry requires a verified administrator-only projection in addition
+// to the statement. Never call the CRM login to fetch accounting records,
+// infer missing costs or replace a corrected sale with a bank movement.
+export function connectCostedOutcomeRecords(records:OutcomeRecords,costs:CostSource):CaseOutcomeReader{
+  const base=connectOutcomeRecords(records)
+  return {...base,async statement(actor,dealId,period){
+    try{
+      check(typeof window==='undefined'&&actor.role==='admin'&&costs)
+      const report=await base.statement(actor,dealId,period)
+      check(report&&report.directorId===actor.actorId&&report.ref.dealId===dealId&&same(report.period,period))
+      const {ref,invoiceRevision,revision,invalidated}=report
+      const stamp=stableRecord(report)
+      requireActive(invalidated)
+      const verified=await readAssignedCosts(costs,actor,{ref,invoiceRevision,period,statementRevision:revision})
+      check(verified&&verified.lines.length===report.lines.length&&
+        await base.revision(actor,dealId,period)===revision&&report.invalidated===invalidated&&stamp===stableRecord(report))
+      requireActive(invalidated,verified.invalidated)
+      for(const [i,line] of report.lines.entries()){
+        const cost=verified.lines[i]
+        check(cost.state==='confirmed'&&cost.quoteId===line.quote_id&&cost.priceRevision===line.price_revision&&
+          cost.costJpy===line.costJpy)
+      }
+      return {...report,invalidated:AbortSignal.any([invalidated,verified.invalidated])}
+    }catch{return null}
+  }}
+}
+
 export function connectOutcomeRecords(records:OutcomeRecords):CaseOutcomeReader{
   return {
     revision:(...args)=>records.accounting.revision(...args),
@@ -61,7 +89,9 @@ export function connectOutcomeRecords(records:OutcomeRecords):CaseOutcomeReader{
         const row=data.cases.find(c=>c.target.dealId===key.dealId)
         check(row&&same(row.outcome?.ref,key)&&key.clientId===ref.clientId&&
           (same(key,ref)||same(key,data.acquisition)))
-        const current=await readSalesOrder(connection,ownerId,row,key,same(key,ref)?report.lines:undefined)
+        const current=await readSalesOrder(connection,ownerId,row,key,same(key,ref)?report.lines.map(
+          ({quote_id,price_revision,quantity,quantity_unit,unit_jpy,net_jpy})=>
+            ({quote_id,price_revision,quantity,quantity_unit,unit_jpy,net_jpy})):undefined)
         check(current)
         return current
       }
