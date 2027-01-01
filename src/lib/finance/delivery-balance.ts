@@ -4,6 +4,7 @@ import { isQuantityUnit, type QuantityUnit } from '../process/package-spec'
 import { completedNotes } from '../shipping/completed-notes'
 import { readPages } from '../supabase/read-pages'
 import { amount, check, id, instantNs, isoDay, stableSnapshot } from './check'
+import { readAllocatedStock } from './stock-source'
 import { readInvoicePackets, readReceiptScope } from './factory-receipts'
 
 type Scope=Awaited<ReturnType<typeof readReceiptScope>>
@@ -198,18 +199,45 @@ function project(data:Evidence,scope:Scope,ref:OrderRef,today:string){
   return {state:'read',delivery:delivered?'delivered':'pending',warehouseOnHand:null,lines} as const
 }
 
-// Today's evidence, as observed twice by the assigned staff member. This does
-// not authorize collection or provide an inventory, consumption or freight fact.
-export async function readDeliveryBalance(db:SupabaseClient,reference:OrderRef,today:string){
+type Delivery=ReturnType<typeof project>
+
+// Observe the same accepted version around any warehouse lookup. The #9
+// allocation guard caps direct plans and warehouse receipts together.
+async function checkDelivery<T>(db:SupabaseClient,reference:OrderRef,today:string,
+  projectResult:(view:Delivery,first:Evidence,scope:Scope,ref:OrderRef)=>Promise<T>){
   try{
     check(typeof today==='string' && isoDay(today),reason)
     const ref=structuredClone(reference)
     const scope=await readReceiptScope(db,ref)
     const first=await evidence(db,ref,scope)
-    const result=project(first,scope,ref,today)
+    const result=await projectResult(project(first,scope,ref,today),first,scope,ref)
     check(stableSnapshot(first)===stableSnapshot(await evidence(db,ref,scope)) &&
       stableSnapshot(scope)===stableSnapshot(await readReceiptScope(db,ref)) &&
       stableSnapshot(ref)===stableSnapshot(reference),reason)
     return result
   }catch{return {state:'held'} as const}
+}
+
+export function readDeliveryBalance(db:SupabaseClient,reference:OrderRef,today:string){
+  return checkDelivery(db,reference,today,async view=>view)
+}
+
+// A selected warehouse item is not a customer delivery. Only report the
+// disjoint counts for a fully allocated, single-line PO with its own receipt.
+// No inference of the customer's usage, warehouse count or stock by lot.
+export async function readOrderStock(db:SupabaseClient,reference:OrderRef,today:string,
+  selected:Parameters<typeof readAllocatedStock>[1]){
+  const item={...selected}
+  return checkDelivery(db,reference,today,async(view,first,scope,ref)=>{
+    check(first.orders.length===1 && view.lines.length===1 && item.deal===ref.dealId &&
+      item.client===ref.clientId,reason)
+    const [line]=view.lines
+    const due=line.ordered-line.planned
+    check(amount(due,1) && line.unit===item.unit,reason)
+    const stock=await readAllocatedStock(db,item,{actor:scope.actorId,orderId:first.orders[0].id,due,unit:line.unit})
+    check(stableSnapshot(item)===stableSnapshot(selected),reason)
+    return {state:'read',unit:line.unit,ordered:line.ordered,direct:{planned:line.planned,accepted:line.accepted,
+      openDefects:line.openDefects,resolvedDefects:line.resolvedDefects,planCount:line.planCount,receivedCount:line.receivedCount},
+      stock} as const
+  })
 }

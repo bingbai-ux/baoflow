@@ -3,7 +3,7 @@ import test from 'node:test'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import type { InventoryItemRow } from '../src/lib/actions/inventory'
 import type { RequestStatus } from '../src/lib/actions/shipment-requests'
-import { readStockSource } from '../src/lib/finance/stock-source'
+import { readAllocatedStock, readStockSource } from '../src/lib/finance/stock-source'
 import { stockVersion } from '../src/lib/warehouse/stock-ledger'
 
 const uid=(n:number)=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0')
@@ -31,7 +31,7 @@ function records(n=51){
     inventory_items:[stock],inventory_transactions:Array.from({length:n},(_,i)=>movement(i+1)),
     shipment_request_items:[] as ReturnType<typeof line>[]}
 }
-type Tables=ReturnType<typeof records>
+type Tables=ReturnType<typeof records>&{inbound_shipments?:ReturnType<typeof dock>['inbound_shipments']}
 type Page={table:keyof Tables;read:number;from:number;limit:number;order:string|null;fields:string;
   rows:Record<string,unknown>[];count:number|null;failure?:boolean}
 
@@ -56,7 +56,7 @@ function local(data:Tables,visit?:(p:Page)=>void,actor:(read:number)=>string|nul
     if(page.failure || (!limit && page.rows.length!==1))return new Response('{}',{status:403})
     if(limit)assert.equal(new Headers(init?.headers).get('prefer'),'count=exact')
     const values=page.rows.map(row=>Object.fromEntries(fields.replace(/request:shipment_requests\([^)]+\)/,'request')
-      .split(',').map(key=>{
+      .replace(/inbound_shipment_items\([^)]+\)/,'inbound_shipment_items').split(',').map(key=>{
         const [alias,column]=key.split(':')
         return [alias,row[column??alias]]
       })))
@@ -69,7 +69,7 @@ function local(data:Tables,visit?:(p:Page)=>void,actor:(read:number)=>string|nul
     const id=actor(++authReads)
     return {data:{user:id?{id}:null},error:null}
   }}} as unknown as SupabaseClient
-  return {pages,read:(version=stockVersion(data.inventory_items[0]))=>readStockSource(db,version)}
+  return {db,pages,read:(version=stockVersion(data.inventory_items[0]))=>readStockSource(db,version)}
 }
 
 test('営業本人の51件を照合し、52件目と過去日付の53件目は選び直した版だけで読める',async()=>{
@@ -229,4 +229,54 @@ test('再読時の担当交替・旧版、同じ残数での記録差替え、�
   }
   assert.deepEqual(await local(data).read(),{state:'read',unit:'巻',onHand:51,reserved:1,available:50,
     movementCount:51,consumed:null,counted:null,cartons:null})
+})
+
+const po=uid(10)
+function dock(){
+  const input=records(1)
+  input.inventory_items[0].updated_at=time(52)
+  input.inventory_items[0].quantity_on_hand=30
+  input.inventory_items[0].cartons_on_hand=2
+  input.inventory_transactions=[{...movement(51,'inbound',40,2),deal_id:deal},movement(52,'outbound',-10)]
+  input.shipment_request_items=[line(1,'confirmed',4),line(2,'shipped',10)]
+  const receipt={id:uid(11),deal_id:deal,client_id:client,purchase_order_id:po,
+    status:'received',received_by:sales,received_at:time(51),
+    inbound_shipment_items:[{shipment_id:uid(11),item_id:item,id:uid(12),quantity_unit:'巻',
+      expected_quantity:40,received_quantity:40,received_cartons:2}]}
+  return {...input,inbound_shipments:[receipt]}
+}
+test('1発注から直送と分けた40巻の入庫。10巻出庫済み。別の確保4巻だけを控除する',async()=>{
+  const source=dock(),version=stockVersion(source.inventory_items[0])
+  const input={actor:sales,orderId:po,due:40,unit:'巻'}
+  const {db,pages}=local(source)
+  assert.deepEqual(await readAllocatedStock(db,version,input),{
+    received:40,outbound:10,onHand:30,reserved:4,available:26,consumed:null,counted:null,cartons:null,movementCount:2})
+  assert.equal(pages.filter(p=>p.table==='inbound_shipments').length,2)
+  for(const change of [{actor:other},{unit:'個'},{orderId:other},{due:39},{due:41},{due:0}])
+    await assert.rejects(readAllocatedStock(db,version,{...input,...change}))
+  for(const edit of [{client_id:other},{deal_id:other},{received_by:other},{received_at:time(52)},
+    {status:'cancelled'},{status:'in_transit'},{inbound_shipment_items:[]}]){
+    const x=dock()
+    Object.assign(x.inbound_shipments[0],edit)
+    await assert.rejects(readAllocatedStock(local(x).db,version,input))
+  }
+  for(const edit of [{item_id:other},{shipment_id:other},{expected_quantity:39},{received_quantity:39},
+    {quantity_unit:'個'},{received_cartons:null},{received_cartons:3}]){
+    const x=dock()
+    Object.assign(x.inbound_shipments[0].inbound_shipment_items[0],edit)
+    await assert.rejects(readAllocatedStock(local(x).db,version,input))
+  }
+  for(const change of ['second','adjust','changed','hidden']){
+    const x=dock()
+    if(change==='second')x.inbound_shipments.push({...x.inbound_shipments[0],id:other})
+    if(change==='adjust')x.inventory_transactions[1].tx_type='adjust'
+    const page=local(x,p=>{
+      if(p.table==='inbound_shipments'&&p.read===2){
+        if(change==='hidden')p.count=null
+        if(change==='changed')p.rows[0].inbound_shipment_items=[
+          {...x.inbound_shipments[0].inbound_shipment_items[0],id:other}]
+      }
+    })
+    await assert.rejects(readAllocatedStock(page.db,version,input))
+  }
 })

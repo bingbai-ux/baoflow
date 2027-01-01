@@ -124,20 +124,70 @@ function reconcile(item:Version,verified:boolean|null,{movements,lines}:Awaited<
     movementCount:movements.length,consumed:null,counted:null,cartons:known?boxes:null} as const
 }
 
-// Server-side read only. Holds can change without a new inventory_items version.
-// Compare both full lists and the active assignment again before returning.
-export async function readStockSource(db:SupabaseClient,selected:Version){
-  try{
-    const seen={...selected}
-    check(uuid(seen.id) && uuid(seen.client) && uuid(seen.deal) && id(seen.unit) &&
-      quantity(seen.quantity) && (seen.cartons===null || quantity(seen.cartons)),mismatch)
-    const scope=await current(db,seen)
-    const first=await records(db,seen.id)
-    const result=reconcile(seen,scope.cartons_verified,first)
-    check(stableSnapshot(first)===stableSnapshot(await records(db,seen.id)) &&
-      stableSnapshot(scope)===stableSnapshot(await current(db,seen)),mismatch)
-    return result
-  }catch{
-    return {state:'held'} as const
+type Allocation=Readonly<{actor:string;orderId:string;due:number;unit:string}>
+type Inbound={id:string;client_id:string;deal_id:string;purchase_order_id:string;status:string;
+  received_by:string;received_at:string;
+  inbound_shipment_items:Array<{id:string;shipment_id:string;item_id:string;quantity_unit:string;
+    expected_quantity:number;received_quantity:number;received_cartons:number|null}>}
+
+// The PO is a direct link. Do not identify goods by their description, unit or
+// price. Only support one clean receipt into a dedicated item for this order.
+async function allocation(db:SupabaseClient,item:Version,link:Allocation){
+  const rows=await readPages<Inbound>((from,to)=>db.from('inbound_shipments').select(
+    'id,client_id,deal_id,purchase_order_id,status,received_by,received_at,'+
+    'inbound_shipment_items(id,shipment_id,item_id,quantity_unit,expected_quantity,received_quantity,received_cartons)',
+    {count:'exact'}).eq('purchase_order_id',link.orderId).order('id').range(from,to).returns<Inbound[]>())
+  check(!rows.error && rows.rows.length===1,mismatch)
+  const [receipt]=rows.rows
+  check(uuid(receipt.id) && receipt.client_id===item.client && receipt.deal_id===item.deal &&
+    receipt.purchase_order_id===link.orderId && receipt.status==='received' &&
+    uuid(receipt.received_by) && Array.isArray(receipt.inbound_shipment_items) &&
+    receipt.inbound_shipment_items.length===1,mismatch)
+  const [line]=receipt.inbound_shipment_items
+  check(uuid(line.id) && line.shipment_id===receipt.id && line.item_id===item.id &&
+    line.quantity_unit===link.unit && line.expected_quantity===link.due && line.received_quantity===link.due &&
+    (line.received_cartons===null || quantity(line.received_cartons)),mismatch)
+  return receipt
+}
+
+async function snapshot(db:SupabaseClient,item:Version,link?:Allocation){
+  const [data,receipt]=await Promise.all([records(db,item.id),link?allocation(db,item,link):null])
+  if(receipt){
+    // #9 records the receipt and inbound movement in one transaction. No
+    // adjustment or additional receipt is attributable to this order here.
+    const [first,...rest]=data.movements
+    const [line]=receipt.inbound_shipment_items
+    check(first.tx_type==='inbound' && first.deal_id===item.deal && first.created_by===receipt.received_by &&
+      instantNs(first.created_at)===instantNs(receipt.received_at) && first.cartons_delta===line.received_cartons &&
+      first.quantity_delta===line.received_quantity && rest.every(m=>m.tx_type==='outbound'),mismatch)
   }
+  return {data,receipt}
+}
+
+// Holds can change without a new inventory_items version. Compare both
+// full lists and the active assignment again before returning.
+async function verified(db:SupabaseClient,seen:Version,link?:Allocation){
+  check(uuid(seen.id) && uuid(seen.client) && uuid(seen.deal) && id(seen.unit) &&
+    quantity(seen.quantity) && (seen.cartons===null || quantity(seen.cartons)),mismatch)
+  const scope=await current(db,seen)
+  if(link)check(link.actor===scope.actor && uuid(link.orderId) &&
+    isInventoryInteger(link.due,1) && link.unit===seen.unit,mismatch)
+  const first=await snapshot(db,seen,link)
+  const result=reconcile(seen,scope.cartons_verified,first.data)
+  check(stableSnapshot(first)===stableSnapshot(await snapshot(db,seen,link)) &&
+    stableSnapshot(scope)===stableSnapshot(await current(db,seen)),mismatch)
+  return result
+}
+
+export async function readStockSource(db:SupabaseClient,selected:Version){
+  try{return await verified(db,{...selected})}
+  catch{return {state:'held'} as const}
+}
+
+// Internal evidence for readOrderStock. Its caller pins and rechecks the
+// signed allocation. No API exposes an allocation supplied by the customer.
+export async function readAllocatedStock(db:SupabaseClient,selected:Version,expected:Allocation){
+  const link={...expected}
+  const {onHand,reserved,available,consumed,counted,cartons,movementCount}=await verified(db,{...selected},link)
+  return {received:link.due,outbound:link.due-onHand,onHand,reserved,available,consumed,counted,cartons,movementCount}
 }
