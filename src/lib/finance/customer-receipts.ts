@@ -113,6 +113,13 @@ function completeTotal(values:(string|null)[]){
   return formatUsdUnits(values.reduce((n,v)=>n+usdUnits(v!),BigInt(0)))
 }
 
+function difference(total:string|null,observed:string|null){
+  if(total===null || observed===null)return null
+  const balance=usdUnits(total)-usdUnits(observed)
+  check(balance>=BigInt(0),reason)
+  return formatUsdUnits(balance)
+}
+
 // The staff member opens one case. Both payment streams must still refer to
 // the same accepted revision. Reuse its assignment and packet reads instead
 // of performing a complete lookup independently for each currency.
@@ -133,6 +140,11 @@ export async function readCaseReceipts(db:SupabaseClient,dealId:string,today:str
     const reports=orders.flatMap(o=>o.reports)
     const unconfirmed=reports.filter(r=>!r.receipts.length ||
       r.receipts.reduce((n,p)=>n+usdUnits(p.amountUsd),BigInt(0))<usdUnits(r.amountUsd))
+    const agreedUsd=completeTotal(orders.map(o=>o.agreedUsd))
+    const reportedUsd=completeTotal(orders.map(o=>o.reportedUsd))
+    // One confirmed report cannot fill a missing receipt on a second report
+    // for the same order. Keep the count visible even if the sum is unknown.
+    const receivedUsd=reports.some(r=>!r.receipts.length)?null:completeTotal(orders.map(o=>o.receivedUsd))
     return {
       state:'read',
       customer:{
@@ -142,8 +154,8 @@ export async function readCaseReceipts(db:SupabaseClient,dealId:string,today:str
       },
       supplier:{
         currency:'USD',orders:orders.length,unreportedOrders:orders.filter(o=>!o.reports.length).length,
-        reportedUsd:completeTotal(orders.map(o=>o.reportedUsd)),
-        receivedUsd:completeTotal(orders.map(o=>o.receivedUsd)),unconfirmedReports:unconfirmed.length,
+        agreedUsd,reportedUsd,unreportedUsd:difference(agreedUsd,reportedUsd),
+        receivedUsd,unconfirmedUsd:difference(reportedUsd,receivedUsd),unconfirmedReports:unconfirmed.length,
       },
       // Source records show the counterparty's observations only. There is
       // no bank posting, FX rate, freight invoice or independently closed book.

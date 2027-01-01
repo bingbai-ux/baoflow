@@ -13,7 +13,7 @@ const lines=['a','b'].map((key,i)=>({quote_id:key,quantity:100,quantity_unit:'�
 function packet(kind:'quotation'|'invoice'){
   return {id:kind==='invoice'?'doc':'quote',deal_id:'deal',client_id:'buyer',document_type:kind,
     status:'active',approval_packet_id:kind==='invoice'?'quote':null,
-    snapshot:{agreement_id:'signed',revision:'rev',total:'2787.00',company:{id:'issuer'},payment_conditions:{...terms},
+    snapshot:{agreement_id:'signed',revision:'rev',subtotal:'2533.00',tax:'254',total:'2787.00',company:{id:'issuer'},payment_conditions:{...terms},
       lines:lines.map(l=>({quote_id:l.quote_id,variant_id:'v-'+l.quote_id,quantity:'100',quantity_unit:'個',
         unit_jpy:l.unit_jpy.toFixed(4),net:String(l.net_jpy)+'.00'}))}}
 }
@@ -119,7 +119,7 @@ test('担当の同一合意から2発注、複数送金と分割受取をUSD小�
   const source=records(),before=structuredClone(source)
   const {db}=local(source)
   assert.deepEqual(await readReceiptScope(db,ref),{actorId:'staff',role:'sales',revision:'rev',issuerId:'issuer',
-    totalJpy:2787,lines,paymentConditions:terms})
+    subtotalJpy:2533,taxRate:10,taxJpy:254,totalJpy:2787,lines,paymentConditions:terms})
   const result=await readFactoryReceipts(db,ref,today)
   assert.deepEqual(result,{state:'read',orders:[
     {orderId:'po-a',currency:'USD',reportedUsd:'10.0000',receivedUsd:'7.0001',reports:[
@@ -290,6 +290,50 @@ test('途中の担当交替、同額の証拠の差替え、追加・消失、�
   held(await readFactoryReceipts(failed.db,ref,today))
 })
 
+test('案件の確認 | 総額が同じでも税抜・税の内訳が合意と異なれば保留',async()=>{
+  for(const index of [0,1])for(const change of [
+    {subtotal:'2534',tax:'253'},{subtotal:null},{tax:null},{tax:'254.00000000000000001'},
+    {subtotal:'2533.00000000000000001'},{tax:'254e0'},{tax:'-254'},{subtotal:2533},
+  ]){
+    const source=records()
+    Object.assign(source.client_document_packets[index].snapshot,change)
+    const {db,requests}=local(source)
+    const result=await readCaseReceipts(db,'deal',today)
+    assert.equal(result.state,'held')
+    assert.equal(result.canPay,false)
+    assert.ok(!requests.some(r=>r.table==='factory_transfer_reports'))
+  }
+})
+
+test('案件の確認 | 2行の税込合算が1円違っても合意の税抜合計で一度だけ切り上げる',async()=>{
+  const source=records()
+  for(const [i,net] of [1001,1532].entries()){
+    Object.assign(source.order_agreements[0].snapshot.lines[i],{net_jpy:net,unit_jpy:net/100})
+    Object.assign(source.deal_quotes[i],{selling_price_jpy:String(net/100),total_billing_jpy:String(net)})
+    for(const p of source.client_document_packets){
+      Object.assign(p.snapshot.lines[i],{unit_jpy:String(net/100),net:String(net),gross:i?'1686':'1102'})
+      p.snapshot.tax='254.000'
+    }
+  }
+  const ok=await readCaseReceipts(local(source).db,'deal',today)
+  assert.equal(ok.state,'read')
+  assert.equal(ok.customer.invoiceJpy,2787)
+  assert.equal(ok.canPay,false)
+  for(const p of source.client_document_packets)Object.assign(p.snapshot,{subtotal:'2532',tax:'255'})
+  assert.equal((await readCaseReceipts(local(source).db,'deal',today)).state,'held')
+})
+
+test('案件の確認 | 一部だけ送金報告済みで全報告の受取が揃っても、未報告残がある',async()=>{
+  const source=records()
+  source.factory_transfer_reports.splice(1,1)
+  source.factory_bank_acknowledgments.splice(2,1)
+  const result=await readCaseReceipts(local(source).db,'deal',today)
+  assert.equal(result.state,'read')
+  assert.deepEqual(result.supplier,{currency:'USD',orders:2,unreportedOrders:0,unconfirmedReports:0,
+    agreedUsd:'20.0000',reportedUsd:'16.0001',unreportedUsd:'3.9999',receivedUsd:'16.0001',unconfirmedUsd:'0.0000'})
+  assert.equal(result.canPay,false)
+})
+
 test('案件の確認 | 1案件の顧客入金と2発注の工場受取を同時に読み、送金と立替は確定しない',async()=>{
   const source=records(),before=structuredClone(source)
   const {db,requests}=local(source)
@@ -297,7 +341,8 @@ test('案件の確認 | 1案件の顧客入金と2発注の工場受取を同時
   assert.deepEqual(view,{
     state:'read',customer:{currency:'JPY',invoiceJpy:2787,receivedJpy:1394,refundedJpy:0,netJpy:1394,
       differenceJpy:1393,pendingReports:1},
-    supplier:{currency:'USD',orders:2,unreportedOrders:0,reportedUsd:'20.0000',receivedUsd:'17.0001',unconfirmedReports:1},
+    supplier:{currency:'USD',orders:2,unreportedOrders:0,agreedUsd:'20.0000',reportedUsd:'20.0000',
+      unreportedUsd:'0.0000',receivedUsd:'17.0001',unconfirmedUsd:'2.9999',unconfirmedReports:1},
     bankDebitJpy:null,peakAdvanceJpy:null,canPay:false,
   })
   assert.deepEqual(source,before)
@@ -318,12 +363,48 @@ test('案件の確認 | 返金後に請求との差が戻る。工場の記録�
     assert.equal(view.customer.differenceJpy,1643)
     assert.equal(view.customer.refundedJpy,250)
     assert.equal(view.supplier.receivedUsd,null)
+    assert.equal(view.supplier.agreedUsd,'20.0000')
+    assert.equal(view.supplier.unreportedUsd,missing==='report'?null:'0.0000')
+    assert.equal(view.supplier.unconfirmedUsd,null)
     assert.equal(view.supplier.reportedUsd,missing==='report'?null:'20.0000')
     assert.equal(view.supplier.unreportedOrders,missing==='report'?1:0)
     assert.equal(view.supplier.unconfirmedReports,missing==='report'?1:2)
     assert.equal(view.peakAdvanceJpy,null)
     assert.equal(view.canPay,false)
   }
+})
+
+test('案件の確認 | 同じ発注の未受取・一部報告・一部受取の各残額、全額確認後も送金は許可しない',async()=>{
+  const x=records()
+  const inspect=async(reported:string,missing:string,received:string|null,pending:string|null,count:number)=>{
+    const before=structuredClone(x)
+    const view=await readCaseReceipts(local(x).db,'deal',today)
+    assert.equal(view.state,'read')
+    assert.deepEqual(view.supplier,{currency:'USD',orders:2,agreedUsd:'20.0000',
+      reportedUsd:reported,unreportedUsd:missing,receivedUsd:received,unconfirmedUsd:pending,
+      unreportedOrders:0,unconfirmedReports:count})
+    assert.deepEqual([view.canPay,view.bankDebitJpy,view.peakAdvanceJpy],[false,null,null])
+    assert.deepEqual(x,before)
+  }
+  const [part]=x.factory_bank_acknowledgments.splice(2,1)
+  await inspect('20.0000','0.0000',null,null,1)
+  x.factory_bank_acknowledgments.push(part)
+  x.factory_transfer_reports[1].amount_usd='3.9998'
+  await inspect('19.9999','0.0001','17.0001','2.9998',1)
+  x.factory_transfer_reports[1].amount_usd='3.9999'
+  x.factory_bank_acknowledgments.push(receipt('a','5','2','2.9999'))
+  x.client_payment_reports[1].status='confirmed'
+  x.client_payment_receipts.push({id:'balance',packet_id:'doc',report_id:'last',received_on:today,amount_jpy:1393})
+  x.summary[1].payment_totals={gross_jpy:'2787',net_jpy:'2787',refund_jpy:'0'}
+  await inspect('20.0000','0.0000','20.0000','0.0000',0)
+  x.factory_transfer_reports=[]
+  x.factory_bank_acknowledgments=[]
+  const empty=await readCaseReceipts(local(x).db,'deal',today)
+  assert.equal(empty.state,'read')
+  assert.deepEqual(empty.supplier,{currency:'USD',orders:2,agreedUsd:'20.0000',
+    reportedUsd:null,unreportedUsd:null,receivedUsd:null,unconfirmedUsd:null,
+    unreportedOrders:2,unconfirmedReports:0})
+  assert.equal(empty.canPay,false)
 })
 
 test('案件の確認 | 合意の差替え、担当交代、同額の訂正、返金の不整合、旧受領は内訳も保留',async()=>{
@@ -336,6 +417,8 @@ test('案件の確認 | 合意の差替え、担当交代、同額の訂正、�
   for(const change of [
     (s:Tables)=>{s.order_agreements[0].seq++},
     (s:Tables)=>{s.order_agreements[0].snapshot.revision='changed'},
+    (s:Tables)=>{s.order_agreements[0].snapshot.tax_rate=10.01},
+    (s:Tables)=>{s.client_document_packets[1].snapshot.tax='253'},
     (s:Tables)=>{s.deals[0].sales_user_id='colleague'},
     (s:Tables)=>{s.profiles[0].role='client'},
     (s:Tables)=>{s.client_payment_receipts[0].id='correction'},
@@ -356,6 +439,10 @@ test('案件の確認 | 合意の差替え、担当交代、同額の訂正、�
     (s:Tables)=>{s.client_payment_reports.push({...s.client_payment_reports[1]})},
     (s:Tables)=>{s.client_payment_receipts.push({...s.client_payment_receipts[0]})},
     (s:Tables)=>{s.deals[0].archived_at='2026-12-15'},
+    (s:Tables)=>{s.deals[0].client_id='other'},
+    (s:Tables)=>{s.factory_final_terms.push({...s.factory_final_terms[0],id:'new',version:3})},
+    (s:Tables)=>{s.factory_final_terms[1].total_usd=''},
+    (s:Tables)=>{s.factory_terms_agreements.pop()},
   ]){
     const source=records()
     change(source)

@@ -11,7 +11,7 @@ type PaymentConditions=NonNullable<AgreedTerms['payment_conditions']> & {total_j
 type Signed={id:string;deal_id:string;seq:number;status:string;revision:string;issuer:string;settlement:string;
   lines:Line[];subtotal:number;tax:number;rate:number;total:number;terms:PaymentConditions}
 type Packet={id:string;deal_id:string;client_id:string;document_type:string;status:string;agreement:string;
-  approval_packet_id:string|null;revision:string;issuer:string;total:string;terms:PaymentConditions;
+  approval_packet_id:string|null;revision:string;issuer:string;subtotal:string;tax:string;total:string;terms:PaymentConditions;
   lines:unknown;origin:unknown;replaces:unknown;reprices:unknown;carry:unknown;reissue:unknown}
 const access = 'ログイン中の担当者と案件の取引先を確認してください'
 const approval = '契約先、合意版、採用行と支払条件を確認してください'
@@ -57,7 +57,8 @@ async function assignedAgreement(db:SupabaseClient,dealId:string,selected:OrderR
     a.terms.shipment_required_jpy===expected.shipment_required_jpy &&
     a.terms.total_jpy===String(a.total) && a.terms.rounding==='half_upfront_ceil_yen',approval)
   const ref:OrderRef={dealId,clientId:deal.data.client_id,agreementId:a.id,seq:a.seq}
-  const scope={actorId,role,revision:a.revision,issuerId:a.issuer,totalJpy:a.total,lines,paymentConditions:a.terms}
+  const scope={actorId,role,revision:a.revision,issuerId:a.issuer,subtotalJpy:a.subtotal,
+    taxRate:a.rate,taxJpy:a.tax,totalJpy:a.total,lines,paymentConditions:a.terms}
   return {ref,scope}
 }
 
@@ -121,7 +122,8 @@ export async function readInvoicePackets(db:SupabaseClient,ref:OrderRef,scope:Sc
   // check of all predecessors and are outside this single-invoice reader.
   const packets=await readPages<Packet>((from,to)=>db.from('client_document_packets').select(
     'id,deal_id,client_id,document_type,status,approval_packet_id,agreement:snapshot->>agreement_id,'+
-    'revision:snapshot->>revision,issuer:snapshot->company->>id,total:snapshot->>total,terms:snapshot->payment_conditions,'+
+    'revision:snapshot->>revision,issuer:snapshot->company->>id,subtotal:snapshot->>subtotal,tax:snapshot->>tax,'+
+    'total:snapshot->>total,terms:snapshot->payment_conditions,'+
     'lines:snapshot->lines,origin:snapshot->payment_origin_packet_ids,replaces:snapshot->>replaces_packet_id,'+
     'reprices:snapshot->>reprices_invoice_id,carry:snapshot->>payment_carry_jpy,reissue:snapshot->>reissue_kind',
     {count:'exact'}).eq('deal_id',ref.dealId).eq('status','active').in('document_type',['invoice','quotation'])
@@ -131,6 +133,9 @@ export async function readInvoicePackets(db:SupabaseClient,ref:OrderRef,scope:Sc
     const p=packets.rows.find(row=>row.document_type===kind)
     check(p && id(p.id) && p.status==='active' && p.deal_id===ref.dealId && p.client_id===ref.clientId &&
       p.agreement===ref.agreementId && p.revision===scope.revision && p.issuer===scope.issuerId &&
+      // #9 rounds tax once on the signed subtotal. Per-line gross amounts
+      // are legacy figures and cannot reconstruct this invoice breakdown.
+      sameDecimal(p.subtotal,scope.subtotalJpy) && sameDecimal(p.tax,scope.taxJpy) &&
       sameDecimal(p.total,scope.totalJpy) && stableSnapshot(p.terms)===stableSnapshot(scope.paymentConditions) &&
       p.replaces===null && p.reprices===null && p.carry===null && p.reissue===null &&
       (p.origin===null || (Array.isArray(p.origin) && !p.origin.length)),approval)
@@ -207,8 +212,9 @@ function project(data:Awaited<ReturnType<typeof readEvidence>>,asOf:string){
     const terms=data.terms.filter(belongs)
     const selected=terms.find(t=>t.id===agreement?.terms_id)
     check(selected && terms.every(t=>amount(t.version,1) && t.version<=selected.version) &&
-      new Set(terms.map(t=>t.version)).size===terms.length &&
-      usd(selected.total_usd)===usd(order.unit_price_usd)*BigInt(order.quantity),evidence)
+      new Set(terms.map(t=>t.version)).size===terms.length,evidence)
+    const agreed=usd(selected.total_usd)
+    check(agreed===usd(order.unit_price_usd)*BigInt(order.quantity),evidence)
     const acks=data.receipts.filter(belongs)
     let sent=BigInt(0),received=BigInt(0),matched=0
     const reports=data.reports.filter(belongs).map(r=>{
@@ -227,8 +233,9 @@ function project(data:Awaited<ReturnType<typeof readEvidence>>,asOf:string){
       received+=credited
       return {sentOn:r.sent_on,amountUsd:formatUsdUnits(reported),receipts}
     })
-    check(matched===acks.length && sent<=usd(selected.total_usd),evidence)
-    return {orderId:order.id,currency:'USD' as const,reportedUsd:reports.length?formatUsdUnits(sent):null,
+    check(matched===acks.length && sent<=agreed,evidence)
+    return {orderId:order.id,currency:'USD' as const,agreedUsd:formatUsdUnits(agreed),
+      reportedUsd:reports.length?formatUsdUnits(sent):null,
       receivedUsd:matched?formatUsdUnits(received):null,reports}
   })
 }
@@ -260,7 +267,10 @@ export async function readFactoryReceipts(db:SupabaseClient, order:OrderRef, asO
     const request=await beginReceiptCheck(db,ref.dealId,asOf,ref)
     const orders=await request.finish()
     check(stableSnapshot(order)===stableSnapshot(ref),evidence)
-    return {state:'read' as const,orders}
+    // Keep the existing order-level response unchanged. Only the assigned
+    // case reader needs the agreed amounts to reconcile unreported balances.
+    return {state:'read' as const,orders:orders.map(({orderId,currency,reportedUsd,receivedUsd,reports})=>
+      ({orderId,currency,reportedUsd,receivedUsd,reports}))}
   }catch(error){
     const reason=error instanceof Error && [access,approval].includes(error.message)?error.message:evidence
     return {state:'held' as const,reason}

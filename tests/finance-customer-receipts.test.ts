@@ -11,7 +11,8 @@ const terms={...order100.invoice.payment_conditions,total_jpy:'2787',rounding:'h
 const line=()=>({quote_id:'q1',variant_id:'cup1',quantity:'100',quantity_unit:'個',
   unit_jpy:'25.3300',net:'2533.00',gross:'2787'})
 const packet={deal_id:dealId,client_id:clientId,status:'active',agreement:agreementId,revision:'D1',
-  total:'2787',issuer:'issuer',terms,reprices:null,carry:null,reissue:null,origin:null as null|string[],replaces:null as null|string}
+  subtotal:'2533',tax:'254',total:'2787',issuer:'issuer',terms,reprices:null,carry:null,reissue:null,
+  origin:null as null|string[],replaces:null as null|string}
 const receipt={id:'r1',report_id:'p1',packet_id:'inv',amount_jpy:300,received_on:received}
 const report={id:'p1',packet_id:'inv',amount_jpy:1394,paid_on:paid,status:'confirmed'}
 function example(){
@@ -104,6 +105,26 @@ test('the two empty source tables and explicit zero totals are distinct from a m
   }
   delete x.summary[1].payment_totals
   assert.equal((await read(x)).state,'held')
+})
+
+test('共有帳票の内訳を合意の税率と照合する。0円の税と1億円の税抜小計も確認',async()=>{
+  for(const [subtotal,rate,tax] of [[2533,0,0],[100000000,10,10000000]]){
+    const x=example(),a=x.order_agreements[0]
+    const total=subtotal+tax
+    const conditions={...terms,total_jpy:String(total),upfront_jpy:String(Math.ceil(total/2)),
+      shipment_required_jpy:String(Math.ceil(total/2))}
+    Object.assign(a,{subtotal,tax,total,rate,terms:conditions})
+    Object.assign(a.lines[0],{unit_jpy:subtotal/100,net_jpy:subtotal})
+    for(const p of x.client_document_packets){
+      Object.assign(p,{subtotal:String(subtotal),tax:String(tax)+'.00',total:String(total),terms:conditions})
+      Object.assign(p.lines[0],{unit_jpy:String(subtotal/100),net:String(subtotal),gross:String(total)})
+    }
+    const result=await read(x)
+    assert.equal(result.state,'read')
+    assert.equal(result.invoiceJpy,total)
+    x.client_document_packets[0].tax=''
+    assert.equal((await read(x)).state,'held')
+  }
 })
 
 test('stop on an unassigned deal, carry-forward, wrong edition, rejected quote, missing or contradictory amount',async()=>{

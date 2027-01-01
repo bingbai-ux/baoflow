@@ -33,7 +33,7 @@ function example(){
       lines:[{quote_id:'q',price_revision:'price',unit_jpy:25.33,quantity:100,quantity_unit:'個',net_jpy:2533}]}}],
     client_document_packets:['quotation','invoice'].map(kind=>({id:kind,...owner,status:'active',document_type:kind,
       approval_packet_id:kind==='invoice'?'quotation':null,snapshot:{agreement_id:ref.agreementId,revision:'rev',
-        company:{id:'issuer'},total:'2787',payment_conditions:{...terms},
+        company:{id:'issuer'},subtotal:'2533',tax:'254',total:'2787',payment_conditions:{...terms},
         lines:[{quote_id:'q',variant_id:'cup',unit_jpy:'25.330',net:'2533',quantity:'100',quantity_unit:'個'}]}})),
     client_document_responses:[{packet_id:'quotation',decision:'approved'}],
     factory_purchase_orders:[{id:'po',...deal,status:'ordered',factory_id:'factory',source_quote_id:'q',quantity:100,
@@ -141,7 +141,7 @@ test('201便の最終ページ、64便ごとの個別記録を両回照合。途
   Object.assign(a.lines[0],{quantity:300,net_jpy:7599})
   for(const p of x.client_document_packets){
     p.snapshot.payment_conditions={...a.payment_conditions}
-    p.snapshot.total='8359'
+    Object.assign(p.snapshot,{subtotal:'7599',tax:'760',total:'8359'})
     Object.assign(p.snapshot.lines[0],{quantity:'300',net:'7599'})
   }
   x.deal_quotes[0].quantity=x.factory_purchase_orders[0].quantity=x.factory_purchase_orders[0].snapshot.quantity=300
@@ -173,6 +173,7 @@ test('未認証、別権限・担当・法人・合意、取下げ、発注取�
     x=>x.deals[0].client_id='other',x=>x.deals[0].archived_at=today,x=>x.deals[0].simple_status='cancelled',
     x=>x.order_agreements[0].seq++,x=>x.order_agreements[0].status='cancelled',
     x=>x.client_document_packets[1].status='superseded',x=>x.client_document_responses[0].decision='revision_requested',
+    x=>Object.assign(x.client_document_packets[1].snapshot,{subtotal:'2534',tax:'253'}),
     x=>x.factory_purchase_orders[0].status='cancelled',x=>x.factory_purchase_orders[0].snapshot.variant_id='other',
     x=>x.factory_purchase_orders[0].snapshot.agreement_revision='new',x=>x.factory_purchase_orders[0].factory_id='other',
     x=>x.deal_quotes[0].price_revision='old',x=>x.deal_quotes[0].spec_revision='other',
