@@ -1,10 +1,10 @@
 import { sameProduct } from '../contracts/catalog'
 import type { OrderRef } from '../contracts/operations'
-import type { ClientScope } from '../contracts/work'
+import type { ClientScope, LeadRef, StaffScope } from '../contracts/work'
 import { validQuantity } from '../process/offer-format'
 import { sameBuyer, stableStamp } from './checkout'
 import { confirmedReorderLine, type ReorderRecords } from './confirmed-line'
-import { requestNumber } from './draft'
+import { isRecord, requestNumber } from './draft'
 import type { AgreedLine } from './history'
 import { portalBuyerSql, portalOrderSql, type PortalPublications } from './portal-originals'
 
@@ -25,6 +25,17 @@ export interface ConfirmedReorderSources extends Pick<PortalPublications,'ownerD
   agreedLine(sql:Sql,buyer:ClientScope,ref:OrderRef):Promise<Snapshot<Signed>|null>
 }
 
+export type ConfirmedReorderQuery=Readonly<{
+  viewer:StaffScope;owner:StaffScope;lead:LeadRef;requestId:string;dealId:string;evidenceVersion:number
+}>
+// Server-only appointment reader. An administrator requires a separate
+// explicit assignment for this owner and intake edition. Revoke on any
+// transfer, withdrawal or change of scope, including change then restore.
+export type ConfirmedReorderResolver=(query:ConfirmedReorderQuery)=>Promise<Readonly<{
+  subject:ConfirmedReorderQuery;buyer:ClientScope;repeat:OrderRef
+  source:ConfirmedReorderSources;invalidated:AbortSignal
+}>|null>
+
 function check(ok:unknown):asserts ok{if(!ok)throw Error('元の注文と再注文の確定明細を照合できません')}
 function key({clientId,dealId,agreementId,seq}:OrderRef){
   check([clientId,dealId,agreementId].every(requestNumber)&&validQuantity(seq))
@@ -33,12 +44,16 @@ function key({clientId,dealId,agreementId,seq}:OrderRef){
 
 // The buyer connection reads one case at a time. Carry both issuers'
 // invalidation signals across the two authenticated reads and into the join.
-export async function readConfirmedReorderPair(owner:ClientScope,repeatRef:OrderRef,source:ConfirmedReorderSources|null){
+export async function readConfirmedReorderPair(owner:ClientScope,repeatRef:OrderRef,source:ConfirmedReorderSources|null,
+  appointment?:Readonly<{dealId:string;current:()=>void}>){
   try{
     if(typeof window!=='undefined'||!source||owner.role!=='client'||!requestNumber(owner.actorId))return null
     const buyer=Object.freeze({role:owner.role,actorId:owner.actorId,clientId:owner.clientId})
     const signals:AbortSignal[]=[],checks:(()=>boolean)[]=[]
-    const active=()=>check(sameBuyer(owner,buyer)&&checks.every(test=>test()))
+    const active=()=>{
+      appointment?.current()
+      check(sameBuyer(owner,buyer)&&checks.every(test=>test()))
+    }
     function pin<T>(page:Snapshot<T>|null){
       check(page&&page.invalidated instanceof AbortSignal&&!page.invalidated.aborted)
       const {invalidated}=page,record=structuredClone(page.record),stamp=stableStamp([record])
@@ -47,23 +62,28 @@ export async function readConfirmedReorderPair(owner:ClientScope,repeatRef:Order
       return record
     }
     const read=async(ref:OrderRef,repeated:boolean)=>{
+      active()
       check(ref.clientId===buyer.clientId)
       let verified=false
       const result=await source.ownerDb(buyer,async sql=>{
         active()
         const params=[ref.dealId,buyer.clientId,buyer.actorId]
         const {rows}=await sql.query<Approval>(portalBuyerSql,params)
+        active()
         const approval=rows[0]
         check(rows.length===1&&approval.actorId===buyer.actorId&&approval.clientId===buyer.clientId&&
           approval.sourceId===ref.dealId&&approval.agreementId===ref.agreementId)
         let from:OrderRef|null=null
         if(repeated){
           const link=pin(await source.selfOrder(sql,buyer,ref))
+          active()
           check(link.channel==='self'&&sameBuyer(link.buyer,buyer)&&stableStamp([key(link.ref)])===stableStamp([ref]))
           from=key(link.from)
           check(from.clientId===buyer.clientId&&from.dealId!==ref.dealId&&from.agreementId!==ref.agreementId)
+          if(appointment)check(appointment.dealId===ref.dealId||appointment.dealId===from.dealId)
         }
         const lines=await sql.query<{records:ReorderRecords}>(portalOrderSql,params)
+        active()
         check(lines.rows.length===1)
         const {records}=lines.rows[0]
         const {product,line,ref:signed}=pin(await source.agreedLine(sql,buyer,ref))
@@ -92,4 +112,42 @@ export async function readConfirmedReorderPair(owner:ClientScope,repeatRef:Order
     const invalidated=AbortSignal.any(signals)
     return {initial:{...initial,from:null,invalidated},repeat:{...repeat,from:repeat.from,invalidated}}
   }catch{return null}
+}
+
+// No buyer, order or source is selected by the case caller. Reuse the
+// buyer-side agreement reads and carry their lifetime into both staff desks.
+export function createConfirmedReorderReader(resolve:ConfirmedReorderResolver|null){
+  return async(query:ConfirmedReorderQuery)=>{
+    try{
+      if(typeof window!=='undefined'||!resolve)return null
+      const {viewer,owner,lead,requestId,dealId,evidenceVersion}=query
+      check(isRecord(query,['viewer','owner','lead','requestId','dealId','evidenceVersion'])&&
+        isRecord(viewer,['role','actorId'])&&isRecord(owner,['role','actorId'])&&
+        isRecord(lead,['clientId','contactId','leadId','version'])&&
+        [viewer.actorId,owner.actorId,lead.clientId,lead.leadId,lead.contactId,requestId,dealId].every(requestNumber)&&
+        validQuantity(lead.version)&&validQuantity(evidenceVersion)&&owner.role==='sales'&&
+        (viewer.role==='sales'?viewer.actorId===owner.actorId:viewer.role==='admin'&&viewer.actorId!==owner.actorId))
+      const selected=Object.freeze({viewer:Object.freeze({...viewer}),owner:Object.freeze({...owner}),
+        lead:Object.freeze({...lead}),requestId,dealId,evidenceVersion})
+      const stamp=stableStamp([selected])
+      const assignment=await resolve(selected)
+      check(assignment)
+      const {buyer,repeat,source,invalidated}=assignment
+      check(invalidated instanceof AbortSignal&&!invalidated.aborted&&
+        buyer.clientId===selected.lead.clientId&&repeat.clientId===buyer.clientId)
+      const {ownerDb,selfOrder,agreedLine}=source
+      const original=stableStamp([buyer,repeat])
+      const current=()=>check(assignment.invalidated===invalidated&&!invalidated.aborted&&
+        assignment.source===source&&source.ownerDb===ownerDb&&source.selfOrder===selfOrder&&
+        source.agreedLine===agreedLine&&stamp===stableStamp([query])&&stamp===stableStamp([assignment.subject])&&
+        original===stableStamp([assignment.buyer,assignment.repeat]))
+      current()
+      const pair=await readConfirmedReorderPair(buyer,repeat,source,{dealId,current})
+      current()
+      if(!pair)return null
+      const live=AbortSignal.any([invalidated,pair.initial.invalidated,pair.repeat.invalidated])
+      if(live.aborted)return null
+      return {initial:{...pair.initial,invalidated:live},repeat:{...pair.repeat,invalidated:live}}
+    }catch{return null}
+  }
 }

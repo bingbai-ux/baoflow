@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {confirmedReorderLine,type ReorderRecords} from '../src/lib/commerce/confirmed-line'
-import {readConfirmedReorderPair} from '../src/lib/commerce/confirmed-reorders'
-import {buyer,order100,paperCup,priceBook} from './fixtures/standard-cup'
+import {createConfirmedReorderReader,readConfirmedReorderPair,type ConfirmedReorderQuery,
+  type ConfirmedReorderSources} from '../src/lib/commerce/confirmed-reorders'
+import {buyer,lead,order100,paperCup,priceBook,sales} from './fixtures/standard-cup'
 import {confirmedReorderExample,originalLine,saved} from './fixtures/commerce-confirmed-reorders'
 
 const {expected,id,revision,purchaseId,factoryId,variantId,tier,option}=originalLine
@@ -114,4 +115,84 @@ test('本人の再注文は別々に確定した2つの単一明細と自力注�
   control.withdraw=true
   assert.equal(await read(),null)
   assert.ok(joined.initial.invalidated.aborted&&joined.repeat.invalidated.aborted)
+})
+
+test('営業本人と個別に任命済みの管理者だけが初回または再注文から同じ2件を照会',async()=>{
+  const f=confirmedReorderExample()
+  const manager={role:'admin',actorId:id(246)} as const
+  const assigned={owner:sales,lead,requestId:id(247),evidenceVersion:2}
+  const personal={...assigned,viewer:sales,dealId:f.second.dealId}
+  const accounting={...assigned,viewer:manager,dealId:f.first.dealId}
+  const duty=new AbortController()
+  let subjects:ConfirmedReorderQuery[]=[structuredClone(personal)]
+  let calls=0
+  const read=createConfirmedReorderReader(async query=>{
+    calls++
+    const subject=subjects.find(row=>row.viewer.actorId===query.viewer.actorId)
+    return subject?{subject,buyer:f.buyer,repeat:f.second,source:f.source,invalidated:duty.signal}:null
+  })
+  assert.equal(await createConfirmedReorderReader(null)(personal),null)
+  assert.equal(await read({...personal,viewer:{...sales,actorId:id(248)}}),null)
+  assert.equal(await read({...accounting,owner:manager}),null)
+  assert.equal(calls,0)
+  assert.equal(await read(accounting),null)
+  const pair=await read(personal)
+  assert.ok(pair)
+  assert.deepEqual([pair.initial.ref,pair.repeat.ref,pair.repeat.from],[f.first,f.second,f.first])
+  subjects.push(structuredClone(accounting))
+  const report=await read(accounting)
+  assert.ok(report)
+  assert.deepEqual(report.repeat.line,pair.repeat.line)
+  for(const change of [{owner:{...sales,actorId:id(249)}},{requestId:id(250)},{evidenceVersion:3},
+    {lead:{...lead,version:2}},{lead:{...lead,contactId:id(251)}},{dealId:f.second.dealId}]){
+    assert.equal(await read({...accounting,...change}),null)
+  }
+  const other={...accounting,lead:{...lead,clientId:id(252)}}
+  const unrelated={...accounting,dealId:id(253)}
+  for(const query of [other,unrelated]){
+    subjects=[structuredClone(query)]
+    assert.equal(await read(query),null)
+  }
+  subjects=[structuredClone(personal)]
+  f.control.assigned=false
+  assert.equal(await read(personal),null)
+  f.control.assigned=true
+  duty.abort()
+  assert.ok(pair.initial.invalidated.aborted&&report.repeat.invalidated.aborted)
+  assert.equal(await read(personal),null)
+})
+
+test('閲覧任命・対象版を途中で差し替えられず、成約側の撤回も両明細を失効させる',async()=>{
+  const f=confirmedReorderExample()
+  const query={viewer:sales,owner:sales,lead,requestId:id(254),dealId:f.first.dealId,evidenceVersion:1}
+  const duty=new AbortController()
+  const subject=structuredClone(query)
+  let changed=()=>{},lines=0
+  const source:ConfirmedReorderSources={...f.source,
+    async selfOrder(...args){
+      const origin=await f.source.selfOrder(...args)
+      changed()
+      return origin
+    },
+    async agreedLine(...args){lines++;return f.source.agreedLine(...args)},
+  }
+  const read=createConfirmedReorderReader(async()=>({subject,buyer,repeat:f.second,source,invalidated:duty.signal}))
+  changed=()=>{subject.evidenceVersion++}
+  assert.equal(await read(query),null)
+  assert.equal(lines,0)
+  subject.evidenceVersion=query.evidenceVersion
+  changed=()=>{}
+  const result=await read(query)
+  assert.ok(result)
+  assert.equal(lines,2)
+  changed=()=>duty.abort()
+  assert.equal(await read(query),null)
+  assert.equal(lines,2)
+  const current=createConfirmedReorderReader(async()=>({subject,buyer,repeat:f.second,source:f.source,
+    invalidated:new AbortController().signal}))
+  const latest=await current(query)
+  assert.ok(latest)
+  f.earlier.abort()
+  assert.ok(latest.initial.invalidated.aborted&&latest.repeat.invalidated.aborted)
+  assert.equal(await current(query),null)
 })
