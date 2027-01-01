@@ -333,7 +333,7 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
   const assertInitial=requireFact
   const {customerWorkspace}=await import('../src/lib/portal/customer-workspace.ts')
   const {initialCupQuotationFixture}=await import('./fixtures/product-initial.ts')
-  const {readInitialCupProof}=await import('../src/lib/product/initial-proof.ts')
+  const {readInitialCupProof,readInitialCupRelease}=await import('../src/lib/product/initial-proof.ts')
   const {bindCupCatalog,readAdoptedCup}=await import('../src/lib/product/catalog-adoption.ts')
   const {clientId,actorId}=buyer
   const workspace=await customerWorkspace(session)
@@ -345,8 +345,8 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
   const selection={buyer,dealId,lastActivityAt:selected[0].last_activity_at}
   // One issue for this buyer. The supplier and the purchase reviewer each
   // retain their own copy before the first checkout read.
-  const quoteId=randomUUID(),priceRevision=randomUUID()
-  const cup=await initialCupQuotationFixture(selection,{quoteId,priceRevision})
+  const quoteId=randomUUID(),priceRevision=randomUUID(),factoryReviewId=randomUUID()
+  const cup=await initialCupQuotationFixture(selection,{quoteId,priceRevision,factoryReviewId})
   // Separate synthetic staff login. Only the retained selection is shared
   // with the customer-side proof. The buyer cannot select a staff reader.
   const assigned=cup.source.quotation
@@ -389,7 +389,6 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     const {factoryId}=factory
     requireFact(sku===paperCup.sku&&packing.unitsPerCarton===carton.unitsPerCarton&&
       same(packing,factory.packing)&&packing.packingRevision===packingRevision,'initial adoption and carton')
-    const factoryReviewId=randomUUID()
     const basis=reference=>/** @type {const} */({kind:'approved',reference:'exercise-initial-'+reference})
     const tier=priceBook.tiers.find(entry=>entry.quantity===100)
     assertInitial(tier?.grossJpy===2787&&tier.unit===product.unit&&tier.quantity>=minimumUnits,'synthetic initial tier')
@@ -589,9 +588,11 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
       }
       /** @type {import('../src/lib/commerce/checkout-issuer.ts').InitialPublicationAuthority | null} */
       const authority=issued?{
-        async proof(sql,owner,id,selected){
+        async release(sql,owner,id,selected){
           bound(sql,owner,id)
-          return readInitialCupProof(login,id,cup.source,selected)
+          // Pass the factory review chosen by the original purchase approval.
+          // Only the assigned product reader can resolve its print proof.
+          return readInitialCupRelease(login,id,cup.source,selected)
         },
         async issuance(sql,owner,id){
           bound(sql,owner,id)
@@ -664,7 +665,13 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     }
     requireFact([newAnswer,newShipping,rerouted,readopted].every(p=>p.count()===1),
       'each changed supply, address and adoption was independently read')
-    const reviewedLine={factoryId,quoteId,priceRevision,quantity:tier.quantity}
+    const reviewedLine={factoryId,factoryReviewId,quoteId,priceRevision,quantity:tier.quantity}
+    const approvedCup=await readInitialCupRelease(session,dealId,cup.source,reviewedLine)
+    assertInitial(approvedCup&&same(approvedCup.product,product)&&same(approvedCup.factory,factory)&&
+      approvedCup.minimumUnits===minimumUnits&&approvedCup.factoryReviewId===factoryReviewId&&
+      !('factoryReviewId' in approvedCup.proof),'only the selected supply can certify the buyer proof')
+    requireFact(!await readInitialCupRelease(session,dealId,cup.source,{...reviewedLine,factoryReviewId:randomUUID()}),
+      'a different factory review cannot authorize the selected quotation')
     requireFact(await readInitialCupProof(session,dealId,cup.source,{...reviewedLine,quoteId:randomUUID()})===null&&
       !confirmed.length,'another quote at the same price cannot reuse the inspection')
     const initial=withIssuer(session)

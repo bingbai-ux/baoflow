@@ -63,7 +63,7 @@ export async function verifyInstalments({staff,client,foreign,dealId,company,dat
   const lender={source:'synthetic',lenderId:'demo-finance',publisherId:'demo-contract',key:binding,status:'approved',
     validFrom:new Date(nowMs-60000).toISOString(),validUntil:expiresAt}
   const schedule={source:'synthetic',lenderId:'demo-finance',publisherId:'demo-schedule',key:structuredClone(binding),payer:'customer',
-    offer:{status:'confirmed',selections:structuredClone(financing.selections),currency:'JPY',expiresAt,
+    offer:{source:'synthetic',terms:structuredClone(terms),status:'confirmed',selections:structuredClone(financing.selections),currency:'JPY',expiresAt,
       principalJpy:2787,customerFeeJpy:60,count:3,totalJpy:2847,
       payments:financing.dueDates.map(dueOn=>({dueOn,amountJpy:949}))}}
   let appointment=new AbortController(),agreement=new AbortController(),release=new AbortController()
@@ -138,6 +138,11 @@ export async function verifyInstalments({staff,client,foreign,dealId,company,dat
   release.abort()
   release=new AbortController()
   schedule.key=structuredClone(binding)
+  check((await inspect(view.tag)).state==='changed'&&(await inspect()).state==='held',
+    'reissuing the wrapper cannot update the original schedule')
+  release.abort()
+  release=new AbortController()
+  schedule.offer.terms=structuredClone(terms)
   schedule.offer.payments[2].dueOn=financing.dueDates[2]=date(91)
   check((await inspect(view.tag)).state==='changed','same total new date')
   const currentView=await inspect()
