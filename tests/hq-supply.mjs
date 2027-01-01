@@ -438,21 +438,36 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
   held(await read(daily))
   const monthly=approval(trial.state.current)
   check(first[0]&&same(first,await confirmed(monthly,30,300)),'one rate across two independently approved editions')
-  let chosen
+  let chosen,latest=revised
   if(compare){
     check((await compare.compare(prior.version)).state==='blocked','old comparison version rejected after stock correction')
     chosen=await choose(revised)
     check(same(prior.estimate,chosen.estimate)&&trial.writes===2,'one saved quantity, no write from either comparison')
+    const other=await second({kind:'read'})
+    visible(other,revised.usage)
+    latest=await second({...share('day','20'),version:other.version})
+    visible(latest,{period:'day',text:'20'})
+    held(await read(monthly))
+    check((await compare.compare(chosen.version)).state==='blocked','another login changed the estimate')
+    const fresh=await compare.read()
+    visible(fresh,latest.usage)
+    const next=await compare.compare(fresh.version)
+    const row=next.rows?.[0]
+    check(next.state==='comparison'&&next.demand.required===1200&&row?.coverage.days===5&&
+      row.goodsGrossJpy===3300&&row.packing.cartons===5&&row.serviceNetJpy.storage===1200&&
+      row.totalJpy===compare.base.rows[0].totalJpy,'same 100-unit quote and storage after a change to 20 per day')
+    chosen={version:fresh.version,estimate:next}
   }
-  const withdrawn=await buyer({kind:'withdraw',version:revised.version})
+  const withdrawn=await buyer({kind:'withdraw',version:latest.version})
   visible(withdrawn,null)
   held(await read(monthly))
-  check(trial.state.expected.revision===3&&trial.state.current===null&&trial.writes===3,'no retained customer quantity after withdrawal')
+  const expectedWrites=live?4:3
+  check(trial.state.expected.revision===expectedWrites&&trial.state.current===null&&trial.writes===expectedWrites,'no retained customer quantity after withdrawal')
   if(live){
     visible(await buyer({kind:'read'}),null)
     visible(await compare.read(),null)
     check((await compare.compare(chosen.version)).state==='blocked'&&same(await compare.compare(null),compare.base)&&
-      trial.writes===3,'withdrawn input held, no declaration needed to view storage')
+      trial.writes===expectedWrites,'withdrawn input held, no declaration needed to view storage')
     if(inspectTrial){
       // No grant, permission or declaration is offered to this portal.
       // Only the independent assignment can select the salesperson's login.
@@ -509,7 +524,7 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
     held(await buyer({kind:'read'}))
     check(trial.consulted===before,'same inventory ID after repacking cannot read the former declaration')
     check((await compare.compare(null)).state==='quote','changed adoption also stops the independent selling comparison')
-    console.log('PASS HQ stock comparison / assigned product and carton, concurrent changes denied. Corrected 10 daily to 300 monthly on the same 20-unit carton. 600 over two months. Five cartons on the quote. Withdrawal leaves the estimate without usage. No purchase right.')
+    console.log('PASS HQ stock comparison / assigned product and carton, concurrent changes denied. 10 daily to 300 monthly to 20 daily. 600 then 1200 over two months. Five cartons on the quote. Withdrawal leaves the estimate without usage. No purchase right.')
     console.log('PASS HQ buyer usage / assigned PO selected from signed stock, separate staff and company held. Lost reply, revised, withdrawn. Item still readable without price, changed pack held before lookup.')
   }
   console.log(live?'PASS HQ same-day declaration / 40 received, 10 posted, 30 available. 10/day = 300/month, prior close unknown. Review only.':

@@ -240,8 +240,19 @@ export async function verifyOrderStock({staff,colleague,client,foreign,orderId,c
   const movement=await read(staff.from('inventory_transactions').select('id,quantity_delta')
     .eq('item_id',item).eq('tx_type','outbound').single(),'one posted outbound')
   check(movement.quantity_delta===-10,'only the requested ten left inventory')
+  // Only read the signed agreement and the existing factory order. The
+  // separate comparison quote cannot replace either or add a PO here.
+  const signed=async()=>Promise.all([
+    read(staff.from('order_agreements').select('id,seq,status,snapshot').eq('deal_id',dealId)
+      .eq('status','agreed').single(),'agreed before and after the buyer lookup'),
+    read(staff.from('factory_purchase_orders').select('id,source_quote_id,status,quantity,snapshot')
+      .eq('deal_id',dealId).single(),'one original order for this deal'),
+  ])
+  const retained=await signed()
+  check(retained[0].id===agreementId&&retained[1].id===orderId&&retained[1].quantity===100,'signed purchase for 100 units')
   await verifySupply(posted,{movementId:movement.id,requestId:header.id})
-  check(same(posted,await snapshot()),'forecast must not change stock')
+  check(same(posted,await snapshot())&&same(retained,await signed()),'forecast must not change stock or the agreed order')
+  console.log('PASS HQ P1 / signed agreement and single original PO for 100 units unchanged after estimate, amendment and withdrawal.')
   console.log('PASS HQ purchase supply / isolated login and PO 100, direct 60, received 40, dispatched 10.'+
     ' Synthetic next close, grant, count 30, POS 8, tentative arrival cleared. Review only.')
   held(await estimate())
