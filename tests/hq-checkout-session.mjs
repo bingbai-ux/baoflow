@@ -901,6 +901,17 @@ export async function verifyCustomerIssuer(ctx,buyer,session,first,after,origina
   requireFact(confirmed.issued?.requestId===receipt&&confirmed.issued.status==='accepted'&&
     confirmed.draft?.requestId===receipt&&same(confirmed.draft.lines,[terms.expected])&&
     confirmed.draft.dealId===assignment.dealId&&confirmed.edition===prior.edition,'paired confirmation')
+  // A persisted pair is not the second order used for channel reporting.
+  // Run #18's assigned-buyer lookup on both cases under this same login.
+  await inSession(async db=>{
+    requireFact(await db.query(start(assignment,true),'channel login')===true,'buyer channel account')
+    await lockedBuyer(db,assignment,first)
+    const target=boundStatement(portalBuyerSql,{...assignment,sourceId:confirmed.draft.dealId})
+    requireFact(await db.query('select not exists('+target+')','repeat agreement')===true,
+      'no second approved buyer order behind the confirmation')
+    requireFact(await db.query('commit;select true','close channel read')===true,'read only')
+  })
+  console.log('PASS HQ channel / one signed buyer approval. The paired reorder receipt has no second delivered agreement.')
   requireFact(!(await session.auth.signOut({scope:'local'})).error,'initial sign out')
   requireFact((await open(foreign).receipt()).state==='held','different login')
   const client=await loginAgain()
