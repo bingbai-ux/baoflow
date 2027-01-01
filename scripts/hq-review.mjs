@@ -215,8 +215,10 @@ try{
       // transport on the ordinary business or purchase inspection.
       checks.push(['creative-entry','src/app/(main)/deals/[id]/page.tsx',
         '239211d86c88036ef43351a4efc5034706a2d895','8788aff789fd7300415cb7e946ffa8b405d452d6'])
+      checks.push(['creative-material','tests/fixtures/growth-creative-pg.ts',
+        'd048622f8d05c67a79d4a43ec9bad2d2043d111f','15260d0eaf93349eff88496373df81d57ad727e0'])
       checks.push(['creative-auth','tests/growth-postgres.integration.mjs',
-        '9a3bc36182a236de59fd9b6736a84404cb6ce3c0','89a44e5bd24479092b9587167bf9adcb7b6dcf63'])
+        '3989411d3f5f1bb5f4468524b3e611df0fee302f','0d9c56753471689a3c5b1bdaaddff8cf7dd8f654'])
     }
     if(collections){
       // Only this isolated review supplies a synthetic payment reader.

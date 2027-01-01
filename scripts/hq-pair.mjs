@@ -554,6 +554,7 @@ function supplyExample(){
 }
 
 const content=film?filmExample():supply?supplyExample():accounts?original.slice(0,original.indexOf("test('合成紙カップ2規格"))+adminCase():
+  operationsScreen?example.replace('合成紙カップ2規格の個別校正と両便検収','既存案件で引取前の担当作業と停止を照合'):
   referral?example.replace('合成紙カップ2規格の個別校正と両便検収','紹介条件の登録と取消を案件から商談履歴まで確認'):
   business?example+'\n'+adminCase():example
 const generated=[[file,content]]

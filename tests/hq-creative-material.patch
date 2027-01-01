@@ -1,0 +1,30 @@
+diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creative-pg.ts
+--- a/tests/fixtures/growth-creative-pg.ts
++++ b/tests/fixtures/growth-creative-pg.ts
+@@ -311,5 +311,7 @@
+         },
+       }
+-      const inspect=()=>connection(admin,reviewer,updated,assets).desk.materials(dealId)
++      const {prepareCupMaterials}=await import('../hq-creative-material.mjs')
++      const cup=await prepareCupMaterials(product,active,originals,assets)
++      const inspect=(reader=assets)=>connection(admin,reviewer,updated,reader).desk.materials(dealId)
+       const restrictions={canPrint:false,canReuse:false,canSpend:false,canOrder:false,canPublish:false,canContact:false}
+       const denied={...restrictions,state:'hold'}
+@@ -317,7 +319,9 @@
+       assert.deepEqual(await connection(operator,sales,updated,assets).desk.materials(dealId),denied)
+       assert.equal(fileReads,0)
+-      assert.deepEqual(await inspect(),{...restrictions,state:'available',use:'internal-review',
++      assert.deepEqual(await inspect(cup.reader),{...restrictions,state:'available',use:'internal-review',
+         adoptedRevision:current.lead.version,validUntil,materials:[
+           {kind:'photo',revision:2},{kind:'video',revision:1},{kind:'3d',revision:3}]})
++      await cup.verify(inspect,denied)
++      assert.equal(fileReads,1)
+       replaced=true // Same metadata, different bytes in private storage.
+       assert.deepEqual(await inspect(),denied)
+@@ -326,5 +330,5 @@
+       assert.deepEqual(await inspect(),denied)
+       assert.equal(fileReads,2)
+-      assert.deepEqual(requestedBy,[sales.actorId,reviewer.actorId,reviewer.actorId,reviewer.actorId])
++      assert.deepEqual(requestedBy,[sales.actorId,...Array(6).fill(reviewer.actorId)])
+       // Remember only the file edition already checked in this case. Never
+       // reuse the reviewer's grant or choose a different file by recency.
