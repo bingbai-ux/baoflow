@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { assignedCrmTarget } from '../../src/lib/growth/crm-account'
 import { createSalesPartner, type SalesPartnerSource } from '../../src/lib/growth/partner-orders'
 import type { Term } from '../../src/lib/leads/lead'
-import { facts, id, reviewer } from './growth'
+import { director, facts, id, reviewer } from './growth'
 import type { ExerciseDB } from './growth-archive'
 import type { CrmCommands } from './growth-crm-save'
 import { order100, paperCup, sales } from './standard-cup'
@@ -20,6 +21,41 @@ export async function seedPartnerDocuments(db:ExerciseDB,dealId:string){
          and c.term_revision=1 and not c.quoted and not c.agreed) as ok`,
   [sales.actorId,dealId,order100.clientId])
   assert.deepEqual(ready.rows,[{ok:true}])
+  return (await insertDocuments(db,dealId,order100.offerId,order100.agreementId)).revision
+}
+
+// The creative case has no referral contract or test_growth archive. Use its
+// actual revised adoption as a separate guard. Never reuse either comparison
+// order's agreement number or leave the historical documents behind.
+export async function withCreativeDocuments(db:ExerciseDB,dealId:string,requestId:string,seal:string,
+  run:(docs:Awaited<ReturnType<typeof insertDocuments>>)=>Promise<void>){
+  assert.equal(process.env.BAO_TEST_STACK,'isolated')
+  assert.deepEqual(process.argv.slice(2),['--creative-revision'])
+  await db.exec('begin isolation level read committed')
+  try{
+    const ready=await db.query<{ok:boolean}>(`select current_user='postgres' and auth.uid()=$1 and exists(
+      select 1 from public.deals d join public.sales_lead_cases c on c.deal_id=d.id
+        join bao_jobs.work j on j.owner_id=d.sales_user_id and j.kind='draft' and j.request_id=$4
+        join bao_jobs.work root on root.source_id=j.source_id and root.owner_id=j.owner_id
+          and root.kind='draft' and root.request_id::text=j.creative_archive->>'rootId'
+      where d.id=$2 and d.client_id=$3 and d.sales_user_id=auth.uid() and c.term_revision is null
+        and not (c.quoted or c.agreed or c.mismatched or c.archived or c.missing_evidence)
+        and j.status='done' and j.result_id=j.request_id and root.revision<j.revision
+        and j.creative_archive->>'dealId'=d.id::text and j.creative_archive->>'directorId'=$5
+        and j.creative_archive->>'reviewerId'=$6 and j.creative_archive#>>'{copy,assessment,decision}'='recommend'
+        and root.creative_archive#>>'{link,stage}'='adopted'
+        and root.creative_archive#>>'{link,edition,seal}'=$7
+        and root.creative_archive#>>'{link,edition,requestId}'=j.request_id::text) as ok`,
+    [sales.actorId,dealId,order100.clientId,requestId,director.actorId,reviewer.actorId,seal])
+    assert.deepEqual(ready.rows,[{ok:true}])
+    await run(await insertDocuments(db,dealId,randomUUID(),randomUUID()))
+  }finally{await db.exec('rollback')}
+  const after=await db.query(`select 1 from public.order_agreements where deal_id=$1
+    union all select 1 from public.price_offers where deal_id=$1`,[dealId])
+  assert.deepEqual(after.rows,[])
+}
+
+async function insertDocuments(db:ExerciseDB,dealId:string,offerId:string,agreementId:string){
   const product=id(701),variant=id(702),quote=id(703)
   await db.query('insert into public.deal_products(id,deal_id,product_no,description) values($1,$2,1,$3)',
     [product,dealId,paperCup.name])
@@ -42,13 +78,13 @@ export async function seedPartnerDocuments(db:ExerciseDB,dealId:string){
     contact_name,contact_email,created_by,decided_at,expires_at)
     select d.id,$2,1,gen_random_uuid()::text,'approved',$3::jsonb,$4::jsonb,
     c.name,c.email,auth.uid(),now(),now()+interval '1 day' ${recipient}`,
-  [dealId,order100.offerId,{revision,items:[{product_id:product,options:[line]}]},[quote]])
+  [dealId,offerId,{revision,items:[{product_id:product,options:[line]}]},[quote]])
   await db.query(`insert into public.order_agreements(deal_id,id,seq,invoice_number,token,status,issue_date,
     due_date,snapshot,contact_name,contact_email,created_by,agreed_at,expires_at)
     select d.id,$2,1,d.deal_code||'-I1',gen_random_uuid()::text,'agreed',current_date,current_date+1,
     $3::jsonb,c.name,c.email,auth.uid(),now(),now()+interval '1 day' ${recipient}`,
-  [dealId,order100.agreementId,{...order100.invoice,revision,lines:[line]}])
-  return revision
+  [dealId,agreementId,{...order100.invoice,revision,lines:[line]}])
+  return {revision,offerId,agreementId,quote,price_revision}
 }
 
 // Back under the salesperson's role, compare that one order with *separate*

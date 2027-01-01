@@ -1,4 +1,4 @@
-import type { ApprovedOrder } from '../contracts/operations'
+import type { ApprovedOrder, OrderRef } from '../contracts/operations'
 import { staffForLeads } from '../leads/repository'
 import type { InvoiceLine } from '../process/invoice-format'
 import { validQuantity } from '../process/offer-format'
@@ -51,6 +51,9 @@ const documents=`
      and (public.phase1_lead_evidence(l.id,l.client_id,null,null)->>'revision')::integer=$8
      and current_setting('transaction_isolation')='read committed' limit 2`
 
+const lineKey=({quote_id,price_revision,quantity,quantity_unit,unit_jpy,net_jpy}:Line)=>
+  stableRecord([quote_id,price_revision,quantity,quantity_unit,unit_jpy,net_jpy])
+
 function adopted(doc:Document){
   const {lines,selected,choices}=doc
   if(!Array.isArray(lines)||!lines.length||!Array.isArray(selected)||!Array.isArray(choices)||
@@ -58,22 +61,39 @@ function adopted(doc:Document){
   const remaining=new Set(choices)
   if(remaining.size!==choices.length)return false
   let net=0
-  const key=({quote_id,price_revision,quantity,quantity_unit,unit_jpy,net_jpy}:Line)=>
-    stableRecord([quote_id,price_revision,quantity,quantity_unit,unit_jpy,net_jpy])
   const expected=new Set<string>()
   for(const group of selected){
     if(!Array.isArray(group)||group.length!==1)return false
-    expected.add(key(group[0]))
+    expected.add(lineKey(group[0]))
   }
   for(const line of lines){
     if(!canonicalId(line.quote_id)||!line.price_revision||!canonicalId(line.price_revision)||
       !validQuantity(line.quantity)||!isQuantityUnit(line.quantity_unit)||
       !Number.isFinite(line.unit_jpy)||line.unit_jpy<=0||
       !Number.isSafeInteger(line.net_jpy)||line.net_jpy<=0||
-      !remaining.delete(line.quote_id)||!expected.delete(key(line)))return false
+      !remaining.delete(line.quote_id)||!expected.delete(lineKey(line)))return false
     net+=line.net_jpy
   }
   return net===doc.invoice.subtotal_jpy
+}
+
+// Both the sales and director desks must load the approved options on the
+// actual salesperson's connection. Keep the stamp internal to a single read.
+export async function readSalesOrder(db:Source<'ownerDb'>,owner:string,row:Pick<Case,'target'|'edition'>,
+  ref:OrderRef,posted?:readonly Line[]){
+  const {lead,requestId,evidenceVersion,dealId}=row.target
+  if(typeof window!=='undefined'||!canonicalId(owner)||dealId!==ref.dealId||lead.clientId!==ref.clientId||
+    !row.edition||!canonicalId(row.edition.invoiceRevision)||!validQuantity(row.edition.saleRevision))return null
+  const {rows}=await db.query<Document>(documents,[dealId,owner,lead.leadId,lead.version,
+    lead.clientId,lead.contactId,requestId,evidenceVersion])
+  const doc=rows[0]
+  if(rows.length!==1||doc.dealId!==ref.dealId||doc.clientId!==ref.clientId||
+    doc.agreementId!==ref.agreementId||doc.seq!==ref.seq||!canonicalId(doc.offerId)||
+    doc.invoiceRevision!==row.edition.invoiceRevision||doc.offerRevision!==doc.invoiceRevision||
+    !adopted(doc)||(posted&&stableRecord(posted.map(lineKey))!==stableRecord(doc.lines.map(lineKey))))return null
+  const order:ApprovedOrder={...ref,source:'record',currency:'JPY',status:'agreed',
+    offerId:doc.offerId,round:doc.round,invoice:doc.invoice}
+  return {order,stamp:stableRecord(doc)}
 }
 
 // Server binding for a single sales case. The request supplies only its ID.
@@ -103,19 +123,12 @@ export function createSalesPartner(source:SalesPartnerSource,identify=staffForLe
       async agreement(actor,ref){
         const row=cases.get(ref.dealId)
         if(!db||actor.role!=='sales'||actor.actorId!==owner||!row?.edition)return null
-        const {lead,requestId,evidenceVersion}=row.target
-        const {rows}=await db.query<Document>(documents,[ref.dealId,owner,lead.leadId,lead.version,
-          lead.clientId,lead.contactId,requestId,evidenceVersion])
-        const doc=rows[0]
-        if(rows.length!==1||doc.dealId!==ref.dealId||doc.clientId!==ref.clientId||
-          doc.agreementId!==ref.agreementId||doc.seq!==ref.seq||!canonicalId(doc.offerId)||
-          doc.invoiceRevision!==row.edition.invoiceRevision||doc.offerRevision!==doc.invoiceRevision||
-          !adopted(doc))return null
-        const stamp=stableRecord(doc)
+        const current=await readSalesOrder(db,owner,row,ref)
+        if(!current)return null
+        const {stamp}=current
         if(stamps.has(ref.dealId)&&stamps.get(ref.dealId)!==stamp)return null
         stamps.set(ref.dealId,stamp)
-        return {...ref,source:'record',currency:'JPY',status:'agreed',
-          offerId:doc.offerId,round:doc.round,invoice:doc.invoice}
+        return current.order
       },
       async review(actor,target){
         const row=await source.review(actor,target)

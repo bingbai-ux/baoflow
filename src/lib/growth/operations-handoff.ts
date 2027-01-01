@@ -13,11 +13,12 @@ type Transfer=Extract<HandoffInput,{kind:'transfer'}> & {party:'us';ownerId:stri
 type Scope=Readonly<{
   dealId:string;clientId:string;salesId:string;ownerId:string;taskId:string;threadId:string;dueAt:string
 }>
-type Authority=Scope & Readonly<{revision:string;requestId:string}> & (
+export type HandoffAuthority=Scope & Readonly<{revision:string;requestId:string}> & (
   | {state:'pending'}
   | {state:'taken';takenBy:string;takenAt:string}
   | {state:'absent';operatorId:string;transfer:Transfer}
 )
+type Authority=HandoffAuthority
 type Session=NonNullable<Awaited<ReturnType<typeof staffForLeads>>>
 type Snapshot={version:string;details:HandoffDetails;rows:Followup[]}
 type Read=(session:Session,deal:string,salesId:string)=>Promise<Snapshot|null>
@@ -25,12 +26,13 @@ type Decision={kind:'take'|'transfer';version:string}
 export type HandoffSource={
   // Resolve one authorized assignment, not a fallback or a browser selection.
   // Invalidate on any change, including withdrawal followed by restoration.
-  read(actor:string,deal:string):Promise<{record:Authority;revoked:AbortSignal}|null>
+  read(actor:string,deal:string):Promise<{record:Authority;revoked:AbortSignal}|'result-unknown'|null>
   // The owning service must compare the active #9 task, login, authority and
   // receipt under the same transaction. Consume requestId just once. For
   // transfer use exactly #9's transfer input, preserving the task thread.
   // A take records personal receipt only, never respond/complete or a send.
-  commit(actor:string,expected:Exclude<Authority,{state:'taken'}>,revoked:AbortSignal):Promise<'saved'|'existing'|'changed'>
+  commit(actor:string,expected:Exclude<Authority,{state:'taken'}>,revoked:AbortSignal,
+    matches:(snapshot:Snapshot)=>boolean):Promise<'saved'|'existing'|'changed'|'unavailable'>
 }
 
 const internal={canContact:false,canSend:false,canOrder:false} as const
@@ -109,6 +111,7 @@ export function bindHandoff(source:HandoffSource|undefined,identify:typeof staff
       if(!session||!canonicalId(session.actor))return hold('access')
       const {actor}=session
       const grant=await source.read(actor,dealId)
+      if(grant==='result-unknown')return hold('result-unknown')
       if(!grant||!(grant.revoked instanceof AbortSignal)||grant.revoked.aborted)return hold('access')
       const a=structuredClone(grant.record)
       if(a.dealId!==dealId||!a.revision?.trim()||a.taskId===a.requestId||
@@ -126,7 +129,12 @@ export function bindHandoff(source:HandoffSource|undefined,identify:typeof staff
       if(!decision)return view
       if(a.state==='taken'||!('version' in view)||view.status!==decision.kind||view.version!==decision.version)return hold('changed')
       writing=true
-      const result=await source.commit(actor,structuredClone(a),grant.revoked)
+      const result=await source.commit(actor,structuredClone(a),grant.revoked,pinned=>{
+        const confirmed=inspect(actor,a,pinned,Date.now())
+        return !!confirmed&&'version' in confirmed&&confirmed.status===view.status&&confirmed.version===view.version&&
+          !grant.revoked.aborted&&same(grant.record,a)
+      })
+      if(result==='unavailable')return hold('unavailable')
       if(result==='changed'||result==='existing')return hold('changed')
       if(result!=='saved')return hold('result-unknown')
       // Confirm against saved facts. A request acknowledgment is not proof
@@ -144,7 +152,8 @@ export function bindHandoff(source:HandoffSource|undefined,identify:typeof staff
           return hold('result-unknown')
       }else{
         const fresh=await source.read(actor,dealId)
-        if(!fresh||!(fresh.revoked instanceof AbortSignal)||fresh.revoked.aborted||fresh.record.requestId!==a.requestId||
+        if(!fresh||fresh==='result-unknown'||!(fresh.revoked instanceof AbortSignal)||fresh.revoked.aborted||
+          fresh.record.requestId!==a.requestId||fresh.record.revision!==a.revision||
           fresh.record.taskId!==a.taskId||fresh.record.threadId!==a.threadId||fresh.record.dealId!==dealId||
           fresh.record.salesId!==a.salesId||fresh.record.ownerId!==actor||fresh.record.dueAt!==a.dueAt||
           inspect(actor,fresh.record,after,Date.now())?.status!=='taken')return hold('result-unknown')

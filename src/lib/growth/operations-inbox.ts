@@ -8,7 +8,7 @@ import { stableRecord } from './archive'
 import { requireTool, type AgentExercise } from './engine'
 import { canonicalId } from './lead'
 import { operationsHold, operationsNext, type ReminderBasis } from './operations'
-import { bindHandoff, type HandoffSource } from './operations-handoff'
+import { bindHandoff, type HandoffAuthority, type HandoffSource } from './operations-handoff'
 
 type Session=NonNullable<Awaited<ReturnType<typeof staffForLeads>>>
 type Services={
@@ -29,32 +29,26 @@ async function owner(session:Session,dealId:string,salesId=session.actor){
   return current
 }
 
-async function read(session:Session,dealId:string,salesId=session.actor){
-  const {db,actor}=session
-  const current=await owner(session,dealId,salesId)
-  if(!current)return null
-  const result=await db.rpc('phase1_handoff_details',{p_deal_id:dealId,p_audience:'staff',p_before:null})
-  const details=!result.error&&readHandoffDetails(result.data,'staff')
+type Work={
+  current:{id:string;client_id:string|null;sales_user_id:string;updated_at:string;archived_at:null}
+  details:unknown;orderedCount:number|null
+  followups:{id:string;item:unknown}[];count:number
+}
+
+// The transaction owner supplies the same #9 projections under its own lock.
+// Never compare a browser version alone or a subset of the live follow-ups.
+function snapshot(actor:string,{current,details:raw,orderedCount,followups,count}:Work){
+  const details=readHandoffDetails(raw,'staff')
   if(!details||details.readonly||details.summary.criteriaClient!==current.client_id||
     !details.unresolvedParties||details.summary.signals?.length!==details.summary.signalCount||
     details.summary.openCount!==details.tasks.length+Number(!!details.summary.proposedOn))
     throw Error('担当範囲・便・作業件数を照合してください')
-  // shipping_work deliberately omits both fields before an order with an
-  // issued specification exists. Confirm that fact under this same login.
-  if(!details.summary.signals){
-    const orders=await db.from('factory_purchase_orders').select('id',{count:'exact',head:true})
-      .eq('deal_id',dealId).eq('status','ordered').not('snapshot->>spec_revision','is',null)
-    if(orders.error||orders.count!==0||'signalCount' in details.summary||'shippingUpdatedAt' in details.summary)
-      throw Error('発注と配送記録を照合してください')
-  }
-  // This projection checks all active notices and chat, including older
-  // unresolved results outside the last 20 notices in handoff_details.
-  const page=await readPages<{id:string;item:unknown}>((from,to)=>db.rpc('phase1_followup_review',{}, {count:'exact'})
-    .eq('item->>deal',dealId).order('id').range(from,to))
-  if(page.error)throw Error('回答状況を確認できません')
-  const rows=page.rows.map(item=>{
+  if(!details.summary.signals&&(orderedCount!==0||'signalCount' in details.summary||'shippingUpdatedAt' in details.summary))
+    throw Error('発注と配送記録を照合してください')
+  if(followups.length!==count||new Set(followups.map(f=>f.id)).size!==count)throw Error('回答状況を確認できません')
+  const rows=followups.map(item=>{
     const row=parseFollowup(item)
-    if(!row||row.deal!==dealId)throw Error('送付先と依頼を確認してください')
+    if(!row||row.deal!==current.id)throw Error('送付先と依頼を確認してください')
     return row
   })
   // Exclude users, proof text, private notes and truncated history from the
@@ -64,6 +58,88 @@ async function read(session:Session,dealId:string,salesId=session.actor){
     tasks:tasks.map(t=>[t.id,t.ownerId,t.party,t.threadId,t.subject,t.subjectId,t.dependsOn,t.blocked,t.dueAt,
       t.noticeStatus,t.respondedAt,t.closedAt,t.priority])})
   return {version,details,rows,current}
+}
+
+async function read(session:Session,dealId:string,salesId=session.actor){
+  const {db,actor}=session
+  const current=await owner(session,dealId,salesId)
+  if(!current)return null
+  const result=await db.rpc('phase1_handoff_details',{p_deal_id:dealId,p_audience:'staff',p_before:null})
+  if(result.error||!result.data)throw Error('担当作業を確認できません')
+  // shipping_work omits both fields before an order with an issued specification.
+  let orderedCount=null
+  if(!result.data.summary?.signals){
+    const orders=await db.from('factory_purchase_orders').select('id',{count:'exact',head:true})
+      .eq('deal_id',dealId).eq('status','ordered').not('snapshot->>spec_revision','is',null)
+    if(orders.error)throw Error('発注と配送記録を照合してください')
+    orderedCount=orders.count
+  }
+  // Include unresolved results outside the last 20 notices in handoff_details.
+  const page=await readPages<{id:string;item:unknown}>((from,to)=>db.rpc('phase1_followup_review',{}, {count:'exact'})
+    .eq('item->>deal',dealId).order('id').range(from,to))
+  if(page.error)throw Error('回答状況を確認できません')
+  return snapshot(actor,{current,details:result.data,orderedCount,followups:page.rows,count:page.rows.length})
+}
+
+type Pending=Extract<HandoffAuthority,{state:'pending'}>
+type Assignment=Readonly<{
+  assignment:Exclude<HandoffAuthority,{state:'taken'}>
+  receipt:Extract<HandoffAuthority,{state:'taken'}>|'none'|'unknown'
+  revoked:AbortSignal
+}>
+type Result='changed'|'saved'|'existing'
+export interface OperationsHandoffOwner {
+  // The current personnel assignment and its one personal receipt come from
+  // the owning service. Never infer non-receipt from a missing reply.
+  current(actor:string,dealId:string):Promise<Assignment|null>
+  // Same authenticated transaction, pin #9's case, work, permissions and
+  // assignment until commit. Save once by requestId using the owner's clock.
+  // Roll back on error, invalidation or a different login. No transfer here.
+  transaction?(actor:string,dealId:string,run:(pin:Readonly<{
+    actor:string;original:Assignment;work:Work;receive(expected:Pending):Promise<Result>
+  }>)=>Promise<Result>):Promise<Result>
+}
+
+export function connectOperationsHandoff(owner:OperationsHandoffOwner,identify:typeof staffForLeads=staffForLeads){
+  const handoff:HandoffSource={
+    async read(actor,dealId){
+      const current=await owner.current(actor,dealId)
+      if(!current)return null
+      const {assignment,receipt,revoked}=current
+      if(assignment.dealId!==dealId||![assignment.salesId,assignment.ownerId,
+        assignment.state==='absent'?assignment.operatorId:null].includes(actor))return null
+      if(receipt==='unknown')return 'result-unknown'
+      if(receipt==='none')return {record:assignment,revoked}
+      if(receipt?.state!=='taken'||assignment.state!=='pending')return null
+      const expected={...assignment,state:'taken',takenBy:assignment.ownerId,takenAt:receipt.takenAt}
+      return stableRecord(expected)===stableRecord(receipt)?{record:receipt,revoked}:null
+    },
+    async commit(actor,expected,revoked,matches){
+      // #9's transfer closes a task and creates a new one. No such change
+      // or notice is authorized here, even if the absence is well founded.
+      if(expected.state!=='pending'||!owner.transaction)return 'unavailable'
+      if(actor!==expected.ownerId||revoked.aborted)return 'changed'
+      let entered=false,attempted=false
+      const result=await owner.transaction(actor,expected.dealId,async pin=>{
+        if(entered)throw Error('引取記録を再照会してください')
+        entered=true
+        const {work,original}=pin
+        if(pin.actor!==actor||original.receipt!=='none'||stableRecord(original.assignment)!==stableRecord(expected)||
+          !(original.revoked instanceof AbortSignal)||original.revoked.aborted||revoked.aborted||
+          work.current.id!==expected.dealId||work.current.client_id!==expected.clientId||
+          work.current.sales_user_id!==expected.salesId||work.current.archived_at!==null||
+          !matches(snapshot(actor,work)))return 'changed'
+        attempted=true
+        const saved=await pin.receive(structuredClone(expected))
+        if(revoked.aborted||original.revoked.aborted)throw Error('担当変更のため引取を保留しました')
+        return saved
+      })
+      if(!attempted&&result==='saved')throw Error('引取記録を再照会してください')
+      return result
+    },
+  }
+  const inbox=createOperationsInbox({handoff},identify)
+  return {handoff:inbox.handoff,confirmHandoff:inbox.confirmHandoff}
 }
 
 export function createOperationsInbox(services:Services={},identify:typeof staffForLeads=staffForLeads){

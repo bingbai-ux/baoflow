@@ -1319,7 +1319,7 @@ async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer
     const owner=createSalesWorkflow(next.runtime,fresh.identify)
     assert.deepEqual(await owner.request(dealId),admission)
     assert.deepEqual(await owner.lookup(dealId),admission)
-    step='case / resubmit the returned creative and independently adopt the new edition'
+    step='case / revised adoption, assigned order and unverified attribution in rollback-only fixture'
     const admin=await signInReviewer(),manager=await signInDirector()
     try{
       revisedId=await returned.resume(proposed,fresh.identify,admin.identify,manager.identify)
@@ -1787,7 +1787,7 @@ console.log('PASS CRM desk: 3 real commits followed by synthetic late acknowledg
 if(!evidenceOnly){
 await isolated((project,seller,admin,manager)=>crmWithdrawal(project,'workflow',seller,admin,manager),'both')
 console.log(recoveryOnly?'PASS assigned recovery / two backends, one consultation and one expired attempt. Stop and transfer closed old grants. Explicit referral pending after new login. No generation or reservation.':
-  creativeRevision?'PASS creative revision / one CRM follow, authenticated next assignment, next sales receipt queued only, original returned and revised copy independently adopted. No publication or contact.':
+  creativeRevision?'PASS creative revision / one CRM follow, next sales receipt queued only, revised copy independently adopted. Synthetic sale matched, actual cost and attribution unconfirmed, staged agreement rolled back. No publication or contact.':
   assignedOnly?'PASS assigned workflow / #9 independent assignment, #11 isolated sales and creative tickets, three logins, independent adoption after reply loss. CRM follow and new login. Synthetic evidence only.':
   'PASS case workflow / logged-in consultation, admission, shared claim, review, re-login, sales handoff, next action and stop. No live AI or contact.')
 }

@@ -11,6 +11,8 @@ import { assignedCrmTarget } from '../../src/lib/growth/crm-account'
 import { AgentExercise } from '../../src/lib/growth/engine'
 import type { DraftAssignment } from '../../src/lib/growth/job-store'
 import type { openCrmDraft } from './growth-crm-save'
+import type { ExerciseDB } from './growth-archive'
+import { verifyAdoptedOutcome } from './growth-outcome-pg'
 import { accepted, director, mockPlanner, pilot, reviewer } from './growth'
 import { pair } from './growth-creative'
 import { paperCup, sales } from './standard-cup'
@@ -18,7 +20,7 @@ import { paperCup, sales } from './standard-cup'
 type Identify=NonNullable<Parameters<typeof createCaseCreativeHandoff>[1]>
 type Sample=Awaited<ReturnType<typeof openCrmDraft>>
 
-export async function exerciseCreativeCase(db:AssignedCreative['db'],sample:Sample,
+export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
   writerLogin:Identify,reviewLogin:Identify,directorLogin:Identify,revise=false){
   const start=await databaseTime(db)
   const {left,right,choice}=await pair(start)
@@ -179,6 +181,16 @@ export async function exerciseCreativeCase(db:AssignedCreative['db'],sample:Samp
         metrics.observation.impressions===12&&metrics.observation.clicks===0&&
         metrics.observation.visits===null&&metrics.observation.values===null)
       assert.deepEqual(reads,{media:1,link:1,cost:0})
+      await verifyAdoptedOutcome(db,operator,manager,current,execution,async candidate=>{
+        const previous=records
+        records=candidate
+        try{
+          const unverified=await connection(manager,director,updated).desk.open(dealId)
+          assert.ok(unverified.state==='hold'&&!('observation' in unverified)&&!unverified.canSpend)
+        }finally{records=previous}
+      })
+      const original=await connection(manager,director,updated).desk.open(dealId)
+      assert.deepEqual(original,metrics)
       const {rows}=await db.query(`select request_id,revision::integer,status,attempts,result_id,
         creative_archive->>'rootId' as root,creative_archive#>>'{copy,previous}' as prior,
         creative_archive#>>'{copy,assessment,decision}' as decision,

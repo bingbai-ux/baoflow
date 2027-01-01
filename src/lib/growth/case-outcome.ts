@@ -34,7 +34,10 @@ type Statement=Readonly<{
 // Private read-only dependencies. Pin the director's assignment and the
 // current accounting period through the read. Replacements, even reversions,
 // must invalidate the old statement and the sales owner's history.
-export type CaseOutcomeReader=Pick<PartnerReader,'ownerDb'|'agreement'|'history'>&{
+type SalesRecords=Pick<PartnerReader,'ownerDb'|'agreement'|'history'>&{
+  recheck?():Promise<()=>void>
+}
+export type CaseOutcomeReader=(SalesRecords|{bindSales(actor:StaffScope,report:Statement):SalesRecords})&{
   // Private source verifies the unique attribution signature over these
   // exact fields. Revoke if the decision, link or any covered revision changes.
   signedConversion?(actor:StaffScope,ref:OrderRef,evidenceId:string):Promise<Readonly<{
@@ -206,12 +209,15 @@ function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conv
       }
       requireActive(invalidated)
       const owner=Object.freeze({role:'sales',actorId:report.ownerId} as const)
-      const db=await reader.ownerDb(owner.actorId)
+      // Scope the owner's authenticated reads to this one statement. Two
+      // concurrent opens must never share an order, an actor or a revision.
+      const sales='bindSales' in reader?reader.bindSales(director,report):reader
+      const db=await sales.ownerDb(owner.actorId)
       check(db)
       const target=await assignedCrmTarget(db,owner.actorId,dealId)
       check(target.lead.clientId===report.ref.clientId&&(!conversion||same(target,conversion.target)))
       await readCrmFields(db,owner,target)
-      const history=await reader.history(owner,structuredClone(target))
+      const history=await sales.history(owner,structuredClone(target))
       check(history)
       const {acquisition,invalidated:withdrawn}=history
       requireActive(invalidated,withdrawn)
@@ -223,7 +229,7 @@ function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conv
       const originals=new Map<string,ApprovedOrder>()
       for(const {target:other,outcome} of cases){
         check(outcome&&other.dealId===outcome.ref.dealId&&outcome.ref.clientId===report.ref.clientId&&!originals.has(other.dealId))
-        originals.set(other.dealId,await readRecordedOrder(reader,owner,outcome.ref,withdrawn))
+        originals.set(other.dealId,await readRecordedOrder(sales,owner,outcome.ref,withdrawn))
       }
       const order=originals.get(dealId)!
       const bill=await invoice(staff.db,dealId,conversion?.media)
@@ -232,11 +238,13 @@ function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conv
       const route=await readChannelSeries(db,owner,period.through,acquisition,
         cases.map(row=>({...row,recipient:null})),originals)
       const result=projectOutcome(target.lead,{...sale,allocations:[],referralAuthority:undefined,referralReview:undefined},order)
+      const verifyOwner=await sales.recheck?.()
       const current=await admin()
       check(current.actor===director.actorId&&same(bill,await invoice(current.db,dealId,conversion?.media))&&
         header(await page(current.db,dealId,null))===work.version&&
         await reader.revision(director,dealId,period)===revision)
       const confirm=()=>{
+        verifyOwner?.()
         verify?.()
         requireActive(invalidated,withdrawn)
         check(report.invalidated===invalidated&&history.invalidated===withdrawn&&
