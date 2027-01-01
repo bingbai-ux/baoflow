@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { PGlite } from '@electric-sql/pglite'
+import { createClient } from '@supabase/supabase-js'
+import { createCaseInbox } from '../src/lib/growth/case-inbox'
 import { CrmReadError, type CrmTarget } from '../src/lib/growth/crm'
 import { readCrmAccount, readCrmAccountTask } from '../src/lib/growth/crm-account'
 import { account, id, reviewer } from './fixtures/growth'
@@ -14,8 +16,32 @@ test('G02 | #9の担当相談で名簿と年間購買の申告額を照合。年
   const db=new PGlite()
   try{
     const crm=await prepareGrowthCrm(db)
-    const {target,evidence}=await openCrmDraft(crm)
+    const client=createClient('https://account.invalid','local-only',{accessToken:async()=>null,
+      global:{fetch:async()=>assert.fail('企業確認は営業本人の接続だけを使います')}})
+    const login=async()=>({actor:sales.actorId,db:client})
+    const access={ownerDb:async(actor:string)=>actor===sales.actorId?db:null}
+    const inbox=createCaseInbox(access,login)
+    const blocked=(reason:string)=>({status:'hold',next:null,reason,canContact:false,canOrder:false})
+    let initial=''
+    const {target,evidence}=await openCrmDraft({...crm,async save(command,key){
+      const result=await crm.save(command,key)
+      if(command.action==='project'&&result.deal_id){
+        initial=result.deal_id
+        assert.deepEqual(await inbox.accountTask(initial),blocked('permission'))
+      }
+      return result
+    }})
     const {lead}=target
+    await t.test('案件受付だけでは許可も原稿割当も推定しない。本人・接続が欠けても金額なし',async()=>{
+      assert.equal(initial,target.dealId)
+      assert.deepEqual(await inbox.draftTask(initial),
+        {state:'hold',reason:'unavailable',action:null,next:null,canContact:false,canOrder:false})
+      assert.deepEqual(await inbox.accountTask(target.requestId),blocked('mismatch'))
+      assert.deepEqual(await createCaseInbox(null,login).accountTask(initial),blocked('unavailable'))
+      assert.deepEqual(await createCaseInbox(access,async()=>null).accountTask(initial),blocked('unassigned'))
+      assert.deepEqual(await createCaseInbox({ownerDb:async()=>db},
+        async()=>({actor:reviewer.actorId,db:client})).accountTask(initial),blocked('mismatch'))
+    })
     const profile=async(yen:string)=>{
       const result=await crm.save({action:'profile',lead_id:lead.leadId,version:String(lead.version),
         company_name:account.name,title:'合成の紙カップ相談',source:'web',
@@ -45,6 +71,11 @@ test('G02 | #9の担当相談で名簿と年間購買の申告額を照合。年
           ...result,contact:'matched',brand:'unspecified',site:'unspecified',ownerChanged:false,
           next:yen===null?'年間購買見込みの申告があるか確認する':'法人番号を確認する',
         })
+        assert.deepEqual(await inbox.accountTask(target.dealId),{
+          status:'hold',contact:'matched',brand:'unspecified',site:'unspecified',ownerChanged:false,
+          declaredAnnualJpy:yen===null?null:Number(yen),canContact:false,canOrder:false,
+          next:yen===null?'年間購買見込みの申告があるか確認する':'法人番号を確認する',
+        })
         assert.deepEqual(await record(),before)
         if(yen!==null)await assert.rejects(read(),refused('mismatch'))
       }finally{await db.exec('rollback')}
@@ -69,6 +100,51 @@ test('G02 | #9の担当相談で名簿と年間購買の申告額を照合。年
       }finally{await db.exec('rollback')}
     })
     const selectBrand=(value:string)=>setup('update deals set brand_id=$1 where id=$2',[value,target.dealId])
+    for(const change of ['本人','ログアウト','別ログイン','接続なし','別の接続','権限喪失','担当移管','許諾停止','読取障害'])
+      await directory('企業確認の本人再照合 | '+change,async()=>{
+        const reference=await profile('13200')
+        let logins=0,connections=0
+        const queries=[0,0]
+        const reader=createCaseInbox({async ownerDb(actor){
+          assert.equal(actor,sales.actorId)
+          const index=connections++
+          if(index===1){
+            if(change==='接続なし')return null
+            if(change==='別の接続')await db.query("select set_config('test.actor',$1,true)",[reviewer.actorId])
+            if(change==='読取障害')throw Error('非公開の接続診断')
+          }
+          return {async query<T>(sql:string,args:(string|number)[]){
+            assert.doesNotMatch(sql,/bao_jobs|test_growth/)
+            if(sql.includes('l.potential_sen'))queries[index]++
+            return db.query<T>(sql,args)
+          }}
+        }},async()=>{
+          if(++logins===2){
+            if(change==='ログアウト')return null
+            if(change==='別ログイン')return {actor:reviewer.actorId,db:client}
+            if(change==='権限喪失')await setup("update profiles set role='admin' where id=$1",[sales.actorId])
+            if(change==='担当移管')await crm.save({...nextFollow,action:'follow',lead_id:lead.leadId,
+              version:String(reference.lead.version),owner_id:reviewer.actorId,note:'合成の担当移管'})
+            if(change==='許諾停止')await crm.record(reference.lead,1,{...evidence,stopped:true})
+          }
+          return login()
+        })
+        const result=await reader.accountTask(target.dealId)
+        assert.equal(logins,2)
+        assert.equal(connections,['ログアウト','別ログイン'].includes(change)?1:2)
+        if(change==='本人'){
+          assert.deepEqual(queries,[1,1])
+          assert.equal('declaredAnnualJpy' in result&&result.declaredAnnualJpy,13200)
+          assert.equal(result.next,'法人番号を確認する')
+        }else{
+          assert.deepEqual(queries,[1,0])
+          const unavailable=['接続なし','読取障害'].includes(change)
+          // A recorded stop advances the permission revision. The first read
+          // is no longer current, even before checking the new decision.
+          assert.deepEqual(result,blocked(unavailable?'unavailable':'mismatch'))
+          if(change==='許諾停止')assert.deepEqual(await inbox.accountTask(target.dealId),blocked('permission'))
+        }
+      })
     await directory('ブランドと登録拠点は当該法人の最新許諾で照合。住所・名称・識別子は表示しない',async()=>{
       await selectBrand(brand)
       assert.equal((await task()).brand,'projectOnly')
@@ -103,6 +179,7 @@ test('G02 | #9の担当相談で名簿と年間購買の申告額を照合。年
       await selectBrand(another)
       assert.deepEqual(await task(),{status:'hold',brand:'different',canContact:false,canOrder:false,
         next:'案件と許諾記録のブランドを照合する'})
+      assert.deepEqual(await inbox.accountTask(target.dealId),await task())
       await assert.rejects(readCrmAccount(db,sales,target.dealId),refused('mismatch'))
       await crm.record(reference.lead,2,{...evidence,brand_id:another})
       assert.equal((await task()).brand,'matched')
@@ -129,6 +206,11 @@ test('G02 | #9の担当相談で名簿と年間購買の申告額を照合。年
       await setup('update deals set sales_user_id=$1 where id=$2',[successor,target.dealId])
       const result=await readCrmAccountTask(db,next,target.dealId)
       assert.ok('ownerChanged' in result&&result.ownerChanged)
+      const reassigned=createCaseInbox({ownerDb:async actor=>actor===successor?db:null},
+        async()=>({actor:successor,db:client}))
+      const moved=await reassigned.accountTask(target.dealId)
+      assert.equal('ownerChanged' in moved&&moved.ownerChanged,true)
+      assert.deepEqual(await inbox.accountTask(target.dealId),blocked('mismatch'))
       assert.equal(result.canContact,false)
       await assert.rejects(task(),refused('mismatch'))
       await assert.rejects(readCrmAccountTask(db,reviewer,target.dealId),refused('mismatch'))

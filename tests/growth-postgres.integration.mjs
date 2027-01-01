@@ -1,5 +1,7 @@
 // Separate, disposable PostgreSQL run. No endpoint, project, role or document arguments.
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { createClient } from '@supabase/supabase-js'
 import { spawn } from 'node:child_process'
 import { realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -149,14 +151,51 @@ function observeWrites(db,observe){
 }
 
 let step
-async function isolated(run){
+// Exercise sign-out and a fresh sign-in only on the verified disposable
+// Auth service. The returned callback exposes neither credentials nor IDs
+// supplied by a browser. Archive writes still use the private test backend.
+async function fixtureSeller(status){
+  step='local synthetic salesperson'
+  if(status.API_URL!=='http://127.0.0.1:56081' || !status.ANON_KEY || !status.SERVICE_ROLE_KEY)
+    throw Error('Expected the disposable local Auth service')
+  const local=key=>createClient(status.API_URL,key,{auth:{autoRefreshToken:false,persistSession:false,
+    detectSessionInUrl:false},global:{fetch:(input,init)=>{
+    if(new URL(typeof input==='string'?input:input.url??input).origin!==status.API_URL)
+      throw Error('Nonlocal request')
+    return fetch(input,{...init,redirect:'error'})
+  }}})
+  const email='desk-'+randomUUID()+'@example.test',password=randomUUID()+randomUUID()
+  const created=await local(status.SERVICE_ROLE_KEY).auth.admin.createUser({
+    id:sales.actorId,email,password,email_confirm:true,
+  })
+  assert.ok(!created.error && created.data.user?.id===sales.actorId)
+  const signIn=async()=>{
+    const db=local(status.ANON_KEY)
+    const result=await db.auth.signInWithPassword({email,password})
+    assert.ok(!result.error && result.data.user?.id===sales.actorId)
+    const identify=async()=>{
+      const {data,error}=await db.auth.getUser()
+      if(error||data.user?.id!==sales.actorId)return null
+      const profile=await db.from('profiles').select('role').eq('id',data.user.id).single()
+      return !profile.error&&profile.data?.role==='sales'?{actor:data.user.id,db}:null
+    }
+    return {identify,async signOut(){
+      assert.ok(!(await db.auth.signOut({scope:'local'})).error)
+      assert.equal(await identify(),null)
+    }}
+  }
+  return signIn
+}
+
+async function isolated(run,withLogin=false){
   step='isolated stack'
   const sandbox=startSandbox()
   try{
     assert.equal(dirname(realpathSync(sandbox.workdir)),realpathSync(tmpdir()))
-    const {project}=inspectStack(sandbox.workdir)
+    const {project,status}=inspectStack(sandbox.workdir)
     assert.match(project,/^bao-check-[a-f0-9]{12}$/)
-    await run(project)
+    if(withLogin)await run(project,await fixtureSeller(status))
+    else await run(project)
   }catch{
     throw Error('Growth PostgreSQL check stopped at '+step+'. Raw database output withheld.')
   }finally{
@@ -538,7 +577,7 @@ async function lateDesk(left,crm,writer,sample,onOtherBackend){
 // runs #9 as authenticated for each actor. The first keeps the sales uid
 // and the fixture's private archive privileges, never granted to either user.
 // No production assignment source or staff login is exercised here.
-async function assignedDesk(left,crm,writer,sample,{interrupt,late,returning}={}){
+async function assignedDesk(left,crm,writer,sample,{interrupt,late,returning,signIn}={}){
   const before=calls
   const {event,target,evidence,receipt}=sample
   const {lead,dealId}=target
@@ -569,7 +608,9 @@ async function assignedDesk(left,crm,writer,sample,{interrupt,late,returning}={}
     readers.add(scope.actorId)
     return {data,error:null}
   }}})
-  const seller=login(sales)
+  const original=signIn?await signIn():null
+  const seller=original?original.identify:login(sales)
+  let fresh
   const restricted={canContact:false,canOrder:false}
   const saved={...restricted,state:'saved',next:null}
   const hold=reason=>({...restricted,state:'hold',reason,next:null})
@@ -604,10 +645,31 @@ async function assignedDesk(left,crm,writer,sample,{interrupt,late,returning}={}
     assert.deepEqual(await receipt(left),held)
     assert.equal((await worker.prepareAssigned(request)).state,'hold')
     assert.deepEqual(await receipt(left),held)
+    const verifyCompany={status:'hold',brand:'unspecified',site:'unspecified',contact:'matched',
+      ownerChanged:false,declaredAnnualJpy:null,next:'年間購買見込みの申告があるか確認する',
+      canContact:false,canOrder:false}
+    if(original){
+      step='CRM desk sales login reads only the company check'
+      assert.deepEqual(await inbox.accountTask(dealId),verifyCompany)
+      step='CRM desk closed login cannot read the reservation'
+      await original.signOut()
+      assert.deepEqual(await inbox.draftTask(dealId),{...hold('access'),action:null})
+      assert.deepEqual(await inbox.accountTask(dealId),{status:'hold',reason:'unassigned',
+        next:null,canContact:false,canOrder:false})
+      fresh=await signIn()
+      assert.equal((await fresh.identify())?.actor,sales.actorId)
+    }
     step='CRM desk reloads an interrupted reservation by case on the other backend'
     await returning(async(other,unique)=>{
       const expected=unique?{...hold('result-unknown'),next:'sales',action:'draftTask'}:
         {...hold('verification'),action:null}
+      if(original){
+        step='CRM company check on restored login and after ownership change'
+        const company=createCaseInbox({ownerDb:async actor=>actor===sales.actorId?other:null},fresh.identify)
+        const result=await company.accountTask(dealId)
+        if(unique)assert.deepEqual(result,verifyCompany)
+        else assert.deepEqual(result,{status:'hold',reason:'mismatch',next:null,canContact:false,canOrder:false})
+      }
       await readBackOnLogin(other,held,expected,true)
     })
     assert.deepEqual(await receipt(left),held)
@@ -621,7 +683,7 @@ async function assignedDesk(left,crm,writer,sample,{interrupt,late,returning}={}
     const reader=createCaseInbox({...services,
       resolve:async(key,actor)=>actor===sales.actorId&&key===request?observed:null,
       ownerDb:async actor=>actor===sales.actorId?other:null,
-    },login(sales,crm))
+    },signIn?fresh.identify:login(sales,crm))
     assert.deepEqual(await receipt(other),expected)
     assert.deepEqual(await reader.draftTask(dealId),result)
     if(unresolved){
@@ -722,7 +784,8 @@ async function assignedDesk(left,crm,writer,sample,{interrupt,late,returning}={}
 
 // The two real #9 writers know nothing about the in-process authorization
 // counter. No synthetic archive withdrawal is issued by the other backend.
-async function crmWithdrawal(project,scenario='handoff'){
+async function crmWithdrawal(project,scenario='handoff',signIn=null){
+  assert.equal(typeof signIn==='function',scenario==='unassigned')
   const reopen=scenario==='reopen'
   const first=session(project),second=session(project)
   try{
@@ -750,10 +813,11 @@ async function crmWithdrawal(project,scenario='handoff'){
     }),right=exerciseConnection(second.sql)
     const {account}=require('./fixtures/growth.ts')
     // Only the empty sandbox: synthetic identities, initial assignments and
-    // client in one fixture transaction. No grants, passwords or real users.
+    // client. The login fixture already has the sales user from local Auth.
+    const owner=signIn?'':`('${sales.actorId}','sales@example.invalid','authenticated','authenticated','{}'),`
     await first.sql(`begin;
       insert into auth.users(id,email,aud,role,raw_user_meta_data) values
-        ('${sales.actorId}','sales@example.invalid','authenticated','authenticated','{}'),
+        ${owner}
         ('${reviewer.actorId}','review@example.invalid','authenticated','authenticated','{}');
       update profiles set role='sales' where id='${sales.actorId}';
       update profiles set role='admin' where id='${reviewer.actorId}';
@@ -841,7 +905,7 @@ async function crmWithdrawal(project,scenario='handoff'){
       // before another CRM read. Neither staff login gets archive access.
       const duplicate=scenario==='duplicate'
       let observed=false
-      await assignedDesk(left,crm,writer,sample,{interrupt:async pin=>{
+      await assignedDesk(left,crm,writer,sample,{signIn,interrupt:async pin=>{
         await second.sql('reset role')
         try{
           const other=await receipt(right)
@@ -1059,8 +1123,8 @@ await isolated(marketing)
 await isolated(salesWithdrawal)
 await isolated(stoppedBeforeAcknowledgement)
 console.log('PASS isolated growth: marketing 5 verified waits including a rejected stale cost write, sales 1 withdrawal wait. Each used 2 backends, 1 reviewed draft, 2/5 units. Marketing resumed with one review on the next JST day. Synthetic budget 600 to 0 to 600 held the pending decision, 0 gave no proposal, only revision 3 allowed 300 after reconnect. Licence expiry and sales stop each persisted one withdrawal. Sales stop after committed review and before acknowledgement preserved the verdict, blocked current use and replay. All three sandboxes removed.')
-await isolated(project=>crmWithdrawal(project,'unassigned'))
-console.log('PASS CRM first draft / interrupted. Same reservation on another backend, held after transfer. No regeneration.')
+await isolated((project,signIn)=>crmWithdrawal(project,'unassigned',signIn),true)
+console.log('PASS CRM first draft / local sign out and sign in. Same task and company check on another backend, both held after transfer. No regeneration.')
 await isolated(project=>crmWithdrawal(project,'duplicate'))
 console.log('PASS CRM first draft / duplicate job detected. No action, content, completed job or regeneration.')
 await isolated(project=>crmWithdrawal(project,'desk'))

@@ -1,6 +1,7 @@
 import { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
 import { CrmReadError, type readCrmFields } from './crm'
+import { readCrmAccountTask } from './crm-account'
 import { assignedCaseDraft, createSalesDesk, hold, matchesIntake,
   type DeskServices, type DeskReceipt, type DeskStatus, type DeskView } from './desk'
 import { readSalesBrief, readSalesIntake, readSalesTask } from './intake'
@@ -26,11 +27,42 @@ function valid(v:CaseVersion){
 }
 
 // No caller-controlled CRM fields, planner, role or receipt IDs.
-export function createCaseInbox(drafts:CaseDrafts|null=null,identify:typeof staffForLeads=staffForLeads){
+export function createCaseInbox(services:CaseDrafts|Pick<CaseDrafts,'ownerDb'>|null=null,identify:typeof staffForLeads=staffForLeads){
   if(typeof window!=='undefined')throw Error('案件受付はサーバー専用です')
+  const drafts=services&&'resolve' in services?services:null
   async function intake(dealId:string){
     if(!canonicalId(dealId))return {status:'hold',reason:'mismatch',permission:null,canContact:false,canOrder:false} as const
     return readSalesIntake(dealId,identify)
+  }
+
+  // The #9 account check needs an owner connection, never a #11 assignment.
+  // Do not expose the CRM receipt, versions or the entire list of missing fields.
+  async function accountTask(dealId:string){
+    const held=(reason:CrmReadError['reason']|'unassigned')=>
+      ({status:'hold',reason,next:null,canContact:false,canOrder:false} as const)
+    if(!canonicalId(dealId))return held('mismatch')
+    if(!services)return held('unavailable')
+    try{
+      let session=await identify()
+      if(!session||!canonicalId(session.actor))return held('unassigned')
+      const actor=session.actor
+      const connection=async()=>{
+        const db=await services.ownerDb(actor)
+        if(!db)throw new CrmReadError('unavailable')
+        return db
+      }
+      const result=await readCrmAccountTask(await connection(),{role:'sales',actorId:actor},dealId,async()=>{
+        session=await identify()
+        if(session?.actor!==actor)throw new CrmReadError('mismatch')
+        return connection()
+      })
+      if(session?.actor!==actor)return held('unassigned')
+      if(result.brand==='different')return result
+      const {status,brand,site,contact,ownerChanged,declaredAnnualJpy,next,canContact,canOrder}=result
+      return {status,brand,site,contact,ownerChanged,declaredAnnualJpy,next,canContact,canOrder} as const
+    }catch(error){
+      return held(error instanceof CrmReadError?error.reason:'unavailable')
+    }
   }
 
   function run(dealId:string,action:{kind:'status'}):Promise<DeskStatus>
@@ -130,7 +162,7 @@ export function createCaseInbox(drafts:CaseDrafts|null=null,identify:typeof staf
     return {...status,action} as const
   }
   return {
-    intake,draftTask,
+    intake,accountTask,draftTask,
     brief:(dealId:string)=>readSalesBrief(dealId,identify),
     next:(dealId:string)=>readSalesTask(dealId,identify),
     status:(dealId:string)=>run(dealId,{kind:'status'}),

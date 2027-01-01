@@ -41,6 +41,9 @@ function fingerprint({record:r,product:p}:Snapshot,company:ReturnType<typeof com
 }
 
 type Current={binding:Binding; event:LeadEvent; draft:Draft; attempt:number}
+// A comparison can finish reading the other campaign later. Recheck the
+// same approved receipt, then its local authorization without another await.
+export type CampaignCheck=Readonly<{reread:()=>Promise<void>;current:()=>void}>
 class DayBoundary extends Error {}
 class AuthorizationChanged extends Error {
   constructor(reason='利用許可または内容が変わりました。再審査まで保留です'){super(reason)}
@@ -208,7 +211,7 @@ export class SalesFlow {
   }
 
   async campaign<T>(scope:StaffScope,requestId:string,decide:(lead:LeadRef,day:string)=>T,
-    currentOnReply?:()=>boolean):Promise<T>{
+    currentOnReply?:()=>boolean,capture?:(check:CampaignCheck)=>void):Promise<T>{
     scope=structuredClone(scope)
     const hold='独立審査の時刻と判定日を照合できません。集客の実績と提案を保留します'
     const start=this.#decisionTime()
@@ -224,10 +227,20 @@ export class SalesFlow {
       previous=at
     }
     await this.#release(scope,requestId,'marketing',()=>undefined,observe)
-    return this.#release(scope,requestId,'marketing',lead=>decide(lead,day),observe,currentOnReply)
+    return this.#release(scope,requestId,'marketing',(lead,current)=>{
+      if(capture){
+        const receipt=this.#current!
+        capture({current,reread:async()=>{
+          current()
+          await this.#verify(receipt,scope,false)
+          current()
+        }})
+      }
+      return decide(lead,day)
+    },observe,currentOnReply)
   }
 
-  async #release<T>(scope:StaffScope,requestId:string,use:Assignment,decide:(lead:LeadRef)=>T,
+  async #release<T>(scope:StaffScope,requestId:string,use:Assignment,decide:(lead:LeadRef,check:()=>void)=>T,
     observe?:(at:number,draft:Draft,review:Assessment)=>void,currentOnReply?:()=>boolean):Promise<T> {
     scope=structuredClone(scope)
     const current=this.#current
@@ -274,7 +287,7 @@ export class SalesFlow {
       }
       check()
       try{
-        const result=decide({...current.event.lead})
+        const result=decide({...current.event.lead},check)
         if(result && typeof (result as {then?:unknown}).then==='function')
           throw Error('同じ時点で集客の根拠を照合してください')
         return result

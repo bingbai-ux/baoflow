@@ -62,17 +62,17 @@ const account=`
 // Server-side, for the current sales owner and a pinned #9 project only.
 // This is a missing-evidence check. It neither supplies companyBrief inputs
 // nor converts the declared amount into product demand, a score or actual sales.
-async function inspect(db:Reader,actor:StaffScope,target:CrmTarget|string){
+async function inspect(db:Reader,actor:StaffScope,target:CrmTarget|string,refresh?:()=>Promise<Reader>){
   if(typeof window!=='undefined'||actor.role!=='sales')throw new CrmReadError('mismatch')
   requireTool('sales','read-lead')
   const scope={...actor}
   const pinned=typeof target==='string'?await project(db,scope.actorId,target):structuredClone(target)
-  async function read(){
-    const {source}=await readCrmFields(db,scope,pinned)
+  async function read(connection:Reader){
+    const {source}=await readCrmFields(connection,scope,pinned)
     const {owner,leadId,clientId,dealId,contactId,version,evidenceVersion}=source
     let result
     try{
-      result=await db.query<Amount>(account,[owner,leadId,clientId,dealId,contactId,version,evidenceVersion])
+      result=await connection.query<Amount>(account,[owner,leadId,clientId,dealId,contactId,version,evidenceVersion])
     }catch{throw new CrmReadError('unavailable')}
     const row=result.rows[0]
     if(result.rows.length!==1||!row)throw new CrmReadError('mismatch')
@@ -84,8 +84,11 @@ async function inspect(db:Reader,actor:StaffScope,target:CrmTarget|string){
       throw new CrmReadError('unavailable')
     return {source,brand,site,marker,declaredAnnualJpy:sen===null?null:sen/100}
   }
-  const first=await read()
-  if(stableRecord(first)!==stableRecord(await read())||actor.actorId!==scope.actorId||actor.role!==scope.role)
+  const first=await read(db)
+  // The case inbox reauthenticates between the existing two checks. The
+  // refreshed connection must still own the original enquiry and revision.
+  const latest=await read(refresh?await refresh():db)
+  if(stableRecord(first)!==stableRecord(latest)||actor.actorId!==scope.actorId||actor.role!==scope.role)
     throw new CrmReadError('mismatch')
   return first
 }
@@ -109,9 +112,9 @@ export async function readCrmAccount(db:Reader,actor:StaffScope,target:CrmTarget
 
 // The server supplies the sales session. A registered site in evidence is
 // not proof that the deal, shipment or annual amount belongs to that site.
-export async function readCrmAccountTask(db:Reader,actor:StaffScope,dealId:string){
+export async function readCrmAccountTask(db:Reader,actor:StaffScope,dealId:string,refresh?:()=>Promise<Reader>){
   if(!canonicalId(dealId))throw new CrmReadError('mismatch')
-  const checked=await inspect(db,actor,dealId)
+  const checked=await inspect(db,actor,dealId,refresh)
   const {brand,site,source,declaredAnnualJpy}=checked
   if(brand==='different')return {status:'hold',brand,canContact:false,canOrder:false,
     next:'案件と許諾記録のブランドを照合する'} as const

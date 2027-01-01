@@ -5,7 +5,7 @@ import { blindComparison } from '../src/lib/growth/comparison'
 import { adviseCurrentGrowth, adviseGrowth } from '../src/lib/growth/director'
 import { AgentExercise } from '../src/lib/growth/engine'
 import { ReferralAuthority, type ReferralReview } from '../src/lib/growth/outcome'
-import { SalesFlow } from '../src/lib/growth/sales'
+import { SalesFlow, type CampaignCheck } from '../src/lib/growth/sales'
 import { accepted, campaignCosts, conditions, director, event, exercise, facts, id, mockPlanner, MockSales, pilot, reviewer } from './fixtures/growth'
 import { fixedExamples } from './fixtures/growth-comparison'
 import { sales } from './fixtures/standard-cup'
@@ -85,6 +85,18 @@ function sharedReview(use:'sales'|'marketing'){
   },mockPlanner,use)
   return {owner,other,flow:session(owner),observer:session(other),archive,state}
 }
+
+test('集客比較 | 相手側の照合中に別の接続が審査を取り消したら最初の原稿を再利用しない',async()=>{
+  const {owner,flow,state}=sharedReview('marketing')
+  await approve(flow,owner)
+  let check:CampaignCheck|undefined
+  await flow.campaign(sales,key,()=>undefined,undefined,guard=>{check=guard})
+  assert.ok(check)
+  await check.reread()
+  state.withdrawn=true
+  await assert.rejects(check.reread(),/受付停止中/)
+  assert.equal(flow.reviews.length,1)
+})
 
 const incomplete={...accepted,decision:'hold' as const,note:'価格の原本を営業担当に確認します。',
   checks:{...accepted.checks,terms:false},scores:{...accepted.scores,clarity:null}}
