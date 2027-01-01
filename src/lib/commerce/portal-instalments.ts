@@ -2,6 +2,7 @@ import {handoffId} from '../handoffs/load'
 import {documentReview} from '../portal/document-review'
 import {validQuantity} from '../process/offer-format'
 import {stableStamp} from './checkout'
+import {viewedInvoiceLine} from './delivered-source'
 import {readCustomerInstalments,type InvoiceInstalmentRecords,type ViewedInvoice} from './instalments'
 
 type Reader=InvoiceInstalmentRecords
@@ -56,12 +57,15 @@ function viewedInvoice(packetId:string,context:unknown):ViewedInvoice|null{
   const view=documentReview(packetId,context)
   if(view?.kind!=='current'||view.decision!==null||view.confirmed!=='0'||view.reports.length||
     view.paymentTotals?.gross_jpy!=='0'||view.paymentTotals.refund_jpy!=='0')return null
-  const {type,agreement_id,total,due_date,payment_conditions,reprices_invoice_id}=view.snapshot
-  const {deal_id,client_id,document_id,revision}=context.snapshot
-  if(type!=='invoice'||!due_date||!payment_conditions||reprices_invoice_id||!id(agreement_id)||
-    !id(deal_id)||!id(client_id)||!id(document_id)||!id(revision))return null
-  return {invoiceId:packetId.toLowerCase(),documentId:document_id,clientId:client_id,dealId:deal_id,
-    agreementId:agreement_id,revision,total,dueOn:due_date}
+  const {type,number,due_date}=view.snapshot
+  const {deal_id,client_id,document_id}=context.snapshot
+  if(type!=='invoice'||!due_date||!id(document_id))return null
+  const invoice={invoiceId:packetId.toLowerCase(),documentId:document_id,
+    number,dueOn:due_date,line:viewedInvoiceLine(context.snapshot)}
+  // #9 agreement snapshots omit these two header columns. Other
+  // templates may supply a pair as additional constraints only.
+  if(!('deal_id' in context.snapshot||'client_id' in context.snapshot))return invoice
+  return id(deal_id)&&id(client_id)?{...invoice,clientId:client_id,dealId:deal_id}:null
 }
 
 // Use only the context already resolved on the server for this document.
@@ -72,13 +76,13 @@ export async function readInvoiceInstalments(db:Database,packetId:string,context
   try{
     const viewed=viewedInvoice(packetId,context)
     if(!viewed)return held
-    const result=await readAssigned(db,viewed.dealId,{issued:true,source:records,viewed},displayed)
+    const result=await readAssigned(db,{invoiceId:viewed.invoiceId},{issued:true,source:records,viewed},displayed)
     if(result.state==='read'&&stableStamp([viewedInvoice(packetId,context)])!==stableStamp([viewed]))return held
     return result
   }catch{return held}
 }
 
-async function readAssigned(db:Database,dealId:string,
+async function readAssigned(db:Database,target:Parameters<typeof readCustomerInstalments>[1],
   binding:{issued:false;source:PortalInstalmentSources|null}|{issued:true;source:IssuedInstalmentSources|null;viewed?:ViewedInvoice},displayed?:string){
   const {issued,source}=binding
   const viewed=issued?binding.viewed:undefined
@@ -143,7 +147,7 @@ async function readAssigned(db:Database,dealId:string,
       buyerTerms:async lookup=>published('buyerTerms',await source.buyerTerms(lookup)),
       nowMs:()=>source.nowMs(),
     }
-    const result=await readCustomerInstalments(db,dealId,reader,displayed,viewed)
+    const result=await readCustomerInstalments(db,target,reader,displayed,viewed)
     if(result.state==='read'&&!checks.every(valid=>valid()))return displayed===undefined?held:changed
     return result
   }catch{return held}

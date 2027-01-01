@@ -11,11 +11,13 @@ import { canReorder } from './reorder-eligibility'
 
 type Database=Pick<Awaited<ReturnType<typeof createClient>>,'auth'|'rpc'|'from'>
 type Document={id:string;company_id:string;deal_id:string;document_type:string;status:string;stage:string;total:string;number:string|null}
-type Packet={
-  id:string;client_id:string;deal_id:string;document_type:string;status:string;approval_packet_id:string|null
-  document_id:string;original:string;kind:string;number:string|null
-  agreement:string;revision:string;issuer:string;lines:unknown;subtotal:string;tax:string;total:string
+type Figures={
+  agreement:unknown;revision:unknown;issuer:unknown;lines:unknown;subtotal:unknown;tax:unknown;total:unknown
   terms:unknown;origin:unknown;replaces:unknown;reprices:unknown;carry:unknown;reissue:unknown
+}
+type Packet=Figures & {
+  id:string;client_id:string;deal_id:string;document_type:string;status:string;approval_packet_id:string|null
+  document_id:string;original:string;kind:string;number:string|null;due_on?:string|null
 }
 export type DeliveredSource={state:'held'} | {
   state:'read';quantity:number;unit:QuantityUnit;previousTotalJpy:number;receivedCount:number;canReorder:false
@@ -36,7 +38,7 @@ function value(raw:unknown){
   return n
 }
 
-function amounts(p:Packet){
+function amounts(p:Figures){
   requireFact(uuid(p.agreement) && uuid(p.revision) && uuid(p.issuer) &&
     p.replaces===null && p.reprices===null && p.carry===null && p.reissue===null &&
     (p.origin===null || (Array.isArray(p.origin) && p.origin.length===0)) &&
@@ -62,11 +64,21 @@ function amounts(p:Packet){
 }
 
 // Preserve the exact one-line binding used by existing receipts.
-function edition(p:Packet){
+function edition(p:Figures){
   const {agreement,revision,issuer,lines,tax,total,choice}=amounts(p)
   requireFact(lines.length===1 && lines[0].gross===total)
   const {quote,variant,quantity,unit,unitJpy,net}=lines[0]
   return {agreement,revision,issuer,quote,variant,quantity,unit,unitJpy,net,tax,total,choice}
+}
+
+// Apply the same amount, rounding and payment checks to the viewer's one
+// issued line as to the active packet. Only compare the public projection.
+export function viewedInvoiceLine(snapshot:Record<string,unknown>){
+  const {agreement_id,revision,company,lines,subtotal,tax,total,payment_conditions}=snapshot
+  requireFact(record(company))
+  return edition({agreement:agreement_id,revision,issuer:company.id,lines,subtotal,tax,total,terms:payment_conditions,
+    origin:snapshot.payment_origin_packet_ids??null,replaces:snapshot.replaces_packet_id??null,
+    reprices:snapshot.reprices_invoice_id??null,carry:snapshot.payment_carry_jpy??null,reissue:snapshot.reissue_kind??null})
 }
 
 function multiEdition(p:Packet){
@@ -110,6 +122,7 @@ async function documents<T>(db:Database,company:string,deal:string,invoiceId:str
     db.from('client_document_packets').select(
       'id,client_id,deal_id,document_type,status,approval_packet_id,agreement:snapshot->>agreement_id,'+
       'document_id,original:snapshot->>document_id,kind:snapshot->>type,number:snapshot->>number,'+
+      (invoiceStage==='invoice'?'due_on:snapshot->>due_date,':'')+
       'revision:snapshot->>revision,issuer:snapshot->company->>id,lines:snapshot->lines,'+
       'subtotal:snapshot->>subtotal,tax:snapshot->>tax,total:snapshot->>total,terms:snapshot->payment_conditions,'+
       'origin:snapshot->payment_origin_packet_ids,replaces:snapshot->>replaces_packet_id,'+
@@ -126,13 +139,18 @@ async function documents<T>(db:Database,company:string,deal:string,invoiceId:str
       uuid(p.document_id) && p.original===p.document_id && p.kind===kind &&
       d.deal_id===deal && p.deal_id===deal && p.status==='active' && d.status==='active' &&
       d.stage===(kind==='invoice'?invoiceStage:'approved') && value(d.total)===value(p.total))
-    if(multiple)requireFact(p.number===d.number)
-    return {id:p.id,original:p.original,number:p.number,approval:p.approval_packet_id,line:project(p)}
+    if(multiple||invoiceStage==='invoice')requireFact(p.number===d.number)
+    return {id:p.id,original:p.original,number:p.number,dueOn:p.due_on,approval:p.approval_packet_id,line:project(p)}
   }
   const quote=read('quotation'),invoice=read('invoice')
   requireFact(quote.id!==invoice.id && quote.original!==invoice.original && quote.approval===null && invoice.approval===quote.id &&
     invoice.id===invoiceId && stableStamp([invoice.line])===stableStamp([quote.line]))
   const pair={quoteId:quote.id,invoiceId,line:invoice.line,originals:[quote.original,invoice.original]}
+  if(invoiceStage==='invoice'){
+    // #9 share_packet copies the same agreement deadline to both packets.
+    requireFact(invoice.dueOn===quote.dueOn)
+    return {...pair,invoiceNumber:invoice.number,dueOn:invoice.dueOn}
+  }
   if(!multiple)return pair
   // create_order_agreement increments the sequence even for withdrawn drafts.
   // share_packet pairs <case>-I<seq>-Q with <case>-I<seq>, not necessarily I1.
@@ -144,17 +162,21 @@ async function documents<T>(db:Database,company:string,deal:string,invoiceId:str
 // A single open invoice may be compared with a separate lender quote.
 // Pending payment reports and settled documents are not eligible. A partial
 // payment cannot be ruled out here. The owner must confirm the balance.
-export async function currentInvoice(db:Database,dealId:string){
-  requireFact(typeof window==='undefined'&&uuid(dealId))
+export async function currentInvoice(db:Database,target:string|Readonly<{invoiceId:string}>){
+  // #9 share_packet stores company and case on the packet, deliberately
+  // outside its customer-facing snapshot. Use the signed-in workspace,
+  // not IDs reconstructed from document content, to locate the case.
+  const byDeal=typeof target==='string',selected=byDeal?target:target.invoiceId
+  requireFact(typeof window==='undefined'&&uuid(selected))
   const {data,error}=await db.auth.getUser()
   const actorId=data.user?.id
   requireFact(!error&&uuid(actorId))
   const ws=await customerWorkspace(db)
   const clientId=ws.companyId
-  const matches=ws.deals.filter(d=>d.id===dealId)
+  const matches=ws.deals.filter(d=>(byDeal?d.id:d.document?.id)===selected)
   requireFact(ws.actorId===actorId&&uuid(clientId)&&matches.length===1)
-  const packet=matches[0].document
-  requireFact(packet?.stage==='invoice'&&packet.deal===dealId)
+  const {id:dealId,document:packet}=matches[0]
+  requireFact(uuid(dealId)&&packet?.stage==='invoice'&&packet.deal===dealId)
   const pair=await documents(db,clientId,dealId,packet.id,edition,'invoice')
   return {owner:{role:'client' as const,actorId,clientId},dealId,pair}
 }

@@ -218,20 +218,21 @@ function orderKey({clientId,dealId,agreementId,seq,offerId,round,orderRevision}:
 
 // Optional restriction from the server document viewer. It can only narrow
 // the authenticated current invoice, never select or authorize an assignment.
-export type ViewedInvoice=Readonly<{invoiceId:string;documentId:string;clientId:string;dealId:string
-  agreementId:string;revision:string;total:string;dueOn:string}>
+export type ViewedInvoice=Readonly<{invoiceId:string;documentId:string;clientId?:string;dealId?:string
+  number:string;dueOn:string;line:Visible['pair']['line']}>
 
-export async function readCustomerInstalments(db:Parameters<typeof currentInvoice>[0],dealId:string,
+export async function readCustomerInstalments(db:Parameters<typeof currentInvoice>[0],target:Parameters<typeof currentInvoice>[1],
   source:InvoiceInstalments|InvoiceInstalmentRecords|null,displayed?:string,viewed?:ViewedInvoice){
   try{
-    if(!source)return held
-    const visible=await currentInvoice(db,dealId)
-    const owner=Object.freeze(visible.owner)
+    if(!source||(typeof target!=='string'&&(!viewed||target.invoiceId!==viewed.invoiceId)))return held
+    const visible=await currentInvoice(db,target)
+    const {dealId}=visible,owner=Object.freeze(visible.owner)
     if(viewed){
-      const {invoiceId,originals,line}=visible.pair
-      if(viewed.dealId!==dealId||viewed.clientId!==owner.clientId||viewed.invoiceId!==invoiceId||
-        viewed.documentId!==originals[1]||viewed.agreementId!==line.agreement||
-        viewed.revision!==line.revision||viewed.total!==String(line.total))return held
+      const {pair}=visible
+      if(!('dueOn' in pair)||!pair.dueOn||viewed.dueOn!==pair.dueOn||viewed.number!==pair.invoiceNumber||
+        (viewed.dealId!==undefined&&viewed.dealId!==dealId)||
+        (viewed.clientId!==undefined&&viewed.clientId!==owner.clientId)||viewed.invoiceId!==pair.invoiceId||
+        viewed.documentId!==pair.originals[1]||!same(viewed.line,pair.line))return held
     }
     const entry=await source.link(owner,dealId)
     if(!entry||!(entry.invalidated instanceof AbortSignal)||entry.invalidated.aborted)return held
@@ -265,7 +266,7 @@ export async function readCustomerInstalments(db:Parameters<typeof currentInvoic
     if(original===null)return refresh
     const first=await read(reader,owner,grant.order,start,undefined,{visible,grant,publication:original})
     if(!first||invalidated.aborted)return refresh
-    const stamp=[first.stamp,visible,grant,base,...(viewed?[viewed.dueOn]:[])]
+    const stamp=[first.stamp,visible,grant,base]
     const tag=await reviewFingerprint({stamp:stableStamp(original?[...stamp,original.stamp]:stamp)})
     const replay=published?await publishedTerms(published,grant):undefined
     if(replay===null||original?.stamp!==replay?.stamp)return refresh
@@ -273,7 +274,7 @@ export async function readCustomerInstalments(db:Parameters<typeof currentInvoic
     if(!last||first.stamp!==last.stamp||invalidated.aborted)return refresh
     const current=await source.link(owner,dealId)
     if(!current||!(current.invalidated instanceof AbortSignal)||current.invalidated.aborted||
-      !same(base,await source.balance(owner,dealId))||!same(await currentInvoice(db,dealId),visible))return held
+      !same(base,await source.balance(owner,dealId))||!same(await currentInvoice(db,target),visible))return held
     const now=source.nowMs()
     if(!Number.isSafeInteger(now)||now<last.now||now>=Date.parse(first.view.expiresAt)||
       (original&&!original.active(now))||(replay&&!replay.active(now))||

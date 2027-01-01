@@ -2079,7 +2079,11 @@ test('invoice connects the original unpaid order to its own schedule without cha
       assert.deepEqual(await view(initial.tag),initial)
       assert.deepEqual(await view(original.tag),changed)
       await t.test('請求書の閲覧からはその原本だけ。旧版、申告中、見本や期日・負担の欠落は非表示',async()=>{
-        const snapshot={...data.packets[0].snapshot,deal_id:deal,client_id:company,due_date:'2027-02-10'}
+        const opened=structuredClone(data)
+        const setDueDate=(day:string)=>opened.packets.forEach(packet=>Object.assign(packet.snapshot,{due_date:day}))
+        setDueDate('2027-02-10')
+        const {db}=local(opened)
+        const snapshot={...structuredClone(data.packets[0].snapshot),deal_id:deal,client_id:company,due_date:'2027-02-10'}
         const context={packet_id:invoice,snapshot,current_price:true,decision:null,paid_in_full:false,
           confirmed_jpy:'0',reports:[],payment_totals:{gross_jpy:'0',refund_jpy:'0',net_jpy:'0'}}
         // In-memory stand-ins for the three owners of published records.
@@ -2099,7 +2103,12 @@ test('invoice connects the original unpaid order to its own schedule without cha
           },
         }
         const show=(tag?:string)=>readInvoiceInstalments(db,invoice,context,issued,tag)
-        for(const change of [{document_id:id(90)},{revision:id(91)},{client_id:id(92)},{due_date:''},{type:'quotation'}]){
+        const due=snapshot.payment_conditions
+        const beforeShipment={...due,balance_due:'before_shipment',shipment_required_jpy:'2787'}
+        for(const change of [{document_id:id(90)},{revision:id(91)},{client_id:id(92)},{due_date:''},{type:'quotation'},
+          {company:{id:id(93)}},{number:'TEST-I2'},{due_date:'2027-02-11'},{payment_conditions:beforeShipment},
+          {payment_conditions:{...due,upfront_jpy:'1393'}},{payment_conditions:{...due,shipment_required_jpy:'1393'}},
+          {payment_conditions:{...due,rounding:'floor'}},{lines:[{...snapshot.lines[0],variant_id:id(95)}]}]){
           assert.deepEqual(await readInvoiceInstalments(db,invoice,{...context,snapshot:{...snapshot,...change}},issued),hold)
         }
         const old=id(93)
@@ -2114,9 +2123,23 @@ test('invoice connects the original unpaid order to its own schedule without cha
         assert.equal(result.state,'read')
         assert.deepEqual(result,{...initial,source:'record',tag:result.tag})
         assert.deepEqual(await show(result.tag),result)
+        const packet:Record<string,unknown>={...snapshot}
+        delete packet.deal_id
+        delete packet.client_id
+        assert.deepEqual(await readInvoiceInstalments(db,invoice,{...context,snapshot:packet},issued,result.tag),result)
+        assert.deepEqual(await readInvoiceInstalments(db,invoice,{...context,snapshot:{...packet,deal_id:deal}},issued),hold)
+        for(const change of [{due_date:'2027-02-11'},{payment_conditions:beforeShipment}]){
+          const revised=local(structuredClone(opened),(x,name,n)=>{
+            if(name===packets&&n===2)x.packets.forEach(p=>Object.assign(p.snapshot,change))
+          })
+          assert.deepEqual(await readInvoiceInstalments(revised.db,invoice,context,issued,result.tag),hold)
+        }
         snapshot.due_date='2027-02-11'
+        assert.deepEqual(await show(result.tag),hold)
+        setDueDate(snapshot.due_date)
         assert.deepEqual(await show(result.tag),changed)
-        const lost=local(structuredClone(data),(x,name,n)=>{if(name==='user'&&n===2)x.login=null})
+        assert.equal((await show()).state,'read')
+        const lost=local(structuredClone(opened),(x,name,n)=>{if(name==='user'&&n===2)x.login=null})
         assert.deepEqual(await readInvoiceInstalments(lost.db,invoice,context,issued),hold)
         schedule.offer.customerFeeJpy=null
         assert.deepEqual(await show(),hold)
