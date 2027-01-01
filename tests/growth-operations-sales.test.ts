@@ -24,6 +24,7 @@ const cancel={...candidate,request_id:id(341),action:'cancel_candidate',version:
 // Synthetic projections only. No actual account, writer or queue.
 function example(){
   const live=new AbortController()
+  const grants:AbortController[]=[]
   const state={role:'sales',terms:null as number|null,selected:null as number|null,events:[] as (typeof candidate)[],
     eventReads:0,observe:()=>{},company:lead.clientId as string,owner:owner as string,actor:owner as string,unresolved:false,stop:false,history:true,
     dealId,current:false,receipt:true,jobId:'41',opening:target.requestId,revision:version,cases:1,available:true,
@@ -126,7 +127,11 @@ function example(){
     transaction<T>(run:(tx:Transaction)=>Promise<T>){return run(db)},
   }
   const forbidden=async():Promise<never>=>{state.unexpected.push('受付・原稿');throw Error('照会専用')}
-  const source={db,policy:pilot,planner:mockPlanner,current:()=>live.signal,budget:forbidden,
+  const source={db,policy:pilot,planner:mockPlanner,current(){
+    const grant=new AbortController()
+    grants.push(grant)
+    return AbortSignal.any([live.signal,grant.signal])
+  },budget:forbidden,
     evidence:forbidden,expense:forbidden,delivery:forbidden}
   const resolve:SalesOperationSource=async(staff,selected)=>{
     state.reads++
@@ -138,7 +143,7 @@ function example(){
     if(state.readSchedule)state.afterSchedule()
     return {actor:state.actor,db:client}
   }
-  return {state,live,registration:()=>createPartnerDesk(null,login)(dealId),read:()=>createOperationsInbox({sales:bindSalesOperation(resolve)},login).next(dealId),
+  return {state,live,grants,source,registration:()=>createPartnerDesk(null,login)(dealId),read:()=>createOperationsInbox({sales:bindSalesOperation(resolve)},login).next(dealId),
     receipts:()=>createAssignedSalesCase(async(staff,id)=>{
       const issued=await resolve(staff,id)
       return issued&&{...issued,delivery:null}
@@ -246,6 +251,32 @@ test('案件の主操作は1つ。引継ぎ優先、解消後だけ同じ受付�
   f.state.receipt=false
   assert.equal((await f.assigned()).next,null)
   assert.deepEqual(f.state.unexpected,[])
+})
+
+test('予定の保存応答不明から案件を再照会。元の引取と予定の番号、担当と期日を回答まで照合',async()=>{
+  const saved=example()
+  assert.equal((await saved.receipts()).state,'receipts')
+  const result=await saved.page('assigned')
+  assert.equal(result.next?.dueOn,dueOn)
+  assert.deepEqual(await saved.page('assigned'),result)
+  assert.doesNotMatch(JSON.stringify(result),/requestId|数量|schedule|handoff/)
+  type Setup=(sample:ReturnType<typeof example>)=>void
+  const changes:Setup[]=[
+    f=>{f.state.scheduleId=id(349)},f=>{f.state.scheduled='2027-02-05'},
+    f=>{f.state.changed=()=>{f.state.scheduleId=null}},f=>{f.state.changed=()=>{f.state.history=false}},
+    f=>{f.state.changed=()=>{f.state.scheduled='2027-02-05'}},f=>{f.state.changed=()=>{f.state.evidenceVersion++}},
+    f=>{f.state.afterSchedule=()=>f.grants[0].abort()},
+    f=>{f.state.changed=()=>{f.state.afterSchedule=()=>f.grants.at(-1)!.abort()}},
+    f=>{Object.assign(f.source,{ownerId:id(345)})},f=>{Object.assign(f.source,{dealId:id(346)})},
+  ]
+  for(const change of changes){
+    const sample=example()
+    change(sample)
+    const held=await sample.page('assigned')
+    assert.equal(held.status,'hold')
+    assert.equal(held.next,null)
+    assert.deepEqual(sample.state.unexpected,[])
+  }
 })
 
 test('通常の本人照会は社名・連絡先・受付番号や出所不明の期日を渡さず、専用照会失敗時には代用しない',async()=>{

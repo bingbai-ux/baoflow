@@ -2,9 +2,9 @@ import { isPartner, type Channel, type Source } from '../leads/lead'
 import { staffForLeads } from '../leads/repository'
 import { stableRecord } from './archive'
 import type { CommunicationGuard } from './communication'
-import { readCrmFields } from './crm'
+import { CrmReadError, readCrmFields } from './crm'
 import type { Transaction } from './crm-save'
-import { readAccountOperation, readSalesBrief } from './intake'
+import { readAccountOperation, readSalesBrief, readSalesIntake } from './intake'
 import { draftReceipt, requireActive } from './job-store'
 import { registeredOrigin, registeredPartner } from './partner'
 import { operationsHold, type operationsNext } from './operations'
@@ -138,8 +138,17 @@ async function salesTask(resolve:CaseSource,session:Session,deal:Deal,
   // A pre-bound runtime can check its current registered ticket. Recovering
   // a prior follow requires its separate live source, never the directory.
   const source=typeof resolve==='function'?await resolve(session,dealId):null
-  const runtime=typeof resolve==='function'
-    ?source&&connectAssignedSales({...source,ownerId:actor,dealId,delivery:null}).runtime:resolve
+  if(source&&('ownerId' in source&&source.ownerId!==actor||'dealId' in source&&source.dealId!==dealId))return null
+  const current=source?.current,grants=new Set<AbortSignal>()
+  let assignment:string|undefined
+  const services=source&&connectAssignedSales({...source,ownerId:actor,dealId,delivery:null,current(a){
+    assignment??=stableRecord(a)
+    if(source.current!==current||assignment!==stableRecord(a))throw new CrmReadError('mismatch')
+    const signal=source.current(a)
+    grants.add(signal)
+    return signal
+  }})
+  const runtime=typeof resolve==='function'?services?.runtime:resolve
   if(!runtime||!await login()||runtime.policy.disabled!==false)return null
   const db=await runtime.ownerDb(actor)
   if(!db||source&&source.db!==db)return null
@@ -160,7 +169,7 @@ async function salesTask(resolve:CaseSource,session:Session,deal:Deal,
   if(original.ownerId!==actor||target.dealId!==dealId||target.lead.clientId!==deal.client_id)return null
   if(expected&&(expected.leadId!==target.lead.leadId||
     expected.version!==target.lead.version+Number(!first.current)))return null
-  const live=source?source.current(structuredClone(original)):
+  const live=source?AbortSignal.any([...grants]):
     await db.transaction(tx=>runtime.storage.registry.pin(tx,structuredClone(original)))
   requireActive(live)
   let contact:CommunicationGuard|undefined
@@ -183,16 +192,31 @@ async function salesTask(resolve:CaseSource,session:Session,deal:Deal,
   return async():Promise<Next>=>{
     requireActive(live)
     if(!await login())return operationsHold('access')
-    const same=await db.transaction(async tx=>{
-      if(stableRecord(await load(tx))!==stableRecord(first))return false
-      const current=first.current?target:{...target,lead:{...target.lead,version:target.lead.version+1}}
-      await readCrmFields(tx,{actorId:actor,role:'sales'},current)
-      return true
-    })
-    if(!same||live.aborted||!await login())return operationsHold('changed')
+    if(first.current){
+      const same=await db.transaction(async tx=>{
+        if(stableRecord(await load(tx))!==stableRecord(first))return false
+        await readCrmFields(tx,{actorId:actor,role:'sales'},target)
+        return true
+      })
+      if(!same)return operationsHold('changed')
+    }else{
+      // After a lost save reply, recover only the already committed pair.
+      // Recheck the owner's queue date against the exact follow event.
+      const saved=await services?.receipts()
+      if(!saved||saved.receipt.handoff.requestId!==original.requestId||
+        saved.receipt.schedule.state!=='saved'||saved.dueOn!==candidate.next?.dueOn)
+        return operationsHold('changed')
+      const intake=await readSalesIntake(saved.target,login)
+      if(intake.status!=='checked'||intake.permission!=='allowed'||intake.dueOn!==saved.dueOn||
+        intake.leadVersion!==target.lead.version+1||intake.evidenceVersion!==target.evidenceVersion)
+        return operationsHold('changed')
+    }
+    if(live.aborted||!await login())return operationsHold('changed')
     if(contact&&(!contact.current()||!await contact.reread()||!await login()||!contact.current()))
       return operationsHold('changed')
-    if(live.aborted||runtime.policy.disabled!==false||source&&source.policy.disabled!==false)
+    requireActive(...grants)
+    if(live.aborted||runtime.policy.disabled!==false||source&&(source.current!==current||
+      source.policy.disabled!==false||source.db!==db))
       return operationsHold('changed')
     return candidate
   }

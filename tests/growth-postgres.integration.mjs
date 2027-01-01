@@ -1408,6 +1408,10 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
       assert.deepEqual(committed,[{action:'handoff',requestId:assignment.requestId},{action:'record',requestId}])
       assert.deepEqual(observed,{state:'receipts',handoff:handoffId,schedule:{state:'saved',requestId}})
       assert.deepEqual(await submit(fresh,lookup,null),{state:'recorded',nextAction:form.nextAction,dueOn:form.dueOn})
+      step='case / the assigned case sees the saved schedule after both reply losses'
+      assert.deepEqual(await caseNext(fresh),{...safe,canSend:false,status:'review',reminder:null,
+        next:{party:'us',action:'相談に記録した次の対応を確認',dueOn:form.dueOn,zone:'Asia/Tokyo',
+          path:'/leads/'+lead.leadId,reason:'営業担当が記録した次の対応'}})
       assert.equal(calls,before+1)
       step='case / authenticated second writer transfers the live lead, hiding both numbers'
       const {assignedCrmTarget}=require('../src/lib/growth/crm-account.ts')
@@ -1429,6 +1433,11 @@ async function caseWorkflow(openSession,left,right,crm,writer,sample,another,sig
         step='case / ordinary page hides contact status after the second writer transfers the enquiry'
         assert.deepEqual(await ordinary(recipient),inaccessible)
         assert.deepEqual(await ordinary(fresh),{...inaccessible,reason:'changed',section:{kind:'missing'}})
+        for(const actor of [fresh,recipient]){
+          const result=await caseNext(actor)
+          assert.equal(result.status,'hold')
+          assert.equal(result.next,null)
+        }
       }finally{await recipient.signOut()}
       await assert.rejects(assignedCrmTarget(left,assignment.ownerId,dealId),
         error=>error instanceof CrmReadError&&error.reason==='mismatch')
