@@ -5,7 +5,7 @@ import type { CashPosting } from './cash-position'
 import { check, id, isoDay, matches, stableSnapshot } from './check'
 import type { BankMatch } from './collections'
 import { createJournalApprovals, reconcilePostings, type ClosingRecords } from './closing-records'
-import { readPurchaseSettlement, readPurchaseSettlements, type PurchaseSettlementReader } from './purchase-settlement'
+import { readPurchaseSettlement, readPurchaseCase, type PurchaseSettlementReader } from './purchase-settlement'
 
 type SupplierKey=Parameters<PurchaseSettlementReader['bank']>[0]
 type Key=(CollectionEvidence['key'] & {kind:'customer-receipt';revision:number}) |
@@ -155,12 +155,12 @@ async function supplier(db:SupabaseClient,target:{id:string;order:string},asOf:s
 // Trusted server owners only. The assigned case, never an incoming list of
 // orders or approval IDs, decides which original to request from each owner.
 export type SupplierRecords=Readonly<{settlement:PurchaseSettlementReader;closing:ClosingRecords|null}>
-export async function readSupplierAccounting(db:SupabaseClient,dealId:string,asOf:string,
-  records:((orderId:string)=>SupplierRecords|null)|null){
+type Suppliers=((orderId:string)=>SupplierRecords|null)|null
+async function supplierCase(db:SupabaseClient,dealId:string,asOf:string,records:Suppliers){
   const unavailable={state:'held',orders:null,activeCount:null,next:reason,...restricted} as const
   try{
     const sources=new Map<string,SupplierCheck>()
-    const purchases=await readPurchaseSettlements(db,dealId,asOf,orderId=>{
+    const {results:purchases,basis}=await readPurchaseCase(db,dealId,asOf,orderId=>{
       const owner=records?.(orderId)
       if(!owner)return null
       const source=supplierCheck(asOf,{settlement:owner.settlement,
@@ -213,9 +213,40 @@ export async function readSupplierAccounting(db:SupabaseClient,dealId:string,asO
     })
     const complete=orders.every(row=>row.state==='read')
     const activeCount=complete?orders.flatMap(row=>row.journals).filter(j=>j?.state==='active').length:null
-    return {state:complete?'read':'held',orders,activeCount,
+    const view={state:complete?'read':'held',orders,activeCount,
       next:complete?orders.find(row=>row.next)?.next??null:reason,...restricted} as const
-  }catch{return unavailable}
+    // A settlement never establishes a cost of sales. Only supply a private
+    // link to its current journal, including any correction, for verification.
+    const links=()=>{
+      check(complete&&activeCount===orders.length,reason)
+      const {invalidated,purchases,...scope}=basis()
+      const guards=[invalidated]
+      const byOrder=new Map(orders.map(row=>[row.orderId,row]))
+      const lines=purchases.map(({line,orderId})=>{
+        const row=byOrder.get(orderId),approval=sources.get(orderId)?.captured.approval
+        const journal=row?.journals?.[0]
+        check(approval&&approval.key.kind==='supplier-settlement'&&journal?.state==='active'&&
+          journal.currentExternalId&&row?.journals?.length===1,reason)
+        guards.push(approval.invalidated)
+        const {invoiceId,invoiceVersion,invoiceDigest}=approval.key
+        return {line,orderId,invoiceId,invoiceVersion,invoiceDigest,officeId:approval.officeId,
+          settlementId:journal.currentExternalId,versions:journal.versions.map(v=>v.externalId)}
+      })
+      const live=AbortSignal.any(guards)
+      check(!live.aborted,reason)
+      return {...scope,lines,invalidated:live}
+    }
+    return {view,links}
+  }catch{return {view:unavailable,links:null}}
+}
+
+export async function readSupplierAccounting(db:SupabaseClient,dealId:string,asOf:string,records:Suppliers){
+  return (await supplierCase(db,dealId,asOf,records)).view
+}
+
+export async function readCostLinks(db:SupabaseClient,dealId:string,asOf:string,records:Suppliers){
+  const {links}=await supplierCase(db,dealId,asOf,records)
+  try{return links?.()??null}catch{return null}
 }
 
 export async function readCaseAccounting(db:SupabaseClient,selection:Readonly<{id:string;order?:string}>,

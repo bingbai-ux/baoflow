@@ -218,7 +218,7 @@ async function purchases(db:SupabaseClient,dealId:string,asOf:string,byOrder:ByO
     catch{row.review=null;row.next=reason}
   }
   const orders=new Map((await start.finish(offer?.snapshot)).map(o=>[o.orderId,o]))
-  return checks.map(({key,guards,review:checked,next})=>{
+  const results=checks.map(({key,guards,review:checked,next})=>{
     const order=orders.get(key.orderId)
     let review=checked?.review??null
     check(order?.schedule&&(!review||review.termsVersion===order.schedule.version),reason)
@@ -228,11 +228,20 @@ async function purchases(db:SupabaseClient,dealId:string,asOf:string,byOrder:ByO
     const matched=review?.bank?.corrections!=null
     return {orderId:key.orderId,result:{state:matched?'read':'held',purchase,review,next:matched?null:next,...blocked}} as const
   })
+  // Keep the links and live sources private, outside the payment view.
+  const observed=checks.flatMap(row=>row.guards)
+  return {results,basis:()=>({ref:binding.ref,actorId:binding.actorId,companyId:binding.companyId,
+    invoiceRevision:binding.invoiceKey.agreementRevision,purchases:start.purchaseLines(),
+    invalidated:AbortSignal.any(observed)})}
 }
 
 // Server-side input to the whole-case accounting check. No caller-selected
 // subset, customer amount allocation or assertion about combined journals.
 export async function readPurchaseSettlements(db:SupabaseClient,dealId:string,asOf:string,byOrder:ByOrder){
+  return (await purchases(db,dealId,asOf,byOrder)).results
+}
+
+export async function readPurchaseCase(db:SupabaseClient,dealId:string,asOf:string,byOrder:ByOrder){
   return purchases(db,dealId,asOf,byOrder)
 }
 
@@ -242,7 +251,7 @@ export async function readPurchaseSettlement(db:SupabaseClient,target:FundingSel
   try{
     const selected={...target}
     check(id(selected.order)&&Object.keys(selected).length===2,reason)
-    const [row]=await purchases(db,selected.id,asOf,()=>reader,selected.order)
+    const [row]=(await purchases(db,selected.id,asOf,()=>reader,selected.order)).results
     check(same(selected,target),reason)
     return row.result
   }catch{return unavailable}

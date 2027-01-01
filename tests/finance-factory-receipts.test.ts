@@ -7,6 +7,7 @@ import { accountingReview, mockAccounting, type JournalApproval, type JournalRec
 import { readCaseAccounting, readSupplierAccounting, type CaseAccountingReader, type JournalCorrection,
   type SupplierRecords } from '../src/lib/finance/case-accounting'
 import { createJournalApprovals, type ClosingRecords } from '../src/lib/finance/closing-records'
+import { createCostCheckedAccounting, type CaseCostRecords, type PostedCosts } from '../src/lib/finance/case-cost'
 import type { CashPosting } from '../src/lib/finance/cash-position'
 import { readPurchaseSettlement, type PurchaseSettlementReader } from '../src/lib/finance/purchase-settlement'
 import { checkedSettlementIntent, settlementBinding } from '../src/lib/finance/settlement'
@@ -704,6 +705,47 @@ test('案件仕入 | 担当管理者が全発注の請求・受取・出金を�
   assert.equal(empty.activeCount,null)
   assert.deepEqual(empty.orders?.map(o=>[o.purchase.receivedUsd,o.invoice,o.settlement,o.journals]),
     [['10.0000',null,null,null],['10.0000',null,null,null]])
+})
+
+test('案件原価 | 売上側の計上と別原本の税抜原価を発注別に照合。支払・旧訂正・別案件は代用不可',async()=>{
+  const a=supplierSources('a'),b=supplierSources('b'),before=structuredClone(a.x)
+  const db=local(a.x).db,period={from:'2026-12-01',through:today}
+  const key={directorId:'staff',ref,period,invoiceRevision:'rev',saleRevision:5}
+  const statement={...key,revision:8,ownerId:'sales',operationRevision:1,invalidated:new AbortController().signal,
+    lines:[{...lines[0],returnedNetJpy:100,bookedJpy:900,costJpy:650},
+      {...lines[1],returnedNetJpy:0,bookedJpy:1533,costJpy:975}]}
+  // Independent synthetic books. Each bank debit is 1550. Neither the bank
+  // amounts nor the 1490 carrying values are the recognized cost of sales.
+  const costs:PostedCosts={...key,companyId:'issuer',officeId:'office',statementRevision:8,
+    complete:true,kind:'cost-of-sales',currency:'JPY',tax:'excluded',invalidated:new AbortController().signal,
+    lines:[{orderId:'po-b',quoteId:'b',invoiceId:'bill-b',invoiceVersion:2,invoiceDigest:'b'.repeat(64),
+      settlementId:'journal-2-b',journalId:'cost-b',revision:3,status:'posted',postedOn:'2026-12-29',netJpy:975},
+    {orderId:'po-a',quoteId:'a',invoiceId:'bill',invoiceVersion:2,invoiceDigest:'a'.repeat(64),
+      settlementId:'journal-2',journalId:'cost-a',revision:1,status:'posted',postedOn:'2026-12-30',netJpy:650}]}
+  const records:CaseCostRecords={supplier:order=>order==='po-a'?a:order==='po-b'?b:null,
+    sales:{revision:async()=>8,statement:async()=>statement},costs:async()=>costs}
+  const checked=createCostCheckedAccounting(db,records)
+  const args=[a.actor,'deal',period] as const
+  assert.equal(await checked.revision(...args),8)
+  const verified=await checked.statement(...args)
+  assert.ok(verified&&!verified.invalidated.aborted)
+  assert.deepEqual(verified.lines,statement.lines)
+  assert.equal('journals' in verified,false)
+  const inspect=(current:PostedCosts|null)=>createCostCheckedAccounting(db,{...records,costs:async()=>current}).inspect(...args)
+  assert.deepEqual(await inspect(null),{state:'held',need:'costs'})
+  const [second,first]=costs.lines
+  for(const row of [{...costs,ref:{...ref,dealId:'other'}},
+    {...costs,lines:[{...second,quoteId:'a'},{...first,quoteId:'b'}]},
+    {...costs,lines:[{...second,netJpy:1550},first]},
+    {...costs,lines:[{...second,settlementId:'journal-1-b'},first]}])
+    assert.deepEqual(await inspect(row),{state:'held',need:'mismatch'})
+  const wrong=createCostCheckedAccounting(db,{...records,supplier:()=>b})
+  assert.deepEqual(await wrong.inspect(...args),{state:'held',need:'journals'})
+  assert.equal(await checked.statement(a.actor,'other',period),null)
+  assert.equal(await checked.statement({...a.actor,actorId:'sales'},'deal',period),null)
+  assert.deepEqual(a.x,before)
+  b.controller.abort()
+  assert.equal(verified.invalidated.aborted,true)
 })
 
 test('案件仕入 | 同額の別発注の原本や失効した訂正は使用せず、一部だけの件数を確定しない',async()=>{

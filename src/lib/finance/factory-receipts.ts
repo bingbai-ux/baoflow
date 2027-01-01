@@ -348,6 +348,17 @@ export async function beginReceiptCheck(db:SupabaseClient,dealId:string,asOf:str
   return {
     invoice:structuredClone({...data.invoice,totalJpy:scope.totalJpy}),
     paymentConditions:finance?{...scope.paymentConditions}:null,
+    // Internal link for the accounting reader. The invoice order and the
+    // purchase order may differ even when amounts and quantities coincide.
+    purchaseLines(){
+      check(finance&&scope.role==='admin',access)
+      const orders=new Map(data.orders.map(row=>[row.source_quote_id,row.id]))
+      return scope.lines.map(({quote_id,price_revision,quantity,quantity_unit,unit_jpy,net_jpy})=>{
+        const orderId=orders.get(quote_id)
+        check(orderId,evidence)
+        return {orderId,line:{quote_id,price_revision,quantity,quantity_unit,unit_jpy,net_jpy}}
+      })
+    },
     // Server-side binding only. Never use a deal, officer or issuer supplied
     // alongside a payment amount as evidence of its assignment.
     binding:(credits:readonly {id:string;report_id:string;amount_jpy:number;received_on:string}[])=>({
