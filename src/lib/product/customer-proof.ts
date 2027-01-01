@@ -1,7 +1,8 @@
 import { isDeepStrictEqual as same } from 'node:util'
+import { createHash } from 'node:crypto'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { customerWorkspace } from '../portal/customer-workspace'
-import { artworkDigest, artworkId, proofState, type Proof } from '../process/artwork'
+import { artworkDigest, artworkFormat, artworkId, MAX_ARTWORK_BYTES, proofState, type Proof } from '../process/artwork'
 import { shippingOrders } from '../shipping/queue'
 import type { CupSubmissionKey } from './submission'
 
@@ -94,9 +95,14 @@ async function read(db:SupabaseClient,key:CustomerProofKey){
   return {proof,stage:order.proof}
 }
 
-// Internal server projection. This reports who checks next, never permission
-// to submit a file. The actual registration has additional locked checks.
-export async function readCustomerProof(db:SupabaseClient,requested:CustomerProofKey){
+type Observation={
+  owner:NonNullable<Awaited<ReturnType<typeof viewer>>>
+  record:Exclude<Awaited<ReturnType<typeof read>>,string>
+}
+
+// Keep file inspection between the two reads. The callback is private: neither
+// the viewer nor any original proof is exposed by the public projection.
+async function inspect(db:SupabaseClient,requested:CustomerProofKey,between?:(seen:Observation)=>void|Promise<void>){
   try{
     const key={...requested}
     if(![key.dealId,key.orderId,key.variantId,key.specRevision].every(id) ||
@@ -105,6 +111,7 @@ export async function readCustomerProof(db:SupabaseClient,requested:CustomerProo
     if(!owner)return guidance('blocked')
     const first=await read(db,key)
     if(typeof first==='string')return guidance(first)
+    if(between)await between({owner,record:first})
     const current=await read(db,key)
     const after=await viewer(db,key)
     if(!after || owner.actorId!==after.actorId || owner.companyId!==after.companyId)return guidance('blocked')
@@ -126,4 +133,53 @@ export async function readCustomerProof(db:SupabaseClient,requested:CustomerProo
   }catch{
     return guidance('unavailable')
   }
+}
+
+export function readCustomerProof(db:SupabaseClient,requested:CustomerProofKey){
+  return inspect(db,requested)
+}
+
+type Selection=Readonly<{version:string;file:File}>
+type Finding='held'|'invalidVersion'|'invalidFile'|'duplicateVersion'|'sameContent'|'initial'|'replacement'
+function finding(state:Finding){
+  return {state,rights:'unknown' as const,upload:false as const,manufacture:false as const}
+}
+
+async function compareFile(proof:Proof,{version,file}:Selection):Promise<Finding>{
+  const label=typeof version==='string' && version.trim()
+  if(!label || label.length>80 || /:\/\/|[<>]/.test(label))return 'invalidVersion'
+  if(proof.history.some(row=>row.version===label))return 'duplicateVersion'
+  if(!(file instanceof File) || file.size>MAX_ARTWORK_BYTES)return 'invalidFile'
+  const bytes=new Uint8Array(await file.arrayBuffer())
+  if(bytes.length!==file.size || !artworkFormat(bytes,file.type))return 'invalidFile'
+  const digest=createHash('sha256').update(bytes).digest('hex')
+  // Matching bytes are a warning about the selected file, not an additional
+  // database constraint. A different digest does not establish usage rights.
+  if(proof.history.some(row=>row.digest===digest))return 'sameContent'
+  return proof.history.length?'replacement':'initial'
+}
+
+// Keep check on the server only, for this opening. Pass a fresh customer
+// connection and the currently displayed key when a file is selected.
+export async function openCustomerProofSelection(db:SupabaseClient,requested:CustomerProofKey){
+  const key={...requested}
+  let opened:Observation|undefined
+  const result=await inspect(db,key,seen=>{opened=seen})
+  const view=same(key,requested)?result:guidance('changed')
+  if(view.state!=='initial' && view.state!=='returned')opened=undefined
+  let latest=0
+  async function check(current:SupabaseClient,target:CustomerProofKey,selection:Selection){
+    const turn=++latest
+    if(!same(key,target))opened=undefined
+    if(!opened || !selection)return finding('held')
+    const {version,file}=selection
+    let match:Finding='held'
+    const after=await inspect(current,key,async seen=>{
+      if(!same(opened,seen))return
+      match=await compareFile(seen.record.proof,{version,file})
+    })
+    if(after.state!==view.state || !same(key,target) || match==='held')opened=undefined
+    return finding(opened && turn===latest && selection.version===version && selection.file===file?match:'held')
+  }
+  return {guidance:{...view,rights:'unknown' as const},check}
 }

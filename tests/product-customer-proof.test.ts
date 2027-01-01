@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import test from 'node:test'
-import { readCustomerProof, type CustomerProofKey } from '../src/lib/product/customer-proof'
+import { openCustomerProofSelection, readCustomerProof, type CustomerProofKey } from '../src/lib/product/customer-proof'
 import type { Proof } from '../src/lib/process/artwork'
 import type { ShippingOrder } from '../src/lib/shipping/queue'
 
@@ -60,7 +61,7 @@ function source(data:Sample,change?:(name:string,read:number)=>void){
       }
     }
   } as unknown as Parameters<typeof readCustomerProof>[0]
-  return {read:(target:CustomerProofKey=key)=>readCustomerProof(db,target),calls}
+  return {db,read:(target:CustomerProofKey=key)=>readCustomerProof(db,target),calls}
 }
 
 test('正式図面なしの紙カップで未提出・V1差戻し・V2双方確認・製造開始を区別する',async()=>{
@@ -159,4 +160,120 @@ test('読取中の取下げ・再ログイン・別法人・製造開始・校�
     const api=source(data,(name,n)=>{if(step===name&&n===2)change(data)})
     assert.deepEqual(await api.read(),answer(state))
   }
+})
+
+const selection=(state:string)=>({state,rights:'unknown',upload:false,manufacture:false})
+const draft=(label:string)=>'%PDF-1.4\n% synthetic '+label+'\n%%EOF'
+const choose=(version='V3',content='three')=>({version,file:new File([draft(content)],'test.pdf',{type:'application/pdf'})})
+function returned(){
+  const s=sample()
+  s.latest.decisions[1].verdict='return'
+  s.order.proof='returned'
+  s.prior.digest=createHash('sha256').update(draft('one')).digest('hex')
+  s.latest.digest=createHash('sha256').update(draft('two')).digest('hex')
+  return s
+}
+
+test('初稿の選択でファイルの形式だけを照合。図面・利用権・入稿・製造許可を推定しない',async()=>{
+  const s=sample(),pin={...key,proofId:null}
+  s.proof.history=[]
+  s.order.proof='upload'
+  const {db,calls}=source(s)
+  const before=structuredClone(s)
+  const {guidance,check}=await openCustomerProofSelection(db,pin)
+  assert.deepEqual(guidance,{...answer('initial','client'),rights:'unknown'})
+  assert.deepEqual(await check(db,pin,choose('V1')),selection('initial'))
+  assert.equal(calls.filter(name=>name==='phase1_upload_scope').length,4)
+  assert.equal(calls.filter(name=>name==='phase1_proofs').length,4)
+  // Same header and trailer test as the existing route. This is not an image-quality check.
+  const signature=new Uint8Array([137,80,78,71,13,10,26,10,73,69,78,68,174,66,96,130])
+  const image=new File([signature],'test.png',{type:'image/png'})
+  assert.deepEqual(await check(db,pin,{version:'V1',file:image}),selection('initial'))
+  for(const label of ['  ','<仮>', 'a'.repeat(81),'https://example.invalid']){
+    assert.deepEqual(await check(db,pin,choose(label)),selection('invalidVersion'))
+  }
+  for(const file of [
+    new File([draft('one')],'a.png',{type:'image/png'}),
+    new File(['broken'],'a.pdf',{type:'application/pdf'}),
+    new File([new Uint8Array(4*1024*1024+1)],'a.pdf',{type:'application/pdf'})
+  ])assert.deepEqual(await check(db,pin,{version:'V1',file}),selection('invalidFile'))
+  assert.deepEqual(s,before)
+  s.proof.history=[s.prior]
+  s.order.proof='returned'
+  assert.deepEqual(await check(db,pin,choose('V1')),selection('held'))
+})
+
+test('差し戻し後に最新版と過去版の番号重複・同内容・別原稿を区別し、履歴を返さない',async()=>{
+  const s=returned(),before=structuredClone(s)
+  const {guidance,check}=await openCustomerProofSelection(source(s).db,key)
+  assert.deepEqual(guidance,{...answer('returned','client'),rights:'unknown'})
+  for(const version of [' V1 ','V2'])assert.deepEqual(await check(source(s).db,key,choose(version)),selection('duplicateVersion'))
+  for(const text of ['one','two'])assert.deepEqual(await check(source(s).db,key,choose('V3',text)),selection('sameContent'))
+  assert.deepEqual(await check(source(s).db,key,choose()),selection('replacement'))
+  assert.deepEqual(s,before)
+})
+
+test('別法人、別の本人、別案件、旧版、読取不能、製造後は同じ原稿でも確認結果を返さない',async()=>{
+  const changes:((s:Sample)=>unknown)[]=[
+    s=>s.companyId=id(31),s=>s.actorId=s.profileId=id(32),s=>s.client=false,s=>s.visible=false,
+    s=>s.proof.dealId=id(33),s=>s.proof.revision=id(34),s=>s.proof.role='factory',s=>s.scope=false,
+    s=>s.rows.pop(),s=>s.rows.push(s.proof),s=>s.proof.history.pop(),s=>s.prior.digest='c'.repeat(64),
+    s=>s.latest.decisions[1].basis='訂正',s=>s.failure='phase1_proofs',
+    s=>{s.proof.started=true;s.order.proof=null;s.latest.decisions[1].verdict='approve'}
+  ]
+  for(const change of changes){
+    const s=returned(),other=returned()
+    const {check}=await openCustomerProofSelection(source(s).db,key)
+    change(other)
+    assert.deepEqual(await check(source(other).db,key,choose('V2','two')),selection('held'))
+    assert.deepEqual(await check(source(s).db,key,choose()),selection('held'))
+  }
+  for(const state of ['review','approved','started'] as const){
+    const s=sample()
+    if(state==='review'){s.latest.decisions=[];s.order.proof='review'}
+    if(state==='started'){s.proof.started=true;s.order.proof=null}
+    const {guidance,check}=await openCustomerProofSelection(source(s).db,key)
+    assert.equal(guidance.state,state)
+    assert.deepEqual(await check(source(returned()).db,key,choose()),selection('held'))
+  }
+  for(const field of Object.keys(key)){
+    const {check}=await openCustomerProofSelection(source(returned()).db,key)
+    assert.deepEqual(await check(source(returned()).db,{...key,[field]:id(35)},choose()),selection('held'))
+  }
+})
+
+test('ファイル読取後の照合で消失・権限喪失を検出。遅れて届いた原稿の判定は使わない',async()=>{
+  for(const action of ['scope','history','viewer','file']){
+    const s=returned(),{db}=source(s),candidate=choose()
+    const {check}=await openCustomerProofSelection(db,key)
+    const bytes=candidate.file.arrayBuffer.bind(candidate.file)
+    candidate.file.arrayBuffer=async()=>{
+      if(action==='scope')s.scope=false
+      if(action==='history')s.proof.history.pop()
+      if(action==='viewer')s.companyId=id(38)
+      if(action==='file')candidate.file=choose('V3','two').file
+      return bytes()
+    }
+    assert.deepEqual(await check(db,key,candidate),selection('held'))
+  }
+  const {db}=source(returned()),slow=choose()
+  const {check}=await openCustomerProofSelection(db,key)
+  const bytes=slow.file.arrayBuffer.bind(slow.file)
+  let newer:Awaited<ReturnType<typeof check>>|undefined
+  slow.file.arrayBuffer=async()=>{
+    newer=await check(db,key,choose('V3','two'))
+    return bytes()
+  }
+  assert.deepEqual(await check(db,key,slow),selection('held'))
+  assert.deepEqual(newer,selection('sameContent'))
+})
+
+test('画面を開く途中に表示版が変わったら、元の案内もファイル判定も引き継がない',async()=>{
+  const target={...key}
+  const {db}=source(returned(),(name,n)=>{
+    if(name==='phase1_proofs' && n===2)target.specRevision=id(39)
+  })
+  const {guidance,check}=await openCustomerProofSelection(db,target)
+  assert.deepEqual(guidance,{...answer('changed'),rights:'unknown'})
+  assert.deepEqual(await check(db,key,choose()),selection('held'))
 })
