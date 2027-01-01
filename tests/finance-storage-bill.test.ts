@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { readCompanyStorageBill, readCurrentStorageEstimateByPurchase, readStorageBillByPurchase,
-  readStorageAccounting, type StorageAccountingRecords } from '../src/lib/finance/storage-bill'
+  readStorageAccounting, type StorageAccountingRecords, type StorageReportApproval } from '../src/lib/finance/storage-bill'
 import { accountingReview, mockAccounting, type JournalApproval, type JournalReceipt } from '../src/lib/finance/accounting'
 import { storageInvoiceAmounts } from '../src/lib/utils/storage-invoice'
 import { bill, terms, statement } from './fixtures/finance-warehouse'
@@ -485,7 +485,14 @@ function storageCase(last:'correct'|'cancel'='correct'){
   const book=structuredClone({mapping,source:versions[1].source,entries,prior:entries.map(attempt=>({attempt,result:'accepted' as const}))})
   const changes=structuredClone([{evidenceId:'correction',status:'approved' as const,coverage:'whole' as const,
     before:versions[0],after:versions[1]}])
-  const approvals={complete:true as const,officeId,closedThrough:mapping.closedThrough,
+  const history:StorageReportApproval[]=[1,2,3].map(reportRevision=>({
+    approvalId:'report-'+reportRevision,approvedOn:'2026-01-0'+reportRevision,
+    action:reportRevision===1?'approve':'correct',replaces:reportRevision===1?null:'report-'+(reportRevision-1),
+    status:'approved',coverage:'whole',monthly:structuredClone({...monthly,reportRevision,
+      statement:{...report,countedCartons:[4,3,2][reportRevision-1]}}),
+  }))
+  const reports={complete:true as const,versions:history}
+  const approvals={complete:true as const,officeId,closedThrough:mapping.closedThrough,reportApprovalId:'report-3',
     monthly:structuredClone(monthly),terms:structuredClone(contract.terms),versions,corrections:changes}
   const grant=new AbortController()
   const calls:string[]=[]
@@ -497,12 +504,12 @@ function storageCase(last:'correct'|'cancel'='correct'){
     }
   }
   const sources:StorageAccountingRecords={contract:owner('contract',contract),warehouse:owner('warehouse',monthly),
-    approvals:owner('approvals',approvals),book:owner('book',book,key)}
+    reports:owner('reports',reports),approvals:owner('approvals',approvals),book:owner('book',book,key)}
   const open=(visit?:(table:string,n:number)=>void)=>{
     const {db,calls}=local(data,visit,actual)
     return {calls,read:(input:StorageAccountingRecords|null=sources)=>readStorageAccounting(db,deal,orderId,month,asOf,input)}
   }
-  return {data,actual,contract,monthly,book,approvals,grant,calls,sources,open,key}
+  return {data,actual,contract,monthly,book,approvals,history,grant,calls,sources,open,key,owner}
 }
 
 test('担当管理者 | 発注100個の実入庫・月末90個2箱と法人請求407円。会計訂正後も1件で仕入・着金に加えない',async()=>{
@@ -515,7 +522,7 @@ test('担当管理者 | 発注100個の実入庫・月末90個2箱と法人請�
   ['company',407,407,1,3,1,null,null,false,false,false,false])
   assert.deepEqual(result.journal.versions.map(v=>[v.action,v.afterClose]),[['propose',false],['correct',true]])
   assert.doesNotMatch(JSON.stringify(result),/email|payment_details|evidenceId|buyer|usage|00000000-|consent/i)
-  for(const name of ['contract','warehouse','approvals','book'])assert.equal(calls.filter(v=>v===name).length,2)
+  for(const name of ['contract','warehouse','reports','approvals','book'])assert.equal(calls.filter(v=>v===name).length,2)
   for(const name of ['inventory_transactions','inbound_shipment_items','factory_purchase_orders','storage_billing'])
     assert.equal(session.calls.filter(v=>v===name).length,2)
   assert.deepEqual(await session.read(),result)
@@ -523,6 +530,52 @@ test('担当管理者 | 発注100個の実入庫・月末90個2箱と法人請�
   const cancel=await storageCase('cancel').open().read()
   assert.equal(cancel.state,'read')
   assert.deepEqual([cancel.journal.state,cancel.invoiceJpy,cancel.matchedInvoiceJpy,cancel.activeCount],['cancelled',407,null,0])
+})
+
+test('月報の全訂正を照合し、再取込も法人1件。会計原本の未着と取消済みを区別する',async()=>{
+  const x=storageCase()
+  x.history.reverse()
+  const session=x.open(),result=await session.read()
+  assert.deepEqual([result.reportRevision,result.reportAction,result.bookStatus,result.activeCount,
+    result.matchedInvoiceJpy,result.orderShareJpy],[3,'correct','matched',1,407,null])
+  assert.deepEqual(await session.read(),result)
+  const absent=await session.read({...x.sources,book:x.owner('book',null)})
+  assert.deepEqual([absent.state,absent.reportRevision,absent.reportAction,absent.bookStatus,
+    absent.activeCount,absent.invoiceJpy,absent.matchedInvoiceJpy],['held',3,'correct','missing',null,null,null])
+  const wrong=await session.read({...x.sources,book:x.owner('book',null,{...x.key,actorId:other})})
+  assert.deepEqual([wrong.bookStatus,wrong.reportRevision],['unverified',null])
+  for(const action of ['cancel','correct'] as const){
+    const y=storageCase(action)
+    y.history.push({...y.history[2],approvalId:'cancelled',approvedOn:'2026-01-07',action:'cancel',replaces:'report-3'})
+    y.approvals.reportApprovalId='cancelled'
+    const cancelled=await y.open().read()
+    assert.deepEqual([cancelled.state,cancelled.reportAction,cancelled.activeCount,cancelled.matchedInvoiceJpy],
+      action==='cancel'?['read','cancel',0,null]:['held',null,null,null])
+  }
+})
+
+test('月報の欠版・重複・異なる担当や原本・未承認・失効は請求と仕訳を確定しない',async()=>{
+  type Case=ReturnType<typeof storageCase>
+  const edits:((x:Case)=>void)[]=[
+    x=>x.history.splice(1,1),x=>x.history.push(x.history[2]),
+    x=>x.history[1]={...x.history[1],coverage:'partial'},
+    x=>x.history[1]={...x.history[1],status:'withdrawn'},
+    x=>x.history[1]={...x.history[1],replaces:'unknown'},
+    x=>x.history[2]={...x.history[2],approvedOn:'2026-01-08'},
+    x=>Object.assign(x.history[0].monthly.statement,{clientId:other}),
+    x=>Object.assign(x.history[2].monthly.statement,{countedCartons:3}),
+    x=>x.approvals.reportApprovalId='report-2',
+    x=>x.sources.reports=x.owner('reports',{complete:true,versions:x.history},{...x.key,actorId:other}),
+    x=>x.sources.book=async lookup=>{x.grant.abort();return x.owner('book',null)(lookup)},
+    x=>x.sources.book=async lookup=>{x.history[0]={...x.history[0],status:'pending'};return x.owner('book',x.book)(lookup)},
+  ]
+  for(const [i,edit] of edits.entries()){
+    const x=storageCase()
+    edit(x)
+    const result=await x.open().read()
+    assert.deepEqual([result.state,result.reportRevision,result.bookStatus,result.activeCount,result.invoiceJpy],
+      ['held',null,'unverified',null,null],String(i))
+  }
 })
 
 test('担当管理者 | 権限外の会計開示なし。営業の同意・実棚照会を代行せず、原本なしは保留',async()=>{
@@ -538,7 +591,7 @@ test('担当管理者 | 権限外の会計開示なし。営業の同意・実�
   const x=storageCase()
   assert.deepEqual(await local(x.data).byOrder(),held)
   assert.equal((await x.open().read(null)).state,'held')
-  for(const owner of ['contract','warehouse','book','approvals'] as const){
+  for(const owner of ['contract','warehouse','reports','book','approvals'] as const){
     const result=await x.open().read({...x.sources,[owner]:async()=>null})
     assert.deepEqual([result.state,result.matchedInvoiceJpy,result.activeCount,result.journal],['held',null,null,null])
   }

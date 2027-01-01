@@ -8,7 +8,7 @@ import type { JournalCorrection } from './case-accounting'
 import { amount, check, id, instantNs, isoDay, stableSnapshot } from './check'
 import { assignedAgreement, readInvoicePackets } from './factory-receipts'
 import { readStockDeal } from './stock-source'
-import { orderedMovements, reviewWarehouseBill, type WarehouseMonth, type WarehouseContext } from './warehouse'
+import { orderedMovements, reviewWarehouseBill, sameHolding, type WarehouseMonth, type WarehouseContext } from './warehouse'
 
 // 022 adds the issue columns. 051 copies the approved figures into metadata.
 // Read only the fields needed for reconciliation, never the full metadata.
@@ -214,12 +214,21 @@ type Part<T>=(lookup:Lookup)=>Promise<Readonly<{key:StorageKey;record:T;invalida
 type MonthlyEvidence=Readonly<{scope:'company';complete:true;reportRevision:number;statement:WarehouseMonth
   receipts:readonly {shipmentId:string;lineId:string;movementId:string}[]}>
 type Amendment=Pick<JournalCorrection,'evidenceId'|'status'|'coverage'|'before'|'after'>
+// Retained independently of the current warehouse statement and the book.
+// A cancellation refers to the last approved edition, not a new zero report.
+export type StorageReportApproval=Readonly<{
+  approvalId:string;approvedOn:string;action:'approve'|'correct'|'cancel';replaces:string|null
+  status:'approved'|'pending'|'withdrawn';coverage:'whole'|'partial';monthly:MonthlyEvidence
+}>
+type ReportHistory=Readonly<{complete:true;versions:readonly StorageReportApproval[]}>
 export interface StorageAccountingRecords {
   contract:Part<Pick<WarehouseContext,'terms'|'offer'>>
   warehouse:Part<MonthlyEvidence>
-  approvals:Part<Readonly<{officeId:string;closedThrough:string;complete:true;monthly:MonthlyEvidence;terms:WarehouseContext['terms']
-    versions:readonly JournalApproval[];corrections:readonly Amendment[]}>>
-  book:Part<Parameters<typeof traceApprovedJournal>[1]>
+  reports:Part<ReportHistory>
+  approvals:Part<Readonly<{officeId:string;closedThrough:string;complete:true;reportApprovalId:string
+    monthly:MonthlyEvidence;terms:WarehouseContext['terms'];versions:readonly JournalApproval[];corrections:readonly Amendment[]}>>
+  // Only an authorized, bound null record confirms the book is unavailable.
+  book:Part<Parameters<typeof traceApprovedJournal>[1]|null>
 }
 
 const same=(left:unknown,right:unknown)=>stableSnapshot(left)===stableSnapshot(right)
@@ -285,13 +294,38 @@ async function monthlyReceipts(db:SupabaseClient,key:StorageKey,monthly:MonthlyE
   return {receipts:receipts.rows,movements:movements.rows}
 }
 
+// A corrected report need not have the same revision as the invoice or the
+// journal. Follow the whole approved chain, regardless of import order.
+function matchReportHistory(key:StorageKey,current:MonthlyEvidence,history:ReportHistory){
+  check(history.complete===true && history.versions.length>0,reason)
+  const versions=[...history.versions].sort((a,b)=>a.monthly.reportRevision-b.monthly.reportRevision ||
+    Number(a.action==='cancel')-Number(b.action==='cancel'))
+  const seen=new Set<string>()
+  for(const [index,entry] of versions.entries()){
+    const prior=versions[index-1],{monthly,action}=entry,{statement}=monthly
+    check(id(entry.approvalId) && !seen.has(entry.approvalId) && entry.status==='approved' &&
+      entry.coverage==='whole' && isoDay(entry.approvedOn) && entry.approvedOn<=key.asOf &&
+      entry.approvedOn.slice(0,7)>=key.month && entry.replaces===(prior?.approvalId??null) &&
+      monthly.scope==='company' && monthly.complete===true && statement.verified===true &&
+      statement.month===key.month && statement.evidenceId===key.reportId &&
+      statement.contractRevision===current.statement.contractRevision && sameHolding(statement,current.statement),reason)
+    if(prior)check(prior.approvedOn<=entry.approvedOn && prior.action!=='cancel',reason)
+    if(action==='cancel')check(prior && same(monthly,prior.monthly),reason)
+    else check(action===(prior?'correct':'approve') && monthly.reportRevision===index+1,reason)
+    seen.add(entry.approvalId)
+  }
+  const head=versions[versions.length-1]
+  check(same(head.monthly,current),reason)
+  return head
+}
+
 // The approved journal and each whole correction must be independently
 // available. Journal revisions never create a new invoice or bank receipt.
-function matchStorageJournal(key:StorageKey,monthly:MonthlyEvidence,
+function matchStorageJournal(key:StorageKey,
   approval:NonNullable<Awaited<ReturnType<StorageAccountingRecords['approvals']>>>['record'],
   book:Parameters<typeof traceApprovedJournal>[1]){
   const {versions,corrections}=approval
-  check(approval.complete===true && same(approval.monthly,monthly) && approval.officeId===book.mapping.officeId &&
+  check(approval.officeId===book.mapping.officeId &&
     approval.closedThrough===book.mapping.closedThrough && corrections.length===versions.length-1,reason)
   const trace=traceApprovedJournal({role:'admin',actorId:key.actorId},book,versions,key.asOf)
   const seen=new Set<string>()
@@ -313,6 +347,7 @@ function matchStorageJournal(key:StorageKey,monthly:MonthlyEvidence,
 export async function readStorageAccounting(db:SupabaseClient,dealId:string,orderId:string,month:string,asOf:string,
   sources:StorageAccountingRecords|null){
   const blocked={canPost:false,canIssue:false,canPay:false,canRetry:false,orderShareJpy:null,bankReceivedJpy:null} as const
+  const withheld={state:'held',invoiceJpy:null,matchedInvoiceJpy:null,journal:null,activeCount:null,...blocked} as const
   try{
     check(typeof window==='undefined' && sources && uuid(dealId) && uuid(orderId) && isoDay(asOf) &&
       id(month) && /^(?!0000)\d{4}-(0[1-9]|1[0-2])$/.test(month) && month<asOf.slice(0,7),reason)
@@ -334,7 +369,7 @@ export async function readStorageAccounting(db:SupabaseClient,dealId:string,orde
     async function read<T>(owner:Part<T>){
       const part=await owner.call(sources,{...lookup})
       check(part && same(part.key,key) && part.invalidated instanceof AbortSignal &&
-        !part.invalidated.aborted && part.record!=null,reason)
+        !part.invalidated.aborted && part.record!==undefined,reason)
       guards.push(part.invalidated)
       return structuredClone(part.record)
     }
@@ -346,19 +381,28 @@ export async function readStorageAccounting(db:SupabaseClient,dealId:string,orde
       const monthly=await read(sources.warehouse)
       check(offer.price===null && monthly.scope==='company' && monthly.complete===true && amount(monthly.reportRevision,1),reason)
       reviewWarehouseBill({role:'admin',actorId:key.actorId},offer,terms,monthly.statement,bill,'approved')
+      const reports=await read(sources.reports)
+      const head=matchReportHistory(key,monthly,reports)
       const posted=await monthlyReceipts(db,key,monthly)
-      return {terms,offer,monthly,posted}
+      return {terms,offer,monthly,posted,reports,head}
     }
     const first=await warehouse()
-    const approvals=await read(sources.approvals),book=await read(sources.book)
-    check(same(first.terms,approvals.terms),reason)
-    const journal=matchStorageJournal(key,first.monthly,approvals,book)
+    const approvals=await read(sources.approvals)
+    check(same(first.terms,approvals.terms) && approvals.complete===true &&
+      approvals.reportApprovalId===first.head.approvalId && same(approvals.monthly,first.monthly),reason)
+    const book=await read(sources.book)
+    const journal=book===null?null:matchStorageJournal(key,approvals,book)
+    if(journal)check((first.head.action!=='cancel' || journal.state==='cancelled') &&
+      journal.versions[journal.versions.length-1].postedOn>=first.head.approvedOn,reason)
     check(same(first,await warehouse()) && same(approvals,await read(sources.approvals)) &&
       same(book,await read(sources.book)) && same(row,await issued(db,ref.clientId,month)) &&
       same(original,await purchase(db,dealId,orderId,'admin')) &&
       same(agreement,(await assignedAgreement(db,dealId,ref)).scope) && !guards.some(g=>g.aborted),reason)
-    return {state:'read',scope:'company',month,invoiceVersion:bill.version,invoiceJpy:bill.total,
-      reportRevision:first.monthly.reportRevision,journal,activeCount:journal.state==='active'?1:0,
+    const report={scope:'company',month,reportRevision:first.monthly.reportRevision,
+      reportAction:first.head.action} as const
+    if(!journal)return {...withheld,...report,bookStatus:'missing'} as const
+    return {state:'read',...report,bookStatus:'matched',invoiceVersion:bill.version,invoiceJpy:bill.total,
+      journal,activeCount:journal.state==='active'?1:0,
       matchedInvoiceJpy:journal.state==='active'?bill.total:null,...blocked} as const
-  }catch{return {state:'held',invoiceJpy:null,matchedInvoiceJpy:null,journal:null,activeCount:null,...blocked} as const}
+  }catch{return {...withheld,reportRevision:null,reportAction:null,bookStatus:'unverified'} as const}
 }
