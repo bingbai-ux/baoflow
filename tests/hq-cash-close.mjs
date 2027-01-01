@@ -181,6 +181,12 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
   // each independent publication still carries its own date and invoice.
   let paymentReads=0,bankReads=0,journalReads=0
   const join=(db,exported=deposit)=>bindCurrentCaseCollections(db,{
+    // Only the dated statement here is synthetic. No inspection or
+    // request preference is evidence of a payment-session clock.
+    calendar:{async sample(selected){
+      if(!same(selected,key))return null
+      return {key,databaseDay:asOf,observedAt:new Date().toISOString(),invalidated:guard.signal}
+    }},
     provider:{...provider,async payments(selected,day){
       paymentReads++
       return provider.payments(selected,day)

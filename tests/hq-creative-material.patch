@@ -1,13 +1,13 @@
 diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creative-pg.ts
 --- a/tests/fixtures/growth-creative-pg.ts
 +++ b/tests/fixtures/growth-creative-pg.ts
-@@ -21,4 +21,5 @@
+@@ -23,4 +23,5 @@
  import { verifyStaffLibrary } from './growth-library-pg'
  import { verifyAdoptedOutcome } from './growth-outcome-pg'
 +import { exerciseIssuedCosts } from '../hq-cost-review.mjs'
  import { prepareCreativeQuota } from './growth-quota-pg'
  import { accepted, director, mockPlanner, pilot, reviewer } from './growth'
-@@ -243,5 +244,6 @@
+@@ -261,5 +262,6 @@
      // admits its own next sales request. Do not edit an old scope in place.
      return {requestId,async resume(next:DraftAssignment,operator:Identify,admin:Identify,manager:Identify,
 -      docsDb:ExerciseDB,exercise?:'held'|((id:string,desk:()=>ReturnType<typeof connectCreativeService>['desk'])=>Promise<'held'|'adopted'>)){
@@ -15,7 +15,7 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
 +      showCase?:Parameters<typeof verifyAdoptedOutcome>[5]['showCase']){
        assert.ok(docsDb&&docsDb!==db)
        const current=await assignedCrmTarget(db,sales.actorId,dealId)
-@@ -366,5 +368,7 @@
+@@ -384,5 +386,7 @@
          },
        }
 -      const inspect=()=>connection(admin,reviewer,updated,assets).desk.materials(dealId)
@@ -24,7 +24,7 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
 +      const inspect=(reader=assets)=>connection(admin,reviewer,updated,reader).desk.materials(dealId)
        const restrictions={canPrint:false,canReuse:false,canSpend:false,canOrder:false,canPublish:false,canContact:false}
        const denied={...restrictions,state:'hold'}
-@@ -372,7 +376,9 @@
+@@ -390,7 +394,9 @@
        assert.deepEqual(await connection(operator,sales,updated,assets).desk.materials(dealId),denied)
        assert.equal(fileReads,0)
 -      assert.deepEqual(await inspect(),{...restrictions,state:'available',use:'internal-review',
@@ -35,21 +35,21 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
 +      assert.equal(fileReads,1)
        replaced=true // Same metadata, different bytes in private storage.
        assert.deepEqual(await inspect(),denied)
-@@ -381,5 +387,5 @@
+@@ -399,5 +405,5 @@
        assert.deepEqual(await inspect(),denied)
        assert.equal(fileReads,2)
 -      assert.deepEqual(requestedBy,[sales.actorId,reviewer.actorId,reviewer.actorId,reviewer.actorId])
 +      assert.deepEqual(requestedBy,[sales.actorId,...Array(7).fill(reviewer.actorId)])
        // Remember only the file edition already checked in this case. Never
        // reuse the reviewer's grant or choose a different file by recency.
-@@ -573,5 +579,5 @@
+@@ -591,5 +597,5 @@
        }
        const proposal={...execution,placement:captured}
 -      const production={drafts:[initialExpense,revisedExpense] as const,
 +      const production={showCase,issued:exerciseIssuedCosts,drafts:[initialExpense,revisedExpense] as const,
          invalidated:AbortSignal.any([usageGrant.signal,endReview.signal,endUse.signal,registered.invalidated,
            photoDuty.invalidated,adPlacement.invalidated])}
-@@ -598,19 +604,19 @@
+@@ -616,19 +622,19 @@
            assert.ok(unverified.state==='hold'&&!('observation' in unverified)&&!unverified.canSpend)
            await deniedReads()
 -          assert.deepEqual(checks,{placement:4,use:4,grants:3,files:3})

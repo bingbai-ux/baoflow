@@ -220,9 +220,9 @@ try{
       checks.push(['creative-entry','src/app/(main)/deals/[id]/page.tsx',
         '239211d86c88036ef43351a4efc5034706a2d895','722330d2d284cd1c33da2666f168758e8b0d9d13'])
       checks.push(['creative-material','tests/fixtures/growth-creative-pg.ts',
-        '3fc3e825bf04305256b454187aea8f495daa2635','0d7dd2e3e9d2df878820dbddeabb068684f09175'])
+        'a148da423f19d888ff867e34e4d9a18b06fb0c09','417dfbf6782cec3608e3ba6646d9a399489452db'])
       checks.push(['creative-auth','tests/growth-postgres.integration.mjs',
-        'b1664ae77f6ff776d195e11c69685e8a19355d9b','00ee792c231fa2c791abda5000deeab195f812b2'])
+        '84d07f92e9ab17ffa6d2554d697649a8ca67b58f','8d37e620517ecf1ab7ebe5d11f973b17e76bb149'])
       const verifier=git(['show',tree+':tests/hq-creative-screen.mjs'])
       for(const [name,path,,hash] of checks){
         if(name==='creative-auth'||name==='creative-entry')
