@@ -82,18 +82,14 @@ export async function readConfirmedReorderPair(owner:ClientScope,repeatRef:Order
         const approval=rows[0]
         check(rows.length===1&&approval.actorId===buyer.actorId&&approval.clientId===buyer.clientId&&
           approval.sourceId===ref.dealId&&approval.agreementId===ref.agreementId)
-        let from:OrderRef|null=null
+        let from:OrderRef|null=null,link:SelfOrder|null=null
         if(repeated){
-          const link=pin(await source.selfOrder(sql,buyer,ref))
+          link=pin(await source.selfOrder(sql,buyer,ref))
           active()
           check(link.channel==='self'&&sameBuyer(link.buyer,buyer)&&stableStamp([key(link.ref)])===stableStamp([ref]))
           from=key(link.from)
           check(from.clientId===buyer.clientId&&from.dealId!==ref.dealId&&from.agreementId!==ref.agreementId)
           if(appointment)check(appointment.dealId===ref.dealId||appointment.dealId===from.dealId)
-          const issued=pin(await source.readIssued(buyer,from.dealId,ref.dealId))
-          active()
-          const receipt=acceptedHistoryProof(issued,buyer,from.dealId,ref.dealId)
-          check(receipt&&receipt.requestId===link.requestId&&receipt.proof===link.proof)
         }
         const lines=await sql.query<{records:ReorderRecords}>(portalOrderSql,params)
         active()
@@ -113,13 +109,23 @@ export async function readConfirmedReorderPair(owner:ClientScope,repeatRef:Order
         checkAdoptedTiers(price,fact)
         // #9's agreement line may omit spec_revision. The matched approved
         // option, variant and purchase all carry the same exact revision.
-        return {ref,buyer,from,invoiceRevision:revision,product:{sku:product.sku,specRevision:tier.specRevision},
+        return {link,order:{ref,buyer,from,invoiceRevision:revision,product:{sku:product.sku,specRevision:tier.specRevision},
           line:{quote_id:tier.quoteId,price_revision:tier.priceRevision,spec_revision:tier.specRevision,
-            quantity:tier.quantity,quantity_unit:tier.unit,unit_jpy:tier.unitJpy,net_jpy:tier.netJpy}}
+            quantity:tier.quantity,quantity_unit:tier.unit,unit_jpy:tier.unitJpy,net_jpy:tier.netJpy}}}
       },()=>{active();verified=true})
       check(verified)
       active()
-      return result
+      // Release the buyer transaction before using its dedicated connection
+      // again. The order provider never receives access to the receipt SQL.
+      const {link,order}=result
+      if(repeated){
+        check(link&&order.from)
+        const issued=pin(await source.readIssued(buyer,order.from.dealId,ref.dealId))
+        active()
+        const receipt=acceptedHistoryProof(issued,buyer,order.from.dealId,ref.dealId)
+        check(receipt&&receipt.requestId===link.requestId&&receipt.proof===link.proof)
+      }
+      return order
     }
     const repeat=await read(key(repeatRef),true)
     check(repeat.from)

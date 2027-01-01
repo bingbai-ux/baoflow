@@ -11,10 +11,11 @@ import { createConfirmedReorderReader, type ConfirmedReorderQuery, type Confirme
 import type { CheckoutSession } from './customer-checkout'
 import type { BuyerDemandSources } from './purchase-comparison'
 import { isRecord, requestNumber } from './draft'
+import type { IssuedReceipt } from './history'
 import { initialConfirmationSql, type InitialPublicationAuthority } from './checkout-issuer'
 import { portalConfirmationSql } from './portal-issuer'
 import { createOwnerPortalAction, createPortalOwnerSource, portalBuyerSql, portalOrderSql,
-  type PortalPublications } from './portal-originals'
+  type PortalPublicationRecords, type PortalPublications } from './portal-originals'
 
 type Sql=Parameters<Parameters<PortalPublications['ownerDb']>[1]>[0]
 type PortalClient=Awaited<ReturnType<Parameters<typeof createOwnerPortalAction>[0]>>
@@ -58,6 +59,44 @@ export const initialBuyerLockSql=`select p.id as "actorId",c.id as "clientId",
   from public.profiles p join public.clients c on c.id=p.client_id
   where p.id=auth.uid() and p.role='client' and c.id=public.my_client_id()
     and p.id=$1 and c.id=$2 for share of c`
+
+// The #9 command is retained after the target leaves quoting. The purchase
+// command itself locks and requires a quoting target, so never invoke it for
+// this read. Only the private host can read the issued part, never the draft.
+export const issuedReceiptSql=`select c.actor as "actorId",s.client_id as "clientId",c.deal_id as "sourceId",
+    t.id as "dealId",c.id as "requestId",c.result#>>'{issued,status}' as status,c.result#>>'{issued,proof}' as proof
+  from bao_spec.commands c
+  join public.profiles p on p.id=c.actor and p.role='client'
+  join public.deals s on s.id=c.deal_id and s.client_id=p.client_id
+  join public.deals t on t.id=$4 and t.client_id=s.client_id and t.id<>s.id
+  join public.factory_purchase_orders o on o.deal_id=s.id and o.status='ordered' and o.id=$5
+  join public.order_agreements a on a.deal_id=s.id and a.status='agreed' and a.id=$6
+  where c.action='purchase_confirmation' and s.id=$1 and p.client_id=$2 and p.id=$3
+    and p.id=auth.uid() and p.client_id=public.my_client_id() and public.fulfillment_scope(o.id)='client'
+    and s.archived_at is null and t.archived_at is null and s.simple_status='delivered'
+    and t.simple_status in ('quoting','delivered') and current_setting('transaction_isolation')='read committed'
+    and a.snapshot->>'settlement'='portal' and a.snapshot->>'revision'=$7 and o.snapshot->>'agreement_revision'=$7
+    and o.snapshot->>'variant_id'=$8 and o.snapshot->>'spec_revision'=$9 and o.source_quote_id=$10
+    and jsonb_array_length(a.snapshot->'lines')=1 and a.snapshot#>>'{lines,0,quote_id}'=o.source_quote_id::text
+    and a.snapshot#>>'{lines,0,quantity}'=o.quantity::text
+    and a.snapshot#>>'{lines,0,quantity_unit}'=o.snapshot->>'quantity_unit'
+    and a.snapshot#>>'{lines,0,price_revision}'<>''
+    and c.payload->>'edition'~'^[a-f0-9]{64}$'
+    and c.payload-'draft'=jsonb_build_object('actorId',p.id,'clientId',s.client_id,'sourceId',s.id,
+      'dealId',t.id,'orderId',o.id,'agreementId',a.id,'edition',c.payload->>'edition')
+    and c.id::text=c.result#>>'{issued,requestId}'
+    and bao_spec.purchase_pair_matches(c.payload->'draft',c.result->'issued',p.id,s.client_id,s.id,t.id,
+      o.snapshot->>'spec_revision',a.snapshot#>>'{lines,0,price_revision}',o.snapshot->>'quantity_unit')
+    and ((c.result#>>'{issued,status}'='cancelled' and c.result->>'cancelledAt' is not null)
+      or (c.result#>>'{issued,status}'='accepted' and not (c.result ? 'cancelledAt')
+        and not exists(select from bao_spec.commands w where w.action='withdraw_purchase_inspection'
+          and w.payload->>'orderId'=o.id::text)))
+  limit 2`
+
+// Bind the original subject, not a new destination or a current sales quote.
+// The issuer must invalidate on any change (including a brief withdrawal)
+// and keep the publication current through the end of the buyer transaction.
+type ReceiptPublication=Readonly<{subject:PortalPublicationRecords['destination']['subject'];invalidated:AbortSignal}>
 
 function check(ok:unknown):asserts ok{if(!ok)throw Error('ログイン中の本人と会社を再確認してください')}
 const busy=new WeakSet<BuyerConnection>(),retired=new WeakSet<BuyerConnection>()
@@ -210,6 +249,47 @@ export function bindBuyerSession(db:PortalClient,connection:BuyerConnection){
   const login=connection.invalidated
   return {
     owns:tx.owns,
+    // This returns an issuer for the server, not a customer or staff action.
+    // Keep its query outside the SQL handle exposed to order providers.
+    issuedReceipt(publication:ReceiptPublication|null):ConfirmedReorderSources['readIssued']|null{
+      try{
+        if(typeof window!=='undefined'||!publication||!(publication.invalidated instanceof AbortSignal)||
+          publication.invalidated.aborted||login.aborted||connection.invalidated!==login||retired.has(connection))return null
+        const {invalidated}=publication,subject=structuredClone(publication.subject)
+        const {assignment,orderId,agreementId,agreementRevision,variantId,specRevision,quoteId}=subject
+        const {actorId,clientId,sourceId,dealId}=assignment
+        const params=[sourceId,clientId,actorId,dealId,orderId,agreementId,agreementRevision,variantId,specRevision,quoteId]
+        if(sourceId===dealId||![sourceId,clientId,actorId,dealId,orderId,agreementId,variantId,quoteId].every(requestNumber)||
+          ![agreementRevision,specRevision].every(value=>typeof value==='string'&&value.trim()&&value===value.trim()))return null
+        const stamp=stableStamp([subject]),signal=AbortSignal.any([login,invalidated])
+        const current=()=>check(!signal.aborted&&publication.invalidated===invalidated&&
+          connection.invalidated===login&&stableStamp([publication.subject])===stamp)
+        return async(owner,from,to)=>{
+          try{
+            current()
+            check(sameBuyer(owner,{role:'client',actorId,clientId})&&from===sourceId&&to===dealId)
+            const row=await tx.ownerDb(owner,async sql=>{
+              current()
+              const {rows}=await sql.query<Omit<typeof assignment,'dealId'>&Pick<typeof subject,'agreementId'|'agreementRevision'>>(
+                portalBuyerSql,[sourceId,clientId,actorId])
+              const approval=rows[0]
+              check(tx.owns(sql)&&rows.length===1&&approval.actorId===actorId&&approval.clientId===clientId&&
+                approval.sourceId===sourceId&&approval.agreementId===agreementId&&approval.agreementRevision===agreementRevision)
+              current()
+              const issued=await connection.query<IssuedReceipt>(issuedReceiptSql,[...params])
+              const record=issued.rows[0]
+              check(tx.owns(sql)&&issued.rows.length===1&&isRecord(record,['actorId','clientId','sourceId','dealId','requestId','status','proof'])&&
+                record.actorId===actorId&&record.clientId===clientId&&record.sourceId===sourceId&&record.dealId===dealId&&
+                requestNumber(record.requestId)&&(record.status==='accepted'||record.status==='cancelled')&&
+                typeof record.proof==='string'&&/^[a-f0-9]{64}$/.test(record.proof))
+              return Object.freeze({...record})
+            },current)
+            current()
+            return {record:{count:1,rows:[row]},invalidated:signal}
+          }catch{return null}
+        }
+      }catch{return null}
+    },
     // Give the desks only the existing pair reader. No supplied ownerDb,
     // purchase command or buyer connection crosses this boundary.
     confirmedReorder(resolve:BuyerReorderResolver|null){

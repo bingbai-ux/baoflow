@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {bindBuyerSession,buyerSessionSql,type BuyerConnection} from '../src/lib/commerce/buyer-session'
+import {bindBuyerSession,buyerSessionSql,issuedReceiptSql,type BuyerConnection} from '../src/lib/commerce/buyer-session'
 import {checkoutBuyerSql} from '../src/lib/commerce/checkout-originals'
 import {portalConfirmationSql} from '../src/lib/commerce/portal-issuer'
 import {portalBuyerSql,portalOrderSql} from '../src/lib/commerce/portal-originals'
@@ -206,7 +206,7 @@ function consentedBuyer(){
   const subject={viewer:sales,owner:sales,lead,requestId:id(255),dealId:f.second.dealId,evidenceVersion:1}
   const consent=new AbortController(),login=new AbortController(),appointment=new AbortController()
   type Sql=Parameters<ConfirmedReorderSources['selfOrder']>[0]
-  const state={actor:String(buyer.actorId),version:1,logins:0,sql:[] as string[],commits:0,rollbacks:0,
+  const state={actor:String(buyer.actorId),version:1,logins:0,sql:[] as string[],commits:0,rollbacks:0,onIssued:()=>{},
     provider:async(sql:Sql)=>{assert.ok(shared.owns(sql))}}
   const db={auth:{async getUser(){
     state.logins++
@@ -218,6 +218,12 @@ function consentedBuyer(){
     async query<T>(sql:string,args?:unknown[]){
       state.sql.push(sql)
       if(sql===buyerSessionSql)return {rows:[{...buyer,profileVersion:String(state.version),backend:1,started:'same'} as T]}
+      if(sql===issuedReceiptSql){
+        assert.deepEqual(args,[f.first.dealId,buyer.clientId,buyer.actorId,f.second.dealId,purchaseId,
+          f.first.agreementId,revision,variantId,paperCup.specRevision,tier.quoteId])
+        state.onIssued()
+        return {rows:structuredClone(f.issued.rows) as T[]}
+      }
       const records=args?.[0]===f.second.dealId?f.next:f.origin
       assert.deepEqual(args,[records.deal.id,buyer.clientId,buyer.actorId])
       if(sql===portalBuyerSql)return {rows:[{actorId:buyer.actorId,clientId:buyer.clientId,sourceId:records.deal.id,
@@ -235,8 +241,45 @@ function consentedBuyer(){
   }
   const grant={subject,buyer,repeat:f.second,source,consent:consent.signal,invalidated:appointment.signal}
   const reader=shared.confirmedReorder(async()=>grant)
-  return {f,subject,consent,login,appointment,state,read:()=>reader(subject)}
+  return {f,subject,consent,login,appointment,state,shared,source,read:()=>reader(subject)}
 }
+
+test('同じ購入者接続で元案件の受付を再読し、取消と失効を区別して成約経路から外す',async()=>{
+  const {f,state,shared,source,read}=consentedBuyer()
+  const sourceId=f.first.dealId,dealId=f.second.dealId
+  const assignment={actorId:buyer.actorId,clientId:buyer.clientId,sourceId,dealId}
+  const subject={...f.initial.subject,assignment}
+  const load=()=>shared.issuedReceipt({subject,invalidated:f.receipt.signal})
+  assert.equal(shared.issuedReceipt(null),null)
+  assert.equal(shared.issuedReceipt({subject,invalidated:undefined!}),null)
+  const readIssued=load()
+  assert.ok(readIssued)
+  source.readIssued=readIssued
+  assert.equal(await readIssued({...buyer,actorId:id(267)},sourceId,dealId),null)
+  assert.equal(await readIssued(buyer,sourceId,id(268)),null)
+  assert.deepEqual(state.sql,[])
+  const pair=await read()
+  assert.ok(pair)
+  assert.deepEqual(state.sql.slice(4,8),[buyerSessionSql,portalBuyerSql,issuedReceiptSql,buyerSessionSql])
+  assert.deepEqual([state.logins,state.commits,state.rollbacks],[6,3,0])
+  f.receipt.abort()
+  assert.ok(pair.initial.invalidated.aborted&&pair.repeat.invalidated.aborted)
+  assert.equal(load(),null)
+  assert.equal(await readIssued(buyer,sourceId,dealId),null)
+  const after=new AbortController()
+  const reread=shared.issuedReceipt({subject,invalidated:after.signal})
+  assert.ok(reread)
+  f.issued.rows[0]={...f.issued.rows[0],status:'cancelled'}
+  assert.deepEqual((await reread(buyer,sourceId,dealId))?.record,f.issued)
+  source.readIssued=reread
+  assert.equal(await read(),null)
+  state.actor=id(269)
+  assert.equal(await reread(buyer,sourceId,dealId),null)
+  state.actor=buyer.actorId
+  state.onIssued=()=>after.abort()
+  assert.equal(await reread(buyer,sourceId,dealId),null)
+  assert.equal(state.rollbacks,1)
+})
 
 test('本人が許可した成約でも、受付の取消・別の発行・同額の合意改版はセルフ経路の根拠にならない',async()=>{
   const {f,read}=consentedBuyer()
@@ -296,6 +339,7 @@ test('本人相違・任命失効・所属版変更では成約を渡さず、�
     [portalOrderSql,[id(257),clientId,actorId]],
     [portalOrderSql,[dealId,clientId,id(258)]],
     [checkoutBuyerSql,[dealId,clientId,actorId]],
+    [issuedReceiptSql,[dealId,clientId,actorId]],
     [portalConfirmationSql,[dealId,id(259),'read',null,null,null]],
     [portalConfirmationSql,[dealId,id(259),'cancel','a'.repeat(64),null,null]],
   ] as const){
