@@ -332,7 +332,7 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
   /** @type {(ok:unknown,step:string)=>asserts ok} */
   const assertInitial=requireFact
   const {customerWorkspace}=await import('../src/lib/portal/customer-workspace.ts')
-  const {initialCupFixture}=await import('./fixtures/product-initial.ts')
+  const {initialCupQuotationFixture}=await import('./fixtures/product-initial.ts')
   const {readInitialCupProof}=await import('../src/lib/product/initial-proof.ts')
   const {readAdoptedCup}=await import('../src/lib/product/catalog-adoption.ts')
   const {clientId,actorId}=buyer
@@ -343,7 +343,10 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
   // The customer activity date selects the proof. The owner query below
   // independently binds the purchase review to the actual deal update.
   const selection={buyer,dealId,lastActivityAt:selected[0].last_activity_at}
-  const cup=await initialCupFixture(selection)
+  // One issue for this buyer. The supplier and the purchase reviewer each
+  // retain their own copy before the first checkout read.
+  const quoteId=randomUUID(),priceRevision=randomUUID()
+  const cup=await initialCupQuotationFixture(selection,{quoteId,priceRevision})
   const originals=await cup.source.selected(selection)
   assertInitial(originals?.length===1&&originals[0].issuerId===cup.issuerId&&
     originals[0].inspectionEdition===cup.inspectionEdition&&originals[0].use.adoption?.decision.id===cup.decisionId,
@@ -377,10 +380,16 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     const {factoryId}=factory
     requireFact(sku===paperCup.sku&&packing.unitsPerCarton===carton.unitsPerCarton&&
       same(packing,factory.packing)&&packing.packingRevision===packingRevision,'initial adoption and carton')
-    const priceRevision=randomUUID(),quoteId=randomUUID(),factoryReviewId=randomUUID()
+    const factoryReviewId=randomUUID()
     const basis=reference=>/** @type {const} */({kind:'approved',reference:'exercise-initial-'+reference})
     const tier=priceBook.tiers.find(entry=>entry.quantity===100)
     assertInitial(tier?.grossJpy===2787&&tier.unit===product.unit&&tier.quantity>=minimumUnits,'synthetic initial tier')
+    const {quote}=cup
+    requireFact(quote.deal_id===dealId&&quote.id===quoteId&&quote.price_revision===priceRevision&&
+      quote.factory_id===factoryId&&quote.spec_revision===specRevision&&quote.moq===minimumUnits&&
+      quote.quantity===tier.quantity&&quote.quantity_unit===tier.unit&&quote.selling_price_jpy===tier.unitJpy&&
+      quote.total_billing_jpy===tier.netJpy&&quote.total_billing_tax_jpy===tier.grossJpy,
+      'supplier answer agrees with the selected buyer tier and issue')
     const price=/** @type {const} */({sku,specRevision,packingRevision,priceRevision,clientId,
       factoryReviewId,minimumUnits,unit:product.unit,currency:'JPY',basis:basis('price-1'),
       expiresAt:until(1),tiers:[{...tier,specRevision,priceRevision,quoteId}]})
@@ -555,9 +564,9 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
       }
       /** @type {import('../src/lib/commerce/checkout-issuer.ts').InitialPublicationAuthority | null} */
       const authority=issued?{
-        async proof(sql,owner,id){
+        async proof(sql,owner,id,selected){
           bound(sql,owner,id)
-          return readInitialCupProof(login,id,cup.source)
+          return readInitialCupProof(login,id,cup.source,selected)
         },
         async issuance(sql,owner,id){
           bound(sql,owner,id)
@@ -618,6 +627,9 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
         'a new factory or shipping edition requires another review')
     }
     requireFact(newAnswer.count()===1&&newShipping.count()===1,'each replacement was independently read')
+    const reviewedLine={factoryId,quoteId,priceRevision,quantity:tier.quantity}
+    requireFact(await readInitialCupProof(session,dealId,cup.source,{...reviewedLine,quoteId:randomUUID()})===null&&
+      !confirmed.length,'another quote at the same price cannot reuse the inspection')
     const initial=withIssuer(session)
     const reviewed=await initial.inspect()
     requireFact(reviewed.state==='approved'&&reviewed.canAccept,'verified print and purchase targets')
@@ -646,6 +658,12 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     const retained=await countStored()
     requireFact(same(retained,{count:1,quantity:100,request:saved.requestId,status:'cancelled'}),
       'a new connection found the same cancelled initial receipt')
+    const proof=await readInitialCupProof(session,dealId,cup.source,reviewedLine)
+    assertInitial(proof&&!proof.invalidated.aborted,'current adoption authority before withdrawal')
+    cup.appointment.abort()
+    requireFact(proof.invalidated.aborted&&await readInitialCupProof(session,dealId,cup.source,reviewedLine)===null&&
+      same(await withIssuer(session).receipt(),{state:'cancelled',requestId:saved.requestId})&&
+      same(await countStored(),retained),'withdrawn adoption authority blocks reuse and leaves the receipt intact')
     closeIssuer.abort()
     cup.withdraw()
     requireFact(same(await withIssuer(session).receipt(),{state:'cancelled',requestId:saved.requestId})&&
