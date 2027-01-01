@@ -19,17 +19,17 @@ const owners=[
     'scripts/phase1/sales-scope.sql':'ac7360d5390c036f7fd1fab292faaed56585a69c',
     'tests/phase1-purchase-confirmation.test.mjs':'02fca130c42c5f246ca9a675a4928a5ad3a81dba',
   }],
-  [perf,'72d832ce0242e23abe0d5f33f4f051bfc7ac9cb9',{
+  [perf,'d777b73a9f762aa892c054898a509faaea4190ba',{
     'scripts/perf/jobs/draft.sql':'58da0f054246babe4cc0af71082b561b41c5549b',
-    'scripts/perf/jobs/dispatch.mjs':'2d331c35283e9bb8907245b463aba063c025cc20',
-    'tests/performance-draft.test.mjs':'3d4ea98b8d8f1a8702845989bbc2bf66ea4194fb',
+    'scripts/perf/jobs/dispatch.mjs':'55f28ce912ec7fed866d2ed5f29e5d69a54b6f22',
+    'tests/performance-draft.test.mjs':'cf53aca7e2abe8406c42b7e3a97bd831531ea8e0',
   }],
 ]
 const fixed=/^[a-f0-9]{40}$/
 const isSample=['--html','--history','--sales','--creative'].includes(mode)
-if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--journey-candidate','--journey-ui-candidate','--talk-probe','--talk-candidate','--action-probe','--action-candidate','--reorder-candidate','--business-candidate','--collections-candidate','--supply-candidate','--purchase-candidate','--print-candidate','--timing-candidate','--admission-candidate','--queue-candidate','--html','--history','--sales','--creative'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
+if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--journey-candidate','--journey-ui-candidate','--talk-probe','--talk-candidate','--action-probe','--action-candidate','--reorder-candidate','--business-candidate','--creative-candidate','--collections-candidate','--supply-candidate','--purchase-candidate','--print-candidate','--timing-candidate','--admission-candidate','--queue-candidate','--html','--history','--sales','--creative'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
     process.argv.length!==(isSample?9:8)||isSample&&!out?.endsWith('.html')){
-  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--ui-candidate|--intake-candidate|--journey-candidate|--journey-ui-candidate|--talk-probe|--talk-candidate|--action-probe|--action-candidate|--reorder-candidate|--business-candidate|--collections-candidate|--supply-candidate|--purchase-candidate|--print-candidate|--timing-candidate|--admission-candidate|--queue-candidate|--html|--history|--sales|--creative <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
+  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--ui-candidate|--intake-candidate|--journey-candidate|--journey-ui-candidate|--talk-probe|--talk-candidate|--action-probe|--action-candidate|--reorder-candidate|--business-candidate|--creative-candidate|--collections-candidate|--supply-candidate|--purchase-candidate|--print-candidate|--timing-candidate|--admission-candidate|--queue-candidate|--html|--history|--sales|--creative <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
 }
 const env={PATH:process.env.PATH,HOME:process.env.HOME,TMPDIR:process.env.TMPDIR,LANG:process.env.LANG,
   NEXT_TELEMETRY_DISABLED:'1',SUPABASE_TELEMETRY_DISABLED:'1',GIT_TERMINAL_PROMPT:'0'}
@@ -40,7 +40,7 @@ assert.equal(git(['status','--porcelain','--untracked-files=no']),'','Commit or 
 assert.equal(git(['merge-base',gate,base]),base)
 assert.equal(git(['merge-base',base,phase1]),phase1)
 const files=(a,b)=>git(['diff','--no-renames','--name-only',a,b]).split('\n')
-const images=/^docs\/(?:hq\/(?:cup-wide|cup-phone|compare|cart|growth|guide|case|portal|stock|finance|receipt|sites)|hq-history\/(?:order|expiry|portal-wide|repeat-wide|review-mobile|quote-mobile)|hq-sales\/(?:review-wide|plan-mobile|lookup-mobile)|hq-creative\/(?:review-wide|decision-mobile|breakdown-mobile)|hq-checkout\/(?:cart-mobile|confirm-mobile|receipt-wide))\.png$/
+const images=/^docs\/(?:hq\/(?:cup-wide|cup-phone|compare|cart|growth|guide|case|portal|stock|finance|receipt|sites)|hq-history\/(?:order|expiry|portal-wide|repeat-wide|review-mobile|quote-mobile)|hq-sales\/(?:review-wide|plan-mobile|lookup-mobile)|hq-creative\/(?:review-wide|decision-mobile|breakdown-mobile|active-wide|active-mobile|active-breakdown)|hq-checkout\/(?:cart-mobile|confirm-mobile|receipt-wide))\.png$/
 const changed=files(base,gate)
 for(const file of changed.filter(f=>images.test(f))){
   assert.match(git(['ls-tree',gate,'--',file]),/^100644 blob /)
@@ -175,7 +175,8 @@ try{
     const purchase=printing||mode==='--purchase-candidate'
     const stock=mode==='--supply-candidate'
     const collections=mode==='--collections-candidate'
-    const business=purchase||stock||collections||mode==='--business-candidate'
+    const recheck=mode==='--creative-candidate'
+    const business=purchase||stock||collections||recheck||mode==='--business-candidate'
     const reorder=mode==='--reorder-candidate'||business
     const checks=actions||talk||reorder||mode==='--journey-candidate'?[]:mode==='--intake-candidate'?[
       ['intake','tests/e2e/process-stage6.spec.ts','d1df640f261188598ccce9637a6a79d18236e899'],
@@ -199,6 +200,14 @@ try{
       checks.push(['case-intake','src/app/(main)/deals/[id]/page.tsx','376cc22128573a21a4f03fe076ba1491f990e1b1','239211d86c88036ef43351a4efc5034706a2d895'])
       checks.push(['purchase-check','src/app/(main)/deals/[id]/production/page.tsx','1d01cb6bb8032601ace613bf54619153a5626d8e','38672732de30e48d1db9ebdbed85a3189eb60a93'])
       checks.push(['payment-status','src/app/(main)/deals/[id]/settlement/page.tsx','aa9581dd55f1f3adce8cabfda266bac9a9cd0006','057c5bef236fa6dd9b0dcc9ecc0e3a108e274988'])
+    }
+    if(recheck){
+      // Only the disposable case page uses a fixture. Never mount this
+      // transport on the ordinary business or purchase inspection.
+      checks.push(['creative-entry','src/app/(main)/deals/[id]/page.tsx',
+        '239211d86c88036ef43351a4efc5034706a2d895','8788aff789fd7300415cb7e946ffa8b405d452d6'])
+      checks.push(['creative-auth','tests/growth-postgres.integration.mjs',
+        '9a3bc36182a236de59fd9b6736a84404cb6ce3c0','89a44e5bd24479092b9587167bf9adcb7b6dcf63'])
     }
     if(collections){
       // Only this isolated review supplies a synthetic payment reader.

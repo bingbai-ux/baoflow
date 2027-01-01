@@ -1,0 +1,217 @@
+// Called only by the creative-candidate overlay. The assigned writer and the
+// independent reviewer use their existing logins on the verified local stack.
+// One private channel, one original receipt, zero credentials in the messages.
+import assert from 'node:assert/strict'
+import {once} from 'node:events'
+import {createServer} from 'node:net'
+import {execFileSync,spawn,spawnSync} from 'node:child_process'
+import {chmodSync,existsSync,realpathSync} from 'node:fs'
+import {resolve} from 'node:path'
+import {setTimeout as pause} from 'node:timers/promises'
+import {createInterface} from 'node:readline'
+import {chromium} from '@playwright/test'
+import {issuerPath} from './hq-portal-issuer.mjs'
+import {localRole,watchRendering} from './local/local-session.ts'
+
+const base='http://127.0.0.1:3200'
+const gate='http://127.0.0.1:56081'
+const stop=message=>{throw Error(message)}
+const root=realpathSync(process.cwd())
+const next=resolve('node_modules/next/dist/bin/next')
+async function sign(login){
+  const user=await login()
+  assert.ok(user?.actor)
+  const {data,error}=await user.db.auth.getSession()
+  assert.ok(!error&&data.session?.user.id===user.actor)
+  return data.session
+}
+async function ready(child){
+  for(let i=0;i<130;i++){
+    if(child.exitCode!==null||child.signalCode)stop('Preview terminated')
+    try{
+      const response=await fetch(base+'/login',{redirect:'manual',signal:AbortSignal.timeout(2500)})
+      await response.body?.cancel()
+      if(response.status===200)return
+    }catch{ /* loopback is not ready yet */ }
+    await pause(200)
+  }
+  stop('Preview unavailable')
+}
+
+export async function exerciseCreativeScreen({project,status,testEnv,outcome},dealId,desk,reviewer,manager,sales){
+  const adopt=outcome==='adopted'
+  assert.ok((adopt||outcome==='held')&&testEnv.DOCKER_CONTEXT==='colima-bao-phase1'&&
+    testEnv.BAO_TEST_STACK==='isolated'&&status.API_URL===gate&&status.ANON_KEY&&
+    /^bao-check-[0-9a-f]{12}$/.test(project)&&/^[a-f0-9-]{36}$/.test(dealId))
+  assert.ok(!['.env','.env.local','.env.production','.env.production.local','.next'].some(p=>existsSync(p)))
+  const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim()
+  assert.ok(root===git('rev-parse','--show-toplevel')&&git('log','-1','--format=%s')==='Ephemeral offline BAO review only'&&
+    !git('diff','--name-only','HEAD')&&git('hash-object','src/app/(main)/deals/[id]/page.tsx')==='8788aff789fd7300415cb7e946ffa8b405d452d6'&&
+    git('hash-object','tests/growth-postgres.integration.mjs')==='89a44e5bd24479092b9587167bf9adcb7b6dcf63')
+  const runtime={
+    BAO_TEST_PROJECT:project,BAO_TEST_REVIEW:'fixture',BAO_TEST_BUILT:'1',LOCAL_SUPABASE_URL:gate,
+    NEXT_PUBLIC_APP_URL:base,NEXT_PUBLIC_SUPABASE_URL:gate,RESEND_API_KEY:'local-capture-only-no-provider-key',
+  }
+  const env={...testEnv,...runtime,NEXT_PUBLIC_SUPABASE_ANON_KEY:status.ANON_KEY,
+    NODE_OPTIONS:'--require='+JSON.stringify(resolve('scripts/local-mailpit-fetch.cjs')),
+    NEXT_TELEMETRY_DISABLED:'1',RESEND_API_BASE:'http://127.0.0.1:1/mail-fixture'}
+  Object.assign(process.env,runtime)
+  const path=issuerPath()
+  assert.ok(!existsSync(path)&&Buffer.byteLength(path)<104)
+  const users=new Map([['independent',await sign(reviewer)],['director',await sign(manager)],['writer',await sign(sales)]])
+  const principal=users.get('independent').user.id
+  assert.equal(new Set([...users.values()].map(x=>x.user.id)).size,3)
+  const build=spawnSync(process.execPath,[next,'build'],{env,timeout:240000,encoding:'utf8',maxBuffer:8*1024*1024})
+  if(build.status!==0){
+    const issue=[build.stdout,build.stderr].join('\n').match(/(?:Type error|Module not found|SyntaxError|Error compiling|[A-Za-z0-9_-]+\.tsx?:\d+:\d+)/)
+    console.error('Recheck build stopped',issue?.[0]??'see isolated type check')
+    stop('Isolated build')
+  }
+  assert.ok(existsSync('.next/BUILD_ID'))
+  let writes=0,reads=0,interrupted=0,bad=0,denied=0
+  const server=createServer(async socket=>{
+    socket.setTimeout(25000,()=>socket.destroy())
+    socket.on('error',()=>{bad++})
+    const input=createInterface({input:socket})
+    try{
+      const line=await input[Symbol.asyncIterator]().next()
+      assert.ok(!line.done&&line.value.length<=8192)
+      const req=JSON.parse(line.value)
+      const login=await reviewer()
+      let value={state:'blocked'}
+      if(req.dealId!==dealId||req.actor!==principal||login?.actor!==principal){
+        denied++
+      }else if(req.command===null){
+        reads++
+        value=await desk().recheck(dealId)
+      }else{
+        const {stamp,version,review}=req.command
+        writes++
+        value=await desk().decideRevision(dealId,stamp,version,review)
+        if(adopt&&writes===1&&value.state==='adopted'){
+          // Suppress the acknowledgement only, after the real verdict.
+          value={state:'unknown'}
+          interrupted++
+        }
+      }
+      socket.end(JSON.stringify({ok:true,value})+'\n')
+    }catch{
+      bad++
+      socket.destroy()
+    }finally{input.close()}
+  })
+  await new Promise((accept,reject)=>server.once('error',reject).listen(path,accept))
+  let web,browser,stage='launch'
+  try{
+    chmodSync(path,0o600)
+    web=spawn(process.execPath,[next,'start','--hostname','127.0.0.1','--port','3200'],{env,stdio:'ignore'})
+    await ready(web)
+    browser=await chromium.launch({headless:true})
+    const context=await browser.newContext({viewport:{width:1280,height:948},locale:'ja-JP',reducedMotion:'reduce',serviceWorkers:'block'})
+    const outside=[]
+    await context.route('**/*',route=>{
+      const url=new URL(route.request().url())
+      if([base,gate].includes(url.origin))return route.continue()
+      outside.push(url.protocol)
+      return route.abort()
+    })
+    const page=await context.newPage()
+    page.setDefaultTimeout(22500)
+    const clean=watchRendering(page)
+    const role=localRole(page,users)
+    const section=page.locator('.creative-recheck')
+    const target=base+'/deals/'+dealId+'?check=creative'
+    const see=name=>section.getByRole('heading',{name,exact:true}).waitFor()
+    const press=name=>section.getByRole('button',{name,exact:true}).click()
+    const note=section.getByLabel('集客への申し送り')
+    const screen=async name=>{
+      await page.evaluate(()=>document.fonts.ready)
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
+      const path=resolve(root,'creative-'+name+'.png')
+      assert.ok(!existsSync(path))
+      await section.screenshot({path,animations:'disabled'})
+    }
+    for(const who of ['writer','director','independent']){
+      stage='read '+who
+      await role(who)
+      const r=await page.goto(target)
+      assert.ok(r?.status()===200&&page.url()===target)
+      if(who!=='independent'){
+        await see('審査の条件を確認できません')
+        assert.equal(await section.locator('article,form,aside').count(),0)
+      }
+    }
+    stage='active copy'
+    await see('修正した原稿が届きました')
+    assert.ok((await section.innerText()).includes('使用時期と数量の確認を先に示してください。'))
+    assert.equal(await section.locator('aside li').count(),4)
+    if(adopt)await screen('active-wide')
+    await press('第2稿を審査する')
+    await see('第2稿を審査')
+    const checks=section.locator('form input[type=checkbox]')
+    const scores=section.getByRole('combobox')
+    const reason=adopt?'使用時期と数量を先に確認する内容になりました。':'素材の利用範囲をもう一度確認してください。'
+    stage='review and edit'
+    assert.equal(await checks.count(),5)
+    assert.equal(await scores.count(),5)
+    for(let i=0;i<(adopt?5:1);i++)await checks.nth(i).check()
+    if(adopt)for(const score of await scores.all())await score.selectOption('4')
+    await note.fill(reason)
+    const review=()=>press(adopt?'確認結果を集客に戻す':'保留する')
+    await review()
+    await see('審査結果の確認')
+    await press('審査を見直す')
+    await see('第2稿を審査')
+    assert.equal(await note.inputValue(),reason)
+    assert.equal(await section.locator('form input[type=checkbox]:checked').count(),adopt?5:1)
+    if(adopt){
+      assert.deepEqual(await scores.evaluateAll(rows=>rows.map(row=>row.value)),['4','4','4','4','4'])
+      await scores.nth(3).selectOption('5')
+    }
+    await page.setViewportSize({width:390,height:844})
+    await review()
+    await see('審査結果の確認')
+    stage='breakdown'
+    const details=section.locator('.review-values')
+    const summary=details.locator('summary')
+    assert.equal((await summary.textContent()).replace(/\s/g,''),adopt?'必須確認5/5件評価入力5/5件内訳':'必須確認1/5件評価入力0/5件内訳')
+    if(adopt)await screen('active-mobile')
+    await summary.click()
+    assert.equal(await details.locator('dl>div').count(),10)
+    assert.deepEqual((await details.locator('dd').allTextContents()).slice(5),
+      adopt?['4 / 5','4 / 5','4 / 5','5 / 5','4 / 5']:Array(5).fill('未評価'))
+    if(adopt)await screen('active-breakdown')
+    stage='decide once'
+    await summary.click()
+    await press(adopt?'第2稿を社内で採用':'保留を記録する')
+    if(adopt){
+      await see('記録の結果を確認してください')
+      assert.equal(await section.locator('form,article').count(),0)
+      await press('元の受付を確認')
+    }
+    const latest=adopt?'第2稿を社内で採用しました':'第2稿を保留にしました'
+    await see(latest)
+    assert.equal(await section.locator('aside li').count(),5)
+    assert.equal(await section.locator('form,article').count(),0)
+    stage='reopen'
+    await page.reload()
+    await see(latest)
+    assert.equal(await section.locator('button').count(),0)
+    assert.ok(reads>=5&&denied>=1)
+    assert.deepEqual([writes,interrupted,bad,outside.length],[1,Number(adopt),0,0])
+    clean()
+    console.log('PASS HQ creative screen / three logins, returned copy, retained review, private outcome '+outcome+', no distribution.')
+    return outcome
+  }catch(error){
+    console.error('Creative browser stopped at '+stage+' / '+(error?.name==='TimeoutError'?'pending':error?.name==='AssertionError'?'assertion':'runtime'))
+    throw Error('Creative screen verification failed')
+  }finally{
+    await browser?.close()
+    if(web&&web.exitCode===null&&!web.signalCode){
+      const exited=once(web,'exit')
+      web.kill('SIGTERM')
+      await exited
+    }
+    await new Promise(resolve=>server.close(resolve))
+  }
+}

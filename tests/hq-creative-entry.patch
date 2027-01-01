@@ -1,0 +1,42 @@
+diff --git a/src/app/(main)/deals/[id]/page.tsx b/src/app/(main)/deals/[id]/page.tsx
+--- a/src/app/(main)/deals/[id]/page.tsx
++++ b/src/app/(main)/deals/[id]/page.tsx
+@@ -23,4 +23,8 @@
+ import { conversationRow } from '@/lib/process/talk-content'
+ import type { DealCommunication } from '@/lib/types'
++import { CreativeRecheck } from '@/components/growth/creative-recheck'
++import { caseRecheck } from '@/lib/growth/creative-recheck'
++import type { Review } from '@/lib/growth/review'
++import { reviewExercise } from '../../../../../tests/hq-creative-source.mjs'
+ import { CaseIntake } from '@/lib/growth/case-intake'
+ import { approvedAmount, waitingLabel } from '@/lib/deals/case-workspace'
+@@ -37,4 +41,5 @@
+ interface Props {
+   params: Promise<{ id: string }>
++  searchParams: Promise<{check?:string}>
+ }
+
+@@ -43,5 +48,5 @@
+ }
+
+-async function content({ params }: Props) {
++async function content({ params, searchParams }: Props) {
+   const { id } = await params
+   const supabase = await createClient()
+@@ -79,4 +84,16 @@
+   if (dealError && dealError.code !== 'PGRST116') throw new Error('Deal could not be loaded')
+   if (!deal) notFound()
++  if ((await searchParams).check==='creative') {
++    const actor=user.id
++    async function lookupAction(){
++      'use server'
++      return caseRecheck(id,actor,reviewExercise).lookup()
++    }
++    async function submitAction(stamp:string,version:string,review:Review){
++      'use server'
++      return caseRecheck(id,actor,reviewExercise).submit(stamp,version,review)
++    }
++    return <CreativeRecheck key={id} lookupAction={lookupAction} submitAction={submitAction}/>
++  }
+
+   // 認証と案件へのアクセスを確認してから、互いに依存しない読み込みを同時に開始する。
