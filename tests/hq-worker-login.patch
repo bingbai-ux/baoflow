@@ -8,7 +8,7 @@ diff --git a/tests/growth-postgres.integration.mjs b/tests/growth-postgres.integ
 +const {withAssignedWorkers}=await import('./hq-creative-dispatch.mjs')
  const workflowOnly=assignedOnly||(process.argv.length===3&&process.argv[2]==='--sales-workflow')
  if((process.argv.length!==2&&!workflowOnly&&!evidenceOnly) || process.env.BAO_TEST_STACK!=='isolated')
-@@ -1245,5 +1247,6 @@
+@@ -1266,5 +1268,6 @@
        step=creativeRevision?'case / original creative returned for revision':
          'case / creative admission, independent adoption and original receipt'
 -      const first=await exerciseCreativeCase(left,sample,operator.identify,independent.identify,manager.identify,creativeRevision)
