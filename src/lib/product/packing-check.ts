@@ -96,34 +96,56 @@ function unique(values:unknown[]){
 function selectOrder({products,agreement,packet,quotes,orders,confirmed}:Sources,orderId:string,production:boolean):Selection|null{
   const n=orders.count
   if([products,quotes,orders].some(group=>group.count!==group.rows.length))return null
-  if(n===1){
+  if(n===1 && (!production || products.rows[0].variants?.length===1)){
     if(products.count!==1 || quotes.count!==1 || orders.rows[0].id!==orderId)return null
     return {product:products.rows[0],agreement,packet,quote:quotes.rows[0],order:orders.rows[0],confirmed}
   }
-  if(!production || !orders.rows.some(o=>o.id===orderId) || quotes.count!==n || !unique(products.rows.map(p=>p.id)) ||
+  if(!production || !orders.rows.some(o=>o.id===orderId) || products.count!==n ||
+     quotes.count!==n || !unique(products.rows.map(p=>p.id)) ||
      !unique(quotes.rows.map(q=>q.id)) || !unique(orders.rows.map(o=>o.id)) ||
      !unique(orders.rows.map(o=>o.source_quote_id)) || !unique(orders.rows.map(o=>o.variant_id)))return null
   const variants=products.rows.flatMap(p=>{
     if(!Array.isArray(p.variants) || !p.variants.length)throw Error('Missing product variant')
     return p.variants.map(v=>({product:p,variant:v}))
   })
-  if(variants.length!==n || !unique(variants.map(({variant:v})=>v?.id)))return null
-  const {lines:signed}=agreement,{lines:shared}=packet,{items}=confirmed
-  function line(rows:Sources['agreement']['lines'],key:string,value:unknown){
-    if(!id(value) || !Array.isArray(rows) || rows.length!==n)throw Error('Incomplete confirmed set')
-    const found=rows.filter(row=>record(row) && row[key]===value)
-    if(found.length!==1)throw Error('Line is missing or ambiguous')
-    return found
+  if(!unique(variants.map(({variant:v})=>v?.id)))return null
+  // #9 confirms every variant, including the alternatives the buyer did
+  // not order. Only signed and shared commercial lines are per product.
+  function index(rows:Sources['agreement']['lines'],key:string,count:number){
+    if(!Array.isArray(rows) || rows.length!==count)throw Error('Incomplete confirmed set')
+    const result=new Map<string,typeof rows[number]>()
+    for(const row of rows){
+      if(!record(row) || !id(row[key]) || result.has(row[key]))throw Error('Ambiguous line')
+      result.set(row[key],row)
+    }
+    return (value:string)=>{
+      const row=result.get(value)
+      if(!row || !record(row))throw Error('Missing line')
+      return row
+    }
   }
+  const item=index(confirmed.items,'variant_id',variants.length)
+  const signed=index(agreement.lines,'quote_id',n)
+  const shared=index(packet.lines,'quote_id',n)
+  for(const {product,variant:v} of variants){
+    const current=item(v.id)
+    if(v.product_id!==product.id || !id(v.spec_revision) || v.spec_revision!==current.spec_revision ||
+      v.quantity_unit!==current.quantity_unit || !same(v.requested_quantities,current.quantities) ||
+      !same(v.specification,current.specification))return null
+  }
+  const byVariant=new Map(variants.map(row=>[row.variant.id,row]))
+  const byQuote=new Map(quotes.rows.map(q=>[q.id,q]))
+  const chosenProducts=new Set<string>()
   const linked=orders.rows.map(order=>{
-    const quote=quotes.rows.find(q=>q.id===order.source_quote_id)
-    const selected=variants.find(({variant:v})=>v.id===order.variant_id)
-    if(!quote || !selected)throw Error('Unmatched order')
+    const quote=byQuote.get(order.source_quote_id)
+    const selected=byVariant.get(order.variant_id)
+    if(!quote || !selected || chosenProducts.has(selected.product.id))throw Error('Unmatched order')
     const {product,variant}=selected
+    chosenProducts.add(product.id)
     const row={order,quote,product:{...product,variants:[variant]},
-      agreement:{...agreement,lines:line(signed,'quote_id',quote.id)},
-      packet:{...packet,lines:line(shared,'quote_id',quote.id)},
-      confirmed:{...confirmed,items:line(items,'variant_id',variant.id)}}
+      agreement:{...agreement,lines:[signed(quote.id)]},
+      packet:{...packet,lines:[shared(quote.id)]},
+      confirmed:{...confirmed,items:[item(variant.id)]}}
     const pin={dealId:agreement.deal_id,companyId:packet.client_id,agreementId:agreement.id,
       orderId:order.id,quoteId:quote.id,specRevision:order.spec_revision}
     if(!id(order.spec_revision) || compare(pin,row).state==='held')throw Error('Order edition mismatch')

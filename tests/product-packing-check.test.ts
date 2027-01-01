@@ -75,7 +75,8 @@ function source(s:Source,change?:(table:string,visit:number)=>void,other?:Source
         then(resolve:(value:unknown)=>void){
           const error=visit(table)
           const rows:Row[]=[s.records[table]]
-          if(other && ['factory_purchase_orders','deal_quotes','deal_products'].includes(table))
+          if(other && (['factory_purchase_orders','deal_quotes'].includes(table) ||
+            (table==='deal_products' && other.records.deal_products.id!==s.records.deal_products.id)))
             rows.push(other.records[table])
           const found=rows.filter(raw=>Object.entries(filters).every(([k,v])=>raw[k]===v))
           const data=found.slice(0,limit).map(raw=>{
@@ -420,4 +421,54 @@ test('two orders never substitute a neighbouring variant, price, signed line, mi
     if(name==='phase1_proofs'&&n===2)other.po.spec_revision=id(99)
   },other)
   assert.deepEqual(await moved.inspect(second),blocked('changed'))
+})
+
+test('confirmation includes alternatives, but each product has exactly one chosen quote',async()=>{
+  const {first,other,second}=twoCups()
+  const spare=structuredClone(first.v)
+  spare.id=id(62)
+  spare.spec_revision=id(63)
+  spare.specification.fields.packing='25個箱入り'
+  first.records.deal_products.deal_product_variants.unshift(spare)
+  const candidate={...structuredClone(first.item),variant_id:spare.id,
+    spec_revision:spare.spec_revision,specification:structuredClone(spare.specification)}
+  first.confirmation.items.push(candidate)
+  const {inspect}=source(first,undefined,other)
+  const proof={state:'initial',...readOnly}
+  assert.deepEqual(await inspect(page),{packing:match,proof})
+  assert.deepEqual(await inspect(second),{packing:{...match,state:'mismatch',requested:100},proof})
+  for(const change of [
+    ()=>{candidate.spec_revision=spec_revision},()=>{candidate.variant_id=variant_id},
+    ()=>{candidate.specification.fields.packing='20個箱入り'},()=>{candidate.quantities=[100]},
+    ()=>{spare.product_id=id(79)},()=>{first.confirmation.items.pop()}
+  ]){
+    const before=structuredClone({candidate,spare})
+    change()
+    const {inspect,calls}=source(first,undefined,other)
+    assert.deepEqual((await inspect(second)).packing,held)
+    assert.equal(calls.has('phase1_proofs'),false)
+    Object.assign(candidate,before.candidate)
+    Object.assign(spare,before.spare)
+  }
+})
+
+test('two selected quotes on the same product cannot hide behind two different chosen variants',async()=>{
+  const {first,other,second}=twoCups()
+  other.records.deal_products.id=product_id
+  other.v.product_id=product_id
+  other.line.product_id=product_id
+  first.records.deal_products.deal_product_variants.push(other.v)
+  const {inspect,calls}=source(first,undefined,other)
+  assert.deepEqual((await inspect(second)).packing,held)
+  assert.equal(calls.has('phase1_proofs'),false)
+  // Even a second product with its own unchosen variant cannot restore
+  // the one-choice-per-product correspondence.
+  const extra=structuredClone(first.v)
+  extra.product_id=other.records.deal_products.id=id(71)
+  extra.id=id(72)
+  extra.spec_revision=id(73)
+  other.records.deal_products.deal_product_variants=[extra]
+  first.confirmation.items.push({...structuredClone(first.item),variant_id:extra.id,spec_revision:extra.spec_revision})
+  assert.deepEqual((await inspect(page)).packing,held)
+  assert.equal(calls.has('phase1_proofs'),false)
 })
