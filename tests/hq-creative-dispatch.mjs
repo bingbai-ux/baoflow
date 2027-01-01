@@ -4,6 +4,7 @@
 // from the dedicated #9/#11 stack. This creates no table, queue or grant.
 import assert from 'node:assert/strict'
 import {randomUUID} from 'node:crypto'
+import {readAssignedDraftOriginal} from '../src/lib/growth/creative-assigned.ts'
 import {claimAssignedDraft} from '../scripts/perf/jobs/dispatch.mjs'
 
 export async function withAssignedWorkers(open,connect,run){
@@ -69,10 +70,9 @@ export async function withAssignedWorkers(open,connect,run){
       return {
         claimAssignedDraft,
         async original(tx,id){
-          assert.ok(db===client&&id===original.dealId&&!invalidated.aborted)
-          const row=await read(tx,original.sourceId)
-          assert.ok(row.id===original.jobId&&row.request_id===original.requestId&&row.root===original.rootId&&
-            row.deal===original.dealId&&row.revision===original.revision)
+          // Only the original appointment comes from this mock. #16
+          // reopens the retained #11 record on this authenticated writer.
+          assert.ok(db===client&&tx&&id===original.dealId&&!invalidated.aborted)
           return {...duty,invalidated}
         },
         async pin(tx){
@@ -99,7 +99,10 @@ export async function withAssignedWorkers(open,connect,run){
       await assert.rejects(client.transaction(async tx=>{
         // Even with a fresh synthetic appointment the existing claim path
         // must not lease an already attempted job on the new backend.
-        const ticket=await appointment.original(tx,original.dealId)
+        const ticket=await readAssignedDraftOriginal(appointment.original)(tx,original.dealId)
+        assert.ok(ticket&&ticket.jobId===original.jobId&&ticket.requestId===original.requestId)
+        const unbound=readAssignedDraftOriginal(async()=>({...ticket,requestId:randomUUID()}))
+        assert.equal(await unbound(tx,original.dealId),null)
         await claimAssignedDraft(tx,{...ticket,attempt:0},{
           pin:appointment.pin,
           retain(connection,guard){
