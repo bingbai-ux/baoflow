@@ -413,13 +413,15 @@ export class CashPositionReader {
     }
     if(!witness || !this.#sameOrder(witness.head) || witness.head.revision!==this.#revision ||
       !/^[a-f0-9]{64}$/.test(witness.indexDigest) || (this.#digest && witness.indexDigest!==this.#digest))return null
-    this.#digest=witness.indexDigest
     if(!authorized)return null
     if(required && (!originals || stableSnapshot(originals.head)!==stableSnapshot(index.head) ||
       stableSnapshot(originals.assignment)!==stableSnapshot(index.assignment) ||
       originals.indexDigest!==witness.indexDigest ||
       ![originals.postingDigest,originals.receiptStamp].every(s=>typeof s==='string' && /^[a-f0-9]{64}$/.test(s))))return null
-    return {index,originals}
+    // Remember a newer revision even when a source is missing. Only pin the
+    // contents once the assigned sources agree, never from a partial reply.
+    if(originals)this.#digest=witness.indexDigest
+    return {index,originals,indexDigest:witness.indexDigest}
   }
   async read(actor:StaffScope,c?:CaseCheck){
     admin(actor)
@@ -447,7 +449,10 @@ export class CashPositionReader {
     if(stableSnapshot(start.assignment)!==stableSnapshot(data.assignment))return held('担当を確認してください')
     const order=await original(()=>this.reader.agreement(actor,data.assignment))
     if(!order || stableSnapshot(order)!==stableSnapshot(data.order))return held('受注の最新版を確認してください')
-    if(start.head.revision!==this.#revision)return held('照合中に担当・原本の版が変わりました')
+    if(start.head.revision!==this.#revision || (this.#digest && this.#digest!==first.indexDigest))
+      return held('照合中に担当・原本の版が変わりました')
+    // Only a verified synthetic order can use the index without originals.
+    if(!originals)this.#digest=first.indexDigest
     let incoming=null
     let pending
     if(data.collections){

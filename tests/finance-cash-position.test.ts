@@ -1008,6 +1008,53 @@ test('担当交代。新規照合は新しい担当版と原本が揃うとき�
   assert.equal(opened,2)
 })
 
+test('再起動後の初回読取。独立原本に反する同額の一覧を固定せず、正式な訂正版の復旧後も旧版は保留',async()=>{
+  const data=await recordExample('USD'),[out,...rest]=data.postings
+  const correction=booked({...out.book.source,revision:2,action:'correct',replaces:out.book.entries[0].externalId,
+    postedOn:'2027-01-08'},out.book.entries)
+  const corrected=source({...data,postings:[{...out,book:correction},...rest]},2)
+  const stale=source(data,2)
+  const adapter={...stale,originals:corrected.originals}
+  const reader=new CashPositionReader(identity,adapter)
+  async function inspect(){
+    const view=await readCaseFunding(caseConnection().db,displayed,data.asOf,reader)
+    assert.equal(view.receipts.state,'read')
+    return view.funding
+  }
+  assert.deepEqual(await inspect(),unknown)
+  Object.assign(adapter,source(data,1))
+  assert.deepEqual(await inspect(),unknown)
+  Object.assign(adapter,corrected)
+  const result=await inspect()
+  assert.equal(result.state,'matched')
+  assert.equal(result.revision,2)
+  assert.equal(result.position.maximumTiedJpy,598)
+  // Once the same reader has matched a revision it must keep its comparison.
+  Object.assign(adapter,stale)
+  assert.deepEqual(await inspect(),unknown)
+  Object.assign(adapter,corrected)
+  assert.deepEqual(await inspect(),result)
+})
+
+test('担当交代時の片側欠落。旧担当版を先に読んでも原本と一致する新担当で再照合できる',async()=>{
+  const data=await recordExample('USD'),next='replacement'
+  const current=source({...data,assignment:{...data.assignment,actorId:next,revision:2}},2)
+  const inspect=async(reader:CashPositionReader,actorId:string)=>{
+    const rows=caseRecords()
+    rows.profiles[0].id=rows.deals[0].sales_user_id=actorId
+    return (await readCaseFunding(caseConnection(rows,undefined,actorId).db,displayed,data.asOf,reader)).funding
+  }
+  for(const originals of [undefined,async()=>null]){
+    const adapter:CashReader={...source(data,2),originals}
+    const reader=new CashPositionReader(identity,adapter)
+    assert.deepEqual(await inspect(reader,officer.actorId),unknown)
+    assert.equal((await reader.read(officer)).position,null)
+    Object.assign(adapter,current)
+    assert.deepEqual(await inspect(reader,officer.actorId),unknown)
+    assert.equal((await inspect(reader,next)).state,'matched')
+  }
+})
+
 const displayed={id:dealId,order:'PO-CASH'}
 function heldSelection(view:Awaited<ReturnType<typeof readCaseFunding>>){
   assert.equal(view.receipts.state,'held')
