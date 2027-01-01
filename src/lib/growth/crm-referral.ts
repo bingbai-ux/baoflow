@@ -180,7 +180,7 @@ function compareTerms(dealId:string,r:Row,review:Proof['referralReview']|null){
 // Internal scope check only. The server supplies the current partner login
 // separately from the salesperson's connection. Never hand a projection,
 // amount, customer or another partner's cancellation to the caller.
-type Assignment=Readonly<{recipient:PartnerScope;facts:Outcome}>
+type Assignment=Readonly<{recipient:PartnerScope;facts:Outcome;original?:Outcome['order']}>
 export async function readCrmAllocation(db:Reader,actor:StaffScope,dealId:string,read:()=>Assignment|null){
   const actorId=actor.actorId
   const observed:{first?:Assignment;stamp?:string;authority?:ReferralAuthority}={}
@@ -210,7 +210,7 @@ export async function readCrmAllocation(db:Reader,actor:StaffScope,dealId:string
   const same=(value:Assignment|null)=>value?.facts?.referralAuthority===authority&&stableRecord(value)===stamp
   if(!same(first)||first.facts.state==='cancelled'||first.facts.allocations?.length!==1)return null
   let projection
-  try{projection=projectOutcome(first.facts.lead,first.facts)}
+  try{projection=projectOutcome(first.facts.lead,first.facts,first.original)}
   catch{throw new CrmReadError('mismatch')}
   // The second read may itself observe a cancellation. partnerShare checks
   // the independent decision and its current assignment after this read.

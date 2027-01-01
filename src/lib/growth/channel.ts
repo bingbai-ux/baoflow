@@ -1,5 +1,5 @@
 import { sameProduct, type ProductKey } from '../contracts/catalog'
-import type { OrderRef } from '../contracts/operations'
+import type { ApprovedOrder, OrderRef } from '../contracts/operations'
 import type { ClientScope, PartnerScope, StaffScope } from '../contracts/work'
 import { channels, sources, type Channel, type Source } from '../leads/lead'
 import { stableRecord } from './archive'
@@ -42,7 +42,7 @@ function confirmedLine({purchase,outcome}:ChannelCase){
 // return, never add the corrected amount to a previous sale. Acquisition is
 // an explicit historical link, not the first visible row in a selected set.
 export async function readChannelSeries(db:Reader,actor:StaffScope,asOf:string,acquisition:OrderRef|null,
-  cases:readonly ChannelCase[]){
+  cases:readonly ChannelCase[],originals?:ReadonlyMap<string,ApprovedOrder>){
   if(typeof window!=='undefined'||actor.role!=='sales'||!cases.length)throw mismatch()
   const client=cases[0].target.lead.clientId
   const stamp=stableRecord([actor,acquisition,cases])
@@ -81,8 +81,10 @@ export async function readChannelSeries(db:Reader,actor:StaffScope,asOf:string,a
     agreements.add(ref.agreementId)
     // Validate the signed order and booked net sale independently of a
     // disputed fee. Never infer a zero fee from this sales-only projection.
+    const approved=originals?.get(target.dealId)
+    if(originals&&!approved)throw mismatch()
     const {bookedJpy}=projectOutcome(target.lead,{...outcome,allocations:[],
-      referralReview:undefined,referralAuthority:undefined})
+      referralReview:undefined,referralAuthority:undefined},approved)
     if(row===original&&state==='recognized'&&source!=='repeat'&&source!=='other')acquired=source
     let channel=record.channel
     if(channel==='self'){
@@ -99,7 +101,7 @@ export async function readChannelSeries(db:Reader,actor:StaffScope,asOf:string,a
       if(channel==='unknown')unclassified=true
       if(!Number.isSafeInteger(booked))throw mismatch()
       if(recipient&&review?.kind==='allocated'&&review.returnedNetJpy===outcome.returnedNetJpy&&
-        await readCrmAllocation(db,actor,target.dealId,()=>({recipient,facts:outcome}))){
+        await readCrmAllocation(db,actor,target.dealId,()=>({recipient,facts:outcome,original:approved}))){
         for(const key of [review.evidenceId,review.entries[0].confirmationId]){
           if(evidence.has(key))throw mismatch()
           evidence.add(key)

@@ -371,7 +371,7 @@ export class SalesFlow {
 
   // Fresh server-side owner read. Never open a draft on this flow or carry
   // an earlier revision's verdict across a change of purpose or guide.
-  async brandReview(event:LeadEvent,scope:StaffScope){
+  async #ownerReview(event:LeadEvent,scope:StaffScope){
     const restricted={canReuse:false,canContact:false,canOrder:false} as const
     const held={...restricted,state:'hold'} as const
     try{
@@ -388,9 +388,28 @@ export class SalesFlow {
            stableRecord(event)!==stableRecord(selected))
           return held
         return {...restricted,state:'recorded',assignment:this.assignment,revision:selected.revision,
+          recordedAt:stored.times?.recorded,receivedAt:stored.times?.handed,
+          rightsUntil:record.guide.validUntil,brandVersion:record.brandVersion,
           decision:verdict.decision,unconfirmed:conditions.filter(([key])=>!verdict.checks[key]).map(([key])=>key)} as const
       },authorization)
     }catch{return held}
+  }
+
+  async brandReview(event:LeadEvent,scope:StaffScope){
+    const result=await this.#ownerReview(event,scope)
+    if(result.state==='hold')return result
+    const {state,assignment,revision,decision,unconfirmed,canReuse,canContact,canOrder}=result
+    return {state,assignment,revision,decision,unconfirmed,canReuse,canContact,canOrder} as const
+  }
+
+  // The receipt records a decision and, separately, the first internal
+  // handoff. A recommendation alone never proves acceptance by sales.
+  async salesResult(event:LeadEvent,scope:StaffScope){
+    if(!this.#crm||this.assignment!=='sales')return null
+    const result=await this.#ownerReview(event,scope)
+    if(result.state!=='recorded'||result.recordedAt==null||result.receivedAt===undefined)return null
+    const {revision,brandVersion,decision,recordedAt,receivedAt,rightsUntil,unconfirmed}=result
+    return {revision,brandVersion,decision,recordedAt,receivedAt,rightsUntil,unconfirmed} as const
   }
 
   // No generation, lease claim or owner impersonation on the read path.

@@ -333,17 +333,29 @@ export function createSalesDesk(services:DeskServices,identify:()=>Promise<Princ
     if(command.action!=='open')return receiptOnly(result)
     return result.state==='saved'?hold('verification'):result
   }
+  // Only the owner can consult a completed review. Both history views
+  // revalidate the receipt and the assignment together at the final read.
+  async function reviewed(row:Receipt){
+    if(caseUse!=='status'||row.status!=='done'||row.result_id!==row.draft_id||
+      !services.reviewRequest)return null
+    const first=await attach(row.draft_id)
+    if(first.scope.role!=='sales')return null
+    const current=await attach(row.draft_id,first.scope.actorId,false,row)
+    if(current.key!==first.key||current.archive!==first.archive||current.scope.role!=='sales')return null
+    return current
+  }
   return {
     execute,
-    // Internal case lookup only. No browser command, draft opening or
-    // assessment details. An unconfirmed result never identifies a person.
+    // No browser command, draft opening or reviewer notes.
+    async salesResult(row:Receipt){
+      const current=await reviewed(row)
+      if(!current)return null
+      const result=await current.flow.salesResult(current.event,current.scope)
+      return result&&current.assigned()?{...result,...restrictions,canReuse:false,state:'recorded'} as const:null
+    },
     async brandReview(row:Receipt){
-      if(caseUse!=='status'||row.status!=='done'||row.result_id!==row.draft_id||
-        !services.reviewRequest)return null
-      const first=await attach(row.draft_id)
-      if(first.scope.role!=='sales')return null
-      const current=await attach(row.draft_id,first.scope.actorId,false,row)
-      if(current.key!==first.key||current.archive!==first.archive||current.scope.role!=='sales')return null
+      const current=await reviewed(row)
+      if(!current)return null
       const result=await current.flow.brandReview(current.event,current.scope)
       if(result.state!=='recorded'||!current.assigned())return null
       return {state:'recorded',decision:result.decision,...restrictions,canReuse:false} as const

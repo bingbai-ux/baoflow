@@ -7,7 +7,7 @@ import { assignedCaseDraft, createSalesDesk, hold, matchesIntake,
   type DeskServices, type DeskReceipt, type DeskStatus, type DeskView } from './desk'
 import { readSalesAccountTask, readSalesBrief, readSalesIntake, readSalesTask } from './intake'
 import { canonicalId } from './lead'
-import type { Review } from './review'
+import { conditions, type Review } from './review'
 
 // Supplied only by a server that already has an owner-bound #11 reader.
 // A missing service or inconclusive match is not evidence of an empty inbox.
@@ -16,12 +16,14 @@ export type CaseDrafts=Omit<DeskServices,'claimed'> & {
 }
 
 export type CaseVersion=Readonly<{revision:number;draftVersion:string}>
-type Action={kind:'open'|'status'|'draftTask'|'openReview'|'brandReview'}|{kind:'review';version:CaseVersion;review:Review}|
+type Action={kind:'open'|'status'|'draftTask'|'openReview'|'brandReview'|'salesResult'}|{kind:'review';version:CaseVersion;review:Review}|
   {kind:'handoff';version:CaseVersion}
 const reserved={state:'reserved',next:'sales',canContact:false,canOrder:false} as const
 const unresolved={...reserved,state:'hold',reason:'result-unknown'} as const
 type ReservationStatus=typeof reserved|typeof unresolved
 type BrandFact=NonNullable<Awaited<ReturnType<ReturnType<typeof createSalesDesk>['brandReview']>>>
+type SalesFact=NonNullable<Awaited<ReturnType<ReturnType<typeof createSalesDesk>['salesResult']>>> &
+  {dueOn:string|null}
 
 function valid(v:CaseVersion){
   return v&&typeof v==='object'&&Object.keys(v).length===2&&Number.isSafeInteger(v.revision)&&v.revision>0&&
@@ -90,10 +92,11 @@ export function createCaseInbox(services:CaseDrafts|Pick<CaseDrafts,'ownerDb'>|n
 
   function run(dealId:string,action:{kind:'status'}):Promise<DeskStatus>
   function run(dealId:string,action:{kind:'brandReview'}):Promise<BrandFact|ReturnType<typeof hold>>
+  function run(dealId:string,action:{kind:'salesResult'}):Promise<SalesFact|ReturnType<typeof hold>>
   function run(dealId:string,action:{kind:'draftTask'}):Promise<DeskStatus|ReservationStatus>
   function run(dealId:string,action:{kind:'open'|'openReview'}):Promise<DeskView>
   function run(dealId:string,action:Extract<Action,{version:CaseVersion}>):Promise<DeskReceipt>
-  async function run(dealId:string,action:Action):Promise<DeskView|DeskReceipt|ReservationStatus|BrandFact>{
+  async function run(dealId:string,action:Action):Promise<DeskView|DeskReceipt|ReservationStatus|BrandFact|SalesFact>{
     if(!canonicalId(dealId))return hold('input')
     try{action=structuredClone(action)}catch{return hold('input')}
     if('version' in action&&!valid(action.version))return hold('input')
@@ -103,6 +106,8 @@ export function createCaseInbox(services:CaseDrafts|Pick<CaseDrafts,'ownerDb'>|n
       if(!staff||!canonicalId(staff.actor))return hold('access')
       if(!drafts)return hold('unavailable')
       const actor=staff.actor
+      const history=action.kind==='brandReview'||action.kind==='salesResult'
+      let schedule:{dueOn:string|null}|undefined
       const assignment=drafts.reviewRequest?.bind(drafts)
       let owned:Awaited<ReturnType<typeof assignedCaseDraft>>=null,requestId:string
       if(reviewing){
@@ -137,6 +142,14 @@ export function createCaseInbox(services:CaseDrafts|Pick<CaseDrafts,'ownerDb'>|n
             !Number.isSafeInteger(target.evidenceVersion)||target.evidenceVersion<1||
             event.eventId!==request||event.kind!=='lead.review'||event.sourceId!==lead.leadId||
             event.revision!==lead.version||stableRecord(event.lead)!==stableRecord(lead))throw new CrmReadError('mismatch')
+          if(action.kind==='salesResult'&&!schedule){
+            const current=await readSalesIntake(target,async()=>{
+              const refreshed=await identify()
+              return refreshed?.actor===actor?refreshed:null
+            })
+            if(current.status!=='checked'||current.permission!=='allowed')throw new CrmReadError('permission')
+            schedule={dueOn:current.dueOn}
+          }
           return {
             event,target,ownerDb:task.ownerDb,archive:task.archive,
             authorizationStamp:()=>task.authorizationStamp(),research:task.research?.bind(task),
@@ -145,7 +158,7 @@ export function createCaseInbox(services:CaseDrafts|Pick<CaseDrafts,'ownerDb'>|n
               const assigned=reviewing?data.record.reviewerId:data.record.ownerId
               if(assigned!==actor||data.record.ownerId===data.record.reviewerId||stableRecord(task.target)!==stableRecord(target))
                 throw new CrmReadError('mismatch')
-              if(action.kind==='draftTask'||action.kind==='brandReview'){
+              if(action.kind==='draftTask'||history){
                 if(!assignment)throw new CrmReadError('unavailable')
                 if(await assignment(data.record.reviewerId,dealId)!==requestId)throw new CrmReadError('mismatch')
               }
@@ -160,7 +173,12 @@ export function createCaseInbox(services:CaseDrafts|Pick<CaseDrafts,'ownerDb'>|n
         if(reviewing&&await assignment?.(actor,dealId)!==requestId)return null
         return refreshed
       },'version' in action?{expected:action.version.draftVersion}:
-        action.kind==='status'||action.kind==='draftTask'||action.kind==='brandReview'?'status':'open')
+        action.kind==='status'||action.kind==='draftTask'||history?'status':'open')
+      if(action.kind==='salesResult'){
+        if(!owned)return hold('verification')
+        const result=await desk.salesResult(owned)
+        return result&&schedule?{...result,dueOn:schedule.dueOn}:hold('verification')
+      }
       if(action.kind==='brandReview'){
         if(!owned)return hold('verification')
         return await desk.brandReview(owned)??hold('verification')
@@ -191,6 +209,18 @@ export function createCaseInbox(services:CaseDrafts|Pick<CaseDrafts,'ownerDb'>|n
   }
   return {
     intake,accountTask,referralTask,draftTask,
+    // The reviewer may have typed private text. Use only the recorded
+    // decision and structured checks. The next action grants no permission.
+    async salesResult(dealId:string){
+      const result=await run(dealId,{kind:'salesResult'})
+      if(result.state!=='recorded')return result
+      const {decision,unconfirmed,receivedAt}=result
+      const missing=conditions.find(([key])=>unconfirmed.includes(key))
+      const reason=decision==='recommend'?null:decision==='revise'?'独立審査で修正依頼':
+        missing?`未確認の項目「${missing[1]}」`:'独立審査で保留'
+      return {...result,reason,next:'sales',
+        action:decision==='recommend'&&receivedAt===null?'open':'brief'} as const
+    },
     async brandReview(dealId:string){
       const fact=await run(dealId,{kind:'brandReview'})
       return fact.state==='recorded'?fact:{state:'hold',canReuse:false,canContact:false,canOrder:false} as const

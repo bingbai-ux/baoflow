@@ -2,7 +2,7 @@ import { canonicalId } from './lead'
 import { stableRecord } from './archive'
 import { commissionPreview, type LinkedDeal, type Term } from '../leads/lead'
 import { requireAgreement, type ApprovedOrder, type OrderRef } from '../contracts/operations'
-import type { LeadRef, PartnerScope, StaffScope } from '../contracts/work'
+import type { LeadRef, OperationsPort, PartnerScope, StaffScope } from '../contracts/work'
 
 type Allocation = Readonly<{
   partnerId:string; actorId:string; contractId:string; active:boolean
@@ -148,9 +148,24 @@ function allocationState(entry:Allocation, cancelled:boolean) {
   return {...identity,state,amount,whole} as const
 }
 
+// Only the server's Operations reader can supply a recorded projection. A
+// second copy of the same claim, including a deserialized one, is insufficient.
+const recorded=new WeakMap<ApprovedOrder,{stamp:string;invalidated:AbortSignal}>()
+export async function readRecordedOrder(reader:Pick<OperationsPort,'agreement'>,actor:StaffScope,ref:OrderRef,
+  invalidated:AbortSignal){
+  if(typeof window!=='undefined'||actor.role!=='sales'||!canonicalId(actor.actorId)||
+     !(invalidated instanceof AbortSignal)||invalidated.aborted)
+    throw Error('受注の担当者を確認してください')
+  const key=structuredClone(ref)
+  const source=await reader.agreement({...actor},structuredClone(key))
+  const original=structuredClone(requireAgreement(source,key,'record'))
+  recorded.set(original,{stamp:stableRecord(original),invalidated})
+  return original
+}
+
 /** A single current projection over authoritative evidence. Never append a new
  * commission on a retry, count GMV as revenue, or treat missing cost as zero. */
-function calculateOutcome(lead:LeadRef, facts:Outcome) {
+function calculateOutcome(lead:LeadRef, facts:Outcome,original?:ApprovedOrder) {
   const {link,ref,order,state,bookedJpy,costJpy}=facts
   if (!link || ![lead.clientId,lead.leadId,lead.contactId,ref.dealId,ref.agreementId].every(id=>canonicalId(id)) ||
       !Number.isSafeInteger(lead.version) || lead.version<1 || link.lead_id!==lead.leadId || link.lead_version!==lead.version ||
@@ -161,7 +176,14 @@ function calculateOutcome(lead:LeadRef, facts:Outcome) {
       lead[k]===facts.lead[k]) ||
       !day(facts.wonOn) || typeof facts.first!=='boolean' || !['open','recognized','cancelled'].includes(state))
     throw Error('商談と受注の関連付けを確認してください')
-  const {invoice}=requireAgreement(order,ref,'synthetic')
+  // Live channel reads supply an independently reloaded Operations order.
+  // A record-shaped claim on its own cannot enter a synthetic projection.
+  if(original!==undefined){
+    const proof=recorded.get(original)
+    if(!proof||proof.invalidated.aborted||proof.stamp!==stableRecord(original)||proof.stamp!==stableRecord(order))
+      throw Error('受注と承認原本が一致しません')
+  }
+  const {invoice}=requireAgreement(order,ref,original===undefined?'synthetic':'record')
   const remaining=invoice.subtotal_jpy-yen(facts.returnedNetJpy)
   const eligible=(state==='cancelled'?invoice.subtotal_jpy:remaining)-yen(facts.freightNetJpy)
   if (costJpy!==null) yen(costJpy)
@@ -201,17 +223,17 @@ function calculateOutcome(lead:LeadRef, facts:Outcome) {
 // A copied report is not permission to disclose a fee. Retain only a private
 // reader on live staff projections, and recheck the source on each disclosure.
 const partnerReaders=new WeakMap<object,()=>ReturnType<typeof calculateOutcome>|null>()
-export function projectOutcome(lead:LeadRef,facts:Outcome){
+export function projectOutcome(lead:LeadRef,facts:Outcome,original?:ApprovedOrder){
   // Different confirmations can yield the same amount and status. A
   // historical result is bound to its evidence, not to the visible amount.
   const authority=facts.referralAuthority
-  const stamp=stableRecord([lead,facts])
-  const result=calculateOutcome(lead,facts)
+  const stamp=stableRecord([lead,facts,original])
+  const result=calculateOutcome(lead,facts,original)
   if(result.referralStatus==='allocated'){
-    const same=()=>authority===facts.referralAuthority&&stamp===stableRecord([lead,facts])
+    const same=()=>authority===facts.referralAuthority&&stamp===stableRecord([lead,facts,original])
     partnerReaders.set(result,()=>{
-      if(!same())return null
-      const current=calculateOutcome(lead,facts)
+      if(!same()||(original&&!authority?.assignedReviewer(facts.referralReview)))return null
+      const current=calculateOutcome(lead,facts,original)
       return same()?current:null
     })
   }

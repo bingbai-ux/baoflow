@@ -10,7 +10,8 @@ import { dirname } from 'node:path'
 import { createInterface } from 'node:readline'
 import { mock } from 'node:test'
 
-if(process.argv.length!==2 || process.env.BAO_TEST_STACK!=='isolated')
+const workflowOnly=process.argv.length===3&&process.argv[2]==='--sales-workflow'
+if((process.argv.length!==2&&!workflowOnly) || process.env.BAO_TEST_STACK!=='isolated')
   throw Error('Use only the dedicated BAO test VM without arguments')
 const {startSandbox,testEnv}=await import('../scripts/local-supabase-stack.mjs')
 const {inspectStack}=await import('../scripts/run-local-supabase-e2e.mjs')
@@ -832,9 +833,133 @@ async function assignedDesk(left,crm,writer,sample,{interrupt,late,returning,sig
 
 // The two real #9 writers know nothing about the in-process authorization
 // counter. No synthetic archive withdrawal is issued by the other backend.
+// Use the ordinary case entry, not a claim injected into a test-only desk.
+// Host ownership and storage are disposable; CRM, staff logins and the shared
+// job state use the same isolated services as the rest of this exercise.
+async function caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer){
+  const {workflowStore}=require('./fixtures/growth-workflow.ts')
+  const {createSalesWorkflow}=require('../src/lib/growth/workflow.ts')
+  const before=calls
+  const {target,evidence,event}=sample
+  const {dealId,lead}=target
+  const assignment={requestId:event.eventId,target,ownerId:sales.actorId,reviewerId:reviewer.actorId}
+  step='case admission / owner scope and synthetic private storage'
+  const storage=await workflowStore(left,assignment,pilot)
+  const {source}=isolatedJob(left,{...currentRecord(),ref:lead,evidence,evidenceVersion:target.evidenceVersion},model,pilot,'sales')
+  const runtime={
+    ownerDb:async actor=>actor===assignment.ownerId?left:null,storage,policy:pilot,planner:model,
+    async proposed(actor,observed){
+      assert.equal(actor,sales.actorId)
+      assert.deepEqual(observed,target)
+      return structuredClone(assignment)
+    },
+    async reviewRequest(actor,id,tx){
+      if(actor!==reviewer.actorId||id!==dealId)return null
+      if(!tx)return assignment.requestId
+      return {requestId:assignment.requestId,revoked:await storage.registry.pin(tx,assignment)}
+    },
+    async materials(actor,request){
+      if(![sales.actorId,reviewer.actorId].includes(actor)||request!==assignment.requestId)return null
+      return {assignment,occurredAt:event.occurredAt,current:source.current,authorizationStamp:crm.authorizationStamp}
+    },
+  }
+  const operator=await signIn(),independent=await signInReviewer()
+  const asSeller=createSalesWorkflow(runtime,operator.identify)
+  const asReviewer=createSalesWorkflow(runtime,independent.identify)
+  const safe={canContact:false,canOrder:false}
+  const saved={...safe,state:'saved',next:null}
+  const admission={...safe,state:'queued',action:'lookup'}
+  const phase=(label,receipt)=>{
+    const reason=['unavailable','access','verification','result-unknown','existing','input'].includes(receipt?.reason)?receipt.reason:'other'
+    step='case '+label+(receipt?.state==='hold'?' held / '+reason:'')
+  }
+  const version=(v,expected)=>{
+    phase(expected,v)
+    assert.equal(v.state,expected)
+    assert.ok(v.text)
+    assert.equal(v.revision,lead.version)
+    assert.match(v.draftVersion,/^[a-f0-9]{64}$/)
+    return {revision:v.revision,draftVersion:v.draftVersion}
+  }
+  step='case / logged-in sales intake'
+  const prepared=await asSeller.inbox.intake(dealId)
+  assert.equal(prepared.permission,'allowed')
+  assert.equal(prepared.status,'checked')
+  assert.equal((await asReviewer.request(dealId)).state,'hold')
+  const {createPartnerDesk}=require('../src/lib/growth/partner.ts')
+  const sourceOfLead=await createPartnerDesk(null,operator.identify)(dealId)
+  assert.equal(sourceOfLead.status,'registered')
+  assert.equal(sourceOfLead.bookedJpy,null)
+  const request=await asSeller.request(dealId)
+  phase('first receipt',request)
+  assert.deepEqual(request,admission)
+  assert.deepEqual(await asSeller.request(dealId),admission)
+  assert.equal((await asSeller.caseTask(dealId)).note,'原稿の準備中')
+  assert.equal(before,calls)
+  step='case / common draft claim'
+  const claimed=await left.query('select owner_id,request_id,kind,source_id,revision,status,attempts,lease_until::text,result_id from bao_jobs.claim()')
+  assert.equal(claimed.rows.length,1)
+  const claim=claimed.rows[0]
+  assert.equal(claim.request_id,event.eventId)
+  step='case / draft commit and cost'
+  const draft=await asSeller.processClaim(dealId,claim)
+  phase('processing',draft)
+  assert.deepEqual(draft,saved)
+  assert.equal(calls,before+1)
+  assert.equal((await asSeller.lookup(dealId)).action,'openReview')
+  assert.equal((await asSeller.inbox.openReview(dealId)).state,'hold')
+  step='case / independent review'
+  const mark=version(await asReviewer.inbox.openReview(dealId),'review')
+  const verdict=await asReviewer.inbox.review(dealId,mark,accepted)
+  phase('review',verdict)
+  assert.deepEqual(verdict,saved)
+  await independent.signOut()
+  assert.equal((await asReviewer.inbox.openReview(dealId)).state,'hold')
+  step='case / original operator signs out before reading'
+  await operator.signOut()
+  assert.equal((await asSeller.inbox.salesResult(dealId)).state,'hold')
+  const reentry=await signIn()
+  const reopened=createSalesWorkflow(runtime,reentry.identify)
+  const result=await reopened.inbox.salesResult(dealId)
+  phase('review result',result)
+  assert.equal(result.state,'recorded')
+  assert.equal(result.decision,'recommend')
+  assert.equal(result.action,'open')
+  assert.equal((await reopened.caseTask(dealId)).note,'審査済み・引取前')
+  assert.equal(result.receivedAt,null)
+  assert.equal('text' in result,false)
+  const ready=version(await reopened.inbox.open(dealId),'ready')
+  assert.equal(ready.revision,mark.revision)
+  const handed=await reopened.inbox.handoff(dealId,ready)
+  phase('handoff',handed)
+  assert.deepEqual(handed,saved)
+  const follow=await reopened.inbox.salesResult(dealId)
+  phase('next action',follow)
+  assert.equal(follow.state,'recorded')
+  assert.ok(follow.receivedAt)
+  assert.deepEqual(follow,{...result,receivedAt:follow.receivedAt,action:'brief'})
+  assert.equal((await reopened.inbox.brief(dealId)).intake.permission,'allowed')
+  assert.deepEqual(await reopened.caseTask(dealId),{...safe,note:'社内引取済み・未送信',
+    action:'相談に記録した次の対応を確認してください',dueOn:follow.dueOn})
+  assert.equal((await reopened.inbox.handoff(dealId,ready)).state,'hold')
+  assert.equal((await reopened.request(dealId)).state,'handed')
+  step='case / same saved result and next action, then a stop on the shared contact'
+  assert.deepEqual(await reopened.inbox.salesResult(dealId),follow)
+  assert.equal(await writer.record(another,0,{...evidence,stopped:true}),1)
+  assert.equal((await reopened.inbox.salesResult(dealId)).state,'hold')
+  assert.equal((await reopened.inbox.open(dealId)).state,'hold')
+  assert.equal((await reopened.request(dealId)).state,'hold')
+  assert.equal((await reopened.caseTask(dealId)).note,'受付内容を確認できません')
+  assert.equal((await createPartnerDesk(null,reentry.identify)(dealId)).status,'hold')
+  await reentry.signOut()
+  assert.equal(calls,before+1)
+  const {rows}=await left.query("select status,attempts,result_id from bao_jobs.work where kind='draft'")
+  assert.deepEqual(rows,[{status:'done',attempts:1,result_id:assignment.requestId}])
+}
+
 async function crmWithdrawal(project,scenario='handoff',signIn=null,signInReviewer=null){
-  assert.equal(typeof signIn==='function',['unassigned','desk','referral'].includes(scenario))
-  assert.equal(typeof signInReviewer==='function',scenario==='desk')
+  assert.equal(typeof signIn==='function',['unassigned','desk','referral','workflow'].includes(scenario))
+  assert.equal(typeof signInReviewer==='function',['desk','workflow'].includes(scenario))
   const reopen=scenario==='reopen'
   const first=session(project),second=session(project)
   try{
@@ -962,6 +1087,10 @@ async function crmWithdrawal(project,scenario='handoff',signIn=null,signInReview
     }
     // Private archive writer only. auth.uid() remains the assigned sales owner.
     await first.sql('reset role')
+    if(scenario==='workflow'){
+      await caseWorkflow(left,crm,writer,sample,another,signIn,signInReviewer)
+      return
+    }
     step='CRM draft claim'
     await sample.claim(left)
     if(scenario==='unassigned'||scenario==='duplicate'){
@@ -1187,6 +1316,7 @@ async function crmWithdrawal(project,scenario='handoff',signIn=null,signInReview
   }finally{await Promise.all([first.close(),second.close()])}
 }
 
+if(!workflowOnly){
 await isolated(crmWithdrawal)
 console.log('PASS CRM save: transfer rollback, cross-company shared contact timeout and cross-enquiry stop commit, 3 verified waits. One completed draft, original verdict preserved, 0 handoffs even after regrant. Sandbox removed.')
 await isolated(project=>crmWithdrawal(project,'project'))
@@ -1207,3 +1337,6 @@ await isolated((project,seller,admin)=>crmWithdrawal(project,'desk',seller,admin
 console.log('PASS CRM desk: 2 backends, synthetic assignment, two local staff logins and reviewer sign out, one claim, one generation, 2 units. Revoked assignment rolled back. Independent review, internal handoff and text-free reopen verified. Sandbox removed.')
 await isolated(project=>crmWithdrawal(project,'lateDesk'))
 console.log('PASS CRM desk: 3 real commits followed by synthetic late acknowledgements. No success or content in replies. Same receipt and next task on 2 backends from reservation through handoff, one generation, one verdict, 2 units. Sandbox removed.')
+}
+await isolated((project,seller,admin)=>crmWithdrawal(project,'workflow',seller,admin),'both')
+console.log('PASS case workflow / logged-in consultation, admission, shared claim, review, re-login, sales handoff, next action and stop. No live AI or contact.')

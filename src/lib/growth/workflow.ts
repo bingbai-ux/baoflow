@@ -145,5 +145,29 @@ export function createSalesWorkflow(runtime:SalesRuntime|null=null,identify:type
       return await worker.prepareAssigned(claimed.request_id)
     }catch{return unknown}
   }
-  return {inbox,request,lookup,processClaim}
+  // This is the sales-side reading of the record. It cannot reserve, run or
+  // confirm a draft. Never substitute the account task after a failed lookup.
+  async function caseTask(dealId:string){
+    const item=(note:string,action:string,dueOn:string|null=null)=>({...limits,note,action,dueOn})
+    const check=item('受付内容を確認できません','元の相談で担当と利用の許可を確認してください')
+    if(!canonicalId(dealId))return check
+    if(!runtime){
+      const result=await inbox.accountTask(dealId)
+      return result.next?item('相談記録',result.next):check
+    }
+    const state=await lookup(dealId)
+    if(state.state==='queued'||state.state==='reserved')
+      return item('原稿の準備中','同じ受付の状況を確認してください')
+    if(state.state==='review')return item('審査担当が確認中','審査結果をお待ちください')
+    if(state.state==='hold'&&state.reason!=='review'&&state.reason!=='revise')
+      return state.reason==='result-unknown'?item('結果が未確認です','再作成せず元の受付を確認してください'):check
+    const saved=await inbox.salesResult(dealId)
+    if(saved.state!=='recorded')return check
+    if(saved.decision!=='recommend')
+      return item(saved.reason??'独立審査で保留','相談記録と未確認の条件を照合してください',saved.dueOn)
+    if(saved.receivedAt===null)
+      return item('審査済み・引取前','審査した原稿と申し送りを確認してください',saved.dueOn)
+    return item('社内引取済み・未送信','相談に記録した次の対応を確認してください',saved.dueOn)
+  }
+  return {inbox,request,lookup,processClaim,caseTask}
 }
