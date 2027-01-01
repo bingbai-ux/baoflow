@@ -18,10 +18,58 @@ import {projectOutcome} from '../src/lib/growth/outcome.ts'
 import {assignedCrmTarget} from '../src/lib/growth/crm-account.ts'
 import {createSalesPartnerHistory,bindSalesPostingHistory} from '../src/lib/growth/partner-orders.ts'
 
-// The campaign publication is independent of the sales login. Use the
-// repeat case's actual CRM rows with an explicitly synthetic administrator,
-// signed scope and one separately approved exception for this repeat only.
-async function reviewReturn(f,salesReader,writer,target,instant){
+// Read the immutable #9 candidate from the salesperson's own CRM. The
+// contract, review and empty settlement statement are independent synthetic
+// examples for the returned edition only. No instruction or transfer.
+async function referralForRepeat(crm,f,target,wonOn){
+  const {candidateId,term}=await crm.one(`select e.request_id as "candidateId",
+      to_jsonb(t)-'lead_id'-'created_by' as term
+    from public.sales_lead_events e join public.sales_referral_terms t
+      on t.lead_id=e.lead_id and t.revision=e.term_revision
+    where e.lead_id=$1 and e.deal_id=$2 and e.action='candidate' and t.revision=1
+      and e.actor_id=auth.uid() and t.created_by=auth.uid()`,[target.lead.leadId,target.dealId])
+  assert.deepEqual([term.coverage,term.rate_bps],['including_repeats',400])
+  const ref=f.second,ownerId=sales.actorId,reviewerId=reviewer.actorId
+  const edition={invoiceRevision:f.next.agreement.snapshot.revision,saleRevision:2}
+  const scope={ownerId,target,ref,edition,wonOn,first:false,returnedNetJpy:100,freightNetJpy:0,bookedJpy:2433}
+  const contract={partnerId:id(10),actorId:id(11),contractId:id(12),active:true,term}
+  const share={...contract,termRevision:1,eligibleJpy:1400,confirmationId:id(13)}
+  const signed=new AbortController(),authorized=new AbortController(),ledger=new AbortController()
+  const claim={...structuredClone(scope),period:{from:wonOn,through:wonOn},invalidated:signed.signal,
+    contracts:[{...contract,authorId:ownerId,service:'referral'}],allocations:[structuredClone(share)]}
+  const evidenceId=id(770)
+  const review={...structuredClone(scope),acquisition:f.first,evidenceId,candidateId,reviewerId,
+    revision:2,primaryContractId:id(12),assignment:{ref,evidenceId,reviewerId,active:true},
+    invalidated:authorized.signal,entries:[{service:'referral',amountJpy:56,allocation:structuredClone(share)}]}
+  const statement={ownerId,ref,evidenceId,revision:1,reviewRevision:2,complete:true,
+    schedules:[],invalidated:ledger.signal}
+  let appointed=false,reads=0
+  return {
+    async referral(actor,key){
+      assert.deepEqual([actor,key],[sales,target])
+      return signed.signal.aborted?null:claim
+    },
+    records:{
+      async review(actor,key){
+        assert.deepEqual([actor,key],[sales,target])
+        return appointed?review:null
+      },
+      async payments(actor,key){
+        assert.deepEqual([actor,key],[sales,target])
+        reads++
+        return statement
+      },
+    },
+    appoint(){assert.equal(reads,0);appointed=true},
+    withdraw(){assert.ok(reads>0);signed.abort()},
+    posting:{evidenceId,saleRevision:2,reviewRevision:2,paymentRevision:1,
+      entries:[{contractId:id(12),confirmationId:id(13),expenseId:3,basis:'additional'}]},
+  }
+}
+
+// The director receives either an independent exclusion or an issued
+// referral posting, never both, for this one repeat and sales edition.
+async function reviewReturn(f,salesReader,writer,target,instant,partner){
   const ref=f.second,{clientId,dealId,agreementId,seq}=ref
   const {agreement,purchase}=f.next
   const {snapshot}=agreement,[line]=snapshot.lines
@@ -36,23 +84,24 @@ async function reviewReturn(f,salesReader,writer,target,instant){
     adoptedSeal:'a'.repeat(64),evidenceId:id(714),costRevision:1,executedAt:instant-1,observedAt:instant+1}
   const conversion={directorId,ownerId,ref,target,media:campaign}
   const expenses=[{id:1,basis:'additional',jpy:100},{id:2,basis:'additional',jpy:20}]
+  if(partner)expenses.push({id:3,basis:'additional',jpy:56})
   const charge={ownerId,requestId:campaign.requestId,confirmed:true,amountJpy:20,evidenceId:id(715),revision:1}
   const creative={media:[{expenseId:1,basis:'additional'}],drafts:[{expenseId:2,basis:'additional',
     requestId:campaign.requestId,evidenceId:charge.evidenceId,revision:charge.revision}]}
   const costIssue={companyId:scope.companyId,evidenceId:id(716),revision:1,saleRevision,
     mediaEvidenceId:campaign.evidenceId,costRevision:1,wonOn,expenses:structuredClone(expenses)}
-  const review={kind:'none',evidenceId:id(717),lead:target.lead,ref}
-  const exclusion={kind:'none',evidenceId:review.evidenceId,reviewRevision:1,
-    reviewerId:reviewer.actorId,appointmentId:id(718),appointmentRevision:1}
+  const review=partner?null:{kind:'none',evidenceId:id(717),lead:target.lead,ref}
+  const disposition=partner?{partner:partner.posting}:{exclusion:{kind:'none',evidenceId:review.evidenceId,reviewRevision:1,
+    reviewerId:reviewer.actorId,appointmentId:id(718),appointmentRevision:1}}
   const selected={...scope,directorId,ownerId,target,saleRevision,operationRevision,
     costEvidenceId:costIssue.evidenceId,costRevision:costIssue.revision}
   const authorized=new AbortController(),accounting=new AbortController(),accountingGrant=new AbortController()
-  const decision={...structuredClone({scope:selected,posting:exclusion,review}),invalidated:authorized.signal}
-  const appointment={...structuredClone({scope:selected,posting:exclusion}),active:true,invalidated:authorized.signal}
+  const decision=partner?null:{...structuredClone({scope:selected,posting:disposition.exclusion,review}),invalidated:authorized.signal}
+  const appointment=partner?null:{...structuredClone({scope:selected,posting:disposition.exclusion}),active:true,invalidated:authorized.signal}
   const signature={...structuredClone({conversion,invoiceRevision,statementRevision,operationRevision,
-    creative,costIssue,exclusion}),signature:'verified',invalidated:accounting.signal}
+    creative,costIssue,...disposition}),signature:'verified',invalidated:accounting.signal}
   const statement={directorId,ownerId,ref,invoiceRevision,period,saleRevision,revision:statementRevision,
-    operationRevision,creative,costIssue,exclusion,invalidated:accounting.signal,
+    operationRevision,creative,costIssue,...disposition,invalidated:accounting.signal,
     lines:[{...line,returnedNetJpy:100,bookedJpy:2433,costJpy:1800}]}
   const costs={kind:'reconcile',complete:'yes',actual:'1730',additional:'90',storage:'15'}
   const work={day:wonOn,firstDay:wonOn,legacy:false,complete:true,readOnly:false,minutes:35,costs,
@@ -83,7 +132,7 @@ async function reviewReturn(f,salesReader,writer,target,instant){
   let checks=0,appointed=false
   // Freeze an independent synthetic cost publication before opening the
   // manager's view. The sales owner never loads this or adds its fields.
-  const facts={...structuredClone(selectedSale.outcome),costJpy:1800,...referralRecord(review)}
+  const facts={...structuredClone(selectedSale.outcome),costJpy:1800,...(review?referralRecord(review):{})}
   const ledger=campaignCosts(facts,{...conditions,agreementId})
   const job={kind:'draft',owner_id:ownerId,source_id:campaign.campaignId,
     request_id:campaign.requestId,revision:campaign.draftRevision}
@@ -106,13 +155,15 @@ async function reviewReturn(f,salesReader,writer,target,instant){
     issuedCosts:publishedExample(db,issue,()=>checks++),
     accounting:{async revision(){return statementRevision},async statement(){return statement}},
     async attribution(){return signature},
-    exclusion:{async review(){return decision},async appointment(){return appointed?appointment:null}},
+    ...(partner?{partner:partner.records}:
+      {exclusion:{async review(){return decision},async appointment(){return appointed?appointment:null}}}),
   }
   const read=()=>readCampaignPosting(connectOutcomeRecords(records),async()=>({actor:directorId,db}),
     conversion,async()=>[charge])
   await assert.rejects(read)
   assert.equal(checks,0,'no inspection without an independent reviewer')
-  appointed=true
+  if(partner)partner.appoint()
+  else appointed=true
   // A different creative job with the same figures is not this cost.
   job.request_id=id(721)
   await assert.rejects(read)
@@ -128,6 +179,8 @@ async function reviewReturn(f,salesReader,writer,target,instant){
   assert.deepEqual([projected.bookedJpy,projected.grossProfitJpy],[2433,633])
   assert.equal(posting.usageCosts.media.additional,100)
   assert.equal(posting.usageCosts.model.additional,20)
+  if(partner)assert.deepEqual(posting.partner.measured(director,target.lead,{...conditions,agreementId}),
+    {grossProfitJpy:633,acquisitionJpy:176,contributionJpy:457})
   posting.confirm()
   return async function pastEdition(){
     // A new edition with the same amounts may not use the old statement,
@@ -213,7 +266,7 @@ async function buyerReader(db,f){
   return {session,orders:()=>orders}
 }
 
-test('紹介で初回を支援、本人が再注文、一部返品と別商品の相談。担当の履歴から再集計',async()=>{
+async function exercise(withContract){
   const db=new PGlite(),buyerStore=new PGlite()
   try{
     const crm=await prepareGrowthCrm(db)
@@ -222,6 +275,10 @@ test('紹介で初回を支援、本人が再注文、一部返品と別商品�
     const {deal_id:repeat}=await referral.save({action:'project',client_id:clientId,contact_id:contactId,
       deal_name:'合成の紙カップ再購入',channel:'self'})
     const enquiry=await referral.sibling()
+    if(withContract){
+      await referral.terms('including_repeats')
+      await referral.assign('1',repeat)
+    }
     const first=referral.dealId
     assert.ok(repeat&&new Set([first,repeat,enquiry]).size===3)
     const f=confirmedReorderExample({first,repeat})
@@ -253,6 +310,7 @@ test('紹介で初回を支援、本人が再注文、一部返品と別商品�
     // The two assignments are prepared before either desk opens. Neither
     // desk can choose a buyer, supply an order or approve its own access.
     const project=await assigned(repeat)
+    const partner=withContract?await referralForRepeat(crm,f,project,won):null
     const audits=[]
     const grants=[sales,director].map(viewer=>({
       subject:structuredClone({viewer,owner:sales,...project}),stop:new AbortController(),
@@ -285,15 +343,13 @@ test('紹介で初回を支援、本人が再注文、一部返品と別商品�
           state:cancelled?'cancelled':'recognized',bookedJpy:cancelled?null:2533-returned,returnedNetJpy:returned,
           freightNetJpy:0,invalidated:edition.signal}
         return {acquisition:f.first,postings:[initial,renewed],enquiries:[followUp],invalidated:edition.signal}
-      }),
+      },partner?async(actor,target)=>returned?partner.referral(actor,target):null:undefined),
     }
     // Follow the case entry, including its separate referral reviewers.
     // The buyer's signature alone cannot authorise referral compensation.
     let treasury=0
-    const desk=createSalesPartnerHistory({...reader,
-      review:async()=>null,
-      payments:async()=>{treasury++;return null},
-    },login)
+    const absent={review:async()=>null,payments:async()=>{treasury++;return null}}
+    const desk=createSalesPartnerHistory({...reader,...(partner?partner.records:absent)},login)
     // An approved order alone does not say how this customer ordered.
     f.control.assigned=false
     const pending=await desk(repeat)
@@ -315,15 +371,27 @@ test('紹介で初回を支援、本人が再注文、一部返品と別商品�
     assert.equal(after.orders[1].partialReturn,true)
     assert.equal(after.orders[2].product,'different')
     assert.deepEqual(await desk(repeat),after)
-    const pastEdition=await reviewReturn(f,reader,login,project,Number(instant))
+    const pastEdition=await reviewReturn(f,reader,login,project,Number(instant),partner)
     assert.ok(audits.filter(role=>role==='admin').length>=2,'manager reloads the independent buyer evidence')
+    if(partner){
+      const reviewed=await desk(repeat)
+      assert.deepEqual([reviewed.canPay,reviewed.bookedJpy,reviewed.selfJpy,reviewed.orders[1].shares],
+        [false,4966,2433,[{service:'referral',stage:'confirmed'}]])
+      assert.doesNotMatch(JSON.stringify(reviewed),/partnerId|receiptId|contractId|amountJpy|costJpy/)
+    }
     // An accounting correction can keep the amount and change only its
     // edition. A result spanning that cut must be withheld until reopened.
     amendment=true
     assert.equal((await desk(repeat)).status,'hold')
     assert.equal(correction,1)
     await pastEdition()
-    assert.deepEqual(await desk(repeat),after,'the same return is deducted exactly once')
+    if(partner){
+      assert.equal((await desk(repeat)).status,'hold','the previous contract claim cannot authorize a new sales edition')
+      partner.withdraw()
+      const missing=await desk(repeat)
+      assert.deepEqual([missing.bookedJpy,missing.selfJpy,missing.orders[1].reward,missing.canPay],
+        [4966,2433,'unknown',false])
+    }else assert.deepEqual(await desk(repeat),after,'the same return is deducted exactly once')
     // A cancelled issuance must not rewrite sales. A separate loss of the
     // self-service record or grant also leaves the order channel unverified.
     const cancelledReceipt={...f.issued.rows[0],status:'cancelled'}
@@ -353,4 +421,7 @@ test('紹介で初回を支援、本人が再注文、一部返品と別商品�
     assert.equal((await desk(repeat)).status,'hold')
     assert.equal(treasury,0,'no payment read without the independent referral decision')
   }finally{await Promise.all([db.close(),buyerStore.close()])}
-})
+}
+
+test('紹介で初回を支援、本人が再注文、一部返品と別商品の相談。担当の履歴から再集計',()=>exercise(false))
+test('再注文を含む紹介契約を本人の成立記録・返品後の審査・管理者原価と照合。支払なし',()=>exercise(true))
