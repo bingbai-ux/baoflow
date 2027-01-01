@@ -8,12 +8,19 @@ import type { CaseOutcomeReader } from './case-outcome'
 import type { CrmTarget } from './crm'
 import { requireActive } from './job-store'
 import type { CampaignReceipt } from './marketing'
+import type { SalesQuota } from './sales-quota'
 
 type Assignment=NonNullable<Awaited<ReturnType<CaseCreativeStore['current']>>>
-type Execution=Readonly<{
+type Adoption=Readonly<{
   directorId:string;ownerId:string;dealId:string;medium:string;campaignId:string;revision:number
   requestId:string;draftRevision:number;adoptedVersion:number;adoptedSeal:string
+}>
+type Execution=Adoption&Readonly<{
   evidenceId:string;mediaRevision:number;executedAt:number;observedAt:number
+}>
+type Usage=Readonly<{
+  adoption:Adoption;invalidated:AbortSignal;entries:readonly Pick<SalesQuota,'expense'|'appliedTo'>[]
+  allocation:Readonly<{execution:Execution;ref:OrderRef;costRevision:number}>|null
 }>
 type Entry=Readonly<{execution:Execution;invalidated:AbortSignal}>
 type Metrics=Pick<CaseCreativeStore,'report'|'measurement'|'accounting'>
@@ -33,6 +40,10 @@ export interface CampaignRecords {
   expenses(actor:StaffScope,dealId:string,evidenceId:string):Promise<Entry&Readonly<{
     ref:OrderRef;costs:CampaignReceipt['costs']
   }>|null>
+  // Independent final usage per original request, including returned copy.
+  // No current budget, reservation or price estimate is a historical charge.
+  // A final charge may be confirmed before a sale or allocation exists.
+  drafts?(actor:StaffScope,dealId:string,campaignId:string):Promise<Usage|null>
   accounting:CaseOutcomeReader
 }
 function check(ok:unknown):asserts ok{
@@ -42,7 +53,7 @@ function check(ok:unknown):asserts ok{
 // One scope per open. Neither a client-supplied seal nor a previous user's
 // execution can select a report. No fee read before the case checks its CRM.
 export function campaignRecords(source:CampaignRecords,actor:StaffScope,target:CrmTarget,
-  medium:string,assigned:Assignment):Metrics&{confirm():void}{
+  medium:string,assigned:Assignment):Metrics&{confirm():void;draftCosts():Promise<Usage['entries']>}{
   const {link,campaign,version:adoptedVersion,writerId:ownerId}=assigned
   const {directorId,id:campaignId,revision}=campaign
   const {dealId}=target
@@ -52,7 +63,7 @@ export function campaignRecords(source:CampaignRecords,actor:StaffScope,target:C
   const expected={directorId,ownerId,dealId,medium,campaignId,revision,
     requestId,draftRevision,adoptedVersion,adoptedSeal}
   const checks:Array<()=>void>=[]
-  function pin(row:Entry){
+  function pin(row:Entry|Usage){
     const {invalidated}=row,version=stableRecord(row)
     checks.push(()=>{
       requireActive(invalidated)
@@ -61,9 +72,19 @@ export function campaignRecords(source:CampaignRecords,actor:StaffScope,target:C
     return invalidated
   }
   function confirm(){for(const verify of checks)verify()}
+  async function readUsage(){
+    confirm()
+    const usage=await source.drafts?.(actor,dealId,campaignId)
+    check(usage)
+    pin(usage)
+    confirm()
+    check(stableRecord(usage.adoption)===stableRecord(expected))
+    return usage
+  }
   let linked:Awaited<ReturnType<CampaignRecords['attribution']>>=null
   return {
     confirm,
+    async draftCosts(){return (await readUsage()).entries},
     get accounting(){return source.accounting},
     async report(id,v){
       check(id===campaignId&&v===revision&&!checks.length)
@@ -103,6 +124,13 @@ export function campaignRecords(source:CampaignRecords,actor:StaffScope,target:C
       checks.push(()=>check(row.costs===costs))
       confirm()
       return {campaignId,revision,evidenceId,adoptedVersion,adoptedSeal,invalidated,
+        async draftCosts(){
+          const usage=await readUsage()
+          const {allocation}=usage
+          check(allocation&&stableRecord(allocation.execution)===stableRecord(use.execution)&&
+            stableRecord(allocation.ref)===stableRecord(ref)&&allocation.costRevision===use.costRevision)
+          return usage.entries
+        },
         receipt:{origin:'adopted',flow:null,ref,requestId,costs,owner:{actorId:ownerId,role:'sales'}}}
     },
   }

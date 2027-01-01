@@ -365,6 +365,21 @@ function handoff(store:CreativeStore|null,identify:typeof staffForLeads,byCase:C
   }
 
   return {
+    // The authenticated director can reconcile production costs before
+    // any placement or sale exists. No job keys or accounting data leave.
+    async usage(id:string){
+      try{
+        const {actor,scope,assigned,inspected,confirm}=await inspect(id)
+        const {director,stage,project,copy}=inspected
+        check(director&&scope&&stage==='adopted'&&project?.media&&copy&&records)
+        const costs=campaignRecords(records,actor,scope.target,project.media.medium,assigned)
+        const amounts=await project.usage(actor,costs.draftCosts)
+        const {validate}=await confirm()
+        validate(await databaseTime(scope.ownerDb))
+        costs.confirm()
+        return {...limits,state:'confirmed',...amounts} as const
+      }catch{return {...limits,state:'hold'} as const}
+    },
     async publication(id:string){
       const restricted={...limits,canApprove:false} as const
       try{

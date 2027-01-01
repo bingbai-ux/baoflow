@@ -13,23 +13,31 @@ import { priceBook, sales } from './fixtures/standard-cup'
 
 // All external evidence, CRM and login reads are synthetic. The observations
 // go through the actual case handoff, posting, work and cost reconciliation.
-async function scenario(){
+async function scenario(revised=false){
   const {left,right,choice}=await pair()
   const live=new MockSales(),at=live.now(),day=facts.wonOn
   const {source:sample,archive,store:original}=archiveFor(live)
   const campaignId=id(910),dealId=id(911),evidenceId=id(912),permitId=id(913)
   const ownerId=sales.actorId,directorId=director.actorId,reviewerId=reviewer.actorId
-  const lead={...event.lead,version:2,leadId:id(914)}
-  const input={...event,lead,sourceId:lead.leadId,revision:lead.version,eventId:id(915)}
+  let lead={...event.lead,version:2,leadId:id(914)}
+  let input={...event,lead,sourceId:lead.leadId,revision:lead.version,eventId:id(915)}
   const target={lead,dealId,requestId:id(916),evidenceVersion:1}
   const ref={...facts.ref,dealId,agreementId:id(917)}
-  const job=creativeTicket(input,ownerId,campaignId)
+  let job=creativeTicket(input,ownerId,campaignId)
+  const jobs=[{...job,id:'71',rootId:job.request_id,attempts:1,units:2}]
   const source={...sample,campaignId}
   const invalidated=new AbortController().signal
   live.record={...live.record,ref:lead}
   live.lease={...live.lease!,...job}
-  const ownerDb={async query<T>(sql:string){
-    const row=sql.includes('bao_jobs.work')?{...job,id:'71',matched:true,status:'done',
+  const ownerDb={async query<T>(sql:string,args:unknown[]=[]){
+    if(sql.includes('clock_timestamp()'))return {rows:[{at} as T]}
+    if(sql.includes('as "rootId"')){
+      assert.ok(sql.includes('p.id=auth.uid()')&&sql.includes('j.sales_archive is null'))
+      assert.deepEqual(args,[dealId,ownerId,campaignId,1,reviewerId,directorId,target.requestId,lead.version,
+        lead.leadId,lead.clientId,lead.contactId])
+      return {rows:structuredClone(jobs) as T[]}
+    }
+    const row=sql.includes('bao_jobs.work')?{...job,id:jobs.at(-1)!.id,matched:true,status:'done',
       lease_until:null,attempts:1,result_id:job.request_id}:
       sql.includes('select l.source,ld.channel')?{source:'web',channel:'assisted'}:
       sql.includes('as "requestId"')?target:
@@ -86,6 +94,23 @@ async function scenario(){
   assigned={...assigned,campaign:{...assigned.campaign,production:{basedOn:choice,owner:sales,
     event:input,source,policy:pilot,previous:null,outcome:null}}}
   await save(sales,{action:'submit'})
+  if(revised){
+    await save(reviewer,{action:'return',review:{...accepted,decision:'revise'}})
+    const previous=input.eventId
+    const author=new SalesFlow(engine,source,mockPlanner,'marketing')
+    await author.prepare(input,sales)
+    lead={...lead,version:3}
+    target.lead=lead
+    input={...input,lead,revision:lead.version,eventId:id(921)}
+    job=creativeTicket(input,ownerId,campaignId)
+    jobs.push({...jobs[0],...job,id:'72'})
+    live.record={...live.record,ref:lead}
+    live.lease={...new MockSales().lease!,...job}
+    await author.prepare(input,sales)
+    assigned={...assigned,campaign:{...assigned.campaign,production:{basedOn:choice,owner:sales,
+      event:input,source,policy:pilot,previous,outcome:null}}}
+    await save(sales,{action:'resubmit'})
+  }
   await save(reviewer,{action:'adopt',review:accepted})
   assert.ok(assigned.link?.stage==='adopted')
   const adoptedSeal=assigned.link.edition.seal
@@ -95,32 +120,46 @@ async function scenario(){
   const price=campaignCosts(sale,posted.conditions)
   const expected=structuredClone(original.row)
   const period={executedAt:at,observedAt:at}
-  const media={campaignId,revision:1,requestId:input.eventId,draftRevision:2,adoptedVersion:4,adoptedSeal,evidenceId,...period}
+  const media={campaignId,revision:1,requestId:input.eventId,draftRevision:job.revision,
+    adoptedVersion:assigned.version,adoptedSeal,evidenceId,...period}
   const execution={...media,directorId,ownerId,dealId,medium:'web',mediaRevision:1}
   const channel={execution:structuredClone(execution),impressions:28,clicks:2,invalidated}
   const conversion={execution:structuredClone(execution),target,wonOn:day,visits:2,discussions:1,ref,
     costRevision:1 as number|null,invalidated}
-  const signed={signature:'verified' as const,statementRevision:1,invoiceRevision:bill.revision,operationRevision:2,
+  const entries=jobs.map((j,i)=>({appliedTo:j.request_id,expense:{jobId:j.id,requestId:j.request_id,
+    attempt:j.attempts,ownerId,units:j.units,model:pilot.model,evidenceId:id(931+i),revision:1,confirmed:true,
+    amountJpy:(revised?(i===0?8:12):20) as number|null}}))
+  const drafts=entries.map(({expense},i)=>({requestId:expense.requestId,evidenceId:expense.evidenceId,
+    revision:1,expenseId:i+4,basis:revised&&i===0?'inGross' as const:'additional' as const}))
+  const creative={drafts,media:[{expenseId:3,basis:'additional' as const}]}
+  const signed={creative:structuredClone(creative),signature:'verified' as const,statementRevision:1,invoiceRevision:bill.revision,operationRevision:2,
     invalidated,conversion:{directorId,ownerId,target,ref,media:{...media,costRevision:1}}}
-  const additional={id:3,basis:'additional' as const,jpy:120}
+  const additional={id:3,basis:'additional' as const,jpy:100}
   const accountingEntry={...additional}
+  const lines=drafts.map(({expenseId,basis},i)=>({id:expenseId,basis,jpy:entries[i].expense.amountJpy}))
   const reads={media:0,link:0,charges:0,sums:0,posting:0}
   const records:CampaignRecords={
     async media(actor,id,c){assert.deepEqual([actor,id,c],[director,dealId,campaignId]);reads.media++;return channel},
     async attribution(actor,id,e){assert.deepEqual([actor,id,e],[director,dealId,evidenceId]);reads.link++;return conversion},
+    async drafts(actor,id,c){
+      assert.deepEqual([actor,id,c],[director,dealId,campaignId])
+      const adoption={directorId,ownerId,dealId,medium:'web',campaignId,revision:1,
+        requestId:job.request_id,draftRevision:job.revision,adoptedVersion:assigned.version,adoptedSeal}
+      return {adoption,invalidated,entries,allocation:{ref,execution,costRevision:price.revision()}}
+    },
     async expenses(actor,id,e){
       assert.deepEqual([actor,id,e],[director,dealId,evidenceId]);reads.charges++
       return {execution,ref,invalidated,costs:{revision:price.revision,read(){
         reads.sums++
-        return {...price.read(),job,period,day,expenses:[additional]}
+        return {...price.read(),job,period,day,expenses:[additional,...lines]}
       }}}
     },
     accounting:{
       async ownerDb(id){return id===ownerId?ownerDb:null},
       async history(){return {acquisition:ref,cases:[{target,outcome:sale,purchase:null,recipient:null,
-        contracts:null,expenses:[accountingEntry]}],invalidated}},
+        contracts:null,expenses:[accountingEntry,...structuredClone(lines)]}],invalidated}},
       async agreement(){return order},
-      async statement(){reads.posting++;return {directorId,ownerId,ref,period:{from:day,through:day},
+      async statement(){reads.posting++;return {directorId,ownerId,ref,creative,period:{from:day,through:day},
         revision:1,invoiceRevision:bill.revision,operationRevision:2,
         lines:[{...line,bookedJpy:2533,returnedNetJpy:0,costJpy:1800}],invalidated}},
       async revision(){return 1},
@@ -129,10 +168,11 @@ async function scenario(){
   }
   function unchanged(){
     assert.deepEqual(original.row,expected)
-    assert.deepEqual([assigned.version,engine.history.length,engine.units],[4,1,2])
+    assert.deepEqual([assigned.version,engine.history.length,engine.units],revised?[6,2,4]:[4,1,2])
   }
-  return {open:(actor=director)=>desk(actor,records).open(dealId),records,reads,channel,conversion,signed,
-    price,conditions:posted.conditions,additional,accountingEntry,unchanged,live}
+  return {usage:(actor:StaffScope=director)=>desk(actor,records).usage(dealId),
+    open:(actor=director)=>desk(actor,records).open(dealId),records,reads,channel,conversion,signed,
+    price,conditions:posted.conditions,additional,accountingEntry,unchanged,live,entries,lines,creative}
 }
 
 test('G05/G07 採用済の同一案件だけを管理者が照合し、費用の訂正は現行の帰属と会計を待つ',async()=>{
@@ -148,16 +188,43 @@ test('G05/G07 採用済の同一案件だけを管理者が照合し、費用の
   assert.deepEqual([current.observation.visits,current.observation.discussions,current.observation.accounting?.caseMinutes],[2,1,30])
   assert.deepEqual(Object.values(s.reads),[1,1,1,1,1])
   s.price.replace({...s.conditions,paidMediaJpy:150})
-  s.additional.jpy=170
+  s.additional.jpy=150
   assert.equal((await s.open()).state,'hold')
   s.conversion.costRevision=2
   assert.equal((await s.open()).state,'hold')
   s.signed.conversion.media.costRevision=2
   assert.equal((await s.open()).state,'hold')
-  s.accountingEntry.jpy=170
+  s.accountingEntry.jpy=150
   const corrected=await s.open()
   assert.ok(corrected.state==='adopted'&&corrected.measurement==='observed')
   assert.deepEqual(corrected.observation?.values,{grossProfitJpy:733,acquisitionJpy:170,contributionJpy:563})
+  s.unchanged()
+})
+
+test('K01/G07 差戻した初稿は原価内、改稿は追加費。実費不明と確認済みの0円を区別する',async()=>{
+  const s=await scenario(true)
+  const usage=await s.usage()
+  assert.ok(usage.state==='confirmed'&&usage.drafts===2&&usage.amountJpy===20&&!usage.canSpend)
+  assert.equal((await s.usage(sales)).state,'hold')
+  assert.equal((await s.usage(reviewer)).state,'hold')
+  assert.deepEqual(Object.values(s.reads),[0,0,0,0,0])
+  const current=await s.open()
+  assert.ok(current.state==='adopted'&&current.measurement==='observed')
+  assert.deepEqual(current.observation?.values,{grossProfitJpy:733,acquisitionJpy:112,contributionJpy:621})
+  const [first,last]=s.entries
+  s.entries.pop()
+  assert.equal((await s.open()).state,'hold')
+  s.entries.push(last)
+  last.expense.amountJpy=null
+  assert.equal((await s.usage()).state,'hold')
+  assert.equal((await s.open()).state,'hold')
+  s.lines[1].jpy=last.expense.amountJpy=0
+  s.price.replace({...s.conditions,modelJpy:8})
+  s.conversion.costRevision=s.signed.conversion.media.costRevision=2
+  const free=await s.open()
+  assert.ok(free.state==='adopted'&&free.observation?.values?.contributionJpy===633)
+  s.creative.drafts[1].evidenceId=s.signed.creative.drafts[1].evidenceId=last.expense.evidenceId=first.expense.evidenceId
+  assert.equal((await s.open()).state,'hold')
   s.unchanged()
 })
 

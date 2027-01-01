@@ -283,10 +283,10 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       const reread=await connection(manager,director,updated).store.current(director,campaignId)
       assert.deepEqual({version:reread?.version,link:reread?.link},before)
       const at=await databaseTime(db)
-      const execution={campaignId,revision:1,requestId:revisedId,draftRevision:current.lead.version,
+      const adoption={campaignId,revision:1,requestId:revisedId,draftRevision:current.lead.version,
         directorId:director.actorId,ownerId:sales.actorId,dealId,adoptedSeal:active.link.edition.seal,
-        adoptedVersion:active.version,medium:'web',mediaRevision:1,evidenceId:randomUUID(),
-        executedAt:at,observedAt:at}
+        adoptedVersion:active.version,medium:'web'}
+      const execution={...adoption,mediaRevision:1,evidenceId:randomUUID(),executedAt:at,observedAt:at}
       // Both advertising records are synthetic. Neither adoption, the
       // internal grant nor the execution below supplies either decision.
       const publication=()=>connection(manager,director,updated).desk.publication(dealId)
@@ -322,7 +322,18 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       const unchanged=await connection(manager,director,updated).store.current(director,campaignId)
       assert.deepEqual({version:unchanged?.version,link:unchanged?.link},before)
       const reads={media:0,link:0,cost:0}
+      // The independent production feed has no sale, media allocation or
+      // permission to spend. Read both receipts, even the returned edition.
+      const usageGrant=new AbortController()
+      const entries=[revisedExpense,initialExpense].map(expense=>({
+        appliedTo:expense.requestId,expense:structuredClone(expense)}))
+      let usageReads=0
       records={
+        async drafts(actor,deal,id){
+          usageReads++
+          assert.deepEqual([actor,deal,id],[director,dealId,campaignId])
+          return {adoption:structuredClone(adoption),entries,allocation:null,invalidated:usageGrant.signal}
+        },
         async media(actor,deal,id){
           reads.media++
           assert.deepEqual([actor,deal,id],[director,dealId,campaignId])
@@ -338,9 +349,17 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
         get accounting():never{throw Error('No accounting assignment on this case')},
       }
       for(const desk of [write().desk,review()]){
+        assert.equal((await desk.usage(dealId)).state,'hold')
         const v=await desk.open(dealId)
         assert.ok(v.state==='adopted'&&v.observation===null&&!('measurement' in v))
       }
+      assert.equal(usageReads,0)
+      const checkedUsage=()=>connection(manager,director,updated).desk.usage(dealId)
+      assert.deepEqual(await checkedUsage(),{state:'confirmed',drafts:2,amountJpy:105,
+        canContact:false,canPublish:false,canOrder:false,canSpend:false})
+      assert.equal(usageReads,1)
+      usageGrant.abort()
+      assert.equal((await checkedUsage()).state,'hold')
       assert.deepEqual(reads,{media:0,link:0,cost:0})
       const metrics=await connection(manager,director,updated).desk.open(dealId)
       assert.ok(metrics.state==='adopted'&&metrics.measurement==='hold'&&metrics.observation&&

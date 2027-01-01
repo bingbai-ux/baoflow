@@ -82,12 +82,16 @@ async function observe(scope:StaffScope,receipt:ReturnType<typeof selected>,expe
     // Only the independently posted execution can include a return. The
     // comparison examples retain their no-returns requirement.
     const order=posting?.match(facts,input.expenses)
+    const usage=posting?.usageCosts
+    if(usage)requireMatch(conditions.modelJpy===usage.model.total&&conditions.paidMediaJpy===usage.media.total)
+    const additional=usage?{...conditions,modelJpy:usage.model.additional,paidMediaJpy:usage.media.additional}:conditions
     const {grossProfitJpy,acquisitionJpy,contributionJpy}=posting?.partner
-      ?posting.partner.measured(scope,lead,conditions)
-      :adviseGrowth(scope,lead,facts,{...conditions,comparison:null},order)
+      ?posting.partner.measured(scope,lead,additional)
+      :adviseGrowth(scope,lead,facts,{...additional,comparison:null},order)
     requireMatch(grossProfitJpy!==null&&acquisitionJpy!==null&&contributionJpy!==null)
     checkExpenses(input,acquisitionJpy,expenses)
-    for(const id of [posting?.partner?.evidence()??facts.referralReview?.evidenceId,...facts.allocations.flatMap(
+    for(const id of [...(usage?.evidence()??[]),posting?.partner?.evidence()??facts.referralReview?.evidenceId,
+      ...facts.allocations.flatMap(
       row=>[row.confirmationId,row.scheduleId,row.receiptId])]){
       if(id===undefined)continue
       requireMatch(!proofs.has(id))

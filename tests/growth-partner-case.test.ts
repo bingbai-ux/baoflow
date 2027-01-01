@@ -285,18 +285,22 @@ function settlement(){
   const conversion={directorId,ownerId,target,ref,media}
   const expenses=[
     {id:701,basis:'inGross' as const,jpy:56},{id:702,basis:'additional' as const,jpy:20},
-    {id:703,basis:'additional' as const,jpy:120},
+    {id:703,basis:'additional' as const,jpy:100},{id:704,basis:'additional' as const,jpy:20},
   ]
   const partner={evidenceId:id(131),saleRevision:1,reviewRevision:1,paymentRevision:2,entries:[
     {contractId:id(12),expenseId:701,basis:'inGross' as const},
     {contractId:id(22),expenseId:702,basis:'additional' as const},
   ]}
+  const charge={ownerId,jobId:'48',requestId:media.requestId,attempt:1,units:2,model:'synthetic',
+    confirmed:true,evidenceId:id(168),revision:1,amountJpy:20}
+  const creative={media:[{expenseId:703,basis:'additional' as const}],drafts:[{
+    requestId:media.requestId,evidenceId:charge.evidenceId,revision:1,expenseId:704,basis:'additional' as const}]}
   const stated=new AbortController(),signed=new AbortController()
-  const statement={directorId,ownerId,period:{from:day,through:day},ref,invoiceRevision,partner,
+  const statement={directorId,ownerId,period:{from:day,through:day},ref,invoiceRevision,partner,creative,
     saleRevision:1,revision:3,operationRevision:2,invalidated:stated.signal,
     lines:[{...document.lines[0],bookedJpy:2433,costJpy:1800,returnedNetJpy:100}]}
   const signature={conversion:structuredClone(conversion),invoiceRevision,statementRevision:3,operationRevision:2,
-    signature:'verified' as const,invalidated:signed.signal,partner:structuredClone(partner)}
+    signature:'verified' as const,invalidated:signed.signal,partner:structuredClone(partner),creative:structuredClone(creative)}
   const bill={id:ref.agreementId,deal_id:ref.dealId,seq:ref.seq,revision:invoiceRevision,
     lines:structuredClone(document.lines),subtotal:2533,tax:254,total:2787}
   const cost={kind:'reconcile',complete:'yes',actual:'1700',additional:'20',storage:'0'}
@@ -326,7 +330,7 @@ function settlement(){
     accounting:{async revision(){return statement.revision},async statement(){return statement}},
     async attribution(){return signature},
   }
-  const read=()=>readCampaignPosting(connectOutcomeRecords(records),login(true),conversion)
+  const read=()=>readCampaignPosting(connectOutcomeRecords(records),login(true),conversion,async()=>[charge])
   async function measure(){
     const posting=await read()
     const {left,right,choice}=await pair(media.observedAt)
@@ -402,6 +406,7 @@ test('G03→G07 | 担当・審査・独立資料の欠落、内訳相違と二�
     missing:d=>delete d.records.partner,absent:d=>d.expenses.shift(),
     basis:d=>Object.assign(d.expenses[0],{basis:'additional'}),
     repeated:d=>{d.partner.entries[1].expenseId=701;d.signature.partner=structuredClone(d.partner)},
+    sharedCharge:d=>{d.statement.creative.drafts[0].expenseId=702;d.signature.creative=structuredClone(d.statement.creative)},
     stale:d=>d.repeat.review.returnedNetJpy=0,
     adjust:d=>Object.assign(d.repeat.claim.outcome.allocations[0],{recordedJpy:60}),
     stop:d=>d.control.afterRead=()=>d.payments.abort(),

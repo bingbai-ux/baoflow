@@ -16,6 +16,7 @@ import { canonicalId } from './lead'
 import { projectOutcome, readRecordedOrder, type Outcome } from './outcome'
 import type { PartnerReader } from './partner'
 import { readPartnerPosting,type PartnerPosting,type PartnerRecords } from './partner-outcome'
+import type { SalesQuota } from './sales-quota'
 
 type Period=Readonly<{from:string;through:string}>
 type Session=NonNullable<Awaited<ReturnType<typeof staffForLeads>>>
@@ -28,10 +29,15 @@ type Media=Readonly<{
   adoptedSeal:string;evidenceId:string;executedAt:number;observedAt:number;costRevision:number
 }>
 type Conversion=Readonly<{media:Media;ref:OrderRef;directorId:string;ownerId:string;target:CrmTarget}>
+type ExpenseLine=Readonly<{expenseId:number;basis:'additional'|'inGross'}>
+type CreativePosting=Readonly<{
+  media:readonly ExpenseLine[]
+  drafts:readonly (ExpenseLine&Readonly<{requestId:string;evidenceId:string;revision:number}>)[]
+}>
 type Statement=Readonly<{
   directorId:string;ownerId:string;ref:OrderRef;period:Period;invoiceRevision:string
   revision:number;operationRevision:number;lines:readonly Posting[];invalidated:AbortSignal
-  partner?:PartnerPosting
+  partner?:PartnerPosting;creative?:CreativePosting
 }>
 // Private read-only dependencies. Pin the director's assignment and the
 // current accounting period through the read. Replacements, even reversions,
@@ -45,7 +51,7 @@ export type CaseOutcomeReader=(SalesRecords|{bindSales(actor:StaffScope,report:S
   // exact fields. Revoke if the decision, link or any covered revision changes.
   signedConversion?(actor:StaffScope,ref:OrderRef,evidenceId:string):Promise<Readonly<{
     signature:'verified';conversion:Conversion;statementRevision:number;invoiceRevision:string
-    operationRevision:number;invalidated:AbortSignal;partner?:PartnerPosting
+    operationRevision:number;invalidated:AbortSignal;partner?:PartnerPosting;creative?:CreativePosting
   }>|null>
   statement(actor:StaffScope,dealId:string,period:Period):Promise<Statement|null>
   revision(actor:StaffScope,dealId:string,period:Period):Promise<number|null>
@@ -206,7 +212,8 @@ function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conv
           requireActive(live)
           check(proof.invalidated===live&&proof.signature==='verified'&&same(proof.conversion,conversion)&&
             proof.statementRevision===revision&&proof.invoiceRevision===report.invoiceRevision&&
-            proof.operationRevision===report.operationRevision&&same(proof.partner,report.partner))
+            proof.operationRevision===report.operationRevision&&same(proof.partner,report.partner)&&
+            same(proof.creative,report.creative))
         }
         verify()
       }
@@ -273,7 +280,8 @@ function source(reader:CaseOutcomeReader|null,identify:typeof staffForLeads,conv
         acquired:route.acquired,channel,orderedGrossJpy:result.orderedGrossJpy,returnedNetJpy:sale.returnedNetJpy,
         bookedJpy:result.bookedJpy,grossProfitJpy:result.grossProfitJpy,...work.values,
         next:complete?null:'未計測の売上・原価・経路と作業記録を確認'} as const
-      return {view,order,sale,expenses:selected.expenses,confirm,partner}
+      return {view,order,sale,expenses:selected.expenses,confirm,partner,
+        creative:report.creative,partnerEntries:report.partner?.entries}
     }catch{return null}
   }
 }
@@ -289,7 +297,8 @@ export function createCaseOutcome(reader:CaseOutcomeReader|null=null,identify=st
 
 // Called only inside the signed-in director's handoff. Retain the original
 // privately for projectOutcome, never expose the agreement or a partner name.
-export async function readCampaignPosting(reader:CaseOutcomeReader,identify:typeof staffForLeads,input:Conversion){
+export async function readCampaignPosting(reader:CaseOutcomeReader,identify:typeof staffForLeads,input:Conversion,
+  usage?:()=>Promise<readonly NonNullable<SalesQuota['expense']>[]>){
   const key=structuredClone(input)
   const {executedAt,observedAt}=key.media
   const period={from:dateInJapan(new Date(executedAt)),through:dateInJapan(new Date(observedAt))}
@@ -305,7 +314,48 @@ export async function readCampaignPosting(reader:CaseOutcomeReader,identify:type
       return review.measured(...args)
     },
   }
-  return {confirm,partner,values:{bookedJpy:sale.bookedJpy,returnedNetJpy:sale.returnedNetJpy,costJpy:sale.costJpy,
+  // One signed allocation per ledger line. Never subtract a model, media
+  // or partner cost a second time if the statement includes it in gross.
+  const {creative}=posted
+  const reconcileUsage=async()=>{
+    if(!usage&&!creative)return
+    check(usage&&creative&&creative.media.length)
+    const charges=await usage()
+    confirm()
+    check(charges.length&&charges.length===creative.drafts.length&&
+      charges.at(-1)?.requestId===key.media.requestId)
+    const lines=new Map(expenses.map(e=>[e.id,e]))
+    check(lines.size===expenses.length)
+    for(const entry of posted.partnerEntries??[])check(lines.delete(entry.expenseId))
+    function sum(entries:readonly ExpenseLine[]){
+      let total=0,additional=0
+      for(const {expenseId,basis} of entries){
+        const line=lines.get(expenseId)
+        check(line&&line.basis===basis&&line.jpy!==null&&amount(line.jpy)&&lines.delete(expenseId))
+        total+=line.jpy
+        if(basis==='additional')additional+=line.jpy
+      }
+      check(amount(total))
+      return {total,additional}
+    }
+    const evidence=new Set<string>()
+    for(const charge of charges){
+      const entry=creative.drafts.find(e=>e.requestId===charge.requestId)
+      check(entry&&charge.ownerId===key.ownerId&&charge.confirmed===true&&
+        charge.evidenceId.trim()&&charge.evidenceId.trim()===charge.evidenceId&&
+        !evidence.has(charge.evidenceId)&&entry.evidenceId===charge.evidenceId&&
+        amount(charge.revision)&&charge.revision>0&&entry.revision===charge.revision&&
+        charge.amountJpy!==null&&lines.get(entry.expenseId)?.jpy===charge.amountJpy)
+      evidence.add(charge.evidenceId)
+    }
+    const model=sum(creative.drafts),media=sum(creative.media)
+    // The acquisition ledger must be partitioned completely. An unbound
+    // line (even a zero) is not evidence for any approved expense category.
+    check(!lines.size)
+    return {model,media,evidence(){confirm();return [...evidence]}}
+  }
+  const usageCosts=await reconcileUsage()
+  return {confirm,partner,usageCosts,values:{bookedJpy:sale.bookedJpy,returnedNetJpy:sale.returnedNetJpy,costJpy:sale.costJpy,
     caseMinutes:posted.view.minutes,humanSeconds:null},
     match(facts:Outcome,entries:typeof expenses|null){
       confirm()
