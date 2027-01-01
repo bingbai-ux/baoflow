@@ -124,6 +124,16 @@ async function checkPayments({staff,foreign,asOf,factoryDate,orderId},ref){
       unreportedUsd:'0.0000',receivedUsd:'10.0000',unconfirmedUsd:'0.0000',unconfirmedReports:0},
     bankDebitJpy:null,peakAdvanceJpy:null,canPay:false,
   }),'same case in two currencies')
+  const selected={id:ref.dealId,order:orderId}
+  const byOrder=await readCaseFunding(staff,selected,asOf,null)
+  verify(same(byOrder,{receipts:combined,funding}),'selected order matches the one-order agreement')
+  for(const wrong of [await readCaseFunding(staff,{...selected,order:crypto.randomUUID()},asOf,null),
+      await readCaseFunding(foreign,selected,asOf,null)]){
+    verify(same(wrong.funding,funding) && wrong.receipts.state==='held' &&
+      wrong.receipts.canPay===false && !('customer' in wrong.receipts) && !('supplier' in wrong.receipts),
+    'do not substitute the whole case for a missing or unassigned order')
+  }
+  console.log('PASS HQ funding by purchase / assigned order matched JPY 2787 and USD 10. Other order and foreign login held. No bank, ledger or debit inferred.')
   const other=await readCaseFunding(foreign,ref.dealId,asOf,null)
   verify(same(other.funding,funding),'no funding details for another company')
   const unrelated=other.receipts
@@ -309,7 +319,7 @@ async function runJourney(ctx,after){
   let issuer,interrupted=false
   let available=true,lookups=0,saves=0
   let joined=0,clockReads=0
-  let connected=true,cancelAt=null
+  let connected=true,cancelAt=null,misconfigured=false
   const customer=()=>{
     if(cancelAt!==null && lookups===cancelAt){
       cancelAt=null
@@ -327,6 +337,7 @@ async function runJourney(ctx,after){
     return inCase(async tx=>{
       joined++
       const result=await run({...tx,source:'synthetic',
+        ...(misconfigured?{isolatedDraftRecovery:true}:{}),
         factoryNow:()=>{clockReads++;return tx.factoryNow()},
         async save(draft,issued){
           verify(saves===0 && draft.dealId===caseId && issued?.requestId===draft.requestId &&
@@ -378,8 +389,39 @@ async function runJourney(ctx,after){
     return
   }
   const launch=await launchPortal(session,async()=>({bind,workspace,sourceId:dealId}))
-  const v=await launch(390)
+  const basket=page=>page.evaluate(async()=>{
+    const db=await new Promise((ok,no)=>{
+      const open=indexedDB.open('bao-commerce-exercise-v1',1)
+      open.onsuccess=()=>ok(open.result)
+      open.onerror=()=>no(Error('No cart'))
+    })
+    try{
+      return await new Promise((ok,no)=>{
+        const all=db.transaction('carts').objectStore('carts').getAll()
+        all.onsuccess=()=>ok(all.result.length===1?all.result[0]:null)
+        all.onerror=()=>no(Error('No saved review'))
+      })
+    }finally{db.close()}
+  })
   const start='もう一度注文する',next='受付記録を確認'
+  // Distinct browser contexts, same signed-in buyer, same approved line.
+  // A pre-existing ordinary cart must never become a reorder by coincidence.
+  const ordinary=await launch(390)
+  await ordinary.render('assignedCart',{shop:initial.shop})
+  await ordinary.page.getByRole('button',{name:/^100個/}).tap()
+  await ordinary.press('カートに入れる')
+  await ordinary.see('カート')
+  await ordinary.idle()
+  const opened=await basket(ordinary.page)
+  verify(opened?.lines?.length===1 && same(opened.lines[0].selection,initial.signed.line) &&
+    opened.pending===null,'one ordinary cart for the same approved item')
+  await ordinary.render()
+  await ordinary.press(start)
+  await ordinary.press('今のカートを確認')
+  await ordinary.see('今のカート')
+  verify(same(await basket(ordinary.page),opened) && !ordinary.trace.includes('accept') &&
+    !ordinary.trace.includes('prepareRecovery') && saves===0,'original cart preserved at inspection')
+  const v=await launch(390)
   const actions=kind=>v.trace.filter(m=>m===kind).length
   await v.press(start)
   await v.press('同じ仕様でカートに入れる')
@@ -398,20 +440,8 @@ async function runJourney(ctx,after){
   verify(before.length===1 && before[0].draft.dealId===caseId && before[0].draft.dealId!==dealId &&
     before[0].draft.actorId===buyer.actorId && same(before[0].draft.lines,[initial.signed.line]) &&
     actions('accept')===1 && actions('prepareRecovery')===1,'exactly one saved target')
-  const held=await v.page.evaluate(async()=>{
-    const db=await new Promise((ok,no)=>{
-      const open=indexedDB.open('bao-commerce-exercise-v1',1)
-      open.onsuccess=()=>ok(open.result)
-      open.onerror=()=>no(Error('No cart'))
-    })
-    try{
-      return await new Promise((ok,no)=>{
-        const all=db.transaction('carts').objectStore('carts').getAll()
-        all.onsuccess=()=>ok(all.result.length===1?all.result[0].pending:null)
-        all.onerror=()=>no(Error('No saved review'))
-      })
-    }finally{db.close()}
-  })
+  const pendingCart=await basket(v.page)
+  const held=pendingCart?.pending
   verify(held && held.requestId===before[0].draft.requestId && held.proof,'held selection')
   const {requestId,fingerprint,selection,proof}=held
   const inquiry={requestId,fingerprint,selection,proof}
@@ -439,6 +469,13 @@ async function runJourney(ctx,after){
   // previous session nor its IndexedDB inquiry is an input to lookup().
   const expected={state:'review',requestId:before[0].draft.requestId,dealId:caseId,
     fingerprint:before[0].draft.fingerprint}
+  const heldReads=lookups
+  misconfigured=true
+  verify(same(await lookup(),{state:'held'}) && !await bind().recover(inquiry) &&
+    !await issuer.status(requestId) && lookups===heldReads &&
+    same(await basket(v.page),pendingCart) && same(await saved(),before),
+  'ordinary recovery must reject a fixture-only setting before reading the issuer')
+  misconfigured=false
   connected=false
   const absentReads=lookups
   verify(same(await lookup(),{state:'held'}) && !await bind().recover(inquiry) &&
@@ -472,6 +509,9 @@ async function runJourney(ctx,after){
   verify(same(await lookup(),{state:'held'}) && !await bind().recover(inquiry) &&
     !await issuer.status(requestId),'cancellation holds all receipt routes')
   verify(saves===1 && same(await saved(),[{draft,issued:cancelled}]),'no retransmission or draft change after cancellation')
+  verify(same(await basket(ordinary.page),opened) && !ordinary.trace.includes('accept'),
+    'ordinary cart unchanged after independent recovery and cancellation')
+  console.log('PASS HQ ordinary cart / same approved line, separate browser cart untouched. Fixture-only recovery rejected on 3 routes with pending inquiry preserved.')
   console.log('PASS HQ paired receipt / server issued with draft. PGlite reopened before fresh login. Cancellation persisted separately.')
   console.log('PASS HQ receipts / fresh login by original case. Missing issuer service and cancellation held all 3 routes. Cancellation during final customer read detected. Synthetic issuer, 1 save, 0 resends.')
   await verifyOriginal()

@@ -50,6 +50,11 @@ const client=String.raw`
   const shape=product=>stableStamp([product])===stableStamp([cupOffer.product])?picture(cupOffer.product):null
   let sibling
   window.renderPortal=({workspace,sourceId,peerId,mode})=>{
+    if(mode==='assignedCart'){
+      const {shop}=workspace
+      root.render(<Checkout mode="approved" viewer={shop.scope} shop={shop} choices={[shop]} resume shape={shape}/>)
+      return
+    }
     if(mode==='standard'){
       const shop=sampleChoices[0]
       root.render(<Checkout mode="approved" viewer={shop.scope} shop={shop} choices={sampleChoices} resume shape={shape}/>)
