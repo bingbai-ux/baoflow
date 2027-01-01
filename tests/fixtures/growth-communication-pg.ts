@@ -72,8 +72,8 @@ export async function withAcceptedCommunication(db:ExerciseDB,key:Parameters<Ori
       async outcome(id){assert.equal(id,providerId);return outcome},
       async match(selected){assert.deepEqual(selected,key);return linked?match:null},
     }
-    const receipt={attribution}
-    await verify(()=>arrived?registered:receipt,()=>stop.abort(),{
+    const receiptOnly={attribution}
+    await verify(()=>arrived?registered:receiptOnly,()=>stop.abort(),{
       arrive(){arrived=true},link(){linked=true},revokeMatch(){reply.abort()},
     })
   }finally{

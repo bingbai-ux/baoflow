@@ -62,7 +62,7 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
     reviewerId:reviewer.actorId,directorId:director.actorId,attempt:1} as const
   const task=new AbortController()
   let switched=false,loseLookup=false,loseFinish=false,discarded=0
-  let holdCommit=false,holdWrites=0
+  let holdCommit=false,holdActions:unknown[]|undefined
   let transfer:AbortController|undefined
   function connection(identify:Identify,expected:StaffScope,edition=initial,assets?:AssignedCreative['assets'],
     crm?:Pick<ExerciseDB,'query'>){
@@ -113,7 +113,7 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
         }
         const result=await db.query<T>(sql,args)
         if(sql.includes('bao_jobs.finish('))finished=true
-        if(holdCommit&&sql.includes('bao_jobs.write_creative('))holdWrites++
+        if(sql.includes('bao_jobs.write_creative('))holdActions?.push(args?.[5])
         return result
       },
       async exec(command){
@@ -122,7 +122,7 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
         active=command==='begin isolation level read committed'
         committed=command==='commit'
         if(active){observed.clear();transaction=undefined}
-        if(command==='commit'&&holdCommit&&holdWrites){
+        if(command==='commit'&&holdCommit&&holdActions?.length){
           holdCommit=false
           throw Error('模擬保留の応答喪失')
         }
@@ -287,9 +287,10 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
         const reason={...accepted,decision:'hold' as const,note:'商品の表示条件を確かめてから再度確認します。',
           checks:{...accepted.checks,terms:false}}
         assert.deepEqual(await review().recheck(randomUUID()),{state:'blocked'})
+        holdActions=[]
         holdCommit=true
         assert.deepEqual(await review().decideRevision(dealId,opened.stamp,opened.version,reason),{state:'unknown'})
-        assert.deepEqual([holdCommit,holdWrites,discarded],[false,1,2])
+        assert.deepEqual([holdCommit,discarded],[false,2])
         // No second write. The first action after losing the response is a
         // new authenticated read, with both expense originals pinned again.
         assert.deepEqual(await review().recheck(dealId),{state:'held',stamp:opened.stamp})
@@ -309,6 +310,7 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       if(outcome==='held'){
         assert.equal((await review().save(dealId,pending.version,adopt)).state,'hold')
         assert.equal((await review().publication(dealId)).state,'hold')
+        if(exercise==='held')assert.deepEqual(holdActions,['assess','advance'])
         return revisedId
       }
       // The media adapter is synthetic. This case has no won order or
