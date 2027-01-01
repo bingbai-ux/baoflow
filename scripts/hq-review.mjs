@@ -13,9 +13,9 @@ const perf='e101c8297b90c0f60157662c3f9fb981ac2296c7'
 const phase1='d3c60a9815b451a95325f0e14e1181233a575f2b'
 const fixed=/^[a-f0-9]{40}$/
 const isSample=['--html','--history','--sales'].includes(mode)
-if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--journey-candidate','--journey-ui-candidate','--talk-probe','--talk-candidate','--action-probe','--action-candidate','--reorder-candidate','--business-candidate','--timing-candidate','--admission-candidate','--queue-candidate','--html','--history','--sales'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
+if(!['--tree','--workspace','--invoice-candidate','--ui-candidate','--intake-candidate','--journey-candidate','--journey-ui-candidate','--talk-probe','--talk-candidate','--action-probe','--action-candidate','--reorder-candidate','--business-candidate','--purchase-candidate','--timing-candidate','--admission-candidate','--queue-candidate','--html','--history','--sales'].includes(mode)||!Object.values(tracks).every(id=>fixed.test(id))||
     process.argv.length!==(isSample?9:8)||isSample&&!out?.endsWith('.html')){
-  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--ui-candidate|--intake-candidate|--journey-candidate|--journey-ui-candidate|--talk-probe|--talk-candidate|--action-probe|--action-candidate|--reorder-candidate|--business-candidate|--timing-candidate|--admission-candidate|--queue-candidate|--html|--history|--sales <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
+  throw Error('Use node scripts/hq-review.mjs --tree|--workspace|--invoice-candidate|--ui-candidate|--intake-candidate|--journey-candidate|--journey-ui-candidate|--talk-probe|--talk-candidate|--action-probe|--action-candidate|--reorder-candidate|--business-candidate|--purchase-candidate|--timing-candidate|--admission-candidate|--queue-candidate|--html|--history|--sales <#17 SHA> <#18 SHA> <#19 SHA> <#16 SHA> <#20 SHA> [new file.html]')
 }
 const env={PATH:process.env.PATH,HOME:process.env.HOME,TMPDIR:process.env.TMPDIR,LANG:process.env.LANG,
   NEXT_TELEMETRY_DISABLED:'1',SUPABASE_TELEMETRY_DISABLED:'1',GIT_TERMINAL_PROMPT:'0'}
@@ -135,7 +135,8 @@ try{
     // Never stack an observation on top of an unrelated UI comparison.
     const actions=mode==='--action-probe'||mode==='--action-candidate'
     const talk=mode==='--talk-probe'||mode==='--talk-candidate'
-    const business=mode==='--business-candidate'
+    const purchase=mode==='--purchase-candidate'
+    const business=purchase||mode==='--business-candidate'
     const reorder=mode==='--reorder-candidate'||business
     const checks=actions||talk||reorder||mode==='--journey-candidate'?[]:mode==='--intake-candidate'?[
       ['intake','tests/e2e/process-stage6.spec.ts','d1df640f261188598ccce9637a6a79d18236e899'],
@@ -159,6 +160,12 @@ try{
       checks.push(['case-intake','src/app/(main)/deals/[id]/page.tsx','376cc22128573a21a4f03fe076ba1491f990e1b1','239211d86c88036ef43351a4efc5034706a2d895'])
       checks.push(['purchase-check','src/app/(main)/deals/[id]/production/page.tsx','1d01cb6bb8032601ace613bf54619153a5626d8e','38672732de30e48d1db9ebdbed85a3189eb60a93'])
       checks.push(['payment-status','src/app/(main)/deals/[id]/settlement/page.tsx','aa9581dd55f1f3adce8cabfda266bac9a9cd0006','057c5bef236fa6dd9b0dcc9ecc0e3a108e274988'])
+    }
+    if(purchase){
+      // The customer UI and the synthetic issuer are independent patches.
+      // A regular build never imports the temporary PGlite connection.
+      checks.push(['checkout-entry','src/components/portal/client-portal.tsx','32b0be1ab26a49c6c8f6e8fc23dc894484afe1f8','5911a5bde1e940578e477516a8c27e4de420c944'])
+      checks.push(['checkout-issuer','src/lib/commerce/portal-purchase.ts','5621b3c57676a63ba8afda0f59ad07c3ddadee7d','50c0868c07373e9c6c5ad4993b5aeea62286508c'])
     }
     if(actions){
       const spec='tests/local/phase1-paper-cup.spec.ts'

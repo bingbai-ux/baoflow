@@ -3,6 +3,8 @@
 // carton edition, assigned target and private receipt remain test fixtures.
 // No customer can request a staff projection or supply the owner or selection.
 import {PGlite} from '@electric-sql/pglite'
+import {rmSync} from 'node:fs'
+import {exerciseIssuer,issuerPath} from './hq-portal-issuer.mjs'
 import {checkedTarget} from '../scripts/local-supabase-target.cjs'
 import {customerWorkspace} from '../src/lib/portal/customer-workspace.ts'
 import {canReorder} from '../src/lib/commerce/reorder-eligibility.ts'
@@ -267,62 +269,31 @@ async function verifyPortalRecord(ctx,buyer,session,first,after){
   const authority={dealId,company,variant:first.v.id,revision:first.v.spec_revision,proofId:ctx.proofId,
     quoteId:first.q.id,pack:orderId,product:first.v.product_id,terms:first.o.id}
   const issue=projection(first,buyer,authority)
-  let db=new PGlite()
-  after(()=>db.close())
+  // Only the approved checkout exercise transfers the same temporary
+  // PGlite directory from the fixture to the signed-in server and back.
+  const directory=ctx.approved?issuerPath(true):undefined
+  if(directory)after(()=>{verify(issuerPath()===directory,'dedicated sample');rmSync(directory,{recursive:true})})
+  let db=new PGlite(directory)
+  after(async()=>{if(!db.closed)await db.close()})
   await prepareCase(db,buyer)
-  await db.exec('create table exercise_inspection(id uuid primary key, observed jsonb not null, authority jsonb not null, active boolean not null)')
-  await db.query('insert into exercise_inspection values ($1,$2,$3,true)',[dealId,view,authority])
+  await db.exec('create table exercise_inspection(id uuid primary key, observed jsonb not null, authority jsonb not null, active boolean not null, sample jsonb not null)')
+  await db.query('insert into exercise_inspection values ($1,$2,$3,true,$4)',
+    [dealId,view,authority,{records:first,authority,signed:issue.signed,shop:issue.shop,basis:issue.basis}])
   const saved=async()=>(await db.query('select draft,issued from exercise_review')).rows
   const original=async()=>verify(same(await originals(ctx),first),'original order and approvals unchanged')
   let rollBack=true,attempts=0
-  const adapter={async transact(owner,id,run){
-    verify(same(owner,buyer)&&id===dealId,'owner of single delivery')
-    const rows=await originals(ctx)
-    const {d,a,o,q,v,f}=rows
-    const outcome=await db.transaction(async sql=>{
-      const current=async()=>{
-        const {rows}=await sql.query('select observed,authority from exercise_inspection where id=$1 and active for update',[id])
-        return rows.length===1?rows[0]:null
-      }
-      const claim=await current()
-      if(!claim||!same(claim.authority,authority))throw Error('Unavailable inspection')
-      const {signed,shop,basis}=projection(rows,owner,claim.authority)
-      // The inspection, target, draft and issuer all run on this connection.
-      const join=caseTransaction({transaction:operation=>operation(sql)},
-        {scope:owner,catalog:()=>[shop],factoryNow:()=>Date.now(),issueWithDraft:true})
-      return join(async tx=>{
-        const result=await run({...tx,source:'record',records:{deal:d,agreement:a,offer:o,quote:q,variant:v,purchase:f},
-          lockDelivery:async()=>(await current())?.observed??null,
-          basis:async(scope,key)=>same(scope,buyer)&&key===dealId?basis:null,
-          agreedLine:async(scope,ref)=>same(scope,buyer)&&same(ref,signed.ref)?signed:null,
-          offer:async(scope,key)=>same(scope,buyer)&&key.sku===shop.offer.product.sku&&
-            key.specRevision===shop.offer.product.specRevision?shop.offer:null,
-          async readIssued(scope,key){
-            if(!same(scope,owner)||key!==id)return null
-            const {rows}=await sql.query('select request_id,issued from exercise_review for update')
-            if(rows.some(r=>!r.issued||r.request_id!==r.issued.requestId||r.issued.actorId!==owner.actorId||
-              r.issued.clientId!==owner.clientId||r.issued.sourceId!==id))return null
-            return {count:rows.length,rows:rows.map(r=>r.issued)}
-          },
-          async save(draft,issued){
-            verify(draft.dealId===caseId&&draft.actorId===owner.actorId&&issued.requestId===draft.requestId&&
-              issued.sourceId===dealId&&issued.status==='accepted','draft and issue bound')
-            attempts++
-            await tx.save(draft,issued)
-            if(rollBack)await sql.query('update exercise_inspection set active=false where id=$1',[id])
-          },
-          async cancelIssued(expected){
-            const {rows}=await sql.query('update exercise_review set issued=$1 where request_id=$2 and issued=$3 returning request_id',
-              [{...expected,status:'cancelled'},expected.requestId,expected])
-            return rows.length===1
-          },
-        })
-        await original()
-        return result
-      })
-    })
-    return outcome
-  }}
+  const adapter=exerciseIssuer({
+    open:()=>db,check:original,
+    async evidence(sql,claim,owner){
+      verify(same(claim.authority,authority)&&same(owner,buyer),'active single delivery')
+      const records=await originals(ctx)
+      return {records,...projection(records,owner,claim.authority)}
+    },
+    async onSave(sql,id){
+      attempts++
+      if(rollBack)await sql.query('update exercise_inspection set active=false where id=$1',[id])
+    },
+  })
   const open=(db,actor=buyer.actorId)=>bindPortalReorder(db,dealId,actor,adapter)
   const history=await open(session).history()
   verify(history.state==='read' && history.quantity===100 && history.previousTotalJpy===2787 && !history.canReorder,
@@ -338,22 +309,38 @@ async function verifyPortalRecord(ctx,buyer,session,first,after){
   rollBack=false
   const latest=await open(session).prepare()
   verify(latest.state==='ready' && latest.version===checked.version,'unchanged after rollback')
-  const accepted=await open(session).accept(input)
+  let accepted
+  if(ctx.approved){
+    await db.close()
+    const receipt=await ctx.showPortal(session,'save')
+    db=new PGlite(directory)
+    accepted=await open(session).receipt()
+    verify(accepted.state==='review' && accepted.requestId===receipt,'visible checkout receipt')
+    await original()
+  }else accepted=await open(session).accept(input)
+  const expected=ctx.approved?1:2 // One earlier rollback. The page writes through the server, not this adapter.
   const rows=await saved()
-  verify(accepted.state==='review' && attempts===2 && rows.length===1 && rows[0].issued.requestId===accepted.requestId &&
+  verify(accepted.state==='review' && attempts===expected && rows.length===1 && rows[0].issued.requestId===accepted.requestId &&
     same(rows[0].draft.lines,[issue.signed.line]),'single accepted check and one draft')
   verify(!(await session.auth.signOut({scope:'local'})).error,'first sign out')
-  const image=await db.dumpDataDir('none')
+  const image=directory?null:await db.dumpDataDir('none')
   await db.close()
-  db=new PGlite({loadDataDir:image})
+  db=directory?new PGlite(directory):new PGlite({loadDataDir:image})
   verify((await open(foreign).receipt()).state==='held','different login')
   const mine=await loginAgain()
   verify(same(await open(mine).receipt(),accepted) && (await open(mine).accept(input)).state==='held' &&
-    attempts===2 && same(rows,await saved()),'fresh login by case only and no resend')
+    attempts===expected && same(rows,await saved()),'fresh login by case only and no resend')
+  if(ctx.approved){
+    await db.close()
+    const second=await ctx.showPortal(mine,'lookup')
+    db=new PGlite(directory)
+    verify(accepted.requestId===second && same(rows,await saved()),'second browser read same receipt')
+    console.log('PASS HQ approved purchase / real portal, current customer, one review and one issuance, fresh login by case')
+  }
   const cancelled=await open(mine).cancel(accepted.requestId)
   const kept=await saved()
   verify(cancelled.state==='cancelled' && (await open(mine).receipt()).state==='held' &&
-    (await open(mine).prepare()).state==='held' && attempts===2 &&
+    (await open(mine).prepare()).state==='held' && attempts===expected &&
     same(kept,[{draft:rows[0].draft,issued:{...rows[0].issued,status:'cancelled'}}]),'cancelled receipt kept with unchanged draft')
   await original()
   verify(!(await mine.auth.signOut({scope:'local'})).error,'second sign out')

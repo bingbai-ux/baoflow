@@ -1,0 +1,18 @@
+diff --git a/src/components/portal/client-portal.tsx b/src/components/portal/client-portal.tsx
+--- a/src/components/portal/client-portal.tsx
++++ b/src/components/portal/client-portal.tsx
+@@ -49,7 +49,11 @@
+   const {toast}=useUi()
+   const [startOrder, setStartOrder] = useState<string | null>(null)
+-  const delivered=new Set(deals.filter(d=>canReorder(d,dates)&&d.document?.stage==='settled').map(d=>d.id))
+-  const purchase=reorder??((id:string)=>delivered.has(id)?
+-    <PurchaseHistory key={actorId+companyId+id} actor={actorId} dealId={id}/>:null)
++  const delivered=new Map(deals.filter(d=>canReorder(d,dates)&&d.document?.stage==='settled').map(d=>[d.id,d.deal_code]))
++  const purchase=reorder??((id:string)=>{
++    if(!delivered.has(id))return null
++    const code=delivered.get(id)
++    return <PurchaseHistory key={actorId+companyId+id} actor={actorId} dealId={id}
++      repeat={code?{code,companyId}:undefined}/>
++  })
+   const offers=deals.filter(d=>dates.rows[d.id]?.proposedOn)
+   const quotations=deals.filter(d=>d.document?.stage==='reply')
