@@ -99,7 +99,7 @@ test('本人の再注文は別々に確定した2つの単一明細と自力注�
   assert.deepEqual([joined.initial.ref,joined.initial.from,joined.repeat.ref,joined.repeat.from],[first,null,second,first])
   assert.deepEqual(joined.repeat.line,{quote_id:id(236),price_revision:id(243),spec_revision:paperCup.specRevision,
     quantity:100,quantity_unit:'個',unit_jpy:25.33,net_jpy:2533})
-  assert.doesNotMatch(JSON.stringify(joined),/factory|staff-only|packing|notes|address|purchaseId/)
+  assert.doesNotMatch(JSON.stringify(joined),/factory|staff-only|packing|notes|address|purchaseId|proof|requestId/)
   assert.equal(await readConfirmedReorderPair({...buyer,clientId:id(245)},second,source),null)
   control.approvedBy=id(239)
   assert.equal(await read(),null)
@@ -110,9 +110,9 @@ test('本人の再注文は別々に確定した2つの単一明細と自力注�
   Object.assign(recorded.from,second)
   assert.equal(await read(),null)
   Object.assign(recorded.from,first)
-  repeat.product.sku=repeat.line.sku='OTHER'
+  repeat.product.sku=repeat.price.sku='OTHER'
   assert.equal(await read(),null)
-  repeat.product.sku=repeat.line.sku=paperCup.sku
+  repeat.product.sku=repeat.price.sku=paperCup.sku
   next.agreement.status='sent'
   assert.equal(await read(),null)
   next.agreement.status='agreed'
@@ -230,12 +230,37 @@ function consentedBuyer(){
   const source:ConfirmedReorderSources={
     async ownerDb(){assert.fail('別の購入者接続を使用しない')},
     async selfOrder(...args){await state.provider(args[0]);return f.source.selfOrder(...args)},
+    readIssued:f.source.readIssued,
     async agreedLine(...args){assert.ok(shared.owns(args[0]));return f.source.agreedLine(...args)},
   }
   const grant={subject,buyer,repeat:f.second,source,consent:consent.signal,invalidated:appointment.signal}
   const reader=shared.confirmedReorder(async()=>grant)
   return {f,subject,consent,login,appointment,state,read:()=>reader(subject)}
 }
+
+test('本人が許可した成約でも、受付の取消・別の発行・同額の合意改版はセルフ経路の根拠にならない',async()=>{
+  const {f,read}=consentedBuyer()
+  const accepted=f.issued.rows[0]
+  for(const change of [{status:'cancelled' as const},{clientId:id(264)},{proof:'c'.repeat(64)},{requestId:id(265)}]){
+    f.issued.rows[0]={...accepted,...change}
+    assert.equal(await read(),null)
+  }
+  f.issued.rows[0]=accepted
+  f.issued.count=2
+  assert.equal(await read(),null)
+  f.issued.count=1
+  const pair=await read()
+  assert.ok(pair)
+  f.receipt.abort()
+  assert.ok(pair.initial.invalidated.aborted&&pair.repeat.invalidated.aborted)
+  assert.equal(await read(),null)
+  for(const which of ['origin','next'] as const){
+    const run=consentedBuyer()
+    const {agreement,offer,purchase}=run.f[which]
+    agreement.snapshot.revision=offer.snapshot.revision=purchase.snapshot.agreement_revision=id(266)
+    assert.equal(await run.read(),null)
+  }
+})
 
 test('本人の許諾がある担当照会は初回と再注文の各接続でログイン・承認・明細を照合し、撤回は両方に反映',async()=>{
   const {f,state,read,consent}=consentedBuyer()

@@ -24,7 +24,7 @@ type Appointment=NonNullable<Awaited<ReturnType<ConfirmedReorderResolver>>>
 // The server lends this buyer's login only for the consented appointment.
 // Neither a staff login nor a completed order establishes that consent.
 export type BuyerReorderResolver=(query:ConfirmedReorderQuery)=>Promise<Readonly<Omit<Appointment,'source'>&{
-  source:Pick<ConfirmedReorderSources,'selfOrder'|'agreedLine'>;consent:AbortSignal
+  source:Pick<ConfirmedReorderSources,'selfOrder'|'readIssued'|'agreedLine'>;consent:AbortSignal
 }>|null>
 
 // begin opens READ COMMITTED with the verified application principal.
@@ -219,11 +219,11 @@ export function bindBuyerSession(db:PortalClient,connection:BuyerConnection){
         if(!grant)return null
         const {subject,buyer,repeat,source,consent,invalidated}=grant
         if(!(consent instanceof AbortSignal)||!(invalidated instanceof AbortSignal))return null
-        const {selfOrder,agreedLine}=source
+        const {selfOrder,readIssued,agreedLine}=source
         const stamp=stableStamp([subject,buyer,repeat])
         const signal=AbortSignal.any([login,consent,invalidated])
         const current=()=>check(!signal.aborted&&grant.consent===consent&&grant.invalidated===invalidated&&
-          grant.source===source&&source.selfOrder===selfOrder&&source.agreedLine===agreedLine&&
+          grant.source===source&&source.selfOrder===selfOrder&&source.readIssued===readIssued&&source.agreedLine===agreedLine&&
           stamp===stableStamp([grant.subject,grant.buyer,grant.repeat]))
         current()
         const records:ConfirmedReorderSources={
@@ -233,6 +233,7 @@ export function bindBuyerSession(db:PortalClient,connection:BuyerConnection){
             return result
           },
           selfOrder(...args){current();return selfOrder.apply(source,args)},
+          readIssued(...args){current();return readIssued.apply(source,args)},
           agreedLine(...args){current();return agreedLine.apply(source,args)},
         }
         return {subject,buyer,repeat,source:records,invalidated:signal}

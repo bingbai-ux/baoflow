@@ -58,7 +58,7 @@ function check(ok:unknown):asserts ok{
 
 // The independently adopted book pins every permitted tier. Only the
 // original quantity is an invoice line. No interpolation or implicit tier.
-function checkTiers(price:Book,signed:ReturnType<typeof confirmedReorderLine>){
+export function checkAdoptedTiers(price:Book,signed:ReturnType<typeof confirmedReorderLine>){
   const {tier,order}=signed
   const units=new Set<number>(),quotes=new Set<string>()
   check(price.basis.kind==='approved' && text(price.basis.reference) && price.priceRevision===tier.priceRevision &&
@@ -134,7 +134,7 @@ async function project(owner:Args[1],key:Args[2],input:PortalPricingRecords,nowM
     addressId===adoption.addressId && direct===0 && direct===adoption.direct &&
     Number.isSafeInteger(deliveryTaxPercent) && deliveryTaxPercent>=0 && deliveryTaxPercent<=100 &&
     deliveryTaxPercent===adoption.deliveryTaxPercent)
-  checkTiers(price,original)
+  checkAdoptedTiers(price,original)
   const rates={direct,taxPercent:deliveryTaxPercent,inbound:null,cartonMonth:null,perDispatch:null,
     perCarton:null,perDelivery:null}
   const shop:Shop={scope:owner,nowMs,offer:{product,packing,price},design,addressId,rates,deliveryPriceRevision,

@@ -198,7 +198,13 @@ function storedReview(row:unknown,scope:ClientScope,dealId:string,requestId:stri
 
 async function issuedProof(tx:HistoryTransaction,owner:ClientScope,sourceId:string,dealId:string){
   if(!tx.deliveryEdition || !tx.readIssued)return null
-  const result=await tx.readIssued({...owner},sourceId,dealId)
+  return acceptedHistoryProof(await tx.readIssued({...owner},sourceId,dealId),owner,sourceId,dealId)
+}
+
+// An accepted receipt only confirms issuance. Its owner must include
+// cancellations, and the order channel and completed sale remain separate.
+export function acceptedHistoryProof(result:Awaited<ReturnType<NonNullable<HistoryTransaction['readIssued']>>>,
+  owner:ClientScope,sourceId:string,dealId:string){
   if(result?.count!==1 || !Array.isArray(result.rows) || result.rows.length!==1)return null
   const row=result.rows[0]
   if(!isRecord(row,['actorId','clientId','sourceId','dealId','status','requestId','proof']) ||

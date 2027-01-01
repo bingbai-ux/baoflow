@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import type {ReorderRecords} from '../../src/lib/commerce/confirmed-line'
 import {readConfirmedReorderPair,type ConfirmedReorderSources} from '../../src/lib/commerce/confirmed-reorders'
+import type {IssuedReceipt} from '../../src/lib/commerce/history'
 import {portalBuyerSql,portalOrderSql} from '../../src/lib/commerce/portal-originals'
 import {buyer,order100,paperCup,priceBook} from './standard-cup'
 
@@ -54,12 +55,21 @@ export function confirmedReorderExample(projects?:Readonly<{first:string;repeat:
   next.agreement.snapshot.lines[0].price_revision=next.offer.snapshot.items[0].options[1].price_revision=
     next.quote.price_revision=id(243)
   const product={...paperCup,basis:{kind:'approved' as const,reference:'in-memory historical product'}}
-  const line={sku:product.sku,specRevision:product.specRevision,priceRevision:priceBook.priceRevision,
-    packingRevision:priceBook.packingRevision,unit:product.unit,quantity:100,delivery:{kind:'bulk' as const,addressId:id(238)},design:null}
-  const initial={ref:{...first,offerId,round},line,product}
-  const repeat={ref:{...second,offerId:id(233),round:1},line:{...line,priceRevision:id(243)},product:{...product,catalogId:id(237)}}
-  const recorded={buyer:{...buyer,actorId:String(buyer.actorId)},channel:'self' as const,from:{...first},ref:{...second}}
-  const self=new AbortController(),earlier=new AbortController(),later=new AbortController()
+  // These synthetic archived approvals stay fixed even when the buyer-side
+  // packet, agreement, offer and purchase are replaced together.
+  const price={...priceBook,basis:{kind:'approved' as const,reference:'in-memory historical price'}}
+  const initial={ref:{...first,offerId,round},product,price:structuredClone(price),status:'approved' as const,revision:id(261),
+    subject:{orderId:purchaseId,agreementId,agreementRevision:revision,variantId,specRevision:paperCup.specRevision,quoteId:tier.quoteId}}
+  const repeat={ref:{...second,offerId:id(233),round:1},product:{...product,catalogId:id(237)},
+    price:{...price,priceRevision:id(243),tiers:[{...tier,quoteId:id(236),priceRevision:id(243)}]},
+    status:'approved' as const,revision:id(262),subject:{orderId:id(234),agreementId:id(232),agreementRevision:id(235),
+      variantId:id(242),specRevision:paperCup.specRevision,quoteId:id(236)}}
+  // Explicit channel attestation and the current receipt are independent.
+  const recorded={buyer:{...buyer,actorId:String(buyer.actorId)},channel:'self' as const,from:{...first},ref:{...second},
+    requestId:id(263),proof:'b'.repeat(64)}
+  const issued:{count:number;rows:IssuedReceipt[]}={count:1,rows:[{actorId:buyer.actorId,clientId,sourceId:first.dealId,
+    dealId:second.dealId,status:'accepted',requestId:id(263),proof:'b'.repeat(64)}]}
+  const receipt=new AbortController(),self=new AbortController(),earlier=new AbortController(),later=new AbortController()
   const control={approvedBy:String(buyer.actorId),assigned:true,withdraw:false}
   const source:ConfirmedReorderSources={
     async ownerDb(owner,run,validate){
@@ -83,9 +93,13 @@ export function confirmedReorderExample(projects?:Readonly<{first:string;repeat:
       return result
     },
     selfOrder:async()=>control.assigned?{record:recorded,invalidated:self.signal}:null,
+    async readIssued(scope,sourceId,dealId){
+      assert.deepEqual([scope,sourceId,dealId],[buyer,first.dealId,second.dealId])
+      return {record:issued,invalidated:receipt.signal}
+    },
     agreedLine:async(_,__,ref)=>ref.dealId===first.dealId?{record:initial,invalidated:earlier.signal}:
       {record:repeat,invalidated:later.signal},
   }
   const read=()=>readConfirmedReorderPair(buyer,second,source)
-  return {buyer,first,second,origin,next,initial,repeat,recorded,source,control,self,earlier,later,read}
+  return {buyer,first,second,origin,next,initial,repeat,recorded,issued,receipt,source,control,self,earlier,later,read}
 }

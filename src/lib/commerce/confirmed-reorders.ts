@@ -5,15 +5,21 @@ import { validQuantity } from '../process/offer-format'
 import { sameBuyer, stableStamp } from './checkout'
 import { confirmedReorderLine, type ReorderRecords } from './confirmed-line'
 import { isRecord, requestNumber } from './draft'
-import type { AgreedLine } from './history'
-import { portalBuyerSql, portalOrderSql, type PortalPublications } from './portal-originals'
+import { acceptedHistoryProof, type HistoryTransaction, type IssuedReceipt } from './history'
+import { portalBuyerSql, portalOrderSql, type PortalPublicationRecords, type PortalPublications } from './portal-originals'
+import { checkAdoptedTiers } from './portal-pricing'
 
 type Sql=Parameters<Parameters<PortalPublications['ownerDb']>[1]>[0]
 type Snapshot<T>=Readonly<{record:T;invalidated:AbortSignal}>
-type Signed=Pick<AgreedLine,'ref'|'product'> & {
-  line:Pick<AgreedLine['line'],'sku'|'specRevision'|'priceRevision'|'quantity'|'unit'>
+type Adoption=PortalPublicationRecords['adoption']
+// Historical adoption only. Do not reconstruct a cart line, require a new
+// destination or turn the adopted price into a grant to buy again.
+type Signed=Pick<Adoption,'ref'|'product'|'price'|'status'|'revision'> & {
+  subject:Omit<Adoption['subject'],'assignment'>
 }
-type SelfOrder=Readonly<{buyer:ClientScope;channel:'self';from:OrderRef;ref:OrderRef}>
+type SelfOrder=Readonly<{buyer:ClientScope;channel:'self';from:OrderRef;ref:OrderRef}> &
+  Pick<IssuedReceipt,'requestId'|'proof'>
+type ReadIssued=NonNullable<HistoryTransaction['readIssued']>
 type Approval={actorId:string;clientId:string;sourceId:string;agreementId:string;agreementRevision:string}
 
 // Private, authenticated current records only. Each owner must return null
@@ -22,6 +28,9 @@ type Approval={actorId:string;clientId:string;sourceId:string;agreementId:string
 // intended destination or buyer's approval does not establish self-service.
 export interface ConfirmedReorderSources extends Pick<PortalPublications,'ownerDb'> {
   selfOrder(sql:Sql,buyer:ClientScope,ref:OrderRef):Promise<Snapshot<SelfOrder>|null>
+  // Independent current history projection, including cancellations. Do not
+  // give the staff reader a purchase-confirmation connection or a command.
+  readIssued(...args:Parameters<ReadIssued>):Promise<Snapshot<NonNullable<Awaited<ReturnType<ReadIssued>>>>|null>
   agreedLine(sql:Sql,buyer:ClientScope,ref:OrderRef):Promise<Snapshot<Signed>|null>
 }
 
@@ -81,24 +90,32 @@ export async function readConfirmedReorderPair(owner:ClientScope,repeatRef:Order
           from=key(link.from)
           check(from.clientId===buyer.clientId&&from.dealId!==ref.dealId&&from.agreementId!==ref.agreementId)
           if(appointment)check(appointment.dealId===ref.dealId||appointment.dealId===from.dealId)
+          const issued=pin(await source.readIssued(buyer,from.dealId,ref.dealId))
+          active()
+          const receipt=acceptedHistoryProof(issued,buyer,from.dealId,ref.dealId)
+          check(receipt&&receipt.requestId===link.requestId&&receipt.proof===link.proof)
         }
         const lines=await sql.query<{records:ReorderRecords}>(portalOrderSql,params)
         active()
         check(lines.rows.length===1)
         const {records}=lines.rows[0]
-        const {product,line,ref:signed}=pin(await source.agreedLine(sql,buyer,ref))
-        check(stableStamp([key(signed)])===stableStamp([ref]))
+        const adoption=pin(await source.agreedLine(sql,buyer,ref))
+        const {product,price,ref:signed,subject}=adoption
+        check(adoption.status==='approved'&&adoption.revision.trim()&&stableStamp([key(signed)])===stableStamp([ref]))
         const fact=confirmedReorderLine(buyer,signed,'record',records)
         const {tier,revision}=fact
-        check(approval.agreementRevision===revision&&product.catalogId===fact.productId&&
-          product.basis.kind==='approved'&&product.basis.reference.trim()&&sameProduct(product,line)&&
-          product.specRevision===tier.specRevision&&product.unit===tier.unit&&line.unit===tier.unit&&
-          line.quantity===tier.quantity&&line.priceRevision===tier.priceRevision)
+        check(approval.agreementRevision===revision&&subject.agreementRevision===revision&&
+          subject.agreementId===ref.agreementId&&subject.orderId===fact.purchaseId&&
+          subject.variantId===fact.variantId&&subject.specRevision===tier.specRevision&&subject.quoteId===tier.quoteId&&
+          product.catalogId===fact.productId&&
+          product.basis.kind==='approved'&&product.basis.reference.trim()&&sameProduct(product,price)&&
+          product.specRevision===tier.specRevision&&product.unit===tier.unit)
+        checkAdoptedTiers(price,fact)
         // #9's agreement line may omit spec_revision. The matched approved
         // option, variant and purchase all carry the same exact revision.
         return {ref,buyer,from,invoiceRevision:revision,product:{sku:product.sku,specRevision:tier.specRevision},
           line:{quote_id:tier.quoteId,price_revision:tier.priceRevision,spec_revision:tier.specRevision,
-            quantity:tier.quantity,quantity_unit:line.unit,unit_jpy:tier.unitJpy,net_jpy:tier.netJpy}}
+            quantity:tier.quantity,quantity_unit:tier.unit,unit_jpy:tier.unitJpy,net_jpy:tier.netJpy}}
       },()=>{active();verified=true})
       check(verified)
       active()
@@ -135,10 +152,10 @@ export function createConfirmedReorderReader(resolve:ConfirmedReorderResolver|nu
       const {buyer,repeat,source,invalidated}=assignment
       check(invalidated instanceof AbortSignal&&!invalidated.aborted&&
         buyer.clientId===selected.lead.clientId&&repeat.clientId===buyer.clientId)
-      const {ownerDb,selfOrder,agreedLine}=source
+      const {ownerDb,selfOrder,readIssued,agreedLine}=source
       const original=stableStamp([buyer,repeat])
       const current=()=>check(assignment.invalidated===invalidated&&!invalidated.aborted&&
-        assignment.source===source&&source.ownerDb===ownerDb&&source.selfOrder===selfOrder&&
+        assignment.source===source&&source.ownerDb===ownerDb&&source.selfOrder===selfOrder&&source.readIssued===readIssued&&
         source.agreedLine===agreedLine&&stamp===stableStamp([query])&&stamp===stableStamp([assignment.subject])&&
         original===stableStamp([assignment.buyer,assignment.repeat]))
       current()
