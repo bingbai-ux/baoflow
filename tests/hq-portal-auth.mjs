@@ -325,12 +325,9 @@ async function checkQuality(ctx,{a,q,f,v}){
       'same confirmed quote, factory and invitation')
     // #9 shows an aggregate order count, not this PO's private review ID.
     // With no independent allocation, nothing in this run can certify it.
+    const {exerciseAllocation,withQualityScreen}=await import('./hq-screen-records.mjs')
     let reads=0
-    const source=record=>({current,async allocated(request){
-      reads++
-      verify(same(request,scope),'assigned order scope')
-      return record?[structuredClone(record)]:null
-    }})
+    const source=record=>({current,allocated:exerciseAllocation(scope,()=>{reads++;return record},()=>selected)})
     const unconfirmed=await readPurchaseQuality(staff,key,null,source(null))
     verify(reads===2&&unconfirmed.state==='read'&&unconfirmed.factoryTrace?.state==='unknown'&&
       unconfirmed.factoryTrace.selection==='unknown'&&unconfirmed.factory.equipmentOriginal==='unknown'&&
@@ -344,8 +341,9 @@ async function checkQuality(ctx,{a,q,f,v}){
     const simulated=source(allocation)
     async function checkScreen(phase,assessment,renewal=null,authority=null){
       if(!Object.hasOwn(ctx,'showQuality'))return
-      const {withQualityScreen}=await import('./hq-screen-records.mjs')
-      await withQualityScreen({scope,allocation,current:assessment,originals:await supplied(),renewal,authority},
+      const {orderId,reviewId,factoryId,revision,kind,unit,decision}=allocation
+      const link={orderId,reviewId,factoryId,revision,kind,unit,decision}
+      await withQualityScreen({scope,allocation:link,selected,current:assessment,originals:await supplied(),renewal,authority},
         ()=>ctx.showQuality(phase))
     }
     verify(held(await readPurchaseQuality(staff,{id:randomUUID(),order:orderId},supplied,simulated))&&reads===2,

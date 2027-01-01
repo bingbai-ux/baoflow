@@ -3,6 +3,36 @@
 import {closeSync,constants,fstatSync,lstatSync,openSync,readFileSync,unlinkSync,writeFileSync} from 'node:fs'
 import {isDeepStrictEqual as same} from 'node:util'
 import {issuerPath} from './hq-portal-issuer.mjs'
+import {bindCupAllocation} from '../src/lib/product/quality-quote.ts'
+
+// Simulate the two independent readers. No private #9 table access or
+// review inferred from a factory's public aggregate count.
+/** @typedef {import('../src/lib/product/quality-quote.ts').CupQualitySource} Quality */
+/** @typedef {NonNullable<Awaited<ReturnType<Quality['allocated']>>>[number]} Allocation */
+/** @param {Parameters<Quality['allocated']>[0]} scope
+ * @param {()=>Omit<Allocation,'selected'>|null} link
+ * @param {()=>Allocation['selected']|null} retained */
+export function exerciseAllocation(scope,link,retained){
+  const assigned={...scope,role:/** @type {const} */('sales')}
+  const first=new AbortController(),second=new AbortController()
+  return bindCupAllocation({
+    async allocation(request){
+      if(!same(request,scope))return null
+      const record=link()
+      if(!record)return null
+      const {orderId,reviewId,factoryId,revision,kind,unit,decision}=record
+      return {scope:assigned,complete:true,invalidated:first.signal,rows:[{
+        allocation:{order_id:orderId,review_id:reviewId},
+        review:{id:reviewId,factory_id:factoryId,revision,kind,unit,decision},
+      }]}
+    },
+    async retained(request){
+      if(!same(request,scope))return null
+      const selected=retained()
+      return selected?{scope:assigned,complete:true,invalidated:second.signal,rows:[structuredClone(selected)]}:null
+    },
+  })
+}
 
 const file=()=>issuerPath()+'-quality'
 function valid(ok){
@@ -34,16 +64,16 @@ export async function withQualityScreen(records,show){
  * source:import('../src/lib/product/quality.ts').CupQualitySource}} */
 export function qualityExercise(actorId,dealId,orderId){
   const path=file(),body=load(path)
-  const {scope,allocation,current,originals,renewal,authority}=JSON.parse(body)
+  const {scope,allocation,selected,current,originals,renewal,authority}=JSON.parse(body)
   valid(same({actorId,dealId,orderId},scope)&&allocation.orderId===orderId&&
-    allocation.selected.target.key.dealId===dealId&&current.target.key.dealId===dealId)
+    selected.target.key.dealId===dealId&&current.target.key.dealId===dealId)
   const match=req=>same(req,scope)&&load(path)===body
   return {
     async originals(req){
       return match({actorId:req.actorId,dealId:req.purchase.dealId,orderId:req.purchase.orderId})?originals:null
     },
     source:{
-      async allocated(req){return match(req)?[allocation]:null},
+      allocated:exerciseAllocation(scope,()=>match(scope)?allocation:null,()=>match(scope)?selected:null),
       async current(req){return same(req,{actorId,target:current.target})&&load(path)===body?[current]:null},
       async reapproval(req){return match(req)&&renewal?[renewal]:null},
       async authority(req){return match(req)&&authority?[authority]:null},

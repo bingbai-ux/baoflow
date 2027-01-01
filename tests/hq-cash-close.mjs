@@ -7,8 +7,7 @@ import {CashPositionReader,cashDetailDigest,cashPostingDigest} from '../src/lib/
 import {bindCaseCashReview,collectionInvoice,readCurrentCaseFinance} from '../src/lib/finance/customer-receipts.ts'
 import {depositExample,incomeExample} from './hq-deposit.mjs'
 import {CollectionObservations,mockSources} from '../src/lib/finance/collections.ts'
-import {bindCollectionBank,issuedCaseCollections} from '../src/lib/finance/issued-collections.ts'
-import {readCaseCollections} from '../src/lib/finance/case-collections.ts'
+import {bindCurrentCaseCollections} from '../src/lib/finance/issued-collections.ts'
 import {stableSnapshot} from '../src/lib/finance/check.ts'
 import {syntheticMonth,syntheticClosing} from './hq-order-stock.mjs'
 
@@ -164,28 +163,32 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
       closing,storage,current:async()=>{lookups++;return issued.close},nowMs:Date.now,...changes}}
   }
   const inspect=(db,changes={})=>readCurrentCaseFinance(db,ref.dealId,asOf,resolve(changes))
-  let bankReads=0,journalReads=0
-  const joined=(db,exported=deposit)=>{
-    const bank=bindCollectionBank({
-      bank:{async credits(selected,day){
-        bankReads++
-        return same(selected,key)&&day===asOf?exported:null
-      }},
-      accounting:{async journals(selected,day){
-        journalReads++
-        return same(selected,key)&&day===asOf?ledger:null
-      }},
-      closing,
-    })
-    return readCaseCollections(db,ref.dealId,asOf,issuedCaseCollections({provider,bank,funding:resolve()}))
-  }
+  // The signed-in case chooses only a deal. The server pins the JST day;
+  // each independent publication still carries its own date and invoice.
+  let paymentReads=0,bankReads=0,journalReads=0
+  const join=(db,exported=deposit)=>bindCurrentCaseCollections(db,{
+    provider:{...provider,async payments(selected,day){
+      paymentReads++
+      return provider.payments(selected,day)
+    }},
+    bank:{async credits(selected,day){
+      bankReads++
+      return same(selected,key)&&day===asOf?exported:null
+    }},
+    accounting:{async journals(selected,day){
+      journalReads++
+      return same(selected,key)&&day===asOf?ledger:null
+    }},
+    closing,funding:resolve(),
+  })
+  const joined=join(staff)
   const held=result=>result.statement===null&&result.review?.bank===null&&result.funding.position===null&&
     result.receipts.state==='read'&&result.receipts.customer.netJpy===5573
   const denied=await inspect(client)
   check(!lookups&&!selectedBooks&&denied.receipts.state==='held'&&denied.statement===null,'buyer excluded before trial access')
-  const buyer=await joined(client)
-  check(!bankReads&&!journalReads&&!lookups&&!selectedBooks&&buyer.invoice===null&&buyer.payment===null&&!('finance' in buyer),
-    'buyer excluded from both original readers')
+  const buyer=await join(client)(ref.dealId)
+  check(!paymentReads&&!bankReads&&!journalReads&&!lookups&&!selectedBooks&&buyer.invoice===null&&buyer.payment===null&&!('finance' in buyer),
+    'buyer excluded before payment, bank, accounting and funding reads')
   const old={complete:true,versions:approved.reports.versions.slice(0,1)}
   check(held(await inspect(staff,{storage:{orderId,records:{...records,reports:part(old)}}})),
     'old report cannot confirm the corrected invoice')
@@ -208,21 +211,24 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
   const previous=[lookups,selectedBooks]
   check(same(await bindCaseCashReview(client,resolve())(ref.dealId),excluded)&&same(previous,[lookups,selectedBooks]),
     'customer cannot load financial snapshots')
-  const settled=await joined(staff)
-  check(bankReads===1&&journalReads===1&&settled.payment?.revision===1&&settled.state==='read'&&settled.invoice?.differenceJpy===0&&settled.invoice.netJpy===5573&&
+  const settled=await joined(ref.dealId)
+  check(paymentReads===1&&bankReads===1&&journalReads===1&&settled.payment?.revision===1&&settled.state==='read'&&settled.invoice?.differenceJpy===0&&settled.invoice.netJpy===5573&&
     same(settled.payment?.bank,{netJpy:5573,matchedEntries:1})&&'finance' in settled&&
     same(settled.finance,{position:result.funding.position,bank:result.review?.bank,statement:result.statement}),
     'the paid invoice matches the same single bank credit, corrections and month')
+  const after=days=>new Date(Date.parse(asOf)+days*86400000).toISOString().slice(0,10)
   const [movement]=deposit.credits
   const originalLookups=[lookups,selectedBooks]
   for(const [cause,raw] of [
     ['missing bank export',null],
+    ['previous business day',{...deposit,asOf:after(-1)}],
+    ['other invoice',{...deposit,key:{...key,invoiceId:'trial-other-invoice'}}],
     ['other company',{...deposit,key:{...key,companyId:'trial-other-company'}}],
     ['different net',{...deposit,credits:[{...movement,changeJpy:5572}]}],
     ['different transaction',{...deposit,credits:[{...movement,providerId:'trial-other',statementId:'trial-other'}]}],
     ['unreviewed bank revision',{...deposit,revision:8}],
   ]){
-    const pending=await joined(staff,raw)
+    const pending=await join(staff,raw)(ref.dealId)
     check(pending.state==='held'&&same(pending.invoice,settled.invoice)&&pending.payment===null&&
       !('finance' in pending)&&same(originalLookups,[lookups,selectedBooks]),'hold before trial access: '+cause)
   }
@@ -231,13 +237,12 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
 
   // Same three actual bank entries, two corrected purchases and company
   // invoice. Use the separate #19 synthetic schedule, in reverse input order.
-  const after=days=>new Date(Date.parse(asOf)+days*86400000).toISOString().slice(0,10)
   const day=after(1),until=after(5)
   const plans=[600,-1250].map((changeJpy,i)=>({...ref,companyId,fundingId:trial.fundingId,
     requestId:'trial-plan-'+i,statementId:'trial-future-'+i,providerId:'trial-forecast-'+i,
     day,changeJpy,sequence:2-i,version:1,currency:'JPY',state:'planned',book:null}))
   issued=publish({...page,postings:[...postings,plans[1]]},bound,trial,until)
-  const due=await joined(staff)
+  const due=await joined(ref.dealId)
   const funds='finance' in due?due.finance:null
   check(unchanged(due)&&funds&&same(funds.bank,result.review?.bank)&&same(funds.position,result.funding.position)&&
     same(funds.statement.storage,result.statement.storage)&&same(funds.statement.movements,result.statement.movements)&&
@@ -273,7 +278,7 @@ export async function verifyCashClose({staff,client,scope,offer,start,syntheticR
     outlook:{through:until,openingDifferenceJpy:2173,receiptsJpy:600,paymentsJpy:1250,
       differenceJpy:1523,maximumTiedJpy:0},canPay:false,canPost:false}),
     'management reads only the dated closing amounts with the same actuals and one independent plan')
-  const separate=await joined(staff)
+  const separate=await joined(ref.dealId)
   check(unchanged(separate)&&'finance' in separate&&separate.finance===null,
     'a separate 600 JPY receivable cannot change or extend the paid invoice')
   guard.abort()
