@@ -2,6 +2,7 @@
 // scope read from its own source, not a copy of the caller's lookup key.
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { readPages } from '../supabase/read-pages'
+import { stockId } from '../warehouse/stock-ledger'
 import { amount, check, id, instantNs, isoDay, stableSnapshot } from './check'
 import { readCaseStockItem, readCurrentCaseSupply, readCurrentOrderSupply } from './delivery-balance'
 import { matchesPurchaseMaster, type InboundItem, type PurchaseReplenishmentReader } from './replenishment'
@@ -92,6 +93,44 @@ export async function readCaseUsageCatalog(db:SupabaseClient,dealId:string,from:
   if(result.state!=='read'||scope.actorId!==actorId||scope.clientId!==clientId)return null
   const {purchase,selected,catalog}=result.selection
   return selected.invalidated.aborted?null:bindStockUsageCatalog(scope,purchase,selected,{catalog})
+}
+
+// The buyer session supplies only its own identity and a shelf item. The
+// assignee registry must return a unique current binding or null and revoke
+// it on transfer or replacement, even if the old assignment is restored.
+export type UsageCatalogAssignment=(scope:Report['buyer'],itemId:string)=>Promise<Readonly<{
+  scope:Report['buyer'];itemId:string;db:SupabaseClient;issue:SupplyIssuer;invalidated:AbortSignal
+} & Omit<Assignment,'orderId'>>|null>
+
+export function bindAssignedUsageCatalog(resolve:UsageCatalogAssignment|null){
+  return async(scope:Report['buyer'],itemId:string)=>{
+    if(typeof window!=='undefined'||typeof resolve!=='function'||scope?.role!=='client'||
+      !id(scope.actorId)||!id(scope.clientId)||!id(itemId)||!stockId.test(itemId))return null
+    const {actorId,clientId}=scope
+    const buyer={role:'client' as const,actorId,clientId}
+    const sameBuyer=(value:Report['buyer'])=>value?.role==='client'&&value.actorId===actorId&&value.clientId===clientId
+    try{
+      const assigned=await resolve({...buyer},itemId)
+      if(!assigned)return null
+      const {salesId,dealId,from,db,issue,invalidated}=assigned
+      if(!id(salesId)||!id(dealId)||!isoDay(from)||!db||typeof issue!=='function'||
+        !(invalidated instanceof AbortSignal))return null
+      const current=()=>sameBuyer(scope)&&sameBuyer(assigned.scope)&&assigned.itemId===itemId&&
+        assigned.salesId===salesId&&assigned.dealId===dealId&&assigned.from===from&&
+        assigned.db===db&&assigned.issue===issue&&assigned.invalidated===invalidated&&!invalidated.aborted
+      if(!current())return null
+      // Compare the salesperson authenticated by the case read before
+      // opening the catalog. Only the signed receipts determine the PO.
+      const lookup=await readCaseUsageCatalog(db,dealId,from,buyer,itemId,async(name,key)=>{
+        if(name!=='catalog'||key.salesId!==salesId||key.dealId!==dealId||key.from!==from||!current())return null
+        return issue(name,key)
+      })
+      if(!lookup||!current())return null
+      const selected=await lookup(buyer,itemId)
+      if(!selected||!current()||selected.invalidated.aborted)return null
+      return {...selected,invalidated:AbortSignal.any([invalidated,selected.invalidated])}
+    }catch{return null}
+  }
 }
 
 const reason='発注・在庫の版・利用許可と補充の記録元を確認してください'

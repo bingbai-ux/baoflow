@@ -5,7 +5,7 @@ import { PurchaseStock } from '../src/lib/finance/purchase-stock'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { readCurrentOrderSupply, readDeliveryBalance, readOrderStock, readOrderStockByPurchase, readOrderSupplyByPurchase,
   readReplenishmentByPurchase } from '../src/lib/finance/delivery-balance'
-import { bindOrderedStockCatalog, bindStockUsageCatalog, createSupplyReader, issuedCaseSupply, issuedPurchaseSupply, readCaseSupply, readCaseUsageCatalog, readPurchaseSupply,
+import { bindAssignedUsageCatalog, bindOrderedStockCatalog, bindStockUsageCatalog, createSupplyReader, issuedCaseSupply, issuedPurchaseSupply, readCaseSupply, readCaseUsageCatalog, readPurchaseSupply,
   type PurchaseSupplyRecords, type SupplyIssuer, type SupplyRecords } from '../src/lib/finance/supply-records'
 import { carton, paperCup, priceBook } from './fixtures/standard-cup'
 
@@ -684,6 +684,28 @@ test('担当発注から補充を再照会。実消費の増加、入荷遅延�
         return catalog(name,key)
       }),null)
       assert.deepEqual(selections,Array(3).fill('catalog:'+signed.orderId))
+      // The customer supplies no trusted sales or case selector. The
+      // independently assigned login still has to own this exact shelf.
+      const assigned=new AbortController()
+      const binding={...scope,scope:buyer,itemId:b.itemId,db,issue:catalog,invalidated:assigned.signal}
+      const readCatalog=bindAssignedUsageCatalog(async(owner,itemId)=>{
+        assert.deepEqual([owner,itemId],[buyer,b.itemId])
+        return binding
+      })
+      const extra={...buyer,salesId:uuid(97),dealId:uuid(98),orderId:uuid(4)}
+      const selected=await readCatalog(extra,b.itemId)
+      assert.ok(selected)
+      assert.deepEqual(selected,{scope:buyer,itemId:b.itemId,offer:{...master,price:null},invalidated:selected.invalidated})
+      const lookupAssigned=bindAssignedUsageCatalog(async()=>binding)
+      assert.equal(await lookupAssigned({...buyer,actorId:'other'},b.itemId),null)
+      assert.equal(await lookupAssigned({...buyer,clientId:uuid(98)},b.itemId),null)
+      assert.equal(await lookupAssigned(buyer,holding.itemId),null)
+      const wrongStaff=bindAssignedUsageCatalog(async()=>({...binding,salesId:uuid(98)}))
+      assert.equal(await wrongStaff(buyer,b.itemId),null)
+      assigned.abort()
+      assert.equal(selected.invalidated.aborted,true)
+      assert.equal(await readCatalog(buyer,b.itemId),null)
+      assert.deepEqual(selections,Array(5).fill('catalog:'+signed.orderId))
       const declaration=first.declaration
       assert.ok(typeof declaration==='function')
       let lookups=0
