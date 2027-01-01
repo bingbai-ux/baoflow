@@ -7,7 +7,8 @@ import { artworkFormat, artworkId, MAX_ARTWORK_BYTES, proofState, type Proof } f
 import { shippingOrders, validPlanLink } from '../shipping/queue'
 import { imageHeader } from './artwork'
 import { checkHistory, versionLabel } from './proof-history'
-import { openCupPrintReview, type CupSubmissionKey, type ReadActiveCupPrint } from './submission'
+import { openCupPrintReview, openSubmittedPrint, type CupSubmissionKey, type ReadActiveCupPrint,
+  type ReadPrintOriginals } from './submission'
 
 // The caller pins the version they opened. Null means no prior proof was shown.
 export type CustomerProofKey=CupSubmissionKey & Readonly<{specRevision:string;proofId:string|null}>
@@ -120,6 +121,33 @@ async function inspect(db:SupabaseClient,requested:Target,between?:(seen:Observa
 
 export function readCustomerProof(db:SupabaseClient,requested:CustomerProofKey){
   return inspect(db,requested)
+}
+
+// A status lookup for the customer's selected shipment. It deliberately
+// grants no approval, upload, manufacturing or order action.
+export async function readCustomerPrintValidity(db:SupabaseClient,requested:Target,read?:ReadPrintOriginals){
+  const actions={approve:false,upload:false,manufacture:false,order:false} as const
+  const withheld=(state:'held'|'initial'|'returned'|'started'='held')=>({
+    ...actions,state,clientProof:'held' as const,factoryProof:'held' as const,physicalSample:'unknown' as const
+  })
+  if(typeof window!=='undefined')return withheld()
+  try{
+    const key=structuredClone(requested)
+    let finish:Awaited<ReturnType<typeof openSubmittedPrint>>|undefined
+    const {state}=await inspect(db,key,async({owner,record})=>{
+      if(!read||checkHistory(record.proof.history)||
+          ('proofId' in key&&key.proofId!==record.proof.history[0]?.id))return
+      finish=await openSubmittedPrint({role:'client',actorId:owner.actorId,clientId:owner.companyId},record,read)
+    })
+    if(!same(key,requested))return withheld()
+    if(state==='initial'||state==='returned'||state==='started')return withheld(state)
+    if(state!=='review'&&state!=='approved')return withheld()
+    const evidence=finish?.()
+    if(!evidence)return withheld()
+    return {...actions,...evidence,state:state==='approved'?'matched' as const:'pending' as const}
+  }catch{
+    return withheld()
+  }
 }
 
 type Selection=Readonly<{version:string;file:File}>

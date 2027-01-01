@@ -75,7 +75,7 @@ function intact(proof:Proof) {
     })
   })
 }
-export function checkCupRecords(master:CupRevision,clientId:string,design:DesignRef|null,
+export function inspectCupRecords(master:CupRevision,clientId:string,design:DesignRef|null,
   records:readonly RecordOfReview[],link:LinkedProof|null) {
   const content=reviewContent(master,checkMaster(master))
   const {product,detail,carton,diagram}=master
@@ -104,6 +104,10 @@ export function checkCupRecords(master:CupRevision,clientId:string,design:Design
     artworkDigest.test(link.digest)&&link.digest===verdict.latest.digest
   if (!bound||!verdict||verdict.returned||verdict.waiting.includes('client')) missing.push('clientProof')
   if (!bound||!verdict||verdict.returned||verdict.waiting.includes('factory')) missing.push('factoryProof')
+  return {missing,linked:!!bound}
+}
+export function checkCupRecords(...args:Parameters<typeof inspectCupRecords>) {
+  const {missing}=inspectCupRecords(...args)
   return {missing,mode:'quote' as const,manufacture:false as const}
 }
 

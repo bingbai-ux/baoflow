@@ -3,15 +3,16 @@ import type { readProofs } from '../actions/artwork'
 import type { FactoryOrderRow } from '../actions/factory-orders'
 import type { AgreementRow } from '../actions/order-agreement'
 import type { ClientScope } from '../contracts/work'
-import { artworkDigest, artworkId, proofState, type Proof } from '../process/artwork'
+import { artworkDigest, artworkId, proofState, type Drawing, type Proof } from '../process/artwork'
 import type { ShippingOrder } from '../shipping/queue'
 import type { InvoiceLine } from '../process/invoice-format'
 import { validQuantity } from '../process/offer-format'
 import type { Deal, DealProduct, DealProductVariant } from '../types'
 import { designForQuote, type Draft } from './artwork'
-import { checkMaster, type CupRevision } from './catalog'
+import { checkMaster, productTimestamp, type CupRevision } from './catalog'
+import { compareCupReuse } from './material-reuse'
 import { artworkLayout, type Placement } from './placement'
-import { checkCupRecords, cupChecks, type LinkedProof, type RecordOfReview } from './revision'
+import { inspectCupRecords, cupChecks, type LinkedProof, type RecordOfReview } from './revision'
 
 export type CupSubmissionKey = Readonly<{dealId:string; variantId:string; orderId:string}>
 type Artwork = Readonly<{
@@ -115,22 +116,88 @@ function reviewPrint(source:PrintSource,proof:Proof,link:LinkedProof|null) {
   try {
     artworkLayout(checkMaster(master).dimensions,artwork,placement)
     const design=designForQuote(viewer,master.product,draft.ink,draft,evidence.artwork.draft.ref.revision)
-    const {missing}=checkCupRecords(master,viewer.clientId,design,evidence.records,link)
-    return missing
+    return inspectCupRecords(master,viewer.clientId,design,evidence.records,link)
   } catch {
     return null
   }
 }
 
-function compare(source:CupSubmissionSource,proof:Proof) {
+function compare(source:CupSubmissionSource,proof:Proof,requireLink=false) {
   if (!matchesOrder(source,proof)) return quote('changed')
   if (proof.started) return quote('started')
   if (proofState(proof).returned) return quote('returned')
   const {agreement,master,artwork,evidence}=source
   if (!agreement||!master||!artwork||!evidence) return quote('unlinked')
   if (!same(evidence.link.proof,proof)) return quote('changed')
-  const missing=reviewPrint(source,proof,evidence.link)
-  return missing ? quote(missing.length?'pending':'matched',missing) : quote('changed')
+  const result=reviewPrint(source,proof,evidence.link)
+  if(!result||(requireLink&&!result.linked))return quote('changed')
+  return quote(result.missing.length?'pending':'matched',result.missing)
+}
+
+type SubmittedKey=CupSubmissionKey & Readonly<{clientId:string;specRevision:string;proofId:string}>
+// Surface identifies the reviewed print sides AND printable mask. A drawing
+// position or a studio preview alone cannot establish either of them.
+type SubmittedPrint=Readonly<{
+  key:SubmittedKey;version:string;digest:string;artwork:Artwork
+  purpose:string;surface:Drawing;rights:RecordOfReview;validFrom:string;validUntil:string
+}>
+// Server originals only. Resolve one frozen adoption and one active grant for
+// the actual current use. Invalidate on any replacement or withdrawal, even
+// when the same values are subsequently restored. No grant means no match.
+export type ReadPrintOriginals=(key:SubmittedKey & {actorId:string})=>Promise<{
+  adopted:(Parameters<typeof compareCupReuse>[0] & {print:SubmittedPrint})|null
+  current:Readonly<{
+    source:CupSubmissionSource & {variant:Parameters<typeof compareCupReuse>[1]}
+    print:SubmittedPrint|null
+    sample:{recordId:string;print:SubmittedPrint;state:'verified'|'pending'|'rejected'}|null
+  }>|null
+  invalidated:AbortSignal
+}|null>
+
+export async function openSubmittedPrint(owner:ClientScope,
+  {proof,quantity,unit}:Pick<ShippingOrder,'quantity'|'unit'> & {proof:Proof},read:ReadPrintOriginals){
+  const {dealId,orderId,variantId,revision:specRevision}=proof
+  const {latest,waiting,returned}=proofState(proof)
+  if(!latest||returned||proof.started||proof.role!=='client'||owner.role!=='client')return null
+  const key={clientId:owner.clientId,dealId,orderId,variantId,specRevision,proofId:latest.id}
+  if(![owner.actorId,...Object.values(key)].every(id))return null
+  const originals=await read({...key,actorId:owner.actorId})
+  if(!originals?.current||!originals.adopted)return null
+  const {invalidated}=originals
+  const {current,adopted}=structuredClone({current:originals.current,adopted:originals.adopted})
+  const {source,print,sample}=current
+  if(!print||!same(adopted.print,print)||!same(print.key,key)||print.version!==latest.version||
+      print.digest!==latest.digest||!visible(owner,key,source)||!same(adopted.order,source.order)||
+      !same(adopted.product,source.product)||source.order.quantity!==quantity||source.order.snapshot.quantity_unit!==unit||
+      !same(print.artwork,source.artwork)||!source.evidence)return null
+  const {rights,surface,purpose}=print
+  const active=source.evidence.records.filter(r=>r.item==='rights')
+  if(active.length!==1||!same(rights,active[0])||rights.reviewerId===owner.actorId||
+      !id(surface.id)||surface.id===proof.diagram?.id||!artworkDigest.test(surface.sha256)||
+      ![purpose,surface.version,source.variant.print_method].every(s=>typeof s==='string'&&s.trim()&&
+        !/^(?:未確認|不明|未定|要確認|unknown|pending|tbd|-)$/i.test(s.trim()))||
+      source.variant.print_color_count!=='1色')return null
+  const reuse=compareCupReuse(adopted,source.variant,source.master,null)
+  if([reuse.shape,reuse.material,reuse.materialRevision,reuse.drawingPosition,reuse.drawingRevision,
+      reuse.revision,reuse.processing].some(v=>v!=='same'))return null
+  if(sample&&(sample.state==='rejected'||!id(sample.recordId)||!same(sample.print,print)))return null
+  const {reason,missing}=compare(source,proof,true)
+  if((reason!=='matched'&&reason!=='pending')||missing.length!==waiting.length||
+      missing.includes('clientProof')!==waiting.includes('client')||
+      missing.includes('factoryProof')!==waiting.includes('factory'))return null
+  // This closure is evaluated after the customer's session and order are re-read.
+  return ()=>{
+    const now=Date.now()*1000,uploaded=productTimestamp(latest.at)
+    if(!(invalidated instanceof AbortSignal)||invalidated.aborted||invalidated!==originals.invalidated||
+        !same(adopted,originals.adopted)||!same(current,originals.current)||
+        !(productTimestamp(print.validFrom)<=uploaded&&uploaded<=now&&now<productTimestamp(print.validUntil))||
+        !latest.decisions.every(d=>productTimestamp(d.at)<=now))return null
+    return {
+      clientProof:waiting.includes('client')?'pending':'matched',
+      factoryProof:waiting.includes('factory')?'pending':'matched',
+      physicalSample:sample?.state==='verified'?'matched':'unknown'
+    } as const
+  }
 }
 
 // Server-only. Recheck the active record after the file is read. A matching
@@ -152,8 +219,8 @@ export async function openCupPrintReview(owner:ClientScope,
       'link' in evidence || evidence.orderId!==orderId || evidence.previousProofId!==(proof.history[0]?.id??null) ||
       !id(activeRightsId)||rights.length!==1||rights[0].recordId!==activeRightsId||
       !id(rights[0].reviewerId)||rights[0].reviewerId===owner.actorId) return null
-  const missing=reviewPrint(source,proof,null)
-  if (!missing||missing.includes('rights')) return null
+  const result=reviewPrint(source,proof,null)
+  if (!result||result.missing.includes('rights')) return null
   return async (digest:string,width:number,height:number)=>
     digest===artwork.digest&&width===artwork.originalWidth&&height===artwork.originalHeight&&
     same(rows,await read({...key}))

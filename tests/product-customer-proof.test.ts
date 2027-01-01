@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import test from 'node:test'
-import { openCustomerProofSelection, preflightCustomerForm, readCustomerProof, type CustomerProofKey } from '../src/lib/product/customer-proof'
+import { openCustomerProofSelection, preflightCustomerForm, readCustomerPrintValidity, readCustomerProof, type CustomerProofKey } from '../src/lib/product/customer-proof'
 import { revise } from '../src/lib/product/artwork'
 import { centred } from '../src/lib/product/placement'
 import { reviewedCup, type RecordOfReview } from '../src/lib/product/revision'
-import type { ReadActiveCupPrint } from '../src/lib/product/submission'
+import type { ReadActiveCupPrint, ReadPrintOriginals } from '../src/lib/product/submission'
 import { cupReplyExample } from './fixtures/product-reply'
 import { buyer, paperCup, priceBook } from './fixtures/standard-cup'
 import type { Proof } from '../src/lib/process/artwork'
@@ -715,4 +715,93 @@ test('既存の校正フォームを発注と表示版に結び、追加の保�
   file.arrayBuffer=async()=>{data.scope=false;return bytes()}
   assert.deepEqual(await read(),held)
   assert.equal(data.scope,false)
+})
+
+async function submittedPrint(){
+  const {sourceRow,data,db,target}=await printReview()
+  data.latest.decisions[1].verdict='approve'
+  data.order.proof='approved'
+  // Keep this synthetic history in the past independently of the server clock.
+  for(const file of data.proof.history){
+    file.at=file.at.replace('2026','2020')
+    for(const answer of file.decisions)answer.at=answer.at.replace('2026','2020')
+  }
+  const {master,artwork,product,order,variant,evidence}=sourceRow
+  const pin={...reviewedCup(master),clientId:buyer.clientId,designId:artwork.draft.ref.id,
+    designRevision:artwork.draft.ref.revision}
+  const rights=evidence.records[0]
+  const records=[rights,...(['drawing','material','packing','food'] as const).map((item,i)=>({
+    ...pin,item,state:'verified' as const,recordId:id(101+i),reviewerId:id(111+i)}))]
+  const selected={dealId,orderId,variantId,clientId:buyer.clientId,specRevision:data.proof.revision,proofId:data.latest.id}
+  const link={...pin,...selected,proof:structuredClone(data.proof),digest:data.latest.digest}
+  const details={material:master.product.material,processing:'マット加工',print_method:'オフセット',print_color_count:'1色'}
+  const source={...sourceRow,variant:{...variant,...details},order:{...order,snapshot:{...order.snapshot,...details}},
+    evidence:{...evidence,records,link}}
+  const print={key:selected,version:data.latest.version,digest:data.latest.digest,artwork,rights,
+    purpose:'商品包装への印刷',surface:{id:id(121),version:'F1',sha256:'c'.repeat(64)},
+    validFrom:'2020-01-01T00:00:00Z',validUntil:'2099-01-01T00:00:00Z'}
+  const adopted=structuredClone({order:source.order,product,master,print})
+  const current={source,print,sample:null}
+  const controller=new AbortController()
+  const read:ReadPrintOriginals=async input=>{
+    assert.deepEqual(input,{...selected,actorId:buyer.actorId})
+    return {adopted,current,invalidated:controller.signal}
+  }
+  return {data,db,target,adopted,current,controller,read,check:()=>readCustomerPrintValidity(db,target,read)}
+}
+
+test('本人の発注選択から入稿時の印刷面・利用権・現素材と双方の回答を照合。現物と製造は別',async()=>{
+  const {check,current,adopted,db,data,target,controller,read}=await submittedPrint()
+  const matched={state:'matched',clientProof:'matched',factoryProof:'matched',physicalSample:'unknown',
+    approve:false,upload:false,manufacture:false,order:false}
+  assert.deepEqual(await check(),matched)
+  assert.deepEqual(await readCustomerPrintValidity(db,target,async key=>{
+    const row=await read(key)
+    return row&&{...row,current:{...current,sample:{recordId:id(132),print:adopted.print,state:'verified'}}}
+  }),{...matched,physicalSample:'matched'})
+  data.latest.decisions.shift()
+  data.order.proof='factory'
+  current.source.evidence.link.proof=structuredClone(data.proof)
+  assert.deepEqual(await check(),{...matched,state:'pending',factoryProof:'pending'})
+  data.latest.decisions=[]
+  data.order.proof='review'
+  current.source.evidence.link.proof=structuredClone(data.proof)
+  assert.deepEqual(await check(),{...matched,state:'pending',factoryProof:'pending',clientProof:'pending'})
+  current.source.evidence.link.orderId=id(119)
+  assert.equal((await check()).state,'held')
+  current.source.evidence.link.orderId=orderId
+  controller.abort()
+  assert.equal((await check()).state,'held')
+})
+
+test('別発注同名・用途・面・素材・画像の差替え、失効、別の本人で旧版の回答を出さない',async()=>{
+  const {db,target,data,check,adopted,current,read}=await submittedPrint()
+  const held={state:'held',clientProof:'held',factoryProof:'held',physicalSample:'unknown',
+    approve:false,upload:false,manufacture:false,order:false}
+  assert.deepEqual(await readCustomerPrintValidity(db,target),held)
+  type Case=typeof current
+  const changes:((row:Case)=>void)[]=[
+    c=>{c.source.order.id=id(132)},
+    c=>{c.print.purpose='広告'},
+    c=>{c.print.surface.sha256='d'.repeat(64)},
+    c=>{c.source.variant.material='別の素材'},
+    c=>{c.source.artwork.digest=c.source.evidence.artwork.digest='e'.repeat(64)},
+    c=>{c.print.rights={...c.print.rights,state:'declined'}},
+  ]
+  for(const change of changes){
+    const copy=structuredClone(current)
+    change(copy)
+    assert.deepEqual(await readCustomerPrintValidity(db,target,async key=>{
+      const row=await read(key)
+      return row&&{...row,current:copy}
+    }),held)
+  }
+  adopted.print.validUntil=current.print.validUntil='2021-01-01T00:00:00Z'
+  assert.deepEqual(await check(),held)
+  adopted.print.validUntil=current.print.validUntil='2099-01-01T00:00:00Z'
+  assert.deepEqual(await readCustomerPrintValidity(db,target,async key=>{
+    const row=await read(key)
+    data.actorId=data.profileId=id(201)
+    return row
+  }),held)
 })
