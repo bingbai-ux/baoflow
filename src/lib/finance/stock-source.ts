@@ -152,7 +152,7 @@ function reconcile(item:Version,verified:boolean|null,{movements,lines}:Awaited<
 }
 
 type Allocation=Readonly<{actor:string;orderId:string;due:number;unit:string}>
-type Link=Allocation & {reviewOn?:string}
+type Link=Allocation & {reviewOn?:string;observedAt?:string}
 type Inbound={id:string;client_id:string;deal_id:string;purchase_order_id:string;status:string;
   received_by:string|null;received_at:string|null;updated_at?:string;eta_date?:string|null;shipped_on?:string|null;
   inbound_shipment_items:Array<{id:string;shipment_id:string;item_id:string|null;quantity_unit:string;
@@ -161,7 +161,9 @@ type Inbound={id:string;client_id:string;deal_id:string;purchase_order_id:string
 // The PO is a direct link. Do not identify goods by their description, unit or
 // price. Every receipt must be complete and use the same dedicated item.
 async function allocation(db:SupabaseClient,item:Pick<Version,'deal'|'client'>,link:Link){
-  const cutoff=link.reviewOn?instantNs(link.reviewOn+'T00:00:00Z'):null
+  // A live view may include a delivery registered this morning. Historical
+  // dispatch and usage calculations still end at the original day boundary.
+  const cutoff=link.reviewOn?instantNs(link.observedAt??link.reviewOn+'T00:00:00Z'):null
   const rows=await readPages<Inbound>((from,to)=>db.from('inbound_shipments').select(
     'id,client_id,deal_id,purchase_order_id,status,received_by,received_at,'+
     (cutoff===null?'':'eta_date,shipped_on,updated_at,')+
@@ -271,7 +273,7 @@ export async function readStockSource(db:SupabaseClient,selected:Version){
 
 // The current register cannot reconstruct an earlier stock or reservation.
 // A dated dispatch count is not consent, physical stock or a usage rate.
-type Period=Readonly<{from:string;asOf:string}>
+type Period=Readonly<{from:string;asOf:string;observedAt?:string}>
 // #9's desired date is a request, not a promised delivery or a reservation.
 // Compare cumulative dated demand against the available register alone.
 // Neither an earlier ETA nor a same-day ETA proves stock will be usable.
@@ -344,7 +346,7 @@ export async function readAllocatedStock(db:SupabaseClient,selected:Version,expe
 // Include this observation in the two-pass check, not a detached preliminary read.
 export async function readPurchaseStock(db:SupabaseClient,deal:string,client:string,expected:Allocation,
   recheckOrder:()=>Promise<void>,period?:Period & {arrivals?:boolean},observe?:Initial['observe']){
-  const link={...expected,reviewOn:period?.arrivals?period.asOf:undefined}
+  const link={...expected,reviewOn:period?.arrivals?period.asOf:undefined,observedAt:period?.observedAt}
   const scope=await readStockDeal(db,deal,client)
   check(scope.client===client && scope.actor===link.actor && uuid(link.orderId),mismatch)
   const receipt=await allocation(db,{deal,client},link)
@@ -355,6 +357,13 @@ export async function readPurchaseStock(db:SupabaseClient,deal:string,client:str
 async function allocated(db:SupabaseClient,item:Version,link:Link,recheckOrder?:()=>Promise<void>,
   period?:Period,initial?:Initial){
   const verifiedStock=await verified(db,item,link,recheckOrder,initial)
+  if(link.observedAt){
+    const asOf=link.reviewOn
+    const limit=instantNs(link.observedAt)
+    check(asOf && instantNs(item.updatedAt)<=limit &&
+      verifiedStock.data.movements.every(m=>m.occurred_on<=asOf && instantNs(m.created_at)<=limit) &&
+      verifiedStock.data.lines.every(l=>l.request && instantNs(l.request.updated_at)<=limit),mismatch)
+  }
   const {onHand,reserved,available,consumed,counted,cartons,movementCount}=verifiedStock.result
   const received=initial?initial.receipt.received:link.due
   return {received,outbound:received-onHand,onHand,reserved,available,consumed,counted,cartons,movementCount,

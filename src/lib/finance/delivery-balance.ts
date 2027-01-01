@@ -1,6 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { OrderRef } from '../contracts/operations'
 import { isQuantityUnit, type QuantityUnit } from '../process/package-spec'
+import { todayInJapan } from '../process/stages'
 import { completedNotes } from '../shipping/completed-notes'
 import { readPages } from '../supabase/read-pages'
 import { amount, check, id, instantNs, isoDay, stableSnapshot } from './check'
@@ -254,6 +255,15 @@ export function readOrderSupplyByPurchase(db:SupabaseClient,dealId:string,orderI
   return byPurchase(db,dealId,orderId,today,dispatchFrom,true,reader)
 }
 
+// Staff open this at any time of day. Never advance the closing date
+// just to include a posted receipt. Pin the live reading on the server.
+export function readCurrentOrderSupply(db:SupabaseClient,dealId:string,orderId:string,reader?:ReplenishmentReader){
+  const observedAt=new Date().toISOString()
+  const today=todayInJapan()
+  const from=new Date(Date.parse(today)-86400000).toISOString().slice(0,10)
+  return byPurchase(db,dealId,orderId,today,from,true,reader,observedAt)
+}
+
 // Only the current sales assignee may combine the register with explicitly
 // shared evidence. Never fall back to a dispatch count or an earlier result.
 export async function readReplenishmentByPurchase(db:SupabaseClient,dealId:string,orderId:string,
@@ -263,7 +273,7 @@ export async function readReplenishmentByPurchase(db:SupabaseClient,dealId:strin
 }
 
 async function byPurchase(db:SupabaseClient,dealId:string,orderId:string,
-  today:string,dispatchFrom:string|undefined,arrivals:boolean,reader?:ReplenishmentReader){
+  today:string,dispatchFrom:string|undefined,arrivals:boolean,reader?:ReplenishmentReader,observedAt?:string){
   try{
     check(id(orderId) && stockId.test(orderId) && isoDay(today),reason)
     if(arrivals)check(id(dispatchFrom) && isoDay(dispatchFrom) && dispatchFrom<today,reason)
@@ -272,12 +282,12 @@ async function byPurchase(db:SupabaseClient,dealId:string,orderId:string,
       .eq('deal_id',dealId).eq('status','agreed').single<{id:string;deal_id:string;seq:number;status:string;revision:string}>()
     check(!error && a && id(a.id) && a.deal_id===dealId && a.status==='agreed' && amount(a.seq,1) && id(a.revision),reason)
     const ref={dealId,clientId:client,agreementId:a.id,seq:a.seq}
-    return await orderStock(db,ref,today,{actor,orderId,revision:a.revision,arrivals,reader},dispatchFrom)
+    return await orderStock(db,ref,today,{actor,orderId,revision:a.revision,arrivals,reader,observedAt},dispatchFrom)
   }catch{return {state:'held'} as const}
 }
 
 type StockChoice={selected:Parameters<typeof readAllocatedStock>[1]} |
-  {actor:string;orderId:string;revision:string;arrivals:boolean;reader?:ReplenishmentReader}
+  {actor:string;orderId:string;revision:string;arrivals:boolean;reader?:ReplenishmentReader;observedAt?:string}
 function orderStock(db:SupabaseClient,reference:OrderRef,today:string,choice:StockChoice,dispatchFrom?:string){
   const item='selected' in choice?{...choice.selected}:null
   return checkDelivery(db,reference,today,async(view,{first,scope,ref,recheck})=>{
@@ -285,7 +295,8 @@ function orderStock(db:SupabaseClient,reference:OrderRef,today:string,choice:Sto
     const [line]=view.lines
     const due=line.ordered-line.planned
     check(amount(due,1),reason)
-    const period=dispatchFrom===undefined?undefined:{from:dispatchFrom,asOf:today,arrivals:'arrivals' in choice && choice.arrivals}
+    const period=dispatchFrom===undefined?undefined:{from:dispatchFrom,asOf:today,
+      arrivals:'arrivals' in choice && choice.arrivals,observedAt:'observedAt' in choice?choice.observedAt:undefined}
     const link={actor:scope.actorId,orderId:first.orders[0].id,due,unit:line.unit}
     let stock
     let prepared:Awaited<ReturnType<typeof prepareReplenishment>>|undefined

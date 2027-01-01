@@ -2,7 +2,7 @@ import Link from 'next/link'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { todayInJapan } from '../process/stages'
 import type { ReplenishmentReader } from './replenishment'
-import { readOrderSupplyByPurchase } from './delivery-balance'
+import { readCurrentOrderSupply } from './delivery-balance'
 import { readCurrentStorageEstimateByPurchase, readStorageBillByPurchase } from './storage-bill'
 
 // The previous calendar month is an issued company bill. This month's
@@ -17,7 +17,7 @@ export async function PurchaseStock({db,dealId,orderId,open,reader}:{
   const dayBefore=(date:string)=>new Date(Date.parse(date)-86400000).toISOString().slice(0,10)
   const previous=dayBefore(month+'-01').slice(0,7)
   const [view,bill,estimate]=await Promise.all([
-    readOrderSupplyByPurchase(db,dealId,orderId,asOf,dayBefore(asOf),reader),
+    readCurrentOrderSupply(db,dealId,orderId,reader),
     readStorageBillByPurchase(db,dealId,orderId,previous),
     readCurrentStorageEstimateByPurchase(db,dealId,orderId,month),
   ])
