@@ -360,6 +360,32 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
   assertInitial(originals?.length===1&&originals[0].issuerId===cup.issuerId&&
     originals[0].inspectionEdition===cup.inspectionEdition&&originals[0].use.adoption?.decision.id===cup.decisionId,
     'one adopted initial cup')
+  // The fixture retains the selected dossier and separately serves today's
+  // factory marks and technical records from the assigned staff reader.
+  const selectedQuality=originals[0].quotation?.quality
+  assertInitial(selectedQuality&&assigned.quality&&same(selectedQuality,cup.quality)&&
+    selectedQuality.target.factoryReview===cup.marks.cup.revision&&
+    selectedQuality.target.siteReview===cup.marks.all.revision,'selected and current factory assessments')
+  const equipment=cup.quality.equipment
+  const assessmentWindow=()=>{
+    const stop=new AbortController()
+    return {stop,invalidated:AbortSignal.any([cup.invalidated,stop.signal])}
+  }
+  let assessment=assessmentWindow()
+  function replaceEquipment(record){
+    assessment.stop.abort()
+    cup.quality.equipment=record
+    assessment=assessmentWindow()
+  }
+  /** @type {import('../src/lib/product/initial-proof.ts').InitialCupSource} */
+  const productSource={...cup.source,
+    async current(key,issuer){
+      const {invalidated}=assessment
+      const rows=await cup.source.current(key,issuer)
+      return !invalidated.aborted&&rows?.length===1&&rows[0].invalidated===cup.invalidated?
+        [{...rows[0],invalidated}]:null
+    },
+  }
   const catalog=await readAdoptedCup(cup.source.catalog,originals[0].use.adoption)
   assertInitial(catalog&&same(catalog.master.product,cup.product)&&
     same(catalog.master.carton,{...cup.factory,materialRevision:cup.materialRevision})&&
@@ -434,7 +460,7 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     const revokeRead=new AbortController(),closeIssuer=new AbortController(),lookupUntil=until(4)
     const confirmed=[]
     let original,permission,otherEdition=false,transactions=0
-    let replacePermit=false,permitEdition=1,permitReads=0
+    let replacePermit=false,permitEdition=1,permitReads=0,replaceAtCommit=false
     const authorizations=new WeakMap()
     function bound(sql,owner,id){
       requireFact(authorizations.get(sql)?.()===true&&id===dealId&&same(owner,buyer),'assigned initial publication')
@@ -513,6 +539,13 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
         },
         async commitInitial(verify){
           requireFact(handle&&writing&&checked&&!offline.signal.aborted,'initial editions reread before commit')
+          // Both owner reads have finished. Only the live withdrawal signal
+          // can prevent this staged pair from being committed now.
+          if(replaceAtCommit&&writing==='save'){
+            replaceEquipment({...equipment,revision:equipment.revision+1})
+            try{verify()}catch(error){replaceAtCommit=false;throw error}
+            throw Error('HQ authenticated reorder: superseded factory assessment reached commit')
+          }
           verify()
           await this.commit()
           confirmed.push(writing)
@@ -595,7 +628,7 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
           bound(sql,owner,id)
           // Pass the factory review chosen by the original purchase approval.
           // Only the assigned product reader can resolve its print proof.
-          return readInitialCupRelease(login,id,cup.source,selected)
+          return readInitialCupRelease(login,id,productSource,selected)
         },
         async issuance(sql,owner,id){
           bound(sql,owner,id)
@@ -668,19 +701,33 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     }
     requireFact([newAnswer,newShipping,rerouted,readopted].every(p=>p.count()===1),
       'each changed supply, address and adoption was independently read')
-    const approvedCup=await readInitialCupRelease(session,dealId,cup.source,reviewedLine)
+    const approvedCup=await readInitialCupRelease(session,dealId,productSource,reviewedLine)
     assertInitial(approvedCup&&same(approvedCup.product,product)&&same(approvedCup.factory,factory)&&
       approvedCup.minimumUnits===minimumUnits&&approvedCup.factoryReviewId===factoryReviewId&&
       !('factoryReviewId' in approvedCup.proof),'only the selected supply can certify the buyer proof')
-    requireFact(!await readInitialCupRelease(session,dealId,cup.source,{...reviewedLine,factoryReviewId:randomUUID()}),
+    requireFact(!await readInitialCupRelease(session,dealId,productSource,{...reviewedLine,factoryReviewId:randomUUID()}),
       'a different factory review cannot authorize the selected quotation')
-    requireFact(await readInitialCupProof(session,dealId,cup.source,{...reviewedLine,quoteId:randomUUID()})===null&&
+    requireFact(await readInitialCupProof(session,dealId,productSource,{...reviewedLine,quoteId:randomUUID()})===null&&
       !confirmed.length,'another quote at the same price cannot reuse the inspection')
-    const initial=withIssuer(session)
-    const reviewed=await initial.inspect()
-    requireFact(reviewed.state==='approved'&&reviewed.canAccept,'verified print and purchase targets')
-    const terms=await initial.prepare(picks,'transfer')
-    assertInitial(terms.state==='prepared'&&terms.canAccept&&terms.totalJpy===2787,'one initial quantity')
+    async function prepareInitial(){
+      const initial=withIssuer(session)
+      const reviewed=await initial.inspect()
+      requireFact(reviewed.state==='approved'&&reviewed.canAccept,'verified print and purchase targets')
+      const terms=await initial.prepare(picks,'transfer')
+      assertInitial(terms.state==='prepared'&&terms.canAccept&&terms.totalJpy===2787,'one initial quantity')
+      return {initial,terms}
+    }
+    const staged=await prepareInitial()
+    replaceAtCommit=true
+    const stopped=await staged.initial.accept(staged.terms.fingerprint)
+    requireFact(!replaceAtCommit&&stopped.state==='lookup'&&approvedCup.proof.invalidated.aborted&&!confirmed.length&&
+      !original&&(await countStored()).count===0,'equipment replacement at commit left no initial receipt')
+    const stale=await withIssuer(session).inspect()
+    requireFact(stale.state==='quote'&&!('totalJpy' in stale),'changed equipment requires another review')
+    // Restore the isolated fixture only after observing the rollback. Use a
+    // new checkout and a fresh window, never replay the previous request.
+    replaceEquipment(equipment)
+    const {initial,terms}=await prepareInitial()
     const beforeSave=priceReads
     const saved=await initial.accept(terms.fingerprint)
     requireFact(priceReads>=beforeSave+2,'published selling tier read before and after saving')
@@ -720,10 +767,10 @@ async function checkInitialPurchase(session,foreign,buyer,dealId,loginAgain,repe
     const retained=await countStored()
     requireFact(same(retained,{count:1,quantity:100,request:saved.requestId,status:'cancelled'}),
       'a new connection found the same cancelled initial receipt')
-    const proof=await readInitialCupProof(session,dealId,cup.source,reviewedLine)
+    const proof=await readInitialCupProof(session,dealId,productSource,reviewedLine)
     assertInitial(proof&&!proof.invalidated.aborted,'current adoption authority before withdrawal')
     cup.appointment.abort()
-    requireFact(proof.invalidated.aborted&&await readInitialCupProof(session,dealId,cup.source,reviewedLine)===null&&
+    requireFact(proof.invalidated.aborted&&await readInitialCupProof(session,dealId,productSource,reviewedLine)===null&&
       same(await withIssuer(session).receipt(),{state:'cancelled',requestId:saved.requestId})&&
       same(await countStored(),retained),'withdrawn adoption authority blocks reuse and leaves the receipt intact')
     closeIssuer.abort()
