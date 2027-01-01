@@ -201,12 +201,12 @@ export function bindOpenInstalmentBalance(client:SupabaseClient,staff:SupabaseCl
 
 // Private source for the assigned administrator's collection review. The
 // caller must repeat this projection after the payment-side read.
-export async function collectionInvoice(db:SupabaseClient,dealId:string,asOf:string){
+export async function collectionInvoice(db:SupabaseClient,dealId:string,asOf:string,selectedOrder?:string){
   check(isoDay(asOf),reason)
   const {ref,scope}=await assignedAgreement(db,dealId,null)
   check(scope.role==='admin',reason)
   const bill=await invoice(db,ref,scope)
-  const offer=await invoiceOffer(db,ref,scope,bill.lines)
+  const offer=await invoiceOffer(db,ref,scope,bill.lines,selectedOrder)
   const data=await records(db,bill.invoiceId)
   const observed=reconcile(bill,data,asOf)
   // The offer and receipt reads can span several pages. Revalidate the
@@ -215,7 +215,8 @@ export async function collectionInvoice(db:SupabaseClient,dealId:string,asOf:str
   const order=invoiceOrder(ref,scope,offer)
   const key={...ref,actorId:scope.actorId,companyId:scope.issuerId,invoiceId:bill.invoiceId,
     agreementRevision:scope.revision,approvalId:bill.quoteId}
-  return {key,order,observed,data,offer:offer.snapshot,lines:bill.lines}
+  return {key,order,observed,data,offer:offer.snapshot,lines:bill.lines,
+    ...('purchaseStamp' in offer?{purchaseStamp:offer.purchaseStamp}:{})}
 }
 
 function completeTotal(values:(string|null)[]){
@@ -336,10 +337,10 @@ type InvoiceCheck=Readonly<{
 
 // The current position needs a separate, live source even on a first read
 // after restart. Never downgrade to the historical reconciliation when absent.
-export async function readCurrentCaseFinance(db:SupabaseClient,dealId:string,today:string,
+export async function readCurrentCaseFinance(db:SupabaseClient,target:string|FundingSelection,today:string,
   reader:CashPositionReader|CaseFundingResolver|null,freshness?:CashFreshness|null,invoice?:InvoiceCheck){
   const resolve=typeof reader==='function' && freshness===undefined?reader:undefined
-  const result=await inspectCase(db,typeof dealId==='string'?dealId:'',today,
+  const result=await inspectCase(db,target,today,
     freshness && reader instanceof CashPositionReader?reader:null,true,freshness??undefined,resolve,invoice)
   return {...result,statement:'statement' in result?result.statement??null:null,canPay:false,canPost:false} as const
 }

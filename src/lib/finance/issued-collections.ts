@@ -3,7 +3,7 @@ import { amount, check, id, isoDay, stableSnapshot } from './check'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { todayInJapan } from '../process/stages'
 import { readTodaysCaseCollections, type CaseCollectionSource, type CollectionEvidence } from './case-collections'
-import type { CaseFundingResolver } from './customer-receipts'
+import type { CaseFundingResolver, FundingSelection } from './customer-receipts'
 import type { BankMatch } from './collections'
 import { cashJournalDigest, type CashPosting, type InvoiceCredits } from './cash-position'
 import { createJournalApprovals, reconcilePostings, type ClosingRecords } from './closing-records'
@@ -129,11 +129,11 @@ export function currentCollectionSource(records:CurrentCollectionRecords|null):C
   }}
 }
 
-// Only the deal is selected by the caller. This does not change or attest
-// to the database session's CURRENT_DATE.
+// Select the deal or its single verified purchase. This does not
+// change or attest to the database session's CURRENT_DATE.
 export function bindCurrentCaseCollections(db:SupabaseClient,records:CurrentCollectionRecords|null){
   const source=currentCollectionSource(records)
-  return (dealId:string)=>readTodaysCaseCollections(db,dealId,source)
+  return (target:string|FundingSelection)=>readTodaysCaseCollections(db,target,source)
 }
 
 export function issuedCaseCollections(owners:CollectionOwners|null):CaseCollectionSource{

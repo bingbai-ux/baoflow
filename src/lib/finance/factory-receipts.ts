@@ -150,13 +150,12 @@ export async function readInvoicePackets(db:SupabaseClient,ref:OrderRef,scope:Sc
   check(q.approvalId===null && p.approvalId===q.id && stableSnapshot(q.lines)===stableSnapshot(p.lines),approval)
   return {id:p.id,approvalId:q.id,lines:p.lines}
 }
-async function readEvidence(db:SupabaseClient,ref:OrderRef,scope:Scope,funding:boolean,selectedOrder:string|null,finance:boolean){
-  const invoice=await readInvoicePackets(db,ref,scope)
-  const response=await db.from('client_document_responses').select('packet_id,decision')
-    .eq('packet_id',invoice.approvalId).single()
-  check(!response.error && response.data?.packet_id===invoice.approvalId &&
-    response.data.decision==='approved',approval)
-  const variants=new Map(invoice.lines.map(l=>[l.quoteId,l.variantId]))
+// A selected purchase must cover the signed invoice on its own. Reuse
+// this check before the customer-side read, without requiring a transfer
+// or a factory acknowledgement to exist.
+async function purchaseRows(db:SupabaseClient,ref:OrderRef,scope:Scope,
+  invoiceLines:{quoteId:string;variantId:string}[],funding:boolean,selectedOrder:string|null){
+  const variants=new Map(invoiceLines.map(l=>[l.quoteId,l.variantId]))
   const [orders,quotes]=await Promise.all([
     readPages<Purchase>((from,to)=>db.from('factory_purchase_orders').select(
       'id,deal_id,source_quote_id,factory_id,status,quantity,unit_price_usd::text,revision:snapshot->>agreement_revision,'+
@@ -189,9 +188,19 @@ async function readEvidence(db:SupabaseClient,ref:OrderRef,scope:Scope,funding:b
       usd(o.unit_price_usd)===usd(q.factory_unit_price_usd) && usd(o.frozenPrice)===usd(o.unit_price_usd),evidence)
     adopted.delete(q.id)
   }
+  return {orders:orders.rows,quotes:quotes.rows}
+}
+
+async function readEvidence(db:SupabaseClient,ref:OrderRef,scope:Scope,funding:boolean,selectedOrder:string|null,finance:boolean){
+  const invoice=await readInvoicePackets(db,ref,scope)
+  const response=await db.from('client_document_responses').select('packet_id,decision')
+    .eq('packet_id',invoice.approvalId).single()
+  check(!response.error && response.data?.packet_id===invoice.approvalId &&
+    response.data.decision==='approved',approval)
+  const {orders,quotes}=await purchaseRows(db,ref,scope,invoice.lines,funding,selectedOrder)
   const terms:Terms[]=[],agreements:Agreement[]=[],reports:Report[]=[],receipts:Receipt[]=[]
-  for(let start=0;start<orders.rows.length;start+=64){
-    const ids=orders.rows.slice(start,start+64).map(o=>o.id)
+  for(let start=0;start<orders.length;start+=64){
+    const ids=orders.slice(start,start+64).map(o=>o.id)
     const [t,a,r,b]=await Promise.all([
       byOrder<Terms>(db,'factory_final_terms','id,order_id,version,total_usd::text'+
         (finance?',payment_mode,upfront_usd::text,balance_due':''),ids),
@@ -206,7 +215,7 @@ async function readEvidence(db:SupabaseClient,ref:OrderRef,scope:Scope,funding:b
     reports.push(...r)
     receipts.push(...b)
   }
-  return {invoice,orders:orders.rows,quotes:quotes.rows,terms,agreements,reports,receipts}
+  return {invoice,orders,quotes,terms,agreements,reports,receipts}
 }
 
 type InvoiceQuote=Omit<Quote,'factory_id'|'factory_unit_price_usd'>
@@ -256,9 +265,17 @@ async function fundingOffer(db:SupabaseClient,ref:OrderRef,scope:Scope,quotes:In
   return {offerId:o.id,round:o.round,snapshot:stableSnapshot(o)}
 }
 
-// A customer advance can arrive before a purchase order exists. Check the
-// same approved offer, without reading any supplier or bank information.
-export async function invoiceOffer(db:SupabaseClient,ref:OrderRef,scope:Scope,lines:{quoteId:string;variantId:string}[]){
+// An advance can precede all purchases. Keep the invoice-only path free
+// of supplier reads unless an administrator explicitly selects a purchase.
+export async function invoiceOffer(db:SupabaseClient,ref:OrderRef,scope:Scope,
+  lines:{quoteId:string;variantId:string}[],selectedOrder?:string){
+  if(selectedOrder!==undefined){
+    check(scope.role==='admin' && id(selectedOrder),access)
+    const {orders,quotes}=await purchaseRows(db,ref,scope,lines,true,selectedOrder)
+    const offer=await fundingOffer(db,ref,scope,quotes)
+    const purchaseStamp=createHash('sha256').update(stableSnapshot(orders)).digest('hex')
+    return {...offer,purchaseStamp}
+  }
   const result=await readPages<InvoiceQuote>((from,to)=>
     db.from('deal_quotes').select('id,deal_id,status,variant_id,price_revision,spec_revision,quantity,quantity_unit,'+
       'selling_price_jpy::text,total_billing_jpy::text,total_billing_tax_jpy::text',{count:'exact'})

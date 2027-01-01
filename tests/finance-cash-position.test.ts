@@ -737,6 +737,11 @@ test('C05/O06 | 管理者の受付額、銀行と仕訳、訂正後の返金・�
   assert.match(corrected,/銀行明細と仕訳は未確認/)
   assert.doesNotMatch(corrected,/DEMO|providerId|eventId|2,745円/)
   assert.equal(await read(),corrected)
+  const purchase=caseConnection(rows)
+  const selected=await readCaseCollections(purchase.db,displayed,data.asOf,issuedCaseCollections(owners))
+  assert.deepEqual([selected.invoice?.netJpy,selected.payment?.adjustments?.refundJpy,
+    selected.payment?.adjustments?.disputedJpy,selected.payment?.bank],[2537,250,75,null])
+  assert.equal(purchase.counts.has('factory_transfer_reports'),false)
   const direct=renderToStaticMarkup(await SettlementCheck({db:caseConnection(rows).db,dealId,provider}))
   assert.equal(direct,corrected)
   const revoked=await read((table,n)=>{if(table==='summary'&&n===2)approval.abort()})
@@ -1078,9 +1083,14 @@ test('O09/C05 | 同一請求の入金仕訳と残高のみ管理者照会に接�
   assert.doesNotMatch(await render({...records,bank:{...records.bank,...owners.bank}}),/円/)
   rows.profiles[0].role='sales'
   assert.equal((await today(dealId)).invoice,null)
+  assert.equal((await today(displayed)).invoice,null)
   assert.equal(await render(records),'')
-  assert.equal(bankReads,0)
   rows.profiles[0].role='admin'
+  assert.equal((await today({...displayed,order:'another'})).invoice,null)
+  rows.factory_purchase_orders.push({...rows.factory_purchase_orders[0],id:'another'})
+  assert.equal((await today(displayed)).invoice,null)
+  rows.factory_purchase_orders.pop()
+  assert.equal(bankReads,0)
   const matched=await today(dealId)
   assert.deepEqual(matched,joined)
   assert.equal(bankReads,1)
@@ -1095,13 +1105,19 @@ test('O09/C05 | 同一請求の入金仕訳と残高のみ管理者照会に接�
   const byOrder=new Map([['PO-CASH',factory]])
   const split={...records,funding:resolve(base,full,byOrder)}
   const reopened=bindCurrentCaseCollections(db,split)
-  assert.deepEqual(await reopened(dealId),joined)
+  assert.deepEqual(await reopened(displayed),joined)
   assert.equal(corrections,1)
   byOrder.clear()
-  separate(await reopened(dealId))
+  separate(await reopened(displayed))
   byOrder.set('PO-CASH',{...factory,corrections:async()=>null})
   separate(await reopened(dealId))
   byOrder.set('PO-CASH',factory)
+  const changed=financeCase()
+  const cancelled=caseConnection(changed,(table,n)=>{
+    if(table==='factory_purchase_orders'&&n===2)changed.factory_purchase_orders[0].status='cancelled'
+  })
+  const blocked=await bindCurrentCaseCollections(cancelled.db,{...records,funding:null})(displayed)
+  assert.deepEqual([blocked.invoice,blocked.payment],[null,null])
   const atRead=closes
   const moved=caseConnection(rows,table=>{
     if(table==='summary'&&closes===atRead+2)byOrder.set('PO-CASH',{...factory})

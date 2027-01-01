@@ -5,7 +5,7 @@ import { matchedVersions } from './accounting'
 import type { InvoiceCredits } from './cash-position'
 import { amount, check, id, isoDay, stableSnapshot } from './check'
 import { cashReceipts, CollectionObservations, UnresolvedCollection, type CashCollections, type CollectionRevision } from './collections'
-import { collectionInvoice, readCurrentCaseFinance, type CaseFundingResolver } from './customer-receipts'
+import { collectionInvoice, readCurrentCaseFinance, type CaseFundingResolver, type FundingSelection } from './customer-receipts'
 
 type Invoice=Awaited<ReturnType<typeof collectionInvoice>>
 type Selection=Invoice['key']
@@ -153,7 +153,7 @@ function inspect(invoice:Invoice,e:CollectionEvidence,asOf:string){
 
 // A second source may corroborate a settled invoice. An unavailable case
 // close must never erase the independently matched invoice or bank credit.
-async function financeForInvoice(db:SupabaseClient,current:Invoice,day:string,
+async function financeForInvoice(db:SupabaseClient,target:string|FundingSelection,current:Invoice,day:string,
   evidence:CollectionEvidence,payment:ReturnType<typeof inspect>){
   try{
     const {funding,account,revision}=evidence
@@ -162,7 +162,7 @@ async function financeForInvoice(db:SupabaseClient,current:Invoice,day:string,
       !funding.current()||payment.differenceJpy!==observed.invoiceDifferenceJpy)return null
     const received=structuredClone({...account,revision})
     let active=()=>false
-    const result=await readCurrentCaseFinance(db,key.dealId,day,funding.resolve,undefined,{
+    const result=await readCurrentCaseFinance(db,target,day,funding.resolve,undefined,{
       key:{...key,asOf:day},received,watch(guard){active=guard},
     })
     const {receipts,statement,review}=result
@@ -185,17 +185,23 @@ const blocked=Object.freeze({state:'held',invoice:null,payment:null,next:'担当
 
 // Pin a single local day before the first permission check. A midnight
 // rollover also invalidates the invoice, even if its amounts did not change.
-export async function readTodaysCaseCollections(db:SupabaseClient,dealId:string,source:CaseCollectionSource|null){
-  if(typeof window!=='undefined'||!id(dealId))return blocked
+export async function readTodaysCaseCollections(db:SupabaseClient,target:string|FundingSelection,source:CaseCollectionSource|null){
+  if(typeof window!=='undefined'||!id(typeof target==='string'?target:target?.id))return blocked
   const day=todayInJapan()
-  const result=await readCaseCollections(db,dealId,day,source)
+  const result=await readCaseCollections(db,target,day,source)
   return day===todayInJapan()?result:blocked
 }
 
 // Session-bound #9 database. Never issue, retry, post or acknowledge here.
-export async function readCaseCollections(db:SupabaseClient,dealId:string,asOf:string,source:CaseCollectionSource|null){
+export async function readCaseCollections(db:SupabaseClient,target:string|FundingSelection,asOf:string,source:CaseCollectionSource|null){
   try{
-    const current=await collectionInvoice(db,dealId,asOf)
+    const selection=typeof target==='string'?target:Object.freeze({...target})
+    if(typeof selection!=='string')check(Object.keys(selection).length===2 && id(selection.id) && id(selection.order),issue)
+    // The selected PO binds both invoice reads and the independent close.
+    // It never supplies the payment owner with a new allocation rule.
+    const readInvoice=()=>typeof selection==='string'?collectionInvoice(db,selection,asOf):
+      collectionInvoice(db,selection.id,asOf,selection.order)
+    const current=await readInvoice()
     const {order,observed}=current
     const upfrontJpy=Number(order.invoice.payment_conditions.upfront_jpy)
     const invoice={seq:order.seq,totalJpy:observed.invoiceJpy,upfrontJpy,
@@ -209,8 +215,8 @@ export async function readCaseCollections(db:SupabaseClient,dealId:string,asOf:s
       evidence=source&&await source.read({...current.key},asOf)
       if(evidence)payment=inspect(current,evidence,asOf)
     }catch(error){if(evidence&&error instanceof UnresolvedCollection)unresolved=error}
-    const finance=evidence?.funding&&payment?.bank?await financeForInvoice(db,current,asOf,evidence,payment):null
-    if(!same(current,await collectionInvoice(db,dealId,asOf)))return blocked
+    const finance=evidence?.funding&&payment?.bank?await financeForInvoice(db,selection,current,asOf,evidence,payment):null
+    if(!same(current,await readInvoice())||!same(target,selection))return blocked
     if(evidence?.invalidated?.aborted||(evidence?.current&&evidence.current()!==true)){
       payment=null
       unresolved=null
