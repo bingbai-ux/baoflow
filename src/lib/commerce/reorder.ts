@@ -8,7 +8,7 @@ import { recoverHistory, reviewHistory, type HistoryTransact, type ReorderRecove
 export type { ReorderRecovery } from './history'
 
 export type ReorderSnapshot = DraftBlock | {state:'checked'} |
-  ({shop:Shop;line:LineSelection} & ({state:'ready';agreementTag:string;reviewVersion?:string}|{state:'expired'}))
+  ({shop:Shop;line:LineSelection;reviewVersion?:string} & ({state:'ready';agreementTag:string}|{state:'expired'}))
 export interface ReorderPort extends DraftClient {
   readonly sourceId:string
   inspect(): Promise<ReorderSnapshot>
@@ -101,14 +101,13 @@ export function bindReorder(transact:HistoryTransact, owner:ClientScope, sourceI
             return true
           },
         })
+        // The expired reference also needs a stable comparison across
+        // requests. Do not carry the prior price into an estimate.
+        if(deliveryStamp && display.origin && display.value && 'shop' in display.value)
+          display.value.reviewVersion=await reviewFingerprint({stamp:stableStamp([deliveryStamp,display.origin])})
         if(current.state==='ready'){
           if(display.value?.state!=='ready') return denied()
           origin=display.origin
-          // Only the server-bound route spans requests. Its comparison includes
-          // the private target, signed terms and inspected delivery, none of
-          // which should be sent to or supplied by the browser.
-          if(deliveryStamp && origin)display.value.reviewVersion=await reviewFingerprint({
-            stamp:stableStamp([deliveryStamp,origin])})
           review=current
           return display.value
         }

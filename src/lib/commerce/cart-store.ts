@@ -86,6 +86,13 @@ async function saved(scope:Shop['scope']) {
   return data
 }
 
+// The recorded portal uses an in-memory single-line cart. Inspect the old
+// basket for conflicts without importing any of its lines or proof as input.
+export async function portalCart(scope:Shop['scope']){
+  const data=await saved(scope)
+  return {revision:data?.revision??0,occupied:!!data?.lines.length,pending:!!data?.pending}
+}
+
 // Keep an identical line on another original order separate without writing
 // that order's identifier to the device. The recipient still authorizes every read.
 // Two arguments are for matching legacy pending records only. New reviews

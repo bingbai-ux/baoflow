@@ -11,7 +11,7 @@ import { validQuantity } from '../../lib/process/offer-format'
 export const number = (n: number, digits = 2) => n.toLocaleString('ja-JP', { maximumFractionDigits: digits })
 export const yen = (n: Jpy) => n == null ? '要見積' : `¥${number(n, 6)}`
 
-function Cup() {
+export function Cup() {
   const key = useId()
   const fill = (id: string) => `url(#${key}-${id})`
   return <svg role="img" aria-label="カップの形状イメージ" viewBox="0 0 300 254">
@@ -118,7 +118,11 @@ function timestamp(ms: number) {
 }
 
 // The cart must be reviewed before the first of its product prices expires.
-export function PriceTiming({ shops }: { shops: readonly Shop[] }) {
+export function PriceTiming(props: { shops: readonly Shop[] } | {expiresAt:string}) {
+  if('expiresAt' in props)return <span className="hub-note co-timing">
+    {validDeadline(props.expiresAt)?'価格期限 '+timestamp(Date.parse(props.expiresAt))+'（日本時間）':'価格期限を確認してください。'}
+  </span>
+  const {shops}=props
   const now = shops[0]?.nowMs
   const limits = shops.map(({ offer }) => {
     const value = offer.price?.expiresAt

@@ -2,13 +2,14 @@ import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
 import { PGlite } from '@electric-sql/pglite'
 import { createClient } from '@supabase/supabase-js'
-import { emptyBasket, finishHeldReview, heldReview, readBasket, repeatSelection, saveBasket } from '../src/lib/commerce/cart-store'
+import { emptyBasket, finishHeldReview, heldReview, portalCart, readBasket, repeatSelection, saveBasket } from '../src/lib/commerce/cart-store'
 import { confirmCheckout, putLine, reviewCart, selectLine } from '../src/lib/commerce/checkout'
 import { bindIssuedCustomerReorder, readCustomerReorderReceipt,
-  type CustomerReorderTransact } from '../src/lib/commerce/customer-reorder'
-import { readCustomerDocumentHistory, readCustomerDocumentTotals, readDeliveredSource } from '../src/lib/commerce/delivered-source'
+  type CustomerReorderAdapter, type CustomerReorderTransact } from '../src/lib/commerce/customer-reorder'
+import { beginDelivery, readCustomerDocumentHistory, readCustomerDocumentTotals, readDeliveredSource } from '../src/lib/commerce/delivered-source'
 import { reviewFingerprint, type CheckedDraft } from '../src/lib/commerce/draft'
 import type { HistoryTransaction, IssuedReceipt } from '../src/lib/commerce/history'
+import { bindPortalReorder, createPortalReorderAction } from '../src/lib/commerce/portal-reorder'
 import type { ReorderPort } from '../src/lib/commerce/reorder'
 import { sampleChoices, sampleShop } from './fixtures/commerce'
 import { caseId, caseTransaction, prepareCase } from './fixtures/commerce-db'
@@ -483,8 +484,152 @@ function customer(){
     assert.deepEqual(links,[{...issued,actorId:actor,clientId:company,sourceId:deal,dealId:target,status:'accepted'}])
     return {...links[0]}
   }
-  return {x,rows,open,receipt,state,shop,records,basis,signed,target,committedReceipt}
+  return {x,rows,open,receipt,state,shop,records,basis,signed,target,committedReceipt,transact}
 }
+
+// Exercise the server's record boundary entirely in memory. The locked
+// document is independent of the session and is never supplied by the UI.
+async function actionCase(){
+  const d=customer()
+  const {shop,basis,signed,x,target}=d
+  const locked=await beginDelivery(local(structuredClone(x)).db,deal)
+  for(const item of [shop.offer.product,shop.offer.packing!,shop.offer.price!,basis.product,basis.factory.packing,
+    signed.product,signed.factory.packing,signed.price])Object.assign(item.basis,{kind:'approved'})
+  for(const book of [shop.offer.price!,signed.price])
+    Object.assign(book,{tiers:[book.tiers[0],structuredClone(priceBook.tiers[1])]})
+  const adapter:CustomerReorderAdapter={
+    transact:(owner,origin,run)=>d.transact(owner,origin,tx=>run({
+      ...tx,source:'record',cancelIssued:async()=>false,
+      lockDelivery:async()=>({owner:locked.owner,sourceId:deal,orderId:locked.orderId,stamp:locked.stamp}),
+      readIssued:(scope,id)=>tx.readIssued(scope,id,target),
+    })),
+  }
+  let sessions=0
+  const session=async()=>{sessions++;return local(x).db}
+  const action=createPortalReorderAction(session,adapter)
+  return {...d,session,action,get sessions(){return sessions}}
+}
+
+test('C04 操作。毎回ログインを再確認し、数量と全額の確認後だけ控え1件。旧注文・別カートは不変',async t=>{
+  const d=await actionCase()
+  const {x,shop,records,state,action,rows}=d
+  const prior=structuredClone([x,records,shop])
+  const cart=memoryCart(t),other=selectLine(sampleChoices[1],100,null)
+  assert.equal(other.state,'line')
+  await saveBasket(sampleShop,{...emptyBasket,revision:1,lines:[other]})
+  const previous=await readBasket(sampleShop,sampleChoices)
+  assert.equal(previous.lines[0].selection.design?.revision,'D2')
+  assert.deepEqual(await portalCart(shop.scope),{revision:1,occupied:true,pending:false})
+  const first=await action(deal,actor,{action:'inspect'},company)
+  assert.equal(first.state,'ready')
+  assert.deepEqual(first.item,{name:shop.offer.product.name,quantity:100,unit:'個',design:'D1',cartons:5,
+    rim:90,height:110,print:'単色',coating:'片面PE'})
+  assert.deepEqual([first.totalJpy,first.payment],[2787,'transfer'])
+  assert.deepEqual([first.cart.quantities,first.cart.summary.goodsTax,first.cart.totals.cartons],[[100,5000],254,5])
+  assert.doesNotMatch(JSON.stringify(first),/10000000-|internal|factory|staff|proof|private/)
+  const request={quantity:5000,version:first.version}
+  assert.deepEqual(await action(deal,actor,{action:'accept',...request}),{state:'held'})
+  const second=await action(deal,actor,{action:'prepare',...request})
+  assert.equal(second.state,'ready')
+  assert.deepEqual([second.item.quantity,second.quantity,second.totalJpy],[100,5000,132000])
+  const accept={action:'accept',quantity:5000,version:second.version} as const
+  assert.deepEqual(await action(deal,actor,{...accept,quantity:100}),{state:'held'})
+  assert.equal(state.saves,0)
+  const saved=await action(deal,actor,accept)
+  assert.equal(saved.state,'review')
+  assert.deepEqual(saved,{state:'review',requestId:rows[0].requestId})
+  assert.equal(rows[0].lines[0].quantity,5000)
+  assert.deepEqual(await action(deal,actor,{action:'inspect'}),saved)
+  assert.deepEqual(await action(deal,actor,accept),{state:'held'})
+  assert.deepEqual([d.sessions,state.saves,state.issued,cart.writes],[7,1,1,1])
+  assert.deepEqual(await readBasket(sampleShop,sampleChoices),previous)
+  assert.deepEqual([x,records,shop],prior)
+})
+
+test('C04 操作。応答消失後に照会のみ。発行元不明・別本人・番号指定・旧版は復元も新規受付も不可',async()=>{
+  const {action,x,state,rows}=await actionCase()
+  const first=await action(deal,actor,{action:'inspect'})
+  assert.equal(first.state,'ready')
+  const prepare={action:'prepare',quantity:100,version:first.version} as const
+  const next=await action(deal,actor,prepare)
+  assert.equal(next.state,'ready')
+  const accept={action:'accept',quantity:100,version:next.version} as const
+  const request={...accept,requestId:id(90)}
+  assert.deepEqual(await action(deal,actor,request),{state:'held'})
+  assert.deepEqual(await action(deal,actor,accept,id(91)),{state:'held'})
+  assert.deepEqual(await action(id(91),actor,accept),{state:'held'})
+  assert.equal(state.saves,0)
+  state.loseReply=true
+  assert.deepEqual(await action(deal,actor,accept),{state:'lookup'})
+  const read=state.readIssued
+  state.readIssued=async()=>null
+  const lookup={action:'receipt'} as const
+  assert.deepEqual(await action(deal,actor,lookup),{state:'lookup'})
+  assert.deepEqual(await action(deal,actor,accept),{state:'held'})
+  state.readIssued=read
+  const expected={state:'review',requestId:rows[0].requestId}
+  const claimed={...lookup,requestId:rows[0].requestId}
+  assert.deepEqual(await action(deal,actor,claimed),{state:'held'})
+  x.login=id(91)
+  assert.notEqual((await action(deal,actor,lookup)).state,'review')
+  x.login=actor
+  assert.deepEqual(await action(deal,actor,lookup),expected)
+  x.packets[0].document_id=x.packets[0].snapshot.document_id=id(94)
+  assert.notEqual((await action(deal,actor,lookup)).state,'review')
+  assert.deepEqual([state.saves,state.issued,rows.length],[1,1,1])
+})
+
+test('C04 操作。確認後に同額の合意版・現在の価格帯・利用権が変わったら受付を止める',async()=>{
+  const {action,shop,basis,signed,records,state}=await actionCase()
+  const first=await action(deal,actor,{action:'inspect'})
+  assert.equal(first.state,'ready')
+  const prepare={action:'prepare',quantity:5000,version:first.version} as const
+  const before=await action(deal,actor,prepare)
+  assert.equal(before.state,'ready')
+  const accept={action:'accept',quantity:5000,version:before.version} as const
+  records.agreement.seq=basis.ref.seq=signed.ref.seq=2
+  assert.deepEqual(await action(deal,actor,accept),{state:'held'})
+  assert.deepEqual(await action(deal,actor,prepare),{state:'held'})
+  const next=await action(deal,actor,{action:'inspect'})
+  assert.equal(next.state,'ready')
+  assert.notEqual(first.version,next.version)
+  assert.equal(next.totalJpy,first.totalJpy)
+  const fresh=await action(deal,actor,{...prepare,version:next.version})
+  assert.equal(fresh.state,'ready')
+  for(const book of [shop.offer.price!,signed.price])
+    Object.assign(book.tiers[1],{unitJpy:25,netJpy:125000,grossJpy:137500})
+  assert.deepEqual(await action(deal,actor,{...accept,version:fresh.version}),{state:'held'})
+  const revised=await action(deal,actor,{action:'inspect'})
+  assert.equal(revised.state,'ready')
+  const final=await action(deal,actor,{...prepare,version:revised.version})
+  assert.equal(final.state,'ready')
+  assert.equal(final.totalJpy,137500)
+  Object.assign(shop.design!,{rights:'pending'})
+  assert.deepEqual(await action(deal,actor,{...accept,version:final.version}),{state:'held'})
+  assert.deepEqual([state.saves,state.issued],[0,0])
+})
+
+test('C04 操作。失効時は再読後も価格なしの未送信見積案だけ。未接続・複数明細の履歴は読取限定',async()=>{
+  const {action,session,x,shop,state,rows}=await actionCase()
+  assert.equal((await bindPortalReorder(await session(),deal,actor).history()).state,'read')
+  assert.deepEqual(await createPortalReorderAction(session)(deal,actor,{action:'inspect'}),{state:'held'})
+  const first=await action(deal,actor,{action:'inspect'})
+  assert.equal(first.state,'ready')
+  const current=await action(deal,actor,{action:'prepare',quantity:100,version:first.version})
+  assert.equal(current.state,'ready')
+  state.now=Date.parse(shop.offer.price!.expiresAt)
+  const late=await action(deal,actor,{action:'accept',quantity:100,version:current.version})
+  assert.equal(late.state,'quote')
+  assert.deepEqual(Object.keys(late).sort(),['item','quantity','state','version'])
+  assert.deepEqual(await action(deal,actor,{action:'inspect'}),late)
+  const quote={action:'quote',quantity:900,version:late.version} as const
+  assert.deepEqual(await action(deal,actor,quote),{...late,quantity:900})
+  assert.deepEqual(await action(deal,actor,{...quote,action:'accept'}),{state:'held'})
+  Object.assign(x,multiCase())
+  const reads=state.privateReads
+  assert.deepEqual(await action(deal,actor,quote),{state:'held'})
+  assert.deepEqual([state.privateReads,state.saves,state.issued,rows.length],[reads,0,0,0])
+})
 
 async function prepare(port:ReorderPort){
   const snapshot=await port.inspect()

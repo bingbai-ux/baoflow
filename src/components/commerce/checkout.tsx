@@ -66,16 +66,37 @@ export function Checkout(props: Shape & (QuoteEntry | (ApprovedEntry & PurchaseT
 }
 
 export function ReceiptCheck({ requestId, saving, resolve, notice }: {
-  requestId: string; saving: boolean; resolve?: () => void; notice?: ReactNode
+  requestId?: string; saving: boolean; resolve?: () => void; notice?: ReactNode
 }) {
   return <section className="hub-section co-end co-recovery">
     <h1>下書きの受付を確認中です</h1>
     <p role="alert">結果が不明なため、同じ内容は再送しません。</p>
-    <p className="co-reference">受付番号 {requestId}</p>
+    {requestId && <p className="co-reference">受付番号 {requestId}</p>}
     {notice}
     {resolve ? <button type="button" className="ux-primary" disabled={saving} onClick={() => resolve()}>受付記録を確認</button> :
-      <p>受付番号を担当者に伝えてください。</p>}
+      <p>{requestId?'受付番号を担当者に伝えてください。':'案件の担当者に受付状況をご確認ください。'}</p>}
   </section>
+}
+
+export function PurchaseSteps({steps,current,done=false}:{steps:string[];current:number;done?:boolean}){
+  return <ol className="co-steps" aria-label="購入の流れ">
+    {steps.map((label,i)=><li key={label} aria-current={current===i?'step':undefined}>
+      {i>0 && <ChevronRight size={14} aria-hidden/>}
+      <span>{i<current||done?<Check size={14}/>:i+1}</span>{label}
+    </li>)}
+  </ol>
+}
+
+export function ReviewActions({saving,blocked,back,confirm}:{
+  saving:boolean;blocked:boolean;back:()=>void;confirm:()=>void
+}){
+  return <>
+    <p className="hub-note">注文・決済は発生しません。</p>
+    <div className="co-actions">
+      <button type="button" className="ux-secondary" disabled={saving} onClick={back}>カートに戻る</button>
+      <button type="button" className="ux-primary" disabled={blocked||saving} onClick={confirm}>{saving?'確認中…':'確認を完了'}</button>
+    </div>
+  </>
 }
 
 const blankForecast: ForecastDraft = { usage: { text: '', period: 'day' }, period: 'day', months: 3 }
@@ -375,13 +396,7 @@ function Session({ shop: root, choices: catalog, visible = true, resume, onRevie
     })
   }
   return <main className="client-hub co-shop" data-reorder={repeat ? true : undefined} tabIndex={-1} ref={panel} aria-label={repeat?'再注文の確認':'購入の試作'} aria-busy={saving} inert={saving}>
-    <ol className="co-steps" aria-label="購入の流れ">
-      {steps.map((label, i) =>
-        <li key={label} aria-current={current === i ? 'step' : undefined}>
-          {i > 0 && <ChevronRight size={14} aria-hidden />}
-          <span>{i < current || step === 'done' ? <Check size={14} /> : i + 1}</span>{label}
-        </li>)}
-    </ol>
+    <PurchaseSteps steps={steps} current={current} done={step==='done'}/>
     {step === 'product' && issue && <p className="co-warning" role="status">
       見積のみ。標準品の価格を参考に数量をお選びください。</p>}
     {step === 'product' && <Quantity shop={shop} catalog={catalog} shape={shape}
@@ -476,13 +491,8 @@ function Session({ shop: root, choices: catalog, visible = true, resume, onRevie
             if (repeat) return checkRepeat(cart[0].selection.quantity,false)
             setReviewed(summary.stamp)
             go('review')
-          }}>{summary.reason ? '見積条件を確認' : '注文内容を確認'} <ArrowRight size={16} /></button> : <>
-            <p className="hub-note">注文・決済は発生しません。</p>
-            <div className="co-actions">
-              <button type="button" className="ux-secondary" disabled={saving} onClick={() => go('cart')}>カートに戻る</button>
-              <button type="button" className="ux-primary" disabled={changed || !!message || saving} onClick={() => write(finish)}>{saving ? '確認中…' : '確認を完了'}</button>
-            </div>
-          </>}
+          }}>{summary.reason ? '見積条件を確認' : '注文内容を確認'} <ArrowRight size={16} /></button> :
+            <ReviewActions saving={saving} blocked={changed||!!message} back={()=>go('cart')} confirm={()=>write(finish)}/>}
         </aside>
       </div>}
     </>}

@@ -223,7 +223,7 @@ export function readCustomerReorderReceipt(client:()=>Database,sourceId:string,c
 }
 
 type CustomerPort=ReorderPort & {
-  history(displayedActor?:string):Promise<Awaited<ReturnType<typeof customerHistorySource>>['history']|typeof held>
+  history(displayedActor?:string,displayedCompany?:string):Promise<Awaited<ReturnType<typeof customerHistorySource>>['history']|typeof held>
   receipt():Promise<DraftReceipt|typeof held>
   cancel(requestId:string):Promise<{state:'cancelled';requestId:string}|typeof held>
 }
@@ -254,11 +254,12 @@ export function bindIssuedCustomerReorder(client:()=>Database,sourceId:string,co
   }
   return {
     get sourceId(){return sourceId},
-    async history(displayedActor){
+    async history(displayedActor,displayedCompany){
       if(typeof window!=='undefined')return held
       try{
         const result=await customerHistorySource(client(),sourceId)
         requireMatch(displayedActor===undefined || result.owner.actorId===displayedActor)
+        requireMatch(displayedCompany===undefined || result.owner.clientId===displayedCompany)
         remember(result)
         multiple='scope' in result.history
         return result.history

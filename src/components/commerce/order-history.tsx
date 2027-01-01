@@ -161,7 +161,7 @@ const next={
 
 // Previous artwork is reference only. No price, cart or submission is supplied.
 export function HistoryQuote({name,design,quantity,unit,verify}:Pick<Detail,'name'|'design'|'quantity'|'unit'>&{
-  verify?:()=>Promise<boolean>
+  verify?:(quantity:number)=>Promise<boolean>
 }){
   const [raw,change]=useState(String(quantity))
   const [reviewed,review]=useState(false)
@@ -173,7 +173,7 @@ export function HistoryQuote({name,design,quantity,unit,verify}:Pick<Detail,'nam
     check(true)
     fail(false)
     try{
-      if(await verify())review(true)
+      if(await verify(Number(raw)))review(true)
       else fail(true)
     }catch{fail(true)}
     finally{check(false)}

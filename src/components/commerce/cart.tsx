@@ -14,7 +14,7 @@ function storageChoices(shop: Shop, line: CartLine) {
   })
 }
 
-function Breakdown({ shop, line, options }: { shop: Shop; line: CartLine; options?: ReturnType<typeof storageChoices> }) {
+function Breakdown({ shop, line, options }: { shop: Pick<Shop,'rates'>; line: Pick<CartLine,'plan'|'fees'|'totals'>; options?: ReturnType<typeof storageChoices> }) {
   const { plan, fees, totals } = line
   const rates = shop.rates
   return <>
@@ -59,12 +59,20 @@ function Breakdown({ shop, line, options }: { shop: Shop; line: CartLine; option
 }
 
 type LineControls = { edit: () => void; remove: () => void; change: (id: string | null) => void }
-export function CartItem({ shop, line, controls, compact = false }: {
-  shop: Shop; line: CartLine; controls?: LineControls; compact?: boolean
-}) {
+// A server-reviewed repeat can render the existing read-only item with no
+// private product, design, quotation or address keys in the browser.
+type ReadOnlyItem = {
+  shop:Pick<Shop,'rates'|'storage'> & {offer:{
+    product:{name:string;specification:{drawing:{version:string}|null}};packing?:Shop['offer']['packing']}}
+  line:Pick<CartLine,'unitJpy'|'grossJpy'|'totals'|'fees'|'plan'> & {
+    selection:{quantity:number;unit:string;design:{revision:string}|null}}
+  controls?:never
+}
+export function CartItem(props:({shop:Shop;line:CartLine;controls?:LineControls}|ReadOnlyItem)&{compact?:boolean}) {
+  const {shop,line,controls,compact=false}=props
   const { plan, fees, totals, selection } = line
   const { product, packing } = shop.offer
-  const options = controls && storageChoices(shop, line)
+  const options = props.controls && storageChoices(props.shop, props.line)
   const first = plan ?? options?.find(({plan:p, fees}) => fees && (shop.storage
     ? p.planId === shop.storage.planId : p.dispatch === 'last' && p.months === 3))?.plan
   const outer = packing?.outerMm
@@ -112,10 +120,11 @@ export function CartItem({ shop, line, controls, compact = false }: {
 }
 
 export function Costs({ summary, shop, select }: {
-  summary: Summary; shop: Shop; select?: (payment: Payment) => void
+  summary: Pick<Summary,'payment'|'goods'|'services'|'goodsTax'|'serviceTax'|'fee'|'total'|'reason'|'comparison'>
+  shop?: Pick<Shop,'financing'>; select?: (payment: Payment) => void
 }) {
   const { payment, goods, services, goodsTax, serviceTax, fee, total, reason, comparison } = summary
-  const financing = shop.financing
+  const financing = shop?.financing
   return <>
     <PaymentPicker payment={payment} select={select} />
     <dl className="co-values">
