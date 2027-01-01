@@ -84,7 +84,7 @@ export async function withAssignedWorkers(open,connect,run){
           assert.ok(db===client&&tx&&id===original.dealId&&!invalidated.aborted)
           return {...duty,invalidated}
         },
-        pin:bindAssignedDraftPin({
+        sources:{
           async retirement(tx){
             await currentWriter(tx)
             if(!stopped||stoppedLease.aborted)return null
@@ -98,7 +98,7 @@ export async function withAssignedWorkers(open,connect,run){
             return {...attempt,appointmentId:duty.appointmentId,appointmentRevision:duty.appointmentRevision,
               action:'claim-draft',transaction:tx,invalidated,confirmed:()=>!invalidated.aborted&&confirmed()}
           },
-        }),
+        },
       }
     },
     async restart(){
@@ -121,7 +121,8 @@ export async function withAssignedWorkers(open,connect,run){
         const unbound=readAssignedDraftOriginal(async()=>({...ticket,requestId:randomUUID()}))
         assert.equal(await unbound(tx,original.dealId),null)
         await claimAssignedDraft(tx,{...ticket,attempt:0},{
-          pin:appointment.pin,
+          // A direct #11 probe uses the same two independent originals.
+          pin:bindAssignedDraftPin(appointment.sources),
           retain(connection,guard){
             assert.ok(connection===tx&&!guard.invalidated.aborted)
             guard.beforeCommit()
