@@ -9,6 +9,16 @@ import { sales } from './fixtures/standard-cup'
 
 const dealId=id(811),actor=reviewer.actorId,blocked={state:'blocked'}
 type Identify=NonNullable<Parameters<typeof caseRecheck>[3]>
+function mandate(invalidated:AbortSignal):CreativeReviewAppointment{
+  const campaignId=id(821),ownerId=sales.actorId,salesRequestId=id(822)
+  const initialExpense={ownerId,jobId:'31',requestId:id(823),attempt:1,evidenceId:id(824),revision:1,
+    confirmed:true,model:pilot.model,units:2,amountJpy:63}
+  const revisedExpense={...initialExpense,jobId:'32',requestId:event.eventId,evidenceId:id(825),amountJpy:0}
+  return {dealId,campaignId,ownerId,directorId:director.actorId,reviewerId:actor,
+    salesRequestId,requestId:event.eventId,permitId:id(826),permitRevision:1,initialExpense,revisedExpense,
+    invalidated}
+}
+
 function session(){
   const state={actor,archived:false,role:'admin'}
   const identify=(async()=>({actor:state.actor,db:{from(table:string){
@@ -55,7 +65,8 @@ test('原本が失効・移管・欠落したら他担当の原稿、費用や�
   const invalidated=stop.signal
   const unavailable=async():Promise<never>=>{other++;throw Error('対象外')}
   const lease:CreativeSession={query:unavailable,exec:unavailable,discard(){other++}}
-  const issued:CreativeReviewIssuer={dealId,invalidated,service:{
+  const role=mandate(invalidated)
+  const issued:CreativeReviewIssuer={dealId,invalidated,appointment:()=>role,service:{
     writer:unavailable,retain:unavailable,quota:unavailable,planning:{permit:unavailable,plan:unavailable},
     async current(){
       reads++
@@ -80,14 +91,9 @@ test('原本が失効・移管・欠落したら他担当の原稿、費用や�
 
 test('独立任命を必須にした審査で、任命なし・初稿費の流用・担当交代・照会中の撤回は保留',async()=>{
   const {identify}=session(),{left,right,choice}=await pair(),live=new MockSales()
-  const campaignId=id(821),ownerId=sales.actorId,salesRequestId=id(822)
   const stop=new AbortController(),invalidated=new AbortController().signal
-  const initialExpense={ownerId,jobId:'31',requestId:id(823),attempt:1,evidenceId:id(824),revision:1,
-    confirmed:true,model:pilot.model,units:2,amountJpy:63}
-  const revisedExpense={...initialExpense,jobId:'32',requestId:event.eventId,evidenceId:id(825),amountJpy:0}
-  const original:CreativeReviewAppointment={dealId,campaignId,ownerId,directorId:director.actorId,reviewerId:actor,
-    salesRequestId,requestId:event.eventId,permitId:id(826),permitRevision:1,initialExpense,revisedExpense,
-    invalidated:stop.signal}
+  const original=mandate(stop.signal)
+  const {initialExpense,revisedExpense,campaignId,ownerId,salesRequestId}=original
   let appointment:CreativeReviewAppointment|null=null
   let reads=0,writers=0,other=0,withdraw=false
   const unavailable=async():Promise<never>=>{other++;throw Error('対象外')}
@@ -106,7 +112,7 @@ test('独立任命を必須にした審査で、任命なし・初稿費の流�
     },
   }
   let issuer:CreativeReviewIssuer={dealId,invalidated,service}
-  const source=createIssuedReviewSource(async()=>({session:lease,read:()=>issuer}),identify,{requireAppointment:true})
+  const source=createIssuedReviewSource(async()=>({session:lease,read:()=>issuer}),identify)
   const page=caseRecheck(dealId,actor,source,identify)
   assert.deepEqual(await page.lookup(),blocked)
   issuer={...issuer,appointment:()=>appointment}

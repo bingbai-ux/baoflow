@@ -70,7 +70,8 @@ export function connectIssuedCreativeService(session:CreativeSession,dealId:stri
 }
 
 function pinAppointment(issued:CreativeReviewIssuer){
-  if(!('appointment' in issued))return null
+  // Every revised decision needs its own assignment. Worker recovery
+  // appointments and historic sign-ins cannot authorize this read.
   const read=issued.appointment
   check(typeof read==='function')
   const record=read.call(issued)
@@ -100,29 +101,27 @@ export function connectIssuedCreativeReview(session:CreativeSession,dealId:strin
   check(typeof window==='undefined'&&canonicalId(dealId))
   const issued=read()
   check(issued&&issued.dealId===dealId&&issued.service?.planning)
-  const pin=pinAppointment(issued),a=pin?.record
+  const pin=pinAppointment(issued),a=pin.record
   const {bindings,active}=bindOwners(issued,dealId,read,()=>{
-    if(pin)pin.active()
-    else check(!('appointment' in issued))
+    pin.active()
     return []
   })
   // The existing storage readers still validate the full #11 chain, terms,
   // usage and grant. Only compare the independent appointment's coordinates.
   const quota:CreativeQuotaReader=async(tx,ticket)=>{
-    if(a)check(ticket.jobId===a.revisedExpense.jobId&&ticket.attempt===a.revisedExpense.attempt&&
+    check(ticket.jobId===a.revisedExpense.jobId&&ticket.attempt===a.revisedExpense.attempt&&
       ticket.job.request_id===a.requestId&&ticket.job.owner_id===a.ownerId&&ticket.job.source_id===a.campaignId)
     const rows=await bindings.quota(tx,ticket)
-    if(a)check(rows?.length===1&&rows[0].reservation.target.rootId===a.initialExpense.requestId&&
+    check(rows?.length===1&&rows[0].reservation.target.rootId===a.initialExpense.requestId&&
       stableRecord(rows[0].expense)===stableRecord(a.revisedExpense))
     return rows
   }
   return connectCreativeService(session,{
     ...bindings,get quota(){active();return quota},
     async current(tx,actor,id,lock){
-      if(actor.role!=='admin'||a&&actor.actorId!==a.reviewerId)return null
+      if(actor.role!=='admin'||actor.actorId!==a.reviewerId)return null
       const row=await bindings.current(tx,actor,id,lock)
       if(!row||row.assignment.reviewerId!==actor.actorId)return null
-      if(!a)return row
       check(id===a.dealId&&row.assignment.target.dealId===id&&row.assignment.ownerId===a.ownerId&&
         row.assignment.requestId===a.salesRequestId&&row.event.eventId===a.requestId&&
         row.campaign.directorId===a.directorId&&row.campaign.id===a.campaignId)
@@ -130,11 +129,11 @@ export function connectIssuedCreativeReview(session:CreativeSession,dealId:strin
     },
     planning:{...bindings.planning,async plan(...args){
       const plan=await bindings.planning.plan(...args)
-      if(a)check(plan&&plan.permitId===a.permitId&&plan.permitRevision===a.permitRevision)
+      check(plan&&plan.permitId===a.permitId&&plan.permitRevision===a.permitRevision)
       return plan
     }},
     async retain(tx,keys){
-      if(a)check(keys.length===3&&keys.every(k=>k.campaignId===a.campaignId)&&
+      check(keys.length===3&&keys.every(k=>k.campaignId===a.campaignId)&&
         keys.some(k=>k.kind==='assignment'&&k.dealId===a.dealId&&k.salesRequestId===a.salesRequestId&&k.requestId===a.requestId)&&
         keys.some(k=>k.kind==='rights'&&k.permitId===a.permitId&&k.permitRevision===a.permitRevision)&&
         keys.some(k=>k.kind==='quota'&&k.requestId===a.requestId&&k.expenseId===a.revisedExpense.evidenceId&&

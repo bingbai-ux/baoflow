@@ -16,6 +16,7 @@ import { AgentExercise } from '../../src/lib/growth/engine'
 import type { DraftAssignment } from '../../src/lib/growth/job-store'
 import type { openCrmDraft } from './growth-crm-save'
 import type { ExerciseDB } from './growth-archive'
+import { reviewAppointment } from './growth-creative-appointment'
 import { verifyStaffLibrary } from './growth-library-pg'
 import { verifyAdoptedOutcome } from './growth-outcome-pg'
 import { prepareCreativeQuota } from './growth-quota-pg'
@@ -52,6 +53,7 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
 
   let records:AssignedCreative['records']
   let approval:AssignedCreative['approval']
+  let appointment:ReturnType<typeof reviewAppointment>|undefined
   let quota:Awaited<ReturnType<typeof prepareCreativeQuota>>|undefined
   const initial={assignment,event,writerLogin}
   const original={dealId,operator:reviewer,campaignId,campaignRevision:1,rootId:requestId,
@@ -172,7 +174,8 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
     }}
     const worker=connectCreativeService(session,host,dealId,identify,roster)
     if(!revise||edition===initial||expected.actorId!==reviewer.actorId)return worker
-    const issuer=host.quota?{dealId,invalidated,service:{...host,quota:host.quota}}:null
+    const issuer=host.quota&&appointment?
+      appointment.bind({dealId,invalidated,service:{...host,quota:host.quota}}):null
     const source=createIssuedReviewSource(async(login,selected)=>
       login.actor===reviewer.actorId&&selected===dealId?{session,read:()=>issuer}:null,identify)
     const route=caseRecheck(dealId,reviewer.actorId,source,identify)
@@ -244,6 +247,9 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       const revisedExpense=await quota.verify(write)
       assert.deepEqual([initialExpense.amountJpy,revisedExpense.amountJpy],[63,42])
       assert.notEqual(initialExpense.evidenceId,revisedExpense.evidenceId)
+      appointment=reviewAppointment({dealId,campaignId,ownerId:sales.actorId,reviewerId:reviewer.actorId,
+        directorId:director.actorId,salesRequestId:next.requestId,requestId:revisedId,
+        permitId,permitRevision:permit.revision,initialExpense,revisedExpense})
       const edited=await write().desk.open(dealId)
       assert.ok(edited.state==='returned'&&edited.version&&edited.action==='resubmit'&&
         edited.submittedRevision===lead.version&&edited.draftRevision===current.lead.version)
@@ -259,10 +265,12 @@ export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
       assert.equal((await write().desk.save(dealId,pending.version,adopt)).state,'hold')
       const opened=await review().recheck(dealId)
       assert.ok(opened.state==='review'&&opened.text===pending.text&&opened.previous===pending.correction.note)
+      await appointment.verify(review,opened)
       const outcome=exercise?await exercise(dealId,review):'adopted'
       if(!exercise)assert.deepEqual(await review().decideRevision(dealId,opened.stamp,opened.version,accepted),
         {state:'adopted',stamp:opened.stamp})
       assert.ok(outcome==='held'||outcome==='adopted')
+      await appointment.saved(review,opened.stamp,outcome)
       for(const desk of [write().desk,review(),connection(manager,director,updated).desk]){
         const view=await desk.open(dealId)
         assert.ok(view.state===outcome&&view.history&&view.adoptedRevision===(outcome==='held'?null:current.lead.version)&&
