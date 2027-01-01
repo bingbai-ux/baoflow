@@ -4,7 +4,8 @@ import { PGlite } from '@electric-sql/pglite'
 import { createClient } from '@supabase/supabase-js'
 import { emptyBasket, readBasket, repeatSelection, saveBasket } from '../src/lib/commerce/cart-store'
 import { confirmCheckout, reviewCart, selectLine } from '../src/lib/commerce/checkout'
-import { bindCustomerReorder, readCustomerReorderReceipt, type CustomerReorderTransact } from '../src/lib/commerce/customer-reorder'
+import { bindCustomerReorder, bindIssuedCustomerReorder, readCustomerReorderReceipt,
+  type CustomerReorderTransact } from '../src/lib/commerce/customer-reorder'
 import { readDeliveredSource } from '../src/lib/commerce/delivered-source'
 import { reviewFingerprint, type CheckedDraft } from '../src/lib/commerce/draft'
 import type { HistoryTransaction, IssuedReceipt } from '../src/lib/commerce/history'
@@ -287,7 +288,8 @@ async function prepare(port:ReorderPort){
 
 function issuingCase(db:PGlite){
   const {state,shop,records,basis,signed,x}=customer()
-  const fault={rollback:false,wrongProof:false,missing:false,disabled:false,conflict:false}
+  const fault={rollback:false,wrongProof:false,missing:false,disabled:false,conflict:false,
+    cancelled:false,unavailable:false}
   const transact:CustomerReorderTransact=async(owner,sourceId,run)=>{
     assert.deepEqual([owner,sourceId],[buyer,deal])
     let wrote=false
@@ -295,7 +297,12 @@ function issuingCase(db:PGlite){
       issueWithDraft:fault.disabled?undefined:true,failBeforeCommit:fault.rollback})
     const result=await assigned(tx=>run({
       ...tx,source:'synthetic',records,basis:async()=>basis,agreedLine:async()=>signed,offer:async()=>shop.offer,
-      readIssued:fault.missing?undefined:fault.conflict?async()=>({count:1,rows:[]}):tx.readIssued,
+      readIssued:fault.missing || !tx.readIssued?undefined:async(...args)=>{
+        if(fault.conflict)return {count:1,rows:[]}
+        if(fault.unavailable)return null
+        const found=await tx.readIssued!(...args)
+        return found && fault.cancelled?{...found,rows:found.rows.map(row=>({...row,status:'cancelled' as const}))}:found
+      },
       save:async(draft,issued)=>{
         state.saves++
         await tx.save(draft,issued && fault.wrongProof?{...issued,proof:'0'.repeat(64)}:issued)
@@ -306,10 +313,62 @@ function issuingCase(db:PGlite){
     if(wrote && state.loseReply)throw Error('synthetic reply loss')
     return result
   }
-  return {state,fault,original:[x,records,basis,signed,shop],
-    open:()=>bindCustomerReorder(()=>state.connected.db,deal,transact),
+  return {state,fault,x,original:[x,records,basis,signed,shop],
+    open:()=>bindIssuedCustomerReorder(()=>state.connected.db,deal,transact),
     receipt:()=>readCustomerReorderReceipt(()=>state.connected.db,deal,transact)}
 }
+
+test('受付の同時保存が必須の接続。設定欠落や本人確認を待つ間の取消・読取不能で下書きを残さない',async t=>{
+  for(const fault of ['disabled','missing','cancelled','unavailable'] as const)await t.test(fault,async()=>{
+    const db=new PGlite()
+    try{
+      await prepareCase(db)
+      const c=issuingCase(db),port=c.open(),before=structuredClone(c.original)
+      if(fault==='disabled' || fault==='missing'){
+        c.fault[fault]=true
+        assert.equal((await port.inspect()).state,'blocked')
+        assert.equal(c.state.saves,0)
+      }else{
+        const {intent,confirmation,pending}=await prepare(port)
+        c.state.connected=local(c.x,(_,name,n)=>{
+          if(name==='user' && n===2 && c.state.saves===1)c.fault[fault]=true
+        })
+        const response=await port.accept(intent,confirmation)
+        assert.equal(c.fault[fault],true)
+        assert.equal(response.state,'blocked')
+        assert.equal(await port.status(pending.requestId),null)
+        assert.equal(c.state.saves,1)
+      }
+      assert.deepEqual((await db.query('select request_id from exercise_review')).rows,[])
+      assert.deepEqual(await c.receipt(),{state:'held'})
+      assert.deepEqual(c.original,before)
+    }finally{await db.close()}
+  })
+})
+
+test('同時保存の接続で1組だけ確定。同番号と別番号の再送は保存せず、再ログインで同じ控えを確認',async t=>{
+  const db=new PGlite()
+  t.after(()=>db.close())
+  await prepareCase(db)
+  const c=issuingCase(db),port=c.open(),before=structuredClone(c.original)
+  const {intent,confirmation,pending,issued}=await prepare(port)
+  const expected={state:'review',requestId:intent.requestId,dealId:caseId,fingerprint:confirmation.fingerprint}
+  assert.deepEqual(await port.accept(intent,confirmation),expected)
+  assert.equal((await port.accept(intent,confirmation)).state,'blocked')
+  assert.deepEqual(await port.status(pending.requestId),expected)
+  const fresh=issuingCase(db)
+  assert.deepEqual(await fresh.receipt(),expected)
+  assert.deepEqual(await fresh.open().recover(pending),expected)
+  const again=fresh.open(),next=await prepare(again)
+  assert.notEqual(next.intent.requestId,intent.requestId)
+  assert.equal((await again.accept(next.intent,next.confirmation)).state,'blocked')
+  assert.deepEqual([c.state.saves,fresh.state.saves],[1,0])
+  const {rows}=await db.query<{draft:CheckedDraft;issued:IssuedReceipt}>('select draft,issued from exercise_review')
+  assert.equal(rows.length,1)
+  assert.equal(rows[0].draft.requestId,issued.requestId)
+  assert.deepEqual(rows[0].issued,{...issued,actorId:actor,clientId:company,sourceId:deal,dealId:caseId,status:'accepted'})
+  assert.deepEqual(c.original,before)
+})
 
 test('担当側で下書きと受付を同時保存。失敗は両方取消、応答消失後に再接続して元案件だけで照会',async t=>{
   let db=new PGlite()
@@ -317,7 +376,7 @@ test('担当側で下書きと受付を同時保存。失敗は両方取消、�
   await prepareCase(db)
   const read=async()=> (await db.query<{draft:CheckedDraft;issued:IssuedReceipt}>(
     'select draft,issued from exercise_review order by request_id')).rows
-  for(const fault of ['rollback','wrongProof','missing','conflict','disabled','expired'] as const)
+  for(const fault of ['rollback','wrongProof','missing','conflict','disabled','expired','unavailable'] as const)
     await t.test(fault,async()=>{
       const c=issuingCase(db),port=c.open(),before=structuredClone(c.original)
       const {intent,confirmation}=await prepare(port)
@@ -325,7 +384,7 @@ test('担当側で下書きと受付を同時保存。失敗は両方取消、�
       else c.fault[fault]=true
       if(fault==='rollback')await assert.rejects(port.accept(intent,confirmation),/再送せず/)
       else assert.equal((await port.accept(intent,confirmation)).state,fault==='expired'?'quote':'blocked')
-      assert.equal(c.state.saves,['missing','conflict','disabled'].includes(fault)?0:1)
+      assert.equal(c.state.saves,['missing','conflict','disabled','unavailable'].includes(fault)?0:1)
       assert.deepEqual(await read(),[])
       assert.deepEqual(c.original,before)
     })
@@ -334,6 +393,11 @@ test('担当側で下書きと受付を同時保存。失敗は両方取消、�
   pending.proof='0'.repeat(64)
   c.state.loseReply=true
   await assert.rejects(port.accept(intent,confirmation),/再送せず/)
+  assert.equal((await port.accept(intent,confirmation)).state,'blocked')
+  c.fault.unavailable=true
+  assert.equal(await port.status(intent.requestId),null)
+  assert.deepEqual(await c.receipt(),{state:'held'})
+  c.fault.unavailable=false
   const saved=await read()
   assert.equal(saved.length,1)
   assert.deepEqual(saved[0].issued,{...issued,actorId:actor,clientId:company,sourceId:deal,dealId:caseId,status:'accepted'})

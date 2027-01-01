@@ -204,8 +204,12 @@ async function saveIssued(tx:HistoryTransaction,owner:ClientScope,sourceId:strin
   const proof=await comparison(historyReview,binding,requestId,fingerprint)
   await tx.save(structuredClone(draft),{actorId:owner.actorId,clientId:owner.clientId,sourceId,
     dealId,status:'accepted',requestId,proof})
-  if(!same(draft,await tx.byRequest(requestId)) ||
-    !same({requestId,proof},await issuedProof(tx,owner,sourceId,dealId)))throw new HistoryChanged(denied)
+  const verify=async()=>{
+    if(!same(draft,await tx.byRequest(requestId)) ||
+      !same({requestId,proof},await issuedProof(tx,owner,sourceId,dealId)))throw new HistoryChanged(denied)
+  }
+  await verify()
+  return verify
 }
 
 // Read only, from the newly authenticated transaction. A missing original,
@@ -307,6 +311,7 @@ export async function reviewHistory(transact:HistoryTransact, sourceId:string, p
   const recipient=(mode:'accept'|'receipt',historyReview:string,lines:readonly LineSelection[])=>draftReceiver(run=>transact(async tx=>{
     if(mode==='accept') preparedId=undefined
     let stagedId:string|undefined
+    let verifyIssued:(()=>Promise<void>)|undefined
     const result=await run({
       current:async()=>{
         if(mode==='receipt'){
@@ -336,11 +341,17 @@ export async function reviewHistory(transact:HistoryTransact, sourceId:string, p
       bySelection:(id,key)=>tx.bySelection(id,key),
       save:async draft=>{
         const row={...draft,historyReview}
-        if(issueWithDraft)await saveIssued(tx,owner,sourceId,target,binding,row)
+        if(issueWithDraft)verifyIssued=await saveIssued(tx,owner,sourceId,target,binding,row)
         else await tx.save(row)
         stagedId=draft.requestId
       },
     })
+    // A change while waiting for the final login and document checks must
+    // roll back both staged records before this attempt can yield a receipt.
+    if(verifyIssued && tx.confirmDelivery){
+      await tx.confirmDelivery()
+      await verifyIssued()
+    }
     // Callback completion only enables a lookup. After a rollback a later
     // draft with the same request number must carry a different issuer.
     if(stagedId && isRecord(result,['state','requestId','dealId','fingerprint']) &&

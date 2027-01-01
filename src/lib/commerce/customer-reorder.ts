@@ -131,7 +131,7 @@ function assignedSession(client:()=>Database,sourceId:string,transact:CustomerRe
       // Keep the normal check at transaction exit for all other operations.
       let confirmed=false
       txHistory.confirmDelivery=async()=>{
-        await visible.confirm(client)
+        try{await visible.confirm(client)}catch{throw new HistoryChanged(blocked)}
         confirmed=true
       }
       // Do not map an unknown save outcome to a refusal. The issuer must
@@ -162,8 +162,17 @@ export async function readCustomerReorderReceipt(client:()=>Database,sourceId:st
   }catch{return held}
 }
 
-// The only browser inputs are those of the existing ReorderPort. Identity,
-// staff originals, draft storage and authority remain on the server.
+// Server entry for paired issuance. Check every transaction, including a new
+// inspection. Never enable the feature on behalf of an unconfigured adapter.
+export function bindIssuedCustomerReorder(client:()=>Database,sourceId:string,transact:CustomerReorderTransact):ReorderPort {
+  return bindCustomerReorder(client,sourceId,(owner,id,run)=>transact(owner,id,tx=>{
+    requireMatch(tx.issueWithDraft===true && typeof tx.readIssued==='function' && typeof tx.save==='function')
+    return run(tx)
+  }))
+}
+
+// Keep the older isolated draft-only exercises on this binding. The only
+// browser inputs are those of the existing ReorderPort.
 export function bindCustomerReorder(client:()=>Database,sourceId:string,transact:CustomerReorderTransact):ReorderPort {
   let port:ReorderPort|undefined
   let loading=false,lookupOnly=false
