@@ -298,8 +298,20 @@ function sameRows(expected:readonly unknown[],rows:readonly unknown[]){
     stableSnapshot(rows.map(stableSnapshot).sort())
 }
 
+// Compare independently checked journal batches, including the close in
+// force today. The receipt projection retains the earlier, at-entry mapping.
+// Row order is not evidence of a change to an approval or correction.
+export function cashJournalDigest(proof:Parameters<typeof reconcilePostings>[4]){
+  const versions=proof.statements.flatMap(row=>row.versions.map(v=>digest([row.statementId,row.bankVersion,v])))
+  const changes=(proof.corrections??[]).map(digest)
+  return digest([proof.key,proof.asOf,proof.officeId,proof.closedThrough,versions.sort(),changes.sort()])
+}
+
 export type InvoiceCredits=Readonly<{
   fundingId:string;officeId:string;credits:readonly CashPosting[]
+  // Supplied by the split bank and journal reader after approval checks.
+  // Existing combined receipts carry no separate closing authority.
+  journalDigest?:string
 }>
 type CaseCheck=ReturnType<Awaited<ReturnType<typeof beginReceiptCheck>>['binding']> & {
   received?:InvoiceCredits & {revision:number}
@@ -411,13 +423,15 @@ async function currentJournals(c:CaseCheck,data:CashCase,records:ClosingRecords,
     for(const row of proof.statements)for(const v of row.versions){
       check(!approvals.has(v.approvalId),reason)
       approvals.add(v.approvalId)
-      stamps.push(digest([key,row.statementId,row.bankVersion,v]))
     }
     for(const change of proof.corrections??[]){
       check(!changes.has(change.evidenceId),reason)
       changes.add(change.evidenceId)
-      stamps.push(digest(change))
     }
+    const stamp=cashJournalDigest(proof)
+    if(key.kind==='customer-receipt'&&c.received?.journalDigest!==undefined)
+      check(c.received.journalDigest===stamp,reason)
+    stamps.push(stamp)
     signals.push(proof.invalidated)
   }
   await review({...scope,...c.invoiceKey,kind:'customer-receipt',revision:collections.revision},

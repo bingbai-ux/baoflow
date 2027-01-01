@@ -5,7 +5,7 @@ import { todayInJapan } from '../process/stages'
 import { readTodaysCaseCollections, type CaseCollectionSource, type CollectionEvidence } from './case-collections'
 import type { CaseFundingResolver } from './customer-receipts'
 import type { BankMatch } from './collections'
-import type { CashPosting, InvoiceCredits } from './cash-position'
+import { cashJournalDigest, type CashPosting, type InvoiceCredits } from './cash-position'
 import { createJournalApprovals, reconcilePostings, type ClosingRecords } from './closing-records'
 
 type Book=NonNullable<Awaited<ReturnType<ProviderCollectionReader['originals']>>>
@@ -45,7 +45,7 @@ export interface CollectionBankRecords {
   }>)|null>}
   accounting:{journals(key:Key,day:string):Promise<(Edition & Readonly<{
     bankEvidenceId:string;bankRevision:number;collectionRevision:number
-    account:InvoiceCredits;history:Statements['history']
+    account:Omit<InvoiceCredits,'journalDigest'>;history:Statements['history']
   }>)|null>}
   closing:ClosingRecords
 }
@@ -101,7 +101,8 @@ export function bindCollectionBank(records:CollectionBankRecords|null):Collectio
       })
       const invalidated=AbortSignal.any([statement.invalidated,ledger.invalidated,approval.invalidated])
       const current=()=>active()&&!invalidated.aborted&&stableSnapshot(statement)===bankStamp&&stableSnapshot(ledger)===ledgerStamp
-      return current()?{key,asOf:day,revision,account:{...account,credits:receipts},history,invalidated,current}:null
+      const journalDigest=cashJournalDigest(approval)
+      return current()?{key,asOf:day,revision,account:{...account,credits:receipts,journalDigest},history,invalidated,current}:null
     }catch{return null}
   }}
 }

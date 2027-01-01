@@ -1042,8 +1042,18 @@ test('O09/C05 | 同一請求の入金仕訳と残高のみ管理者照会に接�
   let providerTime=Date.parse('2027-01-09T14:59:59.999Z'),bankReads=0
   const record={...issued,complete:true as const}
   const entries=collections.requests.map(r=>({requestId:r.requestId,match:collections.sources.bank.match(r)}))
+  // The invoice can receive a separately issued copy in a different
+  // statement order. A replaced decision with unchanged amounts is not it.
+  let replaced=false
+  const closing:ClosingRecords={...base.closing,async approvals(key,day){
+    const original=await base.closing.approvals(key,day)
+    if(!original)return null
+    const statements=[...original.statements].reverse()
+    if(replaced)statements[0]={...statements[0],versions:statements[0].versions.map(v=>({...v,approvalId:'reissued'}))}
+    return {...original,statements}
+  }}
   const records={
-    provider:{...receipts.provider,nowMs:()=>providerTime},funding:owners.funding,closing:base.closing,
+    provider:{...receipts.provider,nowMs:()=>providerTime},funding:owners.funding,closing,
     bank:{async credits(){
       bankReads++
       return {...record,evidenceId:'bank-export',credits:credits.map(row=>{
@@ -1074,6 +1084,9 @@ test('O09/C05 | 同一請求の入金仕訳と残高のみ管理者照会に接�
   const matched=await today(dealId)
   assert.deepEqual(matched,joined)
   assert.equal(bankReads,1)
+  replaced=true
+  separate(await today(dealId))
+  replaced=false
   assert.equal(await render(records),before)
   const shared=renderToStaticMarkup(await SettlementCheck({db,dealId,
     source:currentCollectionSource(records),supplierRecords:()=>null}))
