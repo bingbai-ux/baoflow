@@ -74,7 +74,7 @@ function exerciseSources({ref,orderId,order,salesId,buyerId,from,through,cutoff,
 async function checkDeclaration({scope,purchase,records,supply,staff,colleague,client,live=false}){
   const {randomUUID}=await import('node:crypto')
   const {readUsageStatement}=await import('../src/lib/commerce/usage.ts')
-  const {bindBuyerUsage}=await import('../src/lib/commerce/usage-owner.ts')
+  const {createBuyerUsageAction}=await import('../src/lib/commerce/usage-owner.ts')
   const {issuedPurchaseSupply}=await import('../src/lib/finance/supply-records.ts')
   const {clientId,orderId,salesId,dealId,asOf,from,itemId}=purchase
   const {record:{master}}=await records.catalog(purchase)
@@ -133,7 +133,19 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
     writes++
     if(loseReply){loseReply=false;throw Error('Synthetic lost declaration acknowledgement')}
   }}
-  const buyer=bindBuyerUsage(client,master,issuer)
+  // Resolve the published item with the customer session on every request.
+  // The stock owner still uses the private declaration, never the browser reply.
+  const buyer=createBuyerUsageAction(async()=>client,{sku,specRevision,packingRevision},{
+    async offer(owner,item){
+      if(!same(scope,owner)||!same(item,{sku,specRevision}))return null
+      const entry=await records.catalog(purchase)
+      return entry.invalidated.aborted?null:entry.record.offer
+    },
+  },issuer)
+  function visible(view,usage){
+    check(view.state==='read'&&/^[a-f0-9]{64}$/.test(view.version)&&
+      same(view,{state:'read',unit,version:view.version,usage}),'buyer response contains only original input, unit and version')
+  }
   const authority={...consent,salesId,itemId,locationId:plan.locationId,allSitesPool:true}
   // The receiver retains the edition it authorised independently. It does
   // not re-authorise an updated declaration based on the new read.
@@ -151,25 +163,26 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
   const read=(approved,db=staff)=>supply(db,dealId,orderId,from,approved)
   const held=answer=>check(same(answer,{state:'held'}),'revoked or stale declaration withheld')
   const share=(period,text)=>({kind:'share',agreed:true,usage:{period,text}})
-  const initial=await buyer.read()
-  check(initial.state==='read'&&initial.expected.revision===0&&initial.current===null&&
-    await readUsageStatement(scope,master,customer)===null,'optional use starts without a quantity')
+  const initial=await buyer({kind:'read'})
+  visible(initial,null)
+  check(state.expected.revision===0&&await readUsageStatement(scope,master,customer)===null,
+    'optional use starts without a quantity')
   const command=share('day','10')
   if(live){
-    held(await buyer.change(initial.expected,{...command,agreed:false}))
+    held(await buyer({...command,version:initial.version,agreed:false}))
     const {readOrderStockByPurchase}=await import('../src/lib/finance/delivery-balance.ts')
     const order=await readOrderStockByPurchase(staff,dealId,orderId,asOf)
     check(writes===0&&state.current===null&&order.state==='read'&&order.ordered===100&&
       order.direct.accepted===60&&order.stock.onHand===30,'existing purchase independent of optional declaration')
   }
-  let saved=await buyer.change(initial.expected,command)
+  let saved=await buyer({...command,version:initial.version})
   if(live){
     check(saved.state==='recheck'&&writes===1,'lost acknowledgement after one save')
-    check((await buyer.change(initial.expected,command)).state==='recheck'&&writes===1,'no blind retry')
-    saved=await buyer.read()
+    saved=await buyer({kind:'read'})
   }
-  check(saved.state==='read'&&saved.expected.revision===1&&saved.current?.period==='day'&&
-    same(saved.current,state.current)&&writes===1,'same saved edition on buyer lookup')
+  visible(saved,command.usage)
+  check(saved.version!==initial.version&&state.expected.revision===1&&writes===1,'one edition on buyer lookup')
+  held(await buyer({kind:'withdraw',version:initial.version}))
   const daily=approval(state.current)
   const before=consulted
   held(await read(daily,colleague))
@@ -191,17 +204,18 @@ async function checkDeclaration({scope,purchase,records,supply,staff,colleague,c
     return [p.stockoutOn,p.reorderBy,p.quantity]
   }
   const first=await confirmed(daily,1,10)
-  const revised=await buyer.change(saved.expected,share('month','300'))
-  check(revised.state==='read'&&revised.expected.revision===2&&revised.current?.period==='month'&&
-    same(revised.current,state.current)&&writes===2,'revised declaration independently stored')
+  const revised=await buyer({...share('month','300'),version:saved.version})
+  visible(revised,{period:'month',text:'300'})
+  check(saved.version!==revised.version&&state.expected.revision===2&&writes===2,
+    'revised declaration independently stored')
   held(await read(daily))
   const monthly=approval(state.current)
   check(first[0]&&same(first,await confirmed(monthly,30,300)),'one rate across two independently approved editions')
-  const withdrawn=await buyer.change(revised.expected,{kind:'withdraw'})
+  const withdrawn=await buyer({kind:'withdraw',version:revised.version})
+  visible(withdrawn,null)
   held(await read(monthly))
-  check(withdrawn.state==='read'&&withdrawn.current===null&&withdrawn.expected.revision===3&&
-    state.current===null&&writes===3,'no retained customer quantity after withdrawal')
-  if(live)console.log('PASS HQ buyer usage / optional, existing PO unchanged. In-memory save, lost reply, one edition on lookup, revised then withdrawn.')
+  check(state.expected.revision===3&&state.current===null&&writes===3,'no retained customer quantity after withdrawal')
+  if(live)console.log('PASS HQ buyer usage / public edition only, existing PO unchanged. In-memory save, lost reply, one edition on lookup, revised then withdrawn.')
   console.log(live?'PASS HQ same-day declaration / 40 received, 10 posted, 30 available. 10/day = 300/month, prior close unknown. Review only.':
     'PASS HQ declared supply / signed-in buyer, shared 30 units, 10/day = 300/month, dispatch 10 kept separate. Withdrawn or stale held.')
 }
