@@ -1,14 +1,15 @@
 diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creative-pg.ts
 --- a/tests/fixtures/growth-creative-pg.ts
 +++ b/tests/fixtures/growth-creative-pg.ts
-@@ -9,5 +9,5 @@
+@@ -9,6 +9,6 @@
  import { createCreativeLibrary, type CreativeLibraryRecords } from '../../src/lib/growth/creative-library'
  import { connectCreativeService, type AssignedCreative } from '../../src/lib/growth/creative-owner'
+ import { creativeTicket } from '../../src/lib/growth/creative-receipt'
 -import { caseRecheck, createIssuedReviewSource } from '../../src/lib/growth/creative-recheck'
 +import { connectIssuedCreativeService, type CreativeIssuer } from '../../src/lib/growth/creative-issuer'
  import type { RecoveryRoster } from '../../src/lib/growth/creative-recovery'
  import { checkCreativeCommit, type CreativeSession } from '../../src/lib/growth/creative-transaction'
-@@ -29,5 +29,9 @@
+@@ -30,5 +30,9 @@
 
  export async function exerciseCreativeCase(db:ExerciseDB,sample:Sample,
 -  writerLogin:Identify,reviewLogin:Identify,directorLogin:Identify,revise=false){
@@ -19,25 +20,34 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
 +  assert.ok(!revise&&worker)
    const start=await databaseTime(db)
    const {left,right,choice}=await pair(start)
-@@ -97,8 +101,9 @@
+@@ -99,17 +103,18 @@
      }
      let finished=false,closed=false
 +    const backend=quota?worker.backend():db
      const session:CreativeSession={
        async query<T>(sql:string,args?:unknown[]){
          assert.ok(!closed)
+         // Only the owner CRM read needs the uncommitted #9 agreement.
+         // The archive, assignment and job readers keep their original lease.
+         if(crm&&sql.includes('order_agreements')){
+           assert.ok(sql.includes('from sales_lead_queue q')&&sql.includes('left join order_agreements a'))
+           const {lead,requestId,evidenceVersion}=assignment.target
+           assert.deepEqual(args,[sales.actorId,'sales',requestId,dealId,lead.contactId,lead.leadId,
+             lead.clientId,lead.version,evidenceVersion])
+           return crm.query<T>(sql,args)
+         }
 -        const result=await db.query<T>(sql,args)
 +        const result=await backend.query<T>(sql,args)
          if(sql.includes('bao_jobs.finish('))finished=true
          return result
-@@ -106,5 +111,5 @@
+@@ -117,5 +122,5 @@
        async exec(command){
          assert.ok(!closed)
 -        await db.exec(command)
 +        await backend.exec(command)
          active=command==='begin isolation level read committed'
          committed=command==='commit'
-@@ -175,16 +180,9 @@
+@@ -186,16 +191,9 @@
        return {campaign,event,assignment,record,product,policy:pilot,invalidated:pin?.signal??invalidated}
      }}
 -    const worker=connectCreativeService(session,host,dealId,identify,roster)
@@ -59,7 +69,7 @@ diff --git a/tests/fixtures/growth-creative-pg.ts b/tests/fixtures/growth-creati
 +    return connectIssuedCreativeService(session,dealId,()=>issued,identify)
    }
 
-@@ -205,6 +203,9 @@
+@@ -216,6 +214,9 @@
 
    const engine=new AgentExercise(pilot),retry=new AgentExercise(pilot)
 +  await worker.prepare({dealId,campaignRevision:1,rootId:requestId,ownerId:sales.actorId,

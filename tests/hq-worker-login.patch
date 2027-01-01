@@ -8,14 +8,7 @@ diff --git a/tests/growth-postgres.integration.mjs b/tests/growth-postgres.integ
 +const {withAssignedWorkers}=await import('./hq-creative-dispatch.mjs')
  const workflowOnly=assignedOnly||(process.argv.length===3&&process.argv[2]==='--sales-workflow')
  if((process.argv.length!==2&&!workflowOnly&&!evidenceOnly) || process.env.BAO_TEST_STACK!=='isolated')
-@@ -1050,5 +1052,5 @@
- }
-
--async function caseWorkflow(left,right,crm,writer,sample,another,signIn,signInReviewer,signInDirector){
-+async function caseWorkflow(openSession,left,right,crm,writer,sample,another,signIn,signInReviewer,signInDirector){
-   const {workflowStore}=require('./fixtures/growth-workflow.ts')
-   const {paperCup}=require('./fixtures/standard-cup.ts')
-@@ -1219,5 +1221,6 @@
+@@ -1245,5 +1247,6 @@
        step=creativeRevision?'case / original creative returned for revision':
          'case / creative admission, independent adoption and original receipt'
 -      const first=await exerciseCreativeCase(left,sample,operator.identify,independent.identify,manager.identify,creativeRevision)
@@ -23,10 +16,3 @@ diff --git a/tests/growth-postgres.integration.mjs b/tests/growth-postgres.integ
 +        exerciseCreativeCase(left,sample,operator.identify,independent.identify,manager.identify,creativeRevision,worker))
        if(creativeRevision){
          assert.equal(typeof first.resume,'function')
-@@ -1693,5 +1696,5 @@
-     await first.sql('reset role')
-     if(scenario==='workflow'){
--      await caseWorkflow(left,right,crm,writer,sample,another,signIn,signInReviewer,signInDirector)
-+      await caseWorkflow(()=>session(project),left,right,crm,writer,sample,another,signIn,signInReviewer,signInDirector)
-       return
-     }
