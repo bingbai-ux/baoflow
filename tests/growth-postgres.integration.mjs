@@ -6,6 +6,7 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname } from 'node:path'
 import { createInterface } from 'node:readline'
+import { mock } from 'node:test'
 
 if(process.argv.length!==2 || process.env.BAO_TEST_STACK!=='isolated')
   throw Error('Use only the dedicated BAO test VM without arguments')
@@ -494,11 +495,48 @@ async function stoppedBeforeAcknowledgement(project){
   }finally{await reopened.close()}
 }
 
+// Exercise the real COMMIT first. Advance only the caller's elapsed time
+// before returning the transaction result. No sleep, SQL clock changes or
+// fabricated driver error. A rolled-back verdict must not trigger a delay.
+async function lateDesk(left,crm,writer,sample,otherReceipt){
+  let elapsed=0
+  const pending=[]
+  const now=performance.now.bind(performance)
+  const timer=mock.method(performance,'now',()=>now()+elapsed)
+  const delayed={...left,async transaction(run){
+    let stage
+    const result=await left.transaction(tx=>run({async query(sql,params){
+      const response=await tx.query(sql,params)
+      if(sql.startsWith('update test_growth.drafts set units='))stage='draft'
+      if(sql.startsWith('update test_growth.drafts set assessment='))stage='review'
+      if(sql.startsWith('update test_growth.drafts set handed_at='))stage='handoff'
+      if(sql==='rollback to savepoint growth_permission')stage=undefined
+      return response
+    }}))
+    // exerciseConnection.transaction has awaited psql's COMMIT at this point.
+    if(stage){
+      pending.push(stage)
+      elapsed+=pilot.timeoutMs+1
+    }
+    return result
+  }}
+  try{
+    await assignedDesk(delayed,crm,writer,sample,{async late(stage,expected){
+      step='CRM desk second backend after late '+stage+' acknowledgement'
+      assert.deepEqual(pending,[stage])
+      pending.length=0
+      assert.deepEqual(await otherReceipt(),expected)
+    }})
+    assert.deepEqual(pending,[])
+    assert.equal(elapsed,3*(pilot.timeoutMs+1))
+  }finally{timer.mock.restore()}
+}
+
 // Synthetic login and review assignment only. The existing second backend
 // runs #9 as authenticated for each actor. The first keeps the sales uid
 // and the fixture's private archive privileges, never granted to either user.
 // No production assignment source or staff login is exercised here.
-async function assignedDesk(left,crm,writer,sample,interrupt){
+async function assignedDesk(left,crm,writer,sample,{interrupt,late}={}){
   const before=calls
   const {event,target,evidence,receipt}=sample
   const {lead,dealId}=target
@@ -533,6 +571,7 @@ async function assignedDesk(left,crm,writer,sample,interrupt){
   const restricted={canContact:false,canOrder:false}
   const saved={...restricted,state:'saved',next:null}
   const hold=reason=>({...restricted,state:'hold',reason,next:null})
+  const acknowledgement=late?hold('unavailable'):saved
   const worker=createSalesDesk({...services,claimed},seller)
   const inbox=createCaseInbox(services,seller)
   const review=createCaseInbox(services,login(reviewer))
@@ -567,14 +606,15 @@ async function assignedDesk(left,crm,writer,sample,interrupt){
     return
   }
   step='CRM desk prepares the existing claim once'
-  assert.deepEqual(await worker.prepareAssigned(request),saved)
-  assert.deepEqual(await worker.prepareAssigned(request),hold('existing'))
+  assert.deepEqual(await worker.prepareAssigned(request),acknowledgement)
+  if(!late)assert.deepEqual(await worker.prepareAssigned(request),hold('existing'))
   assert.equal(calls,before+1)
   const initial=await receipt(left)
   const {draft}=initial
   assert.ok(draft.text&&draft.requestId===request&&draft.writerId===sales.actorId)
   assert.deepEqual(initial,{draft,assessment:null,original:null,held:false,handed:null,
     status:'done',result:request,attempts:1,units:2})
+  if(late)await late('draft',initial)
   function version(view,state,next){
     const {draftVersion,revision}=view
     assert.match(draftVersion,/^[a-f0-9]{64}$/)
@@ -607,28 +647,33 @@ async function assignedDesk(left,crm,writer,sample,interrupt){
   assert.equal('text' in rejected,false)
   assert.deepEqual(await receipt(left),initial)
   step='CRM desk saves the independent verdict'
-  assert.deepEqual(await review.review(dealId,mark,accepted),saved)
+  assert.deepEqual(await review.review(dealId,mark,accepted),acknowledgement)
   assert.deepEqual([...readers],[reviewer.actorId])
   readers.clear()
   const approved=await receipt(left)
   assert.ok(Number.isSafeInteger(draft.at)&&Number.isSafeInteger(approved.original?.at)&&draft.at<=approved.original.at)
   assert.deepEqual(approved.original,{...accepted,requestId:request,reviewerId:reviewer.actorId,at:approved.original.at})
   assert.deepEqual(approved,{...initial,assessment:approved.original,original:approved.original})
+  if(late){
+    await late('review',approved)
+    assert.deepEqual(await inbox.status(dealId),{...restricted,state:'ready',next:'sales'})
+  }
   step='CRM desk sales handoff with the reviewed version'
   const ready=version(await inbox.open(dealId),'ready','sales')
   assert.notEqual(ready.draftVersion,mark.draftVersion)
-  assert.deepEqual(await inbox.handoff(dealId,mark),hold('verification'))
+  if(!late)assert.deepEqual(await inbox.handoff(dealId,mark),hold('verification'))
   assert.deepEqual(await receipt(left),approved)
-  assert.deepEqual(await inbox.handoff(dealId,ready),saved)
+  assert.deepEqual(await inbox.handoff(dealId,ready),acknowledgement)
   const done=await receipt(left)
   assert.ok(done.handed)
   assert.deepEqual(done,{...approved,handed:done.handed})
+  if(late)await late('handoff',done)
   step='CRM desk reopens without disclosing text or repeating the handoff'
   const reopened=createCaseInbox(services,seller)
   const handed={...restricted,state:'handed',next:null}
   assert.deepEqual(await reopened.status(dealId),handed)
   assert.deepEqual(await reopened.open(dealId),handed)
-  assert.deepEqual(await reopened.handoff(dealId,ready),hold('existing'))
+  if(!late)assert.deepEqual(await reopened.handoff(dealId,ready),hold('existing'))
   assert.deepEqual([...readers],[sales.actorId])
   assert.deepEqual(await receipt(left),done)
   assert.equal(calls,before+1)
@@ -751,7 +796,7 @@ async function crmWithdrawal(project,scenario='handoff'){
       // before another CRM read. Neither staff login gets archive access.
       const duplicate=scenario==='duplicate'
       let observed=false
-      await assignedDesk(left,crm,writer,sample,async pin=>{
+      await assignedDesk(left,crm,writer,sample,{interrupt:async pin=>{
         await second.sql('reset role')
         try{
           const other=await receipt(right)
@@ -770,15 +815,21 @@ async function crmWithdrawal(project,scenario='handoff'){
           // and its visibility are database-backed evidence in this fixture.
           return duplicate?pin:null
         }finally{await second.sql(actor)}
-      })
+      }})
       assert.equal(observed,true)
       assert.equal(await first.sql(total),'1|'+pilot.unitsPerCall+'|0')
       assert.equal(await first.sql("select count(*) from bao_jobs.work where status='done'"),'0')
       return
     }
-    if(scenario==='desk'){
+    if(scenario==='desk'||scenario==='lateDesk'){
       step='CRM desk reads the existing job and case'
-      await assignedDesk(left,crm,writer,sample)
+      if(scenario==='lateDesk'){
+        await lateDesk(left,crm,writer,sample,async()=>{
+          // Only the existing private fixture session can inspect the archive.
+          await second.sql('reset role')
+          try{return await receipt(right)}finally{await second.sql(actor)}
+        })
+      }else await assignedDesk(left,crm,writer,sample)
       assert.equal(await first.sql('select count(*) from bao_jobs.work'),'1')
       assert.equal(await first.sql(total),'1|2|1')
       return
@@ -942,3 +993,5 @@ await isolated(project=>crmWithdrawal(project,'duplicate'))
 console.log('PASS CRM first draft / same lead and revision enqueued on a second backend during staging. No completed job or regeneration. Reservation held for review.')
 await isolated(project=>crmWithdrawal(project,'desk'))
 console.log('PASS CRM desk: 2 backends, synthetic assignment and identity, authenticated CRM reads, one claim, one generation, 2 units. Revoked assignment rolled back. Independent review, internal handoff and text-free reopen verified. Sandbox removed.')
+await isolated(project=>crmWithdrawal(project,'lateDesk'))
+console.log('PASS CRM desk: 3 real commits followed by synthetic late acknowledgements. No success or content in replies. Same receipt on 2 backends, one generation, one verdict, one handoff, 2 units. Sandbox removed.')

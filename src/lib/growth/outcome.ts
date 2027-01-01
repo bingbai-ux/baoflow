@@ -161,10 +161,21 @@ function calculateOutcome(lead:LeadRef, facts:Outcome) {
 
 // A copied report is not permission to disclose a fee. Retain only a private
 // reader on live staff projections, and recheck the source on each disclosure.
-const partnerReaders=new WeakMap<object,()=>ReturnType<typeof calculateOutcome>>()
+const partnerReaders=new WeakMap<object,()=>ReturnType<typeof calculateOutcome>|null>()
 export function projectOutcome(lead:LeadRef,facts:Outcome){
+  // Different confirmations can yield the same amount and status. A
+  // historical result is bound to its evidence, not to the visible amount.
+  const authority=facts.referralAuthority
+  const stamp=stableRecord([lead,facts])
   const result=calculateOutcome(lead,facts)
-  if(result.referralStatus==='allocated')partnerReaders.set(result,()=>calculateOutcome(lead,facts))
+  if(result.referralStatus==='allocated'){
+    const same=()=>authority===facts.referralAuthority&&stamp===stableRecord([lead,facts])
+    partnerReaders.set(result,()=>{
+      if(!same())return null
+      const current=calculateOutcome(lead,facts)
+      return same()?current:null
+    })
+  }
   return result
 }
 
@@ -172,8 +183,13 @@ export function projectOutcome(lead:LeadRef,facts:Outcome){
 // Only a partner's own approved projection may leave that boundary.
 export function partnerShare(scope:PartnerScope, result:ReturnType<typeof projectOutcome>) {
   if(scope.role!=='partner'||result.referralStatus!=='allocated')return null
-  const current=partnerReaders.get(result)?.()
-  if(!current||stableRecord(current)!==stableRecord(result))return null
+  let current
+  try{current=partnerReaders.get(result)?.()}
+  catch{partnerReaders.delete(result);return null}
+  if(!current||stableRecord(current)!==stableRecord(result)){
+    partnerReaders.delete(result)
+    return null
+  }
   const match=current.shares.find(row=>row.active===true && row.partnerId===scope.partnerId &&
     row.actorId===scope.actorId && row.contractId===scope.contractId)
   if(!match)return null

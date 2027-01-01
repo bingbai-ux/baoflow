@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { PGlite } from '@electric-sql/pglite'
 import { CrmReadError } from '../src/lib/growth/crm'
-import { compareCrmReferral, readCrmReferral } from '../src/lib/growth/crm-referral'
-import { ReferralAuthority, type ReferralReview } from '../src/lib/growth/outcome'
+import { compareCrmReferral, readCrmAllocation, readCrmReferral } from '../src/lib/growth/crm-referral'
+import { ReferralAuthority, type Outcome, type ReferralReview } from '../src/lib/growth/outcome'
 import type { Source } from '../src/lib/leads/lead'
 import { facts, id, referralRecord, reviewer } from './fixtures/growth'
 import { prepareGrowthCrm } from './fixtures/growth-crm'
@@ -55,6 +55,96 @@ test('G03 | #9の案件だけで参照版と保留根拠を確認。紹介・代
       return reviewFor(c)
     }
     const held=(comparison:string)=>({status:'hold',terms:comparison,canContact:false,canOrder:false,canPay:false})
+
+    function assignment(review:Awaited<ReturnType<typeof reviewFor>>){
+      const {ref,lead,wonOn}=review
+      const row=facts.allocations[0]
+      const term={...row.term,starts_on:'2020-01-01',ends_on:'2099-12-31',created_at:review.entries[0].term.created_at}
+      const outcome:Outcome={...facts,ref,lead,wonOn,order:{...facts.order,...ref},
+        link:{...facts.link,lead_id:lead.leadId,lead_version:lead.version,client_id:lead.clientId,
+          deal_id:ref.dealId,agreement_id:ref.agreementId,seq:ref.seq},
+        allocations:[{...row,term}],...referralRecord(review)}
+      const recipient={role:'partner' as const,actorId:row.actorId,partnerId:row.partnerId,contractId:row.contractId}
+      return {recipient,facts:outcome}
+    }
+    const restricted={status:'hold',revision:1,canContact:false,canOrder:false,canPay:false}
+    for(const origin of ['agency','referral'] as const)
+      await check(origin+' | 審査と配分先が一致した版のみ返す。取消・同じ条件の再指定でも旧審査は失効',origin,async c=>{
+        const original=assignment(await assigned(c))
+        const read=(input=original)=>readCrmAllocation(db,sales,c.dealId,()=>input)
+        assert.deepEqual(await read(),restricted)
+        const {recipient,facts:outcome}=original
+        const [a]=outcome.allocations
+        for(const changed of [{actorId:id(910)},{partnerId:id(911)},{contractId:id(912)}])
+          assert.equal(await read({...original,recipient:{...recipient,...changed}}),null)
+        for(const changed of [{active:false},{eligibleJpy:1400},{confirmationId:id(914)},{actorId:id(915)}])
+          assert.equal(await read({recipient,facts:{...outcome,allocations:[{...a,...changed}]}}),null)
+        for(const changed of [{allocations:[]},{allocations:[a,facts.allocations[1]]},{referralAuthority:undefined},
+          {state:'cancelled' as const,bookedJpy:null},{referralReview:undefined}])
+          assert.equal(await read({recipient,facts:{...outcome,...changed}}),null)
+        assert.deepEqual(await read(),restricted)
+        await c.cancel()
+        let calls=0
+        assert.equal(await readCrmAllocation(db,sales,c.dealId,()=>{calls++;return original}),null)
+        assert.equal(calls,0)
+        await c.assign('1')
+        assert.equal(await read(),null)
+        const fresh=assignment({...await reviewFor(c),evidenceId:id(916)})
+        assert.deepEqual(await read(fresh),restricted)
+        await c.terms('including_repeats')
+        assert.equal(await read(fresh),null)
+      })
+    await check('読取中に独立した配分原本で同額の担当変更。新しい審査に旧担当は使えない','agency',async c=>{
+      const review=await assigned(c)
+      const original=assignment(review)
+      const changed={actorId:id(920),confirmationId:id(921)}
+      const replacement={recipient:{...original.recipient,actorId:changed.actorId},
+        facts:{...original.facts,allocations:[{...original.facts.allocations[0],...changed}],
+          ...referralRecord({...review,evidenceId:id(922),entries:[{...review.entries[0],...changed}]})}}
+      let live=original,reads=0
+      const reader:Parameters<typeof readCrmAllocation>[0]={async query<T>(sql:string,args:(string|number)[]){
+        const result=await db.query<T>(sql,args)
+        if(++reads===2)live=replacement
+        return result
+      }}
+      assert.equal(await readCrmAllocation(reader,sales,c.dealId,()=>live),null)
+      assert.equal(reads,2)
+      assert.equal(await readCrmAllocation(db,sales,c.dealId,()=>({...live,recipient:original.recipient})),null)
+      assert.deepEqual(await readCrmAllocation(db,sales,c.dealId,()=>live),restricted)
+    })
+    await check('配分先の再読で独立審査を撤回。元に戻しても同じ審査の再表示を拒否','referral',async c=>{
+      const review=await assigned(c)
+      const original=assignment(review)
+      let approved:ReferralReview|null=review,reads=0
+      const authority=new ReferralAuthority(review,()=>approved)
+      const live={...original,facts:{...original.facts,referralAuthority:authority}}
+      assert.equal(await readCrmAllocation(db,sales,c.dealId,()=>{
+        if(++reads===2)approved=null
+        return live
+      }),null)
+      assert.equal(reads,2)
+      approved=review
+      assert.equal(await readCrmAllocation(db,sales,c.dealId,()=>live),null)
+    })
+    await check('営業本人と許諾を照合してから配分原本を読む。取得不能と欠測を区別する','referral',async c=>{
+      const original=assignment(await assigned(c))
+      let calls=0
+      const live=()=>{calls++;return original}
+      for(const actor of [reviewer,{...sales,actorId:id(992)}])
+        await assert.rejects(readCrmAllocation(db,actor,c.dealId,live),refused('mismatch'))
+      const actor:{actorId:string;role:'sales'}={...sales}
+      let reads=0
+      await assert.rejects(readCrmAllocation(db,actor,c.dealId,()=>{
+        if(++reads===2)actor.actorId=id(992)
+        return original
+      }),refused('mismatch'))
+      assert.equal(reads,2)
+      assert.equal(await readCrmAllocation(db,sales,c.dealId,()=>null),null)
+      await assert.rejects(readCrmAllocation(db,sales,c.dealId,()=>{throw Error('内部の原本診断')}),refused('unavailable'))
+      await c.stop()
+      await assert.rejects(readCrmAllocation(db,sales,c.dealId,live),refused('permission'))
+      assert.equal(calls,0)
+    })
 
     for(const origin of ['agency','referral'] as const)
       await check(origin+' | 選択は1版、最新は2版。新規停止後も指定版だけを照合し支払も開示もしない',origin,async c=>{

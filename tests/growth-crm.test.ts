@@ -61,6 +61,24 @@ const assigned = (row:Outcome['allocations'][number])=>({
   role:'partner' as const,partnerId:row.partnerId,actorId:row.actorId,contractId:row.contractId,
 })
 
+test('同額でも配分確認番号と独立審査を差し替えたら旧結果は再表示できない',()=>{
+  const first=facts.referralReview
+  assert.ok(first?.kind==='allocated')
+  const [a,b]=facts.allocations
+  const source={...facts,...referralRecord(first)}
+  const original={...source}
+  const cached=projectOutcome(sampleLead,source)
+  const view=partnerShare(assigned(a),cached)
+  assert.equal(view?.state,'confirmed')
+  const confirmationId=id(786)
+  Object.assign(source,{allocations:[{...a,confirmationId},b],...referralRecord({...first,evidenceId:id(787),
+    entries:[{...first.entries[0],confirmationId},first.entries[1]]})})
+  assert.deepEqual(partnerShare(assigned(a),projectOutcome(sampleLead,source)),view)
+  assert.equal(partnerShare(assigned(a),cached),null)
+  Object.assign(source,original)
+  assert.equal(partnerShare(assigned(a),cached),null)
+})
+
 test('別名だけで統合しない。同名・別名の競合、別法人番号、同じIDの矛盾では候補を選ばない',async()=>{
   const own={...account,aliases:['つばめスタンド','つばめ スタンド']}
   const another={clientId:id(701),name:'別の珈琲店',corporationNumber:'0000000000002'}

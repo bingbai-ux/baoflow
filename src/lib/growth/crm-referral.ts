@@ -1,10 +1,10 @@
-import type { StaffScope } from '../contracts/work'
+import type { PartnerScope, StaffScope } from '../contracts/work'
 import { isPartner, referralCheck, sources, type LinkedDeal, type Source, type Term } from '../leads/lead'
 import { stableRecord } from './archive'
 import { assignedProjectFrom, CrmReadError, type readCrmFields } from './crm'
 import { requireTool } from './engine'
 import { canonicalId } from './lead'
-import { ReferralAuthority, type Outcome } from './outcome'
+import { partnerShare, projectOutcome, ReferralAuthority, type Outcome } from './outcome'
 
 type Proof=Pick<Outcome,'referralReview'|'referralAuthority'>
 type Reader=Parameters<typeof readCrmFields>[0]
@@ -77,18 +77,21 @@ function reason(row:Row){
   return '案件の指定版と紹介先・配分の独立した審査記録を照合してください'
 }
 
-async function readSource(db:Reader,actor:StaffScope,dealId:string,proof?:Proof|null){
+async function readSource(db:Reader,actor:StaffScope,dealId:string,source?:Proof|null|(()=>Proof|null)){
   requireTool('sales','read-lead')
   const {role,actorId}=actor
   if(typeof window!=='undefined'||role!=='sales'||![actorId,dealId].every(canonicalId))
     throw new CrmReadError('mismatch')
-  const authority=proof?.referralAuthority,review=proof?.referralReview
-  const sql=query(authority instanceof ReferralAuthority&&review?.kind==='allocated')
+  const pin=(proof?:Proof|null)=>({proof,authority:proof?.referralAuthority,review:proof?.referralReview})
+  const supplied=pin(typeof source==='function'?null:source)
+  const sql=query(typeof source==='function'||
+    (supplied.authority instanceof ReferralAuthority&&supplied.review?.kind==='allocated'))
   async function read(){
     let result
     try{result=await db.query<Row>(sql,[dealId,actorId])}catch{throw new CrmReadError('unavailable')}
     const r=result.rows[0]
-    if(result.rows.length!==1||!r?.marker)throw new CrmReadError('mismatch')
+    if(result.rows.length!==1||!r?.marker||actor.role!==role||actor.actorId!==actorId)
+      throw new CrmReadError('mismatch')
     if(r.permission!=='allowed'||!Number.isSafeInteger(r.evidenceVersion)||r.evidenceVersion<1)
       throw new CrmReadError('permission')
     if(!Number.isSafeInteger(r.version)||r.version<1||!Number.isSafeInteger(r.latest)||r.latest<0||
@@ -104,14 +107,20 @@ async function readSource(db:Reader,actor:StaffScope,dealId:string,proof?:Proof|
       throw new CrmReadError('mismatch')
     return r
   }
+  // Check the authenticated owner and CRM permission before consulting
+  // a staff-side allocation reader. Keep the supplied proof pinned.
+  const initialRow=await read()
+  const before=stableRecord(initialRow)
+  const {proof,authority,review}=typeof source==='function'
+    ?pin(initialRow.check==='verify'&&initialRow.basis===true?source():null):supplied
   function confirmed(){
     if(!(authority instanceof ReferralAuthority)||!review)return false
     try{return authority.confirms(review)&&authority===proof?.referralAuthority&&review===proof.referralReview}
     catch{throw new CrmReadError('unavailable')}
   }
-  const before=stableRecord(await read()),initial=confirmed()
+  const initial=confirmed()
   const current=await read()
-  if(before!==stableRecord(current)||actor.role!==role||actor.actorId!==actorId)throw new CrmReadError('mismatch')
+  if(before!==stableRecord(current))throw new CrmReadError('mismatch')
   return {current,review:initial&&confirmed()?structuredClone(review):null}
 }
 
@@ -130,7 +139,11 @@ export async function readCrmReferral(db:Reader,actor:StaffScope,dealId:string){
 // A server comparison, never an Outcome, a partner identity or a payment
 // decision. #9 binds a single provisional term, not an allocation split.
 export async function compareCrmReferral(db:Reader,actor:StaffScope,dealId:string,proof:Proof|null){
-  const {current:r,review}=await readSource(db,actor,dealId,proof)
+  const {current,review}=await readSource(db,actor,dealId,proof)
+  return compareTerms(dealId,current,review)
+}
+
+function compareTerms(dealId:string,r:Row,review:Proof['referralReview']|null){
   const held=(comparison:'cancelled'|'unknown'|'different'|'matched')=>
     ({status:'hold',terms:comparison,canContact:false,canOrder:false,canPay:false} as const)
   if(r.lastAction==='cancel_candidate')return held('cancelled')
@@ -149,4 +162,38 @@ export async function compareCrmReferral(db:Reader,actor:StaffScope,dealId:strin
     lead?.leadId===a.leadId&&lead.version===r.version&&lead.clientId===a.clientId&&lead.contactId===a.contactId&&
     review.wonOn===a.wonOn&&(r.coverage!=='first'||review.first)&&stableRecord(entry.term)===stableRecord(a.term)
   return held(same?'matched':'different')
+}
+
+// Internal scope check only. The server supplies the current partner login
+// separately from the salesperson's connection. Never hand a projection,
+// amount, customer or another partner's cancellation to the caller.
+type Assignment=Readonly<{recipient:PartnerScope;facts:Outcome}>
+export async function readCrmAllocation(db:Reader,actor:StaffScope,dealId:string,read:()=>Assignment|null){
+  const actorId=actor.actorId
+  const observed:{first?:Assignment;stamp?:string;authority?:ReferralAuthority}={}
+  const load=()=>{
+    try{return read()}catch{throw new CrmReadError('unavailable')}
+  }
+  const {current,review}=await readSource(db,actor,dealId,()=>{
+    const input=load()
+    if(!input?.facts||input.recipient?.role!=='partner')return null
+    observed.first=input
+    observed.stamp=stableRecord(input)
+    observed.authority=input.facts.referralAuthority
+    return input.facts
+  })
+  const {first,stamp,authority}=observed
+  if(!first||!authority||compareTerms(dealId,current,review).terms!=='matched')return null
+  const same=(value:Assignment|null)=>value?.facts?.referralAuthority===authority&&stableRecord(value)===stamp
+  if(!same(first)||first.facts.state==='cancelled'||first.facts.allocations?.length!==1)return null
+  let projection
+  try{projection=projectOutcome(first.facts.lead,first.facts)}
+  catch{throw new CrmReadError('mismatch')}
+  // The second read may itself observe a cancellation. partnerShare checks
+  // the independent decision once more after this read, before disclosure.
+  if(!same(load())||!same(first))return null
+  const own=partnerShare(first.recipient,projection)
+  if(actor.role!=='sales'||actor.actorId!==actorId)throw new CrmReadError('mismatch')
+  if(!own||!['confirmed','paid','scheduled'].includes(own.state)||!same(first))return null
+  return {status:'hold',revision:own.revision,canContact:false,canOrder:false,canPay:false} as const
 }
