@@ -26,7 +26,9 @@ function Totals({data}:{data:Figures}){
       <div><dt>追加の制作費</dt><dd>{data.additionalProductionJpy>0?'−':''}{yen(data.additionalProductionJpy)}</dd></div>
       <div className="impact-sub impact-final"><dt>集客費を引いた粗利</dt><dd>{yen(data.contributionJpy)}</dd></div>
     </dl>
-    <p className="impact-tips">制作費{yen(data.productionJpy)}のうち{yen(included)}は原価に含まれています。ここで引くのは追加分だけです。</p>
+    <p className="impact-tips">{data.additionalProductionJpy===0
+      ?<>制作費{yen(data.productionJpy)}は全額、原価に含まれています。追加の制作費はありません。</>
+      :<>制作費{yen(data.productionJpy)}のうち{yen(included)}は原価に含まれています。残りの{yen(data.additionalProductionJpy)}を集客費に含めます。</>}</p>
     <p className="impact-muted">この案件の集計です。広告で売上がどれだけ増えたかは未確認です。</p>
   </div>
 }
@@ -76,15 +78,15 @@ export default function Outcome({sample}:{sample:Sample}){
     <div className="impact-product"><span><Coffee size={23} aria-hidden/></span>
       <div><h1>紙カップ 350ml</h1><p>新店向けのご提案</p></div>
     </div>
-    <div aria-live="polite" aria-atomic="true" key={example}>
+    <div aria-live="polite" aria-atomic="true">
       {hidden?<div className="impact-wait"><LockKeyhole size={22} aria-hidden/>
         <div><h2>営業担当の案件画面</h2><p>この見本では、管理者だけが確認できる項目を非表示にしています。</p></div>
       </div>:<>
         <div className="impact-label"><h2>集客と採算</h2><span><ShieldCheck size={15} aria-hidden/>担当管理者のみ</span></div>
-        <article className="impact-card">{facts?<Matched data={facts}/>:<div className="impact-wait">
+        <article className="impact-card">{facts?<Matched key={example} data={facts}/>:<div className="impact-wait">
           <FileClock size={23} aria-hidden/><div><h2>金額を確認できません</h2>
             <p>広告と受注の記録、または費用の照合が完了していません。</p>
-            <p><strong>次は担当管理者が</strong>、掲載と受注の対応、費用の訂正状況を確認してください。</p>
+            <p><strong>担当管理者</strong>は、掲載と受注の対応、費用の訂正状況を確認してください。</p>
           </div></div>}
         </article>
       </>}
@@ -121,7 +123,7 @@ const css = `
 .impact-case .impact-formula b{color:var(--ink);font-weight:600}
 .impact-case .impact-action{text-align:right;margin-top:20px}
 .impact-case .impact-action button{border:0;min-height:44px;padding-inline:18px;gap:12px}
-.impact-case .impact-wait{gap:12px;align-items:flex-start}
+.impact-case .impact-card .impact-wait,.impact-case div.impact-wait{gap:12px;align-items:flex-start}
 .impact-case .impact-card .impact-wait{border:0;padding:0}
 .impact-case .impact-wait svg{flex:none;color:var(--amber);margin-top:2px}
 .impact-case .impact-wait p{color:var(--muted);margin-top:8px;line-height:1.7}
